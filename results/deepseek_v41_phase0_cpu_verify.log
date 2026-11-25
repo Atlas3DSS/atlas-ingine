@@ -27,8 +27,14 @@ native/src/model/deepseek/tokenizer.h:1:9: warning: #pragma once in main file
       |         ^~~~
 HEADER_SYNTAX_ZERO_CUDA_OK
 === CMAKE BUILD (HOST TARGETS ONLY) ===
-[1/2] Building CXX object tests/deepseek/CMakeFiles/deepseek_backend_test.dir/test_deepseek_backend.cpp.o
-[2/2] Linking CXX executable tests/deepseek/deepseek_backend_test
+[1/8] Building CXX object src/model/deepseek/CMakeFiles/ingine_model_deepseek_host.dir/backend.cpp.o
+[2/8] Linking CXX static library src/model/deepseek/libingine_model_deepseek_host.a
+[3/8] Linking CXX executable tests/deepseek/deepseek_config_test
+[4/8] Linking CXX executable tests/deepseek/deepseek_gguf_test
+[5/8] Linking CXX executable tests/deepseek/deepseek_text_test
+[6/8] Linking CXX executable tests/deepseek/deepseek_engram_ops_test
+[7/8] Building CXX object tests/deepseek/CMakeFiles/deepseek_backend_test.dir/test_deepseek_backend.cpp.o
+[8/8] Linking CXX executable tests/deepseek/deepseek_backend_test
 === LDD ZERO-CUDA LINKAGE CHECK ===
 [tests/deepseek/deepseek_config_test] native/build-multiarch/tests/deepseek/deepseek_config_test
   zero CUDA libs verified
@@ -61,7 +67,7 @@ test 10
 10: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek
 10: Test timeout computed to be: 10000000
 10: deepseek_config_test: 29 checks, 0 failures
-1/5 Test #10: deepseek_config_test .............   Passed    0.00 sec
+1/5 Test #10: deepseek_config_test .............   Passed    0.19 sec
 test 11
     Start 11: deepseek_gguf_test
 
@@ -69,7 +75,7 @@ test 11
 11: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek
 11: Test timeout computed to be: 300
 11: deepseek_gguf_test: 151 checks, 0 failures
-2/5 Test #11: deepseek_gguf_test ...............   Passed    0.11 sec
+2/5 Test #11: deepseek_gguf_test ...............   Passed   43.61 sec
 test 12
     Start 12: deepseek_text_test
 
@@ -77,7 +83,7 @@ test 12
 12: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek
 12: Test timeout computed to be: 300
 12: deepseek_text_test: 452 checks, 0 failures
-3/5 Test #12: deepseek_text_test ...............   Passed    0.38 sec
+3/5 Test #12: deepseek_text_test ...............   Passed    3.06 sec
 test 13
     Start 13: deepseek_engram_ops_test
 
@@ -92,17 +98,17 @@ test 14
 14: Test command: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_backend_test
 14: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek
 14: Test timeout computed to be: 300
-14: deepseek_backend_test: 57 checks, 0 failures
-5/5 Test #14: deepseek_backend_test ............   Passed    0.01 sec
+14: deepseek_backend_test: 69 checks, 0 failures
+5/5 Test #14: deepseek_backend_test ............   Passed    3.68 sec
 
 100% tests passed, 0 tests failed out of 5
 
 Label Time Summary:
-backend     =   0.01 sec*proc (1 test)
-cpu         =   0.51 sec*proc (5 tests)
-deepseek    =   0.51 sec*proc (5 tests)
+backend     =   3.68 sec*proc (1 test)
+cpu         =  50.55 sec*proc (5 tests)
+deepseek    =  50.55 sec*proc (5 tests)
 
-Total Test time (real) =   0.52 sec
+Total Test time (real) =  50.57 sec
 === CTEST TEXT + SCHEDULER REGRESSION SUITE (CUDA_VISIBLE_DEVICES=) ===
 Internal ctest changing into directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
 UpdateCTestConfiguration  from :/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/DartConfiguration.tcl
@@ -120,24 +126,24 @@ test 40
 40: Test command: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/serve/serve_scheduler
 40: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/serve
 40: Test timeout computed to be: 60
-40: 2026-11-25 09:27:31,778 INFO ingine.server: chatcmpl-f46a6cfe809977b7e2b39a189190a814: reuse=none reused=0 recomputed=0 restored_bytes=n/a prefill=0.000s
-40: 2026-11-25 09:27:31,778 INFO ingine.server: chatcmpl-516bd4906f41e13463b2f233d4ff7d0a: reuse=none reused=0 recomputed=0 restored_bytes=n/a prefill=0.000s
-40: 2026-11-25 09:27:31,783 INFO ingine.server: chatcmpl-ae4f0d508eca934586789584b345cc78: reuse=none reused=0 recomputed=0 restored_bytes=n/a prefill=0.000s
-40: 2026-11-25 09:27:31,788 INFO ingine.server: chatcmpl-f65943ef55258568fe85c7724cb1a3af: reuse=none reused=0 recomputed=0 restored_bytes=n/a prefill=0.000s
-40: 2026-11-25 09:27:31,788 ERROR ingine.server: generator failed: std::invalid_argument: prompt does not fit
-40: 2026-11-25 09:27:31,808 INFO ingine.server: chatcmpl-4cfc4db92a751f89d337c5bfa13d16a9: reuse=checkpoint reused=3 recomputed=1 restored_bytes=12345 prefill=0.000s
+40: 2026-11-25 09:41:14,701 INFO ingine.server: chatcmpl-6d0ab3c4b68427bd86c4209cf297c919: reuse=none reused=0 recomputed=0 restored_bytes=n/a prefill=0.000s
+40: 2026-11-25 09:41:14,701 INFO ingine.server: chatcmpl-cbdc68d0fb3e0ab26b56e4eedcf00d3f: reuse=none reused=0 recomputed=0 restored_bytes=n/a prefill=0.000s
+40: 2026-11-25 09:41:14,706 INFO ingine.server: chatcmpl-70f5dd29c554b3e34f0328f5a1261a6f: reuse=none reused=0 recomputed=0 restored_bytes=n/a prefill=0.000s
+40: 2026-11-25 09:41:14,711 INFO ingine.server: chatcmpl-7c91afa71ab75986e4c63e677d3c5a94: reuse=none reused=0 recomputed=0 restored_bytes=n/a prefill=0.000s
+40: 2026-11-25 09:41:14,712 ERROR ingine.server: generator failed: std::invalid_argument: prompt does not fit
+40: 2026-11-25 09:41:14,732 INFO ingine.server: chatcmpl-a2e20e606cc6d128438ee6407d0a59af: reuse=checkpoint reused=3 recomputed=1 restored_bytes=12345 prefill=0.000s
 40: ok
-1/6 Test #40: serve_scheduler ..................   Passed    0.03 sec
+1/6 Test #40: serve_scheduler ..................   Passed    0.04 sec
 test 48
     Start 48: text_tokenizer
 
 48: Test command: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/text/text_tokenizer
 48: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/text
 48: Test timeout computed to be: 300
-48: load: 903 ms
-48: encode 1568064 bytes -> 640736 tokens in 116 ms
+48: load: 3323 ms
+48: encode 1568064 bytes -> 640736 tokens in 114 ms
 48: text_tokenizer: 7868 checks, 0 failures
-2/6 Test #48: text_tokenizer ...................   Passed    1.09 sec
+2/6 Test #48: text_tokenizer ...................   Passed    3.51 sec
 test 49
     Start 49: text_chat
 
@@ -145,7 +151,7 @@ test 49
 49: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/text
 49: Test timeout computed to be: 300
 49: text_chat: 445 checks, 0 failures
-3/6 Test #49: text_chat ........................   Passed    0.87 sec
+3/6 Test #49: text_chat ........................   Passed    0.83 sec
 test 50
     Start 50: text_stream
 
@@ -153,7 +159,7 @@ test 50
 50: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/text
 50: Test timeout computed to be: 300
 50: text_stream: 2833 checks, 0 failures
-4/6 Test #50: text_stream ......................   Passed    0.97 sec
+4/6 Test #50: text_stream ......................   Passed    0.78 sec
 test 51
     Start 51: text_pyjson
 
@@ -170,7 +176,7 @@ test 52
 52: Test timeout computed to be: 600
 52: 3061 sequential and 1176 concurrent renders compared with cold renders
 52: text_render_cache: 3062 checks, 0 failures
-6/6 Test #52: text_render_cache ................   Passed    2.70 sec
+6/6 Test #52: text_render_cache ................   Passed    2.51 sec
 
 The following tests passed:
 	serve_scheduler
@@ -183,9 +189,9 @@ The following tests passed:
 100% tests passed, 0 tests failed out of 6
 
 Label Time Summary:
-serve    =   0.03 sec*proc (1 test)
+serve    =   0.04 sec*proc (1 test)
 
-Total Test time (real) =   5.68 sec
+Total Test time (real) =   7.68 sec
 === GENERATOR.H & MAIN WORKTREE ISOLATION CHECK ===
 GENERATOR_H_DIFF_CLEAN
 MAIN_WORKTREE_DIFF_CLEAN
