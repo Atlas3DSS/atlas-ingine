@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -68,11 +69,6 @@ ingine::model::WorkerProfile make_deepseek_worker_profile(
     const DeepSeekBackendProfileOptions& profile,
     const ingine::model::RuntimeOptions& options);
 
-ingine::model::ResidencyReport make_deepseek_residency_report(
-    const GgufPack& pack,
-    std::uint64_t vram_budget_bytes = 96ULL * 1024ULL * 1024ULL * 1024ULL,
-    std::uint64_t kv_workspace_reserve_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL);
-
 ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile,
@@ -94,8 +90,10 @@ class DeepSeekSession : public ingine::model::BackendSession {
   const ingine::model::BackendStateIdentity& identity() const noexcept override { return identity_; }
   void truncate(std::size_t new_token_count) override;
   std::size_t restorable_prefix_len(std::size_t max_prefix_len) const noexcept override;
+  std::size_t max_ctx() const noexcept { return max_ctx_; }
 
-  // Atomically updates Engram hash history + committed token/mask vectors.
+  // Atomically updates Engram hash history + committed token/mask vectors, rejecting commits
+  // that would exceed `max_ctx` before mutating session or Engram history.
   // Empty `token_mask` defaults to all-1s (every token valid for Engram lookup).
   bool commit_tokens(std::span<const std::int32_t> token_ids,
                      std::span<const std::uint8_t> token_mask = {},
@@ -120,6 +118,7 @@ class DeepSeekSession : public ingine::model::BackendSession {
 
   ingine::model::BackendStateIdentity identity_;
   int32_t vocab_size_ = 0;
+  std::size_t max_ctx_ = 0;
   std::vector<std::int32_t> committed_tokens_;
   std::vector<std::uint8_t> committed_token_mask_;
   std::vector<SavedCheckpoint> checkpoints_;
@@ -195,7 +194,7 @@ class DeepSeekHostBackend final : public ingine::model::ModelBackend {
                                const ingine::model::LogitCallback& on_logits,
                                std::span<const std::uint8_t> token_mask = {}) override;
 
-  ingine::model::ResidencyReport residency_report() const override { return residency_; }
+  ingine::model::ResidencyReport residency_report() const override;
   ingine::model::AdmissionEstimate admission_estimate(int max_ctx, int max_batch) const override;
 
   const GgufPack& pack() const noexcept { return pack_; }
@@ -217,7 +216,7 @@ class DeepSeekHostBackend final : public ingine::model::ModelBackend {
   ingine::model::BackendCapabilities capabilities_;
   ingine::model::BackendStateIdentity state_identity_;
   ingine::model::WorkerProfile worker_profile_;
-  ingine::model::ResidencyReport residency_;
+  mutable std::mutex slots_mu_;
   std::vector<SlotState> slots_;
 };
 

@@ -581,14 +581,95 @@ int main() {
       ck.expect(threw_logic, "valid generate_request throws logic_error on Phase 0 CPU host scaffold");
     }
 
-    // ResidencyReport & AdmissionEstimate match Schema A pack.
-    const auto rep = backend.residency_report();
-    const auto est = backend.admission_estimate(65536, 1);
-    const auto est_huge = backend.admission_estimate(2000000, 1);
-    ck.expect(rep.weights_device_bytes > 0 && rep.cache_device_bytes == prof_a.kv_workspace_reserve_bytes &&
-                  rep.mmap_bytes == (34ULL * 100ULL + 34ULL * 120ULL) &&
-                  est.fits_current_budget && !est_huge.fits_current_budget,
-              "ResidencyReport and AdmissionEstimate match Schema A pack and ctx limits");
+    // ResidencyReport reports actual live CPU-only host allocations; AdmissionEstimate reports projections.
+    {
+      const auto rep_seeded = backend.residency_report();
+      ck.expect(rep_seeded.device_bytes == 0 && rep_seeded.weights_device_bytes == 0 &&
+                    rep_seeded.state_device_bytes == 0 && rep_seeded.cache_device_bytes == 0 &&
+                    rep_seeded.mmap_bytes == 0 && rep_seeded.nvme_swap_bytes == 0 &&
+                    rep_seeded.host_ram_bytes == sess->state_bytes() &&
+                    rep_seeded.host_ram_bytes > 0 && rep_seeded.process_rss_bytes > 0,
+                "CPU-only residency_report() reports zero GPU/mmap bytes and exact live host session bytes + RSS");
+
+      const auto est = backend.admission_estimate(65536, 1);
+      const auto est_huge = backend.admission_estimate(2000000, 1);
+      auto prof_tight = prof_a;
+      prof_tight.vram_budget_bytes = 1024;
+      const auto est_tight = ds::make_deepseek_admission_estimate(verified_a, prof_tight, 65536, 1);
+      const auto raw_rep = ds::estimate_residency(
+          verified_a, prof_a.vram_budget_bytes, prof_a.kv_workspace_reserve_bytes);
+      const std::uint64_t exp_dev =
+          raw_rep.vram_fixed_dense.bytes + raw_rep.vram_hot_routed_experts.bytes +
+          raw_rep.vram_kv_workspace_reserve.bytes;
+      ck.expect(est.required_device_bytes == exp_dev &&
+                    est.required_mmap_bytes == (34ULL * 100ULL + 34ULL * 120ULL) &&
+                    est.fits_current_budget && !est_huge.fits_current_budget &&
+                    !est_tight.fits_current_budget,
+                "admission_estimate() exposes projected tiered VRAM/mmap requirements and rejects oversubscribed ctx/VRAM");
+    }
+
+    // Exclusive slot ownership across acquire_session / can_admit_slot / release_session / reset_session.
+    {
+      ck.expect(!backend.can_admit_slot(1, 1), "can_admit_slot is false while slot 0 is occupied");
+      ck.expect(backend.acquire_session(0) == nullptr,
+                "second acquire_session(0) before release_session(0) returns nullptr");
+      ck.expect(backend.acquire_session(-1) == nullptr && backend.acquire_session(1) == nullptr,
+                "out-of-bounds acquire_session returns nullptr");
+
+      backend.release_session(0);
+      ck.expect(backend.can_admit_slot(1, 1), "can_admit_slot returns true after release_session(0)");
+      auto* reacquired = dynamic_cast<ds::DeepSeekSession*>(backend.acquire_session(0));
+      ck.expect(reacquired == sess && reacquired->committed_tokens().size() == 2,
+                "re-acquired slot 0 preserves committed prefix after release");
+      ck.expect(backend.acquire_session(0) == nullptr,
+                "re-acquired occupied slot 0 again rejects duplicate acquire");
+
+      backend.reset_session();
+      const auto rep_cleared = backend.residency_report();
+      ck.expect(rep_cleared.host_ram_bytes == 0 && backend.can_admit_slot(1, 1) &&
+                    backend.acquire_session(0) != nullptr && sess->committed_tokens().empty(),
+                "reset_session() clears state_bytes(), frees host_ram_bytes, and releases exclusive slot");
+      backend.release_session(0);
+    }
+
+    // max_ctx commit enforcement on both single-step overflow and multi-token chunk overflow.
+    {
+      im::RuntimeOptions rt_cap = rt_ok;
+      rt_cap.max_ctx = 4;
+      rt_cap.prefill_chunk = 4;
+      ds::DeepSeekHostBackend capped_backend(verified_a, rt_cap, prof_a);
+      auto* cap_sess = dynamic_cast<ds::DeepSeekSession*>(capped_backend.acquire_session(0));
+      ck.expect(cap_sess != nullptr && cap_sess->max_ctx() == 4,
+                "DeepSeekSession tracks configured max_ctx == 4");
+
+      const std::vector<int32_t> four = {10, 20, 30, 40};
+      const bool ok_four = cap_sess->commit_tokens(four, {}, nullptr, &err);
+      ck.expect(ok_four && cap_sess->committed_tokens().size() == 4 &&
+                    cap_sess->committed_token_mask().size() == 4 &&
+                    cap_sess->engram_session().position() == 4,
+                "commit up to max_ctx=4 succeeds: " + err);
+
+      std::vector<int64_t> sentinel_hashes = {-777};
+      const std::vector<int32_t> fifth = {50};
+      const bool ok_fifth = cap_sess->commit_tokens(fifth, {}, &sentinel_hashes, &err);
+      ck.expect(!ok_fifth && !err.empty() &&
+                    cap_sess->committed_tokens().size() == 4 &&
+                    cap_sess->committed_token_mask().size() == 4 &&
+                    cap_sess->engram_session().position() == 4 &&
+                    sentinel_hashes == std::vector<int64_t>{-777},
+                "5th token exceeding max_ctx=4 fails atomically before any token/mask/Engram mutation");
+
+      auto standalone = capped_backend.create_session();
+      auto* stand_ds = dynamic_cast<ds::DeepSeekSession*>(standalone.get());
+      const bool ok_two = stand_ds->commit_tokens(std::vector<int32_t>{10, 20}, {}, nullptr, &err);
+      const bool ok_three = stand_ds->commit_tokens(std::vector<int32_t>{30, 40, 50},
+                                                    std::vector<uint8_t>{1, 0, 1}, nullptr, &err);
+      ck.expect(ok_two && !ok_three &&
+                    stand_ds->committed_tokens().size() == 2 &&
+                    stand_ds->committed_token_mask().size() == 2 &&
+                    stand_ds->engram_session().position() == 2,
+                "chunk commit 2+3 > max_ctx=4 rejects completely with zero partial mutation");
+    }
 
     // BackendRegistry registration, find(), create(), and duplicate rejection.
     auto& reg = im::BackendRegistry::instance();

@@ -1,10 +1,13 @@
 #include "model/deepseek/backend.h"
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <utility>
 
@@ -55,6 +58,17 @@ bool is_zero_digest(const std::array<std::uint8_t, 32>& d) noexcept {
 
 bool contains_string(const std::vector<std::string>& items, std::string_view needle) noexcept {
   return std::find(items.begin(), items.end(), needle) != items.end();
+}
+
+std::uint64_t read_process_rss_bytes() noexcept {
+  std::ifstream in("/proc/self/statm");
+  if (!in) return 0;
+  std::uint64_t total_pages = 0;
+  std::uint64_t resident_pages = 0;
+  if (!(in >> total_pages >> resident_pages)) return 0;
+  const long page_sz = ::sysconf(_SC_PAGESIZE);
+  if (page_sz <= 0) return 0;
+  return resident_pages * static_cast<std::uint64_t>(page_sz);
 }
 
 }  // namespace
@@ -413,24 +427,6 @@ ingine::model::WorkerProfile make_deepseek_worker_profile(
   return wp;
 }
 
-ingine::model::ResidencyReport make_deepseek_residency_report(
-    const GgufPack& pack,
-    std::uint64_t vram_budget_bytes,
-    std::uint64_t kv_workspace_reserve_bytes) {
-  const DeepSeekResidencyReport drep =
-      estimate_residency(pack, vram_budget_bytes, kv_workspace_reserve_bytes);
-  ingine::model::ResidencyReport rep;
-  rep.weights_device_bytes = drep.vram_fixed_dense.bytes + drep.vram_hot_routed_experts.bytes;
-  rep.cache_device_bytes = drep.vram_kv_workspace_reserve.bytes;
-  rep.device_bytes = rep.weights_device_bytes + rep.cache_device_bytes;
-  rep.host_ram_bytes = drep.host_ram_cold_routed_experts.bytes;
-  rep.mmap_bytes = drep.nvme_mmap_engram.bytes;
-  rep.nvme_swap_bytes = 0;
-  rep.process_rss_bytes = 0;
-  rep.state_device_bytes = 0;
-  return rep;
-}
-
 ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile,
@@ -442,12 +438,13 @@ ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
     est.reason = "max_ctx and max_batch must be positive";
     return est;
   }
-  const auto rep = make_deepseek_residency_report(
-      pack, profile.vram_budget_bytes, profile.kv_workspace_reserve_bytes);
-  est.required_device_bytes = rep.device_bytes;
-  est.required_host_ram_bytes = rep.host_ram_bytes;
-  est.required_mmap_bytes = rep.mmap_bytes;
-  est.required_nvme_swap_bytes = rep.nvme_swap_bytes;
+  const DeepSeekResidencyReport drep =
+      estimate_residency(pack, profile.vram_budget_bytes, profile.kv_workspace_reserve_bytes);
+  est.required_device_bytes = drep.vram_fixed_dense.bytes + drep.vram_hot_routed_experts.bytes +
+                              drep.vram_kv_workspace_reserve.bytes;
+  est.required_host_ram_bytes = drep.host_ram_cold_routed_experts.bytes;
+  est.required_mmap_bytes = drep.nvme_mmap_engram.bytes;
+  est.required_nvme_swap_bytes = 0;
 
   const bool ctx_ok = max_ctx <= static_cast<int>(pack.config.max_position_embeddings);
   const bool vram_ok = est.required_device_bytes <= profile.vram_budget_bytes;
@@ -470,6 +467,14 @@ ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
 DeepSeekSession::DeepSeekSession(ingine::model::BackendStateIdentity identity,
                                  const DeepSeekV41Config& config)
     : identity_(std::move(identity)), vocab_size_(config.vocab_size) {
+  const std::size_t model_limit =
+      config.max_position_embeddings > 0 ? static_cast<std::size_t>(config.max_position_embeddings) : 0;
+  if (identity_.max_ctx > 0) {
+    const std::size_t cfg_ctx = static_cast<std::size_t>(identity_.max_ctx);
+    max_ctx_ = model_limit > 0 ? std::min(cfg_ctx, model_limit) : cfg_ctx;
+  } else {
+    max_ctx_ = model_limit;
+  }
   if (!config.gguf_engram_token_map.empty()) {
     std::string err;
     if (!engram_.init_from_config(config, &err)) {
@@ -540,6 +545,14 @@ bool DeepSeekSession::commit_tokens(std::span<const std::int32_t> token_ids,
                                     std::string* err) {
   if (!token_mask.empty() && token_mask.size() != token_ids.size()) {
     if (err) *err = "DeepSeekSession::commit_tokens: token_mask size mismatch";
+    return false;
+  }
+  if (max_ctx_ > 0 &&
+      (token_ids.size() > max_ctx_ || committed_tokens_.size() > max_ctx_ - token_ids.size())) {
+    if (err) {
+      *err = "DeepSeekSession::commit_tokens: commit would exceed max_ctx (" +
+             std::to_string(max_ctx_) + ")";
+    }
     return false;
   }
   for (std::size_t i = 0; i < token_ids.size(); ++i) {
@@ -615,9 +628,7 @@ DeepSeekHostBackend::DeepSeekHostBackend(GgufPack pack,
       profile_(std::move(profile)),
       capabilities_(deepseek_capabilities(pack_.config, options_.max_batch)),
       state_identity_(make_deepseek_state_identity(pack_, profile_, options_)),
-      worker_profile_(make_deepseek_worker_profile(pack_, profile_, options_)),
-      residency_(make_deepseek_residency_report(
-          pack_, profile_.vram_budget_bytes, profile_.kv_workspace_reserve_bytes)) {
+      worker_profile_(make_deepseek_worker_profile(pack_, profile_, options_)) {
   const int nslots = std::max(1, options_.max_batch);
   slots_.resize(static_cast<std::size_t>(nslots));
   for (auto& slot : slots_) {
@@ -630,12 +641,17 @@ std::string DeepSeekHostBackend::model_id() const { return state_identity_.check
 int DeepSeekHostBackend::max_model_len() const { return options_.max_ctx; }
 
 std::string DeepSeekHostBackend::offload_summary() const {
-  char buf[256];
+  const auto live = residency_report();
+  const auto proj = admission_estimate(options_.max_ctx, std::max(1, options_.max_batch));
+  char buf[320];
   std::snprintf(buf, sizeof(buf),
-                "deepseek-v41-flash tiered residency: device=%.2f GiB, host_ram=%.2f GiB, mmap=%.2f GiB",
-                static_cast<double>(residency_.device_bytes) / (1024.0 * 1024.0 * 1024.0),
-                static_cast<double>(residency_.host_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
-                static_cast<double>(residency_.mmap_bytes) / (1024.0 * 1024.0 * 1024.0));
+                "deepseek-v41-flash live: device=0 B, host_state=%llu B, rss=%.2f MiB; "
+                "projected admission: device=%.2f GiB, host_ram=%.2f GiB, mmap=%.2f GiB",
+                static_cast<unsigned long long>(live.host_ram_bytes),
+                static_cast<double>(live.process_rss_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(proj.required_device_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(proj.required_host_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(proj.required_mmap_bytes) / (1024.0 * 1024.0 * 1024.0));
   return buf;
 }
 
@@ -643,6 +659,7 @@ int DeepSeekHostBackend::max_batch_size() const { return std::max(1, options_.ma
 
 bool DeepSeekHostBackend::can_admit_slot(int prompt_tokens, int max_new_tokens) const {
   if (prompt_tokens <= 0 || max_new_tokens <= 0 || prompt_tokens >= options_.max_ctx) return false;
+  std::lock_guard<std::mutex> lock(slots_mu_);
   for (const auto& s : slots_) {
     if (!s.in_use) return true;
   }
@@ -703,6 +720,7 @@ ingine::model::GenerateStats DeepSeekHostBackend::generate_request(
 }
 
 void DeepSeekHostBackend::reset_session() {
+  std::lock_guard<std::mutex> lock(slots_mu_);
   for (auto& slot : slots_) {
     slot.in_use = false;
     if (slot.session) slot.session->reset();
@@ -714,12 +732,16 @@ std::unique_ptr<ingine::model::BackendSession> DeepSeekHostBackend::create_sessi
 }
 
 ingine::model::BackendSession* DeepSeekHostBackend::acquire_session(int slot) {
+  std::lock_guard<std::mutex> lock(slots_mu_);
   if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size()) return nullptr;
-  slots_[static_cast<std::size_t>(slot)].in_use = true;
-  return slots_[static_cast<std::size_t>(slot)].session.get();
+  auto& st = slots_[static_cast<std::size_t>(slot)];
+  if (!st.session || st.in_use) return nullptr;
+  st.in_use = true;
+  return st.session.get();
 }
 
 void DeepSeekHostBackend::release_session(int slot) {
+  std::lock_guard<std::mutex> lock(slots_mu_);
   if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size()) return;
   slots_[static_cast<std::size_t>(slot)].in_use = false;
 }
@@ -727,11 +749,6 @@ void DeepSeekHostBackend::release_session(int slot) {
 ingine::model::SessionLookupResult DeepSeekHostBackend::prepare_request_prefix(
     const ingine::model::BackendRequest& req,
     int slot) {
-  if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size() ||
-      !slots_[static_cast<std::size_t>(slot)].session) {
-    return ingine::model::SessionLookupResult{
-        false, 0, ingine::model::Reuse::None, "invalid_session_slot"};
-  }
   validate_prompt_or_throw(req.prompt, 1, ingine::model::Sampling{}, req.token_mask);
 
   std::vector<std::uint8_t> default_mask;
@@ -749,6 +766,12 @@ ingine::model::SessionLookupResult DeepSeekHostBackend::prepare_request_prefix(
   q.images = req.prompt.images;
   q.use_prefix_cache = req.use_prefix_cache;
 
+  std::lock_guard<std::mutex> lock(slots_mu_);
+  if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size() ||
+      !slots_[static_cast<std::size_t>(slot)].session) {
+    return ingine::model::SessionLookupResult{
+        false, 0, ingine::model::Reuse::None, "invalid_session_slot"};
+  }
   return ingine::model::restore_session_prefix(*slots_[static_cast<std::size_t>(slot)].session, q);
 }
 
@@ -774,6 +797,20 @@ void DeepSeekHostBackend::evaluate_teacher_forced(
   req.prompt = p;
   req.token_mask = token_mask;
   evaluate_teacher_forced(req, capture_positions, on_logits);
+}
+
+ingine::model::ResidencyReport DeepSeekHostBackend::residency_report() const {
+  ingine::model::ResidencyReport rep;
+  // CPU-only Phase 0 host adapter allocates no device weights/KV/cache, mmap weights, or swap;
+  // report strictly live host session buffer bytes and live process RSS.
+  {
+    std::lock_guard<std::mutex> lock(slots_mu_);
+    for (const auto& slot : slots_) {
+      if (slot.session) rep.host_ram_bytes += slot.session->state_bytes();
+    }
+  }
+  rep.process_rss_bytes = read_process_rss_bytes();
+  return rep;
 }
 
 ingine::model::AdmissionEstimate DeepSeekHostBackend::admission_estimate(int max_ctx,
