@@ -881,50 +881,6 @@ bool pack_metadata_equals(const GgufPack& a, const GgufPack& b) {
   return config_equals(a.config, b.config);
 }
 
-std::string compute_weight_manifest_sha256(const GgufPack& pack) {
-  std::vector<const GgufTensorInfo*> sorted;
-  sorted.reserve(pack.tensors.size());
-  for (const auto& t : pack.tensors) sorted.push_back(&t);
-  std::sort(sorted.begin(), sorted.end(), [](const GgufTensorInfo* a, const GgufTensorInfo* b) {
-    return a->name < b->name;
-  });
-
-  Sha256Ctx ctx;
-  sha_mix_str(&ctx, pack.config.architecture);
-  const uint32_t sk = static_cast<uint32_t>(pack.config.schema_kind);
-  const uint32_t vr = static_cast<uint32_t>(pack.config.variant);
-  const uint64_t sc = static_cast<uint64_t>(pack.shards.size());
-  const uint64_t tc = static_cast<uint64_t>(sorted.size());
-  sha_mix_pod(&ctx, sk);
-  sha_mix_pod(&ctx, vr);
-  sha_mix_pod(&ctx, sc);
-  for (const auto& s : pack.shards) {
-    sha_mix_pod(&ctx, s.version);
-    sha_mix_pod(&ctx, s.tensor_count);
-    sha_mix_pod(&ctx, s.kv_count);
-    sha_mix_pod(&ctx, s.alignment);
-    sha_mix_pod(&ctx, s.data_offset);
-    sha_mix_pod(&ctx, s.file_bytes);
-    sha_mix_pod(&ctx, s.split_no);
-    sha_mix_pod(&ctx, s.split_count);
-    sha_mix_pod(&ctx, s.split_tensors_count);
-  }
-  sha_mix_pod(&ctx, tc);
-  for (const GgufTensorInfo* t : sorted) {
-    sha_mix_str(&ctx, t->name);
-    const uint32_t nd = static_cast<uint32_t>(t->dims.size());
-    sha_mix_pod(&ctx, nd);
-    for (uint64_t d : t->dims) sha_mix_pod(&ctx, d);
-    const uint32_t gt = static_cast<uint32_t>(t->type);
-    sha_mix_pod(&ctx, gt);
-    sha_mix_pod(&ctx, t->byte_size);
-    sha_mix_pod(&ctx, t->shard_index);
-    sha_mix_pod(&ctx, t->relative_offset);
-    sha_mix_pod(&ctx, t->file_data_offset);
-  }
-  return ctx.finish();
-}
-
 struct NormExpectedShard {
   uint64_t bytes = 0;
   std::string sha256;
@@ -1693,6 +1649,50 @@ bool sha256_file(const std::string& path, std::string* hex_out, std::string* err
   FdStream stream;
   if (!stream.open(path, /*compute_sha=*/true, err)) return false;
   return stream.finish_full_hash(hex_out, nullptr, err);
+}
+
+std::string compute_weight_manifest_sha256(const GgufPack& pack) {
+  std::vector<const GgufTensorInfo*> sorted;
+  sorted.reserve(pack.tensors.size());
+  for (const auto& t : pack.tensors) sorted.push_back(&t);
+  std::sort(sorted.begin(), sorted.end(), [](const GgufTensorInfo* a, const GgufTensorInfo* b) {
+    return a->name < b->name;
+  });
+
+  Sha256Ctx ctx;
+  sha_mix_str(&ctx, pack.config.architecture);
+  const uint32_t sk = static_cast<uint32_t>(pack.config.schema_kind);
+  const uint32_t vr = static_cast<uint32_t>(pack.config.variant);
+  const uint64_t sc = static_cast<uint64_t>(pack.shards.size());
+  const uint64_t tc = static_cast<uint64_t>(sorted.size());
+  sha_mix_pod(&ctx, sk);
+  sha_mix_pod(&ctx, vr);
+  sha_mix_pod(&ctx, sc);
+  for (const auto& s : pack.shards) {
+    sha_mix_pod(&ctx, s.version);
+    sha_mix_pod(&ctx, s.tensor_count);
+    sha_mix_pod(&ctx, s.kv_count);
+    sha_mix_pod(&ctx, s.alignment);
+    sha_mix_pod(&ctx, s.data_offset);
+    sha_mix_pod(&ctx, s.file_bytes);
+    sha_mix_pod(&ctx, s.split_no);
+    sha_mix_pod(&ctx, s.split_count);
+    sha_mix_pod(&ctx, s.split_tensors_count);
+  }
+  sha_mix_pod(&ctx, tc);
+  for (const GgufTensorInfo* t : sorted) {
+    sha_mix_str(&ctx, t->name);
+    const uint32_t nd = static_cast<uint32_t>(t->dims.size());
+    sha_mix_pod(&ctx, nd);
+    for (uint64_t d : t->dims) sha_mix_pod(&ctx, d);
+    const uint32_t gt = static_cast<uint32_t>(t->type);
+    sha_mix_pod(&ctx, gt);
+    sha_mix_pod(&ctx, t->byte_size);
+    sha_mix_pod(&ctx, t->shard_index);
+    sha_mix_pod(&ctx, t->relative_offset);
+    sha_mix_pod(&ctx, t->file_data_offset);
+  }
+  return ctx.finish();
 }
 
 }  // namespace ingine::model::deepseek
