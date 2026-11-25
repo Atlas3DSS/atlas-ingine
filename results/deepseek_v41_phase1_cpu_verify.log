@@ -1,8 +1,8 @@
 === 1. Built targets and pinned digests ===
--rwxrwxr-x 1 orwel orwel 978K Nov 25 12:55 native/build-multiarch/tests/deepseek/deepseek_extract_gate1_slice
--rwxrwxr-x 1 orwel orwel 3.8M Nov 25 12:55 native/build-multiarch/tests/deepseek/deepseek_gpu_gate1
--rwxrwxr-x 1 orwel orwel 1.1M Nov 25 12:55 native/build-multiarch/tests/deepseek/deepseek_phase1_cpu_prep
-7a19593340bf0d35c3df9dd64c8e9a4f8db76deb4826f1e77c853ce5b579af66  native/build-multiarch/tests/deepseek/deepseek_gpu_gate1
+-rwxrwxr-x 1 orwel orwel 982K Nov 25 14:01 native/build-multiarch/tests/deepseek/deepseek_extract_gate1_slice
+-rwxrwxr-x 1 orwel orwel 3.8M Nov 25 14:01 native/build-multiarch/tests/deepseek/deepseek_gpu_gate1
+-rwxrwxr-x 1 orwel orwel 1.1M Nov 25 14:01 native/build-multiarch/tests/deepseek/deepseek_phase1_cpu_prep
+44a7699522ceeec1c560632f4b6dc6e72bf7223a44d88184408ade66054b68fb  native/build-multiarch/tests/deepseek/deepseek_gpu_gate1
 96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d  /mnt/storage/deepseek833_gate1_slices/slice_manifest.json
 6ae868b951b9a72270d75af021ee94db0328846c4f55df5c035bb57d02465886  results/deepseek_v41_phase1_slice_pin.json
 === 2. Embedded multiarch cubins (sm_86, sm_89, sm_120a) ===
@@ -13,42 +13,42 @@ ELF file    3: cuda_ops.sm_120a.cubin
 Internal ctest changing into directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
 Test project /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
       Start 10: deepseek_config_test
- 1/13 Test #10: deepseek_config_test .............   Passed    0.00 sec
+ 1/13 Test #10: deepseek_config_test .............   Passed    5.42 sec
       Start 11: deepseek_gguf_test
- 2/13 Test #11: deepseek_gguf_test ...............   Passed    0.93 sec
+ 2/13 Test #11: deepseek_gguf_test ...............   Passed   61.60 sec
       Start 12: deepseek_text_test
- 3/13 Test #12: deepseek_text_test ...............   Passed    0.70 sec
+ 3/13 Test #12: deepseek_text_test ...............   Passed   14.55 sec
       Start 13: deepseek_engram_ops_test
- 4/13 Test #13: deepseek_engram_ops_test .........   Passed    0.06 sec
+ 4/13 Test #13: deepseek_engram_ops_test .........   Passed    0.02 sec
       Start 14: deepseek_backend_test
- 5/13 Test #14: deepseek_backend_test ............   Passed    0.01 sec
+ 5/13 Test #14: deepseek_backend_test ............   Passed    0.02 sec
       Start 15: deepseek_phase1_cpu_prep
- 6/13 Test #15: deepseek_phase1_cpu_prep .........   Passed    1.22 sec
+ 6/13 Test #15: deepseek_phase1_cpu_prep .........   Passed    0.74 sec
       Start 42: serve_scheduler
  7/13 Test #42: serve_scheduler ..................   Passed    0.04 sec
       Start 50: text_tokenizer
- 8/13 Test #50: text_tokenizer ...................   Passed    1.82 sec
+ 8/13 Test #50: text_tokenizer ...................   Passed   11.09 sec
       Start 51: text_chat
- 9/13 Test #51: text_chat ........................   Passed    1.47 sec
+ 9/13 Test #51: text_chat ........................   Passed    1.10 sec
       Start 52: text_stream
-10/13 Test #52: text_stream ......................   Passed    1.42 sec
+10/13 Test #52: text_stream ......................   Passed    1.11 sec
       Start 53: text_pyjson
 11/13 Test #53: text_pyjson ......................   Passed    0.01 sec
       Start 54: text_render_cache
-12/13 Test #54: text_render_cache ................   Passed    4.28 sec
+12/13 Test #54: text_render_cache ................   Passed    3.55 sec
       Start 55: text_traces
 13/13 Test #55: text_traces ......................***Skipped   0.01 sec
 
 100% tests passed, 0 tests failed out of 13
 
 Label Time Summary:
-backend     =   0.01 sec*proc (1 test)
-cpu         =   2.93 sec*proc (6 tests)
-deepseek    =   2.93 sec*proc (6 tests)
-phase1      =   1.22 sec*proc (1 test)
+backend     =   0.02 sec*proc (1 test)
+cpu         =  82.35 sec*proc (6 tests)
+deepseek    =  82.35 sec*proc (6 tests)
+phase1      =   0.74 sec*proc (1 test)
 serve       =   0.04 sec*proc (1 test)
 
-Total Test time (real) =  11.98 sec
+Total Test time (real) =  99.26 sec
 
 The following tests did not run:
 	 55 - text_traces (Skipped)
@@ -97,4 +97,5 @@ PASS: verify-slice-manifest
 93410c7e38d536c0c1e5f4e9502fa245bbd4cd2f05189bd516b57066161d8be7  native/include/ingine/model_backend.h
 b938d02742aff63df2bc76e0b42feaed59478b014f11a6f669c648fd6861cb56  native/src/engine/model_backend.cpp
 3d3196831240296d3fcba1cf59128e2472c7829c1fb8f209ec75fb78b2a2d012  native/include/ingine/generator.h
+OK frozen #821/generator/pins unchanged; atlas-ingine main has 0 tracked/modified changes (peer untracked scripts only: build_multiarch.sh, verify_john_sm120.sh, verify_tim_sm86.sh)
 PASS: all Phase 1 CPU verification gates complete (USD 0.00)
