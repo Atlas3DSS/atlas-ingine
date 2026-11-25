@@ -4,7 +4,7 @@
 - **Agent / Project**: `ds-integration` on project `chemistry`
 - **Isolated worktree / Branch**: `/home/orwel/dev_genius/engines/atlas-ingine-deepseek` on `feat/backend-deepseek-v41` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
 - **Machine-readable pin manifest**: [`results/deepseek_v41_phase0_pins.json`](../results/deepseek_v41_phase0_pins.json)
-- **Phase 0 status**: Pure-CPU / zero-CUDA scaffolding, loader/tokenizer/chat/Engram/scalar math oracle verification only. Zero GPU / PRO 6000 execution in Phase 0.
+- **Phase 0 status**: Pure-CPU / zero-CUDA scaffolding, loader/tokenizer/chat/Engram/scalar math oracle verification only. Architectural check-in `astartes-maxima` review `att-6c5de122` accepted isolated CPU dev; zero GPU / PRO 6000 execution approved at this stage.
 
 ---
 
@@ -46,12 +46,14 @@ Per `astartes-maxima`'s `#821` Phase 0 host contract ruling:
    - Lightning Indexer K/Q cache anchored at `index_source_layer_ids = [2, 8, 14, 20, 24, 28, 32, 36]` (`32 heads x 128 dim`, `index_topk = 512`) and candidate block selection metadata anchored at `candidate_source_layer_id = 20` (`block_size = 8`, `top_k_blocks = 2048`).
    - Hyper-Connections `4x` residual stream (`hc_mult = 4`, shape `[tokens, 4, 5120]`) across sublayers, collapsing to `[tokens, 5120]` at layer 39 FFN `pre_mix`.
    - Fix baseline `llama.cpp` checkpoint-restore hazard documented in `task5-mtp/REPORT.md`: replica KV refresh / prefix-cache restore must synchronize ALL `kv_source_layer_ids` and `index_source_layer_ids` rows before updating replica/worker views.
-2. **Exact Cache Identity (`#827` Contract)**: A cached session/prefix entry is reusable ONLY if ALL match:
-   - Full multi-shard GGUF / weight manifest SHA-256s + schema variant (`engram` vs `ple`).
-   - Dequant/compute numeric profile & tier placement mode (e.g. VRAM vs Host-RAM dequant precision).
-   - Router bias variant (`exp_probs_b` vs `exp_probs_b_vl` image mode), persona/namespace/media identity.
-   - `tokenizer.json` + chat rendering mode (`thinking_mode`, `reasoning_effort`, `drop_thinking`, `tools` hash).
-   - Exact `token_ids` prefix + per-token `engram_mask` (so boundary/special-token masking cannot alias).
+2. **Exact Cache Identity (`#827` Contract)** & **Fail-Closed Verified Loading**:
+   - `load_gguf_pack()` in `gguf_reader.{h,cpp}` is **inspect-only** (`is_verified_for_reuse() == false`, empty `shard_set_sha256`); verified model loading and any cache/state reuse require `load_verified_gguf_pack()` passing exact per-shard filenames, byte sizes, schema, variant, tensor count, and full-file SHA-256 digests (`shard_set_sha256` + `weight_manifest_sha256`).
+   - A cached session/prefix entry is reusable ONLY if ALL match:
+     - Full multi-shard verified GGUF / weight manifest SHA-256s (`shard_digests_verified == true`, non-zero `shard_set_sha256` & `weight_manifest_sha256`) + schema variant (`engram` vs `ple`).
+     - Dequant/compute numeric profile & tier placement mode (e.g. VRAM vs Host-RAM dequant precision).
+     - Router bias variant (`exp_probs_b` vs `exp_probs_b_vl` image mode), persona/namespace/media identity.
+     - `tokenizer.json` + chat rendering mode (`thinking_mode`, `reasoning_effort`, `drop_thinking`, `tools` hash).
+     - Exact `token_ids` prefix + per-token `engram_mask` (so boundary/special-token masking cannot alias).
 3. **`#835` HAL Device Operations**: Requires blockwise/group dequant & GEMV/MM primitives for `MXFP4` (`E8M0` + `kvalues_mxfp4`), `Q8_0`, `BF16`, `Q6_K`, `Q5_K`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S`, `IQ2_S`, `IQ2_XXS`, sparse gather-scatter batched expert GEMM, custom YaRN RoPE (`theta=10000` vs `160000`), and asynchronous pinned host->device streaming for tiered experts and Engram row gathers.
 
 ---
@@ -114,6 +116,6 @@ Every benchmark / validation run reports:
 |---|---|---|
 | **Phase 0 (Current)** | CPU only (`CUDA_VISIBLE_DEVICES=`) | 100% pass across `deepseek_config_test`, `deepseek_gguf_test`, `deepseek_text_test`, `deepseek_engram_ops_test`, and existing `text_(tokenizer|chat|stream)`. Exact parity vs `golden_deepseek_text.json` and `encoding/tests/test_output_{1..5}.txt`. `ldd` and `g++ -fsyntax-only` prove zero CUDA linkage/headers. |
 | **Phase 1** | Single GPU / `#835` HAL | Device upload + dequant parity (`MXFP4`, `Q8_0`, `IQ4_NL`, `IQ2_XXS`, `IQ3_*`, `Q*_K`) and single-op kernels (`Sinkhorn`, `SqrtSoftplus`, `EngramGate`, `CSA-YaRN`, `CLAMP-SwiGLU`) within `max_abs_err <= 1e-5` (F32) / `<= 1e-3` (BF16/F16) vs Phase 0 scalar oracle. |
-| **Phase 2** | `mrfakename-Q8_0` (draft off) | **Logit parity** vs `llama.cpp-dsv41` (`cbd3e85c`): cosine `>= 0.9999`, KL `<= 1e-4`, `max_abs <= 0.05`, 100% argmax match across prefill + 16 decode steps (ties `< 1e-3` margin flagged explicitly). **30-prompt greedy**: run `prompts.jsonl` (`--no-think`, `temp=0`, `max_tokens=1200`) vs `answers-Q8.jsonl`. **`#827` cache test**: cache on/off finite logit `max_abs <= 1e-4`, identical greedy IDs + Engram truncate match. **Long context (`>=20k`)**: CSA candidate selection active (`>16384` rows) with zero NaN. Record cold/warm timings + RSS/VRAM. |
+| **Phase 2** | `mrfakename-Q8_0` (draft off) | **`#827` cache-on/off gate** (identical checkpoint, build, GPU, batch shape, gear, prefill chunking): exact finite full-logit bytes + identical greedy token IDs for first resumed token and subsequent steps (full-precision KL as secondary diagnostic; cold-path chunk-shape divergence recorded separately, never labeled bitlock) + Engram `truncate()` bit-exact parity. **Cross-engine parity gate (separate test vs `llama.cpp-dsv41` `cbd3e85c`)**: cosine `>= 0.9999`, KL `<= 1e-4`, `max_abs <= 0.05`, 100% argmax match across prefill + 16 decode steps (ties `< 1e-3` margin flagged explicitly). **30-prompt greedy**: run `prompts.jsonl` (`--no-think`, `temp=0`, `max_tokens=1200`) vs `answers-Q8.jsonl`. **Long context (`>=20k`)**: CSA candidate selection active (`>16384` rows) with zero NaN. Record cold/warm timings + RSS/VRAM. |
 | **Phase 3** | `Mix-256G` & `IQ2_XXS` | Same backend loads both Schema B (`Mix-256G` vs `llama.cpp-pr30817`) and Schema A (`IQ2_XXS` vs `llama.cpp-dsv41`) without code forks; passes logit/greedy + Engram schema parity gates and DSML tool-call tests. |
 | **Phase 4** | + `MTP-Q8_0.gguf` | Optional DSpark speculative decode (`block_size=5`); strict lossless verification equivalence vs Phase 2 draft-off and replica KV rollback safety. |

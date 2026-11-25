@@ -89,6 +89,55 @@ int main() {
     ck.expect(combined == exp, "EngramHashSession::truncate produces bit-identical hashes");
   }
 
+  // Failure atomicity tests: {1, 4} against 4-entry token_map must not mutate position or output.
+  {
+    EngramHashSession tiny, fresh;
+    std::vector<int64_t> out_empty;
+    ck.expect(!tiny.step(nullptr, nullptr, 0, &out_empty, &err),
+              "uninitialized EngramHashSession fails even on seq_len=0");
+
+    const std::vector<int32_t> tiny_tmap = {10, 11, 12, 13};
+    const std::vector<int64_t> tiny_mult = {3, 5, 7, 11};
+    const std::vector<int64_t> tiny_primes = {97, 101, 103};
+    const std::vector<int64_t> tiny_offsets = {0, 200, 500};
+    ck.expect(tiny.init_explicit({1}, 4, 1, 2, tiny_tmap, tiny_mult, tiny_primes, tiny_offsets, &err),
+              "init tiny 4-entry session: " + err);
+    ck.expect(fresh.init_explicit({1}, 4, 1, 2, tiny_tmap, tiny_mult, tiny_primes, tiny_offsets, &err),
+              "init fresh 4-entry session: " + err);
+
+    std::vector<int64_t> out = {999, 888};
+    const int32_t bad_chunk[2] = {1, 4};
+    ck.expect(!tiny.step(bad_chunk, nullptr, 2, &out, &err),
+              "step({1, 4}) against 4-entry map fails");
+    ck.expect(tiny.position() == 0, "failed step({1, 4}) preserves position == 0");
+    ck.expect(out == std::vector<int64_t>({999, 888}),
+              "failed step({1, 4}) preserves output sentinel untouched");
+
+    const uint8_t masked_bad[2] = {1, 0};
+    ck.expect(!tiny.step(bad_chunk, masked_bad, 2, &out, &err),
+              "step({1, 4}) with masked invalid ID still fails closed");
+    ck.expect(tiny.position() == 0 && out == std::vector<int64_t>({999, 888}),
+              "masked failed step leaves position and output untouched");
+
+    // Mid-session partial valid prefix {0, 1} -> failing {2, 4} -> retry {2, 3} == fresh({0, 1, 2, 3}).
+    const int32_t part1[2] = {0, 1};
+    const int32_t fail2[2] = {2, 4};
+    const int32_t retry2[2] = {2, 3};
+    const int32_t full4[4] = {0, 1, 2, 3};
+    std::vector<int64_t> h_p1, h_r2, h_full;
+    ck.expect(tiny.step(part1, nullptr, 2, &h_p1, &err), "tiny valid prefix {0, 1}");
+    ck.expect(tiny.position() == 2, "tiny position == 2 after valid prefix");
+    out = {777};
+    ck.expect(!tiny.step(fail2, nullptr, 2, &out, &err), "tiny mid-session fail {2, 4}");
+    ck.expect(tiny.position() == 2, "mid-session fail preserves position == 2");
+    ck.expect(out == std::vector<int64_t>({777}), "mid-session fail preserves output sentinel");
+    ck.expect(tiny.step(retry2, nullptr, 2, &h_r2, &err), "tiny retry valid {2, 3}");
+    ck.expect(fresh.step(full4, nullptr, 4, &h_full, &err), "fresh full {0, 1, 2, 3}");
+    std::vector<int64_t> retried = h_p1;
+    retried.insert(retried.end(), h_r2.begin(), h_r2.end());
+    ck.expect(retried == h_full, "retry after failed step matches fresh session hashes bit-for-bit");
+  }
+
   // 2. Hyper-Connections Sinkhorn-Knopp doubly stochastic matrix invariants.
   {
     const float mixes[24] = {0.2f, -0.4f, 0.7f, 0.1f, -0.3f, 0.5f, 0.8f, -0.1f,

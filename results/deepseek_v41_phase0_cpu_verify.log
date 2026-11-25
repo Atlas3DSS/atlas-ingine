@@ -18,28 +18,17 @@ native/src/model/deepseek/tokenizer.h:1:9: warning: #pragma once in main file
     1 | #pragma once
       |         ^~~~
 HEADER_SYNTAX_ZERO_CUDA_OK
-=== CMAKE CONFIGURE & BUILD (HOST TARGETS ONLY) ===
-Preset CMake variables:
-
-  CMAKE_BUILD_TYPE="Release"
-  CMAKE_BUILD_WITH_INSTALL_RPATH="ON"
-  CMAKE_CUDA_ARCHITECTURES="86;89;120a"
-  CMAKE_CUDA_COMPILER="/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/../.cuda-toolkit/nvidia/cu13/bin/nvcc"
-  CMAKE_INSTALL_RPATH="$ORIGIN/../../../../.cuda-toolkit/nvidia/cu13/lib"
-  CUDAToolkit_ROOT="/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/../.cuda-toolkit/nvidia/cu13"
-  INGINE_BUILD_APPS="ON"
-  INGINE_BUILD_TESTS="ON"
-
--- Configuring done (0.4s)
--- Generating done (0.1s)
--- Build files have been written to: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
-[1/7] Building CXX object tests/deepseek/CMakeFiles/deepseek_text_test.dir/test_deepseek_text.cpp.o
-[2/7] Building CXX object src/model/deepseek/CMakeFiles/ingine_model_deepseek_host.dir/chat_format.cpp.o
-[3/7] Linking CXX static library src/model/deepseek/libingine_model_deepseek_host.a
-[4/7] Linking CXX executable tests/deepseek/deepseek_config_test
-[5/7] Linking CXX executable tests/deepseek/deepseek_gguf_test
-[6/7] Linking CXX executable tests/deepseek/deepseek_text_test
-[7/7] Linking CXX executable tests/deepseek/deepseek_engram_ops_test
+=== CMAKE BUILD (HOST TARGETS ONLY) ===
+[1/10] Building CXX object src/model/deepseek/CMakeFiles/ingine_model_deepseek_host.dir/engram.cpp.o
+[2/10] Building CXX object tests/deepseek/CMakeFiles/deepseek_gguf_test.dir/test_deepseek_gguf.cpp.o
+[3/10] Building CXX object tests/deepseek/CMakeFiles/deepseek_text_test.dir/test_deepseek_text.cpp.o
+[4/10] Building CXX object tests/deepseek/CMakeFiles/deepseek_engram_ops_test.dir/test_deepseek_engram_ops.cpp.o
+[5/10] Building CXX object src/model/deepseek/CMakeFiles/ingine_model_deepseek_host.dir/gguf_reader.cpp.o
+[6/10] Linking CXX static library src/model/deepseek/libingine_model_deepseek_host.a
+[7/10] Linking CXX executable tests/deepseek/deepseek_config_test
+[8/10] Linking CXX executable tests/deepseek/deepseek_gguf_test
+[9/10] Linking CXX executable tests/deepseek/deepseek_text_test
+[10/10] Linking CXX executable tests/deepseek/deepseek_engram_ops_test
 === LDD ZERO-CUDA LINKAGE CHECK ===
 [deepseek_config_test] native/build-multiarch/tests/deepseek/deepseek_config_test
   zero CUDA libs verified
@@ -51,37 +40,71 @@ Preset CMake variables:
   zero CUDA libs verified
 === CTEST DEEPSEEK (CUDA_VISIBLE_DEVICES=) ===
 Internal ctest changing into directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
+UpdateCTestConfiguration  from :/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/DartConfiguration.tcl
+UpdateCTestConfiguration  from :/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/DartConfiguration.tcl
 Test project /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
+Constructing a list of tests
+Done constructing a list of tests
+Updating test list for fixtures
+Added 0 tests to meet fixture requirements
+Checking test dependency graph...
+Checking test dependency graph end
+test 10
     Start 10: deepseek_config_test
+
+10: Test command: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_config_test
+10: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek
+10: Test timeout computed to be: 10000000
+10: deepseek_config_test: 29 checks, 0 failures
 1/4 Test #10: deepseek_config_test .............   Passed    0.00 sec
+test 11
     Start 11: deepseek_gguf_test
-2/4 Test #11: deepseek_gguf_test ...............   Passed    1.26 sec
+
+11: Test command: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_gguf_test
+11: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek
+11: Test timeout computed to be: 300
+11: deepseek_gguf_test: 66 checks, 0 failures
+2/4 Test #11: deepseek_gguf_test ...............   Passed   40.23 sec
+test 12
     Start 12: deepseek_text_test
-3/4 Test #12: deepseek_text_test ...............   Passed    0.35 sec
+
+12: Test command: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_text_test
+12: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek
+12: Test timeout computed to be: 300
+12: deepseek_text_test: 452 checks, 0 failures
+3/4 Test #12: deepseek_text_test ...............   Passed    9.19 sec
+test 13
     Start 13: deepseek_engram_ops_test
-4/4 Test #13: deepseek_engram_ops_test .........   Passed    0.03 sec
+
+13: Test command: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_engram_ops_test
+13: Working Directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek
+13: Test timeout computed to be: 10000000
+13: deepseek_engram_ops_test: 135 checks, 0 failures
+4/4 Test #13: deepseek_engram_ops_test .........   Passed    0.02 sec
 
 100% tests passed, 0 tests failed out of 4
 
 Label Time Summary:
-cpu         =   1.65 sec*proc (4 tests)
-deepseek    =   1.65 sec*proc (4 tests)
+cpu         =  49.44 sec*proc (4 tests)
+deepseek    =  49.44 sec*proc (4 tests)
 
-Total Test time (real) =   1.65 sec
+Total Test time (real) =  49.45 sec
 === CTEST EXISTING TEXT ZERO-REGRESSION (CUDA_VISIBLE_DEVICES=) ===
 Internal ctest changing into directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
 Test project /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
     Start 47: text_tokenizer
-1/5 Test #47: text_tokenizer ...................   Passed    1.32 sec
+1/5 Test #47: text_tokenizer ...................   Passed    1.14 sec
     Start 48: text_chat
-2/5 Test #48: text_chat ........................   Passed    1.00 sec
+2/5 Test #48: text_chat ........................   Passed    0.87 sec
     Start 49: text_stream
-3/5 Test #49: text_stream ......................   Passed    0.94 sec
+3/5 Test #49: text_stream ......................   Passed    1.06 sec
     Start 50: text_pyjson
-4/5 Test #50: text_pyjson ......................   Passed    0.00 sec
+4/5 Test #50: text_pyjson ......................   Passed    0.01 sec
     Start 51: text_render_cache
-5/5 Test #51: text_render_cache ................   Passed    2.56 sec
+5/5 Test #51: text_render_cache ................   Passed    2.67 sec
 
 100% tests passed, 0 tests failed out of 5
 
-Total Test time (real) =   5.83 sec
+Total Test time (real) =   5.76 sec
+=== GENERATOR.H ZERO DIFF CHECK ===
+GENERATOR_H_DIFF_CLEAN
