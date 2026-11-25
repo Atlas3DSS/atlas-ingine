@@ -27,6 +27,7 @@ class EngramHashSession {
 
   void reset();
   size_t position() const { return hist_cid_.size(); }
+  size_t allocated_bytes() const noexcept;
   void truncate(size_t new_len);
 
   int32_t num_layers() const { return static_cast<int32_t>(layer_ids_.size()); }

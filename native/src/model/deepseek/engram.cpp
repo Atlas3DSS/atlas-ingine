@@ -63,8 +63,18 @@ bool EngramHashSession::init_explicit(std::vector<int32_t> layer_ids,
 }
 
 void EngramHashSession::reset() {
-  hist_cid_.clear();
-  hist_valid_.clear();
+  std::vector<int32_t>().swap(hist_cid_);
+  std::vector<uint8_t>().swap(hist_valid_);
+}
+
+size_t EngramHashSession::allocated_bytes() const noexcept {
+  return layer_ids_.capacity() * sizeof(int32_t) +
+         token_map_.capacity() * sizeof(int32_t) +
+         multipliers_.capacity() * sizeof(int64_t) +
+         primes_.capacity() * sizeof(int64_t) +
+         offsets_.capacity() * sizeof(int64_t) +
+         hist_cid_.capacity() * sizeof(int32_t) +
+         hist_valid_.capacity() * sizeof(uint8_t);
 }
 
 void EngramHashSession::truncate(size_t new_len) {
