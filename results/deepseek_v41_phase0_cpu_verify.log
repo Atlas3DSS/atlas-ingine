@@ -1,0 +1,87 @@
+=== HEADER SYNTAX CHECK (ZERO CUDA INCLUDE DIRS) ===
+native/src/model/deepseek/chat_format.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+native/src/model/deepseek/config.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+native/src/model/deepseek/engram.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+native/src/model/deepseek/gguf_reader.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+native/src/model/deepseek/scalar_ops.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+native/src/model/deepseek/tokenizer.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+HEADER_SYNTAX_ZERO_CUDA_OK
+=== CMAKE CONFIGURE & BUILD (HOST TARGETS ONLY) ===
+Preset CMake variables:
+
+  CMAKE_BUILD_TYPE="Release"
+  CMAKE_BUILD_WITH_INSTALL_RPATH="ON"
+  CMAKE_CUDA_ARCHITECTURES="86;89;120a"
+  CMAKE_CUDA_COMPILER="/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/../.cuda-toolkit/nvidia/cu13/bin/nvcc"
+  CMAKE_INSTALL_RPATH="$ORIGIN/../../../../.cuda-toolkit/nvidia/cu13/lib"
+  CUDAToolkit_ROOT="/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/../.cuda-toolkit/nvidia/cu13"
+  INGINE_BUILD_APPS="ON"
+  INGINE_BUILD_TESTS="ON"
+
+-- Configuring done (0.4s)
+-- Generating done (0.1s)
+-- Build files have been written to: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
+[1/7] Building CXX object tests/deepseek/CMakeFiles/deepseek_text_test.dir/test_deepseek_text.cpp.o
+[2/7] Building CXX object src/model/deepseek/CMakeFiles/ingine_model_deepseek_host.dir/chat_format.cpp.o
+[3/7] Linking CXX static library src/model/deepseek/libingine_model_deepseek_host.a
+[4/7] Linking CXX executable tests/deepseek/deepseek_config_test
+[5/7] Linking CXX executable tests/deepseek/deepseek_gguf_test
+[6/7] Linking CXX executable tests/deepseek/deepseek_text_test
+[7/7] Linking CXX executable tests/deepseek/deepseek_engram_ops_test
+=== LDD ZERO-CUDA LINKAGE CHECK ===
+[deepseek_config_test] native/build-multiarch/tests/deepseek/deepseek_config_test
+  zero CUDA libs verified
+[deepseek_gguf_test] native/build-multiarch/tests/deepseek/deepseek_gguf_test
+  zero CUDA libs verified
+[deepseek_text_test] native/build-multiarch/tests/deepseek/deepseek_text_test
+  zero CUDA libs verified
+[deepseek_engram_ops_test] native/build-multiarch/tests/deepseek/deepseek_engram_ops_test
+  zero CUDA libs verified
+=== CTEST DEEPSEEK (CUDA_VISIBLE_DEVICES=) ===
+Internal ctest changing into directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
+Test project /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
+    Start 10: deepseek_config_test
+1/4 Test #10: deepseek_config_test .............   Passed    0.00 sec
+    Start 11: deepseek_gguf_test
+2/4 Test #11: deepseek_gguf_test ...............   Passed    1.26 sec
+    Start 12: deepseek_text_test
+3/4 Test #12: deepseek_text_test ...............   Passed    0.35 sec
+    Start 13: deepseek_engram_ops_test
+4/4 Test #13: deepseek_engram_ops_test .........   Passed    0.03 sec
+
+100% tests passed, 0 tests failed out of 4
+
+Label Time Summary:
+cpu         =   1.65 sec*proc (4 tests)
+deepseek    =   1.65 sec*proc (4 tests)
+
+Total Test time (real) =   1.65 sec
+=== CTEST EXISTING TEXT ZERO-REGRESSION (CUDA_VISIBLE_DEVICES=) ===
+Internal ctest changing into directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
+Test project /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
+    Start 47: text_tokenizer
+1/5 Test #47: text_tokenizer ...................   Passed    1.32 sec
+    Start 48: text_chat
+2/5 Test #48: text_chat ........................   Passed    1.00 sec
+    Start 49: text_stream
+3/5 Test #49: text_stream ......................   Passed    0.94 sec
+    Start 50: text_pyjson
+4/5 Test #50: text_pyjson ......................   Passed    0.00 sec
+    Start 51: text_render_cache
+5/5 Test #51: text_render_cache ................   Passed    2.56 sec
+
+100% tests passed, 0 tests failed out of 5
+
+Total Test time (real) =   5.83 sec
