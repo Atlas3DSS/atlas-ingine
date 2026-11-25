@@ -4,7 +4,7 @@
 - **Agent / Project**: `ds-integration` on project `chemistry`
 - **Isolated worktree / Branch**: `/home/orwel/dev_genius/engines/atlas-ingine-deepseek` on `feat/backend-deepseek-v41` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
 - **Machine-readable pin manifest**: [`results/deepseek_v41_phase0_pins.json`](../results/deepseek_v41_phase0_pins.json)
-- **Phase 0 status**: Pure-CPU / zero-CUDA scaffolding, loader/tokenizer/chat/Engram/scalar math oracle verification only. Architectural check-in `astartes-maxima` review `att-6c5de122` accepted isolated CPU dev; zero GPU / PRO 6000 execution approved at this stage.
+- **Phase 0 status**: Signed off by `astartes-maxima` (`att-71b2e1fb` at commit `4a516306`); Architect-frozen `#821` shared CPU `ModelBackend` contract (`b4b7b76a`, `att-22aee74a`) adopted with DeepSeek CPU host adapter and `restore_session_prefix()` tests. Zero GPU / PRO 6000 execution approved at this stage.
 
 ---
 
@@ -33,8 +33,8 @@ Exact per-shard file metadata, Mix-256G `.verified.json` hashes, IQ2 `SHA256SUMS
 
 ## 2. Shared `ModelBackend` Host Interface & Cross-Project Alignment (`#821`, `#827`, `#835`)
 
-Per `astartes-maxima`'s `#821` Phase 0 host contract ruling:
-- **Single header ownership**: `qwen-integration` (`#821`) owns the single proposed shared `ModelBackend` commit/path against `ingine::model::Generator` (`native/include/ingine/generator.h`). `ds-integration` leaves `generator.h` untouched in Phase 0 and isolates all code under `native/src/model/deepseek/` and `native/tests/deepseek/`.
+Per `astartes-maxima`'s `#821` Phase 0 host contract ruling and freeze (`b4b7b76a`, `att-22aee74a`):
+- **Shared header adopted**: Byte-identical `native/include/ingine/model_backend.h` and `native/src/engine/model_backend.cpp` (`att-22aee74a`) adopted without altering `ingine::model::Generator` (`native/include/ingine/generator.h`). DeepSeek implementation lives in `native/src/model/deepseek/` (`backend.{h,cpp}` for `DeepSeekHostBackend` / `DeepSeekSession`) and `native/tests/deepseek/`.
 - **Cross-family interface alignment (`#834` GLM-5.3-Flash)**: Coordinates with `glm-integration` (`feat/backend-glm53 @ 54ba7b81`) on shared host contract requirements: polymorphic multi-shard GGUF/Safetensors with full-shard SHA-256 verification, opaque per-family state + fail-closed `#827` cache identity & exact token-ID prefix check, tiered `ResidencyReport` (VRAM/RAM/NVMe/RSS in GB & GiB), family-dispatched tokenizer/chat/stream parsers, fail-closed capability checks before mutation, and `#835` HAL device op ownership.
 - **Preserve Generator & Slot Semantics**: Host owns pinned profile selection, admission, scheduling, cancellation, and HTTP/SSE OpenAI compatibility. Backend owns weights, prefill/decode execution, opaque per-session state, and exact cache-key equivalence.
 - **Fail Before Mutating State**: Unsupported capabilities (multimodal `<｜deepseek_image｜>` inputs until vision tower support lands, speculative draft requests during dense Phase 2 gates, unknown Schema/GGML layouts) MUST return an explicit error before allocating or mutating session/cache buffers.

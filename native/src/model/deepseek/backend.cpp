@@ -1,0 +1,784 @@
+#include "model/deepseek/backend.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <stdexcept>
+#include <utility>
+
+namespace ingine::model::deepseek {
+namespace {
+
+namespace fs = std::filesystem;
+
+void mix_bytes(std::vector<std::uint8_t>& buf, const void* data, std::size_t n) {
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  buf.insert(buf.end(), p, p + n);
+}
+
+template <typename T>
+void mix_pod(std::vector<std::uint8_t>& buf, const T& v) {
+  mix_bytes(buf, &v, sizeof(T));
+}
+
+void mix_str(std::vector<std::uint8_t>& buf, std::string_view s) {
+  const std::uint64_t len = static_cast<std::uint64_t>(s.size());
+  mix_pod(buf, len);
+  if (len > 0) mix_bytes(buf, s.data(), static_cast<std::size_t>(len));
+}
+
+template <typename T>
+void mix_vec(std::vector<std::uint8_t>& buf, const std::vector<T>& v) {
+  const std::uint64_t len = static_cast<std::uint64_t>(v.size());
+  mix_pod(buf, len);
+  for (const T& item : v) mix_pod(buf, item);
+}
+
+std::string sha256_bytes_to_hex(const std::array<std::uint8_t, 32>& d) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (std::size_t i = 0; i < 32; ++i) {
+    out[2 * i] = kHex[(d[i] >> 4) & 0xFU];
+    out[2 * i + 1] = kHex[d[i] & 0xFU];
+  }
+  return out;
+}
+
+bool is_zero_digest(const std::array<std::uint8_t, 32>& d) noexcept {
+  for (std::uint8_t b : d) {
+    if (b != 0) return false;
+  }
+  return true;
+}
+
+bool contains_string(const std::vector<std::string>& items, std::string_view needle) noexcept {
+  return std::find(items.begin(), items.end(), needle) != items.end();
+}
+
+}  // namespace
+
+const char* deepseek_schema_variant_name(GgufSchemaKind schema) noexcept {
+  switch (schema) {
+    case GgufSchemaKind::SchemaA_Engram: return "schema_a_engram";
+    case GgufSchemaKind::SchemaB_Ple: return "schema_b_ple";
+    default: return "";
+  }
+}
+
+std::string deepseek_config_fingerprint_hex(const DeepSeekV41Config& config) {
+  std::vector<std::uint8_t> buf;
+  buf.reserve(4096);
+  mix_str(buf, config.architecture);
+  const auto sk = static_cast<std::uint32_t>(config.schema_kind);
+  const auto vr = static_cast<std::uint32_t>(config.variant);
+  const std::uint8_t abl = config.abliterated ? 1 : 0;
+  mix_pod(buf, sk);
+  mix_pod(buf, vr);
+  mix_pod(buf, abl);
+  mix_pod(buf, config.vocab_size);
+  mix_pod(buf, config.hidden_size);
+  mix_pod(buf, config.moe_intermediate_size);
+  mix_pod(buf, config.num_hidden_layers);
+  mix_pod(buf, config.num_attention_heads);
+  mix_pod(buf, config.num_key_value_heads);
+  mix_pod(buf, config.head_dim);
+  mix_pod(buf, config.qk_rope_head_dim);
+  mix_pod(buf, config.q_lora_rank);
+  mix_pod(buf, config.o_lora_rank);
+  mix_pod(buf, config.o_groups);
+  mix_pod(buf, config.swiglu_limit);
+  mix_pod(buf, config.rms_norm_eps);
+  mix_pod(buf, config.max_position_embeddings);
+  mix_pod(buf, config.bos_token_id);
+  mix_pod(buf, config.eos_token_id);
+  mix_pod(buf, config.pad_token_id);
+  mix_pod(buf, config.image_token_id);
+  mix_pod(buf, config.n_routed_experts);
+  mix_pod(buf, config.n_shared_experts);
+  mix_pod(buf, config.num_experts_per_tok);
+  mix_str(buf, config.scoring_func);
+  mix_pod(buf, config.expert_gating_func);
+  const std::uint8_t ntk = config.norm_topk_prob ? 1 : 0;
+  mix_pod(buf, ntk);
+  mix_pod(buf, config.routed_scaling_factor);
+  mix_pod(buf, config.sliding_window);
+  mix_pod(buf, config.compress_rope_theta);
+  mix_str(buf, config.yarn.type);
+  mix_pod(buf, config.yarn.theta);
+  mix_pod(buf, config.yarn.factor);
+  mix_pod(buf, config.yarn.beta_fast);
+  mix_pod(buf, config.yarn.beta_slow);
+  mix_pod(buf, config.yarn.original_max_position_embeddings);
+  mix_vec(buf, config.compress_ratios);
+  mix_vec(buf, config.kv_source_layer_ids);
+  mix_vec(buf, config.index_source_layer_ids);
+  mix_pod(buf, config.index_n_heads);
+  mix_pod(buf, config.index_head_dim);
+  mix_pod(buf, config.index_topk);
+  mix_pod(buf, config.candidate_source_layer_id);
+  mix_pod(buf, config.candidate_topk_blocks);
+  mix_pod(buf, config.candidate_block_size);
+  mix_pod(buf, config.hc_mult);
+  mix_pod(buf, config.hc_sinkhorn_iters);
+  mix_pod(buf, config.hc_eps);
+  mix_vec(buf, config.engram_layer_ids);
+  mix_vec(buf, config.engram_num_embeddings);
+  mix_pod(buf, config.engram_max_ngram_size);
+  mix_pod(buf, config.engram_vocab_size);
+  mix_pod(buf, config.engram_n_heads);
+  mix_pod(buf, config.engram_head_dim);
+  mix_pod(buf, config.engram_pad_token_id);
+  mix_pod(buf, config.engram_compressed_vocab_size);
+  mix_vec(buf, config.gguf_engram_multipliers);
+  mix_vec(buf, config.gguf_engram_primes);
+  mix_vec(buf, config.gguf_engram_offsets);
+  mix_vec(buf, config.gguf_engram_token_map);
+  return sha256_bytes(buf.data(), buf.size());
+}
+
+std::string infer_deepseek_weight_precision(const GgufPack& pack) {
+  bool has_iq2_xxs = false;
+  bool has_iq3_or_iq2s = false;
+  bool has_iq4_nl = false;
+  bool has_mxfp4 = false;
+  bool has_q8_0 = false;
+  for (const auto& t : pack.tensors) {
+    if (t.name.find("_exps.") != std::string::npos) {
+      if (t.type == GgmlType::IQ2_XXS) has_iq2_xxs = true;
+      else if (t.type == GgmlType::IQ3_XXS || t.type == GgmlType::IQ3_S || t.type == GgmlType::IQ2_S) {
+        has_iq3_or_iq2s = true;
+      } else if (t.type == GgmlType::MXFP4) {
+        has_mxfp4 = true;
+      }
+    }
+    if (t.type == GgmlType::IQ4_NL) has_iq4_nl = true;
+    if (t.type == GgmlType::Q8_0) has_q8_0 = true;
+  }
+
+  if (pack.config.schema_kind == GgufSchemaKind::SchemaB_Ple || has_iq3_or_iq2s || has_iq4_nl) {
+    return "mix_iq4nl_ple_mxfp4_iq3_iq2s";
+  }
+  if (has_iq2_xxs) return "iq2_xxs_experts_q8_engram_q8_dense";
+  if (has_mxfp4 && has_q8_0) return "mxfp4_experts_q8_engram_q8_dense";
+  if (has_mxfp4) return "mxfp4_experts";
+  if (has_q8_0) return "q8_0";
+  if (!pack.tensors.empty()) {
+    const GgmlTypeTraits* tr = ggml_type_traits(pack.tensors.front().type);
+    if (tr && tr->name) return std::string("gguf_") + tr->name;
+  }
+  return "gguf_unknown";
+}
+
+ExpectedGgufPackPin to_deepseek_pack_pin(const ingine::model::CheckpointPinSpec& spec,
+                                         std::string_view pack_id,
+                                         GgufSchemaKind expected_schema,
+                                         DeepSeekVariant expected_variant,
+                                         std::uint64_t expected_tensor_count) {
+  ExpectedGgufPackPin pin;
+  pin.pack_id = std::string(pack_id);
+  pin.expected_schema = expected_schema;
+  pin.expected_variant = expected_variant;
+  pin.expected_tensor_count = expected_tensor_count;
+  pin.shards.reserve(spec.shards.size());
+  for (const auto& s : spec.shards) {
+    ExpectedShardPin sp;
+    sp.filename = s.filename;
+    sp.bytes = s.byte_size;
+    sp.sha256 = sha256_bytes_to_hex(s.sha256);
+    pin.shards.push_back(std::move(sp));
+  }
+  return pin;
+}
+
+ingine::model::BackendCapabilities deepseek_capabilities(const DeepSeekV41Config& config,
+                                                         int max_supported_batch) {
+  if (config.variant != DeepSeekVariant::BaseV41Flash) {
+    throw std::invalid_argument("deepseek-v41-flash backend requires BaseV41Flash config (dflash MTP is auxiliary)");
+  }
+  std::string cfg_err;
+  if (!config.validate(&cfg_err)) {
+    throw std::invalid_argument("deepseek-v41-flash invalid config: " + cfg_err);
+  }
+  ingine::model::BackendCapabilities caps;
+  caps.family = ingine::model::ModelFamily::DeepSeekV4;
+  caps.backend_name = "deepseek-v41-flash";
+  caps.architecture = "DeepseekV41ForCausalLM";
+  caps.supports_text = true;
+  caps.supports_images = false;
+  caps.supports_speculation = false;
+  caps.supports_continuous_batching = max_supported_batch > 1;
+  caps.max_supported_batch = max_supported_batch > 0 ? max_supported_batch : 1;
+  caps.supports_prefix_cache = true;
+  caps.supports_host_park = false;
+  caps.supports_weight_parking = false;
+  caps.supports_tiered_residency = true;
+  caps.supports_disk_checkpoint = false;
+  caps.supports_persona_hooks = false;
+  caps.supports_ablation = false;
+  caps.supports_logit_capture = true;
+  caps.supports_mtp = false;
+  caps.supported_gears = {"moe_tiered_v1"};
+  caps.supported_kv_cache_modes = {"csa_window128_bf16"};
+  if (config.schema_kind == GgufSchemaKind::SchemaB_Ple) {
+    caps.supported_quant_layouts = {"mix_iq4nl_ple_mxfp4_iq3_iq2s"};
+  } else {
+    caps.supported_quant_layouts = {"mxfp4_experts_q8_engram_q8_dense", "iq2_xxs_experts_q8_engram_q8_dense"};
+  }
+  if (config.image_token_id >= 0) {
+    caps.media_token_ids = {config.image_token_id};
+  }
+  caps.vocab_size = config.vocab_size;
+  caps.max_position_embeddings = static_cast<int>(config.max_position_embeddings);
+  return caps;
+}
+
+void validate_deepseek_runtime_options(const DeepSeekV41Config& config,
+                                       const ingine::model::RuntimeOptions& options) {
+  const auto caps = deepseek_capabilities(config);
+  ingine::model::validate_runtime_options_against_capabilities(caps, options);
+
+  if (options.kv_fp8) {
+    throw std::invalid_argument("deepseek-v41-flash does not support kv_fp8");
+  }
+  if (options.kv_q4) {
+    throw std::invalid_argument("deepseek-v41-flash does not support kv_q4");
+  }
+  if (options.kv_paged) {
+    throw std::invalid_argument("deepseek-v41-flash does not support generic paged full-KV mode (uses CSA window128+compressed KV)");
+  }
+  if (options.kv_vram_mb != 0 || !options.kv_swap_dir.empty()) {
+    throw std::invalid_argument("deepseek-v41-flash does not support generic kv_vram_mb or kv_swap_dir options");
+  }
+  if (options.park_mb > 0) {
+    throw std::invalid_argument("deepseek-v41-flash does not support conversation parking yet");
+  }
+  if (options.max_kv_tokens != 0) {
+    throw std::invalid_argument("deepseek-v41-flash does not support max_kv_tokens shared pool");
+  }
+  if (options.offload_vram_mb < 0 || options.offload_ram_mb < 0) {
+    throw std::invalid_argument("deepseek-v41-flash offload budgets must be non-negative");
+  }
+  if (!options.expert_ranking.empty() || !options.dump_router_stats.empty()) {
+    throw std::invalid_argument("deepseek-v41-flash Phase 0 host adapter does not support router dump/ranking files");
+  }
+  if (!options.refusal_map.empty()) {
+    throw std::invalid_argument("deepseek-v41-flash does not support refusal_map hooks");
+  }
+}
+
+ingine::model::CheckpointIdentity make_deepseek_checkpoint_identity(
+    const GgufPack& pack,
+    const DeepSeekBackendProfileOptions& profile) {
+  ingine::model::CheckpointIdentity cid;
+  cid.format = pack.shards.empty() ? ingine::model::CheckpointFormat::Unknown
+                                   : ingine::model::CheckpointFormat::Gguf;
+  cid.schema_variant = deepseek_schema_variant_name(pack.config.schema_kind);
+  cid.model_id = profile.model_id;
+  if (cid.model_id.empty()) {
+    auto it = pack.kv.find("general.name");
+    if (it != pack.kv.end() && it->second.kind == GgufKvEntry::Kind::String && !it->second.str.empty()) {
+      cid.model_id = it->second.str;
+    } else if (!pack.shards.empty()) {
+      cid.model_id = fs::path(pack.shards.front().path).stem().string();
+    } else {
+      cid.model_id = "deepseek-v41-flash";
+    }
+  }
+  cid.revision = profile.revision;
+  cid.shard_count = static_cast<std::uint32_t>(pack.shards.size());
+  if (profile.config_sha256.has_value()) cid.config_sha256 = *profile.config_sha256;
+  if (profile.tokenizer_sha256.has_value()) cid.tokenizer_sha256 = *profile.tokenizer_sha256;
+  if (profile.chat_template_sha256.has_value()) {
+    cid.chat_template_sha256 = *profile.chat_template_sha256;
+  } else if (!pack.chat_template.empty()) {
+    const std::string ct_hex = sha256_bytes(pack.chat_template.data(), pack.chat_template.size());
+    cid.chat_template_sha256 = ingine::model::parse_sha256_hex(ct_hex);
+  }
+
+  // Recompute live weight manifest digest so in-memory tensor/shard/config mutations revoke
+  // reuse fail-closed instead of honoring stale verification fields.
+  const std::string live_manifest_hex = compute_weight_manifest_sha256(pack);
+  bool manifest_ok = !pack.shards.empty() && !pack.tensors.empty() &&
+                     pack.config.variant == DeepSeekVariant::BaseV41Flash &&
+                     !cid.schema_variant.empty() &&
+                     pack.config.validate(nullptr) &&
+                     pack.weight_manifest_sha256 == live_manifest_hex;
+  if (manifest_ok) {
+    try {
+      cid.weight_manifest_sha256 = ingine::model::parse_sha256_hex(live_manifest_hex);
+      manifest_ok = !is_zero_digest(cid.weight_manifest_sha256);
+    } catch (const std::invalid_argument&) {
+      manifest_ok = false;
+      cid.weight_manifest_sha256 = {};
+    }
+  }
+  cid.weight_manifest_verified = manifest_ok;
+
+  if (manifest_ok && pack.is_verified_for_reuse()) {
+    try {
+      const auto set_sha = ingine::model::parse_sha256_hex(pack.shard_set_sha256);
+      if (!is_zero_digest(set_sha)) {
+        cid.shard_set_sha256 = set_sha;
+        cid.shard_digests_verified = true;
+        cid.verification_level = ingine::model::VerificationLevel::PinnedVerified;
+        return cid;
+      }
+    } catch (const std::invalid_argument&) {
+    }
+  }
+
+  cid.shard_digests_verified = false;
+  cid.shard_set_sha256 = {};
+  cid.verification_level = (!pack.shards.empty() && !pack.tensors.empty())
+                               ? ingine::model::VerificationLevel::HeadersOnly
+                               : ingine::model::VerificationLevel::Unverified;
+  return cid;
+}
+
+ingine::model::BackendStateIdentity make_deepseek_state_identity(
+    const GgufPack& pack,
+    const DeepSeekBackendProfileOptions& profile,
+    const ingine::model::RuntimeOptions& options) {
+  validate_deepseek_runtime_options(pack.config, options);
+  const auto caps = deepseek_capabilities(pack.config);
+  if (!contains_string(caps.supported_gears, profile.gear)) {
+    throw std::invalid_argument("deepseek-v41-flash unsupported gear: '" + profile.gear + "'");
+  }
+  if (!contains_string(caps.supported_kv_cache_modes, profile.kv_cache_mode)) {
+    throw std::invalid_argument("deepseek-v41-flash unsupported kv_cache_mode: '" + profile.kv_cache_mode + "'");
+  }
+  if (profile.act_dtype == ingine::model::ActivationDtype::Unknown) {
+    throw std::invalid_argument("deepseek-v41-flash requires explicit non-Unknown ActivationDtype");
+  }
+  if (profile.router_bias_mode.empty()) {
+    throw std::invalid_argument("deepseek-v41-flash requires non-empty router_bias_mode");
+  }
+
+  const std::string eff_weight_prec =
+      profile.weight_precision.empty() ? infer_deepseek_weight_precision(pack) : profile.weight_precision;
+  const std::string cfg_hex = deepseek_config_fingerprint_hex(pack.config);
+
+  ingine::model::BackendStateIdentity id;
+  id.family = ingine::model::ModelFamily::DeepSeekV4;
+  id.backend_name = "deepseek-v41-flash";
+  id.checkpoint = make_deepseek_checkpoint_identity(pack, profile);
+  id.state_layout_id = "dsv41_csa_w128_hc4_" +
+                       std::string(id.checkpoint.schema_variant.empty() ? "unknown" : id.checkpoint.schema_variant) +
+                       "_v1";
+  id.act_dtype = profile.act_dtype;
+  id.numeric_abi = std::string("act=") + ingine::model::to_string(profile.act_dtype) +
+                   ";weight=" + eff_weight_prec +
+                   ";accum=fp32;kv=" + profile.kv_cache_mode +
+                   ";bias=" + profile.router_bias_mode +
+                   ";dense_fp8=" + (options.dense_fp8 ? "1" : "0") +
+                   ";vram_mb=" + std::to_string(options.offload_vram_mb) +
+                   ";ram_mb=" + std::to_string(options.offload_ram_mb);
+  id.weight_precision = eff_weight_prec;
+  id.kv_format = "csa_window128_compressed_r2r1_idx512";
+  id.kv_cache_mode = profile.kv_cache_mode;
+  id.gear = profile.gear;
+  id.max_ctx = options.max_ctx;
+  id.prefill_chunk = options.prefill_chunk;
+  id.spec_enabled = false;
+  id.mtp_enabled = false;
+  id.media_enabled = false;
+  id.persona_key = 0;
+  id.persona_fingerprint.clear();
+  id.cache_namespace = profile.cache_namespace;
+  id.rendering_fingerprint = profile.rendering_fingerprint.empty() ? "deepseek_v41_dsml_nothink_v1"
+                                                                   : profile.rendering_fingerprint;
+  id.family_state_fingerprint =
+      "cfg=" + cfg_hex + ";bias=" + profile.router_bias_mode + ";schema=" + id.checkpoint.schema_variant;
+  return id;
+}
+
+ingine::model::WorkerProfile make_deepseek_worker_profile(
+    const GgufPack& pack,
+    const DeepSeekBackendProfileOptions& profile,
+    const ingine::model::RuntimeOptions& options) {
+  const auto id = make_deepseek_state_identity(pack, profile, options);
+  ingine::model::WorkerProfile wp;
+  wp.family = ingine::model::ModelFamily::DeepSeekV4;
+  wp.model_id = id.checkpoint.model_id;
+  wp.gear = id.gear;
+  wp.kv_cache_mode = id.kv_cache_mode;
+  wp.tokenizer_format = "deepseek_v41_3stage_bpe";
+  wp.chat_template_family = "deepseek_v41_dsml";
+  wp.max_ctx = options.max_ctx;
+  wp.max_batch = std::max(1, options.max_batch);
+  wp.capabilities = deepseek_capabilities(pack.config, options.max_batch);
+  wp.state_identity = id;
+  return wp;
+}
+
+ingine::model::ResidencyReport make_deepseek_residency_report(
+    const GgufPack& pack,
+    std::uint64_t vram_budget_bytes,
+    std::uint64_t kv_workspace_reserve_bytes) {
+  const DeepSeekResidencyReport drep =
+      estimate_residency(pack, vram_budget_bytes, kv_workspace_reserve_bytes);
+  ingine::model::ResidencyReport rep;
+  rep.weights_device_bytes = drep.vram_fixed_dense.bytes + drep.vram_hot_routed_experts.bytes;
+  rep.cache_device_bytes = drep.vram_kv_workspace_reserve.bytes;
+  rep.device_bytes = rep.weights_device_bytes + rep.cache_device_bytes;
+  rep.host_ram_bytes = drep.host_ram_cold_routed_experts.bytes;
+  rep.mmap_bytes = drep.nvme_mmap_engram.bytes;
+  rep.nvme_swap_bytes = 0;
+  rep.process_rss_bytes = 0;
+  rep.state_device_bytes = 0;
+  return rep;
+}
+
+ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
+    const GgufPack& pack,
+    const DeepSeekBackendProfileOptions& profile,
+    int max_ctx,
+    int max_batch) {
+  ingine::model::AdmissionEstimate est;
+  if (max_ctx <= 0 || max_batch <= 0) {
+    est.fits_current_budget = false;
+    est.reason = "max_ctx and max_batch must be positive";
+    return est;
+  }
+  const auto rep = make_deepseek_residency_report(
+      pack, profile.vram_budget_bytes, profile.kv_workspace_reserve_bytes);
+  est.required_device_bytes = rep.device_bytes;
+  est.required_host_ram_bytes = rep.host_ram_bytes;
+  est.required_mmap_bytes = rep.mmap_bytes;
+  est.required_nvme_swap_bytes = rep.nvme_swap_bytes;
+
+  const bool ctx_ok = max_ctx <= static_cast<int>(pack.config.max_position_embeddings);
+  const bool vram_ok = est.required_device_bytes <= profile.vram_budget_bytes;
+  const bool ram_ok = est.required_host_ram_bytes <= profile.host_ram_budget_bytes;
+  est.fits_current_budget = ctx_ok && vram_ok && ram_ok;
+  if (!ctx_ok) {
+    est.reason = "requested max_ctx exceeds model max_position_embeddings";
+  } else if (!vram_ok) {
+    est.reason = "required dense+KV VRAM exceeds configured vram_budget_bytes";
+  } else if (!ram_ok) {
+    est.reason = "required cold routed experts exceed configured host_ram_budget_bytes";
+  } else {
+    est.reason = "fits_tiered_vram_host_mmap_budget";
+  }
+  return est;
+}
+
+// --- DeepSeekSession ---
+
+DeepSeekSession::DeepSeekSession(ingine::model::BackendStateIdentity identity,
+                                 const DeepSeekV41Config& config)
+    : identity_(std::move(identity)), vocab_size_(config.vocab_size) {
+  if (!config.gguf_engram_token_map.empty()) {
+    std::string err;
+    if (!engram_.init_from_config(config, &err)) {
+      throw std::invalid_argument("DeepSeekSession failed to initialize EngramHashSession: " + err);
+    }
+    has_engram_ = true;
+  }
+}
+
+void DeepSeekSession::reset() {
+  committed_tokens_.clear();
+  committed_token_mask_.clear();
+  checkpoints_.clear();
+  last_engram_hashes_bytes_ = 0;
+  if (has_engram_) engram_.reset();
+}
+
+std::size_t DeepSeekSession::state_bytes() const noexcept {
+  const std::size_t tok_bytes = committed_tokens_.size() * sizeof(std::int32_t);
+  const std::size_t mask_bytes = committed_token_mask_.size() * sizeof(std::uint8_t);
+  const std::size_t cp_bytes = checkpoints_.size() * sizeof(SavedCheckpoint);
+  return tok_bytes + mask_bytes + cp_bytes + last_engram_hashes_bytes_;
+}
+
+std::size_t DeepSeekSession::restorable_prefix_len(std::size_t max_prefix_len) const noexcept {
+  const std::size_t tip = committed_tokens_.size();
+  if (tip == 0 || max_prefix_len == 0) return 0;
+  if (max_prefix_len >= tip) return tip;
+  std::size_t best = 0;
+  for (const auto& cp : checkpoints_) {
+    if (cp.token_count > 0 && cp.token_count <= max_prefix_len && cp.token_count < tip &&
+        cp.token_count > best) {
+      best = cp.token_count;
+    }
+  }
+  return best;
+}
+
+void DeepSeekSession::truncate(std::size_t new_token_count) {
+  const std::size_t tip = committed_tokens_.size();
+  if (new_token_count > tip) {
+    throw std::out_of_range("DeepSeekSession::truncate past committed token length");
+  }
+  if (new_token_count == tip) return;
+  if (new_token_count == 0) {
+    reset();
+    return;
+  }
+  auto it = std::find_if(checkpoints_.begin(), checkpoints_.end(), [&](const SavedCheckpoint& cp) {
+    return cp.token_count == new_token_count;
+  });
+  if (it == checkpoints_.end() || it->prefix_digest_sha256 != compute_prefix_digest(new_token_count)) {
+    throw std::logic_error(
+        "DeepSeekSession::truncate requires a saved CSA/window checkpoint at target prefix length");
+  }
+  committed_tokens_.resize(new_token_count);
+  committed_token_mask_.resize(new_token_count);
+  if (has_engram_) engram_.truncate(new_token_count);
+  checkpoints_.erase(
+      std::remove_if(checkpoints_.begin(), checkpoints_.end(),
+                     [&](const SavedCheckpoint& cp) { return cp.token_count > new_token_count; }),
+      checkpoints_.end());
+}
+
+bool DeepSeekSession::commit_tokens(std::span<const std::int32_t> token_ids,
+                                    std::span<const std::uint8_t> token_mask,
+                                    std::vector<std::int64_t>* out_engram_hashes,
+                                    std::string* err) {
+  if (!token_mask.empty() && token_mask.size() != token_ids.size()) {
+    if (err) *err = "DeepSeekSession::commit_tokens: token_mask size mismatch";
+    return false;
+  }
+  for (std::size_t i = 0; i < token_ids.size(); ++i) {
+    const std::int32_t tid = token_ids[i];
+    if (tid < 0 || (vocab_size_ > 0 && tid >= vocab_size_)) {
+      if (err) *err = "DeepSeekSession::commit_tokens: token id out of vocab range";
+      return false;
+    }
+  }
+  if (token_ids.empty()) {
+    if (out_engram_hashes) out_engram_hashes->clear();
+    return true;
+  }
+
+  std::vector<std::int64_t> step_hashes;
+  if (has_engram_) {
+    const std::uint8_t* mask_ptr = token_mask.empty() ? nullptr : token_mask.data();
+    if (!engram_.step(token_ids.data(), mask_ptr, token_ids.size(), &step_hashes, err)) {
+      return false;
+    }
+    last_engram_hashes_bytes_ = step_hashes.size() * sizeof(std::int64_t);
+  }
+  committed_tokens_.insert(committed_tokens_.end(), token_ids.begin(), token_ids.end());
+  if (token_mask.empty()) {
+    committed_token_mask_.insert(committed_token_mask_.end(), token_ids.size(), 1U);
+  } else {
+    committed_token_mask_.insert(committed_token_mask_.end(), token_mask.begin(), token_mask.end());
+  }
+  if (out_engram_hashes) *out_engram_hashes = std::move(step_hashes);
+  return true;
+}
+
+std::size_t DeepSeekSession::save_checkpoint() {
+  const std::size_t len = committed_tokens_.size();
+  if (len == 0) return 0;
+  for (const auto& cp : checkpoints_) {
+    if (cp.token_count == len) return len;
+  }
+  checkpoints_.push_back(SavedCheckpoint{len, compute_prefix_digest(len)});
+  std::sort(checkpoints_.begin(), checkpoints_.end(),
+            [](const SavedCheckpoint& a, const SavedCheckpoint& b) {
+              return a.token_count < b.token_count;
+            });
+  return len;
+}
+
+void DeepSeekSession::clear_checkpoints() { checkpoints_.clear(); }
+
+std::vector<std::size_t> DeepSeekSession::saved_checkpoint_lengths() const {
+  std::vector<std::size_t> out;
+  out.reserve(checkpoints_.size());
+  for (const auto& cp : checkpoints_) out.push_back(cp.token_count);
+  return out;
+}
+
+std::string DeepSeekSession::compute_prefix_digest(std::size_t len) const {
+  std::vector<std::uint8_t> buf;
+  buf.reserve(len * (sizeof(std::int32_t) + sizeof(std::uint8_t)));
+  if (len > 0) {
+    mix_bytes(buf, committed_tokens_.data(), len * sizeof(std::int32_t));
+    mix_bytes(buf, committed_token_mask_.data(), len * sizeof(std::uint8_t));
+  }
+  return sha256_bytes(buf.data(), buf.size());
+}
+
+// --- DeepSeekHostBackend ---
+
+DeepSeekHostBackend::DeepSeekHostBackend(GgufPack pack,
+                                         ingine::model::RuntimeOptions options,
+                                         DeepSeekBackendProfileOptions profile)
+    : pack_(std::move(pack)),
+      options_(std::move(options)),
+      profile_(std::move(profile)),
+      capabilities_(deepseek_capabilities(pack_.config, options_.max_batch)),
+      state_identity_(make_deepseek_state_identity(pack_, profile_, options_)),
+      worker_profile_(make_deepseek_worker_profile(pack_, profile_, options_)),
+      residency_(make_deepseek_residency_report(
+          pack_, profile_.vram_budget_bytes, profile_.kv_workspace_reserve_bytes)) {
+  const int nslots = std::max(1, options_.max_batch);
+  slots_.resize(static_cast<std::size_t>(nslots));
+  for (auto& slot : slots_) {
+    slot.session = std::make_unique<DeepSeekSession>(state_identity_, pack_.config);
+  }
+}
+
+std::string DeepSeekHostBackend::model_id() const { return state_identity_.checkpoint.model_id; }
+
+int DeepSeekHostBackend::max_model_len() const { return options_.max_ctx; }
+
+std::string DeepSeekHostBackend::offload_summary() const {
+  char buf[256];
+  std::snprintf(buf, sizeof(buf),
+                "deepseek-v41-flash tiered residency: device=%.2f GiB, host_ram=%.2f GiB, mmap=%.2f GiB",
+                static_cast<double>(residency_.device_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(residency_.host_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(residency_.mmap_bytes) / (1024.0 * 1024.0 * 1024.0));
+  return buf;
+}
+
+int DeepSeekHostBackend::max_batch_size() const { return std::max(1, options_.max_batch); }
+
+bool DeepSeekHostBackend::can_admit_slot(int prompt_tokens, int max_new_tokens) const {
+  if (prompt_tokens <= 0 || max_new_tokens <= 0 || prompt_tokens >= options_.max_ctx) return false;
+  for (const auto& s : slots_) {
+    if (!s.in_use) return true;
+  }
+  return false;
+}
+
+void DeepSeekHostBackend::validate_prompt_or_throw(const ingine::model::Prompt& prompt,
+                                                   int max_new_tokens,
+                                                   const ingine::model::Sampling& sampling,
+                                                   std::span<const std::uint8_t> token_mask) const {
+  if (!token_mask.empty() && token_mask.size() != prompt.ids.size()) {
+    throw std::invalid_argument("DeepSeekHostBackend: token_mask length must equal prompt.ids length");
+  }
+  ingine::model::validate_request_against_capabilities(
+      capabilities_, options_.max_ctx, prompt, max_new_tokens, sampling);
+}
+
+ingine::model::GenerateStats DeepSeekHostBackend::generate(
+    std::span<const std::int32_t> prompt,
+    int max_new_tokens,
+    const ingine::model::Sampling& sampling,
+    std::span<const std::int32_t> stop_ids,
+    const std::function<bool(std::span<const std::int32_t>)>& on_tokens) {
+  ingine::model::Prompt p;
+  p.ids = prompt;
+  return generate(p, max_new_tokens, sampling, stop_ids, on_tokens, {});
+}
+
+ingine::model::GenerateStats DeepSeekHostBackend::generate(
+    const ingine::model::Prompt& prompt,
+    int max_new_tokens,
+    const ingine::model::Sampling& sampling,
+    std::span<const std::int32_t> stop_ids,
+    const std::function<bool(std::span<const std::int32_t>)>& on_tokens) {
+  return generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, {});
+}
+
+ingine::model::GenerateStats DeepSeekHostBackend::generate(
+    const ingine::model::Prompt& prompt,
+    int max_new_tokens,
+    const ingine::model::Sampling& sampling,
+    std::span<const std::int32_t> /*stop_ids*/,
+    const std::function<bool(std::span<const std::int32_t>)>& /*on_tokens*/,
+    const ingine::model::PrefillCallback& /*on_prefill*/) {
+  validate_prompt_or_throw(prompt, max_new_tokens, sampling, {});
+  throw std::logic_error("deepseek-v41-flash: Phase 0 CPU host scaffold has no GPU execution kernels");
+}
+
+ingine::model::GenerateStats DeepSeekHostBackend::generate_request(
+    const ingine::model::BackendRequest& req,
+    int max_new_tokens,
+    const ingine::model::Sampling& sampling,
+    std::span<const std::int32_t> /*stop_ids*/,
+    const std::function<bool(std::span<const std::int32_t>)>& /*on_tokens*/,
+    const ingine::model::PrefillCallback& /*on_prefill*/) {
+  validate_prompt_or_throw(req.prompt, max_new_tokens, sampling, req.token_mask);
+  throw std::logic_error("deepseek-v41-flash: Phase 0 CPU host scaffold has no GPU execution kernels");
+}
+
+void DeepSeekHostBackend::reset_session() {
+  for (auto& slot : slots_) {
+    slot.in_use = false;
+    if (slot.session) slot.session->reset();
+  }
+}
+
+std::unique_ptr<ingine::model::BackendSession> DeepSeekHostBackend::create_session() {
+  return std::make_unique<DeepSeekSession>(state_identity_, pack_.config);
+}
+
+ingine::model::BackendSession* DeepSeekHostBackend::acquire_session(int slot) {
+  if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size()) return nullptr;
+  slots_[static_cast<std::size_t>(slot)].in_use = true;
+  return slots_[static_cast<std::size_t>(slot)].session.get();
+}
+
+void DeepSeekHostBackend::release_session(int slot) {
+  if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size()) return;
+  slots_[static_cast<std::size_t>(slot)].in_use = false;
+}
+
+ingine::model::SessionLookupResult DeepSeekHostBackend::prepare_request_prefix(
+    const ingine::model::BackendRequest& req,
+    int slot) {
+  if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size() ||
+      !slots_[static_cast<std::size_t>(slot)].session) {
+    return ingine::model::SessionLookupResult{
+        false, 0, ingine::model::Reuse::None, "invalid_session_slot"};
+  }
+  validate_prompt_or_throw(req.prompt, 1, ingine::model::Sampling{}, req.token_mask);
+
+  std::vector<std::uint8_t> default_mask;
+  std::span<const std::uint8_t> eff_mask = req.token_mask;
+  if (eff_mask.empty()) {
+    default_mask.assign(req.prompt.ids.size(), 1U);
+    eff_mask = default_mask;
+  }
+
+  ingine::model::SessionLookupQuery q;
+  q.identity = state_identity_;
+  if (!req.cache_namespace.empty()) q.identity.cache_namespace = req.cache_namespace;
+  q.prompt_ids = req.prompt.ids;
+  q.prompt_mask = eff_mask;
+  q.images = req.prompt.images;
+  q.use_prefix_cache = req.use_prefix_cache;
+
+  return ingine::model::restore_session_prefix(*slots_[static_cast<std::size_t>(slot)].session, q);
+}
+
+void DeepSeekHostBackend::evaluate_teacher_forced(
+    const ingine::model::BackendRequest& req,
+    std::span<const int> capture_positions,
+    const ingine::model::LogitCallback& on_logits) {
+  (void)capture_positions;
+  (void)on_logits;
+  validate_prompt_or_throw(req.prompt, 1, ingine::model::Sampling{}, req.token_mask);
+  throw std::logic_error("deepseek-v41-flash: Phase 0 CPU host scaffold has no GPU execution kernels");
+}
+
+void DeepSeekHostBackend::evaluate_teacher_forced(
+    std::span<const std::int32_t> token_ids,
+    std::span<const int> capture_positions,
+    bool /*use_prefix_cache*/,
+    const ingine::model::LogitCallback& on_logits,
+    std::span<const std::uint8_t> token_mask) {
+  ingine::model::Prompt p;
+  p.ids = token_ids;
+  ingine::model::BackendRequest req;
+  req.prompt = p;
+  req.token_mask = token_mask;
+  evaluate_teacher_forced(req, capture_positions, on_logits);
+}
+
+ingine::model::AdmissionEstimate DeepSeekHostBackend::admission_estimate(int max_ctx,
+                                                                       int max_batch) const {
+  return make_deepseek_admission_estimate(pack_, profile_, max_ctx, max_batch);
+}
+
+}  // namespace ingine::model::deepseek

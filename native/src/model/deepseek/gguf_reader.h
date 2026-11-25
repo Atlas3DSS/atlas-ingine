@@ -197,8 +197,9 @@ DeepSeekResidencyReport estimate_residency(
     uint64_t vram_budget_bytes = 96ULL * 1024ULL * 1024ULL * 1024ULL,
     uint64_t kv_workspace_reserve_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL);
 
-// Pure-C++20 SHA-256 helpers (no external SSL dependency).
+// Pure-C++20 SHA-256 & manifest helpers (no external SSL dependency).
 std::string sha256_bytes(const void* data, size_t len);
 bool sha256_file(const std::string& path, std::string* hex_out, std::string* err);
+std::string compute_weight_manifest_sha256(const GgufPack& pack);
 
 }  // namespace ingine::model::deepseek

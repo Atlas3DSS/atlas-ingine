@@ -21,3 +21,9 @@ ingine_add_test(NAME deepseek_engram_ops_test
   LIBS ingine_model_deepseek_host
   LABELS deepseek cpu
   ORACLE)
+
+ingine_add_test(NAME deepseek_backend_test
+  SOURCES test_deepseek_backend.cpp
+  LIBS ingine_model_deepseek_host ingine_engine
+  LABELS deepseek backend cpu
+  TIMEOUT 300)
