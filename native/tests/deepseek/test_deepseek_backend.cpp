@@ -4,12 +4,14 @@
 
 #include <unistd.h>
 
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -584,14 +586,18 @@ int main() {
     // ResidencyReport reports actual live CPU-only host allocations; AdmissionEstimate reports projections.
     {
       const auto rep_seeded = backend.residency_report();
+      const std::size_t sess_live = sess->state_bytes();
       ck.expect(rep_seeded.device_bytes == 0 && rep_seeded.weights_device_bytes == 0 &&
                     rep_seeded.state_device_bytes == 0 && rep_seeded.cache_device_bytes == 0 &&
                     rep_seeded.mmap_bytes == 0 && rep_seeded.nvme_swap_bytes == 0 &&
-                    rep_seeded.host_ram_bytes == sess->state_bytes() &&
-                    rep_seeded.host_ram_bytes > 0 && rep_seeded.process_rss_bytes > 0,
-                "CPU-only residency_report() reports zero GPU/mmap bytes and exact live host session bytes + RSS");
+                    rep_seeded.host_ram_bytes == sess_live &&
+                    rep_seeded.host_ram_bytes > sess->engram_session().allocated_bytes() &&
+                    rep_seeded.process_rss_bytes > 0,
+                "CPU-only residency_report() reports zero GPU/mmap bytes and exact live host + Engram bytes + RSS");
 
       const auto est = backend.admission_estimate(65536, 1);
+      const auto est_batch2 = backend.admission_estimate(4096, 2);
+      const auto est_free_batch2 = ds::make_deepseek_admission_estimate(verified_a, prof_a, 4096, 2);
       const auto est_huge = backend.admission_estimate(2000000, 1);
       auto prof_tight = prof_a;
       prof_tight.vram_budget_bytes = 1024;
@@ -604,32 +610,115 @@ int main() {
       ck.expect(est.required_device_bytes == exp_dev &&
                     est.required_mmap_bytes == (34ULL * 100ULL + 34ULL * 120ULL) &&
                     est.fits_current_budget && !est_huge.fits_current_budget &&
-                    !est_tight.fits_current_budget,
-                "admission_estimate() exposes projected tiered VRAM/mmap requirements and rejects oversubscribed ctx/VRAM");
+                    !est_tight.fits_current_budget &&
+                    !est_batch2.fits_current_budget && !est_free_batch2.fits_current_budget,
+                "admission_estimate() exposes projected tiered VRAM/mmap requirements and rejects unsupported max_batch=2, ctx, or tight VRAM");
     }
 
-    // Exclusive slot ownership across acquire_session / can_admit_slot / release_session / reset_session.
+    // Quiescent reset_session() & exclusive slot ownership lifecycle (no stolen lease across A->reset->B->A-release->C).
     {
-      ck.expect(!backend.can_admit_slot(1, 1), "can_admit_slot is false while slot 0 is occupied");
+      ck.expect(!backend.can_admit_slot(1, 1), "can_admit_slot is false while A holds slot 0");
       ck.expect(backend.acquire_session(0) == nullptr,
-                "second acquire_session(0) before release_session(0) returns nullptr");
+                "second acquire_session(0) while A holds slot 0 returns nullptr");
       ck.expect(backend.acquire_session(-1) == nullptr && backend.acquire_session(1) == nullptr,
                 "out-of-bounds acquire_session returns nullptr");
 
-      backend.release_session(0);
-      ck.expect(backend.can_admit_slot(1, 1), "can_admit_slot returns true after release_session(0)");
-      auto* reacquired = dynamic_cast<ds::DeepSeekSession*>(backend.acquire_session(0));
-      ck.expect(reacquired == sess && reacquired->committed_tokens().size() == 2,
-                "re-acquired slot 0 preserves committed prefix after release");
-      ck.expect(backend.acquire_session(0) == nullptr,
-                "re-acquired occupied slot 0 again rejects duplicate acquire");
+      bool reset_threw = false;
+      try {
+        backend.reset_session();
+      } catch (const std::logic_error&) {
+        reset_threw = true;
+      }
+      ck.expect(reset_threw && !backend.can_admit_slot(1, 1) &&
+                    sess->committed_tokens().size() == 2 &&
+                    backend.acquire_session(0) == nullptr,
+                "reset_session() throws std::logic_error while slot 0 is occupied and preserves A's lease and state");
 
+      backend.release_session(0);
       backend.reset_session();
       const auto rep_cleared = backend.residency_report();
-      ck.expect(rep_cleared.host_ram_bytes == 0 && backend.can_admit_slot(1, 1) &&
-                    backend.acquire_session(0) != nullptr && sess->committed_tokens().empty(),
-                "reset_session() clears state_bytes(), frees host_ram_bytes, and releases exclusive slot");
+      const std::size_t expected_base_engram = sess->engram_session().allocated_bytes();
+      ck.expect(expected_base_engram > 0 &&
+                    rep_cleared.host_ram_bytes == expected_base_engram &&
+                    sess->state_bytes() == expected_base_engram &&
+                    sess->committed_tokens().empty() &&
+                    rep_cleared.device_bytes == 0 && rep_cleared.mmap_bytes == 0,
+                "quiescent reset_session() frees turn buffers and honestly reports remaining static Engram owned bytes");
+
+      auto* sess_b = dynamic_cast<ds::DeepSeekSession*>(backend.acquire_session(0));
+      ck.expect(sess_b == sess && sess_b->committed_tokens().empty(),
+                "B acquires quiescent reset slot 0");
+      ck.expect(backend.acquire_session(0) == nullptr,
+                "C cannot acquire slot 0 while B holds it");
       backend.release_session(0);
+    }
+
+    // Deterministic owned state_bytes(): 1x64 chunk vs 64x1 single-token commits (out_engram_hashes=nullptr) + concurrent reader test.
+    {
+      ds::DeepSeekHostBackend b_chunk(verified_a, rt_ok, prof_a);
+      ds::DeepSeekHostBackend b_step(verified_a, rt_ok, prof_a);
+      auto* s_chunk = dynamic_cast<ds::DeepSeekSession*>(b_chunk.acquire_session(0));
+      auto* s_step = dynamic_cast<ds::DeepSeekSession*>(b_step.acquire_session(0));
+
+      std::vector<int32_t> tok64(64);
+      std::vector<uint8_t> mask64(64, 1U);
+      for (std::size_t i = 0; i < 64; ++i) {
+        tok64[i] = static_cast<int32_t>(i % 128);
+        if (i == 17) mask64[i] = 0U;
+      }
+
+      ck.expect(s_chunk->commit_tokens(tok64, mask64, nullptr, &err),
+                "commit 64 tokens in one chunk");
+      for (std::size_t i = 0; i < 64; ++i) {
+        ck.expect(s_step->commit_tokens(std::span<const int32_t>(&tok64[i], 1),
+                                        std::span<const uint8_t>(&mask64[i], 1), nullptr, &err),
+                  "commit 1-token step");
+      }
+      const std::size_t min_expected = 64 * sizeof(int32_t) + 64 * sizeof(uint8_t) +
+                                       s_chunk->engram_session().allocated_bytes();
+      const std::size_t chunk_bytes = s_chunk->state_bytes();
+      ck.expect(chunk_bytes == s_step->state_bytes() &&
+                    chunk_bytes >= min_expected &&
+                    b_chunk.residency_report().host_ram_bytes == chunk_bytes &&
+                    b_step.residency_report().host_ram_bytes == chunk_bytes,
+                "1x64 chunk and 64x1 steps yield identical owned state_bytes() including Engram buffers");
+
+      b_chunk.release_session(0);
+      b_chunk.reset_session();
+      const std::size_t post_reset_engram = s_chunk->engram_session().allocated_bytes();
+      ck.expect(s_chunk->state_bytes() == post_reset_engram && post_reset_engram > 0 &&
+                    post_reset_engram < chunk_bytes &&
+                    b_chunk.residency_report().host_ram_bytes == post_reset_engram,
+                "post-reset state_bytes() equals retained static Engram storage (< pre-reset)");
+
+      // Concurrent telemetry reader while borrower mutates session on b_chunk.
+      auto* borrower = dynamic_cast<ds::DeepSeekSession*>(b_chunk.acquire_session(0));
+      ck.expect(borrower != nullptr, "acquire borrower slot for concurrent telemetry test");
+      std::atomic<bool> done{false};
+      std::atomic<bool> bad_sample{false};
+      std::thread reader([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+          const auto rep = b_chunk.residency_report();
+          if (rep.device_bytes != 0 || rep.weights_device_bytes != 0 ||
+              rep.mmap_bytes != 0 || rep.host_ram_bytes < post_reset_engram) {
+            bad_sample.store(true, std::memory_order_release);
+          }
+        }
+      });
+      for (int iter = 0; iter < 150; ++iter) {
+        (void)borrower->commit_tokens(std::span<const int32_t>(tok64.data(), 16),
+                                      std::span<const uint8_t>(mask64.data(), 16), nullptr, &err);
+        (void)borrower->save_checkpoint();
+        (void)borrower->commit_tokens(std::span<const int32_t>(tok64.data() + 16, 16),
+                                      std::span<const uint8_t>(mask64.data() + 16, 16), nullptr, &err);
+        borrower->truncate(16);
+        borrower->reset();
+      }
+      done.store(true, std::memory_order_release);
+      reader.join();
+      b_chunk.release_session(0);
+      ck.expect(!bad_sample.load(std::memory_order_acquire),
+                "concurrent residency_report() polling sees consistent race-free telemetry");
     }
 
     // max_ctx commit enforcement on both single-step overflow and multi-token chunk overflow.

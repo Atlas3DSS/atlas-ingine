@@ -8,6 +8,7 @@
 #include "model/deepseek/gguf_reader.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -115,16 +116,19 @@ class DeepSeekSession : public ingine::model::BackendSession {
   };
 
   std::string compute_prefix_digest(std::size_t len) const;
+  std::size_t compute_owned_bytes_locked() const noexcept;
+  void reset_locked();
 
   ingine::model::BackendStateIdentity identity_;
   int32_t vocab_size_ = 0;
   std::size_t max_ctx_ = 0;
+  mutable std::mutex session_mu_;
   std::vector<std::int32_t> committed_tokens_;
   std::vector<std::uint8_t> committed_token_mask_;
   std::vector<SavedCheckpoint> checkpoints_;
   EngramHashSession engram_;
   bool has_engram_ = false;
-  std::size_t last_engram_hashes_bytes_ = 0;
+  std::atomic<std::size_t> owned_bytes_{0};
 };
 
 // Phase 0 CPU host ModelBackend adapter implementing capability admission, verified identity,

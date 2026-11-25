@@ -438,6 +438,7 @@ ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
     est.reason = "max_ctx and max_batch must be positive";
     return est;
   }
+  const auto caps = deepseek_capabilities(pack.config);
   const DeepSeekResidencyReport drep =
       estimate_residency(pack, profile.vram_budget_bytes, profile.kv_workspace_reserve_bytes);
   est.required_device_bytes = drep.vram_fixed_dense.bytes + drep.vram_hot_routed_experts.bytes +
@@ -446,11 +447,16 @@ ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
   est.required_mmap_bytes = drep.nvme_mmap_engram.bytes;
   est.required_nvme_swap_bytes = 0;
 
+  const bool batch_ok =
+      (max_batch == 1) || (caps.supports_continuous_batching && max_batch <= caps.max_supported_batch);
   const bool ctx_ok = max_ctx <= static_cast<int>(pack.config.max_position_embeddings);
   const bool vram_ok = est.required_device_bytes <= profile.vram_budget_bytes;
   const bool ram_ok = est.required_host_ram_bytes <= profile.host_ram_budget_bytes;
-  est.fits_current_budget = ctx_ok && vram_ok && ram_ok;
-  if (!ctx_ok) {
+  est.fits_current_budget = batch_ok && ctx_ok && vram_ok && ram_ok;
+  if (!batch_ok) {
+    est.reason = "requested max_batch exceeds supported backend max_supported_batch (" +
+                 std::to_string(caps.max_supported_batch) + ")";
+  } else if (!ctx_ok) {
     est.reason = "requested max_ctx exceeds model max_position_embeddings";
   } else if (!vram_ok) {
     est.reason = "required dense+KV VRAM exceeds configured vram_budget_bytes";
@@ -482,24 +488,44 @@ DeepSeekSession::DeepSeekSession(ingine::model::BackendStateIdentity identity,
     }
     has_engram_ = true;
   }
+  owned_bytes_.store(compute_owned_bytes_locked(), std::memory_order_release);
+}
+
+std::size_t DeepSeekSession::compute_owned_bytes_locked() const noexcept {
+  const std::size_t sso_cap = std::string().capacity();
+  std::size_t bytes = committed_tokens_.capacity() * sizeof(std::int32_t) +
+                      committed_token_mask_.capacity() * sizeof(std::uint8_t) +
+                      checkpoints_.capacity() * sizeof(SavedCheckpoint);
+  for (const auto& cp : checkpoints_) {
+    if (cp.prefix_digest_sha256.capacity() > sso_cap) {
+      bytes += cp.prefix_digest_sha256.capacity() + 1;
+    }
+  }
+  if (has_engram_) {
+    bytes += engram_.allocated_bytes();
+  }
+  return bytes;
+}
+
+void DeepSeekSession::reset_locked() {
+  std::vector<std::int32_t>().swap(committed_tokens_);
+  std::vector<std::uint8_t>().swap(committed_token_mask_);
+  std::vector<SavedCheckpoint>().swap(checkpoints_);
+  if (has_engram_) engram_.reset();
+  owned_bytes_.store(compute_owned_bytes_locked(), std::memory_order_release);
 }
 
 void DeepSeekSession::reset() {
-  committed_tokens_.clear();
-  committed_token_mask_.clear();
-  checkpoints_.clear();
-  last_engram_hashes_bytes_ = 0;
-  if (has_engram_) engram_.reset();
+  std::lock_guard<std::mutex> lock(session_mu_);
+  reset_locked();
 }
 
 std::size_t DeepSeekSession::state_bytes() const noexcept {
-  const std::size_t tok_bytes = committed_tokens_.size() * sizeof(std::int32_t);
-  const std::size_t mask_bytes = committed_token_mask_.size() * sizeof(std::uint8_t);
-  const std::size_t cp_bytes = checkpoints_.size() * sizeof(SavedCheckpoint);
-  return tok_bytes + mask_bytes + cp_bytes + last_engram_hashes_bytes_;
+  return owned_bytes_.load(std::memory_order_acquire);
 }
 
 std::size_t DeepSeekSession::restorable_prefix_len(std::size_t max_prefix_len) const noexcept {
+  std::lock_guard<std::mutex> lock(session_mu_);
   const std::size_t tip = committed_tokens_.size();
   if (tip == 0 || max_prefix_len == 0) return 0;
   if (max_prefix_len >= tip) return tip;
@@ -514,13 +540,14 @@ std::size_t DeepSeekSession::restorable_prefix_len(std::size_t max_prefix_len) c
 }
 
 void DeepSeekSession::truncate(std::size_t new_token_count) {
+  std::lock_guard<std::mutex> lock(session_mu_);
   const std::size_t tip = committed_tokens_.size();
   if (new_token_count > tip) {
     throw std::out_of_range("DeepSeekSession::truncate past committed token length");
   }
   if (new_token_count == tip) return;
   if (new_token_count == 0) {
-    reset();
+    reset_locked();
     return;
   }
   auto it = std::find_if(checkpoints_.begin(), checkpoints_.end(), [&](const SavedCheckpoint& cp) {
@@ -537,12 +564,14 @@ void DeepSeekSession::truncate(std::size_t new_token_count) {
       std::remove_if(checkpoints_.begin(), checkpoints_.end(),
                      [&](const SavedCheckpoint& cp) { return cp.token_count > new_token_count; }),
       checkpoints_.end());
+  owned_bytes_.store(compute_owned_bytes_locked(), std::memory_order_release);
 }
 
 bool DeepSeekSession::commit_tokens(std::span<const std::int32_t> token_ids,
                                     std::span<const std::uint8_t> token_mask,
                                     std::vector<std::int64_t>* out_engram_hashes,
                                     std::string* err) {
+  std::lock_guard<std::mutex> lock(session_mu_);
   if (!token_mask.empty() && token_mask.size() != token_ids.size()) {
     if (err) *err = "DeepSeekSession::commit_tokens: token_mask size mismatch";
     return false;
@@ -573,7 +602,6 @@ bool DeepSeekSession::commit_tokens(std::span<const std::int32_t> token_ids,
     if (!engram_.step(token_ids.data(), mask_ptr, token_ids.size(), &step_hashes, err)) {
       return false;
     }
-    last_engram_hashes_bytes_ = step_hashes.size() * sizeof(std::int64_t);
   }
   committed_tokens_.insert(committed_tokens_.end(), token_ids.begin(), token_ids.end());
   if (token_mask.empty()) {
@@ -581,11 +609,13 @@ bool DeepSeekSession::commit_tokens(std::span<const std::int32_t> token_ids,
   } else {
     committed_token_mask_.insert(committed_token_mask_.end(), token_mask.begin(), token_mask.end());
   }
+  owned_bytes_.store(compute_owned_bytes_locked(), std::memory_order_release);
   if (out_engram_hashes) *out_engram_hashes = std::move(step_hashes);
   return true;
 }
 
 std::size_t DeepSeekSession::save_checkpoint() {
+  std::lock_guard<std::mutex> lock(session_mu_);
   const std::size_t len = committed_tokens_.size();
   if (len == 0) return 0;
   for (const auto& cp : checkpoints_) {
@@ -596,12 +626,18 @@ std::size_t DeepSeekSession::save_checkpoint() {
             [](const SavedCheckpoint& a, const SavedCheckpoint& b) {
               return a.token_count < b.token_count;
             });
+  owned_bytes_.store(compute_owned_bytes_locked(), std::memory_order_release);
   return len;
 }
 
-void DeepSeekSession::clear_checkpoints() { checkpoints_.clear(); }
+void DeepSeekSession::clear_checkpoints() {
+  std::lock_guard<std::mutex> lock(session_mu_);
+  std::vector<SavedCheckpoint>().swap(checkpoints_);
+  owned_bytes_.store(compute_owned_bytes_locked(), std::memory_order_release);
+}
 
 std::vector<std::size_t> DeepSeekSession::saved_checkpoint_lengths() const {
+  std::lock_guard<std::mutex> lock(session_mu_);
   std::vector<std::size_t> out;
   out.reserve(checkpoints_.size());
   for (const auto& cp : checkpoints_) out.push_back(cp.token_count);
@@ -721,8 +757,14 @@ ingine::model::GenerateStats DeepSeekHostBackend::generate_request(
 
 void DeepSeekHostBackend::reset_session() {
   std::lock_guard<std::mutex> lock(slots_mu_);
+  for (const auto& slot : slots_) {
+    if (slot.in_use) {
+      throw std::logic_error(
+          "DeepSeekHostBackend::reset_session: cannot reset while a session slot is acquired; "
+          "release all slots first");
+    }
+  }
   for (auto& slot : slots_) {
-    slot.in_use = false;
     if (slot.session) slot.session->reset();
   }
 }
@@ -815,7 +857,15 @@ ingine::model::ResidencyReport DeepSeekHostBackend::residency_report() const {
 
 ingine::model::AdmissionEstimate DeepSeekHostBackend::admission_estimate(int max_ctx,
                                                                        int max_batch) const {
-  return make_deepseek_admission_estimate(pack_, profile_, max_ctx, max_batch);
+  auto est = make_deepseek_admission_estimate(pack_, profile_, max_ctx, max_batch);
+  if (est.fits_current_budget && max_batch > 1 &&
+      (!capabilities_.supports_continuous_batching ||
+       max_batch > capabilities_.max_supported_batch)) {
+    est.fits_current_budget = false;
+    est.reason = "requested max_batch exceeds supported backend max_supported_batch (" +
+                 std::to_string(capabilities_.max_supported_batch) + ")";
+  }
+  return est;
 }
 
 }  // namespace ingine::model::deepseek
