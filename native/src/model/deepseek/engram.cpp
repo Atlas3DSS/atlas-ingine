@@ -80,26 +80,36 @@ bool EngramHashSession::step(const int32_t* token_ids,
                              std::vector<int64_t>* out_hashes,
                              std::string* err) {
   if (!out_hashes) return fail(err, "EngramHashSession::step: null output");
+  if (token_map_.empty()) return fail(err, "EngramHashSession::step: session not initialized");
   if (seq_len == 0) {
     out_hashes->clear();
     return true;
   }
   if (!token_ids) return fail(err, "EngramHashSession::step: null token_ids");
-  if (token_map_.empty()) return fail(err, "EngramHashSession::step: session not initialized");
 
-  const size_t n_layers = layer_ids_.size();
-  const int32_t n_prev = max_ngram_size_ - 1;
-  const size_t n_cols = static_cast<size_t>(n_prev) * static_cast<size_t>(n_heads_);
-  out_hashes->resize(seq_len * n_layers * n_cols);
-
+  // Pre-validate full chunk before computing or mutating rolling history / output (atomic on failure).
+  std::vector<int32_t> chunk_cids(seq_len);
+  std::vector<uint8_t> chunk_valid(seq_len);
   for (size_t t = 0; t < seq_len; ++t) {
     const int32_t raw_tok = token_ids[t];
     if (raw_tok < 0 || static_cast<size_t>(raw_tok) >= token_map_.size()) {
       return fail(err, "EngramHashSession::step: token_id out of vocab range");
     }
     const bool valid = !token_mask || (token_mask[t] != 0);
-    const int32_t cid = valid ? token_map_[static_cast<size_t>(raw_tok)] : kDeadCid;
-    const size_t cur_pos = hist_cid_.size();
+    chunk_valid[t] = valid ? 1U : 0U;
+    chunk_cids[t] = valid ? token_map_[static_cast<size_t>(raw_tok)] : kDeadCid;
+  }
+
+  const size_t n_layers = layer_ids_.size();
+  const int32_t n_prev = max_ngram_size_ - 1;
+  const size_t n_cols = static_cast<size_t>(n_prev) * static_cast<size_t>(n_heads_);
+  const size_t base_pos = hist_cid_.size();
+  std::vector<int64_t> local_hashes(seq_len * n_layers * n_cols);
+
+  for (size_t t = 0; t < seq_len; ++t) {
+    const bool valid = (chunk_valid[t] != 0);
+    const int32_t cid = chunk_cids[t];
+    const size_t cur_pos = base_pos + t;
 
     for (size_t l_idx = 0; l_idx < n_layers; ++l_idx) {
       const size_t m_base = l_idx * static_cast<size_t>(max_ngram_size_);
@@ -118,10 +128,12 @@ bool EngramHashSession::step(const int32_t* token_ids,
             int64_t prev = pad_id_;
             if (!hit_dead && cur_pos >= static_cast<size_t>(j)) {
               const size_t hist_idx = cur_pos - static_cast<size_t>(j);
-              if (!hist_valid_[hist_idx]) {
+              const bool h_valid = (hist_idx < base_pos) ? (hist_valid_[hist_idx] != 0)
+                                                         : (chunk_valid[hist_idx - base_pos] != 0);
+              if (!h_valid) {
                 hit_dead = true;
               } else {
-                prev = hist_cid_[hist_idx];
+                prev = (hist_idx < base_pos) ? hist_cid_[hist_idx] : chunk_cids[hist_idx - base_pos];
               }
             }
             mix ^= prev * multipliers_[m_base + static_cast<size_t>(j)];
@@ -132,14 +144,16 @@ bool EngramHashSession::step(const int32_t* token_ids,
           const size_t col = static_cast<size_t>(k) * static_cast<size_t>(n_heads_) + static_cast<size_t>(h);
           const size_t flat_param = l_idx * n_cols + col;
           const int64_t hashed = (mix % primes_[flat_param]) + offsets_[flat_param];
-          (*out_hashes)[(t * n_layers + l_idx) * n_cols + col] = hashed;
+          local_hashes[(t * n_layers + l_idx) * n_cols + col] = hashed;
         }
       }
     }
-
-    hist_cid_.push_back(cid);
-    hist_valid_.push_back(valid ? 1U : 0U);
   }
+
+  // Atomic commit after full chunk validation and hash computation succeed.
+  hist_cid_.insert(hist_cid_.end(), chunk_cids.begin(), chunk_cids.end());
+  hist_valid_.insert(hist_valid_.end(), chunk_valid.begin(), chunk_valid.end());
+  *out_hashes = std::move(local_hashes);
   return true;
 }
 

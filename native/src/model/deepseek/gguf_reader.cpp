@@ -1,12 +1,17 @@
 #include "model/deepseek/gguf_reader.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <regex>
+#include <sstream>
+#include <unordered_set>
 
 namespace ingine::model::deepseek {
 namespace fs = std::filesystem;
@@ -543,6 +548,63 @@ struct Sha256Ctx {
   }
 };
 
+bool normalize_sha256_hex(const std::string& in, std::string* out) {
+  if (in.size() != 64) return false;
+  std::string lower(64, '0');
+  bool any_nonzero = false;
+  for (size_t i = 0; i < 64; ++i) {
+    unsigned char c = static_cast<unsigned char>(in[i]);
+    if (!std::isxdigit(c)) return false;
+    char lc = static_cast<char>(std::tolower(c));
+    if (lc != '0') any_nonzero = true;
+    lower[i] = lc;
+  }
+  if (!any_nonzero) return false;
+  *out = std::move(lower);
+  return true;
+}
+
+template <typename T>
+void sha_mix_pod(Sha256Ctx* ctx, const T& val) {
+  ctx->update(reinterpret_cast<const uint8_t*>(&val), sizeof(T));
+}
+
+std::string compute_weight_manifest_sha256(const GgufPack& pack) {
+  std::vector<const GgufTensorInfo*> sorted;
+  sorted.reserve(pack.tensors.size());
+  for (const auto& t : pack.tensors) sorted.push_back(&t);
+  std::sort(sorted.begin(), sorted.end(), [](const GgufTensorInfo* a, const GgufTensorInfo* b) {
+    return a->name < b->name;
+  });
+
+  Sha256Ctx ctx;
+  ctx.update(reinterpret_cast<const uint8_t*>(pack.config.architecture.data()),
+             pack.config.architecture.size());
+  const uint8_t nul = 0;
+  ctx.update(&nul, 1);
+  const uint32_t sk = static_cast<uint32_t>(pack.config.schema_kind);
+  const uint32_t vr = static_cast<uint32_t>(pack.config.variant);
+  const uint64_t sc = static_cast<uint64_t>(pack.shards.size());
+  const uint64_t tc = static_cast<uint64_t>(sorted.size());
+  sha_mix_pod(&ctx, sk);
+  sha_mix_pod(&ctx, vr);
+  sha_mix_pod(&ctx, sc);
+  sha_mix_pod(&ctx, tc);
+  for (const GgufTensorInfo* t : sorted) {
+    ctx.update(reinterpret_cast<const uint8_t*>(t->name.data()), t->name.size());
+    ctx.update(&nul, 1);
+    const uint32_t nd = static_cast<uint32_t>(t->dims.size());
+    sha_mix_pod(&ctx, nd);
+    for (uint64_t d : t->dims) sha_mix_pod(&ctx, d);
+    const uint32_t gt = static_cast<uint32_t>(t->type);
+    sha_mix_pod(&ctx, gt);
+    sha_mix_pod(&ctx, t->byte_size);
+    sha_mix_pod(&ctx, t->shard_index);
+    sha_mix_pod(&ctx, t->relative_offset);
+  }
+  return ctx.finish();
+}
+
 }  // namespace
 
 const GgmlTypeTraits* ggml_type_traits(GgmlType t) {
@@ -801,8 +863,183 @@ bool load_gguf_pack(const std::string& path_or_dir, GgufPack* out_pack, std::str
 
   get_str(pack.kv, "tokenizer.chat_template", &pack.chat_template);
   if (!apply_gguf_kv(pack, &pack.config, err)) return false;
+  pack.weight_manifest_sha256 = compute_weight_manifest_sha256(pack);
+  pack.shard_set_sha256.clear();
+  pack.verified_pack = false;
+  pack.shard_digests_verified = false;
 
   *out_pack = std::move(pack);
+  return true;
+}
+
+bool verify_gguf_pack(GgufPack* pack, const ExpectedGgufPackPin& pin, std::string* err) {
+  if (!pack) return fail(err, "verify_gguf_pack: null pack");
+  pack->verified_pack = false;
+  pack->shard_digests_verified = false;
+  pack->shard_set_sha256.clear();
+  for (auto& s : pack->shards) s.verified_sha256.clear();
+
+  if (pin.shards.empty()) return fail(err, "verify_gguf_pack: empty expected shard pin list");
+  if (pack->shards.empty()) return fail(err, "verify_gguf_pack: pack has zero shards");
+  if (pack->weight_manifest_sha256.size() != 64) {
+    pack->weight_manifest_sha256 = compute_weight_manifest_sha256(*pack);
+  }
+
+  if (pin.expected_variant != DeepSeekVariant::Unknown &&
+      pack->config.variant != pin.expected_variant) {
+    return fail(err, "verify_gguf_pack: model variant mismatch against expected pin");
+  }
+  if (pin.expected_schema != GgufSchemaKind::Unknown &&
+      pack->config.schema_kind != pin.expected_schema) {
+    return fail(err, "verify_gguf_pack: GGUF schema mismatch against expected pin");
+  }
+  if (pin.expected_tensor_count != 0 && pack->tensors.size() != pin.expected_tensor_count) {
+    return fail(err, "verify_gguf_pack: tensor count mismatch against expected pin");
+  }
+  if (pack->shards.size() != pin.shards.size()) {
+    return fail(err, "verify_gguf_pack: shard count mismatch (" +
+                         std::to_string(pack->shards.size()) + " vs expected " +
+                         std::to_string(pin.shards.size()) + ")");
+  }
+
+  struct NormExpected {
+    uint64_t bytes = 0;
+    std::string sha256;
+  };
+  std::unordered_map<std::string, NormExpected> expected_by_name;
+  expected_by_name.reserve(pin.shards.size());
+  for (const auto& es : pin.shards) {
+    if (es.filename.empty() || es.bytes == 0) {
+      return fail(err, "verify_gguf_pack: pin shard missing filename or positive byte count");
+    }
+    std::string norm_sha;
+    if (!normalize_sha256_hex(es.sha256, &norm_sha)) {
+      return fail(err, "verify_gguf_pack: invalid or zero expected SHA-256 for shard " + es.filename);
+    }
+    if (!expected_by_name.emplace(es.filename, NormExpected{es.bytes, std::move(norm_sha)}).second) {
+      return fail(err, "verify_gguf_pack: duplicate expected shard filename " + es.filename);
+    }
+  }
+
+  std::unordered_set<std::string> seen;
+  struct CanonicalRow {
+    std::string name;
+    uint64_t bytes = 0;
+    std::string sha256;
+  };
+  std::vector<CanonicalRow> verified_rows;
+  verified_rows.reserve(pack->shards.size());
+  std::vector<std::string> computed_hashes(pack->shards.size());
+
+  for (size_t i = 0; i < pack->shards.size(); ++i) {
+    const auto& shard = pack->shards[i];
+    const std::string fname = fs::path(shard.path).filename().string();
+    auto it = expected_by_name.find(fname);
+    if (it == expected_by_name.end()) {
+      return fail(err, "verify_gguf_pack: unexpected shard filename " + fname);
+    }
+    if (!seen.insert(fname).second) {
+      return fail(err, "verify_gguf_pack: duplicate loaded shard filename " + fname);
+    }
+    if (shard.file_bytes != it->second.bytes) {
+      return fail(err, "verify_gguf_pack: byte size mismatch for " + fname + " (got " +
+                           std::to_string(shard.file_bytes) + ", expected " +
+                           std::to_string(it->second.bytes) + ")");
+    }
+    std::string actual_sha;
+    if (!sha256_file(shard.path, &actual_sha, err)) return false;
+    if (actual_sha != it->second.sha256) {
+      return fail(err, "verify_gguf_pack: SHA-256 mismatch for " + fname + " (got " + actual_sha +
+                           ", expected " + it->second.sha256 + ")");
+    }
+    computed_hashes[i] = actual_sha;
+    verified_rows.push_back({fname, shard.file_bytes, std::move(actual_sha)});
+  }
+
+  std::sort(verified_rows.begin(), verified_rows.end(),
+            [](const CanonicalRow& a, const CanonicalRow& b) { return a.name < b.name; });
+  Sha256Ctx set_ctx;
+  for (const auto& r : verified_rows) {
+    const std::string line = r.name + '\0' + std::to_string(r.bytes) + '\0' + r.sha256 + '\n';
+    set_ctx.update(reinterpret_cast<const uint8_t*>(line.data()), line.size());
+  }
+
+  for (size_t i = 0; i < pack->shards.size(); ++i) {
+    pack->shards[i].verified_sha256 = std::move(computed_hashes[i]);
+  }
+  pack->shard_set_sha256 = set_ctx.finish();
+  pack->shard_digests_verified = true;
+  pack->verified_pack = true;
+  return true;
+}
+
+bool load_verified_gguf_pack(const std::string& path_or_dir,
+                             const ExpectedGgufPackPin& pin,
+                             GgufPack* out_pack,
+                             std::string* err) {
+  if (!out_pack) return fail(err, "load_verified_gguf_pack: null output");
+  GgufPack candidate;
+  if (!load_gguf_pack(path_or_dir, &candidate, err)) return false;
+  if (!verify_gguf_pack(&candidate, pin, err)) return false;
+  *out_pack = std::move(candidate);
+  return true;
+}
+
+bool load_expected_pack_pin_from_json(const std::string& pins_json_path,
+                                      const std::string& checkpoint_key,
+                                      ExpectedGgufPackPin* out_pin,
+                                      std::string* err) {
+  if (!out_pin) return fail(err, "load_expected_pack_pin_from_json: null output");
+  std::ifstream in(pins_json_path, std::ios::binary);
+  if (!in) return fail(err, "Cannot open pins JSON: " + pins_json_path);
+  std::ostringstream ss;
+  ss << in.rdbuf();
+
+  nlohmann::json root;
+  try {
+    root = nlohmann::json::parse(ss.str());
+  } catch (const std::exception& e) {
+    return fail(err, std::string("Invalid pins JSON: ") + e.what());
+  }
+  if (!root.contains("checkpoints") || !root["checkpoints"].contains(checkpoint_key)) {
+    return fail(err, "Pins JSON missing checkpoint key: " + checkpoint_key);
+  }
+  const auto& ckpt = root["checkpoints"][checkpoint_key];
+
+  ExpectedGgufPackPin pin;
+  pin.pack_id = ckpt.value("id", checkpoint_key);
+  pin.expected_tensor_count = ckpt.value("tensor_count", uint64_t{0});
+  const std::string arch = ckpt.value("arch", std::string{"deepseek41"});
+  pin.expected_variant = (arch == "dflash") ? DeepSeekVariant::DSparkMtp : DeepSeekVariant::BaseV41Flash;
+  const std::string schema_s = ckpt.value("schema", std::string{});
+  if (schema_s.rfind("A", 0) == 0) pin.expected_schema = GgufSchemaKind::SchemaA_Engram;
+  else if (schema_s.rfind("B", 0) == 0) pin.expected_schema = GgufSchemaKind::SchemaB_Ple;
+  else pin.expected_schema = GgufSchemaKind::Unknown;
+
+  if (ckpt.contains("shards") && ckpt["shards"].is_array()) {
+    for (const auto& s : ckpt["shards"]) {
+      ExpectedShardPin sp;
+      sp.filename = s.value("file", std::string{});
+      sp.bytes = s.value("bytes", uint64_t{0});
+      std::string raw_sha = s.value("sha256", std::string{});
+      if (sp.filename.empty() || sp.bytes == 0 || !normalize_sha256_hex(raw_sha, &sp.sha256)) {
+        return fail(err, "Checkpoint pin shard missing valid SHA-256/bytes: " + sp.filename);
+      }
+      pin.shards.push_back(std::move(sp));
+    }
+  } else {
+    ExpectedShardPin sp;
+    sp.filename = fs::path(ckpt.value("path", std::string{})).filename().string();
+    sp.bytes = ckpt.value("bytes", uint64_t{0});
+    std::string raw_sha = ckpt.value("sha256", std::string{});
+    if (sp.filename.empty() || sp.bytes == 0 || !normalize_sha256_hex(raw_sha, &sp.sha256)) {
+      return fail(err, "Single-shard checkpoint pin missing valid SHA-256: " + checkpoint_key);
+    }
+    pin.shards.push_back(std::move(sp));
+  }
+
+  if (pin.shards.empty()) return fail(err, "Checkpoint pin contains zero shards: " + checkpoint_key);
+  *out_pin = std::move(pin);
   return true;
 }
 

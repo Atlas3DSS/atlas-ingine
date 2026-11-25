@@ -203,10 +203,129 @@ int main() {
   ck.expect(pack_b.config.schema_kind == GgufSchemaKind::SchemaB_Ple, "Schema B detected");
   ck.expect(pack_b.config.abliterated, "abliterated detected from general.name");
 
+  // 3b. Inspect-only vs verified pack checks + swapped-shard / 1-byte flip negative coverage.
+  ck.expect(!pack_a.is_verified_for_reuse(),
+            "inspect-only load_gguf_pack() is NOT verified for cache reuse");
+  ck.expect(pack_a.weight_manifest_sha256.size() == 64 && pack_a.shard_set_sha256.empty(),
+            "inspect-only pack computes weight_manifest_sha256 but leaves shard_set_sha256 empty");
+
+  const fs::path s1_path = tmp / "schema_a" / "syn-00001-of-00002.gguf";
+  const fs::path s2_path = tmp / "schema_a" / "syn-00002-of-00002.gguf";
+  std::string s1_sha, s2_sha;
+  ck.expect(sha256_file(s1_path.string(), &s1_sha, &err), "hash syn shard 1: " + err);
+  ck.expect(sha256_file(s2_path.string(), &s2_sha, &err), "hash syn shard 2: " + err);
+
+  ExpectedGgufPackPin pin_a;
+  pin_a.pack_id = "synthetic-q8-a";
+  pin_a.expected_schema = GgufSchemaKind::SchemaA_Engram;
+  pin_a.expected_variant = DeepSeekVariant::BaseV41Flash;
+  pin_a.expected_tensor_count = 4;
+  pin_a.shards = {
+      {"syn-00001-of-00002.gguf", fs::file_size(s1_path), s1_sha},
+      {"syn-00002-of-00002.gguf", fs::file_size(s2_path), s2_sha},
+  };
+
+  GgufPack verified_a;
+  ck.expect(load_verified_gguf_pack(s1_path.string(), pin_a, &verified_a, &err),
+            "load_verified_gguf_pack accepts exact matching shards: " + err);
+  ck.expect(verified_a.is_verified_for_reuse(),
+            "verified pack marks is_verified_for_reuse() == true");
+  ck.expect(verified_a.shard_set_sha256.size() == 64,
+            "verified pack computes 64-hex shard_set_sha256");
+
+  // Save valid shard 2 bytes, then swap shard 2 with an IQ2_XXS shard under the exact filename
+  // preserving 2 shards and 4 total tensors (reproducing the Q8/IQ2 swap bypass test).
+  std::vector<uint8_t> s2_backup(fs::file_size(s2_path));
+  {
+    std::ifstream in(s2_path, std::ios::binary);
+    in.read(reinterpret_cast<char*>(s2_backup.data()), static_cast<std::streamsize>(s2_backup.size()));
+  }
+  write_synth_gguf(
+      s2_path,
+      {
+          {"split.no", 5, "", 1, 0, false, {}},
+          {"split.count", 5, "", 2, 0, false, {}},
+          {"split.tensors.count", 5, "", 4, 0, false, {}},
+      },
+      {
+          {"blk.1.engram_embd.weight", {256, 2}, GgmlType::IQ2_XXS},
+          {"blk.14.engram_embd.weight", {256, 2}, GgmlType::IQ2_XXS},
+      });
+
+  GgufPack swapped_inspect;
+  ck.expect(load_gguf_pack(s1_path.string(), &swapped_inspect, &err) &&
+                !swapped_inspect.is_verified_for_reuse(),
+            "header-only inspect still parses swapped-shard layout without marking verified");
+
+  GgufPack sentinel;
+  sentinel.chat_template = "sentinel_untouched";
+  ck.expect(!load_verified_gguf_pack(s1_path.string(), pin_a, &sentinel, &err),
+            "verified loader REJECTS swapped IQ2 shard under Q8 expected pin");
+  ck.expect(sentinel.chat_template == "sentinel_untouched" && !sentinel.is_verified_for_reuse(),
+            "failed verified load preserves caller sentinel untouched");
+
+  // Restore valid shard 2, flip 1 payload byte at identical size -> must reject on SHA-256 mismatch.
+  {
+    std::ofstream out(s2_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(s2_backup.data()), static_cast<std::streamsize>(s2_backup.size()));
+  }
+  {
+    std::fstream mut(s2_path, std::ios::in | std::ios::out | std::ios::binary);
+    mut.seekg(-1, std::ios::end);
+    char last_b = 0;
+    mut.get(last_b);
+    last_b ^= 0x01;
+    mut.seekp(-1, std::ios::end);
+    mut.put(last_b);
+  }
+  ck.expect(!load_verified_gguf_pack(s1_path.string(), pin_a, &sentinel, &err),
+            "verified loader REJECTS same-size 1-byte payload flip");
+
+  // Restore valid shard 2 and check negative pin metadata/format cases.
+  {
+    std::ofstream out(s2_path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(s2_backup.data()), static_cast<std::streamsize>(s2_backup.size()));
+  }
+  {
+    ExpectedGgufPackPin bad_pin = pin_a;
+    bad_pin.expected_schema = GgufSchemaKind::SchemaB_Ple;
+    ck.expect(!load_verified_gguf_pack(s1_path.string(), bad_pin, &sentinel, &err),
+              "verified loader rejects schema mismatch");
+
+    bad_pin = pin_a;
+    bad_pin.expected_tensor_count = 99;
+    ck.expect(!load_verified_gguf_pack(s1_path.string(), bad_pin, &sentinel, &err),
+              "verified loader rejects tensor count mismatch");
+
+    bad_pin = pin_a;
+    bad_pin.shards[1].sha256 = std::string(64, '0');
+    ck.expect(!load_verified_gguf_pack(s1_path.string(), bad_pin, &sentinel, &err),
+              "verified loader rejects all-zero SHA-256 pin");
+  }
+
+  // Parse pinned checkpoint manifests from results/deepseek_v41_phase0_pins.json.
+  {
+    const std::string pins_path = std::string(INGINE_SOURCE_DIR) + "/../results/deepseek_v41_phase0_pins.json";
+    ExpectedGgufPackPin p_primary, p_mix, p_iq2, p_mtp;
+    ck.expect(load_expected_pack_pin_from_json(pins_path, "primary", &p_primary, &err) &&
+                  p_primary.shards.size() == 10 && p_primary.expected_tensor_count == 1046 &&
+                  p_primary.expected_schema == GgufSchemaKind::SchemaA_Engram,
+              "parse primary pin (10 shards, Schema A): " + err);
+    ck.expect(load_expected_pack_pin_from_json(pins_path, "compatibility_variant_schema_b", &p_mix, &err) &&
+                  p_mix.shards.size() == 7 && p_mix.expected_tensor_count == 1043 &&
+                  p_mix.expected_schema == GgufSchemaKind::SchemaB_Ple,
+              "parse Mix-256G pin (7 shards, Schema B): " + err);
+    ck.expect(load_expected_pack_pin_from_json(pins_path, "compatibility_variant_iq2", &p_iq2, &err) &&
+                  p_iq2.shards.size() == 10 && p_iq2.expected_tensor_count == 1046,
+              "parse IQ2 pin (10 shards, Schema A): " + err);
+    ck.expect(!load_expected_pack_pin_from_json(pins_path, "optional_phase4_mtp_draft", &p_mtp, &err),
+              "rejects optional MTP pin lacking verified SHA-256");
+  }
+
   // Error path checks: missing shard + duplicate tensor.
-  fs::remove(tmp / "schema_a" / "syn-00002-of-00002.gguf");
+  fs::remove(s2_path);
   GgufPack bad_pack;
-  ck.expect(!load_gguf_pack((tmp / "schema_a" / "syn-00001-of-00002.gguf").string(), &bad_pack, &err),
+  ck.expect(!load_gguf_pack(s1_path.string(), &bad_pack, &err),
             "rejects missing shard");
 
   fs::remove_all(tmp);
@@ -239,6 +358,7 @@ int main() {
     if (!fs::exists(rc.path)) continue;
     GgufPack rp;
     ck.expect(load_gguf_pack(rc.path, &rp, &err), std::string("load real pack ") + rc.path + ": " + err);
+    ck.expect(!rp.is_verified_for_reuse(), std::string("header-only real pack not reuse-verified ") + rc.path);
     ck.expect(rp.shards.size() == rc.shards, std::string("shard count for ") + rc.path);
     ck.expect(rp.tensors.size() == rc.tensors, std::string("tensor count for ") + rc.path);
     ck.expect(rp.config.schema_kind == rc.schema, std::string("schema kind for ") + rc.path);

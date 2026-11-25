@@ -93,6 +93,7 @@ struct GgufShardInfo {
   int64_t split_no = -1;
   int64_t split_count = -1;
   int64_t split_tensors_count = -1;
+  std::string verified_sha256;
 };
 
 struct GgufPack {
@@ -103,7 +104,33 @@ struct GgufPack {
   DeepSeekV41Config config;
   std::string chat_template;
 
+  // Cryptographic provenance: load_gguf_pack() populates weight_manifest_sha256 only
+  // (inspect-only); verified_pack + shard_digests_verified + shard_set_sha256 become
+  // true ONLY after verify_gguf_pack() / load_verified_gguf_pack() succeeds.
+  std::string weight_manifest_sha256;
+  std::string shard_set_sha256;
+  bool verified_pack = false;
+  bool shard_digests_verified = false;
+
   const GgufTensorInfo* find_tensor(const std::string& name) const;
+  bool is_verified_for_reuse() const noexcept {
+    return verified_pack && shard_digests_verified &&
+           weight_manifest_sha256.size() == 64 && shard_set_sha256.size() == 64;
+  }
+};
+
+struct ExpectedShardPin {
+  std::string filename;
+  uint64_t bytes = 0;
+  std::string sha256;
+};
+
+struct ExpectedGgufPackPin {
+  std::string pack_id;
+  GgufSchemaKind expected_schema = GgufSchemaKind::Unknown;
+  DeepSeekVariant expected_variant = DeepSeekVariant::BaseV41Flash;
+  uint64_t expected_tensor_count = 0;
+  std::vector<ExpectedShardPin> shards;
 };
 
 // Tiered residency estimate aligned with #834/#821 host reporting (bytes, GB, GiB).
@@ -148,6 +175,20 @@ bool parse_gguf_header(const std::string& path,
 bool load_gguf_pack(const std::string& path_or_dir,
                     GgufPack* out_pack,
                     std::string* err);
+
+bool verify_gguf_pack(GgufPack* pack,
+                      const ExpectedGgufPackPin& pin,
+                      std::string* err);
+
+bool load_verified_gguf_pack(const std::string& path_or_dir,
+                             const ExpectedGgufPackPin& pin,
+                             GgufPack* out_pack,
+                             std::string* err);
+
+bool load_expected_pack_pin_from_json(const std::string& pins_json_path,
+                                      const std::string& checkpoint_key,
+                                      ExpectedGgufPackPin* out_pin,
+                                      std::string* err);
 
 DeepSeekResidencyReport estimate_residency(
     const GgufPack& pack,
