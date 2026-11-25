@@ -104,9 +104,11 @@ struct GgufPack {
   DeepSeekV41Config config;
   std::string chat_template;
 
-  // Cryptographic provenance: load_gguf_pack() populates weight_manifest_sha256 only
-  // (inspect-only); verified_pack + shard_digests_verified + shard_set_sha256 become
-  // true ONLY after verify_gguf_pack() / load_verified_gguf_pack() succeeds.
+  // Cryptographic provenance: load_gguf_pack() is inspect-only (populates
+  // weight_manifest_sha256 only; is_verified_for_reuse() == false).
+  // verify_gguf_pack() and load_verified_gguf_pack() re-parse and full-hash
+  // each shard from a single open file descriptor; verify_gguf_pack() rejects
+  // stale or altered metadata instead of promoting old inspection state.
   std::string weight_manifest_sha256;
   std::string shard_set_sha256;
   bool verified_pack = false;
