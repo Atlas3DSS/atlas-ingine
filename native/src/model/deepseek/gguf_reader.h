@@ -1,0 +1,161 @@
+#pragma once
+
+#include "model/deepseek/config.h"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace ingine::model::deepseek {
+
+// Complete GGML tensor type table (ggml/include/ggml.h + ggml.c type_traits).
+enum class GgmlType : uint32_t {
+  F32 = 0,
+  F16 = 1,
+  Q4_0 = 2,
+  Q4_1 = 3,
+  Q5_0 = 6,
+  Q5_1 = 7,
+  Q8_0 = 8,
+  Q8_1 = 9,
+  Q2_K = 10,
+  Q3_K = 11,
+  Q4_K = 12,
+  Q5_K = 13,
+  Q6_K = 14,
+  Q8_K = 15,
+  IQ2_XXS = 16,
+  IQ2_XS = 17,
+  IQ3_XXS = 18,
+  IQ1_S = 19,
+  IQ4_NL = 20,
+  IQ3_S = 21,
+  IQ2_S = 22,
+  IQ4_XS = 23,
+  I8 = 24,
+  I16 = 25,
+  I32 = 26,
+  I64 = 27,
+  F64 = 28,
+  IQ1_M = 29,
+  BF16 = 30,
+  TQ1_0 = 34,
+  TQ2_0 = 35,
+  MXFP4 = 39,
+  NVFP4 = 40,
+  Q1_0 = 41,
+  Q2_0 = 42,
+};
+
+struct GgmlTypeTraits {
+  GgmlType type;
+  const char* name;
+  uint32_t block_size;
+  uint32_t type_size;
+};
+
+const GgmlTypeTraits* ggml_type_traits(GgmlType t);
+uint64_t compute_tensor_bytes(GgmlType t, const std::vector<uint64_t>& dims, bool* ok = nullptr);
+
+struct GgufTensorInfo {
+  std::string name;
+  std::vector<uint64_t> dims;
+  GgmlType type = GgmlType::F32;
+  uint32_t shard_index = 0;
+  uint64_t relative_offset = 0;
+  uint64_t file_data_offset = 0;
+  uint64_t byte_size = 0;
+};
+
+struct GgufKvEntry {
+  enum class Kind { Uint64, Int64, Float64, Bool, String, Uint64Array, Int64Array, Float64Array, StringArray };
+  Kind kind = Kind::String;
+  uint64_t u64 = 0;
+  int64_t i64 = 0;
+  double f64 = 0.0;
+  bool b = false;
+  std::string str;
+  std::vector<uint64_t> u64_arr;
+  std::vector<int64_t> i64_arr;
+  std::vector<double> f64_arr;
+  std::vector<std::string> str_arr;
+};
+
+struct GgufShardInfo {
+  std::string path;
+  uint32_t version = 0;
+  uint64_t tensor_count = 0;
+  uint64_t kv_count = 0;
+  uint32_t alignment = 32;
+  uint64_t data_offset = 0;
+  uint64_t file_bytes = 0;
+  int64_t split_no = -1;
+  int64_t split_count = -1;
+  int64_t split_tensors_count = -1;
+};
+
+struct GgufPack {
+  std::vector<GgufShardInfo> shards;
+  std::unordered_map<std::string, GgufKvEntry> kv;
+  std::vector<GgufTensorInfo> tensors;
+  std::unordered_map<std::string, size_t> tensor_index;
+  DeepSeekV41Config config;
+  std::string chat_template;
+
+  const GgufTensorInfo* find_tensor(const std::string& name) const;
+};
+
+// Tiered residency estimate aligned with #834/#821 host reporting (bytes, GB, GiB).
+struct ResidencySize {
+  uint64_t bytes = 0;
+  double gb() const { return static_cast<double>(bytes) / 1e9; }
+  double gib() const { return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0); }
+};
+
+struct DeepSeekResidencyReport {
+  ResidencySize total_tensor_data;
+  ResidencySize engram_table;
+  ResidencySize engram_proj;
+  ResidencySize routed_experts;
+  ResidencySize shared_experts_router;
+  ResidencySize attn_mla_csa;
+  ResidencySize embed_output;
+  ResidencySize hc_norms_other;
+  ResidencySize non_engram_total;
+  ResidencySize dense_backbone_excl_routed;
+
+  // Tier placement projection for the target GPU VRAM budget.
+  ResidencySize vram_fixed_dense;
+  ResidencySize vram_kv_workspace_reserve;
+  ResidencySize vram_hot_routed_experts;
+  ResidencySize host_ram_cold_routed_experts;
+  ResidencySize nvme_mmap_engram;
+  bool fits_all_non_engram_in_vram = false;
+};
+
+bool discover_gguf_shards(const std::string& path_or_dir,
+                          std::vector<std::string>* out_paths,
+                          std::string* err);
+
+bool parse_gguf_header(const std::string& path,
+                       uint32_t shard_index,
+                       GgufShardInfo* out_shard,
+                       std::unordered_map<std::string, GgufKvEntry>* out_kv,
+                       std::vector<GgufTensorInfo>* out_tensors,
+                       std::string* err);
+
+bool load_gguf_pack(const std::string& path_or_dir,
+                    GgufPack* out_pack,
+                    std::string* err);
+
+DeepSeekResidencyReport estimate_residency(
+    const GgufPack& pack,
+    uint64_t vram_budget_bytes = 96ULL * 1024ULL * 1024ULL * 1024ULL,
+    uint64_t kv_workspace_reserve_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL);
+
+// Pure-C++20 SHA-256 helpers (no external SSL dependency).
+std::string sha256_bytes(const void* data, size_t len);
+bool sha256_file(const std::string& path, std::string* hex_out, std::string* err);
+
+}  // namespace ingine::model::deepseek
