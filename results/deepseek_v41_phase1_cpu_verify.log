@@ -1,94 +1,81 @@
-=== 1. Check built targets ===
--rwxrwxr-x 1 orwel orwel  943K Nov 25 12:06 /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_extract_gate1_slice
--rwxrwxr-x 1 orwel orwel  3.7M Nov 25 12:06 /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_gpu_gate1
--rwxrwxr-x 1 orwel orwel 1009K Nov 25 12:06 /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_phase1_cpu_prep
-=== 2. Check embedded multiarch cubins (sm_86, sm_89, sm_120a) ===
-Using /usr/local/cuda/bin/cuobjdump
+=== 1. Built targets and pinned digests ===
+-rwxrwxr-x 1 orwel orwel 978K Nov 25 12:55 native/build-multiarch/tests/deepseek/deepseek_extract_gate1_slice
+-rwxrwxr-x 1 orwel orwel 3.8M Nov 25 12:55 native/build-multiarch/tests/deepseek/deepseek_gpu_gate1
+-rwxrwxr-x 1 orwel orwel 1.1M Nov 25 12:55 native/build-multiarch/tests/deepseek/deepseek_phase1_cpu_prep
+7a19593340bf0d35c3df9dd64c8e9a4f8db76deb4826f1e77c853ce5b579af66  native/build-multiarch/tests/deepseek/deepseek_gpu_gate1
+96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d  /mnt/storage/deepseek833_gate1_slices/slice_manifest.json
+6ae868b951b9a72270d75af021ee94db0328846c4f55df5c035bb57d02465886  results/deepseek_v41_phase1_slice_pin.json
+=== 2. Embedded multiarch cubins (sm_86, sm_89, sm_120a) ===
 ELF file    1: cuda_ops.sm_86.cubin
 ELF file    2: cuda_ops.sm_89.cubin
 ELF file    3: cuda_ops.sm_120a.cubin
-=== 3. Run CTest (CUDA_VISIBLE_DEVICES="", -LE gpu) ===
+=== 3. CTest (CUDA_VISIBLE_DEVICES="", -LE gpu) ===
 Internal ctest changing into directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
 Test project /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch
       Start 10: deepseek_config_test
  1/13 Test #10: deepseek_config_test .............   Passed    0.00 sec
       Start 11: deepseek_gguf_test
- 2/13 Test #11: deepseek_gguf_test ...............   Passed    0.11 sec
+ 2/13 Test #11: deepseek_gguf_test ...............   Passed    0.93 sec
       Start 12: deepseek_text_test
- 3/13 Test #12: deepseek_text_test ...............   Passed    0.29 sec
+ 3/13 Test #12: deepseek_text_test ...............   Passed    0.70 sec
       Start 13: deepseek_engram_ops_test
- 4/13 Test #13: deepseek_engram_ops_test .........   Passed    0.02 sec
+ 4/13 Test #13: deepseek_engram_ops_test .........   Passed    0.06 sec
       Start 14: deepseek_backend_test
  5/13 Test #14: deepseek_backend_test ............   Passed    0.01 sec
       Start 15: deepseek_phase1_cpu_prep
- 6/13 Test #15: deepseek_phase1_cpu_prep .........   Passed    0.60 sec
+ 6/13 Test #15: deepseek_phase1_cpu_prep .........   Passed    1.22 sec
       Start 42: serve_scheduler
- 7/13 Test #42: serve_scheduler ..................   Passed    0.03 sec
+ 7/13 Test #42: serve_scheduler ..................   Passed    0.04 sec
       Start 50: text_tokenizer
- 8/13 Test #50: text_tokenizer ...................   Passed    0.90 sec
+ 8/13 Test #50: text_tokenizer ...................   Passed    1.82 sec
       Start 51: text_chat
- 9/13 Test #51: text_chat ........................   Passed    0.94 sec
+ 9/13 Test #51: text_chat ........................   Passed    1.47 sec
       Start 52: text_stream
-10/13 Test #52: text_stream ......................   Passed    1.03 sec
+10/13 Test #52: text_stream ......................   Passed    1.42 sec
       Start 53: text_pyjson
-11/13 Test #53: text_pyjson ......................   Passed    0.00 sec
+11/13 Test #53: text_pyjson ......................   Passed    0.01 sec
       Start 54: text_render_cache
-12/13 Test #54: text_render_cache ................   Passed    2.54 sec
+12/13 Test #54: text_render_cache ................   Passed    4.28 sec
       Start 55: text_traces
-13/13 Test #55: text_traces ......................***Skipped   0.00 sec
+13/13 Test #55: text_traces ......................***Skipped   0.01 sec
 
 100% tests passed, 0 tests failed out of 13
 
 Label Time Summary:
 backend     =   0.01 sec*proc (1 test)
-cpu         =   1.04 sec*proc (6 tests)
-deepseek    =   1.04 sec*proc (6 tests)
-phase1      =   0.60 sec*proc (1 test)
-serve       =   0.03 sec*proc (1 test)
+cpu         =   2.93 sec*proc (6 tests)
+deepseek    =   2.93 sec*proc (6 tests)
+phase1      =   1.22 sec*proc (1 test)
+serve       =   0.04 sec*proc (1 test)
 
-Total Test time (real) =   6.50 sec
+Total Test time (real) =  11.98 sec
 
 The following tests did not run:
 	 55 - text_traces (Skipped)
-=== 4. Verify deepseek_gpu_gate1 exits 77 without GPU ===
-SKIP: no CUDA GPU available (no CUDA-capable device is detected, device_count=0)
-deepseek_gpu_gate1 exit code without GPU: 77
+=== 4. Gate 1 CLI argument & zero-GPU verification matrix ===
+CLI [] -> rc=77 (expected=77)
+  output: SKIP: no CUDA GPU available (no CUDA-capable device is detected, device_count=0)
+CLI [--skip-real] -> rc=2 (expected=2)
+  output: Refusing --skip-real / --no-verify-pins without --diagnostic in qualification mode.
+CLI [--no-verify-pins] -> rc=2 (expected=2)
+  output: Refusing --skip-real / --no-verify-pins without --diagnostic in qualification mode.
+CLI [--slice-manifest-sha256 deadbeef] -> rc=2 (expected=2)
+  output: Invalid --slice-manifest-sha256 digest: deadbeef
+CLI [--slice-manifest-sha256 0000000000000000000000000000000000000000000000000000000000000000] -> rc=2 (expected=2)
+  output: Refusing non-pinned --slice-manifest-sha256 in qualification mode (expected 96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d).
+CLI [--slice-manifest-sha256 96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d] -> rc=77 (expected=77)
+  output: SKIP: no CUDA GPU available (no CUDA-capable device is detected, device_count=0)
+CLI [--diagnostic --skip-real] -> rc=77 (expected=77)
+  output: SKIP: no CUDA GPU available (no CUDA-capable device is detected, device_count=0)
 === 5. Zero-CUDA host header syntax check (g++ -std=c++20 -fsyntax-only) ===
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/config.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: config.h
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/gguf_reader.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: gguf_reader.h
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/engram.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: engram.h
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/tokenizer.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: tokenizer.h
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/chat_format.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: chat_format.h
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/scalar_ops.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: scalar_ops.h
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/ggml_tables.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: ggml_tables.h
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/block_cpu.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: block_cpu.h
-/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/backend.h:1:9: warning: #pragma once in main file
-    1 | #pragma once
-      |         ^~~~
   OK syntax: backend.h
 === 6. Zero-CUDA linkage audit (ldd) ===
   OK zero-CUDA ldd: deepseek_config_test
@@ -98,246 +85,16 @@ deepseek_gpu_gate1 exit code without GPU: 77
   OK zero-CUDA ldd: deepseek_backend_test
   OK zero-CUDA ldd: deepseek_phase1_cpu_prep
   OK zero-CUDA ldd: deepseek_extract_gate1_slice
-=== 7. Extract verified real Gate 1 slices -> /mnt/storage/deepseek833_gate1_slices ===
-Extracting mrfakename (primary) layers=3...
-  -> /mnt/storage/deepseek833_gate1_slices/mrfakename_l0_2_slice.bin (1658.60 MiB, sha=a53446abe3fd087c3c8547634c51d44aef3a8f8a7de8577cc3d88a49e296359a)
-Extracting mix256g (compatibility_variant_schema_b) layers=2...
-  -> /mnt/storage/deepseek833_gate1_slices/mix256g_l1_2_probe13_slice.bin (790.41 MiB, sha=a49c759082f32a9c78d833989264999c83f245dee8c2a7b422203adc08e80fe1)
-Extracting acrogenesis (compatibility_variant_iq2) layers=1...
-  -> /mnt/storage/deepseek833_gate1_slices/acrogenesis_l2_slice.bin (370.23 MiB, sha=adaa5c4552ddc371c3961e1d715d37b1bcdd4bcc1667bcfa39c2f5a6325a1490)
-Wrote /mnt/storage/deepseek833_gate1_slices/slice_manifest.json (total 2.75 GiB / 4.00 GiB max)
-{
-  "format": "DS41SLICEv1_MANIFEST",
-  "pins_file": "/home/orwel/dev_genius/engines/atlas-ingine-deepseek/results/deepseek_v41_phase0_pins.json",
-  "total_slice_bytes": 2956186968,
-  "total_slice_gib": 2.753163658082485,
-  "max_allowed_bytes": 4294967296,
-  "shard_digests_verified": false,
-  "slices": [
-    {
-      "alias": "mrfakename",
-      "pin_key": "primary",
-      "pack_id": "DeepSeek-V4.1-Flash-1017-Q8_0 (mrfakename)",
-      "source_dir": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0",
-      "filename": "mrfakename_l0_2_slice.bin",
-      "path": "/mnt/storage/deepseek833_gate1_slices/mrfakename_l0_2_slice.bin",
-      "sha256": "a53446abe3fd087c3c8547634c51d44aef3a8f8a7de8577cc3d88a49e296359a",
-      "file_bytes": 1739165997,
-      "layers": [
-        0,
-        1,
-        2
-      ],
-      "token_ids": [
-        0,
-        151,
-        998,
-        2048
-      ],
-      "engram_mask": [
-        1,
-        0,
-        1,
-        1
-      ],
-      "include_blk13_iq3s_probe": false,
-      "header_and_size_pins_verified": true,
-      "shard_digests_verified": false,
-      "source_weight_manifest_sha256": "fd6958e4d371a6f9f5d7561fb3fb6003728b8dfed3ca66d58946826a8e6235b8",
-      "sparse_expert_ids": {
-        "0": [
-          21,
-          94,
-          104,
-          105,
-          144,
-          147,
-          158,
-          205,
-          206,
-          209,
-          215,
-          221,
-          236,
-          250,
-          265,
-          275,
-          361,
-          372
-        ],
-        "1": [
-          30,
-          47,
-          49,
-          75,
-          80,
-          105,
-          125,
-          177,
-          229,
-          292,
-          303,
-          317,
-          327,
-          334,
-          349,
-          369,
-          372,
-          382
-        ],
-        "2": [
-          20,
-          25,
-          101,
-          133,
-          169,
-          171,
-          187,
-          217,
-          222,
-          238,
-          242,
-          292,
-          298,
-          323,
-          326,
-          348,
-          358,
-          365
-        ]
-      }
-    },
-    {
-      "alias": "mix256g",
-      "pin_key": "compatibility_variant_schema_b",
-      "pack_id": "DeepSeek-V4.1-Flash-1017-abliterated-Mix-256G",
-      "source_dir": "/mnt/storage/models/Mix-256G",
-      "filename": "mix256g_l1_2_probe13_slice.bin",
-      "path": "/mnt/storage/deepseek833_gate1_slices/mix256g_l1_2_probe13_slice.bin",
-      "sha256": "a49c759082f32a9c78d833989264999c83f245dee8c2a7b422203adc08e80fe1",
-      "file_bytes": 828807316,
-      "layers": [
-        1,
-        2
-      ],
-      "token_ids": [
-        0,
-        151,
-        998,
-        2048
-      ],
-      "engram_mask": [
-        1,
-        0,
-        1,
-        1
-      ],
-      "include_blk13_iq3s_probe": true,
-      "header_and_size_pins_verified": true,
-      "shard_digests_verified": false,
-      "source_weight_manifest_sha256": "cd2a64fb6b3ef04b2bec5ff0d41be74359ee94967145b2b04e9d32289fe0239b",
-      "sparse_expert_ids": {
-        "1": [
-          12,
-          45,
-          90,
-          102,
-          105,
-          115,
-          140,
-          168,
-          181,
-          197,
-          250,
-          282,
-          292,
-          327,
-          367,
-          382
-        ],
-        "2": [
-          34,
-          85,
-          133,
-          173,
-          184,
-          222,
-          228,
-          236,
-          284,
-          310,
-          333,
-          345,
-          346,
-          348,
-          366
-        ]
-      }
-    },
-    {
-      "alias": "acrogenesis",
-      "pin_key": "compatibility_variant_iq2",
-      "pack_id": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram (acrogenesis)",
-      "source_dir": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS",
-      "filename": "acrogenesis_l2_slice.bin",
-      "path": "/mnt/storage/deepseek833_gate1_slices/acrogenesis_l2_slice.bin",
-      "sha256": "adaa5c4552ddc371c3961e1d715d37b1bcdd4bcc1667bcfa39c2f5a6325a1490",
-      "file_bytes": 388213655,
-      "layers": [
-        2
-      ],
-      "token_ids": [
-        0,
-        151,
-        998,
-        2048
-      ],
-      "engram_mask": [
-        1,
-        0,
-        1,
-        1
-      ],
-      "include_blk13_iq3s_probe": false,
-      "header_and_size_pins_verified": true,
-      "shard_digests_verified": false,
-      "source_weight_manifest_sha256": "43e1a50f8b7893917e7de9fdc8690bf11d04ff06068ef2780371ca1832a0e53a",
-      "sparse_expert_ids": {
-        "2": [
-          19,
-          25,
-          34,
-          35,
-          46,
-          75,
-          85,
-          94,
-          200,
-          213,
-          218,
-          222,
-          238,
-          259,
-          266,
-          272,
-          305,
-          310,
-          329,
-          341,
-          348
-        ]
-      }
-    }
-  ]
-}
-96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d  /mnt/storage/deepseek833_gate1_slices/slice_manifest.json
-80da84c82247f50bb7463d8919fdc4308d213d45f98a505044a281149de3abae  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/build-multiarch/tests/deepseek/deepseek_gpu_gate1
-=== 8. Verify extracted slices on CPU (--verify-slice-manifest) ===
-Manifest total_slice_bytes = 2956186968 (2.75 GiB)
+=== 7. Verify pinned slice manifest & real L2 CSA sublayer on CPU ===
+Manifest sha256 = 96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d (verified=true, total_slice_bytes=2956186968 / 2.75 GiB, shard_digests_verified=false)
+Pin file verified: results/deepseek_v41_phase1_slice_pin.json
 Verified slice DeepSeek-V4.1-Flash-1017-Q8_0 (mrfakename): layers=3 warp_cos=1.000000000 step_cos=1.000000000 probes=0
+Verified real L2 CSA sublayer DeepSeek-V4.1-Flash-1017-Q8_0 (mrfakename): proj_cos=1.000000000 attn_o_cos=1.000000000 ckv_cos=1.000000000 ik_cos=1.000000000 topk_exact=true
 Verified slice DeepSeek-V4.1-Flash-1017-abliterated-Mix-256G: layers=2 warp_cos=1.000000000 step_cos=1.000000000 probes=1
 Verified slice DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram (acrogenesis): layers=1 warp_cos=1.000000000 step_cos=1.000000000 probes=0
 PASS: verify-slice-manifest
-=== 9. Frozen #821 & generator & main diff checks ===
-93410c7e38d536c0c1e5f4e9502fa245bbd4cd2f05189bd516b57066161d8be7  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/include/ingine/model_backend.h
-b938d02742aff63df2bc76e0b42feaed59478b014f11a6f669c648fd6861cb56  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/engine/model_backend.cpp
+=== 8. Frozen #821 / generator / phase0_pins / main diff checks ===
+93410c7e38d536c0c1e5f4e9502fa245bbd4cd2f05189bd516b57066161d8be7  native/include/ingine/model_backend.h
+b938d02742aff63df2bc76e0b42feaed59478b014f11a6f669c648fd6861cb56  native/src/engine/model_backend.cpp
+3d3196831240296d3fcba1cf59128e2472c7829c1fb8f209ec75fb78b2a2d012  native/include/ingine/generator.h
+PASS: all Phase 1 CPU verification gates complete (USD 0.00)

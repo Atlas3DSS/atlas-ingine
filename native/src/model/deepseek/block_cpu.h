@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <vector>
@@ -212,6 +213,38 @@ bool extract_deepseek_real_slice_from_gguf(const std::string& gguf_dir,
                                            DeepSeekBlockBundleHost* out,
                                            std::string* err);
 
+inline constexpr const char* kPinnedGate1SliceManifestSha256 =
+    "96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d";
+inline constexpr uint64_t kPinnedGate1SliceTotalBytes = 2956186968ULL;
+
+struct DeepSeekSliceManifestEntry {
+  std::string alias;
+  std::string pin_key;
+  std::string pack_id;
+  std::string filename;
+  std::string resolved_path;
+  std::string sha256;
+  uint64_t file_bytes = 0;
+};
+
+struct DeepSeekVerifiedSliceManifest {
+  std::string manifest_path;
+  std::string manifest_sha256;
+  std::string expected_manifest_sha256;
+  bool manifest_sha256_verified = false;
+  uint64_t total_slice_bytes = 0;
+  bool shard_digests_verified = false;
+  std::vector<DeepSeekSliceManifestEntry> entries;
+};
+
+bool is_valid_sha256_hex(const std::string& hex) noexcept;
+
+bool load_and_verify_deepseek_slice_manifest(const std::string& manifest_path,
+                                             const std::string& expected_manifest_sha256,
+                                             bool require_pins,
+                                             DeepSeekVerifiedSliceManifest* out,
+                                             std::string* err);
+
 // Atomic streaming-SHA-256 binary serializer (`DS41SLICEv1`).
 bool write_deepseek_slice_file_atomic(const DeepSeekBlockBundleHost& bundle,
                                       const std::string& path,
@@ -223,9 +256,13 @@ bool read_deepseek_slice_file_verified(const std::string& path,
                                        std::string* err);
 
 struct DeepSeekBf16CompareStats {
-  float max_abs_vs_bf16_oracle = 0.0f;
-  uint32_t max_bf16_ulp = 0;
-  uint32_t max_bf16_ulp_above_floor = 0;
+  size_t got_count = 0;
+  size_t ref_count = 0;
+  bool size_matched = false;
+  bool all_finite = false;
+  float max_abs_vs_bf16_oracle = std::numeric_limits<float>::infinity();
+  uint32_t max_bf16_ulp = std::numeric_limits<uint32_t>::max();
+  uint32_t max_bf16_ulp_above_floor = std::numeric_limits<uint32_t>::max();
   size_t exact_bf16_matches = 0;
   size_t non_exact_bf16_count = 0;
   size_t floor_exempt_count = 0;
@@ -233,22 +270,83 @@ struct DeepSeekBf16CompareStats {
   bool passed = false;
 };
 
+DeepSeekBf16CompareStats compare_bf16_against_rounded_oracle_expected(
+    std::span<const uint16_t> got_bf16_bits,
+    std::span<const float> ref_f32,
+    size_t expected_count,
+    uint32_t max_ulp = 1U,
+    float abs_floor = 1e-3f);
+
 DeepSeekBf16CompareStats compare_bf16_against_rounded_oracle(std::span<const uint16_t> got_bf16_bits,
                                                               std::span<const float> ref_f32,
                                                               uint32_t max_ulp = 1U,
                                                               float abs_floor = 1e-3f);
 
 struct DeepSeekVectorCompareStats {
-  float max_abs = 0.0f;
+  size_t got_count = 0;
+  size_t ref_count = 0;
+  bool size_matched = false;
+  float max_abs = std::numeric_limits<float>::infinity();
   float ref_max_abs = 0.0f;
-  float rel_max_abs = 0.0f;
-  float rel_l2 = 0.0f;
-  double cosine_sim = 1.0;
-  bool finite = true;
+  float rel_max_abs = std::numeric_limits<float>::infinity();
+  float rel_l2 = std::numeric_limits<float>::infinity();
+  double cosine_sim = 0.0;
+  bool finite = false;
+
+  bool valid() const noexcept { return size_matched && finite; }
 };
+
+DeepSeekVectorCompareStats compare_f32_vectors_expected(std::span<const float> got,
+                                                        std::span<const float> ref,
+                                                        size_t expected_count);
 
 DeepSeekVectorCompareStats compare_f32_vectors(std::span<const float> got,
                                                std::span<const float> ref);
+
+struct DeepSeekCsaSublayerOutput {
+  std::vector<float> window_kv;            // [T, head_dim]
+  std::vector<float> compress_kv;          // [T / ratio, head_dim]
+  std::vector<float> comp_partial_kv;      // [ratio, head_dim]
+  std::vector<float> comp_partial_score;   // [ratio, head_dim]
+  std::vector<float> indexer_k;            // [T / ratio, index_head_dim]
+  std::vector<int32_t> indexer_topk_idxs;  // [T, min(index_topk, T / ratio)]
+  std::vector<float> attn_o;               // [T, n_heads * head_dim]
+  std::vector<float> attn_proj_out;        // [T, dim]
+  double elapsed_ms = 0.0;
+  uint64_t peak_vram_bytes = 0;
+};
+
+struct DeepSeekCsaSublayerParityResult {
+  DeepSeekVectorCompareStats window_kv;
+  DeepSeekVectorCompareStats compress_kv;
+  DeepSeekVectorCompareStats comp_partial_kv;
+  DeepSeekVectorCompareStats comp_partial_score;
+  DeepSeekVectorCompareStats indexer_k;
+  DeepSeekVectorCompareStats attn_o;
+  DeepSeekVectorCompareStats attn_proj_out;
+  DeepSeekBf16CompareStats attn_proj_out_bf16;
+  bool indexer_topk_exact = false;
+  bool shapes_valid = false;
+  bool all_finite = false;
+  std::string criterion;
+  bool passed = false;
+};
+
+bool run_deepseek_csa_sublayer_cpu(const DeepSeekV41Config& cfg,
+                                   const DeepSeekLayerWeightsHost& lw,
+                                   std::span<const float> x_attn_in,
+                                   int seq_len,
+                                   bool fp32_warp_sim,
+                                   int num_threads,
+                                   DeepSeekCsaSublayerOutput* out,
+                                   std::string* err);
+
+DeepSeekCsaSublayerParityResult evaluate_deepseek_csa_sublayer_parity(
+    const DeepSeekV41Config& cfg,
+    const DeepSeekLayerWeightsHost& lw,
+    int seq_len,
+    const DeepSeekCsaSublayerOutput& got,
+    const DeepSeekCsaSublayerOutput& ref);
 
 enum class DeepSeekBlockParityTier {
   SyntheticStrict,
@@ -268,9 +366,9 @@ struct DeepSeekBlockParityResult {
   DeepSeekVectorCompareStats comp_partial_kv;
   DeepSeekVectorCompareStats comp_partial_score;
   DeepSeekVectorCompareStats indexer_k;
-  bool state_shapes_valid = true;
-  bool all_finite = true;
-  bool router_indices_exact = true;
+  bool state_shapes_valid = false;
+  bool all_finite = false;
+  bool router_indices_exact = false;
   DeepSeekVectorCompareStats router_weights;
   std::string criterion;
   bool passed = false;
