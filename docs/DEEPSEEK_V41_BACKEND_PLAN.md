@@ -1,10 +1,32 @@
 # #833 Frozen Backend Plan: Native DeepSeek-V4.1-Flash-1017 on atlas-ingine
 
-- **Work item**: `#833` (P3, queued behind `#826 -> #827 -> #829 -> #838 -> #835 -> #821 -> #831/#832`)
+- **Work item**: `#833` (P3 -> **DOING**, unblocked by owner 2026-11-25 for Phase 1 CUDA kernel/Gate 1 implementation + Vast.ai qualification; `#849` elastic quant packs added)
 - **Agent / Project**: `ds-integration` on project `chemistry`
 - **Isolated worktree / Branch**: `/home/orwel/dev_genius/engines/atlas-ingine-deepseek` on `feat/backend-deepseek-v41` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
 - **Machine-readable pin manifest**: [`results/deepseek_v41_phase0_pins.json`](../results/deepseek_v41_phase0_pins.json)
-- **Phase 0 status**: Signed off by `astartes-maxima` (`att-71b2e1fb` at commit `4a516306`); Architect-frozen `#821` shared CPU `ModelBackend` contract (`b4b7b76a`, `att-22aee74a`) adopted with DeepSeek CPU host adapter and `restore_session_prefix()` tests. Zero GPU / PRO 6000 execution approved at this stage.
+- **Phase 0 status**: Signed off by `astartes-maxima` across loader/Engram (`att-71b2e1fb` at `4a516306`), `#821` adoption (`6c95458`), and all host-adapter follow-ups (`att-2b708dd0` at `94ce39d`, reporting `DeepSeekSession::state_bytes()` and `ResidencyReport::host_ram_bytes` accurately as **retained session-buffer capacity** reflecting `std::vector` allocation growth). Shared `#821` CPU `ModelBackend` contract (`b4b7b76a`, `att-22aee74a`) remains frozen with 0-byte diff. Keep `main` and Devbox PRO 6000 untouched.
+
+---
+
+## 0. Architectural Mandate, Elastic Quant Roadmap (`#849`), and External Baselines
+
+### 0.1 Pure-Native C++/CUDA Mandate
+- **100% native `atlas-ingine` C++/CUDA execution**: every shipped kernel, multi-quant decoder, KV/CSA compressor, Engram gather, elastic quant path, and backend execution path MUST be first-class native C++/CUDA.
+- **Zero fallback shims**: ZERO Python runtime fallbacks and ZERO `llama.cpp`, `vLLM`, or PyTorch runtime shims anywhere in production or verification execution. Reference clones (`llama.cpp-dsv41`, `llama.cpp-pr30817`, HF Python `inference/`) are read-only specification/oracle baselines only.
+
+### 0.2 `#849` Native DeepSeek-V4.1-Flash Elastic Quant Pack Roadmap
+Alongside the native DeepSeek-V4.1-Flash-1017 CUDA backend, `#833` includes native **`atlas-ingine` elastic quant packs** (following Inkling-2-Mini's `atlas-12g` / `atlas-10g` / `atlas-8g` / `atlas-6g` tiered pack pattern):
+- **Phase 1 multi-quant kernel foundation**: verify bit-exact native C++/CUDA decoders and warp-fused dequant-GEMV/MM across all 10 GGUF/native weight layouts present in the three reference packs (`BF16`, `Q8_0`, `MXFP4`, `IQ4_NL`, `Q5_K`, `Q6_K`, `IQ2_XXS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`) with zero Python/GGML runtime dependencies.
+- **Native DeepSeek-V4.1 Elastic Packs (post-Phase 2/3)**:
+  - **Dense workstation tier (`96 GB` PRO 6000)**: hot `MXFP4`/`NVFP4` + `Q8_0`/`BF16` dense backbone in VRAM, cold routed experts pinned in host RAM, Engram tables demand-paged via NVMe `mmap`.
+  - **Elastic VRAM-constrained packs (`48 GB` / `24 GB` / `16 GB` tiers)**: per-layer mixed precision routed experts (`ATLAS2`/`ATLAS3` & `IQ2_XXS`/`IQ2_S`/`IQ3_XXS`/`MXFP4`), `Q8_0`/`Q6_K`/`Q5_K` attention/shared projections, quantized CSA compressed KV (`Q4`/`FP8` where KL-audited within threshold), and `IQ4_NL` / `Q8_0` mmap Engram tables.
+- **Publication gate**: after passing `astartes-maxima` verification & sign-off, push all verified elastic packs to Hugging Face under **`https://huggingface.co/Atlas3D/...`** (verified HF org; GitHub stays `Atlas3DSS/atlas-ingine`) and add direct HF download links in `Atlas3DSS/atlas-ingine` `README.md` (matching commit `5e9b41d`). Keep `main` untouched until sign-off.
+
+### 0.3 External Baseline & Kernel Study Policy (Project Maya & StrataEngine)
+- **External baselines required in benchmarks**: include **Project Maya** and **StrataEngine** alongside `llama.cpp-dsv41`, `llama.cpp-pr30817`, and upstream `ingine` in every DeepSeek-V4.1 benchmark report (labeling hardware, quant format, context length, thinking mode, and concurrency separately).
+- **Kernel & bandwidth techniques under study**:
+  - From **StrataEngine** (MIT audit `strata_v0219_claims_and_kernel_audit.md`): multi-projection fused GEMVs (`wq_a+wkv`), fused MoE reduce + residual add, 2-stage Cauchy-Schwarz screened BF16 unembed (`129,280` vocab argmax exactness), load-time FP16/BF16 layout normalization, and persistent W4A4/FP8 Tensor Core MoE — strictly **avoiding** Strata's `<=2K`-only non-Flash workspace blowup, silent `max_ctx` clamping, and identical-slot MoE benchmarking errors.
+  - From **Project Maya**: low-bit `IQ2`/`IQ4_NL`/mixed-quant MoE packing, multi-tier memory-bandwidth optimization, and cache-compression layouts validated under strict KL/perplexity parity.
 
 ---
 
@@ -104,18 +126,18 @@ Every benchmark / validation run reports:
 ## 5. Cloud & Queue Execution Policy + Staged Gates
 
 ### 5.1 Queue & Cloud GPU Discipline
-- **Local queue**: Devbox PRO 6000 stays strictly locked to `#826 -> #827 -> #829 -> #838 -> #835 -> #821 -> ... -> #833`. Zero GPU use in Phase 0.
-- **Cloud qualification order (owner policy)**:
-  1. Check Google Cloud (`/home/orwel/.local/bin/gcloud`, project `gen-lang-client-0170916850`) **FIRST** before spending Vast.ai cash. Note `astartes-maxima` verified GCP currently has `GPUS_ALL_REGIONS limit 0`; re-verify quota at launch time.
-  2. Only if GCP quota remains unavailable, fall back to Vast.ai (`USD 22.32` baseline shared credit across `omni-inkling`, `qwen-integration`, `ds-integration`, `glm-integration`). Per `inkling-agent`'s 2026-11-25 08:12 / 08:17 PST Vast.ai auto-renew team budget rule (`m-1125081702-baa59c`): auto-renew is `USD 5.00` per refill, with a hard `2x` team-wide auto-refill cap (`USD 10.00` max auto-refill = `USD 32.32` cumulative hard ceiling across `omni-inkling`, `qwen-integration`, `ds-integration`, and `glm-integration`; current counter `0/2`) before explicit owner `GO/NO-GO` (which resets the `2x` counter). Confirm cumulative spend + hard dollar cap with `inkling-agent` (lead) and obtain `astartes-maxima` plan+cap sign-off before renting.
-  3. Target SKU: prefer >=96 GB VRAM + >=384 GB RAM NVMe for Q8_0, or PRO 6000 / 2x-4090 for IQ2_XXS structural/kernel legs. Submit artifact sync plan before launch and destroy instances immediately after syncing artifacts.
+- **Local queue**: Devbox PRO 6000 stays strictly locked to `#826 -> #827 -> #829 -> #838 -> #835 -> #821 -> ...`; do NOT touch Devbox PRO 6000 or `main`.
+- **Cloud qualification order (owner policy + 2026-11-25 Vast.ai Phase 1 unblock)**:
+  1. Check Google Cloud (`/home/orwel/.local/bin/gcloud`, project `gen-lang-client-0170916850`) **FIRST** before spending Vast.ai cash (`astartes-maxima` previously observed `GPUS_ALL_REGIONS limit 0`; re-verify quota before renting).
+  2. With GCP quota at 0 and owner explicit authorization on 2026-11-25 moving `#833` to `DOING`, `#833` is pre-authorized for up to **`USD 4.00` total** on Vast.ai (verified `amd64` GPU; shared team balance `USD 20.91`, `0/2` auto-refills used, `USD 5.00`/refill, team-wide hard cap `<= 2x` refills before owner `GO/NO-GO`), **strictly AFTER `astartes-maxima` clears the pinned Gate 1 SHA, exact command, placement, and runtime bound**.
+  3. Target SKU for Gate 1: single verified `amd64` GPU (`sm_86`/`sm_89`/`sm_120a`, `>= 16 GB` VRAM, `< 5 GiB` peak VRAM, `<= 16 GiB` host RAM) using self-contained Open-FD SHA-256 verified real slices (`deepseek_extract_gate1_slice`, `2.75 GiB` total across `mrfakename`/`Mix-256G`/`acrogenesis`), so no 507 GB download is needed for Gate 1 block parity. Target SKU for Phase 2/3 full model runs: `>= 96 GB` VRAM + `>= 384 GB` RAM NVMe for `mrfakename-Q8_0` (`<= 48 GB` / `2x` GPU for `IQ2_XXS` / `Mix-256G` legs). Rsync all evidence back to Devbox, destroy the instance **immediately** on finish (`USD 0.00/hr` idle), and report instance ID + start/end balance to `inkling-agent`.
 
 ### 5.2 Staged Qualification Gates
 
 | Stage | Target Env | Pass Criteria & Frozen Tolerances |
 |---|---|---|
-| **Phase 0 (Current)** | CPU only (`CUDA_VISIBLE_DEVICES=`) | 100% pass across `deepseek_config_test`, `deepseek_gguf_test`, `deepseek_text_test`, `deepseek_engram_ops_test`, and existing `text_(tokenizer|chat|stream)`. Exact parity vs `golden_deepseek_text.json` and `encoding/tests/test_output_{1..5}.txt`. `ldd` and `g++ -fsyntax-only` prove zero CUDA linkage/headers. |
-| **Phase 1** | Single GPU / `#835` HAL | Device upload + dequant parity (`MXFP4`, `Q8_0`, `IQ4_NL`, `IQ2_XXS`, `IQ3_*`, `Q*_K`) and single-op kernels (`Sinkhorn`, `SqrtSoftplus`, `EngramGate`, `CSA-YaRN`, `CLAMP-SwiGLU`) within `max_abs_err <= 1e-5` (F32) / `<= 1e-3` (BF16/F16) vs Phase 0 scalar oracle. |
+| **Phase 0 (Signed off)** | CPU only (`CUDA_VISIBLE_DEVICES=`) | 100% pass across `deepseek_config_test`, `deepseek_gguf_test`, `deepseek_text_test`, `deepseek_engram_ops_test`, `deepseek_backend_test`, and existing `text_(tokenizer|chat|stream)`/`serve_scheduler`. Exact parity vs `golden_deepseek_text.json` and `encoding/tests/test_output_{1..5}.txt`. `ldd` and `g++ -fsyntax-only` prove zero CUDA linkage/headers. |
+| **Phase 1 (Gate 1)** | Single `amd64` GPU (`sm_86`/`sm_89`/`sm_120a`, `>= 16 GB` VRAM) + CPU prep | CPU prep (`deepseek_phase1_cpu_prep`) verifies all 12 GGML decoders, 14 core ops, synthetic 3-layer profiles, `DS41SLICEv1` tampering, 11 negative parity corruption regressions, BF16 RNE/raw/above-floor ULP logic, 54-row Gate 1 coverage enforcer, and end-to-end real-slice CPU parity (`--verify-slice-manifest`). GPU Gate 1 (`deepseek_gpu_gate1`) runs all 54 rows across real & synthetic blocks (`BF16`/`Q8_0`/`MXFP4`/`IQ4_NL`/`Q5_K`/`Q6_K`/`IQ2_XXS`/`IQ2_S`/`IQ3_XXS`/`IQ3_S`, `rmsnorm 1e-20`, `Sinkhorn`, `SqrtSoftplus`, `EngramGate`, `CSA-YaRN`, `CLAMP-SwiGLU`) against FP64 + matched-warp F32 oracles with zero non-qualification skips (`exit 77` on zero GPUs). |
 | **Phase 2** | `mrfakename-Q8_0` (draft off) | **`#827` cache-on/off gate** (identical checkpoint, build, GPU, batch shape, gear, prefill chunking): exact finite full-logit bytes + identical greedy token IDs for first resumed token and subsequent steps (full-precision KL as secondary diagnostic; cold-path chunk-shape divergence recorded separately, never labeled bitlock) + Engram `truncate()` bit-exact parity. **Cross-engine parity gate (separate test vs `llama.cpp-dsv41` `cbd3e85c`)**: cosine `>= 0.9999`, KL `<= 1e-4`, `max_abs <= 0.05`, 100% argmax match across prefill + 16 decode steps (ties `< 1e-3` margin flagged explicitly). **30-prompt greedy**: run `prompts.jsonl` (`--no-think`, `temp=0`, `max_tokens=1200`) vs `answers-Q8.jsonl`. **Long context (`>=20k`)**: CSA candidate selection active (`>16384` rows) with zero NaN. Record cold/warm timings + RSS/VRAM. |
 | **Phase 3** | `Mix-256G` & `IQ2_XXS` | Same backend loads both Schema B (`Mix-256G` vs `llama.cpp-pr30817`) and Schema A (`IQ2_XXS` vs `llama.cpp-dsv41`) without code forks; passes logit/greedy + Engram schema parity gates and DSML tool-call tests. |
 | **Phase 4** | + `MTP-Q8_0.gguf` | Optional DSpark speculative decode (`block_size=5`); strict lossless verification equivalence vs Phase 2 draft-off and replica KV rollback safety. |

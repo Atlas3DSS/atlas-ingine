@@ -198,8 +198,31 @@ DeepSeekResidencyReport estimate_residency(
     uint64_t kv_workspace_reserve_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL);
 
 // Pure-C++20 SHA-256 & manifest helpers (no external SSL dependency).
+class IncrementalSha256 {
+ public:
+  IncrementalSha256() = default;
+  void update(const void* data, size_t len);
+  std::string finish();
+
+ private:
+  void compress(const uint8_t block[64]);
+  uint32_t state_[8] = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+                        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+  uint64_t bitlen_ = 0;
+  uint8_t buf_[64]{};
+  size_t buf_len_ = 0;
+};
+
 std::string sha256_bytes(const void* data, size_t len);
 bool sha256_file(const std::string& path, std::string* hex_out, std::string* err);
 std::string compute_weight_manifest_sha256(const GgufPack& pack);
+
+// Reads `[tensor_byte_offset, tensor_byte_offset + byte_len)` of `tensor_name` via open-FD `pread`.
+bool read_gguf_tensor_slice_open_fd(const GgufPack& pack,
+                                    const std::string& tensor_name,
+                                    uint64_t tensor_byte_offset,
+                                    uint64_t byte_len,
+                                    std::vector<uint8_t>* out,
+                                    std::string* err);
 
 }  // namespace ingine::model::deepseek
