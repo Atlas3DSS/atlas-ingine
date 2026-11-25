@@ -6,6 +6,7 @@ add_library(ingine_model_deepseek_host STATIC
   tokenizer.cpp
   chat_format.cpp
   scalar_ops.cpp
+  block_cpu.cpp
   backend.cpp
 )
 ingine_internal_includes(ingine_model_deepseek_host)
@@ -18,3 +19,17 @@ target_link_libraries(ingine_model_deepseek_host
     ingine_utf8proc
 )
 target_compile_features(ingine_model_deepseek_host PUBLIC cxx_std_20)
+
+# Pure-CUDA SM86/SM89/SM120a kernels for DeepSeek-V4.1-Flash (#833).
+add_library(ingine_model_deepseek_cuda STATIC
+  cuda_ops.cu
+)
+ingine_internal_includes(ingine_model_deepseek_cuda)
+ingine_cuda_target(ingine_model_deepseek_cuda)
+target_link_libraries(ingine_model_deepseek_cuda
+  PUBLIC
+    ingine_model_deepseek_host
+    ingine_core
+    CUDA::cudart
+)
+target_compile_features(ingine_model_deepseek_cuda PUBLIC cxx_std_20)

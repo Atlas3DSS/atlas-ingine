@@ -83,6 +83,7 @@ class DeepSeekSession : public ingine::model::BackendSession {
   DeepSeekSession(ingine::model::BackendStateIdentity identity, const DeepSeekV41Config& config);
 
   void reset() override;
+  // Returns retained host session-buffer capacity (vector capacity*sizeof, including static Engram tables).
   std::size_t state_bytes() const noexcept override;
   std::span<const std::int32_t> committed_tokens() const noexcept override { return committed_tokens_; }
   std::span<const std::uint8_t> committed_token_mask() const noexcept override {

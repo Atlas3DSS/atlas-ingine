@@ -27,3 +27,27 @@ ingine_add_test(NAME deepseek_backend_test
   LIBS ingine_model_deepseek_host ingine_engine
   LABELS deepseek backend cpu
   TIMEOUT 300)
+
+ingine_add_test(NAME deepseek_phase1_cpu_prep
+  SOURCES test_deepseek_phase1_cpu_prep.cpp
+  LIBS ingine_model_deepseek_host ingine_engine nlohmann_json::nlohmann_json
+  LABELS deepseek phase1 cpu
+  ORACLE
+  TIMEOUT 300)
+
+add_executable(deepseek_extract_gate1_slice extract_gate1_slice.cpp)
+ingine_internal_includes(deepseek_extract_gate1_slice)
+target_link_libraries(deepseek_extract_gate1_slice
+  PRIVATE
+    ingine_model_deepseek_host
+    nlohmann_json::nlohmann_json)
+target_compile_features(deepseek_extract_gate1_slice PRIVATE cxx_std_20)
+target_compile_options(deepseek_extract_gate1_slice PRIVATE ${INGINE_ORACLE_FLAGS})
+
+ingine_add_test(NAME deepseek_gpu_gate1
+  SOURCES test_deepseek_gpu_gate1.cpp
+  LIBS ingine_model_deepseek_cuda ingine_model_deepseek_host ingine_core nlohmann_json::nlohmann_json
+  LABELS deepseek phase1
+  GPU
+  ORACLE
+  TIMEOUT 900)

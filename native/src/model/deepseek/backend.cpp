@@ -844,7 +844,7 @@ void DeepSeekHostBackend::evaluate_teacher_forced(
 ingine::model::ResidencyReport DeepSeekHostBackend::residency_report() const {
   ingine::model::ResidencyReport rep;
   // CPU-only Phase 0 host adapter allocates no device weights/KV/cache, mmap weights, or swap;
-  // report strictly live host session buffer bytes and live process RSS.
+  // report strictly retained host session-buffer capacity bytes and live process RSS.
   {
     std::lock_guard<std::mutex> lock(slots_mu_);
     for (const auto& slot : slots_) {

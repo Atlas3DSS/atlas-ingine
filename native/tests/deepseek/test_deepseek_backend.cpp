@@ -653,12 +653,13 @@ int main() {
       backend.release_session(0);
     }
 
-    // Deterministic owned state_bytes(): 1x64 chunk vs 64x1 single-token commits (out_engram_hashes=nullptr) + concurrent reader test.
+    // Retained session-buffer capacity accounting: 1x64 chunk vs 64x1 steps, 1x65 vs 65x1 vector growth, and concurrent polling.
     {
       ds::DeepSeekHostBackend b_chunk(verified_a, rt_ok, prof_a);
       ds::DeepSeekHostBackend b_step(verified_a, rt_ok, prof_a);
       auto* s_chunk = dynamic_cast<ds::DeepSeekSession*>(b_chunk.acquire_session(0));
       auto* s_step = dynamic_cast<ds::DeepSeekSession*>(b_step.acquire_session(0));
+      const std::size_t static_engram = s_chunk->engram_session().allocated_bytes();
 
       std::vector<int32_t> tok64(64);
       std::vector<uint8_t> mask64(64, 1U);
@@ -674,14 +675,37 @@ int main() {
                                         std::span<const uint8_t>(&mask64[i], 1), nullptr, &err),
                   "commit 1-token step");
       }
-      const std::size_t min_expected = 64 * sizeof(int32_t) + 64 * sizeof(uint8_t) +
-                                       s_chunk->engram_session().allocated_bytes();
+      const std::size_t min_expected = static_engram + 64 * 2 * (sizeof(int32_t) + sizeof(uint8_t));
       const std::size_t chunk_bytes = s_chunk->state_bytes();
       ck.expect(chunk_bytes == s_step->state_bytes() &&
-                    chunk_bytes >= min_expected &&
+                    chunk_bytes == min_expected &&
                     b_chunk.residency_report().host_ram_bytes == chunk_bytes &&
                     b_step.residency_report().host_ram_bytes == chunk_bytes,
-                "1x64 chunk and 64x1 steps yield identical owned state_bytes() including Engram buffers");
+                "1x64 chunk and 64x1 steps yield identical retained session-buffer capacity (1992 B)");
+
+      // Clarified vector capacity growth at 65 tokens (2002 B single append vs 2632 B single-token appends).
+      {
+        ds::DeepSeekHostBackend b_c65(verified_a, rt_ok, prof_a);
+        ds::DeepSeekHostBackend b_s65(verified_a, rt_ok, prof_a);
+        auto* s_c65 = dynamic_cast<ds::DeepSeekSession*>(b_c65.acquire_session(0));
+        auto* s_s65 = dynamic_cast<ds::DeepSeekSession*>(b_s65.acquire_session(0));
+        std::vector<int32_t> tok65(65, 1);
+        std::vector<uint8_t> mask65(65, 1U);
+        ck.expect(s_c65->commit_tokens(tok65, mask65, nullptr, &err), "commit 65 tokens in one append");
+        for (std::size_t i = 0; i < 65; ++i) {
+          ck.expect(s_s65->commit_tokens(std::span<const int32_t>(&tok65[i], 1),
+                                         std::span<const uint8_t>(&mask65[i], 1), nullptr, &err),
+                    "commit 65th 1-token step");
+        }
+        const std::size_t bytes_c65 = s_c65->state_bytes();
+        const std::size_t bytes_s65 = s_s65->state_bytes();
+        ck.expect(bytes_c65 > chunk_bytes && bytes_s65 > bytes_c65 &&
+                      bytes_c65 == static_engram + 65 * 2 * (sizeof(int32_t) + sizeof(uint8_t)) &&
+                      bytes_s65 >= static_engram + 128 * 2 * (sizeof(int32_t) + sizeof(uint8_t)),
+                  "65 tokens reflect retained vector buffer allocation growth (2002 vs 2632 B)");
+        b_c65.release_session(0);
+        b_s65.release_session(0);
+      }
 
       b_chunk.release_session(0);
       b_chunk.reset_session();
@@ -689,7 +713,7 @@ int main() {
       ck.expect(s_chunk->state_bytes() == post_reset_engram && post_reset_engram > 0 &&
                     post_reset_engram < chunk_bytes &&
                     b_chunk.residency_report().host_ram_bytes == post_reset_engram,
-                "post-reset state_bytes() equals retained static Engram storage (< pre-reset)");
+                "post-reset state_bytes() returns to retained static Engram table baseline (< pre-reset)");
 
       // Concurrent telemetry reader while borrower mutates session on b_chunk.
       auto* borrower = dynamic_cast<ds::DeepSeekSession*>(b_chunk.acquire_session(0));
