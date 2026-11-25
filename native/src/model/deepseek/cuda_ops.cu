@@ -1216,7 +1216,6 @@ cudaError_t launch_csa_compress_pool_f32(const float* d_x_kv,
   }
   if (start_pos == 0) {
     const int n_groups = seq_len / ratio;
-    const int rem = seq_len % ratio;
     if (n_groups > 0) {
       dim3 grid(n_groups, (head_dim + 255) / 256);
       csa_pool_complete_groups_kernel<<<grid, 256, 0, stream>>>(
@@ -1224,12 +1223,21 @@ cudaError_t launch_csa_compress_pool_f32(const float* d_x_kv,
       const cudaError_t st = cudaGetLastError();
       if (st != cudaSuccess) return st;
     }
-    if (rem > 0) {
-      const size_t off = static_cast<size_t>(n_groups * ratio) * head_dim;
-      const size_t nbytes = static_cast<size_t>(rem) * head_dim * sizeof(float);
-      cudaError_t st = cudaMemcpyAsync(d_partial_kv, d_x_kv + off, nbytes, cudaMemcpyDeviceToDevice, stream);
+    const int tail_start = std::max(0, seq_len - ratio);
+    const size_t row_bytes = static_cast<size_t>(head_dim) * sizeof(float);
+    for (int t = tail_start; t < seq_len; ++t) {
+      const int slot = t % ratio;
+      cudaError_t st = cudaMemcpyAsync(d_partial_kv + static_cast<size_t>(slot) * head_dim,
+                                       d_x_kv + static_cast<size_t>(t) * head_dim,
+                                       row_bytes,
+                                       cudaMemcpyDeviceToDevice,
+                                       stream);
       if (st != cudaSuccess) return st;
-      st = cudaMemcpyAsync(d_partial_score, d_x_score + off, nbytes, cudaMemcpyDeviceToDevice, stream);
+      st = cudaMemcpyAsync(d_partial_score + static_cast<size_t>(slot) * head_dim,
+                           d_x_score + static_cast<size_t>(t) * head_dim,
+                           row_bytes,
+                           cudaMemcpyDeviceToDevice,
+                           stream);
       if (st != cudaSuccess) return st;
     }
     *out_groups = n_groups;
@@ -2059,6 +2067,249 @@ bool run_deepseek_blocks_gpu(const DeepSeekBlockBundleHost& bundle,
     }
   }
   if (!check_cuda(cudaStreamSynchronize(stream), "final sync", err)) return false;
+  out->peak_vram_bytes = tracker.peak;
+  return true;
+}
+
+bool run_deepseek_csa_sublayer_gpu(const DeepSeekV41Config& cfg,
+                                   const DeepSeekLayerWeightsHost& lw,
+                                   std::span<const float> x_attn_in,
+                                   int seq_len,
+                                   DeepSeekCsaSublayerOutput* out,
+                                   std::string* err,
+                                   cudaStream_t stream) {
+  if (!out) {
+    if (err) *err = "run_deepseek_csa_sublayer_gpu: null output";
+    return false;
+  }
+  if (seq_len <= 0 || cfg.hidden_size <= 0 || cfg.head_dim <= 0 || cfg.num_attention_heads <= 0 ||
+      cfg.o_groups <= 0 || cfg.o_lora_rank <= 0 || cfg.q_lora_rank <= 0 ||
+      cfg.index_n_heads <= 0 || cfg.index_head_dim <= 0 || cfg.index_topk <= 0 ||
+      cfg.sliding_window <= 0) {
+    if (err) *err = "run_deepseek_csa_sublayer_gpu: invalid config or seq_len";
+    return false;
+  }
+  const int dim = cfg.hidden_size;
+  if (x_attn_in.size() != static_cast<size_t>(seq_len) * static_cast<size_t>(dim)) {
+    if (err) *err = "run_deepseek_csa_sublayer_gpu: x_attn_in size mismatch";
+    return false;
+  }
+  if (lw.compress_ratio <= 1 || !lw.is_kv_source || !lw.is_index_source) {
+    if (err) *err = "run_deepseek_csa_sublayer_gpu: layer must be CSA(ratio>1)+Indexer source";
+    return false;
+  }
+  const int ratio = lw.compress_ratio;
+  const int compress_len = seq_len / ratio;
+  if (compress_len <= 0) {
+    if (err) *err = "run_deepseek_csa_sublayer_gpu: seq_len < compress_ratio produces empty compress_len";
+    return false;
+  }
+  const int n_heads = cfg.num_attention_heads;
+  const int head_dim = cfg.head_dim;
+  const int rope_dim = cfg.qk_rope_head_dim;
+  const int q_lora = cfg.q_lora_rank;
+  const int o_groups = cfg.o_groups;
+  const int o_lora = cfg.o_lora_rank;
+  if ((n_heads * head_dim) % o_groups != 0) {
+    if (err) *err = "run_deepseek_csa_sublayer_gpu: n_heads*head_dim not divisible by o_groups";
+    return false;
+  }
+  const int group_in = (n_heads * head_dim) / o_groups;
+
+  GpuMemTracker tracker;
+
+  DevBuf<uint8_t> d_attn_norm, d_q_a_norm, d_kv_a_norm, d_sinks, d_comp_norm, d_idx_k_norm;
+  DevBuf<uint8_t> d_qa, d_qb, d_kv, d_wo_a, d_wo_b, d_ckv_w, d_cgate_w, d_ik_w, d_iqb_w, d_iproj_w;
+  if (!upload_f32_tensor(lw.attn_norm, &d_attn_norm, &tracker, stream, err) ||
+      !upload_f32_tensor(lw.attn_q_a_norm, &d_q_a_norm, &tracker, stream, err) ||
+      !upload_f32_tensor(lw.attn_kv_a_norm, &d_kv_a_norm, &tracker, stream, err) ||
+      !upload_f32_tensor(lw.attn_sinks, &d_sinks, &tracker, stream, err) ||
+      !upload_f32_tensor(lw.attn_compressor_norm, &d_comp_norm, &tracker, stream, err) ||
+      !upload_f32_tensor(lw.indexer_k_norm, &d_idx_k_norm, &tracker, stream, err) ||
+      !check_cuda(d_qa.upload_tensor(lw.attn_q_a, &tracker, stream), "csa_qa", err) ||
+      !check_cuda(d_qb.upload_tensor(lw.attn_q_b, &tracker, stream), "csa_qb", err) ||
+      !check_cuda(d_kv.upload_tensor(lw.attn_kv, &tracker, stream), "csa_kv", err) ||
+      !check_cuda(d_wo_a.upload_tensor(lw.attn_output_a, &tracker, stream), "csa_woa", err) ||
+      !check_cuda(d_wo_b.upload_tensor(lw.attn_output_b, &tracker, stream), "csa_wob", err) ||
+      !check_cuda(d_ckv_w.upload_tensor(lw.attn_compressor_kv, &tracker, stream), "csa_ckv_w", err) ||
+      !check_cuda(d_cgate_w.upload_tensor(lw.attn_compressor_gate, &tracker, stream), "csa_cgate_w", err) ||
+      !check_cuda(d_ik_w.upload_tensor(lw.indexer_attn_k, &tracker, stream), "csa_ik_w", err) ||
+      !check_cuda(d_iqb_w.upload_tensor(lw.indexer_attn_q_b, &tracker, stream), "csa_iqb_w", err) ||
+      !check_cuda(d_iproj_w.upload_tensor(lw.indexer_proj, &tracker, stream), "csa_iproj_w", err)) {
+    return false;
+  }
+
+  const int rope_len = std::max(seq_len + 8, 64);
+  std::vector<float> h_cos_cmp, h_sin_cmp;
+  yarn_rope_freqs_ref(rope_dim,
+                      rope_len,
+                      static_cast<int>(cfg.yarn.original_max_position_embeddings),
+                      cfg.compress_rope_theta,
+                      cfg.yarn.factor,
+                      cfg.yarn.beta_fast,
+                      cfg.yarn.beta_slow,
+                      &h_cos_cmp,
+                      &h_sin_cmp);
+  const std::vector<float> h_x_in(x_attn_in.begin(), x_attn_in.end());
+
+  const int win_width = std::min(seq_len, cfg.sliding_window);
+  std::vector<int32_t> h_win_idxs(static_cast<size_t>(seq_len) * win_width, -1);
+  for (int t = 0; t < seq_len; ++t) {
+    const int lo = std::max(0, t - cfg.sliding_window + 1);
+    for (int k = 0; k < win_width; ++k) {
+      h_win_idxs[static_cast<size_t>(t) * win_width + k] = (lo + k <= t) ? (lo + k) : -1;
+    }
+  }
+
+  const int topk_cap = std::min(cfg.index_topk, compress_len);
+  const int combined_kv_len = seq_len + compress_len;
+  const int combined_topk_w = win_width + topk_cap;
+  const std::vector<float> h_neg_inf(static_cast<size_t>(ratio) * head_dim, -std::numeric_limits<float>::infinity());
+
+  DevBuf<float> d_cos_cmp, d_sin_cmp, d_x_in, d_x_norm, d_qr_raw, d_qr, d_q, d_wkv_raw, d_wkv;
+  DevBuf<float> d_ckv, d_cgate, d_partial_kv, d_partial_score, d_latent;
+  DevBuf<float> d_ik_raw, d_idx_k, d_idx_q, d_idx_pw, d_compress_kv, d_combined_kv;
+  DevBuf<float> d_attn_o, d_wo_a_out, d_attn_proj;
+  DevBuf<int32_t> d_win_idxs, d_topk_idxs, d_combined_idxs;
+
+  if (!check_cuda(d_cos_cmp.upload(h_cos_cmp, &tracker, stream), "csa_cos", err) ||
+      !check_cuda(d_sin_cmp.upload(h_sin_cmp, &tracker, stream), "csa_sin", err) ||
+      !check_cuda(d_x_in.upload(h_x_in, &tracker, stream), "csa_xin", err) ||
+      !check_cuda(d_win_idxs.upload(h_win_idxs, &tracker, stream), "csa_widxs", err) ||
+      !check_cuda(d_partial_score.upload(h_neg_inf, &tracker, stream), "csa_pscore_init", err) ||
+      !check_cuda(d_partial_kv.alloc(static_cast<size_t>(ratio) * head_dim, &tracker), "csa_pkv", err) ||
+      !check_cuda(cudaMemsetAsync(d_partial_kv.ptr, 0, d_partial_kv.bytes, stream), "csa_pkv_zero", err) ||
+      !check_cuda(d_x_norm.alloc(static_cast<size_t>(seq_len) * dim, &tracker), "csa_xnorm", err) ||
+      !check_cuda(d_qr_raw.alloc(static_cast<size_t>(seq_len) * q_lora, &tracker), "csa_qr_raw", err) ||
+      !check_cuda(d_qr.alloc(static_cast<size_t>(seq_len) * q_lora, &tracker), "csa_qr", err) ||
+      !check_cuda(d_q.alloc(static_cast<size_t>(seq_len) * n_heads * head_dim, &tracker), "csa_q", err) ||
+      !check_cuda(d_wkv_raw.alloc(static_cast<size_t>(seq_len) * head_dim, &tracker), "csa_wkv_raw", err) ||
+      !check_cuda(d_wkv.alloc(static_cast<size_t>(seq_len) * head_dim, &tracker), "csa_wkv", err) ||
+      !check_cuda(d_ckv.alloc(static_cast<size_t>(seq_len) * head_dim, &tracker), "csa_ckv", err) ||
+      !check_cuda(d_cgate.alloc(static_cast<size_t>(seq_len) * head_dim, &tracker), "csa_cgate", err) ||
+      !check_cuda(d_latent.alloc(static_cast<size_t>(seq_len) * head_dim, &tracker), "csa_latent", err) ||
+      !check_cuda(d_ik_raw.alloc(static_cast<size_t>(compress_len) * cfg.index_head_dim, &tracker), "csa_ik_raw", err) ||
+      !check_cuda(d_idx_k.alloc(static_cast<size_t>(compress_len) * cfg.index_head_dim, &tracker), "csa_idx_k", err) ||
+      !check_cuda(d_idx_q.alloc(static_cast<size_t>(seq_len) * cfg.index_n_heads * cfg.index_head_dim, &tracker), "csa_idx_q", err) ||
+      !check_cuda(d_idx_pw.alloc(static_cast<size_t>(seq_len) * cfg.index_n_heads, &tracker), "csa_idx_pw", err) ||
+      !check_cuda(d_topk_idxs.alloc(static_cast<size_t>(seq_len) * topk_cap, &tracker), "csa_topk", err) ||
+      !check_cuda(d_compress_kv.alloc(static_cast<size_t>(compress_len) * head_dim, &tracker), "csa_comp_kv", err) ||
+      !check_cuda(d_combined_kv.alloc(static_cast<size_t>(combined_kv_len) * head_dim, &tracker), "csa_comb_kv", err) ||
+      !check_cuda(d_combined_idxs.alloc(static_cast<size_t>(seq_len) * combined_topk_w, &tracker), "csa_comb_idxs", err) ||
+      !check_cuda(d_attn_o.alloc(static_cast<size_t>(seq_len) * n_heads * head_dim, &tracker), "csa_attn_o", err) ||
+      !check_cuda(d_wo_a_out.alloc(static_cast<size_t>(seq_len) * o_groups * o_lora, &tracker), "csa_woa_out", err) ||
+      !check_cuda(d_attn_proj.alloc(static_cast<size_t>(seq_len) * dim, &tracker), "csa_attn_proj", err)) {
+    return false;
+  }
+
+  cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+  const auto destroy_events = [&]() {
+    if (ev_start) cudaEventDestroy(ev_start);
+    if (ev_stop) cudaEventDestroy(ev_stop);
+  };
+  if (!check_cuda(cudaEventCreate(&ev_start), "csa_ev_start", err) ||
+      !check_cuda(cudaEventCreate(&ev_stop), "csa_ev_stop", err) ||
+      !check_cuda(cudaEventRecord(ev_start, stream), "csa_record_start", err)) {
+    destroy_events();
+    return false;
+  }
+
+  int new_groups = 0;
+  int topk_width = 0;
+  const bool launched =
+      check_cuda(launch_rmsnorm_f32(d_x_in.ptr, reinterpret_cast<const float*>(d_attn_norm.ptr), seq_len, dim, cfg.rms_norm_eps, d_x_norm.ptr, stream), "csa_attn_norm", err) &&
+      check_cuda(launch_ggml_linear_f32(lw.attn_q_a.ggml_type, d_qa.ptr, d_x_norm.ptr, seq_len, q_lora, dim, d_qr_raw.ptr, stream), "csa_qa", err) &&
+      check_cuda(launch_rmsnorm_f32(d_qr_raw.ptr, reinterpret_cast<const float*>(d_q_a_norm.ptr), seq_len, q_lora, cfg.rms_norm_eps, d_qr.ptr, stream), "csa_qa_norm", err) &&
+      check_cuda(launch_ggml_linear_f32(lw.attn_q_b.ggml_type, d_qb.ptr, d_qr.ptr, seq_len, n_heads * head_dim, q_lora, d_q.ptr, stream), "csa_qb", err) &&
+      check_cuda(launch_apply_rope_norm_f32(d_q.ptr, d_cos_cmp.ptr, d_sin_cmp.ptr, seq_len, n_heads, head_dim, rope_dim, 0, 1, false, stream), "csa_rope_q", err) &&
+      check_cuda(launch_ggml_linear_f32(lw.attn_kv.ggml_type, d_kv.ptr, d_x_norm.ptr, seq_len, head_dim, dim, d_wkv_raw.ptr, stream), "csa_kv", err) &&
+      check_cuda(launch_rmsnorm_f32(d_wkv_raw.ptr, reinterpret_cast<const float*>(d_kv_a_norm.ptr), seq_len, head_dim, cfg.rms_norm_eps, d_wkv.ptr, stream), "csa_kv_norm", err) &&
+      check_cuda(launch_apply_rope_norm_f32(d_wkv.ptr, d_cos_cmp.ptr, d_sin_cmp.ptr, seq_len, 1, head_dim, rope_dim, 0, 1, false, stream), "csa_rope_wkv", err) &&
+      check_cuda(launch_ggml_linear_f32(lw.attn_compressor_kv.ggml_type, d_ckv_w.ptr, d_x_norm.ptr, seq_len, head_dim, dim, d_ckv.ptr, stream), "csa_ckv", err) &&
+      check_cuda(launch_ggml_linear_f32(lw.attn_compressor_gate.ggml_type, d_cgate_w.ptr, d_x_norm.ptr, seq_len, head_dim, dim, d_cgate.ptr, stream), "csa_cgate", err) &&
+      check_cuda(launch_csa_compress_pool_f32(d_ckv.ptr, d_cgate.ptr, reinterpret_cast<const float*>(d_comp_norm.ptr), seq_len, head_dim, ratio, 0, cfg.rms_norm_eps, d_partial_kv.ptr, d_partial_score.ptr, d_latent.ptr, &new_groups, stream), "csa_pool", err);
+
+  if (!launched || new_groups != compress_len) {
+    if (launched && new_groups != compress_len && err) {
+      *err = "run_deepseek_csa_sublayer_gpu: unexpected csa_compress_pool group count";
+    }
+    destroy_events();
+    return false;
+  }
+
+  const bool idx_ok =
+      check_cuda(launch_ggml_linear_f32(lw.indexer_attn_k.ggml_type, d_ik_w.ptr, d_latent.ptr, compress_len, cfg.index_head_dim, head_dim, d_ik_raw.ptr, stream), "csa_ik", err) &&
+      check_cuda(launch_rmsnorm_f32(d_ik_raw.ptr, reinterpret_cast<const float*>(d_idx_k_norm.ptr), compress_len, cfg.index_head_dim, cfg.rms_norm_eps, d_idx_k.ptr, stream), "csa_ik_norm", err) &&
+      check_cuda(launch_apply_rope_norm_f32(d_idx_k.ptr, d_cos_cmp.ptr, d_sin_cmp.ptr, compress_len, 1, cfg.index_head_dim, rope_dim, 0, ratio, false, stream), "csa_rope_ik", err) &&
+      check_cuda(launch_ggml_linear_f32(lw.indexer_attn_q_b.ggml_type, d_iqb_w.ptr, d_qr.ptr, seq_len, cfg.index_n_heads * cfg.index_head_dim, q_lora, d_idx_q.ptr, stream), "csa_iqb", err) &&
+      check_cuda(launch_apply_rope_norm_f32(d_idx_q.ptr, d_cos_cmp.ptr, d_sin_cmp.ptr, seq_len, cfg.index_n_heads, cfg.index_head_dim, rope_dim, 0, 1, false, stream), "csa_rope_iq", err) &&
+      check_cuda(launch_ggml_linear_f32(lw.indexer_proj.ggml_type, d_iproj_w.ptr, d_x_norm.ptr, seq_len, cfg.index_n_heads, dim, d_idx_pw.ptr, stream), "csa_iproj", err) &&
+      check_cuda(launch_lightning_indexer_step_f32(d_idx_q.ptr, d_idx_k.ptr, d_idx_pw.ptr, nullptr, seq_len, compress_len, cfg.index_n_heads, cfg.index_head_dim, 0, ratio, cfg.index_topk, seq_len, d_topk_idxs.ptr, &topk_width, stream), "csa_indexer", err);
+
+  if (!idx_ok || topk_width != topk_cap) {
+    if (idx_ok && topk_width != topk_cap && err) {
+      *err = "run_deepseek_csa_sublayer_gpu: unexpected indexer topk_width";
+    }
+    destroy_events();
+    return false;
+  }
+
+  bool comb_ok =
+      check_cuda(cudaMemcpyAsync(d_compress_kv.ptr, d_latent.ptr, static_cast<size_t>(compress_len) * head_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream), "csa_cp_ckv", err) &&
+      check_cuda(launch_apply_rope_norm_f32(d_compress_kv.ptr, d_cos_cmp.ptr, d_sin_cmp.ptr, compress_len, 1, head_dim, rope_dim, 0, ratio, false, stream), "csa_rope_ckv", err) &&
+      check_cuda(cudaMemcpyAsync(d_combined_kv.ptr, d_wkv.ptr, static_cast<size_t>(seq_len) * head_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream), "csa_comb_w", err) &&
+      check_cuda(cudaMemcpyAsync(d_combined_kv.ptr + static_cast<size_t>(seq_len) * head_dim, d_compress_kv.ptr, static_cast<size_t>(compress_len) * head_dim * sizeof(float), cudaMemcpyDeviceToDevice, stream), "csa_comb_c", err);
+
+  for (int t = 0; comb_ok && t < seq_len; ++t) {
+    comb_ok =
+        check_cuda(cudaMemcpyAsync(d_combined_idxs.ptr + static_cast<size_t>(t) * combined_topk_w,
+                                   d_win_idxs.ptr + static_cast<size_t>(t) * win_width,
+                                   static_cast<size_t>(win_width) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToDevice,
+                                   stream),
+                   "csa_comb_iw",
+                   err) &&
+        check_cuda(cudaMemcpyAsync(d_combined_idxs.ptr + static_cast<size_t>(t) * combined_topk_w + win_width,
+                                   d_topk_idxs.ptr + static_cast<size_t>(t) * topk_width,
+                                   static_cast<size_t>(topk_width) * sizeof(int32_t),
+                                   cudaMemcpyDeviceToDevice,
+                                   stream),
+                   "csa_comb_ic",
+                   err);
+  }
+
+  const bool attn_ok =
+      comb_ok &&
+      check_cuda(launch_sparse_attn_with_sink_f32(d_q.ptr, d_combined_kv.ptr, reinterpret_cast<const float*>(d_sinks.ptr), d_combined_idxs.ptr, seq_len, n_heads, head_dim, combined_kv_len, combined_topk_w, 1.0f / std::sqrt(static_cast<float>(head_dim)), d_attn_o.ptr, stream), "csa_sparse_attn", err) &&
+      check_cuda(launch_apply_rope_norm_f32(d_attn_o.ptr, d_cos_cmp.ptr, d_sin_cmp.ptr, seq_len, n_heads, head_dim, rope_dim, 0, 1, true, stream), "csa_inv_rope_o", err) &&
+      check_cuda(launch_ggml_grouped_wo_a_f32(lw.attn_output_a.ggml_type, d_wo_a.ptr, d_attn_o.ptr, seq_len, o_groups, o_lora, group_in, d_wo_a_out.ptr, stream), "csa_wo_a", err) &&
+      check_cuda(launch_ggml_linear_f32(lw.attn_output_b.ggml_type, d_wo_b.ptr, d_wo_a_out.ptr, seq_len, dim, o_groups * o_lora, d_attn_proj.ptr, stream), "csa_wo_b", err) &&
+      check_cuda(cudaEventRecord(ev_stop, stream), "csa_record_stop", err) &&
+      check_cuda(cudaEventSynchronize(ev_stop), "csa_sync_stop", err);
+
+  if (!attn_ok) {
+    destroy_events();
+    return false;
+  }
+
+  float ms = 0.0f;
+  const cudaError_t elapsed_st = cudaEventElapsedTime(&ms, ev_start, ev_stop);
+  destroy_events();
+  if (!check_cuda(elapsed_st, "csa_elapsed", err)) return false;
+
+  if (!check_cuda(d_wkv.download(&out->window_kv, stream), "dl_csa_wkv", err) ||
+      !check_cuda(d_compress_kv.download(&out->compress_kv, stream), "dl_csa_ckv", err) ||
+      !check_cuda(d_partial_kv.download(&out->comp_partial_kv, stream), "dl_csa_pkv", err) ||
+      !check_cuda(d_partial_score.download(&out->comp_partial_score, stream), "dl_csa_pscore", err) ||
+      !check_cuda(d_idx_k.download(&out->indexer_k, stream), "dl_csa_ik", err) ||
+      !check_cuda(d_topk_idxs.download(&out->indexer_topk_idxs, stream), "dl_csa_topk", err) ||
+      !check_cuda(d_attn_o.download(&out->attn_o, stream), "dl_csa_attno", err) ||
+      !check_cuda(d_attn_proj.download(&out->attn_proj_out, stream), "dl_csa_proj", err) ||
+      !check_cuda(cudaStreamSynchronize(stream), "csa_final_sync", err)) {
+    return false;
+  }
+
+  out->elapsed_ms = static_cast<double>(ms);
   out->peak_vram_bytes = tracker.peak;
   return true;
 }

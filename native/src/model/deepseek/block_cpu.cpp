@@ -1061,7 +1061,10 @@ bool read_tensor_from_blob(const nlohmann::json& j,
   }
   out->raw_bytes.assign(blob.begin() + static_cast<ptrdiff_t>(off),
                         blob.begin() + static_cast<ptrdiff_t>(off + sz));
-  if (!out->sha256.empty() && sha256_bytes(out->raw_bytes.data(), out->raw_bytes.size()) != out->sha256) {
+  if (!is_valid_sha256_hex(out->sha256)) {
+    return fail_msg(err, "DS41SLICEv1 missing/invalid tensor SHA-256 for " + out->name);
+  }
+  if (sha256_bytes(out->raw_bytes.data(), out->raw_bytes.size()) != out->sha256) {
     return fail_msg(err, "DS41SLICEv1 tensor SHA-256 mismatch for " + out->name);
   }
   return true;
@@ -2140,8 +2143,13 @@ bool read_deepseek_slice_file_verified(const std::string& path,
   ::close(fd);
 
   const std::string got_sha = hasher.finish();
-  if (!expected_sha256.empty() && got_sha != expected_sha256) {
-    return fail_msg(err, "DS41SLICEv1 SHA-256 mismatch on " + path + ": got " + got_sha);
+  if (!expected_sha256.empty()) {
+    if (!is_valid_sha256_hex(expected_sha256)) {
+      return fail_msg(err, "invalid expected SHA-256 digest for " + path);
+    }
+    if (got_sha != expected_sha256) {
+      return fail_msg(err, "DS41SLICEv1 SHA-256 mismatch on " + path + ": got " + got_sha);
+    }
   }
 
   try {
@@ -2298,28 +2306,180 @@ bool read_deepseek_slice_file_verified(const std::string& path,
   }
 }
 
-DeepSeekBf16CompareStats compare_bf16_against_rounded_oracle(std::span<const uint16_t> got_bf16_bits,
-                                                              std::span<const float> ref_f32,
-                                                              uint32_t max_ulp,
-                                                              float abs_floor) {
+bool is_valid_sha256_hex(const std::string& hex) noexcept {
+  if (hex.size() != 64) return false;
+  for (char ch : hex) {
+    const bool is_digit = (ch >= '0' && ch <= '9');
+    const bool is_lower_hex = (ch >= 'a' && ch <= 'f');
+    if (!is_digit && !is_lower_hex) return false;
+  }
+  return true;
+}
+
+bool load_and_verify_deepseek_slice_manifest(const std::string& manifest_path,
+                                             const std::string& expected_manifest_sha256,
+                                             bool require_pins,
+                                             DeepSeekVerifiedSliceManifest* out,
+                                             std::string* err) {
+  if (!out) return fail_msg(err, "load_and_verify_deepseek_slice_manifest: null output");
+  *out = DeepSeekVerifiedSliceManifest{};
+  out->manifest_path = manifest_path;
+  out->expected_manifest_sha256 = expected_manifest_sha256;
+
+  const int fd = ::open(manifest_path.c_str(), O_RDONLY);
+  if (fd < 0) return fail_msg(err, "cannot open slice manifest: " + manifest_path);
+
+  std::string raw;
+  std::array<char, 65536> buf{};
+  while (true) {
+    const ssize_t r = ::read(fd, buf.data(), buf.size());
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      return fail_msg(err, "read error reading slice manifest: " + manifest_path);
+    }
+    if (r == 0) break;
+    raw.append(buf.data(), static_cast<size_t>(r));
+  }
+  ::close(fd);
+
+  if (raw.empty()) return fail_msg(err, "empty slice manifest: " + manifest_path);
+
+  out->manifest_sha256 = sha256_bytes(raw.data(), raw.size());
+  if (require_pins) {
+    if (!is_valid_sha256_hex(expected_manifest_sha256)) {
+      return fail_msg(err, "expected slice manifest SHA-256 is empty or malformed");
+    }
+    if (out->manifest_sha256 != expected_manifest_sha256) {
+      return fail_msg(err,
+                      "slice manifest SHA-256 mismatch on " + manifest_path + ": expected " +
+                          expected_manifest_sha256 + ", got " + out->manifest_sha256);
+    }
+    out->manifest_sha256_verified = true;
+  } else if (!expected_manifest_sha256.empty()) {
+    if (!is_valid_sha256_hex(expected_manifest_sha256)) {
+      return fail_msg(err, "expected slice manifest SHA-256 is malformed");
+    }
+    if (out->manifest_sha256 != expected_manifest_sha256) {
+      return fail_msg(err,
+                      "slice manifest SHA-256 mismatch on " + manifest_path + ": expected " +
+                          expected_manifest_sha256 + ", got " + out->manifest_sha256);
+    }
+    out->manifest_sha256_verified = true;
+  }
+
+  try {
+    const auto m = nlohmann::json::parse(raw);
+    if (!m.is_object()) return fail_msg(err, "slice manifest JSON root is not an object");
+    if (m.at("format").get<std::string>() != "DS41SLICEv1_MANIFEST") {
+      return fail_msg(err, "unexpected slice manifest format");
+    }
+    out->total_slice_bytes = m.at("total_slice_bytes").get<uint64_t>();
+    if (out->total_slice_bytes == 0 || out->total_slice_bytes > (4ULL << 30)) {
+      return fail_msg(err, "slice manifest total_slice_bytes out of bounds");
+    }
+    out->shard_digests_verified = m.value("shard_digests_verified", false);
+
+    const auto& jslices = m.at("slices");
+    if (!jslices.is_array() || jslices.empty()) {
+      return fail_msg(err, "slice manifest contains no slices");
+    }
+
+    const std::filesystem::path manifest_dir = std::filesystem::path(manifest_path).parent_path();
+    std::set<std::string> seen_aliases;
+    uint64_t sum_bytes = 0;
+
+    for (const auto& js : jslices) {
+      DeepSeekSliceManifestEntry e;
+      e.alias = js.at("alias").get<std::string>();
+      e.pin_key = js.value("pin_key", "");
+      e.pack_id = js.at("pack_id").get<std::string>();
+      e.filename = js.value("filename", "");
+      e.sha256 = js.at("sha256").get<std::string>();
+      e.file_bytes = js.at("file_bytes").get<uint64_t>();
+
+      if (e.alias.empty() || e.pack_id.empty() || e.file_bytes == 0) {
+        return fail_msg(err, "slice manifest entry missing alias, pack_id, or positive file_bytes");
+      }
+      if (!seen_aliases.insert(e.alias).second) {
+        return fail_msg(err, "duplicate slice manifest alias: " + e.alias);
+      }
+      if (require_pins) {
+        if (!is_valid_sha256_hex(e.sha256)) {
+          return fail_msg(err, "slice manifest entry missing or invalid sha256 for " + e.alias);
+        }
+      } else if (!e.sha256.empty() && !is_valid_sha256_hex(e.sha256)) {
+        return fail_msg(err, "slice manifest entry invalid sha256 for " + e.alias);
+      }
+
+      if (!e.filename.empty() && !manifest_dir.empty()) {
+        e.resolved_path = (manifest_dir / e.filename).string();
+      } else if (js.contains("path") && js.at("path").is_string() && !js.at("path").get<std::string>().empty()) {
+        e.resolved_path = js.at("path").get<std::string>();
+      } else if (!e.filename.empty()) {
+        e.resolved_path = e.filename;
+      }
+      if (e.resolved_path.empty()) {
+        return fail_msg(err, "slice manifest entry cannot resolve path for " + e.alias);
+      }
+      if (e.file_bytes > std::numeric_limits<uint64_t>::max() - sum_bytes) {
+        return fail_msg(err, "slice manifest file_bytes sum overflow");
+      }
+      sum_bytes += e.file_bytes;
+      out->entries.push_back(std::move(e));
+    }
+
+    if (sum_bytes != out->total_slice_bytes) {
+      return fail_msg(err, "slice manifest total_slice_bytes does not equal sum of slice file_bytes");
+    }
+    if (require_pins) {
+      if (!seen_aliases.count("mrfakename") || !seen_aliases.count("mix256g") || !seen_aliases.count("acrogenesis")) {
+        return fail_msg(err, "slice manifest missing required Gate 1 pack aliases (mrfakename, mix256g, acrogenesis)");
+      }
+    }
+    return true;
+  } catch (const std::exception& e) {
+    return fail_msg(err, std::string("slice manifest JSON error: ") + e.what());
+  }
+}
+
+DeepSeekBf16CompareStats compare_bf16_against_rounded_oracle_expected(
+    std::span<const uint16_t> got_bf16_bits,
+    std::span<const float> ref_f32,
+    size_t expected_count,
+    uint32_t max_ulp,
+    float abs_floor) {
   DeepSeekBf16CompareStats st;
-  if (got_bf16_bits.size() != ref_f32.size()) {
-    st.criterion_violations = std::max(got_bf16_bits.size(), ref_f32.size());
+  st.got_count = got_bf16_bits.size();
+  st.ref_count = ref_f32.size();
+  if (expected_count == 0 || got_bf16_bits.size() != expected_count || ref_f32.size() != expected_count) {
+    st.criterion_violations = std::max<size_t>(1U, std::max(got_bf16_bits.size(), ref_f32.size()));
     st.passed = false;
     return st;
   }
-  for (size_t i = 0; i < ref_f32.size(); ++i) {
+  st.size_matched = true;
+  st.all_finite = true;
+  st.max_abs_vs_bf16_oracle = 0.0f;
+  st.max_bf16_ulp = 0U;
+  st.max_bf16_ulp_above_floor = 0U;
+
+  for (size_t i = 0; i < expected_count; ++i) {
     const float got_f = bf16_to_f32(got_bf16_bits[i]);
     const uint16_t ref_b = f32_to_bf16_rne(ref_f32[i]);
     const float ref_bf16_f = bf16_to_f32(ref_b);
     if (!std::isfinite(got_f) || !std::isfinite(ref_f32[i]) || !std::isfinite(ref_bf16_f)) {
+      st.all_finite = false;
+      st.max_abs_vs_bf16_oracle = std::numeric_limits<float>::infinity();
       st.max_bf16_ulp = std::numeric_limits<uint32_t>::max();
+      st.max_bf16_ulp_above_floor = std::numeric_limits<uint32_t>::max();
       ++st.non_exact_bf16_count;
       ++st.criterion_violations;
       continue;
     }
     const float abs_diff = std::fabs(got_f - ref_bf16_f);
-    st.max_abs_vs_bf16_oracle = std::max(st.max_abs_vs_bf16_oracle, abs_diff);
+    if (st.all_finite) {
+      st.max_abs_vs_bf16_oracle = std::max(st.max_abs_vs_bf16_oracle, abs_diff);
+    }
     const uint32_t ulp = bf16_ulp_distance(got_bf16_bits[i], ref_b);
     st.max_bf16_ulp = std::max(st.max_bf16_ulp, ulp);
     if (ulp == 0U) {
@@ -2334,30 +2494,62 @@ DeepSeekBf16CompareStats compare_bf16_against_rounded_oracle(std::span<const uin
       }
     }
   }
-  st.passed = (st.criterion_violations == 0U);
+  st.passed = st.size_matched && st.all_finite && (st.criterion_violations == 0U);
   return st;
 }
 
-DeepSeekVectorCompareStats compare_f32_vectors(std::span<const float> got,
-                                               std::span<const float> ref) {
-  DeepSeekVectorCompareStats st;
-  if (got.size() != ref.size()) {
-    st.finite = false;
-    st.cosine_sim = 0.0;
+DeepSeekBf16CompareStats compare_bf16_against_rounded_oracle(std::span<const uint16_t> got_bf16_bits,
+                                                              std::span<const float> ref_f32,
+                                                              uint32_t max_ulp,
+                                                              float abs_floor) {
+  if (got_bf16_bits.empty() || got_bf16_bits.size() != ref_f32.size()) {
+    DeepSeekBf16CompareStats st;
+    st.got_count = got_bf16_bits.size();
+    st.ref_count = ref_f32.size();
+    st.criterion_violations = std::max<size_t>(1U, std::max(got_bf16_bits.size(), ref_f32.size()));
     return st;
   }
-  if (got.empty()) return st;
+  return compare_bf16_against_rounded_oracle_expected(got_bf16_bits, ref_f32, ref_f32.size(), max_ulp, abs_floor);
+}
+
+DeepSeekVectorCompareStats compare_f32_vectors_expected(std::span<const float> got,
+                                                        std::span<const float> ref,
+                                                        size_t expected_count) {
+  DeepSeekVectorCompareStats st;
+  st.got_count = got.size();
+  st.ref_count = ref.size();
+  if (got.size() != expected_count || ref.size() != expected_count) {
+    return st;
+  }
+  st.size_matched = true;
+  if (expected_count == 0) {
+    st.max_abs = 0.0f;
+    st.ref_max_abs = 0.0f;
+    st.rel_max_abs = 0.0f;
+    st.rel_l2 = 0.0f;
+    st.cosine_sim = 1.0;
+    st.finite = true;
+    return st;
+  }
+
+  st.max_abs = 0.0f;
+  st.ref_max_abs = 0.0f;
+  st.finite = true;
 
   double dot = 0.0;
   double norm_g = 0.0;
   double norm_r = 0.0;
   double diff_sq = 0.0;
-  for (size_t i = 0; i < got.size(); ++i) {
+  for (size_t i = 0; i < expected_count; ++i) {
     const float g = got[i];
     const float r = ref[i];
     if (!std::isfinite(g) || !std::isfinite(r)) {
       st.finite = false;
-      continue;
+      st.max_abs = std::numeric_limits<float>::infinity();
+      st.rel_max_abs = std::numeric_limits<float>::infinity();
+      st.rel_l2 = std::numeric_limits<float>::infinity();
+      st.cosine_sim = 0.0;
+      return st;
     }
     const float ad = std::fabs(g - r);
     st.max_abs = std::max(st.max_abs, ad);
@@ -2370,9 +2562,7 @@ DeepSeekVectorCompareStats compare_f32_vectors(std::span<const float> got,
   }
   st.rel_max_abs = st.max_abs / std::max(st.ref_max_abs, 1e-8f);
   st.rel_l2 = static_cast<float>(std::sqrt(diff_sq) / std::max(std::sqrt(norm_r), 1e-12));
-  if (!st.finite) {
-    st.cosine_sim = 0.0;
-  } else if (norm_g == 0.0 && norm_r == 0.0) {
+  if (norm_g == 0.0 && norm_r == 0.0) {
     st.cosine_sim = 1.0;
   } else if (norm_g == 0.0 || norm_r == 0.0) {
     st.cosine_sim = 0.0;
@@ -2382,6 +2572,375 @@ DeepSeekVectorCompareStats compare_f32_vectors(std::span<const float> got,
   return st;
 }
 
+DeepSeekVectorCompareStats compare_f32_vectors(std::span<const float> got,
+                                               std::span<const float> ref) {
+  if (got.empty() || ref.empty() || got.size() != ref.size()) {
+    DeepSeekVectorCompareStats st;
+    st.got_count = got.size();
+    st.ref_count = ref.size();
+    return st;
+  }
+  return compare_f32_vectors_expected(got, ref, ref.size());
+}
+
+bool run_deepseek_csa_sublayer_cpu(const DeepSeekV41Config& cfg,
+                                   const DeepSeekLayerWeightsHost& lw,
+                                   std::span<const float> x_attn_in,
+                                   int seq_len,
+                                   bool fp32_warp_sim,
+                                   int num_threads,
+                                   DeepSeekCsaSublayerOutput* out,
+                                   std::string* err) {
+  if (!out) return fail_msg(err, "run_deepseek_csa_sublayer_cpu: null output");
+  if (seq_len <= 0 || cfg.hidden_size <= 0 || cfg.head_dim <= 0 || cfg.num_attention_heads <= 0 ||
+      cfg.o_groups <= 0 || cfg.o_lora_rank <= 0 || cfg.q_lora_rank <= 0 ||
+      cfg.index_n_heads <= 0 || cfg.index_head_dim <= 0 || cfg.index_topk <= 0 ||
+      cfg.sliding_window <= 0) {
+    return fail_msg(err, "run_deepseek_csa_sublayer_cpu: invalid config or seq_len");
+  }
+  const int dim = cfg.hidden_size;
+  if (x_attn_in.size() != static_cast<size_t>(seq_len) * static_cast<size_t>(dim)) {
+    return fail_msg(err, "run_deepseek_csa_sublayer_cpu: x_attn_in size mismatch");
+  }
+  if (lw.compress_ratio <= 1 || !lw.is_kv_source || !lw.is_index_source) {
+    return fail_msg(err, "run_deepseek_csa_sublayer_cpu: layer must be CSA(ratio>1)+Indexer source");
+  }
+  const int ratio = lw.compress_ratio;
+  const int compress_len = seq_len / ratio;
+  if (compress_len <= 0) {
+    return fail_msg(err, "run_deepseek_csa_sublayer_cpu: seq_len < compress_ratio produces empty compress_len");
+  }
+  const int n_heads = cfg.num_attention_heads;
+  const int head_dim = cfg.head_dim;
+  const int rope_dim = cfg.qk_rope_head_dim;
+  const int q_lora = cfg.q_lora_rank;
+  const int o_groups = cfg.o_groups;
+  const int o_lora = cfg.o_lora_rank;
+  if ((n_heads * head_dim) % o_groups != 0) {
+    return fail_msg(err, "run_deepseek_csa_sublayer_cpu: n_heads*head_dim not divisible by o_groups");
+  }
+  const int group_in = (n_heads * head_dim) / o_groups;
+
+  const auto t0 = std::chrono::steady_clock::now();
+
+  std::vector<float> attn_norm_w, q_a_norm_w, kv_norm_w, sinks_w, comp_norm_w, idx_k_norm_w;
+  if (!lw.attn_norm.dequantize_all(&attn_norm_w, err) ||
+      !lw.attn_q_a_norm.dequantize_all(&q_a_norm_w, err) ||
+      !lw.attn_kv_a_norm.dequantize_all(&kv_norm_w, err) ||
+      !lw.attn_sinks.dequantize_all(&sinks_w, err) ||
+      !lw.attn_compressor_norm.dequantize_all(&comp_norm_w, err) ||
+      !lw.indexer_k_norm.dequantize_all(&idx_k_norm_w, err)) {
+    return false;
+  }
+
+  const int rope_len = std::max(seq_len + 8, 64);
+  std::vector<float> cos_cmp, sin_cmp;
+  yarn_rope_freqs_ref(rope_dim,
+                      rope_len,
+                      static_cast<int>(cfg.yarn.original_max_position_embeddings),
+                      cfg.compress_rope_theta,
+                      cfg.yarn.factor,
+                      cfg.yarn.beta_fast,
+                      cfg.yarn.beta_slow,
+                      &cos_cmp,
+                      &sin_cmp);
+
+  std::vector<float> x_attn_norm(static_cast<size_t>(seq_len) * dim);
+  for (int t = 0; t < seq_len; ++t) {
+    rmsnorm_ref(x_attn_in.data() + static_cast<size_t>(t) * dim,
+                attn_norm_w.data(),
+                dim,
+                cfg.rms_norm_eps,
+                x_attn_norm.data() + static_cast<size_t>(t) * dim);
+  }
+
+  std::vector<float> qr_raw(static_cast<size_t>(seq_len) * q_lora);
+  std::vector<float> qr(static_cast<size_t>(seq_len) * q_lora);
+  if (!cpu_ggml_linear(x_attn_norm.data(), lw.attn_q_a, seq_len, fp32_warp_sim, num_threads, qr_raw.data(), err)) {
+    return false;
+  }
+  for (int t = 0; t < seq_len; ++t) {
+    rmsnorm_ref(qr_raw.data() + static_cast<size_t>(t) * q_lora,
+                q_a_norm_w.data(),
+                q_lora,
+                cfg.rms_norm_eps,
+                qr.data() + static_cast<size_t>(t) * q_lora);
+  }
+
+  std::vector<float> q(static_cast<size_t>(seq_len) * n_heads * head_dim);
+  if (!cpu_ggml_linear(qr.data(), lw.attn_q_b, seq_len, fp32_warp_sim, num_threads, q.data(), err)) {
+    return false;
+  }
+  apply_rope_norm_ref(q.data(), cos_cmp.data(), sin_cmp.data(), seq_len, n_heads, head_dim, rope_dim, 0, 1, false, q.data());
+
+  std::vector<float> wkv_raw(static_cast<size_t>(seq_len) * head_dim);
+  out->window_kv.resize(static_cast<size_t>(seq_len) * head_dim);
+  if (!cpu_ggml_linear(x_attn_norm.data(), lw.attn_kv, seq_len, fp32_warp_sim, num_threads, wkv_raw.data(), err)) {
+    return false;
+  }
+  for (int t = 0; t < seq_len; ++t) {
+    rmsnorm_ref(wkv_raw.data() + static_cast<size_t>(t) * head_dim,
+                kv_norm_w.data(),
+                head_dim,
+                cfg.rms_norm_eps,
+                out->window_kv.data() + static_cast<size_t>(t) * head_dim);
+  }
+  apply_rope_norm_ref(out->window_kv.data(),
+                      cos_cmp.data(),
+                      sin_cmp.data(),
+                      seq_len,
+                      1,
+                      head_dim,
+                      rope_dim,
+                      0,
+                      1,
+                      false,
+                      out->window_kv.data());
+
+  std::vector<float> c_kv(static_cast<size_t>(seq_len) * head_dim);
+  std::vector<float> c_gate(static_cast<size_t>(seq_len) * head_dim);
+  if (!cpu_ggml_linear(x_attn_norm.data(), lw.attn_compressor_kv, seq_len, fp32_warp_sim, num_threads, c_kv.data(), err) ||
+      !cpu_ggml_linear(x_attn_norm.data(), lw.attn_compressor_gate, seq_len, fp32_warp_sim, num_threads, c_gate.data(), err)) {
+    return false;
+  }
+
+  out->comp_partial_kv.assign(static_cast<size_t>(ratio) * head_dim, 0.0f);
+  out->comp_partial_score.assign(static_cast<size_t>(ratio) * head_dim, -std::numeric_limits<float>::infinity());
+  std::vector<float> latent(static_cast<size_t>(seq_len) * head_dim);
+  int new_groups = 0;
+  csa_compress_pool_ref(c_kv.data(),
+                        c_gate.data(),
+                        comp_norm_w.data(),
+                        seq_len,
+                        head_dim,
+                        ratio,
+                        0,
+                        cfg.rms_norm_eps,
+                        out->comp_partial_kv.data(),
+                        out->comp_partial_score.data(),
+                        latent.data(),
+                        &new_groups);
+  if (new_groups != compress_len) {
+    return fail_msg(err, "run_deepseek_csa_sublayer_cpu: unexpected csa_compress_pool_ref group count");
+  }
+  latent.resize(static_cast<size_t>(compress_len) * head_dim);
+
+  std::vector<float> ik_raw(static_cast<size_t>(compress_len) * cfg.index_head_dim);
+  out->indexer_k.resize(static_cast<size_t>(compress_len) * cfg.index_head_dim);
+  if (!cpu_ggml_linear(latent.data(), lw.indexer_attn_k, compress_len, fp32_warp_sim, num_threads, ik_raw.data(), err)) {
+    return false;
+  }
+  for (int g = 0; g < compress_len; ++g) {
+    rmsnorm_ref(ik_raw.data() + static_cast<size_t>(g) * cfg.index_head_dim,
+                idx_k_norm_w.data(),
+                cfg.index_head_dim,
+                cfg.rms_norm_eps,
+                out->indexer_k.data() + static_cast<size_t>(g) * cfg.index_head_dim);
+  }
+  apply_rope_norm_ref(out->indexer_k.data(),
+                      cos_cmp.data(),
+                      sin_cmp.data(),
+                      compress_len,
+                      1,
+                      cfg.index_head_dim,
+                      rope_dim,
+                      0,
+                      ratio,
+                      false,
+                      out->indexer_k.data());
+
+  std::vector<float> idx_q(static_cast<size_t>(seq_len) * cfg.index_n_heads * cfg.index_head_dim);
+  std::vector<float> idx_pw(static_cast<size_t>(seq_len) * cfg.index_n_heads);
+  if (!cpu_ggml_linear(qr.data(), lw.indexer_attn_q_b, seq_len, fp32_warp_sim, num_threads, idx_q.data(), err) ||
+      !cpu_ggml_linear(x_attn_norm.data(), lw.indexer_proj, seq_len, fp32_warp_sim, num_threads, idx_pw.data(), err)) {
+    return false;
+  }
+  apply_rope_norm_ref(idx_q.data(),
+                      cos_cmp.data(),
+                      sin_cmp.data(),
+                      seq_len,
+                      cfg.index_n_heads,
+                      cfg.index_head_dim,
+                      rope_dim,
+                      0,
+                      1,
+                      false,
+                      idx_q.data());
+
+  const int topk_cap = std::min(cfg.index_topk, compress_len);
+  out->indexer_topk_idxs.resize(static_cast<size_t>(seq_len) * topk_cap);
+  int topk_width = 0;
+  lightning_indexer_step_ref(idx_q.data(),
+                             out->indexer_k.data(),
+                             idx_pw.data(),
+                             nullptr,
+                             seq_len,
+                             compress_len,
+                             cfg.index_n_heads,
+                             cfg.index_head_dim,
+                             0,
+                             ratio,
+                             cfg.index_topk,
+                             seq_len,
+                             out->indexer_topk_idxs.data(),
+                             &topk_width,
+                             nullptr);
+  if (topk_width != topk_cap) {
+    return fail_msg(err, "run_deepseek_csa_sublayer_cpu: unexpected indexer topk_width");
+  }
+
+  out->compress_kv.resize(static_cast<size_t>(compress_len) * head_dim);
+  apply_rope_norm_ref(latent.data(),
+                      cos_cmp.data(),
+                      sin_cmp.data(),
+                      compress_len,
+                      1,
+                      head_dim,
+                      rope_dim,
+                      0,
+                      ratio,
+                      false,
+                      out->compress_kv.data());
+
+  std::vector<int> win_idxs;
+  build_window_topk_idxs(cfg.sliding_window, seq_len, 0, &win_idxs);
+  const int win_width = static_cast<int>(win_idxs.size()) / seq_len;
+
+  const int combined_kv_len = seq_len + compress_len;
+  const int combined_topk_w = win_width + topk_width;
+  std::vector<float> combined_kv(static_cast<size_t>(combined_kv_len) * head_dim);
+  std::copy(out->window_kv.begin(), out->window_kv.end(), combined_kv.begin());
+  std::copy(out->compress_kv.begin(),
+            out->compress_kv.end(),
+            combined_kv.begin() + static_cast<ptrdiff_t>(seq_len) * head_dim);
+
+  std::vector<int> combined_idxs(static_cast<size_t>(seq_len) * combined_topk_w);
+  for (int t = 0; t < seq_len; ++t) {
+    std::copy(win_idxs.data() + static_cast<size_t>(t) * win_width,
+              win_idxs.data() + static_cast<size_t>(t + 1) * win_width,
+              combined_idxs.data() + static_cast<size_t>(t) * combined_topk_w);
+    std::copy(out->indexer_topk_idxs.data() + static_cast<size_t>(t) * topk_width,
+              out->indexer_topk_idxs.data() + static_cast<size_t>(t + 1) * topk_width,
+              combined_idxs.data() + static_cast<size_t>(t) * combined_topk_w + win_width);
+  }
+
+  out->attn_o.assign(static_cast<size_t>(seq_len) * n_heads * head_dim, 0.0f);
+  sparse_attn_with_sink_ref(q.data(),
+                            combined_kv.data(),
+                            sinks_w.data(),
+                            combined_idxs.data(),
+                            seq_len,
+                            n_heads,
+                            head_dim,
+                            combined_kv_len,
+                            combined_topk_w,
+                            1.0f / std::sqrt(static_cast<float>(head_dim)),
+                            out->attn_o.data());
+  apply_rope_norm_ref(out->attn_o.data(),
+                      cos_cmp.data(),
+                      sin_cmp.data(),
+                      seq_len,
+                      n_heads,
+                      head_dim,
+                      rope_dim,
+                      0,
+                      1,
+                      true,
+                      out->attn_o.data());
+
+  std::vector<float> wo_a_out(static_cast<size_t>(seq_len) * o_groups * o_lora);
+  out->attn_proj_out.resize(static_cast<size_t>(seq_len) * dim);
+  if (!cpu_ggml_grouped_wo_a(out->attn_o.data(),
+                             lw.attn_output_a,
+                             seq_len,
+                             o_groups,
+                             o_lora,
+                             group_in,
+                             fp32_warp_sim,
+                             num_threads,
+                             wo_a_out.data(),
+                             err) ||
+      !cpu_ggml_linear(wo_a_out.data(),
+                       lw.attn_output_b,
+                       seq_len,
+                       fp32_warp_sim,
+                       num_threads,
+                       out->attn_proj_out.data(),
+                       err)) {
+    return false;
+  }
+
+  const auto t1 = std::chrono::steady_clock::now();
+  out->elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  out->peak_vram_bytes = 0;
+  return true;
+}
+
+DeepSeekCsaSublayerParityResult evaluate_deepseek_csa_sublayer_parity(
+    const DeepSeekV41Config& cfg,
+    const DeepSeekLayerWeightsHost& lw,
+    int seq_len,
+    const DeepSeekCsaSublayerOutput& got,
+    const DeepSeekCsaSublayerOutput& ref) {
+  DeepSeekCsaSublayerParityResult res;
+  res.criterion =
+      "csa_sublayer cos >= 0.99999 && rel_l2 <= 5e-3 && bf16_ulp_above_1e-3 <= 2 && topk exact";
+  if (seq_len <= 0 || lw.compress_ratio <= 1 || !lw.is_kv_source || !lw.is_index_source ||
+      cfg.hidden_size <= 0 || cfg.head_dim <= 0 || cfg.num_attention_heads <= 0 ||
+      cfg.index_head_dim <= 0 || cfg.index_topk <= 0) {
+    return res;
+  }
+
+  const size_t T = static_cast<size_t>(seq_len);
+  const size_t ratio = static_cast<size_t>(lw.compress_ratio);
+  const size_t comp_len = T / ratio;
+  if (comp_len == 0) return res;
+
+  const size_t exp_wkv = T * static_cast<size_t>(cfg.head_dim);
+  const size_t exp_ckv = comp_len * static_cast<size_t>(cfg.head_dim);
+  const size_t exp_cp = ratio * static_cast<size_t>(cfg.head_dim);
+  const size_t exp_ik = comp_len * static_cast<size_t>(cfg.index_head_dim);
+  const size_t exp_topk = T * static_cast<size_t>(std::min(cfg.index_topk, static_cast<int32_t>(comp_len)));
+  const size_t exp_ao = T * static_cast<size_t>(cfg.num_attention_heads) * static_cast<size_t>(cfg.head_dim);
+  const size_t exp_proj = T * static_cast<size_t>(cfg.hidden_size);
+
+  res.window_kv = compare_f32_vectors_expected(got.window_kv, ref.window_kv, exp_wkv);
+  res.compress_kv = compare_f32_vectors_expected(got.compress_kv, ref.compress_kv, exp_ckv);
+  res.comp_partial_kv = compare_f32_vectors_expected(got.comp_partial_kv, ref.comp_partial_kv, exp_cp);
+  res.comp_partial_score = compare_f32_vectors_expected(got.comp_partial_score, ref.comp_partial_score, exp_cp);
+  res.indexer_k = compare_f32_vectors_expected(got.indexer_k, ref.indexer_k, exp_ik);
+  res.attn_o = compare_f32_vectors_expected(got.attn_o, ref.attn_o, exp_ao);
+  res.attn_proj_out = compare_f32_vectors_expected(got.attn_proj_out, ref.attn_proj_out, exp_proj);
+
+  std::vector<uint16_t> got_bf16(got.attn_proj_out.size());
+  for (size_t i = 0; i < got.attn_proj_out.size(); ++i) got_bf16[i] = f32_to_bf16_rne(got.attn_proj_out[i]);
+  res.attn_proj_out_bf16 = compare_bf16_against_rounded_oracle_expected(got_bf16, ref.attn_proj_out, exp_proj, 2U, 1e-3f);
+
+  const bool topk_shape_ok = (got.indexer_topk_idxs.size() == exp_topk && ref.indexer_topk_idxs.size() == exp_topk);
+  res.indexer_topk_exact = topk_shape_ok && (got.indexer_topk_idxs == ref.indexer_topk_idxs);
+
+  res.shapes_valid = res.window_kv.size_matched && res.compress_kv.size_matched &&
+                     res.comp_partial_kv.size_matched && res.comp_partial_score.size_matched &&
+                     res.indexer_k.size_matched && res.attn_o.size_matched &&
+                     res.attn_proj_out.size_matched && res.attn_proj_out_bf16.size_matched &&
+                     topk_shape_ok;
+  res.all_finite = res.window_kv.valid() && res.compress_kv.valid() &&
+                   res.comp_partial_kv.valid() && res.comp_partial_score.valid() &&
+                   res.indexer_k.valid() && res.attn_o.valid() &&
+                   res.attn_proj_out.valid() && res.attn_proj_out_bf16.all_finite;
+
+  res.passed = res.shapes_valid && res.all_finite && res.indexer_topk_exact &&
+               res.window_kv.cosine_sim >= 0.99999 && res.window_kv.rel_l2 <= 5e-3f &&
+               res.compress_kv.cosine_sim >= 0.99999 && res.compress_kv.rel_l2 <= 5e-3f &&
+               res.comp_partial_kv.cosine_sim >= 0.99999 && res.comp_partial_kv.rel_l2 <= 5e-3f &&
+               res.comp_partial_score.cosine_sim >= 0.99999 && res.comp_partial_score.rel_l2 <= 5e-3f &&
+               res.indexer_k.cosine_sim >= 0.99999 && res.indexer_k.rel_l2 <= 5e-3f &&
+               res.attn_o.cosine_sim >= 0.99999 && res.attn_o.rel_l2 <= 5e-3f &&
+               res.attn_proj_out.cosine_sim >= 0.99999 && res.attn_proj_out.rel_l2 <= 5e-3f &&
+               res.attn_proj_out_bf16.passed;
+  return res;
+}
+
 DeepSeekBlockParityResult evaluate_deepseek_block_parity(const DeepSeekBlockBundleHost& bundle,
                                                          const DeepSeekBlockRunOutput& got,
                                                          const DeepSeekBlockRunOutput& ref,
@@ -2389,15 +2948,28 @@ DeepSeekBlockParityResult evaluate_deepseek_block_parity(const DeepSeekBlockBund
   DeepSeekBlockParityResult res;
   const size_t T = bundle.token_ids.size();
   const size_t L = bundle.layers.size();
+  if (T == 0 || L == 0 || bundle.cfg.hidden_size <= 0 || bundle.cfg.hc_mult <= 0 ||
+      bundle.cfg.head_dim <= 0 || bundle.cfg.sliding_window <= 0 ||
+      bundle.cfg.index_head_dim <= 0 || bundle.cfg.num_experts_per_tok <= 0) {
+    res.state_shapes_valid = false;
+    res.all_finite = false;
+    res.router_indices_exact = false;
+    res.passed = false;
+    return res;
+  }
+
   const size_t dim = static_cast<size_t>(bundle.cfg.hidden_size);
   const size_t hc = static_cast<size_t>(bundle.cfg.hc_mult);
+  const size_t exp_hidden = T * hc * dim;
+  const size_t exp_pre_mix = T * hc;
+  const size_t exp_collapsed = T * dim;
 
-  if (got.hidden_stream_seq.size() != T * hc * dim ||
-      ref.hidden_stream_seq.size() != T * hc * dim ||
-      got.final_pre_mix.size() != T * hc ||
-      ref.final_pre_mix.size() != T * hc ||
-      got.final_collapsed.size() != T * dim ||
-      ref.final_collapsed.size() != T * dim ||
+  if (got.hidden_stream_seq.size() != exp_hidden ||
+      ref.hidden_stream_seq.size() != exp_hidden ||
+      got.final_pre_mix.size() != exp_pre_mix ||
+      ref.final_pre_mix.size() != exp_pre_mix ||
+      got.final_collapsed.size() != exp_collapsed ||
+      ref.final_collapsed.size() != exp_collapsed ||
       got.window_kv_caches.size() != L || ref.window_kv_caches.size() != L ||
       got.compress_kv_caches.size() != L || ref.compress_kv_caches.size() != L ||
       got.comp_partial_kv_states.size() != L || ref.comp_partial_kv_states.size() != L ||
@@ -2407,50 +2979,91 @@ DeepSeekBlockParityResult evaluate_deepseek_block_parity(const DeepSeekBlockBund
       got.routed_expert_weights.size() != L || ref.routed_expert_weights.size() != L) {
     res.state_shapes_valid = false;
     res.all_finite = false;
+    res.router_indices_exact = false;
     res.passed = false;
     return res;
   }
 
+  size_t exp_win_total = 0;
+  size_t exp_comp_kv_total = 0;
+  size_t exp_comp_partial_total = 0;
+  size_t exp_idx_k_total = 0;
+  size_t exp_routed_total = 0;
+  res.router_indices_exact = true;
+
   for (size_t li = 0; li < L; ++li) {
-    if (got.window_kv_caches[li].size() != ref.window_kv_caches[li].size() ||
-        got.compress_kv_caches[li].size() != ref.compress_kv_caches[li].size() ||
-        got.comp_partial_kv_states[li].size() != ref.comp_partial_kv_states[li].size() ||
-        got.comp_partial_score_states[li].size() != ref.comp_partial_score_states[li].size() ||
-        got.indexer_k_caches[li].size() != ref.indexer_k_caches[li].size() ||
-        got.routed_expert_indices[li].size() != ref.routed_expert_indices[li].size() ||
-        got.routed_expert_weights[li].size() != ref.routed_expert_weights[li].size()) {
+    const auto& lw = bundle.layers[li];
+    const size_t exp_win = static_cast<size_t>(std::min<int64_t>(bundle.cfg.sliding_window, static_cast<int64_t>(T))) *
+                           static_cast<size_t>(bundle.cfg.head_dim);
+    const bool has_comp_kv = (lw.compress_ratio > 0 && lw.is_kv_source);
+    const size_t exp_comp_groups = has_comp_kv ? (T / static_cast<size_t>(lw.compress_ratio)) : 0U;
+    const size_t exp_comp_kv = exp_comp_groups * static_cast<size_t>(bundle.cfg.head_dim);
+    const size_t exp_idx_k = exp_comp_groups * static_cast<size_t>(bundle.cfg.index_head_dim);
+    const size_t exp_comp_partial =
+        has_comp_kv ? (static_cast<size_t>(lw.compress_ratio) * static_cast<size_t>(bundle.cfg.head_dim)) : 0U;
+    const size_t exp_routed = T * static_cast<size_t>(bundle.cfg.num_experts_per_tok);
+
+    if (got.window_kv_caches[li].size() != exp_win || ref.window_kv_caches[li].size() != exp_win ||
+        got.compress_kv_caches[li].size() != exp_comp_kv || ref.compress_kv_caches[li].size() != exp_comp_kv ||
+        got.comp_partial_kv_states[li].size() != exp_comp_partial ||
+        ref.comp_partial_kv_states[li].size() != exp_comp_partial ||
+        got.comp_partial_score_states[li].size() != exp_comp_partial ||
+        ref.comp_partial_score_states[li].size() != exp_comp_partial ||
+        got.indexer_k_caches[li].size() != exp_idx_k || ref.indexer_k_caches[li].size() != exp_idx_k ||
+        got.routed_expert_indices[li].size() != exp_routed || ref.routed_expert_indices[li].size() != exp_routed ||
+        got.routed_expert_weights[li].size() != exp_routed || ref.routed_expert_weights[li].size() != exp_routed) {
       res.state_shapes_valid = false;
       res.all_finite = false;
+      res.router_indices_exact = false;
       res.passed = false;
       return res;
     }
+
+    exp_win_total += exp_win;
+    exp_comp_kv_total += exp_comp_kv;
+    exp_comp_partial_total += exp_comp_partial;
+    exp_idx_k_total += exp_idx_k;
+    exp_routed_total += exp_routed;
+
     if (got.routed_expert_indices[li] != ref.routed_expert_indices[li]) {
       res.router_indices_exact = false;
     }
   }
 
-  res.hidden_stream = compare_f32_vectors(got.hidden_stream_seq, ref.hidden_stream_seq);
+  res.hidden_stream = compare_f32_vectors_expected(got.hidden_stream_seq, ref.hidden_stream_seq, exp_hidden);
   std::vector<uint16_t> got_bf16(got.hidden_stream_seq.size());
   for (size_t i = 0; i < got.hidden_stream_seq.size(); ++i) got_bf16[i] = f32_to_bf16_rne(got.hidden_stream_seq[i]);
-  res.hidden_stream_bf16 = compare_bf16_against_rounded_oracle(got_bf16, ref.hidden_stream_seq, 2U, 1e-3f);
-  res.final_pre_mix = compare_f32_vectors(got.final_pre_mix, ref.final_pre_mix);
-  res.final_collapsed = compare_f32_vectors(got.final_collapsed, ref.final_collapsed);
+  res.hidden_stream_bf16 =
+      compare_bf16_against_rounded_oracle_expected(got_bf16, ref.hidden_stream_seq, exp_hidden, 2U, 1e-3f);
+  res.final_pre_mix = compare_f32_vectors_expected(got.final_pre_mix, ref.final_pre_mix, exp_pre_mix);
+  res.final_collapsed = compare_f32_vectors_expected(got.final_collapsed, ref.final_collapsed, exp_collapsed);
 
   const auto concat_vec = [](const std::vector<std::vector<float>>& vv) {
     std::vector<float> flat;
     for (const auto& v : vv) flat.insert(flat.end(), v.begin(), v.end());
     return flat;
   };
-  res.window_kv = compare_f32_vectors(concat_vec(got.window_kv_caches), concat_vec(ref.window_kv_caches));
-  res.compress_kv = compare_f32_vectors(concat_vec(got.compress_kv_caches), concat_vec(ref.compress_kv_caches));
-  res.comp_partial_kv = compare_f32_vectors(concat_vec(got.comp_partial_kv_states), concat_vec(ref.comp_partial_kv_states));
-  res.comp_partial_score = compare_f32_vectors(concat_vec(got.comp_partial_score_states), concat_vec(ref.comp_partial_score_states));
-  res.indexer_k = compare_f32_vectors(concat_vec(got.indexer_k_caches), concat_vec(ref.indexer_k_caches));
-  res.router_weights = compare_f32_vectors(concat_vec(got.routed_expert_weights), concat_vec(ref.routed_expert_weights));
+  res.window_kv = compare_f32_vectors_expected(concat_vec(got.window_kv_caches), concat_vec(ref.window_kv_caches), exp_win_total);
+  res.compress_kv = compare_f32_vectors_expected(concat_vec(got.compress_kv_caches), concat_vec(ref.compress_kv_caches), exp_comp_kv_total);
+  res.comp_partial_kv =
+      compare_f32_vectors_expected(concat_vec(got.comp_partial_kv_states), concat_vec(ref.comp_partial_kv_states), exp_comp_partial_total);
+  res.comp_partial_score = compare_f32_vectors_expected(
+      concat_vec(got.comp_partial_score_states), concat_vec(ref.comp_partial_score_states), exp_comp_partial_total);
+  res.indexer_k = compare_f32_vectors_expected(concat_vec(got.indexer_k_caches), concat_vec(ref.indexer_k_caches), exp_idx_k_total);
+  res.router_weights =
+      compare_f32_vectors_expected(concat_vec(got.routed_expert_weights), concat_vec(ref.routed_expert_weights), exp_routed_total);
 
-  res.all_finite = res.hidden_stream.finite && res.final_pre_mix.finite && res.final_collapsed.finite &&
-                   res.window_kv.finite && res.compress_kv.finite && res.comp_partial_kv.finite &&
-                   res.comp_partial_score.finite && res.indexer_k.finite && res.router_weights.finite;
+  res.state_shapes_valid = res.hidden_stream.size_matched && res.hidden_stream_bf16.size_matched &&
+                           res.final_pre_mix.size_matched && res.final_collapsed.size_matched &&
+                           res.window_kv.size_matched && res.compress_kv.size_matched &&
+                           res.comp_partial_kv.size_matched && res.comp_partial_score.size_matched &&
+                           res.indexer_k.size_matched && res.router_weights.size_matched;
+
+  res.all_finite = res.hidden_stream.valid() && res.hidden_stream_bf16.all_finite &&
+                   res.final_pre_mix.valid() && res.final_collapsed.valid() &&
+                   res.window_kv.valid() && res.compress_kv.valid() &&
+                   res.comp_partial_kv.valid() && res.comp_partial_score.valid() &&
+                   res.indexer_k.valid() && res.router_weights.valid();
 
   bool pass = res.state_shapes_valid && res.all_finite;
   switch (tier) {

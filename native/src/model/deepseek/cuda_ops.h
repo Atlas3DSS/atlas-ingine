@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -193,5 +194,13 @@ bool run_deepseek_blocks_gpu(const DeepSeekBlockBundleHost& bundle,
                              DeepSeekBlockRunOutput* out,
                              std::string* err,
                              cudaStream_t stream = nullptr);
+
+bool run_deepseek_csa_sublayer_gpu(const DeepSeekV41Config& cfg,
+                                   const DeepSeekLayerWeightsHost& lw,
+                                   std::span<const float> x_attn_in,
+                                   int seq_len,
+                                   DeepSeekCsaSublayerOutput* out,
+                                   std::string* err,
+                                   cudaStream_t stream = nullptr);
 
 }  // namespace ingine::model::deepseek

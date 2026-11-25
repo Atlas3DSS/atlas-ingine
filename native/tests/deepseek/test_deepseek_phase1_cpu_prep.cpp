@@ -171,7 +171,7 @@ bool test_unit_linear_and_core_ops() {
   CHECK(fx.linear_fixtures.size() == 12);
   for (const auto& lf : fx.linear_fixtures) {
     const auto st_f32 = compare_f32_vectors(lf.warp_sim_f32, lf.ref_f32);
-    CHECK(st_f32.finite && st_f32.cosine_sim > 0.999999 && st_f32.max_abs < 1e-4f);
+    CHECK(st_f32.valid() && st_f32.cosine_sim > 0.999999 && st_f32.max_abs < 1e-4f);
   }
 
   // RoPE forward * inverse == identity, nope slice untouched, SWA vs YaRN compressed.
@@ -191,7 +191,7 @@ bool test_unit_linear_and_core_ops() {
     }
     apply_rope_norm_ref(rot.data(), cos_t.data(), sin_t.data(), 2, 4, 128, 64, 2, 2, true, rot.data());
     const auto st = compare_f32_vectors(rot, orig);
-    CHECK(st.max_abs < 1e-5f);
+    CHECK(st.valid() && st.max_abs < 1e-5f);
   }
 
   // CSA compress pool chunk (T=5, partial trailing slot) vs stepwise (t=0..4).
@@ -220,9 +220,12 @@ bool test_unit_linear_and_core_ops() {
       }
     }
     out_c.resize(2 * kDim);
-    CHECK(compare_f32_vectors(out_s, out_c).max_abs < 1e-6f);
-    CHECK(compare_f32_vectors(pkv_s, pkv_c).max_abs < 1e-6f);
-    CHECK(compare_f32_vectors(psc_s, psc_c).max_abs < 1e-6f);
+    const auto st_out = compare_f32_vectors_expected(out_s, out_c, 2 * kDim);
+    const auto st_pkv = compare_f32_vectors_expected(pkv_s, pkv_c, kRatio * kDim);
+    const auto st_psc = compare_f32_vectors_expected(psc_s, psc_c, kRatio * kDim);
+    CHECK(st_out.valid() && st_out.max_abs < 1e-6f);
+    CHECK(st_pkv.valid() && st_pkv.max_abs < 1e-6f);
+    CHECK(st_psc.valid() && st_psc.max_abs < 1e-6f);
   }
 
   // Sparse attention all-(-1) row yields exact zeros (no NaN) and positive sink reduces mass.
@@ -378,28 +381,229 @@ bool test_bf16_and_negative_regressions() {
   return true;
 }
 
-bool verify_slice_manifest_on_cpu(const std::string& manifest_path) {
-  std::ifstream in(manifest_path);
-  CHECK(in.is_open());
-  nlohmann::json m;
-  in >> m;
-  const uint64_t total_bytes = m.at("total_slice_bytes").get<uint64_t>();
-  std::printf("Manifest total_slice_bytes = %llu (%.2f GiB)\n",
-              static_cast<unsigned long long>(total_bytes),
-              static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0));
-  CHECK(total_bytes > 0 && total_bytes <= (4ULL << 30));
+bool test_fail_closed_comparators_manifest_and_csa_sublayer() {
+  // 1. compare_f32_vectors fail-closed regressions (NaN, Inf, short, empty pair).
+  {
+    const float nan_val = std::numeric_limits<float>::quiet_NaN();
+    const float inf_val = std::numeric_limits<float>::infinity();
+    const std::vector<float> ref2 = {1.0f, 1.0f};
+    const std::vector<float> nan_v = {nan_val, 1.0f};
+    const std::vector<float> inf_v = {inf_val, 1.0f};
+    const std::vector<float> short_v = {1.0f};
 
-  const std::filesystem::path manifest_dir = std::filesystem::path(manifest_path).parent_path();
-  for (const auto& s : m.at("slices")) {
-    const std::string path =
-        (s.contains("filename") && !manifest_dir.empty())
-            ? (manifest_dir / s.at("filename").get<std::string>()).string()
-            : s.at("path").get<std::string>();
-    const std::string sha = s.at("sha256").get<std::string>();
-    const std::string pack_id = s.at("pack_id").get<std::string>();
+    const auto st_nan = compare_f32_vectors(nan_v, ref2);
+    CHECK(!st_nan.finite && !st_nan.valid() && st_nan.size_matched);
+    CHECK(!std::isfinite(st_nan.max_abs) && !(st_nan.max_abs < 1e-4f) && !(st_nan.rel_l2 < 1.0f));
+
+    const auto st_inf = compare_f32_vectors(inf_v, ref2);
+    CHECK(!st_inf.finite && !st_inf.valid());
+    CHECK(!std::isfinite(st_inf.max_abs) && !(st_inf.max_abs < 1e-4f));
+
+    const auto st_short = compare_f32_vectors(short_v, ref2);
+    CHECK(!st_short.size_matched && !st_short.finite && !st_short.valid());
+    CHECK(st_short.got_count == 1 && st_short.ref_count == 2);
+    CHECK(!(st_short.max_abs < 1e-4f) && st_short.cosine_sim == 0.0);
+
+    const std::vector<float> empty_v;
+    const auto st_empty = compare_f32_vectors(empty_v, empty_v);
+    CHECK(!st_empty.size_matched && !st_empty.finite && !st_empty.valid());
+    CHECK(!(st_empty.max_abs < 1e-4f) && st_empty.cosine_sim == 0.0);
+
+    const auto st_exp0 = compare_f32_vectors_expected(empty_v, empty_v, 0);
+    CHECK(st_exp0.valid() && st_exp0.size_matched && st_exp0.max_abs == 0.0f && st_exp0.cosine_sim == 1.0);
+    const auto st_exp4 = compare_f32_vectors_expected(empty_v, empty_v, 4);
+    CHECK(!st_exp4.valid() && !st_exp4.size_matched && !(st_exp4.max_abs < 1e-4f));
+  }
+
+  // 2. BF16 empty / NaN / mismatched regressions.
+  {
+    const std::vector<uint16_t> empty_b;
+    const std::vector<float> empty_f;
+    const auto st_e = compare_bf16_against_rounded_oracle(empty_b, empty_f, 1U, 1e-3f);
+    CHECK(!st_e.passed && !st_e.size_matched && st_e.criterion_violations >= 1U);
+
+    const uint16_t one_b = f32_to_bf16_rne(1.0f);
+    const uint16_t nan_b = 0x7FC0U;
+    const float one_f = 1.0f;
+    const float nan_f = std::numeric_limits<float>::quiet_NaN();
+    const auto st_nan_ref = compare_bf16_against_rounded_oracle({&one_b, 1}, {&nan_f, 1}, 1U, 1e-3f);
+    CHECK(!st_nan_ref.passed && !st_nan_ref.all_finite);
+    const auto st_nan_got = compare_bf16_against_rounded_oracle({&nan_b, 1}, {&one_f, 1}, 1U, 1e-3f);
+    CHECK(!st_nan_got.passed && !st_nan_got.all_finite);
+  }
+
+  // 3. Block parity preserves legitimately empty non-KV-source layer states while rejecting unexpected empty states.
+  {
+    const std::vector<int32_t> tokens = {1, 5, 11, 19};
+    const std::vector<uint8_t> mask = {1U, 0U, 1U, 1U};
     DeepSeekBlockBundleHost bundle;
     std::string err;
-    CHECK(read_deepseek_slice_file_verified(path, sha, &bundle, &err));
+    CHECK(make_synthetic_deepseek_bundle(DeepSeekSyntheticQuantProfile::MrfakenameQ8Mxfp4, tokens, mask, 20261125U, &bundle, &err));
+
+    DeepSeekBlockBundleHost l0_only = bundle;
+    l0_only.layers = {bundle.layers[0]};
+    DeepSeekBlockRunOutput ref_l0;
+    CHECK(run_deepseek_blocks_cpu(l0_only, false, false, 1, &ref_l0, &err));
+    CHECK(ref_l0.compress_kv_caches[0].empty());
+    CHECK(evaluate_deepseek_block_parity(l0_only, ref_l0, ref_l0, DeepSeekBlockParityTier::RealSingleLayer).passed);
+
+    // Unexpected empty window_kv on BOTH got and ref must FAIL!
+    DeepSeekBlockRunOutput bad_empty_win = ref_l0;
+    bad_empty_win.window_kv_caches[0].clear();
+    const auto st_bad_win =
+        evaluate_deepseek_block_parity(l0_only, bad_empty_win, bad_empty_win, DeepSeekBlockParityTier::RealSingleLayer);
+    CHECK(!st_bad_win.state_shapes_valid && !st_bad_win.all_finite && !st_bad_win.passed);
+
+    // Unexpected empty compress_kv on L2 (is_kv_source=true) on BOTH got and ref must FAIL!
+    DeepSeekBlockRunOutput ref_3l;
+    CHECK(run_deepseek_blocks_cpu(bundle, false, false, 1, &ref_3l, &err));
+    CHECK(!ref_3l.compress_kv_caches[2].empty());
+    DeepSeekBlockRunOutput bad_empty_comp = ref_3l;
+    bad_empty_comp.compress_kv_caches[2].clear();
+    const auto st_bad_comp =
+        evaluate_deepseek_block_parity(bundle, bad_empty_comp, bad_empty_comp, DeepSeekBlockParityTier::SyntheticStrict);
+    CHECK(!st_bad_comp.state_shapes_valid && !st_bad_comp.all_finite && !st_bad_comp.passed);
+  }
+
+  // 4. Independent CSA sublayer FP64 vs matched-warp F32 + negative checks.
+  {
+    const std::vector<int32_t> tokens = {1, 5, 11, 19};
+    const std::vector<uint8_t> mask = {1U, 0U, 1U, 1U};
+    DeepSeekBlockBundleHost bundle;
+    std::string err;
+    CHECK(make_synthetic_deepseek_bundle(DeepSeekSyntheticQuantProfile::MrfakenameQ8Mxfp4, tokens, mask, 20261125U, &bundle, &err));
+    const int T = static_cast<int>(tokens.size());
+    const int dim = bundle.cfg.hidden_size;
+    std::vector<float> x_attn_in(static_cast<size_t>(T) * dim);
+    for (int t = 0; t < T; ++t) {
+      CHECK(bundle.token_embd.dequantize_row_by_id(tokens[static_cast<size_t>(t)], x_attn_in.data() + static_cast<size_t>(t) * dim, &err));
+    }
+
+    DeepSeekCsaSublayerOutput csa_fp64, csa_warp;
+    CHECK(run_deepseek_csa_sublayer_cpu(bundle.cfg, bundle.layers[2], x_attn_in, T, false, 4, &csa_fp64, &err));
+    CHECK(run_deepseek_csa_sublayer_cpu(bundle.cfg, bundle.layers[2], x_attn_in, T, true, 1, &csa_warp, &err));
+    const auto csa_ok = evaluate_deepseek_csa_sublayer_parity(bundle.cfg, bundle.layers[2], T, csa_warp, csa_fp64);
+    CHECK(csa_ok.shapes_valid && csa_ok.all_finite && csa_ok.indexer_topk_exact && csa_ok.passed);
+
+    // Negative CSA mutations must fail.
+    DeepSeekCsaSublayerOutput bad_nan = csa_warp;
+    bad_nan.compress_kv[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(!evaluate_deepseek_csa_sublayer_parity(bundle.cfg, bundle.layers[2], T, bad_nan, csa_fp64).passed);
+
+    DeepSeekCsaSublayerOutput bad_short = csa_warp;
+    bad_short.indexer_k.pop_back();
+    CHECK(!evaluate_deepseek_csa_sublayer_parity(bundle.cfg, bundle.layers[2], T, bad_short, csa_fp64).passed);
+
+    DeepSeekCsaSublayerOutput bad_empty = csa_fp64;
+    bad_empty.compress_kv.clear();
+    CHECK(!evaluate_deepseek_csa_sublayer_parity(bundle.cfg, bundle.layers[2], T, bad_empty, bad_empty).passed);
+
+    DeepSeekCsaSublayerOutput bad_topk = csa_warp;
+    bad_topk.indexer_topk_idxs[0] ^= 1;
+    CHECK(!evaluate_deepseek_csa_sublayer_parity(bundle.cfg, bundle.layers[2], T, bad_topk, csa_fp64).passed);
+  }
+
+  // 5. Pinned manifest digest & non-empty slice digest checks.
+  {
+    const std::filesystem::path tmp_dir = "/tmp/test_ds41_manifest_pin";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+    const std::string m_path = (tmp_dir / "manifest.json").string();
+
+    const std::string sha_a(64, 'a');
+    const std::string sha_b(64, 'b');
+    const std::string sha_c(64, 'c');
+    nlohmann::ordered_json good_j;
+    good_j["format"] = "DS41SLICEv1_MANIFEST";
+    good_j["total_slice_bytes"] = 600;
+    good_j["shard_digests_verified"] = false;
+    good_j["slices"] = nlohmann::ordered_json::array({
+        {{"alias", "mrfakename"}, {"pack_id", "p1"}, {"filename", "a.bin"}, {"file_bytes", 100}, {"sha256", sha_a}},
+        {{"alias", "mix256g"}, {"pack_id", "p2"}, {"filename", "b.bin"}, {"file_bytes", 200}, {"sha256", sha_b}},
+        {{"alias", "acrogenesis"}, {"pack_id", "p3"}, {"filename", "c.bin"}, {"file_bytes", 300}, {"sha256", sha_c}},
+    });
+    const std::string good_str = good_j.dump(2) + "\n";
+    {
+      std::ofstream out(m_path, std::ios::binary | std::ios::trunc);
+      out.write(good_str.data(), static_cast<std::streamsize>(good_str.size()));
+    }
+    const std::string good_sha = sha256_bytes(good_str.data(), good_str.size());
+
+    DeepSeekVerifiedSliceManifest vm;
+    std::string err;
+    CHECK(load_and_verify_deepseek_slice_manifest(m_path, good_sha, true, &vm, &err));
+    CHECK(vm.manifest_sha256_verified && vm.manifest_sha256 == good_sha && vm.total_slice_bytes == 600);
+
+    std::string wrong_sha = good_sha;
+    wrong_sha[0] = (wrong_sha[0] == 'a') ? 'b' : 'a';
+    CHECK(!load_and_verify_deepseek_slice_manifest(m_path, wrong_sha, true, &vm, &err));
+    CHECK(!load_and_verify_deepseek_slice_manifest(m_path, "", true, &vm, &err));
+
+    // Empty slice digest must fail even if manifest digest itself matches!
+    nlohmann::ordered_json empty_slice_sha_j = good_j;
+    empty_slice_sha_j["slices"][1]["sha256"] = "";
+    const std::string es_str = empty_slice_sha_j.dump(2) + "\n";
+    {
+      std::ofstream out(m_path, std::ios::binary | std::ios::trunc);
+      out.write(es_str.data(), static_cast<std::streamsize>(es_str.size()));
+    }
+    const std::string es_sha = sha256_bytes(es_str.data(), es_str.size());
+    CHECK(!load_and_verify_deepseek_slice_manifest(m_path, es_sha, true, &vm, &err));
+
+    // Disagreed total_slice_bytes must fail.
+    nlohmann::ordered_json bad_total_j = good_j;
+    bad_total_j["total_slice_bytes"] = 999;
+    const std::string bt_str = bad_total_j.dump(2) + "\n";
+    {
+      std::ofstream out(m_path, std::ios::binary | std::ios::trunc);
+      out.write(bt_str.data(), static_cast<std::streamsize>(bt_str.size()));
+    }
+    const std::string bt_sha = sha256_bytes(bt_str.data(), bt_str.size());
+    CHECK(!load_and_verify_deepseek_slice_manifest(m_path, bt_sha, true, &vm, &err));
+
+    std::filesystem::remove_all(tmp_dir, ec);
+  }
+
+  return true;
+}
+
+bool verify_slice_manifest_on_cpu(const std::string& manifest_path, const std::string& pin_file) {
+  DeepSeekVerifiedSliceManifest vm;
+  std::string err;
+  CHECK(load_and_verify_deepseek_slice_manifest(manifest_path, kPinnedGate1SliceManifestSha256, true, &vm, &err));
+  CHECK(vm.manifest_sha256_verified && vm.total_slice_bytes == kPinnedGate1SliceTotalBytes);
+
+  std::printf("Manifest sha256 = %s (verified=%s, total_slice_bytes=%llu / %.2f GiB, shard_digests_verified=%s)\n",
+              vm.manifest_sha256.c_str(),
+              vm.manifest_sha256_verified ? "true" : "false",
+              static_cast<unsigned long long>(vm.total_slice_bytes),
+              static_cast<double>(vm.total_slice_bytes) / (1024.0 * 1024.0 * 1024.0),
+              vm.shard_digests_verified ? "true" : "false");
+
+  if (!pin_file.empty()) {
+    std::ifstream pin_in(pin_file);
+    CHECK(pin_in.is_open());
+    nlohmann::json pj;
+    pin_in >> pj;
+    CHECK(pj.at("slice_manifest_sha256").get<std::string>() == vm.manifest_sha256);
+    CHECK(pj.at("total_slice_bytes").get<uint64_t>() == vm.total_slice_bytes);
+    CHECK(pj.at("slices").size() == vm.entries.size());
+    for (size_t i = 0; i < vm.entries.size(); ++i) {
+      CHECK(pj.at("slices")[i].at("alias").get<std::string>() == vm.entries[i].alias);
+      CHECK(pj.at("slices")[i].at("filename").get<std::string>() == vm.entries[i].filename);
+      CHECK(pj.at("slices")[i].at("file_bytes").get<uint64_t>() == vm.entries[i].file_bytes);
+      CHECK(pj.at("slices")[i].at("sha256").get<std::string>() == vm.entries[i].sha256);
+    }
+    std::printf("Pin file verified: %s\n", pin_file.c_str());
+  }
+
+  for (const auto& e : vm.entries) {
+    CHECK(is_valid_sha256_hex(e.sha256));
+    std::error_code ec;
+    CHECK(std::filesystem::file_size(e.resolved_path, ec) == e.file_bytes && !ec);
+    DeepSeekBlockBundleHost bundle;
+    CHECK(read_deepseek_slice_file_verified(e.resolved_path, e.sha256, &bundle, &err));
     CHECK(bundle.header_and_size_pins_verified);
 
     DeepSeekBlockRunOutput out_fp64, out_warp, out_step;
@@ -410,13 +614,36 @@ bool verify_slice_manifest_on_cpu(const std::string& manifest_path) {
     const auto p_warp = evaluate_deepseek_block_parity(bundle, out_warp, out_fp64, DeepSeekBlockParityTier::RealMatchedWarpF32);
     const auto p_step = evaluate_deepseek_block_parity(bundle, out_step, out_fp64, DeepSeekBlockParityTier::StepwiseVsChunk);
     std::printf("Verified slice %s: layers=%zu warp_cos=%.9f step_cos=%.9f probes=%zu\n",
-                pack_id.c_str(),
+                e.pack_id.c_str(),
                 bundle.layers.size(),
                 p_warp.hidden_stream.cosine_sim,
                 p_step.hidden_stream.cosine_sim,
                 bundle.extra_quant_probes.size());
     CHECK(p_warp.passed);
     CHECK(p_step.passed);
+
+    if (e.alias == "mrfakename") {
+      CHECK(bundle.layers.size() > 2);
+      const int T = static_cast<int>(bundle.token_ids.size());
+      const int dim = bundle.cfg.hidden_size;
+      std::vector<float> x_attn_in(static_cast<size_t>(T) * dim);
+      for (int t = 0; t < T; ++t) {
+        CHECK(bundle.token_embd.dequantize_row_by_id(
+            bundle.token_ids[static_cast<size_t>(t)], x_attn_in.data() + static_cast<size_t>(t) * dim, &err));
+      }
+      DeepSeekCsaSublayerOutput csa_fp64, csa_warp;
+      CHECK(run_deepseek_csa_sublayer_cpu(bundle.cfg, bundle.layers.at(2), x_attn_in, T, false, 8, &csa_fp64, &err));
+      CHECK(run_deepseek_csa_sublayer_cpu(bundle.cfg, bundle.layers.at(2), x_attn_in, T, true, 8, &csa_warp, &err));
+      const auto csa_pr = evaluate_deepseek_csa_sublayer_parity(bundle.cfg, bundle.layers.at(2), T, csa_warp, csa_fp64);
+      std::printf("Verified real L2 CSA sublayer %s: proj_cos=%.9f attn_o_cos=%.9f ckv_cos=%.9f ik_cos=%.9f topk_exact=%s\n",
+                  e.pack_id.c_str(),
+                  csa_pr.attn_proj_out.cosine_sim,
+                  csa_pr.attn_o.cosine_sim,
+                  csa_pr.compress_kv.cosine_sim,
+                  csa_pr.indexer_k.cosine_sim,
+                  csa_pr.indexer_topk_exact ? "true" : "false");
+      CHECK(csa_pr.passed);
+    }
 
     for (const auto& probe : bundle.extra_quant_probes) {
       DeepSeekTensorSlice single_slot = probe;
@@ -437,14 +664,17 @@ int main(int argc, char** argv) {
   std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
   std::string verify_manifest;
+  std::string pin_file;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--verify-slice-manifest") == 0 && i + 1 < argc) {
       verify_manifest = argv[++i];
+    } else if (std::strcmp(argv[i], "--pin-file") == 0 && i + 1 < argc) {
+      pin_file = argv[++i];
     }
   }
 
   if (!verify_manifest.empty()) {
-    if (!verify_slice_manifest_on_cpu(verify_manifest)) return 1;
+    if (!verify_slice_manifest_on_cpu(verify_manifest, pin_file)) return 1;
     std::printf("PASS: verify-slice-manifest\n");
     return 0;
   }
@@ -453,6 +683,7 @@ int main(int argc, char** argv) {
   if (!test_unit_linear_and_core_ops()) return 1;
   if (!test_synthetic_profiles_and_slice_roundtrip()) return 1;
   if (!test_bf16_and_negative_regressions()) return 1;
+  if (!test_fail_closed_comparators_manifest_and_csa_sublayer()) return 1;
 
   std::printf("PASS: deepseek_phase1_cpu_prep (all CPU Phase 1 tests passed)\n");
   return 0;
