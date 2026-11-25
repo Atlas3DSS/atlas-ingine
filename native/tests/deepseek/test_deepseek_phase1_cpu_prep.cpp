@@ -565,6 +565,62 @@ bool test_fail_closed_comparators_manifest_and_csa_sublayer() {
     std::filesystem::remove_all(tmp_dir, ec);
   }
 
+  // Non-Engram layer must allow empty sparse engram_embd even when engram_hashes_flat is populated;
+  // Engram layer must resolve sparse row slots and fail closed when engram_embd is empty or missing hashes.
+  {
+    std::string err;
+    const std::vector<int32_t> tok_ids = {11, 22, 33, 44};
+    const std::vector<uint8_t> eg_mask = {0, 1, 1, 1};
+    DeepSeekBlockBundleHost synth;
+    CHECK(make_synthetic_deepseek_bundle(
+        DeepSeekSyntheticQuantProfile::AcrogenesisIq2xxs, tok_ids, eg_mask, 20261125U, &synth, &err));
+    CHECK(synth.layers.size() == 3);
+
+    DeepSeekBlockBundleHost non_eg = synth;
+    non_eg.layers.erase(non_eg.layers.begin(), non_eg.layers.begin() + 2);  // Layer 2 only (has_engram == false).
+    CHECK(non_eg.layers.size() == 1 && !non_eg.layers[0].has_engram);
+    non_eg.engram_embd.row_ids.clear();
+    non_eg.engram_embd.raw_rows.clear();
+    CHECK(!non_eg.engram_hashes_flat.empty());
+
+    std::vector<int32_t> slots;
+    CHECK(resolve_engram_sparse_slots_for_layer(non_eg, non_eg.layers[0], &slots, &err));
+    CHECK(slots.empty());
+    DeepSeekBlockRunOutput out_non_eg;
+    CHECK(run_deepseek_blocks_cpu(non_eg, false, false, 4, &out_non_eg, &err));
+
+    DeepSeekBlockBundleHost eg_ok = synth;
+    eg_ok.layers.erase(eg_ok.layers.begin());      // Layer 1 (has_engram == true).
+    eg_ok.layers.erase(eg_ok.layers.begin() + 1);  // Drop Layer 2.
+    CHECK(eg_ok.layers.size() == 1 && eg_ok.layers[0].has_engram);
+    CHECK(resolve_engram_sparse_slots_for_layer(eg_ok, eg_ok.layers[0], &slots, &err));
+    const int cols = (eg_ok.cfg.engram_max_ngram_size - 1) * eg_ok.cfg.engram_n_heads;
+    CHECK(slots.size() == eg_ok.token_ids.size() * static_cast<size_t>(cols));
+
+    DeepSeekBlockBundleHost eg_bad = eg_ok;
+    eg_bad.engram_embd.row_ids.clear();
+    eg_bad.engram_embd.raw_rows.clear();
+    CHECK(!resolve_engram_sparse_slots_for_layer(eg_bad, eg_bad.layers[0], &slots, &err));
+    CHECK(err.find("missing") != std::string::npos);
+
+    // Multi-layer Engram slot indexing: simulate an Engram config with two Engram layer IDs [1, 7]
+    // and confirm layer 7 uses eg_slot == 1 rather than hardcoding slot 0.
+    DeepSeekBlockBundleHost eg_slot1 = eg_ok;
+    eg_slot1.cfg.engram_layer_ids = {1, 7};
+    eg_slot1.layers[0].layer_idx = 7;
+    const size_t T = eg_slot1.token_ids.size();
+    eg_slot1.engram_hashes_flat.assign(T * 2U * static_cast<size_t>(cols), -1LL);
+    eg_slot1.engram_mask.assign(T, 1U);
+    CHECK(!eg_slot1.engram_embd.row_ids.empty());
+    const int64_t valid_rid = eg_slot1.engram_embd.row_ids.front();
+    // Put a bogus unresolvable hash in slot 0 and valid_rid in slot 1 for t=0, c=0.
+    eg_slot1.engram_hashes_flat[0] = 999999999LL;
+    eg_slot1.engram_hashes_flat[static_cast<size_t>(cols)] = valid_rid;
+    CHECK(resolve_engram_sparse_slots_for_layer(eg_slot1, eg_slot1.layers[0], &slots, &err));
+    CHECK(slots.size() == T * static_cast<size_t>(cols));
+    CHECK(slots[0] == 0);
+  }
+
   return true;
 }
 
@@ -621,6 +677,17 @@ bool verify_slice_manifest_on_cpu(const std::string& manifest_path, const std::s
                 bundle.extra_quant_probes.size());
     CHECK(p_warp.passed);
     CHECK(p_step.passed);
+
+    for (const auto& lw : bundle.layers) {
+      std::vector<int32_t> eg_slots;
+      CHECK(resolve_engram_sparse_slots_for_layer(bundle, lw, &eg_slots, &err));
+      if (!lw.has_engram) {
+        CHECK(eg_slots.empty());
+      } else {
+        const int cols = (bundle.cfg.engram_max_ngram_size - 1) * bundle.cfg.engram_n_heads;
+        CHECK(eg_slots.size() == bundle.token_ids.size() * static_cast<size_t>(cols));
+      }
+    }
 
     if (e.alias == "mrfakename") {
       CHECK(bundle.layers.size() > 2);

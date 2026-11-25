@@ -1514,7 +1514,7 @@ bool run_gpu_layer_step(const DeepSeekV41Config& cfg,
                         const DeepSeekLayerWeightsHost& lw,
                         LayerDeviceWeights& dlw,
                         const DevBuf<uint8_t>& d_engram_raw,
-                        const std::vector<int32_t>& eg_slots_flat,  // [T * cols] for slot 0 if has_engram
+                        const std::vector<int32_t>& eg_slots_flat,  // [T * cols] for this layer's eg_slot if has_engram
                         const float* d_cos,
                         const float* d_sin,
                         int seq_len,
@@ -1544,6 +1544,10 @@ bool run_gpu_layer_step(const DeepSeekV41Config& cfg,
   // 1. Optional Engram.
   if (lw.has_engram) {
     const int cols = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads;
+    if (eg_slots_flat.size() != bundle.token_ids.size() * static_cast<size_t>(cols)) {
+      if (err) *err = "run_gpu_layer_step: missing resolved eg_slots for Engram layer";
+      return false;
+    }
     const int eg_dim = cfg.engram_head_dim;
     const int eg_in_dim = cols * eg_dim;
 
@@ -1918,32 +1922,33 @@ bool run_deepseek_blocks_gpu(const DeepSeekBlockBundleHost& bundle,
     }
     tok_slots[t] = static_cast<int32_t>(it - bundle.token_embd.row_ids.begin());
   }
-  DevBuf<uint8_t> d_tok_raw, d_engram_raw;
-  DevBuf<int32_t> d_tok_slots;
-  if (!check_cuda(d_tok_raw.upload(bundle.token_embd.raw_rows, &tracker, stream), "tok_raw", err) ||
-      !check_cuda(d_tok_slots.upload(tok_slots, &tracker, stream), "tok_slots", err) ||
-      !check_cuda(d_engram_raw.upload(bundle.engram_embd.raw_rows, &tracker, stream), "engram_raw", err)) {
+  std::vector<std::vector<int32_t>> layer_eg_slots(static_cast<size_t>(L));
+  bool need_engram_table = false;
+  for (int li = 0; li < L; ++li) {
+    if (!resolve_engram_sparse_slots_for_layer(bundle, bundle.layers[li], &layer_eg_slots[li], err)) {
+      return false;
+    }
+    for (int32_t slot : layer_eg_slots[li]) {
+      if (slot >= 0) {
+        need_engram_table = true;
+        break;
+      }
+    }
+  }
+  if (need_engram_table && bundle.engram_embd.raw_rows.empty()) {
+    if (err) *err = "run_deepseek_blocks_gpu: missing sparse engram_embd rows for active Engram layer";
     return false;
   }
 
-  const int cols = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads;
-  const int num_eg_slots = std::max(1, static_cast<int>(cfg.engram_layer_ids.size()));
-  std::vector<int32_t> eg_slots_flat(static_cast<size_t>(T) * cols, -1);
-  for (int t = 0; t < T; ++t) {
-    const uint8_t m = (t < static_cast<int>(bundle.engram_mask.size())) ? bundle.engram_mask[t] : 1U;
-    if (m == 0U || bundle.engram_hashes_flat.empty()) continue;
-    for (int c = 0; c < cols; ++c) {
-      const size_t hidx = (static_cast<size_t>(t) * num_eg_slots) * cols + c;
-      if (hidx >= bundle.engram_hashes_flat.size()) continue;
-      const int64_t rid = bundle.engram_hashes_flat[hidx];
-      if (rid < 0) continue;
-      auto it = std::lower_bound(bundle.engram_embd.row_ids.begin(), bundle.engram_embd.row_ids.end(), rid);
-      if (it == bundle.engram_embd.row_ids.end() || *it != rid) {
-        if (err) *err = "run_deepseek_blocks_gpu: engram hash missing from sparse engram_embd table";
-        return false;
-      }
-      eg_slots_flat[static_cast<size_t>(t) * cols + c] = static_cast<int32_t>(it - bundle.engram_embd.row_ids.begin());
-    }
+  DevBuf<uint8_t> d_tok_raw, d_engram_raw;
+  DevBuf<int32_t> d_tok_slots;
+  if (!check_cuda(d_tok_raw.upload(bundle.token_embd.raw_rows, &tracker, stream), "tok_raw", err) ||
+      !check_cuda(d_tok_slots.upload(tok_slots, &tracker, stream), "tok_slots", err)) {
+    return false;
+  }
+  if (need_engram_table &&
+      !check_cuda(d_engram_raw.upload(bundle.engram_embd.raw_rows, &tracker, stream), "engram_raw", err)) {
+    return false;
   }
 
   std::vector<LayerDeviceWeights> d_layers(static_cast<size_t>(L));
@@ -1988,7 +1993,7 @@ bool run_deepseek_blocks_gpu(const DeepSeekBlockBundleHost& bundle,
     for (int li = 0; li < L; ++li) {
       const auto& lw = bundle.layers[li];
       const bool use_cmp = (lw.compress_ratio > 0);
-      if (!run_gpu_layer_step(cfg, bundle, lw, d_layers[li], d_engram_raw, eg_slots_flat,
+      if (!run_gpu_layer_step(cfg, bundle, lw, d_layers[li], d_engram_raw, layer_eg_slots[li],
                               use_cmp ? d_cos_cmp.ptr : d_cos_swa.ptr,
                               use_cmp ? d_sin_cmp.ptr : d_sin_swa.ptr,
                               T, 0, &tracker, stream, d_h_stream.ptr, d_pre_mix.ptr, &shared,
@@ -2004,7 +2009,7 @@ bool run_deepseek_blocks_gpu(const DeepSeekBlockBundleHost& bundle,
       for (int li = 0; li < L; ++li) {
         const auto& lw = bundle.layers[li];
         const bool use_cmp = (lw.compress_ratio > 0);
-        if (!run_gpu_layer_step(cfg, bundle, lw, d_layers[li], d_engram_raw, eg_slots_flat,
+        if (!run_gpu_layer_step(cfg, bundle, lw, d_layers[li], d_engram_raw, layer_eg_slots[li],
                                 use_cmp ? d_cos_cmp.ptr : d_cos_swa.ptr,
                                 use_cmp ? d_sin_cmp.ptr : d_sin_swa.ptr,
                                 1, t, &tracker, stream,

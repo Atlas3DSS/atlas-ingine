@@ -2306,6 +2306,54 @@ bool read_deepseek_slice_file_verified(const std::string& path,
   }
 }
 
+bool resolve_engram_sparse_slots_for_layer(const DeepSeekBlockBundleHost& bundle,
+                                           const DeepSeekLayerWeightsHost& lw,
+                                           std::vector<int32_t>* out_slots,
+                                           std::string* err) {
+  if (out_slots == nullptr) return fail_msg(err, "resolve_engram_sparse_slots_for_layer: null output");
+  out_slots->clear();
+  if (!lw.has_engram) return true;
+
+  const auto& cfg = bundle.cfg;
+  if (cfg.engram_max_ngram_size <= 1 || cfg.engram_n_heads <= 0) {
+    return fail_msg(err, "resolve_engram_sparse_slots_for_layer: invalid engram ngram/head config");
+  }
+  const int T = static_cast<int>(bundle.token_ids.size());
+  if (T <= 0) return fail_msg(err, "resolve_engram_sparse_slots_for_layer: empty token_ids");
+
+  const int cols = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads;
+  const int eg_slot = cfg.engram_slot_index(lw.layer_idx);
+  const int num_eg_slots = std::max(1, static_cast<int>(cfg.engram_layer_ids.size()));
+
+  out_slots->assign(static_cast<size_t>(T) * static_cast<size_t>(cols), -1);
+  if (eg_slot < 0) return true;
+
+  for (int t = 0; t < T; ++t) {
+    const uint8_t m =
+        (t < static_cast<int>(bundle.engram_mask.size())) ? bundle.engram_mask[static_cast<size_t>(t)] : 1U;
+    if (m == 0U || bundle.engram_hashes_flat.empty()) continue;
+    for (int c = 0; c < cols; ++c) {
+      const size_t hidx =
+          (static_cast<size_t>(t) * static_cast<size_t>(num_eg_slots) + static_cast<size_t>(eg_slot)) *
+              static_cast<size_t>(cols) +
+          static_cast<size_t>(c);
+      if (hidx >= bundle.engram_hashes_flat.size()) continue;
+      const int64_t rid = bundle.engram_hashes_flat[hidx];
+      if (rid < 0) continue;
+      const uint8_t* raw = bundle.engram_embd.find_raw_row(rid);
+      const uint64_t rb = bundle.engram_embd.row_bytes();
+      if (raw == nullptr || rb == 0U) {
+        return fail_msg(err,
+                        "run_deepseek_blocks_gpu: engram hash missing from sparse engram_embd table (layer " +
+                            std::to_string(lw.layer_idx) + ", row_id " + std::to_string(rid) + ")");
+      }
+      (*out_slots)[static_cast<size_t>(t) * static_cast<size_t>(cols) + static_cast<size_t>(c)] =
+          static_cast<int32_t>(static_cast<uint64_t>(raw - bundle.engram_embd.raw_rows.data()) / rb);
+    }
+  }
+  return true;
+}
+
 bool is_valid_sha256_hex(const std::string& hex) noexcept {
   if (hex.size() != 64) return false;
   for (char ch : hex) {

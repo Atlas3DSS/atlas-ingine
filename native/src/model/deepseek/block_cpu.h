@@ -239,6 +239,14 @@ struct DeepSeekVerifiedSliceManifest {
 
 bool is_valid_sha256_hex(const std::string& hex) noexcept;
 
+// Resolves compact sparse-table row slots [T * cols] for a single layer.
+// Returns true with empty out_slots when !lw.has_engram (allowing bundles with empty engram_embd).
+// Fails closed if lw.has_engram is true and any unmasked hash is missing from engram_embd.
+bool resolve_engram_sparse_slots_for_layer(const DeepSeekBlockBundleHost& bundle,
+                                           const DeepSeekLayerWeightsHost& lw,
+                                           std::vector<int32_t>* out_slots,
+                                           std::string* err);
+
 bool load_and_verify_deepseek_slice_manifest(const std::string& manifest_path,
                                              const std::string& expected_manifest_sha256,
                                              bool require_pins,
