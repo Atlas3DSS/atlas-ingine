@@ -2,10 +2,16 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -44,28 +50,270 @@ enum GgufValType : uint32_t {
   GGUF_TYPE_FLOAT64 = 12,
 };
 
+inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+struct Sha256Ctx {
+  uint32_t state[8] = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+                       0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
+  uint64_t bitlen = 0;
+  uint8_t buf[64]{};
+  size_t buf_len = 0;
+
+  void compress(const uint8_t block[64]) {
+    static constexpr uint32_t K[64] = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U,
+        0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU,
+        0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU,
+        0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU,
+        0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU,
+        0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U,
+        0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U,
+        0xc67178f2U};
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (uint32_t(block[i * 4]) << 24) | (uint32_t(block[i * 4 + 1]) << 16) |
+             (uint32_t(block[i * 4 + 2]) << 8) | uint32_t(block[i * 4 + 3]);
+    }
+    for (int i = 16; i < 64; ++i) {
+      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+    for (int i = 0; i < 64; ++i) {
+      uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      uint32_t ch = (e & f) ^ ((~e) & g);
+      uint32_t t1 = h + S1 + ch + K[i] + w[i];
+      uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+      uint32_t t2 = S0 + maj;
+      h = g; g = f; f = e; e = d + t1;
+      d = c; c = b; b = a; a = t1 + t2;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+  }
+
+  void update(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+      buf[buf_len++] = data[i];
+      if (buf_len == 64) {
+        compress(buf);
+        bitlen += 512;
+        buf_len = 0;
+      }
+    }
+  }
+
+  std::string finish() {
+    uint64_t total_bits = bitlen + buf_len * 8ULL;
+    buf[buf_len++] = 0x80U;
+    if (buf_len > 56) {
+      while (buf_len < 64) buf[buf_len++] = 0;
+      compress(buf);
+      buf_len = 0;
+    }
+    while (buf_len < 56) buf[buf_len++] = 0;
+    for (int i = 7; i >= 0; --i) buf[buf_len++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFFU);
+    compress(buf);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(64, '0');
+    for (int i = 0; i < 8; ++i) {
+      for (int j = 0; j < 8; ++j) {
+        out[i * 8 + j] = kHex[(state[i] >> ((7 - j) * 4)) & 0xFU];
+      }
+    }
+    return out;
+  }
+};
+
+// Single-pass POSIX FD stream binding header parsing and full-file SHA-256 to one stable open file.
+class FdStream {
+ public:
+  FdStream() = default;
+  ~FdStream() { close_fd(); }
+  FdStream(const FdStream&) = delete;
+  FdStream& operator=(const FdStream&) = delete;
+
+  bool open(const std::string& path, bool compute_sha, std::string* err) {
+    close_fd();
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      return fail(err, "Cannot open GGUF file " + path + ": " + std::strerror(errno));
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+      int e = errno;
+      ::close(fd);
+      return fail(err, "Cannot fstat GGUF file " + path + ": " + std::strerror(e));
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0) {
+      ::close(fd);
+      return fail(err, "Not a regular GGUF file: " + path);
+    }
+    fd_ = fd;
+    path_ = path;
+    fstat_size_ = static_cast<uint64_t>(st.st_size);
+    hash_enabled_ = compute_sha;
+    pos_ = 0;
+    buf_pos_ = 0;
+    buf_len_ = 0;
+    total_fd_bytes_read_ = 0;
+    eof_ = false;
+    sha_ = Sha256Ctx{};
+    buf_.resize(compute_sha ? (256ULL * 1024ULL) : (64ULL * 1024ULL));
+    return true;
+  }
+
+  uint64_t fstat_size() const noexcept { return fstat_size_; }
+  uint64_t pos() const noexcept { return pos_; }
+  const std::string& path() const noexcept { return path_; }
+
+  bool read_exact(void* dst, size_t n, std::string* err = nullptr) {
+    if (n > fstat_size_ || pos_ > fstat_size_ - n) {
+      if (err) *err = "Unexpected EOF in " + path_;
+      return false;
+    }
+    auto* out = static_cast<uint8_t*>(dst);
+    size_t copied = 0;
+    while (copied < n) {
+      if (buf_pos_ == buf_len_) {
+        if (!refill(err)) return false;
+        if (buf_len_ == 0) {
+          if (err) *err = "Short read before declared size in " + path_;
+          return false;
+        }
+      }
+      const size_t avail = buf_len_ - buf_pos_;
+      const size_t take = std::min(n - copied, avail);
+      if (take > 0 && out != nullptr) {
+        std::memcpy(out + copied, buf_.data() + buf_pos_, take);
+      }
+      buf_pos_ += take;
+      pos_ += take;
+      copied += take;
+    }
+    return true;
+  }
+
+  bool finish_full_hash(std::string* hex_out, uint64_t* total_bytes_out, std::string* err) {
+    if (!hash_enabled_) {
+      return fail(err, "Internal error: finish_full_hash called without hashing enabled");
+    }
+    if (fd_ < 0) {
+      return fail(err, "Internal error: finish_full_hash called on closed fd");
+    }
+    // Bytes loaded into buf_[buf_pos_..buf_len_] were already fed to sha_ by refill().
+    std::vector<uint8_t> drain(1024ULL * 1024ULL);
+    while (!eof_) {
+      ssize_t r = ::read(fd_, drain.data(), drain.size());
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        return fail(err, "Read error while hashing " + path_ + ": " + std::strerror(errno));
+      }
+      if (r == 0) {
+        eof_ = true;
+        break;
+      }
+      const uint64_t ur = static_cast<uint64_t>(r);
+      if (total_fd_bytes_read_ > std::numeric_limits<uint64_t>::max() - ur) {
+        return fail(err, "Byte count overflow while hashing " + path_);
+      }
+      total_fd_bytes_read_ += ur;
+      sha_.update(drain.data(), static_cast<size_t>(ur));
+    }
+
+    struct stat st_end{};
+    if (::fstat(fd_, &st_end) != 0) {
+      return fail(err, "Post-read fstat failed for " + path_ + ": " + std::strerror(errno));
+    }
+    if (!S_ISREG(st_end.st_mode) || st_end.st_size < 0) {
+      return fail(err, "Invalid file type after read for " + path_);
+    }
+    const uint64_t end_size = static_cast<uint64_t>(st_end.st_size);
+    if (total_fd_bytes_read_ != fstat_size_ || end_size != total_fd_bytes_read_) {
+      return fail(err, "File changed concurrently while reading/hashing " + path_ +
+                           " (initial=" + std::to_string(fstat_size_) +
+                           ", read=" + std::to_string(total_fd_bytes_read_) +
+                           ", final=" + std::to_string(end_size) + ")");
+    }
+    if (hex_out) *hex_out = sha_.finish();
+    if (total_bytes_out) *total_bytes_out = total_fd_bytes_read_;
+    return true;
+  }
+
+ private:
+  void close_fd() noexcept {
+    if (fd_ >= 0) {
+      ::close(fd_);
+      fd_ = -1;
+    }
+  }
+
+  bool refill(std::string* err) {
+    buf_pos_ = 0;
+    buf_len_ = 0;
+    if (eof_) return true;
+    while (true) {
+      ssize_t r = ::read(fd_, buf_.data(), buf_.size());
+      if (r < 0) {
+        if (errno == EINTR) continue;
+        if (err) *err = "Read error in " + path_ + ": " + std::strerror(errno);
+        return false;
+      }
+      if (r == 0) {
+        eof_ = true;
+        buf_len_ = 0;
+        return true;
+      }
+      buf_len_ = static_cast<size_t>(r);
+      const uint64_t ur = static_cast<uint64_t>(r);
+      if (total_fd_bytes_read_ > std::numeric_limits<uint64_t>::max() - ur) {
+        if (err) *err = "Byte count overflow reading " + path_;
+        return false;
+      }
+      total_fd_bytes_read_ += ur;
+      if (hash_enabled_) {
+        sha_.update(buf_.data(), buf_len_);
+      }
+      return true;
+    }
+  }
+
+  int fd_ = -1;
+  std::string path_;
+  uint64_t fstat_size_ = 0;
+  bool hash_enabled_ = false;
+  uint64_t pos_ = 0;
+  size_t buf_pos_ = 0;
+  size_t buf_len_ = 0;
+  uint64_t total_fd_bytes_read_ = 0;
+  bool eof_ = false;
+  Sha256Ctx sha_;
+  std::vector<uint8_t> buf_;
+};
+
 template <typename T>
-bool read_pod(std::ifstream& f, uint64_t file_size, T* out) {
-  auto pos = f.tellg();
-  if (pos < 0 || static_cast<uint64_t>(pos) + sizeof(T) > file_size) return false;
-  return static_cast<bool>(f.read(reinterpret_cast<char*>(out), sizeof(T)));
+bool read_pod(FdStream& f, T* out) {
+  return f.read_exact(out, sizeof(T));
 }
 
-bool read_gguf_str(std::ifstream& f, uint64_t file_size, std::string* out) {
+bool read_gguf_str(FdStream& f, std::string* out) {
   uint64_t len = 0;
-  if (!read_pod(f, file_size, &len) || len > kMaxStrLen) return false;
-  auto pos = f.tellg();
-  if (pos < 0 || static_cast<uint64_t>(pos) + len > file_size) return false;
+  if (!read_pod(f, &len) || len > kMaxStrLen) return false;
+  if (len > f.fstat_size() || f.pos() > f.fstat_size() - len) return false;
   out->resize(static_cast<size_t>(len));
-  if (len > 0 && !f.read(out->data(), static_cast<std::streamsize>(len))) return false;
-  return true;
+  return len == 0 || f.read_exact(out->data(), static_cast<size_t>(len));
 }
 
-bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, GgufKvEntry* out) {
+bool read_scalar_into(FdStream& f, uint32_t vtype, GgufKvEntry* out) {
   switch (vtype) {
     case GGUF_TYPE_UINT8: {
       uint8_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Uint64;
       out->u64 = v;
       out->i64 = v;
@@ -73,7 +321,7 @@ bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, Gguf
     }
     case GGUF_TYPE_INT8: {
       int8_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Int64;
       out->i64 = v;
       out->u64 = static_cast<uint64_t>(v);
@@ -81,7 +329,7 @@ bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, Gguf
     }
     case GGUF_TYPE_UINT16: {
       uint16_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Uint64;
       out->u64 = v;
       out->i64 = v;
@@ -89,7 +337,7 @@ bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, Gguf
     }
     case GGUF_TYPE_INT16: {
       int16_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Int64;
       out->i64 = v;
       out->u64 = static_cast<uint64_t>(v);
@@ -97,7 +345,7 @@ bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, Gguf
     }
     case GGUF_TYPE_UINT32: {
       uint32_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Uint64;
       out->u64 = v;
       out->i64 = v;
@@ -105,7 +353,7 @@ bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, Gguf
     }
     case GGUF_TYPE_INT32: {
       int32_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Int64;
       out->i64 = v;
       out->u64 = static_cast<uint64_t>(v);
@@ -113,21 +361,21 @@ bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, Gguf
     }
     case GGUF_TYPE_FLOAT32: {
       float v = 0.0f;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Float64;
       out->f64 = v;
       return true;
     }
     case GGUF_TYPE_BOOL: {
       uint8_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Bool;
       out->b = (v != 0);
       return true;
     }
     case GGUF_TYPE_UINT64: {
       uint64_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Uint64;
       out->u64 = v;
       out->i64 = static_cast<int64_t>(v);
@@ -135,7 +383,7 @@ bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, Gguf
     }
     case GGUF_TYPE_INT64: {
       int64_t v = 0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Int64;
       out->i64 = v;
       out->u64 = static_cast<uint64_t>(v);
@@ -143,35 +391,36 @@ bool read_scalar_into(std::ifstream& f, uint64_t file_size, uint32_t vtype, Gguf
     }
     case GGUF_TYPE_FLOAT64: {
       double v = 0.0;
-      if (!read_pod(f, file_size, &v)) return false;
+      if (!read_pod(f, &v)) return false;
       out->kind = GgufKvEntry::Kind::Float64;
       out->f64 = v;
       return true;
     }
     case GGUF_TYPE_STRING: {
       out->kind = GgufKvEntry::Kind::String;
-      return read_gguf_str(f, file_size, &out->str);
+      return read_gguf_str(f, &out->str);
     }
     default:
       return false;
   }
 }
 
-bool read_kv_value(std::ifstream& f, uint64_t file_size, uint32_t vtype, GgufKvEntry* out) {
-  if (vtype != GGUF_TYPE_ARRAY) return read_scalar_into(f, file_size, vtype, out);
+bool read_kv_value(FdStream& f, uint32_t vtype, GgufKvEntry* out) {
+  if (vtype != GGUF_TYPE_ARRAY) return read_scalar_into(f, vtype, out);
 
   uint32_t elem_type = 0;
   uint64_t arr_len = 0;
-  if (!read_pod(f, file_size, &elem_type) || !read_pod(f, file_size, &arr_len)) return false;
+  if (!read_pod(f, &elem_type) || !read_pod(f, &arr_len)) return false;
   if (arr_len > kMaxArrLen) return false;
+  const size_t initial_cap = static_cast<size_t>(std::min<uint64_t>(arr_len, 4096ULL));
 
   switch (elem_type) {
     case GGUF_TYPE_STRING: {
       out->kind = GgufKvEntry::Kind::StringArray;
-      out->str_arr.reserve(static_cast<size_t>(std::min<uint64_t>(arr_len, 4096ULL)));
+      out->str_arr.reserve(initial_cap);
       for (uint64_t i = 0; i < arr_len; ++i) {
         std::string s;
-        if (!read_gguf_str(f, file_size, &s)) return false;
+        if (!read_gguf_str(f, &s)) return false;
         out->str_arr.push_back(std::move(s));
       }
       return true;
@@ -179,10 +428,10 @@ bool read_kv_value(std::ifstream& f, uint64_t file_size, uint32_t vtype, GgufKvE
     case GGUF_TYPE_FLOAT32:
     case GGUF_TYPE_FLOAT64: {
       out->kind = GgufKvEntry::Kind::Float64Array;
-      out->f64_arr.reserve(static_cast<size_t>(arr_len));
+      out->f64_arr.reserve(initial_cap);
       for (uint64_t i = 0; i < arr_len; ++i) {
         GgufKvEntry tmp;
-        if (!read_scalar_into(f, file_size, elem_type, &tmp)) return false;
+        if (!read_scalar_into(f, elem_type, &tmp)) return false;
         out->f64_arr.push_back(tmp.f64);
       }
       return true;
@@ -193,10 +442,10 @@ bool read_kv_value(std::ifstream& f, uint64_t file_size, uint32_t vtype, GgufKvE
     case GGUF_TYPE_UINT64:
     case GGUF_TYPE_BOOL: {
       out->kind = GgufKvEntry::Kind::Uint64Array;
-      out->u64_arr.reserve(static_cast<size_t>(arr_len));
+      out->u64_arr.reserve(initial_cap);
       for (uint64_t i = 0; i < arr_len; ++i) {
         GgufKvEntry tmp;
-        if (!read_scalar_into(f, file_size, elem_type, &tmp)) return false;
+        if (!read_scalar_into(f, elem_type, &tmp)) return false;
         out->u64_arr.push_back(tmp.kind == GgufKvEntry::Kind::Bool ? (tmp.b ? 1ULL : 0ULL) : tmp.u64);
       }
       return true;
@@ -206,10 +455,10 @@ bool read_kv_value(std::ifstream& f, uint64_t file_size, uint32_t vtype, GgufKvE
     case GGUF_TYPE_INT32:
     case GGUF_TYPE_INT64: {
       out->kind = GgufKvEntry::Kind::Int64Array;
-      out->i64_arr.reserve(static_cast<size_t>(arr_len));
+      out->i64_arr.reserve(initial_cap);
       for (uint64_t i = 0; i < arr_len; ++i) {
         GgufKvEntry tmp;
-        if (!read_scalar_into(f, file_size, elem_type, &tmp)) return false;
+        if (!read_scalar_into(f, elem_type, &tmp)) return false;
         out->i64_arr.push_back(tmp.i64);
       }
       return true;
@@ -468,86 +717,6 @@ bool apply_gguf_kv(const GgufPack& pack, DeepSeekV41Config* cfg, std::string* er
   return cfg->validate(err);
 }
 
-inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
-
-struct Sha256Ctx {
-  uint32_t state[8] = {0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
-                       0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
-  uint64_t bitlen = 0;
-  uint8_t buf[64]{};
-  size_t buf_len = 0;
-
-  void compress(const uint8_t block[64]) {
-    static constexpr uint32_t K[64] = {
-        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U,
-        0xab1c5ed5U, 0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU,
-        0x9bdc06a7U, 0xc19bf174U, 0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU,
-        0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU, 0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
-        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U, 0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU,
-        0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U, 0xa2bfe8a1U, 0xa81a664bU,
-        0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U, 0x19a4c116U,
-        0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
-        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U,
-        0xc67178f2U};
-    uint32_t w[64];
-    for (int i = 0; i < 16; ++i) {
-      w[i] = (uint32_t(block[i * 4]) << 24) | (uint32_t(block[i * 4 + 1]) << 16) |
-             (uint32_t(block[i * 4 + 2]) << 8) | uint32_t(block[i * 4 + 3]);
-    }
-    for (int i = 16; i < 64; ++i) {
-      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
-    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-    for (int i = 0; i < 64; ++i) {
-      uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-      uint32_t ch = (e & f) ^ ((~e) & g);
-      uint32_t t1 = h + S1 + ch + K[i] + w[i];
-      uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-      uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-      uint32_t t2 = S0 + maj;
-      h = g; g = f; f = e; e = d + t1;
-      d = c; c = b; b = a; a = t1 + t2;
-    }
-    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
-    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
-  }
-
-  void update(const uint8_t* data, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-      buf[buf_len++] = data[i];
-      if (buf_len == 64) {
-        compress(buf);
-        bitlen += 512;
-        buf_len = 0;
-      }
-    }
-  }
-
-  std::string finish() {
-    uint64_t total_bits = bitlen + buf_len * 8ULL;
-    buf[buf_len++] = 0x80U;
-    if (buf_len > 56) {
-      while (buf_len < 64) buf[buf_len++] = 0;
-      compress(buf);
-      buf_len = 0;
-    }
-    while (buf_len < 56) buf[buf_len++] = 0;
-    for (int i = 7; i >= 0; --i) buf[buf_len++] = static_cast<uint8_t>((total_bits >> (i * 8)) & 0xFFU);
-    compress(buf);
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out(64, '0');
-    for (int i = 0; i < 8; ++i) {
-      for (int j = 0; j < 8; ++j) {
-        out[i * 8 + j] = kHex[(state[i] >> ((7 - j) * 4)) & 0xFU];
-      }
-    }
-    return out;
-  }
-};
-
 bool normalize_sha256_hex(const std::string& in, std::string* out) {
   if (in.size() != 64) return false;
   std::string lower(64, '0');
@@ -564,9 +733,152 @@ bool normalize_sha256_hex(const std::string& in, std::string* out) {
   return true;
 }
 
+bool is_plain_filename(const std::string& s) {
+  if (s.empty() || s == "." || s == "..") return false;
+  if (s.find('/') != std::string::npos || s.find('\\') != std::string::npos) return false;
+  return fs::path(s).filename().string() == s;
+}
+
 template <typename T>
 void sha_mix_pod(Sha256Ctx* ctx, const T& val) {
   ctx->update(reinterpret_cast<const uint8_t*>(&val), sizeof(T));
+}
+
+void sha_mix_str(Sha256Ctx* ctx, const std::string& s) {
+  const uint64_t len = static_cast<uint64_t>(s.size());
+  sha_mix_pod(ctx, len);
+  if (len > 0) ctx->update(reinterpret_cast<const uint8_t*>(s.data()), static_cast<size_t>(len));
+}
+
+bool bits_equal_f32(float a, float b) {
+  uint32_t ua = 0, ub = 0;
+  std::memcpy(&ua, &a, sizeof(ua));
+  std::memcpy(&ub, &b, sizeof(ub));
+  return ua == ub;
+}
+
+bool bits_equal_f64(double a, double b) {
+  uint64_t ua = 0, ub = 0;
+  std::memcpy(&ua, &a, sizeof(ua));
+  std::memcpy(&ub, &b, sizeof(ub));
+  return ua == ub;
+}
+
+bool kv_entry_equals(const GgufKvEntry& a, const GgufKvEntry& b) {
+  if (a.kind != b.kind) return false;
+  switch (a.kind) {
+    case GgufKvEntry::Kind::Uint64: return a.u64 == b.u64;
+    case GgufKvEntry::Kind::Int64: return a.i64 == b.i64;
+    case GgufKvEntry::Kind::Float64: return bits_equal_f64(a.f64, b.f64);
+    case GgufKvEntry::Kind::Bool: return a.b == b.b;
+    case GgufKvEntry::Kind::String: return a.str == b.str;
+    case GgufKvEntry::Kind::Uint64Array: return a.u64_arr == b.u64_arr;
+    case GgufKvEntry::Kind::Int64Array: return a.i64_arr == b.i64_arr;
+    case GgufKvEntry::Kind::Float64Array:
+      if (a.f64_arr.size() != b.f64_arr.size()) return false;
+      for (size_t i = 0; i < a.f64_arr.size(); ++i) {
+        if (!bits_equal_f64(a.f64_arr[i], b.f64_arr[i])) return false;
+      }
+      return true;
+    case GgufKvEntry::Kind::StringArray: return a.str_arr == b.str_arr;
+  }
+  return false;
+}
+
+bool kv_map_equals(const std::unordered_map<std::string, GgufKvEntry>& a,
+                   const std::unordered_map<std::string, GgufKvEntry>& b) {
+  if (a.size() != b.size()) return false;
+  for (const auto& [k, v] : a) {
+    auto it = b.find(k);
+    if (it == b.end() || !kv_entry_equals(v, it->second)) return false;
+  }
+  return true;
+}
+
+bool config_equals(const DeepSeekV41Config& a, const DeepSeekV41Config& b) {
+  return a.architecture == b.architecture && a.schema_kind == b.schema_kind &&
+         a.variant == b.variant && a.abliterated == b.abliterated &&
+         a.vocab_size == b.vocab_size && a.hidden_size == b.hidden_size &&
+         a.moe_intermediate_size == b.moe_intermediate_size &&
+         a.num_hidden_layers == b.num_hidden_layers &&
+         a.num_attention_heads == b.num_attention_heads &&
+         a.num_key_value_heads == b.num_key_value_heads && a.head_dim == b.head_dim &&
+         a.qk_rope_head_dim == b.qk_rope_head_dim && a.q_lora_rank == b.q_lora_rank &&
+         a.o_lora_rank == b.o_lora_rank && a.o_groups == b.o_groups &&
+         bits_equal_f32(a.swiglu_limit, b.swiglu_limit) &&
+         bits_equal_f64(a.rms_norm_eps, b.rms_norm_eps) &&
+         a.max_position_embeddings == b.max_position_embeddings &&
+         a.bos_token_id == b.bos_token_id && a.eos_token_id == b.eos_token_id &&
+         a.pad_token_id == b.pad_token_id && a.image_token_id == b.image_token_id &&
+         a.n_routed_experts == b.n_routed_experts &&
+         a.n_shared_experts == b.n_shared_experts &&
+         a.num_experts_per_tok == b.num_experts_per_tok &&
+         a.scoring_func == b.scoring_func &&
+         a.expert_gating_func == b.expert_gating_func &&
+         a.norm_topk_prob == b.norm_topk_prob &&
+         bits_equal_f32(a.routed_scaling_factor, b.routed_scaling_factor) &&
+         a.sliding_window == b.sliding_window &&
+         bits_equal_f32(a.compress_rope_theta, b.compress_rope_theta) &&
+         a.yarn.type == b.yarn.type && bits_equal_f32(a.yarn.theta, b.yarn.theta) &&
+         bits_equal_f32(a.yarn.factor, b.yarn.factor) &&
+         bits_equal_f32(a.yarn.beta_fast, b.yarn.beta_fast) &&
+         bits_equal_f32(a.yarn.beta_slow, b.yarn.beta_slow) &&
+         a.yarn.original_max_position_embeddings == b.yarn.original_max_position_embeddings &&
+         a.compress_ratios == b.compress_ratios &&
+         a.kv_source_layer_ids == b.kv_source_layer_ids &&
+         a.index_source_layer_ids == b.index_source_layer_ids &&
+         a.index_n_heads == b.index_n_heads && a.index_head_dim == b.index_head_dim &&
+         a.index_topk == b.index_topk &&
+         a.candidate_source_layer_id == b.candidate_source_layer_id &&
+         a.candidate_topk_blocks == b.candidate_topk_blocks &&
+         a.candidate_block_size == b.candidate_block_size && a.hc_mult == b.hc_mult &&
+         a.hc_sinkhorn_iters == b.hc_sinkhorn_iters && bits_equal_f32(a.hc_eps, b.hc_eps) &&
+         a.engram_layer_ids == b.engram_layer_ids &&
+         a.engram_num_embeddings == b.engram_num_embeddings &&
+         a.engram_max_ngram_size == b.engram_max_ngram_size &&
+         a.engram_vocab_size == b.engram_vocab_size &&
+         a.engram_n_heads == b.engram_n_heads && a.engram_head_dim == b.engram_head_dim &&
+         a.engram_pad_token_id == b.engram_pad_token_id &&
+         a.engram_compressed_vocab_size == b.engram_compressed_vocab_size &&
+         a.num_nextn_predict_layers == b.num_nextn_predict_layers &&
+         a.dspark_block_size == b.dspark_block_size &&
+         a.dspark_noise_token_id == b.dspark_noise_token_id &&
+         a.dspark_target_layer_ids == b.dspark_target_layer_ids &&
+         a.dspark_markov_rank == b.dspark_markov_rank &&
+         a.dspark_n_routed_experts == b.dspark_n_routed_experts &&
+         a.dspark_num_experts_per_tok == b.dspark_num_experts_per_tok &&
+         a.gguf_engram_multipliers == b.gguf_engram_multipliers &&
+         a.gguf_engram_primes == b.gguf_engram_primes &&
+         a.gguf_engram_offsets == b.gguf_engram_offsets &&
+         a.gguf_engram_token_map == b.gguf_engram_token_map;
+}
+
+bool pack_metadata_equals(const GgufPack& a, const GgufPack& b) {
+  if (a.shards.size() != b.shards.size() || a.tensors.size() != b.tensors.size()) return false;
+  for (size_t i = 0; i < a.shards.size(); ++i) {
+    const auto& sa = a.shards[i];
+    const auto& sb = b.shards[i];
+    if (sa.path != sb.path || sa.version != sb.version || sa.tensor_count != sb.tensor_count ||
+        sa.kv_count != sb.kv_count || sa.alignment != sb.alignment ||
+        sa.data_offset != sb.data_offset || sa.file_bytes != sb.file_bytes ||
+        sa.split_no != sb.split_no || sa.split_count != sb.split_count ||
+        sa.split_tensors_count != sb.split_tensors_count) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < a.tensors.size(); ++i) {
+    const auto& ta = a.tensors[i];
+    const auto& tb = b.tensors[i];
+    if (ta.name != tb.name || ta.dims != tb.dims || ta.type != tb.type ||
+        ta.shard_index != tb.shard_index || ta.relative_offset != tb.relative_offset ||
+        ta.file_data_offset != tb.file_data_offset || ta.byte_size != tb.byte_size) {
+      return false;
+    }
+  }
+  if (a.tensor_index != b.tensor_index) return false;
+  if (a.chat_template != b.chat_template) return false;
+  if (!kv_map_equals(a.kv, b.kv)) return false;
+  return config_equals(a.config, b.config);
 }
 
 std::string compute_weight_manifest_sha256(const GgufPack& pack) {
@@ -578,10 +890,7 @@ std::string compute_weight_manifest_sha256(const GgufPack& pack) {
   });
 
   Sha256Ctx ctx;
-  ctx.update(reinterpret_cast<const uint8_t*>(pack.config.architecture.data()),
-             pack.config.architecture.size());
-  const uint8_t nul = 0;
-  ctx.update(&nul, 1);
+  sha_mix_str(&ctx, pack.config.architecture);
   const uint32_t sk = static_cast<uint32_t>(pack.config.schema_kind);
   const uint32_t vr = static_cast<uint32_t>(pack.config.variant);
   const uint64_t sc = static_cast<uint64_t>(pack.shards.size());
@@ -589,10 +898,20 @@ std::string compute_weight_manifest_sha256(const GgufPack& pack) {
   sha_mix_pod(&ctx, sk);
   sha_mix_pod(&ctx, vr);
   sha_mix_pod(&ctx, sc);
+  for (const auto& s : pack.shards) {
+    sha_mix_pod(&ctx, s.version);
+    sha_mix_pod(&ctx, s.tensor_count);
+    sha_mix_pod(&ctx, s.kv_count);
+    sha_mix_pod(&ctx, s.alignment);
+    sha_mix_pod(&ctx, s.data_offset);
+    sha_mix_pod(&ctx, s.file_bytes);
+    sha_mix_pod(&ctx, s.split_no);
+    sha_mix_pod(&ctx, s.split_count);
+    sha_mix_pod(&ctx, s.split_tensors_count);
+  }
   sha_mix_pod(&ctx, tc);
   for (const GgufTensorInfo* t : sorted) {
-    ctx.update(reinterpret_cast<const uint8_t*>(t->name.data()), t->name.size());
-    ctx.update(&nul, 1);
+    sha_mix_str(&ctx, t->name);
     const uint32_t nd = static_cast<uint32_t>(t->dims.size());
     sha_mix_pod(&ctx, nd);
     for (uint64_t d : t->dims) sha_mix_pod(&ctx, d);
@@ -601,8 +920,406 @@ std::string compute_weight_manifest_sha256(const GgufPack& pack) {
     sha_mix_pod(&ctx, t->byte_size);
     sha_mix_pod(&ctx, t->shard_index);
     sha_mix_pod(&ctx, t->relative_offset);
+    sha_mix_pod(&ctx, t->file_data_offset);
   }
   return ctx.finish();
+}
+
+struct NormExpectedShard {
+  uint64_t bytes = 0;
+  std::string sha256;
+};
+
+bool validate_expected_pack_pin(const ExpectedGgufPackPin& pin,
+                                std::unordered_map<std::string, NormExpectedShard>* out_map,
+                                std::string* err) {
+  if (pin.expected_variant != DeepSeekVariant::BaseV41Flash &&
+      pin.expected_variant != DeepSeekVariant::DSparkMtp) {
+    return fail(err, "Expected pin requires explicit BaseV41Flash or DSparkMtp variant");
+  }
+  if (pin.expected_tensor_count == 0) {
+    return fail(err, "Expected pin requires positive expected_tensor_count");
+  }
+  if (pin.expected_variant == DeepSeekVariant::BaseV41Flash) {
+    if (pin.expected_schema != GgufSchemaKind::SchemaA_Engram &&
+        pin.expected_schema != GgufSchemaKind::SchemaB_Ple) {
+      return fail(err, "BaseV41Flash expected pin requires explicit SchemaA_Engram or SchemaB_Ple");
+    }
+  } else {
+    if (pin.expected_schema != GgufSchemaKind::Unknown) {
+      return fail(err, "DSparkMtp expected pin must not specify base Engram/PLE schema");
+    }
+  }
+  if (pin.shards.empty()) {
+    return fail(err, "Expected pin shard list must not be empty");
+  }
+
+  std::unordered_map<std::string, NormExpectedShard> local_map;
+  local_map.reserve(pin.shards.size());
+  for (const auto& es : pin.shards) {
+    if (!is_plain_filename(es.filename)) {
+      return fail(err, "Expected pin shard filename must be a plain filename: " + es.filename);
+    }
+    if (es.bytes == 0) {
+      return fail(err, "Expected pin shard requires positive byte count: " + es.filename);
+    }
+    std::string norm_sha;
+    if (!normalize_sha256_hex(es.sha256, &norm_sha)) {
+      return fail(err, "Expected pin shard has invalid or zero SHA-256: " + es.filename);
+    }
+    if (!local_map.emplace(es.filename, NormExpectedShard{es.bytes, std::move(norm_sha)}).second) {
+      return fail(err, "Expected pin contains duplicate shard filename: " + es.filename);
+    }
+  }
+  if (out_map) *out_map = std::move(local_map);
+  return true;
+}
+
+bool parse_gguf_shard_fd(const std::string& path,
+                         uint32_t shard_index,
+                         bool compute_sha,
+                         uint64_t expected_bytes_opt,
+                         GgufShardInfo* out_shard,
+                         std::unordered_map<std::string, GgufKvEntry>* out_kv,
+                         std::vector<GgufTensorInfo>* out_tensors,
+                         std::string* err) {
+  if (!out_shard) return fail(err, "parse_gguf_shard_fd: null out_shard");
+
+  FdStream stream;
+  if (!stream.open(path, compute_sha, err)) return false;
+  const uint64_t fsize = stream.fstat_size();
+  if (expected_bytes_opt > 0 && fsize != expected_bytes_opt) {
+    return fail(err, "Byte size mismatch for " + fs::path(path).filename().string() +
+                         " (got " + std::to_string(fsize) + ", expected " +
+                         std::to_string(expected_bytes_opt) + ")");
+  }
+
+  uint32_t magic = 0;
+  uint32_t version = 0;
+  uint64_t n_tensors = 0;
+  uint64_t n_kv = 0;
+  if (!read_pod(stream, &magic) || magic != kGgufMagic) {
+    return fail(err, "Invalid GGUF magic in " + path);
+  }
+  if (!read_pod(stream, &version) || version < 2 || version > 3) {
+    return fail(err, "Unsupported GGUF version in " + path);
+  }
+  if (!read_pod(stream, &n_tensors) || !read_pod(stream, &n_kv)) {
+    return fail(err, "Truncated GGUF header in " + path);
+  }
+  if (n_tensors > 1000000ULL || n_kv > 1000000ULL) {
+    return fail(err, "Unreasonable GGUF counts in " + path);
+  }
+
+  GgufShardInfo shard;
+  shard.path = path;
+  shard.version = version;
+  shard.tensor_count = n_tensors;
+  shard.kv_count = n_kv;
+  shard.file_bytes = fsize;
+
+  std::unordered_map<std::string, GgufKvEntry> local_kv;
+  local_kv.reserve(static_cast<size_t>(std::min<uint64_t>(n_kv, 4096ULL)));
+  for (uint64_t i = 0; i < n_kv; ++i) {
+    std::string k;
+    uint32_t vtype = 0;
+    if (!read_gguf_str(stream, &k) || !read_pod(stream, &vtype)) {
+      return fail(err, "Truncated GGUF KV key in " + path);
+    }
+    GgufKvEntry val;
+    if (!read_kv_value(stream, vtype, &val)) {
+      return fail(err, "Invalid GGUF KV value for '" + k + "' in " + path);
+    }
+    if (!local_kv.emplace(std::move(k), std::move(val)).second) {
+      return fail(err, "Duplicate GGUF KV key in " + path);
+    }
+  }
+
+  int64_t align_i64 = 32;
+  if (get_i64(local_kv, "general.alignment", &align_i64)) {
+    if (align_i64 <= 0 || align_i64 > static_cast<int64_t>(1ULL << 20) ||
+        (align_i64 & (align_i64 - 1)) != 0) {
+      return fail(err, "Invalid general.alignment in " + path);
+    }
+    shard.alignment = static_cast<uint32_t>(align_i64);
+  }
+  get_i64(local_kv, "split.no", &shard.split_no);
+  get_i64(local_kv, "split.count", &shard.split_count);
+  get_i64(local_kv, "split.tensors.count", &shard.split_tensors_count);
+
+  std::vector<GgufTensorInfo> local_tensors;
+  local_tensors.reserve(static_cast<size_t>(std::min<uint64_t>(n_tensors, 4096ULL)));
+  for (uint64_t i = 0; i < n_tensors; ++i) {
+    GgufTensorInfo ti;
+    uint32_t n_dims = 0;
+    uint32_t raw_type = 0;
+    if (!read_gguf_str(stream, &ti.name) || !read_pod(stream, &n_dims) || n_dims == 0 ||
+        n_dims > 8) {
+      return fail(err, "Invalid tensor descriptor in " + path);
+    }
+    ti.dims.resize(n_dims);
+    for (uint32_t d = 0; d < n_dims; ++d) {
+      if (!read_pod(stream, &ti.dims[d])) return fail(err, "Truncated tensor dims in " + path);
+    }
+    if (!read_pod(stream, &raw_type) || !read_pod(stream, &ti.relative_offset)) {
+      return fail(err, "Truncated tensor type/offset in " + path);
+    }
+    ti.type = static_cast<GgmlType>(raw_type);
+    ti.shard_index = shard_index;
+    bool ok_bytes = false;
+    ti.byte_size = compute_tensor_bytes(ti.type, ti.dims, &ok_bytes);
+    if (!ok_bytes) {
+      return fail(err, "Unsupported or invalid GGML type/dims for tensor " + ti.name);
+    }
+    local_tensors.push_back(std::move(ti));
+  }
+
+  const uint64_t cur = stream.pos();
+  const uint64_t align_mask = static_cast<uint64_t>(shard.alignment) - 1ULL;
+  if (cur > fsize || cur > std::numeric_limits<uint64_t>::max() - align_mask) {
+    return fail(err, "Header offset overflow in " + path);
+  }
+  shard.data_offset = (cur + align_mask) & ~align_mask;
+  if (shard.data_offset > fsize) {
+    return fail(err, "GGUF data_offset extends past EOF in " + path);
+  }
+
+  for (auto& ti : local_tensors) {
+    if (ti.relative_offset > fsize - shard.data_offset ||
+        ti.byte_size > fsize - (shard.data_offset + ti.relative_offset)) {
+      return fail(err, "Tensor extends past EOF: " + ti.name + " in " + path);
+    }
+    ti.file_data_offset = shard.data_offset + ti.relative_offset;
+  }
+
+  if (compute_sha) {
+    uint64_t hashed_bytes = 0;
+    if (!stream.finish_full_hash(&shard.verified_sha256, &hashed_bytes, err)) {
+      return false;
+    }
+    if (hashed_bytes != shard.file_bytes) {
+      return fail(err, "Hashed byte count mismatch in " + path);
+    }
+  }
+
+  *out_shard = std::move(shard);
+  if (out_kv) {
+    for (auto& [k, v] : local_kv) out_kv->emplace(k, std::move(v));
+  }
+  if (out_tensors) {
+    for (auto& t : local_tensors) out_tensors->push_back(std::move(t));
+  }
+  return true;
+}
+
+bool build_gguf_pack_from_paths(const std::vector<std::string>& paths,
+                                const ExpectedGgufPackPin* pin_opt,
+                                GgufPack* out_pack,
+                                std::string* err) {
+  if (paths.empty()) return fail(err, "build_gguf_pack_from_paths: empty paths");
+
+  std::unordered_map<std::string, NormExpectedShard> expected_by_name;
+  std::vector<NormExpectedShard> expected_ordered;
+  if (pin_opt) {
+    if (!validate_expected_pack_pin(*pin_opt, &expected_by_name, err)) return false;
+    if (paths.size() != pin_opt->shards.size()) {
+      return fail(err, "verify: shard count mismatch (" + std::to_string(paths.size()) +
+                           " vs expected " + std::to_string(pin_opt->shards.size()) + ")");
+    }
+    expected_ordered.reserve(paths.size());
+    std::unordered_set<std::string> seen;
+    seen.reserve(paths.size());
+    for (const auto& p : paths) {
+      const std::string fname = fs::path(p).filename().string();
+      auto it = expected_by_name.find(fname);
+      if (it == expected_by_name.end()) {
+        return fail(err, "verify: unexpected shard filename " + fname);
+      }
+      if (!seen.insert(fname).second) {
+        return fail(err, "verify: duplicate shard filename " + fname);
+      }
+      expected_ordered.push_back(it->second);
+    }
+  }
+
+  GgufPack pack;
+  pack.shards.reserve(paths.size());
+  int64_t expected_split_count = -1;
+  int64_t expected_total_tensors = -1;
+  const bool multi_shard = paths.size() > 1;
+
+  for (size_t i = 0; i < paths.size(); ++i) {
+    GgufShardInfo shard;
+    const uint64_t expected_bytes = pin_opt ? expected_ordered[i].bytes : 0ULL;
+    if (!parse_gguf_shard_fd(paths[i], static_cast<uint32_t>(i), /*compute_sha=*/pin_opt != nullptr,
+                             expected_bytes, &shard, i == 0 ? &pack.kv : nullptr,
+                             &pack.tensors, err)) {
+      return false;
+    }
+    if (pin_opt && shard.verified_sha256 != expected_ordered[i].sha256) {
+      const std::string fname = fs::path(paths[i]).filename().string();
+      return fail(err, "verify: SHA-256 mismatch for " + fname + " (got " +
+                           shard.verified_sha256 + ", expected " + expected_ordered[i].sha256 + ")");
+    }
+
+    if (multi_shard) {
+      if (shard.split_count != static_cast<int64_t>(paths.size()) ||
+          shard.split_no != static_cast<int64_t>(i)) {
+        return fail(err, "Multi-shard split metadata mismatch for " + paths[i]);
+      }
+    } else if (shard.split_count > 0) {
+      if (shard.split_count != 1 || shard.split_no != 0) {
+        return fail(err, "Single-shard split metadata mismatch for " + paths[i]);
+      }
+    }
+
+    if (shard.split_count > 0) {
+      if (expected_split_count < 0) expected_split_count = shard.split_count;
+      if (shard.split_count != expected_split_count) {
+        return fail(err, "Inconsistent split.count across GGUF shards");
+      }
+      if (shard.split_no != static_cast<int64_t>(i)) {
+        return fail(err, "Shard split.no mismatch for " + paths[i]);
+      }
+    }
+    if (shard.split_tensors_count > 0) {
+      if (expected_total_tensors < 0) expected_total_tensors = shard.split_tensors_count;
+      if (shard.split_tensors_count != expected_total_tensors) {
+        return fail(err, "Inconsistent split.tensors.count across GGUF shards");
+      }
+    } else if (expected_total_tensors > 0) {
+      return fail(err, "Missing split.tensors.count on shard " + paths[i]);
+    }
+    pack.shards.push_back(std::move(shard));
+  }
+
+  if (expected_split_count > 0 &&
+      static_cast<int64_t>(pack.shards.size()) != expected_split_count) {
+    return fail(err, "Incomplete GGUF shard pack: missing shards");
+  }
+  if (expected_total_tensors > 0 &&
+      static_cast<int64_t>(pack.tensors.size()) != expected_total_tensors) {
+    return fail(err, "GGUF shard tensor count mismatch vs split.tensors.count");
+  }
+
+  pack.tensor_index.reserve(pack.tensors.size());
+  for (size_t i = 0; i < pack.tensors.size(); ++i) {
+    if (!pack.tensor_index.emplace(pack.tensors[i].name, i).second) {
+      return fail(err, "Duplicate tensor name across GGUF pack: " + pack.tensors[i].name);
+    }
+  }
+
+  get_str(pack.kv, "tokenizer.chat_template", &pack.chat_template);
+  if (!apply_gguf_kv(pack, &pack.config, err)) return false;
+
+  if (pin_opt) {
+    if (pack.config.variant != pin_opt->expected_variant) {
+      return fail(err, "verify: model variant mismatch against expected pin");
+    }
+    if (pack.config.schema_kind != pin_opt->expected_schema) {
+      return fail(err, "verify: GGUF schema mismatch against expected pin");
+    }
+    if (pin_opt->expected_variant == DeepSeekVariant::BaseV41Flash &&
+        pack.config.schema_kind == GgufSchemaKind::Unknown) {
+      return fail(err, "verify: BaseV41Flash pack schema must not be Unknown");
+    }
+    if (pack.tensors.size() != pin_opt->expected_tensor_count) {
+      return fail(err, "verify: tensor count mismatch against expected pin");
+    }
+  }
+
+  pack.weight_manifest_sha256 = compute_weight_manifest_sha256(pack);
+
+  if (pin_opt) {
+    struct CanonicalRow {
+      std::string name;
+      uint64_t bytes = 0;
+      std::string sha256;
+    };
+    std::vector<CanonicalRow> rows;
+    rows.reserve(pack.shards.size());
+    for (const auto& s : pack.shards) {
+      rows.push_back({fs::path(s.path).filename().string(), s.file_bytes, s.verified_sha256});
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const CanonicalRow& a, const CanonicalRow& b) { return a.name < b.name; });
+    Sha256Ctx set_ctx;
+    for (const auto& r : rows) {
+      const std::string line = r.name + '\0' + std::to_string(r.bytes) + '\0' + r.sha256 + '\n';
+      set_ctx.update(reinterpret_cast<const uint8_t*>(line.data()), line.size());
+    }
+    pack.shard_set_sha256 = set_ctx.finish();
+    pack.shard_digests_verified = true;
+    pack.verified_pack = true;
+  } else {
+    pack.shard_set_sha256.clear();
+    pack.shard_digests_verified = false;
+    pack.verified_pack = false;
+  }
+
+  *out_pack = std::move(pack);
+  return true;
+}
+
+bool json_get_nonempty_string(const nlohmann::json& obj,
+                              const char* key,
+                              std::string* out,
+                              std::string* err) {
+  if (!obj.contains(key)) {
+    return fail(err, std::string("Checkpoint pin missing required string field '") + key + "'");
+  }
+  const auto& v = obj.at(key);
+  if (!v.is_string()) {
+    return fail(err, std::string("Checkpoint pin field '") + key + "' must be a string");
+  }
+  const std::string s = v.get<std::string>();
+  if (s.empty()) {
+    return fail(err, std::string("Checkpoint pin field '") + key + "' must not be empty");
+  }
+  *out = s;
+  return true;
+}
+
+bool json_get_positive_u64(const nlohmann::json& obj,
+                           const char* key,
+                           uint64_t* out,
+                           std::string* err) {
+  if (!obj.contains(key)) {
+    return fail(err, std::string("Checkpoint pin missing required integer field '") + key + "'");
+  }
+  const auto& v = obj.at(key);
+  if (v.is_boolean() || v.is_number_float() ||
+      (!v.is_number_unsigned() && !v.is_number_integer())) {
+    return fail(err, std::string("Checkpoint pin field '") + key + "' must be a positive integer");
+  }
+  if (v.is_number_unsigned()) {
+    const uint64_t u = v.get<uint64_t>();
+    if (u == 0) {
+      return fail(err, std::string("Checkpoint pin field '") + key + "' must be > 0");
+    }
+    *out = u;
+    return true;
+  }
+  const int64_t s = v.get<int64_t>();
+  if (s <= 0) {
+    return fail(err, std::string("Checkpoint pin field '") + key + "' must be > 0");
+  }
+  *out = static_cast<uint64_t>(s);
+  return true;
+}
+
+bool parse_schema_string(const std::string& s, GgufSchemaKind* out) {
+  if (s == "A" || s.rfind("A ", 0) == 0 || s.rfind("A(", 0) == 0 ||
+      s == "SchemaA_Engram" || s == "schema_a") {
+    *out = GgufSchemaKind::SchemaA_Engram;
+    return true;
+  }
+  if (s == "B" || s.rfind("B ", 0) == 0 || s.rfind("B(", 0) == 0 ||
+      s == "SchemaB_Ple" || s == "schema_b") {
+    *out = GgufSchemaKind::SchemaB_Ple;
+    return true;
+  }
+  return false;
 }
 
 }  // namespace
@@ -706,109 +1423,8 @@ bool parse_gguf_header(const std::string& path,
                        std::unordered_map<std::string, GgufKvEntry>* out_kv,
                        std::vector<GgufTensorInfo>* out_tensors,
                        std::string* err) {
-  std::error_code ec;
-  uint64_t fsize = fs::file_size(path, ec);
-  if (ec) return fail(err, "Cannot stat GGUF file: " + path);
-
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return fail(err, "Cannot open GGUF file: " + path);
-
-  uint32_t magic = 0;
-  uint32_t version = 0;
-  uint64_t n_tensors = 0;
-  uint64_t n_kv = 0;
-  if (!read_pod(f, fsize, &magic) || magic != kGgufMagic) {
-    return fail(err, "Invalid GGUF magic in " + path);
-  }
-  if (!read_pod(f, fsize, &version) || version < 2 || version > 3) {
-    return fail(err, "Unsupported GGUF version in " + path);
-  }
-  if (!read_pod(f, fsize, &n_tensors) || !read_pod(f, fsize, &n_kv)) {
-    return fail(err, "Truncated GGUF header in " + path);
-  }
-  if (n_tensors > 1000000ULL || n_kv > 1000000ULL) {
-    return fail(err, "Unreasonable GGUF counts in " + path);
-  }
-
-  GgufShardInfo shard;
-  shard.path = path;
-  shard.version = version;
-  shard.tensor_count = n_tensors;
-  shard.kv_count = n_kv;
-  shard.file_bytes = fsize;
-
-  std::unordered_map<std::string, GgufKvEntry> local_kv;
-  local_kv.reserve(static_cast<size_t>(n_kv));
-  for (uint64_t i = 0; i < n_kv; ++i) {
-    std::string k;
-    uint32_t vtype = 0;
-    if (!read_gguf_str(f, fsize, &k) || !read_pod(f, fsize, &vtype)) {
-      return fail(err, "Truncated GGUF KV key in " + path);
-    }
-    GgufKvEntry val;
-    if (!read_kv_value(f, fsize, vtype, &val)) {
-      return fail(err, "Invalid GGUF KV value for '" + k + "' in " + path);
-    }
-    local_kv.emplace(std::move(k), std::move(val));
-  }
-
-  int64_t align_i64 = 32;
-  if (get_i64(local_kv, "general.alignment", &align_i64) && align_i64 > 0 &&
-      (align_i64 & (align_i64 - 1)) == 0) {
-    shard.alignment = static_cast<uint32_t>(align_i64);
-  }
-  get_i64(local_kv, "split.no", &shard.split_no);
-  get_i64(local_kv, "split.count", &shard.split_count);
-  get_i64(local_kv, "split.tensors.count", &shard.split_tensors_count);
-
-  std::vector<GgufTensorInfo> local_tensors;
-  local_tensors.reserve(static_cast<size_t>(n_tensors));
-  for (uint64_t i = 0; i < n_tensors; ++i) {
-    GgufTensorInfo ti;
-    uint32_t n_dims = 0;
-    uint32_t raw_type = 0;
-    if (!read_gguf_str(f, fsize, &ti.name) || !read_pod(f, fsize, &n_dims) || n_dims == 0 ||
-        n_dims > 8) {
-      return fail(err, "Invalid tensor descriptor in " + path);
-    }
-    ti.dims.resize(n_dims);
-    for (uint32_t d = 0; d < n_dims; ++d) {
-      if (!read_pod(f, fsize, &ti.dims[d])) return fail(err, "Truncated tensor dims in " + path);
-    }
-    if (!read_pod(f, fsize, &raw_type) || !read_pod(f, fsize, &ti.relative_offset)) {
-      return fail(err, "Truncated tensor type/offset in " + path);
-    }
-    ti.type = static_cast<GgmlType>(raw_type);
-    ti.shard_index = shard_index;
-    bool ok_bytes = false;
-    ti.byte_size = compute_tensor_bytes(ti.type, ti.dims, &ok_bytes);
-    if (!ok_bytes) {
-      return fail(err, "Unsupported or invalid GGML type/dims for tensor " + ti.name);
-    }
-    local_tensors.push_back(std::move(ti));
-  }
-
-  auto pos = f.tellg();
-  if (pos < 0) return fail(err, "Failed tellg in " + path);
-  uint64_t cur = static_cast<uint64_t>(pos);
-  uint64_t align_mask = shard.alignment - 1ULL;
-  shard.data_offset = (cur + align_mask) & ~align_mask;
-
-  for (auto& ti : local_tensors) {
-    ti.file_data_offset = shard.data_offset + ti.relative_offset;
-    if (ti.file_data_offset + ti.byte_size > fsize) {
-      return fail(err, "Tensor extends past EOF: " + ti.name + " in " + path);
-    }
-  }
-
-  *out_shard = std::move(shard);
-  if (out_kv) {
-    for (auto& [k, v] : local_kv) out_kv->emplace(k, std::move(v));
-  }
-  if (out_tensors) {
-    for (auto& t : local_tensors) out_tensors->push_back(std::move(t));
-  }
-  return true;
+  return parse_gguf_shard_fd(path, shard_index, /*compute_sha=*/false,
+                             /*expected_bytes_opt=*/0ULL, out_shard, out_kv, out_tensors, err);
 }
 
 bool load_gguf_pack(const std::string& path_or_dir, GgufPack* out_pack, std::string* err) {
@@ -816,59 +1432,9 @@ bool load_gguf_pack(const std::string& path_or_dir, GgufPack* out_pack, std::str
   std::vector<std::string> paths;
   if (!discover_gguf_shards(path_or_dir, &paths, err)) return false;
 
-  GgufPack pack;
-  pack.shards.reserve(paths.size());
-  int64_t expected_split_count = -1;
-  int64_t expected_total_tensors = -1;
-
-  for (size_t i = 0; i < paths.size(); ++i) {
-    GgufShardInfo shard;
-    if (!parse_gguf_header(paths[i], static_cast<uint32_t>(i), &shard,
-                           i == 0 ? &pack.kv : nullptr, &pack.tensors, err)) {
-      return false;
-    }
-    if (shard.split_count > 0) {
-      if (expected_split_count < 0) expected_split_count = shard.split_count;
-      if (shard.split_count != expected_split_count) {
-        return fail(err, "Inconsistent split.count across GGUF shards");
-      }
-      if (shard.split_no != static_cast<int64_t>(i)) {
-        return fail(err, "Shard split.no mismatch for " + paths[i]);
-      }
-    }
-    if (shard.split_tensors_count > 0) {
-      if (expected_total_tensors < 0) expected_total_tensors = shard.split_tensors_count;
-      if (shard.split_tensors_count != expected_total_tensors) {
-        return fail(err, "Inconsistent split.tensors.count across GGUF shards");
-      }
-    }
-    pack.shards.push_back(std::move(shard));
-  }
-
-  if (expected_split_count > 0 &&
-      static_cast<int64_t>(pack.shards.size()) != expected_split_count) {
-    return fail(err, "Incomplete GGUF shard pack: missing shards");
-  }
-  if (expected_total_tensors > 0 &&
-      static_cast<int64_t>(pack.tensors.size()) != expected_total_tensors) {
-    return fail(err, "GGUF shard tensor count mismatch vs split.tensors.count");
-  }
-
-  pack.tensor_index.reserve(pack.tensors.size());
-  for (size_t i = 0; i < pack.tensors.size(); ++i) {
-    if (!pack.tensor_index.emplace(pack.tensors[i].name, i).second) {
-      return fail(err, "Duplicate tensor name across GGUF pack: " + pack.tensors[i].name);
-    }
-  }
-
-  get_str(pack.kv, "tokenizer.chat_template", &pack.chat_template);
-  if (!apply_gguf_kv(pack, &pack.config, err)) return false;
-  pack.weight_manifest_sha256 = compute_weight_manifest_sha256(pack);
-  pack.shard_set_sha256.clear();
-  pack.verified_pack = false;
-  pack.shard_digests_verified = false;
-
-  *out_pack = std::move(pack);
+  GgufPack candidate;
+  if (!build_gguf_pack_from_paths(paths, /*pin_opt=*/nullptr, &candidate, err)) return false;
+  *out_pack = std::move(candidate);
   return true;
 }
 
@@ -879,97 +1445,30 @@ bool verify_gguf_pack(GgufPack* pack, const ExpectedGgufPackPin& pin, std::strin
   pack->shard_set_sha256.clear();
   for (auto& s : pack->shards) s.verified_sha256.clear();
 
-  if (pin.shards.empty()) return fail(err, "verify_gguf_pack: empty expected shard pin list");
   if (pack->shards.empty()) return fail(err, "verify_gguf_pack: pack has zero shards");
-  if (pack->weight_manifest_sha256.size() != 64) {
-    pack->weight_manifest_sha256 = compute_weight_manifest_sha256(*pack);
+
+  std::vector<std::string> paths;
+  paths.reserve(pack->shards.size());
+  for (const auto& s : pack->shards) {
+    if (s.path.empty()) return fail(err, "verify_gguf_pack: shard missing path");
+    paths.push_back(s.path);
   }
 
-  if (pin.expected_variant != DeepSeekVariant::Unknown &&
-      pack->config.variant != pin.expected_variant) {
-    return fail(err, "verify_gguf_pack: model variant mismatch against expected pin");
-  }
-  if (pin.expected_schema != GgufSchemaKind::Unknown &&
-      pack->config.schema_kind != pin.expected_schema) {
-    return fail(err, "verify_gguf_pack: GGUF schema mismatch against expected pin");
-  }
-  if (pin.expected_tensor_count != 0 && pack->tensors.size() != pin.expected_tensor_count) {
-    return fail(err, "verify_gguf_pack: tensor count mismatch against expected pin");
-  }
-  if (pack->shards.size() != pin.shards.size()) {
-    return fail(err, "verify_gguf_pack: shard count mismatch (" +
-                         std::to_string(pack->shards.size()) + " vs expected " +
-                         std::to_string(pin.shards.size()) + ")");
+  GgufPack rebuilt;
+  if (!build_gguf_pack_from_paths(paths, &pin, &rebuilt, err)) return false;
+
+  // Bind parsed/execution metadata to the exact verified file contents: reject stale or
+  // mutated in-memory inspection metadata instead of promoting it across checkpoint updates.
+  const std::string current_manifest = compute_weight_manifest_sha256(*pack);
+  if (pack->weight_manifest_sha256 != rebuilt.weight_manifest_sha256 ||
+      current_manifest != rebuilt.weight_manifest_sha256 ||
+      !pack_metadata_equals(*pack, rebuilt)) {
+    return fail(err,
+                "verify_gguf_pack: stale or altered metadata does not match verified on-disk GGUF "
+                "contents; reload with load_verified_gguf_pack");
   }
 
-  struct NormExpected {
-    uint64_t bytes = 0;
-    std::string sha256;
-  };
-  std::unordered_map<std::string, NormExpected> expected_by_name;
-  expected_by_name.reserve(pin.shards.size());
-  for (const auto& es : pin.shards) {
-    if (es.filename.empty() || es.bytes == 0) {
-      return fail(err, "verify_gguf_pack: pin shard missing filename or positive byte count");
-    }
-    std::string norm_sha;
-    if (!normalize_sha256_hex(es.sha256, &norm_sha)) {
-      return fail(err, "verify_gguf_pack: invalid or zero expected SHA-256 for shard " + es.filename);
-    }
-    if (!expected_by_name.emplace(es.filename, NormExpected{es.bytes, std::move(norm_sha)}).second) {
-      return fail(err, "verify_gguf_pack: duplicate expected shard filename " + es.filename);
-    }
-  }
-
-  std::unordered_set<std::string> seen;
-  struct CanonicalRow {
-    std::string name;
-    uint64_t bytes = 0;
-    std::string sha256;
-  };
-  std::vector<CanonicalRow> verified_rows;
-  verified_rows.reserve(pack->shards.size());
-  std::vector<std::string> computed_hashes(pack->shards.size());
-
-  for (size_t i = 0; i < pack->shards.size(); ++i) {
-    const auto& shard = pack->shards[i];
-    const std::string fname = fs::path(shard.path).filename().string();
-    auto it = expected_by_name.find(fname);
-    if (it == expected_by_name.end()) {
-      return fail(err, "verify_gguf_pack: unexpected shard filename " + fname);
-    }
-    if (!seen.insert(fname).second) {
-      return fail(err, "verify_gguf_pack: duplicate loaded shard filename " + fname);
-    }
-    if (shard.file_bytes != it->second.bytes) {
-      return fail(err, "verify_gguf_pack: byte size mismatch for " + fname + " (got " +
-                           std::to_string(shard.file_bytes) + ", expected " +
-                           std::to_string(it->second.bytes) + ")");
-    }
-    std::string actual_sha;
-    if (!sha256_file(shard.path, &actual_sha, err)) return false;
-    if (actual_sha != it->second.sha256) {
-      return fail(err, "verify_gguf_pack: SHA-256 mismatch for " + fname + " (got " + actual_sha +
-                           ", expected " + it->second.sha256 + ")");
-    }
-    computed_hashes[i] = actual_sha;
-    verified_rows.push_back({fname, shard.file_bytes, std::move(actual_sha)});
-  }
-
-  std::sort(verified_rows.begin(), verified_rows.end(),
-            [](const CanonicalRow& a, const CanonicalRow& b) { return a.name < b.name; });
-  Sha256Ctx set_ctx;
-  for (const auto& r : verified_rows) {
-    const std::string line = r.name + '\0' + std::to_string(r.bytes) + '\0' + r.sha256 + '\n';
-    set_ctx.update(reinterpret_cast<const uint8_t*>(line.data()), line.size());
-  }
-
-  for (size_t i = 0; i < pack->shards.size(); ++i) {
-    pack->shards[i].verified_sha256 = std::move(computed_hashes[i]);
-  }
-  pack->shard_set_sha256 = set_ctx.finish();
-  pack->shard_digests_verified = true;
-  pack->verified_pack = true;
+  *pack = std::move(rebuilt);
   return true;
 }
 
@@ -978,9 +1477,13 @@ bool load_verified_gguf_pack(const std::string& path_or_dir,
                              GgufPack* out_pack,
                              std::string* err) {
   if (!out_pack) return fail(err, "load_verified_gguf_pack: null output");
+  if (!validate_expected_pack_pin(pin, nullptr, err)) return false;
+
+  std::vector<std::string> paths;
+  if (!discover_gguf_shards(path_or_dir, &paths, err)) return false;
+
   GgufPack candidate;
-  if (!load_gguf_pack(path_or_dir, &candidate, err)) return false;
-  if (!verify_gguf_pack(&candidate, pin, err)) return false;
+  if (!build_gguf_pack_from_paths(paths, &pin, &candidate, err)) return false;
   *out_pack = std::move(candidate);
   return true;
 }
@@ -990,57 +1493,148 @@ bool load_expected_pack_pin_from_json(const std::string& pins_json_path,
                                       ExpectedGgufPackPin* out_pin,
                                       std::string* err) {
   if (!out_pin) return fail(err, "load_expected_pack_pin_from_json: null output");
-  std::ifstream in(pins_json_path, std::ios::binary);
-  if (!in) return fail(err, "Cannot open pins JSON: " + pins_json_path);
-  std::ostringstream ss;
-  ss << in.rdbuf();
-
-  nlohmann::json root;
   try {
-    root = nlohmann::json::parse(ss.str());
-  } catch (const std::exception& e) {
-    return fail(err, std::string("Invalid pins JSON: ") + e.what());
-  }
-  if (!root.contains("checkpoints") || !root["checkpoints"].contains(checkpoint_key)) {
-    return fail(err, "Pins JSON missing checkpoint key: " + checkpoint_key);
-  }
-  const auto& ckpt = root["checkpoints"][checkpoint_key];
+    std::ifstream in(pins_json_path, std::ios::binary);
+    if (!in) return fail(err, "Cannot open pins JSON: " + pins_json_path);
+    std::ostringstream ss;
+    ss << in.rdbuf();
 
-  ExpectedGgufPackPin pin;
-  pin.pack_id = ckpt.value("id", checkpoint_key);
-  pin.expected_tensor_count = ckpt.value("tensor_count", uint64_t{0});
-  const std::string arch = ckpt.value("arch", std::string{"deepseek41"});
-  pin.expected_variant = (arch == "dflash") ? DeepSeekVariant::DSparkMtp : DeepSeekVariant::BaseV41Flash;
-  const std::string schema_s = ckpt.value("schema", std::string{});
-  if (schema_s.rfind("A", 0) == 0) pin.expected_schema = GgufSchemaKind::SchemaA_Engram;
-  else if (schema_s.rfind("B", 0) == 0) pin.expected_schema = GgufSchemaKind::SchemaB_Ple;
-  else pin.expected_schema = GgufSchemaKind::Unknown;
+    nlohmann::json root = nlohmann::json::parse(ss.str());
+    if (!root.is_object() || !root.contains("checkpoints") || !root["checkpoints"].is_object()) {
+      return fail(err, "Pins JSON missing checkpoints object");
+    }
+    const auto& ckpts = root["checkpoints"];
+    if (!ckpts.contains(checkpoint_key) || !ckpts[checkpoint_key].is_object()) {
+      return fail(err, "Pins JSON missing checkpoint object for key: " + checkpoint_key);
+    }
+    const auto& ckpt = ckpts[checkpoint_key];
 
-  if (ckpt.contains("shards") && ckpt["shards"].is_array()) {
-    for (const auto& s : ckpt["shards"]) {
+    ExpectedGgufPackPin pin;
+    if (ckpt.contains("id")) {
+      if (!json_get_nonempty_string(ckpt, "id", &pin.pack_id, err)) return false;
+    } else {
+      pin.pack_id = checkpoint_key;
+    }
+
+    if (!json_get_positive_u64(ckpt, "tensor_count", &pin.expected_tensor_count, err)) {
+      return false;
+    }
+
+    if (ckpt.contains("arch")) {
+      std::string arch;
+      if (!json_get_nonempty_string(ckpt, "arch", &arch, err)) return false;
+      if (arch == "deepseek41") {
+        pin.expected_variant = DeepSeekVariant::BaseV41Flash;
+      } else if (arch == "dflash") {
+        pin.expected_variant = DeepSeekVariant::DSparkMtp;
+      } else {
+        return fail(err, "Unsupported checkpoint pin architecture: " + arch);
+      }
+    } else {
+      pin.expected_variant = DeepSeekVariant::BaseV41Flash;
+    }
+
+    if (pin.expected_variant == DeepSeekVariant::BaseV41Flash) {
+      std::string schema_s;
+      if (!json_get_nonempty_string(ckpt, "schema", &schema_s, err)) return false;
+      if (!parse_schema_string(schema_s, &pin.expected_schema)) {
+        return fail(err, "Unsupported BaseV41Flash checkpoint pin schema: " + schema_s);
+      }
+    } else {
+      if (ckpt.contains("schema")) {
+        return fail(err, "DSparkMtp checkpoint pin must not define 'schema'");
+      }
+      pin.expected_schema = GgufSchemaKind::Unknown;
+    }
+
+    if (ckpt.contains("shards")) {
+      if (!ckpt["shards"].is_array() || ckpt["shards"].empty()) {
+        return fail(err, "Checkpoint pin 'shards' must be a non-empty array");
+      }
+      for (const auto& s : ckpt["shards"]) {
+        if (!s.is_object()) {
+          return fail(err, "Checkpoint pin shard entry must be an object");
+        }
+        ExpectedShardPin sp;
+        if (!json_get_nonempty_string(s, "file", &sp.filename, err)) return false;
+        if (!is_plain_filename(sp.filename)) {
+          return fail(err, "Checkpoint pin shard 'file' must be plain filename: " + sp.filename);
+        }
+        if (s.contains("path")) {
+          std::string spath;
+          if (!json_get_nonempty_string(s, "path", &spath, err)) return false;
+          if (fs::path(spath).filename().string() != sp.filename) {
+            return fail(err, "Checkpoint pin shard 'path' basename mismatch: " + sp.filename);
+          }
+        }
+        if (!json_get_positive_u64(s, "bytes", &sp.bytes, err)) return false;
+        std::string raw_sha;
+        if (!json_get_nonempty_string(s, "sha256", &raw_sha, err)) return false;
+        if (!normalize_sha256_hex(raw_sha, &sp.sha256)) {
+          return fail(err, "Checkpoint pin shard invalid or zero SHA-256: " + sp.filename);
+        }
+        pin.shards.push_back(std::move(sp));
+      }
+    } else {
       ExpectedShardPin sp;
-      sp.filename = s.value("file", std::string{});
-      sp.bytes = s.value("bytes", uint64_t{0});
-      std::string raw_sha = s.value("sha256", std::string{});
-      if (sp.filename.empty() || sp.bytes == 0 || !normalize_sha256_hex(raw_sha, &sp.sha256)) {
-        return fail(err, "Checkpoint pin shard missing valid SHA-256/bytes: " + sp.filename);
+      if (ckpt.contains("file")) {
+        if (!json_get_nonempty_string(ckpt, "file", &sp.filename, err)) return false;
+        if (!is_plain_filename(sp.filename)) {
+          return fail(err, "Single-shard pin 'file' must be a plain filename: " + sp.filename);
+        }
+        if (ckpt.contains("path")) {
+          std::string spath;
+          if (!json_get_nonempty_string(ckpt, "path", &spath, err)) return false;
+          if (fs::path(spath).filename().string() != sp.filename) {
+            return fail(err, "Single-shard pin 'path' basename mismatch: " + sp.filename);
+          }
+        }
+      } else {
+        std::string spath;
+        if (!json_get_nonempty_string(ckpt, "path", &spath, err)) return false;
+        sp.filename = fs::path(spath).filename().string();
+        if (!is_plain_filename(sp.filename)) {
+          return fail(err, "Single-shard pin 'path' invalid filename: " + spath);
+        }
+      }
+      if (!json_get_positive_u64(ckpt, "bytes", &sp.bytes, err)) return false;
+      std::string raw_sha;
+      if (!json_get_nonempty_string(ckpt, "sha256", &raw_sha, err)) return false;
+      if (!normalize_sha256_hex(raw_sha, &sp.sha256)) {
+        return fail(err, "Single-shard checkpoint pin invalid or zero SHA-256: " + checkpoint_key);
       }
       pin.shards.push_back(std::move(sp));
     }
-  } else {
-    ExpectedShardPin sp;
-    sp.filename = fs::path(ckpt.value("path", std::string{})).filename().string();
-    sp.bytes = ckpt.value("bytes", uint64_t{0});
-    std::string raw_sha = ckpt.value("sha256", std::string{});
-    if (sp.filename.empty() || sp.bytes == 0 || !normalize_sha256_hex(raw_sha, &sp.sha256)) {
-      return fail(err, "Single-shard checkpoint pin missing valid SHA-256: " + checkpoint_key);
-    }
-    pin.shards.push_back(std::move(sp));
-  }
 
-  if (pin.shards.empty()) return fail(err, "Checkpoint pin contains zero shards: " + checkpoint_key);
-  *out_pin = std::move(pin);
-  return true;
+    if (ckpt.contains("shard_count")) {
+      uint64_t declared_shards = 0;
+      if (!json_get_positive_u64(ckpt, "shard_count", &declared_shards, err)) return false;
+      if (declared_shards != pin.shards.size()) {
+        return fail(err, "Checkpoint pin shard_count mismatch against shards list");
+      }
+    }
+
+    if (ckpt.contains("total_file_bytes")) {
+      uint64_t declared_total = 0;
+      if (!json_get_positive_u64(ckpt, "total_file_bytes", &declared_total, err)) return false;
+      uint64_t sum = 0;
+      for (const auto& sp : pin.shards) {
+        if (sum > std::numeric_limits<uint64_t>::max() - sp.bytes) {
+          return fail(err, "Checkpoint pin total shard bytes overflow");
+        }
+        sum += sp.bytes;
+      }
+      if (sum != declared_total) {
+        return fail(err, "Checkpoint pin total_file_bytes mismatch against shard sums");
+      }
+    }
+
+    if (!validate_expected_pack_pin(pin, nullptr, err)) return false;
+    *out_pin = std::move(pin);
+    return true;
+  } catch (const std::exception& e) {
+    return fail(err, std::string("Invalid pins JSON: ") + e.what());
+  }
 }
 
 DeepSeekResidencyReport estimate_residency(const GgufPack& pack,
@@ -1095,18 +1689,10 @@ std::string sha256_bytes(const void* data, size_t len) {
 }
 
 bool sha256_file(const std::string& path, std::string* hex_out, std::string* err) {
-  std::ifstream f(path, std::ios::binary);
-  if (!f) return fail(err, "Cannot open file for SHA-256: " + path);
-  Sha256Ctx ctx;
-  std::vector<uint8_t> buf(1024ULL * 1024ULL);
-  while (f) {
-    f.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
-    std::streamsize got = f.gcount();
-    if (got > 0) ctx.update(buf.data(), static_cast<size_t>(got));
-  }
-  if (f.bad()) return fail(err, "Read error during SHA-256 of " + path);
-  *hex_out = ctx.finish();
-  return true;
+  if (!hex_out) return fail(err, "sha256_file: null hex_out");
+  FdStream stream;
+  if (!stream.open(path, /*compute_sha=*/true, err)) return false;
+  return stream.finish_full_hash(hex_out, nullptr, err);
 }
 
 }  // namespace ingine::model::deepseek
