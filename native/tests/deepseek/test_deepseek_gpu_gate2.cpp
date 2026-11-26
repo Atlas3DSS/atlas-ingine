@@ -164,18 +164,35 @@ bool verify_csa_20k_kernels(std::string* err) {
   d_mask.copy_to_host(gpu_mask.data(), gpu_mask.size());
   d_idxs.copy_to_host(gpu_idxs.data(), gpu_idxs.size() * sizeof(int32_t));
 
-  for (int t = 0; t < S; ++t) {
-    const int c_vis = START_POS + t + 1;
-    for (int c = 0; c < c_vis && c < W; ++c) {
-      if (!std::isfinite(gpu_scores[static_cast<size_t>(t) * W + c])) {
-        if (err) *err = "Non-finite GPU score in 20k CSA indexer";
-        return false;
-      }
-    }
-  }
   if (gpu_mask != cpu_mask || gpu_idxs != cpu_idxs_uncached) {
     if (err) *err = "GPU vs CPU 20k uncached mask/topk mismatch";
     return false;
+  }
+  for (int t = 0; t < S; ++t) {
+    const int c_vis = std::min(W, START_POS + t + 1);
+    std::vector<uint8_t> picked(static_cast<size_t>(W), 0U);
+    for (int k = 0; k < IDX_TOPK; ++k) {
+      const int32_t idx = gpu_idxs[static_cast<size_t>(t) * IDX_TOPK + k];
+      if (idx < KV_OFF || idx >= KV_OFF + c_vis) {
+        if (err) *err = "Invalid GPU 20k topk index range";
+        return false;
+      }
+      const int pos = idx - KV_OFF;
+      if (!std::isfinite(cpu_scores[static_cast<size_t>(t) * W + pos])) {
+        if (err) *err = "GPU 20k topk picked non-finite score";
+        return false;
+      }
+      picked[static_cast<size_t>(pos)] = 1U;
+    }
+    for (int c = 0; c < c_vis; ++c) {
+      if (picked[static_cast<size_t>(c)] != 0U) continue;
+      const float gs = gpu_scores[static_cast<size_t>(t) * W + c];
+      const float cs = cpu_scores[static_cast<size_t>(t) * W + c];
+      if (!std::isfinite(gs) || std::fabs(gs - cs) > 1e-4f) {
+        if (err) *err = "Non-finite or mismatched GPU score in 20k CSA indexer";
+        return false;
+      }
+    }
   }
 
   if (launch_lightning_indexer_step_ws_f32(
