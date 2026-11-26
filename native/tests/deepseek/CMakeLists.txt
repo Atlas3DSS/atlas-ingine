@@ -51,3 +51,18 @@ ingine_add_test(NAME deepseek_gpu_gate1
   GPU
   ORACLE
   TIMEOUT 900)
+
+ingine_add_test(NAME deepseek_phase2_cpu_prep
+  SOURCES test_deepseek_phase2_cpu_prep.cpp
+  LIBS ingine_model_deepseek_host nlohmann_json::nlohmann_json
+  LABELS deepseek phase2 cpu
+  ORACLE
+  TIMEOUT 300)
+
+ingine_add_test(NAME deepseek_gpu_gate2
+  SOURCES test_deepseek_gpu_gate2.cpp
+  LIBS ingine_model_deepseek_cuda ingine_model_deepseek_host ingine_core nlohmann_json::nlohmann_json
+  LABELS deepseek phase2
+  GPU
+  ORACLE
+  TIMEOUT 3600)
