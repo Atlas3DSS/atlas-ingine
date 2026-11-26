@@ -881,7 +881,8 @@ bool DeepSeekGpuBackend::run_chunk_forward(
     }
     telemetry_.engram_page_faults += maj_d;
   }
-  telemetry_.engram_mmap_rss_bytes = host_store_.engram_mmap_rss_bytes();
+  // Engram mmap RSS (/proc/self/smaps) is sampled at request and telemetry() boundaries
+  // rather than per decode token to avoid O(resident pages) kernel page-table walks in decode.
 
   // 2. Embed tokens & initialize [seq_len, hc, dim] stream + [1,0,0,0] pre_mix.
   CUDA_CHECK(cudaMemcpyAsync(ws_.token_ids_dev.p, chunk_tokens.data(),
@@ -1522,7 +1523,6 @@ bool DeepSeekGpuBackend::run_chunk_forward(
       if (lt >= 0 && lt < seq_len) emit_pos(lt);
     }
   }
-  update_peak_vram_and_rss();
   return true;
 }
 
@@ -1702,6 +1702,7 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
   if (sec > 0.0 && processed > 0) {
     telemetry_.prefill_tok_s = static_cast<double>(processed) / sec;
   }
+  update_peak_vram_and_rss();
 }
 
 ingine::model::GenerateStats DeepSeekGpuBackend::generate(
@@ -1893,7 +1894,9 @@ std::size_t DeepSeekGpuBackend::last_eval_reused_tokens() const noexcept {
 DeepSeekPhase2Telemetry DeepSeekGpuBackend::telemetry() const {
   std::lock_guard<std::mutex> lock(exec_mu_);
   harvest_dma_timers(/*wait_all=*/true);
-  return telemetry_;
+  auto out = telemetry_;
+  out.engram_mmap_rss_bytes = host_store_.engram_mmap_rss_bytes();
+  return out;
 }
 
 void DeepSeekGpuBackend::reset_telemetry() {

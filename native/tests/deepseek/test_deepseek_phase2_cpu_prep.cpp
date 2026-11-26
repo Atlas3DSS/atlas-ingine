@@ -525,12 +525,104 @@ void test_metrics_coverage_and_telemetry() {
   for (const char* k : kKeys) REQUIRE(tj.contains(k));
 }
 
+void test_engram_smaps_hot_path_and_soft_cap() {
+  std::cout << "[Test 4] Engram /proc/self/smaps hot-path avoidance & soft-cap enforcement...\n";
+  const fs::path tmp_root = fs::temp_directory_path() / ("ds41_smaps_test_" + std::to_string(::getpid()));
+  fs::remove_all(tmp_root);
+  fs::create_directories(tmp_root);
+
+  std::string err;
+  DeepSeekV41Config cfg = make_compact_config(/*multi_engram_layers=*/true);
+  GgufPack pack;
+  ExpectedGgufPackPin pin;
+  REQUIRE_OK(write_synthetic_deepseek_gguf_pack(tmp_root, cfg, DeepSeekSyntheticQuantProfile::MrfakenameQ8Mxfp4,
+                                                /*num_shards=*/2, 20261126U, &pack, &pin, &err),
+             err);
+
+  // 4a. Default 1 GiB soft cap: 316 tokens x 2 slots = 632 gathers trigger 0 /proc/self/smaps scans.
+  {
+    DeepSeekPlacementOptions opts;
+    opts.vram_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.kv_workspace_reserve_bytes = 16ULL * 1024ULL * 1024ULL;
+    opts.host_ram_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    opts.min_lru_slots = 4;
+    opts.engram_rss_soft_cap_bytes = 1ULL * 1024ULL * 1024ULL * 1024ULL;
+
+    DeepSeekTieredHostStore store;
+    REQUIRE_OK(store.init(pack, opts, /*require_verified_pack=*/true, &err), err);
+    REQUIRE(store.engram_smaps_scan_count() == 0);
+
+    std::vector<uint8_t> raw;
+    uint64_t rb = 0, maj = 0, minf = 0;
+    GgmlType gt = GgmlType::Q8_0;
+    for (int t = 0; t < 316; ++t) {
+      for (int s = 0; s < 2; ++s) {
+        std::vector<int64_t> ids(8);
+        for (int c = 0; c < 8; ++c) ids[static_cast<size_t>(c)] = (t * 17 + s * 31 + c * 7) % 360;
+        REQUIRE_OK(store.gather_engram_rows_raw(s, ids, &raw, &rb, &gt, &maj, &minf, &err), err);
+      }
+    }
+    REQUIRE(store.engram_smaps_scan_count() == 0);
+    const uint64_t rss = store.engram_mmap_rss_bytes();
+    REQUIRE(rss > 0);
+    REQUIRE(store.engram_smaps_scan_count() == 1);
+
+    // Move preserves diagnostic scan counter cleanly.
+    DeepSeekTieredHostStore moved = std::move(store);
+    REQUIRE(moved.engram_smaps_scan_count() == 1);
+    REQUIRE(store.engram_smaps_scan_count() == 0);
+  }
+
+  // 4b. Tight soft cap (4096 B): upper bound crosses cap, triggers /proc/self/smaps check and advise_engram_dontneed.
+  {
+    DeepSeekPlacementOptions opts;
+    opts.vram_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.kv_workspace_reserve_bytes = 16ULL * 1024ULL * 1024ULL;
+    opts.host_ram_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    opts.min_lru_slots = 4;
+    opts.engram_rss_soft_cap_bytes = 4096ULL;
+
+    DeepSeekTieredHostStore store;
+    REQUIRE_OK(store.init(pack, opts, /*require_verified_pack=*/true, &err), err);
+
+    std::vector<uint8_t> raw;
+    uint64_t rb = 0, maj = 0, minf = 0;
+    GgmlType gt = GgmlType::Q8_0;
+    const std::vector<int64_t> ids = {0, 64, 128, 192, 256, 320, 350, 359};
+    REQUIRE_OK(store.gather_engram_rows_raw(0, ids, &raw, &rb, &gt, &maj, &minf, &err), err);
+    REQUIRE(store.engram_smaps_scan_count() >= 1);
+  }
+
+  // 4c. Disabled soft cap (0): 0 /proc/self/smaps scans during gathers.
+  {
+    DeepSeekPlacementOptions opts;
+    opts.vram_budget_bytes = 256ULL * 1024ULL * 1024ULL;
+    opts.kv_workspace_reserve_bytes = 16ULL * 1024ULL * 1024ULL;
+    opts.host_ram_budget_bytes = 64ULL * 1024ULL * 1024ULL;
+    opts.min_lru_slots = 4;
+    opts.engram_rss_soft_cap_bytes = 0ULL;
+
+    DeepSeekTieredHostStore store;
+    REQUIRE_OK(store.init(pack, opts, /*require_verified_pack=*/true, &err), err);
+
+    std::vector<uint8_t> raw;
+    uint64_t rb = 0, maj = 0, minf = 0;
+    GgmlType gt = GgmlType::Q8_0;
+    const std::vector<int64_t> ids = {0, 10, 20, 30, 40, 50, 60, 70};
+    REQUIRE_OK(store.gather_engram_rows_raw(0, ids, &raw, &rb, &gt, &maj, &minf, &err), err);
+    REQUIRE(store.engram_smaps_scan_count() == 0);
+  }
+
+  fs::remove_all(tmp_root);
+}
+
 }  // namespace
 
 int main() {
   test_synthetic_multishard_and_oracle();
   test_real_parent_gguf_placements_and_pins();
   test_metrics_coverage_and_telemetry();
+  test_engram_smaps_hot_path_and_soft_cap();
   std::cout << "[PASS] deepseek_phase2_cpu_prep all assertions passed!\n";
   return 0;
 }

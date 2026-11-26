@@ -624,10 +624,15 @@ DeepSeekTieredHostStore::DeepSeekTieredHostStore(DeepSeekTieredHostStore&& other
       pack_(std::move(other.pack_)),
       plan_(std::move(other.plan_)),
       shard_fds_(std::move(other.shard_fds_)),
-      engram_mmaps_(std::move(other.engram_mmaps_)) {
+      engram_mmaps_(std::move(other.engram_mmaps_)),
+      page_size_bytes_(other.page_size_bytes_),
+      engram_rss_upper_bound_bytes_(other.engram_rss_upper_bound_bytes_),
+      engram_smaps_scan_count_(other.engram_smaps_scan_count_) {
   other.initialized_ = false;
   other.shard_fds_.clear();
   other.engram_mmaps_.clear();
+  other.engram_rss_upper_bound_bytes_ = 0ULL;
+  other.engram_smaps_scan_count_ = 0ULL;
 }
 
 DeepSeekTieredHostStore& DeepSeekTieredHostStore::operator=(DeepSeekTieredHostStore&& other) noexcept {
@@ -638,9 +643,14 @@ DeepSeekTieredHostStore& DeepSeekTieredHostStore::operator=(DeepSeekTieredHostSt
     plan_ = std::move(other.plan_);
     shard_fds_ = std::move(other.shard_fds_);
     engram_mmaps_ = std::move(other.engram_mmaps_);
+    page_size_bytes_ = other.page_size_bytes_;
+    engram_rss_upper_bound_bytes_ = other.engram_rss_upper_bound_bytes_;
+    engram_smaps_scan_count_ = other.engram_smaps_scan_count_;
     other.initialized_ = false;
     other.shard_fds_.clear();
     other.engram_mmaps_.clear();
+    other.engram_rss_upper_bound_bytes_ = 0ULL;
+    other.engram_smaps_scan_count_ = 0ULL;
   }
   return *this;
 }
@@ -656,6 +666,8 @@ void DeepSeekTieredHostStore::close() noexcept {
     if (fd >= 0) ::close(fd);
   }
   shard_fds_.clear();
+  engram_rss_upper_bound_bytes_ = 0ULL;
+  engram_smaps_scan_count_ = 0ULL;
   initialized_ = false;
 }
 
@@ -684,6 +696,7 @@ bool DeepSeekTieredHostStore::init(const GgufPack& pack,
 
   const long pg_sz_long = ::sysconf(_SC_PAGESIZE);
   const uint64_t pg_sz = (pg_sz_long > 0) ? static_cast<uint64_t>(pg_sz_long) : 4096ULL;
+  page_size_bytes_ = pg_sz;
 
   auto map_engram_tensor = [&](int32_t slot_index, const GgufTensorInfo& t) -> bool {
     if (t.dims.size() != 2 || t.shard_index >= shard_fds_.size()) {
@@ -946,6 +959,7 @@ bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
 
   out_raw->assign(global_row_ids.size() * static_cast<size_t>(slice->row_bytes), 0U);
   const auto* base = static_cast<const uint8_t*>(slice->map_addr) + slice->tensor_offset_in_map;
+  uint64_t touched_rows = 0ULL;
   for (size_t i = 0; i < global_row_ids.size(); ++i) {
     const int64_t rid = global_row_ids[i];
     if (rid < 0) continue;
@@ -956,23 +970,36 @@ bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
     std::memcpy(out_raw->data() + i * static_cast<size_t>(slice->row_bytes),
                 base + static_cast<uint64_t>(rid) * slice->row_bytes,
                 static_cast<size_t>(slice->row_bytes));
+    ++touched_rows;
   }
 
   (void)::getrusage(RUSAGE_SELF, &ru1);
   if (out_row_bytes) *out_row_bytes = slice->row_bytes;
   if (out_type) *out_type = slice->ggml_type;
-  if (out_major_faults_delta) {
-    *out_major_faults_delta =
-        (ru1.ru_majflt >= ru0.ru_majflt) ? static_cast<uint64_t>(ru1.ru_majflt - ru0.ru_majflt) : 0ULL;
-  }
-  if (out_minor_faults_delta) {
-    *out_minor_faults_delta =
-        (ru1.ru_minflt >= ru0.ru_minflt) ? static_cast<uint64_t>(ru1.ru_minflt - ru0.ru_minflt) : 0ULL;
-  }
+  const uint64_t maj_d =
+      (ru1.ru_majflt >= ru0.ru_majflt) ? static_cast<uint64_t>(ru1.ru_majflt - ru0.ru_majflt) : 0ULL;
+  const uint64_t min_d =
+      (ru1.ru_minflt >= ru0.ru_minflt) ? static_cast<uint64_t>(ru1.ru_minflt - ru0.ru_minflt) : 0ULL;
+  if (out_major_faults_delta) *out_major_faults_delta = maj_d;
+  if (out_minor_faults_delta) *out_minor_faults_delta = min_d;
 
-  if (plan_.options.engram_rss_soft_cap_bytes > 0 &&
-      engram_mmap_rss_bytes() > plan_.options.engram_rss_soft_cap_bytes) {
-    advise_engram_dontneed();
+  // Reading /proc/self/smaps walks all process PTEs (O(total resident pages)), which stalls
+  // decode when multi-hundred-GiB host weight regions are pinned. Bound RSS growth conservatively
+  // and only scan /proc/self/smaps when the upper bound crosses engram_rss_soft_cap_bytes.
+  if (plan_.options.engram_rss_soft_cap_bytes > 0 && touched_rows > 0) {
+    const uint64_t pg = (page_size_bytes_ > 0) ? page_size_bytes_ : 4096ULL;
+    const uint64_t pages_per_row = (slice->row_bytes + pg - 1ULL) / pg + 1ULL;
+    const uint64_t row_bound = touched_rows * pages_per_row * pg;
+    const uint64_t fault_bound = (maj_d + min_d) * pg;
+    engram_rss_upper_bound_bytes_ += std::max(row_bound, fault_bound);
+    if (engram_rss_upper_bound_bytes_ > plan_.options.engram_rss_soft_cap_bytes) {
+      const uint64_t exact_rss = engram_mmap_rss_bytes();
+      if (exact_rss > plan_.options.engram_rss_soft_cap_bytes) {
+        advise_engram_dontneed();
+      } else {
+        engram_rss_upper_bound_bytes_ = exact_rss;
+      }
+    }
   }
   return true;
 }
@@ -983,10 +1010,12 @@ void DeepSeekTieredHostStore::advise_engram_dontneed() const noexcept {
       (void)::posix_madvise(s.map_addr, s.map_len, POSIX_MADV_DONTNEED);
     }
   }
+  engram_rss_upper_bound_bytes_ = 0ULL;
 }
 
 uint64_t DeepSeekTieredHostStore::engram_mmap_rss_bytes() const noexcept {
   if (engram_mmaps_.empty()) return 0ULL;
+  ++engram_smaps_scan_count_;
   std::ifstream ifs("/proc/self/smaps");
   if (!ifs.is_open()) return 0ULL;
 

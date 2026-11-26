@@ -172,6 +172,9 @@ class DeepSeekTieredHostStore {
   // Exact VmRSS currently backed by our isolated Engram mmap VMAs via /proc/self/smaps.
   uint64_t engram_mmap_rss_bytes() const noexcept;
 
+  // Number of /proc/self/smaps scans performed by this store (diagnostic counter).
+  uint64_t engram_smaps_scan_count() const noexcept { return engram_smaps_scan_count_; }
+
  private:
   struct EngramMappedSlice {
     int32_t slot_index = -1;
@@ -198,6 +201,9 @@ class DeepSeekTieredHostStore {
   DeepSeekTierPlacementPlan plan_;
   std::vector<int> shard_fds_;
   std::vector<EngramMappedSlice> engram_mmaps_;
+  uint64_t page_size_bytes_ = 4096ULL;
+  mutable uint64_t engram_rss_upper_bound_bytes_ = 0ULL;
+  mutable uint64_t engram_smaps_scan_count_ = 0ULL;
 };
 
 // Writes a complete multi-shard verified DeepSeek-V4.1 GGUF pack for CPU / single-GPU testing
