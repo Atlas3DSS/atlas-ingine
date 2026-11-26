@@ -411,8 +411,19 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
   }
 
   CUDA_CHECK(cudaEventCreateWithFlags(&compute_done_ev_, cudaEventDisableTiming));
-  CUDA_CHECK(cudaEventCreate(&dma_start_ev_));
-  CUDA_CHECK(cudaEventCreate(&dma_stop_ev_));
+  for (int i = 0; i < kDmaTimerSlots; ++i) {
+    CUDA_CHECK(cudaEventCreate(&dma_t_start_[i]));
+    CUDA_CHECK(cudaEventCreate(&dma_t_stop_[i]));
+    dma_t_pending_[i] = false;
+  }
+  const int n_ready_ev = std::max(16, pack_.config.num_experts_per_tok);
+  dma_ready_ev_.resize(static_cast<size_t>(n_ready_ev), nullptr);
+  for (int i = 0; i < n_ready_ev; ++i) {
+    CUDA_CHECK(cudaEventCreateWithFlags(&dma_ready_ev_[static_cast<size_t>(i)], cudaEventDisableTiming));
+  }
+  expert_hit_freq_.assign(
+      static_cast<size_t>(pack_.config.num_hidden_layers) * static_cast<size_t>(pack_.config.n_routed_experts),
+      0U);
 
   upload_static_weights_and_alloc();
   prewarm_lru_slab();
@@ -425,9 +436,17 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
 }
 
 DeepSeekGpuBackend::~DeepSeekGpuBackend() {
+  if (ctx_.stream) (void)cudaStreamSynchronize(ctx_.stream);
+  dma_.synchronize();
+  harvest_dma_timers(/*wait_all=*/true);
   if (compute_done_ev_) (void)cudaEventDestroy(compute_done_ev_);
-  if (dma_start_ev_) (void)cudaEventDestroy(dma_start_ev_);
-  if (dma_stop_ev_) (void)cudaEventDestroy(dma_stop_ev_);
+  for (int i = 0; i < kDmaTimerSlots; ++i) {
+    if (dma_t_start_[i]) (void)cudaEventDestroy(dma_t_start_[i]);
+    if (dma_t_stop_[i]) (void)cudaEventDestroy(dma_t_stop_[i]);
+  }
+  for (cudaEvent_t ev : dma_ready_ev_) {
+    if (ev) (void)cudaEventDestroy(ev);
+  }
 }
 
 void DeepSeekGpuBackend::upload_static_weights_and_alloc() {
@@ -632,8 +651,11 @@ void DeepSeekGpuBackend::upload_static_weights_and_alloc() {
   ws_.sh_u = ingine::DeviceBuffer(mc * inter * sizeof(float));
   ws_.sh_h = ingine::DeviceBuffer(mc * inter * sizeof(float));
   ws_.moe_out = ingine::DeviceBuffer(mc * H * sizeof(float));
-  ws_.exp_tok_rows = ingine::DeviceBuffer(std::max<size_t>(mc, topk) * sizeof(int32_t));
-  ws_.exp_weights = ingine::DeviceBuffer(std::max<size_t>(mc, topk) * sizeof(float));
+  const size_t moe_rows_cap = std::max<size_t>(mc * topk, topk);
+  ws_.exp_tok_rows = ingine::DeviceBuffer(moe_rows_cap * sizeof(int32_t));
+  ws_.exp_weights = ingine::DeviceBuffer(moe_rows_cap * sizeof(float));
+  h_exp_tok_rows_ = ingine::MappedHostBuffer(moe_rows_cap * sizeof(int32_t));
+  h_exp_weights_ = ingine::MappedHostBuffer(moe_rows_cap * sizeof(float));
   ws_.exp_in = ingine::DeviceBuffer(mc * H * sizeof(float));
   ws_.exp_g = ingine::DeviceBuffer(mc * inter * sizeof(float));
   ws_.exp_u = ingine::DeviceBuffer(mc * inter * sizeof(float));
@@ -651,7 +673,11 @@ void DeepSeekGpuBackend::upload_static_weights_and_alloc() {
 
   h_logits_staging_.resize(V);
 
-  // Dynamic VRAM LRU slab + Tier 1 HostRegion + PinnedBounceRing for NVMe fallback.
+  // Optional static VRAM overflow layers + dynamic VRAM LRU slab + Tier 1 HostRegion + PinnedBounceRing.
+  if (plan.vram_static_routed_bytes > 0) {
+    d_static_routed_ = ingine::DeviceBuffer(plan.vram_static_routed_bytes);
+    dense_vram_bytes_ += d_static_routed_.bytes;
+  }
   lru_slab_ = ingine::VramLruSlab(static_cast<int>(plan.vram_lru_num_slots), plan.vram_lru_slot_bytes);
   if (plan.host_routed_bytes > 0) {
     host_region_ = ingine::HostRegion(plan.host_routed_bytes);
@@ -664,6 +690,24 @@ void DeepSeekGpuBackend::upload_static_weights_and_alloc() {
   }
   bounce_ring_ = ingine::PinnedBounceRing(std::max(1, gpu_cfg_.bounce_ring_slots), plan.vram_lru_slot_bytes);
   h_bounce_staging_.resize(plan.vram_lru_slot_bytes);
+
+  if (plan.vram_static_routed_bytes > 0) {
+    auto* d_base = static_cast<uint8_t*>(d_static_routed_.p);
+    for (const auto& lay : plan.layer_experts) {
+      if (!lay.placed_in_vram_static) continue;
+      for (int32_t e = 0; e < lay.n_experts; ++e) {
+        auto bslot = bounce_ring_.acquire();
+        if (!host_store_.read_routed_expert_packed_from_disk(
+                lay.layer_idx, e, bslot.ptr, bounce_ring_.slot_bytes(), &err)) {
+          throw std::runtime_error("static VRAM layer preload failed: " + err);
+        }
+        uint8_t* dst = d_base + lay.vram_static_base_offset + static_cast<uint64_t>(e) * lay.slot_bytes;
+        dma_.copy_h2d_async(dst, bslot.ptr, lay.slot_bytes);
+        bounce_ring_.mark_submitted(bslot.index, dma_.stream());
+      }
+    }
+    dma_.synchronize();
+  }
 }
 
 void DeepSeekGpuBackend::prewarm_lru_slab() {
@@ -671,31 +715,39 @@ void DeepSeekGpuBackend::prewarm_lru_slab() {
   const auto& lays = host_store_.plan().layer_experts;
   int remaining = lru_slab_.capacity();
   for (size_t l = 0; l < lays.size() && remaining > 0; ++l) {
+    if (lays[l].placed_in_vram_static) continue;
     const int k = std::min({gpu_cfg_.prewarm_experts_per_layer, lays[l].n_experts, remaining});
     for (int e = 0; e < k && remaining > 0; ++e) {
       (void)acquire_routed_expert_device_ptr(static_cast<int>(l), e);
       --remaining;
     }
   }
+  dma_.synchronize();
+  CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
   // Reset counters after cold warmup so telemetry reflects actual inference hits/misses.
   reset_telemetry();
 }
 
-const uint8_t* DeepSeekGpuBackend::acquire_routed_expert_device_ptr(int layer_idx, int expert_id) {
-  const auto& lay = host_store_.plan().layer_experts[static_cast<size_t>(layer_idx)];
-  const uint64_t key = expert_lru_key(layer_idx, expert_id);
-  const auto acq = lru_slab_.acquire(key, ++pin_gen_, /*priority=*/false);
-  if (acq.hit) {
-    ++telemetry_.lru_hits;
-    return acq.vram_ptr;
+void DeepSeekGpuBackend::harvest_dma_timers(bool wait_all) const {
+  for (int i = 0; i < kDmaTimerSlots; ++i) {
+    if (!dma_t_pending_[i]) continue;
+    if (wait_all) {
+      CUDA_CHECK(cudaEventSynchronize(dma_t_stop_[i]));
+    } else if (cudaEventQuery(dma_t_stop_[i]) != cudaSuccess) {
+      continue;
+    }
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, dma_t_start_[i], dma_t_stop_[i]));
+    telemetry_.pcie_h2d_ms += static_cast<double>(ms);
+    dma_t_pending_[i] = false;
   }
-  ++telemetry_.lru_misses;
-  if (acq.evicted) ++telemetry_.lru_evictions;
+}
 
-  // Ensure any in-flight compute using the evicted slot completes before DMA overwrites it.
-  CUDA_CHECK(cudaEventRecord(compute_done_ev_, ctx_.stream));
-  CUDA_CHECK(cudaStreamWaitEvent(dma_.stream(), compute_done_ev_, 0));
-
+void DeepSeekGpuBackend::enqueue_expert_dma(int layer_idx,
+                                            int expert_id,
+                                            uint8_t* dst_vram,
+                                            cudaEvent_t ready_ev) {
+  const auto& lay = host_store_.plan().layer_experts[static_cast<size_t>(layer_idx)];
   const void* h_src = nullptr;
   int bounce_idx = -1;
   std::string err;
@@ -717,17 +769,48 @@ const uint8_t* DeepSeekGpuBackend::acquire_routed_expert_device_ptr(int layer_id
     h_src = bslot.ptr;
   }
 
-  CUDA_CHECK(cudaEventRecord(dma_start_ev_, dma_.stream()));
-  dma_.copy_h2d_async(acq.vram_ptr, h_src, lay.slot_bytes);
-  CUDA_CHECK(cudaEventRecord(dma_stop_ev_, dma_.stream()));
-  if (bounce_idx >= 0) bounce_ring_.mark_submitted(bounce_idx, dma_.stream());
-  dma_.record_and_wait_on(ctx_.stream);
+  harvest_dma_timers(/*wait_all=*/false);
+  const int tslot = dma_t_cursor_;
+  dma_t_cursor_ = (dma_t_cursor_ + 1) % kDmaTimerSlots;
+  if (dma_t_pending_[tslot]) {
+    CUDA_CHECK(cudaEventSynchronize(dma_t_stop_[tslot]));
+    float ms = 0.0f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, dma_t_start_[tslot], dma_t_stop_[tslot]));
+    telemetry_.pcie_h2d_ms += static_cast<double>(ms);
+    dma_t_pending_[tslot] = false;
+  }
 
-  CUDA_CHECK(cudaEventSynchronize(dma_stop_ev_));
-  float dma_ms = 0.0f;
-  CUDA_CHECK(cudaEventElapsedTime(&dma_ms, dma_start_ev_, dma_stop_ev_));
-  telemetry_.pcie_h2d_ms += static_cast<double>(dma_ms);
+  CUDA_CHECK(cudaEventRecord(dma_t_start_[tslot], dma_.stream()));
+  dma_.copy_h2d_async(dst_vram, h_src, lay.slot_bytes);
+  CUDA_CHECK(cudaEventRecord(dma_t_stop_[tslot], dma_.stream()));
+  dma_t_pending_[tslot] = true;
+  if (bounce_idx >= 0) bounce_ring_.mark_submitted(bounce_idx, dma_.stream());
+  if (ready_ev != nullptr) {
+    CUDA_CHECK(cudaEventRecord(ready_ev, dma_.stream()));
+  }
   telemetry_.pcie_h2d_gb += static_cast<double>(lay.slot_bytes) / 1e9;
+}
+
+const uint8_t* DeepSeekGpuBackend::acquire_routed_expert_device_ptr(int layer_idx, int expert_id) {
+  const auto& lay = host_store_.plan().layer_experts[static_cast<size_t>(layer_idx)];
+  if (lay.placed_in_vram_static) {
+    ++telemetry_.lru_hits;
+    return static_cast<const uint8_t*>(d_static_routed_.p) +
+           lay.vram_static_base_offset + static_cast<uint64_t>(expert_id) * lay.slot_bytes;
+  }
+  const uint64_t key = expert_lru_key(layer_idx, expert_id);
+  const auto acq = lru_slab_.acquire(key, ++pin_gen_, /*priority=*/false);
+  if (acq.hit) {
+    ++telemetry_.lru_hits;
+    return acq.vram_ptr;
+  }
+  ++telemetry_.lru_misses;
+  if (acq.evicted) ++telemetry_.lru_evictions;
+
+  CUDA_CHECK(cudaEventRecord(compute_done_ev_, ctx_.stream));
+  CUDA_CHECK(cudaStreamWaitEvent(dma_.stream(), compute_done_ev_, 0));
+  enqueue_expert_dma(layer_idx, expert_id, acq.vram_ptr, dma_ready_ev_[0]);
+  CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream, dma_ready_ev_[0], 0));
   return acq.vram_ptr;
 }
 
@@ -1121,20 +1204,6 @@ bool DeepSeekGpuBackend::run_chunk_forward(
                                cudaMemcpyDeviceToHost, ctx_.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
 
-    CUDA_CHECK(launch_ggml_linear_f32(
-        dl.sh_g_type, dl.ffn_gate_shexp.p, static_cast<const float*>(ws_.x_norm.p),
-        seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_g.p), ctx_.stream));
-    CUDA_CHECK(launch_ggml_linear_f32(
-        dl.sh_u_type, dl.ffn_up_shexp.p, static_cast<const float*>(ws_.x_norm.p),
-        seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_u.p), ctx_.stream));
-    CUDA_CHECK(launch_clamp_swiglu_f32(
-        static_cast<const float*>(ws_.sh_g.p), static_cast<const float*>(ws_.sh_u.p),
-        seq_len * inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.sh_h.p), ctx_.stream));
-    CUDA_CHECK(launch_ggml_linear_f32(
-        dl.sh_d_type, dl.ffn_down_shexp.p, static_cast<const float*>(ws_.sh_h.p),
-        seq_len, dim, inter_dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
-
-    // Routed experts via VramLruSlab (+ async DMA on miss), deterministic eid-sorted accumulation.
     const auto& lay = host_store_.plan().layer_experts[static_cast<size_t>(li)];
     if (seq_len == 1) {
       std::vector<std::pair<int32_t, float>> sorted_exps(static_cast<size_t>(topk));
@@ -1144,20 +1213,76 @@ bool DeepSeekGpuBackend::run_chunk_forward(
       }
       std::sort(sorted_exps.begin(), sorted_exps.end(),
                 [](const auto& a, const auto& b) { return a.first < b.first; });
-      std::vector<float> sorted_w(static_cast<size_t>(topk));
-      for (int k_i = 0; k_i < topk; ++k_i) {
-        sorted_w[static_cast<size_t>(k_i)] = sorted_exps[static_cast<size_t>(k_i)].second;
+
+      std::vector<const uint8_t*> exp_ptrs(static_cast<size_t>(topk), nullptr);
+      std::vector<uint8_t> exp_missed(static_cast<size_t>(topk), 0U);
+      if (lay.placed_in_vram_static) {
+        const auto* d_static_base =
+            static_cast<const uint8_t*>(d_static_routed_.p) + lay.vram_static_base_offset;
+        for (int k_i = 0; k_i < topk; ++k_i) {
+          const int32_t eid = sorted_exps[static_cast<size_t>(k_i)].first;
+          exp_ptrs[static_cast<size_t>(k_i)] = d_static_base + static_cast<uint64_t>(eid) * lay.slot_bytes;
+          ++telemetry_.lru_hits;
+        }
+      } else {
+        const uint64_t step_pin = ++pin_gen_;
+        bool recorded_compute_wait = false;
+        for (int k_i = 0; k_i < topk; ++k_i) {
+          const int32_t eid = sorted_exps[static_cast<size_t>(k_i)].first;
+          const size_t fidx = static_cast<size_t>(li) * static_cast<size_t>(lay.n_experts) +
+                              static_cast<size_t>(eid);
+          const bool prio = (++expert_hit_freq_[fidx] >= 2U);
+          const auto acq = lru_slab_.acquire(expert_lru_key(li, eid), step_pin, prio);
+          exp_ptrs[static_cast<size_t>(k_i)] = acq.vram_ptr;
+          if (acq.hit) {
+            ++telemetry_.lru_hits;
+          } else {
+            ++telemetry_.lru_misses;
+            if (acq.evicted) ++telemetry_.lru_evictions;
+            exp_missed[static_cast<size_t>(k_i)] = 1U;
+            if (!recorded_compute_wait) {
+              CUDA_CHECK(cudaEventRecord(compute_done_ev_, ctx_.stream));
+              CUDA_CHECK(cudaStreamWaitEvent(dma_.stream(), compute_done_ev_, 0));
+              recorded_compute_wait = true;
+            }
+            enqueue_expert_dma(
+                li, eid, acq.vram_ptr,
+                dma_ready_ev_[static_cast<size_t>(k_i) % dma_ready_ev_.size()]);
+          }
+        }
       }
-      const int32_t row0 = 0;
-      CUDA_CHECK(cudaMemcpyAsync(ws_.exp_tok_rows.p, &row0, sizeof(int32_t),
+
+      // Compute shared expert + row/weight H2D on ctx_.stream while dma_.stream() streams routed misses.
+      auto* h_rows = static_cast<int32_t*>(h_exp_tok_rows_.data());
+      auto* h_weights = static_cast<float*>(h_exp_weights_.data());
+      h_rows[0] = 0;
+      for (int k_i = 0; k_i < topk; ++k_i) {
+        h_weights[k_i] = sorted_exps[static_cast<size_t>(k_i)].second;
+      }
+      CUDA_CHECK(cudaMemcpyAsync(ws_.exp_tok_rows.p, h_rows, sizeof(int32_t),
                                  cudaMemcpyHostToDevice, ctx_.stream));
-      CUDA_CHECK(cudaMemcpyAsync(ws_.exp_weights.p, sorted_w.data(),
+      CUDA_CHECK(cudaMemcpyAsync(ws_.exp_weights.p, h_weights,
                                  static_cast<size_t>(topk) * sizeof(float),
                                  cudaMemcpyHostToDevice, ctx_.stream));
-      CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
+      CUDA_CHECK(launch_ggml_linear_f32(
+          dl.sh_g_type, dl.ffn_gate_shexp.p, static_cast<const float*>(ws_.x_norm.p),
+          seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_g.p), ctx_.stream));
+      CUDA_CHECK(launch_ggml_linear_f32(
+          dl.sh_u_type, dl.ffn_up_shexp.p, static_cast<const float*>(ws_.x_norm.p),
+          seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_u.p), ctx_.stream));
+      CUDA_CHECK(launch_clamp_swiglu_f32(
+          static_cast<const float*>(ws_.sh_g.p), static_cast<const float*>(ws_.sh_u.p),
+          seq_len * inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.sh_h.p), ctx_.stream));
+      CUDA_CHECK(launch_ggml_linear_f32(
+          dl.sh_d_type, dl.ffn_down_shexp.p, static_cast<const float*>(ws_.sh_h.p),
+          seq_len, dim, inter_dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
+
       for (int k_i = 0; k_i < topk; ++k_i) {
-        const int32_t eid = sorted_exps[static_cast<size_t>(k_i)].first;
-        const uint8_t* exp_ptr = acquire_routed_expert_device_ptr(li, eid);
+        if (exp_missed[static_cast<size_t>(k_i)] != 0U) {
+          CUDA_CHECK(cudaStreamWaitEvent(
+              ctx_.stream, dma_ready_ev_[static_cast<size_t>(k_i) % dma_ready_ev_.size()], 0));
+        }
+        const uint8_t* exp_ptr = exp_ptrs[static_cast<size_t>(k_i)];
         CUDA_CHECK(launch_ggml_linear_f32(
             lay.gate_type, exp_ptr + lay.gate_off, static_cast<const float*>(ws_.x_norm.p),
             1, inter_dim, dim, static_cast<float*>(ws_.exp_g.p), ctx_.stream));
@@ -1177,6 +1302,19 @@ bool DeepSeekGpuBackend::run_chunk_forward(
             1, dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
       }
     } else {
+      CUDA_CHECK(launch_ggml_linear_f32(
+          dl.sh_g_type, dl.ffn_gate_shexp.p, static_cast<const float*>(ws_.x_norm.p),
+          seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_g.p), ctx_.stream));
+      CUDA_CHECK(launch_ggml_linear_f32(
+          dl.sh_u_type, dl.ffn_up_shexp.p, static_cast<const float*>(ws_.x_norm.p),
+          seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_u.p), ctx_.stream));
+      CUDA_CHECK(launch_clamp_swiglu_f32(
+          static_cast<const float*>(ws_.sh_g.p), static_cast<const float*>(ws_.sh_u.p),
+          seq_len * inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.sh_h.p), ctx_.stream));
+      CUDA_CHECK(launch_ggml_linear_f32(
+          dl.sh_d_type, dl.ffn_down_shexp.p, static_cast<const float*>(ws_.sh_h.p),
+          seq_len, dim, inter_dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
+
       std::unordered_map<int32_t, std::vector<std::pair<int32_t, float>>> grouped;
       std::vector<int32_t> order;
       for (int t = 0; t < seq_len; ++t) {
@@ -1193,39 +1331,156 @@ bool DeepSeekGpuBackend::run_chunk_forward(
         }
       }
       std::sort(order.begin(), order.end());
-      for (int32_t eid : order) {
-        const auto& batch = grouped[eid];
-        const int m_e = static_cast<int>(batch.size());
-        std::vector<int32_t> tok_rows(static_cast<size_t>(m_e));
-        std::vector<float> weights_e(static_cast<size_t>(m_e));
-        for (int j = 0; j < m_e; ++j) {
-          tok_rows[j] = batch[j].first;
-          weights_e[j] = batch[j].second;
+
+      auto* h_rows = static_cast<int32_t*>(h_exp_tok_rows_.data());
+      auto* h_weights = static_cast<float*>(h_exp_weights_.data());
+      std::vector<int> exp_off(order.size(), 0);
+      std::vector<int> exp_cnt(order.size(), 0);
+      int total_assignments = 0;
+      for (size_t idx = 0; idx < order.size(); ++idx) {
+        const auto& batch = grouped[order[idx]];
+        exp_off[idx] = total_assignments;
+        exp_cnt[idx] = static_cast<int>(batch.size());
+        for (const auto& [tok_r, ew] : batch) {
+          h_rows[total_assignments] = tok_r;
+          h_weights[total_assignments] = ew;
+          ++total_assignments;
         }
-        const uint8_t* exp_ptr = acquire_routed_expert_device_ptr(li, eid);
-        CUDA_CHECK(cudaMemcpyAsync(ws_.exp_tok_rows.p, tok_rows.data(), m_e * sizeof(int32_t),
+      }
+      if (total_assignments > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(ws_.exp_tok_rows.p, h_rows,
+                                   static_cast<size_t>(total_assignments) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, ctx_.stream));
-        CUDA_CHECK(cudaMemcpyAsync(ws_.exp_weights.p, weights_e.data(), m_e * sizeof(float),
+        CUDA_CHECK(cudaMemcpyAsync(ws_.exp_weights.p, h_weights,
+                                   static_cast<size_t>(total_assignments) * sizeof(float),
                                    cudaMemcpyHostToDevice, ctx_.stream));
-        CUDA_CHECK(launch_gather_rows_f32(
-            static_cast<const float*>(ws_.x_norm.p), static_cast<const int32_t*>(ws_.exp_tok_rows.p),
-            m_e, dim, static_cast<float*>(ws_.exp_in.p), ctx_.stream));
-        CUDA_CHECK(launch_ggml_linear_f32(
-            lay.gate_type, exp_ptr + lay.gate_off, static_cast<const float*>(ws_.exp_in.p),
-            m_e, inter_dim, dim, static_cast<float*>(ws_.exp_g.p), ctx_.stream));
-        CUDA_CHECK(launch_ggml_linear_f32(
-            lay.up_type, exp_ptr + lay.up_off, static_cast<const float*>(ws_.exp_in.p),
-            m_e, inter_dim, dim, static_cast<float*>(ws_.exp_u.p), ctx_.stream));
-        CUDA_CHECK(launch_clamp_swiglu_f32(
-            static_cast<const float*>(ws_.exp_g.p), static_cast<const float*>(ws_.exp_u.p),
-            m_e * inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.exp_h.p), ctx_.stream));
-        CUDA_CHECK(launch_ggml_linear_f32(
-            lay.down_type, exp_ptr + lay.down_off, static_cast<const float*>(ws_.exp_h.p),
-            m_e, dim, inter_dim, static_cast<float*>(ws_.exp_d.p), ctx_.stream));
-        CUDA_CHECK(launch_scatter_weighted_add_f32(
-            static_cast<const float*>(ws_.exp_d.p), static_cast<const int32_t*>(ws_.exp_tok_rows.p),
-            static_cast<const float*>(ws_.exp_weights.p), m_e, dim,
-            static_cast<float*>(ws_.moe_out.p), ctx_.stream));
+      }
+
+      if (lay.placed_in_vram_static) {
+        const auto* d_static_base =
+            static_cast<const uint8_t*>(d_static_routed_.p) + lay.vram_static_base_offset;
+        for (size_t idx = 0; idx < order.size(); ++idx) {
+          const uint8_t* exp_ptr =
+              d_static_base + static_cast<uint64_t>(order[idx]) * lay.slot_bytes;
+          ++telemetry_.lru_hits;
+          const int m_e = exp_cnt[idx];
+          const int32_t* d_rows_e = static_cast<const int32_t*>(ws_.exp_tok_rows.p) + exp_off[idx];
+          const float* d_w_e = static_cast<const float*>(ws_.exp_weights.p) + exp_off[idx];
+          CUDA_CHECK(launch_gather_rows_f32(
+              static_cast<const float*>(ws_.x_norm.p), d_rows_e, m_e, dim,
+              static_cast<float*>(ws_.exp_in.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.gate_type, exp_ptr + lay.gate_off, static_cast<const float*>(ws_.exp_in.p),
+              m_e, inter_dim, dim, static_cast<float*>(ws_.exp_g.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.up_type, exp_ptr + lay.up_off, static_cast<const float*>(ws_.exp_in.p),
+              m_e, inter_dim, dim, static_cast<float*>(ws_.exp_u.p), ctx_.stream));
+          CUDA_CHECK(launch_clamp_swiglu_f32(
+              static_cast<const float*>(ws_.exp_g.p), static_cast<const float*>(ws_.exp_u.p),
+              m_e * inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.exp_h.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.down_type, exp_ptr + lay.down_off, static_cast<const float*>(ws_.exp_h.p),
+              m_e, dim, inter_dim, static_cast<float*>(ws_.exp_d.p), ctx_.stream));
+          CUDA_CHECK(launch_scatter_weighted_add_f32(
+              static_cast<const float*>(ws_.exp_d.p), d_rows_e, d_w_e, m_e, dim,
+              static_cast<float*>(ws_.moe_out.p), ctx_.stream));
+        }
+      } else if (!order.empty() && lru_slab_.capacity() >= 2) {
+        const size_t ev_mod = dma_ready_ev_.size();
+        uint64_t cur_key = expert_lru_key(li, order[0]);
+        auto cur_acq = lru_slab_.acquire(cur_key, ++pin_gen_, /*priority=*/false);
+        bool cur_missed = false;
+        if (cur_acq.hit) {
+          ++telemetry_.lru_hits;
+        } else {
+          ++telemetry_.lru_misses;
+          if (cur_acq.evicted) ++telemetry_.lru_evictions;
+          cur_missed = true;
+          CUDA_CHECK(cudaEventRecord(compute_done_ev_, ctx_.stream));
+          CUDA_CHECK(cudaStreamWaitEvent(dma_.stream(), compute_done_ev_, 0));
+          enqueue_expert_dma(li, order[0], cur_acq.vram_ptr, dma_ready_ev_[0]);
+        }
+
+        for (size_t idx = 0; idx < order.size(); ++idx) {
+          uint64_t next_key = 0;
+          ingine::VramLruSlab::AcquireResult next_acq{};
+          bool next_missed = false;
+          if (idx + 1 < order.size()) {
+            const uint64_t pair_pin = ++pin_gen_;
+            (void)lru_slab_.touch_and_pin(cur_key, pair_pin, /*priority=*/false);
+            const int32_t next_eid = order[idx + 1];
+            next_key = expert_lru_key(li, next_eid);
+            next_acq = lru_slab_.acquire(next_key, pair_pin, /*priority=*/false);
+            if (next_acq.hit) {
+              ++telemetry_.lru_hits;
+            } else {
+              ++telemetry_.lru_misses;
+              if (next_acq.evicted) ++telemetry_.lru_evictions;
+              next_missed = true;
+              CUDA_CHECK(cudaEventRecord(compute_done_ev_, ctx_.stream));
+              CUDA_CHECK(cudaStreamWaitEvent(dma_.stream(), compute_done_ev_, 0));
+              enqueue_expert_dma(li, next_eid, next_acq.vram_ptr,
+                                 dma_ready_ev_[(idx + 1) % ev_mod]);
+            }
+          }
+
+          if (cur_missed) {
+            CUDA_CHECK(cudaStreamWaitEvent(ctx_.stream, dma_ready_ev_[idx % ev_mod], 0));
+          }
+          const uint8_t* exp_ptr = cur_acq.vram_ptr;
+          const int m_e = exp_cnt[idx];
+          const int32_t* d_rows_e = static_cast<const int32_t*>(ws_.exp_tok_rows.p) + exp_off[idx];
+          const float* d_w_e = static_cast<const float*>(ws_.exp_weights.p) + exp_off[idx];
+          CUDA_CHECK(launch_gather_rows_f32(
+              static_cast<const float*>(ws_.x_norm.p), d_rows_e, m_e, dim,
+              static_cast<float*>(ws_.exp_in.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.gate_type, exp_ptr + lay.gate_off, static_cast<const float*>(ws_.exp_in.p),
+              m_e, inter_dim, dim, static_cast<float*>(ws_.exp_g.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.up_type, exp_ptr + lay.up_off, static_cast<const float*>(ws_.exp_in.p),
+              m_e, inter_dim, dim, static_cast<float*>(ws_.exp_u.p), ctx_.stream));
+          CUDA_CHECK(launch_clamp_swiglu_f32(
+              static_cast<const float*>(ws_.exp_g.p), static_cast<const float*>(ws_.exp_u.p),
+              m_e * inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.exp_h.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.down_type, exp_ptr + lay.down_off, static_cast<const float*>(ws_.exp_h.p),
+              m_e, dim, inter_dim, static_cast<float*>(ws_.exp_d.p), ctx_.stream));
+          CUDA_CHECK(launch_scatter_weighted_add_f32(
+              static_cast<const float*>(ws_.exp_d.p), d_rows_e, d_w_e, m_e, dim,
+              static_cast<float*>(ws_.moe_out.p), ctx_.stream));
+
+          if (idx + 1 < order.size()) {
+            cur_key = next_key;
+            cur_acq = next_acq;
+            cur_missed = next_missed;
+          }
+        }
+      } else {
+        for (size_t idx = 0; idx < order.size(); ++idx) {
+          const uint8_t* exp_ptr = acquire_routed_expert_device_ptr(li, order[idx]);
+          const int m_e = exp_cnt[idx];
+          const int32_t* d_rows_e = static_cast<const int32_t*>(ws_.exp_tok_rows.p) + exp_off[idx];
+          const float* d_w_e = static_cast<const float*>(ws_.exp_weights.p) + exp_off[idx];
+          CUDA_CHECK(launch_gather_rows_f32(
+              static_cast<const float*>(ws_.x_norm.p), d_rows_e, m_e, dim,
+              static_cast<float*>(ws_.exp_in.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.gate_type, exp_ptr + lay.gate_off, static_cast<const float*>(ws_.exp_in.p),
+              m_e, inter_dim, dim, static_cast<float*>(ws_.exp_g.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.up_type, exp_ptr + lay.up_off, static_cast<const float*>(ws_.exp_in.p),
+              m_e, inter_dim, dim, static_cast<float*>(ws_.exp_u.p), ctx_.stream));
+          CUDA_CHECK(launch_clamp_swiglu_f32(
+              static_cast<const float*>(ws_.exp_g.p), static_cast<const float*>(ws_.exp_u.p),
+              m_e * inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.exp_h.p), ctx_.stream));
+          CUDA_CHECK(launch_ggml_linear_f32(
+              lay.down_type, exp_ptr + lay.down_off, static_cast<const float*>(ws_.exp_h.p),
+              m_e, dim, inter_dim, static_cast<float*>(ws_.exp_d.p), ctx_.stream));
+          CUDA_CHECK(launch_scatter_weighted_add_f32(
+              static_cast<const float*>(ws_.exp_d.p), d_rows_e, d_w_e, m_e, dim,
+              static_cast<float*>(ws_.moe_out.p), ctx_.stream));
+        }
       }
     }
 
@@ -1307,8 +1562,11 @@ int DeepSeekGpuBackend::max_model_len() const { return options_.max_ctx; }
 std::string DeepSeekGpuBackend::offload_summary() const {
   const auto& p = host_store_.plan();
   std::ostringstream oss;
-  oss << "vram_dense_mb=" << (p.vram_dense_bytes / (1024 * 1024))
-      << ",vram_lru_slots=" << p.vram_lru_num_slots
+  oss << "vram_dense_mb=" << (p.vram_dense_bytes / (1024 * 1024));
+  if (p.vram_static_routed_bytes > 0) {
+    oss << ",vram_static_routed_mb=" << (p.vram_static_routed_bytes / (1024 * 1024));
+  }
+  oss << ",vram_lru_slots=" << p.vram_lru_num_slots
       << ",host_routed_mb=" << (p.host_routed_bytes / (1024 * 1024))
       << ",nvme_routed_mb=" << (p.nvme_routed_bytes / (1024 * 1024))
       << ",nvme_engram_mb=" << (p.nvme_engram_bytes / (1024 * 1024))
@@ -1545,21 +1803,24 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
                              : req.token_mask.subspan(static_cast<size_t>(pos), static_cast<size_t>(len));
     const bool fast_greedy = is_last_chunk && sampling.temperature <= 0.0f &&
                              sampling.banned_tokens.empty() && sampling.forced.empty();
-    run_chunk_forward(
-        *default_session_, tok_sp, mask_sp, pos,
-        /*compute_last_logits_only=*/is_last_chunk, {},
-        [&](int /*local_t*/, std::span<const float> logits) {
-          if (fast_greedy) {
-            CUDA_CHECK(launch_argmax_f32(static_cast<const float*>(ws_.logits_f32.p),
-                                         pack_.config.vocab_size,
-                                         static_cast<int32_t*>(ws_.argmax_i32.p), ctx_.stream));
-            CUDA_CHECK(cudaMemcpyAsync(&next_tok, ws_.argmax_i32.p, sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, ctx_.stream));
-            CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
-          } else {
+    if (fast_greedy) {
+      run_chunk_forward(
+          *default_session_, tok_sp, mask_sp, pos,
+          /*compute_last_logits_only=*/true, {}, {});
+      CUDA_CHECK(launch_argmax_f32(static_cast<const float*>(ws_.logits_f32.p),
+                                   pack_.config.vocab_size,
+                                   static_cast<int32_t*>(ws_.argmax_i32.p), ctx_.stream));
+      CUDA_CHECK(cudaMemcpyAsync(&next_tok, ws_.argmax_i32.p, sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, ctx_.stream));
+      CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
+    } else {
+      run_chunk_forward(
+          *default_session_, tok_sp, mask_sp, pos,
+          /*compute_last_logits_only=*/is_last_chunk, {},
+          [&](int /*local_t*/, std::span<const float> logits) {
             next_tok = sample_token_id(logits, sampling, rng);
-          }
-        });
+          });
+    }
     pos += len;
   }
   stats.prefill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count();
@@ -1590,21 +1851,24 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
     const std::array<int32_t, 1> in_arr = {emit_tok};
     const std::array<uint8_t, 1> m_arr = {1U};
     const bool fast_greedy = sampling.temperature <= 0.0f && sampling.banned_tokens.empty() && sampling.forced.empty();
-    run_chunk_forward(
-        *default_session_, in_arr, m_arr, pos,
-        /*compute_last_logits_only=*/true, {},
-        [&](int /*local_t*/, std::span<const float> logits) {
-          if (fast_greedy) {
-            CUDA_CHECK(launch_argmax_f32(static_cast<const float*>(ws_.logits_f32.p),
-                                         pack_.config.vocab_size,
-                                         static_cast<int32_t*>(ws_.argmax_i32.p), ctx_.stream));
-            CUDA_CHECK(cudaMemcpyAsync(&next_tok, ws_.argmax_i32.p, sizeof(int32_t),
-                                       cudaMemcpyDeviceToHost, ctx_.stream));
-            CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
-          } else {
+    if (fast_greedy) {
+      run_chunk_forward(
+          *default_session_, in_arr, m_arr, pos,
+          /*compute_last_logits_only=*/true, {}, {});
+      CUDA_CHECK(launch_argmax_f32(static_cast<const float*>(ws_.logits_f32.p),
+                                   pack_.config.vocab_size,
+                                   static_cast<int32_t*>(ws_.argmax_i32.p), ctx_.stream));
+      CUDA_CHECK(cudaMemcpyAsync(&next_tok, ws_.argmax_i32.p, sizeof(int32_t),
+                                 cudaMemcpyDeviceToHost, ctx_.stream));
+      CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
+    } else {
+      run_chunk_forward(
+          *default_session_, in_arr, m_arr, pos,
+          /*compute_last_logits_only=*/true, {},
+          [&](int /*local_t*/, std::span<const float> logits) {
             next_tok = sample_token_id(logits, sampling, rng);
-          }
-        });
+          });
+    }
     ++pos;
   }
 
@@ -1628,11 +1892,13 @@ std::size_t DeepSeekGpuBackend::last_eval_reused_tokens() const noexcept {
 
 DeepSeekPhase2Telemetry DeepSeekGpuBackend::telemetry() const {
   std::lock_guard<std::mutex> lock(exec_mu_);
+  harvest_dma_timers(/*wait_all=*/true);
   return telemetry_;
 }
 
 void DeepSeekGpuBackend::reset_telemetry() {
   std::lock_guard<std::mutex> lock(exec_mu_);
+  harvest_dma_timers(/*wait_all=*/true);
   csa_kept_tokens_sum_ = 0;
   csa_kept_tokens_samples_ = 0;
   telemetry_ = DeepSeekPhase2Telemetry{};

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <limits>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace ingine::model::deepseek {
@@ -85,6 +87,21 @@ bool compute_expert_slice_bytes(const GgufTensorInfo& info,
   }
   *out_per_expert_bytes = per_exp;
   return true;
+}
+
+void zero_expert_slot_padding(const DeepSeekLayerExpertLayout& lay, uint8_t* slot_ptr) noexcept {
+  if (lay.up_off > lay.gate_off + lay.gate_bytes) {
+    std::memset(slot_ptr + lay.gate_off + lay.gate_bytes, 0,
+                static_cast<size_t>(lay.up_off - (lay.gate_off + lay.gate_bytes)));
+  }
+  if (lay.down_off > lay.up_off + lay.up_bytes) {
+    std::memset(slot_ptr + lay.up_off + lay.up_bytes, 0,
+                static_cast<size_t>(lay.down_off - (lay.up_off + lay.up_bytes)));
+  }
+  if (lay.slot_bytes > lay.down_off + lay.down_bytes) {
+    std::memset(slot_ptr + lay.down_off + lay.down_bytes, 0,
+                static_cast<size_t>(lay.slot_bytes - (lay.down_off + lay.down_bytes)));
+  }
 }
 
 bool pread_fd_exact(int fd, uint64_t offset, uint64_t bytes, void* dst, std::string* err) {
@@ -489,7 +506,7 @@ bool build_deepseek_tier_placement_plan(const GgufPack& pack,
     plan.layer_experts.push_back(lay);
   }
 
-  // 2. Dynamic VRAM LRU slab capacity for routed experts.
+  // 2. Optional overflow static VRAM layer pinning + dynamic VRAM LRU slab capacity for routed experts.
   const uint64_t fixed_vram = plan.vram_dense_bytes + plan.vram_kv_workspace_bytes;
   if (fixed_vram >= opts.vram_budget_bytes || plan.vram_lru_slot_bytes == 0) {
     plan.feasible = false;
@@ -499,9 +516,39 @@ bool build_deepseek_tier_placement_plan(const GgufPack& pack,
     *out = std::move(plan);
     return true;
   }
-  const uint64_t lru_budget = opts.vram_budget_bytes - fixed_vram;
-  const uint64_t max_slots_fit = lru_budget / plan.vram_lru_slot_bytes;
+  uint64_t lru_budget = opts.vram_budget_bytes - fixed_vram;
   const uint64_t min_needed = std::max<uint64_t>(opts.min_lru_slots, static_cast<uint64_t>(cfg.num_experts_per_tok));
+  if (min_needed > std::numeric_limits<uint64_t>::max() / plan.vram_lru_slot_bytes ||
+      lru_budget / plan.vram_lru_slot_bytes < min_needed) {
+    plan.feasible = false;
+    plan.feasibility_reason =
+        "Insufficient VRAM headroom for min_lru_slots (" + std::to_string(lru_budget / plan.vram_lru_slot_bytes) +
+        " < " + std::to_string(min_needed) + ")";
+    *out = std::move(plan);
+    return true;
+  }
+  const uint64_t min_lru_bytes = min_needed * plan.vram_lru_slot_bytes;
+
+  if (opts.pin_overflow_layers_in_vram) {
+    uint64_t total_routed_bytes = 0;
+    for (const auto& lay : plan.layer_experts) {
+      total_routed_bytes += lay.slot_bytes * static_cast<uint64_t>(lay.n_experts);
+    }
+    uint64_t remaining_unpinned = total_routed_bytes;
+    for (auto& lay : plan.layer_experts) {
+      if (remaining_unpinned <= opts.host_ram_budget_bytes) break;
+      const uint64_t layer_packed_bytes = lay.slot_bytes * static_cast<uint64_t>(lay.n_experts);
+      if (plan.vram_static_routed_bytes + layer_packed_bytes + min_lru_bytes > lru_budget) break;
+      lay.placed_in_vram_static = true;
+      lay.vram_static_base_offset = plan.vram_static_routed_bytes;
+      plan.vram_static_routed_bytes += layer_packed_bytes;
+      plan.vram_static_expert_triples += static_cast<uint64_t>(lay.n_experts);
+      remaining_unpinned -= layer_packed_bytes;
+    }
+  }
+
+  const uint64_t remaining_lru_budget = lru_budget - plan.vram_static_routed_bytes;
+  const uint64_t max_slots_fit = remaining_lru_budget / plan.vram_lru_slot_bytes;
   if (max_slots_fit < min_needed) {
     plan.feasible = false;
     plan.feasibility_reason =
@@ -510,12 +557,18 @@ bool build_deepseek_tier_placement_plan(const GgufPack& pack,
     *out = std::move(plan);
     return true;
   }
-  plan.vram_lru_num_slots = std::min<uint64_t>(plan.total_expert_triples, max_slots_fit);
+  const uint64_t dynamic_triples = plan.total_expert_triples - plan.vram_static_expert_triples;
+  plan.vram_lru_num_slots = std::min<uint64_t>(dynamic_triples, max_slots_fit);
   plan.vram_lru_total_bytes = plan.vram_lru_num_slots * plan.vram_lru_slot_bytes;
-  plan.vram_total_planned_bytes = fixed_vram + plan.vram_lru_total_bytes;
+  plan.vram_total_planned_bytes = fixed_vram + plan.vram_static_routed_bytes + plan.vram_lru_total_bytes;
 
   // 3. Tier 1 Host RAM vs Tier 2 NVMe fallback for cold routed experts.
   for (auto& lay : plan.layer_experts) {
+    if (lay.placed_in_vram_static) {
+      lay.placed_in_host_ram = false;
+      lay.host_region_base_offset = 0ULL;
+      continue;
+    }
     const uint64_t layer_packed_bytes = lay.slot_bytes * static_cast<uint64_t>(lay.n_experts);
     if (plan.host_routed_bytes + layer_packed_bytes <= opts.host_ram_budget_bytes) {
       lay.placed_in_host_ram = true;
@@ -733,35 +786,101 @@ bool DeepSeekTieredHostStore::populate_routed_host_buffer(void* dst_host_buf,
   }
   auto* base = static_cast<uint8_t*>(dst_host_buf);
 
+  std::vector<const DeepSeekLayerExpertLayout*> host_layers;
+  host_layers.reserve(plan_.layer_experts.size());
   for (const auto& lay : plan_.layer_experts) {
-    if (!lay.placed_in_host_ram) continue;
-    const GgufTensorInfo* tg = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_gate_exps.weight"));
-    const GgufTensorInfo* tu = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_up_exps.weight"));
-    const GgufTensorInfo* td = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_down_exps.weight"));
-    if (!tg || !tu || !td) return fail_msg(err, "Missing routed expert tensors in populate");
+    if (lay.placed_in_host_ram) host_layers.push_back(&lay);
+  }
+  if (host_layers.empty()) return true;
 
-    for (int32_t e = 0; e < lay.n_experts; ++e) {
-      uint8_t* slot_ptr =
-          base + lay.host_region_base_offset + static_cast<uint64_t>(e) * lay.slot_bytes;
-      std::memset(slot_ptr, 0, static_cast<size_t>(lay.slot_bytes));
-      if (!pread_exact(tg->shard_index, tg->file_data_offset + static_cast<uint64_t>(e) * lay.gate_bytes,
-                       lay.gate_bytes, slot_ptr + lay.gate_off, err) ||
-          !pread_exact(tu->shard_index, tu->file_data_offset + static_cast<uint64_t>(e) * lay.up_bytes,
-                       lay.up_bytes, slot_ptr + lay.up_off, err) ||
-          !pread_exact(td->shard_index, td->file_data_offset + static_cast<uint64_t>(e) * lay.down_bytes,
-                       lay.down_bytes, slot_ptr + lay.down_off, err)) {
-        return false;
+  const size_t n_tasks = host_layers.size();
+  std::vector<std::string> task_errs(n_tasks);
+  std::vector<uint8_t> task_ok(n_tasks, 1U);
+  std::atomic<size_t> next_task{0};
+
+  const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+  const size_t n_workers = std::min<size_t>({n_tasks, size_t(8), static_cast<size_t>(hw)});
+
+  auto worker = [&]() {
+    while (true) {
+      const size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= n_tasks) break;
+      const DeepSeekLayerExpertLayout& lay = *host_layers[idx];
+      const GgufTensorInfo* tg = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_gate_exps.weight"));
+      const GgufTensorInfo* tu = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_up_exps.weight"));
+      const GgufTensorInfo* td = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_down_exps.weight"));
+      if (!tg || !tu || !td) {
+        task_errs[idx] = "Missing routed expert tensors in populate";
+        task_ok[idx] = 0U;
+        continue;
       }
+
+      std::string local_err;
+      for (int32_t e = 0; e < lay.n_experts; ++e) {
+        uint8_t* slot_ptr =
+            base + lay.host_region_base_offset + static_cast<uint64_t>(e) * lay.slot_bytes;
+        zero_expert_slot_padding(lay, slot_ptr);
+        if (!pread_exact(tg->shard_index, tg->file_data_offset + static_cast<uint64_t>(e) * lay.gate_bytes,
+                         lay.gate_bytes, slot_ptr + lay.gate_off, &local_err) ||
+            !pread_exact(tu->shard_index, tu->file_data_offset + static_cast<uint64_t>(e) * lay.up_bytes,
+                         lay.up_bytes, slot_ptr + lay.up_off, &local_err) ||
+            !pread_exact(td->shard_index, td->file_data_offset + static_cast<uint64_t>(e) * lay.down_bytes,
+                         lay.down_bytes, slot_ptr + lay.down_off, &local_err)) {
+          task_errs[idx] = std::move(local_err);
+          task_ok[idx] = 0U;
+          break;
+        }
+      }
+      // Release clean kernel page cache from the multi-hundred-GB shard read so HostRegion doesn't double RAM.
+      (void)::posix_fadvise(shard_fds_[tg->shard_index], static_cast<off_t>(tg->file_data_offset),
+                            static_cast<off_t>(tg->byte_size), POSIX_FADV_DONTNEED);
+      (void)::posix_fadvise(shard_fds_[tu->shard_index], static_cast<off_t>(tu->file_data_offset),
+                            static_cast<off_t>(tu->byte_size), POSIX_FADV_DONTNEED);
+      (void)::posix_fadvise(shard_fds_[td->shard_index], static_cast<off_t>(td->file_data_offset),
+                            static_cast<off_t>(td->byte_size), POSIX_FADV_DONTNEED);
     }
-    // Release clean kernel page cache from the multi-hundred-GB shard read so HostRegion doesn't double RAM.
-    (void)::posix_fadvise(shard_fds_[tg->shard_index], static_cast<off_t>(tg->file_data_offset),
-                          static_cast<off_t>(tg->byte_size), POSIX_FADV_DONTNEED);
-    (void)::posix_fadvise(shard_fds_[tu->shard_index], static_cast<off_t>(tu->file_data_offset),
-                          static_cast<off_t>(tu->byte_size), POSIX_FADV_DONTNEED);
-    (void)::posix_fadvise(shard_fds_[td->shard_index], static_cast<off_t>(td->file_data_offset),
-                          static_cast<off_t>(td->byte_size), POSIX_FADV_DONTNEED);
+  };
+
+  if (n_workers <= 1) {
+    worker();
+  } else {
+    std::vector<std::thread> threads;
+    threads.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) threads.emplace_back(worker);
+    for (auto& th : threads) th.join();
+  }
+
+  for (size_t i = 0; i < n_tasks; ++i) {
+    if (task_ok[i] == 0U) return fail_msg(err, task_errs[i]);
   }
   return true;
+}
+
+bool DeepSeekTieredHostStore::read_routed_expert_packed_from_disk(int32_t layer_idx,
+                                                                   int32_t expert_id,
+                                                                   void* dst_buf,
+                                                                   size_t dst_capacity,
+                                                                   std::string* err) const {
+  if (!initialized_) return fail_msg(err, "read_routed_expert_packed_from_disk: not initialized");
+  if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= plan_.layer_experts.size()) {
+    return fail_msg(err, "read_routed_expert_packed_from_disk: layer_idx out of range");
+  }
+  const auto& lay = plan_.layer_experts[static_cast<size_t>(layer_idx)];
+  if (expert_id < 0 || expert_id >= lay.n_experts) {
+    return fail_msg(err, "read_routed_expert_packed_from_disk: expert_id out of range");
+  }
+  if (!dst_buf || dst_capacity < lay.slot_bytes) {
+    return fail_msg(err, "read_routed_expert_packed_from_disk: destination capacity too small");
+  }
+
+  auto* out = static_cast<uint8_t*>(dst_buf);
+  zero_expert_slot_padding(lay, out);
+  return pread_routed_expert_matrix(blk_name(layer_idx, "ffn_gate_exps.weight"), expert_id,
+                                    lay.gate_bytes, out + lay.gate_off, err) &&
+         pread_routed_expert_matrix(blk_name(layer_idx, "ffn_up_exps.weight"), expert_id,
+                                    lay.up_bytes, out + lay.up_off, err) &&
+         pread_routed_expert_matrix(blk_name(layer_idx, "ffn_down_exps.weight"), expert_id,
+                                    lay.down_bytes, out + lay.down_off, err);
 }
 
 bool DeepSeekTieredHostStore::fetch_routed_expert_packed(int32_t layer_idx,
@@ -793,14 +912,7 @@ bool DeepSeekTieredHostStore::fetch_routed_expert_packed(int32_t layer_idx,
     return true;
   }
 
-  auto* out = static_cast<uint8_t*>(dst_buf);
-  std::memset(out, 0, static_cast<size_t>(lay.slot_bytes));
-  if (!pread_routed_expert_matrix(blk_name(layer_idx, "ffn_gate_exps.weight"), expert_id,
-                                  lay.gate_bytes, out + lay.gate_off, err) ||
-      !pread_routed_expert_matrix(blk_name(layer_idx, "ffn_up_exps.weight"), expert_id,
-                                  lay.up_bytes, out + lay.up_off, err) ||
-      !pread_routed_expert_matrix(blk_name(layer_idx, "ffn_down_exps.weight"), expert_id,
-                                  lay.down_bytes, out + lay.down_off, err)) {
+  if (!read_routed_expert_packed_from_disk(layer_idx, expert_id, dst_buf, dst_capacity, err)) {
     return false;
   }
   if (out_from_host_ram) *out_from_host_ram = false;

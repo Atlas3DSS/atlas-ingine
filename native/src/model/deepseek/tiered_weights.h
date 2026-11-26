@@ -35,6 +35,7 @@ struct DeepSeekPlacementOptions {
   bool allow_routed_nvme_mmap = true;
   bool allow_engram_nvme_mmap = true;
   bool advise_engram_random = true;
+  bool pin_overflow_layers_in_vram = false;
 };
 
 struct DeepSeekLayerExpertLayout {
@@ -52,6 +53,8 @@ struct DeepSeekLayerExpertLayout {
   uint64_t up_off = 0;
   uint64_t down_off = 0;
   uint64_t slot_bytes = 0;  // Padded per-(layer, expert) triple size in this layer
+  bool placed_in_vram_static = false;
+  uint64_t vram_static_base_offset = 0;
   bool placed_in_host_ram = false;
   uint64_t host_region_base_offset = 0;
 };
@@ -71,6 +74,7 @@ struct DeepSeekTierPlacementPlan {
 
   uint64_t vram_dense_bytes = 0;
   uint64_t vram_kv_workspace_bytes = 0;
+  uint64_t vram_static_routed_bytes = 0;
   uint64_t vram_lru_slot_bytes = 0;
   uint64_t vram_lru_num_slots = 0;
   uint64_t vram_lru_total_bytes = 0;
@@ -80,6 +84,7 @@ struct DeepSeekTierPlacementPlan {
   uint64_t nvme_routed_bytes = 0;
   uint64_t nvme_engram_bytes = 0;
   uint64_t total_expert_triples = 0;
+  uint64_t vram_static_expert_triples = 0;
   uint64_t host_expert_triples = 0;
   uint64_t nvme_expert_triples = 0;
 
@@ -130,6 +135,13 @@ class DeepSeekTieredHostStore {
   bool populate_routed_host_buffer(void* dst_host_buf,
                                    size_t dst_bytes,
                                    std::string* err);
+
+  // Reads one `(layer_idx, expert_id)` triple packed as [gate | up | down] directly from shard FDs.
+  bool read_routed_expert_packed_from_disk(int32_t layer_idx,
+                                           int32_t expert_id,
+                                           void* dst_buf,
+                                           size_t dst_capacity,
+                                           std::string* err) const;
 
   // Copies one `(layer_idx, expert_id)` triple packed as [gate | up | down] at layer offsets into
   // `dst_buf` (`dst_capacity >= layout.slot_bytes`), reading from `opt_host_buf` when resident or

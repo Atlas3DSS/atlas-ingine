@@ -534,9 +534,11 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
 
 int main(int argc, char** argv) {
   std::string mode = "synthetic-selfcheck";
-  std::string model_dir, pins_json, pin_key, tokenizer_path, prompts_path, ref_bin, ref_sha, answers_jsonl, json_out;
+  std::string model_dir, pins_json, pin_key, tokenizer_path, prompts_path, ref_bin, ref_sha, answers_jsonl, json_out,
+      prompt30_out;
   double vram_gib = 95.0, host_gib = 500.0, kv_reserve_gib = 12.0;
   int max_ctx = 32768, prefill_chunk = 256;
+  bool pin_overflow_vram_layers = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -551,6 +553,8 @@ int main(int argc, char** argv) {
     else if (a == "--ref-sha256" && need_s(&ref_sha)) {}
     else if (a == "--answers-jsonl" && need_s(&answers_jsonl)) {}
     else if (a == "--json-out" && need_s(&json_out)) {}
+    else if (a == "--prompt30-out" && need_s(&prompt30_out)) {}
+    else if (a == "--pin-overflow-vram-layers") { pin_overflow_vram_layers = true; }
     else if (a == "--vram-budget-gib" && i + 1 < argc) vram_gib = std::atof(argv[++i]);
     else if (a == "--host-ram-budget-gib" && i + 1 < argc) host_gib = std::atof(argv[++i]);
     else if (a == "--kv-reserve-gib" && i + 1 < argc) kv_reserve_gib = std::atof(argv[++i]);
@@ -663,16 +667,21 @@ int main(int argc, char** argv) {
   gcfg.placement.vram_budget_bytes = static_cast<uint64_t>(vram_gib * static_cast<double>(1ULL << 30));
   gcfg.placement.host_ram_budget_bytes = static_cast<uint64_t>(host_gib * static_cast<double>(1ULL << 30));
   gcfg.placement.kv_workspace_reserve_bytes = static_cast<uint64_t>(kv_reserve_gib * static_cast<double>(1ULL << 30));
+  gcfg.placement.pin_overflow_layers_in_vram = pin_overflow_vram_layers;
   ingine::model::RuntimeOptions ropts;
   ropts.max_ctx = max_ctx;
   ropts.prefill_chunk = prefill_chunk;
 
+  std::cout << "[phase 0/4] Loading verified backend & tier placement..." << std::endl;
   DeepSeekGpuBackend backend(pack, ropts, DeepSeekBackendProfileOptions{}, gcfg);
+  std::cout << "[phase 0/4] Placement: " << backend.offload_summary() << std::endl;
   std::vector<DeepSeekGate2RowStatus> rows;
   rows.push_back({"model_pins_and_tier_placement", "pass", true,
                   static_cast<double>(backend.placement_plan().vram_lru_num_slots), backend.offload_summary()});
 
   // 1. Cross-engine prefill + 16-step decode logit parity against verified DS41REFv1.
+  std::cout << "[phase 1/4] Cross-engine prefill + 16-step decode logit parity (" << ref_bundle.records.size()
+            << " records)..." << std::endl;
   double min_cos = 1.0, max_kl = 0.0, max_abs = 0.0;
   size_t near_tie_steps = 0;
   bool parity_ok = !ref_bundle.records.empty() && (diag || ref_bundle.records.size() == 30);
@@ -757,6 +766,7 @@ int main(int argc, char** argv) {
                              : parity_fail_reason)});
 
   // 2. Prefix checkpoint + truncation bitlock on real chunk-aligned p01 extension.
+  std::cout << "[phase 2/4] Prefix checkpoint + truncation bitlock (ck_len=" << prefill_chunk << ")..." << std::endl;
   CheckpointProofResult ck_proof{};
   std::string ck_err;
   if (!ref_bundle.records.empty()) {
@@ -784,6 +794,17 @@ int main(int argc, char** argv) {
   nlohmann::ordered_json prompt30_results = nlohmann::ordered_json::array();
   int completed_and_matched = 0;
   if (!diag) {
+    std::cout << "[phase 3/4] Running 30-prompt full greedy eval (max 1200 tokens)..." << std::endl;
+    std::ofstream p30_ofs;
+    if (!prompt30_out.empty()) {
+      const fs::path p30p(prompt30_out);
+      if (p30p.has_parent_path()) fs::create_directories(p30p.parent_path());
+      p30_ofs.open(prompt30_out, std::ios::binary | std::ios::trunc);
+      if (!p30_ofs.is_open()) {
+        std::cerr << "[FAIL] Cannot open --prompt30-out: " << prompt30_out << "\n";
+        return 1;
+      }
+    }
     for (size_t i = 0; i < prompts.size() && i < answers.size(); ++i) {
       DeepSeekMessage msg;
       msg.role = "user";
@@ -800,28 +821,55 @@ int main(int argc, char** argv) {
       ingine::model::Sampling sm;
       sm.temperature = 0.0f;
       const std::vector<int32_t> eos_stops = {pack.config.eos_token_id};
-      backend.generate(pids, 1200, sm, eos_stops, [&](std::span<const int32_t> ts) {
+      const auto gstats = backend.generate(pids, 1200, sm, eos_stops, [&](std::span<const int32_t> ts) {
         gen.insert(gen.end(), ts.begin(), ts.end());
         return true;
       });
       const bool ended_eos = (!gen.empty() && gen.back() == pack.config.eos_token_id);
       const std::string finish_reason = ended_eos ? "stop" : "length";
       const std::string decoded = tok.decode(gen, /*skip_special_tokens=*/true);
+      const std::string& exp_content = answers[i].content;
+      size_t common_prefix = 0;
+      while (common_prefix < decoded.size() && common_prefix < exp_content.size() &&
+             decoded[common_prefix] == exp_content[common_prefix]) {
+        ++common_prefix;
+      }
+      const std::string got_sha = sha256_bytes(decoded.data(), decoded.size());
+      const std::string base_sha = sha256_bytes(exp_content.data(), exp_content.size());
       const int64_t n_content = static_cast<int64_t>(gen.size()) - (ended_eos ? 1LL : 0LL);
       const bool count_ok = (static_cast<int64_t>(gen.size()) == answers[i].completion_tokens) ||
                             (n_content == answers[i].completion_tokens);
-      const bool text_ok = (!gen.empty() && !decoded.empty() && decoded == answers[i].content &&
+      const bool text_ok = (!gen.empty() && !decoded.empty() && decoded == exp_content &&
                             finish_reason == answers[i].finish_reason && count_ok);
       if (text_ok) ++completed_and_matched;
-      prompt30_results.push_back({
+      nlohmann::ordered_json item = {
           {"id", prompts[i].id},
           {"prompt_tokens", pids.size()},
+          {"baseline_prompt_tokens", answers[i].prompt_tokens},
           {"generated_tokens", gen.size()},
+          {"content_tokens", n_content},
           {"baseline_completion_tokens", answers[i].completion_tokens},
           {"finish_reason", finish_reason},
           {"baseline_finish_reason", answers[i].finish_reason},
+          {"decode_seconds", gstats.decode_seconds},
+          {"got_chars", decoded.size()},
+          {"baseline_chars", exp_content.size()},
+          {"common_prefix_chars", common_prefix},
+          {"got_sha256", got_sha},
+          {"baseline_sha256", base_sha},
           {"exact_text_match", text_ok},
-      });
+      };
+      prompt30_results.push_back(item);
+      if (p30_ofs.is_open()) {
+        nlohmann::ordered_json full_rec = item;
+        full_rec["content"] = decoded;
+        p30_ofs << full_rec.dump() << "\n";
+        p30_ofs.flush();
+      }
+      std::cout << "[prompt30] " << (i + 1) << "/" << prompts.size() << " id=" << prompts[i].id
+                << " gen=" << gen.size() << " base=" << answers[i].completion_tokens
+                << " match=" << (text_ok ? "true" : "false")
+                << " common_prefix=" << common_prefix << "/" << exp_content.size() << std::endl;
     }
     const bool p30_ok = (completed_and_matched == 30);
     rows.push_back({"prompt30_greedy_eval", p30_ok ? "pass" : "fail", p30_ok,
@@ -832,6 +880,8 @@ int main(int argc, char** argv) {
   }
 
   // 4. 20k+ CSA candidate selection end-to-end with finite full-vocab output & observed keep bound.
+  std::cout << "[phase 4/4] CSA candidate selection 20k (max_ctx=" << max_ctx
+            << ", prefill_chunk=" << prefill_chunk << ")..." << std::endl;
   bool csa20k_ok = false;
   std::string csa_detail = "diagnostic skip";
   if (!diag && max_ctx >= 20480 && !ref_bundle.records.empty()) {
@@ -890,6 +940,7 @@ int main(int argc, char** argv) {
   if (!json_out.empty()) {
     nlohmann::ordered_json rep;
     rep["mode"] = mode;
+    rep["report_scope"] = diag ? "diagnostic_incomplete" : "full_model_qualification";
     rep["coverage_status"] = cov.coverage_status;
     rep["all_passed"] = cov.all_passed;
     rep["qualification_passed"] = cov.qualification_passed;
@@ -906,6 +957,9 @@ int main(int argc, char** argv) {
         {"vram_budget_gib", vram_gib},
         {"host_ram_budget_gib", host_gib},
         {"kv_reserve_gib", kv_reserve_gib},
+        {"pin_overflow_vram_layers", pin_overflow_vram_layers},
+        {"max_ctx", max_ctx},
+        {"prefill_chunk", prefill_chunk},
     };
     rep["checkpoint_proof"] = {
         {"reused_tokens", ck_proof.reused_tokens},

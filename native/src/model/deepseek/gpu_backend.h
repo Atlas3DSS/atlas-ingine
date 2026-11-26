@@ -33,7 +33,7 @@ struct DeepSeekGpuRuntimeConfig {
   int prefill_chunk = 256;
   bool pin_host_region = true;
   bool require_verified_pack = true;
-  int bounce_ring_slots = 4;
+  int bounce_ring_slots = 8;
   int prewarm_experts_per_layer = 0;
 };
 
@@ -257,6 +257,8 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
                                 std::span<const std::uint8_t> token_mask) const;
   void upload_static_weights_and_alloc();
   void prewarm_lru_slab();
+  void enqueue_expert_dma(int layer_idx, int expert_id, uint8_t* dst_vram, cudaEvent_t ready_ev);
+  void harvest_dma_timers(bool wait_all) const;
   const uint8_t* acquire_routed_expert_device_ptr(int layer_idx, int expert_id);
   bool run_chunk_forward(DeepSeekGpuSession& sess,
                          std::span<const std::int32_t> chunk_tokens,
@@ -279,12 +281,18 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   ingine::DeviceContext ctx_;
   DeepSeekTieredHostStore host_store_;
   ingine::HostRegion host_region_;
+  ingine::DeviceBuffer d_static_routed_;
   ingine::VramLruSlab lru_slab_;
   ingine::PinnedBounceRing bounce_ring_;
   ingine::TieredDmaStream dma_;
   cudaEvent_t compute_done_ev_ = nullptr;
-  cudaEvent_t dma_start_ev_ = nullptr;
-  cudaEvent_t dma_stop_ev_ = nullptr;
+  static constexpr int kDmaTimerSlots = 64;
+  cudaEvent_t dma_t_start_[kDmaTimerSlots]{};
+  cudaEvent_t dma_t_stop_[kDmaTimerSlots]{};
+  mutable bool dma_t_pending_[kDmaTimerSlots]{};
+  int dma_t_cursor_ = 0;
+  std::vector<cudaEvent_t> dma_ready_ev_;
+  std::vector<uint32_t> expert_hit_freq_;
 
   GgmlType tok_emb_type_ = GgmlType::BF16;
   GgmlType output_type_ = GgmlType::BF16;
@@ -293,6 +301,8 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   ingine::DeviceBuffer d_cos_swa_, d_sin_swa_, d_cos_cmp_, d_sin_cmp_;
   std::vector<LayerDenseGpu> d_layers_;
   ScratchBuffers ws_;
+  ingine::MappedHostBuffer h_exp_tok_rows_;
+  ingine::MappedHostBuffer h_exp_weights_;
   std::vector<uint8_t> h_bounce_staging_;
   std::vector<float> h_logits_staging_;
 
@@ -303,7 +313,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   uint64_t total_vram_ = 0;
   uint64_t csa_kept_tokens_sum_ = 0;
   uint64_t csa_kept_tokens_samples_ = 0;
-  DeepSeekPhase2Telemetry telemetry_;
+  mutable DeepSeekPhase2Telemetry telemetry_;
 
   std::unique_ptr<DeepSeekGpuSession> default_session_;
   bool default_session_in_use_ = false;

@@ -129,7 +129,7 @@ void test_synthetic_multishard_and_oracle() {
     REQUIRE(build_deepseek_tier_placement_plan(pack_a, tight_vram, true, &plan, &err));
     REQUIRE(!plan.feasible);
 
-    // Force tight Host RAM -> spills routed experts to NVMe pread/mmap when allowed.
+    // Force tight Host RAM -> spills routed experts to NVMe pread/mmap when allowed, or pins early layers in VRAM.
     DeepSeekPlacementOptions spill_opts = opts;
     spill_opts.host_ram_budget_bytes = 1ULL;
     spill_opts.allow_routed_nvme_mmap = false;
@@ -140,7 +140,28 @@ void test_synthetic_multishard_and_oracle() {
     REQUIRE(plan.feasible);
     REQUIRE(plan.nvme_expert_triples == 32);
 
-    // Host store: HostRegion population vs NVMe pread byte-for-byte parity.
+    DeepSeekPlacementOptions pin_opts = opts;
+    pin_opts.pin_overflow_layers_in_vram = true;
+    pin_opts.host_ram_budget_bytes = plan.layer_experts[0].slot_bytes * 8ULL * 2ULL + 1024ULL;
+    REQUIRE(build_deepseek_tier_placement_plan(pack_a, pin_opts, true, &plan, &err));
+    REQUIRE(plan.feasible);
+    REQUIRE(plan.vram_static_expert_triples == 16);
+    REQUIRE(plan.host_expert_triples == 16);
+    REQUIRE(plan.nvme_expert_triples == 0);
+
+    // Verify incremental SHA-256 long-buffer fast block loop vs reference short-chunk update.
+    {
+      std::string payload(5123, '\0');
+      for (size_t k = 0; k < payload.size(); ++k) payload[k] = static_cast<char>((k * 131 + 17) & 0xFF);
+      IncrementalSha256 s_one, s_chunked;
+      s_one.update(payload.data(), payload.size());
+      for (size_t pos = 0, step = 13; pos < payload.size(); pos += step, step = (step % 79) + 1) {
+        s_chunked.update(payload.data() + pos, std::min(step, payload.size() - pos));
+      }
+      REQUIRE(s_one.finish() == s_chunked.finish());
+    }
+
+    // Host store: HostRegion parallel population vs NVMe pread byte-for-byte parity.
     DeepSeekTieredHostStore store_host, store_nvme;
     opts.host_ram_budget_bytes = plan.layer_experts[0].slot_bytes * 8 * 2 + 1024ULL;  // layers 0..1 in RAM, 2..3 NVMe
     REQUIRE(store_host.init(pack_a, opts, true, &err));
@@ -153,14 +174,17 @@ void test_synthetic_multishard_and_oracle() {
 
     std::vector<uint8_t> slot_a(store_host.plan().vram_lru_slot_bytes);
     std::vector<uint8_t> slot_b(store_nvme.plan().vram_lru_slot_bytes);
+    std::vector<uint8_t> slot_c(store_nvme.plan().vram_lru_slot_bytes);
     for (int l = 0; l < 4; ++l) {
       for (int e = 0; e < 8; ++e) {
         bool from_ram_a = false, from_ram_b = false;
         REQUIRE(store_host.fetch_routed_expert_packed(l, e, h_buf.data(), h_buf.size(), slot_a.data(), slot_a.size(), &from_ram_a, &err));
         REQUIRE(store_nvme.fetch_routed_expert_packed(l, e, nullptr, 0, slot_b.data(), slot_b.size(), &from_ram_b, &err));
+        REQUIRE(store_nvme.read_routed_expert_packed_from_disk(l, e, slot_c.data(), slot_c.size(), &err));
         REQUIRE(from_ram_a == (l < 2));
         REQUIRE(!from_ram_b);
         REQUIRE(slot_a == slot_b);
+        REQUIRE(slot_a == slot_c);
       }
     }
 
@@ -334,7 +358,7 @@ void test_real_parent_gguf_placements_and_pins() {
       REQUIRE(tok.load_file(tok_path.string(), &err));
       REQUIRE(tok.vocab_size() == 129280);
 
-      for (size_t i = 0; i < 5; ++i) {
+      for (size_t i = 0; i < prompts.size(); ++i) {
         DeepSeekMessage msg;
         msg.role = "user";
         msg.content = prompts[i].prompt;
@@ -343,12 +367,27 @@ void test_real_parent_gguf_placements_and_pins() {
         eo.add_default_bos_token = true;
         std::string rendered;
         REQUIRE(encode_messages({msg}, eo, &rendered, &err));
+        const std::string expected_fmt =
+            std::string("<｜begin▁of▁sentence｜><｜User｜>") + prompts[i].prompt + "<｜Assistant｜></think>";
+        REQUIRE(rendered == expected_fmt);
         std::vector<int32_t> ids;
         REQUIRE(tok.encode(rendered, &ids, &err, false));
-        std::cout << "  " << prompts[i].id << " encoded_tokens=" << ids.size()
-                  << " answers-Q8.usage.prompt_tokens=" << answers[i].prompt_tokens << "\n";
+        const std::string roundtrip_answer_tok_check = tok.decode(ids, false);
+        REQUIRE(roundtrip_answer_tok_check == rendered);
+        if (i < 5 || static_cast<int64_t>(ids.size()) != answers[i].prompt_tokens) {
+          std::cout << "  " << prompts[i].id << " encoded_tokens=" << ids.size()
+                    << " answers-Q8.usage.prompt_tokens=" << answers[i].prompt_tokens << "\n";
+        }
         REQUIRE(static_cast<int64_t>(ids.size()) == answers[i].prompt_tokens);
+
+        // Also check answers-Q8 content round-trips non-empty through DeepSeekTokenizer.
+        std::vector<int32_t> ans_ids;
+        REQUIRE(tok.encode(answers[i].content, &ans_ids, &err, false));
+        const std::string decoded_ans = tok.decode(ans_ids, true);
+        REQUIRE(!ans_ids.empty());
+        REQUIRE(decoded_ans == answers[i].content);
       }
+      std::cout << "  Verified ALL 30/30 prompts.jsonl chat format + prompt_tokens + answers-Q8.jsonl decode round-trip!\n";
     }
   }
 
@@ -359,15 +398,17 @@ void test_real_parent_gguf_placements_and_pins() {
     }
     GgufPack pack;
     REQUIRE(load_gguf_pack(dir.string(), &pack, &err));
+    std::cout << "  [" << label << "] weight_manifest_sha256=" << pack.weight_manifest_sha256 << "\n";
     DeepSeekPlacementOptions opts_fail;
     DeepSeekTierPlacementPlan plan;
     REQUIRE(!build_deepseek_tier_placement_plan(pack, opts_fail, /*require_verified_pack=*/true, &plan, &err));
 
-    struct Sku { const char* name; uint64_t vram_gib; uint64_t host_gib; uint64_t kv_gib; };
+    struct Sku { const char* name; uint64_t vram_gib; uint64_t host_gib; uint64_t kv_gib; bool pin_vram; };
     const Sku skus[] = {
-        {"RTX_PRO_6000_96G", 95, 512, 12},
-        {"RTX_PRO_6000_96G_220G_RAM", 95, 220, 12},
-        {"A40_46G_Vast", 45, 500, 8},
+        {"RTX_PRO_6000_96G", 92, 275, 12, false},
+        {"RTX_PRO_6000_96G_212G_RAM_PIN", 92, 212, 12, true},
+        {"RTX_PRO_6000_96G_220G_RAM_SPILL", 95, 220, 12, false},
+        {"A40_43G_320G_RAM", 43, 320, 8, false},
     };
     for (const auto& sku : skus) {
       DeepSeekPlacementOptions o;
@@ -375,9 +416,11 @@ void test_real_parent_gguf_placements_and_pins() {
       o.host_ram_budget_bytes = sku.host_gib * (1ULL << 30);
       o.kv_workspace_reserve_bytes = sku.kv_gib * (1ULL << 30);
       o.min_lru_slots = 16;
+      o.pin_overflow_layers_in_vram = sku.pin_vram;
       REQUIRE(build_deepseek_tier_placement_plan(pack, o, /*require_verified_pack=*/false, &plan, &err));
       std::cout << "  [" << label << " @ " << sku.name << "] feasible=" << (plan.feasible ? "true" : "false")
                 << " vram_dense_gb=" << (plan.vram_dense_bytes / 1e9)
+                << " vram_static_routed_gb=" << (plan.vram_static_routed_bytes / 1e9)
                 << " lru_slots=" << plan.vram_lru_num_slots
                 << " slot_mb=" << (plan.vram_lru_slot_bytes / 1e6)
                 << " host_routed_gb=" << (plan.host_routed_bytes / 1e9)
@@ -385,6 +428,9 @@ void test_real_parent_gguf_placements_and_pins() {
                 << " nvme_engram_gb=" << (plan.nvme_engram_bytes / 1e9) << "\n";
       REQUIRE(plan.feasible);
       REQUIRE(plan.nvme_engram_bytes > (100ULL << 30));
+      if (sku.pin_vram || sku.host_gib >= 275) {
+        REQUIRE(plan.nvme_routed_bytes == 0);
+      }
     }
   };
   check_real_pack("mrfakename-Q8_0", "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0");
