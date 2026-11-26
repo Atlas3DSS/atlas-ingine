@@ -399,10 +399,15 @@ void test_metrics_coverage_and_telemetry() {
     REQUIRE(exact.passed_strict_bitlock && exact.passed_cross_engine && exact.argmax_exact);
   }
   {
-    // Near tie (< 1e-3 margin) flipping argmax still passes cross_engine when flagged near_tie.
-    const std::vector<float> got_tie = {4.9994f, 4.9996f, 1.0f, -2.0f};
-    auto cmp = compare_logit_distributions(got_tie, ref);
-    REQUIRE(!cmp.argmax_exact && cmp.near_tie_flagged && cmp.passed_cross_engine);
+    // Near tie (< 1e-3 margin) flipping argmax MUST fail passed_cross_engine while flagging near_tie_flagged.
+    const std::vector<float> got_tie_flip = {4.9994f, 4.9996f, 1.0f, -2.0f};
+    auto cmp_flip = compare_logit_distributions(got_tie_flip, ref);
+    REQUIRE(!cmp_flip.argmax_exact && cmp_flip.near_tie_flagged && !cmp_flip.passed_cross_engine);
+
+    // Near tie with matching argmax passes and flags near_tie_flagged separately.
+    const std::vector<float> got_tie_same = {4.9998f, 4.9994f, 1.0f, -2.0f};
+    auto cmp_same = compare_logit_distributions(got_tie_same, ref);
+    REQUIRE(cmp_same.argmax_exact && cmp_same.near_tie_flagged && cmp_same.passed_cross_engine);
   }
   {
     // NaN fails closed.
@@ -418,17 +423,44 @@ void test_metrics_coverage_and_telemetry() {
   }
 
   // Gate 2 coverage contract.
-  std::vector<DeepSeekGate2RowStatus> rows;
-  for (const auto& name : deepseek_gate2_required_row_names()) {
-    rows.push_back({name, "pass", true, 1.0, "ok"});
-  }
-  auto q = evaluate_deepseek_gate2_coverage(rows, /*diagnostic_mode=*/false, /*model_pins_verified=*/true);
+  auto make_full_rows = [](double prompt30_m, double csa20k_m) {
+    std::vector<DeepSeekGate2RowStatus> out;
+    for (const auto& name : deepseek_gate2_required_row_names()) {
+      double m = 1.0;
+      if (name == "prompt30_greedy_eval") m = prompt30_m;
+      else if (name == "csa_candidate_selection_20k") m = csa20k_m;
+      out.push_back({name, "pass", true, m, "ok"});
+    }
+    return out;
+  };
+  const auto full_rows = make_full_rows(30.0, 20480.0);
+  auto q = evaluate_deepseek_gate2_coverage(full_rows, /*diagnostic_mode=*/false, /*model_pins_verified=*/true);
   REQUIRE(q.qualification_passed && q.coverage_status == "complete_qualified");
 
-  auto d = evaluate_deepseek_gate2_coverage(rows, /*diagnostic_mode=*/true, /*model_pins_verified=*/true);
-  REQUIRE(!d.qualification_passed && d.coverage_status == "incomplete_diagnostic");
+  // Full qualification MUST reject incomplete prompt30 count (metric == 1) or context < 20480.
+  auto bad_p30 = evaluate_deepseek_gate2_coverage(
+      make_full_rows(1.0, 20480.0), /*diagnostic_mode=*/false, /*model_pins_verified=*/true);
+  REQUIRE(!bad_p30.qualification_passed && bad_p30.coverage_status == "failed");
+  auto bad_csa = evaluate_deepseek_gate2_coverage(
+      make_full_rows(30.0, 16384.0), /*diagnostic_mode=*/false, /*model_pins_verified=*/true);
+  REQUIRE(!bad_csa.qualification_passed && bad_csa.coverage_status == "failed");
 
-  auto up = evaluate_deepseek_gate2_coverage(rows, /*diagnostic_mode=*/false, /*model_pins_verified=*/false);
+  auto d = evaluate_deepseek_gate2_coverage(full_rows, /*diagnostic_mode=*/true, /*model_pins_verified=*/true);
+  REQUIRE(!d.qualification_passed && d.all_passed && d.coverage_status == "incomplete_diagnostic");
+
+  // Diagnostic mode with skipped prompt30 row stays incomplete_diagnostic with all_passed=true.
+  std::vector<DeepSeekGate2RowStatus> synth_rows = full_rows;
+  for (auto& r : synth_rows) {
+    if (r.name == "prompt30_greedy_eval") {
+      r.status = "skipped_diagnostic";
+      r.passed = false;
+      r.metric = 0.0;
+    }
+  }
+  auto ds = evaluate_deepseek_gate2_coverage(synth_rows, /*diagnostic_mode=*/true, /*model_pins_verified=*/true);
+  REQUIRE(!ds.qualification_passed && ds.all_passed && ds.coverage_status == "incomplete_diagnostic");
+
+  auto up = evaluate_deepseek_gate2_coverage(full_rows, /*diagnostic_mode=*/false, /*model_pins_verified=*/false);
   REQUIRE(!up.qualification_passed && up.coverage_status == "failed");
 
   // Telemetry 18 keys check.

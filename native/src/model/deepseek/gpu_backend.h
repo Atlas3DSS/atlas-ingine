@@ -177,6 +177,8 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
 
   // Phase 2 explicit checkpoint & observability APIs.
   std::size_t save_session_checkpoint(int slot = 0);
+  bool last_eval_restored_checkpoint() const noexcept;
+  std::size_t last_eval_reused_tokens() const noexcept;
   DeepSeekPhase2Telemetry telemetry() const;
   void reset_telemetry();
   const DeepSeekTierPlacementPlan& placement_plan() const noexcept { return host_store_.plan(); }
@@ -305,6 +307,8 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
 
   std::unique_ptr<DeepSeekGpuSession> default_session_;
   bool default_session_in_use_ = false;
+  bool last_eval_restored_checkpoint_ = false;
+  std::size_t last_eval_reused_tokens_ = 0;
 };
 
 }  // namespace ingine::model::deepseek
