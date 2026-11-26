@@ -44,13 +44,15 @@ target_link_libraries(deepseek_extract_gate1_slice
 target_compile_features(deepseek_extract_gate1_slice PRIVATE cxx_std_20)
 target_compile_options(deepseek_extract_gate1_slice PRIVATE ${INGINE_ORACLE_FLAGS})
 
-ingine_add_test(NAME deepseek_gpu_gate1
-  SOURCES test_deepseek_gpu_gate1.cpp
-  LIBS ingine_model_deepseek_cuda ingine_model_deepseek_host ingine_core nlohmann_json::nlohmann_json
-  LABELS deepseek phase1
-  GPU
-  ORACLE
-  TIMEOUT 900)
+if(INGINE_BACKEND STREQUAL "CUDA")
+  ingine_add_test(NAME deepseek_gpu_gate1
+    SOURCES test_deepseek_gpu_gate1.cpp
+    LIBS ingine_model_deepseek_cuda ingine_model_deepseek_host ingine_core nlohmann_json::nlohmann_json
+    LABELS deepseek phase1
+    GPU
+    ORACLE
+    TIMEOUT 900)
+endif()
 
 ingine_add_test(NAME deepseek_phase2_cpu_prep
   SOURCES test_deepseek_phase2_cpu_prep.cpp
@@ -59,10 +61,12 @@ ingine_add_test(NAME deepseek_phase2_cpu_prep
   ORACLE
   TIMEOUT 300)
 
-ingine_add_test(NAME deepseek_gpu_gate2
-  SOURCES test_deepseek_gpu_gate2.cpp
-  LIBS ingine_model_deepseek_cuda ingine_model_deepseek_host ingine_core nlohmann_json::nlohmann_json
-  LABELS deepseek phase2
-  GPU
-  ORACLE
-  TIMEOUT 3600)
+if(INGINE_BACKEND STREQUAL "CUDA")
+  ingine_add_test(NAME deepseek_gpu_gate2
+    SOURCES test_deepseek_gpu_gate2.cpp
+    LIBS ingine_model_deepseek_cuda ingine_model_deepseek_host ingine_core nlohmann_json::nlohmann_json
+    LABELS deepseek phase2
+    GPU
+    ORACLE
+    TIMEOUT 3600)
+endif()
