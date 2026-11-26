@@ -6,6 +6,7 @@
 #include "kernels/oracle.h"
 
 #include "core/q5_k.h"
+#include "kernels/common/persona_abi.h"
 #include "kernels/dense/dense.h"
 
 #include <cuda_runtime.h>
@@ -213,6 +214,38 @@ bool test_router(Rng& rng, int M, bool wf32, bool ties = false) {
   std::printf("%s router M=%d %s%s: expert ids %s\n", ok ? "PASS" : "FAIL", M, wf32 ? "fp32" : "bf16",
               ties ? " ties" : "", ok ? "match" : "differ");
   return Check{"router weights", 1e-5, 1e-6, 1.0}(gw, rw) && ok;
+}
+
+bool test_router_hooked(Rng& rng, int M, bool wf32) {
+  const std::vector<float> w = randn_bf16(rng, size_t(128) * H, 0.02);
+  const std::vector<float> bias = randn(rng, 128, 0.1);
+  const std::vector<float> x = randn_bf16(rng, size_t(M) * H, 1.0);
+  DeviceArray<ingine::ActT> dx(to_bf16(x)), dwb(to_bf16(w));
+  DeviceArray<float> dwf(w), db(bias);
+  DeviceArray<float> wts_ref(size_t(M) * 8), wts_hook(size_t(M) * 8), tap_wts(size_t(M) * 8);
+  DeviceArray<int> idx_ref(size_t(M) * 8), idx_hook(size_t(M) * 8), tap_idx(size_t(M) * 8);
+  const void* wp = wf32 ? static_cast<const void*>(dwf.get()) : static_cast<const void*>(dwb.get());
+  dense::router(dx.get(), M, wp, wf32, db.get(), idx_ref.get(), wts_ref.get(), true, g_stream);
+
+  ingine::kernels::persona::RouterHookVisit hv{};
+  hv.flags = ingine::kernels::persona::kRouterTap;
+  hv.tap_idx = tap_idx.get();
+  hv.tap_wts = tap_wts.get();
+  hv.tap_max_pos = M;
+  DeviceArray<ingine::kernels::persona::RouterHookVisit> dhv(std::vector<ingine::kernels::persona::RouterHookVisit>{hv});
+  DeviceArray<std::int64_t> dpos(std::vector<std::int64_t>{0});
+  dense::router_hooked(dx.get(), M, wp, wf32, db.get(), idx_hook.get(), wts_hook.get(), dhv.get(), dpos.get(), true,
+                       g_stream);
+  sync();
+
+  const auto ir = idx_ref.download(), ih = idx_hook.download(), it = tap_idx.download();
+  const auto wr = wts_ref.download(), wh = wts_hook.download(), wt = tap_wts.download();
+  const bool ok = (ir == ih) && (ir == it) &&
+                  (std::memcmp(wr.data(), wh.data(), wr.size() * sizeof(float)) == 0) &&
+                  (std::memcmp(wr.data(), wt.data(), wr.size() * sizeof(float)) == 0);
+  std::printf("%s router_hooked M=%d %s: bit-exact=%s\n", ok ? "PASS" : "FAIL", M, wf32 ? "fp32" : "bf16",
+              ok ? "yes" : "no");
+  return ok;
 }
 
 struct MixCase {
@@ -1186,6 +1219,13 @@ int main() {
   for (int M : {1, 4, 8}) ok &= test_proj_conv_q5_k(rng, M);
   ok &= test_proj_q5_k_near_zero(rng);
   ok &= test_bit_lock();
+  {
+    Rng hook_rng(20261126);
+    for (int M : {1, 3, 8}) {
+      ok &= test_router_hooked(hook_rng, M, false);
+      ok &= test_router_hooked(hook_rng, M, true);
+    }
+  }
   INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;

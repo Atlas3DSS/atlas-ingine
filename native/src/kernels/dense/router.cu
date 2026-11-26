@@ -502,11 +502,13 @@ int probe_router_cluster_size(K16 k16, K8 k8, std::atomic<int> (&cl_by_dev)[32])
   return chosen;
 }
 
-// Per-device cluster capability probe: 16-CTA clusters need non-portable opt-in and a GPC with 16 free SMs;
-// fall back to portable 8-CTA clusters, or non-cluster sm8x path (1) if clusters are unavailable or disabled.
-int router_cluster_size() {
+// Per-device, per-specialization cluster capability probe: 16-CTA clusters need non-portable opt-in and a GPC
+// with 16 free SMs; fall back to portable 8-CTA clusters, or non-cluster sm8x path (1) if clusters are
+// unavailable or disabled.
+template <bool WF32, int MM>
+int router_cluster_size_for() {
   static std::atomic<int> cl_by_dev[32]{};
-  return probe_router_cluster_size(router_kernel<16, true, 8>, router_kernel<8, true, 8>, cl_by_dev);
+  return probe_router_cluster_size(router_kernel<16, WF32, MM>, router_kernel<8, WF32, MM>, cl_by_dev);
 }
 
 // Shared hooked selection phase for both SM90+ cluster router_hooked_kernel and SM70/8x router_sm8x_select_hooked_kernel.
@@ -785,46 +787,83 @@ void launch_router_sm8x_hooked(int M, const ActT* x, const void* w, const float*
   }
 }
 
+template <bool WF32>
+void dispatch_router(int M, const ActT* x, const void* w, const float* bias, int* idx, float* wts, bool pdl,
+                     cudaStream_t stream) {
+  auto go = [&](auto mc) {
+    constexpr int MM = decltype(mc)::value;
+    const int cl = router_cluster_size_for<WF32, MM>();
+    if (cl == 1) {
+      launch_router_sm8x<WF32>(MM, x, w, bias, idx, wts, stream);
+    } else if (cl == 16) {
+      launch_ex(router_kernel<16, WF32, MM>, dim3(16), 32 * EXPERTS / 16, 0, 16, pdl, stream, x, w, bias, idx, wts, 0u);
+    } else {
+      launch_ex(router_kernel<8, WF32, MM>, dim3(8), 32 * EXPERTS / 8, 0, 8, pdl, stream, x, w, bias, idx, wts, 0u);
+    }
+  };
+  switch (M) {
+    case 1: go(std::integral_constant<int, 1>{}); break;
+    case 2: go(std::integral_constant<int, 2>{}); break;
+    case 3: go(std::integral_constant<int, 3>{}); break;
+    case 4: go(std::integral_constant<int, 4>{}); break;
+    case 5: go(std::integral_constant<int, 5>{}); break;
+    case 6: go(std::integral_constant<int, 6>{}); break;
+    case 7: go(std::integral_constant<int, 7>{}); break;
+    case 8: go(std::integral_constant<int, 8>{}); break;
+    default: require(false, "router: M must be in 1..8");
+  }
+}
+
+template <bool WF32, int MM>
+int router_hooked_cluster_size_for() {
+  static std::atomic<int> cl_by_dev[32]{};
+  return probe_router_cluster_size(router_hooked_kernel<16, WF32, MM>, router_hooked_kernel<8, WF32, MM>, cl_by_dev);
+}
+
+template <bool WF32>
+void dispatch_router_hooked(int M, const ActT* x, const void* w, const float* bias, int* idx, float* wts,
+                            const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl,
+                            cudaStream_t stream) {
+  auto go = [&](auto mc) {
+    constexpr int MM = decltype(mc)::value;
+    const int cl = router_hooked_cluster_size_for<WF32, MM>();
+    if (cl == 1) {
+      launch_router_sm8x_hooked<WF32>(MM, x, w, bias, idx, wts, hook, pos_dev, stream);
+    } else if (cl == 16) {
+      launch_ex(router_hooked_kernel<16, WF32, MM>, dim3(16), 32 * EXPERTS / 16, 0, 16, pdl, stream, x, w, bias, idx,
+                wts, hook, pos_dev, 0u);
+    } else {
+      launch_ex(router_hooked_kernel<8, WF32, MM>, dim3(8), 32 * EXPERTS / 8, 0, 8, pdl, stream, x, w, bias, idx, wts,
+                hook, pos_dev, 0u);
+    }
+  };
+  switch (M) {
+    case 1: go(std::integral_constant<int, 1>{}); break;
+    case 2: go(std::integral_constant<int, 2>{}); break;
+    case 3: go(std::integral_constant<int, 3>{}); break;
+    case 4: go(std::integral_constant<int, 4>{}); break;
+    case 5: go(std::integral_constant<int, 5>{}); break;
+    case 6: go(std::integral_constant<int, 6>{}); break;
+    case 7: go(std::integral_constant<int, 7>{}); break;
+    case 8: go(std::integral_constant<int, 8>{}); break;
+    default: require(false, "router_hooked: M must be in 1..8");
+  }
+}
+
 }  // namespace
 
 void router(const ActT* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
             bool pdl, cudaStream_t stream) {
   require(x && w && bias && idx && wts, "router: null argument");
-  const int cl = router_cluster_size();
-  if (cl == 1) {
-    if (w_fp32) launch_router_sm8x<true>(M, x, w, bias, idx, wts, stream);
-    else launch_router_sm8x<false>(M, x, w, bias, idx, wts, stream);
-    return;
-  }
-  const bool c16 = (cl == 16);
-  if (w_fp32) {
-    if (c16) launch_router<16, true>(M, x, w, bias, idx, wts, pdl, stream);
-    else launch_router<8, true>(M, x, w, bias, idx, wts, pdl, stream);
-  } else {
-    if (c16) launch_router<16, false>(M, x, w, bias, idx, wts, pdl, stream);
-    else launch_router<8, false>(M, x, w, bias, idx, wts, pdl, stream);
-  }
+  if (w_fp32) dispatch_router<true>(M, x, w, bias, idx, wts, pdl, stream);
+  else dispatch_router<false>(M, x, w, bias, idx, wts, pdl, stream);
 }
 
 void router_hooked(const ActT* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
                    const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl, cudaStream_t stream) {
   require(x && w && bias && idx && wts, "router_hooked: null argument");
-  static std::atomic<int> hooked_cl_by_dev[32]{};
-  const int cl =
-      probe_router_cluster_size(router_hooked_kernel<16, true, 8>, router_hooked_kernel<8, true, 8>, hooked_cl_by_dev);
-  if (cl == 1) {
-    if (w_fp32) launch_router_sm8x_hooked<true>(M, x, w, bias, idx, wts, hook, pos_dev, stream);
-    else launch_router_sm8x_hooked<false>(M, x, w, bias, idx, wts, hook, pos_dev, stream);
-    return;
-  }
-  const bool c16 = (cl == 16);
-  if (w_fp32) {
-    if (c16) launch_router_hooked<16, true>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
-    else launch_router_hooked<8, true>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
-  } else {
-    if (c16) launch_router_hooked<16, false>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
-    else launch_router_hooked<8, false>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
-  }
+  if (w_fp32) dispatch_router_hooked<true>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
+  else dispatch_router_hooked<false>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
 }
 
 }  // namespace ingine::kernels::dense
