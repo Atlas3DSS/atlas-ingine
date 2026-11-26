@@ -1389,7 +1389,14 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
   bool restored_ck = false;
   if (req.use_prefix_cache) {
     const int min_cap = caps.empty() ? T : caps.front();
-    ingine::model::SessionLookupQuery q{state_identity_, req.prompt.ids, req.token_mask, req.prompt.images, true};
+    std::vector<std::uint8_t> default_mask;
+    std::span<const std::uint8_t> eff_mask = req.token_mask;
+    if (eff_mask.empty()) {
+      default_mask.assign(req.prompt.ids.size(), 1U);
+      eff_mask = default_mask;
+    }
+    ingine::model::SessionLookupQuery q{state_identity_, req.prompt.ids, eff_mask, req.prompt.images, true};
+    if (!req.cache_namespace.empty()) q.identity.cache_namespace = req.cache_namespace;
     auto res = ingine::model::lookup_session_prefix(*default_session_, q);
     if (res.hit && res.reused_tokens > 0) {
       std::size_t target = std::min<std::size_t>(res.reused_tokens, static_cast<std::size_t>(min_cap));
@@ -1489,7 +1496,14 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   const auto req_start = std::chrono::steady_clock::now();
   std::size_t reused = 0;
   if (req.use_prefix_cache) {
-    ingine::model::SessionLookupQuery q{state_identity_, req.prompt.ids, req.token_mask, req.prompt.images, true};
+    std::vector<std::uint8_t> default_mask;
+    std::span<const std::uint8_t> eff_mask = req.token_mask;
+    if (eff_mask.empty()) {
+      default_mask.assign(req.prompt.ids.size(), 1U);
+      eff_mask = default_mask;
+    }
+    ingine::model::SessionLookupQuery q{state_identity_, req.prompt.ids, eff_mask, req.prompt.images, true};
+    if (!req.cache_namespace.empty()) q.identity.cache_namespace = req.cache_namespace;
     const auto res = ingine::model::restore_session_prefix(*default_session_, q);
     if (res.hit && res.reused_tokens > 0) {
       reused = res.reused_tokens;
