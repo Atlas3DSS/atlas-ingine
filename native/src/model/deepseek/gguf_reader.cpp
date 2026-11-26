@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstring>
 #include <exception>
@@ -17,6 +18,7 @@
 #include <limits>
 #include <regex>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
 
 namespace ingine::model::deepseek {
@@ -93,14 +95,31 @@ void IncrementalSha256::compress(const uint8_t block[64]) {
 }
 
 void IncrementalSha256::update(const void* data_in, size_t len) {
+  if (len == 0) return;
   const uint8_t* data = static_cast<const uint8_t*>(data_in);
-  for (size_t i = 0; i < len; ++i) {
-    buf_[buf_len_++] = data[i];
+  size_t rem = len;
+
+  if (buf_len_ > 0) {
+    const size_t take = std::min(rem, size_t(64) - buf_len_);
+    std::memcpy(buf_ + buf_len_, data, take);
+    buf_len_ += take;
+    data += take;
+    rem -= take;
     if (buf_len_ == 64) {
       compress(buf_);
       bitlen_ += 512;
       buf_len_ = 0;
     }
+  }
+  while (rem >= 64) {
+    compress(data);
+    bitlen_ += 512;
+    data += 64;
+    rem -= 64;
+  }
+  if (rem > 0) {
+    std::memcpy(buf_, data, rem);
+    buf_len_ = rem;
   }
 }
 
@@ -1103,20 +1122,74 @@ bool build_gguf_pack_from_paths(const std::vector<std::string>& paths,
   int64_t expected_total_tensors = -1;
   const bool multi_shard = paths.size() > 1;
 
-  for (size_t i = 0; i < paths.size(); ++i) {
-    GgufShardInfo shard;
-    const uint64_t expected_bytes = pin_opt ? expected_ordered[i].bytes : 0ULL;
-    if (!parse_gguf_shard_fd(paths[i], static_cast<uint32_t>(i), /*compute_sha=*/pin_opt != nullptr,
-                             expected_bytes, &shard, i == 0 ? &pack.kv : nullptr,
-                             &pack.tensors, err)) {
-      return false;
-    }
-    if (pin_opt && shard.verified_sha256 != expected_ordered[i].sha256) {
-      const std::string fname = fs::path(paths[i]).filename().string();
-      return fail(err, "verify: SHA-256 mismatch for " + fname + " (got " +
-                           shard.verified_sha256 + ", expected " + expected_ordered[i].sha256 + ")");
-    }
+  std::vector<GgufShardInfo> parsed_shards(paths.size());
+  std::vector<std::vector<GgufTensorInfo>> parsed_tensors(paths.size());
 
+  if (pin_opt && paths.size() > 1) {
+    const size_t n_shards = paths.size();
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const size_t n_workers = std::min<size_t>(n_shards, hw);
+    std::vector<std::string> shard_errs(n_shards);
+    std::vector<uint8_t> shard_ok(n_shards, 0U);
+    std::atomic<size_t> next_idx{0};
+
+    auto worker = [&]() {
+      while (true) {
+        const size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (i >= n_shards) break;
+        const uint64_t expected_bytes = expected_ordered[i].bytes;
+        GgufShardInfo shard;
+        std::string local_err;
+        const bool ok = parse_gguf_shard_fd(
+            paths[i], static_cast<uint32_t>(i), /*compute_sha=*/true,
+            expected_bytes, &shard, (i == 0) ? &pack.kv : nullptr,
+            &parsed_tensors[i], &local_err);
+        if (ok && shard.verified_sha256 != expected_ordered[i].sha256) {
+          const std::string fname = fs::path(paths[i]).filename().string();
+          shard_errs[i] = "verify: SHA-256 mismatch for " + fname + " (got " +
+                          shard.verified_sha256 + ", expected " + expected_ordered[i].sha256 + ")";
+          shard_ok[i] = 0U;
+        } else if (!ok) {
+          shard_errs[i] = std::move(local_err);
+          shard_ok[i] = 0U;
+        } else {
+          parsed_shards[i] = std::move(shard);
+          shard_ok[i] = 1U;
+        }
+      }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) {
+      threads.emplace_back(worker);
+    }
+    for (auto& th : threads) th.join();
+
+    for (size_t i = 0; i < n_shards; ++i) {
+      if (shard_ok[i] == 0U) {
+        return fail(err, shard_errs[i]);
+      }
+    }
+  } else {
+    for (size_t i = 0; i < paths.size(); ++i) {
+      const uint64_t expected_bytes = pin_opt ? expected_ordered[i].bytes : 0ULL;
+      if (!parse_gguf_shard_fd(paths[i], static_cast<uint32_t>(i), /*compute_sha=*/pin_opt != nullptr,
+                               expected_bytes, &parsed_shards[i], i == 0 ? &pack.kv : nullptr,
+                               &parsed_tensors[i], err)) {
+        return false;
+      }
+      if (pin_opt && parsed_shards[i].verified_sha256 != expected_ordered[i].sha256) {
+        const std::string fname = fs::path(paths[i]).filename().string();
+        return fail(err, "verify: SHA-256 mismatch for " + fname + " (got " +
+                             parsed_shards[i].verified_sha256 + ", expected " +
+                             expected_ordered[i].sha256 + ")");
+      }
+    }
+  }
+
+  for (size_t i = 0; i < paths.size(); ++i) {
+    GgufShardInfo& shard = parsed_shards[i];
     if (multi_shard) {
       if (shard.split_count != static_cast<int64_t>(paths.size()) ||
           shard.split_no != static_cast<int64_t>(i)) {
@@ -1146,6 +1219,9 @@ bool build_gguf_pack_from_paths(const std::vector<std::string>& paths,
       return fail(err, "Missing split.tensors.count on shard " + paths[i]);
     }
     pack.shards.push_back(std::move(shard));
+    for (auto& ti : parsed_tensors[i]) {
+      pack.tensors.push_back(std::move(ti));
+    }
   }
 
   if (expected_split_count > 0 &&
