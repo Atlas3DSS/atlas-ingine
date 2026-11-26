@@ -165,6 +165,20 @@ inline int current_max_smem_optin() {
 #endif
 }
 
+// Optional test cap on thread-block cluster size (e.g., INGINE_TEST_MAX_CLUSTER_SIZE=8 to exercise
+// consumer Blackwell GPUs whose GPCs cannot co-schedule 16-block clusters, or 1 to disable clusters;
+// INGINE_FORCE_NO_CLUSTER=1 is an alias for cap=1). Returns 0 when uncapped.
+inline int current_test_max_cluster_size() {
+    static const int cap = [] {
+        const char* g = std::getenv("INGINE_FORCE_NO_CLUSTER");
+        if (g && g[0] == '1') return 1;
+        const char* e = std::getenv("INGINE_TEST_MAX_CLUSTER_SIZE");
+        const int v = e ? std::atoi(e) : 0;
+        return v > 0 ? v : 0;
+    }();
+    return cap;
+}
+
 #if INGINE_BACKEND_CUDA || INGINE_BACKEND_HIP
 
 // Non-owning execution facts passed to Ops whose launch policy depends on physical device

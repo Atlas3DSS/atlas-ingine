@@ -40,6 +40,7 @@
 #include "kernels/dense/reduce.cuh"
 
 #include <atomic>
+#include <cstdlib>
 #include <type_traits>
 
 namespace cg = cooperative_groups;
@@ -621,15 +622,76 @@ void launch_gates_sm8x(int G, int M, const GateArgs& a, cudaStream_t stream) {
   }
 }
 
+bool force_no_cluster_gates(int cl) {
+  static const bool env_off = [] {
+    const char* a = std::getenv("INGINE_FORCE_NO_CLUSTER_GATES");
+    return a && a[0] == '1';
+  }();
+  const int cap = current_test_max_cluster_size();
+  return env_off || (cap > 0 && cap < cl);
+}
+
+template <int CL, bool FG32, int MM>
+bool gates_cluster_supported() {
+  if (current_sm_major() < 9 || force_no_cluster_gates(CL)) return false;
+  static std::atomic<uint32_t> probed_mask{0};
+  static std::atomic<uint32_t> ok_mask{0};
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const uint32_t bit = 1u << (dev & 31);
+  if (!(probed_mask.load(std::memory_order_acquire) & bit)) {
+    using C = GateCfg<CL, FG32>;
+    auto k = gates_kernel<CL, FG32, MM>;
+    bool ok = true;
+    if constexpr (CL > 8) {
+      if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ok = false;
+      }
+    }
+    if (ok && C::SMEM > 0) {
+      if (cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+        (void)cudaGetLastError();
+        ok = false;
+      }
+    }
+    if (ok) {
+      cudaLaunchAttribute attr{};
+      attr.id = cudaLaunchAttributeClusterDimension;
+      attr.val.clusterDim.x = CL;
+      attr.val.clusterDim.y = 1;
+      attr.val.clusterDim.z = 1;
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = dim3(CL);
+      cfg.blockDim = dim3(C::NT);
+      cfg.dynamicSmemBytes = C::SMEM;
+      cfg.attrs = &attr;
+      cfg.numAttrs = 1;
+      int n = 0;
+      if (cudaOccupancyMaxActiveClusters(&n, k, &cfg) != cudaSuccess || n <= 0) {
+        (void)cudaGetLastError();
+        ok = false;
+      }
+    }
+    if (ok) ok_mask.fetch_or(bit, std::memory_order_release);
+    probed_mask.fetch_or(bit, std::memory_order_release);
+  }
+  return (ok_mask.load(std::memory_order_acquire) & bit) != 0u;
+}
+
 template <int CL, bool FG32>
 void launch_gates(int G, int M, const GateArgs& a, bool pdl, cudaStream_t stream) {
-  if (current_sm_major() < 9) {
+  if (current_sm_major() < 9 || force_no_cluster_gates(CL)) {
     launch_gates_sm8x<CL, FG32>(G, M, a, stream);
     return;
   }
   using C = GateCfg<CL, FG32>;
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
+    if (!gates_cluster_supported<CL, FG32, MM>()) {
+      launch_gates_sm8x<CL, FG32>(G, MM, a, stream);
+      return;
+    }
     launch_ex(gates_kernel<CL, FG32, MM>, dim3(G * CL), C::NT, C::SMEM, CL, pdl, stream, a);
   };
   switch (M) {

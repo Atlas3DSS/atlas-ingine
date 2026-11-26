@@ -28,6 +28,7 @@
 #include "kernels/dense/dsmem.cuh"
 
 #include <atomic>
+#include <cstdlib>
 #include <type_traits>
 
 namespace cg = cooperative_groups;
@@ -451,27 +452,61 @@ void launch_router_sm8x(int M, const ActT* x, const void* w, const float* bias, 
   }
 }
 
-// 16-CTA clusters need the non-portable opt-in and a GPC with 16 free SMs; fall back to 8 otherwise.
-int router_cluster_size() {
-  static const int cl = [] {
-    if (current_sm_major() < 9) return 1;
-    auto k = router_kernel<16, true, 8>;
-    if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
-      (void)cudaGetLastError();
-      return 8;
+bool force_no_cluster_router() {
+  static const bool v = [] {
+    const char* a = std::getenv("INGINE_FORCE_NO_CLUSTER_ROUTER");
+    return a && a[0] == '1';
+  }();
+  return v;
+}
+
+template <class K16, class K8>
+int probe_router_cluster_size(K16 k16, K8 k8, std::atomic<int> (&cl_by_dev)[32]) {
+  const int cap = current_test_max_cluster_size();
+  if (current_sm_major() < 9 || force_no_cluster_router() || (cap > 0 && cap < 8)) return 1;
+  int dev = 0;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  const int slot = dev & 31;
+  int cached = cl_by_dev[slot].load(std::memory_order_acquire);
+  if (cached != 0) return cached;
+
+  auto probe = [](auto k, int cl) -> bool {
+    if (cl > 8) {
+      if (cudaFuncSetAttribute(k, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
     }
     cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(16);
-    cfg.blockDim = dim3(32 * EXPERTS / 16);
+    cfg.gridDim = dim3(cl);
+    cfg.blockDim = dim3(32 * EXPERTS / cl);
     cudaLaunchAttribute attr[1];
     attr[0].id = cudaLaunchAttributeClusterDimension;
-    attr[0].val.clusterDim.x = 16; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
-    cfg.attrs = attr; cfg.numAttrs = 1;
+    attr[0].val.clusterDim.x = cl;
+    attr[0].val.clusterDim.y = 1;
+    attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
     int n = 0;
-    if (cudaOccupancyMaxActiveClusters(&n, k, &cfg) != cudaSuccess) { (void)cudaGetLastError(); n = 0; }
-    return n > 0 ? 16 : 8;
-  }();
-  return cl;
+    if (cudaOccupancyMaxActiveClusters(&n, k, &cfg) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    return n > 0;
+  };
+
+  int chosen = 1;
+  if ((cap == 0 || cap >= 16) && probe(k16, 16)) chosen = 16;
+  else if (probe(k8, 8)) chosen = 8;
+  cl_by_dev[slot].store(chosen, std::memory_order_release);
+  return chosen;
+}
+
+// Per-device cluster capability probe: 16-CTA clusters need non-portable opt-in and a GPC with 16 free SMs;
+// fall back to portable 8-CTA clusters, or non-cluster sm8x path (1) if clusters are unavailable or disabled.
+int router_cluster_size() {
+  static std::atomic<int> cl_by_dev[32]{};
+  return probe_router_cluster_size(router_kernel<16, true, 8>, router_kernel<8, true, 8>, cl_by_dev);
 }
 
 // Shared hooked selection phase for both SM90+ cluster router_hooked_kernel and SM70/8x router_sm8x_select_hooked_kernel.
@@ -755,12 +790,13 @@ void launch_router_sm8x_hooked(int M, const ActT* x, const void* w, const float*
 void router(const ActT* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
             bool pdl, cudaStream_t stream) {
   require(x && w && bias && idx && wts, "router: null argument");
-  if (current_sm_major() < 9) {
+  const int cl = router_cluster_size();
+  if (cl == 1) {
     if (w_fp32) launch_router_sm8x<true>(M, x, w, bias, idx, wts, stream);
     else launch_router_sm8x<false>(M, x, w, bias, idx, wts, stream);
     return;
   }
-  const bool c16 = router_cluster_size() == 16;
+  const bool c16 = (cl == 16);
   if (w_fp32) {
     if (c16) launch_router<16, true>(M, x, w, bias, idx, wts, pdl, stream);
     else launch_router<8, true>(M, x, w, bias, idx, wts, pdl, stream);
@@ -773,12 +809,15 @@ void router(const ActT* x, int M, const void* w, bool w_fp32, const float* bias,
 void router_hooked(const ActT* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
                    const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl, cudaStream_t stream) {
   require(x && w && bias && idx && wts, "router_hooked: null argument");
-  if (current_sm_major() < 9) {
+  static std::atomic<int> hooked_cl_by_dev[32]{};
+  const int cl =
+      probe_router_cluster_size(router_hooked_kernel<16, true, 8>, router_hooked_kernel<8, true, 8>, hooked_cl_by_dev);
+  if (cl == 1) {
     if (w_fp32) launch_router_sm8x_hooked<true>(M, x, w, bias, idx, wts, hook, pos_dev, stream);
     else launch_router_sm8x_hooked<false>(M, x, w, bias, idx, wts, hook, pos_dev, stream);
     return;
   }
-  const bool c16 = router_cluster_size() == 16;
+  const bool c16 = (cl == 16);
   if (w_fp32) {
     if (c16) launch_router_hooked<16, true>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
     else launch_router_hooked<8, true>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
