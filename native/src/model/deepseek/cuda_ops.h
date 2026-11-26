@@ -203,4 +203,138 @@ bool run_deepseek_csa_sublayer_gpu(const DeepSeekV41Config& cfg,
                                    std::string* err,
                                    cudaStream_t stream = nullptr);
 
+// Phase 2 full-model execution primitives (#833).
+cudaError_t launch_dequant_ggml_rows_f32(GgmlType type,
+                                         const void* d_table_raw,
+                                         uint64_t row_bytes,
+                                         const int32_t* d_row_slots,
+                                         const uint8_t* d_mask,
+                                         int cols_per_token,
+                                         int num_rows,
+                                         int64_t row_elems,
+                                         float* d_out,
+                                         cudaStream_t stream = nullptr);
+
+cudaError_t launch_repeat_tokens_to_hc_f32(const float* d_tok_emb,
+                                           int seq_len,
+                                           int hc_mult,
+                                           int dim,
+                                           float* d_h_stream,
+                                           cudaStream_t stream = nullptr);
+
+cudaError_t launch_init_pre_mix_f32(int rows,
+                                    int hc_mult,
+                                    float* d_pre_mix,
+                                    cudaStream_t stream = nullptr);
+
+cudaError_t launch_split_engram_kv_f32(const float* d_kv_all,
+                                       int rows,
+                                       int hc_mult,
+                                       int dim,
+                                       float* d_out_k,
+                                       float* d_out_v,
+                                       cudaStream_t stream = nullptr);
+
+cudaError_t launch_add_f32(const float* d_a,
+                           const float* d_b,
+                           int total_elems,
+                           float* d_out,
+                           cudaStream_t stream = nullptr);
+
+cudaError_t launch_mul_f32(const float* d_a,
+                           const float* d_b,
+                           int total_elems,
+                           float* d_out,
+                           cudaStream_t stream = nullptr);
+
+cudaError_t launch_scale_f32(float* d_x,
+                             int total_elems,
+                             float alpha,
+                             cudaStream_t stream = nullptr);
+
+cudaError_t launch_gather_rows_f32(const float* d_src,
+                                   const int32_t* d_row_ids,
+                                   int num_rows,
+                                   int cols,
+                                   float* d_dst,
+                                   cudaStream_t stream = nullptr);
+
+cudaError_t launch_scatter_weighted_add_f32(const float* d_src,
+                                            const int32_t* d_dst_rows,
+                                            const float* d_weights,
+                                            int num_entries,
+                                            int cols,
+                                            float* d_dst,
+                                            cudaStream_t stream = nullptr);
+
+// Assembles chronological history [0..hist_keep) + new `seq_len` rows `d_wkv` into `d_win_seq`
+// and builds causal `d_win_idxs [seq_len, win_width]` for arbitrary `start_pos >= 0, seq_len >= 1`.
+cudaError_t launch_assemble_window_kv_f32(const float* d_win_cache,
+                                          int hist_total,
+                                          const float* d_wkv,
+                                          int seq_len,
+                                          int win,
+                                          int head_dim,
+                                          int win_width,
+                                          float* d_win_seq,
+                                          int32_t* d_win_idxs,
+                                          cudaStream_t stream = nullptr);
+
+cudaError_t launch_update_window_kv_cache_f32(const float* d_win_seq,
+                                              int hist_keep,
+                                              int seq_len,
+                                              int win,
+                                              int head_dim,
+                                              float* d_win_cache,
+                                              cudaStream_t stream = nullptr);
+
+cudaError_t launch_concat_idx_rows_i32(const int32_t* d_win_idxs,
+                                       int win_width,
+                                       const int32_t* d_topk_idxs,
+                                       int topk_width,
+                                       int seq_len,
+                                       int32_t* d_combined_idxs,
+                                       cudaStream_t stream = nullptr);
+
+// Workspace-backed 256-thread block-parallel candidate selector for 20k+ CSA contexts.
+cudaError_t launch_select_candidate_blocks_ws(const float* d_scores,
+                                              int rows,
+                                              int width,
+                                              int fixed_compress_vis,
+                                              int start_pos,
+                                              int ratio,
+                                              int topk_blocks,
+                                              int block_size,
+                                              float* d_bmax_ws,
+                                              uint8_t* d_out_mask,
+                                              cudaStream_t stream = nullptr);
+
+// Workspace-backed Lightning Indexer (zero per-step cudaMalloc/cudaFree, O(256-parallel) topk).
+// When `d_out_cand_mask != nullptr`, selects `cand_topk_blocks` from raw scores before topk mutates ws.
+cudaError_t launch_lightning_indexer_step_ws_f32(const float* d_q,
+                                                  const float* d_k,
+                                                  const float* d_proj_w,
+                                                  const uint8_t* d_cand_mask,
+                                                  int seq_len,
+                                                  int compress_total,
+                                                  int n_heads,
+                                                  int idx_dim,
+                                                  int start_pos,
+                                                  int ratio,
+                                                  int index_topk,
+                                                  int kv_offset,
+                                                  float* d_scores_ws,
+                                                  float* d_bmax_ws,
+                                                  int cand_topk_blocks,
+                                                  int cand_block_size,
+                                                  uint8_t* d_out_cand_mask,
+                                                  int* d_out_idxs,
+                                                  int* out_topk,
+                                                  cudaStream_t stream = nullptr);
+
+cudaError_t launch_argmax_f32(const float* d_logits,
+                              int n_vocab,
+                              int32_t* d_out_idx,
+                              cudaStream_t stream = nullptr);
+
 }  // namespace ingine::model::deepseek

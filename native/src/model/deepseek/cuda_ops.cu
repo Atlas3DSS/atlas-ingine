@@ -199,7 +199,12 @@ __global__ void ggml_linear_warp_kernel(GgmlType type,
       break;
     }
     case GgmlType::BF16: {
-      for (int i = lane; i < in_f; i += 32) acc += load_x(i) * ggml_tables::bf16_to_f32(load_u16_le(row + 2 * i));
+      if ((reinterpret_cast<uintptr_t>(row) & 1ULL) == 0ULL) {
+        const auto* u16 = reinterpret_cast<const uint16_t*>(row);
+        for (int i = lane; i < in_f; i += 32) acc += load_x(i) * ggml_tables::bf16_to_f32(__ldg(u16 + i));
+      } else {
+        for (int i = lane; i < in_f; i += 32) acc += load_x(i) * ggml_tables::bf16_to_f32(load_u16_le(row + 2 * i));
+      }
       break;
     }
     case GgmlType::Q8_0: {
@@ -2317,6 +2322,524 @@ bool run_deepseek_csa_sublayer_gpu(const DeepSeekV41Config& cfg,
   out->elapsed_ms = static_cast<double>(ms);
   out->peak_vram_bytes = tracker.peak;
   return true;
+}
+
+namespace {
+
+__global__ void init_pre_mix_kernel(int rows, int hc_mult, float* pre_mix) {
+  const int t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= rows) return;
+  for (int c = 0; c < hc_mult; ++c) {
+    pre_mix[static_cast<size_t>(t) * hc_mult + c] = (c == 0) ? 1.0f : 0.0f;
+  }
+}
+
+__global__ void gather_rows_f32_kernel(const float* src,
+                                       const int32_t* row_ids,
+                                       int num_rows,
+                                       int cols,
+                                       float* dst) {
+  const int r = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= num_rows || c >= cols) return;
+  const int32_t id = row_ids[r];
+  dst[static_cast<size_t>(r) * cols + c] = (id >= 0) ? src[static_cast<size_t>(id) * cols + c] : 0.0f;
+}
+
+__global__ void scatter_weighted_add_f32_kernel(const float* src,
+                                                const int32_t* dst_rows,
+                                                const float* weights,
+                                                int num_entries,
+                                                int cols,
+                                                float* dst) {
+  const int r = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= num_entries || c >= cols) return;
+  const int32_t dr = dst_rows[r];
+  if (dr >= 0) {
+    dst[static_cast<size_t>(dr) * cols + c] += weights[r] * src[static_cast<size_t>(r) * cols + c];
+  }
+}
+
+__global__ void assemble_window_kv_kernel(const float* win_cache,
+                                          int hist_keep,
+                                          int hist_src_offset,
+                                          const float* wkv,
+                                          int seq_len,
+                                          int win,
+                                          int head_dim,
+                                          int win_width,
+                                          float* win_seq,
+                                          int32_t* win_idxs) {
+  const int total_rows = hist_keep + seq_len;
+  const int r = blockIdx.y;
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r < total_rows && d < head_dim) {
+    win_seq[static_cast<size_t>(r) * head_dim + d] =
+        (r < hist_keep)
+            ? win_cache[static_cast<size_t>(hist_src_offset + r) * head_dim + d]
+            : wkv[static_cast<size_t>(r - hist_keep) * head_dim + d];
+  }
+  if (r < seq_len && d < win_width) {
+    const int cur = hist_keep + r;
+    const int lo = (cur - win + 1 > 0) ? (cur - win + 1) : 0;
+    const int target = lo + d;
+    win_idxs[static_cast<size_t>(r) * win_width + d] = (target <= cur) ? target : -1;
+  }
+}
+
+__global__ void concat_idx_rows_i32_kernel(const int32_t* win_idxs,
+                                           int win_width,
+                                           const int32_t* topk_idxs,
+                                           int topk_width,
+                                           int seq_len,
+                                           int32_t* out_idxs) {
+  const int t = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int tot_w = win_width + topk_width;
+  if (t >= seq_len || c >= tot_w) return;
+  out_idxs[static_cast<size_t>(t) * tot_w + c] =
+      (c < win_width) ? win_idxs[static_cast<size_t>(t) * win_width + c]
+                      : topk_idxs[static_cast<size_t>(t) * topk_width + (c - win_width)];
+}
+
+__global__ void select_candidate_blocks_ws_kernel(const float* scores,
+                                                  int rows,
+                                                  int width,
+                                                  int fixed_compress_vis,
+                                                  int start_pos,
+                                                  int ratio,
+                                                  int topk_blocks,
+                                                  int block_size,
+                                                  float* bmax_ws,
+                                                  uint8_t* out_mask) {
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const int tid = threadIdx.x;
+
+  uint8_t* dst = out_mask + static_cast<size_t>(r) * width;
+  for (int i = tid; i < width; i += blockDim.x) dst[i] = 0U;
+
+  const int comp_len = (fixed_compress_vis > 0) ? fixed_compress_vis : ((start_pos + r + 1) / ratio);
+  if (width <= 0 || comp_len <= 0 || topk_blocks <= 0 || block_size <= 0) return;
+
+  const float* row = scores + static_cast<size_t>(r) * width;
+  const int num_blocks = (width + block_size - 1) / block_size;
+  const int vis_clamped = (comp_len < width) ? comp_len : width;
+  const int last_block = (vis_clamped - 1) / block_size;
+  const int keep_blocks = (topk_blocks < num_blocks) ? topk_blocks : num_blocks;
+  float* bmax = bmax_ws + static_cast<size_t>(r) * num_blocks;
+
+  for (int b = tid; b < num_blocks; b += blockDim.x) {
+    if (b == last_block) {
+      bmax[b] = 1e30f;
+    } else {
+      const int b_start = b * block_size;
+      const int b_end = (b_start + block_size < width) ? (b_start + block_size) : width;
+      float m = -INFINITY;
+      for (int pos = b_start; pos < b_end; ++pos) {
+        if (row[pos] > m) m = row[pos];
+      }
+      bmax[b] = m;
+    }
+  }
+  __syncthreads();
+
+  if (keep_blocks >= num_blocks) {
+    for (int pos = tid; pos < width; pos += blockDim.x) {
+      if (bmax[pos / block_size] > -INFINITY) dst[pos] = 1U;
+    }
+    return;
+  }
+
+  __shared__ float s_val[256];
+  __shared__ int s_idx[256];
+  __shared__ int s_chosen;
+
+  for (int pick = 0; pick < keep_blocks; ++pick) {
+    float loc_v = -INFINITY;
+    int loc_i = -1;
+    for (int b = tid; b < num_blocks; b += blockDim.x) {
+      const float v = bmax[b];
+      if (v > -INFINITY && (loc_i < 0 || v > loc_v)) {
+        loc_v = v;
+        loc_i = b;
+      }
+    }
+    s_val[tid] = loc_v;
+    s_idx[tid] = loc_i;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+      if (tid < stride) {
+        const float ov = s_val[tid + stride];
+        const int oi = s_idx[tid + stride];
+        if (oi >= 0 && (s_idx[tid] < 0 || ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid]))) {
+          s_val[tid] = ov;
+          s_idx[tid] = oi;
+        }
+      }
+      __syncthreads();
+    }
+
+    if (tid == 0) {
+      s_chosen = s_idx[0];
+      if (s_chosen >= 0) bmax[s_chosen] = -INFINITY;
+    }
+    __syncthreads();
+    if (s_chosen < 0) break;
+
+    const int b_start = s_chosen * block_size;
+    const int b_end = (b_start + block_size < width) ? (b_start + block_size) : width;
+    for (int pos = b_start + tid; pos < b_end; pos += blockDim.x) {
+      dst[pos] = 1U;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void lightning_indexer_topk_ws_kernel(float* scores_ws,
+                                                 int seq_len,
+                                                 int compress_total,
+                                                 int start_pos,
+                                                 int ratio,
+                                                 int topk,
+                                                 int kv_offset,
+                                                 int* out_idxs) {
+  const int t = blockIdx.x;
+  if (t >= seq_len) return;
+  const int tid = threadIdx.x;
+  float* s = scores_ws + static_cast<size_t>(t) * compress_total;
+  int* dst = out_idxs + static_cast<size_t>(t) * topk;
+  const int comp_vis = (start_pos + t + 1) / ratio;
+  const int c_lim = (comp_vis < compress_total) ? comp_vis : compress_total;
+
+  for (int j = tid; j < topk; j += blockDim.x) dst[j] = -1;
+  __syncthreads();
+
+  __shared__ float s_val[256];
+  __shared__ int s_idx[256];
+  __shared__ int s_kept;
+  if (tid == 0) s_kept = 0;
+  __syncthreads();
+
+  for (int pick = 0; pick < topk; ++pick) {
+    float loc_v = -INFINITY;
+    int loc_i = -1;
+    for (int c = tid; c < c_lim; c += blockDim.x) {
+      const float v = s[c];
+      if (isfinite(v) && (loc_i < 0 || v > loc_v)) {
+        loc_v = v;
+        loc_i = c;
+      }
+    }
+    s_val[tid] = loc_v;
+    s_idx[tid] = loc_i;
+    __syncthreads();
+
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+      if (tid < stride) {
+        const float ov = s_val[tid + stride];
+        const int oi = s_idx[tid + stride];
+        if (oi >= 0 && (s_idx[tid] < 0 || ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid]))) {
+          s_val[tid] = ov;
+          s_idx[tid] = oi;
+        }
+      }
+      __syncthreads();
+    }
+
+    if (tid == 0) {
+      const int chosen = s_idx[0];
+      if (chosen >= 0) {
+        s[chosen] = -INFINITY;
+        dst[s_kept++] = chosen;
+      }
+    }
+    __syncthreads();
+    if (s_idx[0] < 0) break;
+  }
+
+  // Insertion sort ascending on `kept` <= 512 elements + add kv_offset.
+  if (tid == 0) {
+    const int kept = s_kept;
+    for (int i = 1; i < kept; ++i) {
+      const int key = dst[i];
+      int j = i - 1;
+      while (j >= 0 && dst[j] > key) {
+        dst[j + 1] = dst[j];
+        --j;
+      }
+      dst[j + 1] = key;
+    }
+    for (int i = 0; i < kept; ++i) dst[i] += kv_offset;
+  }
+}
+
+__global__ void argmax_f32_kernel(const float* logits, int n_vocab, int32_t* out_idx) {
+  const int tid = threadIdx.x;
+  float loc_v = -INFINITY;
+  int32_t loc_i = -1;
+  for (int i = tid; i < n_vocab; i += blockDim.x) {
+    const float v = logits[i];
+    if (loc_i < 0 || v > loc_v) {
+      loc_v = v;
+      loc_i = i;
+    }
+  }
+  __shared__ float s_v[256];
+  __shared__ int32_t s_i[256];
+  s_v[tid] = loc_v;
+  s_i[tid] = loc_i;
+  __syncthreads();
+
+  for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+    if (tid < stride) {
+      const float ov = s_v[tid + stride];
+      const int32_t oi = s_i[tid + stride];
+      if (oi >= 0 && (s_i[tid] < 0 || ov > s_v[tid] || (ov == s_v[tid] && oi < s_i[tid]))) {
+        s_v[tid] = ov;
+        s_i[tid] = oi;
+      }
+    }
+    __syncthreads();
+  }
+  if (tid == 0) *out_idx = (s_i[0] >= 0) ? s_i[0] : 0;
+}
+
+}  // namespace
+
+cudaError_t launch_dequant_ggml_rows_f32(GgmlType type,
+                                         const void* d_table_raw,
+                                         uint64_t row_bytes,
+                                         const int32_t* d_row_slots,
+                                         const uint8_t* d_mask,
+                                         int cols_per_token,
+                                         int num_rows,
+                                         int64_t row_elems,
+                                         float* d_out,
+                                         cudaStream_t stream) {
+  if (num_rows <= 0 || row_elems <= 0) return cudaSuccess;
+  if (!ggml_type_gpu_supported(type)) return cudaErrorNotSupported;
+  dequant_ggml_rows_kernel<<<num_rows, 256, 0, stream>>>(
+      type, static_cast<const uint8_t*>(d_table_raw), row_bytes, d_row_slots, d_mask,
+      cols_per_token, num_rows, row_elems, d_out);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_repeat_tokens_to_hc_f32(const float* d_tok_emb,
+                                           int seq_len,
+                                           int hc_mult,
+                                           int dim,
+                                           float* d_h_stream,
+                                           cudaStream_t stream) {
+  if (seq_len <= 0 || hc_mult <= 0 || dim <= 0) return cudaSuccess;
+  dim3 grid((dim + 255) / 256, seq_len);
+  repeat_tokens_to_hc_kernel<<<grid, 256, 0, stream>>>(d_tok_emb, seq_len, hc_mult, dim, d_h_stream);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_init_pre_mix_f32(int rows,
+                                    int hc_mult,
+                                    float* d_pre_mix,
+                                    cudaStream_t stream) {
+  if (rows <= 0 || hc_mult <= 0) return cudaSuccess;
+  init_pre_mix_kernel<<<(rows + 255) / 256, 256, 0, stream>>>(rows, hc_mult, d_pre_mix);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_split_engram_kv_f32(const float* d_kv_all,
+                                       int rows,
+                                       int hc_mult,
+                                       int dim,
+                                       float* d_out_k,
+                                       float* d_out_v,
+                                       cudaStream_t stream) {
+  if (rows <= 0 || hc_mult <= 0 || dim <= 0) return cudaSuccess;
+  dim3 sgrid(((hc_mult + 1) * dim + 255) / 256, rows);
+  split_engram_kv_kernel<<<sgrid, 256, 0, stream>>>(d_kv_all, rows, hc_mult, dim, d_out_k, d_out_v);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_add_f32(const float* d_a,
+                           const float* d_b,
+                           int total_elems,
+                           float* d_out,
+                           cudaStream_t stream) {
+  if (total_elems <= 0) return cudaSuccess;
+  add_f32_kernel<<<(total_elems + 255) / 256, 256, 0, stream>>>(d_a, d_b, total_elems, d_out);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_mul_f32(const float* d_a,
+                           const float* d_b,
+                           int total_elems,
+                           float* d_out,
+                           cudaStream_t stream) {
+  if (total_elems <= 0) return cudaSuccess;
+  mul_f32_kernel<<<(total_elems + 255) / 256, 256, 0, stream>>>(d_a, d_b, total_elems, d_out);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_scale_f32(float* d_x,
+                             int total_elems,
+                             float alpha,
+                             cudaStream_t stream) {
+  if (total_elems <= 0) return cudaSuccess;
+  scale_f32_kernel<<<(total_elems + 255) / 256, 256, 0, stream>>>(d_x, total_elems, alpha);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_gather_rows_f32(const float* d_src,
+                                   const int32_t* d_row_ids,
+                                   int num_rows,
+                                   int cols,
+                                   float* d_dst,
+                                   cudaStream_t stream) {
+  if (num_rows <= 0 || cols <= 0) return cudaSuccess;
+  dim3 grid((cols + 255) / 256, num_rows);
+  gather_rows_f32_kernel<<<grid, 256, 0, stream>>>(d_src, d_row_ids, num_rows, cols, d_dst);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_scatter_weighted_add_f32(const float* d_src,
+                                            const int32_t* d_dst_rows,
+                                            const float* d_weights,
+                                            int num_entries,
+                                            int cols,
+                                            float* d_dst,
+                                            cudaStream_t stream) {
+  if (num_entries <= 0 || cols <= 0) return cudaSuccess;
+  dim3 grid((cols + 255) / 256, num_entries);
+  scatter_weighted_add_f32_kernel<<<grid, 256, 0, stream>>>(d_src, d_dst_rows, d_weights, num_entries, cols, d_dst);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_assemble_window_kv_f32(const float* d_win_cache,
+                                          int hist_total,
+                                          const float* d_wkv,
+                                          int seq_len,
+                                          int win,
+                                          int head_dim,
+                                          int win_width,
+                                          float* d_win_seq,
+                                          int32_t* d_win_idxs,
+                                          cudaStream_t stream) {
+  if (seq_len <= 0 || win <= 0 || head_dim <= 0) return cudaSuccess;
+  const int cache_valid = std::min(hist_total, win);
+  const int hist_keep = std::min(hist_total, std::max(0, win - 1));
+  const int hist_src_offset = std::max(0, cache_valid - hist_keep);
+  const int total_rows = hist_keep + seq_len;
+  const int max_cols = std::max(head_dim, win_width);
+  dim3 grid((max_cols + 255) / 256, std::max(total_rows, seq_len));
+  assemble_window_kv_kernel<<<grid, 256, 0, stream>>>(
+      d_win_cache, hist_keep, hist_src_offset, d_wkv, seq_len, win, head_dim, win_width, d_win_seq, d_win_idxs);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_update_window_kv_cache_f32(const float* d_win_seq,
+                                              int hist_keep,
+                                              int seq_len,
+                                              int win,
+                                              int head_dim,
+                                              float* d_win_cache,
+                                              cudaStream_t stream) {
+  if (seq_len <= 0 || win <= 0 || head_dim <= 0) return cudaSuccess;
+  const int total_rows = hist_keep + seq_len;
+  const int keep_after = std::min(win, total_rows);
+  const int src_off = total_rows - keep_after;
+  return cudaMemcpyAsync(d_win_cache,
+                         d_win_seq + static_cast<size_t>(src_off) * head_dim,
+                         static_cast<size_t>(keep_after) * head_dim * sizeof(float),
+                         cudaMemcpyDeviceToDevice,
+                         stream);
+}
+
+cudaError_t launch_concat_idx_rows_i32(const int32_t* d_win_idxs,
+                                       int win_width,
+                                       const int32_t* d_topk_idxs,
+                                       int topk_width,
+                                       int seq_len,
+                                       int32_t* d_combined_idxs,
+                                       cudaStream_t stream) {
+  if (seq_len <= 0 || (win_width + topk_width) <= 0) return cudaSuccess;
+  dim3 grid(((win_width + topk_width) + 255) / 256, seq_len);
+  concat_idx_rows_i32_kernel<<<grid, 256, 0, stream>>>(
+      d_win_idxs, win_width, d_topk_idxs, topk_width, seq_len, d_combined_idxs);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_select_candidate_blocks_ws(const float* d_scores,
+                                              int rows,
+                                              int width,
+                                              int fixed_compress_vis,
+                                              int start_pos,
+                                              int ratio,
+                                              int topk_blocks,
+                                              int block_size,
+                                              float* d_bmax_ws,
+                                              uint8_t* d_out_mask,
+                                              cudaStream_t stream) {
+  if (rows <= 0 || width <= 0) return cudaSuccess;
+  select_candidate_blocks_ws_kernel<<<rows, 256, 0, stream>>>(
+      d_scores, rows, width, fixed_compress_vis, start_pos, ratio, topk_blocks, block_size, d_bmax_ws, d_out_mask);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_lightning_indexer_step_ws_f32(const float* d_q,
+                                                  const float* d_k,
+                                                  const float* d_proj_w,
+                                                  const uint8_t* d_cand_mask,
+                                                  int seq_len,
+                                                  int compress_total,
+                                                  int n_heads,
+                                                  int idx_dim,
+                                                  int start_pos,
+                                                  int ratio,
+                                                  int index_topk,
+                                                  int kv_offset,
+                                                  float* d_scores_ws,
+                                                  float* d_bmax_ws,
+                                                  int cand_topk_blocks,
+                                                  int cand_block_size,
+                                                  uint8_t* d_out_cand_mask,
+                                                  int* d_out_idxs,
+                                                  int* out_topk,
+                                                  cudaStream_t stream) {
+  if (compress_total <= 0 || index_topk <= 0 || seq_len <= 0) {
+    if (out_topk != nullptr) *out_topk = 0;
+    return cudaSuccess;
+  }
+  const int topk = std::min(index_topk, compress_total);
+  if (out_topk != nullptr) *out_topk = topk;
+  const double weight_scale =
+      (1.0 / std::sqrt(static_cast<double>(idx_dim))) * (1.0 / std::sqrt(static_cast<double>(n_heads)));
+  dim3 grid((compress_total + 127) / 128, seq_len);
+  lightning_indexer_scores_kernel<<<grid, 128, 0, stream>>>(
+      d_q, d_k, d_proj_w, d_cand_mask, seq_len, compress_total, n_heads, idx_dim,
+      start_pos, ratio, weight_scale, d_scores_ws);
+  cudaError_t st = cudaGetLastError();
+  if (st != cudaSuccess) return st;
+
+  if (d_out_cand_mask != nullptr && cand_topk_blocks > 0 && cand_block_size > 0) {
+    st = launch_select_candidate_blocks_ws(
+        d_scores_ws, seq_len, compress_total, 0, start_pos, ratio,
+        cand_topk_blocks, cand_block_size, d_bmax_ws, d_out_cand_mask, stream);
+    if (st != cudaSuccess) return st;
+  }
+
+  lightning_indexer_topk_ws_kernel<<<seq_len, 256, 0, stream>>>(
+      d_scores_ws, seq_len, compress_total, start_pos, ratio, topk, kv_offset, d_out_idxs);
+  return cudaGetLastError();
+}
+
+cudaError_t launch_argmax_f32(const float* d_logits,
+                              int n_vocab,
+                              int32_t* d_out_idx,
+                              cudaStream_t stream) {
+  if (n_vocab <= 0 || d_logits == nullptr || d_out_idx == nullptr) return cudaErrorInvalidValue;
+  argmax_f32_kernel<<<1, 256, 0, stream>>>(d_logits, n_vocab, d_out_idx);
+  return cudaGetLastError();
 }
 
 }  // namespace ingine::model::deepseek
