@@ -199,7 +199,7 @@ DeepSeekLogitComparison compare_logit_distributions(std::span<const float> got,
   res.top1_margin_got = (got.size() >= 2 && std::isfinite(g_top2)) ? (g_top1 - g_top2) : 0.0;
   res.top1_margin_ref = (ref.size() >= 2 && std::isfinite(r_top2)) ? (r_top1 - r_top2) : 0.0;
   res.argmax_exact = (g_arg == r_arg);
-  res.near_tie_flagged = (!res.argmax_exact) && (res.top1_margin_ref < near_tie_margin);
+  res.near_tie_flagged = (res.top1_margin_ref < near_tie_margin);
   res.exact_byte_match = (std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
   res.max_abs = max_abs;
   res.l2_diff = std::sqrt(sq_diff);
@@ -239,7 +239,7 @@ DeepSeekLogitComparison compare_logit_distributions(std::span<const float> got,
       (res.cosine_sim >= min_cosine) &&
       (res.kl_ref_got <= max_kl) &&
       (res.max_abs <= max_abs_tol) &&
-      (res.argmax_exact || res.near_tie_flagged);
+      res.argmax_exact;
 
   res.passed_strict_bitlock = res.size_matched && res.all_finite && res.exact_byte_match && res.argmax_exact;
   return res;
@@ -497,6 +497,17 @@ DeepSeekGate2CoverageSummary evaluate_deepseek_gate2_coverage(
     if (!r.passed || r.status != "pass") {
       all_exec_ok = false;
       s.failed_rows.push_back(r.name + ":" + r.status);
+      continue;
+    }
+    if (!diagnostic_mode) {
+      if (r.name == "prompt30_greedy_eval" && (!std::isfinite(r.metric) || r.metric < 30.0)) {
+        all_exec_ok = false;
+        s.failed_rows.push_back("prompt30_greedy_eval:incomplete_count");
+      } else if (r.name == "csa_candidate_selection_20k" &&
+                 (!std::isfinite(r.metric) || r.metric < 20480.0)) {
+        all_exec_ok = false;
+        s.failed_rows.push_back("csa_candidate_selection_20k:context_below_20480");
+      }
     }
   }
 
@@ -506,7 +517,13 @@ DeepSeekGate2CoverageSummary evaluate_deepseek_gate2_coverage(
     if (it == by_name.end()) {
       s.missing_required_rows.push_back(name);
     } else if (it->second.passed && it->second.status == "pass") {
-      ++passed_req;
+      const bool extra_ok =
+          diagnostic_mode ||
+          ((name != "prompt30_greedy_eval" ||
+            (std::isfinite(it->second.metric) && it->second.metric >= 30.0)) &&
+           (name != "csa_candidate_selection_20k" ||
+            (std::isfinite(it->second.metric) && it->second.metric >= 20480.0)));
+      if (extra_ok) ++passed_req;
     }
   }
 

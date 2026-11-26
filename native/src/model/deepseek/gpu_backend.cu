@@ -362,17 +362,17 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
       profile_(std::move(profile)),
       gpu_cfg_(std::move(gpu_cfg)),
       ctx_([&]() {
-        if (gpu_cfg.require_verified_pack && !pack.is_verified_for_reuse()) {
+        if (gpu_cfg_.require_verified_pack && !pack_.is_verified_for_reuse()) {
           throw std::runtime_error("DeepSeekGpuBackend requires verified GGUF pack (fail-closed)");
         }
         int dev_count = 0;
         if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
           throw std::runtime_error("DeepSeekGpuBackend: no CUDA GPU device available");
         }
-        if (gpu_cfg.device_id < 0 || gpu_cfg.device_id >= dev_count) {
+        if (gpu_cfg_.device_id < 0 || gpu_cfg_.device_id >= dev_count) {
           throw std::out_of_range("DeepSeekGpuBackend: device_id out of range");
         }
-        return gpu_cfg.device_id;
+        return gpu_cfg_.device_id;
       }()) {
   ctx_.bind_to_current_thread();
 
@@ -632,8 +632,8 @@ void DeepSeekGpuBackend::upload_static_weights_and_alloc() {
   ws_.sh_u = ingine::DeviceBuffer(mc * inter * sizeof(float));
   ws_.sh_h = ingine::DeviceBuffer(mc * inter * sizeof(float));
   ws_.moe_out = ingine::DeviceBuffer(mc * H * sizeof(float));
-  ws_.exp_tok_rows = ingine::DeviceBuffer(mc * sizeof(int32_t));
-  ws_.exp_weights = ingine::DeviceBuffer(mc * sizeof(float));
+  ws_.exp_tok_rows = ingine::DeviceBuffer(std::max<size_t>(mc, topk) * sizeof(int32_t));
+  ws_.exp_weights = ingine::DeviceBuffer(std::max<size_t>(mc, topk) * sizeof(float));
   ws_.exp_in = ingine::DeviceBuffer(mc * H * sizeof(float));
   ws_.exp_g = ingine::DeviceBuffer(mc * inter * sizeof(float));
   ws_.exp_u = ingine::DeviceBuffer(mc * inter * sizeof(float));
@@ -823,6 +823,7 @@ bool DeepSeekGpuBackend::run_chunk_forward(
   const float* shared_compress_kv = nullptr;
   const float* shared_index_k = nullptr;
   const uint8_t* shared_cand_mask = nullptr;
+  int shared_cand_width = 0;
   int shared_topk_width = 0;
 
   for (int li = 0; li < L; ++li) {
@@ -990,7 +991,6 @@ bool DeepSeekGpuBackend::run_chunk_forward(
         }
         shared_compress_kv = static_cast<const float*>(lk.compress_kv_cache.p);
         shared_index_k = static_cast<const float*>(lk.indexer_k_cache.p);
-        shared_cand_mask = nullptr;
         shared_topk_width = 0;
       }
 
@@ -1010,7 +1010,10 @@ bool DeepSeekGpuBackend::run_chunk_forward(
         uint8_t* out_cmask = (is_cand_src && cfg.candidate_topk_blocks > 0 && cfg.candidate_block_size > 0)
                                  ? static_cast<uint8_t*>(ws_.cand_mask.p)
                                  : nullptr;
-        const uint8_t* in_cmask = is_cand_src ? nullptr : shared_cand_mask;
+        const bool uses_cand = (0 <= cfg.candidate_source_layer_id && cfg.candidate_source_layer_id < li);
+        const uint8_t* in_cmask = (uses_cand && shared_cand_mask != nullptr && shared_cand_width == compress_len)
+                                      ? shared_cand_mask
+                                      : nullptr;
         if (in_cmask != nullptr) {
           telemetry_.csa_candidates_used = true;
           const uint64_t kept_cap =
@@ -1029,7 +1032,10 @@ bool DeepSeekGpuBackend::run_chunk_forward(
             static_cast<float*>(ws_.scores_ws.p), static_cast<float*>(ws_.bmax_ws.p),
             cfg.candidate_topk_blocks, cfg.candidate_block_size, out_cmask,
             static_cast<int32_t*>(ws_.topk_idxs.p), &shared_topk_width, ctx_.stream));
-        if (out_cmask != nullptr) shared_cand_mask = out_cmask;
+        if (out_cmask != nullptr) {
+          shared_cand_mask = out_cmask;
+          shared_cand_width = compress_len;
+        }
       }
 
       if (compress_len > 0 && shared_compress_kv != nullptr) {
@@ -1128,12 +1134,29 @@ bool DeepSeekGpuBackend::run_chunk_forward(
         dl.sh_d_type, dl.ffn_down_shexp.p, static_cast<const float*>(ws_.sh_h.p),
         seq_len, dim, inter_dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
 
-    // Routed experts via VramLruSlab (+ async DMA on miss).
+    // Routed experts via VramLruSlab (+ async DMA on miss), deterministic eid-sorted accumulation.
     const auto& lay = host_store_.plan().layer_experts[static_cast<size_t>(li)];
     if (seq_len == 1) {
+      std::vector<std::pair<int32_t, float>> sorted_exps(static_cast<size_t>(topk));
       for (int k_i = 0; k_i < topk; ++k_i) {
-        const int32_t eid = h_exps[static_cast<size_t>(k_i)];
-        const float ew = h_ws[static_cast<size_t>(k_i)];
+        sorted_exps[static_cast<size_t>(k_i)] = {h_exps[static_cast<size_t>(k_i)],
+                                                 h_ws[static_cast<size_t>(k_i)]};
+      }
+      std::sort(sorted_exps.begin(), sorted_exps.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+      std::vector<float> sorted_w(static_cast<size_t>(topk));
+      for (int k_i = 0; k_i < topk; ++k_i) {
+        sorted_w[static_cast<size_t>(k_i)] = sorted_exps[static_cast<size_t>(k_i)].second;
+      }
+      const int32_t row0 = 0;
+      CUDA_CHECK(cudaMemcpyAsync(ws_.exp_tok_rows.p, &row0, sizeof(int32_t),
+                                 cudaMemcpyHostToDevice, ctx_.stream));
+      CUDA_CHECK(cudaMemcpyAsync(ws_.exp_weights.p, sorted_w.data(),
+                                 static_cast<size_t>(topk) * sizeof(float),
+                                 cudaMemcpyHostToDevice, ctx_.stream));
+      CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
+      for (int k_i = 0; k_i < topk; ++k_i) {
+        const int32_t eid = sorted_exps[static_cast<size_t>(k_i)].first;
         const uint8_t* exp_ptr = acquire_routed_expert_device_ptr(li, eid);
         CUDA_CHECK(launch_ggml_linear_f32(
             lay.gate_type, exp_ptr + lay.gate_off, static_cast<const float*>(ws_.x_norm.p),
@@ -1144,13 +1167,14 @@ bool DeepSeekGpuBackend::run_chunk_forward(
         CUDA_CHECK(launch_clamp_swiglu_f32(
             static_cast<const float*>(ws_.exp_g.p), static_cast<const float*>(ws_.exp_u.p),
             inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.exp_h.p), ctx_.stream));
-        CUDA_CHECK(launch_scale_f32(static_cast<float*>(ws_.exp_h.p), inter_dim, ew, ctx_.stream));
         CUDA_CHECK(launch_ggml_linear_f32(
             lay.down_type, exp_ptr + lay.down_off, static_cast<const float*>(ws_.exp_h.p),
             1, dim, inter_dim, static_cast<float*>(ws_.exp_d.p), ctx_.stream));
-        CUDA_CHECK(launch_add_f32(
-            static_cast<const float*>(ws_.moe_out.p), static_cast<const float*>(ws_.exp_d.p),
-            dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
+        CUDA_CHECK(launch_scatter_weighted_add_f32(
+            static_cast<const float*>(ws_.exp_d.p),
+            static_cast<const int32_t*>(ws_.exp_tok_rows.p),
+            static_cast<const float*>(ws_.exp_weights.p) + k_i,
+            1, dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
       }
     } else {
       std::unordered_map<int32_t, std::vector<std::pair<int32_t, float>>> grouped;
@@ -1168,6 +1192,7 @@ bool DeepSeekGpuBackend::run_chunk_forward(
           }
         }
       }
+      std::sort(order.begin(), order.end());
       for (int32_t eid : order) {
         const auto& batch = grouped[eid];
         const int m_e = static_cast<int>(batch.size());
@@ -1361,6 +1386,7 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
   }
 
   std::size_t reused = 0;
+  bool restored_ck = false;
   if (req.use_prefix_cache) {
     const int min_cap = caps.empty() ? T : caps.front();
     ingine::model::SessionLookupQuery q{state_identity_, req.prompt.ids, req.token_mask, req.prompt.images, true};
@@ -1370,6 +1396,7 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
       target = default_session_->restorable_prefix_len(target);
       if (target > 0 && default_session_->try_restore_prefix(target)) {
         reused = target;
+        restored_ck = true;
       } else {
         default_session_->reset();
       }
@@ -1379,6 +1406,8 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
   } else {
     default_session_->reset();
   }
+  last_eval_restored_checkpoint_ = restored_ck;
+  last_eval_reused_tokens_ = reused;
 
   const int chunk_cap = gpu_cfg_.prefill_chunk;
   int pos = static_cast<int>(reused);
@@ -1571,6 +1600,16 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   }
   update_peak_vram_and_rss();
   return stats;
+}
+
+bool DeepSeekGpuBackend::last_eval_restored_checkpoint() const noexcept {
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  return last_eval_restored_checkpoint_;
+}
+
+std::size_t DeepSeekGpuBackend::last_eval_reused_tokens() const noexcept {
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  return last_eval_reused_tokens_;
 }
 
 DeepSeekPhase2Telemetry DeepSeekGpuBackend::telemetry() const {

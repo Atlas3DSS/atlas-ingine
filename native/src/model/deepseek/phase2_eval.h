@@ -72,7 +72,7 @@ struct DeepSeekLogitComparison {
   double kl_ref_got = 0.0;  // KL(softmax(ref) || softmax(got))
   double max_abs = 0.0;
   double l2_diff = 0.0;
-  bool passed_cross_engine = false;  // cos >= 0.9999 && KL <= 1e-4 && max_abs <= 0.05 && (argmax_exact || near_tie_flagged)
+  bool passed_cross_engine = false;  // cos >= 0.9999 && KL <= 1e-4 && max_abs <= 0.05 && argmax_exact (near_tie_flagged separate)
   bool passed_strict_bitlock = false;
 };
 
