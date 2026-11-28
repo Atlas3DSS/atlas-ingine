@@ -131,12 +131,47 @@ void verify_pattern(const std::uint8_t* p, std::size_t n, std::uint64_t seed) {
   }
 }
 
+bool is_aligned(const void* p, std::size_t align) {
+  return (reinterpret_cast<std::uintptr_t>(p) % align) == 0;
+}
+
 bool is_2m_aligned(const void* p) {
-  return (reinterpret_cast<std::uintptr_t>(p) % ingine::kHugePageAlignBytes) == 0;
+  return is_aligned(p, ingine::kHugePageAlignBytes);
+}
+
+void test_hugepage_env_policy() {
+  const char* orig_ptr = std::getenv("INGINE_DISABLE_HUGEPAGES");
+  const bool had_orig = (orig_ptr != nullptr);
+  const std::string orig_val = had_orig ? std::string(orig_ptr) : std::string();
+#if defined(__ANDROID__)
+  constexpr bool kExpectedDefault = false;
+#else
+  constexpr bool kExpectedDefault = true;
+#endif
+  ::unsetenv("INGINE_DISABLE_HUGEPAGES");
+  INGINE_CHECK(ingine::hugepages_enabled() == kExpectedDefault);
+  ::setenv("INGINE_DISABLE_HUGEPAGES", "", 1);
+  INGINE_CHECK(ingine::hugepages_enabled() == kExpectedDefault);
+  ::setenv("INGINE_DISABLE_HUGEPAGES", "0", 1);
+  INGINE_CHECK(ingine::hugepages_enabled());
+  ::setenv("INGINE_DISABLE_HUGEPAGES", "false", 1);
+  INGINE_CHECK(ingine::hugepages_enabled());
+  ::setenv("INGINE_DISABLE_HUGEPAGES", "FALSE", 1);
+  INGINE_CHECK(ingine::hugepages_enabled());
+  ::setenv("INGINE_DISABLE_HUGEPAGES", "1", 1);
+  INGINE_CHECK(!ingine::hugepages_enabled());
+  ::setenv("INGINE_DISABLE_HUGEPAGES", "true", 1);
+  INGINE_CHECK(!ingine::hugepages_enabled());
+  if (had_orig) {
+    ::setenv("INGINE_DISABLE_HUGEPAGES", orig_val.c_str(), 1);
+  } else {
+    ::unsetenv("INGINE_DISABLE_HUGEPAGES");
+  }
 }
 
 void test_hugepage_allocations() {
   std::printf("[1/4] Testing 2 MiB huge-page allocations and fallback...\n");
+  test_hugepage_env_policy();
   constexpr std::size_t kFourMiB = 4ull << 20;
   const bool thp_sys = thp_system_enabled();
   const bool hp_env = ingine::hugepages_enabled();
@@ -172,7 +207,7 @@ void test_hugepage_allocations() {
     ingine::PinnedHostBuffer pinned(kFourMiB);
     INGINE_CHECK(pinned.data() != nullptr);
     INGINE_CHECK(pinned.size() == kFourMiB);
-    INGINE_CHECK(is_2m_aligned(pinned.data()));
+    INGINE_CHECK(is_aligned(pinned.data(), hp_env ? ingine::kHugePageAlignBytes : 4096));
     INGINE_CHECK(pinned.hugepage_advised() == hp_env);
     fill_pattern(static_cast<std::uint8_t*>(pinned.data()), kFourMiB, 0x55667788ull);
     verify_pattern(static_cast<const std::uint8_t*>(pinned.data()), kFourMiB, 0x55667788ull);
@@ -201,7 +236,7 @@ void test_hugepage_allocations() {
     INGINE_CHECK(mapped.data() != nullptr);
     INGINE_CHECK(mapped.size() == kFourMiB);
 #if !defined(INGINE_BACKEND_VULKAN) || !INGINE_BACKEND_VULKAN
-    INGINE_CHECK(is_2m_aligned(mapped.data()));
+    INGINE_CHECK(is_aligned(mapped.data(), hp_env ? ingine::kHugePageAlignBytes : 4096));
     INGINE_CHECK(mapped.hugepage_advised() == hp_env);
 #endif
     fill_pattern(static_cast<std::uint8_t*>(mapped.data()), kFourMiB, 0x99aabbccull);
@@ -219,7 +254,7 @@ void test_hugepage_allocations() {
   {
     ingine::DeviceBuffer dbuf(kFourMiB);
     INGINE_CHECK(dbuf.p != nullptr && dbuf.bytes == kFourMiB);
-    INGINE_CHECK(is_2m_aligned(dbuf.p));
+    INGINE_CHECK(is_aligned(dbuf.p, hp_env ? ingine::kHugePageAlignBytes : 256));
     INGINE_CHECK(dbuf.hugepage_advised() == hp_env);
     std::vector<std::uint8_t> src(kFourMiB), dst(kFourMiB, 0);
     fill_pattern(src.data(), kFourMiB, 0xdeadbeefull);
@@ -229,7 +264,7 @@ void test_hugepage_allocations() {
 
     ingine::DeviceArena arena(kFourMiB);
     INGINE_CHECK(arena.base() != nullptr);
-    INGINE_CHECK(is_2m_aligned(arena.base()));
+    INGINE_CHECK(is_aligned(arena.base(), hp_env ? ingine::kHugePageAlignBytes : 256));
     INGINE_CHECK(arena.hugepage_advised() == hp_env);
   }
 #endif
