@@ -47,7 +47,7 @@ DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 8003
 MIN_CUDA13_DRIVER = 580
 
-# Exact HF checkpoints documented in README.md and runtime-manifest.json.
+# Exact HF checkpoints documented in README_AGENTS.md and runtime-manifest.json.
 MODEL_TIERS: dict[str, dict[str, Any]] = {
     "small": {
         "id": "small",
