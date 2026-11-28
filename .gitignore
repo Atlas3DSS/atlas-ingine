@@ -17,3 +17,4 @@ results/serve-*.log
 /work
 # native (C++) build trees
 /native/build*
+/platos_key_c/build*
