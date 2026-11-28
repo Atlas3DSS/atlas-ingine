@@ -13,7 +13,9 @@ and optional AtlasCartridge v1 (#964/#965) manifests from ANY arbitrary LoRA:
         or multi-file LoRA directory)
       * Hugging Face repo (`hf:org/repo`, `hf:org/repo@rev::path/file.safetensors`)
   - Adapter formats auto-detected (across DiT, UNet, LLM, VLM, Audio, Text-Encoder):
-      * PEFT (`lora_A` / `lora_B`, named adapters, `lora_embedding_A/B`, `use_rslora`)
+      * PEFT (`lora_A` / `lora_B`, named adapters, `lora_embedding_A/B`, `use_rslora`,
+        exact PEFT `alpha_pattern` / `rank_pattern`, and Tinker 3D shared-factor MoE
+        `[1,r,in]`/`[E,out,r]` & `[E,r,in]`/`[1,out,r]` expert tensors)
       * Kohya / sd-scripts (`lora_down` / `lora_up`, `.alpha`, underscore keys)
       * Diffusers (`lora.down` / `lora.up`, `lora_linear_layer.down/up`)
       * DoRA (`lora_magnitude_vector`, `dora_scale`)
@@ -561,6 +563,9 @@ def _ldexp_scalar_checked(
 MAX_CERTIFIABLE_TERM_EXPONENT_SPREAD = 1000
 MIN_CERTIFIABLE_CANCELLATION_RATIO = 1e-10
 MIN_CERTIFIABLE_MODE_RESOLUTION = 1e-8
+MIN_DD_VERIFIED_MOE_MODE_RESOLUTION = 1e-9
+MAX_DD_VERIFIED_TRIPLET_REL_RESIDUAL = 1e-7
+_DD_SPLIT = float((1 << 27) + 1)
 
 
 def _ldexp_singular_values_checked(
@@ -692,7 +697,7 @@ def _merge_exact_duplicate_factors(B64: np.ndarray, A64: np.ndarray) -> Tuple[np
         s = u + sv
         if not np.all(np.isfinite(s)):
             return False, None
-        if not np.all(np.abs(s) >= 0.5 * (np.abs(u) + np.abs(sv))):
+        if _vec_norm_f64(s) < 0.5 * (_vec_norm_f64(u) + _vec_norm_f64(sv)):
             return False, None
         disjoint = (u == 0.0) | (sv == 0.0)
         exact_add = ((s - u) == sv) & ((s - sv) == u)
@@ -822,11 +827,346 @@ def _normalize_factor_exp(arr: np.ndarray, *, context: str) -> Tuple[np.ndarray,
     return np.ldexp(X, -e_max), e_max, False
 
 
+def _dd_two_sum(a: Any, b: Any) -> Tuple[Any, Any]:
+    """Knuth error-free transformation: `a + b = s + e` exact in IEEE-754 FP64."""
+    s = a + b
+    v = s - a
+    e = (a - (s - v)) + (b - v)
+    return s, e
+
+
+def _dd_two_prod(a: Any, b: Any) -> Tuple[Any, Any]:
+    """Dekker-Veltkamp error-free product: `a * b = p + e` exact in IEEE-754 FP64 (no FMA required)."""
+    p = a * b
+    ca = _DD_SPLIT * a
+    ah = ca - (ca - a)
+    al = a - ah
+    cb = _DD_SPLIT * b
+    bh = cb - (cb - b)
+    bl = b - bh
+    e = ((ah * bh - p) + ah * bl + al * bh) + al * bl
+    return p, e
+
+
+def _dd_add(ah: Any, al: Any, bh: Any, bl: Any) -> Tuple[Any, Any]:
+    """Full IEEE-accurate 106-bit double-double addition `(ah, al) + (bh, bl)`."""
+    sh, sl = _dd_two_sum(ah, bh)
+    th, tl = _dd_two_sum(al, bl)
+    c = sl + th
+    vh, vl = _dd_two_sum(sh, c)
+    w = tl + vl
+    return _dd_two_sum(vh, w)
+
+
+def _dd_mul(ah: Any, al: Any, bh: Any, bl: Any) -> Tuple[Any, Any]:
+    """106-bit double-double multiplication `(ah, al) * (bh, bl)`."""
+    ph, pl = _dd_two_prod(ah, bh)
+    pl = pl + (ah * bl + al * bh)
+    return _dd_two_sum(ph, pl)
+
+
+def _dd_div_scalar(ah: float, al: float, bh: float, bl: float) -> Tuple[float, float]:
+    """106-bit double-double scalar division `(ah, al) / (bh, bl)`."""
+    q1 = ah / bh
+    ph, pl = _dd_two_prod(q1, bh)
+    pl = pl + q1 * bl
+    ph, pl = _dd_two_sum(ph, pl)
+    rh, rl = _dd_add(ah, al, -ph, -pl)
+    q2 = (rh + rl) / bh
+    sh, sl = _dd_two_sum(q1, q2)
+    ph2, pl2 = _dd_mul(sh, sl, bh, bl)
+    rh2, rl2 = _dd_add(ah, al, -ph2, -pl2)
+    q3 = (rh2 + rl2) / bh
+    return _dd_add(sh, sl, q3, 0.0)
+
+
+def _dd_sqrt_scalar(ah: float, al: float) -> Tuple[float, float]:
+    """106-bit double-double scalar square root of `(ah, al) >= 0`."""
+    if ah <= 0.0:
+        return 0.0, 0.0
+    xh = math.sqrt(ah)
+    xl = 0.0
+    for _ in range(2):
+        qh, ql = _dd_div_scalar(ah, al, xh, xl)
+        sh, sl = _dd_add(xh, xl, qh, ql)
+        xh, xl = 0.5 * sh, 0.5 * sl
+    return xh, xl
+
+
+def _dd_sum_vec(vh: np.ndarray, vl: np.ndarray) -> Tuple[float, float]:
+    """Vectorized pairwise tree reduction in 106-bit double-double."""
+    h = np.asarray(vh, dtype=np.float64).ravel()
+    l = np.asarray(vl, dtype=np.float64).ravel()
+    n = int(h.size)
+    if n == 0:
+        return 0.0, 0.0
+    while n > 1:
+        half = n // 2
+        nh, nl = _dd_add(h[:half], l[:half], h[half : 2 * half], l[half : 2 * half])
+        if n & 1:
+            th, tl = _dd_add(nh[-1:], nl[-1:], h[-1:], l[-1:])
+            nh[-1] = th[0]
+            nl[-1] = tl[0]
+        h, l = nh, nl
+        n = half
+    return float(h[0]), float(l[0])
+
+
+def _dd_dot(ah: np.ndarray, al: np.ndarray, bh: np.ndarray, bl: np.ndarray) -> Tuple[float, float]:
+    ph, pl = _dd_mul(ah, al, bh, bl)
+    return _dd_sum_vec(ph, pl)
+
+
+def _dd_mgs_qr(X: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """Two-pass Modified Gram-Schmidt QR in 106-bit double-double (`X: [m, r]` with `m >= r`)."""
+    m, r = int(X.shape[0]), int(X.shape[1])
+    if m < r or r <= 0:
+        return None
+    Qh = np.zeros((m, r), dtype=np.float64)
+    Ql = np.zeros((m, r), dtype=np.float64)
+    Rh = np.zeros((r, r), dtype=np.float64)
+    Rl = np.zeros((r, r), dtype=np.float64)
+    for j in range(r):
+        vh = np.array(X[:, j], dtype=np.float64, copy=True)
+        vl = np.zeros((m,), dtype=np.float64)
+        for _ in range(2):
+            for i in range(j):
+                dh, dl = _dd_dot(Qh[:, i], Ql[:, i], vh, vl)
+                if not (math.isfinite(dh) and math.isfinite(dl)):
+                    return None
+                Rh[i, j], Rl[i, j] = _dd_add(float(Rh[i, j]), float(Rl[i, j]), dh, dl)
+                ph, pl = _dd_mul(Qh[:, i], Ql[:, i], dh, dl)
+                vh, vl = _dd_add(vh, vl, -ph, -pl)
+        n2h, n2l = _dd_dot(vh, vl, vh, vl)
+        if not (math.isfinite(n2h) and math.isfinite(n2l)) or n2h <= 0.0:
+            return None
+        nh, nl = _dd_sqrt_scalar(n2h, n2l)
+        if not (math.isfinite(nh) and math.isfinite(nl)) or nh <= 0.0:
+            return None
+        Rh[j, j], Rl[j, j] = nh, nl
+        invh, invl = _dd_div_scalar(1.0, 0.0, nh, nl)
+        qh, ql = _dd_mul(vh, vl, invh, invl)
+        if not (np.all(np.isfinite(qh)) and np.all(np.isfinite(ql))):
+            return None
+        Qh[:, j] = qh
+        Ql[:, j] = ql
+    return Qh, Ql, Rh, Rl
+
+
+def _dd_jacobi_svd_square(
+    Ch: np.ndarray, Cl: np.ndarray
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    """One-sided Jacobi SVD in 106-bit double-double for small square `r x r` cores (`r <= 64`)."""
+    r = int(Ch.shape[0])
+    Wh = np.array(Ch, dtype=np.float64, copy=True)
+    Wl = np.array(Cl, dtype=np.float64, copy=True)
+    Vh = np.eye(r, dtype=np.float64)
+    Vl = np.zeros((r, r), dtype=np.float64)
+    for _ in range(32):
+        any_rot = False
+        for p in range(r - 1):
+            for q in range(p + 1, r):
+                apph, appl = _dd_dot(Wh[:, p], Wl[:, p], Wh[:, p], Wl[:, p])
+                aqqh, aqql = _dd_dot(Wh[:, q], Wl[:, q], Wh[:, q], Wl[:, q])
+                apqh, apql = _dd_dot(Wh[:, p], Wl[:, p], Wh[:, q], Wl[:, q])
+                if not (math.isfinite(apph) and math.isfinite(aqqh) and math.isfinite(apqh)):
+                    return None
+                if apph <= 0.0 or aqqh <= 0.0:
+                    continue
+                if apqh * apqh <= 1e-56 * apph * aqqh:
+                    continue
+                any_rot = True
+                diffh, diffl = _dd_add(aqqh, aqql, -apph, -appl)
+                tauh, taul = _dd_div_scalar(diffh, diffl, 2.0 * apqh, 2.0 * apql)
+                t2h, t2l = _dd_mul(tauh, taul, tauh, taul)
+                o2h, o2l = _dd_add(1.0, 0.0, t2h, t2l)
+                sqh, sql = _dd_sqrt_scalar(o2h, o2l)
+                if tauh >= 0.0:
+                    denh, denl = _dd_add(tauh, taul, sqh, sql)
+                    th, tl = _dd_div_scalar(1.0, 0.0, denh, denl)
+                else:
+                    denh, denl = _dd_add(-tauh, -taul, sqh, sql)
+                    th, tl = _dd_div_scalar(-1.0, 0.0, denh, denl)
+                tsqh, tsql = _dd_mul(th, tl, th, tl)
+                c2h, c2l = _dd_add(1.0, 0.0, tsqh, tsql)
+                csqh, csql = _dd_sqrt_scalar(c2h, c2l)
+                ch, cl = _dd_div_scalar(1.0, 0.0, csqh, csql)
+                sh, sl = _dd_mul(th, tl, ch, cl)
+                # Rotate columns (p, q) of W and V
+                wph, wpl = Wh[:, p].copy(), Wl[:, p].copy()
+                wqh, wql = Wh[:, q].copy(), Wl[:, q].copy()
+                a1h, a1l = _dd_mul(ch, cl, wph, wpl)
+                b1h, b1l = _dd_mul(sh, sl, wqh, wql)
+                Wh[:, p], Wl[:, p] = _dd_add(a1h, a1l, -b1h, -b1l)
+                a2h, a2l = _dd_mul(sh, sl, wph, wpl)
+                b2h, b2l = _dd_mul(ch, cl, wqh, wql)
+                Wh[:, q], Wl[:, q] = _dd_add(a2h, a2l, b2h, b2l)
+
+                vph, vpl = Vh[:, p].copy(), Vl[:, p].copy()
+                vqh, vql = Vh[:, q].copy(), Vl[:, q].copy()
+                va1h, va1l = _dd_mul(ch, cl, vph, vpl)
+                vb1h, vb1l = _dd_mul(sh, sl, vqh, vql)
+                Vh[:, p], Vl[:, p] = _dd_add(va1h, va1l, -vb1h, -vb1l)
+                va2h, va2l = _dd_mul(sh, sl, vph, vpl)
+                vb2h, vb2l = _dd_mul(ch, cl, vqh, vql)
+                Vh[:, q], Vl[:, q] = _dd_add(va2h, va2l, vb2h, vb2l)
+        if not any_rot:
+            break
+
+    sh_vec = np.zeros((r,), dtype=np.float64)
+    sl_vec = np.zeros((r,), dtype=np.float64)
+    Uch = np.zeros((r, r), dtype=np.float64)
+    Ucl = np.zeros((r, r), dtype=np.float64)
+    for k in range(r):
+        n2h, n2l = _dd_dot(Wh[:, k], Wl[:, k], Wh[:, k], Wl[:, k])
+        if not (math.isfinite(n2h) and math.isfinite(n2l)) or n2h <= 0.0:
+            return None
+        nh, nl = _dd_sqrt_scalar(n2h, n2l)
+        if not (math.isfinite(nh) and math.isfinite(nl)) or nh <= 0.0:
+            return None
+        sh_vec[k], sl_vec[k] = nh, nl
+        invh, invl = _dd_div_scalar(1.0, 0.0, nh, nl)
+        Uch[:, k], Ucl[:, k] = _dd_mul(Wh[:, k], Wl[:, k], invh, invl)
+    order = np.argsort(-sh_vec, kind="mergesort")
+    sh_vec = sh_vec[order]
+    sl_vec = sl_vec[order]
+    Uch = Uch[:, order]
+    Ucl = Ucl[:, order]
+    Vtch = Vh[:, order].T.copy()
+    Vtcl = Vl[:, order].T.copy()
+    return Uch, Ucl, sh_vec, sl_vec, Vtch, Vtcl
+
+
+def _dd_refine_and_certify_lowrank_svd(
+    B_bal: np.ndarray,
+    A_bal: np.ndarray,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Refine `(B_bal @ A_bal)` thin SVD in 106-bit double-double and certify FP64 triplets via Weyl residuals.
+
+    Returns `(U, s_unit, Vt)` ONLY when:
+      1. `r <= min(m, n, 64)` and full 106-bit MGS QR + Jacobi SVD succeeds with all finite entries.
+      2. Every mode satisfies `s_i / comp_abs_sum_i >= MIN_DD_VERIFIED_MOE_MODE_RESOLUTION` (`1e-9`).
+      3. Final FP64 `U` and `Vt` are orthonormal to `<= 1e-12` in 106-bit arithmetic.
+      4. Direct 106-bit singular-triplet residuals against ORIGINAL `(B_bal, A_bal)` satisfy
+         `max(||B_bal @ (A_bal @ v_i) - s_i u_i||_2, ||A_bal.T @ (B_bal.T @ u_i) - s_i v_i||_2) / s_i
+          <= MAX_DD_VERIFIED_TRIPLET_REL_RESIDUAL` (`1e-7`) for EVERY mode.
+    Otherwise returns `None` (caller fails closed).
+    """
+    m, r_act = int(B_bal.shape[0]), int(B_bal.shape[1])
+    n = int(A_bal.shape[1])
+    if r_act <= 0 or r_act > 64 or m < r_act or n < r_act:
+        return None
+    qr_b = _dd_mgs_qr(B_bal)
+    if qr_b is None:
+        return None
+    Qbh, Qbl, Rbh, Rbl = qr_b
+    qr_a = _dd_mgs_qr(A_bal.T)
+    if qr_a is None:
+        return None
+    Qah, Qal, Rah, Ral = qr_a
+
+    # 106-bit core = Rb @ Ra.T
+    Ch = np.zeros((r_act, r_act), dtype=np.float64)
+    Cl = np.zeros((r_act, r_act), dtype=np.float64)
+    for k in range(r_act):
+        ph, pl = _dd_mul(Rbh[:, k : k + 1], Rbl[:, k : k + 1], Rah[:, k : k + 1].T, Ral[:, k : k + 1].T)
+        Ch, Cl = _dd_add(Ch, Cl, ph, pl)
+    if not (np.all(np.isfinite(Ch)) and np.all(np.isfinite(Cl))):
+        return None
+
+    jsvd = _dd_jacobi_svd_square(Ch, Cl)
+    if jsvd is None:
+        return None
+    Uch, Ucl, sh_vec, _sl_vec, Vtch, Vtcl = jsvd
+
+    # Lift back in 106-bit and round ONCE to FP64: U = Qb @ Uc, Vt = Vtc @ Qa.T
+    Uh = np.zeros((m, r_act), dtype=np.float64)
+    Ul = np.zeros((m, r_act), dtype=np.float64)
+    for k in range(r_act):
+        ph, pl = _dd_mul(Qbh[:, k : k + 1], Qbl[:, k : k + 1], Uch[k : k + 1, :], Ucl[k : k + 1, :])
+        Uh, Ul = _dd_add(Uh, Ul, ph, pl)
+    Vth = np.zeros((r_act, n), dtype=np.float64)
+    Vtl = np.zeros((r_act, n), dtype=np.float64)
+    for k in range(r_act):
+        ph, pl = _dd_mul(Vtch[:, k : k + 1], Vtcl[:, k : k + 1], Qah[:, k : k + 1].T, Qal[:, k : k + 1].T)
+        Vth, Vtl = _dd_add(Vth, Vtl, ph, pl)
+    if not (np.all(np.isfinite(Uh)) and np.all(np.isfinite(Vth)) and np.all(np.isfinite(sh_vec))):
+        return None
+
+    U_out = np.asarray(Uh, dtype=np.float64)
+    Vt_out = np.asarray(Vth, dtype=np.float64)
+    s_out = np.asarray(sh_vec, dtype=np.float64)
+
+    # Check refined resolution floor (>= 1e-9) against original balanced factors
+    b_col_norms = np.array([_vec_norm_f64(B_bal[:, j]) for j in range(r_act)], dtype=np.float64)
+    a_row_norms = np.array([_vec_norm_f64(A_bal[j, :]) for j in range(r_act)], dtype=np.float64)
+    left_abs = (np.abs(U_out).T @ np.abs(B_bal)) @ a_row_norms
+    right_abs = (np.abs(Vt_out) @ np.abs(A_bal).T) @ b_col_norms
+    comp_abs = np.maximum(left_abs, right_abs)
+    for i in range(r_act):
+        cas = float(comp_abs[i])
+        sv = float(s_out[i])
+        if cas > 0.0 and sv < MIN_DD_VERIFIED_MOE_MODE_RESOLUTION * cas:
+            return None
+        if sv <= 0.0:
+            return None
+
+    # Independently certify 106-bit orthonormality of the RETURNED FP64 U and Vt
+    zm = np.zeros((m,), dtype=np.float64)
+    zn = np.zeros((n,), dtype=np.float64)
+    for i in range(r_act):
+        for j in range(i, r_act):
+            target = 1.0 if i == j else 0.0
+            gu_h, _ = _dd_dot(U_out[:, i], zm, U_out[:, j], zm)
+            gv_h, _ = _dd_dot(Vt_out[i, :], zn, Vt_out[j, :], zn)
+            if abs(gu_h - target) > 1e-12 or abs(gv_h - target) > 1e-12:
+                return None
+
+    # Independently certify 106-bit Weyl singular-triplet residuals directly against ORIGINAL (B_bal, A_bal)
+    for i in range(r_act):
+        sv = float(s_out[i])
+        u_i = U_out[:, i]
+        v_i = Vt_out[i, :]
+        # M @ v_i = B_bal @ (A_bal @ v_i) in 106-bit
+        mvh = np.zeros((m,), dtype=np.float64)
+        mvl = np.zeros((m,), dtype=np.float64)
+        for j in range(r_act):
+            t_h, t_l = _dd_dot(A_bal[j, :], zn, v_i, zn)
+            ph, pl = _dd_mul(B_bal[:, j], zm, t_h, t_l)
+            mvh, mvl = _dd_add(mvh, mvl, ph, pl)
+        su_h, su_l = _dd_two_prod(sv, u_i)
+        rl_h, rl_l = _dd_add(mvh, mvl, -su_h, -su_l)
+        rl2_h, _ = _dd_dot(rl_h, rl_l, rl_h, rl_l)
+        if not math.isfinite(rl2_h) or rl2_h < 0.0:
+            return None
+        if math.sqrt(rl2_h) > MAX_DD_VERIFIED_TRIPLET_REL_RESIDUAL * sv:
+            return None
+
+        # M^T @ u_i = A_bal.T @ (B_bal.T @ u_i) in 106-bit
+        mtuh = np.zeros((n,), dtype=np.float64)
+        mtul = np.zeros((n,), dtype=np.float64)
+        for j in range(r_act):
+            t_h, t_l = _dd_dot(B_bal[:, j], zm, u_i, zm)
+            ph, pl = _dd_mul(A_bal[j, :], zn, t_h, t_l)
+            mtuh, mtul = _dd_add(mtuh, mtul, ph, pl)
+        sv_h, sv_l = _dd_two_prod(sv, v_i)
+        rr_h, rr_l = _dd_add(mtuh, mtul, -sv_h, -sv_l)
+        rr2_h, _ = _dd_dot(rr_h, rr_l, rr_h, rr_l)
+        if not math.isfinite(rr2_h) or rr2_h < 0.0:
+            return None
+        if math.sqrt(rr2_h) > MAX_DD_VERIFIED_TRIPLET_REL_RESIDUAL * sv:
+            return None
+
+    return U_out, s_out, Vt_out
+
+
 def _exact_lowrank_svd_with_exp(
     B: np.ndarray,
     A: np.ndarray,
     scale: float = 1.0,
     scale_exp: int = 0,
+    *,
+    allow_dd_borderline_cert: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int, np.ndarray]:
     """Internal exponent-carrying low-rank QR-SVD returning `(U, s_unit, Vt, exp_shift, dust_mask)` with global + per-mode cancellation guards."""
     B64 = np.asarray(B, dtype=np.float64)
@@ -879,15 +1219,25 @@ def _exact_lowrank_svd_with_exp(
     left_mode_abs = (np.abs(U).T @ np.abs(B_bal)) @ a_row_norms_orig
     right_mode_abs = (np.abs(Vt) @ np.abs(A_bal).T) @ b_col_norms_orig
     comp_abs_sum = np.maximum(left_mode_abs, right_mode_abs)
+    first_fail: Optional[Tuple[int, float]] = None
     for i in range(len(s_unit)):
         cas = float(comp_abs_sum[i])
         sv = float(s_unit[i])
         if cas > 0.0 and sv < MIN_CERTIFIABLE_MODE_RESOLUTION * cas:
-            raise LoRAExtractorError(
-                f"Uncertifiable FP64 QR/SVD resolution on mode[{i}] of low-rank product "
-                f"(sigma/comp_abs_sum = {sv / cas:.3e} < {MIN_CERTIFIABLE_MODE_RESOLUTION:.0e}); "
-                f"FP64 spectrum cannot be certified"
-            )
+            first_fail = (i, sv / cas)
+            break
+    if first_fail is not None:
+        fail_idx, fail_ratio = first_fail
+        if allow_dd_borderline_cert and fail_ratio >= 0.5 * MIN_DD_VERIFIED_MOE_MODE_RESOLUTION:
+            dd_res = _dd_refine_and_certify_lowrank_svd(B_bal, A_bal)
+            if dd_res is not None:
+                U_dd, s_dd, Vt_dd = dd_res
+                return U_dd, s_dd, Vt_dd, tot_shift, np.zeros(len(s_dd), dtype=bool)
+        raise LoRAExtractorError(
+            f"Uncertifiable FP64 QR/SVD resolution on mode[{fail_idx}] of low-rank product "
+            f"(sigma/comp_abs_sum = {fail_ratio:.3e} < {MIN_CERTIFIABLE_MODE_RESOLUTION:.0e}); "
+            f"FP64 spectrum cannot be certified"
+        )
     # Tag true rank-deficiency dust (orthogonal to every active rank-1 term) vs genuine small modes
     P_mode = Uc.T @ Rb
     Q_mode = Vtc @ Ra
@@ -916,6 +1266,7 @@ def exact_lowrank_svd(
     scale: float = 1.0,
     *,
     scale_exp: int = 0,
+    allow_dd_borderline_cert: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Exact FP64 thin SVD of `M = (scale * 2**scale_exp) * B @ A` (`B:[m,r]`, `A:[r,n]`) in `O((m+n)r^2)` via exponent-balanced QR.
 
@@ -924,12 +1275,18 @@ def exact_lowrank_svd(
       - Global Frobenius cancellation `>= MIN_CERTIFIABLE_CANCELLATION_RATIO` (1e-10) and per-reported-mode
         two one-sided QR/SVD resolution checks from the original balanced factors:
         `sigma_i / max(sum_j(|u_i|^T|b_j|)||a_j||_2, sum_j||b_j||_2(|a_j||v_i|)) >= MIN_CERTIFIABLE_MODE_RESOLUTION` (1e-8).
+      - When `allow_dd_borderline_cert=True` (scoped strictly to Tinker 3D shared-factor MoE experts), borderline modes
+        down to `MIN_DD_VERIFIED_MOE_MODE_RESOLUTION` (1e-9) are recomputed in 106-bit double-double arithmetic and
+        accepted ONLY if the returned FP64 singular triplets pass an independent 106-bit orthonormality (`<= 1e-12`) and
+        direct Weyl residual certificate (`<= MAX_DD_VERIFIED_TRIPLET_REL_RESIDUAL`, `1e-7`) against original `(B, A)`.
       - Exact zero columns/rows and bitwise-duplicate zero-cancellation rank-1 factors (e.g. `B=ones((m,r)), A=I`)
         are structurally reduced prior to QR; general non-trivial numerical rank deficiency indistinguishable from
         `O(eps64)` modes in FP64 (e.g. `det=1` `B=[[v,v+1],[v-1,v]]`) is rejected fail-closed.
       - Final singular values must be representable in IEEE-754 FP64 without unrepresentable overflow/underflow.
     """
-    U, s_unit, Vt, tot_shift, dust_mask = _exact_lowrank_svd_with_exp(B, A, scale=scale, scale_exp=scale_exp)
+    U, s_unit, Vt, tot_shift, dust_mask = _exact_lowrank_svd_with_exp(
+        B, A, scale=scale, scale_exp=scale_exp, allow_dd_borderline_cert=allow_dd_borderline_cert
+    )
     s_out = _ldexp_singular_values_checked(s_unit, tot_shift, context="exact_lowrank_svd singular value", dust_mask=dust_mask)
     return U, s_out, Vt
 
@@ -3083,10 +3440,146 @@ def resolve_lora_targets(
     return resolved
 
 
+_TINKER_EXPERT_KEY_RE = re.compile(r"(?:^|\.)experts(?:\.|$)")
+_TINKER_INDEXED_EXPERT_KEY_RE = re.compile(r"(?:^|\.)experts\.\d+(?:\.|$)")
+
+
+def _is_tinker_indexed_expert_key(base: str) -> bool:
+    """Return True when the pre-adapter base key is ALREADY indexed to a specific expert (e.g. `.experts.0.conv`)."""
+    raw = base.split("::", 1)[0]
+    return _TINKER_INDEXED_EXPERT_KEY_RE.search(raw) is not None
+
+
+def _is_tinker_expert_key(base: str) -> bool:
+    """Return True ONLY for unindexed batched MoE `.experts` modules (excludes already-indexed `.experts.<idx>.*`)."""
+    raw = base.split("::", 1)[0]
+    return (_TINKER_EXPERT_KEY_RE.search(raw) is not None) and (_TINKER_INDEXED_EXPERT_KEY_RE.search(raw) is None)
+
+
+def _expand_moe_expert_base_name(base: str, expert_idx: int) -> str:
+    """Expand a batched 3D MoE base key into its per-expert canonical base key.
+
+    Mirrors `tinker_cookbook.weights._merge_utils.plan_expert_ops` (`target_key.replace(".experts", f".experts.{e}")`)
+    while preserving any optional `::<adapter>` tag.
+    """
+    if "::" in base:
+        raw, adp = base.split("::", 1)
+        adp_tag = f"::{adp}"
+    else:
+        raw, adp_tag = base, ""
+    if ".experts." in raw:
+        exp_raw = raw.replace(".experts.", f".experts.{expert_idx}.", 1)
+    elif raw.startswith("experts."):
+        exp_raw = f"experts.{expert_idx}.{raw[len('experts.'):]}"
+    elif raw.endswith(".experts"):
+        exp_raw = f"{raw}.{expert_idx}"
+    else:
+        exp_raw = f"{raw}.expert_{expert_idx}"
+    return f"{exp_raw}{adp_tag}"
+
+
+def _classify_3d_lora_pair(
+    base: str,
+    a_shape: Tuple[int, ...],
+    b_shape: Tuple[int, ...],
+    adapter_config: Mapping[str, Any],
+) -> Tuple[str, int, int]:
+    """Classify a `>2D` `(lora_A, lora_B)` pair into `('moe_empty', 0, 0)`, `('moe', num_experts, rank)`, or `('conv', 0, rank)`.
+
+    Implements exact `tinker_cookbook.weights._merge.expand_expert_lora_tensors` broadcasting and fail-closed
+    validation for unindexed batched 3D MoE expert tensors while preserving already-indexed `.experts.<idx>.*`
+    layers strictly on the ordinary Conv path:
+      - `lora_A`: `(E_a, r, in_dim)`
+      - `lora_B`: `(E_b, out_dim, r)`
+      - Broadcasts `E_a == 1` across `E_b > 1` (shared A, e.g. `w1`/`w3`), `E_b == 1` across `E_a > 1`
+        (shared B, e.g. `w2`), or matched per-expert `E_a == E_b > 1`.
+      - Rejects `(E_a == 1 and E_b == 1)`, mismatched `E_a != E_b`, rank mismatch, mixed 2D/3D on batched `.experts`,
+        and half-empty placeholders fail-closed with `LoRAExtractorError`.
+      - Skips dual-empty placeholders (`a_size == 0 and b_size == 0`) on batched `.experts` matching `tinker_cookbook`.
+    """
+    is_indexed_exp = _is_tinker_indexed_expert_key(base)
+    is_exp = _is_tinker_expert_key(base)
+    a_size = int(math.prod(a_shape))
+    b_size = int(math.prod(b_shape))
+
+    if a_size == 0 or b_size == 0:
+        if is_exp and a_size == 0 and b_size == 0:
+            return "moe_empty", 0, 0
+        raise LoRAExtractorError(
+            f"Empty/mismatched LoRA tensor on layer {base!r}: A={a_shape}, B={b_shape}"
+        )
+
+    if is_exp and (len(a_shape) != 3 or len(b_shape) != 3):
+        raise LoRAExtractorError(
+            f"Expert LoRA tensors on {base!r} must both be 3D (or both 2D), got A={a_shape}, B={b_shape}"
+        )
+
+    if len(a_shape) == 3 and len(b_shape) == 3 and not is_indexed_exp:
+        ea, ra_moe, in_moe = int(a_shape[0]), int(a_shape[1]), int(a_shape[2])
+        eb, out_moe, rb_moe = int(b_shape[0]), int(b_shape[1]), int(b_shape[2])
+        moe_broadcast_ok = (
+            (ea == eb and ea > 1)
+            or (ea == 1 and eb > 1)
+            or (eb == 1 and ea > 1)
+        )
+        is_moe = (ra_moe == rb_moe and ra_moe > 0 and in_moe > 0 and out_moe > 0 and moe_broadcast_ok)
+        is_conv1d = (
+            int(a_shape[0]) == int(b_shape[1])
+            and int(b_shape[2]) == 1
+            and int(a_shape[0]) > 0
+            and int(a_shape[1]) > 0
+            and int(a_shape[2]) > 0
+            and int(b_shape[0]) > 0
+        )
+
+        if is_exp:
+            if not (ra_moe == rb_moe and ra_moe > 0 and in_moe > 0 and out_moe > 0):
+                raise LoRAExtractorError(
+                    f"Invalid 3D MoE LoRA rank/dimensions on {base!r}: A={a_shape}, B={b_shape}"
+                )
+            if ea == 1 and eb == 1:
+                raise LoRAExtractorError(
+                    f"Cannot broadcast 3D MoE LoRA on {base!r}: both A and B have 1 expert (A={a_shape}, B={b_shape})"
+                )
+            if not moe_broadcast_ok:
+                raise LoRAExtractorError(
+                    f"3D MoE expert count mismatch on {base!r}: A has {ea} experts, B has {eb} experts "
+                    f"(A={a_shape}, B={b_shape})"
+                )
+            return "moe", max(ea, eb), ra_moe
+
+        if is_moe and not is_conv1d:
+            return "moe", max(ea, eb), ra_moe
+        if is_conv1d and not is_moe:
+            return "conv", 0, int(a_shape[0])
+        if is_conv1d and is_moe:
+            cfg_r = _match_rank_from_config(base, adapter_config) if adapter_config else None
+            if cfg_r is not None:
+                if cfg_r == ra_moe and cfg_r != int(a_shape[0]):
+                    return "moe", max(ea, eb), ra_moe
+                if cfg_r == int(a_shape[0]) and cfg_r != ra_moe:
+                    return "conv", 0, int(a_shape[0])
+            return "conv", 0, int(a_shape[0])
+
+        raise LoRAExtractorError(
+            f"Incompatible 3D LoRA shapes on {base!r} (neither valid Conv1D LoCon nor valid 3D MoE): "
+            f"A={a_shape}, B={b_shape}"
+        )
+
+    # Ordinary Conv1D/Conv2D/Conv3D LoCon (including already-indexed `.experts.<idx>.conv`): validate rank compatibility
+    r_conv = int(a_shape[0])
+    if r_conv <= 0 or len(b_shape) < 2 or int(b_shape[1]) != r_conv or int(math.prod(b_shape[2:])) != 1:
+        raise LoRAExtractorError(
+            f"Incompatible Conv LoCon shapes on {base!r}: A={a_shape}, B={b_shape}"
+        )
+    return "conv", 0, r_conv
+
+
 def inspect_lora_target(target: ResolvedTarget) -> Dict[str, Any]:
     """Fast header-only inspection with strict safetensors validation and cross-shard duplicate rejection."""
     all_keys: List[str] = []
     seen_keys: set[str] = set()
+    key_shapes: Dict[str, Tuple[int, ...]] = {}
     meta_merged: Dict[str, str] = {}
     dtype_counts: Dict[str, int] = defaultdict(int)
     total_bytes = 0
@@ -3100,6 +3593,7 @@ def inspect_lora_target(target: ResolvedTarget) -> Dict[str, Any]:
                 raise SafeTensorsFormatError(f"Duplicate tensor key {k!r} across shards in {target.label}")
             seen_keys.add(k)
             all_keys.append(k)
+            key_shapes[k] = tuple(int(x) for x in info["shape"])
             dtype_counts[str(info["dtype"])] += 1
 
     adapter_config: Dict[str, Any] = {}
@@ -3107,6 +3601,7 @@ def inspect_lora_target(target: ResolvedTarget) -> Dict[str, Any]:
         adapter_config = json.loads(target.adapter_config_path.read_text(encoding="utf-8"))
 
     slot_counts: Dict[str, int] = defaultdict(int)
+    group_shapes: Dict[str, Dict[str, Tuple[int, ...]]] = defaultdict(dict)
     bases: set[str] = set()
     unmatched: List[str] = []
     for k in sorted(all_keys):
@@ -3114,17 +3609,57 @@ def inspect_lora_target(target: ResolvedTarget) -> Dict[str, Any]:
         for pat, slot in _SUFFIX_RULES:
             m = pat.match(k)
             if m:
+                base = m.group("base")
+                adp = m.groupdict().get("adp")
+                grp_key = f"{base}::{adp}" if (adp and adp != "default") else base
                 slot_counts[slot] += 1
-                bases.add(m.group("base"))
+                group_shapes[grp_key][slot] = key_shapes[k]
+                bases.add(base)
                 matched = True
                 break
         if not matched:
             unmatched.append(k)
 
+    moe_3d_groups = 0
+    moe_expanded_matrices = 0
+    moe_empty_placeholders = 0
+    has_non_moe_peft = bool(slot_counts.get("emb_A", 0))
+    for grp_key, sh_map in sorted(group_shapes.items()):
+        a_sh = sh_map.get("A")
+        b_sh = sh_map.get("B")
+        is_peft_pair = a_sh is not None and b_sh is not None
+        if not is_peft_pair and "down" in sh_map and "up" in sh_map:
+            a_sh, b_sh = sh_map["down"], sh_map["up"]
+        elif not is_peft_pair and "diffusers_down" in sh_map and "diffusers_up" in sh_map:
+            a_sh, b_sh = sh_map["diffusers_down"], sh_map["diffusers_up"]
+        if a_sh is not None and b_sh is not None and "mid" not in sh_map:
+            a_empty = int(math.prod(a_sh)) == 0
+            b_empty = int(math.prod(b_sh)) == 0
+            if a_empty or b_empty:
+                if _is_tinker_expert_key(grp_key) and a_empty and b_empty:
+                    moe_empty_placeholders += 1
+                    continue
+                raise LoRAExtractorError(
+                    f"Empty/mismatched LoRA tensor on layer {grp_key!r}: A={a_sh}, B={b_sh}"
+                )
+            if len(a_sh) > 2 or len(b_sh) > 2:
+                kind_3d, n_exp, _ = _classify_3d_lora_pair(grp_key, a_sh, b_sh, adapter_config)
+                if kind_3d == "moe":
+                    moe_3d_groups += 1
+                    moe_expanded_matrices += n_exp
+                    continue
+            if is_peft_pair:
+                has_non_moe_peft = True
+
     locs = [parse_layer_location(b) for b in sorted(bases)]
     arch = infer_architecture_family(sorted(bases), locs, adapter_config=adapter_config, metadata=meta_merged)
     formats = _classify_formats_from_slots(slot_counts, adapter_config)
-    return {
+    if moe_3d_groups > 0:
+        if not has_non_moe_peft and "peft_lora" in formats:
+            formats = [f for f in formats if f != "peft_lora"]
+        if "tinker_moe_lora" not in formats:
+            formats = sorted(formats + ["tinker_moe_lora"])
+    out: Dict[str, Any] = {
         "label": target.label,
         "source_spec": target.source_spec,
         "files": [str(f) for f in target.safetensors_files],
@@ -3139,6 +3674,12 @@ def inspect_lora_target(target: ResolvedTarget) -> Dict[str, Any]:
         "has_adapter_config": bool(adapter_config),
         "metadata_keys": sorted(meta_merged.keys()),
     }
+    if moe_3d_groups > 0 or moe_empty_placeholders > 0:
+        out["moe_3d_layer_groups"] = moe_3d_groups
+        out["moe_expanded_expert_matrices"] = moe_expanded_matrices
+        if moe_empty_placeholders > 0:
+            out["moe_empty_placeholders_skipped"] = moe_empty_placeholders
+    return out
 
 
 def _classify_formats_from_slots(slot_counts: Mapping[str, int], adapter_config: Mapping[str, Any]) -> List[str]:
@@ -3237,18 +3778,26 @@ def load_arbitrary_lora(
     del raw_tensors
 
     matrices: List[LoraMatrixSVD] = []
+    seen_matrix_names: set[str] = set()
     vector_diffs: List[VectorDiffRecord] = []
     formats_seen: set[str] = set()
     dora_count = 0
+
+    def _register_matrix(rec: LoraMatrixSVD) -> None:
+        if rec.name in seen_matrix_names:
+            raise LoRAExtractorError(f"Duplicate matrix key {rec.name!r} in {target.label}")
+        seen_matrix_names.add(rec.name)
+        matrices.append(rec)
 
     for base in sorted(groups.keys()):
         g = groups[base]
         loc = parse_layer_location(base.split("::", 1)[0])
         tensor_alpha: Optional[float] = None
+        alpha_vec: Optional[np.ndarray] = None
         if "alpha" in g:
-            a_arr = np.asarray(g["alpha"], dtype=np.float64).reshape(-1)
-            if a_arr.size >= 1:
-                tensor_alpha = float(a_arr[0])
+            alpha_vec = np.asarray(g["alpha"], dtype=np.float64).reshape(-1)
+            if alpha_vec.size >= 1:
+                tensor_alpha = float(alpha_vec[0])
 
         dora_vec: Optional[np.ndarray] = None
         if "dora_scale" in g:
@@ -3256,7 +3805,7 @@ def load_arbitrary_lora(
             dora_count += 1
             formats_seen.add("dora")
 
-        # 1) Standard LoRA / DoRA / LoCon (PEFT, Kohya, Diffusers)
+        # 1) Standard LoRA / DoRA / LoCon / Tinker 3D Shared-Factor MoE (PEFT, Kohya, Diffusers)
         a_arr = g.get("A")
         b_arr = g.get("B")
         kind_hint = "peft_lora"
@@ -3271,13 +3820,19 @@ def load_arbitrary_lora(
             kind_hint = "lora_embedding"
 
         if a_arr is not None and b_arr is not None:
+            if "mid" not in g and (a_arr.size == 0 or b_arr.size == 0):
+                if _is_tinker_expert_key(base) and a_arr.size == 0 and b_arr.size == 0:
+                    continue
+                raise LoRAExtractorError(
+                    f"Empty/mismatched LoRA tensor on layer {base!r}: A={a_arr.shape}, B={b_arr.shape}"
+                )
             conv_kshape: Tuple[int, ...] = ()
             adapter_kind = "dora" if dora_vec is not None else (
                 "lora_embedding" if kind_hint == "lora_embedding" else "lora"
             )
-            formats_seen.add(kind_hint)
 
             if "mid" in g:
+                formats_seen.add(kind_hint)
                 # Exact per-entry exponent-preserving Tucker LoCon: einsum('ij...,jr,ip->pr...', mid, down_2d, up_2d)
                 mid_64 = np.asarray(g["mid"], dtype=np.float64)
                 conv_kshape = tuple(int(x) for x in mid_64.shape[2:])
@@ -3325,8 +3880,87 @@ def load_arbitrary_lora(
                 adapter_kind = "locon_tucker"
                 formats_seen.add("lycoris_locon")
             elif a_arr.ndim > 2 or b_arr.ndim > 2:
+                kind_3d, num_experts, r_3d = _classify_3d_lora_pair(
+                    base, tuple(int(x) for x in a_arr.shape), tuple(int(x) for x in b_arr.shape), adapter_config
+                )
+                if kind_3d == "moe_empty":
+                    continue
+                if kind_3d == "moe":
+                    if dora_vec is not None:
+                        raise LoRAExtractorError(
+                            f"DoRA magnitude vector is not supported for 3D batched MoE layer {base!r}"
+                        )
+                    if alpha_vec is not None and alpha_vec.size not in (1, num_experts):
+                        raise LoRAExtractorError(
+                            f"Invalid alpha tensor size {alpha_vec.size} for {num_experts}-expert 3D MoE layer {base!r}"
+                        )
+                    formats_seen.add("tinker_moe_lora")
+                    per_exp_alpha = alpha_vec is not None and alpha_vec.size == num_experts
+                    if not per_exp_alpha:
+                        alpha_u, scale_u, sc_mant_u, sc_exp_u, srule_u = _resolve_scale(
+                            base=base,
+                            rank=r_3d,
+                            tensor_alpha=tensor_alpha,
+                            adapter_config=adapter_config,
+                            metadata=meta_merged,
+                        )
+                    shared_a = int(a_arr.shape[0]) == 1
+                    shared_b = int(b_arr.shape[0]) == 1
+                    a_shared_2d = a_arr[0] if shared_a else None
+                    b_shared_2d = b_arr[0] if shared_b else None
+                    for exp_idx in range(num_experts):
+                        exp_base = _expand_moe_expert_base_name(base, exp_idx)
+                        exp_loc = parse_layer_location(exp_base.split("::", 1)[0])
+                        if per_exp_alpha:
+                            alpha_e, scale_e, sc_mant_e, sc_exp_e, srule_e = _resolve_scale(
+                                base=base,
+                                rank=r_3d,
+                                tensor_alpha=float(alpha_vec[exp_idx]),  # type: ignore[index]
+                                adapter_config=adapter_config,
+                                metadata=meta_merged,
+                            )
+                        else:
+                            alpha_e, scale_e, sc_mant_e, sc_exp_e, srule_e = (
+                                alpha_u,
+                                scale_u,
+                                sc_mant_u,
+                                sc_exp_u,
+                                srule_u,
+                            )
+                        a_e = a_shared_2d if a_shared_2d is not None else a_arr[exp_idx]
+                        b_e = b_shared_2d if b_shared_2d is not None else b_arr[exp_idx]
+                        U_e, s_e, Vt_e = exact_lowrank_svd(
+                            b_e, a_e, scale=sc_mant_e, scale_exp=sc_exp_e, allow_dd_borderline_cert=True
+                        )
+                        _register_matrix(
+                            LoraMatrixSVD(
+                                name=exp_base,
+                                canonical_name=exp_loc.canonical_name,
+                                section=exp_loc.section,
+                                block_index=exp_loc.block_index,
+                                block_key=exp_loc.block_key,
+                                module_type=exp_loc.module_type,
+                                module_role=exp_loc.module_role,
+                                adapter_kind="tinker_moe_lora",
+                                naming_style=exp_loc.naming_style,
+                                out_dim=int(U_e.shape[0]),
+                                in_dim=int(Vt_e.shape[1]),
+                                orig_rank=r_3d,
+                                alpha=alpha_e,
+                                scale=scale_e,
+                                scale_rule=srule_e,
+                                U=U_e.astype(store_dtype, copy=False),
+                                s=s_e.astype(np.float64, copy=False),
+                                Vt=Vt_e.astype(store_dtype, copy=False),
+                                full_s=s_e.astype(np.float64, copy=False),
+                                conv_kernel_shape=(),
+                                dora_scale=None,
+                            )
+                        )
+                    continue
                 # Standard Conv1D / Conv2D / Conv3D LoCon
-                r = int(a_arr.shape[0])
+                formats_seen.add(kind_hint)
+                r = r_3d
                 if a_arr.ndim > 2:
                     conv_kshape = tuple(int(x) for x in a_arr.shape[2:])
                 elif b_arr.ndim > 2:
@@ -3342,6 +3976,7 @@ def load_arbitrary_lora(
                 adapter_kind = "dora" if dora_vec is not None else "locon"
                 formats_seen.add("lycoris_locon")
             else:
+                formats_seen.add(kind_hint)
                 r = int(a_arr.shape[0])
                 alpha, scale, sc_mant, sc_exp, srule = _resolve_scale(
                     base=base, rank=r, tensor_alpha=tensor_alpha, adapter_config=adapter_config, metadata=meta_merged
@@ -3350,7 +3985,7 @@ def load_arbitrary_lora(
                 full_s = s
                 orig_r = r
 
-            matrices.append(
+            _register_matrix(
                 LoraMatrixSVD(
                     name=base,
                     canonical_name=loc.canonical_name,
@@ -3401,7 +4036,7 @@ def load_arbitrary_lora(
                 max_store_rank=max_store_rank,
                 max_dense_elements=max_dense_elements,
             )
-            matrices.append(
+            _register_matrix(
                 LoraMatrixSVD(
                     name=base,
                     canonical_name=loc.canonical_name,
@@ -3467,7 +4102,7 @@ def load_arbitrary_lora(
                 scale_exp=sc_exp,
                 max_store_rank=max_store_rank,
             )
-            matrices.append(
+            _register_matrix(
                 LoraMatrixSVD(
                     name=base,
                     canonical_name=loc.canonical_name,
@@ -3523,7 +4158,7 @@ def load_arbitrary_lora(
                 U_full, full_s_u, Vt_full, e_fd, dust_fd = _dense_svd_with_exp(mat2d, context="full_diff SVD")
                 full_s = _ldexp_singular_values_checked(full_s_u, e_fd, context="full_diff singular value", dust_mask=dust_fd)
                 k = min(len(full_s), max_store_rank)
-                matrices.append(
+                _register_matrix(
                     LoraMatrixSVD(
                         name=base,
                         canonical_name=loc.canonical_name,
