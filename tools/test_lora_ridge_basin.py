@@ -24,6 +24,7 @@ Tests:
 """
 from __future__ import annotations
 
+import decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import json
@@ -2954,6 +2955,441 @@ class TestAstartesReviewRegressions(unittest.TestCase):
                 if mode == "repro":
                     self.assertAlmostEqual(float(m_rel.s[0]), 6.0, places=6)
                     np.testing.assert_allclose(rec, dw_peft_2d, atol=1e-6)
+
+    def test_tinker_3d_shared_factor_moe_expert_lora_support(self) -> None:
+        """Tinker 3D shared-factor MoE expert LoRA (A=[1,r,in]/B=[E,out,r], A=[E,r,in]/B=[1,out,r], A=[E,r,in]/B=[E,out,r])."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            rng = np.random.default_rng(1017)
+
+            # 1) Mixed Tinker checkpoint: 2D attention + 3D MoE w1 (shared A), w2 (shared B), w3 (per-expert A & B),
+            #    plus a dual-empty placeholder (e.g. unused projection) and alpha_pattern override on w2!
+            E, r, d_in, d_mid = 4, 3, 24, 16
+            d_tink = tdp / "tinker_moe_mixed"
+            d_tink.mkdir(parents=True, exist_ok=True)
+            (d_tink / "adapter_config.json").write_text(
+                json.dumps(
+                    {
+                        "peft_type": "LORA",
+                        "task_type": "CAUSAL_LM",
+                        "r": r,
+                        "lora_alpha": 12,
+                        "alpha_pattern": {"w2": 24},
+                        "use_rslora": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            attn_A = rng.normal(0.0, 0.2, size=(r, d_in)).astype(np.float64)
+            attn_B = rng.normal(0.0, 0.2, size=(d_in, r)).astype(np.float64)
+            w1_A = rng.normal(0.0, 0.2, size=(1, r, d_in)).astype(np.float64)
+            w1_B = rng.normal(0.0, 0.2, size=(E, d_mid, r)).astype(np.float64)
+            w1_B[2] = 0.0  # sparse zero expert (like step-0 unrouted expert)
+            w2_A = rng.normal(0.0, 0.2, size=(E, r, d_mid)).astype(np.float64)
+            w2_B = rng.normal(0.0, 0.2, size=(1, d_in, r)).astype(np.float64)
+            w3_A = rng.normal(0.0, 0.2, size=(E, r, d_in)).astype(np.float64)
+            w3_B = rng.normal(0.0, 0.2, size=(E, d_mid, r)).astype(np.float64)
+            empty_A = np.zeros((0, r, d_in), dtype=np.float64)
+            empty_B = np.zeros((0, d_mid, r), dtype=np.float64)
+
+            t_tink = {
+                "language_model.layers.0.attn.wq_du.lora_A.weight": attn_A,
+                "language_model.layers.0.attn.wq_du.lora_B.weight": attn_B,
+                "language_model.layers.0.mlp.experts.w1.lora_A.weight": w1_A,
+                "language_model.layers.0.mlp.experts.w1.lora_B.weight": w1_B,
+                "language_model.layers.0.mlp.experts.w2.lora_A.weight": w2_A,
+                "language_model.layers.0.mlp.experts.w2.lora_B.weight": w2_B,
+                "language_model.layers.0.mlp.experts.w3.lora_A.weight": w3_A,
+                "language_model.layers.0.mlp.experts.w3.lora_B.weight": w3_B,
+                "language_model.layers.1.mlp.experts.w3.lora_A.weight": empty_A,
+                "language_model.layers.1.mlp.experts.w3.lora_B.weight": empty_B,
+            }
+            lrb.save_safetensors_numpy(t_tink, d_tink / "adapter_model.safetensors")
+
+            # Header-only inspect detects mixed peft_lora + tinker_moe_lora and counts 3*E expanded experts + 1 empty placeholder
+            tgt_tink = lrb.resolve_lora_targets([str(d_tink)])[0]
+            insp = lrb.inspect_lora_target(tgt_tink)
+            self.assertEqual(insp["architecture_family"], "llm")
+            self.assertEqual(insp["adapter_formats_detected"], ["peft_lora", "tinker_moe_lora"])
+            self.assertEqual(insp["moe_3d_layer_groups"], 3)
+            self.assertEqual(insp["moe_expanded_expert_matrices"], 3 * E)
+            self.assertEqual(insp["moe_empty_placeholders_skipped"], 1)
+
+            # Full exact FP64 load matches exact per-expert B[e] @ A[e] * (alpha / r)
+            ld = lrb.load_arbitrary_lora(tgt_tink)
+            self.assertEqual(ld.architecture_family, "llm")
+            self.assertEqual(ld.primary_adapter_format, "mixed:peft_lora+tinker_moe_lora")
+            self.assertEqual(len(ld.matrices), 1 + 3 * E)
+            by_name = {m.name: m for m in ld.matrices}
+
+            # Verify attention layer (scale = 12/3 = 4.0)
+            m_attn = by_name["language_model.layers.0.attn.wq_du"]
+            self.assertEqual(m_attn.adapter_kind, "lora")
+            self.assertAlmostEqual(m_attn.scale, 4.0, places=12)
+            np.testing.assert_allclose((m_attn.U * m_attn.s) @ m_attn.Vt, 4.0 * (attn_B @ attn_A), atol=1e-12)
+
+            # Verify all E expanded experts across w1 (shared A, scale 4), w2 (shared B, alpha_pattern scale 8), w3 (unshared, scale 4)
+            for e in range(E):
+                m1 = by_name[f"language_model.layers.0.mlp.experts.{e}.w1"]
+                self.assertEqual(m1.adapter_kind, "tinker_moe_lora")
+                self.assertEqual(m1.block_key, "language_model.layers.0")
+                self.assertEqual(m1.module_role, "mlp_up_gate")
+                self.assertAlmostEqual(m1.scale, 4.0, places=12)
+                np.testing.assert_allclose((m1.U * m1.s) @ m1.Vt, 4.0 * (w1_B[e] @ w1_A[0]), atol=1e-12)
+                if e == 2:
+                    np.testing.assert_allclose(m1.s, np.zeros(r), atol=0.0)
+
+                m2 = by_name[f"language_model.layers.0.mlp.experts.{e}.w2"]
+                self.assertEqual(m2.adapter_kind, "tinker_moe_lora")
+                self.assertEqual(m2.module_role, "mlp_down")
+                self.assertAlmostEqual(m2.scale, 8.0, places=12)
+                np.testing.assert_allclose((m2.U * m2.s) @ m2.Vt, 8.0 * (w2_B[0] @ w2_A[e]), atol=1e-12)
+
+                m3 = by_name[f"language_model.layers.0.mlp.experts.{e}.w3"]
+                self.assertEqual(m3.adapter_kind, "tinker_moe_lora")
+                self.assertEqual(m3.module_role, "mlp_up_gate")
+                self.assertAlmostEqual(m3.scale, 4.0, places=12)
+                np.testing.assert_allclose((m3.U * m3.s) @ m3.Vt, 4.0 * (w3_B[e] @ w3_A[e]), atol=1e-12)
+
+            # 2) Exact 1:1 cross-LoRA alignment between 3D Tinker MoE and standard 2D per-expert PEFT LoRA (FrobCos == 1.0!)
+            d_2d = tdp / "peft_2d_per_expert_ref"
+            d_2d.mkdir(parents=True, exist_ok=True)
+            (d_2d / "adapter_config.json").write_text((d_tink / "adapter_config.json").read_text(encoding="utf-8"), encoding="utf-8")
+            t_2d = {
+                "language_model.layers.0.attn.wq_du.lora_A.weight": attn_A,
+                "language_model.layers.0.attn.wq_du.lora_B.weight": attn_B,
+            }
+            for e in range(E):
+                t_2d[f"language_model.layers.0.mlp.experts.{e}.w1.lora_A.weight"] = w1_A[0]
+                t_2d[f"language_model.layers.0.mlp.experts.{e}.w1.lora_B.weight"] = w1_B[e]
+                t_2d[f"language_model.layers.0.mlp.experts.{e}.w2.lora_A.weight"] = w2_A[e]
+                t_2d[f"language_model.layers.0.mlp.experts.{e}.w2.lora_B.weight"] = w2_B[0]
+                t_2d[f"language_model.layers.0.mlp.experts.{e}.w3.lora_A.weight"] = w3_A[e]
+                t_2d[f"language_model.layers.0.mlp.experts.{e}.w3.lora_B.weight"] = w3_B[e]
+            lrb.save_safetensors_numpy(t_2d, d_2d / "adapter_model.safetensors")
+            ld_2d = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(d_2d)])[0])
+            profs_cmp = {
+                "tinker3d": lrb.summarize_lora_ridges_and_basins(ld),
+                "peft2d": lrb.summarize_lora_ridges_and_basins(ld_2d),
+            }
+            interf = lrb.compute_cross_lora_interference({"tinker3d": ld, "peft2d": ld_2d}, profs_cmp)
+            self.assertTrue(interf["all_pairs_exact"])
+            self.assertEqual(interf["shared_compatible_layer_counts"]["tinker3d"]["peft2d"], 1 + 3 * E)
+            self.assertAlmostEqual(interf["global_frobenius_cosine_matrix"]["tinker3d"]["peft2d"], 1.0, places=10)
+
+            # 3) End-to-end analyze + export (incl. orthogonal control + INT4 + anti_cart) on Tinker 3D MoE checkpoint
+            rep = lrb.run_analysis(
+                [f"tink={d_tink}"],
+                out_dir=tdp / "tink_out",
+                export=True,
+                export_presets=["rank1_all_fp16", "random_orthogonal_rank1_control_fp16", "rank1_all_int4"],
+                export_anti_cart=True,
+                anti_cart_rank=4,
+                quiet=True,
+            )
+            self.assertEqual(rep["profiles"]["tink"]["num_matrices"], 1 + 3 * E)
+            self.assertEqual(rep["profiles"]["tink"]["primary_adapter_format"], "mixed:peft_lora+tinker_moe_lora")
+            self.assertTrue(rep["exports"]["tink"]["rank1_all_fp16"]["fidelity_is_exact"])
+            self.assertIn("tink", rep["atlas_cartridges_v1"])
+
+            # 4) Ambiguity edge cases:
+            #    (a) .experts key at r=1, out=1 (A=[1,1,16], B=[4,1,1]) MUST classify as 4-expert 3D MoE, NOT Conv1D!
+            p_r1_moe = tdp / "r1_experts_moe.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "language_model.layers.0.mlp.experts.w1.lora_A.weight": np.ones((1, 1, 16), dtype=np.float64),
+                    "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.arange(1, 5, dtype=np.float64).reshape(4, 1, 1),
+                    "language_model.layers.0.mlp.experts.w1.alpha": np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64),
+                },
+                p_r1_moe,
+            )
+            ld_r1 = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_r1_moe)])[0])
+            self.assertEqual(ld_r1.primary_adapter_format, "tinker_moe_lora")
+            self.assertEqual(len(ld_r1.matrices), 4)
+            for e in range(4):
+                self.assertAlmostEqual(float(ld_r1.matrices[e].s[0]), float((e + 1) * (e + 1) * 4.0), places=12)
+
+            #    (b) Non-expert Conv1D (A=[1,1,5], B=[4,1,1]) MUST remain Conv1D LoCon!
+            p_r1_conv = tdp / "r1_conv1d.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "encoder.layers.0.conv.lora_A.weight": np.ones((1, 1, 5), dtype=np.float64),
+                    "encoder.layers.0.conv.lora_B.weight": np.ones((4, 1, 1), dtype=np.float64),
+                    "encoder.layers.0.conv.alpha": np.array(1.0, dtype=np.float64),
+                },
+                p_r1_conv,
+            )
+            ld_conv = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_r1_conv)])[0])
+            self.assertEqual(len(ld_conv.matrices), 1)
+            self.assertEqual(ld_conv.matrices[0].adapter_kind, "locon")
+            self.assertEqual(ld_conv.matrices[0].conv_kernel_shape, (5,))
+
+            #    (c) Subnormal alpha = 3*2^-1074 + rsLoRA on 3D MoE preserves exact exponent-carrying spectrum!
+            sub_u = math.ldexp(1.0, -1074)
+            s600, s475 = math.ldexp(1.0, 600), math.ldexp(1.0, 475)
+            d_sub = tdp / "moe_subnormal_rslora"
+            d_sub.mkdir(parents=True, exist_ok=True)
+            (d_sub / "adapter_config.json").write_text(
+                json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 3.0 * sub_u, "use_rslora": True}),
+                encoding="utf-8",
+            )
+            lrb.save_safetensors_numpy(
+                {
+                    "base_model.model.language_model.layers.0.mlp.experts.w1.lora_A.weight": (s475 * np.eye(4))[None, :, :],
+                    "base_model.model.language_model.layers.0.mlp.experts.w1.lora_B.weight": np.stack(
+                        [s600 * np.eye(4), 2.0 * s600 * np.eye(4)], axis=0
+                    ),
+                },
+                d_sub / "adapter_model.safetensors",
+            )
+            ld_sub = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(d_sub)])[0])
+            self.assertEqual(len(ld_sub.matrices), 2)
+            np.testing.assert_allclose(ld_sub.matrices[0].s, np.full(4, 3.0), rtol=1e-12)
+            np.testing.assert_allclose(ld_sub.matrices[1].s, np.full(4, 6.0), rtol=1e-12)
+
+            #    (d) Real-world Step-0 Adam pattern: FP32 near-rank-1 B with bitwise-exact negated duplicate columns
+            #        (B[:, 2] == -B[:, 3]) and FP32 Gaussian A (some opposite-sign coordinates, bit-exact in FP64)
+            #        MUST merge bit-exactly to rank r-1 and certify residual FP32 modes (~5e-9) cleanly!
+            rng_s0 = np.random.default_rng(1018)
+            A_s0 = rng_s0.normal(0.0, 0.01, size=(1, 4, 64)).astype(np.float32)
+            base_sign = rng_s0.choice([-1.0, 1.0], size=(48, 1)).astype(np.float32) * np.float32(1e-4)
+            B_s0_e0 = base_sign + rng_s0.normal(0.0, 2e-11, size=(48, 4)).astype(np.float32)
+            B_s0_e0[:, 3] = -B_s0_e0[:, 2]  # bitwise-exact negated duplicate column
+            B_s0 = np.stack([B_s0_e0, B_s0_e0 * np.float32(2.0)], axis=0)
+            p_s0 = tdp / "step0_adam_dup_col.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "language_model.layers.0.mlp.experts.w1.lora_A.weight": A_s0,
+                    "language_model.layers.0.mlp.experts.w1.lora_B.weight": B_s0,
+                    "language_model.layers.0.mlp.experts.w1.alpha": np.array(4.0, dtype=np.float32),
+                },
+                p_s0,
+            )
+            ld_s0 = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_s0)])[0])
+            self.assertEqual(len(ld_s0.matrices), 2)
+            self.assertEqual(len(ld_s0.matrices[0].s), 3)  # merged exact col 2 == -col 3 -> rank 3!
+            np.testing.assert_allclose(
+                (ld_s0.matrices[0].U * ld_s0.matrices[0].s) @ ld_s0.matrices[0].Vt,
+                B_s0_e0.astype(np.float64) @ A_s0[0].astype(np.float64),
+                atol=1e-15,
+            )
+
+            # 5) Fail-closed rejections (exact tinker_cookbook expand_expert_lora_tensors parity + safety guards)
+            bad_cases = [
+                # Both E=1 forbidden by tinker_cookbook
+                ("both_e1", {"language_model.layers.0.mlp.experts.w1.lora_A.weight": np.ones((1, 2, 8)), "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.ones((1, 6, 2))}),
+                # Expert count mismatch (4 vs 6)
+                ("e_mismatch", {"language_model.layers.0.mlp.experts.w1.lora_A.weight": np.ones((4, 2, 8)), "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.ones((6, 6, 2))}),
+                # Rank mismatch (2 vs 3)
+                ("r_mismatch", {"language_model.layers.0.mlp.experts.w1.lora_A.weight": np.ones((1, 2, 8)), "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.ones((4, 6, 3))}),
+                # Mixed 3D + 2D on .experts
+                ("mixed_ndim", {"language_model.layers.0.mlp.experts.w1.lora_A.weight": np.ones((1, 2, 8)), "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.ones((6, 2))}),
+                # Half-empty placeholder
+                ("half_empty", {"language_model.layers.0.mlp.experts.w1.lora_A.weight": np.zeros((0, 2, 8)), "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.ones((4, 6, 2))}),
+                # Invalid per-expert alpha vector length
+                ("bad_alpha_len", {"language_model.layers.0.mlp.experts.w1.lora_A.weight": np.ones((1, 2, 8)), "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.ones((4, 6, 2)), "language_model.layers.0.mlp.experts.w1.alpha": np.ones((3,))}),
+                # Duplicate expanded expert collision (both 3D experts.w1 and 2D experts.0.w1)
+                ("dup_expert", {"language_model.layers.0.mlp.experts.w1.lora_A.weight": np.ones((1, 2, 8)), "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.ones((2, 6, 2)), "language_model.layers.0.mlp.experts.0.w1.lora_A.weight": np.ones((2, 8)), "language_model.layers.0.mlp.experts.0.w1.lora_B.weight": np.ones((6, 2))}),
+                # DoRA magnitude vector unsupported on 3D batched MoE
+                ("moe_dora", {"language_model.layers.0.mlp.experts.w1.lora_A.weight": np.ones((1, 2, 8)), "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.ones((2, 6, 2)), "language_model.layers.0.mlp.experts.w1.lora_magnitude_vector.weight": np.ones((6,))}),
+            ]
+            for tag, td_bad in bad_cases:
+                pb = tdp / f"bad_moe_{tag}.safetensors"
+                lrb.save_safetensors_numpy(td_bad, pb)
+                with self.assertRaises(lrb.LoRAExtractorError, msg=f"bad MoE case {tag} must fail closed"):
+                    lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(pb)])[0])
+
+            # 6) Review regressions for indexed experts on conv path, strict 1e-8 global guard + 106-bit MoE cert,
+            #    and dual-empty 1D placeholders before dimensional dispatch:
+            #    (a) Already-indexed `mlp.experts.0.conv` Conv1D A=(1,1,5), B=(4,1,1) -> ONE (4,5) Conv1D (NOT 4 experts!)
+            p_idx_c1 = tdp / "indexed_expert_conv1d.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "language_model.layers.0.mlp.experts.0.conv.lora_A.weight": np.ones((1, 1, 5), dtype=np.float64),
+                    "language_model.layers.0.mlp.experts.0.conv.lora_B.weight": np.ones((4, 1, 1), dtype=np.float64),
+                    "language_model.layers.0.mlp.experts.0.conv.alpha": np.array(1.0, dtype=np.float64),
+                },
+                p_idx_c1,
+            )
+            t_idx_c1 = lrb.resolve_lora_targets([str(p_idx_c1)])[0]
+            insp_c1 = lrb.inspect_lora_target(t_idx_c1)
+            self.assertNotIn("tinker_moe_lora", insp_c1["adapter_formats_detected"])
+            self.assertNotIn("moe_3d_layer_groups", insp_c1)
+            ld_c1 = lrb.load_arbitrary_lora(t_idx_c1)
+            self.assertEqual(len(ld_c1.matrices), 1)
+            self.assertEqual(ld_c1.matrices[0].name, "language_model.layers.0.mlp.experts.0.conv")
+            self.assertEqual(ld_c1.matrices[0].adapter_kind, "locon")
+            self.assertEqual((ld_c1.matrices[0].out_dim, ld_c1.matrices[0].in_dim), (4, 5))
+            self.assertEqual(ld_c1.matrices[0].conv_kernel_shape, (5,))
+
+            #    (b) Already-indexed `mlp.experts.0.conv` Conv2D A=(2,3,3,3), B=(4,2,1,1) -> ONE (4,27) Conv2D!
+            p_idx_c2 = tdp / "indexed_expert_conv2d.safetensors"
+            A_c2 = rng.normal(size=(2, 3, 3, 3)).astype(np.float64)
+            B_c2 = rng.normal(size=(4, 2, 1, 1)).astype(np.float64)
+            lrb.save_safetensors_numpy(
+                {
+                    "language_model.layers.0.mlp.experts.0.conv.lora_A.weight": A_c2,
+                    "language_model.layers.0.mlp.experts.0.conv.lora_B.weight": B_c2,
+                    "language_model.layers.0.mlp.experts.0.conv.alpha": np.array(2.0, dtype=np.float64),
+                },
+                p_idx_c2,
+            )
+            t_idx_c2 = lrb.resolve_lora_targets([str(p_idx_c2)])[0]
+            insp_c2 = lrb.inspect_lora_target(t_idx_c2)
+            self.assertNotIn("tinker_moe_lora", insp_c2["adapter_formats_detected"])
+            ld_c2 = lrb.load_arbitrary_lora(t_idx_c2)
+            self.assertEqual(len(ld_c2.matrices), 1)
+            self.assertEqual(ld_c2.matrices[0].adapter_kind, "locon")
+            self.assertEqual(ld_c2.matrices[0].conv_kernel_shape, (3, 3))
+            np.testing.assert_allclose(
+                (ld_c2.matrices[0].U * ld_c2.matrices[0].s) @ ld_c2.matrices[0].Vt,
+                B_c2.reshape(4, 2) @ A_c2.reshape(2, 27),
+                atol=1e-12,
+            )
+
+            #    (c) Strict 1e-8 global guard preserved: B=[[40000,40001],[39999,40000]], A=I MUST fail closed on BOTH
+            #        ordinary 2D LoRA AND 3D Tinker MoE (ratio 1.105e-10 < 1e-8 and < 1e-9)!
+            B_40k = np.array([[40000.0, 40001.0], [39999.0, 40000.0]], dtype=np.float64)
+            p_40k_2d = tdp / "strict_40k_2d.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "model.layers.0.mlp.up_proj.lora_A.weight": np.eye(2, dtype=np.float64),
+                    "model.layers.0.mlp.up_proj.lora_B.weight": B_40k,
+                    "model.layers.0.mlp.up_proj.alpha": np.array(2.0, dtype=np.float64),
+                },
+                p_40k_2d,
+            )
+            with self.assertRaises(lrb.LoRAExtractorError):
+                lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_40k_2d)])[0])
+
+            p_40k_moe = tdp / "strict_40k_moe.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "language_model.layers.0.mlp.experts.w1.lora_A.weight": np.eye(2, dtype=np.float64)[None, :, :],
+                    "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.stack([B_40k, B_40k], axis=0),
+                    "language_model.layers.0.mlp.experts.w1.alpha": np.array(2.0, dtype=np.float64),
+                },
+                p_40k_moe,
+            )
+            with self.assertRaises(lrb.LoRAExtractorError):
+                lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_40k_moe)])[0])
+
+            #    (c2) Borderline mode inside [1e-9, 1e-8) (e.g. det=1 B=[[8000,8001],[7999,8000]], ratio ~2.76e-9):
+            #         MUST STILL FAIL CLOSED on ordinary 2D LoRA (strict 1e-8 preserved!), while SUCCEEDING with
+            #         106-bit refined + Weyl-certified exact s_min on Tinker 3D MoE!
+            B_8k = np.array([[8000.0, 8001.0], [7999.0, 8000.0]], dtype=np.float64)
+            p_8k_2d = tdp / "strict_8k_2d.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "model.layers.0.mlp.up_proj.lora_A.weight": np.eye(2, dtype=np.float64),
+                    "model.layers.0.mlp.up_proj.lora_B.weight": B_8k,
+                    "model.layers.0.mlp.up_proj.alpha": np.array(2.0, dtype=np.float64),
+                },
+                p_8k_2d,
+            )
+            with self.assertRaises(lrb.LoRAExtractorError):
+                lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_8k_2d)])[0])
+
+            p_8k_moe = tdp / "dd_cert_8k_moe.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "language_model.layers.0.mlp.experts.w1.lora_A.weight": np.eye(2, dtype=np.float64)[None, :, :],
+                    "language_model.layers.0.mlp.experts.w1.lora_B.weight": np.stack([B_8k, B_8k], axis=0),
+                    "language_model.layers.0.mlp.experts.w1.alpha": np.array(2.0, dtype=np.float64),
+                },
+                p_8k_moe,
+            )
+            ld_8k_moe = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_8k_moe)])[0])
+            self.assertEqual(len(ld_8k_moe.matrices), 2)
+            # Exact det(B_8k) = 8000^2 - 8001*7999 = 1; exact ||B_8k||_F^2 = 4*8000^2 + 2 = 256000002;
+            # compute 60-digit exact s_min = 1 / sqrt((256000002 + sqrt(256000002^2 - 4)) / 2)
+            with decimal.localcontext() as dctx:
+                dctx.prec = 60
+                tr = decimal.Decimal(256000002)
+                s_max_sq = (tr + (tr * tr - decimal.Decimal(4)).sqrt()) / decimal.Decimal(2)
+                s_min_exact_8k = float(decimal.Decimal(1) / s_max_sq.sqrt())
+            for m8 in ld_8k_moe.matrices:
+                self.assertAlmostEqual(float(m8.s[1]), s_min_exact_8k, delta=1e-18)
+
+            #    (d) Dual-empty 1D placeholders A=B=empty((0,)) on mlp.experts.w3 with valid attention pair MUST skip
+            #        cleanly in BOTH inspect and load; half-empty 1D and non-batched-expert empty MUST fail closed!
+            p_1d_empty = tdp / "dual_empty_1d_placeholder.safetensors"
+            lrb.save_safetensors_numpy(
+                {
+                    "language_model.layers.0.attn.wq_du.lora_A.weight": attn_A,
+                    "language_model.layers.0.attn.wq_du.lora_B.weight": attn_B,
+                    "language_model.layers.0.attn.wq_du.alpha": np.array(float(r), dtype=np.float64),
+                    "language_model.layers.1.mlp.experts.w3.lora_A.weight": np.empty((0,), dtype=np.float32),
+                    "language_model.layers.1.mlp.experts.w3.lora_B.weight": np.empty((0,), dtype=np.float32),
+                },
+                p_1d_empty,
+            )
+            t_1d_empty = lrb.resolve_lora_targets([str(p_1d_empty)])[0]
+            insp_1d = lrb.inspect_lora_target(t_1d_empty)
+            self.assertEqual(insp_1d["moe_empty_placeholders_skipped"], 1)
+            self.assertEqual(insp_1d["moe_3d_layer_groups"], 0)
+            self.assertEqual(insp_1d["adapter_formats_detected"], ["peft_lora"])
+            ld_1d = lrb.load_arbitrary_lora(t_1d_empty)
+            self.assertEqual(len(ld_1d.matrices), 1)
+            self.assertEqual(ld_1d.matrices[0].name, "language_model.layers.0.attn.wq_du")
+
+            for bad_emp_tag, bad_emp_tensors in (
+                (
+                    "half_empty_1d_3d",
+                    {
+                        "language_model.layers.1.mlp.experts.w3.lora_A.weight": np.empty((0,), dtype=np.float32),
+                        "language_model.layers.1.mlp.experts.w3.lora_B.weight": np.ones((4, 6, 2), dtype=np.float32),
+                    },
+                ),
+                (
+                    "half_empty_1d_2d",
+                    {
+                        "language_model.layers.1.mlp.experts.w3.lora_A.weight": np.empty((0,), dtype=np.float32),
+                        "language_model.layers.1.mlp.experts.w3.lora_B.weight": np.ones((6, 2), dtype=np.float32),
+                    },
+                ),
+                (
+                    "non_expert_dual_empty_1d",
+                    {
+                        "language_model.layers.0.attn.wq_du.lora_A.weight": np.empty((0,), dtype=np.float32),
+                        "language_model.layers.0.attn.wq_du.lora_B.weight": np.empty((0,), dtype=np.float32),
+                    },
+                ),
+                (
+                    "indexed_expert_dual_empty_1d",
+                    {
+                        "language_model.layers.0.mlp.experts.0.conv.lora_A.weight": np.empty((0,), dtype=np.float32),
+                        "language_model.layers.0.mlp.experts.0.conv.lora_B.weight": np.empty((0,), dtype=np.float32),
+                    },
+                ),
+            ):
+                p_be = tdp / f"bad_empty_{bad_emp_tag}.safetensors"
+                lrb.save_safetensors_numpy(bad_emp_tensors, p_be)
+                t_be = lrb.resolve_lora_targets([str(p_be)])[0]
+                with self.assertRaises(lrb.LoRAExtractorError, msg=f"inspect {bad_emp_tag} must fail closed"):
+                    lrb.inspect_lora_target(t_be)
+                with self.assertRaises(lrb.LoRAExtractorError, msg=f"load {bad_emp_tag} must fail closed"):
+                    lrb.load_arbitrary_lora(t_be)
+
+            # 7) Live tinker_cookbook oracle cross-check (runs whenever torch+tinker_cookbook are installed)
+            try:
+                import torch  # type: ignore
+                from tinker_cookbook.weights._merge import expand_expert_lora_tensors, merge_lora_matrices  # type: ignore
+            except ImportError:
+                return
+
+            for proj, A_raw, B_raw, sc_exp in (
+                ("w1", w1_A, w1_B, 4.0),
+                ("w2", w2_A, w2_B, 8.0),
+                ("w3", w3_A, w3_B, 4.0),
+            ):
+                Ae_t, Be_t = expand_expert_lora_tensors(
+                    torch.from_numpy(A_raw), torch.from_numpy(B_raw) * sc_exp
+                )
+                for e in range(E):
+                    dw_ref = merge_lora_matrices(Ae_t[e], Be_t[e]).numpy()
+                    m_got = by_name[f"language_model.layers.0.mlp.experts.{e}.{proj}"]
+                    np.testing.assert_allclose((m_got.U * m_got.s) @ m_got.Vt, dw_ref, atol=1e-12, rtol=1e-12)
 
 
 if __name__ == "__main__":
