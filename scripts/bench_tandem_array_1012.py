@@ -252,7 +252,7 @@ def post_chat_sse(
     port: int,
     payload: dict[str, Any],
     headers: dict[str, str] | None = None,
-    timeout_s: float = 300.0,
+    timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     req_headers = {"Content-Type": "application/json"}
@@ -271,7 +271,13 @@ def post_chat_sse(
     finish_reason: str | None = None
     resp_headers: dict[str, str] = {}
 
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    try:
+        resp_cm = urllib.request.urlopen(req, timeout=timeout_s)
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")[:500]
+        raise RuntimeError(f"HTTP {e.code} on {url}: {err_body}") from e
+
+    with resp_cm as resp:
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
         for raw_line in resp:
             line = raw_line.decode("utf-8", errors="replace").strip()
