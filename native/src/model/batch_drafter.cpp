@@ -46,12 +46,7 @@ int choose_draft_ctx(int max_batch, int max_ctx, std::optional<std::size_t> vram
   std::size_t free_b = 0, total_b = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
   if (vram_budget_bytes.has_value()) free_b = std::min(free_b, *vram_budget_bytes);
-  int cap = 4096;
-  if (max_batch <= 8 && free_b > (std::size_t(12) << 30)) cap = 65536;
-  else if (free_b > (std::size_t(48) << 30)) cap = 16384;
-  else if (free_b > (std::size_t(18) << 30)) cap = 8192;
-  else if (free_b < (std::size_t(6) << 30)) cap = 2048;
-  return std::max(std::min(max_ctx, 1024), std::min(max_ctx, cap));
+  return choose_draft_ctx_for_free_bytes(max_batch, max_ctx, free_b);
 }
 
 }  // namespace

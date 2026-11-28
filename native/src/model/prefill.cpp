@@ -12,6 +12,7 @@
 #include "core/device.h"
 #include "core/ops.h"
 #include "ingine/generator.h"
+#include "kernels/batch/batch.h"
 #include "kernels/dense/dense.h"
 #include "kernels/prefill/prefill.h"
 #include "model/expert_cache.h"
@@ -403,7 +404,19 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     at.q = q_, at.T = T, at.pos0 = pos0, at.rel = rel_, at.proj = proj_, at.ld = R, at.out = attn_out_;
     if (layer.full) {
       const int fi = st.full_slot(v);
-      if (st.paged_kv) {
+      if (st.k_pool) {
+        ap.k_out = krows_, ap.v_out = vrows_;
+        ap.out_fp8 = st.kv_fp8, ap.out_q4 = false;
+        pk::attn_prep(ap, s);
+        kernels::batch::write_full_kv_rows(krows_, vrows_, pos0, T, fi, st.kv_fp8, st.kv_v4, st.pool_slot,
+                                           st.pool_page_table, st.pool_max_pages, st.k_pool, st.v_pool, s);
+        at.k = st.k_pool, at.v = st.v_pool, at.kv_fp8 = st.kv_fp8, at.kv_v4 = st.kv_v4, at.kv_q4 = false;
+        at.kv_page_row = st.pool_page_table + std::size_t(st.pool_slot) * st.pool_max_pages;
+        at.kv_page_visit = fi, at.kv_page_visits = st.num_full_slots();
+        at.kpos = nullptr, at.bounds = nullptr;
+        at.L = pos0 + T;
+        at.window = 0;
+      } else if (st.paged_kv) {
         st.paged_kv->ensure_write_pages(fi, pos0, T, s);
         ap.k_out = nullptr, ap.v_out = nullptr;
         ap.k_pages = st.paged_kv->k_table(fi);

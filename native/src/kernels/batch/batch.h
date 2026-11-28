@@ -57,6 +57,11 @@ struct BatchedAttnArgs {
   void* workspace = nullptr;  // workspace_bytes(max_B)
   std::size_t workspace_size = 0;
   ActT* out = nullptr;  // [B, 3072]
+
+  // Optional per-slot base pointer tables `k_ring_slot_ptrs[slot] + ring_visit_offset` (unified ring/KV pool).
+  ActT* const* k_ring_slot_ptrs = nullptr;
+  ActT* const* v_ring_slot_ptrs = nullptr;
+  std::size_t ring_visit_offset = 0;  // ActT elements offset for sliding visit `ri` (ri * 1024 * 1024)
 };
 
 struct AttnWorkspaceLayout {
@@ -113,6 +118,12 @@ void copy_tail_kv_to_scratch(const void* src_tail_k, const void* src_tail_v, int
 // pool page `phys_page` inside `[num_pages, 8, 64, 8, 128]` (used on exact prompt hits with non-64-aligned length).
 void copy_tail_kv_to_pool_page(const void* src_tail_k, const void* src_tail_v, int tail_tokens, bool kv_fp8,
                                int phys_page, void* dst_k_pool, void* dst_v_pool, cudaStream_t stream, bool v4 = false);
+
+// Copies rows `[0, tail_tokens)` of physical pool page `phys_page` across all 8 full visits into compact
+// checkpoint tail `[8, tail_tokens, 8, 128]` (used when snapshotting directly from the paged pool without scratch).
+void copy_tail_kv_from_pool_page(const void* src_k_pool, const void* src_v_pool, int phys_page, int tail_tokens,
+                                 bool kv_fp8, void* dst_tail_k, void* dst_tail_v, cudaStream_t stream,
+                                 bool v4 = false);
 
 // (v4: the pools hold FP4 V - KVF 2 - and the scratch / tails FP8 V: converted on the way.)
 // Converts a slice `[v_offset, v_offset + chunk_V)` of ActT raw head matmul outputs `[B, chunk_V]` into
@@ -189,6 +200,10 @@ struct BatchedVerifyAttnArgs {
   void* workspace = nullptr;
   std::size_t workspace_size = 0;
   ActT* out = nullptr;  // [B * W, 3072]
+
+  ActT* const* k_ring_slot_ptrs = nullptr;
+  ActT* const* v_ring_slot_ptrs = nullptr;
+  std::size_t ring_visit_offset = 0;
 };
 
 // Workspace layout and total bytes required for batched_attn_verify up to (max_b, max_w).
@@ -231,6 +246,8 @@ struct BatchedVerifyStatePtrs {
   std::size_t ring_slot_stride = 0;
   std::size_t ring_pos_slot_stride = 0;
   std::int64_t* slot_pos = nullptr;
+  ActT* const* k_ring_slot_ptrs = nullptr;
+  ActT* const* v_ring_slot_ptrs = nullptr;
 };
 
 struct BatchedVerifyHistory {

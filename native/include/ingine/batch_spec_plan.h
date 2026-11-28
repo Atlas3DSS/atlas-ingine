@@ -147,6 +147,247 @@ inline DrafterVramPeakEstimate estimate_drafter_peak_bytes(std::size_t mtp_raw_b
   return {cat_bytes, load_peak, steady, std::max(load_peak, steady)};
 }
 
+// Canonical CUDA-graph batch bucket count matching BatchDecoder::build_batch_buckets(max_batch).
+inline int batch_decoder_bucket_count(int max_batch) {
+  static constexpr int kCanonical[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64};
+  int count = 0;
+  for (int b : kCanonical) {
+    if (b < max_batch) ++count;
+  }
+  for (int b = 128; b < max_batch; b <<= 1) ++count;
+  return count + 1;  // +1 for max_batch itself
+}
+
+// Shared draft context sizing rule matching BatchDrafter::choose_draft_ctx().
+inline int choose_draft_ctx_for_free_bytes(int max_batch, int max_ctx, std::size_t free_bytes) {
+  int cap = 4096;
+  if (max_batch <= 8 && free_bytes > (std::size_t(12) << 30)) cap = 65536;
+  else if (free_bytes > (std::size_t(48) << 30)) cap = 16384;
+  else if (free_bytes > (std::size_t(18) << 30)) cap = 8192;
+  else if (free_bytes < (std::size_t(6) << 30)) cap = 2048;
+  return std::max(std::min(max_ctx, 1024), std::min(max_ctx, cap));
+}
+
+struct BatchDecoderGeometry {
+  std::size_t hidden = 2304;
+  std::size_t vocab = 200058;
+  std::size_t heads = 24;
+  std::size_t head_dim = 128;
+  std::size_t kv_dim = 1024;
+  std::size_t inter = 1152;
+  std::size_t top_k = 8;
+  std::size_t proj_rows_full = 11712;
+  std::size_t gate_rank = 64;
+  std::size_t head_chunk = 16384;
+  std::size_t num_taps = 4;
+  std::size_t num_visits = 48;
+  std::size_t num_sliding_visits = 40;
+  std::size_t act_bytes = 2;
+  std::size_t gemm_workspace_bytes = std::size_t(32) << 20;
+  std::size_t bytes_per_captured_graph = std::size_t(16) << 20;
+};
+
+// Conservative VRAM estimate for BatchDecoder buffers + pk::Gemm workspace + bucket-scaled CUDA graphs.
+inline std::size_t estimate_batch_decoder_bytes(int max_batch, int max_verify_width, bool dense_fp8, bool spec_enabled,
+                                                std::size_t attn_ws_bytes,
+                                                const BatchDecoderGeometry& g = BatchDecoderGeometry{}) {
+  const std::size_t B = std::size_t(std::max(1, max_batch));
+  const std::size_t W = std::size_t(spec_enabled ? std::max(1, max_verify_width) : 1);
+  const std::size_t M = B * W;
+  std::size_t bytes = 0;
+  bytes += M * (20 * g.hidden * sizeof(float) + 5 * g.hidden * g.act_bytes);
+  bytes += M * g.vocab * sizeof(float);
+  bytes += M * (g.heads * g.head_dim + g.top_k * (g.inter + g.hidden) + g.hidden) * g.act_bytes;
+  bytes += M * (g.proj_rows_full + g.hidden + 3 * 16) * sizeof(float);
+  bytes += M * (3 * 2 * g.hidden + 3 * g.gate_rank) * g.act_bytes;
+  if (M >= 2) bytes += std::size_t(3) * 8 * g.hidden * g.act_bytes;
+  if (M > 8) bytes += M * g.head_chunk * sizeof(float);
+  if (dense_fp8 && M > 32) bytes += g.head_chunk * g.hidden * g.act_bytes;
+  bytes += attn_ws_bytes;
+  if (spec_enabled) {
+    bytes += M * g.num_taps * g.hidden * g.act_bytes;
+    if (W > 1) {
+      bytes += B * g.num_visits * 2 * (2 * g.kv_dim + 2 * g.hidden) * sizeof(float);
+      bytes += B * g.num_sliding_visits * W * (2 * g.kv_dim * g.act_bytes + sizeof(std::int64_t));
+      bytes += g.num_visits * M * (2 * g.kv_dim + 2 * g.hidden) * sizeof(float);
+    }
+  }
+  bytes += g.gemm_workspace_bytes;
+  // Scale graph memory with the exact captured bucket count plus lazy/verify graph headroom.
+  const std::size_t n_buckets = std::size_t(batch_decoder_bucket_count(int(B)));
+  bytes += n_buckets * g.bytes_per_captured_graph;
+  bytes += std::size_t(spec_enabled ? 256 : 64) << 20;
+  return bytes;
+}
+
+struct BatchPoolSizingInput {
+  int max_batch = 1;
+  int max_ctx = 0;
+  bool kv_fp8 = false;
+  int max_kv_tokens = 0;  // 0 = auto-size unified ring/KV pool; >0 = dedicated max_batch rings + explicit KV pages
+  std::size_t free_bytes = 0;
+  std::size_t decoder_reserve_bytes = 0;
+  std::optional<std::size_t> vram_budget_bytes = std::nullopt;
+  bool prefix_cache = true;
+  int park_mb = -1;  // 0 = disabled, >0 = explicit MiB, <0 = auto
+
+  // Model geometry defaults (Inkling-2-Mini).
+  int page_size = 64;
+  int window = 1024;
+  int conv_k = 4;
+  int num_visits = 48;
+  int num_full_visits = 8;
+  int num_sliding_visits = 40;
+  int kv_dim = 1024;
+  int hidden = 2304;
+  std::size_t act_bytes = 2;
+};
+
+struct BatchPoolSizingPlan {
+  bool ok = false;
+  bool unified_ring_blocks = false;
+  int max_pages_per_slot = 0;
+  int pages_per_ring_block = 0;
+  int total_pool_pages = 0;      // physical pages in k_full_pool & v_full_pool (covers KV pages + ring blocks)
+  int kv_page_cap = -1;          // >=0 in explicit max_kv_tokens mode; -1 in unified mode
+  int num_ring_blocks = 0;       // unified block count (unified mode) or max_batch dedicated ring blocks (explicit mode)
+  int tail_kv_pages = 0;         // permanent KV-only pages at pool bottom (remainder < pages_per_ring_block)
+  std::size_t page_one_side_bytes = 0;
+  std::size_t bytes_per_page = 0;
+  std::size_t fixed_small_bytes = 0;   // ring_pos + conv_* + slot_pos + page_table + ring ptr tables (NO scratch_full!)
+  std::size_t runtime_slack_bytes = 0;
+  std::size_t total_planned_bytes = 0;
+  std::size_t min_required_bytes = 0;
+  std::size_t effective_budget_bytes = 0;
+};
+
+// Pure-CPU sizing for BatchStatePool:
+//   - Eliminates upfront [max_batch, 40, 1024, 1024] sliding rings in auto mode by sharing k_full_pool/v_full_pool
+//     as 160 MiB unified blocks (160 FP8 pages or 80 FP16 pages = 1 sliding ring pair).
+//   - Eliminates the double-counted 2.5 GiB base_reserve on top of decoder_reserve_bytes.
+//   - Fails closed whenever even 1 full-context slot (1 ring + max_pages_per_slot) cannot fit with decoder_reserve_bytes,
+//     preventing silent over-allocation that previously caused cudaGraphInstantiate OOM.
+inline BatchPoolSizingPlan plan_batch_pool_sizing(const BatchPoolSizingInput& in) {
+  BatchPoolSizingPlan out{};
+  if (in.max_batch < 1 || in.max_ctx < 1 || in.page_size < 1) return out;
+  const std::size_t B = std::size_t(in.max_batch);
+  const std::size_t es = in.kv_fp8 ? 1 : 2;
+  out.max_pages_per_slot = pages_needed_for_tokens(in.max_ctx, in.page_size);
+  out.page_one_side_bytes =
+      std::size_t(in.num_full_visits) * std::size_t(in.page_size) * std::size_t(in.kv_dim) * es;
+  out.bytes_per_page = 2 * out.page_one_side_bytes;
+
+  const std::size_t ring_one_side_bytes =
+      std::size_t(in.num_sliding_visits) * std::size_t(in.window) * std::size_t(in.kv_dim) * in.act_bytes;
+  if (out.page_one_side_bytes == 0 || (ring_one_side_bytes % out.page_one_side_bytes) != 0) return out;
+  out.pages_per_ring_block = int(ring_one_side_bytes / out.page_one_side_bytes);
+
+  const std::size_t ring_pos_slot_stride = std::size_t(in.num_sliding_visits) * std::size_t(in.window);
+  const std::size_t conv_kv_slot_stride =
+      std::size_t(in.num_visits) * std::size_t(in.conv_k - 1) * std::size_t(in.kv_dim);
+  const std::size_t conv_h_slot_stride =
+      std::size_t(in.num_visits) * std::size_t(in.conv_k - 1) * std::size_t(in.hidden);
+  out.fixed_small_bytes =
+      B * ring_pos_slot_stride * sizeof(std::int64_t) +
+      2 * B * conv_kv_slot_stride * sizeof(float) +
+      2 * B * conv_h_slot_stride * sizeof(float) +
+      B * sizeof(std::int64_t) +
+      B * std::size_t(out.max_pages_per_slot) * sizeof(std::int32_t) +
+      2 * B * sizeof(void*);  // k_ring_slot_ptrs + v_ring_slot_ptrs
+
+  out.effective_budget_bytes =
+      in.vram_budget_bytes.has_value() ? std::min(in.free_bytes, *in.vram_budget_bytes) : in.free_bytes;
+
+  const int max_possible_kv_pages = in.max_batch * out.max_pages_per_slot;
+  if (in.max_kv_tokens > 0) {
+    out.unified_ring_blocks = false;
+    const int req_kv_pages = pages_needed_for_tokens(in.max_kv_tokens, in.page_size);
+    const int kv_pages = std::min(max_possible_kv_pages, std::max(out.max_pages_per_slot, req_kv_pages));
+    out.kv_page_cap = kv_pages;
+    out.num_ring_blocks = in.max_batch;
+    out.tail_kv_pages = kv_pages;
+    out.total_pool_pages = kv_pages + in.max_batch * out.pages_per_ring_block;
+    out.runtime_slack_bytes = 0;
+    out.total_planned_bytes =
+        out.fixed_small_bytes + std::size_t(out.total_pool_pages) * out.bytes_per_page + in.decoder_reserve_bytes;
+    out.min_required_bytes = out.total_planned_bytes;
+    out.ok = check_vram_lease_fit(in.vram_budget_bytes, out.total_planned_bytes).ok &&
+             (in.free_bytes == 0 || out.total_planned_bytes <= in.free_bytes);
+    return out;
+  }
+
+  // Auto-sized unified ring/KV block pool mode: every 160 MiB block dynamically serves as 1 sliding ring OR P KV pages.
+  out.unified_ring_blocks = true;
+  out.kv_page_cap = -1;
+  const int min_required_pages = out.pages_per_ring_block + out.max_pages_per_slot;  // 1 ring + 1 full-ctx slot
+  const std::size_t min_pool_bytes = std::size_t(min_required_pages) * out.bytes_per_page;
+
+  std::size_t base_slack = 0;
+  std::size_t park_reserve = 0;
+  if (in.prefix_cache && in.park_mb > 0) {
+    park_reserve = std::size_t(in.park_mb) << 20;
+  }
+  if (!in.vram_budget_bytes.has_value()) {
+    base_slack = std::min<std::size_t>(std::size_t(384) << 20, in.free_bytes / 8);
+    if (in.prefix_cache && in.park_mb < 0) {
+      // Reserve modest auto-park headroom ONLY from surplus above minimum 1-slot pool + base slack.
+      const std::size_t floor_needed = out.fixed_small_bytes + in.decoder_reserve_bytes + base_slack + min_pool_bytes;
+      if (out.effective_budget_bytes > floor_needed + (std::size_t(512) << 20)) {
+        const std::size_t surplus = out.effective_budget_bytes - floor_needed;
+        park_reserve = std::min<std::size_t>(std::size_t(512) << 20, surplus / 4);
+      }
+    }
+  }
+  out.runtime_slack_bytes = base_slack + park_reserve;
+
+  const std::size_t non_pool_bytes = out.fixed_small_bytes + in.decoder_reserve_bytes + out.runtime_slack_bytes;
+  out.min_required_bytes = non_pool_bytes + min_pool_bytes;
+  if (out.effective_budget_bytes < out.min_required_bytes) {
+    out.ok = false;
+    return out;
+  }
+
+  const std::size_t avail = out.effective_budget_bytes - non_pool_bytes;
+  const int fit_pages = int(avail / out.bytes_per_page);
+  const int max_useful_pages = in.max_batch * out.pages_per_ring_block + max_possible_kv_pages;
+  out.total_pool_pages = std::min(max_useful_pages, fit_pages);
+  out.num_ring_blocks = out.total_pool_pages / out.pages_per_ring_block;
+  out.tail_kv_pages = out.total_pool_pages % out.pages_per_ring_block;
+  if (out.total_pool_pages < min_required_pages || out.num_ring_blocks < 1) {
+    out.ok = false;
+    return out;
+  }
+  out.total_planned_bytes =
+      out.fixed_small_bytes + std::size_t(out.total_pool_pages) * out.bytes_per_page + in.decoder_reserve_bytes;
+  out.ok = check_vram_lease_fit(in.vram_budget_bytes, out.total_planned_bytes).ok;
+  return out;
+}
+
+// Selects the largest speculative verify width W in {8, 4, 2} that leaves enough VRAM for BatchDrafter steady state
+// AND a valid BatchStatePool (at least 1 ring + max_pages_per_slot, or explicit max_kv_tokens) + BatchDecoder(W).
+template <typename DecoderEstFn>
+inline int choose_batch_verify_width(const BatchPoolSizingInput& base_pool_in, std::size_t drafter_steady_bytes,
+                                     DecoderEstFn&& decoder_est_bytes_fn) {
+  int chosen = 2;
+  for (int cand_w : {8, 4, 2}) {
+    BatchPoolSizingInput probe = base_pool_in;
+    probe.free_bytes =
+        base_pool_in.free_bytes > drafter_steady_bytes ? (base_pool_in.free_bytes - drafter_steady_bytes) : 0;
+    if (base_pool_in.vram_budget_bytes.has_value()) {
+      const std::size_t b = *base_pool_in.vram_budget_bytes;
+      probe.vram_budget_bytes = b > drafter_steady_bytes ? (b - drafter_steady_bytes) : 0;
+    }
+    probe.decoder_reserve_bytes = decoder_est_bytes_fn(cand_w);
+    const BatchPoolSizingPlan plan = plan_batch_pool_sizing(probe);
+    if (plan.ok) {
+      chosen = cand_w;
+      break;
+    }
+    chosen = cand_w;
+  }
+  return chosen;
+}
+
 // Plans per-slot active verify widths w_cap[b] and shared launch bucket W_batch.
 // Invariants:
 //   - Each active slot is clamped to lead_confident + 1 (at most lead_confident active drafts).

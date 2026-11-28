@@ -400,6 +400,215 @@ void test_transactional_publish_and_prompt_aware_admission() {
   }
 }
 
+void test_unified_ring_kv_pool_invariants() {
+  // 1. Unified block lifecycle: tail KV-only pages, low-index Kv packing, high-index Ring allocation, dirty_from_kv flag.
+  {
+    constexpr int P = 160;
+    PagedKvPagePool pool;
+    pool.init_unified(3 * P + 16, P);
+    CHECK(pool.is_unified_mode());
+    CHECK(pool.num_blocks() == 3);
+    CHECK(pool.empty_block_count() == 3);
+    CHECK(pool.ring_block_cost_in_kv_pages() == P);
+    CHECK(pool.free_count() == 3 * P + 16);
+
+    bool needs_zero = true;
+    const int r0 = pool.alloc_ring_block(needs_zero);
+    CHECK(r0 == 2 && !needs_zero);
+    CHECK(pool.empty_block_count() == 2);
+    CHECK(pool.free_count() == 2 * P + 16);
+
+    // First 16 pages come from tail [0..15] without opening any unified block; 17th opens lowest block b=0.
+    std::vector<int> held;
+    for (int i = 0; i < 16; ++i) held.push_back(pool.alloc_private_page());
+    CHECK(pool.empty_block_count() == 2);
+    const int p_blk0 = pool.alloc_private_page();
+    CHECK(p_blk0 >= 16 && p_blk0 < 16 + P);
+    CHECK(pool.empty_block_count() == 1);
+    CHECK(pool.free_count() == 2 * P - 1);
+
+    // Releasing p_blk0 returns block 0 immediately back to Empty!
+    pool.release_active_page(p_blk0);
+    CHECK(pool.empty_block_count() == 2);
+    CHECK(pool.free_count() == 2 * P);
+    for (int p : held) pool.release_active_page(p);
+    CHECK(pool.free_count() == 2 * P + 16);
+
+    // Allocating blocks 1 and 0 as rings: block 1 was never Kv (needs_zero=false), block 0 was Kv (needs_zero=true)!
+    const int r1 = pool.alloc_ring_block(needs_zero);
+    CHECK(r1 == 1 && !needs_zero);
+    const int r2 = pool.alloc_ring_block(needs_zero);
+    CHECK(r2 == 0 && needs_zero);
+    CHECK(pool.empty_block_count() == 0);
+    CHECK(pool.free_count() == 16);
+
+    // Re-allocating block 0 after Ring -> Empty -> Ring MUST NOT re-trigger needs_zero!
+    pool.free_ring_block(r2);
+    const int r2_again = pool.alloc_ring_block(needs_zero);
+    CHECK(r2_again == 0 && !needs_zero);
+
+    pool.free_ring_block(r0);
+    pool.free_ring_block(r1);
+    pool.free_ring_block(r2_again);
+    CHECK(pool.empty_block_count() == 3 && pool.free_count() == 3 * P + 16);
+  }
+
+  // 2. Prefix cache eviction to reclaim a ring block while preserving protected hit_id + active-page protection.
+  {
+    constexpr int P = 4;  // small block size for crisp boundary testing
+    PagedKvPagePool pool;
+    pool.init_unified(3 * P, P);  // 3 unified blocks of 4 pages each, 0 tail
+    BatchPrefixCache<DummyPayload> cache;
+    cache.set_vram_budget(1 << 20);
+
+    // Populate 3 cached entries, 1 filling each block (b=0: protected root, b=1: non-root, b=2: non-root).
+    std::vector<std::uint64_t> ids;
+    for (int b = 0; b < 3; ++b) {
+      std::vector<int> pg;
+      for (int i = 0; i < P; ++i) pg.push_back(pool.alloc_private_page());
+      BatchPrefixEntry<DummyPayload> e;
+      e.identity = make_id("ring-evict");
+      e.tokens = make_tokens(P * 64, (b + 1) * 1000);
+      e.committed_pages = pg;
+      e.private_vram_bytes = 256;
+      e.is_root = (b == 0);
+      CHECK(cache.publish(pool, std::move(e)).first);
+      for (int p : pg) pool.release_active_page(p);
+      ids.push_back(cache.find_longest_prefix_const(make_id("ring-evict"), make_tokens(P * 64, (b + 1) * 1000))->id);
+    }
+    CHECK(pool.empty_block_count() == 0);
+    CHECK(pool.free_count() == 0);
+    CHECK(cache.can_obtain_ring_block_excluding(pool, ids[0]));
+
+    // Ensure an empty ring block while protecting entry 0 (root in block 0): must evict another entry, never entry 0!
+    const int ev = cache.ensure_empty_ring_block(pool, ids[0]);
+    CHECK(ev == 1);
+    CHECK(pool.empty_block_count() == 1);
+    CHECK(cache.find_longest_prefix_const(make_id("ring-evict"), make_tokens(P * 64, 1000)) != nullptr);
+
+    // If an active slot retains 1 page in every remaining Kv block AND no Empty blocks exist, ring acquisition fails closed!
+    bool nz = false;
+    const int rb = pool.alloc_ring_block(nz);
+    CHECK(rb >= 0 && pool.empty_block_count() == 0);
+    const auto* e0 = cache.find_longest_prefix_const(make_id("ring-evict"), make_tokens(P * 64, 1000));
+    const auto* e1 = cache.find_longest_prefix_const(make_id("ring-evict"), make_tokens(P * 64, 2000));
+    const auto* e2 = cache.find_longest_prefix_const(make_id("ring-evict"), make_tokens(P * 64, 3000));
+    const auto* surviving = e1 ? e1 : e2;
+    CHECK(e0 && surviving);
+    pool.retain_committed_page(e0->committed_pages[0]);
+    pool.retain_committed_page(surviving->committed_pages[0]);
+    CHECK(!cache.can_obtain_ring_block_excluding(pool, 0));
+
+    pool.release_active_page(e0->committed_pages[0]);
+    pool.release_active_page(surviving->committed_pages[0]);
+    pool.free_ring_block(rb);
+    cache.clear(pool);
+    CHECK(pool.empty_block_count() == 3 && pool.free_count() == 3 * P);
+  }
+
+  // 3. Explicit max_kv_tokens > 0 dedicated mode: ring blocks NEVER leak into KV page budget!
+  {
+    PagedKvPagePool pool;
+    pool.init_unified(2 * 160 + 6, 160, /*kv_page_cap=*/6);
+    CHECK(!pool.is_unified_mode());
+    CHECK(pool.num_pages() == 6);
+    CHECK(pool.free_count() == 6);
+    CHECK(pool.ring_block_cost_in_kv_pages() == 0);
+    bool nz = false;
+    const int r0 = pool.alloc_ring_block(nz);
+    const int r1 = pool.alloc_ring_block(nz);
+    CHECK(r0 >= 0 && r1 >= 0 && pool.alloc_ring_block(nz) == -1);
+    CHECK(pool.free_count() == 6);
+    std::vector<int> kvs;
+    for (int i = 0; i < 6; ++i) kvs.push_back(pool.alloc_private_page());
+    CHECK(pool.alloc_private_page() == -1);
+    for (int p : kvs) pool.release_active_page(p);
+    pool.free_ring_block(r0);
+    pool.free_ring_block(r1);
+    CHECK(pool.free_count() == 6 && pool.empty_block_count() == 2);
+  }
+
+  // 4. High-concurrency zero-OOM stress simulation matching 32 GiB V100 B=64 8K (81 unified 160-MiB blocks + 16 tail):
+  //    4K thinking (66 pages/slot) reaches >=55 concurrent slots; 2K (34 pages/slot) reaches full 64/64; ZERO OOM!
+  for (const auto [lifetime_pages, expected_min_peak] : std::vector<std::pair<int, int>>{{66, 55}, {34, 64}}) {
+    constexpr int P = 160;
+    constexpr int kBlocks = 81;
+    constexpr int kTail = 16;
+    constexpr int kMaxBatch = 64;
+    PagedKvPagePool pool;
+    pool.init_unified(kBlocks * P + kTail, P);
+
+    struct ActiveSlot {
+      bool used = false;
+      int ring_blk = -1;
+      int max_pages = 0;
+      std::vector<int> pages;
+    };
+    std::vector<ActiveSlot> slots(kMaxBatch);
+    auto reserved_growth = [&]() {
+      int r = 0;
+      for (const auto& s : slots)
+        if (s.used && s.max_pages > int(s.pages.size())) r += (s.max_pages - int(s.pages.size()));
+      return r;
+    };
+    int pending = 192;
+    int active = 0, peak_active = 0, completed = 0;
+    bool any_oom = false;
+
+    for (int tick = 0; tick < 2000 && (pending > 0 || active > 0); ++tick) {
+      // Admit as many pending requests as pass exact admission check.
+      while (pending > 0 && active < kMaxBatch) {
+        if (pool.empty_block_count() == 0) break;
+        const int need = lifetime_pages + reserved_growth() + pool.ring_block_cost_in_kv_pages();
+        if (pool.available_for_admission() < need) break;
+        bool nz = false;
+        const int rb = pool.alloc_ring_block(nz);
+        if (rb < 0) { any_oom = true; break; }
+        int sidx = -1;
+        for (int s = 0; s < kMaxBatch; ++s) {
+          if (!slots[std::size_t(s)].used) { sidx = s; break; }
+        }
+        slots[std::size_t(sidx)].used = true;
+        slots[std::size_t(sidx)].ring_blk = rb;
+        slots[std::size_t(sidx)].max_pages = lifetime_pages;
+        slots[std::size_t(sidx)].pages.clear();
+        // Initial 2 prompt pages
+        for (int k = 0; k < 2; ++k) {
+          const int p = pool.alloc_private_page();
+          if (p < 0) { any_oom = true; break; }
+          slots[std::size_t(sidx)].pages.push_back(p);
+        }
+        --pending;
+        ++active;
+        peak_active = std::max(peak_active, active);
+      }
+      // Grow each active slot by 1 page per tick until max_pages, then retire.
+      for (int s = 0; s < kMaxBatch; ++s) {
+        auto& sl = slots[std::size_t(s)];
+        if (!sl.used) continue;
+        if (int(sl.pages.size()) < sl.max_pages) {
+          const int p = pool.alloc_private_page();
+          if (p < 0) { any_oom = true; break; }
+          sl.pages.push_back(p);
+        } else {
+          for (int p : sl.pages) pool.release_active_page(p);
+          sl.pages.clear();
+          pool.free_ring_block(sl.ring_blk);
+          sl.ring_blk = -1;
+          sl.used = false;
+          --active;
+          ++completed;
+        }
+      }
+    }
+    CHECK(!any_oom);
+    CHECK(completed == 192);
+    CHECK(peak_active >= expected_min_peak);
+    CHECK(pool.empty_block_count() == kBlocks);
+    CHECK(pool.free_count() == kBlocks * P + kTail);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -408,6 +617,7 @@ int main() {
   test_identity_isolation_and_exact_prefix_boundaries();
   test_private_vram_budget_and_root_validation();
   test_transactional_publish_and_prompt_aware_admission();
+  test_unified_ring_kv_pool_invariants();
   std::printf(g_failures ? "FAILED (%d checks)\n" : "batch_prefix_cache ok\n", g_failures);
   return g_failures ? 1 : 0;
 }

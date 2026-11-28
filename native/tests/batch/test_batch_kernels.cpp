@@ -645,6 +645,11 @@ void test_head_softcap_and_scatter_gather() {
     d_pk.fill(0);
     d_pv.fill(0);
     bk::copy_tail_kv_to_pool_page(d_tk.p, d_tv.p, tail_len, fp8, pt[2], d_pk.p, d_pv.p, nullptr);
+    // Verify direct pool-page -> compact tail round-trip (eliminating scratch_k_full/scratch_v_full).
+    DeviceBuffer d_tk2(tail_bytes), d_tv2(tail_bytes);
+    d_tk2.fill(0);
+    d_tv2.fill(0);
+    bk::copy_tail_kv_from_pool_page(d_pk.p, d_pv.p, pt[2], tail_len, fp8, d_tk2.p, d_tv2.p, nullptr);
     DeviceBuffer d_gk2(scratch_bytes), d_gv2(scratch_bytes);
     d_gk2.fill(0);
     d_gv2.fill(0);
@@ -656,6 +661,13 @@ void test_head_softcap_and_scatter_gather() {
     std::vector<std::uint8_t> got_k2(scratch_bytes), got_v2(scratch_bytes);
     d_gk2.copy_to_host(got_k2.data(), scratch_bytes);
     d_gv2.copy_to_host(got_v2.data(), scratch_bytes);
+    std::vector<std::uint8_t> tk_ref(tail_bytes), tv_ref(tail_bytes), tk_got(tail_bytes), tv_got(tail_bytes);
+    d_tk.copy_to_host(tk_ref.data(), tail_bytes);
+    d_tv.copy_to_host(tv_ref.data(), tail_bytes);
+    d_tk2.copy_to_host(tk_got.data(), tail_bytes);
+    d_tv2.copy_to_host(tv_got.data(), tail_bytes);
+    CHECK(std::memcmp(tk_ref.data(), tk_got.data(), tail_bytes) == 0);
+    CHECK(std::memcmp(tv_ref.data(), tv_got.data(), tail_bytes) == 0);
     for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
       const std::size_t off = (std::size_t(fi) * scratch_ctx + tail_pos0) * KV_DIM * es;
       const std::size_t len = std::size_t(tail_len) * KV_DIM * es;
@@ -2020,6 +2032,26 @@ void test_attn_bw_bit_invariance(bool full, bool cache_fp8, int p0) {
     std::vector<ActT> got(HQ * D);
     CUDA_CHECK(cudaMemcpy(got.data(), d_out.p, HQ * D * sizeof(ActT), cudaMemcpyDeviceToHost));
     check_bit_exact("decode", B, 1, 0, got.data(), ref_seq.data());
+
+    if (!full) {
+      reset_state();
+      ActT* h_kptrs[1] = {static_cast<ActT*>(d_kr.p)};
+      ActT* h_vptrs[1] = {static_cast<ActT*>(d_vr.p)};
+      DeviceBuffer d_kptrs(sizeof(h_kptrs)), d_vptrs(sizeof(h_vptrs));
+      d_kptrs.copy_from_host(h_kptrs, sizeof(h_kptrs));
+      d_vptrs.copy_from_host(h_vptrs, sizeof(h_vptrs));
+      d_out.fill(0);
+      a.k_ring_visit = nullptr;
+      a.v_ring_visit = nullptr;
+      a.k_ring_slot_ptrs = static_cast<ActT* const*>(d_kptrs.p);
+      a.v_ring_slot_ptrs = static_cast<ActT* const*>(d_vptrs.p);
+      a.ring_visit_offset = 0;
+      bk::batched_attn_decode(a, nullptr);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      std::vector<ActT> got_ptrs(HQ * D);
+      CUDA_CHECK(cudaMemcpy(got_ptrs.data(), d_out.p, HQ * D * sizeof(ActT), cudaMemcpyDeviceToHost));
+      check_bit_exact("decode_ptr_table", B, 1, 0, got_ptrs.data(), ref_seq.data());
+    }
   }
 
   // 2. batched_attn_verify across B in {1, 2, 4, 8, 12, 16} x W in {1, 2, 4, 8} == ref_seq[0..W-1] BIT-EXACT.
@@ -2080,6 +2112,29 @@ void test_attn_bw_bit_invariance(bool full, bool cache_fp8, int p0) {
       for (int w = 0; w < W; ++w) {
         check_bit_exact("verify", B, W, w, got.data() + std::size_t(w) * HQ * D,
                         ref_seq.data() + std::size_t(w) * HQ * D);
+      }
+      // Also verify per-slot device pointer-table indirection (unified ring/KV pool) is 0-ULP bit-exact!
+      if (!full) {
+        reset_state();
+        ActT* h_kptrs[1] = {static_cast<ActT*>(d_kr.p)};
+        ActT* h_vptrs[1] = {static_cast<ActT*>(d_vr.p)};
+        DeviceBuffer d_kptrs(sizeof(h_kptrs)), d_vptrs(sizeof(h_vptrs));
+        d_kptrs.copy_from_host(h_kptrs, sizeof(h_kptrs));
+        d_vptrs.copy_from_host(h_vptrs, sizeof(h_vptrs));
+        d_out.fill(0);
+        va.k_ring_visit = nullptr;
+        va.v_ring_visit = nullptr;
+        va.k_ring_slot_ptrs = static_cast<ActT* const*>(d_kptrs.p);
+        va.v_ring_slot_ptrs = static_cast<ActT* const*>(d_vptrs.p);
+        va.ring_visit_offset = 0;
+        bk::batched_attn_verify(va, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<ActT> got_ptrs(std::size_t(W) * HQ * D);
+        CUDA_CHECK(cudaMemcpy(got_ptrs.data(), d_out.p, got_ptrs.size() * sizeof(ActT), cudaMemcpyDeviceToHost));
+        for (int w = 0; w < W; ++w) {
+          check_bit_exact("verify_ptr_table", B, W, w, got_ptrs.data() + std::size_t(w) * HQ * D,
+                          ref_seq.data() + std::size_t(w) * HQ * D);
+        }
       }
     }
   }
