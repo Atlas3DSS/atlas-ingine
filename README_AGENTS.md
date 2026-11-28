@@ -68,6 +68,18 @@ The DGX Spark rows are other projects' published figures on their own hardware (
 
 The 27–28 November long-context run stopped early in both tests. The planted-fact battery (our own generator, built to the RULER recipe) covers 11 of 20 tasks, needle-search kinds only, at 828K-token prompts: 11 of 11 correct. The MRCR tail above one million tokens covers 6 of 27 rows at `49.94%`. With the 73 earlier rows, the 512K–1M MRCR set stands at 79 rows and `28.67%`, across two engine revisions.
 
+#### EmbeddingGemma 2 search quality: the engine against the reference
+
+`POST /v1/embeddings` serving EmbeddingGemma 2 was scored on MTEB retrieval tasks beside the sentence-transformers reference for the same weights. Both arms go through the same MTEB task definitions and scorer (`mteb` 2.27.27, nDCG@10, test split) on identical input strings with the model's own `Retrieval-query` and `Retrieval-document` prompts, so the only difference is which program produces the 768-dimension vector. The 512, 256 and 128 columns are its leading components, re-normalized, for both arms. A difference of `0.005` or less was fixed as a match before any score was read; the largest difference in the table is `0.0021`.
+
+| Task, nDCG@10 as engine / reference | 768 | 512 | 256 | 128 |
+|---|---|---|---|---|
+| SciFact (5,183 documents) | `0.8623` / `0.8645` | `0.8585` / `0.8601` | `0.8413` / `0.8418` | `0.7952` / `0.7942` |
+| NFCorpus (3,633 documents) | `0.3587` / `0.3587` | `0.3558` / `0.3568` | `0.3418` / `0.3421` | `0.2882` / `0.2868` |
+| ArguAna (8,674 documents) | `0.6397` / `0.6380` | `0.6400` / `0.6385` | `0.6169` / `0.6172` | `0.5755` / `0.5762` |
+
+*Scope: small BEIR sets chosen before the run, not the full MTEB retrieval suite and not a leaderboard submission. 3 of 5 chosen tasks are finished; SCIDOCS and FiQA2018 are still running. The cross-check of this harness against MTEB's stock sentence-transformers wrapper runs last and is not in yet, so the absolute scores are this harness's, not yet confirmed as standard MTEB numbers; the engine-against-reference comparison does not depend on it. Engine: `ingine-serve` built at `eb7de32` for `sm_86`, BF16 weights, text only (`--no-vision --no-audio`), on one RTX 3090 shared with another job, so no speed is claimed; reference: FP32 on the same card. Inputs were cut at 2,000 tokens (1 of 19,323 texts in the finished tasks). The engine answers an empty input string with HTTP 400 where the reference embeds the prompt alone; the harness sends one space for an empty text to both arms.*
+
 ### 2. Omni by Atlas — Zero-Gradient Plato's Key Benchmarks (`0` Gradient Steps, `0` Trunk Edits)
 
 | Track & Graft Seam | Best Verified Result | Causal Control & Scope | Repo & HF Links |
