@@ -29,18 +29,76 @@ namespace ingine::model {
 
 class PagedKvPagePool {
  public:
+  enum class BlockKind : std::uint8_t { Empty = 0, Kv = 1, Ring = 2 };
+
+  // Legacy pure KV-page mode (all pages are permanent KV-only pages, no unified ring blocks).
   void init(int num_pages) {
     if (num_pages < 0) throw std::invalid_argument("PagedKvPagePool: negative num_pages");
+    unified_mode_ = false;
+    dedicated_ring_mode_ = false;
     num_pages_ = num_pages;
+    kv_only_pages_ = num_pages;
+    pages_per_block_ = 0;
+    num_blocks_ = 0;
+    empty_blocks_ = 0;
     active_refs_.assign(std::size_t(num_pages), 0);
     cache_refs_.assign(std::size_t(num_pages), 0);
     committed_.assign(std::size_t(num_pages), false);
+    blocks_.clear();
     free_pages_.resize(std::size_t(num_pages));
     for (int i = 0; i < num_pages; ++i) free_pages_[std::size_t(i)] = num_pages - 1 - i;
   }
 
+  // Unified ring/KV block pool mode (when kv_page_cap < 0) or dedicated-ring + capped-KV mode (when kv_page_cap >= 0).
+  // Pool backing buffers hold `total_pages` page-slots:
+  //   - Unified mode (`kv_page_cap < 0`): [0, tail) are permanent KV-only pages; `num_blocks = total_pages / P` blocks
+  //     at `[tail + b * P, tail + (b + 1) * P)` dynamically switch between Empty, Kv (P full-KV pages), and Ring (1 slot).
+  //   - Dedicated mode (`kv_page_cap >= 0`): [0, kv_page_cap) are permanent KV-only pages; `num_blocks` blocks above it
+  //     at `[kv_page_cap + b * P, ...)` are ring-only blocks (exact explicit max_kv_tokens semantics).
+  void init_unified(int total_pages, int pages_per_block, int kv_page_cap = -1) {
+    if (total_pages < 0 || pages_per_block < 1)
+      throw std::invalid_argument("PagedKvPagePool: bad unified pool dimensions");
+    pages_per_block_ = pages_per_block;
+    if (kv_page_cap >= 0) {
+      if (kv_page_cap > total_pages) throw std::invalid_argument("PagedKvPagePool: kv_page_cap > total_pages");
+      unified_mode_ = false;
+      dedicated_ring_mode_ = true;
+      kv_only_pages_ = kv_page_cap;
+      num_pages_ = kv_page_cap;
+      num_blocks_ = (total_pages - kv_page_cap) / pages_per_block;
+    } else {
+      unified_mode_ = true;
+      dedicated_ring_mode_ = false;
+      kv_only_pages_ = total_pages % pages_per_block;
+      num_blocks_ = total_pages / pages_per_block;
+      num_pages_ = total_pages;
+    }
+    empty_blocks_ = num_blocks_;
+    active_refs_.assign(std::size_t(num_pages_), 0);
+    cache_refs_.assign(std::size_t(num_pages_), 0);
+    committed_.assign(std::size_t(num_pages_), false);
+    free_pages_.resize(std::size_t(kv_only_pages_));
+    for (int i = 0; i < kv_only_pages_; ++i) free_pages_[std::size_t(i)] = kv_only_pages_ - 1 - i;
+    blocks_.assign(std::size_t(num_blocks_), BlockState{});
+  }
+
   int num_pages() const noexcept { return num_pages_; }
-  int free_count() const noexcept { return int(free_pages_.size()); }
+  int num_blocks() const noexcept { return num_blocks_; }
+  int pages_per_block() const noexcept { return pages_per_block_; }
+  int empty_block_count() const noexcept { return empty_blocks_; }
+  bool is_unified_mode() const noexcept { return unified_mode_; }
+  int ring_block_cost_in_kv_pages() const noexcept { return unified_mode_ ? pages_per_block_ : 0; }
+
+  int free_count() const noexcept {
+    int total = int(free_pages_.size());
+    if (unified_mode_) {
+      for (const BlockState& b : blocks_) {
+        if (b.kind == BlockKind::Kv) total += int(b.free_pages.size());
+      }
+      total += empty_blocks_ * pages_per_block_;
+    }
+    return total;
+  }
 
   int evictable_count() const noexcept {
     int n = 0;
@@ -51,6 +109,62 @@ class PagedKvPagePool {
   }
 
   int available_for_admission() const noexcept { return free_count() + evictable_count(); }
+
+  // Returns true iff at least one ring block is currently Empty or can be reclaimed by evicting non-protected cached
+  // pages from a Kv block with zero active_refs.
+  bool has_available_ring_block(const std::vector<bool>* protected_pages = nullptr) const noexcept {
+    if (!unified_mode_ && !dedicated_ring_mode_) return true;
+    if (empty_blocks_ > 0) return true;
+    if (!unified_mode_) return false;
+    for (int b = 0; b < num_blocks_; ++b) {
+      if (blocks_[std::size_t(b)].kind != BlockKind::Kv) continue;
+      if (blocks_[std::size_t(b)].active_pages != 0) continue;
+      bool has_protected = false;
+      if (protected_pages) {
+        const int p0 = block_start_page(b);
+        for (int off = 0; off < pages_per_block_; ++off) {
+          const int p = p0 + off;
+          if (std::size_t(p) < protected_pages->size() && (*protected_pages)[std::size_t(p)]) {
+            has_protected = true;
+            break;
+          }
+        }
+      }
+      if (!has_protected) return true;
+    }
+    return false;
+  }
+
+  int block_start_page(int block_idx) const {
+    if (block_idx < 0 || block_idx >= num_blocks_) throw std::out_of_range("PagedKvPagePool: block_idx out of range");
+    return kv_only_pages_ + block_idx * pages_per_block_;
+  }
+
+  // Allocates a sliding-ring block (prefers highest-index Empty block, opposite the low-index Kv zone).
+  // Sets `needs_zero_out = true` iff the block previously held KV pages (may contain arbitrary FP8 bit patterns).
+  int alloc_ring_block(bool& needs_zero_out) {
+    needs_zero_out = false;
+    if (empty_blocks_ <= 0) return -1;
+    for (int b = num_blocks_ - 1; b >= 0; --b) {
+      BlockState& bs = blocks_[std::size_t(b)];
+      if (bs.kind == BlockKind::Empty) {
+        bs.kind = BlockKind::Ring;
+        --empty_blocks_;
+        needs_zero_out = bs.dirty_from_kv;
+        bs.dirty_from_kv = false;
+        return b;
+      }
+    }
+    return -1;
+  }
+
+  void free_ring_block(int block_idx) {
+    if (block_idx < 0 || block_idx >= num_blocks_) throw std::out_of_range("PagedKvPagePool: block_idx out of range");
+    BlockState& bs = blocks_[std::size_t(block_idx)];
+    if (bs.kind != BlockKind::Ring) throw std::logic_error("PagedKvPagePool: freeing non-Ring block");
+    bs.kind = BlockKind::Empty;
+    ++empty_blocks_;
+  }
 
   int active_refs(int p) const {
     check_page(p);
@@ -67,9 +181,43 @@ class PagedKvPagePool {
 
   // Allocates a fresh private page for an active slot (active_refs = 1, cache_refs = 0, committed = false).
   int alloc_private_page() {
-    if (free_pages_.empty()) return -1;
-    const int p = free_pages_.back();
-    free_pages_.pop_back();
+    int p = -1;
+    if (!free_pages_.empty()) {
+      p = free_pages_.back();
+      free_pages_.pop_back();
+    } else if (unified_mode_) {
+      // Pack into the lowest-index already-open Kv block first so upper blocks stay Empty for sliding rings.
+      for (int b = 0; b < num_blocks_; ++b) {
+        BlockState& bs = blocks_[std::size_t(b)];
+        if (bs.kind == BlockKind::Kv && !bs.free_pages.empty()) {
+          p = bs.free_pages.back();
+          bs.free_pages.pop_back();
+          ++bs.live_pages;
+          ++bs.active_pages;
+          break;
+        }
+      }
+      if (p < 0 && empty_blocks_ > 0) {
+        for (int b = 0; b < num_blocks_; ++b) {
+          BlockState& bs = blocks_[std::size_t(b)];
+          if (bs.kind == BlockKind::Empty) {
+            bs.kind = BlockKind::Kv;
+            bs.dirty_from_kv = true;
+            --empty_blocks_;
+            const int base = block_start_page(b);
+            bs.free_pages.resize(std::size_t(pages_per_block_ - 1));
+            for (int i = 0; i < pages_per_block_ - 1; ++i) {
+              bs.free_pages[std::size_t(i)] = base + pages_per_block_ - 1 - i;
+            }
+            p = base;
+            bs.live_pages = 1;
+            bs.active_pages = 1;
+            break;
+          }
+        }
+      }
+    }
+    if (p < 0) return -1;
     const auto idx = std::size_t(p);
     if (active_refs_[idx] != 0 || cache_refs_[idx] != 0 || committed_[idx])
       throw std::logic_error("PagedKvPagePool: corrupted free page state");
@@ -83,18 +231,24 @@ class PagedKvPagePool {
     const auto idx = std::size_t(p);
     if (!committed_[idx] || (active_refs_[idx] == 0 && cache_refs_[idx] == 0))
       throw std::logic_error("PagedKvPagePool: cannot retain uncommitted or unowned page");
+    if (unified_mode_ && p >= kv_only_pages_ && active_refs_[idx] == 0) {
+      ++blocks_[std::size_t((p - kv_only_pages_) / pages_per_block_)].active_pages;
+    }
     ++active_refs_[idx];
   }
 
-  // Releases one active-slot reference; returns page to free_pages iff no active or cache refs remain.
+  // Releases one active-slot reference; returns page to free pool iff no active or cache refs remain.
   void release_active_page(int p) {
     check_page(p);
     const auto idx = std::size_t(p);
     if (active_refs_[idx] <= 0) throw std::logic_error("PagedKvPagePool: active_refs underflow");
     --active_refs_[idx];
+    if (unified_mode_ && p >= kv_only_pages_ && active_refs_[idx] == 0) {
+      --blocks_[std::size_t((p - kv_only_pages_) / pages_per_block_)].active_pages;
+    }
     if (active_refs_[idx] == 0 && cache_refs_[idx] == 0) {
       committed_[idx] = false;
-      free_pages_.push_back(p);
+      return_freed_page(p);
     }
   }
 
@@ -109,7 +263,7 @@ class PagedKvPagePool {
     ++cache_refs_[idx];
   }
 
-  // Removes one cache reference; returns page to free_pages iff no active or cache refs remain.
+  // Removes one cache reference; returns page to free pool iff no active or cache refs remain.
   void unpin_from_cache(int p) {
     check_page(p);
     const auto idx = std::size_t(p);
@@ -117,20 +271,54 @@ class PagedKvPagePool {
     --cache_refs_[idx];
     if (active_refs_[idx] == 0 && cache_refs_[idx] == 0) {
       committed_[idx] = false;
-      free_pages_.push_back(p);
+      return_freed_page(p);
     }
   }
 
  private:
+  struct BlockState {
+    BlockKind kind = BlockKind::Empty;
+    int live_pages = 0;
+    int active_pages = 0;
+    bool dirty_from_kv = false;
+    std::vector<int> free_pages;
+  };
+
   void check_page(int p) const {
     if (p < 0 || p >= num_pages_) throw std::out_of_range("PagedKvPagePool: page id out of range");
   }
 
+  void return_freed_page(int p) {
+    if (!unified_mode_ || p < kv_only_pages_) {
+      free_pages_.push_back(p);
+      return;
+    }
+    const int b = (p - kv_only_pages_) / pages_per_block_;
+    BlockState& bs = blocks_[std::size_t(b)];
+    if (bs.kind != BlockKind::Kv || bs.live_pages <= 0)
+      throw std::logic_error("PagedKvPagePool: corrupted Kv block state on release");
+    --bs.live_pages;
+    if (bs.live_pages == 0) {
+      bs.kind = BlockKind::Empty;
+      bs.free_pages.clear();
+      ++empty_blocks_;
+    } else {
+      bs.free_pages.push_back(p);
+    }
+  }
+
+  bool unified_mode_ = false;
+  bool dedicated_ring_mode_ = false;
   int num_pages_ = 0;
+  int kv_only_pages_ = 0;
+  int pages_per_block_ = 0;
+  int num_blocks_ = 0;
+  int empty_blocks_ = 0;
   std::vector<int> active_refs_;
   std::vector<int> cache_refs_;
   std::vector<bool> committed_;
   std::vector<int> free_pages_;
+  std::vector<BlockState> blocks_;
 };
 
 template <typename Payload>
@@ -240,6 +428,45 @@ class BatchPrefixCache {
       }
     }
     return false;
+  }
+
+  // Returns true iff at least one ring block is already Empty or can be reclaimed by evicting non-protected cached
+  // entries from a Kv block with zero active_refs.
+  bool can_obtain_ring_block_excluding(const PagedKvPagePool& pool, std::uint64_t protected_entry_id = 0) const {
+    if (pool.empty_block_count() > 0 || !pool.is_unified_mode()) {
+      return pool.has_available_ring_block(nullptr);
+    }
+    if (protected_entry_id == 0) {
+      return pool.has_available_ring_block(nullptr);
+    }
+    std::vector<bool> prot(std::size_t(pool.num_pages()), false);
+    for (const Entry& e : entries_) {
+      if (e.id != protected_entry_id) continue;
+      for (int p : e.committed_pages) {
+        if (p >= 0 && p < pool.num_pages()) prot[std::size_t(p)] = true;
+      }
+      break;
+    }
+    return pool.has_available_ring_block(&prot);
+  }
+
+  // Evicts LRU entries until pool.empty_block_count() >= 1 (or no evictable entry remains).
+  int ensure_empty_ring_block(PagedKvPagePool& pool, std::uint64_t protected_entry_id = 0) {
+    int evicted = 0;
+    for (int pass = 0; pass < 2 && pool.empty_block_count() == 0; ++pass) {
+      const bool allow_root = (pass == 1);
+      auto it = entries_.end();
+      while (it != entries_.begin() && pool.empty_block_count() == 0) {
+        --it;
+        if (it->id == protected_entry_id) continue;
+        if (!allow_root && it->is_root) continue;
+        auto victim = it;
+        evict_entry(pool, victim);
+        ++evicted;
+        it = entries_.end();
+      }
+    }
+    return evicted;
   }
 
   // Evicts LRU entries until pool.free_count() >= needed_free_pages (or no evictable entry remains).

@@ -960,6 +960,183 @@ void test_philox_sampled_and_cross_gear_controls() {
   }
 }
 
+void test_batch_vram_sizing_and_verify_width() {
+  using ingine::model::BatchDecoderGeometry;
+  using ingine::model::BatchPoolSizingInput;
+  using ingine::model::BatchPoolSizingPlan;
+  using ingine::model::DrafterGeometry;
+  using ingine::model::batch_decoder_bucket_count;
+  using ingine::model::choose_batch_verify_width;
+  using ingine::model::estimate_batch_decoder_bytes;
+  using ingine::model::estimate_drafter_peak_bytes;
+  using ingine::model::plan_batch_pool_sizing;
+
+  CHECK(batch_decoder_bucket_count(1) == 1);
+  CHECK(batch_decoder_bucket_count(24) == 9);
+  CHECK(batch_decoder_bucket_count(64) == 12);
+
+  // 1. 32 GiB V100 with ~14,060 MiB free after weights+prefiller,
+  //    --max-batch 64 --max-ctx 8192 --kv-fp8 --dense-fp8 --no-vision --park-mb 0 (plain).
+  //    Must use unified 160 MiB blocks (eliminating upfront 10.5 GiB rings + 2.5 GiB double-counted reserve),
+  //    fit all 24/24 and 48/64 4K thinking slots (66 pages/slot), AND 64/64 2K slots (34 pages/slot)!
+  {
+    const std::size_t dec_b64 = estimate_batch_decoder_bytes(64, 1, true, false, std::size_t(12) << 20);
+    BatchPoolSizingInput in{};
+    in.max_batch = 64;
+    in.max_ctx = 8192;
+    in.kv_fp8 = true;
+    in.max_kv_tokens = 0;
+    in.free_bytes = std::size_t(14060) << 20;
+    in.decoder_reserve_bytes = dec_b64;
+    in.prefix_cache = true;
+    in.park_mb = 0;
+    const BatchPoolSizingPlan plan = plan_batch_pool_sizing(in);
+    CHECK(plan.ok);
+    CHECK(plan.unified_ring_blocks);
+    CHECK(plan.pages_per_ring_block == 160);
+    CHECK(plan.fixed_small_bytes < (std::size_t(300) << 20));  // ~254 MiB (was 10,622 MiB!)
+    CHECK(plan.num_ring_blocks >= 75);
+    // 24 concurrent 4K thinking slots: 24 rings + 24 * 66 = 5,424 page-equivalents
+    CHECK(plan.total_pool_pages >= 24 * 160 + 24 * 66);
+    // 48 concurrent 4K thinking slots: 48 rings + 48 * 66 = 10,848 page-equivalents
+    CHECK(plan.total_pool_pages >= 48 * 160 + 48 * 66);
+    // 64 concurrent 2K slots: 64 rings + 64 * 34 = 12,416 page-equivalents
+    CHECK(plan.total_pool_pages >= 64 * 160 + 64 * 34);
+  }
+
+  // 2. 32 GiB V100 --max-batch 24 --max-ctx 262144 --kv-fp8 --dense-fp8 --spec (--park-mb 0).
+  //    Previously OOMed during CUDA graph instantiation when upfront scratch + rings + W=8
+  //    forced an unconditional 4096-page override eating BatchDecoder VRAM.
+  //    Now paged prefill + unified blocks fit full W=8 speculative decoding with >7000 MiB surplus!
+  {
+    const auto d_est = estimate_drafter_peak_bytes(635795744ull, 9216, 24, 4096, 200058, 16384, 8, true,
+                                                   DrafterGeometry{});
+    const std::size_t prefill_taps = std::size_t(3072) * 4 * 2304 * 2;
+    BatchPoolSizingInput probe{};
+    probe.max_batch = 24;
+    probe.max_ctx = 262144;
+    probe.kv_fp8 = true;
+    probe.max_kv_tokens = 0;
+    probe.free_bytes = std::size_t(14060) << 20;
+    probe.prefix_cache = true;
+    probe.park_mb = 0;
+    auto dec_fn = [](int w) {
+      return estimate_batch_decoder_bytes(24, w, true, true, std::size_t(32) << 20, BatchDecoderGeometry{});
+    };
+    const int chosen_w = choose_batch_verify_width(probe, d_est.steady_bytes + prefill_taps, dec_fn);
+    CHECK(chosen_w == 8);
+
+    probe.free_bytes -= (d_est.steady_bytes + prefill_taps);
+    probe.decoder_reserve_bytes = dec_fn(chosen_w);
+    const BatchPoolSizingPlan plan = plan_batch_pool_sizing(probe);
+    CHECK(plan.ok);
+    CHECK(plan.unified_ring_blocks);
+    // Must hold at least 24 active 4K slots (24*160 + 24*66 = 5,424) AND 2 concurrent 262K slots (2*160 + 2*4096 = 8,512)!
+    CHECK(plan.total_pool_pages >= 24 * 160 + 24 * 66);
+    CHECK(plan.total_pool_pages >= 2 * 160 + 2 * 4096);
+    CHECK(plan.total_planned_bytes <= probe.free_bytes);
+  }
+
+  // 3. --max-batch 64 --max-ctx 262144 plain on 32 GiB V100: previously impossible, now fits >=3x 262K OR >=50x 4K!
+  {
+    BatchPoolSizingInput in{};
+    in.max_batch = 64;
+    in.max_ctx = 262144;
+    in.kv_fp8 = true;
+    in.max_kv_tokens = 0;
+    in.free_bytes = std::size_t(14060) << 20;
+    in.decoder_reserve_bytes = estimate_batch_decoder_bytes(64, 1, true, false, std::size_t(12) << 20);
+    in.prefix_cache = true;
+    in.park_mb = 0;
+    const BatchPoolSizingPlan plan = plan_batch_pool_sizing(in);
+    CHECK(plan.ok);
+    CHECK(plan.total_pool_pages >= 3 * 160 + 3 * 4096 - 160);  // ~12,900+ pages
+    CHECK(plan.total_pool_pages >= 50 * 160 + 50 * 66);
+  }
+
+  // 4. Tight VRAM step-down & fail-closed OOM protection (NEVER silently eats decoder_reserve_bytes!).
+  {
+    auto dec_fn = [](int w) {
+      return estimate_batch_decoder_bytes(24, w, true, true, std::size_t(32) << 20, BatchDecoderGeometry{});
+    };
+    const std::size_t d_w8 = dec_fn(8);
+    const std::size_t d_w4 = dec_fn(4);
+    const std::size_t d_w2 = dec_fn(2);
+    CHECK(d_w8 > d_w4 && d_w4 > d_w2);
+
+    // Pick free_bytes right between W=4 and W=8 minimum requirements -> MUST step down cleanly to W=4!
+    const std::size_t drafter_b = std::size_t(1200) << 20;
+    BatchPoolSizingInput probe{};
+    probe.max_batch = 24;
+    probe.max_ctx = 262144;
+    probe.kv_fp8 = true;
+    probe.prefix_cache = true;
+    probe.park_mb = 0;
+    // Measure exact min_required for W=4 and W=8 at 262K
+    BatchPoolSizingInput p4 = probe;
+    p4.free_bytes = std::size_t(16) << 30;
+    p4.decoder_reserve_bytes = d_w4;
+    const auto plan4 = plan_batch_pool_sizing(p4);
+    BatchPoolSizingInput p8 = probe;
+    p8.free_bytes = std::size_t(16) << 30;
+    p8.decoder_reserve_bytes = d_w8;
+    const auto plan8 = plan_batch_pool_sizing(p8);
+    CHECK(plan4.min_required_bytes < plan8.min_required_bytes);
+
+    probe.free_bytes = drafter_b + (plan4.min_required_bytes + plan8.min_required_bytes) / 2;
+    CHECK(choose_batch_verify_width(probe, drafter_b, dec_fn) == 4);
+
+    // Impossibly tight VRAM (< 1 ring + 4096 pages + decoder): MUST fail closed (plan.ok == false)!
+    BatchPoolSizingInput oom_in{};
+    oom_in.max_batch = 24;
+    oom_in.max_ctx = 262144;
+    oom_in.kv_fp8 = true;
+    oom_in.free_bytes = std::size_t(4500) << 20;
+    oom_in.decoder_reserve_bytes = d_w2;
+    oom_in.park_mb = 0;
+    CHECK(!plan_batch_pool_sizing(oom_in).ok);
+  }
+
+  // 5. Explicit max_kv_tokens > 0 mode + fail-closed --vram-limit-mb + explicit --park-mb protection.
+  {
+    BatchPoolSizingInput ex{};
+    ex.max_batch = 2;
+    ex.max_ctx = 384;
+    ex.kv_fp8 = true;
+    ex.max_kv_tokens = 384;  // exact 6 KV pages + 2 dedicated rings
+    ex.free_bytes = std::size_t(8) << 30;
+    ex.decoder_reserve_bytes = estimate_batch_decoder_bytes(2, 1, true, false, std::size_t(4) << 20);
+    const auto plan_ok = plan_batch_pool_sizing(ex);
+    CHECK(plan_ok.ok);
+    CHECK(!plan_ok.unified_ring_blocks);
+    CHECK(plan_ok.kv_page_cap == 6);
+    CHECK(plan_ok.num_ring_blocks == 2);
+    CHECK(plan_ok.total_pool_pages == 6 + 2 * 160);
+
+    // 1 byte below total_planned_bytes MUST fail closed under vram_budget_bytes!
+    ex.vram_budget_bytes = plan_ok.total_planned_bytes - 1;
+    CHECK(!plan_batch_pool_sizing(ex).ok);
+    ex.vram_budget_bytes = plan_ok.total_planned_bytes;
+    CHECK(plan_batch_pool_sizing(ex).ok);
+
+    // Auto mode with BOTH vram_budget_bytes AND explicit park_mb=512 must reserve 512 MiB for prefix cache!
+    BatchPoolSizingInput ap{};
+    ap.max_batch = 12;
+    ap.max_ctx = 4096;
+    ap.kv_fp8 = true;
+    ap.max_kv_tokens = 0;
+    ap.free_bytes = std::size_t(12) << 30;
+    ap.vram_budget_bytes = std::size_t(4096) << 20;
+    ap.decoder_reserve_bytes = std::size_t(300) << 20;
+    ap.prefix_cache = true;
+    ap.park_mb = 512;
+    const auto plan_ap = plan_batch_pool_sizing(ap);
+    CHECK(plan_ap.ok);
+    CHECK(plan_ap.runtime_slack_bytes == (std::size_t(512) << 20));
+    CHECK(plan_ap.total_planned_bytes + (std::size_t(512) << 20) <= *ap.vram_budget_bytes);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -973,6 +1150,7 @@ int main() {
   test_confidence_width_and_page_budget_plan();
   test_staggered_milestone_and_accounting();
   test_philox_sampled_and_cross_gear_controls();
+  test_batch_vram_sizing_and_verify_width();
   std::printf(g_failures ? "FAILED (%d checks)\n" : "batch_scheduler ok\n", g_failures);
   return g_failures ? 1 : 0;
 }

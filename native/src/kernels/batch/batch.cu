@@ -233,6 +233,9 @@ struct BatchedAttnKernelParams {
   std::size_t conv_slot_stride;
   ActT* k_ring_visit;
   ActT* v_ring_visit;
+  ActT* const* k_ring_slot_ptrs;
+  ActT* const* v_ring_slot_ptrs;
+  std::size_t ring_visit_offset;
   std::int64_t* ring_pos_visit;
   std::size_t ring_slot_stride;
   std::size_t ring_pos_slot_stride;
@@ -320,8 +323,14 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
   // Per-slot state pointers.
   float* const conv_k_slot = p.conv_k_visit + std::size_t(slot) * p.conv_slot_stride;
   float* const conv_v_slot = p.conv_v_visit + std::size_t(slot) * p.conv_slot_stride;
-  ActT* const k_ring_slot = FULL ? nullptr : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride);
-  ActT* const v_ring_slot = FULL ? nullptr : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride);
+  ActT* const k_ring_slot =
+      FULL ? nullptr
+           : (p.k_ring_slot_ptrs ? (p.k_ring_slot_ptrs[slot] + p.ring_visit_offset)
+                                 : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride));
+  ActT* const v_ring_slot =
+      FULL ? nullptr
+           : (p.v_ring_slot_ptrs ? (p.v_ring_slot_ptrs[slot] + p.ring_visit_offset)
+                                 : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   std::int64_t* const kpos_slot = FULL ? nullptr : (p.ring_pos_visit + std::size_t(slot) * p.ring_pos_slot_stride);
   const std::int32_t* const pt_slot = FULL ? (p.page_table + std::size_t(slot) * p.max_pages_per_slot) : nullptr;
   CT* const k_pool = FULL ? static_cast<CT*>(p.k_full_pool) : reinterpret_cast<CT*>(k_ring_slot);
@@ -779,8 +788,14 @@ __global__ void __launch_bounds__(NT) batched_attn_reduce_kernel(const BatchedAt
   // Commit saved K/V row, conv state, and ring_pos.
   float* const conv_k_slot = p.conv_k_visit + std::size_t(slot) * p.conv_slot_stride;
   float* const conv_v_slot = p.conv_v_visit + std::size_t(slot) * p.conv_slot_stride;
-  ActT* const k_ring_slot = FULL ? nullptr : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride);
-  ActT* const v_ring_slot = FULL ? nullptr : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride);
+  ActT* const k_ring_slot =
+      FULL ? nullptr
+           : (p.k_ring_slot_ptrs ? (p.k_ring_slot_ptrs[slot] + p.ring_visit_offset)
+                                 : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride));
+  ActT* const v_ring_slot =
+      FULL ? nullptr
+           : (p.v_ring_slot_ptrs ? (p.v_ring_slot_ptrs[slot] + p.ring_visit_offset)
+                                 : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   std::int64_t* const kpos_slot = FULL ? nullptr : (p.ring_pos_visit + std::size_t(slot) * p.ring_pos_slot_stride);
   const std::int32_t* const pt_slot = FULL ? (p.page_table + std::size_t(slot) * p.max_pages_per_slot) : nullptr;
   CT* const k_pool = FULL ? static_cast<CT*>(p.k_full_pool) : reinterpret_cast<CT*>(k_ring_slot);
@@ -981,6 +996,34 @@ __global__ void tail_kv_to_pool_page_kernel(const void* __restrict__ tail_k, con
         *reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_k) + tail_off);
     *reinterpret_cast<uint2*>(static_cast<ActT*>(pool_v) + pool_off) =
         *reinterpret_cast<const uint2*>(static_cast<const ActT*>(tail_v) + tail_off);
+  }
+}
+
+template <int KVF>
+__global__ void tail_kv_from_pool_page_kernel(const void* __restrict__ pool_k, const void* __restrict__ pool_v,
+                                              int phys_page, int tail_tokens, void* __restrict__ tail_k,
+                                              void* __restrict__ tail_v) {
+  const int t = blockIdx.x;
+  const int fi = blockIdx.y;
+  if (t >= tail_tokens) return;
+  const int ch = threadIdx.x * 4;
+  const std::size_t tail_off = (std::size_t(fi) * tail_tokens + t) * CONV_C + ch;
+  const std::size_t pool_off = (((std::size_t(phys_page) * NUM_FULL_VISITS + fi) * kPageSize + t) * CONV_C) + ch;
+  if constexpr (KVF == 2) {
+    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_k) + tail_off) =
+        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_k) + pool_off);
+    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_v) + tail_off) =
+        fp4x4_to_fp8x4(*reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(pool_v) + pool_off / 2));
+  } else if constexpr (KVF == 1) {
+    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_k) + tail_off) =
+        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_k) + pool_off);
+    *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(tail_v) + tail_off) =
+        *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pool_v) + pool_off);
+  } else {
+    *reinterpret_cast<uint2*>(static_cast<ActT*>(tail_k) + tail_off) =
+        *reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_k) + pool_off);
+    *reinterpret_cast<uint2*>(static_cast<ActT*>(tail_v) + tail_off) =
+        *reinterpret_cast<const uint2*>(static_cast<const ActT*>(pool_v) + pool_off);
   }
 }
 
@@ -1378,7 +1421,8 @@ void batched_attn_decode(const BatchedAttnArgs& a, cudaStream_t stream) {
     require(a.k_full_pool && a.v_full_pool && a.page_table && a.max_pages_per_slot > 0 && a.max_ctx > 0,
             "full layer needs paged pool and page_table");
   } else {
-    require(a.k_ring_visit && a.v_ring_visit && a.ring_pos_visit, "sliding layer needs ring pointers");
+    require(((a.k_ring_visit && a.v_ring_visit) || (a.k_ring_slot_ptrs && a.v_ring_slot_ptrs)) && a.ring_pos_visit,
+            "sliding layer needs ring pointers");
   }
   const int splits = choose_splits(a.B);
   const std::size_t nkv_off = ws_nkv_off(a.B);
@@ -1406,6 +1450,9 @@ void batched_attn_decode(const BatchedAttnArgs& a, cudaStream_t stream) {
   kp.conv_slot_stride = a.conv_slot_stride;
   kp.k_ring_visit = a.k_ring_visit;
   kp.v_ring_visit = a.v_ring_visit;
+  kp.k_ring_slot_ptrs = a.k_ring_slot_ptrs;
+  kp.v_ring_slot_ptrs = a.v_ring_slot_ptrs;
+  kp.ring_visit_offset = a.ring_visit_offset;
   kp.ring_pos_visit = a.ring_pos_visit;
   kp.ring_slot_stride = a.ring_slot_stride;
   kp.ring_pos_slot_stride = a.ring_pos_slot_stride;
@@ -1576,6 +1623,25 @@ void copy_tail_kv_to_pool_page(const void* src_tail_k, const void* src_tail_v, i
   CUDA_CHECK(cudaGetLastError());
 }
 
+void copy_tail_kv_from_pool_page(const void* src_k_pool, const void* src_v_pool, int phys_page, int tail_tokens,
+                                 bool kv_fp8, void* dst_tail_k, void* dst_tail_v, cudaStream_t stream, bool v4) {
+  if (tail_tokens <= 0) return;
+  require(src_k_pool && src_v_pool && dst_tail_k && dst_tail_v && tail_tokens < kPageSize && phys_page >= 0,
+          "copy_tail_kv_from_pool_page: bad args");
+  const dim3 grid(tail_tokens, NUM_FULL_VISITS);
+  if (kv_fp8 && v4) {
+    tail_kv_from_pool_page_kernel<2><<<grid, 256, 0, stream>>>(src_k_pool, src_v_pool, phys_page, tail_tokens,
+                                                               dst_tail_k, dst_tail_v);
+  } else if (kv_fp8) {
+    tail_kv_from_pool_page_kernel<1><<<grid, 256, 0, stream>>>(src_k_pool, src_v_pool, phys_page, tail_tokens,
+                                                               dst_tail_k, dst_tail_v);
+  } else {
+    tail_kv_from_pool_page_kernel<0><<<grid, 256, 0, stream>>>(src_k_pool, src_v_pool, phys_page, tail_tokens,
+                                                               dst_tail_k, dst_tail_v);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void batched_head_softcap(const ActT* in, int B, int chunk_V, int v_offset, int total_V, float* out,
                           cudaStream_t stream) {
   require(in && out && B >= 1 && chunk_V >= 1 && v_offset >= 0 && v_offset + chunk_V <= total_V,
@@ -1690,6 +1756,9 @@ struct BatchedVerifyAttnKernelParams {
   float* hist_v_visit;
   ActT* k_ring_visit;
   ActT* v_ring_visit;
+  ActT* const* k_ring_slot_ptrs;
+  ActT* const* v_ring_slot_ptrs;
+  std::size_t ring_visit_offset;
   std::int64_t* ring_pos_visit;
   std::size_t ring_slot_stride;
   std::size_t ring_pos_slot_stride;
@@ -1772,8 +1841,14 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
 
   float* const conv_k_slot = p.conv_k_visit + std::size_t(slot) * p.conv_slot_stride;
   float* const conv_v_slot = p.conv_v_visit + std::size_t(slot) * p.conv_slot_stride;
-  ActT* const k_ring_slot = FULL ? nullptr : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride);
-  ActT* const v_ring_slot = FULL ? nullptr : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride);
+  ActT* const k_ring_slot =
+      FULL ? nullptr
+           : (p.k_ring_slot_ptrs ? (p.k_ring_slot_ptrs[slot] + p.ring_visit_offset)
+                                 : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride));
+  ActT* const v_ring_slot =
+      FULL ? nullptr
+           : (p.v_ring_slot_ptrs ? (p.v_ring_slot_ptrs[slot] + p.ring_visit_offset)
+                                 : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   std::int64_t* const kpos_slot = FULL ? nullptr : (p.ring_pos_visit + std::size_t(slot) * p.ring_pos_slot_stride);
   const std::int32_t* const pt_slot = FULL ? (p.page_table + std::size_t(slot) * p.max_pages_per_slot) : nullptr;
   CT* const k_pool = FULL ? static_cast<CT*>(p.k_full_pool) : reinterpret_cast<CT*>(k_ring_slot);
@@ -2298,8 +2373,14 @@ __global__ void __launch_bounds__(NT) batched_attn_verify_reduce_kernel(const Ba
 
   float* const conv_k_slot = p.conv_k_visit + std::size_t(slot) * p.conv_slot_stride;
   float* const conv_v_slot = p.conv_v_visit + std::size_t(slot) * p.conv_slot_stride;
-  ActT* const k_ring_slot = FULL ? nullptr : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride);
-  ActT* const v_ring_slot = FULL ? nullptr : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride);
+  ActT* const k_ring_slot =
+      FULL ? nullptr
+           : (p.k_ring_slot_ptrs ? (p.k_ring_slot_ptrs[slot] + p.ring_visit_offset)
+                                 : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride));
+  ActT* const v_ring_slot =
+      FULL ? nullptr
+           : (p.v_ring_slot_ptrs ? (p.v_ring_slot_ptrs[slot] + p.ring_visit_offset)
+                                 : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   std::int64_t* const kpos_slot = FULL ? nullptr : (p.ring_pos_visit + std::size_t(slot) * p.ring_pos_slot_stride);
   const std::int32_t* const pt_slot = FULL ? (p.page_table + std::size_t(slot) * p.max_pages_per_slot) : nullptr;
   CT* const k_pool = FULL ? static_cast<CT*>(p.k_full_pool) : reinterpret_cast<CT*>(k_ring_slot);
@@ -2507,10 +2588,14 @@ __global__ void batched_verify_save_kernel(BatchedVerifyStatePtrs st, BatchedVer
     const int ring_slot = (p0 + row) & (WIN - 1);
     const std::size_t bk_off = ((std::size_t(b) * NUM_SLIDING_VISITS + r) * bk.max_W + row) * kRingVec;
     if (c < kRingVec) {
-      const ActT* src = st.k_ring + std::size_t(slot) * st.ring_slot_stride + (std::size_t(r) * WIN + ring_slot) * CONV_C;
+      const ActT* base =
+          st.k_ring_slot_ptrs ? st.k_ring_slot_ptrs[slot] : (st.k_ring + std::size_t(slot) * st.ring_slot_stride);
+      const ActT* src = base + (std::size_t(r) * WIN + ring_slot) * CONV_C;
       reinterpret_cast<uint4*>(bk.ring_k)[bk_off + c] = reinterpret_cast<const uint4*>(src)[c];
     } else {
-      const ActT* src = st.v_ring + std::size_t(slot) * st.ring_slot_stride + (std::size_t(r) * WIN + ring_slot) * CONV_C;
+      const ActT* base =
+          st.v_ring_slot_ptrs ? st.v_ring_slot_ptrs[slot] : (st.v_ring + std::size_t(slot) * st.ring_slot_stride);
+      const ActT* src = base + (std::size_t(r) * WIN + ring_slot) * CONV_C;
       reinterpret_cast<uint4*>(bk.ring_v)[bk_off + c - kRingVec] = reinterpret_cast<const uint4*>(src)[c - kRingVec];
     }
     return;
@@ -2557,10 +2642,14 @@ __global__ void batched_verify_rollback_kernel(BatchedVerifyStatePtrs st, Batche
     const int ring_slot = (p0 + row) & (WIN - 1);
     const std::size_t bk_off = ((std::size_t(b) * NUM_SLIDING_VISITS + r) * bk.max_W + row) * kRingVec;
     if (c < kRingVec) {
-      ActT* dst = st.k_ring + std::size_t(slot) * st.ring_slot_stride + (std::size_t(r) * WIN + ring_slot) * CONV_C;
+      ActT* base =
+          st.k_ring_slot_ptrs ? st.k_ring_slot_ptrs[slot] : (st.k_ring + std::size_t(slot) * st.ring_slot_stride);
+      ActT* dst = base + (std::size_t(r) * WIN + ring_slot) * CONV_C;
       reinterpret_cast<uint4*>(dst)[c] = reinterpret_cast<const uint4*>(bk.ring_k)[bk_off + c];
     } else {
-      ActT* dst = st.v_ring + std::size_t(slot) * st.ring_slot_stride + (std::size_t(r) * WIN + ring_slot) * CONV_C;
+      ActT* base =
+          st.v_ring_slot_ptrs ? st.v_ring_slot_ptrs[slot] : (st.v_ring + std::size_t(slot) * st.ring_slot_stride);
+      ActT* dst = base + (std::size_t(r) * WIN + ring_slot) * CONV_C;
       reinterpret_cast<uint4*>(dst)[c - kRingVec] = reinterpret_cast<const uint4*>(bk.ring_v)[bk_off + c - kRingVec];
     }
     return;
@@ -2617,7 +2706,8 @@ void batched_attn_verify(const BatchedVerifyAttnArgs& a, cudaStream_t stream) {
     require(a.k_full_pool && a.v_full_pool && a.page_table && a.max_pages_per_slot > 0 && a.max_ctx > 0,
             "batched_attn_verify: full layer needs paged pool and page_table");
   } else {
-    require(a.k_ring_visit && a.v_ring_visit && a.ring_pos_visit, "batched_attn_verify: sliding layer needs rings");
+    require(((a.k_ring_visit && a.v_ring_visit) || (a.k_ring_slot_ptrs && a.v_ring_slot_ptrs)) && a.ring_pos_visit,
+            "batched_attn_verify: sliding layer needs rings");
   }
   const AttnWorkspaceLayout lay = attn_verify_workspace_layout(a.B, a.W);
   const int splits = lay.splits;
@@ -2647,6 +2737,9 @@ void batched_attn_verify(const BatchedVerifyAttnArgs& a, cudaStream_t stream) {
   kp.hist_v_visit = a.hist_v_visit;
   kp.k_ring_visit = a.k_ring_visit;
   kp.v_ring_visit = a.v_ring_visit;
+  kp.k_ring_slot_ptrs = a.k_ring_slot_ptrs;
+  kp.v_ring_slot_ptrs = a.v_ring_slot_ptrs;
+  kp.ring_visit_offset = a.ring_visit_offset;
   kp.ring_pos_visit = a.ring_pos_visit;
   kp.ring_slot_stride = a.ring_slot_stride;
   kp.ring_pos_slot_stride = a.ring_pos_slot_stride;
@@ -2700,7 +2793,8 @@ void batched_verify_save(const BatchedVerifyStatePtrs& st, const BatchedVerifyBa
                          const std::int32_t* slot_ids, const std::int32_t* slot_w_limit, int B, int W,
                          cudaStream_t stream) {
   if (B <= 0) return;
-  require(slot_ids && st.conv_k && st.conv_v && st.conv_attn && st.conv_mlp && st.k_ring && st.v_ring && st.ring_pos &&
+  const bool has_rings = (st.k_ring && st.v_ring) || (st.k_ring_slot_ptrs && st.v_ring_slot_ptrs);
+  require(slot_ids && st.conv_k && st.conv_v && st.conv_attn && st.conv_mlp && has_rings && st.ring_pos &&
               st.slot_pos && bk.conv_k && bk.conv_v && bk.conv_attn && bk.conv_mlp && bk.ring_k && bk.ring_v &&
               bk.ring_pos && W >= 1 && W <= bk.max_W,
           "batched_verify_save: bad args");
@@ -2717,7 +2811,8 @@ void batched_verify_rollback(const BatchedVerifyStatePtrs& st, const BatchedVeri
   if (B <= 0) return;
   require(slot_ids && commit_counts && st.slot_pos && W >= 1, "batched_verify_rollback: bad args");
   if (W > 1) {
-    require(st.conv_k && st.conv_v && st.conv_attn && st.conv_mlp && st.k_ring && st.v_ring && st.ring_pos &&
+    const bool has_rings = (st.k_ring && st.v_ring) || (st.k_ring_slot_ptrs && st.v_ring_slot_ptrs);
+    require(st.conv_k && st.conv_v && st.conv_attn && st.conv_mlp && has_rings && st.ring_pos &&
                 bk.conv_k && bk.conv_v && bk.conv_attn && bk.conv_mlp && bk.ring_k && bk.ring_v && bk.ring_pos &&
                 hist.hist_k && hist.hist_v && hist.hist_attn && hist.hist_mlp && W <= bk.max_W,
             "batched_verify_rollback: null rollback buffers");

@@ -30,6 +30,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -162,150 +163,145 @@ struct BatchStatePool {
   bool kv_fp8 = false;
   int max_pages_per_slot = 0;
   int num_pages = 0;
+  int pages_per_ring_block = 0;
+  std::size_t page_one_side_bytes = 0;
 
-  // Per-slot contiguous slices: slot s starts at `base + s * *_slot_stride`.
+  // Per-slot contiguous slices for small recurrent buffers (`ring_pos`, `conv_*`).
+  // Sliding rings (`k_ring`, `v_ring`) are allocated on demand as 160 MiB blocks from `k_full_pool`/`v_full_pool`
+  // and addressed via fixed device pointer tables `k_ring_slot_ptrs[s]` / `v_ring_slot_ptrs[s]` (CUDA-graph safe).
   std::size_t ring_slot_stride = std::size_t(NUM_SLIDING_VISITS) * WINDOW * KV_DIM;
   std::size_t ring_pos_slot_stride = std::size_t(NUM_SLIDING_VISITS) * WINDOW;
   std::size_t conv_kv_slot_stride = std::size_t(NUM_VISITS) * (CONV_K - 1) * KV_DIM;
   std::size_t conv_h_slot_stride = std::size_t(NUM_VISITS) * (CONV_K - 1) * HIDDEN;
 
-  DeviceBuffer k_ring, v_ring, ring_pos;
+  DeviceBuffer ring_pos;
   DeviceBuffer conv_k, conv_v, conv_attn, conv_mlp;
-  DeviceBuffer slot_pos;  // int64 [max_batch]
+  DeviceBuffer slot_pos;          // int64 [max_batch]
+  DeviceBuffer k_ring_slot_ptrs;  // ActT* [max_batch]
+  DeviceBuffer v_ring_slot_ptrs;  // ActT* [max_batch]
 
-  // Shared paged full-attention KV pool: [num_pages, NUM_FULL_VISITS, kPageSize, KV_HEADS, HEAD_DIM]
+  // Unified paged full-attention KV & sliding-ring backing pool: [total_pool_pages, NUM_FULL_VISITS, kPageSize, 8, 128]
+  // Prefill writes and attends directly through `page_table`, eliminating the max_ctx-sized scratch buffer.
   DeviceBuffer k_full_pool, v_full_pool;
   DeviceBuffer page_table;  // int32 [max_batch, max_pages_per_slot]
 
-  // Single scratch full-KV buffer for Prefiller::run (reused across slots, scattered immediately after prefill)
-  DeviceBuffer scratch_k_full, scratch_v_full;
-
-  // Refcounted host-side allocator for physical full-KV pages (shared committed pages + private tails)
+  // Refcounted host-side allocator for physical full-KV pages + unified sliding-ring blocks.
   PagedKvPagePool pages;
   std::vector<std::vector<int>> slot_pages;
   std::vector<int> slot_pos_host;
   std::vector<bool> slot_in_use;
+  std::vector<int> slot_ring_block;
+  std::vector<ActT*> slot_k_ring_host;
+  std::vector<ActT*> slot_v_ring_host;
 
   void init(int max_b, int ctx, bool fp8, int max_kv_tokens, std::size_t extra_reserve_bytes = 0,
-            std::optional<std::size_t> vram_budget_bytes = std::nullopt) {
+            std::optional<std::size_t> vram_budget_bytes = std::nullopt, bool prefix_cache = true, int park_mb = -1) {
     max_batch = max_b;
     max_ctx = ctx;
     kv_fp8 = fp8;
-    max_pages_per_slot = (ctx + bk::kPageSize - 1) / bk::kPageSize;
 
-    // Pre-compute ALL fixed pool buffer sizes BEFORE allocating a single byte so lease caps fail closed!
-    const std::size_t es = fp8 ? 1 : 2;
-    const std::size_t scratch_bytes = std::size_t(NUM_FULL_VISITS) * ctx * KV_DIM * es;
-    const std::size_t fixed_bytes =
-        2 * std::size_t(max_b) * ring_slot_stride * sizeof(ActT) +
-        std::size_t(max_b) * ring_pos_slot_stride * sizeof(std::int64_t) +
-        2 * std::size_t(max_b) * conv_kv_slot_stride * sizeof(float) +
-        2 * std::size_t(max_b) * conv_h_slot_stride * sizeof(float) +
-        std::size_t(max_b) * sizeof(std::int64_t) +
-        2 * scratch_bytes +
-        std::size_t(max_b) * max_pages_per_slot * sizeof(std::int32_t);
+    std::size_t free_bytes = 0, total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-    // Paged full-KV pool sizing (explicitly reserves extra_reserve_bytes for decoder/logits/rollback/graphs
-    // and enforces vram_budget_bytes on BOTH explicit max_kv_tokens and auto-sized branches!).
-    const std::size_t page_kv_bytes = std::size_t(NUM_FULL_VISITS) * bk::kPageSize * KV_DIM * es;
-    const std::size_t bytes_per_page = 2 * page_kv_bytes;  // K + V
-    const int max_possible_pages = max_b * max_pages_per_slot;
-    if (max_kv_tokens > 0) {
-      num_pages =
-          std::min(max_possible_pages, std::max(max_pages_per_slot, (max_kv_tokens + bk::kPageSize - 1) / bk::kPageSize));
-      const std::size_t total_planned = fixed_bytes + std::size_t(num_pages) * bytes_per_page + extra_reserve_bytes;
-      const VramLeaseCheck chk = check_vram_lease_fit(vram_budget_bytes, total_planned);
-      if (!chk.ok) {
-        throw std::runtime_error("BatchStatePool: VRAM lease cap exceeded for explicit max_kv_tokens=" +
-                                 std::to_string(max_kv_tokens) + " (need " + std::to_string(chk.planned_bytes >> 20) +
-                                 " MiB including decoder reserve, remaining " +
-                                 std::to_string(chk.remaining_bytes >> 20) + " MiB)");
-      }
-    } else {
-      std::size_t free_bytes = 0, total_bytes = 0;
-      CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-      if (vram_budget_bytes.has_value()) {
-        const std::size_t min_needed = fixed_bytes + extra_reserve_bytes;
-        if (*vram_budget_bytes <= min_needed) {
-          throw std::runtime_error("BatchStatePool: VRAM lease cap exhausted before paged KV pool allocation (need >= " +
-                                   std::to_string(min_needed >> 20) + " MiB, remaining " +
-                                   std::to_string(*vram_budget_bytes >> 20) + " MiB)");
-        }
-        const std::size_t cap_avail = std::min(free_bytes, *vram_budget_bytes) > min_needed
-                                          ? (std::min(free_bytes, *vram_budget_bytes) - min_needed)
-                                          : 0;
-        const int fit_pages = int(cap_avail / bytes_per_page);
-        if (fit_pages < max_pages_per_slot) {
-          throw std::runtime_error("BatchStatePool: VRAM lease cap cannot fit minimum 1-slot full-KV pool (" +
-                                   std::to_string(max_pages_per_slot) + " pages needed, only " +
-                                   std::to_string(fit_pages) + " fit in remaining " +
-                                   std::to_string(*vram_budget_bytes >> 20) + " MiB)");
-        }
-        num_pages = std::min(max_possible_pages, fit_pages);
-      } else {
-        const std::size_t base_reserve = std::min<std::size_t>(std::size_t(2560) << 20, free_bytes / 4);
-        const std::size_t reserve = base_reserve + extra_reserve_bytes + fixed_bytes;
-        const std::size_t avail = free_bytes > reserve ? free_bytes - reserve : 0;
-        const int fit_pages = int(avail / bytes_per_page);
-        num_pages = std::min(max_possible_pages, std::max(std::min(max_possible_pages, max_pages_per_slot), fit_pages));
-      }
-      if (num_pages < 1) throw std::runtime_error("BatchStatePool: insufficient VRAM for paged full-KV pool");
+    BatchPoolSizingInput in{};
+    in.max_batch = max_b;
+    in.max_ctx = ctx;
+    in.kv_fp8 = fp8;
+    in.max_kv_tokens = max_kv_tokens;
+    in.free_bytes = free_bytes;
+    in.decoder_reserve_bytes = extra_reserve_bytes;
+    in.vram_budget_bytes = vram_budget_bytes;
+    in.prefix_cache = prefix_cache;
+    in.park_mb = park_mb;
+    in.page_size = bk::kPageSize;
+    in.window = WINDOW;
+    in.conv_k = CONV_K;
+    in.num_visits = NUM_VISITS;
+    in.num_full_visits = NUM_FULL_VISITS;
+    in.num_sliding_visits = NUM_SLIDING_VISITS;
+    in.kv_dim = KV_DIM;
+    in.hidden = HIDDEN;
+    in.act_bytes = sizeof(ActT);
+
+    const BatchPoolSizingPlan plan = plan_batch_pool_sizing(in);
+    if (!plan.ok) {
+      throw std::runtime_error(
+          "BatchStatePool: insufficient VRAM for pool + decoder reserve (need >= " +
+          std::to_string(plan.min_required_bytes >> 20) + " MiB [fixed=" +
+          std::to_string(plan.fixed_small_bytes >> 20) + " MiB, decoder=" +
+          std::to_string(extra_reserve_bytes >> 20) + " MiB, slack=" +
+          std::to_string(plan.runtime_slack_bytes >> 20) + " MiB], available=" +
+          std::to_string(plan.effective_budget_bytes >> 20) + " MiB, max_batch=" + std::to_string(max_b) +
+          ", max_ctx=" + std::to_string(ctx) + ")");
     }
 
-    // Allocate per-slot sliding rings & conv states
-    k_ring = DeviceBuffer(std::size_t(max_b) * ring_slot_stride * sizeof(ActT));
-    v_ring = DeviceBuffer(std::size_t(max_b) * ring_slot_stride * sizeof(ActT));
+    max_pages_per_slot = plan.max_pages_per_slot;
+    pages_per_ring_block = plan.pages_per_ring_block;
+    page_one_side_bytes = plan.page_one_side_bytes;
+    num_pages = plan.unified_ring_blocks ? plan.total_pool_pages : plan.kv_page_cap;
+
     ring_pos = DeviceBuffer(std::size_t(max_b) * ring_pos_slot_stride * sizeof(std::int64_t));
     conv_k = DeviceBuffer(std::size_t(max_b) * conv_kv_slot_stride * sizeof(float));
     conv_v = DeviceBuffer(std::size_t(max_b) * conv_kv_slot_stride * sizeof(float));
     conv_attn = DeviceBuffer(std::size_t(max_b) * conv_h_slot_stride * sizeof(float));
     conv_mlp = DeviceBuffer(std::size_t(max_b) * conv_h_slot_stride * sizeof(float));
     slot_pos = DeviceBuffer(std::size_t(max_b) * sizeof(std::int64_t));
+    k_ring_slot_ptrs = DeviceBuffer(std::size_t(max_b) * sizeof(ActT*));
+    v_ring_slot_ptrs = DeviceBuffer(std::size_t(max_b) * sizeof(ActT*));
 
-    k_ring.fill(0);
-    v_ring.fill(0);
     ring_pos.fill(0xff);
     conv_k.fill(0);
     conv_v.fill(0);
     conv_attn.fill(0);
     conv_mlp.fill(0);
     slot_pos.fill(0);
+    k_ring_slot_ptrs.fill(0);
+    v_ring_slot_ptrs.fill(0);
 
-    // Scratch full-KV buffer for single-sequence Prefiller
-    scratch_k_full = DeviceBuffer(scratch_bytes);
-    scratch_v_full = DeviceBuffer(scratch_bytes);
-    scratch_k_full.fill(0);
-    scratch_v_full.fill(0);
-
-    k_full_pool = DeviceBuffer(std::size_t(num_pages) * page_kv_bytes);
-    v_full_pool = DeviceBuffer(std::size_t(num_pages) * page_kv_bytes);
+    k_full_pool = DeviceBuffer(std::size_t(plan.total_pool_pages) * page_one_side_bytes);
+    v_full_pool = DeviceBuffer(std::size_t(plan.total_pool_pages) * page_one_side_bytes);
     k_full_pool.fill(0);
     v_full_pool.fill(0);
 
     page_table = DeviceBuffer(std::size_t(max_b) * max_pages_per_slot * sizeof(std::int32_t));
     page_table.fill(0xff);  // -1
 
-    pages.init(num_pages);
+    pages.init_unified(plan.total_pool_pages, plan.pages_per_ring_block, plan.kv_page_cap);
     slot_pages.assign(max_b, {});
     for (auto& sp : slot_pages) sp.reserve(std::size_t(max_pages_per_slot));
     slot_pos_host.assign(max_b, 0);
     slot_in_use.assign(max_b, false);
+    slot_ring_block.assign(max_b, -1);
+    slot_k_ring_host.assign(max_b, nullptr);
+    slot_v_ring_host.assign(max_b, nullptr);
+
+    if (const char* mlog = std::getenv("INGINE_MEM_LOG"); mlog && mlog[0] != '\0' && mlog[0] != '0') {
+      std::fprintf(stderr,
+                   "[BatchStatePool] max_batch=%d max_ctx=%d kv_fp8=%d mode=%s total_pool_pages=%d blocks=%d "
+                   "pages_per_block=%d kv_cap=%d fixed_small=%zuMiB pool=%zuMiB decoder_res=%zuMiB slack=%zuMiB "
+                   "free_before=%zuMiB\n",
+                   max_b, ctx, int(fp8), plan.unified_ring_blocks ? "unified" : "explicit", plan.total_pool_pages,
+                   plan.num_ring_blocks, plan.pages_per_ring_block, plan.kv_page_cap, plan.fixed_small_bytes >> 20,
+                   (std::size_t(plan.total_pool_pages) * plan.bytes_per_page) >> 20, extra_reserve_bytes >> 20,
+                   plan.runtime_slack_bytes >> 20, free_bytes >> 20);
+    }
   }
 
-  // Zero-copy State view pointing directly at slot `s`'s sliding rings & conv states, and shared scratch full KV.
+  // Zero-copy State view pointing directly at slot `s`'s sliding rings, conv states, and paged full-KV pool.
   State prefill_view(int s) const {
     State st;
     st.max_ctx = max_ctx;
     st.kv_fp8 = kv_fp8;
-    const DType full_dt = kv_fp8 ? DType::FP8_E4M3FN : kActDType;
-    st.k_ring = rm(static_cast<ActT*>(k_ring.p) + std::size_t(s) * ring_slot_stride, kActDType,
-                   {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
-    st.v_ring = rm(static_cast<ActT*>(v_ring.p) + std::size_t(s) * ring_slot_stride, kActDType,
-                   {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
+    st.k_pool = k_full_pool.p;
+    st.v_pool = v_full_pool.p;
+    st.pool_page_table = static_cast<const std::int32_t*>(page_table.p);
+    st.pool_slot = s;
+    st.pool_max_pages = max_pages_per_slot;
+    st.kv_v4 = false;
+    st.k_ring = rm(slot_k_ring_host[std::size_t(s)], kActDType, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
+    st.v_ring = rm(slot_v_ring_host[std::size_t(s)], kActDType, {NUM_SLIDING_VISITS, WINDOW, KV_HEADS, HEAD_DIM});
     st.ring_pos = rm(static_cast<std::int64_t*>(ring_pos.p) + std::size_t(s) * ring_pos_slot_stride, DType::I64,
                      {NUM_SLIDING_VISITS, WINDOW});
-    st.k_full = rm(scratch_k_full.p, full_dt, {NUM_FULL_VISITS, max_ctx, KV_HEADS, HEAD_DIM});
-    st.v_full = rm(scratch_v_full.p, full_dt, {NUM_FULL_VISITS, max_ctx, KV_HEADS, HEAD_DIM});
     st.conv_k = rm(static_cast<float*>(conv_k.p) + std::size_t(s) * conv_kv_slot_stride, DType::FP32,
                    {NUM_VISITS, CONV_K - 1, KV_DIM});
     st.conv_v = rm(static_cast<float*>(conv_v.p) + std::size_t(s) * conv_kv_slot_stride, DType::FP32,
@@ -327,12 +323,38 @@ struct BatchStatePool {
 
   int active_slot_count() const { return max_batch - free_slot_count(); }
 
-  int alloc_slot() {
+  int alloc_slot(cudaStream_t stream) {
     for (int s = 0; s < max_batch; ++s) {
       if (!slot_in_use[s]) {
+        bool needs_zero = false;
+        const int blk = pages.alloc_ring_block(needs_zero);
+        if (blk < 0) return -1;
+        const std::size_t byte_off = std::size_t(pages.block_start_page(blk)) * page_one_side_bytes;
+        ActT* kr = reinterpret_cast<ActT*>(static_cast<char*>(k_full_pool.p) + byte_off);
+        ActT* vr = reinterpret_cast<ActT*>(static_cast<char*>(v_full_pool.p) + byte_off);
+        slot_ring_block[std::size_t(s)] = blk;
+        slot_k_ring_host[std::size_t(s)] = kr;
+        slot_v_ring_host[std::size_t(s)] = vr;
         slot_in_use[s] = true;
         slot_pages[s].clear();
         slot_pos_host[s] = 0;
+        try {
+          if (needs_zero) {
+            CUDA_CHECK(cudaMemsetAsync(kr, 0, ring_slot_stride * sizeof(ActT), stream));
+            CUDA_CHECK(cudaMemsetAsync(vr, 0, ring_slot_stride * sizeof(ActT), stream));
+          }
+          CUDA_CHECK(cudaMemcpyAsync(static_cast<ActT**>(k_ring_slot_ptrs.p) + s, &slot_k_ring_host[std::size_t(s)],
+                                     sizeof(ActT*), cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemcpyAsync(static_cast<ActT**>(v_ring_slot_ptrs.p) + s, &slot_v_ring_host[std::size_t(s)],
+                                     sizeof(ActT*), cudaMemcpyHostToDevice, stream));
+        } catch (...) {
+          pages.free_ring_block(blk);
+          slot_ring_block[std::size_t(s)] = -1;
+          slot_k_ring_host[std::size_t(s)] = nullptr;
+          slot_v_ring_host[std::size_t(s)] = nullptr;
+          slot_in_use[s] = false;
+          throw;
+        }
         return s;
       }
     }
@@ -397,6 +419,12 @@ struct BatchStatePool {
     if (s < 0 || s >= max_batch || !slot_in_use[s]) return;
     for (int p : slot_pages[s]) pages.release_active_page(p);
     slot_pages[s].clear();
+    if (slot_ring_block[std::size_t(s)] >= 0) {
+      pages.free_ring_block(slot_ring_block[std::size_t(s)]);
+      slot_ring_block[std::size_t(s)] = -1;
+    }
+    slot_k_ring_host[std::size_t(s)] = nullptr;
+    slot_v_ring_host[std::size_t(s)] = nullptr;
     slot_pos_host[s] = 0;
     slot_in_use[s] = false;
   }
@@ -418,38 +446,26 @@ class BatchDecoder {
   };
 
   static std::size_t estimate_bytes(int max_batch, int max_verify_width, bool dense_fp8, bool spec_enabled) {
-    const std::size_t B = std::size_t(max_batch);
-    const std::size_t W = std::size_t(spec_enabled ? std::max(1, max_verify_width) : 1);
-    const std::size_t M = B * W;
-    std::size_t bytes = 0;
-    // Per-row activations + logits + taps + MoE + unified gate/proj/wo FP32 scratch
-    bytes += M * (20 * H * sizeof(float) + 5 * H * sizeof(ActT));
-    bytes += M * std::size_t(UNPADDED_VOCAB) * sizeof(float);
-    bytes += M * (HEADS * HEAD_DIM + TOP_K * (INTER + H) + H) * sizeof(ActT);
-    bytes += M * (PROJ_ROWS_FULL + H + 3 * 16) * sizeof(float);
-    bytes += M * (3 * 2 * H + 3 * GATE_RANK) * sizeof(ActT);
-    if (M >= 2) {
-      bytes += std::size_t(3) * 8 * H * sizeof(ActT);
-    }
-    if (M > 8) {
-      bytes += M * std::size_t(kHeadChunk) * sizeof(float);
-    }
-    if (dense_fp8 && M > 32) bytes += std::size_t(kHeadChunk) * H * sizeof(ActT);
-    if (spec_enabled) {
-      bytes += M * std::size_t(NUM_TAPS) * H * sizeof(ActT);
-      bytes += bk::attn_verify_workspace_bytes(max_batch, int(W));
-      if (W > 1) {
-        // Backup conv (2 rows) + backup sliding rings (W rows) + 48-visit conv histories (M rows)
-        bytes += B * NUM_VISITS * 2 * (2 * KV_DIM + 2 * H) * sizeof(float);
-        bytes += B * NUM_SLIDING_VISITS * W * (2 * KV_DIM * sizeof(ActT) + sizeof(std::int64_t));
-        bytes += NUM_VISITS * M * (2 * KV_DIM + 2 * H) * sizeof(float);
-      }
-    } else {
-      bytes += bk::attn_workspace_bytes(max_batch);
-    }
-    // Headroom for CUDA graph instantiation
-    bytes += std::size_t(spec_enabled ? 384 : 128) << 20;
-    return bytes;
+    const int W = spec_enabled ? std::max(1, max_verify_width) : 1;
+    const std::size_t attn_ws =
+        spec_enabled ? std::max(bk::attn_workspace_bytes(max_batch), bk::attn_verify_workspace_bytes(max_batch, W))
+                     : bk::attn_workspace_bytes(max_batch);
+    BatchDecoderGeometry geom{};
+    geom.hidden = std::size_t(H);
+    geom.vocab = std::size_t(UNPADDED_VOCAB);
+    geom.heads = std::size_t(HEADS);
+    geom.head_dim = std::size_t(HEAD_DIM);
+    geom.kv_dim = std::size_t(KV_DIM);
+    geom.inter = std::size_t(INTER);
+    geom.top_k = std::size_t(TOP_K);
+    geom.proj_rows_full = std::size_t(PROJ_ROWS_FULL);
+    geom.gate_rank = std::size_t(GATE_RANK);
+    geom.head_chunk = std::size_t(kHeadChunk);
+    geom.num_taps = std::size_t(NUM_TAPS);
+    geom.num_visits = std::size_t(NUM_VISITS);
+    geom.num_sliding_visits = std::size_t(NUM_SLIDING_VISITS);
+    geom.act_bytes = sizeof(ActT);
+    return estimate_batch_decoder_bytes(max_batch, W, dense_fp8, spec_enabled, attn_ws, geom);
   }
 
   BatchDecoder(const Weights& w, const Ablation& abl, BatchStatePool& pool, int max_batch, int max_verify_width = 1,
@@ -698,8 +714,8 @@ class BatchDecoder {
     st.conv_mlp = static_cast<float*>(pool_.conv_mlp.p);
     st.conv_kv_slot_stride = pool_.conv_kv_slot_stride;
     st.conv_h_slot_stride = pool_.conv_h_slot_stride;
-    st.k_ring = static_cast<ActT*>(pool_.k_ring.p);
-    st.v_ring = static_cast<ActT*>(pool_.v_ring.p);
+    st.k_ring_slot_ptrs = static_cast<ActT* const*>(pool_.k_ring_slot_ptrs.p);
+    st.v_ring_slot_ptrs = static_cast<ActT* const*>(pool_.v_ring_slot_ptrs.p);
     st.ring_pos = static_cast<std::int64_t*>(pool_.ring_pos.p);
     st.ring_slot_stride = pool_.ring_slot_stride;
     st.ring_pos_slot_stride = pool_.ring_pos_slot_stride;
@@ -949,8 +965,9 @@ class BatchDecoder {
           const int ri = RING_INDEX[v];
           a.k_conv = f32p(layer.k_conv);
           a.v_conv = f32p(layer.v_conv);
-          a.k_ring_visit = static_cast<ActT*>(pool_.k_ring.p) + std::size_t(ri) * WINDOW * KV_DIM;
-          a.v_ring_visit = static_cast<ActT*>(pool_.v_ring.p) + std::size_t(ri) * WINDOW * KV_DIM;
+          a.k_ring_slot_ptrs = static_cast<ActT* const*>(pool_.k_ring_slot_ptrs.p);
+          a.v_ring_slot_ptrs = static_cast<ActT* const*>(pool_.v_ring_slot_ptrs.p);
+          a.ring_visit_offset = std::size_t(ri) * WINDOW * KV_DIM;
           a.ring_pos_visit = static_cast<std::int64_t*>(pool_.ring_pos.p) + std::size_t(ri) * WINDOW;
           a.ring_slot_stride = pool_.ring_slot_stride;
           a.ring_pos_slot_stride = pool_.ring_pos_slot_stride;
@@ -995,8 +1012,9 @@ class BatchDecoder {
           const int ri = RING_INDEX[v];
           va.k_conv = f32p(layer.k_conv);
           va.v_conv = f32p(layer.v_conv);
-          va.k_ring_visit = static_cast<ActT*>(pool_.k_ring.p) + std::size_t(ri) * WINDOW * KV_DIM;
-          va.v_ring_visit = static_cast<ActT*>(pool_.v_ring.p) + std::size_t(ri) * WINDOW * KV_DIM;
+          va.k_ring_slot_ptrs = static_cast<ActT* const*>(pool_.k_ring_slot_ptrs.p);
+          va.v_ring_slot_ptrs = static_cast<ActT* const*>(pool_.v_ring_slot_ptrs.p);
+          va.ring_visit_offset = std::size_t(ri) * WINDOW * KV_DIM;
           va.ring_pos_visit = static_cast<std::int64_t*>(pool_.ring_pos.p) + std::size_t(ri) * WINDOW;
           va.ring_slot_stride = pool_.ring_slot_stride;
           va.ring_pos_slot_stride = pool_.ring_pos_slot_stride;
@@ -1293,11 +1311,13 @@ class BatchGenerator final : public Generator {
   bool can_admit_slot(int prompt_tokens, int max_new_tokens) const override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (pool_.free_slot_count() <= 0) return false;
+    if (!prefix_cache_.can_obtain_ring_block_excluding(pool_.pages, 0)) return false;
     const int eff_max = std::max(0, std::min(max_new_tokens, options_.max_ctx - prompt_tokens));
     const int worst_tokens = std::min(options_.max_ctx, prompt_tokens + std::max(1, eff_max - 1));
     const int lifetime_pages = (worst_tokens + bk::kPageSize - 1) / bk::kPageSize;
     const int reserved = active_reserved_growth_pages();
-    return pool_.pages.available_for_admission() >= lifetime_pages + reserved;
+    const int ring_cost = pool_.pages.ring_block_cost_in_kv_pages();
+    return pool_.pages.available_for_admission() >= lifetime_pages + reserved + ring_cost;
   }
 
   bool can_admit_slot(const Prompt& full_prompt, int max_new_tokens, const Sampling& sampling) const override {
@@ -1319,10 +1339,12 @@ class BatchGenerator final : public Generator {
         hit_id = hit->id;
       }
     }
+    if (!prefix_cache_.can_obtain_ring_block_excluding(pool_.pages, hit_id)) return false;
     const int fresh_lifetime = std::max(0, lifetime_pages - F);
     const int reserved = active_reserved_growth_pages();
+    const int ring_cost = pool_.pages.ring_block_cost_in_kv_pages();
     const int avail = pool_.pages.free_count() + prefix_cache_.reclaimable_pages_excluding(pool_.pages, hit_id);
-    return avail >= fresh_lifetime + reserved;
+    return avail >= fresh_lifetime + reserved + ring_cost;
   }
 
   GenerateStats warm_start(const Prompt& full_prompt, const Sampling& sampling) override {
@@ -1409,19 +1431,23 @@ class BatchGenerator final : public Generator {
     const int initial_pages = (n + 1 + bk::kPageSize - 1) / bk::kPageSize;
     const int fresh_needed = std::max(0, initial_pages - F);
 
+    const int ring_cost = pool_.pages.ring_block_cost_in_kv_pages();
+    if (!prefix_cache_.can_obtain_ring_block_excluding(pool_.pages, hit_id)) return -1;
     if (pool_.active_slot_count() > 0) {
       const int reserved = active_reserved_growth_pages();
       const int avail = pool_.pages.free_count() + prefix_cache_.reclaimable_pages_excluding(pool_.pages, hit_id);
-      if (avail < fresh_lifetime + reserved) return -1;
+      if (avail < fresh_lifetime + reserved + ring_cost) return -1;
     }
 
     int evictions = 0;
-    if (pool_.pages.free_count() < fresh_needed) {
-      evictions += prefix_cache_.ensure_free_pages(pool_.pages, fresh_needed, hit_id);
+    if (pool_.pages.empty_block_count() == 0) {
+      evictions += prefix_cache_.ensure_empty_ring_block(pool_.pages, hit_id);
     }
-    if (pool_.pages.free_count() < fresh_needed) return -1;
+    if (pool_.pages.empty_block_count() == 0) return -1;
 
-    const int s = pool_.alloc_slot();
+    // Claim the slot and its sliding-ring block BEFORE checking fresh_needed so KV eviction/allocation
+    // can never consume the last empty block, and SlotGuard unconditionally releases both on any failure.
+    const int s = pool_.alloc_slot(stream_);
     if (s < 0) return -1;
     slot_meta_[s].max_pos = worst_tokens;
 
@@ -1439,6 +1465,11 @@ class BatchGenerator final : public Generator {
       }
     } slot_guard{pool_, stream_, s, slot_committed};
 
+    if (pool_.pages.free_count() < fresh_needed) {
+      evictions += prefix_cache_.ensure_free_pages(pool_.pages, fresh_needed, hit_id);
+    }
+    if (pool_.pages.free_count() < fresh_needed) return -1;
+
     if (F > 0 && !pool_.attach_committed_pages(s, hit->committed_pages, stream_)) return -1;
     if (!pool_.ensure_pages(s, n + 1, stream_)) return -1;
 
@@ -1450,7 +1481,7 @@ class BatchGenerator final : public Generator {
         cache_eligible ? validate_root_prefix_tokens(prompt, full_prompt.images, full_prompt.root_prefix_tokens) : 0;
 
     if (L == n && hit != nullptr) {
-      // Exact prompt hit: zero prefill compute and zero full-KV scratch gather.
+      // Exact prompt hit: zero prefill compute and zero full-KV gather.
       CUDA_CHECK(cudaEventRecord(restore_ev_start_, stream_));
       restored_bytes += restore_recurrent_state(s, hit->payload);
       if (tail > 0) {
@@ -1471,25 +1502,17 @@ class BatchGenerator final : public Generator {
       prefix_cache_.record_d2d_restore(restored_bytes);
     } else {
       State st = pool_.prefill_view(s);
-      int scatter_from = 0;
       if (L == 0) {
         reset_state(st, stream_);
         if (drafter_) drafter_->reset_slot(s);
       } else {
         CUDA_CHECK(cudaEventRecord(restore_ev_start_, stream_));
         restored_bytes += restore_recurrent_state(s, hit->payload);
-        const std::size_t es = pool_.kv_fp8 ? 1 : 2;
-        if (F > 0) {
-          bk::gather_full_kv(pool_.k_full_pool.p, pool_.v_full_pool.p, s,
-                             static_cast<const std::int32_t*>(pool_.page_table.p), pool_.max_pages_per_slot,
-                             F * bk::kPageSize, pool_.kv_fp8, pool_.scratch_k_full.p, pool_.scratch_v_full.p,
-                             pool_.max_ctx, stream_);
-          restored_bytes += std::size_t(2) * NUM_FULL_VISITS * std::size_t(F * bk::kPageSize) * KV_DIM * es;
-        }
+        // Committed full pages [0, F) are already attached zero-copy in page_table[s]; only copy partial tail < 64.
         if (tail > 0) {
-          bk::copy_tail_kv_to_scratch(hit->payload.tail_k.p, hit->payload.tail_v.p, tail, pool_.kv_fp8,
-                                      pool_.scratch_k_full.p, pool_.scratch_v_full.p, pool_.max_ctx, F * bk::kPageSize,
-                                      stream_);
+          bk::copy_tail_kv_to_pool_page(hit->payload.tail_k.p, hit->payload.tail_v.p, tail, pool_.kv_fp8,
+                                        pool_.slot_pages[s][std::size_t(F)], pool_.k_full_pool.p, pool_.v_full_pool.p,
+                                        stream_);
           restored_bytes += hit->payload.tail_k.bytes + hit->payload.tail_v.bytes;
         }
         if (drafter_) {
@@ -1498,7 +1521,6 @@ class BatchGenerator final : public Generator {
         CUDA_CHECK(cudaEventRecord(restore_ev_stop_, stream_));
         recorded_restore_events = true;
         st.length = L;
-        scatter_from = F * bk::kPageSize;
         prefix_cache_.record_d2d_restore(restored_bytes);
       }
 
@@ -1566,25 +1588,11 @@ class BatchGenerator final : public Generator {
         start = target_end;
 
         if (cache_eligible && root_boundary > L && root_boundary < n && start == std::size_t(root_boundary)) {
-          if (root_boundary > scatter_from) {
-            bk::scatter_full_kv(pool_.scratch_k_full.p, pool_.scratch_v_full.p, pool_.max_ctx, scatter_from,
-                                root_boundary - scatter_from, pool_.kv_fp8, s,
-                                static_cast<const std::int32_t*>(pool_.page_table.p), pool_.max_pages_per_slot,
-                                pool_.k_full_pool.p, pool_.v_full_pool.p, stream_);
-            scatter_from = root_boundary;
-          }
           CUDA_CHECK(cudaStreamSynchronize(stream_));
           evictions += snapshot_and_publish(s, identity, prompt.subspan(0, std::size_t(root_boundary)), true);
         }
       }
       if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream_));
-
-      if (n > scatter_from) {
-        bk::scatter_full_kv(pool_.scratch_k_full.p, pool_.scratch_v_full.p, pool_.max_ctx, scatter_from,
-                            n - scatter_from, pool_.kv_fp8, s,
-                            static_cast<const std::int32_t*>(pool_.page_table.p), pool_.max_pages_per_slot,
-                            pool_.k_full_pool.p, pool_.v_full_pool.p, stream_);
-      }
       pool_.set_slot_pos(s, n, stream_);
     }
 
@@ -2256,8 +2264,8 @@ class BatchGenerator final : public Generator {
     const int r = gpu.ring_rows;
     const std::size_t ring_visit_pitch = std::size_t(WINDOW) * KV_DIM * sizeof(ActT);
     const std::size_t ring_row_width = std::size_t(r) * KV_DIM * sizeof(ActT);
-    ActT* dst_kr = static_cast<ActT*>(pool_.k_ring.p) + std::size_t(s) * pool_.ring_slot_stride;
-    ActT* dst_vr = static_cast<ActT*>(pool_.v_ring.p) + std::size_t(s) * pool_.ring_slot_stride;
+    ActT* dst_kr = pool_.slot_k_ring_host[std::size_t(s)];
+    ActT* dst_vr = pool_.slot_v_ring_host[std::size_t(s)];
     std::int64_t* dst_rp = static_cast<std::int64_t*>(pool_.ring_pos.p) + std::size_t(s) * pool_.ring_pos_slot_stride;
 
     if (r < WINDOW) {
@@ -2341,8 +2349,8 @@ class BatchGenerator final : public Generator {
 
       const std::size_t ring_visit_pitch = std::size_t(WINDOW) * KV_DIM * sizeof(ActT);
       const std::size_t ring_row_width = std::size_t(ring_rows) * KV_DIM * sizeof(ActT);
-      const ActT* src_kr = static_cast<const ActT*>(pool_.k_ring.p) + std::size_t(s) * pool_.ring_slot_stride;
-      const ActT* src_vr = static_cast<const ActT*>(pool_.v_ring.p) + std::size_t(s) * pool_.ring_slot_stride;
+      const ActT* src_kr = pool_.slot_k_ring_host[std::size_t(s)];
+      const ActT* src_vr = pool_.slot_v_ring_host[std::size_t(s)];
       const std::int64_t* src_rp =
           static_cast<const std::int64_t*>(pool_.ring_pos.p) + std::size_t(s) * pool_.ring_pos_slot_stride;
       CUDA_CHECK(cudaMemcpy2DAsync(gpu.k_ring.p, ring_row_width, src_kr, ring_visit_pitch, ring_row_width,
@@ -2366,8 +2374,8 @@ class BatchGenerator final : public Generator {
                                  static_cast<const float*>(pool_.conv_mlp.p) + std::size_t(s) * pool_.conv_h_slot_stride,
                                  conv_h_bytes, cudaMemcpyDeviceToDevice, stream_));
       if (tail > 0) {
-        bk::copy_tail_kv_from_scratch(pool_.scratch_k_full.p, pool_.scratch_v_full.p, pool_.max_ctx, F * bk::kPageSize,
-                                      tail, pool_.kv_fp8, gpu.tail_k.p, gpu.tail_v.p, stream_);
+        bk::copy_tail_kv_from_pool_page(pool_.k_full_pool.p, pool_.v_full_pool.p, pool_.slot_pages[s][std::size_t(F)],
+                                        tail, pool_.kv_fp8, gpu.tail_k.p, gpu.tail_v.p, stream_);
       }
       CUDA_CHECK(cudaMemcpyAsync(gpu.logits.p, prefill_logits_.p, logits_bytes, cudaMemcpyDeviceToDevice, stream_));
       if (drafter_) {
@@ -2459,29 +2467,56 @@ class BatchGenerator final : public Generator {
     std::size_t decoder_reserve_bytes =
         BatchDecoder::estimate_bytes(options_.max_batch, 1, options_.dense_fp8, false);
     if (options_.spec) {
+      const auto rem_lease = remaining_lease_opt();
       const std::size_t free_b = effective_free_bytes();
-      max_verify_width_ = 8;
-      // Only step down from W=8 if dense verify activations + rollback + drafter would crowd out VRAM.
-      const std::size_t min_kv_headroom = std::size_t(2048) << 20;
-      for (int cand_w : {8, 4, 2}) {
-        const std::size_t est = BatchDecoder::estimate_bytes(options_.max_batch, cand_w, options_.dense_fp8, true);
-        if (free_b > est + min_kv_headroom) {
-          max_verify_width_ = cand_w;
-          break;
-        }
-        max_verify_width_ = cand_w;
+      const int draft_ctx_est = choose_draft_ctx_for_free_bytes(options_.max_batch, options_.max_ctx, free_b);
+      std::size_t mtp_raw_bytes = std::size_t(640) << 20;
+      int mtp_inter = 9216;
+      const std::filesystem::path mtp_path = options_.model_dir / "mtp.safetensors";
+      if (std::filesystem::exists(mtp_path)) {
+        SafetensorsFile mtp_hdr(mtp_path);
+        mtp_raw_bytes = std::size_t(mtp_hdr.file_size() - mtp_hdr.data_offset());
+        mtp_inter = int(mtp_hdr.at("layers.0.mlp.gate_proj.weight").shape.at(0));
       }
+      const DrafterVramPeakEstimate d_est = estimate_drafter_peak_bytes(
+          mtp_raw_bytes, mtp_inter, options_.max_batch, draft_ctx_est, weights_.unembed.rows(),
+          BatchDrafter::SHORTLIST_ROWS, 8, weights_.unembed.fp8());
+      const std::size_t prefill_taps_bytes = std::size_t(prefill_chunk_) * NUM_TAPS * H * sizeof(ActT);
+
+      BatchPoolSizingInput pool_probe{};
+      pool_probe.max_batch = options_.max_batch;
+      pool_probe.max_ctx = options_.max_ctx;
+      pool_probe.kv_fp8 = options_.kv_fp8;
+      pool_probe.max_kv_tokens = options_.max_kv_tokens;
+      pool_probe.free_bytes = free_b;
+      pool_probe.vram_budget_bytes = rem_lease;
+      pool_probe.prefix_cache = options_.prefix_cache;
+      pool_probe.park_mb = options_.park_mb;
+      pool_probe.page_size = bk::kPageSize;
+      pool_probe.window = WINDOW;
+      pool_probe.conv_k = CONV_K;
+      pool_probe.num_visits = NUM_VISITS;
+      pool_probe.num_full_visits = NUM_FULL_VISITS;
+      pool_probe.num_sliding_visits = NUM_SLIDING_VISITS;
+      pool_probe.kv_dim = KV_DIM;
+      pool_probe.hidden = HIDDEN;
+      pool_probe.act_bytes = sizeof(ActT);
+
+      max_verify_width_ = choose_batch_verify_width(
+          pool_probe, d_est.steady_bytes + prefill_taps_bytes, [&](int cand_w) {
+            return BatchDecoder::estimate_bytes(options_.max_batch, cand_w, options_.dense_fp8, true);
+          });
       drafter_ = std::make_unique<BatchDrafter>(options_.model_dir, weights_, options_.max_batch, options_.max_ctx,
                                                 max_verify_width_, stream_, BatchDrafter::SHORTLIST_ROWS,
                                                 remaining_lease_opt());
-      prefill_taps_ = DeviceBuffer(std::size_t(prefill_chunk_) * NUM_TAPS * H * sizeof(ActT));
+      prefill_taps_ = DeviceBuffer(prefill_taps_bytes);
       decoder_reserve_bytes =
           BatchDecoder::estimate_bytes(options_.max_batch, max_verify_width_, options_.dense_fp8, true);
       enforce_lease_now("BatchDrafter");
     }
 
     pool_.init(options_.max_batch, options_.max_ctx, options_.kv_fp8, options_.max_kv_tokens, decoder_reserve_bytes,
-               remaining_lease_opt());
+               remaining_lease_opt(), options_.prefix_cache, options_.park_mb);
     enforce_lease_now("BatchStatePool");
     slot_meta_.resize(options_.max_batch);
 

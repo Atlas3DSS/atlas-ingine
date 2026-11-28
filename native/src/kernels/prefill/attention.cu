@@ -907,9 +907,11 @@ __global__ void ring_gather_kernel(const uint4* __restrict__ k_ring, const uint4
                                    const int64_t* __restrict__ ring_pos, int pos0, int T, uint4* __restrict__ k_rows,
                                    uint4* __restrict__ v_rows, int* __restrict__ kpos, int kpos_rows) {
   const int i = blockIdx.x, slot = (pos0 + i) & (kRelExtent - 1);
-  k_rows[size_t(i) * kRowVecs + threadIdx.x] = k_ring[size_t(slot) * kRowVecs + threadIdx.x];
-  v_rows[size_t(i) * kRowVecs + threadIdx.x] = v_ring[size_t(slot) * kRowVecs + threadIdx.x];
-  if (threadIdx.x == 0) kpos[i] = int(ring_pos[slot]);
+  const int64_t rp = ring_pos[slot];
+  const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+  k_rows[size_t(i) * kRowVecs + threadIdx.x] = rp >= 0 ? k_ring[size_t(slot) * kRowVecs + threadIdx.x] : z;
+  v_rows[size_t(i) * kRowVecs + threadIdx.x] = rp >= 0 ? v_ring[size_t(slot) * kRowVecs + threadIdx.x] : z;
+  if (threadIdx.x == 0) kpos[i] = int(rp);
   for (int r = kRelExtent + i * kRowVecs + threadIdx.x; r < kpos_rows; r += gridDim.x * kRowVecs)
     kpos[r] = r - kRelExtent < T ? pos0 + r - kRelExtent : -1;
 }
