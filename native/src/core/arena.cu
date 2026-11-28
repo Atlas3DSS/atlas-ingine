@@ -191,6 +191,14 @@ void DeviceBuffer::copy_to_host(void* destination, std::size_t count,
     }
 }
 
+void DeviceBuffer::flush_host_writes(std::size_t count, std::size_t byte_offset) const {
+    require_range(byte_offset, count, "flush_host_writes");
+}
+
+void DeviceBuffer::invalidate_host_reads(std::size_t count, std::size_t byte_offset) const {
+    require_range(byte_offset, count, "invalidate_host_reads");
+}
+
 void DeviceBuffer::require_range(std::size_t byte_offset, std::size_t count,
                                  const char* operation) const {
     if (byte_offset > bytes || count > bytes - byte_offset) {

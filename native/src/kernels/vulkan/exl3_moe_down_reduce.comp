@@ -1,0 +1,95 @@
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer WsBuf {
+  float data[];
+} ws_buf;
+
+layout(std430, binding = 1) readonly buffer WeightsBuf {
+  float data[];
+} weights_buf;
+
+layout(std430, binding = 2) readonly buffer ConvWBuf {
+  float data[];
+} conv_w_buf;
+
+layout(std430, binding = 3) buffer ConvStateBuf {
+  float data[];
+} conv_state_buf;
+
+layout(std430, binding = 4) writeonly buffer OutBuf {
+  float data[];
+} out_buf;
+
+layout(std430, binding = 5) writeonly buffer HistOutBuf {
+  float data[];
+} hist_out_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint M;
+  uint top_k;
+  uint hidden_size;
+  uint apply_short_conv;
+  uint has_hist_out;
+  uint ws_word_off;
+  uint weights_word_off;
+  uint conv_w_word_off;
+  uint conv_state_word_off;
+  uint out_word_off;
+  uint hist_out_word_off;
+} pc;
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= pc.hidden_size) {
+    return;
+  }
+
+  float st0 = 0.0;
+  float st1 = 0.0;
+  float st2 = 0.0;
+  float cw0 = 0.0;
+  float cw1 = 0.0;
+  float cw2 = 0.0;
+  float cw3 = 0.0;
+  float inv_sqrt5 = 0.44721359549995793928;
+
+  if (pc.apply_short_conv != 0u) {
+    st0 = conv_state_buf.data[pc.conv_state_word_off + 0u * pc.hidden_size + c];
+    st1 = conv_state_buf.data[pc.conv_state_word_off + 1u * pc.hidden_size + c];
+    st2 = conv_state_buf.data[pc.conv_state_word_off + 2u * pc.hidden_size + c];
+    cw0 = conv_w_buf.data[pc.conv_w_word_off + c * 4u + 0u];
+    cw1 = conv_w_buf.data[pc.conv_w_word_off + c * 4u + 1u];
+    cw2 = conv_w_buf.data[pc.conv_w_word_off + c * 4u + 2u];
+    cw3 = conv_w_buf.data[pc.conv_w_word_off + c * 4u + 3u];
+  }
+
+  for (uint m = 0u; m < pc.M; ++m) {
+    float sum = 0.0;
+    uint slot_base = m * pc.top_k;
+    for (uint k = 0u; k < pc.top_k; ++k) {
+      float w = weights_buf.data[pc.weights_word_off + slot_base + k];
+      float v = ws_buf.data[pc.ws_word_off + (slot_base + k) * pc.hidden_size + c];
+      sum += w * v;
+    }
+    if (pc.has_hist_out != 0u) {
+      hist_out_buf.data[pc.hist_out_word_off + m * pc.hidden_size + c] = sum;
+    }
+    if (pc.apply_short_conv != 0u) {
+      float y = (cw0 * st0 + cw1 * st1 + cw2 * st2 + cw3 * sum + sum) * inv_sqrt5;
+      out_buf.data[pc.out_word_off + m * pc.hidden_size + c] = y;
+      st0 = st1;
+      st1 = st2;
+      st2 = sum;
+    } else {
+      out_buf.data[pc.out_word_off + m * pc.hidden_size + c] = sum;
+    }
+  }
+
+  if (pc.apply_short_conv != 0u) {
+    conv_state_buf.data[pc.conv_state_word_off + 0u * pc.hidden_size + c] = st0;
+    conv_state_buf.data[pc.conv_state_word_off + 1u * pc.hidden_size + c] = st1;
+    conv_state_buf.data[pc.conv_state_word_off + 2u * pc.hidden_size + c] = st2;
+  }
+}

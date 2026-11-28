@@ -1,0 +1,297 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Batched 8-slot direct-slab EXL3 MoE down shader consuming pre-FWHT transformed a_hat.
+// Track 2 Iter 9 (wave-coalesced Adreno schedule, 100% Vulkan-spec shared-memory epilogue):
+// 256-thread WG = 4 groups x (4 contiguous K-lanes x 16 rows/tile):
+// - Every 64-lane group owns one contiguous 2-tile pair (nt_a, nt_a+1) and streams 4 consecutive
+//   K-tiles (kt..kt+3) with 128-bit vec4 a_hat loads and sequential a/b weight reads. Zero inner barriers.
+// - Epilogue K-reduction and FWHT128 use uniform shared-memory barriers (no gl_LocalInvocationID-to-
+//   subgroup-lane mapping assumptions; verified on Adreno 730/750 & Lavapipe).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer AHatBuf { vec4 data[]; } ahat_buf;
+layout(std430, binding = 1) writeonly buffer WsBuf { float data[]; } ws_buf;
+layout(std430, binding = 2) readonly buffer Slot0 { uint data[]; } slot0;
+layout(std430, binding = 3) readonly buffer Slot1 { uint data[]; } slot1;
+layout(std430, binding = 4) readonly buffer Slot2 { uint data[]; } slot2;
+layout(std430, binding = 5) readonly buffer Slot3 { uint data[]; } slot3;
+layout(std430, binding = 6) readonly buffer Slot4 { uint data[]; } slot4;
+layout(std430, binding = 7) readonly buffer Slot5 { uint data[]; } slot5;
+layout(std430, binding = 8) readonly buffer Slot6 { uint data[]; } slot6;
+layout(std430, binding = 9) readonly buffer Slot7 { uint data[]; } slot7;
+
+layout(push_constant) uniform PushConsts {
+  uint bits;
+  uint M;
+  uint top_k;
+  uint hidden_size;
+  uint inter_size;
+  uint act_mode;  // 0 = FP32, 1 = BF16, 2 = FP16
+  uint ahat_word_off;
+  uint ws_word_off;
+  uint base_slot;
+  uint batch_k;
+  uint codes_word_off[8];
+  uint rout_byte_off[8];
+} pc;
+
+shared float s_y[128];
+shared float s_red_a[256];
+shared float s_red_b[256];
+
+float fp16_bits_to_float(uint h) { return unpackHalf2x16(h & 0xffffu).x; }
+float bf16_bits_to_float(uint b) { return uintBitsToFloat((b & 0xffffu) << 16u); }
+
+uint float_to_bf16_bits_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return (w >> 16u) | 0x40u;
+  return ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+float round_act(float f) {
+  if (pc.act_mode == 1u) return bf16_bits_to_float(float_to_bf16_bits_rn(f));
+  if (pc.act_mode == 2u) return fp16_bits_to_float(float_to_fp16_bits_sat(f));
+  return f;
+}
+
+#define LOAD4_SLOT(SLOT, base, i0, i1, i2, i3) \
+  w0 = SLOT.data[base + i0]; w1 = SLOT.data[base + i1]; w2 = SLOT.data[base + i2]; w3 = SLOT.data[base + i3];
+
+void read_slot4(uint ls, uint base, uint i0, uint i1, uint i2, uint i3,
+                out uint w0, out uint w1, out uint w2, out uint w3) {
+  switch (ls) {
+    case 0u: LOAD4_SLOT(slot0, base, i0, i1, i2, i3); break;
+    case 1u: LOAD4_SLOT(slot1, base, i0, i1, i2, i3); break;
+    case 2u: LOAD4_SLOT(slot2, base, i0, i1, i2, i3); break;
+    case 3u: LOAD4_SLOT(slot3, base, i0, i1, i2, i3); break;
+    case 4u: LOAD4_SLOT(slot4, base, i0, i1, i2, i3); break;
+    case 5u: LOAD4_SLOT(slot5, base, i0, i1, i2, i3); break;
+    case 6u: LOAD4_SLOT(slot6, base, i0, i1, i2, i3); break;
+    default: LOAD4_SLOT(slot7, base, i0, i1, i2, i3); break;
+  }
+}
+
+#define LOAD5_SLOT(SLOT, base, i0, i1, i2, i3, i4) \
+  w0 = SLOT.data[base + i0]; w1 = SLOT.data[base + i1]; w2 = SLOT.data[base + i2]; w3 = SLOT.data[base + i3]; w4 = SLOT.data[base + i4];
+
+void read_slot5(uint ls, uint base, uint i0, uint i1, uint i2, uint i3, uint i4,
+                out uint w0, out uint w1, out uint w2, out uint w3, out uint w4) {
+  switch (ls) {
+    case 0u: LOAD5_SLOT(slot0, base, i0, i1, i2, i3, i4); break;
+    case 1u: LOAD5_SLOT(slot1, base, i0, i1, i2, i3, i4); break;
+    case 2u: LOAD5_SLOT(slot2, base, i0, i1, i2, i3, i4); break;
+    case 3u: LOAD5_SLOT(slot3, base, i0, i1, i2, i3, i4); break;
+    case 4u: LOAD5_SLOT(slot4, base, i0, i1, i2, i3, i4); break;
+    case 5u: LOAD5_SLOT(slot5, base, i0, i1, i2, i3, i4); break;
+    case 6u: LOAD5_SLOT(slot6, base, i0, i1, i2, i3, i4); break;
+    default: LOAD5_SLOT(slot7, base, i0, i1, i2, i3, i4); break;
+  }
+}
+
+uint read_slot_u16(uint ls, uint byte_addr) {
+  uint idx = byte_addr >> 2u;
+  uint w = 0u;
+  switch (ls) {
+    case 0u: w = slot0.data[idx]; break;
+    case 1u: w = slot1.data[idx]; break;
+    case 2u: w = slot2.data[idx]; break;
+    case 3u: w = slot3.data[idx]; break;
+    case 4u: w = slot4.data[idx]; break;
+    case 5u: w = slot5.data[idx]; break;
+    case 6u: w = slot6.data[idx]; break;
+    default: w = slot7.data[idx]; break;
+  }
+  return (w >> ((byte_addr & 3u) * 8u)) & 0xffffu;
+}
+
+vec4 decode_mcg_quad_b2(uint win) {
+  uvec4 st = uvec4(win >> 16u, (win >> 14u) & 0xffffu, (win >> 12u) & 0xffffu, (win >> 10u) & 0xffffu);
+  uvec4 u = ((st * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+  f16vec2 v0 = unpackFloat2x16(u.x);
+  f16vec2 v1 = unpackFloat2x16(u.y);
+  f16vec2 v2 = unpackFloat2x16(u.z);
+  f16vec2 v3 = unpackFloat2x16(u.w);
+  return vec4(f16vec4(v0.x + v0.y, v1.x + v1.y, v2.x + v2.y, v3.x + v3.y));
+}
+
+vec4 decode_mcg_quad_b3(uint win) {
+  uvec4 st = uvec4(win >> 16u, (win >> 13u) & 0xffffu, (win >> 10u) & 0xffffu, (win >> 7u) & 0xffffu);
+  uvec4 u = ((st * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+  f16vec2 v0 = unpackFloat2x16(u.x);
+  f16vec2 v1 = unpackFloat2x16(u.y);
+  f16vec2 v2 = unpackFloat2x16(u.z);
+  f16vec2 v3 = unpackFloat2x16(u.w);
+  return vec4(f16vec4(v0.x + v0.y, v1.x + v1.y, v2.x + v2.y, v3.x + v3.y));
+}
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint ls = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+
+  if (blk >= pc.hidden_size / 128u || ls >= pc.batch_k) return;
+  uint slot = pc.base_slot + ls;
+  if (slot >= pc.M * pc.top_k) return;
+
+  uint wave = tid >> 6u;          // 0..3
+  uint lane64 = tid & 63u;        // 0..63
+  uint klane = lane64 >> 4u;      // 0..3 (4 contiguous K-tiles per wave!)
+  uint row16 = lane64 & 15u;      // 0..15
+
+  uint nw = 8u * pc.bits;
+  uint kt_tiles = pc.inter_size >> 4u;
+  uint code_base = pc.codes_word_off[ls];
+
+  uint nt_a = blk * 8u + wave * 2u;
+  uint nt_b = nt_a + 1u;
+  uint g = row16 & 7u;
+  uint half_i = row16 >> 3u;
+
+  uint bit0 = ((g << 2u) * 8u + half_i * 4u + 257u) * pc.bits - 16u;
+  uint q0 = bit0 >> 5u;
+  uint wi0 = (q0 >= nw) ? (q0 - nw) : q0;
+  uint wi1 = (wi0 + 1u == nw) ? 0u : (wi0 + 1u);
+  uint wi2 = (wi1 + 1u == nw) ? 0u : (wi1 + 1u);
+  uint wi3 = (wi2 + 1u == nw) ? 0u : (wi2 + 1u);
+  uint wi4 = (wi3 + 1u == nw) ? 0u : (wi3 + 1u);
+
+  float acc_a = 0.0;
+  float acc_b = 0.0;
+  uint ahat_v4_base = (pc.ahat_word_off + slot * pc.inter_size) >> 2u;
+  uint tile_row_stride = kt_tiles * nw;
+  uint row_a_base = code_base + nt_a * tile_row_stride;
+  uint row_b_base = code_base + nt_b * tile_row_stride;
+
+  if (pc.bits == 2u) {
+    uint shA = (half_i == 0u) ? 18u : 26u;
+    uint rshA = 32u - shA;
+    uint shB = (half_i == 0u) ? 2u : 10u;
+    uint rshB = 32u - shB;
+    for (uint kt = klane; kt < kt_tiles; kt += 4u) {
+      uint xb4 = ahat_v4_base + (kt << 2u);
+      vec4 x0 = ahat_buf.data[xb4 + 0u];
+      vec4 x1 = ahat_buf.data[xb4 + 1u];
+      vec4 x2 = ahat_buf.data[xb4 + 2u];
+      vec4 x3 = ahat_buf.data[xb4 + 3u];
+      vec4 xv0 = vec4(x0.xy, x2.xy);
+      vec4 xv1 = vec4(x0.zw, x2.zw);
+      vec4 xv2 = vec4(x1.xy, x3.xy);
+      vec4 xv3 = vec4(x1.zw, x3.zw);
+
+      uint w0, w1, w2, w3;
+      read_slot4(ls, row_a_base + (kt << 4u), wi0, wi1, wi2, wi3, w0, w1, w2, w3);
+      acc_a += dot(decode_mcg_quad_b2((w0 << shA) | (w1 >> rshA)), xv0);
+      acc_a += dot(decode_mcg_quad_b2((w1 << shB) | (w2 >> rshB)), xv1);
+      acc_a += dot(decode_mcg_quad_b2((w1 << shA) | (w2 >> rshA)), xv2);
+      acc_a += dot(decode_mcg_quad_b2((w2 << shB) | (w3 >> rshB)), xv3);
+
+      read_slot4(ls, row_b_base + (kt << 4u), wi0, wi1, wi2, wi3, w0, w1, w2, w3);
+      acc_b += dot(decode_mcg_quad_b2((w0 << shA) | (w1 >> rshA)), xv0);
+      acc_b += dot(decode_mcg_quad_b2((w1 << shB) | (w2 >> rshB)), xv1);
+      acc_b += dot(decode_mcg_quad_b2((w1 << shA) | (w2 >> rshA)), xv2);
+      acc_b += dot(decode_mcg_quad_b2((w2 << shB) | (w3 >> rshB)), xv3);
+    }
+  } else {
+    uint sh0 = (half_i == 0u) ? 19u : 31u;
+    uint rsh0 = 32u - sh0;
+    uint sh1 = (half_i == 0u) ? 11u : 23u;
+    uint rsh1 = 32u - sh1;
+    uint sh2 = (half_i == 0u) ? 3u : 15u;
+    uint rsh2 = 32u - sh2;
+    uint sh3 = (half_i == 0u) ? 27u : 7u;
+    uint rsh3 = 32u - sh3;
+    for (uint kt = klane; kt < kt_tiles; kt += 4u) {
+      uint xb4 = ahat_v4_base + (kt << 2u);
+      vec4 x0 = ahat_buf.data[xb4 + 0u];
+      vec4 x1 = ahat_buf.data[xb4 + 1u];
+      vec4 x2 = ahat_buf.data[xb4 + 2u];
+      vec4 x3 = ahat_buf.data[xb4 + 3u];
+      vec4 xv0 = vec4(x0.xy, x2.xy);
+      vec4 xv1 = vec4(x0.zw, x2.zw);
+      vec4 xv2 = vec4(x1.xy, x3.xy);
+      vec4 xv3 = vec4(x1.zw, x3.zw);
+
+      uint w0, w1, w2, w3, w4;
+      read_slot5(ls, row_a_base + kt * 24u, wi0, wi1, wi2, wi3, wi4, w0, w1, w2, w3, w4);
+      uint w3a = (half_i == 0u) ? w2 : w3;
+      uint w3b = (half_i == 0u) ? w3 : w4;
+      acc_a += dot(decode_mcg_quad_b3((w0 << sh0) | (w1 >> rsh0)), xv0);
+      acc_a += dot(decode_mcg_quad_b3((w1 << sh1) | (w2 >> rsh1)), xv1);
+      acc_a += dot(decode_mcg_quad_b3((w2 << sh2) | (w3 >> rsh2)), xv2);
+      acc_a += dot(decode_mcg_quad_b3((w3a << sh3) | (w3b >> rsh3)), xv3);
+
+      read_slot5(ls, row_b_base + kt * 24u, wi0, wi1, wi2, wi3, wi4, w0, w1, w2, w3, w4);
+      w3a = (half_i == 0u) ? w2 : w3;
+      w3b = (half_i == 0u) ? w3 : w4;
+      acc_b += dot(decode_mcg_quad_b3((w0 << sh0) | (w1 >> rsh0)), xv0);
+      acc_b += dot(decode_mcg_quad_b3((w1 << sh1) | (w2 >> rsh1)), xv1);
+      acc_b += dot(decode_mcg_quad_b3((w2 << sh2) | (w3 >> rsh2)), xv2);
+      acc_b += dot(decode_mcg_quad_b3((w3a << sh3) | (w3b >> rsh3)), xv3);
+    }
+  }
+
+  float ya = 0.0;
+  float yb = 0.0;
+  s_red_a[tid] = acc_a;
+  s_red_b[tid] = acc_b;
+  barrier();
+  if (klane == 0u) {
+    uint base = wave * 64u + row16;
+    s_y[wave * 32u + row16] = s_red_a[base] + s_red_a[base + 16u] + s_red_a[base + 32u] + s_red_a[base + 48u];
+    s_y[wave * 32u + 16u + row16] = s_red_b[base] + s_red_b[base + 16u] + s_red_b[base + 32u] + s_red_b[base + 48u];
+  }
+  barrier();
+  for (uint h = 1u; h < 128u; h <<= 1u) {
+    if (tid < 64u) {
+      uint idx0 = ((tid & ~(h - 1u)) << 1u) | (tid & (h - 1u));
+      uint idx1 = idx0 + h;
+      float va = s_y[idx0];
+      float vb = s_y[idx1];
+      s_y[idx0] = va + vb;
+      s_y[idx1] = va - vb;
+    }
+    barrier();
+  }
+  if (tid < 64u) {
+    ya = s_y[tid];
+    yb = s_y[tid + 64u];
+  }
+
+  if (tid < 64u) {
+    float inv_sqrt128 = 0.08838834764831844296;
+    uint row_a = blk * 128u + tid;
+    uint row_b = row_a + 64u;
+    uint rout_base = pc.rout_byte_off[ls];
+    float rout_a = fp16_bits_to_float(read_slot_u16(ls, rout_base + row_a * 2u));
+    float rout_b = fp16_bits_to_float(read_slot_u16(ls, rout_base + row_b * 2u));
+    uint ws_base = pc.ws_word_off + slot * pc.hidden_size;
+    ws_buf.data[ws_base + row_a] = round_act(ya * inv_sqrt128 * rout_a);
+    ws_buf.data[ws_base + row_b] = round_act(yb * inv_sqrt128 * rout_b);
+  }
+}

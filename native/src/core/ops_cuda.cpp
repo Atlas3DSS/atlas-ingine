@@ -97,4 +97,150 @@ DispatchPath run_embed_q4_rmsnorm(const EmbedQ4RmsNormDesc& desc, const EmbedQ4R
   return run_embed_q4_rmsnorm_fallback(desc, args, stream);
 }
 
+OpResolution resolve_dense_gemm(const DenseGemmDesc& desc, bool allow_fallback) {
+  validate_dense_gemm_desc(desc);
+  if (allow_fallback) {
+    return OpResolution{true, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                        "cuda dense_gemm portable fallback"};
+  }
+  return OpResolution{false, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                      "cuda dense_gemm requires cublasLt prefill path or allow_fallback=true"};
+}
+
+DispatchPath run_dense_gemm(const DenseGemmDesc& desc, const DenseGemmArgs& args,
+                            hal::StreamHandle stream, bool allow_fallback, bool /*force_fallback*/) {
+  const OpResolution res = resolve_dense_gemm(desc, allow_fallback);
+  if (!res.supported) throw std::invalid_argument(res.reason);
+  if (!allow_fallback) throw std::invalid_argument("dense_gemm: portable fallback disabled");
+  return run_dense_gemm_fallback(desc, args, stream);
+}
+
+OpResolution resolve_exl3_dequant(const Exl3DequantDesc& desc, bool allow_fallback) {
+  validate_exl3_dequant_desc(desc);
+  if (allow_fallback) {
+    return OpResolution{true, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                        "cuda exl3_dequant portable fallback"};
+  }
+  return OpResolution{false, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                      "cuda exl3_dequant requires allow_fallback=true or kernels/moe path"};
+}
+
+DispatchPath run_exl3_dequant(const Exl3DequantDesc& desc, const Exl3DequantArgs& args,
+                              hal::StreamHandle stream, bool allow_fallback, bool /*force_fallback*/) {
+  const OpResolution res = resolve_exl3_dequant(desc, allow_fallback);
+  if (!res.supported) throw std::invalid_argument(res.reason);
+  if (!allow_fallback) throw std::invalid_argument("exl3_dequant: portable fallback disabled");
+  return run_exl3_dequant_fallback(desc, args, stream);
+}
+
+OpResolution resolve_exl3_moe_up(const Exl3MoeUpDesc& desc, bool allow_fallback) {
+  validate_exl3_moe_up_desc(desc);
+  if (allow_fallback) {
+    return OpResolution{true, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                        "cuda exl3_moe_up portable fallback"};
+  }
+  return OpResolution{false, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                      "cuda exl3_moe_up requires allow_fallback=true or kernels/moe path"};
+}
+
+DispatchPath run_exl3_moe_up(const Exl3MoeUpDesc& desc, const Exl3MoeUpArgs& args,
+                             hal::StreamHandle stream, bool allow_fallback, bool /*force_fallback*/) {
+  const OpResolution res = resolve_exl3_moe_up(desc, allow_fallback);
+  if (!res.supported) throw std::invalid_argument(res.reason);
+  if (!allow_fallback) throw std::invalid_argument("exl3_moe_up: portable fallback disabled");
+  return run_exl3_moe_up_fallback(desc, args, stream);
+}
+
+DispatchPath run_exl3_moe_up_direct(const Exl3MoeUpDesc& /*desc*/,
+                                    const void* /*x*/,
+                                    std::span<const Exl3ExpertSlice> /*slot_experts*/,
+                                    void* /*out*/,
+                                    hal::StreamHandle /*stream*/) {
+  throw std::runtime_error("exl3_moe_up_direct: unsupported on CUDA backend");
+}
+
+OpResolution resolve_exl3_moe_down(const Exl3MoeDownDesc& desc, bool allow_fallback) {
+  validate_exl3_moe_down_desc(desc);
+  if (allow_fallback) {
+    return OpResolution{true, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                        "cuda exl3_moe_down portable fallback"};
+  }
+  return OpResolution{false, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                      "cuda exl3_moe_down requires allow_fallback=true or kernels/moe path"};
+}
+
+DispatchPath run_exl3_moe_down(const Exl3MoeDownDesc& desc, const Exl3MoeDownArgs& args,
+                               hal::StreamHandle stream, bool allow_fallback, bool /*force_fallback*/) {
+  const OpResolution res = resolve_exl3_moe_down(desc, allow_fallback);
+  if (!res.supported) throw std::invalid_argument(res.reason);
+  if (!allow_fallback) throw std::invalid_argument("exl3_moe_down: portable fallback disabled");
+  return run_exl3_moe_down_fallback(desc, args, stream);
+}
+
+DispatchPath run_exl3_moe_down_direct(const Exl3MoeDownDesc& /*desc*/,
+                                      const void* /*act*/,
+                                      const float* /*router_weights*/,
+                                      std::span<const Exl3ExpertSlice> /*slot_experts*/,
+                                      const float* /*conv_w*/,
+                                      float* /*conv_state*/,
+                                      float* /*out*/,
+                                      float* /*hist_out*/,
+                                      hal::StreamHandle /*stream*/) {
+  throw std::runtime_error("exl3_moe_down_direct: unsupported on CUDA backend");
+}
+
+OpResolution resolve_fp8_row_gemv(const Fp8RowGemvDesc& desc, bool allow_fallback) {
+  validate_fp8_row_gemv_desc(desc);
+  if (allow_fallback) {
+    return OpResolution{true, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                        "cuda fp8_row_gemv portable fallback"};
+  }
+  return OpResolution{false, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                      "cuda fp8_row_gemv requires allow_fallback=true or kernels/dense path"};
+}
+
+DispatchPath run_fp8_row_gemv(const Fp8RowGemvDesc& desc, const Fp8RowGemvArgs& args,
+                              hal::StreamHandle stream, bool allow_fallback, bool /*force_fallback*/) {
+  const OpResolution res = resolve_fp8_row_gemv(desc, allow_fallback);
+  if (!res.supported) throw std::invalid_argument(res.reason);
+  if (!allow_fallback) throw std::invalid_argument("fp8_row_gemv: portable fallback disabled");
+  return run_fp8_row_gemv_fallback(desc, args, stream);
+}
+
+OpResolution resolve_q4_row_gemv(const Q4RowGemvDesc& desc, bool allow_fallback) {
+  validate_q4_row_gemv_desc(desc);
+  if (allow_fallback) {
+    return OpResolution{true, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                        "cuda q4_row_gemv portable fallback"};
+  }
+  return OpResolution{false, hal::BackendKind::Cuda, DispatchPath::PortableFallback,
+                      "cuda q4_row_gemv requires allow_fallback=true"};
+}
+
+DispatchPath run_q4_row_gemv(const Q4RowGemvDesc& desc, const Q4RowGemvArgs& args,
+                             hal::StreamHandle stream, bool allow_fallback, bool /*force_fallback*/) {
+  const OpResolution res = resolve_q4_row_gemv(desc, allow_fallback);
+  if (!res.supported) throw std::invalid_argument(res.reason);
+  if (!allow_fallback) throw std::invalid_argument("q4_row_gemv: portable fallback disabled");
+  return run_q4_row_gemv_fallback(desc, args, stream);
+}
+
+bool has_portable_m1_gpu_ops() noexcept { return false; }
+bool has_portable_attn_m1_gpu_ops() noexcept { return false; }
+void run_portable_attn_m1(const PortableAttnM1Args&, hal::StreamHandle) {
+  throw std::runtime_error("portable_attn_m1: unsupported on CUDA backend");
+}
+void run_portable_sconv_m1(const PortableSconvM1Args&, hal::StreamHandle) {
+  throw std::runtime_error("portable_sconv_m1: unsupported on CUDA backend");
+}
+void run_portable_mix_m1(const PortableMixM1Args&, hal::StreamHandle) {
+  throw std::runtime_error("portable_mix_m1: unsupported on CUDA backend");
+}
+void run_portable_msg_gates_m1(const PortableMsgGatesM1Args&, hal::StreamHandle) {
+  throw std::runtime_error("portable_msg_gates_m1: unsupported on CUDA backend");
+}
+void run_portable_router_m1(const PortableRouterM1Args&, hal::StreamHandle) {
+  throw std::runtime_error("portable_router_m1: unsupported on CUDA backend");
+}
+
 }  // namespace ingine::ops

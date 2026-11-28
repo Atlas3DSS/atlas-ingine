@@ -1,0 +1,112 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// M==1 message gate down projection: g_vec[g, r] = act_round(dot(W_down[g, r], cat[g]))
+// Dispatched with gx = 64 (r = 0..63), gy = G (1 or 3), local_size_x = 64.
+// Track 2 Iter 7: zero-barrier 64-lane subgroupShuffleXor reduction on Adreno 750!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer CatBuf {
+  vec4 data[];
+} cat_buf;
+
+layout(std430, binding = 1) readonly buffer WDownBuf {
+  uvec4 data[];
+} wd_buf;
+
+layout(std430, binding = 2) writeonly buffer GBuf {
+  float data[];
+} g_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint act_mode;    // 1 = BF16, 2 = FP16
+  uint wd_byte_off; // 16-byte aligned
+} pc;
+
+shared float s_sg[8];
+
+float round_bf16(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(((w >> 16u) | 0x40u) << 16u);
+  uint b = ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+  return uintBitsToFloat(b << 16u);
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+float round_act(float f) {
+  return (pc.act_mode == 1u) ? round_bf16(f) : unpackHalf2x16(float_to_fp16_bits_sat(f)).x;
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint g = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+
+  uint w_base = (pc.wd_byte_off >> 4u) + (g * 64u + r) * 576u;
+  uint c_base = g * 1152u;
+  float acc = 0.0;
+
+  if (pc.act_mode == 1u) {
+    for (uint k = tid; k < 576u; k += 64u) {
+      uvec4 qw = wd_buf.data[w_base + k];
+      vec4 c0 = cat_buf.data[c_base + 2u * k];
+      vec4 c1 = cat_buf.data[c_base + 2u * k + 1u];
+      vec4 w0 = vec4(uintBitsToFloat((qw.x & 0xffffu) << 16u), uintBitsToFloat(qw.x & 0xffff0000u),
+                     uintBitsToFloat((qw.y & 0xffffu) << 16u), uintBitsToFloat(qw.y & 0xffff0000u));
+      vec4 w1 = vec4(uintBitsToFloat((qw.z & 0xffffu) << 16u), uintBitsToFloat(qw.z & 0xffff0000u),
+                     uintBitsToFloat((qw.w & 0xffffu) << 16u), uintBitsToFloat(qw.w & 0xffff0000u));
+      acc += dot(w0, c0) + dot(w1, c1);
+    }
+  } else {
+    for (uint k = tid; k < 576u; k += 64u) {
+      uvec4 qw = wd_buf.data[w_base + k];
+      vec4 c0 = cat_buf.data[c_base + 2u * k];
+      vec4 c1 = cat_buf.data[c_base + 2u * k + 1u];
+      vec4 w0 = vec4(unpackHalf2x16(qw.x), unpackHalf2x16(qw.y));
+      vec4 w1 = vec4(unpackHalf2x16(qw.z), unpackHalf2x16(qw.w));
+      acc += dot(w0, c0) + dot(w1, c1);
+    }
+  }
+
+  acc += subgroupShuffleXor(acc, 4u);
+  acc += subgroupShuffleXor(acc, 2u);
+  acc += subgroupShuffleXor(acc, 1u);
+  if (gl_SubgroupSize >= 64u) {
+    acc += subgroupShuffleXor(acc, 32u);
+    acc += subgroupShuffleXor(acc, 16u);
+    acc += subgroupShuffleXor(acc, 8u);
+    if (tid == 0u) g_buf.data[g * 64u + r] = round_act(acc);
+    return;
+  }
+  if ((tid & 7u) == 0u) s_sg[tid >> 3u] = acc;
+  barrier();
+  if (tid == 0u) {
+    float tot = ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) +
+                ((s_sg[4] + s_sg[5]) + (s_sg[6] + s_sg[7]));
+    g_buf.data[g * 64u + r] = round_act(tot);
+  }
+}

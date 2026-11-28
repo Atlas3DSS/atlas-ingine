@@ -130,6 +130,7 @@ const char* backend_name(BackendKind kind) noexcept {
     case BackendKind::Hip: return "hip";
     case BackendKind::Mlx: return "mlx";
     case BackendKind::Sycl: return "sycl";
+    case BackendKind::Vulkan: return "vulkan";
   }
   return "unknown";
 }

@@ -1,0 +1,101 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// M==1 RMSNorm(in_f32[g, 2304]) * norm_w[g, 2304] -> packed ActT[g, 1152].
+// Track 2 Iter 7: 64-thread single-wave vec4 loads + zero-barrier subgroupShuffleXor + direct uvec2 writes.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf {
+  vec4 data[];
+} in_buf;
+
+layout(std430, binding = 1) readonly buffer NormWBuf {
+  vec4 data[];
+} nw_buf;
+
+layout(std430, binding = 2) writeonly buffer OutActBuf {
+  uvec2 data[];
+} out_act;
+
+layout(push_constant) uniform PushConsts {
+  uint act_mode;         // 1 = BF16, 2 = FP16
+  uint nw_word_off;      // in floats (multiple of 4)
+  uint out_act_word_off; // in uint32s (multiple of 2)
+} pc;
+
+shared float s_sg[8];
+const float kEps = 1e-6;
+
+uint float_to_bf16_bits_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return (w >> 16u) | 0x40u;
+  return ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+uint encode16(float f) {
+  return (pc.act_mode == 1u) ? float_to_bf16_bits_rn(f) : float_to_fp16_bits_sat(f);
+}
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+
+  vec4 vals[9];
+  float ss = 0.0;
+  for (uint k = 0u; k < 9u; ++k) {
+    uint c4 = tid + k * 64u;
+    vec4 v = in_buf.data[g * 576u + c4];
+    vals[k] = v;
+    ss += dot(v, v);
+  }
+  ss += subgroupShuffleXor(ss, 4u);
+  ss += subgroupShuffleXor(ss, 2u);
+  ss += subgroupShuffleXor(ss, 1u);
+  float tot = ss;
+  if (gl_SubgroupSize >= 64u) {
+    tot += subgroupShuffleXor(tot, 32u);
+    tot += subgroupShuffleXor(tot, 16u);
+    tot += subgroupShuffleXor(tot, 8u);
+  } else {
+    if ((tid & 7u) == 0u) s_sg[tid >> 3u] = ss;
+    barrier();
+    tot = ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) +
+          ((s_sg[4] + s_sg[5]) + (s_sg[6] + s_sg[7]));
+    barrier();
+  }
+  float rinv = inversesqrt(tot / 2304.0 + kEps);
+  uint nwb = (pc.nw_word_off >> 2u) + g * 576u;
+  uint ob = (pc.out_act_word_off >> 1u) + g * 576u;
+  for (uint k = 0u; k < 9u; ++k) {
+    uint c4 = tid + k * 64u;
+    vec4 v = vals[k] * rinv * nw_buf.data[nwb + c4];
+    out_act.data[ob + c4] = uvec2(
+        encode16(v.x) | (encode16(v.y) << 16u),
+        encode16(v.z) | (encode16(v.w) << 16u));
+  }
+}

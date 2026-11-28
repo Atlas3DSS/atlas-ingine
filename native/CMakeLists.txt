@@ -1,10 +1,10 @@
 # Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
 cmake_minimum_required(VERSION 3.28)
 
-set(INGINE_BACKEND "CUDA" CACHE STRING "Compute backend (CUDA, CPU, HIP, MLX, SYCL)")
-set_property(CACHE INGINE_BACKEND PROPERTY STRINGS CUDA CPU HIP MLX SYCL)
-if(NOT INGINE_BACKEND MATCHES "^(CUDA|CPU|HIP|MLX|SYCL)$")
-  message(FATAL_ERROR "Unsupported INGINE_BACKEND='${INGINE_BACKEND}' (expected CUDA, CPU, HIP, MLX, or SYCL)")
+set(INGINE_BACKEND "CUDA" CACHE STRING "Compute backend (CUDA, CPU, HIP, MLX, SYCL, VULKAN)")
+set_property(CACHE INGINE_BACKEND PROPERTY STRINGS CUDA CPU HIP MLX SYCL VULKAN)
+if(NOT INGINE_BACKEND MATCHES "^(CUDA|CPU|HIP|MLX|SYCL|VULKAN)$")
+  message(FATAL_ERROR "Unsupported INGINE_BACKEND='${INGINE_BACKEND}' (expected CUDA, CPU, HIP, MLX, SYCL, or VULKAN)")
 endif()
 
 if(INGINE_BACKEND STREQUAL "CUDA")
@@ -41,6 +41,8 @@ if(INGINE_TP_SIZE GREATER 1 AND NOT INGINE_BACKEND STREQUAL "CUDA")
   message(FATAL_ERROR "INGINE_TP_SIZE=${INGINE_TP_SIZE} requires INGINE_BACKEND=CUDA")
 endif()
 add_compile_definitions(INGINE_TP_SIZE=${INGINE_TP_SIZE})
+option(INGINE_ENABLE_KLEIDIAI "Enable Arm KleidiAI microkernels on AArch64" OFF)
+set(INGINE_KLEIDIAI_SOURCE_DIR "" CACHE PATH "Path to local KleidiAI v1.32.0 source tree")
 
 if(INGINE_BACKEND STREQUAL "CUDA")
   # Detect pre-Ampere (< sm_80) and Ampere+ (>= sm_80) architectures.
@@ -89,7 +91,10 @@ elseif(INGINE_BACKEND STREQUAL "MLX")
   include(cmake/mlx_backend.cmake)
 elseif(INGINE_BACKEND STREQUAL "SYCL")
   include(cmake/sycl_backend.cmake)
+elseif(INGINE_BACKEND STREQUAL "VULKAN")
+  include(cmake/vulkan_backend.cmake)
 endif()
+include(cmake/kleidiai.cmake)
 
 add_subdirectory(third_party)
 add_subdirectory(src/core)
@@ -133,6 +138,8 @@ if(INGINE_BACKEND STREQUAL "CUDA")
   endif()
 
   ingine_add_component(src/model)
+else()
+  ingine_add_component(src/portable)
 endif()
 ingine_add_component(src/serve)
 
@@ -140,6 +147,9 @@ if(INGINE_BUILD_APPS)
   foreach(app serve bench validate persona_probe pack gen_ids)
     ingine_add_component(apps/${app})
   endforeach()
+  if(TARGET ingine_portable)
+    ingine_add_component(apps/portable_cli)
+  endif()
 endif()
 
 if(INGINE_BUILD_TESTS)

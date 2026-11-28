@@ -1,0 +1,159 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer TmpInBuf {
+  float data[];
+} tmp_buf;
+
+layout(std430, binding = 1) readonly buffer RoutBuf {
+  uint data[];
+} rout_buf;
+
+layout(std430, binding = 2) readonly buffer ExpertsBuf {
+  int data[];
+} exp_buf;
+
+layout(std430, binding = 3) writeonly buffer OutBuf {
+  uint data[];
+} out_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint num_experts;
+  uint num_selected;
+  uint rows;
+  uint cols;
+  uint out_mode;         // 0 = FP32, 1 = BF16, 2 = FP16
+  uint tmp_word_off;
+  uint rout_byte_off;
+  uint exp_word_off;
+  uint out_word_off;
+  uint out_sel_offset;
+  uint use_expert_override;
+  uint expert_override;
+} pc;
+
+shared float s_cols[8 * 128];  // 4 KiB (even 8 columns guarantees conflict-free 16-bit word packing)
+
+float fp16_bits_to_float(uint h) {
+  uint s = (h & 0x8000u) << 16u;
+  uint e = (h >> 10u) & 0x1fu;
+  uint m = h & 0x03ffu;
+  uint w = 0u;
+  if (e == 0u) {
+    if (m == 0u) {
+      w = s;
+    } else {
+      uint shift = 0u;
+      uint mm = m;
+      for (int it = 0; it < 11; ++it) {
+        if ((mm & 0x0400u) != 0u) break;
+        mm <<= 1u;
+        ++shift;
+      }
+      w = s | ((113u - shift) << 23u) | ((mm & 0x03ffu) << 13u);
+    }
+  } else if (e == 31u) {
+    w = s | 0x7f800000u | (m << 13u);
+  } else {
+    w = s | ((e + 112u) << 23u) | (m << 13u);
+  }
+  return uintBitsToFloat(w);
+}
+
+uint float_to_bf16_bits_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return (w >> 16u) | 0x40u;
+  return ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+uint read_rout_u16(uint byte_addr) {
+  uint w = rout_buf.data[byte_addr >> 2u];
+  return (w >> ((byte_addr & 3u) * 8u)) & 0xffffu;
+}
+
+uint encode16(float f) {
+  return (pc.out_mode == 1u) ? float_to_bf16_bits_rn(f) : float_to_fp16_bits_sat(f);
+}
+
+void main() {
+  uint c_blk = gl_WorkGroupID.x;
+  uint r_blk = gl_WorkGroupID.y;
+  uint sel = gl_WorkGroupID.z;
+  uint tid = gl_LocalInvocationID.x;
+
+  if (c_blk >= pc.cols / 8u || r_blk >= pc.rows / 128u || sel >= pc.num_selected) {
+    return;
+  }
+
+  uint e = (pc.use_expert_override != 0u) ? pc.expert_override : uint(exp_buf.data[pc.exp_word_off + sel]);
+  if (e >= pc.num_experts) return;
+
+  uint out_sel = pc.out_sel_offset + sel;
+  uint r_base = r_blk * 128u;
+  uint c_base = c_blk * 8u;
+
+  for (uint c = 0u; c < 8u; ++c) {
+    uint src_idx = pc.tmp_word_off + ((out_sel * pc.rows + r_base + tid) * pc.cols + c_base + c);
+    s_cols[c * 128u + tid] = tmp_buf.data[src_idx];
+  }
+  barrier();
+
+  for (uint h = 1u; h < 128u; h <<= 1u) {
+    for (uint k = tid; k < 512u; k += 128u) {
+      uint c = k >> 6u;
+      uint b = k & 63u;
+      uint idx0 = ((b & ~(h - 1u)) << 1u) | (b & (h - 1u));
+      uint idx1 = idx0 + h;
+      float va = s_cols[c * 128u + idx0];
+      float vb = s_cols[c * 128u + idx1];
+      s_cols[c * 128u + idx0] = va + vb;
+      s_cols[c * 128u + idx1] = va - vb;
+    }
+    barrier();
+  }
+
+  float rout_val = fp16_bits_to_float(read_rout_u16(pc.rout_byte_off + (e * pc.rows + r_base + tid) * 2u));
+  float inv_sqrt128 = 0.08838834764831844296;
+  float scale = rout_val * inv_sqrt128;
+
+  uint row_idx = r_base + tid;
+  uint elem_row_base = (out_sel * pc.rows + row_idx) * pc.cols + c_base;
+  if (pc.out_mode == 0u) {
+    for (uint c = 0u; c < 8u; ++c) {
+      out_buf.data[pc.out_word_off + elem_row_base + c] = floatBitsToUint(s_cols[c * 128u + tid] * scale);
+    }
+  } else {
+    uint word_row_base = pc.out_word_off + (elem_row_base >> 1u);
+    for (uint p = 0u; p < 4u; ++p) {
+      uint lo = encode16(s_cols[(2u * p) * 128u + tid] * scale);
+      uint hi = encode16(s_cols[(2u * p + 1u) * 128u + tid] * scale);
+      out_buf.data[word_row_base + p] = lo | (hi << 16u);
+    }
+  }
+}

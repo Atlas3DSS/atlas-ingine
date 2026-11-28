@@ -1,0 +1,52 @@
+#version 450
+
+// M==1 short 4-tap depthwise conv for attention output (H=2304).
+// Exact match to portable_static_conv in portable_ops.cpp.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer InBuf {
+  float data[];
+} in_buf;
+
+layout(std430, binding = 1) readonly buffer ConvWBuf {
+  float data[];
+} cw_buf;
+
+layout(std430, binding = 2) buffer ConvStateBuf {
+  float data[];
+} cs_buf;
+
+layout(std430, binding = 3) writeonly buffer StateBuf {
+  float data[];
+} state_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint in_word_off;
+  uint cw_word_off;
+  uint cs_word_off;
+  uint out_slot;
+} pc;
+
+void main() {
+  uint c = gl_GlobalInvocationID.x;
+  if (c >= 2304u) return;
+
+  float x = in_buf.data[pc.in_word_off + c];
+  uint cs0 = pc.cs_word_off + c;
+  uint cs1 = pc.cs_word_off + 2304u + c;
+  uint cs2 = pc.cs_word_off + 4608u + c;
+  float s0 = cs_buf.data[cs0];
+  float s1 = cs_buf.data[cs1];
+  float s2 = cs_buf.data[cs2];
+
+  uint wbase = pc.cw_word_off + c * 4u;
+  float y = (cw_buf.data[wbase + 0u] * s0 +
+             cw_buf.data[wbase + 1u] * s1 +
+             cw_buf.data[wbase + 2u] * s2 +
+             cw_buf.data[wbase + 3u] * x + x) * 0.44721359549995793928;
+
+  cs_buf.data[cs0] = s1;
+  cs_buf.data[cs1] = s2;
+  cs_buf.data[cs2] = x;
+  state_buf.data[pc.out_slot * 2304u + c] = y;
+}

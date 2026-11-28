@@ -4,6 +4,7 @@
 // HostRegion and MappedHostBuffer sections adapted from host_memory.cpp (fngine, Apache-2.0).
 
 #include "core/arena.h"
+#include "core/arm64_caps.h"
 #include "core/hal.h"
 #include "core/host_memory.h"
 #include "core/hugepage.h"
@@ -193,6 +194,14 @@ void DeviceBuffer::copy_to_host(void* destination, std::size_t count, std::size_
   require_range(byte_offset, count, "device-to-host copy");
   if (count == 0) return;
   std::memcpy(destination, static_cast<const std::uint8_t*>(p) + byte_offset, count);
+}
+
+void DeviceBuffer::flush_host_writes(std::size_t count, std::size_t byte_offset) const {
+  require_range(byte_offset, count, "flush_host_writes");
+}
+
+void DeviceBuffer::invalidate_host_reads(std::size_t count, std::size_t byte_offset) const {
+  require_range(byte_offset, count, "invalidate_host_reads");
 }
 
 void DeviceBuffer::require_range(std::size_t byte_offset, std::size_t count, const char* operation) const {
@@ -549,6 +558,7 @@ const char* backend_name(BackendKind kind) noexcept {
     case BackendKind::Hip: return "hip";
     case BackendKind::Mlx: return "mlx";
     case BackendKind::Sycl: return "sycl";
+    case BackendKind::Vulkan: return "vulkan";
   }
   return "unknown";
 }
@@ -576,6 +586,12 @@ DeviceCaps query_device_caps(int device_id) {
   caps.supports_wmma_or_xmx = false;
   caps.prefers_direct_device_alloc = false;
   caps.unified_memory = true;
+  const Arm64Caps a64 = query_arm64_caps();
+  caps.has_arm64_dotprod = a64.dotprod;
+  caps.has_arm64_i8mm = a64.i8mm;
+  caps.has_arm64_bf16 = a64.bf16;
+  caps.has_arm64_fp16 = a64.fp16;
+  caps.kleidiai_enabled = a64.kleidiai_compiled && a64.bf16;
   return caps;
 }
 

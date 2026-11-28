@@ -36,6 +36,10 @@ public:
     // accesses to the destination range.
     void copy_from_host(const void* source, std::size_t count, std::size_t byte_offset = 0);
     void copy_to_host(void* destination, std::size_t count, std::size_t byte_offset = 0) const;
+    // Visibility hooks for direct host writes/reads on persistently mapped unified buffers (Vulkan/CPU).
+    // No-op on coherent unified memory and CPU; flushes/invalidates non-coherent Vulkan ranges.
+    void flush_host_writes(std::size_t count, std::size_t byte_offset = 0) const;
+    void invalidate_host_reads(std::size_t count, std::size_t byte_offset = 0) const;
 
     // Raw access is intentional: Tensor and Weight are non-owning views.
     void* p           = nullptr;

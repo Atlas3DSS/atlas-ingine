@@ -9,7 +9,8 @@
 #include "core/dtype.h"
 
 #ifndef INGINE_BACKEND_CUDA
-#if defined(INGINE_BACKEND_CPU) || defined(INGINE_BACKEND_HIP) || defined(INGINE_BACKEND_MLX) || defined(INGINE_BACKEND_SYCL)
+#if defined(INGINE_BACKEND_CPU) || defined(INGINE_BACKEND_VULKAN) || defined(INGINE_BACKEND_HIP) || \
+    defined(INGINE_BACKEND_MLX) || defined(INGINE_BACKEND_SYCL)
 #define INGINE_BACKEND_CUDA 0
 #else
 #define INGINE_BACKEND_CUDA 1

@@ -97,6 +97,12 @@ public:
 
     // Reads `bytes` bytes at absolute file offset `offset` into host memory (pread loop).
     void read_range(std::uint64_t offset, std::uint64_t bytes, void* dst) const;
+    // Switches the underlying fd from sequential readahead to random access (POSIX_FADV_RANDOM)
+    // and optionally opens an O_DIRECT fd for page-cache-bypassing random bulk reads.
+    void configure_random_access(bool try_odirect = true) noexcept;
+    // Reads `bytes` bytes at `offset` using aligned O_DIRECT pread when enabled (transparently
+    // falling back to read_range() if O_DIRECT is unavailable or unsupported on the filesystem).
+    void read_range_direct(std::uint64_t offset, std::uint64_t bytes, void* dst) const;
     void read(const SafetensorsTensor& tensor, void* dst) const;
     [[nodiscard]] std::vector<std::byte> read(std::string_view name) const;
 
@@ -114,6 +120,7 @@ private:
     int fd_                    = -1;
     std::unique_ptr<WeightPack> pack_;
     SafetensorsFileStat open_stat_{};
+    int direct_fd_             = -1;
     std::uint64_t file_size_   = 0;
     std::uint64_t data_offset_ = 0;
     std::map<std::string, std::string> metadata_;

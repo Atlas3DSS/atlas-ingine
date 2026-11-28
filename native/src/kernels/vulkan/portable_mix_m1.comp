@@ -1,0 +1,229 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// M==1 residual-block softmax mixer + optional RMSNorm->ActT encoder (H=2304).
+// Track 2 Iter 7: 64-thread single-wave WG (1 full Adreno 750 subgroup -> ZERO workgroup
+// barriers and ZERO shared memory for all reductions and ActT pair packing on sg >= 64!),
+// using 9x coalesced vec4 loads per thread (64 * 36 = 2304).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer StateBuf {
+  vec4 data[];
+} state_buf;
+
+layout(std430, binding = 1) readonly buffer QueryBuf {
+  vec4 data[];
+} q_buf;
+
+layout(std430, binding = 2) readonly buffer NormWBuf {
+  vec4 data[];
+} nw_buf;
+
+layout(std430, binding = 3) writeonly buffer OutActBuf {
+  uvec2 data[];
+} out_act;
+
+layout(push_constant) uniform PushConsts {
+  uint nblocks;       // 0..4
+  uint blk0;
+  uint blk1;
+  uint blk2;
+  uint blk3;
+  uint base_slot;     // 0xffffffffu if null
+  uint write_slot;    // 0xffffffffu if null
+  uint partial_slot;  // 0xffffffffu if null
+  uint Q;             // 1..4
+  uint skip;          // 0 or 1
+  uint out_f32_slot;  // 0xffffffffu if null
+  uint write_act;     // 0 or 1
+  uint act_mode;      // 1 = BF16, 2 = FP16
+  uint q_word_off;    // in floats (multiple of 4)
+  uint nw_word_off;   // in floats (multiple of 4)
+  uint out_act_word_off;  // in uint32s (multiple of 2)
+} pc;
+
+shared float s_sg[8];
+
+const uint kNullSlot = 0xffffffffu;
+const float kEps = 1e-6;
+const float kInvSqrtH = 1.0 / 48.0;
+
+uint float_to_bf16_bits_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return (w >> 16u) | 0x40u;
+  return ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+uint encode16(float f) {
+  return (pc.act_mode == 1u) ? float_to_bf16_bits_rn(f) : float_to_fp16_bits_sat(f);
+}
+
+uvec2 encode_vec4(vec4 v) {
+  return uvec2(
+      encode16(v.x) | (encode16(v.y) << 16u),
+      encode16(v.z) | (encode16(v.w) << 16u));
+}
+
+float wg_sum64(float v, uint tid) {
+  v += subgroupShuffleXor(v, 4u);
+  v += subgroupShuffleXor(v, 2u);
+  v += subgroupShuffleXor(v, 1u);
+  if (gl_SubgroupSize >= 64u) {
+    v += subgroupShuffleXor(v, 32u);
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    return v;
+  }
+  if ((tid & 7u) == 0u) s_sg[tid >> 3u] = v;
+  barrier();
+  float tot = ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) +
+              ((s_sg[4] + s_sg[5]) + (s_sg[6] + s_sg[7]));
+  barrier();
+  return tot;
+}
+
+uint get_blk(uint i) {
+  if (i == 0u) return pc.blk0;
+  if (i == 1u) return pc.blk1;
+  if (i == 2u) return pc.blk2;
+  return pc.blk3;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  // 2304 floats = 576 vec4s = 9 vec4s per thread.
+  vec4 nw_reg[9];
+  for (uint k = 0u; k < 9u; ++k) {
+    uint c4 = tid + k * 64u;
+    vec4 v = vec4(0.0);
+    if (pc.base_slot != kNullSlot) v += state_buf.data[pc.base_slot * 576u + c4];
+    if (pc.write_slot != kNullSlot) v += state_buf.data[pc.write_slot * 576u + c4];
+    nw_reg[k] = v;
+    if (pc.partial_slot != kNullSlot) {
+      state_buf.data[pc.partial_slot * 576u + c4] = v;
+    }
+  }
+
+  if (pc.skip != 0u) {
+    if (pc.out_f32_slot != kNullSlot) {
+      for (uint k = 0u; k < 9u; ++k) {
+        state_buf.data[pc.out_f32_slot * 576u + tid + k * 64u] = nw_reg[k];
+      }
+    }
+    if (pc.write_act != 0u) {
+      float ss_p = 0.0;
+      for (uint k = 0u; k < 9u; ++k) ss_p += dot(nw_reg[k], nw_reg[k]);
+      float rinv = inversesqrt(wg_sum64(ss_p, tid) / 2304.0 + kEps);
+      uint nw_v4 = pc.nw_word_off >> 2u;
+      uint out_u2 = pc.out_act_word_off >> 1u;
+      for (uint k = 0u; k < 9u; ++k) {
+        uint c4 = tid + k * 64u;
+        out_act.data[out_u2 + c4] = encode_vec4(nw_reg[k] * rinv * nw_buf.data[nw_v4 + c4]);
+      }
+    }
+    return;
+  }
+
+  float rinv[5];
+  for (uint i = 0u; i < pc.nblocks; ++i) {
+    uint bbase = get_blk(i) * 576u;
+    float ss_p = 0.0;
+    for (uint k = 0u; k < 9u; ++k) {
+      vec4 v = state_buf.data[bbase + tid + k * 64u];
+      ss_p += dot(v, v);
+    }
+    rinv[i] = inversesqrt(wg_sum64(ss_p, tid) / 2304.0 + kEps);
+  }
+  {
+    float ss_p = 0.0;
+    for (uint k = 0u; k < 9u; ++k) ss_p += dot(nw_reg[k], nw_reg[k]);
+    rinv[pc.nblocks] = inversesqrt(wg_sum64(ss_p, tid) / 2304.0 + kEps);
+  }
+
+  uint ns = pc.nblocks + 1u;
+  uint q_v4_base = pc.q_word_off >> 2u;
+  uint nw_v4_base = pc.nw_word_off >> 2u;
+  uint out_u2_base = pc.out_act_word_off >> 1u;
+
+  for (uint q = 0u; q < pc.Q; ++q) {
+    uint qbase = q_v4_base + q * 576u;
+    float logits[5];
+    for (uint i = 0u; i < pc.nblocks; ++i) {
+      uint bbase = get_blk(i) * 576u;
+      float dp = 0.0;
+      for (uint k = 0u; k < 9u; ++k) {
+        uint c4 = tid + k * 64u;
+        dp += dot(q_buf.data[qbase + c4], state_buf.data[bbase + c4]);
+      }
+      logits[i] = wg_sum64(dp, tid) * rinv[i] * kInvSqrtH;
+    }
+    {
+      float dp = 0.0;
+      for (uint k = 0u; k < 9u; ++k) {
+        uint c4 = tid + k * 64u;
+        dp += dot(q_buf.data[qbase + c4], nw_reg[k]);
+      }
+      logits[pc.nblocks] = wg_sum64(dp, tid) * rinv[pc.nblocks] * kInvSqrtH;
+    }
+
+    float mx = logits[0];
+    for (uint i = 1u; i < ns; ++i) mx = max(mx, logits[i]);
+    float den = 0.0;
+    for (uint i = 0u; i < ns; ++i) {
+      logits[i] = exp(logits[i] - mx);
+      den += logits[i];
+    }
+    float weights[5];
+    for (uint i = 0u; i < ns; ++i) weights[i] = logits[i] / den;
+
+    vec4 mixed[9];
+    for (uint k = 0u; k < 9u; ++k) {
+      uint c4 = tid + k * 64u;
+      vec4 acc = weights[pc.nblocks] * (nw_reg[k] * rinv[pc.nblocks]);
+      for (uint i = 0u; i < pc.nblocks; ++i) {
+        acc += weights[i] * (state_buf.data[get_blk(i) * 576u + c4] * rinv[i]);
+      }
+      mixed[k] = acc;
+      if (pc.out_f32_slot != kNullSlot) {
+        state_buf.data[(pc.out_f32_slot + q) * 576u + c4] = acc;
+      }
+    }
+
+    if (pc.write_act != 0u) {
+      float ss_p = 0.0;
+      for (uint k = 0u; k < 9u; ++k) ss_p += dot(mixed[k], mixed[k]);
+      float rinv_m = inversesqrt(wg_sum64(ss_p, tid) / 2304.0 + kEps);
+      uint nw_q = nw_v4_base + q * 576u;
+      uint out_q = out_u2_base + q * 576u;
+      for (uint k = 0u; k < 9u; ++k) {
+        uint c4 = tid + k * 64u;
+        out_act.data[out_q + c4] = encode_vec4(mixed[k] * rinv_m * nw_buf.data[nw_q + c4]);
+      }
+    }
+  }
+}

@@ -1,0 +1,172 @@
+#version 450
+
+// Low-SMEM EXL3 MoE down shader consuming pre-FWHT transformed a_hat (1,024 B SMEM for max wave occupancy).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer AHatBuf { float data[]; } ahat_buf;
+layout(std430, binding = 1) readonly buffer IdxBuf { int data[]; } idx_buf;
+layout(std430, binding = 2) readonly buffer CodesBuf { uint data[]; } codes_buf;
+layout(std430, binding = 3) readonly buffer RoutBuf { uint data[]; } rout_buf;
+layout(std430, binding = 4) writeonly buffer WsBuf { float data[]; } ws_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint bits;
+  uint M;
+  uint top_k;
+  uint hidden_size;
+  uint inter_size;
+  uint num_experts;
+  uint act_mode;
+  uint ahat_word_off;
+  uint idx_word_off;
+  uint codes_byte_off;
+  uint rout_byte_off;
+  uint ws_word_off;
+  uint single_slot_mode;
+  uint target_slot;
+  uint expert_override;
+} pc;
+
+shared float s_x[128];
+shared float s_y[128];
+
+float fp16_bits_to_float(uint h) { return unpackHalf2x16(h & 0xffffu).x; }
+float bf16_bits_to_float(uint b) { return uintBitsToFloat((b & 0xffffu) << 16u); }
+
+uint float_to_bf16_bits_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return (w >> 16u) | 0x40u;
+  return ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+float round_act(float f) {
+  if (pc.act_mode == 1u) return bf16_bits_to_float(float_to_bf16_bits_rn(f));
+  if (pc.act_mode == 2u) return fp16_bits_to_float(float_to_fp16_bits_sat(f));
+  return f;
+}
+
+uint read_rout_u16(uint byte_addr) {
+  uint w = rout_buf.data[byte_addr >> 2u];
+  return (w >> ((byte_addr & 3u) * 8u)) & 0xffffu;
+}
+
+float decode_mcg(uint st16) {
+  uint p = st16 * 0xCBAC1FEDu;
+  uint u = (p & 0x8fff8fffu) ^ 0x3b603b60u;
+  vec2 v = unpackHalf2x16(u);
+  uint w = floatBitsToUint(v.x + v.y);
+  return uintBitsToFloat((w + 0x0fffu + ((w >> 13u) & 1u)) & 0xffffe000u);
+}
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint slot = (pc.single_slot_mode != 0u) ? pc.target_slot : gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+
+  if (blk >= pc.hidden_size / 128u || slot >= pc.M * pc.top_k) return;
+  uint e = (pc.single_slot_mode != 0u) ? pc.expert_override : uint(idx_buf.data[pc.idx_word_off + slot]);
+  if (e >= pc.num_experts) return;
+
+  uint nw = 8u * pc.bits;
+  uint nt_rows = pc.hidden_size / 16u;
+  uint kt_tiles = pc.inter_size / 16u;
+  uint exp_code_words = nt_rows * kt_tiles * nw;
+  uint code_exp_word = (pc.codes_byte_off >> 2u) + e * exp_code_words;
+
+  uint nt = blk * 8u + (tid >> 4u);
+  uint g = tid & 7u;
+  uint half_i = (tid >> 3u) & 1u;
+
+  uint pre_packed[4];
+  for (uint ti = 0u; ti < 4u; ++ti) {
+    uint lane = (g << 2u) | ti;
+    uint bit_off = (lane * 8u + half_i * 4u + 257u) * pc.bits - 16u;
+    uint q = bit_off >> 5u;
+    uint w0 = (q >= nw) ? (q - nw) : q;
+    uint w1 = (w0 + 1u == nw) ? 0u : (w0 + 1u);
+    uint sh = bit_off & 31u;
+    pre_packed[ti] = w0 | (w1 << 8u) | (sh << 16u);
+  }
+  uint sh_b1 = 16u - pc.bits;
+  uint sh_b2 = 16u - 2u * pc.bits;
+  uint sh_b3 = 16u - 3u * pc.bits;
+
+  float acc = 0.0;
+  uint ahat_slot_base = pc.ahat_word_off + slot * pc.inter_size;
+  uint i_blocks = pc.inter_size / 128u;
+  uint row_base = code_exp_word + nt * kt_tiles * nw;
+
+  for (uint cb = 0u; cb < i_blocks; ++cb) {
+    s_x[tid] = ahat_buf.data[ahat_slot_base + cb * 128u + tid];
+    barrier();
+    uint t_w_cb = row_base + cb * 8u * nw;
+
+    for (uint kt_l = 0u; kt_l < 8u; ++kt_l) {
+      uint t_w = t_w_cb + kt_l * nw;
+      uint kx_base = kt_l * 16u;
+      for (uint ti = 0u; ti < 4u; ++ti) {
+        uint pk = pre_packed[ti];
+        uint w0 = pk & 0xffu;
+        uint w1 = (pk >> 8u) & 0xffu;
+        uint sh = pk >> 16u;
+        uint rsh = 32u - sh;
+
+        uint raw0 = codes_buf.data[t_w + w0];
+        uint raw1 = codes_buf.data[t_w + w1];
+        uint win = (sh == 0u) ? raw0 : ((raw0 << sh) | (raw1 >> rsh));
+
+        uint k_base = kx_base + ti * 2u;
+        vec4 xv = vec4(s_x[k_base + 0u], s_x[k_base + 1u], s_x[k_base + 8u], s_x[k_base + 9u]);
+        acc += dot(vec4(decode_mcg((win >> 16u) & 0xffffu), decode_mcg((win >> sh_b1) & 0xffffu),
+                        decode_mcg((win >> sh_b2) & 0xffffu), decode_mcg((win >> sh_b3) & 0xffffu)), xv);
+      }
+    }
+    barrier();
+  }
+
+  s_y[tid] = acc;
+  barrier();
+
+  for (uint h = 1u; h < 128u; h <<= 1u) {
+    if (tid < 64u) {
+      uint idx0 = ((tid & ~(h - 1u)) << 1u) | (tid & (h - 1u));
+      uint idx1 = idx0 + h;
+      float va = s_y[idx0];
+      float vb = s_y[idx1];
+      s_y[idx0] = va + vb;
+      s_y[idx1] = va - vb;
+    }
+    barrier();
+  }
+
+  float inv_sqrt128 = 0.08838834764831844296;
+  uint out_c = blk * 128u + tid;
+  float r_out = fp16_bits_to_float(read_rout_u16(pc.rout_byte_off + (e * pc.hidden_size + out_c) * 2u));
+  float y = round_act(s_y[tid] * inv_sqrt128 * r_out);
+  ws_buf.data[pc.ws_word_off + slot * pc.hidden_size + out_c] = y;
+}
