@@ -1,9 +1,14 @@
 {
   "blend3_qwen_ink_ds41_confirm160_postseal_report.json": "b4d0fdf1905fca46866338f88836c4889af6a23d355fd87fd14d938258dcbe89",
+  "controlled_spectral_audit_report.json": "1cecbd24be613c93d46ce3fdbc2b7aac58972c009662ce8ba3fff155b1efd727",
   "flux2_dev_singleton_siglip2_parity.json": "29b33e707e50b1bb6b781657d87c3b2f41af61a1f65d072ec19b2a26389d1368",
   "h3_confirm160_report.json": "5dace34769350d7d40255b0b9922d4c19ecf867e48d7fde8dfdf90731714e05d",
   "nplus1_2way_plus_stress_nplus1_scaling_report.json": "924f3c903d8363ead9cc09ecbc6e2d06ad115329b46b9a103c201564f74ece47",
   "nplus1_real_3way_nplus1_scaling_report.json": "38591372a88502ac9de104a0f5a6323bf4344f014db0abaabb247b3f709e1872",
+  "phase0_adversarial_falsification_report.json": "a64d3fbe7f9552c2ce13a34efd5bae0f2cd72284611e59485c6762c44ec8f594",
+  "phase1_f1a_qwen16_report.json": "e3c0477b0d78bbe03b845da4ef3682a9524d282d2766c581c9bfdbe7574f0b35",
+  "phase1_f4_non_h3_report.json": "9e00b6183005ba85928e931c04228101e41bc0a7f4282c370adb5bb10d979bb6",
+  "phase1_followon_perlayer_20k_report.json": "36b7c0157e270c173679e8356445a9c1661748432775bb6c19c31fb8375ca992",
   "qwen38_h3_confirm160_report.json": "8011cca2565a64810bef15fea19386707bce743bb23b64daf473009e6444591a",
   "wave_b_blackwell_parity_summary.json": "756c5a179cf99cc0660acec5abdd5cdf192880ba6eb6b86512e3894fff2c9e20"
 }

@@ -1,21 +1,24 @@
 # Addendum: Manifold Rigidity and Spectral Geometry Across Biological Connectomes, Humanoid Whole-Body Control, and Atlas Omni Bridges
 
-**Status:** Verified Zero-GPU Measurement Addendum (`$0.00` GPU cost; pure CPU FP64/FP32 verification)  
+**Status:** Revised Post-Control Audit Verdict (`2026-11-28`; `$0.00` GPU cost, `1,005 s` exact FP64 CPU re-audit — both spectral-band / H3-ridge claims **rejected**, bilateral retrieval & `H2` concentration **retained**)  
 **Parent Paper:** *Zero-Gradient Omni-Modal Grafting: Closed-Form Linear Bridges, Failure Boundaries, and Multi-Donor Blends* (`v0.9.3`)  
 **Author:** William Joseph Tatum (Monkey), `Atlas3DSS`  
-**Date:** 2026-11-27
+**Date:** 2026-11-28
 
 ---
 
-![Can You Just Rotate One Brain Into Another? Biology vs. Robots vs. Atlas AI](figures/fig_addendum_bio_robotics_manifolds.png)
+![Controlled Audit Results: Biological Bilateral Isometry, H2 Weight Concentration, and Rejected Spectral Claims](figures/fig_addendum_bio_robotics_manifolds.png)
 
-## 1. Main Measurements
+## 1. Main Measurements & Post-Control Audit Verdict
 
-Comparing linear bridge geometry across a complete biological central-brain connectome (`fernandofernandes/fly-connectome-49k`, `49,393` neurons, `9,050,172` signed synapses), a deployed humanoid whole-body control RL policy (`nvidia/agile_wbc_unitree_h2`, `agile_velocity.onnx`, `14`-DoF MLP, `743,142 B`), and Atlas Omni's frozen FP64 Plato's Keys (`MiniMax-H3` video/eyes, `Qwen3-TTS` mouth, `YuE2-3B` music) exposes two concrete structural properties and two clean nulls:
+A preregistered exact-FP64 controlled audit (`spectral-hourglass-controlled-audit/v1`, `1,005 s` CPU) re-evaluated the four claims in the initial draft against shape-normalized Gaussian baselines, mean-component removal, sample-size refits, and shuffled-pair maps:
 
-1. **Within-domain maps are near-rigid orthogonal rotations; cross-modal Brain → Video maps are heavily anisotropic rescalings.** On `1,580` held-out *Drosophila* bilateral cell types, pure orthogonal Procrustes retains `99.1%` of unconstrained Ridge `R²` (`0.7919` vs `0.7990`; Top-1 retrieval `91.90%` vs `92.34%`, `1,458×` over `0.063%` chance). Between two independent language trunks (`Inkling-2-Mini → Qwen3.8-27B`, `160` `val_dev` prompts), orthogonal Procrustes retains `85.9%` of Ridge `R²` (`0.5497` vs `0.6400`). In contrast, mapping frozen language trunks into `MiniMax-H3` video-conditioning space collapses under rigid rotation: Procrustes retains only `17.7%` (`Inkling → H3`, `R² = 0.1628` vs `0.9181`) and `17.9%` (`Qwen3.8 → H3`, `R² = 0.1667` vs `0.9324`) of centered variance, even though uncentered cosine remains `0.9948–0.9949` due to a dominant shared mean vector.
-2. **Motor control and speech bridges share a mid-rank flat spectral hourglass distinct from visual diffusion and polyphonic music.** Sensory inputs start narrow (`Fly cb_sensory PR = 6.48`; `Unitree H2 W0 PR = 8.85`), expand into a flat mid-rank motor integration space (`Fly descending_neuron PR = 44.22`, `top10 = 36.1%`; `Unitree H2 W1/W2 PR = 38.60–45.53`, `top10 = 37.7%–41.3%`, `flat32 = 0.471–0.562`; `DeepSeek-V4.1 → Qwen3-TTS Mouth PR = 46.81`, `top10 = 35.5%`, `flat32 = 0.605`; `Qwen3.8 → Qwen3-TTS Mouth PR = 65.80`, `flat32 = 0.704`), and re-compress at actuators (`Unitree H2 W3 PR = 8.96`). By contrast, all three `LLM → MiniMax-H3` visual keys are ultra-spiked (`PR = 1.16–4.02`, `top1 = 42.6%–90.2%`, `flat32 = 0.058–0.131`), while polyphonic music (`Qwen3.8 → YuE2`) demands an order of magnitude wider flat bandwidth (`PR = 417.32`, `eff_rank = 742.04`, `r80 = 495`).
-3. **Two explicit nulls bound these claims.** Routing frozen `Inkling-2-Mini` embeddings through `1–3` hops of the static signed *Drosophila* connectome `W_fly` versus a degree- and weight-preserving rewired null `W_rewired` on the `800`-prompt H3 benchmark produces zero gain (`hop_1` cosine `0.998280` vs `0.998279`, `delta = +1e-6`; `hop_3` `delta = 0.000000`). Predicting 3D soma coordinates from the synaptic spectral embedding over `9,143` neurons from disjoint cell types yields `R² = +0.1309` (`median_err = 160.31 µm` vs `172.99 µm` mean baseline).
+| Claim from Initial 2026-11-27 Draft | Audit Verdict (`2026-11-28`) | Quantitative Evidence |
+|---|---|---|
+| `Fly`, `Unitree H2`, and `Qwen3-TTS Mouth` share a `PR 39–66` spectral "hourglass" band | **DOES NOT SURVIVE** | Fails shape normalization (`Fly` = `1.05×` random Gaussian; `H2` layers = `0.07–0.71×`; `Mouth` = `0.002–0.035×`), mixes graph embeddings / raw network weights / ridge maps, shuffled image controls also land in/near `PR 31–110`, and polyphonic music spans `52.5` (`DeepSeek`) to `417.3` (`Qwen3.8`). |
+| `LLM -> MiniMax-H3` visual maps form an ultra-narrow `PR 1.2–5.5` "ridge" | **DOES NOT SURVIVE** | The leading singular direction aligns almost purely with the saved constant `target_mean` vector (`cos = 0.9865–0.9872`). Removing that single rank-1 offset jumps full-FP64 `PR` to `253–388`, matching five non-H3 image models (`Qwen-Image-2.1` `127`, `Z-Image-Turbo` `309`, `FLUX.2 klein` `487`, `FLUX.3 klein` `590`, `Krea-2` `592`). |
+| `Unitree H2` RL policy weights are compressed vs random matrices | **SURVIVES (with caveat)** | Layer `W0 [256×255]` has `PR = 8.85` vs `127.51` mean (`126.34` 1st percentile) across `1,000` same-shape Gaussian draws (`14.41×` lower, `0/1000`, per-layer Monte Carlo `p = 0.001`; all 4 layers below every Gaussian draw). Caveat: comparison is against Gaussian matrices (network's own untrained initialization is not on disk) and layers belong to one trained net (per-layer `p` values are not independent). |
+| `Fly Left -> Right` bridge recovers bilateral cell-type identity | **SURVIVES** | On `1,580` unseen *Drosophila* bilateral types: `92.34%` Top-1 retrieval (`0.00%` shuffled null) and `99.1%` orthogonal Procrustes `R²` retention (`0.7919` vs `0.7990`), paired with two clean nulls (static `W_fly` hops `delta = +1e-6 / 0.000`, 3D soma coordinates `R² = +0.1309`). |
 
 ---
 
@@ -59,30 +62,40 @@ Breaking down the same held-out `1,580` types by biological superclass shows rig
 
 ---
 
-## 4. Side-by-Side Spectral Geometry: Biological Connectome vs. Unitree H2 WBC vs. Atlas Omni Keys
+## 4. Controlled Spectral Audit Results (`spectral-hourglass-controlled-audit/v1`)
 
-Each linear operator or representation block below is evaluated with the same singular-value diagnostics: Participation Ratio $\text{PR} = (\sum_i \sigma_i^2)^2 / \sum_i \sigma_i^4$, Shannon effective rank $\exp(-\sum_i p_i \ln p_i)$, top-1 and top-10 Frobenius energy fraction, rank needed for `80%` energy (`r80`), and top-32 spectral flatness $\text{mean}(\sigma_{1..32}) / \sigma_1$ (`1.0` = perfectly flat orthogonal block, `-> 0` = rank-1 spike).
+All spectra below were recomputed by exact full-matrix FP64 SVD (removing the draft's top-256 randomized SVD truncation artifact on large keys) and tested against shape-matched Marchenko–Pastur / random Gaussian draws ($N=1,000$ for `Unitree H2`), top-1 component removal, and prompt-shuffled fits:
 
-| System / Operator | Domain | Matrix Shape | Exact SVD | `PR` | Eff. Rank | Top-1 Energy | Top-10 Energy | `r80` | `flat32` |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| **Fly `cb_sensory`** | Bio Sensory | `[4096×256]` | Yes | `6.48` | `10.25` | — | `91.22%` | — | — |
-| **Fly `visual_projection`** | Bio Vision | `[4096×256]` | Yes | `16.15` | `27.77` | — | `66.10%` | — | — |
-| **Fly `descending_neuron`** | Bio Motor | `[1314×256]` | Yes | **`44.22`** | `62.49` | — | `36.12%` | — | — |
-| **Fly `Left → Right` Key** | Bio Bilateral Key | `[256×256]` | Yes | `134.60` | `183.03` | `2.97%` | `17.84%` | `140` | `0.6052` |
-| **Unitree H2 `W0` (Input)** | RL Humanoid WBC | `[256×255]` | Yes | **`8.85`** | `25.94` | `23.33%` | `68.05%` | `22` | `0.2711` |
-| **Unitree H2 `W1` (Hidden)** | RL Humanoid WBC | `[256×256]` | Yes | **`38.60`** | `78.84` | `8.30%` | `41.30%` | `59` | `0.4710` |
-| **Unitree H2 `W2` (Pre-Motor)** | RL Humanoid WBC | `[128×256]` | Yes | **`45.53`** | `70.03` | `6.28%` | `37.68%` | `49` | `0.5618` |
-| **Unitree H2 `W3` (14-Joint Head)** | RL Humanoid WBC | `[14×128]` | Yes | **`8.96`** | `10.73` | `19.65%` | `92.13%` | `7` | `0.5613` |
-| **`Qwen3.8 → H3` Single Tap** | Atlas Eyes/Video | `[5120×5120]` | Rand-256 | **`2.19`** | `10.63` | `55.29%` | `58.76%` | `216` | `0.0940` |
-| **`DeepSeek-V4.1 → H3` Single Tap** | Atlas Eyes/Video | `[5120×5120]` | Rand-256 | **`1.16`** | `1.88` | `90.24%` | `91.15%` | `1` | `0.0582` |
-| **`Ling-3.2-air → H3` Single Tap** | Atlas Eyes/Video | `[2560×5120]` | Rand-256 | **`4.02`** | `28.45` | `42.62%` | `49.17%` | `174` | `0.1309` |
-| **`Inkling → Qwen3-TTS` (`W_dig2`)** | Atlas Mouth (Prosody) | `[9216×4096]` | Rand-256 | `5.79` | `5.89` | `20.57%` | `100.00%` | `5` | `0.1680` |
-| **`DeepSeek-V4.1 → Qwen3-TTS` (`W_inst`)** | Atlas Mouth (Speech) | `[20480×2048]` | Yes | **`46.81`** | `63.71` | `5.77%` | `35.54%` | `42` | `0.6045` |
-| **`Qwen3.8 → Qwen3-TTS` (`W_inst`)** | Atlas Mouth (Speech) | `[20480×2048]` | Yes | **`65.80`** | `89.74` | `3.66%` | `28.02%` | `58` | `0.7039` |
-| **`DeepSeek-V4.1 → YuE2` (`W_yue2`)** | Atlas Music | `[20480×2048]` | Yes | `52.47` | `133.85` | `10.76%` | `28.68%` | `110` | `0.3425` |
-| **`Qwen3.8 → YuE2` (`W_yue2`)** | Atlas Music | `[20480×2048]` | Yes | **`417.32`** | `742.04` | `1.20%` | `8.08%` | `495` | `0.6972` |
+### 4.1 Why the Visual "Ridge" (`PR 1.2–5.5`) Collapsed on Re-Audit
 
-*Note on `Inkling → Qwen3-TTS (W_dig2)`: this Packet C prosody key was trained specifically to transfer 4-class discrete prosody controls (urgency, pace, warmth, intonation), which explains why `100%` of its singular energy sits inside rank `10` (`r90 = 6`), whereas `Qwen3.8`/`DeepSeek-V4.1 → Qwen3-TTS (W_inst)` map full open-domain instruction conditioning.*
+| Map | Exact FP64 `PR` | `PR` After Removing Top-1 Component | `cos(u₁, target_mean)` | Shuffled-Pair `PR` | `PR / Gaussian Null` |
+|---|---:|---:|---:|---:|---:|
+| `Qwen3.8 -> MiniMax-H3` | `3.27` | **`388.0`** | `0.987` | — | `0.0013` |
+| `DeepSeek-V4.1 -> MiniMax-H3` | `1.23` | **`298.1`** | `0.987` | — | `0.0005` |
+| `Ling-3.2-air -> MiniMax-H3` | `5.47` | **`253.1`** | `0.987` | — | `0.0032` |
+| `Inkling -> Z-Image-Turbo` | `309.0` | `439.6` | `0.900` | `63.6` | `0.1542` |
+| `Inkling -> Qwen-Image-2.1` | `127.3` | `638.3` | `0.649` | `31.4` | `0.0449` |
+| `Inkling -> FLUX.2 klein 4B` | `487.0` | `598.2` | `0.661` | `106.3` | `0.1163` |
+| `Inkling -> FLUX.3 klein` | `589.9` | `705.3` | `0.779` | `109.7` | `0.0928` |
+| `Inkling -> Krea-2` | `592.1` | `751.5` | `0.808` | `105.9` | `0.0835` |
+
+*Finding:* `H3` visual keys place `43%–90%` of singular energy into a single component aligned (`0.987`) with `H3`'s large constant mean vector offset. Removing that single offset puts `H3` `PR` (`253–388`) directly alongside every other visual model (`127–592`).
+
+### 4.2 Why the Shared `PR 39–66` Hourglass Failed Shape Normalization & Sample-Size Controls
+
+| System / Map | Shape | Exact `PR` | Shape Gaussian Null `PR` | `PR / Gaussian` | Note |
+|---|---|---:|---:|---:|---|
+| `Fly Left -> Right` Key | `[256×256]` | `134.60` | `128.0` | **`1.052×`** | Indistinguishable from random full-rank orthogonal/Gaussian scaling |
+| `Unitree H2 W0` (Input) | `[256×255]` | **`8.85`** | `127.51` (`p01=126.34`) | **`0.069×`** | `14.41×` lower (`0/1000` Gaussian draws, per-layer Monte Carlo `p = 0.001`) |
+| `Unitree H2 W1` (Hidden) | `[256×256]` | `38.60` | `127.77` (`p01=126.64`) | `0.302×` | `0/1000` Gaussian draws (`p = 0.001`) |
+| `Unitree H2 W2` (Pre-Motor) | `[128×256]` | `45.53` | `85.13` (`p01=84.08`) | `0.534×` | `0/1000` Gaussian draws (`p = 0.001`) |
+| `Unitree H2 W3` (Head) | `[14×128]` | `8.96` | `12.55` (`p01=12.10`) | `0.710×` | `0/1000` Gaussian draws (`p = 0.001`) |
+| `Qwen3.8 -> Mouth (W_inst)` | `[20480×2048]` | `65.80` | `1861.8` | **`0.035×`** | Identical bytes to `W_text` (`use_split_heads = false`, one shared map) |
+| `DeepSeek-V4.1 -> Mouth (W_inst)` | `[20480×2048]` | `46.81` | `1861.8` | **`0.025×`** | `W_text` differs (`PR = 27.42`) |
+| `Inkling -> Mouth (W_inst / W_text / W_dig2)` | `[9216×2048..4096]` | `6.79 / 30.39 / 5.79` | `1675–2836` | **`0.002–0.018×`** | Rank-limited (`num_rank 109 / 57 / 6`) from 256 fit clips |
+| `DeepSeek-V4.1 / Qwen3.8 -> YuE2` | `[20480×2048]` | `52.47 / 417.32` | `1861.8` | `0.028× / 0.224×` | Polyphonic music spans an `8×` range across donors (`52` to `417`) |
+
+Sample-size sweeps (`n = 32..640`) show random targets follow `PR ≈ 0.55 * n` (`17` at `n=32` up to `145` at `n=256`), while shuffled-pair fits on unrelated images land in `31.4–109.7`. Thus raw `PR ≈ 39–66` reflects sample-count/target-offset geometry rather than a conserved biological/robotic/speech band.
 
 ---
 
@@ -95,31 +108,32 @@ Each linear operator or representation block below is evaluated with the same si
    - `W_rewired` null (`hop_1 / hop_2 / hop_3`): `cos = 0.998279 / 0.998280 / 0.998280`, `R² = 0.868495 / 0.868483 / 0.868477` (`delta_hop1 = +1e-6`, `delta_hop3 = 0.000000`).
    - Replacing raw readout with `W_fly` `hop_1` projected into the `256d` biological SVD basis dropped further to `cos = 0.997223`, `R² = 0.753778`.
 2. **Synaptic Topology → 3D Soma Coordinates (`Test 2`):** Fitting FP64 Ridge from the `256d` synaptic spectral embedding to 3D soma positions (`µm`) across `35,136` train neurons and evaluating on `9,143` neurons from strictly disjoint cell types yielded `R² = +0.1309` (`median_err = 160.31 µm`, `mean_err = 165.68 µm` vs `172.99 µm` mean baseline; `B0` shuffled `R² = -0.0013`). In insect brains, cell bodies sit on the outer rind while wiring specificity occurs inside interior neuropil arbors, so synaptic topology weakly constrains soma coordinates.
-3. **No Shared Latent Axis Claim:** Matching participation ratios across `Fly descending_neuron` (`44.22`), `Unitree H2 W2` (`45.53`), and `DeepSeek-V4.1 → Qwen3-TTS` (`46.81`) documents a shared **spectral regime** (effective dimensionality and eigenvalue flatness of motor/speech conditioning operators), not aligned semantic neurons across organisms or tasks.
+3. **Rejected Claims Kept Explicit:** Neither the `PR 39–66` shared-band hypothesis across Fly/Humanoid/Speech nor the narrow `H3` visual-ridge hypothesis survived shape-normalized Gaussian, shuffled-pair, or rank-1 mean-removal controls. Notice also that in `Qwen3.8 -> Mouth`, `W_inst` and `W_text` share identical bytes by design (`use_split_heads = false`) and must not be double-counted as two independent maps.
 
 ---
 
-## 6. Engineering Takeaways for Bridge Architecture
+## 6. Engineering Takeaways Verified After Audit
 
-1. **Match bridge parameterization to target anisotropy.** Same-modality bridges (bilateral connectome, Brain ↔ Brain) are near-orthogonal (`85.9%–99.1%` `R²` retention under rigid Procrustes) and tolerate tight orthogonal or low-bit quantization. Cross-modal `Brain → Video Diffusion` bridges (`17.7%–17.9%` rigid `R²` retention; `PR = 1.16–4.02`) require unconstrained per-axis scaling (FP64 Ridge or explicit SVD scale factors).
-2. **Budget bridge rank by target organ class.** Visual diffusion keys concentrate `43%–90%` of energy in the top mode (`PR = 1.2–4.0`), motor/speech keys spread evenly across `~40–70` modes (`PR = 39–66`, `r80 = 42–59`, `flat32 = 0.47–0.70`), and polyphonic music requires `~400+` flat modes (`PR = 417`, `r80 = 495`). Applying a single fixed low-rank cutoff across Eyes, Mouth, and Music either over-allocates Eyes or starves Music.
-3. **Never grade cross-modal bridges on uncentered cosine alone.** Whenever a target encoder has a strong shared mean vector (such as `MiniMax-H3`), rigid Procrustes reaches `0.9949` uncentered cosine while failing `82%` of centered variance (`R² = 0.1667`). Always pair cosine with centered `R²` and matched `B0` null controls.
+1. **Match bridge parameterization to target anisotropy (Retained).** Same-modality bridges (bilateral connectome, Brain ↔ Brain) are near-orthogonal (`85.9%–99.1%` `R²` retention under rigid Procrustes), whereas cross-modal `Brain → Video Diffusion` bridges (`17.7%–17.9%` rigid `R²` retention) require unconstrained per-axis scaling (FP64 Ridge or explicit SVD scale factors).
+2. **Never use raw `PR` or uncentered cosine without subtracting target mean offsets & checking random-shape nulls.** `MiniMax-H3`'s large constant `target_mean` creates both an illusory `0.995` rigid Procrustes cosine (`R² = 0.167`) and an illusory rank-1 `PR = 1.2–5.5` spike that disappears completely (`PR -> 253–388`) once top-1 is subtracted. Similarly, raw `PR` must be normalized against same-shape Gaussian / sample-count curves before comparing across matrices of different dimensions.
+3. **Budget rank on post-mean-centered full spectra, not truncated top-256 estimates.** Non-H3 visual keys span `PR = 127–592` (`440–752` post-top-1), motor RL weights concentrate tightly below Gaussian random matrices (`14.41×` in `W0`), and polyphonic music keys depend strongly on donor trunk (`52.5` vs `417.3`).
 
 ---
 
 ## 7. Artifact Provenance & Reproduction
 
-All measurements ran on CPU (`$0.00` GPU cost) from SHA-256-verified public upstream datasets and existing frozen Atlas `.safetensors` keys:
+All measurements ran on CPU (`$0.00` GPU cost) from SHA-256-verified public upstream datasets and frozen Atlas `.safetensors` keys (scripts/reports carry no private host filesystem paths):
 
-| Artifact | Path | SHA-256 |
-|---|---|---|
-| Fly-49k Plato's Key Probe Report | `/mnt/storage/fly_connectome_49k_probe/out/fly_connectome_49k_platos_probe_report.json` | `8e517cfcc658fa4004cbd7e08bbf2a82a1db8a102ea18258047ee8d7bf32eff4` |
-| Fly-49k Left→Right Key (`.safetensors`) | `/mnt/storage/fly_connectome_49k_probe/out/fly49k_left_to_right_platos_key.safetensors` | `ca8d42326cef7579f5cb32d8381ac0d81cbec397126a8d992bd7d594133c0d74` |
-| Unitree H2 WBC ONNX Policy (`nvidia/agile_wbc_unitree_h2`) | `/mnt/storage/fly_connectome_49k_probe/agile_wbc_h2/agile_velocity.onnx` | `c9f9f1d2e5460683967921ead8ed00d165bd1cde623b5efaa0b0ea4f327cfe06` |
-| Unitree H2 WBC Spectral Report | `/mnt/storage/fly_connectome_49k_probe/out/unitree_h2_wbc_spectral_report.json` | `75f8ec3107f923294e5013f81785e7563d26c5449ffd370b9e39ad07ca75de3b` |
-| Cross-Domain Comparison Report (corrected `axis=1` Procrustes rigidity) | `/mnt/storage/fly_connectome_49k_probe/out/fly_vs_atlas_omni_comparison.json` | `4922561dc6e6756904a59cc63a64f179452387868dedaa1e3f89f40622b2fa0e` |
-| Probe Script (`probe_fly_platos_keys.py`) | `/mnt/storage/fly_connectome_49k_probe/probe_fly_platos_keys.py` | `283bc4bc26cc89814d3f50e9c96b76b96c69b2292889c3138dee7064800d95f7` |
-| Comparison Script (`compare_fly_vs_atlas_omni.py`) | `/mnt/storage/fly_connectome_49k_probe/compare_fly_vs_atlas_omni.py` | `413676bd47b1354407dc66adfbced164e267fcaf0d399273ea1a78f2b4135abb` |
+| Artifact | SHA-256 |
+|---|---|
+| Controlled Spectral Audit Report (`controlled_spectral_audit_report.json`) | `1cecbd24be613c93d46ce3fdbc2b7aac58972c009662ce8ba3fff155b1efd727` |
+| Fly-49k Plato's Key Probe Report (`fly_connectome_49k_platos_probe_report.json`) | `8e517cfcc658fa4004cbd7e08bbf2a82a1db8a102ea18258047ee8d7bf32eff4` |
+| Fly-49k Left→Right Key (`fly49k_left_to_right_platos_key.safetensors`) | `ca8d42326cef7579f5cb32d8381ac0d81cbec397126a8d992bd7d594133c0d74` |
+| Unitree H2 WBC ONNX Policy (`agile_velocity.onnx`) | `c9f9f1d2e5460683967921ead8ed00d165bd1cde623b5efaa0b0ea4f327cfe06` |
+| Unitree H2 WBC Spectral Report (`unitree_h2_wbc_spectral_report.json`) | `75f8ec3107f923294e5013f81785e7563d26c5449ffd370b9e39ad07ca75de3b` |
+| Cross-Domain Comparison Report (`fly_vs_atlas_omni_comparison.json`) | `4922561dc6e6756904a59cc63a64f179452387868dedaa1e3f89f40622b2fa0e` |
+| Probe Script (`probe_fly_platos_keys.py`) | `283bc4bc26cc89814d3f50e9c96b76b96c69b2292889c3138dee7064800d95f7` |
+| Comparison Script (`compare_fly_vs_atlas_omni.py`) | `413676bd47b1354407dc66adfbced164e267fcaf0d399273ea1a78f2b4135abb` |
 
 ### Upstream Credits
 - Biological connectome dataset: `fernandofernandes/fly-connectome-49k` (CC-BY-4.0, derived from MaleCNS / FlyWire *Drosophila* central-brain connectome).
