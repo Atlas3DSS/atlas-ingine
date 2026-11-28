@@ -349,8 +349,8 @@ struct StageCtx {
 
   int device_id = 0;
   cudaStream_t stream = nullptr;
-  cudaEvent_t xfer_ready = nullptr;     // signaled by this stage after finishing its last layer
-  cudaEvent_t xfer_consumed = nullptr;  // signaled by next stage after reading this stage's res_in
+  cudaEvent_t xfer_ready = nullptr;     // owned by this stage's device; recorded on this->stream after last layer
+  cudaEvent_t xfer_consumed = nullptr;  // owned by this stage's device; recorded on this->stream after reading prev res_in
   bool xfer_consumed_valid = false;
   bool p2p_from_prev = false;
   bool has_ple = false;
@@ -1504,8 +1504,8 @@ std::vector<float> Qwen4ExpGpuBackend::forward_token_logits_gpu(Qwen4ExpGpuSessi
   cudaStream_t s = sctx->stream;
 
   // Ensure stage 0 does not overwrite d_res_a/d_res_b while stage 1 is still reading the prior token's P2P buffer.
-  if (n_stages > 1 && sctx->xfer_consumed_valid) {
-    CUDA_CHECK(cudaStreamWaitEvent(s, sctx->xfer_consumed, 0));
+  if (n_stages > 1 && impl_->stages[1]->xfer_consumed_valid) {
+    CUDA_CHECK(cudaStreamWaitEvent(s, impl_->stages[1]->xfer_consumed, 0));
   }
 
   // 1. Token embedding row gather on host (O(1) pread) into pinned ring -> 10 KB async H2D -> repeat across `hc`
@@ -1561,29 +1561,29 @@ std::vector<float> Qwen4ExpGpuBackend::forward_token_logits_gpu(Qwen4ExpGpuSessi
     if (next->device_id == prev->device_id) {
       CUDA_CHECK(cudaStreamWaitEvent(next->stream, prev->xfer_ready, 0));
       CUDA_CHECK(cudaMemcpyAsync(next->d_res_a.p, res_in, xfer_bytes, cudaMemcpyDeviceToDevice, next->stream));
-      CUDA_CHECK(cudaEventRecord(prev->xfer_consumed, next->stream));
-      prev->xfer_consumed_valid = true;
+      CUDA_CHECK(cudaEventRecord(next->xfer_consumed, next->stream));
+      next->xfer_consumed_valid = true;
     } else if (next->p2p_from_prev) {
       CUDA_CHECK(cudaSetDevice(next->device_id));
-      if (next_stage + 1 < n_stages && next->xfer_consumed_valid) {
-        CUDA_CHECK(cudaStreamWaitEvent(next->stream, next->xfer_consumed, 0));
+      if (next_stage + 1 < n_stages && impl_->stages[static_cast<std::size_t>(next_stage + 1)]->xfer_consumed_valid) {
+        CUDA_CHECK(cudaStreamWaitEvent(next->stream, impl_->stages[static_cast<std::size_t>(next_stage + 1)]->xfer_consumed, 0));
       }
       CUDA_CHECK(cudaStreamWaitEvent(next->stream, prev->xfer_ready, 0));
       CUDA_CHECK(cudaMemcpyPeerAsync(next->d_res_a.p, next->device_id, res_in, prev->device_id, xfer_bytes,
                                      next->stream));
-      CUDA_CHECK(cudaEventRecord(prev->xfer_consumed, next->stream));
-      prev->xfer_consumed_valid = true;
+      CUDA_CHECK(cudaEventRecord(next->xfer_consumed, next->stream));
+      next->xfer_consumed_valid = true;
     } else {
       // Non-P2P fallback via pinned host staging (40 KB).
       CUDA_CHECK(cudaMemcpyAsync(impl_->h_stage_res, res_in, xfer_bytes, cudaMemcpyDeviceToHost, prev->stream));
       CUDA_CHECK(cudaStreamSynchronize(prev->stream));
       CUDA_CHECK(cudaSetDevice(next->device_id));
-      if (next_stage + 1 < n_stages && next->xfer_consumed_valid) {
-        CUDA_CHECK(cudaStreamWaitEvent(next->stream, next->xfer_consumed, 0));
+      if (next_stage + 1 < n_stages && impl_->stages[static_cast<std::size_t>(next_stage + 1)]->xfer_consumed_valid) {
+        CUDA_CHECK(cudaStreamWaitEvent(next->stream, impl_->stages[static_cast<std::size_t>(next_stage + 1)]->xfer_consumed, 0));
       }
       CUDA_CHECK(cudaMemcpyAsync(next->d_res_a.p, impl_->h_stage_res, xfer_bytes, cudaMemcpyHostToDevice, next->stream));
-      CUDA_CHECK(cudaEventRecord(prev->xfer_consumed, next->stream));
-      prev->xfer_consumed_valid = true;
+      CUDA_CHECK(cudaEventRecord(next->xfer_consumed, next->stream));
+      next->xfer_consumed_valid = true;
     }
     cur_stage = next_stage;
     sctx = next;
