@@ -193,28 +193,40 @@ SEAM_PROMPTS = [
 
 
 def query_gpu_vram_mib(cuda_visible_devices: str | None) -> list[dict[str, Any]]:
-    cmd = ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.free,memory.total", "--format=csv,noheader,nounits"]
+    cmd = [
+        "nvidia-smi",
+        "--query-gpu=index,uuid,name,memory.used,memory.free,memory.total",
+        "--format=csv,noheader,nounits",
+    ]
     out = subprocess.check_output(cmd, text=True)
     rows = []
-    allowed = None
+    allowed_idx: set[int] | None = None
+    allowed_uuid: set[str] | None = None
     if cuda_visible_devices:
-        parts = [p.strip() for p in cuda_visible_devices.split(",") if p.strip().isdigit()]
+        parts = [p.strip() for p in cuda_visible_devices.split(",") if p.strip()]
         if parts:
-            allowed = {int(p) for p in parts}
+            if all(p.isdigit() for p in parts):
+                allowed_idx = {int(p) for p in parts}
+            else:
+                allowed_uuid = set(parts)
     for line in out.strip().splitlines():
         cols = [c.strip() for c in line.split(",")]
-        if len(cols) < 5:
+        if len(cols) < 6:
             continue
         idx = int(cols[0])
-        if allowed is not None and idx not in allowed:
+        uuid = cols[1]
+        if allowed_idx is not None and idx not in allowed_idx:
+            continue
+        if allowed_uuid is not None and uuid not in allowed_uuid:
             continue
         rows.append(
             {
                 "index": idx,
-                "name": cols[1],
-                "used_mib": int(cols[2]),
-                "free_mib": int(cols[3]),
-                "total_mib": int(cols[4]),
+                "uuid": uuid,
+                "name": cols[2],
+                "used_mib": int(cols[3]),
+                "free_mib": int(cols[4]),
+                "total_mib": int(cols[5]),
             }
         )
     return rows
@@ -315,11 +327,13 @@ def post_chat_sse(
     }
 
 
-def probe_embeddings(port: int, use_platos_key: bool) -> dict[str, Any]:
+def probe_embeddings(port: int, health: dict[str, Any], use_platos_key: bool) -> dict[str, Any]:
     url = f"http://127.0.0.1:{port}/v1/embeddings"
-    payload: dict[str, Any] = {"model": "default", "input": "Omni Plato's Key conditioning probe."}
+    payload: dict[str, Any] = {"model": health.get("model", "default"), "input": "Omni Plato's Key conditioning probe."}
     if use_platos_key:
         payload["platos_key"] = True
+        if health.get("platos_key_tap_layer") is not None:
+            payload["tap_layer"] = int(health["platos_key_tap_layer"])
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"
     )
@@ -334,6 +348,7 @@ def probe_embeddings(port: int, use_platos_key: bool) -> dict[str, Any]:
                 "status": resp.status,
                 "dim": len(vec),
                 "platos_key": use_platos_key,
+                "tap_layer": payload.get("tap_layer"),
                 "latency_ms": round(dt_ms, 2),
             }
     except urllib.error.HTTPError as e:
@@ -401,6 +416,7 @@ def run_arm(
     port: int,
     has_platos_key: bool,
     run_seam_probes: bool,
+    hard_max_tokens: int,
     log_dir: Path,
 ) -> dict[str, Any]:
     log_path = log_dir / f"{arm_name}.server.log"
@@ -470,7 +486,7 @@ def run_arm(
                         "temperature": 0.0,
                         "top_k": 1,
                         "seed": 42,
-                        "max_tokens": 1024,
+                        "max_tokens": hard_max_tokens,
                         "stream": True,
                         "stream_options": {"include_usage": True},
                     },
@@ -512,7 +528,8 @@ def run_arm(
                         flush=True,
                     )
 
-            omni_probe = probe_embeddings(port, use_platos_key=has_platos_key)
+            omni_embed_probe = probe_embeddings(port, health, use_platos_key=False)
+            omni_probe = probe_embeddings(port, health, use_platos_key=has_platos_key) if has_platos_key else omni_embed_probe
             vram_peak = query_gpu_vram_mib(os.environ.get("CUDA_VISIBLE_DEVICES"))
 
             fast_ttfts = [x["ttft_ms"] for x in fast_results]
@@ -528,6 +545,7 @@ def run_arm(
                 "hard_ttft_p50_ms": round(statistics.median(hard_ttfts), 2),
                 "hard_decode_tok_s_p50": round(statistics.median(hard_tok_s), 2) if hard_tok_s else 0.0,
                 "omni_supported": bool(omni_probe.get("supported", False)),
+                "omni_embed_supported": bool(omni_embed_probe.get("supported", False)),
                 "vram_idle": vram_idle,
                 "vram_peak": vram_peak,
             }
@@ -535,6 +553,7 @@ def run_arm(
                 "arm": arm_name,
                 "health": health,
                 "summary": summary,
+                "omni_embed_probe": omni_embed_probe,
                 "omni_probe": omni_probe,
                 "fast_results": fast_results,
                 "hard_results": hard_results,
@@ -557,10 +576,12 @@ def main() -> int:
     ap.add_argument("--fast-model-dir", required=True)
     ap.add_argument("--deep-model-dir", required=True)
     ap.add_argument("--platos-key", default="")
+    ap.add_argument("--fast-dense-fp8", action="store_true", help="Pass --dense-fp8 for FP8-dense Inkling packs")
     ap.add_argument("--devices", default="0,1")
     ap.add_argument("--deep-solo-split-layer", type=int, default=0)
     ap.add_argument("--tandem-split-layer", type=int, default=18)
     ap.add_argument("--max-ctx", type=int, default=8192)
+    ap.add_argument("--hard-max-tokens", type=int, default=1536)
     ap.add_argument("--port-base", type=int, default=18100)
     ap.add_argument("--arms", default="A,B,C")
     ap.add_argument("--output", required=True)
@@ -571,12 +592,14 @@ def main() -> int:
     arms = [a.strip().upper() for a in args.arms.split(",") if a.strip()]
     has_pk = bool(args.platos_key)
     pk_flags = ["--platos-key", args.platos_key] if has_pk else []
+    fast_extra = ["--dense-fp8"] if args.fast_dense_fp8 else []
 
     report: dict[str, Any] = {
         "benchmark": "tandem_array_1012_3arm",
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
         "devices_arg": args.devices,
         "max_ctx": args.max_ctx,
+        "hard_max_tokens": args.hard_max_tokens,
         "tandem_split_layer": args.tandem_split_layer,
         "arms": {},
     }
@@ -592,9 +615,12 @@ def main() -> int:
             "--no-vision",
             "--port",
             str(args.port_base),
+            *fast_extra,
             *pk_flags,
         ]
-        report["arms"]["A_inkling_solo"] = run_arm("A_inkling_solo", cmd_a, args.port_base, has_pk, False, out_path.parent)
+        report["arms"]["A_inkling_solo"] = run_arm(
+            "A_inkling_solo", cmd_a, args.port_base, has_pk, False, args.hard_max_tokens, out_path.parent
+        )
 
     if "B" in arms:
         cmd_b = [
@@ -612,7 +638,7 @@ def main() -> int:
             str(args.port_base + 1),
         ]
         report["arms"]["B_qwen4exp_pp2_solo"] = run_arm(
-            "B_qwen4exp_pp2_solo", cmd_b, args.port_base + 1, has_pk, False, out_path.parent
+            "B_qwen4exp_pp2_solo", cmd_b, args.port_base + 1, has_pk, False, args.hard_max_tokens, out_path.parent
         )
 
     if "C" in arms:
@@ -638,10 +664,11 @@ def main() -> int:
             "--no-vision",
             "--port",
             str(args.port_base + 2),
+            *fast_extra,
             *pk_flags,
         ]
         report["arms"]["C_tandem_array"] = run_arm(
-            "C_tandem_array", cmd_c, args.port_base + 2, has_pk, True, out_path.parent
+            "C_tandem_array", cmd_c, args.port_base + 2, has_pk, True, args.hard_max_tokens, out_path.parent
         )
 
     out_path.write_text(json.dumps(report, indent=2) + "\n")
