@@ -1,0 +1,91 @@
+#version 450
+
+// Batched 8-slot direct-slab EXL3 pre-FWHT: transforms x * r_in once per (slot, cb)
+// for up to 8 independent slab-backed expert slots in ONE single vkCmdDispatch(cols/128, batch_k, 1).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf { uint data[]; } x_buf;
+layout(std430, binding = 1) writeonly buffer OutBuf { float data[]; } out_buf;
+layout(std430, binding = 2) readonly buffer Slot0 { uint data[]; } slot0;
+layout(std430, binding = 3) readonly buffer Slot1 { uint data[]; } slot1;
+layout(std430, binding = 4) readonly buffer Slot2 { uint data[]; } slot2;
+layout(std430, binding = 5) readonly buffer Slot3 { uint data[]; } slot3;
+layout(std430, binding = 6) readonly buffer Slot4 { uint data[]; } slot4;
+layout(std430, binding = 7) readonly buffer Slot5 { uint data[]; } slot5;
+layout(std430, binding = 8) readonly buffer Slot6 { uint data[]; } slot6;
+layout(std430, binding = 9) readonly buffer Slot7 { uint data[]; } slot7;
+
+layout(push_constant) uniform PushConsts {
+  uint M;
+  uint top_k;
+  uint cols;
+  uint io_mode;       // 0 = FP32, 1 = BF16, 2 = FP16
+  uint x_per_slot;    // 0 = moe_up (row = slot/top_k), 1 = moe_down (row = slot)
+  uint x_byte_off;
+  uint out_word_off;
+  uint base_slot;
+  uint batch_k;
+  uint rin_byte_off[8];
+} pc;
+
+shared float s_x[128];
+
+float fp16_bits_to_float(uint h) { return unpackHalf2x16(h & 0xffffu).x; }
+float bf16_bits_to_float(uint b) { return uintBitsToFloat((b & 0xffffu) << 16u); }
+
+float read_x_elem(uint row, uint col) {
+  if (pc.io_mode == 0u) {
+    return uintBitsToFloat(x_buf.data[(pc.x_byte_off >> 2u) + row * pc.cols + col]);
+  }
+  uint byte_addr = pc.x_byte_off + (row * pc.cols + col) * 2u;
+  uint bits16 = (x_buf.data[byte_addr >> 2u] >> ((byte_addr & 3u) * 8u)) & 0xffffu;
+  return (pc.io_mode == 1u) ? bf16_bits_to_float(bits16) : fp16_bits_to_float(bits16);
+}
+
+uint read_slot_u16(uint ls, uint byte_addr) {
+  uint idx = byte_addr >> 2u;
+  uint w = 0u;
+  switch (ls) {
+    case 0u: w = slot0.data[idx]; break;
+    case 1u: w = slot1.data[idx]; break;
+    case 2u: w = slot2.data[idx]; break;
+    case 3u: w = slot3.data[idx]; break;
+    case 4u: w = slot4.data[idx]; break;
+    case 5u: w = slot5.data[idx]; break;
+    case 6u: w = slot6.data[idx]; break;
+    default: w = slot7.data[idx]; break;
+  }
+  return (w >> ((byte_addr & 3u) * 8u)) & 0xffffu;
+}
+
+void main() {
+  uint cb = gl_WorkGroupID.x;
+  uint ls = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+
+  if (cb >= pc.cols / 128u || ls >= pc.batch_k) return;
+  uint slot = pc.base_slot + ls;
+  if (slot >= pc.M * pc.top_k) return;
+
+  uint x_row = (pc.x_per_slot != 0u) ? slot : (slot / pc.top_k);
+  uint col = cb * 128u + tid;
+  float x_val = read_x_elem(x_row, col);
+  float r_in = fp16_bits_to_float(read_slot_u16(ls, pc.rin_byte_off[ls] + col * 2u));
+  s_x[tid] = x_val * r_in;
+  barrier();
+
+  for (uint h = 1u; h < 128u; h <<= 1u) {
+    if (tid < 64u) {
+      uint idx0 = ((tid & ~(h - 1u)) << 1u) | (tid & (h - 1u));
+      uint idx1 = idx0 + h;
+      float va = s_x[idx0];
+      float vb = s_x[idx1];
+      s_x[idx0] = va + vb;
+      s_x[idx1] = va - vb;
+    }
+    barrier();
+  }
+
+  float inv_sqrt128 = 0.08838834764831844296;
+  out_buf.data[pc.out_word_off + slot * pc.cols + col] = s_x[tid] * inv_sqrt128;
+}

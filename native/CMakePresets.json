@@ -163,6 +163,54 @@
         "INGINE_BUILD_APPS": "ON",
         "INGINE_BUILD_TESTS": "ON"
       }
+    },
+    {
+      "name": "vulkan-dev",
+      "displayName": "Vulkan compute + host build (BF16 default, zero CUDA discovery)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-vulkan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "INGINE_BACKEND": "VULKAN",
+        "INGINE_ACT_FP16": "OFF",
+        "INGINE_BUILD_APPS": "ON",
+        "INGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "vulkan-fp16-dev",
+      "displayName": "Vulkan compute + host build (FP16 activation mode, zero CUDA discovery)",
+      "inherits": "vulkan-dev",
+      "binaryDir": "${sourceDir}/build-vulkan-fp16",
+      "cacheVariables": {
+        "INGINE_ACT_FP16": "ON"
+      }
+    },
+    {
+      "name": "android-arm64-vulkan",
+      "displayName": "Android arm64-v8a Vulkan + KleidiAI cross-compile (requires ANDROID_NDK_HOME)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-android-arm64-vulkan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_TOOLCHAIN_FILE": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
+        "ANDROID_ABI": "arm64-v8a",
+        "ANDROID_PLATFORM": "android-31",
+        "ANDROID_STL": "c++_static",
+        "INGINE_BACKEND": "VULKAN",
+        "INGINE_ENABLE_KLEIDIAI": "ON",
+        "INGINE_BUILD_APPS": "ON",
+        "INGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "android-arm64-cpu",
+      "displayName": "Android arm64-v8a CPU + NEON + KleidiAI cross-compile (requires ANDROID_NDK_HOME)",
+      "inherits": "android-arm64-vulkan",
+      "binaryDir": "${sourceDir}/build-android-arm64-cpu",
+      "cacheVariables": {
+        "INGINE_BACKEND": "CPU"
+      }
     }
   ],
   "buildPresets": [
@@ -180,7 +228,11 @@
     { "name": "hip-dev", "configurePreset": "hip-dev" },
     { "name": "hip-strix-dev", "configurePreset": "hip-strix-dev" },
     { "name": "mlx-dev", "configurePreset": "mlx-dev" },
-    { "name": "sycl-dev", "configurePreset": "sycl-dev" }
+    { "name": "sycl-dev", "configurePreset": "sycl-dev" },
+    { "name": "vulkan-dev", "configurePreset": "vulkan-dev" },
+    { "name": "vulkan-fp16-dev", "configurePreset": "vulkan-fp16-dev" },
+    { "name": "android-arm64-vulkan", "configurePreset": "android-arm64-vulkan" },
+    { "name": "android-arm64-cpu", "configurePreset": "android-arm64-cpu" }
   ],
   "testPresets": [
     {
@@ -231,6 +283,16 @@
     {
       "name": "sycl-dev",
       "configurePreset": "sycl-dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "vulkan-dev",
+      "configurePreset": "vulkan-dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "vulkan-fp16-dev",
+      "configurePreset": "vulkan-fp16-dev",
       "output": { "outputOnFailure": true }
     }
   ]

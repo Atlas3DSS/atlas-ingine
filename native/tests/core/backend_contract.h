@@ -24,6 +24,8 @@ constexpr hal::BackendKind expected_compiled_backend() noexcept {
   return hal::BackendKind::Mlx;
 #elif defined(INGINE_BACKEND_SYCL) && INGINE_BACKEND_SYCL
   return hal::BackendKind::Sycl;
+#elif defined(INGINE_BACKEND_VULKAN) && INGINE_BACKEND_VULKAN
+  return hal::BackendKind::Vulkan;
 #else
   return hal::BackendKind::Cpu;
 #endif
@@ -60,6 +62,10 @@ inline bool check_backend_caps_contract(hal::BackendKind active, const hal::Devi
              caps.subgroup.preferred_width <= caps.subgroup.max_width &&
              (caps.subgroup.preferred_width == 8 || caps.subgroup.preferred_width == 16 ||
               caps.subgroup.preferred_width == 32) &&
+             !caps.supports_graph_capture && !caps.supports_conditional_graph;
+    case hal::BackendKind::Vulkan:
+      return caps.subgroup.preferred_width >= 4 &&
+             caps.max_storage_buffer_range > 0 &&
              !caps.supports_graph_capture && !caps.supports_conditional_graph;
   }
   return false;

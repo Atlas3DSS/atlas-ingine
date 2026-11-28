@@ -1,0 +1,96 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// M==1 message gate up projection:
+//   gated[g, c] = (1 - tanh(dot(W_forget[g, c], g_vec[g]))) * h[g, c]
+//               + tanh(dot(W_gain[g, c], g_vec[g])) * msg[g, c]
+// 8 lanes per output channel c -> 8 channels per 64-thread WG -> 288 WGs per gate.
+// Each lane loads 1 uvec4 (8 ActT weights) of W_forget and W_gain (100% coalesced 128B).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer StateBuf {
+  float data[];
+} state_buf;
+
+layout(std430, binding = 1) readonly buffer GBuf {
+  vec4 data[];
+} g_buf;
+
+layout(std430, binding = 2) readonly buffer WForgetBuf {
+  uvec4 data[];
+} wf_buf;
+
+layout(std430, binding = 3) readonly buffer WGainBuf {
+  uvec4 data[];
+} wg_buf;
+
+layout(std430, binding = 4) writeonly buffer GatedBuf {
+  float data[];
+} gated_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint h_slot;
+  uint h_shared;
+  uint msg_slot;
+  uint act_mode;    // 1 = BF16, 2 = FP16
+  uint wf_byte_off; // 16-byte aligned
+  uint wg_byte_off; // 16-byte aligned
+} pc;
+
+void main() {
+  uint wg = gl_WorkGroupID.x;
+  uint g = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint grp = tid >> 3u;
+  uint lane = tid & 7u;
+  uint c = wg * 8u + grp;
+  if (c >= 2304u) return;
+
+  // g_vec[g] has 64 floats = 16 vec4s -> lane reads 2 vec4s (8 floats).
+  uint gb = g * 16u + lane * 2u;
+  vec4 gv0 = g_buf.data[gb];
+  vec4 gv1 = g_buf.data[gb + 1u];
+
+  // Each row of W_forget / W_gain has 64 ActT = 8 uvec4s -> lane reads 1 uvec4.
+  uint row_idx = g * 2304u + c;
+  uvec4 qf = wf_buf.data[(pc.wf_byte_off >> 4u) + row_idx * 8u + lane];
+  uvec4 qn = wg_buf.data[(pc.wg_byte_off >> 4u) + row_idx * 8u + lane];
+
+  float df;
+  float dg;
+  if (pc.act_mode == 1u) {
+    vec4 f0 = vec4(uintBitsToFloat((qf.x & 0xffffu) << 16u), uintBitsToFloat(qf.x & 0xffff0000u),
+                   uintBitsToFloat((qf.y & 0xffffu) << 16u), uintBitsToFloat(qf.y & 0xffff0000u));
+    vec4 f1 = vec4(uintBitsToFloat((qf.z & 0xffffu) << 16u), uintBitsToFloat(qf.z & 0xffff0000u),
+                   uintBitsToFloat((qf.w & 0xffffu) << 16u), uintBitsToFloat(qf.w & 0xffff0000u));
+    vec4 n0 = vec4(uintBitsToFloat((qn.x & 0xffffu) << 16u), uintBitsToFloat(qn.x & 0xffff0000u),
+                   uintBitsToFloat((qn.y & 0xffffu) << 16u), uintBitsToFloat(qn.y & 0xffff0000u));
+    vec4 n1 = vec4(uintBitsToFloat((qn.z & 0xffffu) << 16u), uintBitsToFloat(qn.z & 0xffff0000u),
+                   uintBitsToFloat((qn.w & 0xffffu) << 16u), uintBitsToFloat(qn.w & 0xffff0000u));
+    df = dot(f0, gv0) + dot(f1, gv1);
+    dg = dot(n0, gv0) + dot(n1, gv1);
+  } else {
+    vec4 f0 = vec4(unpackHalf2x16(qf.x), unpackHalf2x16(qf.y));
+    vec4 f1 = vec4(unpackHalf2x16(qf.z), unpackHalf2x16(qf.w));
+    vec4 n0 = vec4(unpackHalf2x16(qn.x), unpackHalf2x16(qn.y));
+    vec4 n1 = vec4(unpackHalf2x16(qn.z), unpackHalf2x16(qn.w));
+    df = dot(f0, gv0) + dot(f1, gv1);
+    dg = dot(n0, gv0) + dot(n1, gv1);
+  }
+
+  df += subgroupShuffleXor(df, 4u);
+  df += subgroupShuffleXor(df, 2u);
+  df += subgroupShuffleXor(df, 1u);
+
+  dg += subgroupShuffleXor(dg, 4u);
+  dg += subgroupShuffleXor(dg, 2u);
+  dg += subgroupShuffleXor(dg, 1u);
+
+  if (lane == 0u) {
+    uint hs = (pc.h_shared != 0u) ? pc.h_slot : (pc.h_slot + g);
+    uint ms = pc.msg_slot + g;
+    float hv = state_buf.data[hs * 2304u + c];
+    float mv = state_buf.data[ms * 2304u + c];
+    gated_buf.data[g * 2304u + c] = (1.0 - tanh(df)) * hv + tanh(dg) * mv;
+  }
+}

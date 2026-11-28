@@ -200,17 +200,21 @@ void test_hugepage_allocations() {
     ingine::MappedHostBuffer mapped(kFourMiB);
     INGINE_CHECK(mapped.data() != nullptr);
     INGINE_CHECK(mapped.size() == kFourMiB);
+#if !defined(INGINE_BACKEND_VULKAN) || !INGINE_BACKEND_VULKAN
     INGINE_CHECK(is_2m_aligned(mapped.data()));
     INGINE_CHECK(mapped.hugepage_advised() == hp_env);
+#endif
     fill_pattern(static_cast<std::uint8_t*>(mapped.data()), kFourMiB, 0x99aabbccull);
     verify_pattern(static_cast<const std::uint8_t*>(mapped.data()), kFourMiB, 0x99aabbccull);
+#if !defined(INGINE_BACKEND_VULKAN) || !INGINE_BACKEND_VULKAN
     const auto sm = ingine::query_range_smaps_hugepages(mapped.data(), kFourMiB);
     INGINE_CHECK(sm.readable && sm.rss_bytes >= kFourMiB);
     std::printf("  MappedHostBuffer 4MiB: rss=%.1f MiB AnonHugePages=%.1f MiB\n",
                 sm.rss_bytes / 1048576.0, sm.anon_huge_pages_bytes / 1048576.0);
+#endif
   }
 
-#if !defined(INGINE_BACKEND_CUDA) || !INGINE_BACKEND_CUDA
+#if defined(INGINE_BACKEND_CPU) && INGINE_BACKEND_CPU
   // CPU backend DeviceBuffer + DeviceArena (>= 2 MiB)
   {
     ingine::DeviceBuffer dbuf(kFourMiB);
@@ -577,7 +581,7 @@ void test_q4_0_and_ops_parity() {
   for (std::size_t i = 0; i < ops_decoded.size(); ++i) {
     INGINE_CHECK(f32_bits(ops_decoded[i]) == f32_bits(scalar_table[i]));
   }
-#if !defined(INGINE_BACKEND_CUDA) || !INGINE_BACKEND_CUDA
+#if defined(INGINE_BACKEND_CPU) && INGINE_BACKEND_CPU
   std::fill(ops_decoded.begin(), ops_decoded.end(), 0.0f);
   ingine::ops::decode_q4_0(table.data(), kRows, kH, ops_decoded.data(), ingine::hal::StreamHandle{});
   for (std::size_t i = 0; i < ops_decoded.size(); ++i) {
@@ -621,7 +625,7 @@ void test_q4_0_and_ops_parity() {
     embed_q4_rmsnorm_cpu(desc, args, &CpuThreadPool::global());
     INGINE_CHECK(chk(out_rmsnorm, *ref_vec, rounding == ActRounding::None ? nullptr : &rounded_ref));
 
-#if !defined(INGINE_BACKEND_CUDA) || !INGINE_BACKEND_CUDA
+#if defined(INGINE_BACKEND_CPU) && INGINE_BACKEND_CPU
     std::fill(out_rmsnorm.begin(), out_rmsnorm.end(), 0.0f);
     const auto path = ingine::ops::run_embed_q4_rmsnorm(desc, args, ingine::hal::StreamHandle{});
     INGINE_CHECK(path == DispatchPath::Native);
@@ -630,7 +634,7 @@ void test_q4_0_and_ops_parity() {
 #endif
   }
 
-#if !defined(INGINE_BACKEND_CUDA) || !INGINE_BACKEND_CUDA
+#if defined(INGINE_BACKEND_CPU) && INGINE_BACKEND_CPU
   // Out-of-range DeferredFlag check on CPU HAL dispatcher
   {
     std::vector<std::int64_t> bad_tids = tids;

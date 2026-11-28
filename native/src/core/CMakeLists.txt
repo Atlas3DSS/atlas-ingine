@@ -2,9 +2,11 @@
 if(INGINE_BACKEND STREQUAL "CUDA")
   add_library(ingine_core STATIC
     arena.cu
+    arm64_caps.cpp
     decode_graph.cpp
     device.cu
     dtype.cpp
+    exl3_checkpoint.cpp
     gguf.cpp
     hal_cuda.cpp
     host_memory.cpp
@@ -18,7 +20,7 @@ if(INGINE_BACKEND STREQUAL "CUDA")
   )
   ingine_cuda_target(ingine_core)
   target_compile_definitions(ingine_core PUBLIC
-    INGINE_BACKEND_CUDA=1 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=0)
+    INGINE_BACKEND_CUDA=1 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=0 INGINE_BACKEND_VULKAN=0)
   target_link_libraries(ingine_core PUBLIC
     CUDA::cudart CUDA::cublasLt CUDA::nvtx3 Threads::Threads spdlog::spdlog nlohmann_json::nlohmann_json)
 
@@ -37,6 +39,7 @@ elseif(INGINE_BACKEND STREQUAL "HIP")
     decode_graph_hip.cpp
     device_hip.cpp
     dtype.cpp
+    exl3_checkpoint.cpp
     gguf.cpp
     hal_hip.cpp
     host_memory_hip.cpp
@@ -48,7 +51,7 @@ elseif(INGINE_BACKEND STREQUAL "HIP")
   )
   ingine_hip_target(ingine_core)
   target_compile_definitions(ingine_core PUBLIC
-    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=1 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=0)
+    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=1 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=0 INGINE_BACKEND_VULKAN=0)
   target_link_libraries(ingine_core PUBLIC
     hip::host roc::hipblas Threads::Threads spdlog::spdlog nlohmann_json::nlohmann_json)
   if(TARGET roc::hipblaslt)
@@ -70,6 +73,7 @@ elseif(INGINE_BACKEND STREQUAL "MLX")
   set_source_files_properties(hal_mlx.cpp ops_mlx.cpp PROPERTIES LANGUAGE OBJCXX)
   add_library(ingine_core STATIC
     dtype.cpp
+    exl3_checkpoint.cpp
     gguf.cpp
     hal_mlx.cpp
     platos_key.cpp
@@ -79,7 +83,7 @@ elseif(INGINE_BACKEND STREQUAL "MLX")
     weight_pack.cpp
   )
   target_compile_definitions(ingine_core PUBLIC
-    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=1 INGINE_BACKEND_SYCL=0)
+    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=1 INGINE_BACKEND_SYCL=0 INGINE_BACKEND_VULKAN=0)
   target_link_libraries(ingine_core PUBLIC
     ${INGINE_METAL_FRAMEWORK} ${INGINE_FOUNDATION_FRAMEWORK} ${INGINE_COREGRAPHICS_FRAMEWORK}
     Threads::Threads spdlog::spdlog nlohmann_json::nlohmann_json)
@@ -100,6 +104,7 @@ elseif(INGINE_BACKEND STREQUAL "MLX")
 elseif(INGINE_BACKEND STREQUAL "SYCL")
   add_library(ingine_core STATIC
     dtype.cpp
+    exl3_checkpoint.cpp
     gguf.cpp
     hal_sycl.cpp
     platos_key.cpp
@@ -110,7 +115,7 @@ elseif(INGINE_BACKEND STREQUAL "SYCL")
   )
   ingine_sycl_target(ingine_core)
   target_compile_definitions(ingine_core PUBLIC
-    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=1)
+    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=1 INGINE_BACKEND_VULKAN=0)
   target_link_libraries(ingine_core PUBLIC
     Threads::Threads spdlog::spdlog nlohmann_json::nlohmann_json)
 
@@ -124,9 +129,42 @@ elseif(INGINE_BACKEND STREQUAL "SYCL")
   ingine_internal_includes(ingine_ops)
   target_include_directories(ingine_ops PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
   target_link_libraries(ingine_ops PUBLIC ingine_core Threads::Threads)
+elseif(INGINE_BACKEND STREQUAL "VULKAN")
+  add_library(ingine_core STATIC
+    arm64_caps.cpp
+    dtype.cpp
+    exl3_checkpoint.cpp
+    gguf.cpp
+    hal_vulkan.cpp
+    platos_key.cpp
+    safetensors_io.cpp
+    safetensors_upload_vulkan.cpp
+    tensor.cpp
+    weight_pack.cpp
+  )
+  target_compile_definitions(ingine_core PUBLIC
+    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=0 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=0 INGINE_BACKEND_VULKAN=1)
+  target_include_directories(ingine_core PRIVATE ${INGINE_VULKAN_TARGET_INCLUDE_DIR})
+  target_link_libraries(ingine_core PUBLIC
+    Threads::Threads spdlog::spdlog nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
+
+  add_library(ingine_ops STATIC
+    cpu_kernels.cpp
+    cpu_pool.cpp
+    kleidiai_gemm.cpp
+    ops_fallback.cpp
+    ops_vulkan.cpp
+  )
+  add_dependencies(ingine_ops ingine_vulkan_shaders)
+  ingine_internal_includes(ingine_ops)
+  target_include_directories(ingine_ops PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+  target_include_directories(ingine_ops PRIVATE ${INGINE_VULKAN_SHADER_OUT_DIR} ${INGINE_VULKAN_TARGET_INCLUDE_DIR})
+  target_link_libraries(ingine_ops PUBLIC ingine_core Threads::Threads ${INGINE_KLEIDIAI_TARGET})
 else()
   add_library(ingine_core STATIC
+    arm64_caps.cpp
     dtype.cpp
+    exl3_checkpoint.cpp
     gguf.cpp
     hal_cpu.cpp
     platos_key.cpp
@@ -136,19 +174,24 @@ else()
     weight_pack.cpp
   )
   target_compile_definitions(ingine_core PUBLIC
-    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=1 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=0)
+    INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=1 INGINE_BACKEND_HIP=0 INGINE_BACKEND_MLX=0 INGINE_BACKEND_SYCL=0 INGINE_BACKEND_VULKAN=0)
   target_link_libraries(ingine_core PUBLIC
     Threads::Threads spdlog::spdlog nlohmann_json::nlohmann_json)
 
   add_library(ingine_ops STATIC
     cpu_kernels.cpp
     cpu_pool.cpp
+    kleidiai_gemm.cpp
     ops_fallback.cpp
     ops_cpu.cpp
   )
   ingine_internal_includes(ingine_ops)
   target_include_directories(ingine_ops PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
-  target_link_libraries(ingine_ops PUBLIC ingine_core Threads::Threads)
+  target_link_libraries(ingine_ops PUBLIC ingine_core Threads::Threads ${INGINE_KLEIDIAI_TARGET})
+endif()
+
+if(INGINE_KLEIDIAI_TARGET)
+  target_compile_definitions(ingine_core PRIVATE INGINE_HAVE_KLEIDIAI=1)
 endif()
 
 ingine_internal_includes(ingine_core)

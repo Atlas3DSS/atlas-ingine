@@ -1,0 +1,179 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer TokBuf {
+  uint data[];
+} tok_buf;
+
+layout(std430, binding = 1) readonly buffer TableBuf {
+  uint data[];
+} tbl_buf;
+
+layout(std430, binding = 2) readonly buffer NormBuf {
+  float data[];
+} norm_buf;
+
+layout(std430, binding = 3) writeonly buffer OutBuf {
+  float data[];
+} out_buf;
+
+layout(std430, binding = 4) buffer OobBuf {
+  uint data[];
+} oob_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint tokens;
+  uint vocab_size;
+  uint hidden_size;
+  uint rounding_mode;  // 0 = None, 1 = Bf16Rn, 2 = Fp16RnSat
+  float eps;
+  uint tok_word_off;
+  uint tbl_byte_off;
+  uint norm_word_off;
+  uint out_word_off;
+  uint oob_word_off;
+  uint has_oob_flag;
+} pc;
+
+shared float s_part[256];
+
+float fp16_bits_to_float(uint h) {
+  uint s = (h & 0x8000u) << 16u;
+  uint e = (h >> 10u) & 0x1fu;
+  uint m = h & 0x03ffu;
+  uint w = 0u;
+  if (e == 0u) {
+    if (m == 0u) {
+      w = s;
+    } else {
+      uint shift = 0u;
+      uint mm = m;
+      for (int it = 0; it < 11; ++it) {
+        if ((mm & 0x0400u) != 0u) break;
+        mm <<= 1u;
+        ++shift;
+      }
+      w = s | ((113u - shift) << 23u) | ((mm & 0x03ffu) << 13u);
+    }
+  } else if (e == 31u) {
+    w = s | 0x7f800000u | (m << 13u);
+  } else {
+    w = s | ((e + 112u) << 23u) | (m << 13u);
+  }
+  return uintBitsToFloat(w);
+}
+
+float round_bf16_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) {
+    uint b = (w >> 16u) | 0x40u;
+    return uintBitsToFloat((b & 0xffffu) << 16u);
+  }
+  uint b = (w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u;
+  return uintBitsToFloat((b & 0xffffu) << 16u);
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+float round_fp16_rn_sat(float f) {
+  return fp16_bits_to_float(float_to_fp16_bits_sat(f));
+}
+
+uint read_tbl_u8(uint byte_idx) {
+  uint w = tbl_buf.data[byte_idx >> 2u];
+  return (w >> ((byte_idx & 3u) * 8u)) & 0xffu;
+}
+
+uint read_tbl_u16(uint byte_idx) {
+  return read_tbl_u8(byte_idx) | (read_tbl_u8(byte_idx + 1u) << 8u);
+}
+
+float decode_q4_lane(uint nib, uint scale_bits) {
+  if ((scale_bits & 0x7c00u) == 0x7c00u) {
+    return uintBitsToFloat(0x00000000u);
+  }
+  float d = fp16_bits_to_float(scale_bits);
+  float m8d = -8.0 * d;
+  precise float v = fma(float(nib), d, m8d);
+  return (v == 0.0) ? uintBitsToFloat(0x00000000u) : v;
+}
+
+void main() {
+  uint m = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  if (m >= pc.tokens) {
+    return;
+  }
+
+  uint tok_lo = tok_buf.data[pc.tok_word_off + 2u * m];
+  uint tok_hi = tok_buf.data[pc.tok_word_off + 2u * m + 1u];
+  if (tok_hi != 0u || tok_lo >= pc.vocab_size) {
+    if (tid == 0u && pc.has_oob_flag != 0u) {
+      atomicExchange(oob_buf.data[pc.oob_word_off], 1u);
+    }
+    return;
+  }
+
+  uint nib_bytes = pc.hidden_size >> 1u;
+  uint row_bytes = nib_bytes + ((pc.hidden_size >> 5u) * 2u);
+  uint row_base = pc.tbl_byte_off + tok_lo * row_bytes;
+  uint out_base = pc.out_word_off + m * pc.hidden_size;
+
+  float ss = 0.0;
+  for (uint j = tid; j < pc.hidden_size; j += 256u) {
+    uint nib_byte = read_tbl_u8(row_base + (j >> 1u));
+    uint nib = (nib_byte >> ((j & 1u) * 4u)) & 0x0fu;
+    uint scale_bits = read_tbl_u16(row_base + nib_bytes + ((j >> 5u) * 2u));
+    float x = decode_q4_lane(nib, scale_bits);
+    ss += x * x;
+  }
+
+  s_part[tid] = ss;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      s_part[tid] += s_part[tid + stride];
+    }
+    barrier();
+  }
+
+  float rinv = 1.0 / sqrt(s_part[0] / float(pc.hidden_size) + pc.eps);
+  for (uint j = tid; j < pc.hidden_size; j += 256u) {
+    uint nib_byte = read_tbl_u8(row_base + (j >> 1u));
+    uint nib = (nib_byte >> ((j & 1u) * 4u)) & 0x0fu;
+    uint scale_bits = read_tbl_u16(row_base + nib_bytes + ((j >> 5u) * 2u));
+    float x = decode_q4_lane(nib, scale_bits);
+    float w = norm_buf.data[pc.norm_word_off + j];
+    float y = (x * rinv) * w;
+    if (pc.rounding_mode == 1u) {
+      y = round_bf16_rn(y);
+    } else if (pc.rounding_mode == 2u) {
+      y = round_fp16_rn_sat(y);
+    }
+    out_buf.data[out_base + j] = y;
+  }
+}

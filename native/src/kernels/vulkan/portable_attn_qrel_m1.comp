@@ -1,0 +1,112 @@
+#version 450
+
+// M==1 attention Q & relative-position logit prep (HQ=24, D=128, DREL=16, EXT=1024).
+// Dispatched with gx = 24 (one 128-thread WG per Q head).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ProjBuf { float data[]; } proj_buf;
+layout(std430, binding = 1) readonly buffer QScaleBuf { float data[]; } qs_buf;
+layout(std430, binding = 2) readonly buffer RScaleBuf { float data[]; } rs_buf;
+layout(std430, binding = 3) readonly buffer RelProjBuf { float data[]; } rp_buf;
+layout(std430, binding = 4) writeonly buffer QOutBuf { float data[]; } q_out;
+layout(std430, binding = 5) writeonly buffer RelOutBuf { float data[]; } rel_out;
+
+layout(push_constant) uniform PushConsts {
+  uint is_full;
+  float tau;
+  uint rel_extent_used;
+  uint act_mode;  // 1 = BF16, 2 = FP16
+  uint q_off;
+  uint rel_off;
+} pc;
+
+shared float s_red[128];
+shared float s_red_rel[16];
+shared float s_rel[16];
+
+float round_bf16(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return uintBitsToFloat(((w >> 16u) | 0x40u) << 16u);
+  uint b = ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+  return uintBitsToFloat(b << 16u);
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+float round_act(float f) {
+  return (pc.act_mode == 1u) ? round_bf16(f) : unpackHalf2x16(float_to_fp16_bits_sat(f)).x;
+}
+
+float clip_factor(float ss, float threshold) {
+  float nrm = sqrt(ss) + 1e-6;
+  return (nrm > threshold) ? (threshold / nrm) : 1.0;
+}
+
+void main() {
+  uint h = gl_WorkGroupID.x;
+  uint d = gl_LocalInvocationID.x;
+
+  // 1. Q scaling + L2 clip + optional full-attn tau
+  float qv = proj_buf.data[pc.q_off + h * 128u + d] * qs_buf.data[h * 128u + d];
+  s_red[d] = qv * qv;
+  barrier();
+  for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+    if (d < stride) s_red[d] += s_red[d + stride];
+    barrier();
+  }
+  float qcf = clip_factor(s_red[0], 22.627416997969522);
+  float qy = round_act(qv * qcf);
+  if (pc.is_full != 0u) qy = round_act(qy * pc.tau);
+  q_out.data[h * 128u + d] = qy;
+
+  // 2. Rel scaling + L2 clip (first 16 threads, separate shared buffer to avoid WAR race on s_red[0])
+  if (d < 16u) {
+    float rv = proj_buf.data[pc.rel_off + h * 16u + d] * rs_buf.data[h * 16u + d];
+    s_rel[d] = rv;
+    s_red_rel[d] = rv * rv;
+  }
+  barrier();
+  for (uint stride = 8u; stride > 0u; stride >>= 1u) {
+    if (d < stride) s_red_rel[d] += s_red_rel[d + stride];
+    barrier();
+  }
+  if (d < 16u) {
+    float rcf = clip_factor(s_red_rel[0], 8.0);
+    float ry = round_act(s_rel[d] * rcf);
+    if (pc.is_full != 0u) ry = round_act(ry * pc.tau);
+    s_rel[d] = ry;
+  }
+  barrier();
+
+  // 3. Relative logits projection: [16] x [16, 1024] -> [rel_extent_used]
+  for (uint dist = d; dist < pc.rel_extent_used; dist += 128u) {
+    float acc = 0.0;
+    for (uint j = 0u; j < 16u; ++j) {
+      acc += s_rel[j] * rp_buf.data[j * 1024u + dist];
+    }
+    rel_out.data[h * 1024u + dist] = round_act(acc);
+  }
+}

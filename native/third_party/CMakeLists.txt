@@ -79,3 +79,19 @@ target_include_directories(ingine_webp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libwe
 target_include_directories(ingine_webp SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libwebp/src)
 target_compile_options(ingine_webp PRIVATE -w)
 set_target_properties(ingine_webp PROPERTIES C_VISIBILITY_PRESET hidden)
+# Trimmed vendored libwebp omits *_neon.c sources; on non-x86 targets (e.g. Android arm64-v8a),
+# provide a minimal config.h so cpu.h does not enable WEBP_USE_NEON without NEON definitions.
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|i[3-6]86|X86)$")
+  set(_ingine_webp_cfg_dir "${CMAKE_CURRENT_BINARY_DIR}/ingine_webp_cfg")
+  file(MAKE_DIRECTORY "${_ingine_webp_cfg_dir}/src/webp")
+  file(WRITE "${_ingine_webp_cfg_dir}/src/webp/config.h"
+    "#ifndef INGINE_WEBP_CONFIG_H_\n"
+    "#define INGINE_WEBP_CONFIG_H_\n"
+    "#define HAVE_BUILTIN_BSWAP16 1\n"
+    "#define HAVE_BUILTIN_BSWAP32 1\n"
+    "#define HAVE_BUILTIN_BSWAP64 1\n"
+    "#endif\n"
+  )
+  target_compile_definitions(ingine_webp PRIVATE HAVE_CONFIG_H=1)
+  target_include_directories(ingine_webp BEFORE PRIVATE "${_ingine_webp_cfg_dir}")
+endif()

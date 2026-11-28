@@ -163,3 +163,13 @@ Modifications by Atlas3DSS:
     and Apple Metal queue/residency/ICB planner patterns studied from tinygrad
     (https://github.com/tinygrad/tinygrad @ d374ba7, MIT License,
     Copyright (c) 2024, the tiny corp).
+- Vulkan compute HAL/ops backend (`INGINE_BACKEND=VULKAN`), EXL3 2/3-bit MCG +
+  128-pt Sylvester Hadamard & FP8/Q4 dense compute shaders, on-disk EXL3
+  checkpoint inspection, portable Inkling-2-Mini engine, and AArch64 runtime
+  HWCAP + NEON/KleidiAI acceleration behind `core/hal.h` and `core/ops.h`:
+  * Arm KleidiAI v1.32.0 (https://github.com/ARM-software/kleidiai,
+    Apache License 2.0): BF16 NEON packing and MMLA/DOT GEMM microkernels
+    (`kai_matmul_pack_{lhs,rhs}_*`, `kai_matmul_clamp_f32_bf16p_*`).
+  * Khronos Vulkan Headers and Shader Compiler (`glslc` / shaderc,
+    Apache License 2.0): build-time SPIR-V shader compilation and Vulkan
+    dynamic loader definitions (`VK_NO_PROTOTYPES`).

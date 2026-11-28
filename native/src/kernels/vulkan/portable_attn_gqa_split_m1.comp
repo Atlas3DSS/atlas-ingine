@@ -1,0 +1,196 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+// M==1 Split-KV FlashDecoding pass 1 (HQ=24, HKV=8, D=128, GQA=3, EXT=1024, WIN=1024).
+// Dispatched with gx = 8 (KV heads), gy = num_splits (4 or 8 -> 32..64 full 64-lane waves),
+// local_size_x = 64. Writes partial (row_max[3], row_sum[3], acc0[128], acc1[128], acc2[128])
+// per (g, split) to part_buf (stride = 390 floats).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBuf { float data[]; } q_buf;
+layout(std430, binding = 1) readonly buffer RelBuf { float data[]; } rel_buf;
+layout(std430, binding = 2) readonly buffer KCacheBuf { uint data[]; } k_cache;
+layout(std430, binding = 3) readonly buffer VCacheBuf { uint data[]; } v_cache;
+layout(std430, binding = 4) readonly buffer RingPosBuf { int data[]; } ring_pos;
+layout(std430, binding = 5) writeonly buffer PartBuf { float data[]; } part_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint is_full;
+  uint kv_format;         // 0 = Act, 1 = Fp8
+  uint act_mode;          // 1 = BF16, 2 = FP16
+  uint pos;
+  uint cache_base_words;
+  uint ring_pos_base;
+  uint num_splits;
+  uint part_word_off;
+} pc;
+
+shared vec3 s_sg[8];
+
+const float kInvSqrtD = 0.08838834764831844296;
+
+vec2 decode_act16_pair(uint word) {
+  if (pc.act_mode == 1u) {
+    return vec2(uintBitsToFloat((word & 0xffffu) << 16u), uintBitsToFloat(word & 0xffff0000u));
+  }
+  return unpackHalf2x16(word);
+}
+
+float decode_fp8_e4m3fn(uint b) {
+  uint sign = (b & 0x80u) << 24u;
+  uint exp = (b >> 3u) & 0xfu;
+  uint mant = b & 0x7u;
+  if (exp == 0u) {
+    if (mant == 0u) return uintBitsToFloat(sign);
+    float mag = float(mant) * 0.001953125;
+    return (sign != 0u) ? -mag : mag;
+  }
+  if (exp == 15u && mant == 7u) return uintBitsToFloat(sign | 0x7fc00000u);
+  uint f32 = sign | ((exp + 120u) << 23u) | (mant << 20u);
+  return uintBitsToFloat(f32);
+}
+
+vec3 wg_sum64_vec3(vec3 v, uint d) {
+  v.x += subgroupShuffleXor(v.x, 4u);
+  v.x += subgroupShuffleXor(v.x, 2u);
+  v.x += subgroupShuffleXor(v.x, 1u);
+  v.y += subgroupShuffleXor(v.y, 4u);
+  v.y += subgroupShuffleXor(v.y, 2u);
+  v.y += subgroupShuffleXor(v.y, 1u);
+  v.z += subgroupShuffleXor(v.z, 4u);
+  v.z += subgroupShuffleXor(v.z, 2u);
+  v.z += subgroupShuffleXor(v.z, 1u);
+  if (gl_SubgroupSize >= 64u) {
+    v.x += subgroupShuffleXor(v.x, 32u);
+    v.x += subgroupShuffleXor(v.x, 16u);
+    v.x += subgroupShuffleXor(v.x, 8u);
+    v.y += subgroupShuffleXor(v.y, 32u);
+    v.y += subgroupShuffleXor(v.y, 16u);
+    v.y += subgroupShuffleXor(v.y, 8u);
+    v.z += subgroupShuffleXor(v.z, 32u);
+    v.z += subgroupShuffleXor(v.z, 16u);
+    v.z += subgroupShuffleXor(v.z, 8u);
+    return v;
+  }
+  if ((d & 7u) == 0u) s_sg[d >> 3u] = v;
+  barrier();
+  vec3 tot = ((s_sg[0] + s_sg[1]) + (s_sg[2] + s_sg[3])) +
+             ((s_sg[4] + s_sg[5]) + (s_sg[6] + s_sg[7]));
+  barrier();
+  return tot;
+}
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint sp = gl_WorkGroupID.y;
+  uint d = gl_LocalInvocationID.x;
+  uint d0 = d * 2u;
+  uint d1 = d0 + 1u;
+  uint h0 = g * 3u;
+  uint h1 = h0 + 1u;
+  uint h2 = h0 + 2u;
+
+  vec2 q0 = vec2(q_buf.data[h0 * 128u + d0], q_buf.data[h0 * 128u + d1]) * kInvSqrtD;
+  vec2 q1 = vec2(q_buf.data[h1 * 128u + d0], q_buf.data[h1 * 128u + d1]) * kInvSqrtD;
+  vec2 q2 = vec2(q_buf.data[h2 * 128u + d0], q_buf.data[h2 * 128u + d1]) * kInvSqrtD;
+
+  vec2 acc0 = vec2(0.0);
+  vec2 acc1 = vec2(0.0);
+  vec2 acc2 = vec2(0.0);
+  vec3 row_max = vec3(-1e30);
+  vec3 row_sum = vec3(0.0);
+
+  if (pc.is_full != 0u) {
+    uint total_k = pc.pos + 1u;
+    uint k_beg = (sp * total_k) / pc.num_splits;
+    uint k_end = ((sp + 1u) * total_k) / pc.num_splits;
+    if (pc.kv_format == 1u) {
+      uint word_in_head = d >> 1u;
+      uint half_shift = (d & 1u) * 16u;
+      for (uint kp = k_beg; kp < k_end; ++kp) {
+        uint widx = pc.cache_base_words + kp * 256u + g * 32u + word_in_head;
+        uint kh = (k_cache.data[widx] >> half_shift) & 0xffffu;
+        uint vh = (v_cache.data[widx] >> half_shift) & 0xffffu;
+        vec2 kd = vec2(decode_fp8_e4m3fn(kh & 0xffu), decode_fp8_e4m3fn(kh >> 8u));
+        vec2 vd = vec2(decode_fp8_e4m3fn(vh & 0xffu), decode_fp8_e4m3fn(vh >> 8u));
+        vec3 s = wg_sum64_vec3(vec3(dot(q0, kd), dot(q1, kd), dot(q2, kd)), d);
+        uint d_dist = pc.pos - kp;
+        if (d_dist < 1024u) {
+          s.x += rel_buf.data[h0 * 1024u + d_dist];
+          s.y += rel_buf.data[h1 * 1024u + d_dist];
+          s.z += rel_buf.data[h2 * 1024u + d_dist];
+        }
+        vec3 new_max = max(row_max, s);
+        vec3 alpha = exp(row_max - new_max);
+        vec3 w = exp(s - new_max);
+        row_sum = row_sum * alpha + w;
+        acc0 = acc0 * alpha.x + w.x * vd;
+        acc1 = acc1 * alpha.y + w.y * vd;
+        acc2 = acc2 * alpha.z + w.z * vd;
+        row_max = new_max;
+      }
+    } else {
+      for (uint kp = k_beg; kp < k_end; ++kp) {
+        uint widx = pc.cache_base_words + kp * 512u + g * 64u + d;
+        vec2 kd = decode_act16_pair(k_cache.data[widx]);
+        vec2 vd = decode_act16_pair(v_cache.data[widx]);
+        vec3 s = wg_sum64_vec3(vec3(dot(q0, kd), dot(q1, kd), dot(q2, kd)), d);
+        uint d_dist = pc.pos - kp;
+        if (d_dist < 1024u) {
+          s.x += rel_buf.data[h0 * 1024u + d_dist];
+          s.y += rel_buf.data[h1 * 1024u + d_dist];
+          s.z += rel_buf.data[h2 * 1024u + d_dist];
+        }
+        vec3 new_max = max(row_max, s);
+        vec3 alpha = exp(row_max - new_max);
+        vec3 w = exp(s - new_max);
+        row_sum = row_sum * alpha + w;
+        acc0 = acc0 * alpha.x + w.x * vd;
+        acc1 = acc1 * alpha.y + w.y * vd;
+        acc2 = acc2 * alpha.z + w.z * vd;
+        row_max = new_max;
+      }
+    }
+  } else {
+    uint slot_lim = (pc.pos < 1024u) ? (pc.pos + 1u) : 1024u;
+    uint s_beg = (sp * slot_lim) / pc.num_splits;
+    uint s_end = ((sp + 1u) * slot_lim) / pc.num_splits;
+    for (uint sl = s_beg; sl < s_end; ++sl) {
+      int kp_i = ring_pos.data[pc.ring_pos_base + sl];
+      if (kp_i < 0 || uint(kp_i) > pc.pos) continue;
+      uint d_dist = pc.pos - uint(kp_i);
+      if (d_dist >= 1024u) continue;
+      uint widx = pc.cache_base_words + sl * 512u + g * 64u + d;
+      vec2 kd = decode_act16_pair(k_cache.data[widx]);
+      vec2 vd = decode_act16_pair(v_cache.data[widx]);
+      vec3 s = wg_sum64_vec3(vec3(dot(q0, kd), dot(q1, kd), dot(q2, kd)), d);
+      s.x += rel_buf.data[h0 * 1024u + d_dist];
+      s.y += rel_buf.data[h1 * 1024u + d_dist];
+      s.z += rel_buf.data[h2 * 1024u + d_dist];
+      vec3 new_max = max(row_max, s);
+      vec3 alpha = exp(row_max - new_max);
+      vec3 w = exp(s - new_max);
+      row_sum = row_sum * alpha + w;
+      acc0 = acc0 * alpha.x + w.x * vd;
+      acc1 = acc1 * alpha.y + w.y * vd;
+      acc2 = acc2 * alpha.z + w.z * vd;
+      row_max = new_max;
+    }
+  }
+
+  uint base = pc.part_word_off + (g * pc.num_splits + sp) * 390u;
+  if (d == 0u) {
+    part_buf.data[base + 0u] = row_max.x;
+    part_buf.data[base + 1u] = row_max.y;
+    part_buf.data[base + 2u] = row_max.z;
+    part_buf.data[base + 3u] = row_sum.x;
+    part_buf.data[base + 4u] = row_sum.y;
+    part_buf.data[base + 5u] = row_sum.z;
+  }
+  part_buf.data[base + 6u + d0] = acc0.x;
+  part_buf.data[base + 6u + d1] = acc0.y;
+  part_buf.data[base + 134u + d0] = acc1.x;
+  part_buf.data[base + 134u + d1] = acc1.y;
+  part_buf.data[base + 262u + d0] = acc2.x;
+  part_buf.data[base + 262u + d1] = acc2.y;
+}

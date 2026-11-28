@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -246,6 +247,7 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path) : path_(path
 }
 
 SafetensorsFile::~SafetensorsFile() {
+    if (direct_fd_ >= 0) { ::close(direct_fd_); }
     if (fd_ >= 0) { ::close(fd_); }
 }
 
@@ -253,17 +255,20 @@ SafetensorsFile::SafetensorsFile(SafetensorsFile&& other) noexcept
     : path_(std::move(other.path_)), fd_(std::exchange(other.fd_, -1)),
       pack_(std::move(other.pack_)),
       open_stat_(std::exchange(other.open_stat_, SafetensorsFileStat{})),
+      direct_fd_(std::exchange(other.direct_fd_, -1)),
       file_size_(other.file_size_), data_offset_(other.data_offset_),
       metadata_(std::move(other.metadata_)), tensors_(std::move(other.tensors_)),
       index_(std::move(other.index_)) {}
 
 SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& other) noexcept {
     if (this != &other) {
+        if (direct_fd_ >= 0) { ::close(direct_fd_); }
         if (fd_ >= 0) { ::close(fd_); }
         path_        = std::move(other.path_);
         fd_          = std::exchange(other.fd_, -1);
         pack_        = std::move(other.pack_);
         open_stat_   = std::exchange(other.open_stat_, SafetensorsFileStat{});
+        direct_fd_   = std::exchange(other.direct_fd_, -1);
         file_size_   = other.file_size_;
         data_offset_ = other.data_offset_;
         metadata_    = std::move(other.metadata_);
@@ -327,6 +332,101 @@ void SafetensorsFile::read_range(std::uint64_t offset, std::uint64_t bytes, void
         offset += static_cast<std::uint64_t>(got);
         bytes -= static_cast<std::uint64_t>(got);
     }
+}
+
+void SafetensorsFile::configure_random_access(bool try_odirect) noexcept {
+    if (fd_ >= 0) {
+        (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM);
+    }
+#ifdef O_DIRECT
+    if (try_odirect && direct_fd_ < 0) {
+        const int dfd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        if (dfd >= 0) {
+            direct_fd_ = dfd;
+        }
+    }
+#else
+    (void)try_odirect;
+#endif
+}
+
+void SafetensorsFile::read_range_direct(std::uint64_t offset, std::uint64_t bytes, void* dst) const {
+    if (offset > file_size_ || bytes > file_size_ - offset) {
+        fail(path_, "read of " + std::to_string(bytes) + " bytes at " + std::to_string(offset) +
+                        " exceeds the file");
+    }
+    if (bytes == 0) { return; }
+#ifdef O_DIRECT
+    if (direct_fd_ >= 0) {
+        constexpr std::uint64_t kAlign = 4096u;
+        const std::uint64_t a_off = offset & ~(kAlign - 1u);
+        const std::uint64_t head  = offset - a_off;
+        const std::uint64_t end   = offset + bytes;
+        const std::uint64_t a_end = (end + kAlign - 1u) & ~(kAlign - 1u);
+        const std::uint64_t a_len = a_end - a_off;
+
+        const bool dst_aligned = (reinterpret_cast<std::uintptr_t>(dst) & (kAlign - 1u)) == 0u;
+        if (head == 0u && (bytes & (kAlign - 1u)) == 0u && dst_aligned && a_end <= file_size_) {
+            auto* out = static_cast<char*>(dst);
+            std::uint64_t rem = bytes;
+            std::uint64_t cur = offset;
+            bool ok = true;
+            while (rem > 0) {
+                const std::size_t want =
+                    static_cast<std::size_t>(std::min<std::uint64_t>(rem, std::uint64_t(1) << 30));
+                const ssize_t got = ::pread(direct_fd_, out, want, static_cast<off_t>(cur));
+                if (got < 0) {
+                    if (errno == EINTR) { continue; }
+                    ok = false;
+                    break;
+                }
+                if (got == 0) { ok = false; break; }
+                out += got;
+                cur += static_cast<std::uint64_t>(got);
+                rem -= static_cast<std::uint64_t>(got);
+            }
+            if (ok) { return; }
+        } else {
+            struct AlignedScratch {
+                void* ptr = nullptr;
+                std::size_t cap = 0;
+                ~AlignedScratch() { std::free(ptr); }
+                bool ensure(std::size_t n) noexcept {
+                    if (n <= cap) { return true; }
+                    void* p = nullptr;
+                    if (::posix_memalign(&p, 4096, n) != 0 || p == nullptr) { return false; }
+                    std::free(ptr);
+                    ptr = p;
+                    cap = n;
+                    return true;
+                }
+            };
+            thread_local AlignedScratch scratch;
+            if (a_len <= (std::size_t(16) << 20) && scratch.ensure(static_cast<std::size_t>(a_len))) {
+                auto* buf = static_cast<char*>(scratch.ptr);
+                std::uint64_t done = 0;
+                bool ok = true;
+                while (done < head + bytes) {
+                    const std::size_t want = static_cast<std::size_t>(a_len - done);
+                    const ssize_t got =
+                        ::pread(direct_fd_, buf + done, want, static_cast<off_t>(a_off + done));
+                    if (got < 0) {
+                        if (errno == EINTR) { continue; }
+                        ok = false;
+                        break;
+                    }
+                    if (got == 0) { break; }
+                    done += static_cast<std::uint64_t>(got);
+                }
+                if (ok && done >= head + bytes) {
+                    std::memcpy(dst, buf + head, static_cast<std::size_t>(bytes));
+                    return;
+                }
+            }
+        }
+    }
+#endif
+    read_range(offset, bytes, dst);
 }
 
 void SafetensorsFile::read(const SafetensorsTensor& tensor, void* dst) const {

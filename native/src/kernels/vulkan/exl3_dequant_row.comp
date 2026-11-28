@@ -1,0 +1,131 @@
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer CodesBuf {
+  uint data[];
+} codes_buf;
+
+layout(std430, binding = 1) readonly buffer RinBuf {
+  uint data[];
+} rin_buf;
+
+layout(std430, binding = 2) readonly buffer ExpertsBuf {
+  int data[];
+} exp_buf;
+
+layout(std430, binding = 3) writeonly buffer TmpOutBuf {
+  float data[];
+} tmp_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint bits;
+  uint num_experts;
+  uint num_selected;
+  uint rows;
+  uint cols;
+  uint codes_byte_off;
+  uint rin_byte_off;
+  uint exp_word_off;
+  uint out_word_off;
+  uint out_sel_offset;
+  uint use_expert_override;
+  uint expert_override;
+} pc;
+
+shared float s_strip[16 * 128];  // 8 KiB exact (fits comfortably under 32 KiB Adreno limit)
+
+float fp16_bits_to_float(uint h) {
+  return unpackHalf2x16(h & 0xffffu).x;
+}
+
+uint read_code_u32(uint byte_addr) {
+  uint lo = codes_buf.data[byte_addr >> 2u];
+  uint sh = (byte_addr & 3u) * 8u;
+  if (sh == 0u) return lo;
+  uint hi = codes_buf.data[(byte_addr >> 2u) + 1u];
+  return (lo >> sh) | (hi << (32u - sh));
+}
+
+uint read_rin_u16(uint byte_addr) {
+  uint w = rin_buf.data[byte_addr >> 2u];
+  return (w >> ((byte_addr & 3u) * 8u)) & 0xffffu;
+}
+
+float decode_mcg(uint st16) {
+  uint p = st16 * 0xCBAC1FEDu;
+  uint u = (p & 0x8fff8fffu) ^ 0x3b603b60u;
+  vec2 v = unpackHalf2x16(u);
+  uint w = floatBitsToUint(v.x + v.y);
+  return uintBitsToFloat((w + 0x0fffu + ((w >> 13u) & 1u)) & 0xffffe000u);
+}
+
+void main() {
+  uint cb = gl_WorkGroupID.x;
+  uint nt = gl_WorkGroupID.y;
+  uint sel = gl_WorkGroupID.z;
+  uint tid = gl_LocalInvocationID.x;
+
+  uint cols_blks = pc.cols / 128u;
+  uint rows_tiles = pc.rows / 16u;
+  if (cb >= cols_blks || nt >= rows_tiles || sel >= pc.num_selected) {
+    return;
+  }
+
+  uint e = (pc.use_expert_override != 0u) ? pc.expert_override : uint(exp_buf.data[pc.exp_word_off + sel]);
+  if (e >= pc.num_experts) return;
+
+  uint warp = tid >> 5u;
+  uint lane = tid & 31u;
+  uint nw = 8u * pc.bits;
+  uint tile_bytes = 32u * pc.bits;
+  uint kt_tiles = pc.cols / 16u;
+  uint exp_code_stride = rows_tiles * kt_tiles * tile_bytes;
+
+  for (uint nc = warp; nc < 8u; nc += 4u) {
+    uint kt = cb * 8u + nc;
+    uint tile_off = pc.codes_byte_off + e * exp_code_stride + (nt * kt_tiles + kt) * tile_bytes;
+    for (uint half_i = 0u; half_i < 2u; ++half_i) {
+      uint t_off = lane * 8u + half_i * 4u;
+      uint b0 = (t_off + 257u) * pc.bits - 16u;
+      uint w0 = (b0 >> 5u) % nw;
+      uint w1 = (w0 + 1u) % nw;
+      uint sh = b0 & 31u;
+      uint a0 = read_code_u32(tile_off + w0 * 4u);
+      uint a1 = read_code_u32(tile_off + w1 * 4u);
+      uint win = (sh == 0u) ? a0 : ((a0 << sh) | (a1 >> (32u - sh)));
+      for (uint m = 0u; m < 4u; ++m) {
+        uint st = (win >> (16u - m * pc.bits)) & 0xffffu;
+        uint j = half_i * 4u + m;
+        uint kr = (lane & 3u) * 2u + (j & 1u) + (((j & 2u) != 0u) ? 8u : 0u);
+        uint r_loc = (lane >> 2u) + (((j & 4u) != 0u) ? 8u : 0u);
+        s_strip[r_loc * 128u + nc * 16u + kr] = decode_mcg(st);
+      }
+    }
+  }
+  barrier();
+
+  for (uint h = 1u; h < 128u; h <<= 1u) {
+    for (uint k = tid; k < 1024u; k += 128u) {
+      uint r = k >> 6u;
+      uint b = k & 63u;
+      uint idx0 = ((b & ~(h - 1u)) << 1u) | (b & (h - 1u));
+      uint idx1 = idx0 + h;
+      float va = s_strip[r * 128u + idx0];
+      float vb = s_strip[r * 128u + idx1];
+      s_strip[r * 128u + idx0] = va + vb;
+      s_strip[r * 128u + idx1] = va - vb;
+    }
+    barrier();
+  }
+
+  float rin_val = fp16_bits_to_float(read_rin_u16(pc.rin_byte_off + (e * pc.cols + cb * 128u + tid) * 2u));
+  float inv_sqrt128 = 0.08838834764831844296;
+  float scale = rin_val * inv_sqrt128;
+
+  uint out_sel = pc.out_sel_offset + sel;
+  for (uint r = 0u; r < 16u; ++r) {
+    uint dst_idx = pc.out_word_off + ((out_sel * pc.rows + nt * 16u + r) * pc.cols + cb * 128u + tid);
+    tmp_buf.data[dst_idx] = s_strip[r * 128u + tid] * scale;
+  }
+}

@@ -554,7 +554,7 @@ bool check_token_bounds_contract(int vocab_size, const std::vector<std::uint8_t>
       if (got[j] != kSentinel) row0_untouched = false;
     }
     if (path != ops::DispatchPath::Native || flag_val != 1u || !row0_untouched) {
-      std::fprintf(stderr, "token-bounds cuda PreValidated check failed path=%d flag=%u row0_untouched=%d\n",
+      std::fprintf(stderr, "token-bounds native PreValidated check failed path=%d flag=%u row0_untouched=%d\n",
                    int(path), flag_val, int(row0_untouched));
     }
     ok &= (path == ops::DispatchPath::Native) && (flag_val == 1u) && row0_untouched;
@@ -678,6 +678,29 @@ bool check_stream_ordering_copy_kernel_read(const std::vector<std::uint8_t>& tab
   return ok;
 }
 
+bool check_device_buffer_oom_release_hook() {
+  bool hook_called = false;
+  const int hook_id = add_release_hook([&]() {
+    hook_called = true;
+    return true;
+  });
+  fail_next_allocations(1);
+  DeviceBuffer recovered(4096);
+  remove_release_hook(hook_id);
+  bool ok = hook_called && (recovered.p != nullptr);
+
+  fail_next_allocations(1);
+  bool threw = false;
+  try {
+    DeviceBuffer unrecovered(4096);
+  } catch (const std::runtime_error&) {
+    threw = true;
+  }
+  ok &= threw;
+  std::printf("%s DeviceBuffer OOM release-hook retry and unrecovered failure\n", ok ? "PASS" : "FAIL");
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -738,6 +761,7 @@ int main() {
 
   ok &= check_token_bounds_contract(V, table, norm_f32, stream);
   ok &= check_stream_ordering_copy_kernel_read(table, norm_f32, V);
+  ok &= check_device_buffer_oom_release_hook();
 
   // Explicit rejection checks: disabled fallback and invalid descriptors.
   {

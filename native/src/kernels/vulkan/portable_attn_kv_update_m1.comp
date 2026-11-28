@@ -1,0 +1,195 @@
+#version 450
+
+// M==1 K/V short-conv + L2/RMS norm + KV cache append (HKV=8, D=128, CONV_C=1024).
+// Dispatched with gx = 8 (one 128-thread WG per KV head).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ProjBuf { float data[]; } proj_buf;
+layout(std430, binding = 1) readonly buffer KConvWBuf { float data[]; } kcw_buf;
+layout(std430, binding = 2) readonly buffer VConvWBuf { float data[]; } vcw_buf;
+layout(std430, binding = 3) buffer ConvKStateBuf { float data[]; } ck_buf;
+layout(std430, binding = 4) buffer ConvVStateBuf { float data[]; } cv_buf;
+layout(std430, binding = 5) writeonly buffer KCacheBuf { uint data[]; } k_cache;
+layout(std430, binding = 6) writeonly buffer VCacheBuf { uint data[]; } v_cache;
+layout(std430, binding = 7) writeonly buffer RingPosBuf { int data[]; } ring_pos;
+
+layout(push_constant) uniform PushConsts {
+  uint is_full;
+  uint kv_format;          // 0 = Act, 1 = Fp8
+  uint act_mode;           // 1 = BF16, 2 = FP16
+  uint pos;
+  uint cache_row_word_off; // uint32 word offset for this row in k_cache/v_cache
+  uint ring_pos_idx;       // index into ring_pos[] (unused if is_full != 0)
+  uint k_off;
+  uint v_off;
+  uint kdyn_off;
+  uint vdyn_off;
+  uint ck_word_off;
+  uint cv_word_off;
+} pc;
+
+shared float s_red[128];
+shared uint s_kp[128];
+shared uint s_vp[128];
+
+const float kInv3 = 1.0 / 3.0;
+const float kInvSqrt5 = 0.44721359549995793928;
+const float kEps = 1e-6;
+
+uint float_to_bf16_bits_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return (w >> 16u) | 0x40u;
+  return ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+uint encode16(float f) {
+  return (pc.act_mode == 1u) ? float_to_bf16_bits_rn(f) : float_to_fp16_bits_sat(f);
+}
+
+float round_act(float f) {
+  return (pc.act_mode == 1u) ? uintBitsToFloat(float_to_bf16_bits_rn(f) << 16u)
+                             : unpackHalf2x16(float_to_fp16_bits_sat(f)).x;
+}
+
+uint float_to_fp8_e4m3fn_sat(float x) {
+  uint w = floatBitsToUint(x);
+  uint sign = (w >> 24u) & 0x80u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return 0x7fu;
+  float ax = uintBitsToFloat(abs_w);
+  if (ax > 448.0) ax = 448.0;
+  if (ax == 0.0) return sign;
+  if (ax < 0.015625) {
+    float scaled = ax * 512.0;
+    uint q = uint(floor(scaled));
+    float rem = scaled - float(q);
+    if (rem > 0.5 || (rem == 0.5 && (q & 1u) != 0u)) ++q;
+    return sign | q;
+  }
+  uint aw = floatBitsToUint(ax);
+  int e4 = int((aw >> 23u) & 0xffu) - 127 + 7;
+  int m = int((aw >> 20u) & 0x7u);
+  uint rem = aw & 0xfffffu;
+  if (rem > 0x80000u || (rem == 0x80000u && (m & 1) != 0)) {
+    ++m;
+    if (m == 8) { m = 0; ++e4; }
+  }
+  if (e4 > 15 || (e4 == 15 && m > 6)) { e4 = 15; m = 6; }
+  return sign | (uint(e4) << 3u) | uint(m);
+}
+
+float wg_sum128(float v, uint d) {
+  s_red[d] = v;
+  barrier();
+  for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+    if (d < stride) s_red[d] += s_red[d + stride];
+    barrier();
+  }
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint d = gl_LocalInvocationID.x;
+  uint c = g * 128u + d;
+
+  float xk0 = proj_buf.data[pc.k_off + c];
+  float xv0 = proj_buf.data[pc.v_off + c];
+  float sk0 = ck_buf.data[pc.ck_word_off + c];
+  float sk1 = ck_buf.data[pc.ck_word_off + 1024u + c];
+  float sk2 = ck_buf.data[pc.ck_word_off + 2048u + c];
+  float sv0 = cv_buf.data[pc.cv_word_off + c];
+  float sv1 = cv_buf.data[pc.cv_word_off + 1024u + c];
+  float sv2 = cv_buf.data[pc.cv_word_off + 2048u + c];
+
+  float kn;
+  float vn;
+  if (pc.is_full != 0u) {
+    float rk = (kcw_buf.data[0u * 1024u + c] + proj_buf.data[pc.kdyn_off + g * 4u + 0u]) * xk0 +
+               (kcw_buf.data[1u * 1024u + c] + proj_buf.data[pc.kdyn_off + g * 4u + 1u]) * sk2 +
+               (kcw_buf.data[2u * 1024u + c] + proj_buf.data[pc.kdyn_off + g * 4u + 2u]) * sk1 +
+               (kcw_buf.data[3u * 1024u + c] + proj_buf.data[pc.kdyn_off + g * 4u + 3u]) * sk0;
+    float rv = (vcw_buf.data[0u * 1024u + c] + proj_buf.data[pc.vdyn_off + g * 4u + 0u]) * xv0 +
+               (vcw_buf.data[1u * 1024u + c] + proj_buf.data[pc.vdyn_off + g * 4u + 1u]) * sv2 +
+               (vcw_buf.data[2u * 1024u + c] + proj_buf.data[pc.vdyn_off + g * 4u + 2u]) * sv1 +
+               (vcw_buf.data[3u * 1024u + c] + proj_buf.data[pc.vdyn_off + g * 4u + 3u]) * sv0;
+    kn = round_act((rk + xk0) * kInv3);
+    vn = round_act((rv + xv0) * kInv3);
+  } else {
+    uint wb = c * 4u;
+    float rk = kcw_buf.data[wb + 0u] * sk0 + kcw_buf.data[wb + 1u] * sk1 +
+               kcw_buf.data[wb + 2u] * sk2 + kcw_buf.data[wb + 3u] * xk0;
+    float rv = vcw_buf.data[wb + 0u] * sv0 + vcw_buf.data[wb + 1u] * sv1 +
+               vcw_buf.data[wb + 2u] * sv2 + vcw_buf.data[wb + 3u] * xv0;
+    kn = round_act((rk + xk0) * kInvSqrt5);
+    vn = round_act((rv + xv0) * kInvSqrt5);
+  }
+
+  ck_buf.data[pc.ck_word_off + c] = sk1;
+  ck_buf.data[pc.ck_word_off + 1024u + c] = sk2;
+  ck_buf.data[pc.ck_word_off + 2048u + c] = xk0;
+  cv_buf.data[pc.cv_word_off + c] = sv1;
+  cv_buf.data[pc.cv_word_off + 1024u + c] = sv2;
+  cv_buf.data[pc.cv_word_off + 2048u + c] = xv0;
+
+  float kss = wg_sum128(kn * kn, d);
+  float knrm = sqrt(kss) + 1e-6;
+  float kcf = (knrm > 22.627416997969522) ? (22.627416997969522 / knrm) : 1.0;
+  float kh = round_act(kn * kcf);
+
+  float vss = wg_sum128(vn * vn, d);
+  float vrinv = 1.0 / sqrt(vss / 128.0 + kEps);
+  float vh = round_act(vn * vrinv);
+
+  if (pc.is_full != 0u && pc.kv_format == 1u) {
+    s_kp[d] = float_to_fp8_e4m3fn_sat(kh);
+    s_vp[d] = float_to_fp8_e4m3fn_sat(vh);
+    barrier();
+    if (d < 32u) {
+      uint b0 = 4u * d;
+      uint kw = s_kp[b0] | (s_kp[b0 + 1u] << 8u) | (s_kp[b0 + 2u] << 16u) | (s_kp[b0 + 3u] << 24u);
+      uint vw = s_vp[b0] | (s_vp[b0 + 1u] << 8u) | (s_vp[b0 + 2u] << 16u) | (s_vp[b0 + 3u] << 24u);
+      k_cache.data[pc.cache_row_word_off + g * 32u + d] = kw;
+      v_cache.data[pc.cache_row_word_off + g * 32u + d] = vw;
+    }
+  } else {
+    s_kp[d] = encode16(kh);
+    s_vp[d] = encode16(vh);
+    barrier();
+    if (d < 64u) {
+      uint b0 = 2u * d;
+      k_cache.data[pc.cache_row_word_off + g * 64u + d] = s_kp[b0] | (s_kp[b0 + 1u] << 16u);
+      v_cache.data[pc.cache_row_word_off + g * 64u + d] = s_vp[b0] | (s_vp[b0 + 1u] << 16u);
+    }
+    if (pc.is_full == 0u && g == 0u && d == 0u) {
+      ring_pos.data[pc.ring_pos_idx] = int(pc.pos);
+    }
+  }
+}

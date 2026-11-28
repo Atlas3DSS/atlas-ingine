@@ -15,7 +15,8 @@
 #pragma once
 
 #ifndef INGINE_BACKEND_CUDA
-#if defined(INGINE_BACKEND_CPU) || defined(INGINE_BACKEND_HIP) || defined(INGINE_BACKEND_MLX) || defined(INGINE_BACKEND_SYCL)
+#if defined(INGINE_BACKEND_CPU) || defined(INGINE_BACKEND_VULKAN) || defined(INGINE_BACKEND_HIP) || \
+    defined(INGINE_BACKEND_MLX) || defined(INGINE_BACKEND_SYCL)
 #define INGINE_BACKEND_CUDA 0
 #else
 #define INGINE_BACKEND_CUDA 1
@@ -38,6 +39,7 @@ enum class BackendKind : std::uint8_t {
   Hip = 2,
   Mlx = 3,
   Sycl = 4,
+  Vulkan = 5,
 };
 
 enum class MemorySpace : std::uint8_t {
@@ -74,6 +76,14 @@ struct DeviceCaps {
   bool supports_wmma_or_xmx = false;
   bool prefers_direct_device_alloc = true;
   bool unified_memory = false;
+  std::size_t max_storage_buffer_range = 0;
+  std::size_t non_coherent_atom_size = 1;
+  bool has_vk_memory_budget = false;
+  bool has_arm64_dotprod = false;
+  bool has_arm64_i8mm = false;
+  bool has_arm64_bf16 = false;
+  bool has_arm64_fp16 = false;
+  bool kleidiai_enabled = false;
 };
 
 enum class GraphRequirement : std::uint8_t {
