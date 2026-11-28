@@ -39,7 +39,15 @@ inline constexpr int kMpolMfMove     = 2;
 
 inline bool hugepages_enabled() noexcept {
     const char* env = std::getenv("INGINE_DISABLE_HUGEPAGES");
-    if (!env || env[0] == '\0') { return true; }
+    if (!env || env[0] == '\0') {
+#if defined(__ANDROID__)
+        // Android zRAM reclaims 4 KiB pages; 2 MiB MADV_HUGEPAGE regions inflate resident anon RSS
+        // and trigger lmkd under mobile RAM pressure unless explicitly opted in via =0/false.
+        return false;
+#else
+        return true;
+#endif
+    }
     if (std::strcmp(env, "0") == 0) { return true; }
     if (std::strcmp(env, "false") == 0 || std::strcmp(env, "FALSE") == 0) { return true; }
     return false;
@@ -216,6 +224,15 @@ struct SmapsHugePageInfo {
     bool readable                       = false;
 };
 
+inline std::uintptr_t untag_user_addr(const void* ptr) noexcept {
+    auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+#if defined(__aarch64__)
+    // Strip ARM64 TBI top-byte tag (e.g., Android Scudo heap pointers) for /proc/self/*maps matching.
+    addr &= 0x00ffffffffffffffull;
+#endif
+    return addr;
+}
+
 // Inspects /proc/self/smaps for VMAs overlapping [ptr, ptr + bytes) and sums AnonHugePages and Rss.
 inline SmapsHugePageInfo query_range_smaps_hugepages(const void* ptr, std::size_t bytes) {
     SmapsHugePageInfo info;
@@ -224,8 +241,9 @@ inline SmapsHugePageInfo query_range_smaps_hugepages(const void* ptr, std::size_
     if (!in) { return info; }
     info.readable = true;
 
-    const auto target_lo = reinterpret_cast<std::uintptr_t>(ptr);
-    const auto target_hi = target_lo + bytes;
+    const std::uintptr_t target_lo = untag_user_addr(ptr);
+    if (bytes > std::numeric_limits<std::uintptr_t>::max() - target_lo) { return info; }
+    const std::uintptr_t target_hi = target_lo + bytes;
     bool in_overlap      = false;
     std::string line;
     while (std::getline(in, line)) {
@@ -279,9 +297,9 @@ inline NumaMapsInfo query_range_numa_nodes(const void* ptr, std::size_t bytes) {
     NumaMapsInfo info;
     if (!ptr || bytes == 0) { return info; }
 
-    const auto target_lo = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t target_lo = untag_user_addr(ptr);
     if (bytes > std::numeric_limits<std::uintptr_t>::max() - target_lo) { return info; }
-    const auto target_hi = target_lo + bytes;
+    const std::uintptr_t target_hi = target_lo + bytes;
 
     std::vector<std::uintptr_t> vma_starts;
     {
