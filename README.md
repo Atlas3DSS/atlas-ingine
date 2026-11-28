@@ -62,7 +62,7 @@ All figures below come from verified, SHA-256-pinned local or bounded cloud runs
 
 ![Public Inkling-2-Mini recipes on one harness (knapcio speedbench), with atlas-ingine on Tesla V100 cards added; at equal load the DGX Spark recipes are ahead](docs/media/best_public_recipes_one_harness.png)
 
-The DGX Spark rows are other projects' published figures on their own hardware (public table of 2026-11-28), not re-measured here. The atlas-ingine rows are the 2026-11-25 Tesla V100 runs described [below](#tesla-v100-sm_70-matched-test-load-multi-gpu-and-other-engines-published-figures); the quality check has not been run on them.
+The DGX Spark rows are other projects' published figures on their own hardware (public table of 2026-11-28), not re-measured here. The atlas-ingine `TP4+EP4` and DSpark rows are the 2026-11-25 Tesla V100 runs described [below](#tesla-v100-sm_70-matched-test-load-multi-gpu-and-other-engines-published-figures); the quality check has not been run on them. The DFlash2 row was measured 2026-11-28 on one Tesla V100 at `main` commit `e656fec` (`--dflash2-dir`, `--kv-fp8 --max-ctx 262144 --max-batch 1`): `116.40 tok/s` across all 73 prompts (`102.93` prose, `134.24` code, 0 failed requests), ahead of every one-Spark row for a single request (best `87.2`). That configuration serves one request at a time, so it has no 24-user figure, and the one-Spark rows stay ahead on cold prefill (`5,720` against `2,904 tok/s` at 8K, `3,885` against `1,658` at 128K) and start-up (`8 s` against `26.6 s`). Its 295-item quality check has not finished. The figure lists every lead of more than 5 % over atlas-ingine under the table.
 
 ![Long-context runs near one million tokens on a rented RTX PRO 6000, shown as run against planned, beside the published full 1,048,576-token results on four cards](docs/media/best_long_context.png)
 
@@ -103,7 +103,7 @@ Two RTX PRO 6000 machines ran the same seven tasks with the models already loade
 
 ![Seventeen hard Loktar web tasks, one attempt each: tasks passed and mean score for upstream ingine, Project Maya, StrataEngine and llama.cpp with and without thinking, and atlas-ingine shown apart](docs/media/best_loktar17_across_engines.png)
 
-Each engine serves Inkling-2-Mini and gets one attempt per task with a 14,336-token limit; an unmodified browser checker passes or fails each page. Every row is a single run on the card it names, so small gaps between rows are not a ranking. The 17 tasks were chosen because atlas-ingine failed them on the first attempt and the Verified Ledger repair loop later fixed them, so its `17/17` describes how the set was picked and is shown apart from the one-attempt rows. More arms are still running.
+Each engine serves Inkling-2-Mini and gets one attempt per task with a 14,336-token limit; an unmodified browser checker passes or fails each page. Every row is a single run on the card it names, so small gaps between rows are not a ranking. The 17 tasks were chosen because atlas-ingine failed them on the first attempt and the Verified Ledger repair loop later fixed them, so its `17/17` describes how the set was picked and is shown apart from the one-attempt rows. Project Maya ran both modes on the same card: `15/17` without thinking and `9/17` with it, and 2 of the 8 thinking-mode fails stopped at the token limit. More arms are still running.
 
 ### 4. Published Negative Results & Failure Boundaries
 
