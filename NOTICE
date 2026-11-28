@@ -148,3 +148,18 @@ Modifications by Atlas3DSS:
   16-value sub-block, split-K warps, fused SwiGLU epilogue) follows the Volta
   decode experts of Project Maya's ik2 engine (MIT License, Copyright (c) 2026
   Peasant Smith and the Project Maya contributors).
+- Phase 3 target vendor backend slices (pure native C++20 AMD ROCm/HIP, Apple
+  MLX/Metal, Intel SYCL/oneAPI HAL/Ops/policy primitives):
+  * HIP device intrinsic compatibility mappings (v_perm_b32, sudot4/sdot4, SWAR
+    vsub4, wave64 logical-32 half-wavefront ballot/sync, gfx11/gfx12 RDNA WMMA
+    row mapping, EXL3 scalar prompt tile policy) and Metal parallel pread
+    chunking patterns studied from Strata / Project Maya
+    (https://github.com/Atlas3DSS/project-maya, MIT License).
+  * HIP/SYCL CMake discovery patterns (oneAPI SYCL/icpx, Level Zero direct
+    device allocation, oneMKL/oneDNN vendor guard) studied from ggml-hip and
+    ggml-sycl in llama.cpp / atlas-engine (MIT License, Copyright (c) The ggml authors).
+  * AMDGPU user-space HCQ packet builders (PM4 Type-3, SDMA6/4, 64-byte HSA AQL,
+    Strix Halo gfx1151 CWSR sizing, RDNA4/CDNA3/CDNA4 matrix-core operand layouts)
+    and Apple Metal queue/residency/ICB planner patterns studied from tinygrad
+    (https://github.com/tinygrad/tinygrad @ d374ba7, MIT License,
+    Copyright (c) 2024, the tiny corp).
