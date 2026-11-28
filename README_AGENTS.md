@@ -118,6 +118,14 @@ We publish failures with the same provenance as passes:
 - **8 GB Pack KernelBench Recovery (`#810`):** On the `98` of `100` Level-2 tasks evaluable in all four arms, the `Atlas-8G-Q20Down` GGUF pack passed **`2/98`** bare and **`2/98`** with the Verified Ledger, against **`64/98`** bare and `56/98` with the ledger for its BF16 parent. The ledger restored none of the tasks that only the parent solved → [Section below](#kernelbench-level-2-benchmarks-100-tasks-continual-learning--verified-ledger).
 - **BFCL v3, Robo Use & SkillsBench:** Verified Ledger made no detectable difference on BFCL v3 multi-turn (`341/800` vs `342/800` stock), BenchFlow Robo Use (`232` vs `229` over `451` matched pairs) or the partial SkillsBench run (`8` vs `9` of `43` pairs without skills, `13` vs `13` of `40` with skills) → [Section below](#kernelbench-level-2-benchmarks-100-tasks-continual-learning--verified-ledger).
 
+## Why Choose Omni by Atlas
+
+![Why choose Omni: twelve tiles, one per part of the local stack, each with numbers read from a result file and the limit that goes with them](docs/media/why_choose_omni.png)
+
+One tile per part of the local stack. The script that draws the panel reads each number from a result file and stops if a value it expects is not there, and each tile prints the limit that goes with its numbers. A part with no checked result file, or still being measured, has no tile. The tiles are separate tests on the cards they name and do not rank one part against another.
+
+Five tiles, and the speech timing in the voice tile, repeat results described elsewhere in this file: words and code ([public recipes on one harness](#1-local-inference-speed-long-context--edge-hardware-atlas-ingine)), the MiniMax-H3 picture and video and the Qwen3-TTS speech timing ([seven tasks on one RTX PRO 6000](#seven-tasks-on-one-rtx-pro-6000-from-a-text-answer-to-a-10-second-video-with-sound)), the 500-turn Verified Ledger run and the Galaxy S24 Ultra row ([section 3](#3-verified-ledger-coding-hardware-cad--alignment-inkling-2-mini-unchanged-weights) and the table above it). The other tiles (the locked voice, the Kokoro-82M word error, the music slice, the answer through the app, PRXPixel, Qwen3.8-27B with a draft model, EmbeddingGemma 2 and Atlas Forge) have no section of their own here, so the text in the tile is the full statement of what was measured. Three results depend on code that is not on `main`: the DGX Spark figure (four fixes not merged yet), the Qwen3.8-27B tile (a development branch) and the music slice (code and masks not published).
+
 ## Why Use Ingine by Atlas
 
 ![Why use Ingine by Atlas: GPU coverage, 1,000,000-token context, speed, and agent reliability](docs/media/why_atlas_ingine.png)
