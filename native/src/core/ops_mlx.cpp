@@ -123,12 +123,28 @@ MtlPipelines& shared_pipelines() {
         throw std::runtime_error(std::string("ops(MLX/Metal): Metal shader compile failed: ") +
                                  (err ? err.localizedDescription.UTF8String : "unknown"));
       }
+      auto make_icb_pso = [&](id<MTLFunction> fn, const char* label) -> id<MTLComputePipelineState> {
+        MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+        desc.computeFunction = fn;
+        desc.supportIndirectCommandBuffers = YES;
+        NSError* pso_err = nil;
+        id<MTLComputePipelineState> pso = [p.device newComputePipelineStateWithDescriptor:desc
+                                                                                  options:MTLPipelineOptionNone
+                                                                               reflection:nil
+                                                                                    error:&pso_err];
+#if !__has_feature(objc_arc)
+        [desc release];
+#endif
+        if (!pso) {
+          throw std::runtime_error(std::string("ops(MLX/Metal): ") + label + " PSO creation failed: " +
+                                   (pso_err ? pso_err.localizedDescription.UTF8String : "unknown"));
+        }
+        return pso;
+      };
       id<MTLFunction> fn_dec = [lib newFunctionWithName:@"decode_q4_0_msl"];
       id<MTLFunction> fn_emb = [lib newFunctionWithName:@"embed_q4_rmsnorm_msl"];
-      p.decode_pso = [p.device newComputePipelineStateWithFunction:fn_dec error:&err];
-      if (!p.decode_pso) throw std::runtime_error("ops(MLX/Metal): decode PSO creation failed");
-      p.embed_pso = [p.device newComputePipelineStateWithFunction:fn_emb error:&err];
-      if (!p.embed_pso) throw std::runtime_error("ops(MLX/Metal): embed PSO creation failed");
+      p.decode_pso = make_icb_pso(fn_dec, "decode");
+      p.embed_pso = make_icb_pso(fn_emb, "embed");
     }
   });
   return p;

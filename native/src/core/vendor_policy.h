@@ -4,9 +4,16 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <climits>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -163,6 +170,84 @@ constexpr int select_exl3_scalar_rows(int mode, bool gate_up, int max_rows, int 
   return gate_up ? (max_rows < gate_up_min ? 8 : 12) : (max_rows < down_min ? 12 : 24);
 }
 
+// Matrix-core operand coordinate (row, col) within a single warp/wavefront tile.
+struct MatrixCoord {
+  int row = 0;
+  int col = 0;
+  constexpr bool operator==(const MatrixCoord&) const noexcept = default;
+};
+
+struct HipCodegenFlags {
+  bool prefer_cumode = false;
+  bool use_flat_workgroup_size_attr = true;
+  bool prefer_nontemporal_weight_loads = false;
+  bool requires_fp_contract_on = false;
+  bool has_mfma_wave64 = false;
+  bool has_rdna4_half_frag_wmma = false;
+  bool has_fp8_matrix_core = false;
+  int rdna_wmma_a_b_elems_per_lane = 0;
+};
+
+// Codegen feature matrix for AMD RDNA3/3.5/4 & CDNA1-4 (patterns studied from tinygrad tc.py / cstyle.py, MIT).
+constexpr HipCodegenFlags classify_hip_codegen_flags(const HipArchInfo& info) noexcept {
+  HipCodegenFlags f{};
+  f.requires_fp_contract_on = info.requires_fp_contract_on;
+  f.prefer_cumode = (info.family == ArchFamily::Rdna3 || info.family == ArchFamily::Rdna35 ||
+                     info.family == ArchFamily::Rdna4);
+  // Streaming decode weights on unified Strix Halo (gfx1151) benefit from __builtin_nontemporal_load to preserve MALL.
+  f.prefer_nontemporal_weight_loads = (info.family == ArchFamily::Rdna35 && info.is_unified_apu);
+  f.has_mfma_wave64 = (info.family == ArchFamily::Cdna1 || info.family == ArchFamily::Cdna2 ||
+                       info.family == ArchFamily::Cdna3 || info.family == ArchFamily::Cdna4);
+  f.has_rdna4_half_frag_wmma = (info.family == ArchFamily::Rdna4);
+  f.has_fp8_matrix_core = (info.family == ArchFamily::Rdna4 || info.family == ArchFamily::Cdna3 ||
+                           info.family == ArchFamily::Cdna4);
+  if (info.family == ArchFamily::Rdna4) {
+    f.rdna_wmma_a_b_elems_per_lane = 8;
+  } else if (info.has_rdna_wmma) {
+    f.rdna_wmma_a_b_elems_per_lane = 16;
+  }
+  return f;
+}
+
+// RDNA3 (gfx1100/gfx1151) 16x16x16 WMMA A/B coordinates: 32 lanes, 16 elems/lane (duplicated across lane halves).
+constexpr MatrixCoord rdna3_wmma_frag_a_coord(int lane, int elem) noexcept {
+  return MatrixCoord{lane & 15, elem & 15};
+}
+constexpr MatrixCoord rdna3_wmma_frag_b_coord(int lane, int elem) noexcept {
+  return MatrixCoord{elem & 15, lane & 15};
+}
+
+// RDNA4 (gfx1200/gfx1201) 16x16x16 WMMA A/B coordinates: k2 moves into lane bit 4 -> 8 elems/lane (50% less load traffic).
+constexpr MatrixCoord rdna4_wmma_frag_a_coord(int lane, int elem) noexcept {
+  const int m = lane & 15;
+  const int k = (elem & 3) | (((lane >> 4) & 1) << 2) | (((elem >> 2) & 1) << 3);
+  return MatrixCoord{m, k};
+}
+constexpr MatrixCoord rdna4_wmma_frag_b_coord(int lane, int elem) noexcept {
+  const int n = lane & 15;
+  const int k = (elem & 3) | (((lane >> 4) & 1) << 2) | (((elem >> 2) & 1) << 3);
+  return MatrixCoord{k, n};
+}
+
+// CDNA3/CDNA4 (gfx942/gfx950) Wave64 16x16xK MFMA coordinates (K in {16, 32, 128}).
+constexpr int mfma_k_coord(int K, int lane, int elem) noexcept {
+  const int lane_hi = (lane >> 4) & 3;
+  if (K == 16) return (elem & 3) | (lane_hi << 2);
+  if (K == 32) return (elem & 7) | (lane_hi << 3);
+  // CDNA4 FP8 16x16x128 packs two K=64 halves; bit 4 of elem selects k6 (the upper 64 half).
+  if (K == 128) return (elem & 15) | (lane_hi << 4) | (((elem >> 4) & 1) << 6);
+  return -1;
+}
+constexpr MatrixCoord mfma_16x16_frag_a_coord(int K, int lane, int elem) noexcept {
+  return MatrixCoord{lane & 15, mfma_k_coord(K, lane, elem)};
+}
+constexpr MatrixCoord mfma_16x16_frag_b_coord(int K, int lane, int elem) noexcept {
+  return MatrixCoord{mfma_k_coord(K, lane, elem), lane & 15};
+}
+constexpr MatrixCoord mfma_16x16_frag_c_coord(int lane, int elem) noexcept {
+  return MatrixCoord{(elem & 3) | (((lane >> 4) & 3) << 2), lane & 15};
+}
+
 }  // namespace hip
 
 namespace mlx {
@@ -287,6 +372,259 @@ constexpr StreamingBudgetPlan plan_streaming_budget(std::size_t total_ram_bytes,
   plan.pin_host_memory = false;  // avoid Jetsam / swap pressure on compact 4-8 GB unified devices
   return plan;
 }
+
+inline constexpr std::uint32_t kRecommendedMaxCommandBuffers = 1024u;
+
+struct MtlGpuTierPolicy {
+  int apple_family = 0;
+  bool supports_bf16 = false;
+  bool supports_simdgroup_mm = false;
+  bool supports_icb_concurrent_dispatch = false;
+  bool uses_residency_set = false;
+  std::uint32_t recommended_max_command_buffers = kRecommendedMaxCommandBuffers;
+};
+
+// Apple GPU tier capabilities (MTLGPUFamilyApple6+ BF16, Apple7+ simdgroup_mm/ICB, Apple9+ MTLResidencySet).
+constexpr MtlGpuTierPolicy classify_apple_gpu_tier(int apple_family_number) noexcept {
+  MtlGpuTierPolicy p{};
+  p.apple_family = apple_family_number > 0 ? apple_family_number : 0;
+  p.supports_bf16 = p.apple_family >= 6;
+  p.supports_simdgroup_mm = p.apple_family >= 7;
+  p.supports_icb_concurrent_dispatch = p.apple_family >= 7;
+  p.uses_residency_set = p.apple_family >= 9;
+  p.recommended_max_command_buffers = kRecommendedMaxCommandBuffers;
+  return p;
+}
+
+// Apple Metal 8x8x8 simdgroup_matrix fragment coordinates (32 lanes, 2 elements/lane; tinygrad tc.py:146-148).
+struct MetalMatrixCoord {
+  int row = 0;
+  int col = 0;
+  constexpr bool operator==(const MetalMatrixCoord&) const noexcept = default;
+};
+
+constexpr MetalMatrixCoord metal_simdgroup_8x8_frag_a_coord(int lane, int elem) noexcept {
+  const int m = ((lane >> 1) & 1) | (((lane >> 2) & 1) << 1) | (((lane >> 4) & 1) << 2);
+  const int k = (elem & 1) | ((lane & 1) << 1) | (((lane >> 3) & 1) << 2);
+  return MetalMatrixCoord{m, k};
+}
+constexpr MetalMatrixCoord metal_simdgroup_8x8_frag_b_coord(int lane, int elem) noexcept {
+  const int k = ((lane >> 1) & 1) | (((lane >> 2) & 1) << 1) | (((lane >> 4) & 1) << 2);
+  const int n = (elem & 1) | ((lane & 1) << 1) | (((lane >> 3) & 1) << 2);
+  return MetalMatrixCoord{k, n};
+}
+constexpr MetalMatrixCoord metal_simdgroup_8x8_frag_c_coord(int lane, int elem) noexcept {
+  const int m = ((lane >> 1) & 1) | (((lane >> 2) & 1) << 1) | (((lane >> 4) & 1) << 2);
+  const int n = (elem & 1) | ((lane & 1) << 1) | (((lane >> 3) & 1) << 2);
+  return MetalMatrixCoord{m, n};
+}
+
+// O(log N) sorted interval map for Metal buffer range lookup (replaces O(N) unordered_map scan).
+template <typename Handle>
+class AddressRangeTable {
+ public:
+  struct Entry {
+    std::size_t length = 0;
+    Handle handle{};
+  };
+
+  bool insert(std::uintptr_t base, std::size_t length, Handle handle) {
+    if (base == 0u || length == 0u || base > (std::uintptr_t(-1) - length)) return false;
+    const std::uintptr_t end = base + length;
+    auto next = entries_.lower_bound(base);
+    if (next != entries_.end() && next->first < end) return false;
+    if (next != entries_.begin()) {
+      auto prev = std::prev(next);
+      if (prev->first + prev->second.length > base) return false;
+    }
+    entries_.emplace_hint(next, base, Entry{length, std::move(handle)});
+    return true;
+  }
+
+  bool erase(std::uintptr_t base) { return entries_.erase(base) > 0u; }
+
+  BufferRangeMatch classify(std::uintptr_t addr, std::size_t bytes, Handle& out_handle,
+                            std::size_t& out_offset, std::size_t& out_length) const noexcept {
+    if (addr == 0u || entries_.empty()) return BufferRangeMatch::Unregistered;
+    auto next = entries_.upper_bound(addr);
+    if (next != entries_.begin()) {
+      auto prev = std::prev(next);
+      const std::size_t off = static_cast<std::size_t>(addr - prev->first);
+      const std::size_t len = prev->second.length;
+      if (off < len) {
+        out_offset = off;
+        out_length = len;
+        if (bytes <= len - off) {
+          out_handle = prev->second.handle;
+          return BufferRangeMatch::Valid;
+        }
+        return BufferRangeMatch::OutOfBounds;
+      }
+    }
+    if (next != entries_.end()) {
+      const std::size_t gap = static_cast<std::size_t>(next->first - addr);
+      if (bytes > gap) {
+        out_offset = 0u;
+        out_length = next->second.length;
+        return BufferRangeMatch::OutOfBounds;
+      }
+    }
+    return BufferRangeMatch::Unregistered;
+  }
+
+  bool lookup(std::uintptr_t addr, std::size_t bytes, Handle& out_handle, std::size_t& out_offset) const {
+    std::size_t length = 0u;
+    return classify(addr, bytes, out_handle, out_offset, length) == BufferRangeMatch::Valid;
+  }
+
+  [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+  void clear() noexcept { entries_.clear(); }
+
+ private:
+  std::map<std::uintptr_t, Entry> entries_;
+};
+
+// Host-testable planner for MTLIndirectCommandBuffer (maxKernelBufferBindCount=1) packed 64-bit GPU-address
+// argument buffers with O(1) decode-step patching (mirrors tinygrad MetalDevice.new_icb layout).
+struct MtlIndirectDispatchSpec {
+  std::uint32_t pipeline_id = 0;
+  std::array<std::uint32_t, 3> grid{1, 1, 1};
+  std::array<std::uint32_t, 3> threadgroup{32, 1, 1};
+  std::size_t arg_buffer_offset = 0;
+  std::size_t arg_buffer_bytes = 0;
+  std::size_t inline_bytes = 0;
+  std::uint32_t num_gpu_addresses = 0;
+  bool insert_barrier_after = true;
+};
+
+class MtlIndirectBatchPlan {
+ public:
+  static constexpr std::size_t kSlotAlign = 16u;
+
+  std::size_t add_dispatch(std::uint32_t pipeline_id, std::array<std::uint32_t, 3> grid,
+                           std::array<std::uint32_t, 3> threadgroup, const std::vector<std::uint64_t>& gpu_addresses,
+                           const void* inline_params = nullptr, std::size_t inline_bytes = 0,
+                           bool insert_barrier_after = true) {
+    if (grid[0] == 0u || grid[1] == 0u || grid[2] == 0u || threadgroup[0] == 0u || threadgroup[1] == 0u ||
+        threadgroup[2] == 0u) {
+      throw std::invalid_argument("MtlIndirectBatchPlan: zero dispatch dimension");
+    }
+    if (inline_bytes > 0u && inline_params == nullptr) {
+      throw std::invalid_argument("MtlIndirectBatchPlan: null inline_params with nonzero inline_bytes");
+    }
+    constexpr std::size_t kMaxSz = std::numeric_limits<std::size_t>::max();
+    if (gpu_addresses.size() > std::numeric_limits<std::uint32_t>::max() ||
+        gpu_addresses.size() > kMaxSz / sizeof(std::uint64_t)) {
+      throw std::overflow_error("MtlIndirectBatchPlan: gpu_addresses byte size overflow");
+    }
+    const std::size_t addr_bytes = gpu_addresses.size() * sizeof(std::uint64_t);
+    if (inline_bytes > kMaxSz - addr_bytes) {
+      throw std::overflow_error("MtlIndirectBatchPlan: payload size overflow");
+    }
+    const std::size_t raw_bytes = addr_bytes + inline_bytes;
+    const auto checked_align_up = [](std::size_t v) -> std::size_t {
+      if (v > kMaxSz - (kSlotAlign - 1u)) throw std::overflow_error("MtlIndirectBatchPlan: alignment overflow");
+      return align_page_up(v, kSlotAlign);
+    };
+    const std::size_t start = checked_align_up(arg_blob_.size());
+    const std::size_t total_bytes = checked_align_up(raw_bytes);
+    if (total_bytes > kMaxSz - start) {
+      throw std::overflow_error("MtlIndirectBatchPlan: arg buffer size overflow");
+    }
+    arg_blob_.resize(start + total_bytes, 0u);
+    if (addr_bytes > 0u) std::memcpy(arg_blob_.data() + start, gpu_addresses.data(), addr_bytes);
+    if (inline_bytes > 0u) std::memcpy(arg_blob_.data() + start + addr_bytes, inline_params, inline_bytes);
+
+    MtlIndirectDispatchSpec spec;
+    spec.pipeline_id = pipeline_id;
+    spec.grid = grid;
+    spec.threadgroup = threadgroup;
+    spec.arg_buffer_offset = start;
+    spec.arg_buffer_bytes = total_bytes;
+    spec.inline_bytes = inline_bytes;
+    spec.num_gpu_addresses = static_cast<std::uint32_t>(gpu_addresses.size());
+    spec.insert_barrier_after = insert_barrier_after;
+    const std::size_t idx = dispatches_.size();
+    dispatches_.push_back(spec);
+    return idx;
+  }
+
+  void patch_gpu_address(std::size_t dispatch_idx, std::uint32_t arg_idx, std::uint64_t new_gpu_addr) {
+    if (dispatch_idx >= dispatches_.size()) throw std::out_of_range("MtlIndirectBatchPlan: bad dispatch_idx");
+    const auto& spec = dispatches_[dispatch_idx];
+    if (arg_idx >= spec.num_gpu_addresses) throw std::out_of_range("MtlIndirectBatchPlan: bad arg_idx");
+    const std::size_t off = spec.arg_buffer_offset + static_cast<std::size_t>(arg_idx) * sizeof(std::uint64_t);
+    std::memcpy(arg_blob_.data() + off, &new_gpu_addr, sizeof(new_gpu_addr));
+  }
+
+  void patch_inline_bytes(std::size_t dispatch_idx, std::size_t inline_offset, const void* data, std::size_t bytes) {
+    if (dispatch_idx >= dispatches_.size()) throw std::out_of_range("MtlIndirectBatchPlan: bad dispatch_idx");
+    if (bytes > 0u && data == nullptr) {
+      throw std::invalid_argument("MtlIndirectBatchPlan: null data with nonzero patch length");
+    }
+    const auto& spec = dispatches_[dispatch_idx];
+    if (inline_offset > spec.inline_bytes || bytes > spec.inline_bytes - inline_offset) {
+      throw std::out_of_range("MtlIndirectBatchPlan: inline patch exceeds declared inline_bytes");
+    }
+    const std::size_t base =
+        spec.arg_buffer_offset + static_cast<std::size_t>(spec.num_gpu_addresses) * sizeof(std::uint64_t);
+    if (bytes > 0u) std::memcpy(arg_blob_.data() + base + inline_offset, data, bytes);
+  }
+
+  [[nodiscard]] const std::vector<MtlIndirectDispatchSpec>& dispatches() const noexcept { return dispatches_; }
+  [[nodiscard]] const std::vector<std::uint8_t>& arg_buffer() const noexcept { return arg_blob_; }
+
+ private:
+  std::vector<MtlIndirectDispatchSpec> dispatches_;
+  std::vector<std::uint8_t> arg_blob_;
+};
+
+// Host-testable completion latch for Metal stream synchronization: wakes on EITHER event signal
+// OR terminal command-buffer completion/error so a failed-before-signal barrier never deadlocks.
+class SignalOrErrorWaiter {
+ public:
+  void notify_signaled() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      signaled_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  void notify_terminal_completion(bool failed, std::string error_msg = {}) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      terminal_completed_ = true;
+      if (failed && !failed_) {
+        failed_ = true;
+        error_msg_ = error_msg.empty() ? "command buffer failed" : std::move(error_msg);
+      }
+    }
+    cv_.notify_all();
+  }
+
+  // Blocks until terminal completion (or immediate failure wake); throws std::runtime_error on failure.
+  void wait_terminal() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] { return terminal_completed_ || failed_; });
+    if (failed_) throw std::runtime_error(error_msg_);
+  }
+
+  // Blocks until either event signal or terminal error/completion; throws std::runtime_error on failure.
+  void wait_signal_or_terminal() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait(lock, [&] { return signaled_ || terminal_completed_ || failed_; });
+    if (failed_) throw std::runtime_error(error_msg_);
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  bool signaled_ = false;
+  bool terminal_completed_ = false;
+  bool failed_ = false;
+  std::string error_msg_;
+};
 
 }  // namespace mlx
 

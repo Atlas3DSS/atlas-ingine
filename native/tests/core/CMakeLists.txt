@@ -8,6 +8,7 @@ ingine_add_test(NAME core_oracle_precision_fp16 SOURCES test_scalar_oracle_preci
 target_compile_definitions(core_oracle_precision_fp16 PRIVATE INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=1 INGINE_ACT_FP16=1)
 ingine_add_test(NAME core_small_card_888 SOURCES test_small_card_888.cpp LIBS ingine_core)
 ingine_add_test(NAME core_vendor_portability SOURCES test_vendor_portability.cpp LIBS ingine_core ORACLE)
+ingine_add_test(NAME core_tinygrad_hcq_metal_host SOURCES test_tinygrad_hcq_metal_host.cpp LIBS ingine_core)
 add_executable(core_mlx_uploader_host
   test_mlx_uploader_host.cpp
   ${PROJECT_SOURCE_DIR}/src/core/safetensors_upload_mlx.cpp

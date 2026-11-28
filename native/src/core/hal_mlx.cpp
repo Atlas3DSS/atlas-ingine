@@ -15,13 +15,16 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <stdexcept>
@@ -52,29 +55,189 @@ std::size_t query_apple_physical_ram() noexcept {
   return 0;
 }
 
+inline void objc_release_mrr(id obj) noexcept {
+#if !__has_feature(objc_arc)
+  if (obj) [obj release];
+#else
+  (void)obj;
+#endif
+}
+
 struct MtlStreamState {
   id<MTLCommandQueue> queue = nil;
+  id<MTLSharedEvent> sync_event = nil;
+  std::mutex sync_mutex;
+  std::uint64_t sync_seq = 0;
+
+  ~MtlStreamState() {
+    objc_release_mrr(sync_event);
+    objc_release_mrr(queue);
+    sync_event = nil;
+    queue = nil;
+  }
 };
 
 struct MtlEventState {
   id<MTLSharedEvent> shared_event = nil;
   std::uint64_t value = 0;
+
+  ~MtlEventState() {
+    objc_release_mrr(shared_event);
+    shared_event = nil;
+  }
 };
 
-id<MTLCommandQueue> default_mtl_queue() {
-  static std::mutex q_mutex;
-  static id<MTLCommandQueue> default_q = nil;
-  std::lock_guard<std::mutex> lock(q_mutex);
-  if (!default_q) {
-    default_q = [shared_mtl_device() newCommandQueue];
-    if (!default_q) throw std::runtime_error("HAL(MLX/Metal): failed to create default MTLCommandQueue");
-  }
-  return default_q;
+int query_apple_gpu_family(id<MTLDevice> dev) noexcept {
+  if ([dev supportsFamily:MTLGPUFamilyApple9]) return 9;
+  if ([dev supportsFamily:MTLGPUFamilyApple8]) return 8;
+  if ([dev supportsFamily:MTLGPUFamilyApple7]) return 7;
+  if ([dev supportsFamily:MTLGPUFamilyApple6]) return 6;
+  if ([dev supportsFamily:MTLGPUFamilyApple5]) return 5;
+  return 0;
 }
+
+class MtlResidencyManager {
+ public:
+  void init_if_needed(id<MTLDevice> dev) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (initialized_) return;
+    initialized_ = true;
+    const auto tier = vendor::mlx::classify_apple_gpu_tier(query_apple_gpu_family(dev));
+    use_residency_set_ = tier.uses_residency_set;
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (use_residency_set_) {
+      if (@available(macOS 15.0, iOS 18.0, *)) {
+        MTLResidencySetDescriptor* rsd = [[MTLResidencySetDescriptor alloc] init];
+        NSError* err = nil;
+        id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rsd error:&err];
+#if !__has_feature(objc_arc)
+        [rsd release];
+#endif
+        if (!rs) {
+          spdlog::warn("HAL(MLX/Metal): MTLResidencySet creation failed ({}), falling back to resource list",
+                       err ? err.localizedDescription.UTF8String : "unknown");
+          use_residency_set_ = false;
+        } else {
+          residency_set_ = rs;
+        }
+      } else {
+        use_residency_set_ = false;
+      }
+    }
+#else
+    use_residency_set_ = false;
+#endif
+  }
+
+  void attach_queue(id<MTLCommandQueue> queue) {
+    if (!queue) return;
+    init_if_needed(shared_mtl_device());
+    std::lock_guard<std::mutex> lock(mutex_);
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (use_residency_set_ && residency_set_) {
+      if (@available(macOS 15.0, iOS 18.0, *)) {
+        [queue addResidencySet:static_cast<id<MTLResidencySet>>(residency_set_)];
+      }
+    }
+#endif
+  }
+
+  void mark_resident(id<MTLBuffer> buf, bool add) {
+    if (!buf) return;
+    init_if_needed(shared_mtl_device());
+    std::lock_guard<std::mutex> lock(mutex_);
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (use_residency_set_ && residency_set_) {
+      if (@available(macOS 15.0, iOS 18.0, *)) {
+        id<MTLResidencySet> rs = static_cast<id<MTLResidencySet>>(residency_set_);
+        if (add) {
+          [rs addAllocation:buf];
+        } else {
+          [rs removeAllocation:buf];
+        }
+        [rs commit];
+        return;
+      }
+    }
+#endif
+    if (add) {
+      flat_resources_.push_back(buf);
+    } else {
+      auto it = std::find(flat_resources_.begin(), flat_resources_.end(), buf);
+      if (it != flat_resources_.end()) flat_resources_.erase(it);
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  bool initialized_ = false;
+  bool use_residency_set_ = false;
+  id residency_set_ = nil;
+  std::vector<id<MTLBuffer>> flat_resources_;
+};
+
+MtlResidencyManager& residency_manager() {
+  static MtlResidencyManager m;
+  return m;
+}
+
+id<MTLCommandQueue> create_metal_queue_1024(id<MTLDevice> dev) {
+  id<MTLCommandQueue> q =
+      [dev newCommandQueueWithMaxCommandBufferCount:vendor::mlx::kRecommendedMaxCommandBuffers];
+  if (!q) q = [dev newCommandQueue];
+  if (!q) throw std::runtime_error("HAL(MLX/Metal): failed to create MTLCommandQueue");
+  residency_manager().attach_queue(q);
+  return q;
+}
+
+MTLSharedEventListener* shared_event_listener() {
+  static dispatch_queue_t q =
+      dispatch_queue_create("com.atlas3dss.ingine.mtl_shared_event", DISPATCH_QUEUE_CONCURRENT);
+  static MTLSharedEventListener* listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
+  return listener;
+}
+
+void wait_shared_event_value(id<MTLSharedEvent> event, std::uint64_t target_value) {
+  if (!event) throw std::logic_error("HAL(MLX/Metal): null MTLSharedEvent");
+  if (event.signaledValue >= target_value) return;
+  struct WaitState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+  };
+  auto state = std::make_shared<WaitState>();
+  [event notifyListener:shared_event_listener()
+                atValue:target_value
+                  block:^(id<MTLSharedEvent> /*ev*/, std::uint64_t /*val*/) {
+                    {
+                      std::lock_guard<std::mutex> lock(state->mutex);
+                      state->done = true;
+                    }
+                    state->cv.notify_one();
+                  }];
+  std::unique_lock<std::mutex> lock(state->mutex);
+  state->cv.wait(lock, [&] { return state->done || event.signaledValue >= target_value; });
+}
+
+MtlStreamState& default_mtl_stream_state() {
+  static std::mutex q_mutex;
+  static MtlStreamState state{};
+  std::lock_guard<std::mutex> lock(q_mutex);
+  if (!state.queue) {
+    id<MTLDevice> dev = shared_mtl_device();
+    state.queue = create_metal_queue_1024(dev);
+    state.sync_event = [dev newSharedEvent];
+    if (!state.sync_event) throw std::runtime_error("HAL(MLX/Metal): failed to create default MTLSharedEvent");
+  }
+  return state;
+}
+
+id<MTLCommandQueue> default_mtl_queue() { return default_mtl_stream_state().queue; }
 
 struct AllocTable {
   std::mutex mutex;
-  std::unordered_map<const void*, id<MTLBuffer>> buffers;
+  vendor::mlx::AddressRangeTable<id<MTLBuffer>> ranges;
+  std::unordered_map<const void*, id<MTLBuffer>> by_base;
 };
 
 AllocTable& alloc_table() {
@@ -104,9 +267,20 @@ void* alloc_metal_shared(std::size_t bytes) {
     id<MTLBuffer> buf = [shared_mtl_device() newBufferWithLength:aligned options:MTLResourceStorageModeShared];
     if (!buf) return nullptr;
     void* ptr = [buf contents];
-    if (!ptr) return nullptr;
-    std::lock_guard<std::mutex> lock(alloc_table().mutex);
-    alloc_table().buffers.emplace(ptr, buf);
+    if (!ptr) {
+      objc_release_mrr(buf);
+      return nullptr;
+    }
+    {
+      std::lock_guard<std::mutex> lock(alloc_table().mutex);
+      const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+      if (!alloc_table().ranges.insert(addr, static_cast<std::size_t>([buf length]), buf)) {
+        objc_release_mrr(buf);
+        return nullptr;
+      }
+      alloc_table().by_base.emplace(ptr, buf);
+    }
+    residency_manager().mark_resident(buf, true);
     return ptr;
   }
 }
@@ -114,8 +288,20 @@ void* alloc_metal_shared(std::size_t bytes) {
 void free_metal_shared(void*& ptr) noexcept {
   if (!ptr) return;
   @autoreleasepool {
-    std::lock_guard<std::mutex> lock(alloc_table().mutex);
-    alloc_table().buffers.erase(ptr);
+    id<MTLBuffer> buf = nil;
+    {
+      std::lock_guard<std::mutex> lock(alloc_table().mutex);
+      auto it = alloc_table().by_base.find(ptr);
+      if (it != alloc_table().by_base.end()) {
+        buf = it->second;
+        alloc_table().by_base.erase(it);
+      }
+      alloc_table().ranges.erase(reinterpret_cast<std::uintptr_t>(ptr));
+    }
+    if (buf) {
+      residency_manager().mark_resident(buf, false);
+      objc_release_mrr(buf);
+    }
   }
   ptr = nullptr;
 }
@@ -135,26 +321,20 @@ id<MTLBuffer> lookup_metal_buffer_for_range(const void* ptr, std::size_t bytes, 
                                             const char* caller) {
   if (!ptr) return nil;
   std::lock_guard<std::mutex> lock(alloc_table().mutex);
-  const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-  std::vector<vendor::mlx::RegisteredRange> spans;
-  std::vector<id<MTLBuffer>> bufs;
-  spans.reserve(alloc_table().buffers.size());
-  bufs.reserve(alloc_table().buffers.size());
-  for (const auto& [base_ptr, buf] : alloc_table().buffers) {
-    spans.push_back(vendor::mlx::RegisteredRange{reinterpret_cast<std::uintptr_t>(base_ptr),
-                                                 static_cast<std::size_t>([buf length])});
-    bufs.push_back(buf);
+  id<MTLBuffer> buf = nil;
+  std::size_t off = 0;
+  std::size_t len = 0;
+  const vendor::mlx::BufferRangeMatch status =
+      alloc_table().ranges.classify(reinterpret_cast<std::uintptr_t>(ptr), bytes, buf, off, len);
+  if (status == vendor::mlx::BufferRangeMatch::Valid) {
+    out_offset = off;
+    return buf;
   }
-  const vendor::mlx::BufferRangeLookup res = vendor::mlx::classify_registered_range(spans, addr, bytes);
-  if (res.status == vendor::mlx::BufferRangeMatch::Valid) {
-    out_offset = res.offset;
-    return bufs[res.index];
-  }
-  if (res.status == vendor::mlx::BufferRangeMatch::OutOfBounds) {
+  if (status == vendor::mlx::BufferRangeMatch::OutOfBounds) {
     throw std::out_of_range(std::string(caller ? caller : "HAL(MLX/Metal)") +
                             ": requested byte range exceeds registered MTLBuffer bounds (offset=" +
-                            std::to_string(res.offset) + ", bytes=" + std::to_string(bytes) +
-                            ", length=" + std::to_string(spans[res.index].length) + ")");
+                            std::to_string(off) + ", bytes=" + std::to_string(bytes) +
+                            ", length=" + std::to_string(len) + ")");
   }
   return nil;
 }
@@ -442,11 +622,17 @@ namespace hal {
 Stream::Stream(int device_id) : device_id_(device_id) {
   if (device_id != 0) throw std::invalid_argument("HAL(MLX/Metal): only device_id 0 is supported");
   @autoreleasepool {
+    id<MTLDevice> dev = shared_mtl_device();
     auto* state = new MtlStreamState{};
-    state->queue = [shared_mtl_device() newCommandQueue];
-    if (!state->queue) {
+    try {
+      state->queue = create_metal_queue_1024(dev);
+      state->sync_event = [dev newSharedEvent];
+      if (!state->sync_event) {
+        throw std::runtime_error("HAL(MLX/Metal): failed to create stream MTLSharedEvent");
+      }
+    } catch (...) {
       delete state;
-      throw std::runtime_error("HAL(MLX/Metal): failed to create MTLCommandQueue");
+      throw;
     }
     handle_ = StreamHandle::from_native(state);
   }
@@ -481,6 +667,10 @@ Event::Event(int device_id) : device_id_(device_id) {
   @autoreleasepool {
     auto* ev = new MtlEventState{};
     ev->shared_event = [shared_mtl_device() newSharedEvent];
+    if (!ev->shared_event) {
+      delete ev;
+      throw std::runtime_error("HAL(MLX/Metal): failed to create MTLSharedEvent");
+    }
     handle_ = EventHandle::from_native(ev);
   }
 }
@@ -538,9 +728,7 @@ bool Event::ready() const {
 void Event::synchronize() const {
   if (!handle_) throw std::logic_error("hal::Event::synchronize on empty event");
   const auto* ev = static_cast<const MtlEventState*>(handle_.native);
-  while (ev->shared_event.signaledValue < ev->value) {
-    ::usleep(50);
-  }
+  wait_shared_event_value(ev->shared_event, ev->value);
 }
 
 BackendKind active_backend() noexcept { return BackendKind::Mlx; }
@@ -577,13 +765,15 @@ DeviceCaps query_device_caps(int device_id) {
     caps.max_shared_mem_bytes = static_cast<std::size_t>(dev.maxThreadgroupMemoryLength);
     caps.recommended_working_set_bytes = rec_ws;
     caps.streaming_ring_budget_bytes = plan.staging_ring_bytes;
-    caps.supports_bf16 = [dev supportsFamily:MTLGPUFamilyApple9];
+    const auto tier = vendor::mlx::classify_apple_gpu_tier(query_apple_gpu_family(dev));
+    caps.supports_bf16 = tier.supports_bf16;
     caps.supports_fp16 = true;
     caps.supports_fp8_e4m3 = false;
+    // Honest until DecodeGraphDefinition / DecodeGraphExecutable is implemented via MTLIndirectCommandBuffer on macOS.
     caps.supports_graph_capture = false;
     caps.supports_conditional_graph = false;
     caps.supports_pdl = false;
-    caps.supports_wmma_or_xmx = [dev supportsFamily:MTLGPUFamilyApple7];
+    caps.supports_wmma_or_xmx = tier.supports_simdgroup_mm;
     caps.prefers_direct_device_alloc = false;
     caps.unified_memory = dev.hasUnifiedMemory;
     return caps;
@@ -686,12 +876,51 @@ void memset_async(void* dst_dev, int byte_value, std::size_t bytes, StreamHandle
 }
 
 void stream_synchronize(StreamHandle stream) {
-  id<MTLCommandQueue> q = metal_queue_for_stream(stream);
+  MtlStreamState* st = stream.native ? static_cast<MtlStreamState*>(stream.native) : &default_mtl_stream_state();
+  if (!st->queue) throw std::invalid_argument("HAL(MLX/Metal): invalid stream handle without MTLCommandQueue");
   @autoreleasepool {
-    id<MTLCommandBuffer> barrier = [q commandBuffer];
-    if (!barrier) throw std::runtime_error("hal::stream_synchronize(MLX): failed to create MTLCommandBuffer");
-    [barrier commit];
-    [barrier waitUntilCompleted];
+    auto waiter = std::make_shared<vendor::mlx::SignalOrErrorWaiter>();
+    id<MTLCommandBuffer> barrier = nil;
+    if (st->sync_event) {
+      std::uint64_t next_val = 0;
+      {
+        std::lock_guard<std::mutex> lock(st->sync_mutex);
+        barrier = [st->queue commandBuffer];
+        if (!barrier) throw std::runtime_error("hal::stream_synchronize(MLX): failed to create MTLCommandBuffer");
+        [barrier addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+          const bool failed = (cb.status == MTLCommandBufferStatusError);
+          std::string msg;
+          if (failed) {
+            NSError* err = cb.error;
+            msg = std::string("hal::stream_synchronize(MLX): command buffer failed: ") +
+                  (err && err.localizedDescription ? err.localizedDescription.UTF8String : "unknown");
+          }
+          waiter->notify_terminal_completion(failed, std::move(msg));
+        }];
+        next_val = ++st->sync_seq;
+        [st->sync_event notifyListener:shared_event_listener()
+                               atValue:next_val
+                                 block:^(id<MTLSharedEvent> /*ev*/, std::uint64_t /*val*/) {
+                                   waiter->notify_signaled();
+                                 }];
+        [barrier encodeSignalEvent:st->sync_event value:next_val];
+        [barrier commit];
+      }
+      // Wakes immediately on either event signal OR failed-before-signal command buffer termination,
+      // then guarantees terminal command-buffer status check without ever deadlocking.
+      waiter->wait_signal_or_terminal();
+      waiter->wait_terminal();
+    } else {
+      barrier = [st->queue commandBuffer];
+      if (!barrier) throw std::runtime_error("hal::stream_synchronize(MLX): failed to create MTLCommandBuffer");
+      [barrier commit];
+      [barrier waitUntilCompleted];
+      if (barrier.status == MTLCommandBufferStatusError) {
+        NSError* err = barrier.error;
+        throw std::runtime_error(std::string("hal::stream_synchronize(MLX): command buffer failed: ") +
+                                 (err && err.localizedDescription ? err.localizedDescription.UTF8String : "unknown"));
+      }
+    }
   }
 }
 

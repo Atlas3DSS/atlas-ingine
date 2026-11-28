@@ -158,3 +158,8 @@ Modifications by Atlas3DSS:
   * HIP/SYCL CMake discovery patterns (oneAPI SYCL/icpx, Level Zero direct
     device allocation, oneMKL/oneDNN vendor guard) studied from ggml-hip and
     ggml-sycl in llama.cpp / atlas-engine (MIT License, Copyright (c) The ggml authors).
+  * AMDGPU user-space HCQ packet builders (PM4 Type-3, SDMA6/4, 64-byte HSA AQL,
+    Strix Halo gfx1151 CWSR sizing, RDNA4/CDNA3/CDNA4 matrix-core operand layouts)
+    and Apple Metal queue/residency/ICB planner patterns studied from tinygrad
+    (https://github.com/tinygrad/tinygrad @ d374ba7, MIT License,
+    Copyright (c) 2024, the tiny corp).
