@@ -1161,16 +1161,18 @@ void moe_gate_up(const MoeExperts& e, const ActT* x, int T, const MoeWork& w, Ac
     }
     return;
   }
+  const int tr = e.tile_rows > 0 ? e.tile_rows : moe_tile_rows(T);
+  const int mt = moe_max_tiles(T, tr);
   const GemmArgs g = expert_args(e.w13, e.w13_scale, e.w13_factor, e.w13_ptrs, e.w13_scale_ptrs,
                                  e.active_mask, x, w, act);
-  if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
-  else if (e.fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
-  else if (e.fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
+  if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
+  else if (e.fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
+  else if (e.fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
 #if INGINE_ACT_FP16
-  else if (e.fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
-  else if (e.fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
+  else if (e.fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
+  else if (e.fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
 #endif
-  else launch_rows<FMT_ATLAS3, Mode::Up, kHidden>(g, moe_tile_rows(T), 2 * kInter / TN, moe_max_tiles(T), stream);
+  else launch_rows<FMT_ATLAS3, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
 }
 
 void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, ActT* down,
@@ -1198,16 +1200,18 @@ void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, Act
       launch_exl3_rows<3, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
     return;
   }
+  const int tr = e.tile_rows > 0 ? e.tile_rows : moe_tile_rows(T);
+  const int mt = moe_max_tiles(T, tr);
   const GemmArgs g = expert_args(e.w2, e.w2_scale, e.w2_factor, e.w2_ptrs, e.w2_scale_ptrs,
                                  e.active_mask, act, w, down);
-  if (w2_fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
-  else if (w2_fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
-  else if (w2_fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
+  if (w2_fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
+  else if (w2_fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
+  else if (w2_fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
 #if INGINE_ACT_FP16
-  else if (w2_fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
-  else if (w2_fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
+  else if (w2_fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
+  else if (w2_fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
 #endif
-  else launch_rows<FMT_ATLAS3, Mode::Down, kInter>(g, moe_tile_rows(T), kHidden / TN, moe_max_tiles(T), stream);
+  else launch_rows<FMT_ATLAS3, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
 }
 
 }  // namespace ingine::kernels::prefill

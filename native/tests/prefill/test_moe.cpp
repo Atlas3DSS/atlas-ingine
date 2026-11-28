@@ -387,6 +387,163 @@ bool run(Rng& rng, int fmt, int T) {
   return ok;
 }
 
+template <typename T>
+std::vector<T> tile_experts_to_E(const std::vector<T>& src) {
+  if (src.empty()) return {};
+  const size_t per_e = src.size() / size_t(kAlloc);
+  std::vector<T> out(size_t(E) * per_e);
+  for (int e = 0; e < E; ++e) {
+    std::memcpy(out.data() + size_t(e) * per_e, src.data() + size_t(e % kAlloc) * per_e, per_e * sizeof(T));
+  }
+  return out;
+}
+
+// Mixed-format (one projection EXL3, one non-EXL3) regression for #1008:
+// Both prefill.cpp and batch_engine.cpp route with moe_tr=32 whenever either w13 or w2 is EXL3, while
+// moe_tile_rows(T) may select 128 (T > 512 by default, or INGINE_MOE_TILE_ROWS=128 at any T).
+// Uses adversarial top-8 routing [0..6, 7 + t % 121] so tiles_n exceeds moe_max_tiles(T, 128)
+// (e.g. 149 > 136 at T=128, 275 > 172 at T=700) and pre-poisons outputs to catch any omitted tiles.
+bool run_mixed_exl3_tile32(Rng& rng, int fmt13, int fmt2, int T) {
+  static constexpr const char* kFmtName[6] = {"NVFP4", "MXFP8", "ATLAS2", "ATLAS3", "EXL3_2", "EXL3_3"};
+  const bool exl13 = fmt13 == 4 || fmt13 == 5;
+  const bool exl2 = fmt2 == 4 || fmt2 == 5;
+  const bool has_f13 = fmt13 != 1 && !exl13;
+  const bool has_f2 = fmt2 != 1 && !exl2;
+  std::printf("-- mixed %s -> %s (tile_rows=32, default=%d), T=%d\n", kFmtName[fmt13], kFmtName[fmt2],
+              pk::moe_tile_rows(T), T);
+
+  const Mat w13 = make_mat(rng, fmt13, 2 * I, H), w2 = make_mat(rng, fmt2, H, I);
+  std::vector<int> h_idx(size_t(T) * TOPK), h_counts(E, 0);
+  for (int t = 0; t < T; ++t) {
+    for (int k = 0; k < TOPK; ++k) {
+      const int e = k < 7 ? k : (7 + (t % (E - 7)));
+      h_idx[size_t(t) * TOPK + k] = e;
+      ++h_counts[e];
+    }
+  }
+  std::vector<uint16_t> x(size_t(T) * H);
+  for (auto& v : x) v = bf16_bits(float(rng.normal()));
+
+  auto f13_full = has_f13 ? w13.factor : std::vector<float>(E, 0.f);
+  auto f2_full = has_f2 ? w2.factor : std::vector<float>(E, 0.f);
+  for (int e = kAlloc; e < E; ++e) {
+    f13_full[e] = f13_full[e % kAlloc];
+    f2_full[e] = f2_full[e % kAlloc];
+  }
+
+  DeviceArray<int> d_idx(h_idx), counts(h_counts), tiles_n(1), pair_token(size_t(T) * TOPK),
+      pair_dst(size_t(T) * TOPK);
+  DeviceArray<int4> tiles(pk::moe_tiles_capacity(T));
+  DeviceArray<uint8_t> c13(tile_experts_to_E(w13.codes)),
+      s13(exl13 ? std::vector<uint8_t>(1) : tile_experts_to_E(w13.scales)), c2(tile_experts_to_E(w2.codes)),
+      s2(exl2 ? std::vector<uint8_t>(1) : tile_experts_to_E(w2.scales));
+  DeviceArray<uint16_t> rin13(exl13 ? tile_experts_to_E(w13.rin) : std::vector<uint16_t>(1)),
+      rout13(exl13 ? tile_experts_to_E(w13.rout) : std::vector<uint16_t>(1)),
+      rin2(exl2 ? tile_experts_to_E(w2.rin) : std::vector<uint16_t>(1)),
+      rout2(exl2 ? tile_experts_to_E(w2.rout) : std::vector<uint16_t>(1));
+  DeviceArray<float> f13(f13_full), f2(f2_full);
+  // Pre-poison act and down with large finite sentinels so any uncomputed tile fails loudly.
+  const uint16_t poison = bf16_bits(1024.0f);
+  DeviceArray<uint16_t> d_x(x), act(std::vector<uint16_t>(size_t(T) * TOPK * I, poison)),
+      down(std::vector<uint16_t>(size_t(T) * TOPK * H, poison));
+
+  const pk::MoeWork wk{counts.get(), tiles_n.get(), tiles.get(), pair_token.get(), pair_dst.get()};
+  constexpr int kTr = 32;
+  pk::moe_route(d_idx.get(), T, wk, nullptr, kTr);
+
+  pk::MoeExperts ex;
+  ex.fmt = fmt13;
+  ex.w13 = c13.get();
+  ex.w13_scale = exl13 ? static_cast<const void*>(rin13.get()) : static_cast<const void*>(s13.get());
+  ex.w13_factor = has_f13 ? f13.get() : nullptr;
+  ex.w2 = c2.get();
+  ex.w2_scale = exl2 ? static_cast<const void*>(rin2.get()) : static_cast<const void*>(s2.get());
+  ex.w2_factor = has_f2 ? f2.get() : nullptr;
+  ex.w2_fmt = fmt2;
+  ex.w13_rout = exl13 ? static_cast<const void*>(rout13.get()) : nullptr;
+  ex.w2_rout = exl2 ? static_cast<const void*>(rout2.get()) : nullptr;
+  ex.exl3_scratch = reinterpret_cast<ingine::ActT*>(down.get());
+  ex.tile_rows = kTr;
+
+  pk::moe_gate_up(ex, reinterpret_cast<const ingine::ActT*>(d_x.get()), T, wk,
+                  reinterpret_cast<ingine::ActT*>(act.get()), nullptr);
+  // Re-poison down after moe_gate_up (which may use down as exl3_scratch) so any omitted moe_down tile fails loudly.
+  {
+    const std::vector<uint16_t> down_poison(size_t(T) * TOPK * H, poison);
+    INGINE_TEST_CUDA(cudaMemcpy(down.get(), down_poison.data(), down_poison.size() * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice));
+  }
+  pk::moe_down(ex, reinterpret_cast<const ingine::ActT*>(act.get()), T, wk,
+               reinterpret_cast<ingine::ActT*>(down.get()), nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+
+  const int nt = tiles_n.download()[0];
+  const int mt128 = pk::moe_max_tiles(T, 128);
+  bool ok = nt > mt128;
+  std::printf("%s mixed route: tiles=%d (> moe_max_tiles(%d, 128)=%d)\n", ok ? "PASS" : "FAIL", nt, T, mt128);
+
+  const auto tl = tiles.download();
+  const auto ptok = pair_token.download();
+  const auto pdst = pair_dst.download();
+  const auto act_g = act.download();
+  const auto down_g = down.download();
+
+  auto act_raw = [](double g, double u) {
+    return std::tanh(g / 4) * 4 * (1 / (1 + std::exp(-g))) * std::tanh(u / 25) * 25;
+  };
+#if INGINE_ACT_FP16
+  constexpr double kSubnormalHalfStep = 2.98023223876953125e-8;
+#else
+  constexpr double kSubnormalHalfStep = 1e-30;
+#endif
+  std::vector<float> got_a, got_d;
+  std::vector<double> ref_a, ref_d, abs_a, abs_d;
+  // Verify first and last routed pair of EVERY tile (covering all tiles >= moe_max_tiles(T, 128)).
+  for (int ti = 0; ti < nt; ++ti) {
+    const int4 tile = tl[ti];
+    const int e = tile.x, em = e % kAlloc;
+    const int pairs_to_check[2] = {tile.y, tile.y + tile.z - 1};
+    const int n_check = (tile.z > 1) ? 2 : 1;
+    for (int pi = 0; pi < n_check; ++pi) {
+      const int pp = pairs_to_check[pi];
+      const int t = ptok[pp], dst = pdst[pp];
+      for (int i = 0; i < I; i += 257) {
+        double g = 0, u = 0, sg = 0, su = 0;
+        for (int c = 0; c < H; ++c) {
+          const double xv = bf16_val(x[size_t(t) * H + c]);
+          const int gr_row = exl13 ? i : 2 * i;
+          const int ur_row = exl13 ? (I + i) : (2 * i + 1);
+          const double tg = w13.value(em, gr_row, c) * xv, tu = w13.value(em, ur_row, c) * xv;
+          g += tg, u += tu, sg += std::fabs(tg), su += std::fabs(tu);
+        }
+        const double a = act_ref(g, u);
+        const double gr = rbf(g), ur = rbf(u);
+        const double acc_tol = exl13 ? 4e-4 : 1e-6;
+        const double dg = acc_tol * sg + std::ldexp(std::fabs(gr), -7);
+        const double du = acc_tol * su + std::ldexp(std::fabs(ur), -7);
+        abs_a.push_back(std::max(std::fabs(act_raw(gr + dg, ur) - a), std::fabs(act_raw(gr - dg, ur) - a)) +
+                        std::max(std::fabs(act_raw(gr, ur + du) - a), std::fabs(act_raw(gr, ur - du) - a)) +
+                        kSubnormalHalfStep);
+        ref_a.push_back(a);
+        got_a.push_back(bf16_val(act_g[size_t(pp) * I + i]));
+      }
+      for (int n = 0; n < H; n += 509) {
+        double acc = 0, s = 0;
+        for (int c = 0; c < I; ++c) {
+          const double term = w2.value(em, n, c) * double(bf16_val(act_g[size_t(pp) * I + c]));
+          acc += term, s += std::fabs(term);
+        }
+        ref_d.push_back(acc);
+        abs_d.push_back((exl2 ? 4e-4 : 1e-6) * s + kSubnormalHalfStep);
+        got_d.push_back(bf16_val(down_g[size_t(dst) * H + n]));
+      }
+    }
+  }
+  ok &= check_close("mixed gate_up", got_a, ref_a, exl13 ? 1.5e-2 : 4e-3, abs_a);
+  ok &= check_close("mixed down", got_d, ref_d, exl2 ? 1.5e-2 : 4e-3, abs_d);
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -413,6 +570,13 @@ int main() {
   ok &= run(rng, 5, 200);
   ok &= run(rng, 4, 700);
   ok &= run(rng, 5, 700);
+  // Mixed EXL3 + non-EXL3 directions with tile_rows=32 under both T=128 (INGINE_MOE_TILE_ROWS=128) and T=700 (default 128).
+  ok &= run_mixed_exl3_tile32(rng, 5, 0, 128);  // EXL3_3 -> NVFP4 (149 tiles > 136)
+  ok &= run_mixed_exl3_tile32(rng, 0, 5, 128);  // NVFP4 -> EXL3_3 (149 tiles > 136)
+  ok &= run_mixed_exl3_tile32(rng, 4, 3, 128);  // EXL3_2 -> ATLAS3 (149 tiles > 136)
+  ok &= run_mixed_exl3_tile32(rng, 3, 4, 128);  // ATLAS3 -> EXL3_2 (149 tiles > 136)
+  ok &= run_mixed_exl3_tile32(rng, 5, 0, 700);  // EXL3_3 -> NVFP4 (275 tiles > 172, default tr=128)
+  ok &= run_mixed_exl3_tile32(rng, 0, 5, 700);  // NVFP4 -> EXL3_3 (275 tiles > 172, default tr=128)
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }
