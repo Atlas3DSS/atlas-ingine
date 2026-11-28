@@ -423,6 +423,7 @@ def run_arm(
     has_platos_key: bool,
     run_seam_probes: bool,
     hard_max_tokens: int,
+    hard_reasoning_effort: str,
     log_dir: Path,
 ) -> dict[str, Any]:
     log_path = log_dir / f"{arm_name}.server.log"
@@ -488,7 +489,7 @@ def run_arm(
                         "model": health.get("model", "default"),
                         "messages": [{"role": "user", "content": prob["prompt"]}],
                         "enable_thinking": True,
-                        "reasoning_effort": "high",
+                        "reasoning_effort": hard_reasoning_effort,
                         "temperature": 0.0,
                         "top_k": 1,
                         "seed": 42,
@@ -587,7 +588,8 @@ def main() -> int:
     ap.add_argument("--deep-solo-split-layer", type=int, default=0)
     ap.add_argument("--tandem-split-layer", type=int, default=18)
     ap.add_argument("--max-ctx", type=int, default=8192)
-    ap.add_argument("--hard-max-tokens", type=int, default=1536)
+    ap.add_argument("--hard-max-tokens", type=int, default=2048)
+    ap.add_argument("--hard-reasoning-effort", default="low", choices=["low", "medium", "high", "xhigh"])
     ap.add_argument("--port-base", type=int, default=18100)
     ap.add_argument("--arms", default="A,B,C")
     ap.add_argument("--output", required=True)
@@ -606,6 +608,7 @@ def main() -> int:
         "devices_arg": args.devices,
         "max_ctx": args.max_ctx,
         "hard_max_tokens": args.hard_max_tokens,
+        "hard_reasoning_effort": args.hard_reasoning_effort,
         "tandem_split_layer": args.tandem_split_layer,
         "arms": {},
     }
@@ -625,7 +628,14 @@ def main() -> int:
             *pk_flags,
         ]
         report["arms"]["A_inkling_solo"] = run_arm(
-            "A_inkling_solo", cmd_a, args.port_base, has_pk, False, args.hard_max_tokens, out_path.parent
+            "A_inkling_solo",
+            cmd_a,
+            args.port_base,
+            has_pk,
+            False,
+            args.hard_max_tokens,
+            args.hard_reasoning_effort,
+            out_path.parent,
         )
 
     if "B" in arms:
@@ -644,7 +654,14 @@ def main() -> int:
             str(args.port_base + 1),
         ]
         report["arms"]["B_qwen4exp_pp2_solo"] = run_arm(
-            "B_qwen4exp_pp2_solo", cmd_b, args.port_base + 1, has_pk, False, args.hard_max_tokens, out_path.parent
+            "B_qwen4exp_pp2_solo",
+            cmd_b,
+            args.port_base + 1,
+            has_pk,
+            False,
+            args.hard_max_tokens,
+            args.hard_reasoning_effort,
+            out_path.parent,
         )
 
     if "C" in arms:
@@ -674,7 +691,14 @@ def main() -> int:
             *pk_flags,
         ]
         report["arms"]["C_tandem_array"] = run_arm(
-            "C_tandem_array", cmd_c, args.port_base + 2, has_pk, True, args.hard_max_tokens, out_path.parent
+            "C_tandem_array",
+            cmd_c,
+            args.port_base + 2,
+            has_pk,
+            True,
+            args.hard_max_tokens,
+            args.hard_reasoning_effort,
+            out_path.parent,
         )
 
     out_path.write_text(json.dumps(report, indent=2) + "\n")
