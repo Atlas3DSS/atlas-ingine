@@ -1,0 +1,655 @@
+#!/usr/bin/env python3
+"""Matched 3-arm 2x V100 benchmark harness for Dual-Model Tandem Array Mode (#1012).
+
+Compares on identical 2x GPU hardware behind the same ingine-serve binary:
+  Arm A: Fast Omni talker alone (e.g. Inkling-2-Mini EXL3-9G)
+  Arm B: Deep thinker PP=2 alone (e.g. Qwen3.8-Flash-Next 177B atlas-42g)
+  Arm C: Seamless Tandem Array Mode (--mode tandem-array, both all-resident)
+
+Measures client-observed SSE TTFT, handoff seam latency, sustained decode tok/s,
+peak per-GPU VRAM, deterministic executable coding/math/logic pass rate, and
+Omni /v1/embeddings (+ optional Plato's Key) capability.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+FAST_PROMPTS = [
+    {
+        "id": "fast_1",
+        "prompt": "State the capital of Japan in one short sentence.",
+        "expected_substrings": ["tokyo"],
+    },
+    {
+        "id": "fast_2",
+        "prompt": "What is the time complexity of binary search on a sorted array of n elements? Answer concisely.",
+        "expected_substrings": ["log"],
+    },
+    {
+        "id": "fast_3",
+        "prompt": "Convert binary 101101 to decimal and reply with the number.",
+        "expected_substrings": ["45"],
+    },
+    {
+        "id": "fast_4",
+        "prompt": "Name the HTTP status code for Service Unavailable.",
+        "expected_substrings": ["503"],
+    },
+]
+
+HARD_PROBLEMS = [
+    {
+        "id": "hard_crt_mod",
+        "kind": "exact_int",
+        "prompt": (
+            "Find the smallest positive integer x such that:\n"
+            "  x == 3 (mod 7)\n"
+            "  x == 5 (mod 11)\n"
+            "  x == 4 (mod 13)\n"
+            "Show your reasoning briefly and end your final line with: FINAL_ANSWER: <integer>"
+        ),
+        "expected_int": 654,
+    },
+    {
+        "id": "hard_dp_stairs",
+        "kind": "exact_int",
+        "prompt": (
+            "How many binary strings of length 14 contain NO three consecutive 1s ('111')? "
+            "Compute carefully and end your final line with: FINAL_ANSWER: <integer>"
+        ),
+        "expected_int": 5768,
+    },
+    {
+        "id": "hard_comb_paths",
+        "kind": "exact_int",
+        "prompt": (
+            "A grid has points (x, y) from (0, 0) to (6, 6). You may only move Right (+1, 0) or Up (0, +1). "
+            "How many paths from (0, 0) to (6, 6) NEVER pass through (3, 3)? "
+            "End your final line with: FINAL_ANSWER: <integer>"
+        ),
+        "expected_int": 524,
+    },
+    {
+        "id": "hard_logic_loktar",
+        "kind": "exact_str",
+        "prompt": (
+            "Four engineers (Alice, Bob, Carol, Dave) each own a distinct GPU (V100, A100, H100, B200) and sit in "
+            "seats 1, 2, 3, 4 from left to right.\n"
+            "Clues:\n"
+            "1. Alice sits immediately to the left of the H100 owner.\n"
+            "2. The V100 owner sits in seat 1.\n"
+            "3. Bob owns the B200 and does not sit in seat 4.\n"
+            "4. Carol sits in seat 4.\n"
+            "5. Dave does not own the H100.\n"
+            "Who owns the A100? End your final line with: FINAL_ANSWER: <Name>"
+        ),
+        "expected_str": "alice",
+    },
+    {
+        "id": "hard_code_intervals",
+        "kind": "python_code",
+        "prompt": (
+            "Write a Python function `merge_and_count_gaps(intervals)` that takes a list of closed integer intervals "
+            "`[(start, end), ...]` (possibly unsorted or empty, with `start <= end`), merges all overlapping OR "
+            "adjacent intervals (`end + 1 >= next_start`), and returns `(merged_sorted_list, total_gap_integers)` where "
+            "`total_gap_integers` is the count of integers strictly between the merged intervals (0 if <= 1 merged interval). "
+            "Return the complete function inside a single ```python ... ``` code block."
+        ),
+        "test_code": """
+assert merge_and_count_gaps([]) == ([], 0)
+assert merge_and_count_gaps([(5, 7)]) == ([(5, 7)], 0)
+assert merge_and_count_gaps([(1, 3), (4, 6)]) == ([(1, 6)], 0)
+assert merge_and_count_gaps([(10, 12), (1, 3), (2, 4), (7, 8)]) == ([(1, 4), (7, 8), (10, 12)], 3)
+assert merge_and_count_gaps([(-5, -2), (1, 1), (-3, 0)]) == ([(-5, 1)], 0)
+assert merge_and_count_gaps([(100, 100), (1, 1)]) == ([(1, 1), (100, 100)], 98)
+""",
+    },
+    {
+        "id": "hard_code_lru",
+        "kind": "python_code",
+        "prompt": (
+            "Implement an O(1) `LRUCache` class in Python supporting `__init__(self, capacity: int)`, "
+            "`get(self, key: int) -> int` (returns -1 if absent), and `put(self, key: int, value: int) -> None` "
+            "(updates existing key or inserts, evicting least-recently-used key when exceeding capacity; handle capacity=0 safely). "
+            "Return the complete class inside a single ```python ... ``` code block."
+        ),
+        "test_code": """
+c = LRUCache(2)
+c.put(1, 10); c.put(2, 20)
+assert c.get(1) == 10
+c.put(3, 30)
+assert c.get(2) == -1
+c.put(1, 11)
+c.put(4, 40)
+assert c.get(3) == -1
+assert c.get(1) == 11
+assert c.get(4) == 40
+z = LRUCache(0)
+z.put(1, 1)
+assert z.get(1) == -1
+""",
+    },
+    {
+        "id": "hard_code_dijkstra_k",
+        "kind": "python_code",
+        "prompt": (
+            "Write a Python function `cheapest_path_with_one_free_edge(n, edges, src, dst)` where `n` is the number of nodes "
+            "`0..n-1` and `edges` is a list of directed weighted edges `(u, v, w)` with `w >= 0`. "
+            "You may set the weight of AT MOST ONE edge along the path to 0. Return the minimum total cost from `src` to `dst`, "
+            "or `-1` if unreachable. Return the complete function inside a single ```python ... ``` code block."
+        ),
+        "test_code": """
+assert cheapest_path_with_one_free_edge(3, [(0, 1, 10), (1, 2, 20)], 0, 2) == 10
+assert cheapest_path_with_one_free_edge(4, [(0, 1, 5), (1, 2, 5), (2, 3, 5), (0, 3, 100)], 0, 3) == 0
+assert cheapest_path_with_one_free_edge(3, [(0, 1, 7)], 0, 2) == -1
+assert cheapest_path_with_one_free_edge(1, [], 0, 0) == 0
+assert cheapest_path_with_one_free_edge(5, [(0,1,4),(1,2,9),(2,4,3),(0,3,2),(3,2,10),(3,4,20)], 0, 4) == 2
+""",
+    },
+    {
+        "id": "hard_code_expr_eval",
+        "kind": "python_code",
+        "prompt": (
+            "Write a Python function `eval_arith(expr: str) -> int` WITHOUT using Python's `eval`, `exec`, or `ast` modules. "
+            "It must evaluate integer arithmetic expressions with `+`, `-`, `*`, `/` (integer division truncating toward zero, "
+            "like C/C++), unary `-`, parentheses `(...)`, and spaces. "
+            "Return the complete function inside a single ```python ... ``` code block."
+        ),
+        "test_code": """
+assert eval_arith("3 + 5 * 2") == 13
+assert eval_arith("(3 + 5) * 2") == 16
+assert eval_arith("-7 / 2 + 10") == 7
+assert eval_arith("14 - (3 * (2 + 4) - 8) / 2") == 9
+assert eval_arith("--5 + -(2 * -3)") == 11
+""",
+    },
+]
+
+SEAM_PROMPTS = [
+    {
+        "id": "seam_1",
+        "prompt": "Explain step by step how pipelined two-GPU model execution minimizes inter-GPU transfer overhead.",
+    },
+    {
+        "id": "seam_2",
+        "prompt": "Describe how an LRU cache achieves O(1) lookup and eviction using a hash map and doubly linked list.",
+    },
+]
+
+
+def query_gpu_vram_mib(cuda_visible_devices: str | None) -> list[dict[str, Any]]:
+    cmd = ["nvidia-smi", "--query-gpu=index,name,memory.used,memory.free,memory.total", "--format=csv,noheader,nounits"]
+    out = subprocess.check_output(cmd, text=True)
+    rows = []
+    allowed = None
+    if cuda_visible_devices:
+        parts = [p.strip() for p in cuda_visible_devices.split(",") if p.strip().isdigit()]
+        if parts:
+            allowed = {int(p) for p in parts}
+    for line in out.strip().splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < 5:
+            continue
+        idx = int(cols[0])
+        if allowed is not None and idx not in allowed:
+            continue
+        rows.append(
+            {
+                "index": idx,
+                "name": cols[1],
+                "used_mib": int(cols[2]),
+                "free_mib": int(cols[3]),
+                "total_mib": int(cols[4]),
+            }
+        )
+    return rows
+
+
+def wait_for_health(port: int, proc: subprocess.Popen[str], timeout_s: float = 600.0) -> dict[str, Any]:
+    url = f"http://127.0.0.1:{port}/health"
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"ingine-serve exited early with code {proc.returncode}")
+        try:
+            with urllib.request.urlopen(url, timeout=5) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            pass
+        time.sleep(0.5)
+    raise TimeoutError(f"Timed out waiting for {url} after {timeout_s}s")
+
+
+def post_chat_sse(
+    port: int,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 300.0,
+) -> dict[str, Any]:
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    req_headers = {"Content-Type": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=req_headers, method="POST")
+
+    t0 = time.perf_counter()
+    t_first_delta: float | None = None
+    t_first_content: float | None = None
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    usage: dict[str, Any] | None = None
+    telemetry: dict[str, Any] | None = None
+    finish_reason: str | None = None
+    resp_headers: dict[str, str] = {}
+
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data: "):
+                continue
+            body = line[6:]
+            if body == "[DONE]":
+                break
+            chunk = json.loads(body)
+            if "error" in chunk:
+                raise RuntimeError(f"SSE error chunk: {chunk['error']}")
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            if chunk.get("tandem_telemetry"):
+                telemetry = chunk["tandem_telemetry"]
+            choices = chunk.get("choices") or []
+            if choices:
+                c0 = choices[0]
+                if c0.get("finish_reason") is not None:
+                    finish_reason = c0["finish_reason"]
+                delta = c0.get("delta") or {}
+                rc = delta.get("reasoning_content") or ""
+                ct = delta.get("content") or ""
+                if rc or ct:
+                    now = time.perf_counter()
+                    if t_first_delta is None:
+                        t_first_delta = now
+                    if ct and t_first_content is None:
+                        t_first_content = now
+                    if rc:
+                        reasoning_parts.append(rc)
+                    if ct:
+                        content_parts.append(ct)
+    t_end = time.perf_counter()
+    wall_s = t_end - t0
+    ttft_ms = (t_first_delta - t0) * 1e3 if t_first_delta is not None else wall_s * 1e3
+    content_ttft_ms = (t_first_content - t0) * 1e3 if t_first_content is not None else wall_s * 1e3
+    comp_toks = int(usage.get("completion_tokens", 0)) if usage else 0
+    decode_s = max(t_end - (t_first_delta or t0), 1e-6)
+    tok_s = (comp_toks - 1) / decode_s if comp_toks > 1 else 0.0
+
+    return {
+        "content": "".join(content_parts),
+        "reasoning_content": "".join(reasoning_parts),
+        "finish_reason": finish_reason,
+        "ttft_ms": round(ttft_ms, 2),
+        "content_ttft_ms": round(content_ttft_ms, 2),
+        "wall_s": round(wall_s, 3),
+        "decode_tok_s": round(tok_s, 2),
+        "usage": usage,
+        "tandem_telemetry": telemetry,
+        "route_header": resp_headers.get("x-ingine-tandem-route", ""),
+    }
+
+
+def probe_embeddings(port: int, use_platos_key: bool) -> dict[str, Any]:
+    url = f"http://127.0.0.1:{port}/v1/embeddings"
+    payload: dict[str, Any] = {"model": "default", "input": "Omni Plato's Key conditioning probe."}
+    if use_platos_key:
+        payload["platos_key"] = True
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST"
+    )
+    t0 = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            dt_ms = (time.perf_counter() - t0) * 1e3
+            data = json.loads(resp.read().decode("utf-8"))
+            vec = data["data"][0]["embedding"]
+            return {
+                "supported": True,
+                "status": resp.status,
+                "dim": len(vec),
+                "platos_key": use_platos_key,
+                "latency_ms": round(dt_ms, 2),
+            }
+    except urllib.error.HTTPError as e:
+        return {"supported": False, "status": e.code, "error": e.read().decode("utf-8", errors="replace")[:200]}
+
+
+def extract_python_block(text: str) -> str | None:
+    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if blocks:
+        return blocks[-1].strip()
+    return None
+
+
+def score_hard_problem(prob: dict[str, Any], content: str) -> dict[str, Any]:
+    kind = prob["kind"]
+    if kind == "exact_int":
+        m = re.findall(r"FINAL_ANSWER:\s*(-?\d+)", content, flags=re.IGNORECASE)
+        if not m:
+            nums = re.findall(r"-?\d+", content)
+            got = int(nums[-1]) if nums else None
+        else:
+            got = int(m[-1])
+        passed = got == prob["expected_int"]
+        return {"passed": passed, "got": got, "expected": prob["expected_int"]}
+    if kind == "exact_str":
+        m = re.findall(r"FINAL_ANSWER:\s*([A-Za-z]+)", content, flags=re.IGNORECASE)
+        got = m[-1].strip().lower() if m else content.strip().lower()[-40:]
+        passed = prob["expected_str"] in got
+        return {"passed": passed, "got": got, "expected": prob["expected_str"]}
+    if kind == "python_code":
+        code = extract_python_block(content)
+        if not code:
+            return {"passed": False, "error": "no_python_code_block"}
+        if prob["id"] == "hard_code_expr_eval":
+            if re.search(r"\b(eval|exec|ast)\b", code):
+                return {"passed": False, "error": "forbidden_eval_exec_ast"}
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
+            tf.write(code + "\n\n" + prob["test_code"] + "\nprint('OK')\n")
+            tmp_path = tf.name
+        try:
+            res = subprocess.run([sys.executable, tmp_path], capture_output=True, text=True, timeout=10)
+            passed = res.returncode == 0 and "OK" in res.stdout
+            out = {"passed": passed, "returncode": res.returncode}
+            if not passed:
+                out["stderr"] = (res.stderr or res.stdout)[-300:]
+            return out
+        except subprocess.TimeoutExpired:
+            return {"passed": False, "error": "timeout"}
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return {"passed": False, "error": f"unknown_kind:{kind}"}
+
+
+def score_fast_prompt(item: dict[str, Any], content: str) -> bool:
+    low = content.lower()
+    return any(sub in low for sub in item["expected_substrings"])
+
+
+def run_arm(
+    arm_name: str,
+    cmd: list[str],
+    port: int,
+    has_platos_key: bool,
+    run_seam_probes: bool,
+    log_dir: Path,
+) -> dict[str, Any]:
+    log_path = log_dir / f"{arm_name}.server.log"
+    print(f"\n=== Starting Arm {arm_name} on port {port} ===", flush=True)
+    print("CMD:", " ".join(cmd), flush=True)
+    with open(log_path, "w") as logf:
+        proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, text=True)
+        try:
+            t_load0 = time.perf_counter()
+            health = wait_for_health(port, proc, timeout_s=600.0)
+            load_s = round(time.perf_counter() - t_load0, 2)
+            vram_idle = query_gpu_vram_mib(os.environ.get("CUDA_VISIBLE_DEVICES"))
+            print(f"  [{arm_name}] ready in {load_s}s | VRAM={vram_idle}", flush=True)
+
+            # Warmup 1 tiny request so CUDA lazy init does not skew first timed prompt.
+            _ = post_chat_sse(
+                port,
+                {
+                    "model": health.get("model", "default"),
+                    "messages": [{"role": "user", "content": "Reply OK."}],
+                    "enable_thinking": False,
+                    "reasoning_effort": "none",
+                    "temperature": 0.0,
+                    "top_k": 1,
+                    "seed": 42,
+                    "max_tokens": 8,
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                },
+            )
+
+            fast_results = []
+            for item in FAST_PROMPTS:
+                r = post_chat_sse(
+                    port,
+                    {
+                        "model": health.get("model", "default"),
+                        "messages": [{"role": "user", "content": item["prompt"]}],
+                        "enable_thinking": False,
+                        "reasoning_effort": "none",
+                        "temperature": 0.0,
+                        "top_k": 1,
+                        "seed": 42,
+                        "max_tokens": 64,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    },
+                )
+                r["id"] = item["id"]
+                r["passed"] = score_fast_prompt(item, r["content"])
+                fast_results.append(r)
+                print(
+                    f"  [{arm_name}] {item['id']}: pass={r['passed']} ttft={r['ttft_ms']}ms wall={r['wall_s']}s "
+                    f"tok/s={r['decode_tok_s']} route={r['route_header']}",
+                    flush=True,
+                )
+
+            hard_results = []
+            for prob in HARD_PROBLEMS:
+                r = post_chat_sse(
+                    port,
+                    {
+                        "model": health.get("model", "default"),
+                        "messages": [{"role": "user", "content": prob["prompt"]}],
+                        "enable_thinking": True,
+                        "reasoning_effort": "high",
+                        "temperature": 0.0,
+                        "top_k": 1,
+                        "seed": 42,
+                        "max_tokens": 1024,
+                        "stream": True,
+                        "stream_options": {"include_usage": True},
+                    },
+                )
+                sc = score_hard_problem(prob, r["content"])
+                r["id"] = prob["id"]
+                r["score"] = sc
+                r["passed"] = bool(sc["passed"])
+                hard_results.append(r)
+                print(
+                    f"  [{arm_name}] {prob['id']}: pass={r['passed']} ttft={r['ttft_ms']}ms wall={r['wall_s']}s "
+                    f"tok/s={r['decode_tok_s']} route={r['route_header']} tel={r['tandem_telemetry']}",
+                    flush=True,
+                )
+
+            seam_results = []
+            if run_seam_probes:
+                for sp in SEAM_PROMPTS:
+                    r = post_chat_sse(
+                        port,
+                        {
+                            "model": health.get("model", "default"),
+                            "messages": [{"role": "user", "content": sp["prompt"]}],
+                            "enable_thinking": False,
+                            "tandem_policy": "prefix-handoff",
+                            "temperature": 0.0,
+                            "top_k": 1,
+                            "seed": 42,
+                            "max_tokens": 160,
+                            "stream": True,
+                            "stream_options": {"include_usage": True},
+                        },
+                    )
+                    r["id"] = sp["id"]
+                    seam_results.append(r)
+                    print(
+                        f"  [{arm_name}] {sp['id']}: ttft={r['ttft_ms']}ms wall={r['wall_s']}s "
+                        f"tel={r['tandem_telemetry']}",
+                        flush=True,
+                    )
+
+            omni_probe = probe_embeddings(port, use_platos_key=has_platos_key)
+            vram_peak = query_gpu_vram_mib(os.environ.get("CUDA_VISIBLE_DEVICES"))
+
+            fast_ttfts = [x["ttft_ms"] for x in fast_results]
+            hard_ttfts = [x["ttft_ms"] for x in hard_results]
+            hard_tok_s = [x["decode_tok_s"] for x in hard_results if x["decode_tok_s"] > 0]
+            summary = {
+                "load_s": load_s,
+                "fast_pass": sum(1 for x in fast_results if x["passed"]),
+                "fast_total": len(fast_results),
+                "fast_ttft_p50_ms": round(statistics.median(fast_ttfts), 2),
+                "hard_pass": sum(1 for x in hard_results if x["passed"]),
+                "hard_total": len(hard_results),
+                "hard_ttft_p50_ms": round(statistics.median(hard_ttfts), 2),
+                "hard_decode_tok_s_p50": round(statistics.median(hard_tok_s), 2) if hard_tok_s else 0.0,
+                "omni_supported": bool(omni_probe.get("supported", False)),
+                "vram_idle": vram_idle,
+                "vram_peak": vram_peak,
+            }
+            return {
+                "arm": arm_name,
+                "health": health,
+                "summary": summary,
+                "omni_probe": omni_probe,
+                "fast_results": fast_results,
+                "hard_results": hard_results,
+                "seam_results": seam_results,
+                "server_log": str(log_path),
+            }
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+            time.sleep(2.0)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="3-arm 2x V100 Dual-Model Tandem Array benchmark (#1012)")
+    ap.add_argument("--serve-bin", required=True)
+    ap.add_argument("--fast-model-dir", required=True)
+    ap.add_argument("--deep-model-dir", required=True)
+    ap.add_argument("--platos-key", default="")
+    ap.add_argument("--devices", default="0,1")
+    ap.add_argument("--deep-solo-split-layer", type=int, default=0)
+    ap.add_argument("--tandem-split-layer", type=int, default=18)
+    ap.add_argument("--max-ctx", type=int, default=8192)
+    ap.add_argument("--port-base", type=int, default=18100)
+    ap.add_argument("--arms", default="A,B,C")
+    ap.add_argument("--output", required=True)
+    args = ap.parse_args()
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    arms = [a.strip().upper() for a in args.arms.split(",") if a.strip()]
+    has_pk = bool(args.platos_key)
+    pk_flags = ["--platos-key", args.platos_key] if has_pk else []
+
+    report: dict[str, Any] = {
+        "benchmark": "tandem_array_1012_3arm",
+        "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+        "devices_arg": args.devices,
+        "max_ctx": args.max_ctx,
+        "tandem_split_layer": args.tandem_split_layer,
+        "arms": {},
+    }
+
+    if "A" in arms:
+        cmd_a = [
+            args.serve_bin,
+            "--engine",
+            "--model-dir",
+            args.fast_model_dir,
+            "--max-ctx",
+            str(args.max_ctx),
+            "--no-vision",
+            "--port",
+            str(args.port_base),
+            *pk_flags,
+        ]
+        report["arms"]["A_inkling_solo"] = run_arm("A_inkling_solo", cmd_a, args.port_base, has_pk, False, out_path.parent)
+
+    if "B" in arms:
+        cmd_b = [
+            args.serve_bin,
+            "--engine",
+            "--model-dir",
+            args.deep_model_dir,
+            "--max-ctx",
+            str(args.max_ctx),
+            "--devices",
+            args.devices,
+            "--split-layer",
+            str(args.deep_solo_split_layer),
+            "--port",
+            str(args.port_base + 1),
+        ]
+        report["arms"]["B_qwen4exp_pp2_solo"] = run_arm(
+            "B_qwen4exp_pp2_solo", cmd_b, args.port_base + 1, has_pk, False, out_path.parent
+        )
+
+    if "C" in arms:
+        cmd_c = [
+            args.serve_bin,
+            "--engine",
+            "--mode",
+            "tandem-array",
+            "--model-dir",
+            args.fast_model_dir,
+            "--deep-model-dir",
+            args.deep_model_dir,
+            "--max-ctx",
+            str(args.max_ctx),
+            "--deep-max-ctx",
+            str(args.max_ctx),
+            "--deep-devices",
+            args.devices,
+            "--deep-split-layer",
+            str(args.tandem_split_layer),
+            "--tandem-policy",
+            "auto",
+            "--no-vision",
+            "--port",
+            str(args.port_base + 2),
+            *pk_flags,
+        ]
+        report["arms"]["C_tandem_array"] = run_arm(
+            "C_tandem_array", cmd_c, args.port_base + 2, has_pk, True, out_path.parent
+        )
+
+    out_path.write_text(json.dumps(report, indent=2) + "\n")
+    print(f"\nWrote benchmark report to {out_path}", flush=True)
+    for k, v in report["arms"].items():
+        print(f"SUMMARY {k}: {json.dumps(v['summary'])}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

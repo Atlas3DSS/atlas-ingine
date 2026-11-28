@@ -11,6 +11,7 @@
 #include "ingine/generator.h"
 #include "ingine/persona.h"
 #include "serve/openai.h"
+#include "serve/tandem_array.h"
 #include "text/chat.h"
 
 #include <httplib.h>
@@ -40,6 +41,9 @@ struct ServerOptions {
   // Cache namespace for startup warm-start; required when combining warm_start_prompt with cache_namespace_header,
   // and rejected when cache_namespace_header is unset.
   std::string warm_start_namespace;
+  // Optional Dual-Model Tandem Array Mode (--mode tandem-array, #1012): coordinates Fast (this server's primary
+  // generator, e.g. Inkling-2-Mini on GPU 0) with Deep (e.g. Qwen3.8-Flash-Next PP=2 across GPU 0+1).
+  TandemOptions tandem;
 };
 
 class ChatServer {
@@ -68,6 +72,8 @@ class ChatServer {
   void handle_get(const httplib::Request& req, httplib::Response& res);
   void handle_post(const httplib::Request& req, httplib::Response& res);
   void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
+  void complete_tandem(const httplib::Request& req, httplib::Response& res, Json body, ChatRequest fast_request,
+                       TandemPolicy effective_policy);
   void complete_anthropic(const httplib::Request& req, httplib::Response& res, ChatRequest request);
   void complete_embedding(const httplib::Request& req, httplib::Response& res, ParsedEmbeddingRequest request);
   Json model_card() const;
@@ -103,6 +109,13 @@ class ChatServer {
   int warm_start_tokens_ = 0;
   const int64_t created_;
   engine::Scheduler scheduler_;
+  TandemOptions tandem_;
+  std::string deep_model_id_;
+  std::string deep_model_family_;
+  int deep_max_model_len_ = 0;
+  bool deep_supports_images_ = false;
+  bool deep_supports_logit_masker_ = false;
+  std::unique_ptr<engine::Scheduler> deep_scheduler_;
   httplib::Server server_;
   int port_ = 0;
   std::thread thread_;

@@ -8,6 +8,7 @@
 #include "ingine/persona.h"
 #include "serve/chat_server.h"
 #include "serve/cli.h"
+#include "serve/tandem_array.h"
 #include "text/chat.h"
 
 #include <nlohmann/json.hpp>
@@ -102,6 +103,9 @@ int main(int argc, char** argv) {
   std::string persona_spec, refusal_map, prompt_renderer = "ingine_chat_format_v1", cache_namespace_header;
   std::string warm_start_prompt, warm_start_file, warm_start_namespace;
   std::string platos_key, platos_key_metadata;
+  std::string mode = "single", devices_csv, deep_model_dir, deep_devices_csv, tandem_policy = "auto";
+  int split_layer = 0, deep_split_layer = 0, deep_max_ctx = 8192;
+  int tandem_clause_min = 8, tandem_clause_max = 24;
   int port = 8003, max_ctx = 65536, prefill_chunk = 3072, max_queue = 4, max_model_len = 0, park_mb = -1,
       park_host_mb = 0;
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
@@ -242,6 +246,27 @@ int main(int argc, char** argv) {
   ap.option("--top-p", "", "top_p of requests that omit it (default: generation_config.json, else 1)", &top_p);
   ap.option("--top-k", "", "top_k of requests that omit it, 0 = off (default: generation_config.json, else 0)",
             &top_k);
+  ap.option("--mode", "{single,tandem-array}",
+            "serving mode: single (default) or tandem-array (dual-model Fast Omni + Deep PP=2 on one endpoint)",
+            &mode, {"single", "tandem-array"});
+  ap.option("--devices", "", "optional comma-separated CUDA device ids for primary model PP (e.g. 0,1)", &devices_csv);
+  ap.option("--split-layer", "", "optional PP split layer for primary model (0 = auto-balance from live free VRAM)",
+            &split_layer);
+  ap.option("--deep-model-dir", "", "deep model checkpoint dir for --mode tandem-array (e.g. Qwen3.8-Flash-Next)",
+            &deep_model_dir);
+  ap.option("--deep-devices", "", "comma-separated CUDA device ids for --mode tandem-array deep model (e.g. 0,1)",
+            &deep_devices_csv);
+  ap.option("--deep-split-layer", "",
+            "PP split layer for --mode tandem-array deep model (0 = auto-balance from live free VRAM, e.g. 18 on 2x V100)",
+            &deep_split_layer);
+  ap.option("--deep-max-ctx", "", "context limit for --mode tandem-array deep model (default 8192)", &deep_max_ctx);
+  ap.option("--tandem-policy", "{auto,prefix-handoff,fast-only,deep-only,verify-escalate}",
+            "routing policy for --mode tandem-array (default: auto)", &tandem_policy,
+            {"auto", "prefix-handoff", "fast-only", "deep-only", "verify-escalate"});
+  ap.option("--tandem-clause-min-tokens", "", "minimum fast Clause-1 tokens before clean boundary handoff (default 8)",
+            &tandem_clause_min);
+  ap.option("--tandem-clause-max-tokens", "", "maximum fast Clause-1 tokens before forced handoff (default 24)",
+            &tandem_clause_max);
   ap.parse(argc, argv);
   if (!dflash2_dir.empty()) spec = true;
   if (!dflash2_dir.empty() && max_batch > 1) {
@@ -309,6 +334,38 @@ int main(int argc, char** argv) {
   }
   if (!platos_key_metadata.empty() && platos_key.empty()) {
     std::cerr << "ingine-serve: error: --platos-key-metadata requires --platos-key\n";
+    return 2;
+  }
+  const bool tandem_mode = (mode == "tandem-array");
+  const auto parsed_tandem_policy = ingine::serve::parse_tandem_policy(tandem_policy);
+  std::vector<int> primary_devices;
+  std::vector<int> deep_devices;
+  try {
+    if (!devices_csv.empty()) primary_devices = ingine::serve::parse_device_csv(devices_csv, "--devices");
+    if (!deep_devices_csv.empty()) deep_devices = ingine::serve::parse_device_csv(deep_devices_csv, "--deep-devices");
+  } catch (const std::invalid_argument& e) {
+    std::cerr << "ingine-serve: error: " << e.what() << "\n";
+    return 2;
+  }
+  if (split_layer < 0 || deep_split_layer < 0) {
+    std::cerr << "ingine-serve: error: --split-layer and --deep-split-layer must be >= 0\n";
+    return 2;
+  }
+  if (tandem_mode) {
+    if (deep_model_dir.empty()) {
+      std::cerr << "ingine-serve: error: --mode tandem-array requires --deep-model-dir\n";
+      return 2;
+    }
+    if (tandem_clause_min < 1 || tandem_clause_max < tandem_clause_min) {
+      std::cerr << "ingine-serve: error: --tandem-clause-min-tokens must be >= 1 and <= --tandem-clause-max-tokens\n";
+      return 2;
+    }
+    if (deep_max_ctx < 64) {
+      std::cerr << "ingine-serve: error: --deep-max-ctx must be >= 64\n";
+      return 2;
+    }
+  } else if (!deep_model_dir.empty() || !deep_devices_csv.empty() || ap.given("--deep-split-layer")) {
+    std::cerr << "ingine-serve: error: --deep-model-dir/--deep-devices/--deep-split-layer require --mode tandem-array\n";
     return 2;
   }
 
@@ -568,6 +625,8 @@ int main(int argc, char** argv) {
       options.refusal_map = refusal_map;
       options.platos_key = platos_key;
       options.platos_key_metadata = platos_key_metadata;
+      options.device_ids = primary_devices;
+      options.split_layer = split_layer;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__)
       maybe_log_gpu_unlock_notice(log);
@@ -605,6 +664,52 @@ int main(int argc, char** argv) {
     server_options.cache_namespace_header = cache_namespace_header;
     server_options.warm_start_prompt = warm_start_prompt;
     server_options.warm_start_namespace = warm_start_namespace;
+
+    // In --mode tandem-array, load Deep AFTER Fast is already resident on GPU 0 so auto-balanced PP=2 sees exact
+    // remaining free VRAM on both cards (e.g. automatically selecting split_layer=18 on 2x V100!).
+    std::optional<ingine::text::ChatFormat> deep_fmt;
+    std::unique_ptr<ingine::model::Generator> deep_generator;
+    if (tandem_mode) {
+      deep_fmt.emplace(ingine::text::ChatFormat::load(deep_model_dir));
+      if (fake) {
+        auto dfake = std::make_unique<ingine::engine::FakeGenerator>(
+            deep_fmt->tokenizer(), "deep-tandem-fake", deep_max_ctx, ingine::engine::FakeGenerator::Responder{},
+            fake_delay, /*loop_passes=*/1, ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
+        dfake->set_model_family(deep_fmt->kind() == ingine::text::ChatFormatKind::Qwen3_5 ? "qwen4exp" : "inkling2");
+        dfake->set_supports_logit_masker(false);
+        dfake->set_supports_images(false);
+        deep_generator = std::move(dfake);
+      } else {
+#ifdef INGINE_WITH_MODEL
+        ingine::model::RuntimeOptions deep_opts;
+        deep_opts.model_dir = deep_model_dir;
+        deep_opts.max_ctx = deep_max_ctx;
+        deep_opts.prefix_cache = !no_prefix_cache;
+        deep_opts.vision = false;
+        deep_opts.audio = false;
+        deep_opts.device_ids = deep_devices;
+        deep_opts.split_layer = deep_split_layer;
+        deep_generator = ingine::model::make_generator(deep_opts);
+#else
+        log.critical("--engine --mode tandem-array: this ingine-serve was built without ingine_model (src/model)");
+        return 1;
+#endif
+      }
+      server_options.tandem.enabled = true;
+      server_options.tandem.deep_generator = deep_generator.get();
+      server_options.tandem.deep_fmt = &*deep_fmt;
+      server_options.tandem.policy = parsed_tandem_policy;
+      server_options.tandem.clause_min_tokens = tandem_clause_min;
+      server_options.tandem.clause_max_tokens = tandem_clause_max;
+      server_options.tandem.deep_max_model_len = deep_max_ctx;
+      server_options.tandem.deep_sampling = generation_defaults(deep_model_dir);
+      if (temperature >= 0) server_options.tandem.deep_sampling.temperature = float(temperature);
+      if (top_p >= 0) server_options.tandem.deep_sampling.top_p = float(top_p);
+      if (top_k >= 0) server_options.tandem.deep_sampling.top_k = top_k;
+      server_options.tandem.deep_device_ids = deep_devices;
+      server_options.tandem.deep_split_layer = deep_split_layer;
+    }
+
     log.info("default sampling: temperature {} top_p {} top_k {}", server_options.sampling.temperature,
              server_options.sampling.top_p, server_options.sampling.top_k);
     ingine::serve::ChatServer server(*generator, fmt, server_options);

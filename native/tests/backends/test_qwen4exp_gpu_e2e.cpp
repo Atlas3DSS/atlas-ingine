@@ -684,6 +684,43 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
     CHECK(diff < 1e-6f);
     CHECK(cs.misses > 0);
   }
+
+  // Mode C: Asymmetric PP=2 (logical 2-stage {0,0} always, plus real 2-GPU {0,1} P2P whenever >= 2 GPUs are visible!)
+  {
+    int dev_count = 0;
+    CHECK(cudaGetDeviceCount(&dev_count) == cudaSuccess);
+    std::vector<std::pair<std::vector<int>, int>> pp_cases = {
+        {{0, 0}, 1},
+        {{0, 0}, 0},  // auto-balance
+    };
+    if (dev_count >= 2) {
+      pp_cases.push_back({{0, 1}, 1});
+      pp_cases.push_back({{0, 1}, 0});
+    }
+    for (const auto& [devs, sp] : pp_cases) {
+      Qwen4ExpGpuLoadOptions opts;
+      opts.model_dir = td.path;
+      opts.max_ctx = 64;
+      opts.device_ids = devs;
+      opts.split_layer = sp;
+      Qwen4ExpGpuBackend gpu(opts);
+      CHECK(gpu.load_stats().all_experts_resident);
+      CHECK(gpu.load_stats().device_ids == devs);
+      CHECK(gpu.load_stats().split_layer == 1);
+      CHECK(gpu.load_stats().per_device_bytes.size() == 2);
+      auto sess = gpu.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+      CHECK(gs != nullptr);
+      std::vector<float> pp_logits;
+      for (std::size_t i = 0; i < seq.size(); ++i) {
+        pp_logits = gpu.forward_token_logits_gpu(*gs, seq[i], /*compute_logits=*/i + 1 == seq.size());
+      }
+      const float diff = max_abs_checked(logits_all_res, pp_logits, static_cast<std::size_t>(V));
+      std::printf("  Elastic PP=2 devs={%d,%d} split=%d(req=%d) p2p=%s max_abs=%.6e\n", devs[0], devs[1],
+                  gpu.load_stats().split_layer, sp, gpu.load_stats().peer_access_enabled ? "true" : "false", diff);
+      CHECK(diff < 1e-6f);
+    }
+  }
   std::printf("PASS test_synthetic_elastic_all_resident_vs_tiered_cache\n");
 }
 
@@ -708,18 +745,36 @@ void test_real_gguf_if_configured() {
   std::printf("Running real Qwen4Exp 48-layer GPU test on %s (%zu prompt tokens)...\n", gguf_dir, tokens.size());
   Qwen4ExpGpuLoadOptions opt;
   opt.model_dir = gguf_dir;
-  opt.max_ctx = 256;
+  opt.max_ctx = std::getenv("INGINE_QWEN4EXP_MAX_CTX") ? std::atoi(std::getenv("INGINE_QWEN4EXP_MAX_CTX")) : 256;
   opt.prefix_cache = true;
+  if (const char* devs_env = std::getenv("INGINE_QWEN4EXP_DEVICES"); devs_env && *devs_env) {
+    const std::string s(devs_env);
+    std::size_t pos = 0;
+    while (pos < s.size()) {
+      auto comma = s.find(',', pos);
+      if (comma == std::string::npos) comma = s.size();
+      opt.device_ids.push_back(std::stoi(s.substr(pos, comma - pos)));
+      pos = comma + 1;
+    }
+  }
+  if (const char* sp_env = std::getenv("INGINE_QWEN4EXP_SPLIT_LAYER"); sp_env && *sp_env) {
+    opt.split_layer = std::atoi(sp_env);
+  }
   opt.expert_cache_bytes =
       std::getenv("INGINE_QWEN4EXP_EXPERT_CACHE_BYTES")
           ? static_cast<std::uint64_t>(std::strtoull(std::getenv("INGINE_QWEN4EXP_EXPERT_CACHE_BYTES"), nullptr, 10))
           : 0ull;  // 0 = auto-size to available GPU VRAM
   Qwen4ExpGpuBackend gpu(opt);
   const auto ls = gpu.load_stats();
-  std::printf("  loaded in %.2fs: dense=%.2f GiB expert_cache=%.2f GiB (%llu slots, all_resident=%s)\n",
+  std::printf("  loaded in %.2fs: dense=%.2f GiB expert=%.2f GiB (%llu slots, all_resident=%s, split=%d, p2p=%s)\n",
               ls.load_ms / 1000.0, double(ls.dense_device_bytes) / (1024.0 * 1024.0 * 1024.0),
               double(ls.expert_device_bytes) / (1024.0 * 1024.0 * 1024.0),
-              static_cast<unsigned long long>(ls.expert_cache_slots), ls.all_experts_resident ? "true" : "false");
+              static_cast<unsigned long long>(ls.expert_cache_slots), ls.all_experts_resident ? "true" : "false",
+              ls.split_layer, ls.peer_access_enabled ? "true" : "false");
+  for (std::size_t si = 0; si < ls.per_device_bytes.size(); ++si) {
+    std::printf("    stage %zu (dev %d): %.3f GiB allocated\n", si, ls.device_ids[si],
+                double(ls.per_device_bytes[si]) / (1024.0 * 1024.0 * 1024.0));
+  }
 
   auto sess = gpu.create_session();
   auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());

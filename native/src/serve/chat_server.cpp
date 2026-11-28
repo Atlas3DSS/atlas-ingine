@@ -11,6 +11,7 @@
 #include <chrono>
 #include <ctime>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -202,7 +203,24 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       personas_(std::move(options.personas)),
       cache_namespace_header_(std::move(options.cache_namespace_header)),
       created_(std::time(nullptr)),
-      scheduler_(generator, fmt.stop_ids(), options.max_queue) {
+      scheduler_(generator, fmt.stop_ids(), options.max_queue),
+      tandem_(std::move(options.tandem)) {
+  if (tandem_.enabled) {
+    if (!tandem_.deep_generator || !tandem_.deep_fmt) {
+      throw std::invalid_argument("ChatServer: tandem-array mode requires non-null deep_generator and deep_fmt");
+    }
+    if (tandem_.clause_min_tokens < 1 || tandem_.clause_max_tokens < tandem_.clause_min_tokens) {
+      throw std::invalid_argument("ChatServer: tandem clause_min_tokens must be >= 1 and <= clause_max_tokens");
+    }
+    deep_model_id_ = tandem_.deep_model_id.empty() ? tandem_.deep_generator->model_id() : tandem_.deep_model_id;
+    deep_model_family_ = tandem_.deep_generator->model_family();
+    deep_max_model_len_ =
+        tandem_.deep_max_model_len > 0 ? tandem_.deep_max_model_len : tandem_.deep_generator->max_model_len();
+    deep_supports_images_ = tandem_.deep_generator->supports_images();
+    deep_supports_logit_masker_ = tandem_.deep_generator->supports_logit_masker();
+    deep_scheduler_ =
+        std::make_unique<engine::Scheduler>(*tandem_.deep_generator, tandem_.deep_fmt->stop_ids(), options.max_queue);
+  }
   if (platos_key_) {
     platos_key_->validate_binding(model_id_, model_family_, embedding_dim_, num_tap_layers_, tap_embedding_dim_);
   }
@@ -301,6 +319,18 @@ Json ChatServer::model_card() const {
     if (!pm.cartridge_id.empty()) card["platos_key_cartridge_id"] = pm.cartridge_id;
     if (pm.expected_tap_layer.has_value()) card["platos_key_tap_layer"] = *pm.expected_tap_layer;
   }
+  if (tandem_.enabled) {
+    card["mode"] = "tandem-array";
+    card["tandem_policy"] = to_string(tandem_.policy);
+    card["fast_model"] = model_id_;
+    card["deep_model"] = deep_model_id_;
+    card["deep_model_family"] = deep_model_family_;
+    card["deep_max_model_len"] = deep_max_model_len_;
+    card["deep_devices"] = tandem_.deep_device_ids;
+    card["deep_split_layer"] = tandem_.deep_split_layer;
+    card["clause_min_tokens"] = tandem_.clause_min_tokens;
+    card["clause_max_tokens"] = tandem_.clause_max_tokens;
+  }
   return card;
 }
 
@@ -376,16 +406,35 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       if (!pm.cartridge_id.empty()) health["platos_key_cartridge_id"] = pm.cartridge_id;
       if (pm.expected_tap_layer.has_value()) health["platos_key_tap_layer"] = *pm.expected_tap_layer;
     }
+    if (tandem_.enabled && deep_scheduler_) {
+      const engine::SchedulerStats dst = deep_scheduler_->stats();
+      res.set_header("X-Ingine-Mode", "tandem-array");
+      health["mode"] = "tandem-array";
+      health["tandem_policy"] = to_string(tandem_.policy);
+      health["fast_model"] = model_id_;
+      health["deep_model"] = deep_model_id_;
+      health["deep_model_family"] = deep_model_family_;
+      health["deep_max_model_len"] = deep_max_model_len_;
+      health["deep_devices"] = tandem_.deep_device_ids;
+      health["deep_split_layer"] = tandem_.deep_split_layer;
+      health["clause_min_tokens"] = tandem_.clause_min_tokens;
+      health["clause_max_tokens"] = tandem_.clause_max_tokens;
+      health["deep_waiting"] = dst.waiting;
+      health["deep_running"] = dst.running;
+      health["deep_active"] = dst.active;
+    }
     send_json(res, 200, health);
   } else if (path == "/v1/models") {
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+    if (tandem_.enabled) res.set_header("X-Ingine-Mode", "tandem-array");
     send_json(res, 200, Json{{"object", "list"}, {"data", Json::array({model_card()})}});
   } else if (path == "/v1/models/" + model_id_) {
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+    if (tandem_.enabled) res.set_header("X-Ingine-Mode", "tandem-array");
     send_json(res, 200, model_card());
   } else if (path == "/v1/personas") {
     send_json(res, 200, personas_list());
@@ -490,17 +539,23 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     }
   }
   ChatRequest request;
+  Json parsed_body;
+  TandemPolicy effective_tandem_policy = tandem_.policy;
   try {
-    Json body;
     try {
-      body = Json::parse(req.body);
+      parsed_body = Json::parse(req.body);
     } catch (const Json::parse_error& e) {
       fail_post(400, std::string("invalid JSON body: ") + e.what());
       return;
     }
-    if (!body.is_object()) throw BadRequest("request body must be a JSON object");
+    if (!parsed_body.is_object()) throw BadRequest("request body must be a JSON object");
     if (is_openai) {
-      request = parse_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_, req.body,
+      if (tandem_.enabled) {
+        std::optional<std::string> hdr_policy;
+        if (req.has_header("X-Ingine-Tandem-Policy")) hdr_policy = req.get_header_value("X-Ingine-Tandem-Policy");
+        effective_tandem_policy = resolve_tandem_policy(parsed_body, hdr_policy, tandem_.policy);
+      }
+      request = parse_request(parsed_body, fmt_, max_model_len_, sampling_defaults_, image_options_, req.body,
                               supports_logit_masker_);
       if (request.sampling.logit_masker && !supports_logit_masker_) {
         throw BadRequest(
@@ -508,7 +563,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
             "response_format");
       }
     } else {
-      request = parse_anthropic_request(body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+      request = parse_anthropic_request(parsed_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
                                         /*require_max_tokens=*/is_anthropic);
     }
     if (is_anthropic_count) {
@@ -534,6 +589,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     return;
   }
   if (is_anthropic) complete_anthropic(req, res, std::move(request));
+  else if (tandem_.enabled) complete_tandem(req, res, std::move(parsed_body), std::move(request), effective_tandem_policy);
   else complete(req, res, std::move(request));
 }
 
@@ -668,6 +724,523 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       [this, state](bool success) {
         // The client left before or while streaming: the job must not keep (or start) generating.
         if (!success || !state->started.load(std::memory_order_acquire)) scheduler_.withdraw(state->x->job);
+      });
+}
+
+void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response& res, Json body,
+                                 ChatRequest fast_request, TandemPolicy effective_policy) {
+  std::string cache_namespace;
+  bool bypass_prefix_cache = false;
+  if (!cache_namespace_header_.empty()) {
+    if (req.has_header(cache_namespace_header_)) cache_namespace = req.get_header_value(cache_namespace_header_);
+    if (cache_namespace.empty()) bypass_prefix_cache = true;
+  } else {
+    const bool has_auth = (req.has_header("Authorization") && !req.get_header_value("Authorization").empty()) ||
+                          (req.has_header("x-api-key") && !req.get_header_value("x-api-key").empty());
+    if (fast_request.has_isolation_hint || fast_request.has_user_or_cache_key || has_auth) bypass_prefix_cache = true;
+  }
+
+  const TandemRoutePlan plan = classify_tandem_route(body, fast_request, effective_policy, deep_supports_images_,
+                                                     deep_supports_logit_masker_);
+  const bool stream = fast_request.stream;
+  const bool include_usage = fast_request.include_usage;
+  const int64_t created = std::time(nullptr);
+  const auto persona_profile = fast_request.sampling.persona;
+
+  // Pre-build & submit the initial job before sending HTTP headers so full queues return a clean HTTP 503.
+  std::shared_ptr<engine::Job> initial_fast_job;
+  std::shared_ptr<engine::Job> initial_deep_job;
+  ChatRequest initial_deep_req;
+  if (plan.action == TandemAction::DeepDirect) {
+    try {
+      initial_deep_req = build_deep_continuation_request(body, *tandem_.deep_fmt, deep_max_model_len_,
+                                                         tandem_.deep_sampling, "", plan.thinking_requested,
+                                                         fast_request.max_new_tokens);
+    } catch (const BadRequest& e) {
+      send_error(res, e.status, e.what(), e.param);
+      return;
+    } catch (const text::ChatError& e) {
+      send_error(res, 400, e.what(), e.param);
+      return;
+    }
+    initial_deep_job = std::make_shared<engine::Job>(initial_deep_req.prompt_ids, initial_deep_req.max_new_tokens,
+                                                     initial_deep_req.sampling, std::vector<model::PromptImage>{},
+                                                     initial_deep_req.root_prefix_tokens, cache_namespace,
+                                                     bypass_prefix_cache);
+    if (!deep_scheduler_->submit(initial_deep_job)) {
+      res.set_header("Retry-After", "1");
+      send_error(res, 503, "server busy: deep request queue is full");
+      return;
+    }
+  } else {
+    const int fast_max_new = (plan.action == TandemAction::PrefixHandoff)
+                                 ? std::min(fast_request.max_new_tokens, tandem_.clause_max_tokens + 8)
+                                 : fast_request.max_new_tokens;
+    initial_fast_job = std::make_shared<engine::Job>(fast_request.prompt_ids, fast_max_new, fast_request.sampling,
+                                                     fast_request.images, fast_request.root_prefix_tokens,
+                                                     cache_namespace, bypass_prefix_cache);
+    if (!scheduler_.submit(initial_fast_job)) {
+      res.set_header("Retry-After", "1");
+      send_error(res, 503, "server busy: request queue is full");
+      return;
+    }
+  }
+
+  const std::string exchange_id = initial_fast_job ? initial_fast_job->id : initial_deep_job->id;
+
+  struct TandemRunState {
+    std::mutex jobs_mu;
+    std::shared_ptr<engine::Job> fast_job;
+    std::shared_ptr<engine::Job> deep_job;
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> started{false};
+    Json body;
+    ChatRequest fast_req;
+    ChatRequest deep_req;
+    TandemRoutePlan plan;
+    std::string cache_ns;
+    bool bypass_cache = false;
+    std::string id;
+    int64_t created = 0;
+    bool include_usage = false;
+    std::shared_ptr<const persona::PersonaProfile> persona;
+  };
+  auto tstate = std::make_shared<TandemRunState>();
+  tstate->fast_job = std::move(initial_fast_job);
+  tstate->deep_job = std::move(initial_deep_job);
+  tstate->body = std::move(body);
+  tstate->fast_req = std::move(fast_request);
+  tstate->deep_req = std::move(initial_deep_req);
+  tstate->plan = plan;
+  tstate->cache_ns = std::move(cache_namespace);
+  tstate->bypass_cache = bypass_prefix_cache;
+  tstate->id = exchange_id;
+  tstate->created = created;
+  tstate->include_usage = include_usage;
+  tstate->persona = persona_profile;
+
+  struct TandemOutcome {
+    std::string content;
+    std::string reasoning_content;
+    std::vector<text::ToolCall> tool_calls;
+    std::optional<std::string> finish_reason;
+    std::optional<std::string> failure;
+    int prompt_tokens = 0;
+    int completion_tokens = 0;
+    std::optional<int> cached_tokens;
+    TandemTelemetry telemetry;
+  };
+
+  auto execute_tandem = [this](TandemRunState& st, const std::function<bool()>& gone,
+                               const std::function<void(const std::vector<text::Delta>&)>& emit_deltas) -> TandemOutcome {
+    TandemOutcome out;
+    out.telemetry.route = st.plan.route_label;
+    out.telemetry.policy = to_string(st.plan.effective_policy);
+    out.telemetry.fast_model = model_id_;
+    out.telemetry.deep_model = deep_model_id_;
+
+    auto withdraw_all = [&] {
+      std::shared_ptr<engine::Job> fj, dj;
+      {
+        std::lock_guard lock(st.jobs_mu);
+        fj = st.fast_job;
+        dj = st.deep_job;
+      }
+      if (fj) scheduler_.withdraw(fj);
+      if (dj && deep_scheduler_) deep_scheduler_->withdraw(dj);
+    };
+
+    auto pump_job_full = [&](const std::shared_ptr<engine::Job>& job, text::StreamParser& parser,
+                             std::optional<Clock::time_point>& t_first, std::optional<std::string>& failure,
+                             const std::function<void(const std::vector<text::Delta>&)>& on_batch,
+                             const std::function<bool(const text::Delta&)>& should_stop_early = {}) {
+      Clock::time_point last_check = Clock::now();
+      bool stopped_early = false;
+      for (;;) {
+        engine::JobBatch batch = job->take(kPollInterval);
+        const Clock::time_point now = Clock::now();
+        if (now - last_check >= kPollInterval) {
+          last_check = now;
+          if (gone()) throw ClientDisconnected();
+        }
+        if (batch.empty()) continue;
+        std::vector<text::Delta> deltas;
+        for (int32_t tok : batch.tokens) {
+          if (parser.finished() || stopped_early) continue;
+          if (!t_first) t_first = Clock::now();
+          std::vector<text::Delta> d = parser.feed(tok);
+          for (auto& item : d) {
+            const bool trig = should_stop_early && should_stop_early(item);
+            deltas.push_back(std::move(item));
+            if (trig) {
+              stopped_early = true;
+              job->cancel();
+              break;
+            }
+          }
+          if (parser.finished()) job->cancel();
+        }
+        if (batch.failure) failure = std::move(batch.failure);
+        if (parser.finished() || batch.end || stopped_early) {
+          std::vector<text::Delta> tail = parser.finish();
+          deltas.insert(deltas.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
+        }
+        if (!deltas.empty() && on_batch) on_batch(deltas);
+        if (stopped_early || parser.finish_reason()) break;
+      }
+      return stopped_early;
+    };
+
+    auto run_deep_phase = [&](std::string_view prefix_text, bool deep_in_thinking, int remaining_max_new,
+                              std::optional<Clock::time_point> seam_start) {
+      ChatRequest dreq;
+      std::shared_ptr<engine::Job> djob;
+      if (st.deep_job) {
+        dreq = st.deep_req;
+        djob = st.deep_job;
+      } else {
+        dreq = build_deep_continuation_request(st.body, *tandem_.deep_fmt, deep_max_model_len_, tandem_.deep_sampling,
+                                               prefix_text, deep_in_thinking, remaining_max_new);
+        djob = std::make_shared<engine::Job>(dreq.prompt_ids, dreq.max_new_tokens, dreq.sampling,
+                                             std::vector<model::PromptImage>{}, dreq.root_prefix_tokens, st.cache_ns,
+                                             st.bypass_cache);
+        if (!deep_scheduler_->submit(djob)) {
+          out.failure = "deep request queue is full";
+          return;
+        }
+        {
+          std::lock_guard lock(st.jobs_mu);
+          st.deep_job = djob;
+        }
+      }
+      text::StreamParser dparser = tandem_.deep_fmt->parser(dreq.prefill_ids, dreq.stop);
+      std::optional<Clock::time_point> t_first_deep;
+      std::optional<std::string> deep_fail;
+      const auto t_deep0 = Clock::now();
+      pump_job_full(djob, dparser, t_first_deep, deep_fail, [&](const std::vector<text::Delta>& ds) {
+        if (emit_deltas) emit_deltas(ds);
+      });
+      const auto dpst = djob->wait_prefill_stats();
+      const auto t_deep_end = Clock::now();
+
+      out.telemetry.deep_prompt_tokens = static_cast<int>(djob->prompt_ids.size());
+      out.telemetry.deep_completion_tokens = dparser.num_tokens();
+      if (dpst) {
+        out.telemetry.deep_prefill_ms = dpst->prefill_seconds * 1e3;
+        out.telemetry.deep_decode_ms = dpst->decode_seconds * 1e3;
+      }
+      if (seam_start && t_first_deep) {
+        out.telemetry.handoff_seam_ms = seconds(*t_first_deep - *seam_start) * 1e3;
+      }
+      if (out.telemetry.fast_ttft_ms == 0.0 && t_first_deep) {
+        out.telemetry.fast_ttft_ms = seconds(*t_first_deep - djob->t_submit) * 1e3;
+      }
+      if (out.telemetry.deep_decode_ms == 0.0 && t_first_deep) {
+        out.telemetry.deep_decode_ms = seconds(t_deep_end - *t_first_deep) * 1e3;
+      }
+      if (deep_fail) {
+        out.failure = std::move(deep_fail);
+        return;
+      }
+      const text::Completion dres = dparser.result();
+      out.reasoning_content += dres.reasoning_content;
+      out.content += dres.content;
+      out.tool_calls.insert(out.tool_calls.end(), dres.tool_calls.begin(), dres.tool_calls.end());
+      out.finish_reason = dres.finish_reason;
+      if (out.prompt_tokens == 0) out.prompt_tokens = static_cast<int>(djob->prompt_ids.size());
+      out.completion_tokens += dparser.num_tokens();
+      if (!out.cached_tokens && dpst) {
+        out.cached_tokens = std::clamp(dpst->reused_tokens, 0, static_cast<int>(djob->prompt_ids.size()));
+      }
+      (void)t_deep0;
+    };
+
+    try {
+      if (st.plan.action == TandemAction::FastDirect) {
+        text::StreamParser fparser = fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop);
+        std::optional<Clock::time_point> t_first;
+        pump_job_full(st.fast_job, fparser, t_first, out.failure, emit_deltas);
+        const auto fpst = st.fast_job->wait_prefill_stats();
+        out.telemetry.fast_prompt_tokens = static_cast<int>(st.fast_job->prompt_ids.size());
+        out.telemetry.fast_completion_tokens = fparser.num_tokens();
+        if (t_first) out.telemetry.fast_ttft_ms = seconds(*t_first - st.fast_job->t_submit) * 1e3;
+        out.prompt_tokens = out.telemetry.fast_prompt_tokens;
+        out.completion_tokens = out.telemetry.fast_completion_tokens;
+        if (fpst) out.cached_tokens = std::clamp(fpst->reused_tokens, 0, out.prompt_tokens);
+        if (!out.failure) {
+          const text::Completion fres = fparser.result();
+          out.reasoning_content = fres.reasoning_content;
+          out.content = fres.content;
+          out.tool_calls = fres.tool_calls;
+          out.finish_reason = fres.finish_reason;
+        }
+      } else if (st.plan.action == TandemAction::DeepDirect) {
+        run_deep_phase("", st.plan.thinking_requested, st.fast_req.max_new_tokens, std::nullopt);
+      } else if (st.plan.action == TandemAction::PrefixHandoff) {
+        text::StreamParser fparser = fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop);
+        std::optional<Clock::time_point> t_first;
+        std::optional<std::string> fast_fail;
+        std::string fast_content, fast_reasoning;
+        std::string seen_content, seen_reasoning;
+        int body_tokens = 0;
+
+        const bool handoff_triggered = pump_job_full(
+            st.fast_job, fparser, t_first, fast_fail,
+            [&](const std::vector<text::Delta>& ds) {
+              for (const text::Delta& d : ds) {
+                fast_content += d.content;
+                fast_reasoning += d.reasoning_content;
+              }
+              if (emit_deltas) emit_deltas(ds);
+            },
+            [&](const text::Delta& d) -> bool {
+              seen_content += d.content;
+              seen_reasoning += d.reasoning_content;
+              if (!d.content.empty() || !d.reasoning_content.empty()) ++body_tokens;
+              if (d.tool_call.has_value()) return false;
+              const std::string& active = !seen_content.empty() ? seen_content : seen_reasoning;
+              if (body_tokens >= tandem_.clause_min_tokens && is_clean_clause_boundary(active)) return true;
+              if (body_tokens >= tandem_.clause_max_tokens) return true;
+              if (fparser.num_tokens() >= tandem_.clause_max_tokens + 6) return true;
+              return false;
+            });
+
+        const auto fpst = st.fast_job->wait_prefill_stats();
+        out.telemetry.fast_prompt_tokens = static_cast<int>(st.fast_job->prompt_ids.size());
+        out.telemetry.fast_completion_tokens = fparser.num_tokens();
+        if (t_first) out.telemetry.fast_ttft_ms = seconds(*t_first - st.fast_job->t_submit) * 1e3;
+        out.prompt_tokens = out.telemetry.fast_prompt_tokens;
+        out.completion_tokens = out.telemetry.fast_completion_tokens;
+        if (fpst) out.cached_tokens = std::clamp(fpst->reused_tokens, 0, out.prompt_tokens);
+
+        const text::Completion fres = fparser.result();
+        out.reasoning_content = fres.reasoning_content;
+        out.content = fres.content;
+        out.tool_calls = fres.tool_calls;
+
+        if (fast_fail && out.content.empty() && out.reasoning_content.empty()) {
+          // Fast errored before emitting anything: fall back cleanly to Deep.
+          out.telemetry.route = "deep_fallback";
+          run_deep_phase("", st.plan.thinking_requested, st.fast_req.max_new_tokens, Clock::now());
+        } else if (fast_fail) {
+          out.failure = std::move(fast_fail);
+        } else if (!handoff_triggered && fres.finish_reason && *fres.finish_reason == "stop" &&
+                   st.plan.effective_policy == TandemPolicy::Auto && !out.content.empty()) {
+          // Fast completed the entire turn cleanly within the clause window: commit directly.
+          out.telemetry.route = "fast_completed";
+          out.finish_reason = fres.finish_reason;
+        } else if (!handoff_triggered && fparser.num_tokens() >= st.fast_req.max_new_tokens) {
+          out.telemetry.route = "fast_completed";
+          out.finish_reason = fres.finish_reason;
+        } else {
+          const bool has_content = !out.content.empty();
+          const bool has_reasoning = !out.reasoning_content.empty();
+          const bool deep_in_thinking = has_content ? false : (has_reasoning ? true : st.plan.thinking_requested);
+          const std::string& prefix = has_content ? out.content : (has_reasoning ? out.reasoning_content : std::string());
+          out.telemetry.clause_bytes = prefix.size();
+          out.telemetry.route =
+              prefix.empty() ? "deep_fallback" : (deep_in_thinking ? "tandem_think_handoff" : "tandem_prefix_handoff");
+          const int remaining = std::max(1, st.fast_req.max_new_tokens - fparser.num_tokens());
+          run_deep_phase(prefix, deep_in_thinking, remaining, Clock::now());
+        }
+      } else {
+        // TandemAction::VerifyEscalate: buffer Fast completion -> deterministic verifier -> commit OR escalate to Deep.
+        text::StreamParser fparser = fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop);
+        std::optional<Clock::time_point> t_first;
+        std::optional<std::string> fast_fail;
+        pump_job_full(st.fast_job, fparser, t_first, fast_fail, {});
+        const auto fpst = st.fast_job->wait_prefill_stats();
+        out.telemetry.fast_prompt_tokens = static_cast<int>(st.fast_job->prompt_ids.size());
+        out.telemetry.fast_completion_tokens = fparser.num_tokens();
+        if (t_first) out.telemetry.fast_ttft_ms = seconds(*t_first - st.fast_job->t_submit) * 1e3;
+
+        const text::Completion fres = fparser.result();
+        const std::string fail_reason =
+            fast_fail ? ("fast_error:" + *fast_fail) : verify_fast_completion_for_escalation(st.body, fres);
+        if (fail_reason.empty()) {
+          out.telemetry.route = "fast_verified";
+          out.telemetry.verified_fast = true;
+          out.telemetry.escalated = false;
+          out.prompt_tokens = out.telemetry.fast_prompt_tokens;
+          out.completion_tokens = out.telemetry.fast_completion_tokens;
+          if (fpst) out.cached_tokens = std::clamp(fpst->reused_tokens, 0, out.prompt_tokens);
+          out.reasoning_content = fres.reasoning_content;
+          out.content = fres.content;
+          out.tool_calls = fres.tool_calls;
+          out.finish_reason = fres.finish_reason;
+          if (emit_deltas) {
+            std::vector<text::Delta> ds;
+            if (!fres.reasoning_content.empty()) ds.push_back(text::Delta{fres.reasoning_content, "", std::nullopt});
+            if (!fres.content.empty()) ds.push_back(text::Delta{"", fres.content, std::nullopt});
+            if (!ds.empty()) emit_deltas(ds);
+          }
+        } else {
+          out.telemetry.route = "deep_escalated";
+          out.telemetry.verified_fast = false;
+          out.telemetry.escalated = true;
+          out.telemetry.escalation_reason = fail_reason;
+          run_deep_phase("", st.plan.thinking_requested, st.fast_req.max_new_tokens, Clock::now());
+        }
+      }
+    } catch (const ClientDisconnected&) {
+      withdraw_all();
+      throw;
+    } catch (const std::exception& e) {
+      withdraw_all();
+      out.failure = e.what();
+    }
+    return out;
+  };
+
+  auto tandem_usage_json = [](const TandemOutcome& out) {
+    Json details = Json::object();
+    details["cached_tokens"] = out.cached_tokens ? Json(*out.cached_tokens) : Json();
+    return Json{{"prompt_tokens", out.prompt_tokens},
+                {"completion_tokens", out.completion_tokens},
+                {"total_tokens", out.prompt_tokens + out.completion_tokens},
+                {"prompt_tokens_details", std::move(details)}};
+  };
+
+  auto set_common_headers = [&](httplib::Response& r, const std::string& route) {
+    r.set_header("X-Ingine-Mode", "tandem-array");
+    r.set_header("X-Ingine-Tandem-Route", route);
+    r.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
+    r.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
+    r.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+  };
+
+  if (!stream) {
+    TandemOutcome out;
+    try {
+      out = execute_tandem(*tstate, [&req] { return req.is_connection_closed(); }, {});
+    } catch (const ClientDisconnected&) {
+      res.set_header("Connection", "close");
+      send_error(res, 500, "client disconnected");
+      return;
+    }
+    engine::server_log().info(
+        "{}: tandem route={} policy={} fast_tok={} deep_tok={} clause_bytes={} fast_ttft={:.1f}ms seam={:.1f}ms "
+        "deep_prefill={:.1f}ms deep_decode={:.1f}ms{}",
+        tstate->id, out.telemetry.route, out.telemetry.policy, out.telemetry.fast_completion_tokens,
+        out.telemetry.deep_completion_tokens, out.telemetry.clause_bytes, out.telemetry.fast_ttft_ms,
+        out.telemetry.handoff_seam_ms, out.telemetry.deep_prefill_ms, out.telemetry.deep_decode_ms,
+        out.failure ? " error=" + *out.failure : std::string());
+    if (out.failure) {
+      send_error(res, 500, *out.failure);
+      return;
+    }
+    Json message{{"role", "assistant"},
+                 {"content", !out.content.empty() || out.tool_calls.empty() ? Json(out.content) : Json()},
+                 {"reasoning_content", out.reasoning_content.empty() ? Json() : Json(out.reasoning_content)},
+                 {"refusal", nullptr}};
+    if (!out.tool_calls.empty()) {
+      Json calls = Json::array();
+      for (const text::ToolCall& tc : out.tool_calls) {
+        calls.push_back(Json{{"id", tc.id},
+                             {"type", "function"},
+                             {"function", {{"name", tc.name}, {"arguments", tc.arguments}}}});
+      }
+      message["tool_calls"] = std::move(calls);
+    }
+    Json resp{{"id", tstate->id},
+              {"object", "chat.completion"},
+              {"created", tstate->created},
+              {"model", model_id_},
+              {"mode", "tandem-array"},
+              {"kv_cache_mode", model::to_string(kv_cache_mode_)},
+              {"loop_passes", loop_passes_},
+              {"system_fingerprint", nullptr},
+              {"choices", Json::array({Json{{"index", 0},
+                                            {"message", std::move(message)},
+                                            {"logprobs", nullptr},
+                                            {"finish_reason", out.finish_reason ? Json(*out.finish_reason) : Json()}}})},
+              {"usage", tandem_usage_json(out)},
+              {"tandem_telemetry", tandem_telemetry_json(out.telemetry)}};
+    if (tstate->persona) resp["persona_metadata"] = persona_meta_json(*tstate->persona);
+    set_common_headers(res, out.telemetry.route);
+    send_json(res, 200, resp);
+    return;
+  }
+
+  // Streaming SSE path: emits Fast Clause-1 deltas immediately, then seamlessly continues with Deep in one stream!
+  res.set_header("Cache-Control", "no-cache");
+  set_common_headers(res, plan.route_label);
+  res.set_chunked_content_provider(
+      "text/event-stream",
+      [this, tstate, execute_tandem, tandem_usage_json](size_t, httplib::DataSink& sink) -> bool {
+        if (tstate->started.exchange(true, std::memory_order_acq_rel)) {
+          sink.done();
+          return true;
+        }
+        SseTransport transport(sink, tstate->cancelled);
+        auto make_chunk = [&](Json delta, const std::optional<std::string>& finish) {
+          Json c{{"id", tstate->id},
+                 {"object", "chat.completion.chunk"},
+                 {"created", tstate->created},
+                 {"model", model_id_},
+                 {"system_fingerprint", nullptr},
+                 {"choices", Json::array({Json{{"index", 0},
+                                               {"delta", std::move(delta)},
+                                               {"logprobs", nullptr},
+                                               {"finish_reason", finish ? Json(*finish) : Json()}}})}};
+          if (tstate->include_usage) c["usage"] = nullptr;
+          if (finish && tstate->persona) c["persona_metadata"] = persona_meta_json(*tstate->persona);
+          return c;
+        };
+        TandemOutcome out;
+        try {
+          transport.write(sse(dump(make_chunk(Json{{"role", "assistant"}, {"content", ""}}, std::nullopt))));
+          out = execute_tandem(
+              *tstate, [&] { return transport.poll(); },
+              [&](const std::vector<text::Delta>& deltas) {
+                for (const text::Delta& d : text::merge_deltas(deltas)) {
+                  transport.write(sse(dump(make_chunk(delta_json(d), std::nullopt))));
+                }
+              });
+        } catch (const ClientDisconnected&) {
+          return false;
+        }
+        engine::server_log().info(
+            "{}: tandem-sse route={} policy={} fast_tok={} deep_tok={} clause_bytes={} fast_ttft={:.1f}ms seam={:.1f}ms "
+            "deep_prefill={:.1f}ms deep_decode={:.1f}ms{}",
+            tstate->id, out.telemetry.route, out.telemetry.policy, out.telemetry.fast_completion_tokens,
+            out.telemetry.deep_completion_tokens, out.telemetry.clause_bytes, out.telemetry.fast_ttft_ms,
+            out.telemetry.handoff_seam_ms, out.telemetry.deep_prefill_ms, out.telemetry.deep_decode_ms,
+            out.failure ? " error=" + *out.failure : std::string());
+        try {
+          if (out.failure) {
+            transport.write(sse(dump(error_body(500, *out.failure))));
+          } else {
+            transport.write(sse(dump(make_chunk(Json::object(), out.finish_reason))));
+            if (tstate->include_usage) {
+              transport.write(sse(dump(Json{{"id", tstate->id},
+                                            {"object", "chat.completion.chunk"},
+                                            {"created", tstate->created},
+                                            {"model", model_id_},
+                                            {"system_fingerprint", nullptr},
+                                            {"choices", Json::array()},
+                                            {"usage", tandem_usage_json(out)},
+                                            {"tandem_telemetry", tandem_telemetry_json(out.telemetry)}})));
+            }
+          }
+          transport.write(sse("[DONE]"));
+        } catch (const ClientDisconnected&) {
+          return false;
+        }
+        sink.done();
+        return true;
+      },
+      [this, tstate](bool success) {
+        if (!success || !tstate->started.load(std::memory_order_acquire)) {
+          std::shared_ptr<engine::Job> fj, dj;
+          {
+            std::lock_guard lock(tstate->jobs_mu);
+            fj = tstate->fast_job;
+            dj = tstate->deep_job;
+          }
+          if (fj) scheduler_.withdraw(fj);
+          if (dj && deep_scheduler_) deep_scheduler_->withdraw(dj);
+        }
       });
 }
 
@@ -939,6 +1512,7 @@ void ChatServer::start() {
 
 void ChatServer::stop() {
   scheduler_.close();
+  if (deep_scheduler_) deep_scheduler_->close();
   server_.stop();
   if (thread_.joinable()) thread_.join();
 }

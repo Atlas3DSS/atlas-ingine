@@ -15,6 +15,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ingine::backends::qwen4exp {
@@ -113,5 +114,25 @@ void axpy_f32_cuda(float* dst, const float* src, float weight, int n, cudaStream
 // Sigmoid-gated shared expert accumulate: `dst[i] += sigmoid(dot(gate_w, x)) * sh_out[i]`.
 void shared_expert_gate_add_f32_cuda(float* dst, const float* sh_out, const float* gate_w, const float* x, int hidden,
                                      cudaStream_t stream);
+
+// Fused device-indexed Top-K Elastic MoE gate + up + SwiGLU (AllResident zero-sync path):
+//   For each k in [0..top_k), e = expert_ids[k], row n in [0..ff_e):
+//     act_out[k * ff_e + n] = silu(dot(dequant(gate[e, n, :]), x)) * dot(dequant(up[e, n, :]), x)
+void elastic_moe_gate_up_swiglu_topk_f32_cuda(
+    ElasticWeightFormat gate_fmt, const std::uint8_t* gate_codes, const std::uint8_t* gate_scales,
+    const float* gate_scale2_dev, std::size_t gate_code_stride, std::size_t gate_scale_stride,
+    ElasticWeightFormat up_fmt, const std::uint8_t* up_codes, const std::uint8_t* up_scales,
+    const float* up_scale2_dev, std::size_t up_code_stride, std::size_t up_scale_stride,
+    const std::int32_t* expert_ids, const float* x, float* act_out, int top_k, int expert_count,
+    int ff_e, int hidden, cudaStream_t stream);
+
+// Fused device-indexed Top-K Elastic MoE down + weighted accumulate (AllResident zero-sync path):
+//   For each row n in [0..hidden):
+//     out[n] = sum_{k=0}^{top_k-1} expert_weights[k] * dot(dequant(down[expert_ids[k], n, :]), act_in[k * ff_e..])
+void elastic_moe_down_reduce_topk_f32_cuda(
+    ElasticWeightFormat down_fmt, const std::uint8_t* down_codes, const std::uint8_t* down_scales,
+    const float* down_scale2_dev, std::size_t down_code_stride, std::size_t down_scale_stride,
+    const std::int32_t* expert_ids, const float* expert_weights, const float* act_in, float* out,
+    int top_k, int expert_count, int hidden, int ff_e, cudaStream_t stream);
 
 }  // namespace ingine::backends::qwen4exp

@@ -77,6 +77,7 @@ class Qwen4ExpElasticSet {
   [[nodiscard]] const std::string& profile() const noexcept { return profile_; }
   [[nodiscard]] const std::string& ple_format() const noexcept { return ple_format_; }
   [[nodiscard]] std::uint64_t total_tensor_bytes() const noexcept { return total_tensor_bytes_; }
+  [[nodiscard]] const std::unordered_map<std::string, SafetensorsEntry>& tensors() const noexcept { return tensors_; }
 
   [[nodiscard]] const SafetensorsEntry* find_tensor(const std::string& name) const noexcept;
   [[nodiscard]] const SafetensorsEntry& require_tensor(const std::string& name) const;
