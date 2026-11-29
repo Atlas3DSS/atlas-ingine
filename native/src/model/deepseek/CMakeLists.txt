@@ -3,8 +3,6 @@ add_library(ingine_model_deepseek_host STATIC
   config.cpp
   gguf_reader.cpp
   engram.cpp
-  tokenizer.cpp
-  chat_format.cpp
   scalar_ops.cpp
   block_cpu.cpp
   backend.cpp

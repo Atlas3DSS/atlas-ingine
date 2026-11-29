@@ -112,7 +112,10 @@ int main(int argc, char** argv) {
   std::string warm_start_prompt, warm_start_file, warm_start_namespace;
   std::string platos_key, platos_key_metadata;
   std::string mode = "single", devices_csv, deep_model_dir, deep_devices_csv, tandem_policy = "auto";
-  int split_layer = 0, deep_split_layer = 0, deep_max_ctx = 8192;
+  std::string deep_tokenizer, deep_pins_json, deep_pin_key = "primary";
+  int split_layer = 0, deep_split_layer = 0, deep_max_ctx = 8192, deep_prefill_chunk = 0, deep_lru_min_slots = 0;
+  double deep_host_ram_gb = 0.0, deep_vram_gb = 0.0, deep_kv_reserve_gb = 0.0;
+  bool deep_allow_unverified = false;
   int tandem_clause_min = 8, tandem_clause_max = 24;
   int port = 8003, max_ctx = 65536, prefill_chunk = 3072, max_queue = 4, max_model_len = 0, park_mb = -1,
       park_host_mb = 0;
@@ -283,6 +286,24 @@ int main(int argc, char** argv) {
             "PP split layer for --mode tandem-array deep model (0 = auto-balance from live free VRAM, e.g. 18 on 2x V100)",
             &deep_split_layer);
   ap.option("--deep-max-ctx", "", "context limit for --mode tandem-array deep model (default 8192)", &deep_max_ctx);
+  ap.option("--deep-tokenizer", "", "optional tokenizer.json override for deep/GGUF-only model dir", &deep_tokenizer);
+  ap.option("--deep-host-ram-gb", "",
+            "host RAM budget in GiB for 3-tier cold experts (0 = auto MemAvailable minus 32 GiB safety reserve)",
+            &deep_host_ram_gb);
+  ap.option("--deep-vram-gb", "", "VRAM budget in GiB for 3-tier dense + LRU expert pool (0 = auto free VRAM)",
+            &deep_vram_gb);
+  ap.option("--deep-kv-reserve-gb", "", "VRAM KV/workspace reserve in GiB for 3-tier backend (0 = auto 4 GiB)",
+            &deep_kv_reserve_gb);
+  ap.option("--deep-lru-min-slots", "", "minimum VRAM LRU expert triples for 3-tier backend (0 = auto >= 16)",
+            &deep_lru_min_slots);
+  ap.option("--deep-prefill-chunk", "", "prefill chunk size for deep backend (0 = backend default 256)",
+            &deep_prefill_chunk);
+  ap.option("--deep-pins-json", "", "JSON pin manifest for SHA-256 verified DeepSeek GGUF pack loading",
+            &deep_pins_json);
+  ap.option("--deep-pin-key", "", "checkpoint key inside --deep-pins-json (default: primary)", &deep_pin_key);
+  ap.flag("--deep-allow-unverified",
+          "allow loading unpinned DeepSeek GGUF pack without SHA-256 verification (cache reuse stays disabled)",
+          &deep_allow_unverified);
   ap.option("--tandem-policy", "{auto,prefix-handoff,fast-only,deep-only,verify-escalate}",
             "routing policy for --mode tandem-array (default: auto)", &tandem_policy,
             {"auto", "prefix-handoff", "fast-only", "deep-only", "verify-escalate"});
@@ -412,6 +433,17 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: --split-layer and --deep-split-layer must be >= 0\n";
     return 2;
   }
+  if (!std::isfinite(deep_host_ram_gb) || deep_host_ram_gb < 0.0 ||
+      !std::isfinite(deep_vram_gb) || deep_vram_gb < 0.0 ||
+      !std::isfinite(deep_kv_reserve_gb) || deep_kv_reserve_gb < 0.0 ||
+      deep_lru_min_slots < 0 || deep_prefill_chunk < 0) {
+    std::cerr << "ingine-serve: error: --deep-{host-ram-gb,vram-gb,kv-reserve-gb,lru-min-slots,prefill-chunk} must be finite and >= 0\n";
+    return 2;
+  }
+  const auto gib_to_bytes = [](double gib) -> std::uint64_t {
+    if (gib <= 0.0) return 0ULL;
+    return static_cast<std::uint64_t>(gib * 1024.0 * 1024.0 * 1024.0);
+  };
   if (tandem_mode) {
     if (deep_model_dir.empty()) {
       std::cerr << "ingine-serve: error: --mode tandem-array requires --deep-model-dir\n";
@@ -461,9 +493,10 @@ int main(int argc, char** argv) {
       }
     }
 
-    const ingine::text::ChatFormat fmt = ingine::text::ChatFormat::load(model_dir);
+    const ingine::text::ChatFormat fmt = ingine::text::ChatFormat::load(model_dir, deep_tokenizer);
     const bool is_qwen35 = (fmt.kind() == ingine::text::ChatFormatKind::Qwen3_5);
     const bool is_eg2 = (fmt.kind() == ingine::text::ChatFormatKind::EmbeddingGemma2);
+    const bool is_deepseek = (fmt.kind() == ingine::text::ChatFormatKind::DeepSeekV4);
     const bool loop_passes_explicit = ap.given("--loop-passes");
     if (is_eg2) {
       if (loop_passes_explicit) {
@@ -517,6 +550,38 @@ int main(int argc, char** argv) {
       // Phase 1 Qwen3.8 backend is text-only (ingine-serve defaults vision enabled for Inkling).
       no_vision = true;
     }
+    if (is_deepseek) {
+      if (loop_passes_explicit) {
+        throw std::invalid_argument("deepseek-v41 is a non-looped architecture and does not support --loop-passes");
+      }
+      if (parsed_loopcd_mode != ingine::model::LoopCdMode::Off) {
+        throw std::invalid_argument("deepseek-v41 is a non-looped architecture and does not support --loopcd");
+      }
+      if (loop_bf16) {
+        throw std::invalid_argument("deepseek-v41 does not support --loop-bf16");
+      }
+      if (parsed_attn_requant != ingine::model::AttnRequantMode::Off) {
+        throw std::invalid_argument("deepseek-v41 does not support --attn-requant");
+      }
+      if (expert_swaps != 0) {
+        throw std::invalid_argument("deepseek-v41 does not support --expert-swaps");
+      }
+      if (spec) {
+        throw std::invalid_argument("deepseek-v41 Phase 2 host/serve bridge does not support --spec");
+      }
+      if (max_batch > 1) {
+        throw std::invalid_argument("deepseek-v41 requires --max-batch 1");
+      }
+      if (!ablation.empty() || personas != nullptr || persona_probe_mode || !refusal_map.empty()) {
+        throw std::invalid_argument("deepseek-v41 does not support Inkling ablation/persona hooks");
+      }
+      if (!ap.given("--max-ctx")) max_ctx = 8192;
+      if (!ap.given("--prefill-chunk")) {
+        prefill_chunk = deep_prefill_chunk > 0 ? deep_prefill_chunk : 256;
+      }
+      no_vision = true;
+      no_audio = true;
+    }
     std::unique_ptr<ingine::model::Generator> generator;
     if (fake) {
       const auto parsed_kv_mode = ingine::model::parse_kv_cache_mode(kv_cache_mode);
@@ -564,6 +629,16 @@ int main(int argc, char** argv) {
         qfake->set_num_tap_layers(64);
         if (!platos_key.empty()) qfake->load_platos_key(platos_key, platos_key_metadata);
         generator = std::move(qfake);
+      } else if (is_deepseek) {
+        auto dfake = std::make_unique<ingine::engine::FakeGenerator>(
+            fmt.tokenizer(), "DeepSeek-V4.1-Flash-fake", max_ctx,
+            ingine::engine::FakeGenerator::Responder{}, fake_delay, /*loop_passes=*/1,
+            ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
+        dfake->set_model_family("deepseek_v4");
+        dfake->set_supports_logit_masker(false);
+        dfake->set_supports_images(false);
+        dfake->set_supports_audio(false);
+        generator = std::move(dfake);
       } else {
         if (loop_passes != 3) {
           if (parsed_kv_mode == ingine::model::KvCacheMode::LastFull) {
@@ -699,6 +774,13 @@ int main(int argc, char** argv) {
       options.device_ids = primary_devices;
       options.split_layer = split_layer;
       options.strict_dense = strict_dense;
+      options.deep_host_ram_budget_bytes = gib_to_bytes(deep_host_ram_gb);
+      options.deep_vram_budget_bytes = gib_to_bytes(deep_vram_gb);
+      options.deep_kv_reserve_bytes = gib_to_bytes(deep_kv_reserve_gb);
+      options.deep_lru_min_slots = static_cast<std::uint64_t>(deep_lru_min_slots);
+      options.deep_pins_json = deep_pins_json;
+      options.deep_pin_key = deep_pin_key;
+      options.deep_allow_unverified = deep_allow_unverified;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__)
       maybe_log_gpu_unlock_notice(log);
@@ -791,12 +873,18 @@ int main(int argc, char** argv) {
     std::optional<ingine::text::ChatFormat> deep_fmt;
     std::unique_ptr<ingine::model::Generator> deep_generator;
     if (tandem_mode) {
-      deep_fmt.emplace(ingine::text::ChatFormat::load(deep_model_dir));
+      deep_fmt.emplace(ingine::text::ChatFormat::load(deep_model_dir, deep_tokenizer));
       if (fake) {
         auto dfake = std::make_unique<ingine::engine::FakeGenerator>(
             deep_fmt->tokenizer(), "deep-tandem-fake", deep_max_ctx, ingine::engine::FakeGenerator::Responder{},
             fake_delay, /*loop_passes=*/1, ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
-        dfake->set_model_family(deep_fmt->kind() == ingine::text::ChatFormatKind::Qwen3_5 ? "qwen4exp" : "inkling2");
+        if (deep_fmt->kind() == ingine::text::ChatFormatKind::Qwen3_5) {
+          dfake->set_model_family("qwen4exp");
+        } else if (deep_fmt->kind() == ingine::text::ChatFormatKind::DeepSeekV4) {
+          dfake->set_model_family("deepseek_v4");
+        } else {
+          dfake->set_model_family("inkling2");
+        }
         dfake->set_supports_logit_masker(false);
         dfake->set_supports_images(false);
         deep_generator = std::move(dfake);
@@ -805,11 +893,19 @@ int main(int argc, char** argv) {
         ingine::model::RuntimeOptions deep_opts;
         deep_opts.model_dir = deep_model_dir;
         deep_opts.max_ctx = deep_max_ctx;
+        if (deep_prefill_chunk > 0) deep_opts.prefill_chunk = deep_prefill_chunk;
         deep_opts.prefix_cache = !no_prefix_cache;
         deep_opts.vision = false;
         deep_opts.audio = false;
         deep_opts.device_ids = deep_devices;
         deep_opts.split_layer = deep_split_layer;
+        deep_opts.deep_host_ram_budget_bytes = gib_to_bytes(deep_host_ram_gb);
+        deep_opts.deep_vram_budget_bytes = gib_to_bytes(deep_vram_gb);
+        deep_opts.deep_kv_reserve_bytes = gib_to_bytes(deep_kv_reserve_gb);
+        deep_opts.deep_lru_min_slots = static_cast<std::uint64_t>(deep_lru_min_slots);
+        deep_opts.deep_pins_json = deep_pins_json;
+        deep_opts.deep_pin_key = deep_pin_key;
+        deep_opts.deep_allow_unverified = deep_allow_unverified;
         deep_generator = ingine::model::make_generator(deep_opts);
 #else
         log.critical("--engine --mode tandem-array: this ingine-serve was built without ingine_model (src/model)");

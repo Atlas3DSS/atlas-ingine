@@ -1,6 +1,7 @@
 // Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
 #include "text/tokenizer.h"
 
+#include "model/deepseek/tokenizer.h"
 #include "text/unicode.h"
 
 #include <nlohmann/json.hpp>
@@ -94,6 +95,9 @@ PipelineSpec validate_pipeline(const Json& root, const Json& model) {
   const Json& norm = root.contains("normalizer") ? root["normalizer"] : Json(nullptr);
   if (norm.is_null()) {
     spec.normalizer = Tokenizer::NormalizerKind::None;
+  } else if (has_type(norm, "Sequence") && norm.contains("normalizers") && norm["normalizers"].is_array() &&
+             norm["normalizers"].empty()) {
+    spec.normalizer = Tokenizer::NormalizerKind::None;
   } else if (has_type(norm, "NFC")) {
     spec.normalizer = Tokenizer::NormalizerKind::Nfc;
   } else if (has_type(norm, "Replace") && norm.contains("pattern") && norm["pattern"].is_object() &&
@@ -155,6 +159,34 @@ PipelineSpec validate_pipeline(const Json& root, const Json& model) {
           }
         }
       }
+    }
+    return spec;
+  }
+
+  if (has_type(pre, "Sequence") && pre.contains("pretokenizers") && pre["pretokenizers"].is_array() &&
+      pre["pretokenizers"].size() == 4) {
+    const auto& pts = pre["pretokenizers"];
+    const bool s0 = has_type(pts[0], "Split") && pts[0].contains("pattern") && pts[0]["pattern"].is_object() &&
+                    pts[0]["pattern"].value("Regex", std::string{}) == "\\p{N}{1,3}" &&
+                    pts[0].value("behavior", std::string{}) == "Isolated" &&
+                    pts[0].value("invert", Json(false)) == false;
+    const bool s1 = has_type(pts[1], "Split") && pts[1].contains("pattern") && pts[1]["pattern"].is_object() &&
+                    pts[1].value("behavior", std::string{}) == "Isolated" &&
+                    pts[1].value("invert", Json(false)) == false;
+    const bool s2 = has_type(pts[2], "Split") && pts[2].contains("pattern") && pts[2]["pattern"].is_object() &&
+                    pts[2].value("behavior", std::string{}) == "Isolated" &&
+                    pts[2].value("invert", Json(false)) == false;
+    const bool b3 = has_type(pts[3], "ByteLevel") && pts[3].value("add_prefix_space", Json(true)) == false &&
+                    pts[3].value("use_regex", Json(true)) == false;
+    require(s0 && s1 && s2 && b3, "pre_tokenizer.DeepSeek");
+    require(has_type(root.at("decoder"), "ByteLevel"), "decoder");
+    require(has_type(model, "BPE"), "model.type");
+    spec.split = Tokenizer::SplitMode::DeepSeek;
+    spec.ignore_merges = model.value("ignore_merges", Json(false)) == true;
+    require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
+    require(!model.contains("dropout") || model["dropout"].is_null(), "model.dropout");
+    for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
+      require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
     }
     return spec;
   }
@@ -417,8 +449,16 @@ bool BpeMergeTable::insert(std::uint64_t key, int32_t rank, int32_t result) {
   return true;
 }
 
+Tokenizer Tokenizer::load_file(const std::filesystem::path& tokenizer_json) {
+  return from_json(read_file(tokenizer_json));
+}
+
 Tokenizer Tokenizer::load(const std::filesystem::path& model_dir) {
-  return from_json(read_file(model_dir / "tokenizer.json"));
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(model_dir, ec)) {
+    return load_file(model_dir);
+  }
+  return load_file(model_dir / "tokenizer.json");
 }
 
 Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
@@ -438,6 +478,7 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
   tok.bos_token_id_ = spec.bos_token_id;
   tok.eos_token_id_ = spec.eos_token_id;
   const bool is_gemma_bpe = (spec.split == Tokenizer::SplitMode::GemmaBpe);
+  const bool is_deepseek = (spec.split == Tokenizer::SplitMode::DeepSeek);
   const Json& vocab = model.at("vocab");
   std::unordered_map<std::string, std::int32_t> by_symbol;  // raw token symbol string -> id (load only)
   by_symbol.reserve(vocab.size());
@@ -455,6 +496,12 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
   tok.added_.assign(size, false);
   tok.byte_ids_.fill(-1);
   std::vector<bool> present(size, false);
+  std::unordered_map<std::int32_t, std::string> deepseek_added_ids;
+  if (is_deepseek) {
+    for (const Json& a : root.at("added_tokens")) {
+      deepseek_added_ids.emplace(a.at("id").get<std::int32_t>(), a.at("content").get<std::string>());
+    }
+  }
   tok.vocab_by_bytes_.reserve(by_symbol.size());
   for (const auto& [symbol, id] : by_symbol) {
     if (present[static_cast<std::size_t>(id)]) throw std::invalid_argument("tokenizer.json: duplicate vocabulary id");
@@ -467,6 +514,15 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
         tok.token_bytes_[static_cast<std::size_t>(id)] = std::string(1, static_cast<char>(*byte_val));
       } else {
         tok.token_bytes_[static_cast<std::size_t>(id)] = replace_all_str(symbol, kMetaspace, " ");
+      }
+    } else if (is_deepseek) {
+      const auto ait = deepseek_added_ids.find(id);
+      if (ait != deepseek_added_ids.end() && ait->second == symbol) {
+        tok.token_bytes_[static_cast<std::size_t>(id)] = symbol;
+      } else {
+        std::string bytes = byte_level_to_bytes(symbol, byte_decoder);
+        tok.vocab_by_bytes_.emplace(bytes, id);
+        tok.token_bytes_[static_cast<std::size_t>(id)] = std::move(bytes);
       }
     } else {
       std::string bytes = byte_level_to_bytes(symbol, byte_decoder);
@@ -481,12 +537,12 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
     t.content = a.at("content").get<std::string>();
     t.special = a.at("special").get<bool>();
     if (t.content.empty() || a.value("single_word", false) || a.value("lstrip", false) ||
-        a.value("rstrip", false) || a.value("normalized", false)) {
+        a.value("rstrip", false) || (!is_deepseek && a.value("normalized", false))) {
       throw std::invalid_argument("tokenizer.json: unsupported added token " + t.content);
     }
     const auto index = static_cast<std::size_t>(t.id);
     if (present[index]) {
-      if (!is_gemma_bpe) {
+      if (!is_gemma_bpe && !is_deepseek) {
         throw std::invalid_argument("tokenizer.json: added token overlaps the vocabulary");
       }
       const auto vit = by_symbol.find(t.content);
@@ -663,6 +719,13 @@ void Tokenizer::encode_ordinary(std::string_view text, std::vector<int32_t>& ids
   if (text.empty()) return;
   if (split_mode_ == SplitMode::GemmaBpe) {
     encode_piece_gemma(text, ids);
+    return;
+  }
+  if (split_mode_ == SplitMode::DeepSeek) {
+    (void)uni::utf8_codepoints(text, "Tokenizer::encode input");
+    for (const std::string& seg : ingine::model::deepseek::DeepSeekTokenizer::pretokenize_segment(text)) {
+      encode_piece(seg, ids);
+    }
     return;
   }
   std::unique_ptr<utf8proc_uint8_t, decltype(&std::free)> nfc_buf(nullptr, &std::free);

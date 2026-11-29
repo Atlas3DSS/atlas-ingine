@@ -47,6 +47,7 @@ enum class ChatFormatKind : std::uint8_t {
   Inkling2 = 0,
   Qwen3_5 = 1,
   EmbeddingGemma2 = 2,
+  DeepSeekV4 = 3,
 };
 
 // Invalid chat request (HTTP 400); `param` names the offending request field. what() is the Python message.
@@ -193,7 +194,9 @@ class StreamParser {
 // methods are thread-safe.
 class ChatFormat {
  public:
-  static ChatFormat load(const std::filesystem::path& model_dir);  // tokenizer.json + chat_template.jinja
+  // Loads tokenizer.json (or explicit override / parent fallback for GGUF-only dirs) + chat_template.jinja.
+  static ChatFormat load(const std::filesystem::path& model_dir,
+                         const std::filesystem::path& tokenizer_override = {});
 
   // ChatFormat.render(messages, tools=tools, reasoning_effort=..., enable_thinking=..., **template_kwargs).
   // `tools` null = absent. Throws ChatError. The ids are tokenised incrementally against the most recent renders

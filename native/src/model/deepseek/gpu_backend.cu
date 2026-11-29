@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -401,8 +402,16 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
   if (gpu_cfg_.placement.vram_budget_bytes == 0) {
     gpu_cfg_.placement.vram_budget_bytes = free_v;
   }
+  const uint64_t avail_ram = ingine::mem_available_bytes();
   if (gpu_cfg_.placement.host_ram_budget_bytes == 0) {
-    gpu_cfg_.placement.host_ram_budget_bytes = ingine::mem_available_bytes();
+    constexpr uint64_t kHostSafetyReserve = 32ULL * 1024ULL * 1024ULL * 1024ULL;
+    gpu_cfg_.placement.host_ram_budget_bytes =
+        (avail_ram > kHostSafetyReserve) ? (avail_ram - kHostSafetyReserve) : (avail_ram / 2);
+  } else if (avail_ram > 0 && gpu_cfg_.placement.host_ram_budget_bytes > avail_ram) {
+    throw std::runtime_error(
+        "DeepSeekGpuBackend: requested host_ram_budget_bytes (" +
+        std::to_string(gpu_cfg_.placement.host_ram_budget_bytes >> 30) + " GiB) exceeds live MemAvailable (" +
+        std::to_string(avail_ram >> 30) + " GiB)");
   }
 
   std::string err;
@@ -1923,6 +1932,65 @@ ingine::model::ResidencyReport DeepSeekGpuBackend::residency_report() const {
 
 ingine::model::AdmissionEstimate DeepSeekGpuBackend::admission_estimate(int max_ctx, int max_batch) const {
   return make_deepseek_admission_estimate(pack_, profile_, max_ctx, max_batch);
+}
+
+void register_deepseek_cuda_backend() {
+  static std::once_flag once;
+  std::call_once(once, []() {
+    auto& reg = ingine::model::BackendRegistry::instance();
+    if (reg.find(ingine::model::ModelFamily::DeepSeekV4).has_value()) return;
+    reg.register_backend(ingine::model::BackendRegistration{
+        ingine::model::ModelFamily::DeepSeekV4,
+        "deepseek-v41-cuda",
+        [](const ingine::model::RuntimeOptions& rt) -> std::unique_ptr<ingine::model::ModelBackend> {
+          if (rt.device_ids.size() > 1) {
+            throw std::invalid_argument(
+                "deepseek-v41-cuda supports single-GPU 3-tier placement (--deep-devices / --devices with 1 device id)");
+          }
+          DeepSeekGpuRuntimeConfig gpu_cfg;
+          gpu_cfg.device_id = rt.device_ids.empty() ? 0 : rt.device_ids[0];
+          gpu_cfg.max_ctx = rt.max_ctx > 0 ? rt.max_ctx : 4096;
+          gpu_cfg.prefill_chunk = rt.prefill_chunk > 0 ? std::min(rt.prefill_chunk, 1024) : 256;
+          gpu_cfg.placement.vram_budget_bytes = rt.deep_vram_budget_bytes;
+          gpu_cfg.placement.host_ram_budget_bytes = rt.deep_host_ram_budget_bytes;
+          if (rt.deep_kv_reserve_bytes > 0) {
+            gpu_cfg.placement.kv_workspace_reserve_bytes = rt.deep_kv_reserve_bytes;
+          } else {
+            gpu_cfg.placement.kv_workspace_reserve_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+          }
+          if (rt.deep_lru_min_slots > 0) {
+            gpu_cfg.placement.min_lru_slots = rt.deep_lru_min_slots;
+          }
+          gpu_cfg.placement.allow_routed_nvme_mmap = true;
+          gpu_cfg.placement.allow_engram_nvme_mmap = true;
+          gpu_cfg.require_verified_pack = !rt.deep_allow_unverified;
+
+          GgufPack pack;
+          std::string err;
+          if (!rt.deep_pins_json.empty()) {
+            ExpectedGgufPackPin pin;
+            const std::string key = rt.deep_pin_key.empty() ? "primary" : rt.deep_pin_key;
+            if (!load_expected_pack_pin_from_json(rt.deep_pins_json.string(), key, &pin, &err)) {
+              throw std::runtime_error("deepseek-v41-cuda: failed to load pin JSON '" +
+                                       rt.deep_pins_json.string() + "': " + err);
+            }
+            if (!load_verified_gguf_pack(rt.model_dir.string(), pin, &pack, &err)) {
+              throw std::runtime_error("deepseek-v41-cuda: GGUF pack verification failed: " + err);
+            }
+          } else if (rt.deep_allow_unverified) {
+            if (!load_gguf_pack(rt.model_dir.string(), &pack, &err)) {
+              throw std::runtime_error("deepseek-v41-cuda: load_gguf_pack failed: " + err);
+            }
+          } else {
+            throw std::invalid_argument(
+                "deepseek-v41-cuda requires --deep-pins-json (pinned verification) or explicit --deep-allow-unverified");
+          }
+
+          DeepSeekBackendProfileOptions profile;
+          return std::make_unique<DeepSeekGpuBackend>(std::move(pack), rt, std::move(profile), gpu_cfg);
+        },
+    });
+  });
 }
 
 }  // namespace ingine::model::deepseek
