@@ -1,15 +1,15 @@
 {
   "section": "01_thermal_memory",
   "improvement": "retaining & recovering evidence beyond active GPU working set",
-  "built_utc": "2026-11-29T20:27:47Z",
+  "built_utc": "2026-11-29T22:35:14Z",
   "sources": [
     {
       "id": "S1",
       "path": "README_AGENTS.md",
-      "sha256": "006cb941d322f4e72b9c3f1a10403342e18396131905939e04e8c6a5f8ebb3e7",
+      "sha256": "e6f0896b552e0eb735e72b972c85b3a6424ba4a6f393fb18a8ba8b61fc496aba",
       "attestation": null,
       "what": "engine README, results text",
-      "commit": "ceb09de9f6f7c7e437e177f9321bed44207466ba"
+      "commit": "1f944593bed65200a1024bc0089ecfae5a73a5a9"
     },
     {
       "id": "S2",
@@ -17,7 +17,7 @@
       "sha256": "ac640b5994699c2c1911ede40305091f25f6e5065313eb2cedfbcae79da2a459",
       "attestation": null,
       "what": "Series A ladder report",
-      "commit": "ceb09de9f6f7c7e437e177f9321bed44207466ba"
+      "commit": "1f944593bed65200a1024bc0089ecfae5a73a5a9"
     },
     {
       "id": "S3",
@@ -378,6 +378,30 @@
       "attestation": null,
       "what": "one-V100 series, second reviewer's re-score",
       "commit": null
+    },
+    {
+      "id": "S48",
+      "path": "<results>/tp4_maxctx_1058/results_5m/tp4_maxctx_results.json",
+      "sha256": "f6ce8d554f5792c9bab82d5f59bc81c614e5f5ea09124c7893ab6b81bc74a973",
+      "attestation": null,
+      "what": "four-V100 dense run results, 5M",
+      "commit": "2528f73"
+    },
+    {
+      "id": "S49",
+      "path": "<results>/tp4_maxctx_1058/results_5m/server_host_rss.jsonl",
+      "sha256": "bd794884333454bf80aa7589e4ff7de08d0d1c167ad756339b1f027c80b46c86",
+      "attestation": null,
+      "what": "four-V100 dense 5M run: server process memory, one sample every 30 s",
+      "commit": "2528f73"
+    },
+    {
+      "id": "S50",
+      "path": "<results>/tp4_maxctx_1058/results_5m/server_argv.txt",
+      "sha256": "547763d253f61bda18d1af34600b18339aea677489199de4f186734b3807e589",
+      "attestation": null,
+      "what": "four-V100 dense 5M run: server command line",
+      "commit": "2528f73"
     }
   ],
   "metrics": [
@@ -1172,7 +1196,7 @@
       "value": "not met on both cards",
       "unit": "rule outcome",
       "source": "S1",
-      "locator": "line 453",
+      "locator": "line 455",
       "kind": "measured",
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
@@ -1190,7 +1214,7 @@
       "value": "22 of 24",
       "unit": "correct answers",
       "source": "S1",
-      "locator": "line 453",
+      "locator": "line 455",
       "kind": "measured",
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
@@ -1208,7 +1232,7 @@
       "value": "23 of 24 / 22 of 24",
       "unit": "correct answers",
       "source": "S1",
-      "locator": "line 455",
+      "locator": "line 457",
       "kind": "measured",
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
@@ -2811,18 +2835,26 @@
     },
     {
       "id": "M133",
-      "label": "Four-V100 dense decode and prefill at 5,000,000 tokens",
-      "value": null,
+      "label": "Four-V100 dense decode at 5M (5,005,016 prompt tokens; 5 h 18 min to the first token)",
+      "value": 4.31,
       "unit": "tok/s",
-      "source": "S36",
-      "locator": "no rung with this length in the file",
+      "source": "S48",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=5M].measurement.decode_tok_s",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "PENDING #1058",
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
       "caveats": [
-        "run not finished when this section was built"
+        "one model split across four Tesla V100 32 GB cards (2017 design; TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token; no fidelity measurement exists at this length",
+        "one request, one run",
+        "cost of this length: 5 h 18 min to the first token, then 4.3 tok/s",
+        "the test is three labelled records in one repeated telemetry sentence: it shows the whole context is live on the cards, not retrieval quality or accuracy",
+        "5,005,016 tokens were run, 60 % of the 8,323,072-token pool allocated; the pool size is a capacity, not a tested length",
+        "not a controlled pair with the Series A rows",
+        "timed over one 76-token answer (75 intervals, 17.406 s), no warm-up"
       ],
-      "status": "PENDING"
+      "status": "VERIFIED"
     },
     {
       "id": "M135",
@@ -3983,6 +4015,188 @@
         "a measured comparison on one card"
       ],
       "status": "VERIFIED"
+    },
+    {
+      "id": "M191",
+      "label": "Four-V100 dense prefill at 5M",
+      "value": 262.5,
+      "unit": "tok/s",
+      "source": "S48",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=5M].measurement.prefill_tok_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 32 GB cards (2017 design; TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token; no fidelity measurement exists at this length",
+        "one request, one run",
+        "cost of this length: 5 h 18 min to the first token, then 4.3 tok/s",
+        "the test is three labelled records in one repeated telemetry sentence: it shows the whole context is live on the cards, not retrieval quality or accuracy",
+        "5,005,016 tokens were run, 60 % of the 8,323,072-token pool allocated; the pool size is a capacity, not a tested length",
+        "not a controlled pair with the Series A rows",
+        "prompt tokens / time to first token (19066.934 s)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M192",
+      "label": "Four-V100 dense: time to the first token at 5M",
+      "value": 19066.934,
+      "unit": "s",
+      "source": "S48",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=5M].measurement.ttft_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 32 GB cards (2017 design; TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token; no fidelity measurement exists at this length",
+        "one request, one run",
+        "cost of this length: 5 h 18 min to the first token, then 4.3 tok/s",
+        "the test is three labelled records in one repeated telemetry sentence: it shows the whole context is live on the cards, not retrieval quality or accuracy",
+        "5,005,016 tokens were run, 60 % of the 8,323,072-token pool allocated; the pool size is a capacity, not a tested length",
+        "not a controlled pair with the Series A rows",
+        "5 h 18 min; the prompt was not cached"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M193",
+      "label": "Four-V100 dense: planted codes found at 5M (three labelled records, one request; not an accuracy test)",
+      "value": "3 of 3",
+      "unit": "codes",
+      "source": "S48",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=5M].exact_hits",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 32 GB cards (2017 design; TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token; no fidelity measurement exists at this length",
+        "one request, one run",
+        "cost of this length: 5 h 18 min to the first token, then 4.3 tok/s",
+        "the test is three labelled records in one repeated telemetry sentence: it shows the whole context is live on the cards, not retrieval quality or accuracy",
+        "5,005,016 tokens were run, 60 % of the 8,323,072-token pool allocated; the pool size is a capacity, not a tested length",
+        "not a controlled pair with the Series A rows",
+        "codes planted at 10 %, 50 % and 90 % of the prompt"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M194",
+      "label": "Four-V100 dense decode change, 262K to 5M",
+      "value": -88.3,
+      "unit": "%",
+      "source": "S48",
+      "locator": "decode_tok_s at 5M; decode_tok_s at 262K from S36",
+      "kind": "derived",
+      "derivation": "(decode at 5M / decode at 262K - 1) x 100",
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 32 GB cards (2017 design; TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token; no fidelity measurement exists at this length",
+        "one request, one run",
+        "cost of this length: 5 h 18 min to the first token, then 4.3 tok/s",
+        "the test is three labelled records in one repeated telemetry sentence: it shows the whole context is live on the cards, not retrieval quality or accuracy",
+        "5,005,016 tokens were run, 60 % of the 8,323,072-token pool allocated; the pool size is a capacity, not a tested length",
+        "not a controlled pair with the Series A rows",
+        "two separate runs of the same binary"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M195",
+      "label": "Four-V100 dense prefill change, 262K to 5M",
+      "value": -87.7,
+      "unit": "%",
+      "source": "S48",
+      "locator": "prefill_tok_s at 5M; prefill_tok_s at 262K from S36",
+      "kind": "derived",
+      "derivation": "(prefill at 5M / prefill at 262K - 1) x 100",
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 32 GB cards (2017 design; TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token; no fidelity measurement exists at this length",
+        "one request, one run",
+        "cost of this length: 5 h 18 min to the first token, then 4.3 tok/s",
+        "the test is three labelled records in one repeated telemetry sentence: it shows the whole context is live on the cards, not retrieval quality or accuracy",
+        "5,005,016 tokens were run, 60 % of the 8,323,072-token pool allocated; the pool size is a capacity, not a tested length",
+        "not a controlled pair with the Series A rows",
+        "two separate runs of the same binary"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M196",
+      "label": "Four-V100 dense 5M: server process memory in host RAM (VmRSS)",
+      "value": "2.237 to 2.239",
+      "unit": "GB",
+      "source": "S49",
+      "locator": "vm_rss_kb, min and max over all samples / 1e6",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "602 samples, 30 s apart, of one server process",
+        "the run started at 2026-11-29T17:00:14Z and sampling at 2026-11-29T17:17:51Z; the process peak (VmHWM) covers the time before the first sample",
+        "KV for every token is on the four cards; the server command line has no host-RAM or parking option"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M197",
+      "label": "Four-V100 dense 5M: server process peak memory in host RAM (VmHWM)",
+      "value": "3.117",
+      "unit": "GB",
+      "source": "S49",
+      "locator": "vm_hwm_kb, max over all samples / 1e6",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "602 samples, 30 s apart, of one server process",
+        "the run started at 2026-11-29T17:00:14Z and sampling at 2026-11-29T17:17:51Z; the process peak (VmHWM) covers the time before the first sample",
+        "KV for every token is on the four cards; the server command line has no host-RAM or parking option"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M198",
+      "label": "Four-V100 dense 5M: server process swap",
+      "value": 0,
+      "unit": "kB",
+      "source": "S49",
+      "locator": "vm_swap_kb, max over all samples",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "602 samples, 30 s apart, of one server process",
+        "the run started at 2026-11-29T17:00:14Z and sampling at 2026-11-29T17:17:51Z; the process peak (VmHWM) covers the time before the first sample",
+        "KV for every token is on the four cards; the server command line has no host-RAM or parking option"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M199",
+      "label": "Four-V100 dense 5M: GPU memory in use per card after the answer",
+      "value": "30,874 to 30,890 of 32,768",
+      "unit": "MiB",
+      "source": "S48",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=5M].gpu_mem_after[].used_mib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "four cards",
+        "pool sized for 8,323,072 tokens, allocated at start; 5,005,016 tokens run"
+      ],
+      "status": "VERIFIED"
     }
   ],
   "pending": [
@@ -4010,11 +4224,6 @@
       "item": "H256 rotation measured on a real model's parked pages and answer scores",
       "work_item": "#984",
       "why": "only generated vectors tested so far"
-    },
-    {
-      "item": "Four-V100 dense run at 5,000,000 tokens",
-      "work_item": "#1058",
-      "why": "run in progress"
     },
     {
       "item": "Series C rows for cards not yet re-graded (L40S, EXL3 cards, H100)",
@@ -4176,7 +4385,8 @@
         "M44",
         "M120",
         "M123",
-        "M126"
+        "M126",
+        "M133"
       ],
       "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN"
     },
