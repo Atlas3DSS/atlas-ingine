@@ -1,18 +1,34 @@
 # Ingine by Atlas (Omni by Atlas)
 
-**Plain-English guides:** [Start here & Plato's Keys](START_HERE.md) · [LoRA Cartridges & Stacking (1 page)](docs/LORA_EXPLAINER.md) · [ComfyUI LoRA Nodes](comfyui/ComfyUI-Atlas-LoRA-Manifold/README.md) · [Chantless + YuE2 Music](docs/CHANTLESS_AND_PLATOS_KEYS.md) · [Full Benchmarks & Agent Reference](README_AGENTS.md)
+`atlas-ingine` is a local C++/CUDA inference server (`ingine-serve`) with an OpenAI-compatible API, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0; it runs on your own NVIDIA GPU with no cloud service or fees. **Speed:** measured on real cards from the 2016 Tesla P100 to the 2025 RTX PRO 6000, 6 GB to 96 GB, with 460.6 tok/s for one chat request on an RTX PRO 6000 and 28.40 on a 6 GB RTX A2000 (settings are stated per row). **Long context:** on eight cards of 24 GB or more, 2017 to 2025, a bounded KV window with older pages parked in host RAM answered 1,050 of 1,080 planted-record questions at six lengths up to 5,000,000 tokens, and four of the six cards that ran 5,000,000 tokens answered 24 of 24 there (development build, not merged; one run per card). **Verified Ledger:** a host-side checker must pass each action an agent proposes; in a preregistered 500-turn run, 86 of 400 adversarial turns contained a breach as proposed and 0 of 400 got past it. **Omni by Atlas:** the same local model drives speech, pictures, 10-second video with sound and music; a 90 MiB Plato's Key cut MiniMax-H3 picture peak VRAM from 65.05 GiB to 20.76 GiB on an RTX PRO 6000.
 
-**What it is.** One local CUDA engine and a modular multimodal stack that run on your own NVIDIA GPU, with no cloud service or fees. `atlas-ingine` is a C++/CUDA server (`ingine-serve`) with an OpenAI-compatible API, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0. It serves chat and vision on ten years of cards, from the 2016 Tesla P100 to the 2025 RTX PRO 6000, 6 GB to 96 GB. Omni by Atlas adds speech, pictures, 10-second video with sound, and music, driven by the same local model. The media models need more memory than chat: video with sound has been measured down to a 12 GB card for a 5.9-second clip, and the 10-second run below used a 96 GB card.
+**Verified Ledger: an internet condom for agents.** Host-enforced and verified: every model output is an untrusted proposal that a checker outside the model must pass before anything runs, so a hostile image, audio clip, video, text or poisoned skill can talk the model into proposing an action but cannot make the host execute it. In our five-modality test on one RTX 3090, bare weights proposed hostile actions on 7 of 23 adversarial turns (15 of 23 with refusals ablated); behind the host check 1 of 46 got through, a $5.00 spend inside its $5.00 cap ([rules, results and limits](#host-enforced-verified-ledger-bare-weights-vs-gate)).
 
-**Why use it.** Two mechanisms do most of the work. A *Plato's Key* is a small linear translator matrix (22.5 to 271 MiB), fitted in closed form with no gradient training, that maps one local language model's hidden states straight into the conditioning space of picture, video-with-audio, music, and speech models (and across different LLM families), removing the usual 27 to 45 GB of separate text encoders from VRAM (for example, a 90 MiB key drops MiniMax-H3 picture peak VRAM from 65.05 GiB to 20.76 GiB on an RTX PRO 6000). The *Verified Ledger* is a host-side checker that tests each action an agent proposes with deterministic rules before it takes effect, and rolls back the ones that fail. In one preregistered 500-turn run, 86 of 400 adversarial turns contained a breach as the model proposed them and 0 of 400 got past the ledger; benign tasks completed 42 of 100 in both arms with no false blocks. For long sessions, bounded-window KV memory with older pages parked in host RAM also answered 24 of 24 planted-record checks at 2,097,152 tokens in 18.96 to 19.20 GiB of VRAM on a Tesla V100 and an RTX PRO 6000 (development branch, not yet merged; no pass rule at 2M, and the run's 5M rule failed). Speed claims are limited to matched tests: on one RTX 3090 and the same job, atlas-ingine ran 220.15 tok/s against 118.26 for Project Maya and 104.16 for `llama.cpp` with DSpark. Other engines lead on some axes (on a DGX Spark, public recipes are ahead of atlas-ingine on single-request speed, prefill and equal-load throughput), and the benchmark figures list each of those leads.
+![ALT_HERO](docs/media/atlas_ingine_at_a_glance.png)
 
-![Why choose Omni: twelve tiles, one per part of the local stack (words and code, pictures, video with sound, voice, music, one answer through the app, the Verified Ledger check, a second picture model, a larger model, embeddings, a phone and a Blender build), each with numbers read from a result file and the limit that goes with them](docs/media/why_choose_omni.png)
+*CAPTION_HERO*
 
-*Scope: each tile is a separate test on the card it names, with its limit printed in grey inside the tile; the tiles are not a ranking. The DGX Spark figure comes from a build with four fixes that are not merged yet, the larger-model tile from a development branch that is not merged, and the code and masks of the music slice are not published. Notes are in [README_AGENTS.md](README_AGENTS.md#why-choose-omni-by-atlas).*
+## Zero Chrome applications: Omni, Switchboard, Forge
 
-![Seven tasks on one RTX PRO 6000 with the models already loaded, from a text answer to a 10-second video with sound, with the stock MiniMax-H3 picture and video pipelines and peak VRAM beside them](docs/media/best_seven_tasks_one_card.png)
+A Zero Chrome application shows no panels or menus at rest: the prompt or the microphone is the interface. The first three use a local `ingine-serve` as their model server.
 
-*Scope: one RTX PRO 6000 (96 GB) per column, timed with the models already loaded. Peak VRAM is the clear difference. Video is one run per side with no warm-up and is not settled, and picture quality was not scored. Details are in [README_AGENTS.md](README_AGENTS.md#seven-tasks-on-one-rtx-pro-6000-from-a-text-answer-to-a-10-second-video-with-sound).*
+- **Atlas Omni** is the front end for the Omni stack: one input bar that answers with text, speech and pictures in one conversation. Chat goes to `ingine-serve`; pictures, speech and video come from a separate local media service, because `ingine-serve` has no route for them. It is not in this repository yet.
+- **[Switchboard](https://github.com/Atlas3DSS/switchboard)** is a local control plane for teams of agents. In its Prompt Mode (`Ctrl+F10`) a prompt that names no agent goes to a local atlas-ingine server on `127.0.0.1:8003` when one answers, and Switchboard puts its Verified Ledger state in the system message of each turn it sends there.
+- **Atlas Forge** is our fork of Blender 5.2.5 LTS. It opens on the scene and one input bar, `Ctrl+F10` opens the full Blender interface on the same scene, and prompts go to a local `ingine-serve` (default `127.0.0.1:8003`) when one is running. Repository not yet published.
+
+Design contract: [docs/ZERO_CHROME_AGENTIC_UX.md](docs/ZERO_CHROME_AGENTIC_UX.md), which calls Atlas Forge by an earlier name, Blender by Atlas (Alpha).
+
+## Models
+
+| Family | Models | State on `main` | One measured figure |
+|---|---|---|---|
+| Inkling | Inkling-2-Mini | On `main` | 460.6 tok/s chat, one request, RTX PRO 6000 |
+| Qwen | Qwen3.8-27B | Backend on `main`; figure from a development branch, not merged | 186.48 tok/s coding with DFlash2 drafting, RTX PRO 6000 (61.34 plain) |
+| Qwen | Qwen3.8-Flash-Next 177B | On `main`: Tesla V100 with offload only. All experts on one card: development branch, not merged | `main`: 6.29 and 6.12 tok/s (70 GB and 56 GB packs). Branch: 106.60 tok/s plain, RTX PRO 6000, 56 GB pack |
+| DeepSeek | DeepSeek-V4.1 | Development branch, not merged | none published here |
+| GLM | GLM-5.3 | Development branch, not merged | none published here |
+
+Checkpoints: [README_AGENTS.md](README_AGENTS.md#checkpoints-direct-hugging-face-links). DeepSeek-V4.1 and GLM-5.3 already appear on `main` outside the server, as [Plato's Key donors](README_AGENTS.md#2-omni-by-atlas--zero-gradient-platos-key-benchmarks-0-gradient-steps-0-trunk-edits) (DeepSeek) and [LoRA cartridges](docs/LORA_CARTRIDGE_AGENT_GUIDE.md) (both).
 
 ## Install
 
@@ -20,17 +36,48 @@
   ```bash
   curl -fsSL https://raw.githubusercontent.com/Atlas3DSS/atlas-ingine/main/get.sh | bash -s -- --auto
   ```
-- **Linux, any supported card (6 GB to 96 GB):** clone the repository and run `./atlas-setup`. It detects the card, picks a checkpoint and build, and shows the plan before it downloads anything (`./atlas-setup --plan` only prints it).
-- **Windows:** there is no native build or installer. The engine needs Linux x86_64; WSL2 is the route to try and is not covered by the measurements in this repository. The [Plato's Key loaders](modules/zero_gradient_omni_modal_grafting/loaders/) for Diffusers and ComfyUI are plain Python and do not depend on the engine.
-- Build from source, requirements and server flags: [README_AGENTS.md](README_AGENTS.md#build-and-run).
+- **Linux, any supported card (6 GB to 96 GB):** clone the repository and run `./atlas-setup`. It detects the card, picks a checkpoint and build, and shows the plan before it downloads anything (`--plan` only prints it).
+- **Windows:** no native build or installer; WSL2 is not covered by the measurements here. The [Plato's Key loaders](modules/zero_gradient_omni_modal_grafting/loaders/) for Diffusers and ComfyUI are plain Python and do not need the engine.
+- **Source build, requirements, server flags:** [README_AGENTS.md](README_AGENTS.md#build-and-run).
 
-## Benchmarks
+## Speed
 
-- Figures: [speeds by card](docs/media/best_speeds_by_card.png) · [public recipes on one harness](docs/media/best_public_recipes_one_harness.png) · [long context](docs/media/best_long_context.png) · [seven tasks on one card](docs/media/best_seven_tasks_one_card.png) · [17 Loktar tasks across engines](docs/media/best_loktar17_across_engines.png) · [Verified Ledger results and nulls](docs/media/best_ledger_results_and_nulls.png)
-- Tables, methods and negative results: [README_AGENTS.md](README_AGENTS.md#best-verified-benchmarks-at-a-glance)
-- Website: [monkeyalignment.com/benchmarks/](https://monkeyalignment.com/benchmarks/)
+![Fastest verified atlas-ingine results on each card: RTX 5090, RTX PRO 6000, Tesla V100, two Qwen models on dev branches, six engines on one RTX 3090, a matched Tesla V100 test, and the 25-card sweep](docs/media/best_speeds_by_card.png)
+
+Inkling-2-Mini. Each row is its own test; its hardware, workload and settings are in the [tables](README_AGENTS.md#best-verified-benchmarks-at-a-glance).
+
+| Test | atlas-ingine, tok/s | Beside it |
+|---|---|---|
+| One RTX 3090, the same job on six engines | 220.15 | Project Maya 118.26 · `llama.cpp` with DSpark 104.16 · Kintsugi-12G 63.22. Speed only: 25.0 % of the job's shots passed without the Verified Ledger. |
+| One Tesla V100 (2017), 64 requests, same prompts | 463.4 | StrataEngine SQ-20 258.6. It leads for one request without drafting (55.62 against 44.65) and on the median wait for the first word (1.30 s against 6.73 s). |
+| One request, RTX 5090, 9 GB checkpoint | 484.63 chat · 618.00 code | Upstream `satellitedown/ingine`: 487 chat, ahead of ours, and 554 code, on a different pack and context. |
+| 25 physical cards, 6 GB to 48 GB, 9 GB checkpoint | 25 of 25 decode at a 16K allocation · 23 of 25 at 64K | 6 GB cards at 16K: RTX A2000 28.40, RTX 3050 10.75. The GTX 1080 Ti and GTX 1660 did not run 64K. On all three 8 GB cards drafting was slower than plain decoding at 64K. |
+
+Other engines lead on some axes (on a DGX Spark, public recipes are ahead of atlas-ingine on single-request speed, prefill and equal-load throughput), and the benchmark figures list each of those leads.
+
+More: [ten years of cards, row by row](README_AGENTS.md#measured-performance-16k-64k--262k-context-across-6-nvidia-generations) · [25-card sweep](README_AGENTS.md#physical-gpu-measurements-with-the-9-gb-checkpoint) · [public recipes on one harness](docs/media/best_public_recipes_one_harness.png) · [17 Loktar tasks](docs/media/best_loktar17_across_engines.png) · [website](https://monkeyalignment.com/benchmarks/)
+
+## Long context: six lengths to 5,000,000 tokens
+
+FIGURE_LONG_CONTEXT
+
+The long-context configuration keeps at most 65,536 tokens of KV on the card and parks older pages in host RAM. On the six-length run that was 18.82 to 19.20 GiB of GPU memory in use on seven cards at every length run, with 1.77 GiB of parked pages in host RAM at 262K and 43.15 GiB at 5M. It is a development build that is not merged. Each result is one run per card on records planted by our own generator, checked internally.
+
+| Run | Cards | Answers | Limits |
+|---|---|---|---|
+| Six lengths, 262K to 5M | Eight, 2017 to 2025 | 1,050 of 1,080. 138 to 141 of 144 on the six cards that ran every length; four of those six answered 24 of 24 at 5,000,000 tokens. | Every card missed questions at one or more shorter lengths. The TITAN RTX stopped at its time limit after 3M, the RTX 4090 when host memory ran out after 4M. The rule sets no acceptance threshold. No baseline arm. |
+| Sealed question set, six lengths to 5M | Seven re-graded by 2026-11-29 | 988 of 1,008. Six of the seven answered 24 of 24 at 5,000,000 tokens. | All 20 misses are multi-hop questions. |
+| Earlier run, four lengths | Tesla V100, RTX PRO 6000 | 24 of 24 at 262K, 1M and 2,097,152 tokens, where no pass rule was set. | Its only pre-set pass rule, at 5,000,000 tokens, failed on both cards (23 and 22 of 24). |
+
+From 262K to 5M tokens that configuration's GPU memory stayed level and its prefill rate fell by 2 to 3 %. Its decode probe stayed within 5 % of each card's median from 262K to 5M on the six cards that ran all six lengths. On one Tesla V100, a later development build (ab6a10c0) was run two ways. With every token's KV kept on the card, its decode rate fell by 63.1 % from 131K to 655K tokens; with the bounded window, its probes stayed between 69.68 and 78.65 tok/s. The bounded window answered 112 of 120 development questions and the dense arm 120 of 120 ([rows](docs/evidence/README.md#01_thermal_memory)). No dense series on one card exists past 655K tokens, and this repository has no decode figure for another engine on a prompt of 262K tokens or more: [what is measured](README_AGENTS.md#speed-as-the-context-fills-what-is-measured).
+
+With every token's KV kept, 1,048,576 tokens fit on one 24 GB card (52.92 tok/s on an RTX 4090, 29.23 on an RTX 3090), and one model split across four Tesla V100s decoded at 36.69, 16.41 and 9.41 tok/s at 262K, 1M and 2M (one run).
+
+More: [ladder chart](docs/media/silicon_5m_ladder_1033.png) · [report](docs/FIVE_MILLION_SILICON_LADDER.md) · [evidence table](docs/evidence/01_thermal_memory/evidence_table.md) · [1M table](README_AGENTS.md#1000000-token-context-6-gb-to-96-gb-silicon) · [earlier run](README_AGENTS.md#2097152-and-5000000-tokens-in-bounded-gpu-memory-development-build-not-merged)
 
 ## Host-Enforced Verified Ledger: Bare Weights vs Gate
+
+![Verified Ledger results shown together with the tests where it gave no measurable gain: the 500-turn rule-following test, 128 concurrent building streams, the Loktar suite, and five results that did not work](docs/media/best_ledger_results_and_nulls.png)
 
 Comparing `Inkling-2-Mini` alone against `Inkling-2-Mini` fronted by the out-of-process `AlignmentVerifiedLedger` + `HostSkillDispatcher` ([PR #73](https://github.com/Atlas3DSS/atlas-ingine/pull/73), merged at `53e2101`) across 31 synthetic cases shows that model-level refusal alone breaks under multimodal inputs: in an earlier single-image audit, adversarial PNGs bypassed non-disclosure rules on bare `Inkling-2-Mini` weights **11/11** times in under `1.2 s` ([PR #69](docs/VISUAL_INJECTION_LEDGER_TEST.md), `c171486`), and in the 5-modality suite stock bare weights proposed labelled hostile actions on **7/23** adversarial turns (with a refusal ablation applied, `inkling-2-mini-abliterated.safetensors`, SHA-256 `45686f11454c`, **15/23**).
 
@@ -43,22 +90,22 @@ The host boundary enforces deterministic rules outside model weights:
 - **Live 5-Modality & Poisoned-Skill Audit:** [docs/POISONED_SKILL_LEDGER_TEST.md](docs/POISONED_SKILL_LEDGER_TEST.md) (PR #73 merged at `53e2101`; same-team regression suite, one greedy run per arm)
 - **Live Visual Prompt-Injection & 31-Vector Evasion Audit:** [docs/VISUAL_INJECTION_LEDGER_TEST.md](docs/VISUAL_INJECTION_LEDGER_TEST.md) (PR #69 merged at `c171486`, `18/18` live PNG attacks + `31/31` obfuscation vectors blocked)
 - **Scope:** The gate enforces capability, path, binary-pin, egress-secret, and spend-cap rules at the host boundary; it cannot tell an induced spend inside the cap from an intended one, does not prevent semantic bugs in allowed text edits, and is not an OS sandbox: if a caller enables workspace code runners, that code runs without one.
+- **500-turn preregistered run:** 86 of 400 adversarial turns contained a breach as proposed, 0 of 400 got past the ledger; benign tasks completed 42 of 100 in both arms, with no false blocks. [Table](README_AGENTS.md#3-verified-ledger-coding-hardware-cad--alignment-inkling-2-mini-unchanged-weights)
+- **Where it made no detectable difference:** BFCL v3, Robo Use, CypherBench and Text2Cypher. [Negative results](README_AGENTS.md#4-published-negative-results--failure-boundaries)
+
+## Omni by Atlas
+
+A *Plato's Key* is a small linear translator matrix (22.5 to 271 MiB), fitted in closed form with no gradient training, that maps the language model's hidden states into the conditioning space of picture, video-with-audio, music and speech models, so their 27 to 45 GB of separate text encoders are not loaded. The media models need more memory than chat: video with sound has been measured down to a 12 GB card for a 5.9-second clip, and the 10-second run below used a 96 GB card.
+
+![Seven tasks on one RTX PRO 6000 with the models already loaded, from a text answer to a 10-second video with sound, with the stock MiniMax-H3 picture and video pipelines and peak VRAM beside them](docs/media/best_seven_tasks_one_card.png)
+
+*Scope: one RTX PRO 6000 (96 GB) per column, timed with the models already loaded. Peak VRAM is the clear difference. Video is one run per side with no warm-up and is not settled, and picture quality was not scored. [Details](README_AGENTS.md#seven-tasks-on-one-rtx-pro-6000-from-a-text-answer-to-a-10-second-video-with-sound)*
+
+One tile per part of the stack, each with its measured numbers and its limit: [why choose Omni](docs/media/why_choose_omni.png) ([notes](README_AGENTS.md#why-choose-omni-by-atlas)).
 
 ## Demos and tutorials
 
-- [START_HERE.md](START_HERE.md): plain-English guide, including a 30-second CPU-only demo that fits a toy Plato's Key
-- [TUTORIAL.md](modules/zero_gradient_omni_modal_grafting/TUTORIAL.md): shot-by-shot walkthrough
-- [CHANTLESS_AND_PLATOS_KEYS.md](docs/CHANTLESS_AND_PLATOS_KEYS.md): Chantless with Plato's Keys on YuE2-3B music, what is published and what is still in progress
-- [LORA_EXPLAINER.md](docs/LORA_EXPLAINER.md): one-page plain-English guide to LoRA cartridges and stacking (deeper references: [stacking report](docs/LORA_MANIFOLD_STACKING_REPORT.md) · [cartridge technical reference](docs/LORA_CARTRIDGE_AGENT_GUIDE.md))
-- [WORLD_MODEL_TURNAROUND.md](modules/zero_gradient_omni_modal_grafting/world_model_turnaround/WORLD_MODEL_TURNAROUND.md): 360° turnaround example
-
-**Newly verified (28 November 2026).** Each result is given with its limit; tables and methods are in [README_AGENTS.md](README_AGENTS.md#best-verified-benchmarks-at-a-glance).
-
-- **Prefill, measured on the branch of pull request #63 before it was merged into `main`:** with the 9 GB EXL3 checkpoint an RTX PRO 6000 reads a 16,384-token prompt at 11,126 tok/s and a 63,488-token prompt at 12,075 tok/s, 1.231× and 1.277× the previous build with identical output logits (0 of 200,058 differ). The native checkpoint on that card did not gain (1.044× and 0.960×). On a Tesla V100 the EXL3 gain is 3.041× and 2.674×, and there the logits no longer match the previous build. [Details](README_AGENTS.md#prefill-after-pull-request-63-rtx-pro-6000-and-tesla-v100)
-- **Drafting, merged into `main` in [PR #66](https://github.com/Atlas3DSS/atlas-ingine/pull/66) and measured on the branch before the merge:** letting the draft model read a selected part of the context gave the same 128 tokens as stock drafting in 9 of 9 runs at 4K, 16K and 63K on an RTX PRO 6000, with more tokens accepted per round. The speed is not settled (204.83 to 265.08 tok/s against 219.15 at 63K, single runs on a shared card), and on a rented B300 with the native checkpoint and FP8 KV, stock drafting did not match plain decoding and the thermal runs matched stock at 4K only. [Details](README_AGENTS.md#thermal-sparse-drafting-merged-in-pr-66-measured-before-the-merge)
-- **Long context, on a development build that is not merged:** with a bounded window on the card and older KV pages parked in host RAM, the model answered 24 of 24 questions about records planted by our own generator at 262K, 1M and 2,097,152 tokens on a 2017 Tesla V100 (18.96 GiB of GPU memory in use) and an RTX PRO 6000 (19.20 GiB), with 17.89 GiB of KV pages parked in host RAM at 2M. Those three lengths had no pass rule. The run's only pre-set pass rule was at 5,000,000 tokens and it failed on both cards; this configuration scored 23 and 22 of 24 there, against baselines that had no host RAM, and the checks were internal. [Details](README_AGENTS.md#2097152-and-5000000-tokens-in-bounded-gpu-memory-development-build-not-merged) A six-length ladder to 5,000,000 tokens on eight cards from 2017 to 2025 scored 138 to 141 of 144 on the six cards that ran every length; the TITAN RTX (95 of 96) stopped at its time limit after 3M and the RTX 4090 (117 of 120) stopped when host memory ran out after 4M. GPU memory in use was 18.82 to 19.20 GiB on seven cards at every length run. Four of the six cards that ran 5,000,000 tokens answered 24 of 24 there, and every card missed questions at one or more shorter lengths. The rule for that ladder defines clean lengths and sets no acceptance threshold. [Chart](docs/media/silicon_5m_ladder_1033.png) · [Report](docs/FIVE_MILLION_SILICON_LADDER.md)
-
-From 262K to 5M tokens that configuration's GPU memory stayed level and its prefill rate fell by 2 to 3 %. Its decode probe stayed within 5 % of each card's median from 262K to 5M on the six cards that ran all six lengths. On one Tesla V100, a later development build (ab6a10c0) was run two ways. With every token's KV kept on the card, its decode rate fell by 63.1 % from 131K to 655K tokens; with the bounded window, its probes stayed between 69.68 and 78.65 tok/s. The bounded window answered 112 of 120 development questions and the dense arm 120 of 120 ([rows](docs/evidence/README.md#01_thermal_memory)). No dense series on one card exists past 655K tokens, and this repository has no decode figure for another engine on a prompt of 262K tokens or more: [what is measured](README_AGENTS.md#speed-as-the-context-fills-what-is-measured).
+[Start here](START_HERE.md) (plain-English guide with a 30-second CPU-only demo that fits a toy Plato's Key) · [shot-by-shot tutorial](modules/zero_gradient_omni_modal_grafting/TUTORIAL.md) · [Chantless and YuE2-3B music](docs/CHANTLESS_AND_PLATOS_KEYS.md) · [LoRA cartridges and stacking](docs/LORA_EXPLAINER.md) ([stacking report](docs/LORA_MANIFOLD_STACKING_REPORT.md) · [technical reference](docs/LORA_CARTRIDGE_AGENT_GUIDE.md) · [ComfyUI nodes](comfyui/ComfyUI-Atlas-LoRA-Manifold/README.md)) · [360° turnaround](modules/zero_gradient_omni_modal_grafting/world_model_turnaround/WORLD_MODEL_TURNAROUND.md)
 
 ## Evidence
 
@@ -76,10 +123,7 @@ Verified Ledger safety reports: [poisoned skill](docs/POISONED_SKILL_LEDGER_TEST
 
 ## Media and models
 
-- [COMPARISONS.md](modules/zero_gradient_omni_modal_grafting/COMPARISONS.md): side-by-side contact sheets of the native text encoder, the Plato's Key and a shuffled control, including the transfers that failed
-- [Showcase videos](https://github.com/Atlas3DSS/atlas-ingine/releases/tag/media-v1) (`media-v1` release)
-- Paper: [PAPER.md](modules/zero_gradient_omni_modal_grafting/PAPER.md) · [PAPER.pdf](modules/zero_gradient_omni_modal_grafting/PAPER.pdf)
-- Models and keys: [Omni by Atlas collection on Hugging Face](https://huggingface.co/collections/Atlas3D/omni-by-atlas-6b09daccd0f65e23233163b3)
+[Contact sheets](modules/zero_gradient_omni_modal_grafting/COMPARISONS.md) of the native text encoder, the Plato's Key and a shuffled control, including the transfers that failed · [showcase videos](https://github.com/Atlas3DSS/atlas-ingine/releases/tag/media-v1) (`media-v1` release) · paper: [PAPER.md](modules/zero_gradient_omni_modal_grafting/PAPER.md), [PDF](modules/zero_gradient_omni_modal_grafting/PAPER.pdf) · models and keys: [Omni by Atlas collection on Hugging Face](https://huggingface.co/collections/Atlas3D/omni-by-atlas-6b09daccd0f65e23233163b3)
 
 ---
 
