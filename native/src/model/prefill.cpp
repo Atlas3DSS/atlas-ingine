@@ -233,10 +233,12 @@ const float* const* Prefiller::block_table(const std::vector<const float*>& bloc
 }
 
 void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps,
-                    std::span<const EmbedRows> rows, const kernels::persona::PersonaDeviceTable* hooks) {
+                    std::span<const EmbedRows> rows, const kernels::persona::PersonaDeviceTable* hooks,
+                    PrefillCompactionHook* compact_hook) {
   if (T < 1 || T > max_chunk_) throw std::invalid_argument("Prefiller::run: T outside 1..max_chunk");
-  if (pos0 < 0 || pos0 + T > st.max_ctx)
-    throw std::invalid_argument("context " + std::to_string(pos0 + T) + " exceeds max_ctx " +
+  const int full_kv_pos = (compact_hook && compact_hook->kv_write_pos >= 0) ? compact_hook->kv_write_pos : pos0;
+  if (pos0 < 0 || full_kv_pos < 0 || full_kv_pos + T > st.max_ctx)
+    throw std::invalid_argument("context " + std::to_string(full_kv_pos + T) + " exceeds max_ctx " +
                                 std::to_string(st.max_ctx));
   const Weights& w = w_;
   const cudaStream_t s = stream_;
@@ -482,16 +484,17 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
         ap.k_out = krows_, ap.v_out = vrows_;
         ap.out_fp8 = st.kv_fp8, ap.out_q4 = false;
         pk::attn_prep(ap, s);
-        kernels::batch::write_full_kv_rows(krows_, vrows_, pos0, T, fi, st.kv_fp8, st.kv_v4, st.pool_slot,
+        kernels::batch::write_full_kv_rows(krows_, vrows_, full_kv_pos, T, fi, st.kv_fp8, st.kv_v4, st.pool_slot,
                                            st.pool_page_table, st.pool_max_pages, st.k_pool, st.v_pool, s);
         at.k = st.k_pool, at.v = st.v_pool, at.kv_fp8 = st.kv_fp8, at.kv_v4 = st.kv_v4, at.kv_q4 = false;
         at.kv_page_row = st.pool_page_table + std::size_t(st.pool_slot) * st.pool_max_pages;
         at.kv_page_visit = fi, at.kv_page_visits = st.num_full_slots();
         at.kpos = nullptr, at.bounds = nullptr;
-        at.L = pos0 + T;
+        at.pos0 = full_kv_pos;
+        at.L = full_kv_pos + T;
         at.window = 0;
       } else if (st.paged_kv) {
-        st.paged_kv->ensure_write_pages(fi, pos0, T, s);
+        st.paged_kv->ensure_write_pages(fi, full_kv_pos, T, s);
         ap.k_out = nullptr, ap.v_out = nullptr;
         ap.k_pages = st.paged_kv->k_table(fi);
         ap.v_pages = st.paged_kv->v_table(fi);
@@ -499,18 +502,30 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
         ap.out_fp8 = false, ap.out_q4 = true;
         pk::attn_prep(ap, s);
         at.k = nullptr, at.v = nullptr, at.kv_fp8 = false, at.kv_q4 = true, at.kpos = nullptr, at.bounds = nullptr,
-        at.L = pos0 + T;
+        at.pos0 = full_kv_pos;
+        at.L = full_kv_pos + T;
         at.window = 0;
       } else {
-        const std::size_t off = std::size_t(pos0) * st.full_row_bytes();
+        const std::size_t off = std::size_t(full_kv_pos) * st.full_row_bytes();
         void* kc = st.k_full_at(fi).data;
         void* vc = st.v_full_at(fi).data;
         ap.k_out = static_cast<char*>(kc) + off, ap.v_out = static_cast<char*>(vc) + off;
         ap.out_fp8 = st.kv_fp8, ap.out_q4 = st.kv_q4;
         pk::attn_prep(ap, s);
         at.k = kc, at.v = vc, at.kv_fp8 = st.kv_fp8, at.kv_q4 = st.kv_q4, at.kpos = nullptr, at.bounds = nullptr,
-        at.L = pos0 + T;
+        at.pos0 = full_kv_pos;
+        at.L = full_kv_pos + T;
         at.window = 0;
+      }
+      if (compact_hook && compact_hook->q_tail_host && compact_hook->capture_q_tail > 0 && fi >= 0 &&
+          fi < NUM_FULL_VISITS) {
+        const int n_cap = std::min(T, compact_hook->capture_q_tail);
+        const int t_start = T - n_cap;
+        const std::size_t q_elems = std::size_t(n_cap) * HEADS * HEAD_DIM;
+        auto& dst = (*compact_hook->q_tail_host)[std::size_t(fi)];
+        dst.resize(q_elems);
+        CUDA_CHECK(cudaMemcpyAsync(dst.data(), q_ + std::size_t(t_start) * HEADS * HEAD_DIM, q_elems * sizeof(ActT),
+                                   cudaMemcpyDeviceToHost, s));
       }
     } else {
       const int ri = plan.ring_index[std::size_t(v)];
@@ -642,7 +657,25 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     pk::moe_combine(down_, wts_, T, moe_sum_, s);
     pk::static_conv(moe_sum_, H, T, H, f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_, s);
     pk::conv_state_update(st.conv_mlp_at(v), moe_sum_, H, T, H, s);
-    if (hooks) dense::residual_steer(y2_, T, &hooks->steer_mlp[v], s);
+    if (hooks) {
+      dense::residual_steer(y2_, T, &hooks->steer_mlp[v], s);
+      dense::anti_cart_project(y2_, T, &hooks->anti_cart_mlp[v], s);
+      dense::tap_mlp_write(y2_, T, &hooks->mlp_write_tap[v], pos0, s);
+    }
+    if (compact_hook && compact_hook->mlp_tap_host && compact_hook->mlp_tap_visit == v &&
+        !compact_hook->mlp_tap_rows.empty()) {
+      const std::size_t n_rows = compact_hook->mlp_tap_rows.size();
+      compact_hook->mlp_tap_host->resize(n_rows * std::size_t(H));
+      for (std::size_t ri = 0; ri < n_rows; ++ri) {
+        const int row = compact_hook->mlp_tap_rows[ri];
+        if (row < 0 || row >= T) {
+          throw std::invalid_argument("PrefillCompactionHook::mlp_tap_rows index out of chunk range");
+        }
+        CUDA_CHECK(cudaMemcpyAsync(compact_hook->mlp_tap_host->data() + ri * std::size_t(H),
+                                   y2_ + std::size_t(row) * H, std::size_t(H) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, s));
+      }
+    }
     prof_end(PS_MOE_COMB_CONV);
     prev_v = v;
   }

@@ -13,6 +13,7 @@ inline constexpr int kTopK = 8;
 inline constexpr int kHidden = 2304;
 inline constexpr int kInter = 1152;
 inline constexpr int kForbiddenCoord = 2027;  // standing invariant: coordinate 2027 is never perturbed
+inline constexpr int kAntiCartMaxRank = 64;   // #965 anti_cart maximum orthonormal subspace rank
 
 // Router hook flags (bitmask in RouterHookVisit::flags).
 inline constexpr std::uint32_t kRouterAblate = 1u << 0;
@@ -117,6 +118,29 @@ struct FfnInpTapVisit {
   float* last_out = nullptr;  // optional [kHidden] FP32 latest token buffer (O(1) device memory)
 };
 
+// Negative-space anti-cartridge low-rank orthogonal projection on FP32 residual write buffers [M, H]:
+//   h <- h - beta * ((h - mu_good) U_bad) U_bad^T
+// u_bad is row-major [rank, kHidden] FP32 with u_bad[:, 2027] == 0.0f enforced on host and device.
+// beta == 0.0f (or rank <= 0 or !u_bad) skips without writing memory -> exact 0.0 bit-identical no-op.
+struct AntiCartSite {
+  const float* u_bad = nullptr;              // [rank, kHidden] FP32 row-major
+  const float* mu_good = nullptr;            // optional [kHidden] FP32 (null => centered at 0)
+  std::int32_t rank = 0;                     // 0..kAntiCartMaxRank
+  float beta = 0.0f;                         // 0.0f => exact no-op skip
+  std::uint32_t* stats_tokens = nullptr;     // optional [1] token hit counter
+  float* stats_removed_sq = nullptr;         // optional [1] sum ||delta||^2
+  float* stats_centered_sq = nullptr;        // optional [1] sum ||h - mu_good||^2
+};
+
+// Exact pre-outcome read-only tap of FP32 post-MLP residual write (y2_) at a single prompt position
+// (e.g. last_prompt_prefill_token = prompt_len - 1) before token 0; decode never overwrites it.
+struct MlpWriteTapVisit {
+  std::uint32_t enabled = 0;
+  std::int32_t target_pos = -1;          // exact prompt position in [0, prompt_len)
+  std::int32_t* captured_pos = nullptr;  // [1] device proof of captured position (initialized to -1)
+  float* out = nullptr;                  // [kHidden] FP32
+};
+
 // Fixed-address device table read by hooked decode CUDA graphs and hooked prefill.
 struct PersonaDeviceTable {
   std::uint32_t active = 0;
@@ -129,6 +153,8 @@ struct PersonaDeviceTable {
   ResidualSteerSite steer_attn[kVisits];
   ResidualSteerSite steer_mlp[kVisits];
   FfnInpTapVisit ffn_inp_tap[kVisits];
+  AntiCartSite anti_cart_mlp[kVisits];
+  MlpWriteTapVisit mlp_write_tap[kVisits];
 };
 
 }  // namespace ingine::kernels::persona

@@ -71,9 +71,8 @@ __device__ __forceinline__ float norm_rope_head(float x, const ActT* __restrict_
   pair[d] = y;
   __syncthreads();
   const int half = HEAD_DIM / 2, i = d & (half - 1);
-  const float inv = powf(ROPE_THETA, (-float(i) * 2.f) / float(HEAD_DIM));
-  const float ang = __fmul_rn(float(pos), inv);
-  const float c = cosf(ang), s = sinf(ang);
+  float c, s;
+  rope_cos_sin(pos, i, HEAD_DIM, ROPE_THETA, c, s);
   const float x1 = pair[i], x2 = pair[i + half];
   const float o = d < half ? __fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s))
                            : __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s));

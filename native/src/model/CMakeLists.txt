@@ -2,6 +2,7 @@ add_library(ingine_model STATIC
   expert_cache.cpp
   kv_checkpoint.cpp
   paged_kv.cpp
+  thermal_kv_1021.cpp
   weights.cpp
   weights_gguf.cpp
   state.cpp
@@ -22,6 +23,7 @@ endforeach()
 ingine_cuda_target(ingine_model)
 ingine_internal_includes(ingine_model)
 target_include_directories(ingine_model PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+find_package(Threads REQUIRED)
 target_link_libraries(ingine_model PUBLIC
   ingine_core
   ingine_ops
@@ -35,6 +37,7 @@ target_link_libraries(ingine_model PUBLIC
   ingine_kernels_attn
   ingine_kernels_head
   nlohmann_json::nlohmann_json
+  Threads::Threads
   CUDA::cudart)
 if(INGINE_TP_SIZE GREATER 1)
   find_library(NCCL_LIB nccl REQUIRED)

@@ -155,6 +155,12 @@ void residual_steer(float* y, int M, const persona::ResidualSteerSite* site, cud
 void tap_ffn_inp(const ActT* xm, int M, const persona::FfnInpTapVisit* tap, const std::int64_t* pos_dev, int pos0,
                  cudaStream_t stream);
 
+// #965 anti_cart low-rank orthogonal projection on FP32 residual writes [M, H] (d_2027 untouched; beta == 0 no-op).
+void anti_cart_project(float* y, int M, const persona::AntiCartSite* site, cudaStream_t stream);
+
+// Exact pre-outcome read-only tap of FP32 post-MLP residual write (y2_) at target_pos.
+void tap_mlp_write(const float* y, int M, const persona::MlpWriteTapVisit* tap, int pos0, cudaStream_t stream);
+
 // message_gates (loop passes 1-2): h, msg fp32 [G, M, H] (G <= 3; h_shared: every gate reads h[0], i.e. h is
 // [M, H]); w_down bf16 [G, 64, 2H]; w_forget/w_gain [G, H, 64] fp32 (fg_fp32) or bf16; norm_w fp32 [G, H];
 // out_bf16 [G, M, H]; out_f32 [G, M, H] (gated, before the norm) or null.

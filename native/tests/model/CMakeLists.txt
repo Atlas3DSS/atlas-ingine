@@ -56,6 +56,12 @@ if(TARGET ingine_model)
   # Standalone #1034 Lossless Thermal-Sparse Speculative Drafting unit + CUDA parity & speed gate
   add_executable(eval_thermal_spec_1034 eval_thermal_spec_1034.cpp)
   target_link_libraries(eval_thermal_spec_1034 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
+  # #1021 Thermal KV Compaction (256K->1M->2M->5M) pure-CPU unit suite + real GPU streaming evaluator
+  find_package(Threads REQUIRED)
+  ingine_add_test(NAME model_thermal_kv_1021_cpu SOURCES test_thermal_kv_1021_cpu.cpp
+                  LIBS ingine_model nlohmann_json::nlohmann_json)
+  add_executable(eval_thermal_kv_1021 eval_thermal_kv_1021.cpp)
+  target_link_libraries(eval_thermal_kv_1021 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json Threads::Threads)
 else()
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)
 endif()

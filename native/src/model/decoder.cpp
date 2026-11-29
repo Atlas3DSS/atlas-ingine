@@ -85,7 +85,7 @@ const std::int64_t* Decoder::block_table(const std::vector<const float*>& blocks
 }
 
 void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream,
-                     const kernels::persona::PersonaDeviceTable* hooks) {
+                     const kernels::persona::PersonaDeviceTable* hooks, std::int64_t full_active_offset) {
   const int m = b.m;
   // On SM70 FP16, M=1 dense GEMV accumulates in FP32 FMA while M>1 Volta HMMA.884 introduces small
   // rounding deltas that amplify through downstream per-16 INT8 DP4A quantization during multi-token
@@ -270,6 +270,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
         a.kpos = nullptr;
         a.window = 0;
         a.log_scaling = true;
+        a.full_active_offset = full_active_offset;
         attn::attn_decode(a, stream);
       }
     } else {
@@ -357,7 +358,10 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     } else {
       launch_moe(0, m);
     }
-    if (hooks) dense::residual_steer(f32m(b.y2), m, &hooks->steer_mlp[v], stream);
+    if (hooks) {
+      dense::residual_steer(f32m(b.y2), m, &hooks->steer_mlp[v], stream);
+      dense::anti_cart_project(f32m(b.y2), m, &hooks->anti_cart_mlp[v], stream);
+    }
     prev_v = v;
   }
   // ---- final read; the same launch writes b.taps[:, 3] = b.xf

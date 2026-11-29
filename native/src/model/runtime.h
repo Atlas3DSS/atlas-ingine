@@ -88,8 +88,11 @@ class Decoder {
   // fast.FastDecoder.decode: runs b.m consecutive tokens b.token at positions *pos, *pos + 1, ...;
   // logits in b.logits, taps in b.taps, conv inputs in b.hist_* when `history`. Graph capturable once it
   // ran eagerly for `b` (pointer tables are built on first use).
+  // Optional `full_active_offset` (> 0 for compacted full-layer KV): logical_pos = *pos, active physical
+  // full-layer length = *pos - full_active_offset (0 => stock uncompacted behavior).
   void decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream,
-              const kernels::persona::PersonaDeviceTable* hooks = nullptr);
+              const kernels::persona::PersonaDeviceTable* hooks = nullptr,
+              std::int64_t full_active_offset = 0);
 
  private:
   const std::int64_t* block_table(const std::vector<const float*>& blocks);
