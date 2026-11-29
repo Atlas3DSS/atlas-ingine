@@ -24,6 +24,7 @@
 #include <limits>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -453,6 +454,71 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
           if (err) *err = "Schema B GPU vs CPU parity failed";
           return false;
         }
+      }
+
+      // Regression test for ChatServer/Scheduler worker threads calling a non-zero-device DeepSeekGpuBackend
+      // while the worker thread defaults to CUDA device 0 (reproduces #531 Attempt 2 cudaErrorInvalidResourceHandle).
+      int dev_count = 0;
+      (void)cudaGetDeviceCount(&dev_count);
+      DeepSeekGpuRuntimeConfig gb_worker = gb;
+      gb_worker.device_id = (dev_count > 1) ? 1 : 0;
+      DeepSeekGpuBackend be_worker(pack_b, rob, DeepSeekBackendProfileOptions{}, gb_worker);
+
+      bool worker_ok = false;
+      std::string worker_err;
+      std::thread worker([&]() {
+        try {
+          if (cudaSetDevice(0) != cudaSuccess) {
+            worker_err = "worker cudaSetDevice(0) failed";
+            return;
+          }
+          be_worker.reset_session();
+          std::vector<int32_t> gen_w;
+          be_worker.generate(pb, 4, sm, {}, [&](std::span<const int32_t> ts) {
+            gen_w.insert(gen_w.end(), ts.begin(), ts.end());
+            return true;
+          });
+          if (gen_w != gen_b) {
+            worker_err = "worker thread generate tokens mismatch";
+            return;
+          }
+          std::vector<float> got_w;
+          be_worker.evaluate_teacher_forced(
+              full_b, caps_b, false,
+              [&](const ingine::model::LogitStep& st) {
+                got_w.insert(got_w.end(), st.logits.begin(), st.logits.end());
+              });
+          for (size_t c = 0; c < caps_b.size(); ++c) {
+            auto cmp = compare_logit_distributions(
+                std::span<const float>(got_w.data() + c * 512ULL, 512ULL),
+                std::span<const float>(ref_b.data() + c * 512ULL, 512ULL));
+            if (!cmp.passed_cross_engine) {
+              worker_err = "worker thread logits parity failed";
+              return;
+            }
+          }
+          (void)be_worker.save_session_checkpoint(0);
+          auto sess = be_worker.create_session();
+          if (!sess) {
+            worker_err = "worker create_session returned null";
+            return;
+          }
+          sess->reset();
+          (void)be_worker.telemetry();
+          int dev_after = -1;
+          if (cudaGetDevice(&dev_after) != cudaSuccess || dev_after != 0) {
+            worker_err = "worker thread device was not restored to 0";
+            return;
+          }
+          worker_ok = true;
+        } catch (const std::exception& e) {
+          worker_err = std::string("worker exception: ") + e.what();
+        }
+      });
+      worker.join();
+      if (!worker_ok) {
+        if (err) *err = worker_err.empty() ? "worker thread binding check failed" : worker_err;
+        return false;
       }
     }
     rows.push_back({"prefill_decode_logits_parity", "pass", true, worst_cos,
