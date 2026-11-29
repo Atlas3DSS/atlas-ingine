@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import platform
 import re
 import resource
 import selectors
@@ -402,53 +403,59 @@ def extract_python_block(text: str) -> str | None:
 _SANDBOX_MAX_STDOUT_BYTES = 65536
 _SANDBOX_MAX_STDERR_BYTES = 16384
 
+_BPF_LD_W_ABS = 0x20
+_BPF_JMP_JEQ_K = 0x15
+_BPF_JMP_JGE_K = 0x35
+_BPF_RET_K = 0x06
+_SECCOMP_RET_KILL_PROCESS = 0x80000000
+_SECCOMP_RET_ALLOW = 0x7FFF0000
+_SECCOMP_RET_EPERM = 0x00050000 | 1  # EPERM == 1 on Linux
+_X32_SYSCALL_BIT = 0x40000000
+
+
+def build_no_task_seccomp_insns(arch: str) -> list[tuple[int, int, int, int]]:
+    """Build Linux seccomp-BPF instructions rejecting compat/x32 ABIs and task creation."""
+    if arch in ("x86_64", "AMD64"):
+        audit_arch = 0xC000003E  # AUDIT_ARCH_X86_64
+        blocked = (56, 57, 58, 59, 322, 435)  # clone, fork, vfork, execve, execveat, clone3
+        reject_x32 = True
+    elif arch in ("aarch64", "arm64"):
+        audit_arch = 0xC00000B7  # AUDIT_ARCH_AARCH64
+        blocked = (220, 221, 281, 435)  # clone, execve, execveat, clone3
+        reject_x32 = False
+    else:
+        raise RuntimeError(f"seccomp_unsupported_arch:{arch}")
+
+    insns: list[tuple[int, int, int, int]] = [
+        # Validate seccomp_data.arch (offset 4); kill on mismatch (blocks i386/compat).
+        (_BPF_LD_W_ABS, 0, 0, 4),
+        (_BPF_JMP_JEQ_K, 1, 0, audit_arch),
+        (_BPF_RET_K, 0, 0, _SECCOMP_RET_KILL_PROCESS),
+        # Load seccomp_data.nr (offset 0).
+        (_BPF_LD_W_ABS, 0, 0, 0),
+    ]
+    if reject_x32:
+        # On x86_64, x32 syscalls share AUDIT_ARCH_X86_64 with bit 0x40000000 set (seccomp(2)).
+        insns.append((_BPF_JMP_JGE_K, 0, 1, _X32_SYSCALL_BIT))
+        insns.append((_BPF_RET_K, 0, 0, _SECCOMP_RET_KILL_PROCESS))
+    n = len(blocked)
+    for i, nr in enumerate(blocked):
+        jt = n - i
+        insns.append((_BPF_JMP_JEQ_K, jt, 0, nr))
+    insns.append((_BPF_RET_K, 0, 0, _SECCOMP_RET_ALLOW))
+    insns.append((_BPF_RET_K, 0, 0, _SECCOMP_RET_EPERM))
+    return insns
+
+
 _SANDBOX_CHILD_RUNNER = r"""
 import ctypes
-import errno
 import io
 import json
-import platform
 import resource
 import struct
 import sys
 
-def _install_no_task_seccomp():
-    # Kernel-enforced seccomp-BPF filter disallowing child process/thread creation
-    # and execve/execveat so the sandbox stays strictly 1 single-threaded task,
-    # making RLIMIT_CPU and RLIMIT_AS exact aggregate sandbox bounds.
-    arch = platform.machine()
-    if arch in ("x86_64", "AMD64"):
-        audit_arch = 0xC000003E  # AUDIT_ARCH_X86_64
-        blocked = (56, 57, 58, 59, 322, 435)  # clone, fork, vfork, execve, execveat, clone3
-    elif arch in ("aarch64", "arm64"):
-        audit_arch = 0xC00000B7  # AUDIT_ARCH_AARCH64
-        blocked = (220, 221, 281, 435)  # clone, execve, execveat, clone3
-    else:
-        raise RuntimeError(f"seccomp_unsupported_arch:{arch}")
-
-    BPF_LD, BPF_W, BPF_ABS = 0x00, 0x00, 0x20
-    BPF_JMP, BPF_JEQ, BPF_K = 0x05, 0x10, 0x00
-    BPF_RET = 0x06
-    SECCOMP_RET_KILL_PROCESS = 0x80000000
-    SECCOMP_RET_ALLOW = 0x7FFF0000
-    SECCOMP_RET_ERRNO = 0x00050000 | (errno.EPERM & 0xFFFF)
-
-    # Load arch (offset 4 in struct seccomp_data) and kill on arch mismatch (prevents compat-syscall bypass).
-    insns = [
-        (BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
-        (BPF_JMP | BPF_JEQ | BPF_K, 1, 0, audit_arch),
-        (BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
-        # Load syscall nr (offset 0 in struct seccomp_data).
-        (BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
-    ]
-    n = len(blocked)
-    for i, nr in enumerate(blocked):
-        # Jump to EPERM return at end if equal; else fall through to next check.
-        jt = n - i
-        insns.append((BPF_JMP | BPF_JEQ | BPF_K, jt, 0, nr))
-    insns.append((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW))
-    insns.append((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO))
-
+def _install_seccomp_insns(insns):
     bpf_buf = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", c, jt, jf, k) for c, jt, jf, k in insns))
     class SockFprog(ctypes.Structure):
         _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
@@ -472,6 +479,7 @@ def _main():
     symbol = payload["symbol"]
     cases = payload["cases"]
     tuple_arg_index = payload.get("tuple_arg_index")
+    seccomp_insns = payload["seccomp_insns"]
 
     # Apply strict kernel resource limits and seccomp task-creation ban before candidate code runs.
     resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
@@ -479,7 +487,7 @@ def _main():
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
-    _install_no_task_seccomp()
+    _install_seccomp_insns(seccomp_insns)
 
     ns = {"__name__": "__candidate__"}
     cap_out = io.StringIO()
@@ -720,11 +728,17 @@ def run_isolated_python_tests(
             child_cases.append({"capacity": case["capacity"], "ops": case["ops"]})
         else:
             child_cases.append({"args": case["args"]})
+    try:
+        seccomp_insns = [list(x) for x in build_no_task_seccomp_insns(platform.machine())]
+    except RuntimeError as exc:
+        return {"passed": False, "refused": True, "error": f"os_isolation_unavailable:{exc}"}
+
     child_payload: dict[str, Any] = {
         "candidate_code": candidate_code,
         "mode": mode,
         "symbol": symbol,
         "cases": child_cases,
+        "seccomp_insns": seccomp_insns,
     }
     if "tuple_arg_index" in test_spec:
         child_payload["tuple_arg_index"] = test_spec["tuple_arg_index"]

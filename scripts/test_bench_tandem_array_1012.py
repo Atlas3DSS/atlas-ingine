@@ -6,9 +6,30 @@ from pathlib import Path
 
 from scripts.bench_tandem_array_1012 import (
     HARD_PROBLEMS,
+    build_no_task_seccomp_insns,
     run_isolated_python_tests,
     score_hard_problem,
 )
+
+
+def _eval_bpf(insns, nr: int, arch: int) -> int:
+    # Minimal classic-BPF evaluator over synthetic seccomp_data {nr (offset 0), arch (offset 4)}.
+    acc = 0
+    pc = 0
+    while 0 <= pc < len(insns):
+        code, jt, jf, k = insns[pc]
+        if code == 0x20:  # BPF_LD | BPF_W | BPF_ABS
+            acc = nr if k == 0 else (arch if k == 4 else 0)
+            pc += 1
+        elif code == 0x15:  # BPF_JMP | BPF_JEQ | BPF_K
+            pc += 1 + (jt if acc == k else jf)
+        elif code == 0x35:  # BPF_JMP | BPF_JGE | BPF_K
+            pc += 1 + (jt if (acc & 0xFFFFFFFF) >= (k & 0xFFFFFFFF) else jf)
+        elif code == 0x06:  # BPF_RET | BPF_K
+            return k
+        else:
+            raise AssertionError(f"unexpected BPF opcode {code:#x}")
+    raise AssertionError("BPF fell off end")
 
 
 class TestIsolatedScorer(unittest.TestCase):
@@ -163,6 +184,25 @@ class TestIsolatedScorer(unittest.TestCase):
         )
         res = run_isolated_python_tests(code, spec)
         self.assertTrue(res["passed"], res)
+
+    def test_x86_64_seccomp_policy_rejects_x32_and_compat_abi(self) -> None:
+        insns = build_no_task_seccomp_insns("x86_64")
+        AUDIT_ARCH_X86_64 = 0xC000003E
+        AUDIT_ARCH_I386 = 0x40000003
+        X32_BIT = 0x40000000
+        RET_KILL = 0x80000000
+        RET_ALLOW = 0x7FFF0000
+        RET_EPERM = 0x00050001
+        # Harmless synthetic x32 syscalls (getpid=39 | X32_BIT, clone=56 | X32_BIT) must be killed.
+        self.assertEqual(_eval_bpf(insns, 39 | X32_BIT, AUDIT_ARCH_X86_64), RET_KILL)
+        self.assertEqual(_eval_bpf(insns, 56 | X32_BIT, AUDIT_ARCH_X86_64), RET_KILL)
+        # Compat i386 arch must be killed even for harmless getpid (20).
+        self.assertEqual(_eval_bpf(insns, 20, AUDIT_ARCH_I386), RET_KILL)
+        # Native x86_64 task-creation / exec syscalls must return EPERM.
+        for nr in (56, 57, 58, 59, 322, 435):
+            self.assertEqual(_eval_bpf(insns, nr, AUDIT_ARCH_X86_64), RET_EPERM)
+        # Native x86_64 harmless getpid (39) must be allowed.
+        self.assertEqual(_eval_bpf(insns, 39, AUDIT_ARCH_X86_64), RET_ALLOW)
 
     def test_refuses_scoring_when_os_isolation_unavailable(self) -> None:
         spec = {"mode": "call", "symbol": "add", "cases": [{"args": [1, 2], "expected": 3}]}
