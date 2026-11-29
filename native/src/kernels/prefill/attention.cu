@@ -803,12 +803,12 @@ int pick_prefill_splits(const AttnParams& p, int grid_x) {
   if (max_s < 2) return 1;
   int dev = 0;
   cudaGetDevice(&dev);
-  static int cached_sm[32] = {};
-  int sm = (dev >= 0 && dev < 32) ? cached_sm[dev] : 0;
+  static std::atomic<int> cached_sm[32]{};
+  int sm = (dev >= 0 && dev < 32) ? cached_sm[dev].load(std::memory_order_relaxed) : 0;
   if (sm <= 0) {
     cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev);
     if (sm <= 0) sm = 80;
-    if (dev >= 0 && dev < 32) cached_sm[dev] = sm;
+    if (dev >= 0 && dev < 32) cached_sm[dev].store(sm, std::memory_order_relaxed);
   }
   const int base_ctas = grid_x * kKvHeads;
   const float base_cost = float((base_ctas + sm - 1) / sm);
@@ -824,6 +824,8 @@ int pick_prefill_splits(const AttnParams& p, int grid_x) {
   return (best_cost <= base_cost * 0.92f) ? best_s : 1;
 }
 
+std::atomic<uint64_t> g_split_dispatches{0};
+
 template <int KV_FMT, bool EXPLICIT>
 void launch(const AttnParams& p, cudaStream_t stream) {
   const int grid_x = (GQA * p.T + BR - 1) / BR;
@@ -831,6 +833,7 @@ void launch(const AttnParams& p, cudaStream_t stream) {
   const bool optin = current_max_smem_optin() >= int(sizeof(Smem<2>));
   if constexpr (!EXPLICIT) {
     if (nsplits > 1) {
+      g_split_dispatches.fetch_add(1, std::memory_order_relaxed);
       const dim3 grid(grid_x, kKvHeads, nsplits);
       if (optin) {
         static std::atomic<uint32_t> attr_done_sp{0};
@@ -1158,6 +1161,8 @@ void attention(const AttnParams& p, cudaStream_t stream) {
     else launch<0, false>(p, stream);
   }
 }
+
+uint64_t attention_split_dispatches() { return g_split_dispatches.load(std::memory_order_relaxed); }
 
 void ring_gather(const ActT* k_ring, const ActT* v_ring, const int64_t* ring_pos, int pos0, int T,
                  ActT* k_rows, ActT* v_rows, int* kpos, int kpos_rows, cudaStream_t stream) {

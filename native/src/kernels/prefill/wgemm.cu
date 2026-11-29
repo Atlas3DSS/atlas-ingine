@@ -313,8 +313,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
       const float s = sc[nt][kk];
       if constexpr (FMT == FMT_NVFP4) {
         // elements 2c, 2c+1 (byte c) and 8 + 2c, +1 (byte 4 + c) of the k16 group; register-only E2M1 decode
-        // via __byte_perm + __half22float2 eliminates SMEM lut bank conflicts with bit-exact FP32 values.
-        const float sf = s * factor;
+        // via __byte_perm + __half22float2 eliminates SMEM lut bank conflicts while preserving exact (q * s) * factor order.
         const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
         const uint32_t b0 = (wd.x >> (8 * c)) & 0xffu, b1 = (wd.y >> (8 * c)) & 0xffu;
         const uint32_t sel0 = ((b0 & 7u) << 4) | (((b0 >> 4) & 7u) << 12);
@@ -323,8 +322,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         const uint32_t h1 = __byte_perm(0x3E3C3800u, 0x46444240u, sel1) | ((b1 & 0x08u) << 12) | ((b1 & 0x80u) << 24);
         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
-        b[kk][nt][0] = pack_bf16x2(f0.x * sf, f0.y * sf);
-        b[kk][nt][1] = pack_bf16x2(f1.x * sf, f1.y * sf);
+        b[kk][nt][0] = pack_bf16x2(__fmul_rn(__fmul_rn(f0.x, s), factor), __fmul_rn(__fmul_rn(f0.y, s), factor));
+        b[kk][nt][1] = pack_bf16x2(__fmul_rn(__fmul_rn(f1.x, s), factor), __fmul_rn(__fmul_rn(f1.y, s), factor));
       } else if constexpr (FMT == FMT_MXFP8) {
         const uint4 q = *reinterpret_cast<const uint4*>(ws + row * C::WSTRIDE + kc);
         const uint32_t w0 = (c >> 1) ? q.y : q.x, w1 = (c >> 1) ? q.w : q.z;

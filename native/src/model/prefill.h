@@ -98,7 +98,6 @@ class Prefiller {
   int *counts_, *tiles_n_, *pair_token_, *pair_dst_;
   int4* tiles_;
   ActT *act_, *down_, *moe_sum_, *exl3_scratch_, *exl3_a_rot_;
-  ActT* rel_proj_t_[LAYERS]{};  // [1024, 16] ActT transpose of layer.rel_proj for Tensor Core rel_logits GEMM
   ActT* wscratch_;  // dequantized FP8 rows of wproj / wo (dense_fp8)
   float* logits_weak_ = nullptr;    // [UNPADDED_VOCAB] scratch when loopcd_mode_ == LogitsAdaptive
   float* loopcd_reduce_ = nullptr;  // [kLoopCdReduceFloatsPerRow] scratch when loopcd_mode_ == LogitsAdaptive

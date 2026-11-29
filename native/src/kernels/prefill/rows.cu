@@ -324,15 +324,6 @@ __global__ void __launch_bounds__(ROW_T) gate_apply_kernel(const float* __restri
   store_bf16x4(out + off, {y[0] * r * w4.x, y[1] * r * w4.y, y[2] * r * w4.z, y[3] * r * w4.w});
 }
 
-__global__ void transpose_f32_to_act_kernel(const float* __restrict__ src, int rows, int cols,
-                                            uint16_t* __restrict__ dst) {
-  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  const int tot = rows * cols;
-  if (idx >= tot) return;
-  const int r = idx / cols, c = idx % cols;
-  dst[size_t(c) * rows + r] = f2bf_bits(src[size_t(r) * cols + c]);
-}
-
 // ---- misc
 
 __global__ void widen_kernel(const int32_t* __restrict__ in, int T, int64_t* __restrict__ out, int32_t negative_as) {
@@ -501,13 +492,6 @@ void gate_inputs(const GateRows& rows, int G, int T, ActT* gin, cudaStream_t str
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,
                 ActT* out, cudaStream_t stream) {
   gate_apply_kernel<<<T, ROW_T, 0, stream>>>(h, msg, f, g, norm_w, reinterpret_cast<uint16_t*>(out));
-}
-
-void transpose_f32_to_act(const float* src, int rows, int cols, ActT* dst, cudaStream_t stream) {
-  const int tot = rows * cols;
-  if (tot <= 0) return;
-  transpose_f32_to_act_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(src, rows, cols,
-                                                                     reinterpret_cast<uint16_t*>(dst));
 }
 
 void widen_ids(const int32_t* in, int T, int64_t* out, int32_t negative_as, cudaStream_t stream) {

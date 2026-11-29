@@ -398,19 +398,19 @@ std::vector<T> tile_experts_to_E(const std::vector<T>& src) {
   return out;
 }
 
-// Mixed-format (one projection EXL3, one non-EXL3) regression for #1008:
-// Both prefill.cpp and batch_engine.cpp route with moe_tr=32 whenever either w13 or w2 is EXL3, while
-// moe_tile_rows(T) may select 128 (T > 512 by default, or INGINE_MOE_TILE_ROWS=128 at any T).
-// Uses adversarial top-8 routing [0..6, 7 + t % 121] so tiles_n exceeds moe_max_tiles(T, 128)
-// (e.g. 149 > 136 at T=128, 275 > 172 at T=700) and pre-poisons outputs to catch any omitted tiles.
-bool run_mixed_exl3_tile32(Rng& rng, int fmt13, int fmt2, int T) {
+// Mixed-format (one projection EXL3, one non-EXL3) regression:
+// When prod_tr == false, forces tile_rows=32 (original #1008 regression ensuring tiles_n > moe_max_tiles(T, 128)).
+// When prod_tr == true, uses production pk::moe_tile_rows_for_layer(T, true) + EXL3 pre-rotate buffer to verify
+// boundary T=511/512 in both mixed directions on both high-SMEM (>=90 KiB -> TM=32/64) and low-SMEM (<90 KiB -> TM=32).
+bool run_mixed_exl3(Rng& rng, int fmt13, int fmt2, int T, bool prod_tr = false) {
   static constexpr const char* kFmtName[6] = {"NVFP4", "MXFP8", "ATLAS2", "ATLAS3", "EXL3_2", "EXL3_3"};
   const bool exl13 = fmt13 == 4 || fmt13 == 5;
   const bool exl2 = fmt2 == 4 || fmt2 == 5;
   const bool has_f13 = fmt13 != 1 && !exl13;
   const bool has_f2 = fmt2 != 1 && !exl2;
-  std::printf("-- mixed %s -> %s (tile_rows=32, default=%d), T=%d\n", kFmtName[fmt13], kFmtName[fmt2],
-              pk::moe_tile_rows(T), T);
+  const int tr = prod_tr ? pk::moe_tile_rows_for_layer(T, true) : 32;
+  std::printf("-- mixed %s -> %s (%s tile_rows=%d, default=%d), T=%d\n", kFmtName[fmt13], kFmtName[fmt2],
+              prod_tr ? "prod" : "forced32", tr, pk::moe_tile_rows(T), T);
 
   const Mat w13 = make_mat(rng, fmt13, 2 * I, H), w2 = make_mat(rng, fmt2, H, I);
   std::vector<int> h_idx(size_t(T) * TOPK), h_counts(E, 0);
@@ -445,11 +445,11 @@ bool run_mixed_exl3_tile32(Rng& rng, int fmt13, int fmt2, int T) {
   // Pre-poison act and down with large finite sentinels so any uncomputed tile fails loudly.
   const uint16_t poison = bf16_bits(1024.0f);
   DeviceArray<uint16_t> d_x(x), act(std::vector<uint16_t>(size_t(T) * TOPK * I, poison)),
-      down(std::vector<uint16_t>(size_t(T) * TOPK * H, poison));
+      down(std::vector<uint16_t>(size_t(T) * TOPK * H, poison)),
+      exl3_rot(std::vector<uint16_t>(size_t(T) * TOPK * H, poison));
 
   const pk::MoeWork wk{counts.get(), tiles_n.get(), tiles.get(), pair_token.get(), pair_dst.get()};
-  constexpr int kTr = 32;
-  pk::moe_route(d_idx.get(), T, wk, nullptr, kTr);
+  pk::moe_route(d_idx.get(), T, wk, nullptr, tr);
 
   pk::MoeExperts ex;
   ex.fmt = fmt13;
@@ -463,7 +463,8 @@ bool run_mixed_exl3_tile32(Rng& rng, int fmt13, int fmt2, int T) {
   ex.w13_rout = exl13 ? static_cast<const void*>(rout13.get()) : nullptr;
   ex.w2_rout = exl2 ? static_cast<const void*>(rout2.get()) : nullptr;
   ex.exl3_scratch = reinterpret_cast<ingine::ActT*>(down.get());
-  ex.tile_rows = kTr;
+  ex.exl3_a_rot = prod_tr ? reinterpret_cast<ingine::ActT*>(exl3_rot.get()) : nullptr;
+  ex.tile_rows = tr;
 
   pk::moe_gate_up(ex, reinterpret_cast<const ingine::ActT*>(d_x.get()), T, wk,
                   reinterpret_cast<ingine::ActT*>(act.get()), nullptr);
@@ -479,8 +480,9 @@ bool run_mixed_exl3_tile32(Rng& rng, int fmt13, int fmt2, int T) {
 
   const int nt = tiles_n.download()[0];
   const int mt128 = pk::moe_max_tiles(T, 128);
-  bool ok = nt > mt128;
-  std::printf("%s mixed route: tiles=%d (> moe_max_tiles(%d, 128)=%d)\n", ok ? "PASS" : "FAIL", nt, T, mt128);
+  bool ok = prod_tr ? (nt > 0 && nt <= pk::moe_max_tiles(T, tr)) : (nt > mt128);
+  std::printf("%s mixed route: tiles=%d (tr=%d, moe_max_tiles(%d, %d)=%d)\n", ok ? "PASS" : "FAIL", nt, tr, T, tr,
+              pk::moe_max_tiles(T, tr));
 
   const auto tl = tiles.download();
   const auto ptok = pair_token.download();
@@ -544,12 +546,111 @@ bool run_mixed_exl3_tile32(Rng& rng, int fmt13, int fmt2, int T) {
   return ok;
 }
 
+// Verify shared tile-row clamp across low-SMEM (<90000 B: Pascal/Turing) and high-SMEM (>=90000 B) devices.
+bool test_tile_rows_clamp() {
+  bool ok = true;
+  for (int smem : {49152, 65536, 89999}) {
+    for (int T : {1, 511, 512, 513, 2048}) {
+      for (bool has_exl3 : {false, true}) {
+        const int tr = pk::moe_tile_rows_for_smem(T, has_exl3, smem);
+        if (tr != 32) {
+          std::printf("FAIL tile_rows_clamp(smem=%d, T=%d, exl3=%d): got %d expected 32\n", smem, T, int(has_exl3), tr);
+          ok = false;
+        }
+      }
+    }
+  }
+  const bool no_exl3_env = !std::getenv("INGINE_EXL3_TILE_ROWS");
+  if (no_exl3_env) {
+    for (int smem : {90000, 98304, 101376}) {
+      if (pk::moe_tile_rows_for_smem(511, true, smem) != 32 || pk::moe_tile_rows_for_smem(512, true, smem) != 64) {
+        std::printf("FAIL tile_rows_clamp(high smem=%d): T=511->%d T=512->%d\n", smem,
+                    pk::moe_tile_rows_for_smem(511, true, smem), pk::moe_tile_rows_for_smem(512, true, smem));
+        ok = false;
+      }
+    }
+  }
+  std::printf("%s tile_rows_clamp (low-SMEM <90000B + T=511/512 boundary)\n", ok ? "PASS" : "FAIL");
+  return ok;
+}
+
+// Regression for NVFP4 (q * s) * factor product order on wgemm_kernel:
+// E2M1 = 1.5 (code 3), E4M3 = 1.375 (0x3b), FP32 factor bits 0x3b56c9b2 -> packed BF16 0x3bde for (q*s)*factor
+// vs 0x3bdd for q*(s*factor). Exercises the live GPU wgemm_kernel<FMT_NVFP4, Down> with act[0]=1.0, act[1..]=0.
+bool test_nvfp4_product_order_witness() {
+  constexpr uint32_t kFactorBits = 0x3b56c9b2u;
+  float fac = 0.f;
+  std::memcpy(&fac, &kFactorBits, sizeof(fac));
+  const float q = 1.5f, s = 1.375f;
+  const uint16_t exp_bits = bf16_bits((q * s) * fac);
+#if !INGINE_ACT_FP16
+  if (exp_bits != 0x3bdeu || bf16_bits(q * (s * fac)) != 0x3bddu) {
+    std::printf("FAIL nvfp4_product_order host witness sanity: (q*s)*f=0x%04x q*(s*f)=0x%04x\n", exp_bits,
+                bf16_bits(q * (s * fac)));
+    return false;
+  }
+#endif
+  constexpr int T = 16;  // > 8 so moe_down dispatches wgemm_kernel (not decode_v70)
+  std::vector<int> h_idx(size_t(T) * TOPK), h_counts(E, 0);
+  for (int t = 0; t < T; ++t) {
+    for (int k = 0; k < TOPK; ++k) {
+      h_idx[size_t(t) * TOPK + k] = k;
+      ++h_counts[k];
+    }
+  }
+  std::vector<uint16_t> h_act(size_t(T) * TOPK * I, 0);
+  const uint16_t one_bits = bf16_bits(1.0f);
+  for (int p = 0; p < T * TOPK; ++p) h_act[size_t(p) * I] = one_bits;
+
+  // Expert 0..7 weights: row 0..H-1 col 0 has E2M1 code 3 (1.5), cols 1..I-1 are 0; block scale 0 is 0x3b (1.375).
+  std::vector<uint8_t> h_codes(size_t(E) * H * (I / 2), 0);
+  std::vector<uint8_t> h_scales(size_t(E) * H * (I / 16), 0);
+  std::vector<float> h_factors(E, fac);
+  for (int e = 0; e < TOPK; ++e) {
+    for (int r = 0; r < H; ++r) {
+      h_codes[(size_t(e) * H + r) * (I / 2) + 0] = 0x03u;  // col 0 = code 3 (1.5), col 1 = code 0 (0.0)
+      h_scales[(size_t(e) * H + r) * (I / 16) + 0] = 0x3bu;  // E4M3FN 1.375
+    }
+  }
+
+  DeviceArray<int> d_idx(h_idx), counts(h_counts), tiles_n(1), pair_token(size_t(T) * TOPK),
+      pair_dst(size_t(T) * TOPK);
+  DeviceArray<int4> tiles(pk::moe_tiles_capacity(T));
+  DeviceArray<uint8_t> d_codes(h_codes), d_scales(h_scales);
+  DeviceArray<float> d_factors(h_factors);
+  DeviceArray<uint16_t> d_act(h_act), d_down(std::vector<uint16_t>(size_t(T) * TOPK * H, 0));
+
+  const pk::MoeWork wk{counts.get(), tiles_n.get(), tiles.get(), pair_token.get(), pair_dst.get()};
+  const int tr = pk::moe_tile_rows(T);
+  pk::moe_route(d_idx.get(), T, wk, nullptr, tr);
+
+  pk::MoeExperts ex;
+  ex.fmt = 0;
+  ex.w2_fmt = 0;
+  ex.w2 = d_codes.get();
+  ex.w2_scale = d_scales.get();
+  ex.w2_factor = d_factors.get();
+  ex.tile_rows = tr;
+  pk::moe_down(ex, reinterpret_cast<const ingine::ActT*>(d_act.get()), T, wk,
+               reinterpret_cast<ingine::ActT*>(d_down.get()), nullptr);
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+
+  const auto got = d_down.download();
+  const uint16_t got_bits = got[0];
+  const bool ok = (got_bits == exp_bits);
+  std::printf("%s nvfp4_product_order witness (1.5*1.375)*0x3b56c9b2: got=0x%04x expected=0x%04x\n",
+              ok ? "PASS" : "FAIL", got_bits, exp_bits);
+  return ok;
+}
+
 }  // namespace
 
 int main() {
   if (skip_without_gpu()) return kSkip;
   Rng rng(77);
   bool ok = true;
+  ok &= test_tile_rows_clamp();
+  ok &= test_nvfp4_product_order_witness();
   ok &= run(rng, 0, 200);
   ok &= run(rng, 1, 200);
   ok &= run(rng, 2, 200);
@@ -570,13 +671,18 @@ int main() {
   ok &= run(rng, 5, 200);
   ok &= run(rng, 4, 700);
   ok &= run(rng, 5, 700);
-  // Mixed EXL3 + non-EXL3 directions with tile_rows=32 under both T=128 (INGINE_MOE_TILE_ROWS=128) and T=700 (default 128).
-  ok &= run_mixed_exl3_tile32(rng, 5, 0, 128);  // EXL3_3 -> NVFP4 (149 tiles > 136)
-  ok &= run_mixed_exl3_tile32(rng, 0, 5, 128);  // NVFP4 -> EXL3_3 (149 tiles > 136)
-  ok &= run_mixed_exl3_tile32(rng, 4, 3, 128);  // EXL3_2 -> ATLAS3 (149 tiles > 136)
-  ok &= run_mixed_exl3_tile32(rng, 3, 4, 128);  // ATLAS3 -> EXL3_2 (149 tiles > 136)
-  ok &= run_mixed_exl3_tile32(rng, 5, 0, 700);  // EXL3_3 -> NVFP4 (275 tiles > 172, default tr=128)
-  ok &= run_mixed_exl3_tile32(rng, 0, 5, 700);  // NVFP4 -> EXL3_3 (275 tiles > 172, default tr=128)
+  // Mixed EXL3 + non-EXL3 directions with forced tile_rows=32 under T=128 and T=700 (#1008).
+  ok &= run_mixed_exl3(rng, 5, 0, 128, false);  // EXL3_3 -> NVFP4 (149 tiles > 136)
+  ok &= run_mixed_exl3(rng, 0, 5, 128, false);  // NVFP4 -> EXL3_3 (149 tiles > 136)
+  ok &= run_mixed_exl3(rng, 4, 3, 128, false);  // EXL3_2 -> ATLAS3 (149 tiles > 136)
+  ok &= run_mixed_exl3(rng, 3, 4, 128, false);  // ATLAS3 -> EXL3_2 (149 tiles > 136)
+  ok &= run_mixed_exl3(rng, 5, 0, 700, false);  // EXL3_3 -> NVFP4 (275 tiles > 172, default tr=128)
+  ok &= run_mixed_exl3(rng, 0, 5, 700, false);  // NVFP4 -> EXL3_3 (275 tiles > 172, default tr=128)
+  // Mixed EXL3 + NVFP4 both directions via production tile-row selection at boundary T=511 and T=512 (#1034).
+  ok &= run_mixed_exl3(rng, 5, 0, 511, true);   // EXL3_3 -> NVFP4 at T=511 (prod TM=32)
+  ok &= run_mixed_exl3(rng, 0, 5, 511, true);   // NVFP4 -> EXL3_3 at T=511 (prod TM=32)
+  ok &= run_mixed_exl3(rng, 5, 0, 512, true);   // EXL3_3 -> NVFP4 at T=512 (prod TM=64 on >=90K, TM=32 on <90K)
+  ok &= run_mixed_exl3(rng, 0, 5, 512, true);   // NVFP4 -> EXL3_3 at T=512 (prod TM=64 on >=90K, TM=32 on <90K)
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

@@ -89,7 +89,6 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   kpos_ = i32(kpos_rows_);
   bounds_ = static_cast<int4*>(alloc(std::size_t(kpos_rows_ / pk::kAttnKeyTile) * sizeof(int4)));
   g16_ = bf16(C * GATE_RANK);
-  for (int l = 0; l < LAYERS; ++l) rel_proj_t_[l] = bf16(std::size_t(REL_EXTENT) * D_REL);
   wscratch_ = (w.dense_fp8 || w.attn_q5_k || w.dense_q8)
                   ? bf16(std::max(std::size_t(PROJ_ROWS_FULL) * H, std::size_t(H) * HEADS * HEAD_DIM))
                   : nullptr;
@@ -211,9 +210,6 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   gpre_ = at_f32(off_gpre);
 
   for (auto& b : storage_) b.fill(0);  // e.g. gathered sliding rows past ring + chunk: never keys, kept finite
-  for (int l = 0; l < LAYERS; ++l) {
-    pk::transpose_f32_to_act(f32p(w.layers[l].rel_proj), D_REL, REL_EXTENT, rel_proj_t_[l], stream_);
-  }
 }
 
 Prefiller::~Prefiller() = default;
@@ -249,22 +245,9 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   const float* mlp_w = f32p(abl_.mlp_w);
   ActT* tap_out = taps ? static_cast<ActT*>(taps->data) : nullptr;
 
-  static const bool use_rel_tc = [] {
-    const char* e = std::getenv("INGINE_PREFILL_REL_TC");
-    if (e && std::strcmp(e, "0") == 0) return false;
-    if (e && std::strcmp(e, "1") == 0) return true;
-    // Default ON on BF16 Tensor Core GPUs (sm_80+); default OFF on FP16 Volta to preserve strict bit-exactness.
-    return !INGINE_ACT_FP16;
-  }();
   static const bool use_exl3_prerot = [] {
     const char* e = std::getenv("INGINE_EXL3_PREROT");
     return !(e && std::strcmp(e, "0") == 0);
-  }();
-  static const int exl3_tr_override = [] {
-    const char* e = std::getenv("INGINE_EXL3_TILE_ROWS");
-    if (!e || e[0] == '\0') return 0;
-    const int v = std::atoi(e);
-    return (v == 32 || v == 64 || v == 128) ? v : 0;
   }();
 
   static const bool prof_on = [] {
@@ -547,11 +530,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     pk::conv_state_update(st.conv_v_at(v), proj_ + SEG_BEGIN[SEG_V], R, T, KV_DIM, s);
     prof_end(PS_ATTN_PREP);
     prof_begin();
-    if (use_rel_tc && T >= 16) {
-      gemm_->run(rel16_, D_REL, rel_proj_t_[l], D_REL, rel_, REL_EXTENT, false, T * HEADS, REL_EXTENT, D_REL, s);
-    } else {
-      pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
-    }
+    pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
     prof_end(PS_REL_LOGITS);
     if (layer.full && attn_split_max_ > 0) {
       at.split_o = attn_split_o_;
@@ -608,9 +587,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     else pk::moe_topk(router_logits_, f32p(layer.router_bias), T, idx_, wts_, counts_, s);
     const Experts& ex = layer.experts;
     const bool exl13 = is_exl3(ex.w13_fmt), exl2 = is_exl3(ex.w2_fmt);
-    const int exl3_default_tr = (T >= 512) ? 64 : 32;
-    const int moe_tr = (exl13 || exl2) ? (exl3_tr_override > 0 ? exl3_tr_override : exl3_default_tr)
-                                       : pk::moe_tile_rows(T);
+    const int moe_tr = pk::moe_tile_rows_for_layer(T, exl13 || exl2);
     const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_};
     pk::moe_route(idx_, T, work, s, moe_tr);
     prof_end(PS_ROUTER_ROUTE);

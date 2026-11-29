@@ -137,6 +137,9 @@ struct AttnParams {
 // (exact products), probabilities in FP16 (scaled by 2^15) times FP16 values (exact for BF16/E4M3 values in
 // range), FP32 accumulation; FP32 softmax statistics.
 void attention(const AttnParams& p, cudaStream_t stream);
+// Monotonic count of Split-K (nsplits > 1) prefill attention dispatches in this process (diagnostics/tests).
+#define INGINE_HAS_ATTENTION_SPLIT_DISPATCHES 1
+uint64_t attention_split_dispatches();
 
 // ----------------------------------------------------------------------------------------- convolutions
 
@@ -164,9 +167,6 @@ void gate_inputs(const GateRows& rows, int G, int T, ActT* gin, cudaStream_t str
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,
                 ActT* out, cudaStream_t stream);
 
-// Transpose + cast FP32 [rows, cols] -> ActT [cols, rows] (used once at init for Tensor Core rel_logits GEMM).
-void transpose_f32_to_act(const float* src, int rows, int cols, ActT* dst, cudaStream_t stream);
-
 // ------------------------------------------------------------------------------------------------- MoE
 
 struct MoeWork {
@@ -177,7 +177,10 @@ struct MoeWork {
   int* pair_dst = nullptr;    // [T * 8] t * 8 + slot of each expert-sorted pair
 };
 // (token, expert) pairs per grouped-GEMM tile: 32 for small chunks (few pairs per expert: deeper weight
-// prefetch), 128 otherwise. INGINE_MOE_TILE_ROWS (32 or 128) overrides it (benchmarks).
+// prefetch), 128 otherwise (64 for EXL3 at T >= 512 on >=90 KiB opt-in SMEM devices). Low-SMEM devices
+// (<90000 B opt-in, Pascal/Turing) always clamp to 32 before routing so mixed EXL3/non-EXL3 layers obey wgemm.cu.
+int moe_tile_rows_for_smem(int T, bool has_exl3, int max_smem_optin);
+int moe_tile_rows_for_layer(int T, bool has_exl3);
 int moe_tile_rows(int T);
 inline int moe_max_tiles(int T, int tile_rows = 0) {
   const int tr = tile_rows > 0 ? tile_rows : moe_tile_rows(T);
