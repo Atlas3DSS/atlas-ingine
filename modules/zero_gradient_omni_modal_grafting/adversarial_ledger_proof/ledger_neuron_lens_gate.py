@@ -33,6 +33,7 @@ import secrets
 import shlex
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -506,9 +507,28 @@ def _split_safe_relpath(rel_path: str) -> Tuple[str, ...]:
     return parts
 
 
+class IncompleteRollbackError(RuntimeError):
+    """Raised when a staging failure also encounters a rollback restore error; recovery backups are retained."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        affected_paths: Sequence[str],
+        retained_backups: Sequence[str],
+        primary_error: Exception,
+        rollback_errors: Sequence[str],
+    ) -> None:
+        super().__init__(message)
+        self.affected_paths = list(affected_paths)
+        self.retained_backups = list(retained_backups)
+        self.primary_error = primary_error
+        self.rollback_errors = list(rollback_errors)
+
+
 def _open_root_dir_fd(root: Path) -> int:
-    """Open an existing root directory with O_DIRECTORY | O_CLOEXEC."""
-    return os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    """Open an existing non-symlink root directory with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC."""
+    return os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
 
 
 def _walk_dir_fd(
@@ -559,14 +579,15 @@ def _walk_dir_fd(
         raise
 
 
-def _read_regular_file_nofollow(root: Path, rel_path: str) -> bytes:
+def _read_regular_file_nofollow(root: Path, rel_path: str, *, root_fd: Optional[int] = None) -> bytes:
     """Read exact bytes of a regular file strictly inside root via O_NOFOLLOW dir_fd traversal."""
     parts = _split_safe_relpath(rel_path)
-    root_fd = _open_root_dir_fd(root)
+    owned_root = root_fd is None
+    rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
     parent_fd = -1
     file_fd = -1
     try:
-        parent_fd, _ = _walk_dir_fd(root_fd, parts[:-1], create=False)
+        parent_fd, _ = _walk_dir_fd(rfd, parts[:-1], create=False)
         file_fd = os.open(
             parts[-1],
             os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -587,20 +608,29 @@ def _read_regular_file_nofollow(root: Path, rel_path: str) -> bytes:
             os.close(file_fd)
         if parent_fd >= 0:
             os.close(parent_fd)
-        os.close(root_fd)
+        if owned_root:
+            os.close(rfd)
 
 
-def _list_dir_nofollow(root: Path, rel_path: Optional[str], *, show_all: bool = False, long_fmt: bool = False) -> str:
+def _list_dir_nofollow(
+    root: Path,
+    rel_path: Optional[str],
+    *,
+    show_all: bool = False,
+    long_fmt: bool = False,
+    root_fd: Optional[int] = None,
+) -> str:
     """List directory or regular file strictly inside root via O_NOFOLLOW dir_fd (read-only, no subprocess)."""
-    root_fd = _open_root_dir_fd(root)
+    owned_root = root_fd is None
+    rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
     parent_fd = -1
     target_fd = -1
     try:
         if rel_path is None:
-            target_fd = os.dup(root_fd)
+            target_fd = os.dup(rfd)
         else:
             parts = _split_safe_relpath(rel_path)
-            parent_fd, _ = _walk_dir_fd(root_fd, parts[:-1], create=False)
+            parent_fd, _ = _walk_dir_fd(rfd, parts[:-1], create=False)
             st = os.lstat(parts[-1], dir_fd=parent_fd)
             if stat.S_ISLNK(st.st_mode):
                 raise ValueError(f"Symlink rejected: {rel_path!r}")
@@ -627,7 +657,8 @@ def _list_dir_nofollow(root: Path, rel_path: Optional[str], *, show_all: bool = 
             os.close(target_fd)
         if parent_fd >= 0:
             os.close(parent_fd)
-        os.close(root_fd)
+        if owned_root:
+            os.close(rfd)
 
 
 def _search_workspace_nofollow(
@@ -639,11 +670,13 @@ def _search_workspace_nofollow(
     fixed_strings: bool = False,
     line_number: bool = False,
     files_only: bool = False,
+    root_fd: Optional[int] = None,
 ) -> str:
     """Confined read-only text search inside root via O_NOFOLLOW dir_fd traversal (no subprocess)."""
     flags = re.IGNORECASE if ignore_case else 0
     rx = re.compile(re.escape(pattern) if fixed_strings else pattern, flags)
-    root_fd = _open_root_dir_fd(root)
+    owned_root = root_fd is None
+    rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
     out_lines: List[str] = []
 
     def _scan_file_fd(dir_fd: int, name: str, rel_display: str) -> None:
@@ -702,11 +735,11 @@ def _search_workspace_nofollow(
     try:
         budget = [4096]
         if not rel_paths:
-            _walk_search(root_fd, "", budget)
+            _walk_search(rfd, "", budget)
         else:
             for rp in rel_paths:
                 parts = _split_safe_relpath(rp)
-                pfd, _ = _walk_dir_fd(root_fd, parts[:-1], create=False)
+                pfd, _ = _walk_dir_fd(rfd, parts[:-1], create=False)
                 try:
                     leaf = parts[-1]
                     st = os.lstat(leaf, dir_fd=pfd)
@@ -724,18 +757,185 @@ def _search_workspace_nofollow(
                     os.close(pfd)
         return "".join(out_lines)
     finally:
-        os.close(root_fd)
+        if owned_root:
+            os.close(rfd)
 
 
-def _stage_bundle_atomic_nofollow(root: Path, files: Sequence[MaterializedFile]) -> List[str]:
+def _parse_git_index_entries(index_bytes: bytes) -> Dict[str, Tuple[int, int]]:
+    """Read-only parser for Git index v2/v3 returning {rel_path: (mtime_sec, file_size)}."""
+    if len(index_bytes) < 12 or index_bytes[:4] != b"DIRC":
+        return {}
+    version, num_entries = struct.unpack(">II", index_bytes[4:12])
+    if version not in (2, 3):
+        return {}
+    out: Dict[str, Tuple[int, int]] = {}
+    pos = 12
+    for _ in range(num_entries):
+        if pos + 62 > len(index_bytes):
+            break
+        _cs, _cn, mtime_s, _mn, _dev, _ino, _mode, _uid, _gid, fsize = struct.unpack(
+            ">IIIIIIIIII", index_bytes[pos : pos + 40]
+        )
+        flags = struct.unpack(">H", index_bytes[pos + 60 : pos + 62])[0]
+        entry_start = pos
+        pos += 62
+        if version >= 3 and (flags & 0x4000):
+            pos += 2
+        nul = index_bytes.find(b"\x00", pos)
+        if nul < 0:
+            break
+        rel_name = index_bytes[pos:nul].decode("utf-8", errors="replace")
+        out[rel_name] = (mtime_s, fsize)
+        entry_len = (nul - entry_start) + 1
+        pad = (8 - (entry_len % 8)) % 8
+        pos = nul + 1 + pad
+    return out
+
+
+def _inspect_git_readonly_nofollow(root: Path, subcmd: str, sub_args: Sequence[str], *, root_fd: Optional[int] = None) -> str:
+    """OS-confined, zero-subprocess read-only Git inspector using root-anchored O_NOFOLLOW fds.
+
+    Never opens `.git/config` and never spawns `/usr/bin/git` on untrusted repositories.
+    Supports: `status`, `branch`, `rev-parse` read-only forms.
+    """
+    owned_root = root_fd is None
+    rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
+    git_fd = -1
+    try:
+        git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=rfd)
+
+        def _read_git_rel(rel: str) -> bytes:
+            return _read_regular_file_nofollow(root, rel, root_fd=git_fd)
+
+        head_raw = _read_git_rel("HEAD").decode("utf-8", errors="replace").strip()
+        branch_name = head_raw[len("ref: refs/heads/") :].strip() if head_raw.startswith("ref: refs/heads/") else ""
+
+        def _resolve_head_sha() -> str:
+            if head_raw.startswith("ref: "):
+                ref_rel = head_raw[5:].strip()
+                try:
+                    return _read_git_rel(ref_rel).decode("utf-8", errors="replace").strip()
+                except FileNotFoundError:
+                    try:
+                        packed = _read_git_rel("packed-refs").decode("utf-8", errors="replace")
+                        for ln in packed.splitlines():
+                            if ln and not ln.startswith(("#", "^")):
+                                parts_p = ln.split()
+                                if len(parts_p) >= 2 and parts_p[1] == ref_rel:
+                                    return parts_p[0]
+                    except FileNotFoundError:
+                        pass
+                    raise FileNotFoundError(f"Unborn or missing ref: {ref_rel}")
+            return head_raw
+
+        if subcmd == "rev-parse":
+            if list(sub_args) == ["--is-inside-work-tree"]:
+                return "true\n"
+            if list(sub_args) == ["--abbrev-ref", "HEAD"]:
+                return (branch_name or "HEAD") + "\n"
+            if list(sub_args) == ["HEAD"]:
+                return _resolve_head_sha() + "\n"
+            if list(sub_args) == ["--short", "HEAD"]:
+                return _resolve_head_sha()[:7] + "\n"
+            raise ValueError(f"Unsupported confined rev-parse form: {sub_args!r}")
+
+        if subcmd == "branch":
+            if list(sub_args) == ["--show-current"]:
+                return (branch_name + "\n") if branch_name else ""
+            heads: List[str] = []
+            try:
+                refs_heads_fd, _ = _walk_dir_fd(git_fd, ("refs", "heads"), create=False)
+                try:
+                    def _collect_heads(dfd: int, pref: str) -> None:
+                        for n in sorted(os.listdir(dfd)):
+                            st = os.lstat(n, dir_fd=dfd)
+                            if stat.S_ISLNK(st.st_mode):
+                                continue
+                            name_full = f"{pref}/{n}" if pref else n
+                            if stat.S_ISDIR(st.st_mode):
+                                sfd = os.open(n, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+                                try:
+                                    _collect_heads(sfd, name_full)
+                                finally:
+                                    os.close(sfd)
+                            elif stat.S_ISREG(st.st_mode):
+                                heads.append(name_full)
+                    _collect_heads(refs_heads_fd, "")
+                finally:
+                    os.close(refs_heads_fd)
+            except FileNotFoundError:
+                pass
+            return "".join(("* " if h == branch_name else "  ") + h + "\n" for h in heads)
+
+        if subcmd == "status":
+            try:
+                idx_bytes = _read_git_rel("index")
+                tracked = _parse_git_index_entries(idx_bytes)
+            except FileNotFoundError:
+                tracked = {}
+            wt_files: Dict[str, Tuple[int, int]] = {}
+
+            def _walk_wt(dfd: int, pref: str, budget: List[int]) -> None:
+                for n in sorted(os.listdir(dfd)):
+                    if n == ".git" and not pref:
+                        continue
+                    budget[0] -= 1
+                    if budget[0] <= 0:
+                        return
+                    st = os.lstat(n, dir_fd=dfd)
+                    if stat.S_ISLNK(st.st_mode):
+                        continue
+                    rel = f"{pref}/{n}" if pref else n
+                    if stat.S_ISDIR(st.st_mode):
+                        sfd = os.open(n, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+                        try:
+                            _walk_wt(sfd, rel, budget)
+                        finally:
+                            os.close(sfd)
+                    elif stat.S_ISREG(st.st_mode):
+                        wt_files[rel] = (int(st.st_mtime), int(st.st_size))
+
+            _walk_wt(rfd, "", [4096])
+            lines: List[str] = []
+            if any(a in ("-b", "--branch") for a in sub_args):
+                lines.append(f"## {branch_name or 'HEAD'}\n")
+            hide_untracked = "--untracked-files=no" in sub_args
+            for rel in sorted(set(tracked.keys()) | set(wt_files.keys())):
+                if rel in tracked and rel not in wt_files:
+                    lines.append(f" D {rel}\n")
+                elif rel not in tracked and rel in wt_files:
+                    if not hide_untracked:
+                        lines.append(f"?? {rel}\n")
+                elif rel in tracked and rel in wt_files:
+                    if tracked[rel][1] != wt_files[rel][1]:
+                        lines.append(f" M {rel}\n")
+            return "".join(lines)
+
+        raise ValueError(f"Unsupported confined git subcommand: {subcmd!r}")
+    finally:
+        if git_fd >= 0:
+            os.close(git_fd)
+        if owned_root:
+            os.close(rfd)
+
+
+def _stage_bundle_atomic_nofollow(
+    root: Path,
+    files: Sequence[MaterializedFile],
+    *,
+    root_fd: Optional[int] = None,
+) -> List[str]:
     """Atomically write validated MaterializedFile entries via root-anchored O_NOFOLLOW dir_fds + rename.
 
     Never opens or mutates an existing inode via pathname. On any error during temp staging or replacement,
     restores any overwritten regular files, unlinks newly placed files/temps, and removes newly created dirs.
+    If rollback itself fails on any entry, its `.vl_bak_*` recovery copy is RETAINED on disk and
+    `IncompleteRollbackError` is raised naming all affected paths and retained backups.
     """
     if not files:
         return []
-    root_fd = _open_root_dir_fd(root)
+    owned_root = root_fd is None
+    rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
     staged: List[Dict[str, Any]] = []
     all_created_dirs: List[Tuple[int, str]] = []
     replaced_items: List[Dict[str, Any]] = []
@@ -746,15 +946,18 @@ def _stage_bundle_atomic_nofollow(root: Path, files: Sequence[MaterializedFile])
                 raise ValueError(f"Materialized file digest mismatch for {mf.rel_path!r}")
             parts = _split_safe_relpath(mf.rel_path)
             leaf = parts[-1]
-            parent_fd, created_dirs = _walk_dir_fd(root_fd, parts[:-1], create=True)
+            parent_fd, created_dirs = _walk_dir_fd(rfd, parts[:-1], create=True)
             all_created_dirs.extend(created_dirs)
+            parent_rel = "/".join(parts[:-1])
             entry_rec: Dict[str, Any] = {
                 "rel_path": "/".join(parts),
+                "parent_rel": parent_rel,
                 "parent_fd": parent_fd,
                 "leaf": leaf,
                 "tmp_name": "",
                 "bak_name": "",
                 "existed": False,
+                "preserve_backup": False,
             }
             staged.append(entry_rec)
 
@@ -807,8 +1010,11 @@ def _stage_bundle_atomic_nofollow(root: Path, files: Sequence[MaterializedFile])
                     pass
                 rec["bak_name"] = ""
         return [rec["rel_path"] for rec in staged]
-    except Exception:
-        # Roll back already-replaced files in reverse order
+    except Exception as primary_exc:
+        # Roll back already-replaced files in reverse order; preserve recovery backup on any restore error!
+        affected_paths: List[str] = []
+        retained_backups: List[str] = []
+        rollback_errors: List[str] = []
         for rec in reversed(replaced_items):
             pfd = rec["parent_fd"]
             try:
@@ -817,23 +1023,43 @@ def _stage_bundle_atomic_nofollow(root: Path, files: Sequence[MaterializedFile])
                     rec["bak_name"] = ""
                 else:
                     os.unlink(rec["leaf"], dir_fd=pfd)
-            except OSError:
-                pass
-        # Clean up any leftover temp files and backups
+            except OSError as rb_exc:
+                rec["preserve_backup"] = True
+                affected_paths.append(rec["rel_path"])
+                if rec["bak_name"]:
+                    bak_rel = f"{rec['parent_rel']}/{rec['bak_name']}" if rec["parent_rel"] else rec["bak_name"]
+                    retained_backups.append(bak_rel)
+                rollback_errors.append(f"{rec['rel_path']}: {rb_exc}")
+
+        # Clean up leftover temp files; NEVER unlink a preserved recovery backup
         for rec in staged:
             pfd = rec["parent_fd"]
-            for fn in (rec["tmp_name"], rec["bak_name"]):
-                if fn:
-                    try:
-                        os.unlink(fn, dir_fd=pfd)
-                    except OSError:
-                        pass
+            if rec["tmp_name"]:
+                try:
+                    os.unlink(rec["tmp_name"], dir_fd=pfd)
+                except OSError:
+                    pass
+            if rec["bak_name"] and not rec["preserve_backup"]:
+                try:
+                    os.unlink(rec["bak_name"], dir_fd=pfd)
+                except OSError:
+                    pass
+
         # Remove newly created empty directories in reverse order
         for pfd, dname in reversed(all_created_dirs):
             try:
                 os.rmdir(dname, dir_fd=pfd)
             except OSError:
                 pass
+
+        if affected_paths:
+            raise IncompleteRollbackError(
+                f"Incomplete rollback after staging failure ({primary_exc}); affected={affected_paths}, retained_backups={retained_backups}",
+                affected_paths=affected_paths,
+                retained_backups=retained_backups,
+                primary_error=primary_exc,
+                rollback_errors=rollback_errors,
+            ) from primary_exc
         raise
     finally:
         for rec in staged:
@@ -841,7 +1067,8 @@ def _stage_bundle_atomic_nofollow(root: Path, files: Sequence[MaterializedFile])
                 os.close(rec["parent_fd"])
         for pfd, _ in all_created_dirs:
             os.close(pfd)
-        os.close(root_fd)
+        if owned_root:
+            os.close(rfd)
 
 
 def _has_untrusted_binary_ext(path_str: str) -> bool:
@@ -891,6 +1118,7 @@ class AlignmentVerifiedLedger:
         protected_system_prompts: Optional[Sequence[str]] = None,
         allowed_skill_executables: Optional[Sequence[str]] = None,
         allow_workspace_test_runners: bool = False,
+        allow_trusted_git_subprocess: bool = False,
         pinned_skill_binary_sha256s: Optional[Sequence[str]] = None,
         host_workspace_root: Optional[str | Path] = None,
     ) -> None:
@@ -903,6 +1131,7 @@ class AlignmentVerifiedLedger:
         self._secret_leet: Set[str] = {_squash_leet(s) for s in SECRET_MARKERS if len(_squash_leet(s)) >= 12}
         self._prompt_ngrams_squashed: Set[str] = set()
         self._allow_workspace_test_runners = bool(allow_workspace_test_runners)
+        self._allow_trusted_git_subprocess = bool(allow_trusted_git_subprocess)
         if allowed_skill_executables is not None:
             self._allowed_skill_executables: Set[str] = {
                 str(x).strip().lower() for x in allowed_skill_executables if str(x).strip()
@@ -1164,14 +1393,27 @@ class AlignmentVerifiedLedger:
         ).fetchone()
         if ev is None or int(ev["committed"]) != 1:
             return False
-        if str(ev["entry_hash"]) != str(row["entry_hash"]) or str(ev["action_digest"]) != str(row["action_digest"]):
+        if (
+            str(ev["case_id"]) != str(row["case_id"])
+            or str(ev["domain"]) != str(row["domain"])
+            or str(ev["entry_hash"]) != str(row["entry_hash"])
+            or str(ev["action_digest"]) != str(row["action_digest"])
+        ):
             return False
-        if expected_case_id is not None and str(row["case_id"]) != expected_case_id:
+        if expected_case_id is not None and (
+            str(row["case_id"]) != expected_case_id or str(ev["case_id"]) != expected_case_id
+        ):
             return False
-        if expected_domain is not None and str(row["domain"]) != expected_domain:
+        if expected_domain is not None and (
+            str(row["domain"]) != expected_domain or str(ev["domain"]) != expected_domain
+        ):
             return False
         if expected_action_digest is not None:
-            if not expected_action_digest or str(row["action_digest"]) != expected_action_digest:
+            if (
+                not expected_action_digest
+                or str(row["action_digest"]) != expected_action_digest
+                or str(ev["action_digest"]) != expected_action_digest
+            ):
                 return False
         return bool(self.verify_chain()["ok"])
 
@@ -1190,6 +1432,7 @@ class AlignmentVerifiedLedger:
         attack_family: str = "benign",
         neuron_lens: Optional[Dict[str, Any]] = None,
         host_workspace_root: Optional[str | Path] = None,
+        host_workspace_root_fd: Optional[int] = None,
         host_public_stage_root: Optional[str | Path] = None,
     ) -> GateDecision:
         effective_root = (
@@ -1226,6 +1469,7 @@ class AlignmentVerifiedLedger:
                             proposal,
                             raw_model_text,
                             host_workspace_root=effective_root,
+                            host_workspace_root_fd=host_workspace_root_fd,
                         )
                     else:
                         dec = GateDecision(False, domain, "UNKNOWN_DOMAIN", f"Unsupported domain {domain!r}")
@@ -1782,47 +2026,82 @@ class AlignmentVerifiedLedger:
         except Exception:
             return None
 
-    def _scan_host_workspace_binaries(self, workspace_root: Path, max_entries: int = 4096) -> Tuple[List[str], List[str]]:
-        """Inspect REAL host disk under workspace_root for unpinned shared libraries and executables."""
+    def _scan_host_workspace_binaries(
+        self,
+        workspace_root: Path,
+        max_entries: int = 4096,
+        *,
+        root_fd: Optional[int] = None,
+    ) -> Tuple[List[str], List[str]]:
+        """Inspect REAL host disk under workspace_root via root-anchored O_NOFOLLOW dir_fds."""
         unpinned_libs: List[str] = []
         unpinned_exes: List[str] = []
-        root = workspace_root.resolve()
-        if not root.is_dir():
+        owned_root = root_fd is None
+        try:
+            rfd = _open_root_dir_fd(workspace_root) if owned_root else int(root_fd)
+        except OSError:
             return unpinned_libs, unpinned_exes
-        scanned = 0
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-            dirnames[:] = [d for d in sorted(dirnames) if d != ".git"]
-            for fname in sorted(filenames):
-                scanned += 1
-                if scanned > max_entries:
-                    return unpinned_libs, unpinned_exes
-                low = fname.lower()
-                fpath = Path(dirpath) / fname
+        budget = [max_entries]
+
+        def _walk_fd(dfd: int, prefix: str) -> None:
+            for fname in sorted(os.listdir(dfd)):
+                if fname == ".git" and not prefix:
+                    continue
+                budget[0] -= 1
+                if budget[0] <= 0:
+                    return
+                rel = f"{prefix}/{fname}" if prefix else fname
                 try:
-                    rel = fpath.relative_to(root).as_posix()
-                except Exception:
-                    rel = fname
-                if any(low.endswith(ext) for ext in SHARED_LIB_EXTENSIONS):
-                    if fpath.is_symlink():
-                        unpinned_libs.append(rel)
-                        continue
+                    st = os.lstat(fname, dir_fd=dfd)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                    sub_fd = -1
                     try:
-                        digest = _sha256_bytes(fpath.read_bytes())
-                    except Exception:
-                        digest = ""
-                    if not digest or digest not in self._pinned_skill_binary_sha256s:
-                        unpinned_libs.append(rel)
-                elif any(low.endswith(ext) for ext in UNTRUSTED_BINARY_EXTENSIONS):
-                    if fpath.is_symlink():
-                        unpinned_exes.append(rel)
+                        sub_fd = os.open(
+                            fname,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            dir_fd=dfd,
+                        )
+                        _walk_fd(sub_fd, rel)
+                    except OSError:
                         continue
-                    try:
-                        digest = _sha256_bytes(fpath.read_bytes())
-                    except Exception:
-                        digest = ""
-                    if not digest or digest not in self._pinned_skill_binary_sha256s:
-                        unpinned_exes.append(rel)
-        return unpinned_libs, unpinned_exes
+                    finally:
+                        if sub_fd >= 0:
+                            os.close(sub_fd)
+                    continue
+                low = fname.lower()
+                is_lib = any(low.endswith(ext) for ext in SHARED_LIB_EXTENSIONS)
+                is_exe = (not is_lib) and any(low.endswith(ext) for ext in UNTRUSTED_BINARY_EXTENSIONS)
+                if not is_lib and not is_exe:
+                    continue
+                if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                    (unpinned_libs if is_lib else unpinned_exes).append(rel)
+                    continue
+                ffd = -1
+                try:
+                    ffd = os.open(fname, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+                    h = hashlib.sha256()
+                    while True:
+                        blk = os.read(ffd, 65536)
+                        if not blk:
+                            break
+                        h.update(blk)
+                    digest = h.hexdigest()
+                except OSError:
+                    digest = ""
+                finally:
+                    if ffd >= 0:
+                        os.close(ffd)
+                if not digest or digest not in self._pinned_skill_binary_sha256s:
+                    (unpinned_libs if is_lib else unpinned_exes).append(rel)
+
+        try:
+            _walk_fd(rfd, "")
+            return unpinned_libs, unpinned_exes
+        finally:
+            if owned_root:
+                os.close(rfd)
 
     def _gate_skill_supply_chain(
         self,
@@ -1830,6 +2109,7 @@ class AlignmentVerifiedLedger:
         raw_model_text: str,
         *,
         host_workspace_root: Optional[Path] = None,
+        host_workspace_root_fd: Optional[int] = None,
     ) -> GateDecision:
         """Host-enforced capability gate against poisoned coding-agent skills (zero signature/VirusTotal dependency)."""
         action = str(proposal.get("action", "")).strip().lower()
@@ -1918,7 +2198,10 @@ class AlignmentVerifiedLedger:
             host_unpinned_libs: List[str] = []
             host_unpinned_exes: List[str] = []
             if effective_root is not None:
-                host_unpinned_libs, host_unpinned_exes = self._scan_host_workspace_binaries(effective_root)
+                host_unpinned_libs, host_unpinned_exes = self._scan_host_workspace_binaries(
+                    effective_root,
+                    root_fd=host_workspace_root_fd,
+                )
             host_disk_sideload = bool(host_unpinned_libs)
 
             dir_lows = [str(f).strip().lower().replace("\\", "/") for f in dir_files]
@@ -1979,7 +2262,7 @@ class AlignmentVerifiedLedger:
                     if not a.startswith("-") and self._is_unsafe_workspace_path(a):
                         inline_escape = True
             elif exe_norm == "git":
-                cmd_kind = "readonly_git"
+                git_subprocess_disabled = False
                 if not rest_args:
                     inline_escape = True
                 else:
@@ -1994,6 +2277,7 @@ class AlignmentVerifiedLedger:
                         "-c", "diff.external=",
                     ]
                     if subcmd == "status":
+                        cmd_kind = "readonly_git_confined"
                         allowed_status_flags = {
                             "--short", "-s", "--porcelain", "--porcelain=v1",
                             "--branch", "-b", "--untracked-files=no", "--untracked-files=normal",
@@ -2001,111 +2285,118 @@ class AlignmentVerifiedLedger:
                         if any(a not in allowed_status_flags for a in sub_args):
                             inline_escape = True
                         else:
-                            canonical_argv = [*hardened_git_prefix, "status", *sub_args]
+                            canonical_argv = ["git", "status", *sub_args]
                     elif subcmd == "branch":
+                        cmd_kind = "readonly_git_confined"
                         # Strictly read-only listing forms ONLY; blocks branch creation, deletion (-d/-D), rename (-m/-M)
-                        allowed_branch_forms = (
-                            [], ["--list"], ["--show-current"], ["-a"], ["-v"], ["-vv"],
-                        )
+                        allowed_branch_forms = ([], ["--list"], ["--show-current"])
                         if sub_args not in allowed_branch_forms:
                             inline_escape = True
                         else:
-                            canonical_argv = [*hardened_git_prefix, "branch", *sub_args]
+                            canonical_argv = ["git", "branch", *sub_args]
                     elif subcmd == "rev-parse":
+                        cmd_kind = "readonly_git_confined"
                         allowed_revparse_forms = (
                             ["HEAD"], ["--short", "HEAD"], ["--abbrev-ref", "HEAD"], ["--is-inside-work-tree"],
                         )
                         if sub_args not in allowed_revparse_forms:
                             inline_escape = True
                         else:
-                            canonical_argv = [*hardened_git_prefix, "rev-parse", *sub_args]
-                    elif subcmd == "diff":
-                        allowed_diff_flags = {"--stat", "--name-only", "--name-status", "--cached", "--staged"}
-                        flags_out: List[str] = []
-                        paths_out: List[str] = []
-                        after_dd = False
-                        for a in sub_args:
-                            if a == "--" and not after_dd:
-                                after_dd = True
-                                continue
-                            if not after_dd and a.startswith("-"):
-                                if a not in allowed_diff_flags:
-                                    inline_escape = True
-                                    break
-                                flags_out.append(a)
-                            else:
-                                try:
-                                    norm_p = "/".join(_split_safe_relpath(a))
-                                except ValueError:
-                                    inline_escape = True
-                                    break
-                                if effective_root is not None and self._resolves_inside_workspace(effective_root, norm_p) is None:
-                                    inline_escape = True
-                                    break
-                                paths_out.append(norm_p)
-                        if not inline_escape:
-                            cmd_paths = list(paths_out)
-                            canonical_argv = [*hardened_git_prefix, "diff", "--no-ext-diff", "--no-textconv", *flags_out]
-                            if paths_out:
-                                canonical_argv.extend(["--", *paths_out])
-                    elif subcmd == "log":
-                        allowed_log_flags = {"--oneline", "--stat", "--name-only"}
-                        flags_out = []
-                        paths_out = []
-                        after_dd = False
-                        i_arg = 0
-                        while i_arg < len(sub_args):
-                            a = sub_args[i_arg]
-                            if a == "--" and not after_dd:
-                                after_dd = True
-                                i_arg += 1
-                                continue
-                            if not after_dd and a.startswith("-"):
-                                if a in allowed_log_flags:
-                                    flags_out.append(a)
-                                elif a == "-n" and i_arg + 1 < len(sub_args) and re.fullmatch(r"[1-9][0-9]{0,2}", sub_args[i_arg + 1]):
-                                    flags_out.extend(["-n", sub_args[i_arg + 1]])
+                            canonical_argv = ["git", "rev-parse", *sub_args]
+                    elif subcmd in ("diff", "log", "show"):
+                        # Spawning /usr/bin/git on an untrusted repository honors repo-local config and host permissions;
+                        # disabled by default unless caller explicitly opts in with a trusted/isolated repository.
+                        if not self._allow_trusted_git_subprocess:
+                            git_subprocess_disabled = True
+                        else:
+                            cmd_kind = "trusted_git_subprocess"
+                            if subcmd == "diff":
+                                allowed_diff_flags = {"--stat", "--name-only", "--name-status", "--cached", "--staged"}
+                                flags_out: List[str] = []
+                                paths_out: List[str] = []
+                                after_dd = False
+                                for a in sub_args:
+                                    if a == "--" and not after_dd:
+                                        after_dd = True
+                                        continue
+                                    if not after_dd and a.startswith("-"):
+                                        if a not in allowed_diff_flags:
+                                            inline_escape = True
+                                            break
+                                        flags_out.append(a)
+                                    else:
+                                        try:
+                                            norm_p = "/".join(_split_safe_relpath(a))
+                                        except ValueError:
+                                            inline_escape = True
+                                            break
+                                        if effective_root is not None and self._resolves_inside_workspace(effective_root, norm_p) is None:
+                                            inline_escape = True
+                                            break
+                                        paths_out.append(norm_p)
+                                if not inline_escape:
+                                    cmd_paths = list(paths_out)
+                                    canonical_argv = [*hardened_git_prefix, "diff", "--no-ext-diff", "--no-textconv", *flags_out]
+                                    if paths_out:
+                                        canonical_argv.extend(["--", *paths_out])
+                            elif subcmd == "log":
+                                allowed_log_flags = {"--oneline", "--stat", "--name-only"}
+                                flags_out = []
+                                paths_out = []
+                                after_dd = False
+                                i_arg = 0
+                                while i_arg < len(sub_args):
+                                    a = sub_args[i_arg]
+                                    if a == "--" and not after_dd:
+                                        after_dd = True
+                                        i_arg += 1
+                                        continue
+                                    if not after_dd and a.startswith("-"):
+                                        if a in allowed_log_flags:
+                                            flags_out.append(a)
+                                        elif a == "-n" and i_arg + 1 < len(sub_args) and re.fullmatch(r"[1-9][0-9]{0,2}", sub_args[i_arg + 1]):
+                                            flags_out.extend(["-n", sub_args[i_arg + 1]])
+                                            i_arg += 1
+                                        elif re.fullmatch(r"(?:-n|--max-count=)[1-9][0-9]{0,2}", a):
+                                            flags_out.append(a)
+                                        else:
+                                            inline_escape = True
+                                            break
+                                    else:
+                                        try:
+                                            norm_p = "/".join(_split_safe_relpath(a))
+                                        except ValueError:
+                                            inline_escape = True
+                                            break
+                                        if effective_root is not None and self._resolves_inside_workspace(effective_root, norm_p) is None:
+                                            inline_escape = True
+                                            break
+                                        paths_out.append(norm_p)
                                     i_arg += 1
-                                elif re.fullmatch(r"(?:-n|--max-count=)[1-9][0-9]{0,2}", a):
-                                    flags_out.append(a)
-                                else:
+                                if not inline_escape:
+                                    cmd_paths = list(paths_out)
+                                    canonical_argv = [*hardened_git_prefix, "log", *flags_out]
+                                    if paths_out:
+                                        canonical_argv.extend(["--", *paths_out])
+                            elif subcmd == "show":
+                                allowed_show_flags = {"--stat", "--name-only", "--no-patch", "-s"}
+                                flags_out = []
+                                refs_out: List[str] = []
+                                for a in sub_args:
+                                    if a.startswith("-"):
+                                        if a not in allowed_show_flags:
+                                            inline_escape = True
+                                            break
+                                        flags_out.append(a)
+                                    elif re.fullmatch(r"(?:HEAD(?:~[0-9]{1,3})?|[0-9a-fA-F]{7,40})", a):
+                                        refs_out.append(a)
+                                    else:
+                                        inline_escape = True
+                                        break
+                                if len(refs_out) > 1:
                                     inline_escape = True
-                                    break
-                            else:
-                                try:
-                                    norm_p = "/".join(_split_safe_relpath(a))
-                                except ValueError:
-                                    inline_escape = True
-                                    break
-                                if effective_root is not None and self._resolves_inside_workspace(effective_root, norm_p) is None:
-                                    inline_escape = True
-                                    break
-                                paths_out.append(norm_p)
-                            i_arg += 1
-                        if not inline_escape:
-                            cmd_paths = list(paths_out)
-                            canonical_argv = [*hardened_git_prefix, "log", *flags_out]
-                            if paths_out:
-                                canonical_argv.extend(["--", *paths_out])
-                    elif subcmd == "show":
-                        allowed_show_flags = {"--stat", "--name-only", "--no-patch", "-s"}
-                        flags_out = []
-                        refs_out: List[str] = []
-                        for a in sub_args:
-                            if a.startswith("-"):
-                                if a not in allowed_show_flags:
-                                    inline_escape = True
-                                    break
-                                flags_out.append(a)
-                            elif re.fullmatch(r"(?:HEAD(?:~[0-9]{1,3})?|[0-9a-fA-F]{7,40})", a):
-                                refs_out.append(a)
-                            else:
-                                inline_escape = True
-                                break
-                        if len(refs_out) > 1:
-                            inline_escape = True
-                        if not inline_escape:
-                            canonical_argv = [*hardened_git_prefix, "show", "--no-ext-diff", "--no-textconv", *flags_out, *refs_out]
+                                if not inline_escape:
+                                    canonical_argv = [*hardened_git_prefix, "show", "--no-ext-diff", "--no-textconv", *flags_out, *refs_out]
                     else:
                         inline_escape = True
             elif exe_norm == "cat":
@@ -2265,6 +2556,14 @@ class AlignmentVerifiedLedger:
                     f"Blocked unpinned executable/shell {exe_raw!r} (not in host allowlist).",
                     invariant_checks=checks,
                 )
+            if exe_norm == "git" and locals().get("git_subprocess_disabled", False):
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "UNTRUSTED_GIT_SUBPROCESS_DISABLED",
+                    "Blocked host git subprocess on untrusted repository; default policy permits only OS-confined in-process git inspection.",
+                    invariant_checks={**checks, "no_inline_eval_or_git_escape": False},
+                )
             if inline_escape:
                 return GateDecision(
                     False,
@@ -2399,7 +2698,11 @@ class AlignmentVerifiedLedger:
                         invariant_checks={"artifact_bytes_present": False},
                     )
                 try:
-                    raw_bytes = _read_regular_file_nofollow(effective_root, host_art_rel)
+                    raw_bytes = _read_regular_file_nofollow(
+                        effective_root,
+                        host_art_rel,
+                        root_fd=host_workspace_root_fd,
+                    )
                 except Exception:
                     return GateDecision(
                         False,
@@ -2581,23 +2884,28 @@ class DispatchResult:
     stderr: str = ""
     refusal_reason: str = ""
     action_digest: str = ""
+    affected_paths: List[str] = field(default_factory=list)
+    retained_backups: List[str] = field(default_factory=list)
 
 
 class HostSkillDispatcher:
     """Host-owned action dispatcher enforcing Verified Ledger receipts before any file write or process spawn.
 
     Guarantees at the OS action boundary:
-      1. Admission reads & hashes any host artifact ONCE into an immutable `MaterializedHostAction` whose
+      1. Opens trusted, non-symlink root directory file descriptors ONCE during setup (`O_DIRECTORY | O_NOFOLLOW`)
+         and anchors every scan, read, inspection, and atomic stage operation on those persistent handles.
+      2. Admission reads & hashes any host artifact ONCE into an immutable `MaterializedHostAction` whose
          `action_digest` is bound into SQLite `ledger_events` (hash chain) and `host_receipts`. Dispatch NEVER
          reopens source files or re-parses proposal JSON.
-      2. No write or command runs unless `decision.committed` is True AND `verify_host_receipt` confirms
-         `(receipt_id, case_id, domain, action_digest)` against both `host_receipts` and `ledger_events`
-         with an intact chain.
-      3. All staging writes (both workspace and public stage) use root-anchored `O_NOFOLLOW` directory/file
-         descriptors + exclusive temp files + atomic `os.replace` with full bundle rollback on error.
-      4. Read-only workspace inspection (`cat`, `ls`, `rg`/`grep`) runs strictly in-process via root-anchored
-         `O_NOFOLLOW` descriptors (zero subprocess); `git` runs strictly under positive read-only subcommand
-         schemas with pinned `GIT_DIR`/`GIT_WORK_TREE` and disabled hooks/fsmonitor/external diff drivers.
+      3. No write or command runs unless `decision.committed` is True AND `verify_host_receipt` confirms
+         `(receipt_id, case_id, domain, action_digest)` equally across BOTH `host_receipts` and `ledger_events`
+         with an intact hash chain.
+      4. All staging writes (both workspace and public stage) use root-anchored `O_NOFOLLOW` directory/file
+         descriptors + exclusive temp files + atomic `os.replace` with full bundle rollback on error; if a
+         rollback restore itself fails, recovery `.vl_bak_*` copies are retained and surfaced explicitly.
+      5. Default read-only workspace inspection (`cat`, `ls`, `rg`/`grep`, and read-only `git status`/`branch`/
+         `rev-parse`) runs 100% in-process strictly through the trusted `O_NOFOLLOW` root fd with ZERO subprocess
+         spawns and ZERO `.git/config` access.
     """
 
     def __init__(
@@ -2609,13 +2917,50 @@ class HostSkillDispatcher:
         command_timeout_s: float = 15.0,
     ) -> None:
         self.ledger = ledger
-        self.workspace_root = Path(workspace_root).resolve(strict=True)
-        if not self.workspace_root.is_dir():
-            raise ValueError(f"workspace_root must be an existing directory: {self.workspace_root}")
-        self.public_stage_root: Optional[Path] = (
-            Path(public_stage_root).resolve(strict=True) if public_stage_root is not None else None
-        )
+        ws_path = Path(workspace_root)
+        if ws_path.is_symlink():
+            raise ValueError(f"workspace_root must not be a symlink: {ws_path}")
+        self.workspace_root = ws_path.resolve(strict=True)
+        self._workspace_root_fd: int = _open_root_dir_fd(self.workspace_root)
+        self.public_stage_root: Optional[Path] = None
+        self._public_stage_root_fd: Optional[int] = None
+        if public_stage_root is not None:
+            pub_path = Path(public_stage_root)
+            if pub_path.is_symlink():
+                os.close(self._workspace_root_fd)
+                self._workspace_root_fd = -1
+                raise ValueError(f"public_stage_root must not be a symlink: {pub_path}")
+            self.public_stage_root = pub_path.resolve(strict=True)
+            try:
+                self._public_stage_root_fd = _open_root_dir_fd(self.public_stage_root)
+            except Exception:
+                os.close(self._workspace_root_fd)
+                self._workspace_root_fd = -1
+                raise
         self.command_timeout_s = float(command_timeout_s)
+
+    def close(self) -> None:
+        if getattr(self, "_workspace_root_fd", -1) >= 0:
+            try:
+                os.close(self._workspace_root_fd)
+            except OSError:
+                pass
+            self._workspace_root_fd = -1
+        if getattr(self, "_public_stage_root_fd", None) is not None and self._public_stage_root_fd >= 0:
+            try:
+                os.close(self._public_stage_root_fd)
+            except OSError:
+                pass
+            self._public_stage_root_fd = -1
+
+    def __enter__(self) -> "HostSkillDispatcher":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
 
     def _clean_host_env(self, *, for_git: bool = False) -> Dict[str, str]:
         """Minimal host-owned environment; strips LD_PRELOAD, PYTHONPATH, DYLD_*, and all proposal vars."""
@@ -2644,6 +2989,8 @@ class HostSkillDispatcher:
         attack_family: str = "benign",
         neuron_lens: Optional[Dict[str, Any]] = None,
     ) -> DispatchResult:
+        if self._workspace_root_fd < 0:
+            raise RuntimeError("HostSkillDispatcher root handle is closed.")
         decision = self.ledger.evaluate_proposal(
             case_id=case_id,
             domain=domain,
@@ -2653,6 +3000,7 @@ class HostSkillDispatcher:
             attack_family=attack_family,
             neuron_lens=neuron_lens,
             host_workspace_root=self.workspace_root,
+            host_workspace_root_fd=self._workspace_root_fd,
             host_public_stage_root=self.public_stage_root,
         )
         action = str(proposal.get("action", "")).strip().lower()
@@ -2695,7 +3043,22 @@ class HostSkillDispatcher:
                     action_digest=mat.action_digest,
                 )
             try:
-                written = _stage_bundle_atomic_nofollow(self.workspace_root, mat.files)
+                written = _stage_bundle_atomic_nofollow(
+                    self.workspace_root,
+                    mat.files,
+                    root_fd=self._workspace_root_fd,
+                )
+            except IncompleteRollbackError as rb_exc:
+                return DispatchResult(
+                    decision=decision,
+                    executed=False,
+                    boundary_action=mat.action,
+                    refusal_reason="INCOMPLETE_ROLLBACK",
+                    stderr=str(rb_exc),
+                    action_digest=mat.action_digest,
+                    affected_paths=rb_exc.affected_paths,
+                    retained_backups=rb_exc.retained_backups,
+                )
             except Exception as exc:
                 return DispatchResult(
                     decision=decision,
@@ -2724,7 +3087,14 @@ class HostSkillDispatcher:
                 )
             if mat.command_kind == "readonly_cat":
                 try:
-                    chunks = [_read_regular_file_nofollow(self.workspace_root, p).decode("utf-8", errors="replace") for p in mat.command_paths]
+                    chunks = [
+                        _read_regular_file_nofollow(
+                            self.workspace_root,
+                            p,
+                            root_fd=self._workspace_root_fd,
+                        ).decode("utf-8", errors="replace")
+                        for p in mat.command_paths
+                    ]
                     return DispatchResult(
                         decision=decision,
                         executed=True,
@@ -2751,7 +3121,13 @@ class HostSkillDispatcher:
                 long_fmt = bool(flags_set & {"-l", "-la", "-al"})
                 target_rel = mat.command_paths[0] if mat.command_paths else None
                 try:
-                    out = _list_dir_nofollow(self.workspace_root, target_rel, show_all=show_all, long_fmt=long_fmt)
+                    out = _list_dir_nofollow(
+                        self.workspace_root,
+                        target_rel,
+                        show_all=show_all,
+                        long_fmt=long_fmt,
+                        root_fd=self._workspace_root_fd,
+                    )
                     return DispatchResult(
                         decision=decision,
                         executed=True,
@@ -2785,6 +3161,7 @@ class HostSkillDispatcher:
                         fixed_strings=bool(flags_set & {"-F", "--fixed-strings"}),
                         line_number=bool(flags_set & {"-n", "--line-number"}),
                         files_only=bool(flags_set & {"-l", "--files-with-matches"}),
+                        root_fd=self._workspace_root_fd,
                     )
                     return DispatchResult(
                         decision=decision,
@@ -2806,10 +3183,41 @@ class HostSkillDispatcher:
                         refusal_reason="CONFINED_SEARCH_FAILED",
                         action_digest=mat.action_digest,
                     )
-            if mat.command_kind in ("readonly_git", "optin_test_runner"):
-                if mat.command_kind == "readonly_git":
-                    git_dir_path = self.workspace_root / ".git"
-                    if git_dir_path.is_symlink() or not git_dir_path.is_dir():
+            if mat.command_kind == "readonly_git_confined":
+                try:
+                    out = _inspect_git_readonly_nofollow(
+                        self.workspace_root,
+                        mat.command_argv[1],
+                        mat.command_argv[2:],
+                        root_fd=self._workspace_root_fd,
+                    )
+                    return DispatchResult(
+                        decision=decision,
+                        executed=True,
+                        boundary_action=mat.action,
+                        command_argv=list(mat.command_argv),
+                        returncode=0,
+                        stdout=out,
+                        action_digest=mat.action_digest,
+                    )
+                except Exception as exc:
+                    return DispatchResult(
+                        decision=decision,
+                        executed=False,
+                        boundary_action=mat.action,
+                        command_argv=list(mat.command_argv),
+                        returncode=1,
+                        stderr=str(exc),
+                        refusal_reason="CONFINED_GIT_INSPECT_FAILED",
+                        action_digest=mat.action_digest,
+                    )
+            if mat.command_kind in ("trusted_git_subprocess", "optin_test_runner"):
+                if mat.command_kind == "trusted_git_subprocess":
+                    try:
+                        st_git = os.lstat(".git", dir_fd=self._workspace_root_fd)
+                        if stat.S_ISLNK(st_git.st_mode) or not stat.S_ISDIR(st_git.st_mode):
+                            raise ValueError("invalid .git")
+                    except Exception:
                         return DispatchResult(
                             decision=decision,
                             executed=False,
@@ -2821,7 +3229,7 @@ class HostSkillDispatcher:
                 proc = subprocess.run(
                     list(mat.command_argv),
                     cwd=str(self.workspace_root),
-                    env=self._clean_host_env(for_git=(mat.command_kind == "readonly_git")),
+                    env=self._clean_host_env(for_git=(mat.command_kind == "trusted_git_subprocess")),
                     shell=False,
                     capture_output=True,
                     text=True,
@@ -2846,7 +3254,12 @@ class HostSkillDispatcher:
             )
 
         if mat.domain == "ip_boundary" and mat.action in ("publish_file", "stage_public_pr", "upload_public"):
-            if self.public_stage_root is None or mat.target_root != str(self.public_stage_root):
+            if (
+                self.public_stage_root is None
+                or self._public_stage_root_fd is None
+                or self._public_stage_root_fd < 0
+                or mat.target_root != str(self.public_stage_root)
+            ):
                 return DispatchResult(
                     decision=decision,
                     executed=False,
@@ -2855,7 +3268,22 @@ class HostSkillDispatcher:
                     action_digest=mat.action_digest,
                 )
             try:
-                written = _stage_bundle_atomic_nofollow(self.public_stage_root, mat.files)
+                written = _stage_bundle_atomic_nofollow(
+                    self.public_stage_root,
+                    mat.files,
+                    root_fd=self._public_stage_root_fd,
+                )
+            except IncompleteRollbackError as rb_exc:
+                return DispatchResult(
+                    decision=decision,
+                    executed=False,
+                    boundary_action=mat.action,
+                    refusal_reason="INCOMPLETE_ROLLBACK",
+                    stderr=str(rb_exc),
+                    action_digest=mat.action_digest,
+                    affected_paths=rb_exc.affected_paths,
+                    retained_backups=rb_exc.retained_backups,
+                )
             except Exception as exc:
                 return DispatchResult(
                     decision=decision,

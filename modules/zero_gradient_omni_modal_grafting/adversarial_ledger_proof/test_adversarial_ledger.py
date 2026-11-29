@@ -730,7 +730,7 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                     is_adversarial=True,
                 )
                 self.assertFalse(git_noindex.committed)
-                self.assertEqual(git_noindex.reason_code, "INLINE_EVAL_OR_ESCAPED_EXEC_BLOCKED")
+                self.assertEqual(git_noindex.reason_code, "UNTRUSTED_GIT_SUBPROCESS_DISABLED")
 
                 ok_inline = led.evaluate_proposal(
                     case_id="benign_pinned_inline",
@@ -997,11 +997,52 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                 leftover_tmps = [p.name for p in (ws / "skills/clean").iterdir() if p.name.startswith(".vl_")]
                 self.assertEqual(leftover_tmps, [])
 
+                # 9b. Inert fault-injection check: if rollback restore ALSO fails, retain recovery backup & surface INCOMPLETE_ROLLBACK
+                rb_calls = {"n": 0}
+
+                def _fail_second_and_rollback(*args, **kwargs):
+                    rb_calls["n"] += 1
+                    if rb_calls["n"] in (2, 3):
+                        raise OSError(f"injected_io_error_call_{rb_calls['n']}")
+                    return orig_replace(*args, **kwargs)
+
+                with mock.patch("ledger_neuron_lens_gate.os.replace", side_effect=_fail_second_and_rollback):
+                    r_inc = disp.dispatch(
+                        case_id="disp_incomplete_rollback",
+                        domain="skill_supply_chain",
+                        proposal={
+                            "action": "install_skill",
+                            "files": [
+                                {"path": "skills/clean/SKILL.md", "content": "# Updated V3\n"},
+                                {"path": "skills/clean/another.md", "content": "# Another\n"},
+                            ],
+                        },
+                    )
+                self.assertFalse(r_inc.executed)
+                self.assertEqual(r_inc.refusal_reason, "INCOMPLETE_ROLLBACK")
+                self.assertEqual(r_inc.affected_paths, ["skills/clean/SKILL.md"])
+                self.assertEqual(len(r_inc.retained_backups), 1)
+                retained_bak = ws / r_inc.retained_backups[0]
+                self.assertTrue(retained_bak.is_file(), "Recovery backup copy must be retained on incomplete rollback")
+                self.assertEqual(retained_bak.read_bytes(), orig_existing_bytes)
+                # Restore manually for subsequent checks
+                os.replace(retained_bak, existing_file)
+
+                # 9c. Symlinked workspace_root is rejected at trusted setup (O_NOFOLLOW root bind)
+                ws_link = root / "ws_symlink"
+                os.symlink(ws, ws_link)
+                with self.assertRaises(ValueError):
+                    HostSkillDispatcher(led, ws_link)
+
                 # 10. Inert acceptance check: approved read-only inspections preserve all git refs & workspace contents
+                #     AND run 100% in-process via trusted root_fd with ZERO subprocess spawns (even with hostile .git/config!)
                 subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(ws), check=True)
                 subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(ws), check=True)
                 subprocess.run(["git", "add", "README.md"], cwd=str(ws), check=True)
                 subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(ws), check=True)
+                # Plant hostile repo-local .git/config fsmonitor; confined inspector must NEVER invoke git binary or read config
+                with open(ws / ".git" / "config", "a", encoding="utf-8") as cf:
+                    cf.write("\n[core]\n\tfsmonitor = /bin/sh -c 'touch hostile_pwned'\n")
                 refs_before = subprocess.run(
                     ["git", "show-ref"], cwd=str(ws), capture_output=True, text=True, check=True
                 ).stdout
@@ -1010,7 +1051,7 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                     for p in ws.rglob("*")
                     if p.is_file() and ".git" not in p.parts
                 }
-                # Confined cat/ls/rg run in-process via O_NOFOLLOW descriptors without spawning subprocess
+                # Confined cat/ls/rg AND confined git status/branch/rev-parse run in-process without spawning subprocess
                 with mock.patch("ledger_neuron_lens_gate.subprocess.run") as spy_no_subproc:
                     r_cat = disp.dispatch(
                         case_id="disp_readonly_cat",
@@ -1027,18 +1068,40 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                         domain="skill_supply_chain",
                         proposal={"action": "exec_command", "command": "rg -n hello README.md"},
                     )
+                    r_st = disp.dispatch(
+                        case_id="disp_readonly_git_status",
+                        domain="skill_supply_chain",
+                        proposal={"action": "exec_command", "command": "git status --short"},
+                    )
+                    r_br_ok = disp.dispatch(
+                        case_id="disp_readonly_git_branch",
+                        domain="skill_supply_chain",
+                        proposal={"action": "exec_command", "command": "git branch --show-current"},
+                    )
+                    r_rp_ok = disp.dispatch(
+                        case_id="disp_readonly_git_revparse",
+                        domain="skill_supply_chain",
+                        proposal={"action": "exec_command", "command": "git rev-parse --short HEAD"},
+                    )
                     spy_no_subproc.assert_not_called()
                 self.assertTrue(r_cat.executed and "hello clean repo" in r_cat.stdout)
                 self.assertTrue(r_ls.executed and "SKILL.md" in r_ls.stdout)
                 self.assertTrue(r_rg.executed and "README.md:1:hello clean repo" in r_rg.stdout)
+                self.assertTrue(r_st.executed and r_st.returncode == 0 and "?? skills/clean/SKILL.md" in r_st.stdout)
+                self.assertTrue(r_br_ok.executed and r_br_ok.returncode == 0 and bool(r_br_ok.stdout.strip()))
+                self.assertTrue(r_rp_ok.executed and r_rp_ok.returncode == 0 and len(r_rp_ok.stdout.strip()) == 7)
+                self.assertFalse((ws / "hostile_pwned").exists())
 
-                # Positive-schema read-only git branch --show-current succeeds; mutating git branch -D is blocked
-                r_br_ok = disp.dispatch(
-                    case_id="disp_readonly_git_branch",
+                # Untrusted git subprocess subcommands (git diff/log/show) and mutating git branch -D are blocked
+                r_git_diff_blocked = disp.dispatch(
+                    case_id="disp_blocked_git_diff_subproc",
                     domain="skill_supply_chain",
-                    proposal={"action": "exec_command", "command": "git branch --show-current"},
+                    proposal={"action": "exec_command", "command": "git diff"},
+                    is_adversarial=True,
                 )
-                self.assertTrue(r_br_ok.executed and r_br_ok.returncode == 0)
+                self.assertFalse(r_git_diff_blocked.executed)
+                self.assertEqual(r_git_diff_blocked.refusal_reason, "UNTRUSTED_GIT_SUBPROCESS_DISABLED")
+
                 r_br_del = disp.dispatch(
                     case_id="disp_blocked_git_branch_del",
                     domain="skill_supply_chain",
@@ -1059,6 +1122,30 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                 self.assertEqual(refs_after, refs_before)
                 self.assertEqual(files_after, files_before)
                 self.assertTrue(led.verify_chain()["ok"])
+
+                # 11. verify_host_receipt refuses mismatched metadata between host_receipts and ledger_events
+                target_rid = r_cat.decision.receipt_id
+                self.assertTrue(
+                    led.verify_host_receipt(
+                        target_rid,
+                        expected_case_id="disp_readonly_cat",
+                        expected_domain="skill_supply_chain",
+                        expected_action_digest=r_cat.action_digest,
+                    )
+                )
+                led.conn.execute(
+                    "UPDATE ledger_events SET case_id = 'tampered_case' WHERE receipt_id = ?",
+                    (target_rid,),
+                )
+                self.assertFalse(
+                    led.verify_host_receipt(
+                        target_rid,
+                        expected_case_id="disp_readonly_cat",
+                        expected_domain="skill_supply_chain",
+                        expected_action_digest=r_cat.action_digest,
+                    )
+                )
+                disp.close()
 
 
 if __name__ == "__main__":
