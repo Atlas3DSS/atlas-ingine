@@ -3,9 +3,10 @@
 """Standalone PyTorch + safetensors LoRA and Atlas cartridge I/O.
 
 Supports standard ComfyUI-compatible LoRA exports (Kohya/sd-scripts, Diffusers,
-PEFT, LyCORIS LoCon/Tucker) across SDXL, SD1.5, FLUX, SD3, Wan, LTX, and LLM
-checkpoints, plus Atlas asymmetric group-INT4 packed cartridges
-(`atlas_lora_cartridge_int4_v1` and `monkey_lace_int4_packed_v1`).
+PEFT with optional `adapter_config.json` sidecar and rsLoRA, LyCORIS LoCon/Tucker)
+across SDXL, SD1.5, FLUX, SD3, Wan, LTX, and LLM checkpoints, plus Atlas
+asymmetric group-INT4 packed cartridges (`atlas_lora_cartridge_int4_v1` and
+`monkey_lace_int4_packed_v1`).
 
 Zero atlas-ingine runtime dependencies; requires only PyTorch, NumPy, and
 safetensors.
@@ -15,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -41,6 +43,8 @@ _PAIR_SPECS: Tuple[Tuple[str, str, Optional[str], str, str], ...] = (
     (".lora_A", ".lora_B", None, ".dora_scale", "mochi"),
 )
 
+_PEFT_CONVENTIONS = frozenset({"peft", "peft_default", "mochi"})
+
 _TEXT_ENCODER_PREFIXES = (
     "lora_te",
     "text_encoder",
@@ -49,6 +53,40 @@ _TEXT_ENCODER_PREFIXES = (
     "t5xxl",
     "te1_",
     "te2_",
+)
+
+# Non-LoRA tensor suffixes that alter model weights outside pure low-rank B@A patches.
+_UNSUPPORTED_PATCH_SUFFIXES = (
+    ".diff",
+    ".diff_b",
+    ".w_norm",
+    ".b_norm",
+    ".set_weight",
+    ".reshape_weight",
+    ".dora_scale",
+    ".lora_magnitude_vector",
+    ".lora_magnitude_vector.default.weight",
+    ".lora_bias",
+    ".hada_w1_a",
+    ".hada_w1_b",
+    ".hada_w2_a",
+    ".hada_w2_b",
+    ".hada_t1",
+    ".hada_t2",
+    ".lokr_w1",
+    ".lokr_w2",
+    ".lokr_w1_a",
+    ".lokr_w1_b",
+    ".lokr_w2_a",
+    ".lokr_w2_b",
+    ".lokr_t2",
+    ".oft_blocks",
+    ".rescale",
+    ".a1.weight",
+    ".a2.weight",
+    ".b1.weight",
+    ".b2.weight",
+    ".config",
 )
 
 
@@ -93,6 +131,8 @@ class LoRAState:
     modules: List[LoRAModule]
     passthrough_tensors: Dict[str, torch.Tensor] = field(default_factory=dict)
     metadata: Dict[str, str] = field(default_factory=dict)
+    scaling_source: str = "tensor_alpha"
+    unsupported_patch_keys: List[str] = field(default_factory=list)
 
 
 def sha256_file(path: Path) -> str:
@@ -109,7 +149,13 @@ def is_text_encoder_key(base_key: str) -> bool:
 
 
 def canonicalize_module_key(base_key: str) -> str:
-    """Normalize Kohya, Diffusers, PEFT, and ComfyUI module prefixes for cross-LoRA matching."""
+    """Normalize Kohya, Diffusers, PEFT, and ComfyUI module prefixes for offline matching.
+
+    Note: offline normalization cannot resolve architectural aliases that remap layer
+    names via a model's state_dict (for example `unet.conv_in` vs
+    `diffusion_model.input_blocks.0.0`); attach a ComfyUI MODEL to resolve exact
+    model parameter targets.
+    """
     k = base_key.strip()
     for prefix in (
         "base_model.model.",
@@ -189,6 +235,55 @@ def export_key_names(base_key: str, convention: str) -> Tuple[str, str, str, str
     )
 
 
+def _peft_pattern_lookup(pattern_map: Mapping[str, Any], module_name: str, default: Any) -> Any:
+    """Match PEFT `alpha_pattern` / `rank_pattern` keys by exact or regex/suffix match."""
+    if not pattern_map:
+        return default
+    if module_name in pattern_map:
+        return pattern_map[module_name]
+    # PEFT matches pattern keys via regex search anchored at the end of module_name.
+    for pat, val in pattern_map.items():
+        try:
+            if re.search(rf"(^|\.){re.escape(str(pat))}$", module_name) or re.fullmatch(str(pat), module_name):
+                return val
+        except re.error:
+            if module_name.endswith(str(pat)):
+                return val
+    return default
+
+
+def _load_peft_sidecar_config(safetensors_path: Path) -> Optional[Dict[str, Any]]:
+    """Load sibling `adapter_config.json` when present beside a PEFT adapter file."""
+    cfg_path = safetensors_path.parent / "adapter_config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Malformed PEFT adapter_config.json beside {safetensors_path.name}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"PEFT adapter_config.json beside {safetensors_path.name} must be a JSON object")
+    peft_type = str(raw.get("peft_type", "LORA")).upper()
+    if peft_type != "LORA":
+        raise ValueError(f"Unsupported peft_type {peft_type!r} in {cfg_path.name}; only 'LORA' is supported")
+    return raw
+
+
+def _collect_unsupported_patch_keys(
+    modules: Sequence[LoRAModule],
+    passthrough_tensors: Mapping[str, torch.Tensor],
+) -> List[str]:
+    """Identify DoRA scales or non-LoRA weight-modifying passthrough tensors."""
+    bad: List[str] = []
+    for mod in modules:
+        if mod.dora_scale is not None:
+            bad.append(f"{mod.base_key}.dora_scale")
+    for key in sorted(passthrough_tensors.keys()):
+        if any(key.endswith(suf) for suf in _UNSUPPORTED_PATCH_SUFFIXES):
+            bad.append(key)
+    return bad
+
+
 def module_effective_factors(
     mod: LoRAModule,
     *,
@@ -200,21 +295,14 @@ def module_effective_factors(
     """
     scale = mod.scale
     if mod.mid is not None:
-        # LyCORIS Tucker conv decomposition:
-        # up: [c_out, r_out, 1, ...], mid: [r_out, r_in, *kshape], down: [r_in, c_in, 1, ...]
         mid_t = mod.mid.detach().to(device="cpu", dtype=dtype)
         r_out = int(mid_t.shape[0])
         r_in = int(mid_t.shape[1])
-        kshape = tuple(int(d) for d in mid_t.shape[2:])
         up_2d = mod.up.detach().to(device="cpu", dtype=dtype).reshape(-1, r_out)
         down_2d = mod.down.detach().to(device="cpu", dtype=dtype).reshape(r_in, -1)
-        # Contract r_in: [r_out, *kshape, c_in] -> [r_out, c_in, *kshape] -> [r_out, c_in * prod(kshape)]
         contracted = torch.tensordot(mid_t, down_2d, dims=([1], [0]))
         perm = [0, contracted.ndim - 1] + list(range(1, contracted.ndim - 1))
         a_2d = contracted.permute(*perm).contiguous().reshape(r_out, -1)
-        if kshape and not mod.conv_kernel_shape:
-            # Keep consistency when mid carries spatial dims.
-            pass
         return up_2d, a_2d, scale
 
     r = int(mod.down.shape[0])
@@ -244,14 +332,12 @@ def reshape_factors_for_conv(
 
 
 def quantize_group_int4_tensor(t: torch.Tensor, group_size: int = 64) -> Dict[str, torch.Tensor]:
-    """Asymmetric group-wise INT4 nibble packing (uint8 pairs + FP16 scale/zero_point).
-
-    Matches Atlas `quantize_group_int4` format for compatibility with Atlas
-    cartridge tools.
-    """
+    """Asymmetric group-wise INT4 nibble packing (uint8 pairs + FP16 scale/zero_point)."""
     if group_size <= 0 or group_size % 2 != 0:
         raise ValueError(f"group_size must be a positive even integer, got {group_size}")
     arr = np.ascontiguousarray(t.detach().to(device="cpu", dtype=torch.float32).numpy())
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("INT4 quantization input contains non-finite values (NaN or Inf)")
     orig_shape = arr.shape
     flat = arr.reshape(-1)
     n = flat.size
@@ -266,7 +352,7 @@ def quantize_group_int4_tensor(t: torch.Tensor, group_size: int = 64) -> Dict[st
     zp = gmin.astype(np.float16)
     zp_f32 = zp.astype(np.float32)
     if not (np.all(np.isfinite(scale_f32)) and np.all(np.isfinite(zp_f32))):
-        raise ValueError("INT4 quantization produced non-finite FP16 scale or zero-point")
+        raise ValueError("INT4 quantization overflowed FP16 scale or zero-point (magnitude exceeds FP16 range)")
     safe_scale = np.where(scale_f32 > 0.0, scale_f32, 1.0)
     q_raw = np.where(scale_f32 > 0.0, np.round((g - zp_f32) / safe_scale), 0.0)
     q = np.clip(q_raw, 0.0, 15.0).astype(np.uint8).reshape(-1)
@@ -375,6 +461,7 @@ def _load_int4_cartridge(
         )
 
     passthrough = {k: v for k, v in raw_tensors.items() if k not in consumed}
+    unsupported = _collect_unsupported_patch_keys(modules, passthrough)
     return LoRAState(
         path=str(path),
         name=path.stem,
@@ -384,11 +471,18 @@ def _load_int4_cartridge(
         modules=modules,
         passthrough_tensors=passthrough,
         metadata=metadata,
+        scaling_source="int4_cartridge_unit_alpha",
+        unsupported_patch_keys=unsupported,
     )
 
 
 def load_lora_safetensors(path: str | Path) -> LoRAState:
-    """Load any standard `.safetensors` LoRA or Atlas INT4 cartridge onto CPU."""
+    """Load any standard `.safetensors` LoRA or Atlas INT4 cartridge onto CPU.
+
+    Honors per-module `.alpha` tensors when present, or sibling PEFT
+    `adapter_config.json` (`lora_alpha`, `r`, `use_rslora`, `alpha_pattern`,
+    `rank_pattern`) for PEFT adapters without embedded `.alpha` tensors.
+    """
     p = Path(path)
     if not p.is_file():
         raise FileNotFoundError(f"LoRA file not found: {p}")
@@ -407,9 +501,13 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
     if fmt in COMPAT_INT4_FORMATS:
         return _load_int4_cartridge(p, raw_tensors, metadata, file_size, digest)
 
+    peft_cfg = _load_peft_sidecar_config(p)
     consumed: set[str] = set()
     modules: List[LoRAModule] = []
     keys_sorted = sorted(raw_tensors.keys())
+    used_tensor_alpha = False
+    used_peft_sidecar = False
+    used_implicit_unit = False
 
     for key in keys_sorted:
         if key in consumed:
@@ -431,6 +529,26 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
             if alpha_key in raw_tensors:
                 alpha_val = float(raw_tensors[alpha_key].detach().cpu().reshape(-1)[0].item())
                 consumed.add(alpha_key)
+                used_tensor_alpha = True
+            elif peft_cfg is not None and conv_name in _PEFT_CONVENTIONS:
+                # Apply exact PEFT scaling (lora_alpha / r, or lora_alpha / sqrt(r) for rsLoRA)
+                # encoded as equivalent ComfyUI `alpha = eff_scale * r_actual` so both our math
+                # and ComfyUI's `LoRAAdapter` (`alpha / rank`) produce identical scaling.
+                r_actual = int(down_t.shape[0])
+                cfg_r_default = peft_cfg.get("r", r_actual)
+                cfg_alpha_default = peft_cfg.get("lora_alpha", cfg_r_default)
+                r_pat = peft_cfg.get("rank_pattern") or {}
+                a_pat = peft_cfg.get("alpha_pattern") or {}
+                eff_r = float(_peft_pattern_lookup(r_pat, base, r_actual))
+                eff_a = float(_peft_pattern_lookup(a_pat, base, cfg_alpha_default))
+                if eff_r <= 0.0:
+                    raise ValueError(f"Non-positive rank {eff_r} in adapter_config.json for module {base!r}")
+                use_rslora = bool(peft_cfg.get("use_rslora", False))
+                eff_scale = (eff_a / math.sqrt(eff_r)) if use_rslora else (eff_a / eff_r)
+                alpha_val = float(eff_scale * float(r_actual))
+                used_peft_sidecar = True
+            else:
+                used_implicit_unit = True
 
             mid_t: Optional[torch.Tensor] = None
             if mid_suf is not None:
@@ -444,6 +562,12 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
             if dora_key in raw_tensors:
                 dora_t = raw_tensors[dora_key]
                 consumed.add(dora_key)
+            else:
+                for alt_dora in (f"{base}.dora_scale", f"{base}.lora_magnitude_vector", f"{base}.lora_magnitude_vector.default.weight"):
+                    if alt_dora in raw_tensors and alt_dora not in consumed:
+                        dora_t = raw_tensors[alt_dora]
+                        consumed.add(alt_dora)
+                        break
 
             if mid_t is not None and mid_t.ndim > 2:
                 kshape = tuple(int(d) for d in mid_t.shape[2:])
@@ -470,6 +594,19 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
 
     modules.sort(key=lambda m: m.base_key)
     passthrough = {k: v for k, v in raw_tensors.items() if k not in consumed}
+    unsupported = _collect_unsupported_patch_keys(modules, passthrough)
+    if peft_cfg is not None and bool(peft_cfg.get("use_dora", False)) and not any("dora" in k for k in unsupported):
+        unsupported.append("adapter_config.json:use_dora=true")
+
+    if used_peft_sidecar and not used_tensor_alpha:
+        scaling_src = "peft_adapter_config_rslora" if bool(peft_cfg.get("use_rslora", False)) else "peft_adapter_config"
+    elif used_tensor_alpha and not used_implicit_unit:
+        scaling_src = "tensor_alpha"
+    elif used_tensor_alpha or used_peft_sidecar:
+        scaling_src = "mixed_alpha_and_implicit_unit"
+    else:
+        scaling_src = "implicit_unit_scale"
+
     return LoRAState(
         path=str(p),
         name=p.stem,
@@ -479,6 +616,8 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
         modules=modules,
         passthrough_tensors=passthrough,
         metadata=metadata,
+        scaling_source=scaling_src,
+        unsupported_patch_keys=unsupported,
     )
 
 
@@ -515,19 +654,45 @@ def build_comfy_state_dict(
     return sd
 
 
+def _assert_not_source_path(out_path: Path, source_path: Optional[str | Path]) -> None:
+    if source_path is None:
+        return
+    src = Path(source_path).resolve()
+    dst = out_path.resolve()
+    if dst == src:
+        raise ValueError(f"Refusing to overwrite source LoRA file: {dst}")
+    if dst.exists() and src.exists() and os.path.samefile(str(src), str(dst)):
+        raise ValueError(f"Refusing to overwrite source LoRA file (same inode): {dst}")
+
+
 def _atomic_save_safetensors(
     tensors: Dict[str, torch.Tensor],
     out_path: Path,
     metadata: Optional[Mapping[str, str]] = None,
+    *,
+    overwrite: bool = False,
+    source_path: Optional[str | Path] = None,
 ) -> None:
+    """Atomically write safetensors; fails with FileExistsError if overwrite=False (concurrent-safe)."""
+    _assert_not_source_path(out_path, source_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not overwrite and out_path.exists():
+        raise FileExistsError(
+            f"Destination already exists: {out_path} (pass overwrite_existing=True to replace)"
+        )
     clean_meta = {str(k): str(v) for k, v in (metadata or {}).items()}
     fd, tmp_name = tempfile.mkstemp(prefix=".atlas_tmp_", suffix=".safetensors", dir=str(out_path.parent))
     os.close(fd)
     tmp_path = Path(tmp_name)
     try:
         safetensors_save_file(tensors, str(tmp_path), metadata=clean_meta)
-        os.replace(str(tmp_path), str(out_path))
+        if overwrite:
+            _assert_not_source_path(out_path, source_path)
+            os.replace(str(tmp_path), str(out_path))
+        else:
+            # Atomic link fails with FileExistsError if another process created out_path concurrently.
+            os.link(str(tmp_path), str(out_path))
+            tmp_path.unlink(missing_ok=True)
     except Exception:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
@@ -540,11 +705,13 @@ def save_fp16_cartridge(
     *,
     passthrough_tensors: Optional[Mapping[str, torch.Tensor]] = None,
     metadata: Optional[Mapping[str, str]] = None,
+    overwrite: bool = False,
+    source_path: Optional[str | Path] = None,
 ) -> Path:
     """Atomically write a standard ComfyUI-loadable FP16 LoRA cartridge `.safetensors`."""
     p = Path(out_path)
     sd = build_comfy_state_dict(modules, passthrough_tensors, tensor_dtype=torch.float16)
-    _atomic_save_safetensors(sd, p, metadata=metadata)
+    _atomic_save_safetensors(sd, p, metadata=metadata, overwrite=overwrite, source_path=source_path)
     return p
 
 
@@ -555,6 +722,8 @@ def save_int4_cartridge(
     passthrough_tensors: Optional[Mapping[str, torch.Tensor]] = None,
     metadata: Optional[Mapping[str, str]] = None,
     group_size: int = 64,
+    overwrite: bool = False,
+    source_path: Optional[str | Path] = None,
 ) -> Path:
     """Atomically write an asymmetric group-INT4 packed Atlas cartridge `.safetensors`."""
     p = Path(out_path)
@@ -593,7 +762,7 @@ def save_int4_cartridge(
     full_meta["key_convention"] = key_convention
     full_meta["module_conventions_json"] = json.dumps(mod_conventions, sort_keys=True)
     full_meta["conv_kernel_shapes_json"] = json.dumps(conv_shapes, sort_keys=True)
-    _atomic_save_safetensors(tensors, p, metadata=full_meta)
+    _atomic_save_safetensors(tensors, p, metadata=full_meta, overwrite=overwrite, source_path=source_path)
     return p
 
 
@@ -602,7 +771,6 @@ def sanitize_output_filename(raw_name: str, default_stem: str) -> str:
     name = (raw_name or "").strip()
     if not name:
         name = default_stem
-    # Reject path separators or parent traversal components explicitly.
     if "/" in name or "\\" in name or "\x00" in name or ".." in name:
         raise ValueError(f"Output filename must be a plain filename without path separators or '..': {raw_name!r}")
     name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")

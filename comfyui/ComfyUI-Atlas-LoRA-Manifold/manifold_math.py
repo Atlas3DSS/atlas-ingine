@@ -59,6 +59,55 @@ def _precision_dtype(precision: str) -> torch.dtype:
     raise ValueError(f"Unsupported precision {precision!r}; expected 'fp64' or 'fp32'")
 
 
+def _assert_finite_tensor(t: torch.Tensor, label: str) -> None:
+    if not bool(torch.isfinite(t).all().item()):
+        raise ValueError(f"Non-finite values (NaN/Inf) detected in {label}")
+
+
+def _normalize_target_descriptor(raw_target: Any) -> Tuple[str, Optional[Tuple[int, int, int]]]:
+    """Normalize a ComfyUI key_map value (param name or `(param_name, (dim, start, len))`)."""
+    if isinstance(raw_target, tuple) and len(raw_target) == 2:
+        param_name = str(raw_target[0])
+        sl = raw_target[1]
+        if isinstance(sl, (tuple, list)) and len(sl) == 3:
+            return param_name, (int(sl[0]), int(sl[1]), int(sl[2]))
+        return param_name, None
+    return str(raw_target), None
+
+
+def _target_key_id(param_name: str, slice_spec: Optional[Tuple[int, int, int]]) -> str:
+    if slice_spec is None:
+        return param_name
+    return f"{param_name}@slice({slice_spec[0]}:{slice_spec[1]}:{slice_spec[2]})"
+
+
+def _check_overlapping_slices(
+    descriptors: Sequence[Tuple[str, Optional[Tuple[int, int, int]]]],
+) -> Optional[str]:
+    """Return diagnostic message if two distinct descriptors overlap on the same parameter tensor."""
+    by_param: Dict[str, List[Optional[Tuple[int, int, int]]]] = {}
+    for param_name, sl in descriptors:
+        by_param.setdefault(param_name, []).append(sl)
+    for param_name, sl_list in sorted(by_param.items()):
+        uniq: List[Optional[Tuple[int, int, int]]] = []
+        for s in sl_list:
+            if s not in uniq:
+                uniq.append(s)
+        if len(uniq) <= 1:
+            continue
+        if any(s is None for s in uniq):
+            return f"Overlapping full-tensor and sliced targets on parameter {param_name!r}"
+        for i in range(len(uniq)):
+            d1, st1, ln1 = uniq[i]  # type: ignore[misc]
+            for j in range(i + 1, len(uniq)):
+                d2, st2, ln2 = uniq[j]  # type: ignore[misc]
+                if d1 != d2:
+                    return f"Multi-axis overlapping slices on parameter {param_name!r}: {uniq[i]} vs {uniq[j]}"
+                if max(st1, st2) < min(st1 + ln1, st2 + ln2):
+                    return f"Partially overlapping slices on parameter {param_name!r}: {uniq[i]} vs {uniq[j]}"
+    return None
+
+
 @dataclass
 class ModuleSVDResult:
     """Exact QR-SVD decomposition of one LoRA module update `scale * B @ A`."""
@@ -82,8 +131,12 @@ def compute_module_qr_svd(
 ) -> ModuleSVDResult:
     """Compute exact SVD of `scale * (b_2d @ a_2d)` via thin QR without dense materialization."""
     dt = _precision_dtype(precision)
+    if not math.isfinite(float(scale)):
+        raise ValueError(f"Non-finite LoRA scale: {scale}")
     b = b_2d.detach().to(device="cpu", dtype=dt)
     a = a_2d.detach().to(device="cpu", dtype=dt)
+    _assert_finite_tensor(b, "LoRA up/B factor")
+    _assert_finite_tensor(a, "LoRA down/A factor")
     if b.numel() == 0 or a.numel() == 0 or scale == 0.0:
         r0 = 0
         return ModuleSVDResult(
@@ -104,8 +157,11 @@ def compute_module_qr_svd(
     u = qb @ u_hat
     vt = vt_hat @ qa.T
 
+    _assert_finite_tensor(s, "QR-SVD singular values")
     s_sq = (s.to(torch.float64) ** 2).tolist()
     total_energy = float(sum(s_sq))
+    if not math.isfinite(total_energy):
+        raise ValueError("Overflow while accumulating squared singular values in QR-SVD")
     frob_norm = math.sqrt(total_energy) if total_energy > 0.0 else 0.0
     r1_energy = float(s_sq[0]) if len(s_sq) >= 1 else 0.0
     r2_energy = float(s_sq[0] + (s_sq[1] if len(s_sq) >= 2 else 0.0)) if len(s_sq) >= 1 else 0.0
@@ -152,7 +208,10 @@ def lowrank_frobenius_inner(
         )
     gb = b1.to(dtype).T @ b2.to(dtype)  # [r1, r2]
     ga = a1.to(dtype) @ a2.to(dtype).T  # [r1, r2]
-    return float(s1 * s2 * torch.sum(gb * ga).item())
+    val = float(s1 * s2 * torch.sum(gb * ga).item())
+    if not math.isfinite(val):
+        raise ValueError("Non-finite Frobenius inner product encountered")
+    return val
 
 
 def lowrank_squared_diff(
@@ -163,11 +222,19 @@ def lowrank_squared_diff(
     a_hat: torch.Tensor,
     s_hat: float,
 ) -> float:
-    """Exact `||s_ref * B_ref A_ref - s_hat * B_hat A_hat||_F^2` in FP64."""
+    """Exact `||s_ref * B_ref A_ref - s_hat * B_hat A_hat||_F^2` in FP64; fails on NaN/Inf."""
+    _assert_finite_tensor(b_ref, "reference B factor")
+    _assert_finite_tensor(a_ref, "reference A factor")
+    _assert_finite_tensor(b_hat, "quantized B factor")
+    _assert_finite_tensor(a_hat, "quantized A factor")
     e_ref = lowrank_frobenius_inner(b_ref, a_ref, s_ref, b_ref, a_ref, s_ref, dtype=torch.float64)
     e_hat = lowrank_frobenius_inner(b_hat, a_hat, s_hat, b_hat, a_hat, s_hat, dtype=torch.float64)
     cross = lowrank_frobenius_inner(b_ref, a_ref, s_ref, b_hat, a_hat, s_hat, dtype=torch.float64)
-    return max(0.0, e_ref + e_hat - 2.0 * cross)
+    diff = e_ref + e_hat - 2.0 * cross
+    if not math.isfinite(diff):
+        raise ValueError("Non-finite reconstruction error in lowrank_squared_diff")
+    # Guard only tiny negative floating-point roundoff around zero.
+    return 0.0 if diff < 0.0 else diff
 
 
 @dataclass
@@ -205,8 +272,15 @@ def compress_lora_to_cartridge(
     precision: str = "fp64",
     keep_top_energy_pct: float = 100.0,
     group_size: int = 64,
+    overwrite: bool = False,
 ) -> CompressionResult:
-    """Run exact FP64/FP32 QR-SVD ridge extraction and write FP16 or INT4 cartridge."""
+    """Run exact FP64/FP32 QR-SVD ridge extraction and write FP16 or INT4 cartridge.
+
+    Refuses adapters containing DoRA scales or non-LoRA weight-modifying patches
+    (`.diff`, `.w_norm`, `.set_weight`, LoHa/LoKr), refuses overwriting the source
+    file, refuses overwriting an existing destination unless `overwrite=True`, and
+    validates all cast/quantized tensors and error metrics are finite before writing.
+    """
     if target_rank < 1 or target_rank > 64:
         raise ValueError(f"target_rank must be in 1..64, got {target_rank}")
     fmt = export_format.strip().lower()
@@ -218,6 +292,13 @@ def compress_lora_to_cartridge(
     state = load_lora_safetensors(source_path)
     if not state.modules:
         raise ValueError(f"No supported LoRA modules found in {source_path}")
+    if state.unsupported_patch_keys:
+        sample = ", ".join(state.unsupported_patch_keys[:5])
+        more = f" (+{len(state.unsupported_patch_keys) - 5} more)" if len(state.unsupported_patch_keys) > 5 else ""
+        raise ValueError(
+            f"Cannot certify QR-SVD cartridge energy retention on adapter with DoRA or non-LoRA weight patches: "
+            f"{sample}{more}. Only pure low-rank B@A LoRA adapters are supported for cartridge compression."
+        )
 
     svds: List[Tuple[LoRAModule, torch.Tensor, torch.Tensor, float, ModuleSVDResult]] = []
     for mod in state.modules:
@@ -231,7 +312,7 @@ def compress_lora_to_cartridge(
     nonzero_eff = [item[4].effective_rank for item in svds if item[4].total_energy > 0.0]
     mean_eff_rank = float(sum(nonzero_eff) / len(nonzero_eff)) if nonzero_eff else 0.0
 
-    # Select kept modules when keep_top_energy_pct < 100.0 (sorted by energy descending, tie-break base_key).
+    # Ranks individual modules (not whole transformer blocks) when keep_top_energy_pct < 100.
     if keep_top_energy_pct >= 100.0 or total_energy <= 0.0:
         kept_keys = {item[0].base_key for item in svds}
     else:
@@ -260,10 +341,18 @@ def compress_lora_to_cartridge(
         root_s = torch.sqrt(s_top)
         b_f = svd.u[:, :rk] * root_s.unsqueeze(0)
         a_f = root_s.unsqueeze(1) * svd.vt[:rk, :]
+        _assert_finite_tensor(b_f, f"{mod.base_key} rank-{rk} B factor")
+        _assert_finite_tensor(a_f, f"{mod.base_key} rank-{rk} A factor")
 
         if fmt == "fp16":
             b_q = b_f.to(torch.float16)
             a_q = a_f.to(torch.float16)
+            if not (bool(torch.isfinite(b_q).all().item()) and bool(torch.isfinite(a_q).all().item())):
+                raise ValueError(
+                    f"FP16 overflow while exporting module {mod.base_key!r}: balanced factor magnitude "
+                    f"(max B={float(b_f.abs().max().item()):.3e}, max A={float(a_f.abs().max().item()):.3e}) "
+                    f"exceeds float16 finite range (65504)."
+                )
             b_eval = b_q.to(torch.float64)
             a_eval = a_q.to(torch.float64)
             b_store, a_store = reshape_factors_for_conv(b_q, a_q, mod.conv_kernel_shape)
@@ -276,6 +365,8 @@ def compress_lora_to_cartridge(
             a_eval = dequantize_group_int4_tensor(qa["qdata"], qa["scale"], qa["zero"], qa["shape"], group_size).to(
                 torch.float64
             )
+            _assert_finite_tensor(b_eval, f"{mod.base_key} INT4 dequantized B")
+            _assert_finite_tensor(a_eval, f"{mod.base_key} INT4 dequantized A")
             b_store, a_store = reshape_factors_for_conv(b_f.to(torch.float32), a_f.to(torch.float32), mod.conv_kernel_shape)
 
         total_sq_err += lowrank_squared_diff(b_ref, a_ref, s_ref, b_eval, a_eval, 1.0)
@@ -288,7 +379,7 @@ def compress_lora_to_cartridge(
                 up=b_store,
                 alpha=float(rk),
                 mid=None,
-                dora_scale=mod.dora_scale,
+                dora_scale=None,
                 conv_kernel_shape=mod.conv_kernel_shape,
                 is_text_encoder=mod.is_text_encoder,
             )
@@ -299,10 +390,21 @@ def compress_lora_to_cartridge(
     rank_pct = (100.0 * target_rank_energy / total_energy) if total_energy > 0.0 else 0.0
     post_quant_pct = (100.0 * max(0.0, 1.0 - total_sq_err / total_energy)) if total_energy > 0.0 else 100.0
 
+    for label, val in (
+        ("r1_energy_pct", r1_pct),
+        ("r2_energy_pct", r2_pct),
+        ("target_rank_energy_pct", rank_pct),
+        ("post_quant_retained_pct", post_quant_pct),
+        ("mean_effective_rank", mean_eff_rank),
+    ):
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite export metric {label}={val}; refusing to publish cartridge")
+
     meta = {
         "atlas_cartridge_generator": "ComfyUI-Atlas-LoRA-Manifold",
         "source_lora_name": state.name,
         "source_lora_sha256": state.sha256,
+        "source_scaling": state.scaling_source,
         "target_rank": str(target_rank),
         "precision": precision.lower(),
         "keep_top_energy_pct": f"{keep_top_energy_pct:.2f}",
@@ -316,7 +418,14 @@ def compress_lora_to_cartridge(
 
     out_p = Path(export_path)
     if fmt == "fp16":
-        save_fp16_cartridge(out_p, exported_modules, passthrough_tensors=state.passthrough_tensors, metadata=meta)
+        save_fp16_cartridge(
+            out_p,
+            exported_modules,
+            passthrough_tensors=state.passthrough_tensors,
+            metadata=meta,
+            overwrite=overwrite,
+            source_path=source_path,
+        )
     else:
         save_int4_cartridge(
             out_p,
@@ -324,6 +433,8 @@ def compress_lora_to_cartridge(
             passthrough_tensors=state.passthrough_tensors,
             metadata=meta,
             group_size=group_size,
+            overwrite=overwrite,
+            source_path=source_path,
         )
 
     export_bytes = out_p.stat().st_size
@@ -334,13 +445,13 @@ def compress_lora_to_cartridge(
 
     lines = [
         f"Atlas LoRA Cartridge Export ({fmt.upper()}, rank-{target_rank}, {precision.upper()} QR-SVD)",
-        f"Source: {state.name} ({src_mib:.3f} MiB, {len(state.modules)} modules)",
+        f"Source: {state.name} ({src_mib:.3f} MiB, {len(state.modules)} modules, scaling={state.scaling_source})",
         f"Export: {out_p.name} ({out_mib:.3f} MiB, {len(exported_modules)}/{len(state.modules)} modules, {ratio:.2f}x smaller)",
         f"Energy retained: R1={r1_pct:.2f}% | R2={r2_pct:.2f}% | rank-{target_rank} pre-quant={rank_pct:.2f}% | post-{fmt.upper()}={post_quant_pct:.2f}%",
         f"Mean effective rank: {mean_eff_rank:.2f} | Direct ComfyUI LoraLoader: {'yes' if fmt == 'fp16' else 'no (use AtlasLoRAManifoldStacker to dequantize INT4)'}",
     ]
     if state.passthrough_tensors:
-        lines.append(f"Passthrough non-LoRA tensors preserved: {len(state.passthrough_tensors)}")
+        lines.append(f"Non-weight passthrough tensors preserved: {len(state.passthrough_tensors)}")
 
     return CompressionResult(
         source_path=str(state.path),
@@ -366,9 +477,9 @@ def compress_lora_to_cartridge(
     )
 
 
-def classify_layer_band(base_key: str) -> str:
-    """Classify a LoRA module key into `down`, `mid`, `up`, `text_encoder`, or `other`."""
-    low = base_key.lower()
+def classify_layer_band(key: str) -> str:
+    """Classify a LoRA key or resolved ComfyUI parameter name into `down`, `mid`, `up`, `text_encoder`, or `other`."""
+    low = key.lower()
     if any(low.startswith(p) for p in ("lora_te", "text_encoder", "text_encoders", "clip_", "t5xxl", "te1_", "te2_")):
         return "text_encoder"
     if any(tok in low for tok in ("down_blocks", "input_blocks", "down_samplers", "downsamplers")):
@@ -398,7 +509,8 @@ class ManifoldInspectionReport:
     """Pairwise overlap matrix, norm balance, and pre-generation collision warnings."""
 
     names: List[str]
-    strengths: List[float]
+    strengths_model: List[float]
+    strengths_clip: List[float]
     raw_norms: List[float]
     effective_norms: List[float]
     total_stacked_norm: float
@@ -414,81 +526,180 @@ class ManifoldInspectionReport:
     all_warnings: List[str]
     has_collision: bool
     has_norm_dominance: bool
+    target_resolution_mode: str
     report_text: str
     overlap_json: str
+
+
+def _resolve_module_target(
+    mod: LoRAModule,
+    model_key_map: Optional[Mapping[str, Any]],
+    clip_key_map: Optional[Mapping[str, Any]],
+) -> Tuple[Optional[str], Optional[Tuple[str, Optional[Tuple[int, int, int]]]], bool]:
+    """Resolve `(target_id, (param_name, slice_spec), is_clip_target)`.
+
+    When `model_key_map` is provided, resolves against the real ComfyUI key maps
+    (returning `(None, None, False)` for keys ComfyUI ignores). When offline
+    (`model_key_map is None`), uses `mod.canonical_key`.
+    """
+    if model_key_map is None and clip_key_map is None:
+        return mod.canonical_key, (mod.canonical_key, None), mod.is_text_encoder
+    if model_key_map is not None and mod.base_key in model_key_map:
+        param_name, sl = _normalize_target_descriptor(model_key_map[mod.base_key])
+        return _target_key_id(param_name, sl), (param_name, sl), False
+    if clip_key_map is not None and mod.base_key in clip_key_map:
+        param_name, sl = _normalize_target_descriptor(clip_key_map[mod.base_key])
+        return _target_key_id(param_name, sl), (param_name, sl), True
+    return None, None, False
+
+
+# FactorEntry = (B_2d, A_2d, scale, band, is_clip_target)
+FactorEntry = Tuple[torch.Tensor, torch.Tensor, float, str, bool]
 
 
 def _factor_map_for_state(
     state: LoRAState,
     *,
-    strength: float = 1.0,
+    strength_model: float = 1.0,
+    strength_clip: float = 1.0,
     include_text_encoder: bool = False,
+    model_key_map: Optional[Mapping[str, Any]] = None,
+    clip_key_map: Optional[Mapping[str, Any]] = None,
     dtype: torch.dtype = torch.float64,
-) -> Dict[str, Tuple[torch.Tensor, torch.Tensor, float, str]]:
-    """Map `canonical_key -> (B_2d, A_2d, effective_scale, band)`."""
-    out: Dict[str, Tuple[torch.Tensor, torch.Tensor, float, str]] = {}
+) -> Tuple[Dict[str, List[FactorEntry]], List[Tuple[str, Optional[Tuple[int, int, int]]]], int]:
+    """Map `target_id -> list[(B_2d, A_2d, eff_scale, band, is_clip)]` plus slice descriptors & unresolved count."""
+    out: Dict[str, List[FactorEntry]] = {}
+    descs: List[Tuple[str, Optional[Tuple[int, int, int]]]] = []
+    unresolved = 0
     for mod in state.modules:
-        if mod.is_text_encoder and not include_text_encoder:
+        tid, desc, is_clip = _resolve_module_target(mod, model_key_map, clip_key_map)
+        if tid is None or desc is None:
+            unresolved += 1
+            continue
+        if is_clip and not include_text_encoder:
             continue
         b_2d, a_2d, s = module_effective_factors(mod, dtype=dtype)
-        eff_s = s * float(strength)
-        band = classify_layer_band(mod.base_key)
-        out[mod.canonical_key] = (b_2d, a_2d, eff_s, band)
-    return out
+        st = float(strength_clip) if is_clip else float(strength_model)
+        band = classify_layer_band(desc[0] if model_key_map is not None else mod.base_key)
+        out.setdefault(tid, []).append((b_2d, a_2d, s * st, band, is_clip))
+        descs.append(desc)
+    return out, descs, unresolved
+
+
+def _list_inner_product(
+    entries_a: Sequence[FactorEntry],
+    entries_b: Sequence[FactorEntry],
+    *,
+    dtype: torch.dtype = torch.float64,
+) -> Tuple[float, int]:
+    """Exact `<sum entries_a, sum entries_b>_F` plus count of shape mismatches."""
+    total = 0.0
+    bad = 0
+    for ba, aa, sa, _, _ in entries_a:
+        for bb, ab, sb, _, _ in entries_b:
+            if ba.shape[0] != bb.shape[0] or aa.shape[1] != ab.shape[1]:
+                bad += 1
+                continue
+            total += lowrank_frobenius_inner(ba, aa, sa, bb, ab, sb, dtype=dtype)
+    return total, bad
 
 
 def compute_stack_frobenius_norm(
-    factor_maps: Sequence[Mapping[str, Tuple[torch.Tensor, torch.Tensor, float, str]]],
+    factor_maps: Sequence[Mapping[str, Sequence[FactorEntry]]],
     *,
     dtype: torch.dtype = torch.float64,
 ) -> float:
-    """Exact `||sum_i dW_i||_F` across all modules via low-rank Gram contractions."""
-    by_mod: Dict[str, List[Tuple[torch.Tensor, torch.Tensor, float]]] = {}
+    """Exact `||sum_i dW_i||_F` across all targets via low-rank Gram contractions."""
+    by_target: Dict[str, List[FactorEntry]] = {}
     for fmap in factor_maps:
-        for ck, (b, a, s, _) in fmap.items():
-            if s != 0.0:
-                by_mod.setdefault(ck, []).append((b, a, s))
+        for tid, entries in fmap.items():
+            for ent in entries:
+                if ent[2] != 0.0:
+                    by_target.setdefault(tid, []).append(ent)
 
     total_sq = 0.0
-    for entries in by_mod.values():
+    for entries in by_target.values():
         k = len(entries)
         for i in range(k):
-            bi, ai, si = entries[i]
+            bi, ai, si, _, _ = entries[i]
             total_sq += lowrank_frobenius_inner(bi, ai, si, bi, ai, si, dtype=dtype)
             for j in range(i + 1, k):
-                bj, aj, sj = entries[j]
+                bj, aj, sj, _, _ = entries[j]
                 if bi.shape[0] == bj.shape[0] and ai.shape[1] == aj.shape[1]:
                     total_sq += 2.0 * lowrank_frobenius_inner(bi, ai, si, bj, aj, sj, dtype=dtype)
+    if not math.isfinite(total_sq):
+        raise ValueError("Non-finite stacked Frobenius norm encountered")
     return math.sqrt(max(0.0, total_sq))
 
 
 def inspect_lora_manifold(
     states: Sequence[LoRAState],
-    strengths: Optional[Sequence[float]] = None,
+    strengths_model: Optional[Sequence[float]] = None,
     *,
+    strengths_clip: Optional[Sequence[float]] = None,
     collision_threshold: float = 0.25,
     norm_dominance_ratio: float = 3.0,
     include_text_encoder: bool = False,
+    model_key_map: Optional[Mapping[str, Any]] = None,
+    clip_key_map: Optional[Mapping[str, Any]] = None,
     precision: str = "fp64",
 ) -> ManifoldInspectionReport:
-    """Compute exact pairwise Frobenius |cos| overlap and pre-generation collision/norm warnings."""
+    """Compute exact pairwise Frobenius |cos| overlap and pre-generation collision/norm warnings.
+
+    Uses per-target strengths (`strengths_model` for diffusion modules, `strengths_clip`
+    for text-encoder modules when `include_text_encoder=True`). When `model_key_map`
+    is supplied (by attaching a ComfyUI MODEL), resolves same-target aliases through
+    ComfyUI's key map; otherwise clearly labels output as an offline file-key estimate.
+    """
     n = len(states)
     if n < 2:
         raise ValueError(f"AtlasLoRAManifoldInspector requires at least 2 LoRAs, got {n}")
     dt = _precision_dtype(precision)
-    if strengths is None:
-        st_list = [1.0] * n
+    if strengths_model is None:
+        sm_list = [1.0] * n
     else:
-        if len(strengths) != n:
-            raise ValueError(f"Length mismatch: {len(strengths)} strengths for {n} LoRAs")
-        st_list = [float(x) for x in strengths]
+        if len(strengths_model) != n:
+            raise ValueError(f"Length mismatch: {len(strengths_model)} model strengths for {n} LoRAs")
+        sm_list = [float(x) for x in strengths_model]
+
+    if strengths_clip is None:
+        sc_list = list(sm_list)
+    else:
+        if len(strengths_clip) != n:
+            raise ValueError(f"Length mismatch: {len(strengths_clip)} clip strengths for {n} LoRAs")
+        sc_list = [float(x) for x in strengths_clip]
 
     names = [s.name for s in states]
-    raw_maps = [_factor_map_for_state(s, strength=1.0, include_text_encoder=include_text_encoder, dtype=dt) for s in states]
-    eff_maps = [
-        _factor_map_for_state(s, strength=st_list[i], include_text_encoder=include_text_encoder, dtype=dt)
-        for i, s in enumerate(states)
-    ]
+    resolved_mode = "exact_model_targets" if (model_key_map is not None or clip_key_map is not None) else "offline_file_keys"
+
+    raw_maps: List[Dict[str, List[FactorEntry]]] = []
+    eff_maps: List[Dict[str, List[FactorEntry]]] = []
+    all_descs: List[Tuple[str, Optional[Tuple[int, int, int]]]] = []
+    unresolved_counts: List[int] = []
+
+    for i, s in enumerate(states):
+        rmap, descs, unres = _factor_map_for_state(
+            s,
+            strength_model=1.0,
+            strength_clip=1.0,
+            include_text_encoder=include_text_encoder,
+            model_key_map=model_key_map,
+            clip_key_map=clip_key_map,
+            dtype=dt,
+        )
+        emap, _, _ = _factor_map_for_state(
+            s,
+            strength_model=sm_list[i],
+            strength_clip=sc_list[i],
+            include_text_encoder=include_text_encoder,
+            model_key_map=model_key_map,
+            clip_key_map=clip_key_map,
+            dtype=dt,
+        )
+        raw_maps.append(rmap)
+        eff_maps.append(emap)
+        all_descs.extend(descs)
+        unresolved_counts.append(unres)
 
     raw_norms: List[float] = []
     eff_norms: List[float] = []
@@ -496,13 +707,13 @@ def inspect_lora_manifold(
     for i in range(n):
         e_raw = 0.0
         b_e: Dict[str, float] = {"down": 0.0, "mid": 0.0, "up": 0.0, "other": 0.0}
-        for _, (b, a, s, band) in raw_maps[i].items():
-            e_m = lowrank_frobenius_inner(b, a, s, b, a, s, dtype=dt)
-            e_raw += e_m
-            b_e[band if band in b_e else "other"] += e_m
-        rn = math.sqrt(max(0.0, e_raw))
-        raw_norms.append(rn)
-        eff_norms.append(abs(st_list[i]) * rn)
+        for entries in raw_maps[i].values():
+            e_t, _ = _list_inner_product(entries, entries, dtype=dt)
+            e_raw += e_t
+            band = entries[0][3]
+            b_e[band if band in b_e else "other"] += e_t
+        raw_norms.append(math.sqrt(max(0.0, e_raw)))
+        eff_norms.append(compute_stack_frobenius_norm([eff_maps[i]], dtype=dt))
         band_energies.append(b_e)
 
     signed_cos = [[0.0] * n for _ in range(n)]
@@ -515,12 +726,33 @@ def inspect_lora_manifold(
 
     pairs: List[PairOverlap] = []
     mismatch_warnings: List[str] = []
+
+    if resolved_mode == "offline_file_keys":
+        mismatch_warnings.append(
+            "OFFLINE FILE-KEY ESTIMATE (no MODEL attached): same-weight aliases remapped by ComfyUI's U-Net key map "
+            "(e.g. unet.conv_in vs diffusion_model.input_blocks.0.0) are not resolved without connecting MODEL."
+        )
+
+    slice_overlap_msg = _check_overlapping_slices(all_descs)
+    if slice_overlap_msg:
+        mismatch_warnings.append(f"SLICE OVERLAP WARNING: {slice_overlap_msg}.")
+
     for i in range(n):
-        if len(raw_maps[i]) == 0 and len(states[i].modules) > 0 and not include_text_encoder:
+        if states[i].unsupported_patch_keys:
+            sample = ", ".join(states[i].unsupported_patch_keys[:3])
             mismatch_warnings.append(
-                f"NO DIFFUSION MODULES: [{i}] {names[i]} only contains text-encoder modules; enable include_text_encoder=True to inspect it."
+                f"UNSUPPORTED PATCHES: [{i}] {names[i]} has {len(states[i].unsupported_patch_keys)} DoRA/non-LoRA "
+                f"patch key(s) ({sample}); norms and |cos| cover pure B@A factors only."
             )
-    total_eff_sq = sum(en * en for en in eff_norms)
+        if len(raw_maps[i]) == 0 and len(states[i].modules) > 0:
+            if not include_text_encoder and all(m.is_text_encoder for m in states[i].modules):
+                mismatch_warnings.append(
+                    f"NO DIFFUSION MODULES: [{i}] {names[i]} only contains text-encoder modules; enable include_text_encoder=True to inspect it."
+                )
+            elif resolved_mode == "exact_model_targets":
+                mismatch_warnings.append(
+                    f"UNRESOLVED TARGETS: [{i}] {names[i]} matched 0 target keys on the connected model ({unresolved_counts[i]} unresolved)."
+                )
 
     for i in range(n):
         for j in range(i + 1, n):
@@ -529,15 +761,13 @@ def inspect_lora_manifold(
             band_inner: Dict[str, float] = {"down": 0.0, "mid": 0.0, "up": 0.0, "other": 0.0}
             matched = 0
             shape_bad = 0
-            for ck in common:
-                bi, ai, si, band = raw_maps[i][ck]
-                bj, aj, sj, _ = raw_maps[j][ck]
-                if bi.shape[0] != bj.shape[0] or ai.shape[1] != aj.shape[1]:
-                    shape_bad += 1
-                    continue
-                matched += 1
-                val = lowrank_frobenius_inner(bi, ai, si, bj, aj, sj, dtype=dt)
+            for tid in common:
+                val, bad = _list_inner_product(raw_maps[i][tid], raw_maps[j][tid], dtype=dt)
+                shape_bad += bad
+                if bad == 0:
+                    matched += 1
                 inner_raw += val
+                band = raw_maps[i][tid][0][3]
                 band_inner[band if band in band_inner else "other"] += val
 
             denom = raw_norms[i] * raw_norms[j]
@@ -546,9 +776,6 @@ def inspect_lora_manifold(
             signed_cos[i][j] = signed_cos[j][i] = sc
             abs_cos[i][j] = abs_cos[j][i] = ac
             shared_mat[i][j] = shared_mat[j][i] = matched
-
-            # Effective inner product includes signed strengths for exact stacked norm.
-            total_eff_sq += 2.0 * st_list[i] * st_list[j] * inner_raw
 
             band_abs: Dict[str, float] = {}
             for bname in ("down", "mid", "up", "other"):
@@ -574,13 +801,12 @@ def inspect_lora_manifold(
                 )
             elif shape_bad > 0:
                 mismatch_warnings.append(
-                    f"SHAPE MISMATCH: [{i}] {names[i]} and [{j}] {names[j]} skipped {shape_bad} modules with differing tensor shapes."
+                    f"SHAPE MISMATCH: [{i}] {names[i]} and [{j}] {names[j]} skipped {shape_bad} module pairs with differing tensor shapes."
                 )
 
-    total_stacked_norm = math.sqrt(max(0.0, total_eff_sq))
+    total_stacked_norm = compute_stack_frobenius_norm(eff_maps, dtype=dt)
     sum_eff_norms = float(sum(eff_norms))
 
-    # Participation ratio PR = (sum lambda)^2 / sum(lambda^2) of signed cosine Gram matrix.
     gram = np.array(signed_cos, dtype=np.float64)
     eigvals = np.maximum(np.linalg.eigvalsh(gram), 0.0)
     e_sum = float(np.sum(eigvals))
@@ -625,15 +851,16 @@ def inspect_lora_manifold(
     all_warnings = collision_warnings + norm_warnings + mismatch_warnings
 
     lines = [
-        f"Atlas LoRA Manifold Inspector ({n} LoRAs, {precision.upper()} exact Frobenius Gram)",
+        f"Atlas LoRA Manifold Inspector ({n} LoRAs, {precision.upper()}, mode={resolved_mode})",
         f"Participation ratio PR={pr:.2f}/{n} | Stacked ||sum dW||_F={total_stacked_norm:.4f} (sum of norms={sum_eff_norms:.4f})",
         "",
         "Adapters:",
     ]
     for i in range(n):
         lines.append(
-            f"  [{i}] {names[i]}: strength={st_list[i]:.3f}, raw ||dW||_F={raw_norms[i]:.4f}, "
-            f"eff ||dW||_F={eff_norms[i]:.4f}, modules={len(raw_maps[i])}"
+            f"  [{i}] {names[i]}: strength_model={sm_list[i]:.3f}, strength_clip={sc_list[i]:.3f}, "
+            f"raw ||dW||_F={raw_norms[i]:.4f}, eff ||dW||_F={eff_norms[i]:.4f}, "
+            f"targets={len(raw_maps[i])}, scaling={states[i].scaling_source}"
         )
     lines.append("")
     lines.append("Pairwise |cos| matrix:")
@@ -653,8 +880,10 @@ def inspect_lora_manifold(
         )
 
     payload = {
+        "target_resolution_mode": resolved_mode,
         "names": names,
-        "strengths": st_list,
+        "strengths_model": sm_list,
+        "strengths_clip": sc_list,
         "raw_norms": [round(x, 6) for x in raw_norms],
         "effective_norms": [round(x, 6) for x in eff_norms],
         "total_stacked_norm": round(total_stacked_norm, 6),
@@ -672,7 +901,8 @@ def inspect_lora_manifold(
 
     return ManifoldInspectionReport(
         names=names,
-        strengths=st_list,
+        strengths_model=sm_list,
+        strengths_clip=sc_list,
         raw_norms=raw_norms,
         effective_norms=eff_norms,
         total_stacked_norm=total_stacked_norm,
@@ -688,6 +918,7 @@ def inspect_lora_manifold(
         all_warnings=all_warnings,
         has_collision=len(collision_pairs) > 0,
         has_norm_dominance=len(norm_warnings) > 0,
+        target_resolution_mode=resolved_mode,
         report_text="\n".join(lines),
         overlap_json=json.dumps(payload, indent=2, sort_keys=True),
     )
@@ -752,7 +983,7 @@ def select_low_overlap_subset(
 
 
 def deterministic_disjoint_channel_masks(
-    canonical_key: str,
+    target_key: str,
     out_dim: int,
     num_adapters: int,
     seed: int,
@@ -760,7 +991,7 @@ def deterministic_disjoint_channel_masks(
     """Partition `0..out_dim-1` deterministically into `num_adapters` disjoint boolean masks."""
     if num_adapters <= 1:
         return [torch.ones((out_dim,), dtype=torch.bool)]
-    digest = hashlib.sha256(f"atlas_static_omc_v1:{int(seed)}:{canonical_key}".encode("utf-8")).digest()
+    digest = hashlib.sha256(f"atlas_static_omc_v1:{int(seed)}:{target_key}".encode("utf-8")).digest()
     rng_seed = int.from_bytes(digest[:8], byteorder="little", signed=False)
     rng = np.random.default_rng(rng_seed)
     perm = rng.permutation(out_dim)
@@ -811,6 +1042,7 @@ class StackPlanResult:
     band_module_counts: Dict[str, int]
     omc_masked_modules: int
     omc_max_branch_inner: float
+    target_resolution_mode: str
     warnings: List[str]
     report_text: str
 
@@ -859,21 +1091,36 @@ def prepare_manifold_stack(
     static_omc_mode: str = "off",
     omc_seed: int = 103951,
     max_total_norm: float = 0.0,
+    model_key_map: Optional[Mapping[str, Any]] = None,
+    clip_key_map: Optional[Mapping[str, Any]] = None,
+    require_resolved_targets: bool = False,
     precision: str = "fp64",
 ) -> StackPlanResult:
     """Apply selection, band routing, static disjoint OMC, and exact total norm cap.
 
-    Returns ComfyUI-compatible low-rank state dicts (never dense full-weight
-    materialization) plus a complete diagnostic report.
+    When `model_key_map` is provided (always true for stock ComfyUI ModelPatcher
+    calls), resolves all same-weight aliases and slices against actual model
+    parameters. Exact modes (`max_total_norm > 0`, `static_omc_mode != 'off'`,
+    `band_preserve_norm=True`) fail closed on adapters carrying DoRA scales or
+    non-LoRA weight patches (`.diff`, `.w_norm`, `.set_weight`, LoHa/LoKr) or
+    overlapping partial slices, while plain stacking keeps them compatible.
     """
     if not entries:
         raise ValueError("AtlasLoRAManifoldStacker requires at least 1 LoRA entry")
     omc_m = static_omc_mode.strip().lower()
     if omc_m not in ("off", "disjoint_unscaled", "disjoint_preserve_norm"):
         raise ValueError(f"Unknown static_omc_mode {static_omc_mode!r}")
-    if max_total_norm < 0.0:
-        raise ValueError(f"max_total_norm must be >= 0, got {max_total_norm}")
+    if max_total_norm < 0.0 or not math.isfinite(max_total_norm):
+        raise ValueError(f"max_total_norm must be finite and >= 0, got {max_total_norm}")
     dt = _precision_dtype(precision)
+
+    exact_mode = (max_total_norm > 0.0) or (omc_m != "off") or bool(band_preserve_norm)
+    resolved_mode = "exact_model_targets" if model_key_map is not None else "offline_file_keys"
+    if exact_mode and require_resolved_targets and model_key_map is None:
+        raise ValueError(
+            "Exact norm cap, static OMC, and band_preserve_norm require a ComfyUI MODEL key map "
+            "to resolve same-target parameter aliases."
+        )
 
     warnings: List[str] = []
     n = len(entries)
@@ -881,7 +1128,10 @@ def prepare_manifold_stack(
         insp = inspect_lora_manifold(
             [e.state for e in entries],
             [e.strength_model for e in entries],
+            strengths_clip=[e.strength_clip for e in entries],
             collision_threshold=collision_threshold,
+            model_key_map=model_key_map,
+            clip_key_map=clip_key_map,
             precision=precision,
         )
         selected_indices = select_low_overlap_subset(
@@ -892,7 +1142,6 @@ def prepare_manifold_stack(
             anchor_first=anchor_first_lora,
         )
         warnings.extend(insp.mismatch_warnings)
-        # Keep collision warnings relevant to surviving pairs.
         sel_set = set(selected_indices)
         for p in insp.collision_pairs:
             if p.index_a in sel_set and p.index_b in sel_set:
@@ -902,23 +1151,55 @@ def prepare_manifold_stack(
     else:
         selected_indices = [0]
 
+    # Fail closed in exact modes on DoRA / .diff / .w_norm / .set_weight / LoHa / LoKr patches.
+    for orig_idx in selected_indices:
+        st = entries[orig_idx].state
+        if st.unsupported_patch_keys:
+            sample = ", ".join(st.unsupported_patch_keys[:5])
+            more = f" (+{len(st.unsupported_patch_keys) - 5} more)" if len(st.unsupported_patch_keys) > 5 else ""
+            if exact_mode:
+                raise ValueError(
+                    f"Unsupported patch type(s) in [{orig_idx}] {st.name} ({sample}{more}): "
+                    f"exact norm capping, static disjoint OMC, and band_preserve_norm cannot certify "
+                    f"DoRA magnitude rescaling or non-LoRA weight patches (.diff/.w_norm/.set_weight). "
+                    f"Disable exact modes (max_total_norm=0, static_omc_mode='off', band_preserve_norm=False) "
+                    f"for plain compatible stacking."
+                )
+            warnings.append(
+                f"PASSTHROUGH FORWARDED: [{orig_idx}] {st.name} carries {len(st.unsupported_patch_keys)} "
+                f"DoRA/non-LoRA patch key(s) ({sample}); forwarded unmodified in plain mode (excluded from B@A norm)."
+            )
+
     dropped_indices = [i for i in range(n) if i not in set(selected_indices)]
     band_mults = _resolve_band_multipliers(entries, selected_indices, band_routing_preset)
 
-    # Step 1: Clone selected modules and apply U-Net down/mid/up band multipliers.
+    # Track per-module resolved target IDs and descriptors for exact model-space math.
     band_counts: Dict[str, int] = {"down": 0, "mid": 0, "up": 0, "text_encoder": 0, "other": 0}
-    transformed_modules: Dict[int, List[LoRAModule]] = {}
+    transformed_modules: Dict[int, List[Tuple[LoRAModule, Optional[str], Optional[Tuple[str, Optional[Tuple[int, int, int]]]], bool]]] = {}
+    all_model_descs: List[Tuple[str, Optional[Tuple[int, int, int]]]] = []
+    total_unresolved = 0
+
     for orig_idx in selected_indices:
         spec = entries[orig_idx]
         bm = band_mults[orig_idx]
         pre_band_sq = 0.0
         post_band_sq = 0.0
-        kept_mods: List[LoRAModule] = []
+        kept_mods: List[Tuple[LoRAModule, Optional[str], Optional[Tuple[str, Optional[Tuple[int, int, int]]]], bool]] = []
+
         for mod in spec.state.modules:
-            band = classify_layer_band(mod.base_key)
+            tid, desc, is_clip = _resolve_module_target(mod, model_key_map, clip_key_map)
+            if tid is None or desc is None:
+                total_unresolved += 1
+                if not exact_mode:
+                    # Preserve unresolved modules only in plain mode; ComfyUI ignores them cleanly.
+                    kept_mods.append((mod, None, None, mod.is_text_encoder))
+                continue
+
+            band = classify_layer_band(desc[0] if model_key_map is not None else mod.base_key)
             band_counts[band] = band_counts.get(band, 0) + 1
-            mult = bm[band] if band in ("down", "mid", "up") else 1.0
-            if not mod.is_text_encoder:
+            mult = bm[band] if (not is_clip and band in ("down", "mid", "up")) else 1.0
+            if not is_clip:
+                all_model_descs.append(desc)
                 b2, a2, s = module_effective_factors(mod, dtype=dt)
                 e_m = lowrank_frobenius_inner(b2, a2, s, b2, a2, s, dtype=dt)
                 pre_band_sq += e_m
@@ -928,28 +1209,43 @@ def prepare_manifold_stack(
             up_new = mod.up.detach().clone()
             if mult != 1.0:
                 up_new = up_new.to(torch.float32) * float(mult)
-            kept_mods.append(
-                LoRAModule(
-                    base_key=mod.base_key,
-                    canonical_key=mod.canonical_key,
-                    convention=mod.convention,
-                    down=mod.down.detach().clone(),
-                    up=up_new,
-                    alpha=mod.alpha,
-                    mid=mod.mid.detach().clone() if mod.mid is not None else None,
-                    dora_scale=mod.dora_scale.detach().clone() if mod.dora_scale is not None else None,
-                    conv_kernel_shape=mod.conv_kernel_shape,
-                    is_text_encoder=mod.is_text_encoder,
-                )
+            cloned = LoRAModule(
+                base_key=mod.base_key,
+                canonical_key=mod.canonical_key,
+                convention=mod.convention,
+                down=mod.down.detach().clone(),
+                up=up_new,
+                alpha=mod.alpha,
+                mid=mod.mid.detach().clone() if mod.mid is not None else None,
+                dora_scale=mod.dora_scale.detach().clone() if mod.dora_scale is not None else None,
+                conv_kernel_shape=mod.conv_kernel_shape,
+                is_text_encoder=is_clip,
             )
+            kept_mods.append((cloned, tid, desc, is_clip))
 
-        if band_preserve_norm and post_band_sq > 0.0 and pre_band_sq > 0.0:
-            gain = math.sqrt(pre_band_sq / post_band_sq)
-            if abs(gain - 1.0) > 1e-9:
-                for m_item in kept_mods:
-                    if not m_item.is_text_encoder:
-                        m_item.up = m_item.up.to(torch.float32) * float(gain)
+        if band_preserve_norm:
+            if pre_band_sq > 1e-24 and post_band_sq <= 1e-24:
+                raise ValueError(
+                    f"band_preserve_norm cannot preserve non-zero norm for [{orig_idx}] {spec.state.name}: "
+                    f"selected band multipliers zeroed all diffusion energy."
+                )
+            if pre_band_sq > 0.0 and post_band_sq > 0.0:
+                gain = math.sqrt(pre_band_sq / post_band_sq)
+                if abs(gain - 1.0) > 1e-9:
+                    for m_item, _, _, is_clip in kept_mods:
+                        if not is_clip:
+                            m_item.up = m_item.up.to(torch.float32) * float(gain)
         transformed_modules[orig_idx] = kept_mods
+
+    if exact_mode:
+        slice_err = _check_overlapping_slices(all_model_descs)
+        if slice_err:
+            raise ValueError(f"Exact mode cannot guarantee norm/orthogonality with overlapping slices: {slice_err}")
+
+    if total_unresolved > 0:
+        warnings.append(
+            f"UNRESOLVED MODULES: {total_unresolved} LoRA module(s) did not match the connected model key map and were excluded from model-space norms."
+        )
 
     if band_routing_preset.strip().lower() != "off" and (
         band_counts["down"] + band_counts["mid"] + band_counts["up"] == 0
@@ -958,70 +1254,100 @@ def prepare_manifold_stack(
             "BAND ROUTING NO-OP: 0 U-Net down/mid/up modules matched (checkpoint appears to be DiT/non-U-Net); all modules kept at 1.0."
         )
 
-    # Compute pre-OMC stacked Frobenius norm for optional disjoint_preserve_norm.
-    def _build_fmaps(mod_dict: Mapping[int, Sequence[LoRAModule]]) -> List[Dict[str, Tuple[torch.Tensor, torch.Tensor, float, str]]]:
-        fmaps: List[Dict[str, Tuple[torch.Tensor, torch.Tensor, float, str]]] = []
+    def _build_fmaps(
+        mod_dict: Mapping[int, Sequence[Tuple[LoRAModule, Optional[str], Optional[Tuple[str, Optional[Tuple[int, int, int]]]], bool]]],
+    ) -> List[Dict[str, List[FactorEntry]]]:
+        fmaps: List[Dict[str, List[FactorEntry]]] = []
         for idx in selected_indices:
             st_m = entries[idx].strength_model
-            fm: Dict[str, Tuple[torch.Tensor, torch.Tensor, float, str]] = {}
-            for m_item in mod_dict[idx]:
-                if m_item.is_text_encoder:
+            fm: Dict[str, List[FactorEntry]] = {}
+            for m_item, tid, desc, is_clip in mod_dict[idx]:
+                if is_clip or tid is None:
                     continue
                 b2, a2, s = module_effective_factors(m_item, dtype=dt)
-                fm[m_item.canonical_key] = (b2, a2, s * st_m, classify_layer_band(m_item.base_key))
+                band = classify_layer_band(desc[0] if (desc is not None and model_key_map is not None) else m_item.base_key)
+                fm.setdefault(tid, []).append((b2, a2, s * st_m, band, False))
             fmaps.append(fm)
         return fmaps
 
     pre_omc_norm = compute_stack_frobenius_norm(_build_fmaps(transformed_modules), dtype=dt)
 
-    # Step 2: Optional deterministic static disjoint output-channel masks (static OMC).
+    # Step 2: Optional deterministic static disjoint output-channel masks (static OMC) grouped by resolved target ID.
     omc_masked_modules = 0
     omc_max_branch_inner = 0.0
     if omc_m != "off" and len(selected_indices) >= 2:
-        by_canonical: Dict[str, List[Tuple[int, LoRAModule]]] = {}
+        # Group by resolved model target_id, then by adapter index (so even two aliases from the same adapter share one owner bucket).
+        by_target: Dict[str, Dict[int, List[LoRAModule]]] = {}
         for orig_idx in selected_indices:
-            for m_item in transformed_modules[orig_idx]:
-                if m_item.is_text_encoder:
+            for m_item, tid, _, is_clip in transformed_modules[orig_idx]:
+                if is_clip or tid is None:
                     continue
-                by_canonical.setdefault(m_item.canonical_key, []).append((orig_idx, m_item))
+                by_target.setdefault(tid, {}).setdefault(orig_idx, []).append(m_item)
 
-        for ck, owners in sorted(by_canonical.items()):
-            if len(owners) < 2:
+        for tid, owner_map in sorted(by_target.items()):
+            owner_indices = sorted(owner_map.keys())
+            if len(owner_indices) < 2:
                 continue
-            out_dims = {int(m_item.up.shape[0]) for _, m_item in owners}
+            out_dims = {int(m.up.shape[0]) for mods in owner_map.values() for m in mods}
             if len(out_dims) != 1:
-                continue
+                raise ValueError(f"Static OMC encountered mismatched output channel dimensions {sorted(out_dims)} on target {tid!r}")
             out_dim = next(iter(out_dims))
-            masks = deterministic_disjoint_channel_masks(ck, out_dim, len(owners), omc_seed)
+            masks = deterministic_disjoint_channel_masks(tid, out_dim, len(owner_indices), omc_seed)
             omc_masked_modules += 1
-            for (_, m_item), mask_1d in zip(owners, masks):
-                view_shape = [out_dim] + [1] * (m_item.up.ndim - 1)
-                m_item.up = m_item.up * mask_1d.reshape(view_shape).to(device=m_item.up.device, dtype=m_item.up.dtype)
+            for owner_idx, mask_1d in zip(owner_indices, masks):
+                for m_item in owner_map[owner_idx]:
+                    view_shape = [out_dim] + [1] * (m_item.up.ndim - 1)
+                    m_item.up = m_item.up.to(torch.float32) * mask_1d.reshape(view_shape).to(
+                        device=m_item.up.device, dtype=torch.float32
+                    )
 
-            # Verify exact zero branch inner product across masked owners (low-rank FP64).
-            for a_pos in range(len(owners)):
-                idx_a, mod_a = owners[a_pos]
-                ba, aa, sa = module_effective_factors(mod_a, dtype=torch.float64)
-                sa *= entries[idx_a].strength_model
-                for b_pos in range(a_pos + 1, len(owners)):
-                    idx_b, mod_b = owners[b_pos]
-                    bb, ab, sb = module_effective_factors(mod_b, dtype=torch.float64)
-                    sb *= entries[idx_b].strength_model
-                    if ba.shape[0] == bb.shape[0] and aa.shape[1] == ab.shape[1]:
-                        ip = abs(lowrank_frobenius_inner(ba, aa, sa, bb, ab, sb, dtype=torch.float64))
-                        if ip > omc_max_branch_inner:
-                            omc_max_branch_inner = ip
+            # Verify exact zero cross-owner Frobenius inner product in FP64.
+            owner_entries: Dict[int, List[FactorEntry]] = {}
+            for owner_idx in owner_indices:
+                st_m = entries[owner_idx].strength_model
+                el: List[FactorEntry] = []
+                for m_item in owner_map[owner_idx]:
+                    b2, a2, s = module_effective_factors(m_item, dtype=torch.float64)
+                    el.append((b2, a2, s * st_m, "other", False))
+                owner_entries[owner_idx] = el
+            for a_pos in range(len(owner_indices)):
+                for b_pos in range(a_pos + 1, len(owner_indices)):
+                    ip_val, _ = _list_inner_product(
+                        owner_entries[owner_indices[a_pos]],
+                        owner_entries[owner_indices[b_pos]],
+                        dtype=torch.float64,
+                    )
+                    if abs(ip_val) > omc_max_branch_inner:
+                        omc_max_branch_inner = abs(ip_val)
 
         if omc_m == "disjoint_preserve_norm":
             post_omc_norm = compute_stack_frobenius_norm(_build_fmaps(transformed_modules), dtype=dt)
-            if post_omc_norm > 0.0 and pre_omc_norm > 0.0:
+            if pre_omc_norm <= 1e-12:
+                # Exact pre-mask cancellation: zero masked updates so realized norm matches pre_omc_norm (0.0).
+                if post_omc_norm > 0.0:
+                    for orig_idx in selected_indices:
+                        for m_item, _, _, is_clip in transformed_modules[orig_idx]:
+                            if not is_clip:
+                                m_item.up = torch.zeros_like(m_item.up)
+                    warnings.append(
+                        "STATIC OMC NORM PRESERVATION: pre-mask stacked norm is 0.0 (exact opposing cancellation); "
+                        "zeroed masked updates so realized norm matches 0.0."
+                    )
+            elif post_omc_norm <= 1e-12:
+                raise ValueError(
+                    "disjoint_preserve_norm failed: static OMC masks zeroed all non-zero energy "
+                    "(cannot rescale 0.0 back to positive pre-mask norm)."
+                )
+            else:
                 omc_gain = pre_omc_norm / post_omc_norm
+                if not math.isfinite(omc_gain):
+                    raise ValueError(f"Non-finite static OMC norm gain: {omc_gain}")
                 for orig_idx in selected_indices:
-                    for m_item in transformed_modules[orig_idx]:
-                        if not m_item.is_text_encoder:
+                    for m_item, _, _, is_clip in transformed_modules[orig_idx]:
+                        if not is_clip:
                             m_item.up = m_item.up.to(torch.float32) * float(omc_gain)
 
-    # Step 3: Exact total Frobenius norm cap (before emitting ComfyUI state dicts).
+    # Step 3: Exact total Frobenius norm cap.
     final_fmaps = _build_fmaps(transformed_modules)
     total_norm_before_cap = compute_stack_frobenius_norm(final_fmaps, dtype=dt)
     norm_scale_factor = 1.0
@@ -1034,8 +1360,9 @@ def prepare_manifold_stack(
         spec = entries[orig_idx]
         eff_model_strength = float(spec.strength_model) * norm_scale_factor
         eff_clip_strength = float(spec.strength_clip)
-        mod_list = transformed_modules[orig_idx]
-        sd = build_comfy_state_dict(mod_list, spec.state.passthrough_tensors)
+        mod_list = [m_item for m_item, _, _, _ in transformed_modules[orig_idx]]
+        pass_tensors = {} if exact_mode else spec.state.passthrough_tensors
+        sd = build_comfy_state_dict(mod_list, pass_tensors)
         ind_norm = compute_stack_frobenius_norm([final_fmaps[pos]], dtype=dt) * norm_scale_factor
         patches.append(
             PreparedPatch(
@@ -1051,13 +1378,14 @@ def prepare_manifold_stack(
         )
 
     lines = [
-        f"Atlas LoRA Manifold Stacker ({len(selected_indices)}/{n} active, selection={selection_mode}, band={band_routing_preset}, static_omc={static_omc_mode})",
+        f"Atlas LoRA Manifold Stacker ({len(selected_indices)}/{n} active, targets={resolved_mode}, "
+        f"selection={selection_mode}, band={band_routing_preset}, static_omc={static_omc_mode})",
         f"Total model ||sum dW||_F: before_cap={total_norm_before_cap:.4f} -> after_cap={total_norm_after_cap:.4f} (scale={norm_scale_factor:.4f})",
         f"Layer bands scanned: down={band_counts['down']} mid={band_counts['mid']} up={band_counts['up']} te={band_counts['text_encoder']} other={band_counts['other']}",
     ]
     if omc_m != "off":
         lines.append(
-            f"Static disjoint OMC (seed={omc_seed}): masked {omc_masked_modules} shared modules, max |<dW_i, dW_j>|={omc_max_branch_inner:.2e}"
+            f"Static disjoint OMC (seed={omc_seed}): masked {omc_masked_modules} shared target(s), max |<dW_i, dW_j>|={omc_max_branch_inner:.2e}"
         )
     for p_item in patches:
         bm = p_item.band_multipliers
@@ -1084,6 +1412,7 @@ def prepare_manifold_stack(
         band_module_counts=band_counts,
         omc_masked_modules=omc_masked_modules,
         omc_max_branch_inner=omc_max_branch_inner,
+        target_resolution_mode=resolved_mode,
         warnings=warnings,
         report_text="\n".join(lines),
     )

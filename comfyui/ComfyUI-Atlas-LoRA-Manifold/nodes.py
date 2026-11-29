@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 try:
     import folder_paths  # type: ignore[import-not-found]
@@ -17,6 +17,7 @@ except ImportError:
     folder_paths = None  # type: ignore[assignment]
 
 try:
+    import comfy.lora  # type: ignore[import-not-found]
     import comfy.sd  # type: ignore[import-not-found]
 except ImportError:
     comfy = None  # type: ignore[assignment]
@@ -67,7 +68,6 @@ def _resolve_lora_path(lora_name: str, path_override: str = "") -> Path:
     if not cleaned or cleaned == NONE_CHOICE:
         raise ValueError("No LoRA selected")
 
-    # Allow direct path when running outside ComfyUI or via multiline path entry.
     direct = Path(cleaned).expanduser()
     if direct.is_file():
         return direct
@@ -113,6 +113,35 @@ def _resolve_cartridge_output_dir(subfolder: str) -> Path:
         raise ValueError(f"output_subfolder escapes base directory: {target}")
     target.mkdir(parents=True, exist_ok=True)
     return target
+
+
+def _extract_comfy_key_maps(
+    model: Any,
+    clip: Any,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Resolve real ComfyUI parameter key maps from attached MODEL / CLIP when available."""
+    model_km: Optional[Dict[str, Any]] = None
+    clip_km: Optional[Dict[str, Any]] = None
+    if comfy is None:
+        return None, None
+    if model is not None and hasattr(model, "model"):
+        model_km = comfy.lora.model_lora_keys_unet(model.model, {})
+    if clip is not None and hasattr(clip, "cond_stage_model"):
+        clip_km = comfy.lora.model_lora_keys_clip(clip.cond_stage_model, {})
+    return model_km, clip_km
+
+
+def _apply_comfy_patch(
+    model: Any,
+    clip: Any,
+    state_dict: Dict[str, Any],
+    strength_model: float,
+    strength_clip: float,
+) -> Tuple[Any, Any]:
+    """Private wrapper around `comfy.sd.load_lora_for_models`."""
+    if comfy is None:
+        raise RuntimeError("comfy.sd is unavailable outside ComfyUI. Run AtlasLoRAManifoldStacker inside ComfyUI.")
+    return comfy.sd.load_lora_for_models(model, clip, state_dict, strength_model, strength_clip)
 
 
 def _parse_extra_loras(extra_loras: str) -> List[Dict[str, Any]]:
@@ -303,7 +332,7 @@ class AtlasLoRACartridgeCompressor:
                 "lora_name": (
                     choices,
                     {
-                        "tooltip": "Any standard .safetensors LoRA (SDXL, FLUX, Wan, SD1.5, SD3, PEFT, Kohya, Diffusers, LyCORIS LoCon/Tucker).",
+                        "tooltip": "Standard pure low-rank .safetensors LoRA (Kohya, Diffusers, PEFT with optional sibling adapter_config.json, LyCORIS LoCon/Tucker). Refuses DoRA or non-LoRA .diff/.set_weight adapters so energy retention is never overstated.",
                     },
                 ),
                 "target_rank": (
@@ -313,7 +342,7 @@ class AtlasLoRACartridgeCompressor:
                         "min": 1,
                         "max": 16,
                         "step": 1,
-                        "tooltip": "Singular directions kept per module. Across 15 tested LLM checkpoints, rank-1 kept 43-93% of weight-update energy; rank-2 was used for SDXL image studies (docs/LORA_EXPLAINER.md). Always verify compressed accelerator LoRAs visually (native 4-step rank-2 TCD produced noise-like images; cause unresolved).",
+                        "tooltip": "Singular directions kept per module. Across 15 tested LLM checkpoints, rank-1 kept 43-93% of weight-update energy before quantization; rank-2 was used for SDXL image studies (docs/LORA_EXPLAINER.md). Always verify compressed accelerator LoRAs visually (native 4-step rank-2 TCD produced noise-like images; cause unresolved without a full-rank control).",
                     },
                 ),
                 "export_format": (
@@ -337,7 +366,14 @@ class AtlasLoRACartridgeCompressor:
                         "min": 10.0,
                         "max": 100.0,
                         "step": 5.0,
-                        "tooltip": "Keep the highest-energy modules covering this percentage of total Frobenius energy (100% keeps every module; 80% mirrors the Qwen3.5-4B val_dev top-80% cartridge preset).",
+                        "tooltip": "Keep the highest-energy individual modules covering this share of total Frobenius energy (100% keeps every module). Note: this ranks individual modules, whereas the Qwen3.5-4B val_dev preset in docs/LORA_EXPLAINER.md ranked whole transformer blocks.",
+                    },
+                ),
+                "overwrite_existing": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Allow replacing an existing cartridge file at the destination path (never allows overwriting the source LoRA file itself).",
                     },
                 ),
             },
@@ -382,7 +418,7 @@ class AtlasLoRACartridgeCompressor:
     OUTPUT_NODE = True
     CATEGORY = NODE_CATEGORY
     DESCRIPTION = (
-        "Compresses any standard .safetensors LoRA via exact FP64/FP32 QR-SVD ridge extraction into a rank-1 or "
+        "Compresses a pure low-rank .safetensors LoRA via exact FP64/FP32 QR-SVD ridge extraction into a rank-1 or "
         "rank-2 FP16 (standard ComfyUI-loadable) or group-64 INT4 cartridge, reporting exact R1%/R2% energy retained "
         "and file size reduction. See docs/LORA_EXPLAINER.md."
     )
@@ -394,13 +430,13 @@ class AtlasLoRACartridgeCompressor:
         export_format: str = "fp16",
         precision: str = "fp64",
         keep_top_energy_pct: float = 100.0,
+        overwrite_existing: bool = False,
         output_filename: str = "",
         output_subfolder: str = "atlas_cartridges",
         lora_path_override: str = "",
-        output_dir_override: Optional[str] = None,
     ) -> Dict[str, Any]:
         src = _resolve_lora_path(lora_name, lora_path_override)
-        out_dir = Path(output_dir_override).resolve() if output_dir_override else _resolve_cartridge_output_dir(output_subfolder)
+        out_dir = _resolve_cartridge_output_dir(output_subfolder)
         out_dir.mkdir(parents=True, exist_ok=True)
         pct_tag = "" if keep_top_energy_pct >= 100.0 else f"_top{int(round(keep_top_energy_pct))}pct"
         default_stem = f"{src.stem}_r{int(target_rank)}{pct_tag}_{export_format.lower()}"
@@ -413,6 +449,7 @@ class AtlasLoRACartridgeCompressor:
             export_format=export_format,
             precision=precision,
             keep_top_energy_pct=float(keep_top_energy_pct),
+            overwrite=bool(overwrite_existing),
         )
         return {
             "ui": {"text": [res.report_text]},
@@ -441,7 +478,7 @@ class AtlasLoRAManifoldInspector:
                         "min": 0.05,
                         "max": 0.99,
                         "step": 0.01,
-                        "tooltip": "Flag pairs with exact pairwise Frobenius |cos| >= this threshold. Across 246 public adapters (docs/LORA_EXPLAINER.md), collisions >= 0.25 concentrated in near-duplicate/same-family recipes or colliding accelerators (TCD+LCM cos=+0.3825).",
+                        "tooltip": "Flag pairs with exact pairwise Frobenius |cos| >= this threshold. Across 246 stored public adapters (202 in 42 compared multi-adapter groups, docs/LORA_EXPLAINER.md), collisions >= 0.25 concentrated in near-duplicate/same-family recipes or colliding accelerators (TCD+LCM cos=+0.3825).",
                     },
                 ),
                 "norm_dominance_ratio": (
@@ -463,6 +500,18 @@ class AtlasLoRAManifoldInspector:
                 ),
             },
             "optional": {
+                "model": (
+                    "MODEL",
+                    {
+                        "tooltip": "Optional stock ComfyUI MODEL. When connected, resolves same-weight aliases (e.g. unet.conv_in vs diffusion_model.input_blocks.0.0) through ComfyUI's exact key map; when omitted, output is labeled as an offline file-key estimate.",
+                    },
+                ),
+                "clip": (
+                    "CLIP",
+                    {
+                        "tooltip": "Optional stock ComfyUI CLIP text encoder for resolving text-encoder LoRA keys when include_text_encoder=True.",
+                    },
+                ),
                 "lora_stack": (
                     "ATLAS_LORA_STACK",
                     {"tooltip": "Chained stack of 2..17+ LoRAs from AtlasLoRAStackEntry nodes."},
@@ -487,7 +536,7 @@ class AtlasLoRAManifoldInspector:
                     "BOOLEAN",
                     {
                         "default": False,
-                        "tooltip": "Include text-encoder LoRA tensors alongside diffusion UNet/DiT modules.",
+                        "tooltip": "Include text-encoder LoRA tensors (weighted by strength_clip) alongside diffusion UNet/DiT modules (weighted by strength_model).",
                     },
                 ),
             },
@@ -508,7 +557,8 @@ class AtlasLoRAManifoldInspector:
     DESCRIPTION = (
         "Inspects 2..17+ LoRAs BEFORE generation using exact low-rank Frobenius |cos| Gram contractions, flagging "
         "near-duplicate/same-family collisions (|cos| >= 0.25) and weight-norm dominance without materializing dense "
-        "weight matrices. See docs/LORA_EXPLAINER.md."
+        "weight matrices. Connect MODEL to resolve ComfyUI target aliases; otherwise runs as an offline file-key "
+        "estimate. See docs/LORA_EXPLAINER.md."
     )
 
     def inspect(
@@ -516,6 +566,8 @@ class AtlasLoRAManifoldInspector:
         collision_threshold: float = 0.25,
         norm_dominance_ratio: float = 3.0,
         precision: str = "fp64",
+        model: Any = None,
+        clip: Any = None,
         lora_stack: Optional[Sequence[Mapping[str, Any]]] = None,
         lora_1: str = NONE_CHOICE,
         strength_1: float = 1.0,
@@ -537,13 +589,18 @@ class AtlasLoRAManifoldInspector:
             raise ValueError(f"AtlasLoRAManifoldInspector requires at least 2 LoRAs, got {len(combined)}")
 
         states = [load_lora_safetensors(item["path"]) for item in combined]
-        strengths = [float(item.get("strength_model", 1.0)) for item in combined]
+        strengths_model = [float(item.get("strength_model", 1.0)) for item in combined]
+        strengths_clip = [float(item.get("strength_clip", item.get("strength_model", 1.0))) for item in combined]
+        model_km, clip_km = _extract_comfy_key_maps(model, clip)
         rep = inspect_lora_manifold(
             states,
-            strengths,
+            strengths_model,
+            strengths_clip=strengths_clip,
             collision_threshold=float(collision_threshold),
             norm_dominance_ratio=float(norm_dominance_ratio),
             include_text_encoder=bool(include_text_encoder),
+            model_key_map=model_km,
+            clip_key_map=clip_km,
             precision=precision,
         )
         return {
@@ -574,14 +631,14 @@ class AtlasLoRAManifoldStacker:
                         "min": 0.0,
                         "max": 100.0,
                         "step": 0.1,
-                        "tooltip": "Fixed total Frobenius norm cap ||sum dW||_F (0 = disabled). In exploratory 4-prompt SDXL tests at k=17, capping total norm (e.g. 2.6) improved prompt alignment (0.214 vs 0.187) while weakening individual style activation; no universal stack-size cutoff exists (docs/LORA_EXPLAINER.md).",
+                        "tooltip": "Fixed total Frobenius norm cap ||sum dW||_F resolved against actual MODEL targets (0 = disabled). In exploratory 4-prompt SDXL tests at k=17, capping total update norm (e.g. 2.6) improved mean prompt alignment (0.214 vs 0.187) while weakening individual style activation; no universal stack-size cutoff exists (docs/LORA_EXPLAINER.md). Refuses DoRA or .diff/.set_weight adapters when enabled.",
                     },
                 ),
                 "selection_mode": (
                     ["keep_all", "greedy_low_overlap", "drop_collisions"],
                     {
                         "default": "keep_all",
-                        "tooltip": "Subset selection policy. 'greedy_low_overlap' selects up to max_active_loras minimizing pairwise |cos| (in Stage 2b, swapping 3 correlated anime sliders for 3 tested low-overlap substitutes improved prompt alignment on 4/4 prompts). 'drop_collisions' skips later LoRAs colliding above collision_threshold.",
+                        "tooltip": "Subset selection policy. 'greedy_low_overlap' selects up to max_active_loras minimizing pairwise |cos| (in Stage 2b, replacing 3 correlated anime sliders with 3 tested low-overlap substitutes improved prompt alignment on 4/4 prompts). 'drop_collisions' skips later LoRAs colliding above collision_threshold.",
                     },
                 ),
                 "max_active_loras": (
@@ -620,7 +677,7 @@ class AtlasLoRAManifoldStacker:
                     ["off", "disjoint_unscaled", "disjoint_preserve_norm"],
                     {
                         "default": "off",
-                        "tooltip": "Deterministic STATIC disjoint output-channel masks across all denoising steps (not per-step dynamic Algorithm 2 OMC, which reversed sign across two mask seeds). Removes inter-LoRA prompt drop and reduces clipping on colliding adapters while lowering per-LoRA style activation (Zhang et al., arXiv:2510.03262; docs/LORA_EXPLAINER.md).",
+                        "tooltip": "Deterministic STATIC disjoint output-channel masks (fixed-size partition across all steps, not per-step dynamic Algorithm 2 OMC). In exploratory 4-prompt SDXL tests (docs/LORA_EXPLAINER.md), fixed-size static disjoint masks removed mean prompt drop on one norm-matched k=8 stack while weakening style activation, and reduced clipping on one colliding accelerator pair (TCD+LCM). Dynamic vs matched static Bernoulli OMC reversed clipping sign across two mask seeds in Stage 2b (Zhang et al., arXiv:2510.03262). Refuses DoRA or .diff/.set_weight adapters when enabled.",
                     },
                 ),
                 "omc_seed": (
@@ -667,7 +724,7 @@ class AtlasLoRAManifoldStacker:
                     "BOOLEAN",
                     {
                         "default": False,
-                        "tooltip": "Rescale each band-routed LoRA so its surviving Frobenius norm matches its pre-routing norm.",
+                        "tooltip": "Rescale each band-routed LoRA so its surviving Frobenius norm matches its pre-routing norm (fails if selected bands zero all energy).",
                     },
                 ),
                 "precision": (["fp64", "fp32"], {"default": "fp64"}),
@@ -687,8 +744,9 @@ class AtlasLoRAManifoldStacker:
     DESCRIPTION = (
         "Stacks multiple standard .safetensors LoRAs or Atlas INT4 cartridges onto stock ComfyUI MODEL/CLIP with "
         "optional fixed total Frobenius norm cap, greedy low-overlap selection, exploratory U-Net down/mid/up band "
-        "routing, and deterministic static disjoint output-channel masks. Dual-style blending is exploratory; a single "
-        "accelerator is cleaner than merging colliding accelerators (TCD+LCM). See docs/LORA_EXPLAINER.md."
+        "routing, and deterministic static disjoint output-channel masks. Resolves actual MODEL parameter targets "
+        "(including aliases). Dual-style blending is exploratory; a single accelerator is cleaner than merging "
+        "colliding accelerators (TCD+LCM). See docs/LORA_EXPLAINER.md."
     )
 
     def apply_stack(
@@ -715,14 +773,12 @@ class AtlasLoRAManifoldStacker:
         anchor_first_lora: bool = False,
         band_preserve_norm: bool = False,
         precision: str = "fp64",
-        patch_fn: Optional[Callable[[Any, Any, Dict[str, Any], float, float], Tuple[Any, Any]]] = None,
     ) -> Dict[str, Any]:
         combined = _collect_stack_dicts(
             lora_stack,
             [(lora_1, strength_1), (lora_2, strength_2), (lora_3, strength_3), (lora_4, strength_4)],
             extra_loras,
         )
-        # Skip fully zero-strength entries cleanly, matching ComfyUI's LoraLoader.
         active_raw = [
             item
             for item in combined
@@ -745,6 +801,7 @@ class AtlasLoRAManifoldStacker:
                 )
             )
 
+        model_km, clip_km = _extract_comfy_key_maps(model, clip)
         plan = prepare_manifold_stack(
             specs,
             selection_mode=selection_mode,
@@ -756,21 +813,17 @@ class AtlasLoRAManifoldStacker:
             static_omc_mode=static_omc_mode,
             omc_seed=int(omc_seed),
             max_total_norm=float(max_total_norm),
+            model_key_map=model_km,
+            clip_key_map=clip_km,
+            require_resolved_targets=True,
             precision=precision,
         )
-
-        if patch_fn is None:
-            if comfy is None:
-                raise RuntimeError(
-                    "comfy.sd is unavailable outside ComfyUI. Run this node inside ComfyUI or pass a custom patch_fn."
-                )
-            patch_fn = comfy.sd.load_lora_for_models
 
         cur_model, cur_clip = model, clip
         for p_item in plan.patches:
             if p_item.strength_model == 0.0 and p_item.strength_clip == 0.0:
                 continue
-            cur_model, cur_clip = patch_fn(
+            cur_model, cur_clip = _apply_comfy_patch(
                 cur_model,
                 cur_clip,
                 p_item.state_dict,

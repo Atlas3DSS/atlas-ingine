@@ -3,6 +3,7 @@
 """Deterministic CPU unit tests for Atlas LoRA Cartridge & Manifold Studio math core."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 import unittest
 
 import numpy as np
+from safetensors import safe_open
 from safetensors.torch import save_file
 import torch
 
@@ -31,6 +33,7 @@ from manifold_math import (  # noqa: E402
     compress_lora_to_cartridge,
     compute_module_qr_svd,
     inspect_lora_manifold,
+    lowrank_squared_diff,
     prepare_manifold_stack,
     select_low_overlap_subset,
 )
@@ -163,8 +166,6 @@ class TestManifoldMath(unittest.TestCase):
             )
             state = load_lora_safetensors(p)
             raw_sd = {}
-            from safetensors import safe_open
-
             with safe_open(str(p), framework="pt", device="cpu") as f:
                 for k in f.keys():
                     raw_sd[k] = f.get_tensor(k)
@@ -206,7 +207,6 @@ class TestManifoldMath(unittest.TestCase):
             self.assertTrue(fp16_r1.directly_comfyui_loadable)
             self.assertGreater(fp16_r1.compression_ratio, 1.5)
 
-            # Reload FP16 cartridge and verify Conv2d shape preserved and rank == 1.
             reloaded_fp16 = load_lora_safetensors(fp16_r1.export_path)
             self.assertEqual(len(reloaded_fp16.modules), fp16_r1.total_modules)
             for mod in reloaded_fp16.modules:
@@ -216,8 +216,6 @@ class TestManifoldMath(unittest.TestCase):
                     self.assertEqual(tuple(mod.down.shape), (1, 16, 3, 3))
                     self.assertEqual(tuple(mod.up.shape), (24, 1, 1, 1))
 
-            # Rank-2 INT4 cartridge must be smaller than Rank-2 FP16 and reload cleanly.
-            fp16_r2 = compress_lora_to_cartridge(src, tdp / "out_r2_fp16.safetensors", target_rank=2, export_format="fp16")
             int4_r2 = compress_lora_to_cartridge(src, tdp / "out_r2_int4.safetensors", target_rank=2, export_format="int4")
             self.assertFalse(int4_r2.directly_comfyui_loadable)
             self.assertGreater(int4_r2.post_quant_retained_pct, 95.0)
@@ -226,19 +224,265 @@ class TestManifoldMath(unittest.TestCase):
             self.assertEqual(reloaded_int4.source_format, INT4_FORMAT_V1)
             self.assertEqual(len(reloaded_int4.modules), len(reloaded_fp16.modules))
 
-            # Larger hidden dim verifies INT4 byte footprint beats FP16 decisively.
             big_specs = [(f"lora_unet_down_blocks_0_attentions_{i}_to_q", 512, 512, ()) for i in range(4)]
             big_src = _write_synthetic_sdxl_lora(tdp / "big.safetensors", seed=203, rank=16, module_specs=big_specs)
             big_fp16 = compress_lora_to_cartridge(big_src, tdp / "big_r1_fp16.safetensors", target_rank=1, export_format="fp16")
             big_int4 = compress_lora_to_cartridge(big_src, tdp / "big_r1_int4.safetensors", target_rank=1, export_format="int4")
             self.assertLess(big_int4.export_size_bytes, big_fp16.export_size_bytes)
 
-            # Top-energy module pruning keeps subset strictly smaller than total_modules.
             pruned = compress_lora_to_cartridge(
                 src, tdp / "pruned_50.safetensors", target_rank=1, export_format="fp16", keep_top_energy_pct=50.0
             )
             self.assertLess(pruned.kept_modules, pruned.total_modules)
             self.assertGreaterEqual(pruned.kept_modules, 1)
+
+    def test_peft_adapter_config_scaling_rslora_and_patterns(self) -> None:
+        """PEFT adapter_model.safetensors beside adapter_config.json honors lora_alpha/r, rsLoRA, and patterns."""
+        with tempfile.TemporaryDirectory() as td:
+            d1 = Path(td) / "peft_std"
+            d1.mkdir()
+            eye2 = torch.eye(2, dtype=torch.float32)
+            save_file(
+                {
+                    "base_model.model.layers.0.q_proj.lora_A.weight": eye2.clone(),
+                    "base_model.model.layers.0.q_proj.lora_B.weight": eye2.clone(),
+                    "base_model.model.layers.0.v_proj.lora_A.weight": eye2.clone(),
+                    "base_model.model.layers.0.v_proj.lora_B.weight": eye2.clone(),
+                },
+                str(d1 / "adapter_model.safetensors"),
+            )
+            (d1 / "adapter_config.json").write_text(
+                json.dumps(
+                    {
+                        "peft_type": "LORA",
+                        "r": 2,
+                        "lora_alpha": 8,
+                        "use_rslora": False,
+                        "alpha_pattern": {"v_proj": 16},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st = load_lora_safetensors(d1 / "adapter_model.safetensors")
+            self.assertEqual(st.scaling_source, "peft_adapter_config")
+            scales = {m.base_key.split(".")[-1]: m.scale for m in st.modules}
+            self.assertAlmostEqual(scales["q_proj"], 4.0, places=9)
+            self.assertAlmostEqual(scales["v_proj"], 8.0, places=9)
+
+            # Verify compressed cartridge preserves exact scale=4.0 amplitude on q_proj!
+            out_p = Path(td) / "peft_r2.safetensors"
+            compress_lora_to_cartridge(d1 / "adapter_model.safetensors", out_p, target_rank=2, export_format="fp16")
+            reloaded = load_lora_safetensors(out_p)
+            for mod in reloaded.modules:
+                b2, a2, sc = module_effective_factors(mod, dtype=torch.float64)
+                dw = sc * (b2 @ a2)
+                expected_amp = 4.0 if mod.base_key.endswith("q_proj") else 8.0
+                self.assertTrue(torch.allclose(dw, expected_amp * torch.eye(2, dtype=torch.float64), atol=1e-2))
+
+            # rsLoRA: r=4, lora_alpha=8 -> scale = 8 / sqrt(4) = 4.0 (not 8 / 4 = 2.0)
+            d2 = Path(td) / "peft_rs"
+            d2.mkdir()
+            eye4 = torch.eye(4, dtype=torch.float32)
+            save_file(
+                {
+                    "base_model.model.layers.0.q_proj.lora_A.weight": eye4.clone(),
+                    "base_model.model.layers.0.q_proj.lora_B.weight": eye4.clone(),
+                },
+                str(d2 / "adapter_model.safetensors"),
+            )
+            (d2 / "adapter_config.json").write_text(
+                json.dumps({"peft_type": "LORA", "r": 4, "lora_alpha": 8, "use_rslora": True}),
+                encoding="utf-8",
+            )
+            st_rs = load_lora_safetensors(d2 / "adapter_model.safetensors")
+            self.assertEqual(st_rs.scaling_source, "peft_adapter_config_rslora")
+            self.assertAlmostEqual(st_rs.modules[0].scale, 4.0, places=9)
+
+    def test_fp16_overflow_and_nan_rejected_before_publish(self) -> None:
+        """Finite float32 factors overflowing FP16 (100000) must raise ValueError and publish nothing."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src = tdp / "overflow.safetensors"
+            save_file(
+                {
+                    "lora_unet_down_blocks_0_proj.lora_down.weight": torch.tensor([[100000.0]], dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.lora_up.weight": torch.tensor([[100000.0]], dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(src),
+            )
+            dst = tdp / "should_not_exist.safetensors"
+            with self.assertRaises(ValueError):
+                compress_lora_to_cartridge(src, dst, target_rank=1, export_format="fp16")
+            self.assertFalse(dst.exists())
+
+            # NaN input in lowrank_squared_diff must raise, never clamp to 0.0.
+            nan_t = torch.tensor([[float("nan")]], dtype=torch.float64)
+            one_t = torch.tensor([[1.0]], dtype=torch.float64)
+            with self.assertRaises(ValueError):
+                lowrank_squared_diff(one_t, one_t, 1.0, nan_t, one_t, 1.0)
+
+    def test_file_handling_no_source_overwrite_no_clobber_and_concurrent_race(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src = _write_synthetic_sdxl_lora(tdp / "source.safetensors", seed=303, rank=4)
+
+            # Never overwrite source even with overwrite=True.
+            with self.assertRaises(ValueError):
+                compress_lora_to_cartridge(src, src, target_rank=1, export_format="fp16", overwrite=True)
+
+            # Reject existing destination unless overwrite=True.
+            dst = tdp / "cart.safetensors"
+            compress_lora_to_cartridge(src, dst, target_rank=1, export_format="fp16", overwrite=False)
+            with self.assertRaises(FileExistsError):
+                compress_lora_to_cartridge(src, dst, target_rank=1, export_format="fp16", overwrite=False)
+            compress_lora_to_cartridge(src, dst, target_rank=2, export_format="fp16", overwrite=True)
+            self.assertEqual(load_lora_safetensors(dst).modules[0].rank, 2)
+
+            # Concurrent export race with overwrite=False: exactly one wins, others raise FileExistsError.
+            race_dst = tdp / "race_cart.safetensors"
+
+            def _worker(_i: int) -> str:
+                try:
+                    compress_lora_to_cartridge(src, race_dst, target_rank=1, export_format="fp16", overwrite=False)
+                    return "ok"
+                except FileExistsError:
+                    return "exists"
+
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                results = list(ex.map(_worker, range(4)))
+            self.assertEqual(results.count("ok"), 1)
+            self.assertEqual(results.count("exists"), 3)
+            self.assertTrue(race_dst.is_file())
+            self.assertEqual(load_lora_safetensors(race_dst).modules[0].rank, 1)
+
+    def test_per_target_clip_only_strengths_in_inspector(self) -> None:
+        """CLIP-only deltas with strength_model=0, strength_clip=1 report eff norms [1, 1] and sum norm 2."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            eye1 = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+            up1 = torch.tensor([[1.0], [0.0]], dtype=torch.float32)
+            p1 = tdp / "clip_a.safetensors"
+            p2 = tdp / "clip_b.safetensors"
+            for p in (p1, p2):
+                save_file(
+                    {
+                        "lora_te1_text_model_encoder_layers_0_mlp_fc1.lora_down.weight": eye1,
+                        "lora_te1_text_model_encoder_layers_0_mlp_fc1.lora_up.weight": up1,
+                        "lora_te1_text_model_encoder_layers_0_mlp_fc1.alpha": torch.tensor(1.0, dtype=torch.float32),
+                    },
+                    str(p),
+                )
+            rep = inspect_lora_manifold(
+                [load_lora_safetensors(p1), load_lora_safetensors(p2)],
+                strengths_model=[0.0, 0.0],
+                strengths_clip=[1.0, 1.0],
+                include_text_encoder=True,
+            )
+            self.assertAlmostEqual(rep.effective_norms[0], 1.0, places=9)
+            self.assertAlmostEqual(rep.effective_norms[1], 1.0, places=9)
+            self.assertAlmostEqual(rep.total_stacked_norm, 2.0, places=9)
+            self.assertAlmostEqual(rep.abs_cos_matrix[0][1], 1.0, places=9)
+
+    def test_static_omc_zero_target_cancellation_and_impossible_rescaling(self) -> None:
+        """Opposing +diag(1,0) and -diag(1,0) cancel to 0; disjoint_preserve_norm must emit norm 0, not 1."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            down = torch.tensor([[1.0, 0.0]], dtype=torch.float32)
+            up_pos = torch.tensor([[1.0], [0.0]], dtype=torch.float32)
+            up_neg = torch.tensor([[-1.0], [0.0]], dtype=torch.float32)
+            p_pos = tdp / "pos.safetensors"
+            p_neg = tdp / "neg.safetensors"
+            save_file(
+                {
+                    "lora_unet_down_blocks_0_proj.lora_down.weight": down,
+                    "lora_unet_down_blocks_0_proj.lora_up.weight": up_pos,
+                    "lora_unet_down_blocks_0_proj.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_pos),
+            )
+            save_file(
+                {
+                    "lora_unet_down_blocks_0_proj.lora_down.weight": down,
+                    "lora_unet_down_blocks_0_proj.lora_up.weight": up_neg,
+                    "lora_unet_down_blocks_0_proj.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_neg),
+            )
+            plan = prepare_manifold_stack(
+                [StackEntrySpec(load_lora_safetensors(p_pos)), StackEntrySpec(load_lora_safetensors(p_neg))],
+                static_omc_mode="disjoint_preserve_norm",
+                omc_seed=103951,
+            )
+            self.assertAlmostEqual(plan.total_norm_after_cap, 0.0, places=9)
+            self.assertTrue(any("exact opposing cancellation" in w for w in plan.warnings))
+            d0 = _make_dense_from_state_dict(plan.patches[0].state_dict, plan.patches[0].strength_model)
+            d1 = _make_dense_from_state_dict(plan.patches[1].state_dict, plan.patches[1].strength_model)
+            realized = float(torch.linalg.norm(d0["lora_unet_down_blocks_0_proj"] + d1["lora_unet_down_blocks_0_proj"]).item())
+            self.assertAlmostEqual(realized, 0.0, places=9)
+
+            # Impossible rescaling: 1-row matrix with adapter 0 all-zero and adapter 1 norm=1 -> mask gives row 0 to adapter 0.
+            p_zero = tdp / "zero_1x2.safetensors"
+            p_one = tdp / "one_1x2.safetensors"
+            save_file(
+                {
+                    "lora_unet_down_blocks_0_proj.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.lora_up.weight": torch.tensor([[0.0]], dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_zero),
+            )
+            save_file(
+                {
+                    "lora_unet_down_blocks_0_proj.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.lora_up.weight": torch.tensor([[1.0]], dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_one),
+            )
+            with self.assertRaises(ValueError):
+                prepare_manifold_stack(
+                    [StackEntrySpec(load_lora_safetensors(p_zero)), StackEntrySpec(load_lora_safetensors(p_one))],
+                    static_omc_mode="disjoint_preserve_norm",
+                    omc_seed=103951,
+                )
+
+    def test_dora_and_diff_rejected_in_compressor_and_exact_modes_allowed_in_plain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            p_dora = tdp / "dora.safetensors"
+            save_file(
+                {
+                    "lora_unet_down_blocks_0_proj.lora_down.weight": torch.eye(2, dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.lora_up.weight": torch.zeros((2, 2), dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.alpha": torch.tensor(2.0, dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.dora_scale": torch.tensor([[10.0], [10.0]], dtype=torch.float32),
+                },
+                str(p_dora),
+            )
+            p_diff = tdp / "mixed_diff.safetensors"
+            save_file(
+                {
+                    "lora_unet_down_blocks_0_proj.lora_down.weight": torch.eye(2, dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.lora_up.weight": torch.eye(2, dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.alpha": torch.tensor(2.0, dtype=torch.float32),
+                    "lora_unet_down_blocks_0_proj.diff": 10.0 * torch.eye(2, dtype=torch.float32),
+                },
+                str(p_diff),
+            )
+
+            for bad_p in (p_dora, p_diff):
+                with self.assertRaises(ValueError):
+                    compress_lora_to_cartridge(bad_p, tdp / f"{bad_p.stem}_out.safetensors", target_rank=1)
+                st = load_lora_safetensors(bad_p)
+                with self.assertRaises(ValueError):
+                    prepare_manifold_stack([StackEntrySpec(st)], max_total_norm=1.0)
+                with self.assertRaises(ValueError):
+                    prepare_manifold_stack([StackEntrySpec(st), StackEntrySpec(st)], static_omc_mode="disjoint_unscaled")
+                # Plain stacking remains compatible and forwards passthrough/DoRA cleanly.
+                plain = prepare_manifold_stack([StackEntrySpec(st)], max_total_norm=0.0, static_omc_mode="off")
+                self.assertEqual(len(plain.patches), 1)
+                self.assertTrue(any("PASSTHROUGH FORWARDED" in w for w in plain.warnings))
 
     def test_inspector_17_loras_exact_overlap_collisions_and_norm_dominance(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -249,12 +493,9 @@ class TestManifoldMath(unittest.TestCase):
                 ("lora_unet_up_blocks_0_attentions_0_to_v", 32, 32, ()),
             ]
             paths: list[Path] = []
-            # 14 independent random LoRAs
             for i in range(14):
                 paths.append(_write_synthetic_sdxl_lora(tdp / f"ind_{i:02d}.safetensors", seed=1000 + i, rank=2, module_specs=specs))
-            # Index 14: exact duplicate of index 0 (|cos| == 1.0)
             paths.append(_write_synthetic_sdxl_lora(tdp / "dup_of_0.safetensors", seed=1000, rank=2, module_specs=specs))
-            # Index 15: correlated blend of index 1 + small noise (|cos| >= 0.7)
             s1 = load_lora_safetensors(paths[1])
             rng = np.random.default_rng(777)
             corr_sd: dict[str, torch.Tensor] = {}
@@ -269,7 +510,6 @@ class TestManifoldMath(unittest.TestCase):
             corr_path = tdp / "corr_of_1.safetensors"
             save_file(corr_sd, str(corr_path))
             paths.append(corr_path)
-            # Index 16: norm-dominant adapter (10x weight norm)
             paths.append(
                 _write_synthetic_sdxl_lora(tdp / "giant_norm.safetensors", seed=2000, rank=2, scale_factor=10.0, module_specs=specs)
             )
@@ -278,17 +518,15 @@ class TestManifoldMath(unittest.TestCase):
             self.assertEqual(len(states), 17)
             rep = inspect_lora_manifold(states, [1.0] * 17, collision_threshold=0.25, norm_dominance_ratio=3.0)
 
+            self.assertEqual(rep.target_resolution_mode, "offline_file_keys")
             self.assertTrue(rep.has_collision)
             self.assertTrue(rep.has_norm_dominance)
             self.assertAlmostEqual(rep.abs_cos_matrix[0][14], 1.0, places=10)
             self.assertGreater(rep.abs_cos_matrix[1][15], 0.5)
             self.assertTrue(any("giant_norm" in w for w in rep.norm_dominance_warnings))
 
-            # Cross-check ALL 17x17 entries and stacked norm against dense FP64 ground truth.
             dense_vecs = []
             for p in paths:
-                from safetensors import safe_open
-
                 sd = {}
                 with safe_open(str(p), framework="pt", device="cpu") as f:
                     for k in f.keys():
@@ -308,13 +546,11 @@ class TestManifoldMath(unittest.TestCase):
             stacked_ref = float(torch.linalg.norm(sum(dense_vecs)).item())
             self.assertAlmostEqual(rep.total_stacked_norm, stacked_ref, places=9)
 
-            # JSON output parses cleanly.
             parsed = json.loads(rep.overlap_json)
             self.assertEqual(len(parsed["names"]), 17)
             self.assertTrue(parsed["has_collision"])
             self.assertTrue(parsed["has_norm_dominance"])
 
-            # Architecture mismatch check (disjoint module key space).
             flux_p = _write_synthetic_sdxl_lora(
                 tdp / "flux_like.safetensors",
                 seed=3000,
@@ -325,7 +561,6 @@ class TestManifoldMath(unittest.TestCase):
             self.assertTrue(any("ARCHITECTURE MISMATCH" in w for w in mismatch_rep.mismatch_warnings))
 
     def test_greedy_low_overlap_selection_and_drop_collisions(self) -> None:
-        # 5 adapters: {0, 1, 2} form a tightly correlated cluster (0.9); {3, 4} are orthogonal (0.02).
         mat = [
             [1.0, 0.9, 0.9, 0.02, 0.02],
             [0.9, 1.0, 0.9, 0.02, 0.02],
@@ -334,7 +569,6 @@ class TestManifoldMath(unittest.TestCase):
             [0.02, 0.02, 0.02, 0.02, 1.0],
         ]
         sel = select_low_overlap_subset(mat, max_active=3, mode="greedy_low_overlap")
-        # Must pick both low-overlap adapters {3, 4} and only one from the {0,1,2} cluster!
         self.assertEqual(len(sel), 3)
         self.assertIn(3, sel)
         self.assertIn(4, sel)
@@ -351,7 +585,6 @@ class TestManifoldMath(unittest.TestCase):
             p3 = _write_synthetic_sdxl_lora(tdp / "lora_c.safetensors", seed=503, rank=4, include_conv=True)
             s1, s2, s3 = load_lora_safetensors(p1), load_lora_safetensors(p2), load_lora_safetensors(p3)
 
-            # 1) Band routing split: A -> down+mid only, B -> up only
             plan_band = prepare_manifold_stack(
                 [StackEntrySpec(s1), StackEntrySpec(s2)],
                 band_routing_preset="split_first_two_down_mid_vs_up",
@@ -363,7 +596,6 @@ class TestManifoldMath(unittest.TestCase):
             self.assertTrue(all(classify_layer_band(k) == "up" for k in b_keys))
             self.assertEqual(len(a_keys & b_keys), 0)
 
-            # 2) Static disjoint OMC: exact zero cross-branch overlap, deterministic, norm preserved
             plan_omc_1 = prepare_manifold_stack(
                 [StackEntrySpec(s1), StackEntrySpec(s2), StackEntrySpec(s3)],
                 static_omc_mode="disjoint_preserve_norm",
@@ -382,7 +614,6 @@ class TestManifoldMath(unittest.TestCase):
             self.assertGreater(plan_omc_1.omc_masked_modules, 0)
             self.assertLess(plan_omc_1.omc_max_branch_inner, 1e-11)
 
-            # Bit-exact determinism for same seed, distinct masks for different seed
             for pa, pb in zip(plan_omc_1.patches, plan_omc_2.patches):
                 for k in pa.state_dict:
                     self.assertTrue(torch.equal(pa.state_dict[k], pb.state_dict[k]))
@@ -393,14 +624,12 @@ class TestManifoldMath(unittest.TestCase):
             )
             self.assertTrue(any_diff)
 
-            # Verify dense cross-branch inner product == 0.0 across all 3 masked patches
             denses = [_make_dense_from_state_dict(p.state_dict, p.strength_model) for p in plan_omc_1.patches]
             for i in range(3):
                 for j in range(i + 1, 3):
                     ip = sum(float(torch.sum(denses[i][k] * denses[j][k]).item()) for k in denses[i])
                     self.assertLess(abs(ip), 1e-10)
 
-            # 3) Exact fixed total Frobenius norm cap verified against dense sum!
             cap = 0.75
             plan_cap = prepare_manifold_stack(
                 [StackEntrySpec(s1), StackEntrySpec(s2), StackEntrySpec(s3)],
@@ -415,7 +644,6 @@ class TestManifoldMath(unittest.TestCase):
                 dense_sum_sq += float(torch.sum(tot * tot).item())
             self.assertAlmostEqual(math.sqrt(dense_sum_sq), cap, places=5)
 
-            # 4) DiT band routing emits explicit no-op warning
             dit_p = _write_synthetic_sdxl_lora(
                 tdp / "dit.safetensors",
                 seed=600,
@@ -436,7 +664,6 @@ class TestManifoldMath(unittest.TestCase):
                 ("lora_unet_up_blocks_0_attentions_0_to_v", 32, 32, ()),
             ]
             p_kohya = _write_synthetic_sdxl_lora(tdp / "kohya.safetensors", seed=701, rank=4, convention="kohya", module_specs=specs)
-            # Build exact same weights in PEFT naming with BF16 tensors!
             sk = load_lora_safetensors(p_kohya)
             peft_sd: dict[str, torch.Tensor] = {}
             for mod in sk.modules:
@@ -452,7 +679,6 @@ class TestManifoldMath(unittest.TestCase):
             rep = inspect_lora_manifold([s_k, s_p], [1.0, -1.0], collision_threshold=0.25)
             self.assertTrue(rep.has_collision)
             self.assertGreater(rep.abs_cos_matrix[0][1], 0.999)
-            # Opposite signs cancel nearly completely: stacked norm << raw norm.
             self.assertLess(rep.total_stacked_norm, 0.02 * rep.raw_norms[0])
 
     def test_path_traversal_rejected(self) -> None:
