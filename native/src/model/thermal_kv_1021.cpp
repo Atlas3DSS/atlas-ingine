@@ -1291,16 +1291,22 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     bool skip_taboo_suppressed, const RetrievalOptions& opts,
     const std::array<RepulsorBasis, kNumFullVisits>* kv_repulsors, double repulsor_beta,
     double basin_penalty_weight, const std::vector<std::int32_t>* query_token_ids,
-    RetrievalStats* out_stats) const {
+    RetrievalStats* out_stats, const std::vector<std::int64_t>* active_gap_next_starts) const {
   if (out_stats) *out_stats = RetrievalStats{};
   if (n_q_tokens <= 0 || top_k <= 0 || pages_.empty()) return {};
   constexpr int kGqa = kQHeads / kKvHeads;  // 3
   constexpr std::size_t kSubStride = std::size_t(kNumFullVisits) * std::size_t(kKvDim);  // 8192
   const double idf_weight = opts.idf_weight;
+  const double df_pow = (opts.idf_df_power > 0.0)
+                            ? opts.idf_df_power
+                            : (opts.inverse_sqrt_df_selectivity ? 0.5 : 0.0);
   auto idf_term_weight = [&](double n_docs, std::uint32_t df) -> double {
     const double base = std::log((1.0 + n_docs) / (1.0 + double(df)));
     if (base <= 0.0) return 0.0;
-    return opts.inverse_sqrt_df_selectivity ? (base / std::sqrt(double(df))) : base;
+    if (df_pow <= 0.0) return base;
+    if (df_pow == 0.5) return base / std::sqrt(double(df));
+    if (df_pow == 1.0) return base / double(df);
+    return base / std::pow(double(df), df_pow);
   };
 
   // Optional CompilerKV-inspired (arXiv:2602.08686) O(1) per-(visit, kv_head) retrieval-head weights.
@@ -1495,6 +1501,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
   const std::size_t n_cand = cand_indices.size();
   std::vector<PageRetrievalHit> scored(n_cand);
   std::vector<double> fine_kv_cos(n_cand, 0.0);
+  std::vector<double> fine_idf(n_cand, 0.0);
   std::vector<double> fine_pen(n_cand, 0.0);
   std::vector<std::uint8_t> valid(n_cand, 0);
   const int k_focus = std::min<int>(8, n_q_tokens);
@@ -1617,6 +1624,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
       h.hop_pass = 1;
       scored[ci] = h;
       fine_kv_cos[ci] = kv_cos;
+      fine_idf[ci] = idf_score;
       fine_pen[ci] = pen;
       valid[ci] = 1;
     }
@@ -1642,21 +1650,50 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
 
   std::vector<PageRetrievalHit> hits;
   hits.reserve(n_cand);
+  std::unordered_map<int, double> page_idf_by_id;
+  if (opts.min_idf_ratio > 0.0) page_idf_by_id.reserve(n_cand);
   for (std::size_t ci = 0; ci < n_cand; ++ci) {
-    if (valid[ci]) hits.push_back(scored[ci]);
+    if (valid[ci]) {
+      hits.push_back(scored[ci]);
+      if (opts.min_idf_ratio > 0.0) page_idf_by_id[scored[ci].page_id] = fine_idf[ci];
+    }
   }
   std::stable_sort(hits.begin(), hits.end(), [](const PageRetrievalHit& a, const PageRetrievalHit& b) {
     if (a.final_score != b.final_score) return a.final_score > b.final_score;
     return a.page_id < b.page_id;
   });
 
+  // 3b. Optional general score-knee distractor pruning (drops weak low-IDF padding pages below
+  //     min_idf_ratio * peak_idf so sibling distractors cannot flood context or poison Pass-2 bridging).
+  if (opts.min_idf_ratio > 0.0 && !hits.empty()) {
+    double peak_idf = 0.0;
+    const int scan_n = std::min<int>(top_k, int(hits.size()));
+    for (int i = 0; i < scan_n; ++i) {
+      auto it = page_idf_by_id.find(hits[std::size_t(i)].page_id);
+      if (it != page_idf_by_id.end()) peak_idf = std::max(peak_idf, it->second);
+    }
+    if (peak_idf >= 0.20) {
+      const double floor_idf = opts.min_idf_ratio * peak_idf;
+      std::vector<PageRetrievalHit> pruned;
+      pruned.reserve(std::size_t(scan_n));
+      for (int i = 0; i < int(hits.size()) && int(pruned.size()) < top_k; ++i) {
+        const auto& h = hits[std::size_t(i)];
+        auto it = page_idf_by_id.find(h.page_id);
+        const double hidf = (it != page_idf_by_id.end()) ? it->second : 0.0;
+        if (i == 0 || hidf >= floor_idf) pruned.push_back(h);
+      }
+      hits = std::move(pruned);
+    }
+  }
+
   // 4. Optional v3 general 2-hop rare-IDF bridge expansion (strictly causal, zero regex/domain rules).
-  if (opts.two_hop_bridge && int(hits.size()) > 1 && top_k > 1 && !token_df_.empty()) {
+  if (opts.two_hop_bridge && !hits.empty() && top_k > 1 && !token_df_.empty()) {
     const int k1 = (opts.two_hop_pass1_k > 0) ? std::min(top_k, opts.two_hop_pass1_k)
                                               : std::max(2, top_k / 2);
-    const int k2 = top_k - k1;
+    const int take_p1 = std::min<int>(k1, int(hits.size()));
+    const int k2 = top_k - take_p1;
     if (k2 > 0) {
-      std::vector<PageRetrievalHit> pass1(hits.begin(), hits.begin() + std::min<int>(k1, int(hits.size())));
+      std::vector<PageRetrievalHit> pass1(hits.begin(), hits.begin() + take_p1);
       std::vector<std::uint8_t> picked(n_pages, 0);
       for (const auto& h : pass1) {
         if (h.page_id >= 0 && std::size_t(h.page_id) < n_pages) picked[std::size_t(h.page_id)] = 1;
@@ -1728,6 +1765,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
             if (std::binary_search(p.unique_token_ids.begin(), p.unique_token_ids.end(), tid)) matched_w += w;
           }
           const double b_idf = matched_w / bridge_norm;
+          if (opts.min_idf_ratio > 0.0 && b_idf < opts.min_idf_ratio) continue;
           double kv_c = 0.0, pen_c = 0.0;
           auto kit = page_kv_pen.find(p.page_id);
           if (kit != page_kv_pen.end()) {
@@ -1772,7 +1810,8 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
 
   // 5. Optional general contiguous P -> P+1 continuation halo (strictly chronological via logical_end lookup,
   //    deduplicated, capped at max_rehydrate_pages; zero pack-specific offsets or patterns).
-  if (opts.continuation_halo_pages > 0 && !hits.empty()) {
+  //    Also includes any active-VRAM kept-hot page whose immediate successor P+1 was parked to Host RAM.
+  if (opts.continuation_halo_pages > 0 && (!hits.empty() || (active_gap_next_starts && !active_gap_next_starts->empty()))) {
     const int cap = (opts.max_rehydrate_pages > 0)
                         ? opts.max_rehydrate_pages
                         : (top_k * (1 + opts.continuation_halo_pages));
@@ -1780,10 +1819,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     for (const auto& h : hits) {
       if (h.page_id >= 0 && std::size_t(h.page_id) < n_pages) in_out[std::size_t(h.page_id)] = 1;
     }
-    const std::size_t n_prim = hits.size();
-    for (std::size_t i = 0; i < n_prim && int(hits.size()) < cap; ++i) {
-      std::int64_t next_ls = hits[i].logical_end;
-      const double parent_score = hits[i].final_score;
+    auto append_cont_from = [&](std::int64_t next_ls, double parent_score) {
       for (int step = 0; step < opts.continuation_halo_pages && int(hits.size()) < cap; ++step) {
         const int next_pid = find_page_by_logical_start(next_ls);
         if (next_pid < 0 || std::size_t(next_pid) >= n_pages) break;
@@ -1804,6 +1840,18 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
         hits.push_back(ch);
         ++cont_count;
       }
+    };
+    const double base_gap_score = hits.empty() ? 1.0 : hits.front().final_score;
+    if (active_gap_next_starts) {
+      for (std::int64_t next_ls : *active_gap_next_starts) {
+        if (int(hits.size()) >= cap) break;
+        append_cont_from(next_ls, base_gap_score);
+      }
+    }
+    const std::size_t n_prim = hits.size();
+    for (std::size_t i = 0; i < n_prim && int(hits.size()) < cap; ++i) {
+      if (hits[i].hop_pass == 3) continue;
+      append_cont_from(hits[i].logical_end, hits[i].final_score);
     }
   }
 
@@ -1900,6 +1948,11 @@ std::vector<int> DeepMetalRamStore::find_pages_overlapping(std::int64_t tok_star
 int DeepMetalRamStore::find_page_by_logical_start(std::int64_t logical_start) const noexcept {
   auto it = logical_start_to_page_id_.find(logical_start);
   return (it == logical_start_to_page_id_.end()) ? -1 : it->second;
+}
+
+std::uint32_t DeepMetalRamStore::token_doc_freq(std::int32_t tid) const noexcept {
+  auto it = token_df_.find(tid);
+  return (it == token_df_.end()) ? 0u : it->second;
 }
 
 bool DeepMetalRamStore::corrupt_byte_for_test(int page_id, std::size_t byte_offset) {

@@ -381,10 +381,12 @@ struct PageRetrievalHit {
 // Strictly causal, domain-agnostic v3 retrieval options (defaults reproduce exact v2/Series-A behavior).
 struct RetrievalOptions {
   double idf_weight = 0.6;
-  bool inverse_sqrt_df_selectivity = false;  // scale-invariant IDF selectivity w = idf / sqrt(df)
-  bool two_hop_bridge = false;       // general Pass-2 rare-IDF bridge expansion from Pass-1 pages
+  bool inverse_sqrt_df_selectivity = false;  // scale-invariant IDF selectivity (p=0.5 when idf_df_power==0)
+  double idf_df_power = 0.0;                 // general rare-term selectivity exponent p: w = idf / df^p (0 => off, 1.0 => idf/df)
+  double min_idf_ratio = 0.0;                // 0 => off; >0 => prune primary/bridge hits below min_idf_ratio * top1_idf
+  bool two_hop_bridge = false;       // general Pass-2 rare-IDF bridge expansion from surviving Pass-1 pages
   int two_hop_pass1_k = 0;           // 0 => auto max(2, top_k / 2)
-  int continuation_halo_pages = 0;   // 0 => off; 1 => append contiguous P+1 continuation page per primary hit
+  int continuation_halo_pages = 0;   // 0 => off; 1 => append contiguous P+1 continuation page per surviving/active-gap hit
   int max_rehydrate_pages = 0;       // 0 => top_k (or top_k*(1+halo)); >0 => hard rehydration page budget cap
   int coarse_scan_threshold = 24000; // >24K pages (~6.1M+ tok): inverted rare-IDF + coarse stage-1 shortlist -> exact fine
   int coarse_shortlist_k = 512;      // stage-1 shortlist size when coarse_scan_threshold exceeded
@@ -453,7 +455,9 @@ class DeepMetalRamStore {
       const std::array<RepulsorBasis, kNumFullVisits>* kv_repulsors = nullptr,
       double repulsor_beta = 0.0, double basin_penalty_weight = 0.0,
       const std::vector<std::int32_t>* query_token_ids = nullptr,
-      RetrievalStats* out_stats = nullptr) const;
+      RetrievalStats* out_stats = nullptr,
+      const std::vector<std::int64_t>* active_gap_next_starts = nullptr) const;
+  std::uint32_t token_doc_freq(std::int32_t tid) const noexcept;
 
   // Standard Okapi BM25 (k1=1.2, b=0.75) retrieval over parked text chunks (B2 matched-stream RAG baseline).
   std::vector<PageRetrievalHit> retrieve_bm25_top_k(const std::vector<std::int32_t>& query_token_ids, int top_k,

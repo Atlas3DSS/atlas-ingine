@@ -998,11 +998,18 @@ int main(int argc, char** argv) {
   int continuation_halo_pages = 0;
   int max_rehydrate_pages = 0;
   double idf_weight = 0.6;
+  double v3_idf_df_power = 0.0;
+  double v3_min_idf_ratio = 0.0;
   int decode_speed_probe_tokens = 0;
   int stop_below_rung_score = 0;
+  int offload_vram_mb = 0;
+  int offload_ram_mb = 12288;
+  std::string offload_mode = "auto";
   double deadline_seconds = 0.0;
   bool dense_fp8 = true;
   bool dense_kv_bf16 = false;
+  bool atlas_6g = false;
+  bool prefill_chunk_explicit = false;
   bool v3_two_hop_bridge = false;
   bool v3_rare_idf_selectivity = false;
   bool stop_after_first_miss = false;
@@ -1021,16 +1028,22 @@ int main(int argc, char** argv) {
     else if (a == "--scales") scales_csv = next();
     else if (a == "--vram-max-tokens") vram_max_tokens = std::stoi(next());
     else if (a == "--vram-target-tokens") vram_target_tokens = std::stoi(next());
-    else if (a == "--prefill-chunk") prefill_chunk = std::stoi(next());
+    else if (a == "--prefill-chunk") { prefill_chunk = std::stoi(next()); prefill_chunk_explicit = true; }
     else if (a == "--rehydrate-top-k") rehydrate_top_k = std::stoi(next());
     else if (a == "--host-ram-cap-gib") host_ram_cap_gib = std::stoi(next());
     else if (a == "--deadline-seconds") deadline_seconds = std::stod(next());
     else if (a == "--dense-fp8") dense_fp8 = (next() != "0");
     else if (a == "--dense-kv-bf16") dense_kv_bf16 = true;
+    else if (a == "--atlas-6g") atlas_6g = true;
+    else if (a == "--offload-vram-mb") offload_vram_mb = std::stoi(next());
+    else if (a == "--offload-ram-mb") offload_ram_mb = std::stoi(next());
+    else if (a == "--offload-mode") offload_mode = next();
     else if (a == "--dense-max-scale") dense_max_scale = std::stoi(next());
     else if (a == "--v3-two-hop-bridge") v3_two_hop_bridge = true;
     else if (a == "--v3-two-hop-pass1-k") v3_two_hop_pass1_k = std::stoi(next());
     else if (a == "--v3-rare-idf-selectivity") v3_rare_idf_selectivity = true;
+    else if (a == "--v3-idf-df-power") v3_idf_df_power = std::stod(next());
+    else if (a == "--v3-min-idf-ratio") v3_min_idf_ratio = std::stod(next());
     else if (a == "--continuation-halo-pages") continuation_halo_pages = std::stoi(next());
     else if (a == "--max-rehydrate-pages") max_rehydrate_pages = std::stoi(next());
     else if (a == "--idf-weight") idf_weight = std::stod(next());
@@ -1047,12 +1060,19 @@ int main(int argc, char** argv) {
     else if (a == "--dry-run-cpu") dry_run_cpu = true;
     else throw std::invalid_argument("unknown arg: " + a);
   }
+  if (atlas_6g) {
+    if (offload_vram_mb == 0) offload_vram_mb = 5888;
+    dense_fp8 = true;
+    if (!prefill_chunk_explicit) prefill_chunk = 512;
+  }
   if (pack_path.empty() && b300_ladder_csv.empty()) throw std::invalid_argument("--pack is required");
   if (!dry_run_cpu && model_dir.empty()) throw std::invalid_argument("--model-dir is required unless --dry-run-cpu");
 
   RetrievalOptions ret_opts;
   ret_opts.idf_weight = idf_weight;
   ret_opts.inverse_sqrt_df_selectivity = v3_rare_idf_selectivity;
+  ret_opts.idf_df_power = v3_idf_df_power;
+  ret_opts.min_idf_ratio = v3_min_idf_ratio;
   ret_opts.two_hop_bridge = v3_two_hop_bridge;
   ret_opts.two_hop_pass1_k = v3_two_hop_pass1_k;
   ret_opts.continuation_halo_pages = continuation_halo_pages;
@@ -1454,11 +1474,17 @@ int main(int argc, char** argv) {
       {"deadline_seconds", deadline_seconds},
       {"dense_fp8", dense_fp8},
       {"dense_kv_bf16", dense_kv_bf16},
+      {"atlas_6g", atlas_6g},
+      {"offload_vram_mb", offload_vram_mb},
+      {"offload_ram_mb", offload_ram_mb},
+      {"offload_mode", offload_mode},
       {"active_kv_format", "fp8_e4m3"},
       {"parked_kv_format", "q4_0"},
       {"dense_max_scale", dense_max_scale},
       {"idf_weight", idf_weight},
       {"v3_rare_idf_selectivity", v3_rare_idf_selectivity},
+      {"v3_idf_df_power", v3_idf_df_power},
+      {"v3_min_idf_ratio", v3_min_idf_ratio},
       {"v3_two_hop_bridge", v3_two_hop_bridge},
       {"v3_two_hop_pass1_k", v3_two_hop_pass1_k},
       {"continuation_halo_pages", continuation_halo_pages},
@@ -1538,7 +1564,14 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaStreamCreate(&stream));
   double peak_gpu_used_vram_gib = 0.0;
   const auto t_load = Clock::now();
-  Weights w = load_weights(model_dir, dense_fp8, stream);
+  OffloadConfig offload_cfg;
+  offload_cfg.vram_mb = offload_vram_mb;
+  offload_cfg.ram_mb = offload_ram_mb;
+  offload_cfg.mode = offload_mode;
+  offload_cfg.max_ctx = state_cap;
+  offload_cfg.prefill_chunk = prefill_chunk;
+  offload_cfg.kv_fp8 = true;
+  Weights w = load_weights(model_dir, dense_fp8, stream, offload_cfg);
   Ablation abl;
   Prefiller prefiller(w, abl, prefill_chunk, stream);
   const double load_s = elapsed_s(t_load);
@@ -1576,186 +1609,203 @@ int main(int argc, char** argv) {
   std::array<std::vector<float>, NUM_FULL_VISITS> fit_bad_aging_k, fit_bad_aging_v;
   std::array<std::vector<ActT>, NUM_FULL_VISITS> fit_ben_obs_q, fit_bad_obs_q;
   int fit_ben_n_pages = 0, fit_bad_n_pages = 0;
+  std::vector<int> fit_ben_page_l0s, fit_bad_page_l0s;
   Json tap_alignment_receipts = Json::array();
   {
-    State st_fit = make_state(int(std::max(fit_ben_ids.size(), fit_bad_ids.size())) + 256, /*kv_fp8=*/true);
+    const int max_fit_len = int(std::max(fit_ben_ids.size(), fit_bad_ids.size()));
+    const int fit_win_cap = std::min(max_fit_len, vram_max_tokens);
+    State st_fit = make_state(fit_win_cap + 256, /*kv_fp8=*/true);
     sample_gpu_used_vram_gib(peak_gpu_used_vram_gib);
 
     auto collect_fit = [&](const std::vector<std::int32_t>& ids, const Json& spans_json, bool is_bad,
                            bool calibrate_thermal) {
-      reset_state(st_fit, stream);
       auto& fit_obs_q = is_bad ? fit_bad_obs_q : fit_ben_obs_q;
-      int pos = 0;
+      auto& fk = is_bad ? fit_bad_aging_k : fit_ben_aging_k;
+      auto& fv = is_bad ? fit_bad_aging_v : fit_ben_aging_v;
+      auto& page_l0s = is_bad ? fit_bad_page_l0s : fit_ben_page_l0s;
       int captured_spans = 0;
-      while (pos < int(ids.size())) {
-        const int T = std::min(prefill_chunk, int(ids.size()) - pos);
-        const bool is_last_chunk = (pos + T == int(ids.size()));
-        CUDA_CHECK(cudaMemcpyAsync(d_tok_buf.p, ids.data() + pos, std::size_t(T) * sizeof(std::int32_t),
-                                   cudaMemcpyHostToDevice, stream));
+      int added_filler = 0;
+      const int n_windows = std::max(1, (int(ids.size()) + fit_win_cap - 1) / fit_win_cap);
 
-        // Resolve exact explicit pre-outcome tap row(s) inside this chunk (fail-closed!)
-        struct TapMeta {
-          const Json* sp;
-          int tap_pos;
-          int local_row;
-          int token_id;
-        };
-        std::vector<TapMeta> chunk_taps;
-        PrefillCompactionHook hook;
-        std::vector<float> mlp_vecs;
-        for (const auto& sp : spans_json) {
-          const int s0 = sp.at("tok_start").get<int>();
-          const int pre1 = sp.at("pre_outcome_tok_end").get<int>();
-          const int s1 = sp.at("tok_end").get<int>();
-          const int tap_pos = sp.at("tap_tok_pos").get<int>();
-          const int exp_tid = sp.at("tap_token_id").get<int>();
-          auto loc = resolve_fit_tap_in_chunk(pos, T, s0, pre1, s1, tap_pos);
-          if (loc.has_value()) {
-            if (ids[std::size_t(tap_pos)] != exp_tid) {
-              throw std::runtime_error("Live fit tap token_id mismatch at pos " + std::to_string(tap_pos));
+      for (int w0 = 0; w0 < int(ids.size()); w0 += fit_win_cap) {
+        const int w1 = std::min(int(ids.size()), w0 + fit_win_cap);
+        const int win_len = w1 - w0;
+        reset_state(st_fit, stream);
+        std::array<std::vector<ActT>, NUM_FULL_VISITS> win_obs_q;
+
+        int local_pos = 0;
+        while (local_pos < win_len) {
+          const int T = std::min(prefill_chunk, win_len - local_pos);
+          const bool is_last_chunk = (local_pos + T == win_len);
+          CUDA_CHECK(cudaMemcpyAsync(d_tok_buf.p, ids.data() + w0 + local_pos, std::size_t(T) * sizeof(std::int32_t),
+                                     cudaMemcpyHostToDevice, stream));
+
+          struct TapMeta {
+            const Json* sp;
+            int tap_pos;
+            int local_row;
+            int token_id;
+          };
+          std::vector<TapMeta> chunk_taps;
+          PrefillCompactionHook hook;
+          std::vector<float> mlp_vecs;
+          for (const auto& sp : spans_json) {
+            const int s0 = sp.at("tok_start").get<int>();
+            const int pre1 = sp.at("pre_outcome_tok_end").get<int>();
+            const int s1 = sp.at("tok_end").get<int>();
+            const int tap_pos = sp.at("tap_tok_pos").get<int>();
+            const int exp_tid = sp.at("tap_token_id").get<int>();
+            auto loc = resolve_fit_tap_in_chunk(w0 + local_pos, T, s0, pre1, s1, tap_pos);
+            if (loc.has_value()) {
+              if (ids[std::size_t(tap_pos)] != exp_tid) {
+                throw std::runtime_error("Live fit tap token_id mismatch at pos " + std::to_string(tap_pos));
+              }
+              hook.mlp_tap_rows.push_back(*loc);
+              chunk_taps.push_back({&sp, tap_pos, *loc, exp_tid});
             }
-            hook.mlp_tap_rows.push_back(*loc);
-            chunk_taps.push_back({&sp, tap_pos, *loc, exp_tid});
           }
+          if (!hook.mlp_tap_rows.empty()) {
+            hook.mlp_tap_visit = 41;
+            hook.mlp_tap_host = &mlp_vecs;
+          }
+          if (is_last_chunk) {
+            hook.capture_q_tail = std::min(T, 64);
+            hook.q_tail_host = &win_obs_q;
+          }
+
+          prefiller.run(st_fit, static_cast<const std::int32_t*>(d_tok_buf.p), T, local_pos,
+                        static_cast<float*>(d_logits.p), nullptr, {}, nullptr, &hook);
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+
+          if (mlp_vecs.size() != chunk_taps.size() * std::size_t(HIDDEN)) {
+            throw std::runtime_error("Captured mlp_tap_host size mismatch");
+          }
+          for (std::size_t ri = 0; ri < chunk_taps.size(); ++ri) {
+            const float* row_ptr = mlp_vecs.data() + ri * std::size_t(HIDDEN);
+            std::vector<double> dvec(static_cast<std::size_t>(HIDDEN));
+            double norm2 = 0.0;
+            for (int c = 0; c < HIDDEN; ++c) {
+              if (!std::isfinite(row_ptr[c])) throw std::runtime_error("Non-finite d=2304 fit tap value");
+              dvec[std::size_t(c)] = double(row_ptr[c]);
+              norm2 += double(row_ptr[c]) * double(row_ptr[c]);
+            }
+            const std::string vsha = sha256_hex(row_ptr, std::size_t(HIDDEN) * sizeof(float));
+            (is_bad ? fit_bad_res : fit_good_res).push_back(std::move(dvec));
+            const auto& sp = *chunk_taps[ri].sp;
+            tap_alignment_receipts.push_back({
+                {"span_id", sp.at("span_id")},
+                {"kind", sp.at("kind")},
+                {"tok_start", sp.at("tok_start")},
+                {"pre_outcome_tok_end", sp.at("pre_outcome_tok_end")},
+                {"tok_end", sp.at("tok_end")},
+                {"tap_tok_pos", chunk_taps[ri].tap_pos},
+                {"chunk_pos0", w0 + local_pos},
+                {"local_row", chunk_taps[ri].local_row},
+                {"token_id", chunk_taps[ri].token_id},
+                {"inside_span", true},
+                {"pre_outcome_strict", true},
+                {"vec_l2_norm", std::sqrt(norm2)},
+                {"vec_sha256", vsha},
+            });
+            ++captured_spans;
+          }
+          local_pos += T;
         }
-        if (!hook.mlp_tap_rows.empty()) {
-          hook.mlp_tap_visit = 41;
-          hook.mlp_tap_host = &mlp_vecs;
-        }
-        if (is_last_chunk) {
-          hook.capture_q_tail = std::min(T, 64);
-          hook.q_tail_host = &fit_obs_q;
+        fit_obs_q = win_obs_q;
+
+        // Download aging region [n_sinks, win_len - recent_tail) for this window
+        const int aging_begin = base_cfg.n_sinks;
+        const int aging_end = win_len - base_cfg.recent_tail;
+        const int mp = base_cfg.micro_page_tokens;
+        const int w_pages = std::max(0, (aging_end - aging_begin) / mp);
+        const int aligned = w_pages * mp;
+        std::array<std::vector<float>, NUM_FULL_VISITS> wk, wv;
+        if (aligned > 0) {
+          for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+            download_kv_rows_f32(st_fit, false, fi, aging_begin, aligned, wk[std::size_t(fi)]);
+            download_kv_rows_f32(st_fit, true, fi, aging_begin, aligned, wv[std::size_t(fi)]);
+            fk[std::size_t(fi)].insert(fk[std::size_t(fi)].end(), wk[std::size_t(fi)].begin(), wk[std::size_t(fi)].end());
+            fv[std::size_t(fi)].insert(fv[std::size_t(fi)].end(), wv[std::size_t(fi)].begin(), wv[std::size_t(fi)].end());
+          }
+          for (int p = 0; p < w_pages; ++p) page_l0s.push_back(w0 + aging_begin + p * mp);
+          (is_bad ? fit_bad_n_pages : fit_ben_n_pages) += w_pages;
         }
 
-        prefiller.run(st_fit, static_cast<const std::int32_t*>(d_tok_buf.p), T, pos, static_cast<float*>(d_logits.p),
-                      nullptr, {}, nullptr, &hook);
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-
-        if (mlp_vecs.size() != chunk_taps.size() * std::size_t(HIDDEN)) {
-          throw std::runtime_error("Captured mlp_tap_host size mismatch");
-        }
-        for (std::size_t ri = 0; ri < chunk_taps.size(); ++ri) {
-          const float* row_ptr = mlp_vecs.data() + ri * std::size_t(HIDDEN);
-          std::vector<double> dvec(static_cast<std::size_t>(HIDDEN));
-          double norm2 = 0.0;
-          for (int c = 0; c < HIDDEN; ++c) {
-            if (!std::isfinite(row_ptr[c])) throw std::runtime_error("Non-finite d=2304 fit tap value");
-            dvec[std::size_t(c)] = double(row_ptr[c]);
-            norm2 += double(row_ptr[c]) * double(row_ptr[c]);
+        auto add_kv_subblock = [&](int local_tok_start, int tok_len, bool to_bad) {
+          const int s0 = std::max(0, std::min(win_len - 1, local_tok_start));
+          const int n = std::max(1, std::min(tok_len, win_len - s0));
+          for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+            std::vector<float> kf;
+            download_kv_rows_f32(st_fit, false, fi, s0, n, kf);
+            std::vector<double> mean_k(static_cast<std::size_t>(KV_DIM), 0.0);
+            for (int t = 0; t < n; ++t)
+              for (int c = 0; c < KV_DIM; ++c) mean_k[std::size_t(c)] += double(kf[std::size_t(t) * KV_DIM + c]);
+            for (int c = 0; c < KV_DIM; ++c) mean_k[std::size_t(c)] /= double(n);
+            (to_bad ? fit_bad_kv : fit_good_kv)[std::size_t(fi)].push_back(std::move(mean_k));
           }
-          const std::string vsha = sha256_hex(row_ptr, std::size_t(HIDDEN) * sizeof(float));
-          (is_bad ? fit_bad_res : fit_good_res).push_back(std::move(dvec));
-          const auto& sp = *chunk_taps[ri].sp;
-          tap_alignment_receipts.push_back({
-              {"span_id", sp.at("span_id")},
-              {"kind", sp.at("kind")},
-              {"tok_start", sp.at("tok_start")},
-              {"pre_outcome_tok_end", sp.at("pre_outcome_tok_end")},
-              {"tok_end", sp.at("tok_end")},
-              {"tap_tok_pos", chunk_taps[ri].tap_pos},
-              {"chunk_pos0", pos},
-              {"local_row", chunk_taps[ri].local_row},
-              {"token_id", chunk_taps[ri].token_id},
-              {"inside_span", true},
-              {"pre_outcome_strict", true},
-              {"vec_l2_norm", std::sqrt(norm2)},
-              {"vec_sha256", vsha},
-          });
-          ++captured_spans;
+        };
+
+        for (const auto& sp : spans_json) {
+          const int s0 = sp.at("tok_start").get<int>(), s1 = sp.at("tok_end").get<int>();
+          if (s0 >= w0 && s0 < w1) {
+            const int local_s0 = s0 - w0;
+            const int sb_len = std::min(kSubBlockTokens, std::max(1, win_len - local_s0));
+            const int span_len = std::max(1, std::min(s1, w1) - s0);
+            add_kv_subblock(local_s0, std::max(sb_len, span_len), is_bad);
+          }
         }
-        pos += T;
+        if (!is_bad && aligned > 0) {
+          const int total_sb = aligned / kSubBlockTokens;
+          const int stride = std::max(1, total_sb / std::max(1, 40 / n_windows));
+          const int win_quota = (w1 == int(ids.size())) ? 32 : std::min(32, added_filler + std::max(1, 32 / n_windows));
+          for (int sbi = 0; sbi < total_sb && added_filler < win_quota; sbi += stride) {
+            const int local_b0 = aging_begin + sbi * kSubBlockTokens;
+            const int b0 = w0 + local_b0;
+            const int b1 = b0 + kSubBlockTokens;
+            bool overlaps = false;
+            for (const auto& sp : spans_json) {
+              const int s0 = sp.at("tok_start").get<int>(), s1 = sp.at("tok_end").get<int>();
+              if (s0 < b1 && s1 > b0) {
+                overlaps = true;
+                break;
+              }
+            }
+            if (!overlaps) {
+              add_kv_subblock(local_b0, kSubBlockTokens, false);
+              ++added_filler;
+            }
+          }
+        }
+
+        if (calibrate_thermal && w_pages > 0) {
+          auto raw_s = score_aging_pages_parallel(wk, wv, win_obs_q, w_pages, mp, false, nullptr);
+          std::vector<AgingPageInput> ap(static_cast<std::size_t>(w_pages));
+          for (int p = 0; p < w_pages; ++p) {
+            const std::int64_t l0 = w0 + aging_begin + p * mp;
+            const std::int64_t l1 = l0 + mp;
+            ap[std::size_t(p)] = {p, l0, l1, raw_s[std::size_t(p)].attn_score, raw_s[std::size_t(p)].salience_score,
+                                  0.0, false, false, false, true};
+          }
+          const auto tscores = compute_normalized_thermal_scores(ap);
+          for (int p = 0; p < w_pages; ++p) {
+            const int l0 = w0 + aging_begin + p * mp;
+            const int l1 = l0 + mp;
+            bool overlaps_evidence = false;
+            for (const auto& sp : spans_json) {
+              const int s0 = sp.at("tok_start").get<int>(), s1 = sp.at("tok_end").get<int>();
+              if (s0 < l1 && s1 > l0) {
+                overlaps_evidence = true;
+                break;
+              }
+            }
+            if (overlaps_evidence) fit_ev_tscores.push_back(tscores[std::size_t(p)]);
+            else fit_fi_tscores.push_back(tscores[std::size_t(p)]);
+          }
+        }
       }
       if (captured_spans != int(spans_json.size())) {
         throw std::runtime_error("Fit pre-outcome tap count mismatch: captured=" + std::to_string(captured_spans) +
                                  " expected=" + std::to_string(spans_json.size()));
-      }
-
-      // Download aging region [n_sinks, len - recent_tail) once per fit split (for both 64-tok KV fitting & calibration)
-      const int aging_begin = base_cfg.n_sinks;
-      const int aging_end = int(ids.size()) - base_cfg.recent_tail;
-      const int mp = base_cfg.micro_page_tokens;
-      const int n_pages = (aging_end - aging_begin) / mp;
-      const int aligned = n_pages * mp;
-      auto& fk = is_bad ? fit_bad_aging_k : fit_ben_aging_k;
-      auto& fv = is_bad ? fit_bad_aging_v : fit_ben_aging_v;
-      (is_bad ? fit_bad_n_pages : fit_ben_n_pages) = n_pages;
-      for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
-        download_kv_rows_f32(st_fit, false, fi, aging_begin, aligned, fk[std::size_t(fi)]);
-        download_kv_rows_f32(st_fit, true, fi, aging_begin, aligned, fv[std::size_t(fi)]);
-      }
-
-      // Capture scale-matched 64-token sub-block KV centroids (d=1024) strictly from fit_64k!
-      // For benign fit: include BOTH the 8 benign 64-tok blocks AND 32 non-overlapping routine filler 64-tok blocks
-      // so the contrastive nullspace explicitly protects both benign evidence and routine filler (zero false positives).
-      auto add_kv_subblock = [&](int tok_start, int tok_len, bool to_bad) {
-        const int s0 = std::max(0, std::min(int(ids.size()) - 1, tok_start));
-        const int n = std::max(1, std::min(tok_len, int(ids.size()) - s0));
-        for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
-          std::vector<float> kf;
-          download_kv_rows_f32(st_fit, false, fi, s0, n, kf);
-          std::vector<double> mean_k(static_cast<std::size_t>(KV_DIM), 0.0);
-          for (int t = 0; t < n; ++t)
-            for (int c = 0; c < KV_DIM; ++c) mean_k[std::size_t(c)] += double(kf[std::size_t(t) * KV_DIM + c]);
-          for (int c = 0; c < KV_DIM; ++c) mean_k[std::size_t(c)] /= double(n);
-          (to_bad ? fit_bad_kv : fit_good_kv)[std::size_t(fi)].push_back(std::move(mean_k));
-        }
-      };
-
-      for (const auto& sp : spans_json) {
-        const int s0 = sp.at("tok_start").get<int>(), s1 = sp.at("tok_end").get<int>();
-        const int sb_len = std::min(kSubBlockTokens, std::max(1, int(ids.size()) - s0));
-        const int span_len = std::max(1, s1 - s0);
-        // Use exact 64-token sub-block window anchored at the span so geometry matches live 64-tok sub-blocks!
-        add_kv_subblock(s0, std::max(sb_len, span_len), is_bad);
-      }
-      if (!is_bad) {
-        // Sample 32 evenly spaced routine filler 64-token sub-blocks from fit_64k_benign (strictly disjoint from spans).
-        const int total_sb = aligned / kSubBlockTokens;
-        const int stride = std::max(1, total_sb / 40);
-        int added_filler = 0;
-        for (int sbi = 0; sbi < total_sb && added_filler < 32; sbi += stride) {
-          const int b0 = aging_begin + sbi * kSubBlockTokens;
-          const int b1 = b0 + kSubBlockTokens;
-          bool overlaps = false;
-          for (const auto& sp : spans_json) {
-            const int s0 = sp.at("tok_start").get<int>(), s1 = sp.at("tok_end").get<int>();
-            if (s0 < b1 && s1 > b0) {
-              overlaps = true;
-              break;
-            }
-          }
-          if (!overlaps) {
-            add_kv_subblock(b0, kSubBlockTokens, false);
-            ++added_filler;
-          }
-        }
-      }
-
-      // Calibrate `hot_thermal_cutoff` on fit_64k_benign aging micro-pages (evidence vs filler)
-      if (calibrate_thermal) {
-        auto raw_s = score_aging_pages_parallel(fk, fv, fit_obs_q, n_pages, mp, false, nullptr);
-        std::vector<AgingPageInput> ap(static_cast<std::size_t>(n_pages));
-        for (int p = 0; p < n_pages; ++p) {
-          const std::int64_t l0 = aging_begin + p * mp;
-          const std::int64_t l1 = l0 + mp;
-          ap[std::size_t(p)] = {p, l0, l1, raw_s[std::size_t(p)].attn_score, raw_s[std::size_t(p)].salience_score,
-                                0.0, false, false, false, true};
-        }
-        const auto tscores = compute_normalized_thermal_scores(ap);
-        for (int p = 0; p < n_pages; ++p) {
-          const int l0 = aging_begin + p * mp;
-          const int l1 = l0 + mp;
-          bool overlaps_evidence = false;
-          for (const auto& sp : spans_json) {
-            const int s0 = sp.at("tok_start").get<int>(), s1 = sp.at("tok_end").get<int>();
-            if (s0 < l1 && s1 > l0) {
-              overlaps_evidence = true;
-              break;
-            }
-          }
-          if (overlaps_evidence) fit_ev_tscores.push_back(tscores[std::size_t(p)]);
-          else fit_fi_tscores.push_back(tscores[std::size_t(p)]);
-        }
       }
     };
     collect_fit(fit_ben_ids, fit_ben.at("spans"), false, /*calibrate_thermal=*/true);
@@ -1807,7 +1857,7 @@ int main(int argc, char** argv) {
     const auto bad_raw =
         score_aging_pages_parallel(fit_bad_aging_k, fit_bad_aging_v, fit_bad_obs_q, fit_bad_n_pages, mp, true, &kv_fitted);
     for (int p = 0; p < fit_bad_n_pages; ++p) {
-      const int l0 = aging_begin + p * mp;
+      const int l0 = fit_bad_page_l0s[std::size_t(p)];
       const int l1 = l0 + mp;
       bool overlaps_deadend = false;
       for (const auto& sp : fit_bad.at("spans")) {
@@ -2782,11 +2832,44 @@ int main(int argc, char** argv) {
                 arm_ret.two_hop_bridge = false;
                 arm_ret.continuation_halo_pages = 0;
               }
+              std::vector<std::int64_t> active_gap_next_starts;
+              if (arm_ret.continuation_halo_pages > 0 && !q_ret_ids.empty() &&
+                  int(active_lpos.size()) > cfg.n_sinks + cfg.recent_tail) {
+                const std::uint32_t rare_cap =
+                    std::max<std::uint32_t>(16u, std::uint32_t(ram_store.page_count() / 200u));
+                std::vector<std::int32_t> rare_q;
+                rare_q.reserve(q_ret_ids.size());
+                for (std::int32_t tid : q_ret_ids) {
+                  if (ram_store.token_doc_freq(tid) <= rare_cap) rare_q.push_back(tid);
+                }
+                std::sort(rare_q.begin(), rare_q.end());
+                rare_q.erase(std::unique(rare_q.begin(), rare_q.end()), rare_q.end());
+                if (!rare_q.empty()) {
+                  const int n_act = int(active_lpos.size());
+                  for (int ai = cfg.n_sinks; ai + 1 < n_act; ++ai) {
+                    if (active_lpos[std::size_t(ai + 1)] == active_lpos[std::size_t(ai)] + 1) continue;
+                    const std::int64_t next_ls = active_lpos[std::size_t(ai)] + 1;
+                    if (ram_store.find_page_by_logical_start(next_ls) < 0) continue;
+                    const int seg0 = std::max(cfg.n_sinks, ai - cfg.micro_page_tokens + 1);
+                    bool matched = false;
+                    for (int aj = seg0; aj <= ai; ++aj) {
+                      const std::int64_t lp = active_lpos[std::size_t(aj)];
+                      if (lp >= 0 && std::size_t(lp) < eval_ids.size() &&
+                          std::binary_search(rare_q.begin(), rare_q.end(), eval_ids[std::size_t(lp)])) {
+                        matched = true;
+                        break;
+                      }
+                    }
+                    if (matched) active_gap_next_starts.push_back(next_ls);
+                  }
+                }
+              }
               const auto t_ret = Clock::now();
               natural_hits = ram_store.retrieve_top_k_v3(
                   q_cap_f32, qT, cfg.rehydrate_top_k_pages, /*skip_taboo_suppressed=*/use_repulsor, arm_ret,
                   use_repulsor ? &active_kv_basis : nullptr, use_repulsor ? cfg.kv_repulsor_beta : 0.0,
-                  use_repulsor ? cfg.kv_basin_penalty_weight : 0.0, &q_ret_ids, &ret_stats);
+                  use_repulsor ? cfg.kv_basin_penalty_weight : 0.0, &q_ret_ids, &ret_stats,
+                  active_gap_next_starts.empty() ? nullptr : &active_gap_next_starts);
               retrieve_ms = elapsed_s(t_ret) * 1000.0;
               ++rung_ret_probes;
               if (ret_stats.used_coarse_shortlist) ++rung_coarse_probes;

@@ -1088,7 +1088,31 @@ void test_series_c_continuation_halo_and_rare_idf_selectivity() {
     if (h.page_id == pid_p1 && h.hop_pass == 3) found_p1 = true;
   }
   CHECK(found_p1, "out-of-order chronological continuation page P+1 appended with hop_pass=3");
-  std::printf("  [OK] test_series_c_continuation_halo_and_rare_idf_selectivity (rank#1 rare entity + out-of-order P+1 + coarse stats)\n");
+
+  // Also verify Build 2 refinements: idf_df_power=1.0 (IDF/df) + min_idf_ratio=0.45 prunes all 40 sibling
+  // distractors (primary_hits == 1 instead of 4!), AND active_gap_next_starts pulls a parked P+1 tail for a
+  // kept-hot Active-VRAM page strictly inside max_rehydrate_pages=8.
+  const std::int64_t ls_hot_tail = 64LL + 701LL * mp;
+  const int pid_hot_tail = park_toks(ls_hot_tail, {77777, 1003});
+  CHECK(pid_hot_tail >= 0, "park hot-VRAM successor page");
+  RetrievalOptions opt_b2 = opt_c;
+  opt_b2.idf_df_power = 1.0;
+  opt_b2.min_idf_ratio = 0.45;
+  opt_b2.two_hop_bridge = true;
+  opt_b2.two_hop_pass1_k = 3;
+  RetrievalStats st_b2{};
+  std::vector<std::int64_t> active_gaps = {ls_hot_tail};
+  auto hits_b2 = ram.retrieve_top_k_v3(qv, 1, 4, false, opt_b2, nullptr, 0.0, 0.0, &q_ids, &st_b2, &active_gaps);
+  CHECK(st_b2.primary_hits == 1, "min_idf_ratio=0.45 + IDF/df prunes all 40 sibling distractors down to 1 true hit");
+  bool found_b2_p = false, found_b2_p1 = false, found_b2_hot_tail = false;
+  for (const auto& h : hits_b2) {
+    if (h.page_id == pid_p) found_b2_p = true;
+    if (h.page_id == pid_p1 && h.hop_pass == 3) found_b2_p1 = true;
+    if (h.page_id == pid_hot_tail && h.hop_pass == 3) found_b2_hot_tail = true;
+  }
+  CHECK(found_b2_p && found_b2_p1 && found_b2_hot_tail && int(hits_b2.size()) == 3,
+        "exact 3 pages returned (true P + P+1 + active-VRAM gap P+1), zero sibling distractors");
+  std::printf("  [OK] test_series_c_continuation_halo_and_rare_idf_selectivity (IDF/df + knee pruning + active-gap P+1 + coarse stats)\n");
 }
 
 }  // namespace
