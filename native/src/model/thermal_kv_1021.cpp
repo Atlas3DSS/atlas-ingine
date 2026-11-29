@@ -796,13 +796,13 @@ std::uint64_t DeepMetalRamStore::project_retained_bytes_after(
   const std::size_t next_df_size = token_df_.size() + new_df_keys;
   const std::size_t cur_df_bkt = token_df_.bucket_count();
   const std::size_t next_df_bkt =
-      (next_df_size > cur_df_bkt || (cur_df_bkt == 0 && next_df_size > 0))
+      (next_df_size > cur_df_bkt || (cur_df_bkt <= 1 && next_df_size > 0))
           ? std::max<std::size_t>(17, std::max<std::size_t>(cur_df_bkt * 3, next_df_size * 3))
           : cur_df_bkt;
   const std::size_t next_post_size = posting_list_.size() + new_post_keys;
   const std::size_t cur_post_bkt = posting_list_.bucket_count();
   const std::size_t next_post_bkt =
-      (next_post_size > cur_post_bkt || (cur_post_bkt == 0 && next_post_size > 0))
+      (next_post_size > cur_post_bkt || (cur_post_bkt <= 1 && next_post_size > 0))
           ? std::max<std::size_t>(17, std::max<std::size_t>(cur_post_bkt * 3, next_post_size * 3))
           : cur_post_bkt;
 
@@ -873,12 +873,13 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
     uniq_toks = *page_token_ids;
     std::sort(uniq_toks.begin(), uniq_toks.end());
     uniq_toks.erase(std::unique(uniq_toks.begin(), uniq_toks.end()), uniq_toks.end());
+    uniq_toks.shrink_to_fit();
   }
   const std::uint64_t routing_heap =
       (routing_tag.has_value() && routing_tag->size() > 15) ? std::uint64_t(routing_tag->capacity() + 1) : 0ULL;
   const std::uint64_t add_page_heap = std::uint64_t(packed_q4_kv.size()) +
                                       std::uint64_t(k_centroid_fp16.size()) * sizeof(std::uint16_t) +
-                                      std::uint64_t(uniq_toks.size()) * sizeof(std::int32_t) + routing_heap;
+                                      std::uint64_t(uniq_toks.capacity()) * sizeof(std::int32_t) + routing_heap;
   if (project_retained_bytes_after(add_page_heap, uniq_toks) > max_ram_bytes_) {
     return -1;  // fail-closed BEFORE mutation: conservative retained Host-RAM cap exceeded
   }

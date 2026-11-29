@@ -510,7 +510,46 @@ void test_deep_metal_ram_park_and_0bitdiff_rehydrate() {
     CHECK(tight_store.index_digest_sha256() == digest_after_7, "refused page 8 must not mutate index digest");
     CHECK(live_after_refuse == live_before_refuse && std::uint64_t(live_after_7_store) <= tight_cap,
           "refused page 8 must leave live operator-new bytes unchanged and <= tight cap");
-    std::printf("  [OK] counted-alloc cap check: 8-page live_new=%lld B <= used=%llu B <= cap=%llu B; tight refusal clean\n",
+
+    // (c) Repeated-token single-key first-insert regression (256 x ID 42): verifies BOTH retained
+    //     unique_token_ids capacity AND first-insert bucket-table allocation (initial bucket_count==1)
+    //     are bounded under tight cap and never exceed cap when accepted.
+    {
+      const std::vector<std::int32_t> rep_ids(static_cast<std::size_t>(n_tok_pop), 42);
+      // Probe exact retained usage on an unconstrained store first.
+      DeepMetalRamStore rep_probe(policy_cap);
+      const std::int64_t pb_live0 = g_live_new_bytes.load(std::memory_order_relaxed);
+      CHECK(rep_probe.park_page_q4(0, n_tok_pop, packed_q4, cent_fp16, 0.5, 0.0, StorageAction::WarmHostRamPark,
+                                   std::nullopt, false, &rep_ids) == 0,
+            "repeated-token probe park");
+      const std::int64_t pb_live_delta = g_live_new_bytes.load(std::memory_order_relaxed) - pb_live0;
+      CHECK(std::uint64_t(pb_live_delta) <= rep_probe.used_ram_bytes(),
+            "repeated-token probe live_new <= used_ram_bytes");
+
+      // Sweep tight caps around the boundary: every cap that accepts MUST satisfy live_new <= used <= cap,
+      // and every cap that refuses MUST leave page_count==0, used==0, live_delta==0.
+      const std::uint64_t exact_used = rep_probe.used_ram_bytes();
+      bool saw_refuse = false, saw_accept = false;
+      const std::uint64_t caps[] = {2426211ULL, 2426212ULL, exact_used - 1, exact_used, exact_used + 512};
+      for (std::uint64_t c : caps) {
+        DeepMetalRamStore rs(c);
+        const std::int64_t l0 = g_live_new_bytes.load(std::memory_order_relaxed);
+        const int rc = rs.park_page_q4(0, n_tok_pop, packed_q4, cent_fp16, 0.5, 0.0, StorageAction::WarmHostRamPark,
+                                       std::nullopt, false, &rep_ids);
+        const std::int64_t l_delta = g_live_new_bytes.load(std::memory_order_relaxed) - l0;
+        if (rc == 0) {
+          saw_accept = true;
+          CHECK(std::uint64_t(l_delta) <= rs.used_ram_bytes() && rs.used_ram_bytes() <= c,
+                "accepted repeated-token page must keep live_new <= used <= cap");
+        } else {
+          saw_refuse = true;
+          CHECK(rc == -1 && rs.page_count() == 0 && rs.used_ram_bytes() == 0 && l_delta == 0,
+                "refused repeated-token page must not mutate store or leak heap");
+        }
+      }
+      CHECK(saw_refuse && saw_accept, "repeated-token tight-cap sweep must exercise both clean refusal and bounded accept");
+    }
+    std::printf("  [OK] counted-alloc cap check: 8-page live_new=%lld B <= used=%llu B <= cap=%llu B; tight & repeated-token clean\n",
                 static_cast<long long>(live_delta), static_cast<unsigned long long>(pop_store.used_ram_bytes()),
                 static_cast<unsigned long long>(policy_cap));
   }
