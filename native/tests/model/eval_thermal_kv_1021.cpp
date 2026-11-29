@@ -2835,32 +2835,76 @@ int main(int argc, char** argv) {
               std::vector<std::int64_t> active_gap_next_starts;
               if (arm_ret.continuation_halo_pages > 0 && !q_ret_ids.empty() &&
                   int(active_lpos.size()) > cfg.n_sinks + cfg.recent_tail) {
-                const std::uint32_t rare_cap =
-                    std::max<std::uint32_t>(16u, std::uint32_t(ram_store.page_count() / 200u));
-                std::vector<std::int32_t> rare_q;
-                rare_q.reserve(q_ret_ids.size());
-                for (std::int32_t tid : q_ret_ids) {
-                  if (ram_store.token_doc_freq(tid) <= rare_cap) rare_q.push_back(tid);
-                }
-                std::sort(rare_q.begin(), rare_q.end());
-                rare_q.erase(std::unique(rare_q.begin(), rare_q.end()), rare_q.end());
-                if (!rare_q.empty()) {
-                  const int n_act = int(active_lpos.size());
-                  for (int ai = cfg.n_sinks; ai + 1 < n_act; ++ai) {
-                    if (active_lpos[std::size_t(ai + 1)] == active_lpos[std::size_t(ai)] + 1) continue;
-                    const std::int64_t next_ls = active_lpos[std::size_t(ai)] + 1;
-                    if (ram_store.find_page_by_logical_start(next_ls) < 0) continue;
-                    const int seg0 = std::max(cfg.n_sinks, ai - cfg.micro_page_tokens + 1);
-                    bool matched = false;
-                    for (int aj = seg0; aj <= ai; ++aj) {
-                      const std::int64_t lp = active_lpos[std::size_t(aj)];
-                      if (lp >= 0 && std::size_t(lp) < eval_ids.size() &&
-                          std::binary_search(rare_q.begin(), rare_q.end(), eval_ids[std::size_t(lp)])) {
-                        matched = true;
-                        break;
-                      }
+                std::vector<std::int32_t> uniq_q = q_ret_ids;
+                std::sort(uniq_q.begin(), uniq_q.end());
+                uniq_q.erase(std::unique(uniq_q.begin(), uniq_q.end()), uniq_q.end());
+                const int n_act = int(active_lpos.size());
+                struct ActiveGapSeg {
+                  std::int64_t next_ls;
+                  int seg0;
+                  int seg1;
+                };
+                std::vector<ActiveGapSeg> gap_segs;
+                std::unordered_map<std::int32_t, std::uint32_t> act_df;
+                for (int ai = cfg.n_sinks; ai + 1 < n_act; ++ai) {
+                  if (active_lpos[std::size_t(ai + 1)] == active_lpos[std::size_t(ai)] + 1) continue;
+                  const std::int64_t next_ls = active_lpos[std::size_t(ai)] + 1;
+                  if (ram_store.find_page_by_logical_start(next_ls) < 0) continue;
+                  const int seg0 = std::max(cfg.n_sinks, ai - cfg.micro_page_tokens + 1);
+                  gap_segs.push_back({next_ls, seg0, ai});
+                  std::vector<std::int32_t> seg_q;
+                  for (int aj = seg0; aj <= ai; ++aj) {
+                    const std::int64_t lp = active_lpos[std::size_t(aj)];
+                    if (lp >= 0 && std::size_t(lp) < eval_ids.size()) {
+                      const std::int32_t tid = eval_ids[std::size_t(lp)];
+                      if (std::binary_search(uniq_q.begin(), uniq_q.end(), tid)) seg_q.push_back(tid);
                     }
-                    if (matched) active_gap_next_starts.push_back(next_ls);
+                  }
+                  std::sort(seg_q.begin(), seg_q.end());
+                  seg_q.erase(std::unique(seg_q.begin(), seg_q.end()), seg_q.end());
+                  for (std::int32_t tid : seg_q) act_df[tid] += 1u;
+                }
+                if (!gap_segs.empty()) {
+                  const double n_docs = double(std::max<std::size_t>(1, ram_store.page_count() + gap_segs.size()));
+                  std::vector<std::pair<std::int32_t, double>> q_weights;
+                  double q_w_sum = 0.0;
+                  for (std::int32_t tid : uniq_q) {
+                    const std::uint32_t df_p = ram_store.token_doc_freq(tid);
+                    auto ait = act_df.find(tid);
+                    const std::uint32_t df_a = (ait != act_df.end()) ? ait->second : 0u;
+                    const std::uint32_t df_tot = df_p + df_a;
+                    if (df_tot == 0u) continue;
+                    double w = std::log((1.0 + n_docs) / (1.0 + double(df_tot)));
+                    if (arm_ret.idf_df_power > 0.0) w /= std::pow(double(df_tot), arm_ret.idf_df_power);
+                    if (w > 0.0) {
+                      q_weights.emplace_back(tid, w);
+                      q_w_sum += w;
+                    }
+                  }
+                  if (q_w_sum > 1e-12) {
+                    const double min_seg_idf = std::max(0.35, arm_ret.min_idf_ratio);
+                    std::vector<std::pair<double, std::int64_t>> scored_gaps;
+                    for (const auto& gs : gap_segs) {
+                      std::vector<std::int32_t> seg_tids;
+                      seg_tids.reserve(std::size_t(gs.seg1 - gs.seg0 + 1));
+                      for (int aj = gs.seg0; aj <= gs.seg1; ++aj) {
+                        const std::int64_t lp = active_lpos[std::size_t(aj)];
+                        if (lp >= 0 && std::size_t(lp) < eval_ids.size()) seg_tids.push_back(eval_ids[std::size_t(lp)]);
+                      }
+                      std::sort(seg_tids.begin(), seg_tids.end());
+                      seg_tids.erase(std::unique(seg_tids.begin(), seg_tids.end()), seg_tids.end());
+                      double mw = 0.0;
+                      for (const auto& [tid, w] : q_weights) {
+                        if (std::binary_search(seg_tids.begin(), seg_tids.end(), tid)) mw += w;
+                      }
+                      const double seg_idf = mw / q_w_sum;
+                      if (seg_idf >= min_seg_idf) scored_gaps.emplace_back(seg_idf, gs.next_ls);
+                    }
+                    std::sort(scored_gaps.begin(), scored_gaps.end(),
+                              [](const auto& a, const auto& b) { return a.first > b.first; });
+                    for (std::size_t gi = 0; gi < scored_gaps.size() && gi < 2; ++gi) {
+                      active_gap_next_starts.push_back(scored_gaps[gi].second);
+                    }
                   }
                 }
               }

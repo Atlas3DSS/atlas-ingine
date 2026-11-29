@@ -1841,17 +1841,17 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
         ++cont_count;
       }
     };
+    const std::size_t n_prim = hits.size();
+    for (std::size_t i = 0; i < n_prim && int(hits.size()) < cap; ++i) {
+      if (hits[i].hop_pass == 3) continue;
+      append_cont_from(hits[i].logical_end, hits[i].final_score);
+    }
     const double base_gap_score = hits.empty() ? 1.0 : hits.front().final_score;
     if (active_gap_next_starts) {
       for (std::int64_t next_ls : *active_gap_next_starts) {
         if (int(hits.size()) >= cap) break;
         append_cont_from(next_ls, base_gap_score);
       }
-    }
-    const std::size_t n_prim = hits.size();
-    for (std::size_t i = 0; i < n_prim && int(hits.size()) < cap; ++i) {
-      if (hits[i].hop_pass == 3) continue;
-      append_cont_from(hits[i].logical_end, hits[i].final_score);
     }
   }
 

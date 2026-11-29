@@ -1112,7 +1112,15 @@ void test_series_c_continuation_halo_and_rare_idf_selectivity() {
   }
   CHECK(found_b2_p && found_b2_p1 && found_b2_hot_tail && int(hits_b2.size()) == 3,
         "exact 3 pages returned (true P + P+1 + active-VRAM gap P+1), zero sibling distractors");
-  std::printf("  [OK] test_series_c_continuation_halo_and_rare_idf_selectivity (IDF/df + knee pruning + active-gap P+1 + coarse stats)\n");
+  // Verify Build 3 priority invariant: under a tight cap (max_rehydrate_pages=2), primary hit P's own
+  // continuation P+1 MUST win ahead of active_gap_next_starts so active gaps can never starve P+1.
+  RetrievalOptions opt_b3 = opt_b2;
+  opt_b3.max_rehydrate_pages = 2;
+  RetrievalStats st_b3{};
+  auto hits_b3 = ram.retrieve_top_k_v3(qv, 1, 4, false, opt_b3, nullptr, 0.0, 0.0, &q_ids, &st_b3, &active_gaps);
+  CHECK(int(hits_b3.size()) == 2 && hits_b3[0].page_id == pid_p && hits_b3[1].page_id == pid_p1,
+        "primary P+1 strictly prioritized ahead of active_gap_next_starts under tight max_rehydrate_pages");
+  std::printf("  [OK] test_series_c_continuation_halo_and_rare_idf_selectivity (IDF/df + knee pruning + P+1 priority + active-gap + coarse stats)\n");
 }
 
 }  // namespace
