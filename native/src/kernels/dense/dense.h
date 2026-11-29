@@ -73,7 +73,7 @@ void loopcd_hidden_from_residual(float* dst, const float* base, const float* wri
                                  float omega, bool pdl, cudaStream_t stream);
 
 // gemv: plain GEMV (drafter o_proj / down_proj, and TP2/TP4 sharded wo). x bf16 [M, K] (row stride K),
-// out fp32 [M, R] = bf16(w[r] . x[m]), R = w.rows; K = 768 (TP4), 1536 (TP2), 3072 or 9216; same PDL contract as proj.
+// out fp32 [M, R] = bf16(w[r] . x[m]), R = w.rows; K = 384 (TP8), 768 (TP4), 1536 (TP2), 3072 or 9216; same PDL contract as proj.
 void gemv(const ActT* x, int M, int K, Matrix w, float* out, bool pdl, cudaStream_t stream);
 // Standalone 4-tap static conv + state shift for M=1..8 FP32 inputs (after TP/EP AllReduce).
 void static_conv_decode(const float* x_f32, int M, const float* conv_w, float* conv_state, float* out,
