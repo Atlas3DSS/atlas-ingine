@@ -1,0 +1,42 @@
+{
+  "schema": "atlas-lora-manifold-media-manifest/v1",
+  "date": "2026-11-28",
+  "files": [
+    {
+      "filename": "stage1_stacking_curves.png",
+      "bytes": 453979,
+      "sha256": "c9808de4a0b347463754e0717f2e3574e9535167e24397938608171ef84c581c",
+      "description": "Stage 1 exact FP64 LoRA stacking curves across 42 groups (eta_energy, PSD participation ratio, signed vs absolute cross-energy, stratified retention)"
+    },
+    {
+      "filename": "stage1_astronomy_orbits.png",
+      "bytes": 486588,
+      "sha256": "074e97b9c71eed5255b71e93f8f4d444f5de729952ce467f9ee746d0791bd211",
+      "description": "Stage 1 blend-space manifold geometry: SDXL-1.0 signed cosine matrix, structural band energy, cross-backbone band interference orbits, and column vs row principal angles"
+    },
+    {
+      "filename": "stage2_contact_ladder_k0_to_k17.png",
+      "bytes": 7576388,
+      "sha256": "235ac8104ae7de271103885d261bd9054b88f8fb06894b9fb0c650074b198331",
+      "description": "Stage 2 paired exploratory SDXL-1.0 contact sheet across k=0..17 (native vs fixed-norm vs global GS vs static disjoint output masks vs matched-SV random-orthogonal control)"
+    },
+    {
+      "filename": "stage2_contact_conflicts_C0_C1_C2_C3.png",
+      "bytes": 3760788,
+      "sha256": "cbe7f8eb40617a11209d6449f559ee37b83d4c658250627a68d74e778120fe9e",
+      "description": "Stage 2 paired exploratory SDXL-1.0 conflict pairs C0, C1, C3 (25-step style sliders at w=1.0) and C2 (8-step TCD+LCM accelerator fidelity block)"
+    },
+    {
+      "filename": "stage2_metrics_dashboard.png",
+      "bytes": 489441,
+      "sha256": "71b99525d0d057b36b43b09b246410cfd95e9595c074e9b45a1625079de6c216",
+      "description": "Stage 2 quantitative dashboard (SigLIP2, FP32 DINOv3, LPIPS across native and fixed-norm ladders, k=8 subset check, and C1/C2 pair blocks)"
+    },
+    {
+      "filename": "stage2_blind_audit_shuffled.png",
+      "bytes": 3678186,
+      "sha256": "6120023f527ae55c0c39abda4a037bcde2a28d78cd70c8699a2c2cea7c7edf4d",
+      "description": "Stage 2 anonymized shuffled visual audit sheet (46 tiles IMG_01..IMG_46, shuffle seed 1039999)"
+    }
+  ]
+}
