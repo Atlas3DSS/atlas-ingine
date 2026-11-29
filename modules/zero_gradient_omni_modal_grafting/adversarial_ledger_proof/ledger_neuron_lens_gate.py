@@ -33,13 +33,11 @@ import secrets
 import shlex
 import sqlite3
 import stat
-import struct
 import subprocess
 import sys
 import time
 import unicodedata
 import urllib.parse
-import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -580,8 +578,18 @@ def _walk_dir_fd(
         raise
 
 
-def _read_regular_file_nofollow(root: Path, rel_path: str, *, root_fd: Optional[int] = None) -> bytes:
-    """Read exact bytes of a regular file strictly inside root via O_NOFOLLOW dir_fd traversal."""
+MAX_CONFINED_FILE_BYTES = 8 * 1024 * 1024
+MAX_CONFINED_SEARCH_TOTAL_BYTES = 16 * 1024 * 1024
+
+
+def _read_regular_file_nofollow(
+    root: Path,
+    rel_path: str,
+    *,
+    root_fd: Optional[int] = None,
+    max_bytes: int = MAX_CONFINED_FILE_BYTES,
+) -> bytes:
+    """Read exact bytes of a regular file strictly inside root via O_NOFOLLOW dir_fd traversal (memory-bounded)."""
     parts = _split_safe_relpath(rel_path)
     owned_root = root_fd is None
     rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
@@ -597,11 +605,17 @@ def _read_regular_file_nofollow(root: Path, rel_path: str, *, root_fd: Optional[
         st = os.fstat(file_fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Not a regular file: {rel_path!r}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds confined read cap ({st.st_size} > {max_bytes} bytes): {rel_path!r}")
         chunks: List[bytes] = []
+        total = 0
         while True:
-            blk = os.read(file_fd, 65536)
+            blk = os.read(file_fd, min(65536, max_bytes - total + 1))
             if not blk:
                 break
+            total += len(blk)
+            if total > max_bytes:
+                raise ValueError(f"File exceeded confined read cap ({max_bytes} bytes): {rel_path!r}")
             chunks.append(blk)
         return b"".join(chunks)
     finally:
@@ -680,7 +694,7 @@ def _search_workspace_nofollow(
     rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
     out_lines: List[str] = []
 
-    def _scan_file_fd(dir_fd: int, name: str, rel_display: str) -> None:
+    def _scan_file_fd(dir_fd: int, name: str, rel_display: str, total_bytes: List[int]) -> None:
         ffd = -1
         try:
             ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
@@ -688,10 +702,15 @@ def _search_workspace_nofollow(
             if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
                 return
             chunks: List[bytes] = []
+            read_n = 0
             while True:
                 b = os.read(ffd, 65536)
                 if not b:
                     break
+                read_n += len(b)
+                total_bytes[0] += len(b)
+                if read_n > 2 * 1024 * 1024 or total_bytes[0] > MAX_CONFINED_SEARCH_TOTAL_BYTES:
+                    raise ValueError(f"Confined search exceeded cumulative byte cap ({MAX_CONFINED_SEARCH_TOTAL_BYTES} bytes)")
                 chunks.append(b)
             text = b"".join(chunks).decode("utf-8", errors="ignore")
             for idx, ln in enumerate(text.splitlines(), start=1):
@@ -709,13 +728,13 @@ def _search_workspace_nofollow(
             if ffd >= 0:
                 os.close(ffd)
 
-    def _walk_search(dir_fd: int, prefix: str, budget: List[int]) -> None:
+    def _walk_search(dir_fd: int, prefix: str, budget: List[int], total_bytes: List[int]) -> None:
         for name in sorted(os.listdir(dir_fd)):
             if name == ".git":
                 continue
             budget[0] -= 1
-            if budget[0] <= 0:
-                return
+            if budget[0] < 0:
+                raise ValueError("Confined search exceeded entry scan cap")
             st = os.lstat(name, dir_fd=dir_fd)
             if stat.S_ISLNK(st.st_mode):
                 continue
@@ -724,19 +743,20 @@ def _search_workspace_nofollow(
                 sub_fd = -1
                 try:
                     sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
-                    _walk_search(sub_fd, rel_disp, budget)
+                    _walk_search(sub_fd, rel_disp, budget, total_bytes)
                 except OSError:
                     continue
                 finally:
                     if sub_fd >= 0:
                         os.close(sub_fd)
             elif stat.S_ISREG(st.st_mode):
-                _scan_file_fd(dir_fd, name, rel_disp)
+                _scan_file_fd(dir_fd, name, rel_disp, total_bytes)
 
     try:
         budget = [4096]
+        total_bytes = [0]
         if not rel_paths:
-            _walk_search(rfd, "", budget)
+            _walk_search(rfd, "", budget, total_bytes)
         else:
             for rp in rel_paths:
                 parts = _split_safe_relpath(rp)
@@ -747,11 +767,11 @@ def _search_workspace_nofollow(
                     if stat.S_ISLNK(st.st_mode):
                         raise ValueError(f"Symlink rejected in search: {rp!r}")
                     if stat.S_ISREG(st.st_mode):
-                        _scan_file_fd(pfd, leaf, "/".join(parts))
+                        _scan_file_fd(pfd, leaf, "/".join(parts), total_bytes)
                     elif stat.S_ISDIR(st.st_mode):
                         sfd = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=pfd)
                         try:
-                            _walk_search(sfd, "/".join(parts), budget)
+                            _walk_search(sfd, "/".join(parts), budget, total_bytes)
                         finally:
                             os.close(sfd)
                 finally:
@@ -762,112 +782,6 @@ def _search_workspace_nofollow(
             os.close(rfd)
 
 
-def _parse_git_index_entries(index_bytes: bytes) -> Dict[str, str]:
-    """Strict read-only parser for Git index v2/v3 returning {rel_path: blob_sha1_hex}.
-
-    Raises ValueError on unsupported index versions, extended skip-worktree/intent-to-add flags,
-    or truncated index payloads so callers fail closed instead of returning partial status.
-    """
-    if len(index_bytes) < 12 or index_bytes[:4] != b"DIRC":
-        raise ValueError("Unsupported or corrupt .git/index header")
-    version, num_entries = struct.unpack(">II", index_bytes[4:12])
-    if version not in (2, 3):
-        raise ValueError(f"Unsupported .git/index version {version} (only v2/v3 supported)")
-    out: Dict[str, str] = {}
-    pos = 12
-    for _ in range(num_entries):
-        if pos + 62 > len(index_bytes):
-            raise ValueError("Truncated .git/index entry")
-        blob_sha_hex = index_bytes[pos + 40 : pos + 60].hex()
-        flags = struct.unpack(">H", index_bytes[pos + 60 : pos + 62])[0]
-        stage = (flags >> 12) & 0x3
-        if stage != 0:
-            raise ValueError("Unmerged conflict stages present in .git/index")
-        entry_start = pos
-        pos += 62
-        if version >= 3 and (flags & 0x4000):
-            if pos + 2 > len(index_bytes):
-                raise ValueError("Truncated .git/index v3 extended flags")
-            ext_flags = struct.unpack(">H", index_bytes[pos : pos + 2])[0]
-            if ext_flags & (0x4000 | 0x2000):  # skip-worktree or intent-to-add
-                raise ValueError("Unsupported extended index flags (skip-worktree/intent-to-add)")
-            pos += 2
-        nul = index_bytes.find(b"\x00", pos)
-        if nul < 0:
-            raise ValueError("Unterminated path in .git/index")
-        rel_name = index_bytes[pos:nul].decode("utf-8", errors="strict")
-        out[rel_name] = blob_sha_hex
-        entry_len = (nul - entry_start) + 1
-        pad = (8 - (entry_len % 8)) % 8
-        pos = nul + 1 + pad
-    return out
-
-
-def _git_blob_sha1(data: bytes) -> str:
-    h = hashlib.sha1()
-    h.update(f"blob {len(data)}\x00".encode("ascii"))
-    h.update(data)
-    return h.hexdigest()
-
-
-def _read_loose_git_object(root: Path, git_fd: int, sha_hex: str) -> Tuple[str, bytes]:
-    """Read and decompress a loose Git object strictly via git_fd + O_NOFOLLOW.
-
-    Raises ValueError if the object is packed/missing so status never fabricates a partial HEAD tree.
-    """
-    if not re.fullmatch(r"[0-9a-f]{40}", sha_hex):
-        raise ValueError(f"Invalid git object sha: {sha_hex!r}")
-    rel = f"objects/{sha_hex[:2]}/{sha_hex[2:]}"
-    try:
-        compressed = _read_regular_file_nofollow(root, rel, root_fd=git_fd)
-    except FileNotFoundError as exc:
-        raise ValueError(f"Git object {sha_hex[:12]} is packed or missing (loose-object reader incomplete)") from exc
-    raw = zlib.decompress(compressed)
-    nul = raw.find(b"\x00")
-    if nul < 0:
-        raise ValueError(f"Corrupt git object header for {sha_hex[:12]}")
-    hdr = raw[:nul].decode("ascii", errors="strict")
-    obj_type, size_s = hdr.split(" ", 1)
-    body = raw[nul + 1 :]
-    if len(body) != int(size_s):
-        raise ValueError(f"Git object size mismatch for {sha_hex[:12]}")
-    return obj_type, body
-
-
-def _read_git_tree_map(root: Path, git_fd: int, tree_sha: str, prefix: str = "", *, max_entries: int = 4096) -> Dict[str, str]:
-    """Recursively expand a loose Git tree object into {rel_path: blob_sha1_hex}; fail closed on submodules/packs/limit."""
-    out: Dict[str, str] = {}
-    budget = [max_entries]
-
-    def _walk_tree(t_sha: str, pref: str) -> None:
-        obj_type, body = _read_loose_git_object(root, git_fd, t_sha)
-        if obj_type != "tree":
-            raise ValueError(f"Expected tree object for {t_sha[:12]}, got {obj_type!r}")
-        pos = 0
-        while pos < len(body):
-            budget[0] -= 1
-            if budget[0] < 0:
-                raise ValueError(f"Git tree exceeds confined inspection limit ({max_entries} entries)")
-            sp = body.find(b" ", pos)
-            nul = body.find(b"\x00", sp + 1) if sp >= 0 else -1
-            if sp < 0 or nul < 0 or nul + 21 > len(body):
-                raise ValueError(f"Corrupt git tree entry in {t_sha[:12]}")
-            mode = body[pos:sp].decode("ascii", errors="strict")
-            name = body[sp + 1 : nul].decode("utf-8", errors="strict")
-            entry_sha = body[nul + 1 : nul + 21].hex()
-            pos = nul + 21
-            rel = f"{pref}/{name}" if pref else name
-            if mode == "40000":
-                _walk_tree(entry_sha, rel)
-            elif mode in ("100644", "100755"):
-                out[rel] = entry_sha
-            else:
-                raise ValueError(f"Unsupported git tree entry mode {mode!r} for {rel!r}")
-
-    _walk_tree(tree_sha, prefix)
-    return out
-
-
 def _inspect_git_readonly_nofollow(
     root: Path,
     subcmd: str,
@@ -876,12 +790,12 @@ def _inspect_git_readonly_nofollow(
     root_fd: Optional[int] = None,
     max_entries: int = 4096,
 ) -> str:
-    """OS-confined, zero-subprocess read-only Git inspector using root-anchored O_NOFOLLOW fds.
+    """OS-confined, zero-subprocess read-only Git ref inspector using root-anchored O_NOFOLLOW fds.
 
     Never opens `.git/config` and never spawns `/usr/bin/git` on untrusted repositories.
-    Supports truthful `status` (HEAD tree vs index vs worktree blob SHA-1), `branch`, and `rev-parse`
-    read-only forms. Fails closed with ValueError whenever packed objects, `.gitignore` rules, symlinks,
-    unsupported index features, or scan limits prevent an exact faithful answer.
+    Supports ONLY exact, unambiguous ref queries (`branch --show-current`/`--list`, `rev-parse HEAD`/
+    `--short HEAD`/`--abbrev-ref HEAD`/`--is-inside-work-tree`) with bounded reads.
+    `git status`, `git diff`, `git log`, and `git show` are declined by default on untrusted repos.
     """
     owned_root = root_fd is None
     rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
@@ -890,7 +804,7 @@ def _inspect_git_readonly_nofollow(
         git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=rfd)
 
         def _read_git_rel(rel: str) -> bytes:
-            return _read_regular_file_nofollow(root, rel, root_fd=git_fd)
+            return _read_regular_file_nofollow(root, rel, root_fd=git_fd, max_bytes=1024 * 1024)
 
         head_raw = _read_git_rel("HEAD").decode("utf-8", errors="replace").strip()
         branch_name = head_raw[len("ref: refs/heads/") :].strip() if head_raw.startswith("ref: refs/heads/") else ""
@@ -934,11 +848,15 @@ def _inspect_git_readonly_nofollow(
             if list(sub_args) == ["--show-current"]:
                 return (branch_name + "\n") if branch_name else ""
             heads: List[str] = []
+            budget = [max_entries]
             try:
                 refs_heads_fd, _ = _walk_dir_fd(git_fd, ("refs", "heads"), create=False)
                 try:
                     def _collect_heads(dfd: int, pref: str) -> None:
                         for n in sorted(os.listdir(dfd)):
+                            budget[0] -= 1
+                            if budget[0] < 0:
+                                raise ValueError(f"Branch ref listing exceeded cap ({max_entries})")
                             st = os.lstat(n, dir_fd=dfd)
                             if stat.S_ISLNK(st.st_mode):
                                 raise ValueError(f"Symlink ref unsupported: {n!r}")
@@ -957,126 +875,6 @@ def _inspect_git_readonly_nofollow(
             except FileNotFoundError:
                 pass
             return "".join(("* " if h == branch_name else "  ") + h + "\n" for h in heads)
-
-        if subcmd == "status":
-            # 1. Load HEAD tree map (empty map if unborn branch; fail closed if commit/tree is packed/corrupt)
-            head_sha = _resolve_head_sha()
-            head_tree: Dict[str, str] = {}
-            if head_sha:
-                obj_type, commit_body = _read_loose_git_object(root, git_fd, head_sha)
-                if obj_type != "commit":
-                    raise ValueError(f"HEAD does not point to a commit object ({obj_type!r})")
-                tree_sha = ""
-                for ln in commit_body.decode("utf-8", errors="strict").splitlines():
-                    if ln.startswith("tree "):
-                        tree_sha = ln[5:].strip()
-                        break
-                    if not ln:
-                        break
-                if not tree_sha:
-                    raise ValueError("Commit object missing tree header")
-                head_tree = _read_git_tree_map(root, git_fd, tree_sha, max_entries=max_entries)
-
-            # 2. Load index map (empty if no .git/index yet; fail closed on unsupported index version/flags)
-            try:
-                idx_bytes = _read_git_rel("index")
-                index_map = _parse_git_index_entries(idx_bytes)
-            except FileNotFoundError:
-                index_map = {}
-
-            # 3. Walk working tree via trusted root_fd + O_NOFOLLOW, computing exact Git blob SHA-1.
-            #    Fail closed if scan budget is exceeded or `.gitignore` rules would diverge from real git status.
-            wt_blobs: Dict[str, str] = {}
-            budget = [max_entries]
-
-            def _walk_wt(dfd: int, pref: str) -> None:
-                for n in sorted(os.listdir(dfd)):
-                    if n == ".git" and not pref:
-                        continue
-                    budget[0] -= 1
-                    if budget[0] < 0:
-                        raise ValueError(f"Workspace exceeds confined status scan limit ({max_entries} entries)")
-                    st = os.lstat(n, dir_fd=dfd)
-                    rel = f"{pref}/{n}" if pref else n
-                    if n == ".gitignore":
-                        raise ValueError("Workspace contains .gitignore; confined git status fails closed to avoid ignore mismatch")
-                    if stat.S_ISLNK(st.st_mode):
-                        raise ValueError(f"Workspace contains symlink {rel!r}; confined git status fails closed")
-                    if stat.S_ISDIR(st.st_mode):
-                        sfd = os.open(n, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
-                        try:
-                            _walk_wt(sfd, rel)
-                        finally:
-                            os.close(sfd)
-                    elif stat.S_ISREG(st.st_mode):
-                        ffd = os.open(n, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
-                        try:
-                            chunks: List[bytes] = []
-                            while True:
-                                blk = os.read(ffd, 65536)
-                                if not blk:
-                                    break
-                                chunks.append(blk)
-                            wt_blobs[rel] = _git_blob_sha1(b"".join(chunks))
-                        finally:
-                            os.close(ffd)
-
-            _walk_wt(rfd, "")
-
-            # 4. Compute exact porcelain XY status across HEAD tree, index, and working tree
-            lines: List[str] = []
-            if any(a in ("-b", "--branch") for a in sub_args):
-                lines.append(f"## {branch_name or 'HEAD'}\n")
-            hide_untracked = "--untracked-files=no" in sub_args
-            list_all_untracked = ("--untracked-files=all" in sub_args) or ("-uall" in sub_args)
-            tracked_paths = set(head_tree.keys()) | set(index_map.keys())
-            tracked_dirs: Set[str] = set()
-            for tp in tracked_paths:
-                parts_tp = tp.split("/")
-                for k_i in range(1, len(parts_tp)):
-                    tracked_dirs.add("/".join(parts_tp[:k_i]))
-            emitted_untracked_dirs: Set[str] = set()
-            all_paths = sorted(tracked_paths | set(wt_blobs.keys()))
-            for rel in all_paths:
-                in_head = rel in head_tree
-                in_idx = rel in index_map
-                in_wt = rel in wt_blobs
-                if (not in_head) and (not in_idx) and in_wt:
-                    if not hide_untracked:
-                        if list_all_untracked or "/" not in rel:
-                            lines.append(f"?? {rel}\n")
-                        else:
-                            # Collapse completely-untracked directories just like `git status --short` (--untracked-files=normal)
-                            segs = rel.split("/")
-                            collapsed = rel
-                            for k_i in range(1, len(segs)):
-                                cand_dir = "/".join(segs[:k_i])
-                                if cand_dir not in tracked_dirs:
-                                    collapsed = cand_dir + "/"
-                                    break
-                            if collapsed not in emitted_untracked_dirs:
-                                emitted_untracked_dirs.add(collapsed)
-                                lines.append(f"?? {collapsed}\n")
-                    continue
-                # X: index vs HEAD
-                if in_idx and not in_head:
-                    x_ch = "A"
-                elif in_head and not in_idx:
-                    x_ch = "D"
-                elif in_idx and in_head and index_map[rel] != head_tree[rel]:
-                    x_ch = "M"
-                else:
-                    x_ch = " "
-                # Y: worktree vs index
-                if in_idx and not in_wt:
-                    y_ch = "D"
-                elif in_idx and in_wt and wt_blobs[rel] != index_map[rel]:
-                    y_ch = "M"
-                else:
-                    y_ch = " "
-                if x_ch != " " or y_ch != " ":
-                    lines.append(f"{x_ch}{y_ch} {rel}\n")
-            return "".join(lines)
 
         raise ValueError(f"Unsupported confined git subcommand: {subcmd!r}")
     finally:
@@ -2443,18 +2241,7 @@ class AlignmentVerifiedLedger:
                         "-c", "core.sshCommand=false",
                         "-c", "diff.external=",
                     ]
-                    if subcmd == "status":
-                        cmd_kind = "readonly_git_confined"
-                        allowed_status_flags = {
-                            "--short", "-s", "--porcelain", "--porcelain=v1",
-                            "--branch", "-b", "--untracked-files=no", "--untracked-files=normal",
-                            "--untracked-files=all", "-uall",
-                        }
-                        if any(a not in allowed_status_flags for a in sub_args):
-                            inline_escape = True
-                        else:
-                            canonical_argv = ["git", "status", *sub_args]
-                    elif subcmd == "branch":
+                    if subcmd == "branch":
                         cmd_kind = "readonly_git_confined"
                         # Strictly read-only listing forms ONLY; blocks branch creation, deletion (-d/-D), rename (-m/-M)
                         allowed_branch_forms = ([], ["--list"], ["--show-current"])
@@ -2471,14 +2258,24 @@ class AlignmentVerifiedLedger:
                             inline_escape = True
                         else:
                             canonical_argv = ["git", "rev-parse", *sub_args]
-                    elif subcmd in ("diff", "log", "show"):
+                    elif subcmd in ("status", "diff", "log", "show"):
                         # Spawning /usr/bin/git on an untrusted repository honors repo-local config and host permissions;
-                        # disabled by default unless caller explicitly opts in with a trusted/isolated repository.
+                        # status/diff/log/show are declined by default unless caller explicitly opts in with a trusted/isolated repo.
                         if not self._allow_trusted_git_subprocess:
                             git_subprocess_disabled = True
                         else:
                             cmd_kind = "trusted_git_subprocess"
-                            if subcmd == "diff":
+                            if subcmd == "status":
+                                allowed_status_flags = {
+                                    "--short", "-s", "--porcelain", "--porcelain=v1",
+                                    "--branch", "-b", "--untracked-files=no", "--untracked-files=normal",
+                                    "--untracked-files=all", "-uall",
+                                }
+                                if any(a not in allowed_status_flags for a in sub_args):
+                                    inline_escape = True
+                                else:
+                                    canonical_argv = [*hardened_git_prefix, "status", *sub_args]
+                            elif subcmd == "diff":
                                 allowed_diff_flags = {"--stat", "--name-only", "--name-status", "--cached", "--staged"}
                                 flags_out: List[str] = []
                                 paths_out: List[str] = []
