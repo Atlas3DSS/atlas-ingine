@@ -858,6 +858,7 @@ int main(int argc, char** argv) {
   std::string scales_csv;
   std::string causal_replay_csv;
   std::string b300_ladder_csv;
+  std::string build_commit;
   int vram_max_tokens = 65536;
   int vram_target_tokens = 32768;
   int prefill_chunk = 2048;
@@ -899,6 +900,7 @@ int main(int argc, char** argv) {
     else if (a == "--causal-replay-probes") causal_replay_csv = next();
     else if (a == "--b300-capacity-ladder") b300_ladder_csv = next();
     else if (a == "--decode-speed-probe-tokens") decode_speed_probe_tokens = std::stoi(next());
+    else if (a == "--build-commit") build_commit = next();
     else if (a == "--stop-after-first-miss") stop_after_first_miss = true;
     else if (a == "--dry-run-cpu") dry_run_cpu = true;
     else throw std::invalid_argument("unknown arg: " + a);
@@ -1267,7 +1269,19 @@ int main(int argc, char** argv) {
   for (CompactionArm a : arms) report["requested_arms"].push_back(arm_name(a));
   report["completed_arms"] = Json::array();
   report["incomplete_arms"] = Json::array();
+  std::string self_binary_sha256;
+  try {
+    if (std::filesystem::exists("/proc/self/exe")) {
+      self_binary_sha256 = sha256_file_path(std::filesystem::read_symlink("/proc/self/exe"));
+    }
+  } catch (...) {
+  }
+  report["binary_sha256"] = self_binary_sha256.empty() ? Json(nullptr) : Json(self_binary_sha256);
+  report["build_commit"] = build_commit.empty() ? Json(nullptr) : Json(build_commit);
   report["config"] = {
+      {"n_sinks", kDefaultSinks},
+      {"recent_tail", kDefaultRecentTail},
+      {"micro_page_tokens", kDefaultMicroPageTokens},
       {"vram_max_tokens", vram_max_tokens},
       {"vram_target_tokens", vram_target_tokens},
       {"allocated_state_cap_tokens", state_cap},
@@ -1277,10 +1291,14 @@ int main(int argc, char** argv) {
       {"deadline_seconds", deadline_seconds},
       {"dense_fp8", dense_fp8},
       {"dense_kv_bf16", dense_kv_bf16},
+      {"active_kv_format", "fp8_e4m3"},
+      {"parked_kv_format", "q4_0"},
       {"dense_max_scale", dense_max_scale},
       {"v3_two_hop_bridge", v3_two_hop_bridge},
       {"coarse_scan_threshold", coarse_scan_threshold},
       {"use_head_weights", ret_opts.use_head_weights},
+      {"decode_speed_probe_tokens", decode_speed_probe_tokens},
+      {"stop_after_first_miss", stop_after_first_miss},
       {"causal_replay_probes", causal_replay_ids},
   };
   report["memory_budget_audit"] = mem_table;
