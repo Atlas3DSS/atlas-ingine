@@ -27,5 +27,6 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     ingine_qwen4exp_cpu
     ingine_core
     CUDA::cudart
+    CUDA::cublasLt
   )
 endif()

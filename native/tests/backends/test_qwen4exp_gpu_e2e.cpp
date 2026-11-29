@@ -1,10 +1,13 @@
-// End-to-end GPU backend parity test for Qwen3.8-Flash-Next (qwen4exp, #849):
+// End-to-end GPU backend parity test for Qwen3.8-Flash-Next (qwen4exp, #849, #1081):
 //   1. Builds a 2-shard synthetic Qwen4Exp GGUF (L0 GDN+PLE, L1 FullAttn+QSA, MoE+shared expert).
-//   2. Verifies Qwen4ExpGpuBackend in BOTH AllResident mode AND TieredExpertCache (LRU miss/eviction) mode
-//      produces logits matching forward_gguf_token_logits_cpu to < 5e-4 across multi-token prompts (including QSA sparsity).
-//   3. Verifies exact prefix reuse (Reuse::Extend), namespace isolation, and make_generator() dispatch.
-//   4. When INGINE_QWEN4EXP_GGUF_DIR is set, loads the real 158 GiB 6-shard UD-Q6_K_XL on GPU using
-//      Dense-in-VRAM + Host-PLE + TieredExpertCache, verifies 48-layer forward + greedy next-token parity vs CPU!
+//   2. Verifies Qwen4ExpGpuBackend in AllResident (FP32 & BF16 KV) and TieredExpertCache (LRU miss/eviction)
+//      modes matches forward_gguf_token_logits_cpu across multi-token prompts (including QSA sparsity).
+//   3. Verifies batched chunked prefill (P=16 vs P=1, grouped GGUF/Elastic MoE, TensorCore prefill,
+//      prefix reuse, namespace isolation, teacher-forced capture, and make_generator() dispatch).
+//   4. Verifies heterogeneous multi-stage PP (minimax-headroom DP with mixed VRAM caps) and per-hop
+//      byte-exact startup P2P probing, --no-p2p kill-switch, and selective fail-closed IOMMU fallback.
+//   5. When INGINE_QWEN4EXP_GGUF_DIR is set, loads a real 48-layer GGUF or Atlas Elastic checkpoint
+//      and runs prefill + decode (supporting up to 262K context across 4 mixed-VRAM V100s).
 // Skips cleanly with exit code 77 when no CUDA device is visible.
 #include "backends/qwen4exp/qwen4exp_config.h"
 #include "backends/qwen4exp/qwen4exp_cpu_ops.h"
@@ -61,6 +64,32 @@ struct TempDir {
   }
 };
 
+struct ScopedEnv {
+  std::string key;
+  bool had_prev = false;
+  std::string prev;
+  ScopedEnv(std::string k, const char* val) : key(std::move(k)) {
+    if (const char* old = std::getenv(key.c_str())) {
+      had_prev = true;
+      prev = old;
+    }
+    if (val) {
+      ::setenv(key.c_str(), val, 1);
+    } else {
+      ::unsetenv(key.c_str());
+    }
+  }
+  ~ScopedEnv() {
+    if (had_prev) {
+      ::setenv(key.c_str(), prev.c_str(), 1);
+    } else {
+      ::unsetenv(key.c_str());
+    }
+  }
+  ScopedEnv(const ScopedEnv&) = delete;
+  ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
 struct GgufWriter {
   std::vector<std::uint8_t> buf;
   template <typename T>
@@ -92,7 +121,8 @@ struct GgufWriter {
   void align32() { while ((buf.size() % 32) != 0) buf.push_back(0); }
 };
 
-void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir) {
+void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, int n_layers = 2) {
+  CHECK(n_layers >= 2 && (n_layers % 2) == 0);
   std::mt19937 rng(20261126u);
   struct TensorSpec {
     std::string name;
@@ -169,8 +199,12 @@ void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir) {
     dst.push_back(make_rand_f32(p + "ffn_up_shexp.weight", {32, 32}, 0.15f));
     dst.push_back(make_rand_f32(p + "ffn_down_shexp.weight", {32, 32}, 0.15f));
   };
-  add_layer(s1, 0, true, true);
-  add_layer(s2, 1, false, false);
+  std::vector<std::uint32_t> comp_ratios;
+  for (int il = 0; il < n_layers; ++il) {
+    const bool is_lin = ((il + 1) % 2) != 0;
+    add_layer(il < n_layers / 2 ? s1 : s2, il, is_lin, il == 0);
+    comp_ratios.push_back(is_lin ? 0u : 4u);
+  }
 
   auto emit_shard = [&](const std::filesystem::path& out_path, const std::vector<TensorSpec>& ts, bool with_kv) {
     GgufWriter w;
@@ -181,7 +215,7 @@ void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir) {
     if (with_kv) {
       w.kv_str("general.architecture", "qwen4exp");
       w.kv_str("general.name", "Qwen3.8-Flash-Next-GpuTest");
-      w.kv_u32("qwen4exp.block_count", 2);
+      w.kv_u32("qwen4exp.block_count", static_cast<std::uint32_t>(n_layers));
       w.kv_u32("qwen4exp.embedding_length", 32);
       w.kv_u32("qwen4exp.context_length", 128);
       w.kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
@@ -198,7 +232,7 @@ void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir) {
       w.kv_u32("qwen4exp.attention.indexer.head_count", 2);
       w.kv_u32("qwen4exp.attention.indexer.key_length", 16);
       w.kv_u32("qwen4exp.attention.indexer.top_k", 8);
-      w.kv_u32_arr("qwen4exp.attention.compress_ratios", {0, 4});
+      w.kv_u32_arr("qwen4exp.attention.compress_ratios", comp_ratios);
       w.kv_u32("qwen4exp.ssm.conv_kernel", 4);
       w.kv_u32("qwen4exp.ssm.state_size", 8);
       w.kv_u32("qwen4exp.ssm.group_count", 2);
@@ -277,13 +311,17 @@ void test_synthetic_gpu_vs_cpu_and_tiered_cache() {
   const std::size_t expected_vocab = static_cast<std::size_t>(gguf.config().vocab_size);
   CHECK(expected_vocab > 0);
 
-  // Mode A: AllResident GPU
+  // Mode A: AllResident GPU (FP32 KV exact parity vs FP32 CPU oracle)
+  std::uint64_t fp32_kv_bytes = 0;
   {
     Qwen4ExpGpuLoadOptions opts;
     opts.model_dir = td.path;
     opts.max_ctx = 64;
+    opts.kv_bf16 = false;
     Qwen4ExpGpuBackend gpu(opts);
     CHECK(gpu.load_stats().all_experts_resident);
+    CHECK(gpu.state_identity().kv_format == "gdn_f32_kv_f32_qsa_f32");
+    fp32_kv_bytes = gpu.load_stats().kv_state_device_bytes;
     auto sess = gpu.create_session();
     auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
     CHECK(gs != nullptr);
@@ -292,8 +330,39 @@ void test_synthetic_gpu_vs_cpu_and_tiered_cache() {
       gpu_logits = gpu.forward_token_logits_gpu(*gs, seq[i], /*compute_logits=*/i + 1 == seq.size());
     }
     const float diff = max_abs_checked(cpu_logits, gpu_logits, expected_vocab);
-    std::printf("  AllResident GPU vs CPU max_abs=%.6e\n", diff);
+    std::printf("  AllResident GPU (FP32 KV) vs CPU max_abs=%.6e\n", diff);
     CHECK(diff < 5e-4f);
+  }
+
+  // Mode A2: AllResident GPU (default BF16 KV + BF16 idx_k: halved KV bytes, BF16 parity vs FP32 CPU oracle)
+  {
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = 64;
+    CHECK(opts.kv_bf16);
+    Qwen4ExpGpuBackend gpu(opts);
+    CHECK(gpu.load_stats().all_experts_resident);
+    CHECK(gpu.state_identity().kv_format == "gdn_f32_kv_bf16_qsa_bf16");
+    const std::uint64_t bf16_kv_bytes = gpu.load_stats().kv_state_device_bytes;
+    const auto& cfg = gpu.config();
+    const std::uint64_t expected_saved =
+        static_cast<std::uint64_t>(cfg.num_full_layers) * static_cast<std::uint64_t>(opts.max_ctx) *
+        (2ull * cfg.full_kv_out_dim() + cfg.indexer_key_length) * 2ull;
+    CHECK(fp32_kv_bytes - bf16_kv_bytes == expected_saved);
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    CHECK(gs != nullptr);
+    std::vector<float> gpu_logits;
+    for (std::size_t i = 0; i < seq.size(); ++i) {
+      gpu_logits = gpu.forward_token_logits_gpu(*gs, seq[i], /*compute_logits=*/i + 1 == seq.size());
+    }
+    const float diff = max_abs_checked(cpu_logits, gpu_logits, expected_vocab);
+    const auto cpu_top1 = std::distance(cpu_logits.begin(), std::max_element(cpu_logits.begin(), cpu_logits.end()));
+    const auto gpu_top1 = std::distance(gpu_logits.begin(), std::max_element(gpu_logits.begin(), gpu_logits.end()));
+    std::printf("  AllResident GPU (BF16 KV) vs CPU max_abs=%.6e saved=%lluB top1=%td/%td\n", diff,
+                static_cast<unsigned long long>(expected_saved), gpu_top1, cpu_top1);
+    CHECK(diff < 1e-2f);
+    CHECK(gpu_top1 == cpu_top1);
   }
 
   // Mode B: TieredExpertCache GPU (force tiny 3-slot LRU cache -> exercises misses, hits, AND evictions!)
@@ -301,7 +370,8 @@ void test_synthetic_gpu_vs_cpu_and_tiered_cache() {
     Qwen4ExpGpuLoadOptions opts;
     opts.model_dir = td.path;
     opts.max_ctx = 64;
-    opts.expert_cache_bytes = 3 * (3 * 32 * 32 * 4);  // exactly 3 expert slots across 12 layer-experts
+    opts.kv_bf16 = false;
+    opts.expert_cache_bytes = 3 * (3 * 32 * 32 * 4);
     Qwen4ExpGpuBackend gpu(opts);
     CHECK(!gpu.load_stats().all_experts_resident);
     CHECK(gpu.load_stats().expert_cache_slots == 3);
@@ -352,7 +422,6 @@ void test_synthetic_gpu_vs_cpu_and_tiered_cache() {
     CHECK(st_warm.reuse == Reuse::Extend);
     CHECK(out_warm.size() == 4);
 
-    // Mismatched namespace MUST miss cache (reused_tokens == 0) and emit bit-identical greedy tokens!
     p_full.cache_namespace = "ns-b";
     std::vector<std::int32_t> out_cold;
     const auto st_cold = gen->generate(p_full, 4, greedy, {}, [&](std::span<const std::int32_t> t) {
@@ -429,7 +498,6 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
     return b;
   };
   auto e4m3_rand = [&](std::size_t n) {
-    // Non-NaN E4M3FN bytes in valid low-magnitude range (exp 1..10).
     std::uniform_int_distribution<int> d_sign(0, 1), d_exp(2, 8), d_m(0, 7);
     std::vector<std::uint8_t> b(n);
     for (std::size_t i = 0; i < n; ++i) {
@@ -550,7 +618,6 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
   }
   write_tiny_safetensors_gpu(td.path / "model-00001-of-00001.safetensors", m_entries);
 
-  // Two NVFP4 PLE chunks covering 40 rows (head_offsets={0, 20}, head_vocab_sizes={19, 19}), ple_head_dim=16.
   for (int si = 0; si < 2; ++si) {
     const std::string fn = "ple-0000" + std::to_string(si + 1) + "-of-00002.safetensors";
     const std::string pref = "ple.chunk_" + std::to_string(si);
@@ -659,8 +726,6 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
   // Mode B: Elastic TieredExpertCache GPU (forced 3-slot LRU -> exercises fetch_elastic misses, hits, & evictions)
   std::vector<float> logits_tiered;
   {
-    // Max slot stride across L0(ATLAS3) and L1(NVFP4/ATLAS2/ATLAS3):
-    // max_gate = 32*16+32*2 = 576, max_up = 32*12+32*2 = 448, max_down = 32*12+32*2 = 448 -> slot = 1472 B -> 3 slots = 4416 B.
     Qwen4ExpGpuLoadOptions opts;
     opts.model_dir = td.path;
     opts.max_ctx = 64;
@@ -685,13 +750,52 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
     CHECK(cs.misses > 0);
   }
 
-  // Mode C: Asymmetric PP=2 (logical 2-stage {0,0} always, plus real 2-GPU {0,1} P2P whenever >= 2 GPUs are visible!)
+  // Mode B2: Elastic TensorCore chunked prefill (m=25 >= 16 -> exercises cuBLASLt FP16 on sm_70 / BF16 on sm_80+
+  //          AND WMMA grouped MoE on BOTH sm_70 Volta and sm_80+ Ampere/Blackwell!)
+  {
+    const std::vector<std::int32_t> seq25 = {3,  7, 11, 2,  19, 5,  13, 17, 23, 1,  4, 8, 12,
+                                             15, 6, 9,  21, 0,  14, 18, 22, 10, 16, 20, 3};
+    std::vector<float> logits_fp32_chunk, logits_tc_chunk;
+    {
+      Qwen4ExpGpuLoadOptions opts;
+      opts.model_dir = td.path;
+      opts.max_ctx = 64;
+      opts.prefill_chunk = 32;
+      opts.use_tc_prefill = false;
+      Qwen4ExpGpuBackend gpu(opts);
+      auto sess = gpu.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+      gpu.forward_chunk_gpu(*gs, seq25, /*compute_last_logits=*/true, &logits_fp32_chunk);
+    }
+    {
+      Qwen4ExpGpuLoadOptions opts;
+      opts.model_dir = td.path;
+      opts.max_ctx = 64;
+      opts.prefill_chunk = 32;
+      opts.use_tc_prefill = true;
+      Qwen4ExpGpuBackend gpu(opts);
+      auto sess = gpu.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+      gpu.forward_chunk_gpu(*gs, seq25, /*compute_last_logits=*/true, &logits_tc_chunk);
+    }
+    const float diff = max_abs_checked(logits_fp32_chunk, logits_tc_chunk, static_cast<std::size_t>(V));
+    const auto top_fp32 =
+        std::distance(logits_fp32_chunk.begin(), std::max_element(logits_fp32_chunk.begin(), logits_fp32_chunk.end()));
+    const auto top_tc =
+        std::distance(logits_tc_chunk.begin(), std::max_element(logits_tc_chunk.begin(), logits_tc_chunk.end()));
+    std::printf("  Elastic TC chunked prefill (m=25, cuBLASLt + WMMA MoE) vs FP32: max_abs=%.3e top1=%td/%td\n", diff,
+                top_tc, top_fp32);
+    CHECK(diff < 5e-2f);
+    CHECK(top_tc == top_fp32);
+  }
+
+  // Mode C: Asymmetric PP=2 (logical {0,0} always, plus real 2-GPU {0,1} P2P + --no-p2p + IOMMU fail-closed tests)
   {
     int dev_count = 0;
     CHECK(cudaGetDeviceCount(&dev_count) == cudaSuccess);
     std::vector<std::pair<std::vector<int>, int>> pp_cases = {
         {{0, 0}, 1},
-        {{0, 0}, 0},  // auto-balance
+        {{0, 0}, 0},
     };
     if (dev_count >= 2) {
       pp_cases.push_back({{0, 1}, 1});
@@ -708,6 +812,7 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
       CHECK(gpu.load_stats().device_ids == devs);
       CHECK(gpu.load_stats().split_layer == 1);
       CHECK(gpu.load_stats().per_device_bytes.size() == 2);
+      CHECK(gpu.load_stats().pp_hops.size() == 1);
       auto sess = gpu.create_session();
       auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
       CHECK(gs != nullptr);
@@ -719,9 +824,285 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
       std::printf("  Elastic PP=2 devs={%d,%d} split=%d(req=%d) p2p=%s max_abs=%.6e\n", devs[0], devs[1],
                   gpu.load_stats().split_layer, sp, gpu.load_stats().peer_access_enabled ? "true" : "false", diff);
       CHECK(diff < 1e-6f);
+
+      auto sess_chunk = gpu.create_session();
+      auto* gsc = dynamic_cast<Qwen4ExpGpuSession*>(sess_chunk.get());
+      CHECK(gsc != nullptr);
+      std::vector<float> pp_chunk_logits;
+      gpu.forward_chunk_gpu(*gsc, seq, /*compute_last_logits=*/true, &pp_chunk_logits);
+      const float cdiff = max_abs_checked(logits_all_res, pp_chunk_logits, static_cast<std::size_t>(V));
+      CHECK(cdiff < 1e-5f);
+
+      auto sess_chunk_warm = gpu.create_session();
+      auto* gsc_warm = dynamic_cast<Qwen4ExpGpuSession*>(sess_chunk_warm.get());
+      CHECK(gsc_warm != nullptr);
+      std::vector<float> pp_chunk_warm_logits;
+      gpu.forward_chunk_gpu(*gsc_warm, seq, /*compute_last_logits=*/true, &pp_chunk_warm_logits);
+      const float wdiff = max_abs_checked(pp_chunk_logits, pp_chunk_warm_logits, static_cast<std::size_t>(V));
+      CHECK(wdiff == 0.0f);
+    }
+
+    if (dev_count >= 2) {
+      // Explicit --no-p2p kill-switch -> host staging, zero corruption, exact logits.
+      {
+        Qwen4ExpGpuLoadOptions opts;
+        opts.model_dir = td.path;
+        opts.max_ctx = 64;
+        opts.device_ids = {0, 1};
+        opts.disable_p2p = true;
+        Qwen4ExpGpuBackend gpu(opts);
+        CHECK(gpu.load_stats().p2p_disabled_by_user);
+        CHECK(!gpu.load_stats().peer_access_enabled);
+        CHECK(gpu.load_stats().pp_hops.size() == 1);
+        CHECK(!gpu.load_stats().pp_hops[0].p2p_enabled);
+        CHECK(!gpu.load_stats().pp_hops[0].corrupted);
+        CHECK(gpu.load_stats().pp_hops[0].detail == "disabled_by_user");
+        auto sess = gpu.create_session();
+        auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+        std::vector<float> no_p2p_logits;
+        gpu.forward_chunk_gpu(*gs, seq, /*compute_last_logits=*/true, &no_p2p_logits);
+        CHECK(max_abs_checked(logits_all_res, no_p2p_logits, static_cast<std::size_t>(V)) < 1e-5f);
+      }
+
+      // Forced IOMMU P2P probe failure -> fail-closed to pinned host staging with exact logits.
+      {
+        ScopedEnv force_fail("INGINE_PP_FORCE_P2P_PROBE_FAIL", "1");
+        Qwen4ExpGpuLoadOptions opts;
+        opts.model_dir = td.path;
+        opts.max_ctx = 64;
+        opts.device_ids = {0, 1};
+        Qwen4ExpGpuBackend gpu(opts);
+        CHECK(!gpu.load_stats().peer_access_enabled);
+        CHECK(gpu.load_stats().pp_hops.size() == 1);
+        CHECK(!gpu.load_stats().pp_hops[0].p2p_enabled);
+        if (gpu.load_stats().pp_hops[0].peer_capable) {
+          CHECK(gpu.load_stats().pp_hops[0].corrupted);
+          CHECK(gpu.load_stats().pp_hops[0].mismatches == 1);
+        }
+        auto sess = gpu.create_session();
+        auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+        std::vector<float> fallback_logits;
+        gpu.forward_chunk_gpu(*gs, seq, /*compute_last_logits=*/true, &fallback_logits);
+        CHECK(max_abs_checked(logits_all_res, fallback_logits, static_cast<std::size_t>(V)) < 1e-5f);
+        std::printf("  Elastic PP=2 IOMMU fail-closed fallback (peer_capable=%s corrupted=%s): EXACT PASS\n",
+                    gpu.load_stats().pp_hops[0].peer_capable ? "true" : "false",
+                    gpu.load_stats().pp_hops[0].corrupted ? "true" : "false");
+      }
     }
   }
   std::printf("PASS test_synthetic_elastic_all_resident_vs_tiered_cache\n");
+}
+
+void test_chunked_prefill_parity() {
+  TempDir td("synth_chunk_parity");
+  write_random_synthetic_qwen4exp_shards(td.path);
+
+  // 25 tokens: spans multiple chunks at prefill_chunk=16 (16 + 9) and crosses QSA sparse width (11) mid-chunk!
+  const std::vector<std::int32_t> seq = {3,  7, 11, 2,  19, 5,  13, 17, 23, 1,  4, 8, 12,
+                                         15, 6, 9,  21, 0,  14, 18, 22, 10, 16, 20, 3};
+  const std::size_t V = 24;
+  Sampling greedy;
+  greedy.temperature = 0.0f;
+  greedy.top_k = 1;
+  greedy.seed = 42;
+
+  for (bool kv_bf16 : {false, true}) {
+    // Reference: prefill_chunk = 1
+    std::vector<float> logits_1;
+    std::vector<std::int32_t> gen_1;
+    std::vector<std::pair<int, std::vector<float>>> tf_1;
+    {
+      Qwen4ExpGpuLoadOptions opts;
+      opts.model_dir = td.path;
+      opts.max_ctx = 64;
+      opts.kv_bf16 = kv_bf16;
+      opts.prefill_chunk = 1;
+      Qwen4ExpGpuBackend gpu(opts);
+      CHECK(gpu.state_identity().prefill_chunk == 1);
+      auto sess = gpu.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+      gpu.forward_chunk_gpu(*gs, seq, /*compute_last_logits=*/true, &logits_1);
+
+      gpu.generate(seq, 5, greedy, {}, [&](std::span<const std::int32_t> t) {
+        gen_1.insert(gen_1.end(), t.begin(), t.end());
+        return true;
+      });
+      const std::vector<int> caps = {0, 5, 11, 13, 24};
+      gpu.evaluate_teacher_forced(seq, caps, /*use_prefix_cache=*/false,
+                                  [&](const ingine::model::LogitStep& step) {
+                                    tf_1.emplace_back(step.position,
+                                                      std::vector<float>(step.logits.begin(), step.logits.end()));
+                                  });
+    }
+
+    // Batched: prefill_chunk = 16 (AllResident grouped GGUF MoE)
+    {
+      Qwen4ExpGpuLoadOptions opts;
+      opts.model_dir = td.path;
+      opts.max_ctx = 64;
+      opts.kv_bf16 = kv_bf16;
+      opts.prefill_chunk = 16;
+      Qwen4ExpGpuBackend gpu(opts);
+      CHECK(gpu.state_identity().prefill_chunk == 16);
+      auto sess = gpu.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+      std::vector<float> logits_16;
+      gpu.forward_chunk_gpu(*gs, seq, /*compute_last_logits=*/true, &logits_16);
+      const float ldiff = max_abs_checked(logits_1, logits_16, V);
+      CHECK(ldiff < 1e-5f);
+
+      // Re-run on fresh session of same backend to verify 100% PLE cache hit is 0.0 bit-exact vs cold prefetch!
+      auto sess_warm = gpu.create_session();
+      auto* gsw = dynamic_cast<Qwen4ExpGpuSession*>(sess_warm.get());
+      std::vector<float> logits_16_warm;
+      gpu.forward_chunk_gpu(*gsw, seq, /*compute_last_logits=*/true, &logits_16_warm);
+      CHECK(max_abs_checked(logits_16, logits_16_warm, V) == 0.0f);
+
+      std::vector<std::int32_t> gen_16;
+      gpu.generate(seq, 5, greedy, {}, [&](std::span<const std::int32_t> t) {
+        gen_16.insert(gen_16.end(), t.begin(), t.end());
+        return true;
+      });
+      CHECK(gen_16 == gen_1);
+
+      // Prefix-cache extend under chunked prefill (warm 6 tokens, extend remaining 19 in chunks of 16)
+      Prompt p_warm;
+      p_warm.ids = std::span<const std::int32_t>(seq.data(), 6);
+      p_warm.cache_namespace = "chunk-ns";
+      const auto ws = gpu.generate(p_warm, 0, greedy, {}, [](std::span<const std::int32_t>) { return true; });
+      CHECK(ws.prompt_tokens == 6 && ws.reused_tokens == 0);
+      Prompt p_ext;
+      p_ext.ids = seq;
+      p_ext.cache_namespace = "chunk-ns";
+      std::vector<std::int32_t> gen_ext;
+      const auto st_ext = gpu.generate(p_ext, 5, greedy, {}, [&](std::span<const std::int32_t> t) {
+        gen_ext.insert(gen_ext.end(), t.begin(), t.end());
+        return true;
+      });
+      CHECK(st_ext.reused_tokens == 6 && st_ext.reuse == Reuse::Extend);
+      CHECK(gen_ext == gen_1);
+
+      // Teacher-forced multi-position capture under chunked prefill
+      const std::vector<int> caps = {0, 5, 11, 13, 24};
+      std::vector<std::pair<int, std::vector<float>>> tf_16;
+      gpu.evaluate_teacher_forced(seq, caps, /*use_prefix_cache=*/false,
+                                  [&](const ingine::model::LogitStep& step) {
+                                    tf_16.emplace_back(step.position,
+                                                       std::vector<float>(step.logits.begin(), step.logits.end()));
+                                  });
+      CHECK(tf_16.size() == tf_1.size());
+      float tf_max = 0.0f;
+      for (std::size_t i = 0; i < tf_1.size(); ++i) {
+        CHECK(tf_16[i].first == tf_1[i].first);
+        tf_max = std::max(tf_max, max_abs_checked(tf_1[i].second, tf_16[i].second, V));
+      }
+      CHECK(tf_max < 1e-5f);
+      std::printf("  chunked_prefill(kv_bf16=%s, P=16 vs P=1): logits_diff=%.3e tf_diff=%.3e greedy=EXACT\n",
+                  kv_bf16 ? "true" : "false", ldiff, tf_max);
+    }
+
+    // Batched: prefill_chunk = 16 with TieredExpertCache (3-slot LRU grouped GGUF MoE)
+    {
+      Qwen4ExpGpuLoadOptions opts;
+      opts.model_dir = td.path;
+      opts.max_ctx = 64;
+      opts.kv_bf16 = kv_bf16;
+      opts.prefill_chunk = 16;
+      opts.expert_cache_bytes = 3 * (3 * 32 * 32 * 4);
+      Qwen4ExpGpuBackend gpu(opts);
+      CHECK(!gpu.load_stats().all_experts_resident);
+      auto sess = gpu.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+      std::vector<float> logits_tiered_16;
+      gpu.forward_chunk_gpu(*gs, seq, /*compute_last_logits=*/true, &logits_tiered_16);
+      const float tdiff = max_abs_checked(logits_1, logits_tiered_16, V);
+      CHECK(tdiff < 1e-5f);
+    }
+  }
+  std::printf("PASS test_chunked_prefill_parity\n");
+}
+
+void test_pp4_mixed_vram_and_selective_p2p_guard() {
+  TempDir td("synth_pp4_iommu");
+  write_random_synthetic_qwen4exp_shards(td.path, /*n_layers=*/8);
+
+  const std::vector<std::int32_t> seq = {3, 7, 11, 2, 19, 5, 13, 17, 23, 1, 4, 8, 12, 15, 6, 9, 21, 0};
+  const std::size_t V = 24;
+
+  // Single-GPU reference
+  std::vector<float> ref_logits;
+  {
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = 64;
+    opts.prefill_chunk = 8;
+    Qwen4ExpGpuBackend gpu(opts);
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    gpu.forward_chunk_gpu(*gs, seq, /*compute_last_logits=*/true, &ref_logits);
+  }
+
+  // Standalone probe check on same device
+  {
+    const auto h = probe_qwen4exp_pp_hop(0, 1, 0, 0, false, false);
+    CHECK(!h.peer_capable && !h.p2p_enabled && !h.corrupted && h.detail == "same_device");
+  }
+
+  int dev_count = 0;
+  CHECK(cudaGetDeviceCount(&dev_count) == cudaSuccess);
+  const std::vector<int> devs4 = (dev_count >= 4) ? std::vector<int>{0, 1, 2, 3} : std::vector<int>{0, 0, 0, 0};
+
+  // 4-stage mixed-VRAM DP caps ([32G, 32G, 16G, 16G] proportional ratios scaled so synthetic runs cleanly)
+  // PLUS selective per-hop fail-closed on hop 1 (st1->st2) simulating two NVLink pairs with broken cross-pair IOMMU!
+  {
+    ScopedEnv fail_hop1("INGINE_PP_FORCE_P2P_PROBE_FAIL_HOPS", "1");
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = 64;
+    opts.prefill_chunk = 8;
+    opts.device_ids = devs4;
+    opts.stage_vram_cap_bytes = {
+        32000ull * 1024ull * 1024ull,
+        32000ull * 1024ull * 1024ull,
+        16000ull * 1024ull * 1024ull,
+        16000ull * 1024ull * 1024ull,
+    };
+    Qwen4ExpGpuBackend gpu(opts);
+    const auto& ls = gpu.load_stats();
+    CHECK(ls.stage_layer_counts.size() == 4);
+    int sum_layers = 0;
+    for (int cnt : ls.stage_layer_counts) {
+      CHECK(cnt >= 1);
+      sum_layers += cnt;
+    }
+    CHECK(sum_layers == 8);
+    // Larger 32GB stages must not receive fewer layers than smaller 16GB tail stage.
+    CHECK(ls.stage_layer_counts[0] >= ls.stage_layer_counts[3]);
+    CHECK(ls.stage_layer_counts[1] >= ls.stage_layer_counts[3]);
+    CHECK(ls.pp_hops.size() == 3);
+    if (dev_count >= 4) {
+      // Cross-pair hop 1 MUST fail closed to pinned host staging while intra-pair NVLink hops remain independent!
+      CHECK(!ls.pp_hops[1].p2p_enabled);
+      if (ls.pp_hops[1].peer_capable) {
+        CHECK(ls.pp_hops[1].corrupted);
+        CHECK(ls.pp_hops[1].mismatches == 1);
+      }
+      if (ls.pp_hops[0].peer_capable) CHECK(ls.pp_hops[0].p2p_enabled && !ls.pp_hops[0].corrupted);
+      if (ls.pp_hops[2].peer_capable) CHECK(ls.pp_hops[2].p2p_enabled && !ls.pp_hops[2].corrupted);
+    }
+
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    std::vector<float> pp4_logits;
+    gpu.forward_chunk_gpu(*gs, seq, /*compute_last_logits=*/true, &pp4_logits);
+    const float diff = max_abs_checked(ref_logits, pp4_logits, V);
+    std::printf("  PP=4 mixed-VRAM [32G,32G,16G,16G] layers=[%d,%d,%d,%d] hops=[%s,%s,%s] max_abs=%.3e\n",
+                ls.stage_layer_counts[0], ls.stage_layer_counts[1], ls.stage_layer_counts[2], ls.stage_layer_counts[3],
+                ls.pp_hops[0].p2p_enabled ? "P2P" : "HOST", ls.pp_hops[1].p2p_enabled ? "P2P" : "HOST",
+                ls.pp_hops[2].p2p_enabled ? "P2P" : "HOST", diff);
+    CHECK(diff < 1e-5f);
+  }
+  std::printf("PASS test_pp4_mixed_vram_and_selective_p2p_guard\n");
 }
 
 void test_real_gguf_if_configured() {
@@ -729,7 +1110,13 @@ void test_real_gguf_if_configured() {
   if (!gguf_dir || !*gguf_dir) return;
 
   std::vector<std::int32_t> tokens = {760, 6511, 314, 9338, 369};  // "The capital of France is"
-  if (const char* tok_env = std::getenv("INGINE_QWEN4EXP_TOKENS"); tok_env && *tok_env) {
+  if (const char* synth_len = std::getenv("INGINE_QWEN4EXP_SYNTH_PROMPT_LEN"); synth_len && std::atoi(synth_len) > 0) {
+    const int n = std::atoi(synth_len);
+    tokens.resize(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+      tokens[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(100 + ((i * 131 + 17) % 12000));
+    }
+  } else if (const char* tok_env = std::getenv("INGINE_QWEN4EXP_TOKENS"); tok_env && *tok_env) {
     tokens.clear();
     const std::string s(tok_env);
     std::size_t pos = 0;
@@ -747,6 +1134,20 @@ void test_real_gguf_if_configured() {
   opt.model_dir = gguf_dir;
   opt.max_ctx = std::getenv("INGINE_QWEN4EXP_MAX_CTX") ? std::atoi(std::getenv("INGINE_QWEN4EXP_MAX_CTX")) : 256;
   opt.prefix_cache = true;
+  if (const char* fp32_env = std::getenv("INGINE_QWEN4EXP_KV_FP32"); fp32_env && std::atoi(fp32_env) != 0) {
+    opt.kv_bf16 = false;
+  }
+  if (const char* tc_env = std::getenv("INGINE_QWEN4EXP_USE_TC_PREFILL"); tc_env && std::atoi(tc_env) != 0) {
+    opt.use_tc_prefill = true;
+  }
+  if (const char* nop2p_env = std::getenv("INGINE_QWEN4EXP_DISABLE_P2P"); nop2p_env && std::atoi(nop2p_env) != 0) {
+    opt.disable_p2p = true;
+  }
+  const int env_chunk =
+      std::getenv("INGINE_QWEN4EXP_PREFILL_CHUNK") ? std::atoi(std::getenv("INGINE_QWEN4EXP_PREFILL_CHUNK")) : 0;
+  if (env_chunk > 0) {
+    opt.prefill_chunk = env_chunk;
+  }
   if (const char* devs_env = std::getenv("INGINE_QWEN4EXP_DEVICES"); devs_env && *devs_env) {
     const std::string s(devs_env);
     std::size_t pos = 0;
@@ -763,17 +1164,28 @@ void test_real_gguf_if_configured() {
   opt.expert_cache_bytes =
       std::getenv("INGINE_QWEN4EXP_EXPERT_CACHE_BYTES")
           ? static_cast<std::uint64_t>(std::strtoull(std::getenv("INGINE_QWEN4EXP_EXPERT_CACHE_BYTES"), nullptr, 10))
-          : 0ull;  // 0 = auto-size to available GPU VRAM
+          : 0ull;
   Qwen4ExpGpuBackend gpu(opt);
   const auto ls = gpu.load_stats();
-  std::printf("  loaded in %.2fs: dense=%.2f GiB expert=%.2f GiB (%llu slots, all_resident=%s, split=%d, p2p=%s)\n",
-              ls.load_ms / 1000.0, double(ls.dense_device_bytes) / (1024.0 * 1024.0 * 1024.0),
-              double(ls.expert_device_bytes) / (1024.0 * 1024.0 * 1024.0),
-              static_cast<unsigned long long>(ls.expert_cache_slots), ls.all_experts_resident ? "true" : "false",
-              ls.split_layer, ls.peer_access_enabled ? "true" : "false");
+  std::printf(
+      "  loaded in %.2fs: dense=%.2f GiB expert=%.2f GiB kv=%.3f GiB (%s, P=%d, tc=%s, %llu slots, all_resident=%s, "
+      "split=%d, all_p2p=%s)\n",
+      ls.load_ms / 1000.0, double(ls.dense_device_bytes) / (1024.0 * 1024.0 * 1024.0),
+      double(ls.expert_device_bytes) / (1024.0 * 1024.0 * 1024.0),
+      double(ls.kv_state_device_bytes) / (1024.0 * 1024.0 * 1024.0), gpu.state_identity().kv_format.c_str(),
+      gpu.state_identity().prefill_chunk, opt.use_tc_prefill ? "true" : "false",
+      static_cast<unsigned long long>(ls.expert_cache_slots), ls.all_experts_resident ? "true" : "false",
+      ls.split_layer, ls.peer_access_enabled ? "true" : "false");
   for (std::size_t si = 0; si < ls.per_device_bytes.size(); ++si) {
-    std::printf("    stage %zu (dev %d): %.3f GiB allocated\n", si, ls.device_ids[si],
+    const int n_l = si < ls.stage_layer_counts.size() ? ls.stage_layer_counts[si] : 0;
+    std::printf("    stage %zu (dev %d, %d layers): %.3f GiB allocated\n", si, ls.device_ids[si], n_l,
                 double(ls.per_device_bytes[si]) / (1024.0 * 1024.0 * 1024.0));
+  }
+  for (std::size_t hi = 0; hi < ls.pp_hops.size(); ++hi) {
+    const auto& h = ls.pp_hops[hi];
+    std::printf("    hop %zu st%d(dev%d)->st%d(dev%d): capable=%s p2p=%s corrupted=%s (%s)\n", hi, h.stage_src,
+                h.src_dev, h.stage_dst, h.dst_dev, h.peer_capable ? "true" : "false", h.p2p_enabled ? "true" : "false",
+                h.corrupted ? "true" : "false", h.detail.c_str());
   }
 
   auto sess = gpu.create_session();
@@ -782,23 +1194,23 @@ void test_real_gguf_if_configured() {
 
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<float> logits;
-  for (std::size_t i = 0; i < tokens.size(); ++i) {
-    const auto ts0 = std::chrono::steady_clock::now();
-    logits = gpu.forward_token_logits_gpu(*gs, tokens[i], /*compute_logits=*/i + 1 == tokens.size());
-    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
-    const auto cs = gpu.expert_cache_stats();
-    std::printf("  prefill step %zu/%zu tok=%d %.3fs (cache hits=%llu misses=%llu used=%llu/%llu)\n", i + 1,
-                tokens.size(), tokens[i], dt, static_cast<unsigned long long>(cs.hits),
-                static_cast<unsigned long long>(cs.misses), static_cast<unsigned long long>(cs.slots_used),
-                static_cast<unsigned long long>(cs.slots_capacity));
+  if (opt.prefill_chunk > 1 && tokens.size() > 1) {
+    gpu.forward_chunk_gpu(*gs, tokens, /*compute_last_logits=*/true, &logits);
+  } else {
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+      logits = gpu.forward_token_logits_gpu(*gs, tokens[i], /*compute_logits=*/i + 1 == tokens.size());
+    }
   }
   const double prefill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  std::printf("  prefill %zu tokens in %.2fs (%.1f tok/s)\n", tokens.size(), prefill_s,
+              double(tokens.size()) / std::max(1e-6, prefill_s));
 
+  for (float v : logits) CHECK(std::isfinite(v));
   std::vector<int> idx(logits.size());
   std::iota(idx.begin(), idx.end(), 0);
   std::partial_sort(idx.begin(), idx.begin() + 10, idx.end(),
                     [&](int a, int b) { return logits[a] > logits[b]; });
-  std::printf("  GPU top10 (prefill=%.2fs):", prefill_s);
+  std::printf("  GPU top10:");
   for (int i = 0; i < 10; ++i) std::printf(" %d(%.4f)", idx[i], logits[idx[i]]);
   std::printf("\n");
 
@@ -838,7 +1250,6 @@ void test_real_gguf_if_configured() {
   }
 
   if (max_new > 0) {
-    // Also exercise greedy autoregressive decoding starting from logits we just computed!
     std::vector<std::int32_t> generated;
     const auto td0 = std::chrono::steady_clock::now();
     std::int32_t cur = idx[0];
@@ -846,6 +1257,7 @@ void test_real_gguf_if_configured() {
       generated.push_back(cur);
       if (step + 1 == max_new) break;
       auto next_logits = gpu.forward_token_logits_gpu(*gs, cur, /*compute_logits=*/true);
+      for (float v : next_logits) CHECK(std::isfinite(v));
       cur = static_cast<std::int32_t>(
           std::max_element(next_logits.begin(), next_logits.end()) - next_logits.begin());
     }
@@ -873,6 +1285,8 @@ int main() {
   if (!real_only) {
     test_synthetic_gpu_vs_cpu_and_tiered_cache();
     test_synthetic_elastic_all_resident_vs_tiered_cache();
+    test_chunked_prefill_parity();
+    test_pp4_mixed_vram_and_selective_p2p_guard();
   }
   test_real_gguf_if_configured();
   std::printf("qwen4exp_gpu_e2e: PASS\n");

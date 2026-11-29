@@ -307,6 +307,10 @@ struct RuntimeOptions {
   // Empty uses default single-GPU device 0; split_layer == 0 auto-balances across devices using live cudaMemGetInfo().
   std::vector<int> device_ids;
   int split_layer = 0;
+  // Disable CUDA P2P across pipeline-parallel hops (also controllable via INGINE_PP_DISABLE_P2P=1).
+  bool disable_p2p = false;
+  // Optional per-stage VRAM caps in MiB for PP auto-balancing & expert cache sizing (e.g. {32000,32000,16000,16000}).
+  std::vector<int> pp_vram_caps_mb;
   // Zero-flag Arm3 elastic KV (default ON for Inkling-2-Mini B=1 up to 2M tokens; Repulsor strictly OFF).
   // strict_dense=true (--strict-dense) opts out and enforces dense-only max_ctx.
   bool strict_dense = false;

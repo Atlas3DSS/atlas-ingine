@@ -13,10 +13,15 @@
 
 #include "backends/qwen4exp/qwen4exp_config.h"
 
+#include <cublasLt.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <tuple>
 
 namespace ingine::backends::qwen4exp {
 
@@ -45,12 +50,79 @@ void elastic_linear_f32_cuda(ElasticWeightFormat fmt, const std::uint8_t* codes,
 void fp8_linear_f32_cuda(const std::uint8_t* w_e4m3, float weight_scale, const float* x, float* y, int m,
                          int out_features, int in_features, cudaStream_t stream);
 
+// BF16 / FP16 conversion & dense weight dequant helpers for TensorCore cuBLASLt prefill:
+// (BF16 on sm_80+ Ampere/Ada/Blackwell; FP16 with FP32 accumulation on sm_70 Volta / sm_75 Turing.)
+void qwen4exp_f32_to_bf16_cuda(const float* src, __nv_bfloat16* dst, std::size_t n, cudaStream_t stream);
+void qwen4exp_bf16_to_f32_cuda(const __nv_bfloat16* src, float* dst, std::size_t n, cudaStream_t stream);
+void qwen4exp_dequant_fp8_to_bf16_cuda(const std::uint8_t* w_e4m3, int out_f, int in_f, __nv_bfloat16* out_bf16,
+                                       cudaStream_t stream);
+void qwen4exp_dequant_elastic_to_bf16_cuda(ElasticWeightFormat fmt, const std::uint8_t* codes,
+                                           const std::uint8_t* scales_e4m3, int out_f, int in_f,
+                                           __nv_bfloat16* out_bf16, cudaStream_t stream);
+
+void qwen4exp_f32_to_fp16_cuda(const float* src, __half* dst, std::size_t n, cudaStream_t stream);
+void qwen4exp_dequant_fp8_to_fp16_cuda(const std::uint8_t* w_e4m3, int out_f, int in_f, __half* out_fp16,
+                                       cudaStream_t stream);
+void qwen4exp_dequant_elastic_to_fp16_cuda(ElasticWeightFormat fmt, const std::uint8_t* codes,
+                                           const std::uint8_t* scales_e4m3, int out_f, int in_f,
+                                           __half* out_fp16, cudaStream_t stream);
+
+// Reusable per-device cuBLASLt 16-bit (BF16 on sm_80+, FP16 on sm_70/75) -> FP32 TensorCore GEMM runner:
+// Computes row-major y [m, out_f] (FP32) = alpha * x_16 [m, in_f] @ w_16 [out_f, in_f]^T.
+// Lazily creates handle and workspace on the active CUDA device on first use.
+class Qwen4ExpLtGemm {
+ public:
+  explicit Qwen4ExpLtGemm(std::size_t workspace_bytes = std::size_t(32) << 20);
+  ~Qwen4ExpLtGemm();
+
+  Qwen4ExpLtGemm(const Qwen4ExpLtGemm&) = delete;
+  Qwen4ExpLtGemm& operator=(const Qwen4ExpLtGemm&) = delete;
+
+  void destroy() noexcept;
+
+  // True on sm_70/sm_75 GPUs (Volta/Turing) where TensorCore cuBLASLt uses FP16 inputs + FP32 accumulation.
+  [[nodiscard]] bool prefers_fp16();
+
+  // Returns false only if cuBLASLt reports no supported heuristic for (m, out_f, in_f).
+  bool try_run(const __nv_bfloat16* w_bf16, const __nv_bfloat16* x_bf16, float* y_f32, int m, int out_f, int in_f,
+               float alpha, cudaStream_t stream);
+  bool try_run_fp16(const __half* w_fp16, const __half* x_fp16, float* y_f32, int m, int out_f, int in_f,
+                    float alpha, cudaStream_t stream);
+
+ private:
+  struct Plan {
+    bool supported = false;
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a = nullptr;
+    cublasLtMatrixLayout_t b = nullptr;
+    cublasLtMatrixLayout_t c = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+  };
+
+  void ensure_init();
+  const Plan& plan(int m, int out_f, int in_f, bool fp16);
+
+  int device_id_ = -1;
+  int cc_major_ = 0;
+  cublasLtHandle_t handle_ = nullptr;
+  void* workspace_ = nullptr;
+  std::size_t workspace_bytes_ = std::size_t(32) << 20;
+  std::map<std::tuple<int, int, int, int>, Plan> plans_;
+};
+
 // Replicate token embedding [H] into wide Hyper-Connections residual [hc, H].
 void hc_init_repeat_f32_cuda(const float* emb, float* res_hc, int hc, int hidden, cudaStream_t stream);
+
+// Batched replicate token embeddings [m, H] -> [m, hc, H].
+void hc_init_repeat_batched_f32_cuda(const float* emb, float* res_hc, int m, int hc, int hidden, cudaStream_t stream);
 
 // Grouped RMSNorm: normalizes each group of `group_dim` elements independently and multiplies by flat `weight`.
 void grouped_rmsnorm_f32_cuda(const float* x, const float* weight, float* out, int groups, int group_dim, float eps,
                               cudaStream_t stream);
+
+// Batched Grouped RMSNorm over `m` tokens of shape [m, groups, group_dim] sharing `weight [groups * group_dim]`.
+void grouped_rmsnorm_batched_f32_cuda(const float* x, const float* weight, float* out, int m, int groups, int group_dim,
+                                      float eps, cudaStream_t stream);
 
 // Hyper-Connections low-rank activation: lo[i] = silu(lo[i] / hc).
 void hc_silu_scale_inplace_f32_cuda(float* lo, int n, int hc, cudaStream_t stream);
@@ -59,9 +131,17 @@ void hc_silu_scale_inplace_f32_cuda(float* lo, int n, int hc, cudaStream_t strea
 void hc_gate_collapse_f32_cuda(const float* xn, const float* gate, float* mixed, int hc, int hidden,
                                cudaStream_t stream);
 
+// Batched Hyper-Connections gated mean collapse: xn/gate [m, hc, H] -> mixed [m, H].
+void hc_gate_collapse_batched_f32_cuda(const float* xn, const float* gate, float* mixed, int m, int hc, int hidden,
+                                       cudaStream_t stream);
+
 // Hyper-Connections combine: out[c, i] = residual[c, i] + block_out[i] * (2 * sigmoid(inject[c] / hc)).
 void hc_combine_f32_cuda(const float* residual, const float* block_out, const float* inject, float* out, int hc,
                          int hidden, cudaStream_t stream);
+
+// Batched Hyper-Connections combine: residual/out [m, hc, H], block_out [m, H], inject [m, hc].
+void hc_combine_batched_f32_cuda(const float* residual, const float* block_out, const float* inject, float* out, int m,
+                                 int hc, int hidden, cudaStream_t stream);
 
 // PLE gate + broadcast value:
 //   per stream c in [0..hc): s = dot(key[c], query[c]) / sqrt(H),
@@ -69,12 +149,22 @@ void hc_combine_f32_cuda(const float* residual, const float* block_out, const fl
 void ple_gate_value_f32_cuda(const float* key, const float* query, const float* value, float* gated, int hc, int hidden,
                              cudaStream_t stream);
 
+// Batched PLE gate + broadcast value: key/query/gated [m, hc, H], value [m, H].
+void ple_gate_value_batched_f32_cuda(const float* key, const float* query, const float* value, float* gated, int m,
+                                     int hc, int hidden, cudaStream_t stream);
+
 // PLE dilated causal depthwise conv1d + SiLU + residual update:
 //   updates `ple_conv_state [hist, hc_dim]` in place (shift left by 1, store `normed` at tail),
 //   computes `hidden_out = hidden_in + gated + silu(conv_out)`.
 void ple_conv_residual_step_f32_cuda(const float* hidden_in, const float* gated, const float* normed,
                                      const float* w_conv1d, float* ple_conv_state, float* hidden_out, int hc_dim,
                                      int kern, int dil, cudaStream_t stream);
+
+// Batched PLE dilated causal depthwise conv1d + SiLU + residual update across `m` sequential tokens:
+//   hidden_in/gated/normed/hidden_out [m, hc_dim]; advances `ple_conv_state [hist, hc_dim]` by `m` steps.
+void ple_conv_residual_prefill_f32_cuda(const float* hidden_in, const float* gated, const float* normed,
+                                        const float* w_conv1d, float* ple_conv_state, float* hidden_out, int m,
+                                        int hc_dim, int kern, int dil, cudaStream_t stream);
 
 // Gated DeltaNet single-token step with SIGMOID output gate:
 //   1. Causal conv1d + SiLU over `qkv_mixed [conv_dim]` updating `conv_state [conv_kernel, conv_dim]`.
@@ -86,12 +176,63 @@ void gdn_step_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, cons
                                int num_k_heads, int num_v_heads, int head_dim, float* conv_state,
                                float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream);
 
+// Batched Gated DeltaNet prefill over `m` tokens (exact recurrent equivalence to `m` single-token steps):
+//   qkv_mixed/conv_tmp [m, conv_dim], z_vdim/out_vdim [m, v_dim], alpha/beta_raw [m, num_v_heads].
+void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, const float* alpha_vheads,
+                                  const float* beta_raw_vheads, const float* ssm_conv_weight, const float* ssm_dt_bias,
+                                  const float* ssm_a_neg, const float* ssm_norm_weight, float rms_eps, int m,
+                                  int conv_kernel, int num_k_heads, int num_v_heads, int head_dim, float* conv_state,
+                                  float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream);
+
+// On-GPU exact QSA top-K block selection (zero host syncs, bit-exact match to CPU stable_sort):
+//   All incomplete tail positions [n_blocks * compress_ratio .. pos] are always selected first,
+//   followed by the highest-scoring complete blocks (tie-broken by smaller block index).
+//   Writes `min(pos + 1, width)` ascending token indices into `selected_positions_out`.
+void qsa_select_top_k_positions_cuda(const float* block_scores, int n_blocks, int compress_ratio, int pos, int width,
+                                     std::int32_t* selected_positions_out, cudaStream_t stream);
+
 // QSA indexer scoring kernel (appends raw k_idx at `pos`, computes block-4 pooled scores on GPU when sparse).
 // Writes `n_blocks` block scores to `block_scores_out` (caller selects top blocks + tail, or dense when n_kv <= width).
 void qsa_indexer_append_and_score_f32_cuda(const float* q_idx_raw, const float* k_idx_raw, const float* idx_q_norm,
                                            const float* idx_k_norm, float rms_eps, float rope_theta, int rotary_dim,
                                            int idx_heads, int idx_dim, int compress_ratio, int pos,
                                            float* idx_k_cache, float* block_scores_out, cudaStream_t stream);
+
+// BF16 idx_k_cache QSA indexer scoring kernel (stores pre-RoPE k_idx as BF16, pools & scores in FP32).
+// Optional `rope_pos >= 0` overrides the RoPE position (default -1 uses physical `pos`).
+// Optional `slot_rope_pos_dev` provides per-slot RoPE positions (block `b` rotates by `slot_rope_pos_dev[b * cr]`).
+void qsa_indexer_append_and_score_bf16_cuda(const float* q_idx_raw, const float* k_idx_raw, const float* idx_q_norm,
+                                            const float* idx_k_norm, float rms_eps, float rope_theta, int rotary_dim,
+                                            int idx_heads, int idx_dim, int compress_ratio, int pos,
+                                            __nv_bfloat16* idx_k_cache, float* block_scores_out, cudaStream_t stream,
+                                            std::int64_t rope_pos = -1,
+                                            const std::int64_t* slot_rope_pos_dev = nullptr);
+
+// Compute required scratch floats for the fully batched QSA indexer prefill fast path.
+std::size_t qsa_indexer_prefill_work_floats(int m, int max_n_blocks, int idx_heads, int idx_dim) noexcept;
+
+// Batched QSA indexer append + per-token GPU top-K selection (FP32 and BF16 idx_k_cache overloads, zero host syncs).
+// For each token `t` in [0..m) where `pos_offset + t + 1 > top_k_budget + compress_ratio - 1`, writes
+// `top_k_budget + compress_ratio - 1` ascending selected positions into `selected_positions_out + t * sel_stride`.
+// When `qsa_work_scratch` provides at least `qsa_indexer_prefill_work_floats(m, (pos_offset + m) / compress_ratio,
+// idx_heads, idx_dim)` floats, runs the 4-launch fully batched GPU path (zero per-token launch loop); otherwise
+// falls back to the legacy per-token path using `block_scores_scratch`.
+void qsa_indexer_prefill_select_f32_cuda(const float* q_idx_raw, const float* k_idx_raw, const float* idx_q_norm,
+                                         const float* idx_k_norm, float rms_eps, float rope_theta, int rotary_dim,
+                                         int idx_heads, int idx_dim, int compress_ratio, int top_k_budget, int m,
+                                         int pos_offset, float* idx_k_cache, float* block_scores_scratch,
+                                         std::int32_t* selected_positions_out, int sel_stride, cudaStream_t stream,
+                                         std::int64_t rope_pos_offset = -1, float* qsa_work_scratch = nullptr,
+                                         std::size_t qsa_work_floats = 0);
+
+void qsa_indexer_prefill_select_bf16_cuda(const float* q_idx_raw, const float* k_idx_raw, const float* idx_q_norm,
+                                          const float* idx_k_norm, float rms_eps, float rope_theta, int rotary_dim,
+                                          int idx_heads, int idx_dim, int compress_ratio, int top_k_budget, int m,
+                                          int pos_offset, __nv_bfloat16* idx_k_cache, float* block_scores_scratch,
+                                          std::int32_t* selected_positions_out, int sel_stride, cudaStream_t stream,
+                                          std::int64_t rope_pos_offset = -1,
+                                          const std::int64_t* slot_rope_pos_dev = nullptr,
+                                          float* qsa_work_scratch = nullptr, std::size_t qsa_work_floats = 0);
 
 // Full gated GQA single-token step restricted to `selected_positions` (`num_selected` ints on device,
 // or dense `[0..pos]` when `selected_positions == nullptr`). Appends K/V into FP32 caches.
@@ -101,9 +242,61 @@ void full_attn_qsa_step_f32_cuda(const float* q_with_gate, const float* k_raw, c
                                  const int32_t* selected_positions, int num_selected, float* k_cache, float* v_cache,
                                  float* q_scratch, float* gate_scratch, float* out_attn, cudaStream_t stream);
 
+// Full gated GQA single-token step storing post-norm, post-RoPE K and raw V in BF16 caches (FP32 online softmax).
+// Optional `rope_pos >= 0` overrides the RoPE position (default -1 uses physical `pos`).
+void full_attn_qsa_step_bf16_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
+                                  const float* q_norm_w, const float* k_norm_w, float rms_eps, float rope_theta,
+                                  int num_heads, int num_kv_heads, int head_dim, int rotary_dim, int pos,
+                                  const int32_t* selected_positions, int num_selected, __nv_bfloat16* k_cache,
+                                  __nv_bfloat16* v_cache, float* q_scratch, float* gate_scratch, float* out_attn,
+                                  cudaStream_t stream, std::int64_t rope_pos = -1);
+
+// Batched Full gated GQA prefill for `m` tokens at physical positions [pos_offset .. pos_offset + m - 1].
+// Token `t` attends to `selected_positions_table + t * sel_stride` (`sparse_width` indices) whenever
+// `selected_positions_table != nullptr && sparse_width > 0 && (pos_offset + t + 1) > sparse_width`,
+// and otherwise attends densely to causal prefix [0 .. pos_offset + t].
+void full_attn_qsa_prefill_f32_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
+                                    const float* q_norm_w, const float* k_norm_w, float rms_eps, float rope_theta,
+                                    int num_heads, int num_kv_heads, int head_dim, int rotary_dim, int m,
+                                    int pos_offset, const std::int32_t* selected_positions_table, int sel_stride,
+                                    int sparse_width, float* k_cache, float* v_cache, float* q_scratch,
+                                    float* gate_scratch, float* out_attn, cudaStream_t stream,
+                                    std::int64_t rope_pos_offset = -1);
+
+void full_attn_qsa_prefill_bf16_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
+                                     const float* q_norm_w, const float* k_norm_w, float rms_eps, float rope_theta,
+                                     int num_heads, int num_kv_heads, int head_dim, int rotary_dim, int m,
+                                     int pos_offset, const std::int32_t* selected_positions_table, int sel_stride,
+                                     int sparse_width, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, float* q_scratch,
+                                     float* gate_scratch, float* out_attn, cudaStream_t stream,
+                                     std::int64_t rope_pos_offset = -1, float* q_pre_rope_out = nullptr);
+
+// Thermal KV / DeepMetal v3 BF16 cache kernels (#880 pre-RoPE unrotate + CompactSlotPos delta-RoPE + gather):
+void qwen4exp_unrotate_k_bf16_to_f32_cuda(const __nv_bfloat16* k_cache, const std::int64_t* old_rope_pos_dev,
+                                          int slot_begin, int count, int num_kv_heads, int head_dim, int rotary_dim,
+                                          float rope_theta, float* k_pre_rope_out, cudaStream_t stream);
+
+void qwen4exp_rerotate_copy_k_bf16_cuda(const __nv_bfloat16* src_k_cache, const int* src_slots_dev,
+                                        const std::int64_t* delta_pos_dev, int count, int num_kv_heads, int head_dim,
+                                        int rotary_dim, float rope_theta, __nv_bfloat16* dst_k_cache,
+                                        cudaStream_t stream);
+
+void qwen4exp_rotate_f32_to_kv_bf16_cuda(const float* k_pre_rope_f32, const float* v_f32,
+                                         const std::int64_t* target_rope_pos_dev, int count, int num_kv_heads,
+                                         int head_dim, int rotary_dim, float rope_theta, __nv_bfloat16* k_cache_dst,
+                                         __nv_bfloat16* v_cache_dst, cudaStream_t stream);
+
+void qwen4exp_gather_rows_bf16_cuda(const __nv_bfloat16* src, const int* src_slots_dev, int count, int row_elems,
+                                    __nv_bfloat16* dst, cudaStream_t stream);
+
 // Top-K Softmax router on GPU (single token, `expert_count <= 1024`, `top_k <= 16`).
 void route_top_k_softmax_f32_cuda(const float* router_logits, int expert_count, int top_k, float weights_scale,
                                   int32_t* out_experts, float* out_weights, cudaStream_t stream);
+
+// Batched Top-K Softmax router on GPU: router_logits [m, expert_count] -> out_experts/out_weights [m, top_k].
+void route_top_k_softmax_batched_f32_cuda(const float* router_logits, int m, int expert_count, int top_k,
+                                          float weights_scale, std::int32_t* out_experts, float* out_weights,
+                                          cudaStream_t stream);
 
 // Elementwise SwiGLU activation: `out[i] = silu(gate[i]) * up[i]`.
 void swiglu_mul_f32_cuda(const float* gate, const float* up, float* out, int n, cudaStream_t stream);
@@ -114,6 +307,10 @@ void axpy_f32_cuda(float* dst, const float* src, float weight, int n, cudaStream
 // Sigmoid-gated shared expert accumulate: `dst[i] += sigmoid(dot(gate_w, x)) * sh_out[i]`.
 void shared_expert_gate_add_f32_cuda(float* dst, const float* sh_out, const float* gate_w, const float* x, int hidden,
                                      cudaStream_t stream);
+
+// Batched sigmoid-gated shared expert accumulate: dst/sh_out/x [m, hidden], shared gate_w [hidden].
+void shared_expert_gate_add_batched_f32_cuda(float* dst, const float* sh_out, const float* gate_w, const float* x,
+                                             int m, int hidden, cudaStream_t stream);
 
 // Fused device-indexed Top-K Elastic MoE gate + up + SwiGLU (AllResident zero-sync path):
 //   For each k in [0..top_k), e = expert_ids[k], row n in [0..ff_e):
@@ -126,6 +323,16 @@ void elastic_moe_gate_up_swiglu_topk_f32_cuda(
     const std::int32_t* expert_ids, const float* x, float* act_out, int top_k, int expert_count,
     int ff_e, int hidden, cudaStream_t stream);
 
+// Batched fused device-indexed Top-K Elastic MoE gate + up + SwiGLU over `m` tokens:
+//   expert_ids [m, top_k], x [m, hidden], act_out [m, top_k, ff_e].
+void elastic_moe_gate_up_swiglu_topk_batched_f32_cuda(
+    ElasticWeightFormat gate_fmt, const std::uint8_t* gate_codes, const std::uint8_t* gate_scales,
+    const float* gate_scale2_dev, std::size_t gate_code_stride, std::size_t gate_scale_stride,
+    ElasticWeightFormat up_fmt, const std::uint8_t* up_codes, const std::uint8_t* up_scales,
+    const float* up_scale2_dev, std::size_t up_code_stride, std::size_t up_scale_stride,
+    const std::int32_t* expert_ids, const float* x, float* act_out, int m, int top_k, int expert_count,
+    int ff_e, int hidden, cudaStream_t stream);
+
 // Fused device-indexed Top-K Elastic MoE down + weighted accumulate (AllResident zero-sync path):
 //   For each row n in [0..hidden):
 //     out[n] = sum_{k=0}^{top_k-1} expert_weights[k] * dot(dequant(down[expert_ids[k], n, :]), act_in[k * ff_e..])
@@ -134,5 +341,65 @@ void elastic_moe_down_reduce_topk_f32_cuda(
     const float* down_scale2_dev, std::size_t down_code_stride, std::size_t down_scale_stride,
     const std::int32_t* expert_ids, const float* expert_weights, const float* act_in, float* out,
     int top_k, int expert_count, int hidden, int ff_e, cudaStream_t stream);
+
+// Batched fused device-indexed Top-K Elastic MoE down + weighted accumulate over `m` tokens:
+//   expert_ids/expert_weights [m, top_k], act_in [m, top_k, ff_e], out [m, hidden].
+void elastic_moe_down_reduce_topk_batched_f32_cuda(
+    ElasticWeightFormat down_fmt, const std::uint8_t* down_codes, const std::uint8_t* down_scales,
+    const float* down_scale2_dev, std::size_t down_code_stride, std::size_t down_scale_stride,
+    const std::int32_t* expert_ids, const float* expert_weights, const float* act_in, float* out,
+    int m, int top_k, int expert_count, int hidden, int ff_e, cudaStream_t stream);
+
+// Zero-sync GPU counting-sort bucketing of `m * top_k` routed expert IDs into per-expert ranges (`expert_count <= 2048`):
+//   expert_offsets [expert_count + 1], sorted_tk [m * top_k] holding flat `tk = t * top_k + k`.
+void moe_group_tokens_by_expert_cuda(const std::int32_t* expert_ids, int m, int top_k, int expert_count,
+                                     std::int32_t* expert_offsets, std::int32_t* sorted_tk, cudaStream_t stream);
+
+// Grouped-expert tiled AllResident Elastic MoE gate + up + SwiGLU (reads each expert weight once per 16 routed tokens):
+//   expert_offsets [expert_count + 1], sorted_tk [m * top_k], x [m, hidden], act_out [m * top_k, ff_e].
+void elastic_moe_gate_up_swiglu_grouped_f32_cuda(
+    ElasticWeightFormat gate_fmt, const std::uint8_t* gate_codes, const std::uint8_t* gate_scales,
+    const float* gate_scale2_dev, std::size_t gate_code_stride, std::size_t gate_scale_stride,
+    ElasticWeightFormat up_fmt, const std::uint8_t* up_codes, const std::uint8_t* up_scales,
+    const float* up_scale2_dev, std::size_t up_code_stride, std::size_t up_scale_stride,
+    const std::int32_t* expert_offsets, const std::int32_t* sorted_tk, const float* x, float* act_out,
+    int top_k, int expert_count, int ff_e, int hidden, cudaStream_t stream);
+
+// Grouped-expert tiled AllResident Elastic MoE down projection (reads each expert weight once per 16 routed tokens):
+//   act_in [m * top_k, ff_e] -> down_out [m * top_k, hidden].
+void elastic_moe_down_grouped_f32_cuda(
+    ElasticWeightFormat down_fmt, const std::uint8_t* down_codes, const std::uint8_t* down_scales,
+    const float* down_scale2_dev, std::size_t down_code_stride, std::size_t down_scale_stride,
+    const std::int32_t* expert_offsets, const std::int32_t* sorted_tk, const float* act_in, float* down_out,
+    int expert_count, int hidden, int ff_e, cudaStream_t stream);
+
+// TensorCore WMMA BF16-dequant grouped-expert AllResident Elastic MoE gate + up + SwiGLU:
+//   Fuses activation gather (F32->BF16), on-the-fly Elastic weight dequant (NVFP4/ATLAS3/ATLAS2 -> SMEM BF16),
+//   and 16x16x16 BF16->FP32 TensorCore MMA with zero host syncs and zero global dequant weight buffers.
+//   Falls back cleanly to `elastic_moe_gate_up_swiglu_grouped_f32_cuda` when `ff_e % 16 != 0`, `hidden % 32 != 0`,
+//   or the active GPU is pre-Ampere (< sm_80).
+void elastic_moe_gate_up_swiglu_grouped_tc_f32_cuda(
+    ElasticWeightFormat gate_fmt, const std::uint8_t* gate_codes, const std::uint8_t* gate_scales,
+    const float* gate_scale2_dev, std::size_t gate_code_stride, std::size_t gate_scale_stride,
+    ElasticWeightFormat up_fmt, const std::uint8_t* up_codes, const std::uint8_t* up_scales,
+    const float* up_scale2_dev, std::size_t up_code_stride, std::size_t up_scale_stride,
+    const std::int32_t* expert_offsets, const std::int32_t* sorted_tk, const float* x, float* act_out,
+    int top_k, int expert_count, int ff_e, int hidden, cudaStream_t stream);
+
+// TensorCore WMMA BF16-dequant grouped-expert AllResident Elastic MoE down projection:
+//   act_in [m * top_k, ff_e] -> down_out [m * top_k, hidden].
+//   Falls back cleanly to `elastic_moe_down_grouped_f32_cuda` when `hidden % 16 != 0`, `ff_e % 32 != 0`,
+//   or the active GPU is pre-Ampere (< sm_80).
+void elastic_moe_down_grouped_tc_f32_cuda(
+    ElasticWeightFormat down_fmt, const std::uint8_t* down_codes, const std::uint8_t* down_scales,
+    const float* down_scale2_dev, std::size_t down_code_stride, std::size_t down_scale_stride,
+    const std::int32_t* expert_offsets, const std::int32_t* sorted_tk, const float* act_in, float* down_out,
+    int expert_count, int hidden, int ff_e, cudaStream_t stream);
+
+// Deterministic exact-order Top-K weighted reduce (preserves 0-ULP k=0..top_k-1 summation order):
+//   out[t, n] = sum_{k=0}^{top_k-1} expert_weights[t, k] * down_out[(t * top_k + k) * hidden + n].
+void moe_weighted_reduce_topk_f32_cuda(const std::int32_t* expert_ids, const float* expert_weights,
+                                       const float* down_out, float* out, int m, int top_k, int expert_count,
+                                       int hidden, cudaStream_t stream);
 
 }  // namespace ingine::backends::qwen4exp
