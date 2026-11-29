@@ -870,6 +870,7 @@ int main(int argc, char** argv) {
   bool dense_fp8 = true;
   bool dense_kv_bf16 = false;
   bool v3_two_hop_bridge = false;
+  bool stop_after_first_miss = false;
   bool dry_run_cpu = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -898,6 +899,7 @@ int main(int argc, char** argv) {
     else if (a == "--causal-replay-probes") causal_replay_csv = next();
     else if (a == "--b300-capacity-ladder") b300_ladder_csv = next();
     else if (a == "--decode-speed-probe-tokens") decode_speed_probe_tokens = std::stoi(next());
+    else if (a == "--stop-after-first-miss") stop_after_first_miss = true;
     else if (a == "--dry-run-cpu") dry_run_cpu = true;
     else throw std::invalid_argument("unknown arg: " + a);
   }
@@ -2009,6 +2011,9 @@ int main(int argc, char** argv) {
     std::size_t next_scale_idx = 0;
     std::array<std::vector<ActT>, NUM_FULL_VISITS> last_obs_q;
     bool arm_stopped_partial = false;
+    bool arm_stopped_first_miss = false;
+    int highest_clean_scale = 0;
+    int first_failure_scale = 0;
 
     while (next_scale_idx < scales.size()) {
       const int target_scale = scales[next_scale_idx];
@@ -2707,12 +2712,15 @@ int main(int argc, char** argv) {
             }
           }
           const int bench_alen = inject_rehydrated_pages(bench_hits, bench_rp, bench_ls, false);
-          // 4 untimed warmup steps + N timed pure decode steps (matching greedy decode loop)
+          // 4 untimed warmup steps + N timed pure decode steps (matching greedy decode loop; fail-closed finiteness check)
           constexpr int kWarmup = 4;
+          constexpr std::int64_t kStartTok = 42;
           std::vector<float> tmp_logits(UNPADDED_VOCAB);
-          std::int64_t cur_tok = 42;
+          std::int64_t cur_tok = kStartTok;
           std::int64_t cur_lpos = logical_pos;
           int cur_act = bench_alen;
+          int finite_steps = 0;
+          bool all_logits_finite = true;
           auto step_one = [&]() {
             CUDA_CHECK(cudaMemcpyAsync(dec_buf.token.data, &cur_tok, sizeof(cur_tok), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos.p, &cur_lpos, sizeof(cur_lpos), cudaMemcpyHostToDevice, stream));
@@ -2722,7 +2730,13 @@ int main(int argc, char** argv) {
                                        cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             const int nxt = argmax_logits(tmp_logits);
-            cur_tok = (nxt >= 0) ? std::int64_t(nxt) : 42;
+            if (nxt >= 0) {
+              ++finite_steps;
+              cur_tok = std::int64_t(nxt);
+            } else {
+              all_logits_finite = false;
+              cur_tok = kStartTok;
+            }
             ++cur_lpos;
             ++cur_act;
           };
@@ -2731,8 +2745,12 @@ int main(int argc, char** argv) {
           for (int di = 0; di < decode_speed_probe_tokens; ++di) step_one();
           const double dec_s = elapsed_s(t_dec0);
           standalone_decode_json = {
+              {"start_token_id", kStartTok},
               {"tokens", decode_speed_probe_tokens},
               {"warmup_tokens", kWarmup},
+              {"total_steps_checked", kWarmup + decode_speed_probe_tokens},
+              {"finite_steps", finite_steps},
+              {"all_logits_finite", all_logits_finite},
               {"active_len_pre_rehydrate", active_len},
               {"active_len_post_rehydrate", bench_alen},
               {"rehydrated_pages", bench_rp},
@@ -2740,8 +2758,9 @@ int main(int argc, char** argv) {
               {"decode_tok_per_s", double(decode_speed_probe_tokens) / std::max(dec_s, 1e-9)},
               {"avg_decode_ms", 1000.0 * dec_s / double(decode_speed_probe_tokens)},
           };
-          std::printf("  [%s] Scale %d standalone decode (%d tok, active=%d->%d): %.2f tok/s (%.2f ms/tok)\n",
+          std::printf("  [%s] Scale %d standalone decode (%d tok, active=%d->%d, finite=%s): %.2f tok/s (%.2f ms/tok)\n",
                       aname.c_str(), target_scale, decode_speed_probe_tokens, active_len, bench_alen,
+                      all_logits_finite ? "true" : "false",
                       standalone_decode_json["decode_tok_per_s"].get<double>(),
                       standalone_decode_json["avg_decode_ms"].get<double>());
           std::fflush(stdout);
@@ -2793,9 +2812,33 @@ int main(int argc, char** argv) {
             {"standalone_decode_probe", standalone_decode_json},
             {"probes", probe_rows},
         };
+        int rung_traps = 0;
+        for (const auto& pr_row : probe_rows) {
+          if (pr_row.value("hit_forbidden_trap", false)) ++rung_traps;
+        }
+        const bool decode_finite_ok =
+            (decode_speed_probe_tokens <= 0) ||
+            (standalone_decode_json.is_object() && standalone_decode_json.value("all_logits_finite", false));
+        const bool rung_clean =
+            (n_pass == int(probe_rows.size())) && (rung_traps == 0) && (crc_checks_failed == 0) && decode_finite_ok;
+        if (first_failure_scale == 0) {
+          if (rung_clean) {
+            highest_clean_scale = target_scale;
+          } else {
+            first_failure_scale = target_scale;
+          }
+        }
+        const bool will_stop_first_miss = stop_after_first_miss && (first_failure_scale > 0);
+        if (will_stop_first_miss) arm_stopped_first_miss = true;
+
         report["arms"][aname] = {
             {"arm", aname},
-            {"arm_status", (next_scale_idx + 1 == scales.size()) ? "complete" : "in_progress"},
+            {"arm_status", will_stop_first_miss ? "complete_stopped_on_first_miss"
+                                                : ((next_scale_idx + 1 == scales.size()) ? "complete" : "in_progress")},
+            {"stop_after_first_miss_enabled", stop_after_first_miss},
+            {"stopped_after_first_miss", arm_stopped_first_miss},
+            {"highest_clean_scale", highest_clean_scale},
+            {"first_failure_scale", first_failure_scale > 0 ? Json(first_failure_scale) : Json(nullptr)},
             {"checkpoints", checkpoints_json},
             {"prefill_seconds", prefill_total_s},
             {"prefill_tok_per_s", double(logical_pos) / std::max(prefill_total_s, 1e-6)},
@@ -2808,6 +2851,13 @@ int main(int argc, char** argv) {
         report["peak_gpu_used_vram_gib"] = peak_gpu_used_vram_gib;
         write_json_atomic(out_path, report);
         ++next_scale_idx;
+
+        if (will_stop_first_miss) {
+          std::printf("  [%s] --stop-after-first-miss triggered at scale %d (passed=%d/%d, highest_clean_scale=%d)\n",
+                      aname.c_str(), target_scale, n_pass, int(probe_rows.size()), highest_clean_scale);
+          std::fflush(stdout);
+          break;
+        }
 
         if (next_scale_idx < scales.size() && deadline_exceeded()) {
           arm_stopped_partial = true;
