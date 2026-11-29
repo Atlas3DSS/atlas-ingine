@@ -21,8 +21,4 @@ For the compressed `TCD + LCM` adapters on the four `SDXL` prompts, mean RGB-cha
 
 Global weight-space Gram-Schmidt did not improve `SDXL-17` or `TCD + LCM`. Dynamic versus static disjoint channel masking (Algorithm 2 OMC) changed clipping in opposite directions across two mask seeds (`-0.84` pp vs `+1.29` pp). None of three pre-registered style slider pairs qualified on solo strength at `w = 2, 3`, so held-out dual-style rendering was not run.
 
----
-
-**Deeper references for agents and engineers:**
-- [LoRA Stacking & Blend-Space Geometry Report](LORA_MANIFOLD_STACKING_REPORT.md) — Stage 1, Stage 2, and Stage 2b measurements, nine figures, SHA-256 digests, and audit caveats.
-- [LoRA Cartridge Technical Reference](LORA_CARTRIDGE_AGENT_GUIDE.md) — 261-adapter catalog (`15` LLM checkpoints + `246` stored public exports), `Qwen3.5-4B` `val_dev` tables, and atlas conflict summary.
+[Stacking report and figures](LORA_MANIFOLD_STACKING_REPORT.md) · [Cartridge technical reference](LORA_CARTRIDGE_AGENT_GUIDE.md)
