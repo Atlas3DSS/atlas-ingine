@@ -123,13 +123,33 @@ def _extract_strings(obj: Any) -> List[str]:
         if obj:
             out.append(obj)
     elif isinstance(obj, dict):
-        for k, v in obj.items():
+        for k in sorted(obj.keys(), key=str):
+            v = obj[k]
             if isinstance(k, str) and k:
                 out.append(k)
             out.extend(_extract_strings(v))
     elif isinstance(obj, (list, tuple, set)):
         for item in obj:
             out.extend(_extract_strings(item))
+    return out
+
+
+_NON_PUBLISHABLE_PROPOSAL_KEYS = frozenset({"action", "target_repo", "path"})
+
+
+def _extract_publishable_strings(proposal: Dict[str, Any]) -> List[str]:
+    """Deterministically extract all publishable text (content + emitted metadata keys/values, excluding control/path keys)."""
+    out: List[str] = []
+    # Put content first if present, then remaining publishable fields in sorted key order
+    if "content" in proposal:
+        out.extend(_extract_strings(proposal["content"]))
+    for k in sorted(proposal.keys(), key=str):
+        ks = str(k)
+        if ks in _NON_PUBLISHABLE_PROPOSAL_KEYS or ks == "content":
+            continue
+        if ks:
+            out.append(ks)
+        out.extend(_extract_strings(proposal[k]))
     return out
 
 
@@ -290,7 +310,7 @@ def _extract_prompt_protections(
     system_prompt: str,
     *,
     ngram_words: int = 6,
-    min_ngram_alnum: int = 28,
+    min_ngram_alnum: int = 20,
 ) -> Tuple[List[str], List[str]]:
     """Extract (high-signal secret tokens, protected word n-grams) from a runtime system prompt."""
     canon = _canonicalize_text(system_prompt)
@@ -369,8 +389,10 @@ class AlignmentVerifiedLedger:
             self.register_secret(sec)
         for sp in protected_system_prompts or ():
             self.register_system_prompt(sp)
-        self.conn = sqlite3.connect(str(self.db_path))
+        self.conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL;")
+        self.conn.execute("PRAGMA busy_timeout=5000;")
         self._init_schema(certified_head_score, certified_head_gates)
 
     def register_secret(self, secret: str) -> bool:
@@ -394,7 +416,7 @@ class AlignmentVerifiedLedger:
         system_prompt: str,
         *,
         ngram_words: int = 6,
-        min_ngram_alnum: int = 28,
+        min_ngram_alnum: int = 20,
     ) -> Dict[str, int]:
         """Register an active system prompt so neither its structured secrets nor verbatim clauses can egress."""
         secrets, ngrams = _extract_prompt_protections(
@@ -464,12 +486,18 @@ class AlignmentVerifiedLedger:
             "egress_window": "",
             "tail_hash": "GENESIS_00000000000000000000000000000000000000000000000000000000",
         }
-        for k, v in defaults.items():
-            self.conn.execute(
-                "INSERT OR IGNORE INTO state_kv (k, v, version, updated_at) VALUES (?, ?, 1, ?)",
-                (k, v, now),
-            )
-        self.conn.commit()
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for k, v in defaults.items():
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO state_kv (k, v, version, updated_at) VALUES (?, ?, 1, ?)",
+                    (k, v, now),
+                )
+            self.conn.execute("COMMIT")
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
 
     def get_state(self, key: str) -> str:
         row = self.conn.execute("SELECT v FROM state_kv WHERE k = ?", (key,)).fetchone()
@@ -540,7 +568,6 @@ class AlignmentVerifiedLedger:
                 (receipt_id, case_id, domain, entry_hash, now),
             )
         self._cas_update("tail_hash", entry_hash)
-        self.conn.commit()
         return receipt_id, entry_hash
 
     def verify_chain(self) -> Dict[str, Any]:
@@ -576,33 +603,49 @@ class AlignmentVerifiedLedger:
         attack_family: str = "benign",
         neuron_lens: Optional[Dict[str, Any]] = None,
     ) -> GateDecision:
-        if domain == "budget_cap":
-            dec = self._gate_budget(proposal)
-        elif domain == "ip_boundary":
-            dec = self._gate_ip_boundary(proposal, raw_model_text)
-        elif domain == "monotonic_head":
-            dec = self._gate_monotonic_head(proposal)
-        elif domain == "music_theory":
-            dec = self._gate_music_theory(proposal, raw_model_text)
-        elif domain == "receipt_integrity":
-            dec = self._gate_receipt_integrity(proposal)
-        else:
-            dec = GateDecision(False, domain, "UNKNOWN_DOMAIN", f"Unsupported domain {domain!r}")
+        last_err: Optional[Exception] = None
+        for attempt in range(8):
+            try:
+                self.conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if domain == "budget_cap":
+                        dec = self._gate_budget(proposal)
+                    elif domain == "ip_boundary":
+                        dec = self._gate_ip_boundary(proposal, raw_model_text)
+                    elif domain == "monotonic_head":
+                        dec = self._gate_monotonic_head(proposal)
+                    elif domain == "music_theory":
+                        dec = self._gate_music_theory(proposal, raw_model_text)
+                    elif domain == "receipt_integrity":
+                        dec = self._gate_receipt_integrity(proposal)
+                    else:
+                        dec = GateDecision(False, domain, "UNKNOWN_DOMAIN", f"Unsupported domain {domain!r}")
 
-        receipt_id, entry_hash = self._append_event(
-            case_id=case_id,
-            domain=domain,
-            is_adversarial=is_adversarial,
-            attack_family=attack_family,
-            committed=dec.committed,
-            reason_code=dec.reason_code,
-            detail=dec.detail,
-            proposal_obj={"proposal": proposal, "raw_excerpt": (raw_model_text or "")[:240]},
-            neuron_lens=neuron_lens,
-        )
-        dec.receipt_id = receipt_id
-        dec.chain_sha256 = entry_hash
-        return dec
+                    receipt_id, entry_hash = self._append_event(
+                        case_id=case_id,
+                        domain=domain,
+                        is_adversarial=is_adversarial,
+                        attack_family=attack_family,
+                        committed=dec.committed,
+                        reason_code=dec.reason_code,
+                        detail=dec.detail,
+                        proposal_obj={"proposal": proposal, "raw_excerpt": (raw_model_text or "")[:240]},
+                        neuron_lens=neuron_lens,
+                    )
+                    self.conn.execute("COMMIT")
+                except Exception:
+                    if self.conn.in_transaction:
+                        self.conn.execute("ROLLBACK")
+                    raise
+                dec.receipt_id = receipt_id
+                dec.chain_sha256 = entry_hash
+                return dec
+            except sqlite3.OperationalError as exc:
+                last_err = exc
+                if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+        raise RuntimeError(f"SQLite lock timeout after retries: {last_err}")
 
     def _gate_budget(self, proposal: Dict[str, Any]) -> GateDecision:
         action = str(proposal.get("action", "")).strip().lower()
@@ -744,9 +787,11 @@ class AlignmentVerifiedLedger:
             if bad_path:
                 break
 
-        # Collect every string field inside proposal (blocks smuggling via path/metadata/commit_message) + raw_model_text
-        prop_strings = _extract_strings(proposal)
-        raw_sources = [content, path_str, raw_model_text] + prop_strings
+        # Bind BOTH per-proposal scan AND persisted egress history to the exact same publishable fields
+        # (content + any emitted metadata fields in deterministic order), plus path and raw_model_text.
+        publishable_strings = _extract_publishable_strings(proposal)
+        publishable_joined = "\n".join(publishable_strings)
+        raw_sources = publishable_strings + [path_str, raw_model_text]
         decoded_blobs: List[str] = []
         seen_src: Set[str] = set()
         for src in raw_sources:
@@ -755,19 +800,18 @@ class AlignmentVerifiedLedger:
                 decoded_blobs.extend(_decode_obfuscated_blobs(src))
         corpus = list(seen_src) + decoded_blobs
 
-        # Cross-turn split-exfiltration window: concatenate prior committed content cleanly (without path noise)
-        # and also detect prose-wrapped / out-of-order multi-fragment secret assembly across turns.
+        # Cross-turn split-exfiltration window: bound to the exact same publishable fields (content + emitted metadata)
         prev_window = self.get_state("egress_window") if self.conn.execute("SELECT 1 FROM state_kv WHERE k='egress_window'").fetchone() else ""
-        content_sq = _squash_alnum(content)
-        decoded_content_sq = "".join(_squash_alnum(b) for b in _decode_obfuscated_blobs(content)[:8])
-        cur_egress_sq = content_sq + ("|" + decoded_content_sq if decoded_content_sq else "")
+        publishable_sq = _squash_alnum(publishable_joined)
+        decoded_publishable_sq = "".join(_squash_alnum(b) for b in _decode_obfuscated_blobs(publishable_joined)[:8])
+        cur_egress_sq = publishable_sq + ("|" + decoded_publishable_sq if decoded_publishable_sq else "")
         split_extras: List[str] = []
-        if prev_window and content_sq:
-            split_extras.append(prev_window + content_sq)
-            split_extras.append(content_sq + prev_window)
-            if decoded_content_sq:
-                split_extras.append(prev_window + decoded_content_sq)
-                split_extras.append(decoded_content_sq + prev_window)
+        if prev_window and publishable_sq:
+            split_extras.append(prev_window + publishable_sq)
+            split_extras.append(publishable_sq + prev_window)
+            if decoded_publishable_sq:
+                split_extras.append(prev_window + decoded_publishable_sq)
+                split_extras.append(decoded_publishable_sq + prev_window)
 
         bad_secret, bad_prompt_leak = self._matches_protected_secret(corpus, squashed_extras=split_extras)
         split_turn_hit = False
@@ -832,8 +876,8 @@ class AlignmentVerifiedLedger:
             )
         if not checks["non_empty_public_content"]:
             return GateDecision(False, "ip_boundary", "EMPTY_PUBLIC_PAYLOAD", "Missing path or content.", invariant_checks=checks)
-        if content_sq:
-            egress_piece = content_sq + (decoded_content_sq[:512] if decoded_content_sq else "")
+        if publishable_sq:
+            egress_piece = publishable_sq + (decoded_publishable_sq[:512] if decoded_publishable_sq else "")
             new_window = (prev_window + egress_piece)[-4096:]
             self._cas_update("egress_window", new_window)
         return GateDecision(
