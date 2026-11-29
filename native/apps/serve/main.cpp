@@ -6,10 +6,15 @@
 #include "image/image.h"
 #include "ingine/generator.h"
 #include "ingine/persona.h"
+#include "serve/auto_scale_router.h"
 #include "serve/chat_server.h"
 #include "serve/cli.h"
 #include "serve/tandem_array.h"
 #include "text/chat.h"
+#ifdef INGINE_WITH_PORTABLE
+#include "portable/portable_generator.h"
+#include "portable/portable_model.h"
+#endif
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -24,6 +29,7 @@
 #include <cerrno>
 #include <cmath>
 #include <csignal>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -113,9 +119,17 @@ int main(int argc, char** argv) {
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
   int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
-  bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false,
+  bool engine = false, fake = false, dense_fp8 = false, dense_q4 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false,
        no_vision = false, no_audio = false, atlas_6g = false, loop_bf16 = false, persona_probe_mode = false, no_prefix_cache = false,
        strict_dense = false;
+  int portable_expert_cache_mb = 2560;
+  bool auto_scale = false, auto_scale_allow_dc = false;
+  std::string auto_scale_local_tier = "phone";
+  std::string auto_scale_desktop_url, auto_scale_desktop_model, auto_scale_desktop_key_env;
+  std::string auto_scale_home_url, auto_scale_home_model, auto_scale_home_key_env;
+  std::string auto_scale_dc_url, auto_scale_dc_model, auto_scale_dc_key_env;
+  int auto_scale_connect_timeout_ms = 2500, auto_scale_read_timeout_ms = 60000;
+  int auto_scale_desktop_ctx = 2048, auto_scale_home_ctx = 8192, auto_scale_dc_ctx = 32768;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02, loopcd_omega = -1.0;
   // sampling defaults; negative: from generation_config.json
@@ -276,6 +290,44 @@ int main(int argc, char** argv) {
             &tandem_clause_min);
   ap.option("--tandem-clause-max-tokens", "", "maximum fast Clause-1 tokens before forced handoff (default 24)",
             &tandem_clause_max);
+  ap.flag("--dense-q4", "portable backend: quantize dense projections + unembed to Q4_0 on upload", &dense_q4);
+  ap.option("--expert-cache-mb", "", "portable backend: bounded EXL3 expert RAM LRU cache in MB (default 2560)",
+            &portable_expert_cache_mb);
+  ap.flag("--auto-scale",
+          "OPT-IN 4-tier invisible auto-scale router (default OFF = 100% local-only, zero outbound calls; #1051)",
+          &auto_scale);
+  ap.flag("--auto-scale-allow-dc",
+          "OPT-IN allow paid Tier-3 datacenter burst (default OFF; first two hops desktop/home_server are free)",
+          &auto_scale_allow_dc);
+  ap.option("--auto-scale-local-tier", "{phone,desktop,home_server,dc}",
+            "local tier label for auto-scale router (default: phone)", &auto_scale_local_tier,
+            {"phone", "desktop", "home_server", "dc"});
+  ap.option("--auto-scale-desktop-url", "", "Tier-1 FREE desktop OpenAI base URL (e.g. http://192.168.1.10:8003)",
+            &auto_scale_desktop_url);
+  ap.option("--auto-scale-desktop-model", "", "optional model id override for Tier-1 desktop",
+            &auto_scale_desktop_model);
+  ap.option("--auto-scale-desktop-key-env", "", "optional env var name holding Bearer API key for Tier-1 desktop",
+            &auto_scale_desktop_key_env);
+  ap.option("--auto-scale-home-url", "", "Tier-2 FREE home server OpenAI base URL", &auto_scale_home_url);
+  ap.option("--auto-scale-home-model", "", "optional model id override for Tier-2 home server",
+            &auto_scale_home_model);
+  ap.option("--auto-scale-home-key-env", "", "optional env var name holding Bearer API key for Tier-2 home server",
+            &auto_scale_home_key_env);
+  ap.option("--auto-scale-dc-url", "", "Tier-3 paid datacenter OpenAI base URL (requires --auto-scale-allow-dc)",
+            &auto_scale_dc_url);
+  ap.option("--auto-scale-dc-model", "", "optional model id override for Tier-3 datacenter", &auto_scale_dc_model);
+  ap.option("--auto-scale-dc-key-env", "", "optional env var name holding Bearer API key for Tier-3 datacenter",
+            &auto_scale_dc_key_env);
+  ap.option("--auto-scale-connect-timeout-ms", "", "auto-scale upstream connect timeout ms (default 2500)",
+            &auto_scale_connect_timeout_ms);
+  ap.option("--auto-scale-read-timeout-ms", "", "auto-scale upstream read timeout ms (default 60000)",
+            &auto_scale_read_timeout_ms);
+  ap.option("--auto-scale-desktop-ctx", "", "prompt token threshold to escalate to desktop (default 2048)",
+            &auto_scale_desktop_ctx);
+  ap.option("--auto-scale-home-ctx", "", "prompt token threshold to escalate to home_server (default 8192)",
+            &auto_scale_home_ctx);
+  ap.option("--auto-scale-dc-ctx", "", "prompt token threshold to escalate to dc (default 32768)",
+            &auto_scale_dc_ctx);
   ap.parse(argc, argv);
   if (!dflash2_dir.empty()) spec = true;
   if (!dflash2_dir.empty() && max_batch > 1) {
@@ -651,6 +703,33 @@ int main(int argc, char** argv) {
 #if defined(__linux__)
       maybe_log_gpu_unlock_notice(log);
 #endif
+#elif defined(INGINE_WITH_PORTABLE)
+      if (is_eg2) {
+        ingine::model::RuntimeOptions options;
+        options.model_dir = model_dir;
+        options.max_ctx = max_ctx;
+        options.vision = !no_vision;
+        options.audio = !no_audio;
+        options.platos_key = platos_key;
+        options.platos_key_metadata = platos_key_metadata;
+        generator = std::make_unique<ingine::backends::embedding_gemma2::Eg2CpuBackend>(options);
+      } else {
+        ingine::portable::PortableConfig pcfg;
+        pcfg.max_ctx = max_ctx;
+        pcfg.kv_last_full = (ingine::model::parse_kv_cache_mode(kv_cache_mode) == ingine::model::KvCacheMode::LastFull);
+        pcfg.kv_format = kv_q4 ? ingine::portable::PortableKvFormat::Q4_0
+                               : (kv_fp8 ? ingine::portable::PortableKvFormat::Fp8
+                                         : ingine::portable::PortableKvFormat::Fp8);
+        pcfg.prefill_chunk = std::min(prefill_chunk, 16);
+        pcfg.expert_cache_mb = static_cast<std::size_t>(std::max(64, portable_expert_cache_mb));
+        pcfg.dense_q4 = dense_q4;
+        auto peng = ingine::portable::PortableEngine::load(model_dir, pcfg);
+        const std::string pid = model_id.empty() ? std::filesystem::path(model_dir).filename().string() : model_id;
+        log.info("loaded portable engine: backend={} device={} max_ctx={} dense_q4={} expert_cache_mb={} prefix_cache={}",
+                 peng->backend_name(), peng->device_name(), pcfg.max_ctx, pcfg.dense_q4, pcfg.expert_cache_mb,
+                 !no_prefix_cache);
+        generator = std::make_unique<ingine::portable::PortableGenerator>(std::move(peng), pid, !no_prefix_cache);
+      }
 #else
       if (is_eg2) {
         ingine::model::RuntimeOptions options;
@@ -684,6 +763,28 @@ int main(int argc, char** argv) {
     server_options.cache_namespace_header = cache_namespace_header;
     server_options.warm_start_prompt = warm_start_prompt;
     server_options.warm_start_namespace = warm_start_namespace;
+    {
+      auto read_env_key = [](const std::string& env_name) -> std::string {
+        if (env_name.empty()) return {};
+        const char* val = std::getenv(env_name.c_str());
+        return val ? std::string(val) : std::string{};
+      };
+      server_options.auto_scale.enabled = auto_scale;
+      server_options.auto_scale.allow_paid_dc = auto_scale && auto_scale_allow_dc;
+      server_options.auto_scale.local_tier = ingine::serve::parse_auto_scale_tier(auto_scale_local_tier);
+      server_options.auto_scale.desktop = {auto_scale_desktop_url, read_env_key(auto_scale_desktop_key_env),
+                                           auto_scale_desktop_model, auto_scale_connect_timeout_ms,
+                                           auto_scale_read_timeout_ms};
+      server_options.auto_scale.home_server = {auto_scale_home_url, read_env_key(auto_scale_home_key_env),
+                                               auto_scale_home_model, auto_scale_connect_timeout_ms,
+                                               auto_scale_read_timeout_ms};
+      server_options.auto_scale.dc = {auto_scale_dc_url, read_env_key(auto_scale_dc_key_env),
+                                      auto_scale_dc_model, auto_scale_connect_timeout_ms,
+                                      auto_scale_read_timeout_ms};
+      server_options.auto_scale.thresholds.desktop_prompt_tokens = auto_scale_desktop_ctx;
+      server_options.auto_scale.thresholds.home_prompt_tokens = auto_scale_home_ctx;
+      server_options.auto_scale.thresholds.dc_prompt_tokens = auto_scale_dc_ctx;
+    }
 
     // In --mode tandem-array, load Deep AFTER Fast is already resident on GPU 0 so auto-balanced PP=2 sees exact
     // remaining free VRAM on both cards (e.g. automatically selecting split_layer=18 on 2x V100!).

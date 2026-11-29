@@ -10,6 +10,7 @@
 #include "engine/scheduler.h"
 #include "ingine/generator.h"
 #include "ingine/persona.h"
+#include "serve/auto_scale_router.h"
 #include "serve/openai.h"
 #include "serve/tandem_array.h"
 #include "text/chat.h"
@@ -44,6 +45,8 @@ struct ServerOptions {
   // Optional Dual-Model Tandem Array Mode (--mode tandem-array, #1012): coordinates Fast (this server's primary
   // generator, e.g. Inkling-2-Mini on GPU 0) with Deep (e.g. Qwen3.8-Flash-Next PP=2 across GPU 0+1).
   TandemOptions tandem;
+  // Opt-in 4-Tier Invisible Auto-Scale Router (#1049 / #1051): strictly default-OFF (zero outbound calls).
+  AutoScaleOptions auto_scale;
 };
 
 class ChatServer {
@@ -116,6 +119,7 @@ class ChatServer {
   const int64_t created_;
   engine::Scheduler scheduler_;
   TandemOptions tandem_;
+  AutoScaleOptions auto_scale_;
   std::string deep_model_id_;
   std::string deep_model_family_;
   int deep_max_model_len_ = 0;
