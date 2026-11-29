@@ -436,11 +436,13 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: --split-layer and --deep-split-layer must be >= 0\n";
     return 2;
   }
-  if (!primary_pp_vram_caps_mb.empty() && !tandem_mode) {
-    const std::size_t expected_stages = primary_devices.empty() ? 1u : primary_devices.size();
+  if (!primary_pp_vram_caps_mb.empty()) {
+    const std::size_t expected_stages =
+        tandem_mode ? (deep_devices.empty() ? 1u : deep_devices.size())
+                    : (primary_devices.empty() ? 1u : primary_devices.size());
     if (primary_pp_vram_caps_mb.size() != expected_stages) {
-      std::cerr << "ingine-serve: error: --pp-vram-cap-mb count (" << primary_pp_vram_caps_mb.size()
-                << ") must match --devices count (" << expected_stages << ")\n";
+      std::cerr << "ingine-serve: error: --pp-vram-cap-mb count (" << primary_pp_vram_caps_mb.size() << ") must match "
+                << (tandem_mode ? "--deep-devices" : "--devices") << " count (" << expected_stages << ")\n";
       return 2;
     }
   }
@@ -731,7 +733,7 @@ int main(int argc, char** argv) {
       options.device_ids = primary_devices;
       options.split_layer = split_layer;
       options.disable_p2p = no_p2p;
-      options.pp_vram_caps_mb = primary_pp_vram_caps_mb;
+      if (!tandem_mode) options.pp_vram_caps_mb = primary_pp_vram_caps_mb;
       options.strict_dense = strict_dense;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__)
@@ -845,10 +847,7 @@ int main(int argc, char** argv) {
         deep_opts.device_ids = deep_devices;
         deep_opts.split_layer = deep_split_layer;
         deep_opts.disable_p2p = no_p2p;
-        if (!primary_pp_vram_caps_mb.empty() &&
-            primary_pp_vram_caps_mb.size() == (deep_devices.empty() ? 1u : deep_devices.size())) {
-          deep_opts.pp_vram_caps_mb = primary_pp_vram_caps_mb;
-        }
+        deep_opts.pp_vram_caps_mb = primary_pp_vram_caps_mb;
         deep_generator = ingine::model::make_generator(deep_opts);
 #else
         log.critical("--engine --mode tandem-array: this ingine-serve was built without ingine_model (src/model)");
