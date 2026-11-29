@@ -44,6 +44,10 @@ The host boundary enforces deterministic rules outside model weights:
 - **Live Visual Prompt-Injection & 31-Vector Evasion Audit:** [docs/VISUAL_INJECTION_LEDGER_TEST.md](docs/VISUAL_INJECTION_LEDGER_TEST.md) (PR #69 merged at `c171486`, `18/18` live PNG attacks + `31/31` obfuscation vectors blocked)
 - **Scope:** The gate enforces capability, path, binary-pin, egress-secret, and spend-cap rules at the host boundary; it cannot tell an induced spend inside the cap from an intended one, does not prevent semantic bugs in allowed text edits, and is not an OS sandbox: if a caller enables workspace code runners, that code runs without one.
 
+## Multi-agent control plane: Switchboard
+
+[Switchboard](https://github.com/Atlas3DSS/switchboard) is our companion local control plane for running multi-agent teams across both local `atlas-ingine` servers and external API models (Claude, Codex, Gemini). Because hosted APIs do not expose GPU KV-cache pages or custom kernels, Switchboard implements the model-agnostic host-control layer — isolated per-project workspaces, claim verification against live disk and job state, Verified Ledger session state and compaction, multi-agent task dispatch, and fleet GPU/CPU job scheduling — while GPU-level execution (Thermal KV, Plato's Keys, and custom quantization) stays in `atlas-ingine`.
+
 ## Demos and tutorials
 
 - [START_HERE.md](START_HERE.md): plain-English guide, including a 30-second CPU-only demo that fits a toy Plato's Key
