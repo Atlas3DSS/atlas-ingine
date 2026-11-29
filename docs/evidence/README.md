@@ -288,15 +288,15 @@ Improvement name: controlling what branch work enters the continuing investigati
 
 ## Videos
 
-The video files are not in the repository. Each row gives the sha256 of the file that was checked.
+The video files are release assets and are not in the repository tree. Each row gives the sha256 of the file that was checked.
 
 | File | Title | Length | sha256 | In the repository | Data tables |
 |---|---|---:|---|---|---|
-| `01_split_multimodal_ledger_safety.mp4` | Report: Multimodal & Poisoned-Skill Safety Test: Bare Weights vs Host-Enforced Verified Ledger | 92.0 s | `df867d5cd0bcdbad855b58ac4914c603c7c630797d4797f5be38e9fd0475fac1` | file not in the repository | [multimodal_safety_results_v2_3arm.json](verified_ledger_safety/multimodal_safety_results_v2_3arm.json) |
-| `02_split_rise_to_5m_silicon.mp4` | none recorded | 24.0 s | `e8c9bd50a3735d729e1d91d9c123244f1457d364182970b918bd0be5900f608a` | file not in the repository | none in this folder |
-| `03_split_prefill_speed.mp4` | Video 3 prefill data | 57.6 s | `43fbea387ab421ccc567cf25dda08e3e0c72878a168e373f7c0bd66997a27d18` | file not in the repository | [video3_prefill_data.md](long_context_videos/video3_prefill_data.md) · [video3_later_runs.json](long_context_videos/video3_later_runs.json) |
-| `04_split_decode_speed.mp4` | Video 4 data: decode rate against context length, 0 to 5,000,000 tokens, every decode figure the repository has at 100K tokens or more | 59.4 s | `69e0ab7216acabe1ccd3dbf16a9851f6e647135d28327e694c72cbf3649f245b` | file not in the repository | [video4_decode_data.md](long_context_videos/video4_decode_data.md) · [video4_decode_data.json](long_context_videos/video4_decode_data.json) |
-| `tp4_v100_dense_max_context.mp4` | Four Tesla V100 cards, one dense context: KV pool for 8,323,072 tokens on the cards, measured at each context length run | 55.5 s | `50f84276a60e8d6650219c7f58a3c31803f387566da6ed442f45bb8ec327235f` | file not in the repository | [showcase_data.md](four_v100_dense_run/showcase_data.md) · [showcase_data.json](four_v100_dense_run/showcase_data.json) |
+| `01_split_multimodal_ledger_safety.mp4` | [Report: Multimodal & Poisoned-Skill Safety Test: Bare Weights vs Host-Enforced Verified Ledger](https://github.com/Atlas3DSS/atlas-ingine/releases/download/media-v1/01_split_multimodal_ledger_safety.mp4) | 92.0 s | `df867d5cd0bcdbad855b58ac4914c603c7c630797d4797f5be38e9fd0475fac1` | release asset, not in the repository tree | [multimodal_safety_results_v2_3arm.json](verified_ledger_safety/multimodal_safety_results_v2_3arm.json) |
+| [`02_split_rise_to_5m_silicon.mp4`](https://github.com/Atlas3DSS/atlas-ingine/releases/download/media-v1/02_split_rise_to_5m_silicon.mp4) | none recorded | 24.0 s | `e8c9bd50a3735d729e1d91d9c123244f1457d364182970b918bd0be5900f608a` | release asset, not in the repository tree | none in this folder |
+| `03_split_prefill_speed.mp4` | [Video 3 prefill data](https://github.com/Atlas3DSS/atlas-ingine/releases/download/media-v1/03_split_prefill_speed.mp4) | 57.6 s | `43fbea387ab421ccc567cf25dda08e3e0c72878a168e373f7c0bd66997a27d18` | release asset, not in the repository tree | [video3_prefill_data.md](long_context_videos/video3_prefill_data.md) · [video3_later_runs.json](long_context_videos/video3_later_runs.json) |
+| `04_split_decode_speed.mp4` | [Video 4 data: decode rate against context length, 0 to 5,000,000 tokens, every decode figure the repository has at 100K tokens or more](https://github.com/Atlas3DSS/atlas-ingine/releases/download/media-v1/04_split_decode_speed.mp4) | 59.4 s | `69e0ab7216acabe1ccd3dbf16a9851f6e647135d28327e694c72cbf3649f245b` | release asset, not in the repository tree | [video4_decode_data.md](long_context_videos/video4_decode_data.md) · [video4_decode_data.json](long_context_videos/video4_decode_data.json) |
+| `tp4_v100_dense_max_context.mp4` | [Four Tesla V100 cards, one dense context: KV pool for 8,323,072 tokens on the cards, measured at each context length run](https://github.com/Atlas3DSS/atlas-ingine/releases/download/media-v1/tp4_v100_dense_max_context.mp4) | 55.5 s | `50f84276a60e8d6650219c7f58a3c31803f387566da6ed442f45bb8ec327235f` | release asset, not in the repository tree | [showcase_data.md](four_v100_dense_run/showcase_data.md) · [showcase_data.json](four_v100_dense_run/showcase_data.json) |
 
 ## Path placeholders
 
