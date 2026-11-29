@@ -235,6 +235,61 @@ void test_helpers() {
   const std::string trunc_utf8 = "Price \xE2\x82";
   CHECK(sanitize_utf8_prefix(trunc_utf8) == "Price ");
   CHECK(!is_clean_clause_boundary(trunc_utf8));
+
+  // Contract invariant: images and non-text response_format stay on Fast EVEN when Deep advertises support,
+  // and build_deep_continuation_request fails closed if called with either.
+  {
+    ChatRequest img_req;
+    img_req.images.emplace_back();
+    const Json img_body = {
+        {"messages", Json::array({{{"role", "user"},
+                                   {"content", Json::array({{{"type", "image_url"},
+                                                             {"image_url", {{"url", "data:image/png;base64,AA=="}}}}})}}})},
+    };
+    const auto p_img = classify_tandem_route(img_body, img_req, TandemPolicy::DeepOnly,
+                                             /*deep_supports_images=*/true, /*deep_supports_logit_masker=*/true);
+    CHECK(p_img.action == TandemAction::FastDirect);
+    CHECK(p_img.route_label == "fast_omni");
+
+    ChatRequest rf_req;
+    const Json rf_body = {
+        {"response_format", {{"type", "json_object"}}},
+        {"messages", Json::array({{{"role", "user"}, {"content", "Return JSON"}}})},
+    };
+    const auto p_rf = classify_tandem_route(rf_body, rf_req, TandemPolicy::PrefixHandoff,
+                                            /*deep_supports_images=*/true, /*deep_supports_logit_masker=*/true);
+    CHECK(p_rf.action == TandemAction::FastDirect);
+    CHECK(p_rf.route_label == "fast_structured");
+
+    // Plain response_format {"type": "text"} is allowed to route to Deep.
+    const Json text_rf_body = {
+        {"response_format", {{"type", "text"}}},
+        {"messages", Json::array({{{"role", "user"}, {"content", "Solve."}}})},
+    };
+    const auto p_txt = classify_tandem_route(text_rf_body, rf_req, TandemPolicy::DeepOnly, true, true);
+    CHECK(p_txt.action == TandemAction::DeepDirect);
+
+    TempDir td("deep_fail_closed");
+    const auto deep_dir = td.path / "deep";
+    write_synthetic_qwen4exp_dir(deep_dir);
+    const ChatFormat deep_fmt = ChatFormat::load(deep_dir);
+    ingine::model::Sampling dflt{};
+    bool rf_threw = false;
+    try {
+      (void)build_deep_continuation_request(rf_body, deep_fmt, 512, dflt, "", false, 16);
+    } catch (const BadRequest&) {
+      rf_threw = true;
+    }
+    CHECK(rf_threw);
+
+    bool img_threw = false;
+    try {
+      (void)build_deep_continuation_request(img_body, deep_fmt, 512, dflt, "", false, 16);
+    } catch (const BadRequest&) {
+      img_threw = true;
+    }
+    CHECK(img_threw);
+  }
   std::printf("PASS test_helpers\n");
 }
 
@@ -523,6 +578,110 @@ void test_tandem_server_e2e() {
   }
 
   server.stop();
+
+  // 7. Boundary regression: prefix-handoff with clause_min=clause_max=1 and max_tokens=1 MUST NOT exceed
+  //    max_tokens (completion_tokens == 1, deep_calls == 0) in BOTH non-streaming and SSE modes.
+  {
+    std::atomic<int> b_deep_calls{0};
+    FakeGenerator b_fast(fast_fmt.tokenizer(), "Inkling-2-Mini-fake", 2048,
+                         [&](std::span<const std::int32_t>) {
+                           return fast_fmt.tokenizer().encode(
+                               "First, factor the matrix.<|end_message|><|content_model_end_sampling|>",
+                               /*special=*/true);
+                         },
+                         0.0, /*loop_passes=*/3);
+    FakeGenerator b_deep(deep_fmt.tokenizer(), "Qwen3.8-Flash-Next-fake", 2048,
+                         [&](std::span<const std::int32_t>) {
+                           ++b_deep_calls;
+                           return deep_fmt.tokenizer().encode(" extra deep<|im_end|>", /*special=*/true);
+                         },
+                         0.0, /*loop_passes=*/1);
+    b_deep.set_model_family("qwen4exp");
+    b_deep.set_supports_logit_masker(true);
+    b_deep.set_supports_images(true);
+
+    ServerOptions bopts;
+    bopts.model_id = "Inkling-2-Mini-fake";
+    bopts.max_model_len = 2048;
+    bopts.tandem.enabled = true;
+    bopts.tandem.deep_generator = &b_deep;
+    bopts.tandem.deep_fmt = &deep_fmt;
+    bopts.tandem.policy = TandemPolicy::PrefixHandoff;
+    bopts.tandem.clause_min_tokens = 1;
+    bopts.tandem.clause_max_tokens = 1;
+    bopts.tandem.deep_max_model_len = 2048;
+
+    ChatServer bserver(b_fast, fast_fmt, bopts);
+    CHECK(bserver.bind("127.0.0.1", 0));
+    bserver.start();
+    const int bport = bserver.port();
+
+    const Json cap_body = {
+        {"model", "Inkling-2-Mini-fake"},
+        {"enable_thinking", false},
+        {"tandem_policy", "prefix-handoff"},
+        {"max_tokens", 1},
+        {"messages", Json::array({{{"role", "user"}, {"content", "Prove this theorem."}}})},
+    };
+    const auto r_ns = http_req(bport, "POST", "/v1/chat/completions", cap_body.dump());
+    CHECK(r_ns.status == 200);
+    const Json j_ns = Json::parse(r_ns.body);
+    CHECK(j_ns["usage"]["completion_tokens"].get<int>() == 1);
+    CHECK(j_ns["tandem_telemetry"]["fast_completion_tokens"].get<int>() == 1);
+    CHECK(j_ns["tandem_telemetry"]["deep_completion_tokens"].get<int>() == 0);
+    CHECK(j_ns["tandem_telemetry"]["route"] == "fast_completed");
+    CHECK(j_ns["choices"][0]["finish_reason"] == "length");
+    CHECK(b_deep_calls.load() == 0);
+
+    Json cap_sse = cap_body;
+    cap_sse["stream"] = true;
+    cap_sse["stream_options"] = {{"include_usage", true}};
+    const auto r_sse = http_req(bport, "POST", "/v1/chat/completions", cap_sse.dump());
+    CHECK(r_sse.status == 200);
+    bool saw_usage = false;
+    bool saw_finish_length = false;
+    std::istringstream ss(r_sse.body);
+    std::string line;
+    while (std::getline(ss, line)) {
+      if (line.rfind("data: ", 0) != 0) continue;
+      const std::string payload = line.substr(6);
+      if (payload == "[DONE]") break;
+      const Json chunk = Json::parse(payload);
+      if (chunk.contains("choices") && chunk["choices"].is_array() && !chunk["choices"].empty()) {
+        const auto& fr = chunk["choices"][0]["finish_reason"];
+        if (fr.is_string() && fr.get<std::string>() == "length") saw_finish_length = true;
+      }
+      if (chunk.contains("usage") && !chunk["usage"].is_null()) {
+        saw_usage = true;
+        CHECK(chunk["usage"]["completion_tokens"].get<int>() == 1);
+      }
+      if (chunk.contains("tandem_telemetry")) {
+        CHECK(chunk["tandem_telemetry"]["route"] == "fast_completed");
+        CHECK(chunk["tandem_telemetry"]["fast_completion_tokens"].get<int>() == 1);
+        CHECK(chunk["tandem_telemetry"]["deep_completion_tokens"].get<int>() == 0);
+      }
+    }
+    CHECK(saw_usage);
+    CHECK(saw_finish_length);
+    CHECK(b_deep_calls.load() == 0);
+
+    // Structured response_format stays on Fast even when Deep advertises logit_masker=true.
+    const Json rf_http = {
+        {"model", "Inkling-2-Mini-fake"},
+        {"enable_thinking", false},
+        {"tandem_policy", "prefix-handoff"},
+        {"response_format", {{"type", "json_object"}}},
+        {"max_tokens", 16},
+        {"messages", Json::array({{{"role", "user"}, {"content", "Return JSON"}}})},
+    };
+    const auto r_rf = http_req(bport, "POST", "/v1/chat/completions", rf_http.dump());
+    CHECK(r_rf.status == 200);
+    CHECK(Json::parse(r_rf.body)["tandem_telemetry"]["route"] == "fast_structured");
+    CHECK(b_deep_calls.load() == 0);
+
+    bserver.stop();
+  }
+
   std::printf("PASS test_tandem_server_e2e\n");
 }
 

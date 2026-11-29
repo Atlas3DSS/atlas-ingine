@@ -17,6 +17,8 @@ import argparse
 import json
 import os
 import re
+import resource
+import secrets
 import signal
 import statistics
 import subprocess
@@ -368,6 +370,197 @@ def extract_python_block(text: str) -> str | None:
     return None
 
 
+_SANDBOX_RUNNER = r"""
+import builtins
+import io
+import json
+import os
+import sys
+
+payload = json.loads(sys.stdin.read())
+verdict_fd = int(payload["verdict_fd"])
+verdict_token = payload["verdict_token"]
+candidate_code = payload["candidate_code"]
+test_code = payload["test_code"]
+
+ALLOWED_IMPORTS = frozenset({
+    "abc", "array", "bisect", "builtins", "collections", "copy", "dataclasses",
+    "decimal", "enum", "fractions", "functools", "heapq", "itertools", "math",
+    "numbers", "operator", "re", "string", "typing", "_collections", "_heapq",
+    "_bisect", "_functools", "_operator", "_abc", "_sre", "sre_compile",
+    "sre_parse", "sre_constants", "re._compiler", "re._parser", "re._constants",
+    "re._casefix", "keyword", "reprlib", "types",
+})
+
+# Pre-import safe pure-compute modules before arming the C-level audit hook so
+# module-file loading is finished and ZERO filesystem access is needed afterwards.
+for _mod_name in ("collections", "heapq", "math", "bisect", "itertools", "functools", "typing", "re", "operator", "string", "copy", "dataclasses"):
+    try:
+        __import__(_mod_name)
+    except Exception:
+        pass
+
+_real_import = builtins.__import__
+_verdict_out = os.fdopen(verdict_fd, "w", encoding="utf-8")
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    top = name.split(".", 1)[0]
+    if level != 0 or (name not in ALLOWED_IMPORTS and top not in ALLOWED_IMPORTS):
+        raise PermissionError(f"import_blocked:{name}")
+    return _real_import(name, globals, locals, fromlist, level)
+
+_SAFE_BUILTIN_NAMES = (
+    "__build_class__",
+    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
+    "callable", "chr", "classmethod", "complex", "delattr", "dict",
+    "divmod", "enumerate", "filter", "float", "format", "frozenset", "getattr",
+    "hasattr", "hash", "hex", "id", "int", "isinstance", "issubclass", "iter",
+    "len", "list", "map", "max", "memoryview", "min", "next", "object", "oct",
+    "ord", "pow", "print", "property", "range", "repr", "reversed", "round",
+    "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
+    "tuple", "type", "zip",
+    "Exception", "BaseException", "ArithmeticError", "AssertionError",
+    "AttributeError", "EOFError", "FloatingPointError", "GeneratorExit",
+    "ImportError", "IndexError", "KeyError", "LookupError", "MemoryError",
+    "NameError", "NotImplementedError", "OSError", "OverflowError",
+    "PermissionError", "RecursionError", "RuntimeError", "StopIteration",
+    "SyntaxError", "TypeError", "ValueError", "ZeroDivisionError",
+)
+_safe_builtins = {k: getattr(builtins, k) for k in _SAFE_BUILTIN_NAMES if hasattr(builtins, k)}
+_safe_builtins["__import__"] = _safe_import
+
+_BLOCKED_AUDIT_PREFIXES = (
+    "open", "os.", "posix.", "subprocess.", "socket.", "urllib.", "http.",
+    "ftplib.", "smtplib.", "ssl.", "shutil.", "ctypes.", "fcntl.", "mmap.",
+    "tempfile.", "glob.", "pathlib.", "import", "sys.addaudithook",
+    "sys.settrace", "sys.setprofile", "code.__new__", "gc.", "signal.",
+    "resource.", "marshal.", "pickle.", "pty.",
+)
+_SANDBOX_ARMED = False
+
+def _audit_hook(event, args):
+    if not _SANDBOX_ARMED:
+        return
+    if event == "import":
+        mod = str(args[0]) if args else ""
+        top = mod.split(".", 1)[0]
+        if mod in ALLOWED_IMPORTS or top in ALLOWED_IMPORTS:
+            return
+        raise PermissionError(f"audit_blocked:{event}:{mod}")
+    for pref in _BLOCKED_AUDIT_PREFIXES:
+        if event == pref or event.startswith(pref):
+            raise PermissionError(f"audit_blocked:{event}")
+
+sys.addaudithook(_audit_hook)
+
+def _emit_verdict(passed: bool, error: str = "") -> None:
+    _verdict_out.write(json.dumps({"verdict_token": verdict_token, "passed": passed, "error": error}) + "\n")
+    _verdict_out.flush()
+
+ns = {"__builtins__": _safe_builtins, "__name__": "__sandbox__"}
+cap_out = io.StringIO()
+cap_err = io.StringIO()
+orig_stdout, orig_stderr = sys.stdout, sys.stderr
+sys.stdout, sys.stderr = cap_out, cap_err
+try:
+    cand_compiled = compile(candidate_code, "<candidate>", "exec")
+    test_compiled = compile(test_code, "<harness_tests>", "exec")
+    _SANDBOX_ARMED = True
+    exec(cand_compiled, ns, ns)
+    exec(test_compiled, ns, ns)
+    _SANDBOX_ARMED = False
+    sys.stdout, sys.stderr = orig_stdout, orig_stderr
+    _emit_verdict(True)
+except BaseException as exc:
+    _SANDBOX_ARMED = False
+    sys.stdout, sys.stderr = orig_stdout, orig_stderr
+    _emit_verdict(False, f"{type(exc).__name__}: {exc}")
+    sys.exit(1)
+"""
+
+
+def _sandbox_preexec() -> None:
+    # Kernel-enforced CPU, memory, file-write (0 B), core-dump (0 B), and FD caps.
+    resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
+    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+
+
+def run_isolated_python_tests(candidate_code: str, test_code: str, timeout_s: float = 8.0) -> dict[str, Any]:
+    verdict_token = secrets.token_hex(16)
+    read_fd, write_fd = os.pipe()
+    os.set_inheritable(write_fd, True)
+    os.set_inheritable(read_fd, False)
+    payload = json.dumps(
+        {
+            "verdict_fd": write_fd,
+            "verdict_token": verdict_token,
+            "candidate_code": candidate_code,
+            "test_code": test_code,
+        }
+    )
+    clean_env = {
+        "PATH": "",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHASHSEED": "0",
+    }
+    try:
+        with tempfile.TemporaryDirectory(prefix="tandem1012_sandbox_") as sdir:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-c", _SANDBOX_RUNNER],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                cwd=sdir,
+                env=clean_env,
+                pass_fds=(write_fd,),
+                preexec_fn=_sandbox_preexec,
+                text=True,
+            )
+            os.close(write_fd)
+            write_fd = -1
+            try:
+                _, stderr_text = proc.communicate(input=payload, timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                return {"passed": False, "error": "timeout"}
+            with os.fdopen(read_fd, "r", encoding="utf-8") as rf:
+                read_fd = -1
+                raw_verdict = rf.read().strip()
+            verdict: dict[str, Any] | None = None
+            if raw_verdict:
+                try:
+                    verdict = json.loads(raw_verdict.splitlines()[-1])
+                except json.JSONDecodeError:
+                    verdict = None
+            passed = (
+                proc.returncode == 0
+                and isinstance(verdict, dict)
+                and verdict.get("verdict_token") == verdict_token
+                and verdict.get("passed") is True
+            )
+            out: dict[str, Any] = {"passed": passed, "returncode": proc.returncode}
+            if not passed:
+                err_msg = ""
+                if isinstance(verdict, dict) and verdict.get("error"):
+                    err_msg = str(verdict["error"])
+                elif stderr_text:
+                    err_msg = stderr_text.strip()
+                else:
+                    err_msg = "missing_or_invalid_harness_verdict"
+                out["stderr"] = err_msg[-300:]
+            return out
+    finally:
+        if write_fd >= 0:
+            os.close(write_fd)
+        if read_fd >= 0:
+            os.close(read_fd)
+
+
 def score_hard_problem(prob: dict[str, Any], content: str) -> dict[str, Any]:
     kind = prob["kind"]
     if kind == "exact_int":
@@ -391,23 +584,7 @@ def score_hard_problem(prob: dict[str, Any], content: str) -> dict[str, Any]:
         if prob["id"] == "hard_code_expr_eval":
             if re.search(r"\b(eval|exec|ast)\b", code):
                 return {"passed": False, "error": "forbidden_eval_exec_ast"}
-        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tf:
-            tf.write(code + "\n\n" + prob["test_code"] + "\nprint('OK')\n")
-            tmp_path = tf.name
-        try:
-            res = subprocess.run([sys.executable, tmp_path], capture_output=True, text=True, timeout=10)
-            passed = res.returncode == 0 and "OK" in res.stdout
-            out = {"passed": passed, "returncode": res.returncode}
-            if not passed:
-                out["stderr"] = (res.stderr or res.stdout)[-300:]
-            return out
-        except subprocess.TimeoutExpired:
-            return {"passed": False, "error": "timeout"}
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+        return run_isolated_python_tests(code, prob["test_code"])
     return {"passed": False, "error": f"unknown_kind:{kind}"}
 
 

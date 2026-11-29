@@ -196,13 +196,20 @@ TandemRoutePlan classify_tandem_route(const Json& body, const ChatRequest& fast_
   plan.effective_policy = policy;
   plan.thinking_requested = request_enables_thinking(body);
 
-  // Capability invariants: multimodal images or structured JSON FSM requests must stay on Fast when Deep lacks them.
-  if (!fast_request.images.empty() && !deep_supports_images) {
+  // Contract invariants: build_deep_continuation_request strips response_format and disables image decoding, so any
+  // request carrying images or non-text response_format / logit_masker MUST stay on Fast unconditionally.
+  (void)deep_supports_images;
+  (void)deep_supports_logit_masker;
+  if (!fast_request.images.empty()) {
     plan.action = TandemAction::FastDirect;
     plan.route_label = "fast_omni";
     return plan;
   }
-  if (fast_request.sampling.logit_masker != nullptr && !deep_supports_logit_masker) {
+  const bool has_structured_format =
+      fast_request.sampling.logit_masker != nullptr ||
+      (body.contains("response_format") && !body["response_format"].is_null() &&
+       !(body["response_format"].is_object() && body["response_format"].value("type", std::string()) == "text"));
+  if (has_structured_format) {
     plan.action = TandemAction::FastDirect;
     plan.route_label = "fast_structured";
     return plan;
@@ -338,6 +345,24 @@ ChatRequest build_deep_continuation_request(const Json& body, const text::ChatFo
     // Strip chat_template_kwargs.enable_thinking to avoid duplicate conflict with top-level enable_thinking.
     if (auto kw = deep_body.find("chat_template_kwargs"); kw != deep_body.end() && kw->is_object()) {
       kw->erase("enable_thinking");
+    }
+  }
+  // Fail closed if a caller ever reaches Deep reconstruction with a structured response_format or image parts.
+  if (const auto rf = deep_body.find("response_format");
+      rf != deep_body.end() && !rf->is_null() &&
+      !(rf->is_object() && rf->value("type", std::string()) == "text")) {
+    throw BadRequest("tandem deep continuation does not support structured response_format", "response_format");
+  }
+  if (const auto msgs = deep_body.find("messages"); msgs != deep_body.end() && msgs->is_array()) {
+    for (const auto& msg : *msgs) {
+      const auto content = msg.find("content");
+      if (content != msg.end() && content->is_array()) {
+        for (const auto& part : *content) {
+          if (part.is_object() && part.value("type", std::string()) == "image_url") {
+            throw BadRequest("tandem deep continuation does not support image inputs", "messages");
+          }
+        }
+      }
     }
   }
   // Remove fields that only apply to Fast / Tandem routing so parse_request succeeds cleanly on Deep.

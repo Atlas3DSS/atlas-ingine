@@ -1029,9 +1029,10 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
           // Fast completed the entire turn cleanly within the clause window: commit directly.
           out.telemetry.route = "fast_completed";
           out.finish_reason = fres.finish_reason;
-        } else if (!handoff_triggered && fparser.num_tokens() >= st.fast_req.max_new_tokens) {
+        } else if (fparser.num_tokens() >= st.fast_req.max_new_tokens) {
+          // Token budget already exhausted during Fast phase (even if a clause boundary also fired).
           out.telemetry.route = "fast_completed";
-          out.finish_reason = fres.finish_reason;
+          out.finish_reason = fres.finish_reason.value_or("length");
         } else {
           const bool has_content = !out.content.empty();
           const bool has_reasoning = !out.reasoning_content.empty();
@@ -1040,7 +1041,7 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
           out.telemetry.clause_bytes = prefix.size();
           out.telemetry.route =
               prefix.empty() ? "deep_fallback" : (deep_in_thinking ? "tandem_think_handoff" : "tandem_prefix_handoff");
-          const int remaining = std::max(1, st.fast_req.max_new_tokens - fparser.num_tokens());
+          const int remaining = st.fast_req.max_new_tokens - fparser.num_tokens();
           run_deep_phase(prefix, deep_in_thinking, remaining, Clock::now());
         }
       } else {
