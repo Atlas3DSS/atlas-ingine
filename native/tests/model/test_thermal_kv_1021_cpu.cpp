@@ -7,6 +7,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,9 +16,48 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+// Independent global operator new / delete allocation tracker (16-byte aligned header) so tests verify
+// DeepMetalRamStore::used_ram_bytes() and max_ram_bytes() against real incremental C++ heap allocations,
+// including std::unordered_map nodes/buckets and std::vector capacities.
+namespace {
+constexpr std::uint64_t kAllocMagic = 0x454B563130323155ULL;
+struct alignas(16) TrackedAllocHdr {
+  std::uint64_t magic;
+  std::uint64_t requested;
+};
+static_assert(sizeof(TrackedAllocHdr) == 16);
+std::atomic<std::int64_t> g_live_new_bytes{0};
+}  // namespace
+
+void* operator new(std::size_t n) {
+  const std::size_t req = (n == 0) ? 1 : n;
+  void* raw = std::malloc(sizeof(TrackedAllocHdr) + req);
+  if (!raw) throw std::bad_alloc();
+  auto* hdr = static_cast<TrackedAllocHdr*>(raw);
+  hdr->magic = kAllocMagic;
+  hdr->requested = std::uint64_t(n);
+  g_live_new_bytes.fetch_add(std::int64_t(n), std::memory_order_relaxed);
+  return static_cast<char*>(raw) + sizeof(TrackedAllocHdr);
+}
+
+void operator delete(void* p) noexcept {
+  if (!p) return;
+  auto* hdr = reinterpret_cast<TrackedAllocHdr*>(static_cast<char*>(p) - sizeof(TrackedAllocHdr));
+  if (hdr->magic == kAllocMagic) {
+    g_live_new_bytes.fetch_sub(std::int64_t(hdr->requested), std::memory_order_relaxed);
+    hdr->magic = 0;
+    std::free(hdr);
+  } else {
+    std::free(p);
+  }
+}
+
+void operator delete(void* p, std::size_t) noexcept { ::operator delete(p); }
 
 using namespace ingine::model::thermal1021;
 
@@ -394,44 +434,88 @@ void test_deep_metal_ram_park_and_0bitdiff_rehydrate() {
   DeepMetalRamStore tiny(1024);
   CHECK(tiny.park_page_f32(0, n_tok, kp, vp, 0.5, 0.0, StorageAction::WarmHostRamPark, std::nullopt, false) == -1,
         "RAM cap must fail closed");
-  // Real populated DeepMetalRamStore footprint vs elastic_kv_policy.h estimator (worst-case 256 unique tokens/page).
+  // Populated-store upper-bound & fail-closed pre-mutation cap check verified with independent
+  // global operator new/delete accounting (covers payload, centroids, ParkedPageRecord, pages_ vector
+  // capacity, unique_token_ids, token_df_ & posting_list_ nodes/buckets/vector capacities).
   {
-    DeepMetalRamStore pop_store(1ULL << 30);
     const int n_pages_pop = 8;
     const int n_tok_pop = kDefaultMicroPageTokens;  // 256
-    std::array<std::vector<float>, kNumFullVisits> pk_v, pv_v;
-    std::array<const float*, kNumFullVisits> pk_p{}, pv_p{};
-    for (int fi = 0; fi < kNumFullVisits; ++fi) {
-      pk_v[std::size_t(fi)].assign(std::size_t(n_tok_pop * kKvDim), 0.25f);
-      pv_v[std::size_t(fi)].assign(std::size_t(n_tok_pop * kKvDim), -0.25f);
-      pk_p[std::size_t(fi)] = pk_v[std::size_t(fi)].data();
-      pv_p[std::size_t(fi)] = pv_v[std::size_t(fi)].data();
-    }
+    const std::size_t packed_sz = 2ULL * std::size_t(kNumFullVisits) * std::size_t(n_tok_pop) * std::size_t(kQ4RowBytes);
+    const std::size_t cent_sz = std::size_t(n_tok_pop / kSubBlockTokens) * std::size_t(kNumFullVisits) * std::size_t(kKvDim);
+    std::vector<std::uint8_t> packed_q4(packed_sz, 0x33);
+    std::vector<std::uint16_t> cent_fp16(cent_sz, 0x3800);
+    std::vector<std::vector<std::int32_t>> disjoint_ids(static_cast<std::size_t>(n_pages_pop));
     for (int p = 0; p < n_pages_pop; ++p) {
-      std::vector<std::int32_t> uniq(static_cast<std::size_t>(n_tok_pop));
-      for (int i = 0; i < n_tok_pop; ++i) uniq[std::size_t(i)] = 100000 + p * n_tok_pop + i;
-      CHECK(pop_store.park_page_f32(std::int64_t(p) * n_tok_pop, n_tok_pop, pk_p, pv_p, 0.5, 0.0,
-                                    StorageAction::WarmHostRamPark, std::nullopt, false, &uniq) == p,
-            "park worst-case 256-unique-token page");
+      disjoint_ids[std::size_t(p)].resize(static_cast<std::size_t>(n_tok_pop));
+      for (int i = 0; i < n_tok_pop; ++i) disjoint_ids[std::size_t(p)][std::size_t(i)] = 100000 + p * n_tok_pop + i;
     }
-    const std::uint64_t parked_tokens = std::uint64_t(pop_store.total_parked_tokens());
-    // Exact populated accounting: store.used_ram_bytes() (Q4 payload + FP16 fine centroids + unique_token_ids)
-    // + per-page ParkedPageRecord struct (includes 1 KiB coarse_k_fp16) + worst-case posting_list_ entries.
-    const std::uint64_t actual_bytes =
-        pop_store.used_ram_bytes() +
-        std::uint64_t(n_pages_pop) * (sizeof(ParkedPageRecord) + std::uint64_t(n_tok_pop) * sizeof(std::int32_t));
-    const std::uint64_t policy_bytes = parked_tokens * ingine::model::kElasticKvParkedBytesPerToken;
-    CHECK(actual_bytes <= policy_bytes,
-          "policy kElasticKvParkedBytesPerToken must upper-bound populated DeepMetalRamStore + record + posting bytes");
+
+    // (a) Full 8-page worst-case disjoint park under policy cap = 2048 * kElasticKvParkedBytesPerToken.
+    const std::uint64_t policy_cap = std::uint64_t(n_pages_pop * n_tok_pop) * ingine::model::kElasticKvParkedBytesPerToken;
+    DeepMetalRamStore pop_store(policy_cap);
+    const std::int64_t live_before = g_live_new_bytes.load(std::memory_order_relaxed);
+    for (int p = 0; p < n_pages_pop; ++p) {
+      CHECK(pop_store.park_page_q4(std::int64_t(p) * n_tok_pop, n_tok_pop, packed_q4, cent_fp16, 0.5, 0.0,
+                                   StorageAction::WarmHostRamPark, std::nullopt, false, &disjoint_ids[std::size_t(p)]) == p,
+            "park worst-case 256-disjoint-token page within policy cap");
+    }
+    const std::int64_t live_delta = g_live_new_bytes.load(std::memory_order_relaxed) - live_before;
+    CHECK(live_delta > 0, "operator new tracker observed real incremental allocations");
+    CHECK(std::uint64_t(live_delta) <= pop_store.used_ram_bytes(),
+          "store.used_ram_bytes() must conservatively upper-bound incremental live operator-new bytes");
+    CHECK(pop_store.used_ram_bytes() <= policy_cap,
+          "store.used_ram_bytes() must stay within admitted policy cap");
+    CHECK(std::uint64_t(live_delta) <= policy_cap,
+          "real incremental operator-new bytes must stay strictly within policy cap");
+
     const int dense_ctx = 65536;
     const int target_vram = ingine::model::elastic_vram_target_tokens(dense_ctx, 3072);
     const std::uint64_t est_total =
-        ingine::model::estimate_elastic_ram_bytes(target_vram + int(parked_tokens), dense_ctx, 3072, false, 0);
-    CHECK(est_total >= actual_bytes + ingine::model::elastic_kv_compaction_scratch_bytes(dense_ctx, 3072, false),
-          "estimate_elastic_ram_bytes must upper-bound populated store + peak compaction scratch");
+        ingine::model::estimate_elastic_ram_bytes(target_vram + int(pop_store.total_parked_tokens()), dense_ctx, 3072, false, 0);
+    CHECK(est_total >= std::uint64_t(live_delta) + ingine::model::elastic_kv_compaction_scratch_bytes(dense_ctx, 3072, false),
+          "estimate_elastic_ram_bytes must upper-bound real live store allocations + peak compaction scratch");
+
+    // (b) Tight-cap pre-mutation refusal: cap holds 7 pages + raw page-8 payload/centroids/IDs,
+    //     NOT page 8's retained hash/bucket/vector overhead. Page 8 MUST fail closed BEFORE mutation!
+    const std::uint64_t raw_one_page =
+        std::uint64_t(packed_sz) + std::uint64_t(cent_sz) * sizeof(std::uint16_t) +
+        std::uint64_t(n_tok_pop) * sizeof(std::int32_t);
+    DeepMetalRamStore probe7(policy_cap);
+    for (int p = 0; p < 7; ++p) {
+      CHECK(probe7.park_page_q4(std::int64_t(p) * n_tok_pop, n_tok_pop, packed_q4, cent_fp16, 0.5, 0.0,
+                                StorageAction::WarmHostRamPark, std::nullopt, false, &disjoint_ids[std::size_t(p)]) == p,
+            "probe 7 pages");
+    }
+    const std::uint64_t tight_cap = probe7.used_ram_bytes() + raw_one_page + 1024ULL;
+    DeepMetalRamStore tight_store(tight_cap);
+    const std::int64_t tight_live_before = g_live_new_bytes.load(std::memory_order_relaxed);
+    for (int p = 0; p < 7; ++p) {
+      CHECK(tight_store.park_page_q4(std::int64_t(p) * n_tok_pop, n_tok_pop, packed_q4, cent_fp16, 0.5, 0.0,
+                                     StorageAction::WarmHostRamPark, std::nullopt, false, &disjoint_ids[std::size_t(p)]) == p,
+            "first 7 pages must park within tight cap");
+    }
+    const std::uint64_t used_after_7 = tight_store.used_ram_bytes();
+    const std::string digest_after_7 = tight_store.index_digest_sha256();
+    const std::int64_t live_after_7_store = g_live_new_bytes.load(std::memory_order_relaxed) - tight_live_before - std::int64_t(digest_after_7.capacity() + 1);
+    CHECK(std::uint64_t(live_after_7_store) <= used_after_7 && used_after_7 <= tight_cap,
+          "7 parked pages stay strictly within tight cap under independent allocation accounting");
+    const std::int64_t live_before_refuse = g_live_new_bytes.load(std::memory_order_relaxed);
+    const int p8_rc = tight_store.park_page_q4(7LL * n_tok_pop, n_tok_pop, packed_q4, cent_fp16, 0.5, 0.0,
+                                               StorageAction::WarmHostRamPark, std::nullopt, false, &disjoint_ids[7]);
+    const std::int64_t live_after_refuse = g_live_new_bytes.load(std::memory_order_relaxed);
+    CHECK(p8_rc == -1, "page 8 exceeding retained cap must be refused cleanly");
+    CHECK(tight_store.page_count() == 7, "refused page 8 must not mutate page_count");
+    CHECK(tight_store.total_parked_tokens() == 7 * n_tok_pop, "refused page 8 must not mutate total_parked_tokens");
+    CHECK(tight_store.used_ram_bytes() == used_after_7, "refused page 8 must not mutate used_ram_bytes");
+    CHECK(tight_store.index_digest_sha256() == digest_after_7, "refused page 8 must not mutate index digest");
+    CHECK(live_after_refuse == live_before_refuse && std::uint64_t(live_after_7_store) <= tight_cap,
+          "refused page 8 must leave live operator-new bytes unchanged and <= tight cap");
+    std::printf("  [OK] counted-alloc cap check: 8-page live_new=%lld B <= used=%llu B <= cap=%llu B; tight refusal clean\n",
+                static_cast<long long>(live_delta), static_cast<unsigned long long>(pop_store.used_ram_bytes()),
+                static_cast<unsigned long long>(policy_cap));
   }
 
-  std::printf("  [OK] test_deep_metal_ram_park_and_0bitdiff_rehydrate (0-bit-diff + 1-bit corruption + populated store bound)\n");
+  std::printf("  [OK] test_deep_metal_ram_park_and_0bitdiff_rehydrate (0-bit-diff + 1-bit corruption + counted-alloc cap bound)\n");
 }
 
 void test_compaction_planner_and_5m_simulation() {

@@ -29,8 +29,9 @@ inline constexpr double kElasticKvRefuseRamFraction = 0.80;
 // Exact storage-geometry constants matching DeepMetalRamStore (thermal_kv_1021.h):
 //   - 8 global full-attention visits x 2 (K, V) x 576 B/row Q4_0 = 9,216 B/tok payload
 //   - 4 sub-blocks/page x 8 visits x 1024 dims x 2 B (FP16) / 256 tok = 256 B/tok fine centroids
-//   - Per-page index/metadata upper bound: 1 KiB coarse FP16 [512] + 1 KiB unique_token_ids (<=256 int32)
-//     + 1 KiB inverted posting entries (<=256 int32) + 4 KiB record/vector/hash-bucket overhead = 7 KiB / 256 tok = 28 B/tok
+//   - Conservative per-token retained index/container/allocator bound: 768 B/tok covers
+//     ParkedPageRecord + pages_ vector growth (2x), unique_token_ids, token_df_ & posting_list_
+//     hash nodes + prime bucket tables + posting vector growth for worst-case 256 disjoint tokens/page.
 inline constexpr std::uint64_t kElasticKvFullVisits = 8ULL;
 inline constexpr std::uint64_t kElasticKvQ4RowBytes = 576ULL;
 inline constexpr std::uint64_t kElasticKvMicroPageTokens = 256ULL;
@@ -42,11 +43,9 @@ inline constexpr std::uint64_t kElasticKvQ4PayloadBytesPerToken =
 inline constexpr std::uint64_t kElasticKvCentroidBytesPerToken =
     ((kElasticKvMicroPageTokens / kElasticKvSubBlockTokens) * kElasticKvFullVisits * kElasticKvDim * 2ULL) /
     kElasticKvMicroPageTokens;  // 256 B/tok
-inline constexpr std::uint64_t kElasticKvIndexMetaBytesPerToken =
-    (kElasticKvCoarseDims * 2ULL + kElasticKvMicroPageTokens * 4ULL * 2ULL + 4096ULL) /
-    kElasticKvMicroPageTokens;  // 28 B/tok
+inline constexpr std::uint64_t kElasticKvIndexMetaBytesPerToken = 768ULL;  // conservative retained containers + allocator
 inline constexpr std::uint64_t kElasticKvParkedBytesPerToken =
-    kElasticKvQ4PayloadBytesPerToken + kElasticKvCentroidBytesPerToken + kElasticKvIndexMetaBytesPerToken;  // 9,500 B/tok
+    kElasticKvQ4PayloadBytesPerToken + kElasticKvCentroidBytesPerToken + kElasticKvIndexMetaBytesPerToken;  // 10,240 B/tok
 
 inline constexpr std::uint64_t kElasticKvRuntimeOverheadBytes = 512ULL << 20;  // 512 MiB rehydration/ledger headroom
 inline constexpr std::uint64_t kElasticKvMinCompactionScratchBytes = 16ULL << 20;  // Pass 1/2 per-page score/park cap

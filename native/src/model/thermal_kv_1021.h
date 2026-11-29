@@ -399,8 +399,15 @@ class DeepMetalRamStore {
 
  private:
   static constexpr std::uint32_t kDefaultMaxPostingDf = 512u;
+  static constexpr std::uint64_t kHashNodeBytesDf = 48ULL;
+  static constexpr std::uint64_t kHashNodeBytesPost = 64ULL;
+  std::uint64_t current_retained_bytes() const noexcept;
+  std::uint64_t project_retained_bytes_after(std::uint64_t add_page_heap_bytes,
+                                             const std::vector<std::int32_t>& uniq_toks) const noexcept;
   std::uint64_t max_ram_bytes_ = kDefaultHostRamCapBytes;
   std::uint64_t used_bytes_ = 0;
+  std::uint64_t page_heap_bytes_ = 0;
+  std::uint64_t posting_vec_cap_bytes_ = 0;
   std::int64_t total_tokens_ = 0;
   std::uint64_t total_sub_blocks_ = 0;
   std::vector<double> bg_k_sum_;     // [kNumFullVisits * kKvDim] streaming causal background K sum

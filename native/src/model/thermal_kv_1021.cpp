@@ -754,6 +754,66 @@ DeepMetalRamStore::DeepMetalRamStore(std::uint64_t max_ram_bytes)
       bg_k_sum_(std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0.0),
       bg_k_sq_sum_(std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0.0) {}
 
+std::uint64_t DeepMetalRamStore::current_retained_bytes() const noexcept {
+  const std::uint64_t pages_vec = std::uint64_t(pages_.capacity()) * sizeof(ParkedPageRecord);
+  const std::uint64_t df_bytes =
+      std::uint64_t(token_df_.size()) * kHashNodeBytesDf +
+      std::uint64_t(token_df_.bucket_count()) * sizeof(void*);
+  const std::uint64_t post_bytes =
+      std::uint64_t(posting_list_.size()) * kHashNodeBytesPost +
+      std::uint64_t(posting_list_.bucket_count()) * sizeof(void*) +
+      posting_vec_cap_bytes_;
+  return pages_vec + page_heap_bytes_ + df_bytes + post_bytes;
+}
+
+std::uint64_t DeepMetalRamStore::project_retained_bytes_after(
+    std::uint64_t add_page_heap_bytes, const std::vector<std::int32_t>& uniq_toks) const noexcept {
+  const std::size_t next_pages_cap =
+      (pages_.size() == pages_.capacity()) ? std::max<std::size_t>(1, pages_.capacity() * 2) : pages_.capacity();
+  const std::uint64_t proj_pages_vec = std::uint64_t(next_pages_cap) * sizeof(ParkedPageRecord);
+
+  std::size_t new_df_keys = 0;
+  std::size_t new_post_keys = 0;
+  std::uint64_t add_post_vec_bytes = 0;
+  for (std::int32_t tid : uniq_toks) {
+    auto it = token_df_.find(tid);
+    if (it == token_df_.end()) {
+      ++new_df_keys;
+      ++new_post_keys;
+      add_post_vec_bytes += 16ULL;  // conservative initial vector allocation for 1 int32
+    } else if (it->second < kDefaultMaxPostingDf) {
+      auto pit = posting_list_.find(tid);
+      if (pit == posting_list_.end()) {
+        ++new_post_keys;
+        add_post_vec_bytes += 16ULL;
+      } else if (pit->second.size() == pit->second.capacity()) {
+        const std::size_t old_cap = pit->second.capacity();
+        const std::size_t next_cap = std::max<std::size_t>(1, old_cap * 2);
+        add_post_vec_bytes += std::uint64_t(next_cap - old_cap) * sizeof(std::int32_t);
+      }
+    }
+  }
+  const std::size_t next_df_size = token_df_.size() + new_df_keys;
+  const std::size_t cur_df_bkt = token_df_.bucket_count();
+  const std::size_t next_df_bkt =
+      (next_df_size > cur_df_bkt || (cur_df_bkt == 0 && next_df_size > 0))
+          ? std::max<std::size_t>(17, std::max<std::size_t>(cur_df_bkt * 3, next_df_size * 3))
+          : cur_df_bkt;
+  const std::size_t next_post_size = posting_list_.size() + new_post_keys;
+  const std::size_t cur_post_bkt = posting_list_.bucket_count();
+  const std::size_t next_post_bkt =
+      (next_post_size > cur_post_bkt || (cur_post_bkt == 0 && next_post_size > 0))
+          ? std::max<std::size_t>(17, std::max<std::size_t>(cur_post_bkt * 3, next_post_size * 3))
+          : cur_post_bkt;
+
+  const std::uint64_t proj_df =
+      std::uint64_t(next_df_size) * kHashNodeBytesDf + std::uint64_t(next_df_bkt) * sizeof(void*);
+  const std::uint64_t proj_post =
+      std::uint64_t(next_post_size) * kHashNodeBytesPost + std::uint64_t(next_post_bkt) * sizeof(void*) +
+      posting_vec_cap_bytes_ + add_post_vec_bytes;
+  return proj_pages_vec + page_heap_bytes_ + add_page_heap_bytes + proj_df + proj_post;
+}
+
 int DeepMetalRamStore::park_page_f32(std::int64_t logical_start, int n_tokens,
                                      const std::array<const float*, kNumFullVisits>& k_f32,
                                      const std::array<const float*, kNumFullVisits>& v_f32, double thermal_score,
@@ -814,11 +874,13 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
     std::sort(uniq_toks.begin(), uniq_toks.end());
     uniq_toks.erase(std::unique(uniq_toks.begin(), uniq_toks.end()), uniq_toks.end());
   }
-  const std::uint64_t add_bytes = std::uint64_t(packed_q4_kv.size()) +
-                                  std::uint64_t(k_centroid_fp16.size()) * sizeof(std::uint16_t) +
-                                  std::uint64_t(uniq_toks.size()) * sizeof(std::int32_t);
-  if (used_bytes_ + add_bytes > max_ram_bytes_) {
-    return -1;  // fail-closed: Host-RAM Deep-Metal cap exceeded
+  const std::uint64_t routing_heap =
+      (routing_tag.has_value() && routing_tag->size() > 15) ? std::uint64_t(routing_tag->capacity() + 1) : 0ULL;
+  const std::uint64_t add_page_heap = std::uint64_t(packed_q4_kv.size()) +
+                                      std::uint64_t(k_centroid_fp16.size()) * sizeof(std::uint16_t) +
+                                      std::uint64_t(uniq_toks.size()) * sizeof(std::int32_t) + routing_heap;
+  if (project_retained_bytes_after(add_page_heap, uniq_toks) > max_ram_bytes_) {
+    return -1;  // fail-closed BEFORE mutation: conservative retained Host-RAM cap exceeded
   }
   ParkedPageRecord rec;
   rec.page_id = int(pages_.size());
@@ -857,14 +919,31 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
   for (std::int32_t tid : rec.unique_token_ids) {
     const std::uint32_t df = ++token_df_[tid];
     if (df <= kDefaultMaxPostingDf) {
-      posting_list_[tid].push_back(rec.page_id);
+      auto& pv = posting_list_[tid];
+      const std::size_t old_cap = pv.capacity();
+      pv.push_back(rec.page_id);
+      const std::size_t new_cap = pv.capacity();
+      if (new_cap > old_cap) {
+        posting_vec_cap_bytes_ += std::uint64_t(new_cap - old_cap) * sizeof(std::int32_t);
+      }
     } else if (df == kDefaultMaxPostingDf + 1u) {
-      posting_list_.erase(tid);  // prune stopwords so inverted index stays O(MB) at 100K+ pages
+      auto pit = posting_list_.find(tid);
+      if (pit != posting_list_.end()) {
+        const std::uint64_t drop_b = std::uint64_t(pit->second.capacity()) * sizeof(std::int32_t);
+        posting_vec_cap_bytes_ = (posting_vec_cap_bytes_ >= drop_b) ? (posting_vec_cap_bytes_ - drop_b) : 0ULL;
+        posting_list_.erase(pit);  // prune stopwords so inverted index stays O(MB) at 100K+ pages
+      }
     }
   }
 
+  const std::uint64_t rec_heap =
+      std::uint64_t(rec.q4_kv_payload.capacity()) +
+      std::uint64_t(rec.k_centroid_fp16.capacity()) * sizeof(std::uint16_t) +
+      std::uint64_t(rec.unique_token_ids.capacity()) * sizeof(std::int32_t) +
+      ((rec.routing_tag.has_value() && rec.routing_tag->size() > 15) ? std::uint64_t(rec.routing_tag->capacity() + 1) : 0ULL);
   pages_.push_back(std::move(rec));
-  used_bytes_ += add_bytes;
+  page_heap_bytes_ += rec_heap;
+  used_bytes_ = current_retained_bytes();
   total_tokens_ += n_tokens;
   return pages_.back().page_id;
 }
@@ -887,9 +966,9 @@ int DeepMetalRamStore::park_text_chunk_bm25(std::int64_t logical_start, int n_to
     tf.emplace_back(tid, cnt);
     i = j;
   }
-  const std::uint64_t add_bytes = std::uint64_t(uniq_toks.size()) * sizeof(std::int32_t) +
-                                  std::uint64_t(tf.size()) * sizeof(std::pair<std::int32_t, std::uint16_t>);
-  if (used_bytes_ + add_bytes > max_ram_bytes_) return -1;
+  const std::uint64_t add_page_heap = std::uint64_t(uniq_toks.capacity()) * sizeof(std::int32_t) +
+                                      std::uint64_t(tf.capacity()) * sizeof(std::pair<std::int32_t, std::uint16_t>);
+  if (project_retained_bytes_after(add_page_heap, uniq_toks) > max_ram_bytes_) return -1;
 
   ParkedPageRecord rec;
   rec.page_id = int(pages_.size());
@@ -903,13 +982,28 @@ int DeepMetalRamStore::park_text_chunk_bm25(std::int64_t logical_start, int n_to
   for (std::int32_t tid : rec.unique_token_ids) {
     const std::uint32_t df = ++token_df_[tid];
     if (df <= kDefaultMaxPostingDf) {
-      posting_list_[tid].push_back(rec.page_id);
+      auto& pv = posting_list_[tid];
+      const std::size_t old_cap = pv.capacity();
+      pv.push_back(rec.page_id);
+      const std::size_t new_cap = pv.capacity();
+      if (new_cap > old_cap) {
+        posting_vec_cap_bytes_ += std::uint64_t(new_cap - old_cap) * sizeof(std::int32_t);
+      }
     } else if (df == kDefaultMaxPostingDf + 1u) {
-      posting_list_.erase(tid);
+      auto pit = posting_list_.find(tid);
+      if (pit != posting_list_.end()) {
+        const std::uint64_t drop_b = std::uint64_t(pit->second.capacity()) * sizeof(std::int32_t);
+        posting_vec_cap_bytes_ = (posting_vec_cap_bytes_ >= drop_b) ? (posting_vec_cap_bytes_ - drop_b) : 0ULL;
+        posting_list_.erase(pit);
+      }
     }
   }
+  const std::uint64_t rec_heap =
+      std::uint64_t(rec.unique_token_ids.capacity()) * sizeof(std::int32_t) +
+      std::uint64_t(rec.token_tf.capacity()) * sizeof(std::pair<std::int32_t, std::uint16_t>);
   pages_.push_back(std::move(rec));
-  used_bytes_ += add_bytes;
+  page_heap_bytes_ += rec_heap;
+  used_bytes_ = current_retained_bytes();
   total_tokens_ += n_tokens;
   return pages_.back().page_id;
 }
@@ -1484,7 +1578,10 @@ std::string DeepMetalRamStore::index_digest_sha256() const {
 
 void DeepMetalRamStore::clear() {
   pages_.clear();
+  pages_.shrink_to_fit();
   used_bytes_ = 0;
+  page_heap_bytes_ = 0;
+  posting_vec_cap_bytes_ = 0;
   total_tokens_ = 0;
   total_sub_blocks_ = 0;
   token_df_.clear();

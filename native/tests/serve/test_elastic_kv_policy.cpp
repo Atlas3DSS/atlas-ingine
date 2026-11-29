@@ -184,12 +184,12 @@ int main() {
     CHECK(adm_long_out.error.find("max output tokens") != std::string::npos);
   }
 
-  // 12. Storage-geometry constants: Q4_0 payload (9216) + fine centroids (256) + index/meta >= 9472 B/tok.
+  // 12. Storage-geometry constants: Q4_0 payload (9216) + fine centroids (256) + conservative retained index/container bound.
   {
     CHECK(kElasticKvQ4PayloadBytesPerToken == 9216ULL);
     CHECK(kElasticKvCentroidBytesPerToken == 256ULL);
     CHECK(kElasticKvParkedBytesPerToken >= kElasticKvQ4PayloadBytesPerToken + kElasticKvCentroidBytesPerToken);
-    CHECK(kElasticKvParkedBytesPerToken == 9500ULL);
+    CHECK(kElasticKvParkedBytesPerToken == 10240ULL);
   }
 
   // 13. Real cgroup2 hierarchy resolution: leaf limit, tighter ancestor slice limit, and exhausted limit (0 headroom
