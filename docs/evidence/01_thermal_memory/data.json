@@ -1,7 +1,7 @@
 {
   "section": "01_thermal_memory",
   "improvement": "retaining & recovering evidence beyond active GPU working set",
-  "built_utc": "2026-11-29T17:20:42Z",
+  "built_utc": "2026-11-29T20:27:47Z",
   "sources": [
     {
       "id": "S1",
@@ -9,7 +9,7 @@
       "sha256": "006cb941d322f4e72b9c3f1a10403342e18396131905939e04e8c6a5f8ebb3e7",
       "attestation": null,
       "what": "engine README, results text",
-      "commit": "df3509471bacbd01ffe0764a6003e9bb81fbd164"
+      "commit": "ceb09de9f6f7c7e437e177f9321bed44207466ba"
     },
     {
       "id": "S2",
@@ -17,7 +17,7 @@
       "sha256": "ac640b5994699c2c1911ede40305091f25f6e5065313eb2cedfbcae79da2a459",
       "attestation": null,
       "what": "Series A ladder report",
-      "commit": "df3509471bacbd01ffe0764a6003e9bb81fbd164"
+      "commit": "ceb09de9f6f7c7e437e177f9321bed44207466ba"
     },
     {
       "id": "S3",
@@ -93,10 +93,10 @@
     },
     {
       "id": "S12",
-      "path": "<results>/ten_year_2m_1033/series_c_attempt_ledger.json",
-      "sha256": "6e9ab2ee36cdae9a81344ede4d2b7f92b46c9d375dd08ad381d9fe5b47ba88e5",
+      "path": "<results>/five_improvements_pack_1060/01_thermal_memory/attempt_ledger_as_checked.json",
+      "sha256": "db5a0b9b1ab5e9284af9e2f0029b92a04f7c45fc1cb9940372ffd1770129c695",
       "attestation": null,
-      "what": "Series C attempt ledger (live file)",
+      "what": "Series C attempt ledger, fields as checked",
       "commit": "ab6a10c0"
     },
     {
@@ -298,6 +298,86 @@
       "attestation": null,
       "what": "four-V100 dense run server log",
       "commit": "2528f73"
+    },
+    {
+      "id": "S38",
+      "path": "<results>/v100_dense_decode_967/tddt/run1_T_thermal.json",
+      "sha256": "a836bf0bb41b2ad487748c087b6da55af1d5daf16d7088ada3b6a26670d5ae94",
+      "attestation": "att-400ed505",
+      "what": "one-V100 bounded run 1 result",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S39",
+      "path": "<results>/v100_dense_decode_967/tddt/run2_D_dense.json",
+      "sha256": "82469329a3d9ba3430d8d9b6acca7c03207b53105057f3341305612f73617f26",
+      "attestation": "att-400ed505",
+      "what": "one-V100 dense run 1 result",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S40",
+      "path": "<results>/v100_dense_decode_967/tddt/run3_D_dense.json",
+      "sha256": "3462d7f597bdeaee042ba3c3d611db52e2395552cb189fc19be90b12310a40e0",
+      "attestation": "att-400ed505",
+      "what": "one-V100 dense run 2 result",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S41",
+      "path": "<results>/v100_dense_decode_967/tddt/run4_T_thermal.json",
+      "sha256": "5857630d95b6082b69105e0df32011e50e3e91724b25ccf3a37b6e46e11eab90",
+      "attestation": "att-400ed505",
+      "what": "one-V100 bounded run 2 result",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S42",
+      "path": "<results>/v100_dense_decode_967/tddt/tddt_summary.json",
+      "sha256": "3bd39ff0734f4fb3573e9802f78f07f4763f71882f9db6e753454cc3b0656114",
+      "attestation": "att-400ed505",
+      "what": "one-V100 series summary, four runs",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S43",
+      "path": "<results>/v100_dense_decode_967/tddt/meta.env",
+      "sha256": "c2fe6650f3b681adb877c801fc5a47538fb6119ad8dce985c932410d71b40188",
+      "attestation": null,
+      "what": "one-V100 series run settings",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S44",
+      "path": "<results>/v100_dense_decode_967/tddt/gpu_admission.txt",
+      "sha256": "f1a659511cae68daa6badd8db92e74aacd1f78c68b194ab3a628550d9183ff17",
+      "attestation": null,
+      "what": "one-V100 series card state before",
+      "commit": null
+    },
+    {
+      "id": "S45",
+      "path": "<results>/v100_dense_decode_967/tddt/tddt_run.log",
+      "sha256": "9e5e0a742919e8d904b3688f2d3ef951d1303a1f34282ee7346d12c846a06e64",
+      "attestation": null,
+      "what": "one-V100 series run order log",
+      "commit": null
+    },
+    {
+      "id": "S46",
+      "path": "<results>/v100_dense_decode_967/make_dev_pack_967.py",
+      "sha256": "159038bdc883fc80eba75ac3c98aff2653243ae5e960e08d5559d999d9d4bc74",
+      "attestation": null,
+      "what": "one-V100 series question pack script",
+      "commit": null
+    },
+    {
+      "id": "S47",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/q967/all_lengths_rescore.json",
+      "sha256": "51c89f565b290f9892a3b38d005dbb3a869f7081e8e0b22d1583c07d8608ccbc",
+      "attestation": null,
+      "what": "one-V100 series, second reviewer's re-score",
+      "commit": null
     }
   ],
   "metrics": [
@@ -2745,19 +2825,1164 @@
       "status": "PENDING"
     },
     {
-      "id": "M134",
-      "label": "One Tesla V100, same program and probe: bounded window and dense decode at 131K to 655K (two runs each)",
-      "value": null,
+      "id": "M135",
+      "label": "One V100 bounded-window decode at 131K, run 1 / run 2",
+      "value": "70.46 / 70.51",
       "unit": "tok/s",
-      "source": null,
-      "locator": "no final result file in results/v100_dense_decode_967/",
+      "source": "S42",
+      "locator": "run1_T_thermal.131072.decode_tok_per_s, run4_T_thermal.131072.decode_tok_per_s",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "PENDING #967",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
       "caveats": [
-        "only a smoke-test file and run scripts are in the folder"
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over its active window of 63,488 tokens after bringing back 8 pages, not over 131,072 tokens",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
       ],
-      "status": "PENDING"
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M136",
+      "label": "One V100 dense decode at 131K, run 1 / run 2",
+      "value": "54.90 / 54.84",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run2_D_dense.131072.decode_tok_per_s, run3_D_dense.131072.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over all 131,072 tokens on the card",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M137",
+      "label": "One V100 bounded-window answers at 131K, run 1 / run 2",
+      "value": "24 / 24",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run1_T_thermal.131072.passed, run4_T_thermal.131072.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M138",
+      "label": "One V100 dense answers at 131K, run 1 / run 2",
+      "value": "24 / 24",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run2_D_dense.131072.passed, run3_D_dense.131072.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M139",
+      "label": "One V100 decode rate at 131K, bounded window over dense (answers: bounded 24 of 24, dense 24 of 24)",
+      "value": "1.28",
+      "unit": "ratio",
+      "source": "S42",
+      "locator": "decode_tok_per_s at 131072 in the four runs",
+      "kind": "derived",
+      "derivation": "mean of the two bounded runs / mean of the two dense runs (M135, M136)",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "answers at this length: bounded window 24 of 24, dense 24 of 24, in both runs of each (M137, M138)",
+        "the ratio grows with length because the dense rate falls; the bounded window's rate follows how full its window is, not the context length",
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M140",
+      "label": "One V100 bounded window: tokens on the card during the decode probe at 131K",
+      "value": 63488,
+      "unit": "tokens",
+      "source": "S42",
+      "locator": "run1_T_thermal.131072.active_len_post_rehydrate",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "window limit 65,536 tokens, compacted down to 32,768",
+        "after bringing back 8 pages",
+        "same in both runs",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M141",
+      "label": "One V100 bounded window: host RAM holding parked pages at 131K",
+      "value": 0.54,
+      "unit": "GiB",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.131072.parked_ram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "240 parked pages",
+        "same in both runs",
+        "dense arm: 0 at every length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M142",
+      "label": "One V100 bounded-window decode at 262K, run 1 / run 2",
+      "value": "72.91 / 73.00",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run1_T_thermal.262144.decode_tok_per_s, run4_T_thermal.262144.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over its active window of 55,296 tokens after bringing back 8 pages, not over 262,144 tokens",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M143",
+      "label": "One V100 dense decode at 262K, run 1 / run 2",
+      "value": "38.47 / 38.40",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run2_D_dense.262144.decode_tok_per_s, run3_D_dense.262144.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over all 262,144 tokens on the card",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M144",
+      "label": "One V100 bounded-window answers at 262K, run 1 / run 2",
+      "value": "23 / 23",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run1_T_thermal.262144.passed, run4_T_thermal.262144.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M145",
+      "label": "One V100 dense answers at 262K, run 1 / run 2",
+      "value": "24 / 24",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run2_D_dense.262144.passed, run3_D_dense.262144.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M146",
+      "label": "One V100 decode rate at 262K, bounded window over dense (answers: bounded 23 of 24, dense 24 of 24)",
+      "value": "1.90",
+      "unit": "ratio",
+      "source": "S42",
+      "locator": "decode_tok_per_s at 262144 in the four runs",
+      "kind": "derived",
+      "derivation": "mean of the two bounded runs / mean of the two dense runs (M142, M143)",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "answers at this length: bounded window 23 of 24, dense 24 of 24, in both runs of each (M144, M145)",
+        "the ratio grows with length because the dense rate falls; the bounded window's rate follows how full its window is, not the context length",
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M147",
+      "label": "One V100 bounded window: tokens on the card during the decode probe at 262K",
+      "value": 55296,
+      "unit": "tokens",
+      "source": "S42",
+      "locator": "run1_T_thermal.262144.active_len_post_rehydrate",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "window limit 65,536 tokens, compacted down to 32,768",
+        "after bringing back 8 pages",
+        "same in both runs",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M148",
+      "label": "One V100 bounded window: host RAM holding parked pages at 262K",
+      "value": 1.69,
+      "unit": "GiB",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.262144.parked_ram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "749 parked pages",
+        "same in both runs",
+        "dense arm: 0 at every length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M149",
+      "label": "One V100 bounded-window decode at 393K, run 1 / run 2",
+      "value": "75.46 / 75.40",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run1_T_thermal.393216.decode_tok_per_s, run4_T_thermal.393216.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over its active window of 47,104 tokens after bringing back 8 pages, not over 393,216 tokens",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M150",
+      "label": "One V100 dense decode at 393K, run 1 / run 2",
+      "value": "29.62 / 29.59",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run2_D_dense.393216.decode_tok_per_s, run3_D_dense.393216.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over all 393,216 tokens on the card",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M151",
+      "label": "One V100 bounded-window answers at 393K, run 1 / run 2",
+      "value": "20 / 20",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run1_T_thermal.393216.passed, run4_T_thermal.393216.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M152",
+      "label": "One V100 dense answers at 393K, run 1 / run 2",
+      "value": "24 / 24",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run2_D_dense.393216.passed, run3_D_dense.393216.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M153",
+      "label": "One V100 decode rate at 393K, bounded window over dense (answers: bounded 20 of 24, dense 24 of 24)",
+      "value": "2.55",
+      "unit": "ratio",
+      "source": "S42",
+      "locator": "decode_tok_per_s at 393216 in the four runs",
+      "kind": "derived",
+      "derivation": "mean of the two bounded runs / mean of the two dense runs (M149, M150)",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "answers at this length: bounded window 20 of 24, dense 24 of 24, in both runs of each (M151, M152)",
+        "the ratio grows with length because the dense rate falls; the bounded window's rate follows how full its window is, not the context length",
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M154",
+      "label": "One V100 bounded window: tokens on the card during the decode probe at 393K",
+      "value": 47104,
+      "unit": "tokens",
+      "source": "S42",
+      "locator": "run1_T_thermal.393216.active_len_post_rehydrate",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "window limit 65,536 tokens, compacted down to 32,768",
+        "after bringing back 8 pages",
+        "same in both runs",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M155",
+      "label": "One V100 bounded window: host RAM holding parked pages at 393K",
+      "value": 2.84,
+      "unit": "GiB",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.393216.parked_ram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "1,258 parked pages",
+        "same in both runs",
+        "dense arm: 0 at every length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M156",
+      "label": "One V100 bounded-window decode at 524K, run 1 / run 2",
+      "value": "78.65 / 78.43",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run1_T_thermal.524288.decode_tok_per_s, run4_T_thermal.524288.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over its active window of 38,912 tokens after bringing back 8 pages, not over 524,288 tokens",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M157",
+      "label": "One V100 dense decode at 524K, run 1 / run 2",
+      "value": "24.04 / 24.02",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run2_D_dense.524288.decode_tok_per_s, run3_D_dense.524288.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over all 524,288 tokens on the card",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M158",
+      "label": "One V100 bounded-window answers at 524K, run 1 / run 2",
+      "value": "22 / 22",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run1_T_thermal.524288.passed, run4_T_thermal.524288.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M159",
+      "label": "One V100 dense answers at 524K, run 1 / run 2",
+      "value": "24 / 24",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run2_D_dense.524288.passed, run3_D_dense.524288.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M160",
+      "label": "One V100 decode rate at 524K, bounded window over dense (answers: bounded 22 of 24, dense 24 of 24)",
+      "value": "3.27",
+      "unit": "ratio",
+      "source": "S42",
+      "locator": "decode_tok_per_s at 524288 in the four runs",
+      "kind": "derived",
+      "derivation": "mean of the two bounded runs / mean of the two dense runs (M156, M157)",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "answers at this length: bounded window 22 of 24, dense 24 of 24, in both runs of each (M158, M159)",
+        "the ratio grows with length because the dense rate falls; the bounded window's rate follows how full its window is, not the context length",
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M161",
+      "label": "One V100 bounded window: tokens on the card during the decode probe at 524K",
+      "value": 38912,
+      "unit": "tokens",
+      "source": "S42",
+      "locator": "run1_T_thermal.524288.active_len_post_rehydrate",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "window limit 65,536 tokens, compacted down to 32,768",
+        "after bringing back 8 pages",
+        "same in both runs",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M162",
+      "label": "One V100 bounded window: host RAM holding parked pages at 524K",
+      "value": 3.99,
+      "unit": "GiB",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.524288.parked_ram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "1,768 parked pages",
+        "same in both runs",
+        "dense arm: 0 at every length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M163",
+      "label": "One V100 bounded-window decode at 655K, run 1 / run 2",
+      "value": "69.68 / 69.77",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run1_T_thermal.655360.decode_tok_per_s, run4_T_thermal.655360.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over its active window of 65,536 tokens after bringing back 8 pages, not over 655,360 tokens",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M164",
+      "label": "One V100 dense decode at 655K, run 1 / run 2",
+      "value": "20.27 / 20.20",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "run2_D_dense.655360.decode_tok_per_s, run3_D_dense.655360.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "decoded over all 655,360 tokens on the card",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M165",
+      "label": "One V100 bounded-window answers at 655K, run 1 / run 2",
+      "value": "23 / 23",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run1_T_thermal.655360.passed, run4_T_thermal.655360.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M166",
+      "label": "One V100 dense answers at 655K, run 1 / run 2",
+      "value": "24 / 24",
+      "unit": "correct answers of 24",
+      "source": "S42",
+      "locator": "run2_D_dense.655360.passed, run3_D_dense.655360.passed",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M167",
+      "label": "One V100 decode rate at 655K, bounded window over dense (answers: bounded 23 of 24, dense 24 of 24)",
+      "value": "3.45",
+      "unit": "ratio",
+      "source": "S42",
+      "locator": "decode_tok_per_s at 655360 in the four runs",
+      "kind": "derived",
+      "derivation": "mean of the two bounded runs / mean of the two dense runs (M163, M164)",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "answers at this length: bounded window 23 of 24, dense 24 of 24, in both runs of each (M165, M166)",
+        "the ratio grows with length because the dense rate falls; the bounded window's rate follows how full its window is, not the context length",
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M168",
+      "label": "One V100 bounded window: tokens on the card during the decode probe at 655K",
+      "value": 65536,
+      "unit": "tokens",
+      "source": "S42",
+      "locator": "run1_T_thermal.655360.active_len_post_rehydrate",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "window limit 65,536 tokens, compacted down to 32,768",
+        "after bringing back 8 pages",
+        "same in both runs",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M169",
+      "label": "One V100 bounded window: host RAM holding parked pages at 655K",
+      "value": 4.84,
+      "unit": "GiB",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.655360.parked_ram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "2,142 parked pages",
+        "same in both runs",
+        "dense arm: 0 at every length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M170",
+      "label": "One V100 bounded-window answers at 131K / 262K / 393K / 524K / 655K, and total",
+      "value": "24 / 23 / 20 / 22 / 23 = 112 of 120",
+      "unit": "correct answers",
+      "source": "S42",
+      "locator": "run1_T_thermal.<length>.passed; run4_T_thermal the same",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "both runs give the same answers on all 120 questions",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M171",
+      "label": "One V100 dense answers at 131K / 262K / 393K / 524K / 655K, and total",
+      "value": "24 / 24 / 24 / 24 / 24 = 120 of 120",
+      "unit": "correct answers",
+      "source": "S42",
+      "locator": "run2_D_dense.<length>.passed; run3_D_dense the same",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "both runs give the same answers on all 120 questions",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M172",
+      "label": "One V100 bounded-window misses by question family (exact / dead-end / multi-hop)",
+      "value": "1 / 0 / 7",
+      "unit": "missed answers of 120",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.probes[].passed, .family",
+      "kind": "derived",
+      "derivation": "count of probes with passed = false, by family",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one exact-record question at 524K (answer given 11543)",
+        "Series A: 0 exact-record misses of 540; Series C sealed set: 0 on the 7 cards in this section",
+        "multi-hop questions need three separate memos",
+        "the dense arm misses none",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M173",
+      "label": "One V100: questions answered identically in the two runs of an arm (bounded / dense)",
+      "value": "120 of 120 / 120 of 120",
+      "unit": "questions",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.probes[].generated, .passed, .rehydrated_logical_starts in the two runs of each arm",
+      "kind": "derived",
+      "derivation": "count of questions equal on all three fields",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "same text, same grade, same pages brought back",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M174",
+      "label": "One V100 dense arm: length-runs with no parked page, no compaction, no page brought back, and every token on the card",
+      "value": "10 of 10",
+      "unit": "length-runs",
+      "source": "S39",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>: parked_ram_pages, compactions_done, probes[].rehydrated_pages, standalone_decode_probe.active_len_post_rehydrate; run3_D_dense the same",
+      "kind": "derived",
+      "derivation": "count over five lengths in each of the two dense runs",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M175",
+      "label": "One V100 bounded window: prefill time for 655,360 tokens, run 1 / run 2",
+      "value": "332.07 / 332.06",
+      "unit": "s",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.prefill_seconds; run4_T_thermal the same key",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "compaction time is recorded separately and is not in this figure",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M176",
+      "label": "One V100 bounded window: compaction time while taking in 655,360 tokens, run 1 / run 2",
+      "value": "69.77 / 71.44",
+      "unit": "s",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.compaction_seconds; run4_T_thermal the same key",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "17 compactions",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M177",
+      "label": "One V100 bounded window: rate taking in 655,360 tokens, compaction counted, run 1 / run 2",
+      "value": "1630.9 / 1624.2",
+      "unit": "tok/s",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.prefill_seconds, .compaction_seconds",
+      "kind": "derived",
+      "derivation": "655,360 / (prefill seconds + compaction seconds) (M175, M176)",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "401.8 s and 403.5 s in all",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M178",
+      "label": "One V100 dense: prefill rate for 655,360 tokens, run 1 / run 2",
+      "value": "662.2 / 662.2",
+      "unit": "tok/s",
+      "source": "S39",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.prefill_tok_per_s; run3_D_dense the same key",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "989.68 s and 989.69 s",
+        "no compaction in the dense arm",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M179",
+      "label": "One V100: rate taking in 655,360 tokens, bounded window over dense, compaction counted, run 1 / run 2",
+      "value": "2.46 / 2.45",
+      "unit": "ratio",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.prefill_seconds, .compaction_seconds in the four runs",
+      "kind": "derived",
+      "derivation": "each bounded run's rate with compaction counted / mean dense prefill rate (M177, M178)",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "answers over the five lengths: bounded window 112 of 120, dense 120 of 120 (M170, M171)",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M180",
+      "label": "One V100: prefill rate alone, bounded window over dense (compaction left out)",
+      "value": 2.98,
+      "unit": "ratio",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.prefill_tok_per_s in the four runs",
+      "kind": "derived",
+      "derivation": "mean bounded prefill rate / mean dense prefill rate",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "leaves out 69.8 s and 71.4 s of compaction; with it counted the ratio is 2.46 and 2.45 (M179)",
+        "bounded prefill rate 1973.6 and 1973.6 tok/s",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M181",
+      "label": "One V100: time for the whole test arm, bounded window run 1 / run 2, dense run 1 / run 2",
+      "value": "663.2 / 671.9, 1750.0 / 1828.9",
+      "unit": "s",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.arm_seconds in the four runs",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "prefill, 120 questions, five decode probes and the state hashes; not a throughput figure",
+        "the two dense runs differ by 4.5 % with the same prefill time",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M182",
+      "label": "One V100: time for the whole test arm, dense over bounded window, lowest to highest pairing",
+      "value": "2.60 to 2.76",
+      "unit": "ratio",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.arm_seconds in the four runs",
+      "kind": "derived",
+      "derivation": "shortest dense arm / longest bounded arm, and longest dense arm / shortest bounded arm (M181)",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "time for the whole test arm, not a throughput figure",
+        "answers over the five lengths: bounded window 112 of 120, dense 120 of 120",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M183",
+      "label": "One V100 dense arm sized for 720,896 tokens: GPU memory in use at every length",
+      "value": 28.95,
+      "unit": "GiB",
+      "source": "S42",
+      "locator": "run2_D_dense.<length>.measured_gpu_used_vram_gib; run3_D_dense the same",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "the same at 131K as at 655K: memory for 726,016 tokens is allocated at the start",
+        "card total 32,768 MiB",
+        "no failed run at a longer length is on record",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M184",
+      "label": "One V100 bounded window: GPU memory in use at every length",
+      "value": 18.95,
+      "unit": "GiB",
+      "source": "S42",
+      "locator": "run1_T_thermal.<length>.measured_gpu_used_vram_gib; run4_T_thermal the same",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "plus parked pages in host RAM: 0.54 GiB at 131K to 4.84 GiB at 655K (M141 to M169)",
+        "window limit 65,536 tokens",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M185",
+      "label": "One V100 dense decode change, 131K to 655K",
+      "value": -63.1,
+      "unit": "%",
+      "source": "S42",
+      "locator": "decode_tok_per_s at 131072 and 655360 in the two dense runs",
+      "kind": "derived",
+      "derivation": "(mean dense rate at 655K / mean dense rate at 131K - 1) x 100",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M186",
+      "label": "One V100 bounded-window decode, lowest and highest of the ten probes",
+      "value": "69.68 to 78.65",
+      "unit": "tok/s",
+      "source": "S42",
+      "locator": "decode_tok_per_s in the two bounded runs",
+      "kind": "derived",
+      "derivation": "minimum and maximum over five lengths and two runs",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "lowest at 655K, where the window held 65,536 tokens; highest at 524K, where it held 38,912",
+        "the rate follows how full the window is, not the context length",
+        "decode probe: 128 tokens after 4 warm-up tokens, one prompt per length",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M187",
+      "label": "One V100: largest difference between the two runs of an arm in decode rate (bounded / dense)",
+      "value": "0.28 / 0.31",
+      "unit": "%",
+      "source": "S42",
+      "locator": "decode_tok_per_s in the four runs",
+      "kind": "derived",
+      "derivation": "largest |run 1 - run 2| / mean of the two, over the five lengths",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M188",
+      "label": "One V100 series: run order and start times",
+      "value": "run1_T_thermal 08:48 · run2_D_dense 09:01 · run3_D_dense 09:33 · run4_T_thermal 10:05",
+      "unit": "text",
+      "source": "S45",
+      "locator": "START lines",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "log hashed before its last line was written; the hash of the earlier lines matches result.sha256",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M189",
+      "label": "One V100 bounded window: page checksum checks passed / failed, run 1 and run 2",
+      "value": "744 / 0 and 744 / 0",
+      "unit": "checks",
+      "source": "S38",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.crc_checks_passed, .crc_checks_failed; run4_T_thermal the same keys",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M190",
+      "label": "One V100 series: answers where the second reviewer's re-score agrees with the grade stored in the run file",
+      "value": "480 of 480",
+      "unit": "answers",
+      "source": "S47",
+      "locator": "runs.<run>.lengths.<length>.probes[].ok against arms.<arm>.checkpoints.<length>.probes[].passed in the four run files",
+      "kind": "derived",
+      "derivation": "count over four runs, five lengths and 24 questions",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET",
+      "caveats": [
+        "re-scored with the frozen scorer's grading function on the same question pack",
+        "a second reviewer on the same project; no outside reproduction",
+        "one Tesla V100 (32 GB)",
+        "fresh development question pack, not sealed (seed 20261129967)",
+        "two runs per arm, in the order bounded, dense, dense, bounded",
+        "dense = the same program with the window set to 720,896 tokens, so no page is ever parked",
+        "a measured comparison on one card"
+      ],
+      "status": "VERIFIED"
     }
   ],
   "pending": [
@@ -2792,11 +4017,6 @@
       "why": "run in progress"
     },
     {
-      "item": "One-card Tesla V100 decode series, bounded window against dense, order T, D, D, T",
-      "work_item": "#967",
-      "why": "run in progress; smoke file only"
-    },
-    {
       "item": "Series C rows for cards not yet re-graded (L40S, EXL3 cards, H100)",
       "work_item": "#1033",
       "why": "runs not closed out"
@@ -2807,9 +4027,9 @@
       "why": "not published yet"
     },
     {
-      "item": "Dense decode series on the same single card as a bounded row at 262K, 1M, 2M, 5M",
+      "item": "Dense decode on one card, same program, at 1M, 2M and 5M",
       "work_item": "#967",
-      "why": "not measured"
+      "why": "dense arm on one card ran to 655K"
     }
   ],
   "brief_vs_source": [
@@ -2847,6 +4067,26 @@
       "brief": "H256 outlier stress test labelled synthetic",
       "source": "the program generates its vectors with std::mt19937_64; it opens no file",
       "used": "SYNTHETIC TEST"
+    },
+    {
+      "brief": "one-V100 series: 2.98x prefill",
+      "source": "prefill rate alone; the bounded arm also spends 69.8 and 71.4 s compacting, so taking in 655,360 tokens is 2.46x and 2.45x",
+      "used": "M179 first; M180 with the compaction seconds beside it"
+    },
+    {
+      "brief": "one-V100 series: 2.68x arm wall time",
+      "source": "dense arms 1750.0 and 1828.9 s, bounded arms 663.2 and 671.9 s",
+      "used": "the range over the four pairings"
+    },
+    {
+      "brief": "one-V100 series: hard single-V100 32 GB OOM wall right past 655K",
+      "source": "no failed run is in the folder; the dense arm was sized for 720,896 tokens and used 28.95 GiB of 32,768 MiB",
+      "used": "M183; no statement about a limit"
+    },
+    {
+      "brief": "one-V100 series: decode ratios 1.28x to 3.45x",
+      "source": "the bounded arm answers 24 / 23 / 20 / 22 / 23 of 24 against dense 24 / 24 / 24 / 24 / 24; one miss is an exact record",
+      "used": "each ratio row carries the answers at its length in its label"
     },
     {
       "brief": "7 signed Series C Wave 1A cards in .../series_c/wave1/",
@@ -2957,6 +4197,45 @@
         "M113"
       ],
       "scope_tag": "SYNTHETIC TEST · PENDING #984"
+    },
+    {
+      "file": "charts/e_one_v100_bounded_against_dense.png",
+      "shows": "one V100: decode by length, bounded and dense, with answers",
+      "metric_ids": [
+        "M135",
+        "M136",
+        "M139",
+        "M137",
+        "M138",
+        "M140",
+        "M142",
+        "M143",
+        "M146",
+        "M144",
+        "M145",
+        "M147",
+        "M149",
+        "M150",
+        "M153",
+        "M151",
+        "M152",
+        "M154",
+        "M156",
+        "M157",
+        "M160",
+        "M158",
+        "M159",
+        "M161",
+        "M163",
+        "M164",
+        "M167",
+        "M165",
+        "M166",
+        "M168",
+        "M183",
+        "M184"
+      ],
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET"
     }
   ]
 }
