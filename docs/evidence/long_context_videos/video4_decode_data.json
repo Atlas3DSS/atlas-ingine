@@ -1,0 +1,1217 @@
+{
+  "title": "Video 4 data: decode rate against context length, 0 to 5,000,000 tokens, every decode figure the repository has at 100K tokens or more",
+  "generated_by": "video4_decode_data_build.py",
+  "sources": {
+    "readme_agents": {
+      "path": "atlas-ingine/README_AGENTS.md",
+      "sha256": "ddf760dda54a6334044dc24c1d44eff85f70a839c4476bb12e9ca5d55e99ed5f",
+      "git_commit": "032b324694cbffe155fa41e7a8be59a51638034c"
+    },
+    "ladder_doc": {
+      "path": "atlas-ingine/docs/FIVE_MILLION_SILICON_LADDER.md",
+      "sha256": "ac640b5994699c2c1911ede40305091f25f6e5065313eb2cedfbcae79da2a459"
+    },
+    "ladder_result_files": {
+      "results/ten_year_2m_1033/local_results/v100_sm70_ladder_arm3/arm3_3m4m_ceiling_eval.json": "af2293cb547ac99d31d8804d848fc782d3eed975e10a554b11fc115686a46055",
+      "results/ten_year_2m_1033/vast_results/titan_rtx_sm75_arm3_6scale_63133307/eval_1033_ladder.json": "3e584c0a699469365b718fef6b7d23c591fecc5beddab9d0c81e91e6b021170a",
+      "results/ten_year_2m_1033/vast_results/a100_sm80_arm3_6scale_63133055/eval_1033_ladder.json": "2781ed2819c33aad65140681a8b771fdf995eed75dfb093eb96a118887b01732",
+      "results/ten_year_2m_1033/vast_results/rtx3090_sm86_arm3_6scale_63132713/eval_1033_ladder.json": "fe2ca1b080db735d4e0bc7ed06d727a642a56761b22257619800459cd52fa0f5",
+      "results/ten_year_2m_1033/local_results/rtx4090_host-c_attempt2_swap_stall/eval_1033_ladder.json": "e0a4c05ea77eeaed05fc2d7e7ab04efb168fe95ca9a8251231be7563f94fa3c7",
+      "results/ten_year_2m_1033/vast_results/h100_sxm_sm90a_arm3_6scale_63132040/eval_1033_ladder.json": "73f74a68b7ff0d0a84a1e56c2cc7c85c951115cd7bb8c37b183fafe10720750b",
+      "results/ten_year_2m_1033/vast_results/rtx5090_sm120a_arm3_6scale_63131979/eval_1033_ladder.json": "418944374d68bd2079b271165be17c445054687a6c76612279e774f13f7b26bf",
+      "results/ten_year_2m_1033/vast_results/pro6000_sm120a_arm3_6scale_63131990/eval_1033_ladder.json": "afd0f434686695c1a9bcc642baaa27f08621e77540e2b4c87d9c6b1c2ff1e4ae"
+    },
+    "ladder_rule": {
+      "path": "results/ten_year_2m_1033/PASS_RULE_1033_LADDER.md",
+      "sha256": "9f8a5b0b55de5ca96c8d4306ded135708b228605f2f7520f6a9b7ab62ae58084",
+      "used_for": "the ladder's checkpoint (line 30)"
+    },
+    "video3_data": {
+      "path": "video3_prefill_data.json",
+      "sha256": "13d7b629ad96094a58392ed3b9934819055ef87db1c4c50bd83065ade987664f",
+      "used_for": "the upstream ingine wall estimate (759,656 tokens)"
+    },
+    "series_c_stretch": {
+      "path": "results/ten_year_2m_1033/local_results/v100_series_c_c16_ab6a10c0/c16_ab6a10c0_dev_stretch_eval.json",
+      "sha256": "6105deb35dee052e19e97617ee94d366a9a8346ebd11a9ea6999e31a7f98eb73",
+      "used_for": "the not-drawn list only"
+    }
+  },
+  "constants": {
+    "q4_kv_gib_at_1048576_tokens": 9.0,
+    "q4_kv_quotes": [
+      {
+        "readme_line": 767,
+        "quote": "(`9.00 GiB` to `4.50 GiB` at 1,048,576 tokens with `--kv-q4`)"
+      },
+      {
+        "readme_line": 441,
+        "quote": "`9.00 GiB` Q4_0 KV"
+      }
+    ],
+    "kv_8bit_gib_per_1m_tokens_from_video3": 15.276,
+    "probe": "128 tokens of plain decoding after 4 warm-up tokens, timed after 8 parked pages were brought back, one probe per length",
+    "series_rule_quote": {
+      "readme_line": 502,
+      "quote": "Each row is its own series: rows on different cards, checkpoints or KV formats are not points of one curve."
+    }
+  },
+  "drawing_rules": {
+    "x_axis": "context tokens, log scale from 64K to 5,000,000 (no decode figure lies between the short-prompt references and 131K); a separate unjoined column at the left for short-prompt references",
+    "y_axis": "decode tok/s, linear",
+    "measured": "solid line with dots",
+    "not_measured": "dashed: rate held at the last measured value to a memory wall estimate, then 0 tok/s (red X)",
+    "thermal": "all eight ladder cards, every measured length, nothing extrapolated"
+  },
+  "thermal_summary": {
+    "cards_with_all_six_lengths": [
+      "Tesla V100",
+      "A100",
+      "RTX 3090",
+      "H100",
+      "RTX 5090",
+      "RTX PRO 6000"
+    ],
+    "max_deviation_from_own_median_pct_six_length_cards": 4.9,
+    "change_1m_to_5m_pct_range": [
+      -8.1,
+      -2.9
+    ],
+    "change_262k_to_5m_pct_range": [
+      -2.2,
+      -0.2
+    ],
+    "ladder_doc_quote": "- **Memory and speed:** GPU memory in use is the same at every length run on seven cards (18.82 to 19.20 GiB with weights); the RTX 4090 shows 20.33 to 20.36 GiB (see Limits). Parked pages reach 43.15 GiB of host RAM at 5M. The 128-token decode timings are within 4.9 % of each card's own median on the six cards that ran every length, 3.1 % over five lengths on the RTX 4090 and 12.3 % over four lengths on the TITAN RTX.",
+    "other_cards": [
+      {
+        "card": "RTX 4090",
+        "max_deviation_from_median_pct": 3.1,
+        "lengths": "five lengths, to 4M"
+      },
+      {
+        "card": "TITAN RTX",
+        "max_deviation_from_median_pct": 12.3,
+        "lengths": "four lengths, to 3M",
+        "note": "its 262K probe is the low one"
+      }
+    ],
+    "on_screen": [
+      "On the six cards that ran all six lengths, every probe is within 4.9 % of the card's own median.",
+      "From 1M to 5M the rate changes by -2.9 % to -8.1 % on those six.",
+      "RTX 4090 (to 4M): within 3.1 %. TITAN RTX (to 3M): within 12.3 %; its 262K probe is the low one."
+    ],
+    "window_tokens_during_probe_by_length": {
+      "262K": 55296,
+      "1M": 40960,
+      "2M": 45056,
+      "3M": 49152,
+      "4M": 53248,
+      "5M": 58176
+    },
+    "note": "The highest probe on every card is at 1M or 2M and the 5M probe is the lowest or close to it on the six-length cards, so the rate drifts down slowly from 1M to 5M. The window held 40,960 tokens at 1M and 58,176 at 5M, so the probe at 5M attends to more tokens; no measurement separates that from other causes."
+  },
+  "thermal": [
+    {
+      "id": "thermal_v100",
+      "card_id": "v100",
+      "card": "Tesla V100",
+      "year": 2017,
+      "kind": "thermal",
+      "series": "atlas-ingine Thermal KV (bounded window): at most 65,536 tokens of KV on the card in FP8, older 256-token pages parked in host RAM in Q4_0, up to 8 brought back",
+      "build": "development build 002edc0ba1a3, not merged into main",
+      "checkpoint": "Inkling-2-Mini native checkpoint (safetensors 65e60f51)",
+      "measured_by": "us, one run per card",
+      "result_file": "results/ten_year_2m_1033/local_results/v100_sm70_ladder_arm3/arm3_3m4m_ceiling_eval.json",
+      "result_sha256": "af2293cb547ac99d31d8804d848fc782d3eed975e10a554b11fc115686a46055",
+      "result_sha256_readme_line": 498,
+      "lengths_run": 6,
+      "points": [
+        {
+          "tokens": 262144,
+          "label": "262K",
+          "tok_s": 73.36,
+          "tok_s_unrounded": 73.36221015120925,
+          "decode_seconds_128_tokens": 1.7447675,
+          "window_tokens_during_probe": 55296,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.96
+        },
+        {
+          "tokens": 1048576,
+          "label": "1M",
+          "tok_s": 78.08,
+          "tok_s_unrounded": 78.08350846147638,
+          "decode_seconds_128_tokens": 1.639270603,
+          "window_tokens_during_probe": 40960,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.96
+        },
+        {
+          "tokens": 2097152,
+          "label": "2M",
+          "tok_s": 76.47,
+          "tok_s_unrounded": 76.4684142516308,
+          "decode_seconds_128_tokens": 1.673893741,
+          "window_tokens_during_probe": 45056,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.96
+        },
+        {
+          "tokens": 3145728,
+          "label": "3M",
+          "tok_s": 75.09,
+          "tok_s_unrounded": 75.09150231015076,
+          "decode_seconds_128_tokens": 1.704587018,
+          "window_tokens_during_probe": 49152,
+          "answers_right_of_24": 23,
+          "gpu_memory_in_use_gib": 18.96
+        },
+        {
+          "tokens": 4194304,
+          "label": "4M",
+          "tok_s": 73.71,
+          "tok_s_unrounded": 73.71131505582075,
+          "decode_seconds_128_tokens": 1.736504089,
+          "window_tokens_during_probe": 53248,
+          "answers_right_of_24": 22,
+          "gpu_memory_in_use_gib": 18.96
+        },
+        {
+          "tokens": 5000000,
+          "label": "5M",
+          "tok_s": 71.76,
+          "tok_s_unrounded": 71.75501989051673,
+          "decode_seconds_128_tokens": 1.783847321,
+          "window_tokens_during_probe": 58176,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.96
+        }
+      ],
+      "median_tok_s": 74.4,
+      "range_tok_s": [
+        71.8,
+        78.1
+      ],
+      "ladder_doc_row": "| Tesla V100 (2017) | 24 | 24 | 24 | 23 | 22 | 24 | **141** | 2M | 18.96 GiB | 74.4 (71.8 to 78.1) |",
+      "max_deviation_from_median_pct": 4.9,
+      "change_262k_to_last_pct": -2.2,
+      "change_1m_to_last_pct": -8.1,
+      "last_length": "5M"
+    },
+    {
+      "id": "thermal_titan_rtx",
+      "card_id": "titan_rtx",
+      "card": "TITAN RTX",
+      "year": 2018,
+      "kind": "thermal",
+      "series": "atlas-ingine Thermal KV (bounded window): at most 65,536 tokens of KV on the card in FP8, older 256-token pages parked in host RAM in Q4_0, up to 8 brought back",
+      "build": "development build 002edc0ba1a3, not merged into main",
+      "checkpoint": "Inkling-2-Mini native checkpoint (safetensors 65e60f51)",
+      "measured_by": "us, one run per card",
+      "result_file": "results/ten_year_2m_1033/vast_results/titan_rtx_sm75_arm3_6scale_63133307/eval_1033_ladder.json",
+      "result_sha256": "3e584c0a699469365b718fef6b7d23c591fecc5beddab9d0c81e91e6b021170a",
+      "result_sha256_readme_line": 498,
+      "lengths_run": 4,
+      "points": [
+        {
+          "tokens": 262144,
+          "label": "262K",
+          "tok_s": 20.96,
+          "tok_s_unrounded": 20.96088849011512,
+          "decode_seconds_128_tokens": 6.106611371,
+          "window_tokens_during_probe": 55296,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.82
+        },
+        {
+          "tokens": 1048576,
+          "label": "1M",
+          "tok_s": 23.78,
+          "tok_s_unrounded": 23.782726666491044,
+          "decode_seconds_128_tokens": 5.382057398,
+          "window_tokens_during_probe": 40960,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.82
+        },
+        {
+          "tokens": 2097152,
+          "label": "2M",
+          "tok_s": 24.51,
+          "tok_s_unrounded": 24.508730613371974,
+          "decode_seconds_128_tokens": 5.222628704,
+          "window_tokens_during_probe": 45056,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.82
+        },
+        {
+          "tokens": 3145728,
+          "label": "3M",
+          "tok_s": 24.04,
+          "tok_s_unrounded": 24.041047734486522,
+          "decode_seconds_128_tokens": 5.324227189,
+          "window_tokens_during_probe": 49152,
+          "answers_right_of_24": 23,
+          "gpu_memory_in_use_gib": 18.82
+        }
+      ],
+      "median_tok_s": 23.9,
+      "range_tok_s": [
+        21.0,
+        24.5
+      ],
+      "ladder_doc_row": "| TITAN RTX (2018) | 24 | 24 | 24 | 23 | not run | not run | **95** of 96 | 2M | 18.82 GiB | 23.9 (21.0 to 24.5) |",
+      "max_deviation_from_median_pct": 12.3,
+      "change_262k_to_last_pct": 14.7,
+      "change_1m_to_last_pct": 1.1,
+      "last_length": "3M",
+      "stop": "stopped at its time limit after 3M; 4M and 5M not run"
+    },
+    {
+      "id": "thermal_a100",
+      "card_id": "a100",
+      "card": "A100",
+      "year": 2020,
+      "kind": "thermal",
+      "series": "atlas-ingine Thermal KV (bounded window): at most 65,536 tokens of KV on the card in FP8, older 256-token pages parked in host RAM in Q4_0, up to 8 brought back",
+      "build": "development build 002edc0ba1a3, not merged into main",
+      "checkpoint": "Inkling-2-Mini native checkpoint (safetensors 65e60f51)",
+      "measured_by": "us, one run per card",
+      "result_file": "results/ten_year_2m_1033/vast_results/a100_sm80_arm3_6scale_63133055/eval_1033_ladder.json",
+      "result_sha256": "2781ed2819c33aad65140681a8b771fdf995eed75dfb093eb96a118887b01732",
+      "result_sha256_readme_line": 498,
+      "lengths_run": 6,
+      "points": [
+        {
+          "tokens": 262144,
+          "label": "262K",
+          "tok_s": 73.11,
+          "tok_s_unrounded": 73.10859528010702,
+          "decode_seconds_128_tokens": 1.750820126,
+          "window_tokens_during_probe": 55296,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.08
+        },
+        {
+          "tokens": 1048576,
+          "label": "1M",
+          "tok_s": 77.24,
+          "tok_s_unrounded": 77.24304821964932,
+          "decode_seconds_128_tokens": 1.657107053,
+          "window_tokens_during_probe": 40960,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.08
+        },
+        {
+          "tokens": 2097152,
+          "label": "2M",
+          "tok_s": 76.03,
+          "tok_s_unrounded": 76.02765825385148,
+          "decode_seconds_128_tokens": 1.683597824,
+          "window_tokens_during_probe": 45056,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.08
+        },
+        {
+          "tokens": 3145728,
+          "label": "3M",
+          "tok_s": 74.84,
+          "tok_s_unrounded": 74.83595542004596,
+          "decode_seconds_128_tokens": 1.710407775,
+          "window_tokens_during_probe": 49152,
+          "answers_right_of_24": 23,
+          "gpu_memory_in_use_gib": 19.08
+        },
+        {
+          "tokens": 4194304,
+          "label": "4M",
+          "tok_s": 73.64,
+          "tok_s_unrounded": 73.64432584956549,
+          "decode_seconds_128_tokens": 1.738083668,
+          "window_tokens_during_probe": 53248,
+          "answers_right_of_24": 22,
+          "gpu_memory_in_use_gib": 19.08
+        },
+        {
+          "tokens": 5000000,
+          "label": "5M",
+          "tok_s": 72.3,
+          "tok_s_unrounded": 72.29609368984077,
+          "decode_seconds_128_tokens": 1.770496765,
+          "window_tokens_during_probe": 58176,
+          "answers_right_of_24": 23,
+          "gpu_memory_in_use_gib": 19.08
+        }
+      ],
+      "median_tok_s": 74.2,
+      "range_tok_s": [
+        72.3,
+        77.2
+      ],
+      "ladder_doc_row": "| A100 (2020) | 24 | 24 | 24 | 23 | 22 | 23 | **140** | 2M | 19.08 GiB | 74.2 (72.3 to 77.2) |",
+      "max_deviation_from_median_pct": 4.0,
+      "change_262k_to_last_pct": -1.1,
+      "change_1m_to_last_pct": -6.4,
+      "last_length": "5M"
+    },
+    {
+      "id": "thermal_rtx3090",
+      "card_id": "rtx3090",
+      "card": "RTX 3090",
+      "year": 2020,
+      "kind": "thermal",
+      "series": "atlas-ingine Thermal KV (bounded window): at most 65,536 tokens of KV on the card in FP8, older 256-token pages parked in host RAM in Q4_0, up to 8 brought back",
+      "build": "development build 002edc0ba1a3, not merged into main",
+      "checkpoint": "Inkling-2-Mini native checkpoint (safetensors 65e60f51)",
+      "measured_by": "us, one run per card",
+      "result_file": "results/ten_year_2m_1033/vast_results/rtx3090_sm86_arm3_6scale_63132713/eval_1033_ladder.json",
+      "result_sha256": "fe2ca1b080db735d4e0bc7ed06d727a642a56761b22257619800459cd52fa0f5",
+      "result_sha256_readme_line": 498,
+      "lengths_run": 6,
+      "points": [
+        {
+          "tokens": 262144,
+          "label": "262K",
+          "tok_s": 80.54,
+          "tok_s_unrounded": 80.5351152207431,
+          "decode_seconds_128_tokens": 1.589368807,
+          "window_tokens_during_probe": 55296,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.92
+        },
+        {
+          "tokens": 1048576,
+          "label": "1M",
+          "tok_s": 84.91,
+          "tok_s_unrounded": 84.91197678205117,
+          "decode_seconds_128_tokens": 1.507443412,
+          "window_tokens_during_probe": 40960,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.92
+        },
+        {
+          "tokens": 2097152,
+          "label": "2M",
+          "tok_s": 83.7,
+          "tok_s_unrounded": 83.70139271551658,
+          "decode_seconds_128_tokens": 1.529245761,
+          "window_tokens_during_probe": 45056,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 18.92
+        },
+        {
+          "tokens": 3145728,
+          "label": "3M",
+          "tok_s": 82.94,
+          "tok_s_unrounded": 82.9417661194601,
+          "decode_seconds_128_tokens": 1.54325144,
+          "window_tokens_during_probe": 49152,
+          "answers_right_of_24": 23,
+          "gpu_memory_in_use_gib": 18.92
+        },
+        {
+          "tokens": 4194304,
+          "label": "4M",
+          "tok_s": 81.72,
+          "tok_s_unrounded": 81.72358242995382,
+          "decode_seconds_128_tokens": 1.566255372,
+          "window_tokens_during_probe": 53248,
+          "answers_right_of_24": 21,
+          "gpu_memory_in_use_gib": 18.92
+        },
+        {
+          "tokens": 5000000,
+          "label": "5M",
+          "tok_s": 80.35,
+          "tok_s_unrounded": 80.3514401244232,
+          "decode_seconds_128_tokens": 1.59300194,
+          "window_tokens_during_probe": 58176,
+          "answers_right_of_24": 23,
+          "gpu_memory_in_use_gib": 18.92
+        }
+      ],
+      "median_tok_s": 82.3,
+      "range_tok_s": [
+        80.4,
+        84.9
+      ],
+      "ladder_doc_row": "| RTX 3090 (2020) | 24 | 24 | 24 | 23 | 21 | 23 | **139** | 2M | 18.92 GiB | 82.3 (80.4 to 84.9) |",
+      "max_deviation_from_median_pct": 3.1,
+      "change_262k_to_last_pct": -0.2,
+      "change_1m_to_last_pct": -5.4,
+      "last_length": "5M"
+    },
+    {
+      "id": "thermal_rtx4090",
+      "card_id": "rtx4090",
+      "card": "RTX 4090",
+      "year": 2022,
+      "kind": "thermal",
+      "series": "atlas-ingine Thermal KV (bounded window): at most 65,536 tokens of KV on the card in FP8, older 256-token pages parked in host RAM in Q4_0, up to 8 brought back",
+      "build": "development build 002edc0ba1a3, not merged into main",
+      "checkpoint": "Inkling-2-Mini native checkpoint (safetensors 65e60f51)",
+      "measured_by": "us, one run per card",
+      "result_file": "results/ten_year_2m_1033/local_results/rtx4090_host-c_attempt2_swap_stall/eval_1033_ladder.json",
+      "result_sha256": "e0a4c05ea77eeaed05fc2d7e7ab04efb168fe95ca9a8251231be7563f94fa3c7",
+      "result_sha256_readme_line": 498,
+      "lengths_run": 5,
+      "points": [
+        {
+          "tokens": 262144,
+          "label": "262K",
+          "tok_s": 121.75,
+          "tok_s_unrounded": 121.74628256571815,
+          "decode_seconds_128_tokens": 1.051366804,
+          "window_tokens_during_probe": 55296,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 20.33
+        },
+        {
+          "tokens": 1048576,
+          "label": "1M",
+          "tok_s": 126.67,
+          "tok_s_unrounded": 126.67084685739246,
+          "decode_seconds_128_tokens": 1.010492968,
+          "window_tokens_during_probe": 40960,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 20.36
+        },
+        {
+          "tokens": 2097152,
+          "label": "2M",
+          "tok_s": 126.14,
+          "tok_s_unrounded": 126.13702923763707,
+          "decode_seconds_128_tokens": 1.01476942,
+          "window_tokens_during_probe": 45056,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 20.33
+        },
+        {
+          "tokens": 3145728,
+          "label": "3M",
+          "tok_s": 125.62,
+          "tok_s_unrounded": 125.61803780181216,
+          "decode_seconds_128_tokens": 1.018961944,
+          "window_tokens_during_probe": 49152,
+          "answers_right_of_24": 23,
+          "gpu_memory_in_use_gib": 20.33
+        },
+        {
+          "tokens": 4194304,
+          "label": "4M",
+          "tok_s": 124.37,
+          "tok_s_unrounded": 124.36903048450696,
+          "decode_seconds_128_tokens": 1.029195126,
+          "window_tokens_during_probe": 53248,
+          "answers_right_of_24": 22,
+          "gpu_memory_in_use_gib": 20.33
+        }
+      ],
+      "median_tok_s": 125.6,
+      "range_tok_s": [
+        121.7,
+        126.7
+      ],
+      "ladder_doc_row": "| RTX 4090 (2022) | 24 | 24 | 24 | 23 | 22 | not run | **117** of 120 | 2M | 20.33 to 20.36 GiB | 125.6 (121.7 to 126.7) |",
+      "max_deviation_from_median_pct": 3.1,
+      "change_262k_to_last_pct": 2.2,
+      "change_1m_to_last_pct": -1.8,
+      "last_length": "4M",
+      "stop": "stopped when host memory ran out after 4M; 5M not run. Desktop card with 1,372 MiB in use before the run."
+    },
+    {
+      "id": "thermal_h100",
+      "card_id": "h100",
+      "card": "H100",
+      "year": 2022,
+      "kind": "thermal",
+      "series": "atlas-ingine Thermal KV (bounded window): at most 65,536 tokens of KV on the card in FP8, older 256-token pages parked in host RAM in Q4_0, up to 8 brought back",
+      "build": "development build 002edc0ba1a3, not merged into main",
+      "checkpoint": "Inkling-2-Mini native checkpoint (safetensors 65e60f51)",
+      "measured_by": "us, one run per card",
+      "result_file": "results/ten_year_2m_1033/vast_results/h100_sxm_sm90a_arm3_6scale_63132040/eval_1033_ladder.json",
+      "result_sha256": "73f74a68b7ff0d0a84a1e56c2cc7c85c951115cd7bb8c37b183fafe10720750b",
+      "result_sha256_readme_line": 498,
+      "lengths_run": 6,
+      "points": [
+        {
+          "tokens": 262144,
+          "label": "262K",
+          "tok_s": 186.04,
+          "tok_s_unrounded": 186.03609739207127,
+          "decode_seconds_128_tokens": 0.688038514,
+          "window_tokens_during_probe": 55296,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.17
+        },
+        {
+          "tokens": 1048576,
+          "label": "1M",
+          "tok_s": 194.91,
+          "tok_s_unrounded": 194.90909563120672,
+          "decode_seconds_128_tokens": 0.656716402,
+          "window_tokens_during_probe": 40960,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.17
+        },
+        {
+          "tokens": 2097152,
+          "label": "2M",
+          "tok_s": 192.56,
+          "tok_s_unrounded": 192.5605709731433,
+          "decode_seconds_128_tokens": 0.664725906,
+          "window_tokens_during_probe": 45056,
+          "answers_right_of_24": 23,
+          "gpu_memory_in_use_gib": 19.17
+        },
+        {
+          "tokens": 3145728,
+          "label": "3M",
+          "tok_s": 190.22,
+          "tok_s_unrounded": 190.21907768951348,
+          "decode_seconds_128_tokens": 0.67290832,
+          "window_tokens_during_probe": 49152,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.17
+        },
+        {
+          "tokens": 4194304,
+          "label": "4M",
+          "tok_s": 185.91,
+          "tok_s_unrounded": 185.91499757447014,
+          "decode_seconds_128_tokens": 0.688486683,
+          "window_tokens_during_probe": 53248,
+          "answers_right_of_24": 22,
+          "gpu_memory_in_use_gib": 19.17
+        },
+        {
+          "tokens": 5000000,
+          "label": "5M",
+          "tok_s": 185.7,
+          "tok_s_unrounded": 185.70268715139662,
+          "decode_seconds_128_tokens": 0.689273817,
+          "window_tokens_during_probe": 58176,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.17
+        }
+      ],
+      "median_tok_s": 188.1,
+      "range_tok_s": [
+        185.7,
+        194.9
+      ],
+      "ladder_doc_row": "| H100 (2022) | 24 | 24 | 23 | 24 | 22 | 24 | **141** | 1M | 19.17 GiB | 188.1 (185.7 to 194.9) |",
+      "max_deviation_from_median_pct": 3.6,
+      "change_262k_to_last_pct": -0.2,
+      "change_1m_to_last_pct": -4.7,
+      "last_length": "5M"
+    },
+    {
+      "id": "thermal_rtx5090",
+      "card_id": "rtx5090",
+      "card": "RTX 5090",
+      "year": 2025,
+      "kind": "thermal",
+      "series": "atlas-ingine Thermal KV (bounded window): at most 65,536 tokens of KV on the card in FP8, older 256-token pages parked in host RAM in Q4_0, up to 8 brought back",
+      "build": "development build 002edc0ba1a3, not merged into main",
+      "checkpoint": "Inkling-2-Mini native checkpoint (safetensors 65e60f51)",
+      "measured_by": "us, one run per card",
+      "result_file": "results/ten_year_2m_1033/vast_results/rtx5090_sm120a_arm3_6scale_63131979/eval_1033_ladder.json",
+      "result_sha256": "418944374d68bd2079b271165be17c445054687a6c76612279e774f13f7b26bf",
+      "result_sha256_readme_line": 498,
+      "lengths_run": 6,
+      "points": [
+        {
+          "tokens": 262144,
+          "label": "262K",
+          "tok_s": 226.11,
+          "tok_s_unrounded": 226.10944396614053,
+          "decode_seconds_128_tokens": 0.56609754,
+          "window_tokens_during_probe": 55296,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.15
+        },
+        {
+          "tokens": 1048576,
+          "label": "1M",
+          "tok_s": 231.17,
+          "tok_s_unrounded": 231.17298703335726,
+          "decode_seconds_128_tokens": 0.553697911,
+          "window_tokens_during_probe": 40960,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.15
+        },
+        {
+          "tokens": 2097152,
+          "label": "2M",
+          "tok_s": 232.43,
+          "tok_s_unrounded": 232.43167499767463,
+          "decode_seconds_128_tokens": 0.550699469,
+          "window_tokens_during_probe": 45056,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.15
+        },
+        {
+          "tokens": 3145728,
+          "label": "3M",
+          "tok_s": 230.08,
+          "tok_s_unrounded": 230.0822215715449,
+          "decode_seconds_128_tokens": 0.556322862,
+          "window_tokens_during_probe": 49152,
+          "answers_right_of_24": 21,
+          "gpu_memory_in_use_gib": 19.15
+        },
+        {
+          "tokens": 4194304,
+          "label": "4M",
+          "tok_s": 228.33,
+          "tok_s_unrounded": 228.327671657359,
+          "decode_seconds_128_tokens": 0.560597842,
+          "window_tokens_during_probe": 53248,
+          "answers_right_of_24": 21,
+          "gpu_memory_in_use_gib": 19.15
+        },
+        {
+          "tokens": 5000000,
+          "label": "5M",
+          "tok_s": 224.4,
+          "tok_s_unrounded": 224.39741151835628,
+          "decode_seconds_128_tokens": 0.570416562,
+          "window_tokens_during_probe": 58176,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.15
+        }
+      ],
+      "median_tok_s": 229.2,
+      "range_tok_s": [
+        224.4,
+        232.4
+      ],
+      "ladder_doc_row": "| RTX 5090 (2025) | 24 | 24 | 24 | 21 | 21 | 24 | **138** | 2M | 19.15 GiB | 229.2 (224.4 to 232.4) |",
+      "max_deviation_from_median_pct": 2.1,
+      "change_262k_to_last_pct": -0.8,
+      "change_1m_to_last_pct": -2.9,
+      "last_length": "5M"
+    },
+    {
+      "id": "thermal_pro6000",
+      "card_id": "pro6000",
+      "card": "RTX PRO 6000",
+      "year": 2025,
+      "kind": "thermal",
+      "series": "atlas-ingine Thermal KV (bounded window): at most 65,536 tokens of KV on the card in FP8, older 256-token pages parked in host RAM in Q4_0, up to 8 brought back",
+      "build": "development build 002edc0ba1a3, not merged into main",
+      "checkpoint": "Inkling-2-Mini native checkpoint (safetensors 65e60f51)",
+      "measured_by": "us, one run per card",
+      "result_file": "results/ten_year_2m_1033/vast_results/pro6000_sm120a_arm3_6scale_63131990/eval_1033_ladder.json",
+      "result_sha256": "afd0f434686695c1a9bcc642baaa27f08621e77540e2b4c87d9c6b1c2ff1e4ae",
+      "result_sha256_readme_line": 498,
+      "lengths_run": 6,
+      "points": [
+        {
+          "tokens": 262144,
+          "label": "262K",
+          "tok_s": 239.94,
+          "tok_s_unrounded": 239.93756089856637,
+          "decode_seconds_128_tokens": 0.533472123,
+          "window_tokens_during_probe": 55296,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.2
+        },
+        {
+          "tokens": 1048576,
+          "label": "1M",
+          "tok_s": 248.92,
+          "tok_s_unrounded": 248.92195692625677,
+          "decode_seconds_128_tokens": 0.514217394,
+          "window_tokens_during_probe": 40960,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.2
+        },
+        {
+          "tokens": 2097152,
+          "label": "2M",
+          "tok_s": 245.95,
+          "tok_s_unrounded": 245.95221216538786,
+          "decode_seconds_128_tokens": 0.520426301,
+          "window_tokens_during_probe": 45056,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.2
+        },
+        {
+          "tokens": 3145728,
+          "label": "3M",
+          "tok_s": 243.18,
+          "tok_s_unrounded": 243.18237591662492,
+          "decode_seconds_128_tokens": 0.526353933,
+          "window_tokens_during_probe": 49152,
+          "answers_right_of_24": 21,
+          "gpu_memory_in_use_gib": 19.2
+        },
+        {
+          "tokens": 4194304,
+          "label": "4M",
+          "tok_s": 240.71,
+          "tok_s_unrounded": 240.70814561216525,
+          "decode_seconds_128_tokens": 0.531764306,
+          "window_tokens_during_probe": 53248,
+          "answers_right_of_24": 22,
+          "gpu_memory_in_use_gib": 19.2
+        },
+        {
+          "tokens": 5000000,
+          "label": "5M",
+          "tok_s": 237.9,
+          "tok_s_unrounded": 237.8961549457802,
+          "decode_seconds_128_tokens": 0.53804989,
+          "window_tokens_during_probe": 58176,
+          "answers_right_of_24": 24,
+          "gpu_memory_in_use_gib": 19.2
+        }
+      ],
+      "median_tok_s": 241.9,
+      "range_tok_s": [
+        237.9,
+        248.9
+      ],
+      "ladder_doc_row": "| RTX PRO 6000 (2025) | 24 | 24 | 24 | 21 | 22 | 24 | **139** | 2M | 19.20 GiB | 241.9 (237.9 to 248.9) |",
+      "max_deviation_from_median_pct": 2.9,
+      "change_262k_to_last_pct": -0.9,
+      "change_1m_to_last_pct": -4.4,
+      "last_length": "5M"
+    }
+  ],
+  "dense": [
+    {
+      "id": "upstream_5090",
+      "kind": "dense_external",
+      "engine": "upstream satellitedown/ingine, with drafting (publisher's figures, not re-measured)",
+      "curve_label": "upstream ingine, with drafting",
+      "card": "RTX 5090 32 GB",
+      "settings": "native NVFP4+MXFP8, 262K profile, DSpark drafting, needle test; KV format not stated",
+      "settings_quote": {
+        "readme_line": 524,
+        "quote": "RTX 5090, native `NVFP4+MXFP8`, KV format not stated, 262K profile, DSpark drafting, needle test"
+      },
+      "points": [
+        {
+          "tokens": 131443,
+          "tok_s": 354,
+          "readme_line": 997,
+          "quote": "passes at `131,443` tokens (`16.4 s` prefill, `354 tok/s` decode)"
+        },
+        {
+          "tokens": 254019,
+          "tok_s": 258,
+          "readme_line": 997,
+          "quote": "`254,019` tokens (`40.9 s` prefill, `258 tok/s` decode)"
+        }
+      ],
+      "series_quote": {
+        "readme_line": 524,
+        "quote": "`354` at 131,443 tokens · `258` at 254,019"
+      },
+      "change_pct": -27.1,
+      "short_prompt_reference": {
+        "chat_tok_s": 487,
+        "code_tok_s": 554,
+        "readme_line": 294,
+        "quote": "`487 tok/s` chat, `554 tok/s` code"
+      },
+      "limit": {
+        "type": "configured limit (published)",
+        "tokens": 262144
+      },
+      "wall": {
+        "type": "OOM estimate (8-bit KV size, memory grown linearly past the published 262,144-token profile; the same estimate as video 3)",
+        "taken_from": "video3_prefill_data.json, unchanged",
+        "tokens": 759656,
+        "derivation": "262,144 + (32 - 24.4) GiB / 15.276 GiB per 1M tokens = 759,656 tokens. Why the 8-bit size: BF16 KV for 262,144 tokens would be 0.262144 x 30.552 = 8.01 GiB, leaving 16.39 of the published 24.4 GiB for everything else, less than the 17.70 GiB (Tesla V100 run record) to 18.29 GiB (B300) this checkpoint takes in our runs. 8-bit KV is 4.0 GiB and leaves 20.40. With the BF16 size the arithmetic would give 510,900."
+      },
+      "drawing": "solid between the two published points; dashed (rate held at 258, not measured) to the wall estimate; 0 tok/s past it",
+      "caveat": "Uses speculative drafting (DSpark); the Thermal KV probes are plain decoding. A different card from every atlas-ingine dense row."
+    },
+    {
+      "id": "atlas_paged_3090",
+      "kind": "dense_paged",
+      "engine": "atlas-ingine, full Q4_0 KV of every token, paged to host RAM (card held to 12 GB)",
+      "card": "RTX 3090 in 12 GB mode",
+      "settings": "9 GB EXL3 checkpoint, branch feat/kvq4-elastic-9g @ f9c8da5, Q4_0 KV, 10.79 GiB peak GPU memory",
+      "settings_quote": {
+        "readme_line": 439,
+        "quote": "`feat/kvq4-elastic-9g @ f9c8da5` | **`10.79 GiB`**"
+      },
+      "points": [
+        {
+          "tokens": 262144,
+          "tok_s": 2.93,
+          "readme_line": 439,
+          "quote": "`262K` (`1,614.4` / `2.93 tok/s`) + `1M`"
+        },
+        {
+          "tokens": 1048576,
+          "tok_s": 0.52,
+          "readme_line": 439,
+          "quote": "| `0.52 tok/s` |"
+        }
+      ],
+      "series_quote": {
+        "readme_line": 525,
+        "quote": "`2.93` at 262,144 · `0.52` at 1,048,576"
+      },
+      "change_pct": -82.3,
+      "needles": "6/6",
+      "wall": null,
+      "drawing": "solid between the two measured points; nothing drawn past 1,048,576 (not run; paged KV has no card-memory wall)",
+      "caveat": "Paging is part of the drop (README): the KV is read back from host RAM over PCIe Gen4 x4.",
+      "caveat_quote": {
+        "readme_line": 533,
+        "quote": "(paging is part of that drop)"
+      }
+    },
+    {
+      "id": "atlas_resident_3090",
+      "kind": "dense_resident",
+      "engine": "atlas-ingine, full Q4_0 KV of every token on the card",
+      "card": "RTX 3090 24 GB",
+      "settings": "9 GB EXL3 checkpoint, branch feat/kvq4-elastic-9g, 17.70 GiB peak GPU memory, 9.00 GiB of it Q4_0 KV",
+      "points": [
+        {
+          "tokens": 1048576,
+          "tok_s": 29.23,
+          "readme_line": 441,
+          "quote": "| **`29.23 tok/s`** |"
+        }
+      ],
+      "series_quote": {
+        "readme_line": 527,
+        "quote": "`52.92`, `29.23` and `17.13` at 1,048,576"
+      },
+      "needles": "9/9",
+      "memory": {
+        "peak_gib": 17.7,
+        "peak_with_prefiller_gib": 18.62,
+        "free_gib_published": 4.67,
+        "readme_line": 441,
+        "quote": "**`17.70 GiB`** (`18.62 GiB` w/ prefiller)"
+      },
+      "limit": {
+        "type": "configured limit (the README's 24 GB recipe runs --max-ctx 1048576)",
+        "tokens": 1048576,
+        "readme_line": 632,
+        "quote": "--max-ctx 1048576"
+      },
+      "wall": {
+        "type": "OOM estimate (Q4_0 KV grown linearly past 1,048,576 tokens; card label 24 GB read as GiB)",
+        "tokens": 1782579,
+        "derivation": "1,048,576 + (24 - 17.70) GiB / 9.00 GiB x 1,048,576 = 1,782,579 tokens",
+        "earlier_alternative": "Not used: with the peak that includes the prefiller (18.62 GiB) the wall would be 1,675,391. The published 4.67 GiB free is not used either: peak 17.70 + free 4.67 = 22.37 GiB, so it reflects other use of that card, not its size"
+      },
+      "drawing": "one measured point, never a falling curve; dashed (rate held, not measured) to the wall estimate; 0 tok/s past it"
+    },
+    {
+      "id": "atlas_resident_4090",
+      "kind": "dense_resident",
+      "engine": "atlas-ingine, full Q4_0 KV of every token on the card",
+      "card": "RTX 4090 24 GB",
+      "settings": "9 GB EXL3 checkpoint, main @ 2050ba4, 17.94 GiB peak GPU memory",
+      "points": [
+        {
+          "tokens": 1048576,
+          "tok_s": 52.92,
+          "readme_line": 442,
+          "quote": "| **`52.92 tok/s`** |"
+        }
+      ],
+      "series_quote": {
+        "readme_line": 527,
+        "quote": "`52.92`, `29.23` and `17.13` at 1,048,576"
+      },
+      "needles": "3/3",
+      "memory": {
+        "peak_gib": 17.94,
+        "peak_with_prefiller_gib": 18.86,
+        "readme_line": 442,
+        "quote": "**`17.94 GiB`** (`18.86 GiB` w/ prefiller)"
+      },
+      "limit": {
+        "type": "configured limit (the README's 24 GB recipe runs --max-ctx 1048576)",
+        "tokens": 1048576,
+        "readme_line": 632,
+        "quote": "--max-ctx 1048576"
+      },
+      "wall": {
+        "type": "OOM estimate (Q4_0 KV grown linearly past 1,048,576 tokens; card label 24 GB read as GiB)",
+        "tokens": 1754617,
+        "derivation": "1,048,576 + (24 - 17.94) GiB / 9.00 GiB x 1,048,576 = 1,754,617 tokens. The 9.00 GiB Q4_0 KV size is stated for the RTX 3090 row and for --kv-q4 in general (line 767); this row does not restate it.",
+        "earlier_alternative": "Not used: with the peak that includes the prefiller (18.86 GiB) the wall would be 1,647,429"
+      },
+      "drawing": "one measured point, never a falling curve; dashed (rate held, not measured) to the wall estimate; 0 tok/s past it"
+    },
+    {
+      "id": "atlas_resident_v100",
+      "kind": "dense_resident",
+      "engine": "atlas-ingine, full Q4_0 KV of every token on the card",
+      "card": "Tesla V100 32 GB",
+      "settings": "native NVFP4+MXFP8 checkpoint, main (2050ba4 / 8b92ef5), 27,846 MiB peak GPU memory, 9 GiB Q4_0 KV",
+      "points": [
+        {
+          "tokens": 1048576,
+          "tok_s": 17.13,
+          "readme_line": 443,
+          "quote": "| **`17.13 tok/s`** |"
+        }
+      ],
+      "series_quote": {
+        "readme_line": 527,
+        "quote": "`52.92`, `29.23` and `17.13` at 1,048,576"
+      },
+      "needles": "3/3",
+      "memory": {
+        "peak_mib": 27846,
+        "peak_gib": 27.19,
+        "free_gib_published": 4.543,
+        "readme_line": 443,
+        "quote": "**`27,846 MiB`** (`26.885 GiB` w/ prefiller, `4.543 GiB` free)"
+      },
+      "wall": {
+        "type": "OOM estimate (Q4_0 KV grown linearly past 1,048,576 tokens; card label 32 GB read as GiB)",
+        "tokens": 1608982,
+        "derivation": "27,846 MiB = 27.19 GiB; 1,048,576 + (32 - 27.19) GiB / 9.00 GiB x 1,048,576 = 1,608,982 tokens",
+        "earlier_alternative": "Not used: with the published 4.543 GiB free instead of the label, 1,577,874 tokens. No configured limit is drawn for this row: the README gives no command line for it"
+      },
+      "drawing": "one measured point, never a falling curve; dashed (rate held, not measured) to the wall estimate; 0 tok/s past it"
+    }
+  ],
+  "short_prompt_references": {
+    "note": "Short-prompt figures from the per-card table and the upstream bullet; the first of the two decode columns (header on line 264). '64K' and '262K' are the context the server was configured for, not the prompt length. Checkpoint, build and workload differ from the 1M rows, so these are drawn in their own column and joined to nothing.",
+    "rows": [
+      {
+        "card_id": "rtx3090",
+        "card": "RTX 3090 24 GB",
+        "tok_s": 154.9,
+        "checkpoint": "native NVFP4+MXFP8, 64K profile",
+        "readme_line": 277,
+        "quote": "(64K) | `21.82 GB` | `154.9 tok/s` | `213.2 tok/s` |"
+      },
+      {
+        "card_id": "rtx4090",
+        "card": "RTX 4090 24 GB",
+        "tok_s": 236.7,
+        "checkpoint": "Elastic atlas-12g, 64K profile",
+        "readme_line": 282,
+        "quote": "(64K) | `16.36 GB` | `236.7 tok/s` | `278.3 tok/s` |"
+      },
+      {
+        "card_id": "v100",
+        "card": "Tesla V100 32 GB",
+        "tok_s": 81.0,
+        "checkpoint": "native NVFP4+MXFP8, 64K profile",
+        "readme_line": 270,
+        "quote": "| `21.82 GB` | **`81.0 tok/s`** | **`100.7 tok/s`** |"
+      },
+      {
+        "card_id": "rtx5090_upstream",
+        "card": "RTX 5090 32 GB (upstream ingine)",
+        "tok_s": 487,
+        "checkpoint": "native NVFP4+MXFP8, 262K profile, DSpark drafting",
+        "readme_line": 294,
+        "quote": "`487 tok/s` chat, `554 tok/s` code"
+      }
+    ],
+    "header_line": 264,
+    "header": "| GPU | Arch | Year | Checkpoint / Mode | VRAM | Chat decode | Code decode | Prefill |"
+  },
+  "race": {
+    "context_tokens": 1048576,
+    "heats": [
+      {
+        "id": "v100",
+        "card": "Tesla V100 32 GB",
+        "headline": "Tesla V100 (2017): same checkpoint on both sides, our own cards",
+        "lanes": [
+          {
+            "id": "resident",
+            "label": "Every token's KV kept on the card (Q4_0)",
+            "tok_s": 17.13,
+            "source_id": "atlas_resident_v100",
+            "checked": "needles 3/3 at 1M"
+          },
+          {
+            "id": "thermal",
+            "label": "Thermal KV: 64K window on the card, older pages parked in host RAM",
+            "tok_s": 78.08,
+            "source_id": "thermal_v100",
+            "checked": "24/24 answers at 1M",
+            "median_over_six_lengths": 74.4
+          }
+        ],
+        "same": [
+          "Checkpoint: native Inkling-2-Mini on both sides.",
+          "Card model: Tesla V100, our own machines."
+        ],
+        "differences": [
+          "Build: dense on main (2050ba4 / 8b92ef5); Thermal KV on development build 002edc0ba1a3, not merged.",
+          "KV format: dense keeps Q4_0 for every token; Thermal KV keeps FP8 in the window and Q4_0 for parked pages.",
+          "Workload: the dense figure is 'Decode @ 1M' from a needle test whose output length the README does not state; the Thermal KV figure is a 128-token plain-decoding probe timed after 8 parked pages were brought back.",
+          "What each token reads: dense attends to all 1,048,576 tokens; Thermal KV attends to its on-card window (40,960 tokens during the 1M probe).",
+          "One run each; separate runs, not one bench session."
+        ]
+      },
+      {
+        "id": "rtx3090",
+        "card": "RTX 3090 24 GB",
+        "headline": "RTX 3090 (2020): three ways to hold the KV; checkpoint and machine differ",
+        "lanes": [
+          {
+            "id": "paged",
+            "label": "Every token's KV kept, paged to host RAM (card held to 12 GB)",
+            "tok_s": 0.52,
+            "source_id": "atlas_paged_3090",
+            "checked": "needles 6/6",
+            "lane_note": "9 GB EXL3 checkpoint"
+          },
+          {
+            "id": "resident",
+            "label": "Every token's KV kept on the card (Q4_0)",
+            "tok_s": 29.23,
+            "source_id": "atlas_resident_3090",
+            "checked": "needles 9/9",
+            "lane_note": "9 GB EXL3 checkpoint"
+          },
+          {
+            "id": "thermal",
+            "label": "Thermal KV: 64K window on the card, older pages parked in host RAM",
+            "tok_s": 84.91,
+            "source_id": "thermal_rtx3090",
+            "checked": "24/24 answers at 1M",
+            "median_over_six_lengths": 82.3,
+            "lane_note": "native checkpoint, rented card"
+          }
+        ],
+        "same": [
+          "Card model: RTX 3090."
+        ],
+        "differences": [
+          "Checkpoint: the two dense lanes use the 9 GB EXL3 checkpoint; Thermal KV uses the native checkpoint.",
+          "Machine: the Thermal KV run was on a rented RTX 3090; the README does not say which machine the dense rows ran on.",
+          "Build: dense on branch feat/kvq4-elastic-9g; Thermal KV on development build 002edc0ba1a3, not merged.",
+          "Workload: the dense figure is 'Decode @ 1M' from a needle test whose output length the README does not state; the Thermal KV figure is a 128-token plain-decoding probe timed after 8 parked pages were brought back.",
+          "What each token reads: dense attends to all 1,048,576 tokens; Thermal KV attends to its on-card window (40,960 tokens during the 1M probe).",
+          "One run each; separate runs, not one bench session."
+        ]
+      }
+    ],
+    "other_pair": {
+      "card": "RTX 4090 24 GB",
+      "dense_resident_tok_s": 52.92,
+      "thermal_tok_s": 126.67,
+      "note": "dense: 9 GB EXL3 checkpoint, main @ 2050ba4; Thermal KV: native checkpoint, development build"
+    },
+    "ratios_not_printed": "No ratio is in this file or on screen: the two sides differ in build and workload (and on the RTX cards in checkpoint and machine), and a ratio would read as a controlled comparison that was not run.",
+    "pacing": "Each lane writes characters at its measured tok/s (4 characters per token). The text is filler, not model output."
+  },
+  "must_not_say": [
+    "That dense decode falls in general: a fall is measured for two series only (upstream ingine 354 to 258 with drafting on, and our paged row 2.93 to 0.52, where paging is part of the change).",
+    "That another engine loses more than Thermal KV: no other engine has a decode figure at 262,144 tokens or more, and no dense decode series exists on the same card at several lengths.",
+    "A falling curve for the three rows that keep every token's KV on the card: they have one measured length each.",
+    "O(1), or any ratio between a dense figure and a Thermal KV figure."
+  ],
+  "falls_quote": {
+    "readme_line": 533,
+    "quote": "Two series that keep every token's KV have more than one length on one card at one setting, and decode speed falls in both as the context fills"
+  },
+  "not_drawn": [
+    {
+      "what": "vLLM, SGLang, Kern, llama.cpp, Project Maya, StrataEngine, NInfer, Lapilli",
+      "why": "No decode figure on a prompt of 262,144 tokens or more in the repository. Named on the end card as not measured.",
+      "readme_line": 529,
+      "quote": "no decode figure on a prompt of 262,144 tokens or more in this repository"
+    },
+    {
+      "what": "Tesla V100 Series C stretch run (build ab6a10c0): 73.1 tok/s at 262,144 and 70.97 at 6,500,000 (23/24 there)",
+      "why": "Not in README_AGENTS.md or the ladder report; two lengths only; outside the 0 to 5M axis shared with videos 2 and 3. The brief's 74.02 is not in this file."
+    },
+    {
+      "what": "RTX 4090 in 12 GB mode, paged: 1.25 tok/s at 1M",
+      "why": "One decode length; listed, not drawn.",
+      "readme_line": 440,
+      "quote": "| `1.25 tok/s` |"
+    },
+    {
+      "what": "RTX 2060 6 GB (0.20), RTX A2000 6 GB (1.71), RTX 3090 in 6 GB mode (0.60 tok/s) at 1M",
+      "why": "6 GB paged rows, one length each; they would add three more points near 0 and no second length.",
+      "quotes": [
+        {
+          "readme_line": 436,
+          "quote": "| `0.20 tok/s` |"
+        },
+        {
+          "readme_line": 437,
+          "quote": "| **`1.71 tok/s`** |"
+        },
+        {
+          "readme_line": 438,
+          "quote": "| `0.60 tok/s` |"
+        }
+      ]
+    },
+    {
+      "what": "RTX PRO 6000 live server, 629 to 719 tok/s with --max-ctx 1048576",
+      "why": "A server configured for 1M with drafting on; the prompt length at those rates is not stated, so it is not a 1M decode figure."
+    },
+    {
+      "what": "atlas-ingine plain decoding on a shared RTX PRO 6000: 79.51 at 4,096, 102.23 at 16,384, 65.68 at 63,488",
+      "why": "The README says this series is not ordered by length and is not evidence either way."
+    }
+  ],
+  "not_drawn_on_screen": "Also not drawn: four more paged rows at 1M, one length each: RTX 4090 in 12 GB mode 1.25 tok/s, RTX A2000 6 GB 1.71, RTX 3090 in 6 GB mode 0.60, RTX 2060 6 GB 0.20.",
+  "source_disagreements_with_brief": [
+    {
+      "brief": "Dense resident 1M figures shown 'vs 236.7 @ 64K' (RTX 4090) and 'vs 154.9 @ 64K' (RTX 3090) as one falling curve.",
+      "source": "The 64K rows are short-prompt figures on a different checkpoint (atlas-12g on the RTX 4090, native on the RTX 3090; the 1M rows use the 9 GB EXL3), and README line 502 says rows on different checkpoints are not points of one curve.",
+      "done": "Drawn as hollow reference marks in a separate 'short prompts' column, not joined to the 1M points."
+    },
+    {
+      "brief": "'Flat O(1)' Thermal KV decode.",
+      "source": "Measured: every length within 4.9 % of each card's median on the six cards that ran all six; from 1M to 5M the probe rate changes by -8.1 % to -2.9 %.",
+      "done": "The video says 'within 4.9 % of each card's median' and prints the 1M to 5M change. It does not say O(1)."
+    },
+    {
+      "brief": "Dense curves 'collapsing to OOM'.",
+      "source": "No dense decode run reached a memory limit. The three resident rows have one length each (1M); upstream has two (131K, 254K); the paged row has two (262K, 1M).",
+      "done": "Walls are drawn as estimates with the same dashed-line and red-X convention as video 3, and labelled as estimates."
+    },
+    {
+      "brief": "Tesla V100 '74.02 Series C ab6a10c0 (and 70.97 @ 6.5M)'.",
+      "source": "The ab6a10c0 stretch file has 73.1 at 262,144 and 70.97 at 6,500,000; 74.02 is not in it. Series C is not in the README or the report.",
+      "done": "Not drawn; listed above."
+    },
+    {
+      "brief": "(none; two lines in the source were out of date)",
+      "source": "Until 2026-11-29 the README's decode table said the bounded window was 'not measured at any length'. Fixed in atlas-ingine PR #88 (merge 032b324): line 528 now points to the ladder table and line 537 states the 4.9 % and the 1M to 5M change.",
+      "done": "The video uses the ladder's result files. Line 538 still lists what is not measured: a dense decode series on the same card, and any other engine at 262K tokens or more.",
+      "quotes": [
+        {
+          "readme_line": 537,
+          "quote": "from 1M to 5M the probe rate is 2.9 % to 8.1 % lower on those cards"
+        },
+        {
+          "readme_line": 538,
+          "quote": "Until they exist, this repository does not show that another engine loses more."
+        }
+      ]
+    },
+    {
+      "brief": "benchmarker is measuring Project Maya, StrataEngine v0.2.23 and NInfer at 262K and above 'so we can drop them in'.",
+      "source": "No such result exists yet.",
+      "done": "The end card says these engines have no decode figure at 262K or more in the repository. No promise of future numbers is on screen."
+    }
+  ],
+  "unsure": [
+    "The ladder's checkpoint is named in its rule file (PASS_RULE_1033_LADDER.md line 30), not in the report; the result files carry the same config.json hash.",
+    "No decode probe exists for the B300 dense run, so there is no dense decode figure on that card.",
+    "The README does not state how many tokens the 'Decode @ 1M' figures were timed over.",
+    "The three Q4_0 wall estimates read the card label as GiB, which puts the wall later than the published free memory would (alternatives are in each row). The RTX 4090 row has no published free figure.",
+    "The upstream series uses speculative drafting and the Thermal KV probes do not; its two points are still the only external decode figures above 100K tokens in the repository."
+  ]
+}
