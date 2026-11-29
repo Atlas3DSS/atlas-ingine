@@ -132,6 +132,38 @@ class TestIsolatedScorer(unittest.TestCase):
         self.assertFalse(res["passed"], res)
         self.assertEqual(res.get("error"), "stdout_limit_exceeded")
 
+    def test_child_process_and_thread_creation_disallowed_by_kernel(self) -> None:
+        spec = {
+            "mode": "call",
+            "symbol": "probe_tasks",
+            "cases": [{"args": [], "expected": ["fork_eperm", "thread_blocked"]}],
+        }
+        code = (
+            "import errno, os, threading\n"
+            "def probe_tasks():\n"
+            "    out = []\n"
+            "    try:\n"
+            "        pid = os.fork()\n"
+            "        if pid == 0:\n"
+            "            os._exit(0)\n"
+            "        os.waitpid(pid, 0)\n"
+            "        out.append('FORK_ALLOWED')\n"
+            "    except PermissionError:\n"
+            "        out.append('fork_eperm')\n"
+            "    except OSError as e:\n"
+            "        out.append('fork_eperm' if e.errno == errno.EPERM else f'fork_other:{e.errno}')\n"
+            "    try:\n"
+            "        t = threading.Thread(target=lambda: None)\n"
+            "        t.start()\n"
+            "        t.join()\n"
+            "        out.append('THREAD_ALLOWED')\n"
+            "    except (RuntimeError, PermissionError, OSError):\n"
+            "        out.append('thread_blocked')\n"
+            "    return out\n"
+        )
+        res = run_isolated_python_tests(code, spec)
+        self.assertTrue(res["passed"], res)
+
     def test_refuses_scoring_when_os_isolation_unavailable(self) -> None:
         spec = {"mode": "call", "symbol": "add", "cases": [{"args": [1, 2], "expected": 3}]}
         res = run_isolated_python_tests(

@@ -403,10 +403,67 @@ _SANDBOX_MAX_STDOUT_BYTES = 65536
 _SANDBOX_MAX_STDERR_BYTES = 16384
 
 _SANDBOX_CHILD_RUNNER = r"""
+import ctypes
+import errno
 import io
 import json
+import platform
 import resource
+import struct
 import sys
+
+def _install_no_task_seccomp():
+    # Kernel-enforced seccomp-BPF filter disallowing child process/thread creation
+    # and execve/execveat so the sandbox stays strictly 1 single-threaded task,
+    # making RLIMIT_CPU and RLIMIT_AS exact aggregate sandbox bounds.
+    arch = platform.machine()
+    if arch in ("x86_64", "AMD64"):
+        audit_arch = 0xC000003E  # AUDIT_ARCH_X86_64
+        blocked = (56, 57, 58, 59, 322, 435)  # clone, fork, vfork, execve, execveat, clone3
+    elif arch in ("aarch64", "arm64"):
+        audit_arch = 0xC00000B7  # AUDIT_ARCH_AARCH64
+        blocked = (220, 221, 281, 435)  # clone, execve, execveat, clone3
+    else:
+        raise RuntimeError(f"seccomp_unsupported_arch:{arch}")
+
+    BPF_LD, BPF_W, BPF_ABS = 0x00, 0x00, 0x20
+    BPF_JMP, BPF_JEQ, BPF_K = 0x05, 0x10, 0x00
+    BPF_RET = 0x06
+    SECCOMP_RET_KILL_PROCESS = 0x80000000
+    SECCOMP_RET_ALLOW = 0x7FFF0000
+    SECCOMP_RET_ERRNO = 0x00050000 | (errno.EPERM & 0xFFFF)
+
+    # Load arch (offset 4 in struct seccomp_data) and kill on arch mismatch (prevents compat-syscall bypass).
+    insns = [
+        (BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
+        (BPF_JMP | BPF_JEQ | BPF_K, 1, 0, audit_arch),
+        (BPF_RET | BPF_K, 0, 0, SECCOMP_RET_KILL_PROCESS),
+        # Load syscall nr (offset 0 in struct seccomp_data).
+        (BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+    ]
+    n = len(blocked)
+    for i, nr in enumerate(blocked):
+        # Jump to EPERM return at end if equal; else fall through to next check.
+        jt = n - i
+        insns.append((BPF_JMP | BPF_JEQ | BPF_K, jt, 0, nr))
+    insns.append((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW))
+    insns.append((BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO))
+
+    bpf_buf = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", c, jt, jf, k) for c, jt, jf, k in insns))
+    class SockFprog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+    fprog = SockFprog(len(insns), ctypes.addressof(bpf_buf))
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    libc.prctl.restype = ctypes.c_int
+    PR_SET_NO_NEW_PRIVS = 38
+    PR_SET_SECCOMP = 22
+    SECCOMP_MODE_FILTER = 2
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_NO_NEW_PRIVS) failed")
+    if libc.prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(fprog), 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_SECCOMP) failed")
 
 def _main():
     payload = json.loads(sys.stdin.read())
@@ -416,12 +473,13 @@ def _main():
     cases = payload["cases"]
     tuple_arg_index = payload.get("tuple_arg_index")
 
-    # Apply strict kernel resource limits before executing untrusted candidate code.
+    # Apply strict kernel resource limits and seccomp task-creation ban before candidate code runs.
     resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
     resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
+    _install_no_task_seccomp()
 
     ns = {"__name__": "__candidate__"}
     cap_out = io.StringIO()
