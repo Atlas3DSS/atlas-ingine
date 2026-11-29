@@ -4,6 +4,7 @@
 #include "core/hal.h"
 #include "core/ops.h"
 #include "core/safetensors.h"
+#include "portable/portable_dflash2.h"
 #include "portable/portable_model.h"
 #include "portable/portable_ops.h"
 
@@ -1392,12 +1393,440 @@ void test_split_kv_attn_m1_parity() {
   }
 }
 
+bool f32_buffers_bit_exact_finite(const float* a, const float* b, std::size_t n, const char* label) {
+  for (std::size_t i = 0; i < n; ++i) {
+    std::uint32_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a[i], sizeof(ua));
+    std::memcpy(&ub, &b[i], sizeof(ub));
+    if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+      std::printf("  NON-FINITE in %s at idx=%zu: a_bits=0x%08x b_bits=0x%08x\n", label, i, ua, ub);
+      return false;
+    }
+    if (ua != ub) {
+      std::printf("  BIT DIFF in %s at idx=%zu: a=%.8g (0x%08x) b=%.8g (0x%08x)\n",
+                  label, i, a[i], ua, b[i], ub);
+      return false;
+    }
+  }
+  return true;
+}
+
+void test_verify_rollback_wraparound_parity() {
+  constexpr int V = 64;
+  constexpr int NE = 16;
+  XorRng rng(10341034);
+  PortableWeights w = make_synthetic_weights(rng, V, NE);
+  PortableConfig cfg;
+  cfg.max_ctx = 1200;
+  cfg.kv_last_full = false;
+  cfg.kv_format = PortableKvFormat::Fp8;
+  cfg.num_threads = 2;
+  auto eng = PortableEngine::create_for_test(std::move(w), cfg);
+
+  // Seed a wrapped-around state at pos0 = 1050 (> WINDOW=1024) with non-zero KV and conv states.
+  constexpr int pos0 = 1050;
+  PortableState st0 = eng->make_state(cfg.max_ctx);
+  st0.length = pos0;
+  st0.history_tokens.resize(pos0, 1);
+  for (int r = 0; r < model::NUM_SLIDING_VISITS; ++r) {
+    auto* rk = st0.k_ring_at(r);
+    auto* rv = st0.v_ring_at(r);
+    auto* rp = st0.ring_pos_at(r);
+    for (int s = 0; s < model::WINDOW; ++s) {
+      // Slots 0..(pos0-1025) hold positions 1024..(pos0-1); slots (pos0-1024)..1023 hold (pos0-1024)..1023.
+      const int p = (s < (pos0 - model::WINDOW)) ? (model::WINDOW + s) : s;
+      rp[s] = p;
+      for (int c = 0; c < model::KV_DIM; ++c) {
+        rk[static_cast<std::size_t>(s) * model::KV_DIM + c] = detail::float_to_act(rng.uniform(-0.5f, 0.5f));
+        rv[static_cast<std::size_t>(s) * model::KV_DIM + c] = detail::float_to_act(rng.uniform(-0.5f, 0.5f));
+      }
+    }
+  }
+  for (auto& b : st0.k_full) b = static_cast<std::uint8_t>(rng.byte() & 0x3fu);
+  for (auto& b : st0.v_full) b = static_cast<std::uint8_t>(rng.byte() & 0x3fu);
+  for (auto& f : st0.conv_k) f = detail::act_round(rng.uniform(-0.25f, 0.25f));
+  for (auto& f : st0.conv_v) f = detail::act_round(rng.uniform(-0.25f, 0.25f));
+  for (auto& f : st0.conv_attn) f = detail::act_round(rng.uniform(-0.25f, 0.25f));
+  for (auto& f : st0.conv_mlp) f = detail::act_round(rng.uniform(-0.25f, 0.25f));
+
+  PortableState st_seq = st0;
+  PortableState st_spec = st0;
+
+  // Run 3 speculative verify_block(M=8) + rollback_verify rounds (n_keep = 3, 5, 2) with mismatched drafts!
+  const int n_keeps[3] = {3, 5, 2};
+  std::vector<std::int32_t> accepted_seq;
+  std::vector<std::vector<float>> spec_logits_seq;
+  ingine::portable::PortableVerifySnapshot snap;
+  std::vector<float> all_logits(8u * V);
+  std::vector<std::uint16_t> taps(8u * 4u * model::HIDDEN);
+
+  eng->invalidate_gpu_kv_cache();
+  for (int rnd = 0; rnd < 3; ++rnd) {
+    std::array<std::int32_t, 8> blk{};
+    for (int m = 0; m < 8; ++m) blk[m] = static_cast<std::int32_t>((rnd * 17 + m * 5 + 3) % V);
+    const int pcur = st_spec.length;
+    CHECK(eng->verify_block(st_spec, blk, pcur, all_logits.data(), taps.data(), snap, /*track_thermal_heat=*/true));
+    const int nk = n_keeps[rnd];
+    for (int m = 0; m < nk; ++m) {
+      accepted_seq.push_back(blk[m]);
+      spec_logits_seq.emplace_back(all_logits.begin() + static_cast<std::ptrdiff_t>(m) * V,
+                                   all_logits.begin() + static_cast<std::ptrdiff_t>(m + 1) * V);
+    }
+    eng->rollback_verify(st_spec, snap, nk, all_logits.data() + static_cast<std::size_t>(nk - 1) * V);
+    CHECK(st_spec.has_logits);
+  }
+
+  // Now run exact M=1 decode_step on st_seq over the exact same accepted tokens!
+  eng->invalidate_gpu_kv_cache();
+  bool all_steps_bit_exact = true;
+  std::vector<float> seq_logits(V);
+  for (std::size_t i = 0; i < accepted_seq.size(); ++i) {
+    eng->decode_step(st_seq, accepted_seq[i], st_seq.length, seq_logits.data());
+    if (!f32_buffers_bit_exact_finite(spec_logits_seq[i].data(), seq_logits.data(),
+                                      static_cast<std::size_t>(V), "verify_rollback_step_logits")) {
+      std::printf("  verify_rollback_wraparound step=%zu (pos=%d) FAILED bit-exact finite check\n",
+                  i, st_seq.length - 1);
+      all_steps_bit_exact = false;
+    }
+  }
+  const bool last_logits_eq =
+      st_spec.has_logits && st_seq.has_logits &&
+      st_spec.last_logits.size() == st_seq.last_logits.size() &&
+      f32_buffers_bit_exact_finite(st_spec.last_logits.data(), st_seq.last_logits.data(),
+                                   st_seq.last_logits.size(), "st_last_logits");
+  const bool conv_eq =
+      f32_buffers_bit_exact_finite(st_spec.conv_k.data(), st_seq.conv_k.data(), st_seq.conv_k.size(), "conv_k") &&
+      f32_buffers_bit_exact_finite(st_spec.conv_v.data(), st_seq.conv_v.data(), st_seq.conv_v.size(), "conv_v") &&
+      f32_buffers_bit_exact_finite(st_spec.conv_attn.data(), st_seq.conv_attn.data(), st_seq.conv_attn.size(), "conv_attn") &&
+      f32_buffers_bit_exact_finite(st_spec.conv_mlp.data(), st_seq.conv_mlp.data(), st_seq.conv_mlp.size(), "conv_mlp");
+  std::printf("verify_rollback_wraparound_parity: steps_bit_exact=%d last_logits_eq=%d k_ring_eq=%d rpos_eq=%d conv_eq=%d\n",
+              all_steps_bit_exact ? 1 : 0,
+              last_logits_eq ? 1 : 0,
+              st_spec.k_ring == st_seq.k_ring ? 1 : 0,
+              st_spec.ring_pos == st_seq.ring_pos ? 1 : 0,
+              conv_eq ? 1 : 0);
+  CHECK(all_steps_bit_exact);
+  CHECK(last_logits_eq);
+  CHECK(st_spec.k_ring == st_seq.k_ring);
+  CHECK(st_spec.v_ring == st_seq.v_ring);
+  CHECK(st_spec.ring_pos == st_seq.ring_pos);
+  CHECK(conv_eq);
+
+  // Verify rolled-back state's saved/reloaded checkpoint preserves bit-exact last_logits for exact-prefix reuse,
+  // and that rollback_verify(..., accepted_last_logits=nullptr) invalidates has_logits so stale logits are never reused.
+  const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "ingine_1034_rb_ckpt";
+  std::filesystem::create_directories(tmp_dir);
+  const std::filesystem::path ckpt_ok = tmp_dir / "rolled_ok.ingckpt";
+  const std::filesystem::path ckpt_inv = tmp_dir / "rolled_inv.ingckpt";
+  eng->save_kv_checkpoint(st_spec, st_spec.history_tokens, ckpt_ok);
+  PortableState st_reloaded = eng->make_state(cfg.max_ctx);
+  const int loaded_pos = eng->load_kv_checkpoint(st_reloaded, st_spec.history_tokens, ckpt_ok);
+  CHECK(loaded_pos == st_seq.length);
+  CHECK(st_reloaded.has_logits);
+  CHECK(f32_buffers_bit_exact_finite(st_reloaded.last_logits.data(), st_seq.last_logits.data(),
+                                     st_seq.last_logits.size(), "reloaded_last_logits"));
+
+  PortableState st_inv = st0;
+  eng->invalidate_gpu_kv_cache();
+  std::array<std::int32_t, 8> blk_inv{3, 8, 13, 18, 23, 28, 33, 38};
+  CHECK(eng->verify_block(st_inv, blk_inv, st_inv.length, all_logits.data(), taps.data(), snap, true));
+  eng->rollback_verify(st_inv, snap, 3, nullptr);
+  CHECK(!st_inv.has_logits);
+  eng->save_kv_checkpoint(st_inv, st_inv.history_tokens, ckpt_inv);
+  PortableState st_inv_reload = eng->make_state(cfg.max_ctx);
+  const PortableKvLoadResult exact_reuse = eng->try_load_kv_checkpoint(st_inv_reload, st_inv.history_tokens, ckpt_inv);
+  CHECK(!exact_reuse.loaded);
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void test_speculative_stop_prefix_and_prefill_cache() {
+  constexpr int V = 64;
+  constexpr int NE = 16;
+  XorRng rng(10349999);
+  PortableWeights w = make_synthetic_weights(rng, V, NE);
+  // Give each token v an orthogonal block in embed_act and wire unembed row (v + 1) % V to that block
+  // so greedy decoding follows a deterministic non-repeating sequence (guaranteeing a mid-run stop token).
+  constexpr int H = model::HIDDEN;
+  constexpr int kBlk = H / V;  // 36
+  w.embed_is_q4 = false;
+  w.embed_q4.clear();
+  w.embed_act.assign(static_cast<std::size_t>(V) * H, detail::float_to_act(0.0f));
+  for (int v = 0; v < V; ++v) {
+    for (int d = 0; d < kBlk; ++d) {
+      w.embed_act[static_cast<std::size_t>(v) * H + static_cast<std::size_t>(v) * kBlk + d] =
+          detail::float_to_act(2.0f);
+    }
+  }
+  {
+    PortableDenseMatrix um;
+    um.rows = V;
+    um.cols = H;
+    um.is_fp8 = true;
+    um.fp8_weights = DeviceBuffer(static_cast<std::size_t>(V) * H);
+    um.fp8_scales = DeviceBuffer(static_cast<std::size_t>(V) * sizeof(float));
+    auto* uw = static_cast<std::uint8_t*>(um.fp8_weights.p);
+    auto* us = static_cast<float*>(um.fp8_scales.p);
+    std::memset(uw, 0, um.fp8_weights.bytes);
+    const std::uint8_t fp8_one = detail::float_to_fp8_e4m3fn_sat(1.0f);
+    for (int v = 0; v < V; ++v) {
+      const int next_v = (v + 1) % V;
+      us[next_v] = 1.0f;
+      for (int d = 0; d < kBlk; ++d) {
+        uw[static_cast<std::size_t>(next_v) * H + static_cast<std::size_t>(v) * kBlk + d] = fp8_one;
+      }
+    }
+    um.fp8_weights.flush_host_writes(um.fp8_weights.bytes);
+    um.fp8_scales.flush_host_writes(um.fp8_scales.bytes);
+    w.unembed_slabs.clear();
+    w.unembed_slabs.push_back(std::move(um));
+  }
+  PortableConfig cfg;
+  cfg.max_ctx = 128;
+  cfg.kv_last_full = false;
+  cfg.kv_format = PortableKvFormat::Fp8;
+  cfg.num_threads = 2;
+  auto eng = PortableEngine::create_for_test(std::move(w), cfg);
+
+  const std::vector<std::int32_t> prompt = {1, 5, 9, 13, 17, 21, 25, 29};
+  auto argmax = [&](const std::vector<float>& logits) -> std::int32_t {
+    int best = 0;
+    for (int i = 1; i < V; ++i) {
+      if (logits[static_cast<std::size_t>(i)] > logits[static_cast<std::size_t>(best)]) best = i;
+    }
+    return best;
+  };
+
+  // 1. Compute full 12-token serial greedy trajectory so we can place a stop token mid-accepted-run.
+  PortableState st_full = eng->make_state(cfg.max_ctx);
+  std::vector<float> logits(V, 0.0f);
+  eng->prefill(st_full, prompt, 0, logits.data());
+  std::vector<std::int32_t> full_seq;
+  full_seq.push_back(argmax(logits));
+  for (int i = 1; i < 12; ++i) {
+    eng->decode_step(st_full, full_seq.back(), st_full.length, logits.data());
+    full_seq.push_back(argmax(logits));
+  }
+  // Pick a stop token whose first appearance in full_seq is at stop_idx in [2, 6], so round 1
+  // (anchor=full_seq[0], M=8 block=full_seq[0..7]) hits the stop strictly mid-accepted-run
+  // while scripted drafts after stop_idx also match the target's post-stop continuation.
+  int stop_idx = -1;
+  for (int i = 2; i <= 6; ++i) {
+    if (std::find(full_seq.begin(), full_seq.begin() + i, full_seq[static_cast<std::size_t>(i)]) ==
+        full_seq.begin() + i) {
+      stop_idx = i;
+      break;
+    }
+  }
+  CHECK(stop_idx >= 2 && stop_idx <= 6);
+  const std::int32_t stop_tok = full_seq[static_cast<std::size_t>(std::max(0, stop_idx))];
+  const std::array<std::int32_t, 1> stop_ids = {stop_tok};
+
+  // Serial M=1 reference with stop_ids = {stop_tok}.
+  PortableState st_seq = eng->make_state(cfg.max_ctx);
+  eng->invalidate_gpu_kv_cache();
+  eng->prefill(st_seq, prompt, 0, logits.data());
+  std::vector<std::int32_t> seq_tokens;
+  {
+    std::int32_t tok = argmax(logits);
+    seq_tokens.push_back(tok);
+    while (static_cast<int>(seq_tokens.size()) < 12 && tok != stop_tok) {
+      eng->decode_step(st_seq, tok, st_seq.length, logits.data());
+      tok = argmax(logits);
+      seq_tokens.push_back(tok);
+    }
+  }
+  CHECK(static_cast<int>(seq_tokens.size()) == stop_idx + 1 && seq_tokens.back() == stop_tok);
+  CHECK(st_seq.length == static_cast<int>(prompt.size()) + stop_idx);
+
+  // Scripted drafter that proposes the exact full_seq[1..7] block (including post-stop matching tokens).
+  auto drafter = ingine::portable::PortableDFlash2Drafter::create_scripted_for_test(
+      V, [&](std::int32_t /*anchor*/, int P) {
+        std::array<std::int32_t, 7> out{};
+        const int gen_off = std::max(0, P - static_cast<int>(prompt.size()));
+        for (int i = 0; i < 7; ++i) {
+          const std::size_t idx = static_cast<std::size_t>(gen_off + 1 + i);
+          out[static_cast<std::size_t>(i)] = (idx < full_seq.size()) ? full_seq[idx] : 0;
+        }
+        return out;
+      });
+
+  // 2. Run production generate_speculative_greedy with stop_ids and verify tokens, accepted_drafts, and exact state.
+  PortableState st_spec = eng->make_state(cfg.max_ctx);
+  const auto sr = ingine::portable::generate_speculative_greedy(
+      *eng, st_spec, *drafter, prompt, /*max_new_tokens=*/12, stop_ids);
+  CHECK(sr.tokens == seq_tokens);
+  CHECK(sr.accepted_drafts == stop_idx - 1);  // Only full_seq[1..stop_idx-1] committed before stop_tok
+  CHECK(st_spec.length == st_seq.length);
+  CHECK(st_spec.history_tokens == st_seq.history_tokens);
+  CHECK(st_spec.has_logits && st_seq.has_logits);
+  CHECK(f32_buffers_bit_exact_finite(st_spec.last_logits.data(), st_seq.last_logits.data(),
+                                     st_seq.last_logits.size(), "stop_prefix_last_logits"));
+  CHECK(st_spec.k_ring == st_seq.k_ring);
+  CHECK(st_spec.v_ring == st_seq.v_ring);
+  CHECK(st_spec.ring_pos == st_seq.ring_pos);
+  CHECK(f32_buffers_bit_exact_finite(st_spec.conv_k.data(), st_seq.conv_k.data(), st_seq.conv_k.size(), "stop_conv_k"));
+  CHECK(f32_buffers_bit_exact_finite(st_spec.conv_v.data(), st_seq.conv_v.data(), st_seq.conv_v.size(), "stop_conv_v"));
+  CHECK(f32_buffers_bit_exact_finite(st_spec.conv_attn.data(), st_seq.conv_attn.data(), st_seq.conv_attn.size(), "stop_conv_attn"));
+  CHECK(f32_buffers_bit_exact_finite(st_spec.conv_mlp.data(), st_seq.conv_mlp.data(), st_seq.conv_mlp.size(), "stop_conv_mlp"));
+
+  // 3. Validate SpecPrefillCache: single-source state.last_logits + malformed rejections without state mutation.
+  PortableState st_pre = eng->make_state(cfg.max_ctx);
+  std::vector<float> pre_logits(V, 0.0f);
+  std::vector<std::uint16_t> pre_taps;
+  eng->invalidate_gpu_kv_cache();
+  CHECK(eng->prefill_with_taps(st_pre, prompt, 0, pre_logits.data(), &pre_taps, /*track_thermal_heat=*/true));
+  CHECK(st_pre.has_logits);
+  CHECK(f32_buffers_bit_exact_finite(st_pre.last_logits.data(), pre_logits.data(),
+                                     static_cast<std::size_t>(V), "prefill_state_last_logits"));
+
+  ingine::portable::SpecPrefillCache valid_cache;
+  valid_cache.state = &st_pre;
+  valid_cache.taps_act = pre_taps;
+  PortableState st_cached = eng->make_state(cfg.max_ctx);
+  const auto sr_cached = ingine::portable::generate_speculative_greedy(
+      *eng, st_cached, *drafter, prompt, /*max_new_tokens=*/12, stop_ids, &valid_cache);
+  CHECK(sr_cached.tokens == seq_tokens);
+  CHECK(sr_cached.accepted_drafts == stop_idx - 1);
+  CHECK(st_cached.length == st_seq.length);
+  CHECK(st_cached.history_tokens == st_seq.history_tokens);
+  CHECK(f32_buffers_bit_exact_finite(st_cached.last_logits.data(), st_seq.last_logits.data(),
+                                     st_seq.last_logits.size(), "cached_last_logits"));
+
+  // Budget=1 cached vs uncached parity using state.last_logits as single source of truth.
+  {
+    PortableState st_u1 = eng->make_state(cfg.max_ctx);
+    PortableState st_c1 = eng->make_state(cfg.max_ctx);
+    const auto r_u1 = ingine::portable::generate_speculative_greedy(*eng, st_u1, *drafter, prompt, 1);
+    const auto r_c1 = ingine::portable::generate_speculative_greedy(*eng, st_c1, *drafter, prompt, 1, {}, &valid_cache);
+    CHECK(r_u1.tokens.size() == 1u && r_c1.tokens == r_u1.tokens);
+    CHECK(r_c1.tokens[0] == argmax(st_pre.last_logits));
+    CHECK(st_c1.length == st_u1.length && st_c1.history_tokens == st_u1.history_tokens);
+  }
+
+  // Null state
+  {
+    auto bad = valid_cache;
+    bad.state = nullptr;
+    CHECK(throws_ex([&]() {
+      (void)ingine::portable::generate_speculative_greedy(*eng, st_cached, *drafter, prompt, 12, stop_ids, &bad);
+    }));
+  }
+  // Mismatched prompt history
+  {
+    PortableState bad_st = st_pre;
+    bad_st.history_tokens[2] ^= 1;
+    auto bad = valid_cache;
+    bad.state = &bad_st;
+    CHECK(throws_ex([&]() {
+      (void)ingine::portable::generate_speculative_greedy(*eng, st_cached, *drafter, prompt, 12, stop_ids, &bad);
+    }));
+  }
+  // Mismatched state length
+  {
+    PortableState bad_st = st_pre;
+    bad_st.length -= 1;
+    auto bad = valid_cache;
+    bad.state = &bad_st;
+    CHECK(throws_ex([&]() {
+      (void)ingine::portable::generate_speculative_greedy(*eng, st_cached, *drafter, prompt, 12, stop_ids, &bad);
+    }));
+  }
+  // Missing has_logits on cached state (must throw before mutating caller state)
+  {
+    PortableState bad_st = st_pre;
+    bad_st.has_logits = false;
+    auto bad = valid_cache;
+    bad.state = &bad_st;
+    const int saved_len = st_cached.length;
+    CHECK(throws_ex([&]() {
+      (void)ingine::portable::generate_speculative_greedy(*eng, st_cached, *drafter, prompt, 1, {}, &bad);
+    }));
+    CHECK(st_cached.length == saved_len);
+  }
+  // Wrong last_logits size on cached state
+  {
+    PortableState bad_st = st_pre;
+    bad_st.last_logits.pop_back();
+    auto bad = valid_cache;
+    bad.state = &bad_st;
+    CHECK(throws_ex([&]() {
+      (void)ingine::portable::generate_speculative_greedy(*eng, st_cached, *drafter, prompt, 1, {}, &bad);
+    }));
+  }
+  // Truncated taps span
+  {
+    auto bad = valid_cache;
+    bad.taps_act = std::span<const std::uint16_t>(pre_taps.data(), pre_taps.size() - 1u);
+    CHECK(throws_ex([&]() {
+      (void)ingine::portable::generate_speculative_greedy(*eng, st_cached, *drafter, prompt, 12, stop_ids, &bad);
+    }));
+  }
+
+  // 4. kv_last_full=true parity between cached and uncached: budget=1 and budget=2 (M=1 verify) both succeed
+  //    identically; budget=3 (actual M=2 verify) throws on both cached and uncached.
+  {
+    XorRng rng_lf(10349999);
+    PortableWeights w_lf = make_synthetic_weights(rng_lf, V, NE);
+    PortableConfig cfg_lf = cfg;
+    cfg_lf.kv_last_full = true;
+    auto eng_lf = PortableEngine::create_for_test(std::move(w_lf), cfg_lf);
+
+    PortableState st_pre_lf = eng_lf->make_state(cfg_lf.max_ctx);
+    std::vector<float> pre_logits_lf(V, 0.0f);
+    std::vector<std::uint16_t> pre_taps_lf;
+    CHECK(eng_lf->prefill_with_taps(st_pre_lf, prompt, 0, pre_logits_lf.data(), &pre_taps_lf,
+                                    /*track_thermal_heat=*/true));
+    ingine::portable::SpecPrefillCache cache_lf;
+    cache_lf.state = &st_pre_lf;
+    cache_lf.taps_act = pre_taps_lf;
+
+    // budget=1: no verify
+    PortableState st_lf_u1 = eng_lf->make_state(cfg_lf.max_ctx);
+    PortableState st_lf_c1 = eng_lf->make_state(cfg_lf.max_ctx);
+    const auto r_lf_u1 = ingine::portable::generate_speculative_greedy(*eng_lf, st_lf_u1, *drafter, prompt, 1);
+    const auto r_lf_c1 =
+        ingine::portable::generate_speculative_greedy(*eng_lf, st_lf_c1, *drafter, prompt, 1, {}, &cache_lf);
+    CHECK(r_lf_u1.tokens.size() == 1u && r_lf_c1.tokens == r_lf_u1.tokens);
+    CHECK(st_lf_c1.length == st_lf_u1.length && st_lf_c1.history_tokens == st_lf_u1.history_tokens);
+
+    // budget=2: single M=1 verify allowed under kv_last_full=true
+    PortableState st_lf_u2 = eng_lf->make_state(cfg_lf.max_ctx);
+    PortableState st_lf_c2 = eng_lf->make_state(cfg_lf.max_ctx);
+    const auto r_lf_u2 = ingine::portable::generate_speculative_greedy(*eng_lf, st_lf_u2, *drafter, prompt, 2);
+    const auto r_lf_c2 =
+        ingine::portable::generate_speculative_greedy(*eng_lf, st_lf_c2, *drafter, prompt, 2, {}, &cache_lf);
+    CHECK(r_lf_u2.tokens.size() == 2u && r_lf_c2.tokens == r_lf_u2.tokens);
+    CHECK(st_lf_c2.length == static_cast<int>(prompt.size()) + 1 && st_lf_u2.length == st_lf_c2.length);
+    CHECK(st_lf_c2.history_tokens == st_lf_u2.history_tokens);
+    CHECK(f32_buffers_bit_exact_finite(st_lf_c2.last_logits.data(), st_lf_u2.last_logits.data(),
+                                       st_lf_u2.last_logits.size(), "kv_last_full_b2_last_logits"));
+
+    // budget=3: actual M=2 verify throws under kv_last_full=true on both uncached and cached
+    PortableState st_lf_u3 = eng_lf->make_state(cfg_lf.max_ctx);
+    PortableState st_lf_c3 = eng_lf->make_state(cfg_lf.max_ctx);
+    CHECK(throws_ex([&]() {
+      (void)ingine::portable::generate_speculative_greedy(*eng_lf, st_lf_u3, *drafter, prompt, 3);
+    }));
+    CHECK(throws_ex([&]() {
+      (void)ingine::portable::generate_speculative_greedy(*eng_lf, st_lf_c3, *drafter, prompt, 3, {}, &cache_lf);
+    }));
+  }
+  std::printf("speculative_stop_prefix_and_prefill_cache: PASSED\n");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   const ingine::hal::DeviceCaps caps = ingine::hal::query_device_caps(0);
   std::printf("portable_model_parity backend=%s device=%s\n",
               ingine::hal::backend_name(caps.backend), caps.name.c_str());
+
+  if (argc > 1 && std::string(argv[1]) == "--wraparound-only") {
+    test_verify_rollback_wraparound_parity();
+    test_speculative_stop_prefix_and_prefill_cache();
+    return g_failures == 0 ? 0 : 1;
+  }
 
   test_fp8_roundtrip();
   test_q4_kv_oracle();
@@ -1411,6 +1840,8 @@ int main() {
   test_prefill_cancel_and_no_unfinished_save();
   test_moe_w13_w2_no_aliasing_and_q4_multislab();
   test_sha256_streaming_and_stage_timings();
+  test_verify_rollback_wraparound_parity();
+  test_speculative_stop_prefix_and_prefill_cache();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "portable_model_parity FAILED (%d checks)\n", g_failures);

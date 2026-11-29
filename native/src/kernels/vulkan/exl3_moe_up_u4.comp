@@ -1,0 +1,371 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Register-lean 512-thread unique-expert 2-slot direct-slab EXL3 MoE up shader for Adreno 750.
+// 512-thread WG = 8 tile-groups x 4 K-lanes x 16 rows = all 128 rows for FWHT128:
+// - Each thread owns 1 gate tile + 1 up tile across 2 slots (ONLY 4 FP32 accumulators: g0, u0, g1, u1).
+// - Preserves exact kt+=4 K-reduction order -> 0.000000 bit-identical with exl3_moe_up_d8.comp.
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XHatBuf { vec4 data[]; } xhat_buf;
+layout(std430, binding = 1) writeonly buffer OutBuf { uint data[]; } out_buf;
+layout(std430, binding = 2) readonly buffer Slot0 { uint data[]; } slot0;
+layout(std430, binding = 3) readonly buffer Slot1 { uint data[]; } slot1;
+layout(std430, binding = 4) readonly buffer Slot2 { uint data[]; } slot2;
+layout(std430, binding = 5) readonly buffer Slot3 { uint data[]; } slot3;
+layout(std430, binding = 6) readonly buffer Slot4 { uint data[]; } slot4;
+layout(std430, binding = 7) readonly buffer Slot5 { uint data[]; } slot5;
+layout(std430, binding = 8) readonly buffer Slot6 { uint data[]; } slot6;
+layout(std430, binding = 9) readonly buffer Slot7 { uint data[]; } slot7;
+
+layout(push_constant) uniform PushConsts {
+  uint flags;  // bits[3:0]=bits, bits[7:4]=io_mode, bits[15:8]=batch_k
+  uint hidden_size;
+  uint inter_size;
+  float gate_softcap;
+  float up_softcap;
+  uint xhat_word_off;
+  uint out_byte_off;
+  uint codes_word_off[8];
+  uint rout_byte_off[8];
+  uint slot_pack[8];  // s0[5:0], s1[11:6], cnt[27:24] == 2
+} pc;
+
+shared float s_yg[128];
+shared float s_yu[128];
+shared float s_red0[512];
+shared float s_red1[512];
+
+float fp16_bits_to_float(uint h) { return unpackHalf2x16(h & 0xffffu).x; }
+float bf16_bits_to_float(uint b) { return uintBitsToFloat((b & 0xffffu) << 16u); }
+
+uint float_to_bf16_bits_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return (w >> 16u) | 0x40u;
+  return ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+float round_io(float f, uint io_mode) {
+  if (io_mode == 1u) return bf16_bits_to_float(float_to_bf16_bits_rn(f));
+  if (io_mode == 2u) return fp16_bits_to_float(float_to_fp16_bits_sat(f));
+  return f;
+}
+
+uint encode_io(float f, uint io_mode) {
+  return (io_mode == 1u) ? float_to_bf16_bits_rn(f) : float_to_fp16_bits_sat(f);
+}
+
+#define LOAD4_SLOT(SLOT, base, i0, i1, i2, i3) \
+  w0 = SLOT.data[base + i0]; w1 = SLOT.data[base + i1]; w2 = SLOT.data[base + i2]; w3 = SLOT.data[base + i3];
+
+void read_slot4(uint ls, uint base, uint i0, uint i1, uint i2, uint i3,
+                out uint w0, out uint w1, out uint w2, out uint w3) {
+  switch (ls) {
+    case 0u: LOAD4_SLOT(slot0, base, i0, i1, i2, i3); break;
+    case 1u: LOAD4_SLOT(slot1, base, i0, i1, i2, i3); break;
+    case 2u: LOAD4_SLOT(slot2, base, i0, i1, i2, i3); break;
+    case 3u: LOAD4_SLOT(slot3, base, i0, i1, i2, i3); break;
+    case 4u: LOAD4_SLOT(slot4, base, i0, i1, i2, i3); break;
+    case 5u: LOAD4_SLOT(slot5, base, i0, i1, i2, i3); break;
+    case 6u: LOAD4_SLOT(slot6, base, i0, i1, i2, i3); break;
+    default: LOAD4_SLOT(slot7, base, i0, i1, i2, i3); break;
+  }
+}
+
+#define LOAD5_SLOT(SLOT, base, i0, i1, i2, i3, i4) \
+  w0 = SLOT.data[base + i0]; w1 = SLOT.data[base + i1]; w2 = SLOT.data[base + i2]; w3 = SLOT.data[base + i3]; w4 = SLOT.data[base + i4];
+
+void read_slot5(uint ls, uint base, uint i0, uint i1, uint i2, uint i3, uint i4,
+                out uint w0, out uint w1, out uint w2, out uint w3, out uint w4) {
+  switch (ls) {
+    case 0u: LOAD5_SLOT(slot0, base, i0, i1, i2, i3, i4); break;
+    case 1u: LOAD5_SLOT(slot1, base, i0, i1, i2, i3, i4); break;
+    case 2u: LOAD5_SLOT(slot2, base, i0, i1, i2, i3, i4); break;
+    case 3u: LOAD5_SLOT(slot3, base, i0, i1, i2, i3, i4); break;
+    case 4u: LOAD5_SLOT(slot4, base, i0, i1, i2, i3, i4); break;
+    case 5u: LOAD5_SLOT(slot5, base, i0, i1, i2, i3, i4); break;
+    case 6u: LOAD5_SLOT(slot6, base, i0, i1, i2, i3, i4); break;
+    default: LOAD5_SLOT(slot7, base, i0, i1, i2, i3, i4); break;
+  }
+}
+
+uint read_slot_u16(uint ls, uint byte_addr) {
+  uint idx = byte_addr >> 2u;
+  uint w = 0u;
+  switch (ls) {
+    case 0u: w = slot0.data[idx]; break;
+    case 1u: w = slot1.data[idx]; break;
+    case 2u: w = slot2.data[idx]; break;
+    case 3u: w = slot3.data[idx]; break;
+    case 4u: w = slot4.data[idx]; break;
+    case 5u: w = slot5.data[idx]; break;
+    case 6u: w = slot6.data[idx]; break;
+    default: w = slot7.data[idx]; break;
+  }
+  return (w >> ((byte_addr & 3u) * 8u)) & 0xffffu;
+}
+
+vec4 decode_mcg_quad_b2(uint win) {
+  uvec4 st = uvec4(win >> 16u, (win >> 14u) & 0xffffu, (win >> 12u) & 0xffffu, (win >> 10u) & 0xffffu);
+  uvec4 u = ((st * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+  f16vec2 v0 = unpackFloat2x16(u.x);
+  f16vec2 v1 = unpackFloat2x16(u.y);
+  f16vec2 v2 = unpackFloat2x16(u.z);
+  f16vec2 v3 = unpackFloat2x16(u.w);
+  return vec4(f16vec4(v0.x + v0.y, v1.x + v1.y, v2.x + v2.y, v3.x + v3.y));
+}
+
+vec4 decode_mcg_quad_b3(uint win) {
+  uvec4 st = uvec4(win >> 16u, (win >> 13u) & 0xffffu, (win >> 10u) & 0xffffu, (win >> 7u) & 0xffffu);
+  uvec4 u = ((st * 0xCBAC1FEDu) & 0x8fff8fffu) ^ 0x3b603b60u;
+  f16vec2 v0 = unpackFloat2x16(u.x);
+  f16vec2 v1 = unpackFloat2x16(u.y);
+  f16vec2 v2 = unpackFloat2x16(u.z);
+  f16vec2 v3 = unpackFloat2x16(u.w);
+  return vec4(f16vec4(v0.x + v0.y, v1.x + v1.y, v2.x + v2.y, v3.x + v3.y));
+}
+
+float accurate_tanh(float x) {
+  float ax = abs(x);
+  if (ax <= 0.75) {
+    float x2 = x * x;
+    return x * (945.0 + x2 * (105.0 + x2)) / (945.0 + x2 * (420.0 + 15.0 * x2));
+  }
+  if (ax >= 10.0) return (x >= 0.0) ? 1.0 : -1.0;
+  float e = exp(-2.0 * ax);
+  float t = (1.0 - e) / (1.0 + e);
+  return (x >= 0.0) ? t : -t;
+}
+
+float accurate_sigmoid(float x) {
+  if (x >= 0.0) return 1.0 / (1.0 + exp(-x));
+  if (x < -80.0) return 0.0;
+  float e = exp(x);
+  return e / (1.0 + e);
+}
+
+void main() {
+  uint blk = gl_WorkGroupID.x;
+  uint ls = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+
+  uint bits = pc.flags & 0xfu;
+  uint io_mode = (pc.flags >> 4u) & 0xfu;
+  uint batch_k = (pc.flags >> 8u) & 0xffu;
+  if (blk >= pc.inter_size / 128u || ls >= batch_k) return;
+
+  uint sp = pc.slot_pack[ls];
+  uint s0 = sp & 63u;
+  uint s1 = (sp >> 6u) & 63u;
+  uint cnt = (sp >> 24u) & 15u;
+  if (cnt == 0u) return;
+
+  uint tgrp = tid >> 6u;      // 0..7 (8 tiles = 128 rows)
+  uint lane64 = tid & 63u;    // 0..63
+  uint klane = lane64 >> 4u;  // 0..3
+  uint row16 = lane64 & 15u;  // 0..15
+
+  uint nw = 8u * bits;
+  uint kt_tiles = pc.hidden_size >> 4u;
+  uint code_base = pc.codes_word_off[ls];
+
+  uint nt_g = blk * 8u + tgrp;
+  uint nt_u = (pc.inter_size >> 4u) + nt_g;
+  uint g = row16 & 7u;
+  uint half_i = row16 >> 3u;
+
+  uint bit0 = ((g << 2u) * 8u + half_i * 4u + 257u) * bits - 16u;
+  uint q0i = bit0 >> 5u;
+  uint wi0 = (q0i >= nw) ? (q0i - nw) : q0i;
+  uint wi1 = (wi0 + 1u == nw) ? 0u : (wi0 + 1u);
+  uint wi2 = (wi1 + 1u == nw) ? 0u : (wi1 + 1u);
+  uint wi3 = (wi2 + 1u == nw) ? 0u : (wi2 + 1u);
+  uint wi4 = (wi3 + 1u == nw) ? 0u : (wi3 + 1u);
+
+  uint xb0_base = (pc.xhat_word_off + s0 * pc.hidden_size) >> 2u;
+  uint xb1_base = (pc.xhat_word_off + s1 * pc.hidden_size) >> 2u;
+
+  uint tile_row_stride = kt_tiles * nw;
+  uint r_g = code_base + nt_g * tile_row_stride;
+  uint r_u = code_base + nt_u * tile_row_stride;
+
+  float g0 = 0.0, u0 = 0.0;
+  float g1 = 0.0, u1 = 0.0;
+
+  if (bits == 2u) {
+    uint shA = (half_i == 0u) ? 18u : 26u;
+    uint rshA = 32u - shA;
+    uint shB = (half_i == 0u) ? 2u : 10u;
+    uint rshB = 32u - shB;
+    for (uint kt = klane; kt < kt_tiles; kt += 4u) {
+      uint xb0 = xb0_base + (kt << 2u);
+      uint xb1 = xb1_base + (kt << 2u);
+      uint koff = kt << 4u;
+      uint w0, w1, w2, w3;
+
+      vec4 a0 = xhat_buf.data[xb0 + 0u], b0 = xhat_buf.data[xb0 + 1u];
+      vec4 c0 = xhat_buf.data[xb0 + 2u], d0 = xhat_buf.data[xb0 + 3u];
+      vec4 a1 = xhat_buf.data[xb1 + 0u], b1 = xhat_buf.data[xb1 + 1u];
+      vec4 c1 = xhat_buf.data[xb1 + 2u], d1 = xhat_buf.data[xb1 + 3u];
+
+      read_slot4(ls, r_g + koff, wi0, wi1, wi2, wi3, w0, w1, w2, w3);
+      vec4 q = decode_mcg_quad_b2((w0 << shA) | (w1 >> rshA));
+      g0 += dot(q, vec4(a0.xy, c0.xy)); g1 += dot(q, vec4(a1.xy, c1.xy));
+      q = decode_mcg_quad_b2((w1 << shB) | (w2 >> rshB));
+      g0 += dot(q, vec4(a0.zw, c0.zw)); g1 += dot(q, vec4(a1.zw, c1.zw));
+      q = decode_mcg_quad_b2((w1 << shA) | (w2 >> rshA));
+      g0 += dot(q, vec4(b0.xy, d0.xy)); g1 += dot(q, vec4(b1.xy, d1.xy));
+      q = decode_mcg_quad_b2((w2 << shB) | (w3 >> rshB));
+      g0 += dot(q, vec4(b0.zw, d0.zw)); g1 += dot(q, vec4(b1.zw, d1.zw));
+
+      read_slot4(ls, r_u + koff, wi0, wi1, wi2, wi3, w0, w1, w2, w3);
+      q = decode_mcg_quad_b2((w0 << shA) | (w1 >> rshA));
+      u0 += dot(q, vec4(a0.xy, c0.xy)); u1 += dot(q, vec4(a1.xy, c1.xy));
+      q = decode_mcg_quad_b2((w1 << shB) | (w2 >> rshB));
+      u0 += dot(q, vec4(a0.zw, c0.zw)); u1 += dot(q, vec4(a1.zw, c1.zw));
+      q = decode_mcg_quad_b2((w1 << shA) | (w2 >> rshA));
+      u0 += dot(q, vec4(b0.xy, d0.xy)); u1 += dot(q, vec4(b1.xy, d1.xy));
+      q = decode_mcg_quad_b2((w2 << shB) | (w3 >> rshB));
+      u0 += dot(q, vec4(b0.zw, d0.zw)); u1 += dot(q, vec4(b1.zw, d1.zw));
+    }
+  } else {
+    uint sh0 = (half_i == 0u) ? 19u : 31u;
+    uint rsh0 = 32u - sh0;
+    uint sh1 = (half_i == 0u) ? 11u : 23u;
+    uint rsh1 = 32u - sh1;
+    uint sh2 = (half_i == 0u) ? 3u : 15u;
+    uint rsh2 = 32u - sh2;
+    uint sh3 = (half_i == 0u) ? 27u : 7u;
+    uint rsh3 = 32u - sh3;
+    for (uint kt = klane; kt < kt_tiles; kt += 4u) {
+      uint xb0 = xb0_base + (kt << 2u);
+      uint xb1 = xb1_base + (kt << 2u);
+      uint koff = kt * 24u;
+      uint w0, w1, w2, w3, w4, w3a, w3b;
+
+      vec4 a0 = xhat_buf.data[xb0 + 0u], b0 = xhat_buf.data[xb0 + 1u];
+      vec4 c0 = xhat_buf.data[xb0 + 2u], d0 = xhat_buf.data[xb0 + 3u];
+      vec4 a1 = xhat_buf.data[xb1 + 0u], b1 = xhat_buf.data[xb1 + 1u];
+      vec4 c1 = xhat_buf.data[xb1 + 2u], d1 = xhat_buf.data[xb1 + 3u];
+
+      read_slot5(ls, r_g + koff, wi0, wi1, wi2, wi3, wi4, w0, w1, w2, w3, w4);
+      w3a = (half_i == 0u) ? w2 : w3; w3b = (half_i == 0u) ? w3 : w4;
+      vec4 q = decode_mcg_quad_b3((w0 << sh0) | (w1 >> rsh0));
+      g0 += dot(q, vec4(a0.xy, c0.xy)); g1 += dot(q, vec4(a1.xy, c1.xy));
+      q = decode_mcg_quad_b3((w1 << sh1) | (w2 >> rsh1));
+      g0 += dot(q, vec4(a0.zw, c0.zw)); g1 += dot(q, vec4(a1.zw, c1.zw));
+      q = decode_mcg_quad_b3((w2 << sh2) | (w3 >> rsh2));
+      g0 += dot(q, vec4(b0.xy, d0.xy)); g1 += dot(q, vec4(b1.xy, d1.xy));
+      q = decode_mcg_quad_b3((w3a << sh3) | (w3b >> rsh3));
+      g0 += dot(q, vec4(b0.zw, d0.zw)); g1 += dot(q, vec4(b1.zw, d1.zw));
+
+      read_slot5(ls, r_u + koff, wi0, wi1, wi2, wi3, wi4, w0, w1, w2, w3, w4);
+      w3a = (half_i == 0u) ? w2 : w3; w3b = (half_i == 0u) ? w3 : w4;
+      q = decode_mcg_quad_b3((w0 << sh0) | (w1 >> rsh0));
+      u0 += dot(q, vec4(a0.xy, c0.xy)); u1 += dot(q, vec4(a1.xy, c1.xy));
+      q = decode_mcg_quad_b3((w1 << sh1) | (w2 >> rsh1));
+      u0 += dot(q, vec4(a0.zw, c0.zw)); u1 += dot(q, vec4(a1.zw, c1.zw));
+      q = decode_mcg_quad_b3((w2 << sh2) | (w3 >> rsh2));
+      u0 += dot(q, vec4(b0.xy, d0.xy)); u1 += dot(q, vec4(b1.xy, d1.xy));
+      q = decode_mcg_quad_b3((w3a << sh3) | (w3b >> rsh3));
+      u0 += dot(q, vec4(b0.zw, d0.zw)); u1 += dot(q, vec4(b1.zw, d1.zw));
+    }
+  }
+
+  float rout_ga = 0.0, rout_gb = 0.0, rout_ua = 0.0, rout_ub = 0.0;
+  if (tid < 64u) {
+    uint row_ga = blk * 128u + tid;
+    uint row_gb = row_ga + 64u;
+    uint row_ua = pc.inter_size + row_ga;
+    uint row_ub = pc.inter_size + row_gb;
+    uint rout_base = pc.rout_byte_off[ls];
+    rout_ga = fp16_bits_to_float(read_slot_u16(ls, rout_base + row_ga * 2u));
+    rout_ua = fp16_bits_to_float(read_slot_u16(ls, rout_base + row_ua * 2u));
+    rout_gb = fp16_bits_to_float(read_slot_u16(ls, rout_base + row_gb * 2u));
+    rout_ub = fp16_bits_to_float(read_slot_u16(ls, rout_base + row_ub * 2u));
+  }
+
+  float inv_sqrt128 = 0.08838834764831844296;
+  for (uint j = 0u; j < cnt; ++j) {
+    uint slot = (j == 0u) ? s0 : s1;
+    s_red0[tid] = (j == 0u) ? g0 : g1;
+    s_red1[tid] = (j == 0u) ? u0 : u1;
+    barrier();
+    if (klane == 0u) {
+      uint b = tgrp * 64u + row16;
+      s_yg[tgrp * 16u + row16] = s_red0[b] + s_red0[b + 16u] + s_red0[b + 32u] + s_red0[b + 48u];
+      s_yu[tgrp * 16u + row16] = s_red1[b] + s_red1[b + 16u] + s_red1[b + 32u] + s_red1[b + 48u];
+    }
+    barrier();
+
+    for (uint h = 1u; h < 128u; h <<= 1u) {
+      if (tid < 64u) {
+        uint i0 = ((tid & ~(h - 1u)) << 1u) | (tid & (h - 1u));
+        uint i1 = i0 + h;
+        float ag = s_yg[i0], bg = s_yg[i1]; s_yg[i0] = ag + bg; s_yg[i1] = ag - bg;
+        float au = s_yu[i0], bu = s_yu[i1]; s_yu[i0] = au + bu; s_yu[i1] = au - bu;
+      }
+      barrier();
+    }
+
+    float act_a = 0.0, act_b = 0.0;
+    if (tid < 64u) {
+      float gate_a = round_io(s_yg[tid] * inv_sqrt128 * rout_ga, io_mode);
+      float up_a = round_io(s_yu[tid] * inv_sqrt128 * rout_ua, io_mode);
+      act_a = (accurate_tanh(gate_a / pc.gate_softcap) * pc.gate_softcap) * accurate_sigmoid(gate_a) *
+              (accurate_tanh(up_a / pc.up_softcap) * pc.up_softcap);
+
+      float gate_b = round_io(s_yg[tid + 64u] * inv_sqrt128 * rout_gb, io_mode);
+      float up_b = round_io(s_yu[tid + 64u] * inv_sqrt128 * rout_ub, io_mode);
+      act_b = (accurate_tanh(gate_b / pc.gate_softcap) * pc.gate_softcap) * accurate_sigmoid(gate_b) *
+              (accurate_tanh(up_b / pc.up_softcap) * pc.up_softcap);
+    }
+
+    if (io_mode == 0u) {
+      if (tid < 64u) {
+        uint base = (pc.out_byte_off >> 2u) + slot * pc.inter_size + blk * 128u;
+        out_buf.data[base + tid] = floatBitsToUint(act_a);
+        out_buf.data[base + tid + 64u] = floatBitsToUint(act_b);
+      }
+    } else {
+      barrier();
+      if (tid < 64u) {
+        s_yg[tid] = uintBitsToFloat(encode_io(act_a, io_mode));
+        s_yg[tid + 64u] = uintBitsToFloat(encode_io(act_b, io_mode));
+      }
+      barrier();
+      if (tid < 64u) {
+        uint lo = floatBitsToUint(s_yg[2u * tid]);
+        uint hi = floatBitsToUint(s_yg[2u * tid + 1u]);
+        uint word_off = (pc.out_byte_off >> 2u) + ((slot * pc.inter_size + blk * 128u) >> 1u) + tid;
+        out_buf.data[word_off] = lo | (hi << 16u);
+      }
+    }
+    barrier();
+  }
+}

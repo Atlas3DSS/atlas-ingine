@@ -73,6 +73,7 @@ ingine_compile_vulkan_shader(exl3_moe_pre_fwht_d8 kExl3MoePreFwhtD8Spv _exl3_moe
 ingine_compile_vulkan_shader(exl3_moe_up kExl3MoeUpSpv _exl3_moe_up_hdr)
 ingine_compile_vulkan_shader(exl3_moe_up_sg kExl3MoeUpSgSpv _exl3_moe_up_sg_hdr)
 ingine_compile_vulkan_shader(exl3_moe_up_d8 kExl3MoeUpD8Spv _exl3_moe_up_d8_hdr)
+ingine_compile_vulkan_shader(exl3_moe_up_u4 kExl3MoeUpU4Spv _exl3_moe_up_u4_hdr)
 ingine_compile_vulkan_shader(exl3_moe_down kExl3MoeDownSpv _exl3_moe_down_hdr)
 ingine_compile_vulkan_shader(exl3_moe_down_sg kExl3MoeDownSgSpv _exl3_moe_down_sg_hdr)
 ingine_compile_vulkan_shader(exl3_moe_down_d8 kExl3MoeDownD8Spv _exl3_moe_down_d8_hdr)
@@ -80,6 +81,7 @@ ingine_compile_vulkan_shader(exl3_moe_down_reduce kExl3MoeDownReduceSpv _exl3_mo
 ingine_compile_vulkan_shader(fp8_row_gemv kFp8RowGemvSpv _fp8_row_gemv_hdr)
 ingine_compile_vulkan_shader(fp8_row_gemv_vec4 kFp8RowGemvVec4Spv _fp8_row_gemv_vec4_hdr)
 ingine_compile_vulkan_shader(q4_row_gemv_vec4 kQ4RowGemvVec4Spv _q4_row_gemv_vec4_hdr)
+ingine_compile_vulkan_shader(q4_row_gemm_m8 kQ4RowGemmM8Spv _q4_row_gemm_m8_hdr)
 ingine_compile_vulkan_shader(portable_sconv_m1 kPortableSconvM1Spv _portable_sconv_m1_hdr)
 ingine_compile_vulkan_shader(portable_mix_m1 kPortableMixM1Spv _portable_mix_m1_hdr)
 ingine_compile_vulkan_shader(portable_msg_gates_prep_m1 kPortableMsgGatesPrepM1Spv _portable_msg_gates_prep_m1_hdr)
@@ -103,6 +105,7 @@ add_custom_target(ingine_vulkan_shaders DEPENDS
   "${_exl3_moe_up_hdr}"
   "${_exl3_moe_up_sg_hdr}"
   "${_exl3_moe_up_d8_hdr}"
+  "${_exl3_moe_up_u4_hdr}"
   "${_exl3_moe_down_hdr}"
   "${_exl3_moe_down_sg_hdr}"
   "${_exl3_moe_down_d8_hdr}"
@@ -110,6 +113,7 @@ add_custom_target(ingine_vulkan_shaders DEPENDS
   "${_fp8_row_gemv_hdr}"
   "${_fp8_row_gemv_vec4_hdr}"
   "${_q4_row_gemv_vec4_hdr}"
+  "${_q4_row_gemm_m8_hdr}"
   "${_portable_sconv_m1_hdr}"
   "${_portable_mix_m1_hdr}"
   "${_portable_msg_gates_prep_m1_hdr}"

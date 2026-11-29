@@ -73,7 +73,11 @@ void portable_attn_step(const PortableLayerWeights& layer,
                         std::uint16_t* out_act,
                         int num_threads,
                         ParallelForFn pfor = nullptr,
-                        void* pfor_ctx = nullptr);
+                        void* pfor_ctx = nullptr,
+                        float* thermal_heat = nullptr,
+                        int thermal_max_pages = 0,
+                        int thermal_qpos_min = 0,
+                        int thermal_qpos_max = -1);
 
 void portable_static_conv(const float* in_act_f32,
                           int cols,

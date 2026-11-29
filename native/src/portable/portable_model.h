@@ -94,6 +94,14 @@ struct PortableState {
   // Exact token history reflected by the current KV cache state
   std::vector<std::int32_t> history_tokens;
 
+  // Causal thermal page heat (#1034): [max_pages] FP32 updated on full-attention layers (L5/11/17/23)
+  static constexpr int kThermalPage = 16;
+  static constexpr float kThermalDecay = 0.85f;
+  std::vector<float> thermal_heat;
+  int thermal_min_qpos = 0;
+
+  int thermal_max_pages() const noexcept { return static_cast<int>(thermal_heat.size()); }
+
   int num_full_slots() const noexcept { return model::full_slot_count(kv_last_full); }
   int full_slot(int visit) const noexcept { return model::full_slot_index(visit, kv_last_full); }
 
@@ -386,6 +394,44 @@ struct PortableGenerateStats {
   std::vector<text::ToolCall> tool_calls;
 };
 
+struct PortableStageTimings {
+  double embed_ms = 0.0;
+  double dense_ms = 0.0;
+  double attn_ms = 0.0;
+  double moe_fetch_ms = 0.0;
+  double moe_upload_ms = 0.0;
+  double moe_gpu_ms = 0.0;
+  double unembed_ms = 0.0;
+  double misc_ms = 0.0;
+};
+
+struct PortableVerifySnapshot {
+  int pos0 = 0;
+  int M = 0;
+  bool gpu_resident = false;
+  std::vector<float> orig_conv_k;
+  std::vector<float> orig_conv_v;
+  std::vector<float> orig_conv_attn;
+  std::vector<float> orig_conv_mlp;
+  std::vector<std::uint16_t> orig_ring_k;
+  std::vector<std::uint16_t> orig_ring_v;
+  std::vector<std::int64_t> orig_ring_pos;
+  std::vector<float> hist_k;
+  std::vector<float> hist_v;
+  std::vector<float> hist_attn;
+  std::vector<float> hist_mlp;
+};
+
+struct PortableSpecTimings {
+  double draft_ms = 0.0;
+  double commit_ms = 0.0;
+  double verify_ms = 0.0;
+  double rollback_ms = 0.0;
+  int rounds = 0;
+  int accepted_drafts = 0;
+  int emitted_tokens = 0;
+};
+
 class PortableEngine {
  public:
   ~PortableEngine();
@@ -421,10 +467,49 @@ class PortableEngine {
                float* out_last_logits = nullptr,
                const std::atomic<bool>* cancel_flag = nullptr);
 
+  // Prefill with optional 4-tap capture ([T, 4, H] ActT at visits {5, 23, 41} + final xf) and
+  // causal L5/11/17/23 thermal page heat accumulation (#1034).
+  bool prefill_with_taps(PortableState& st,
+                         std::span<const std::int32_t> tokens,
+                         int pos0,
+                         float* out_last_logits,
+                         std::vector<std::uint16_t>* out_taps_act,
+                         bool track_thermal_heat = true,
+                         const std::atomic<bool>* cancel_flag = nullptr);
+
+  // Parallel M-token target verification (1 <= M <= 8): emits all M logit rows [M, V] and
+  // 4-tap features [M, 4, H] ActT while recording rollback history in `snap`.
+  bool verify_block(PortableState& st,
+                    std::span<const std::int32_t> tokens,
+                    int pos0,
+                    float* out_all_logits,
+                    std::uint16_t* out_taps_act,
+                    PortableVerifySnapshot& snap,
+                    bool track_thermal_heat = true,
+                    PortableStageTimings* timings = nullptr);
+
+  // Rolls back state + GPU KV/conv caches after verify_block when n_keep < snap.M (1 <= n_keep <= snap.M).
+  // When accepted_last_logits is non-null (pointing to row n_keep - 1 from verify_block's out_all_logits),
+  // restores st.last_logits and sets st.has_logits = true; otherwise invalidates st.has_logits = false.
+  void rollback_verify(PortableState& st,
+                       const PortableVerifySnapshot& snap,
+                       int n_keep,
+                       const float* accepted_last_logits = nullptr);
+
+  // Synchronizes GPU KV/conv state if needed after direct state mutations.
+  void invalidate_gpu_kv_cache() noexcept {
+    gpu_kv_owner_ = nullptr;
+    gpu_kv_next_pos_ = -1;
+  }
+
+  hal::StreamHandle stream_handle() const noexcept { return stream_.handle(); }
+  void sync_stream() { stream_.synchronize(); }
+
   void decode_step(PortableState& st,
                    std::int32_t token,
                    int pos,
-                   float* out_logits);
+                   float* out_logits,
+                   PortableStageTimings* timings = nullptr);
 
   std::int32_t sample_token(const float* logits,
                             int vocab_size,
@@ -454,28 +539,29 @@ class PortableEngine {
 
  private:
   struct ExpertBacking;
-  struct StageTimings {
-    double embed_ms = 0.0;
-    double dense_ms = 0.0;
-    double attn_ms = 0.0;
-    double moe_fetch_ms = 0.0;
-    double moe_upload_ms = 0.0;
-    double moe_gpu_ms = 0.0;
-    double unembed_ms = 0.0;
-    double misc_ms = 0.0;
-  };
+  using StageTimings = PortableStageTimings;
   PortableEngine(PortableWeights&& weights,
                  PortableConfig cfg,
                  std::filesystem::path model_dir,
                  std::optional<text::ChatFormat> chat,
                  std::unique_ptr<ExpertBacking> backing);
 
+  struct SpecRunOptions {
+    float* out_all_logits = nullptr;         // [M, V] if non-null
+    std::uint16_t* out_taps_act = nullptr;   // [M, 4, H] ActT if non-null
+    PortableVerifySnapshot* snapshot = nullptr;  // record orig + hist for rollback if non-null
+    bool track_thermal_heat = false;
+    bool track_thermal_all_tokens = false;   // true in prefill (pos >= thermal_min_qpos), false in verify (m==0 only)
+    bool decay_thermal_before = false;       // true in verify (0.85x decay before anchor accumulation)
+  };
+
   bool run_tokens(PortableState& st,
                   std::span<const std::int32_t> tokens,
                   int pos0,
                   float* out_last_logits,
                   const std::atomic<bool>* cancel_flag = nullptr,
-                  StageTimings* timings = nullptr);
+                  StageTimings* timings = nullptr,
+                  const SpecRunOptions* spec_opts = nullptr);
 
   void run_dense_gemv(const PortableDenseMatrix& mat,
                       const std::uint16_t* x_act,
@@ -491,7 +577,8 @@ class PortableEngine {
                      const float* router_wts,
                      PortableState& st,
                      float* y2_f32,
-                     StageTimings* timings = nullptr);
+                     StageTimings* timings = nullptr,
+                     float* hist_mlp_out = nullptr);
 
   PortableWeights weights_;
   PortableConfig cfg_;
@@ -536,9 +623,10 @@ class PortableEngine {
   DeviceBuffer d_gate_gated_;    // [3 * 2304]
   DeviceBuffer d_router_sb_;     // [2 * max(256, num_experts)]
 
-  // Persistent GPU KV cache & attention scratch for M==1 fused decode (Track 2 Iter 5b)
+  // Persistent GPU KV cache & attention scratch for M==1..8 fused decode/verify
   DeviceBuffer d_attn_q_;        // [24 * 128]
   DeviceBuffer d_attn_rel_;      // [24 * 1024]
+  DeviceBuffer d_attn_out_;      // [M * 24 * 128] ActT
   DeviceBuffer d_conv_k_;        // [48 * 3 * 1024]
   DeviceBuffer d_conv_v_;        // [48 * 3 * 1024]
   DeviceBuffer d_k_ring_;        // [40 * 1024 * 1024] ActT
@@ -546,6 +634,13 @@ class PortableEngine {
   DeviceBuffer d_ring_pos_;      // [40 * 1024] int32
   DeviceBuffer d_k_full_;        // [full_slots * max_ctx * full_row_bytes]
   DeviceBuffer d_v_full_;        // [full_slots * max_ctx * full_row_bytes]
+  DeviceBuffer d_thermal_heat_q8_;  // [max_pages] uint32 Q24.8 causal thermal heat accumulator
+  DeviceBuffer d_taps_f32_;      // [8 * 3 * H] FP32 interior taps (visits 5, 23, 41)
+  DeviceBuffer d_hist_k_;        // [48 * 8 * KV_DIM] FP32 conv rollback history
+  DeviceBuffer d_hist_v_;        // [48 * 8 * KV_DIM] FP32
+  DeviceBuffer d_hist_attn_;     // [48 * 8 * H] FP32
+  DeviceBuffer d_hist_mlp_;      // [48 * 8 * H] FP32
+  DeviceBuffer d_moe_hist_;      // [4 * H] FP32 fallback sub-batch hist buffer
   mutable const PortableState* gpu_kv_owner_ = nullptr;
   mutable int gpu_kv_next_pos_ = -1;
   int gpu_kv_max_ctx_ = 0;

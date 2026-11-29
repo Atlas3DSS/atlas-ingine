@@ -195,6 +195,21 @@ void require_conditional_switch_or_eager(const DeviceCaps& caps, bool allow_eage
 void memcpy_h2d_async(void* dst_dev, const void* src_host, std::size_t bytes, StreamHandle stream = {});
 void memcpy_d2h_async(void* dst_host, const void* src_dev, std::size_t bytes, StreamHandle stream = {});
 void memcpy_d2d_async(void* dst_dev, const void* src_dev, std::size_t bytes, StreamHandle stream = {});
+#if defined(INGINE_BACKEND_VULKAN) && INGINE_BACKEND_VULKAN
+void memcpy_d2d_strided_async(void* dst_dev, std::size_t dst_stride_bytes, const void* src_dev,
+                              std::size_t src_stride_bytes, std::size_t row_bytes, int count,
+                              StreamHandle stream = {});
+#else
+inline void memcpy_d2d_strided_async(void* dst_dev, std::size_t dst_stride_bytes, const void* src_dev,
+                                     std::size_t src_stride_bytes, std::size_t row_bytes, int count,
+                                     StreamHandle stream = {}) {
+  for (int i = 0; i < count; ++i) {
+    memcpy_d2d_async(static_cast<std::uint8_t*>(dst_dev) + static_cast<std::size_t>(i) * dst_stride_bytes,
+                     static_cast<const std::uint8_t*>(src_dev) + static_cast<std::size_t>(i) * src_stride_bytes,
+                     row_bytes, stream);
+  }
+}
+#endif
 void memset_async(void* dst_dev, int byte_value, std::size_t bytes, StreamHandle stream = {});
 void stream_synchronize(StreamHandle stream = {});
 

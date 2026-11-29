@@ -788,6 +788,8 @@ void PortableState::reset() noexcept {
   has_logits = false;
   length = 0;
   history_tokens.clear();
+  std::fill(thermal_heat.begin(), thermal_heat.end(), 0.0f);
+  thermal_min_qpos = 0;
 }
 
 std::size_t PortableState::allocated_bytes() const noexcept {

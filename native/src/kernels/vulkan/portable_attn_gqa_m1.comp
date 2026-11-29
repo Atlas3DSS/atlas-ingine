@@ -15,6 +15,7 @@ layout(std430, binding = 3) readonly buffer KCacheBuf { uint data[]; } k_cache;
 layout(std430, binding = 4) readonly buffer VCacheBuf { uint data[]; } v_cache;
 layout(std430, binding = 5) readonly buffer RingPosBuf { int data[]; } ring_pos;
 layout(std430, binding = 6) writeonly buffer OutActBuf { uint data[]; } out_act;
+layout(std430, binding = 7) buffer HeatBuf { uint data[]; } heat_buf;
 
 layout(push_constant) uniform PushConsts {
   uint is_full;
@@ -25,6 +26,9 @@ layout(push_constant) uniform PushConsts {
   uint ring_pos_base;     // int32 base of this ring in ring_pos[]
   uint gate_off;          // SEG_BEGIN[SEG_GATE]
   uint sink_off;          // SEG_BEGIN[SEG_SINK]
+  uint track_heat;        // 1 = accumulate Q24.8 causal thermal page heat (#1034)
+  uint thermal_max_pages;
+  uint heat_word_off;
 } pc;
 
 shared vec3 s_sg[8];
@@ -143,6 +147,11 @@ void main() {
   vec3 row_max = vec3(-1e30);
   vec3 row_sum = vec3(0.0);
 
+  vec3 sink = vec3(
+      proj_buf.data[pc.sink_off + h0],
+      proj_buf.data[pc.sink_off + h1],
+      proj_buf.data[pc.sink_off + h2]);
+
   if (pc.is_full != 0u) {
     if (pc.kv_format == 1u) {
       uint word_in_head = d >> 1u;
@@ -159,6 +168,16 @@ void main() {
           s.x += rel_buf.data[h0 * 1024u + d_dist];
           s.y += rel_buf.data[h1 * 1024u + d_dist];
           s.z += rel_buf.data[h2 * 1024u + d_dist];
+        }
+        if (pc.track_heat != 0u && d == 0u) {
+          float rel = max(s.x - sink.x, max(s.y - sink.y, s.z - sink.z)) * 1.4426950408889634;
+          if (rel > -12.0) {
+            uint pg = kp >> 4u;
+            if (pg < pc.thermal_max_pages) {
+              uint qval = uint(exp2(min(8.0, rel)) * 256.0 + 0.5);
+              if (qval > 0u) atomicAdd(heat_buf.data[pc.heat_word_off + pg], qval);
+            }
+          }
         }
         vec3 new_max = max(row_max, s);
         vec3 alpha = exp(row_max - new_max);
@@ -180,6 +199,16 @@ void main() {
           s.x += rel_buf.data[h0 * 1024u + d_dist];
           s.y += rel_buf.data[h1 * 1024u + d_dist];
           s.z += rel_buf.data[h2 * 1024u + d_dist];
+        }
+        if (pc.track_heat != 0u && d == 0u) {
+          float rel = max(s.x - sink.x, max(s.y - sink.y, s.z - sink.z)) * 1.4426950408889634;
+          if (rel > -12.0) {
+            uint pg = kp >> 4u;
+            if (pg < pc.thermal_max_pages) {
+              uint qval = uint(exp2(min(8.0, rel)) * 256.0 + 0.5);
+              if (qval > 0u) atomicAdd(heat_buf.data[pc.heat_word_off + pg], qval);
+            }
+          }
         }
         vec3 new_max = max(row_max, s);
         vec3 alpha = exp(row_max - new_max);
@@ -216,10 +245,6 @@ void main() {
     }
   }
 
-  vec3 sink = vec3(
-      proj_buf.data[pc.sink_off + h0],
-      proj_buf.data[pc.sink_off + h1],
-      proj_buf.data[pc.sink_off + h2]);
   vec3 mx = max(row_max, sink);
   vec3 scale_acc = vec3(
       (row_max.x > -1e29) ? exp(row_max.x - mx.x) : 0.0,
