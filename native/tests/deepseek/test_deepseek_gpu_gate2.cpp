@@ -23,6 +23,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -318,7 +319,25 @@ CheckpointProofResult run_checkpoint_bitlock_proof(DeepSeekGpuBackend& backend,
   return out;
 }
 
-bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
+bool run_synthetic_selfcheck(const std::string& json_out,
+                             std::optional<int> required_worker_device_id,
+                             std::string* err) {
+  int runtime_dev_count = 0;
+  const cudaError_t cnt_err = cudaGetDeviceCount(&runtime_dev_count);
+  if (cnt_err != cudaSuccess || runtime_dev_count <= 0) {
+    if (err) *err = "run_synthetic_selfcheck: no CUDA devices visible";
+    return false;
+  }
+  if (required_worker_device_id.has_value() &&
+      (*required_worker_device_id < 0 || *required_worker_device_id >= runtime_dev_count)) {
+    if (err) {
+      *err = "run_synthetic_selfcheck: --require-worker-device-id=" +
+             std::to_string(*required_worker_device_id) +
+             " unavailable (CUDA runtime dev_count=" + std::to_string(runtime_dev_count) + ")";
+    }
+    return false;
+  }
+
   const fs::path tmp_root = fs::temp_directory_path() / ("ds41_gpu_gate2_" + std::to_string(::getpid()));
   fs::remove_all(tmp_root);
   fs::create_directories(tmp_root);
@@ -326,6 +345,8 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
   std::vector<DeepSeekGate2RowStatus> rows;
   DeepSeekPhase2Telemetry last_tel{};
   CheckpointProofResult ck_proof{};
+  int worker_target_device_id = -1;
+  int worker_restored_device_id = -1;
 
   {
     const fs::path dir_a = tmp_root / "schema_a";
@@ -446,6 +467,10 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
           [&](const ingine::model::LogitStep& st) {
             got_b.insert(got_b.end(), st.logits.begin(), st.logits.end());
           });
+      if (got_b.size() != caps_b.size() * 512ULL || ref_b.size() != caps_b.size() * 512ULL) {
+        if (err) *err = "Schema B captured logit size mismatch";
+        return false;
+      }
       for (size_t c = 0; c < caps_b.size(); ++c) {
         auto cmp = compare_logit_distributions(
             std::span<const float>(got_b.data() + c * 512ULL, 512ULL),
@@ -458,10 +483,11 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
 
       // Regression test for ChatServer/Scheduler worker threads calling a non-zero-device DeepSeekGpuBackend
       // while the worker thread defaults to CUDA device 0 (reproduces #531 Attempt 2 cudaErrorInvalidResourceHandle).
-      int dev_count = 0;
-      (void)cudaGetDeviceCount(&dev_count);
+      worker_target_device_id = required_worker_device_id.has_value()
+                                    ? *required_worker_device_id
+                                    : ((runtime_dev_count > 1) ? 1 : 0);
       DeepSeekGpuRuntimeConfig gb_worker = gb;
-      gb_worker.device_id = (dev_count > 1) ? 1 : 0;
+      gb_worker.device_id = worker_target_device_id;
       DeepSeekGpuBackend be_worker(pack_b, rob, DeepSeekBackendProfileOptions{}, gb_worker);
 
       bool worker_ok = false;
@@ -488,6 +514,12 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
               [&](const ingine::model::LogitStep& st) {
                 got_w.insert(got_w.end(), st.logits.begin(), st.logits.end());
               });
+          const size_t expected_logits = caps_b.size() * 512ULL;
+          if (got_w.size() != expected_logits) {
+            worker_err = "worker thread captured logit size mismatch: got=" +
+                         std::to_string(got_w.size()) + " expected=" + std::to_string(expected_logits);
+            return;
+          }
           for (size_t c = 0; c < caps_b.size(); ++c) {
             auto cmp = compare_logit_distributions(
                 std::span<const float>(got_w.data() + c * 512ULL, 512ULL),
@@ -510,6 +542,7 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
             worker_err = "worker thread device was not restored to 0";
             return;
           }
+          worker_restored_device_id = dev_after;
           worker_ok = true;
         } catch (const std::exception& e) {
           worker_err = std::string("worker exception: ") + e.what();
@@ -520,6 +553,11 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
         if (err) *err = worker_err.empty() ? "worker thread binding check failed" : worker_err;
         return false;
       }
+      rows.push_back({"worker_thread_device_binding", "pass", true,
+                      static_cast<double>(worker_target_device_id),
+                      "runtime_dev_count=" + std::to_string(runtime_dev_count) +
+                          " target_device=" + std::to_string(worker_target_device_id) +
+                          " restored_device=" + std::to_string(worker_restored_device_id)});
     }
     rows.push_back({"prefill_decode_logits_parity", "pass", true, worst_cos,
                     "worst_kl=" + std::to_string(worst_kl) + " worst_abs=" + std::to_string(worst_abs)});
@@ -573,6 +611,11 @@ bool run_synthetic_selfcheck(const std::string& json_out, std::string* err) {
     rep["coverage_status"] = cov.coverage_status;
     rep["all_passed"] = cov.all_passed;
     rep["qualification_passed"] = cov.qualification_passed;
+    rep["runtime_device_count"] = runtime_dev_count;
+    rep["required_worker_device_id"] =
+        required_worker_device_id.has_value() ? nlohmann::json(*required_worker_device_id) : nlohmann::json(nullptr);
+    rep["worker_target_device_id"] = worker_target_device_id;
+    rep["worker_thread_restored_device_id"] = worker_restored_device_id;
     rep["checkpoint_proof"] = {
         {"reused_tokens", ck_proof.reused_tokens},
         {"restored_checkpoint", ck_proof.restored_checkpoint},
@@ -605,6 +648,7 @@ int main(int argc, char** argv) {
   double vram_gib = 95.0, host_gib = 500.0, kv_reserve_gib = 12.0;
   int max_ctx = 32768, prefill_chunk = 256;
   bool pin_overflow_vram_layers = false;
+  std::optional<int> required_worker_device_id;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -621,6 +665,7 @@ int main(int argc, char** argv) {
     else if (a == "--json-out" && need_s(&json_out)) {}
     else if (a == "--prompt30-out" && need_s(&prompt30_out)) {}
     else if (a == "--pin-overflow-vram-layers") { pin_overflow_vram_layers = true; }
+    else if (a == "--require-worker-device-id" && i + 1 < argc) required_worker_device_id = std::atoi(argv[++i]);
     else if (a == "--vram-budget-gib" && i + 1 < argc) vram_gib = std::atof(argv[++i]);
     else if (a == "--host-ram-budget-gib" && i + 1 < argc) host_gib = std::atof(argv[++i]);
     else if (a == "--kv-reserve-gib" && i + 1 < argc) kv_reserve_gib = std::atof(argv[++i]);
@@ -634,13 +679,18 @@ int main(int argc, char** argv) {
 
   int dev_count = 0;
   if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+    if (required_worker_device_id.has_value()) {
+      std::cerr << "[FAIL] synthetic-selfcheck: --require-worker-device-id="
+                << *required_worker_device_id << " unavailable (0 CUDA GPUs visible)\n";
+      return 1;
+    }
     std::cout << "[SKIP] deepseek_gpu_gate2: 0 CUDA GPUs visible (exit 77).\n";
     return 77;
   }
 
   std::string err;
   if (mode == "synthetic-selfcheck") {
-    if (!run_synthetic_selfcheck(json_out, &err)) {
+    if (!run_synthetic_selfcheck(json_out, required_worker_device_id, &err)) {
       std::cerr << "[FAIL] synthetic-selfcheck: " << err << "\n";
       return 1;
     }
