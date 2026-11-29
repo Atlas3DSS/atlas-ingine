@@ -106,6 +106,8 @@ The `report` output lists which LoRAs were kept or dropped, the combined size be
 
 All image results below come from four prompts on SDXL base 1.0 and are exploratory. Full figures are in the [one-page explainer](../../docs/LORA_EXPLAINER.md) and the [stacking report](../../docs/LORA_MANIFOLD_STACKING_REPORT.md).
 
+These figures were produced by the standalone stacking scripts behind those two documents, not by these nodes. The nodes are tested against stock ComfyUI code with small synthetic models. The example workflow has not yet been run end to end on real SDXL weights in a live ComfyUI.
+
 - **Norm capping.** With 17 LoRAs loaded, capping the combined change raised mean prompt alignment (`0.214` against `0.187`) and weakened the individual styles. The tests give no stack size that is safe or unsafe in general.
 - **Replacing overlapping LoRAs.** In an 8-LoRA set, swapping three overlapping anime sliders for three low-overlap ones raised prompt alignment on all four prompts (`0.200` to `0.216`).
 - **Two speed-up LoRAs at once (TCD + LCM).** Layer routing lowered the mean share of blown-out colour channels compared with plain merging (`23.99%` against `30.85%`). One speed-up LoRA on its own clipped less than either merge on all four prompts (`0.59%` for LCM at four steps, `2.66%` for TCD at eight). Use one, not both.
