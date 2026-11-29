@@ -790,13 +790,18 @@ __global__ void __launch_bounds__(D) attn_split_combine_kernel(const AttnParams 
 
 int pick_prefill_splits(const AttnParams& p, int grid_x) {
   if (p.window != 0 || p.partial_o != nullptr || !p.split_o || !p.split_ml || p.split_max < 2) return 1;
+  const int total_tiles = (p.L + BK - 1) / BK;
+  if (p.force_split_k) return std::min(p.split_max, std::max(1, total_tiles / 16));
+  // Opt-in via INGINE_PREFILL_ATTN_SPLIT_K ("auto" or integer >= 2); default OFF (1) to preserve exact
+  // bit-for-bit FP32 logit parity with single-pass FlashAttention across all context lengths.
   static const int env_splits = [] {
     const char* e = std::getenv("INGINE_PREFILL_ATTN_SPLIT_K");
-    if (!e || e[0] == '\0') return -1;
-    return std::atoi(e);
+    if (!e || e[0] == '\0') return 1;
+    if (std::strcmp(e, "auto") == 0) return -1;
+    const int v = std::atoi(e);
+    return v >= 2 ? v : 1;
   }();
-  if (env_splits == 0 || env_splits == 1) return 1;
-  const int total_tiles = (p.L + BK - 1) / BK;
+  if (env_splits == 1) return 1;
   if (env_splits >= 2) return std::min(std::min(env_splits, p.split_max), std::max(1, total_tiles / 16));
   if (p.L < 16384) return 1;
   const int max_s = std::min(p.split_max, total_tiles / 64);

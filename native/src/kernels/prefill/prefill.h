@@ -126,11 +126,13 @@ struct AttnParams {
   // Optional split-K workspace for low-M (T <= 8) Q4_0 streamed decode: [decode_splits, T, 24, 130] FP32.
   float* decode_ws = nullptr;
   int decode_splits = 0;
-  // Optional Split-K FlashDecoding workspace for long-context full-attention prefill (L >= 16K):
+  // Optional Split-K FlashDecoding workspace for long-context full-attention prefill (opt-in via
+  // INGINE_PREFILL_ATTN_SPLIT_K=auto|<>=2 or force_split_k=true in unit tests):
   // split_o: fp32 [split_max, T, 24, 128], split_ml: fp32 [split_max, T, 24, 2].
   float* split_o = nullptr;
   float* split_ml = nullptr;
   int split_max = 0;
+  bool force_split_k = false;
 };
 // flex.attend + the output gate of model._visit: scores (q.k)/sqrt(128) + rel bias (distance < 1024), masked,
 // softmax with the per-head sink folded in through the log-sum-exp. Q.K in BF16 MMA with FP32 accumulation

@@ -2433,7 +2433,13 @@ class BatchGenerator final : public Generator {
     enforce_lease_now("weights");
 
     {
-      const std::size_t est_prefill = estimate_prefiller_peak_bytes(prefill_chunk_, UNPADDED_VOCAB, options_.max_batch);
+      bool any_exl3_w13 = false;
+      for (int l = 0; l < LAYERS; ++l) any_exl3_w13 |= is_exl3(weights_.expert_formats[l]);
+      const bool dense_wscratch = weights_.dense_fp8 || weights_.attn_q5_k || weights_.dense_q8;
+      const bool expert_cache = weights_.expert_cache != nullptr;
+      const int split_max = prefill_attn_split_max_for_env(expert_cache, prefill_chunk_);
+      const std::size_t est_prefill = estimate_prefiller_peak_bytes(
+          prefill_chunk_, UNPADDED_VOCAB, options_.max_batch, dense_wscratch, any_exl3_w13, expert_cache, split_max);
       const VramLeaseCheck chk = check_vram_lease_fit(remaining_lease_opt(), est_prefill);
       if (!chk.ok) {
         throw std::runtime_error("BatchGenerator: VRAM lease cap exceeded before Prefiller allocation (peak_need=" +

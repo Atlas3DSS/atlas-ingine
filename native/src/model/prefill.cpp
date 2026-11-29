@@ -9,6 +9,8 @@
 // attention / MLP writes happens inside the mixes that consume them, as in the decode step.
 #include "model/prefill.h"
 
+#include "ingine/batch_spec_plan.h"
+
 #include "core/device.h"
 #include "core/ops.h"
 #include "ingine/generator.h"
@@ -146,8 +148,8 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   const std::size_t off_wo_out = take_a(C * H * 2);
   const std::size_t off_krows = take_a(std::size_t(kpos_rows_) * KV_DIM * 2);
   const std::size_t off_vrows = take_a(std::size_t(kpos_rows_) * KV_DIM * 2);
-  // Split-K FlashDecoding scratch inside Phase A (disabled on low-VRAM tiered offload cards).
-  attn_split_max_ = (!w.expert_cache && max_chunk <= 3072) ? 4 : 0;
+  // Opt-in Split-K FlashDecoding scratch inside Phase A (matches batch_spec_plan.h preflight exactly).
+  attn_split_max_ = prefill_attn_split_max_for_env(w.expert_cache != nullptr, max_chunk);
   const std::size_t off_split_o =
       attn_split_max_ > 0 ? take_a(std::size_t(attn_split_max_) * C * HEADS * HEAD_DIM * 4) : 0;
   const std::size_t off_split_ml = attn_split_max_ > 0 ? take_a(std::size_t(attn_split_max_) * C * HEADS * 2 * 4) : 0;
