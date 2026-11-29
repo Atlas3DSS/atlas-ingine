@@ -71,7 +71,7 @@ struct Cfg {
   static constexpr bool W64 = WK == 64;  // (MXFP8, or a K that is not a multiple of 128: stage as MXFP8 does)
   static constexpr int WS = (LOW_SMEM || VOLTA_COMPACT) ? (W64 ? 3 : 2)
                                      : (TM <= 32 ? (W64 ? 7 : 6)
-                                                 : (W64 ? 4 : 3));
+                                                 : (INGINE_ACT_FP16 ? 3 : (W64 ? 4 : 3)));
   static_assert(R * (WS - 1) >= AS_STG);
   static constexpr int WCODE = (FMT == FMT_NVFP4 || is_gguf_fmt(FMT)) ? WK / 2 : (FMT == FMT_MXFP8 ? WK : (FMT == FMT_ATLAS2 ? WK / 4 : (WK * 3) / 8));
   static constexpr int WSTRIDE = WCODE + 16;                    // padded: fragment loads on distinct banks
