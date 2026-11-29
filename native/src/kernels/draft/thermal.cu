@@ -19,9 +19,11 @@ namespace ingine::kernels::draft {
 namespace {
 
 constexpr int kSelThreads = 256;
+static_assert(THERMAL_MAX_BUDGET_PAGES <= kSelThreads, "bitonic sort requires THERMAL_MAX_BUDGET_PAGES <= kSelThreads");
 
 __device__ __forceinline__ std::uint32_t thermal_fkey(float x) {
-  if (!(x == x)) return 0u;  // NaN -> lowest
+  if (!(x == x)) return 0u;           // NaN -> lowest
+  if (x == 0.f) return 0x80000000u;   // canonicalize -0.0f and +0.0f identically
   const std::uint32_t u = __float_as_uint(x);
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }

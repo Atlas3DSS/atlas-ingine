@@ -165,6 +165,8 @@ Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
   offload.kv_q4 = options_.kv_q4;
   offload.kv_last_full = (options_.kv_cache_mode == KvCacheMode::LastFull);
   offload.spec = options_.spec;
+  offload.dflash2_thermal =
+      options_.spec && !options_.dflash2_dir.empty() && effective_draft_thermal_budget(options_) > 0;
   offload.kv_vram_mb = options_.kv_paged ? options_.kv_vram_mb : 0;
   offload.loop_passes = options_.loop_passes;
   offload.loop_bf16 = options_.loop_bf16;

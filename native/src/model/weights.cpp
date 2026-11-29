@@ -677,11 +677,17 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
     const std::size_t prefill_bytes =
         offload_prefill_vram_bytes(offload.prefill_chunk, offload.loop_passes) + extra_wscratch + extra_exl3_prerot;
     // DSpark drafter weights + shortlist + FP8 global KV ring (min(max_ctx, 65536) * 2 KiB) +
-    // verify buffers (widths 2/4/8) + prefill taps when --spec is active (measured ~1.09 GB at 64K/1024).
+    // verify buffers (widths 2/4/8) + prefill taps when --spec is active (measured ~1.09 GB at 64K/1024),
+    // plus DFlash2 global FP8 thermal archive (5 layers * 2 * min(max_ctx, 65536) * KV_DIM) + thermal_heat when active.
+    const std::size_t df2_thermal_bytes =
+        offload.dflash2_thermal
+            ? (std::size_t(5) * 2 * std::size_t(std::min(offload.max_ctx, 65536)) * std::size_t(KV_DIM) +
+               ((std::size_t(std::max(1, offload.max_ctx)) + 15) / 16) * sizeof(float))
+            : 0;
     const std::size_t spec_bytes =
         offload.spec ? ((std::size_t(928) << 20) +
                         std::size_t(std::min(offload.max_ctx, 65536)) * std::size_t(2048) +
-                        std::size_t(offload.prefill_chunk) * std::size_t(18) * 1024)
+                        std::size_t(offload.prefill_chunk) * std::size_t(18) * 1024 + df2_thermal_bytes)
                      : 0;
     const std::size_t runtime_headroom = std::size_t(384) << 20;
     const std::size_t fixed_bytes =

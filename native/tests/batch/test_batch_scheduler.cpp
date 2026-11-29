@@ -818,6 +818,15 @@ void test_staggered_milestone_and_accounting() {
         ingine::model::estimate_prefiller_peak_bytes(3072, kProdVocab, 1, false, true, true, 0, 3);
     CHECK(p_3072_exl3_offload > p_3072_s0 + (std::size_t(60) << 20));
     CHECK(!ingine::model::check_vram_lease_fit(p_3072_exl3_offload - 1, p_3072_exl3_offload).ok);
+
+    // Batched thermal-sparse drafting VRAM estimate: 0 when off, exact heat + active_pages when enabled, clamped at 4096.
+    CHECK(ingine::model::estimate_batch_thermal_bytes(16, 65536, 0) == 0);
+    CHECK(ingine::model::estimate_batch_thermal_bytes(16, 65536, 512) ==
+          std::size_t(16) * 4096 * 4 + std::size_t(16) * 32 * 4);
+    CHECK(ingine::model::estimate_batch_thermal_bytes(64, 262144, 4096) ==
+          std::size_t(64) * 16384 * 4 + std::size_t(64) * 256 * 4);
+    CHECK(ingine::model::estimate_batch_thermal_bytes(64, 262144, 16384) ==
+          ingine::model::estimate_batch_thermal_bytes(64, 262144, 4096));
   }
 }
 

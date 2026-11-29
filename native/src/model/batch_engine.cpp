@@ -2529,13 +2529,19 @@ class BatchGenerator final : public Generator {
       pool_probe.hidden = HIDDEN;
       pool_probe.act_bytes = sizeof(ActT);
 
+      const int tb = effective_draft_thermal_budget(options_);
+      const std::size_t thermal_bytes = estimate_batch_thermal_bytes(options_.max_batch, options_.max_ctx, tb);
       max_verify_width_ = choose_batch_verify_width(
-          pool_probe, d_est.steady_bytes + prefill_taps_bytes, [&](int cand_w) {
+          pool_probe, d_est.steady_bytes + prefill_taps_bytes + thermal_bytes, [&](int cand_w) {
             return BatchDecoder::estimate_bytes(options_.max_batch, cand_w, options_.dense_fp8, true);
           });
       drafter_ = std::make_unique<BatchDrafter>(options_.model_dir, weights_, options_.max_batch, options_.max_ctx,
                                                 max_verify_width_, stream_, BatchDrafter::SHORTLIST_ROWS,
                                                 remaining_lease_opt());
+      if (tb > 0) {
+        pool_.init_thermal(options_.max_batch, options_.max_ctx);
+        drafter_->set_thermal_config(tb, static_cast<const float*>(pool_.thermal_heat.p), pool_.thermal_max_pages);
+      }
       prefill_taps_ = DeviceBuffer(prefill_taps_bytes);
       decoder_reserve_bytes =
           BatchDecoder::estimate_bytes(options_.max_batch, max_verify_width_, options_.dense_fp8, true);
@@ -2544,13 +2550,6 @@ class BatchGenerator final : public Generator {
 
     pool_.init(options_.max_batch, options_.max_ctx, options_.kv_fp8, options_.max_kv_tokens, decoder_reserve_bytes,
                remaining_lease_opt(), options_.prefix_cache, options_.park_mb);
-    if (drafter_) {
-      const int tb = effective_draft_thermal_budget(options_);
-      if (tb > 0) {
-        pool_.init_thermal(options_.max_batch, options_.max_ctx);
-        drafter_->set_thermal_config(tb, static_cast<const float*>(pool_.thermal_heat.p), pool_.thermal_max_pages);
-      }
-    }
     enforce_lease_now("BatchStatePool");
     slot_meta_.resize(options_.max_batch);
 

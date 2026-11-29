@@ -200,11 +200,12 @@ __global__ void __launch_bounds__(ROW_THREADS) df2_round_begin_kernel(DraftParam
 // ---- context K/V stores --------------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(HEAD_DIM) df2_ctx_kv_store_kernel(const ActT* kv, const DraftParams* p, int row0,
-                                                                    int keep_from, const ActT* __restrict__ k_norm,
-                                                                    ActT* k_cache, ActT* v_cache, int size,
-                                                                    std::int32_t* ctx_pos, float rope_theta,
-                                                                    void* k_global_fp8, void* v_global_fp8,
-                                                                    int global_ctx, bool pre_rope_global) {
+                                                                    int keep_from, int local_keep_from,
+                                                                    const ActT* __restrict__ k_norm, ActT* k_cache,
+                                                                    ActT* v_cache, int size, std::int32_t* ctx_pos,
+                                                                    float rope_theta, void* k_global_fp8,
+                                                                    void* v_global_fp8, int global_ctx,
+                                                                    bool pre_rope_global) {
   __shared__ float scratch[33];
   __shared__ float pair[HEAD_DIM];
   pdl_trigger();
@@ -216,10 +217,12 @@ __global__ void __launch_bounds__(HEAD_DIM) df2_ctx_kv_store_kernel(const ActT* 
   const float k_pre = norm_head_only(bf(row[g * HEAD_DIM + d]), k_norm, scratch);
   const float k_post = apply_rope_head_theta(k_pre, pos, rope_theta, pair);
   const ActT v_act = row[KV_DIM + g * HEAD_DIM + d];
-  const size_t at = (size_t(slot) * KV_HEADS + g) * HEAD_DIM + d;
-  k_cache[at] = act::from_float(k_post);
-  v_cache[at] = v_act;
-  if (ctx_pos != nullptr && g == 0 && d == 0) ctx_pos[slot] = pos;
+  if (r >= local_keep_from) {
+    const size_t at = (size_t(slot) * KV_HEADS + g) * HEAD_DIM + d;
+    k_cache[at] = act::from_float(k_post);
+    v_cache[at] = v_act;
+    if (ctx_pos != nullptr && g == 0 && d == 0) ctx_pos[slot] = pos;
+  }
   if (k_global_fp8 != nullptr && global_ctx > 0) {
     const int gslot = pos % global_ctx;
     const size_t gat = (size_t(gslot) * KV_HEADS + g) * HEAD_DIM + d;
@@ -1286,9 +1289,10 @@ void dflash2_ctx_kv_store(const ActT* kv, int n, const DraftParams* p, int row0,
                           bool pre_rope_global) {
   if (keep_from < 0 || size <= 0) throw std::invalid_argument("dflash2_ctx_kv_store: bad keep_from/size");
   if (n - keep_from <= 0) return;
+  const int local_keep_from = std::max(keep_from, n - size);
   launch_pdl(df2_ctx_kv_store_kernel, dim3(n - keep_from, KV_HEADS), dim3(HEAD_DIM), stream, kv, p, row0, keep_from,
-             k_norm, k_cache, v_cache, size, ctx_pos, rope_theta, k_global_fp8, v_global_fp8, global_ctx,
-             pre_rope_global);
+             local_keep_from, k_norm, k_cache, v_cache, size, ctx_pos, rope_theta, k_global_fp8, v_global_fp8,
+             global_ctx, pre_rope_global);
 }
 
 void dflash2_commit_store(const float* kv, const DraftParams* p, const DFlash2CtxLayers& L, float rope_theta,
