@@ -54,7 +54,9 @@ class Drafter {
   // `w` must outlive the drafter.
   // shortlist_rows: ranked rows of the shortlist head (tests use fewer to leave tokens of a small vocabulary out).
   Drafter(const std::filesystem::path& model_dir, const Weights& w, int max_ctx, cudaStream_t stream,
-          int shortlist_rows = SHORTLIST_ROWS, const std::filesystem::path& dflash2_dir = {});
+          int shortlist_rows = SHORTLIST_ROWS, const std::filesystem::path& dflash2_dir = {},
+          int thermal_budget = 0, const float* thermal_heat = nullptr, int thermal_max_pages = 0,
+          const std::string& thermal_rope_mode = "post");
   ~Drafter();
   Drafter(const Drafter&) = delete;
   Drafter& operator=(const Drafter&) = delete;
@@ -158,6 +160,7 @@ class Drafter {
     const ActT* wkv_ctx = nullptr;                                   // ActT [2048, H] for large commits
     ActT *k_ctx = nullptr, *v_ctx = nullptr;                         // [DF2_LOCAL_SLOTS, 8, 128]
     std::int32_t* ctx_pos = nullptr;                                 // [DF2_WINDOW]
+    void *k_global_fp8 = nullptr, *v_global_fp8 = nullptr;           // optional [ctx_, 8, 128] E4M3 archive (#1034)
   };
 
   void* alloc(std::size_t bytes);
@@ -177,6 +180,14 @@ class Drafter {
   cudaStream_t stream_;
   bool dflash2_ = false;
   int ctx_ = 0;
+  int thermal_budget_pages_ = 0;
+  int thermal_sink_pages_ = 0;
+  int thermal_recent_pages_ = 0;
+  const float* thermal_heat_ = nullptr;
+  int thermal_max_pages_ = 0;
+  bool df2_thermal_compact_ = false;
+  bool df2_thermal_window_only_ = false;
+  std::int32_t* active_pages_ = nullptr;  // device int32 [thermal_budget_pages_]
   int V_ = 0;
   int inter_ = 0;
   int length_ = 0;

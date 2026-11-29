@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -218,6 +219,14 @@ struct RuntimeOptions {
   // FP4 (E2M1) full-attention values with FP8 keys in the TP batch pool (needs kv_fp8): 0.75 of the FP8 pool.
   bool kv_fp4v = false;
   std::filesystem::path dflash2_dir;  // optional DFlash2DraftModel dir (implies native DFlash2 drafter when spec=true)
+  // Lossless Thermal-Sparse Speculative Drafting (#1034):
+  //   draft_thermal_budget == 0: disabled (stock drafter, 0-ULP unchanged).
+  //   draft_thermal_budget > 0:  restricts drafter context attention to top-K thermal pages (PAGE=16) + sinks +
+  //                              recent tail (tokens, rounded up to multiple of 16, max 4096). Target verifier
+  //                              still verifies over exact full KV (mathematically 100% lossless).
+  //   draft_thermal_rope:        DFlash2 Hook B RoPE mode: "post" | "compact" | "window".
+  int draft_thermal_budget = 0;
+  std::string draft_thermal_rope = "post";
   KvCacheMode kv_cache_mode = KvCacheMode::PerPass;
   float spec_threshold = 0.8f;
   // Conversation parking: device memory (MiB) for the checkpoints of conversations displaced by another
@@ -290,6 +299,22 @@ struct RuntimeOptions {
   std::vector<int> device_ids;
   int split_layer = 0;
 };
+
+inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {
+  if (opt.draft_thermal_budget > 0) return opt.draft_thermal_budget;
+  if (const char* env = std::getenv("INGINE_DRAFT_THERMAL_BUDGET"); env && env[0] != '\0') {
+    const int v = std::atoi(env);
+    if (v > 0) return v;
+  }
+  return 0;
+}
+
+inline std::string effective_draft_thermal_rope(const RuntimeOptions& opt) {
+  if (const char* env = std::getenv("INGINE_DF2_THERMAL_ROPE"); env && env[0] != '\0') {
+    return std::string(env);
+  }
+  return opt.draft_thermal_rope.empty() ? std::string("post") : opt.draft_thermal_rope;
+}
 
 // Pooling strategy for POST /v1/embeddings (zero-KV, no-lm_head prefill path).
 enum class EmbeddingPooling : std::uint8_t {

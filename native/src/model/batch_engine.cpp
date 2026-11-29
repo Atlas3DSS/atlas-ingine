@@ -184,6 +184,9 @@ struct BatchStatePool {
   // Prefill writes and attends directly through `page_table`, eliminating the max_ctx-sized scratch buffer.
   DeviceBuffer k_full_pool, v_full_pool;
   DeviceBuffer page_table;  // int32 [max_batch, max_pages_per_slot]
+  // Optional per-slot causal thermal page heat accumulator [max_batch, thermal_max_pages] FP32 (#1034 Hook A).
+  DeviceBuffer thermal_heat;
+  int thermal_max_pages = 0;
 
   // Refcounted host-side allocator for physical full-KV pages + unified sliding-ring blocks.
   PagedKvPagePool pages;
@@ -311,7 +314,17 @@ struct BatchStatePool {
     st.conv_mlp = rm(static_cast<float*>(conv_mlp.p) + std::size_t(s) * conv_h_slot_stride, DType::FP32,
                      {NUM_VISITS, CONV_K - 1, HIDDEN});
     st.length = 0;
+    if (thermal_heat.p && thermal_max_pages > 0) {
+      st.thermal_heat = static_cast<float*>(thermal_heat.p) + std::size_t(s) * std::size_t(thermal_max_pages);
+      st.thermal_max_pages = thermal_max_pages;
+    }
     return st;
+  }
+
+  void init_thermal(int max_b, int ctx) {
+    thermal_max_pages = (ctx + kernels::draft::THERMAL_PAGE - 1) / kernels::draft::THERMAL_PAGE;
+    thermal_heat = DeviceBuffer(std::size_t(max_b) * std::size_t(thermal_max_pages) * sizeof(float));
+    thermal_heat.fill(0);
   }
 
   int free_slot_count() const {
@@ -839,6 +852,11 @@ class BatchDecoder {
 
     int prev_v = -1;
     int tap = 0;
+    if (verify_mode && pool_.thermal_heat.p && pool_.thermal_max_pages > 0) {
+      kernels::draft::batch_thermal_decay_f32(static_cast<float*>(pool_.thermal_heat.p), pool_.thermal_max_pages,
+                                              slot_ids_dev_, static_cast<const std::int64_t*>(pool_.slot_pos.p), B,
+                                              0.85f, stream);
+    }
     for (int v = 0; v < NUM_VISITS; ++v) {
       const int l = VISITS[v].layer, p = VISITS[v].pass;
       const Layer& layer = w.layers[l];
@@ -1008,6 +1026,8 @@ class BatchDecoder {
           va.cache_fp8 = pool_.kv_fp8;
           va.window = 0;
           va.log_scaling = true;
+          va.thermal_heat = static_cast<float*>(pool_.thermal_heat.p);
+          va.thermal_max_pages = pool_.thermal_max_pages;
         } else {
           const int ri = RING_INDEX[v];
           va.k_conv = f32p(layer.k_conv);
@@ -1536,6 +1556,7 @@ class BatchGenerator final : public Generator {
       const std::vector<int> forced_splits = (L == 0) ? snapshot_test_prefill_splits() : std::vector<int>{};
       std::size_t split_idx = 0;
       std::size_t start = std::size_t(L);
+      st.thermal_min_qpos = std::max(0, n - 256);
       while (start < std::size_t(n)) {
         std::size_t target_end = std::min(start + chunk, std::size_t(n));
         if (split_idx < forced_splits.size() && forced_splits[split_idx] > 0) {
@@ -2523,6 +2544,13 @@ class BatchGenerator final : public Generator {
 
     pool_.init(options_.max_batch, options_.max_ctx, options_.kv_fp8, options_.max_kv_tokens, decoder_reserve_bytes,
                remaining_lease_opt(), options_.prefix_cache, options_.park_mb);
+    if (drafter_) {
+      const int tb = effective_draft_thermal_budget(options_);
+      if (tb > 0) {
+        pool_.init_thermal(options_.max_batch, options_.max_ctx);
+        drafter_->set_thermal_config(tb, static_cast<const float*>(pool_.thermal_heat.p), pool_.thermal_max_pages);
+      }
+    }
     enforce_lease_now("BatchStatePool");
     slot_meta_.resize(options_.max_batch);
 

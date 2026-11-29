@@ -432,6 +432,23 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     }
   }
 
+  const bool track_heat = (!EXPLICIT) && (p.window == 0) && (p.thermal_heat != nullptr) &&
+                          (p.thermal_max_pages > 0) && (qmax >= p.thermal_min_qpos);
+  float qsink[2] = {0.f, 0.f};
+  bool qtrack[2] = {false, false};
+  if (track_heat) {
+    const uint16_t* proj_h = reinterpret_cast<const uint16_t*>(p.proj);
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      const int R = R0 + warp * 16 + (lane >> 2) + r * 8;
+      if (R < rows && qpos[r] >= p.thermal_min_qpos) {
+        const int t = R / GQA, h = g * GQA + R % GQA;
+        qsink[r] = bf2f(proj_h[size_t(t) * p.ld + SINK_COL + h]) * kLog2e;
+        qtrack[r] = true;
+      }
+    }
+  }
+
   KvRegs<KV_FMT> regs;
   if (ntiles > 0) {
     load_tile<KV_FMT, EXPLICIT>(p, g, tile_at(0) * BK, regs);
@@ -560,6 +577,30 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
         }
         sc[nt][e] = x;
         rmax[r] = fmaxf(rmax[r], x);
+      }
+    }
+    if (track_heat) {
+      // Zero-extra-pass causal thermal heat per 16-key page (4 pages per BK=64 tile); disjoint kt across Split-K.
+#pragma unroll
+      for (int sub = 0; sub < BK / 16; ++sub) {
+        float wmax = -INFINITY;
+#pragma unroll
+        for (int a = 0; a < 2; ++a) {
+          const int nt = 2 * sub + a;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) {
+            const int r = e >> 1;
+            if (qtrack[r] && sc[nt][e] > -1e20f) wmax = fmaxf(wmax, sc[nt][e] - qsink[r]);
+          }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) wmax = fmaxf(wmax, __shfl_xor_sync(0xffffffffu, wmax, o));
+        if (lane == 0 && wmax > -12.0f) {
+          const int page = (p.k_pos_base + kt * BK + sub * 16) >> 4;
+          if (page >= 0 && page < p.thermal_max_pages) {
+            atomicAdd(p.thermal_heat + page, exp2f(fminf(8.0f, wmax)));
+          }
+        }
       }
     }
     float mref[2];

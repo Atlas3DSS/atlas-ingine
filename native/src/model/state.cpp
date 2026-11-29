@@ -90,6 +90,9 @@ void reset_state(State& st, cudaStream_t stream) {
   for (Tensor* t : {&st.conv_k, &st.conv_v, &st.conv_attn, &st.conv_mlp})
     CUDA_CHECK(cudaMemsetAsync(t->data, 0, t->bytes(), stream));
   if (st.paged_kv) st.paged_kv->reset();
+  if (st.thermal_heat && st.thermal_max_pages > 0) {
+    CUDA_CHECK(cudaMemsetAsync(st.thermal_heat, 0, std::size_t(st.thermal_max_pages) * sizeof(float), stream));
+  }
   st.length = 0;
 }
 

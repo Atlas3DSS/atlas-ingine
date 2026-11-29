@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "core/hal.h"
 #include "core/ops.h"
+#include "kernels/draft/draft.h"
 
 #include <algorithm>
 #include <array>
@@ -203,6 +204,13 @@ void Runtime::init() {
   }
   state_ = make_state(options.max_ctx, options.kv_fp8, options.kv_q4, pkv,
                       options.kv_cache_mode == KvCacheMode::LastFull, options.loop_passes);
+  if (options.spec && effective_draft_thermal_budget(options) > 0) {
+    const int max_pages = (options.max_ctx + kernels::draft::THERMAL_PAGE - 1) / kernels::draft::THERMAL_PAGE;
+    thermal_heat_ = DeviceBuffer(std::size_t(max_pages) * sizeof(float));
+    thermal_heat_.fill(0);
+    state_.thermal_heat = static_cast<float*>(thermal_heat_.p);
+    state_.thermal_max_pages = max_pages;
+  }
   const VisitPlan& plan = state_.plan;
   if (state_.paged_kv) {
     state_.paged_kv->ensure_decode_pages(0, kMaxWidth, stream_);
@@ -469,6 +477,7 @@ std::array<const Tensor*, 7> checkpoint_tensors(const State& st) {
 std::size_t Runtime::checkpoint_bytes() const {
   std::size_t n = 0;
   for (const Tensor* t : checkpoint_tensors(state_)) n += carved(t->bytes());
+  if (thermal_heat_.bytes > 0) n += carved(thermal_heat_.bytes);
   return n;
 }
 
@@ -480,6 +489,11 @@ std::size_t Runtime::save_checkpoint(void* dst) {
     copied += t->bytes();
     p += carved(t->bytes());
   }
+  if (thermal_heat_.bytes > 0) {
+    CUDA_CHECK(cudaMemcpyAsync(p, thermal_heat_.p, thermal_heat_.bytes, cudaMemcpyDefault, stream_));
+    copied += thermal_heat_.bytes;
+    p += carved(thermal_heat_.bytes);
+  }
   return copied;
 }
 
@@ -490,6 +504,11 @@ std::size_t Runtime::restore_checkpoint(const void* src) {
     CUDA_CHECK(cudaMemcpyAsync(t->data, p, t->bytes(), cudaMemcpyDefault, stream_));
     copied += t->bytes();
     p += carved(t->bytes());
+  }
+  if (thermal_heat_.bytes > 0) {
+    CUDA_CHECK(cudaMemcpyAsync(thermal_heat_.p, p, thermal_heat_.bytes, cudaMemcpyDefault, stream_));
+    copied += thermal_heat_.bytes;
+    p += carved(thermal_heat_.bytes);
   }
   return copied;
 }

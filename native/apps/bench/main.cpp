@@ -177,6 +177,8 @@ std::string default_model_dir() {
 
 int main(int argc, char** argv) {
   std::string model_dir = default_model_dir(), backend = "fast", ablation, dflash2_dir, effort = "low", forced, forced_trace;
+  std::string draft_thermal_rope = "post";
+  int draft_thermal_budget = 0;
   std::string offload_mode = "auto", expert_ranking, dump_router_stats, kv_swap_dir, kv_ckpt_path, kv_ckpt_resume;
   std::string kv_cache_mode = "per_pass";
   std::string loopcd_mode = "off";
@@ -226,6 +228,11 @@ int main(int argc, char** argv) {
   ap.flag("--spec", "DSpark speculative decoding (or DFlash2 when --dflash2-dir is set)", &spec);
   ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors; implies --spec)",
             &dflash2_dir);
+  ap.option("--draft-thermal-budget", "",
+            "lossless thermal-sparse drafting token budget (0 = off, 64..4096; #1034)", &draft_thermal_budget);
+  ap.option("--draft-thermal-rope", "{post,compact,window}",
+            "DFlash2 thermal-sparse RoPE mode: post (default), compact, or window", &draft_thermal_rope,
+            {"post", "compact", "window"});
   ap.flag("--atlas-6g", "6 GB VRAM preset (offload-vram-mb=5888, offload-ram-mb=12288, dense-fp8, kv-fp8, prefill-chunk=1024)",
           &atlas_6g);
   ap.option("--offload-vram-mb", "", "tiered MoE offloading VRAM cap in MiB (0 = off, e.g. 5888 for 6 GB GPU)",
@@ -390,6 +397,8 @@ int main(int argc, char** argv) {
     }
     options.spec = spec;
     options.dflash2_dir = dflash2_dir;
+    options.draft_thermal_budget = draft_thermal_budget;
+    options.draft_thermal_rope = draft_thermal_rope;
     options.spec_threshold = float(spec_threshold);
     options.park_mb = park_mb;
     options.park_host_mb = park_host_mb;

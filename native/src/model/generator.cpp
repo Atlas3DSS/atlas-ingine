@@ -230,7 +230,9 @@ class EngineGenerator final : public Generator {
                                                 : persona::RefusalMap::load(options_.refusal_map);
     if (options_.spec) {
       drafter_ = std::make_unique<Drafter>(options_.model_dir, rt_.weights(), options_.max_ctx, rt_.stream(),
-                                           Drafter::SHORTLIST_ROWS, options_.dflash2_dir);
+                                           Drafter::SHORTLIST_ROWS, options_.dflash2_dir,
+                                           effective_draft_thermal_budget(options_), rt_.state().thermal_heat,
+                                           rt_.state().thermal_max_pages, effective_draft_thermal_rope(options_));
       drafter_->capture();
       taps_ = DeviceBuffer(std::size_t(options_.prefill_chunk) * NUM_TAPS * HIDDEN * 2);
       spec_ = std::make_unique<SpecLoop>(rt_, *drafter_);
@@ -885,6 +887,7 @@ class EngineGenerator final : public Generator {
       ++next_image;  // inside the reused prefix
     }
     std::vector<EmbedRows> rows;
+    st.thermal_min_qpos = std::max(0, int(n) - 256);
     for (std::size_t s = start; s < n;) {
       std::size_t step = std::min(chunk, n - s);
       // Split once at the verified root boundary so sliding rings, conv states, drafter context, and exact

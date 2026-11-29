@@ -56,12 +56,15 @@ __device__ __forceinline__ void load_embed_8(const ActT* embed, bool embed_q4, i
   }
 }
 
-__device__ __forceinline__ float norm_rope_head_theta(float x, const ActT* __restrict__ w, int pos, float rope_theta,
-                                                      float* scratch, float* pair) {
+__device__ __forceinline__ float norm_head_only(float x, const ActT* __restrict__ w, float* scratch) {
   const int d = threadIdx.x;
   const float ss = block_sum(x * x, scratch);
   const float rs = rsqrtf(ss / float(HEAD_DIM) + EPS);
-  const float y = bf_round(__fmul_rn(__fmul_rn(x, rs), bf(w[d])));
+  return bf_round(__fmul_rn(__fmul_rn(x, rs), bf(w[d])));
+}
+
+__device__ __forceinline__ float apply_rope_head_theta(float y, int pos, float rope_theta, float* pair) {
+  const int d = threadIdx.x;
   pair[d] = y;
   __syncthreads();
   const int half = HEAD_DIM / 2, i = d & (half - 1);
@@ -73,6 +76,12 @@ __device__ __forceinline__ float norm_rope_head_theta(float x, const ActT* __res
                            : __fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s));
   __syncthreads();
   return bf_round(o);
+}
+
+__device__ __forceinline__ float norm_rope_head_theta(float x, const ActT* __restrict__ w, int pos, float rope_theta,
+                                                      float* scratch, float* pair) {
+  const float y = norm_head_only(x, w, scratch);
+  return apply_rope_head_theta(y, pos, rope_theta, pair);
 }
 
 // ---- embedding / rmsnorm / commit prep -----------------------------------------------------------------
@@ -193,7 +202,9 @@ __global__ void __launch_bounds__(ROW_THREADS) df2_round_begin_kernel(DraftParam
 __global__ void __launch_bounds__(HEAD_DIM) df2_ctx_kv_store_kernel(const ActT* kv, const DraftParams* p, int row0,
                                                                     int keep_from, const ActT* __restrict__ k_norm,
                                                                     ActT* k_cache, ActT* v_cache, int size,
-                                                                    std::int32_t* ctx_pos, float rope_theta) {
+                                                                    std::int32_t* ctx_pos, float rope_theta,
+                                                                    void* k_global_fp8, void* v_global_fp8,
+                                                                    int global_ctx, bool pre_rope_global) {
   __shared__ float scratch[33];
   __shared__ float pair[HEAD_DIM];
   pdl_trigger();
@@ -202,11 +213,19 @@ __global__ void __launch_bounds__(HEAD_DIM) df2_ctx_kv_store_kernel(const ActT* 
   const int pos = p->start + row0 + r;
   const int slot = pos % size;
   const ActT* row = kv + size_t(r) * 2 * KV_DIM;
-  const float k = norm_rope_head_theta(bf(row[g * HEAD_DIM + d]), k_norm, pos, rope_theta, scratch, pair);
+  const float k_pre = norm_head_only(bf(row[g * HEAD_DIM + d]), k_norm, scratch);
+  const float k_post = apply_rope_head_theta(k_pre, pos, rope_theta, pair);
+  const ActT v_act = row[KV_DIM + g * HEAD_DIM + d];
   const size_t at = (size_t(slot) * KV_HEADS + g) * HEAD_DIM + d;
-  k_cache[at] = act::from_float(k);
-  v_cache[at] = row[KV_DIM + g * HEAD_DIM + d];
+  k_cache[at] = act::from_float(k_post);
+  v_cache[at] = v_act;
   if (ctx_pos != nullptr && g == 0 && d == 0) ctx_pos[slot] = pos;
+  if (k_global_fp8 != nullptr && global_ctx > 0) {
+    const int gslot = pos % global_ctx;
+    const size_t gat = (size_t(gslot) * KV_HEADS + g) * HEAD_DIM + d;
+    store_cache(k_global_fp8, gat, pre_rope_global ? k_pre : k_post, true);
+    store_cache(v_global_fp8, gat, bf(v_act), true);
+  }
 }
 
 // grid (BLOCK, KV_HEADS, DF2_LAYERS), block 128
@@ -221,11 +240,19 @@ __global__ void __launch_bounds__(HEAD_DIM) df2_commit_store_kernel(const float*
   const int pos = p->start + r;
   const int slot = pos % DF2_WINDOW;
   const float* row = kv + size_t(r) * DF2_LAYERS * 2 * KV_DIM + size_t(l) * 2 * KV_DIM;
-  const float k = norm_rope_head_theta(row[g * HEAD_DIM + d], L.k_norm[l], pos, rope_theta, scratch, pair);
+  const float k_pre = norm_head_only(row[g * HEAD_DIM + d], L.k_norm[l], scratch);
+  const float k_post = apply_rope_head_theta(k_pre, pos, rope_theta, pair);
+  const float v_val = row[KV_DIM + g * HEAD_DIM + d];
   const size_t at = (size_t(slot) * KV_HEADS + g) * HEAD_DIM + d;
-  L.k_cache[l][at] = act::from_float(k);
-  L.v_cache[l][at] = act::from_float(row[KV_DIM + g * HEAD_DIM + d]);
+  L.k_cache[l][at] = act::from_float(k_post);
+  L.v_cache[l][at] = act::from_float(v_val);
   if (L.ctx_pos[l] != nullptr && g == 0 && d == 0) L.ctx_pos[l][slot] = pos;
+  if (L.k_global_fp8[l] != nullptr && L.global_ctx > 0) {
+    const int gslot = pos % L.global_ctx;
+    const size_t gat = (size_t(gslot) * KV_HEADS + g) * HEAD_DIM + d;
+    store_cache(L.k_global_fp8[l], gat, L.pre_rope_global ? k_pre : k_post, true);
+    store_cache(L.v_global_fp8[l], gat, v_val, true);
+  }
 }
 
 // ---- dynamic grouped causal 2-tap conv -----------------------------------------------------------------
@@ -299,13 +326,17 @@ __global__ void __launch_bounds__(ROW_THREADS) df2_conv_finish_add_rmsnorm_kerne
 __global__ void __launch_bounds__(HEAD_DIM) df2_qkv_rope_kernel(const float* qkv, const ActT* __restrict__ q_norm,
                                                                 const ActT* __restrict__ k_norm, const DraftParams* p,
                                                                 ActT* q_out, ActT* k_cache, ActT* v_cache,
-                                                                float rope_theta) {
+                                                                float rope_theta, int compact_budget_tokens) {
   __shared__ float scratch[33];
   __shared__ float pair[HEAD_DIM];
   pdl_trigger();
   pdl_wait();
   const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
-  const int pos = p->P + r;
+  int pos = p->P + r;
+  if (compact_budget_tokens > 0 && p->P > compact_budget_tokens) {
+    const int rem = ((p->P - 1) & 15) + 1;
+    pos = (compact_budget_tokens - 16) + rem + r;
+  }
   const float* row = qkv + size_t(r) * DF2_QKV_ROWS;
   const int slot = DF2_WINDOW + r;
   if (h < DF2_HEADS) {
@@ -652,6 +683,375 @@ __global__ void __launch_bounds__(HEAD_DIM) df2_attn_combine_kernel(const float*
   out[size_t(r) * DF2_Q_DIM + h * HEAD_DIM + d] = act::from_float(l > 0.f ? o / l : 0.f);
 }
 
+// ---- Thermal-sparse DFlash2 block attention (#1034 Hook B) ---------------------------------------------
+// Attends over `budget_pages * 16` FP8 E4M3 thermal context keys (indexed by `active_pages`) plus the
+// 8 live BF16 block rows at `k_block/v_block[DF2_WINDOW..DF2_WINDOW+7]`. Supports exact post-RoPE and
+// compacted in-window virtual RoPE (`compact_rope = true`, pre-RoPE archive rotated on the fly in SMEM).
+
+int df2_thermal_tiles_per_chunk(int budget_pages) { return budget_pages <= 64 ? 2 : 4; }
+int df2_thermal_chunks(int budget_pages) {
+  const int nkeys = budget_pages * DF2_ATT_TILE + BLOCK;
+  const int ck = DF2_ATT_TILE * df2_thermal_tiles_per_chunk(budget_pages);
+  return (nkeys + ck - 1) / ck;
+}
+
+struct Df2ThermalRegs {
+  uint4 k[2], v[2];
+  int page_id;
+  bool is_block;
+};
+
+__global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel_thermal(
+    const ActT* q, const uint8_t* k_global_fp8, const uint8_t* v_global_fp8, const ActT* k_block, const ActT* v_block,
+    const std::int32_t* active_pages, int budget_pages, int global_ctx, int chunk_keys, float rope_theta,
+    bool compact_rope, const DraftParams* p, float* ws_o, float* ws_ml) {
+  __shared__ __align__(16) ActT qs[DF2_QH][BLOCK][HEAD_DIM];
+  __shared__ __align__(16) ActT kt[2][DF2_ATT_TILE][HEAD_DIM];
+  __shared__ __align__(16) ActT vt[2][DF2_ATT_TILE][HEAD_DIM];
+  __shared__ __align__(16) ActT pt[DF2_QH][BLOCK][DF2_ATT_TILE];
+  __shared__ uint16_t vmask[2];
+  pdl_trigger();
+  pdl_wait();
+
+  const int chunk = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+  const int gl = lane >> 2, t = lane & 3, lm = lane >> 3, lr = lane & 7;
+  const int budget_keys = budget_pages * DF2_ATT_TILE;
+  const int nkeys = budget_keys + BLOCK;
+  const int k0 = chunk * chunk_keys, kend = min(k0 + chunk_keys, nkeys);
+  const int P = p->P;
+  constexpr float scale = 0.08838834764831845f;
+  const int pair_i = tid & 63;
+  const int rope_k0 = (tid >> 6) * 8;
+  const float inv_i = compact_rope ? powf(rope_theta, (-float(pair_i) * 2.f) / float(HEAD_DIM)) : 0.f;
+
+  auto load = [&](Df2ThermalRegs& x, int t0) {
+    if (t0 < budget_keys) {
+      x.is_block = false;
+      const int page_id = active_pages[t0 >> 4];
+      x.page_id = page_id;
+      const int key_local = tid >> 3, piece = tid & 7;
+      const int kp = page_id >= 0 ? (page_id * DF2_ATT_TILE + key_local) : -1;
+      const bool live = (page_id >= 0) && (kp < P);
+      const int phys = live ? (kp % global_ctx) : 0;
+      const size_t at = (size_t(phys) * KV_HEADS + g) * HEAD_DIM + 16 * piece;
+      x.k[0] = live ? df2_ld_cache(k_global_fp8 + at) : make_uint4(0, 0, 0, 0);
+      x.v[0] = live ? df2_ld_cache(v_global_fp8 + at) : make_uint4(0, 0, 0, 0);
+      x.k[1] = make_uint4(0, 0, 0, 0);
+      x.v[1] = make_uint4(0, 0, 0, 0);
+    } else {
+      x.is_block = true;
+      x.page_id = -1;
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int idx = tid + DF2_ATT_THREADS * j;
+        const int key_local = idx >> 4, piece = idx & 15;
+        const bool live = key_local < BLOCK;
+        const size_t at = (size_t(DF2_WINDOW + (live ? key_local : 0)) * KV_HEADS + g) * HEAD_DIM + 8 * piece;
+        x.k[j] = live ? df2_ld_cache(k_block + at) : make_uint4(0, 0, 0, 0);
+        x.v[j] = live ? df2_ld_cache(v_block + at) : make_uint4(0, 0, 0, 0);
+      }
+    }
+  };
+  Df2ThermalRegs ra, rb;
+  if (k0 < kend) load(ra, k0);
+  if (k0 + DF2_ATT_TILE < kend) load(rb, k0 + DF2_ATT_TILE);
+
+  {
+    uint4 qv[DF2_QH];
+#pragma unroll
+    for (int j = 0; j < DF2_QH; ++j) {
+      const int idx = tid + DF2_ATT_THREADS * j, hh = idx >> 7, r = (idx >> 4) & 7, piece = idx & 15;
+      qv[j] = *reinterpret_cast<const uint4*>(q + (size_t(r) * DF2_HEADS + g * DF2_QH + hh) * HEAD_DIM + 8 * piece);
+    }
+#pragma unroll
+    for (int j = 0; j < DF2_QH; ++j) {
+      const int idx = tid + DF2_ATT_THREADS * j;
+      *reinterpret_cast<uint4*>(&qs[idx >> 7][(idx >> 4) & 7][8 * (idx & 15)]) = qv[j];
+    }
+  }
+  __syncthreads();
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+  const int v_qp = (lane >> 2) & 3;
+  const int v_idx = (lane & 3) | ((lane & 16) >> 2);
+  const int v_row_a = (v_qp >= 2 ? 8 : 0) + v_idx;
+  const int v_kh = (v_qp & 1) * 4;
+  uint32_t qb_v[HEAD_DIM / 16][4];
+#pragma unroll
+  for (int s = 0; s < HEAD_DIM / 16; ++s) {
+    const uint2 q0 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&qs[w][v_idx][16 * s + v_kh])));
+    const uint2 q1 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&qs[w][v_idx][16 * s + 8 + v_kh])));
+    qb_v[s][0] = q0.x, qb_v[s][1] = q0.y, qb_v[s][2] = q1.x, qb_v[s][3] = q1.y;
+  }
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#else
+  uint32_t qb[HEAD_DIM / 16][2];
+#pragma unroll
+  for (int s = 0; s < HEAD_DIM / 16; ++s) df2_ldmatrix_x2(qb[s], &qs[w][lr][16 * s + 8 * (lm & 1)]);
+#endif
+
+  float m_run[2] = {-INFINITY, -INFINITY}, l_run[2] = {0.f, 0.f};
+  float oacc[HEAD_DIM / 16][4];
+#pragma unroll
+  for (int d = 0; d < HEAD_DIM / 16; ++d)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) oacc[d][i] = 0.f;
+
+  auto tile = [&](Df2ThermalRegs& x, int t0, int buf) {
+    if (!x.is_block) {
+      const int key = tid >> 3, piece = tid & 7;
+      const uint32_t kw[4] = {x.k[0].x, x.k[0].y, x.k[0].z, x.k[0].w};
+      const uint32_t vw[4] = {x.v[0].x, x.v[0].y, x.v[0].z, x.v[0].w};
+      uint32_t kb[8], vb[8];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        kb[2 * i] = e4m3x2_to_bf16x2(kw[i]);
+        kb[2 * i + 1] = e4m3x2_to_bf16x2(kw[i] >> 16);
+        vb[2 * i] = e4m3x2_to_bf16x2(vw[i]);
+        vb[2 * i + 1] = e4m3x2_to_bf16x2(vw[i] >> 16);
+      }
+      uint4* kd = reinterpret_cast<uint4*>(&kt[buf][key][16 * piece]);
+      uint4* vd = reinterpret_cast<uint4*>(&vt[buf][key][16 * piece]);
+      kd[0] = make_uint4(kb[0], kb[1], kb[2], kb[3]);
+      kd[1] = make_uint4(kb[4], kb[5], kb[6], kb[7]);
+      vd[0] = make_uint4(vb[0], vb[1], vb[2], vb[3]);
+      vd[1] = make_uint4(vb[4], vb[5], vb[6], vb[7]);
+    } else {
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        const int idx = tid + DF2_ATT_THREADS * j;
+        const int key = idx >> 4, piece = idx & 15;
+        *reinterpret_cast<uint4*>(&kt[buf][key][8 * piece]) = x.k[j];
+        *reinterpret_cast<uint4*>(&vt[buf][key][8 * piece]) = x.v[j];
+      }
+    }
+    if (w == 0) {
+      bool v = false;
+      if (!x.is_block) {
+        v = (lane < DF2_ATT_TILE) && (x.page_id >= 0) && (x.page_id * DF2_ATT_TILE + lane < P);
+      } else {
+        v = (lane < BLOCK);
+      }
+      const unsigned mask = __ballot_sync(0xffffffffu, v);
+      if (lane == 0) vmask[buf] = static_cast<uint16_t>(mask);
+    }
+    const bool need_rope = compact_rope && !x.is_block && x.page_id >= 0;
+    const int page_for_rope = x.page_id;
+    __syncthreads();
+    if (need_rope) {
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const int kl = rope_k0 + k;
+        const int kp = page_for_rope * DF2_ATT_TILE + kl;
+        if (kp < P) {
+          const int rope_pos = (P <= budget_keys) ? kp : (t0 + kl);
+          const float ang = __fmul_rn(float(rope_pos), inv_i);
+          const float c = cosf(ang), s = sinf(ang);
+          const float x1 = bf(kt[buf][kl][pair_i]);
+          const float x2 = bf(kt[buf][kl][pair_i + HEAD_DIM / 2]);
+          kt[buf][kl][pair_i] = act::from_float(bf_round(__fsub_rn(__fmul_rn(x1, c), __fmul_rn(x2, s))));
+          kt[buf][kl][pair_i + HEAD_DIM / 2] = act::from_float(bf_round(__fadd_rn(__fmul_rn(x2, c), __fmul_rn(x1, s))));
+        }
+      }
+      __syncthreads();
+    }
+    if (t0 + 2 * DF2_ATT_TILE < kend) load(x, t0 + 2 * DF2_ATT_TILE);
+
+    float sc[4] = {0.f, 0.f, 0.f, 0.f};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+    float sc8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < HEAD_DIM / 16; ++s) {
+      const uint2 k0s = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&kt[buf][v_row_a][16 * s + v_kh])));
+      const uint2 k1s = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&kt[buf][v_row_a][16 * s + 8 + v_kh])));
+      mma::sm70_mma_f16_direct(sc8, k0s.x, k0s.y, k1s.x, k1s.y, qb_v[s][0], qb_v[s][1], qb_v[s][2], qb_v[s][3]);
+    }
+    mma::sm70_reduce_acc8_to_d4(sc8, sc);
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#pragma unroll
+    for (int s = 0; s < HEAD_DIM / 16; ++s) {
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const uint4 ka = *reinterpret_cast<const uint4*>(&kt[buf][gl][16 * s + 8 * c]);
+        const uint4 kb = *reinterpret_cast<const uint4*>(&kt[buf][gl + 8][16 * s + 8 * c]);
+        const uint4 qa = *reinterpret_cast<const uint4*>(&qs[w][2 * t][16 * s + 8 * c]);
+        const uint4 qb4 = *reinterpret_cast<const uint4*>(&qs[w][2 * t + 1][16 * s + 8 * c]);
+        const uint32_t kaw[4] = {ka.x, ka.y, ka.z, ka.w}, kbw[4] = {kb.x, kb.y, kb.z, kb.w};
+        const uint32_t qaw[4] = {qa.x, qa.y, qa.z, qa.w}, qbw[4] = {qb4.x, qb4.y, qb4.z, qb4.w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const float2 fka = act::unpack2(kaw[i]);
+          const float2 fkb = act::unpack2(kbw[i]);
+          const float2 fqa = act::unpack2(qaw[i]);
+          const float2 fqb = act::unpack2(qbw[i]);
+          sc[0] = fmaf(fka.y, fqa.y, fmaf(fka.x, fqa.x, sc[0]));
+          sc[1] = fmaf(fka.y, fqb.y, fmaf(fka.x, fqb.x, sc[1]));
+          sc[2] = fmaf(fkb.y, fqa.y, fmaf(fkb.x, fqa.x, sc[2]));
+          sc[3] = fmaf(fkb.y, fqb.y, fmaf(fkb.x, fqb.x, sc[3]));
+        }
+      }
+    }
+#else
+#pragma unroll
+    for (int s = 0; s < HEAD_DIM / 16; ++s) {
+      uint32_t a[4];
+      df2_ldmatrix_x4(a, &kt[buf][8 * (lm & 1) + lr][16 * s + 8 * (lm >> 1)]);
+      df2_mma_act(sc, a, qb[s]);
+    }
+#endif
+    const unsigned mask = vmask[buf];
+    const bool valid[2] = {((mask >> gl) & 1u) != 0, ((mask >> (gl + 8)) & 1u) != 0};
+    float al[2];
+    ActT pb16[2][2];
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      float xs[2], mt = -INFINITY;
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        xs[kk] = valid[kk] ? sc[2 * kk + e] * scale : -INFINITY;
+        mt = fmaxf(mt, xs[kk]);
+      }
+#pragma unroll
+      for (int sh = 4; sh < 32; sh <<= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, sh));
+      const float m_new = fmaxf(m_run[e], mt);
+      al[e] = m_new == m_run[e] ? 1.f : (m_run[e] == -INFINITY ? 0.f : __expf(m_run[e] - m_new));
+      float ps = 0.f;
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) {
+        pb16[e][kk] = act::from_float(valid[kk] ? __expf(xs[kk] - m_new) : 0.f);
+        ps += act::to_float(pb16[e][kk]);
+      }
+#pragma unroll
+      for (int sh = 4; sh < 32; sh <<= 1) ps += __shfl_xor_sync(0xffffffffu, ps, sh);
+      l_run[e] = l_run[e] * al[e] + ps;
+      m_run[e] = m_new;
+    }
+#pragma unroll
+    for (int e = 0; e < 2; ++e)
+#pragma unroll
+      for (int kk = 0; kk < 2; ++kk) pt[w][2 * t + e][gl + 8 * kk] = pb16[e][kk];
+    __syncwarp();
+    const bool rescale = __any_sync(0xffffffffu, al[0] != 1.f || al[1] != 1.f);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+    const uint2 p0 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&pt[w][v_idx][v_kh])));
+    const uint2 p1 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&pt[w][v_idx][8 + v_kh])));
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM / 16; ++d) {
+      if (rescale) {
+        oacc[d][0] *= al[0];
+        oacc[d][1] *= al[1];
+        oacc[d][2] *= al[0];
+        oacc[d][3] *= al[1];
+      }
+      const int dc = 16 * d + v_row_a;
+      const unsigned v0 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 0][dc])));
+      const unsigned v1 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 1][dc])));
+      const unsigned v2 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 2][dc])));
+      const unsigned v3 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 3][dc])));
+      const unsigned v8 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 8][dc])));
+      const unsigned v9 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 9][dc])));
+      const unsigned v10 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 10][dc])));
+      const unsigned v11 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 11][dc])));
+      float ov[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+      mma::sm70_mma_f16_direct(ov, v0 | (v1 << 16), v2 | (v3 << 16), v8 | (v9 << 16), v10 | (v11 << 16), p0.x, p0.y,
+                               p1.x, p1.y);
+      mma::sm70_reduce_acc8_to_d4(ov, oacc[d]);
+    }
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+    const uint4 pq0a = *reinterpret_cast<const uint4*>(&pt[w][2 * t][0]);
+    const uint4 pq0b = *reinterpret_cast<const uint4*>(&pt[w][2 * t][8]);
+    const uint4 pq1a = *reinterpret_cast<const uint4*>(&pt[w][2 * t + 1][0]);
+    const uint4 pq1b = *reinterpret_cast<const uint4*>(&pt[w][2 * t + 1][8]);
+    const uint32_t pw0[8] = {pq0a.x, pq0a.y, pq0a.z, pq0a.w, pq0b.x, pq0b.y, pq0b.z, pq0b.w};
+    const uint32_t pw1[8] = {pq1a.x, pq1a.y, pq1a.z, pq1a.w, pq1b.x, pq1b.y, pq1b.z, pq1b.w};
+    float2 fp0[8], fp1[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      fp0[k] = act::unpack2(pw0[k]);
+      fp1[k] = act::unpack2(pw1[k]);
+    }
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM / 16; ++d) {
+      if (rescale) {
+        oacc[d][0] *= al[0];
+        oacc[d][1] *= al[1];
+        oacc[d][2] *= al[0];
+        oacc[d][3] *= al[1];
+      }
+      const int da = 16 * d + gl, db = da + 8;
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const float va0 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k][da]))));
+        const float va1 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k + 1][da]))));
+        const float vb0 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k][db]))));
+        const float vb1 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k + 1][db]))));
+        oacc[d][0] = fmaf(va1, fp0[k].y, fmaf(va0, fp0[k].x, oacc[d][0]));
+        oacc[d][1] = fmaf(va1, fp1[k].y, fmaf(va0, fp1[k].x, oacc[d][1]));
+        oacc[d][2] = fmaf(vb1, fp0[k].y, fmaf(vb0, fp0[k].x, oacc[d][2]));
+        oacc[d][3] = fmaf(vb1, fp1[k].y, fmaf(vb0, fp1[k].x, oacc[d][3]));
+      }
+    }
+#else
+    uint32_t pf[2];
+    df2_ldmatrix_x2(pf, &pt[w][lr][8 * (lm & 1)]);
+#pragma unroll
+    for (int d = 0; d < HEAD_DIM / 16; ++d) {
+      if (rescale) {
+        oacc[d][0] *= al[0];
+        oacc[d][1] *= al[1];
+        oacc[d][2] *= al[0];
+        oacc[d][3] *= al[1];
+      }
+      uint32_t a[4];
+      df2_ldmatrix_x4_trans(a, &vt[buf][8 * (lm >> 1) + lr][16 * d + 8 * (lm & 1)]);
+      df2_mma_act(oacc[d], a, pf);
+    }
+#endif
+  };
+  for (int t0 = k0; t0 < kend; t0 += 2 * DF2_ATT_TILE) {
+    tile(ra, t0, 0);
+    if (t0 + DF2_ATT_TILE < kend) tile(rb, t0 + DF2_ATT_TILE, 1);
+  }
+  const size_t base = size_t(chunk) * KV_HEADS + g;
+  const int qi = BLOCK * w + 2 * t;
+#pragma unroll
+  for (int d = 0; d < HEAD_DIM / 16; ++d) {
+    float* at = ws_o + (base * DF2_NQ + qi) * HEAD_DIM + 16 * d + gl;
+    at[0] = oacc[d][0];
+    at[HEAD_DIM] = oacc[d][1];
+    at[8] = oacc[d][2];
+    at[HEAD_DIM + 8] = oacc[d][3];
+  }
+  if (gl == 0) {
+    float* at = ws_ml + (base * DF2_NQ + qi) * 2;
+    *reinterpret_cast<float4*>(at) = make_float4(m_run[0], l_run[0], m_run[1], l_run[1]);
+  }
+}
+
+__global__ void __launch_bounds__(HEAD_DIM) df2_attn_combine_thermal_kernel(const float* ws_o, const float* ws_ml,
+                                                                            int chunks, ActT* out) {
+  __shared__ float scratch[33];
+  __shared__ float f[HEAD_DIM];
+  pdl_trigger();
+  pdl_wait();
+  const int g = blockIdx.x / DF2_NQ, qi = blockIdx.x % DF2_NQ, d = threadIdx.x;
+  float mc = -INFINITY, lc = 0.f;
+  if (d < chunks) {
+    const float2 ml = *reinterpret_cast<const float2*>(ws_ml + ((size_t(d) * KV_HEADS + g) * DF2_NQ + qi) * 2);
+    mc = ml.x;
+    lc = ml.y;
+  }
+  const float m = block_max(mc, scratch);
+  const float fc = mc == -INFINITY ? 0.f : __expf(mc - m);
+  f[d] = fc;
+  const float l = block_sum(lc * fc, scratch);
+  float o = 0.f;
+#pragma unroll 4
+  for (int c = 0; c < chunks; ++c) o += ws_o[((size_t(c) * KV_HEADS + g) * DF2_NQ + qi) * HEAD_DIM + d] * f[c];
+  const int hh = qi / BLOCK, r = qi % BLOCK, h = g * DF2_QH + hh;
+  out[size_t(r) * DF2_Q_DIM + h * HEAD_DIM + d] = act::from_float(l > 0.f ? o / l : 0.f);
+}
+
 // ---- exact Top-16 selection ----------------------------------------------------------------------------
 
 constexpr int DF2_TOPK_SLICES = 32;
@@ -882,11 +1282,13 @@ void dflash2_commit_prep(const DraftParams* p, ActT* taps_out, cudaStream_t stre
 
 void dflash2_ctx_kv_store(const ActT* kv, int n, const DraftParams* p, int row0, int keep_from, const ActT* k_norm,
                           ActT* k_cache, ActT* v_cache, int size, std::int32_t* ctx_pos, float rope_theta,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, void* k_global_fp8, void* v_global_fp8, int global_ctx,
+                          bool pre_rope_global) {
   if (keep_from < 0 || size <= 0) throw std::invalid_argument("dflash2_ctx_kv_store: bad keep_from/size");
   if (n - keep_from <= 0) return;
   launch_pdl(df2_ctx_kv_store_kernel, dim3(n - keep_from, KV_HEADS), dim3(HEAD_DIM), stream, kv, p, row0, keep_from,
-             k_norm, k_cache, v_cache, size, ctx_pos, rope_theta);
+             k_norm, k_cache, v_cache, size, ctx_pos, rope_theta, k_global_fp8, v_global_fp8, global_ctx,
+             pre_rope_global);
 }
 
 void dflash2_commit_store(const float* kv, const DraftParams* p, const DFlash2CtxLayers& L, float rope_theta,
@@ -925,9 +1327,9 @@ void dflash2_conv_finish_add_rmsnorm(ActT* res, const float* delta, const ActT* 
 }
 
 void dflash2_qkv_rope(const float* qkv, const ActT* q_norm, const ActT* k_norm, const DraftParams* p, ActT* q_out,
-                      ActT* k_cache, ActT* v_cache, float rope_theta, cudaStream_t stream) {
+                      ActT* k_cache, ActT* v_cache, float rope_theta, cudaStream_t stream, int compact_budget_tokens) {
   launch_pdl(df2_qkv_rope_kernel, dim3(BLOCK, DF2_HEADS + 2 * KV_HEADS), dim3(HEAD_DIM), stream, qkv, q_norm, k_norm, p,
-             q_out, k_cache, v_cache, rope_theta);
+             q_out, k_cache, v_cache, rope_theta, compact_budget_tokens);
 }
 
 std::size_t dflash2_attention_workspace_floats() {
@@ -942,6 +1344,29 @@ void dflash2_block_attention(const ActT* q, const ActT* k_cache, const ActT* v_c
              v_cache, ctx_pos, p, ws_o, ws_ml);
   launch_pdl(df2_attn_combine_kernel, dim3(KV_HEADS * DF2_NQ), dim3(HEAD_DIM), stream,
              static_cast<const float*>(ws_o), static_cast<const float*>(ws_ml), out);
+}
+
+std::size_t dflash2_thermal_attention_workspace_floats(int budget_pages) {
+  if (budget_pages <= 0 || budget_pages > THERMAL_MAX_BUDGET_PAGES)
+    throw std::invalid_argument("dflash2_thermal_attention_workspace_floats: budget_pages out of range");
+  return std::size_t(df2_thermal_chunks(budget_pages)) * KV_HEADS * DF2_NQ * (HEAD_DIM + 2);
+}
+
+void dflash2_block_attention_thermal(const ActT* q, const void* k_global_fp8, const void* v_global_fp8,
+                                     const ActT* k_block, const ActT* v_block, const std::int32_t* active_pages,
+                                     int budget_pages, int global_ctx, float rope_theta, bool compact_rope,
+                                     const DraftParams* p, float* ws, ActT* out, cudaStream_t stream) {
+  if (budget_pages <= 0 || budget_pages > THERMAL_MAX_BUDGET_PAGES || global_ctx <= 0)
+    throw std::invalid_argument("dflash2_block_attention_thermal: invalid budget_pages or global_ctx");
+  const int chunks = df2_thermal_chunks(budget_pages);
+  const int chunk_keys = DF2_ATT_TILE * df2_thermal_tiles_per_chunk(budget_pages);
+  float* ws_o = ws;
+  float* ws_ml = ws + std::size_t(chunks) * KV_HEADS * DF2_NQ * HEAD_DIM;
+  launch_pdl(df2_attn_partial_kernel_thermal, dim3(chunks, KV_HEADS), dim3(DF2_ATT_THREADS), stream, q,
+             static_cast<const uint8_t*>(k_global_fp8), static_cast<const uint8_t*>(v_global_fp8), k_block, v_block,
+             active_pages, budget_pages, global_ctx, chunk_keys, rope_theta, compact_rope, p, ws_o, ws_ml);
+  launch_pdl(df2_attn_combine_thermal_kernel, dim3(KV_HEADS * DF2_NQ), dim3(HEAD_DIM), stream,
+             static_cast<const float*>(ws_o), static_cast<const float*>(ws_ml), chunks, out);
 }
 
 std::size_t dflash2_topk16_workspace_bytes(int rows) {

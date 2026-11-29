@@ -272,12 +272,14 @@ struct BatchTileRegs {
   int cp;
 };
 
-template <bool LOCAL, bool FP8>
+template <bool LOCAL, bool FP8, bool SPARSE = false>
 __global__ void __launch_bounds__(ATT_THREADS) batch_attn_partial_kernel(const ActT* q, const uint8_t* k_cache_base,
                                                                          const uint8_t* v_cache_base,
                                                                          std::size_t kv_slot_bytes, int nkeys,
                                                                          int chunk_keys, int chunks,
                                                                          const std::int32_t* ctx_pos_base,
+                                                                         const std::int32_t* active_pages_base,
+                                                                         int budget_pages, int ctx,
                                                                          const BatchSlotDraftMeta* meta, float* ws_o,
                                                                          float* ws_ml) {
   constexpr int ROW_BYTES = FP8 ? HEAD_DIM : 2 * HEAD_DIM;
@@ -295,26 +297,45 @@ __global__ void __launch_bounds__(ATT_THREADS) batch_attn_partial_kernel(const A
   const uint8_t* k_cache = k_cache_base + std::size_t(m.slot) * kv_slot_bytes;
   const uint8_t* v_cache = v_cache_base + std::size_t(m.slot) * kv_slot_bytes;
   const std::int32_t* ctx_pos = LOCAL ? (ctx_pos_base + std::size_t(m.slot) * WINDOW) : nullptr;
+  const std::int32_t* active_pages = SPARSE ? (active_pages_base + std::size_t(b) * budget_pages) : nullptr;
   const ActT* q_slot = q + std::size_t(b) * BLOCK * Q_DIM;
 
   const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
   const int gl = lane >> 2, t = lane & 3, lm = lane >> 3, lr = lane & 7;
   const int k0 = chunk * chunk_keys, k1 = min(k0 + chunk_keys, nkeys);
   const int P = m.P;
-  const int kend = LOCAL ? k1 : min(k1, P + BLOCK);
+  const int budget_keys = budget_pages * ATT_TILE;
+  const int kend = SPARSE ? k1 : (LOCAL ? k1 : min(k1, P + BLOCK));
   constexpr float scale = 0.08838834764831845f;
 
   auto load = [&](BatchTileRegs<FP8>& x, int t0) {
+    int page_id = -1;
+    if constexpr (SPARSE) {
+      if (t0 < budget_keys) page_id = active_pages[t0 >> 4];
+    }
 #pragma unroll
     for (int j = 0; j < NL; ++j) {
       const int idx = tid + ATT_THREADS * j;
-      const int key = t0 + idx / (ROW_BYTES / 16), piece = idx % (ROW_BYTES / 16);
-      const std::size_t at = (std::size_t(key) * KV_HEADS + g) * ROW_BYTES + 16 * piece;
-      const bool live = key < kend;
+      const int key_local = idx / (ROW_BYTES / 16), piece = idx % (ROW_BYTES / 16);
+      const int logical = t0 + key_local;
+      bool live = logical < kend;
+      int phys_key = logical;
+      if constexpr (SPARSE) {
+        if (t0 < budget_keys) {
+          const int kp = page_id >= 0 ? (page_id * ATT_TILE + key_local) : -1;
+          live = live && (page_id >= 0) && (kp < P);
+          phys_key = live ? (kp % ctx) : 0;
+        } else {
+          const int r_blk = logical - budget_keys;
+          live = live && (r_blk >= 0 && r_blk < BLOCK);
+          phys_key = live ? ((P + r_blk) % ctx) : 0;
+        }
+      }
+      const std::size_t at = (std::size_t(phys_key) * KV_HEADS + g) * ROW_BYTES + 16 * piece;
       x.k[j] = live ? ld_cache_b(k_cache + at) : make_uint4(0, 0, 0, 0);
       x.v[j] = live ? ld_cache_b(v_cache + at) : make_uint4(0, 0, 0, 0);
     }
-    x.cp = 0;
+    x.cp = SPARSE ? page_id : 0;
     if constexpr (LOCAL) {
       if (tid < ATT_TILE && t0 + tid < WINDOW) x.cp = ctx_pos[t0 + tid];
     }
@@ -395,7 +416,15 @@ __global__ void __launch_bounds__(ATT_THREADS) batch_attn_partial_kernel(const A
     if (w == 0) {
       const int j = t0 + lane;
       bool v = lane < ATT_TILE && j < kend;
-      if constexpr (LOCAL) {
+      if constexpr (SPARSE) {
+        if (t0 < budget_keys) {
+          const int page_id = x.cp;
+          v = v && (page_id >= 0) && (page_id * ATT_TILE + lane < P);
+        } else {
+          const int r_blk = j - budget_keys;
+          v = v && (r_blk >= 0 && r_blk < BLOCK);
+        }
+      } else if constexpr (LOCAL) {
         if (j < WINDOW) v = v && x.cp >= 0 && x.cp < P && x.cp >= P - WINDOW;
       }
       const unsigned mask = __ballot_sync(0xffffffffu, v);
@@ -1199,14 +1228,39 @@ void batch_block_attention(const ActT* q, const void* k_cache, const void* v_cac
   const auto* k = static_cast<const uint8_t*>(k_cache);
   const auto* v = static_cast<const uint8_t*>(v_cache);
   if (ctx_pos_base != nullptr) {
-    batch_attn_partial_kernel<true, false><<<grid, dim3(ATT_THREADS), 0, stream>>>(
-        q, k, v, kv_slot_bytes, nkeys, chunk_keys, chunks, ctx_pos_base, meta, ws_o, ws_ml);
+    batch_attn_partial_kernel<true, false, false><<<grid, dim3(ATT_THREADS), 0, stream>>>(
+        q, k, v, kv_slot_bytes, nkeys, chunk_keys, chunks, ctx_pos_base, nullptr, 0, 0, meta, ws_o, ws_ml);
   } else if (fp8) {
-    batch_attn_partial_kernel<false, true><<<grid, dim3(ATT_THREADS), 0, stream>>>(
-        q, k, v, kv_slot_bytes, nkeys, chunk_keys, chunks, ctx_pos_base, meta, ws_o, ws_ml);
+    batch_attn_partial_kernel<false, true, false><<<grid, dim3(ATT_THREADS), 0, stream>>>(
+        q, k, v, kv_slot_bytes, nkeys, chunk_keys, chunks, ctx_pos_base, nullptr, 0, 0, meta, ws_o, ws_ml);
   } else {
-    batch_attn_partial_kernel<false, false><<<grid, dim3(ATT_THREADS), 0, stream>>>(
-        q, k, v, kv_slot_bytes, nkeys, chunk_keys, chunks, ctx_pos_base, meta, ws_o, ws_ml);
+    batch_attn_partial_kernel<false, false, false><<<grid, dim3(ATT_THREADS), 0, stream>>>(
+        q, k, v, kv_slot_bytes, nkeys, chunk_keys, chunks, ctx_pos_base, nullptr, 0, 0, meta, ws_o, ws_ml);
+  }
+  batch_attn_combine_kernel<<<dim3(KV_HEADS * NQ, B), dim3(HEAD_DIM), 0, stream>>>(ws_o, ws_ml, chunks, meta, out);
+  check_b();
+}
+
+void batch_block_attention_sparse(const ActT* q, const void* k_cache, const void* v_cache, std::size_t kv_slot_bytes,
+                                  const std::int32_t* active_pages, int budget_pages, int ctx, bool fp8,
+                                  const BatchSlotDraftMeta* meta, int B, float* ws, ActT* out, cudaStream_t stream) {
+  if (B <= 0) return;
+  if (budget_pages <= 0 || ctx <= 0)
+    throw std::invalid_argument("batch_block_attention_sparse: budget_pages and ctx must be positive");
+  const int nkeys = budget_pages * ATT_TILE + BLOCK;
+  const int chunks = batch_att_chunks(B, nkeys);
+  const int chunk_keys = ATT_TILE * batch_att_tiles_per_chunk(B, nkeys);
+  float* ws_o = ws;
+  float* ws_ml = ws + std::size_t(B) * chunks * KV_HEADS * NQ * HEAD_DIM;
+  const dim3 grid(chunks, KV_HEADS, B);
+  const auto* k = static_cast<const uint8_t*>(k_cache);
+  const auto* v = static_cast<const uint8_t*>(v_cache);
+  if (fp8) {
+    batch_attn_partial_kernel<false, true, true><<<grid, dim3(ATT_THREADS), 0, stream>>>(
+        q, k, v, kv_slot_bytes, nkeys, chunk_keys, chunks, nullptr, active_pages, budget_pages, ctx, meta, ws_o, ws_ml);
+  } else {
+    batch_attn_partial_kernel<false, false, true><<<grid, dim3(ATT_THREADS), 0, stream>>>(
+        q, k, v, kv_slot_bytes, nkeys, chunk_keys, chunks, nullptr, active_pages, budget_pages, ctx, meta, ws_o, ws_ml);
   }
   batch_attn_combine_kernel<<<dim3(KV_HEADS * NQ, B), dim3(HEAD_DIM), 0, stream>>>(ws_o, ws_ml, chunks, meta, out);
   check_b();

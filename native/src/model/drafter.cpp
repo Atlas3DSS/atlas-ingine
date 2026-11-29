@@ -62,8 +62,23 @@ void* Drafter::alloc(std::size_t bytes) {
 }
 
 Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int max_ctx, cudaStream_t stream,
-                 int shortlist_rows, const std::filesystem::path& dflash2_dir)
-    : w_(w), stream_(stream), dflash2_(!dflash2_dir.empty()), ctx_(std::min(max_ctx, DRAFT_CTX)) {
+                 int shortlist_rows, const std::filesystem::path& dflash2_dir, int thermal_budget,
+                 const float* thermal_heat, int thermal_max_pages, const std::string& thermal_rope_mode)
+    : w_(w),
+      stream_(stream),
+      dflash2_(!dflash2_dir.empty()),
+      ctx_(std::min(max_ctx, DRAFT_CTX)),
+      thermal_heat_(thermal_heat),
+      thermal_max_pages_(thermal_max_pages),
+      df2_thermal_compact_(thermal_rope_mode == "compact"),
+      df2_thermal_window_only_(thermal_rope_mode == "window") {
+  if (thermal_budget > 0 && thermal_heat_ != nullptr && thermal_max_pages_ > 0) {
+    thermal_budget_pages_ = std::min(
+        kd::THERMAL_MAX_BUDGET_PAGES,
+        std::max(4, (thermal_budget + kd::THERMAL_PAGE - 1) / kd::THERMAL_PAGE));
+    thermal_sink_pages_ = std::min(2, thermal_budget_pages_ / 4);
+    thermal_recent_pages_ = std::min(8, std::max(2, thermal_budget_pages_ / 4));
+  }
   if (w.embed_q8())
     throw std::invalid_argument("DSpark drafter: Q8_0 embedding tables are not supported (set INGINE_GGUF_Q8_EMBED=0)");
   if (w.unembed.blocked())
@@ -140,6 +155,11 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
     kd::fill(base_, std::size_t(GAMMA) * rows, -INFINITY, stream_);
   }
 
+  if (thermal_budget_pages_ > 0) {
+    active_pages_ = i32s(thermal_budget_pages_);
+    CUDA_CHECK(cudaMemsetAsync(active_pages_, 0xff, std::size_t(thermal_budget_pages_) * sizeof(std::int32_t), stream_));
+  }
+
   if (dflash2_) {
     df2_q_ = bf16s(BLOCK * kd::DF2_Q_DIM);
     df2_attn_o_ = bf16s(BLOCK * kd::DF2_Q_DIM);
@@ -151,7 +171,12 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
     df2_c_small_ = bf16s(BLOCK * H);
     df2_commit_kv_ = f32s(std::size_t(BLOCK) * kd::DF2_LAYERS * 2 * kd::KV_DIM);
     df2_g_out_ = f32s(GAMMA * kd::DF2_RANK);
-    attn_ws_ = f32s(kd::dflash2_attention_workspace_floats());
+    const std::size_t df2_ws_floats =
+        thermal_budget_pages_ > 0
+            ? std::max(kd::dflash2_attention_workspace_floats(),
+                       kd::dflash2_thermal_attention_workspace_floats(thermal_budget_pages_))
+            : kd::dflash2_attention_workspace_floats();
+    attn_ws_ = f32s(df2_ws_floats);
     topk_ws_ = alloc(kd::dflash2_topk16_workspace_bytes(GAMMA));
     cand_val_ = f32s(GAMMA * kd::DF2_TOPK);
     cand_idx_ = i32s(GAMMA * kd::DF2_TOPK);
@@ -162,6 +187,9 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
     df2_seg_kv_ = segments({kd::DF2_LAYERS * 2 * kd::KV_DIM});
     df2_seg_sel_ = segments({kd::DF2_RANK});
     const std::size_t ring_bytes = std::size_t(kd::DF2_LOCAL_SLOTS) * kd::KV_DIM * 2;
+    const std::size_t df2_global_bytes = std::size_t(ctx_) * kd::KV_DIM;  // E4M3 FP8 archive per side
+    df2_ctx_layers_.global_ctx = thermal_budget_pages_ > 0 ? ctx_ : 0;
+    df2_ctx_layers_.pre_rope_global = df2_thermal_compact_;
     for (int l = 0; l < kd::DF2_LAYERS; ++l) {
       DFlash2Layer& L = df2_layers_[l];
       L.k_ctx = bf16s(std::size_t(kd::DF2_LOCAL_SLOTS) * kd::KV_DIM);
@@ -173,6 +201,14 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
       df2_ctx_layers_.k_cache[l] = L.k_ctx;
       df2_ctx_layers_.v_cache[l] = L.v_ctx;
       df2_ctx_layers_.ctx_pos[l] = L.ctx_pos;
+      if (thermal_budget_pages_ > 0) {
+        L.k_global_fp8 = alloc(df2_global_bytes);
+        L.v_global_fp8 = alloc(df2_global_bytes);
+        CUDA_CHECK(cudaMemsetAsync(L.k_global_fp8, 0, df2_global_bytes, stream_));
+        CUDA_CHECK(cudaMemsetAsync(L.v_global_fp8, 0, df2_global_bytes, stream_));
+        df2_ctx_layers_.k_global_fp8[l] = L.k_global_fp8;
+        df2_ctx_layers_.v_global_fp8[l] = L.v_global_fp8;
+      }
     }
   } else {
     q_ = bf16s(BLOCK * kd::Q_DIM);
@@ -181,7 +217,11 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
     state_ = bf16s((GAMMA + 1) * kd::RANK);
     latent_ = bf16s(kd::RANK);
     qkv_out_ = f32s(BLOCK * kd::QKV_ROWS);
-    attn_ws_ = f32s(std::max(kd::attention_workspace_floats(LOCAL_SLOTS), kd::attention_workspace_floats(ctx_)));
+    std::size_t ws_floats = std::max(kd::attention_workspace_floats(LOCAL_SLOTS), kd::attention_workspace_floats(ctx_));
+    if (thermal_budget_pages_ > 0) {
+      ws_floats = std::max(ws_floats, kd::attention_workspace_floats(thermal_budget_pages_ * kd::THERMAL_PAGE + BLOCK));
+    }
+    attn_ws_ = f32s(ws_floats);
     topk_ws_ = alloc(kd::topk_workspace_bytes(GAMMA, V_));
     CUDA_CHECK(cudaMemsetAsync(topk_ws_, 0, kd::topk_workspace_bytes(GAMMA, V_), stream_));  // kept zeroed
     cand_val_ = f32s(GAMMA * kd::CANDIDATES);
@@ -579,7 +619,7 @@ std::size_t Drafter::note_tokens(std::span<const std::int32_t> ids) {
 void Drafter::set_seed(std::uint64_t seed) { kd::set_seed(params_, seed, stream_); }
 
 void Drafter::global_written(int begin, int end) {
-  if (dflash2_ || checkpoint_ == nullptr || checkpoint_clobbered_ || end <= begin) return;
+  if ((dflash2_ && thermal_budget_pages_ == 0) || checkpoint_ == nullptr || checkpoint_clobbered_ || end <= begin) return;
   // global slot = position % ctx; the checkpoint holds slots [0, min(L, ctx))
   const int live = std::min(checkpoint_length_, ctx_);
   checkpoint_clobbered_ = end - begin >= ctx_ || begin % ctx_ < live || begin / ctx_ != (end - 1) / ctx_;
@@ -593,7 +633,11 @@ constexpr std::size_t DF2_POS_BYTES = std::size_t(kd::DF2_WINDOW) * sizeof(std::
 }
 
 std::size_t Drafter::checkpoint_bytes() const {
-  if (dflash2_) return kd::DF2_LAYERS * (2 * DF2_LOCAL_BYTES + DF2_POS_BYTES);
+  if (dflash2_) {
+    std::size_t b = kd::DF2_LAYERS * (2 * DF2_LOCAL_BYTES + DF2_POS_BYTES);
+    if (thermal_budget_pages_ > 0) b += kd::DF2_LAYERS * 2 * std::size_t(ctx_) * kd::KV_DIM;
+    return b;
+  }
   return 4 * LOCAL_BYTES + 2 * kd::WINDOW * sizeof(std::int32_t) + std::size_t(H) * 2 +
          2 * ctx_ * GLOBAL_SLOT_BYTES;
 }
@@ -630,6 +674,15 @@ std::size_t Drafter::save_checkpoint(void* dst) {
     for (int l = 0; l < kd::DF2_LAYERS; ++l) {
       copy(off, df2_layers_[l].ctx_pos, DF2_POS_BYTES);
       off += DF2_POS_BYTES;
+    }
+    if (thermal_budget_pages_ > 0) {
+      const std::size_t live = std::size_t(std::min(length_, ctx_)) * kd::KV_DIM;
+      const std::size_t stride = std::size_t(ctx_) * kd::KV_DIM;
+      for (int l = 0; l < kd::DF2_LAYERS; ++l) {
+        copy(off, df2_layers_[l].k_global_fp8, live);
+        copy(off + stride, df2_layers_[l].v_global_fp8, live);
+        off += 2 * stride;
+      }
     }
   } else {
     for (int l : {0, 2}) {
@@ -673,6 +726,15 @@ std::size_t Drafter::restore_checkpoint(const void* src) {
     for (int l = 0; l < kd::DF2_LAYERS; ++l) {
       copy(df2_layers_[l].ctx_pos, off, DF2_POS_BYTES);
       off += DF2_POS_BYTES;
+    }
+    if (thermal_budget_pages_ > 0 && checkpoint_clobbered_) {
+      const std::size_t live = std::size_t(std::min(checkpoint_length_, ctx_)) * kd::KV_DIM;
+      const std::size_t stride = std::size_t(ctx_) * kd::KV_DIM;
+      for (int l = 0; l < kd::DF2_LAYERS; ++l) {
+        copy(df2_layers_[l].k_global_fp8, off, live);
+        copy(df2_layers_[l].v_global_fp8, off + stride, live);
+        off += 2 * stride;
+      }
     }
   } else {
     for (int l : {0, 2}) {
@@ -720,8 +782,10 @@ void Drafter::run_commit_dflash2(const ActT* feats, int n, int row0) {
   for (int l = 0; l < kd::DF2_LAYERS; ++l) {
     const DFlash2Layer& L = df2_layers_[l];
     gemm_.run(ctx_c_, n, L.wkv_ctx, 2 * kd::KV_DIM, H, ctx_kv_, stream_);
-    kd::dflash2_ctx_kv_store(ctx_kv_, n, params_, row0, n - std::min(n, kd::DF2_WINDOW), L.k_norm, L.k_ctx, L.v_ctx,
-                             kd::DF2_WINDOW, L.ctx_pos, df2_rope_theta_, stream_);
+    const int keep_from = thermal_budget_pages_ > 0 ? 0 : (n - std::min(n, kd::DF2_WINDOW));
+    kd::dflash2_ctx_kv_store(ctx_kv_, n, params_, row0, keep_from, L.k_norm, L.k_ctx, L.v_ctx,
+                             kd::DF2_WINDOW, L.ctx_pos, df2_rope_theta_, stream_, L.k_global_fp8, L.v_global_fp8,
+                             thermal_budget_pages_ > 0 ? ctx_ : 0, df2_thermal_compact_);
   }
 }
 
@@ -774,13 +838,28 @@ void Drafter::run_draft(int bucket) {
 }
 
 void Drafter::run_layers_dflash2() {
+  if (thermal_budget_pages_ > 0) {
+    const int win_lim = df2_thermal_window_only_ ? kd::DF2_WINDOW : ctx_;
+    kd::thermal_select_pages(thermal_heat_, thermal_max_pages_, params_, ctx_, thermal_budget_pages_,
+                             thermal_sink_pages_, thermal_recent_pages_, win_lim, false, active_pages_, stream_);
+  }
+  const int compact_budget = (thermal_budget_pages_ > 0 && df2_thermal_compact_)
+                                 ? (thermal_budget_pages_ * kd::THERMAL_PAGE)
+                                 : 0;
   for (int l = 0; l < kd::DF2_LAYERS; ++l) {
     const DFlash2Layer& L = df2_layers_[l];
     kdense::proj(xn_, BLOCK, L.attn_conv_proj, df2_seg_conv_, 1, df2_conv_dyn_, true, stream_);
     kd::dflash2_conv_prepare(xn_, L.attn_conv_base, df2_conv_dyn_, df2_conv_in_, BLOCK, stream_);
     kdense::proj(df2_conv_in_, BLOCK, L.qkv, df2_seg_qkv_, 1, df2_qkv_out_, true, stream_);
-    kd::dflash2_qkv_rope(df2_qkv_out_, L.q_norm, L.k_norm, params_, df2_q_, L.k_ctx, L.v_ctx, df2_rope_theta_, stream_);
-    kd::dflash2_block_attention(df2_q_, L.k_ctx, L.v_ctx, L.ctx_pos, params_, attn_ws_, df2_attn_o_, stream_);
+    kd::dflash2_qkv_rope(df2_qkv_out_, L.q_norm, L.k_norm, params_, df2_q_, L.k_ctx, L.v_ctx, df2_rope_theta_, stream_,
+                         compact_budget);
+    if (thermal_budget_pages_ > 0) {
+      kd::dflash2_block_attention_thermal(df2_q_, L.k_global_fp8, L.v_global_fp8, L.k_ctx, L.v_ctx, active_pages_,
+                                          thermal_budget_pages_, ctx_, df2_rope_theta_, df2_thermal_compact_, params_,
+                                          attn_ws_, df2_attn_o_, stream_);
+    } else {
+      kd::dflash2_block_attention(df2_q_, L.k_ctx, L.v_ctx, L.ctx_pos, params_, attn_ws_, df2_attn_o_, stream_);
+    }
     kdense::gemv(df2_attn_o_, BLOCK, kd::DF2_Q_DIM, L.wo, delta_, true, stream_);
     kd::dflash2_conv_finish_add_rmsnorm(res_, delta_, L.attn_conv_base, df2_conv_dyn_, L.post_norm, xn_, BLOCK, stream_);
 
@@ -809,8 +888,15 @@ void Drafter::run_layers(int bucket) {
     kdense::proj(xn_, BLOCK, L.qkv, seg_qkv_, 1, qkv_out_, true, stream_);
     kd::qkv_rope(qkv_out_, L.q_norm, L.k_norm, params_, q_, L.k_ctx, L.v_ctx, !local && GLOBAL_FP8, local, ctx_,
                  stream_);
-    kd::block_attention(q_, L.k_ctx, L.v_ctx, local ? LOCAL_SLOTS : bucket, L.ctx_pos, !local && GLOBAL_FP8, params_,
-                        attn_ws_, attn_o_, stream_);
+    if (!local && thermal_budget_pages_ > 0) {
+      kd::thermal_select_pages(thermal_heat_, thermal_max_pages_, params_, ctx_, thermal_budget_pages_,
+                               thermal_sink_pages_, thermal_recent_pages_, ctx_ - BLOCK, false, active_pages_, stream_);
+      kd::block_attention_sparse(q_, L.k_ctx, L.v_ctx, active_pages_, thermal_budget_pages_, ctx_, GLOBAL_FP8, params_,
+                                 attn_ws_, attn_o_, stream_);
+    } else {
+      kd::block_attention(q_, L.k_ctx, L.v_ctx, local ? LOCAL_SLOTS : bucket, L.ctx_pos, !local && GLOBAL_FP8, params_,
+                          attn_ws_, attn_o_, stream_);
+    }
     kdense::gemv(attn_o_, BLOCK, kd::Q_DIM, L.wo, delta_, true, stream_);
     kd::add_rmsnorm(res_, delta_, L.post_norm, xn_, BLOCK, stream_);
     kdense::proj(xn_, BLOCK, L.gate_up, seg_gate_up_, 1, gu_out_, true, stream_);
@@ -833,6 +919,7 @@ void Drafter::run_layers(int bucket) {
 // the smallest bucket holding the block; the whole ring once the context reaches it (and without graphs)
 int Drafter::bucket_for(int P) const {
   if (dflash2_) return kd::DF2_LOCAL_SLOTS;
+  if (thermal_budget_pages_ > 0) return thermal_budget_pages_ * kd::THERMAL_PAGE + BLOCK;
   for (const auto& [b, g] : draft_graphs_)
     if (b >= P + BLOCK) return b;
   return ctx_;
@@ -900,6 +987,8 @@ void Drafter::capture() {
   std::vector<int> buckets;
   if (dflash2_) {
     buckets.push_back(kd::DF2_LOCAL_SLOTS);
+  } else if (thermal_budget_pages_ > 0) {
+    buckets.push_back(thermal_budget_pages_ * kd::THERMAL_PAGE + BLOCK);
   } else {
     for (int b = 1024; b < ctx_; b *= 2) buckets.push_back(b);
     buckets.push_back(ctx_);

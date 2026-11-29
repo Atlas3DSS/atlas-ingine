@@ -50,6 +50,10 @@ inline constexpr int DF2_TOPK = 16;
 inline constexpr float DF2_ROPE_THETA = 10000.f;
 inline constexpr float DF2_SOFTCAP = 30.f;
 
+// Lossless Thermal-Sparse Speculative Drafting (#1034): 16-token thermal page == ATT_TILE == DF2_ATT_TILE.
+inline constexpr int THERMAL_PAGE = 16;
+inline constexpr int THERMAL_MAX_BUDGET_PAGES = 256;  // up to 4096 tokens budget
+
 // Per-call scalars, device resident (the graphs read them).
 struct DraftParams {
   std::int32_t anchor = 0;      // token at position P (sampled, not yet processed)
@@ -155,6 +159,15 @@ void block_attention(const ActT* q, const void* k_cache, const void* v_cache, in
                      const std::int32_t* ctx_pos, bool fp8, const DraftParams* p, float* ws, ActT* out,
                      cudaStream_t stream);
 
+// Causal thermal page decay, deterministic top-K page selection, and sparse indexed DSpark global attention (#1034).
+void thermal_decay_f32(float* heat, int max_pages, const std::int64_t* pos_dev, float decay, cudaStream_t stream);
+void thermal_select_pages(const float* heat, int max_pages, const DraftParams* p, int ctx, int budget_pages,
+                          int sink_pages, int recent_pages, int window_limit, bool include_block_pages,
+                          std::int32_t* active_pages, cudaStream_t stream);
+void block_attention_sparse(const ActT* q, const void* k_cache, const void* v_cache,
+                            const std::int32_t* active_pages, int budget_pages, int ctx, bool fp8,
+                            const DraftParams* p, float* ws, ActT* out, cudaStream_t stream);
+
 // res = bf16(res + delta); xn = bf16(rms(res) * w). res, xn bf16 [rows, H], delta fp32 [rows, H] (BF16 values),
 // w bf16 [H].
 void add_rmsnorm(ActT* res, const float* delta, const ActT* w, ActT* xn, int rows,
@@ -251,6 +264,10 @@ struct DFlash2CtxLayers {
   ActT* k_cache[DF2_LAYERS] = {};         // [DF2_LOCAL_SLOTS, 8, 128]
   ActT* v_cache[DF2_LAYERS] = {};         // [DF2_LOCAL_SLOTS, 8, 128]
   std::int32_t* ctx_pos[DF2_LAYERS] = {}; // [DF2_WINDOW]
+  void* k_global_fp8[DF2_LAYERS] = {};    // optional [ctx, 8, 128] E4M3 thermal archive (#1034 Hook B)
+  void* v_global_fp8[DF2_LAYERS] = {};
+  int global_ctx = 0;
+  bool pre_rope_global = false;           // true for compact_rope mode (stores post-k_norm pre-RoPE K)
 };
 
 // Precomputes one normalized target embedding row (e.g. mask_token_id = 200056) into `out` [H].
@@ -266,9 +283,12 @@ void dflash2_rmsnorm_f32(const float* in, int rows, const ActT* w, ActT* out, cu
 void dflash2_commit_prep(const DraftParams* p, ActT* taps_out, cudaStream_t stream);
 
 // Large commit store for one DFlash2 local layer (ring size DF2_WINDOW, RoPE theta = rope_theta).
+// When k_global_fp8/v_global_fp8 are non-null, also writes the E4M3 thermal archive at (pos % global_ctx).
 void dflash2_ctx_kv_store(const ActT* kv, int n, const DraftParams* p, int row0, int keep_from,
                           const ActT* k_norm, ActT* k_cache, ActT* v_cache, int size,
-                          std::int32_t* ctx_pos, float rope_theta, cudaStream_t stream);
+                          std::int32_t* ctx_pos, float rope_theta, cudaStream_t stream,
+                          void* k_global_fp8 = nullptr, void* v_global_fp8 = nullptr, int global_ctx = 0,
+                          bool pre_rope_global = false);
 
 // Small commit store across all 5 DFlash2 layers from stacked kv fp32 [BLOCK, 5 * 2048].
 void dflash2_commit_store(const float* kv, const DraftParams* p, const DFlash2CtxLayers& L,
@@ -290,14 +310,26 @@ void dflash2_conv_finish_add_rmsnorm(ActT* res, const float* delta, const ActT* 
                                      const ActT* norm_w, ActT* xn, int rows, cudaStream_t stream);
 
 // DFlash2 block QKV head-RMSNorm + RoPE (32 Q + 8 K + 8 V heads, local slots DF2_WINDOW + 0..7).
+// When compact_budget_tokens > 0 and P > compact_budget_tokens, uses compacted virtual RoPE position
+// (compact_budget_tokens - 16) + ((P - 1) & 15) + 1 + r so the hot thermal archive + block fit inside
+// DFlash2's trained sliding-window RoPE span (#1034 Hook B compact mode).
 void dflash2_qkv_rope(const float* qkv, const ActT* q_norm, const ActT* k_norm, const DraftParams* p,
-                      ActT* q_out, ActT* k_cache, ActT* v_cache, float rope_theta, cudaStream_t stream);
+                      ActT* q_out, ActT* k_cache, ActT* v_cache, float rope_theta, cudaStream_t stream,
+                      int compact_budget_tokens = 0);
 
 // DFlash2 bidirectional local sliding-window block attention (QH = 4, exact per-query |p_key - p_query| < 2048).
 std::size_t dflash2_attention_workspace_floats();
 void dflash2_block_attention(const ActT* q, const ActT* k_cache, const ActT* v_cache,
                              const std::int32_t* ctx_pos, const DraftParams* p, float* ws, ActT* out,
                              cudaStream_t stream);
+
+// Thermal-sparse DFlash2 block attention (#1034 Hook B): attends over budget_pages x 16 FP8 thermal context
+// pages (indexed by active_pages) plus the 8 live BF16 block rows at k_block/v_block[DF2_WINDOW..DF2_WINDOW+7].
+std::size_t dflash2_thermal_attention_workspace_floats(int budget_pages);
+void dflash2_block_attention_thermal(const ActT* q, const void* k_global_fp8, const void* v_global_fp8,
+                                     const ActT* k_block, const ActT* v_block, const std::int32_t* active_pages,
+                                     int budget_pages, int global_ctx, float rope_theta, bool compact_rope,
+                                     const DraftParams* p, float* ws, ActT* out, cudaStream_t stream);
 
 // Exact per-row top-16 selection over base [rows, V] (ties broken by lowest index; remapped via map if non-null).
 std::size_t dflash2_topk16_workspace_bytes(int rows);

@@ -277,6 +277,25 @@ std::size_t BatchDrafter::device_bytes() const {
   return total;
 }
 
+void BatchDrafter::set_thermal_config(int thermal_budget, const float* thermal_heat, int thermal_max_pages) {
+  if (thermal_budget <= 0 || thermal_heat == nullptr || thermal_max_pages <= 0) {
+    thermal_budget_pages_ = 0;
+    thermal_heat_ = nullptr;
+    thermal_max_pages_ = 0;
+    return;
+  }
+  thermal_budget_pages_ = std::min(
+      kd::THERMAL_MAX_BUDGET_PAGES,
+      std::max(4, (thermal_budget + kd::THERMAL_PAGE - 1) / kd::THERMAL_PAGE));
+  thermal_sink_pages_ = std::min(2, thermal_budget_pages_ / 4);
+  thermal_recent_pages_ = std::min(8, std::max(2, thermal_budget_pages_ / 4));
+  thermal_heat_ = thermal_heat;
+  thermal_max_pages_ = thermal_max_pages;
+  const std::size_t bytes = std::size_t(max_batch_) * std::size_t(thermal_budget_pages_) * sizeof(std::int32_t);
+  active_pages_dev_ = static_cast<std::int32_t*>(alloc(bytes));
+  CUDA_CHECK(cudaMemsetAsync(active_pages_dev_, 0xff, bytes, stream_));
+}
+
 void BatchDrafter::load(const std::filesystem::path& model_dir) {
   SafetensorsFile f(model_dir / "mtp.safetensors");
   const std::uint64_t base = f.data_offset();
@@ -542,8 +561,16 @@ BatchDrafter::BatchDraftOutput BatchDrafter::draft_batch(std::span<const DraftRe
                          L.kv_slot_bytes, !local && GLOBAL_FP8, local, ctx_, stream_);
     }
 
-    kd::batch_block_attention(q_, L.k_ctx, L.v_ctx, L.kv_slot_bytes, local ? LOCAL_SLOTS : global_nkeys, L.ctx_pos,
-                              !local && GLOBAL_FP8, draft_meta_dev_, B, attn_ws_, attn_o_, stream_);
+    if (!local && thermal_budget_pages_ > 0 && thermal_heat_ != nullptr) {
+      kd::batch_thermal_select_pages(thermal_heat_, thermal_max_pages_, draft_meta_dev_, B, ctx_,
+                                     thermal_budget_pages_, thermal_sink_pages_, thermal_recent_pages_,
+                                     active_pages_dev_, stream_);
+      kd::batch_block_attention_sparse(q_, L.k_ctx, L.v_ctx, L.kv_slot_bytes, active_pages_dev_, thermal_budget_pages_,
+                                       ctx_, GLOBAL_FP8, draft_meta_dev_, B, attn_ws_, attn_o_, stream_);
+    } else {
+      kd::batch_block_attention(q_, L.k_ctx, L.v_ctx, L.kv_slot_bytes, local ? LOCAL_SLOTS : global_nkeys, L.ctx_pos,
+                                !local && GLOBAL_FP8, draft_meta_dev_, B, attn_ws_, attn_o_, stream_);
+    }
 
     if (use_gemv) {
       for (int r0 = 0; r0 < N; r0 += 8) {

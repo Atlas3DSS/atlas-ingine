@@ -378,6 +378,10 @@ struct State {
   Tensor conv_k, conv_v;      // fp32 [plan.num_visits, 3, 1024] previous 3 key/value conv inputs (oldest first)
   Tensor conv_attn, conv_mlp; // fp32 [plan.num_visits, 3, H]
   int length = 0;             // tokens in the context (host copy; decode steps do not advance it)
+  // Optional causal thermal page heat accumulator [thermal_max_pages] FP32 (PAGE=16, #1034; non-owning view).
+  float* thermal_heat = nullptr;
+  int thermal_max_pages = 0;
+  int thermal_min_qpos = 0;
 
   std::vector<DeviceBuffer> storage;
 
