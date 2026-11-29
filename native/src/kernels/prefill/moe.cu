@@ -448,7 +448,7 @@ int moe_tile_rows(int T) {
   static const int forced = [] {
     const char* e = std::getenv("INGINE_MOE_TILE_ROWS");
     const int v = e ? std::atoi(e) : 0;
-    return v == 32 || v == 128 ? v : 0;
+    return v == 32 || v == 64 || v == 128 ? v : 0;
   }();
   return forced ? forced : T <= 512 ? 32 : 128;
 }

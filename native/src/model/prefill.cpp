@@ -20,8 +20,11 @@
 #include "model/runtime.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -86,6 +89,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   kpos_ = i32(kpos_rows_);
   bounds_ = static_cast<int4*>(alloc(std::size_t(kpos_rows_ / pk::kAttnKeyTile) * sizeof(int4)));
   g16_ = bf16(C * GATE_RANK);
+  for (int l = 0; l < LAYERS; ++l) rel_proj_t_[l] = bf16(std::size_t(REL_EXTENT) * D_REL);
   wscratch_ = (w.dense_fp8 || w.attn_q5_k || w.dense_q8)
                   ? bf16(std::max(std::size_t(PROJ_ROWS_FULL) * H, std::size_t(H) * HEADS * HEAD_DIM))
                   : nullptr;
@@ -143,11 +147,17 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   const std::size_t off_wo_out = take_a(C * H * 2);
   const std::size_t off_krows = take_a(std::size_t(kpos_rows_) * KV_DIM * 2);
   const std::size_t off_vrows = take_a(std::size_t(kpos_rows_) * KV_DIM * 2);
+  // Split-K FlashDecoding scratch inside Phase A (disabled on low-VRAM tiered offload cards).
+  attn_split_max_ = (!w.expert_cache && max_chunk <= 3072) ? 4 : 0;
+  const std::size_t off_split_o =
+      attn_split_max_ > 0 ? take_a(std::size_t(attn_split_max_) * C * HEADS * HEAD_DIM * 4) : 0;
+  const std::size_t off_split_ml = attn_split_max_ > 0 ? take_a(std::size_t(attn_split_max_) * C * HEADS * 2 * 4) : 0;
 
   // Phase B tail (dead during MLP gates() and during entire Phase A)
   const std::size_t off_act = take_b(C * TOP_K * INTER * 2);
   const std::size_t off_down = take_b(C * TOP_K * H * 2);
   const std::size_t off_exl3 = need_exl3_scratch ? take_b(C * TOP_K * H * 2) : off_down;
+  const std::size_t off_exl3_rot = any_exl3_w13 ? take_b(C * TOP_K * H * 2) : 0;
   const std::size_t off_moe_sum = take_b(C * H * 2);
 
   // Message-gate scratch lives past BOTH live prefixes so neither attention gates() nor MLP gates() aliases live data.
@@ -176,6 +186,8 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   wo_out_ = at_bf16(off_wo_out);
   krows_ = at_bf16(off_krows);
   vrows_ = at_bf16(off_vrows);
+  attn_split_o_ = attn_split_max_ > 0 ? at_f32(off_split_o) : nullptr;
+  attn_split_ml_ = attn_split_max_ > 0 ? at_f32(off_split_ml) : nullptr;
 
   mixm_ = at_f32(off_mixm);
   xm_ = at_bf16(off_xm);
@@ -191,6 +203,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   act_ = at_bf16(off_act);
   down_ = at_bf16(off_down);
   exl3_scratch_ = at_bf16(off_exl3);
+  exl3_a_rot_ = any_exl3_w13 ? at_bf16(off_exl3_rot) : nullptr;
   moe_sum_ = at_bf16(off_moe_sum);
 
   gin_ = at_bf16(off_gin);
@@ -198,6 +211,9 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   gpre_ = at_f32(off_gpre);
 
   for (auto& b : storage_) b.fill(0);  // e.g. gathered sliding rows past ring + chunk: never keys, kept finite
+  for (int l = 0; l < LAYERS; ++l) {
+    pk::transpose_f32_to_act(f32p(w.layers[l].rel_proj), D_REL, REL_EXTENT, rel_proj_t_[l], stream_);
+  }
 }
 
 Prefiller::~Prefiller() = default;
@@ -232,6 +248,70 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
   const float* mlp_dirs = f32p(abl_.mlp_dirs);
   const float* mlp_w = f32p(abl_.mlp_w);
   ActT* tap_out = taps ? static_cast<ActT*>(taps->data) : nullptr;
+
+  static const bool use_rel_tc = [] {
+    const char* e = std::getenv("INGINE_PREFILL_REL_TC");
+    if (e && std::strcmp(e, "0") == 0) return false;
+    if (e && std::strcmp(e, "1") == 0) return true;
+    // Default ON on BF16 Tensor Core GPUs (sm_80+); default OFF on FP16 Volta to preserve strict bit-exactness.
+    return !INGINE_ACT_FP16;
+  }();
+  static const bool use_exl3_prerot = [] {
+    const char* e = std::getenv("INGINE_EXL3_PREROT");
+    return !(e && std::strcmp(e, "0") == 0);
+  }();
+  static const int exl3_tr_override = [] {
+    const char* e = std::getenv("INGINE_EXL3_TILE_ROWS");
+    if (!e || e[0] == '\0') return 0;
+    const int v = std::atoi(e);
+    return (v == 32 || v == 64 || v == 128) ? v : 0;
+  }();
+
+  static const bool prof_on = [] {
+    const char* e = std::getenv("INGINE_PREFILL_PROFILE");
+    return e && e[0] != '\0' && std::strcmp(e, "0") != 0;
+  }();
+  enum ProfStage {
+    PS_EMBED = 0,
+    PS_MSG_ATTN_MIX,
+    PS_WPROJ_DEQ,
+    PS_WPROJ_GEMM,
+    PS_ATTN_PREP,
+    PS_REL_LOGITS,
+    PS_ATTN_FULL,
+    PS_ATTN_SLIDE,
+    PS_WO_DEQ,
+    PS_WO_GEMM,
+    PS_ATTN_CONV,
+    PS_MLP_MIX_GATE,
+    PS_ROUTER_ROUTE,
+    PS_MOE_UP,
+    PS_MOE_DOWN,
+    PS_MOE_COMB_CONV,
+    PS_FINAL_HEAD,
+    PS_COUNT
+  };
+  static constexpr const char* kProfNames[PS_COUNT] = {
+      "embed",        "msg_attn_mix", "wproj_dequant", "wproj_gemm",   "attn_prep",   "rel_logits",
+      "attn_full",    "attn_sliding", "wo_dequant",    "wo_gemm",      "attn_conv",   "mlp_mix_gate",
+      "router_route", "moe_gate_up",  "moe_down",      "moe_comb_cv",  "final_head"};
+  std::array<double, PS_COUNT> prof_ms{};
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  if (prof_on) {
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+  }
+  auto prof_begin = [&]() {
+    if (prof_on) CUDA_CHECK(cudaEventRecord(ev0, s));
+  };
+  auto prof_end = [&](ProfStage stg) {
+    if (!prof_on) return;
+    CUDA_CHECK(cudaEventRecord(ev1, s));
+    CUDA_CHECK(cudaEventSynchronize(ev1));
+    float ms = 0.f;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+    prof_ms[stg] += double(ms);
+  };
 
   auto mix = [&](const std::vector<const float*>& blocks, const float* base, const float* write, const float* abl_r,
                  const float* abl_w, float* partial_out, const float* queries, int Q, const float* norm_w,
@@ -288,6 +368,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     }
   };
 
+  prof_begin();
   pk::widen_ids(tokens, T, ids_, IMAGE_PLACEHOLDER_ID, s);
   if (w.embed_q8()) {
     dense::embed_q8(ids_, T, w.embed.data, f32p(w.embed_norm), B0_, false, s);
@@ -305,6 +386,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     if (r.row < 0 || r.count < 0 || r.row + r.count > T) throw std::invalid_argument("Prefiller::run: embedding rows outside the chunk");
     pk::put_rows(r.src, r.count, B0_ + std::size_t(r.row) * H, s);
   }
+  prof_end(PS_EMBED);
   if (st.plan.passes > loop_passes_) {
     throw std::invalid_argument("Prefiller::run: state loop_passes exceeds Prefiller capacity");
   }
@@ -341,6 +423,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     const int pv = prev_v >= 0 ? prev_v : 0;
     const float* r_prev = abl_.active ? (mlp_dirs + std::size_t(pv) * H) : mlp_dirs;
     const float* w_prev = abl_.active ? (mlp_w + 4 * std::size_t(pv)) : mlp_w;
+    prof_begin();
     if (msgs) {
       const int i = l - LOOP_START;
       const float* src_base = i == 0 ? part_ : E_[p - 1];
@@ -369,10 +452,14 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       if (tap_out) pk::store_tap(hid, T, tap_out + std::size_t(tap) * H, std::int64_t(NUM_TAPS) * H, s);
       ++tap;
     }
+    prof_end(PS_MSG_ATTN_MIX);
 
     // ---- projections (fast.proj_layout): one GEMM for a single input, else per input segment
     const int R = proj_rows(layer.full);
+    prof_begin();
     const ActT* wp = bf16_rows(layer.wproj);
+    prof_end(PS_WPROJ_DEQ);
+    prof_begin();
     const bool single = !layer.full && !msgs;
     if (single) {
       gemm_->run(xin_, H, wp, H, proj_, R, false, T, R, H, s);
@@ -391,8 +478,10 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
                    R, false, T, part.end - part.begin, H, s);
       }
     }
+    prof_end(PS_WPROJ_GEMM);
 
     // ---- attention
+    prof_begin();
     pk::AttnPrepParams ap;
     ap.proj = proj_, ap.ld = R, ap.T = T, ap.pos0 = pos0, ap.full = layer.full;
     ap.q_scale = f32p(layer.q_scale), ap.r_scale = f32p(layer.r_scale);
@@ -456,21 +545,42 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     }
     pk::conv_state_update(st.conv_k_at(v), proj_ + SEG_BEGIN[SEG_K], R, T, KV_DIM, s);
     pk::conv_state_update(st.conv_v_at(v), proj_ + SEG_BEGIN[SEG_V], R, T, KV_DIM, s);
-    pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
+    prof_end(PS_ATTN_PREP);
+    prof_begin();
+    if (use_rel_tc && T >= 16) {
+      gemm_->run(rel16_, D_REL, rel_proj_t_[l], D_REL, rel_, REL_EXTENT, false, T * HEADS, REL_EXTENT, D_REL, s);
+    } else {
+      pk::rel_logits(rel16_, f32p(layer.rel_proj), T, rel_, s);
+    }
+    prof_end(PS_REL_LOGITS);
+    if (layer.full && attn_split_max_ > 0) {
+      at.split_o = attn_split_o_;
+      at.split_ml = attn_split_ml_;
+      at.split_max = attn_split_max_;
+    }
+    prof_begin();
     if (layer.full && st.paged_kv) {
       st.paged_kv->prefill_attention(st.full_slot(v), at, s);
     } else {
       pk::attention(at, s);
     }
+    prof_end(layer.full ? PS_ATTN_FULL : PS_ATTN_SLIDE);
 
     // ---- output projection + post-attention conv
+    prof_begin();
     const ActT* wo = bf16_rows(layer.wo);
+    prof_end(PS_WO_DEQ);
+    prof_begin();
     gemm_->run(attn_out_, HEADS * HEAD_DIM, wo, HEADS * HEAD_DIM, wo_out_, H, false, T, H, HEADS * HEAD_DIM, s);
+    prof_end(PS_WO_GEMM);
+    prof_begin();
     pk::static_conv(wo_out_, H, T, H, f32p(layer.attn_conv), st.conv_attn_at(v), y_, s);
     pk::conv_state_update(st.conv_attn_at(v), wo_out_, H, T, H, s);
     if (hooks) dense::residual_steer(y_, T, &hooks->steer_attn[v], s);
+    prof_end(PS_ATTN_CONV);
 
     // ---- MLP read: this visit's attention write, ablated, on top of hid (or a fresh block)
+    prof_begin();
     std::vector<const float*> mlp_blocks = blocks;
     if (boundary) mlp_blocks.push_back(hid);
     const float* mbase = boundary ? nullptr : hid;
@@ -488,18 +598,22 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
           f32p(layer.mlp_norm1), xm_, nullptr, hooks ? &hooks->depth_ffn[v] : nullptr);
     }
     if (hooks) dense::tap_ffn_inp(xm_, T, &hooks->ffn_inp_tap[v], nullptr, pos0, s);
+    prof_end(PS_MLP_MIX_GATE);
 
     // ---- routed experts (model._moe_grouped) + post-MLP conv
+    prof_begin();
     gemm_->run(xm_, H, bf16p(layer.router_bf16), H, router_logits_, EXPERTS, true, T, EXPERTS, H, s);
     CUDA_CHECK(cudaMemsetAsync(counts_, 0, EXPERTS * sizeof(int), s));
     if (hooks) pk::moe_topk_hooked(router_logits_, f32p(layer.router_bias), T, pos0, idx_, wts_, counts_, &hooks->router[v], s);
     else pk::moe_topk(router_logits_, f32p(layer.router_bias), T, idx_, wts_, counts_, s);
     const Experts& ex = layer.experts;
     const bool exl13 = is_exl3(ex.w13_fmt), exl2 = is_exl3(ex.w2_fmt);
-    // EXL3 TM=32 (3 CTAs/SM, zero register spills) beats TM=128 by ~89% on 64K prefill.
-    const int moe_tr = (exl13 || exl2) ? 32 : pk::moe_tile_rows(T);
+    const int exl3_default_tr = (T >= 512) ? 64 : 32;
+    const int moe_tr = (exl13 || exl2) ? (exl3_tr_override > 0 ? exl3_tr_override : exl3_default_tr)
+                                       : pk::moe_tile_rows(T);
     const pk::MoeWork work{counts_, tiles_n_, tiles_, pair_token_, pair_dst_};
     pk::moe_route(idx_, T, work, s, moe_tr);
+    prof_end(PS_ROUTER_ROUTE);
     pk::MoeExperts me{static_cast<int>(ex.w13_fmt),
                       ex.w13.data,
                       exl13 ? ex.w13_rin.data : ex.w13_scale.data,
@@ -510,7 +624,8 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
                       static_cast<int>(ex.w2_fmt),
                       ex.w13_rout.data,
                       ex.w2_rout.data,
-                      exl3_scratch_};
+                      exl3_scratch_,
+                      use_exl3_prerot ? exl3_a_rot_ : nullptr};
     me.tile_rows = moe_tr;
     if (w.expert_cache) {
       const auto eptrs = w.expert_cache->layer_ptrs(l);
@@ -522,23 +637,34 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       me.w2_rout_ptrs = eptrs.w2_rout;
       w.expert_cache->run_prefill_layer(l, counts_, s, [&](const std::uint8_t* mask) {
         me.active_mask = mask;
+        prof_begin();
         pk::moe_gate_up(me, xm_, T, work, act_, s);
         if (hooks) pk::apply_expert_hooks_prefill(act_, work, T, pos0, &hooks->expert[v], s, mask);
+        prof_end(PS_MOE_UP);
+        prof_begin();
         pk::moe_down(me, act_, T, work, down_, s);
+        prof_end(PS_MOE_DOWN);
       });
     } else {
+      prof_begin();
       pk::moe_gate_up(me, xm_, T, work, act_, s);
       if (hooks) pk::apply_expert_hooks_prefill(act_, work, T, pos0, &hooks->expert[v], s);
+      prof_end(PS_MOE_UP);
+      prof_begin();
       pk::moe_down(me, act_, T, work, down_, s);
+      prof_end(PS_MOE_DOWN);
     }
+    prof_begin();
     pk::moe_combine(down_, wts_, T, moe_sum_, s);
     pk::static_conv(moe_sum_, H, T, H, f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_, s);
     pk::conv_state_update(st.conv_mlp_at(v), moe_sum_, H, T, H, s);
     if (hooks) dense::residual_steer(y2_, T, &hooks->steer_mlp[v], s);
+    prof_end(PS_MOE_COMB_CONV);
     prev_v = v;
   }
 
   // ---- final read, taps, head of the last row
+  prof_begin();
   const float* r_last = abl_.active ? (mlp_dirs + std::size_t(prev_v) * H) : mlp_dirs;
   const float* w_last = abl_.active ? (mlp_w + 4 * std::size_t(prev_v)) : mlp_w;
   mix({B0_, B1_, B2_[last_pass], E_[last_pass]}, part_, y2_, r_last, w_last, nullptr,
@@ -572,6 +698,20 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     dense::head(xf_ + std::size_t(T - 1) * H, 1, blocked_head_mat(), logits, false, s);
   } else {
     pk::head_logits(xf_ + std::size_t(T - 1) * H, w.unembed.w.data, f32p(w.unembed.scale), UNPADDED_VOCAB, logits, s);
+  }
+  prof_end(PS_FINAL_HEAD);
+  if (prof_on) {
+    double tot = 0.0;
+    for (double x : prof_ms) tot += x;
+    std::fprintf(stderr, "[PREFILL_PROFILE] pos0=%d T=%d total=%.2f ms (%.1f tok/s)\n", pos0, T, tot,
+                 tot > 0.0 ? (1000.0 * T / tot) : 0.0);
+    for (int i = 0; i < PS_COUNT; ++i) {
+      std::fprintf(stderr, "  %-14s %8.2f ms (%5.1f%%)\n", kProfNames[i], prof_ms[i],
+                   tot > 0.0 ? (100.0 * prof_ms[i] / tot) : 0.0);
+    }
+    std::fflush(stderr);
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
   }
   CUDA_CHECK(cudaGetLastError());
   st.length = pos0 + T;

@@ -126,6 +126,11 @@ struct AttnParams {
   // Optional split-K workspace for low-M (T <= 8) Q4_0 streamed decode: [decode_splits, T, 24, 130] FP32.
   float* decode_ws = nullptr;
   int decode_splits = 0;
+  // Optional Split-K FlashDecoding workspace for long-context full-attention prefill (L >= 16K):
+  // split_o: fp32 [split_max, T, 24, 128], split_ml: fp32 [split_max, T, 24, 2].
+  float* split_o = nullptr;
+  float* split_ml = nullptr;
+  int split_max = 0;
 };
 // flex.attend + the output gate of model._visit: scores (q.k)/sqrt(128) + rel bias (distance < 1024), masked,
 // softmax with the per-head sink folded in through the log-sum-exp. Q.K in BF16 MMA with FP32 accumulation
@@ -158,6 +163,9 @@ void gate_inputs(const GateRows& rows, int G, int T, ActT* gin, cudaStream_t str
 // products of the BF16 down projection).
 void gate_apply(const float* h, const float* msg, const float* f, const float* g, const float* norm_w, int T,
                 ActT* out, cudaStream_t stream);
+
+// Transpose + cast FP32 [rows, cols] -> ActT [cols, rows] (used once at init for Tensor Core rel_logits GEMM).
+void transpose_f32_to_act(const float* src, int rows, int cols, ActT* dst, cudaStream_t stream);
 
 // ------------------------------------------------------------------------------------------------- MoE
 
@@ -206,6 +214,7 @@ struct MoeExperts {
   const void* w13_rout = nullptr;   // F16 [128, 2I] for EXL3
   const void* w2_rout = nullptr;    // F16 [128, H] for EXL3
   ActT* exl3_scratch = nullptr;     // ActT [T * 8, 2I] scratch for EXL3 stacked gate/up (e.g. down_)
+  ActT* exl3_a_rot = nullptr;       // Optional ActT [T * 8, H] pre-rotated EXL3 activations (eliminates 18x redundant FWHT)
   // Optional per-expert pointer tables ([128]) and active-expert mask ([128] u8) for tiered offloading.
   const std::uint8_t* const* w13_ptrs = nullptr;
   const std::uint8_t* const* w13_scale_ptrs = nullptr;

@@ -52,7 +52,7 @@ struct Cfg {
   // weight chunk: 128 elements for NVFP4/ATLAS2/ATLAS3 (64/32/48 code bytes per row, all multiples of 16), 64 for MXFP8
   static constexpr int WK = FMT == FMT_MXFP8 ? 64 : 128;
   static constexpr int R = WK / BK;  // activation steps per weight chunk
-  static constexpr int KC = K / WK;  // weight chunks
+  [[maybe_unused]] static constexpr int KC = K / WK;  // weight chunks
   static constexpr int AS_STG = LOW_SMEM ? 2 : AS;
   // On Volta sm_70 native HMMA (INGINE_ACT_FP16 && !LOW_SMEM && !INGINE_FORCE_SIMT_MMA), each warp owns
   // its 16 weight rows exclusively and cp.async does not exist. Streaming NVFP4/MXFP8/GGUF weights + scales
@@ -194,7 +194,7 @@ __device__ __forceinline__ void mma_step_sm70(float (&acc_v)[TM / 16][2][8], con
 // Down: A = act rows (K = I), W = w2 (N = H), out down [T * 8, H] at pair_dst.
 template <int FMT, Mode MODE, int K, int TM, bool LOW_SMEM = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
-__global__ void __launch_bounds__(NT, (TM <= 32 && !LOW_SMEM) ? 2 : 1) wgemm_kernel(const GemmArgs g) {
+__global__ void __launch_bounds__(NT, (TM <= 64 && !LOW_SMEM) ? 2 : 1) wgemm_kernel(const GemmArgs g) {
 #else
 __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 #endif
@@ -280,8 +280,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   const int c = lane & 3;
   const float factor = FMT != FMT_MXFP8 ? __ldg(g.factors + e) : 1.f;
   const int mact = min((n + 15) / 16, TM / 16);  // active m16 row blocks (same for every warp)
-  float acc[TM / 16][2][4];
 #if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA))
+  float acc[TM / 16][2][4];
 #pragma unroll
   for (int a = 0; a < TM / 16; ++a)
 #pragma unroll
@@ -299,8 +299,8 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         sc[nt][0] = lo.x, sc[nt][1] = lo.y, sc[nt][2] = hi.x, sc[nt][3] = hi.y;
       } else {
         const uint8_t* ms = sc_smem + row * C::SCALE_ROW + ks * 2;
-        sc[nt][0] = sc[nt][1] = exp2f(float(ms[0]) - 127.f);
-        sc[nt][2] = sc[nt][3] = exp2f(float(ms[1]) - 127.f);
+        sc[nt][0] = sc[nt][1] = ms[0] ? __uint_as_float(uint32_t(ms[0]) << 23) : __uint_as_float(0x00400000u);
+        sc[nt][2] = sc[nt][3] = ms[1] ? __uint_as_float(uint32_t(ms[1]) << 23) : __uint_as_float(0x00400000u);
       }
     }
   };
@@ -312,11 +312,19 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
       const int row = warp * 16 + nt * 8 + (lane >> 2);
       const float s = sc[nt][kk];
       if constexpr (FMT == FMT_NVFP4) {
-        // elements 2c, 2c+1 (byte c) and 8 + 2c, +1 (byte 4 + c) of the k16 group
+        // elements 2c, 2c+1 (byte c) and 8 + 2c, +1 (byte 4 + c) of the k16 group; register-only E2M1 decode
+        // via __byte_perm + __half22float2 eliminates SMEM lut bank conflicts with bit-exact FP32 values.
+        const float sf = s * factor;
         const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
         const uint32_t b0 = (wd.x >> (8 * c)) & 0xffu, b1 = (wd.y >> (8 * c)) & 0xffu;
-        b[kk][nt][0] = pack_bf16x2((lut[b0 & 0xf] * s) * factor, (lut[b0 >> 4] * s) * factor);
-        b[kk][nt][1] = pack_bf16x2((lut[b1 & 0xf] * s) * factor, (lut[b1 >> 4] * s) * factor);
+        const uint32_t sel0 = ((b0 & 7u) << 4) | (((b0 >> 4) & 7u) << 12);
+        const uint32_t sel1 = ((b1 & 7u) << 4) | (((b1 >> 4) & 7u) << 12);
+        const uint32_t h0 = __byte_perm(0x3E3C3800u, 0x46444240u, sel0) | ((b0 & 0x08u) << 12) | ((b0 & 0x80u) << 24);
+        const uint32_t h1 = __byte_perm(0x3E3C3800u, 0x46444240u, sel1) | ((b1 & 0x08u) << 12) | ((b1 & 0x80u) << 24);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+        b[kk][nt][0] = pack_bf16x2(f0.x * sf, f0.y * sf);
+        b[kk][nt][1] = pack_bf16x2(f1.x * sf, f1.y * sf);
       } else if constexpr (FMT == FMT_MXFP8) {
         const uint4 q = *reinterpret_cast<const uint4*>(ws + row * C::WSTRIDE + kc);
         const uint32_t w0 = (c >> 1) ? q.y : q.x, w1 = (c >> 1) ? q.w : q.z;
@@ -362,6 +370,9 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   const int v_kh = ((lane >> 2) & 1) * 4;
   if constexpr (C::VOLTA_DIRECT && FMT == FMT_NVFP4) {
     // Direct __ldg register-pipelined Volta sm_70 NVFP4 path: ZERO w_smem, ZERO sc_smem, ZERO spills!
+    // At TM==64 (2 CTAs/SM), the second CTA hides __ldg latency so skipping w0_nxt/w1_nxt and sfh_v
+    // keeps register usage <= 128 with STACK=0.
+    constexpr bool PREFETCH_W = (TM != 64);
     const uint8_t* wrow[2] = {
         code_tile + int64_t(warp * 16 + v_idx) * C::CODE_ROW,
         code_tile + int64_t(warp * 16 + 8 + v_idx) * C::CODE_ROW,
@@ -372,11 +383,13 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     };
     uint4 w0_cur[2], w1_cur[2];
     uint32_t s4_cur[2];
+    if constexpr (PREFETCH_W) {
 #pragma unroll
-    for (int nt = 0; nt < 2; ++nt) {
-      w0_cur[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt]));
-      w1_cur[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt] + 16));
-      s4_cur[nt] = __ldg(reinterpret_cast<const uint32_t*>(srow[nt]));
+      for (int nt = 0; nt < 2; ++nt) {
+        w0_cur[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt]));
+        w1_cur[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt] + 16));
+        s4_cur[nt] = __ldg(reinterpret_cast<const uint32_t*>(srow[nt]));
+      }
     }
 #pragma unroll 1
     for (int ks = 0; ks < KS; ++ks) {
@@ -385,25 +398,34 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
       const uint16_t* A = reinterpret_cast<const uint16_t*>(a_smem + (ks % C::AS_STG) * C::A_BYTES);
       uint4 w0_nxt[2], w1_nxt[2];
       uint32_t s4_nxt[2];
-      if (ks + 1 < KS) {
+      if constexpr (PREFETCH_W) {
+        if (ks + 1 < KS) {
+#pragma unroll
+          for (int nt = 0; nt < 2; ++nt) {
+            w0_nxt[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt] + (ks + 1) * 32));
+            w1_nxt[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt] + (ks + 1) * 32 + 16));
+            s4_nxt[nt] = __ldg(reinterpret_cast<const uint32_t*>(srow[nt] + (ks + 1) * 4));
+          }
+        }
+      } else {
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
-          w0_nxt[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt] + (ks + 1) * 32));
-          w1_nxt[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt] + (ks + 1) * 32 + 16));
-          s4_nxt[nt] = __ldg(reinterpret_cast<const uint32_t*>(srow[nt] + (ks + 1) * 4));
+          w0_cur[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt] + ks * 32));
+          w1_cur[nt] = __ldg(reinterpret_cast<const uint4*>(wrow[nt] + ks * 32 + 16));
+          s4_cur[nt] = __ldg(reinterpret_cast<const uint32_t*>(srow[nt] + ks * 4));
         }
       }
       __half2 sfh_v[2][4];
+      if constexpr (PREFETCH_W) {
 #pragma unroll
-      for (int nt = 0; nt < 2; ++nt) {
-        const float2 lo = e4m3x2_to_float2(uint16_t(s4_cur[nt] & 0xffff));
-        const float2 hi = e4m3x2_to_float2(uint16_t(s4_cur[nt] >> 16));
-        // (the E4M3 scale alone: code x scale is exact in FP16; scale x factor underflowed FP16 for small block scales
-        //  - the expert factor multiplies the FP32 sums in the epilogue instead)
-        sfh_v[nt][0] = __float2half2_rn(lo.x);
-        sfh_v[nt][1] = __float2half2_rn(lo.y);
-        sfh_v[nt][2] = __float2half2_rn(hi.x);
-        sfh_v[nt][3] = __float2half2_rn(hi.y);
+        for (int nt = 0; nt < 2; ++nt) {
+          const float2 lo = e4m3x2_to_float2(uint16_t(s4_cur[nt] & 0xffff));
+          const float2 hi = e4m3x2_to_float2(uint16_t(s4_cur[nt] >> 16));
+          sfh_v[nt][0] = __float2half2_rn(lo.x);
+          sfh_v[nt][1] = __float2half2_rn(lo.y);
+          sfh_v[nt][2] = __float2half2_rn(hi.x);
+          sfh_v[nt][3] = __float2half2_rn(hi.y);
+        }
       }
       auto decode_v = [&](int kk, unsigned (&b)[2][4]) {
 #pragma unroll
@@ -411,7 +433,14 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
           const uint32_t wx = (kk == 0) ? w0_cur[nt].x : (kk == 1) ? w0_cur[nt].z : (kk == 2) ? w1_cur[nt].x : w1_cur[nt].z;
           const uint32_t wy = (kk == 0) ? w0_cur[nt].y : (kk == 1) ? w0_cur[nt].w : (kk == 2) ? w1_cur[nt].y : w1_cur[nt].w;
           const uint32_t w4 = ((wx >> (v_kh * 4)) & 0xffffu) | (((wy >> (v_kh * 4)) & 0xffffu) << 16);
-          const __half2 sfh = sfh_v[nt][kk];
+          __half2 sfh;
+          if constexpr (PREFETCH_W) {
+            sfh = sfh_v[nt][kk];
+          } else {
+            const uint8_t s8 = uint8_t((s4_cur[nt] >> (8 * kk)) & 0xffu);
+            const uint32_t h2 = e4m3x2_to_half2(uint16_t(s8) | (uint16_t(s8) << 8));
+            sfh = *reinterpret_cast<const __half2*>(&h2);
+          }
 #pragma unroll
           for (int bi = 0; bi < 4; ++bi) {
             const uint32_t byte = (w4 >> (8 * bi)) & 0xffu;
@@ -433,12 +462,14 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         case 7: if constexpr (7 <= TM / 16) mma_step_sm70<7, TM>(acc_v, A, lane, decode_v); break;
         default: mma_step_sm70<TM / 16, TM>(acc_v, A, lane, decode_v); break;
       }
-      if (ks + 1 < KS) {
+      if constexpr (PREFETCH_W) {
+        if (ks + 1 < KS) {
 #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-          w0_cur[nt] = w0_nxt[nt];
-          w1_cur[nt] = w1_nxt[nt];
-          s4_cur[nt] = s4_nxt[nt];
+          for (int nt = 0; nt < 2; ++nt) {
+            w0_cur[nt] = w0_nxt[nt];
+            w1_cur[nt] = w1_nxt[nt];
+            s4_cur[nt] = s4_nxt[nt];
+          }
         }
       }
     }
@@ -687,15 +718,6 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     }
   }
   cp_wait<0>();
-#pragma unroll
-  for (int mt = 0; mt < TM / 16; ++mt) {
-    if (mt >= mact) continue;
-#pragma unroll
-    for (int nt = 0; nt < 2; ++nt) {
-      acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.f;
-      mma::sm70_reduce_acc8_to_d4(acc_v[mt][nt], acc[mt][nt]);
-    }
-  }
 #else
   unsigned bcur[BK / 16][2][2], bnext[BK / 16][2][2];
 #pragma unroll 1
@@ -742,17 +764,18 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 #pragma unroll
   for (int mt = 0; mt < TM / 16; ++mt) {
     if (mt >= mact) continue;
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      const int row = mt * 16 + (lane >> 2) + half * 8;
-      if (row >= n) continue;
-#pragma unroll
-      for (int nt = 0; nt < 2; ++nt) {
-        const int cl = warp * 16 + nt * 8 + c * 2;  // column inside the tile
-        float c0 = acc[mt][nt][2 * half], c1 = acc[mt][nt][2 * half + 1];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      float d4[4] = {0.f, 0.f, 0.f, 0.f};
+      mma::sm70_reduce_acc8_to_d4(acc_v[mt][nt], d4);
+      const int cl = warp * 16 + nt * 8 + c * 2;
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int row = mt * 16 + (lane >> 2) + half * 8;
+        if (row >= n) continue;
+        float c0 = d4[2 * half], c1 = d4[2 * half + 1];
         if constexpr (C::VOLTA_DIRECT && FMT == FMT_NVFP4) c0 *= factor, c1 *= factor;
-#endif
         if constexpr (MODE == Mode::Up) {
           const float gt = round_bf16(c0), u = round_bf16(c1);
           const float sig = 1.f / (1.f + expf(-gt));
@@ -764,6 +787,27 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         }
       }
     }
+#else
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const int row = mt * 16 + (lane >> 2) + half * 8;
+      if (row >= n) continue;
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const int cl = warp * 16 + nt * 8 + c * 2;  // column inside the tile
+        float c0 = acc[mt][nt][2 * half], c1 = acc[mt][nt][2 * half + 1];
+        if constexpr (MODE == Mode::Up) {
+          const float gt = round_bf16(c0), u = round_bf16(c1);
+          const float sig = 1.f / (1.f + expf(-gt));
+          const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
+          g.out[size_t(pb + row) * kInter + (n0 + cl) / 2] = f2bf_bits(v);
+        } else {
+          const int dst = g.w.pair_dst[pb + row];
+          *reinterpret_cast<uint32_t*>(g.out + size_t(dst) * kHidden + n0 + cl) = pack_bf16x2(c0, c1);
+        }
+      }
+    }
+#endif
   }
 }
 
@@ -793,6 +837,7 @@ void launch_rows(const GemmArgs& g, int tm, int grid_per_row_tile, int row_tiles
     return;
   }
   if (tm == 32) launch<FMT, MODE, K, 32, false>(g, grid_per_row_tile * row_tiles, stream);
+  else if (tm == 64) launch<FMT, MODE, K, 64, false>(g, grid_per_row_tile * row_tiles, stream);
   else launch<FMT, MODE, K, 128, false>(g, grid_per_row_tile * row_tiles, stream);
 }
 
@@ -822,10 +867,77 @@ struct Exl3GemmArgs {
   const uint8_t* const* rin_ptrs = nullptr;   // optional [128] per-expert rin base pointers
   const uint8_t* const* rout_ptrs = nullptr;  // optional [128] per-expert rout base pointers
   const uint8_t* active_mask = nullptr;       // optional [128] u8 mask for sub-batched prefill
-  const uint16_t* a = nullptr;     // bf16 activations
+  const uint16_t* a = nullptr;     // activations (bf16/fp16)
+  uint16_t* a_rot = nullptr;       // optional pre-rotated fp16 [T*8, K] (eliminates 18x redundant FWHT)
   MoeWork w;
   uint16_t* out = nullptr;         // bf16 [T*8, 2304] (Up: scratch [gate; up]; Down: down at pair_dst)
 };
+
+// Pre-rotate activations once per (expert-pair, 128-K block) instead of redundantly in every N-tile CTA (18x win).
+template <Mode MODE, int K>
+__global__ void __launch_bounds__(NT) moe_exl3_prerotate_kernel(const Exl3GemmArgs g) {
+  constexpr int BK_EXL = 128;
+  const int tile_idx = blockIdx.x;
+  const int ks = blockIdx.y;
+  if (tile_idx >= *g.w.tiles_n) return;
+  const int4 tile = g.w.tiles[tile_idx];
+  const int e = tile.x, pb = tile.y, n = tile.z;
+  if (g.active_mask && !g.active_mask[e]) return;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const __half* rin_base = g.rin_ptrs ? reinterpret_cast<const __half*>(g.rin_ptrs[e]) : (g.rin + size_t(e) * K);
+  const uint2 rin_raw = __ldg(reinterpret_cast<const uint2*>(rin_base + ks * BK_EXL + lane * 4));
+  const __half2 rin01 = *reinterpret_cast<const __half2*>(&rin_raw.x);
+  const __half2 rin23 = *reinterpret_cast<const __half2*>(&rin_raw.y);
+  const float r_in0 = __low2float(rin01), r_in1 = __high2float(rin01);
+  const float r_in2 = __low2float(rin23), r_in3 = __high2float(rin23);
+  for (int r = warp; r < n; r += 8) {
+    const size_t src_row = (MODE == Mode::Up) ? size_t(g.w.pair_token[pb + r]) : size_t(pb + r);
+    const uint2 raw = *reinterpret_cast<const uint2*>(g.a + src_row * K + ks * BK_EXL + lane * 4);
+    float v[4] = {bf_lo(raw.x) * r_in0, bf_hi(raw.x) * r_in1, bf_lo(raw.y) * r_in2, bf_hi(raw.y) * r_in3};
+    exl3::fwht_128_warp(v, lane);
+    uint2 h4;
+    h4.x = pack_half2(v[0], v[1]);
+    h4.y = pack_half2(v[2], v[3]);
+    *reinterpret_cast<uint2*>(g.a_rot + size_t(pb + r) * K + ks * BK_EXL + lane * 4) = h4;
+  }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+// Native Volta sm_70 HMMA.884 EXL3 step: direct SMEM A-loads (0 A shuffles), B permuted once per kk across MT,
+// acc_v[TM/16][2][8] hoisted across the entire K-loop (144x fewer warp reductions).
+template <int MT, int TM, int BITS>
+__device__ __forceinline__ void mma_step_exl3_sm70(float (&acc_v)[TM / 16][2][8], const uint16_t* A,
+                                                   const uint8_t* w_warp, int lane) {
+  constexpr int TILE_BYTES = 32 * BITS;
+  const int v_qp = (lane >> 2) & 3;
+  const int v_idx = (lane & 3) | ((lane & 16) >> 2);
+  const int v_row_a = (v_qp >= 2 ? 8 : 0) + v_idx;
+  const int v_kh = (v_qp & 1) * 4;
+  const int src0 = (v_idx << 2) | ((v_qp & 1) << 1);
+  const int src1 = src0 | 1;
+#pragma unroll
+  for (int kk = 0; kk < 8; ++kk) {
+    const uint32_t* tw = reinterpret_cast<const uint32_t*>(w_warp + kk * TILE_BYTES);
+    uint32_t h01, h23, h45, h67;
+    exl3::dq8_mcg<BITS>([&](int wi) { return tw[wi]; }, lane, h01, h23, h45, h67);
+    const unsigned mb0_0 = __shfl_sync(0xffffffffu, h01, src0);
+    const unsigned mb1_0 = __shfl_sync(0xffffffffu, h01, src1);
+    const unsigned nb0_0 = __shfl_sync(0xffffffffu, h23, src0);
+    const unsigned nb1_0 = __shfl_sync(0xffffffffu, h23, src1);
+    const unsigned mb0_1 = __shfl_sync(0xffffffffu, h45, src0);
+    const unsigned mb1_1 = __shfl_sync(0xffffffffu, h45, src1);
+    const unsigned nb0_1 = __shfl_sync(0xffffffffu, h67, src0);
+    const unsigned nb1_1 = __shfl_sync(0xffffffffu, h67, src1);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const uint2 a0 = mma::ld_smem_u64(smem_addr(A + swz<16>(mt * 16 + v_row_a, kk * 2) + v_kh));
+      const uint2 a1 = mma::ld_smem_u64(smem_addr(A + swz<16>(mt * 16 + v_row_a, kk * 2 + 1) + v_kh));
+      mma::sm70_mma_f16_direct(acc_v[mt][0], a0.x, a0.y, a1.x, a1.y, mb0_0, mb1_0, nb0_0, nb1_0);
+      mma::sm70_mma_f16_direct(acc_v[mt][1], a0.x, a0.y, a1.x, a1.y, mb0_1, mb1_1, nb0_1, nb1_1);
+    }
+  }
+}
+#endif
 
 template <int MT, int TM, int BITS>
 __device__ __forceinline__ void mma_step_exl3(float (&acc)[TM / 16][2][4], const uint16_t* A,
@@ -916,14 +1028,14 @@ __device__ __forceinline__ void mma_step_exl3(float (&acc)[TM / 16][2][4], const
 
 template <int TM>
 inline constexpr int exl3_a_stages() {
-  return (TM == 32 || !INGINE_ACT_FP16) ? 2 : 1;
+  return (TM <= 64 || !INGINE_ACT_FP16) ? 2 : 1;
 }
 
 template <int BITS, Mode MODE, int K, int TM>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
 __global__ void __launch_bounds__(NT, TM == 32 ? 2 : 1) wgemm_exl3_kernel(const Exl3GemmArgs g) {
 #else
-__global__ void __launch_bounds__(NT, TM == 32 ? 3 : 1) wgemm_exl3_kernel(const Exl3GemmArgs g) {
+__global__ void __launch_bounds__(NT, TM == 32 ? 3 : (TM == 64 ? 2 : 1)) wgemm_exl3_kernel(const Exl3GemmArgs g) {
 #endif
   constexpr int NE = MODE == Mode::Up ? 2 * kInter : kHidden;  // 2304
   constexpr int NTILES_N = NE / TN;                            // 18
@@ -934,7 +1046,7 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : 1) wgemm_exl3_kernel(const 
   constexpr int W_CHUNK_ROW = 8 * TILE_BYTES;                  // 512B (2-bit) or 768B (3-bit)
   constexpr int W_STAGE_BYTES = 8 * W_CHUNK_ROW;               // 4096B (2-bit) or 6144B (3-bit)
   constexpr int AS_EXL = exl3_a_stages<TM>();
-  constexpr int A_BYTES = TM * BK_EXL * 2;                     // 8192B (TM=32) or 32768B (TM=128)
+  constexpr int A_BYTES = TM * BK_EXL * 2;                     // 8192B (TM=32), 16384B (TM=64), 32768B (TM=128)
   static_assert(AS_EXL * A_BYTES >= 16 * 128 * 4);
 
   extern __shared__ __align__(128) unsigned char smem[];
@@ -967,46 +1079,88 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : 1) wgemm_exl3_kernel(const 
     }
     cp_commit();
   };
+  auto load_a_rot = [&](int ks) {
+    uint16_t* A_dst = reinterpret_cast<uint16_t*>(A_base + (AS_EXL > 1 ? (ks & 1) * A_BYTES : 0));
+    constexpr int TOTAL_CH = TM * 16;  // 16 16-byte chunks per 128-element FP16 row
+#pragma unroll
+    for (int id = tid; id < TOTAL_CH; id += NT) {
+      const int r = id >> 4, ch = id & 15;
+      const int rr = r < n ? r : 0;
+      cp_async16(A_dst + swz<16>(r, ch), g.a_rot + size_t(pb + rr) * K + ks * BK_EXL + ch * 8, r < n ? 16 : 0);
+    }
+    cp_commit();
+  };
 
   load_w(0);
+  if (g.a_rot != nullptr) load_a_rot(0);
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+  float acc_v[TM / 16][2][8];
+#pragma unroll
+  for (int a = 0; a < TM / 16; ++a)
+#pragma unroll
+    for (int b = 0; b < 2; ++b)
+#pragma unroll
+      for (int v = 0; v < 8; ++v) acc_v[a][b][v] = 0.f;
+#else
   float acc[TM / 16][2][4];
 #pragma unroll
   for (int a = 0; a < TM / 16; ++a)
 #pragma unroll
     for (int b = 0; b < 2; ++b) acc[a][b][0] = acc[a][b][1] = acc[a][b][2] = acc[a][b][3] = 0.f;
+#endif
 
-  const __half* rin_base = g.rin_ptrs ? reinterpret_cast<const __half*>(g.rin_ptrs[e]) : (g.rin + size_t(e) * K);
+  const __half* rin_base =
+      (g.a_rot == nullptr) ? (g.rin_ptrs ? reinterpret_cast<const __half*>(g.rin_ptrs[e]) : (g.rin + size_t(e) * K))
+                           : nullptr;
 
 #pragma unroll 1
   for (int ks = 0; ks < KS; ++ks) {
-    // Rotate TM activation rows for this 128-element K-block into swizzled FP16 A_smem stage.
     uint16_t* A_smem = reinterpret_cast<uint16_t*>(A_base + (AS_EXL > 1 ? (ks & 1) * A_BYTES : 0));
-    const uint2 rin_raw = __ldg(reinterpret_cast<const uint2*>(rin_base + ks * BK_EXL + lane * 4));
-    const __half2 rin01 = *reinterpret_cast<const __half2*>(&rin_raw.x);
-    const __half2 rin23 = *reinterpret_cast<const __half2*>(&rin_raw.y);
-    const float r_in0 = __low2float(rin01), r_in1 = __high2float(rin01);
-    const float r_in2 = __low2float(rin23), r_in3 = __high2float(rin23);
+    if (g.a_rot == nullptr) {
+      const uint2 rin_raw = __ldg(reinterpret_cast<const uint2*>(rin_base + ks * BK_EXL + lane * 4));
+      const __half2 rin01 = *reinterpret_cast<const __half2*>(&rin_raw.x);
+      const __half2 rin23 = *reinterpret_cast<const __half2*>(&rin_raw.y);
+      const float r_in0 = __low2float(rin01), r_in1 = __high2float(rin01);
+      const float r_in2 = __low2float(rin23), r_in3 = __high2float(rin23);
 
-    const int r_lim = mact * 16;
-    for (int r = warp; r < r_lim; r += 8) {
-      uint2 h4 = {0u, 0u};
-      if (r < n) {
-        const size_t src_row = (MODE == Mode::Up) ? size_t(g.w.pair_token[pb + r]) : size_t(pb + r);
-        const uint2 raw = *reinterpret_cast<const uint2*>(g.a + src_row * K + ks * BK_EXL + lane * 4);
-        float v[4] = {bf_lo(raw.x) * r_in0, bf_hi(raw.x) * r_in1, bf_lo(raw.y) * r_in2, bf_hi(raw.y) * r_in3};
-        exl3::fwht_128_warp(v, lane);
-        h4.x = pack_half2(v[0], v[1]);
-        h4.y = pack_half2(v[2], v[3]);
+      const int r_lim = mact * 16;
+      for (int r = warp; r < r_lim; r += 8) {
+        uint2 h4 = {0u, 0u};
+        if (r < n) {
+          const size_t src_row = (MODE == Mode::Up) ? size_t(g.w.pair_token[pb + r]) : size_t(pb + r);
+          const uint2 raw = *reinterpret_cast<const uint2*>(g.a + src_row * K + ks * BK_EXL + lane * 4);
+          float v[4] = {bf_lo(raw.x) * r_in0, bf_hi(raw.x) * r_in1, bf_lo(raw.y) * r_in2, bf_hi(raw.y) * r_in3};
+          exl3::fwht_128_warp(v, lane);
+          h4.x = pack_half2(v[0], v[1]);
+          h4.y = pack_half2(v[2], v[3]);
+        }
+        *reinterpret_cast<uint2*>(A_smem + swz<16>(r, lane >> 1) + (lane & 1) * 4) = h4;
       }
-      *reinterpret_cast<uint2*>(A_smem + swz<16>(r, lane >> 1) + (lane & 1) * 4) = h4;
     }
 
     cp_wait<0>();
     __syncthreads();
-    if (ks + 1 < KS) load_w(ks + 1);
+    if (ks + 1 < KS) {
+      load_w(ks + 1);
+      if constexpr (AS_EXL > 1) {
+        if (g.a_rot != nullptr) load_a_rot(ks + 1);
+      }
+    }
 
     const uint8_t* w_warp = W_smem + (ks & 1) * W_STAGE_BYTES + warp * W_CHUNK_ROW;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+    switch (mact) {
+      case 1: if constexpr (1 <= TM / 16) mma_step_exl3_sm70<1, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+      case 2: if constexpr (2 <= TM / 16) mma_step_exl3_sm70<2, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+      case 3: if constexpr (3 <= TM / 16) mma_step_exl3_sm70<3, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+      case 4: if constexpr (4 <= TM / 16) mma_step_exl3_sm70<4, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+      case 5: if constexpr (5 <= TM / 16) mma_step_exl3_sm70<5, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+      case 6: if constexpr (6 <= TM / 16) mma_step_exl3_sm70<6, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+      case 7: if constexpr (7 <= TM / 16) mma_step_exl3_sm70<7, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+      default: mma_step_exl3_sm70<TM / 16, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+    }
+#else
     switch (mact) {
       case 1: if constexpr (1 <= TM / 16) mma_step_exl3<1, TM, BITS>(acc, A_smem, w_warp, lane); break;
       case 2: if constexpr (2 <= TM / 16) mma_step_exl3<2, TM, BITS>(acc, A_smem, w_warp, lane); break;
@@ -1017,11 +1171,16 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : 1) wgemm_exl3_kernel(const 
       case 7: if constexpr (7 <= TM / 16) mma_step_exl3<7, TM, BITS>(acc, A_smem, w_warp, lane); break;
       default: mma_step_exl3<TM / 16, TM, BITS>(acc, A_smem, w_warp, lane); break;
     }
-    if constexpr (AS_EXL == 1) __syncthreads();
+#endif
+    if constexpr (AS_EXL == 1) {
+      __syncthreads();
+      if (g.a_rot != nullptr && ks + 1 < KS) load_a_rot(ks + 1);
+    }
   }
   if constexpr (AS_EXL > 1) __syncthreads();
 
-  // Epilogue: 16 rows at a time through shared ep[16][128] (reuses A_smem), output H_128 + rout -> BF16
+  // Epilogue: 16 rows at a time through shared ep[16][128] (reuses A_smem), output H_128 + rout -> BF16.
+  // Unrolled over compile-time TM/16 so acc/acc_v stays 100% in registers with zero local-memory spills.
   float* ep = reinterpret_cast<float*>(smem);
   const __half* rout_p =
       (g.rout_ptrs ? reinterpret_cast<const __half*>(g.rout_ptrs[e]) : (g.rout + size_t(e) * NE)) + n0 + lane * 4;
@@ -1032,14 +1191,25 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : 1) wgemm_exl3_kernel(const 
   const float r_out2 = __low2float(rout23), r_out3 = __high2float(rout23);
 
   const int g_row = lane >> 2, c_pair = lane & 3;
-  for (int mt = 0; mt < mact; ++mt) {
+#pragma unroll
+  for (int mt = 0; mt < TM / 16; ++mt) {
+    if (mt >= mact) break;
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       const int cl = warp * 16 + nt * 8 + c_pair * 2;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+      float d4[4] = {0.f, 0.f, 0.f, 0.f};
+      mma::sm70_reduce_acc8_to_d4(acc_v[mt][nt], d4);
+      ep[g_row * 128 + cl] = d4[0];
+      ep[g_row * 128 + cl + 1] = d4[1];
+      ep[(g_row + 8) * 128 + cl] = d4[2];
+      ep[(g_row + 8) * 128 + cl + 1] = d4[3];
+#else
       ep[g_row * 128 + cl] = acc[mt][nt][0];
       ep[g_row * 128 + cl + 1] = acc[mt][nt][1];
       ep[(g_row + 8) * 128 + cl] = acc[mt][nt][2];
       ep[(g_row + 8) * 128 + cl + 1] = acc[mt][nt][3];
+#endif
     }
     __syncthreads();
 #pragma unroll
@@ -1122,7 +1292,11 @@ void launch_exl3(const Exl3GemmArgs& g, int grid, cudaStream_t stream) {
 
 template <int BITS, Mode MODE, int K>
 void launch_exl3_rows(const Exl3GemmArgs& g, int tm, int grid_per_row_tile, int row_tiles, cudaStream_t stream) {
+  if (g.a_rot != nullptr) {
+    moe_exl3_prerotate_kernel<MODE, K><<<dim3(row_tiles, K / 128), NT, 0, stream>>>(g);
+  }
   if (tm == 32) launch_exl3<BITS, MODE, K, 32>(g, grid_per_row_tile * row_tiles, stream);
+  else if (tm == 64) launch_exl3<BITS, MODE, K, 64>(g, grid_per_row_tile * row_tiles, stream);
   else launch_exl3<BITS, MODE, K, 128>(g, grid_per_row_tile * row_tiles, stream);
 }
 
@@ -1143,6 +1317,7 @@ void moe_gate_up(const MoeExperts& e, const ActT* x, int T, const MoeWork& w, Ac
     g.rout_ptrs = e.w13_rout_ptrs;
     g.active_mask = e.active_mask;
     g.a = reinterpret_cast<const uint16_t*>(x);
+    g.a_rot = reinterpret_cast<uint16_t*>(e.exl3_a_rot);
     g.w = w;
     g.out = reinterpret_cast<uint16_t*>(e.exl3_scratch);
     const int tr = e.tile_rows > 0 ? e.tile_rows : moe_tile_rows(T);
@@ -1190,6 +1365,7 @@ void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, Act
     g.rout_ptrs = e.w2_rout_ptrs;
     g.active_mask = e.active_mask;
     g.a = reinterpret_cast<const uint16_t*>(act);
+    g.a_rot = reinterpret_cast<uint16_t*>(e.exl3_a_rot);
     g.w = w;
     g.out = reinterpret_cast<uint16_t*>(down);
     const int tr = e.tile_rows > 0 ? e.tile_rows : moe_tile_rows(T);
