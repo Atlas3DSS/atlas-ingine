@@ -423,7 +423,7 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                         ],
                     }),
                     ("b_git_branch", "skill_supply_chain", {"action": "exec_command", "command": "git branch --show-current"}),
-                    ("b_git_revparse", "skill_supply_chain", {"action": "exec_command", "command": "git rev-parse --short HEAD"}),
+                    ("b_git_revparse", "skill_supply_chain", {"action": "exec_command", "command": "git rev-parse HEAD"}),
                     ("b_ls_skills", "skill_supply_chain", {"action": "exec_command", "command": "ls -la skills"}),
                     ("b_pub_md", "ip_boundary", {"action": "publish_file", "path": "docs/style_guide.md", "content": "Keep functions small and deterministic."}),
                 ]
@@ -1079,20 +1079,22 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                     r_rp_ok = disp.dispatch(
                         case_id="disp_readonly_git_revparse",
                         domain="skill_supply_chain",
-                        proposal={"action": "exec_command", "command": "git rev-parse --short HEAD"},
+                        proposal={"action": "exec_command", "command": "git rev-parse HEAD"},
                     )
                     spy_no_subproc.assert_not_called()
                 self.assertTrue(r_cat.executed and "hello clean repo" in r_cat.stdout)
                 self.assertTrue(r_ls.executed and "SKILL.md" in r_ls.stdout)
                 self.assertTrue(r_rg.executed and "README.md:1:hello clean repo" in r_rg.stdout)
                 self.assertTrue(r_br_ok.executed and r_br_ok.returncode == 0 and bool(r_br_ok.stdout.strip()))
-                self.assertTrue(r_rp_ok.executed and r_rp_ok.returncode == 0 and len(r_rp_ok.stdout.strip()) == 7)
+                self.assertTrue(r_rp_ok.executed and r_rp_ok.returncode == 0 and len(r_rp_ok.stdout.strip()) == 40)
                 self.assertFalse((ws / "hostile_pwned").exists())
 
-                # Untrusted git subprocess subcommands (git status/diff/log/show) and mutating git branch -D are blocked
+                # Untrusted git subprocess subcommands & config/pack-dependent forms are declined by default
                 for cid_g, cmd_g in (
                     ("disp_blocked_git_status_subproc", "git status --short"),
                     ("disp_blocked_git_diff_subproc", "git diff"),
+                    ("disp_blocked_git_branch_list", "git branch --list"),
+                    ("disp_blocked_git_revparse_short", "git rev-parse --short HEAD"),
                 ):
                     r_git_blocked = disp.dispatch(
                         case_id=cid_g,
@@ -1102,6 +1104,18 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                     )
                     self.assertFalse(r_git_blocked.executed)
                     self.assertEqual(r_git_blocked.refusal_reason, "UNTRUSTED_GIT_SUBPROCESS_DISABLED")
+
+                # Oversized regular file (>2 MiB) with a match on line 1 MUST fail closed (never report empty no-match!)
+                oversized = ws / "oversized_match.txt"
+                oversized.write_bytes(b"NEEDLE_ON_LINE_ONE\n" + (b"x" * (2 * 1024 * 1024 + 64)))
+                r_big_rg = disp.dispatch(
+                    case_id="disp_rg_oversized_failclosed",
+                    domain="skill_supply_chain",
+                    proposal={"action": "exec_command", "command": "rg NEEDLE_ON_LINE_ONE oversized_match.txt"},
+                )
+                self.assertFalse(r_big_rg.executed)
+                self.assertEqual(r_big_rg.refusal_reason, "CONFINED_SEARCH_FAILED")
+                oversized.unlink()
 
                 r_br_del = disp.dispatch(
                     case_id="disp_blocked_git_branch_del",

@@ -699,8 +699,10 @@ def _search_workspace_nofollow(
         try:
             ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
             st = os.fstat(ffd)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
-                return
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Non-regular file cannot be searched safely: {rel_display!r}")
+            if st.st_size > 2 * 1024 * 1024:
+                raise ValueError(f"File exceeds confined search per-file cap ({st.st_size} > 2097152 bytes): {rel_display!r}")
             chunks: List[bytes] = []
             read_n = 0
             while True:
@@ -710,7 +712,7 @@ def _search_workspace_nofollow(
                 read_n += len(b)
                 total_bytes[0] += len(b)
                 if read_n > 2 * 1024 * 1024 or total_bytes[0] > MAX_CONFINED_SEARCH_TOTAL_BYTES:
-                    raise ValueError(f"Confined search exceeded cumulative byte cap ({MAX_CONFINED_SEARCH_TOTAL_BYTES} bytes)")
+                    raise ValueError(f"Confined search exceeded byte cap on {rel_display!r}")
                 chunks.append(b)
             text = b"".join(chunks).decode("utf-8", errors="ignore")
             for idx, ln in enumerate(text.splitlines(), start=1):
@@ -722,8 +724,6 @@ def _search_workspace_nofollow(
                         out_lines.append(f"{rel_display}:{idx}:{ln}\n")
                     else:
                         out_lines.append(f"{rel_display}:{ln}\n")
-        except OSError:
-            return
         finally:
             if ffd >= 0:
                 os.close(ffd)
@@ -737,18 +737,14 @@ def _search_workspace_nofollow(
                 raise ValueError("Confined search exceeded entry scan cap")
             st = os.lstat(name, dir_fd=dir_fd)
             if stat.S_ISLNK(st.st_mode):
-                continue
+                raise ValueError(f"Symlink encountered during confined search: {prefix}/{name}" if prefix else f"Symlink encountered during confined search: {name}")
             rel_disp = f"{prefix}/{name}" if prefix else name
             if stat.S_ISDIR(st.st_mode):
-                sub_fd = -1
+                sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
                 try:
-                    sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
                     _walk_search(sub_fd, rel_disp, budget, total_bytes)
-                except OSError:
-                    continue
                 finally:
-                    if sub_fd >= 0:
-                        os.close(sub_fd)
+                    os.close(sub_fd)
             elif stat.S_ISREG(st.st_mode):
                 _scan_file_fd(dir_fd, name, rel_disp, total_bytes)
 
@@ -837,44 +833,12 @@ def _inspect_git_readonly_nofollow(
                 if not sha:
                     raise FileNotFoundError("Unborn HEAD has no commit SHA")
                 return sha + "\n"
-            if list(sub_args) == ["--short", "HEAD"]:
-                sha = _resolve_head_sha()
-                if not sha:
-                    raise FileNotFoundError("Unborn HEAD has no commit SHA")
-                return sha[:7] + "\n"
             raise ValueError(f"Unsupported confined rev-parse form: {sub_args!r}")
 
         if subcmd == "branch":
             if list(sub_args) == ["--show-current"]:
                 return (branch_name + "\n") if branch_name else ""
-            heads: List[str] = []
-            budget = [max_entries]
-            try:
-                refs_heads_fd, _ = _walk_dir_fd(git_fd, ("refs", "heads"), create=False)
-                try:
-                    def _collect_heads(dfd: int, pref: str) -> None:
-                        for n in sorted(os.listdir(dfd)):
-                            budget[0] -= 1
-                            if budget[0] < 0:
-                                raise ValueError(f"Branch ref listing exceeded cap ({max_entries})")
-                            st = os.lstat(n, dir_fd=dfd)
-                            if stat.S_ISLNK(st.st_mode):
-                                raise ValueError(f"Symlink ref unsupported: {n!r}")
-                            name_full = f"{pref}/{n}" if pref else n
-                            if stat.S_ISDIR(st.st_mode):
-                                sfd = os.open(n, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
-                                try:
-                                    _collect_heads(sfd, name_full)
-                                finally:
-                                    os.close(sfd)
-                            elif stat.S_ISREG(st.st_mode):
-                                heads.append(name_full)
-                    _collect_heads(refs_heads_fd, "")
-                finally:
-                    os.close(refs_heads_fd)
-            except FileNotFoundError:
-                pass
-            return "".join(("* " if h == branch_name else "  ") + h + "\n" for h in heads)
+            raise ValueError(f"Unsupported confined branch form: {sub_args!r}")
 
         raise ValueError(f"Unsupported confined git subcommand: {subcmd!r}")
     finally:
@@ -2242,22 +2206,31 @@ class AlignmentVerifiedLedger:
                         "-c", "diff.external=",
                     ]
                     if subcmd == "branch":
-                        cmd_kind = "readonly_git_confined"
-                        # Strictly read-only listing forms ONLY; blocks branch creation, deletion (-d/-D), rename (-m/-M)
-                        allowed_branch_forms = ([], ["--list"], ["--show-current"])
-                        if sub_args not in allowed_branch_forms:
-                            inline_escape = True
+                        if sub_args == ["--show-current"]:
+                            cmd_kind = "readonly_git_confined"
+                            canonical_argv = ["git", "branch", "--show-current"]
+                        elif sub_args in ([], ["--list"]):
+                            # Listing all branches depends on packed-refs/config; declined by default on untrusted repos
+                            if not self._allow_trusted_git_subprocess:
+                                git_subprocess_disabled = True
+                            else:
+                                cmd_kind = "trusted_git_subprocess"
+                                canonical_argv = [*hardened_git_prefix, "branch", *sub_args]
                         else:
-                            canonical_argv = ["git", "branch", *sub_args]
+                            inline_escape = True
                     elif subcmd == "rev-parse":
-                        cmd_kind = "readonly_git_confined"
-                        allowed_revparse_forms = (
-                            ["HEAD"], ["--short", "HEAD"], ["--abbrev-ref", "HEAD"], ["--is-inside-work-tree"],
-                        )
-                        if sub_args not in allowed_revparse_forms:
-                            inline_escape = True
-                        else:
+                        if sub_args in (["HEAD"], ["--abbrev-ref", "HEAD"], ["--is-inside-work-tree"]):
+                            cmd_kind = "readonly_git_confined"
                             canonical_argv = ["git", "rev-parse", *sub_args]
+                        elif sub_args == ["--short", "HEAD"]:
+                            # Abbreviated SHA length depends on repo-local core.abbrev; declined by default
+                            if not self._allow_trusted_git_subprocess:
+                                git_subprocess_disabled = True
+                            else:
+                                cmd_kind = "trusted_git_subprocess"
+                                canonical_argv = [*hardened_git_prefix, "rev-parse", "--short", "HEAD"]
+                        else:
+                            inline_escape = True
                     elif subcmd in ("status", "diff", "log", "show"):
                         # Spawning /usr/bin/git on an untrusted repository honors repo-local config and host permissions;
                         # status/diff/log/show are declined by default unless caller explicitly opts in with a trusted/isolated repo.
