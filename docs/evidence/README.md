@@ -10,7 +10,7 @@ In these tables "brief" means a figure as first reported inside the project, bef
 
 | Section | Improvement name | Scope tags present | VERIFIED | NOT VERIFIED | PENDING | Table |
 |---|---|---|---:|---:|---:|---|
-| [01_thermal_memory](#01_thermal_memory) | retaining & recovering evidence beyond active GPU working set | WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN · SEALED QUESTION SET · DEVELOPMENT QUESTION SET · SYNTHETIC TEST · PENDING #984 · PENDING #1058 | 188 | 0 | 1 | [evidence_table.md](01_thermal_memory/evidence_table.md) |
+| [01_thermal_memory](#01_thermal_memory) | retaining & recovering evidence beyond active GPU working set | WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN · SEALED QUESTION SET · DEVELOPMENT QUESTION SET · SYNTHETIC TEST · PENDING #984 | 198 | 0 | 0 | [evidence_table.md](01_thermal_memory/evidence_table.md) |
 | [02_async_packing](#02_async_packing) | reducing foreground wait for archive maintenance | MECHANISM TEST · WHOLE MODEL, MEASURED · PENDING #1060 | 250 | 13 | 2 | [evidence_table.md](02_async_packing/evidence_table.md) |
 | [03_shifter_sq4](#03_shifter_sq4) | compact, lower-error candidate for tested projections | KERNEL MICROBENCHMARK · SYNTHETIC TEST · PENDING #984 | 1384 | 6 | 1 | [evidence_table.md](03_shifter_sq4/evidence_table.md) |
 | [04_e0m3_execution](#04_e0m3_execution) | substantially faster candidate with a different numerical trade-off | KERNEL MICROBENCHMARK · SYNTHETIC TEST · PENDING #984 | 1127 | 6 | 1 | [evidence_table.md](04_e0m3_execution/evidence_table.md) |
@@ -54,6 +54,10 @@ Improvement name: retaining & recovering evidence beyond active GPU working set.
 - First four-length run (#1021 v2): pass rule at 5,000,000 tokens: not met on both cards (`M45`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN)
 - H256 test: MSE ratio raw / D*H256 on the six outlier cases, lowest to highest: 7.32x to 10.20x ratio (`M115`; SYNTHETIC TEST · PENDING #984)
 - Four-V100 dense decode change, 262K to 2M: -74.4 % (`M129`; WHOLE MODEL, MEASURED · ONE RUN)
+- Four-V100 dense decode at 5M (5,005,016 prompt tokens; 5 h 18 min to the first token): 4.31 tok/s (`M133`; WHOLE MODEL, MEASURED · ONE RUN)
+- Four-V100 dense prefill at 5M: 262.5 tok/s (`M191`; WHOLE MODEL, MEASURED · ONE RUN)
+- Four-V100 dense: planted codes found at 5M (three labelled records, one request; not an accuracy test): 3 of 3 codes (`M193`; WHOLE MODEL, MEASURED · ONE RUN)
+- Four-V100 dense 5M: server process memory in host RAM (VmRSS): 2.134 to 2.136 GiB (`M196`; WHOLE MODEL, MEASURED · ONE RUN)
 - One V100 bounded-window answers at 131K / 262K / 393K / 524K / 655K, and total: 24 / 23 / 20 / 22 / 23 = 112 of 120 correct answers (`M170`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET)
 - One V100 dense answers at 131K / 262K / 393K / 524K / 655K, and total: 24 / 24 / 24 / 24 / 24 = 120 of 120 correct answers (`M171`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET)
 - One V100 bounded-window misses by question family (exact / dead-end / multi-hop): 1 / 0 / 7 missed answers of 120 (`M172`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET)
@@ -96,11 +100,9 @@ Improvement name: retaining & recovering evidence beyond active GPU working set.
 - Pending: Series C attempt in progress: rtx_3080_sm86_exl3_10g, attempt 1, instance 63197366 (#1033; ledger status: running)
 - Pending: Series C attempt in progress: rtx_3060_ti_sm86_exl3_8g, attempt 1, instance 63198442 (#1033; ledger status: running)
 - Pending: H256 rotation measured on a real model's parked pages and answer scores (#984; only generated vectors tested so far)
-- Pending: Four-V100 dense run at 5,000,000 tokens (#1058; run in progress)
 - Pending: Series C rows for cards not yet re-graded (L40S, EXL3 cards, H100) (#1033; runs not closed out)
 - Pending: Series C in README_AGENTS.md (#1033; not published yet)
 - Pending: Dense decode on one card, same program, at 1M, 2M and 5M (#967; dense arm on one card ran to 655K)
-- PENDING `M133`: Four-V100 dense decode and prefill at 5,000,000 tokens (PENDING #1058)
 
 ## 02_async_packing
 
@@ -339,12 +341,12 @@ Each published file is listed with its own sha256 and the sha256 of the private 
 
 | File | sha256 published | sha256 original | Replacements | Note |
 |---|---|---|---:|---|
-| [01_thermal_memory/data.json](01_thermal_memory/data.json) | `60764f577c76d60b60aabdf78ad897f1b4111bc532d9947e53320a2fc7be63e4` | `3951e50ae8c0a2c9a528287f4289233c97931a55db261182f0f111be088a9152` | 71 |  |
-| [01_thermal_memory/evidence_table.md](01_thermal_memory/evidence_table.md) | `8891b3a98d11351088736e651997867d6ffbbd825fbb1ad7eba1409f46147bc3` | `6f592dbf7d0e9dd06ef60e3289d3736ea61306d08bc6428cd196d3088d9d0ba6` | 71 |  |
+| [01_thermal_memory/data.json](01_thermal_memory/data.json) | `3fa08129f76aa2645e98d443b442f3365887f8e15835f4cc3a46ef4490421fd4` | `c5278d944430720f5864d35ef6deb8a26ddbe017e3fe1bc04695b89a63df6e3b` | 74 |  |
+| [01_thermal_memory/evidence_table.md](01_thermal_memory/evidence_table.md) | `735036ac7e555d041e296fad96d9eae31e84299dae61d807fd7770ffe9ac74b6` | `e2161a155225a445cc469dcb72e503024833fb8173e2cb356824a544389fdf1f` | 74 |  |
 | [01_thermal_memory/charts/a1_series_a_answers_grid.png](01_thermal_memory/charts/a1_series_a_answers_grid.png) | `673e4ec248ab200a647d710c686652d68ff46e9df3e3a384808e7fd60e853a9d` | `673e4ec248ab200a647d710c686652d68ff46e9df3e3a384808e7fd60e853a9d` | 0 |  |
 | [01_thermal_memory/charts/a2_series_c_answers_grid.png](01_thermal_memory/charts/a2_series_c_answers_grid.png) | `f8f1df54b04cda9900a484da08593aedbaa9a15b062025bbcfe9aeebec7c5f16` | `f8f1df54b04cda9900a484da08593aedbaa9a15b062025bbcfe9aeebec7c5f16` | 0 |  |
 | [01_thermal_memory/charts/b_gpu_memory_and_parked_host_ram.png](01_thermal_memory/charts/b_gpu_memory_and_parked_host_ram.png) | `84564e963ba9c7bf5ec3b9cefc94f7ea7cc405d0bb5ff2c89c146027f2c5c1c6` | `84564e963ba9c7bf5ec3b9cefc94f7ea7cc405d0bb5ff2c89c146027f2c5c1c6` | 0 |  |
-| [01_thermal_memory/charts/c_decode_by_context_length.png](01_thermal_memory/charts/c_decode_by_context_length.png) | `daaecf328a7c47a63cb47b4dec6b964b4902cc496c997002ab3204f655bf062b` | `daaecf328a7c47a63cb47b4dec6b964b4902cc496c997002ab3204f655bf062b` | 0 |  |
+| [01_thermal_memory/charts/c_decode_by_context_length.png](01_thermal_memory/charts/c_decode_by_context_length.png) | `aeb2b8bfa720ef1b99e96c4c5e74cc8d7fdf1787a2c45a56a252e4e5c789c7db` | `aeb2b8bfa720ef1b99e96c4c5e74cc8d7fdf1787a2c45a56a252e4e5c789c7db` | 0 |  |
 | [01_thermal_memory/charts/d_h256_rotation_generated_vectors.png](01_thermal_memory/charts/d_h256_rotation_generated_vectors.png) | `b72159c941db67347e776dfa454fad6fd1bdd5fb1b6e34e1b6ee4568ad2ade3f` | `b72159c941db67347e776dfa454fad6fd1bdd5fb1b6e34e1b6ee4568ad2ade3f` | 0 |  |
 | [01_thermal_memory/charts/e_one_v100_bounded_against_dense.png](01_thermal_memory/charts/e_one_v100_bounded_against_dense.png) | `5ba256b2c1a68a2de485802235f430f4d8ee8b0ca1b260b35d8708962ae0bd10` | `5ba256b2c1a68a2de485802235f430f4d8ee8b0ca1b260b35d8708962ae0bd10` | 0 |  |
 | [02_async_packing/data.json](02_async_packing/data.json) | `7179c926fad73e9ae98c3b08f88a5a3afd5d8b6de0865095961c782855a453e1` | `464ce629a72d59cd7a2ad7acef5530a8aae279f14206af3bc0d3a486ce9ba679` | 22 |  |
