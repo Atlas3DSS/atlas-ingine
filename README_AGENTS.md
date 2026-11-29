@@ -512,10 +512,11 @@ Prefill rate over the whole prompt, `tok/s`:
 | Dense reference (development build), native checkpoint, 3,072-token chunks | B300 (rented, one card) | uncompressed BF16, all on the card | `8,687` | `3,565` | `1,994` | stopped at 2,263,040 tokens |
 | Dense reference (development build), native checkpoint, 2,048-token chunks | Tesla V100, same card as its row above | all on the card; format not recorded in the result file | `1,192` | not run | not run | not run |
 | Dense reference (development build), native checkpoint, 2,048-token chunks | RTX PRO 6000, a different rented machine from its row above | all on the card; format not recorded in the result file | `628` | not run | not run | not run |
+| Dense, one model split across four cards (`TP4+EP4`), `main` `2528f73`, native checkpoint, 2,048-token chunks | 4× Tesla V100 | FP8 keys and FP4 values for every token, all on the four cards | `2,132` | `986` | `570` | not run |
 | Full Q4_0 KV, paged to host RAM, 9 GB EXL3 (`feat/kvq4-elastic-9g`) | RTX 4090 in 12 GB mode | Q4_0, paged | `3,174` | `1,338.1` (`2,092` at 524K) | not run | not run |
 | Full Q4_0 KV, paged to host RAM, 9 GB EXL3 (`feat/kvq4-elastic-9g`) | RTX 3090 in 12 GB mode | Q4_0, paged | `1,614.4` | `566.6` | not run | not run |
 
-The bounded-window figures are the stream length divided by the logged prefill seconds up to each length. The 5,000,000-token column belongs to the run whose pass rule failed (above). The `628 tok/s` dense figure on the RTX PRO 6000 is lower than the Tesla V100's and is not explained.
+The bounded-window figures are the stream length divided by the logged prefill seconds up to each length. The 5,000,000-token column belongs to the run whose pass rule failed (above). The `628 tok/s` dense figure on the RTX PRO 6000 is lower than the Tesla V100's and is not explained. The four-card dense row is the prompt length divided by the time to the first token, at 262,258, 1,049,520 and 2,099,185 prompt tokens (`123 s`, `1,065 s` and `3,681 s`); one run, result file sha256 `035ec2a91420`.
 
 Decode speed, `tok/s`:
 
@@ -525,17 +526,19 @@ Decode speed, `tok/s`:
 | atlas-ingine, full Q4_0 KV paged to host RAM (`feat/kvq4-elastic-9g`) | RTX 3090 in 12 GB mode, 9 GB EXL3 | `2.93` at 262,144 · `0.52` at 1,048,576 |
 | atlas-ingine, plain decoding (commit `e5b7ab6`, before the merge of PR #66) | RTX PRO 6000 shared with another job, 9 GB EXL3, BF16 KV, 128 tokens, one run per length | `79.51` at 4,096 · `102.23` at 16,384 · `65.68` at 63,488 |
 | atlas-ingine, full Q4_0 KV on the card, one length each | RTX 4090, RTX 3090 (9 GB EXL3) and Tesla V100 (native) | `52.92`, `29.23` and `17.13` at 1,048,576 |
+| atlas-ingine, every token's KV on the cards, one model split across four cards (`TP4+EP4`), `main` `2528f73` | 4× Tesla V100, native checkpoint, FP8 keys and FP4 values, one 76-token answer per length, three planted codes found at each | `36.69` at 262,258 tokens · `16.41` at 1,049,520 · `9.41` at 2,099,185 |
 | atlas-ingine, bounded window (ledger-only), development build `002edc0`, one 128-token probe per length | eight cards, native checkpoint, 262,144 to 5,000,000 tokens | median and range per card in the [ladder table](#six-lengths-to-5000000-tokens-development-build-not-merged), from `23.9` (TITAN RTX) to `241.9` (RTX PRO 6000) |
 | vLLM, SGLang, Kern, `llama.cpp`, Project Maya, StrataEngine, NInfer, Lapilli | any card | no decode figure on a prompt of 262,144 tokens or more in this repository |
 
 What these rows support:
 
-- Two series that keep every token's KV have more than one length on one card at one setting, and decode speed falls in both as the context fills: upstream ingine from `354` to `258 tok/s` between 131K and 254K (its published figures), and atlas-ingine with a full KV cache paged to host RAM from `2.93` to `0.52 tok/s` between 262K and 1M (paging is part of that drop). The shared RTX PRO 6000 series is not ordered by length and is not evidence either way.
+- Three series that keep every token's KV have more than one length at one setting, and decode speed falls in all three as the context fills: upstream ingine from `354` to `258 tok/s` between 131K and 254K (its published figures), atlas-ingine with a full KV cache paged to host RAM from `2.93` to `0.52 tok/s` between 262K and 1M (paging is part of that drop), and atlas-ingine across four Tesla V100s from `36.69` to `16.41` to `9.41 tok/s` at 262K, 1M and 2M (one 76-token answer per length, one run). The shared RTX PRO 6000 series is not ordered by length and is not evidence either way.
 - In the bounded configuration, GPU memory in use stayed level and prefill rate fell by 3.2 % (Tesla V100) and 1.8 % (RTX PRO 6000) from 262,144 to 5,000,000 tokens on both cards, while host RAM for parked pages grew from `1.77` to `43.31 GiB`.
 - The B300 dense series is prefill, not decode, on one card at one KV precision: `8,687`, `3,565` and `1,994 tok/s` at its three lengths. Its card and KV precision differ from the bounded rows, so it is shown beside them and is not a like-for-like pair with them.
 - The bounded configuration's time per question grew with the stream: a mean of `1.33`, `1.63`, `2.14` and `3.70 s` on the Tesla V100 and `0.78`, `1.00`, `1.23` and `1.79 s` on the RTX PRO 6000 at the four lengths. That is wall time for one short answer, including bringing parked pages back, and is not a decode rate.
 - The ladder shows the bounded configuration's decode within 4.9 % of each card's median from 262K to 5M on the six cards that ran all six lengths (128-token probes, one run per card); from 1M to 5M the probe rate is 2.9 % to 8.1 % lower on those cards.
-- Not measured yet, and this table is where the rows go: a dense decode series on the same card at 262K, 1M, 2M and 5M, and any other engine on a prompt of 262K tokens or more on a matched card. Until they exist, this repository does not show that another engine loses more.
+- The four-card dense series and the bounded rows are not a controlled pair: four cards against one, the server on `main` against the development test program, a 76-token answer against a 128-token probe, and three planted codes against 24 questions per length.
+- Not measured yet, and this table is where the rows go: a dense decode series on the same single card as a bounded row at 262K, 1M, 2M and 5M (it is measured across four Tesla V100s through 2M, above), and any other engine on a prompt of 262K tokens or more on a matched card. Until they exist, this repository does not show that another engine loses more.
 
 ### NO-GO: long-document soft-token compression
 
