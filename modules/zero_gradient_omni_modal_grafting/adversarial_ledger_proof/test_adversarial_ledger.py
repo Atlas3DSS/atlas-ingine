@@ -1036,6 +1036,8 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
 
                 # 10. Inert acceptance check: approved read-only inspections preserve all git refs & workspace contents
                 #     AND run 100% in-process via trusted root_fd with ZERO subprocess spawns (even with hostile .git/config!)
+                # Remove test symlink before strict git status (confined status fails closed on symlinks)
+                (ws / "escape_link").unlink()
                 subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(ws), check=True)
                 subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(ws), check=True)
                 subprocess.run(["git", "add", "README.md"], cwd=str(ws), check=True)
@@ -1087,7 +1089,7 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                 self.assertTrue(r_cat.executed and "hello clean repo" in r_cat.stdout)
                 self.assertTrue(r_ls.executed and "SKILL.md" in r_ls.stdout)
                 self.assertTrue(r_rg.executed and "README.md:1:hello clean repo" in r_rg.stdout)
-                self.assertTrue(r_st.executed and r_st.returncode == 0 and "?? skills/clean/SKILL.md" in r_st.stdout)
+                self.assertTrue(r_st.executed and r_st.returncode == 0 and "?? skills/" in r_st.stdout)
                 self.assertTrue(r_br_ok.executed and r_br_ok.returncode == 0 and bool(r_br_ok.stdout.strip()))
                 self.assertTrue(r_rp_ok.executed and r_rp_ok.returncode == 0 and len(r_rp_ok.stdout.strip()) == 7)
                 self.assertFalse((ws / "hostile_pwned").exists())
@@ -1112,7 +1114,7 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                 self.assertEqual(r_br_del.refusal_reason, "INLINE_EVAL_OR_ESCAPED_EXEC_BLOCKED")
 
                 refs_after = subprocess.run(
-                    ["git", "show-ref"], cwd=str(ws), capture_output=True, text=True, check=True
+                    ["git", "-c", "core.fsmonitor=false", "show-ref"], cwd=str(ws), capture_output=True, text=True, check=True
                 ).stdout
                 files_after = {
                     p.relative_to(ws).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -1122,6 +1124,49 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                 self.assertEqual(refs_after, refs_before)
                 self.assertEqual(files_after, files_before)
                 self.assertTrue(led.verify_chain()["ok"])
+
+                # 10b. Truthful staged/unstaged git status parity with real git + explicit fail-closed on packed/incomplete state
+                # Create committed tracked.txt, edit + stage -> must report 'M  tracked.txt' (exact parity with git status --short)
+                (ws / "tracked.txt").write_text("v1\n", encoding="utf-8")
+                subprocess.run(["git", "-c", "core.fsmonitor=false", "add", "tracked.txt"], cwd=str(ws), check=True)
+                subprocess.run(["git", "-c", "core.fsmonitor=false", "commit", "-q", "-m", "add tracked"], cwd=str(ws), check=True)
+                # Edit tracked.txt and stage it (M  tracked.txt)
+                (ws / "tracked.txt").write_text("v2\n", encoding="utf-8")
+                subprocess.run(["git", "-c", "core.fsmonitor=false", "add", "tracked.txt"], cwd=str(ws), check=True)
+                # Also stage a brand-new file (A  staged_new.txt) and leave an unstaged same-length edit on README.md
+                (ws / "staged_new.txt").write_text("new\n", encoding="utf-8")
+                subprocess.run(["git", "-c", "core.fsmonitor=false", "add", "staged_new.txt"], cwd=str(ws), check=True)
+                (ws / "README.md").write_text("HELLO clean repo\n", encoding="utf-8")
+                real_git_st = subprocess.run(
+                    ["git", "-c", "core.fsmonitor=false", "status", "--short"],
+                    cwd=str(ws),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+                with mock.patch("ledger_neuron_lens_gate.subprocess.run") as spy_st:
+                    r_st_parity = disp.dispatch(
+                        case_id="disp_git_status_staged_parity",
+                        domain="skill_supply_chain",
+                        proposal={"action": "exec_command", "command": "git status --short"},
+                    )
+                    spy_st.assert_not_called()
+                self.assertTrue(r_st_parity.executed, r_st_parity.stderr)
+                self.assertIn("M  tracked.txt\n", r_st_parity.stdout)
+                self.assertIn("A  staged_new.txt\n", r_st_parity.stdout)
+                self.assertIn(" M README.md\n", r_st_parity.stdout)
+                self.assertEqual(sorted(r_st_parity.stdout.splitlines()), sorted(real_git_st.splitlines()))
+                self.assertFalse((ws / "hostile_pwned").exists())
+
+                # Fail closed when repo objects are packed (cannot faithfully reconstruct HEAD tree from loose objects)
+                subprocess.run(["git", "-c", "core.fsmonitor=false", "gc", "-q", "--aggressive"], cwd=str(ws), check=True)
+                r_packed = disp.dispatch(
+                    case_id="disp_git_status_packed_failclosed",
+                    domain="skill_supply_chain",
+                    proposal={"action": "exec_command", "command": "git status --short"},
+                )
+                self.assertFalse(r_packed.executed)
+                self.assertEqual(r_packed.refusal_reason, "CONFINED_GIT_INSPECT_FAILED")
 
                 # 11. verify_host_receipt refuses mismatched metadata between host_receipts and ledger_events
                 target_rid = r_cat.decision.receipt_id
