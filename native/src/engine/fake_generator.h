@@ -62,7 +62,26 @@ class FakeGenerator final : public model::Generator {
                          bool allow_last_full = true);
 
   std::string model_id() const override { return model_id_; }
-  int max_model_len() const override { return max_model_len_; }
+  int max_model_len() const override {
+    return elastic_kv_enabled_ ? std::max(dense_max_model_len_, elastic_max_model_len_) : max_model_len_;
+  }
+  bool elastic_kv_enabled() const override { return elastic_kv_enabled_; }
+  int dense_max_model_len() const override { return elastic_kv_enabled_ ? dense_max_model_len_ : max_model_len_; }
+  model::ElasticKvAdmission check_kv_admission(int prompt_tokens, int max_new_tokens = 1) const override {
+    const std::uint64_t avail =
+        mock_available_host_ram_bytes_.value_or(model::detect_available_host_ram_bytes());
+    return model::evaluate_elastic_kv_admission(prompt_tokens, dense_max_model_len(), max_model_len(),
+                                                /*strict_dense=*/!elastic_kv_enabled_, elastic_kv_enabled_, avail,
+                                                /*reserve_tokens=*/0, /*prefill_chunk=*/3072, max_new_tokens);
+  }
+  void configure_elastic_kv(bool enabled, int dense_max_ctx, int elastic_max_ctx = model::kElasticKvDefaultMaxCtx,
+                            std::optional<std::uint64_t> mock_available_host_ram_bytes = std::nullopt) {
+    elastic_kv_enabled_ = enabled;
+    dense_max_model_len_ = dense_max_ctx;
+    elastic_max_model_len_ = elastic_max_ctx;
+    mock_available_host_ram_bytes_ = mock_available_host_ram_bytes;
+    if (!enabled) max_model_len_ = dense_max_ctx;
+  }
   int loop_passes() const override { return loop_passes_; }
   model::LoopCdMode loopcd_mode() const override { return loopcd_mode_; }
   void set_loopcd_mode(model::LoopCdMode mode) { loopcd_mode_ = mode; }
@@ -134,6 +153,10 @@ class FakeGenerator final : public model::Generator {
   std::string model_id_;
   std::string model_family_ = "inkling2";
   int max_model_len_;
+  bool elastic_kv_enabled_ = false;
+  int dense_max_model_len_ = 0;
+  int elastic_max_model_len_ = model::kElasticKvDefaultMaxCtx;
+  std::optional<std::uint64_t> mock_available_host_ram_bytes_;
   int loop_passes_;
   model::LoopCdMode loopcd_mode_ = model::LoopCdMode::Off;
   bool supports_images_ = true;

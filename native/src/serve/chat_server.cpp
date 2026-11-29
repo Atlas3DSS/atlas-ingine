@@ -173,10 +173,15 @@ struct StreamState {
 }  // namespace
 
 ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt, ServerOptions options)
-    : fmt_(fmt),
+    : generator_(generator),
+      fmt_(fmt),
       model_id_(options.model_id.empty() ? generator.model_id() : options.model_id),
       model_family_(generator.model_family()),
       max_model_len_(options.max_model_len ? options.max_model_len : generator.max_model_len()),
+      dense_max_model_len_(options.max_model_len ? std::min(options.max_model_len, generator.dense_max_model_len())
+                                                 : generator.dense_max_model_len()),
+      elastic_kv_enabled_(generator.elastic_kv_enabled() && max_model_len_ > dense_max_model_len_),
+      server_kv_mode_(elastic_kv_enabled_ ? "elastic-arm3" : "dense"),
       kv_cache_mode_(generator.kv_cache_mode()),
       supported_kv_cache_modes_(generator.supported_kv_cache_modes()),
       loop_passes_(generator.loop_passes()),
@@ -233,10 +238,10 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       throw std::invalid_argument("warm_start_namespace requires cache_namespace_header to be configured");
     }
     const text::RenderedPrompt rendered = fmt_.render_system_prefix(options.warm_start_prompt);
-    if (int(rendered.ids.size()) >= max_model_len_) {
+    if (int(rendered.ids.size()) >= dense_max_model_len_) {
       throw std::invalid_argument("warm-start system prompt has " + std::to_string(rendered.ids.size()) +
                                   " tokens; leaves no generation room within max_model_len " +
-                                  std::to_string(max_model_len_));
+                                  std::to_string(dense_max_model_len_));
     }
     model::Sampling ws_sampling = sampling_defaults_;
     if (personas_) {
@@ -291,6 +296,10 @@ Json ChatServer::model_card() const {
             {"owned_by", "ingine"},
             {"model_family", model_family_},
             {"max_model_len", max_model_len_},
+            {"dense_max_model_len", dense_max_model_len_},
+            {"elastic_kv_enabled", elastic_kv_enabled_},
+            {"elastic_kv_mode", server_kv_mode_},
+            {"elastic_repulsor_enabled", model::kElasticKvRepulsorDefaultEnabled},
             {"kv_cache_mode", model::to_string(kv_cache_mode_)},
             {"supported_kv_cache_modes", supported_kv_cache_modes_json()},
             {"kv_cache_mode_mutable", false},
@@ -365,12 +374,18 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
   const std::string path = route_path(req);
   if (path == "/health") {
     const engine::SchedulerStats st = scheduler_.stats();
+    res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
     Json health{{"status", "ok"},
                 {"model", model_id_},
                 {"model_family", model_family_},
+                {"max_model_len", max_model_len_},
+                {"dense_max_model_len", dense_max_model_len_},
+                {"elastic_kv_enabled", elastic_kv_enabled_},
+                {"elastic_kv_mode", server_kv_mode_},
+                {"elastic_repulsor_enabled", model::kElasticKvRepulsorDefaultEnabled},
                 {"kv_cache_mode", model::to_string(kv_cache_mode_)},
                 {"supported_kv_cache_modes", supported_kv_cache_modes_json()},
                 {"kv_cache_mode_mutable", false},
@@ -425,12 +440,14 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     }
     send_json(res, 200, health);
   } else if (path == "/v1/models") {
+    res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
     if (tandem_.enabled) res.set_header("X-Ingine-Mode", "tandem-array");
     send_json(res, 200, Json{{"object", "list"}, {"data", Json::array({model_card()})}});
   } else if (path == "/v1/models/" + model_id_) {
+    res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
@@ -478,7 +495,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       }
       if (!body.is_object()) throw BadRequest("request body must be a JSON object");
       EmbeddingParseOptions popts;
-      popts.max_model_len = max_model_len_;
+      popts.max_model_len = dense_max_model_len_;
       popts.embedding_dim = embedding_dim_;
       popts.tap_embedding_dim = tap_embedding_dim_;
       popts.num_tap_layers = num_tap_layers_;
@@ -567,6 +584,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
                                         /*require_max_tokens=*/is_anthropic);
     }
     if (is_anthropic_count) {
+      res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
       res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
       res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
       send_json(res, 200, Json{{"input_tokens", int(request.prompt_ids.size())}});
@@ -582,18 +600,33 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       throw BadRequest("unknown persona '" + request.persona_name + "' (no --persona-spec loaded)", "persona");
     }
   } catch (const BadRequest& e) {
+    res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     fail_post(e.status, e.what(), e.param);
     return;
   } catch (const text::ChatError& e) {
+    res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     fail_post(400, e.what(), e.param);
     return;
   }
-  if (is_anthropic) complete_anthropic(req, res, std::move(request));
-  else if (tandem_.enabled) complete_tandem(req, res, std::move(parsed_body), std::move(request), effective_tandem_policy);
-  else complete(req, res, std::move(request));
+  const model::ElasticKvAdmission kv_adm =
+      generator_.check_kv_admission(int(request.prompt_ids.size()), request.max_new_tokens);
+  res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
+  if (kv_adm.decision == model::ElasticKvDecision::Refuse) {
+    engine::server_log().warn("elastic-kv refused upfront: {}", kv_adm.error);
+    fail_post(400, kv_adm.error, "messages");
+    return;
+  }
+  if (kv_adm.decision == model::ElasticKvDecision::AllowWarn && !kv_adm.warning.empty()) {
+    engine::server_log().warn("{}", kv_adm.warning);
+    res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
+  }
+  if (is_anthropic) complete_anthropic(req, res, std::move(request), kv_adm);
+  else if (tandem_.enabled) complete_tandem(req, res, std::move(parsed_body), std::move(request), effective_tandem_policy, kv_adm);
+  else complete(req, res, std::move(request), kv_adm);
 }
 
-void ChatServer::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request) {
+void ChatServer::complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
+                          const model::ElasticKvAdmission& kv_adm) {
   std::string cache_namespace;
   bool bypass_prefix_cache = false;
   if (!cache_namespace_header_.empty()) {
@@ -653,6 +686,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
               {"object", "chat.completion"},
               {"created", x->created},
               {"model", model_id_},
+              {"kv_mode", kv_adm.kv_mode},
               {"kv_cache_mode", model::to_string(kv_cache_mode_)},
               {"loop_passes", loop_passes_},
               {"system_fingerprint", nullptr},
@@ -662,7 +696,10 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
                                             {"finish_reason", result.finish_reason ? Json(*result.finish_reason)
                                                                                    : Json()}}})},
               {"usage", usage(*x)}};
+    if (!kv_adm.warning.empty()) resp["kv_warning"] = kv_adm.warning;
     if (x->req.sampling.persona) resp["persona_metadata"] = persona_meta_json(*x->req.sampling.persona);
+    res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
+    if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
@@ -672,6 +709,8 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
 
   auto state = std::make_shared<StreamState>(std::move(x));
   res.set_header("Cache-Control", "no-cache");
+  res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
+  if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
   res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
   res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
   res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
@@ -728,7 +767,8 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
 }
 
 void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response& res, Json body,
-                                 ChatRequest fast_request, TandemPolicy effective_policy) {
+                                 ChatRequest fast_request, TandemPolicy effective_policy,
+                                 const model::ElasticKvAdmission& kv_adm) {
   std::string cache_namespace;
   bool bypass_prefix_cache = false;
   if (!cache_namespace_header_.empty()) {
@@ -1105,6 +1145,8 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
   auto set_common_headers = [&](httplib::Response& r, const std::string& route) {
     r.set_header("X-Ingine-Mode", "tandem-array");
     r.set_header("X-Ingine-Tandem-Route", route);
+    r.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
+    if (!kv_adm.warning.empty()) r.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
     r.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     r.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     r.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
@@ -1245,7 +1287,8 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
       });
 }
 
-void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Response& res, ChatRequest request) {
+void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Response& res, ChatRequest request,
+                                    const model::ElasticKvAdmission& kv_adm) {
   std::string cache_namespace;
   bool bypass_prefix_cache = false;
   if (!cache_namespace_header_.empty()) {
@@ -1290,6 +1333,8 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     const int cached = x->prefill_stats ? std::clamp(x->prefill_stats->reused_tokens, 0, prompt_tokens) : 0;
     const Json resp = anthropic_message_response(msg_id, model_id_, x->parser.result(), prompt_tokens,
                                                  x->parser.num_tokens(), cached);
+    res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
+    if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
@@ -1299,6 +1344,8 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
 
   auto state = std::make_shared<StreamState>(std::move(x));
   res.set_header("Cache-Control", "no-cache");
+  res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
+  if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
   res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
   res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
   res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));

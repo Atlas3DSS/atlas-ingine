@@ -191,7 +191,7 @@ int main(int argc, char** argv) {
   int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
   bool dense_fp8 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false, vision = false, atlas_6g = false,
-       loop_bf16 = false, ignore_eos = false, staggered = false, no_prefix_cache = false;
+       loop_bf16 = false, ignore_eos = false, staggered = false, no_prefix_cache = false, strict_dense = false;
   double spec_threshold = 0.8, temperature = 0.0, loopcd_omega = -1.0;
 
   ingine::serve::ArgParser ap("ingine-bench",
@@ -200,6 +200,7 @@ int main(int argc, char** argv) {
   ap.option("--backend", "{fast}", "", &backend, {"fast"});
   ap.option("--ablation", "", "", &ablation);
   ap.option("--max-ctx", "", "", &max_ctx);
+  ap.flag("--strict-dense", "disable default Arm3 2M elastic KV and enforce dense-only --max-ctx", &strict_dense);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (default 3072; 512 in offload mode / 12 GB GPUs)",
             &prefill_chunk);
   ap.option("--tokens", "", "", &tokens);
@@ -422,6 +423,7 @@ int main(int argc, char** argv) {
     options.loop_bf16 = loop_bf16;
     options.attn_requant = parsed_attn_requant;
     options.expert_swaps = expert_swaps;
+    options.strict_dense = strict_dense;
     auto gen = ingine::model::make_generator(options);
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();
     vram.mark_after_load();

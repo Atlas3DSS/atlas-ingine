@@ -66,6 +66,11 @@ class RecordingGenerator final : public Generator {
 
   std::string model_id() const override { return inner_->model_id(); }
   int max_model_len() const override { return inner_->max_model_len(); }
+  bool elastic_kv_enabled() const override { return inner_->elastic_kv_enabled(); }
+  int dense_max_model_len() const override { return inner_->dense_max_model_len(); }
+  ingine::model::ElasticKvAdmission check_kv_admission(int p, int m = 1) const override {
+    return inner_->check_kv_admission(p, m);
+  }
   bool supports_images() const override { return inner_->supports_images(); }
   bool supports_logit_masker() const override { return inner_->supports_logit_masker(); }
   std::string model_family() const override { return inner_->model_family(); }

@@ -2,6 +2,7 @@
 // scheduler, the HTTP layer and their tests build without the model; ingine_model implements make_generator.
 #pragma once
 
+#include "ingine/elastic_kv_policy.h"
 #include "ingine/persona.h"
 #include "ingine/platos_key.h"
 #include "ingine/prefix_cache.h"
@@ -205,6 +206,11 @@ struct GenerateStats {
   // not inside the reused prefix) and its time (part of prefill_seconds).
   int image_tokens = 0, images_encoded = 0;
   double vision_seconds = 0;
+  // Elastic KV mode telemetry ("dense" when prompt fits dense VRAM, "elastic-arm3" when Arm3 overflow engaged).
+  std::string kv_mode = "dense";
+  std::string kv_warning;
+  std::uint64_t elastic_parked_ram_bytes = 0;
+  int elastic_compactions = 0;
 };
 
 using PrefillCallback = std::function<void(const GenerateStats&)>;
@@ -301,6 +307,11 @@ struct RuntimeOptions {
   // Empty uses default single-GPU device 0; split_layer == 0 auto-balances across devices using live cudaMemGetInfo().
   std::vector<int> device_ids;
   int split_layer = 0;
+  // Zero-flag Arm3 elastic KV (default ON for Inkling-2-Mini B=1 up to 2M tokens; Repulsor strictly OFF).
+  // strict_dense=true (--strict-dense) opts out and enforces dense-only max_ctx.
+  bool strict_dense = false;
+  int elastic_max_ctx = kElasticKvDefaultMaxCtx;
+  int elastic_host_ram_cap_gib = 0;  // 0 => auto-derived from live MemAvailable (<=80% admission gate)
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {
@@ -422,7 +433,15 @@ class Generator {
  public:
   virtual ~Generator() = default;
   virtual std::string model_id() const = 0;  // "inkling-2-mini-abliterated" with an ablation, else "inkling-2-mini"
-  virtual int max_model_len() const = 0;     // = max_ctx
+  virtual int max_model_len() const = 0;     // = max_ctx (or elastic 2M ceiling when elastic_kv_enabled())
+  // Zero-flag elastic KV (Arm3) capabilities and upfront host-RAM admission check.
+  virtual bool elastic_kv_enabled() const { return false; }
+  virtual int dense_max_model_len() const { return max_model_len(); }
+  virtual ElasticKvAdmission check_kv_admission(int prompt_tokens, int /*max_new_tokens*/ = 1) const {
+    return evaluate_elastic_kv_admission(prompt_tokens, dense_max_model_len(), max_model_len(),
+                                         /*strict_dense=*/!elastic_kv_enabled(), elastic_kv_enabled(),
+                                         /*available_host_ram_bytes=*/0, /*reserve_tokens=*/0);
+  }
   // One request at a time. Emits sampled tokens in order through on_tokens (a speculative round emits several);
   // stops after a token in stop_ids, after max_new_tokens, or when on_tokens returns false (cancel).
   // Throws std::invalid_argument when the prompt does not fit max_ctx (reserve as engine.py does).

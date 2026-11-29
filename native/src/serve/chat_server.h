@@ -71,19 +71,25 @@ class ChatServer {
   void register_routes();
   void handle_get(const httplib::Request& req, httplib::Response& res);
   void handle_post(const httplib::Request& req, httplib::Response& res);
-  void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request);
+  void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
+                const model::ElasticKvAdmission& kv_adm);
   void complete_tandem(const httplib::Request& req, httplib::Response& res, Json body, ChatRequest fast_request,
-                       TandemPolicy effective_policy);
-  void complete_anthropic(const httplib::Request& req, httplib::Response& res, ChatRequest request);
+                       TandemPolicy effective_policy, const model::ElasticKvAdmission& kv_adm);
+  void complete_anthropic(const httplib::Request& req, httplib::Response& res, ChatRequest request,
+                          const model::ElasticKvAdmission& kv_adm);
   void complete_embedding(const httplib::Request& req, httplib::Response& res, ParsedEmbeddingRequest request);
   Json model_card() const;
   Json supported_kv_cache_modes_json() const;
   Json personas_list() const;
 
+  model::Generator& generator_;
   const text::ChatFormat& fmt_;
   const std::string model_id_;
   const std::string model_family_;
   const int max_model_len_;
+  const int dense_max_model_len_;
+  const bool elastic_kv_enabled_;
+  const std::string server_kv_mode_;
   const model::KvCacheMode kv_cache_mode_;
   const std::vector<model::KvCacheMode> supported_kv_cache_modes_;
   const int loop_passes_;
