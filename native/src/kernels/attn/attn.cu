@@ -88,6 +88,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
@@ -699,8 +700,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
         }
     }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    // dependents (proj_conv) may launch now: their weight stream queues behind this block's K/V requests
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    // dependents (proj_conv) may launch now: their weight stream queues behind this block's K/V requests.
+    // For split M > 1, stage2 is the immediate consumer on the stream (without PDL), so skip early trigger.
+    if constexpr (!SPLIT || M == 1) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
 #endif
 
     // ---- q and rel post-processing, once per block. q: one warp per row (lane = 4 dims); rel: one
@@ -1745,33 +1749,77 @@ struct Kernel {
     KernelFn fn_stage2;
     int M;
     size_t smem;
+    bool use_cluster;
 };
+
+bool force_no_cluster_attn() {
+    static const bool v = [] {
+        const char* a = std::getenv("INGINE_FORCE_NO_CLUSTER_ATTN");
+        const int cap = current_test_max_cluster_size();
+        return (a && a[0] == '1') || (cap > 0 && cap < CS);
+    }();
+    return v;
+}
+
+bool probe_cluster16_supported(KernelFn fn_cluster, size_t smem_bytes) {
+    if (current_sm_major() < 9 || force_no_cluster_attn()) return false;
+    if (cudaFuncSetAttribute(fn_cluster, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    if (cudaFuncSetAttribute(fn_cluster, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem_bytes)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeClusterDimension;
+    attr.val.clusterDim.x = CS;
+    attr.val.clusterDim.y = 1;
+    attr.val.clusterDim.z = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(CS, HKV);
+    cfg.blockDim = dim3(NT);
+    cfg.dynamicSmemBytes = smem_bytes;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    int max_clusters = 0;
+    if (cudaOccupancyMaxActiveClusters(&max_clusters, fn_cluster, &cfg) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return max_clusters > 0;
+}
 
 template <int M, bool FULL, bool F8, bool Q4 = false>
 Kernel kernel_of() {
-    static std::atomic<uint32_t> attr_done{0};
+    static std::atomic<uint32_t> probed_mask{0};
+    static std::atomic<uint32_t> cluster_mask{0};
+    static std::atomic<uint32_t> split_attr_done{0};
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     const uint32_t bit = 1u << (dev & 31);
-    if (current_sm_major() >= 9) {
-        const KernelFn f = attn_decode_kernel<M, FULL, F8, false, Q4>;
-        if (!(attr_done.load(std::memory_order_acquire) & bit)) {
-            CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
-            CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8, Q4>::BYTES)));
-            attr_done.fetch_or(bit, std::memory_order_release);
+
+    const KernelFn f_cluster = attn_decode_kernel<M, FULL, F8, false, Q4>;
+    if (!(probed_mask.load(std::memory_order_acquire) & bit)) {
+        if (probe_cluster16_supported(f_cluster, Smem<M, F8, Q4>::BYTES)) {
+            cluster_mask.fetch_or(bit, std::memory_order_release);
         }
-        return Kernel{f, nullptr, M, Smem<M, F8, Q4>::BYTES};
-    } else {
-        const KernelFn f1 = attn_decode_kernel<M, FULL, F8, true, Q4>;
-        const KernelFn f2 = (M == 1) ? nullptr : attn_decode_stage2_kernel<M, FULL, F8, Q4>;
-        if constexpr (Smem<M, F8, Q4>::BYTES > 49152) {
-            if (!(attr_done.load(std::memory_order_acquire) & bit)) {
-                CUDA_CHECK(cudaFuncSetAttribute(f1, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8, Q4>::BYTES)));
-                attr_done.fetch_or(bit, std::memory_order_release);
-            }
-        }
-        return Kernel{f1, f2, M, Smem<M, F8, Q4>::BYTES};
+        probed_mask.fetch_or(bit, std::memory_order_release);
     }
+
+    if (cluster_mask.load(std::memory_order_acquire) & bit) {
+        return Kernel{f_cluster, nullptr, M, Smem<M, F8, Q4>::BYTES, true};
+    }
+
+    const KernelFn f1 = attn_decode_kernel<M, FULL, F8, true, Q4>;
+    const KernelFn f2 = (M == 1) ? nullptr : attn_decode_stage2_kernel<M, FULL, F8, Q4>;
+    if constexpr (Smem<M, F8, Q4>::BYTES > 49152) {
+        if (!(split_attr_done.load(std::memory_order_acquire) & bit)) {
+            CUDA_CHECK(cudaFuncSetAttribute(f1, cudaFuncAttributeMaxDynamicSharedMemorySize, int(Smem<M, F8, Q4>::BYTES)));
+            split_attr_done.fetch_or(bit, std::memory_order_release);
+        }
+    }
+    return Kernel{f1, f2, M, Smem<M, F8, Q4>::BYTES, false};
 }
 
 template <int M, bool FULL, bool F8, bool Q4 = false>
@@ -1779,7 +1827,7 @@ Kernel kernel_of_low_smem() {
     static const Kernel k = [] {
         const KernelFn f1 = attn_decode_kernel<M, FULL, F8, true, Q4, true>;
         const KernelFn f2 = (M == 1) ? nullptr : attn_decode_stage2_kernel<M, FULL, F8, Q4>;
-        return Kernel{f1, f2, M, Smem<M, F8, Q4, true>::BYTES};
+        return Kernel{f1, f2, M, Smem<M, F8, Q4, true>::BYTES, false};
     }();
     return k;
 }
@@ -1825,20 +1873,29 @@ Kernel select(int M) {
     }
 }
 
-// attrs[0]: cluster of CS blocks; attrs[1]: programmatic dependent launch (SM90+ only)
+// attrs: optional cluster of CS blocks (when k.use_cluster) + programmatic dependent launch (SM90+ only)
 cudaLaunchConfig_t launch_config(const Kernel& k, cudaStream_t stream, cudaLaunchAttribute* attrs) {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(CS, HKV);
     cfg.blockDim = dim3(NT);
     cfg.dynamicSmemBytes = k.smem;
     cfg.stream = stream;
+    int nattr = 0;
+    if (k.use_cluster) {
+        attrs[nattr].id = cudaLaunchAttributeClusterDimension;
+        attrs[nattr].val.clusterDim.x = CS;
+        attrs[nattr].val.clusterDim.y = 1;
+        attrs[nattr].val.clusterDim.z = 1;
+        ++nattr;
+    }
     if (current_sm_major() >= 9) {
-        attrs[0].id = cudaLaunchAttributeClusterDimension;
-        attrs[0].val.clusterDim.x = CS, attrs[0].val.clusterDim.y = 1, attrs[0].val.clusterDim.z = 1;
-        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        attrs[nattr].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[nattr].val.programmaticStreamSerializationAllowed = 1;
+        ++nattr;
+    }
+    if (nattr > 0) {
         cfg.attrs = attrs;
-        cfg.numAttrs = 2;
+        cfg.numAttrs = nattr;
     }
     return cfg;
 }
@@ -1853,13 +1910,17 @@ std::size_t workspace_bytes(int max_m) {
 int max_active_clusters(int M, int window) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
     if (current_sm_major() < 9) return HKV;
-    // the FP8 variants have the same launch shape, shared memory and register cap (launch bounds)
+    // the FP8/Q4 variants have the same launch shape, shared memory and register cap (launch bounds)
     const Kernel k = window == 0 ? select<true>(M) : select<false>(M);
+    if (!k.use_cluster) return 0;
     cudaLaunchAttribute attrs[2];
     cudaLaunchConfig_t cfg = launch_config(k, nullptr, attrs);
     cfg.numAttrs = 1;  // occupancy: the cluster shape only
     int n = 0;
-    CUDA_CHECK(cudaOccupancyMaxActiveClusters(&n, k.fn, &cfg));
+    if (cudaOccupancyMaxActiveClusters(&n, k.fn, &cfg) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
     return n;
 }
 

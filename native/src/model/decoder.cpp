@@ -57,6 +57,8 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, Loo
       loopcd_mode_(loopcd_mode),
       loopcd_omega_(loopcd_omega),
       attn_ws_(attn::workspace_bytes(8)),
+      gates_ws_(dense::message_gates_workspace_bytes()),
+      router_ws_(dense::router_workspace_bytes()),
       moe_down_ws_(std::max<std::size_t>(std::size_t(8) * TOP_K * HIDDEN * 2, moe::kDp4aScratchBytes)) {
   for (const Layer& layer : w_.layers) {
     if (static_cast<int>(layer.experts.w13_fmt) > 5 || static_cast<int>(layer.experts.w2_fmt) > 5) {
@@ -64,7 +66,9 @@ Decoder::Decoder(const Weights& w, const Ablation& abl, State& st, bool pdl, Loo
           "Decoder: GGUF expert formats require batched (wgemm) decode (--max-batch > 1 or TP > 1)");
     }
   }
-  attn_ws_.fill(0);  // zeroed once; the kernel resets its counter itself
+  attn_ws_.fill(0);    // zeroed once; the kernel resets its counter itself
+  gates_ws_.fill(0);   // zeroed once; the fallback kernel resets its counters itself
+  router_ws_.fill(0);  // zeroed once; the fallback kernel resets its counter itself
   segments_[0] = upload_ints(proj_layout(false, true));
   segments_[1] = upload_ints(proj_layout(false, false));
   full_segments_ = upload_ints(proj_layout(true, false));
@@ -219,7 +223,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       dense::message_gates(f32p(b.mixf), !layer.full, f32p(b.msgs), 3, m,
                            static_cast<const ActT*>(layer.qkv_gate_down.data), layer.qkv_gate_forget16.data,
                            layer.qkv_gate_gain16.data, false, f32p(layer.attn_norm3), bf16m(b.xin), nullptr, pdl,
-                           stream);
+                           stream, gates_ws_.p, gates_ws_.bytes);
     // ---- attention
     const bool single = !layer.full && !msgs;
     const DeviceBuffer& seg = layer.full ? full_segments_ : segments_[single ? 0 : 1];
@@ -306,14 +310,15 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       dense::message_gates(f32p(b.mixm), false, f32p(b.msgs) + 3 * slab, 1, m,
                            static_cast<const ActT*>(layer.mlp1_gate_down.data), layer.mlp1_gate_forget16.data,
                            layer.mlp1_gate_gain16.data, false, f32p(layer.mlp_norm1), bf16m(b.xm), nullptr, pdl,
-                           stream);
+                           stream, gates_ws_.p, gates_ws_.bytes);
     if (hooks) {
       dense::tap_ffn_inp(bf16m(b.xm), m, &hooks->ffn_inp_tap[v], pos, 0, stream);
       dense::router_hooked(bf16m(b.xm), m, layer.router_bf16.data, false, f32p(layer.router_bias),
-                           static_cast<int*>(b.idx.data), f32m(b.wts), &hooks->router[v], pos, false, stream);
+                           static_cast<int*>(b.idx.data), f32m(b.wts), &hooks->router[v], pos, false, stream,
+                           router_ws_.p, router_ws_.bytes);
     } else {
       dense::router(bf16m(b.xm), m, layer.router_bf16.data, false, f32p(layer.router_bias),
-                    static_cast<int*>(b.idx.data), f32m(b.wts), pdl, stream);
+                    static_cast<int*>(b.idx.data), f32m(b.wts), pdl, stream, router_ws_.p, router_ws_.bytes);
     }
     const Experts& ex = layer.experts;
     const moe::Format fmt13 = static_cast<moe::Format>(static_cast<int>(ex.w13_fmt));

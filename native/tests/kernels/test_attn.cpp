@@ -409,6 +409,8 @@ std::vector<int64_t> ring(const std::string& kind, int& p0) {
 int main() {
   if (skip_without_gpu()) return kSkip;
   INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&g_stream, cudaStreamNonBlocking));
+  std::printf("attn capability: sm=%d max_active_clusters(M=1,full)=%d (M=8,full)=%d\n",
+              ingine::current_sm_version(), attn::max_active_clusters(1, 0), attn::max_active_clusters(8, 0));
   Rng rng(4242);
   bool ok = true;
   for (const char* kind : {"empty", "partial", "wrapped", "stale"})
