@@ -33,6 +33,7 @@
 - [START_HERE.md](START_HERE.md): plain-English guide, including a 30-second CPU-only demo that fits a toy Plato's Key
 - [TUTORIAL.md](modules/zero_gradient_omni_modal_grafting/TUTORIAL.md): shot-by-shot walkthrough
 - [CHANTLESS_AND_PLATOS_KEYS.md](docs/CHANTLESS_AND_PLATOS_KEYS.md): Chantless with Plato's Keys on YuE2-3B music, what is published and what is still in progress
+- [LORA_EXPLAINER.md](docs/LORA_EXPLAINER.md): one-page plain-English guide to LoRA cartridges and stacking (deeper references: [stacking report](docs/LORA_MANIFOLD_STACKING_REPORT.md) · [cartridge technical reference](docs/LORA_CARTRIDGE_AGENT_GUIDE.md))
 - [WORLD_MODEL_TURNAROUND.md](modules/zero_gradient_omni_modal_grafting/world_model_turnaround/WORLD_MODEL_TURNAROUND.md): 360° turnaround example
 
 ## Media and models
