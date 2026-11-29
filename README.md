@@ -1,5 +1,7 @@
 # Ingine by Atlas (Omni by Atlas)
 
+**Plain-English guides:** [Start here & Plato's Keys](START_HERE.md) · [LoRA Cartridges & Stacking (1 page)](docs/LORA_EXPLAINER.md) · [Chantless + YuE2 Music](docs/CHANTLESS_AND_PLATOS_KEYS.md) · [Full Benchmarks & Agent Reference](README_AGENTS.md)
+
 **What it is.** One local CUDA engine and a modular multimodal stack that run on your own NVIDIA GPU, with no cloud service or fees. `atlas-ingine` is a C++/CUDA server (`ingine-serve`) with an OpenAI-compatible API, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0. It serves chat and vision on ten years of cards, from the 2016 Tesla P100 to the 2025 RTX PRO 6000, 6 GB to 96 GB. Omni by Atlas adds speech, pictures, 10-second video with sound, and music, driven by the same local model. The media models need more memory than chat: video with sound has been measured down to a 12 GB card for a 5.9-second clip, and the 10-second run below used a 96 GB card.
 
 **Newly verified (28 November 2026).** Each result is given with its limit; tables and methods are in [README_AGENTS.md](README_AGENTS.md#best-verified-benchmarks-at-a-glance).
