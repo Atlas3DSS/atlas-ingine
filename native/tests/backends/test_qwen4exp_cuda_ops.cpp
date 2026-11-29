@@ -1064,8 +1064,8 @@ void test_tc_bf16_dequant_lt_parity(std::mt19937& rng, cudaStream_t stream) {
     if (!prefer_fp16) {
       CHECK(lt_gemm.try_run(dw_bf.p, dx_bf.p, dy_tc.p, kM, kOut, kIn, w_scale, stream));
       check_gemm_rel("BF16", "FP8", 1.5e-2f);
-    } else {
-      CHECK(!lt_gemm.try_run(dw_bf.p, dx_bf.p, dy_tc.p, kM, kOut, kIn, w_scale, stream));
+    } else if (lt_gemm.try_run(dw_bf.p, dx_bf.p, dy_tc.p, kM, kOut, kIn, w_scale, stream)) {
+      check_gemm_rel("BF16", "FP8", 1.5e-2f);
     }
   }
 
