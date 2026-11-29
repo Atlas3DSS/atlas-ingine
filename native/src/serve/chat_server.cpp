@@ -11,6 +11,7 @@
 #include <chrono>
 #include <ctime>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -209,7 +210,9 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       cache_namespace_header_(std::move(options.cache_namespace_header)),
       created_(std::time(nullptr)),
       scheduler_(generator, fmt.stop_ids(), options.max_queue),
-      tandem_(std::move(options.tandem)) {
+      tandem_(std::move(options.tandem)),
+      auto_scale_(std::move(options.auto_scale)) {
+  validate_auto_scale_options(auto_scale_);
   if (tandem_.enabled) {
     if (!tandem_.deep_generator || !tandem_.deep_fmt) {
       throw std::invalid_argument("ChatServer: tandem-array mode requires non-null deep_generator and deep_fmt");
@@ -438,6 +441,17 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       health["deep_running"] = dst.running;
       health["deep_active"] = dst.active;
     }
+    Json auto_scale_tiers = Json::array();
+    auto_scale_tiers.push_back(to_string(auto_scale_.local_tier));
+    if (auto_scale_.enabled) {
+      if (auto_scale_.desktop.configured()) auto_scale_tiers.push_back("desktop");
+      if (auto_scale_.home_server.configured()) auto_scale_tiers.push_back("home_server");
+      if (auto_scale_.allow_paid_dc && auto_scale_.dc.configured()) auto_scale_tiers.push_back("dc");
+    }
+    health["auto_scale"] = Json{{"enabled", auto_scale_.enabled},
+                                {"local_tier", to_string(auto_scale_.local_tier)},
+                                {"allow_paid_dc", auto_scale_.allow_paid_dc},
+                                {"configured_tiers", std::move(auto_scale_tiers)}};
     send_json(res, 200, health);
   } else if (path == "/v1/models") {
     res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
@@ -567,6 +581,75 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     }
     if (!parsed_body.is_object()) throw BadRequest("request body must be a JSON object");
     if (is_openai) {
+      if (!auto_scale_.enabled) {
+        // Strictly default-OFF privacy invariant: zero outbound HTTP calls ever.
+        res.set_header("x-ingine-tier", to_string(auto_scale_.local_tier));
+        res.set_header("x-ingine-route-reason", "auto_scale_disabled");
+      } else if (req.has_header("X-Ingine-Auto-Scale-Hop")) {
+        // Loop guard: an upstream auto-scale hop always executes locally.
+        res.set_header("x-ingine-tier", to_string(auto_scale_.local_tier));
+        res.set_header("x-ingine-route-reason", "local_upstream_hop");
+      } else {
+        // Evaluate 4-tier routing BEFORE local parse_request so prompts exceeding local max_model_len
+        // can seamlessly escalate to desktop / home_server / dc.
+        if (!parsed_body.contains("messages") || !parsed_body["messages"].is_array() ||
+            parsed_body["messages"].empty()) {
+          throw BadRequest("messages must be a non-empty array", "messages");
+        }
+        std::optional<std::string> hdr_tier;
+        if (req.has_header("X-Ingine-Target-Tier")) hdr_tier = req.get_header_value("X-Ingine-Target-Tier");
+        bool hdr_ledger = false;
+        if (req.has_header("X-Ingine-Ledger-Escalate")) {
+          const std::string v = req.get_header_value("X-Ingine-Ledger-Escalate");
+          hdr_ledger = (v == "1" || v == "true" || v == "TRUE" || v == "yes");
+        }
+        // Measure exact tokenized prompt length via local ChatFormat so prompts that exceed local
+        // max_model_len (even with low char count) escalate cleanly before local parse_request would 400.
+        int actual_prompt_tokens = -1;
+        try {
+          const ChatRequest probe =
+              parse_request(parsed_body, fmt_, std::numeric_limits<int>::max(), sampling_defaults_, image_options_,
+                            req.body, /*allow_logit_masker=*/true);
+          actual_prompt_tokens = static_cast<int>(probe.prompt_ids.size());
+        } catch (const BadRequest&) {
+        } catch (const text::ChatError&) {
+        }
+        const AutoScalePlan plan = classify_auto_scale_route(
+            parsed_body, hdr_tier, hdr_ledger, auto_scale_, max_model_len_, actual_prompt_tokens);
+        const std::vector<AutoScaleTier> chain = build_auto_scale_fallback_chain(plan.target_tier, auto_scale_);
+        const bool want_stream =
+            parsed_body.contains("stream") && parsed_body["stream"].is_boolean() && parsed_body["stream"].get<bool>();
+        std::string failures;
+        for (AutoScaleTier candidate : chain) {
+          if (candidate == auto_scale_.local_tier) break;
+          const AutoScaleEndpoint* ep = auto_scale_.endpoint_for(candidate);
+          if (!ep || !ep->configured()) continue;
+          std::string eff_reason = plan.reason;
+          if (!failures.empty()) eff_reason += ";fallback_after_" + failures;
+          else if (candidate != plan.requested_tier) eff_reason += std::string(";routed_available_") + to_string(candidate);
+          const AutoScaleForwardResult fwd = forward_chat_completion_to_tier(
+              candidate, *ep, parsed_body, want_stream, eff_reason, plan.requested_tier, res);
+          if (fwd.ok) {
+            engine::server_log().info("auto-scale: routed turn to tier={} (requested={}, reason={})",
+                                      to_string(candidate), to_string(plan.requested_tier), eff_reason);
+            return;
+          }
+          if (!failures.empty()) failures.push_back(',');
+          failures += fwd.failure_reason;
+          engine::server_log().warn("auto-scale: tier={} failed ({}); falling back",
+                                    to_string(candidate), fwd.failure_reason);
+        }
+        std::string local_reason = plan.reason;
+        if (!failures.empty()) local_reason += ";fallback_to_" + std::string(to_string(auto_scale_.local_tier)) + "_after_" + failures;
+        else if (plan.requested_tier != auto_scale_.local_tier) {
+          local_reason += ";no_remote_tier_configured_fallback_" + std::string(to_string(auto_scale_.local_tier));
+        }
+        res.set_header("x-ingine-tier", to_string(auto_scale_.local_tier));
+        res.set_header("x-ingine-route-reason", local_reason);
+        if (plan.requested_tier != auto_scale_.local_tier) {
+          res.set_header("x-ingine-requested-tier", to_string(plan.requested_tier));
+        }
+      }
       if (tandem_.enabled) {
         std::optional<std::string> hdr_policy;
         if (req.has_header("X-Ingine-Tandem-Policy")) hdr_policy = req.get_header_value("X-Ingine-Tandem-Policy");

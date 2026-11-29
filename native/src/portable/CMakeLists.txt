@@ -19,6 +19,7 @@ add_library(ingine_portable STATIC
   portable_kv_checkpoint.cpp
   portable_engine.cpp
   portable_dflash2.cpp
+  portable_generator.cpp
   ${_portable_shortlist_cpp}
 )
 ingine_internal_includes(ingine_portable)
