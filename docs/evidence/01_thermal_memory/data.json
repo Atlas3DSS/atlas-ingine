@@ -1,7 +1,7 @@
 {
   "section": "01_thermal_memory",
   "improvement": "retaining & recovering evidence beyond active GPU working set",
-  "built_utc": "2026-11-29T22:35:14Z",
+  "built_utc": "2026-11-29T22:40:47Z",
   "sources": [
     {
       "id": "S1",
@@ -4134,10 +4134,10 @@
     {
       "id": "M196",
       "label": "Four-V100 dense 5M: server process memory in host RAM (VmRSS)",
-      "value": "2.237 to 2.239",
-      "unit": "GB",
+      "value": "2.134 to 2.136",
+      "unit": "GiB",
       "source": "S49",
-      "locator": "vm_rss_kb, min and max over all samples / 1e6",
+      "locator": "vm_rss_kb, min and max over all samples / 1,048,576",
       "kind": "measured",
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
@@ -4151,10 +4151,10 @@
     {
       "id": "M197",
       "label": "Four-V100 dense 5M: server process peak memory in host RAM (VmHWM)",
-      "value": "3.117",
-      "unit": "GB",
+      "value": "2.973",
+      "unit": "GiB",
       "source": "S49",
-      "locator": "vm_hwm_kb, max over all samples / 1e6",
+      "locator": "vm_hwm_kb, max over all samples / 1,048,576",
       "kind": "measured",
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",

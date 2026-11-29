@@ -57,7 +57,7 @@ Improvement name: retaining & recovering evidence beyond active GPU working set.
 - Four-V100 dense decode at 5M (5,005,016 prompt tokens; 5 h 18 min to the first token): 4.31 tok/s (`M133`; WHOLE MODEL, MEASURED · ONE RUN)
 - Four-V100 dense prefill at 5M: 262.5 tok/s (`M191`; WHOLE MODEL, MEASURED · ONE RUN)
 - Four-V100 dense: planted codes found at 5M (three labelled records, one request; not an accuracy test): 3 of 3 codes (`M193`; WHOLE MODEL, MEASURED · ONE RUN)
-- Four-V100 dense 5M: server process memory in host RAM (VmRSS): 2.237 to 2.239 GB (`M196`; WHOLE MODEL, MEASURED · ONE RUN)
+- Four-V100 dense 5M: server process memory in host RAM (VmRSS): 2.134 to 2.136 GiB (`M196`; WHOLE MODEL, MEASURED · ONE RUN)
 - One V100 bounded-window answers at 131K / 262K / 393K / 524K / 655K, and total: 24 / 23 / 20 / 22 / 23 = 112 of 120 correct answers (`M170`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET)
 - One V100 dense answers at 131K / 262K / 393K / 524K / 655K, and total: 24 / 24 / 24 / 24 / 24 = 120 of 120 correct answers (`M171`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET)
 - One V100 bounded-window misses by question family (exact / dead-end / multi-hop): 1 / 0 / 7 missed answers of 120 (`M172`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · DEVELOPMENT QUESTION SET)
@@ -341,12 +341,12 @@ Each published file is listed with its own sha256 and the sha256 of the private 
 
 | File | sha256 published | sha256 original | Replacements | Note |
 |---|---|---|---:|---|
-| [01_thermal_memory/data.json](01_thermal_memory/data.json) | `65c0a2ce149db50b37e87a31820c4d13a57139387495e2b816dd0ba7587a0def` | `ad086c9d057aac73f1f59d146acbd28364a330b077f2a47dd7e7c4c7b22fe810` | 74 |  |
-| [01_thermal_memory/evidence_table.md](01_thermal_memory/evidence_table.md) | `5bfb831b45dd1f3e44a2c25f4079f09e3b47563b3b68e149eeae879d720506d1` | `707f6a53db1115603caad730edb35126ac0d5b91f969183a9a4995fdd2d625e1` | 74 |  |
+| [01_thermal_memory/data.json](01_thermal_memory/data.json) | `3fa08129f76aa2645e98d443b442f3365887f8e15835f4cc3a46ef4490421fd4` | `c5278d944430720f5864d35ef6deb8a26ddbe017e3fe1bc04695b89a63df6e3b` | 74 |  |
+| [01_thermal_memory/evidence_table.md](01_thermal_memory/evidence_table.md) | `735036ac7e555d041e296fad96d9eae31e84299dae61d807fd7770ffe9ac74b6` | `e2161a155225a445cc469dcb72e503024833fb8173e2cb356824a544389fdf1f` | 74 |  |
 | [01_thermal_memory/charts/a1_series_a_answers_grid.png](01_thermal_memory/charts/a1_series_a_answers_grid.png) | `673e4ec248ab200a647d710c686652d68ff46e9df3e3a384808e7fd60e853a9d` | `673e4ec248ab200a647d710c686652d68ff46e9df3e3a384808e7fd60e853a9d` | 0 |  |
 | [01_thermal_memory/charts/a2_series_c_answers_grid.png](01_thermal_memory/charts/a2_series_c_answers_grid.png) | `f8f1df54b04cda9900a484da08593aedbaa9a15b062025bbcfe9aeebec7c5f16` | `f8f1df54b04cda9900a484da08593aedbaa9a15b062025bbcfe9aeebec7c5f16` | 0 |  |
 | [01_thermal_memory/charts/b_gpu_memory_and_parked_host_ram.png](01_thermal_memory/charts/b_gpu_memory_and_parked_host_ram.png) | `84564e963ba9c7bf5ec3b9cefc94f7ea7cc405d0bb5ff2c89c146027f2c5c1c6` | `84564e963ba9c7bf5ec3b9cefc94f7ea7cc405d0bb5ff2c89c146027f2c5c1c6` | 0 |  |
-| [01_thermal_memory/charts/c_decode_by_context_length.png](01_thermal_memory/charts/c_decode_by_context_length.png) | `5a7b3da464176b3f2556404bbb2a6ed862f442d0183b5fc13cbbbabc0396bb67` | `5a7b3da464176b3f2556404bbb2a6ed862f442d0183b5fc13cbbbabc0396bb67` | 0 |  |
+| [01_thermal_memory/charts/c_decode_by_context_length.png](01_thermal_memory/charts/c_decode_by_context_length.png) | `aeb2b8bfa720ef1b99e96c4c5e74cc8d7fdf1787a2c45a56a252e4e5c789c7db` | `aeb2b8bfa720ef1b99e96c4c5e74cc8d7fdf1787a2c45a56a252e4e5c789c7db` | 0 |  |
 | [01_thermal_memory/charts/d_h256_rotation_generated_vectors.png](01_thermal_memory/charts/d_h256_rotation_generated_vectors.png) | `b72159c941db67347e776dfa454fad6fd1bdd5fb1b6e34e1b6ee4568ad2ade3f` | `b72159c941db67347e776dfa454fad6fd1bdd5fb1b6e34e1b6ee4568ad2ade3f` | 0 |  |
 | [01_thermal_memory/charts/e_one_v100_bounded_against_dense.png](01_thermal_memory/charts/e_one_v100_bounded_against_dense.png) | `5ba256b2c1a68a2de485802235f430f4d8ee8b0ca1b260b35d8708962ae0bd10` | `5ba256b2c1a68a2de485802235f430f4d8ee8b0ca1b260b35d8708962ae0bd10` | 0 |  |
 | [02_async_packing/data.json](02_async_packing/data.json) | `7179c926fad73e9ae98c3b08f88a5a3afd5d8b6de0865095961c782855a453e1` | `464ce629a72d59cd7a2ad7acef5530a8aae279f14206af3bc0d3a486ce9ba679` | 22 |  |
