@@ -1,0 +1,299 @@
+{
+  "last_node_id": 12,
+  "last_link_id": 14,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "CheckpointLoaderSimple",
+      "pos": [40, 260],
+      "size": [320, 100],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "MODEL", "type": "MODEL", "links": [5], "slot_index": 0},
+        {"name": "CLIP", "type": "CLIP", "links": [6], "slot_index": 1},
+        {"name": "VAE", "type": "VAE", "links": [13], "slot_index": 2}
+      ],
+      "properties": {"Node name for S&R": "CheckpointLoaderSimple"},
+      "widgets_values": ["sd_xl_base_1.0.safetensors"]
+    },
+    {
+      "id": 2,
+      "type": "AtlasLoRACartridgeCompressor",
+      "pos": [40, 20],
+      "size": [360, 210],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "cartridge_path", "type": "STRING", "links": null, "slot_index": 0},
+        {"name": "report", "type": "STRING", "links": null, "slot_index": 1},
+        {"name": "r1_energy_pct", "type": "FLOAT", "links": null, "slot_index": 2},
+        {"name": "r2_energy_pct", "type": "FLOAT", "links": null, "slot_index": 3},
+        {"name": "compression_ratio", "type": "FLOAT", "links": null, "slot_index": 4}
+      ],
+      "properties": {"Node name for S&R": "AtlasLoRACartridgeCompressor"},
+      "widgets_values": [
+        "example_style_a.safetensors",
+        2,
+        "fp16",
+        "fp64",
+        100.0,
+        "",
+        "atlas_cartridges",
+        ""
+      ]
+    },
+    {
+      "id": 3,
+      "type": "AtlasLoRAStackEntry",
+      "pos": [40, 410],
+      "size": [320, 190],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {"name": "lora_stack", "type": "ATLAS_LORA_STACK", "link": null}
+      ],
+      "outputs": [
+        {"name": "lora_stack", "type": "ATLAS_LORA_STACK", "links": [1], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "AtlasLoRAStackEntry"},
+      "widgets_values": [
+        "example_style_a.safetensors",
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        ""
+      ]
+    },
+    {
+      "id": 4,
+      "type": "AtlasLoRAStackEntry",
+      "pos": [40, 640],
+      "size": [320, 190],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {"name": "lora_stack", "type": "ATLAS_LORA_STACK", "link": 1}
+      ],
+      "outputs": [
+        {"name": "lora_stack", "type": "ATLAS_LORA_STACK", "links": [2], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "AtlasLoRAStackEntry"},
+      "widgets_values": [
+        "example_style_b.safetensors",
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        ""
+      ]
+    },
+    {
+      "id": 5,
+      "type": "AtlasLoRAManifoldInspector",
+      "pos": [420, 420],
+      "size": [360, 340],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {"name": "lora_stack", "type": "ATLAS_LORA_STACK", "link": 2}
+      ],
+      "outputs": [
+        {"name": "lora_stack", "type": "ATLAS_LORA_STACK", "links": [4], "slot_index": 0},
+        {"name": "report", "type": "STRING", "links": null, "slot_index": 1},
+        {"name": "overlap_json", "type": "STRING", "links": null, "slot_index": 2},
+        {"name": "has_collision", "type": "BOOLEAN", "links": null, "slot_index": 3},
+        {"name": "has_norm_dominance", "type": "BOOLEAN", "links": null, "slot_index": 4}
+      ],
+      "properties": {"Node name for S&R": "AtlasLoRAManifoldInspector"},
+      "widgets_values": [
+        0.25,
+        3.0,
+        "fp64",
+        "None",
+        1.0,
+        "None",
+        1.0,
+        "None",
+        1.0,
+        "None",
+        1.0,
+        "",
+        false
+      ]
+    },
+    {
+      "id": 6,
+      "type": "AtlasLoRAManifoldStacker",
+      "pos": [840, 260],
+      "size": [380, 460],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 5},
+        {"name": "clip", "type": "CLIP", "link": 6},
+        {"name": "lora_stack", "type": "ATLAS_LORA_STACK", "link": 4}
+      ],
+      "outputs": [
+        {"name": "model", "type": "MODEL", "links": [7], "slot_index": 0},
+        {"name": "clip", "type": "CLIP", "links": [8, 9], "slot_index": 1},
+        {"name": "report", "type": "STRING", "links": null, "slot_index": 2},
+        {"name": "total_norm", "type": "FLOAT", "links": null, "slot_index": 3}
+      ],
+      "properties": {"Node name for S&R": "AtlasLoRAManifoldStacker"},
+      "widgets_values": [
+        2.6,
+        "greedy_low_overlap",
+        0,
+        0.25,
+        "off",
+        "off",
+        103951,
+        "None",
+        1.0,
+        "None",
+        1.0,
+        "None",
+        1.0,
+        "None",
+        1.0,
+        "",
+        false,
+        false,
+        "fp64"
+      ]
+    },
+    {
+      "id": 7,
+      "type": "CLIPTextEncode",
+      "pos": [1280, 140],
+      "size": [360, 140],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {"name": "clip", "type": "CLIP", "link": 8}
+      ],
+      "outputs": [
+        {"name": "CONDITIONING", "type": "CONDITIONING", "links": [10], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "CLIPTextEncode"},
+      "widgets_values": ["A brass watchmaker bench lit by a warm oil lantern, detailed photography"]
+    },
+    {
+      "id": 8,
+      "type": "CLIPTextEncode",
+      "pos": [1280, 320],
+      "size": [360, 120],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {"name": "clip", "type": "CLIP", "link": 9}
+      ],
+      "outputs": [
+        {"name": "CONDITIONING", "type": "CONDITIONING", "links": [11], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "CLIPTextEncode"},
+      "widgets_values": ["blurry, clipped highlights, artifacts"]
+    },
+    {
+      "id": 9,
+      "type": "EmptyLatentImage",
+      "pos": [1280, 480],
+      "size": [280, 110],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "LATENT", "type": "LATENT", "links": [12], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "EmptyLatentImage"},
+      "widgets_values": [1024, 1024, 1]
+    },
+    {
+      "id": 10,
+      "type": "KSampler",
+      "pos": [1700, 220],
+      "size": [315, 262],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 7},
+        {"name": "positive", "type": "CONDITIONING", "link": 10},
+        {"name": "negative", "type": "CONDITIONING", "link": 11},
+        {"name": "latent_image", "type": "LATENT", "link": 12}
+      ],
+      "outputs": [
+        {"name": "LATENT", "type": "LATENT", "links": [14], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "KSampler"},
+      "widgets_values": [103901, "fixed", 25, 7.0, "euler", "normal", 1.0]
+    },
+    {
+      "id": 11,
+      "type": "VAEDecode",
+      "pos": [2060, 260],
+      "size": [210, 46],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 14},
+        {"name": "vae", "type": "VAE", "link": 13}
+      ],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [3], "slot_index": 0}
+      ],
+      "properties": {"Node name for S&R": "VAEDecode"}
+    },
+    {
+      "id": 12,
+      "type": "SaveImage",
+      "pos": [2310, 240],
+      "size": [300, 320],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": 3}
+      ],
+      "outputs": [],
+      "properties": {"Node name for S&R": "SaveImage"},
+      "widgets_values": ["atlas_lora_manifold"]
+    }
+  ],
+  "links": [
+    [1, 3, 0, 4, 0, "ATLAS_LORA_STACK"],
+    [2, 4, 0, 5, 0, "ATLAS_LORA_STACK"],
+    [3, 11, 0, 12, 0, "IMAGE"],
+    [4, 5, 0, 6, 2, "ATLAS_LORA_STACK"],
+    [5, 1, 0, 6, 0, "MODEL"],
+    [6, 1, 1, 6, 1, "CLIP"],
+    [7, 6, 0, 10, 0, "MODEL"],
+    [8, 6, 1, 7, 0, "CLIP"],
+    [9, 6, 1, 8, 0, "CLIP"],
+    [10, 7, 0, 10, 1, "CONDITIONING"],
+    [11, 8, 0, 10, 2, "CONDITIONING"],
+    [12, 9, 0, 10, 3, "LATENT"],
+    [13, 1, 2, 11, 1, "VAE"],
+    [14, 10, 0, 11, 0, "LATENT"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}
