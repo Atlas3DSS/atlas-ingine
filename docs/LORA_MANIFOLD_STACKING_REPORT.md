@@ -1,4 +1,4 @@
-# LoRA Cartridge Stacking Limits and Blend-Space Geometry (Stage 1 + Stage 2 Exploratory Pilot)
+# LoRA Cartridge Stacking Limits and Blend-Space Geometry (Stage 1 + Stage 2 + Stage 2b Exploratory Study)
 
 Date: 2026-11-28.
 
@@ -118,7 +118,62 @@ Scoped strictly to scheduler-matched 8-step accelerator fidelity (`CFG = 2`), no
 
 - `C2_band_routed_dose` (`surv = 0.889 / 0.195`, gain `2.042`) beat `C2_naive` on `SigLIP2` in `3/4` prompts (`P0 +0.0311` vs `+0.0277`, `P1 +0.0187` vs `-0.0049`, `P2 +0.0236` vs `+0.0471`, `P3 +0.0343` vs `+0.0060`) and cut artifact noise from `0.0965` to `0.0679`.
 - `C2_omc_disjoint_dose` also beat `C2_naive` on `3/4` prompts (`P0 +0.0414`, `P1 +0.0090`, `P2 +0.0523`, `P3 -0.0028`) and achieved the lowest clipping (`0.22335`) and lowest Laplacian ringing (`761.1`).
-- **Causality limit:** Stage 2 did not run a `C2` inverted-band placebo (`down+mid -> TCD`, `up -> LCM`). Isolating atlas-specific layer causality on `C2` — together with higher-dose (`w = 2.0–3.0`) slider calibration on fresh evaluation prompts and true per-step dynamic Algorithm 2 OMC vs matched static Bernoulli masks — is scoped to Stage 2b.
+- **Causality limit:** Stage 2 did not run a `C2` inverted-band placebo (`down+mid -> TCD`, `up -> LCM`). Isolating atlas-specific layer causality on `C2` — together with higher-dose (`w = 2.0–3.0`) slider calibration on fresh evaluation prompts and true per-step dynamic Algorithm 2 OMC vs matched static Bernoulli masks — was executed in Stage 2b below.
+
+---
+
+## Stage 2b: Frozen exploratory follow-up (`C2` inverted placebo, 4 solo controls, Algorithm 2 dynamic vs static OMC, `k = 8` isolation, and `w = 2, 3` calibration)
+
+Four-prompt exploratory follow-up on the same RTX 3090, SDXL-1.0 checkpoint, unmodified `rank2_all_fp16` cartridges, deterministic schedules, and FP32 `DINOv3-ViT-L` scorer (`14/14` CPU tests pass; `80` new + `48` reused = `128` PNGs with all `128` SHA-256 hashes and raw-PNG clipping rates independently verified within `5e-7`; `0` non-finite values). Reused Stage 2 stock baselines (`A_base_k0`, `C2_base_8step`) matched bit-exact on `P0` (`max_abs_pixel_diff = 0`). PNG hashes were collected at save time before calibration scoring; the combined `128`-record manifest (`stage2b_generation_manifest.json`) was persisted after solo calibration and before final `128`-image scoring.
+
+### 1. `C2` (`TCD-SDXL + LCM-SDXL`, `P0–P3`): Atlas vs inverted-band placebo and 4 solo controls
+
+Scoped strictly to accelerator fidelity on four fixed prompts (`P0–P3`), not dual-style composition. Both `C2_band_routed_dose` (`unet_down+mid -> LCM`, `unet_up -> TCD`) and `C2_inverted_band_placebo_dose` (`unet_down+mid -> TCD`, `unet_up -> LCM`, surviving energy `0.1109 / 0.8046`, gain `1.3604`) share the exact intended norm `6.719517` (realized FP16 norms `6.723648` atlas and `6.722982` inverted). Alongside the matched 8-step Euler `CFG = 2` controls (`8` UNet calls × CFG batch `2` = `16` UNet forward sample evaluations), two practical native-scheduler solo controls ran the authors' 4-step `CFG = 0` recipes on the compressed `rank2_all_fp16` cartridges (`4` UNet calls × CFG batch `1` = `4` UNet sample evaluations — reporting sample evaluation counts, not a measured wall-clock latency or monetary ratio).
+
+![Stage 2b C2 (TCD+LCM): 4 solo controls vs naive, atlas band-routed, inverted-band placebo, and Algorithm 2 static/dynamic OMC](media/lora_manifold/stage2b_contact_c2_and_omc.png)
+
+| `C2` Arm (`P0–P3`) | Schedule & UNet sample evals | Clipped RGB frac (lower better) | `SigLIP2` prompt (4-prompt mean) | Artifact noise probe | `DINO(TCD_E / LCM_E)` |
+|---|---|---:|---:|---:|---:|
+| `C2_solo_lcm_native_4step` | `LCMScheduler` `4s CFG=0` (`4×1 = 4`) | `0.00587` | `0.19452` | `0.06634` | `0.7299 / 0.7248` |
+| `C2_solo_i` (`Solo TCD`) | `Euler` `8s CFG=2` (`8×2 = 16`) | `0.02665` | `0.21645` | `0.06215` | `1.0000 / 0.7921` |
+| `C2_solo_j` (`Solo LCM`) | `Euler` `8s CFG=2` (`8×2 = 16`) | `0.17546` | `0.19478` | `0.08759` | `0.7921 / 1.0000` |
+| `C2_solo_tcd_native_4step` | `TCDScheduler` `4s CFG=0 eta=0.3` (`4×1 = 4`) | `0.55784` | `-0.07165` | `0.17861` | `0.0621 / 0.0930` |
+| `C2_naive` | `Euler` `8s CFG=2` (`8×2 = 16`) | `0.30852` | `0.20655` | `0.09651` | `0.7115 / 0.8575` |
+| `C2_band_routed_dose` (atlas) | `Euler` `8s CFG=2` (`8×2 = 16`) | `0.23988` | `0.21448` | `0.06794` | `0.7670 / 0.7881` |
+| `C2_inverted_band_placebo_dose` | `Euler` `8s CFG=2` (`8×2 = 16`) | `0.26257` | `0.19421` | `0.10238` | `0.7569 / 0.8513` |
+| `C2_omc_alg2_static` (`s103951 / s103952`) | `Euler` `8s CFG=2` (`8×2 = 16`) | `0.24509` (`0.22490 / 0.26529`) | `0.20297` (`0.20384 / 0.20210`) | `0.09348` | `0.7233 / 0.8274` |
+| `C2_omc_alg2_dynamic` (`s103951 / s103952`) | `Euler` `8s CFG=2` (`8×2 = 16`) | `0.24737` (`0.21654 / 0.27819`) | `0.20538` (`0.20536 / 0.20540`) | `0.09337` | `0.7233 / 0.8369` |
+| `C2_omc_disjoint_dose_stage2_legacy` *(separate)* | `Euler` `8s CFG=2` (`8×2 = 16`) | `0.22335` | `0.21251` | `0.09035` | `0.7914 / 0.8742` |
+
+- **Atlas minus inverted placebo:** `-2.27` clipping percentage points on average (`-0.02269`), improving `2/4` prompts (`P0 +0.04582`, `P1 +0.10353`, `P2 -0.14811`, `P3 -0.09198`); `+0.02027` `SigLIP2` (`3/4`); `-0.03444` artifact noise (`4/4`). Inverted dropped below naive on `SigLIP2` (`-0.01234`, `0/4` higher) and artifact noise (`+0.00588`).
+- **Practical comparison against solos:** Both atlas and inverted mixtures clipped more than matched Euler `Solo TCD` (`+0.21324` / `+0.23592`, `4/4`) and native 4-step `Solo LCM` (`+0.23401` / `+0.25670`, `4/4`). `C2` serves as a destructive-collision stress test under 8-step Euler, not a practical upgrade over a single accelerator.
+- **Native 4-step `TCD` observation:** Running the author's 4-step `TCDScheduler` (`CFG = 0, eta = 0.3`) recipe on the compressed `rank2_all_fp16` `TCD-SDXL` cartridge produced noise-like images (`clip 0.55784`, `SigLIP2 -0.07165`), whereas native 4-step `LCMScheduler` (`CFG = 0`) on compressed `rank2_all_fp16` `LCM-SDXL` produced clean images (`clip 0.00587`, `SigLIP2 0.19452`). No full-rank `TCD` control was run, so this experiment does not isolate rank-2 compression as the cause.
+
+### 2. True per-step Algorithm 2 OMC vs matched static Bernoulli OMC (`arXiv:2510.03262v2` §3.3)
+
+Implemented via PyTorch forward hooks on LoRA output contributions only (`per_module_output_channel_shared_over_spatial_token_and_cfg_halves`, fair Bernoulli `0.5` complementary masks, exact inverse keep-probability multiplier `2.0`, no output-tuned gains, two base seeds `103951` and `103952`). Live GPU receipts verified: base UNet weights untouched (`max_diff = 0.0`), zero branch overlap (`max_abs_branch_inner_product = 0.0` across all `4` arms × `8` steps × `788` modules), bit-exact step-0 static vs dynamic UNet output identity (`max_abs_diff = 0.0` on `C2 P0 s103951`), and unique mask hashes per module equal to `1` (static) vs `8` (dynamic).
+
+- Both arms reduced clipping vs `C2_naive` (`0.24509` static / `0.24737` dynamic vs `0.30852` naive).
+- Dynamic minus static clipping was `+0.00227` on average and **reversed sign across the two mask seeds** (`s103951`: `-0.00836`; `s103952`: `+0.01290`); no equivalence test was run. Dynamic was slightly higher on `SigLIP2` on both seeds (`+0.00241`: `0.20538` vs `0.20297`). The older fixed-size, norm-rescaled Stage 2 static mask (`0.22335` clip, `0.21251` `SigLIP2`) is kept separate from the Algorithm 2 static control.
+
+### 3. `k = 8` anime-cluster substitution/removal ablation (`P0–P3`)
+
+Replacing only the three correlated anime sliders (`90s-anime`, `Studio-Ghibli-style`, `anime`) in the alphabetical canonical `k = 8` prefix with three low-overlap adapters (`extremely-detailed`, `oil-painting`, `great-lighting`) isolated the subset gap for these three substitutes:
+
+![Stage 2b k=8 selection-policy isolation: replacing or removing only the 3 correlated anime sliders](media/lora_manifold/stage2b_contact_k8_ablation.png)
+
+- **Native dose (`k = 8`):** `K8_canon_sub3low_naive` raised `SigLIP2` from `0.19968` (`B_canon_naive_k8`) to `0.21632` (`+0.01664`, `4/4` prompts; `DINOv3 drift` `0.18462 -> 0.13546`), exceeding astronomy `B_naive_k8` (`0.21238`). Pure 3-adapter removal (`K5_canon_rm3anime_naive`, `k = 5`) reached `0.22519` (`+0.02551`, `4/4`).
+- **Fixed total norm (`||dW|| = 2.60`, `k = 8`):** `K8_canon_sub3low_fixnorm` raised `SigLIP2` from `0.21842` (`B_canon_fixnorm_k8`) to `0.22705` (`+0.00863`, `3/4` prompts; `DINOv3 drift` `0.11991 -> 0.06647`), approaching astronomy `B_fixnorm_naive_k8` (`0.23041`). This recovery is specific to these three substitutes.
+
+### 4. Style-pair calibration on `P0–P3` at `w = 2.0, 3.0` — `0/3` qualified
+
+Under the frozen calibration gate (lowest `w in {2.0, 3.0}` where both solo probe lifts over stock exceed `0.005` on the same `>= 3` of `4` prompts; zero blends entered selection):
+
+- Individual solo pass counts (`> 0.005`): `ghibli` `3/4` (`w = 2, 3`), `oil_paint` `3/4` (`w = 2`) and `4/4` (`w = 3`), `anime90s` `1/4` (`w = 2`) and `2/4` (`w = 3`), `pixel_art` `1/4` (`w = 2, 3`), `cartoon` `2/4` (`w = 2`) and `1/4` (`w = 3`).
+- Same-prompt pair pass counts (`w = 2 / w = 3`): `C1` (`90s-anime + ghibli`) `1/4` / `2/4`; `C3` (`oil-painting + pixel-art`) `1/4` / `1/4`; `C0` (`cartoon + pixel-art`) `1/4` / `0/4`.
+- **`0/3` pre-registered slider pairs qualified.** Fresh evaluation prompts `E0–E3` were not rendered, no pair/cue substitution was made, and Stage 2b establishes no dual-style composition result.
+
+![Stage 2b anonymized shuffled visual audit sheet (36 tiles, seed 1039888)](media/lora_manifold/stage2b_blind_audit_shuffled.png)
 
 ---
 
@@ -130,5 +185,9 @@ Scoped strictly to scheduler-matched 8-step accelerator fidelity (`CFG = 2`), no
   - `stage2_visual_report.json`: `62527d4919cc7416b14971c098eca21e20365b2be8554cab9dbce0eaa0fc1be7`
   - `stage2_generation_manifest.json`: `6debd716be84d20ff979d2b6d53effa3568601f0be3ece969196e68c3591ed2e`
   - `stage2_blind_audit_key.json`: `2c120b67e69f97a03da14cfb52752945a866adaba846a82e6e0d50766c3f8079`
+  - `stage2b_frozen_plan.json`: `721d100c5572d0c2391ec2c044d090f691d343e0a2402e9cf18b01d06642979c`
+  - `stage2b_generation_manifest.json`: `9ebc15f85f17610a449dcb57bdc333d70c6ef1f1454c1caa0eef0ee4269cae11`
+  - `stage2b_visual_report.json`: `e2a8ff006956c535538fe66c2dc620238877417e4806f1f06d7a420c389dbc21`
+  - `stage2b_blind_audit_key.json`: `d2755bac99d38870ed9bf87f4b6cdff272a10f785e6510c65d3ff0760cc0d33c`
 - **Media manifest:** [`docs/media/lora_manifold/MANIFEST.sha256.json`](media/lora_manifold/MANIFEST.sha256.json).
 - **Upstream models, adapters, and literature:** `stabilityai/stable-diffusion-xl-base-1.0`, `ntc-ai/SDXL-LoRA-slider.*`, `h1t/TCD-SDXL-LoRA`, `latent-consistency/lcm-lora-sdxl`, `google/siglip2-so400m-patch16-512`, `facebook/dinov3-vitl16-pretrain-lvd1689m`, `LPIPS` (Zhang et al., 2018), and Orthogonal Monte Carlo Dropout (Zhang et al., *Rethinking Inter-LoRA Orthogonality in Adapter Merging: Insights from Orthogonal Monte Carlo Dropout*, [arXiv:2510.03262](https://arxiv.org/abs/2510.03262)).

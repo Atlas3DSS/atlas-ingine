@@ -37,6 +37,24 @@
       "bytes": 3678186,
       "sha256": "6120023f527ae55c0c39abda4a037bcde2a28d78cd70c8699a2c2cea7c7edf4d",
       "description": "Stage 2 anonymized shuffled visual audit sheet (46 tiles IMG_01..IMG_46, shuffle seed 1039999)"
+    },
+    {
+      "filename": "stage2b_contact_c2_and_omc.png",
+      "bytes": 4537399,
+      "sha256": "037d84afc367fe04e6ebf90e5e9c3fc5a5d93f6d983aa87465a0efc274786b1e",
+      "description": "Stage 2b C2 (TCD+LCM, P0-P3): 4 solo controls (native 4-step TCD/LCM + Euler 8-step TCD/LCM) vs naive, atlas band-routed, inverted-band placebo, and Algorithm 2 static/dynamic OMC"
+    },
+    {
+      "filename": "stage2b_contact_k8_ablation.png",
+      "bytes": 2015908,
+      "sha256": "c70770e5202c5acc3f2572c73f06fde0a2c23884b73411e4bace413871b948da",
+      "description": "Stage 2b k=8 selection-policy isolation (P0, P1, P3): swapping or removing only the 3 correlated anime sliders from canonical k=8 (native and fixed-norm)"
+    },
+    {
+      "filename": "stage2b_blind_audit_shuffled.png",
+      "bytes": 4526186,
+      "sha256": "edf6353b5fcdfd7f2c9b8faf62770497359ea5ecc576abaad4736a977e7fd70d",
+      "description": "Stage 2b anonymized shuffled visual audit sheet (36 tiles B2_001..B2_036, shuffle seed 1039888)"
     }
   ]
 }
