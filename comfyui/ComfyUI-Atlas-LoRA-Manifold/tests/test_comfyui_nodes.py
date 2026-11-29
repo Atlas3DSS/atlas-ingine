@@ -133,6 +133,7 @@ class TestComfyUINodes(unittest.TestCase):
         self.assertEqual(len(nodes_by_id), len(wf["nodes"]))
 
         link_ids = set()
+        preview_sources = set()
         for link in wf["links"]:
             lid, src_id, src_slot, dst_id, dst_slot, ltype = link
             self.assertNotIn(lid, link_ids)
@@ -140,8 +141,21 @@ class TestComfyUINodes(unittest.TestCase):
             src = nodes_by_id[src_id]
             dst = nodes_by_id[dst_id]
             self.assertEqual(src["outputs"][src_slot]["type"], ltype)
-            self.assertEqual(dst["inputs"][dst_slot]["type"], ltype)
+            self.assertIn(dst["inputs"][dst_slot]["type"], (ltype, "*"))
             self.assertEqual(dst["inputs"][dst_slot]["link"], lid)
+            if dst["type"] == "PreviewAny":
+                preview_sources.add((src["type"], src["outputs"][src_slot]["name"]))
+
+        # Verify Preview as Text (PreviewAny) boxes are wired to all three report outputs.
+        self.assertIn(("AtlasLoRAManifoldInspector", "report"), preview_sources)
+        self.assertIn(("AtlasLoRAManifoldStacker", "report"), preview_sources)
+        self.assertIn(("AtlasLoRACartridgeCompressor", "report"), preview_sources)
+
+        # Verify neutral starter Stacker defaults in the example workflow (cap=0.0, selection=keep_all).
+        stacker_nodes = [n for n in wf["nodes"] if n["type"] == "AtlasLoRAManifoldStacker"]
+        self.assertEqual(len(stacker_nodes), 1)
+        self.assertEqual(stacker_nodes[0]["widgets_values"][0], 0.0)
+        self.assertEqual(stacker_nodes[0]["widgets_values"][1], "keep_all")
 
         non_widget_types = {"MODEL", "CLIP", "VAE", "CONDITIONING", "LATENT", "IMAGE", "ATLAS_LORA_STACK"}
         for n in wf["nodes"]:

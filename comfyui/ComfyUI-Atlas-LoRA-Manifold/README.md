@@ -1,12 +1,26 @@
-# Atlas LoRA Cartridge & Manifold Studio (ComfyUI Custom Nodes)
+# Atlas LoRA Cartridge & Manifold Studio (ComfyUI custom nodes)
 
-Standalone Apache-2.0 pure Python/PyTorch ComfyUI custom node pack for compressing LoRAs into low-rank cartridges, inspecting pairwise geometric overlap and weight-norm balance before generation, and stacking multiple LoRAs cleanly in stock ComfyUI.
+Four nodes for stock ComfyUI that do three jobs:
 
-**Zero `atlas-ingine` lock-in.** This pack depends only on `torch`, `safetensors`, and `numpy` (all bundled with stock ComfyUI) and runs on any CPU or GPU.
+1. **Shrink a LoRA** into a small "cartridge" file and tell you how much of the original it kept.
+2. **Check a set of LoRAs before you generate**: do any two push the model in the same direction, and is one much stronger than the rest?
+3. **Apply the set** to your model, with optional limits on total strength and on which LoRAs are used.
+
+It is plain Python on top of `torch`, `safetensors` and `numpy`, which ComfyUI already installs. It does not need `atlas-ingine`, a compiler or a GPU-specific build. License: Apache-2.0.
+
+## What you need
+
+| You need | Where it goes | Example |
+|---|---|---|
+| [ComfyUI](https://github.com/Comfy-Org/ComfyUI), a version that has the built-in **Preview as Text** node | | |
+| A base checkpoint | `ComfyUI/models/checkpoints/` | [SDXL base 1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0) (file: [`sd_xl_base_1.0.safetensors`](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)) |
+| Two or more LoRAs made for that same base model | `ComfyUI/models/loras/` | see [Links](#links) |
+
+The measurements quoted in this guide were made with SDXL base 1.0. The inspector and stacker read other LoRA formats too (see the [node reference](#nodes) below), but the layer-band routing option only applies to U-Net models such as SDXL and SD 1.5.
 
 ## Install
 
-Copy or symlink this directory into your ComfyUI `custom_nodes` folder and restart ComfyUI:
+Copy (or symlink) this folder into ComfyUI's `custom_nodes` folder and restart ComfyUI:
 
 ```bash
 # Option A: copy only this standalone folder into ComfyUI/custom_nodes/
@@ -16,7 +30,96 @@ cp -r comfyui/ComfyUI-Atlas-LoRA-Manifold /path/to/ComfyUI/custom_nodes/ComfyUI-
 ln -s /path/to/atlas-ingine/comfyui/ComfyUI-Atlas-LoRA-Manifold /path/to/ComfyUI/custom_nodes/ComfyUI-Atlas-LoRA-Manifold
 ```
 
-No C++/CUDA build step and no extra dependencies beyond stock ComfyUI are required.
+After the restart the nodes are in the node menu under **Atlas LoRA Manifold**.
+
+## First run, step by step
+
+1. Open ComfyUI and load [`examples/atlas_lora_manifold_workflow.json`](examples/atlas_lora_manifold_workflow.json) (drag the file onto the canvas).
+2. In **Load Checkpoint**, pick your checkpoint.
+3. The LoRA names in the example (`example_style_a.safetensors`, `example_style_b.safetensors`) are placeholders. Pick your own LoRA in each of the two **Atlas LoRA Stack Entry** nodes and in the **Atlas LoRA Cartridge Compressor** node. If you do not want to make a cartridge on this run, bypass or delete the compressor node (and its Preview as Text box); nothing else depends on it.
+4. Press **Queue**. Three built-in **Preview as Text** (`PreviewAny`) boxes are already wired to the Inspector, Stacker, and Compressor `report` outputs. Read the Inspector report first (see below), then look at the Stacker report and the image.
+
+The example wires the nodes like this:
+
+```
+Load Checkpoint ──MODEL──────────────► Inspector (optional, makes the check exact for this model) ──report──► Preview as Text
+Stack Entry A ─► Stack Entry B ─stack► Inspector ─stack► Stacker ─MODEL─► KSampler
+Load Checkpoint ──MODEL, CLIP───────────────────────────► Stacker ─CLIP──► both prompt boxes
+                                                          Stacker ─report─► Preview as Text
+```
+
+To use more LoRAs, chain more **Atlas LoRA Stack Entry** nodes, or type extra names into `extra_loras`, one per line.
+
+In the example workflow, the Stacker starts with `max_total_norm = 0` (cap off) and `selection_mode = keep_all` so your first run shows the unedited stack and its `total_norm`. Once you have read `total_norm` and the `|cos|` table, you can turn on `max_total_norm`, switch `selection_mode` to `greedy_low_overlap` (with a nonzero `max_active_loras`) or `drop_collisions`, or try the exploratory routing/masking options.
+
+## What the settings and readouts mean
+
+### Cartridge Compressor: make a LoRA smaller
+
+A LoRA stores a change to the model as a small set of directions for each layer it touches. A cartridge keeps the strongest one or two directions per layer and drops the rest.
+
+| Setting | Plain meaning |
+|---|---|
+| `target_rank` | How many directions to keep per layer. `1` is smallest; `2` keeps more. |
+| `export_format` | `fp16` writes a normal LoRA file that ComfyUI's own **Load LoRA** node can read. `int4` is about 4x smaller again, but only the Atlas Inspector and Stacker nodes can read it. |
+| `keep_top_energy_pct` | Below 100, also drops the weakest layers until this share of the LoRA's total change is left. |
+| `output_subfolder` | Where the cartridge is written, inside `ComfyUI/models/loras/` (default `atlas_cartridges`). It shows in the LoRA lists after ComfyUI refreshes its file lists, or after a restart. |
+| `overwrite_existing` | Off by default, so an existing cartridge is never replaced by accident. The source LoRA is never overwritten. |
+
+| Readout | Plain meaning |
+|---|---|
+| `r1_energy_pct`, `r2_energy_pct` | "Energy" is the total size of the change the LoRA makes to the weights. R1% is the share that survives if one direction per layer is kept, R2% if two are kept. 100% would mean nothing was lost. |
+| `compression_ratio` | Original file size divided by cartridge file size. |
+| `report` | The same figures plus the share kept after the file is written in its final number format. |
+
+A high percentage means the cartridge is close to the original in weight terms. It does not promise the pictures look the same, so compare images before relying on a cartridge. In our tests, across 15 language-model checkpoints one direction per layer kept between 43% and 93%, before the file is written in its final number format. On SDXL at four steps, a rank-2 cartridge of the LCM speed-up LoRA clipped 0.59% of colour channels, and a rank-2 cartridge of the TCD speed-up LoRA gave noise-like images; the cause is not resolved and no full-size control was run.
+
+The compressor refuses LoRA variants it cannot measure correctly (DoRA, LoHa, LoKr, OFT/BOFT, GLoRA, and files that carry full weight patches) instead of writing a cartridge with a misleading percentage.
+
+### Manifold Inspector: check a set before generating
+
+| Readout | Plain meaning |
+|---|---|
+| `\|cos\|` table (overlap) | One number per pair of LoRAs, from 0 to 1. Near 0: the two change the model in unrelated ways. Near 1: they change the same weights in the same or exactly opposite way. |
+| Collision warning | A pair is flagged at `collision_threshold` (default `0.25`). At `0.85` or more the report calls the pair near-duplicate or same-family. |
+| `PR` (participation ratio) | Roughly how many independent LoRAs the set behaves like. For example, `PR = 16.7` for 17 LoRAs means they are nearly all independent. |
+| Norms | The size of each LoRA's change at the strength you set, and the size of the combined change. |
+| Norm-dominance warning | One LoRA is far stronger than the others: by default more than `3x` the middle LoRA of the set, or more than 65% of the total when three or more are loaded. |
+| `has_collision`, `has_norm_dominance` | The two warnings as true/false outputs. |
+
+Connect the checkpoint's `MODEL` to the Inspector if you can. Without it the report still works but is marked as an estimate made from the file's layer names alone.
+
+A warning is a reason to look more closely, not a verdict, and no warning does not promise a good image. Among 246 stored public LoRAs (202 in 42 compared groups), collisions appeared mainly between near-duplicate or same-family LoRAs, or where one LoRA was far stronger than the others.
+
+### Manifold Stacker: apply the set
+
+| Setting | Plain meaning |
+|---|---|
+| `max_total_norm` (norm capping) | A ceiling on the size of the combined change. If the set goes over it, every LoRA is turned down by the same factor. `0` = off. Read `total_norm` in the report first to see what your set comes to. |
+| `selection_mode` | `keep_all` uses every LoRA. `greedy_low_overlap` keeps up to `max_active_loras` LoRAs that overlap least with each other (`0` keeps all). `drop_collisions` goes down the list and skips any LoRA that overlaps an earlier kept one by `collision_threshold` or more. |
+| `band_routing_preset` (down / mid / up routing) | **Exploratory.** A U-Net has a "down" half, a middle and an "up" half. This sends one LoRA to some of those parts and another LoRA to the rest. The `band_down`, `band_mid` and `band_up` dials on each Stack Entry are used when this is set to `custom_per_entry`. |
+| `static_omc_mode` (static disjoint masks) | **Exploratory.** In every layer two LoRAs share, each output channel is given to exactly one of them, so they never write to the same channel. The split is fixed by `omc_seed` and stays the same for every sampling step. `disjoint_preserve_norm` then rescales the masked stack back to its pre-mask combined size (or 0 if opposing LoRAs cancelled to zero). |
+
+The `report` output lists which LoRAs were kept or dropped, the combined size before and after the cap, and any warnings; `total_norm` is the final combined size.
+
+## What we measured, and what we did not
+
+All image results below come from four prompts on SDXL base 1.0 and are exploratory. Full figures are in the [one-page explainer](../../docs/LORA_EXPLAINER.md) and the [stacking report](../../docs/LORA_MANIFOLD_STACKING_REPORT.md).
+
+- **Norm capping.** With 17 LoRAs loaded, capping the combined change raised mean prompt alignment (`0.214` against `0.187`) and weakened the individual styles. The tests give no stack size that is safe or unsafe in general.
+- **Replacing overlapping LoRAs.** In an 8-LoRA set, swapping three overlapping anime sliders for three low-overlap ones raised prompt alignment on all four prompts (`0.200` to `0.216`).
+- **Two speed-up LoRAs at once (TCD + LCM).** Layer routing lowered the mean share of blown-out colour channels compared with plain merging (`23.99%` against `30.85%`). One speed-up LoRA on its own clipped less than either merge on all four prompts (`0.59%` for LCM at four steps, `2.66%` for TCD at eight). Use one, not both.
+- **Two styles by layer routing.** Not shown to work. None of the three style pairs we tried qualified for the test, so it was not run.
+- **Static masks.** These are fixed masks, not the per-step method from the paper that proposed channel masking ([arXiv:2510.03262](https://arxiv.org/abs/2510.03262)). In our comparison of the two, the difference in clipping changed sign between two seeds (`-0.84` and `+1.29` points), so neither is shown to be better.
+
+## Links
+
+Each model has its own license; read it on the model page.
+
+- Base model: [stabilityai/stable-diffusion-xl-base-1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0)
+- Style sliders used in the stacking tests, from [ntc-ai](https://huggingface.co/ntc-ai): [90s-anime](https://huggingface.co/ntc-ai/SDXL-LoRA-slider.90s-anime), [Studio-Ghibli-style](https://huggingface.co/ntc-ai/SDXL-LoRA-slider.Studio-Ghibli-style), [cartoon](https://huggingface.co/ntc-ai/SDXL-LoRA-slider.cartoon), [cinematic-lighting-with-moody-ambiance](https://huggingface.co/ntc-ai/SDXL-LoRA-slider.cinematic-lighting-with-moody-ambiance)
+- Speed-up LoRAs used in the collision tests: [latent-consistency/lcm-lora-sdxl](https://huggingface.co/latent-consistency/lcm-lora-sdxl), [h1t/TCD-SDXL-LoRA](https://huggingface.co/h1t/TCD-SDXL-LoRA)
+- Atlas models: [Omni by Atlas collection](https://huggingface.co/collections/Atlas3D/omni-by-atlas-6b09daccd0f65e23233163b3)
 
 ## Nodes
 
@@ -65,10 +168,6 @@ All UI tooltips and defaults reflect the verified measurements in [`docs/LORA_EX
 - **Dual-style band routing is exploratory**: None of 3 tested SDXL slider pairs qualified on solo strength at `w=2, 3`, so dual-style layer-band routing is unverified and labeled exploratory.
 - **Colliding accelerators (`TCD + LCM`)**: Layer-band routing cut RGB clipping compared to naive merging under 8-step Euler (`23.99%` vs `30.85%`), but a single accelerator (`Solo TCD 2.66%`, native 4-step `Solo LCM 0.59%`) clipped less than either merged route on all four prompts. Use one accelerator rather than merging two.
 - **Static vs dynamic OMC**: This node implements deterministic **static** fixed-size disjoint output-channel masks applied across all steps, not per-step dynamic Algorithm 2 OMC (Zhang et al., [arXiv:2510.03262](https://arxiv.org/abs/2510.03262)). In exploratory 4-prompt SDXL tests, fixed-size static disjoint masks removed mean prompt drop on one norm-matched `k=8` stack while lowering style activation, and reduced clipping on one colliding accelerator pair (`TCD + LCM`). Dynamic minus matched static Bernoulli OMC reversed clipping sign across two mask seeds in Stage 2b.
-
-## Example Workflow
-
-Load [`examples/atlas_lora_manifold_workflow.json`](examples/atlas_lora_manifold_workflow.json) in ComfyUI (`Load` -> select JSON) and pick your checkpoint and LoRAs in the dropdowns.
 
 ## Running Unit Tests (CPU)
 
