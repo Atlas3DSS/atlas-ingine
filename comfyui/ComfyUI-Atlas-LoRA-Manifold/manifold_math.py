@@ -566,10 +566,16 @@ def _factor_map_for_state(
     model_key_map: Optional[Mapping[str, Any]] = None,
     clip_key_map: Optional[Mapping[str, Any]] = None,
     dtype: torch.dtype = torch.float64,
-) -> Tuple[Dict[str, List[FactorEntry]], List[Tuple[str, Optional[Tuple[int, int, int]]]], int]:
-    """Map `target_id -> list[(B_2d, A_2d, eff_scale, band, is_clip)]` plus slice descriptors & unresolved count."""
+) -> Tuple[
+    Dict[str, List[FactorEntry]],
+    List[Tuple[str, Optional[Tuple[int, int, int]]]],
+    int,
+    Dict[str, List[str]],
+]:
+    """Map `target_id -> list[FactorEntry]` plus slice descriptors, unresolved count, and intra-file duplicates."""
     out: Dict[str, List[FactorEntry]] = {}
     descs: List[Tuple[str, Optional[Tuple[int, int, int]]]] = []
+    sources_by_target: Dict[str, List[str]] = {}
     unresolved = 0
     for mod in state.modules:
         tid, desc, is_clip = _resolve_module_target(mod, model_key_map, clip_key_map)
@@ -582,8 +588,10 @@ def _factor_map_for_state(
         st = float(strength_clip) if is_clip else float(strength_model)
         band = classify_layer_band(desc[0] if model_key_map is not None else mod.base_key)
         out.setdefault(tid, []).append((b_2d, a_2d, s * st, band, is_clip))
+        sources_by_target.setdefault(tid, []).append(mod.base_key)
         descs.append(desc)
-    return out, descs, unresolved
+    dups = {tid: keys for tid, keys in sources_by_target.items() if len(keys) > 1}
+    return out, descs, unresolved, dups
 
 
 def _list_inner_product(
@@ -604,12 +612,62 @@ def _list_inner_product(
     return total, bad
 
 
-def compute_stack_frobenius_norm(
+def _target_sum_norm_qr_fp64(
+    entries: Sequence[FactorEntry],
+) -> Tuple[float, float, int]:
+    """Compute `(||sum_i s_i B_i A_i||_F, sum_i ||s_i B_i A_i||_F, total_rank)` stably in FP64 via skinny QR.
+
+    Never materializes dense `[m, n]` matrices and avoids squaring the condition number
+    (unlike pairwise Gram expansion, which loses precision under large cancelling updates).
+    """
+    by_shape: Dict[Tuple[int, int], List[Tuple[torch.Tensor, torch.Tensor, float]]] = {}
+    for b, a, s, _, _ in entries:
+        if s == 0.0 or b.numel() == 0 or a.numel() == 0:
+            continue
+        by_shape.setdefault((int(b.shape[0]), int(a.shape[1])), []).append((b, a, float(s)))
+
+    if not by_shape:
+        return 0.0, 0.0, 0
+
+    bucket_norms: List[float] = []
+    sum_indiv = 0.0
+    total_rank = 0
+    for bucket in by_shape.values():
+        b_list: List[torch.Tensor] = []
+        a_list: List[torch.Tensor] = []
+        for b, a, s in bucket:
+            b64 = b.detach().to(device="cpu", dtype=torch.float64) * s
+            a64 = a.detach().to(device="cpu", dtype=torch.float64)
+            _assert_finite_tensor(b64, "stacked B factor")
+            _assert_finite_tensor(a64, "stacked A factor")
+            b_list.append(b64)
+            a_list.append(a64)
+            total_rank += int(a64.shape[0])
+            _, rb_i = torch.linalg.qr(b64, mode="reduced")
+            _, ra_i = torch.linalg.qr(a64.T, mode="reduced")
+            ni = float(torch.linalg.norm(rb_i @ ra_i.T).item())
+            if not math.isfinite(ni):
+                raise ValueError("Non-finite individual Frobenius norm encountered")
+            sum_indiv += ni
+
+        b_cat = b_list[0] if len(b_list) == 1 else torch.cat(b_list, dim=1)
+        a_cat = a_list[0] if len(a_list) == 1 else torch.cat(a_list, dim=0)
+        _, rb = torch.linalg.qr(b_cat, mode="reduced")
+        _, ra = torch.linalg.qr(a_cat.T, mode="reduced")
+        norm_b = float(torch.linalg.norm(rb @ ra.T).item())
+        if not math.isfinite(norm_b):
+            raise ValueError("Non-finite stacked Frobenius norm encountered")
+        bucket_norms.append(norm_b)
+
+    return math.hypot(*bucket_norms), sum_indiv, total_rank
+
+
+def compute_stack_frobenius_norm_with_audit(
     factor_maps: Sequence[Mapping[str, Sequence[FactorEntry]]],
     *,
-    dtype: torch.dtype = torch.float64,
-) -> float:
-    """Exact `||sum_i dW_i||_F` across all targets via low-rank Gram contractions."""
+    reject_unresolved_cancellation: bool = False,
+) -> Tuple[float, List[str]]:
+    """Compute exact FP64 additive `||sum_i dW_i||_F` via skinny QR plus cancellation diagnostics."""
     by_target: Dict[str, List[FactorEntry]] = {}
     for fmap in factor_maps:
         for tid, entries in fmap.items():
@@ -617,19 +675,55 @@ def compute_stack_frobenius_norm(
                 if ent[2] != 0.0:
                     by_target.setdefault(tid, []).append(ent)
 
-    total_sq = 0.0
-    for entries in by_target.values():
-        k = len(entries)
-        for i in range(k):
-            bi, ai, si, _, _ = entries[i]
-            total_sq += lowrank_frobenius_inner(bi, ai, si, bi, ai, si, dtype=dtype)
-            for j in range(i + 1, k):
-                bj, aj, sj, _, _ = entries[j]
-                if bi.shape[0] == bj.shape[0] and ai.shape[1] == aj.shape[1]:
-                    total_sq += 2.0 * lowrank_frobenius_inner(bi, ai, si, bj, aj, sj, dtype=dtype)
-    if not math.isfinite(total_sq):
+    if not by_target:
+        return 0.0, []
+
+    fp64_eps = 2.220446049250313e-16
+    target_norms: List[float] = []
+    worst_ratio = 1.0
+    worst_tid = ""
+    worst_indiv = 0.0
+    worst_comb = 0.0
+
+    for tid, entries in sorted(by_target.items()):
+        t_norm, s_indiv, tot_r = _target_sum_norm_qr_fp64(entries)
+        err_bound = s_indiv * fp64_eps * max(1.0, math.sqrt(float(tot_r)))
+        if reject_unresolved_cancellation and s_indiv > 0.0 and err_bound > max(1e-9, 1e-4 * t_norm):
+            raise ValueError(
+                f"Numerically unresolved catastrophic cancellation on target {tid!r} "
+                f"(sum_indiv_norm={s_indiv:.3e}, combined_norm={t_norm:.3e}, fp64_err_bound={err_bound:.3e}); "
+                f"exact norm capping cannot certify this stack."
+            )
+        if t_norm > 0.0 and s_indiv / t_norm > worst_ratio:
+            worst_ratio = s_indiv / t_norm
+            worst_tid = tid
+            worst_indiv = s_indiv
+            worst_comb = t_norm
+        target_norms.append(t_norm)
+
+    total = math.hypot(*target_norms)
+    if not math.isfinite(total):
         raise ValueError("Non-finite stacked Frobenius norm encountered")
-    return math.sqrt(max(0.0, total_sq))
+
+    cancel_warnings: List[str] = []
+    if worst_ratio >= 10.0:
+        cancel_warnings.append(
+            f"HIGH CANCELLATION ({worst_ratio:.1f}x on {worst_tid}: sum_indiv={worst_indiv:.3f} vs combined={worst_comb:.3f}): "
+            f"norm cap certifies the computed FP64 additive update norm ||sum dW||_F; sequential lower-precision backend "
+            f"patching (for example stock ComfyUI FP16 patch_model()) can drift on large cancelling updates."
+        )
+    return total, cancel_warnings
+
+
+def compute_stack_frobenius_norm(
+    factor_maps: Sequence[Mapping[str, Sequence[FactorEntry]]],
+    *,
+    dtype: torch.dtype = torch.float64,
+) -> float:
+    """Exact `||sum_i dW_i||_F` across all targets via stable FP64 skinny QR."""
+    _ = dtype  # Norm accumulation always uses stable FP64 QR to avoid FP32 Gram cancellation.
+    total, _ = compute_stack_frobenius_norm_with_audit(factor_maps, reject_unresolved_cancellation=False)
+    return total
 
 
 def inspect_lora_manifold(
@@ -676,9 +770,10 @@ def inspect_lora_manifold(
     eff_maps: List[Dict[str, List[FactorEntry]]] = []
     all_descs: List[Tuple[str, Optional[Tuple[int, int, int]]]] = []
     unresolved_counts: List[int] = []
+    intra_dups_per_adapter: List[Dict[str, List[str]]] = []
 
     for i, s in enumerate(states):
-        rmap, descs, unres = _factor_map_for_state(
+        rmap, descs, unres, dups = _factor_map_for_state(
             s,
             strength_model=1.0,
             strength_clip=1.0,
@@ -687,7 +782,7 @@ def inspect_lora_manifold(
             clip_key_map=clip_key_map,
             dtype=dt,
         )
-        emap, _, _ = _factor_map_for_state(
+        emap, _, _, _ = _factor_map_for_state(
             s,
             strength_model=sm_list[i],
             strength_clip=sc_list[i],
@@ -700,6 +795,7 @@ def inspect_lora_manifold(
         eff_maps.append(emap)
         all_descs.extend(descs)
         unresolved_counts.append(unres)
+        intra_dups_per_adapter.append(dups)
 
     raw_norms: List[float] = []
     eff_norms: List[float] = []
@@ -738,6 +834,13 @@ def inspect_lora_manifold(
         mismatch_warnings.append(f"SLICE OVERLAP WARNING: {slice_overlap_msg}.")
 
     for i in range(n):
+        if intra_dups_per_adapter[i]:
+            for tid, src_keys in sorted(intra_dups_per_adapter[i].items()):
+                mismatch_warnings.append(
+                    f"DUPLICATE TARGET WITHIN ADAPTER: [{i}] {names[i]} has multiple intra-file keys "
+                    f"({', '.join(src_keys)}) resolving to {tid!r}; stock ComfyUI load_lora retains only "
+                    f"one patch per target per file rather than summing them."
+                )
         if states[i].unsupported_patch_keys:
             sample = ", ".join(states[i].unsupported_patch_keys[:3])
             mismatch_warnings.append(
@@ -1047,6 +1150,51 @@ class StackPlanResult:
     report_text: str
 
 
+def _audit_stock_comfy_patch_kinds(
+    state: LoRAState,
+    orig_idx: int,
+    model_key_map: Optional[Mapping[str, Any]],
+) -> None:
+    """When stock ComfyUI is installed, certify every loaded model patch is a pure LoRAAdapter.
+
+    Catches any post-conversion or non-LoRA patch kind (`diff`, `set`, `LoHa`, `LoKr`,
+    `OFT`, `BOFT`, `GLoRA`, DoRA magnitude rescaling, `reshape_weight`, etc.) before
+    exact-mode guarantees are claimed.
+    """
+    if model_key_map is None:
+        return
+    try:
+        import comfy.lora  # type: ignore[import-not-found]
+        import comfy.lora_convert  # type: ignore[import-not-found]
+    except ImportError:
+        return
+    sd = build_comfy_state_dict(state.modules, state.passthrough_tensors)
+    sd_conv = comfy.lora_convert.convert_lora(sd)
+    patch_dict = comfy.lora.load_lora(sd_conv, dict(model_key_map), log_missing=False)
+    for target, patch in patch_dict.items():
+        cls_name = type(patch).__name__
+        if cls_name != "LoRAAdapter":
+            raise ValueError(
+                f"Unsupported stock ComfyUI patch kind {cls_name!r} on target {target!r} "
+                f"from [{orig_idx}] {state.name}: exact modes certify pure LoRA B@A patches only."
+            )
+        weights = getattr(patch, "weights", None)
+        if not isinstance(weights, tuple) or len(weights) < 6:
+            raise ValueError(
+                f"Unexpected LoRAAdapter weights structure on target {target!r} from [{orig_idx}] {state.name}."
+            )
+        if weights[4] is not None:
+            raise ValueError(
+                f"DoRA magnitude scaling on target {target!r} from [{orig_idx}] {state.name} "
+                f"cannot be certified under exact modes."
+            )
+        if weights[5] is not None:
+            raise ValueError(
+                f"Weight reshape_weight patch on target {target!r} from [{orig_idx}] {state.name} "
+                f"cannot be certified under exact modes."
+            )
+
+
 def _resolve_band_multipliers(
     entries: Sequence[StackEntrySpec],
     selected_indices: Sequence[int],
@@ -1169,6 +1317,8 @@ def prepare_manifold_stack(
                 f"PASSTHROUGH FORWARDED: [{orig_idx}] {st.name} carries {len(st.unsupported_patch_keys)} "
                 f"DoRA/non-LoRA patch key(s) ({sample}); forwarded unmodified in plain mode (excluded from B@A norm)."
             )
+        if exact_mode:
+            _audit_stock_comfy_patch_kinds(st, orig_idx, model_key_map)
 
     dropped_indices = [i for i in range(n) if i not in set(selected_indices)]
     band_mults = _resolve_band_multipliers(entries, selected_indices, band_routing_preset)
@@ -1185,6 +1335,7 @@ def prepare_manifold_stack(
         pre_band_sq = 0.0
         post_band_sq = 0.0
         kept_mods: List[Tuple[LoRAModule, Optional[str], Optional[Tuple[str, Optional[Tuple[int, int, int]]]], bool]] = []
+        intra_target_sources: Dict[str, List[str]] = {}
 
         for mod in spec.state.modules:
             tid, desc, is_clip = _resolve_module_target(mod, model_key_map, clip_key_map)
@@ -1195,6 +1346,7 @@ def prepare_manifold_stack(
                     kept_mods.append((mod, None, None, mod.is_text_encoder))
                 continue
 
+            intra_target_sources.setdefault(tid, []).append(mod.base_key)
             band = classify_layer_band(desc[0] if model_key_map is not None else mod.base_key)
             band_counts[band] = band_counts.get(band, 0) + 1
             mult = bm[band] if (not is_clip and band in ("down", "mid", "up")) else 1.0
@@ -1218,10 +1370,31 @@ def prepare_manifold_stack(
                 alpha=mod.alpha,
                 mid=mod.mid.detach().clone() if mod.mid is not None else None,
                 dora_scale=mod.dora_scale.detach().clone() if mod.dora_scale is not None else None,
+                dora_key=mod.dora_key,
                 conv_kernel_shape=mod.conv_kernel_shape,
                 is_text_encoder=is_clip,
             )
             kept_mods.append((cloned, tid, desc, is_clip))
+
+        # Stock comfy.lora.load_lora retains only one patch per resolved target per file
+        # (overwriting earlier intra-file aliases in key_map order) rather than summing them.
+        dup_targets = {tid: ks for tid, ks in intra_target_sources.items() if len(ks) > 1}
+        if dup_targets:
+            first_tid, first_ks = sorted(dup_targets.items())[0]
+            msg = (
+                f"DUPLICATE TARGET WITHIN ADAPTER: [{orig_idx}] {spec.state.name} has multiple intra-file keys "
+                f"({', '.join(first_ks)}) resolving to {first_tid!r}; stock ComfyUI load_lora retains only "
+                f"one patch per target per file rather than summing them."
+            )
+            if exact_mode:
+                raise ValueError(
+                    f"Ambiguous intra-file duplicate target in [{orig_idx}] {spec.state.name}: "
+                    f"keys ({', '.join(first_ks)}) both resolve to {first_tid!r}. Stock ComfyUI load_lora "
+                    f"keeps one patch per target per file instead of summing intra-file aliases; exact modes "
+                    f"refuse ambiguous single-file aliases. Remove duplicate keys or disable exact modes."
+                )
+            if msg not in warnings:
+                warnings.append(msg)
 
         if band_preserve_norm:
             if pre_band_sq > 1e-24 and post_band_sq <= 1e-24:
@@ -1270,7 +1443,9 @@ def prepare_manifold_stack(
             fmaps.append(fm)
         return fmaps
 
-    pre_omc_norm = compute_stack_frobenius_norm(_build_fmaps(transformed_modules), dtype=dt)
+    pre_omc_norm, _ = compute_stack_frobenius_norm_with_audit(
+        _build_fmaps(transformed_modules), reject_unresolved_cancellation=exact_mode
+    )
 
     # Step 2: Optional deterministic static disjoint output-channel masks (static OMC) grouped by resolved target ID.
     omc_masked_modules = 0
@@ -1321,7 +1496,9 @@ def prepare_manifold_stack(
                         omc_max_branch_inner = abs(ip_val)
 
         if omc_m == "disjoint_preserve_norm":
-            post_omc_norm = compute_stack_frobenius_norm(_build_fmaps(transformed_modules), dtype=dt)
+            post_omc_norm, _ = compute_stack_frobenius_norm_with_audit(
+                _build_fmaps(transformed_modules), reject_unresolved_cancellation=exact_mode
+            )
             if pre_omc_norm <= 1e-12:
                 # Exact pre-mask cancellation: zero masked updates so realized norm matches pre_omc_norm (0.0).
                 if post_omc_norm > 0.0:
@@ -1347,9 +1524,14 @@ def prepare_manifold_stack(
                         if not is_clip:
                             m_item.up = m_item.up.to(torch.float32) * float(omc_gain)
 
-    # Step 3: Exact total Frobenius norm cap.
+    # Step 3: Exact FP64 additive diffusion total Frobenius norm cap (stable QR accumulation).
     final_fmaps = _build_fmaps(transformed_modules)
-    total_norm_before_cap = compute_stack_frobenius_norm(final_fmaps, dtype=dt)
+    total_norm_before_cap, cancel_warnings = compute_stack_frobenius_norm_with_audit(
+        final_fmaps, reject_unresolved_cancellation=exact_mode
+    )
+    for cw in cancel_warnings:
+        if cw not in warnings:
+            warnings.append(cw)
     norm_scale_factor = 1.0
     if max_total_norm > 0.0 and total_norm_before_cap > max_total_norm:
         norm_scale_factor = float(max_total_norm) / float(total_norm_before_cap)
@@ -1380,7 +1562,9 @@ def prepare_manifold_stack(
     lines = [
         f"Atlas LoRA Manifold Stacker ({len(selected_indices)}/{n} active, targets={resolved_mode}, "
         f"selection={selection_mode}, band={band_routing_preset}, static_omc={static_omc_mode})",
-        f"Total model ||sum dW||_F: before_cap={total_norm_before_cap:.4f} -> after_cap={total_norm_after_cap:.4f} (scale={norm_scale_factor:.4f})",
+        f"Computed FP64 additive diffusion ||sum dW||_F (CLIP independent): "
+        f"before_cap={total_norm_before_cap:.4f} -> after_cap={total_norm_after_cap:.4f} "
+        f"(scale={norm_scale_factor:.4f}; lower-precision backend patching e.g. FP16 can drift on large cancelling updates)",
         f"Layer bands scanned: down={band_counts['down']} mid={band_counts['mid']} up={band_counts['up']} te={band_counts['text_encoder']} other={band_counts['other']}",
     ]
     if omc_m != "off":

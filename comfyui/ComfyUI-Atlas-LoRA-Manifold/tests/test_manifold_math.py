@@ -298,6 +298,47 @@ class TestManifoldMath(unittest.TestCase):
             self.assertEqual(st_rs.scaling_source, "peft_adapter_config_rslora")
             self.assertAlmostEqual(st_rs.modules[0].scale, 4.0, places=9)
 
+            # Regex suffix lookup + first-match ordering mirroring installed PEFT `get_pattern_key`.
+            d3 = Path(td) / "peft_regex"
+            d3.mkdir()
+            save_file(
+                {
+                    "base_model.model.layers.0.q_proj.lora_A.weight": eye2.clone(),
+                    "base_model.model.layers.0.q_proj.lora_B.weight": eye2.clone(),
+                    "base_model.model.layers.0.k_proj.lora_A.weight": eye2.clone(),
+                    "base_model.model.layers.0.k_proj.lora_B.weight": eye2.clone(),
+                },
+                str(d3 / "adapter_model.safetensors"),
+            )
+            (d3 / "adapter_config.json").write_text(
+                json.dumps(
+                    {
+                        "peft_type": "LORA",
+                        "r": 2,
+                        "lora_alpha": 8,
+                        "use_rslora": False,
+                        "alpha_pattern": {
+                            r"layers\.\d+\.q_proj": 16,
+                            r".*\.k_proj": 12,
+                            r"layers\.0\.k_proj": 24,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st_rx = load_lora_safetensors(d3 / "adapter_model.safetensors")
+            rx_scales = {m.base_key.split(".")[-1]: m.scale for m in st_rx.modules}
+            self.assertAlmostEqual(rx_scales["q_proj"], 8.0, places=9)
+            self.assertAlmostEqual(rx_scales["k_proj"], 6.0, places=9)
+            out_rx = Path(td) / "peft_rx_r2.safetensors"
+            compress_lora_to_cartridge(d3 / "adapter_model.safetensors", out_rx, target_rank=2, export_format="fp16")
+            reloaded_rx = load_lora_safetensors(out_rx)
+            for mod in reloaded_rx.modules:
+                b2, a2, sc = module_effective_factors(mod, dtype=torch.float64)
+                dw = sc * (b2 @ a2)
+                expected_amp = 8.0 if mod.base_key.endswith("q_proj") else 6.0
+                self.assertTrue(torch.allclose(dw, expected_amp * torch.eye(2, dtype=torch.float64), atol=1e-2))
+
     def test_fp16_overflow_and_nan_rejected_before_publish(self) -> None:
         """Finite float32 factors overflowing FP16 (100000) must raise ValueError and publish nothing."""
         with tempfile.TemporaryDirectory() as td:
@@ -691,6 +732,109 @@ class TestManifoldMath(unittest.TestCase):
             ok_p = safe_output_path(td, "my_cartridge", "fallback")
             self.assertEqual(ok_p.parent, Path(td).resolve())
             self.assertEqual(ok_p.name, "my_cartridge.safetensors")
+
+    def test_large_cancellation_stable_fp64_qr_and_unresolved_rejection(self) -> None:
+        """Large cancelling updates (+10000 and -9999) avoid FP32 Gram cancellation; unresolved FP64 cancellation fails closed."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            p_hi = tdp / "plus_10000.safetensors"
+            p_lo = tdp / "minus_9999.safetensors"
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[10000.0], [0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_hi),
+            )
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[-9999.0], [0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_lo),
+            )
+            km = {"diffusion_model.input_blocks.0.0": "diffusion_model.input_blocks.0.0.weight"}
+            for prec in ("fp32", "fp64"):
+                plan = prepare_manifold_stack(
+                    [StackEntrySpec(load_lora_safetensors(p_hi)), StackEntrySpec(load_lora_safetensors(p_lo))],
+                    max_total_norm=0.25,
+                    model_key_map=km,
+                    precision=prec,
+                )
+                self.assertAlmostEqual(plan.total_norm_before_cap, 1.0, places=6)
+                self.assertAlmostEqual(plan.total_norm_after_cap, 0.25, places=6)
+                self.assertTrue(any("HIGH CANCELLATION" in w for w in plan.warnings))
+
+            # Extreme cancellation beyond FP64 resolution (+1e14 and -1e14 + 1) must fail closed under cap.
+            p_big1 = tdp / "big1.safetensors"
+            p_big2 = tdp / "big2.safetensors"
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float64),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[1e14], [0.0]], dtype=torch.float64),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float64),
+                },
+                str(p_big1),
+            )
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float64),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[-1e14 + 1.0], [0.0]], dtype=torch.float64),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float64),
+                },
+                str(p_big2),
+            )
+            with self.assertRaises(ValueError):
+                prepare_manifold_stack(
+                    [StackEntrySpec(load_lora_safetensors(p_big1)), StackEntrySpec(load_lora_safetensors(p_big2))],
+                    max_total_norm=0.25,
+                    model_key_map=km,
+                    precision="fp64",
+                )
+
+    def test_intra_file_duplicate_target_flagged_and_rejected_in_exact_modes(self) -> None:
+        """One file aliasing diffusion_model.input_blocks.0.0 and unet.conv_in to the same weight is rejected in exact modes."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            p_dup = tdp / "intra_dup.safetensors"
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[10.0], [0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float32),
+                    "unet.conv_in.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "unet.conv_in.lora_up.weight": torch.tensor([[-10.0], [0.0]], dtype=torch.float32),
+                    "unet.conv_in.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_dup),
+            )
+            p_other = tdp / "other.safetensors"
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[0.0, 1.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[0.0], [1.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_other),
+            )
+            km = {
+                "diffusion_model.input_blocks.0.0": "diffusion_model.input_blocks.0.0.weight",
+                "unet.conv_in": "diffusion_model.input_blocks.0.0.weight",
+            }
+            rep = inspect_lora_manifold(
+                [load_lora_safetensors(p_dup), load_lora_safetensors(p_other)],
+                [1.0, 1.0],
+                model_key_map=km,
+            )
+            self.assertTrue(any("DUPLICATE TARGET WITHIN ADAPTER" in w for w in rep.all_warnings))
+            with self.assertRaises(ValueError):
+                prepare_manifold_stack(
+                    [StackEntrySpec(load_lora_safetensors(p_dup))],
+                    max_total_norm=1.0,
+                    model_key_map=km,
+                )
 
 
 if __name__ == "__main__":

@@ -414,6 +414,143 @@ class TestComfyUINodes(unittest.TestCase):
                 mp_plain.patch_model()
                 mp_plain.unpatch_model()
 
+            # (A) Intra-file duplicate aliases (+10/-10 and +10/+10 in ONE file) MUST be flagged by
+            # Inspector and refused under exact cap=1.0 (while two-file aliases above stay additive).
+            for label, val_b in (("cancel", -10.0), ("same", 10.0)):
+                p_intra = tdp / f"intra_{label}.safetensors"
+                save_file(
+                    {
+                        "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                        "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[10.0], [0.0]], dtype=torch.float32),
+                        "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float32),
+                        "unet.conv_in.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                        "unet.conv_in.lora_up.weight": torch.tensor([[val_b], [0.0]], dtype=torch.float32),
+                        "unet.conv_in.alpha": torch.tensor(1.0, dtype=torch.float32),
+                    },
+                    str(p_intra),
+                )
+                (st_intra,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_path_override=str(p_intra))
+                (st_intra2,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_stack=st_intra, lora_path_override=str(p_native))
+                _, intra_insp_rep, _, _, _ = inspector.inspect(model=alias_patcher, lora_stack=st_intra2)["result"]
+                self.assertIn("DUPLICATE TARGET WITHIN ADAPTER", intra_insp_rep)
+                with self.assertRaises(ValueError):
+                    stacker.apply_stack(model=alias_patcher, lora_stack=st_intra, max_total_norm=1.0)
+
+            # (B) PEFT factor names (.lora_A.weight / .lora_B.weight) + .dora_scale MUST forward the
+            # exact stock-consumed .dora_scale key in plain mode and match stock load_lora_for_models!
+            p_peft_dora = tdp / "peft_dora_2x2.safetensors"
+            peft_dora_sd = {
+                "diffusion_model.input_blocks.0.0.lora_A.weight": torch.eye(2, dtype=torch.float32),
+                "diffusion_model.input_blocks.0.0.lora_B.weight": torch.zeros((2, 2), dtype=torch.float32),
+                "diffusion_model.input_blocks.0.0.dora_scale": torch.tensor([[10.0], [10.0]], dtype=torch.float32),
+            }
+            save_file(peft_dora_sd, str(p_peft_dora))
+            mp_stock_dora, _ = comfy.sd.load_lora_for_models(alias_patcher, None, peft_dora_sd, 1.0, 0.0)
+            mp_stock_dora.patch_model()
+            w_stock_dora = alias_model.diffusion_model.input_blocks[0][0].weight.detach().clone()
+            stock_dora_norm = float(torch.linalg.norm(w_stock_dora - w_eye).item())
+            mp_stock_dora.unpatch_model()
+            self.assertGreater(stock_dora_norm, 12.0)
+
+            (st_pd,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_path_override=str(p_peft_dora))
+            with self.assertRaises(ValueError):
+                stacker.apply_stack(model=alias_patcher, lora_stack=st_pd, max_total_norm=1.0)
+            mp_plain_dora, _, _, _ = stacker.apply_stack(model=alias_patcher, lora_stack=st_pd, max_total_norm=0.0)["result"]
+            mp_plain_dora.patch_model()
+            w_plain_dora = alias_model.diffusion_model.input_blocks[0][0].weight.detach().clone()
+            mp_plain_dora.unpatch_model()
+            self.assertTrue(torch.allclose(w_plain_dora, w_stock_dora, atol=1e-3))
+
+            # (C) Large cancelling updates (+10000 and -9999) at cap=0.25 under BOTH fp32 and fp64:
+            # computed additive norm is 0.25 (never 0 from FP32 Gram cancellation), and explicit FP32
+            # stock ComfyUI weight calculation realizes 0.25!
+            p_p10k = tdp / "p10k.safetensors"
+            p_m9999 = tdp / "m9999.safetensors"
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[10000.0], [0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_p10k),
+            )
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[-9999.0], [0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_m9999),
+            )
+            (st_c1,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_path_override=str(p_p10k))
+            (st_c2,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_stack=st_c1, lora_path_override=str(p_m9999))
+            import comfy.lora as comfy_lora_mod  # type: ignore[import-not-found]
+
+            for prec in ("fp32", "fp64"):
+                mp_can, _, can_rep, can_norm = stacker.apply_stack(
+                    model=alias_patcher, lora_stack=st_c2, max_total_norm=0.25, precision=prec
+                )["result"]
+                self.assertAlmostEqual(can_norm, 0.25, places=6)
+                self.assertIn("HIGH CANCELLATION", can_rep)
+                key_w = "diffusion_model.input_blocks.0.0.weight"
+                w_fp32_out = comfy_lora_mod.calculate_weight(
+                    mp_can.patches[key_w], w_eye.clone(), key_w, intermediate_dtype=torch.float32
+                )
+                realized_fp32 = float(torch.linalg.norm(w_fp32_out - w_eye).item())
+                self.assertAlmostEqual(realized_fp32, 0.25, places=4)
+
+            # (D) Stock format conversion (Wan Fun `lora_unet__blocks_0_cross_attn_k`):
+            # convert_lora runs BEFORE resolution so cap=1.0 realizes exact norm 1.0 (not 0.0)!
+            class MiniWanUNet(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.model_config = types.SimpleNamespace(unet_config={})
+                    self.diffusion_model = torch.nn.Module()
+                    ca = torch.nn.Module()
+                    ca.k = torch.nn.Linear(2, 2, bias=False)
+                    with torch.no_grad():
+                        ca.k.weight.copy_(torch.eye(2, dtype=torch.float32))
+                    blk0 = torch.nn.Module()
+                    blk0.cross_attn = ca
+                    self.diffusion_model.blocks = torch.nn.ModuleList([blk0])
+
+            wan_model = MiniWanUNet()
+            w_wan_eye = wan_model.diffusion_model.blocks[0].cross_attn.k.weight.detach().clone()
+            wan_patcher = comfy.model_patcher.ModelPatcher(
+                wan_model, load_device=torch.device("cpu"), offload_device=torch.device("cpu")
+            )
+            p_wan = tdp / "wan_fun.safetensors"
+            wan_sd = {
+                "lora_unet__blocks_0_cross_attn_k.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                "lora_unet__blocks_0_cross_attn_k.lora_up.weight": torch.tensor([[10.0], [0.0]], dtype=torch.float32),
+                "lora_unet__blocks_0_cross_attn_k.alpha": torch.tensor(1.0, dtype=torch.float32),
+            }
+            save_file(wan_sd, str(p_wan))
+            (st_wan,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_path_override=str(p_wan))
+            # Plain mode realizes 10.0 (matching stock load_lora_for_models).
+            mp_wan_plain, _, _, wan_plain_norm = stacker.apply_stack(
+                model=wan_patcher, lora_stack=st_wan, max_total_norm=0.0
+            )["result"]
+            self.assertAlmostEqual(wan_plain_norm, 10.0, places=5)
+            mp_wan_plain.patch_model()
+            realized_wan_plain = float(
+                torch.linalg.norm(wan_model.diffusion_model.blocks[0].cross_attn.k.weight - w_wan_eye).item()
+            )
+            mp_wan_plain.unpatch_model()
+            self.assertAlmostEqual(realized_wan_plain, 10.0, places=3)
+
+            # Cap=1.0 resolves converted key and realizes exact norm 1.0 (not 0.0!).
+            mp_wan_cap, _, _, wan_cap_norm = stacker.apply_stack(
+                model=wan_patcher, lora_stack=st_wan, max_total_norm=1.0
+            )["result"]
+            self.assertAlmostEqual(wan_cap_norm, 1.0, places=5)
+            mp_wan_cap.patch_model()
+            realized_wan_cap = float(
+                torch.linalg.norm(wan_model.diffusion_model.blocks[0].cross_attn.k.weight - w_wan_eye).item()
+            )
+            mp_wan_cap.unpatch_model()
+            self.assertAlmostEqual(realized_wan_cap, 1.0, places=3)
+
         # 2) Multi-layer FP16 + INT4 cartridge live stock ModelPatcher check.
         class TinyUNet(torch.nn.Module):
             def __init__(self) -> None:

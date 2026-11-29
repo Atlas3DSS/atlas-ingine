@@ -631,7 +631,7 @@ class AtlasLoRAManifoldStacker:
                         "min": 0.0,
                         "max": 100.0,
                         "step": 0.1,
-                        "tooltip": "Fixed total Frobenius norm cap ||sum dW||_F resolved against actual MODEL targets (0 = disabled). In exploratory 4-prompt SDXL tests at k=17, capping total update norm (e.g. 2.6) improved mean prompt alignment (0.214 vs 0.187) while weakening individual style activation; no universal stack-size cutoff exists (docs/LORA_EXPLAINER.md). Refuses DoRA or .diff/.set_weight adapters when enabled.",
+                        "tooltip": "Fixed total Frobenius norm cap ||sum dW||_F on diffusion MODEL weights (CLIP strength is independent; 0 = disabled). Certifies the computed FP64 additive update norm across resolved MODEL targets (sequential lower-precision backend patching e.g. stock ComfyUI FP16 patch_model() can drift on large cancelling updates). In exploratory 4-prompt SDXL tests at k=17, capping total update norm (e.g. 2.6) improved mean prompt alignment (0.214 vs 0.187) while weakening individual style activation; no universal stack-size cutoff exists (docs/LORA_EXPLAINER.md). Refuses DoRA, non-LoRA weight patches, or intra-file duplicate targets when enabled.",
                     },
                 ),
                 "selection_mode": (
@@ -735,9 +735,9 @@ class AtlasLoRAManifoldStacker:
     RETURN_NAMES = ("model", "clip", "report", "total_norm")
     OUTPUT_TOOLTIPS = (
         "Patched ComfyUI diffusion MODEL.",
-        "Patched ComfyUI CLIP (or None if clip input was unconnected).",
-        "Stacking summary: active/dropped LoRAs, Frobenius norm before/after cap, band counts, static OMC audit, and warnings.",
-        "Final stacked diffusion-model Frobenius norm ||sum dW||_F after all transforms and capping.",
+        "Patched ComfyUI CLIP (or None if clip input was unconnected; CLIP strengths are not capped or masked).",
+        "Stacking summary: active/dropped LoRAs, computed FP64 additive diffusion norm before/after cap, band counts, static OMC audit, and warnings.",
+        "Computed FP64 additive diffusion update Frobenius norm ||sum dW||_F after transforms and capping (CLIP independent; sequential lower-precision backend patching e.g. FP16 can drift on large cancelling updates).",
     )
     FUNCTION = "apply_stack"
     CATEGORY = NODE_CATEGORY

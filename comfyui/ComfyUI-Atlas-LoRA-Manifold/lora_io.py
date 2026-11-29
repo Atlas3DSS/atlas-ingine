@@ -102,6 +102,7 @@ class LoRAModule:
     alpha: Optional[float] = None
     mid: Optional[torch.Tensor] = None
     dora_scale: Optional[torch.Tensor] = None
+    dora_key: Optional[str] = None
     conv_kernel_shape: Tuple[int, ...] = ()
     is_text_encoder: bool = False
 
@@ -236,20 +237,46 @@ def export_key_names(base_key: str, convention: str) -> Tuple[str, str, str, str
 
 
 def _peft_pattern_lookup(pattern_map: Mapping[str, Any], module_name: str, default: Any) -> Any:
-    """Match PEFT `alpha_pattern` / `rank_pattern` keys by exact or regex/suffix match."""
+    """Mirror installed PEFT `get_pattern_key` first-match regex suffix semantics.
+
+    PEFT iterates pattern keys in insertion order and tests
+    `re.match(rf"(.*\\.)?({pat})$", key_to_match)`, returning the first match.
+    """
     if not pattern_map:
         return default
-    if module_name in pattern_map:
-        return pattern_map[module_name]
-    # PEFT matches pattern keys via regex search anchored at the end of module_name.
+    stripped = module_name
+    for pfx in ("base_model.model.", "base_model."):
+        if stripped.startswith(pfx):
+            stripped = stripped[len(pfx) :]
+            break
     for pat, val in pattern_map.items():
+        pat_s = str(pat)
         try:
-            if re.search(rf"(^|\.){re.escape(str(pat))}$", module_name) or re.fullmatch(str(pat), module_name):
+            rx = rf"(.*\.)?({pat_s})$"
+            if re.match(rx, stripped) or re.match(rx, module_name):
                 return val
         except re.error:
-            if module_name.endswith(str(pat)):
+            if stripped == pat_s or module_name == pat_s or stripped.endswith(f".{pat_s}"):
                 return val
     return default
+
+
+def _normalize_with_stock_convert_lora(raw_tensors: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+    """Run stock ComfyUI `comfy.lora_convert.convert_lora` before parsing/certification.
+
+    Falls back to Wan Fun prefix normalization when ComfyUI is not installed.
+    """
+    try:
+        import comfy.lora_convert  # type: ignore[import-not-found]
+
+        return dict(comfy.lora_convert.convert_lora(raw_tensors))
+    except ImportError:
+        if "lora_unet__blocks_0_cross_attn_k.lora_down.weight" in raw_tensors:
+            return {
+                (f"lora_unet_{k[len('lora_unet__'):]}" if k.startswith("lora_unet__") else k): v
+                for k, v in raw_tensors.items()
+            }
+        return raw_tensors
 
 
 def _load_peft_sidecar_config(safetensors_path: Path) -> Optional[Dict[str, Any]]:
@@ -277,7 +304,7 @@ def _collect_unsupported_patch_keys(
     bad: List[str] = []
     for mod in modules:
         if mod.dora_scale is not None:
-            bad.append(f"{mod.base_key}.dora_scale")
+            bad.append(mod.dora_key or f"{mod.base_key}.dora_scale")
     for key in sorted(passthrough_tensors.keys()):
         if any(key.endswith(suf) for suf in _UNSUPPORTED_PATCH_SUFFIXES):
             bad.append(key)
@@ -439,9 +466,11 @@ def _load_int4_cartridge(
         kshape = tuple(int(v) for v in conv_shapes_raw.get(base, ()))
         b_t, a_t = reshape_factors_for_conv(b_2d, a_2d, kshape)
         dora_t: Optional[torch.Tensor] = None
+        dora_k: Optional[str] = None
         for dora_key in (f"{base}.dora_scale", f"{base}.lora_magnitude_vector"):
             if dora_key in raw_tensors:
                 dora_t = raw_tensors[dora_key]
+                dora_k = dora_key
                 consumed.add(dora_key)
                 break
         rk = int(a_t.shape[0])
@@ -455,6 +484,7 @@ def _load_int4_cartridge(
                 alpha=float(rk),
                 mid=None,
                 dora_scale=dora_t,
+                dora_key=dora_k,
                 conv_kernel_shape=kshape,
                 is_text_encoder=is_text_encoder_key(base),
             )
@@ -501,6 +531,12 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
     if fmt in COMPAT_INT4_FORMATS:
         return _load_int4_cartridge(p, raw_tensors, metadata, file_size, digest)
 
+    # Normalize via stock ComfyUI `convert_lora` BEFORE parsing modules and checking
+    # unsupported patch types so converted keys (e.g. Wan Fun, USO) resolve identically
+    # to stock ComfyUI and converted control patches (.set_weight/.diff_b/.reshape_weight)
+    # are caught before exact-mode certification.
+    raw_tensors = _normalize_with_stock_convert_lora(raw_tensors)
+
     peft_cfg = _load_peft_sidecar_config(p)
     consumed: set[str] = set()
     modules: List[LoRAModule] = []
@@ -539,7 +575,7 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
                 cfg_alpha_default = peft_cfg.get("lora_alpha", cfg_r_default)
                 r_pat = peft_cfg.get("rank_pattern") or {}
                 a_pat = peft_cfg.get("alpha_pattern") or {}
-                eff_r = float(_peft_pattern_lookup(r_pat, base, r_actual))
+                eff_r = float(_peft_pattern_lookup(r_pat, base, cfg_r_default))
                 eff_a = float(_peft_pattern_lookup(a_pat, base, cfg_alpha_default))
                 if eff_r <= 0.0:
                     raise ValueError(f"Non-positive rank {eff_r} in adapter_config.json for module {base!r}")
@@ -558,14 +594,17 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
                     consumed.add(mid_key)
 
             dora_t: Optional[torch.Tensor] = None
+            dora_k_actual: Optional[str] = None
             dora_key = base + dora_suf
             if dora_key in raw_tensors:
                 dora_t = raw_tensors[dora_key]
+                dora_k_actual = dora_key
                 consumed.add(dora_key)
             else:
                 for alt_dora in (f"{base}.dora_scale", f"{base}.lora_magnitude_vector", f"{base}.lora_magnitude_vector.default.weight"):
                     if alt_dora in raw_tensors and alt_dora not in consumed:
                         dora_t = raw_tensors[alt_dora]
+                        dora_k_actual = alt_dora
                         consumed.add(alt_dora)
                         break
 
@@ -586,6 +625,7 @@ def load_lora_safetensors(path: str | Path) -> LoRAState:
                     alpha=alpha_val,
                     mid=mid_t,
                     dora_scale=dora_t,
+                    dora_key=dora_k_actual,
                     conv_kernel_shape=kshape,
                     is_text_encoder=is_text_encoder_key(base),
                 )
@@ -646,7 +686,7 @@ def build_comfy_state_dict(
         if mod.alpha is not None:
             sd[k_alpha] = torch.tensor(float(mod.alpha), dtype=torch.float32)
         if mod.dora_scale is not None:
-            sd[k_dora] = mod.dora_scale.detach().to(device="cpu").contiguous()
+            sd[mod.dora_key or k_dora] = mod.dora_scale.detach().to(device="cpu").contiguous()
     if passthrough_tensors:
         for k, v in passthrough_tensors.items():
             if k not in sd:
