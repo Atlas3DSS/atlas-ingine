@@ -865,6 +865,7 @@ int main(int argc, char** argv) {
   int host_ram_cap_gib = 128;
   int dense_max_scale = 262144;
   int coarse_scan_threshold = 24000;
+  int decode_speed_probe_tokens = 0;
   double deadline_seconds = 0.0;
   bool dense_fp8 = true;
   bool dense_kv_bf16 = false;
@@ -896,6 +897,7 @@ int main(int argc, char** argv) {
     else if (a == "--head-weights") head_weights_path = next();
     else if (a == "--causal-replay-probes") causal_replay_csv = next();
     else if (a == "--b300-capacity-ladder") b300_ladder_csv = next();
+    else if (a == "--decode-speed-probe-tokens") decode_speed_probe_tokens = std::stoi(next());
     else if (a == "--dry-run-cpu") dry_run_cpu = true;
     else throw std::invalid_argument("unknown arg: " + a);
   }
@@ -2685,6 +2687,66 @@ int main(int argc, char** argv) {
           }
         }
 
+        // Optional standalone post-rehydration decode speed probe (pure GPU decode tok/s, zero rehydration/restore mixed in).
+        Json standalone_decode_json = nullptr;
+        if (decode_speed_probe_tokens > 0) {
+          restore_active_snapshot(*st_ptr, ckpt_snap, stream);
+          int bench_rp = 0;
+          Json bench_ls = Json::array();
+          std::vector<PageRetrievalHit> bench_hits;
+          if (use_kv_ram && ram_store.page_count() > 0 && cfg.rehydrate_top_k_pages > 0) {
+            const int take = std::min<int>(cfg.rehydrate_top_k_pages, int(ram_store.page_count()));
+            for (int pi = 0; pi < take; ++pi) {
+              const auto& rec = ram_store.page(pi);
+              PageRetrievalHit h;
+              h.page_id = rec.page_id;
+              h.logical_start = rec.logical_start;
+              h.logical_end = rec.logical_end;
+              h.suppressed = rec.taboo_suppressed;
+              bench_hits.push_back(h);
+            }
+          }
+          const int bench_alen = inject_rehydrated_pages(bench_hits, bench_rp, bench_ls, false);
+          // 4 untimed warmup steps + N timed pure decode steps (matching greedy decode loop)
+          constexpr int kWarmup = 4;
+          std::vector<float> tmp_logits(UNPADDED_VOCAB);
+          std::int64_t cur_tok = 42;
+          std::int64_t cur_lpos = logical_pos;
+          int cur_act = bench_alen;
+          auto step_one = [&]() {
+            CUDA_CHECK(cudaMemcpyAsync(dec_buf.token.data, &cur_tok, sizeof(cur_tok), cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos.p, &cur_lpos, sizeof(cur_lpos), cudaMemcpyHostToDevice, stream));
+            const std::int64_t full_off = cur_lpos - cur_act;
+            dec_ptr->decode(dec_buf, static_cast<const std::int64_t*>(d_pos.p), false, stream, active_hooks, full_off);
+            CUDA_CHECK(cudaMemcpyAsync(tmp_logits.data(), dec_buf.logits.data, tmp_logits.size() * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const int nxt = argmax_logits(tmp_logits);
+            cur_tok = (nxt >= 0) ? std::int64_t(nxt) : 42;
+            ++cur_lpos;
+            ++cur_act;
+          };
+          for (int wi = 0; wi < kWarmup; ++wi) step_one();
+          const auto t_dec0 = Clock::now();
+          for (int di = 0; di < decode_speed_probe_tokens; ++di) step_one();
+          const double dec_s = elapsed_s(t_dec0);
+          standalone_decode_json = {
+              {"tokens", decode_speed_probe_tokens},
+              {"warmup_tokens", kWarmup},
+              {"active_len_pre_rehydrate", active_len},
+              {"active_len_post_rehydrate", bench_alen},
+              {"rehydrated_pages", bench_rp},
+              {"decode_seconds", dec_s},
+              {"decode_tok_per_s", double(decode_speed_probe_tokens) / std::max(dec_s, 1e-9)},
+              {"avg_decode_ms", 1000.0 * dec_s / double(decode_speed_probe_tokens)},
+          };
+          std::printf("  [%s] Scale %d standalone decode (%d tok, active=%d->%d): %.2f tok/s (%.2f ms/tok)\n",
+                      aname.c_str(), target_scale, decode_speed_probe_tokens, active_len, bench_alen,
+                      standalone_decode_json["decode_tok_per_s"].get<double>(),
+                      standalone_decode_json["avg_decode_ms"].get<double>());
+          std::fflush(stdout);
+        }
+
         // Restore clean stream state and verify 100%-byte full-state restore identity before advancing!
         restore_active_snapshot(*st_ptr, ckpt_snap, stream);
         auto post_snap = capture_active_snapshot(*st_ptr, logical_pos, active_len, active_lpos, stream);
@@ -2728,6 +2790,7 @@ int main(int argc, char** argv) {
             {"active_injected_spans", active_injected_json},
             {"suppressed_injected_spans", suppressed_injected_json},
             {"causal_replay", causal_replay_json},
+            {"standalone_decode_probe", standalone_decode_json},
             {"probes", probe_rows},
         };
         report["arms"][aname] = {
