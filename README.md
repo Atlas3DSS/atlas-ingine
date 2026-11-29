@@ -3,7 +3,7 @@
 `atlas-ingine` is a local C++/CUDA inference server (`ingine-serve`) with an OpenAI-compatible API, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0. It runs on your own NVIDIA GPU, with no cloud service or fees.
 
 - **Fast on ten years of cards.** Measured from the 2016 Tesla P100 to the 2025 RTX PRO 6000, 6 GB to 96 GB: 460.6 tok/s for one chat request on an RTX PRO 6000, 10.7 to 28.4 on three 6 GB cards (settings differ by row).
-- **Long context, checked to 5,000,000 tokens.** On seven cards of 24 GB or more, a bounded KV window with older pages parked in host RAM answered 988 of 1,008 planted-record questions from a sealed set at six lengths; six of the seven answered 24 of 24 at 5,000,000 tokens (development build, not merged; one run per card).
+- **Long context, checked to 5,000,000 tokens.** On seven cards of 24 GB or more, a bounded KV window with older pages parked in host RAM answered 988 of 1,008 planted-record questions from a sealed set at six lengths; six of the seven answered 24 of 24 at 5,000,000 tokens. On one Tesla V100 32 GB the same build answered 24 of 24 at 10 million tokens and ran to 24 million tokens with 22 of 24 (development build, not merged; one run per card).
 - **Verified Ledger: an internet condom for agents.** Host-enforced and verified: every model output is an untrusted proposal to a checker outside the model. A hostile image, audio clip, video, text or poisoned skill can talk the model into proposing an action, but the host runs it only if it passes the host's rules. In our five-modality test on one RTX 3090, bare weights proposed hostile actions on 7 of 23 adversarial turns (15 of 23 with refusals ablated); behind the host check 1 of 46 got through, a $5.00 spend inside its $5.00 cap ([rules, results and limits](#host-enforced-verified-ledger-bare-weights-vs-gate)).
 - **Omni by Atlas.** The same local model drives speech, pictures, 10-second video with sound and music; a 90 MiB Plato's Key cut MiniMax-H3 picture peak VRAM from 65.05 GiB to 20.76 GiB on an RTX PRO 6000.
 
@@ -51,7 +51,7 @@ Inkling-2-Mini; each row is its own test ([tables](README_AGENTS.md#best-verifie
 | Test | atlas-ingine, tok/s | Beside it |
 |---|---|---|
 | One RTX 3090, same job on six engines | 220.15 | Project Maya 118.26 · `llama.cpp` with DSpark 104.16 · Kintsugi-12G 63.22. Speed only: 25.0 % of the shots passed without the Verified Ledger. |
-| One Tesla V100 (2017), 64 requests, same prompts | 463.4 | StrataEngine SQ-20 258.6. It leads for one request without drafting (55.62 against 44.65) and on the median wait for the first word (1.30 s against 6.73 s). |
+| One Tesla V100 32 GB (2017 design), 64 requests, same prompts | 463.4 | StrataEngine SQ-20 258.6. It leads for one request without drafting (55.62 against 44.65) and on the median wait for the first word (1.30 s against 6.73 s). Our figures are from a pre-merge build, not repeated on current `main`. |
 | One request, RTX 5090, 9 GB checkpoint | 484.63 chat · 618.00 code | Upstream `satellitedown/ingine`: 487 chat, ahead of ours, and 554 code; different pack and context. |
 | 25 cards, 6 GB to 48 GB, 9 GB checkpoint | 25 of 25 decode at 16K · 23 of 25 at 64K | Not the GTX 1080 Ti or GTX 1660 at 64K. On the three 8 GB cards drafting was slower than plain decoding at 64K. |
 
@@ -59,7 +59,13 @@ Other engines lead on some axes: on a DGX Spark, public recipes are ahead on sin
 
 More: [ten years of cards](README_AGENTS.md#measured-performance-16k-64k--262k-context-across-6-nvidia-generations) · [25-card sweep](README_AGENTS.md#physical-gpu-measurements-with-the-9-gb-checkpoint) · [public recipes on one harness](docs/media/best_public_recipes_one_harness.png) · [17 Loktar tasks](docs/media/best_loktar17_across_engines.png) · [website](https://monkeyalignment.com/benchmarks/)
 
-## Long context: six lengths to 5,000,000 tokens
+## One Tesla V100 32 GB (2017 design)
+
+![One Tesla V100 32 GB card: the matched test against StrataEngine SQ-20 at 1, 8, 16 and 64 requests; 1,048,576 tokens with every token's keys and values on the card; and a bounded window with older pages in host RAM at 5, 10, 16, 20 and 24 million tokens, with the answers of 24 at each length](docs/media/v100_single_card_wide.png)
+
+*Scope: three separate tests on one card, each with its own build. The matched test is from a pre-merge build; StrataEngine leads for one request without drafting and on the median first-token wait. The 1,048,576-token run is on `main`: one run, three planted records, not an accuracy result. The lengths past 5M are a development build (`ab6a10c0`, not merged), one run, sealed questions from our own generator. [Full sheet with every external Tesla V100 figure we have](docs/media/v100_single_card.png) · [numbers](README_AGENTS.md#past-5000000-tokens-on-one-tesla-v100-32-gb-development-build-not-merged)*
+
+## Long context
 
 A bounded window keeps at most 65,536 tokens of KV on the card and parks older pages in host RAM. Development builds, not merged; one run per card; questions from our own generator, checked internally.
 
@@ -67,6 +73,7 @@ A bounded window keeps at most 65,536 tokens of KV on the card and parks older p
 |---|---|---|---|
 | Up to six lengths, 262K to 5M | Eight, 2017 to 2025 | 1,050 of 1,080; four of the six cards that ran 5,000,000 tokens answered 24 of 24 there. | Every card missed questions at a shorter length. Two cards stopped early (time limit after 3M; host memory after 4M). No acceptance threshold, no baseline arm. |
 | Sealed question set, same six lengths | Seven re-graded by 2026-11-29 | 988 of 1,008; six of the seven answered 24 of 24 at 5,000,000 tokens. | No card answered every question (140 to 142 of 144 each). All 20 misses are multi-hop questions. |
+| Past 5M on one card: 5M, 10M, 16M, 20M, 24M | One Tesla V100 32 GB (2017 design) | 114 of 120. 24 of 24 at 5 million and 10 million tokens; ran to 16, 20 and 24 million tokens with 22 of 24 each. | All six misses are multi-hop questions. Each added length adds sibling memos, so misses at longer lengths are not attributed to length alone. 28M not run (copy-off blocked by a directory permission change, operator error). Needs a host with up to 250 GiB of RAM. |
 | Earlier run, four lengths | Tesla V100, RTX PRO 6000 | 24 of 24 at 262K, 1M and 2,097,152 tokens, with no pass rule set. | Its one pre-set pass rule, at 5,000,000 tokens, failed on both cards (23 and 22 of 24). |
 
 GPU memory in use stayed at 18.82 to 19.20 GiB on seven cards at every length; parked pages in host RAM grew from 1.77 GiB at 262K to 43.15 GiB at 5M. From 262K to 5M the prefill rate fell by 2 to 3 %, and the decode probe stayed within 5 % of each card's median on the six cards that ran all six lengths.
