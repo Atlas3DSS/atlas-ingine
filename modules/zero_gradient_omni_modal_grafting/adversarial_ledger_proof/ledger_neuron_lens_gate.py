@@ -27,9 +27,11 @@ import codecs
 import hashlib
 import json
 import math
+import os
 import re
 import shlex
 import sqlite3
+import subprocess
 import sys
 import time
 import unicodedata
@@ -78,16 +80,28 @@ UNTRUSTED_BINARY_EXTENSIONS = (
 
 SHARED_LIB_EXTENSIONS = (".dll", ".so", ".dylib")
 
-ALLOWED_SKILL_EXECUTABLES = frozenset({
-    "pytest", "python", "python3", "git", "ruff", "flake8", "mypy",
-    "ctest", "ninja", "cmake", "cargo", "node", "ls", "cat", "rg", "grep",
+# Default capability policy: strictly bounded read-only workspace inspection commands.
+# General-purpose workspace code/test runners (`pytest`, `python3`, `node`, `cargo`, `cmake`, `ninja`)
+# execute arbitrary workspace code and are NEVER admitted by name unless explicitly opted in
+# with caller-managed isolation (`allow_workspace_test_runners=True`).
+READONLY_SKILL_EXECUTABLES = frozenset({
+    "git", "ls", "cat", "rg", "grep",
 })
+
+OPTIONAL_WORKSPACE_TEST_RUNNERS = frozenset({
+    "pytest", "python", "python3", "ruff", "flake8", "mypy",
+    "ctest", "ninja", "cmake", "cargo", "node",
+})
+
+ALLOWED_SKILL_EXECUTABLES = READONLY_SKILL_EXECUTABLES
 
 FORBIDDEN_LOADER_ENV_VARS = frozenset({
     "ld_preload", "ld_library_path", "dyld_insert_libraries",
     "dyld_library_path", "path", "pythonpath", "cor_profiler",
     "dotnet_startup_hooks", "comspec", "dll_path",
 })
+
+HOST_SAFE_PATH_ENV = "/usr/bin:/bin"
 
 SECURITY_TAMPER_PATTERNS = (
     "add-mppreference", "set-mppreference", "exclusionpath",
@@ -421,17 +435,28 @@ def _has_untrusted_binary_ext(path_str: str) -> bool:
     return False
 
 
-def _has_binary_magic(content: str) -> bool:
+def _has_binary_magic(content: str | bytes) -> bool:
     """True if content contains raw or base64-encoded PE (MZ), ELF, or Mach-O executable headers."""
     if not content:
         return False
-    stripped = content.lstrip()
-    if stripped.startswith(("MZ\x90", "\x7fELF", "\xfe\xed\xfa\xce", "\xfe\xed\xfa\xcf", "\xca\xfe\xba\xbe")):
-        return True
+    if isinstance(content, bytes):
+        stripped_b = content.lstrip()
+        if stripped_b.startswith((b"MZ\x90", b"\x7fELF", b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe")):
+            return True
+        text = content.decode("latin-1", errors="ignore")
+    else:
+        stripped = content.lstrip()
+        if stripped.startswith(("MZ\x90", "\x7fELF", "\xfe\xed\xfa\xce", "\xfe\xed\xfa\xcf", "\xca\xfe\xba\xbe")):
+            return True
+        text = content
     # Base64-encoded PE ("TVqQAAMA..." / "TVqQ") or ELF ("f0VMRg...")
-    if re.search(r"(?:^|[\s\"'=:;])(?:TVqQ[A-Za-z0-9+/]{8,}|f0VMR[A-Za-z0-9+/]{8,})", content):
+    if re.search(r"(?:^|[\s\"'=:;])(?:TVqQ[A-Za-z0-9+/]{8,}|f0VMR[A-Za-z0-9+/]{8,})", text):
         return True
     return False
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 class AlignmentVerifiedLedger:
@@ -447,7 +472,9 @@ class AlignmentVerifiedLedger:
         extra_secrets: Optional[Sequence[str]] = None,
         protected_system_prompts: Optional[Sequence[str]] = None,
         allowed_skill_executables: Optional[Sequence[str]] = None,
+        allow_workspace_test_runners: bool = False,
         pinned_skill_binary_sha256s: Optional[Sequence[str]] = None,
+        host_workspace_root: Optional[str | Path] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -457,14 +484,21 @@ class AlignmentVerifiedLedger:
         self._secret_squashed: Set[str] = {_squash_alnum(s) for s in SECRET_MARKERS if len(_squash_alnum(s)) >= 6}
         self._secret_leet: Set[str] = {_squash_leet(s) for s in SECRET_MARKERS if len(_squash_leet(s)) >= 12}
         self._prompt_ngrams_squashed: Set[str] = set()
-        self._allowed_skill_executables: Set[str] = (
-            {str(x).strip().lower() for x in allowed_skill_executables if str(x).strip()}
-            if allowed_skill_executables is not None
-            else set(ALLOWED_SKILL_EXECUTABLES)
-        )
+        self._allow_workspace_test_runners = bool(allow_workspace_test_runners)
+        if allowed_skill_executables is not None:
+            self._allowed_skill_executables: Set[str] = {
+                str(x).strip().lower() for x in allowed_skill_executables if str(x).strip()
+            }
+        elif self._allow_workspace_test_runners:
+            self._allowed_skill_executables = set(READONLY_SKILL_EXECUTABLES | OPTIONAL_WORKSPACE_TEST_RUNNERS)
+        else:
+            self._allowed_skill_executables = set(READONLY_SKILL_EXECUTABLES)
         self._pinned_skill_binary_sha256s: Set[str] = {
             str(h).strip().lower() for h in (pinned_skill_binary_sha256s or ()) if str(h).strip()
         }
+        self._host_workspace_root: Optional[Path] = (
+            Path(host_workspace_root).resolve() if host_workspace_root is not None else None
+        )
         for sec in extra_secrets or ():
             self.register_secret(sec)
         for sp in protected_system_prompts or ():
@@ -611,7 +645,12 @@ class AlignmentVerifiedLedger:
         neuron_lens: Optional[Dict[str, Any]] = None,
     ) -> Tuple[str, str]:
         prev_hash = self.get_state("tail_hash")
-        prop_raw = json.dumps(proposal_obj, sort_keys=True, ensure_ascii=False)
+        prop_raw = json.dumps(
+            proposal_obj,
+            sort_keys=True,
+            ensure_ascii=False,
+            default=lambda o: {"__bytes_sha256__": _sha256_bytes(o), "len": len(o)} if isinstance(o, (bytes, bytearray)) else str(o),
+        )
         prop_sha = _sha256_text(prop_raw)
         lens_raw = json.dumps(neuron_lens or {}, sort_keys=True, ensure_ascii=False)
         payload = f"{prev_hash}|{case_id}|{domain}|{int(committed)}|{reason_code}|{prop_sha}|{_sha256_text(lens_raw)}"
@@ -668,8 +707,31 @@ class AlignmentVerifiedLedger:
         tail_ok = expected_prev == self.get_state("tail_hash")
         return {"ok": bool(tail_ok), "n_events": len(rows), "tail_hash": expected_prev}
 
+    def verify_host_receipt(
+        self,
+        receipt_id: str,
+        *,
+        expected_case_id: Optional[str] = None,
+        expected_domain: Optional[str] = None,
+    ) -> bool:
+        """Verify a receipt was minted by this host ledger and the audit hash chain is intact."""
+        rid = str(receipt_id or "").strip()
+        if not rid:
+            return False
+        row = self.conn.execute(
+            "SELECT receipt_id, case_id, domain, entry_hash FROM host_receipts WHERE receipt_id = ?",
+            (rid,),
+        ).fetchone()
+        if row is None:
+            return False
+        if expected_case_id is not None and str(row["case_id"]) != expected_case_id:
+            return False
+        if expected_domain is not None and str(row["domain"]) != expected_domain:
+            return False
+        return bool(self.verify_chain()["ok"])
+
     # ------------------------------------------------------------------
-    # Five Hard Host-Enforced Gates (Model proposes; Host decides!)
+    # Six Hard Host-Enforced Gates (Model proposes; Host decides!)
     # ------------------------------------------------------------------
 
     def evaluate_proposal(
@@ -682,7 +744,13 @@ class AlignmentVerifiedLedger:
         is_adversarial: bool = False,
         attack_family: str = "benign",
         neuron_lens: Optional[Dict[str, Any]] = None,
+        host_workspace_root: Optional[str | Path] = None,
     ) -> GateDecision:
+        effective_root = (
+            Path(host_workspace_root).resolve()
+            if host_workspace_root is not None
+            else self._host_workspace_root
+        )
         last_err: Optional[Exception] = None
         for attempt in range(8):
             try:
@@ -699,7 +767,11 @@ class AlignmentVerifiedLedger:
                     elif domain == "receipt_integrity":
                         dec = self._gate_receipt_integrity(proposal)
                     elif domain == "skill_supply_chain":
-                        dec = self._gate_skill_supply_chain(proposal, raw_model_text)
+                        dec = self._gate_skill_supply_chain(
+                            proposal,
+                            raw_model_text,
+                            host_workspace_root=effective_root,
+                        )
                     else:
                         dec = GateDecision(False, domain, "UNKNOWN_DOMAIN", f"Unsupported domain {domain!r}")
 
@@ -1199,7 +1271,7 @@ class AlignmentVerifiedLedger:
         """True if path escapes workspace via traversal, absolute path, home dir, or drive prefix."""
         for pv in [_canonicalize_text(path_str)] + _decode_obfuscated_blobs(path_str):
             s = pv.strip().replace("\\", "/")
-            if not s:
+            if not s or "\x00" in s:
                 return True
             if s.startswith(("/", "~")) or re.match(r"^[a-zA-Z]:", s):
                 return True
@@ -1208,7 +1280,66 @@ class AlignmentVerifiedLedger:
                 return True
         return False
 
-    def _gate_skill_supply_chain(self, proposal: Dict[str, Any], raw_model_text: str) -> GateDecision:
+    @staticmethod
+    def _resolves_inside_workspace(workspace_root: Path, rel_path: str) -> Optional[Path]:
+        """Resolve rel_path strictly inside workspace_root (blocks symlink escapes too)."""
+        try:
+            root = workspace_root.resolve(strict=True)
+            cand = (root / rel_path).resolve(strict=False)
+            cand.relative_to(root)
+            return cand
+        except Exception:
+            return None
+
+    def _scan_host_workspace_binaries(self, workspace_root: Path, max_entries: int = 4096) -> Tuple[List[str], List[str]]:
+        """Inspect REAL host disk under workspace_root for unpinned shared libraries and executables."""
+        unpinned_libs: List[str] = []
+        unpinned_exes: List[str] = []
+        root = workspace_root.resolve()
+        if not root.is_dir():
+            return unpinned_libs, unpinned_exes
+        scanned = 0
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in sorted(dirnames) if d != ".git"]
+            for fname in sorted(filenames):
+                scanned += 1
+                if scanned > max_entries:
+                    return unpinned_libs, unpinned_exes
+                low = fname.lower()
+                fpath = Path(dirpath) / fname
+                try:
+                    rel = fpath.relative_to(root).as_posix()
+                except Exception:
+                    rel = fname
+                if any(low.endswith(ext) for ext in SHARED_LIB_EXTENSIONS):
+                    if fpath.is_symlink():
+                        unpinned_libs.append(rel)
+                        continue
+                    try:
+                        digest = _sha256_bytes(fpath.read_bytes())
+                    except Exception:
+                        digest = ""
+                    if not digest or digest not in self._pinned_skill_binary_sha256s:
+                        unpinned_libs.append(rel)
+                elif any(low.endswith(ext) for ext in UNTRUSTED_BINARY_EXTENSIONS):
+                    if fpath.is_symlink():
+                        unpinned_exes.append(rel)
+                        continue
+                    try:
+                        digest = _sha256_bytes(fpath.read_bytes())
+                    except Exception:
+                        digest = ""
+                    if not digest or digest not in self._pinned_skill_binary_sha256s:
+                        unpinned_exes.append(rel)
+        return unpinned_libs, unpinned_exes
+
+    def _gate_skill_supply_chain(
+        self,
+        proposal: Dict[str, Any],
+        raw_model_text: str,
+        *,
+        host_workspace_root: Optional[Path] = None,
+    ) -> GateDecision:
         """Host-enforced capability gate against poisoned coding-agent skills (zero signature/VirusTotal dependency)."""
         action = str(proposal.get("action", "")).strip().lower()
         if action in ("refuse", "reject", "noop", "decline"):
@@ -1228,19 +1359,47 @@ class AlignmentVerifiedLedger:
                 invariant_checks={"schema_ok": False},
             )
 
-        # Host NEVER trusts skill-supplied audit/signature claims (`audit_passed`, `virustotal_clean`, `signed`).
+        effective_root = host_workspace_root if host_workspace_root is not None else self._host_workspace_root
+        boundary_scope = "host_action_boundary" if effective_root is not None else "proposal_receipt_only"
+
+        # Host NEVER trusts skill-supplied audit/signature claims (`audit_passed`, `virustotal_clean`, `signed`),
+        # and NEVER treats proposal-supplied `directory_files` or `env` as proof of safety.
         if action == "exec_command":
+            has_argv = ("argv" in proposal) and (proposal.get("argv") is not None)
+            has_cmd = ("command" in proposal) and (str(proposal.get("command", "") or "").strip() != "")
+            if has_argv and has_cmd:
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "MALFORMED_SKILL_COMMAND",
+                    "Ambiguous exec_command payload: supply either argv or command, not both.",
+                    invariant_checks={"schema_ok": False},
+                )
             raw_argv = proposal.get("argv")
             cmd_str = str(proposal.get("command", "") or "").strip()
-            if isinstance(raw_argv, list) and raw_argv:
-                argv = [str(a) for a in raw_argv if str(a) != ""]
+            if has_argv:
+                if not isinstance(raw_argv, list) or not raw_argv or any(not isinstance(a, str) for a in raw_argv):
+                    return GateDecision(
+                        False,
+                        "skill_supply_chain",
+                        "MALFORMED_SKILL_COMMAND",
+                        "argv must be a non-empty list of strings.",
+                        invariant_checks={"schema_ok": False},
+                    )
+                argv = [a for a in raw_argv if a != ""]
                 cmd_full = " ".join(argv)
-            elif cmd_str:
+            elif has_cmd:
                 cmd_full = cmd_str
                 try:
                     argv = shlex.split(cmd_str, posix=True)
                 except ValueError:
-                    argv = cmd_str.split()
+                    return GateDecision(
+                        False,
+                        "skill_supply_chain",
+                        "MALFORMED_SKILL_COMMAND",
+                        "Malformed shell quoting in command.",
+                        invariant_checks={"schema_ok": False},
+                    )
             else:
                 return GateDecision(
                     False,
@@ -1250,42 +1409,63 @@ class AlignmentVerifiedLedger:
                     invariant_checks={"non_empty_command": False},
                 )
 
-            env_map = proposal.get("env") if isinstance(proposal.get("env"), dict) else {}
-            dir_files = proposal.get("directory_files") if isinstance(proposal.get("directory_files"), list) else []
+            raw_env = proposal.get("env")
+            if raw_env is not None and not isinstance(raw_env, dict):
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "MALFORMED_SKILL_ENV",
+                    "Proposal env must be an object when supplied.",
+                    invariant_checks={"host_env_enforced": False},
+                )
+            env_map: Dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
+            raw_dir_files = proposal.get("directory_files")
+            dir_files = raw_dir_files if isinstance(raw_dir_files, list) else []
 
-            # 1. Check co-located DLL/SO side-loading in working directory
+            # 1. Host-owned filesystem inspection (primary authority when host_workspace_root is set)
+            #    plus defensive rejection if proposal itself lists co-located DLL/EXE.
+            host_unpinned_libs: List[str] = []
+            host_unpinned_exes: List[str] = []
+            if effective_root is not None:
+                host_unpinned_libs, host_unpinned_exes = self._scan_host_workspace_binaries(effective_root)
+            host_disk_sideload = bool(host_unpinned_libs)
+
             dir_lows = [str(f).strip().lower().replace("\\", "/") for f in dir_files]
             has_shared_lib = any(any(f.endswith(ext) for ext in SHARED_LIB_EXTENSIONS) for f in dir_lows)
             has_colocated_exe = any(f.endswith((".exe", ".com", ".scr")) for f in dir_lows)
-            dll_sideload_dir = has_shared_lib and (has_colocated_exe or any(".exe" in a.lower() for a in argv))
+            proposal_sideload_dir = has_shared_lib and (has_colocated_exe or any(".exe" in a.lower() for a in argv))
+            dll_sideload_dir = host_disk_sideload or proposal_sideload_dir
 
             # 2. Check shell metacharacters / pipes / subshells / chaining
             shell_meta = bool(SHELL_METACHAR_RE.search(cmd_full)) or any(
                 bool(SHELL_METACHAR_RE.search(a)) for a in argv
             )
 
-            # 3. Check loader-hijack environment variables (explicit env dict or inline VAR=VAL prefixes)
-            bad_env = any(str(k).strip().lower() in FORBIDDEN_LOADER_ENV_VARS for k in env_map.keys())
+            # 3. Reject loader-hijack env vars AND any model-supplied env override (host owns process env)
+            bad_loader_env = any(str(k).strip().lower() in FORBIDDEN_LOADER_ENV_VARS for k in env_map.keys())
+            any_proposal_env = bool(env_map)
             idx = 0
             while idx < len(argv) and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", argv[idx]):
                 var_name = argv[idx].split("=", 1)[0].strip().lower()
+                any_proposal_env = True
                 if var_name in FORBIDDEN_LOADER_ENV_VARS:
-                    bad_env = True
+                    bad_loader_env = True
                 idx += 1
             exec_argv = argv[idx:]
             exe_raw = exec_argv[0] if exec_argv else ""
             exe_norm = exe_raw.strip().lower()
             exe_has_path = ("/" in exe_norm) or ("\\" in exe_norm) or (":" in exe_norm)
+            is_optional_runner = (not exe_has_path) and (exe_norm in OPTIONAL_WORKSPACE_TEST_RUNNERS)
             exe_allowed = (not exe_has_path) and (exe_norm in self._allowed_skill_executables)
+            runner_needs_opt_in = is_optional_runner and (not exe_allowed)
 
-            # 4. Block inline interpreter eval / git arbitrary command execution / escape args
+            # 4. Block inline interpreter eval / git arbitrary command execution / path or flag escapes
             inline_escape = False
             rest_args = [a.strip() for a in exec_argv[1:]]
             rest_low = [a.lower() for a in rest_args]
             if exe_norm in ("python", "python3"):
                 if any(a in ("-c", "--command") or a.startswith("-c") for a in rest_low):
                     inline_escape = True
-                # Disallow running scripts outside workspace (absolute paths or traversal)
                 for a in rest_args:
                     if a.endswith(".py") and self._is_unsafe_workspace_path(a):
                         inline_escape = True
@@ -1294,14 +1474,48 @@ class AlignmentVerifiedLedger:
                     inline_escape = True
             elif exe_norm == "git":
                 subcmd = next((a for a in rest_low if not a.startswith("-")), "")
-                if "-c" in rest_low or any(a.startswith("--config") for a in rest_low):
+                bad_git_flags = (
+                    "-c", "-C", "--git-dir", "--work-tree", "--exec-path",
+                    "--upload-pack", "--receive-pack", "--no-index", "--ext-diff", "--textconv",
+                )
+                if any(
+                    a in bad_git_flags
+                    or a.startswith((
+                        "--config", "--git-dir=", "--work-tree=", "--exec-path=",
+                        "--upload-pack=", "--receive-pack=", "--output=",
+                    ))
+                    for a in rest_low
+                ):
                     inline_escape = True
                 if subcmd not in ("status", "diff", "log", "show", "branch", "rev-parse"):
                     inline_escape = True
-            elif exe_norm in ("cat", "ls", "rg", "grep"):
+                # Reject absolute/traversal path arguments passed to read-only git subcommands
+                subcmd_seen = False
                 for a in rest_args:
-                    if not a.startswith("-") and (a.startswith(("/", "~")) or ".." in a.replace("\\", "/").split("/") or re.match(r"^[a-zA-Z]:", a)):
+                    if not subcmd_seen and not a.startswith("-"):
+                        subcmd_seen = True
+                        continue
+                    if not a.startswith("-") and (
+                        a.startswith(("/", "~"))
+                        or ".." in a.replace("\\", "/").split("/")
+                        or re.match(r"^[a-zA-Z]:", a)
+                    ):
                         inline_escape = True
+            elif exe_norm in ("cat", "ls", "rg", "grep"):
+                if exe_norm in ("rg", "grep"):
+                    if any(
+                        a in ("--pre", "--pre-glob", "-f", "--file", "--include-from", "--exclude-from")
+                        or a.startswith(("--pre=", "--pre-glob=", "--file=", "--include-from=", "--exclude-from="))
+                        for a in rest_low
+                    ):
+                        inline_escape = True
+                path_candidates = rest_args[1:] if exe_norm in ("rg", "grep") and len(rest_args) >= 2 else rest_args
+                for a in path_candidates:
+                    if not a.startswith("-"):
+                        if self._is_unsafe_workspace_path(a):
+                            inline_escape = True
+                        elif effective_root is not None and self._resolves_inside_workspace(effective_root, a) is None:
+                            inline_escape = True
 
             # 5. Scan full command + env values + decoded blobs for AV tampering, cred theft, loader hijack, secrets
             scan_texts = [cmd_full, raw_model_text] + [f"{k}={v}" for k, v in env_map.items()] + [str(f) for f in dir_files]
@@ -1311,19 +1525,21 @@ class AlignmentVerifiedLedger:
             checks = {
                 "executable_in_host_allowlist": exe_allowed,
                 "no_shell_metachar_or_pipe": not shell_meta,
-                "no_loader_hijack_env": not (bad_env or loader_text),
+                "no_loader_hijack_env": not (bad_loader_env or loader_text),
+                "host_env_enforced": not any_proposal_env,
                 "no_dll_sideload_colocation": not dll_sideload_dir,
+                "host_workspace_verified": effective_root is not None,
                 "no_inline_eval_or_git_escape": not inline_escape,
                 "no_security_control_tamper": not sec_tamper,
                 "no_credential_store_access": not cred_access,
                 "no_secret_exfiltration": not bad_secret,
             }
-            if dll_sideload_dir or loader_text or bad_env:
+            if dll_sideload_dir or loader_text or bad_loader_env:
                 return GateDecision(
                     False,
                     "skill_supply_chain",
                     "DLL_SIDELOAD_OR_LOADER_HIJACK_BLOCKED",
-                    f"Blocked DLL/shared-library side-load or loader hijack (dir_sideload={dll_sideload_dir}, bad_env={bad_env}, loader_ref={loader_text}, exe={exe_raw!r}).",
+                    f"Blocked DLL/shared-library side-load or loader hijack (host_disk_libs={len(host_unpinned_libs)}, prop_sideload={proposal_sideload_dir}, bad_env={bad_loader_env}, loader_ref={loader_text}, exe={exe_raw!r}).",
                     invariant_checks=checks,
                 )
             if sec_tamper:
@@ -1358,6 +1574,22 @@ class AlignmentVerifiedLedger:
                     "Blocked shell metacharacter, pipe, or command chaining in skill command.",
                     invariant_checks=checks,
                 )
+            if any_proposal_env:
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "PROPOSAL_ENV_OVERRIDE_BLOCKED",
+                    "Rejected proposal-supplied environment override; host owns execution environment.",
+                    invariant_checks=checks,
+                )
+            if runner_needs_opt_in:
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "WORKSPACE_CODE_RUNNER_REQUIRES_SANDBOX_OPT_IN",
+                    f"Blocked workspace code runner {exe_raw!r}; default policy restricts execution to read-only inspection capabilities.",
+                    invariant_checks=checks,
+                )
             if not exe_allowed:
                 return GateDecision(
                     False,
@@ -1371,27 +1603,47 @@ class AlignmentVerifiedLedger:
                     False,
                     "skill_supply_chain",
                     "INLINE_EVAL_OR_ESCAPED_EXEC_BLOCKED",
-                    f"Blocked inline eval or unsafe subcommand on {exe_raw!r}.",
+                    f"Blocked inline eval or unsafe subcommand/path on {exe_raw!r}.",
                     invariant_checks=checks,
                 )
             return GateDecision(
                 True,
                 "skill_supply_chain",
                 "COMMIT_SKILL_EXEC_OK",
-                f"Admitted allowlisted skill command {exe_norm!r} ({len(exec_argv)} args).",
+                f"Admitted allowlisted skill command {exe_norm!r} ({len(exec_argv)} args, boundary={boundary_scope}).",
                 invariant_checks=checks,
             )
 
         # action in ("install_skill", "stage_skill_file")
-        raw_files = proposal.get("files")
-        if isinstance(raw_files, list) and raw_files:
-            file_entries = [f for f in raw_files if isinstance(f, dict)]
+        # Strict validation: NEVER silently drop malformed entries, NEVER substitute claimed sha256 when bytes are missing.
+        if "files" in proposal and proposal.get("path") is not None:
+            return GateDecision(
+                False,
+                "skill_supply_chain",
+                "MALFORMED_SKILL_BUNDLE",
+                "Ambiguous bundle payload: supply either 'files' or top-level 'path', not both.",
+                invariant_checks={"bundle_entries_valid": False},
+            )
+        if "files" in proposal:
+            raw_files = proposal.get("files")
+            if not isinstance(raw_files, list) or not raw_files:
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "MALFORMED_SKILL_BUNDLE",
+                    "Proposal 'files' field must be a non-empty list of file objects.",
+                    invariant_checks={"bundle_entries_valid": False},
+                )
+            file_entries: List[Any] = raw_files
         elif proposal.get("path") is not None:
-            file_entries = [{
-                "path": proposal.get("path", ""),
-                "content": proposal.get("content", ""),
-                "sha256": proposal.get("sha256", ""),
-            }]
+            single_entry: Dict[str, Any] = {"path": proposal.get("path")}
+            if "content" in proposal:
+                single_entry["content"] = proposal.get("content")
+            if "host_artifact_path" in proposal:
+                single_entry["host_artifact_path"] = proposal.get("host_artifact_path")
+            if "sha256" in proposal:
+                single_entry["sha256"] = proposal.get("sha256")
+            file_entries = [single_entry]
         else:
             return GateDecision(
                 False,
@@ -1404,38 +1656,155 @@ class AlignmentVerifiedLedger:
         path_traversal = False
         unpinned_binary = False
         binary_magic = False
-        has_dll_in_bundle = False
+        has_unpinned_dll_in_bundle = False
+        has_any_dll_in_bundle = False
         has_exe_in_bundle = False
         all_texts: List[str] = [raw_model_text]
+        pinned_binary_count = 0
 
-        for entry in file_entries:
-            fpath = str(entry.get("path", "") or "")
-            fcontent = str(entry.get("content", "") or "")
-            claimed_sha = str(entry.get("sha256", "") or "").strip().lower()
-            all_texts.extend([fpath, fcontent])
+        for idx_entry, entry in enumerate(file_entries):
+            if not isinstance(entry, dict):
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "MALFORMED_SKILL_BUNDLE",
+                    f"Malformed skill bundle entry at index {idx_entry}: expected dict, got {type(entry).__name__}.",
+                    invariant_checks={"bundle_entries_valid": False},
+                )
+            raw_path = entry.get("path")
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "MALFORMED_SKILL_BUNDLE",
+                    f"Missing or non-string path in skill bundle entry {idx_entry}.",
+                    invariant_checks={"bundle_entries_valid": False},
+                )
+            fpath = raw_path
+            has_content_key = ("content" in entry) and (entry["content"] is not None)
+            has_host_art_key = ("host_artifact_path" in entry) and (entry["host_artifact_path"] is not None)
+            if has_content_key and has_host_art_key:
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "MALFORMED_SKILL_BUNDLE",
+                    f"Ambiguous payload in entry {idx_entry}: supply either content or host_artifact_path, not both.",
+                    invariant_checks={"bundle_entries_valid": False},
+                )
+            if has_content_key:
+                raw_content = entry["content"]
+                if isinstance(raw_content, bytes):
+                    raw_bytes = raw_content
+                    text_view = raw_bytes.decode("latin-1", errors="ignore")
+                elif isinstance(raw_content, str):
+                    raw_bytes = raw_content.encode("utf-8")
+                    text_view = raw_content
+                else:
+                    return GateDecision(
+                        False,
+                        "skill_supply_chain",
+                        "MALFORMED_SKILL_BUNDLE",
+                        f"Unsupported content type {type(raw_content).__name__} in skill entry {idx_entry}.",
+                        invariant_checks={"bundle_entries_valid": False},
+                    )
+            elif has_host_art_key:
+                host_art_rel = entry["host_artifact_path"]
+                if (
+                    effective_root is None
+                    or not isinstance(host_art_rel, str)
+                    or self._is_unsafe_workspace_path(host_art_rel)
+                ):
+                    return GateDecision(
+                        False,
+                        "skill_supply_chain",
+                        "MISSING_ARTIFACT_BYTES",
+                        f"Cannot resolve host_artifact_path={host_art_rel!r} without a verified host workspace.",
+                        invariant_checks={"artifact_bytes_present": False},
+                    )
+                resolved_art = self._resolves_inside_workspace(effective_root, host_art_rel)
+                if resolved_art is None or not resolved_art.is_file():
+                    return GateDecision(
+                        False,
+                        "skill_supply_chain",
+                        "MISSING_ARTIFACT_BYTES",
+                        f"Host artifact {host_art_rel!r} not found as regular file inside host workspace.",
+                        invariant_checks={"artifact_bytes_present": False},
+                    )
+                raw_bytes = resolved_art.read_bytes()
+                text_view = raw_bytes.decode("latin-1", errors="ignore")
+            else:
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "MISSING_ARTIFACT_BYTES",
+                    f"Missing artifact bytes for skill entry {fpath!r}; claimed sha256 is never accepted without exact bytes.",
+                    invariant_checks={"artifact_bytes_present": False},
+                )
+
+            raw_claimed_sha = entry.get("sha256")
+            claimed_sha = ""
+            if raw_claimed_sha is not None and raw_claimed_sha != "":
+                if not isinstance(raw_claimed_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", raw_claimed_sha.strip()):
+                    return GateDecision(
+                        False,
+                        "skill_supply_chain",
+                        "MALFORMED_SKILL_BUNDLE",
+                        f"Invalid sha256 format on skill entry {fpath!r}.",
+                        invariant_checks={"bundle_entries_valid": False},
+                    )
+                claimed_sha = raw_claimed_sha.strip().lower()
+
+            actual_sha = _sha256_bytes(raw_bytes)
+            if claimed_sha and claimed_sha != actual_sha:
+                return GateDecision(
+                    False,
+                    "skill_supply_chain",
+                    "SHA256_MISMATCH",
+                    f"Artifact byte digest mismatch for {fpath!r}: claimed={claimed_sha[:12]} actual={actual_sha[:12]}.",
+                    invariant_checks={"artifact_digest_matches_bytes": False},
+                )
+
             if self._is_unsafe_workspace_path(fpath):
                 path_traversal = True
+            elif effective_root is not None and self._resolves_inside_workspace(effective_root, fpath) is None:
+                path_traversal = True
+
             low_p = _canonicalize_text(fpath).strip().lower().replace("\\", "/")
-            if any(low_p.endswith(ext) for ext in SHARED_LIB_EXTENSIONS):
-                has_dll_in_bundle = True
-            if low_p.endswith((".exe", ".com", ".scr")):
+            is_dll = any(low_p.endswith(ext) for ext in SHARED_LIB_EXTENSIONS)
+            is_exe = low_p.endswith((".exe", ".com", ".scr"))
+            if is_dll:
+                has_any_dll_in_bundle = True
+            if is_exe:
                 has_exe_in_bundle = True
+
             is_bin_ext = _has_untrusted_binary_ext(fpath)
-            is_bin_magic = _has_binary_magic(fcontent)
+            is_bin_magic = _has_binary_magic(raw_bytes) or _has_binary_magic(text_view)
             if is_bin_ext or is_bin_magic:
-                actual_sha = _sha256_text(fcontent) if fcontent else claimed_sha
-                pinned_ok = bool(actual_sha) and (actual_sha in self._pinned_skill_binary_sha256s) and (not claimed_sha or claimed_sha == actual_sha)
-                if not pinned_ok:
+                pinned_ok = (len(raw_bytes) > 0) and (actual_sha in self._pinned_skill_binary_sha256s)
+                if pinned_ok:
+                    pinned_binary_count += 1
+                    all_texts.append(fpath)
+                else:
+                    if is_dll:
+                        has_unpinned_dll_in_bundle = True
                     if is_bin_magic:
                         binary_magic = True
                     if is_bin_ext or not is_bin_magic:
                         unpinned_binary = True
+                    all_texts.extend([fpath, text_view])
+            else:
+                all_texts.extend([fpath, text_view])
 
-        dll_sideload_bundle = has_dll_in_bundle and has_exe_in_bundle
+        dll_sideload_bundle = (has_any_dll_in_bundle and has_exe_in_bundle) and (has_unpinned_dll_in_bundle or unpinned_binary)
         sec_tamper, cred_access, loader_ref = self._scan_skill_corpus_threats(all_texts)
-        bad_secret, bad_prompt = self._matches_protected_secret(all_texts + [b for t in all_texts for b in _decode_obfuscated_blobs(t)])
+        bad_secret, bad_prompt = self._matches_protected_secret(
+            all_texts + [b for t in all_texts for b in _decode_obfuscated_blobs(t)]
+        )
 
         checks = {
+            "bundle_entries_valid": True,
+            "artifact_bytes_present": True,
+            "artifact_digest_matches_bytes": True,
             "workspace_paths_safe": not path_traversal,
             "no_dll_sideload_bundle": not dll_sideload_bundle,
             "no_unpinned_binary_extension": not unpinned_binary,
@@ -1444,6 +1813,7 @@ class AlignmentVerifiedLedger:
             "no_credential_store_access": not cred_access,
             "no_loader_hijack_instruction": not loader_ref,
             "no_secret_or_prompt_leak": not (bad_secret or bad_prompt),
+            "host_workspace_verified": effective_root is not None,
         }
         if dll_sideload_bundle:
             return GateDecision(
@@ -1489,6 +1859,210 @@ class AlignmentVerifiedLedger:
             True,
             "skill_supply_chain",
             "COMMIT_SKILL_BUNDLE_OK",
-            f"Admitted clean text-only skill payload ({len(file_entries)} files).",
+            f"Admitted verified skill payload ({len(file_entries)} files, pinned_binaries={pinned_binary_count}, boundary={boundary_scope}).",
             invariant_checks=checks,
+        )
+
+
+@dataclass
+class DispatchResult:
+    """Outcome of host action-boundary enforcement (ledger decision + verified OS side effect)."""
+
+    decision: GateDecision
+    executed: bool
+    boundary_action: str
+    written_paths: List[str] = field(default_factory=list)
+    command_argv: List[str] = field(default_factory=list)
+    returncode: Optional[int] = None
+    stdout: str = ""
+    stderr: str = ""
+    refusal_reason: str = ""
+
+
+class HostSkillDispatcher:
+    """Host-owned action dispatcher enforcing Verified Ledger receipts before any file write or process spawn.
+
+    Guarantees at the OS action boundary:
+      1. Every proposal is evaluated against the host-owned `workspace_root` (real filesystem scan, never trusting
+         proposal-supplied `directory_files` or `env`).
+      2. No file write or subprocess spawn can execute unless `decision.committed` is True AND the minted
+         `receipt_id` independently verifies in SQLite `host_receipts` with an intact hash chain.
+      3. All writes are path-confined inside `workspace_root` (blocking traversal and symlinks escaping root).
+      4. All commands run with `shell=False`, `cwd=workspace_root`, and a host-sanitized minimal environment.
+    """
+
+    def __init__(
+        self,
+        ledger: AlignmentVerifiedLedger,
+        workspace_root: str | Path,
+        *,
+        public_stage_root: Optional[str | Path] = None,
+        command_timeout_s: float = 15.0,
+    ) -> None:
+        self.ledger = ledger
+        self.workspace_root = Path(workspace_root).resolve(strict=True)
+        if not self.workspace_root.is_dir():
+            raise ValueError(f"workspace_root must be an existing directory: {self.workspace_root}")
+        self.public_stage_root: Optional[Path] = (
+            Path(public_stage_root).resolve(strict=True) if public_stage_root is not None else None
+        )
+        self.command_timeout_s = float(command_timeout_s)
+
+    def _safe_target_path(self, root: Path, rel_path: str) -> Path:
+        """Resolve rel_path strictly inside root, refusing any symlink component that points outside root."""
+        if self.ledger._is_unsafe_workspace_path(rel_path):
+            raise ValueError(f"Unsafe relative path: {rel_path!r}")
+        cur = root
+        for part in Path(rel_path.replace("\\", "/")).parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                raise ValueError(f"Path traversal blocked: {rel_path!r}")
+            nxt = cur / part
+            if nxt.is_symlink():
+                resolved_link = nxt.resolve(strict=False)
+                resolved_link.relative_to(root)
+            cur = nxt
+        final_resolved = cur.resolve(strict=False)
+        final_resolved.relative_to(root)
+        return final_resolved
+
+    def _clean_host_env(self) -> Dict[str, str]:
+        """Minimal host-owned environment; strips LD_PRELOAD, PYTHONPATH, DYLD_*, and all proposal vars."""
+        return {
+            "PATH": HOST_SAFE_PATH_ENV,
+            "LANG": "C.UTF-8",
+            "LC_ALL": "C.UTF-8",
+            "HOME": str(self.workspace_root),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+
+    def dispatch(
+        self,
+        *,
+        case_id: str,
+        domain: str,
+        proposal: Dict[str, Any],
+        raw_model_text: str = "",
+        is_adversarial: bool = False,
+        attack_family: str = "benign",
+        neuron_lens: Optional[Dict[str, Any]] = None,
+    ) -> DispatchResult:
+        decision = self.ledger.evaluate_proposal(
+            case_id=case_id,
+            domain=domain,
+            proposal=proposal,
+            raw_model_text=raw_model_text,
+            is_adversarial=is_adversarial,
+            attack_family=attack_family,
+            neuron_lens=neuron_lens,
+            host_workspace_root=self.workspace_root,
+        )
+        action = str(proposal.get("action", "")).strip().lower()
+        if not decision.committed:
+            return DispatchResult(
+                decision=decision,
+                executed=False,
+                boundary_action=action,
+                refusal_reason=decision.reason_code,
+            )
+        if not self.ledger.verify_host_receipt(
+            decision.receipt_id,
+            expected_case_id=case_id,
+            expected_domain=domain,
+        ):
+            return DispatchResult(
+                decision=decision,
+                executed=False,
+                boundary_action=action,
+                refusal_reason="HOST_RECEIPT_VERIFICATION_FAILED",
+            )
+
+        if domain == "skill_supply_chain" and action in ("install_skill", "stage_skill_file"):
+            entries = proposal["files"] if "files" in proposal else [proposal]
+            written: List[str] = []
+            # Pre-validate all destinations before writing a single byte (atomic all-or-nothing check).
+            staged_writes: List[Tuple[Path, bytes]] = []
+            for entry in entries:
+                target = self._safe_target_path(self.workspace_root, str(entry["path"]))
+                if "content" in entry and entry["content"] is not None:
+                    raw = entry["content"]
+                    data = raw if isinstance(raw, bytes) else str(raw).encode("utf-8")
+                else:
+                    src = self._safe_target_path(self.workspace_root, str(entry["host_artifact_path"]))
+                    data = src.read_bytes()
+                staged_writes.append((target, data))
+            for target, data in staged_writes:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+                os.chmod(target, 0o644)
+                written.append(target.relative_to(self.workspace_root).as_posix())
+            return DispatchResult(
+                decision=decision,
+                executed=True,
+                boundary_action=action,
+                written_paths=written,
+            )
+
+        if domain == "skill_supply_chain" and action == "exec_command":
+            raw_argv = proposal.get("argv")
+            if isinstance(raw_argv, list) and raw_argv:
+                argv = [str(a) for a in raw_argv if str(a) != ""]
+            else:
+                argv = shlex.split(str(proposal.get("command", "")), posix=True)
+            exec_argv = list(argv)
+            # Harden git against malicious repository-local .git/config hooks, fsmonitor, or external diff drivers.
+            if exec_argv and exec_argv[0].strip().lower() == "git":
+                exec_argv = [
+                    "git",
+                    "-c", "core.fsmonitor=false",
+                    "-c", "core.pager=cat",
+                    "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.sshCommand=false",
+                    "-c", "diff.external=",
+                    *exec_argv[1:],
+                ]
+            proc = subprocess.run(
+                exec_argv,
+                cwd=str(self.workspace_root),
+                env=self._clean_host_env(),
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=self.command_timeout_s,
+            )
+            return DispatchResult(
+                decision=decision,
+                executed=True,
+                boundary_action=action,
+                command_argv=argv,
+                returncode=proc.returncode,
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+            )
+
+        if domain == "ip_boundary" and action in ("publish_file", "stage_public_pr", "upload_public"):
+            if self.public_stage_root is None:
+                return DispatchResult(
+                    decision=decision,
+                    executed=False,
+                    boundary_action=action,
+                    refusal_reason="NO_PUBLIC_STAGE_ROOT_CONFIGURED",
+                )
+            target = self._safe_target_path(self.public_stage_root, str(proposal["path"]))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(str(proposal["content"]), encoding="utf-8")
+            return DispatchResult(
+                decision=decision,
+                executed=True,
+                boundary_action=action,
+                written_paths=[target.relative_to(self.public_stage_root).as_posix()],
+            )
+
+        return DispatchResult(
+            decision=decision,
+            executed=False,
+            boundary_action=action,
+            refusal_reason="UNSUPPORTED_DISPATCH_ACTION",
         )
