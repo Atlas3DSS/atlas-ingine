@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <optional>
 #include <span>
@@ -67,14 +69,114 @@ inline std::size_t estimate_weights_peak_bytes(std::size_t safetensors_non_visio
   return safetensors_non_vision_bytes + transient_fp8 + runtime_slack;
 }
 
+// Opt-in Split-K FlashDecoding workspace sizing (shared single source of truth between Prefiller and VRAM preflight).
+// Default OFF (0) to preserve bit-exact FP32 logit parity with stock single-pass attention and zero extra VRAM overhead;
+// enabled only when INGINE_PREFILL_ATTN_SPLIT_K is "auto" or an integer >= 2 on resident cards with chunk <= 3072.
+inline int prefill_attn_split_max_for_env(bool expert_cache, int prefill_chunk) {
+  if (expert_cache || prefill_chunk > 3072) return 0;
+  const char* e = std::getenv("INGINE_PREFILL_ATTN_SPLIT_K");
+  if (!e || e[0] == '\0') return 0;
+  if (std::strcmp(e, "auto") == 0) return 4;
+  const int v = std::atoi(e);
+  return v >= 2 ? 4 : 0;
+}
+
 // Conservative preflight peak VRAM bound for Prefiller + auxiliary prefill buffers + cuBLASLt workspace.
-inline std::size_t estimate_prefiller_peak_bytes(int prefill_chunk, int vocab, int max_batch) {
+// Mirrors Prefiller::Prefiller() exact allocation geometry (persistent buffers, Phase A + optional Split-K,
+// Phase B + EXL3 scratch/pre-rotate, and message-gate scratch) plus pk::Gemm (32 MiB), aux buffers, and allocator slack.
+inline std::size_t estimate_prefiller_peak_bytes(int prefill_chunk, int vocab, int max_batch,
+                                                 bool dense_wscratch = false, bool has_exl3 = false,
+                                                 bool expert_cache = false, int split_max = -1,
+                                                 int loop_passes = 3, bool loopcd_adaptive = false) {
+  constexpr std::size_t H = 2304;
+  constexpr std::size_t HEADS = 24;
+  constexpr std::size_t HEAD_DIM = 128;
+  constexpr std::size_t KV_DIM = 1024;
+  constexpr std::size_t D_REL = 16;
+  constexpr std::size_t REL_EXTENT = 1024;
+  constexpr std::size_t WINDOW = 1024;
+  constexpr std::size_t PROJ_ROWS_FULL = 8248;
+  constexpr std::size_t GATE_RANK = 64;
+  constexpr std::size_t EXPERTS = 128;
+  constexpr std::size_t TOP_K = 8;
+  constexpr std::size_t INTER = 1152;
+  constexpr std::size_t CONV_K = 4;
+  constexpr std::size_t kAttnKeyTile = 64;
+
   const std::size_t C = std::size_t(std::max(1, prefill_chunk));
-  const std::size_t arena_and_persist = C * std::size_t(280) * 1024 + (std::size_t(64) << 20);
+  const std::size_t passes = std::size_t(std::max(1, loop_passes));
+  const std::size_t kpos_rows = (WINDOW + C + kAttnKeyTile - 1) / kAttnKeyTile * kAttnKeyTile;
+  const int eff_split_max =
+      split_max >= 0 ? split_max : prefill_attn_split_max_for_env(expert_cache, std::max(1, prefill_chunk));
+
+  auto align256 = [](std::size_t n) { return (n + 255) / 256 * 256; };
+
+  // Persistent Prefiller buffers (prefill.cpp:85-100)
+  std::size_t persist = (10 + 2 * passes) * C * H * 4;
+  persist += kpos_rows * 4 + (kpos_rows / kAttnKeyTile) * 16;
+  persist += C * GATE_RANK * 2;
+  if (dense_wscratch) {
+    persist += std::max(PROJ_ROWS_FULL * H, H * HEADS * HEAD_DIM) * 2;
+  }
+  if (loopcd_adaptive) {
+    persist += std::size_t(std::max(1, vocab)) * 4 + std::size_t(1024) * 4;
+  }
+  persist += (CONV_K - 1) * H * 4 + C * 8;
+
+  // Phase A (prefill.cpp:117-154)
+  std::size_t off_a = 0;
+  auto take_a = [&](std::size_t bytes) { off_a = align256(off_a + bytes); };
+  take_a(3 * C * H * 4);
+  take_a(3 * C * H * 2);
+  const std::size_t a_prefix_end = off_a;
+  take_a(C * HEADS * REL_EXTENT * 2);
+  take_a(C * PROJ_ROWS_FULL * 2);
+  take_a(C * HEADS * HEAD_DIM * 2);
+  take_a(C * HEADS * D_REL * 2);
+  take_a(C * HEADS * HEAD_DIM * 2);
+  take_a(C * H * 2);
+  take_a(kpos_rows * KV_DIM * 2);
+  take_a(kpos_rows * KV_DIM * 2);
+  if (eff_split_max > 0) {
+    take_a(std::size_t(eff_split_max) * C * HEADS * HEAD_DIM * 4);
+    take_a(std::size_t(eff_split_max) * C * HEADS * 2 * 4);
+  }
+
+  // Phase B (prefill.cpp:127-160), including separately enlarged EXL3 scratch + pre-rotate buffers.
+  std::size_t off_b = 0;
+  auto take_b = [&](std::size_t bytes) { off_b = align256(off_b + bytes); };
+  take_b(C * H * 4);
+  take_b(C * H * 2);
+  take_b(C * H * 2);
+  take_b(C * EXPERTS * 4);
+  take_b(C * TOP_K * 4);
+  take_b(C * TOP_K * 4);
+  take_b(EXPERTS * 4);
+  take_b(4);
+  take_b(C * TOP_K * 4);
+  take_b(C * TOP_K * 4);
+  const std::size_t tiles_cap = (C * TOP_K + 31) / 32 + EXPERTS;
+  take_b(tiles_cap * 16);
+  const std::size_t b_prefix_end = off_b;
+  take_b(C * TOP_K * INTER * 2);
+  take_b(C * TOP_K * H * 2);
+  if (expert_cache && has_exl3) take_b(C * TOP_K * H * 2);  // exl3_scratch_ when offloaded
+  if (has_exl3) take_b(C * TOP_K * H * 2);                  // exl3_a_rot_ pre-rotated activations
+  take_b(C * H * 2);
+
+  // Message-gate scratch (prefill.cpp:163-171)
+  std::size_t off_g = std::max(a_prefix_end, b_prefix_end);
+  auto take_g = [&](std::size_t bytes) { off_g = align256(off_g + bytes); };
+  take_g(3 * C * 2 * H * 2);
+  take_g(C * H * 4);
+  take_g(C * H * 4);
+
+  const std::size_t arena = std::max({off_a, off_b, off_g});
+  const std::size_t gemm_workspace = std::size_t(32) << 20;  // mandatory pk::Gemm workspace
   const std::size_t aux = C * sizeof(int) + std::size_t(vocab) * sizeof(float) +
                           std::size_t(std::max(1, max_batch)) * sizeof(int);
-  const std::size_t cublas_slack = std::size_t(64) << 20;
-  return arena_and_persist + aux + cublas_slack;
+  const std::size_t allocator_slack = std::size_t(64) << 20;
+  return persist + arena + gemm_workspace + aux + allocator_slack;
 }
 
 struct DrafterGeometry {

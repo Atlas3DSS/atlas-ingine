@@ -793,6 +793,31 @@ void test_staggered_milestone_and_accounting() {
     const std::size_t p_est = ingine::model::estimate_prefiller_peak_bytes(512, kProdVocab, 12);
     CHECK(p_est > (std::size_t(200) << 20));
     CHECK(!ingine::model::check_vram_lease_fit(p_est - 1, p_est).ok);
+
+    // Exact Prefiller geometry boundary checks (#1034 review: default C=3072, C=2048 dense_fp8, EXL3 offloaded Phase B).
+    // C=3072, TP1/PASSES=3, resident NVFP4, B=1: split_max=4 actual+32M+aux >= 993 MiB; split_max=0 >= 846 MiB.
+    const std::size_t p_3072_s0 =
+        ingine::model::estimate_prefiller_peak_bytes(3072, kProdVocab, 1, false, false, false, 0, 3);
+    const std::size_t p_3072_s4 =
+        ingine::model::estimate_prefiller_peak_bytes(3072, kProdVocab, 1, false, false, false, 4, 3);
+    CHECK(p_3072_s0 >= (std::size_t(910) << 20));   // >= 846.79 MiB actual + 64 MiB slack
+    CHECK(p_3072_s4 >= (std::size_t(1056) << 20));  // >= 993.04 MiB actual + 64 MiB slack (exceeds 995.48 MiB floor!)
+    CHECK(!ingine::model::check_vram_lease_fit(std::size_t(996) << 20, p_3072_s4).ok);
+    CHECK(ingine::model::check_vram_lease_fit(p_3072_s4, p_3072_s4).ok);
+    // C=2048 dense_fp8: wscratch (~36.25 MiB) included; split_max=4 exceeds 713.99 MiB lower bound.
+    const std::size_t p_2048_fp8_s0 =
+        ingine::model::estimate_prefiller_peak_bytes(2048, kProdVocab, 1, true, false, false, 0, 3);
+    const std::size_t p_2048_fp8_s4 =
+        ingine::model::estimate_prefiller_peak_bytes(2048, kProdVocab, 1, true, false, false, 4, 3);
+    CHECK(p_2048_fp8_s0 >= (std::size_t(676) << 20));
+    CHECK(p_2048_fp8_s4 >= (std::size_t(774) << 20));
+    CHECK(!ingine::model::check_vram_lease_fit(std::size_t(714) << 20, p_2048_fp8_s4).ok);
+    // C=3072 offloaded EXL3 (expert_cache=true, has_exl3=true, split_max=0): Phase B (exl3_scratch + exl3_a_rot)
+    // dominates Phase A (447.39 MiB vs 381.58 MiB), so bound MUST strictly exceed resident native split_max=0!
+    const std::size_t p_3072_exl3_offload =
+        ingine::model::estimate_prefiller_peak_bytes(3072, kProdVocab, 1, false, true, true, 0, 3);
+    CHECK(p_3072_exl3_offload > p_3072_s0 + (std::size_t(60) << 20));
+    CHECK(!ingine::model::check_vram_lease_fit(p_3072_exl3_offload - 1, p_3072_exl3_offload).ok);
   }
 }
 

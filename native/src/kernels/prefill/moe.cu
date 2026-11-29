@@ -442,16 +442,32 @@ __global__ void prefill_expert_tap_kernel(const ActT* __restrict__ act, MoeWork 
 
 }  // namespace
 
-int moe_tile_rows(int T) {
-  // Turing (64 KiB opt-in) and Pascal (48 KiB) use the <=48 KiB TM=32 wgemm path for all T.
-  if (current_max_smem_optin() < 90000) return 32;
+int moe_tile_rows_for_smem(int T, bool has_exl3, int max_smem_optin) {
+  // Turing (64 KiB opt-in) and Pascal (48 KiB) require TM=32 for non-EXL3 projections; clamp shared
+  // tile selection before routing so pure-EXL3 and mixed EXL3/non-EXL3 layers never pass TM!=32.
+  if (max_smem_optin < 90000) return 32;
+  if (has_exl3) {
+    static const int forced_exl3 = [] {
+      const char* e = std::getenv("INGINE_EXL3_TILE_ROWS");
+      if (!e || e[0] == '\0') return 0;
+      const int v = std::atoi(e);
+      return (v == 32 || v == 64 || v == 128) ? v : 0;
+    }();
+    return forced_exl3 ? forced_exl3 : (T >= 512 ? 64 : 32);
+  }
   static const int forced = [] {
     const char* e = std::getenv("INGINE_MOE_TILE_ROWS");
     const int v = e ? std::atoi(e) : 0;
-    return v == 32 || v == 128 ? v : 0;
+    return v == 32 || v == 64 || v == 128 ? v : 0;
   }();
   return forced ? forced : T <= 512 ? 32 : 128;
 }
+
+int moe_tile_rows_for_layer(int T, bool has_exl3) {
+  return moe_tile_rows_for_smem(T, has_exl3, current_max_smem_optin());
+}
+
+int moe_tile_rows(int T) { return moe_tile_rows_for_smem(T, false, current_max_smem_optin()); }
 
 int moe_tiles_capacity(int max_T) { return (max_T * kTopK + 31) / 32 + kExperts; }
 

@@ -87,6 +87,8 @@ class Prefiller {
   ActT *xin_, *xm_, *xf_;
   float *mixf_, *msgs_, *mixm_;
   ActT *proj_, *q_, *rel16_, *rel_, *krows_, *vrows_, *attn_out_, *wo_out_;
+  float *attn_split_o_ = nullptr, *attn_split_ml_ = nullptr;
+  int attn_split_max_ = 0;
   int* kpos_;
   int4* bounds_;
   ActT *gin_, *g16_;
@@ -95,7 +97,7 @@ class Prefiller {
   int* idx_;
   int *counts_, *tiles_n_, *pair_token_, *pair_dst_;
   int4* tiles_;
-  ActT *act_, *down_, *moe_sum_, *exl3_scratch_;
+  ActT *act_, *down_, *moe_sum_, *exl3_scratch_, *exl3_a_rot_;
   ActT* wscratch_;  // dequantized FP8 rows of wproj / wo (dense_fp8)
   float* logits_weak_ = nullptr;    // [UNPADDED_VOCAB] scratch when loopcd_mode_ == LogitsAdaptive
   float* loopcd_reduce_ = nullptr;  // [kLoopCdReduceFloatsPerRow] scratch when loopcd_mode_ == LogitsAdaptive

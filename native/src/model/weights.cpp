@@ -665,12 +665,17 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
     // Prefiller aliases Attention vs MLP scratch (including EXL3 scratch) in one phase arena plus
     // 2 * chunk * HIDDEN * 4 B per loop pass for B2[p] and E[p] (~280 KiB/tok + 48 MiB at L=3).
     // When --attn-requant q5_k runs without --dense-fp8, Prefiller also allocates wscratch_ (38.07 MiB).
+    // When any layer uses EXL3, Phase B also allocates exl3_a_rot_ (C * TOP_K * H * 2 B).
     const std::size_t extra_wscratch =
         (w.attn_q5_k && !w.dense_fp8)
             ? (std::max(std::size_t(PROJ_ROWS_FULL) * H, std::size_t(H) * HEADS * HEAD_DIM) * 2)
             : 0;
+    bool any_exl3_offload = false;
+    for (int l = 0; l < LAYERS; ++l) any_exl3_offload |= is_exl3(w.expert_formats[l]);
+    const std::size_t extra_exl3_prerot =
+        any_exl3_offload ? (std::size_t(offload.prefill_chunk) * std::size_t(TOP_K) * std::size_t(H) * 2) : 0;
     const std::size_t prefill_bytes =
-        offload_prefill_vram_bytes(offload.prefill_chunk, offload.loop_passes) + extra_wscratch;
+        offload_prefill_vram_bytes(offload.prefill_chunk, offload.loop_passes) + extra_wscratch + extra_exl3_prerot;
     // DSpark drafter weights + shortlist + FP8 global KV ring (min(max_ctx, 65536) * 2 KiB) +
     // verify buffers (widths 2/4/8) + prefill taps when --spec is active (measured ~1.09 GB at 64K/1024).
     const std::size_t spec_bytes =

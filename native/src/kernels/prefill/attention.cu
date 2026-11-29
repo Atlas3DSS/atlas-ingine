@@ -24,6 +24,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace ingine::kernels::prefill {
@@ -170,6 +171,33 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint16_t u) {
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+// Volta sm_70 transposed V-SMEM helpers: store V as [D][BK] swizzled by 8-half k-chunks (same 16 KiB footprint)
+// so P*V issues 2 conflict-free ld_smem_u64 loads per HMMA instead of 8 scalar ld_smem_u16 + shift/OR ops.
+__device__ __forceinline__ void store_v4x4_trans(uint16_t* Vs, int row, int d0, uint32_t x, uint32_t y) {
+  const int sub_r = (threadIdx.x >> 3) & 3;
+  const int r0 = row & ~3;
+  const uint32_t px = __shfl_xor_sync(0xffffffffu, x, 8);
+  const uint32_t py = __shfl_xor_sync(0xffffffffu, y, 8);
+  const uint32_t a = (sub_r & 1) ? __byte_perm(px, x, 0x7632) : __byte_perm(x, px, 0x5410);
+  const uint32_t b = (sub_r & 1) ? __byte_perm(py, y, 0x7632) : __byte_perm(y, py, 0x5410);
+  const uint32_t ex = __shfl_xor_sync(0xffffffffu, (sub_r < 2) ? b : a, 16);
+  const uint32_t lo = (sub_r < 2) ? a : ex;
+  const uint32_t hi = (sub_r < 2) ? ex : b;
+  const int d_out = d0 + sub_r;
+  *reinterpret_cast<uint2*>(Vs + swz<8>(d_out, r0 >> 3) + (r0 & 4)) = make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ void store_v2x2_trans(uint16_t* Vs, int row, int d0, uint32_t w) {
+  const int sub_r = (threadIdx.x >> 4) & 1;
+  const int r0 = row & ~1;
+  const uint32_t pw = __shfl_xor_sync(0xffffffffu, w, 16);
+  const uint32_t t = sub_r ? __byte_perm(pw, w, 0x7632) : __byte_perm(w, pw, 0x5410);
+  const int d_out = d0 + sub_r;
+  *reinterpret_cast<uint32_t*>(Vs + swz<8>(d_out, r0 >> 3) + (r0 & 7)) = t;
+}
+#endif
+
 template <int KV_FMT, bool EXPLICIT, int STAGES>
 __device__ __forceinline__ void store_tile(Smem<STAGES>& s, int buf, const KvRegs<KV_FMT>& r) {
   const int tid = threadIdx.x;
@@ -198,7 +226,17 @@ __device__ __forceinline__ void store_tile(Smem<STAGES>& s, int buf, const KvReg
       vout.z = safe_h2(fmaf(float((vu >> 16) & 0xfu), vd, v_neg8d), fmaf(float((vu >> 20) & 0xfu), vd, v_neg8d));
       vout.w = safe_h2(fmaf(float((vu >> 24) & 0xfu), vd, v_neg8d), fmaf(float((vu >> 28) & 0xfu), vd, v_neg8d));
       *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, 4 * blk + sub)]) = kout;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+      const int d0 = 32 * blk + 8 * sub;
+      const uint32_t vp[4] = {vout.x, vout.y, vout.z, vout.w};
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        s.v[buf][swz<8>(d0 + 2 * p, row >> 3) + (row & 7)] = uint16_t(vp[p] & 0xffffu);
+        s.v[buf][swz<8>(d0 + 2 * p + 1, row >> 3) + (row & 7)] = uint16_t(vp[p] >> 16);
+      }
+#else
       *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 4 * blk + sub)]) = vout;
+#endif
     }
   } else if constexpr (KV_FMT == 3) {
 #pragma unroll
@@ -212,8 +250,17 @@ __device__ __forceinline__ void store_tile(Smem<STAGES>& s, int buf, const KvReg
       k1.z = e4m3x2_to_bf16x2(kw[3] & 0xffff); k1.w = e4m3x2_to_bf16x2(kw[3] >> 16);
       *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, 2 * c)]) = k0;
       *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, 2 * c + 1)]) = k1;
-      *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 2 * c)]) = fp4x8_to_half8(r.v[i].x);
-      *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 2 * c + 1)]) = fp4x8_to_half8(r.v[i].y);
+      const uint4 v0 = fp4x8_to_half8(r.v[i].x);
+      const uint4 v1 = fp4x8_to_half8(r.v[i].y);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+      store_v4x4_trans(s.v[buf], row, 16 * c + 0, v0.x, v0.y);
+      store_v4x4_trans(s.v[buf], row, 16 * c + 4, v0.z, v0.w);
+      store_v4x4_trans(s.v[buf], row, 16 * c + 8, v1.x, v1.y);
+      store_v4x4_trans(s.v[buf], row, 16 * c + 12, v1.z, v1.w);
+#else
+      *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 2 * c)]) = v0;
+      *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 2 * c + 1)]) = v1;
+#endif
     }
   } else if constexpr (KV_FMT == 1) {
 #pragma unroll
@@ -232,8 +279,15 @@ __device__ __forceinline__ void store_tile(Smem<STAGES>& s, int buf, const KvReg
       v1.z = e4m3x2_to_half2(vw[3] & 0xffff); v1.w = e4m3x2_to_half2(vw[3] >> 16);
       *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, 2 * c)]) = k0;
       *reinterpret_cast<uint4*>(&s.k[buf][swz<DCH>(row, 2 * c + 1)]) = k1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+      store_v4x4_trans(s.v[buf], row, 16 * c + 0, v0.x, v0.y);
+      store_v4x4_trans(s.v[buf], row, 16 * c + 4, v0.z, v0.w);
+      store_v4x4_trans(s.v[buf], row, 16 * c + 8, v1.x, v1.y);
+      store_v4x4_trans(s.v[buf], row, 16 * c + 12, v1.z, v1.w);
+#else
       *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 2 * c)]) = v0;
       *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, 2 * c + 1)]) = v1;
+#endif
     }
   } else {
 #pragma unroll
@@ -245,7 +299,14 @@ __device__ __forceinline__ void store_tile(Smem<STAGES>& s, int buf, const KvReg
       v.y = bf16x2_to_half2(r.v[i].y);
       v.z = bf16x2_to_half2(r.v[i].z);
       v.w = bf16x2_to_half2(r.v[i].w);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+      store_v2x2_trans(s.v[buf], row, 8 * c + 0, v.x);
+      store_v2x2_trans(s.v[buf], row, 8 * c + 2, v.y);
+      store_v2x2_trans(s.v[buf], row, 8 * c + 4, v.z);
+      store_v2x2_trans(s.v[buf], row, 8 * c + 6, v.w);
+#else
       *reinterpret_cast<uint4*>(&s.v[buf][swz<DCH>(row, c)]) = v;
+#endif
     }
   }
   if constexpr (EXPLICIT) {
@@ -253,7 +314,7 @@ __device__ __forceinline__ void store_tile(Smem<STAGES>& s, int buf, const KvReg
   }
 }
 
-template <int KV_FMT, bool EXPLICIT, int STAGES>
+template <int KV_FMT, bool EXPLICIT, int STAGES, bool SPLIT_K = false>
 __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   extern __shared__ __align__(128) unsigned char smem_raw[];
   Smem<STAGES>& s = *reinterpret_cast<Smem<STAGES>*>(smem_raw);
@@ -309,6 +370,15 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     const int hi = hi_abs - p.k_pos_base;
     first = lo / BK;
     ntiles = hi >= lo ? hi / BK - first + 1 : 0;
+    if constexpr (SPLIT_K) {
+      const int sp = blockIdx.z;
+      const int nsplits = gridDim.z;
+      const int tiles_per = (ntiles + nsplits - 1) / nsplits;
+      const int sp_start = sp * tiles_per;
+      const int sp_end = min(ntiles, sp_start + tiles_per);
+      first += sp_start;
+      ntiles = max(0, sp_end - sp_start);
+    }
   }
   cp_wait<0>();
   __syncthreads();
@@ -533,21 +603,13 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
 #pragma unroll
     for (int dt = 0; dt < D / 8; ++dt) {
       const int d_col = dt * 8 + v_idx;
-      const int d_ch = d_col >> 3, d_in = d_col & 7;
       float ov[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
       for (int kk = 0; kk < BK / 16; ++kk) {
-        const int k0 = kk * 16 + v_kh;
-        const unsigned v0 = mma::ld_smem_u16(smem_addr(Vs + swz<DCH>(k0 + 0, d_ch) + d_in));
-        const unsigned v1 = mma::ld_smem_u16(smem_addr(Vs + swz<DCH>(k0 + 1, d_ch) + d_in));
-        const unsigned v2 = mma::ld_smem_u16(smem_addr(Vs + swz<DCH>(k0 + 2, d_ch) + d_in));
-        const unsigned v3 = mma::ld_smem_u16(smem_addr(Vs + swz<DCH>(k0 + 3, d_ch) + d_in));
-        const unsigned v8 = mma::ld_smem_u16(smem_addr(Vs + swz<DCH>(k0 + 8, d_ch) + d_in));
-        const unsigned v9 = mma::ld_smem_u16(smem_addr(Vs + swz<DCH>(k0 + 9, d_ch) + d_in));
-        const unsigned v10 = mma::ld_smem_u16(smem_addr(Vs + swz<DCH>(k0 + 10, d_ch) + d_in));
-        const unsigned v11 = mma::ld_smem_u16(smem_addr(Vs + swz<DCH>(k0 + 11, d_ch) + d_in));
-        mma::sm70_mma_f16_direct(ov, pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], v0 | (v1 << 16), v2 | (v3 << 16),
-                                 v8 | (v9 << 16), v10 | (v11 << 16));
+        // Transposed V-SMEM [D][BK]: 2 conflict-free 64-bit loads replace 8 scalar 16-bit loads + shift/ORs.
+        const uint2 v_lo = mma::ld_smem_u64(smem_addr(Vs + swz<8>(d_col, kk * 2) + v_kh));
+        const uint2 v_hi = mma::ld_smem_u64(smem_addr(Vs + swz<8>(d_col, kk * 2 + 1) + v_kh));
+        mma::sm70_mma_f16_direct(ov, pa[kk][0], pa[kk][1], pa[kk][2], pa[kk][3], v_lo.x, v_lo.y, v_hi.x, v_hi.y);
       }
       mma::sm70_reduce_acc8_to_d4(ov, o[dt]);
     }
@@ -622,7 +684,32 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     }
   }
 
-  // ---- epilogue (or save online-softmax partials for next paged KV batch)
+  // ---- epilogue (or save online-softmax partials for Split-K / paged KV batch)
+  if constexpr (SPLIT_K) {
+    const int sp = blockIdx.z;
+    const size_t sp_base = size_t(sp) * p.T * kHeads;
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      float lr = l[r];
+      lr += __shfl_xor_sync(0xffffffffu, lr, 1);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 2);
+      const int R = R0 + warp * 16 + (lane >> 2) + r * 8;
+      if (R >= rows) continue;
+      const int t = R / GQA, h = g * GQA + R % GQA;
+      const size_t rh = sp_base + size_t(t) * kHeads + h;
+      if ((lane & 3) == 0) {
+        p.split_ml[rh * 2 + 0] = m[r];
+        p.split_ml[rh * 2 + 1] = lr;
+      }
+#pragma unroll
+      for (int dt = 0; dt < D / 8; ++dt) {
+        const int col = dt * 8 + (lane & 3) * 2;
+        p.split_o[rh * D + col] = o[dt][2 * r];
+        p.split_o[rh * D + col + 1] = o[dt][2 * r + 1];
+      }
+    }
+    return;
+  }
   if (p.partial_o && !p.partial_final) {
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
@@ -672,24 +759,122 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   }
 }
 
+__global__ void __launch_bounds__(D) attn_split_combine_kernel(const AttnParams p, int nsplits) {
+  const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+  const size_t stride_rh = size_t(p.T) * kHeads;
+  const size_t rh0 = size_t(t) * kHeads + h;
+  float m_max = -INFINITY;
+  for (int sp = 0; sp < nsplits; ++sp) {
+    const float ms = p.split_ml[(size_t(sp) * stride_rh + rh0) * 2 + 0];
+    m_max = fmaxf(m_max, ms);
+  }
+  float o_sum = 0.f, l_sum = 0.f;
+  for (int sp = 0; sp < nsplits; ++sp) {
+    const size_t rh = size_t(sp) * stride_rh + rh0;
+    const float ms = p.split_ml[rh * 2 + 0];
+    const float ls = p.split_ml[rh * 2 + 1];
+    if (ls > 0.f && ms > -INFINITY) {
+      const float w = exp2f(ms - m_max);
+      l_sum += ls * w;
+      o_sum += p.split_o[rh * D + d] * w;
+    }
+  }
+  const uint16_t* prow = reinterpret_cast<const uint16_t*>(p.proj) + size_t(t) * p.ld;
+  const float lse = (m_max + log2f(l_sum)) * kLn2;
+  const float factor = 1.f / (1.f + expf(-(lse - bf2f(prow[SINK_COL + h]))));
+  const float a = round_bf16(o_sum * kPUnscale / l_sum * factor);
+  const float gv = bf2f(prow[GATE_COL + h * D + d]);
+  const float sg = 1.f / (1.f + expf(-gv));
+  reinterpret_cast<uint16_t*>(p.out)[rh0 * D + d] = f2bf_bits(a * sg);
+}
+
+int pick_prefill_splits(const AttnParams& p, int grid_x) {
+  if (p.window != 0 || p.partial_o != nullptr || !p.split_o || !p.split_ml || p.split_max < 2) return 1;
+  const int total_tiles = (p.L + BK - 1) / BK;
+  if (p.force_split_k) return std::min(p.split_max, std::max(1, total_tiles / 16));
+  // Opt-in via INGINE_PREFILL_ATTN_SPLIT_K ("auto" or integer >= 2); default OFF (1) to preserve exact
+  // bit-for-bit FP32 logit parity with single-pass FlashAttention across all context lengths.
+  static const int env_splits = [] {
+    const char* e = std::getenv("INGINE_PREFILL_ATTN_SPLIT_K");
+    if (!e || e[0] == '\0') return 1;
+    if (std::strcmp(e, "auto") == 0) return -1;
+    const int v = std::atoi(e);
+    return v >= 2 ? v : 1;
+  }();
+  if (env_splits == 1) return 1;
+  if (env_splits >= 2) return std::min(std::min(env_splits, p.split_max), std::max(1, total_tiles / 16));
+  if (p.L < 16384) return 1;
+  const int max_s = std::min(p.split_max, total_tiles / 64);
+  if (max_s < 2) return 1;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  static std::atomic<int> cached_sm[32]{};
+  int sm = (dev >= 0 && dev < 32) ? cached_sm[dev].load(std::memory_order_relaxed) : 0;
+  if (sm <= 0) {
+    cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev);
+    if (sm <= 0) sm = 80;
+    if (dev >= 0 && dev < 32) cached_sm[dev].store(sm, std::memory_order_relaxed);
+  }
+  const int base_ctas = grid_x * kKvHeads;
+  const float base_cost = float((base_ctas + sm - 1) / sm);
+  int best_s = 1;
+  float best_cost = base_cost;
+  for (int s = 2; s <= max_s; ++s) {
+    const float cost = float((base_ctas * s + sm - 1) / sm) / float(s);
+    if (cost < best_cost * 0.96f) {
+      best_cost = cost;
+      best_s = s;
+    }
+  }
+  return (best_cost <= base_cost * 0.92f) ? best_s : 1;
+}
+
+std::atomic<uint64_t> g_split_dispatches{0};
+
 template <int KV_FMT, bool EXPLICIT>
 void launch(const AttnParams& p, cudaStream_t stream) {
-  const dim3 grid((GQA * p.T + BR - 1) / BR, kKvHeads);
-  if (current_max_smem_optin() >= int(sizeof(Smem<2>))) {
+  const int grid_x = (GQA * p.T + BR - 1) / BR;
+  const int nsplits = EXPLICIT ? 1 : pick_prefill_splits(p, grid_x);
+  const bool optin = current_max_smem_optin() >= int(sizeof(Smem<2>));
+  if constexpr (!EXPLICIT) {
+    if (nsplits > 1) {
+      g_split_dispatches.fetch_add(1, std::memory_order_relaxed);
+      const dim3 grid(grid_x, kKvHeads, nsplits);
+      if (optin) {
+        static std::atomic<uint32_t> attr_done_sp{0};
+        int dev = 0;
+        cudaGetDevice(&dev);
+        const uint32_t bit = 1u << (dev & 31);
+        if (!(attr_done_sp.load(std::memory_order_acquire) & bit)) {
+          const cudaError_t attr = cudaFuncSetAttribute(
+              attn_kernel<KV_FMT, false, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem<2>)));
+          if (attr != cudaSuccess) throw std::runtime_error("prefill attention split: shared memory attribute failed");
+          attr_done_sp.fetch_or(bit, std::memory_order_release);
+        }
+        attn_kernel<KV_FMT, false, 2, true><<<grid, NT, sizeof(Smem<2>), stream>>>(p);
+      } else {
+        attn_kernel<KV_FMT, false, 1, true><<<grid, NT, sizeof(Smem<1>), stream>>>(p);
+      }
+      attn_split_combine_kernel<<<dim3(p.T, kHeads), D, 0, stream>>>(p, nsplits);
+      return;
+    }
+  }
+  const dim3 grid(grid_x, kKvHeads);
+  if (optin) {
     static std::atomic<uint32_t> attr_done{0};
     int dev = 0;
     cudaGetDevice(&dev);
     const uint32_t bit = 1u << (dev & 31);
     if (!(attr_done.load(std::memory_order_acquire) & bit)) {
       const cudaError_t attr = cudaFuncSetAttribute(
-          attn_kernel<KV_FMT, EXPLICIT, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem<2>)));
+          attn_kernel<KV_FMT, EXPLICIT, 2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sizeof(Smem<2>)));
       if (attr != cudaSuccess) throw std::runtime_error("prefill attention: shared memory attribute failed");
       attr_done.fetch_or(bit, std::memory_order_release);
     }
-    attn_kernel<KV_FMT, EXPLICIT, 2><<<grid, NT, sizeof(Smem<2>), stream>>>(p);
+    attn_kernel<KV_FMT, EXPLICIT, 2, false><<<grid, NT, sizeof(Smem<2>), stream>>>(p);
   } else {
     // Turing (64 KiB opt-in) and Pascal (48 KiB) use single-stage K/V SMEM (34,308 B <= 48 KiB).
-    attn_kernel<KV_FMT, EXPLICIT, 1><<<grid, NT, sizeof(Smem<1>), stream>>>(p);
+    attn_kernel<KV_FMT, EXPLICIT, 1, false><<<grid, NT, sizeof(Smem<1>), stream>>>(p);
   }
 }
 
@@ -981,6 +1166,8 @@ void attention(const AttnParams& p, cudaStream_t stream) {
     else launch<0, false>(p, stream);
   }
 }
+
+uint64_t attention_split_dispatches() { return g_split_dispatches.load(std::memory_order_relaxed); }
 
 void ring_gather(const ActT* k_ring, const ActT* v_ring, const int64_t* ring_pos, int pos0, int T,
                  ActT* k_rows, ActT* v_rows, int* kpos, int kpos_rows, cudaStream_t stream) {

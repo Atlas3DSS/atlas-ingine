@@ -370,12 +370,109 @@ bool decode_q4_split_case(Rng& rng, int pos0, int T, int batches) {
   return check_close(name, got, ref, 1.2e-2, 2e-4);
 }
 
+bool split_k_full_case(Rng& rng, bool fp8, bool q4, int pos0, int T, int force_splits) {
+  const int L = pos0 + T, rows = L + 37;
+  std::vector<float> K(size_t(rows) * HK * D), V(K.size());
+  for (int j = 0; j < rows; ++j) make_kv_row(rng, &K[size_t(j) * HK * D], &V[size_t(j) * HK * D]);
+  const size_t row_bytes = q4 ? size_t(kTestKvQ4RowBytes) : size_t(HK * D) * (fp8 ? 1 : 2);
+  DeviceArray<uint8_t> kd(size_t(rows) * row_bytes), vd(size_t(rows) * row_bytes);
+  if (q4) {
+    std::vector<uint8_t> kb(size_t(rows) * kTestKvQ4RowBytes), vb(size_t(rows) * kTestKvQ4RowBytes);
+    for (int j = 0; j < rows; ++j) {
+      q4_0_pack_row(&K[size_t(j) * HK * D], &kb[size_t(j) * kTestKvQ4RowBytes], &K[size_t(j) * HK * D]);
+      q4_0_pack_row(&V[size_t(j) * HK * D], &vb[size_t(j) * kTestKvQ4RowBytes], &V[size_t(j) * HK * D]);
+      for (int c = 0; c < HK * D; ++c) {
+        K[size_t(j) * HK * D + c] = rbf(K[size_t(j) * HK * D + c]);
+        V[size_t(j) * HK * D + c] = __half2float(__float2half_rn(V[size_t(j) * HK * D + c]));
+      }
+    }
+    kd.upload(kb), vd.upload(vb);
+  } else if (fp8) {
+    std::vector<uint8_t> kb(K.size()), vb(K.size());
+    for (size_t i = 0; i < K.size(); ++i) {
+      kb[i] = e4m3_bits(K[i]), vb[i] = e4m3_bits(V[i]);
+      K[i] = e4m3_to_float(kb[i]), V[i] = e4m3_to_float(vb[i]);
+    }
+    kd.upload(kb), vd.upload(vb);
+  } else {
+    std::vector<uint16_t> kb(K.size()), vb(K.size());
+    for (size_t i = 0; i < K.size(); ++i) {
+      kb[i] = bf16_bits(K[i]), vb[i] = bf16_bits(V[i]);
+      K[i] = bf16_val(kb[i]), V[i] = bf16_val(vb[i]);
+    }
+    INGINE_TEST_CUDA(cudaMemcpy(kd.get(), kb.data(), kb.size() * 2, cudaMemcpyHostToDevice));
+    INGINE_TEST_CUDA(cudaMemcpy(vd.get(), vb.data(), vb.size() * 2, cudaMemcpyHostToDevice));
+  }
+  const Inputs in = make_inputs(rng, T, pos0);
+  DeviceArray<uint16_t> q(in.q), rel(in.rel), proj(in.proj);
+  DeviceArray<uint16_t> out_s1(size_t(T) * HQ * D), out_sp(size_t(T) * HQ * D);
+  DeviceArray<float> split_o(size_t(force_splits) * T * HQ * D);
+  DeviceArray<float> split_ml(size_t(force_splits) * T * HQ * 2);
+
+  // Baseline: single-pass (split_max = 0)
+  pk::AttnParams p1;
+  p1.q = reinterpret_cast<const ingine::ActT*>(q.get());
+  p1.k = kd.get(), p1.v = vd.get(), p1.kv_fp8 = fp8, p1.kv_q4 = q4;
+  p1.L = L, p1.T = T, p1.pos0 = pos0, p1.window = 0;
+  p1.rel = reinterpret_cast<const ingine::ActT*>(rel.get());
+  p1.proj = reinterpret_cast<const ingine::ActT*>(proj.get()), p1.ld = PROJ_LD;
+  p1.out = reinterpret_cast<ingine::ActT*>(out_s1.get());
+  pk::attention(p1, nullptr);
+
+  // Split-K: pass workspace + verify attention_split_dispatches() advances
+  pk::AttnParams p2 = p1;
+  p2.out = reinterpret_cast<ingine::ActT*>(out_sp.get());
+  p2.split_o = split_o.get();
+  p2.split_ml = split_ml.get();
+  p2.split_max = force_splits;
+  p2.force_split_k = true;
+  const uint64_t before = pk::attention_split_dispatches();
+  pk::attention(p2, nullptr);
+  const uint64_t after = pk::attention_split_dispatches();
+  INGINE_TEST_CUDA(cudaDeviceSynchronize());
+
+  const auto b1 = out_s1.download(), b2 = out_sp.download();
+  double max_abs = 0.0, sum_sq = 0.0;
+  size_t diffs = 0;
+  for (size_t i = 0; i < b1.size(); ++i) {
+    if (b1[i] != b2[i]) ++diffs;
+    const double d = std::fabs(double(bf16_val(b1[i])) - double(bf16_val(b2[i])));
+    if (d > max_abs) max_abs = d;
+    sum_sq += d * d;
+  }
+  const double rms = std::sqrt(sum_sq / double(b1.size()));
+  const int stride = (T > 256) ? 64 : 1;
+  std::vector<int> kpos(L);
+  for (int j = 0; j < L; ++j) kpos[j] = j;
+  std::vector<size_t> index;
+  const auto ref = oracle(in, K, V, kpos, 0, stride, index);
+  std::vector<float> got(index.size());
+  for (size_t i = 0; i < index.size(); ++i) got[i] = bf16_val(b2[index[i]]);
+  char name[160];
+  std::snprintf(name, sizeof name, "split_k(%s pos0=%d T=%d s=%d dispatches=%llu vs_s1 max=%.3e rms=%.3e diffs=%zu/%zu)",
+                q4 ? "q4" : (fp8 ? "fp8" : "bf16"), pos0, T, force_splits,
+                static_cast<unsigned long long>(after - before), max_abs, rms, diffs, b1.size());
+  const bool dispatched = (after > before);
+  const bool close = check_close(name, got, ref, 1.2e-2, 2e-4);
+  if (!dispatched) std::printf("FAIL %s: split_k did not dispatch!\n", name);
+  return dispatched && close;
+}
+
 }  // namespace
 
 int main() {
   if (skip_without_gpu()) return kSkip;
   Rng rng(1234);
   bool ok = true;
+  if (std::getenv("INGINE_TEST_SPLIT_K_ONLY")) {
+    ok &= split_k_full_case(rng, false, false, 4096, 128, 4);
+    ok &= split_k_full_case(rng, true, false, 4096, 128, 4);
+    ok &= split_k_full_case(rng, false, true, 4096, 128, 4);
+    ok &= split_k_full_case(rng, false, false, 14336, 2048, 2);
+    ok &= split_k_full_case(rng, false, false, 14336, 2048, 4);
+    std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
+    return ok ? 0 : 1;
+  }
   ok &= full_case(rng, false, false, 0, 45);
   ok &= full_case(rng, false, false, 1200, 77);
   ok &= full_case(rng, true, false, 1200, 77);
@@ -390,6 +487,11 @@ int main() {
   ok &= decode_q4_split_case(rng, 2500, 2, 1);
   ok &= decode_q4_split_case(rng, 2500, 4, 3);
   ok &= decode_q4_split_case(rng, 2500, 8, 3);
+  ok &= split_k_full_case(rng, false, false, 4096, 128, 4);
+  ok &= split_k_full_case(rng, true, false, 4096, 128, 4);
+  ok &= split_k_full_case(rng, false, true, 4096, 128, 4);
+  ok &= split_k_full_case(rng, false, false, 14336, 2048, 2);
+  ok &= split_k_full_case(rng, false, false, 14336, 2048, 4);
   ok &= sliding_case(rng, 0, 50, false, 1);
   ok &= sliding_case(rng, 700, 300, false, 3);
   ok &= sliding_case(rng, 5000, 1100, true, 7);
