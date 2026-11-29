@@ -31,8 +31,11 @@
 #include "model/prefill.h"
 #include "model/runtime.h"
 #include "model/spec.h"
+#include "model/thermal_kv_1021.h"
 #include "model/vision.h"
 #include "model/weights_gguf.h"
+
+#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <array>
@@ -132,6 +135,170 @@ bool images_match_prefix(const std::vector<VerifiedImageSpan>& cached, const std
   return ci == cached.size();
 }
 
+inline float elastic_act_to_f32(ActT x) {
+#if INGINE_ACT_FP16
+  return __half2float(x);
+#else
+  return __bfloat162float(x);
+#endif
+}
+
+inline float elastic_fp8_to_f32(std::uint8_t b) {
+  __nv_fp8_e4m3 v;
+  v.__x = b;
+  return float(v);
+}
+
+inline std::uint8_t elastic_f32_to_fp8(float x) {
+  const float clamped = std::max(-448.0f, std::min(448.0f, x));
+  __nv_fp8_e4m3 v(clamped);
+  return v.__x;
+}
+
+void elastic_download_kv_rows_raw(const State& st, bool is_v, int fi, int row_start, int n_rows,
+                                  std::vector<std::uint8_t>& raw_out) {
+  const std::size_t row_b = st.full_row_bytes();
+  raw_out.resize(std::size_t(n_rows) * row_b);
+  if (n_rows <= 0) return;
+  const void* base = is_v ? st.v_full_at(fi).data : st.k_full_at(fi).data;
+  const auto* src = static_cast<const char*>(base) + std::size_t(row_start) * row_b;
+  CUDA_CHECK(cudaMemcpy(raw_out.data(), src, raw_out.size(), cudaMemcpyDeviceToHost));
+}
+
+void elastic_dequant_raw_kv_to_f32(const std::vector<std::uint8_t>& raw, bool kv_fp8, int n_rows,
+                                   std::vector<float>& out) {
+  out.resize(std::size_t(n_rows) * KV_DIM);
+  if (n_rows <= 0) return;
+  if (kv_fp8) {
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = elastic_fp8_to_f32(raw[i]);
+  } else {
+    const auto* src = reinterpret_cast<const ActT*>(raw.data());
+    for (std::size_t i = 0; i < out.size(); ++i) out[i] = elastic_act_to_f32(src[i]);
+  }
+}
+
+void elastic_upload_kv_rows_f32(State& st, bool is_v, int fi, int row_start, int n_rows, const float* src_f32,
+                                cudaStream_t stream) {
+  if (n_rows <= 0) return;
+  void* base = is_v ? st.v_full_at(fi).data : st.k_full_at(fi).data;
+  const std::size_t row_b = st.full_row_bytes();
+  char* dst = static_cast<char*>(base) + std::size_t(row_start) * row_b;
+  if (st.kv_fp8) {
+    std::vector<std::uint8_t> raw(std::size_t(n_rows) * KV_DIM);
+    for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = elastic_f32_to_fp8(src_f32[i]);
+    CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), raw.size(), cudaMemcpyHostToDevice, stream));
+  } else {
+    std::vector<ActT> raw(std::size_t(n_rows) * KV_DIM);
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+#if INGINE_ACT_FP16
+      raw[i] = __float2half_rn(src_f32[i]);
+#else
+      raw[i] = __float2bfloat16_rn(src_f32[i]);
+#endif
+    }
+    CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), raw.size() * sizeof(ActT), cudaMemcpyHostToDevice, stream));
+  }
+}
+
+struct ElasticPageScores {
+  double attn_score = 0.0;
+  double salience_score = 0.0;
+};
+
+// Pre-Position Thermal page scorer for Arm3 (streamed per visit & per micro-page so host scratch stays <= 4 MiB
+// regardless of dense_max_ctx; Repulsor strictly OFF).
+std::vector<ElasticPageScores> score_elastic_aging_pages_streamed(
+    const State& st, int aging_begin, const std::array<std::vector<ActT>, NUM_FULL_VISITS>& obs_q, int n_pages,
+    int mp) {
+  std::vector<double> sum_attn(static_cast<std::size_t>(n_pages), 0.0);
+  std::vector<double> sum_sal(static_cast<std::size_t>(n_pages), 0.0);
+  std::vector<std::uint8_t> raw_k, raw_v;
+  std::vector<float> f32_k, f32_v;
+  std::vector<float> page_cent_k(static_cast<std::size_t>(n_pages) * KV_DIM);
+  std::vector<double> page_v_norm(static_cast<std::size_t>(n_pages));
+
+  for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+    const auto& qh = obs_q[std::size_t(fi)];
+    const int nq = int(qh.size()) / (HEADS * HEAD_DIM);
+    std::array<float, KV_DIM> q_mean{};
+    if (nq > 0) {
+      std::array<double, KV_DIM> acc{};
+      for (int t = 0; t < nq; ++t) {
+        for (int h = 0; h < HEADS; ++h) {
+          const int g = h / 3;
+          for (int d = 0; d < HEAD_DIM; ++d) {
+            acc[std::size_t(g * HEAD_DIM + d)] +=
+                double(elastic_act_to_f32(qh[(std::size_t(t) * HEADS + h) * HEAD_DIM + d]));
+          }
+        }
+      }
+      const double inv = 1.0 / double(nq * 3);
+      for (int c = 0; c < KV_DIM; ++c) q_mean[std::size_t(c)] = float(acc[std::size_t(c)] * inv);
+    }
+
+    std::array<double, KV_DIM> k_win_sum{};
+    for (int p = 0; p < n_pages; ++p) {
+      const int row0 = aging_begin + p * mp;
+      elastic_download_kv_rows_raw(st, false, fi, row0, mp, raw_k);
+      elastic_download_kv_rows_raw(st, true, fi, row0, mp, raw_v);
+      elastic_dequant_raw_kv_to_f32(raw_k, st.kv_fp8, mp, f32_k);
+      elastic_dequant_raw_kv_to_f32(raw_v, st.kv_fp8, mp, f32_v);
+
+      std::array<double, KV_DIM> ck_acc{};
+      double v_norm_acc = 0.0;
+      for (int t = 0; t < mp; ++t) {
+        const float* kr = f32_k.data() + std::size_t(t) * KV_DIM;
+        const float* vr = f32_v.data() + std::size_t(t) * KV_DIM;
+        double vn = 0.0;
+        for (int c = 0; c < KV_DIM; ++c) {
+          ck_acc[std::size_t(c)] += double(kr[c]);
+          vn += double(vr[c]) * double(vr[c]);
+        }
+        v_norm_acc += std::sqrt(vn / double(KV_DIM));
+      }
+      float* ck_dst = page_cent_k.data() + std::size_t(p) * KV_DIM;
+      for (int c = 0; c < KV_DIM; ++c) {
+        k_win_sum[std::size_t(c)] += ck_acc[std::size_t(c)];
+        ck_dst[c] = float(ck_acc[std::size_t(c)] / double(mp));
+      }
+      page_v_norm[std::size_t(p)] = v_norm_acc / double(mp);
+    }
+
+    const double inv_win = 1.0 / double(std::max(1, n_pages * mp));
+    std::array<double, KV_DIM> k_win_mean{};
+    for (int c = 0; c < KV_DIM; ++c) k_win_mean[std::size_t(c)] = k_win_sum[std::size_t(c)] * inv_win;
+
+    for (int p = 0; p < n_pages; ++p) {
+      const float* ck = page_cent_k.data() + std::size_t(p) * KV_DIM;
+      double dot = 0.0, dev2 = 0.0;
+      for (int c = 0; c < KV_DIM; ++c) {
+        dot += double(q_mean[std::size_t(c)]) * double(ck[c]);
+        const double diff = double(ck[c]) - k_win_mean[std::size_t(c)];
+        dev2 += diff * diff;
+      }
+      sum_attn[std::size_t(p)] += std::exp(std::max(-20.0, std::min(20.0, dot * 0.0883883476 / 8.0)));
+      sum_sal[std::size_t(p)] += std::sqrt(dev2 / double(KV_DIM)) * page_v_norm[std::size_t(p)];
+    }
+  }
+
+  std::vector<ElasticPageScores> out(static_cast<std::size_t>(n_pages));
+  for (int p = 0; p < n_pages; ++p) {
+    out[std::size_t(p)] = {sum_attn[std::size_t(p)] / double(NUM_FULL_VISITS),
+                           sum_sal[std::size_t(p)] / double(NUM_FULL_VISITS)};
+  }
+  return out;
+}
+
+std::string sha256_array_hex(const std::array<std::uint8_t, 32>& digest) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out(64, '0');
+  for (std::size_t i = 0; i < 32; ++i) {
+    out[2 * i] = kHex[digest[i] >> 4];
+    out[2 * i + 1] = kHex[digest[i] & 0x0f];
+  }
+  return out;
+}
+
 class EngineGenerator final : public Generator {
  public:
   explicit EngineGenerator(const RuntimeOptions& options)
@@ -145,7 +312,24 @@ class EngineGenerator final : public Generator {
     return options_.ablation.empty() ? "inkling-2-mini" : "inkling-2-mini-abliterated";
   }
 
-  int max_model_len() const override { return options_.max_ctx; }
+  int max_model_len() const override {
+    return elastic_enabled_ ? std::max(options_.max_ctx, options_.elastic_max_ctx) : options_.max_ctx;
+  }
+
+  bool elastic_kv_enabled() const override { return elastic_enabled_; }
+  int dense_max_model_len() const override { return options_.max_ctx; }
+
+  ElasticKvAdmission check_kv_admission(int prompt_tokens, int max_new_tokens = 1) const override {
+    const int reserve = drafter_ ? *std::max_element(rt_.verify_widths().begin(), rt_.verify_widths().end()) : 0;
+    const std::uint64_t live_avail = detect_available_host_ram_bytes();
+    const std::uint64_t cap_bytes =
+        options_.elastic_host_ram_cap_gib > 0 ? (std::uint64_t(options_.elastic_host_ram_cap_gib) << 30) : 0ULL;
+    // Preserve zero headroom even when an explicit cap is configured (never mask an exhausted cgroup limit).
+    const std::uint64_t avail = (cap_bytes > 0) ? std::min(live_avail, cap_bytes) : live_avail;
+    return evaluate_elastic_kv_admission(prompt_tokens, options_.max_ctx, options_.elastic_max_ctx,
+                                         options_.strict_dense, elastic_enabled_, avail, reserve,
+                                         options_.prefill_chunk, max_new_tokens, rt_.state().kv_fp8);
+  }
 
   bool supports_images() const override { return vision_ != nullptr; }
   bool supports_embeddings() const override { return true; }
@@ -308,6 +492,13 @@ class EngineGenerator final : public Generator {
     cache_stats_.vram_budget_bytes = park_budget_;
     cache_stats_.host_budget_bytes = host_park_budget_;
 
+    // Zero-flag Arm3 elastic KV (default ON for single-GPU B=1 Inkling-2-Mini with contiguous full-KV;
+    // Repulsor strictly OFF). Opt out via --strict-dense.
+    elastic_enabled_ = !options_.strict_dense && !options_.kv_paged && !options_.kv_q4 &&
+                       options_.kv_cache_mode == KvCacheMode::PerPass && options_.loop_passes == PASSES &&
+                       options_.max_batch == 1 && options_.device_ids.size() <= 1 &&
+                       options_.max_ctx >= kElasticKvMinDenseCtx && options_.elastic_max_ctx > options_.max_ctx;
+
     // parked VRAM conversations are best-effort: a device allocation that fails releases them and retries.
     // HookControl prevents a copied ReleaseHook invoked outside arena.cu's registry lock from touching a
     // destroyed EngineGenerator.
@@ -404,6 +595,38 @@ class EngineGenerator final : public Generator {
     }
     // a verify call writes up to max(verify widths) positions
     const int reserve = drafter_ ? *std::max_element(rt_.verify_widths().begin(), rt_.verify_widths().end()) : 0;
+    const ElasticKvAdmission kv_adm = check_kv_admission(n, max_new_tokens);
+    if (kv_adm.decision == ElasticKvDecision::Refuse) {
+      throw std::invalid_argument(kv_adm.error);
+    }
+    if (kv_adm.use_elastic) {
+      if (kv_adm.decision == ElasticKvDecision::AllowWarn && !kv_adm.warning.empty()) {
+        std::fprintf(stderr, "warning: %s\n", kv_adm.warning.c_str());
+      }
+      GenerateStats stats;
+      head::SamplerRng rng;
+      rng.seed = sampling.seed ? *sampling.seed : (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
+      if (sampling.persona) persona::validate_profile_safety(*sampling.persona, refusal_map_);
+      const bool bypass_reuse = !options_.prefix_cache || full_prompt.bypass_prefix_cache ||
+                                (sampling.persona && sampling.persona->bypasses_prefix_reuse());
+      std::lock_guard<std::mutex> lock(mutex_);
+      struct OwnerGuard {
+        std::atomic<std::thread::id>& tid;
+        explicit OwnerGuard(std::atomic<std::thread::id>& t) : tid(t) {
+          tid.store(std::this_thread::get_id(), std::memory_order_release);
+        }
+        ~OwnerGuard() { tid.store(std::thread::id{}, std::memory_order_release); }
+      } owner_guard(active_owner_);
+      try {
+        rt_.set_persona(sampling.persona.get());
+        generate_elastic_arm3(full_prompt, image_tokens, max_new_tokens, sampling, rng, stop_ids, on_tokens, on_prefill,
+                              bypass_reuse, kv_adm, stats);
+      } catch (...) {
+        forget_state();
+        throw;
+      }
+      return stats;
+    }
     if (n + std::int64_t(max_new_tokens) + reserve > options_.max_ctx) {
       max_new_tokens = options_.max_ctx - n - reserve;
       if (max_new_tokens <= 0)
@@ -411,6 +634,7 @@ class EngineGenerator final : public Generator {
                                     std::to_string(options_.max_ctx));
     }
     GenerateStats stats;
+    stats.kv_mode = "dense";
     head::SamplerRng rng;
     rng.seed = sampling.seed ? *sampling.seed : (std::uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
     if (sampling.persona) persona::validate_profile_safety(*sampling.persona, refusal_map_);
@@ -1466,7 +1690,494 @@ class EngineGenerator final : public Generator {
     return *static_cast<const std::int32_t*>(host_token_.data());
   }
 
+  bool compact_active_state_arm3(State& st, int& active_len, std::vector<std::int64_t>& active_lpos,
+                                 std::span<const std::int32_t> prompt,
+                                 const std::array<std::vector<ActT>, NUM_FULL_VISITS>& obs_q,
+                                 const thermal1021::CompactionPolicyConfig& cfg,
+                                 thermal1021::DeepMetalRamStore& ram_store, int logical_pos,
+                                 const std::string& req_sha, const std::string& model_sha) {
+    const cudaStream_t stream = rt_.stream();
+    const int aging_begin = cfg.n_sinks;
+    const int aging_end = active_len - cfg.recent_tail;
+    const int aging_toks = aging_end - aging_begin;
+    const int mp = cfg.micro_page_tokens;
+    const int n_pages = (aging_toks > 0) ? (aging_toks / mp) : 0;
+    if (n_pages <= 0) return false;
+    const int aging_aligned_toks = n_pages * mp;
+    const int tail_start = aging_begin + aging_aligned_toks;
+    const int tail_len = active_len - tail_start;
+    const std::size_t row_b = st.full_row_bytes();
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    // Pass 1: stream aging pages per visit & micro-page (peak scratch <= 4 MiB instead of 4.59 GiB).
+    const auto raw_scores = score_elastic_aging_pages_streamed(st, aging_begin, obs_q, n_pages, mp);
+    std::vector<thermal1021::AgingPageInput> page_inputs(static_cast<std::size_t>(n_pages));
+    for (int p = 0; p < n_pages; ++p) {
+      const int row0 = p * mp;
+      const std::int64_t l0 = active_lpos[std::size_t(aging_begin + row0)];
+      const std::int64_t l1 = active_lpos[std::size_t(aging_begin + row0 + mp - 1)] + 1;
+      page_inputs[std::size_t(p)] = {
+          p,
+          l0,
+          l1,
+          raw_scores[std::size_t(p)].attn_score,
+          raw_scores[std::size_t(p)].salience_score,
+          /*has_structured_ledger_tag=*/false,
+          /*ledger_commit_verified=*/false,
+          /*measurement_complete=*/true,
+      };
+    }
+
+    const auto plan = thermal1021::plan_compaction_step(cfg, active_len, page_inputs, "elastic-arm3", req_sha,
+                                                        model_sha, "runtime", logical_pos);
+    std::vector<int> keep_pages, park_pages;
+    for (int p = 0; p < n_pages; ++p) {
+      const auto& dec = plan.decisions[std::size_t(p)];
+      if (dec.action == thermal1021::StorageAction::HotVram) {
+        keep_pages.push_back(p);
+      } else {
+        park_pages.push_back(p);
+      }
+    }
+
+    // Pass 2: stream Q4_0 packing and host-RAM parking one micro-page at a time (peak scratch <= 4 MiB).
+    if (!park_pages.empty()) {
+      const int n_sub = (mp + thermal1021::kSubBlockTokens - 1) / thermal1021::kSubBlockTokens;
+      const std::size_t half_b = std::size_t(NUM_FULL_VISITS) * std::size_t(mp) * std::size_t(thermal1021::kQ4RowBytes);
+      std::vector<std::uint8_t> raw_page;
+      std::vector<float> f32_page;
+      std::vector<std::uint8_t> packed(half_b * 2);
+      std::vector<std::uint16_t> cent(std::size_t(n_sub) * std::size_t(NUM_FULL_VISITS) * std::size_t(KV_DIM), 0);
+
+      for (int p : park_pages) {
+        const int row0 = aging_begin + p * mp;
+        std::fill(cent.begin(), cent.end(), std::uint16_t(0));
+        for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+          // Key page: download -> dequant -> Q4_0 pack + sub-block centroids
+          elastic_download_kv_rows_raw(st, false, fi, row0, mp, raw_page);
+          elastic_dequant_raw_kv_to_f32(raw_page, st.kv_fp8, mp, f32_page);
+          std::uint8_t* kdst =
+              packed.data() + std::size_t(fi) * std::size_t(mp) * std::size_t(thermal1021::kQ4RowBytes);
+          for (int t = 0; t < mp; ++t) {
+            thermal1021::pack_q4_0_row(f32_page.data() + std::size_t(t) * KV_DIM,
+                                       kdst + std::size_t(t) * thermal1021::kQ4RowBytes);
+          }
+          for (int sb = 0; sb < n_sub; ++sb) {
+            const int t0 = sb * thermal1021::kSubBlockTokens;
+            const int t1 = std::min(mp, t0 + thermal1021::kSubBlockTokens);
+            std::array<double, KV_DIM> mean_k{};
+            for (int t = t0; t < t1; ++t) {
+              const float* kr = f32_page.data() + std::size_t(t) * KV_DIM;
+              for (int c = 0; c < KV_DIM; ++c) mean_k[std::size_t(c)] += double(kr[c]);
+            }
+            const double inv_n = 1.0 / double(std::max(1, t1 - t0));
+            std::uint16_t* cdst =
+                cent.data() + (std::size_t(sb) * std::size_t(NUM_FULL_VISITS) + std::size_t(fi)) * KV_DIM;
+            for (int c = 0; c < KV_DIM; ++c) {
+              cdst[c] = thermal1021::f32_to_fp16_bits(float(mean_k[std::size_t(c)] * inv_n));
+            }
+          }
+          // Value page: download -> dequant -> Q4_0 pack (reuses raw_page and f32_page)
+          elastic_download_kv_rows_raw(st, true, fi, row0, mp, raw_page);
+          elastic_dequant_raw_kv_to_f32(raw_page, st.kv_fp8, mp, f32_page);
+          std::uint8_t* vdst =
+              packed.data() + half_b + std::size_t(fi) * std::size_t(mp) * std::size_t(thermal1021::kQ4RowBytes);
+          for (int t = 0; t < mp; ++t) {
+            thermal1021::pack_q4_0_row(f32_page.data() + std::size_t(t) * KV_DIM,
+                                       vdst + std::size_t(t) * thermal1021::kQ4RowBytes);
+          }
+        }
+
+        const auto& dec = plan.decisions[std::size_t(p)];
+        const auto tag = dec.receipt.has_value() ? dec.receipt->routing_tag : std::nullopt;
+        std::vector<std::int32_t> page_toks;
+        if (dec.logical_start >= 0 && dec.logical_start < std::int64_t(prompt.size())) {
+          const std::int64_t tok_hi = std::min<std::int64_t>(std::int64_t(prompt.size()), dec.logical_start + mp);
+          page_toks.reserve(std::size_t(tok_hi - dec.logical_start));
+          for (std::int64_t pos = dec.logical_start; pos < tok_hi; ++pos) {
+            if (prompt[std::size_t(pos)] >= 0) page_toks.push_back(prompt[std::size_t(pos)]);
+          }
+        }
+        const int pid = ram_store.park_page_q4(dec.logical_start, mp, packed, cent, dec.thermal_score,
+                                               /*basin_score=*/0.0, dec.action, tag, /*taboo_suppressed=*/false,
+                                               &page_toks);
+        if (pid < 0) {
+          throw std::runtime_error("elastic-arm3 host RAM cap exceeded while parking Q4_0 KV page");
+        }
+      }
+    }
+
+    const int new_active_len = cfg.n_sinks + int(keep_pages.size()) * mp + tail_len;
+    std::vector<std::int64_t> new_lpos;
+    new_lpos.reserve(std::size_t(new_active_len));
+    for (int i = 0; i < cfg.n_sinks; ++i) new_lpos.push_back(active_lpos[std::size_t(i)]);
+    for (int kp : keep_pages) {
+      for (int t = 0; t < mp; ++t) new_lpos.push_back(active_lpos[std::size_t(aging_begin + kp * mp + t)]);
+    }
+    for (int i = 0; i < tail_len; ++i) new_lpos.push_back(active_lpos[std::size_t(tail_start + i)]);
+
+    // Pass 3: compact kept pages + tail back into VRAM using ONE reusable buffer (<= vram_target_tokens * row_b),
+    // processing K then V synchronously per visit (eliminates both multi-GiB staging and host-buffer reuse hazards).
+    const std::size_t kept_and_tail_b = std::size_t(int(keep_pages.size()) * mp + tail_len) * row_b;
+    const std::size_t tail_b = std::size_t(tail_len) * row_b;
+    const std::size_t page_b = std::size_t(mp) * row_b;
+    std::vector<std::uint8_t> dst_buf(kept_and_tail_b);
+    for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+      for (int is_v = 0; is_v < 2; ++is_v) {
+        char* base = static_cast<char*>(is_v ? st.v_full_at(fi).data : st.k_full_at(fi).data);
+        std::size_t off_b = 0;
+        for (int kp : keep_pages) {
+          CUDA_CHECK(cudaMemcpy(dst_buf.data() + off_b, base + std::size_t(aging_begin + kp * mp) * row_b, page_b,
+                                cudaMemcpyDeviceToHost));
+          off_b += page_b;
+        }
+        if (tail_b > 0) {
+          CUDA_CHECK(cudaMemcpy(dst_buf.data() + off_b, base + std::size_t(tail_start) * row_b, tail_b,
+                                cudaMemcpyDeviceToHost));
+        }
+        if (kept_and_tail_b > 0) {
+          CUDA_CHECK(cudaMemcpy(base + std::size_t(cfg.n_sinks) * row_b, dst_buf.data(), kept_and_tail_b,
+                                cudaMemcpyHostToDevice));
+        }
+      }
+    }
+    active_len = new_active_len;
+    active_lpos = std::move(new_lpos);
+    return true;
+  }
+
+  void generate_elastic_arm3(const Prompt& full_prompt, int image_tokens, int max_new_tokens,
+                             const Sampling& sampling, head::SamplerRng& rng,
+                             std::span<const std::int32_t> stop_ids,
+                             const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
+                             const PrefillCallback& on_prefill, bool bypass_reuse,
+                             const ElasticKvAdmission& admission, GenerateStats& stats) {
+    const std::span<const std::int32_t> prompt = full_prompt.ids;
+    const int n = int(prompt.size());
+    const cudaStream_t stream = rt_.stream();
+    State& st = rt_.state();
+    auto t = std::chrono::steady_clock::now();
+
+    request_evictions_ = 0;
+    if (!bypass_reuse) park_live(nullptr, request_evictions_);
+    forget_state();
+    reset_state(st, stream);
+
+    thermal1021::CompactionPolicyConfig cfg;
+    cfg.arm = thermal1021::CompactionArm::ThermalLedgerDeepMetal;  // Arm3; Repulsor strictly OFF
+    cfg.n_sinks = thermal1021::kDefaultSinks;
+    cfg.recent_tail = thermal1021::kDefaultRecentTail;
+    cfg.micro_page_tokens = thermal1021::kDefaultMicroPageTokens;
+    const int elastic_chunk = elastic_prefill_chunk(options_.max_ctx, options_.prefill_chunk);
+    cfg.vram_max_tokens = elastic_vram_max_tokens(options_.max_ctx, options_.prefill_chunk);
+    cfg.vram_target_tokens = elastic_vram_target_tokens(options_.max_ctx, options_.prefill_chunk);
+    cfg.rehydrate_top_k_pages = 8;
+    cfg.use_post_rope_homology = false;
+
+    // Keep runtime DeepMetalRamStore + working set strictly within the admitted <=80% host RAM budget.
+    const std::uint64_t ram_cap = admission.admitted_store_ram_bytes;
+    thermal1021::DeepMetalRamStore ram_store(ram_cap);
+    const std::string req_sha = thermal1021::sha256_hex(prompt.data(), prompt.size() * sizeof(std::int32_t));
+    const std::string model_sha = sha256_array_hex(base_identity_.model_sha256);
+
+    // Split off the trailing query window [body_end .. n) so Top-K rehydrated pages from DeepMetal Host-RAM
+    // are injected BEFORE the final query/turn-close tokens are prefilled and produce token 0 logits.
+    int q_tail = std::min(256, std::max(32, n / 64));
+    int body_end = n - q_tail;
+    for (const PromptImage& img : full_prompt.images) {
+      if (img.pos < body_end && img.pos + img.tokens() > body_end) {
+        body_end = img.pos;
+        q_tail = n - body_end;
+        break;
+      }
+    }
+    if (body_end <= cfg.n_sinks + cfg.recent_tail || q_tail > options_.prefill_chunk) {
+      q_tail = std::min(std::min(256, options_.prefill_chunk), n - 1);
+      body_end = n - q_tail;
+    }
+
+    struct EncodedImg {
+      const PromptImage* image;
+      DeviceBuffer rows;
+    };
+    std::deque<EncodedImg> encoded;
+    std::size_t next_image = 0;
+    std::vector<EmbedRows> embed_rows;
+    auto prepare_images_for_span = [&](int s, int T) {
+      for (; next_image < full_prompt.images.size() && full_prompt.images[next_image].pos < s + T; ++next_image) {
+        const PromptImage& image = full_prompt.images[next_image];
+        const auto tv = std::chrono::steady_clock::now();
+        DeviceBuffer out = vision_->encode(image.rgb->data(), image.height, image.width);
+        while (!encoded.empty() && encoded.front().image->pos + encoded.front().image->tokens() <= s) {
+          encoded.pop_front();
+        }
+        encoded.push_back(EncodedImg{&image, std::move(out)});
+        stats.vision_seconds += seconds_since(tv);
+        ++stats.images_encoded;
+      }
+      embed_rows.clear();
+      for (const EncodedImg& e : encoded) {
+        const int first = std::max(e.image->pos, s);
+        const int last = std::min(e.image->pos + e.image->tokens(), s + T);
+        if (first < last) {
+          embed_rows.push_back(EmbedRows{first - s, last - first,
+                                         static_cast<const ActT*>(e.rows.p) +
+                                             std::size_t(first - e.image->pos) * HIDDEN});
+        }
+      }
+    };
+
+    int logical_pos = 0;
+    int active_len = 0;
+    int compactions_done = 0;
+    std::vector<std::int64_t> active_lpos;
+    active_lpos.reserve(std::size_t(options_.max_ctx));
+    std::array<std::vector<ActT>, NUM_FULL_VISITS> last_obs_q;
+
+    // Phase 1: Stream & compact prompt body [0 .. body_end) inside existing State VRAM.
+    while (logical_pos < body_end) {
+      const int T = std::min(elastic_chunk, body_end - logical_pos);
+      prepare_images_for_span(logical_pos, T);
+      CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, prompt.data() + logical_pos, std::size_t(T) * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream));
+      PrefillCompactionHook ch;
+      ch.kv_write_pos = active_len;
+      const bool will_compact = (active_len + T > cfg.vram_max_tokens);
+      if (will_compact) {
+        ch.capture_q_tail = std::min(T, 64);
+        ch.q_tail_host = &last_obs_q;
+      }
+      prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), T, logical_pos,
+                     static_cast<float*>(logits_.p), nullptr, embed_rows, rt_.active_hooks(), &ch);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      for (int i = 0; i < T; ++i) active_lpos.push_back(std::int64_t(logical_pos + i));
+      logical_pos += T;
+      active_len += T;
+      if (active_len > cfg.vram_max_tokens) {
+        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, last_obs_q, cfg, ram_store, logical_pos,
+                                      req_sha, model_sha)) {
+          ++compactions_done;
+        }
+      }
+    }
+
+    // Phase 2: Query-tail probe -> hybrid KV-centroid + rare-token-IDF Top-K CRC-verified rehydration.
+    if (ram_store.page_count() > 0 && q_tail > 0) {
+      const int desired_rehyd_toks =
+          std::min<int>(cfg.rehydrate_top_k_pages, int(ram_store.page_count())) * cfg.micro_page_tokens;
+      if (active_len + desired_rehyd_toks + q_tail + 64 > options_.max_ctx && active_len > cfg.vram_target_tokens) {
+        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, last_obs_q, cfg, ram_store, logical_pos,
+                                      req_sha, model_sha)) {
+          ++compactions_done;
+        }
+      }
+      const int avail_rehyd_pages =
+          std::max(0, (options_.max_ctx - active_len - q_tail - 64) / cfg.micro_page_tokens);
+      const int top_k_pages =
+          std::min<int>(std::min<int>(cfg.rehydrate_top_k_pages, int(ram_store.page_count())), avail_rehyd_pages);
+      if (top_k_pages > 0) {
+        prepare_images_for_span(body_end, q_tail);
+        rt_.save_checkpoint(checkpoint_.p);
+        CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, prompt.data() + body_end, std::size_t(q_tail) * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream));
+        std::array<std::vector<ActT>, NUM_FULL_VISITS> q_cap_act;
+        PrefillCompactionHook qh;
+        qh.kv_write_pos = active_len;
+        qh.capture_q_tail = q_tail;
+        qh.q_tail_host = &q_cap_act;
+        prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), q_tail, body_end,
+                       static_cast<float*>(logits_.p), nullptr, embed_rows, rt_.active_hooks(), &qh);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        rt_.restore_checkpoint(checkpoint_.p);
+        st.length = body_end;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::array<std::vector<float>, NUM_FULL_VISITS> q_cap_f32;
+        for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+          q_cap_f32[std::size_t(fi)].resize(q_cap_act[std::size_t(fi)].size());
+          for (std::size_t i = 0; i < q_cap_act[std::size_t(fi)].size(); ++i) {
+            q_cap_f32[std::size_t(fi)][i] = elastic_act_to_f32(q_cap_act[std::size_t(fi)][i]);
+          }
+        }
+        std::vector<std::int32_t> q_ret_ids;
+        q_ret_ids.reserve(std::size_t(q_tail));
+        for (int i = 0; i < q_tail; ++i) {
+          const std::int32_t tid = prompt[std::size_t(body_end + i)];
+          if (tid >= 0) q_ret_ids.push_back(tid);
+        }
+        // Pure Arm3 retrieval (hybrid KV-centroid + causal token-IDF; no Repulsor path).
+        auto hits = ram_store.retrieve_top_k_v3(q_cap_f32, q_tail, top_k_pages, /*skip_taboo_suppressed=*/false,
+                                                thermal1021::RetrievalOptions{}, &q_ret_ids);
+        std::stable_sort(hits.begin(), hits.end(),
+                         [](const thermal1021::PageRetrievalHit& a, const thermal1021::PageRetrievalHit& b) {
+                           if (a.logical_start != b.logical_start) return a.logical_start < b.logical_start;
+                           return a.page_id < b.page_id;
+                         });
+        if (!hits.empty()) {
+          std::vector<std::array<std::vector<float>, NUM_FULL_VISITS>> rk_list, rv_list;
+          std::vector<std::int64_t> rehyd_lpos;
+          int add_toks = 0;
+          for (const auto& hit : hits) {
+            std::array<std::vector<float>, NUM_FULL_VISITS> ok_k, ok_v;
+            if (!ram_store.rehydrate_page_f32(hit.page_id, ok_k, ok_v)) {
+              throw std::runtime_error("elastic-arm3 CRC32C verification failed during Host-RAM Q4_0 rehydration");
+            }
+            const int nt = ram_store.page(hit.page_id).n_tokens;
+            add_toks += nt;
+            for (int k = 0; k < nt; ++k) rehyd_lpos.push_back(hit.logical_start + k);
+            rk_list.push_back(std::move(ok_k));
+            rv_list.push_back(std::move(ok_v));
+          }
+          if (add_toks > 0 && active_len + add_toks + q_tail <= options_.max_ctx) {
+            const int tail_n = std::min(cfg.recent_tail, std::max(0, active_len - cfg.n_sinks));
+            const int insert_at = active_len - tail_n;
+            const std::size_t row_b = st.full_row_bytes();
+            std::vector<std::uint8_t> tail_k(std::size_t(tail_n) * row_b), tail_v(std::size_t(tail_n) * row_b);
+            for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+              char* kc = static_cast<char*>(st.k_full_at(fi).data);
+              char* vc = static_cast<char*>(st.v_full_at(fi).data);
+              if (tail_n > 0) {
+                CUDA_CHECK(cudaMemcpy(tail_k.data(), kc + std::size_t(insert_at) * row_b, tail_k.size(),
+                                      cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(tail_v.data(), vc + std::size_t(insert_at) * row_b, tail_v.size(),
+                                      cudaMemcpyDeviceToHost));
+              }
+              int cur_r = insert_at;
+              for (std::size_t hi = 0; hi < rk_list.size(); ++hi) {
+                const int nt = int(rk_list[hi][std::size_t(fi)].size()) / KV_DIM;
+                elastic_upload_kv_rows_f32(st, false, fi, cur_r, nt, rk_list[hi][std::size_t(fi)].data(), stream);
+                elastic_upload_kv_rows_f32(st, true, fi, cur_r, nt, rv_list[hi][std::size_t(fi)].data(), stream);
+                cur_r += nt;
+              }
+              if (tail_n > 0) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CUDA_CHECK(cudaMemcpy(kc + std::size_t(cur_r) * row_b, tail_k.data(), tail_k.size(),
+                                      cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(vc + std::size_t(cur_r) * row_b, tail_v.data(), tail_v.size(),
+                                      cudaMemcpyHostToDevice));
+              }
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            active_lpos.insert(active_lpos.begin() + insert_at, rehyd_lpos.begin(), rehyd_lpos.end());
+            active_len += add_toks;
+          }
+        }
+      }
+    }
+
+    // Phase 3: Final tail prefill [body_end .. n) attending to rehydrated pages + Hot VRAM + exact recent tail.
+    if (q_tail > 0) {
+      prepare_images_for_span(body_end, q_tail);
+      CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, prompt.data() + body_end, std::size_t(q_tail) * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream));
+      PrefillCompactionHook tail_h;
+      tail_h.kv_write_pos = active_len;
+      prefiller_.run(st, static_cast<const std::int32_t*>(chunk_tokens_.p), q_tail, body_end,
+                     static_cast<float*>(logits_.p), nullptr, embed_rows, rt_.active_hooks(), &tail_h);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      for (int i = 0; i < q_tail; ++i) active_lpos.push_back(std::int64_t(body_end + i));
+      logical_pos = n;
+      active_len += q_tail;
+    }
+    encoded.clear();
+
+    // Phase 4: Bounded-VRAM decode loop with true logical_pos & full_active_offset.
+    stats.prompt_tokens = n;
+    stats.image_tokens = image_tokens;
+    stats.reused_tokens = 0;
+    stats.reuse = Reuse::None;
+    stats.restored_bytes = 0u;
+    stats.restore_seconds = 0.0;
+    stats.cache_evictions = request_evictions_;
+    stats.kv_mode = "elastic-arm3";
+    stats.kv_warning = admission.warning;
+    stats.elastic_parked_ram_bytes = ram_store.used_ram_bytes();
+    stats.elastic_compactions = compactions_done;
+
+    const int room = std::max(0, max_model_len() - n);
+    max_new_tokens = std::min({max_new_tokens, room, admission.admitted_max_new_tokens});
+    if (max_new_tokens <= 0) {
+      stats.prefill_seconds = seconds_since(t);
+      if (on_prefill) on_prefill(stats);
+      stats.decode_seconds = 0.0;
+      forget_state();
+      return;
+    }
+
+    const head::SamplingParams params = to_head_params(sampling);
+    auto* sampled = static_cast<std::int32_t*>(token_.p);
+    const std::size_t mask_words = (std::size_t(UNPADDED_VOCAB) + 31u) / 32u;
+    if (sampling.logit_masker) {
+      if (mask_host_.size() < mask_words) mask_host_.resize(mask_words);
+      if (!mask_dev_.p || mask_dev_.bytes < mask_words * sizeof(std::uint32_t)) {
+        mask_dev_ = DeviceBuffer(mask_words * sizeof(std::uint32_t));
+      }
+      if (!masked_logits_.p || masked_logits_.bytes < logits_.bytes) {
+        masked_logits_ = DeviceBuffer(logits_.bytes);
+      }
+    }
+    auto sample_step = [&](const float* row_logits, int step_idx) -> std::int32_t {
+      const float* use_logits = row_logits;
+      if (sampling.logit_masker && sampling.logit_masker->is_active()) {
+        std::fill(mask_host_.begin(), mask_host_.begin() + std::ptrdiff_t(mask_words), 0u);
+        if (sampling.logit_masker->fill_mask(mask_host_.data(), mask_words)) {
+          CUDA_CHECK(cudaMemcpyAsync(mask_dev_.p, mask_host_.data(), mask_words * sizeof(std::uint32_t),
+                                     cudaMemcpyHostToDevice, stream));
+          head::apply_bitmask(row_logits, static_cast<const std::uint32_t*>(mask_dev_.p), UNPADDED_VOCAB,
+                              static_cast<float*>(masked_logits_.p), stream);
+          use_logits = static_cast<const float*>(masked_logits_.p);
+        }
+      }
+      head::sample(use_logits, 1, UNPADDED_VOCAB, UNPADDED_VOCAB, params, rng, sampled, stream);
+      CUDA_CHECK(cudaMemcpyAsync(host_token_.data(), sampled, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      std::int32_t tok = *static_cast<const std::int32_t*>(host_token_.data());
+      if (std::size_t(step_idx) < sampling.forced.size()) tok = sampling.forced[std::size_t(step_idx)];
+      return tok;
+    };
+    auto is_stop = [&](std::int32_t tok) {
+      return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+    };
+
+    const float* cur_logits = static_cast<const float*>(logits_.p);
+    std::array<std::vector<ActT>, NUM_FULL_VISITS> empty_obs_q;
+    for (int i = 0; i < max_new_tokens; ++i) {
+      const std::int32_t token = sample_step(cur_logits, i);
+      if (i == 0) {
+        stats.prefill_seconds = seconds_since(t);
+        if (on_prefill) on_prefill(stats);
+        t = std::chrono::steady_clock::now();
+      }
+      if (sampling.logit_masker) sampling.logit_masker->advance(token);
+      stats.generated_tokens = i + 1;
+      const std::int32_t out[1] = {token};
+      const bool go_on = on_tokens(out);
+      if (i + 1 == max_new_tokens || is_stop(token) || !go_on) break;
+
+      if (active_len + 1 >= options_.max_ctx) {
+        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, empty_obs_q, cfg, ram_store, logical_pos,
+                                      req_sha, model_sha)) {
+          ++compactions_done;
+          stats.elastic_compactions = compactions_done;
+          stats.elastic_parked_ram_bytes = ram_store.used_ram_bytes();
+        } else {
+          break;
+        }
+      }
+      const std::int64_t full_off = std::int64_t(logical_pos) - std::int64_t(active_len);
+      rt_.set_inputs(out, logical_pos);
+      cur_logits = rt_.run_step_eager(1, full_off);
+      active_lpos.push_back(std::int64_t(logical_pos));
+      ++logical_pos;
+      ++active_len;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    stats.decode_seconds = seconds_since(t);
+    forget_state();
+  }
+
   RuntimeOptions options_;
+  bool elastic_enabled_ = false;
   std::unique_ptr<Runtime> runtime_;
   Runtime& rt_;
   Prefiller prefiller_;

@@ -2183,6 +2183,141 @@ void test_warm_start_system_prompt() {
   }
 }
 
+void test_elastic_kv_http() {
+  // Build a deterministic long prompt (~250 tokens) exceeding dense_max_ctx=64 while keeping CPU runtime instant.
+  std::string long_user;
+  for (int i = 0; i < 120; ++i) long_user += "elastic context block ";
+  const Json long_msgs = Json::array({{{"role", "user"}, {"content", long_user}}});
+  const int dense_cap = 64;
+  const int elastic_cap = ingine::model::kElasticKvDefaultMaxCtx;
+  const int long_toks = int(render(long_msgs).ids.size());
+  CHECK(long_toks > dense_cap);
+  const std::uint64_t est = ingine::model::estimate_elastic_ram_bytes(long_toks, dense_cap, 3072, false, 16);
+
+  auto make_elastic_srv = [&](bool enabled, std::uint64_t mock_ram) {
+    auto s = std::make_unique<Served>();
+    auto resp = [](std::span<const int32_t>) { return FakeGenerator::Output(THINK_TEXT); };
+    s->gen = std::make_unique<FakeGenerator>(g_fmt->tokenizer(), "inkling-elastic", dense_cap, resp, 0.0, 3);
+    s->gen->configure_elastic_kv(enabled, dense_cap, elastic_cap, mock_ram);
+    s->srv = std::make_unique<ChatServer>(*s->gen, *g_fmt);
+    CHECK(s->srv->bind("127.0.0.1", 0));
+    s->srv->start();
+    return s;
+  };
+
+  // 1. Quiet elastic band (<= 50% host RAM): short prompt stays "dense", long prompt uses "elastic-arm3" quietly.
+  {
+    auto s = make_elastic_srv(true, est * 4);
+    const Response hr = request(s->port(), "GET", "/health");
+    CHECK(hr.status == 200);
+    CHECK(header(hr.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    const Json hj = Json::parse(hr.body);
+    CHECK(hj["elastic_kv_enabled"] == true);
+    CHECK(hj["elastic_kv_mode"] == "elastic-arm3");
+    CHECK(hj["elastic_repulsor_enabled"] == false);
+    CHECK(hj["dense_max_model_len"] == dense_cap);
+    CHECK(hj["max_model_len"] == elastic_cap);
+
+    const Response mr = request(s->port(), "GET", "/v1/models");
+    CHECK(mr.status == 200 && header(mr.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+
+    // Short prompt (< 64 tok) stays dense with zero warning.
+    const Chat c_short = chat(s->port(), Json{{"max_tokens", 16}});
+    CHECK(c_short.status == 200);
+    CHECK(header(c_short.headers, "X-Ingine-Kv-Mode") == "dense");
+    CHECK(header(c_short.headers, "X-Ingine-Kv-Warning").empty());
+    CHECK(c_short.body["kv_mode"] == "dense");
+    CHECK(!c_short.body.contains("kv_warning"));
+
+    // Long prompt (> 64 tok) switches to elastic-arm3 quietly (non-streaming + SSE + Anthropic).
+    const Response r_long = request(s->port(), "POST", "/v1/chat/completions",
+                                    Json{{"messages", long_msgs}, {"max_tokens", 16}}.dump());
+    CHECK(r_long.status == 200);
+    CHECK(header(r_long.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    CHECK(header(r_long.headers, "X-Ingine-Kv-Warning").empty());
+    const Json j_long = Json::parse(r_long.body);
+    CHECK(j_long["kv_mode"] == "elastic-arm3");
+    CHECK(!j_long.contains("kv_warning"));
+
+    const Response r_sse = request(s->port(), "POST", "/v1/chat/completions",
+                                   Json{{"messages", long_msgs}, {"max_tokens", 16}, {"stream", true}}.dump());
+    CHECK(r_sse.status == 200);
+    CHECK(header(r_sse.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    CHECK(header(r_sse.headers, "X-Ingine-Kv-Warning").empty());
+
+    const Response r_anth = request(s->port(), "POST", "/v1/messages",
+                                    Json{{"model", "inkling-elastic"}, {"max_tokens", 16}, {"messages", long_msgs}}.dump());
+    CHECK(r_anth.status == 200);
+    CHECK(header(r_anth.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    CHECK(header(r_anth.headers, "X-Ingine-Kv-Warning").empty());
+  }
+
+  // 2. Warning elastic band (> 50% and <= 80% available host RAM): explicit X-Ingine-Kv-Warning + kv_warning.
+  {
+    auto s = make_elastic_srv(true, std::uint64_t(double(est) / 0.65));
+    const Response r_warn = request(s->port(), "POST", "/v1/chat/completions",
+                                    Json{{"messages", long_msgs}, {"max_tokens", 16}}.dump());
+    CHECK(r_warn.status == 200);
+    CHECK(header(r_warn.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    CHECK(header(r_warn.headers, "X-Ingine-Kv-Warning").find(">50%") != std::string::npos);
+    const Json j_warn = Json::parse(r_warn.body);
+    CHECK(j_warn["kv_mode"] == "elastic-arm3");
+    CHECK(j_warn.contains("kv_warning") && j_warn["kv_warning"].get<std::string>().find(">50%") != std::string::npos);
+
+    const Response r_sse = request(s->port(), "POST", "/v1/chat/completions",
+                                   Json{{"messages", long_msgs}, {"max_tokens", 16}, {"stream", true}}.dump());
+    CHECK(r_sse.status == 200);
+    CHECK(header(r_sse.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    CHECK(header(r_sse.headers, "X-Ingine-Kv-Warning").find(">50%") != std::string::npos);
+  }
+
+  // 3. Refuse band (> 80% available host RAM): HTTP 400 upfront BEFORE scheduler/generator runs.
+  {
+    auto s = make_elastic_srv(true, std::uint64_t(double(est) / 0.90));
+    const Response r_ref = request(s->port(), "POST", "/v1/chat/completions",
+                                   Json{{"messages", long_msgs}, {"max_tokens", 16}}.dump());
+    CHECK(r_ref.status == 400);
+    CHECK(header(r_ref.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    const Json j_ref = Json::parse(r_ref.body);
+    CHECK(j_ref["error"]["message"].get<std::string>().find("before OOM") != std::string::npos);
+    CHECK(s->gen->calls().empty());  // refused upfront before touching scheduler/GPU/RAM!
+  }
+
+  // 4. --strict-dense opt-out: health advertises dense-only and long prompt returns HTTP 400.
+  {
+    auto s = make_elastic_srv(false, est * 4);
+    const Response hr = request(s->port(), "GET", "/health");
+    CHECK(hr.status == 200 && header(hr.headers, "X-Ingine-Kv-Mode") == "dense");
+    const Json hj = Json::parse(hr.body);
+    CHECK(hj["elastic_kv_enabled"] == false && hj["max_model_len"] == dense_cap);
+    const Response r_ref = request(s->port(), "POST", "/v1/chat/completions",
+                                   Json{{"messages", long_msgs}, {"max_tokens", 16}}.dump());
+    CHECK(r_ref.status == 400);
+    CHECK(header(r_ref.headers, "X-Ingine-Kv-Mode") == "dense");
+    CHECK(s->gen->calls().empty());
+  }
+
+  // 5. Bounded decode-horizon admission on HTTP: on a 2 GiB elastic host, short max_tokens=16 is Quiet (200) while
+  //    long max_tokens=262144 is Refused upfront (400) before touching scheduler/generator!
+  {
+    auto s = make_elastic_srv(true, 2048ULL << 20);
+    const Response r_short_out = request(s->port(), "POST", "/v1/chat/completions",
+                                         Json{{"messages", long_msgs}, {"max_tokens", 16}}.dump());
+    CHECK(r_short_out.status == 200);
+    CHECK(header(r_short_out.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    CHECK(header(r_short_out.headers, "X-Ingine-Kv-Warning").empty());
+    const std::size_t calls_before = s->gen->calls().size();
+
+    const Response r_long_out = request(s->port(), "POST", "/v1/chat/completions",
+                                        Json{{"messages", long_msgs}, {"max_tokens", 262144}}.dump());
+    CHECK(r_long_out.status == 400);
+    CHECK(header(r_long_out.headers, "X-Ingine-Kv-Mode") == "elastic-arm3");
+    const Json j_lo = Json::parse(r_long_out.body);
+    CHECK(j_lo["error"]["message"].get<std::string>().find("before OOM") != std::string::npos);
+    CHECK(s->gen->calls().size() == calls_before);  // refused upfront before generation!
+  }
+}
+
 int main() {
   const char* env = std::getenv("INGINE_MODEL_DIR");
   const std::filesystem::path model_dir = env && *env ? env : INGINE_MODEL_DIR;
@@ -2224,6 +2359,7 @@ int main() {
       {"anthropic_messages_api", test_anthropic_messages_api},
       {"loopcd_advertisement", test_loopcd_advertisement},
       {"warm_start_system_prompt", test_warm_start_system_prompt},
+      {"elastic_kv_http", test_elastic_kv_http},
   };
   int failed = 0;
   for (const auto& [name, fn] : tests) {

@@ -110,6 +110,26 @@ __device__ __forceinline__ uint4 ld_weight(const void* p) {
   return r;
 }
 
+// RoPE (cos, sin) helper: preserves bit-exact FP32 reference for pos < 1M, and switches to FP64 phase
+// range-reduction modulo 2*pi for pos >= 1M so ultra-long contexts (>2^24 = 16,777,216 tokens) never
+// collide on FP32 mantissa truncation or high-frequency angle rounding.
+__device__ __forceinline__ void rope_cos_sin(int pos, int i, int head_dim, float theta, float& c, float& s) {
+  if (pos < (1 << 20)) {
+    const float inv = powf(theta, (-float(i) * 2.f) / float(head_dim));
+    const float ang = __fmul_rn(float(pos), inv);
+    c = cosf(ang);
+    s = sinf(ang);
+  } else {
+    constexpr double kInvTwoPi = 0.15915494309189533576888376337251436;
+    constexpr double kTwoPi = 6.28318530717958647692528676655900577;
+    const double inv = pow(double(theta), (-double(i) * 2.0) / double(head_dim));
+    const double turns = double(pos) * inv * kInvTwoPi;
+    const double ang = (turns - floor(turns)) * kTwoPi;
+    c = static_cast<float>(cos(ang));
+    s = static_cast<float>(sin(ang));
+  }
+}
+
 // Launches `kernel` as a programmatic dependent of its stream predecessor (kernels/common/pdl.cuh). The
 // kernel calls pdl_trigger() first and pdl_wait() before it touches data another kernel writes.
 template <class... Params, class... Args>

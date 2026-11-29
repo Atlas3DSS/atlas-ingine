@@ -229,6 +229,10 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
     throw std::invalid_argument("this generator does not support token-level logit_masker constrained decoding");
   }
   const std::span<const int32_t> prompt = full_prompt.ids;
+  const model::ElasticKvAdmission kv_adm = check_kv_admission(int(prompt.size()), max_new_tokens);
+  if (kv_adm.decision == model::ElasticKvDecision::Refuse) {
+    throw std::invalid_argument(kv_adm.error);
+  }
   int image_tokens = 0;
   for (const model::PromptImage& image : full_prompt.images) image_tokens += image.tokens();
   Output reply = responder_ ? responder_(prompt) : Output(echo(prompt));
@@ -254,6 +258,9 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   model::GenerateStats stats;
   stats.prompt_tokens = int(prompt.size());
   stats.image_tokens = image_tokens;
+  stats.kv_mode = kv_adm.kv_mode;
+  stats.kv_warning = kv_adm.warning;
+  if (kv_adm.use_elastic) stats.elastic_parked_ram_bytes = kv_adm.estimated_host_ram_bytes;
   if (hook) {
     hook(prompt, stats);
   } else if (!warmed_ids.empty() && !full_prompt.bypass_prefix_cache &&

@@ -88,8 +88,11 @@ class Decoder {
   // fast.FastDecoder.decode: runs b.m consecutive tokens b.token at positions *pos, *pos + 1, ...;
   // logits in b.logits, taps in b.taps, conv inputs in b.hist_* when `history`. Graph capturable once it
   // ran eagerly for `b` (pointer tables are built on first use).
+  // Optional `full_active_offset` (> 0 for compacted full-layer KV): logical_pos = *pos, active physical
+  // full-layer length = *pos - full_active_offset (0 => stock uncompacted behavior).
   void decode(Buffers& b, const std::int64_t* pos, bool history, cudaStream_t stream,
-              const kernels::persona::PersonaDeviceTable* hooks = nullptr);
+              const kernels::persona::PersonaDeviceTable* hooks = nullptr,
+              std::int64_t full_active_offset = 0);
 
  private:
   const std::int64_t* block_table(const std::vector<const float*>& blocks);
@@ -160,8 +163,8 @@ class Runtime {
   const float* run_step(int m);
   // set_inputs + run_step for one token (engine._decode_logits).
   const float* decode_logits(std::int32_t token, int position);
-  // The same step without graphs (validation, tests).
-  const float* run_step_eager(int m);
+  // The same step without graphs (validation, tests, and compacted elastic KV decode with full_active_offset > 0).
+  const float* run_step_eager(int m, std::int64_t full_active_offset = 0);
 
   // ---- pipelined width-1 decoding
   // After a sampler wrote the token of `position` to `sampled` (device int32 [1]): the width-1 inputs become

@@ -1,5 +1,6 @@
 if(TARGET ingine_model)
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_model)
+  ingine_add_test(NAME model_thermal_kv_1021_cpu SOURCES test_thermal_kv_1021_cpu.cpp LIBS ingine_model)
   ingine_add_test(NAME model_tp_p2p SOURCES test_tp_p2p.cpp LIBS ingine_model)
   # one real layer at a time (~1.1 GB of GPU memory)
   ingine_add_test(NAME model_layer SOURCES test_layer.cpp LIBS ingine_model GPU MODEL TIMEOUT 600)
@@ -10,6 +11,7 @@ if(TARGET ingine_model)
   ingine_add_test(NAME model_reuse SOURCES test_reuse.cpp LIBS ingine_model GPU MODEL TIMEOUT 900)
   ingine_add_test(NAME model_dflash2_e2e SOURCES test_dflash2_e2e.cpp LIBS ingine_model ingine_text GPU MODEL TIMEOUT 900)
   ingine_add_test(NAME model_loopcd_e2e SOURCES test_loopcd_e2e.cpp LIBS ingine_model ingine_text GPU MODEL TIMEOUT 900)
+  ingine_add_test(NAME model_gpu_elastic_kv_2m SOURCES test_gpu_elastic_kv_2m.cpp LIBS ingine_model ingine_text nlohmann_json::nlohmann_json GPU MODEL TIMEOUT 900)
   # Stage 3 (#826): verified root-prefix checkpoint, forks, exact-root, byte-capped pinned host-RAM parking,
   # LRU eviction, memory-pressure fallback, and restore-vs-recompute latency crossover
   ingine_add_test(NAME model_cache_stage3 SOURCES test_cache_stage3.cpp LIBS ingine_model ingine_text GPU MODEL TIMEOUT 1200)

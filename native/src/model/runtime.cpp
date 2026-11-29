@@ -428,9 +428,9 @@ const float* Runtime::run_step(int m) {
   return static_cast<const float*>(buffers(m).logits.data);
 }
 
-const float* Runtime::run_step_eager(int m) {
+const float* Runtime::run_step_eager(int m, std::int64_t full_active_offset) {
   Buffers& b = buffers(m);
-  decoder_->decode(b, pos(), history_.at(m), stream_, active_hooks());
+  decoder_->decode(b, pos(), history_.at(m), stream_, active_hooks(), full_active_offset);
   return static_cast<const float*>(b.logits.data);
 }
 

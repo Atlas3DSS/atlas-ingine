@@ -244,6 +244,7 @@ struct Params {
     int cap_guard;  // when > 0, check (*pos + cap_guard > cap) so partial M=1 fallback preserves full M early-out
     float* thermal_heat;
     int thermal_max_pages;
+    long long full_active_offset;  // full layers only: logical_pos - physical_active_len (0 => stock uncompacted)
 };
 
 __device__ __forceinline__ float bf16r(float x) { return act::round_act(x); }
@@ -492,9 +493,11 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
             cp16(sm + L::RELP0 + 4 * i, p.rel_proj + (i / 2) * EXT + 4 * (i % 2));
     }
     const int p0_base = int(ld_s64(p.pos));
-    const int p0 = p0_base + p.pos_off;
-    const int cap_end = p.cap_guard > 0 ? p0_base + p.cap_guard : p0 + M;
-    if (FULL && cap_end > p.cap) return;  // out of cache capacity (uniform: no block reaches a barrier)
+    const int p0_logical = p0_base + p.pos_off;
+    const int full_off = FULL ? int(p.full_active_offset) : 0;
+    const int p0 = p0_logical - full_off;
+    const int cap_end = p.cap_guard > 0 ? (p0_base - full_off) + p.cap_guard : p0 + M;
+    if (FULL && (p0 < 0 || cap_end > p.cap)) return;  // out of cache capacity (uniform: no block reaches a barrier)
     const int L_old = FULL ? p0 : WIN;
     const int P = p0 + tok;
 
@@ -713,7 +716,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
     // half-warp per row. Fixed trip counts and clamped rows (no branches), so the reductions of a warp's
     // rows overlap. Results: scaled q (fp32, M = 1) or exact bf16 q (M > 1), bf16-valued rel.
     auto tau_of = [&](int t) {
-        return p.log_scaling ? 1.f + 0.1f * logf(fmaxf(float(p0 + t + 1) * (1.f / 8192.f), 1.f)) : 1.f;
+        return p.log_scaling ? 1.f + 0.1f * logf(fmaxf(float(p0_logical + t + 1) * (1.f / 8192.f), 1.f)) : 1.f;
     };
     if constexpr (M == 1) {  // 6 items, one per warp
         if (warp < 2 * GQA) {
@@ -1699,9 +1702,11 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
     const bool owner = rank == 0;
     const int R = p.R;
     const int p0_base = int(ld_s64(p.pos));
-    const int p0 = p0_base + p.pos_off;
-    const int cap_end = p.cap_guard > 0 ? p0_base + p.cap_guard : p0 + M;
-    if (FULL && cap_end > p.cap) return;
+    const int p0_logical = p0_base + p.pos_off;
+    const int full_off = FULL ? int(p.full_active_offset) : 0;
+    const int p0 = p0_logical - full_off;
+    const int cap_end = p.cap_guard > 0 ? (p0_base - full_off) + p.cap_guard : p0 + M;
+    if (FULL && (p0 < 0 || cap_end > p.cap)) return;
 
     if (tid < ROWS * OD) {
         const int row = tid / OD, dim = rank * OD + tid % OD;
@@ -1979,12 +1984,14 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
         require(a.kpos != nullptr, "sliding layers need kpos");
     }
     require(a.workspace_size >= ws_bytes(M), "workspace too small: need workspace_bytes(M)");
+    require(a.full_active_offset >= 0, "full_active_offset must be non-negative");
 
     Params p{};
     p.proj = a.proj;
     p.R = full ? R_FULL : R_SLIDING;
     p.cap = a.cache_rows;
     p.log_scaling = a.log_scaling;
+    p.full_active_offset = full ? static_cast<long long>(a.full_active_offset) : 0ll;
     p.q_scale = a.q_scale;
     p.r_scale = a.r_scale;
     p.rel_proj = a.rel_proj;

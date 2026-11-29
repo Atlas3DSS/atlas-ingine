@@ -40,6 +40,9 @@ struct DecodeArgs {
   // Optional causal per-16-token-page thermal attention heat accumulator (full layers only; nullptr = off).
   float* thermal_heat = nullptr;
   int thermal_max_pages = 0;
+  // Optional compacted-cache offset (full layers only, default 0): logical_pos = *pos, physical active length =
+  // *pos - full_active_offset. Keeps tau(logical_pos) exact while reading/writing compacted physical KV rows.
+  std::int64_t full_active_offset = 0;
 };
 
 // Bytes of workspace attn_decode needs for up to max_m tokens: a counter (zero the workspace once; the

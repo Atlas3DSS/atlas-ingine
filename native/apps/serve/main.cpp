@@ -114,7 +114,8 @@ int main(int argc, char** argv) {
   int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
   bool engine = false, fake = false, dense_fp8 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false,
-       no_vision = false, no_audio = false, atlas_6g = false, loop_bf16 = false, persona_probe_mode = false, no_prefix_cache = false;
+       no_vision = false, no_audio = false, atlas_6g = false, loop_bf16 = false, persona_probe_mode = false, no_prefix_cache = false,
+       strict_dense = false;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   double spec_threshold = 0.8, fake_delay = 0.02, loopcd_omega = -1.0;
   // sampling defaults; negative: from generation_config.json
@@ -137,7 +138,8 @@ int main(int argc, char** argv) {
   ap.option("--prompt-renderer", "",
             "canonical prompt renderer contract checked against persona model_binding.prompt_renderer",
             &prompt_renderer);
-  ap.option("--max-ctx", "", "positions held by the full-attention caches", &max_ctx);
+  ap.option("--max-ctx", "", "positions held by the full-attention caches (dense VRAM cap; Arm3 elastic KV extends to 2M by default unless --strict-dense)", &max_ctx);
+  ap.flag("--strict-dense", "disable default Arm3 2M elastic KV and enforce dense-only --max-ctx", &strict_dense);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (default 3072; use 512 on 12 GB GPUs for 262K ctx)",
             &prefill_chunk);
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
@@ -571,6 +573,11 @@ int main(int argc, char** argv) {
         auto ifake = std::make_unique<ingine::engine::FakeGenerator>(
             fmt.tokenizer(), "Inkling-2-Mini-fake", tokenizer_max_length(model_dir),
             ingine::engine::FakeGenerator::Responder{}, fake_delay, loop_passes, parsed_kv_mode, fake_allow_last_full);
+        if (max_batch <= 1 && parsed_kv_mode == ingine::model::KvCacheMode::PerPass && loop_passes == 3 && !kv_paged &&
+            !kv_q4) {
+          ifake->configure_elastic_kv(!strict_dense && max_ctx >= ingine::model::kElasticKvMinDenseCtx, max_ctx,
+                                      ingine::model::kElasticKvDefaultMaxCtx);
+        }
         ifake->set_loopcd_mode(parsed_loopcd_mode);
         ifake->set_embedding_dim(2304);
         ifake->set_num_tap_layers(6 + loop_passes * 12 + 6);
@@ -639,6 +646,7 @@ int main(int argc, char** argv) {
       options.platos_key_metadata = platos_key_metadata;
       options.device_ids = primary_devices;
       options.split_layer = split_layer;
+      options.strict_dense = strict_dense;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__)
       maybe_log_gpu_unlock_notice(log);
@@ -737,8 +745,11 @@ int main(int argc, char** argv) {
                                     ? fmt::format("on (at most {} tokens per image, {} images and {} image tokens per request)",
                                                   image_max_tokens, max_images, max_image_tokens)
                                     : std::string("off"));
-    log.info("serving {} on http://{}:{}/v1 (kv_cache_mode={}, loop_passes={}, loopcd={}, embeddings={}, platos_key={})",
-             server.model_id(), host, server.port(), ingine::model::to_string(generator->kv_cache_mode()),
+    log.info("serving {} on http://{}:{}/v1 (kv_mode={}, max_model_len={}, dense_max_ctx={}, repulsor=off, kv_cache_mode={}, loop_passes={}, loopcd={}, embeddings={}, platos_key={})",
+             server.model_id(), host, server.port(),
+             generator->elastic_kv_enabled() ? "elastic-arm3" : "dense",
+             server.max_model_len(), generator->dense_max_model_len(),
+             ingine::model::to_string(generator->kv_cache_mode()),
              generator->loop_passes(), ingine::model::to_string(generator->loopcd_mode()),
              generator->supports_embeddings() ? fmt::format("on(dim={},taps={})", generator->embedding_dim(),
                                                             generator->num_tap_layers())

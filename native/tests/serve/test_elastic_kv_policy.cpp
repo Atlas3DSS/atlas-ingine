@@ -1,0 +1,257 @@
+// Pure CPU tests for zero-flag Arm3 elastic KV admission policy (3 RAM bands, --strict-dense, 2M ceiling, Repulsor OFF).
+#include "ingine/elastic_kv_policy.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+
+using namespace ingine::model;
+
+namespace {
+
+int g_checks = 0;
+
+#define CHECK(cond)                                                                         \
+  do {                                                                                      \
+    ++g_checks;                                                                             \
+    if (!(cond)) {                                                                          \
+      std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond);         \
+      std::exit(1);                                                                         \
+    }                                                                                       \
+  } while (0)
+
+}  // namespace
+
+int main() {
+  // 1. Repulsor MUST be strictly OFF by default.
+  CHECK(kElasticKvRepulsorDefaultEnabled == false);
+  CHECK(kElasticKvDefaultMaxCtx == 2097152);
+
+  // 2. Zero-extra-VRAM sizing invariant: vram_max_tokens + elastic_prefill_chunk <= dense_max_ctx.
+  for (int dctx : {4096, 8192, 16384, 32768, 65536, 262144}) {
+    for (int chunk : {512, 1024, 2048, 3072}) {
+      const int ec = elastic_prefill_chunk(dctx, chunk);
+      const int vmax = elastic_vram_max_tokens(dctx, chunk);
+      const int vtarget = elastic_vram_target_tokens(dctx, chunk);
+      CHECK(ec >= 1 && ec <= chunk);
+      CHECK(vmax + ec <= dctx);
+      CHECK(vtarget >= 1344 && vtarget < vmax);
+    }
+  }
+
+  // 3. Prompt fitting dense VRAM stays on stock dense path regardless of available host RAM.
+  {
+    const auto adm = evaluate_elastic_kv_admission(/*prompt_tokens=*/65535, /*dense_max_ctx=*/65536,
+                                                   /*elastic_max_ctx=*/kElasticKvDefaultMaxCtx,
+                                                   /*strict_dense=*/false, /*elastic_enabled=*/true,
+                                                   /*available_host_ram_bytes=*/0, /*reserve_tokens=*/0);
+    CHECK(adm.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(!adm.use_elastic);
+    CHECK(adm.kv_mode == "dense");
+    CHECK(adm.warning.empty());
+    CHECK(adm.error.empty());
+  }
+
+  // 4. Spec reserve boundary: prompt_tokens + reserve == dense_max_ctx transitions to elastic.
+  {
+    const auto adm = evaluate_elastic_kv_admission(/*prompt_tokens=*/65528, /*dense_max_ctx=*/65536,
+                                                   /*elastic_max_ctx=*/kElasticKvDefaultMaxCtx,
+                                                   /*strict_dense=*/false, /*elastic_enabled=*/true,
+                                                   /*available_host_ram_bytes=*/64ULL << 30, /*reserve_tokens=*/8);
+    CHECK(adm.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm.use_elastic);
+    CHECK(adm.kv_mode == "elastic-arm3");
+    CHECK(adm.warning.empty());
+  }
+
+  // 5. Band 1 (<= 50% available host RAM): AllowQuiet, zero warning.
+  {
+    const std::uint64_t est = estimate_elastic_ram_bytes(1048576, 65536);
+    const std::uint64_t avail_quiet = est * 2 + (1ULL << 20);  // < 50%
+    const auto adm = evaluate_elastic_kv_admission(1048576, 65536, kElasticKvDefaultMaxCtx, false, true, avail_quiet);
+    CHECK(adm.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm.use_elastic);
+    CHECK(adm.kv_mode == "elastic-arm3");
+    CHECK(adm.host_ram_fraction <= 0.50);
+    CHECK(adm.warning.empty());
+    CHECK(adm.error.empty());
+  }
+
+  // 6. Band 2 (> 50% and <= 80% available host RAM): AllowWarn with explicit warning.
+  {
+    const std::uint64_t est = estimate_elastic_ram_bytes(2097151, 65536);
+    const std::uint64_t avail_warn = std::uint64_t(double(est) / 0.65);  // 65%
+    const auto adm = evaluate_elastic_kv_admission(2097151, 65536, kElasticKvDefaultMaxCtx, false, true, avail_warn);
+    CHECK(adm.decision == ElasticKvDecision::AllowWarn);
+    CHECK(adm.use_elastic);
+    CHECK(adm.kv_mode == "elastic-arm3");
+    CHECK(adm.host_ram_fraction > 0.50 && adm.host_ram_fraction <= 0.80);
+    CHECK(adm.warning.find(">50%") != std::string::npos);
+    CHECK(adm.error.empty());
+  }
+
+  // 7. Band 3 (> 80% available host RAM): Refuse upfront before OOM.
+  {
+    const std::uint64_t est = estimate_elastic_ram_bytes(2097151, 65536);
+    const std::uint64_t avail_oom = std::uint64_t(double(est) / 0.85);  // 85%
+    const auto adm = evaluate_elastic_kv_admission(2097151, 65536, kElasticKvDefaultMaxCtx, false, true, avail_oom);
+    CHECK(adm.decision == ElasticKvDecision::Refuse);
+    CHECK(adm.use_elastic);
+    CHECK(adm.kv_mode == "elastic-arm3");
+    CHECK(adm.host_ram_fraction > 0.80);
+    CHECK(adm.error.find("before OOM") != std::string::npos);
+    CHECK(adm.error.find("--strict-dense") != std::string::npos);
+  }
+
+  // 8. Above 2M verified ceiling: Refuse upfront.
+  {
+    const auto adm =
+        evaluate_elastic_kv_admission(kElasticKvDefaultMaxCtx, 65536, kElasticKvDefaultMaxCtx, false, true, 512ULL << 30);
+    CHECK(adm.decision == ElasticKvDecision::Refuse);
+    CHECK(adm.kv_mode == "elastic-arm3");
+    CHECK(adm.error.find("2M ceiling") != std::string::npos);
+  }
+
+  // 9. --strict-dense opt-out: refuses > dense_max_ctx with kv_mode="dense".
+  {
+    const auto adm =
+        evaluate_elastic_kv_admission(70000, 65536, kElasticKvDefaultMaxCtx, /*strict_dense=*/true,
+                                      /*elastic_enabled=*/false, 512ULL << 30);
+    CHECK(adm.decision == ElasticKvDecision::Refuse);
+    CHECK(!adm.use_elastic);
+    CHECK(adm.kv_mode == "dense");
+    CHECK(adm.error.find("--strict-dense") != std::string::npos);
+  }
+
+  // 10. Fail-closed when available host RAM cannot be read (0 bytes).
+  {
+    const auto adm = evaluate_elastic_kv_admission(70000, 65536, kElasticKvDefaultMaxCtx, false, true, 0);
+    CHECK(adm.decision == ElasticKvDecision::Refuse);
+    CHECK(adm.error.find("before OOM") != std::string::npos);
+  }
+
+  // 11. Real-geometry low-memory admission & bounded compaction scratch test (65,536 dense ctx, 3,072 chunk, 65,536 prompt).
+  //     Verifies peak streamed compaction scratch stays <= 64 MiB (BF16) / <= 32 MiB (FP8), is explicitly included
+  //     in estimate_elastic_ram_bytes, and low-memory hosts at ~0.8-1.5 GiB available RAM cleanly hit Refuse / AllowWarn / AllowQuiet.
+  {
+    const std::uint64_t scratch_bf16 = elastic_kv_compaction_scratch_bytes(65536, 3072, /*kv_fp8=*/false);
+    const std::uint64_t scratch_fp8 = elastic_kv_compaction_scratch_bytes(65536, 3072, /*kv_fp8=*/true);
+    CHECK(scratch_bf16 <= (68ULL << 20));
+    CHECK(scratch_fp8 <= (36ULL << 20));
+    CHECK(scratch_bf16 >= kElasticKvMinCompactionScratchBytes);
+    CHECK(scratch_fp8 >= kElasticKvMinCompactionScratchBytes);
+
+    const std::uint64_t est = estimate_elastic_ram_bytes(65536, 65536, 3072, /*kv_fp8=*/false);
+    const std::uint64_t overflow_only =
+        std::uint64_t(65536 - elastic_vram_target_tokens(65536, 3072)) * kElasticKvParkedBytesPerToken;
+    CHECK(est == overflow_only + scratch_bf16 + kElasticKvRuntimeOverheadBytes);
+
+    // Tight low-RAM host (e.g. 1.0 GiB available) must Refuse upfront (>80% of 1.0 GiB).
+    const auto adm_refuse = evaluate_elastic_kv_admission(65536, 65536, kElasticKvDefaultMaxCtx, false, true,
+                                                          1024ULL << 20, /*reserve=*/0, /*prefill_chunk=*/3072);
+    CHECK(adm_refuse.decision == ElasticKvDecision::Refuse);
+    CHECK(adm_refuse.estimated_host_ram_bytes == est);
+    CHECK(adm_refuse.host_ram_fraction > 0.80);
+
+    // Mid low-RAM host (~1.5 GiB available -> ~60% of available) must AllowWarn.
+    const auto adm_warn = evaluate_elastic_kv_admission(65536, 65536, kElasticKvDefaultMaxCtx, false, true,
+                                                        1536ULL << 20, /*reserve=*/0, /*prefill_chunk=*/3072);
+    CHECK(adm_warn.decision == ElasticKvDecision::AllowWarn);
+    CHECK(adm_warn.estimated_host_ram_bytes == est);
+    CHECK(adm_warn.host_ram_fraction > 0.50 && adm_warn.host_ram_fraction <= 0.80);
+
+    // 2.0 GiB available (~45% of available) must AllowQuiet for short output (64 tok)...
+    const auto adm_quiet = evaluate_elastic_kv_admission(65536, 65536, kElasticKvDefaultMaxCtx, false, true,
+                                                         2048ULL << 20, /*reserve=*/0, /*prefill_chunk=*/3072,
+                                                         /*max_new_tokens=*/64, /*kv_fp8=*/false);
+    CHECK(adm_quiet.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm_quiet.admitted_max_new_tokens == 64);
+    CHECK(adm_quiet.host_ram_fraction <= 0.50);
+    // Runtime store + working set MUST stay strictly within the admitted <=80% budget.
+    CHECK(adm_quiet.admitted_store_ram_bytes + elastic_kv_working_set_bytes(65536, 3072, false) <=
+          std::uint64_t(double(2048ULL << 20) * kElasticKvRefuseRamFraction));
+
+    // ...while on the EXACT SAME 2.0 GiB host, requesting 262,144 output tokens MUST Refuse upfront!
+    const auto adm_long_out = evaluate_elastic_kv_admission(65536, 65536, kElasticKvDefaultMaxCtx, false, true,
+                                                            2048ULL << 20, /*reserve=*/0, /*prefill_chunk=*/3072,
+                                                            /*max_new_tokens=*/262144, /*kv_fp8=*/false);
+    CHECK(adm_long_out.decision == ElasticKvDecision::Refuse);
+    CHECK(adm_long_out.admitted_store_ram_bytes == 0);
+    CHECK(adm_long_out.estimated_host_ram_bytes > (3ULL << 30));
+    CHECK(adm_long_out.host_ram_fraction > 0.80);
+    CHECK(adm_long_out.error.find("max output tokens") != std::string::npos);
+  }
+
+  // 12. Storage-geometry constants: Q4_0 payload (9216) + fine centroids (256) + conservative retained index/container bound.
+  {
+    CHECK(kElasticKvQ4PayloadBytesPerToken == 9216ULL);
+    CHECK(kElasticKvCentroidBytesPerToken == 256ULL);
+    CHECK(kElasticKvParkedBytesPerToken >= kElasticKvQ4PayloadBytesPerToken + kElasticKvCentroidBytesPerToken);
+    CHECK(kElasticKvParkedBytesPerToken == 10240ULL);
+  }
+
+  // 13. Real cgroup2 hierarchy resolution: leaf limit, tighter ancestor slice limit, and exhausted limit (0 headroom
+  //     stays 0 even with an explicit host RAM cap!).
+  {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / ("ingine_cg2_test_" + std::to_string(int(getpid())));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    const fs::path root = tmp / "cgroup";
+    const fs::path slice = root / "user.slice" / "user-1000.slice";
+    const fs::path leaf = slice / "app.slice" / "ingine.service";
+    fs::create_directories(leaf);
+    const fs::path proc_cg = tmp / "proc_self_cgroup";
+    {
+      std::ofstream f(proc_cg);
+      f << "0::/user.slice/user-1000.slice/app.slice/ingine.service\n";
+    }
+    auto write_txt = [](const fs::path& p, const std::string& s) {
+      std::ofstream f(p);
+      f << s << "\n";
+    };
+
+    // Case A: root has NO memory.max (like real cgroup2 root on devbox), leaf sets 4 GiB max / 1 GiB cur -> 3 GiB.
+    write_txt(leaf / "memory.max", std::to_string(4ULL << 30));
+    write_txt(leaf / "memory.current", std::to_string(1ULL << 30));
+    auto rem_leaf = detect_cgroup_available_ram_bytes_from(proc_cg.string(), root.string());
+    CHECK(rem_leaf.has_value() && *rem_leaf == (3ULL << 30));
+    CHECK(combine_host_and_cgroup_available_ram(64ULL << 30, rem_leaf, 0) == (3ULL << 30));
+
+    // Case B: ancestor slice sets tighter limit (2 GiB max / 512 MiB cur -> 1.5 GiB < leaf 3 GiB) -> 1.5 GiB wins!
+    write_txt(slice / "memory.max", std::to_string(2ULL << 30));
+    write_txt(slice / "memory.current", std::to_string(512ULL << 20));
+    auto rem_anc = detect_cgroup_available_ram_bytes_from(proc_cg.string(), root.string());
+    CHECK(rem_anc.has_value() && *rem_anc == ((2ULL << 30) - (512ULL << 20)));
+    CHECK(combine_host_and_cgroup_available_ram(64ULL << 30, rem_anc, 16ULL << 30) == ((2ULL << 30) - (512ULL << 20)));
+
+    // Case C: ancestor limit exhausted (current >= max, 0 inactive_file -> 0 headroom) MUST stay 0 even with MemAvailable=64G and explicit cap=32G!
+    write_txt(slice / "memory.current", std::to_string((2ULL << 30) + (4ULL << 20)));
+    write_txt(slice / "memory.stat", "anon 2151677952\ninactive_file 0");
+    auto rem_zero = detect_cgroup_available_ram_bytes_from(proc_cg.string(), root.string());
+    CHECK(rem_zero.has_value() && *rem_zero == 0ULL);
+    const std::uint64_t combined_zero = combine_host_and_cgroup_available_ram(64ULL << 30, rem_zero, 32ULL << 30);
+    CHECK(combined_zero == 0ULL);
+    const auto adm_zero = evaluate_elastic_kv_admission(65536, 65536, kElasticKvDefaultMaxCtx, false, true, combined_zero);
+    CHECK(adm_zero.decision == ElasticKvDecision::Refuse);
+
+    // Case D: reclaimable inactive_file page cache (e.g. after streaming model weights) is credited back to working set.
+    write_txt(slice / "memory.max", "max");
+    write_txt(leaf / "memory.max", std::to_string(5ULL << 30));
+    write_txt(leaf / "memory.current", std::to_string(5ULL << 30));
+    write_txt(leaf / "memory.stat", "anon 1073741824\ninactive_file 4294967296");
+    auto rem_reclaim = detect_cgroup_available_ram_bytes_from(proc_cg.string(), root.string());
+    CHECK(rem_reclaim.has_value() && *rem_reclaim == (4ULL << 30));
+
+    fs::remove_all(tmp, ec);
+  }
+
+#if defined(__linux__)
+  CHECK(detect_available_host_ram_bytes() > 0);
+#endif
+
+  std::printf("PASS serve_elastic_kv_policy (%d checks)\n", g_checks);
+  return 0;
+}

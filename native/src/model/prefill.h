@@ -39,6 +39,24 @@ struct EmbedRows {
   const ActT* src = nullptr;
 };
 
+// Optional hook for #1021 streaming thermal KV compaction and read-only prefill observation.
+// Default-null preserves bit-exact stock Prefiller::run behavior.
+struct PrefillCompactionHook {
+  // If >= 0, full-attention visits write/attend at physical row `kv_write_pos` while `attn_prep`
+  // still uses true logical `pos0` for tau(pos) log-scaling and sliding rings use true logical `pos0`.
+  int kv_write_pos = -1;
+  // Optional read-only capture of post-prep full-attention Q rows [n_cap, HEADS, HEAD_DIM] ActT
+  // for the last `capture_q_tail` tokens of the chunk across all 8 full visits.
+  int capture_q_tail = 0;
+  std::array<std::vector<ActT>, NUM_FULL_VISITS>* q_tail_host = nullptr;
+  // Optional read-only capture of post-MLP residual write (y2_, FP32 [HIDDEN]) at unrolled visit
+  // `mlp_tap_visit` for explicit local chunk row indices `mlp_tap_rows` (each 0 <= row < T).
+  // Copies [mlp_tap_rows.size() * HIDDEN] floats in exact `mlp_tap_rows` order (for #965 pre-outcome fitting).
+  int mlp_tap_visit = -1;
+  std::vector<int> mlp_tap_rows;
+  std::vector<float>* mlp_tap_host = nullptr;
+};
+
 class Prefiller {
  public:
   Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaStream_t stream, int loop_passes = PASSES,
@@ -49,7 +67,8 @@ class Prefiller {
 
   // Tokens with a negative id must be covered by `rows` (their embedding is the image placeholder's otherwise).
   void run(State& state, const std::int32_t* tokens, int T, int pos0, float* logits, Tensor* taps,
-           std::span<const EmbedRows> rows = {}, const kernels::persona::PersonaDeviceTable* hooks = nullptr);
+           std::span<const EmbedRows> rows = {}, const kernels::persona::PersonaDeviceTable* hooks = nullptr,
+           PrefillCompactionHook* compact_hook = nullptr);
 
   // Zero-KV, no-lm_head batched embedding prefill over one or more token sequences.
   // Packs multi-string inputs with len <= max_chunk_ into compute-bound GEMM batches using only
