@@ -592,7 +592,10 @@ int main(int argc, char** argv) {
       }
     }
 
-    const ingine::text::ChatFormat fmt = ingine::text::ChatFormat::load(model_dir, deep_tokenizer);
+    // In --mode tandem-array, --deep-tokenizer belongs strictly to --deep-model-dir (line 755); never apply it to the primary fast model.
+    const ingine::text::ChatFormat fmt =
+        tandem_mode ? ingine::text::ChatFormat::load(model_dir)
+                    : ingine::text::ChatFormat::load(model_dir, deep_tokenizer);
     const bool is_qwen35 = (fmt.kind() == ingine::text::ChatFormatKind::Qwen3_5);
     const bool is_eg2 = (fmt.kind() == ingine::text::ChatFormatKind::EmbeddingGemma2);
     const bool is_deepseek = (fmt.kind() == ingine::text::ChatFormatKind::DeepSeekV4);
