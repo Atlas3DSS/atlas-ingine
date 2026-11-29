@@ -40,14 +40,39 @@ __device__ __forceinline__ float dev_bf16_to_f32(std::uint16_t b) {
   return __uint_as_float(static_cast<std::uint32_t>(b) << 16);
 }
 
+// Exact 256-entry IEEE-754 FP32 bit-pattern lookup table for FP8 E4M3FN (1 KB in constant cache).
+// Matches scalar decode bit-for-bit including -0.0f (0x80) and quiet NaN (0x7F / 0xFF -> 0x7FC00000).
+#define QWEN4EXP_FP8_NORM(s, e, m) ((((s) ? 0x80000000u : 0u) | ((120u + (e)) << 23) | ((m) << 20)))
+#define QWEN4EXP_FP8_ROW(s, e)                                                                        \
+  QWEN4EXP_FP8_NORM(s, e, 0u), QWEN4EXP_FP8_NORM(s, e, 1u), QWEN4EXP_FP8_NORM(s, e, 2u),              \
+      QWEN4EXP_FP8_NORM(s, e, 3u), QWEN4EXP_FP8_NORM(s, e, 4u), QWEN4EXP_FP8_NORM(s, e, 5u),          \
+      QWEN4EXP_FP8_NORM(s, e, 6u), QWEN4EXP_FP8_NORM(s, e, 7u)
+
+__constant__ std::uint32_t kFp8E4M3Bits[256] = {
+    // sign = 0, exp = 0 (subnormals: mant * 2^-9)
+    0x00000000u, 0x3b000000u, 0x3b800000u, 0x3bc00000u, 0x3c000000u, 0x3c200000u, 0x3c400000u, 0x3c600000u,
+    QWEN4EXP_FP8_ROW(0, 1u),  QWEN4EXP_FP8_ROW(0, 2u),  QWEN4EXP_FP8_ROW(0, 3u),  QWEN4EXP_FP8_ROW(0, 4u),
+    QWEN4EXP_FP8_ROW(0, 5u),  QWEN4EXP_FP8_ROW(0, 6u),  QWEN4EXP_FP8_ROW(0, 7u),  QWEN4EXP_FP8_ROW(0, 8u),
+    QWEN4EXP_FP8_ROW(0, 9u),  QWEN4EXP_FP8_ROW(0, 10u), QWEN4EXP_FP8_ROW(0, 11u), QWEN4EXP_FP8_ROW(0, 12u),
+    QWEN4EXP_FP8_ROW(0, 13u), QWEN4EXP_FP8_ROW(0, 14u),
+    QWEN4EXP_FP8_NORM(0, 15u, 0u), QWEN4EXP_FP8_NORM(0, 15u, 1u), QWEN4EXP_FP8_NORM(0, 15u, 2u),
+    QWEN4EXP_FP8_NORM(0, 15u, 3u), QWEN4EXP_FP8_NORM(0, 15u, 4u), QWEN4EXP_FP8_NORM(0, 15u, 5u),
+    QWEN4EXP_FP8_NORM(0, 15u, 6u), 0x7fc00000u,
+    // sign = 1, exp = 0 (negative subnormals)
+    0x80000000u, 0xbb000000u, 0xbb800000u, 0xbbc00000u, 0xbc000000u, 0xbc200000u, 0xbc400000u, 0xbc600000u,
+    QWEN4EXP_FP8_ROW(1, 1u),  QWEN4EXP_FP8_ROW(1, 2u),  QWEN4EXP_FP8_ROW(1, 3u),  QWEN4EXP_FP8_ROW(1, 4u),
+    QWEN4EXP_FP8_ROW(1, 5u),  QWEN4EXP_FP8_ROW(1, 6u),  QWEN4EXP_FP8_ROW(1, 7u),  QWEN4EXP_FP8_ROW(1, 8u),
+    QWEN4EXP_FP8_ROW(1, 9u),  QWEN4EXP_FP8_ROW(1, 10u), QWEN4EXP_FP8_ROW(1, 11u), QWEN4EXP_FP8_ROW(1, 12u),
+    QWEN4EXP_FP8_ROW(1, 13u), QWEN4EXP_FP8_ROW(1, 14u),
+    QWEN4EXP_FP8_NORM(1, 15u, 0u), QWEN4EXP_FP8_NORM(1, 15u, 1u), QWEN4EXP_FP8_NORM(1, 15u, 2u),
+    QWEN4EXP_FP8_NORM(1, 15u, 3u), QWEN4EXP_FP8_NORM(1, 15u, 4u), QWEN4EXP_FP8_NORM(1, 15u, 5u),
+    QWEN4EXP_FP8_NORM(1, 15u, 6u), 0x7fc00000u,
+};
+#undef QWEN4EXP_FP8_ROW
+#undef QWEN4EXP_FP8_NORM
+
 __device__ __forceinline__ float dev_decode_e4m3fn(std::uint8_t bits) {
-  const std::uint8_t sign = (bits >> 7) & 1u;
-  const std::uint8_t exp = (bits >> 3) & 0x0fu;
-  const std::uint8_t mant = bits & 0x07u;
-  if (exp == 0x0fu && mant == 0x07u) return __uint_as_float(0x7fc00000u);
-  const float val = (exp == 0) ? ldexpf(static_cast<float>(mant) * 0.125f, -6)
-                               : ldexpf(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
-  return sign ? -val : val;
+  return __uint_as_float(kFp8E4M3Bits[bits]);
 }
 
 __device__ __forceinline__ std::uint16_t dev_le16(const std::uint8_t* p) {
@@ -358,25 +383,15 @@ __global__ void ggml_q6_k_linear_kernel(const std::uint8_t* __restrict__ w, cons
 }
 
 // ============================================================================
-// Native Elastic Quant linear kernels (NVFP4, ATLAS3, ATLAS2)
+// Native Elastic Quant linear & fused Top-K MoE kernels (NVFP4, ATLAS3, ATLAS2)
 // ============================================================================
 
 template <int FMT>
-__global__ void elastic_linear_kernel(const std::uint8_t* __restrict__ codes,
-                                      const std::uint8_t* __restrict__ scales_e4m3, const float* __restrict__ factor_ptr,
-                                      float factor_scalar, const float* __restrict__ x, float* __restrict__ y, int m,
-                                      int out_f, int in_f) {
-  const int warp = threadIdx.x >> 5;
-  const int lane = threadIdx.x & 31;
-  const int row = blockIdx.y;
-  const int n = blockIdx.x * 4 + warp;
-  if (row >= m || n >= out_f) return;
-
-  const float factor = factor_ptr ? *factor_ptr : factor_scalar;
+__device__ __forceinline__ float elastic_row_partial_dot(const std::uint8_t* __restrict__ codes,
+                                                         const std::uint8_t* __restrict__ scales_e4m3, float factor,
+                                                         const float* __restrict__ xp, int n, int in_f, int lane) {
   const int nb = in_f >> 4;
-  const float* xp = x + static_cast<std::size_t>(row) * in_f;
   const std::uint8_t* sp = scales_e4m3 + static_cast<std::size_t>(n) * nb;
-
   float acc = 0.0f;
   if constexpr (FMT == 0) {  // NVFP4 (8 bytes / 16 elems)
     const std::uint8_t* cp = codes + static_cast<std::size_t>(n) * (in_f >> 1);
@@ -424,8 +439,165 @@ __global__ void elastic_linear_kernel(const std::uint8_t* __restrict__ codes,
       acc += bsum * sc;
     }
   }
-  acc = warp_sum(acc);
+  return acc;
+}
+
+template <int FMT>
+__global__ void elastic_linear_kernel(const std::uint8_t* __restrict__ codes,
+                                      const std::uint8_t* __restrict__ scales_e4m3, const float* __restrict__ factor_ptr,
+                                      float factor_scalar, const float* __restrict__ x, float* __restrict__ y, int m,
+                                      int out_f, int in_f) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.y;
+  const int n = blockIdx.x * 4 + warp;
+  if (row >= m || n >= out_f) return;
+
+  const float factor = factor_ptr ? *factor_ptr : factor_scalar;
+  const float* xp = x + static_cast<std::size_t>(row) * in_f;
+  const float acc = warp_sum(elastic_row_partial_dot<FMT>(codes, scales_e4m3, factor, xp, n, in_f, lane));
   if (lane == 0) y[static_cast<std::size_t>(row) * out_f + n] = acc;
+}
+
+template <int GFMT, int UFMT>
+__global__ void elastic_moe_gate_up_swiglu_topk_kernel(
+    const std::uint8_t* __restrict__ gate_codes, const std::uint8_t* __restrict__ gate_scales,
+    const float* __restrict__ gate_scale2, std::size_t gate_code_stride, std::size_t gate_scale_stride,
+    const std::uint8_t* __restrict__ up_codes, const std::uint8_t* __restrict__ up_scales,
+    const float* __restrict__ up_scale2, std::size_t up_code_stride, std::size_t up_scale_stride,
+    const std::int32_t* __restrict__ expert_ids, const float* __restrict__ x, float* __restrict__ act_out, int top_k,
+    int expert_count, int ff_e, int hidden) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int k = blockIdx.y;
+  const int n = blockIdx.x * 4 + warp;
+  if (k >= top_k || n >= ff_e) return;
+
+  const int e = expert_ids[k];
+  if (e < 0 || e >= expert_count) {
+    if (lane == 0) act_out[static_cast<std::size_t>(k) * ff_e + n] = 0.0f;
+    return;
+  }
+
+  const std::uint8_t* gc = gate_codes + static_cast<std::size_t>(e) * gate_code_stride;
+  const std::uint8_t* gs = gate_scales + static_cast<std::size_t>(e) * gate_scale_stride;
+  const float gf = gate_scale2[e];
+  const std::uint8_t* uc = up_codes + static_cast<std::size_t>(e) * up_code_stride;
+  const std::uint8_t* us = up_scales + static_cast<std::size_t>(e) * up_scale_stride;
+  const float uf = up_scale2[e];
+
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  if constexpr (GFMT == UFMT) {
+    // Matched gate/up format (100% of real Elastic packs): share `x` loads in registers.
+    const int nb = hidden >> 4;
+    const std::uint8_t* gsp = gs + static_cast<std::size_t>(n) * nb;
+    const std::uint8_t* usp = us + static_cast<std::size_t>(n) * nb;
+    if constexpr (GFMT == 0) {
+      const std::uint8_t* gcp = gc + static_cast<std::size_t>(n) * (hidden >> 1);
+      const std::uint8_t* ucp = uc + static_cast<std::size_t>(n) * (hidden >> 1);
+      for (int b = lane; b < nb; b += 32) {
+        const float gsc = dev_decode_e4m3fn(gsp[b]) * gf;
+        const float usc = dev_decode_e4m3fn(usp[b]) * uf;
+        const std::uint8_t* gcb = gcp + (b << 3);
+        const std::uint8_t* ucb = ucp + (b << 3);
+        const float* xb = x + (b << 4);
+        float bg = 0.0f, bu = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const float x0 = xb[2 * i];
+          const float x1 = xb[2 * i + 1];
+          const std::uint8_t gp = gcb[i];
+          const std::uint8_t up = ucb[i];
+          bg += kE2M1[gp & 0x0fu] * x0 + kE2M1[gp >> 4] * x1;
+          bu += kE2M1[up & 0x0fu] * x0 + kE2M1[up >> 4] * x1;
+        }
+        acc_g += bg * gsc;
+        acc_u += bu * usc;
+      }
+    } else if constexpr (GFMT == 1) {
+      const std::size_t row_b = (static_cast<std::size_t>(hidden) * 3ull) >> 3;
+      const std::uint8_t* gcp = gc + static_cast<std::size_t>(n) * row_b;
+      const std::uint8_t* ucp = uc + static_cast<std::size_t>(n) * row_b;
+      for (int b = lane; b < nb; b += 32) {
+        const float gsc = dev_decode_e4m3fn(gsp[b]) * gf;
+        const float usc = dev_decode_e4m3fn(usp[b]) * uf;
+        const int pair = b >> 1;
+        const int half = b & 1;
+        const std::uint8_t* gblk = gcp + static_cast<std::size_t>(pair) * 12ull;
+        const std::uint8_t* ublk = ucp + static_cast<std::size_t>(pair) * 12ull;
+        const std::uint32_t glo = dev_le32(gblk + half * 4);
+        const std::uint16_t ghi = dev_le16(gblk + 8 + half * 2);
+        const std::uint32_t ulo = dev_le32(ublk + half * 4);
+        const std::uint16_t uhi = dev_le16(ublk + 8 + half * 2);
+        const float* xb = x + (b << 4);
+        float bg = 0.0f, bu = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const float xi = xb[i];
+          const std::uint32_t gcode = ((glo >> (2 * i)) & 3u) | (((ghi >> i) & 1u) << 2);
+          const std::uint32_t ucode = ((ulo >> (2 * i)) & 3u) | (((uhi >> i) & 1u) << 2);
+          bg += kAtlas3[gcode] * xi;
+          bu += kAtlas3[ucode] * xi;
+        }
+        acc_g += bg * gsc;
+        acc_u += bu * usc;
+      }
+    } else {
+      const std::uint8_t* gcp = gc + static_cast<std::size_t>(n) * (hidden >> 2);
+      const std::uint8_t* ucp = uc + static_cast<std::size_t>(n) * (hidden >> 2);
+      for (int b = lane; b < nb; b += 32) {
+        const float gsc = dev_decode_e4m3fn(gsp[b]) * gf;
+        const float usc = dev_decode_e4m3fn(usp[b]) * uf;
+        const std::uint32_t gw = dev_le32(gcp + (b << 2));
+        const std::uint32_t uw = dev_le32(ucp + (b << 2));
+        const float* xb = x + (b << 4);
+        float bg = 0.0f, bu = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+          const float xi = xb[i];
+          bg += kAtlas2[(gw >> (2 * i)) & 3u] * xi;
+          bu += kAtlas2[(uw >> (2 * i)) & 3u] * xi;
+        }
+        acc_g += bg * gsc;
+        acc_u += bu * usc;
+      }
+    }
+  } else {
+    acc_g = elastic_row_partial_dot<GFMT>(gc, gs, gf, x, n, hidden, lane);
+    acc_u = elastic_row_partial_dot<UFMT>(uc, us, uf, x, n, hidden, lane);
+  }
+
+  acc_g = warp_sum(acc_g);
+  acc_u = warp_sum(acc_u);
+  if (lane == 0) {
+    act_out[static_cast<std::size_t>(k) * ff_e + n] = dev_silu(acc_g) * acc_u;
+  }
+}
+
+template <int DFMT>
+__global__ void elastic_moe_down_reduce_topk_kernel(
+    const std::uint8_t* __restrict__ down_codes, const std::uint8_t* __restrict__ down_scales,
+    const float* __restrict__ down_scale2, std::size_t down_code_stride, std::size_t down_scale_stride,
+    const std::int32_t* __restrict__ expert_ids, const float* __restrict__ expert_weights,
+    const float* __restrict__ act_in, float* __restrict__ out, int top_k, int expert_count, int hidden, int ff_e) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int n = blockIdx.x * 4 + warp;
+  if (n >= hidden) return;
+
+  float total = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    const int e = expert_ids[k];
+    if (e < 0 || e >= expert_count) continue;
+    const std::uint8_t* dc = down_codes + static_cast<std::size_t>(e) * down_code_stride;
+    const std::uint8_t* ds = down_scales + static_cast<std::size_t>(e) * down_scale_stride;
+    const float df = down_scale2[e];
+    const float* ak = act_in + static_cast<std::size_t>(k) * ff_e;
+    const float dot_k = warp_sum(elastic_row_partial_dot<DFMT>(dc, ds, df, ak, n, ff_e, lane));
+    if (lane == 0) total += expert_weights[k] * dot_k;
+  }
+  if (lane == 0) out[n] = total;
 }
 
 __global__ void fp8_e4m3_linear_kernel(const std::uint8_t* __restrict__ w, float weight_scale,
@@ -438,8 +610,24 @@ __global__ void fp8_e4m3_linear_kernel(const std::uint8_t* __restrict__ w, float
   const std::uint8_t* wp = w + static_cast<std::size_t>(n) * in_f;
   const float* xp = x + static_cast<std::size_t>(row) * in_f;
   float acc = 0.0f;
-  for (int i = lane; i < in_f; i += 32) {
-    acc += dev_decode_e4m3fn(wp[i]) * xp[i];
+  const bool vec4_ok = ((in_f & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(wp) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(xp) & 15u) == 0u);
+  if (vec4_ok) {
+    const int n4 = in_f >> 2;
+    const auto* w4 = reinterpret_cast<const std::uint32_t*>(wp);
+    const auto* x4 = reinterpret_cast<const float4*>(xp);
+    for (int i = lane; i < n4; i += 32) {
+      const std::uint32_t packed = w4[i];
+      const float4 xv = x4[i];
+      acc += dev_decode_e4m3fn(static_cast<std::uint8_t>(packed & 0xffu)) * xv.x;
+      acc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 8) & 0xffu)) * xv.y;
+      acc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 16) & 0xffu)) * xv.z;
+      acc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 24) & 0xffu)) * xv.w;
+    }
+  } else {
+    for (int i = lane; i < in_f; i += 32) {
+      acc += dev_decode_e4m3fn(wp[i]) * xp[i];
+    }
   }
   acc = warp_sum(acc);
   if (lane == 0) y[static_cast<std::size_t>(row) * out_f + n] = acc * weight_scale;
@@ -1023,6 +1211,99 @@ void axpy_f32_cuda(float* dst, const float* src, float weight, int n, cudaStream
 void shared_expert_gate_add_f32_cuda(float* dst, const float* sh_out, const float* gate_w, const float* x, int hidden,
                                      cudaStream_t stream) {
   shared_expert_gate_add_kernel<<<1, 256, 0, stream>>>(dst, sh_out, gate_w, x, hidden);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void elastic_moe_gate_up_swiglu_topk_f32_cuda(
+    ElasticWeightFormat gate_fmt, const std::uint8_t* gate_codes, const std::uint8_t* gate_scales,
+    const float* gate_scale2_dev, std::size_t gate_code_stride, std::size_t gate_scale_stride,
+    ElasticWeightFormat up_fmt, const std::uint8_t* up_codes, const std::uint8_t* up_scales,
+    const float* up_scale2_dev, std::size_t up_code_stride, std::size_t up_scale_stride,
+    const std::int32_t* expert_ids, const float* x, float* act_out, int top_k, int expert_count,
+    int ff_e, int hidden, cudaStream_t stream) {
+  if (top_k <= 0 || ff_e <= 0 || hidden <= 0) return;
+  const dim3 grid((ff_e + 3) / 4, top_k);
+  constexpr int kThreads = 128;
+  const int key = static_cast<int>(gate_fmt) * 3 + static_cast<int>(up_fmt);
+  switch (key) {
+    case 0:
+      elastic_moe_gate_up_swiglu_topk_kernel<0, 0><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    case 1:
+      elastic_moe_gate_up_swiglu_topk_kernel<0, 1><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    case 2:
+      elastic_moe_gate_up_swiglu_topk_kernel<0, 2><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    case 3:
+      elastic_moe_gate_up_swiglu_topk_kernel<1, 0><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    case 4:
+      elastic_moe_gate_up_swiglu_topk_kernel<1, 1><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    case 5:
+      elastic_moe_gate_up_swiglu_topk_kernel<1, 2><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    case 6:
+      elastic_moe_gate_up_swiglu_topk_kernel<2, 0><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    case 7:
+      elastic_moe_gate_up_swiglu_topk_kernel<2, 1><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    case 8:
+      elastic_moe_gate_up_swiglu_topk_kernel<2, 2><<<grid, kThreads, 0, stream>>>(
+          gate_codes, gate_scales, gate_scale2_dev, gate_code_stride, gate_scale_stride, up_codes, up_scales,
+          up_scale2_dev, up_code_stride, up_scale_stride, expert_ids, x, act_out, top_k, expert_count, ff_e, hidden);
+      break;
+    default:
+      throw std::invalid_argument("elastic_moe_gate_up_swiglu_topk_f32_cuda: invalid ElasticWeightFormat");
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void elastic_moe_down_reduce_topk_f32_cuda(
+    ElasticWeightFormat down_fmt, const std::uint8_t* down_codes, const std::uint8_t* down_scales,
+    const float* down_scale2_dev, std::size_t down_code_stride, std::size_t down_scale_stride,
+    const std::int32_t* expert_ids, const float* expert_weights, const float* act_in, float* out,
+    int top_k, int expert_count, int hidden, int ff_e, cudaStream_t stream) {
+  if (top_k <= 0 || hidden <= 0 || ff_e <= 0) return;
+  const dim3 grid((hidden + 3) / 4, 1);
+  constexpr int kThreads = 128;
+  switch (down_fmt) {
+    case ElasticWeightFormat::Nvfp4:
+      elastic_moe_down_reduce_topk_kernel<0><<<grid, kThreads, 0, stream>>>(
+          down_codes, down_scales, down_scale2_dev, down_code_stride, down_scale_stride, expert_ids, expert_weights,
+          act_in, out, top_k, expert_count, hidden, ff_e);
+      break;
+    case ElasticWeightFormat::Atlas3:
+      elastic_moe_down_reduce_topk_kernel<1><<<grid, kThreads, 0, stream>>>(
+          down_codes, down_scales, down_scale2_dev, down_code_stride, down_scale_stride, expert_ids, expert_weights,
+          act_in, out, top_k, expert_count, hidden, ff_e);
+      break;
+    case ElasticWeightFormat::Atlas2:
+      elastic_moe_down_reduce_topk_kernel<2><<<grid, kThreads, 0, stream>>>(
+          down_codes, down_scales, down_scale2_dev, down_code_stride, down_scale_stride, expert_ids, expert_weights,
+          act_in, out, top_k, expert_count, hidden, ff_e);
+      break;
+    default:
+      throw std::invalid_argument("elastic_moe_down_reduce_topk_f32_cuda: invalid ElasticWeightFormat");
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

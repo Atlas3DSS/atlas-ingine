@@ -30,6 +30,13 @@ struct Qwen4ExpGpuLoadOptions {
   std::filesystem::path model_dir;
   int max_ctx = 4096;
   int device_id = 0;
+  // Optional multi-GPU pipeline-parallel device list (e.g. {0, 1} on a same-NUMA PIX pair).
+  // Empty or size 1 uses `device_id` (single-GPU mode). Size >= 2 enables pipeline parallelism across stages.
+  std::vector<int> device_ids;
+  // Pipeline split boundary for 2-GPU PP: layers [0, split_layer) live on device_ids[0],
+  // layers [split_layer, num_hidden_layers) + output head live on device_ids[1].
+  // 0 = auto-select balanced split from live cudaMemGetInfo() on each GPU.
+  int split_layer = 0;
   bool verify_pins = false;
   bool prefix_cache = true;
   // Optional cap in bytes for the GPU expert LRU cache (0 = auto-size from free VRAM).
@@ -46,6 +53,10 @@ struct Qwen4ExpGpuLoadStats {
   std::uint64_t scratch_device_bytes = 0;
   bool all_experts_resident = false;
   bool pins_verified = false;
+  int split_layer = 0;
+  bool peer_access_enabled = false;
+  std::vector<int> device_ids;
+  std::vector<std::uint64_t> per_device_bytes;
 };
 
 struct Qwen4ExpExpertCacheStats {

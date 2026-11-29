@@ -285,6 +285,10 @@ struct RuntimeOptions {
   // Optional Plato's Key projection (.safetensors + optional sidecar JSON metadata) for /v1/embeddings.
   std::filesystem::path platos_key;
   std::filesystem::path platos_key_metadata;
+  // Optional multi-GPU pipeline-parallel device ids and split layer (e.g. {0, 1} + split_layer=18 for qwen4exp PP=2).
+  // Empty uses default single-GPU device 0; split_layer == 0 auto-balances across devices using live cudaMemGetInfo().
+  std::vector<int> device_ids;
+  int split_layer = 0;
 };
 
 // Pooling strategy for POST /v1/embeddings (zero-KV, no-lm_head prefill path).

@@ -220,7 +220,108 @@ void test_ggml_and_elastic_linear(std::mt19937& rng, cudaStream_t stream) {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CHECK(max_abs_diff(y_cpu, dy.to_host()) < 2e-4f);
   }
-  std::printf("PASS test_ggml_and_elastic_linear (9 GGML + 3 Elastic formats verified)\n");
+
+  // Test vectorized FP8 E4M3FN LUT linear kernel across all 254 non-NaN E4M3FN byte values!
+  {
+    std::vector<std::uint8_t> w_fp8(static_cast<std::size_t>(out_f) * in_f);
+    for (std::size_t i = 0; i < w_fp8.size(); ++i) {
+      std::uint8_t b = static_cast<std::uint8_t>(i & 0xffu);
+      if (b == 0x7fu || b == 0xffu) b = 0x38u;  // skip NaN encodings
+      w_fp8[i] = b;
+    }
+    const float w_scale = 0.03125f;
+    std::vector<float> w_f32(w_fp8.size());
+    for (std::size_t i = 0; i < w_fp8.size(); ++i) w_f32[i] = decode_e4m3(w_fp8[i]) * w_scale;
+    std::vector<float> y_cpu(out_f);
+    matvec_f32(w_f32, x, out_f, in_f, y_cpu);
+    DevVec<std::uint8_t> dw(w_fp8);
+    fp8_linear_f32_cuda(dw.p, w_scale, dx.p, dy.p, 1, out_f, in_f, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const float fp8_diff = max_abs_diff(y_cpu, dy.to_host());
+    float ref_max = 1.0f;
+    for (float v : y_cpu) ref_max = std::max(ref_max, std::fabs(v));
+    CHECK(fp8_diff < 2e-4f * ref_max);
+  }
+
+  // Test fused device-indexed Top-K Elastic MoE (matched + mixed formats) vs sequential elastic_linear + swiglu + axpy!
+  {
+    const int E = 12, top_k = 4, H_m = 256, ff_e = 128;
+    const auto xm = rand_f32(rng, H_m, 0.3f);
+    std::vector<std::int32_t> exps = {7, 2, 11, 0};
+    std::vector<float> ew = {0.42f, 0.28f, 0.19f, 0.11f};
+    DevVec<float> dxm(xm), dew(ew), d_out_fused(H_m), d_out_seq(H_m);
+    DevVec<std::int32_t> dexps(exps);
+    DevVec<float> d_act_topk(static_cast<std::size_t>(top_k) * ff_e);
+    DevVec<float> d_g(ff_e), d_u(ff_e), d_act(ff_e), d_eo(H_m);
+
+    auto row_b = [](ElasticWeightFormat f, int in_d) -> std::size_t {
+      return (f == ElasticWeightFormat::Nvfp4)
+                 ? static_cast<std::size_t>(in_d / 2)
+                 : (f == ElasticWeightFormat::Atlas3 ? static_cast<std::size_t>(in_d * 3 / 8)
+                                                     : static_cast<std::size_t>(in_d / 4));
+    };
+    const std::vector<std::tuple<ElasticWeightFormat, ElasticWeightFormat, ElasticWeightFormat>> combos = {
+        {ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Nvfp4},
+        {ElasticWeightFormat::Atlas3, ElasticWeightFormat::Atlas3, ElasticWeightFormat::Atlas3},
+        {ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas2},
+        {ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas3},
+    };
+    for (const auto& [gf, uf, df] : combos) {
+      const std::size_t gc_s = static_cast<std::size_t>(ff_e) * row_b(gf, H_m);
+      const std::size_t gs_s = static_cast<std::size_t>(ff_e) * (H_m / 16);
+      const std::size_t uc_s = static_cast<std::size_t>(ff_e) * row_b(uf, H_m);
+      const std::size_t us_s = static_cast<std::size_t>(ff_e) * (H_m / 16);
+      const std::size_t dc_s = static_cast<std::size_t>(H_m) * row_b(df, ff_e);
+      const std::size_t ds_s = static_cast<std::size_t>(H_m) * (ff_e / 16);
+
+      auto rand_u8 = [&](std::size_t n) {
+        std::vector<std::uint8_t> v(n);
+        for (auto& b : v) b = static_cast<std::uint8_t>(byte_dist(rng));
+        return v;
+      };
+      auto rand_e4m3 = [&](std::size_t n) {
+        std::uniform_int_distribution<int> de(2, 9), dm(0, 7);
+        std::vector<std::uint8_t> v(n);
+        for (auto& b : v) b = static_cast<std::uint8_t>((de(rng) << 3) | dm(rng));
+        return v;
+      };
+      auto gc = rand_u8(E * gc_s), gs = rand_e4m3(E * gs_s);
+      auto uc = rand_u8(E * uc_s), us = rand_e4m3(E * us_s);
+      auto dc = rand_u8(E * dc_s), ds = rand_e4m3(E * ds_s);
+      std::vector<float> gs2(E), us2(E), ds2(E);
+      for (int e = 0; e < E; ++e) {
+        gs2[e] = 0.04f + 0.005f * float(e);
+        us2[e] = 0.05f + 0.004f * float(e);
+        ds2[e] = 0.03f + 0.006f * float(e);
+      }
+      DevVec<std::uint8_t> dgc(gc), dgs(gs), duc(uc), dus(us), ddc(dc), dds(ds);
+      DevVec<float> dgs2(gs2), dus2(us2), dds2(ds2);
+
+      // Fused Top-K path (2 launches, 0 host syncs)
+      elastic_moe_gate_up_swiglu_topk_f32_cuda(gf, dgc.p, dgs.p, dgs2.p, gc_s, gs_s, uf, duc.p, dus.p, dus2.p, uc_s,
+                                               us_s, dexps.p, dxm.p, d_act_topk.p, top_k, E, ff_e, H_m, stream);
+      elastic_moe_down_reduce_topk_f32_cuda(df, ddc.p, dds.p, dds2.p, dc_s, ds_s, dexps.p, dew.p, d_act_topk.p,
+                                            d_out_fused.p, top_k, E, H_m, ff_e, stream);
+
+      // Reference sequential loop (5 * top_k launches)
+      CUDA_CHECK(cudaMemsetAsync(d_out_seq.p, 0, static_cast<std::size_t>(H_m) * sizeof(float), stream));
+      for (int k = 0; k < top_k; ++k) {
+        const std::size_t e = static_cast<std::size_t>(exps[k]);
+        elastic_linear_f32_cuda(gf, dgc.p + e * gc_s, dgs.p + e * gs_s, nullptr, gs2[e], dxm.p, d_g.p, 1, ff_e, H_m,
+                                stream);
+        elastic_linear_f32_cuda(uf, duc.p + e * uc_s, dus.p + e * us_s, nullptr, us2[e], dxm.p, d_u.p, 1, ff_e, H_m,
+                                stream);
+        swiglu_mul_f32_cuda(d_g.p, d_u.p, d_act.p, ff_e, stream);
+        elastic_linear_f32_cuda(df, ddc.p + e * dc_s, dds.p + e * ds_s, nullptr, ds2[e], d_act.p, d_eo.p, 1, H_m, ff_e,
+                                stream);
+        axpy_f32_cuda(d_out_seq.p, d_eo.p, ew[k], H_m, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const float moe_diff = max_abs_diff(d_out_seq.to_host(), d_out_fused.to_host());
+      CHECK(moe_diff < 1e-6f);
+    }
+  }
+  std::printf("PASS test_ggml_and_elastic_linear (9 GGML + 3 Elastic + FP8 LUT + Fused Top-K MoE verified)\n");
 }
 
 void test_hc_ple_gdn_qsa_moe(std::mt19937& rng, cudaStream_t stream) {

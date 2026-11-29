@@ -474,12 +474,12 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
       throw ChatError("invalid reasoning_effort: expected one of xhigh, medium, low", "reasoning_effort");
     }
     const std::string key = uni::py_lower(uni::py_strip(options.reasoning_effort.get_ref<const std::string&>()));
-    if (key != "xhigh" && key != "medium" && key != "low") {
+    if (key != "xhigh" && key != "high" && key != "medium" && key != "low") {
       throw ChatError("invalid reasoning_effort " + py::repr(options.reasoning_effort) +
-                          ": expected one of xhigh, medium, low",
+                          ": expected one of xhigh, high, medium, low",
                       "reasoning_effort");
     }
-    effort = Json(key);
+    effort = Json(key == "high" ? std::string("xhigh") : key);
   }
 
   // tokenizer.apply_chat_template(msgs, tools=tools or None, tokenize=False, reasoning_effort=effort, **kwargs)
