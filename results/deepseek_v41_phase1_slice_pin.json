@@ -1,0 +1,37 @@
+{
+  "format": "DS41SLICEv1_PIN",
+  "work_item": "#833",
+  "pins_file": "results/deepseek_v41_phase0_pins.json",
+  "slice_manifest_path": "/mnt/storage/deepseek833_gate1_slices/slice_manifest.json",
+  "slice_manifest_sha256": "96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d",
+  "total_slice_bytes": 2956186968,
+  "max_allowed_bytes": 4294967296,
+  "header_and_size_pins_verified": true,
+  "shard_digests_verified": false,
+  "slices": [
+    {
+      "alias": "mrfakename",
+      "pin_key": "primary",
+      "pack_id": "DeepSeek-V4.1-Flash-1017-Q8_0 (mrfakename)",
+      "filename": "mrfakename_l0_2_slice.bin",
+      "file_bytes": 1739165997,
+      "sha256": "a53446abe3fd087c3c8547634c51d44aef3a8f8a7de8577cc3d88a49e296359a"
+    },
+    {
+      "alias": "mix256g",
+      "pin_key": "compatibility_variant_schema_b",
+      "pack_id": "DeepSeek-V4.1-Flash-1017-abliterated-Mix-256G",
+      "filename": "mix256g_l1_2_probe13_slice.bin",
+      "file_bytes": 828807316,
+      "sha256": "a49c759082f32a9c78d833989264999c83f245dee8c2a7b422203adc08e80fe1"
+    },
+    {
+      "alias": "acrogenesis",
+      "pin_key": "compatibility_variant_iq2",
+      "pack_id": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram (acrogenesis)",
+      "filename": "acrogenesis_l2_slice.bin",
+      "file_bytes": 388213655,
+      "sha256": "adaa5c4552ddc371c3961e1d715d37b1bcdd4bcc1667bcfa39c2f5a6325a1490"
+    }
+  ]
+}

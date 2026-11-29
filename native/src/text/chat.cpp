@@ -1,5 +1,6 @@
 #include "text/chat.h"
 
+#include "model/deepseek/chat_format.h"
 #include "text/jinja.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"
@@ -355,16 +356,43 @@ std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas) {
 
 // ---- ChatFormat -----------------------------------------------------------------------------------------------
 
-ChatFormat ChatFormat::load(const std::filesystem::path& model_dir) {
-  Tokenizer loaded_tok = Tokenizer::load(model_dir);
+ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::filesystem::path& tokenizer_override) {
+  std::filesystem::path tok_path = tokenizer_override;
+  if (tok_path.empty()) {
+    const auto direct = model_dir / "tokenizer.json";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(direct, ec)) {
+      tok_path = direct;
+    } else if (std::filesystem::is_regular_file(model_dir, ec) && model_dir.extension() == ".gguf" &&
+               std::filesystem::is_regular_file(model_dir.parent_path() / "tokenizer.json", ec)) {
+      tok_path = model_dir.parent_path() / "tokenizer.json";
+    } else if (std::filesystem::is_regular_file(model_dir.parent_path() / "tokenizer.json", ec)) {
+      tok_path = model_dir.parent_path() / "tokenizer.json";
+    } else {
+      tok_path = direct;
+    }
+  }
+  Tokenizer loaded_tok = Tokenizer::load_file(tok_path);
   const std::filesystem::path tmpl_path = model_dir / "chat_template.jinja";
   const bool is_gemma_bpe = (loaded_tok.split_mode() == Tokenizer::SplitMode::GemmaBpe);
+  const bool is_deepseek = loaded_tok.token_id("<｜begin▁of▁sentence｜>").has_value() &&
+                           loaded_tok.token_id("<｜end▁of▁sentence｜>").has_value() &&
+                           loaded_tok.token_id("<｜User｜>").has_value() &&
+                           loaded_tok.token_id("<｜Assistant｜>").has_value() &&
+                           loaded_tok.token_id("<think>").has_value() &&
+                           loaded_tok.token_id("</think>").has_value();
   const std::string tmpl_src =
-      (is_gemma_bpe && !std::filesystem::is_regular_file(tmpl_path)) ? std::string{} : read_file(tmpl_path);
+      ((is_gemma_bpe || is_deepseek) && !std::filesystem::is_regular_file(tmpl_path)) ? std::string{} : read_file(tmpl_path);
   auto data = std::make_shared<detail::FormatData>(
       detail::FormatData{ChatFormatKind::Inkling2, std::move(loaded_tok), JinjaTemplate(tmpl_src)});
   const Tokenizer& tok = data->tokenizer;
-  if (tok.token_id(MESSAGE_MODEL).has_value()) {
+  if (is_deepseek) {
+    data->kind = ChatFormatKind::DeepSeekV4;
+    data->endoftext = require_id(tok, "<｜end▁of▁sentence｜>");
+    data->think = require_id(tok, "<think>");
+    data->end_think = require_id(tok, "</think>");
+    data->stop_ids = {data->endoftext};
+  } else if (tok.token_id(MESSAGE_MODEL).has_value()) {
     data->kind = ChatFormatKind::Inkling2;
     data->message_model = require_id(tok, MESSAGE_MODEL);
     data->message_user = require_id(tok, MESSAGE_USER);
@@ -469,6 +497,10 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   Json effort;
   if (data_->kind == ChatFormatKind::Inkling2) {
     effort = normalize_effort(options.reasoning_effort);
+  } else if (data_->kind == ChatFormatKind::DeepSeekV4) {
+    if (!options.reasoning_effort.is_null()) {
+      effort = options.reasoning_effort;
+    }
   } else if (thinking_enabled && !options.reasoning_effort.is_null()) {
     if (!options.reasoning_effort.is_string()) {
       throw ChatError("invalid reasoning_effort: expected one of xhigh, medium, low", "reasoning_effort");
@@ -551,19 +583,43 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   }
 
   RenderedPrompt prompt;
-  try {
-    prompt.text = data_->chat_template.render(context);
-  } catch (const TemplateError& e) {
-    throw ChatError(std::string("chat template error: ") + e.what());
-  }
-  if (data_->kind == ChatFormatKind::Inkling2) {
-    if (!thinking_enabled) {
-      prompt.text += MESSAGE_MODEL;
-      prompt.text += CONTENT_TEXT;
-      prompt.prefill_ids = no_thinking_prefill();
+  if (data_->kind == ChatFormatKind::DeepSeekV4) {
+    Json ds_case = Json::object();
+    ds_case["messages"] = context["messages"];
+    if (!context["tools"].is_null()) ds_case["tools"] = context["tools"];
+    ds_case["thinking_mode"] = thinking_enabled ? "thinking" : "chat";
+    if (!effort.is_null()) {
+      if (effort.is_string()) {
+        const std::string low = uni::py_lower(uni::py_strip(effort.get_ref<const std::string&>()));
+        if (low == "none" || low == "minimal" || low == "low") ds_case["reasoning_effort"] = "low";
+        else if (low == "medium" || low == "high") ds_case["reasoning_effort"] = "high";
+        else if (low == "xhigh" || low == "max") ds_case["reasoning_effort"] = "max";
+        else throw ChatError("invalid reasoning_effort " + py::repr(effort) + " for deepseek_v4", "reasoning_effort");
+      } else {
+        ds_case["reasoning_effort"] = effort;
+      }
     }
-  } else {
+    ingine::model::deepseek::EncodeOptions ds_opts;
+    std::string ds_err;
+    if (!ingine::model::deepseek::encode_openai_case_json(ds_case, ds_opts, &prompt.text, &ds_err)) {
+      throw ChatError("deepseek chat render error: " + ds_err);
+    }
     if (thinking_enabled) prompt.prefill_ids = {data_->think};
+  } else {
+    try {
+      prompt.text = data_->chat_template.render(context);
+    } catch (const TemplateError& e) {
+      throw ChatError(std::string("chat template error: ") + e.what());
+    }
+    if (data_->kind == ChatFormatKind::Inkling2) {
+      if (!thinking_enabled) {
+        prompt.text += MESSAGE_MODEL;
+        prompt.text += CONTENT_TEXT;
+        prompt.prefill_ids = no_thinking_prefill();
+      }
+    } else {
+      if (thinking_enabled) prompt.prefill_ids = {data_->think};
+    }
   }
   prompt.ids = encode_prompt(*data_, prompt.text, prompt.stats);
   // Verified stable root-prefix boundary directly on the actual rendered token IDs:
@@ -679,7 +735,7 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::v
     stop_.push_back(std::move(s));
   }
   hold_len_ = longest - 1;
-  if (fmt_->kind == ChatFormatKind::Qwen3_5) {
+  if (fmt_->kind == ChatFormatKind::Qwen3_5 || fmt_->kind == ChatFormatKind::DeepSeekV4) {
     state_ = State::Body;
     kind_ = Kind::Text;
   }
@@ -701,7 +757,7 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     saw_stop_token_ = true;
     return out;
   }
-  if (fmt.kind == ChatFormatKind::Qwen3_5) {
+  if (fmt.kind == ChatFormatKind::Qwen3_5 || fmt.kind == ChatFormatKind::DeepSeekV4) {
     if (tok == fmt.think) {
       if (state_ != State::Body || kind_ != Kind::Thinking) {
         end_body(out);
@@ -858,7 +914,8 @@ void StreamParser::route(const std::string& text, std::vector<Delta>& out) {
     reasoning_ += text;
     out.push_back(Delta{.reasoning_content = text});
   } else if (kind_ == Kind::Text) {
-    if (fmt_->kind == ChatFormatKind::Qwen3_5 && qwen_strip_leading_newlines_) {
+    if ((fmt_->kind == ChatFormatKind::Qwen3_5 || fmt_->kind == ChatFormatKind::DeepSeekV4) &&
+        qwen_strip_leading_newlines_) {
       std::size_t i = 0;
       while (i < text.size() && text[i] == '\n') ++i;
       if (i == text.size()) return;

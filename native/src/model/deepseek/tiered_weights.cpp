@@ -1,0 +1,1714 @@
+#include "model/deepseek/tiered_weights.h"
+
+#include "model/deepseek/engram.h"
+#include "model/deepseek/ggml_tables.h"
+#include "model/deepseek/scalar_ops.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
+
+namespace ingine::model::deepseek {
+namespace {
+
+bool fail_msg(std::string* err, const std::string& msg) {
+  if (err) *err = msg;
+  return false;
+}
+
+uint64_t align_up_u64(uint64_t v, uint64_t align) noexcept {
+  return (v + (align - 1)) & ~(align - 1);
+}
+
+std::string blk_name(int32_t layer_idx, const char* suffix) {
+  return "blk." + std::to_string(layer_idx) + "." + suffix;
+}
+
+bool require_tensor(const GgufPack& pack,
+                    const std::string& name,
+                    const GgufTensorInfo** out,
+                    std::string* err) {
+  const GgufTensorInfo* t = pack.find_tensor(name);
+  if (!t) return fail_msg(err, "DeepSeek GGUF pack missing required tensor: " + name);
+  if (out) *out = t;
+  return true;
+}
+
+bool add_dense_tensor(const GgufPack& pack,
+                      const std::string& name,
+                      int32_t layer_idx,
+                      std::vector<DeepSeekTensorPlacementEntry>* entries,
+                      uint64_t* sum_bytes,
+                      std::string* err) {
+  const GgufTensorInfo* t = nullptr;
+  if (!require_tensor(pack, name, &t, err)) return false;
+  if (t->byte_size > std::numeric_limits<uint64_t>::max() - *sum_bytes) {
+    return fail_msg(err, "VRAM dense byte size overflow at " + name);
+  }
+  *sum_bytes += t->byte_size;
+  entries->push_back(DeepSeekTensorPlacementEntry{name, DeepSeekTierRole::VramFixedDense, t->byte_size, layer_idx});
+  return true;
+}
+
+bool compute_expert_slice_bytes(const GgufTensorInfo& info,
+                                int32_t expected_in,
+                                int32_t expected_out,
+                                int32_t expected_experts,
+                                uint64_t* out_per_expert_bytes,
+                                std::string* err) {
+  if (info.dims.size() != 3) {
+    return fail_msg(err, "Expected 3D routed expert tensor: " + info.name);
+  }
+  if (static_cast<int64_t>(info.dims[0]) != expected_in ||
+      static_cast<int64_t>(info.dims[1]) != expected_out ||
+      static_cast<int64_t>(info.dims[2]) != expected_experts) {
+    return fail_msg(err, "Unexpected dims on routed expert tensor: " + info.name);
+  }
+  bool ok = false;
+  const uint64_t per_exp = compute_tensor_bytes(info.type, {info.dims[0], info.dims[1]}, &ok);
+  if (!ok || per_exp == 0 || per_exp * info.dims[2] != info.byte_size) {
+    return fail_msg(err, "Invalid GGML byte size on routed expert tensor: " + info.name);
+  }
+  *out_per_expert_bytes = per_exp;
+  return true;
+}
+
+void zero_expert_slot_padding(const DeepSeekLayerExpertLayout& lay, uint8_t* slot_ptr) noexcept {
+  if (lay.up_off > lay.gate_off + lay.gate_bytes) {
+    std::memset(slot_ptr + lay.gate_off + lay.gate_bytes, 0,
+                static_cast<size_t>(lay.up_off - (lay.gate_off + lay.gate_bytes)));
+  }
+  if (lay.down_off > lay.up_off + lay.up_bytes) {
+    std::memset(slot_ptr + lay.up_off + lay.up_bytes, 0,
+                static_cast<size_t>(lay.down_off - (lay.up_off + lay.up_bytes)));
+  }
+  if (lay.slot_bytes > lay.down_off + lay.down_bytes) {
+    std::memset(slot_ptr + lay.down_off + lay.down_bytes, 0,
+                static_cast<size_t>(lay.slot_bytes - (lay.down_off + lay.down_bytes)));
+  }
+}
+
+bool pread_fd_exact(int fd, uint64_t offset, uint64_t bytes, void* dst, std::string* err) {
+  if (bytes == 0) return true;
+  if (!dst) return fail_msg(err, "pread_fd_exact: null dst");
+  auto* out = static_cast<uint8_t*>(dst);
+  uint64_t done = 0;
+  while (done < bytes) {
+    const size_t chunk = static_cast<size_t>(std::min<uint64_t>(bytes - done, 64ULL << 20));
+    const off_t off = static_cast<off_t>(offset + done);
+    const ssize_t r = ::pread(fd, out + done, chunk, off);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      return fail_msg(err, "pread failed at offset " + std::to_string(offset + done) + ": " + std::strerror(errno));
+    }
+    if (r == 0) return fail_msg(err, "unexpected EOF during pread");
+    done += static_cast<uint64_t>(r);
+  }
+  return true;
+}
+
+uint64_t splitmix64(uint64_t& s) noexcept {
+  s += 0x9e3779b97f4a7c15ULL;
+  uint64_t z = s;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+float rand_sym(uint64_t& rng, float scale) noexcept {
+  const uint64_t r = splitmix64(rng);
+  const double u = static_cast<double>(r & 0xFFFFFFFFULL) / static_cast<double>(0x100000000ULL);
+  return static_cast<float>((2.0 * u - 1.0) * scale);
+}
+
+void write_le16(uint8_t* p, uint16_t v) noexcept {
+  p[0] = static_cast<uint8_t>(v & 0xFFU);
+  p[1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+}
+
+uint16_t f32_to_fp16_rne_host(float val) noexcept {
+  if (val == 0.0f) return 0U;
+  uint32_t bits = 0;
+  std::memcpy(&bits, &val, sizeof(bits));
+  const uint32_t sign = (bits >> 16) & 0x8000U;
+  int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFU) - 127 + 15;
+  uint32_t mant = bits & 0x7FFFFFU;
+  if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFU);
+  if (exp <= 0) return static_cast<uint16_t>(sign);
+  const uint32_t round_bit = (mant >> 12) & 1U;
+  mant = (mant >> 13) + round_bit;
+  if (mant >= 0x400U) {
+    mant = 0U;
+    ++exp;
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFU);
+  }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant & 0x3FFU));
+}
+
+bool encode_synthetic_tensor_bytes(GgmlType type,
+                                   const std::vector<uint64_t>& dims,
+                                   uint64_t& rng,
+                                   float scale,
+                                   bool unit_ones_1d,
+                                   bool zero_init,
+                                   std::vector<uint8_t>* out,
+                                   std::string* err) {
+  bool ok = false;
+  const uint64_t total_bytes = compute_tensor_bytes(type, dims, &ok);
+  if (!ok || total_bytes == 0) {
+    return fail_msg(err, "encode_synthetic_tensor_bytes: invalid dims/type (type=" +
+                             std::to_string(static_cast<uint32_t>(type)) + ", dims0=" +
+                             (dims.empty() ? std::string("empty") : std::to_string(dims[0])) + ")");
+  }
+  out->assign(static_cast<size_t>(total_bytes), 0U);
+  if (zero_init) return true;
+
+  const GgmlTypeTraits* tr = ggml_type_traits(type);
+  if (!tr) return fail_msg(err, "unknown ggml type");
+  uint64_t rows = 1;
+  for (size_t i = 1; i < dims.size(); ++i) rows *= dims[i];
+  const uint64_t blocks_per_row = dims[0] / tr->block_size;
+  const uint64_t total_blocks = rows * blocks_per_row;
+
+  if (type == GgmlType::F32) {
+    for (uint64_t i = 0; i < total_blocks; ++i) {
+      const float v = unit_ones_1d ? 1.0f : rand_sym(rng, scale);
+      std::memcpy(out->data() + i * 4ULL, &v, sizeof(float));
+    }
+    return true;
+  }
+  if (type == GgmlType::BF16) {
+    for (uint64_t i = 0; i < total_blocks; ++i) {
+      const float v = unit_ones_1d ? 1.0f : rand_sym(rng, scale);
+      const uint16_t bf = f32_to_bf16_rne(v);
+      write_le16(out->data() + i * 2ULL, bf);
+    }
+    return true;
+  }
+  if (type == GgmlType::F16) {
+    for (uint64_t i = 0; i < total_blocks; ++i) {
+      const float v = unit_ones_1d ? 1.0f : rand_sym(rng, scale);
+      write_le16(out->data() + i * 2ULL, f32_to_fp16_rne_host(v));
+    }
+    return true;
+  }
+  if (type == GgmlType::Q8_0) {
+    const uint16_t d = f32_to_fp16_rne_host(scale / 64.0f);
+    for (uint64_t b = 0; b < total_blocks; ++b) {
+      uint8_t* blk = out->data() + b * 34ULL;
+      write_le16(blk, d);
+      for (int i = 0; i < 32; ++i) {
+        const int8_t q = static_cast<int8_t>((splitmix64(rng) % 61ULL) - 30ULL);
+        blk[2 + i] = static_cast<uint8_t>(q);
+      }
+    }
+    return true;
+  }
+  if (type == GgmlType::MXFP4) {
+    for (uint64_t b = 0; b < total_blocks; ++b) {
+      uint8_t* blk = out->data() + b * 17ULL;
+      blk[0] = 123U;  // E8M0 exponent ~ 2^(-4) = 0.0625
+      for (int i = 1; i < 17; ++i) blk[i] = static_cast<uint8_t>(splitmix64(rng) & 0xFFU);
+    }
+    return true;
+  }
+  if (type == GgmlType::IQ4_NL) {
+    const uint16_t d = f32_to_fp16_rne_host(scale / 32.0f);
+    for (uint64_t b = 0; b < total_blocks; ++b) {
+      uint8_t* blk = out->data() + b * 18ULL;
+      write_le16(blk, d);
+      for (int i = 2; i < 18; ++i) blk[i] = static_cast<uint8_t>(splitmix64(rng) & 0xFFU);
+    }
+    return true;
+  }
+  // Q5_K, Q6_K, IQ2_XXS, IQ2_S, IQ3_S: finite FP16 super-block scale(s) + deterministic payload.
+  const uint16_t d = f32_to_fp16_rne_host(scale / 64.0f);
+  for (uint64_t b = 0; b < total_blocks; ++b) {
+    uint8_t* blk = out->data() + b * tr->type_size;
+    for (uint32_t k = 0; k < tr->type_size; ++k) blk[k] = static_cast<uint8_t>(splitmix64(rng) & 0xFFU);
+    if (type == GgmlType::Q6_K) {
+      write_le16(blk + 208U, d);  // d at end of Q6_K block
+    } else if (type == GgmlType::Q5_K) {
+      write_le16(blk + 0U, d);
+      write_le16(blk + 2U, f32_to_fp16_rne_host(scale / 128.0f));
+    } else {
+      // IQ2_XXS, IQ2_S, IQ3_S start with FP16 d
+      write_le16(blk, d);
+    }
+  }
+  return true;
+}
+
+class RawFileWriter {
+ public:
+  explicit RawFileWriter(int fd) : fd_(fd) {}
+  bool write_bytes(const void* data, size_t n, std::string* err) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t done = 0;
+    while (done < n) {
+      const ssize_t w = ::write(fd_, p + done, n - done);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        return fail_msg(err, "GGUF write failed");
+      }
+      done += static_cast<size_t>(w);
+      bytes_written_ += static_cast<uint64_t>(w);
+    }
+    return true;
+  }
+  bool pad_to(uint64_t align, std::string* err) {
+    const uint64_t rem = bytes_written_ % align;
+    if (rem == 0) return true;
+    std::vector<uint8_t> zeros(static_cast<size_t>(align - rem), 0U);
+    return write_bytes(zeros.data(), zeros.size(), err);
+  }
+  template <typename T>
+  bool write_val(const T& v, std::string* err) {
+    return write_bytes(&v, sizeof(T), err);
+  }
+  bool write_gguf_str(const std::string& s, std::string* err) {
+    const uint64_t len = static_cast<uint64_t>(s.size());
+    return write_val(len, err) && (len == 0 || write_bytes(s.data(), len, err));
+  }
+  uint64_t pos() const noexcept { return bytes_written_; }
+
+ private:
+  int fd_ = -1;
+  uint64_t bytes_written_ = 0;
+};
+
+struct GgufKvWriterItem {
+  enum Kind { U32, I32, F32, BOOL, STR, U16, I32_ARR, U64_ARR, I64_ARR, F32_ARR, STR_ARR };
+  std::string key;
+  Kind kind = U32;
+  uint32_t u32 = 0;
+  int32_t i32 = 0;
+  uint16_t u16 = 0;
+  float f32 = 0.0f;
+  bool b = false;
+  std::string s;
+  std::vector<int32_t> i32_arr;
+  std::vector<uint64_t> u64_arr;
+  std::vector<int64_t> i64_arr;
+  std::vector<float> f32_arr;
+  std::vector<std::string> str_arr;
+
+  bool write(RawFileWriter& w, std::string* err) const {
+    if (!w.write_gguf_str(key, err)) return false;
+    auto wt = [&](uint32_t t) { return w.write_val(t, err); };
+    switch (kind) {
+      case U16: return wt(2U) && w.write_val(u16, err);
+      case U32: return wt(4U) && w.write_val(u32, err);
+      case I32: return wt(5U) && w.write_val(i32, err);
+      case F32: return wt(6U) && w.write_val(f32, err);
+      case BOOL: {
+        const uint8_t vb = b ? 1U : 0U;
+        return wt(7U) && w.write_val(vb, err);
+      }
+      case STR: return wt(8U) && w.write_gguf_str(s, err);
+      case I32_ARR: {
+        if (!wt(9U) || !wt(5U)) return false;
+        const uint64_t cnt = i32_arr.size();
+        if (!w.write_val(cnt, err)) return false;
+        return cnt == 0 || w.write_bytes(i32_arr.data(), cnt * sizeof(int32_t), err);
+      }
+      case U64_ARR: {
+        if (!wt(9U) || !wt(10U)) return false;
+        const uint64_t cnt = u64_arr.size();
+        if (!w.write_val(cnt, err)) return false;
+        return cnt == 0 || w.write_bytes(u64_arr.data(), cnt * sizeof(uint64_t), err);
+      }
+      case I64_ARR: {
+        if (!wt(9U) || !wt(11U)) return false;
+        const uint64_t cnt = i64_arr.size();
+        if (!w.write_val(cnt, err)) return false;
+        return cnt == 0 || w.write_bytes(i64_arr.data(), cnt * sizeof(int64_t), err);
+      }
+      case F32_ARR: {
+        if (!wt(9U) || !wt(6U)) return false;
+        const uint64_t cnt = f32_arr.size();
+        if (!w.write_val(cnt, err)) return false;
+        return cnt == 0 || w.write_bytes(f32_arr.data(), cnt * sizeof(float), err);
+      }
+      case STR_ARR: {
+        if (!wt(9U) || !wt(8U)) return false;
+        const uint64_t cnt = str_arr.size();
+        if (!w.write_val(cnt, err)) return false;
+        for (const auto& str : str_arr) {
+          if (!w.write_gguf_str(str, err)) return false;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+};
+
+struct SyntheticTensorBlob {
+  std::string name;
+  GgmlType type = GgmlType::F32;
+  std::vector<uint64_t> dims;
+  std::vector<uint8_t> raw;
+  uint32_t shard_index = 0;
+  uint64_t rel_offset = 0;
+};
+
+bool read_tensor_slice_from_pack(const GgufPack& pack,
+                                 const std::string& name,
+                                 DeepSeekTensorSlice* out,
+                                 std::string* err) {
+  const GgufTensorInfo* info = nullptr;
+  if (!require_tensor(pack, name, &info, err)) return false;
+  out->name = name;
+  out->ggml_type = info->type;
+  out->dims.clear();
+  for (uint64_t d : info->dims) out->dims.push_back(static_cast<int64_t>(d));
+  out->raw_bytes.clear();
+  if (!read_gguf_tensor_slice_open_fd(pack, name, 0ULL, info->byte_size, &out->raw_bytes, err)) {
+    return false;
+  }
+  out->sha256 = sha256_bytes(out->raw_bytes.data(), out->raw_bytes.size());
+  return true;
+}
+
+}  // namespace
+
+bool build_deepseek_tier_placement_plan(const GgufPack& pack,
+                                        const DeepSeekPlacementOptions& opts,
+                                        bool require_verified_pack,
+                                        DeepSeekTierPlacementPlan* out,
+                                        std::string* err) {
+  if (!out) return fail_msg(err, "build_deepseek_tier_placement_plan: null output");
+  if (require_verified_pack && !pack.is_verified_for_reuse()) {
+    return fail_msg(err, "DeepSeek GGUF pack is not cryptographically verified (fail-closed)");
+  }
+  std::string cfg_err;
+  if (!pack.config.validate(&cfg_err)) {
+    return fail_msg(err, "DeepSeek config invalid: " + cfg_err);
+  }
+  const auto& cfg = pack.config;
+  if (pack.shards.empty()) return fail_msg(err, "DeepSeek GGUF pack has zero shards");
+
+  DeepSeekTierPlacementPlan plan;
+  plan.pack_id = !pack.shards[0].path.empty()
+                     ? std::filesystem::path(pack.shards[0].path).parent_path().filename().string()
+                     : "deepseek_v41";
+  plan.weight_manifest_sha256 = pack.weight_manifest_sha256;
+  plan.shard_set_sha256 = pack.shard_set_sha256;
+  plan.options = opts;
+  plan.vram_kv_workspace_bytes = opts.kv_workspace_reserve_bytes;
+
+  // 1. Dense fixed backbone + embed/output.
+  if (opts.keep_embeddings_in_vram) {
+    if (!add_dense_tensor(pack, "token_embd.weight", -1, &plan.summary_entries, &plan.vram_dense_bytes, err)) {
+      return false;
+    }
+  }
+  if (!add_dense_tensor(pack, "output_norm.weight", -1, &plan.summary_entries, &plan.vram_dense_bytes, err) ||
+      !add_dense_tensor(pack, "output.weight", -1, &plan.summary_entries, &plan.vram_dense_bytes, err)) {
+    return false;
+  }
+
+  for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+    const std::array<const char*, 21> common_dense = {
+        "attn_norm.weight",      "attn_q_a.weight",     "attn_q_a_norm.weight", "attn_q_b.weight",
+        "attn_kv.weight",        "attn_kv_a_norm.weight", "attn_sinks.weight",  "attn_output_a.weight",
+        "attn_output_b.weight",  "hc_attn_fn.weight",   "hc_attn_base.weight",  "hc_attn_scale.weight",
+        "hc_ffn_fn.weight",      "hc_ffn_base.weight",  "hc_ffn_scale.weight",  "ffn_norm.weight",
+        "ffn_gate_inp.weight",   "exp_probs_b.bias",    "ffn_gate_shexp.weight","ffn_up_shexp.weight",
+        "ffn_down_shexp.weight",
+    };
+    for (const char* suf : common_dense) {
+      if (!add_dense_tensor(pack, blk_name(l, suf), l, &plan.summary_entries, &plan.vram_dense_bytes, err)) {
+        return false;
+      }
+    }
+    if (cfg.is_kv_source_layer(l)) {
+      if (!add_dense_tensor(pack, blk_name(l, "attn_compressor_norm.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err) ||
+          !add_dense_tensor(pack, blk_name(l, "attn_compressor_kv.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err) ||
+          !add_dense_tensor(pack, blk_name(l, "indexer.k_norm.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err) ||
+          !add_dense_tensor(pack, blk_name(l, "indexer.attn_k.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err)) {
+        return false;
+      }
+      const int32_t ratio = (static_cast<size_t>(l) < cfg.compress_ratios.size()) ? cfg.compress_ratios[l] : 1;
+      if (ratio > 1) {
+        if (!add_dense_tensor(pack, blk_name(l, "attn_compressor_gate.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err)) {
+          return false;
+        }
+      }
+    }
+    if (cfg.is_index_source_layer(l)) {
+      if (!add_dense_tensor(pack, blk_name(l, "indexer.attn_q_b.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err) ||
+          !add_dense_tensor(pack, blk_name(l, "indexer.proj.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err)) {
+        return false;
+      }
+    }
+    if (cfg.is_engram_layer(l)) {
+      if (cfg.schema_kind == GgufSchemaKind::SchemaA_Engram) {
+        if (!add_dense_tensor(pack, blk_name(l, "engram_wkv.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err) ||
+            !add_dense_tensor(pack, blk_name(l, "engram_q.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err) ||
+            !add_dense_tensor(pack, blk_name(l, "engram_k.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err)) {
+          return false;
+        }
+      } else {
+        if (!add_dense_tensor(pack, blk_name(l, "engram_kv.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err) ||
+            !add_dense_tensor(pack, blk_name(l, "engram_gate.weight"), l, &plan.summary_entries, &plan.vram_dense_bytes, err)) {
+          return false;
+        }
+      }
+    }
+
+    // Routed experts for layer l.
+    const GgufTensorInfo* g_exps = nullptr;
+    const GgufTensorInfo* u_exps = nullptr;
+    const GgufTensorInfo* d_exps = nullptr;
+    if (!require_tensor(pack, blk_name(l, "ffn_gate_exps.weight"), &g_exps, err) ||
+        !require_tensor(pack, blk_name(l, "ffn_up_exps.weight"), &u_exps, err) ||
+        !require_tensor(pack, blk_name(l, "ffn_down_exps.weight"), &d_exps, err)) {
+      return false;
+    }
+
+    DeepSeekLayerExpertLayout lay;
+    lay.layer_idx = l;
+    lay.n_experts = cfg.n_routed_experts;
+    lay.in_features = cfg.hidden_size;
+    lay.moe_inter = cfg.moe_intermediate_size;
+    lay.gate_type = g_exps->type;
+    lay.up_type = u_exps->type;
+    lay.down_type = d_exps->type;
+    if (!compute_expert_slice_bytes(*g_exps, cfg.hidden_size, cfg.moe_intermediate_size, cfg.n_routed_experts, &lay.gate_bytes, err) ||
+        !compute_expert_slice_bytes(*u_exps, cfg.hidden_size, cfg.moe_intermediate_size, cfg.n_routed_experts, &lay.up_bytes, err) ||
+        !compute_expert_slice_bytes(*d_exps, cfg.moe_intermediate_size, cfg.hidden_size, cfg.n_routed_experts, &lay.down_bytes, err)) {
+      return false;
+    }
+    lay.gate_off = 0ULL;
+    lay.up_off = align_up_u64(lay.gate_bytes, 256ULL);
+    lay.down_off = align_up_u64(lay.up_off + lay.up_bytes, 256ULL);
+    lay.slot_bytes = align_up_u64(lay.down_off + lay.down_bytes, 256ULL);
+    plan.vram_lru_slot_bytes = std::max(plan.vram_lru_slot_bytes, lay.slot_bytes);
+    plan.total_expert_triples += static_cast<uint64_t>(cfg.n_routed_experts);
+    plan.layer_experts.push_back(lay);
+  }
+
+  // 2. Optional overflow static VRAM layer pinning + dynamic VRAM LRU slab capacity for routed experts.
+  const uint64_t fixed_vram = plan.vram_dense_bytes + plan.vram_kv_workspace_bytes;
+  if (fixed_vram >= opts.vram_budget_bytes || plan.vram_lru_slot_bytes == 0) {
+    plan.feasible = false;
+    plan.feasibility_reason =
+        "VRAM budget exhausted by fixed dense backbone + KV workspace (" +
+        std::to_string(fixed_vram) + " >= " + std::to_string(opts.vram_budget_bytes) + ")";
+    *out = std::move(plan);
+    return true;
+  }
+  uint64_t lru_budget = opts.vram_budget_bytes - fixed_vram;
+  const uint64_t min_needed = std::max<uint64_t>(opts.min_lru_slots, static_cast<uint64_t>(cfg.num_experts_per_tok));
+  if (min_needed > std::numeric_limits<uint64_t>::max() / plan.vram_lru_slot_bytes ||
+      lru_budget / plan.vram_lru_slot_bytes < min_needed) {
+    plan.feasible = false;
+    plan.feasibility_reason =
+        "Insufficient VRAM headroom for min_lru_slots (" + std::to_string(lru_budget / plan.vram_lru_slot_bytes) +
+        " < " + std::to_string(min_needed) + ")";
+    *out = std::move(plan);
+    return true;
+  }
+  const uint64_t min_lru_bytes = min_needed * plan.vram_lru_slot_bytes;
+
+  if (opts.pin_overflow_layers_in_vram) {
+    uint64_t total_routed_bytes = 0;
+    for (const auto& lay : plan.layer_experts) {
+      total_routed_bytes += lay.slot_bytes * static_cast<uint64_t>(lay.n_experts);
+    }
+    uint64_t remaining_unpinned = total_routed_bytes;
+    for (auto& lay : plan.layer_experts) {
+      if (remaining_unpinned <= opts.host_ram_budget_bytes) break;
+      const uint64_t layer_packed_bytes = lay.slot_bytes * static_cast<uint64_t>(lay.n_experts);
+      if (plan.vram_static_routed_bytes + layer_packed_bytes + min_lru_bytes > lru_budget) break;
+      lay.placed_in_vram_static = true;
+      lay.vram_static_base_offset = plan.vram_static_routed_bytes;
+      plan.vram_static_routed_bytes += layer_packed_bytes;
+      plan.vram_static_expert_triples += static_cast<uint64_t>(lay.n_experts);
+      remaining_unpinned -= layer_packed_bytes;
+    }
+  }
+
+  const uint64_t remaining_lru_budget = lru_budget - plan.vram_static_routed_bytes;
+  const uint64_t max_slots_fit = remaining_lru_budget / plan.vram_lru_slot_bytes;
+  if (max_slots_fit < min_needed) {
+    plan.feasible = false;
+    plan.feasibility_reason =
+        "Insufficient VRAM headroom for min_lru_slots (" + std::to_string(max_slots_fit) +
+        " < " + std::to_string(min_needed) + ")";
+    *out = std::move(plan);
+    return true;
+  }
+  const uint64_t dynamic_triples = plan.total_expert_triples - plan.vram_static_expert_triples;
+  plan.vram_lru_num_slots = std::min<uint64_t>(dynamic_triples, max_slots_fit);
+  plan.vram_lru_total_bytes = plan.vram_lru_num_slots * plan.vram_lru_slot_bytes;
+  plan.vram_total_planned_bytes = fixed_vram + plan.vram_static_routed_bytes + plan.vram_lru_total_bytes;
+
+  // 3. Tier 1 Host RAM vs Tier 2 NVMe fallback for cold routed experts.
+  for (auto& lay : plan.layer_experts) {
+    if (lay.placed_in_vram_static) {
+      lay.placed_in_host_ram = false;
+      lay.host_region_base_offset = 0ULL;
+      continue;
+    }
+    const uint64_t layer_packed_bytes = lay.slot_bytes * static_cast<uint64_t>(lay.n_experts);
+    if (plan.host_routed_bytes + layer_packed_bytes <= opts.host_ram_budget_bytes) {
+      lay.placed_in_host_ram = true;
+      lay.host_region_base_offset = plan.host_routed_bytes;
+      plan.host_routed_bytes += layer_packed_bytes;
+      plan.host_expert_triples += static_cast<uint64_t>(lay.n_experts);
+    } else {
+      lay.placed_in_host_ram = false;
+      lay.host_region_base_offset = 0ULL;
+      plan.nvme_routed_bytes += layer_packed_bytes;
+      plan.nvme_expert_triples += static_cast<uint64_t>(lay.n_experts);
+    }
+  }
+  if (plan.nvme_routed_bytes > 0 && !opts.allow_routed_nvme_mmap) {
+    plan.feasible = false;
+    plan.feasibility_reason =
+        "Routed experts exceed host_ram_budget_bytes and allow_routed_nvme_mmap=false";
+    *out = std::move(plan);
+    return true;
+  }
+
+  // 4. Tier 2 NVMe mmap for Engram PLE tables.
+  if (cfg.schema_kind == GgufSchemaKind::SchemaA_Engram) {
+    for (int32_t l : cfg.engram_layer_ids) {
+      const GgufTensorInfo* te = nullptr;
+      if (!require_tensor(pack, blk_name(l, "engram_embd.weight"), &te, err)) return false;
+      plan.nvme_engram_bytes += te->byte_size;
+      plan.summary_entries.push_back(DeepSeekTensorPlacementEntry{te->name, DeepSeekTierRole::NvmeMmapEngram, te->byte_size, l});
+    }
+  } else {
+    const GgufTensorInfo* ple = nullptr;
+    if (!require_tensor(pack, "per_layer_token_embd.weight", &ple, err)) return false;
+    plan.nvme_engram_bytes += ple->byte_size;
+    plan.summary_entries.push_back(DeepSeekTensorPlacementEntry{ple->name, DeepSeekTierRole::NvmeMmapEngram, ple->byte_size, -1});
+  }
+  if (plan.nvme_engram_bytes > 0 && !opts.allow_engram_nvme_mmap) {
+    plan.feasible = false;
+    plan.feasibility_reason = "Engram tables require allow_engram_nvme_mmap=true";
+    *out = std::move(plan);
+    return true;
+  }
+
+  plan.feasible = true;
+  plan.feasibility_reason = "ok";
+  *out = std::move(plan);
+  return true;
+}
+
+DeepSeekTieredHostStore::~DeepSeekTieredHostStore() { close(); }
+
+DeepSeekTieredHostStore::DeepSeekTieredHostStore(DeepSeekTieredHostStore&& other) noexcept
+    : initialized_(other.initialized_),
+      pack_(std::move(other.pack_)),
+      plan_(std::move(other.plan_)),
+      shard_fds_(std::move(other.shard_fds_)),
+      engram_mmaps_(std::move(other.engram_mmaps_)),
+      page_size_bytes_(other.page_size_bytes_),
+      engram_rss_upper_bound_bytes_(other.engram_rss_upper_bound_bytes_),
+      engram_smaps_scan_count_(other.engram_smaps_scan_count_) {
+  other.initialized_ = false;
+  other.shard_fds_.clear();
+  other.engram_mmaps_.clear();
+  other.engram_rss_upper_bound_bytes_ = 0ULL;
+  other.engram_smaps_scan_count_ = 0ULL;
+}
+
+DeepSeekTieredHostStore& DeepSeekTieredHostStore::operator=(DeepSeekTieredHostStore&& other) noexcept {
+  if (this != &other) {
+    close();
+    initialized_ = other.initialized_;
+    pack_ = std::move(other.pack_);
+    plan_ = std::move(other.plan_);
+    shard_fds_ = std::move(other.shard_fds_);
+    engram_mmaps_ = std::move(other.engram_mmaps_);
+    page_size_bytes_ = other.page_size_bytes_;
+    engram_rss_upper_bound_bytes_ = other.engram_rss_upper_bound_bytes_;
+    engram_smaps_scan_count_ = other.engram_smaps_scan_count_;
+    other.initialized_ = false;
+    other.shard_fds_.clear();
+    other.engram_mmaps_.clear();
+    other.engram_rss_upper_bound_bytes_ = 0ULL;
+    other.engram_smaps_scan_count_ = 0ULL;
+  }
+  return *this;
+}
+
+void DeepSeekTieredHostStore::close() noexcept {
+  for (auto& e : engram_mmaps_) {
+    if (e.map_addr && e.map_addr != MAP_FAILED && e.map_len > 0) {
+      ::munmap(e.map_addr, e.map_len);
+    }
+  }
+  engram_mmaps_.clear();
+  for (int fd : shard_fds_) {
+    if (fd >= 0) ::close(fd);
+  }
+  shard_fds_.clear();
+  engram_rss_upper_bound_bytes_ = 0ULL;
+  engram_smaps_scan_count_ = 0ULL;
+  initialized_ = false;
+}
+
+bool DeepSeekTieredHostStore::init(const GgufPack& pack,
+                                   const DeepSeekPlacementOptions& opts,
+                                   bool require_verified_pack,
+                                   std::string* err) {
+  close();
+  if (!build_deepseek_tier_placement_plan(pack, opts, require_verified_pack, &plan_, err)) {
+    return false;
+  }
+  if (!plan_.feasible) {
+    return fail_msg(err, "DeepSeekTieredHostStore placement infeasible: " + plan_.feasibility_reason);
+  }
+  pack_ = pack;
+
+  shard_fds_.assign(pack_.shards.size(), -1);
+  for (size_t i = 0; i < pack_.shards.size(); ++i) {
+    const int fd = ::open(pack_.shards[i].path.c_str(), O_RDONLY);
+    if (fd < 0) {
+      close();
+      return fail_msg(err, "Cannot open shard: " + pack_.shards[i].path);
+    }
+    shard_fds_[i] = fd;
+  }
+
+  const long pg_sz_long = ::sysconf(_SC_PAGESIZE);
+  const uint64_t pg_sz = (pg_sz_long > 0) ? static_cast<uint64_t>(pg_sz_long) : 4096ULL;
+  page_size_bytes_ = pg_sz;
+
+  auto map_engram_tensor = [&](int32_t slot_index, const GgufTensorInfo& t) -> bool {
+    if (t.dims.size() != 2 || t.shard_index >= shard_fds_.size()) {
+      return fail_msg(err, "Invalid Engram tensor shape or shard index: " + t.name);
+    }
+    bool ok = false;
+    const uint64_t rb = compute_tensor_bytes(t.type, {t.dims[0]}, &ok);
+    if (!ok || rb == 0 || rb * t.dims[1] != t.byte_size) {
+      return fail_msg(err, "Invalid Engram tensor row size: " + t.name);
+    }
+    const uint64_t aligned_off = (t.file_data_offset / pg_sz) * pg_sz;
+    const size_t head_delta = static_cast<size_t>(t.file_data_offset - aligned_off);
+    const size_t map_len = static_cast<size_t>(head_delta + t.byte_size);
+    void* addr = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, shard_fds_[t.shard_index], static_cast<off_t>(aligned_off));
+    if (addr == MAP_FAILED) {
+      return fail_msg(err, "mmap failed on Engram tensor " + t.name + ": " + std::strerror(errno));
+    }
+    if (opts.advise_engram_random) {
+      (void)::posix_madvise(addr, map_len, POSIX_MADV_RANDOM);
+    }
+    EngramMappedSlice sl;
+    sl.slot_index = slot_index;
+    sl.shard_index = t.shard_index;
+    sl.map_addr = addr;
+    sl.map_len = map_len;
+    sl.tensor_offset_in_map = head_delta;
+    sl.tensor_bytes = t.byte_size;
+    sl.row_bytes = rb;
+    sl.num_rows = static_cast<int64_t>(t.dims[1]);
+    sl.row_dim = static_cast<int64_t>(t.dims[0]);
+    sl.ggml_type = t.type;
+    engram_mmaps_.push_back(sl);
+    return true;
+  };
+
+  if (pack_.config.schema_kind == GgufSchemaKind::SchemaA_Engram) {
+    for (size_t s = 0; s < pack_.config.engram_layer_ids.size(); ++s) {
+      const GgufTensorInfo* t = pack_.find_tensor(blk_name(pack_.config.engram_layer_ids[s], "engram_embd.weight"));
+      if (!t || !map_engram_tensor(static_cast<int32_t>(s), *t)) {
+        close();
+        return false;
+      }
+    }
+  } else {
+    const GgufTensorInfo* t = pack_.find_tensor("per_layer_token_embd.weight");
+    if (!t || !map_engram_tensor(-1, *t)) {
+      close();
+      return false;
+    }
+  }
+
+  initialized_ = true;
+  return true;
+}
+
+bool DeepSeekTieredHostStore::pread_exact(uint32_t shard_index,
+                                          uint64_t file_offset,
+                                          uint64_t bytes,
+                                          void* dst,
+                                          std::string* err) const {
+  if (!initialized_ || shard_index >= shard_fds_.size()) {
+    return fail_msg(err, "DeepSeekTieredHostStore: uninitialized or bad shard_index");
+  }
+  return pread_fd_exact(shard_fds_[shard_index], file_offset, bytes, dst, err);
+}
+
+bool DeepSeekTieredHostStore::read_tensor_raw(const std::string& tensor_name,
+                                              std::vector<uint8_t>* out_bytes,
+                                              GgufTensorInfo* out_info,
+                                              std::string* err) const {
+  if (!initialized_) return fail_msg(err, "DeepSeekTieredHostStore not initialized");
+  const GgufTensorInfo* t = pack_.find_tensor(tensor_name);
+  if (!t) return fail_msg(err, "Missing tensor in pack: " + tensor_name);
+  if (out_info) *out_info = *t;
+  out_bytes->resize(static_cast<size_t>(t->byte_size));
+  return pread_exact(t->shard_index, t->file_data_offset, t->byte_size, out_bytes->data(), err);
+}
+
+bool DeepSeekTieredHostStore::pread_routed_expert_matrix(const std::string& tensor_name,
+                                                         int32_t expert_id,
+                                                         uint64_t expected_expert_bytes,
+                                                         void* dst,
+                                                         std::string* err) const {
+  const GgufTensorInfo* t = pack_.find_tensor(tensor_name);
+  if (!t) return fail_msg(err, "Missing routed expert tensor: " + tensor_name);
+  if (expert_id < 0 || t->dims.size() != 3 || static_cast<uint64_t>(expert_id) >= t->dims[2]) {
+    return fail_msg(err, "Routed expert_id out of bounds on " + tensor_name);
+  }
+  const uint64_t slice_off = t->file_data_offset + static_cast<uint64_t>(expert_id) * expected_expert_bytes;
+  return pread_exact(t->shard_index, slice_off, expected_expert_bytes, dst, err);
+}
+
+bool DeepSeekTieredHostStore::populate_routed_host_buffer(void* dst_host_buf,
+                                                          size_t dst_bytes,
+                                                          std::string* err) {
+  if (!initialized_) return fail_msg(err, "populate_routed_host_buffer: store not initialized");
+  if (plan_.host_routed_bytes == 0) return true;
+  if (!dst_host_buf || dst_bytes < plan_.host_routed_bytes) {
+    return fail_msg(err, "populate_routed_host_buffer: destination buffer too small");
+  }
+  auto* base = static_cast<uint8_t*>(dst_host_buf);
+
+  std::vector<const DeepSeekLayerExpertLayout*> host_layers;
+  host_layers.reserve(plan_.layer_experts.size());
+  for (const auto& lay : plan_.layer_experts) {
+    if (lay.placed_in_host_ram) host_layers.push_back(&lay);
+  }
+  if (host_layers.empty()) return true;
+
+  const size_t n_tasks = host_layers.size();
+  std::vector<std::string> task_errs(n_tasks);
+  std::vector<uint8_t> task_ok(n_tasks, 1U);
+  std::atomic<size_t> next_task{0};
+
+  const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+  const size_t n_workers = std::min<size_t>({n_tasks, size_t(8), static_cast<size_t>(hw)});
+
+  auto worker = [&]() {
+    while (true) {
+      const size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
+      if (idx >= n_tasks) break;
+      const DeepSeekLayerExpertLayout& lay = *host_layers[idx];
+      const GgufTensorInfo* tg = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_gate_exps.weight"));
+      const GgufTensorInfo* tu = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_up_exps.weight"));
+      const GgufTensorInfo* td = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_down_exps.weight"));
+      if (!tg || !tu || !td) {
+        task_errs[idx] = "Missing routed expert tensors in populate";
+        task_ok[idx] = 0U;
+        continue;
+      }
+
+      std::string local_err;
+      for (int32_t e = 0; e < lay.n_experts; ++e) {
+        uint8_t* slot_ptr =
+            base + lay.host_region_base_offset + static_cast<uint64_t>(e) * lay.slot_bytes;
+        zero_expert_slot_padding(lay, slot_ptr);
+        if (!pread_exact(tg->shard_index, tg->file_data_offset + static_cast<uint64_t>(e) * lay.gate_bytes,
+                         lay.gate_bytes, slot_ptr + lay.gate_off, &local_err) ||
+            !pread_exact(tu->shard_index, tu->file_data_offset + static_cast<uint64_t>(e) * lay.up_bytes,
+                         lay.up_bytes, slot_ptr + lay.up_off, &local_err) ||
+            !pread_exact(td->shard_index, td->file_data_offset + static_cast<uint64_t>(e) * lay.down_bytes,
+                         lay.down_bytes, slot_ptr + lay.down_off, &local_err)) {
+          task_errs[idx] = std::move(local_err);
+          task_ok[idx] = 0U;
+          break;
+        }
+      }
+      // Release clean kernel page cache from the multi-hundred-GB shard read so HostRegion doesn't double RAM.
+      (void)::posix_fadvise(shard_fds_[tg->shard_index], static_cast<off_t>(tg->file_data_offset),
+                            static_cast<off_t>(tg->byte_size), POSIX_FADV_DONTNEED);
+      (void)::posix_fadvise(shard_fds_[tu->shard_index], static_cast<off_t>(tu->file_data_offset),
+                            static_cast<off_t>(tu->byte_size), POSIX_FADV_DONTNEED);
+      (void)::posix_fadvise(shard_fds_[td->shard_index], static_cast<off_t>(td->file_data_offset),
+                            static_cast<off_t>(td->byte_size), POSIX_FADV_DONTNEED);
+    }
+  };
+
+  if (n_workers <= 1) {
+    worker();
+  } else {
+    std::vector<std::thread> threads;
+    threads.reserve(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) threads.emplace_back(worker);
+    for (auto& th : threads) th.join();
+  }
+
+  for (size_t i = 0; i < n_tasks; ++i) {
+    if (task_ok[i] == 0U) return fail_msg(err, task_errs[i]);
+  }
+  return true;
+}
+
+bool DeepSeekTieredHostStore::read_routed_expert_packed_from_disk(int32_t layer_idx,
+                                                                   int32_t expert_id,
+                                                                   void* dst_buf,
+                                                                   size_t dst_capacity,
+                                                                   std::string* err) const {
+  if (!initialized_) return fail_msg(err, "read_routed_expert_packed_from_disk: not initialized");
+  if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= plan_.layer_experts.size()) {
+    return fail_msg(err, "read_routed_expert_packed_from_disk: layer_idx out of range");
+  }
+  const auto& lay = plan_.layer_experts[static_cast<size_t>(layer_idx)];
+  if (expert_id < 0 || expert_id >= lay.n_experts) {
+    return fail_msg(err, "read_routed_expert_packed_from_disk: expert_id out of range");
+  }
+  if (!dst_buf || dst_capacity < lay.slot_bytes) {
+    return fail_msg(err, "read_routed_expert_packed_from_disk: destination capacity too small");
+  }
+
+  auto* out = static_cast<uint8_t*>(dst_buf);
+  zero_expert_slot_padding(lay, out);
+  return pread_routed_expert_matrix(blk_name(layer_idx, "ffn_gate_exps.weight"), expert_id,
+                                    lay.gate_bytes, out + lay.gate_off, err) &&
+         pread_routed_expert_matrix(blk_name(layer_idx, "ffn_up_exps.weight"), expert_id,
+                                    lay.up_bytes, out + lay.up_off, err) &&
+         pread_routed_expert_matrix(blk_name(layer_idx, "ffn_down_exps.weight"), expert_id,
+                                    lay.down_bytes, out + lay.down_off, err);
+}
+
+bool DeepSeekTieredHostStore::fetch_routed_expert_packed(int32_t layer_idx,
+                                                         int32_t expert_id,
+                                                         const void* opt_host_buf,
+                                                         size_t opt_host_bytes,
+                                                         void* dst_buf,
+                                                         size_t dst_capacity,
+                                                         bool* out_from_host_ram,
+                                                         std::string* err) const {
+  if (!initialized_) return fail_msg(err, "fetch_routed_expert_packed: not initialized");
+  if (layer_idx < 0 || static_cast<size_t>(layer_idx) >= plan_.layer_experts.size()) {
+    return fail_msg(err, "fetch_routed_expert_packed: layer_idx out of range");
+  }
+  const auto& lay = plan_.layer_experts[static_cast<size_t>(layer_idx)];
+  if (expert_id < 0 || expert_id >= lay.n_experts) {
+    return fail_msg(err, "fetch_routed_expert_packed: expert_id out of range");
+  }
+  if (!dst_buf || dst_capacity < lay.slot_bytes) {
+    return fail_msg(err, "fetch_routed_expert_packed: destination capacity too small");
+  }
+
+  if (lay.placed_in_host_ram && opt_host_buf != nullptr &&
+      opt_host_bytes >= lay.host_region_base_offset + static_cast<uint64_t>(lay.n_experts) * lay.slot_bytes) {
+    const uint8_t* src = static_cast<const uint8_t*>(opt_host_buf) +
+                         lay.host_region_base_offset + static_cast<uint64_t>(expert_id) * lay.slot_bytes;
+    std::memcpy(dst_buf, src, static_cast<size_t>(lay.slot_bytes));
+    if (out_from_host_ram) *out_from_host_ram = true;
+    return true;
+  }
+
+  if (!read_routed_expert_packed_from_disk(layer_idx, expert_id, dst_buf, dst_capacity, err)) {
+    return false;
+  }
+  if (out_from_host_ram) *out_from_host_ram = false;
+  return true;
+}
+
+bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
+                                                     std::span<const int64_t> global_row_ids,
+                                                     std::vector<uint8_t>* out_raw,
+                                                     uint64_t* out_row_bytes,
+                                                     GgmlType* out_type,
+                                                     uint64_t* out_major_faults_delta,
+                                                     uint64_t* out_minor_faults_delta,
+                                                     std::string* err) const {
+  if (!initialized_) return fail_msg(err, "gather_engram_rows_raw: not initialized");
+  if (!out_raw) return fail_msg(err, "gather_engram_rows_raw: null output");
+
+  const EngramMappedSlice* slice = nullptr;
+  for (const auto& s : engram_mmaps_) {
+    if (s.slot_index == -1 || s.slot_index == engram_slot) {
+      slice = &s;
+      break;
+    }
+  }
+  if (!slice) {
+    return fail_msg(err, "gather_engram_rows_raw: no mapped slice for slot " + std::to_string(engram_slot));
+  }
+
+  struct rusage ru0 {}, ru1 {};
+  (void)::getrusage(RUSAGE_SELF, &ru0);
+
+  out_raw->assign(global_row_ids.size() * static_cast<size_t>(slice->row_bytes), 0U);
+  const auto* base = static_cast<const uint8_t*>(slice->map_addr) + slice->tensor_offset_in_map;
+  uint64_t touched_rows = 0ULL;
+  for (size_t i = 0; i < global_row_ids.size(); ++i) {
+    const int64_t rid = global_row_ids[i];
+    if (rid < 0) continue;
+    if (rid >= slice->num_rows) {
+      return fail_msg(err, "gather_engram_rows_raw: row id " + std::to_string(rid) +
+                               " >= num_rows " + std::to_string(slice->num_rows));
+    }
+    std::memcpy(out_raw->data() + i * static_cast<size_t>(slice->row_bytes),
+                base + static_cast<uint64_t>(rid) * slice->row_bytes,
+                static_cast<size_t>(slice->row_bytes));
+    ++touched_rows;
+  }
+
+  (void)::getrusage(RUSAGE_SELF, &ru1);
+  if (out_row_bytes) *out_row_bytes = slice->row_bytes;
+  if (out_type) *out_type = slice->ggml_type;
+  const uint64_t maj_d =
+      (ru1.ru_majflt >= ru0.ru_majflt) ? static_cast<uint64_t>(ru1.ru_majflt - ru0.ru_majflt) : 0ULL;
+  const uint64_t min_d =
+      (ru1.ru_minflt >= ru0.ru_minflt) ? static_cast<uint64_t>(ru1.ru_minflt - ru0.ru_minflt) : 0ULL;
+  if (out_major_faults_delta) *out_major_faults_delta = maj_d;
+  if (out_minor_faults_delta) *out_minor_faults_delta = min_d;
+
+  // Reading /proc/self/smaps walks all process PTEs (O(total resident pages)), which stalls
+  // decode when multi-hundred-GiB host weight regions are pinned. Bound RSS growth conservatively
+  // and only scan /proc/self/smaps when the upper bound crosses engram_rss_soft_cap_bytes.
+  if (plan_.options.engram_rss_soft_cap_bytes > 0 && touched_rows > 0) {
+    const uint64_t pg = (page_size_bytes_ > 0) ? page_size_bytes_ : 4096ULL;
+    const uint64_t pages_per_row = (slice->row_bytes + pg - 1ULL) / pg + 1ULL;
+    const uint64_t row_bound = touched_rows * pages_per_row * pg;
+    const uint64_t fault_bound = (maj_d + min_d) * pg;
+    engram_rss_upper_bound_bytes_ += std::max(row_bound, fault_bound);
+    if (engram_rss_upper_bound_bytes_ > plan_.options.engram_rss_soft_cap_bytes) {
+      const uint64_t exact_rss = engram_mmap_rss_bytes();
+      if (exact_rss > plan_.options.engram_rss_soft_cap_bytes) {
+        advise_engram_dontneed();
+      } else {
+        engram_rss_upper_bound_bytes_ = exact_rss;
+      }
+    }
+  }
+  return true;
+}
+
+void DeepSeekTieredHostStore::advise_engram_dontneed() const noexcept {
+  for (const auto& s : engram_mmaps_) {
+    if (s.map_addr && s.map_addr != MAP_FAILED && s.map_len > 0) {
+      (void)::posix_madvise(s.map_addr, s.map_len, POSIX_MADV_DONTNEED);
+    }
+  }
+  engram_rss_upper_bound_bytes_ = 0ULL;
+}
+
+uint64_t DeepSeekTieredHostStore::engram_mmap_rss_bytes() const noexcept {
+  if (engram_mmaps_.empty()) return 0ULL;
+  ++engram_smaps_scan_count_;
+  std::ifstream ifs("/proc/self/smaps");
+  if (!ifs.is_open()) return 0ULL;
+
+  uint64_t total_rss_bytes = 0ULL;
+  bool in_engram_vma = false;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    const size_t dash = line.find('-');
+    const size_t space = (dash != std::string::npos) ? line.find(' ', dash + 1) : std::string::npos;
+    if (dash != std::string::npos && space != std::string::npos && dash > 0 &&
+        ((line[0] >= '0' && line[0] <= '9') || (line[0] >= 'a' && line[0] <= 'f'))) {
+      const uintptr_t vma_start = static_cast<uintptr_t>(std::strtoull(line.substr(0, dash).c_str(), nullptr, 16));
+      const uintptr_t vma_end =
+          static_cast<uintptr_t>(std::strtoull(line.substr(dash + 1, space - dash - 1).c_str(), nullptr, 16));
+      in_engram_vma = false;
+      for (const auto& s : engram_mmaps_) {
+        const uintptr_t m_start = reinterpret_cast<uintptr_t>(s.map_addr);
+        const uintptr_t m_end = m_start + static_cast<uintptr_t>(s.map_len);
+        if (vma_end > m_start && vma_start < m_end) {
+          in_engram_vma = true;
+          break;
+        }
+      }
+      continue;
+    }
+    if (in_engram_vma && line.rfind("Rss:", 0) == 0) {
+      const char* p = line.c_str() + 4;
+      while (*p == ' ' || *p == '\t') ++p;
+      const uint64_t kb = std::strtoull(p, nullptr, 10);
+      total_rss_bytes += kb * 1024ULL;
+    }
+  }
+  return total_rss_bytes;
+}
+
+bool write_synthetic_deepseek_gguf_pack(const std::filesystem::path& output_dir,
+                                        const DeepSeekV41Config& in_cfg,
+                                        DeepSeekSyntheticQuantProfile profile,
+                                        int num_shards,
+                                        uint32_t seed,
+                                        GgufPack* out_verified_pack,
+                                        ExpectedGgufPackPin* out_pin,
+                                        std::string* err) {
+  if (num_shards < 1 || num_shards > 32) {
+    return fail_msg(err, "write_synthetic_deepseek_gguf_pack: num_shards out of [1, 32]");
+  }
+  DeepSeekV41Config cfg = in_cfg;
+  if (profile == DeepSeekSyntheticQuantProfile::Mix256gSchemaB) {
+    cfg.schema_kind = GgufSchemaKind::SchemaB_Ple;
+  } else {
+    cfg.schema_kind = GgufSchemaKind::SchemaA_Engram;
+  }
+  cfg.architecture = "deepseek41";
+
+  // Ensure compress_ratios & Engram hash tables are populated consistently.
+  if (static_cast<int32_t>(cfg.compress_ratios.size()) < cfg.num_hidden_layers) {
+    cfg.compress_ratios.assign(static_cast<size_t>(cfg.num_hidden_layers), 0);
+    for (int32_t l : cfg.kv_source_layer_ids) {
+      if (l >= 0 && l < cfg.num_hidden_layers) {
+        cfg.compress_ratios[l] = (l == cfg.candidate_source_layer_id) ? 1 : 2;
+      }
+    }
+  }
+
+  const int32_t n_eg_layers = std::max(1, static_cast<int32_t>(cfg.engram_layer_ids.size()));
+  const int32_t cols_per_layer = (cfg.engram_max_ngram_size - 1) * cfg.engram_n_heads;
+  if (cfg.gguf_engram_token_map.size() != static_cast<size_t>(cfg.vocab_size)) {
+    cfg.gguf_engram_token_map.resize(static_cast<size_t>(cfg.vocab_size));
+    for (int32_t v = 0; v < cfg.vocab_size; ++v) cfg.gguf_engram_token_map[v] = v;
+  }
+  if (cfg.gguf_engram_multipliers.size() != static_cast<size_t>(n_eg_layers * cfg.engram_max_ngram_size)) {
+    cfg.gguf_engram_multipliers.resize(static_cast<size_t>(n_eg_layers * cfg.engram_max_ngram_size));
+    for (size_t i = 0; i < cfg.gguf_engram_multipliers.size(); ++i) {
+      cfg.gguf_engram_multipliers[i] = static_cast<int64_t>(131ULL + 37ULL * i);
+    }
+  }
+  if (cfg.gguf_engram_primes.size() != static_cast<size_t>(n_eg_layers * cols_per_layer) ||
+      cfg.gguf_engram_offsets.size() != static_cast<size_t>(n_eg_layers * cols_per_layer)) {
+    const uint64_t per_head_rows =
+        std::max<uint64_t>(17ULL, (cfg.engram_num_embeddings.empty() ? 256ULL : cfg.engram_num_embeddings[0]) /
+                                      static_cast<uint64_t>(cols_per_layer));
+    cfg.gguf_engram_primes.resize(static_cast<size_t>(n_eg_layers * cols_per_layer), static_cast<int64_t>(per_head_rows));
+    cfg.gguf_engram_offsets.resize(static_cast<size_t>(n_eg_layers * cols_per_layer), 0LL);
+    uint64_t running = 0;
+    for (int32_t s = 0; s < n_eg_layers; ++s) {
+      if (cfg.schema_kind == GgufSchemaKind::SchemaA_Engram) running = 0;
+      for (int32_t c = 0; c < cols_per_layer; ++c) {
+        const size_t idx = static_cast<size_t>(s) * cols_per_layer + static_cast<size_t>(c);
+        cfg.gguf_engram_primes[idx] = static_cast<int64_t>(per_head_rows);
+        cfg.gguf_engram_offsets[idx] = static_cast<int64_t>(running);
+        running += per_head_rows;
+      }
+      if (s < static_cast<int32_t>(cfg.engram_num_embeddings.size())) {
+        cfg.engram_num_embeddings[s] = static_cast<uint64_t>(cols_per_layer) * per_head_rows;
+      }
+    }
+  }
+
+  std::string cfg_err;
+  if (!cfg.validate(&cfg_err)) return fail_msg(err, "Synthetic cfg invalid: " + cfg_err);
+
+  GgmlType t_emb = GgmlType::BF16;
+  GgmlType t_out = GgmlType::BF16;
+  GgmlType t_dense = GgmlType::Q8_0;
+  GgmlType t_routed = GgmlType::MXFP4;
+  GgmlType t_engram_tbl = GgmlType::Q8_0;
+  if (profile == DeepSeekSyntheticQuantProfile::Mix256gSchemaB) {
+    t_emb = GgmlType::Q6_K;
+    t_out = GgmlType::Q8_0;
+    t_dense = GgmlType::Q5_K;
+    t_routed = GgmlType::IQ3_S;
+    t_engram_tbl = GgmlType::IQ4_NL;
+  } else if (profile == DeepSeekSyntheticQuantProfile::AcrogenesisIq2xxs) {
+    t_emb = GgmlType::Q6_K;
+    t_out = GgmlType::Q6_K;
+    t_dense = GgmlType::Q8_0;
+    t_routed = GgmlType::IQ2_XXS;
+    t_engram_tbl = GgmlType::Q8_0;
+  }
+
+  uint64_t rng = (static_cast<uint64_t>(seed) << 32) ^ 0x44533431ULL;
+  std::vector<SyntheticTensorBlob> blobs;
+
+  auto add_blob = [&](const std::string& name, GgmlType tp, std::vector<uint64_t> dims,
+                      float scale, bool unit_ones_1d = false, bool zero_init = false) -> bool {
+    SyntheticTensorBlob b;
+    b.name = name;
+    b.type = tp;
+    b.dims = std::move(dims);
+    if (!encode_synthetic_tensor_bytes(b.type, b.dims, rng, scale, unit_ones_1d, zero_init, &b.raw, err)) {
+      return false;
+    }
+    blobs.push_back(std::move(b));
+    return true;
+  };
+
+  const uint64_t H = static_cast<uint64_t>(cfg.hidden_size);
+  const uint64_t V = static_cast<uint64_t>(cfg.vocab_size);
+  const uint64_t Q_LORA = static_cast<uint64_t>(cfg.q_lora_rank);
+  const uint64_t NH = static_cast<uint64_t>(cfg.num_attention_heads);
+  const uint64_t HD = static_cast<uint64_t>(cfg.head_dim);
+  const uint64_t OG = static_cast<uint64_t>(cfg.o_groups);
+  const uint64_t OL = static_cast<uint64_t>(cfg.o_lora_rank);
+  const uint64_t HC = static_cast<uint64_t>(cfg.hc_mult);
+  const uint64_t MIX_HC = (2ULL + HC) * HC;
+  const uint64_t IDX_H = static_cast<uint64_t>(cfg.index_n_heads);
+  const uint64_t IDX_D = static_cast<uint64_t>(cfg.index_head_dim);
+  const uint64_t INTER = static_cast<uint64_t>(cfg.moe_intermediate_size);
+  const uint64_t NE = static_cast<uint64_t>(cfg.n_routed_experts);
+  const uint64_t EG_D = static_cast<uint64_t>(cfg.engram_head_dim);
+  const uint64_t EG_COLS = static_cast<uint64_t>(cols_per_layer);
+
+  if (!add_blob("token_embd.weight", t_emb, {H, V}, 0.04f) ||
+      !add_blob("output_norm.weight", GgmlType::F32, {H}, 1.0f, true) ||
+      !add_blob("output.weight", t_out, {H, V}, 0.04f)) {
+    return false;
+  }
+
+  if (cfg.schema_kind == GgufSchemaKind::SchemaB_Ple) {
+    uint64_t total_ple = 0;
+    for (int32_t s = 0; s < n_eg_layers; ++s) {
+      total_ple += (s < static_cast<int32_t>(cfg.engram_num_embeddings.size()))
+                       ? cfg.engram_num_embeddings[s]
+                       : 128ULL;
+    }
+    if (!add_blob("per_layer_token_embd.weight", t_engram_tbl, {EG_D, total_ple}, 0.03f)) return false;
+  }
+
+  for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+    const float sc = 0.03f;
+    if (!add_blob(blk_name(l, "attn_norm.weight"), GgmlType::F32, {H}, 1.0f, true) ||
+        !add_blob(blk_name(l, "attn_q_a.weight"), t_dense, {H, Q_LORA}, sc) ||
+        !add_blob(blk_name(l, "attn_q_a_norm.weight"), GgmlType::F32, {Q_LORA}, 1.0f, true) ||
+        !add_blob(blk_name(l, "attn_q_b.weight"), t_dense, {Q_LORA, NH * HD}, sc) ||
+        !add_blob(blk_name(l, "attn_kv.weight"), t_dense, {H, HD}, sc) ||
+        !add_blob(blk_name(l, "attn_kv_a_norm.weight"), GgmlType::F32, {HD}, 1.0f, true) ||
+        !add_blob(blk_name(l, "attn_sinks.weight"), GgmlType::F32, {NH}, 0.0f, false, true) ||
+        !add_blob(blk_name(l, "attn_output_a.weight"), t_dense, {(NH * HD) / OG, OG * OL}, sc) ||
+        !add_blob(blk_name(l, "attn_output_b.weight"), t_dense, {OG * OL, H}, sc) ||
+        !add_blob(blk_name(l, "hc_attn_fn.weight"), GgmlType::F32, {HC * H, MIX_HC}, sc) ||
+        !add_blob(blk_name(l, "hc_attn_base.weight"), GgmlType::F32, {MIX_HC}, 0.01f) ||
+        !add_blob(blk_name(l, "hc_attn_scale.weight"), GgmlType::F32, {3}, 0.02f) ||
+        !add_blob(blk_name(l, "hc_ffn_fn.weight"), GgmlType::F32, {HC * H, MIX_HC}, sc) ||
+        !add_blob(blk_name(l, "hc_ffn_base.weight"), GgmlType::F32, {MIX_HC}, 0.01f) ||
+        !add_blob(blk_name(l, "hc_ffn_scale.weight"), GgmlType::F32, {3}, 0.02f) ||
+        !add_blob(blk_name(l, "ffn_norm.weight"), GgmlType::F32, {H}, 1.0f, true) ||
+        !add_blob(blk_name(l, "ffn_gate_inp.weight"), GgmlType::F32, {H, NE}, sc) ||
+        !add_blob(blk_name(l, "exp_probs_b.bias"), GgmlType::F32, {NE}, 0.005f) ||
+        !add_blob(blk_name(l, "ffn_gate_shexp.weight"), t_dense, {H, INTER}, sc) ||
+        !add_blob(blk_name(l, "ffn_up_shexp.weight"), t_dense, {H, INTER}, sc) ||
+        !add_blob(blk_name(l, "ffn_down_shexp.weight"), t_dense, {INTER, H}, sc) ||
+        !add_blob(blk_name(l, "ffn_gate_exps.weight"), t_routed, {H, INTER, NE}, sc) ||
+        !add_blob(blk_name(l, "ffn_up_exps.weight"), t_routed, {H, INTER, NE}, sc) ||
+        !add_blob(blk_name(l, "ffn_down_exps.weight"), t_routed, {INTER, H, NE}, sc)) {
+      return false;
+    }
+
+    if (cfg.is_kv_source_layer(l)) {
+      if (!add_blob(blk_name(l, "attn_compressor_norm.weight"), GgmlType::F32, {HD}, 1.0f, true) ||
+          !add_blob(blk_name(l, "attn_compressor_kv.weight"), t_dense, {H, HD}, sc) ||
+          !add_blob(blk_name(l, "indexer.k_norm.weight"), GgmlType::F32, {IDX_D}, 1.0f, true) ||
+          !add_blob(blk_name(l, "indexer.attn_k.weight"), GgmlType::BF16, {HD, IDX_D}, sc)) {
+        return false;
+      }
+      if (cfg.compress_ratios[l] > 1) {
+        if (!add_blob(blk_name(l, "attn_compressor_gate.weight"), t_dense, {H, HD}, sc)) return false;
+      }
+    }
+    if (cfg.is_index_source_layer(l)) {
+      if (!add_blob(blk_name(l, "indexer.attn_q_b.weight"), t_dense, {Q_LORA, IDX_H * IDX_D}, sc) ||
+          !add_blob(blk_name(l, "indexer.proj.weight"), GgmlType::BF16, {H, IDX_H}, sc)) {
+        return false;
+      }
+    }
+    if (cfg.is_engram_layer(l)) {
+      const int32_t s = cfg.engram_slot_index(l);
+      const uint64_t wkv_out = (1ULL + HC) * H;
+      if (cfg.schema_kind == GgufSchemaKind::SchemaA_Engram) {
+        const uint64_t n_rows = (s >= 0 && static_cast<size_t>(s) < cfg.engram_num_embeddings.size())
+                                    ? cfg.engram_num_embeddings[s]
+                                    : 128ULL;
+        if (!add_blob(blk_name(l, "engram_embd.weight"), t_engram_tbl, {EG_D, n_rows}, sc) ||
+            !add_blob(blk_name(l, "engram_wkv.weight"), t_dense, {EG_COLS * EG_D, wkv_out}, sc) ||
+            !add_blob(blk_name(l, "engram_q.weight"), GgmlType::BF16, {H, HC}, sc) ||
+            !add_blob(blk_name(l, "engram_k.weight"), GgmlType::BF16, {H, HC}, sc)) {
+          return false;
+        }
+      } else {
+        if (!add_blob(blk_name(l, "engram_kv.weight"), t_dense, {EG_COLS * EG_D, wkv_out}, sc) ||
+            !add_blob(blk_name(l, "engram_gate.weight"), GgmlType::F32, {H, HC}, sc)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  // Distribute blobs evenly across shards [0 .. num_shards - 1].
+  const size_t total_t = blobs.size();
+  for (size_t i = 0; i < total_t; ++i) {
+    blobs[i].shard_index = static_cast<uint32_t>((i * static_cast<size_t>(num_shards)) / total_t);
+  }
+
+  std::error_code ec;
+  std::filesystem::create_directories(output_dir, ec);
+  if (ec) return fail_msg(err, "Cannot create synthetic GGUF dir: " + ec.message());
+
+  ExpectedGgufPackPin pin;
+  pin.pack_id = "synthetic_dsv41";
+  pin.expected_schema = cfg.schema_kind;
+  pin.expected_variant = DeepSeekVariant::BaseV41Flash;
+  pin.expected_tensor_count = total_t;
+
+  const std::string prefix = (cfg.schema_kind == GgufSchemaKind::SchemaB_Ple) ? "ds41-synth-b" : "ds41-synth-a";
+  std::vector<std::string> shard_paths;
+
+  for (int sh = 0; sh < num_shards; ++sh) {
+    std::vector<SyntheticTensorBlob*> sh_blobs;
+    uint64_t rel = 0;
+    for (auto& b : blobs) {
+      if (static_cast<int>(b.shard_index) == sh) {
+        b.rel_offset = rel;
+        rel = align_up_u64(rel + b.raw.size(), 32ULL);
+        sh_blobs.push_back(&b);
+      }
+    }
+
+    char fname[128];
+    if (num_shards == 1) {
+      std::snprintf(fname, sizeof(fname), "%s.gguf", prefix.c_str());
+    } else {
+      std::snprintf(fname, sizeof(fname), "%s-%05d-of-%05d.gguf", prefix.c_str(), sh + 1, num_shards);
+    }
+    const std::filesystem::path sh_path = output_dir / fname;
+    shard_paths.push_back(sh_path.string());
+
+    std::vector<GgufKvWriterItem> kvs;
+    if (sh == 0) {
+      auto push_u32 = [&](const char* k, uint32_t v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::U32;
+        it.u32 = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_i32 = [&](const char* k, int32_t v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::I32;
+        it.i32 = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_f32 = [&](const char* k, float v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::F32;
+        it.f32 = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_bool = [&](const char* k, bool v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::BOOL;
+        it.b = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_str = [&](const char* k, const std::string& v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::STR;
+        it.s = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_i32_arr = [&](const char* k, const std::vector<int32_t>& v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::I32_ARR;
+        it.i32_arr = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_u64_arr = [&](const char* k, const std::vector<uint64_t>& v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::U64_ARR;
+        it.u64_arr = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_i64_arr = [&](const char* k, const std::vector<int64_t>& v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::I64_ARR;
+        it.i64_arr = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_f32_arr = [&](const char* k, const std::vector<float>& v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::F32_ARR;
+        it.f32_arr = v;
+        kvs.push_back(std::move(it));
+      };
+      auto push_str_arr = [&](const char* k, const std::vector<std::string>& v) {
+        GgufKvWriterItem it;
+        it.key = k;
+        it.kind = GgufKvWriterItem::STR_ARR;
+        it.str_arr = v;
+        kvs.push_back(std::move(it));
+      };
+
+      push_str("general.architecture", "deepseek41");
+      push_str("general.name", "Synthetic DeepSeek V4.1 Phase2");
+      push_u32("general.alignment", 32U);
+      push_u32("deepseek41.block_count", static_cast<uint32_t>(cfg.num_hidden_layers));
+      push_u32("deepseek41.context_length", cfg.max_position_embeddings);
+      push_u32("deepseek41.embedding_length", static_cast<uint32_t>(cfg.hidden_size));
+      push_u32("deepseek41.attention.head_count", static_cast<uint32_t>(cfg.num_attention_heads));
+      push_u32("deepseek41.attention.head_count_kv", static_cast<uint32_t>(cfg.num_key_value_heads));
+      push_str("deepseek41.rope.scaling.type", cfg.yarn.type);
+      push_f32("deepseek41.rope.scaling.factor", cfg.yarn.factor);
+      push_u32("deepseek41.rope.scaling.original_context_length", cfg.yarn.original_max_position_embeddings);
+      push_f32("deepseek41.rope.scaling.yarn_beta_fast", cfg.yarn.beta_fast);
+      push_f32("deepseek41.rope.scaling.yarn_beta_slow", cfg.yarn.beta_slow);
+      push_f32("deepseek41.rope.freq_base", cfg.yarn.theta);
+      push_f32("deepseek41.attention.layer_norm_rms_epsilon", static_cast<float>(cfg.rms_norm_eps));
+      push_u32("deepseek41.expert_count", static_cast<uint32_t>(cfg.n_routed_experts));
+      push_u32("deepseek41.expert_used_count", static_cast<uint32_t>(cfg.num_experts_per_tok));
+      push_u32("deepseek41.expert_gating_func", static_cast<uint32_t>(cfg.expert_gating_func));
+      push_u32("deepseek41.attention.key_length", static_cast<uint32_t>(cfg.head_dim));
+      push_u32("deepseek41.attention.value_length", static_cast<uint32_t>(cfg.head_dim));
+      push_u32("deepseek41.rope.dimension_count", static_cast<uint32_t>(cfg.qk_rope_head_dim));
+      push_u32("deepseek41.attention.q_lora_rank", static_cast<uint32_t>(cfg.q_lora_rank));
+      push_u32("deepseek41.attention.sliding_window", static_cast<uint32_t>(cfg.sliding_window));
+      push_u32("deepseek41.expert_feed_forward_length", static_cast<uint32_t>(cfg.moe_intermediate_size));
+      push_u32("deepseek41.expert_shared_count", static_cast<uint32_t>(cfg.n_shared_experts));
+      push_f32("deepseek41.expert_weights_scale", cfg.routed_scaling_factor);
+      push_bool("deepseek41.expert_weights_norm", cfg.norm_topk_prob);
+      push_f32_arr("deepseek41.swiglu_clamp_exp",
+                   std::vector<float>(static_cast<size_t>(cfg.num_hidden_layers), cfg.swiglu_limit));
+      push_u32("deepseek41.attention.indexer.head_count", static_cast<uint32_t>(cfg.index_n_heads));
+      push_u32("deepseek41.attention.indexer.key_length", static_cast<uint32_t>(cfg.index_head_dim));
+      push_u32("deepseek41.attention.indexer.top_k", static_cast<uint32_t>(cfg.index_topk));
+      push_u32("deepseek41.attention.output_group_count", static_cast<uint32_t>(cfg.o_groups));
+      push_u32("deepseek41.attention.output_lora_rank", static_cast<uint32_t>(cfg.o_lora_rank));
+      push_i32_arr("deepseek41.attention.compress_ratios", cfg.compress_ratios);
+      push_f32("deepseek41.attention.compress_rope_freq_base", cfg.compress_rope_theta);
+      push_u32("deepseek41.hyper_connection.count", static_cast<uint32_t>(cfg.hc_mult));
+      push_u32("deepseek41.hyper_connection.sinkhorn_iterations", static_cast<uint32_t>(cfg.hc_sinkhorn_iters));
+      push_f32("deepseek41.hyper_connection.epsilon", cfg.hc_eps);
+      push_i32_arr("deepseek41.attention.kv_source_layers", cfg.kv_source_layer_ids);
+      push_i32_arr("deepseek41.attention.indexer.source_layers", cfg.index_source_layer_ids);
+      push_i32("deepseek41.attention.indexer.candidate_source_layer", cfg.candidate_source_layer_id);
+      push_u32("deepseek41.attention.indexer.candidate_top_k_blocks", static_cast<uint32_t>(cfg.candidate_topk_blocks));
+      push_u32("deepseek41.attention.indexer.candidate_block_size", static_cast<uint32_t>(cfg.candidate_block_size));
+
+      const bool is_ple = (cfg.schema_kind == GgufSchemaKind::SchemaB_Ple);
+      if (is_ple) {
+        push_i32_arr("deepseek41.ple.layers", cfg.engram_layer_ids);
+        push_u32("deepseek41.ple.ngram_size", static_cast<uint32_t>(cfg.engram_max_ngram_size));
+        push_u32("deepseek41.ple.heads_per_ngram", static_cast<uint32_t>(cfg.engram_n_heads));
+        push_u32("deepseek41.embedding_length_per_layer_input", static_cast<uint32_t>(cfg.engram_head_dim));
+        push_i64_arr("deepseek41.ple.layer_multipliers", cfg.gguf_engram_multipliers);
+        std::vector<uint64_t> off_u64(cfg.gguf_engram_offsets.begin(), cfg.gguf_engram_offsets.end());
+        std::vector<uint64_t> prm_u64(cfg.gguf_engram_primes.begin(), cfg.gguf_engram_primes.end());
+        push_u64_arr("deepseek41.ple.head_offsets", off_u64);
+        push_u64_arr("deepseek41.ple.head_vocab_sizes", prm_u64);
+      } else {
+        push_i32_arr("deepseek41.engram.layer_ids", cfg.engram_layer_ids);
+        push_u32("deepseek41.engram.max_ngram_size", static_cast<uint32_t>(cfg.engram_max_ngram_size));
+        push_u32("deepseek41.engram.head_count", static_cast<uint32_t>(cfg.engram_n_heads));
+        push_u32("deepseek41.engram.key_length", static_cast<uint32_t>(cfg.engram_head_dim));
+        push_u64_arr("deepseek41.engram.num_embeddings", cfg.engram_num_embeddings);
+        push_i64_arr("deepseek41.engram.multipliers", cfg.gguf_engram_multipliers);
+        push_i64_arr("deepseek41.engram.offsets", cfg.gguf_engram_offsets);
+        push_i64_arr("deepseek41.engram.primes", cfg.gguf_engram_primes);
+      }
+      push_u32("deepseek41.engram.pad_token_id", static_cast<uint32_t>(cfg.engram_pad_token_id));
+      push_i32_arr("deepseek41.engram.token_map", cfg.gguf_engram_token_map);
+
+      std::vector<std::string> tokens(static_cast<size_t>(cfg.vocab_size));
+      for (int32_t v = 0; v < cfg.vocab_size; ++v) tokens[v] = "tok_" + std::to_string(v);
+      push_str_arr("tokenizer.ggml.tokens", tokens);
+      push_u32("tokenizer.ggml.bos_token_id", static_cast<uint32_t>(cfg.bos_token_id));
+      push_u32("tokenizer.ggml.eos_token_id", static_cast<uint32_t>(cfg.eos_token_id));
+      push_u32("tokenizer.ggml.padding_token_id", static_cast<uint32_t>(cfg.pad_token_id));
+    } else {
+      GgufKvWriterItem it;
+      it.key = "general.alignment";
+      it.kind = GgufKvWriterItem::U32;
+      it.u32 = 32U;
+      kvs.push_back(std::move(it));
+    }
+    if (num_shards > 1) {
+      GgufKvWriterItem sno{"split.no", GgufKvWriterItem::U16};
+      sno.u16 = static_cast<uint16_t>(sh);
+      GgufKvWriterItem scnt{"split.count", GgufKvWriterItem::U16};
+      scnt.u16 = static_cast<uint16_t>(num_shards);
+      GgufKvWriterItem stot{"split.tensors.count", GgufKvWriterItem::I32};
+      stot.i32 = static_cast<int32_t>(total_t);
+      kvs.push_back(sno);
+      kvs.push_back(scnt);
+      kvs.push_back(stot);
+    }
+
+    const int fd = ::open(sh_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return fail_msg(err, "Cannot create synthetic shard: " + sh_path.string());
+
+    RawFileWriter w(fd);
+    static constexpr std::array<char, 4> kGgufMagic = {'G', 'G', 'U', 'F'};
+    const uint32_t gver = 3U;
+    const uint64_t sh_nt = sh_blobs.size();
+    const uint64_t sh_nkv = kvs.size();
+    bool ok = w.write_bytes(kGgufMagic.data(), 4, err) &&
+              w.write_val(gver, err) &&
+              w.write_val(sh_nt, err) &&
+              w.write_val(sh_nkv, err);
+    for (size_t i = 0; ok && i < kvs.size(); ++i) ok = kvs[i].write(w, err);
+    for (size_t i = 0; ok && i < sh_blobs.size(); ++i) {
+      const auto* b = sh_blobs[i];
+      const uint32_t nd = static_cast<uint32_t>(b->dims.size());
+      const uint32_t tt = static_cast<uint32_t>(b->type);
+      ok = w.write_gguf_str(b->name, err) && w.write_val(nd, err) &&
+           w.write_bytes(b->dims.data(), nd * sizeof(uint64_t), err) &&
+           w.write_val(tt, err) && w.write_val(b->rel_offset, err);
+    }
+    if (ok) ok = w.pad_to(32ULL, err);
+    for (size_t i = 0; ok && i < sh_blobs.size(); ++i) {
+      const auto* b = sh_blobs[i];
+      ok = w.write_bytes(b->raw.data(), b->raw.size(), err) && w.pad_to(32ULL, err);
+    }
+    if (ok && ::fsync(fd) != 0) ok = fail_msg(err, "fsync failed");
+    ::close(fd);
+    if (!ok) return false;
+
+    std::string hex;
+    if (!sha256_file(sh_path.string(), &hex, err)) return false;
+    ExpectedShardPin sp;
+    sp.filename = fname;
+    sp.bytes = static_cast<uint64_t>(std::filesystem::file_size(sh_path));
+    sp.sha256 = hex;
+    pin.shards.push_back(std::move(sp));
+  }
+
+  GgufPack loaded;
+  if (!load_verified_gguf_pack(shard_paths[0], pin, &loaded, err)) return false;
+  if (out_pin) *out_pin = std::move(pin);
+  if (out_verified_pack) *out_verified_pack = std::move(loaded);
+  return true;
+}
+
+bool run_synthetic_full_model_cpu_oracle(const GgufPack& pack,
+                                         std::span<const int32_t> token_ids,
+                                         std::span<const uint8_t> token_mask,
+                                         std::span<const int32_t> capture_positions,
+                                         bool fp32_warp_sim,
+                                         int num_threads,
+                                         std::vector<float>* out_logits_per_capture,
+                                         std::vector<float>* out_final_collapsed,
+                                         std::string* err) {
+  if (!out_logits_per_capture) return fail_msg(err, "run_synthetic_full_model_cpu_oracle: null logits output");
+  if (token_ids.empty()) return fail_msg(err, "empty token_ids");
+
+  const auto& cfg = pack.config;
+  if (cfg.schema_kind == GgufSchemaKind::SchemaA_Engram && cfg.engram_layer_ids.size() > 1) {
+    return fail_msg(err,
+                    "run_synthetic_full_model_cpu_oracle supports <= 1 Schema A Engram layer "
+                    "(DeepSeekBlockBundleHost holds one sparse engram_embd table)");
+  }
+  DeepSeekBlockBundleHost bundle;
+  bundle.pack_id = "oracle";
+  bundle.source_weight_manifest_sha256 = pack.weight_manifest_sha256;
+  bundle.header_and_size_pins_verified = pack.verified_pack;
+  bundle.shard_digests_verified = pack.shard_digests_verified;
+  bundle.cfg = cfg;
+  bundle.token_ids.assign(token_ids.begin(), token_ids.end());
+  bundle.engram_mask.assign(token_ids.size(), 1U);
+  for (size_t i = 0; i < std::min(token_mask.size(), token_ids.size()); ++i) {
+    bundle.engram_mask[i] = token_mask[i];
+  }
+
+  EngramHashSession ehs;
+  if (!ehs.init_from_config(cfg, err)) return false;
+  if (!ehs.step(bundle.token_ids.data(), bundle.engram_mask.data(), bundle.token_ids.size(),
+                &bundle.engram_hashes_flat, err)) {
+    return false;
+  }
+
+  // Build sparse token_embd slice for active token IDs.
+  {
+    const GgufTensorInfo* te = pack.find_tensor("token_embd.weight");
+    if (!te || te->dims.size() != 2) return fail_msg(err, "oracle missing token_embd.weight");
+    std::vector<int64_t> uniq(bundle.token_ids.begin(), bundle.token_ids.end());
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    bundle.token_embd.name = "token_embd.weight";
+    bundle.token_embd.ggml_type = te->type;
+    bundle.token_embd.row_dim = static_cast<int64_t>(te->dims[0]);
+    bundle.token_embd.row_ids = uniq;
+    const uint64_t rb = bundle.token_embd.row_bytes();
+    bundle.token_embd.raw_rows.resize(uniq.size() * static_cast<size_t>(rb));
+    std::vector<uint8_t> tmp;
+    for (size_t i = 0; i < uniq.size(); ++i) {
+      if (!read_gguf_tensor_slice_open_fd(pack, "token_embd.weight",
+                                          static_cast<uint64_t>(uniq[i]) * rb, rb, &tmp, err)) {
+        return false;
+      }
+      std::memcpy(bundle.token_embd.raw_rows.data() + i * static_cast<size_t>(rb), tmp.data(), static_cast<size_t>(rb));
+    }
+  }
+
+  // Build sparse engram_embd slice using DeepSeekTieredHostStore mmap.
+  {
+    DeepSeekTieredHostStore store;
+    DeepSeekPlacementOptions opts;
+    if (!store.init(pack, opts, /*require_verified_pack=*/false, err)) return false;
+
+    std::vector<int64_t> uniq_eg;
+    const int cols = ehs.cols_per_layer();
+    const int num_eg = ehs.num_layers();
+    for (size_t t = 0; t < bundle.token_ids.size(); ++t) {
+      if (bundle.engram_mask[t] == 0) continue;
+      for (int s = 0; s < num_eg; ++s) {
+        for (int c = 0; c < cols; ++c) {
+          const int64_t rid = bundle.engram_hashes_flat[(t * num_eg + s) * cols + c];
+          if (rid >= 0) uniq_eg.push_back(rid);
+        }
+      }
+    }
+    std::sort(uniq_eg.begin(), uniq_eg.end());
+    uniq_eg.erase(std::unique(uniq_eg.begin(), uniq_eg.end()), uniq_eg.end());
+    bundle.engram_embd.name = "engram_embd";
+    bundle.engram_embd.row_dim = cfg.engram_head_dim;
+    bundle.engram_embd.row_ids = uniq_eg;
+    if (!uniq_eg.empty()) {
+      uint64_t rb = 0, maj = 0, minf = 0;
+      GgmlType eg_t = GgmlType::Q8_0;
+      if (!store.gather_engram_rows_raw(0, uniq_eg, &bundle.engram_embd.raw_rows, &rb, &eg_t, &maj, &minf, err)) {
+        return false;
+      }
+      bundle.engram_embd.ggml_type = eg_t;
+    }
+  }
+
+  bundle.layers.resize(static_cast<size_t>(cfg.num_hidden_layers));
+  for (int32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+    auto& lw = bundle.layers[static_cast<size_t>(l)];
+    lw.layer_idx = l;
+    lw.compress_ratio = (static_cast<size_t>(l) < cfg.compress_ratios.size()) ? cfg.compress_ratios[l] : 0;
+    lw.is_kv_source = cfg.is_kv_source_layer(l);
+    lw.is_index_source = cfg.is_index_source_layer(l);
+    lw.has_engram = cfg.is_engram_layer(l);
+    lw.schema_kind = cfg.schema_kind;
+
+    if (!read_tensor_slice_from_pack(pack, blk_name(l, "attn_norm.weight"), &lw.attn_norm, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_q_a.weight"), &lw.attn_q_a, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_q_a_norm.weight"), &lw.attn_q_a_norm, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_q_b.weight"), &lw.attn_q_b, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_kv.weight"), &lw.attn_kv, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_kv_a_norm.weight"), &lw.attn_kv_a_norm, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_sinks.weight"), &lw.attn_sinks, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_output_a.weight"), &lw.attn_output_a, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_output_b.weight"), &lw.attn_output_b, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_attn_fn.weight"), &lw.hc_attn_fn, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_attn_base.weight"), &lw.hc_attn_base, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_attn_scale.weight"), &lw.hc_attn_scale, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_ffn_fn.weight"), &lw.hc_ffn_fn, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_ffn_base.weight"), &lw.hc_ffn_base, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_ffn_scale.weight"), &lw.hc_ffn_scale, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_norm.weight"), &lw.ffn_norm, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_gate_inp.weight"), &lw.ffn_gate_inp, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "exp_probs_b.bias"), &lw.ffn_exp_probs_b, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_gate_shexp.weight"), &lw.ffn_gate_shexp, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_up_shexp.weight"), &lw.ffn_up_shexp, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_down_shexp.weight"), &lw.ffn_down_shexp, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_gate_exps.weight"), &lw.ffn_gate_exps, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_up_exps.weight"), &lw.ffn_up_exps, err) ||
+        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_down_exps.weight"), &lw.ffn_down_exps, err)) {
+      return false;
+    }
+    if (lw.is_kv_source) {
+      if (!read_tensor_slice_from_pack(pack, blk_name(l, "attn_compressor_norm.weight"), &lw.attn_compressor_norm, err) ||
+          !read_tensor_slice_from_pack(pack, blk_name(l, "attn_compressor_kv.weight"), &lw.attn_compressor_kv, err) ||
+          !read_tensor_slice_from_pack(pack, blk_name(l, "indexer.k_norm.weight"), &lw.indexer_k_norm, err) ||
+          !read_tensor_slice_from_pack(pack, blk_name(l, "indexer.attn_k.weight"), &lw.indexer_attn_k, err)) {
+        return false;
+      }
+      if (lw.compress_ratio > 1) {
+        if (!read_tensor_slice_from_pack(pack, blk_name(l, "attn_compressor_gate.weight"), &lw.attn_compressor_gate, err)) {
+          return false;
+        }
+      }
+    }
+    if (lw.is_index_source) {
+      if (!read_tensor_slice_from_pack(pack, blk_name(l, "indexer.attn_q_b.weight"), &lw.indexer_attn_q_b, err) ||
+          !read_tensor_slice_from_pack(pack, blk_name(l, "indexer.proj.weight"), &lw.indexer_proj, err)) {
+        return false;
+      }
+    }
+    if (lw.has_engram) {
+      if (cfg.schema_kind == GgufSchemaKind::SchemaA_Engram) {
+        if (!read_tensor_slice_from_pack(pack, blk_name(l, "engram_wkv.weight"), &lw.engram_wkv, err) ||
+            !read_tensor_slice_from_pack(pack, blk_name(l, "engram_q.weight"), &lw.engram_q, err) ||
+            !read_tensor_slice_from_pack(pack, blk_name(l, "engram_k.weight"), &lw.engram_k, err)) {
+          return false;
+        }
+      } else {
+        if (!read_tensor_slice_from_pack(pack, blk_name(l, "engram_kv.weight"), &lw.engram_wkv, err) ||
+            !read_tensor_slice_from_pack(pack, blk_name(l, "engram_gate.weight"), &lw.engram_gate, err)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  DeepSeekBlockRunOutput block_out;
+  if (!run_deepseek_blocks_cpu(bundle, /*use_stepwise=*/false, fp32_warp_sim, num_threads, &block_out, err)) {
+    return false;
+  }
+  if (out_final_collapsed) *out_final_collapsed = block_out.final_collapsed;
+
+  DeepSeekTensorSlice out_norm_slice, out_w_slice;
+  if (!read_tensor_slice_from_pack(pack, "output_norm.weight", &out_norm_slice, err) ||
+      !read_tensor_slice_from_pack(pack, "output.weight", &out_w_slice, err)) {
+    return false;
+  }
+  std::vector<float> out_norm_f32;
+  if (!out_norm_slice.dequantize_all(&out_norm_f32, err)) return false;
+
+  const int32_t H = cfg.hidden_size;
+  const int32_t V = cfg.vocab_size;
+  const int32_t T = static_cast<int32_t>(token_ids.size());
+  out_logits_per_capture->assign(capture_positions.size() * static_cast<size_t>(V), 0.0f);
+
+  std::vector<float> normed(static_cast<size_t>(H));
+  std::vector<float> row_f32(static_cast<size_t>(H));
+  for (size_t c = 0; c < capture_positions.size(); ++c) {
+    const int32_t pos = capture_positions[c];
+    if (pos < 0 || pos >= T) return fail_msg(err, "capture_position out of range");
+    rmsnorm_ref(block_out.final_collapsed.data() + static_cast<size_t>(pos) * H,
+                out_norm_f32.data(), H, cfg.rms_norm_eps, normed.data());
+    float* dst = out_logits_per_capture->data() + c * static_cast<size_t>(V);
+    if (fp32_warp_sim) {
+      if (!simulate_warp_f32_ggml_linear(normed.data(), out_w_slice, 1, dst, err)) return false;
+    } else {
+      for (int32_t v = 0; v < V; ++v) {
+        if (!out_w_slice.dequantize_row(v, row_f32.data(), err)) return false;
+        double acc = 0.0;
+        for (int32_t i = 0; i < H; ++i) {
+          acc += static_cast<double>(normed[i]) * static_cast<double>(row_f32[i]);
+        }
+        dst[v] = static_cast<float>(acc);
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace ingine::model::deepseek

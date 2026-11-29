@@ -18,6 +18,7 @@
 #include "backends/embedding_gemma2/eg2_cuda.h"
 #include "backends/qwen38/qwen38_dense_gpu.h"
 #include "backends/qwen4exp/qwen4exp_gpu.h"
+#include "model/deepseek/gpu_backend.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/host_memory.h"
@@ -2319,6 +2320,14 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
 #else
       backends::embedding_gemma2::register_eg2_cuda_backend();
       return BackendRegistry::instance().create(ModelFamily::EmbeddingGemma2, options);
+#endif
+    }
+    if (family == ModelFamily::DeepSeekV4) {
+#if INGINE_TP_SIZE > 1
+      throw std::invalid_argument("deepseek-v41-cuda does not support INGINE_TP_SIZE > 1");
+#else
+      deepseek::register_deepseek_cuda_backend();
+      return BackendRegistry::instance().create(ModelFamily::DeepSeekV4, options);
 #endif
     }
     if (family != ModelFamily::Inkling2) {

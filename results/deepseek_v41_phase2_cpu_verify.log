@@ -1,0 +1,200 @@
+=== DeepSeek-V4.1 Phase 2 USD 0.00 CPU Verification (Pre-Step-B Optimized Build) ===
+2026-11-26T01:49:01Z
+BASE_HEAD=1471daa89017414b40a86bbe4d8a471f9b695664
+
+=== [1] Zero-CUDA host header syntax check (10 headers, no CUDA include paths) ===
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/config.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/gguf_reader.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/scalar_ops.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/engram.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/block_cpu.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/tokenizer.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/chat_format.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/backend.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/tiered_weights.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+/home/orwel/dev_genius/engines/atlas-ingine-deepseek/native/src/model/deepseek/phase2_eval.h:1:9: warning: #pragma once in main file
+    1 | #pragma once
+      |         ^~~~
+[PASS] All 10 host headers compile standalone without CUDA headers.
+
+=== [2] Zero-CUDA dynamic link check (ldd) ===
+--- ldd build-deepseek/tests/deepseek/deepseek_config_test ---
+	linux-vdso.so.1 (0x00007ffca8105000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x000077c8ec600000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x000077c8ec9b5000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000077c8ec200000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x000077c8ec8cc000)
+	/lib64/ld-linux-x86-64.so.2 (0x000077c8eca1f000)
+--- ldd build-deepseek/tests/deepseek/deepseek_gguf_test ---
+	linux-vdso.so.1 (0x00007ffe95df5000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x000076b7d5000000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x000076b7d529b000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000076b7d4c00000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x000076b7d4f17000)
+	/lib64/ld-linux-x86-64.so.2 (0x000076b7d535e000)
+--- ldd build-deepseek/tests/deepseek/deepseek_text_test ---
+	linux-vdso.so.1 (0x00007fffa29f0000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x000070aee5a00000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x000070aee5cd0000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000070aee5600000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x000070aee5917000)
+	/lib64/ld-linux-x86-64.so.2 (0x000070aee5dd7000)
+--- ldd build-deepseek/tests/deepseek/deepseek_engram_ops_test ---
+	linux-vdso.so.1 (0x00007ffda191a000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007c9e4ba00000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007c9e4bca0000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007c9e4b9d2000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007c9e4b600000)
+	/lib64/ld-linux-x86-64.so.2 (0x00007c9e4bdd5000)
+--- ldd build-deepseek/tests/deepseek/deepseek_backend_test ---
+	linux-vdso.so.1 (0x00007fff8e3fd000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x000073a100400000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x000073a1003d2000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000073a100000000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x000073a1002e9000)
+	/lib64/ld-linux-x86-64.so.2 (0x000073a10074a000)
+--- ldd build-deepseek/tests/deepseek/deepseek_phase1_cpu_prep ---
+	linux-vdso.so.1 (0x00007fffc0992000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x00007bf8fce00000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007bf8fd0a2000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x00007bf8fcdd2000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007bf8fca00000)
+	/lib64/ld-linux-x86-64.so.2 (0x00007bf8fd291000)
+--- ldd build-deepseek/tests/deepseek/deepseek_phase2_cpu_prep ---
+	linux-vdso.so.1 (0x00007ffdb7aab000)
+	libstdc++.so.6 => /lib/x86_64-linux-gnu/libstdc++.so.6 (0x0000724f80200000)
+	libm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x0000724f80117000)
+	libgcc_s.so.1 => /lib/x86_64-linux-gnu/libgcc_s.so.1 (0x0000724f80486000)
+	libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0000724f7fe00000)
+	/lib64/ld-linux-x86-64.so.2 (0x0000724f8067d000)
+[PASS] Zero CUDA/cuBLAS/NVRTC dynamic dependencies in all 7 CPU test binaries.
+
+=== [3] Full DeepSeek CPU ctest suite (CUDA_VISIBLE_DEVICES=, -L cpu) ===
+Internal ctest changing into directory: /home/orwel/dev_genius/engines/atlas-ingine-deepseek/build-deepseek
+Test project /home/orwel/dev_genius/engines/atlas-ingine-deepseek/build-deepseek
+    Start 10: deepseek_config_test
+1/7 Test #10: deepseek_config_test .............   Passed    2.51 sec
+    Start 11: deepseek_gguf_test
+2/7 Test #11: deepseek_gguf_test ...............   Passed   37.76 sec
+    Start 12: deepseek_text_test
+3/7 Test #12: deepseek_text_test ...............   Passed    4.38 sec
+    Start 13: deepseek_engram_ops_test
+4/7 Test #13: deepseek_engram_ops_test .........   Passed    0.02 sec
+    Start 14: deepseek_backend_test
+5/7 Test #14: deepseek_backend_test ............   Passed    0.01 sec
+    Start 15: deepseek_phase1_cpu_prep
+6/7 Test #15: deepseek_phase1_cpu_prep .........   Passed    0.67 sec
+    Start 17: deepseek_phase2_cpu_prep
+7/7 Test #17: deepseek_phase2_cpu_prep .........   Passed    4.34 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Label Time Summary:
+backend     =   0.01 sec*proc (1 test)
+cpu         =  49.71 sec*proc (7 tests)
+deepseek    =  49.71 sec*proc (7 tests)
+phase1      =   0.67 sec*proc (1 test)
+phase2      =   4.34 sec*proc (1 test)
+
+Total Test time (real) =  49.72 sec
+[PASS] ctest 7/7 DeepSeek CPU suite passed.
+
+=== [4] Direct deepseek_phase2_cpu_prep output (30/30 prompts & placements & manifest SHA) ===
+[Test 1] Synthetic multi-shard GGUF (Schema A & B) + tiered store + CPU oracle...
+[Test 2] Real GGUF header placements + Phase 0 pinned baseline/tokenizer check...
+  p01 encoded_tokens=79 answers-Q8.usage.prompt_tokens=79
+  p02 encoded_tokens=66 answers-Q8.usage.prompt_tokens=66
+  p03 encoded_tokens=53 answers-Q8.usage.prompt_tokens=53
+  p04 encoded_tokens=43 answers-Q8.usage.prompt_tokens=43
+  p05 encoded_tokens=40 answers-Q8.usage.prompt_tokens=40
+  Verified ALL 30/30 prompts.jsonl chat format + prompt_tokens + answers-Q8.jsonl decode round-trip!
+  [mrfakename-Q8_0] weight_manifest_sha256=fd6958e4d371a6f9f5d7561fb3fb6003728b8dfed3ca66d58946826a8e6235b8
+  [mrfakename-Q8_0 @ RTX_PRO_6000_96G] feasible=true vram_dense_gb=10.2683 vram_static_routed_gb=0 lru_slots=4022 slot_mb=18.8006 host_routed_gb=288.778 nvme_routed_gb=0 nvme_engram_gb=208.902
+  [mrfakename-Q8_0 @ RTX_PRO_6000_96G_212G_RAM_PIN] feasible=true vram_dense_gb=10.2683 vram_static_routed_gb=64.975 lru_slots=566 slot_mb=18.8006 host_routed_gb=223.803 nvme_routed_gb=0 nvme_engram_gb=208.902
+  [mrfakename-Q8_0 @ RTX_PRO_6000_96G_220G_RAM_SPILL] feasible=true vram_dense_gb=10.2683 vram_static_routed_gb=0 lru_slots=4194 slot_mb=18.8006 host_routed_gb=231.022 nvme_routed_gb=57.7556 nvme_engram_gb=208.902
+  [mrfakename-Q8_0 @ A40_43G_320G_RAM] feasible=true vram_dense_gb=10.2683 vram_static_routed_gb=0 lru_slots=1452 slot_mb=18.8006 host_routed_gb=288.778 nvme_routed_gb=0 nvme_engram_gb=208.902
+  [Mix-256G] weight_manifest_sha256=cd2a64fb6b3ef04b2bec5ff0d41be74359ee94967145b2b04e9d32289fe0239b
+  [Mix-256G @ RTX_PRO_6000_96G] feasible=true vram_dense_gb=7.76293 vram_static_routed_gb=0 lru_slots=4156 slot_mb=18.8006 host_routed_gb=228.014 nvme_routed_gb=0 nvme_engram_gb=110.595
+  [Mix-256G @ RTX_PRO_6000_96G_212G_RAM_PIN] feasible=true vram_dense_gb=7.76293 vram_static_routed_gb=4.63602 lru_slots=3909 slot_mb=18.8006 host_routed_gb=223.378 nvme_routed_gb=0 nvme_engram_gb=110.595
+  [Mix-256G @ RTX_PRO_6000_96G_220G_RAM_SPILL] feasible=true vram_dense_gb=7.76293 vram_static_routed_gb=0 lru_slots=4327 slot_mb=18.8006 host_routed_gb=228.014 nvme_routed_gb=0 nvme_engram_gb=110.595
+  [Mix-256G @ A40_43G_320G_RAM] feasible=true vram_dense_gb=7.76293 vram_static_routed_gb=0 lru_slots=1586 slot_mb=18.8006 host_routed_gb=228.014 nvme_routed_gb=0 nvme_engram_gb=110.595
+[Test 3] Logit comparison metrics, Gate 2 coverage rules & 18-key telemetry...
+[PASS] deepseek_phase2_cpu_prep all assertions passed!
+
+=== [5] Multiarch CUDA ELF check (cuobjdump --list-elf) ===
+--- /usr/local/cuda/bin/cuobjdump --list-elf build-deepseek/tests/deepseek/deepseek_gpu_gate1 ---
+ELF file    1: cuda_ops.sm_86.cubin
+ELF file    2: cuda_ops.sm_89.cubin
+ELF file    3: cuda_ops.sm_120a.cubin
+--- /usr/local/cuda/bin/cuobjdump --list-elf build-deepseek/tests/deepseek/deepseek_gpu_gate2 ---
+ELF file    1: cuda_ops.sm_86.cubin
+ELF file    2: cuda_ops.sm_89.cubin
+ELF file    3: cuda_ops.sm_120a.cubin
+ELF file    4: gpu_backend.sm_86.cubin
+ELF file    5: gpu_backend.sm_89.cubin
+ELF file    6: gpu_backend.sm_120a.cubin
+ELF file    7: arena.sm_86.cubin
+ELF file    8: arena.sm_89.cubin
+ELF file    9: arena.sm_120a.cubin
+ELF file   10: device.sm_86.cubin
+ELF file   11: device.sm_89.cubin
+ELF file   12: device.sm_120a.cubin
+[PASS] sm_86, sm_89, and sm_120a ELF slices verified in gate1 and gate2.
+
+=== [6] 0-GPU clean skip check (expect exit 77) ===
+[SKIP] deepseek_gpu_gate2: 0 CUDA GPUs visible (exit 77).
+deepseek_gpu_gate2 --mode synthetic-selfcheck (0 GPUs) exit=77
+[PASS] deepseek_gpu_gate2 cleanly skipped with rc=77 on 0 GPUs.
+
+=== [7] Zero llama.cpp code/link contamination in atlas-ingine-deepseek/native & scratch ref extractor check ===
+Usage: capture_llamacpp_dsv41_ref --model <shard0.gguf> --prompts <prompts.jsonl> --out <ref.bin>
+capture_llamacpp_dsv41_ref (no args) exit=2
+[PASS] Zero llama.cpp external includes/APIs/links in native/; standalone scratch ref extractor exited 2 on usage.
+
+=== [8] Pinned SHA-256 digests ===
+34a89063823d4ffea7d62447367c53251ebb6ab1930b58da7d58aad3e9be6d6a  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/build-deepseek/tests/deepseek/deepseek_gpu_gate2
+b2b3a82c17797a404493d5c7bab60a3c12d995e2e5d438cfadfa708b1ad55f46  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/build-deepseek/tests/deepseek/deepseek_gpu_gate1
+1e49f4032059279008de3cc64eeefe4473ee1ccc42a4356c2c6ef688ce759d98  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/build-deepseek/tests/deepseek/deepseek_phase2_cpu_prep
+11644b8f9333dc8235718ed2f699c708b4b7e5f906cf5e9570b179136cd0cc4e  /home/orwel/.gemini/antigravity-cli/brain/304ed658-83fe-4607-9e2c-1360f77d038f/scratch/capture_llamacpp_dsv41_ref
+8d719bfde0f2a63811e7c0be5a07a4b2d3714a70cdb42dcaf76643c24f5401d1  /home/orwel/dev_genius/engines/llama.cpp-dsv41/build-cuda-fix/bin/libllama.so.0.4.1
+1f32df275d9b7b9a36e54452a62d2b638499d3774191594f83e0fe845d90e52a  /home/orwel/dev_genius/engines/llama.cpp-dsv41/build-cuda-fix/bin/libggml.so.0.24.0
+6b4b75b7976aa8f73788d0827f688aaf524cfc544a1d0d8d7dad463b91ef7456  /home/orwel/dev_genius/engines/llama.cpp-dsv41/build-cuda-fix/bin/libggml-base.so.0.24.0
+d8fe4f4df1273a5d52d2a5d8019425713f080fe39f214ded9151ab842b666e52  /home/orwel/dev_genius/engines/llama.cpp-dsv41/build-cuda-fix/bin/libggml-cpu.so.0.24.0
+4fbfdd00e9676961028e653074148c1d0e2643581ae174677cc02bf465747f5d  /home/orwel/dev_genius/engines/llama.cpp-dsv41/build-cuda-fix/bin/libggml-cuda.so.0.24.0
+9fc55537a2b3cdd87fe65f55c8102f4d4e2de1af0928a705b9c3afe2242c2d55  /home/orwel/dev_genius/engines/llama.cpp-dsv41/build-cuda-fix/bin/libggml-rpc.so.0.24.0
+
+=== [9] Frozen files, Step A archives, & sibling repos integrity ===
+native/src/model/deepseek/gguf_reader.cpp
+native/src/model/deepseek/gpu_backend.cu
+native/src/model/deepseek/gpu_backend.h
+native/src/model/deepseek/tiered_weights.cpp
+native/src/model/deepseek/tiered_weights.h
+native/tests/deepseek/test_deepseek_gpu_gate2.cpp
+native/tests/deepseek/test_deepseek_phase2_cpu_prep.cpp
+results/deepseek_v41_phase2_cpu_verify.log
+fedbb412ea5c78d5d5e7486a4d0adedcbb263dc5b58617078305ac6b248c906e  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/results/gate2_stepA_devbox_rtx3090/run_meta.json
+5838096c341e5463a9922ef7dc3e6a7251e27829ccc685afea37da37bb3eba59  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/results/gate2_stepA_devbox_rtx3090/gate2_stepA_stderr.log
+5f4e36140c74516516be9e727922f80bb1dcf9437bb087468238dc4f56f80811  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/results/gate2_stepA_retry1_devbox_rtx3090/run_meta.json
+977ac6bba32b6ff50663fe71d1f4ef8cf5955611bb524f9ef1c0dc6008ed3dfc  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/results/gate2_stepA_retry1_devbox_rtx3090/gate2_stepA_stderr.log
+47c974ff6c879fb4f06f7cb1a6d5ef8b590199ca775fe3437dadbfa8dd9dd976  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/results/gate2_stepA_retry2_devbox_rtx3090/run_meta.json
+6542cd8f56991c534c9c71b573ea6b02d788dcd9e9c200b3ded1228cc0260be2  /home/orwel/dev_genius/engines/atlas-ingine-deepseek/results/gate2_stepA_retry2_devbox_rtx3090/deepseek_v41_gate2_stepA_retry2_devbox_3090_report.json
+
+ALL_PHASE2_CPU_VERIFICATION_CHECKS_PASSED

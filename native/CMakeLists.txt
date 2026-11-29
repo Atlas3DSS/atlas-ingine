@@ -121,6 +121,7 @@ ingine_add_component(src/engine)
 ingine_add_component(src/backends/qwen38)
 ingine_add_component(src/backends/qwen4exp)
 ingine_add_component(src/backends/embedding_gemma2)
+ingine_add_component(src/model/deepseek)
 
 if(INGINE_BACKEND STREQUAL "CUDA")
   set(INGINE_KERNEL_AREAS common dense moe attn head prefill draft vision batch)
