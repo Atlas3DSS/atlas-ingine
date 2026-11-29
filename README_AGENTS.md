@@ -525,16 +525,17 @@ Decode speed, `tok/s`:
 | atlas-ingine, full Q4_0 KV paged to host RAM (`feat/kvq4-elastic-9g`) | RTX 3090 in 12 GB mode, 9 GB EXL3 | `2.93` at 262,144 · `0.52` at 1,048,576 |
 | atlas-ingine, plain decoding (commit `e5b7ab6`, before the merge of PR #66) | RTX PRO 6000 shared with another job, 9 GB EXL3, BF16 KV, 128 tokens, one run per length | `79.51` at 4,096 · `102.23` at 16,384 · `65.68` at 63,488 |
 | atlas-ingine, full Q4_0 KV on the card, one length each | RTX 4090, RTX 3090 (9 GB EXL3) and Tesla V100 (native) | `52.92`, `29.23` and `17.13` at 1,048,576 |
-| atlas-ingine, bounded window (ledger-only) | Tesla V100 and RTX PRO 6000 | not measured at any length |
+| atlas-ingine, bounded window (ledger-only), development build `002edc0`, one 128-token probe per length | eight cards, native checkpoint, 262,144 to 5,000,000 tokens | median and range per card in the [ladder table](#six-lengths-to-5000000-tokens-development-build-not-merged), from `23.9` (TITAN RTX) to `241.9` (RTX PRO 6000) |
 | vLLM, SGLang, Kern, `llama.cpp`, Project Maya, StrataEngine, NInfer, Lapilli | any card | no decode figure on a prompt of 262,144 tokens or more in this repository |
 
 What these rows support:
 
-- Two series have more than one length on one card at one setting, and decode speed falls in both as the context fills: upstream ingine from `354` to `258 tok/s` between 131K and 254K (its published figures), and atlas-ingine with a full KV cache paged to host RAM from `2.93` to `0.52 tok/s` between 262K and 1M (paging is part of that drop). The shared RTX PRO 6000 series is not ordered by length and is not evidence either way.
+- Two series that keep every token's KV have more than one length on one card at one setting, and decode speed falls in both as the context fills: upstream ingine from `354` to `258 tok/s` between 131K and 254K (its published figures), and atlas-ingine with a full KV cache paged to host RAM from `2.93` to `0.52 tok/s` between 262K and 1M (paging is part of that drop). The shared RTX PRO 6000 series is not ordered by length and is not evidence either way.
 - In the bounded configuration, GPU memory in use stayed level and prefill rate fell by 3.2 % (Tesla V100) and 1.8 % (RTX PRO 6000) from 262,144 to 5,000,000 tokens on both cards, while host RAM for parked pages grew from `1.77` to `43.31 GiB`.
 - The B300 dense series is prefill, not decode, on one card at one KV precision: `8,687`, `3,565` and `1,994 tok/s` at its three lengths. Its card and KV precision differ from the bounded rows, so it is shown beside them and is not a like-for-like pair with them.
 - The bounded configuration's time per question grew with the stream: a mean of `1.33`, `1.63`, `2.14` and `3.70 s` on the Tesla V100 and `0.78`, `1.00`, `1.23` and `1.79 s` on the RTX PRO 6000 at the four lengths. That is wall time for one short answer, including bringing parked pages back, and is not a decode rate.
-- Not measured yet, and this table is where the rows go: the bounded configuration's decode `tok/s` at 262K, 1M, 2M and 5M, a dense decode series on the same card at those lengths, and any other engine on a prompt of 262K tokens or more on a matched card. Until they exist, this repository does not show that atlas-ingine keeps its decode speed as the context fills, or that another engine loses more.
+- The ladder shows the bounded configuration's decode within 4.9 % of each card's median from 262K to 5M on the six cards that ran all six lengths (128-token probes, one run per card); from 1M to 5M the probe rate is 2.9 % to 8.1 % lower on those cards.
+- Not measured yet, and this table is where the rows go: a dense decode series on the same card at 262K, 1M, 2M and 5M, and any other engine on a prompt of 262K tokens or more on a matched card. Until they exist, this repository does not show that another engine loses more.
 
 ### NO-GO: long-document soft-token compression
 
