@@ -97,7 +97,7 @@ void maybe_log_gpu_unlock_notice(spdlog::logger& log) {
 int main(int argc, char** argv) {
   std::string model_dir, host = "127.0.0.1", ablation, dflash2_dir, backend = "fast", model_id, log_level = "INFO";
   std::string draft_thermal_rope = "post";
-  int draft_thermal_budget = 0;
+  int draft_thermal_budget = -1;
   std::string offload_mode = "auto", expert_ranking, dump_router_stats, kv_swap_dir, kv_ckpt_path, kv_ckpt_resume;
   std::string kv_cache_mode = "per_pass";
   std::string loopcd_mode = "off";
@@ -146,7 +146,7 @@ int main(int argc, char** argv) {
   ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors; implies --spec)",
             &dflash2_dir);
   ap.option("--draft-thermal-budget", "",
-            "lossless thermal-sparse drafting token budget (0 = off, 64..4096; #1034)", &draft_thermal_budget);
+            "thermal-sparse drafting token budget (0 = off, overrides env; 64..4096; #1034)", &draft_thermal_budget);
   ap.option("--draft-thermal-rope", "{post,compact,window}",
             "DFlash2 thermal-sparse RoPE mode: post (default), compact, or window", &draft_thermal_rope,
             {"post", "compact", "window"});
@@ -606,10 +606,13 @@ int main(int argc, char** argv) {
       options.kv_ckpt_path = kv_ckpt_path;
       options.kv_ckpt_every = kv_ckpt_every;
       options.kv_ckpt_resume = kv_ckpt_resume;
+      if (ap.given("--draft-thermal-budget") && draft_thermal_budget < 0) {
+        throw std::invalid_argument("--draft-thermal-budget must be >= 0");
+      }
       options.spec = spec;
       options.dflash2_dir = dflash2_dir;
-      options.draft_thermal_budget = draft_thermal_budget;
-      options.draft_thermal_rope = draft_thermal_rope;
+      options.draft_thermal_budget = ap.given("--draft-thermal-budget") ? draft_thermal_budget : -1;
+      options.draft_thermal_rope = ap.given("--draft-thermal-rope") ? draft_thermal_rope : std::string{};
       options.spec_threshold = float(spec_threshold);
       options.park_mb = park_mb;
       options.park_host_mb = park_host_mb;

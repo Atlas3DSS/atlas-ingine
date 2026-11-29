@@ -1,4 +1,4 @@
-// Causal thermal page heat decay and deterministic top-K page selection for Lossless Thermal-Sparse
+// Causal thermal page heat decay and deterministic top-K page selection for Thermal-Sparse
 // Speculative Drafting (#1034). Every kernel is stream-ordered, zero-allocation, zero-host-sync, and
 // CUDA-graph capturable (reads anchor position P from device memory).
 //

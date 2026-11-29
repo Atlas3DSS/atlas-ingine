@@ -296,6 +296,17 @@ void BatchDrafter::set_thermal_config(int thermal_budget, const float* thermal_h
   CUDA_CHECK(cudaMemsetAsync(active_pages_dev_, 0xff, bytes, stream_));
 }
 
+bool BatchDrafter::copy_last_active_pages(int lane_idx, std::vector<std::int32_t>& out) const {
+  if (lane_idx < 0 || lane_idx >= last_draft_batch_ || thermal_budget_pages_ <= 0 || active_pages_dev_ == nullptr) {
+    return false;
+  }
+  out.resize(std::size_t(thermal_budget_pages_));
+  CUDA_CHECK(cudaStreamSynchronize(stream_));
+  CUDA_CHECK(cudaMemcpy(out.data(), active_pages_dev_ + std::size_t(lane_idx) * std::size_t(thermal_budget_pages_),
+                        std::size_t(thermal_budget_pages_) * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+  return true;
+}
+
 void BatchDrafter::load(const std::filesystem::path& model_dir) {
   SafetensorsFile f(model_dir / "mtp.safetensors");
   const std::uint64_t base = f.data_offset();
@@ -509,6 +520,7 @@ void BatchDrafter::commit_batch(std::span<const kd::BatchSlotCommitMeta> commits
 BatchDrafter::BatchDraftOutput BatchDrafter::draft_batch(std::span<const DraftRequest> reqs) {
   const int B = int(reqs.size());
   if (B <= 0 || B > max_batch_) throw std::invalid_argument("BatchDrafter::draft_batch: bad batch size");
+  last_draft_batch_ = B;
 
   auto* hm = static_cast<kd::BatchSlotDraftMeta*>(draft_meta_host_.data());
   int max_P = 0;

@@ -88,6 +88,7 @@ class BatchDrafter {
   std::size_t device_bytes() const;
   // Binds causal target thermal heat [max_batch, thermal_max_pages] for sparse Layer-1 drafting (#1034 Hook A).
   void set_thermal_config(int thermal_budget, const float* thermal_heat, int thermal_max_pages);
+  bool copy_last_active_pages(int lane_idx, std::vector<std::int32_t>& out) const;
 
   // Per-slot lifecycle & state isolation
   void reset_slot(int slot);
@@ -197,6 +198,7 @@ class BatchDrafter {
   int thermal_recent_pages_ = 0;
   const float* thermal_heat_ = nullptr;
   int thermal_max_pages_ = 0;
+  int last_draft_batch_ = 0;
   std::int32_t* active_pages_dev_ = nullptr;  // device int32 [max_batch, thermal_budget_pages_]
 };
 

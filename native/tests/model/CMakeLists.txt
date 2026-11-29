@@ -53,7 +53,7 @@ if(TARGET ingine_model)
   add_executable(eval_kv_last_full eval_kv_last_full.cpp)
   target_link_libraries(eval_kv_last_full PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
   target_compile_definitions(eval_kv_last_full PRIVATE INGINE_GOLDEN_DIR="${PROJECT_SOURCE_DIR}/tests/golden")
-  # Standalone #1034 Lossless Thermal-Sparse Speculative Drafting unit + CUDA parity & speed gate
+  # Standalone #1034 Thermal-Sparse Speculative Drafting unit + CUDA parity & speed gate
   add_executable(eval_thermal_spec_1034 eval_thermal_spec_1034.cpp)
   target_link_libraries(eval_thermal_spec_1034 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
 else()

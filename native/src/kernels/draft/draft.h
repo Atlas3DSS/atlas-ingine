@@ -50,7 +50,7 @@ inline constexpr int DF2_TOPK = 16;
 inline constexpr float DF2_ROPE_THETA = 10000.f;
 inline constexpr float DF2_SOFTCAP = 30.f;
 
-// Lossless Thermal-Sparse Speculative Drafting (#1034): 16-token thermal page == ATT_TILE == DF2_ATT_TILE.
+// Thermal-Sparse Speculative Drafting (#1034): 16-token thermal page == ATT_TILE == DF2_ATT_TILE.
 inline constexpr int THERMAL_PAGE = 16;
 inline constexpr int THERMAL_MAX_BUDGET_PAGES = 256;  // up to 4096 tokens budget
 
