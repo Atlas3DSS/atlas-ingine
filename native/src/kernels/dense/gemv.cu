@@ -899,7 +899,7 @@ void launch_gemv(const Matrix& w, int M, bool pdl, cudaStream_t stream, Make mak
       }
       return;
     }
-    if constexpr (MM == 1 && (BLOCK > 0 || kActIsFP16)) {
+    if constexpr (MM == 1 && (BLOCK > 0 || (kActIsFP16 && (K % 256 == 0)))) {
       constexpr int B = BLOCK > 0 ? BLOCK : 32;  // (the branch is discarded for BLOCK = 0)
       if (fp8) {
         if constexpr (kActIsFP16 && K == 3072 && B == 32) {
@@ -1681,8 +1681,9 @@ void gemv(const ActT* x, int M, int K, Matrix w, float* out, bool pdl, cudaStrea
   else if (K == 6912) launch_gemv<6912, 0, 12, MMA_U_FP8, GemvEpi>(w, M, pdl, stream, make);
   else if (K == 1536) launch_gemv<1536, 32, 8, MMA_U_FP8, GemvEpi>(w, M, pdl, stream, make);
   else if (K == 768) launch_gemv<768, 32, 4, MMA_U_FP8, GemvEpi>(w, M, pdl, stream, make);
+  else if (K == 384) launch_gemv<384, 0, 2, MMA_U_FP8, GemvEpi>(w, M, pdl, stream, make);
   else if (K == 9216) launch_gemv<9216, 0, 16, MMA_U_FP8, GemvEpi>(w, M, pdl, stream, make);
-  else require(false, "gemv: K must be 768, 1536, 3072, 4096, 6912 or 9216");
+  else require(false, "gemv: K must be 384, 768, 1536, 3072, 4096, 6912 or 9216");
 }
 
 void fp8_rows(const ActT* w, int rows, int K, void* q, float* scale, cudaStream_t stream) {

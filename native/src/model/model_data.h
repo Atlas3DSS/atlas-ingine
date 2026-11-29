@@ -29,7 +29,8 @@ class ExpertCache;
 #define INGINE_TP_SIZE 1
 #endif
 inline constexpr int TP_SIZE = INGINE_TP_SIZE;
-static_assert(TP_SIZE == 1 || TP_SIZE == 2 || TP_SIZE == 4, "INGINE_TP_SIZE must be 1, 2, or 4");
+static_assert(TP_SIZE == 1 || TP_SIZE == 2 || TP_SIZE == 4 || TP_SIZE == 8,
+              "INGINE_TP_SIZE must be 1, 2, 4, or 8");
 inline constexpr int HIDDEN = 2304;
 inline constexpr int TOTAL_HEADS = 24, TOTAL_KV_HEADS = 8, HEAD_DIM = 128;
 inline constexpr int HEADS = TOTAL_HEADS / TP_SIZE, KV_HEADS = TOTAL_KV_HEADS / TP_SIZE;
