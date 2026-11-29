@@ -1,0 +1,267 @@
+#version 450
+
+// High-reuse multi-token (1 <= M <= 8) 128-bit uvec4 coalesced Q4_0 row GEMM for Vulkan 1.1+ devices.
+// Loads each 32-weight Q4 block + FP16 scale ONCE per workgroup and reuses it across all M tokens
+// in pure scalar GPRs (a0..a7, zero local array spills and zero SSBO-reading helper functions for
+// Adreno 730/750 qcom-llvm), cutting DRAM weight traffic up to 8x while preserving bit-identical
+// FP32 accumulation & 8-lane reduction order with q4_row_gemv_vec4.comp.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer XBuf {
+  uvec4 data[];
+} x_buf;
+
+layout(std430, binding = 1) readonly buffer NibblesBuf {
+  uvec4 data[];
+} w_buf;
+
+layout(std430, binding = 2) readonly buffer ScalesBuf {
+  uint data[];
+} s_buf;
+
+layout(std430, binding = 3) writeonly buffer YBuf {
+  uint data[];
+} y_buf;
+
+layout(push_constant) uniform PushConsts {
+  uint M;
+  uint rows;
+  uint cols;
+  uint x_stride;
+  uint k_stride;
+  uint y_stride;
+  uint y_row_off;
+  uint in_mode;   // 1 = BF16, 2 = FP16
+  uint out_mode;  // 0 = FP32, 3 = FP32 rounded to BF16, 4 = FP32 rounded to FP16
+  uint x_byte_off;
+  uint w_byte_off;
+  uint s_byte_off;
+  uint y_byte_off;
+} pc;
+
+shared float s_red[1024];
+
+uint float_to_bf16_bits_rn(float f) {
+  uint w = floatBitsToUint(f);
+  if ((w & 0x7fffffffu) > 0x7f800000u) return (w >> 16u) | 0x40u;
+  return ((w + 0x7fffu + ((w >> 16u) & 1u)) >> 16u) & 0xffffu;
+}
+
+uint float_to_fp16_bits_sat(float f) {
+  uint w = floatBitsToUint(f);
+  uint sign = (w >> 16u) & 0x8000u;
+  uint abs_w = w & 0x7fffffffu;
+  if (abs_w > 0x7f800000u) return sign | 0x7e00u;
+  if (abs_w == 0x7f800000u) return sign | 0x7c00u;
+  if (abs_w >= 0x477fe000u) return sign | 0x7bffu;
+  if (abs_w < 0x38800000u) {
+    int shift = 126 - int(abs_w >> 23u);
+    if (shift > 24) return sign;
+    uint mant = (abs_w & 0x007fffffu) | 0x00800000u;
+    uint half_bit = 1u << uint(shift - 1);
+    uint rem = mant & ((1u << uint(shift)) - 1u);
+    uint rounded = mant >> uint(shift);
+    if (rem > half_bit || (rem == half_bit && (rounded & 1u) != 0u)) ++rounded;
+    return sign | rounded;
+  }
+  uint exp = (abs_w >> 23u) - 112u;
+  uint mant = abs_w & 0x007fffffu;
+  uint rem = mant & 0x1fffu;
+  uint h = (exp << 10u) | (mant >> 13u);
+  if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) ++h;
+  return sign | h;
+}
+
+float maybe_round_fp32(float f) {
+  if (pc.out_mode == 3u) return uintBitsToFloat(float_to_bf16_bits_rn(f) << 16u);
+  if (pc.out_mode == 4u) return unpackHalf2x16(float_to_fp16_bits_sat(f)).x;
+  return f;
+}
+
+float load_fp16_scale(uint byte_addr) {
+  uint w = s_buf.data[byte_addr >> 2u];
+  vec2 pair = unpackHalf2x16(w);
+  return ((byte_addr & 2u) == 0u) ? pair.x : pair.y;
+}
+
+void unpack_q4_u32(uint ww, out vec4 w0, out vec4 w1) {
+  w0 = vec4(
+      float(ww & 0xfu),
+      float((ww >> 4u) & 0xfu),
+      float((ww >> 8u) & 0xfu),
+      float((ww >> 12u) & 0xfu));
+  w1 = vec4(
+      float((ww >> 16u) & 0xfu),
+      float((ww >> 20u) & 0xfu),
+      float((ww >> 24u) & 0xfu),
+      float(ww >> 28u));
+}
+
+void unpack_bf16_u4(uvec4 qx, out vec4 xa, out vec4 xb) {
+  xa = vec4(uintBitsToFloat((qx.x & 0xffffu) << 16u), uintBitsToFloat(qx.x & 0xffff0000u),
+            uintBitsToFloat((qx.y & 0xffffu) << 16u), uintBitsToFloat(qx.y & 0xffff0000u));
+  xb = vec4(uintBitsToFloat((qx.z & 0xffffu) << 16u), uintBitsToFloat(qx.z & 0xffff0000u),
+            uintBitsToFloat((qx.w & 0xffffu) << 16u), uintBitsToFloat(qx.w & 0xffff0000u));
+}
+
+void unpack_fp16_u4(uvec4 qx, out vec4 xa, out vec4 xb) {
+  xa = vec4(unpackHalf2x16(qx.x), unpackHalf2x16(qx.y));
+  xb = vec4(unpackHalf2x16(qx.z), unpackHalf2x16(qx.w));
+}
+
+#define UNPACK_W4(W) \
+  vec4 w0a, w0b, w1a, w1b, w2a, w2b, w3a, w3b; \
+  unpack_q4_u32((W).x, w0a, w0b); \
+  unpack_q4_u32((W).y, w1a, w1b); \
+  unpack_q4_u32((W).z, w2a, w2b); \
+  unpack_q4_u32((W).w, w3a, w3b)
+
+#define ACC_BF16(XB, ACC) do { \
+  vec4 xa, xb_v; \
+  vec4 xsum_v = vec4(0.0); \
+  unpack_bf16_u4(x_buf.data[(XB) + 0u], xa, xb_v); \
+  xsum_v += xa + xb_v; \
+  float dd = dot(w0a, xa) + dot(w0b, xb_v); \
+  unpack_bf16_u4(x_buf.data[(XB) + 1u], xa, xb_v); \
+  xsum_v += xa + xb_v; \
+  dd += dot(w1a, xa) + dot(w1b, xb_v); \
+  unpack_bf16_u4(x_buf.data[(XB) + 2u], xa, xb_v); \
+  xsum_v += xa + xb_v; \
+  dd += dot(w2a, xa) + dot(w2b, xb_v); \
+  unpack_bf16_u4(x_buf.data[(XB) + 3u], xa, xb_v); \
+  xsum_v += xa + xb_v; \
+  dd += dot(w3a, xa) + dot(w3b, xb_v); \
+  float xsum8 = 8.0 * (xsum_v.x + xsum_v.y + xsum_v.z + xsum_v.w); \
+  (ACC) += (dd - xsum8) * sc; \
+} while (false)
+
+#define ACC_FP16(XB, ACC) do { \
+  vec4 xa, xb_v; \
+  vec4 xsum_v = vec4(0.0); \
+  unpack_fp16_u4(x_buf.data[(XB) + 0u], xa, xb_v); \
+  xsum_v += xa + xb_v; \
+  float dd = dot(w0a, xa) + dot(w0b, xb_v); \
+  unpack_fp16_u4(x_buf.data[(XB) + 1u], xa, xb_v); \
+  xsum_v += xa + xb_v; \
+  dd += dot(w1a, xa) + dot(w1b, xb_v); \
+  unpack_fp16_u4(x_buf.data[(XB) + 2u], xa, xb_v); \
+  xsum_v += xa + xb_v; \
+  dd += dot(w2a, xa) + dot(w2b, xb_v); \
+  unpack_fp16_u4(x_buf.data[(XB) + 3u], xa, xb_v); \
+  xsum_v += xa + xb_v; \
+  dd += dot(w3a, xa) + dot(w3b, xb_v); \
+  float xsum8 = 8.0 * (xsum_v.x + xsum_v.y + xsum_v.z + xsum_v.w); \
+  (ACC) += (dd - xsum8) * sc; \
+} while (false)
+
+void main() {
+  uint wg = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint grp = tid >> 3u;   // 0..15 (16 rows per WG)
+  uint lane = tid & 7u;   // 0..7 K-lanes per row
+  uint r = wg * 16u + grp;
+  bool has_r = (r < pc.rows);
+
+  uint cols32 = pc.cols >> 5u;
+  uint k_stride32 = pc.k_stride >> 5u;
+  uint w_u4_0 = (pc.w_byte_off >> 4u) + r * k_stride32;
+  uint s_byte_0 = pc.s_byte_off + r * (k_stride32 * 2u);
+  uint x_u4_base0 = pc.x_byte_off >> 4u;
+  uint xs = pc.x_stride >> 3u;
+
+  float a0 = 0.0;
+  float a1 = 0.0;
+  float a2 = 0.0;
+  float a3 = 0.0;
+  float a4 = 0.0;
+  float a5 = 0.0;
+  float a6 = 0.0;
+  float a7 = 0.0;
+
+  uint o1 = min(1u, pc.M - 1u) * xs;
+  uint o2 = min(2u, pc.M - 1u) * xs;
+  uint o3 = min(3u, pc.M - 1u) * xs;
+  uint o4 = min(4u, pc.M - 1u) * xs;
+  uint o5 = min(5u, pc.M - 1u) * xs;
+  uint o6 = min(6u, pc.M - 1u) * xs;
+  uint o7 = min(7u, pc.M - 1u) * xs;
+
+  if (has_r) {
+    if (pc.in_mode == 1u) {
+      if (pc.M > 4u) {
+        for (uint k32 = lane; k32 < cols32; k32 += 8u) {
+          uvec4 w = w_buf.data[w_u4_0 + k32];
+          UNPACK_W4(w);
+          float sc = load_fp16_scale(s_byte_0 + k32 * 2u);
+          uint xb = x_u4_base0 + k32 * 4u;
+          ACC_BF16(xb, a0);
+          ACC_BF16(xb + o1, a1);
+          ACC_BF16(xb + o2, a2);
+          ACC_BF16(xb + o3, a3);
+          ACC_BF16(xb + o4, a4);
+          ACC_BF16(xb + o5, a5);
+          ACC_BF16(xb + o6, a6);
+          ACC_BF16(xb + o7, a7);
+        }
+      } else {
+        for (uint k32 = lane; k32 < cols32; k32 += 8u) {
+          uvec4 w = w_buf.data[w_u4_0 + k32];
+          UNPACK_W4(w);
+          float sc = load_fp16_scale(s_byte_0 + k32 * 2u);
+          uint xb = x_u4_base0 + k32 * 4u;
+          ACC_BF16(xb, a0);
+          ACC_BF16(xb + o1, a1);
+          ACC_BF16(xb + o2, a2);
+          ACC_BF16(xb + o3, a3);
+        }
+      }
+    } else {
+      if (pc.M > 4u) {
+        for (uint k32 = lane; k32 < cols32; k32 += 8u) {
+          uvec4 w = w_buf.data[w_u4_0 + k32];
+          UNPACK_W4(w);
+          float sc = load_fp16_scale(s_byte_0 + k32 * 2u);
+          uint xb = x_u4_base0 + k32 * 4u;
+          ACC_FP16(xb, a0);
+          ACC_FP16(xb + o1, a1);
+          ACC_FP16(xb + o2, a2);
+          ACC_FP16(xb + o3, a3);
+          ACC_FP16(xb + o4, a4);
+          ACC_FP16(xb + o5, a5);
+          ACC_FP16(xb + o6, a6);
+          ACC_FP16(xb + o7, a7);
+        }
+      } else {
+        for (uint k32 = lane; k32 < cols32; k32 += 8u) {
+          uvec4 w = w_buf.data[w_u4_0 + k32];
+          UNPACK_W4(w);
+          float sc = load_fp16_scale(s_byte_0 + k32 * 2u);
+          uint xb = x_u4_base0 + k32 * 4u;
+          ACC_FP16(xb, a0);
+          ACC_FP16(xb + o1, a1);
+          ACC_FP16(xb + o2, a2);
+          ACC_FP16(xb + o3, a3);
+        }
+      }
+    }
+  }
+
+  s_red[0u * 128u + tid] = a0;
+  s_red[1u * 128u + tid] = a1;
+  s_red[2u * 128u + tid] = a2;
+  s_red[3u * 128u + tid] = a3;
+  s_red[4u * 128u + tid] = a4;
+  s_red[5u * 128u + tid] = a5;
+  s_red[6u * 128u + tid] = a6;
+  s_red[7u * 128u + tid] = a7;
+  barrier();
+
+  if (has_r && lane < pc.M) {
+    uint m = lane;
+    uint base = m * 128u + grp * 8u;
+    float s = (s_red[base + 0u] + s_red[base + 4u]) + (s_red[base + 1u] + s_red[base + 5u]) +
+              (s_red[base + 2u] + s_red[base + 6u]) + (s_red[base + 3u] + s_red[base + 7u]);
+    uint base_w = (pc.y_byte_off >> 2u) + m * pc.y_stride;
+    y_buf.data[base_w + pc.y_row_off + r] = floatBitsToUint(maybe_round_fp32(s));
+  }
+}

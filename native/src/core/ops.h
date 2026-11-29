@@ -353,6 +353,8 @@ struct PortableAttnM1Args {
   std::uint32_t v_off = 0;
   std::uint32_t kdyn_off = 0;
   std::uint32_t vdyn_off = 0;
+  std::uint32_t* thermal_heat_q8 = nullptr;  // optional device [thermal_max_pages] Q24.8 heat accumulator
+  std::uint32_t thermal_max_pages = 0;
 };
 
 void run_portable_attn_m1(const PortableAttnM1Args& args, hal::StreamHandle stream);

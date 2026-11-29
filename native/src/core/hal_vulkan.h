@@ -28,6 +28,8 @@ struct VulkanDeviceTable {
   std::size_t min_storage_buffer_offset_alignment = 16;
   std::uint32_t subgroup_size = 32;
   std::uint32_t max_per_stage_storage_buffers = 4;
+  std::uint32_t max_compute_workgroup_invocations = 128;
+  std::uint32_t max_compute_workgroup_size_x = 128;
   bool has_subgroup_arithmetic = false;
   bool has_subgroup_shuffle = false;
   bool has_shader_float16 = false;

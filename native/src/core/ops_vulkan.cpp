@@ -15,11 +15,13 @@
 #include "exl3_moe_pre_fwht_d8_spv.h"
 #include "exl3_moe_pre_fwht_spv.h"
 #include "exl3_moe_up_d8_spv.h"
+#include "exl3_moe_up_u4_spv.h"
 #include "exl3_moe_up_sg_spv.h"
 #include "exl3_moe_up_spv.h"
 #include "fp8_row_gemv_spv.h"
 #include "fp8_row_gemv_vec4_spv.h"
 #include "q4_row_gemv_vec4_spv.h"
+#include "q4_row_gemm_m8_spv.h"
 #include "portable_sconv_m1_spv.h"
 #include "portable_mix_m1_spv.h"
 #include "portable_msg_gates_prep_m1_spv.h"
@@ -64,6 +66,7 @@ struct VulkanPipelines {
   PipelineBundle exl3_moe_up;
   PipelineBundle exl3_moe_up_sg;
   PipelineBundle exl3_moe_up_d8;
+  PipelineBundle exl3_moe_up_u4;
   PipelineBundle exl3_moe_down;
   PipelineBundle exl3_moe_down_sg;
   PipelineBundle exl3_moe_down_d8;
@@ -71,6 +74,7 @@ struct VulkanPipelines {
   PipelineBundle fp8_row_gemv;
   PipelineBundle fp8_row_gemv_vec4;
   PipelineBundle q4_row_gemv_vec4;
+  PipelineBundle q4_row_gemm_m8;
   PipelineBundle portable_sconv_m1;
   PipelineBundle portable_mix_m1;
   PipelineBundle portable_msg_gates_prep_m1;
@@ -124,6 +128,7 @@ void cleanup_pipelines(const hal::vulkan_detail::VulkanDeviceTable& dt, void* /*
   destroy_bundle(dt, cache.portable_msg_gates_prep_m1);
   destroy_bundle(dt, cache.portable_mix_m1);
   destroy_bundle(dt, cache.portable_sconv_m1);
+  destroy_bundle(dt, cache.q4_row_gemm_m8);
   destroy_bundle(dt, cache.q4_row_gemv_vec4);
   destroy_bundle(dt, cache.fp8_row_gemv_vec4);
   destroy_bundle(dt, cache.fp8_row_gemv);
@@ -131,6 +136,7 @@ void cleanup_pipelines(const hal::vulkan_detail::VulkanDeviceTable& dt, void* /*
   destroy_bundle(dt, cache.exl3_moe_down_d8);
   destroy_bundle(dt, cache.exl3_moe_down_sg);
   destroy_bundle(dt, cache.exl3_moe_down);
+  destroy_bundle(dt, cache.exl3_moe_up_u4);
   destroy_bundle(dt, cache.exl3_moe_up_d8);
   destroy_bundle(dt, cache.exl3_moe_up_sg);
   destroy_bundle(dt, cache.exl3_moe_up);
@@ -360,6 +366,20 @@ struct Exl3MoeDownD8Push {
   std::uint32_t rout_byte_off[8];
 };
 
+struct Exl3MoeUpU4Push {
+  std::uint32_t flags;
+  std::uint32_t hidden_size;
+  std::uint32_t inter_size;
+  float gate_softcap;
+  float up_softcap;
+  std::uint32_t xhat_word_off;
+  std::uint32_t out_byte_off;
+  std::uint32_t codes_word_off[8];
+  std::uint32_t rout_byte_off[8];
+  std::uint32_t slot_pack[8];
+};
+static_assert(sizeof(Exl3MoeUpU4Push) <= 128u, "Exl3MoeUpU4Push exceeds 128B Vulkan push constant limit");
+
 struct Exl3MoeUpPush {
   std::uint32_t bits;
   std::uint32_t M;
@@ -540,6 +560,9 @@ struct PortableAttnGqaM1Push {
   std::uint32_t ring_pos_base;
   std::uint32_t gate_off;
   std::uint32_t sink_off;
+  std::uint32_t track_heat;
+  std::uint32_t thermal_max_pages;
+  std::uint32_t heat_word_off;
 };
 
 struct PortableAttnGqaSplitM1Push {
@@ -551,6 +574,10 @@ struct PortableAttnGqaSplitM1Push {
   std::uint32_t ring_pos_base;
   std::uint32_t num_splits;
   std::uint32_t part_word_off;
+  std::uint32_t sink_off;
+  std::uint32_t track_heat;
+  std::uint32_t thermal_max_pages;
+  std::uint32_t heat_word_off;
 };
 
 struct PortableAttnGqaReduceM1Push {
@@ -590,12 +617,19 @@ VulkanPipelines& ensure_pipelines() {
         build_compute_pipeline(dt, 4, sizeof(Fp8RowGemvPush), kFp8RowGemvVec4Spv, kFp8RowGemvVec4Spv_size_bytes);
     cache.q4_row_gemv_vec4 =
         build_compute_pipeline(dt, 4, sizeof(Q4RowGemvPush), kQ4RowGemvVec4Spv, kQ4RowGemvVec4Spv_size_bytes);
+    cache.q4_row_gemm_m8 =
+        build_compute_pipeline(dt, 4, sizeof(Q4RowGemvPush), kQ4RowGemmM8Spv, kQ4RowGemmM8Spv_size_bytes);
     if (dt.max_per_stage_storage_buffers >= 10u) {
       cache.exl3_moe_pre_fwht_d8 = build_compute_pipeline(
           dt, 10, sizeof(Exl3MoePreFwhtD8Push), kExl3MoePreFwhtD8Spv, kExl3MoePreFwhtD8Spv_size_bytes);
       if (dt.has_shader_float16) {
         cache.exl3_moe_up_d8 = build_compute_pipeline(
             dt, 10, sizeof(Exl3MoeUpD8Push), kExl3MoeUpD8Spv, kExl3MoeUpD8Spv_size_bytes);
+        if (dt.max_compute_workgroup_invocations >= 512u &&
+            dt.max_compute_workgroup_size_x >= 512u) {
+          cache.exl3_moe_up_u4 = build_compute_pipeline(
+              dt, 10, sizeof(Exl3MoeUpU4Push), kExl3MoeUpU4Spv, kExl3MoeUpU4Spv_size_bytes);
+        }
         cache.exl3_moe_down_d8 = build_compute_pipeline(
             dt, 10, sizeof(Exl3MoeDownD8Push), kExl3MoeDownD8Spv, kExl3MoeDownD8Spv_size_bytes);
       }
@@ -621,9 +655,9 @@ VulkanPipelines& ensure_pipelines() {
         cache.portable_attn_kv_update_m1 = build_compute_pipeline(
             dt, 8, sizeof(PortableAttnKvUpdateM1Push), kPortableAttnKvUpdateM1Spv, kPortableAttnKvUpdateM1Spv_size_bytes);
         cache.portable_attn_gqa_m1 = build_compute_pipeline(
-            dt, 7, sizeof(PortableAttnGqaM1Push), kPortableAttnGqaM1Spv, kPortableAttnGqaM1Spv_size_bytes);
+            dt, 8, sizeof(PortableAttnGqaM1Push), kPortableAttnGqaM1Spv, kPortableAttnGqaM1Spv_size_bytes);
         cache.portable_attn_gqa_split_m1 = build_compute_pipeline(
-            dt, 6, sizeof(PortableAttnGqaSplitM1Push), kPortableAttnGqaSplitM1Spv, kPortableAttnGqaSplitM1Spv_size_bytes);
+            dt, 8, sizeof(PortableAttnGqaSplitM1Push), kPortableAttnGqaSplitM1Spv, kPortableAttnGqaSplitM1Spv_size_bytes);
         cache.portable_attn_gqa_reduce_m1 = build_compute_pipeline(
             dt, 3, sizeof(PortableAttnGqaReduceM1Push), kPortableAttnGqaReduceM1Spv, kPortableAttnGqaReduceM1Spv_size_bytes);
       }
@@ -1336,6 +1370,81 @@ DispatchPath run_exl3_moe_up_direct(const Exl3MoeUpDesc& desc,
             pipes.exl3_moe_pre_fwht_d8.dsl, pre_bindings, &pre_pc, sizeof(pre_pc),
             static_cast<std::uint32_t>(desc.hidden_size / 128), static_cast<std::uint32_t>(batch_k), 1u,
             /*barrier_before=*/(base_slot == 0));
+      }
+      if (desc.M >= 2 && nslots <= 64 && pipes.exl3_moe_up_u4.pipeline != VK_NULL_HANDLE) {
+        struct UniqueGroup {
+          int first_slot = 0;
+          int cnt = 0;
+          std::uint32_t slots[4] = {0, 0, 0, 0};
+        };
+        std::vector<UniqueGroup> groups;
+        groups.reserve(static_cast<std::size_t>(nslots));
+        for (int s = 0; s < nslots; ++s) {
+          const auto& cs = cslots[s];
+          int placed = -1;
+          for (int g = 0; g < static_cast<int>(groups.size()); ++g) {
+            const auto& gs = cslots[groups[g].first_slot];
+            if (groups[g].cnt < 2 && gs.info.buffer == cs.info.buffer &&
+                gs.info.offset == cs.info.offset && gs.codes_word_off == cs.codes_word_off) {
+              placed = g;
+              break;
+            }
+          }
+          if (placed >= 0) {
+            groups[placed].slots[groups[placed].cnt++] = static_cast<std::uint32_t>(s);
+          } else {
+            UniqueGroup ug;
+            ug.first_slot = s;
+            ug.cnt = 1;
+            ug.slots[0] = static_cast<std::uint32_t>(s);
+            groups.push_back(ug);
+          }
+        }
+        // Schedule highest-reuse groups first for better load balance.
+        std::stable_sort(groups.begin(), groups.end(),
+                         [](const UniqueGroup& a, const UniqueGroup& b) { return a.cnt > b.cnt; });
+        const int ng = static_cast<int>(groups.size());
+        for (int bg = 0; bg < ng; bg += 8) {
+          const int batch_k = std::min(8, ng - bg);
+          Exl3MoeUpU4Push up_pc{};
+          up_pc.flags = static_cast<std::uint32_t>(desc.bits) | (io_mode << 4u) |
+                        (static_cast<std::uint32_t>(batch_k) << 8u);
+          up_pc.hidden_size = static_cast<std::uint32_t>(desc.hidden_size);
+          up_pc.inter_size = static_cast<std::uint32_t>(desc.inter_size);
+          up_pc.gate_softcap = desc.gate_softcap;
+          up_pc.up_softcap = desc.up_softcap;
+          up_pc.xhat_word_off = xhat_s.extra_bytes / 4u;
+          up_pc.out_byte_off = out_s.extra_bytes;
+          VkDescriptorBufferInfo up_bindings[10];
+          up_bindings[0] = {xhat_s.buffer, xhat_s.offset, xhat_s.range};
+          up_bindings[1] = {out_s.buffer, out_s.offset, out_s.range};
+          for (int ls = 0; ls < 8; ++ls) {
+            if (ls < batch_k) {
+              const auto& ug = groups[bg + ls];
+              const auto& cs = cslots[ug.first_slot];
+              up_bindings[2 + ls] = cs.info;
+              up_pc.codes_word_off[ls] = cs.codes_word_off;
+              up_pc.rout_byte_off[ls] = cs.rout_byte_off;
+              const std::uint32_t s0 = ug.slots[0];
+              const std::uint32_t s1 = (ug.cnt > 1) ? ug.slots[1] : s0;
+              const std::uint32_t s2 = (ug.cnt > 2) ? ug.slots[2] : s0;
+              const std::uint32_t s3 = (ug.cnt > 3) ? ug.slots[3] : s0;
+              up_pc.slot_pack[ls] = (s0 & 63u) | ((s1 & 63u) << 6u) | ((s2 & 63u) << 12u) |
+                                    ((s3 & 63u) << 18u) | (static_cast<std::uint32_t>(ug.cnt) << 24u);
+            } else {
+              up_bindings[2 + ls] = dummy_idx;
+              up_pc.codes_word_off[ls] = 0u;
+              up_pc.rout_byte_off[ls] = 0u;
+              up_pc.slot_pack[ls] = 0u;
+            }
+          }
+          hal::vulkan_detail::dispatch_compute(
+              stream, pipes.exl3_moe_up_u4.pipeline, pipes.exl3_moe_up_u4.layout,
+              pipes.exl3_moe_up_u4.dsl, up_bindings, &up_pc, sizeof(up_pc),
+              static_cast<std::uint32_t>(desc.inter_size / 128), static_cast<std::uint32_t>(batch_k), 1u,
+              /*barrier_before=*/(bg == 0));
+        }
+        return DispatchPath::Native;
       }
       for (int base_slot = 0; base_slot < nslots; base_slot += 8) {
         const int batch_k = std::min(8, nslots - base_slot);
@@ -2162,6 +2271,9 @@ DispatchPath run_q4_row_gemv(const Q4RowGemvDesc& desc, const Q4RowGemvArgs& arg
   const int max_chunk_rows = std::max<int>(
       16, static_cast<int>((slice_limit / nib_row_bytes) & ~static_cast<std::size_t>(15)));
 
+  const bool use_m8 = (desc.M >= 2 && desc.output_dtype == DType::FP32 &&
+                       pipes.q4_row_gemm_m8.pipeline != VK_NULL_HANDLE);
+  bool first_dispatch = true;
   for (int r0 = 0; r0 < desc.rows; r0 += max_chunk_rows) {
     const int c_rows = std::min(max_chunk_rows, desc.rows - r0);
     const auto w_s = hal::vulkan_detail::resolve_buffer(
@@ -2175,32 +2287,74 @@ DispatchPath run_q4_row_gemv(const Q4RowGemvDesc& desc, const Q4RowGemvArgs& arg
       return run_q4_row_gemv_fallback(desc, args, stream);
     }
 
-    const Q4RowGemvPush pc{
-        static_cast<std::uint32_t>(desc.M),
-        static_cast<std::uint32_t>(c_rows),
-        static_cast<std::uint32_t>(desc.cols),
-        static_cast<std::uint32_t>(desc.x_stride),
-        static_cast<std::uint32_t>(desc.k_stride),
-        static_cast<std::uint32_t>(desc.y_stride),
-        static_cast<std::uint32_t>(desc.y_row_off + r0),
-        in_mode,
-        out_mode,
-        x_s.extra_bytes,
-        w_s.extra_bytes,
-        s_s.extra_bytes,
-        y_s.extra_bytes,
-    };
-    const VkDescriptorBufferInfo bindings[4] = {
-        {x_s.buffer, x_s.offset, x_s.range},
-        {w_s.buffer, w_s.offset, w_s.range},
-        {s_s.buffer, s_s.offset, s_s.range},
-        {y_s.buffer, y_s.offset, y_s.range},
-    };
-    const bool barrier_before = (!desc.concurrent_in_batch && r0 == 0);
-    hal::vulkan_detail::dispatch_compute(stream, pipes.q4_row_gemv_vec4.pipeline, pipes.q4_row_gemv_vec4.layout,
-                                         pipes.q4_row_gemv_vec4.dsl, bindings, &pc, sizeof(pc),
-                                         static_cast<std::uint32_t>((c_rows + 31) / 32),
-                                         static_cast<std::uint32_t>(desc.M), 1u, barrier_before);
+    if (use_m8) {
+      for (int m0 = 0; m0 < desc.M; m0 += 8) {
+        const int sub_m = std::min(8, desc.M - m0);
+        const auto xm_s = hal::vulkan_detail::resolve_buffer(
+            static_cast<const std::uint8_t*>(args.x) +
+                static_cast<std::size_t>(m0) * desc.x_stride * typed_elem_size(desc.input_dtype),
+            static_cast<std::size_t>(sub_m) * desc.x_stride * typed_elem_size(desc.input_dtype));
+        const auto ym_s = hal::vulkan_detail::resolve_buffer(
+            static_cast<std::uint8_t*>(args.y) +
+                static_cast<std::size_t>(m0) * desc.y_stride * sizeof(float),
+            static_cast<std::size_t>(sub_m) * desc.y_stride * sizeof(float));
+        const Q4RowGemvPush pc{
+            static_cast<std::uint32_t>(sub_m),
+            static_cast<std::uint32_t>(c_rows),
+            static_cast<std::uint32_t>(desc.cols),
+            static_cast<std::uint32_t>(desc.x_stride),
+            static_cast<std::uint32_t>(desc.k_stride),
+            static_cast<std::uint32_t>(desc.y_stride),
+            static_cast<std::uint32_t>(desc.y_row_off + r0),
+            in_mode,
+            out_mode,
+            xm_s.extra_bytes,
+            w_s.extra_bytes,
+            s_s.extra_bytes,
+            ym_s.extra_bytes,
+        };
+        const VkDescriptorBufferInfo bindings[4] = {
+            {xm_s.buffer, xm_s.offset, xm_s.range},
+            {w_s.buffer, w_s.offset, w_s.range},
+            {s_s.buffer, s_s.offset, s_s.range},
+            {ym_s.buffer, ym_s.offset, ym_s.range},
+        };
+        const bool barrier_before = (!desc.concurrent_in_batch && first_dispatch);
+        first_dispatch = false;
+        hal::vulkan_detail::dispatch_compute(stream, pipes.q4_row_gemm_m8.pipeline, pipes.q4_row_gemm_m8.layout,
+                                             pipes.q4_row_gemm_m8.dsl, bindings, &pc, sizeof(pc),
+                                             static_cast<std::uint32_t>((c_rows + 15) / 16),
+                                             1u, 1u, barrier_before);
+      }
+    } else {
+      const Q4RowGemvPush pc{
+          static_cast<std::uint32_t>(desc.M),
+          static_cast<std::uint32_t>(c_rows),
+          static_cast<std::uint32_t>(desc.cols),
+          static_cast<std::uint32_t>(desc.x_stride),
+          static_cast<std::uint32_t>(desc.k_stride),
+          static_cast<std::uint32_t>(desc.y_stride),
+          static_cast<std::uint32_t>(desc.y_row_off + r0),
+          in_mode,
+          out_mode,
+          x_s.extra_bytes,
+          w_s.extra_bytes,
+          s_s.extra_bytes,
+          y_s.extra_bytes,
+      };
+      const VkDescriptorBufferInfo bindings[4] = {
+          {x_s.buffer, x_s.offset, x_s.range},
+          {w_s.buffer, w_s.offset, w_s.range},
+          {s_s.buffer, s_s.offset, s_s.range},
+          {y_s.buffer, y_s.offset, y_s.range},
+      };
+      const bool barrier_before = (!desc.concurrent_in_batch && first_dispatch);
+      first_dispatch = false;
+      hal::vulkan_detail::dispatch_compute(stream, pipes.q4_row_gemv_vec4.pipeline, pipes.q4_row_gemv_vec4.layout,
+                                           pipes.q4_row_gemv_vec4.dsl, bindings, &pc, sizeof(pc),
+                                           static_cast<std::uint32_t>((c_rows + 31) / 32),
+                                           static_cast<std::uint32_t>(desc.M), 1u, barrier_before);
+    }
   }
   return DispatchPath::Native;
 }
@@ -2308,6 +2462,17 @@ void run_portable_attn_m1(const PortableAttnM1Args& args, hal::StreamHandle stre
   }
 
   // 3. Causal GQA online softmax + sink + sigmoid gate -> out_act
+  VkDescriptorBufferInfo heat_info = hal::vulkan_detail::scratch_zero_buffer_info();
+  std::uint32_t track_heat = 0u;
+  std::uint32_t heat_word_off = 0u;
+  if (args.is_full && args.thermal_heat_q8 != nullptr && args.thermal_max_pages > 0u) {
+    const auto h_s = hal::vulkan_detail::resolve_buffer(
+        args.thermal_heat_q8, static_cast<std::size_t>(args.thermal_max_pages) * sizeof(std::uint32_t));
+    heat_info = {h_s.buffer, h_s.offset, h_s.range};
+    track_heat = 1u;
+    heat_word_off = h_s.extra_bytes / 4u;
+  }
+
   // Use Split-KV FlashDecoding (32..64 full 64-lane waves) when pos >= 32 to saturate mobile GPU SPs.
   if (args.pos >= 32u && pipes.portable_attn_gqa_split_m1.pipeline != VK_NULL_HANDLE &&
       pipes.portable_attn_gqa_reduce_m1.pipeline != VK_NULL_HANDLE) {
@@ -2323,14 +2488,20 @@ void run_portable_attn_m1(const PortableAttnM1Args& args, hal::StreamHandle stre
         rpos_base,
         num_splits,
         part_s.extra_bytes / 4u,
+        proj_s.extra_bytes / 4u + args.sink_off,
+        track_heat,
+        args.thermal_max_pages,
+        heat_word_off,
     };
-    const VkDescriptorBufferInfo sb[6] = {
+    const VkDescriptorBufferInfo sb[8] = {
         {q_s.buffer, q_s.offset, q_s.range},
         {rel_s.buffer, rel_s.offset, rel_s.range},
         {kc_s.buffer, kc_s.offset, kc_s.range},
         {vc_s.buffer, vc_s.offset, vc_s.range},
         rpos_info,
         {part_s.buffer, part_s.offset, part_s.range},
+        {proj_s.buffer, proj_s.offset, proj_s.range},
+        heat_info,
     };
     hal::vulkan_detail::dispatch_compute(stream, pipes.portable_attn_gqa_split_m1.pipeline,
                                          pipes.portable_attn_gqa_split_m1.layout,
@@ -2363,8 +2534,11 @@ void run_portable_attn_m1(const PortableAttnM1Args& args, hal::StreamHandle stre
         rpos_base,
         proj_s.extra_bytes / 4u + args.gate_off,
         proj_s.extra_bytes / 4u + args.sink_off,
+        track_heat,
+        args.thermal_max_pages,
+        heat_word_off,
     };
-    const VkDescriptorBufferInfo b[7] = {
+    const VkDescriptorBufferInfo b[8] = {
         {q_s.buffer, q_s.offset, q_s.range},
         {rel_s.buffer, rel_s.offset, rel_s.range},
         {proj_s.buffer, proj_s.offset, proj_s.range},
@@ -2372,6 +2546,7 @@ void run_portable_attn_m1(const PortableAttnM1Args& args, hal::StreamHandle stre
         {vc_s.buffer, vc_s.offset, vc_s.range},
         rpos_info,
         {out_s.buffer, out_s.offset, out_s.range},
+        heat_info,
     };
     hal::vulkan_detail::dispatch_compute(stream, pipes.portable_attn_gqa_m1.pipeline,
                                          pipes.portable_attn_gqa_m1.layout,

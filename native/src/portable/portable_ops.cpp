@@ -616,7 +616,11 @@ void portable_attn_step(const PortableLayerWeights& layer,
                         std::uint16_t* out_act,
                         int num_threads,
                         ParallelForFn pfor,
-                        void* pfor_ctx) {
+                        void* pfor_ctx,
+                        float* thermal_heat,
+                        int thermal_max_pages,
+                        int thermal_qpos_min,
+                        int thermal_qpos_max) {
   const bool full = layer.full;
   const int full_slot = full ? st.full_slot(visit_idx) : -1;
   const int ring_idx = full ? -1 : model::RING_INDEX[visit_idx];
@@ -824,6 +828,15 @@ void portable_attn_step(const PortableLayerWeights& layer,
   std::uint16_t* vring_base = full ? nullptr : st.v_ring_at(ring_idx);
   std::int64_t* rpos = full ? nullptr : st.ring_pos_at(ring_idx);
 
+  const bool do_heat = (full && thermal_heat != nullptr && thermal_max_pages > 0 &&
+                        (pos0 + M - 1) >= thermal_qpos_min &&
+                        (thermal_qpos_max < 0 || pos0 <= thermal_qpos_max));
+  std::vector<float> per_head_heat;
+  if (do_heat) {
+    per_head_heat.assign(static_cast<std::size_t>(HKV) * static_cast<std::size_t>(thermal_max_pages), 0.0f);
+  }
+  constexpr float kLog2e = 1.4426950408889634f;
+
   auto run_kv_head_token_range = [&](int m_beg, int m_end, int g0, int g1) {
     float k_buf[D];
     float v_buf[D];
@@ -842,6 +855,7 @@ void portable_attn_step(const PortableLayerWeights& layer,
       const float* qm = q_data + static_cast<std::size_t>(m) * HQ * D;
       const float* rlm = rel_data + static_cast<std::size_t>(m) * HQ * EXT;
       std::uint16_t* out_m = out_act + static_cast<std::size_t>(m) * HQ * D;
+      const bool track_this_tok = do_heat && (p >= thermal_qpos_min) && (thermal_qpos_max < 0 || p <= thermal_qpos_max);
 
       for (int g = g0; g < g1; ++g) {
         float row_max[GQA];
@@ -852,15 +866,23 @@ void portable_attn_step(const PortableLayerWeights& layer,
           row_sum[qi] = 0.0f;
           std::fill(acc[qi], acc[qi] + D, 0.0f);
         }
+        float* g_heat = track_this_tok
+                            ? (per_head_heat.data() + static_cast<std::size_t>(g) * static_cast<std::size_t>(thermal_max_pages))
+                            : nullptr;
 
-        auto accum_kv = [&](int d_dist) {
+        auto accum_kv = [&](int kp, int d_dist) {
           const float* rk = k_buf;
           const float* rv = v_buf;
+          float rel_max = kNegInf;
           for (int qi = 0; qi < GQA; ++qi) {
             const int h = g * GQA + qi;
             const float* qh = qm + h * D;
             float s = dot_f32(qh, rk, D) * kInvSqrtD;
             if (d_dist < EXT) s += rlm[h * EXT + d_dist];
+            if (g_heat != nullptr) {
+              const float r = (s - psink[h]) * kLog2e;
+              if (r > rel_max) rel_max = r;
+            }
             if (s > row_max[qi]) {
               const float alpha = std::exp(row_max[qi] - s);
               row_sum[qi] *= alpha;
@@ -870,6 +892,12 @@ void portable_attn_step(const PortableLayerWeights& layer,
             const float w = std::exp(s - row_max[qi]);
             row_sum[qi] += w;
             axpy_f32(acc[qi], w, rv, D);
+          }
+          if (g_heat != nullptr && rel_max > -12.0f) {
+            const int pg = kp >> 4;
+            if (pg >= 0 && pg < thermal_max_pages) {
+              g_heat[pg] += std::exp2(std::min(8.0f, rel_max));
+            }
           }
         };
 
@@ -883,22 +911,27 @@ void portable_attn_step(const PortableLayerWeights& layer,
                 k_buf[d] = lut[kr[d]];
                 v_buf[d] = lut[vr[d]];
               }
-              accum_kv(p - kp);
+              accum_kv(kp, p - kp);
             } else if (st.kv_format == PortableKvFormat::Q4_0) {
               dequantize_q4_0_kv_row(kfull_base + off, full_k_row.data());
               dequantize_q4_0_kv_row(vfull_base + off, full_v_row.data());
               std::memcpy(k_buf, full_k_row.data() + g * D, D * sizeof(float));
               std::memcpy(v_buf, full_v_row.data() + g * D, D * sizeof(float));
-              accum_kv(p - kp);
+              accum_kv(kp, p - kp);
             } else {
               const auto* kr = reinterpret_cast<const std::uint16_t*>(kfull_base + off) + g * D;
               const auto* vr = reinterpret_cast<const std::uint16_t*>(vfull_base + off) + g * D;
               const int d_dist = p - kp;
+              float rel_max = kNegInf;
               for (int qi = 0; qi < GQA; ++qi) {
                 const int h = g * GQA + qi;
                 const float* qh = qm + h * D;
                 float s = dot_act_f32(kr, qh, D) * kInvSqrtD;
                 if (d_dist < EXT) s += rlm[h * EXT + d_dist];
+                if (g_heat != nullptr) {
+                  const float r = (s - psink[h]) * kLog2e;
+                  if (r > rel_max) rel_max = r;
+                }
                 if (s > row_max[qi]) {
                   const float alpha = std::exp(row_max[qi] - s);
                   row_sum[qi] *= alpha;
@@ -908,6 +941,12 @@ void portable_attn_step(const PortableLayerWeights& layer,
                 const float w = std::exp(s - row_max[qi]);
                 row_sum[qi] += w;
                 axpy_act_f32(acc[qi], w, vr, D);
+              }
+              if (g_heat != nullptr && rel_max > -12.0f) {
+                const int pg = kp >> 4;
+                if (pg >= 0 && pg < thermal_max_pages) {
+                  g_heat[pg] += std::exp2(std::min(8.0f, rel_max));
+                }
               }
             }
           }
@@ -985,6 +1024,14 @@ void portable_attn_step(const PortableLayerWeights& layer,
         workers.push_back(std::async(std::launch::async, [&, g0, g1]() { run_kv_head_token_range(0, M, g0, g1); }));
       }
       for (auto& w : workers) w.get();
+    }
+    if (do_heat) {
+      for (int g = 0; g < HKV; ++g) {
+        const float* src = per_head_heat.data() + static_cast<std::size_t>(g) * static_cast<std::size_t>(thermal_max_pages);
+        for (int pg = 0; pg < thermal_max_pages; ++pg) {
+          thermal_heat[pg] += src[pg];
+        }
+      }
     }
   } else {
     for (int m = 0; m < M; ++m) {

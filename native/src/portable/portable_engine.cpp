@@ -1364,6 +1364,8 @@ PortableState PortableEngine::make_state(int max_ctx_override) const {
   st.conv_attn.assign(static_cast<std::size_t>(model::NUM_VISITS) * 3 * H, 0.0f);
   st.conv_mlp.assign(static_cast<std::size_t>(model::NUM_VISITS) * 3 * H, 0.0f);
   st.last_logits.assign(static_cast<std::size_t>(weights_.unpadded_vocab_size), 0.0f);
+  st.thermal_heat.assign(static_cast<std::size_t>((mctx + PortableState::kThermalPage - 1) / PortableState::kThermalPage), 0.0f);
+  st.thermal_min_qpos = 0;
   return st;
 }
 
@@ -1462,7 +1464,8 @@ void PortableEngine::run_layer_moe(int layer_idx,
                                    const float* router_wts,
                                    PortableState& st,
                                    float* y2_f32,
-                                   StageTimings* timings) {
+                                   StageTimings* timings,
+                                   float* hist_mlp_out) {
   auto elapsed_ms = [](std::chrono::steady_clock::time_point t0) -> double {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   };
@@ -1553,6 +1556,7 @@ void PortableEngine::run_layer_moe(int layer_idx,
       ensure(d_moe_wts_, wts_bytes);
       ensure(d_moe_act_, act_bytes);
       ensure(d_moe_out_, out_bytes);
+      if (hist_mlp_out) ensure(d_moe_hist_, out_bytes);
 
       std::memcpy(d_moe_x_.p, xm_act + static_cast<std::size_t>(m0) * H, x_bytes);
       d_moe_x_.flush_host_writes(x_bytes);
@@ -1598,11 +1602,17 @@ void PortableEngine::run_layer_moe(int layer_idx,
       ops::run_exl3_moe_down_direct(dn_d, d_moe_act_.p, static_cast<const float*>(d_moe_wts_.p), w2_slices,
                                     static_cast<const float*>(conv_w_ptr),
                                     static_cast<float*>(d_moe_conv_state_.p),
-                                    static_cast<float*>(d_moe_out_.p), nullptr, stream_.handle());
+                                    static_cast<float*>(d_moe_out_.p),
+                                    hist_mlp_out ? static_cast<float*>(d_moe_hist_.p) : nullptr,
+                                    stream_.handle());
       stream_.synchronize();
 
       d_moe_out_.invalidate_host_reads(out_bytes);
       std::memcpy(y2_f32 + static_cast<std::size_t>(m0) * H, d_moe_out_.p, out_bytes);
+      if (hist_mlp_out) {
+        d_moe_hist_.invalidate_host_reads(out_bytes);
+        std::memcpy(hist_mlp_out + static_cast<std::size_t>(m0) * H, d_moe_hist_.p, out_bytes);
+      }
       if (timings) timings->moe_gpu_ms += elapsed_ms(t_gpu0);
       continue;
     }
@@ -1620,6 +1630,7 @@ void PortableEngine::run_layer_moe(int layer_idx,
     ensure(d_moe_wts_, static_cast<std::size_t>(nslots) * sizeof(float));
     ensure(d_moe_act_, static_cast<std::size_t>(nslots) * I * sizeof(std::uint16_t));
     ensure(d_moe_out_, static_cast<std::size_t>(sub_m) * H * sizeof(float));
+    if (hist_mlp_out) ensure(d_moe_hist_, static_cast<std::size_t>(sub_m) * H * sizeof(float));
     ensure(d_moe_w13_codes_, static_cast<std::size_t>(U) * w13_cstride);
     ensure(d_moe_w13_rin_, static_cast<std::size_t>(U) * w13_rin_stride);
     ensure(d_moe_w13_rout_, static_cast<std::size_t>(U) * w13_rout_stride);
@@ -1682,11 +1693,15 @@ void PortableEngine::run_layer_moe(int layer_idx,
                               static_cast<const float*>(conv_w_ptr),
                               static_cast<float*>(d_moe_conv_state_.p),
                               static_cast<float*>(d_moe_out_.p),
-                              nullptr};
+                              hist_mlp_out ? static_cast<float*>(d_moe_hist_.p) : nullptr};
     ops::run_exl3_moe_down(dn_d, dn_a, stream_.handle());
     stream_.synchronize();
 
     d_moe_out_.copy_to_host(y2_f32 + static_cast<std::size_t>(m0) * H, static_cast<std::size_t>(sub_m) * H * sizeof(float));
+    if (hist_mlp_out) {
+      d_moe_hist_.copy_to_host(hist_mlp_out + static_cast<std::size_t>(m0) * H,
+                               static_cast<std::size_t>(sub_m) * H * sizeof(float));
+    }
     if (timings) timings->moe_gpu_ms += elapsed_ms(t_gpu0);
   }
   const auto t_tail = std::chrono::steady_clock::now();
@@ -1700,7 +1715,8 @@ bool PortableEngine::run_tokens(PortableState& st,
                                 int pos0,
                                 float* out_last_logits,
                                 const std::atomic<bool>* cancel_flag,
-                                StageTimings* timings) {
+                                StageTimings* timings,
+                                const SpecRunOptions* spec_opts) {
   auto elapsed_ms = [](std::chrono::steady_clock::time_point t0) -> double {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   };
@@ -1716,6 +1732,44 @@ bool PortableEngine::run_tokens(PortableState& st,
   }
   if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
     return false;
+  }
+
+  constexpr std::array<int, 3> kTapVisits = {5, 23, 41};
+  const bool want_all_logits = (spec_opts != nullptr && spec_opts->out_all_logits != nullptr);
+  const bool want_taps = (spec_opts != nullptr && spec_opts->out_taps_act != nullptr);
+  const bool want_snap = (spec_opts != nullptr && spec_opts->snapshot != nullptr);
+  const bool want_heat = (spec_opts != nullptr && spec_opts->track_thermal_heat && !st.thermal_heat.empty());
+
+  if (want_snap) {
+    PortableVerifySnapshot& snap = *spec_opts->snapshot;
+    snap.pos0 = pos0;
+    snap.M = M;
+    snap.gpu_resident = false;
+    snap.orig_conv_k = st.conv_k;
+    snap.orig_conv_v = st.conv_v;
+    snap.orig_conv_attn = st.conv_attn;
+    snap.orig_conv_mlp = st.conv_mlp;
+    snap.orig_ring_k.resize(static_cast<std::size_t>(model::NUM_SLIDING_VISITS) * M * model::KV_DIM);
+    snap.orig_ring_v.resize(static_cast<std::size_t>(model::NUM_SLIDING_VISITS) * M * model::KV_DIM);
+    snap.orig_ring_pos.resize(static_cast<std::size_t>(model::NUM_SLIDING_VISITS) * M);
+    for (int r = 0; r < model::NUM_SLIDING_VISITS; ++r) {
+      const std::uint16_t* rk = st.k_ring_at(r);
+      const std::uint16_t* rv = st.v_ring_at(r);
+      const std::int64_t* rp = st.ring_pos_at(r);
+      for (int m = 0; m < M; ++m) {
+        const int slot = (pos0 + m) % model::WINDOW;
+        const std::size_t dst_off = (static_cast<std::size_t>(r) * M + m) * model::KV_DIM;
+        std::memcpy(snap.orig_ring_k.data() + dst_off, rk + static_cast<std::size_t>(slot) * model::KV_DIM,
+                    static_cast<std::size_t>(model::KV_DIM) * sizeof(std::uint16_t));
+        std::memcpy(snap.orig_ring_v.data() + dst_off, rv + static_cast<std::size_t>(slot) * model::KV_DIM,
+                    static_cast<std::size_t>(model::KV_DIM) * sizeof(std::uint16_t));
+        snap.orig_ring_pos[static_cast<std::size_t>(r) * M + m] = rp[slot];
+      }
+    }
+    snap.hist_k.resize(static_cast<std::size_t>(model::NUM_VISITS) * M * model::KV_DIM);
+    snap.hist_v.resize(static_cast<std::size_t>(model::NUM_VISITS) * M * model::KV_DIM);
+    snap.hist_attn.resize(static_cast<std::size_t>(model::NUM_VISITS) * M * H);
+    snap.hist_mlp.resize(static_cast<std::size_t>(model::NUM_VISITS) * M * H);
   }
 
   scratch_.ensure(M, weights_.unpadded_vocab_size);
@@ -1741,17 +1795,19 @@ bool PortableEngine::run_tokens(PortableState& st,
 
   // 1. Embedding + RMSNorm
   const auto t_emb0 = std::chrono::steady_clock::now();
-  if (weights_.embed_is_q4 && M == 1) {
-    // M==1 decode fast path: decode 1,296 B Q4_0 row + RMSNorm on CPU (~4 us) instead of a GPU sync (~1.9 ms).
-    const std::uint8_t* row_q4 =
-        weights_.embed_q4.data() + static_cast<std::size_t>(tokens[0]) * model::EMBED_Q4_ROW_BYTES;
-    float* dst = B0.data();
-    ops::decode_q4_0_row(row_q4, H, dst);
-    float ss = 0.0f;
-    for (int c = 0; c < H; ++c) ss += dst[c] * dst[c];
-    const float rinv = 1.0f / std::sqrt(ss / static_cast<float>(H) + model::EPS);
-    for (int c = 0; c < H; ++c) {
-      dst[c] = detail::act_round(dst[c] * rinv * weights_.embed_norm[c]);
+  if (weights_.embed_is_q4 && M <= 8) {
+    // M<=8 fast path: decode M x 1,296 B Q4_0 rows + RMSNorm on CPU (~4-30 us, bit-identical to M==1).
+    for (int m = 0; m < M; ++m) {
+      const std::uint8_t* row_q4 =
+          weights_.embed_q4.data() + static_cast<std::size_t>(tokens[m]) * model::EMBED_Q4_ROW_BYTES;
+      float* dst = B0.data() + static_cast<std::size_t>(m) * H;
+      ops::decode_q4_0_row(row_q4, H, dst);
+      float ss = 0.0f;
+      for (int c = 0; c < H; ++c) ss += dst[c] * dst[c];
+      const float rinv = 1.0f / std::sqrt(ss / static_cast<float>(H) + model::EPS);
+      for (int c = 0; c < H; ++c) {
+        dst[c] = detail::act_round(dst[c] * rinv * weights_.embed_norm[c]);
+      }
     }
   } else if (weights_.embed_is_q4) {
     std::vector<std::uint8_t> gathered_q4(static_cast<std::size_t>(M) * model::EMBED_Q4_ROW_BYTES);
@@ -1807,12 +1863,26 @@ bool PortableEngine::run_tokens(PortableState& st,
     pfor_ctx = backing_->pool.get();
   }
 
-  // Track 2 Iter 4: M==1 fused GPU-resident decode path (cuts 48 sync fences/tok + moves
-  // sconv/mix/message_gates/router onto Vulkan GPU, zero host ping-pong between MoE and wproj).
-  const bool can_gpu_m1 = [&]() {
-    if (M != 1 || d_state_f32_.bytes == 0 || weights_.layers.size() != static_cast<std::size_t>(model::LAYERS)) {
+  // Fused GPU-resident path for M == 1..8 (decode, speculative M=8 verify, and M<=8 prefill chunks):
+  // executes identical Vulkan shaders as M==1 (0-ULP parity) while batching dense Q4 GEMM (q4_row_gemm_m8,
+  // 8x weight reuse) and unique-expert deduplicated EXL3 MoE with only 1 sync fence per visit.
+  const bool use_gpu_attn_avail = [&]() {
+    if (!ops::has_portable_attn_m1_gpu_ops() || d_attn_q_.bytes == 0) return false;
+    if (st.kv_format != PortableKvFormat::Fp8 && st.kv_format != PortableKvFormat::Act) return false;
+    for (const auto& lw : weights_.layers) {
+      if (lw.d_q_scale.bytes == 0 || lw.d_r_scale.bytes == 0 || lw.d_rel_proj_rounded.bytes == 0 ||
+          lw.d_k_cw.bytes == 0 || lw.d_v_cw.bytes == 0) {
+        return false;
+      }
+    }
+    return true;
+  }();
+
+  const bool can_gpu_fast = [&]() {
+    if (M < 1 || M > 8 || d_state_f32_.bytes == 0 || weights_.layers.size() != static_cast<std::size_t>(model::LAYERS)) {
       return false;
     }
+    if (M > 1 && !use_gpu_attn_avail) return false;
     if (weights_.unembed_slabs.empty() || d_final_query_.bytes == 0 || d_final_norm_.bytes == 0) return false;
     int slab_rows = 0;
     for (const auto& slab : weights_.unembed_slabs) {
@@ -1845,7 +1915,7 @@ bool PortableEngine::run_tokens(PortableState& st,
     return true;
   }();
 
-  if (can_gpu_m1) {
+  if (can_gpu_fast) {
     constexpr std::uint32_t kSlotB0 = 0;
     constexpr std::uint32_t kSlotB1 = 1;
     constexpr std::uint32_t kSlotB2_0 = 2;
@@ -1858,29 +1928,37 @@ bool PortableEngine::run_tokens(PortableState& st,
     constexpr std::uint32_t kSlotMsg0 = 15;
     constexpr std::uint32_t kSlotMixM = 19;
     constexpr std::uint32_t kNullSlot = 0xffffffffu;
+    constexpr std::size_t kStateStrideF32 = 20u * H;
 
     auto ensure_buf = [](DeviceBuffer& db, std::size_t need) {
       if (db.bytes < need) db = DeviceBuffer(need);
     };
     const int V = weights_.unpadded_vocab_size;
     const int top_k = std::min(model::TOP_K, weights_.num_experts);
-    ensure_buf(d_x_act_, std::max<std::size_t>(3u * H, 3072u) * sizeof(std::uint16_t));
-    ensure_buf(d_y_f32_, static_cast<std::size_t>(std::max(V, model::PROJ_ROWS_FULL)) * sizeof(float));
-    ensure_buf(d_moe_x_, static_cast<std::size_t>(H) * sizeof(std::uint16_t));
-    ensure_buf(d_moe_wts_, static_cast<std::size_t>(top_k) * sizeof(float));
-    ensure_buf(d_moe_act_, static_cast<std::size_t>(top_k) * I * sizeof(std::uint16_t));
+    const std::size_t sb_stride = static_cast<std::size_t>(std::max(256, weights_.num_experts)) * 2u;
+    ensure_buf(d_state_f32_, static_cast<std::size_t>(M) * kStateStrideF32 * sizeof(float));
+    ensure_buf(d_x_act_, (static_cast<std::size_t>(M) * 3u + 3u) * H * sizeof(std::uint16_t));
+    ensure_buf(d_attn_out_, static_cast<std::size_t>(M) * 3072u * sizeof(std::uint16_t));
+    const std::size_t max_y_rows = static_cast<std::size_t>(want_all_logits ? M : 1) * static_cast<std::size_t>(V);
+    const std::size_t max_p_rows = static_cast<std::size_t>(M) * static_cast<std::size_t>(model::PROJ_ROWS_FULL);
+    ensure_buf(d_y_f32_, std::max(max_y_rows, max_p_rows) * sizeof(float));
+    ensure_buf(d_router_sb_, static_cast<std::size_t>(M) * sb_stride * sizeof(float));
+    ensure_buf(d_moe_x_, static_cast<std::size_t>(M) * H * sizeof(std::uint16_t));
+    ensure_buf(d_moe_wts_, static_cast<std::size_t>(M) * top_k * sizeof(float));
+    ensure_buf(d_moe_act_, static_cast<std::size_t>(M) * top_k * I * sizeof(std::uint16_t));
+    if (M > 1) ensure_buf(d_moe_out_, static_cast<std::size_t>(M) * H * sizeof(float));
+    if (want_taps) ensure_buf(d_taps_f32_, static_cast<std::size_t>(M) * 3u * H * sizeof(float));
+    if (want_snap) {
+      ensure_buf(d_hist_k_, static_cast<std::size_t>(model::NUM_VISITS) * M * model::KV_DIM * sizeof(float));
+      ensure_buf(d_hist_v_, static_cast<std::size_t>(model::NUM_VISITS) * M * model::KV_DIM * sizeof(float));
+      ensure_buf(d_hist_attn_, static_cast<std::size_t>(model::NUM_VISITS) * M * H * sizeof(float));
+      ensure_buf(d_hist_mlp_, static_cast<std::size_t>(model::NUM_VISITS) * M * H * sizeof(float));
+    }
+    if (want_heat) {
+      ensure_buf(d_thermal_heat_q8_, st.thermal_heat.size() * sizeof(std::uint32_t));
+    }
 
-    const bool use_gpu_attn = [&]() {
-      if (!ops::has_portable_attn_m1_gpu_ops() || d_attn_q_.bytes == 0) return false;
-      if (st.kv_format != PortableKvFormat::Fp8 && st.kv_format != PortableKvFormat::Act) return false;
-      for (const auto& lw : weights_.layers) {
-        if (lw.d_q_scale.bytes == 0 || lw.d_r_scale.bytes == 0 || lw.d_rel_proj_rounded.bytes == 0 ||
-            lw.d_k_cw.bytes == 0 || lw.d_v_cw.bytes == 0) {
-          return false;
-        }
-      }
-      return true;
-    }();
+    const bool use_gpu_attn = use_gpu_attn_avail;
     if (!use_gpu_attn) {
       gpu_kv_owner_ = nullptr;
       gpu_kv_next_pos_ = -1;
@@ -1889,10 +1967,15 @@ bool PortableEngine::run_tokens(PortableState& st,
                              gpu_kv_max_ctx_ == st.max_ctx && gpu_kv_full_slots_ == st.num_full_slots() &&
                              gpu_kv_format_ == st.kv_format;
 
-    // Seed B0 + conv states (and GPU KV prefix on first M==1 token after prefill/reset).
+    // Seed B0 for each token m + conv states (and GPU KV prefix on first GPU call after prefill/reset).
     const auto t_init0 = std::chrono::steady_clock::now();
-    std::memcpy(d_state_f32_.p, B0.data(), static_cast<std::size_t>(H) * sizeof(float));
-    d_state_f32_.flush_host_writes(static_cast<std::size_t>(H) * sizeof(float));
+    auto* state_f32_p = static_cast<float*>(d_state_f32_.p);
+    for (int m = 0; m < M; ++m) {
+      const std::size_t off_f = static_cast<std::size_t>(m) * kStateStrideF32;
+      std::memcpy(state_f32_p + off_f, B0.data() + static_cast<std::size_t>(m) * H,
+                  static_cast<std::size_t>(H) * sizeof(float));
+      d_state_f32_.flush_host_writes(static_cast<std::size_t>(H) * sizeof(float), off_f * sizeof(float));
+    }
     const std::size_t conv_all_bytes = static_cast<std::size_t>(model::NUM_VISITS) * 3u * H * sizeof(float);
     const std::size_t conv_kv_bytes = static_cast<std::size_t>(model::NUM_VISITS) * 3u * model::KV_DIM * sizeof(float);
     if (!gpu_kv_warm) {
@@ -1949,6 +2032,9 @@ bool PortableEngine::run_tokens(PortableState& st,
         gpu_kv_full_slots_ = st.num_full_slots();
         gpu_kv_format_ = st.kv_format;
       }
+      if (want_heat) {
+        hal::memset_async(d_thermal_heat_q8_.p, 0, st.thermal_heat.size() * sizeof(std::uint32_t), stream_.handle());
+      }
     }
     if (timings) timings->misc_ms += elapsed_ms(t_init0);
 
@@ -1998,14 +2084,14 @@ bool PortableEngine::run_tokens(PortableState& st,
       return 4u;
     };
 
-    auto enqueue_dense_m1 = [&](const PortableDenseMatrix& mat, const void* x_ptr, int y_stride, int y_row_off,
-                                bool concurrent_in_batch) {
+    auto enqueue_dense_gpu = [&](const PortableDenseMatrix& mat, const void* x_ptr, int m_cnt, int x_stride,
+                                 int y_stride, int y_row_off, bool concurrent_in_batch) {
       if (mat.is_q4) {
         ops::Q4RowGemvDesc desc;
-        desc.M = 1;
+        desc.M = m_cnt;
         desc.rows = mat.rows;
         desc.cols = mat.cols;
-        desc.x_stride = mat.cols;
+        desc.x_stride = x_stride;
         desc.k_stride = mat.cols;
         desc.y_stride = y_stride;
         desc.y_row_off = y_row_off;
@@ -2018,10 +2104,10 @@ bool PortableEngine::run_tokens(PortableState& st,
         ops::run_q4_row_gemv(desc, args, stream_.handle());
       } else {
         ops::Fp8RowGemvDesc desc;
-        desc.M = 1;
+        desc.M = m_cnt;
         desc.rows = mat.rows;
         desc.cols = mat.cols;
-        desc.x_stride = mat.cols;
+        desc.x_stride = x_stride;
         desc.k_stride = mat.cols;
         desc.y_stride = y_stride;
         desc.y_row_off = y_row_off;
@@ -2035,7 +2121,7 @@ bool PortableEngine::run_tokens(PortableState& st,
       }
     };
 
-    auto* state_f32_p = static_cast<float*>(d_state_f32_.p);
+    int tap_idx = 0;
 
     for (int v = 0; v < model::NUM_VISITS; ++v) {
       if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
@@ -2047,58 +2133,64 @@ bool PortableEngine::run_tokens(PortableState& st,
         return false;
       }
 
-      // GPU Batch 1: [MoE(v-1) already queued] -> msgs/attn_mix/qkv_gates -> wproj(v) -> SYNC #1
+      // GPU Batch 1: [MoE(v-1) already queued] -> msgs/attn_mix/qkv_gates -> wproj(v) -> attn(v)
       const auto t_b1 = std::chrono::steady_clock::now();
       const int l = model::VISITS[v].layer;
       const int p = model::VISITS[v].pass;
       const PortableLayerWeights& lw = weights_.layers[l];
       const bool use_msgs = lw.loop && p > 0;
       const bool boundary = (l % model::BLOCK == 0);
+      const bool single = !lw.full && !use_msgs;
+      const int x_tok_stride = single ? H : (3 * H);
       std::uint32_t blk_slots[4] = {0, 0, 0, 0};
       const std::uint32_t nblocks = fill_block_slots(l, p, blk_slots);
 
       std::uint32_t hid_slot = kSlotHid;
       std::uint32_t base_slot = kSlotPart;
-      std::uint32_t write_slot = kSlotY2;
+      std::uint32_t write_slot_v = kSlotY2;
       if (v == 0) {
         hid_slot = kSlotB0;
         base_slot = kSlotB0;
-        write_slot = kNullSlot;
+        write_slot_v = kNullSlot;
       } else if (l == model::LOOP_START && p > 0) {
         hid_slot = kSlotB1;
         base_slot = kSlotB1;
-        write_slot = kNullSlot;
+        write_slot_v = kNullSlot;
       } else {
         hid_slot = (l == 6) ? kSlotB1
                             : (l == 12) ? (kSlotB2_0 + static_cast<std::uint32_t>(p))
                                         : (l == 18) ? (kSlotE_0 + 2u) : kSlotHid;
         base_slot = kSlotPart;
-        write_slot = kSlotY2;
-      }
-
-      if (use_msgs) {
-        const int i = l - model::LOOP_START;
-        ops::PortableMixM1Args ma;
-        ma.state_f32 = state_f32_p;
-        ma.queries = static_cast<const float*>(d_message_queries_.p) + static_cast<std::size_t>(i) * 4u * H;
-        ma.nblocks = 1u;
-        ma.blk[0] = kSlotB2_0 + static_cast<std::uint32_t>(p - 1);
-        ma.base_slot = (i == 0) ? kSlotPart : (kSlotE_0 + static_cast<std::uint32_t>(p - 1));
-        ma.write_slot = (i == 0) ? kSlotY2 : kNullSlot;
-        ma.partial_slot = (i == 0) ? (kSlotE_0 + static_cast<std::uint32_t>(p - 1)) : kNullSlot;
-        ma.Q = 4u;
-        ma.skip = false;
-        ma.out_f32_slot = kSlotMsg0;
-        ma.act_dtype = kActDType;
-        ops::run_portable_mix_m1(ma, stream_.handle());
-        if (i == 0) write_slot = kNullSlot;
+        write_slot_v = kSlotY2;
       }
 
       const std::uint32_t nq = lw.attn_query.empty() ? 1u : static_cast<std::uint32_t>(lw.attn_query.size() / H);
       const std::uint32_t partial_slot = (hid_slot != base_slot) ? hid_slot : kNullSlot;
-      {
+
+      for (int m = 0; m < M; ++m) {
+        float* st_m = state_f32_p + static_cast<std::size_t>(m) * kStateStrideF32;
+        std::uint32_t write_slot = write_slot_v;
+        if (use_msgs) {
+          const int i = l - model::LOOP_START;
+          ops::PortableMixM1Args ma;
+          ma.state_f32 = st_m;
+          ma.queries = static_cast<const float*>(d_message_queries_.p) + static_cast<std::size_t>(i) * 4u * H;
+          ma.nblocks = 1u;
+          ma.blk[0] = kSlotB2_0 + static_cast<std::uint32_t>(p - 1);
+          ma.base_slot = (i == 0) ? kSlotPart : (kSlotE_0 + static_cast<std::uint32_t>(p - 1));
+          ma.write_slot = (i == 0) ? kSlotY2 : kNullSlot;
+          ma.partial_slot = (i == 0) ? (kSlotE_0 + static_cast<std::uint32_t>(p - 1)) : kNullSlot;
+          ma.Q = 4u;
+          ma.skip = false;
+          ma.out_f32_slot = kSlotMsg0;
+          ma.act_dtype = kActDType;
+          ops::run_portable_mix_m1(ma, stream_.handle());
+          if (i == 0) write_slot = kNullSlot;
+        }
+
+        void* x_m_dst = static_cast<std::uint16_t*>(d_x_act_.p) + static_cast<std::size_t>(m) * x_tok_stride;
         ops::PortableMixM1Args aa;
-        aa.state_f32 = state_f32_p;
+        aa.state_f32 = st_m;
         aa.nblocks = nblocks;
         for (std::uint32_t i = 0; i < nblocks; ++i) aa.blk[i] = blk_slots[i];
         aa.base_slot = base_slot;
@@ -2113,7 +2205,7 @@ bool PortableEngine::run_tokens(PortableState& st,
           ops::run_portable_mix_m1(aa, stream_.handle());
 
           ops::PortableMsgGatesM1Args ga;
-          ga.state_f32 = state_f32_p;
+          ga.state_f32 = st_m;
           ga.h_slot = kSlotMixF0;
           ga.h_shared = !lw.full;
           ga.msg_slot = kSlotMsg0;
@@ -2126,22 +2218,31 @@ bool PortableEngine::run_tokens(PortableState& st,
           ga.scratch_cat = static_cast<float*>(d_gate_cat_.p);
           ga.scratch_g = static_cast<float*>(d_gate_g_.p);
           ga.scratch_gated = static_cast<float*>(d_gate_gated_.p);
-          ga.out_act = d_x_act_.p;
+          ga.out_act = x_m_dst;
           ops::run_portable_msg_gates_m1(ga, stream_.handle());
         } else {
           aa.queries = (l > 0 && lw.d_attn_query.bytes > 0) ? static_cast<const float*>(lw.d_attn_query.p) : nullptr;
           aa.Q = (l > 0) ? nq : 1u;
           aa.skip = (nblocks == 0u && aa.Q == 1u && aa.queries == nullptr);
           aa.norm_w = static_cast<const float*>(lw.d_attn_norm_mix.p);
-          aa.out_act = d_x_act_.p;
+          aa.out_act = x_m_dst;
           ops::run_portable_mix_m1(aa, stream_.handle());
         }
       }
 
+      if (want_taps && tap_idx < 3 && v == kTapVisits[tap_idx]) {
+        hal::memcpy_d2d_strided_async(
+            static_cast<float*>(d_taps_f32_.p) + static_cast<std::size_t>(tap_idx) * H,
+            static_cast<std::size_t>(3u) * H * sizeof(float),
+            state_f32_p + static_cast<std::size_t>(hid_slot) * H,
+            static_cast<std::size_t>(20u) * H * sizeof(float),
+            static_cast<std::size_t>(H) * sizeof(float), M, stream_.handle());
+        ++tap_idx;
+      }
+
       const int R = model::proj_rows(lw.full);
-      const bool single = !lw.full && !use_msgs;
       if (single) {
-        enqueue_dense_m1(lw.wproj_all, d_x_act_.p, lw.wproj_all.rows, 0, false);
+        enqueue_dense_gpu(lw.wproj_all, d_x_act_.p, M, H, lw.wproj_all.rows, 0, false);
       } else {
         struct ProjSeg {
           const PortableDenseMatrix* mat = nullptr;
@@ -2159,52 +2260,73 @@ bool PortableEngine::run_tokens(PortableState& st,
         }
         for (int s = 0; s < nsegs; ++s) {
           const void* x_ptr = static_cast<const std::uint16_t*>(d_x_act_.p) + static_cast<std::size_t>(segs[s].xin_idx) * H;
-          enqueue_dense_m1(*segs[s].mat, x_ptr, R, segs[s].row_begin, s > 0);
+          enqueue_dense_gpu(*segs[s].mat, x_ptr, M, x_tok_stride, R, segs[s].row_begin, s > 0);
         }
       }
+
+      if (want_snap) {
+        const float* p0 = static_cast<const float*>(d_y_f32_.p);
+        const std::size_t kv_bytes = static_cast<std::size_t>(model::KV_DIM) * sizeof(float);
+        const std::size_t r_bytes = static_cast<std::size_t>(R) * sizeof(float);
+        hal::memcpy_d2d_strided_async(
+            static_cast<float*>(d_hist_k_.p) + static_cast<std::size_t>(v) * M * model::KV_DIM, kv_bytes,
+            p0 + model::SEG_BEGIN[model::SEG_K], r_bytes, kv_bytes, M, stream_.handle());
+        hal::memcpy_d2d_strided_async(
+            static_cast<float*>(d_hist_v_.p) + static_cast<std::size_t>(v) * M * model::KV_DIM, kv_bytes,
+            p0 + model::SEG_BEGIN[model::SEG_V], r_bytes, kv_bytes, M, stream_.handle());
+      }
+
       if (use_gpu_attn) {
-        // Track 2 Iter 5b: zero sync between wproj(v) -> GPU attn(v) -> wo(v) -> router(v)!
-        ops::PortableAttnM1Args at;
-        at.proj_f32 = static_cast<const float*>(d_y_f32_.p);
-        at.q_scale = static_cast<const float*>(lw.d_q_scale.p);
-        at.r_scale = static_cast<const float*>(lw.d_r_scale.p);
-        at.rel_proj = static_cast<const float*>(lw.d_rel_proj_rounded.p);
-        at.k_cw = static_cast<const float*>(lw.d_k_cw.p);
-        at.v_cw = static_cast<const float*>(lw.d_v_cw.p);
-        at.conv_k_state = static_cast<float*>(d_conv_k_.p) + static_cast<std::size_t>(v) * 3u * model::KV_DIM;
-        at.conv_v_state = static_cast<float*>(d_conv_v_.p) + static_cast<std::size_t>(v) * 3u * model::KV_DIM;
-        if (lw.full) {
-          const int fslot = st.full_slot(v);
-          const std::size_t slot_b = static_cast<std::size_t>(st.max_ctx) * st.full_row_bytes();
-          at.k_cache_slot = static_cast<std::uint8_t*>(d_k_full_.p) + static_cast<std::size_t>(fslot) * slot_b;
-          at.v_cache_slot = static_cast<std::uint8_t*>(d_v_full_.p) + static_cast<std::size_t>(fslot) * slot_b;
-          at.kv_slot_bytes = slot_b;
-          at.ring_pos_slot = nullptr;
-        } else {
-          const int ridx = model::RING_INDEX[v];
-          const std::size_t ring_b = static_cast<std::size_t>(model::WINDOW) * model::KV_DIM * sizeof(std::uint16_t);
-          at.k_cache_slot = static_cast<std::uint8_t*>(d_k_ring_.p) + static_cast<std::size_t>(ridx) * ring_b;
-          at.v_cache_slot = static_cast<std::uint8_t*>(d_v_ring_.p) + static_cast<std::size_t>(ridx) * ring_b;
-          at.kv_slot_bytes = ring_b;
-          at.ring_pos_slot = static_cast<std::int32_t*>(d_ring_pos_.p) + static_cast<std::size_t>(ridx) * model::WINDOW;
+        for (int m = 0; m < M; ++m) {
+          const int pos_m = pos0 + m;
+          ops::PortableAttnM1Args at;
+          at.proj_f32 = static_cast<const float*>(d_y_f32_.p) + static_cast<std::size_t>(m) * R;
+          at.q_scale = static_cast<const float*>(lw.d_q_scale.p);
+          at.r_scale = static_cast<const float*>(lw.d_r_scale.p);
+          at.rel_proj = static_cast<const float*>(lw.d_rel_proj_rounded.p);
+          at.k_cw = static_cast<const float*>(lw.d_k_cw.p);
+          at.v_cw = static_cast<const float*>(lw.d_v_cw.p);
+          at.conv_k_state = static_cast<float*>(d_conv_k_.p) + static_cast<std::size_t>(v) * 3u * model::KV_DIM;
+          at.conv_v_state = static_cast<float*>(d_conv_v_.p) + static_cast<std::size_t>(v) * 3u * model::KV_DIM;
+          if (lw.full) {
+            const int fslot = st.full_slot(v);
+            const std::size_t slot_b = static_cast<std::size_t>(st.max_ctx) * st.full_row_bytes();
+            at.k_cache_slot = static_cast<std::uint8_t*>(d_k_full_.p) + static_cast<std::size_t>(fslot) * slot_b;
+            at.v_cache_slot = static_cast<std::uint8_t*>(d_v_full_.p) + static_cast<std::size_t>(fslot) * slot_b;
+            at.kv_slot_bytes = slot_b;
+            at.ring_pos_slot = nullptr;
+          } else {
+            const int ridx = model::RING_INDEX[v];
+            const std::size_t ring_b = static_cast<std::size_t>(model::WINDOW) * model::KV_DIM * sizeof(std::uint16_t);
+            at.k_cache_slot = static_cast<std::uint8_t*>(d_k_ring_.p) + static_cast<std::size_t>(ridx) * ring_b;
+            at.v_cache_slot = static_cast<std::uint8_t*>(d_v_ring_.p) + static_cast<std::size_t>(ridx) * ring_b;
+            at.kv_slot_bytes = ring_b;
+            at.ring_pos_slot = static_cast<std::int32_t*>(d_ring_pos_.p) + static_cast<std::size_t>(ridx) * model::WINDOW;
+          }
+          at.scratch_q = static_cast<float*>(d_attn_q_.p);
+          at.scratch_rel = static_cast<float*>(d_attn_rel_.p);
+          at.out_act = static_cast<std::uint16_t*>(d_attn_out_.p) + static_cast<std::size_t>(m) * 3072u;
+          at.is_full = lw.full;
+          at.kv_format = (st.kv_format == PortableKvFormat::Fp8) ? 1u : 0u;
+          at.act_dtype = kActDType;
+          at.pos = static_cast<std::uint32_t>(pos_m);
+          at.tau = lw.full ? (1.0f + 0.1f * std::log(std::max(static_cast<float>(pos_m + 1) / 8192.0f, 1.0f))) : 1.0f;
+          at.q_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_Q]);
+          at.gate_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_GATE]);
+          at.rel_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_REL]);
+          at.sink_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_SINK]);
+          at.k_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_K]);
+          at.v_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_V]);
+          at.kdyn_off = lw.full ? static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_K_DYN]) : 0u;
+          at.vdyn_off = lw.full ? static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_V_DYN]) : 0u;
+          const bool track_this = want_heat && lw.full &&
+                                  (spec_opts->track_thermal_all_tokens ? (pos_m >= st.thermal_min_qpos) : (m == 0));
+          if (track_this) {
+            at.thermal_heat_q8 = static_cast<std::uint32_t*>(d_thermal_heat_q8_.p);
+            at.thermal_max_pages = static_cast<std::uint32_t>(st.thermal_heat.size());
+          }
+          ops::run_portable_attn_m1(at, stream_.handle());
         }
-        at.scratch_q = static_cast<float*>(d_attn_q_.p);
-        at.scratch_rel = static_cast<float*>(d_attn_rel_.p);
-        at.out_act = d_x_act_.p;
-        at.is_full = lw.full;
-        at.kv_format = (st.kv_format == PortableKvFormat::Fp8) ? 1u : 0u;
-        at.act_dtype = kActDType;
-        at.pos = static_cast<std::uint32_t>(pos0);
-        at.tau = lw.full ? (1.0f + 0.1f * std::log(std::max(static_cast<float>(pos0 + 1) / 8192.0f, 1.0f))) : 1.0f;
-        at.q_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_Q]);
-        at.gate_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_GATE]);
-        at.rel_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_REL]);
-        at.sink_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_SINK]);
-        at.k_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_K]);
-        at.v_off = static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_V]);
-        at.kdyn_off = lw.full ? static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_K_DYN]) : 0u;
-        at.vdyn_off = lw.full ? static_cast<std::uint32_t>(model::SEG_BEGIN[model::SEG_V_DYN]) : 0u;
-        ops::run_portable_attn_m1(at, stream_.handle());
         if (timings) timings->dense_ms += elapsed_ms(t_b1);
       } else {
         stream_.synchronize();
@@ -2212,91 +2334,98 @@ bool PortableEngine::run_tokens(PortableState& st,
         d_y_f32_.invalidate_host_reads(static_cast<std::size_t>(R) * sizeof(float));
         if (timings) timings->dense_ms += elapsed_ms(t_b1);
 
-        // CPU attention step (reads d_y_f32_, writes directly into d_x_act_)
+        // CPU attention step (M==1 only when !use_gpu_attn)
         const auto t_attn0 = std::chrono::steady_clock::now();
         detail::portable_attn_step(lw, v, st, static_cast<const float*>(d_y_f32_.p), R, 1, pos0,
-                                   static_cast<std::uint16_t*>(d_x_act_.p), cfg_.num_threads, pfor, pfor_ctx);
-        d_x_act_.flush_host_writes(static_cast<std::size_t>(3072) * sizeof(std::uint16_t));
+                                   static_cast<std::uint16_t*>(d_attn_out_.p), cfg_.num_threads, pfor, pfor_ctx);
+        d_attn_out_.flush_host_writes(static_cast<std::size_t>(3072) * sizeof(std::uint16_t));
         if (timings) timings->attn_ms += elapsed_ms(t_attn0);
       }
 
-      // GPU Batch 2: wo(v) -> sconv -> mlp_mix (+ mlp_gates) -> router(v) -> SYNC #2
+      // GPU Batch 2: wo(v) -> sconv -> mlp_mix (+ mlp_gates) -> router(v) -> SYNC
       const auto t_b2 = std::chrono::steady_clock::now();
-      enqueue_dense_m1(lw.wo, d_x_act_.p, lw.wo.rows, 0, false);
+      enqueue_dense_gpu(lw.wo, d_attn_out_.p, M, lw.wo.cols, lw.wo.rows, 0, false);
 
-      {
-        ops::PortableSconvM1Args sa;
-        sa.in_f32 = static_cast<const float*>(d_y_f32_.p);
-        sa.conv_w = static_cast<const float*>(lw.d_attn_conv_w.p);
-        sa.conv_state = static_cast<float*>(d_conv_attn_.p) + static_cast<std::size_t>(v) * 3u * H;
-        sa.state_f32 = state_f32_p;
-        sa.out_slot = kSlotY;
-        ops::run_portable_sconv_m1(sa, stream_.handle());
+      if (want_snap) {
+        float* ha_dst = static_cast<float*>(d_hist_attn_.p) + static_cast<std::size_t>(v) * M * H;
+        hal::memcpy_d2d_async(ha_dst, d_y_f32_.p, static_cast<std::size_t>(M) * H * sizeof(float), stream_.handle());
       }
 
-      {
-        std::uint32_t m_nblocks = nblocks;
-        std::uint32_t m_blk[4] = {blk_slots[0], blk_slots[1], blk_slots[2], blk_slots[3]};
-        if (boundary && m_nblocks < 4u) m_blk[m_nblocks++] = hid_slot;
-        ops::PortableMixM1Args ma;
-        ma.state_f32 = state_f32_p;
-        ma.nblocks = m_nblocks;
-        for (std::uint32_t i = 0; i < m_nblocks; ++i) ma.blk[i] = m_blk[i];
-        ma.base_slot = boundary ? kNullSlot : hid_slot;
-        ma.write_slot = kSlotY;
-        ma.partial_slot = kSlotPart;
-        ma.queries = static_cast<const float*>(lw.d_mlp_query.p);
-        ma.Q = 1u;
-        ma.skip = false;
-        ma.act_dtype = kActDType;
-        if (use_msgs) {
-          ma.out_f32_slot = kSlotMixM;
-          ops::run_portable_mix_m1(ma, stream_.handle());
-
-          ops::PortableMsgGatesM1Args ga;
-          ga.state_f32 = state_f32_p;
-          ga.h_slot = kSlotMixM;
-          ga.h_shared = false;
-          ga.msg_slot = kSlotMsg0 + 3u;
-          ga.G = 1u;
-          ga.act_dtype = kActDType;
-          ga.w_down = lw.d_mlp_gate_down.p;
-          ga.w_forget = lw.d_mlp_gate_forget16.p;
-          ga.w_gain = lw.d_mlp_gate_gain16.p;
-          ga.norm_w = static_cast<const float*>(lw.d_mlp_norm1.p);
-          ga.scratch_cat = static_cast<float*>(d_gate_cat_.p);
-          ga.scratch_g = static_cast<float*>(d_gate_g_.p);
-          ga.scratch_gated = static_cast<float*>(d_gate_gated_.p);
-          ga.out_act = d_moe_x_.p;
-          ops::run_portable_msg_gates_m1(ga, stream_.handle());
-        } else {
-          ma.norm_w = static_cast<const float*>(lw.d_mlp_norm1.p);
-          ma.out_act = d_moe_x_.p;
-          ops::run_portable_mix_m1(ma, stream_.handle());
+      for (int m = 0; m < M; ++m) {
+        float* st_m = state_f32_p + static_cast<std::size_t>(m) * kStateStrideF32;
+        {
+          ops::PortableSconvM1Args sa;
+          sa.in_f32 = static_cast<const float*>(d_y_f32_.p) + static_cast<std::size_t>(m) * H;
+          sa.conv_w = static_cast<const float*>(lw.d_attn_conv_w.p);
+          sa.conv_state = static_cast<float*>(d_conv_attn_.p) + static_cast<std::size_t>(v) * 3u * H;
+          sa.state_f32 = st_m;
+          sa.out_slot = kSlotY;
+          ops::run_portable_sconv_m1(sa, stream_.handle());
         }
-      }
 
-      {
-        ops::PortableRouterM1Args ra;
-        ra.x_act = d_moe_x_.p;
-        ra.w_act = lw.d_router_act.p;
-        ra.bias = static_cast<const float*>(lw.d_router_bias.p);
-        ra.out_sb = static_cast<float*>(d_router_sb_.p);
-        ra.num_experts = static_cast<std::uint32_t>(weights_.num_experts);
-        ra.act_dtype = kActDType;
-        ops::run_portable_router_m1(ra, stream_.handle());
+        void* moe_x_m = static_cast<std::uint16_t*>(d_moe_x_.p) + static_cast<std::size_t>(m) * H;
+        {
+          std::uint32_t m_nblocks = nblocks;
+          std::uint32_t m_blk[4] = {blk_slots[0], blk_slots[1], blk_slots[2], blk_slots[3]};
+          if (boundary && m_nblocks < 4u) m_blk[m_nblocks++] = hid_slot;
+          ops::PortableMixM1Args ma;
+          ma.state_f32 = st_m;
+          ma.nblocks = m_nblocks;
+          for (std::uint32_t i = 0; i < m_nblocks; ++i) ma.blk[i] = m_blk[i];
+          ma.base_slot = boundary ? kNullSlot : hid_slot;
+          ma.write_slot = kSlotY;
+          ma.partial_slot = kSlotPart;
+          ma.queries = static_cast<const float*>(lw.d_mlp_query.p);
+          ma.Q = 1u;
+          ma.skip = false;
+          ma.act_dtype = kActDType;
+          if (use_msgs) {
+            ma.out_f32_slot = kSlotMixM;
+            ops::run_portable_mix_m1(ma, stream_.handle());
+
+            ops::PortableMsgGatesM1Args ga;
+            ga.state_f32 = st_m;
+            ga.h_slot = kSlotMixM;
+            ga.h_shared = false;
+            ga.msg_slot = kSlotMsg0 + 3u;
+            ga.G = 1u;
+            ga.act_dtype = kActDType;
+            ga.w_down = lw.d_mlp_gate_down.p;
+            ga.w_forget = lw.d_mlp_gate_forget16.p;
+            ga.w_gain = lw.d_mlp_gate_gain16.p;
+            ga.norm_w = static_cast<const float*>(lw.d_mlp_norm1.p);
+            ga.scratch_cat = static_cast<float*>(d_gate_cat_.p);
+            ga.scratch_g = static_cast<float*>(d_gate_g_.p);
+            ga.scratch_gated = static_cast<float*>(d_gate_gated_.p);
+            ga.out_act = moe_x_m;
+            ops::run_portable_msg_gates_m1(ga, stream_.handle());
+          } else {
+            ma.norm_w = static_cast<const float*>(lw.d_mlp_norm1.p);
+            ma.out_act = moe_x_m;
+            ops::run_portable_mix_m1(ma, stream_.handle());
+          }
+        }
+
+        {
+          ops::PortableRouterM1Args ra;
+          ra.x_act = moe_x_m;
+          ra.w_act = lw.d_router_act.p;
+          ra.bias = static_cast<const float*>(lw.d_router_bias.p);
+          ra.out_sb = static_cast<float*>(d_router_sb_.p) + static_cast<std::size_t>(m) * sb_stride;
+          ra.num_experts = static_cast<std::uint32_t>(weights_.num_experts);
+          ra.act_dtype = kActDType;
+          ops::run_portable_router_m1(ra, stream_.handle());
+        }
       }
 
       stream_.synchronize();
       release_pending_pins();
-      const std::size_t sb_bytes = static_cast<std::size_t>(weights_.num_experts) * 2u * sizeof(float);
+      const std::size_t sb_bytes = static_cast<std::size_t>(M) * sb_stride * sizeof(float);
       d_router_sb_.invalidate_host_reads(sb_bytes);
       if (timings) timings->dense_ms += elapsed_ms(t_b2);
 
-      // Fast CPU top-8 over 128 floats (~1.5 us)
+      // Fast CPU top-8 per token across M tokens
       const auto t_top0 = std::chrono::steady_clock::now();
-      const auto* scores = static_cast<const float*>(d_router_sb_.p);
-      const float* biased = scores + weights_.num_experts;
       int stack_ord[256];
       std::vector<int> heap_ord;
       int* order = stack_ord;
@@ -2304,45 +2433,58 @@ bool PortableEngine::run_tokens(PortableState& st,
         heap_ord.resize(static_cast<std::size_t>(weights_.num_experts));
         order = heap_ord.data();
       }
-      for (int e = 0; e < weights_.num_experts; ++e) order[e] = e;
-      std::partial_sort(order, order + top_k, order + weights_.num_experts, [&](int a, int b) {
-        if (biased[a] != biased[b]) return biased[a] > biased[b];
-        return a < b;
-      });
-      float s_sum = 0.0f;
-      for (int k = 0; k < top_k; ++k) s_sum += scores[order[k]];
-      const float rscale = model::ROUTE_SCALE / (s_sum + 1e-20f);
-      for (int k = 0; k < model::TOP_K; ++k) {
-        idx[k] = (k < top_k) ? order[k] : 0;
-        wts[k] = (k < top_k) ? (scores[idx[k]] * rscale) : 0.0f;
+      for (int m = 0; m < M; ++m) {
+        const auto* scores = static_cast<const float*>(d_router_sb_.p) + static_cast<std::size_t>(m) * sb_stride;
+        const float* biased = scores + weights_.num_experts;
+        for (int e = 0; e < weights_.num_experts; ++e) order[e] = e;
+        std::partial_sort(order, order + top_k, order + weights_.num_experts, [&](int a, int b) {
+          if (biased[a] != biased[b]) return biased[a] > biased[b];
+          return a < b;
+        });
+        float s_sum = 0.0f;
+        for (int k = 0; k < top_k; ++k) s_sum += scores[order[k]];
+        const float rscale = model::ROUTE_SCALE / (s_sum + 1e-20f);
+        for (int k = 0; k < model::TOP_K; ++k) {
+          idx[static_cast<std::size_t>(m) * model::TOP_K + k] = (k < top_k) ? order[k] : 0;
+          wts[static_cast<std::size_t>(m) * model::TOP_K + k] =
+              (k < top_k) ? (scores[order[k]] * rscale) : 0.0f;
+        }
       }
       if (timings) timings->misc_ms += elapsed_ms(t_top0);
 
-      // Pin/fetch 8 experts + enqueue EXL3 MoE WITHOUT syncing (chains into next layer's wproj or final unembed!)
+      // Deduplicate unique experts across all M * top_k slots, fetch missing ONCE, enqueue EXL3 MoE!
       const auto t_fetch0 = std::chrono::steady_clock::now();
+      const int nslots = M * top_k;
       std::vector<int> unique_e;
-      unique_e.reserve(static_cast<std::size_t>(top_k));
-      local_idx_.resize(static_cast<std::size_t>(top_k));
-      for (int s = 0; s < top_k; ++s) {
-        const int e = idx[s];
-        int found = -1;
-        for (int u = 0; u < static_cast<int>(unique_e.size()); ++u) {
-          if (unique_e[u] == e) {
-            found = u;
-            break;
+      unique_e.reserve(static_cast<std::size_t>(nslots));
+      local_idx_.resize(static_cast<std::size_t>(nslots));
+      for (int m = 0; m < M; ++m) {
+        for (int k = 0; k < top_k; ++k) {
+          const int s = m * top_k + k;
+          const int e = idx[static_cast<std::size_t>(m) * model::TOP_K + k];
+          int found = -1;
+          for (int u = 0; u < static_cast<int>(unique_e.size()); ++u) {
+            if (unique_e[u] == e) {
+              found = u;
+              break;
+            }
           }
+          if (found < 0) {
+            found = static_cast<int>(unique_e.size());
+            unique_e.push_back(e);
+          }
+          local_idx_[static_cast<std::size_t>(s)] = found;
         }
-        if (found < 0) {
-          found = static_cast<int>(unique_e.size());
-          unique_e.push_back(e);
-        }
-        local_idx_[s] = found;
       }
       const int U = static_cast<int>(unique_e.size());
       const int b13 = lw.experts.w13_bits;
       const int b2 = lw.experts.w2_bits;
       float* conv_mlp_v = static_cast<float*>(d_conv_mlp_.p) + static_cast<std::size_t>(v) * 3u * H;
-      float* y2_gpu_dst = state_f32_p + static_cast<std::size_t>(kSlotY2) * H;
+      float* y2_gpu_dst = (M == 1) ? (state_f32_p + static_cast<std::size_t>(kSlotY2) * H)
+                                   : static_cast<float*>(d_moe_out_.p);
+      float* hist_mlp_v = want_snap
+                              ? (static_cast<float*>(d_hist_mlp_.p) + static_cast<std::size_t>(v) * M * H)
+                              : nullptr;
 
       if (backing_ && backing_->model) {
         pending_pinned.assign(static_cast<std::size_t>(U), nullptr);
@@ -2358,12 +2500,17 @@ bool PortableEngine::run_tokens(PortableState& st,
         if (timings) timings->moe_fetch_ms += elapsed_ms(t_fetch0);
 
         const auto t_up0 = std::chrono::steady_clock::now();
-        const std::size_t wts_bytes = static_cast<std::size_t>(top_k) * sizeof(float);
-        std::memcpy(d_moe_wts_.p, wts.data(), wts_bytes);
+        const std::size_t wts_bytes = static_cast<std::size_t>(nslots) * sizeof(float);
+        auto* wts_dst = static_cast<float*>(d_moe_wts_.p);
+        for (int m = 0; m < M; ++m) {
+          std::memcpy(wts_dst + static_cast<std::size_t>(m) * top_k,
+                      wts.data() + static_cast<std::size_t>(m) * model::TOP_K,
+                      static_cast<std::size_t>(top_k) * sizeof(float));
+        }
         d_moe_wts_.flush_host_writes(wts_bytes);
-        std::vector<ops::Exl3ExpertSlice> w13_slices(static_cast<std::size_t>(top_k));
-        std::vector<ops::Exl3ExpertSlice> w2_slices(static_cast<std::size_t>(top_k));
-        for (int s = 0; s < top_k; ++s) {
+        std::vector<ops::Exl3ExpertSlice> w13_slices(static_cast<std::size_t>(nslots));
+        std::vector<ops::Exl3ExpertSlice> w2_slices(static_cast<std::size_t>(nslots));
+        for (int s = 0; s < nslots; ++s) {
           const ExpertSlot* sl = pending_pinned[local_idx_[s]];
           w13_slices[s] = ops::Exl3ExpertSlice{sl->w13_codes(), sl->w13_rin(), sl->w13_rout()};
           w2_slices[s] = ops::Exl3ExpertSlice{sl->w2_codes(), sl->w2_rin(), sl->w2_rout()};
@@ -2373,7 +2520,7 @@ bool PortableEngine::run_tokens(PortableState& st,
         const auto t_gpu0 = std::chrono::steady_clock::now();
         ops::Exl3MoeUpDesc up_d;
         up_d.bits = b13;
-        up_d.M = 1;
+        up_d.M = M;
         up_d.hidden_size = H;
         up_d.inter_size = I;
         up_d.num_experts = U;
@@ -2385,7 +2532,7 @@ bool PortableEngine::run_tokens(PortableState& st,
 
         ops::Exl3MoeDownDesc dn_d;
         dn_d.bits = b2;
-        dn_d.M = 1;
+        dn_d.M = M;
         dn_d.hidden_size = H;
         dn_d.inter_size = I;
         dn_d.num_experts = U;
@@ -2394,7 +2541,14 @@ bool PortableEngine::run_tokens(PortableState& st,
         dn_d.apply_short_conv = true;
         ops::run_exl3_moe_down_direct(dn_d, d_moe_act_.p, static_cast<const float*>(d_moe_wts_.p), w2_slices,
                                       static_cast<const float*>(lw.d_mlp_conv_w.p), conv_mlp_v,
-                                      y2_gpu_dst, nullptr, stream_.handle());
+                                      y2_gpu_dst, hist_mlp_v, stream_.handle());
+        if (M > 1) {
+          hal::memcpy_d2d_strided_async(
+              state_f32_p + static_cast<std::size_t>(kSlotY2) * H,
+              static_cast<std::size_t>(20u) * H * sizeof(float),
+              y2_gpu_dst, static_cast<std::size_t>(H) * sizeof(float),
+              static_cast<std::size_t>(H) * sizeof(float), M, stream_.handle());
+        }
         if (timings) timings->moe_gpu_ms += elapsed_ms(t_gpu0);
       } else {
         if (timings) timings->moe_fetch_ms += elapsed_ms(t_fetch0);
@@ -2405,15 +2559,21 @@ bool PortableEngine::run_tokens(PortableState& st,
         const std::size_t w13_rout_stride = static_cast<std::size_t>(2 * I) * sizeof(std::uint16_t);
         const std::size_t w2_rin_stride = static_cast<std::size_t>(I) * sizeof(std::uint16_t);
         const std::size_t w2_rout_stride = static_cast<std::size_t>(H) * sizeof(std::uint16_t);
-        ensure_buf(d_moe_idx_, static_cast<std::size_t>(top_k) * sizeof(std::int32_t));
+        ensure_buf(d_moe_idx_, static_cast<std::size_t>(nslots) * sizeof(std::int32_t));
         ensure_buf(d_moe_w13_codes_, static_cast<std::size_t>(U) * w13_cstride);
         ensure_buf(d_moe_w13_rin_, static_cast<std::size_t>(U) * w13_rin_stride);
         ensure_buf(d_moe_w13_rout_, static_cast<std::size_t>(U) * w13_rout_stride);
         ensure_buf(d_moe_w2_codes_, static_cast<std::size_t>(U) * w2_cstride);
         ensure_buf(d_moe_w2_rin_, static_cast<std::size_t>(U) * w2_rin_stride);
         ensure_buf(d_moe_w2_rout_, static_cast<std::size_t>(U) * w2_rout_stride);
-        d_moe_idx_.copy_from_host(local_idx_.data(), static_cast<std::size_t>(top_k) * sizeof(std::int32_t));
-        d_moe_wts_.copy_from_host(wts.data(), static_cast<std::size_t>(top_k) * sizeof(float));
+        sub_wts_.resize(static_cast<std::size_t>(nslots));
+        for (int m = 0; m < M; ++m) {
+          std::memcpy(sub_wts_.data() + static_cast<std::size_t>(m) * top_k,
+                      wts.data() + static_cast<std::size_t>(m) * model::TOP_K,
+                      static_cast<std::size_t>(top_k) * sizeof(float));
+        }
+        d_moe_idx_.copy_from_host(local_idx_.data(), static_cast<std::size_t>(nslots) * sizeof(std::int32_t));
+        d_moe_wts_.copy_from_host(sub_wts_.data(), sub_wts_.size() * sizeof(float));
         for (int u = 0; u < U; ++u) {
           const std::size_t uu = static_cast<std::size_t>(u);
           const std::size_t ee = static_cast<std::size_t>(unique_e[u]);
@@ -2427,25 +2587,34 @@ bool PortableEngine::run_tokens(PortableState& st,
         if (timings) timings->moe_upload_ms += elapsed_ms(t_up0);
 
         const auto t_gpu0 = std::chrono::steady_clock::now();
-        ops::Exl3MoeUpDesc up_d{b13, 1, H, I, U, top_k, kActDType, model::GATE_SOFTCAP, model::UP_SOFTCAP};
+        ops::Exl3MoeUpDesc up_d{b13, M, H, I, U, top_k, kActDType, model::GATE_SOFTCAP, model::UP_SOFTCAP};
         ops::Exl3MoeUpArgs up_a{d_moe_x_.p, static_cast<const std::int32_t*>(d_moe_idx_.p),
                                 d_moe_w13_codes_.p, d_moe_w13_rin_.p, d_moe_w13_rout_.p, d_moe_act_.p};
         ops::run_exl3_moe_up(up_d, up_a, stream_.handle());
-        ops::Exl3MoeDownDesc dn_d{b2, 1, H, I, U, top_k, kActDType, true};
+        ops::Exl3MoeDownDesc dn_d{b2, M, H, I, U, top_k, kActDType, true};
         ops::Exl3MoeDownArgs dn_a{d_moe_act_.p, static_cast<const std::int32_t*>(d_moe_idx_.p),
                                   static_cast<const float*>(d_moe_wts_.p), d_moe_w2_codes_.p, d_moe_w2_rin_.p,
                                   d_moe_w2_rout_.p, static_cast<const float*>(lw.d_mlp_conv_w.p), conv_mlp_v,
-                                  y2_gpu_dst, nullptr};
+                                  y2_gpu_dst, hist_mlp_v};
         ops::run_exl3_moe_down(dn_d, dn_a, stream_.handle());
+        if (M > 1) {
+          hal::memcpy_d2d_strided_async(
+              state_f32_p + static_cast<std::size_t>(kSlotY2) * H,
+              static_cast<std::size_t>(20u) * H * sizeof(float),
+              y2_gpu_dst, static_cast<std::size_t>(H) * sizeof(float),
+              static_cast<std::size_t>(H) * sizeof(float), M, stream_.handle());
+        }
         if (timings) timings->moe_gpu_ms += elapsed_ms(t_gpu0);
       }
     }
 
     // Final mix + unembed chained straight after MoE(47) -> ONE final sync!
     const auto t_unemb = std::chrono::steady_clock::now();
-    {
+    const bool need_all_xf = (want_all_logits || want_taps);
+    const int xf_beg = need_all_xf ? 0 : (M - 1);
+    for (int m = xf_beg; m < M; ++m) {
       ops::PortableMixM1Args fa;
-      fa.state_f32 = state_f32_p;
+      fa.state_f32 = state_f32_p + static_cast<std::size_t>(m) * kStateStrideF32;
       fa.nblocks = 4u;
       fa.blk[0] = kSlotB0;
       fa.blk[1] = kSlotB1;
@@ -2456,21 +2625,30 @@ bool PortableEngine::run_tokens(PortableState& st,
       fa.partial_slot = kNullSlot;
       fa.queries = static_cast<const float*>(d_final_query_.p);
       fa.norm_w = static_cast<const float*>(d_final_norm_.p);
-      fa.out_act = d_x_act_.p;
+      fa.out_act = static_cast<std::uint16_t*>(d_x_act_.p) + static_cast<std::size_t>(m) * H;
       fa.Q = 1u;
       fa.skip = false;
       fa.act_dtype = kActDType;
       ops::run_portable_mix_m1(fa, stream_.handle());
     }
-    int r_off = 0;
-    for (std::size_t si = 0; si < weights_.unembed_slabs.size(); ++si) {
-      const auto& slab = weights_.unembed_slabs[si];
-      enqueue_dense_m1(slab, d_x_act_.p, V, r_off, si > 0u);
-      r_off += slab.rows;
+    const int unemb_m = want_all_logits ? M : 1;
+    const void* unemb_x = want_all_logits
+                              ? d_x_act_.p
+                              : (static_cast<const std::uint16_t*>(d_x_act_.p) + static_cast<std::size_t>(M - 1) * H);
+    const bool do_unembed = (want_all_logits || out_last_logits != nullptr || M == 1);
+    if (do_unembed) {
+      int r_off = 0;
+      for (std::size_t si = 0; si < weights_.unembed_slabs.size(); ++si) {
+        const auto& slab = weights_.unembed_slabs[si];
+        enqueue_dense_gpu(slab, unemb_x, unemb_m, H, V, r_off, si > 0u);
+        r_off += slab.rows;
+      }
     }
     stream_.synchronize();
     release_pending_pins();
-    d_y_f32_.invalidate_host_reads(static_cast<std::size_t>(V) * sizeof(float));
+    if (do_unembed) {
+      d_y_f32_.invalidate_host_reads(static_cast<std::size_t>(unemb_m) * V * sizeof(float));
+    }
     d_conv_attn_.invalidate_host_reads(conv_all_bytes);
     d_conv_mlp_.invalidate_host_reads(conv_all_bytes);
     std::memcpy(st.conv_attn.data(), d_conv_attn_.p, conv_all_bytes);
@@ -2482,50 +2660,107 @@ bool PortableEngine::run_tokens(PortableState& st,
       std::memcpy(st.conv_v.data(), d_conv_v_.p, conv_kv_bytes);
       const std::size_t ring_row_bytes = static_cast<std::size_t>(model::KV_DIM) * sizeof(std::uint16_t);
       const std::size_t ring_stride = static_cast<std::size_t>(model::WINDOW) * ring_row_bytes;
-      const int rslot = pos0 % model::WINDOW;
-      const std::size_t rslot_b = static_cast<std::size_t>(rslot) * ring_row_bytes;
-      for (int r = 0; r < model::NUM_SLIDING_VISITS; ++r) {
-        const std::size_t off = static_cast<std::size_t>(r) * ring_stride + rslot_b;
-        d_k_ring_.invalidate_host_reads(ring_row_bytes, off);
-        d_v_ring_.invalidate_host_reads(ring_row_bytes, off);
-        std::memcpy(st.k_ring_at(r) + static_cast<std::size_t>(rslot) * model::KV_DIM,
-                    static_cast<const std::uint8_t*>(d_k_ring_.p) + off, ring_row_bytes);
-        std::memcpy(st.v_ring_at(r) + static_cast<std::size_t>(rslot) * model::KV_DIM,
-                    static_cast<const std::uint8_t*>(d_v_ring_.p) + off, ring_row_bytes);
-        st.ring_pos_at(r)[rslot] = pos0;
-      }
       const std::size_t full_row_b = st.full_row_bytes();
       const std::size_t full_slot_stride = static_cast<std::size_t>(st.max_ctx) * full_row_b;
-      const std::size_t frow_b = static_cast<std::size_t>(pos0) * full_row_b;
-      for (int s = 0; s < st.num_full_slots(); ++s) {
-        const std::size_t off = static_cast<std::size_t>(s) * full_slot_stride + frow_b;
-        d_k_full_.invalidate_host_reads(full_row_b, off);
-        d_v_full_.invalidate_host_reads(full_row_b, off);
-        std::memcpy(st.k_full_at(s) + frow_b, static_cast<const std::uint8_t*>(d_k_full_.p) + off, full_row_b);
-        std::memcpy(st.v_full_at(s) + frow_b, static_cast<const std::uint8_t*>(d_v_full_.p) + off, full_row_b);
+      for (int m = 0; m < M; ++m) {
+        const int pm = pos0 + m;
+        const int rslot = pm % model::WINDOW;
+        const std::size_t rslot_b = static_cast<std::size_t>(rslot) * ring_row_bytes;
+        for (int r = 0; r < model::NUM_SLIDING_VISITS; ++r) {
+          const std::size_t off = static_cast<std::size_t>(r) * ring_stride + rslot_b;
+          d_k_ring_.invalidate_host_reads(ring_row_bytes, off);
+          d_v_ring_.invalidate_host_reads(ring_row_bytes, off);
+          std::memcpy(st.k_ring_at(r) + static_cast<std::size_t>(rslot) * model::KV_DIM,
+                      static_cast<const std::uint8_t*>(d_k_ring_.p) + off, ring_row_bytes);
+          std::memcpy(st.v_ring_at(r) + static_cast<std::size_t>(rslot) * model::KV_DIM,
+                      static_cast<const std::uint8_t*>(d_v_ring_.p) + off, ring_row_bytes);
+          st.ring_pos_at(r)[rslot] = pm;
+        }
+        const std::size_t frow_b = static_cast<std::size_t>(pm) * full_row_b;
+        for (int s = 0; s < st.num_full_slots(); ++s) {
+          const std::size_t off = static_cast<std::size_t>(s) * full_slot_stride + frow_b;
+          d_k_full_.invalidate_host_reads(full_row_b, off);
+          d_v_full_.invalidate_host_reads(full_row_b, off);
+          std::memcpy(st.k_full_at(s) + frow_b, static_cast<const std::uint8_t*>(d_k_full_.p) + off, full_row_b);
+          std::memcpy(st.v_full_at(s) + frow_b, static_cast<const std::uint8_t*>(d_v_full_.p) + off, full_row_b);
+        }
       }
-      gpu_kv_next_pos_ = pos0 + 1;
+      gpu_kv_next_pos_ = pos0 + M;
+
+      if (want_heat) {
+        const std::size_t h_bytes = st.thermal_heat.size() * sizeof(std::uint32_t);
+        d_thermal_heat_q8_.invalidate_host_reads(h_bytes);
+        const auto* q8 = static_cast<const std::uint32_t*>(d_thermal_heat_q8_.p);
+        const float decay = (spec_opts && spec_opts->decay_thermal_before) ? PortableState::kThermalDecay : 1.0f;
+        for (std::size_t pg = 0; pg < st.thermal_heat.size(); ++pg) {
+          st.thermal_heat[pg] = st.thermal_heat[pg] * decay + static_cast<float>(q8[pg]) * (1.0f / 256.0f);
+        }
+      }
+    }
+    if (want_taps) {
+      d_taps_f32_.invalidate_host_reads(static_cast<std::size_t>(M) * 3u * H * sizeof(float));
+      d_x_act_.invalidate_host_reads(static_cast<std::size_t>(M) * H * sizeof(std::uint16_t));
+      const auto* tf = static_cast<const float*>(d_taps_f32_.p);
+      const auto* xfa = static_cast<const std::uint16_t*>(d_x_act_.p);
+      for (int m = 0; m < M; ++m) {
+        for (int t = 0; t < 3; ++t) {
+          const float* src = tf + (static_cast<std::size_t>(m) * 3u + t) * H;
+          std::uint16_t* dst = spec_opts->out_taps_act + (static_cast<std::size_t>(m) * 4u + t) * H;
+          for (int c = 0; c < H; ++c) dst[c] = detail::float_to_act(src[c]);
+        }
+        std::memcpy(spec_opts->out_taps_act + (static_cast<std::size_t>(m) * 4u + 3u) * H,
+                    xfa + static_cast<std::size_t>(m) * H, static_cast<std::size_t>(H) * sizeof(std::uint16_t));
+      }
+    }
+    if (want_snap) {
+      PortableVerifySnapshot& snap = *spec_opts->snapshot;
+      snap.gpu_resident = use_gpu_attn;
+      const std::size_t hk_b = snap.hist_k.size() * sizeof(float);
+      const std::size_t ha_b = snap.hist_attn.size() * sizeof(float);
+      d_hist_k_.invalidate_host_reads(hk_b);
+      d_hist_v_.invalidate_host_reads(hk_b);
+      d_hist_attn_.invalidate_host_reads(ha_b);
+      d_hist_mlp_.invalidate_host_reads(ha_b);
+      std::memcpy(snap.hist_k.data(), d_hist_k_.p, hk_b);
+      std::memcpy(snap.hist_v.data(), d_hist_v_.p, hk_b);
+      std::memcpy(snap.hist_attn.data(), d_hist_attn_.p, ha_b);
+      std::memcpy(snap.hist_mlp.data(), d_hist_mlp_.p, ha_b);
     }
     if (timings) timings->unembed_ms += elapsed_ms(t_unemb);
 
     const auto t_softcap = std::chrono::steady_clock::now();
     if (st.last_logits.size() != static_cast<std::size_t>(V)) st.last_logits.resize(static_cast<std::size_t>(V));
-    detail::portable_logit_softcap(static_cast<const float*>(d_y_f32_.p), 1, V, st.last_logits.data(), pfor, pfor_ctx);
-    st.has_logits = true;
-    if (out_last_logits) std::memcpy(out_last_logits, st.last_logits.data(), static_cast<std::size_t>(V) * sizeof(float));
+    if (want_all_logits) {
+      detail::portable_logit_softcap(static_cast<const float*>(d_y_f32_.p), M, V, spec_opts->out_all_logits,
+                                     pfor, pfor_ctx);
+      std::memcpy(st.last_logits.data(), spec_opts->out_all_logits + static_cast<std::size_t>(M - 1) * V,
+                  static_cast<std::size_t>(V) * sizeof(float));
+      st.has_logits = true;
+      if (out_last_logits) std::memcpy(out_last_logits, st.last_logits.data(), static_cast<std::size_t>(V) * sizeof(float));
+    } else if (do_unembed) {
+      detail::portable_logit_softcap(static_cast<const float*>(d_y_f32_.p), 1, V, st.last_logits.data(), pfor, pfor_ctx);
+      st.has_logits = true;
+      if (out_last_logits) std::memcpy(out_last_logits, st.last_logits.data(), static_cast<std::size_t>(V) * sizeof(float));
+    } else {
+      st.has_logits = false;
+    }
     if (timings) timings->misc_ms += elapsed_ms(t_softcap);
 
-    st.length = pos0 + 1;
+    st.length = pos0 + M;
     if (static_cast<int>(st.history_tokens.size()) > pos0) {
       st.history_tokens.resize(static_cast<std::size_t>(pos0));
     }
-    st.history_tokens.push_back(tokens[0]);
+    st.history_tokens.insert(st.history_tokens.end(), tokens.begin(), tokens.end());
     return true;
   }
 
-  // Fallback path (prefill M > 1 or non-GPU-M1 test weights) mutates host KV directly.
+  // Fallback path (prefill M > 8 or CPU/non-GPU-attn backend) mutates host KV directly.
   gpu_kv_owner_ = nullptr;
   gpu_kv_next_pos_ = -1;
+  if (want_heat && spec_opts->decay_thermal_before) {
+    for (float& hv : st.thermal_heat) hv *= PortableState::kThermalDecay;
+  }
+  int fb_tap_idx = 0;
 
   auto fill_blocks = [&](int l, int p, const float** out_arr) -> int {
     if (l < 1) return 0;
@@ -2603,6 +2838,14 @@ bool PortableEngine::run_tokens(PortableState& st,
     } else {
       detail::portable_mix(blocks, base, write, partial_out, l > 0 ? queries : nullptr,
                            l > 0 ? nq : 1, lw.attn_norm_mix.data(), M, xin.data(), nullptr);
+    }
+    if (want_taps && fb_tap_idx < 3 && v == kTapVisits[fb_tap_idx]) {
+      for (int m = 0; m < M; ++m) {
+        const float* src = hid_ptr + static_cast<std::size_t>(m) * H;
+        std::uint16_t* dst = spec_opts->out_taps_act + (static_cast<std::size_t>(m) * 4u + fb_tap_idx) * H;
+        for (int c = 0; c < H; ++c) dst[c] = detail::float_to_act(src[c]);
+      }
+      ++fb_tap_idx;
     }
     if (timings) timings->misc_ms += elapsed_ms(t_misc0);
 
@@ -2750,8 +2993,23 @@ bool PortableEngine::run_tokens(PortableState& st,
     }
     if (timings) timings->dense_ms += elapsed_ms(t_dense0);
 
+    if (want_snap) {
+      PortableVerifySnapshot& snap = *spec_opts->snapshot;
+      for (int m = 0; m < M; ++m) {
+        const float* pm = proj_ptr + static_cast<std::size_t>(m) * R;
+        std::memcpy(snap.hist_k.data() + (static_cast<std::size_t>(v) * M + m) * model::KV_DIM,
+                    pm + model::SEG_BEGIN[model::SEG_K], static_cast<std::size_t>(model::KV_DIM) * sizeof(float));
+        std::memcpy(snap.hist_v.data() + (static_cast<std::size_t>(v) * M + m) * model::KV_DIM,
+                    pm + model::SEG_BEGIN[model::SEG_V], static_cast<std::size_t>(model::KV_DIM) * sizeof(float));
+      }
+    }
+
     const auto t_attn0 = std::chrono::steady_clock::now();
-    detail::portable_attn_step(lw, v, st, proj_ptr, R, M, pos0, attn_out.data(), cfg_.num_threads, pfor, pfor_ctx);
+    const int heat_qmin = (want_heat && spec_opts->track_thermal_all_tokens) ? st.thermal_min_qpos : pos0;
+    const int heat_qmax = (want_heat && spec_opts->track_thermal_all_tokens) ? -1 : pos0;
+    detail::portable_attn_step(lw, v, st, proj_ptr, R, M, pos0, attn_out.data(), cfg_.num_threads, pfor, pfor_ctx,
+                               want_heat ? st.thermal_heat.data() : nullptr,
+                               want_heat ? st.thermal_max_pages() : 0, heat_qmin, heat_qmax);
     if (timings) timings->attn_ms += elapsed_ms(t_attn0);
 
     const auto t_wo0 = std::chrono::steady_clock::now();
@@ -2801,6 +3059,12 @@ bool PortableEngine::run_tokens(PortableState& st,
     }
     if (timings) timings->dense_ms += elapsed_ms(t_wo0);
 
+    if (want_snap) {
+      PortableVerifySnapshot& snap = *spec_opts->snapshot;
+      std::memcpy(snap.hist_attn.data() + static_cast<std::size_t>(v) * M * H, wo_out_ptr,
+                  static_cast<std::size_t>(M) * H * sizeof(float));
+    }
+
     const auto t_misc1 = std::chrono::steady_clock::now();
     detail::portable_static_conv(wo_out_ptr, H, M, lw.attn_conv.data(), st.conv_attn_at(v), y.data());
 
@@ -2822,21 +3086,32 @@ bool PortableEngine::run_tokens(PortableState& st,
                             pfor, pfor_ctx);
     if (timings) timings->misc_ms += elapsed_ms(t_misc1);
 
-    run_layer_moe(l, v, M, xm.data(), idx.data(), wts.data(), st, y2.data(), timings);
+    float* hist_mlp_v = want_snap ? (spec_opts->snapshot->hist_mlp.data() + static_cast<std::size_t>(v) * M * H) : nullptr;
+    run_layer_moe(l, v, M, xm.data(), idx.data(), wts.data(), st, y2.data(), timings, hist_mlp_v);
   }
 
-  // Final read & head over last token row [M - 1]
+  // Final read & head over [0..M-1] (verify) or last token row [M - 1]
   {
     const auto t_fmix = std::chrono::steady_clock::now();
     const std::array<const float*, 4> fblocks = {B0.data(), B1.data(), B2[2].data(), E[2].data()};
     detail::portable_mix(fblocks, part.data(), y2.data(), nullptr, weights_.final_query.data(), 1,
                          weights_.final_norm.data(), M, xf.data(), nullptr);
+    if (want_taps) {
+      for (int m = 0; m < M; ++m) {
+        std::memcpy(spec_opts->out_taps_act + (static_cast<std::size_t>(m) * 4u + 3u) * H,
+                    xf.data() + static_cast<std::size_t>(m) * H, static_cast<std::size_t>(H) * sizeof(std::uint16_t));
+      }
+    }
     if (timings) timings->misc_ms += elapsed_ms(t_fmix);
 
     const auto t_unemb = std::chrono::steady_clock::now();
     const int V = weights_.unpadded_vocab_size;
+    const int unemb_m = want_all_logits ? M : 1;
+    const std::uint16_t* xf_in = want_all_logits ? xf.data() : (xf.data() + static_cast<std::size_t>(M - 1) * H);
+    if (scratch_.raw_logits.size() < static_cast<std::size_t>(unemb_m) * V) {
+      scratch_.raw_logits.resize(static_cast<std::size_t>(unemb_m) * V);
+    }
     const float* raw_logits_ptr = scratch_.raw_logits.data();
-    const std::uint16_t* xf_last = xf.data() + static_cast<std::size_t>(M - 1) * H;
     bool all_slabs_gpu_dense = !weights_.unembed_slabs.empty();
     int total_slab_rows = 0;
     for (const auto& slab : weights_.unembed_slabs) {
@@ -2847,11 +3122,11 @@ bool PortableEngine::run_tokens(PortableState& st,
       total_slab_rows += slab.rows;
     }
     if (all_slabs_gpu_dense && total_slab_rows == V) {
-      const std::size_t x_bytes = static_cast<std::size_t>(H) * sizeof(std::uint16_t);
-      const std::size_t y_bytes = static_cast<std::size_t>(V) * sizeof(float);
+      const std::size_t x_bytes = static_cast<std::size_t>(unemb_m) * H * sizeof(std::uint16_t);
+      const std::size_t y_bytes = static_cast<std::size_t>(unemb_m) * V * sizeof(float);
       if (d_x_act_.bytes < x_bytes) d_x_act_ = DeviceBuffer(x_bytes);
       if (d_y_f32_.bytes < y_bytes) d_y_f32_ = DeviceBuffer(y_bytes);
-      std::memcpy(d_x_act_.p, xf_last, x_bytes);
+      std::memcpy(d_x_act_.p, xf_in, x_bytes);
       d_x_act_.flush_host_writes(x_bytes);
 
       int r_off = 0;
@@ -2859,7 +3134,7 @@ bool PortableEngine::run_tokens(PortableState& st,
         const auto& slab = weights_.unembed_slabs[si];
         if (slab.is_q4) {
           ops::Q4RowGemvDesc desc;
-          desc.M = 1;
+          desc.M = unemb_m;
           desc.rows = slab.rows;
           desc.cols = slab.cols;
           desc.x_stride = slab.cols;
@@ -2878,7 +3153,7 @@ bool PortableEngine::run_tokens(PortableState& st,
           ops::run_q4_row_gemv(desc, args, stream_.handle());
         } else {
           ops::Fp8RowGemvDesc desc;
-          desc.M = 1;
+          desc.M = unemb_m;
           desc.rows = slab.rows;
           desc.cols = slab.cols;
           desc.x_stride = slab.cols;
@@ -2904,7 +3179,7 @@ bool PortableEngine::run_tokens(PortableState& st,
     } else {
       int r_off = 0;
       for (const auto& slab : weights_.unembed_slabs) {
-        run_dense_gemv(slab, xf_last, 1, scratch_.raw_logits.data() + r_off, V);
+        run_dense_gemv(slab, xf_in, unemb_m, scratch_.raw_logits.data() + r_off, V);
         r_off += slab.rows;
       }
     }
@@ -2912,7 +3187,13 @@ bool PortableEngine::run_tokens(PortableState& st,
 
     const auto t_softcap = std::chrono::steady_clock::now();
     if (st.last_logits.size() != static_cast<std::size_t>(V)) st.last_logits.resize(static_cast<std::size_t>(V));
-    detail::portable_logit_softcap(raw_logits_ptr, 1, V, st.last_logits.data(), pfor, pfor_ctx);
+    if (want_all_logits) {
+      detail::portable_logit_softcap(raw_logits_ptr, M, V, spec_opts->out_all_logits, pfor, pfor_ctx);
+      std::memcpy(st.last_logits.data(), spec_opts->out_all_logits + static_cast<std::size_t>(M - 1) * V,
+                  static_cast<std::size_t>(V) * sizeof(float));
+    } else {
+      detail::portable_logit_softcap(raw_logits_ptr, 1, V, st.last_logits.data(), pfor, pfor_ctx);
+    }
     st.has_logits = true;
     if (out_last_logits) std::memcpy(out_last_logits, st.last_logits.data(), static_cast<std::size_t>(V) * sizeof(float));
     if (timings) timings->misc_ms += elapsed_ms(t_softcap);
@@ -2990,9 +3271,171 @@ bool PortableEngine::prefill(PortableState& st,
   return true;
 }
 
-void PortableEngine::decode_step(PortableState& st, std::int32_t token, int pos, float* out_logits) {
+bool PortableEngine::prefill_with_taps(PortableState& st,
+                                       std::span<const std::int32_t> tokens,
+                                       int pos0,
+                                       float* out_last_logits,
+                                       std::vector<std::uint16_t>* out_taps_act,
+                                       bool track_thermal_heat,
+                                       const std::atomic<bool>* cancel_flag) {
+  const int T = static_cast<int>(tokens.size());
+  if (T < 1) throw std::invalid_argument("portable::prefill_with_taps: empty tokens");
+  if (pos0 != st.length) throw std::invalid_argument("portable::prefill_with_taps: pos0 must equal st.length");
+  if (out_taps_act) out_taps_act->resize(static_cast<std::size_t>(T) * 4u * H);
+  if (track_thermal_heat) {
+    st.thermal_min_qpos = std::max(0, pos0 + T - 256);
+  }
+  const int chunk_sz = std::max(1, cfg_.prefill_chunk);
+  for (int off = 0; off < T; off += chunk_sz) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+      return false;
+    }
+    const int n = std::min(chunk_sz, T - off);
+    const bool is_last = (off + n == T);
+    SpecRunOptions opts;
+    opts.out_taps_act = out_taps_act ? (out_taps_act->data() + static_cast<std::size_t>(off) * 4u * H) : nullptr;
+    opts.track_thermal_heat = track_thermal_heat;
+    opts.track_thermal_all_tokens = true;
+    opts.decay_thermal_before = false;
+    if (!run_tokens(st, tokens.subspan(off, n), pos0 + off, is_last ? out_last_logits : nullptr, cancel_flag, nullptr,
+                    &opts)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool PortableEngine::verify_block(PortableState& st,
+                                  std::span<const std::int32_t> tokens,
+                                  int pos0,
+                                  float* out_all_logits,
+                                  std::uint16_t* out_taps_act,
+                                  PortableVerifySnapshot& snap,
+                                  bool track_thermal_heat,
+                                  PortableStageTimings* timings) {
+  if (tokens.empty() || tokens.size() > 8u) {
+    throw std::invalid_argument("portable::verify_block: tokens size must be in [1, 8]");
+  }
+  if (st.kv_last_full && tokens.size() > 1u) {
+    throw std::invalid_argument(
+        "portable::verify_block: speculative M>1 verification requires kv_last_full=false "
+        "(distinct per-pass full KV slots for strict M=1 bit-exact parity)");
+  }
+  if (pos0 != st.length) throw std::invalid_argument("portable::verify_block: pos0 must equal st.length");
+  SpecRunOptions opts;
+  opts.out_all_logits = out_all_logits;
+  opts.out_taps_act = out_taps_act;
+  opts.snapshot = &snap;
+  opts.track_thermal_heat = track_thermal_heat;
+  opts.track_thermal_all_tokens = false;
+  opts.decay_thermal_before = track_thermal_heat;
+  return run_tokens(st, tokens, pos0, nullptr, nullptr, timings, &opts);
+}
+
+void PortableEngine::rollback_verify(PortableState& st,
+                                     const PortableVerifySnapshot& snap,
+                                     int n_keep,
+                                     const float* accepted_last_logits) {
+  if (n_keep < 1 || n_keep > snap.M) {
+    throw std::invalid_argument("portable::rollback_verify: n_keep out of [1, M]");
+  }
+  if (st.length != snap.pos0 + snap.M) {
+    throw std::invalid_argument("portable::rollback_verify: state length does not match snapshot");
+  }
+  if (n_keep == snap.M) {
+    if (accepted_last_logits != nullptr) {
+      const int V = weights_.unpadded_vocab_size;
+      if (st.last_logits.size() != static_cast<std::size_t>(V)) st.last_logits.resize(static_cast<std::size_t>(V));
+      std::memcpy(st.last_logits.data(), accepted_last_logits, static_cast<std::size_t>(V) * sizeof(float));
+      st.has_logits = true;
+    }
+    return;
+  }
+
+  const int M = snap.M;
+  const int pos0 = snap.pos0;
+
+  // 1. Restore overwritten sliding ring slots for rejected positions [n_keep .. M - 1].
+  const std::size_t ring_row_bytes = static_cast<std::size_t>(model::KV_DIM) * sizeof(std::uint16_t);
+  const std::size_t ring_stride = static_cast<std::size_t>(model::WINDOW) * ring_row_bytes;
+  const bool update_gpu = (snap.gpu_resident && gpu_kv_owner_ == &st);
+  for (int r = 0; r < model::NUM_SLIDING_VISITS; ++r) {
+    std::uint16_t* rk = st.k_ring_at(r);
+    std::uint16_t* rv = st.v_ring_at(r);
+    std::int64_t* rp = st.ring_pos_at(r);
+    for (int m = n_keep; m < M; ++m) {
+      const int slot = (pos0 + m) % model::WINDOW;
+      const std::size_t src_off = (static_cast<std::size_t>(r) * M + m) * model::KV_DIM;
+      std::memcpy(rk + static_cast<std::size_t>(slot) * model::KV_DIM, snap.orig_ring_k.data() + src_off,
+                  ring_row_bytes);
+      std::memcpy(rv + static_cast<std::size_t>(slot) * model::KV_DIM, snap.orig_ring_v.data() + src_off,
+                  ring_row_bytes);
+      const std::int64_t old_p = snap.orig_ring_pos[static_cast<std::size_t>(r) * M + m];
+      rp[slot] = old_p;
+      if (update_gpu) {
+        const std::size_t gpu_off = static_cast<std::size_t>(r) * ring_stride + static_cast<std::size_t>(slot) * ring_row_bytes;
+        std::memcpy(static_cast<std::uint8_t*>(d_k_ring_.p) + gpu_off, snap.orig_ring_k.data() + src_off, ring_row_bytes);
+        d_k_ring_.flush_host_writes(ring_row_bytes, gpu_off);
+        std::memcpy(static_cast<std::uint8_t*>(d_v_ring_.p) + gpu_off, snap.orig_ring_v.data() + src_off, ring_row_bytes);
+        d_v_ring_.flush_host_writes(ring_row_bytes, gpu_off);
+        const std::size_t rp_idx = static_cast<std::size_t>(r) * model::WINDOW + static_cast<std::size_t>(slot);
+        static_cast<std::int32_t*>(d_ring_pos_.p)[rp_idx] = static_cast<std::int32_t>(old_p);
+        d_ring_pos_.flush_host_writes(sizeof(std::int32_t), rp_idx * sizeof(std::int32_t));
+      }
+    }
+  }
+
+  // 2. Reconstruct exact 3-slot short-conv states after token n_keep - 1 from [orig[0..2], hist[0..n_keep-1]].
+  auto rewind_conv = [&](std::vector<float>& dst_vec, const std::vector<float>& orig_vec,
+                         const std::vector<float>& hist_vec, int width) {
+    for (int v = 0; v < model::NUM_VISITS; ++v) {
+      float* dst = dst_vec.data() + static_cast<std::size_t>(v) * 3u * width;
+      const float* orig = orig_vec.data() + static_cast<std::size_t>(v) * 3u * width;
+      const float* hist = hist_vec.data() + static_cast<std::size_t>(v) * M * width;
+      for (int j = 0; j < 3; ++j) {
+        const int idx = n_keep + j;
+        const float* src = (idx < 3) ? (orig + static_cast<std::size_t>(idx) * width)
+                                     : (hist + static_cast<std::size_t>(idx - 3) * width);
+        std::memcpy(dst + static_cast<std::size_t>(j) * width, src, static_cast<std::size_t>(width) * sizeof(float));
+      }
+    }
+  };
+  rewind_conv(st.conv_k, snap.orig_conv_k, snap.hist_k, model::KV_DIM);
+  rewind_conv(st.conv_v, snap.orig_conv_v, snap.hist_v, model::KV_DIM);
+  rewind_conv(st.conv_attn, snap.orig_conv_attn, snap.hist_attn, H);
+  rewind_conv(st.conv_mlp, snap.orig_conv_mlp, snap.hist_mlp, H);
+
+  if (update_gpu) {
+    const std::size_t conv_kv_bytes = st.conv_k.size() * sizeof(float);
+    const std::size_t conv_all_bytes = st.conv_attn.size() * sizeof(float);
+    std::memcpy(d_conv_k_.p, st.conv_k.data(), conv_kv_bytes);
+    d_conv_k_.flush_host_writes(conv_kv_bytes);
+    std::memcpy(d_conv_v_.p, st.conv_v.data(), conv_kv_bytes);
+    d_conv_v_.flush_host_writes(conv_kv_bytes);
+    std::memcpy(d_conv_attn_.p, st.conv_attn.data(), conv_all_bytes);
+    d_conv_attn_.flush_host_writes(conv_all_bytes);
+    std::memcpy(d_conv_mlp_.p, st.conv_mlp.data(), conv_all_bytes);
+    d_conv_mlp_.flush_host_writes(conv_all_bytes);
+    gpu_kv_next_pos_ = pos0 + n_keep;
+  }
+
+  st.length = pos0 + n_keep;
+  st.history_tokens.resize(static_cast<std::size_t>(pos0 + n_keep));
+  const int V = weights_.unpadded_vocab_size;
+  if (accepted_last_logits != nullptr) {
+    if (st.last_logits.size() != static_cast<std::size_t>(V)) st.last_logits.resize(static_cast<std::size_t>(V));
+    std::memcpy(st.last_logits.data(), accepted_last_logits, static_cast<std::size_t>(V) * sizeof(float));
+    st.has_logits = true;
+  } else {
+    std::fill(st.last_logits.begin(), st.last_logits.end(), 0.0f);
+    st.has_logits = false;
+  }
+}
+
+void PortableEngine::decode_step(PortableState& st, std::int32_t token, int pos, float* out_logits,
+                                 PortableStageTimings* timings) {
   const std::int32_t tok = token;
-  (void)run_tokens(st, std::span<const std::int32_t>{&tok, 1}, pos, out_logits, nullptr);
+  (void)run_tokens(st, std::span<const std::int32_t>{&tok, 1}, pos, out_logits, nullptr, timings);
 }
 
 std::int32_t PortableEngine::sample_token(const float* logits,

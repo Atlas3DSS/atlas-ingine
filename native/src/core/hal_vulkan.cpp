@@ -933,6 +933,8 @@ std::shared_ptr<VulkanContext> init_vulkan_context() {
   ctx->dev_table.subgroup_size =
       ctx->subgroup_props.subgroupSize > 0u ? ctx->subgroup_props.subgroupSize : 1u;
   ctx->dev_table.max_per_stage_storage_buffers = ctx->props.limits.maxPerStageDescriptorStorageBuffers;
+  ctx->dev_table.max_compute_workgroup_invocations = ctx->props.limits.maxComputeWorkGroupInvocations;
+  ctx->dev_table.max_compute_workgroup_size_x = ctx->props.limits.maxComputeWorkGroupSize[0];
   ctx->dev_table.has_subgroup_arithmetic =
       sg_compute && ((ctx->subgroup_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u);
   ctx->dev_table.has_subgroup_shuffle =
@@ -1965,6 +1967,51 @@ void memcpy_d2d_async(void* dst_dev, const void* src_dev, std::size_t bytes, Str
   region.dstOffset = static_cast<VkDeviceSize>(dst.raw_offset);
   region.size = static_cast<VkDeviceSize>(bytes);
   ctx->vkCmdCopyBuffer(ss->active_cmd, src.buffer, dst.buffer, 1, &region);
+  record_memory_barrier_locked(
+      *ss, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+      VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+          VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT);
+}
+
+void memcpy_d2d_strided_async(void* dst_dev, std::size_t dst_stride_bytes, const void* src_dev,
+                              std::size_t src_stride_bytes, std::size_t row_bytes, int count,
+                              StreamHandle stream) {
+  if (count <= 0 || row_bytes == 0) return;
+  if (count == 1) {
+    memcpy_d2d_async(dst_dev, src_dev, row_bytes, stream);
+    return;
+  }
+  if (!dst_dev || !src_dev) throw std::invalid_argument("hal::memcpy_d2d_strided_async: null pointer");
+  auto ctx = get_context();
+  const std::size_t src_span = static_cast<std::size_t>(count - 1) * src_stride_bytes + row_bytes;
+  const std::size_t dst_span = static_cast<std::size_t>(count - 1) * dst_stride_bytes + row_bytes;
+  const AllocLookup src = lookup_allocation(*ctx, src_dev, src_span);
+  const AllocLookup dst = lookup_allocation(*ctx, dst_dev, dst_span);
+
+  VkBufferCopy stack_regions[16];
+  std::vector<VkBufferCopy> heap_regions;
+  VkBufferCopy* regions = stack_regions;
+  if (count > 16) {
+    heap_regions.resize(static_cast<std::size_t>(count));
+    regions = heap_regions.data();
+  }
+  for (int i = 0; i < count; ++i) {
+    regions[i].srcOffset = static_cast<VkDeviceSize>(src.raw_offset + static_cast<std::size_t>(i) * src_stride_bytes);
+    regions[i].dstOffset = static_cast<VkDeviceSize>(dst.raw_offset + static_cast<std::size_t>(i) * dst_stride_bytes);
+    regions[i].size = static_cast<VkDeviceSize>(row_bytes);
+  }
+
+  auto ss = resolve_stream(ctx, stream);
+  std::lock_guard<std::mutex> lock(ss->mutex);
+  ensure_recording_locked(*ss);
+  record_memory_barrier_locked(
+      *ss, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_PIPELINE_STAGE_TRANSFER_BIT,
+      VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+  ctx->vkCmdCopyBuffer(ss->active_cmd, src.buffer, dst.buffer, static_cast<std::uint32_t>(count), regions);
   record_memory_barrier_locked(
       *ss, VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
