@@ -448,7 +448,8 @@ At the six timings the on-card window held 55,296, 40,960, 45,056, 49,152, 53,24
 
 - Four of the six cards that ran 5,000,000 tokens answer 24 of 24 there; the A100 and the RTX 3090 answer 23 each. The TITAN RTX stopped at its time limit after 3M and the RTX 4090 stopped when host memory ran out after 4M; the lengths above were not run. Exact recall 540 of 540, dead-end 270 of 270, multi-hop 240 of 270.
 - The rule defines clean lengths and sets no acceptance threshold. Only the 4M and 5M questions are unseen. One run per card, internal checks, no baseline arm.
-- The limits, the per-card hashes and an observation made after the runs are in the [report](docs/FIVE_MILLION_SILICON_LADDER.md).
+- The limits and an observation made after the runs are in the [report](docs/FIVE_MILLION_SILICON_LADDER.md).
+- Result / re-grade file sha256: Tesla V100 `af2293cb547a` / `9e9746b689c1`; TITAN RTX `3e584c0a6994` / `cfd056dfdc72`; A100 `2781ed2819c3` / `f2db170800c9`; RTX 3090 `fe2ca1b080db` / `1ce64df39ba1`; RTX 4090 `e0a4c05ea77e` / `972b98acd7a1`; H100 `73f74a68b7ff` / `0c9d6d0920ec`; RTX 5090 `418944374d68` / `4bd8ed9654ea`; RTX PRO 6000 `afd0f4346866` / `c2e046a1f13a`.
 
 ### Speed as the context fills: what is measured
 
