@@ -401,6 +401,33 @@ void test_ggml_dequantizers() {
     dequantize_row_to_f32(2, raw, out);
     for (float v : out) CHECK(std::fabs(v - 1.0f) < 1e-6f);
   }
+  // IQ4_NL: d=0.25, lo nibble=8 (lut=+1 -> +0.25), hi nibble=15 (lut=+113 -> +28.25)
+  {
+    std::vector<std::uint8_t> raw(18, 0xf8);
+    const std::uint16_t d = f32_to_fp16_simple(0.25f);
+    raw[0] = static_cast<std::uint8_t>(d & 0xffu);
+    raw[1] = static_cast<std::uint8_t>(d >> 8);
+    std::vector<float> out(32);
+    dequantize_row_to_f32(20, raw, out);
+    for (int i = 0; i < 16; ++i) CHECK(std::fabs(out[i] - 0.25f) < 1e-6f);
+    for (int i = 16; i < 32; ++i) CHECK(std::fabs(out[i] - 28.25f) < 1e-6f);
+  }
+  // IQ4_XS: d=0.5, sh=0xaaaa (hi bits=2 -> ls=32+1=33 for all 8 sub-blocks via sl=0x11), qs=0x98 (lut +1 / +13)
+  {
+    std::vector<std::uint8_t> raw(136, 0x98);
+    const std::uint16_t d = f32_to_fp16_simple(0.5f);
+    raw[0] = static_cast<std::uint8_t>(d & 0xffu);
+    raw[1] = static_cast<std::uint8_t>(d >> 8);
+    raw[2] = 0xaa;
+    raw[3] = 0xaa;
+    for (int i = 4; i < 8; ++i) raw[i] = 0x11;
+    std::vector<float> out(256);
+    dequantize_row_to_f32(23, raw, out);
+    for (int ib = 0; ib < 8; ++ib) {
+      for (int j = 0; j < 16; ++j) CHECK(std::fabs(out[32 * ib + j] - 0.5f) < 1e-6f);
+      for (int j = 16; j < 32; ++j) CHECK(std::fabs(out[32 * ib + j] - 6.5f) < 1e-6f);
+    }
+  }
   std::printf("PASS test_ggml_dequantizers\n");
 }
 

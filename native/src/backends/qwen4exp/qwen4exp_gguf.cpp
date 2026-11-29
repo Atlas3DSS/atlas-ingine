@@ -687,6 +687,43 @@ void dequantize_row_to_f32(std::uint32_t type_id, std::span<const std::uint8_t> 
       }
       return;
     }
+    case 20: {  // IQ4_NL: fp16 d (2B) + 16 packed 4-bit LUT indices (lo 0..15, hi 16..31)
+      static constexpr std::int8_t kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                                 1,    13,   25,  38,  53,  69,  89,  113};
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = src + b * 18;
+        const float d = fp16_to_f32(read_le16(blk));
+        const std::uint8_t* qs = blk + 2;
+        float* dst = out.data() + b * 32;
+        for (int j = 0; j < 16; ++j) {
+          dst[j] = d * static_cast<float>(kIq4nl[qs[j] & 0x0fu]);
+          dst[j + 16] = d * static_cast<float>(kIq4nl[qs[j] >> 4]);
+        }
+      }
+      return;
+    }
+    case 23: {  // IQ4_XS: fp16 d (2B) + u16 scales_h (2B) + 4B scales_l + 128B qs (8x32)
+      static constexpr std::int8_t kIq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                                 1,    13,   25,  38,  53,  69,  89,  113};
+      for (std::size_t b = 0; b < nb; ++b) {
+        const std::uint8_t* blk = src + b * 136;
+        const float d = fp16_to_f32(read_le16(blk));
+        const std::uint16_t sh = read_le16(blk + 2);
+        const std::uint8_t* sl = blk + 4;
+        const std::uint8_t* qs = blk + 8;
+        float* dst = out.data() + b * 256;
+        for (int ib = 0; ib < 8; ++ib, qs += 16) {
+          const int ls =
+              ((sl[ib / 2] >> (4 * (ib % 2))) & 0x0fu) | (static_cast<int>((sh >> (2 * ib)) & 3u) << 4);
+          const float dl = d * static_cast<float>(ls - 32);
+          for (int j = 0; j < 16; ++j) {
+            dst[32 * ib + j] = dl * static_cast<float>(kIq4nl[qs[j] & 0x0fu]);
+            dst[32 * ib + j + 16] = dl * static_cast<float>(kIq4nl[qs[j] >> 4]);
+          }
+        }
+      }
+      return;
+    }
     default:
       throw std::invalid_argument(std::string("dequantize_row_to_f32 not implemented for GGML type ") +
                                   ggml_type_name(type_id));
