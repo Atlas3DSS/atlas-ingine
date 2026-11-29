@@ -37,6 +37,7 @@
 - [CHANTLESS_AND_PLATOS_KEYS.md](docs/CHANTLESS_AND_PLATOS_KEYS.md): Chantless with Plato's Keys on YuE2-3B music, what is published and what is still in progress
 - [LORA_EXPLAINER.md](docs/LORA_EXPLAINER.md): one-page plain-English guide to LoRA cartridges and stacking (deeper references: [stacking report](docs/LORA_MANIFOLD_STACKING_REPORT.md) · [cartridge technical reference](docs/LORA_CARTRIDGE_AGENT_GUIDE.md))
 - [WORLD_MODEL_TURNAROUND.md](modules/zero_gradient_omni_modal_grafting/world_model_turnaround/WORLD_MODEL_TURNAROUND.md): 360° turnaround example
+
 **Newly verified (28 November 2026).** Each result is given with its limit; tables and methods are in [README_AGENTS.md](README_AGENTS.md#best-verified-benchmarks-at-a-glance).
 
 - **Prefill, measured on the branch of pull request #63 before it was merged into `main`:** with the 9 GB EXL3 checkpoint an RTX PRO 6000 reads a 16,384-token prompt at 11,126 tok/s and a 63,488-token prompt at 12,075 tok/s, 1.231× and 1.277× the previous build with identical output logits (0 of 200,058 differ). The native checkpoint on that card did not gain (1.044× and 0.960×). On a Tesla V100 the EXL3 gain is 3.041× and 2.674×, and there the logits no longer match the previous build. [Details](README_AGENTS.md#prefill-after-pull-request-63-rtx-pro-6000-and-tesla-v100)
