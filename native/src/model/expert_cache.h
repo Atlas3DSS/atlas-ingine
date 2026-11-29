@@ -44,6 +44,7 @@ struct OffloadConfig {
   bool kv_q4 = false;
   bool kv_last_full = false;
   bool spec = false;
+  bool dflash2_thermal = false;  // DFlash2 + thermal-sparse drafting global FP8 archive (~10 KiB/tok up to 64K)
   int kv_vram_mb = 0;  // when > 0, full KV cache is paged and capped to kv_vram_mb MiB of VRAM
   int loop_passes = PASSES;
   // Opt-in small-card knobs (#888, all default off / 0):

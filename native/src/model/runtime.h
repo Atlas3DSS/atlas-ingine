@@ -245,6 +245,7 @@ class Runtime {
   std::unique_ptr<Decoder> decoder_;
   std::unique_ptr<PersonaRuntime> persona_rt_;
   DeviceBuffer pos_, token_;
+  DeviceBuffer thermal_heat_;  // optional [max_pages] FP32 causal thermal page heat (#1034)
   std::map<int, Buffers> buffers_;
   std::map<int, bool> history_;
   std::map<int, cudaGraphExec_t> graphs_;

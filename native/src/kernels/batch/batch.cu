@@ -250,6 +250,8 @@ struct BatchedAttnKernelParams {
   ActT* saved_nkv;
   float* saved_nst;
   ActT* out;
+  float* thermal_heat;
+  int thermal_max_pages;
 };
 
 template <typename KV>
@@ -1470,6 +1472,8 @@ void batched_attn_decode(const BatchedAttnArgs& a, cudaStream_t stream) {
     kp.saved_nst = reinterpret_cast<float*>(ws + nst_off);
   }
   kp.out = a.out;
+  kp.thermal_heat = full ? a.thermal_heat : nullptr;
+  kp.thermal_max_pages = full ? a.thermal_max_pages : 0;
 
   if (full) {
     if (a.cache_fp8 && a.cache_v4) {
@@ -1773,6 +1777,8 @@ struct BatchedVerifyAttnKernelParams {
   ActT* saved_nkv;
   float* saved_nst;
   ActT* out;
+  float* thermal_heat;
+  int thermal_max_pages;
 };
 
 template <int W, bool F8>
@@ -2122,6 +2128,25 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
           for (int i = 0; i < GQA; ++i) {
             const float bias = hsum16(relv[i] * rp);
             if (need[u]) s[u][i] = fmaf(bf16r(bias), LOG2E, s[u][i]);
+          }
+        }
+      }
+      if constexpr (FULL) {
+        if (!is_new && tok == 0 && p.thermal_heat != nullptr && p.thermal_max_pages > 0 && c == 0) {
+          float* const heat_slot = p.thermal_heat + std::size_t(slot) * p.thermal_max_pages;
+#pragma unroll
+          for (int u = 0; u < U; ++u) {
+            if (valid[u]) {
+              float rel = -INFINITY;
+#pragma unroll
+              for (int i = 0; i < GQA; ++i) rel = fmaxf(rel, s[u][i] - sm.sink[0][i] * LOG2E);
+              if (rel > -12.0f) {
+                const int page = buf.kp[u] >> 4;
+                if (page >= 0 && page < p.thermal_max_pages) {
+                  atomicAdd(heat_slot + page, exp2f(fminf(8.0f, rel)));
+                }
+              }
+            }
           }
         }
       }
@@ -2757,6 +2782,8 @@ void batched_attn_verify(const BatchedVerifyAttnArgs& a, cudaStream_t stream) {
     kp.saved_nst = reinterpret_cast<float*>(ws + verify_ws_nst_off(a.B, a.W));
   }
   kp.out = a.out;
+  kp.thermal_heat = full ? a.thermal_heat : nullptr;
+  kp.thermal_max_pages = full ? a.thermal_max_pages : 0;
 
   if (full) {
     if (a.cache_fp8) {

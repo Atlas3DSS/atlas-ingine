@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -218,6 +219,17 @@ struct RuntimeOptions {
   // FP4 (E2M1) full-attention values with FP8 keys in the TP batch pool (needs kv_fp8): 0.75 of the FP8 pool.
   bool kv_fp4v = false;
   std::filesystem::path dflash2_dir;  // optional DFlash2DraftModel dir (implies native DFlash2 drafter when spec=true)
+  // Thermal-Sparse Speculative Drafting (#1034):
+  //   draft_thermal_budget < 0:  unset (uses INGINE_DRAFT_THERMAL_BUDGET if > 0, else 0 = off).
+  //   draft_thermal_budget == 0: explicitly disabled (stock drafter, overrides INGINE_DRAFT_THERMAL_BUDGET).
+  //   draft_thermal_budget > 0:  restricts drafter context attention to top-K thermal pages (PAGE=16) + sinks +
+  //                              recent tail (tokens, rounded up to multiple of 16, max 4096). Target verifier
+  //                              still verifies over full KV; token-level parity depends on target verification
+  //                              precision and determinism.
+  //   draft_thermal_rope:        DFlash2 Hook B RoPE mode: "" (unset -> INGINE_DF2_THERMAL_ROPE or "post"),
+  //                              "post", "compact", or "window".
+  int draft_thermal_budget = -1;
+  std::string draft_thermal_rope;
   KvCacheMode kv_cache_mode = KvCacheMode::PerPass;
   float spec_threshold = 0.8f;
   // Conversation parking: device memory (MiB) for the checkpoints of conversations displaced by another
@@ -290,6 +302,30 @@ struct RuntimeOptions {
   std::vector<int> device_ids;
   int split_layer = 0;
 };
+
+inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {
+  if (opt.draft_thermal_budget == 0) return 0;
+  if (opt.draft_thermal_budget > 0) return opt.draft_thermal_budget;
+  if (const char* env = std::getenv("INGINE_DRAFT_THERMAL_BUDGET"); env && env[0] != '\0') {
+    char* end = nullptr;
+    const long v = std::strtol(env, &end, 10);
+    if (end != env) {
+      while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') ++end;
+      if (*end == '\0' && v > 0) {
+        return v > 65536 ? 65536 : int(v);
+      }
+    }
+  }
+  return 0;
+}
+
+inline std::string effective_draft_thermal_rope(const RuntimeOptions& opt) {
+  if (!opt.draft_thermal_rope.empty()) return opt.draft_thermal_rope;
+  if (const char* env = std::getenv("INGINE_DF2_THERMAL_ROPE"); env && env[0] != '\0') {
+    return std::string(env);
+  }
+  return "post";
+}
 
 // Pooling strategy for POST /v1/embeddings (zero-KV, no-lm_head prefill path).
 enum class EmbeddingPooling : std::uint8_t {

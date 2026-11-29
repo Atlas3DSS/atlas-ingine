@@ -7,6 +7,7 @@
 #include "core/ops.h"
 #include "kernels/attn/attn.h"
 #include "kernels/dense/dense.h"
+#include "kernels/draft/draft.h"
 #include "kernels/moe/moe.h"
 
 #include <algorithm>
@@ -158,6 +159,9 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     throw std::invalid_argument("Decoder::decode: Buffers loop_passes mismatch");
   }
 
+  if (st.thermal_heat && st.thermal_max_pages > 0) {
+    kernels::draft::thermal_decay_f32(st.thermal_heat, st.thermal_max_pages, pos, 0.85f, stream);
+  }
   for (int v = 0; v < plan.num_visits; ++v) {
     const int l = plan.visits[std::size_t(v)].layer, p = plan.visits[std::size_t(v)].pass;
     const Layer& layer = w.layers[l];
@@ -252,6 +256,8 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
       } else {
         a.k_conv = f32p(layer.k_static);
         a.v_conv = f32p(layer.v_static);
+        a.thermal_heat = st.thermal_heat;
+        a.thermal_max_pages = st.thermal_max_pages;
         if (st.paged_kv) {
           a.k_cache = nullptr;
           a.v_cache = nullptr;

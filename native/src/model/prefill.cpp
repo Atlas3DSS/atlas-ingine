@@ -539,6 +539,11 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
       at.split_ml = attn_split_ml_;
       at.split_max = attn_split_max_;
     }
+    if (layer.full && st.thermal_heat && st.thermal_max_pages > 0) {
+      at.thermal_heat = st.thermal_heat;
+      at.thermal_max_pages = st.thermal_max_pages;
+      at.thermal_min_qpos = st.thermal_min_qpos;
+    }
     prof_begin();
     if (layer.full && st.paged_kv) {
       st.paged_kv->prefill_attention(st.full_slot(v), at, s);

@@ -249,6 +249,19 @@ inline DrafterVramPeakEstimate estimate_drafter_peak_bytes(std::size_t mtp_raw_b
   return {cat_bytes, load_peak, steady, std::max(load_peak, steady)};
 }
 
+// Exact VRAM bytes allocated for batched thermal-sparse drafting (BatchStatePool::thermal_heat + BatchDrafter active_pages).
+inline std::size_t estimate_batch_thermal_bytes(int max_batch, int max_ctx, int draft_thermal_budget) {
+  if (draft_thermal_budget <= 0 || max_batch <= 0 || max_ctx <= 0) return 0;
+  constexpr int kThermalPage = 16;
+  constexpr int kThermalMaxBudgetPages = 256;
+  const std::size_t max_pages = (std::size_t(max_ctx) + kThermalPage - 1) / kThermalPage;
+  const int budget_pages =
+      std::min(kThermalMaxBudgetPages, std::max(4, (draft_thermal_budget + kThermalPage - 1) / kThermalPage));
+  const std::size_t heat_bytes = std::size_t(max_batch) * max_pages * sizeof(float);
+  const std::size_t active_bytes = std::size_t(max_batch) * std::size_t(budget_pages) * sizeof(std::int32_t);
+  return heat_bytes + active_bytes;
+}
+
 // Canonical CUDA-graph batch bucket count matching BatchDecoder::build_batch_buckets(max_batch).
 inline int batch_decoder_bucket_count(int max_batch) {
   static constexpr int kCanonical[] = {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64};

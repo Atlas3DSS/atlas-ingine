@@ -133,6 +133,10 @@ struct AttnParams {
   float* split_ml = nullptr;
   int split_max = 0;
   bool force_split_k = false;
+  // Optional causal per-16-token-page thermal attention heat accumulator (full layers only; nullptr = off).
+  float* thermal_heat = nullptr;
+  int thermal_max_pages = 0;
+  int thermal_min_qpos = 0;
 };
 // flex.attend + the output gate of model._visit: scores (q.k)/sqrt(128) + rel bias (distance < 1024), masked,
 // softmax with the per-head sink folded in through the log-sum-exp. Q.K in BF16 MMA with FP32 accumulation

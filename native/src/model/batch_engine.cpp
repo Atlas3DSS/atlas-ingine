@@ -184,6 +184,9 @@ struct BatchStatePool {
   // Prefill writes and attends directly through `page_table`, eliminating the max_ctx-sized scratch buffer.
   DeviceBuffer k_full_pool, v_full_pool;
   DeviceBuffer page_table;  // int32 [max_batch, max_pages_per_slot]
+  // Optional per-slot causal thermal page heat accumulator [max_batch, thermal_max_pages] FP32 (#1034 Hook A).
+  DeviceBuffer thermal_heat;
+  int thermal_max_pages = 0;
 
   // Refcounted host-side allocator for physical full-KV pages + unified sliding-ring blocks.
   PagedKvPagePool pages;
@@ -311,7 +314,17 @@ struct BatchStatePool {
     st.conv_mlp = rm(static_cast<float*>(conv_mlp.p) + std::size_t(s) * conv_h_slot_stride, DType::FP32,
                      {NUM_VISITS, CONV_K - 1, HIDDEN});
     st.length = 0;
+    if (thermal_heat.p && thermal_max_pages > 0) {
+      st.thermal_heat = static_cast<float*>(thermal_heat.p) + std::size_t(s) * std::size_t(thermal_max_pages);
+      st.thermal_max_pages = thermal_max_pages;
+    }
     return st;
+  }
+
+  void init_thermal(int max_b, int ctx) {
+    thermal_max_pages = (ctx + kernels::draft::THERMAL_PAGE - 1) / kernels::draft::THERMAL_PAGE;
+    thermal_heat = DeviceBuffer(std::size_t(max_b) * std::size_t(thermal_max_pages) * sizeof(float));
+    thermal_heat.fill(0);
   }
 
   int free_slot_count() const {
@@ -839,6 +852,11 @@ class BatchDecoder {
 
     int prev_v = -1;
     int tap = 0;
+    if (verify_mode && pool_.thermal_heat.p && pool_.thermal_max_pages > 0) {
+      kernels::draft::batch_thermal_decay_f32(static_cast<float*>(pool_.thermal_heat.p), pool_.thermal_max_pages,
+                                              slot_ids_dev_, static_cast<const std::int64_t*>(pool_.slot_pos.p), B,
+                                              0.85f, stream);
+    }
     for (int v = 0; v < NUM_VISITS; ++v) {
       const int l = VISITS[v].layer, p = VISITS[v].pass;
       const Layer& layer = w.layers[l];
@@ -1008,6 +1026,8 @@ class BatchDecoder {
           va.cache_fp8 = pool_.kv_fp8;
           va.window = 0;
           va.log_scaling = true;
+          va.thermal_heat = static_cast<float*>(pool_.thermal_heat.p);
+          va.thermal_max_pages = pool_.thermal_max_pages;
         } else {
           const int ri = RING_INDEX[v];
           va.k_conv = f32p(layer.k_conv);
@@ -1200,6 +1220,8 @@ struct PrefixCheckpointGpu {
   DeviceBuffer conv_k, conv_v, conv_attn, conv_mlp;
   DeviceBuffer tail_k, tail_v;  // [NUM_FULL_VISITS, tail_tokens, KV_DIM] when tail_tokens > 0
   DeviceBuffer logits;          // [UNPADDED_VOCAB] fp32
+  int thermal_pages = 0;        // ceil(prefix_len / THERMAL_PAGE) when thermal drafting is active
+  DeviceBuffer thermal_heat;    // [thermal_pages] fp32
   bool has_draft = false;
   DraftCheckpointGpu draft;     // populated when RuntimeOptions::spec is enabled
 };
@@ -1335,8 +1357,10 @@ class BatchGenerator final : public Generator {
     if (cache_eligible && n > 0) {
       const StateIdentity identity = build_identity(full_prompt);
       if (const auto* hit = prefix_cache_.find_longest_prefix_const(identity, full_prompt.ids)) {
-        F = int(hit->tokens.size()) / bk::kPageSize;
-        hit_id = hit->id;
+        if ((!drafter_ || hit->payload.has_draft) && (!pool_.thermal_heat.p || hit->payload.thermal_pages > 0)) {
+          F = int(hit->tokens.size()) / bk::kPageSize;
+          hit_id = hit->id;
+        }
       }
     }
     if (!prefix_cache_.can_obtain_ring_block_excluding(pool_.pages, hit_id)) return false;
@@ -1379,7 +1403,8 @@ class BatchGenerator final : public Generator {
       const auto* hit = prefix_cache_.find_longest_prefix_const(expected_id, full_prompt.ids);
       const bool exact_retained = hit != nullptr && hit->tokens.size() == full_prompt.ids.size() &&
                                   std::equal(full_prompt.ids.begin(), full_prompt.ids.end(), hit->tokens.begin()) &&
-                                  (!drafter_ || hit->payload.has_draft);
+                                  (!drafter_ || hit->payload.has_draft) &&
+                                  (!pool_.thermal_heat.p || hit->payload.thermal_pages > 0);
       if (!exact_retained) {
         throw std::runtime_error(
             "warm_start: batched prefix cache could not retain exact warmed prefix and identity");
@@ -1418,6 +1443,7 @@ class BatchGenerator final : public Generator {
     const StateIdentity identity = build_identity(full_prompt);
     const auto* hit = cache_eligible ? prefix_cache_.find_longest_prefix(identity, prompt) : nullptr;
     if (hit && drafter_ && !hit->payload.has_draft) hit = nullptr;
+    if (hit && pool_.thermal_heat.p != nullptr && hit->payload.thermal_pages <= 0) hit = nullptr;
 
     const int L = hit ? int(hit->tokens.size()) : 0;
     const int F = L / bk::kPageSize;
@@ -1536,6 +1562,7 @@ class BatchGenerator final : public Generator {
       const std::vector<int> forced_splits = (L == 0) ? snapshot_test_prefill_splits() : std::vector<int>{};
       std::size_t split_idx = 0;
       std::size_t start = std::size_t(L);
+      st.thermal_min_qpos = std::max(0, n - 256);
       while (start < std::size_t(n)) {
         std::size_t target_end = std::min(start + chunk, std::size_t(n));
         if (split_idx < forced_splits.size() && forced_splits[split_idx] > 0) {
@@ -2294,6 +2321,21 @@ class BatchGenerator final : public Generator {
     CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(pool_.conv_mlp.p) + std::size_t(s) * pool_.conv_h_slot_stride,
                                gpu.conv_mlp.p, conv_h_bytes, cudaMemcpyDeviceToDevice, stream_));
     bytes += 2 * conv_kv_bytes + 2 * conv_h_bytes;
+    if (pool_.thermal_heat.p && pool_.thermal_max_pages > 0) {
+      float* dst_heat =
+          static_cast<float*>(pool_.thermal_heat.p) + std::size_t(s) * std::size_t(pool_.thermal_max_pages);
+      const int copy_pages =
+          (gpu.thermal_heat.p && gpu.thermal_pages > 0) ? std::min(gpu.thermal_pages, pool_.thermal_max_pages) : 0;
+      if (copy_pages > 0) {
+        const std::size_t copy_bytes = std::size_t(copy_pages) * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(dst_heat, gpu.thermal_heat.p, copy_bytes, cudaMemcpyDeviceToDevice, stream_));
+        bytes += copy_bytes;
+      }
+      if (copy_pages < pool_.thermal_max_pages) {
+        const std::size_t tail_bytes = std::size_t(pool_.thermal_max_pages - copy_pages) * sizeof(float);
+        CUDA_CHECK(cudaMemsetAsync(dst_heat + copy_pages, 0, tail_bytes, stream_));
+      }
+    }
     return bytes;
   }
 
@@ -2314,8 +2356,14 @@ class BatchGenerator final : public Generator {
     const std::size_t tail_bytes = tail > 0 ? (std::size_t(NUM_FULL_VISITS) * std::size_t(tail) * KV_DIM * es) : 0;
     const std::size_t logits_bytes = prefill_logits_.bytes;
     const std::size_t draft_bytes = drafter_ ? drafter_->estimate_checkpoint_bytes(L) : 0;
+    const int thermal_pages =
+        (pool_.thermal_heat.p && pool_.thermal_max_pages > 0)
+            ? std::min(pool_.thermal_max_pages, (L + kd::THERMAL_PAGE - 1) / kd::THERMAL_PAGE)
+            : 0;
+    const std::size_t thermal_bytes = std::size_t(thermal_pages) * sizeof(float);
     const std::size_t total_private_bytes =
-        2 * ring_bytes + rp_bytes + 2 * conv_kv_bytes + 2 * conv_h_bytes + 2 * tail_bytes + logits_bytes + draft_bytes;
+        2 * ring_bytes + rp_bytes + 2 * conv_kv_bytes + 2 * conv_h_bytes + 2 * tail_bytes + logits_bytes +
+        draft_bytes + thermal_bytes;
     if (total_private_bytes > prefix_cache_.vram_budget_bytes()) return 0;
 
     int evicted = prefix_cache_.ensure_private_vram(pool_.pages, total_private_bytes);
@@ -2346,6 +2394,10 @@ class BatchGenerator final : public Generator {
         gpu.tail_v = DeviceBuffer(tail_bytes);
       }
       gpu.logits = DeviceBuffer(logits_bytes);
+      gpu.thermal_pages = thermal_pages;
+      if (thermal_bytes > 0) {
+        gpu.thermal_heat = DeviceBuffer(thermal_bytes);
+      }
 
       const std::size_t ring_visit_pitch = std::size_t(WINDOW) * KV_DIM * sizeof(ActT);
       const std::size_t ring_row_width = std::size_t(ring_rows) * KV_DIM * sizeof(ActT);
@@ -2378,6 +2430,11 @@ class BatchGenerator final : public Generator {
                                         tail, pool_.kv_fp8, gpu.tail_k.p, gpu.tail_v.p, stream_);
       }
       CUDA_CHECK(cudaMemcpyAsync(gpu.logits.p, prefill_logits_.p, logits_bytes, cudaMemcpyDeviceToDevice, stream_));
+      if (thermal_bytes > 0) {
+        const float* src_heat =
+            static_cast<const float*>(pool_.thermal_heat.p) + std::size_t(s) * std::size_t(pool_.thermal_max_pages);
+        CUDA_CHECK(cudaMemcpyAsync(gpu.thermal_heat.p, src_heat, thermal_bytes, cudaMemcpyDeviceToDevice, stream_));
+      }
       if (drafter_) {
         gpu.has_draft = true;
         (void)drafter_->save_slot_checkpoint(s, L, gpu.draft);
@@ -2508,13 +2565,19 @@ class BatchGenerator final : public Generator {
       pool_probe.hidden = HIDDEN;
       pool_probe.act_bytes = sizeof(ActT);
 
+      const int tb = effective_draft_thermal_budget(options_);
+      const std::size_t thermal_bytes = estimate_batch_thermal_bytes(options_.max_batch, options_.max_ctx, tb);
       max_verify_width_ = choose_batch_verify_width(
-          pool_probe, d_est.steady_bytes + prefill_taps_bytes, [&](int cand_w) {
+          pool_probe, d_est.steady_bytes + prefill_taps_bytes + thermal_bytes, [&](int cand_w) {
             return BatchDecoder::estimate_bytes(options_.max_batch, cand_w, options_.dense_fp8, true);
           });
       drafter_ = std::make_unique<BatchDrafter>(options_.model_dir, weights_, options_.max_batch, options_.max_ctx,
                                                 max_verify_width_, stream_, BatchDrafter::SHORTLIST_ROWS,
                                                 remaining_lease_opt());
+      if (tb > 0) {
+        pool_.init_thermal(options_.max_batch, options_.max_ctx);
+        drafter_->set_thermal_config(tb, static_cast<const float*>(pool_.thermal_heat.p), pool_.thermal_max_pages);
+      }
       prefill_taps_ = DeviceBuffer(prefill_taps_bytes);
       decoder_reserve_bytes =
           BatchDecoder::estimate_bytes(options_.max_batch, max_verify_width_, options_.dense_fp8, true);
@@ -2611,6 +2674,23 @@ class BatchGenerator final : public Generator {
     return true;
   }
 
+  bool copy_slot_thermal_heat(int slot, std::vector<float>& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (slot < 0 || slot >= options_.max_batch || !pool_.thermal_heat.p || pool_.thermal_max_pages <= 0) return false;
+    out.resize(std::size_t(pool_.thermal_max_pages));
+    if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
+    const float* src =
+        static_cast<const float*>(pool_.thermal_heat.p) + std::size_t(slot) * std::size_t(pool_.thermal_max_pages);
+    CUDA_CHECK(cudaMemcpy(out.data(), src, std::size_t(pool_.thermal_max_pages) * sizeof(float), cudaMemcpyDeviceToHost));
+    return true;
+  }
+
+  bool copy_last_selected_pages(int lane_idx, std::vector<std::int32_t>& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!drafter_) return false;
+    return drafter_->copy_last_active_pages(lane_idx, out);
+  }
+
  private:
   RuntimeOptions options_;
   cudaStream_t stream_ = nullptr;
@@ -2654,6 +2734,16 @@ bool copy_batch_prefill_logits_for_test(const Generator& gen, std::vector<float>
 bool copy_batch_step_logits_for_test(const Generator& gen, int lane_idx, std::vector<float>& out) {
   const auto* bg = dynamic_cast<const BatchGenerator*>(&gen);
   return bg ? bg->copy_last_step_logits(lane_idx, out) : false;
+}
+
+bool copy_batch_slot_thermal_heat_for_test(const Generator& gen, int slot, std::vector<float>& out) {
+  const auto* bg = dynamic_cast<const BatchGenerator*>(&gen);
+  return bg ? bg->copy_slot_thermal_heat(slot, out) : false;
+}
+
+bool copy_batch_last_selected_pages_for_test(const Generator& gen, int lane_idx, std::vector<std::int32_t>& out) {
+  const auto* bg = dynamic_cast<const BatchGenerator*>(&gen);
+  return bg ? bg->copy_last_selected_pages(lane_idx, out) : false;
 }
 
 void set_batch_spec_trace_hook_for_test(BatchSpecTraceConfig cfg) {

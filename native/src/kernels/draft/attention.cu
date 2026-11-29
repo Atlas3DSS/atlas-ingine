@@ -81,11 +81,12 @@ struct TileRegs {
 // grid (chunks, KV_HEADS), block 128. LOCAL: keys = ring rows [0, WINDOW) valid when P - WINDOW <= ctx_pos < P
 // plus the block rows; else keys [0, nkeys) valid below P + 8. FP8: E4M3 cache rows (else BF16).
 // ws_o fp32 [chunks, 8, 24 queries, 128 dims], ws_ml fp32 [chunks, 8, 24, 2] (running max, sum).
-template <bool LOCAL, bool FP8>
+template <bool LOCAL, bool FP8, bool SPARSE = false>
 __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q, const uint8_t* k_cache,
                                                                   const uint8_t* v_cache, int nkeys, int chunk_keys,
-                                                                  const std::int32_t* ctx_pos, const DraftParams* p,
-                                                                  float* ws_o, float* ws_ml) {
+                                                                  const std::int32_t* ctx_pos,
+                                                                  const std::int32_t* active_pages, int ctx,
+                                                                  const DraftParams* p, float* ws_o, float* ws_ml) {
   constexpr int ROW_BYTES = FP8 ? HEAD_DIM : 2 * HEAD_DIM;
   constexpr int NL = TileRegs<FP8>::NL;
   __shared__ __align__(16) ActT qs[QH][BLOCK][HEAD_DIM];    // the queries, by head
@@ -99,20 +100,34 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q
   const int gl = lane >> 2, t = lane & 3, lm = lane >> 3, lr = lane & 7;  // ldmatrix: matrix lm, row lr
   const int k0 = chunk * chunk_keys, k1 = min(k0 + chunk_keys, nkeys);
   const int P = p->P;
-  const int kend = LOCAL ? k1 : min(k1, P + BLOCK);  // global: no valid key at or beyond P + 8
+  const int budget_keys = SPARSE ? (nkeys - BLOCK) : nkeys;
+  const int kend = (LOCAL || SPARSE) ? k1 : min(k1, P + BLOCK);  // global: no valid key at or beyond P + 8
   constexpr float scale = 0.08838834764831845f;      // 1 / sqrt(128)
 
   auto load = [&](TileRegs<FP8>& x, int t0) {
+    const int phys_page = (SPARSE && t0 < budget_keys) ? active_pages[t0 >> 4] : -1;
 #pragma unroll
     for (int j = 0; j < NL; ++j) {
       const int idx = tid + ATT_THREADS * j;
-      const int key = t0 + idx / (ROW_BYTES / 16), piece = idx % (ROW_BYTES / 16);
-      const size_t at = (size_t(key) * KV_HEADS + g) * ROW_BYTES + 16 * piece;
-      const bool live = key < kend;
+      const int local_key = idx / (ROW_BYTES / 16), piece = idx % (ROW_BYTES / 16);
+      int cache_row = t0 + local_key;
+      bool live = cache_row < kend;
+      if constexpr (SPARSE) {
+        if (t0 < budget_keys) {
+          const int phys_key = (phys_page >= 0) ? (phys_page * ATT_TILE + local_key) : -1;
+          live = (phys_page >= 0 && phys_key < P);
+          cache_row = live ? (phys_key % ctx) : 0;
+        } else {
+          const int r_blk = (t0 - budget_keys) + local_key;
+          live = (r_blk >= 0 && r_blk < BLOCK);
+          cache_row = live ? ((P + r_blk) % ctx) : 0;
+        }
+      }
+      const size_t at = (size_t(cache_row) * KV_HEADS + g) * ROW_BYTES + 16 * piece;
       x.k[j] = live ? ld_cache(k_cache + at) : make_uint4(0, 0, 0, 0);
       x.v[j] = live ? ld_cache(v_cache + at) : make_uint4(0, 0, 0, 0);
     }
-    x.cp = 0;
+    x.cp = SPARSE ? phys_page : 0;
     if constexpr (LOCAL) {
       if (tid < ATT_TILE && t0 + tid < WINDOW) x.cp = ctx_pos[t0 + tid];
     }
@@ -195,7 +210,15 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q
     if (w == 0) {
       const int j = t0 + lane;
       bool v = lane < ATT_TILE && j < kend;
-      if constexpr (LOCAL) {
+      if constexpr (SPARSE) {
+        if (t0 < budget_keys) {
+          const int phys_page = x.cp;
+          v = lane < ATT_TILE && phys_page >= 0 && (phys_page * ATT_TILE + lane) < P;
+        } else {
+          const int r_blk = (t0 - budget_keys) + lane;
+          v = lane < ATT_TILE && r_blk >= 0 && r_blk < BLOCK;
+        }
+      } else if constexpr (LOCAL) {
         if (j < WINDOW) v = v && x.cp >= 0 && x.cp < P && x.cp >= P - WINDOW;
       }
       const unsigned mask = __ballot_sync(0xffffffffu, v);
@@ -427,12 +450,36 @@ void block_attention(const ActT* q, const void* k_cache, const void* v_cache, in
   const auto* k = static_cast<const uint8_t*>(k_cache);
   const auto* v = static_cast<const uint8_t*>(v_cache);
   if (ctx_pos != nullptr)
-    launch_pdl(attn_partial_kernel<true, false>, grid, block, stream, q, k, v, nkeys, chunk_keys, ctx_pos, p, ws_o, ws_ml);
+    launch_pdl(attn_partial_kernel<true, false, false>, grid, block, stream, q, k, v, nkeys, chunk_keys, ctx_pos,
+               static_cast<const std::int32_t*>(nullptr), 0, p, ws_o, ws_ml);
   else if (fp8)
-    launch_pdl(attn_partial_kernel<false, true>, grid, block, stream, q, k, v, nkeys, chunk_keys, ctx_pos, p, ws_o, ws_ml);
+    launch_pdl(attn_partial_kernel<false, true, false>, grid, block, stream, q, k, v, nkeys, chunk_keys, ctx_pos,
+               static_cast<const std::int32_t*>(nullptr), 0, p, ws_o, ws_ml);
   else
-    launch_pdl(attn_partial_kernel<false, false>, grid, block, stream, q, k, v, nkeys, chunk_keys, ctx_pos, p, ws_o,
-               ws_ml);
+    launch_pdl(attn_partial_kernel<false, false, false>, grid, block, stream, q, k, v, nkeys, chunk_keys, ctx_pos,
+               static_cast<const std::int32_t*>(nullptr), 0, p, ws_o, ws_ml);
+  launch_pdl(attn_combine_kernel, dim3(KV_HEADS * NQ), dim3(HEAD_DIM), stream, static_cast<const float*>(ws_o),
+             static_cast<const float*>(ws_ml), chunks, out);
+}
+
+void block_attention_sparse(const ActT* q, const void* k_cache, const void* v_cache,
+                            const std::int32_t* active_pages, int budget_pages, int ctx, bool fp8,
+                            const DraftParams* p, float* ws, ActT* out, cudaStream_t stream) {
+  if (budget_pages <= 0 || ctx <= 0) throw std::invalid_argument("block_attention_sparse: bad budget_pages or ctx");
+  const int nkeys = budget_pages * ATT_TILE + BLOCK;
+  const int chunks = att_chunks(nkeys), chunk_keys = ATT_TILE * att_tiles_per_chunk(nkeys);
+  float* ws_o = ws;
+  float* ws_ml = ws + std::size_t(chunks) * KV_HEADS * NQ * HEAD_DIM;
+  const dim3 grid(chunks, KV_HEADS), block(ATT_THREADS);
+  const auto* k = static_cast<const uint8_t*>(k_cache);
+  const auto* v = static_cast<const uint8_t*>(v_cache);
+  if (fp8) {
+    launch_pdl(attn_partial_kernel<false, true, true>, grid, block, stream, q, k, v, nkeys, chunk_keys,
+               static_cast<const std::int32_t*>(nullptr), active_pages, ctx, p, ws_o, ws_ml);
+  } else {
+    launch_pdl(attn_partial_kernel<false, false, true>, grid, block, stream, q, k, v, nkeys, chunk_keys,
+               static_cast<const std::int32_t*>(nullptr), active_pages, ctx, p, ws_o, ws_ml);
+  }
   launch_pdl(attn_combine_kernel, dim3(KV_HEADS * NQ), dim3(HEAD_DIM), stream, static_cast<const float*>(ws_o),
              static_cast<const float*>(ws_ml), chunks, out);
 }

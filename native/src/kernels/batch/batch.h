@@ -62,6 +62,8 @@ struct BatchedAttnArgs {
   ActT* const* k_ring_slot_ptrs = nullptr;
   ActT* const* v_ring_slot_ptrs = nullptr;
   std::size_t ring_visit_offset = 0;  // ActT elements offset for sliding visit `ri` (ri * 1024 * 1024)
+  float* thermal_heat = nullptr;
+  int thermal_max_pages = 0;
 };
 
 struct AttnWorkspaceLayout {
@@ -204,6 +206,9 @@ struct BatchedVerifyAttnArgs {
   ActT* const* k_ring_slot_ptrs = nullptr;
   ActT* const* v_ring_slot_ptrs = nullptr;
   std::size_t ring_visit_offset = 0;
+  // Optional per-slot causal thermal page heat accumulator [max_slots, thermal_max_pages] (full layers only).
+  float* thermal_heat = nullptr;
+  int thermal_max_pages = 0;
 };
 
 // Workspace layout and total bytes required for batched_attn_verify up to (max_b, max_w).

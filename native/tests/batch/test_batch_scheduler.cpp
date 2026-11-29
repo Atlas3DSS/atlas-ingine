@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <mutex>
 #include <optional>
@@ -818,6 +819,15 @@ void test_staggered_milestone_and_accounting() {
         ingine::model::estimate_prefiller_peak_bytes(3072, kProdVocab, 1, false, true, true, 0, 3);
     CHECK(p_3072_exl3_offload > p_3072_s0 + (std::size_t(60) << 20));
     CHECK(!ingine::model::check_vram_lease_fit(p_3072_exl3_offload - 1, p_3072_exl3_offload).ok);
+
+    // Batched thermal-sparse drafting VRAM estimate: 0 when off, exact heat + active_pages when enabled, clamped at 4096.
+    CHECK(ingine::model::estimate_batch_thermal_bytes(16, 65536, 0) == 0);
+    CHECK(ingine::model::estimate_batch_thermal_bytes(16, 65536, 512) ==
+          std::size_t(16) * 4096 * 4 + std::size_t(16) * 32 * 4);
+    CHECK(ingine::model::estimate_batch_thermal_bytes(64, 262144, 4096) ==
+          std::size_t(64) * 16384 * 4 + std::size_t(64) * 256 * 4);
+    CHECK(ingine::model::estimate_batch_thermal_bytes(64, 262144, 16384) ==
+          ingine::model::estimate_batch_thermal_bytes(64, 262144, 4096));
   }
 }
 
@@ -1162,6 +1172,66 @@ void test_batch_vram_sizing_and_verify_width() {
   }
 }
 
+void test_thermal_options_and_env_override() {
+  using ingine::model::RuntimeOptions;
+  using ingine::model::effective_draft_thermal_budget;
+  using ingine::model::effective_draft_thermal_rope;
+
+  auto save_env = [](const char* k) -> std::optional<std::string> {
+    if (const char* v = std::getenv(k)) return std::string(v);
+    return std::nullopt;
+  };
+  auto restore_env = [](const char* k, const std::optional<std::string>& prev) {
+    if (prev.has_value()) ::setenv(k, prev->c_str(), 1);
+    else ::unsetenv(k);
+  };
+
+  const auto prev_budget = save_env("INGINE_DRAFT_THERMAL_BUDGET");
+  const auto prev_rope = save_env("INGINE_DF2_THERMAL_ROPE");
+
+  ::unsetenv("INGINE_DRAFT_THERMAL_BUDGET");
+  ::unsetenv("INGINE_DF2_THERMAL_ROPE");
+
+  RuntimeOptions def{};
+  CHECK(def.draft_thermal_budget == -1);
+  CHECK(def.draft_thermal_rope.empty());
+  CHECK(effective_draft_thermal_budget(def) == 0);
+  CHECK(effective_draft_thermal_rope(def) == "post");
+
+  RuntimeOptions explicit_zero{};
+  explicit_zero.draft_thermal_budget = 0;
+  CHECK(effective_draft_thermal_budget(explicit_zero) == 0);
+
+  RuntimeOptions explicit_256{};
+  explicit_256.draft_thermal_budget = 256;
+  explicit_256.draft_thermal_rope = "compact";
+  CHECK(effective_draft_thermal_budget(explicit_256) == 256);
+  CHECK(effective_draft_thermal_rope(explicit_256) == "compact");
+
+  // With env vars set: unset (-1 / "") inherits env, while explicit 0 / "post" MUST override env.
+  ::setenv("INGINE_DRAFT_THERMAL_BUDGET", "512", 1);
+  ::setenv("INGINE_DF2_THERMAL_ROPE", "compact", 1);
+  CHECK(effective_draft_thermal_budget(def) == 512);
+  CHECK(effective_draft_thermal_budget(explicit_zero) == 0);
+  CHECK(effective_draft_thermal_budget(explicit_256) == 256);
+  CHECK(effective_draft_thermal_rope(def) == "compact");
+
+  RuntimeOptions explicit_post{};
+  explicit_post.draft_thermal_rope = "post";
+  CHECK(effective_draft_thermal_rope(explicit_post) == "post");
+
+  // Malformed or non-positive env values must fail closed to 0.
+  for (const char* bad : {"", "0", "-64", "abc", "512xyz"}) {
+    ::setenv("INGINE_DRAFT_THERMAL_BUDGET", bad, 1);
+    CHECK(effective_draft_thermal_budget(def) == 0);
+  }
+  ::setenv("INGINE_DRAFT_THERMAL_BUDGET", " 1024 ", 1);
+  CHECK(effective_draft_thermal_budget(def) == 1024);
+
+  restore_env("INGINE_DRAFT_THERMAL_BUDGET", prev_budget);
+  restore_env("INGINE_DF2_THERMAL_ROPE", prev_rope);
+}
+
 }  // namespace
 
 int main() {
@@ -1176,6 +1246,7 @@ int main() {
   test_staggered_milestone_and_accounting();
   test_philox_sampled_and_cross_gear_controls();
   test_batch_vram_sizing_and_verify_width();
+  test_thermal_options_and_env_override();
   std::printf(g_failures ? "FAILED (%d checks)\n" : "batch_scheduler ok\n", g_failures);
   return g_failures ? 1 : 0;
 }

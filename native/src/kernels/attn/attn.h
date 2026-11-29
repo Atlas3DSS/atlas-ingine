@@ -37,6 +37,9 @@ struct DecodeArgs {
   void* workspace = nullptr;        // workspace_bytes(M) bytes, zeroed once at allocation
   std::size_t workspace_size = 0;
   ActT* out = nullptr;     // bf16 [M, 3072]
+  // Optional causal per-16-token-page thermal attention heat accumulator (full layers only; nullptr = off).
+  float* thermal_heat = nullptr;
+  int thermal_max_pages = 0;
 };
 
 // Bytes of workspace attn_decode needs for up to max_m tokens: a counter (zero the workspace once; the

@@ -242,6 +242,8 @@ struct Params {
     int zero;       // 0 at run time, opaque to the compiler (fenced griddepcontrol.wait)
     int pos_off;    // token offset added to *pos for sequential M=1 fallback on <=64 KiB SMEM GPUs
     int cap_guard;  // when > 0, check (*pos + cap_guard > cap) so partial M=1 fallback preserves full M early-out
+    float* thermal_heat;
+    int thermal_max_pages;
 };
 
 __device__ __forceinline__ float bf16r(float x) { return act::round_act(x); }
@@ -919,6 +921,26 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                 }
             }
         }
+        if constexpr (FULL) {
+            if (!is_new && p.thermal_heat != nullptr && c == 0) {
+#pragma unroll
+                for (int u = 0; u < U; ++u) {
+                    if (valid[u]) {
+                        float rel = -INFINITY;
+#pragma unroll
+                        for (int i = 0; i < GQA; ++i) {
+                            rel = fmaxf(rel, s[u][i] - sm[L::SINK + i] * LOG2E);
+                        }
+                        if (rel > -12.0f) {
+                            const int page = b.kp[u] >> 4;
+                            if (page >= 0 && page < p.thermal_max_pages) {
+                                atomicAdd(p.thermal_heat + page, exp2f(fminf(8.0f, rel)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
 #pragma unroll
         for (int i = 0; i < GQA; ++i) {
             float mx = mrun[i];
@@ -1288,7 +1310,22 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                     s0 += __shfl_xor_sync(0xffffffffu, s0, o);
                     s1 += __shfl_xor_sync(0xffffffffu, s1, o);
                 }
-                if (gid == 0) itm[km * NRP + r0] = make_float2(mx0, s0), itm[km * NRP + r0 + 1] = make_float2(mx1, s1);
+                if (gid == 0) {
+                    itm[km * NRP + r0] = make_float2(mx0, s0), itm[km * NRP + r0 + 1] = make_float2(mx1, s1);
+                    if constexpr (FULL) {
+                        if (!is_new && p.thermal_heat != nullptr && r0 < GQA) {
+                            // Anchor token (tok == 0 -> rows 0..2): 100% accepted, zero rejected-draft noise.
+                            float rel = mx0 > -1e20f ? (mx0 - sm[L::SINK + r0] * LOG2E) : -INFINITY;
+                            if (r0 + 1 < GQA && mx1 > -1e20f) rel = fmaxf(rel, mx1 - sm[L::SINK + r0 + 1] * LOG2E);
+                            if (rel > -12.0f) {
+                                const int page = (base + km * 16) >> 4;
+                                if (page >= 0 && page < p.thermal_max_pages) {
+                                    atomicAdd(p.thermal_heat + page, exp2f(fminf(8.0f, rel)));
+                                }
+                            }
+                        }
+                    }
+                }
             }
             __syncthreads();
             mid();
@@ -1967,6 +2004,8 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.saved_nkv = reinterpret_cast<ActT*>(static_cast<char*>(a.workspace) + ws_nkv_off(M));
     p.saved_nst = reinterpret_cast<float*>(static_cast<char*>(a.workspace) + ws_nst_off(M));
     p.out = a.out;
+    p.thermal_heat = full ? a.thermal_heat : nullptr;
+    p.thermal_max_pages = full ? a.thermal_max_pages : 0;
     // On <=48 KiB Pascal and <=64 KiB Turing GPUs, dispatch the native single-stage LOW_SMEM M=2..8 kernel
     // (<= 45 KiB SMEM) instead of M sequential M=1 launches (eliminates up to 8x KV bandwidth amplification).
     static const bool force_low_smem = [] {

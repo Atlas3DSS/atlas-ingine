@@ -71,6 +71,16 @@ void batch_block_attention(const ActT* q, const void* k_cache, const void* v_cac
                            int nkeys, const std::int32_t* ctx_pos_base, bool fp8, const BatchSlotDraftMeta* meta,
                            int B, float* ws, ActT* out, cudaStream_t stream);
 
+// Causal thermal page decay, top-K selection, and sparse indexed global block attention (#1034 Hook A).
+void batch_thermal_decay_f32(float* heat, int max_pages, const std::int32_t* slot_ids, const std::int64_t* slot_pos,
+                             int B, float decay, cudaStream_t stream);
+void batch_thermal_select_pages(const float* heat, int max_pages, const BatchSlotDraftMeta* meta, int B, int ctx,
+                                int budget_pages, int sink_pages, int recent_pages, std::int32_t* active_pages,
+                                cudaStream_t stream);
+void batch_block_attention_sparse(const ActT* q, const void* k_cache, const void* v_cache, std::size_t kv_slot_bytes,
+                                  const std::int32_t* active_pages, int budget_pages, int ctx, bool fp8,
+                                  const BatchSlotDraftMeta* meta, int B, float* ws, ActT* out, cudaStream_t stream);
+
 void batch_add_rmsnorm(ActT* res, const void* delta, bool delta_fp32, const ActT* w, ActT* xn, int rows,
                        cudaStream_t stream);
 
