@@ -63,7 +63,7 @@ More: [ten years of cards](README_AGENTS.md#measured-performance-16k-64k--262k-c
 
 ![One Tesla V100 32 GB card: the matched test against StrataEngine SQ-20 at 1, 8, 16 and 64 requests; 1,048,576 tokens with every token's keys and values on the card; and a bounded window with older pages in host RAM at 5, 10, 16, 20 and 24 million tokens, with the answers of 24 at each length](docs/media/v100_single_card_wide.png)
 
-*Scope: three separate tests on one card, each with its own build. The matched test is from a pre-merge build; StrataEngine leads for one request without drafting and on first-token wait. The 1,048,576-token run is on `main`: one run, three planted records, not an accuracy result. The lengths past 5M are a development build (`ab6a10c0`, not merged), one run, sealed questions from our own generator. [Full sheet with every external Tesla V100 figure we have](docs/media/v100_single_card.png) · [numbers](README_AGENTS.md#past-5000000-tokens-on-one-tesla-v100-32-gb-development-build-not-merged)*
+*Scope: three separate tests on one card, each with its own build. The matched test is from a pre-merge build; StrataEngine leads for one request without drafting and on the median first-token wait. The 1,048,576-token run is on `main`: one run, three planted records, not an accuracy result. The lengths past 5M are a development build (`ab6a10c0`, not merged), one run, sealed questions from our own generator. [Full sheet with every external Tesla V100 figure we have](docs/media/v100_single_card.png) · [numbers](README_AGENTS.md#past-5000000-tokens-on-one-tesla-v100-32-gb-development-build-not-merged)*
 
 ## Long context
 

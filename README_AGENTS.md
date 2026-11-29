@@ -501,7 +501,7 @@ At the six timings the on-card window held 55,296, 40,960, 45,056, 49,152, 53,24
 
 ### Past 5,000,000 tokens on one Tesla V100 32 GB (development build, not merged)
 
-The same bounded-window configuration (at most 65,536 tokens of KV on the card in FP8, older pages parked in host RAM in Q4_0, host RAM limit 250 GiB) on one Tesla V100-PCIE-32GB with the sealed question set, development build `ab6a10c0`, one run.
+The same bounded-window configuration (at most 65,536 tokens of KV on the card in FP8, older pages parked in host RAM in Q4_0, host RAM limit 250 GiB) on one Tesla V100-PCIE-32GB with a sealed question set built for these lengths, development build `ab6a10c0`, one run.
 
 | Length | Right answers of 24 | Decode, tok/s (tokens active) | GPU memory in use | Parked pages in host RAM |
 |---|---|---|---|---|
