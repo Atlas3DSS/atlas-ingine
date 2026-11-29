@@ -712,7 +712,9 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
     // half-warp per row. Fixed trip counts and clamped rows (no branches), so the reductions of a warp's
     // rows overlap. Results: scaled q (fp32, M = 1) or exact bf16 q (M > 1), bf16-valued rel.
     auto tau_of = [&](int t) {
-        return p.log_scaling ? 1.f + 0.1f * logf(fmaxf(float(p0_logical + t + 1) * (1.f / 8192.f), 1.f)) : 1.f;
+        if (!p.log_scaling) return 1.f;
+        const double scaled = double(std::int64_t(p0_logical) + std::int64_t(t) + 1LL) * (1.0 / 8192.0);
+        return static_cast<float>(1.0 + 0.1 * log(scaled > 1.0 ? scaled : 1.0));
     };
     if constexpr (M == 1) {  // 6 items, one per warp
         if (warp < 2 * GQA) {

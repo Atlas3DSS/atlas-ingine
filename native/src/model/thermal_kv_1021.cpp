@@ -1192,6 +1192,7 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
     }
   }
 
+  logical_start_to_page_id_[rec.logical_start] = rec.page_id;
   pages_.push_back(std::move(rec));
   used_bytes_ += add_bytes;
   total_tokens_ += n_tokens;
@@ -1237,6 +1238,7 @@ int DeepMetalRamStore::park_text_chunk_bm25(std::int64_t logical_start, int n_to
       posting_list_.erase(tid);
     }
   }
+  logical_start_to_page_id_[rec.logical_start] = rec.page_id;
   pages_.push_back(std::move(rec));
   used_bytes_ += add_bytes;
   total_tokens_ += n_tokens;
@@ -1288,11 +1290,18 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     const std::array<std::vector<float>, kNumFullVisits>& q_visits, int n_q_tokens, int top_k,
     bool skip_taboo_suppressed, const RetrievalOptions& opts,
     const std::array<RepulsorBasis, kNumFullVisits>* kv_repulsors, double repulsor_beta,
-    double basin_penalty_weight, const std::vector<std::int32_t>* query_token_ids) const {
+    double basin_penalty_weight, const std::vector<std::int32_t>* query_token_ids,
+    RetrievalStats* out_stats) const {
+  if (out_stats) *out_stats = RetrievalStats{};
   if (n_q_tokens <= 0 || top_k <= 0 || pages_.empty()) return {};
   constexpr int kGqa = kQHeads / kKvHeads;  // 3
   constexpr std::size_t kSubStride = std::size_t(kNumFullVisits) * std::size_t(kKvDim);  // 8192
   const double idf_weight = opts.idf_weight;
+  auto idf_term_weight = [&](double n_docs, std::uint32_t df) -> double {
+    const double base = std::log((1.0 + n_docs) / (1.0 + double(df)));
+    if (base <= 0.0) return 0.0;
+    return opts.inverse_sqrt_df_selectivity ? (base / std::sqrt(double(df))) : base;
+  };
 
   // Optional CompilerKV-inspired (arXiv:2602.08686) O(1) per-(visit, kv_head) retrieval-head weights.
   std::array<float, kNumFullVisits * kKvHeads> head_w{};
@@ -1325,7 +1334,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     for (std::int32_t tid : uniq_q_sorted) {
       auto it = token_df_.find(tid);
       if (it == token_df_.end() || it->second == 0 || it->second > max_df) continue;
-      const double w = std::log((1.0 + n_docs) / (1.0 + double(it->second)));
+      const double w = idf_term_weight(n_docs, it->second);
       if (w > 0.0) {
         q_idf_terms.emplace_back(tid, w);
         q_idf_norm += w;
@@ -1663,7 +1672,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
           if (!uniq_q_sorted.empty() && std::binary_search(uniq_q_sorted.begin(), uniq_q_sorted.end(), tid)) continue;
           auto it = token_df_.find(tid);
           if (it == token_df_.end() || it->second < 2u || it->second > max_bridge_df) continue;
-          const double w = std::log((1.0 + n_docs) / (1.0 + double(it->second)));
+          const double w = idf_term_weight(n_docs, it->second);
           if (w > 0.0) bridge_w_map[tid] = std::max(bridge_w_map[tid], w);
         }
       }
@@ -1753,11 +1762,58 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
           pass1.push_back(h);
         }
       }
-      return pass1;
+      hits = std::move(pass1);
     }
   }
 
   if (int(hits.size()) > top_k) hits.resize(std::size_t(top_k));
+  const int primary_count = int(hits.size());
+  int cont_count = 0;
+
+  // 5. Optional general contiguous P -> P+1 continuation halo (strictly chronological via logical_end lookup,
+  //    deduplicated, capped at max_rehydrate_pages; zero pack-specific offsets or patterns).
+  if (opts.continuation_halo_pages > 0 && !hits.empty()) {
+    const int cap = (opts.max_rehydrate_pages > 0)
+                        ? opts.max_rehydrate_pages
+                        : (top_k * (1 + opts.continuation_halo_pages));
+    std::vector<std::uint8_t> in_out(n_pages, 0);
+    for (const auto& h : hits) {
+      if (h.page_id >= 0 && std::size_t(h.page_id) < n_pages) in_out[std::size_t(h.page_id)] = 1;
+    }
+    const std::size_t n_prim = hits.size();
+    for (std::size_t i = 0; i < n_prim && int(hits.size()) < cap; ++i) {
+      std::int64_t next_ls = hits[i].logical_end;
+      const double parent_score = hits[i].final_score;
+      for (int step = 0; step < opts.continuation_halo_pages && int(hits.size()) < cap; ++step) {
+        const int next_pid = find_page_by_logical_start(next_ls);
+        if (next_pid < 0 || std::size_t(next_pid) >= n_pages) break;
+        const auto& np = pages_[std::size_t(next_pid)];
+        next_ls = np.logical_end;
+        if (in_out[std::size_t(next_pid)]) continue;
+        if ((skip_taboo_suppressed && np.taboo_suppressed) || np.n_sub_blocks <= 0) continue;
+        PageRetrievalHit ch;
+        ch.page_id = np.page_id;
+        ch.logical_start = np.logical_start;
+        ch.logical_end = np.logical_end;
+        ch.raw_query_score = parent_score;
+        ch.repulsor_penalty = 0.0;
+        ch.final_score = parent_score;
+        ch.suppressed = np.taboo_suppressed;
+        ch.hop_pass = 3;
+        in_out[std::size_t(next_pid)] = 1;
+        hits.push_back(ch);
+        ++cont_count;
+      }
+    }
+  }
+
+  if (out_stats) {
+    out_stats->used_coarse_shortlist = use_coarse;
+    out_stats->pages_total = n_pages;
+    out_stats->candidates_scored = n_cand;
+    out_stats->primary_hits = primary_count;
+    out_stats->continuation_hits = cont_count;
+  }
   return hits;
 }
 
@@ -1841,6 +1897,11 @@ std::vector<int> DeepMetalRamStore::find_pages_overlapping(std::int64_t tok_star
   return out;
 }
 
+int DeepMetalRamStore::find_page_by_logical_start(std::int64_t logical_start) const noexcept {
+  auto it = logical_start_to_page_id_.find(logical_start);
+  return (it == logical_start_to_page_id_.end()) ? -1 : it->second;
+}
+
 bool DeepMetalRamStore::corrupt_byte_for_test(int page_id, std::size_t byte_offset) {
   if (page_id < 0 || std::size_t(page_id) >= pages_.size()) return false;
   auto& payload = pages_[std::size_t(page_id)].q4_kv_payload;
@@ -1867,6 +1928,7 @@ void DeepMetalRamStore::clear() {
   total_sub_blocks_ = 0;
   token_df_.clear();
   posting_list_.clear();
+  logical_start_to_page_id_.clear();
   std::fill(bg_k_sum_.begin(), bg_k_sum_.end(), 0.0);
   std::fill(bg_k_sq_sum_.begin(), bg_k_sq_sum_.end(), 0.0);
 }

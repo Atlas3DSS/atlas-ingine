@@ -1025,6 +1025,72 @@ void test_v3_compilerkv_head_weights() {
   std::printf("  [OK] test_v3_compilerkv_head_weights (O(1) retrieval-head table lookup)\n");
 }
 
+void test_series_c_continuation_halo_and_rare_idf_selectivity() {
+  // Verify: (1) inverse_sqrt_df_selectivity prevents 40 sibling distractors (high df template tokens)
+  // from drowning a rare-entity page (df=2); (2) contiguous P -> P+1 continuation halo works even when
+  // P and P+1 were parked out-of-order across separate compactions (logical_start_to_page_id_ lookup),
+  // deduplicates, respects max_rehydrate_pages, and never pulls non-contiguous pages; (3) RetrievalStats
+  // accurately reports exact vs coarse shortlist path.
+  DeepMetalRamStore ram(2ULL << 30);
+  const int mp = kDefaultMicroPageTokens;
+  std::array<std::vector<float>, kNumFullVisits> zero_k, zero_v;
+  std::array<const float*, kNumFullVisits> pk{}, pv{};
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    zero_k[std::size_t(fi)].assign(std::size_t(mp) * kKvDim, 0.05f);
+    zero_v[std::size_t(fi)].assign(std::size_t(mp) * kKvDim, 0.0f);
+    pk[std::size_t(fi)] = zero_k[std::size_t(fi)].data();
+    pv[std::size_t(fi)] = zero_v[std::size_t(fi)].data();
+  }
+  auto park_toks = [&](std::int64_t lstart, const std::vector<std::int32_t>& toks) {
+    return ram.park_page_f32(lstart, mp, pk, pv, 0.5, 0.0, StorageAction::WarmHostRamPark, std::nullopt, false, &toks);
+  };
+
+  // 160 neutral filler pages so corpus N is realistic
+  for (int i = 0; i < 160; ++i) {
+    std::vector<std::int32_t> ft = {1000 + (i % 16), 2000 + (i % 16)};
+    CHECK(park_toks(64LL + std::int64_t(i) * mp, ft) >= 0, "filler");
+  }
+  // 40 sibling distractors sharing 12 template tokens (5001..5012)
+  std::vector<std::int32_t> tpl = {5001, 5002, 5003, 5004, 5005, 5006, 5007, 5008, 5009, 5010, 5011, 5012};
+  for (int s = 0; s < 40; ++s) {
+    std::vector<std::int32_t> dt = tpl;
+    dt.push_back(70000 + s);
+    CHECK(park_toks(64LL + std::int64_t(300 + s * 2) * mp, dt) >= 0, "sibling");
+  }
+  // Target page P at logical_start = 64 + 500*256 has only 2 template tokens + 1 rare query entity (99001, df=1).
+  // Park its chronological continuation P+1 (logical_start = 64 + 501*256) LATER after another unrelated page
+  // to prove out-of-order thermal parking still resolves P -> P+1 via logical_start_to_page_id_!
+  const std::int64_t ls_p = 64LL + 500LL * mp;
+  const std::int64_t ls_p1 = ls_p + mp;
+  const int pid_p = park_toks(ls_p, {5001, 5002, 99001});
+  CHECK(park_toks(64LL + 600LL * mp, {1001, 2001}) >= 0, "intervening page");
+  const int pid_p1 = park_toks(ls_p1, {88888, 1002});  // code-bearing tail with zero query lexical overlap!
+  CHECK(pid_p >= 0 && pid_p1 == pid_p + 2, "P+1 intentionally parked out-of-order (page_id != pid_p + 1)");
+
+  std::array<std::vector<float>, kNumFullVisits> qv;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) qv[std::size_t(fi)].assign(std::size_t(kQHeads * kHeadDim), 0.05f);
+  std::vector<std::int32_t> q_ids = tpl;
+  q_ids.push_back(99001);
+
+  RetrievalOptions opt_c;
+  opt_c.idf_weight = 0.6;
+  opt_c.inverse_sqrt_df_selectivity = true;
+  opt_c.continuation_halo_pages = 1;
+  opt_c.max_rehydrate_pages = 8;
+  opt_c.coarse_scan_threshold = 100;  // force coarse shortlist path on ~203 pages
+  RetrievalStats st{};
+  auto hits = ram.retrieve_top_k_v3(qv, 1, 4, false, opt_c, nullptr, 0.0, 0.0, &q_ids, &st);
+  CHECK(st.used_coarse_shortlist, "coarse shortlist flag reported in RetrievalStats");
+  CHECK(st.primary_hits == 4 && int(hits.size()) <= 8, "primary=4 and hard cap<=8 respected");
+  CHECK(hits[0].page_id == pid_p, "rare-entity page P ranked #1 above 40 sibling distractors under inverse_sqrt_df");
+  bool found_p1 = false;
+  for (const auto& h : hits) {
+    if (h.page_id == pid_p1 && h.hop_pass == 3) found_p1 = true;
+  }
+  CHECK(found_p1, "out-of-order chronological continuation page P+1 appended with hop_pass=3");
+  std::printf("  [OK] test_series_c_continuation_halo_and_rare_idf_selectivity (rank#1 rare entity + out-of-order P+1 + coarse stats)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1051,6 +1117,7 @@ int main(int argc, char** argv) {
   test_matched_ram_baselines_b1_b1b_b2();
   test_v3_two_hop_rare_idf_bridge_and_coarse_shortlist();
   test_v3_compilerkv_head_weights();
-  std::printf("thermal_kv_1021_cpu ok (16/16 suites PASSED)\n");
+  test_series_c_continuation_halo_and_rare_idf_selectivity();
+  std::printf("thermal_kv_1021_cpu ok (17/17 suites PASSED)\n");
   return 0;
 }

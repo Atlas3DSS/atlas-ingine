@@ -45,8 +45,9 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
   const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const uint16_t* row = reinterpret_cast<const uint16_t*>(p.proj) + size_t(t) * p.ld;
   const int pos = p.pos0 + t;
-  // model.log_scale: 1 + 0.1 * log(clamp((p + 1) / 8192, min=1))
-  const float tau = 1.f + 0.1f * logf(fmaxf(float(pos + 1) * (1.f / 8192.f), 1.f));
+  // model.log_scale: 1 + 0.1 * log(clamp((p + 1) / 8192, min=1)); FP64 avoids 2^24 FP32 mantissa collision.
+  const double tau_scaled = double(std::int64_t(pos) + 1LL) * (1.0 / 8192.0);
+  const float tau = static_cast<float>(1.0 + 0.1 * log(tau_scaled > 1.0 ? tau_scaled : 1.0));
   const float qk_clip = 22.627416997969522f, rel_clip = 8.f;
 
   // q: heads warp + kKvHeads * i; 4 dims per lane

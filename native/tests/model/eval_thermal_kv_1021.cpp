@@ -191,6 +191,132 @@ double sample_gpu_used_vram_gib(double& peak_gib) {
   return used_gib;
 }
 
+double sample_process_peak_rss_gib() {
+  std::ifstream f("/proc/self/status");
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.rfind("VmHWM:", 0) == 0) {
+      std::istringstream iss(line.substr(6));
+      unsigned long long kb = 0;
+      if (iss >> kb) return double(kb) / (1024.0 * 1024.0);
+    }
+  }
+  return 0.0;
+}
+
+void append_rung_sha256_log(const std::filesystem::path& out_path, int scale_tokens,
+                            const std::string& rung_flush_cmd) {
+  const std::string h = sha256_file_path(out_path);
+  const auto log_path = std::filesystem::path(out_path.string() + ".rung_sha256.log");
+  const auto now_s = std::chrono::duration_cast<std::chrono::seconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+  {
+    std::ofstream lf(log_path, std::ios::binary | std::ios::app);
+    lf << h << "  " << out_path.filename().string() << "  scale=" << scale_tokens << "  ts=" << now_s << "\n";
+    lf.flush();
+  }
+  if (!rung_flush_cmd.empty()) {
+    const int rc = std::system(rung_flush_cmd.c_str());
+    if (rc != 0) {
+      std::fprintf(stderr, "WARN: --rung-flush-cmd exited with rc=%d at scale %d\n", rc, scale_tokens);
+    }
+  }
+}
+
+// C13(b) >2^24 position precision receipt check: verifies exact int32/int64 relative-distance tracking and
+// finite decode logits on GPU at adjacent positions (2^24 vs 2^24+1 and 28M vs 28M+1), FP64 log_scaling tau
+// strict monotonicity above 2^24 (where FP32 float(pos+1) collides), and FP64 RoPE phase distinctness.
+Json run_position_precision_above_2p24_check(const Weights& w, const Ablation& abl, cudaStream_t stream) {
+  auto tau_f64 = [](std::int64_t pos) -> double {
+    const double sc = double(pos + 1LL) * (1.0 / 8192.0);
+    return 1.0 + 0.1 * std::log(sc > 1.0 ? sc : 1.0);
+  };
+  auto rope_f64_pair = [](std::int64_t pos, int i, int head_dim, double theta) -> std::pair<double, double> {
+    constexpr double kInvTwoPi = 0.15915494309189533576888376337251436;
+    constexpr double kTwoPi = 6.28318530717958647692528676655900577;
+    const double inv = std::pow(theta, (-double(i) * 2.0) / double(head_dim));
+    const double turns = double(pos) * inv * kInvTwoPi;
+    const double ang = (turns - std::floor(turns)) * kTwoPi;
+    return {std::cos(ang), std::sin(ang)};
+  };
+
+  const std::int64_t p_2p24 = 16777216LL;
+  const std::int64_t p_28m = 28000000LL;
+  const bool fp32_collides_at_2p24 = (float(p_2p24) == float(p_2p24 + 1LL));
+  const double tau_delta_2p24 = tau_f64(p_2p24 + 1LL) - tau_f64(p_2p24);
+  const double tau_delta_28m = tau_f64(p_28m + 1LL) - tau_f64(p_28m);
+  const auto [c0, s0] = rope_f64_pair(p_2p24, 0, 128, 10000.0);
+  const auto [c1, s1] = rope_f64_pair(p_2p24 + 1LL, 0, 128, 10000.0);
+  const double rope_l1_2p24 = std::fabs(c1 - c0) + std::fabs(s1 - s0);
+  const auto [c2, s2] = rope_f64_pair(p_28m, 0, 128, 10000.0);
+  const auto [c3, s3] = rope_f64_pair(p_28m + 1LL, 0, 128, 10000.0);
+  const double rope_l1_28m = std::fabs(c3 - c2) + std::fabs(s3 - s2);
+
+  // Live GPU decode verification on a minimal State (max_ctx=64) at 2^24, 2^24+1, 28M, 28M+1
+  auto probe_pair_gpu = [&](std::int64_t pos_a) -> Json {
+    State st = make_state(64, /*kv_fp8=*/true);
+    Decoder dec(w, abl, st);
+    Buffers buf = make_buffers(1);
+    DeviceBuffer d_pos(sizeof(std::int64_t));
+    std::vector<float> lg_a(UNPADDED_VOCAB), lg_b(UNPADDED_VOCAB);
+    const std::int64_t tok_id = 42;
+    const std::int64_t pos_b = pos_a + 1LL;
+
+    CUDA_CHECK(cudaMemcpyAsync(buf.token.data, &tok_id, sizeof(tok_id), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos.p, &pos_a, sizeof(pos_a), cudaMemcpyHostToDevice, stream));
+    dec.decode(buf, static_cast<const std::int64_t*>(d_pos.p), false, stream, nullptr, pos_a);
+    CUDA_CHECK(cudaMemcpyAsync(lg_a.data(), buf.logits.data, lg_a.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+
+    CUDA_CHECK(cudaMemcpyAsync(buf.token.data, &tok_id, sizeof(tok_id), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos.p, &pos_b, sizeof(pos_b), cudaMemcpyHostToDevice, stream));
+    dec.decode(buf, static_cast<const std::int64_t*>(d_pos.p), false, stream, nullptr, pos_b - 1LL);
+    CUDA_CHECK(cudaMemcpyAsync(lg_b.data(), buf.logits.data, lg_b.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<std::int64_t> h_kpos(1024, -1);
+    CUDA_CHECK(cudaMemcpy(h_kpos.data(), st.ring_pos.data, 1024 * sizeof(std::int64_t), cudaMemcpyDeviceToHost));
+    const std::int64_t kp_a = h_kpos[std::size_t(pos_a & 1023LL)];
+    const std::int64_t kp_b = h_kpos[std::size_t(pos_b & 1023LL)];
+    const bool fin_a = (argmax_logits(lg_a) >= 0);
+    const bool fin_b = (argmax_logits(lg_b) >= 0);
+    const bool logits_distinct = (std::memcmp(lg_a.data(), lg_b.data(), lg_a.size() * sizeof(float)) != 0);
+    return {
+        {"pos_a", pos_a},
+        {"pos_b", pos_b},
+        {"ring_kpos_a", kp_a},
+        {"ring_kpos_b", kp_b},
+        {"kpos_delta", kp_b - kp_a},
+        {"kpos_distinct_ok", (kp_a == pos_a && kp_b == pos_b && (kp_b - kp_a) == 1)},
+        {"logits_a_finite", fin_a},
+        {"logits_b_finite", fin_b},
+        {"logits_distinct", logits_distinct},
+    };
+  };
+
+  const Json gpu_2p24 = probe_pair_gpu(p_2p24);
+  const Json gpu_28m = probe_pair_gpu(p_28m);
+  const bool all_ok =
+      gpu_2p24.at("kpos_distinct_ok").get<bool>() && gpu_2p24.at("logits_a_finite").get<bool>() &&
+      gpu_2p24.at("logits_b_finite").get<bool>() && gpu_2p24.at("logits_distinct").get<bool>() &&
+      gpu_28m.at("kpos_distinct_ok").get<bool>() && gpu_28m.at("logits_a_finite").get<bool>() &&
+      gpu_28m.at("logits_b_finite").get<bool>() && gpu_28m.at("logits_distinct").get<bool>() &&
+      (tau_delta_2p24 > 0.0) && (tau_delta_28m > 0.0) && (rope_l1_2p24 > 0.5) && (rope_l1_28m > 0.5);
+
+  return {
+      {"main_model_position_encoding", "exact int32/int64 relative-distance bias d = P - kp (no main-model RoPE; valid to 2^31-1) + FP64 log_scaling tau(pos)"},
+      {"drafter_rope_encoding", "FP64 phase reduction mod 2*pi for pos >= 2^20 (draft_device.cuh::rope_cos_sin)"},
+      {"naive_fp32_collides_at_2p24", fp32_collides_at_2p24},
+      {"tau_f64_delta_2p24", tau_delta_2p24},
+      {"tau_f64_delta_28m", tau_delta_28m},
+      {"rope_f64_l1_delta_2p24", rope_l1_2p24},
+      {"rope_f64_l1_delta_28m", rope_l1_28m},
+      {"gpu_decode_2p24", gpu_2p24},
+      {"gpu_decode_28m", gpu_28m},
+      {"all_checks_ok", all_ok},
+  };
+}
+
 double median_vec(std::vector<double> v) {
   if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
   std::sort(v.begin(), v.end());
@@ -857,8 +983,10 @@ int main(int argc, char** argv) {
       "Arm4_MatchedRandomControl,Arm2_H2O_SnapKV";
   std::string scales_csv;
   std::string causal_replay_csv;
+  std::string straddle_causal_replay_csv;
   std::string b300_ladder_csv;
   std::string build_commit;
+  std::string rung_flush_cmd;
   int vram_max_tokens = 65536;
   int vram_target_tokens = 32768;
   int prefill_chunk = 2048;
@@ -866,11 +994,17 @@ int main(int argc, char** argv) {
   int host_ram_cap_gib = 128;
   int dense_max_scale = 262144;
   int coarse_scan_threshold = 24000;
+  int v3_two_hop_pass1_k = 0;
+  int continuation_halo_pages = 0;
+  int max_rehydrate_pages = 0;
+  double idf_weight = 0.6;
   int decode_speed_probe_tokens = 0;
+  int stop_below_rung_score = 0;
   double deadline_seconds = 0.0;
   bool dense_fp8 = true;
   bool dense_kv_bf16 = false;
   bool v3_two_hop_bridge = false;
+  bool v3_rare_idf_selectivity = false;
   bool stop_after_first_miss = false;
   bool dry_run_cpu = false;
 
@@ -895,13 +1029,21 @@ int main(int argc, char** argv) {
     else if (a == "--dense-kv-bf16") dense_kv_bf16 = true;
     else if (a == "--dense-max-scale") dense_max_scale = std::stoi(next());
     else if (a == "--v3-two-hop-bridge") v3_two_hop_bridge = true;
+    else if (a == "--v3-two-hop-pass1-k") v3_two_hop_pass1_k = std::stoi(next());
+    else if (a == "--v3-rare-idf-selectivity") v3_rare_idf_selectivity = true;
+    else if (a == "--continuation-halo-pages") continuation_halo_pages = std::stoi(next());
+    else if (a == "--max-rehydrate-pages") max_rehydrate_pages = std::stoi(next());
+    else if (a == "--idf-weight") idf_weight = std::stod(next());
     else if (a == "--coarse-scan-threshold") coarse_scan_threshold = std::stoi(next());
     else if (a == "--head-weights") head_weights_path = next();
     else if (a == "--causal-replay-probes") causal_replay_csv = next();
+    else if (a == "--straddle-causal-replay-probes") straddle_causal_replay_csv = next();
     else if (a == "--b300-capacity-ladder") b300_ladder_csv = next();
     else if (a == "--decode-speed-probe-tokens") decode_speed_probe_tokens = std::stoi(next());
     else if (a == "--build-commit") build_commit = next();
     else if (a == "--stop-after-first-miss") stop_after_first_miss = true;
+    else if (a == "--stop-below-rung-score") stop_below_rung_score = std::stoi(next());
+    else if (a == "--rung-flush-cmd") rung_flush_cmd = next();
     else if (a == "--dry-run-cpu") dry_run_cpu = true;
     else throw std::invalid_argument("unknown arg: " + a);
   }
@@ -909,8 +1051,17 @@ int main(int argc, char** argv) {
   if (!dry_run_cpu && model_dir.empty()) throw std::invalid_argument("--model-dir is required unless --dry-run-cpu");
 
   RetrievalOptions ret_opts;
+  ret_opts.idf_weight = idf_weight;
+  ret_opts.inverse_sqrt_df_selectivity = v3_rare_idf_selectivity;
   ret_opts.two_hop_bridge = v3_two_hop_bridge;
+  ret_opts.two_hop_pass1_k = v3_two_hop_pass1_k;
+  ret_opts.continuation_halo_pages = continuation_halo_pages;
+  ret_opts.max_rehydrate_pages = max_rehydrate_pages;
   ret_opts.coarse_scan_threshold = coarse_scan_threshold;
+  const int effective_max_rehyd_pages =
+      (max_rehydrate_pages > 0)
+          ? max_rehydrate_pages
+          : (continuation_halo_pages > 0 ? rehydrate_top_k * (1 + continuation_halo_pages) : rehydrate_top_k);
   if (!head_weights_path.empty()) {
     std::ifstream hf(head_weights_path);
     if (!hf) throw std::runtime_error("cannot read --head-weights: " + head_weights_path.string());
@@ -936,6 +1087,18 @@ int main(int argc, char** argv) {
   }
   auto is_causal_replay_probe = [&](const std::string& pid) {
     return std::find(causal_replay_ids.begin(), causal_replay_ids.end(), pid) != causal_replay_ids.end();
+  };
+
+  std::vector<std::string> straddle_replay_ids;
+  if (!straddle_causal_replay_csv.empty()) {
+    std::stringstream ss(straddle_causal_replay_csv);
+    std::string pid;
+    while (std::getline(ss, pid, ',')) {
+      if (!pid.empty()) straddle_replay_ids.push_back(pid);
+    }
+  }
+  auto is_straddle_replay_probe = [&](const std::string& pid) {
+    return std::find(straddle_replay_ids.begin(), straddle_replay_ids.end(), pid) != straddle_replay_ids.end();
   };
 
   const auto t_start = Clock::now();
@@ -1294,12 +1457,22 @@ int main(int argc, char** argv) {
       {"active_kv_format", "fp8_e4m3"},
       {"parked_kv_format", "q4_0"},
       {"dense_max_scale", dense_max_scale},
+      {"idf_weight", idf_weight},
+      {"v3_rare_idf_selectivity", v3_rare_idf_selectivity},
       {"v3_two_hop_bridge", v3_two_hop_bridge},
+      {"v3_two_hop_pass1_k", v3_two_hop_pass1_k},
+      {"continuation_halo_pages", continuation_halo_pages},
+      {"max_rehydrate_pages", max_rehydrate_pages},
+      {"effective_rehydrate_max_pages", effective_max_rehyd_pages},
+      {"effective_rehydrate_max_tokens", effective_max_rehyd_pages * kDefaultMicroPageTokens},
       {"coarse_scan_threshold", coarse_scan_threshold},
+      {"coarse_shortlist_k", ret_opts.coarse_shortlist_k},
       {"use_head_weights", ret_opts.use_head_weights},
       {"decode_speed_probe_tokens", decode_speed_probe_tokens},
       {"stop_after_first_miss", stop_after_first_miss},
+      {"stop_below_rung_score", stop_below_rung_score},
       {"causal_replay_probes", causal_replay_ids},
+      {"straddle_causal_replay_probes", straddle_replay_ids},
   };
   report["memory_budget_audit"] = mem_table;
 
@@ -1688,6 +1861,14 @@ int main(int argc, char** argv) {
       {"basin_repulsion_cutoff", base_cfg.basin_repulsion_cutoff},
   };
 
+  // C13(b) Mandatory >2^24 position precision verification receipt on live GPU + FP64 math
+  report["position_precision_above_2p24"] = run_position_precision_above_2p24_check(w, abl, stream);
+  if (!report["position_precision_above_2p24"].at("all_checks_ok").get<bool>()) {
+    throw std::runtime_error("Position precision above 2^24 check FAILED");
+  }
+  std::printf("  [C13b] Position precision above 2^24 verified on GPU (2^24 & 28M kpos delta=1, finite & distinct logits)\n");
+  std::fflush(stdout);
+
   // ---- STEP 1: Mandatory Pre-Score Strict Finite Bitwise Parity & Alignment Gates ----
   {
     const int gate_len = 256;
@@ -2026,15 +2207,36 @@ int main(int argc, char** argv) {
     double prefill_total_s = 0.0;
 
     Json checkpoints_json = Json::object();
+    Json not_run_rungs_json = Json::object();
     std::size_t next_scale_idx = 0;
     std::array<std::vector<ActT>, NUM_FULL_VISITS> last_obs_q;
     bool arm_stopped_partial = false;
     bool arm_stopped_first_miss = false;
+    bool arm_stopped_below_score = false;
+    bool arm_stopped_host_ram = false;
+    std::string arm_stop_reason;
     int highest_clean_scale = 0;
     int first_failure_scale = 0;
 
     while (next_scale_idx < scales.size()) {
       const int target_scale = scales[next_scale_idx];
+      // C14/C17(c) Pre-rung host RAM cap check (stop cleanly on host_ram_cap_gib, NEVER kernel OOM kill!).
+      if (use_kv_ram && next_scale_idx > 0 && logical_pos < target_scale) {
+        const double cur_parked_gib = double(ram_store.used_ram_bytes()) / double(1ULL << 30);
+        const double proj_add_gib = double(target_scale - logical_pos) * (8.63 / 1e6);
+        if (cur_parked_gib + proj_add_gib > double(host_ram_cap_gib)) {
+          arm_stopped_host_ram = true;
+          arm_stop_reason = "host_ram_cap_gib";
+          for (std::size_t r = next_scale_idx; r < scales.size(); ++r) {
+            not_run_rungs_json[std::to_string(scales[r])] = "not run: host RAM";
+          }
+          std::printf("  [%s] Clean stop before scale %d: projected parked %.2f GiB (cur %.2f + %.2f) > host_ram_cap_gib=%d\n",
+                      aname.c_str(), target_scale, cur_parked_gib + proj_add_gib, cur_parked_gib, proj_add_gib,
+                      host_ram_cap_gib);
+          std::fflush(stdout);
+          break;
+        }
+      }
       const int T = int(std::min<std::int64_t>(prefill_chunk, target_scale - logical_pos));
       if (T > 0) {
         const auto t_pf = Clock::now();
@@ -2263,8 +2465,19 @@ int main(int argc, char** argv) {
                 const int pid = ram_store.park_page_q4(dec.logical_start, mp, packed_list[idx], cent_list[idx],
                                                        dec.thermal_score, page_inputs[std::size_t(p)].kv_basin_score,
                                                        dec.action, tag, taboo, &page_toks);
-                if (pid < 0) throw std::runtime_error("DeepMetalRamStore::park_page_q4 failed (cap or centroid mismatch)");
+                if (pid < 0) {
+                  arm_stopped_host_ram = true;
+                  arm_stop_reason = "host_ram_cap_gib";
+                  for (std::size_t r = next_scale_idx; r < scales.size(); ++r) {
+                    not_run_rungs_json[std::to_string(scales[r])] = "not run: host RAM";
+                  }
+                  std::printf("  [%s] Clean stop during compaction at logical_pos=%lld: DeepMetalRamStore reached host_ram_cap_gib=%d\n",
+                              aname.c_str(), static_cast<long long>(logical_pos), host_ram_cap_gib);
+                  std::fflush(stdout);
+                  break;
+                }
               }
+              if (arm_stopped_host_ram) break;
             }
 
             // Build compacted active VRAM directly from exact raw bytes (zero FP8 requantization drift on kept rows!)
@@ -2521,7 +2734,11 @@ int main(int argc, char** argv) {
         // Evaluate all held-out probes for this checkpoint scale (executing on recipient after baton handoff!)
         Json probe_rows = Json::array();
         Json causal_replay_json = Json::object();
+        Json straddle_replay_json = Json::object();
         int n_pass = 0;
+        int rung_coarse_probes = 0;
+        std::uint64_t rung_cand_sum = 0;
+        int rung_ret_probes = 0;
         for (const auto& pr : probes_by_scale[target_scale]) {
           restore_active_snapshot(*st_ptr, ckpt_snap, stream);
           const auto t_q = Clock::now();
@@ -2532,6 +2749,7 @@ int main(int argc, char** argv) {
           double retrieve_ms = 0.0;
           Json rehydrated_lstarts = Json::array();
           std::vector<PageRetrievalHit> natural_hits;
+          RetrievalStats ret_stats;
 
           if (use_kv_ram) {
             if (ram_store.page_count() > 0 && cfg.rehydrate_top_k_pages > 0) {
@@ -2562,13 +2780,17 @@ int main(int argc, char** argv) {
                 // B1 matched-RAM baseline: pure centroid retrieval, no token-IDF / no 2-hop / no thermal.
                 arm_ret.idf_weight = 0.0;
                 arm_ret.two_hop_bridge = false;
+                arm_ret.continuation_halo_pages = 0;
               }
               const auto t_ret = Clock::now();
               natural_hits = ram_store.retrieve_top_k_v3(
                   q_cap_f32, qT, cfg.rehydrate_top_k_pages, /*skip_taboo_suppressed=*/use_repulsor, arm_ret,
                   use_repulsor ? &active_kv_basis : nullptr, use_repulsor ? cfg.kv_repulsor_beta : 0.0,
-                  use_repulsor ? cfg.kv_basin_penalty_weight : 0.0, &q_ret_ids);
+                  use_repulsor ? cfg.kv_basin_penalty_weight : 0.0, &q_ret_ids, &ret_stats);
               retrieve_ms = elapsed_s(t_ret) * 1000.0;
+              ++rung_ret_probes;
+              if (ret_stats.used_coarse_shortlist) ++rung_coarse_probes;
+              rung_cand_sum += std::uint64_t(ret_stats.candidates_scored);
               probe_active_len = inject_rehydrated_pages(natural_hits, rehydrated_pages, rehydrated_lstarts, true);
             }
 
@@ -2708,6 +2930,113 @@ int main(int argc, char** argv) {
                 {"own_hops_only_hook_on", run_replay_cell(own_hop_hits, active_hooks)},
             };
           }
+
+          // C8 Diagnosis-only 3-arm matched-budget straddle causal replay:
+          //   Arm 1: original top-K pages
+          //   Arm 2: replace lowest-ranked non-target page with missing P+1 continuation page (same K & tokens!)
+          //   Arm 3: replace that exact same slot with an equal-size unrelated parked page (same K & tokens!)
+          if (use_kv_ram && is_straddle_replay_probe(pid_str) && !natural_hits.empty()) {
+            const auto p_pos = pid_str.rfind("_p");
+            const std::string p_suffix = (p_pos != std::string::npos) ? pid_str.substr(p_pos) : "";
+            int target_head_pid = -1;
+            int target_cont_pid = -1;
+            std::vector<int> own_pids;
+            if (!p_suffix.empty() && pack.contains("injected_spans") && pack.at("injected_spans").is_array()) {
+              for (const auto& sp : pack.at("injected_spans")) {
+                if (sp.at("checkpoint_scale").get<int>() != target_scale) continue;
+                const std::string role = sp.at("role").get<std::string>();
+                if (role.size() < p_suffix.size() || role.substr(role.size() - p_suffix.size()) != p_suffix) continue;
+                if (role.find("synth_hop") == std::string::npos && role.find("valid_survivor") == std::string::npos) continue;
+                const auto ov = ram_store.find_pages_overlapping(sp.at("tok_start").get<std::int64_t>(),
+                                                                 sp.at("tok_end").get<std::int64_t>());
+                for (int pid : ov) own_pids.push_back(pid);
+                if (ov.size() >= 2) {
+                  // Prefer the code-bearing span (synth_hop3 / valid_survivor) if multiple hops straddle
+                  const bool is_code_span = (role.find("synth_hop3") != std::string::npos ||
+                                             role.find("valid_survivor") != std::string::npos);
+                  if (target_cont_pid < 0 || is_code_span) {
+                    target_head_pid = ov[0];
+                    target_cont_pid = ov[1];
+                  }
+                }
+              }
+            }
+            // Pick victim slot = lowest-ranked hit in natural_hits that is NOT an own-probe page
+            int victim_idx = int(natural_hits.size()) - 1;
+            for (int ri = int(natural_hits.size()) - 1; ri >= 0; --ri) {
+              if (std::find(own_pids.begin(), own_pids.end(), natural_hits[std::size_t(ri)].page_id) == own_pids.end()) {
+                victim_idx = ri;
+                break;
+              }
+            }
+            // Pick deterministic equal-size unrelated parked page (not in natural_hits and not overlapping any own span)
+            int unrelated_pid = -1;
+            for (std::size_t pi = 0; pi < ram_store.page_count(); ++pi) {
+              const auto& rec = ram_store.page(int(pi));
+              if (rec.n_tokens != cfg.micro_page_tokens || rec.taboo_suppressed) continue;
+              bool used = (int(pi) == target_cont_pid);
+              for (const auto& h : natural_hits) if (h.page_id == int(pi)) used = true;
+              if (std::find(own_pids.begin(), own_pids.end(), int(pi)) != own_pids.end()) used = true;
+              if (!used) {
+                unrelated_pid = int(pi);
+                break;
+              }
+            }
+            auto make_hit_for_pid = [&](int pid) -> PageRetrievalHit {
+              const auto& rec = ram_store.page(pid);
+              PageRetrievalHit h;
+              h.page_id = rec.page_id;
+              h.logical_start = rec.logical_start;
+              h.logical_end = rec.logical_end;
+              h.suppressed = rec.taboo_suppressed;
+              return h;
+            };
+            auto run_c8_arm = [&](const std::vector<PageRetrievalHit>& hits_arm) -> Json {
+              restore_active_snapshot(*st_ptr, ckpt_snap, stream);
+              int arp = 0;
+              Json als = Json::array();
+              const int a_len = inject_rehydrated_pages(hits_arm, arp, als, false);
+              std::vector<std::int32_t> suf;
+              append_question_tokens(pr, suf);
+              const std::string g = run_greedy_decode(
+                  prefiller, *dec_ptr, *st_ptr, dec_buf, tok, suf, logical_pos, a_len,
+                  pr.at("max_gen_tokens").get<int>(), d_tok_buf, d_logits, d_pos, nullptr, stream);
+              bool forb = false;
+              const bool pass_flag = grade_probe(pr, g, forb);
+              return {
+                  {"passed", pass_flag},
+                  {"hit_forbidden_trap", forb},
+                  {"generated", g},
+                  {"rehydrated_pages", arp},
+                  {"active_len_post_rehydrate", a_len},
+                  {"rehydrated_logical_starts", als},
+              };
+            };
+            if (target_cont_pid >= 0 && unrelated_pid >= 0) {
+              std::vector<PageRetrievalHit> arm2_hits = natural_hits;
+              std::vector<PageRetrievalHit> arm3_hits = natural_hits;
+              const std::int64_t replaced_ls = natural_hits[std::size_t(victim_idx)].logical_start;
+              // Only substitute if target_cont_pid isn't already in natural_hits
+              bool cont_already_present = false;
+              for (const auto& h : natural_hits) if (h.page_id == target_cont_pid) cont_already_present = true;
+              if (!cont_already_present) {
+                arm2_hits[std::size_t(victim_idx)] = make_hit_for_pid(target_cont_pid);
+              }
+              arm3_hits[std::size_t(victim_idx)] = make_hit_for_pid(unrelated_pid);
+              straddle_replay_json[pid_str] = {
+                  {"diagnosis_only_no_board_score", true},
+                  {"target_head_logical_start", target_head_pid >= 0 ? Json(ram_store.page(target_head_pid).logical_start) : Json(nullptr)},
+                  {"target_cont_logical_start", ram_store.page(target_cont_pid).logical_start},
+                  {"cont_already_in_original", cont_already_present},
+                  {"replaced_slot_rank", victim_idx},
+                  {"replaced_logical_start", replaced_ls},
+                  {"unrelated_logical_start", ram_store.page(unrelated_pid).logical_start},
+                  {"arm1_original_top_k", run_c8_arm(natural_hits)},
+                  {"arm2_p_plus_1_continuation", run_c8_arm(arm2_hits)},
+                  {"arm3_unrelated_equal_size_control", run_c8_arm(arm3_hits)},
+              };
+            }
+          }
         }
 
         // Optional standalone post-rehydration decode speed probe (pure GPU decode tok/s, zero rehydration/restore mixed in).
@@ -2717,8 +3046,8 @@ int main(int argc, char** argv) {
           int bench_rp = 0;
           Json bench_ls = Json::array();
           std::vector<PageRetrievalHit> bench_hits;
-          if (use_kv_ram && ram_store.page_count() > 0 && cfg.rehydrate_top_k_pages > 0) {
-            const int take = std::min<int>(cfg.rehydrate_top_k_pages, int(ram_store.page_count()));
+          if (use_kv_ram && ram_store.page_count() > 0 && effective_max_rehyd_pages > 0) {
+            const int take = std::min<int>(effective_max_rehyd_pages, int(ram_store.page_count()));
             for (int pi = 0; pi < take; ++pi) {
               const auto& rec = ram_store.page(pi);
               PageRetrievalHit h;
@@ -2797,6 +3126,8 @@ int main(int argc, char** argv) {
                                                  ledger_evicted_toks, ActiveKvFormat::FP8, cfg.micro_page_tokens,
                                                  state_cap);
         const double cur_used_vram = sample_gpu_used_vram_gib(peak_gpu_used_vram_gib);
+        const double peak_rss_gib = sample_process_peak_rss_gib();
+        const std::string ret_path_label = (rung_coarse_probes > 0) ? "coarse retrieval path" : "exact full scan";
         checkpoints_json[std::to_string(target_scale)] = {
             {"scale_tokens", target_scale},
             {"active_slot_id", current_slot_id},
@@ -2804,6 +3135,14 @@ int main(int argc, char** argv) {
             {"parked_ram_pages", ram_store.page_count()},
             {"parked_ram_tokens", ram_store.total_parked_tokens()},
             {"parked_ram_gib", double(ram_store.used_ram_bytes()) / double(1ULL << 30)},
+            {"process_peak_rss_gib", peak_rss_gib},
+            {"retrieval_path", ret_path_label},
+            {"coarse_scan_threshold", coarse_scan_threshold},
+            {"coarse_shortlist_probes", rung_coarse_probes},
+            {"mean_candidates_scored", rung_ret_probes > 0 ? double(rung_cand_sum) / double(rung_ret_probes) : 0.0},
+            {"past_fp32_position_boundary", target_scale > 16777216},
+            {"effective_rehydrate_max_pages", effective_max_rehyd_pages},
+            {"effective_rehydrate_max_tokens", effective_max_rehyd_pages * cfg.micro_page_tokens},
             {"repulsor_suppressed_pages_total", repulsor_suppressed_pages_total},
             {"ledger_records", ledger.record_count()},
             {"ledger_evicted_tokens", ledger_evicted_toks},
@@ -2827,6 +3166,7 @@ int main(int argc, char** argv) {
             {"active_injected_spans", active_injected_json},
             {"suppressed_injected_spans", suppressed_injected_json},
             {"causal_replay", causal_replay_json},
+            {"straddle_causal_replay", straddle_replay_json},
             {"standalone_decode_probe", standalone_decode_json},
             {"probes", probe_rows},
         };
@@ -2847,14 +3187,37 @@ int main(int argc, char** argv) {
           }
         }
         const bool will_stop_first_miss = stop_after_first_miss && (first_failure_scale > 0);
-        if (will_stop_first_miss) arm_stopped_first_miss = true;
+        if (will_stop_first_miss) {
+          arm_stopped_first_miss = true;
+          arm_stop_reason = "first_miss";
+        }
+        const bool will_stop_below_score = (stop_below_rung_score > 0 && n_pass < stop_below_rung_score);
+        if (will_stop_below_score) {
+          arm_stopped_below_score = true;
+          arm_stop_reason = "rung_score_below_threshold";
+          for (std::size_t r = next_scale_idx + 1; r < scales.size(); ++r) {
+            not_run_rungs_json[std::to_string(scales[r])] =
+                "not run: stopping rule (prior rung scored " + std::to_string(n_pass) + "/" +
+                std::to_string(probe_rows.size()) + " < " + std::to_string(stop_below_rung_score) + ")";
+          }
+        }
 
+        const std::string cur_status =
+            will_stop_below_score
+                ? "complete_stopped_on_score_threshold"
+                : (will_stop_first_miss
+                       ? "complete_stopped_on_first_miss"
+                       : ((next_scale_idx + 1 == scales.size()) ? "complete" : "in_progress"));
         report["arms"][aname] = {
             {"arm", aname},
-            {"arm_status", will_stop_first_miss ? "complete_stopped_on_first_miss"
-                                                : ((next_scale_idx + 1 == scales.size()) ? "complete" : "in_progress")},
+            {"arm_status", cur_status},
             {"stop_after_first_miss_enabled", stop_after_first_miss},
             {"stopped_after_first_miss", arm_stopped_first_miss},
+            {"stop_below_rung_score", stop_below_rung_score},
+            {"stopped_below_rung_score", arm_stopped_below_score},
+            {"stopped_on_host_ram_cap", arm_stopped_host_ram},
+            {"stop_reason", arm_stop_reason.empty() ? Json(nullptr) : Json(arm_stop_reason)},
+            {"not_run_rungs", not_run_rungs_json},
             {"highest_clean_scale", highest_clean_scale},
             {"first_failure_scale", first_failure_scale > 0 ? Json(first_failure_scale) : Json(nullptr)},
             {"checkpoints", checkpoints_json},
@@ -2868,8 +3231,15 @@ int main(int argc, char** argv) {
         };
         report["peak_gpu_used_vram_gib"] = peak_gpu_used_vram_gib;
         write_json_atomic(out_path, report);
+        append_rung_sha256_log(out_path, target_scale, rung_flush_cmd);
         ++next_scale_idx;
 
+        if (will_stop_below_score) {
+          std::printf("  [%s] --stop-below-rung-score=%d triggered at scale %d (passed=%d/%d, highest_clean_scale=%d)\n",
+                      aname.c_str(), stop_below_rung_score, target_scale, n_pass, int(probe_rows.size()), highest_clean_scale);
+          std::fflush(stdout);
+          break;
+        }
         if (will_stop_first_miss) {
           std::printf("  [%s] --stop-after-first-miss triggered at scale %d (passed=%d/%d, highest_clean_scale=%d)\n",
                       aname.c_str(), target_scale, n_pass, int(probe_rows.size()), highest_clean_scale);
@@ -2885,6 +3255,33 @@ int main(int argc, char** argv) {
           break;
         }
       }
+    }
+
+    if (arm_stopped_host_ram) {
+      report["arms"][aname] = {
+          {"arm", aname},
+          {"arm_status", "complete_stopped_on_host_ram_cap"},
+          {"stop_after_first_miss_enabled", stop_after_first_miss},
+          {"stopped_after_first_miss", arm_stopped_first_miss},
+          {"stop_below_rung_score", stop_below_rung_score},
+          {"stopped_below_rung_score", arm_stopped_below_score},
+          {"stopped_on_host_ram_cap", true},
+          {"stop_reason", arm_stop_reason},
+          {"not_run_rungs", not_run_rungs_json},
+          {"highest_clean_scale", highest_clean_scale},
+          {"first_failure_scale", first_failure_scale > 0 ? Json(first_failure_scale) : Json(nullptr)},
+          {"checkpoints", checkpoints_json},
+          {"prefill_seconds", prefill_total_s},
+          {"prefill_tok_per_s", double(logical_pos) / std::max(prefill_total_s, 1e-6)},
+          {"compaction_seconds", compact_total_s},
+          {"crc_checks_passed", crc_checks_passed},
+          {"crc_checks_failed", crc_checks_failed},
+          {"anticart_stats", use_repulsor ? res_mount.read_stats() : Json(nullptr)},
+          {"arm_seconds", elapsed_s(t_arm)},
+      };
+      report["peak_gpu_used_vram_gib"] = peak_gpu_used_vram_gib;
+      write_json_atomic(out_path, report);
+      append_rung_sha256_log(out_path, int(logical_pos), rung_flush_cmd);
     }
 
     if (!arm_stopped_partial) {
