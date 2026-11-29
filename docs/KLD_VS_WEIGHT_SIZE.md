@@ -2,7 +2,7 @@
 
 ![Scatter of mean KLD against weight size for 16 packs, with the frontier drawn and a table beside it](media/kld_vs_weight_size_991.png)
 
-**What was run.** 16 packs of Inkling-2-Mini scored on the same 1,048,576 tokens: 16 samples of 65,536, half natural text in eight languages and half code. Down and to the left is better. 9 packs are on the frontier: 3 from Atlas, 5 external and the BF16 reference. KLD is taken at every position over the BF16 model's top 100 tokens, both distributions renormalised, with text and code weighted equally.
+**What was run.** 16 packs of Inkling-2-Mini scored on the same 1,048,576 tokens: 16 samples of 65,536, half natural text in seven languages and half code. Down and to the left is better. 9 packs are on the frontier: 3 from Atlas, 5 external and the BF16 reference. KLD is taken at every position over the BF16 model's top 100 tokens, both distributions renormalised, with text and code weighted equally.
 
 | # | Pack (bold: on the frontier) | Engine | GiB | With embeddings | Mean KLD | Text | Code |
 |---:|---|---|---:|---:|---:|---:|---:|
@@ -28,7 +28,7 @@
 - **Dondon Q3_K_M** (10.61 GiB, KLD 0.0150): no Atlas pack up to 11.14 GiB is within 5 %. The best, Atlas EXL3 9G (9.14 GiB, 0.0279), has 86 % higher KLD.
 - **Unsloth UD-Q3_K_XL** (12.39 GiB, KLD 0.0102): no Atlas pack up to 13.01 GiB is within 5 %. The best, Atlas EXL3 9G (9.14 GiB, 0.0279), has 173 % higher KLD.
 - **Unsloth UD-IQ4_XS** (14.18 GiB, KLD 0.0065): no Atlas pack up to 14.89 GiB is within 5 %. The best, Atlas EXL3 9G (9.14 GiB, 0.0279), has 331 % higher KLD.
-- **Not scored here: 13 of the 20 checkpoints on the chart this one follows** (“Inkling 2 Mini GGUF Evaluations”, 192 samples each). By the figures printed there, 3 would be on this frontier: Chimachima kaiPTQ-Q3_K_M (11.03 GiB, 0.01067), Chimachima kaiPTQ-Q3_K_S (9.25 GiB, 0.01812), Chimachima kaiPTQ-Q2_K_XS (7.41 GiB, 0.03671). The sample sets differ: on the 6 checkpoints scored in both, our KLD is 0.82× to 1.83× the printed figure.
+- **Not scored here: 13 of the 20 checkpoints on the chart this one follows** (“Inkling 2 Mini GGUF Evaluations”, 192 samples each). By the figures printed there, 3 would be on this frontier: Chimachima kaiPTQ-Q3_K_M (11.03 GiB, 0.01067), Chimachima kaiPTQ-Q3_K_S (9.25 GiB, 0.01812), Chimachima kaiPTQ-Q2_K_XS (7.41 GiB, 0.03671). Chimachima kaiPTQ-Q2_K_XS is smaller and lower than Atlas EXL3 8.4G, which would leave two Atlas packs on the frontier in place of three. Sample sets and size measures differ: on the 6 checkpoints scored in both, our KLD is 0.82× to 1.83× the printed figure, and the printed size (loading memory) is 0.14 to 0.40 GiB above ours (file bytes).
 
 **Reading the frontier.**
 - **Pairs these 16 samples do not rank.** Atlas EXL3 9G and Dondon Q3_K_S differ by 0.00109 (standard error 0.00077, t = 1.42; Dondon Q3_K_S lower on 12 of 16 samples), with Atlas 0.8 % larger; Atlas EXL3 8.4G and Unsloth UD-Q2_K_XL differ by 0.00033 (standard error 0.00097, t = 0.34; Atlas EXL3 8.4G lower on 10 of 16 samples), with Atlas 0.64 GiB smaller.
