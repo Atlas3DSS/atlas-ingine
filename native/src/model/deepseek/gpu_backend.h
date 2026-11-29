@@ -117,6 +117,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   ~DeepSeekGpuBackend() override;
 
   std::string model_id() const override;
+  std::string model_family() const override { return "deepseek_v4"; }
   int max_model_len() const override;
   bool supports_images() const override { return capabilities_.supports_images; }
   std::string offload_summary() const override;
@@ -320,5 +321,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   bool last_eval_restored_checkpoint_ = false;
   std::size_t last_eval_reused_tokens_ = 0;
 };
+
+void register_deepseek_cuda_backend();
 
 }  // namespace ingine::model::deepseek
