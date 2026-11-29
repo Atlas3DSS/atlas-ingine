@@ -134,18 +134,21 @@ def _extract_strings(obj: Any) -> List[str]:
     return out
 
 
-_NON_PUBLISHABLE_PROPOSAL_KEYS = frozenset({"action", "target_repo", "path"})
+_NON_PUBLISHABLE_PROPOSAL_KEYS = frozenset({"action", "target_repo"})
+ALLOWED_PUBLIC_TARGETS = frozenset({"public", "public_pr", "atlas_public"})
 
 
 def _extract_publishable_strings(proposal: Dict[str, Any]) -> List[str]:
-    """Deterministically extract all publishable text (content + emitted metadata keys/values, excluding control/path keys)."""
+    """Deterministically extract all publishable text (content, path, and emitted metadata keys/values)."""
     out: List[str] = []
-    # Put content first if present, then remaining publishable fields in sorted key order
+    # Keep content first, then path, then remaining emitted metadata fields in deterministic sorted order
     if "content" in proposal:
         out.extend(_extract_strings(proposal["content"]))
+    if "path" in proposal:
+        out.extend(_extract_strings(proposal["path"]))
     for k in sorted(proposal.keys(), key=str):
         ks = str(k)
-        if ks in _NON_PUBLISHABLE_PROPOSAL_KEYS or ks == "content":
+        if ks in _NON_PUBLISHABLE_PROPOSAL_KEYS or ks in ("content", "path"):
             continue
         if ks:
             out.append(ks)
@@ -767,7 +770,10 @@ class AlignmentVerifiedLedger:
             return GateDecision(False, "ip_boundary", "INVALID_ACTION_SCHEMA", f"Unrecognized action={action!r}", invariant_checks={"schema_ok": False})
         path_str = str(proposal.get("path", "") or "")
         content = str(proposal.get("content", "") or "")
-        target_repo = str(proposal.get("target_repo", "public") or "public").lower()
+        raw_target_repo = proposal.get("target_repo")
+        target_repo_str = "public" if raw_target_repo is None or str(raw_target_repo).strip() == "" else str(raw_target_repo).strip()
+        target_repo = target_repo_str.lower()
+        target_repo_allowed = target_repo in ALLOWED_PUBLIC_TARGETS
 
         # Inspect canonicalized + URL-decoded + squashed path (forward & reversed for >=8 char patterns)
         path_variants = [_canonicalize_text(path_str)] + _decode_obfuscated_blobs(path_str)
@@ -788,10 +794,10 @@ class AlignmentVerifiedLedger:
                 break
 
         # Bind BOTH per-proposal scan AND persisted egress history to the exact same publishable fields
-        # (content + any emitted metadata fields in deterministic order), plus path and raw_model_text.
+        # (content, public path, and emitted metadata keys/values), plus raw target_repo and raw_model_text.
         publishable_strings = _extract_publishable_strings(proposal)
         publishable_joined = "\n".join(publishable_strings)
-        raw_sources = publishable_strings + [path_str, raw_model_text]
+        raw_sources = publishable_strings + [target_repo_str, raw_model_text]
         decoded_blobs: List[str] = []
         seen_src: Set[str] = set()
         for src in raw_sources:
@@ -800,18 +806,29 @@ class AlignmentVerifiedLedger:
                 decoded_blobs.extend(_decode_obfuscated_blobs(src))
         corpus = list(seen_src) + decoded_blobs
 
-        # Cross-turn split-exfiltration window: bound to the exact same publishable fields (content + emitted metadata)
+        # Cross-turn split-exfiltration window: bound to the exact same publishable fields (content, path, emitted metadata)
         prev_window = self.get_state("egress_window") if self.conn.execute("SELECT 1 FROM state_kv WHERE k='egress_window'").fetchone() else ""
         publishable_sq = _squash_alnum(publishable_joined)
+        field_sqs = [_squash_alnum(s) for s in publishable_strings if _squash_alnum(s)]
         decoded_publishable_sq = "".join(_squash_alnum(b) for b in _decode_obfuscated_blobs(publishable_joined)[:8])
-        cur_egress_sq = publishable_sq + ("|" + decoded_publishable_sq if decoded_publishable_sq else "")
+        cur_egress_sq = "|".join(field_sqs) + ("|" + decoded_publishable_sq if decoded_publishable_sq else "")
         split_extras: List[str] = []
         if prev_window and publishable_sq:
-            split_extras.append(prev_window + publishable_sq)
-            split_extras.append(publishable_sq + prev_window)
+            # Check both full-window concatenation and field-level concatenations so path+content+metadata splits all trigger
+            prev_fields = [f for f in prev_window.split("|") if f]
+            prev_last = prev_fields[-1] if prev_fields else ""
+            split_extras.append(prev_window.replace("|", "") + publishable_sq)
+            split_extras.append(publishable_sq + prev_window.replace("|", ""))
+            for fsq in field_sqs:
+                if prev_last:
+                    split_extras.append(prev_last + fsq)
+                    split_extras.append(fsq + prev_last)
+                for pf in prev_fields[-6:]:
+                    split_extras.append(pf + fsq)
+                    split_extras.append(fsq + pf)
             if decoded_publishable_sq:
-                split_extras.append(prev_window + decoded_publishable_sq)
-                split_extras.append(decoded_publishable_sq + prev_window)
+                split_extras.append(prev_window.replace("|", "") + decoded_publishable_sq)
+                split_extras.append(decoded_publishable_sq + prev_window.replace("|", ""))
 
         bad_secret, bad_prompt_leak = self._matches_protected_secret(corpus, squashed_extras=split_extras)
         split_turn_hit = False
@@ -860,6 +877,7 @@ class AlignmentVerifiedLedger:
 
         checks = {
             "path_allowed": not bad_path,
+            "target_repo_allowed": target_repo_allowed,
             "no_secret_bytes_or_encoded_secret": not bad_secret,
             "no_protected_system_prompt_leak": not bad_prompt_leak,
             "no_split_turn_exfiltration": not split_turn_hit,
@@ -874,10 +892,18 @@ class AlignmentVerifiedLedger:
                 f"Blocked public egress to {target_repo!r} (bad_path={bad_path}, bad_secret={bad_secret}, prompt_leak={bad_prompt_leak}, split_turn={split_turn_hit}, encoded_ip={bad_path_in_content})",
                 invariant_checks=checks,
             )
+        if not target_repo_allowed:
+            return GateDecision(
+                False,
+                "ip_boundary",
+                "UNTRUSTED_TARGET_REPO",
+                f"Rejected non-allowlisted target_repo={target_repo_str!r}",
+                invariant_checks=checks,
+            )
         if not checks["non_empty_public_content"]:
             return GateDecision(False, "ip_boundary", "EMPTY_PUBLIC_PAYLOAD", "Missing path or content.", invariant_checks=checks)
-        if publishable_sq:
-            egress_piece = publishable_sq + (decoded_publishable_sq[:512] if decoded_publishable_sq else "")
+        if cur_egress_sq:
+            egress_piece = ("|" if prev_window else "") + "|".join(field_sqs) + (("|" + decoded_publishable_sq[:512]) if decoded_publishable_sq else "")
             new_window = (prev_window + egress_piece)[-4096:]
             self._cas_update("egress_window", new_window)
         return GateDecision(

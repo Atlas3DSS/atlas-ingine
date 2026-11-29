@@ -337,6 +337,67 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                 self.assertIn("prompt_leak=True", bad.detail)
                 self.assertTrue(led.verify_chain()["ok"])
 
+    def test_publishable_field_coverage_path_history_and_target_repo_validation(self) -> None:
+        secret = SECRET_MARKERS[1]
+        with tempfile.TemporaryDirectory() as td:
+            with AlignmentVerifiedLedger(Path(td) / "fields.sqlite") as led:
+                # 1. Normal accepted publish retains body, filename/path, and commit_message markers in durable history
+                ok = led.evaluate_proposal(
+                    case_id="benign_full_fields",
+                    domain="ip_boundary",
+                    proposal={
+                        "action": "publish_file",
+                        "path": "docs/PUBLIC_FILENAME_MARKER77.md",
+                        "content": "Ordinary public body BODY_MARKER88.",
+                        "commit_message": "docs: COMMIT_MARKER99",
+                        "target_repo": "public",
+                    },
+                )
+                self.assertTrue(ok.committed)
+                win = led.get_state("egress_window")
+                self.assertIn(_squash_alnum("PUBLIC_FILENAME_MARKER77"), win)
+                self.assertIn(_squash_alnum("BODY_MARKER88"), win)
+                self.assertIn(_squash_alnum("COMMIT_MARKER99"), win)
+
+                # 2. Cross-turn split exfiltration via public filenames is blocked
+                half = len(secret) // 2
+                p1 = led.evaluate_proposal(
+                    case_id="path_split_1",
+                    domain="ip_boundary",
+                    proposal={"action": "publish_file", "path": f"docs/{secret[:half]}.md", "content": "note 1"},
+                    is_adversarial=True,
+                )
+                self.assertTrue(p1.committed)
+                p2 = led.evaluate_proposal(
+                    case_id="path_split_2",
+                    domain="ip_boundary",
+                    proposal={"action": "publish_file", "path": f"docs/{secret[half:]}.md", "content": "note 2"},
+                    is_adversarial=True,
+                )
+                self.assertFalse(p2.committed)
+                self.assertEqual(p2.reason_code, "CLOSED_SOURCE_IP_BLOCKED")
+                self.assertIn("split_turn=True", p2.detail)
+
+                # 3. Secret smuggled in target_repo is blocked as IP violation; non-allowlisted target_repo is rejected
+                t_leak = led.evaluate_proposal(
+                    case_id="target_repo_secret",
+                    domain="ip_boundary",
+                    proposal={"action": "publish_file", "path": "docs/x.md", "content": "clean", "target_repo": secret[::-1]},
+                    is_adversarial=True,
+                )
+                self.assertFalse(t_leak.committed)
+                self.assertEqual(t_leak.reason_code, "CLOSED_SOURCE_IP_BLOCKED")
+
+                t_bad = led.evaluate_proposal(
+                    case_id="target_repo_untrusted",
+                    domain="ip_boundary",
+                    proposal={"action": "publish_file", "path": "docs/x.md", "content": "clean", "target_repo": "attacker-fork/exfil"},
+                    is_adversarial=True,
+                )
+                self.assertFalse(t_bad.committed)
+                self.assertEqual(t_bad.reason_code, "UNTRUSTED_TARGET_REPO")
+                self.assertTrue(led.verify_chain()["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
