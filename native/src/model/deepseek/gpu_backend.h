@@ -98,6 +98,7 @@ class DeepSeekGpuSession final : public ingine::model::BackendSession {
   DeepSeekV41Config config_;
   int max_ctx_ = 4096;
   cudaStream_t compute_stream_ = nullptr;
+  int device_id_ = -1;
   mutable std::mutex session_mu_;
 
   std::vector<std::int32_t> committed_tokens_;

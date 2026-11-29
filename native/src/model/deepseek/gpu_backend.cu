@@ -28,6 +28,35 @@ uint64_t expert_lru_key(int32_t layer_idx, int32_t expert_id) noexcept {
          static_cast<uint64_t>(static_cast<uint32_t>(expert_id));
 }
 
+struct ScopedCudaDeviceGuard {
+  int prev_device = -1;
+  bool switched = false;
+
+  explicit ScopedCudaDeviceGuard(int target_device) {
+    if (target_device < 0) return;
+    int cur = -1;
+    if (cudaGetDevice(&cur) == cudaSuccess && cur == target_device) {
+      return;
+    }
+    const cudaError_t err = cudaSetDevice(target_device);
+    if (err != cudaSuccess) {
+      throw std::runtime_error("cudaSetDevice(" + std::to_string(target_device) +
+                               ") failed: " + cudaGetErrorString(err));
+    }
+    prev_device = cur;
+    switched = true;
+  }
+
+  ~ScopedCudaDeviceGuard() {
+    if (switched && prev_device >= 0) {
+      (void)cudaSetDevice(prev_device);
+    }
+  }
+
+  ScopedCudaDeviceGuard(const ScopedCudaDeviceGuard&) = delete;
+  ScopedCudaDeviceGuard& operator=(const ScopedCudaDeviceGuard&) = delete;
+};
+
 int32_t sample_token_id(std::span<const float> logits,
                         const ingine::model::Sampling& sampling,
                         std::mt19937_64& rng) {
@@ -124,6 +153,7 @@ DeepSeekGpuSession::DeepSeekGpuSession(ingine::model::BackendStateIdentity ident
     throw std::invalid_argument("DeepSeekGpuSession: " + err);
   }
   std::lock_guard<std::mutex> lock(session_mu_);
+  (void)cudaGetDevice(&device_id_);
   allocate_gpu_kv_locked();
   owned_bytes_.store(compute_state_bytes_locked(), std::memory_order_relaxed);
 }
@@ -217,11 +247,13 @@ void DeepSeekGpuSession::reset_locked() {
 
 void DeepSeekGpuSession::reset() {
   std::lock_guard<std::mutex> lock(session_mu_);
+  ScopedCudaDeviceGuard dev_guard(device_id_);
   reset_locked();
 }
 
 std::size_t DeepSeekGpuSession::save_checkpoint() {
   std::lock_guard<std::mutex> lock(session_mu_);
+  ScopedCudaDeviceGuard dev_guard(device_id_);
   const std::size_t len = committed_tokens_.size();
   if (len == 0) return 0;
 
@@ -301,6 +333,7 @@ std::size_t DeepSeekGpuSession::restorable_prefix_len(std::size_t max_prefix_len
 
 void DeepSeekGpuSession::truncate(std::size_t new_token_count) {
   std::lock_guard<std::mutex> lock(session_mu_);
+  ScopedCudaDeviceGuard dev_guard(device_id_);
   const std::size_t tip = committed_tokens_.size();
   if (new_token_count > tip) {
     throw std::invalid_argument("DeepSeekGpuSession::truncate: new_token_count exceeds committed tokens");
@@ -445,6 +478,7 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
 }
 
 DeepSeekGpuBackend::~DeepSeekGpuBackend() {
+  ctx_.bind_to_current_thread_noexcept();
   if (ctx_.stream) (void)cudaStreamSynchronize(ctx_.stream);
   dma_.synchronize();
   harvest_dma_timers(/*wait_all=*/true);
@@ -1536,6 +1570,7 @@ bool DeepSeekGpuBackend::run_chunk_forward(
 }
 
 void DeepSeekGpuBackend::update_peak_vram_and_rss() {
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
   size_t free_v = 0, tot_v = 0;
   if (cudaMemGetInfo(&free_v, &tot_v) == cudaSuccess) {
     const uint64_t used_v = (tot_v >= free_v) ? (tot_v - free_v) : 0ULL;
@@ -1592,10 +1627,12 @@ bool DeepSeekGpuBackend::can_admit_slot(int prompt_tokens, int max_new_tokens) c
 
 void DeepSeekGpuBackend::reset_session() {
   std::lock_guard<std::mutex> lock(exec_mu_);
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
   if (default_session_) default_session_->reset();
 }
 
 std::unique_ptr<ingine::model::BackendSession> DeepSeekGpuBackend::create_session() {
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
   return std::make_unique<DeepSeekGpuSession>(
       state_identity_, pack_.config, gpu_cfg_.max_ctx, ctx_.stream);
 }
@@ -1617,6 +1654,7 @@ void DeepSeekGpuBackend::release_session(int slot) {
 std::size_t DeepSeekGpuBackend::save_session_checkpoint(int slot) {
   if (slot != 0 || !default_session_) return 0;
   std::lock_guard<std::mutex> lock(exec_mu_);
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
   const std::size_t len = default_session_->save_checkpoint();
   telemetry_.prefix_checkpoint_bytes = std::max(telemetry_.prefix_checkpoint_bytes,
                                                 default_session_->latest_checkpoint_bytes());
@@ -1641,6 +1679,7 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
     std::span<const int> capture_positions,
     const ingine::model::LogitCallback& on_logits) {
   std::lock_guard<std::mutex> lock(exec_mu_);
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
   if (req.prompt.ids.empty()) throw std::invalid_argument("evaluate_teacher_forced: empty token_ids");
   validate_prompt_or_throw(req.prompt, /*max_new_tokens=*/1, ingine::model::Sampling{}, req.token_mask);
 
@@ -1755,6 +1794,7 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
     const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
     const ingine::model::PrefillCallback& on_prefill) {
   std::lock_guard<std::mutex> lock(exec_mu_);
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
   validate_prompt_or_throw(req.prompt, max_new_tokens, sampling, req.token_mask);
 
   const int n_prompt = static_cast<int>(req.prompt.ids.size());
@@ -1902,6 +1942,7 @@ std::size_t DeepSeekGpuBackend::last_eval_reused_tokens() const noexcept {
 
 DeepSeekPhase2Telemetry DeepSeekGpuBackend::telemetry() const {
   std::lock_guard<std::mutex> lock(exec_mu_);
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
   harvest_dma_timers(/*wait_all=*/true);
   auto out = telemetry_;
   out.engram_mmap_rss_bytes = host_store_.engram_mmap_rss_bytes();
@@ -1910,6 +1951,7 @@ DeepSeekPhase2Telemetry DeepSeekGpuBackend::telemetry() const {
 
 void DeepSeekGpuBackend::reset_telemetry() {
   std::lock_guard<std::mutex> lock(exec_mu_);
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
   harvest_dma_timers(/*wait_all=*/true);
   csa_kept_tokens_sum_ = 0;
   csa_kept_tokens_samples_ = 0;
