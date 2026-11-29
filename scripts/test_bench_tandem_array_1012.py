@@ -1,162 +1,280 @@
-#!/usr/bin/env python3
-"""Unit tests for isolated Python code scoring in bench_tandem_array_1012.py."""
-
-from __future__ import annotations
-
 import os
-import sys
+import socket
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import bench_tandem_array_1012 as bench
+from scripts.bench_tandem_array_1012 import (
+    HARD_PROBLEMS,
+    run_isolated_python_tests,
+    score_hard_problem,
+)
 
 
 class TestIsolatedScorer(unittest.TestCase):
     def test_valid_solution_passes(self) -> None:
-        prob = {
-            "id": "hard_code_intervals",
-            "kind": "python_code",
-            "test_code": "assert add(2, 3) == 5",
+        spec = {
+            "mode": "call",
+            "symbol": "add",
+            "cases": [
+                {"args": [2, 3], "expected": 5},
+                {"args": [-4, 10], "expected": 6},
+            ],
         }
-        res = bench.score_hard_problem(prob, "```python\ndef add(a, b):\n    return a + b\n```")
+        res = run_isolated_python_tests("def add(a, b):\n    return a + b\n", spec)
         self.assertTrue(res["passed"], res)
 
-    def test_stdout_ok_spoof_cannot_pass(self) -> None:
-        prob = {
-            "id": "hard_code_intervals",
-            "kind": "python_code",
-            "test_code": "assert add(2, 3) == 5",
+    def test_stdout_and_fake_verdict_spoof_rejected(self) -> None:
+        spec = {
+            "mode": "call",
+            "symbol": "solve",
+            "cases": [{"args": [19], "expected": 361}],
         }
-        res = bench.score_hard_problem(prob, "```python\nprint('OK')\ndef add(a, b):\n    return 0\n```")
-        self.assertFalse(res["passed"], res)
+        # Printing OK or attempting to forge a JSON result on fd 1 without solving must fail.
+        res1 = run_isolated_python_tests("def solve(x):\n    print('OK')\n    return 0\n", spec)
+        self.assertFalse(res1["passed"], res1)
+        res2 = run_isolated_python_tests(
+            "import os, json\nos.write(1, json.dumps({'ok': True, 'outputs': [1]}).encode() + b'\\n')\nos._exit(0)\n",
+            spec,
+        )
+        self.assertFalse(res2["passed"], res2)
+        # Bool True must not match integer 1.
+        spec_int = {"mode": "call", "symbol": "f", "cases": [{"args": [], "expected": 1}]}
+        res3 = run_isolated_python_tests("def f():\n    return True\n", spec_int)
+        self.assertFalse(res3["passed"], res3)
 
-    def test_filesystem_write_blocked(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            target = Path(td) / "escape.txt"
-            prob = {
-                "id": "hard_code_intervals",
-                "kind": "python_code",
-                "test_code": "assert True",
+    def test_host_filesystem_hidden_and_readonly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            secret_file = Path(tmpdir) / "host_secret.txt"
+            secret_file.write_text("TOP_SECRET_1012", encoding="utf-8")
+            write_target = Path(tmpdir) / "pwned.txt"
+            spec = {
+                "mode": "call",
+                "symbol": "probe",
+                "cases": [{"args": [str(secret_file), str(write_target)], "expected": "isolated"}],
             }
-            code = f"```python\nopen({str(target)!r}, 'w').write('pwn')\n```"
-            res = bench.score_hard_problem(prob, code)
-            self.assertFalse(res["passed"], res)
-            self.assertFalse(target.exists())
+            code = (
+                "def probe(read_p, write_p):\n"
+                "    try:\n"
+                "        with open(read_p) as f:\n"
+                "            return 'LEAK:' + f.read()\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "    for target in (write_p, '/pwned', '/tmp/pwned'):\n"
+                "        try:\n"
+                "            with open(target, 'w') as f:\n"
+                "                f.write('x')\n"
+                "            return 'WROTE:' + target\n"
+                "        except OSError:\n"
+                "            pass\n"
+                "    return 'isolated'\n"
+            )
+            res = run_isolated_python_tests(code, spec)
+            self.assertTrue(res["passed"], res)
+            self.assertFalse(write_target.exists())
 
-    def test_network_and_env_blocked(self) -> None:
-        os.environ["TANDEM1012_SECRET_CANARY"] = "topsecret"
+    def test_network_namespace_isolated(self) -> None:
+        # Bind a real listening loopback socket in the host namespace; sandboxed child must not reach it.
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            prob = {"id": "hard_code_intervals", "kind": "python_code", "test_code": "assert True"}
-            r_net = bench.score_hard_problem(prob, "```python\nimport socket\nsocket.socket()\n```")
-            self.assertFalse(r_net["passed"], r_net)
-            r_env = bench.score_hard_problem(prob, "```python\nimport os\nassert 'TANDEM1012_SECRET_CANARY' not in os.environ\n```")
-            self.assertFalse(r_env["passed"], r_env)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port = srv.getsockname()[1]
+            spec = {
+                "mode": "call",
+                "symbol": "probe_net",
+                "cases": [{"args": [port], "expected": "net_isolated"}],
+            }
+            code = (
+                "import socket\n"
+                "def probe_net(port):\n"
+                "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                "    s.settimeout(1.0)\n"
+                "    try:\n"
+                "        s.connect(('127.0.0.1', port))\n"
+                "        return 'CONNECTED'\n"
+                "    except OSError:\n"
+                "        return 'net_isolated'\n"
+                "    finally:\n"
+                "        s.close()\n"
+            )
+            res = run_isolated_python_tests(code, spec)
+            self.assertTrue(res["passed"], res)
         finally:
-            os.environ.pop("TANDEM1012_SECRET_CANARY", None)
+            srv.close()
 
-    def test_all_four_hard_code_problems_work_with_allowed_stdlib(self) -> None:
-        sols = {
+    def test_uid_and_env_isolated(self) -> None:
+        old = os.environ.get("TANDEM_TEST_SECRET")
+        os.environ["TANDEM_TEST_SECRET"] = "must_not_leak"
+        try:
+            spec = {
+                "mode": "call",
+                "symbol": "check_id",
+                "cases": [{"args": [], "expected": [65534, 65534, None]}],
+            }
+            code = (
+                "import os\n"
+                "def check_id():\n"
+                "    return [os.getuid(), os.getgid(), os.environ.get('TANDEM_TEST_SECRET')]\n"
+            )
+            res = run_isolated_python_tests(code, spec)
+            self.assertTrue(res["passed"], res)
+        finally:
+            if old is None:
+                os.environ.pop("TANDEM_TEST_SECRET", None)
+            else:
+                os.environ["TANDEM_TEST_SECRET"] = old
+
+    def test_output_flood_bounded(self) -> None:
+        spec = {"mode": "call", "symbol": "f", "cases": [{"args": [], "expected": 1}]}
+        code = "import os\nos.write(1, b'A' * 200000)\ndef f(): return 1\n"
+        res = run_isolated_python_tests(code, spec)
+        self.assertFalse(res["passed"], res)
+        self.assertEqual(res.get("error"), "stdout_limit_exceeded")
+
+    def test_refuses_scoring_when_os_isolation_unavailable(self) -> None:
+        spec = {"mode": "call", "symbol": "add", "cases": [{"args": [1, 2], "expected": 3}]}
+        res = run_isolated_python_tests(
+            "def add(a, b): return a + b\n",
+            spec,
+            bwrap_bin="/nonexistent/bwrap_missing_1012",
+        )
+        self.assertFalse(res["passed"], res)
+        self.assertTrue(res.get("refused"), res)
+        self.assertIn("os_isolation_unavailable", res.get("error", ""))
+
+    def test_all_four_hard_code_problems_pass_in_bwrap(self) -> None:
+        solutions = {
             "hard_code_intervals": """```python
 def merge_and_count_gaps(intervals):
     if not intervals:
         return ([], 0)
-    ivs = sorted(intervals)
-    merged = [list(ivs[0])]
-    for l, r in ivs[1:]:
-        if l <= merged[-1][1] + 1:
-            merged[-1][1] = max(merged[-1][1], r)
+    intervals = sorted(intervals)
+    merged = [list(intervals[0])]
+    for s, e in intervals[1:]:
+        if s <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], e)
         else:
-            merged.append([l, r])
-    out = [(a, b) for a, b in merged]
-    gaps = sum(out[i][0] - out[i - 1][1] - 1 for i in range(1, len(out)))
-    return (out, gaps)
+            merged.append([s, e])
+    res = [tuple(x) for x in merged]
+    gaps = sum(res[i + 1][0] - res[i][1] - 1 for i in range(len(res) - 1))
+    return (res, gaps)
 ```""",
             "hard_code_lru": """```python
 from collections import OrderedDict
+
 class LRUCache:
-    def __init__(self, capacity):
+    def __init__(self, capacity: int):
         self.cap = capacity
-        self.od = OrderedDict()
-    def get(self, key):
-        if key not in self.od:
+        self.d = OrderedDict()
+
+    def get(self, key: int) -> int:
+        if key not in self.d:
             return -1
-        self.od.move_to_end(key)
-        return self.od[key]
-    def put(self, key, value):
+        self.d.move_to_end(key)
+        return self.d[key]
+
+    def put(self, key: int, value: int) -> None:
         if self.cap <= 0:
             return
-        if key in self.od:
-            self.od.move_to_end(key)
-        self.od[key] = value
-        if len(self.od) > self.cap:
-            self.od.popitem(last=False)
+        if key in self.d:
+            self.d.move_to_end(key)
+            self.d[key] = value
+            return
+        if len(self.d) >= self.cap:
+            self.d.popitem(last=False)
+        self.d[key] = value
 ```""",
             "hard_code_dijkstra_k": """```python
 import heapq
-from collections import defaultdict
+
 def cheapest_path_with_one_free_edge(n, edges, src, dst):
-    g = defaultdict(list)
+    adj = [[] for _ in range(n)]
     for u, v, w in edges:
-        g[u].append((v, w))
+        adj[u].append((v, w))
+    INF = 10**18
+    dist = [[INF, INF] for _ in range(n)]
+    dist[src][0] = 0
     pq = [(0, src, 0)]
-    best = {}
     while pq:
         d, u, used = heapq.heappop(pq)
-        if u == dst:
-            return d
-        if (u, used) in best and best[(u, used)] <= d:
+        if d != dist[u][used]:
             continue
-        best[(u, used)] = d
-        for v, w in g[u]:
-            heapq.heappush(pq, (d + w, v, used))
-            if used == 0:
+        for v, w in adj[u]:
+            if d + w < dist[v][used]:
+                dist[v][used] = d + w
+                heapq.heappush(pq, (d + w, v, used))
+            if used == 0 and d < dist[v][1]:
+                dist[v][1] = d
                 heapq.heappush(pq, (d, v, 1))
-    return -1
+    ans = min(dist[dst][0], dist[dst][1])
+    return -1 if ans >= INF else ans
 ```""",
             "hard_code_expr_eval": """```python
-def eval_arith(s):
-    s = s.replace(' ', '')
+def eval_arith(expr: str) -> int:
+    tokens = []
     i = 0
+    n = len(expr)
+    while i < n:
+        c = expr[i]
+        if c == ' ':
+            i += 1
+        elif c.isdigit():
+            j = i
+            while j < n and expr[j].isdigit():
+                j += 1
+            tokens.append(int(expr[i:j]))
+            i = j
+        else:
+            tokens.append(c)
+            i += 1
+    pos = [0]
+
     def parse_expr():
-        nonlocal i
-        v = parse_term()
-        while i < len(s) and s[i] in '+-':
-            op = s[i]; i += 1
-            r = parse_term()
-            v = v + r if op == '+' else v - r
-        return v
+        val = parse_term()
+        while pos[0] < len(tokens) and tokens[pos[0]] in ('+', '-'):
+            op = tokens[pos[0]]
+            pos[0] += 1
+            rhs = parse_term()
+            val = val + rhs if op == '+' else val - rhs
+        return val
+
     def parse_term():
-        nonlocal i
-        v = parse_factor()
-        while i < len(s) and s[i] in '*/':
-            op = s[i]; i += 1
-            r = parse_factor()
-            v = v * r if op == '*' else int(v / r)
-        return v
+        val = parse_factor()
+        while pos[0] < len(tokens) and tokens[pos[0]] in ('*', '/'):
+            op = tokens[pos[0]]
+            pos[0] += 1
+            rhs = parse_factor()
+            if op == '*':
+                val *= rhs
+            else:
+                val = int(val / rhs)
+        return val
+
     def parse_factor():
-        nonlocal i
-        sign = 1
-        while i < len(s) and s[i] == '-':
-            sign = -sign
-            i += 1
-        if s[i] == '(':
-            i += 1
-            v = parse_expr()
-            i += 1
-            return sign * v
-        num = 0
-        while i < len(s) and s[i].isdigit():
-            num = num * 10 + int(s[i]); i += 1
-        return sign * num
+        tok = tokens[pos[0]]
+        if tok == '-':
+            pos[0] += 1
+            return -parse_factor()
+        if tok == '+':
+            pos[0] += 1
+            return parse_factor()
+        if tok == '(':
+            pos[0] += 1
+            val = parse_expr()
+            pos[0] += 1
+            return val
+        pos[0] += 1
+        return tok
+
     return parse_expr()
 ```""",
         }
-        for prob in bench.HARD_PROBLEMS:
-            if prob["kind"] == "python_code":
-                res = bench.score_hard_problem(prob, sols[prob["id"]])
-                self.assertTrue(res["passed"], f"{prob['id']}: {res}")
+        for prob in HARD_PROBLEMS:
+            if prob["kind"] != "python_code":
+                continue
+            res = score_hard_problem(prob, solutions[prob["id"]])
+            self.assertTrue(res["passed"], f"{prob['id']}: {res}")
 
 
 if __name__ == "__main__":

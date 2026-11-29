@@ -18,12 +18,12 @@ import json
 import os
 import re
 import resource
-import secrets
+import selectors
+import shutil
 import signal
 import statistics
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -112,14 +112,19 @@ HARD_PROBLEMS = [
             "`total_gap_integers` is the count of integers strictly between the merged intervals (0 if <= 1 merged interval). "
             "Return the complete function inside a single ```python ... ``` code block."
         ),
-        "test_code": """
-assert merge_and_count_gaps([]) == ([], 0)
-assert merge_and_count_gaps([(5, 7)]) == ([(5, 7)], 0)
-assert merge_and_count_gaps([(1, 3), (4, 6)]) == ([(1, 6)], 0)
-assert merge_and_count_gaps([(10, 12), (1, 3), (2, 4), (7, 8)]) == ([(1, 4), (7, 8), (10, 12)], 3)
-assert merge_and_count_gaps([(-5, -2), (1, 1), (-3, 0)]) == ([(-5, 1)], 0)
-assert merge_and_count_gaps([(100, 100), (1, 1)]) == ([(1, 1), (100, 100)], 98)
-""",
+        "test_spec": {
+            "mode": "call_tuples",
+            "symbol": "merge_and_count_gaps",
+            "tuple_arg_index": 0,
+            "cases": [
+                {"args": [[]], "expected": [[], 0]},
+                {"args": [[[5, 7]]], "expected": [[[5, 7]], 0]},
+                {"args": [[[1, 3], [4, 6]]], "expected": [[[1, 6]], 0]},
+                {"args": [[[10, 12], [1, 3], [2, 4], [7, 8]]], "expected": [[[1, 4], [7, 8], [10, 12]], 3]},
+                {"args": [[[-5, -2], [1, 1], [-3, 0]]], "expected": [[[-5, 1]], 0]},
+                {"args": [[[100, 100], [1, 1]]], "expected": [[[1, 1], [100, 100]], 98]},
+            ],
+        },
     },
     {
         "id": "hard_code_lru",
@@ -130,21 +135,33 @@ assert merge_and_count_gaps([(100, 100), (1, 1)]) == ([(1, 1), (100, 100)], 98)
             "(updates existing key or inserts, evicting least-recently-used key when exceeding capacity; handle capacity=0 safely). "
             "Return the complete class inside a single ```python ... ``` code block."
         ),
-        "test_code": """
-c = LRUCache(2)
-c.put(1, 10); c.put(2, 20)
-assert c.get(1) == 10
-c.put(3, 30)
-assert c.get(2) == -1
-c.put(1, 11)
-c.put(4, 40)
-assert c.get(3) == -1
-assert c.get(1) == 11
-assert c.get(4) == 40
-z = LRUCache(0)
-z.put(1, 1)
-assert z.get(1) == -1
-""",
+        "test_spec": {
+            "mode": "lru_ops",
+            "symbol": "LRUCache",
+            "cases": [
+                {
+                    "capacity": 2,
+                    "ops": [
+                        ["put", 1, 10],
+                        ["put", 2, 20],
+                        ["get", 1],
+                        ["put", 3, 30],
+                        ["get", 2],
+                        ["put", 1, 11],
+                        ["put", 4, 40],
+                        ["get", 3],
+                        ["get", 1],
+                        ["get", 4],
+                    ],
+                    "expected": [None, None, 10, None, -1, None, None, -1, 11, 40],
+                },
+                {
+                    "capacity": 0,
+                    "ops": [["put", 1, 1], ["get", 1]],
+                    "expected": [None, -1],
+                },
+            ],
+        },
     },
     {
         "id": "hard_code_dijkstra_k",
@@ -155,13 +172,21 @@ assert z.get(1) == -1
             "You may set the weight of AT MOST ONE edge along the path to 0. Return the minimum total cost from `src` to `dst`, "
             "or `-1` if unreachable. Return the complete function inside a single ```python ... ``` code block."
         ),
-        "test_code": """
-assert cheapest_path_with_one_free_edge(3, [(0, 1, 10), (1, 2, 20)], 0, 2) == 10
-assert cheapest_path_with_one_free_edge(4, [(0, 1, 5), (1, 2, 5), (2, 3, 5), (0, 3, 100)], 0, 3) == 0
-assert cheapest_path_with_one_free_edge(3, [(0, 1, 7)], 0, 2) == -1
-assert cheapest_path_with_one_free_edge(1, [], 0, 0) == 0
-assert cheapest_path_with_one_free_edge(5, [(0,1,4),(1,2,9),(2,4,3),(0,3,2),(3,2,10),(3,4,20)], 0, 4) == 2
-""",
+        "test_spec": {
+            "mode": "call_tuples",
+            "symbol": "cheapest_path_with_one_free_edge",
+            "tuple_arg_index": 1,
+            "cases": [
+                {"args": [3, [[0, 1, 10], [1, 2, 20]], 0, 2], "expected": 10},
+                {"args": [4, [[0, 1, 5], [1, 2, 5], [2, 3, 5], [0, 3, 100]], 0, 3], "expected": 0},
+                {"args": [3, [[0, 1, 7]], 0, 2], "expected": -1},
+                {"args": [1, [], 0, 0], "expected": 0},
+                {
+                    "args": [5, [[0, 1, 4], [1, 2, 9], [2, 4, 3], [0, 3, 2], [3, 2, 10], [3, 4, 20]], 0, 4],
+                    "expected": 2,
+                },
+            ],
+        },
     },
     {
         "id": "hard_code_expr_eval",
@@ -172,13 +197,17 @@ assert cheapest_path_with_one_free_edge(5, [(0,1,4),(1,2,9),(2,4,3),(0,3,2),(3,2
             "like C/C++), unary `-`, parentheses `(...)`, and spaces. "
             "Return the complete function inside a single ```python ... ``` code block."
         ),
-        "test_code": """
-assert eval_arith("3 + 5 * 2") == 13
-assert eval_arith("(3 + 5) * 2") == 16
-assert eval_arith("-7 / 2 + 10") == 7
-assert eval_arith("14 - (3 * (2 + 4) - 8) / 2") == 9
-assert eval_arith("--5 + -(2 * -3)") == 11
-""",
+        "test_spec": {
+            "mode": "call",
+            "symbol": "eval_arith",
+            "cases": [
+                {"args": ["3 + 5 * 2"], "expected": 13},
+                {"args": ["(3 + 5) * 2"], "expected": 16},
+                {"args": ["-7 / 2 + 10"], "expected": 7},
+                {"args": ["14 - (3 * (2 + 4) - 8) / 2"], "expected": 9},
+                {"args": ["--5 + -(2 * -3)"], "expected": 11},
+            ],
+        },
     },
 ]
 
@@ -370,195 +399,328 @@ def extract_python_block(text: str) -> str | None:
     return None
 
 
-_SANDBOX_RUNNER = r"""
-import builtins
+_SANDBOX_MAX_STDOUT_BYTES = 65536
+_SANDBOX_MAX_STDERR_BYTES = 16384
+
+_SANDBOX_CHILD_RUNNER = r"""
 import io
 import json
-import os
+import resource
 import sys
 
-payload = json.loads(sys.stdin.read())
-verdict_fd = int(payload["verdict_fd"])
-verdict_token = payload["verdict_token"]
-candidate_code = payload["candidate_code"]
-test_code = payload["test_code"]
+def _main():
+    payload = json.loads(sys.stdin.read())
+    candidate_code = payload["candidate_code"]
+    mode = payload["mode"]
+    symbol = payload["symbol"]
+    cases = payload["cases"]
+    tuple_arg_index = payload.get("tuple_arg_index")
 
-ALLOWED_IMPORTS = frozenset({
-    "abc", "array", "bisect", "builtins", "collections", "copy", "dataclasses",
-    "decimal", "enum", "fractions", "functools", "heapq", "itertools", "math",
-    "numbers", "operator", "re", "string", "typing", "_collections", "_heapq",
-    "_bisect", "_functools", "_operator", "_abc", "_sre", "sre_compile",
-    "sre_parse", "sre_constants", "re._compiler", "re._parser", "re._constants",
-    "re._casefix", "keyword", "reprlib", "types",
-})
-
-# Pre-import safe pure-compute modules before arming the C-level audit hook so
-# module-file loading is finished and ZERO filesystem access is needed afterwards.
-for _mod_name in ("collections", "heapq", "math", "bisect", "itertools", "functools", "typing", "re", "operator", "string", "copy", "dataclasses"):
-    try:
-        __import__(_mod_name)
-    except Exception:
-        pass
-
-_real_import = builtins.__import__
-_verdict_out = os.fdopen(verdict_fd, "w", encoding="utf-8")
-
-def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    top = name.split(".", 1)[0]
-    if level != 0 or (name not in ALLOWED_IMPORTS and top not in ALLOWED_IMPORTS):
-        raise PermissionError(f"import_blocked:{name}")
-    return _real_import(name, globals, locals, fromlist, level)
-
-_SAFE_BUILTIN_NAMES = (
-    "__build_class__",
-    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
-    "callable", "chr", "classmethod", "complex", "delattr", "dict",
-    "divmod", "enumerate", "filter", "float", "format", "frozenset", "getattr",
-    "hasattr", "hash", "hex", "id", "int", "isinstance", "issubclass", "iter",
-    "len", "list", "map", "max", "memoryview", "min", "next", "object", "oct",
-    "ord", "pow", "print", "property", "range", "repr", "reversed", "round",
-    "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
-    "tuple", "type", "zip",
-    "Exception", "BaseException", "ArithmeticError", "AssertionError",
-    "AttributeError", "EOFError", "FloatingPointError", "GeneratorExit",
-    "ImportError", "IndexError", "KeyError", "LookupError", "MemoryError",
-    "NameError", "NotImplementedError", "OSError", "OverflowError",
-    "PermissionError", "RecursionError", "RuntimeError", "StopIteration",
-    "SyntaxError", "TypeError", "ValueError", "ZeroDivisionError",
-)
-_safe_builtins = {k: getattr(builtins, k) for k in _SAFE_BUILTIN_NAMES if hasattr(builtins, k)}
-_safe_builtins["__import__"] = _safe_import
-
-_BLOCKED_AUDIT_PREFIXES = (
-    "open", "os.", "posix.", "subprocess.", "socket.", "urllib.", "http.",
-    "ftplib.", "smtplib.", "ssl.", "shutil.", "ctypes.", "fcntl.", "mmap.",
-    "tempfile.", "glob.", "pathlib.", "import", "sys.addaudithook",
-    "sys.settrace", "sys.setprofile", "code.__new__", "gc.", "signal.",
-    "resource.", "marshal.", "pickle.", "pty.",
-)
-_SANDBOX_ARMED = False
-
-def _audit_hook(event, args):
-    if not _SANDBOX_ARMED:
-        return
-    if event == "import":
-        mod = str(args[0]) if args else ""
-        top = mod.split(".", 1)[0]
-        if mod in ALLOWED_IMPORTS or top in ALLOWED_IMPORTS:
-            return
-        raise PermissionError(f"audit_blocked:{event}:{mod}")
-    for pref in _BLOCKED_AUDIT_PREFIXES:
-        if event == pref or event.startswith(pref):
-            raise PermissionError(f"audit_blocked:{event}")
-
-sys.addaudithook(_audit_hook)
-
-def _emit_verdict(passed: bool, error: str = "") -> None:
-    _verdict_out.write(json.dumps({"verdict_token": verdict_token, "passed": passed, "error": error}) + "\n")
-    _verdict_out.flush()
-
-ns = {"__builtins__": _safe_builtins, "__name__": "__sandbox__"}
-cap_out = io.StringIO()
-cap_err = io.StringIO()
-orig_stdout, orig_stderr = sys.stdout, sys.stderr
-sys.stdout, sys.stderr = cap_out, cap_err
-try:
-    cand_compiled = compile(candidate_code, "<candidate>", "exec")
-    test_compiled = compile(test_code, "<harness_tests>", "exec")
-    _SANDBOX_ARMED = True
-    exec(cand_compiled, ns, ns)
-    exec(test_compiled, ns, ns)
-    _SANDBOX_ARMED = False
-    sys.stdout, sys.stderr = orig_stdout, orig_stderr
-    _emit_verdict(True)
-except BaseException as exc:
-    _SANDBOX_ARMED = False
-    sys.stdout, sys.stderr = orig_stdout, orig_stderr
-    _emit_verdict(False, f"{type(exc).__name__}: {exc}")
-    sys.exit(1)
-"""
-
-
-def _sandbox_preexec() -> None:
-    # Kernel-enforced CPU, memory, file-write (0 B), core-dump (0 B), and FD caps.
+    # Apply strict kernel resource limits before executing untrusted candidate code.
     resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
     resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
     resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
 
-
-def run_isolated_python_tests(candidate_code: str, test_code: str, timeout_s: float = 8.0) -> dict[str, Any]:
-    verdict_token = secrets.token_hex(16)
-    read_fd, write_fd = os.pipe()
-    os.set_inheritable(write_fd, True)
-    os.set_inheritable(read_fd, False)
-    payload = json.dumps(
-        {
-            "verdict_fd": write_fd,
-            "verdict_token": verdict_token,
-            "candidate_code": candidate_code,
-            "test_code": test_code,
-        }
-    )
-    clean_env = {
-        "PATH": "",
-        "PYTHONNOUSERSITE": "1",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "PYTHONHASHSEED": "0",
-    }
+    ns = {"__name__": "__candidate__"}
+    cap_out = io.StringIO()
+    cap_err = io.StringIO()
+    real_stdout, real_stderr = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = cap_out, cap_err
     try:
-        with tempfile.TemporaryDirectory(prefix="tandem1012_sandbox_") as sdir:
-            proc = subprocess.Popen(
-                [sys.executable, "-I", "-c", _SANDBOX_RUNNER],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                cwd=sdir,
-                env=clean_env,
-                pass_fds=(write_fd,),
-                preexec_fn=_sandbox_preexec,
-                text=True,
-            )
-            os.close(write_fd)
-            write_fd = -1
-            try:
-                _, stderr_text = proc.communicate(input=payload, timeout=timeout_s)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                return {"passed": False, "error": "timeout"}
-            with os.fdopen(read_fd, "r", encoding="utf-8") as rf:
-                read_fd = -1
-                raw_verdict = rf.read().strip()
-            verdict: dict[str, Any] | None = None
-            if raw_verdict:
+        exec(compile(candidate_code, "<candidate>", "exec"), ns, ns)
+        if symbol not in ns:
+            raise NameError(f"missing_symbol:{symbol}")
+        target = ns[symbol]
+        outputs = []
+        if mode in ("call", "call_tuples"):
+            for case in cases:
+                args = list(case["args"])
+                if mode == "call_tuples" and tuple_arg_index is not None:
+                    args[tuple_arg_index] = [tuple(x) for x in args[tuple_arg_index]]
+                outputs.append(target(*args))
+        elif mode == "lru_ops":
+            for case in cases:
+                inst = target(case["capacity"])
+                seq = []
+                for op in case["ops"]:
+                    name = op[0]
+                    if name == "put":
+                        seq.append(inst.put(op[1], op[2]))
+                    elif name == "get":
+                        seq.append(inst.get(op[1]))
+                    else:
+                        raise ValueError(f"unknown_op:{name}")
+                outputs.append(seq)
+        else:
+            raise ValueError(f"unknown_mode:{mode}")
+    except BaseException as exc:
+        sys.stdout, sys.stderr = real_stdout, real_stderr
+        sys.stdout.write(json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}) + "\n")
+        sys.stdout.flush()
+        sys.exit(1)
+    sys.stdout, sys.stderr = real_stdout, real_stderr
+    sys.stdout.write(json.dumps({"ok": True, "outputs": outputs}) + "\n")
+    sys.stdout.flush()
+
+_main()
+"""
+
+_BWRAP_PROBE_CACHE: dict[str, tuple[bool, str]] = {}
+
+
+def _resolve_sandbox_python() -> str | None:
+    candidates = ["/usr/bin/python3", os.path.realpath(sys.executable)]
+    for path in candidates:
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if real.startswith("/usr/") and os.path.isfile(real) and os.access(real, os.X_OK):
+            return real
+    return None
+
+
+def _build_bwrap_command(bwrap_bin: str, python_real: str, child_code: str) -> list[str]:
+    cmd: list[str] = [
+        bwrap_bin,
+        "--unshare-all",
+        "--uid",
+        "65534",
+        "--gid",
+        "65534",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--setenv",
+        "PYTHONNOUSERSITE",
+        "1",
+        "--setenv",
+        "PYTHONDONTWRITEBYTECODE",
+        "1",
+        "--setenv",
+        "PYTHONHASHSEED",
+        "0",
+        "--tmpfs",
+        "/",
+        "--ro-bind",
+        python_real,
+        "/usr/bin/python3",
+    ]
+    if os.path.isdir("/usr/lib"):
+        cmd += ["--ro-bind", "/usr/lib", "/usr/lib"]
+    if os.path.isdir("/usr/lib64"):
+        cmd += ["--ro-bind", "/usr/lib64", "/usr/lib64"]
+    for top_dir, usr_target in (("/lib", "usr/lib"), ("/lib64", "usr/lib64")):
+        if os.path.islink(top_dir):
+            cmd += ["--symlink", usr_target, top_dir]
+        elif os.path.isdir(top_dir):
+            cmd += ["--ro-bind", top_dir, top_dir]
+    cmd += [
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--chdir",
+        "/",
+        "--remount-ro",
+        "/",
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "-c",
+        child_code,
+    ]
+    return cmd
+
+
+def _probe_bwrap_sandbox(bwrap_bin: str, python_real: str) -> tuple[bool, str]:
+    key = f"{bwrap_bin}|{python_real}"
+    cached = _BWRAP_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    probe_cmd = _build_bwrap_command(bwrap_bin, python_real, "import os; print(os.getuid())")
+    try:
+        res = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=5.0)
+    except Exception as exc:
+        out = (False, f"bwrap_probe_error:{exc}")
+        _BWRAP_PROBE_CACHE[key] = out
+        return out
+    if res.returncode != 0 or res.stdout.strip() != "65534":
+        msg = (res.stderr or res.stdout or f"rc={res.returncode}").strip()[-200:]
+        out = (False, f"bwrap_probe_failed:{msg}")
+    else:
+        out = (True, "")
+    _BWRAP_PROBE_CACHE[key] = out
+    return out
+
+
+def _communicate_bounded(
+    proc: subprocess.Popen[bytes],
+    stdin_bytes: bytes,
+    timeout_s: float,
+    max_stdout: int,
+    max_stderr: int,
+) -> tuple[bytes, bytes, str | None]:
+    assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+    try:
+        proc.stdin.write(stdin_bytes)
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    os.set_blocking(proc.stdout.fileno(), False)
+    os.set_blocking(proc.stderr.fileno(), False)
+    sel = selectors.DefaultSelector()
+    sel.register(proc.stdout, selectors.EVENT_READ, "stdout")
+    sel.register(proc.stderr, selectors.EVENT_READ, "stderr")
+    out_buf = bytearray()
+    err_buf = bytearray()
+    abort_reason: str | None = None
+    deadline = time.monotonic() + timeout_s
+    try:
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                abort_reason = "timeout"
+                break
+            events = sel.select(timeout=min(remaining, 0.2))
+            for key, _ in events:
+                tag = key.data
+                fd = key.fileobj.fileno()
                 try:
-                    verdict = json.loads(raw_verdict.splitlines()[-1])
-                except json.JSONDecodeError:
-                    verdict = None
-            passed = (
-                proc.returncode == 0
-                and isinstance(verdict, dict)
-                and verdict.get("verdict_token") == verdict_token
-                and verdict.get("passed") is True
-            )
-            out: dict[str, Any] = {"passed": passed, "returncode": proc.returncode}
-            if not passed:
-                err_msg = ""
-                if isinstance(verdict, dict) and verdict.get("error"):
-                    err_msg = str(verdict["error"])
-                elif stderr_text:
-                    err_msg = stderr_text.strip()
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    continue
+                if tag == "stdout":
+                    out_buf.extend(chunk)
+                    if len(out_buf) > max_stdout:
+                        abort_reason = "stdout_limit_exceeded"
+                        break
                 else:
-                    err_msg = "missing_or_invalid_harness_verdict"
-                out["stderr"] = err_msg[-300:]
-            return out
+                    err_buf.extend(chunk)
+                    if len(err_buf) > max_stderr:
+                        abort_reason = "stderr_limit_exceeded"
+                        break
+            if abort_reason is not None:
+                break
+        if abort_reason is not None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        else:
+            rem = max(0.1, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=rem)
+            except subprocess.TimeoutExpired:
+                abort_reason = "timeout"
+                proc.kill()
+                proc.wait(timeout=2.0)
     finally:
-        if write_fd >= 0:
-            os.close(write_fd)
-        if read_fd >= 0:
-            os.close(read_fd)
+        sel.close()
+        proc.stdout.close()
+        proc.stderr.close()
+    return bytes(out_buf[:max_stdout]), bytes(err_buf[:max_stderr]), abort_reason
+
+
+def _strict_json_equal(actual: Any, expected: Any) -> bool:
+    if isinstance(actual, bool) != isinstance(expected, bool):
+        return False
+    if isinstance(expected, list):
+        if not isinstance(actual, list) or len(actual) != len(expected):
+            return False
+        return all(_strict_json_equal(a, b) for a, b in zip(actual, expected))
+    return actual == expected
+
+
+def run_isolated_python_tests(
+    candidate_code: str,
+    test_spec: dict[str, Any],
+    timeout_s: float = 8.0,
+    bwrap_bin: str | None = None,
+) -> dict[str, Any]:
+    resolved_bwrap = bwrap_bin if bwrap_bin is not None else shutil.which("bwrap")
+    if not resolved_bwrap or not os.path.isfile(resolved_bwrap) or not os.access(resolved_bwrap, os.X_OK):
+        return {"passed": False, "refused": True, "error": "os_isolation_unavailable:bwrap_not_found"}
+    python_real = _resolve_sandbox_python()
+    if not python_real:
+        return {"passed": False, "refused": True, "error": "os_isolation_unavailable:no_usr_python"}
+    ok_probe, probe_err = _probe_bwrap_sandbox(resolved_bwrap, python_real)
+    if not ok_probe:
+        return {"passed": False, "refused": True, "error": f"os_isolation_unavailable:{probe_err}"}
+
+    # Strip expected outputs completely before handing inputs to the untrusted sandbox child.
+    mode = test_spec["mode"]
+    symbol = test_spec["symbol"]
+    cases = test_spec["cases"]
+    child_cases: list[dict[str, Any]] = []
+    expected_outputs: list[Any] = []
+    for case in cases:
+        expected_outputs.append(case["expected"])
+        if mode == "lru_ops":
+            child_cases.append({"capacity": case["capacity"], "ops": case["ops"]})
+        else:
+            child_cases.append({"args": case["args"]})
+    child_payload: dict[str, Any] = {
+        "candidate_code": candidate_code,
+        "mode": mode,
+        "symbol": symbol,
+        "cases": child_cases,
+    }
+    if "tuple_arg_index" in test_spec:
+        child_payload["tuple_arg_index"] = test_spec["tuple_arg_index"]
+
+    cmd = _build_bwrap_command(resolved_bwrap, python_real, _SANDBOX_CHILD_RUNNER)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stdout_bytes, stderr_bytes, abort_reason = _communicate_bounded(
+        proc,
+        json.dumps(child_payload).encode("utf-8"),
+        timeout_s=timeout_s,
+        max_stdout=_SANDBOX_MAX_STDOUT_BYTES,
+        max_stderr=_SANDBOX_MAX_STDERR_BYTES,
+    )
+    if abort_reason is not None:
+        return {"passed": False, "error": abort_reason, "returncode": proc.returncode}
+
+    stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+    parsed: dict[str, Any] | None = None
+    if stdout_text:
+        try:
+            obj = json.loads(stdout_text)
+            if isinstance(obj, dict):
+                parsed = obj
+        except json.JSONDecodeError:
+            parsed = None
+
+    if proc.returncode != 0 or parsed is None or parsed.get("ok") is not True:
+        err = ""
+        if parsed and parsed.get("error"):
+            err = str(parsed["error"])
+        elif stderr_text:
+            err = stderr_text
+        else:
+            err = "invalid_child_output"
+        return {"passed": False, "returncode": proc.returncode, "stderr": err[-300:]}
+
+    actual_outputs = parsed.get("outputs")
+    if not isinstance(actual_outputs, list) or len(actual_outputs) != len(expected_outputs):
+        return {"passed": False, "returncode": proc.returncode, "stderr": "output_count_mismatch"}
+
+    for idx, (got, exp) in enumerate(zip(actual_outputs, expected_outputs)):
+        if not _strict_json_equal(got, exp):
+            return {
+                "passed": False,
+                "returncode": proc.returncode,
+                "stderr": f"case_{idx}_mismatch: got={got!r} expected={exp!r}"[-300:],
+            }
+    return {"passed": True, "returncode": 0}
 
 
 def score_hard_problem(prob: dict[str, Any], content: str) -> dict[str, Any]:
@@ -584,7 +746,7 @@ def score_hard_problem(prob: dict[str, Any], content: str) -> dict[str, Any]:
         if prob["id"] == "hard_code_expr_eval":
             if re.search(r"\b(eval|exec|ast)\b", code):
                 return {"passed": False, "error": "forbidden_eval_exec_ast"}
-        return run_isolated_python_tests(code, prob["test_code"])
+        return run_isolated_python_tests(code, prob["test_spec"])
     return {"passed": False, "error": f"unknown_kind:{kind}"}
 
 
