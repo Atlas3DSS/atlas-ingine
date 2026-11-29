@@ -826,10 +826,11 @@ cmake --preset legacy-fp16 -S native
 cmake --build native/build-legacy-fp16 -j
 ```
 
-**Multi-GPU Tensor + Expert Parallel (`-DINGINE_TP_SIZE=2` or `4`, requires `libnccl`):**
+**Multi-GPU Tensor + Expert Parallel (`-DINGINE_TP_SIZE=2`, `4`, or `8`, requires `libnccl`; on Blackwell `sm_120` `TP8` requires CUDA >= 12.9 and `NCCL >= 2.26.2` — `NCCL 2.25.1` fails `enqueue.cc:1500` with `ncclMaxSharedMem 82240 > 79856`; `atlas_setup.py` plans TP2/TP4 only, so TP8 is a manual build):**
 
 ```bash
-# Example: 2x RTX 4090 (sm_89, TP2+EP2) or 4x Tesla V100 (sm_70, -DINGINE_ACT_FP16=ON -DINGINE_TP_SIZE=4)
+# Example: 2x RTX 4090 (sm_89, TP2+EP2), 4x Tesla V100 (sm_70, -DINGINE_ACT_FP16=ON -DINGINE_TP_SIZE=4),
+# or 8x Blackwell (sm_120a, -DINGINE_TP_SIZE=8, CUDA >= 12.9 + NCCL >= 2.26.2)
 cmake -S native -B native/build-tp2 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES="89" \
@@ -837,7 +838,7 @@ cmake -S native -B native/build-tp2 -G Ninja \
 cmake --build native/build-tp2 -j
 ```
 
-At startup, `TP2`/`TP4` runs a 4 KiB byte-exact `cudaMemcpyPeer` probe across all P2P-capable GPU pairs before initializing NCCL; on Linux hosts where VT-d/AMD-Vi IOMMU translation mode causes silent P2P corruption (DMAR fault `0x05`), it fails closed by disabling peer access, setting `NCCL_P2P_DISABLE=1`, and warning the operator to boot with `iommu=pt`.
+At startup, `TP2`/`TP4`/`TP8` runs a 4 KiB byte-exact `cudaMemcpyPeer` probe across all P2P-capable GPU pairs before initializing NCCL; on Linux hosts where VT-d/AMD-Vi IOMMU translation mode causes silent P2P corruption (DMAR fault `0x05`), it fails closed by disabling peer access, setting `NCCL_P2P_DISABLE=1`, and warning the operator to boot with `iommu=pt`.
 
 Start the server on a 24 GB card (RTX 3090 / RTX 4090, 64K context with vision + DSpark speculative decoding):
 

@@ -46,7 +46,7 @@ int main() {
          "tap visits");
   // SPEC row order: q | gate | rel | sink (padded to mult of 8) | k | v | k_dyn | v_dyn.
   // Per-rank counts scale with HEADS = TOTAL_HEADS / TP_SIZE and KV_HEADS = TOTAL_KV_HEADS / TP_SIZE.
-  static_assert(TP_SIZE == 1 || TP_SIZE == 2 || TP_SIZE == 4);
+  static_assert(TP_SIZE == 1 || TP_SIZE == 2 || TP_SIZE == 4 || TP_SIZE == 8);
   constexpr int q_rows = (TOTAL_HEADS / TP_SIZE) * HEAD_DIM;
   constexpr int rel_rows = (TOTAL_HEADS / TP_SIZE) * D_REL;
   constexpr int sink_rows = ((TOTAL_HEADS / TP_SIZE) + 7) & ~7;
@@ -68,8 +68,12 @@ int main() {
     expect(PROJ_ROWS_SLIDING == 8600 && PROJ_ROWS_FULL == 8664, "projection rows (TP1)");
   } else if constexpr (TP_SIZE == 2) {
     expect(PROJ_ROWS_SLIDING == 4304 && PROJ_ROWS_FULL == 4336, "projection rows (TP2)");
-  } else {
+  } else if constexpr (TP_SIZE == 4) {
     expect(PROJ_ROWS_SLIDING == begin[SEG_K_DYN] && PROJ_ROWS_FULL == begin[NUM_SEGS], "projection rows (TP4)");
+  } else {
+    expect(PROJ_ROWS_SLIDING == 1080 && PROJ_ROWS_FULL == 1088 && PROJ_ROWS_SLIDING == begin[SEG_K_DYN] &&
+               PROJ_ROWS_FULL == begin[NUM_SEGS],
+           "projection rows (TP8)");
   }
   expect(KV_Q4_ROW_BYTES == 576 / TP_SIZE && NUM_FULL_VISITS * 2 * KV_Q4_ROW_BYTES == 9216 / TP_SIZE,
          "q4 kv row bytes (9 KiB/tok global, per-rank / TP_SIZE)");
