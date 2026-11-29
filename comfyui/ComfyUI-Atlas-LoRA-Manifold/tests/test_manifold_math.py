@@ -836,6 +836,108 @@ class TestManifoldMath(unittest.TestCase):
                     model_key_map=km,
                 )
 
+    def test_locon_tucker_fp64_cap_intra_adapter_cancellation_and_mismatched_shapes(self) -> None:
+        """LoCon/Tucker cap stays FP64 even under precision='fp32'; intra-adapter cancellation and mismatched shapes fail closed."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # (1) Two 1x1 rank-1 LoCons: (up, mid, down) = (1/16, 4097, 4097) and (-1/16, 4096, 4098).
+            # True sum = (4097^2 - 4096*4098)/16 = 1/16 = 0.0625. Must not lose precision under precision='fp32'!
+            p_lc1 = tdp / "locon_1.safetensors"
+            p_lc2 = tdp / "locon_2.safetensors"
+            save_file(
+                {
+                    "diffusion_model.conv.lora_up.weight": torch.tensor([[[[1.0 / 16.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.lora_mid.weight": torch.tensor([[[[4097.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.lora_down.weight": torch.tensor([[[[4097.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_lc1),
+            )
+            save_file(
+                {
+                    "diffusion_model.conv.lora_up.weight": torch.tensor([[[[-1.0 / 16.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.lora_mid.weight": torch.tensor([[[[4096.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.lora_down.weight": torch.tensor([[[[4098.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_lc2),
+            )
+            km_lc = {"diffusion_model.conv": "diffusion_model.conv.weight"}
+            shapes_lc = {"diffusion_model.conv.weight": (1, 1, 1, 1)}
+            for prec in ("fp32", "fp64"):
+                plan = prepare_manifold_stack(
+                    [StackEntrySpec(load_lora_safetensors(p_lc1)), StackEntrySpec(load_lora_safetensors(p_lc2))],
+                    max_total_norm=0.01,
+                    model_key_map=km_lc,
+                    model_target_shapes=shapes_lc,
+                    precision=prec,
+                )
+                self.assertAlmostEqual(plan.total_norm_before_cap, 0.0625, places=6)
+                self.assertAlmostEqual(plan.total_norm_after_cap, 0.01, places=6)
+
+            # (2) Intra-adapter rank cancellation: s=2^24, B=[[s,s,1],[s,s,0],[0,0,0]], A=[[s,s,0],[-s,-s,0],[-1,0,0]].
+            # Uncancelled operand bound ~1.13e15 >> FP64 resolution -> must fail closed under cap=0.95!
+            s = float(2**24)
+            p_ic = tdp / "intra_cancel.safetensors"
+            save_file(
+                {
+                    "diffusion_model.lin.lora_up.weight": torch.tensor(
+                        [[s, s, 1.0], [s, s, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float32
+                    ),
+                    "diffusion_model.lin.lora_down.weight": torch.tensor(
+                        [[s, s, 0.0], [-s, -s, 0.0], [-1.0, 0.0, 0.0]], dtype=torch.float32
+                    ),
+                    "diffusion_model.lin.alpha": torch.tensor(3.0, dtype=torch.float32),
+                },
+                str(p_ic),
+            )
+            km_ic = {"diffusion_model.lin": "diffusion_model.lin.weight"}
+            shapes_ic = {"diffusion_model.lin.weight": (3, 3)}
+            with self.assertRaises(ValueError):
+                prepare_manifold_stack(
+                    [StackEntrySpec(load_lora_safetensors(p_ic))],
+                    max_total_norm=0.95,
+                    model_key_map=km_ic,
+                    model_target_shapes=shapes_ic,
+                    precision="fp64",
+                )
+
+            # (3) Incompatible unfolded shapes [2, 2] vs [1, 4] on the same 2x2 target MUST fail closed in exact modes!
+            p_2x2 = tdp / "shape_2x2.safetensors"
+            p_1x4 = tdp / "shape_1x4.safetensors"
+            save_file(
+                {
+                    "diffusion_model.w.lora_down.weight": torch.tensor([[1.0, 0.0]], dtype=torch.float32),
+                    "diffusion_model.w.lora_up.weight": torch.tensor([[1.0], [0.0]], dtype=torch.float32),
+                    "diffusion_model.w.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_2x2),
+            )
+            save_file(
+                {
+                    "diffusion_model.w.lora_down.weight": torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32),
+                    "diffusion_model.w.lora_up.weight": torch.tensor([[1.0]], dtype=torch.float32),
+                    "diffusion_model.w.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_1x4),
+            )
+            km_w = {"diffusion_model.w": "diffusion_model.w.weight"}
+            for kw in ({"max_total_norm": 1.0}, {"static_omc_mode": "disjoint_unscaled"}):
+                with self.assertRaises(ValueError):
+                    prepare_manifold_stack(
+                        [StackEntrySpec(load_lora_safetensors(p_2x2)), StackEntrySpec(load_lora_safetensors(p_1x4))],
+                        model_key_map=km_w,
+                        **kw,
+                    )
+            # Even with model_target_shapes alone, two [1, 4] adapters on a (2, 2) target must fail closed under OMC/cap.
+            with self.assertRaises(ValueError):
+                prepare_manifold_stack(
+                    [StackEntrySpec(load_lora_safetensors(p_1x4)), StackEntrySpec(load_lora_safetensors(p_1x4))],
+                    model_key_map=km_w,
+                    model_target_shapes={"diffusion_model.w.weight": (2, 2)},
+                    static_omc_mode="disjoint_unscaled",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

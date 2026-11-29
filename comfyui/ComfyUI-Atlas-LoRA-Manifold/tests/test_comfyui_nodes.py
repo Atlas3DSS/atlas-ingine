@@ -551,6 +551,114 @@ class TestComfyUINodes(unittest.TestCase):
             mp_wan_cap.unpatch_model()
             self.assertAlmostEqual(realized_wan_cap, 1.0, places=3)
 
+            # (E) LoCon/Tucker FP32-setting regression: two 1x1 rank-1 LoCons (1/16, 4097, 4097) and
+            # (-1/16, 4096, 4098) have exact sum 0.0625. With precision='fp32' AND 'fp64' at cap=0.01,
+            # Stacker MUST contract in FP64, report 0.01, and realize exact 0.01 on zero FP64 base!
+            class MiniConvModel(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.model_config = types.SimpleNamespace(unet_config={})
+                    self.diffusion_model = torch.nn.Module()
+                    self.diffusion_model.conv = torch.nn.Conv2d(1, 1, kernel_size=1, bias=False)
+                    with torch.no_grad():
+                        self.diffusion_model.conv.weight.zero_()
+
+            conv_model = MiniConvModel()
+            conv_patcher = comfy.model_patcher.ModelPatcher(
+                conv_model, load_device=torch.device("cpu"), offload_device=torch.device("cpu")
+            )
+            p_lc1 = tdp / "live_locon1.safetensors"
+            p_lc2 = tdp / "live_locon2.safetensors"
+            save_file(
+                {
+                    "diffusion_model.conv.lora_up.weight": torch.tensor([[[[1.0 / 16.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.lora_mid.weight": torch.tensor([[[[4097.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.lora_down.weight": torch.tensor([[[[4097.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_lc1),
+            )
+            save_file(
+                {
+                    "diffusion_model.conv.lora_up.weight": torch.tensor([[[[-1.0 / 16.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.lora_mid.weight": torch.tensor([[[[4096.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.lora_down.weight": torch.tensor([[[[4098.0]]]], dtype=torch.float32),
+                    "diffusion_model.conv.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_lc2),
+            )
+            (st_lc1,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_path_override=str(p_lc1))
+            (st_lc2,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_stack=st_lc1, lora_path_override=str(p_lc2))
+            lc_key = "diffusion_model.conv.weight"
+            w_zero64 = torch.zeros((1, 1, 1, 1), dtype=torch.float64)
+            for prec in ("fp32", "fp64"):
+                mp_lc, _, _, lc_norm = stacker.apply_stack(
+                    model=conv_patcher, lora_stack=st_lc2, max_total_norm=0.01, precision=prec
+                )["result"]
+                self.assertAlmostEqual(lc_norm, 0.01, places=6)
+                w_lc_fp64 = comfy_lora_mod.calculate_weight(
+                    mp_lc.patches[lc_key], w_zero64.clone(), lc_key, intermediate_dtype=torch.float64
+                )
+                self.assertAlmostEqual(float(torch.linalg.norm(w_lc_fp64).item()), 0.01, places=6)
+
+            # (F) Intra-adapter rank cancellation (s=2^24, BA=diag(-1,0,0) exact) MUST be rejected under cap=0.95!
+            class Mini3x3Model(torch.nn.Module):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.model_config = types.SimpleNamespace(unet_config={})
+                    self.diffusion_model = torch.nn.Module()
+                    self.diffusion_model.lin = torch.nn.Linear(3, 3, bias=False)
+                    with torch.no_grad():
+                        self.diffusion_model.lin.weight.zero_()
+
+            m3_patcher = comfy.model_patcher.ModelPatcher(
+                Mini3x3Model(), load_device=torch.device("cpu"), offload_device=torch.device("cpu")
+            )
+            s_big = float(2**24)
+            p_ic = tdp / "live_intra_cancel.safetensors"
+            save_file(
+                {
+                    "diffusion_model.lin.lora_up.weight": torch.tensor(
+                        [[s_big, s_big, 1.0], [s_big, s_big, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float32
+                    ),
+                    "diffusion_model.lin.lora_down.weight": torch.tensor(
+                        [[s_big, s_big, 0.0], [-s_big, -s_big, 0.0], [-1.0, 0.0, 0.0]], dtype=torch.float32
+                    ),
+                    "diffusion_model.lin.alpha": torch.tensor(3.0, dtype=torch.float32),
+                },
+                str(p_ic),
+            )
+            (st_ic,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_path_override=str(p_ic))
+            with self.assertRaises(ValueError):
+                stacker.apply_stack(model=m3_patcher, lora_stack=st_ic, max_total_norm=0.95, precision="fp64")
+
+            # (G) Incompatible unfolded factor shapes ([2, 2] vs [1, 4]) targeting the same 2x2 weight
+            # MUST be rejected under both max_total_norm=1.0 and static_omc_mode!='off' (plain mode stays compatible)!
+            p_1x4 = tdp / "alias_1x4.safetensors"
+            save_file(
+                {
+                    "diffusion_model.input_blocks.0.0.lora_down.weight": torch.tensor([[1.0, 0.0, 0.0, 0.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.lora_up.weight": torch.tensor([[1.0]], dtype=torch.float32),
+                    "diffusion_model.input_blocks.0.0.alpha": torch.tensor(1.0, dtype=torch.float32),
+                },
+                str(p_1x4),
+            )
+            (st_sh1,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_path_override=str(p_native))
+            (st_sh2,) = entry.append_entry("None", 1.0, 0.0, 1.0, 1.0, 1.0, lora_stack=st_sh1, lora_path_override=str(p_1x4))
+            with self.assertRaises(ValueError):
+                stacker.apply_stack(model=alias_patcher, lora_stack=st_sh2, max_total_norm=1.0)
+            with self.assertRaises(ValueError):
+                stacker.apply_stack(model=alias_patcher, lora_stack=st_sh2, static_omc_mode="disjoint_unscaled")
+            # Plain mode remains compatible with stock ComfyUI reshape behavior.
+            mp_sh_plain, _, _, _ = stacker.apply_stack(model=alias_patcher, lora_stack=st_sh2, max_total_norm=0.0)["result"]
+            w_sh_fp32 = comfy_lora_mod.calculate_weight(
+                mp_sh_plain.patches["diffusion_model.input_blocks.0.0.weight"],
+                w_eye.clone(),
+                "diffusion_model.input_blocks.0.0.weight",
+                intermediate_dtype=torch.float32,
+            )
+            self.assertAlmostEqual(float(torch.linalg.norm(w_sh_fp32 - w_eye).item()), 2.0, places=4)
+
         # 2) Multi-layer FP16 + INT4 cartridge live stock ModelPatcher check.
         class TinyUNet(torch.nn.Module):
             def __init__(self) -> None:

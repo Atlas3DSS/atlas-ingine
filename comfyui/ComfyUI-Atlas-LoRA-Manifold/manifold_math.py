@@ -27,6 +27,7 @@ try:
         dequantize_group_int4_tensor,
         load_lora_safetensors,
         module_effective_factors,
+        module_uncancelled_operand_bound,
         quantize_group_int4_tensor,
         reshape_factors_for_conv,
         save_fp16_cartridge,
@@ -42,6 +43,7 @@ except ImportError:
         dequantize_group_int4_tensor,
         load_lora_safetensors,
         module_effective_factors,
+        module_uncancelled_operand_bound,
         quantize_group_int4_tensor,
         reshape_factors_for_conv,
         save_fp16_cartridge,
@@ -553,8 +555,8 @@ def _resolve_module_target(
     return None, None, False
 
 
-# FactorEntry = (B_2d, A_2d, scale, band, is_clip_target)
-FactorEntry = Tuple[torch.Tensor, torch.Tensor, float, str, bool]
+# FactorEntry = (B_2d, A_2d, scale, band, is_clip_target, uncancelled_operand_bound)
+FactorEntry = Tuple[torch.Tensor, torch.Tensor, float, str, bool, float]
 
 
 def _factor_map_for_state(
@@ -587,7 +589,8 @@ def _factor_map_for_state(
         b_2d, a_2d, s = module_effective_factors(mod, dtype=dtype)
         st = float(strength_clip) if is_clip else float(strength_model)
         band = classify_layer_band(desc[0] if model_key_map is not None else mod.base_key)
-        out.setdefault(tid, []).append((b_2d, a_2d, s * st, band, is_clip))
+        ubound = module_uncancelled_operand_bound(mod) * abs(st)
+        out.setdefault(tid, []).append((b_2d, a_2d, s * st, band, is_clip, ubound))
         sources_by_target.setdefault(tid, []).append(mod.base_key)
         descs.append(desc)
     dups = {tid: keys for tid, keys in sources_by_target.items() if len(keys) > 1}
@@ -603,8 +606,8 @@ def _list_inner_product(
     """Exact `<sum entries_a, sum entries_b>_F` plus count of shape mismatches."""
     total = 0.0
     bad = 0
-    for ba, aa, sa, _, _ in entries_a:
-        for bb, ab, sb, _, _ in entries_b:
+    for ba, aa, sa, _, _, _ in entries_a:
+        for bb, ab, sb, _, _, _ in entries_b:
             if ba.shape[0] != bb.shape[0] or aa.shape[1] != ab.shape[1]:
                 bad += 1
                 continue
@@ -614,28 +617,41 @@ def _list_inner_product(
 
 def _target_sum_norm_qr_fp64(
     entries: Sequence[FactorEntry],
-) -> Tuple[float, float, int]:
-    """Compute `(||sum_i s_i B_i A_i||_F, sum_i ||s_i B_i A_i||_F, total_rank)` stably in FP64 via skinny QR.
+    *,
+    target_id: str = "",
+    reject_shape_mismatch: bool = False,
+) -> Tuple[float, float, float]:
+    """Compute `(||sum_i s_i B_i A_i||_F, uncancelled_operand_bound, dim_factor)` stably in FP64 via skinny QR.
 
-    Never materializes dense `[m, n]` matrices and avoids squaring the condition number
-    (unlike pairwise Gram expansion, which loses precision under large cancelling updates).
+    Never materializes dense `[m, n]` matrices and tracks uncancelled per-rank operand
+    magnitudes (`|s_i| * sum_j ||B_i[:,j]||_2 * ||A_i[j,:]||_2`, plus Tucker mid contraction
+    bounds) so intra-adapter rank cancellation cannot hide conditioning loss.
     """
-    by_shape: Dict[Tuple[int, int], List[Tuple[torch.Tensor, torch.Tensor, float]]] = {}
-    for b, a, s, _, _ in entries:
+    by_shape: Dict[Tuple[int, int], List[Tuple[torch.Tensor, torch.Tensor, float, float]]] = {}
+    for b, a, s, _, _, ubound in entries:
         if s == 0.0 or b.numel() == 0 or a.numel() == 0:
             continue
-        by_shape.setdefault((int(b.shape[0]), int(a.shape[1])), []).append((b, a, float(s)))
+        by_shape.setdefault((int(b.shape[0]), int(a.shape[1])), []).append((b, a, float(s), float(ubound)))
 
     if not by_shape:
-        return 0.0, 0.0, 0
+        return 0.0, 0.0, 1.0
+
+    if reject_shape_mismatch and len(by_shape) > 1:
+        raise ValueError(
+            f"Incompatible unfolded factor shapes {sorted(by_shape.keys())} on resolved target {target_id!r}: "
+            f"stock ComfyUI reshapes each adapter's update to the target weight and adds them; exact modes "
+            f"cannot certify mismatched unfolded geometries as orthogonal."
+        )
 
     bucket_norms: List[float] = []
-    sum_indiv = 0.0
+    operand_bound = 0.0
     total_rank = 0
-    for bucket in by_shape.values():
+    max_dim = 1
+    for (m_dim, n_dim), bucket in by_shape.items():
+        max_dim = max(max_dim, m_dim, n_dim)
         b_list: List[torch.Tensor] = []
         a_list: List[torch.Tensor] = []
-        for b, a, s in bucket:
+        for b, a, s, ubound in bucket:
             b64 = b.detach().to(device="cpu", dtype=torch.float64) * s
             a64 = a.detach().to(device="cpu", dtype=torch.float64)
             _assert_finite_tensor(b64, "stacked B factor")
@@ -643,12 +659,10 @@ def _target_sum_norm_qr_fp64(
             b_list.append(b64)
             a_list.append(a64)
             total_rank += int(a64.shape[0])
-            _, rb_i = torch.linalg.qr(b64, mode="reduced")
-            _, ra_i = torch.linalg.qr(a64.T, mode="reduced")
-            ni = float(torch.linalg.norm(rb_i @ ra_i.T).item())
-            if not math.isfinite(ni):
-                raise ValueError("Non-finite individual Frobenius norm encountered")
-            sum_indiv += ni
+            rank_op_bound = float(torch.sum(torch.linalg.norm(b64, dim=0) * torch.linalg.norm(a64, dim=1)).item())
+            if not math.isfinite(rank_op_bound):
+                raise ValueError("Non-finite rank operand bound encountered")
+            operand_bound += max(rank_op_bound, ubound)
 
         b_cat = b_list[0] if len(b_list) == 1 else torch.cat(b_list, dim=1)
         a_cat = a_list[0] if len(a_list) == 1 else torch.cat(a_list, dim=0)
@@ -659,13 +673,15 @@ def _target_sum_norm_qr_fp64(
             raise ValueError("Non-finite stacked Frobenius norm encountered")
         bucket_norms.append(norm_b)
 
-    return math.hypot(*bucket_norms), sum_indiv, total_rank
+    dim_factor = max(1.0, math.sqrt(float(max_dim)) + float(total_rank))
+    return math.hypot(*bucket_norms), operand_bound, dim_factor
 
 
 def compute_stack_frobenius_norm_with_audit(
     factor_maps: Sequence[Mapping[str, Sequence[FactorEntry]]],
     *,
     reject_unresolved_cancellation: bool = False,
+    reject_shape_mismatch: bool = False,
 ) -> Tuple[float, List[str]]:
     """Compute exact FP64 additive `||sum_i dW_i||_F` via skinny QR plus cancellation diagnostics."""
     by_target: Dict[str, List[FactorEntry]] = {}
@@ -680,35 +696,46 @@ def compute_stack_frobenius_norm_with_audit(
 
     fp64_eps = 2.220446049250313e-16
     target_norms: List[float] = []
+    total_err_bound = 0.0
     worst_ratio = 1.0
     worst_tid = ""
-    worst_indiv = 0.0
+    worst_op = 0.0
     worst_comb = 0.0
 
     for tid, entries in sorted(by_target.items()):
-        t_norm, s_indiv, tot_r = _target_sum_norm_qr_fp64(entries)
-        err_bound = s_indiv * fp64_eps * max(1.0, math.sqrt(float(tot_r)))
-        if reject_unresolved_cancellation and s_indiv > 0.0 and err_bound > max(1e-9, 1e-4 * t_norm):
+        t_norm, op_bound, dim_factor = _target_sum_norm_qr_fp64(
+            entries,
+            target_id=tid,
+            reject_shape_mismatch=reject_shape_mismatch,
+        )
+        err_bound = op_bound * fp64_eps * dim_factor
+        total_err_bound += err_bound
+        if reject_unresolved_cancellation and op_bound > 0.0 and err_bound > max(1e-9, 1e-4 * t_norm):
             raise ValueError(
                 f"Numerically unresolved catastrophic cancellation on target {tid!r} "
-                f"(sum_indiv_norm={s_indiv:.3e}, combined_norm={t_norm:.3e}, fp64_err_bound={err_bound:.3e}); "
-                f"exact norm capping cannot certify this stack."
+                f"(uncancelled_operand_bound={op_bound:.3e}, combined_norm={t_norm:.3e}, "
+                f"fp64_err_bound={err_bound:.3e}); exact norm capping cannot certify this stack."
             )
-        if t_norm > 0.0 and s_indiv / t_norm > worst_ratio:
-            worst_ratio = s_indiv / t_norm
+        if t_norm > 0.0 and op_bound / t_norm > worst_ratio:
+            worst_ratio = op_bound / t_norm
             worst_tid = tid
-            worst_indiv = s_indiv
+            worst_op = op_bound
             worst_comb = t_norm
         target_norms.append(t_norm)
 
     total = math.hypot(*target_norms)
     if not math.isfinite(total):
         raise ValueError("Non-finite stacked Frobenius norm encountered")
+    if reject_unresolved_cancellation and total_err_bound > max(1e-9, 1e-4 * total):
+        raise ValueError(
+            f"Numerically unresolved cumulative cancellation across targets "
+            f"(total_norm={total:.3e}, fp64_err_bound={total_err_bound:.3e}); exact norm capping cannot certify this stack."
+        )
 
     cancel_warnings: List[str] = []
     if worst_ratio >= 10.0:
         cancel_warnings.append(
-            f"HIGH CANCELLATION ({worst_ratio:.1f}x on {worst_tid}: sum_indiv={worst_indiv:.3f} vs combined={worst_comb:.3f}): "
+            f"HIGH CANCELLATION ({worst_ratio:.1f}x on {worst_tid}: uncancelled_bound={worst_op:.3f} vs combined={worst_comb:.3f}): "
             f"norm cap certifies the computed FP64 additive update norm ||sum dW||_F; sequential lower-precision backend "
             f"patching (for example stock ComfyUI FP16 patch_model()) can drift on large cancelling updates."
         )
@@ -789,7 +816,7 @@ def inspect_lora_manifold(
             include_text_encoder=include_text_encoder,
             model_key_map=model_key_map,
             clip_key_map=clip_key_map,
-            dtype=dt,
+            dtype=torch.float64,
         )
         raw_maps.append(rmap)
         eff_maps.append(emap)
@@ -1241,6 +1268,7 @@ def prepare_manifold_stack(
     max_total_norm: float = 0.0,
     model_key_map: Optional[Mapping[str, Any]] = None,
     clip_key_map: Optional[Mapping[str, Any]] = None,
+    model_target_shapes: Optional[Mapping[str, Tuple[int, ...]]] = None,
     require_resolved_targets: bool = False,
     precision: str = "fp64",
 ) -> StackPlanResult:
@@ -1352,8 +1380,26 @@ def prepare_manifold_stack(
             mult = bm[band] if (not is_clip and band in ("down", "mid", "up")) else 1.0
             if not is_clip:
                 all_model_descs.append(desc)
-                b2, a2, s = module_effective_factors(mod, dtype=dt)
-                e_m = lowrank_frobenius_inner(b2, a2, s, b2, a2, s, dtype=dt)
+                # Always contract exact certification factors (including LoCon/Tucker mid) in FP64
+                # regardless of the optional `precision` setting.
+                b2, a2, s = module_effective_factors(mod, dtype=torch.float64)
+                if exact_mode and model_target_shapes is not None and desc[0] in model_target_shapes:
+                    w_shape = list(model_target_shapes[desc[0]])
+                    if desc[1] is not None:
+                        sl_dim, _, sl_len = desc[1]
+                        if 0 <= sl_dim < len(w_shape):
+                            w_shape[sl_dim] = int(sl_len)
+                    exp_out = int(w_shape[0]) if w_shape else 1
+                    exp_in = int(math.prod(w_shape[1:])) if len(w_shape) >= 2 else 1
+                    got_out, got_in = int(b2.shape[0]), int(a2.shape[1])
+                    if (got_out, got_in) != (exp_out, exp_in):
+                        raise ValueError(
+                            f"Incompatible unfolded LoRA geometry ({got_out}, {got_in}) for target {tid!r} "
+                            f"with actual weight shape {tuple(w_shape)} (expected unfolded ({exp_out}, {exp_in})) "
+                            f"in [{orig_idx}] {spec.state.name}: stock ComfyUI reshapes the update to the target "
+                            f"weight; exact norm capping and static OMC require matching unfolded geometry."
+                        )
+                e_m = lowrank_frobenius_inner(b2, a2, s, b2, a2, s, dtype=torch.float64)
                 pre_band_sq += e_m
                 post_band_sq += (mult * mult) * e_m
             if mult == 0.0:
@@ -1437,14 +1483,19 @@ def prepare_manifold_stack(
             for m_item, tid, desc, is_clip in mod_dict[idx]:
                 if is_clip or tid is None:
                     continue
-                b2, a2, s = module_effective_factors(m_item, dtype=dt)
+                # Always construct cap/certification factors (including Tucker mid contractions)
+                # in FP64 from the module tensors, independent of the optional `precision` setting.
+                b2, a2, s = module_effective_factors(m_item, dtype=torch.float64)
+                ubound = module_uncancelled_operand_bound(m_item) * abs(st_m)
                 band = classify_layer_band(desc[0] if (desc is not None and model_key_map is not None) else m_item.base_key)
-                fm.setdefault(tid, []).append((b2, a2, s * st_m, band, False))
+                fm.setdefault(tid, []).append((b2, a2, s * st_m, band, False, ubound))
             fmaps.append(fm)
         return fmaps
 
     pre_omc_norm, _ = compute_stack_frobenius_norm_with_audit(
-        _build_fmaps(transformed_modules), reject_unresolved_cancellation=exact_mode
+        _build_fmaps(transformed_modules),
+        reject_unresolved_cancellation=exact_mode,
+        reject_shape_mismatch=exact_mode,
     )
 
     # Step 2: Optional deterministic static disjoint output-channel masks (static OMC) grouped by resolved target ID.
@@ -1463,10 +1514,16 @@ def prepare_manifold_stack(
             owner_indices = sorted(owner_map.keys())
             if len(owner_indices) < 2:
                 continue
-            out_dims = {int(m.up.shape[0]) for mods in owner_map.values() for m in mods}
-            if len(out_dims) != 1:
-                raise ValueError(f"Static OMC encountered mismatched output channel dimensions {sorted(out_dims)} on target {tid!r}")
-            out_dim = next(iter(out_dims))
+            unfolded_shapes = set()
+            for mods in owner_map.values():
+                for m in mods:
+                    b_chk, a_chk, _ = module_effective_factors(m, dtype=torch.float64)
+                    unfolded_shapes.add((int(b_chk.shape[0]), int(a_chk.shape[1])))
+            if len(unfolded_shapes) != 1:
+                raise ValueError(
+                    f"Static OMC encountered incompatible unfolded shapes {sorted(unfolded_shapes)} on target {tid!r}"
+                )
+            out_dim = next(iter(unfolded_shapes))[0]
             masks = deterministic_disjoint_channel_masks(tid, out_dim, len(owner_indices), omc_seed)
             omc_masked_modules += 1
             for owner_idx, mask_1d in zip(owner_indices, masks):
@@ -1483,7 +1540,8 @@ def prepare_manifold_stack(
                 el: List[FactorEntry] = []
                 for m_item in owner_map[owner_idx]:
                     b2, a2, s = module_effective_factors(m_item, dtype=torch.float64)
-                    el.append((b2, a2, s * st_m, "other", False))
+                    ubound = module_uncancelled_operand_bound(m_item) * abs(st_m)
+                    el.append((b2, a2, s * st_m, "other", False, ubound))
                 owner_entries[owner_idx] = el
             for a_pos in range(len(owner_indices)):
                 for b_pos in range(a_pos + 1, len(owner_indices)):
@@ -1497,7 +1555,9 @@ def prepare_manifold_stack(
 
         if omc_m == "disjoint_preserve_norm":
             post_omc_norm, _ = compute_stack_frobenius_norm_with_audit(
-                _build_fmaps(transformed_modules), reject_unresolved_cancellation=exact_mode
+                _build_fmaps(transformed_modules),
+                reject_unresolved_cancellation=exact_mode,
+                reject_shape_mismatch=exact_mode,
             )
             if pre_omc_norm <= 1e-12:
                 # Exact pre-mask cancellation: zero masked updates so realized norm matches pre_omc_norm (0.0).
@@ -1527,7 +1587,9 @@ def prepare_manifold_stack(
     # Step 3: Exact FP64 additive diffusion total Frobenius norm cap (stable QR accumulation).
     final_fmaps = _build_fmaps(transformed_modules)
     total_norm_before_cap, cancel_warnings = compute_stack_frobenius_norm_with_audit(
-        final_fmaps, reject_unresolved_cancellation=exact_mode
+        final_fmaps,
+        reject_unresolved_cancellation=exact_mode,
+        reject_shape_mismatch=exact_mode,
     )
     for cw in cancel_warnings:
         if cw not in warnings:

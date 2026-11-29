@@ -131,6 +131,15 @@ def _extract_comfy_key_maps(
     return model_km, clip_km
 
 
+def _extract_comfy_target_shapes(
+    model: Any,
+) -> Optional[Dict[str, Tuple[int, ...]]]:
+    """Extract parameter shape metadata from attached MODEL without copying weights."""
+    if model is not None and hasattr(model, "model") and hasattr(model.model, "state_dict"):
+        return {k: tuple(int(d) for d in v.shape) for k, v in model.model.state_dict().items()}
+    return None
+
+
 def _apply_comfy_patch(
     model: Any,
     clip: Any,
@@ -802,6 +811,7 @@ class AtlasLoRAManifoldStacker:
             )
 
         model_km, clip_km = _extract_comfy_key_maps(model, clip)
+        model_shapes = _extract_comfy_target_shapes(model)
         plan = prepare_manifold_stack(
             specs,
             selection_mode=selection_mode,
@@ -815,6 +825,7 @@ class AtlasLoRAManifoldStacker:
             max_total_norm=float(max_total_norm),
             model_key_map=model_km,
             clip_key_map=clip_km,
+            model_target_shapes=model_shapes,
             require_resolved_targets=True,
             precision=precision,
         )

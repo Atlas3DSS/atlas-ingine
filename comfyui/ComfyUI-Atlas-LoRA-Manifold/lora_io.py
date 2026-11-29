@@ -338,6 +338,36 @@ def module_effective_factors(
     return b_2d, a_2d, scale
 
 
+def module_uncancelled_operand_bound(mod: LoRAModule) -> float:
+    """Upper bound in FP64 on the uncancelled rank-component sum of `mod` before contraction/summation.
+
+    For standard LoRA (`s * B @ A`), returns `|s| * sum_j ||B[:, j]||_2 * ||A[j, :]||_2`.
+    For LoCon/Tucker (`mid` present), accounts for internal `mid @ down` contraction too:
+    `|s| * sum_{p, q} ||B[:, p]||_2 * ||mid[p, q, :]||_2 * ||down[q, :]||_2`.
+    """
+    scale = abs(float(mod.scale))
+    if scale == 0.0 or mod.up.numel() == 0 or mod.down.numel() == 0:
+        return 0.0
+    if mod.mid is not None:
+        mid64 = mod.mid.detach().to(device="cpu", dtype=torch.float64)
+        r_out = int(mid64.shape[0])
+        r_in = int(mid64.shape[1])
+        b64 = mod.up.detach().to(device="cpu", dtype=torch.float64).reshape(-1, r_out)
+        down64 = mod.down.detach().to(device="cpu", dtype=torch.float64).reshape(r_in, -1)
+        b_norms = torch.linalg.norm(b64, dim=0)
+        d_norms = torch.linalg.norm(down64, dim=1)
+        mid_norms = torch.linalg.norm(mid64.reshape(r_out, r_in, -1), dim=2)
+        val = scale * float((b_norms @ mid_norms @ d_norms).item())
+    else:
+        r = int(mod.down.shape[0])
+        b64 = mod.up.detach().to(device="cpu", dtype=torch.float64).reshape(-1, r)
+        a64 = mod.down.detach().to(device="cpu", dtype=torch.float64).reshape(r, -1)
+        val = scale * float(torch.sum(torch.linalg.norm(b64, dim=0) * torch.linalg.norm(a64, dim=1)).item())
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite uncancelled operand magnitude in module {mod.base_key!r}")
+    return val
+
+
 def reshape_factors_for_conv(
     b_2d: torch.Tensor,
     a_2d: torch.Tensor,
