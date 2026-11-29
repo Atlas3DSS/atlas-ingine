@@ -11,7 +11,7 @@ In these tables "brief" means a figure as first reported inside the project, bef
 | Section | Improvement name | Scope tags present | VERIFIED | NOT VERIFIED | PENDING | Table |
 |---|---|---|---:|---:|---:|---|
 | [01_thermal_memory](#01_thermal_memory) | retaining & recovering evidence beyond active GPU working set | WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN · SEALED QUESTION SET · DEVELOPMENT QUESTION SET · SYNTHETIC TEST · PENDING #984 · PENDING #1058 · PENDING #967 | 132 | 0 | 2 | [evidence_table.md](01_thermal_memory/evidence_table.md) |
-| [02_async_packing](#02_async_packing) | reducing foreground wait for archive maintenance | MECHANISM TEST · WHOLE MODEL, MEASURED · PENDING #1060 | 162 | 12 | 3 | [evidence_table.md](02_async_packing/evidence_table.md) |
+| [02_async_packing](#02_async_packing) | reducing foreground wait for archive maintenance | MECHANISM TEST · WHOLE MODEL, MEASURED · PENDING #1060 | 250 | 13 | 2 | [evidence_table.md](02_async_packing/evidence_table.md) |
 | [03_shifter_sq4](#03_shifter_sq4) | compact, lower-error candidate for tested projections | KERNEL MICROBENCHMARK · SYNTHETIC TEST · PENDING #984 | 1384 | 6 | 1 | [evidence_table.md](03_shifter_sq4/evidence_table.md) |
 | [04_e0m3_execution](#04_e0m3_execution) | substantially faster candidate with a different numerical trade-off | KERNEL MICROBENCHMARK · SYNTHETIC TEST · PENDING #984 | 1127 | 6 | 1 | [evidence_table.md](04_e0m3_execution/evidence_table.md) |
 | [05_monkeysnarks](#05_monkeysnarks) | controlling what branch work enters the continuing investigation | MECHANISM TEST · PENDING #1056 | 114 | 2 | 1 | [evidence_table.md](05_monkeysnarks/evidence_table.md) |
@@ -102,11 +102,16 @@ Improvement name: reducing foreground wait for archive maintenance. Table: [02_a
 
 *Prefill tok/s by context length, one panel per file. Scope: WHOLE MODEL, MEASURED.*
 
+![Same-commit pair: foreground compaction time and prefill rate](02_async_packing/charts/d_pair_sync_async_same_commit.png)
+
+*Same-commit pair: foreground compaction time and prefill rate. Scope: WHOLE MODEL, MEASURED.*
+
 **Shown**
 
 - The foreground wait figure (`async_wait_ms`) is the time the foreground was blocked on the worker thread, not the foreground compaction time: 0.0822 ms at 1M (`M146`) and 0.171 ms at 2M (`M161`), source `S10`, attestation att-192b29ed. Caveats on these rows: "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle() (S12 lines 2535, 2709)"; "NOT THE WHOLE FOREGROUND COMPACTION COST: SEE compact_ms".
 - Foreground compaction-loop time (`compact_ms`) in the same file: 45,419 ms at 1M (`M143`) and 89,151 ms at 2M (`M158`), which is 7.11 % and 7.04 % of stream prefill time (`M144`, `M159`).
 - Foreground compaction-loop time per compaction: 218.5 to 226.9 ms on the async files (`M116`, `M118`, `M136`, `M151`, `M166`) and 406.4 to 475.4 ms on the sync file (`M110`, `M111`, `M112`, `M113`, `M114`, `M115`). Caveat on these rows: "DIFFERENT COMMITS, LENGTHS AND ARM ORDER; NOT A CONTROLLED PAIR".
+- Sync and async arms from one file and one process (source `S13`, attestation att-d9b9dd9d), at 64K, 256K, 512K tokens: foreground compaction-loop time per compaction is 496.1, 481.5, 460.2 ms on the sync arms (`M188`, `M198`, `M208`) and 76.19, 57.80, 53.65 ms on the async arms (`M218`, `M228`, `M238`). Stream prefill rate, async against sync: +5.33 %, +9.44 %, +8.01 % (`M244`, `M249`, `M254`). Caveats on these rows: "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED"; "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)"; "ONE RUN".
 - parity: async against sync compaction, result as logged: 0-ULP bit-exact (`M1`; MECHANISM TEST)
 - parity: compactions covered: 6 compactions (`M2`; MECHANISM TEST)
 - suites with a PASS or ok verdict line, of suites in log: 6 of 6 suites (`M18`; MECHANISM TEST)
@@ -116,9 +121,8 @@ Improvement name: reducing foreground wait for archive maintenance. Table: [02_a
 
 **Not shown or pending**
 
-- Pending `M106`: paired sync and async run at the same context length and commit (#1060; files differ in length and commit)
-- Pending `M108`: sustained whole-model benefit (#1060; no paired whole-model run exists)
-- Pending `M109`: sync foreground compaction time at 1M (#1060; sync file stops at 512K)
+- Pending `M108`: sustained whole-model benefit (#1060; pair is one run per arm)
+- Pending `M109`: sync foreground compaction time at 1M (#1060; sync file and pair stop at 512K)
 - NOT VERIFIED `M23`: brief label for those checks: 'Inkling', 'no regression': 17/17 Inkling 0-regression
 - NOT VERIFIED `M99`: commit of the parity job build: 8652c35
 - NOT VERIFIED `M100`: commit of the sync eval build: 3a842d8
@@ -131,6 +135,7 @@ Improvement name: reducing foreground wait for archive maintenance. Table: [02_a
 - NOT VERIFIED `M176`: async retry: out-of-distribution multiple: 8x OOD
 - NOT VERIFIED `M177`: async retry: model size and type: 177B MoE
 - NOT VERIFIED `M178`: async retry: PLE cache layout: 4-way PLE cache
+- NOT VERIFIED `M267`: commit of the paired eval build: e3f0446
 
 ## 03_shifter_sq4
 
@@ -325,11 +330,12 @@ Each published file is listed with its own sha256 and the sha256 of the private 
 | [01_thermal_memory/charts/b_gpu_memory_and_parked_host_ram.png](01_thermal_memory/charts/b_gpu_memory_and_parked_host_ram.png) | `84564e963ba9c7bf5ec3b9cefc94f7ea7cc405d0bb5ff2c89c146027f2c5c1c6` | `84564e963ba9c7bf5ec3b9cefc94f7ea7cc405d0bb5ff2c89c146027f2c5c1c6` | 0 |  |
 | [01_thermal_memory/charts/c_decode_by_context_length.png](01_thermal_memory/charts/c_decode_by_context_length.png) | `34ae9598d788e0e8f8d092e2b51b9c615f91bc21c0f5db71af020577158f0d88` | `34ae9598d788e0e8f8d092e2b51b9c615f91bc21c0f5db71af020577158f0d88` | 0 |  |
 | [01_thermal_memory/charts/d_h256_rotation_generated_vectors.png](01_thermal_memory/charts/d_h256_rotation_generated_vectors.png) | `b72159c941db67347e776dfa454fad6fd1bdd5fb1b6e34e1b6ee4568ad2ade3f` | `b72159c941db67347e776dfa454fad6fd1bdd5fb1b6e34e1b6ee4568ad2ade3f` | 0 |  |
-| [02_async_packing/data.json](02_async_packing/data.json) | `0903ca7bbbb1fb429c5e3fc7ec7e363d56c71f416525df532898ea8241d11f96` | `3b87f575ac8054cd313c75d9abb3a5fe06d7fcdb8c34d6f0cb0c68259c974597` | 18 |  |
-| [02_async_packing/evidence_table.md](02_async_packing/evidence_table.md) | `a83b186551a721cf57077c4a801f13c47312eab399c22b5bc5c2ccb0d4cdf9b4` | `83033941a16ef432df0282ab17b5f563102aa068ee4ec184a5927c76216cb7c4` | 18 |  |
-| [02_async_packing/charts/a_async_retry_1m_2m_times.png](02_async_packing/charts/a_async_retry_1m_2m_times.png) | `695c2f39fa5f9c4ea05e0698f6d0103299c5cce2a6aa2cb9ae69ad5a26939f59` | `695c2f39fa5f9c4ea05e0698f6d0103299c5cce2a6aa2cb9ae69ad5a26939f59` | 0 |  |
+| [02_async_packing/data.json](02_async_packing/data.json) | `7179c926fad73e9ae98c3b08f88a5a3afd5d8b6de0865095961c782855a453e1` | `464ce629a72d59cd7a2ad7acef5530a8aae279f14206af3bc0d3a486ce9ba679` | 22 |  |
+| [02_async_packing/evidence_table.md](02_async_packing/evidence_table.md) | `a748ceeb0bcb046719808116669848613bb36b747da51b32c00e8e97f024f60b` | `682c66d2168292131e818be03bf758435d23d4c3f9897ef480d3ae384999f521` | 22 |  |
+| [02_async_packing/charts/a_async_retry_1m_2m_times.png](02_async_packing/charts/a_async_retry_1m_2m_times.png) | `ba2080176620521f36907ff217f56f1b90ccd5c3b41c2bea2f3a87e24efb021e` | `ba2080176620521f36907ff217f56f1b90ccd5c3b41c2bea2f3a87e24efb021e` | 0 |  |
 | [02_async_packing/charts/b_parity_check_matrix.png](02_async_packing/charts/b_parity_check_matrix.png) | `375dcf155c9251998eb5812a0a35067578088900ff8faa84614c372d6e338cee` | `375dcf155c9251998eb5812a0a35067578088900ff8faa84614c372d6e338cee` | 0 |  |
-| [02_async_packing/charts/c_prefill_rate_by_context.png](02_async_packing/charts/c_prefill_rate_by_context.png) | `3ec9c10527927b16e220637be0c593ef11b731085c81c5aeebafe3d399d9213a` | `3ec9c10527927b16e220637be0c593ef11b731085c81c5aeebafe3d399d9213a` | 0 |  |
+| [02_async_packing/charts/c_prefill_rate_by_context.png](02_async_packing/charts/c_prefill_rate_by_context.png) | `c5fcc96191f1ab522a802bf22d77aba1aca9e9cce2588fba2cf0bc06c0eb58d5` | `c5fcc96191f1ab522a802bf22d77aba1aca9e9cce2588fba2cf0bc06c0eb58d5` | 0 |  |
+| [02_async_packing/charts/d_pair_sync_async_same_commit.png](02_async_packing/charts/d_pair_sync_async_same_commit.png) | `ac9ee9638a56267caf3c01bea9d47076a1bdc44017442dc2094eaefbcbc64afc` | `ac9ee9638a56267caf3c01bea9d47076a1bdc44017442dc2094eaefbcbc64afc` | 0 |  |
 | [03_shifter_sq4/data.json](03_shifter_sq4/data.json) | `ac98d003c15e09489a051beafa80515864c96d9882f35896c96aa13da5330e87` | `2dea770ace5705499ed6ac0eae87051c5c1cdb4b4af55e6c5414f5ba4e94dce5` | 5 |  |
 | [03_shifter_sq4/evidence_table.md](03_shifter_sq4/evidence_table.md) | `bec81eb27ebc828c0fe321e08a10d5b55e719ad3c32ec4ce3f1cded1864f6777` | `de7832c00c518c3bb1fbc8716c607c85d08c736d1bcfe8804de428767f2afe9e` | 5 |  |
 | [03_shifter_sq4/charts/err_vs_bpw_qwen38.png](03_shifter_sq4/charts/err_vs_bpw_qwen38.png) | `3b2f81bdd5ca05e32abf3c3f2db384b0ed608fb8327224e03aef806b0e1f3d1c` | `3b2f81bdd5ca05e32abf3c3f2db384b0ed608fb8327224e03aef806b0e1f3d1c` | 0 |  |
