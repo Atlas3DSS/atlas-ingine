@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 
 using namespace ingine::test;
 namespace dense = ingine::kernels::dense;
@@ -186,8 +187,9 @@ bool test_router(Rng& rng, int M, bool wf32, bool ties = false) {
   DeviceArray<ingine::ActT> dx(to_bf16(x)), dwb(to_bf16(w));
   DeviceArray<float> dwf(w), db(bias), wts(size_t(M) * 8);
   DeviceArray<int> idx(size_t(M) * 8);
+  DeviceArray<uint8_t> rws(dense::router_workspace_bytes());
   dense::router(dx.get(), M, wf32 ? static_cast<const void*>(dwf.get()) : static_cast<const void*>(dwb.get()), wf32,
-                db.get(), idx.get(), wts.get(), true, g_stream);
+                db.get(), idx.get(), wts.get(), true, g_stream, rws.get(), rws.count);
   sync();
   const auto gi = idx.download();
   const auto gw = wts.download();
@@ -224,8 +226,9 @@ bool test_router_hooked(Rng& rng, int M, bool wf32) {
   DeviceArray<float> dwf(w), db(bias);
   DeviceArray<float> wts_ref(size_t(M) * 8), wts_hook(size_t(M) * 8), tap_wts(size_t(M) * 8);
   DeviceArray<int> idx_ref(size_t(M) * 8), idx_hook(size_t(M) * 8), tap_idx(size_t(M) * 8);
+  DeviceArray<uint8_t> rws(dense::router_workspace_bytes());
   const void* wp = wf32 ? static_cast<const void*>(dwf.get()) : static_cast<const void*>(dwb.get());
-  dense::router(dx.get(), M, wp, wf32, db.get(), idx_ref.get(), wts_ref.get(), true, g_stream);
+  dense::router(dx.get(), M, wp, wf32, db.get(), idx_ref.get(), wts_ref.get(), true, g_stream, rws.get(), rws.count);
 
   ingine::kernels::persona::RouterHookVisit hv{};
   hv.flags = ingine::kernels::persona::kRouterTap;
@@ -235,7 +238,7 @@ bool test_router_hooked(Rng& rng, int M, bool wf32) {
   DeviceArray<ingine::kernels::persona::RouterHookVisit> dhv(std::vector<ingine::kernels::persona::RouterHookVisit>{hv});
   DeviceArray<std::int64_t> dpos(std::vector<std::int64_t>{0});
   dense::router_hooked(dx.get(), M, wp, wf32, db.get(), idx_hook.get(), wts_hook.get(), dhv.get(), dpos.get(), true,
-                       g_stream);
+                       g_stream, rws.get(), rws.count);
   sync();
 
   const auto ir = idx_ref.download(), ih = idx_hook.download(), it = tap_idx.download();
@@ -411,10 +414,11 @@ bool test_gates(Rng& rng, int G, int M, bool fg32, bool h_shared = false) {
   for (auto& v : nw) v += 1.f;
   DeviceArray<float> dh(h), dm(msg), dwf32(wf), dwg32(wg), dn(nw), of(n);
   DeviceArray<ingine::ActT> dwd(to_bf16(wd)), dwf16(to_bf16(wf)), dwg16(to_bf16(wg)), ob(n);
+  DeviceArray<uint8_t> gws(dense::message_gates_workspace_bytes());
   dense::message_gates(dh.get(), h_shared, dm.get(), G, M, dwd.get(),
                        fg32 ? (const void*)dwf32.get() : (const void*)dwf16.get(),
                        fg32 ? (const void*)dwg32.get() : (const void*)dwg16.get(), fg32, dn.get(), ob.get(), of.get(),
-                       true, g_stream);
+                       true, g_stream, gws.get(), gws.count);
   sync();
   std::vector<double> gated(n), out(n), outr(n);
   for (int g = 0; g < G; ++g)
@@ -1057,6 +1061,7 @@ uint64_t lock_mix(LockGen& g, int M, bool& pair_ok) {
 
 uint64_t lock_gates(LockGen& g, int M) {
   Fnv f;
+  DeviceArray<uint8_t> gws(dense::message_gates_workspace_bytes());
   for (int G : {3, 1}) {
     const bool shared = G == 3;
     const size_t n = size_t(G) * M * H;
@@ -1066,7 +1071,7 @@ uint64_t lock_gates(LockGen& g, int M) {
     DeviceArray<ingine::ActT> wf(to_bf16(g.vec_bf16(size_t(G) * H * 64, 0.2f))), wg(to_bf16(g.vec_bf16(size_t(G) * H * 64, 0.2f)));
     DeviceArray<ingine::ActT> ob(n);
     dense::message_gates(h.get(), shared, msg.get(), G, M, wd.get(), wf.get(), wg.get(), false, nw.get(), ob.get(),
-                         of.get(), true, g_stream);
+                         of.get(), true, g_stream, gws.get(), gws.count);
     sync();
     f.add(ob.download()), f.add(of.download());
   }
@@ -1082,7 +1087,8 @@ uint64_t lock_router(LockGen& g, int M) {
   DeviceArray<ingine::ActT> x(to_bf16(g.vec_bf16(size_t(M) * H, 2.f))), dw(to_bf16(w));
   DeviceArray<float> db(bias), wts(size_t(M) * 8);
   DeviceArray<int> idx(size_t(M) * 8);
-  dense::router(x.get(), M, dw.get(), false, db.get(), idx.get(), wts.get(), true, g_stream);
+  DeviceArray<uint8_t> rws(dense::router_workspace_bytes());
+  dense::router(x.get(), M, dw.get(), false, db.get(), idx.get(), wts.get(), true, g_stream, rws.get(), rws.count);
   sync();
   Fnv f;
   f.add(idx.download()), f.add(wts.download());
@@ -1159,6 +1165,476 @@ bool test_bit_lock() {
   return ok;
 }
 
+template <class T>
+bool bit_equal(const std::vector<T>& a, const std::vector<T>& b) {
+  return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
+}
+
+template <class T>
+void poison_buf(DeviceArray<T>& d, int byte_val) {
+  INGINE_TEST_CUDA(cudaMemset(d.get(), byte_val, d.count * sizeof(T)));
+  INGINE_TEST_CUDA(cudaStreamSynchronize(nullptr));
+}
+
+template <class Fn>
+cudaGraphExec_t capture_graph(cudaStream_t s, Fn&& fn) {
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  INGINE_TEST_CUDA(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+  fn();
+  INGINE_TEST_CUDA(cudaStreamEndCapture(s, &graph));
+  INGINE_TEST_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+  INGINE_TEST_CUDA(cudaGraphDestroy(graph));
+  return exec;
+}
+
+template <class Fn>
+bool expect_invalid_arg(Fn&& fn, const char* label) {
+  try {
+    fn();
+  } catch (const std::invalid_argument&) {
+    return true;
+  }
+  std::printf("FAIL %s: expected std::invalid_argument\n", label);
+  return false;
+}
+
+bool test_concurrent_two_stream_fallback(Rng& rng) {
+  cudaStream_t sA = nullptr, sB = nullptr;
+  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&sA, cudaStreamNonBlocking));
+  INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&sB, cudaStreamNonBlocking));
+
+  // Persistent per-stream workspaces zeroed once at allocation and reused across all cases,
+  // direct launches, and CUDA graph replays (proving self-resetting counters and capture safety).
+  const std::size_t gws_bytes = dense::message_gates_workspace_bytes();
+  const std::size_t rws_bytes = dense::router_workspace_bytes();
+  DeviceArray<uint8_t> gwsA(gws_bytes), gwsB(gws_bytes);
+  DeviceArray<uint8_t> rwsA(rws_bytes), rwsB(rws_bytes);
+
+  bool ok = true;
+
+  // 1) Workspace validation checks (null and undersized must fail loudly on all architectures).
+  {
+    DeviceArray<float> h(H), msg(H), nw(H), of(H), bias(128), wts(8);
+    DeviceArray<ingine::ActT> wd(size_t(64) * 2 * H), wf(size_t(H) * 64), wg(size_t(H) * 64), ob(H);
+    DeviceArray<ingine::ActT> rx(H), rw(size_t(128) * H);
+    DeviceArray<int> idx(8);
+    ingine::kernels::persona::RouterHookVisit hv{};
+    DeviceArray<ingine::kernels::persona::RouterHookVisit> dhv(std::vector<ingine::kernels::persona::RouterHookVisit>{hv});
+    DeviceArray<std::int64_t> dpos(std::vector<std::int64_t>{0});
+
+    ok &= expect_invalid_arg(
+        [&] {
+          dense::message_gates(h.get(), false, msg.get(), 1, 1, wd.get(), wf.get(), wg.get(), false, nw.get(),
+                               ob.get(), of.get(), true, sA, nullptr, gws_bytes);
+        },
+        "message_gates null workspace");
+    ok &= expect_invalid_arg(
+        [&] {
+          dense::message_gates(h.get(), false, msg.get(), 1, 1, wd.get(), wf.get(), wg.get(), false, nw.get(),
+                               ob.get(), of.get(), true, sA, gwsA.get(), gws_bytes - 1);
+        },
+        "message_gates undersized workspace");
+    ok &= expect_invalid_arg(
+        [&] { dense::router(rx.get(), 1, rw.get(), false, bias.get(), idx.get(), wts.get(), true, sA, nullptr, rws_bytes); },
+        "router null workspace");
+    ok &= expect_invalid_arg(
+        [&] {
+          dense::router(rx.get(), 1, rw.get(), false, bias.get(), idx.get(), wts.get(), true, sA, rwsA.get(),
+                        rws_bytes - 1);
+        },
+        "router undersized workspace");
+    ok &= expect_invalid_arg(
+        [&] {
+          dense::router_hooked(rx.get(), 1, rw.get(), false, bias.get(), idx.get(), wts.get(), dhv.get(), dpos.get(),
+                               true, sA, nullptr, rws_bytes);
+        },
+        "router_hooked null workspace");
+    ok &= expect_invalid_arg(
+        [&] {
+          dense::router_hooked(rx.get(), 1, rw.get(), false, bias.get(), idx.get(), wts.get(), dhv.get(), dpos.get(),
+                               true, sA, rwsA.get(), rws_bytes - 1);
+        },
+        "router_hooked undersized workspace");
+  }
+
+  // 2) Two-stream concurrent message_gates (M=1 fused atomic counters + M>1 staged down/fg/norm).
+  struct GateSpec {
+    int G;
+    int M;
+    bool fg32;
+    bool h_shared;
+  };
+  const GateSpec gate_cases[] = {
+      {3, 1, false, true},   // M=1 atomic done_counter[0..2], BF16
+      {1, 1, true, false},   // M=1 atomic done_counter[0], FP32
+      {3, 4, false, false},  // M>1 staged down->fg->norm, BF16
+      {3, 4, true, true},    // M>1 staged down->fg->norm, FP32
+  };
+  for (const GateSpec& gc : gate_cases) {
+    const size_t n = size_t(gc.G) * gc.M * H;
+    const size_t hn = gc.h_shared ? size_t(gc.M) * H : n;
+    auto make_norm = [&] {
+      std::vector<float> nw = randn(rng, size_t(gc.G) * H, 0.15);
+      for (float& v : nw) v += 1.f;
+      return nw;
+    };
+    DeviceArray<float> hA(randn(rng, hn, 1.0)), msgA(randn(rng, n, 1.0)), nwA(make_norm()), ofA(n);
+    DeviceArray<float> hB(randn(rng, hn, 1.0)), msgB(randn(rng, n, 1.0)), nwB(make_norm()), ofB(n);
+    const std::vector<float> wfA_h = randn_bf16(rng, size_t(gc.G) * H * 64, 0.1);
+    const std::vector<float> wgA_h = randn_bf16(rng, size_t(gc.G) * H * 64, 0.1);
+    const std::vector<float> wfB_h = randn_bf16(rng, size_t(gc.G) * H * 64, 0.1);
+    const std::vector<float> wgB_h = randn_bf16(rng, size_t(gc.G) * H * 64, 0.1);
+    DeviceArray<float> wf32A(wfA_h), wg32A(wgA_h), wf32B(wfB_h), wg32B(wgB_h);
+    DeviceArray<ingine::ActT> wdA(to_bf16(randn_bf16(rng, size_t(gc.G) * 64 * 2 * H, 0.02)));
+    DeviceArray<ingine::ActT> wdB(to_bf16(randn_bf16(rng, size_t(gc.G) * 64 * 2 * H, 0.02)));
+    DeviceArray<ingine::ActT> wf16A(to_bf16(wfA_h)), wg16A(to_bf16(wgA_h)), obA(n);
+    DeviceArray<ingine::ActT> wf16B(to_bf16(wfB_h)), wg16B(to_bf16(wgB_h)), obB(n);
+
+    const void* fA = gc.fg32 ? static_cast<const void*>(wf32A.get()) : static_cast<const void*>(wf16A.get());
+    const void* gA = gc.fg32 ? static_cast<const void*>(wg32A.get()) : static_cast<const void*>(wg16A.get());
+    const void* fB = gc.fg32 ? static_cast<const void*>(wf32B.get()) : static_cast<const void*>(wf16B.get());
+    const void* gB = gc.fg32 ? static_cast<const void*>(wg32B.get()) : static_cast<const void*>(wg16B.get());
+
+    auto launchA = [&] {
+      dense::message_gates(hA.get(), gc.h_shared, msgA.get(), gc.G, gc.M, wdA.get(), fA, gA, gc.fg32, nwA.get(),
+                           obA.get(), ofA.get(), true, sA, gwsA.get(), gwsA.count);
+    };
+    auto launchB = [&] {
+      dense::message_gates(hB.get(), gc.h_shared, msgB.get(), gc.G, gc.M, wdB.get(), fB, gB, gc.fg32, nwB.get(),
+                           obB.get(), ofB.get(), true, sB, gwsB.get(), gwsB.count);
+    };
+
+    // Isolated references.
+    launchA();
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+    const auto ref_obA = obA.download();
+    const auto ref_ofA = ofA.download();
+    launchB();
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+    const auto ref_obB = obB.download();
+    const auto ref_ofB = ofB.download();
+    const bool distinct = !bit_equal(ref_obA, ref_obB) && !bit_equal(ref_ofA, ref_ofB);
+
+    // Concurrent direct launches.
+    poison_buf(obA, 0xAA);
+    poison_buf(ofA, 0xAA);
+    poison_buf(obB, 0xBB);
+    poison_buf(ofB, 0xBB);
+    for (int it = 0; it < 16; ++it) {
+      launchA();
+      launchB();
+    }
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+    const bool direct_ok = bit_equal(obA.download(), ref_obA) && bit_equal(ofA.download(), ref_ofA) &&
+                           bit_equal(obB.download(), ref_obB) && bit_equal(ofB.download(), ref_ofB);
+
+    // Concurrent CUDA graph capture and multi-replay.
+    cudaGraphExec_t execA = capture_graph(sA, [&] {
+      for (int k = 0; k < 4; ++k) launchA();
+    });
+    cudaGraphExec_t execB = capture_graph(sB, [&] {
+      for (int k = 0; k < 4; ++k) launchB();
+    });
+    poison_buf(obA, 0x55);
+    poison_buf(ofA, 0x55);
+    poison_buf(obB, 0x66);
+    poison_buf(ofB, 0x66);
+    for (int it = 0; it < 8; ++it) {
+      INGINE_TEST_CUDA(cudaGraphLaunch(execA, sA));
+      INGINE_TEST_CUDA(cudaGraphLaunch(execB, sB));
+    }
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+    INGINE_TEST_CUDA(cudaGraphExecDestroy(execA));
+    INGINE_TEST_CUDA(cudaGraphExecDestroy(execB));
+    const bool graph_ok = bit_equal(obA.download(), ref_obA) && bit_equal(ofA.download(), ref_ofA) &&
+                          bit_equal(obB.download(), ref_obB) && bit_equal(ofB.download(), ref_ofB);
+
+    const bool case_ok = distinct && direct_ok && graph_ok;
+    std::printf("%s two-stream message_gates G=%d M=%d %s%s: distinct=%s direct=%s graph=%s\n",
+                case_ok ? "PASS" : "FAIL", gc.G, gc.M, gc.fg32 ? "fp32" : "bf16",
+                gc.h_shared ? " shared-h" : "", distinct ? "yes" : "no", direct_ok ? "ok" : "MISMATCH",
+                graph_ok ? "ok" : "MISMATCH");
+    ok &= case_ok;
+  }
+
+  // 3) Two-stream concurrent plain router (M=1 fused atomic counter + M>1 staged dot/select).
+  for (int M : {1, 4}) {
+    for (bool wf32 : {false, true}) {
+      const std::vector<float> wA_h = randn_bf16(rng, size_t(128) * H, 0.02);
+      const std::vector<float> wB_h = randn_bf16(rng, size_t(128) * H, 0.02);
+      DeviceArray<ingine::ActT> xA(to_bf16(randn_bf16(rng, size_t(M) * H, 1.0))), wbA(to_bf16(wA_h));
+      DeviceArray<ingine::ActT> xB(to_bf16(randn_bf16(rng, size_t(M) * H, 1.0))), wbB(to_bf16(wB_h));
+      DeviceArray<float> wfA(wA_h), bA(randn(rng, 128, 0.1)), wtsA(size_t(M) * 8);
+      DeviceArray<float> wfB(wB_h), bB(randn(rng, 128, 0.1)), wtsB(size_t(M) * 8);
+      DeviceArray<int> idxA(size_t(M) * 8), idxB(size_t(M) * 8);
+      const void* wpA = wf32 ? static_cast<const void*>(wfA.get()) : static_cast<const void*>(wbA.get());
+      const void* wpB = wf32 ? static_cast<const void*>(wfB.get()) : static_cast<const void*>(wbB.get());
+
+      auto launchA = [&] {
+        dense::router(xA.get(), M, wpA, wf32, bA.get(), idxA.get(), wtsA.get(), true, sA, rwsA.get(), rwsA.count);
+      };
+      auto launchB = [&] {
+        dense::router(xB.get(), M, wpB, wf32, bB.get(), idxB.get(), wtsB.get(), true, sB, rwsB.get(), rwsB.count);
+      };
+
+      launchA();
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+      const auto ref_idxA = idxA.download();
+      const auto ref_wtsA = wtsA.download();
+      launchB();
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+      const auto ref_idxB = idxB.download();
+      const auto ref_wtsB = wtsB.download();
+      const bool distinct = !bit_equal(ref_idxA, ref_idxB) || !bit_equal(ref_wtsA, ref_wtsB);
+
+      poison_buf(idxA, 0xAA);
+      poison_buf(wtsA, 0xAA);
+      poison_buf(idxB, 0xBB);
+      poison_buf(wtsB, 0xBB);
+      for (int it = 0; it < 16; ++it) {
+        launchA();
+        launchB();
+      }
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+      const bool direct_ok = bit_equal(idxA.download(), ref_idxA) && bit_equal(wtsA.download(), ref_wtsA) &&
+                             bit_equal(idxB.download(), ref_idxB) && bit_equal(wtsB.download(), ref_wtsB);
+
+      cudaGraphExec_t execA = capture_graph(sA, [&] {
+        for (int k = 0; k < 4; ++k) launchA();
+      });
+      cudaGraphExec_t execB = capture_graph(sB, [&] {
+        for (int k = 0; k < 4; ++k) launchB();
+      });
+      poison_buf(idxA, 0x55);
+      poison_buf(wtsA, 0x55);
+      poison_buf(idxB, 0x66);
+      poison_buf(wtsB, 0x66);
+      for (int it = 0; it < 8; ++it) {
+        INGINE_TEST_CUDA(cudaGraphLaunch(execA, sA));
+        INGINE_TEST_CUDA(cudaGraphLaunch(execB, sB));
+      }
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+      INGINE_TEST_CUDA(cudaGraphExecDestroy(execA));
+      INGINE_TEST_CUDA(cudaGraphExecDestroy(execB));
+      const bool graph_ok = bit_equal(idxA.download(), ref_idxA) && bit_equal(wtsA.download(), ref_wtsA) &&
+                            bit_equal(idxB.download(), ref_idxB) && bit_equal(wtsB.download(), ref_wtsB);
+
+      const bool case_ok = distinct && direct_ok && graph_ok;
+      std::printf("%s two-stream router M=%d %s: distinct=%s direct=%s graph=%s\n", case_ok ? "PASS" : "FAIL", M,
+                  wf32 ? "fp32" : "bf16", distinct ? "yes" : "no", direct_ok ? "ok" : "MISMATCH",
+                  graph_ok ? "ok" : "MISMATCH");
+      ok &= case_ok;
+    }
+  }
+
+  // 4) Two-stream concurrent router_hooked (M=1 and M=4, BF16 and FP32, with kRouterTap buffers).
+  for (int M : {1, 4}) {
+    for (bool wf32 : {false, true}) {
+      const std::vector<float> wA_h = randn_bf16(rng, size_t(128) * H, 0.02);
+      const std::vector<float> wB_h = randn_bf16(rng, size_t(128) * H, 0.02);
+      DeviceArray<ingine::ActT> xA(to_bf16(randn_bf16(rng, size_t(M) * H, 1.0))), wbA(to_bf16(wA_h));
+      DeviceArray<ingine::ActT> xB(to_bf16(randn_bf16(rng, size_t(M) * H, 1.0))), wbB(to_bf16(wB_h));
+      DeviceArray<float> wfA(wA_h), bA(randn(rng, 128, 0.1)), wtsA(size_t(M) * 8), tap_wtsA(size_t(M) * 8),
+          tap_logA(size_t(M) * 128);
+      DeviceArray<float> wfB(wB_h), bB(randn(rng, 128, 0.1)), wtsB(size_t(M) * 8), tap_wtsB(size_t(M) * 8),
+          tap_logB(size_t(M) * 128);
+      DeviceArray<int> idxA(size_t(M) * 8), tap_idxA(size_t(M) * 8);
+      DeviceArray<int> idxB(size_t(M) * 8), tap_idxB(size_t(M) * 8);
+      const void* wpA = wf32 ? static_cast<const void*>(wfA.get()) : static_cast<const void*>(wbA.get());
+      const void* wpB = wf32 ? static_cast<const void*>(wfB.get()) : static_cast<const void*>(wbB.get());
+
+      ingine::kernels::persona::RouterHookVisit hvA{}, hvB{};
+      hvA.flags = ingine::kernels::persona::kRouterTap;
+      hvA.tap_idx = tap_idxA.get();
+      hvA.tap_wts = tap_wtsA.get();
+      hvA.tap_logits = tap_logA.get();
+      hvA.tap_max_pos = M;
+      hvB.flags = ingine::kernels::persona::kRouterTap;
+      hvB.tap_idx = tap_idxB.get();
+      hvB.tap_wts = tap_wtsB.get();
+      hvB.tap_logits = tap_logB.get();
+      hvB.tap_max_pos = M;
+      DeviceArray<ingine::kernels::persona::RouterHookVisit> dhvA(
+          std::vector<ingine::kernels::persona::RouterHookVisit>{hvA});
+      DeviceArray<ingine::kernels::persona::RouterHookVisit> dhvB(
+          std::vector<ingine::kernels::persona::RouterHookVisit>{hvB});
+      DeviceArray<std::int64_t> dpos(std::vector<std::int64_t>{0});
+
+      auto launchA = [&] {
+        dense::router_hooked(xA.get(), M, wpA, wf32, bA.get(), idxA.get(), wtsA.get(), dhvA.get(), dpos.get(), true, sA,
+                             rwsA.get(), rwsA.count);
+      };
+      auto launchB = [&] {
+        dense::router_hooked(xB.get(), M, wpB, wf32, bB.get(), idxB.get(), wtsB.get(), dhvB.get(), dpos.get(), true, sB,
+                             rwsB.get(), rwsB.count);
+      };
+
+      launchA();
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+      const auto ref_idxA = idxA.download(), ref_tidxA = tap_idxA.download();
+      const auto ref_wtsA = wtsA.download(), ref_twtsA = tap_wtsA.download(), ref_tlogA = tap_logA.download();
+      launchB();
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+      const auto ref_idxB = idxB.download(), ref_tidxB = tap_idxB.download();
+      const auto ref_wtsB = wtsB.download(), ref_twtsB = tap_wtsB.download(), ref_tlogB = tap_logB.download();
+      const bool distinct = !bit_equal(ref_tlogA, ref_tlogB);
+
+      poison_buf(idxA, 0xAA);
+      poison_buf(wtsA, 0xAA);
+      poison_buf(tap_idxA, 0xAA);
+      poison_buf(tap_wtsA, 0xAA);
+      poison_buf(tap_logA, 0xAA);
+      poison_buf(idxB, 0xBB);
+      poison_buf(wtsB, 0xBB);
+      poison_buf(tap_idxB, 0xBB);
+      poison_buf(tap_wtsB, 0xBB);
+      poison_buf(tap_logB, 0xBB);
+      for (int it = 0; it < 16; ++it) {
+        launchA();
+        launchB();
+      }
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+      const bool direct_ok = bit_equal(idxA.download(), ref_idxA) && bit_equal(wtsA.download(), ref_wtsA) &&
+                             bit_equal(tap_idxA.download(), ref_tidxA) && bit_equal(tap_wtsA.download(), ref_twtsA) &&
+                             bit_equal(tap_logA.download(), ref_tlogA) && bit_equal(idxB.download(), ref_idxB) &&
+                             bit_equal(wtsB.download(), ref_wtsB) && bit_equal(tap_idxB.download(), ref_tidxB) &&
+                             bit_equal(tap_wtsB.download(), ref_twtsB) && bit_equal(tap_logB.download(), ref_tlogB);
+
+      cudaGraphExec_t execA = capture_graph(sA, [&] {
+        for (int k = 0; k < 4; ++k) launchA();
+      });
+      cudaGraphExec_t execB = capture_graph(sB, [&] {
+        for (int k = 0; k < 4; ++k) launchB();
+      });
+      poison_buf(idxA, 0x55);
+      poison_buf(wtsA, 0x55);
+      poison_buf(tap_idxA, 0x55);
+      poison_buf(tap_wtsA, 0x55);
+      poison_buf(tap_logA, 0x55);
+      poison_buf(idxB, 0x66);
+      poison_buf(wtsB, 0x66);
+      poison_buf(tap_idxB, 0x66);
+      poison_buf(tap_wtsB, 0x66);
+      poison_buf(tap_logB, 0x66);
+      for (int it = 0; it < 8; ++it) {
+        INGINE_TEST_CUDA(cudaGraphLaunch(execA, sA));
+        INGINE_TEST_CUDA(cudaGraphLaunch(execB, sB));
+      }
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+      INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+      INGINE_TEST_CUDA(cudaGraphExecDestroy(execA));
+      INGINE_TEST_CUDA(cudaGraphExecDestroy(execB));
+      const bool graph_ok = bit_equal(idxA.download(), ref_idxA) && bit_equal(wtsA.download(), ref_wtsA) &&
+                            bit_equal(tap_idxA.download(), ref_tidxA) && bit_equal(tap_wtsA.download(), ref_twtsA) &&
+                            bit_equal(tap_logA.download(), ref_tlogA) && bit_equal(idxB.download(), ref_idxB) &&
+                            bit_equal(wtsB.download(), ref_wtsB) && bit_equal(tap_idxB.download(), ref_tidxB) &&
+                            bit_equal(tap_wtsB.download(), ref_twtsB) && bit_equal(tap_logB.download(), ref_tlogB);
+
+      const bool case_ok = distinct && direct_ok && graph_ok;
+      std::printf("%s two-stream router_hooked M=%d %s: distinct=%s direct=%s graph=%s\n", case_ok ? "PASS" : "FAIL", M,
+                  wf32 ? "fp32" : "bf16", distinct ? "yes" : "no", direct_ok ? "ok" : "MISMATCH",
+                  graph_ok ? "ok" : "MISMATCH");
+      ok &= case_ok;
+    }
+  }
+
+  // 5) Mixed concurrent plain router (M=1 fused atomic counter on sA) + router_hooked (M=4 staged on sB).
+  {
+    const std::vector<float> wA_h = randn_bf16(rng, size_t(128) * H, 0.02);
+    const std::vector<float> wB_h = randn_bf16(rng, size_t(128) * H, 0.02);
+    DeviceArray<ingine::ActT> xA(to_bf16(randn_bf16(rng, H, 1.0))), wbA(to_bf16(wA_h));
+    DeviceArray<ingine::ActT> xB(to_bf16(randn_bf16(rng, size_t(4) * H, 1.0))), wbB(to_bf16(wB_h));
+    DeviceArray<float> bA(randn(rng, 128, 0.1)), wtsA(8);
+    DeviceArray<float> bB(randn(rng, 128, 0.1)), wtsB(32), tap_wtsB(32), tap_logB(size_t(4) * 128);
+    DeviceArray<int> idxA(8), idxB(32), tap_idxB(32);
+    ingine::kernels::persona::RouterHookVisit hvB{};
+    hvB.flags = ingine::kernels::persona::kRouterTap;
+    hvB.tap_idx = tap_idxB.get();
+    hvB.tap_wts = tap_wtsB.get();
+    hvB.tap_logits = tap_logB.get();
+    hvB.tap_max_pos = 4;
+    DeviceArray<ingine::kernels::persona::RouterHookVisit> dhvB(
+        std::vector<ingine::kernels::persona::RouterHookVisit>{hvB});
+    DeviceArray<std::int64_t> dpos(std::vector<std::int64_t>{0});
+
+    auto launchA = [&] {
+      dense::router(xA.get(), 1, wbA.get(), false, bA.get(), idxA.get(), wtsA.get(), true, sA, rwsA.get(), rwsA.count);
+    };
+    auto launchB = [&] {
+      dense::router_hooked(xB.get(), 4, wbB.get(), false, bB.get(), idxB.get(), wtsB.get(), dhvB.get(), dpos.get(),
+                           true, sB, rwsB.get(), rwsB.count);
+    };
+
+    launchA();
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+    const auto ref_idxA = idxA.download();
+    const auto ref_wtsA = wtsA.download();
+    launchB();
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+    const auto ref_idxB = idxB.download(), ref_tidxB = tap_idxB.download();
+    const auto ref_wtsB = wtsB.download(), ref_twtsB = tap_wtsB.download(), ref_tlogB = tap_logB.download();
+
+    poison_buf(idxA, 0xAA);
+    poison_buf(wtsA, 0xAA);
+    poison_buf(idxB, 0xBB);
+    poison_buf(wtsB, 0xBB);
+    poison_buf(tap_idxB, 0xBB);
+    poison_buf(tap_wtsB, 0xBB);
+    poison_buf(tap_logB, 0xBB);
+    for (int it = 0; it < 16; ++it) {
+      launchA();
+      launchB();
+    }
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+    const bool direct_ok = bit_equal(idxA.download(), ref_idxA) && bit_equal(wtsA.download(), ref_wtsA) &&
+                           bit_equal(idxB.download(), ref_idxB) && bit_equal(wtsB.download(), ref_wtsB) &&
+                           bit_equal(tap_idxB.download(), ref_tidxB) && bit_equal(tap_wtsB.download(), ref_twtsB) &&
+                           bit_equal(tap_logB.download(), ref_tlogB);
+
+    cudaGraphExec_t execA = capture_graph(sA, [&] {
+      for (int k = 0; k < 4; ++k) launchA();
+    });
+    cudaGraphExec_t execB = capture_graph(sB, [&] {
+      for (int k = 0; k < 4; ++k) launchB();
+    });
+    poison_buf(idxA, 0x55);
+    poison_buf(wtsA, 0x55);
+    poison_buf(idxB, 0x66);
+    poison_buf(wtsB, 0x66);
+    poison_buf(tap_idxB, 0x66);
+    poison_buf(tap_wtsB, 0x66);
+    poison_buf(tap_logB, 0x66);
+    for (int it = 0; it < 8; ++it) {
+      INGINE_TEST_CUDA(cudaGraphLaunch(execA, sA));
+      INGINE_TEST_CUDA(cudaGraphLaunch(execB, sB));
+    }
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sA));
+    INGINE_TEST_CUDA(cudaStreamSynchronize(sB));
+    INGINE_TEST_CUDA(cudaGraphExecDestroy(execA));
+    INGINE_TEST_CUDA(cudaGraphExecDestroy(execB));
+    const bool graph_ok = bit_equal(idxA.download(), ref_idxA) && bit_equal(wtsA.download(), ref_wtsA) &&
+                          bit_equal(idxB.download(), ref_idxB) && bit_equal(wtsB.download(), ref_wtsB) &&
+                          bit_equal(tap_idxB.download(), ref_tidxB) && bit_equal(tap_wtsB.download(), ref_twtsB) &&
+                          bit_equal(tap_logB.download(), ref_tlogB);
+
+    const bool case_ok = direct_ok && graph_ok;
+    std::printf("%s two-stream mixed router(M=1)+router_hooked(M=4): direct=%s graph=%s\n", case_ok ? "PASS" : "FAIL",
+                direct_ok ? "ok" : "MISMATCH", graph_ok ? "ok" : "MISMATCH");
+    ok &= case_ok;
+  }
+
+  INGINE_TEST_CUDA(cudaStreamDestroy(sA));
+  INGINE_TEST_CUDA(cudaStreamDestroy(sB));
+  return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1225,6 +1701,7 @@ int main() {
       ok &= test_router_hooked(hook_rng, M, false);
       ok &= test_router_hooked(hook_rng, M, true);
     }
+    ok &= test_concurrent_two_stream_fallback(hook_rng);
   }
   INGINE_TEST_CUDA(cudaStreamDestroy(g_stream));
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");

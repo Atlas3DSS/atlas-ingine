@@ -101,6 +101,8 @@ class Decoder {
   LoopCdMode loopcd_mode_ = LoopCdMode::Off;
   float loopcd_omega_ = 0.0f;
   DeviceBuffer attn_ws_;  // attn workspace for up to 8 rows (zeroed once)
+  DeviceBuffer gates_ws_;  // message_gates non-cluster fallback workspace (zeroed once)
+  DeviceBuffer router_ws_;  // router / router_hooked non-cluster fallback workspace (zeroed once)
   DeviceBuffer moe_down_ws_;  // Per-decoder MoE workspace: EXL3 moe_down (288 KiB) & pre-SM80 NVFP4 dp4a M>1 scratch (90 KiB)
   std::map<std::vector<const float*>, DeviceBuffer> tables_;  // device pointer tables for mix
   std::array<DeviceBuffer, 2> segments_;  // proj segment tables: [single-input sliding, three-input]

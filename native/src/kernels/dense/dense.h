@@ -11,6 +11,7 @@
 #include "kernels/common/persona_abi.h"
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace ingine::kernels::dense {
@@ -91,15 +92,23 @@ void dequant_blocked(const Matrix& w, int K, ActT* out, cudaStream_t stream);
 void quantize_q5_k_rows(const ActT* w, int rows, int K, void* q, cudaStream_t stream);
 void dequant_q5_k_rows(const void* q, int rows, int K, ActT* out, cudaStream_t stream);
 
+// Bytes of device workspace router / router_hooked need for the non-cluster fallback (up to M = 8 tokens:
+// logits scratch and atomic completion counter). Zero once at allocation; the kernel resets its counter itself.
+// One workspace serves every stream-ordered router call of an execution owner and must outlive captured graphs.
+std::size_t router_workspace_bytes();
+
 // router: x bf16 [M, H]; w [128, H] fp32 (w_fp32) or bf16 holding BF16 values; bias fp32 [128];
 // idx int32 [M, 8] (descending score), wts fp32 [M, 8] = 8 s / (sum s + 1e-20).
+// workspace: at least router_workspace_bytes() bytes (16-byte aligned, zeroed once at allocation).
 void router(const ActT* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
-            bool pdl, cudaStream_t stream);
+            bool pdl, cudaStream_t stream, void* workspace, std::size_t workspace_bytes);
 
 // router_hooked: fused mech-interp / persona router path (ablate, slot-preserving force, route-replay,
 // slot-permute, read-only routing tap) reading hook descriptors from fixed device pointer `hook`.
+// workspace: at least router_workspace_bytes() bytes (16-byte aligned, zeroed once at allocation).
 void router_hooked(const ActT* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
-                   const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl, cudaStream_t stream);
+                   const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl, cudaStream_t stream,
+                   void* workspace, std::size_t workspace_bytes);
 
 // mix: ablated residual update + attention residual over block states + RMS norm (KERNELS.md).
 // Side copies: FP32 rows copied by the same launch (dst + m * dst_stride <- src + m * src_stride, `cols`
@@ -155,12 +164,20 @@ void residual_steer(float* y, int M, const persona::ResidualSteerSite* site, cud
 void tap_ffn_inp(const ActT* xm, int M, const persona::FfnInpTapVisit* tap, const std::int64_t* pos_dev, int pos0,
                  cudaStream_t stream);
 
+// Bytes of device workspace message_gates needs for the non-cluster fallback (up to G = 3, M = 8:
+// down-projection, gated channels, sum-of-squares partials, and 3 atomic completion counters). Zero once at
+// allocation; the kernel resets its counters itself. One workspace serves every stream-ordered message_gates
+// call of an execution owner and must outlive captured graphs.
+std::size_t message_gates_workspace_bytes();
+
 // message_gates (loop passes 1-2): h, msg fp32 [G, M, H] (G <= 3; h_shared: every gate reads h[0], i.e. h is
 // [M, H]); w_down bf16 [G, 64, 2H]; w_forget/w_gain [G, H, 64] fp32 (fg_fp32) or bf16; norm_w fp32 [G, H];
 // out_bf16 [G, M, H]; out_f32 [G, M, H] (gated, before the norm) or null.
+// workspace: at least message_gates_workspace_bytes() bytes (16-byte aligned, zeroed once at allocation).
 void message_gates(const float* h, bool h_shared, const float* msg, int G, int M, const ActT* w_down,
                    const void* w_forget, const void* w_gain, bool fg_fp32, const float* norm_w,
-                   ActT* out_bf16, float* out_f32, bool pdl, cudaStream_t stream);
+                   ActT* out_bf16, float* out_f32, bool pdl, cudaStream_t stream, void* workspace,
+                   std::size_t workspace_bytes);
 
 // embed: out[m] = float(bf16(rms_norm(float(table[token[m]])) * norm_w)), bit-exact with model.Model.embed.
 // token int64 [M] (device), table bf16 [V, H], norm_w fp32 [H], out fp32 [M, H].

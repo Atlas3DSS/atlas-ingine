@@ -1040,6 +1040,8 @@ class TpBatchDecoder {
                                          : nullptr;
     attn_ws_ = DeviceBuffer(bk::attn_workspace_bytes(max_batch));
     attn_ws_.fill(0);
+    gates_ws_ = DeviceBuffer(dense::message_gates_workspace_bytes());
+    gates_ws_.fill(0);
 
     segments_[0] = upload_ints(proj_layout(false, true));
     segments_[1] = upload_ints(proj_layout(false, false));
@@ -1224,7 +1226,7 @@ class TpBatchDecoder {
         if (use_gemv) {
           dense::message_gates(mixf_, !layer.full, msgs_, 3, B, bf16p(layer.qkv_gate_down),
                                layer.qkv_gate_forget16.data, layer.qkv_gate_gain16.data, false, f32p(layer.attn_norm3),
-                               xin_, nullptr, false, stream);
+                               xin_, nullptr, false, stream, gates_ws_.p, gates_ws_.bytes);
         } else {
           pk::GateRows rows;
           for (int g = 0; g < 3; ++g) rows.h[g] = mixf_ + (layer.full ? g : 0) * slab, rows.msg[g] = msgs_ + g * slab;
@@ -1353,7 +1355,7 @@ class TpBatchDecoder {
         if (use_gemv) {
           dense::message_gates(mixm_, false, msgs_ + 3 * slab, 1, B, bf16p(layer.mlp1_gate_down),
                                layer.mlp1_gate_forget16.data, layer.mlp1_gate_gain16.data, false,
-                               f32p(layer.mlp_norm1), xm_, nullptr, false, stream);
+                               f32p(layer.mlp_norm1), xm_, nullptr, false, stream, gates_ws_.p, gates_ws_.bytes);
         } else {
           pk::GateRows rows;
           rows.h[0] = mixm_, rows.msg[0] = msgs_ + 3 * slab;
@@ -1442,7 +1444,7 @@ class TpBatchDecoder {
   std::vector<DeviceBuffer> storage_;
   std::map<std::vector<const float*>, DeviceBuffer> tables_;
   std::array<DeviceBuffer, 2> segments_;
-  DeviceBuffer full_segments_, attn_ws_;
+  DeviceBuffer full_segments_, attn_ws_, gates_ws_;
   std::map<int, cudaGraphExec_t> graphs_;
   PinnedHostBuffer tokens_host_, slots_host_;
 
@@ -1840,12 +1842,16 @@ class TpDecoder {
   TpDecoder(const Weights& w, const Ablation& abl, State& st, int rank, ncclComm_t comm, TpWorkerPool::RankInfo& rinfo)
       : w_(w), abl_(abl), st_(st), rank_(rank), comm_(comm), rinfo_(rinfo),
         attn_ws_(attn::workspace_bytes(8)),
+        gates_ws_(dense::message_gates_workspace_bytes()),
+        router_ws_(dense::router_workspace_bytes()),
         moe_ws_(moe::kDp4aScratchBytes),
         wo_f32_(std::size_t(8) * H * sizeof(float)),
         moe_f32_(std::size_t(8) * H * sizeof(float)),
         local_logits_(std::size_t(8) * LOCAL_VOCAB_CHUNK * sizeof(float)),
         gathered_logits_(std::size_t(TP_SIZE) * 8 * LOCAL_VOCAB_CHUNK * sizeof(float)) {
     attn_ws_.fill(0);
+    gates_ws_.fill(0);
+    router_ws_.fill(0);
     wo_f32_.fill(0);
     moe_f32_.fill(0);
     segments_[0] = upload_ints(proj_layout(false, true));
@@ -1946,7 +1952,8 @@ class TpDecoder {
       if (msgs)
         dense::message_gates(f32p(b.mixf), !layer.full, f32p(b.msgs), 3, m,
                              static_cast<const ActT*>(layer.qkv_gate_down.data), layer.qkv_gate_forget16.data,
-                             layer.qkv_gate_gain16.data, false, f32p(layer.attn_norm3), bf16m(b.xin), nullptr, false, stream);
+                             layer.qkv_gate_gain16.data, false, f32p(layer.attn_norm3), bf16m(b.xin), nullptr, false,
+                             stream, gates_ws_.p, gates_ws_.bytes);
 
       // ---- Sharded attention
       const bool single = !layer.full && !msgs;
@@ -2020,10 +2027,11 @@ class TpDecoder {
       if (msgs)
         dense::message_gates(f32p(b.mixm), false, f32p(b.msgs) + 3 * slab, 1, m,
                              static_cast<const ActT*>(layer.mlp1_gate_down.data), layer.mlp1_gate_forget16.data,
-                             layer.mlp1_gate_gain16.data, false, f32p(layer.mlp_norm1), bf16m(b.xm), nullptr, false, stream);
+                             layer.mlp1_gate_gain16.data, false, f32p(layer.mlp_norm1), bf16m(b.xm), nullptr, false,
+                             stream, gates_ws_.p, gates_ws_.bytes);
 
       dense::router(bf16m(b.xm), m, layer.router_bf16.data, false, f32p(layer.router_bias),
-                    static_cast<int*>(b.idx.data), f32m(b.wts), false, stream);
+                    static_cast<int*>(b.idx.data), f32m(b.wts), false, stream, router_ws_.p, router_ws_.bytes);
 
       // ---- EP4 MoE + NCCL AllReduce + static_conv_decode
       const Experts& ex = layer.experts;
@@ -2078,7 +2086,7 @@ class TpDecoder {
   int rank_;
   ncclComm_t comm_;
   TpWorkerPool::RankInfo& rinfo_;
-  DeviceBuffer attn_ws_, moe_ws_, wo_f32_, moe_f32_, local_logits_, gathered_logits_;
+  DeviceBuffer attn_ws_, gates_ws_, router_ws_, moe_ws_, wo_f32_, moe_f32_, local_logits_, gathered_logits_;
   std::map<std::vector<const float*>, DeviceBuffer> tables_;
   std::array<DeviceBuffer, 2> segments_;
   DeviceBuffer full_segments_;

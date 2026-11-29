@@ -40,6 +40,8 @@
 #include "kernels/dense/reduce.cuh"
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <type_traits>
 
@@ -298,10 +300,18 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
   }
 }
 
-__device__ float g_gates_sm8x_gall[3 * 8 * RANK];
-__device__ float g_gates_sm8x_gated[3 * 8 * H];
-__device__ float g_gates_sm8x_ssall[3 * 16 * 8];
-__device__ int g_gates_sm8x_done[3] = {0, 0, 0};
+constexpr std::size_t align_up(std::size_t n, std::size_t a) { return (n + a - 1) & ~(a - 1); }
+
+constexpr std::size_t kGatesGallBytes = std::size_t(3) * 8 * RANK * sizeof(float);
+constexpr std::size_t kGatesGatedBytes = std::size_t(3) * 8 * H * sizeof(float);
+constexpr std::size_t kGatesSsallBytes = std::size_t(3) * 16 * 8 * sizeof(float);
+constexpr std::size_t kGatesDoneBytes = std::size_t(3) * sizeof(int);
+
+constexpr std::size_t kGatesGallOff = 0;
+constexpr std::size_t kGatesGatedOff = align_up(kGatesGallOff + kGatesGallBytes, 128);
+constexpr std::size_t kGatesSsallOff = align_up(kGatesGatedOff + kGatesGatedBytes, 128);
+constexpr std::size_t kGatesDoneOff = align_up(kGatesSsallOff + kGatesSsallBytes, 128);
+constexpr std::size_t kGatesWorkspaceBytes = align_up(kGatesDoneOff + kGatesDoneBytes, 128);
 
 struct GatesSm8xScratch {
   float* gall;   // [3][8][RANK]
@@ -310,12 +320,13 @@ struct GatesSm8xScratch {
   int* done;     // [3]
 };
 
-GatesSm8xScratch gates_sm8x_scratch() {
+GatesSm8xScratch gates_sm8x_scratch(void* workspace) {
+  auto* base = static_cast<std::uint8_t*>(workspace);
   GatesSm8xScratch s{};
-  CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&s.gall), g_gates_sm8x_gall));
-  CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&s.gated), g_gates_sm8x_gated));
-  CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&s.ssall), g_gates_sm8x_ssall));
-  CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&s.done), g_gates_sm8x_done));
+  s.gall = reinterpret_cast<float*>(base + kGatesGallOff);
+  s.gated = reinterpret_cast<float*>(base + kGatesGatedOff);
+  s.ssall = reinterpret_cast<float*>(base + kGatesSsallOff);
+  s.done = reinterpret_cast<int*>(base + kGatesDoneOff);
   return s;
 }
 
@@ -560,9 +571,9 @@ __global__ void __launch_bounds__(256) gates_sm8x_norm_kernel(const float* __res
 }
 
 template <int CL, bool FG32>
-void launch_gates_sm8x(int G, int M, const GateArgs& a, cudaStream_t stream) {
+void launch_gates_sm8x(int G, int M, const GateArgs& a, void* workspace, cudaStream_t stream) {
   using C = GateCfg<CL, FG32>;
-  const GatesSm8xScratch sc = gates_sm8x_scratch();
+  const GatesSm8xScratch sc = gates_sm8x_scratch(workspace);
   // Skip pointless 42-78 KiB SMEM weight staging at M = 1 (weights read once); for M > 1 stage if SMEM fits.
   const bool stage_fg = (M > 1) && (!FG32 || current_max_smem_optin() >= C::SMEM + 4096);
   auto go = [&](auto mc) {
@@ -680,16 +691,16 @@ bool gates_cluster_supported() {
 }
 
 template <int CL, bool FG32>
-void launch_gates(int G, int M, const GateArgs& a, bool pdl, cudaStream_t stream) {
+void launch_gates(int G, int M, const GateArgs& a, bool pdl, void* workspace, cudaStream_t stream) {
   if (current_sm_major() < 9 || force_no_cluster_gates(CL)) {
-    launch_gates_sm8x<CL, FG32>(G, M, a, stream);
+    launch_gates_sm8x<CL, FG32>(G, M, a, workspace, stream);
     return;
   }
   using C = GateCfg<CL, FG32>;
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
     if (!gates_cluster_supported<CL, FG32, MM>()) {
-      launch_gates_sm8x<CL, FG32>(G, MM, a, stream);
+      launch_gates_sm8x<CL, FG32>(G, MM, a, workspace, stream);
       return;
     }
     launch_ex(gates_kernel<CL, FG32, MM>, dim3(G * CL), C::NT, C::SMEM, CL, pdl, stream, a);
@@ -709,11 +720,18 @@ void launch_gates(int G, int M, const GateArgs& a, bool pdl, cudaStream_t stream
 
 }  // namespace
 
+std::size_t message_gates_workspace_bytes() { return kGatesWorkspaceBytes; }
+
 void message_gates(const float* h, bool h_shared, const float* msg, int G, int M, const ActT* w_down,
                    const void* w_forget, const void* w_gain, bool fg_fp32, const float* norm_w,
-                   ActT* out_bf16, float* out_f32, bool pdl, cudaStream_t stream) {
+                   ActT* out_bf16, float* out_f32, bool pdl, cudaStream_t stream, void* workspace,
+                   std::size_t workspace_bytes) {
   require(G >= 1 && G <= 3 && M >= 1 && M <= 8, "message_gates: G in 1..3, M in 1..8");
   require(h && msg && w_down && w_forget && w_gain && norm_w && out_bf16, "message_gates: null argument");
+  require(workspace != nullptr, "message_gates: null workspace");
+  require(workspace_bytes >= kGatesWorkspaceBytes,
+          "message_gates: workspace too small (need message_gates_workspace_bytes())");
+  require((reinterpret_cast<std::uintptr_t>(workspace) & 15u) == 0, "message_gates: workspace must be 16-byte aligned");
   GateArgs a;
   a.h = h;
   a.h_shared = h_shared;
@@ -727,8 +745,8 @@ void message_gates(const float* h, bool h_shared, const float* msg, int G, int M
   a.zero = 0;
   // 16-CTA clusters (non-portable, verified schedulable on the RTX 5090): the FP32 forget/gain slices of
   // an 8-CTA split would not fit in shared memory.
-  if (fg_fp32) launch_gates<16, true>(G, M, a, pdl, stream);
-  else launch_gates<16, false>(G, M, a, pdl, stream);
+  if (fg_fp32) launch_gates<16, true>(G, M, a, pdl, workspace, stream);
+  else launch_gates<16, false>(G, M, a, pdl, workspace, stream);
 }
 
 }  // namespace ingine::kernels::dense

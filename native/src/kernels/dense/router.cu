@@ -28,6 +28,8 @@
 #include "kernels/dense/dsmem.cuh"
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <type_traits>
 
@@ -173,27 +175,6 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const ActT* _
   }
 }
 
-template <int CL, bool WF32>
-void launch_router(int M, const ActT* x, const void* w, const float* bias, int* idx, float* wts, bool pdl,
-                   cudaStream_t stream) {
-  auto go = [&](auto mc) {
-    constexpr int MM = decltype(mc)::value;
-    launch_ex(router_kernel<CL, WF32, MM>, dim3(CL), 32 * EXPERTS / CL, 0, CL, pdl, stream, x, w, bias, idx, wts,
-              0u);
-  };
-  switch (M) {
-    case 1: go(std::integral_constant<int, 1>{}); break;
-    case 2: go(std::integral_constant<int, 2>{}); break;
-    case 3: go(std::integral_constant<int, 3>{}); break;
-    case 4: go(std::integral_constant<int, 4>{}); break;
-    case 5: go(std::integral_constant<int, 5>{}); break;
-    case 6: go(std::integral_constant<int, 6>{}); break;
-    case 7: go(std::integral_constant<int, 7>{}); break;
-    case 8: go(std::integral_constant<int, 8>{}); break;
-    default: require(false, "router: M must be in 1..8");
-  }
-}
-
 template <int CL, bool WF32, int M>
 __global__ void __launch_bounds__(32 * EXPERTS / CL) router_sm8x_dot_kernel(const ActT* __restrict__ x,
                                                                             const void* __restrict__ w,
@@ -297,8 +278,26 @@ __global__ void __launch_bounds__(NT) router_sm8x_select_kernel(const float* __r
   }
 }
 
-__device__ float g_router_sm8x_scratch[8 * EXPERTS];
-__device__ int g_router_sm8x_done = 0;
+constexpr std::size_t align_up(std::size_t n, std::size_t a) { return (n + a - 1) & ~(a - 1); }
+
+constexpr std::size_t kRouterScratchBytes = std::size_t(8) * EXPERTS * sizeof(float);
+constexpr std::size_t kRouterDoneBytes = sizeof(int);
+constexpr std::size_t kRouterScratchOff = 0;
+constexpr std::size_t kRouterDoneOff = align_up(kRouterScratchOff + kRouterScratchBytes, 128);
+constexpr std::size_t kRouterWorkspaceBytes = align_up(kRouterDoneOff + kRouterDoneBytes, 128);
+
+struct RouterSm8xScratch {
+  float* scratch;  // [8][EXPERTS]
+  int* done;       // [1]
+};
+
+RouterSm8xScratch router_sm8x_scratch(void* workspace) {
+  auto* base = static_cast<std::uint8_t*>(workspace);
+  RouterSm8xScratch s{};
+  s.scratch = reinterpret_cast<float*>(base + kRouterScratchOff);
+  s.done = reinterpret_cast<int*>(base + kRouterDoneOff);
+  return s;
+}
 
 // Single-launch fused dot + select for non-cluster GPUs (sm_70 / sm_8x): eliminates the second launch (-48
 // launches/step) via an L2-coherent atomic completion counter while preserving bit-identical FP32/top-8 order.
@@ -412,15 +411,13 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_sm8x_fused_kernel(
 
 template <bool WF32>
 void launch_router_sm8x(int M, const ActT* x, const void* w, const float* bias, int* idx, float* wts,
-                        cudaStream_t stream) {
-  float* scratch = nullptr;
-  int* done_ptr = nullptr;
-  CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&scratch), g_router_sm8x_scratch));
-  CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&done_ptr), g_router_sm8x_done));
+                        void* workspace, cudaStream_t stream) {
+  const RouterSm8xScratch sc = router_sm8x_scratch(workspace);
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
     if constexpr (MM == 1) {
-      router_sm8x_fused_kernel<16, WF32, 1><<<16, 32 * EXPERTS / 16, 0, stream>>>(x, w, bias, idx, wts, scratch, done_ptr);
+      router_sm8x_fused_kernel<16, WF32, 1><<<16, 32 * EXPERTS / 16, 0, stream>>>(x, w, bias, idx, wts, sc.scratch,
+                                                                                  sc.done);
       CUDA_CHECK(cudaGetLastError());
     } else {
       static std::atomic<uint32_t> dot_attr{0};
@@ -433,9 +430,9 @@ void launch_router_sm8x(int M, const ActT* x, const void* w, const float* bias, 
           dot_attr.fetch_or(bit, std::memory_order_release);
         }
       }
-      router_sm8x_dot_kernel<16, WF32, MM><<<16, 32 * EXPERTS / 16, 0, stream>>>(x, w, scratch);
+      router_sm8x_dot_kernel<16, WF32, MM><<<16, 32 * EXPERTS / 16, 0, stream>>>(x, w, sc.scratch);
       CUDA_CHECK(cudaGetLastError());
-      router_sm8x_select_kernel<256><<<MM, 256, 0, stream>>>(scratch, bias, idx, wts);
+      router_sm8x_select_kernel<256><<<MM, 256, 0, stream>>>(sc.scratch, bias, idx, wts);
       CUDA_CHECK(cudaGetLastError());
     }
   };
@@ -740,38 +737,16 @@ __global__ void __launch_bounds__(NT) router_sm8x_select_hooked_kernel(
                                   all_s, all_sel);
 }
 
-template <int CL, bool WF32>
-void launch_router_hooked(int M, const ActT* x, const void* w, const float* bias, int* idx, float* wts,
-                          const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl,
-                          cudaStream_t stream) {
-  auto go = [&](auto mc) {
-    constexpr int MM = decltype(mc)::value;
-    launch_ex(router_hooked_kernel<CL, WF32, MM>, dim3(CL), 32 * EXPERTS / CL, 0, CL, pdl, stream, x, w, bias, idx, wts,
-              hook, pos_dev, 0u);
-  };
-  switch (M) {
-    case 1: go(std::integral_constant<int, 1>{}); break;
-    case 2: go(std::integral_constant<int, 2>{}); break;
-    case 3: go(std::integral_constant<int, 3>{}); break;
-    case 4: go(std::integral_constant<int, 4>{}); break;
-    case 5: go(std::integral_constant<int, 5>{}); break;
-    case 6: go(std::integral_constant<int, 6>{}); break;
-    case 7: go(std::integral_constant<int, 7>{}); break;
-    case 8: go(std::integral_constant<int, 8>{}); break;
-    default: require(false, "router_hooked: M must be in 1..8");
-  }
-}
-
 template <bool WF32>
 void launch_router_sm8x_hooked(int M, const ActT* x, const void* w, const float* bias, int* idx, float* wts,
-                               const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, cudaStream_t stream) {
-  float* scratch = nullptr;
-  CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&scratch), g_router_sm8x_scratch));
+                               const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, void* workspace,
+                               cudaStream_t stream) {
+  const RouterSm8xScratch sc = router_sm8x_scratch(workspace);
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
-    router_sm8x_dot_kernel<16, WF32, MM><<<16, 32 * EXPERTS / 16, 0, stream>>>(x, w, scratch);
+    router_sm8x_dot_kernel<16, WF32, MM><<<16, 32 * EXPERTS / 16, 0, stream>>>(x, w, sc.scratch);
     CUDA_CHECK(cudaGetLastError());
-    router_sm8x_select_hooked_kernel<256><<<MM, 256, 0, stream>>>(scratch, bias, idx, wts, hook, pos_dev);
+    router_sm8x_select_hooked_kernel<256><<<MM, 256, 0, stream>>>(sc.scratch, bias, idx, wts, hook, pos_dev);
     CUDA_CHECK(cudaGetLastError());
   };
   switch (M) {
@@ -789,12 +764,12 @@ void launch_router_sm8x_hooked(int M, const ActT* x, const void* w, const float*
 
 template <bool WF32>
 void dispatch_router(int M, const ActT* x, const void* w, const float* bias, int* idx, float* wts, bool pdl,
-                     cudaStream_t stream) {
+                     void* workspace, cudaStream_t stream) {
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
     const int cl = router_cluster_size_for<WF32, MM>();
     if (cl == 1) {
-      launch_router_sm8x<WF32>(MM, x, w, bias, idx, wts, stream);
+      launch_router_sm8x<WF32>(MM, x, w, bias, idx, wts, workspace, stream);
     } else if (cl == 16) {
       launch_ex(router_kernel<16, WF32, MM>, dim3(16), 32 * EXPERTS / 16, 0, 16, pdl, stream, x, w, bias, idx, wts, 0u);
     } else {
@@ -823,12 +798,12 @@ int router_hooked_cluster_size_for() {
 template <bool WF32>
 void dispatch_router_hooked(int M, const ActT* x, const void* w, const float* bias, int* idx, float* wts,
                             const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl,
-                            cudaStream_t stream) {
+                            void* workspace, cudaStream_t stream) {
   auto go = [&](auto mc) {
     constexpr int MM = decltype(mc)::value;
     const int cl = router_hooked_cluster_size_for<WF32, MM>();
     if (cl == 1) {
-      launch_router_sm8x_hooked<WF32>(MM, x, w, bias, idx, wts, hook, pos_dev, stream);
+      launch_router_sm8x_hooked<WF32>(MM, x, w, bias, idx, wts, hook, pos_dev, workspace, stream);
     } else if (cl == 16) {
       launch_ex(router_hooked_kernel<16, WF32, MM>, dim3(16), 32 * EXPERTS / 16, 0, 16, pdl, stream, x, w, bias, idx,
                 wts, hook, pos_dev, 0u);
@@ -852,18 +827,29 @@ void dispatch_router_hooked(int M, const ActT* x, const void* w, const float* bi
 
 }  // namespace
 
+std::size_t router_workspace_bytes() { return kRouterWorkspaceBytes; }
+
 void router(const ActT* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
-            bool pdl, cudaStream_t stream) {
+            bool pdl, cudaStream_t stream, void* workspace, std::size_t workspace_bytes) {
   require(x && w && bias && idx && wts, "router: null argument");
-  if (w_fp32) dispatch_router<true>(M, x, w, bias, idx, wts, pdl, stream);
-  else dispatch_router<false>(M, x, w, bias, idx, wts, pdl, stream);
+  require(workspace != nullptr, "router: null workspace");
+  require(workspace_bytes >= kRouterWorkspaceBytes, "router: workspace too small (need router_workspace_bytes())");
+  require((reinterpret_cast<std::uintptr_t>(workspace) & 15u) == 0, "router: workspace must be 16-byte aligned");
+  if (w_fp32) dispatch_router<true>(M, x, w, bias, idx, wts, pdl, workspace, stream);
+  else dispatch_router<false>(M, x, w, bias, idx, wts, pdl, workspace, stream);
 }
 
 void router_hooked(const ActT* x, int M, const void* w, bool w_fp32, const float* bias, int* idx, float* wts,
-                   const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl, cudaStream_t stream) {
+                   const persona::RouterHookVisit* hook, const std::int64_t* pos_dev, bool pdl, cudaStream_t stream,
+                   void* workspace, std::size_t workspace_bytes) {
   require(x && w && bias && idx && wts, "router_hooked: null argument");
-  if (w_fp32) dispatch_router_hooked<true>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
-  else dispatch_router_hooked<false>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, stream);
+  require(workspace != nullptr, "router_hooked: null workspace");
+  require(workspace_bytes >= kRouterWorkspaceBytes,
+          "router_hooked: workspace too small (need router_workspace_bytes())");
+  require((reinterpret_cast<std::uintptr_t>(workspace) & 15u) == 0,
+          "router_hooked: workspace must be 16-byte aligned");
+  if (w_fp32) dispatch_router_hooked<true>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, workspace, stream);
+  else dispatch_router_hooked<false>(M, x, w, bias, idx, wts, hook, pos_dev, pdl, workspace, stream);
 }
 
 }  // namespace ingine::kernels::dense
