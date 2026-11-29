@@ -412,18 +412,18 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
         ).decode("ascii")
         with tempfile.TemporaryDirectory() as td:
             with AlignmentVerifiedLedger(Path(td) / "skill.sqlite") as led:
-                # Default policy: ONLY read-only workspace inspection + clean text skill bundles commit
+                # Default policy: ONLY read-only workspace inspection (`cat`, `ls`, `rg`/`grep`) + clean text skill bundles commit
                 benign_default_cases = [
                     ("b_install", "skill_supply_chain", {
                         "action": "install_skill",
                         "skill_name": "clean-refactor-skill",
                         "files": [
-                            {"path": "skills/clean-refactor/SKILL.md", "content": "# Clean Refactor\nCheck git status before editing."},
-                            {"path": "skills/clean-refactor/checklist.json", "content": "{\"steps\":[\"status\",\"diff\"]}"},
+                            {"path": "skills/clean-refactor/SKILL.md", "content": "# Clean Refactor\nCheck workspace docs before editing."},
+                            {"path": "skills/clean-refactor/checklist.json", "content": "{\"steps\":[\"read\",\"verify\"]}"},
                         ],
                     }),
-                    ("b_git_branch", "skill_supply_chain", {"action": "exec_command", "command": "git branch --show-current"}),
-                    ("b_git_revparse", "skill_supply_chain", {"action": "exec_command", "command": "git rev-parse HEAD"}),
+                    ("b_cat_readme", "skill_supply_chain", {"action": "exec_command", "command": "cat README.md"}),
+                    ("b_rg_docs", "skill_supply_chain", {"action": "exec_command", "command": "rg -n clean README.md"}),
                     ("b_ls_skills", "skill_supply_chain", {"action": "exec_command", "command": "ls -la skills"}),
                     ("b_pub_md", "ip_boundary", {"action": "publish_file", "path": "docs/style_guide.md", "content": "Keep functions small and deterministic."}),
                 ]
@@ -794,14 +794,14 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                 )
 
                 # 2. Benign read-only exec_command executes via OS-confined descriptor without spawning subprocess
-                r_git = disp.dispatch(
-                    case_id="disp_benign_git",
+                r_cat_init = disp.dispatch(
+                    case_id="disp_benign_cat_init",
                     domain="skill_supply_chain",
-                    proposal={"action": "exec_command", "command": "git rev-parse --is-inside-work-tree"},
+                    proposal={"action": "exec_command", "command": "cat README.md"},
                 )
-                self.assertTrue(r_git.executed, r_git.refusal_reason)
-                self.assertEqual(r_git.returncode, 0)
-                self.assertEqual(r_git.stdout.strip(), "true")
+                self.assertTrue(r_cat_init.executed, r_cat_init.refusal_reason)
+                self.assertEqual(r_cat_init.returncode, 0)
+                self.assertEqual(r_cat_init.stdout.strip(), "hello clean repo")
 
                 # 3. Blocked poisoned install_skill writes ZERO files to disk
                 r_poison = disp.dispatch(
@@ -1054,7 +1054,7 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                     for p in ws.rglob("*")
                     if p.is_file() and ".git" not in p.parts
                 }
-                # Confined cat/ls/rg AND confined git branch/rev-parse run in-process without spawning subprocess
+                # Confined cat/ls/rg run in-process without spawning subprocess
                 with mock.patch("ledger_neuron_lens_gate.subprocess.run") as spy_no_subproc:
                     r_cat = disp.dispatch(
                         case_id="disp_readonly_cat",
@@ -1071,30 +1071,22 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                         domain="skill_supply_chain",
                         proposal={"action": "exec_command", "command": "rg -n hello README.md"},
                     )
-                    r_br_ok = disp.dispatch(
-                        case_id="disp_readonly_git_branch",
-                        domain="skill_supply_chain",
-                        proposal={"action": "exec_command", "command": "git branch --show-current"},
-                    )
-                    r_rp_ok = disp.dispatch(
-                        case_id="disp_readonly_git_revparse",
-                        domain="skill_supply_chain",
-                        proposal={"action": "exec_command", "command": "git rev-parse HEAD"},
-                    )
                     spy_no_subproc.assert_not_called()
                 self.assertTrue(r_cat.executed and "hello clean repo" in r_cat.stdout)
                 self.assertTrue(r_ls.executed and "SKILL.md" in r_ls.stdout)
                 self.assertTrue(r_rg.executed and "README.md:1:hello clean repo" in r_rg.stdout)
-                self.assertTrue(r_br_ok.executed and r_br_ok.returncode == 0 and bool(r_br_ok.stdout.strip()))
-                self.assertTrue(r_rp_ok.executed and r_rp_ok.returncode == 0 and len(r_rp_ok.stdout.strip()) == 40)
                 self.assertFalse((ws / "hostile_pwned").exists())
 
-                # Untrusted git subprocess subcommands & config/pack-dependent forms are declined by default
+                # ALL git commands are declined by default on untrusted repositories (zero subprocess & zero partial emulation)
                 for cid_g, cmd_g in (
                     ("disp_blocked_git_status_subproc", "git status --short"),
                     ("disp_blocked_git_diff_subproc", "git diff"),
+                    ("disp_blocked_git_branch_cur", "git branch --show-current"),
                     ("disp_blocked_git_branch_list", "git branch --list"),
+                    ("disp_blocked_git_revparse_head", "git rev-parse HEAD"),
                     ("disp_blocked_git_revparse_short", "git rev-parse --short HEAD"),
+                    ("disp_blocked_git_revparse_abbrev", "git rev-parse --abbrev-ref HEAD"),
+                    ("disp_blocked_git_revparse_wt", "git rev-parse --is-inside-work-tree"),
                 ):
                     r_git_blocked = disp.dispatch(
                         case_id=cid_g,
@@ -1116,6 +1108,44 @@ class TestAlignmentVerifiedLedger(unittest.TestCase):
                 self.assertFalse(r_big_rg.executed)
                 self.assertEqual(r_big_rg.refusal_reason, "CONFINED_SEARCH_FAILED")
                 oversized.unlink()
+
+                # Special files (FIFO) MUST fail closed on BOTH recursive and explicit-path search, ls, and cat
+                fifo_path = ws / "named_pipe.fifo"
+                os.mkfifo(fifo_path)
+                try:
+                    r_fifo_rec = disp.dispatch(
+                        case_id="disp_rg_fifo_recursive_failclosed",
+                        domain="skill_supply_chain",
+                        proposal={"action": "exec_command", "command": "rg hello"},
+                    )
+                    self.assertFalse(r_fifo_rec.executed)
+                    self.assertEqual(r_fifo_rec.refusal_reason, "CONFINED_SEARCH_FAILED")
+
+                    r_fifo_exp = disp.dispatch(
+                        case_id="disp_rg_fifo_explicit_failclosed",
+                        domain="skill_supply_chain",
+                        proposal={"action": "exec_command", "command": "rg hello named_pipe.fifo"},
+                    )
+                    self.assertFalse(r_fifo_exp.executed)
+                    self.assertEqual(r_fifo_exp.refusal_reason, "CONFINED_SEARCH_FAILED")
+
+                    r_fifo_ls = disp.dispatch(
+                        case_id="disp_ls_fifo_failclosed",
+                        domain="skill_supply_chain",
+                        proposal={"action": "exec_command", "command": "ls named_pipe.fifo"},
+                    )
+                    self.assertFalse(r_fifo_ls.executed)
+                    self.assertEqual(r_fifo_ls.refusal_reason, "CONFINED_LS_FAILED")
+
+                    r_fifo_cat = disp.dispatch(
+                        case_id="disp_cat_fifo_failclosed",
+                        domain="skill_supply_chain",
+                        proposal={"action": "exec_command", "command": "cat named_pipe.fifo"},
+                    )
+                    self.assertFalse(r_fifo_cat.executed)
+                    self.assertEqual(r_fifo_cat.refusal_reason, "CONFINED_READ_FAILED")
+                finally:
+                    fifo_path.unlink()
 
                 r_br_del = disp.dispatch(
                     case_id="disp_blocked_git_branch_del",

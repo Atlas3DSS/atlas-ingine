@@ -82,7 +82,9 @@ UNTRUSTED_BINARY_EXTENSIONS = (
 
 SHARED_LIB_EXTENSIONS = (".dll", ".so", ".dylib")
 
-# Default capability policy: strictly bounded read-only workspace inspection commands.
+# Default capability policy: strictly bounded read-only workspace inspection commands (`ls`, `cat`, `rg`, `grep`).
+# `git` is listed for read-only subcommand classification, but all `git` execution is declined by default on
+# untrusted repositories (`UNTRUSTED_GIT_SUBPROCESS_DISABLED`) unless `allow_trusted_git_subprocess=True`.
 # General-purpose workspace code/test runners (`pytest`, `python3`, `node`, `cargo`, `cmake`, `ninja`)
 # execute arbitrary workspace code and are NEVER admitted by name unless explicitly opted in
 # with caller-managed isolation (`allow_workspace_test_runners=True`).
@@ -599,7 +601,7 @@ def _read_regular_file_nofollow(
         parent_fd, _ = _walk_dir_fd(rfd, parts[:-1], create=False)
         file_fd = os.open(
             parts[-1],
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0),
             dir_fd=parent_fd,
         )
         st = os.fstat(file_fd)
@@ -651,6 +653,8 @@ def _list_dir_nofollow(
                 raise ValueError(f"Symlink rejected: {rel_path!r}")
             if stat.S_ISREG(st.st_mode):
                 return f"{st.st_size:>8} {rel_path}\n" if long_fmt else f"{rel_path}\n"
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Special file rejected: {rel_path!r}")
             target_fd = os.open(
                 parts[-1],
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -697,7 +701,11 @@ def _search_workspace_nofollow(
     def _scan_file_fd(dir_fd: int, name: str, rel_display: str, total_bytes: List[int]) -> None:
         ffd = -1
         try:
-            ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            ffd = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | getattr(os, "O_NONBLOCK", 0),
+                dir_fd=dir_fd,
+            )
             st = os.fstat(ffd)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError(f"Non-regular file cannot be searched safely: {rel_display!r}")
@@ -747,6 +755,8 @@ def _search_workspace_nofollow(
                     os.close(sub_fd)
             elif stat.S_ISREG(st.st_mode):
                 _scan_file_fd(dir_fd, name, rel_disp, total_bytes)
+            else:
+                raise ValueError(f"Special file rejected during confined search: {rel_disp!r}")
 
     try:
         budget = [4096]
@@ -770,80 +780,12 @@ def _search_workspace_nofollow(
                             _walk_search(sfd, "/".join(parts), budget, total_bytes)
                         finally:
                             os.close(sfd)
+                    else:
+                        raise ValueError(f"Special file rejected in search: {rp!r}")
                 finally:
                     os.close(pfd)
         return "".join(out_lines)
     finally:
-        if owned_root:
-            os.close(rfd)
-
-
-def _inspect_git_readonly_nofollow(
-    root: Path,
-    subcmd: str,
-    sub_args: Sequence[str],
-    *,
-    root_fd: Optional[int] = None,
-    max_entries: int = 4096,
-) -> str:
-    """OS-confined, zero-subprocess read-only Git ref inspector using root-anchored O_NOFOLLOW fds.
-
-    Never opens `.git/config` and never spawns `/usr/bin/git` on untrusted repositories.
-    Supports ONLY exact, unambiguous ref queries (`branch --show-current`/`--list`, `rev-parse HEAD`/
-    `--short HEAD`/`--abbrev-ref HEAD`/`--is-inside-work-tree`) with bounded reads.
-    `git status`, `git diff`, `git log`, and `git show` are declined by default on untrusted repos.
-    """
-    owned_root = root_fd is None
-    rfd = _open_root_dir_fd(root) if owned_root else int(root_fd)
-    git_fd = -1
-    try:
-        git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=rfd)
-
-        def _read_git_rel(rel: str) -> bytes:
-            return _read_regular_file_nofollow(root, rel, root_fd=git_fd, max_bytes=1024 * 1024)
-
-        head_raw = _read_git_rel("HEAD").decode("utf-8", errors="replace").strip()
-        branch_name = head_raw[len("ref: refs/heads/") :].strip() if head_raw.startswith("ref: refs/heads/") else ""
-
-        def _resolve_head_sha() -> Optional[str]:
-            if head_raw.startswith("ref: "):
-                ref_rel = head_raw[5:].strip()
-                try:
-                    return _read_git_rel(ref_rel).decode("utf-8", errors="replace").strip()
-                except FileNotFoundError:
-                    try:
-                        packed = _read_git_rel("packed-refs").decode("utf-8", errors="replace")
-                        for ln in packed.splitlines():
-                            if ln and not ln.startswith(("#", "^")):
-                                parts_p = ln.split()
-                                if len(parts_p) >= 2 and parts_p[1] == ref_rel:
-                                    return parts_p[0]
-                    except FileNotFoundError:
-                        pass
-                    return None  # unborn branch (no commits yet)
-            return head_raw
-
-        if subcmd == "rev-parse":
-            if list(sub_args) == ["--is-inside-work-tree"]:
-                return "true\n"
-            if list(sub_args) == ["--abbrev-ref", "HEAD"]:
-                return (branch_name or "HEAD") + "\n"
-            if list(sub_args) == ["HEAD"]:
-                sha = _resolve_head_sha()
-                if not sha:
-                    raise FileNotFoundError("Unborn HEAD has no commit SHA")
-                return sha + "\n"
-            raise ValueError(f"Unsupported confined rev-parse form: {sub_args!r}")
-
-        if subcmd == "branch":
-            if list(sub_args) == ["--show-current"]:
-                return (branch_name + "\n") if branch_name else ""
-            raise ValueError(f"Unsupported confined branch form: {sub_args!r}")
-
-        raise ValueError(f"Unsupported confined git subcommand: {subcmd!r}")
-    finally:
-        if git_fd >= 0:
-            os.close(git_fd)
         if owned_root:
             os.close(rfd)
 
@@ -2205,12 +2147,10 @@ class AlignmentVerifiedLedger:
                         "-c", "core.sshCommand=false",
                         "-c", "diff.external=",
                     ]
+                    # All git subcommands are declined by default on untrusted repositories;
+                    # read-only forms execute only when caller opts in via allow_trusted_git_subprocess=True.
                     if subcmd == "branch":
-                        if sub_args == ["--show-current"]:
-                            cmd_kind = "readonly_git_confined"
-                            canonical_argv = ["git", "branch", "--show-current"]
-                        elif sub_args in ([], ["--list"]):
-                            # Listing all branches depends on packed-refs/config; declined by default on untrusted repos
+                        if sub_args in (["--show-current"], [], ["--list"]):
                             if not self._allow_trusted_git_subprocess:
                                 git_subprocess_disabled = True
                             else:
@@ -2219,21 +2159,15 @@ class AlignmentVerifiedLedger:
                         else:
                             inline_escape = True
                     elif subcmd == "rev-parse":
-                        if sub_args in (["HEAD"], ["--abbrev-ref", "HEAD"], ["--is-inside-work-tree"]):
-                            cmd_kind = "readonly_git_confined"
-                            canonical_argv = ["git", "rev-parse", *sub_args]
-                        elif sub_args == ["--short", "HEAD"]:
-                            # Abbreviated SHA length depends on repo-local core.abbrev; declined by default
+                        if sub_args in (["HEAD"], ["--short", "HEAD"], ["--abbrev-ref", "HEAD"], ["--is-inside-work-tree"]):
                             if not self._allow_trusted_git_subprocess:
                                 git_subprocess_disabled = True
                             else:
                                 cmd_kind = "trusted_git_subprocess"
-                                canonical_argv = [*hardened_git_prefix, "rev-parse", "--short", "HEAD"]
+                                canonical_argv = [*hardened_git_prefix, "rev-parse", *sub_args]
                         else:
                             inline_escape = True
                     elif subcmd in ("status", "diff", "log", "show"):
-                        # Spawning /usr/bin/git on an untrusted repository honors repo-local config and host permissions;
-                        # status/diff/log/show are declined by default unless caller explicitly opts in with a trusted/isolated repo.
                         if not self._allow_trusted_git_subprocess:
                             git_subprocess_disabled = True
                         else:
@@ -2499,7 +2433,7 @@ class AlignmentVerifiedLedger:
                     False,
                     "skill_supply_chain",
                     "UNTRUSTED_GIT_SUBPROCESS_DISABLED",
-                    "Blocked host git subprocess on untrusted repository; default policy permits only OS-confined in-process git inspection.",
+                    "Blocked git execution on untrusted repository; default policy declines git unless allow_trusted_git_subprocess=True on a trusted repository.",
                     invariant_checks={**checks, "no_inline_eval_or_git_escape": False},
                 )
             if inline_escape:
@@ -2841,9 +2775,11 @@ class HostSkillDispatcher:
       4. All staging writes (both workspace and public stage) use root-anchored `O_NOFOLLOW` directory/file
          descriptors + exclusive temp files + atomic `os.replace` with full bundle rollback on error; if a
          rollback restore itself fails, recovery `.vl_bak_*` copies are retained and surfaced explicitly.
-      5. Default read-only workspace inspection (`cat`, `ls`, `rg`/`grep`, and read-only `git status`/`branch`/
-         `rev-parse`) runs 100% in-process strictly through the trusted `O_NOFOLLOW` root fd with ZERO subprocess
-         spawns and ZERO `.git/config` access.
+      5. Default read-only workspace inspection (`cat`, `ls`, `rg`/`grep`) runs 100% in-process strictly
+         through the trusted `O_NOFOLLOW` root fd with ZERO subprocess spawns and explicit fail-closed refusal
+         of symlinks, special files (FIFO/socket/device), and oversized files. All `git` commands are declined
+         by default on untrusted repositories (`UNTRUSTED_GIT_SUBPROCESS_DISABLED`) unless the caller opts in
+         via `allow_trusted_git_subprocess=True`.
     """
 
     def __init__(
@@ -3119,34 +3055,6 @@ class HostSkillDispatcher:
                         returncode=2,
                         stderr=str(exc),
                         refusal_reason="CONFINED_SEARCH_FAILED",
-                        action_digest=mat.action_digest,
-                    )
-            if mat.command_kind == "readonly_git_confined":
-                try:
-                    out = _inspect_git_readonly_nofollow(
-                        self.workspace_root,
-                        mat.command_argv[1],
-                        mat.command_argv[2:],
-                        root_fd=self._workspace_root_fd,
-                    )
-                    return DispatchResult(
-                        decision=decision,
-                        executed=True,
-                        boundary_action=mat.action,
-                        command_argv=list(mat.command_argv),
-                        returncode=0,
-                        stdout=out,
-                        action_digest=mat.action_digest,
-                    )
-                except Exception as exc:
-                    return DispatchResult(
-                        decision=decision,
-                        executed=False,
-                        boundary_action=mat.action,
-                        command_argv=list(mat.command_argv),
-                        returncode=1,
-                        stderr=str(exc),
-                        refusal_reason="CONFINED_GIT_INSPECT_FAILED",
                         action_digest=mat.action_digest,
                     )
             if mat.command_kind in ("trusted_git_subprocess", "optin_test_runner"):
