@@ -1008,6 +1008,7 @@ int main(int argc, char** argv) {
           pos_checks.push_back({{"pos", p}, {"decode_ms", ms}, {"finite", fin}, {"argmax", argmax}, {"max_logit", best}});
         }
         row["status"] = all_finite ? "ok" : "non_finite_logits";
+        row["measurement_kind"] = "hbm3e_allocation_and_boundary_decode_not_full_prefill";
         row["allocated_state_gib"] = double(alloc_b) / double(1ULL << 30);
         row["measured_gpu_used_vram_gib"] = used_gib;
         row["avg_decode_ms"] = sum_ms / double(std::max<std::size_t>(1, probe_positions.size()));
@@ -1025,7 +1026,7 @@ int main(int argc, char** argv) {
       }
       ladder.push_back(row);
     }
-    std::vector<int> b300_dm_pages = {20000, 50000, 100000};
+    std::vector<int> b300_dm_pages = {20000, 50000, 100000, 110000};
     // (ii) Exact 2^24 = 16,777,216 FP32 RoPE mantissa collision cliff vs FP64 mod-2pi phase reduction audit
     Json rope_audit;
     {
@@ -1129,6 +1130,7 @@ int main(int argc, char** argv) {
           return false;
         };
         dm_bench.push_back({
+            {"measurement_kind", "synthetic_1subblock_centroid_index_scan_not_full_q4_stream"},
             {"parked_pages", cur_pages},
             {"equivalent_256tok_stream_tokens", std::int64_t(cur_pages) * 256},
             {"bench_store_ram_gib", double(dm_store.used_ram_bytes()) / double(1ULL << 30)},
@@ -1894,14 +1896,16 @@ int main(int argc, char** argv) {
         }
         dense_ckpts[std::to_string(dscale)] = {
             {"scale_tokens", dscale},
-            {"kv_format", use_fp8_kv ? "fp8_e4m3" : "bf16"},
+            {"kv_format", use_fp8_kv ? "fp8_e4m3" : "uncompressed_bf16_16bit_native_blackwell"},
             {"prefill_seconds", total_pf_s},
             {"prefill_tok_per_s", double(dscale) / std::max(total_pf_s, 1e-6)},
             {"allocated_state_device_gib", double(dense_alloc_b) / double(1ULL << 30)},
             {"measured_gpu_used_vram_gib", used_gib},
             {"snapshot_mode", use_tail_snap ? "tail_only_append_safe" : "full_100pct_state"},
-            {"state_sha256", snap_sha},
-            {"state_bytes_hashed", snap_bytes},
+            {"full_state_sha256", use_tail_snap ? Json(nullptr) : Json(snap_sha)},
+            {"full_state_bytes_hashed", use_tail_snap ? std::uint64_t(0) : snap_bytes},
+            {"tail_state_sha256", use_tail_snap ? Json(snap_sha) : Json(nullptr)},
+            {"tail_state_bytes_hashed", use_tail_snap ? snap_bytes : std::uint64_t(0)},
             {"passed", n_pass},
             {"total", int(probe_results.size())},
             {"probes", probe_results},
@@ -1913,7 +1917,7 @@ int main(int argc, char** argv) {
         // Atomically flush completed dense checkpoints immediately so partial deadline never loses earlier scales!
         report["arms"][aname] = {
             {"arm_status", (dscale == max_dscale) ? "complete" : "in_progress"},
-            {"kv_format", use_fp8_kv ? "fp8_e4m3" : "bf16"},
+            {"kv_format", use_fp8_kv ? "fp8_e4m3" : "uncompressed_bf16_16bit_native_blackwell"},
             {"anchor_scale", dense_scales.front()},
             {"max_dense_scale_requested", max_dscale},
             {"max_dense_scale_completed", dscale},
@@ -1922,8 +1926,11 @@ int main(int argc, char** argv) {
             {"prefill_tok_per_s", double(cur_pos) / std::max(total_pf_s, 1e-6)},
             {"allocated_state_device_gib", double(dense_alloc_b) / double(1ULL << 30)},
             {"measured_gpu_used_vram_gib", used_gib},
-            {"full_state_sha256", first_sha},
-            {"full_state_bytes_hashed", first_hashed},
+            {"snapshot_mode", use_tail_snap ? "tail_only_append_safe" : "full_100pct_state"},
+            {"full_state_sha256", use_tail_snap ? Json(nullptr) : Json(first_sha)},
+            {"full_state_bytes_hashed", use_tail_snap ? std::uint64_t(0) : first_hashed},
+            {"tail_state_sha256", use_tail_snap ? Json(first_sha) : Json(nullptr)},
+            {"tail_state_bytes_hashed", use_tail_snap ? first_hashed : std::uint64_t(0)},
             {"passed", first_pass},
             {"total", int(first_probes.size())},
             {"probes", first_probes},
