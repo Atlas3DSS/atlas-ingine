@@ -59,7 +59,7 @@ All figures below come from verified, SHA-256-pinned local or bounded cloud runs
 | **Prefill with pull request #63 (branch head `a22ac91`, since merged into `main` at `4182b84`; 9 GB EXL3)** | RTX PRO 6000: **`11,126 tok/s`** at 16,384 tokens and **`12,075 tok/s`** at 63,488 (`1.231×` and `1.277×` the previous build, `0` of `200,058` logits differ). Tesla V100: `2,933` and `2,394 tok/s` (`3.041×` and `2.674×`), with logits that differ from the previous build's | Parity harness, exact-length prompts, one timed run per side; BF16 KV on the RTX PRO 6000 and `--kv-fp8 --dense-fp8` on the Tesla V100, so these are not rows of the 64K table. The native checkpoint did not gain on the RTX PRO 6000 (`1.044×` at 16K, `0.960×` at 63K). | [Prefill Section](#prefill-after-pull-request-63-rtx-pro-6000-and-tesla-v100) |
 | **Six lengths to 5,000,000 tokens on eight cards, 2017 to 2025 (development build, not merged)** | **`1,050/1,080`** planted questions asked across 262K, 1M, 2M, 3M, 4M and 5M; four of the six cards that ran it `24/24` at 5,000,000 tokens; `18.82`–`19.20 GiB` of GPU memory in use at every length run on seven cards | Multi-hop `240/270`; every card has lengths below 5M that are not clean. The TITAN RTX stopped at its time limit after 3M and the RTX 4090 stopped when host memory ran out after 4M; the lengths above were not run. The rule defines clean lengths and sets no acceptance threshold. Only the 4M and 5M questions are unseen. One run per card, internal checks, no baseline arm. | [Ladder Section](#six-lengths-to-5000000-tokens-development-build-not-merged) · [Report](docs/FIVE_MILLION_SILICON_LADDER.md) |
 | **Thermal-sparse drafting (merged into `main` in PR #66 at `303703a`; measured on branch commit `e5b7ab6` before the merge)** | RTX PRO 6000, 9 GB EXL3 + DFlash2, BF16 KV: `9/9` thermal runs gave the same 128 tokens as stock drafting at 4K, 16K and 63K, with `+0.860` to `+1.309` more tokens per round | Speed is not settled: at 63K `204.83`, `211.41` and `265.08 tok/s` against `219.15` for stock, one run per cell on a card shared with another job. With the native checkpoint and FP8 KV on a rented B300, stock drafting did not match plain decoding and the thermal runs matched stock at 4K only. | [Drafting Section](#thermal-sparse-drafting-merged-in-pr-66-measured-before-the-merge) |
-| **Mean KLD against weight size, `Inkling-2-Mini` (14 packs and the BF16 reference, 1,048,576 tokens each)** | **3 Atlas packs on the 9-row frontier**: `NVFP4+MXFP8` `16.73 GiB` KLD **`0.00216`**; `EXL3 9G FP8-disk` `8.11 GiB` `0.02862`; `EXL3 8.4G` `7.63 GiB` `0.03929` | 5 external checkpoints are also on it: Dondon Q2_K_XS (`7.21 GiB`, `0.05085`), Dondon Q3_K_S (`9.07 GiB`, `0.02680`), Dondon Q3_K_M (`10.61 GiB`, `0.01500`), Unsloth UD-Q3_K_XL (`12.39 GiB`, `0.01022`), Unsloth UD-IQ4_XS (`14.18 GiB`, `0.00647`). No Atlas pack between `8.11` and `16.73 GiB` is on it. 13 checkpoints of the 20-checkpoint chart this follows are not scored; by its printed figures the three Chimachima kaiPTQ checkpoints would be on the frontier and one would replace EXL3 8.4G. With FP8 KV and FP8 dense layers, the settings used for published speeds, EXL3 8.4G and EXL3 9G FP8-disk score within `0.00004` of the BF16-KV figures shown, and EXL3 9G gives the same figures as FP8-disk (`0.02865`), 6.9 % above Dondon Q3_K_S. | [Report](docs/KLD_VS_WEIGHT_SIZE.md) · [Chart](docs/media/kld_vs_weight_size_991.png) |
+| **Mean KLD against weight size, `Inkling-2-Mini` (17 packs and the BF16 reference, 1,048,576 tokens each, three engines)** | **1 Atlas pack on the 7-row frontier**: `NVFP4+MXFP8` `16.73 GiB` KLD **`0.00216`**. Every Atlas pack below `16 GiB` is off it | 5 external checkpoints are on it: Chimachima Q2_K_XS (`7.21 GiB`, `0.02820`), Dondon Q3_K_S (`9.07 GiB`, `0.02680`), Chimachima Q3_K_S (`9.07 GiB`, `0.01470`), Chimachima Q3_K_M (`10.87 GiB`, `0.00902`), Unsloth UD-IQ4_XS (`14.18 GiB`, `0.00647`). The three Chimachima kaiPTQ packs ran in kaiLLM and take the frontier below `11 GiB`: Chimachima Q2_K_XS has 28 % lower KLD than the larger EXL3 8.4G and matches EXL3 9G FP8-disk (`0.02865`, t = 0.28) at `0.90 GiB` less. kaiLLM figures carry a chunking uncertainty of `0.0026` to `0.0034` and an engine difference that is not bounded; 10 checkpoints of the 20-checkpoint chart this follows are not scored. | [Report](docs/KLD_VS_WEIGHT_SIZE.md) · [Chart](docs/media/kld_vs_weight_size_991.png) · [All 22 rows](#inkling-2-mini-packs-mean-kld-against-weight-size-all-22-rows) |
 | **25 Physical NVIDIA GPUs (`6 GB`–`48 GB`, 9 GB EXL3)** | **`25/25`** passed 16K decode, **`23/25`** passed 64K decode, `2/2` attempted passed 1M needles (`RTX 4070 Ti SUPER`, `RTX 3060`) | Physical `nvidia-smi` capacities (`6,138–49,152 MiB`); includes 8 GB drafting inversion and 2 failed 64K cards (`GTX 1080 Ti`, `GTX 1660`). | [25-GPU Table](#physical-gpu-measurements-with-the-9-gb-checkpoint) · [Full Report](docs/consumer_gpu_911_benchmarks.md) · [Website](https://monkeyalignment.com/benchmarks/engine.html#consumer-gpu-sweep) |
 | **`Qwen3.8-Flash-Next 177B` (`qwen4exp`) — PRO 6000 `AllResident`** | Dev branch `feat/qwen924-speed` (`815c682`, pending merge): `atlas-56g` **`106.60`** plain / **`169.97 tok/s`** lossless MTP+lookup (`256/256` exact); `atlas-70g` **`105.19`** plain / **`142.70 tok/s`** (`128/128` exact) | Compare `main` V100 SM70 `TieredExpertCache` offload: `6.29` (`atlas-70g`) / `6.12 tok/s` (`atlas-56g`). `atlas-56g` fits all experts + all 81 PLE shards in 96 GB VRAM. | [177B Packs](#qwen38-flash-next-177b-qwen4exp-qwen-community-license-10) · [HF Collection](https://huggingface.co/collections/Atlas3D/qwen38-flash-next-177b-atlas-3d-6b08ed57d62742b964d01f70) |
 | **`Qwen3.8-27B` + DFlash2 — PRO 6000 (`sm_120a`)** | Dev branch `feat/qwen924-speed` (pending merge): `NVFP4` **`186.48 tok/s`** coding (`3.04×`, `spec_greedy`) / **`109.66 tok/s`** chat (`1.79×`); `atlas-14g` (`13.43 GiB` peak) **`151.30`–`165.53 tok/s`** coding / **`100.93 tok/s`** chat | Plain `NVFP4`: `61.34 tok/s`; `atlas-14g` Rocket V6.3 plain: `67.34 tok/s` (`KLD 0.1224`, `cos 0.9746`, `top-1 84.4%`). On V100 `main`, DFlash2 chat is slower than plain (`0.88–0.91×`). | [Qwen3.8-27B Packs](#qwen38-27b-text-only-elastic-packs-apache-20) · [HF Collection](https://huggingface.co/collections/Atlas3D/qwen38-27b-atlas-3d-12-gb-to-24-gb-6b08ed57e702a2206df7dac7) |
@@ -178,6 +178,48 @@ Browse checkpoints and Plato's Key packs by collection on Hugging Face:
 | **EXL3 9 GB (FP8-prebaked)** | Native EXL3 + FP8 (`~9 GB`) | **`6 GB–24 GB` 1M-context** (`--kv-q4`, `0.000000` KL vs `--dense-fp8`) | [Atlas3D/Inkling-2-Mini-atlas-exl3-9g-fp8-ingine](https://huggingface.co/Atlas3D/Inkling-2-Mini-atlas-exl3-9g-fp8-ingine) |
 | **EXL3 9 GB (BF16 dense)** | Native EXL3 + BF16 (`~9 GB`) | `6 GB–24 GB` cards (unquantized dense projections) | [Atlas3D/Inkling-2-Mini-atlas-exl3-9g-ingine](https://huggingface.co/Atlas3D/Inkling-2-Mini-atlas-exl3-9g-ingine) |
 | **Atlas Elastic GGUF** | GGUF (`llama.cpp` / `atlas-engine`) | `llama.cpp` / [Atlas3DSS/atlas-engine](https://github.com/Atlas3DSS/atlas-engine) serving | [Atlas3D/Inkling-2-Mini-Atlas-Elastic-GGUF](https://huggingface.co/Atlas3D/Inkling-2-Mini-Atlas-Elastic-GGUF) |
+
+### Inkling-2-Mini packs: mean KLD against weight size (all 22 rows)
+
+Reading notes, open gaps and limits: [docs/KLD_VS_WEIGHT_SIZE.md](docs/KLD_VS_WEIGHT_SIZE.md). Bold rows are on the frontier. Size is tensor bytes in the files, without and with input embeddings. The Chimachima rows ran in kaiLLM, the other GGUF rows in llama.cpp; all were scored against one llama.cpp BF16 reference.
+
+| # | Pack | Engine | GiB | With embeddings | Mean KLD | Text | Code |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 1 | **BF16 reference** | llama.cpp | 47.77 | 48.63 | 0.00000 |  |  |
+| 2 | **Atlas NVFP4+MXFP8 · BF16 KV** | atlas-ingine | 16.73 | 17.59 | 0.00216 | 0.0017 | 0.0026 |
+| 3 | Atlas NVFP4+MXFP8 · FP8 KV + dense | atlas-ingine | 16.73 | 17.59 | 0.00388 | 0.0038 | 0.0039 |
+| 4 | **Unsloth UD-IQ4_XS** | llama.cpp | 14.18 | 14.64 | 0.00647 | 0.0079 | 0.0051 |
+| 5 | **Chimachima kaiPTQ Q3_K_M** | kaiLLM | 10.87 | 11.16 | 0.00902 | 0.0120 | 0.0060 |
+| 6 | Unsloth UD-Q3_K_XL | llama.cpp | 12.39 | 12.68 | 0.01022 | 0.0142 | 0.0062 |
+| 7 | **Chimachima kaiPTQ Q3_K_S** | kaiLLM | 9.07 | 9.30 | 0.01470 | 0.0206 | 0.0088 |
+| 8 | Dondon Q3_K_M | llama.cpp | 10.61 | 10.85 | 0.01500 | 0.0215 | 0.0085 |
+| 9 | **Dondon Q3_K_S** | llama.cpp | 9.07 | 9.30 | 0.02680 | 0.0412 | 0.0124 |
+| 10 | Atlas EXL3 9G · BF16 KV | atlas-ingine | 9.14 | 9.39 | 0.02789 | 0.0432 | 0.0126 |
+| 11 | **Chimachima kaiPTQ Q2_K_XS** | kaiLLM | 7.21 | 7.44 | 0.02820 | 0.0412 | 0.0152 |
+| 12 | Atlas EXL3 9G FP8-disk · BF16 KV | atlas-ingine | 8.11 | 8.35 | 0.02862 | 0.0443 | 0.0129 |
+| 13 | Atlas EXL3 9G FP8-disk · FP8 KV + dense | atlas-ingine | 8.11 | 8.35 | 0.02865 | 0.0443 | 0.0130 |
+| 14 | Atlas EXL3 9G · FP8 KV + dense | atlas-ingine | 9.14 | 9.39 | 0.02865 | 0.0443 | 0.0130 |
+| 15 | Atlas Elastic 12G | atlas-ingine | 11.63 | 12.49 | 0.03038 | 0.0468 | 0.0139 |
+| 16 | Unsloth UD-Q2_K_XL | llama.cpp | 8.27 | 8.50 | 0.03897 | 0.0600 | 0.0179 |
+| 17 | Atlas EXL3 8.4G · BF16 KV | atlas-ingine | 7.63 | 7.88 | 0.03929 | 0.0625 | 0.0160 |
+| 18 | Atlas EXL3 8.4G · FP8 KV + dense | atlas-ingine | 7.63 | 7.88 | 0.03930 | 0.0625 | 0.0161 |
+| 19 | Atlas Elastic 8G (GGUF) | llama.cpp | 9.32 | 9.67 | 0.04447 | 0.0684 | 0.0206 |
+| 20 | Atlas Elastic 10.5G | atlas-ingine | 9.53 | 9.77 | 0.04726 | 0.0738 | 0.0207 |
+| 21 | Dondon Q2_K_XS | llama.cpp | 7.21 | 7.44 | 0.05085 | 0.0792 | 0.0225 |
+| 22 | Atlas Elastic 10G | atlas-ingine | 9.73 | 10.59 | 0.08414 | 0.1301 | 0.0382 |
+
+Pairs the 16 samples do not rank (mean difference inside its 95 % interval; Atlas packs with FP8 KV and FP8 dense layers):
+
+| Pair | Lower mean KLD | Difference | Standard error | t | Smaller file |
+|---|---|---:|---:|---:|---|
+| EXL3 9G FP8-disk and Chimachima Q2_K_XS | Chimachima Q2_K_XS | 0.00046 | 0.00163 | 0.28 | Chimachima Q2_K_XS, by 0.90 GiB |
+| EXL3 8.4G and Unsloth UD-Q2_K_XL | Unsloth UD-Q2_K_XL | 0.00033 | 0.00096 | 0.35 | EXL3 8.4G, by 0.64 GiB |
+| Elastic 12G and Chimachima Q2_K_XS | Chimachima Q2_K_XS | 0.00218 | 0.00199 | 1.10 | Chimachima Q2_K_XS, by 4.42 GiB |
+| Dondon Q3_K_S and Chimachima Q2_K_XS | Dondon Q3_K_S | 0.00140 | 0.00139 | 1.01 | Chimachima Q2_K_XS, by 1.86 GiB |
+| Dondon Q3_K_M and Chimachima Q3_K_S | Chimachima Q3_K_S | 0.00030 | 0.00135 | 0.22 | Chimachima Q3_K_S, by 1.54 GiB |
+| Unsloth UD-Q3_K_XL and Chimachima Q3_K_M | Chimachima Q3_K_M | 0.00121 | 0.00082 | 1.47 | Chimachima Q3_K_M, by 1.52 GiB |
+
+Corpus sha256 `1e957d6233fd`, summary `378dc1f59967`, per-sample files `771e4808dc86` and `4cc7ef01b8de`, Chimachima file `04e837349267`, kaiLLM checks `f9fc37b56a08`, kaiLLM commit `4457c4bed989`.
 
 ### Qwen3.8-27B (Text-Only Elastic Packs, Apache-2.0)
 
