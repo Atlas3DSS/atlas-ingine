@@ -1,0 +1,146 @@
+{
+  "series_a": {
+    "source": "atlas-ingine/docs/FIVE_MILLION_SILICON_LADDER.md",
+    "sha256": "ac640b5994699c2c1911ede40305091f25f6e5065313eb2cedfbcae79da2a459",
+    "quotes": [
+      "four of the six cards that ran it answer 24 of 24; the A100 and the RTX 3090 answer 23 each",
+      "1,050 of 1,080 asked (45 of 48 card-lengths were run)"
+    ]
+  },
+  "series_c": {
+    "status": "re-graded with the frozen scorer; not yet in README_AGENTS.md",
+    "sealed_pack_sha256": "a108ccc213de297d2897a8b81857e4e1f4392d9f7485c5ab69d74405eb9887d8",
+    "build_commit": "ab6a10c0e85e3da298923a3197de5f94604b11cd",
+    "rows": [
+      {
+        "card": "Tesla V100",
+        "six_scores": [
+          24,
+          23,
+          23,
+          24,
+          24,
+          24
+        ],
+        "score_at_5m": 24,
+        "total_of_144": 142,
+        "regrade_file": "verdict_auditor/ladder_1033/series_c/sealed6/v100_sealed6_C.regrade.json",
+        "regrade_sha256": "ab13eeece3b6cccf40859c2a2f473191a755e1130f3cfb447e760eb3e0b4da3c",
+        "eval_json_sha256": "297f427b6f49fa17468fcc8dd49d6b3ab6450f0591ade7e602172557bc0be6f7"
+      },
+      {
+        "card": "RTX 5090",
+        "six_scores": [
+          24,
+          24,
+          22,
+          24,
+          23,
+          24
+        ],
+        "score_at_5m": 24,
+        "total_of_144": 141,
+        "regrade_file": "verdict_auditor/ladder_1033/series_c/wave1/rtx_5090_sm120a_sealed6.regrade.json",
+        "regrade_sha256": "6387119b8955c34b6636c9f63ef025163f04f38f4581c83b4106e1e37b639eef",
+        "eval_json_sha256": "d09309d6053c9cd31753235dc84967c65775cd4a501f8b64b3195f67608aeb0b"
+      },
+      {
+        "card": "RTX PRO 6000 workstation card",
+        "six_scores": [
+          24,
+          24,
+          22,
+          24,
+          23,
+          24
+        ],
+        "score_at_5m": 24,
+        "total_of_144": 141,
+        "regrade_file": "verdict_auditor/ladder_1033/series_c/wave1/rtx_pro_6000_ws_sm120a_sealed6.regrade.json",
+        "regrade_sha256": "f608131e52b9b578a939a67ce750b0f37590bfa96b34336e4c6db8dd18570be1",
+        "eval_json_sha256": "bdc3d49abb7d430f385c66e5e5be1386aaeefa8615f9a9d2afd968e9d365e103"
+      },
+      {
+        "card": "RTX 6000 Ada",
+        "six_scores": [
+          24,
+          23,
+          24,
+          23,
+          23,
+          24
+        ],
+        "score_at_5m": 24,
+        "total_of_144": 141,
+        "regrade_file": "verdict_auditor/ladder_1033/series_c/wave1/rtx_6000_ada_sm89_sealed6.regrade.json",
+        "regrade_sha256": "960e4d9781f55d4615af3f8d1f45e646553efb5dd0c598f6c3f5b4f69770d31a",
+        "eval_json_sha256": "f41ca2e05f77df013d027fc606f2e343dad18f72a542207b71b6ae79e27907e0"
+      },
+      {
+        "card": "RTX 3090",
+        "six_scores": [
+          24,
+          23,
+          22,
+          24,
+          24,
+          23
+        ],
+        "score_at_5m": 23,
+        "total_of_144": 140,
+        "regrade_file": "verdict_auditor/ladder_1033/series_c/wave1/rtx_3090_sm86_sealed6.regrade.json",
+        "regrade_sha256": "380c3f3420f029813bfa3691d40ce0dc9df67eaebfa218b6b6740ffa63b49a96",
+        "eval_json_sha256": "d7f578abb6298d5a8e6eaae3e68aa8c32a7e69954e3e3ce0f03415eca7695867"
+      },
+      {
+        "card": "RTX 4090",
+        "six_scores": [
+          24,
+          24,
+          22,
+          24,
+          24,
+          24
+        ],
+        "score_at_5m": 24,
+        "total_of_144": 142,
+        "regrade_file": "verdict_auditor/ladder_1033/series_c/wave1/rtx_4090_sm89_sealed6.regrade.json",
+        "regrade_sha256": "902932036d87135f82fff3d108cd5eddf4ebf0a9cb4757e69c5981cc96b5da51",
+        "eval_json_sha256": "14eb20d0d53e6a8741b5daa878541af5a3301503187f221fbaeaae80a52157a0"
+      },
+      {
+        "card": "A100",
+        "six_scores": [
+          24,
+          24,
+          22,
+          24,
+          23,
+          24
+        ],
+        "score_at_5m": 24,
+        "total_of_144": 141,
+        "regrade_file": "verdict_auditor/ladder_1033/series_c/wave1/a100_sm80_sealed6.regrade.json",
+        "regrade_sha256": "9387933f36cd68c8da1103a22249c0c19327abe7ad481c660a1d4b1d384099ec",
+        "eval_json_sha256": "ae91135ab889e99e254d90275824e39258f6c9ac7d6116e381c47729d822e4ec"
+      }
+    ],
+    "not_yet_regraded": [],
+    "cards_24_at_5m": 6,
+    "cards_regraded": 7,
+    "totals_of_144": [
+      140,
+      142
+    ]
+  },
+  "on_screen": {
+    "heat_note": "Thermal KV speeds are from the first 5M run. Its pass rule was not met (22 of 24, repulsor configuration); a later run answered 24 of 24 at 5M on 4 of 6 ladder cards. Details on the last card. Development build, not merged.",
+    "caveat_head": "Answers at 5,000,000 tokens: three runs.",
+    "caveat_body": [
+      "The speeds in this video are from the first run (four lengths). Its pass rule, set beforehand for the repulsor configuration, was not met: 22 of 24 on each card; the ledger-only configuration timed here answered 23 and 22 of 24.",
+      "The later eight-card ladder (newer development build, same ledger-only configuration) answered 24 of 24 at 5M on 4 of the 6 cards that reached 5M and 23 on the other two; 1,050 of 1,080 over all lengths.",
+      "The latest build on new questions: 24 of 24 at 5M on 6 of 7 cards re-graded so far; 140 to 142 of 144 over six lengths; no card clean at every length; not yet in the README."
+    ],
+    "series_c_source_note": "Source for the latest-build line: Series C re-grade files (sealed question set a108ccc2, build ab6a10c0), not README_AGENTS.md."
+  }
+}

@@ -1,0 +1,2962 @@
+{
+  "section": "01_thermal_memory",
+  "improvement": "retaining & recovering evidence beyond active GPU working set",
+  "built_utc": "2026-11-29T17:20:42Z",
+  "sources": [
+    {
+      "id": "S1",
+      "path": "README_AGENTS.md",
+      "sha256": "006cb941d322f4e72b9c3f1a10403342e18396131905939e04e8c6a5f8ebb3e7",
+      "attestation": null,
+      "what": "engine README, results text",
+      "commit": "df3509471bacbd01ffe0764a6003e9bb81fbd164"
+    },
+    {
+      "id": "S2",
+      "path": "docs/FIVE_MILLION_SILICON_LADDER.md",
+      "sha256": "ac640b5994699c2c1911ede40305091f25f6e5065313eb2cedfbcae79da2a459",
+      "attestation": null,
+      "what": "Series A ladder report",
+      "commit": "df3509471bacbd01ffe0764a6003e9bb81fbd164"
+    },
+    {
+      "id": "S3",
+      "path": "<results>/ten_year_2m_1033/scoreboard.json",
+      "sha256": "968119966c252bd0c5f51460d2c3eb88263314bd01b23c96d962f92b57e14995",
+      "attestation": null,
+      "what": "Series A scoreboard, per-card receipts",
+      "commit": "002edc0ba1a3b88ee6c555bb042ee95137bb46c6"
+    },
+    {
+      "id": "S4",
+      "path": "<results>/ten_year_2m_1033/local_results/v100_sm70_ladder_arm3/arm3_3m4m_ceiling_eval.json",
+      "sha256": "af2293cb547ac99d31d8804d848fc782d3eed975e10a554b11fc115686a46055",
+      "attestation": null,
+      "what": "Series A result, Tesla V100",
+      "commit": "002edc0ba1a3"
+    },
+    {
+      "id": "S5",
+      "path": "<results>/ten_year_2m_1033/vast_results/titan_rtx_sm75_arm3_6scale_63133307/eval_1033_ladder.json",
+      "sha256": "3e584c0a699469365b718fef6b7d23c591fecc5beddab9d0c81e91e6b021170a",
+      "attestation": null,
+      "what": "Series A result, TITAN RTX",
+      "commit": "002edc0ba1a3"
+    },
+    {
+      "id": "S6",
+      "path": "<results>/ten_year_2m_1033/vast_results/a100_sm80_arm3_6scale_63133055/eval_1033_ladder.json",
+      "sha256": "2781ed2819c33aad65140681a8b771fdf995eed75dfb093eb96a118887b01732",
+      "attestation": null,
+      "what": "Series A result, A100",
+      "commit": "002edc0ba1a3"
+    },
+    {
+      "id": "S7",
+      "path": "<results>/ten_year_2m_1033/vast_results/rtx3090_sm86_arm3_6scale_63132713/eval_1033_ladder.json",
+      "sha256": "fe2ca1b080db735d4e0bc7ed06d727a642a56761b22257619800459cd52fa0f5",
+      "attestation": null,
+      "what": "Series A result, RTX 3090",
+      "commit": "002edc0ba1a3"
+    },
+    {
+      "id": "S8",
+      "path": "<results>/ten_year_2m_1033/local_results/rtx4090_host-c_attempt2_swap_stall/eval_1033_ladder.json",
+      "sha256": "e0a4c05ea77eeaed05fc2d7e7ab04efb168fe95ca9a8251231be7563f94fa3c7",
+      "attestation": null,
+      "what": "Series A result, RTX 4090",
+      "commit": "002edc0ba1a3"
+    },
+    {
+      "id": "S9",
+      "path": "<results>/ten_year_2m_1033/vast_results/h100_sxm_sm90a_arm3_6scale_63132040/eval_1033_ladder.json",
+      "sha256": "73f74a68b7ff0d0a84a1e56c2cc7c85c951115cd7bb8c37b183fafe10720750b",
+      "attestation": null,
+      "what": "Series A result, H100",
+      "commit": "002edc0ba1a3"
+    },
+    {
+      "id": "S10",
+      "path": "<results>/ten_year_2m_1033/vast_results/rtx5090_sm120a_arm3_6scale_63131979/eval_1033_ladder.json",
+      "sha256": "418944374d68bd2079b271165be17c445054687a6c76612279e774f13f7b26bf",
+      "attestation": null,
+      "what": "Series A result, RTX 5090",
+      "commit": "002edc0ba1a3"
+    },
+    {
+      "id": "S11",
+      "path": "<results>/ten_year_2m_1033/vast_results/pro6000_sm120a_arm3_6scale_63131990/eval_1033_ladder.json",
+      "sha256": "afd0f434686695c1a9bcc642baaa27f08621e77540e2b4c87d9c6b1c2ff1e4ae",
+      "attestation": null,
+      "what": "Series A result, RTX PRO 6000",
+      "commit": "002edc0ba1a3"
+    },
+    {
+      "id": "S12",
+      "path": "<results>/ten_year_2m_1033/series_c_attempt_ledger.json",
+      "sha256": "6e9ab2ee36cdae9a81344ede4d2b7f92b46c9d375dd08ad381d9fe5b47ba88e5",
+      "attestation": null,
+      "what": "Series C attempt ledger (live file)",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S13",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/v100_sealed6_C.regrade.json",
+      "sha256": "ab13eeece3b6cccf40859c2a2f473191a755e1130f3cfb447e760eb3e0b4da3c",
+      "attestation": null,
+      "what": "Series C sealed re-grade, Tesla V100",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S14",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/v100_dev_C.regrade.json",
+      "sha256": "c51782a34d49af9af39acde22ceed636cc85be698a1198b309ae0e08c66b39ae",
+      "attestation": null,
+      "what": "Series C development-set re-grade, Tesla V100",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S15",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/a100_sm80_sealed6.regrade.json",
+      "sha256": "9387933f36cd68c8da1103a22249c0c19327abe7ad481c660a1d4b1d384099ec",
+      "attestation": null,
+      "what": "Series C sealed re-grade, A100",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S16",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/a100_sm80_dev.regrade.json",
+      "sha256": "9b661e05eeaf8fead4968f130ac7d08859b9e346d7280876c1929026cc731746",
+      "attestation": null,
+      "what": "Series C development-set re-grade, A100",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S17",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_3090_sm86_sealed6.regrade.json",
+      "sha256": "380c3f3420f029813bfa3691d40ce0dc9df67eaebfa218b6b6740ffa63b49a96",
+      "attestation": null,
+      "what": "Series C sealed re-grade, RTX 3090",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S18",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_3090_sm86_dev.regrade.json",
+      "sha256": "1c0b65374785060eaf6a99f01484e616fa11f10c0bb15b3fd908c7f479f7b965",
+      "attestation": null,
+      "what": "Series C development-set re-grade, RTX 3090",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S19",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_4090_sm89_sealed6.regrade.json",
+      "sha256": "902932036d87135f82fff3d108cd5eddf4ebf0a9cb4757e69c5981cc96b5da51",
+      "attestation": null,
+      "what": "Series C sealed re-grade, RTX 4090",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S20",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_4090_sm89_dev.regrade.json",
+      "sha256": "23cddbcbd730f33cd828b210599f5285806707830352ff47791f35d07c2e3ce3",
+      "attestation": null,
+      "what": "Series C development-set re-grade, RTX 4090",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S21",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_6000_ada_sm89_sealed6.regrade.json",
+      "sha256": "960e4d9781f55d4615af3f8d1f45e646553efb5dd0c598f6c3f5b4f69770d31a",
+      "attestation": null,
+      "what": "Series C sealed re-grade, RTX 6000 Ada",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S22",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_6000_ada_sm89_dev.regrade.json",
+      "sha256": "823c4fe09cde8b68c673ac634f26dce81add4d2e02ab3edad3749e0040de959f",
+      "attestation": null,
+      "what": "Series C development-set re-grade, RTX 6000 Ada",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S23",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_5090_sm120a_sealed6.regrade.json",
+      "sha256": "6387119b8955c34b6636c9f63ef025163f04f38f4581c83b4106e1e37b639eef",
+      "attestation": null,
+      "what": "Series C sealed re-grade, RTX 5090",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S24",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_5090_sm120a_dev.regrade.json",
+      "sha256": "18c58ca5b35f0ee2eb32de3268a7bd9edd55a9fec1f1645599d7000b2b986936",
+      "attestation": null,
+      "what": "Series C development-set re-grade, RTX 5090",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S25",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_pro_6000_ws_sm120a_sealed6.regrade.json",
+      "sha256": "f608131e52b9b578a939a67ce750b0f37590bfa96b34336e4c6db8dd18570be1",
+      "attestation": null,
+      "what": "Series C sealed re-grade, RTX PRO 6000 Max-Q",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S26",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/wave1/rtx_pro_6000_ws_sm120a_dev.regrade.json",
+      "sha256": "9640e89bba02b64809eee4e386d8c3bb7c9f78d0efccee9d94b318f736a21348",
+      "attestation": null,
+      "what": "Series C development-set re-grade, RTX PRO 6000 Max-Q",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S27",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/C.json",
+      "sha256": "297f427b6f49fa17468fcc8dd49d6b3ab6450f0591ade7e602172557bc0be6f7",
+      "attestation": null,
+      "what": "sealed-set run record, V100, arm C",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S28",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/A1.json",
+      "sha256": "e89f7a9888dc47253a951184fd6f1ada6fe055900c26a05b195fd282f1cac4c8",
+      "attestation": null,
+      "what": "sealed-set run record, V100, arm A1",
+      "commit": "002edc0b"
+    },
+    {
+      "id": "S29",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/v100_sealed6_A1.regrade.json",
+      "sha256": "ff130c421a75d933660a59d63a4273e3798ae2b739eecb5864aebe5e4944fdc4",
+      "attestation": null,
+      "what": "sealed-set re-grade, V100, arm A1",
+      "commit": "002edc0b"
+    },
+    {
+      "id": "S30",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/A2.json",
+      "sha256": "f978d2a383bda61e16fd549c2d80d6c7482fdd1e16b97229c10bfb81e9d5125b",
+      "attestation": null,
+      "what": "sealed-set run record, V100, arm A2",
+      "commit": "002edc0b"
+    },
+    {
+      "id": "S31",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/v100_sealed6_A2.regrade.json",
+      "sha256": "51d0aa3278b19fbf93caea20c687b1c7877227362d6ccf1ec1ef7c2cdd56177f",
+      "attestation": null,
+      "what": "sealed-set re-grade, V100, arm A2",
+      "commit": "002edc0b"
+    },
+    {
+      "id": "S32",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/A1b.json",
+      "sha256": "997cad736ce5b4da86bbb396faea60be00e958b6fc1dccc92e8d835ee05a2edd",
+      "attestation": null,
+      "what": "sealed-set run record, V100, arm A1b",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S33",
+      "path": "<storage>/thermal_kv_1021/verdict_auditor/ladder_1033/series_c/sealed6/v100_sealed6_A1b.regrade.json",
+      "sha256": "9d3e4ebd32acb8dfacfc661d470f1508508e64eab5a44dd284f4d2a025b39b3f",
+      "attestation": null,
+      "what": "sealed-set re-grade, V100, arm A1b",
+      "commit": "ab6a10c0"
+    },
+    {
+      "id": "S34",
+      "path": "<engines>/shifter-poc/test_h256_thermal_kv_q4.cpp",
+      "sha256": "faa07e4b3f1f2c5e32f49fdff8aff43ee57f266efa28d521e1e21b9f8fafbe2b",
+      "attestation": null,
+      "what": "H256 CPU test program",
+      "commit": null
+    },
+    {
+      "id": "S35",
+      "path": "<engines>/shifter-poc/results_h256_thermal_kv_q4_cpu.txt",
+      "sha256": "b24919ba84e63b1ac2a294f5513776312d2bb501ae4bc4f0f4afda66fc2eb9db",
+      "attestation": null,
+      "what": "H256 CPU test printed results",
+      "commit": null
+    },
+    {
+      "id": "S36",
+      "path": "<results>/tp4_maxctx_1058/run_262k_1m_2m/tp4_maxctx_results.json",
+      "sha256": "035ec2a914209439274d24f35bb68b80735214b2f6485a11ff385b1815deaa45",
+      "attestation": null,
+      "what": "four-V100 dense run results",
+      "commit": "2528f73"
+    },
+    {
+      "id": "S37",
+      "path": "<results>/tp4_maxctx_1058/run_262k_1m_2m/tp4_fp8k_fp4v_ctx_8323072.log",
+      "sha256": "9d7ca9ae9eab3107dafefc5a4dad07c2b016f6af52c3259a1e5898083f42bdb7",
+      "attestation": null,
+      "what": "four-V100 dense run server log",
+      "commit": "2528f73"
+    }
+  ],
+  "metrics": [
+    {
+      "id": "M1",
+      "label": "Series A answers of 24 at 262K/1M/2M/3M/4M/5M, Tesla V100 (2017)",
+      "value": "24 / 24 / 24 / 23 / 22 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M2",
+      "label": "Series A total, Tesla V100",
+      "value": "141 of 144",
+      "unit": "correct answers",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "derived",
+      "derivation": "sum of the per-length scores over the lengths run",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M3",
+      "label": "Series A answers of 24 at 262K/1M/2M/3M/4M/5M, TITAN RTX (2018)",
+      "value": "24 / 24 / 24 / 23 / not run / not run",
+      "unit": "correct of 24 per length",
+      "source": "S5",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold",
+        "stopped at its time limit after 3M; 4M and 5M not run"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M4",
+      "label": "Series A total, TITAN RTX",
+      "value": "95 of 96",
+      "unit": "correct answers",
+      "source": "S5",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "derived",
+      "derivation": "sum of the per-length scores over the lengths run",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold",
+        "stopped at its time limit after 3M; 4M and 5M not run"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M5",
+      "label": "Series A answers of 24 at 262K/1M/2M/3M/4M/5M, A100 (2020)",
+      "value": "24 / 24 / 24 / 23 / 22 / 23",
+      "unit": "correct of 24 per length",
+      "source": "S6",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M6",
+      "label": "Series A total, A100",
+      "value": "140 of 144",
+      "unit": "correct answers",
+      "source": "S6",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "derived",
+      "derivation": "sum of the per-length scores over the lengths run",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M7",
+      "label": "Series A answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 3090 (2020)",
+      "value": "24 / 24 / 24 / 23 / 21 / 23",
+      "unit": "correct of 24 per length",
+      "source": "S7",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M8",
+      "label": "Series A total, RTX 3090",
+      "value": "139 of 144",
+      "unit": "correct answers",
+      "source": "S7",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "derived",
+      "derivation": "sum of the per-length scores over the lengths run",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M9",
+      "label": "Series A answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 4090 (2022)",
+      "value": "24 / 24 / 24 / 23 / 22 / not run",
+      "unit": "correct of 24 per length",
+      "source": "S8",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold",
+        "stopped when host memory ran out after 4M; 5M not run",
+        "second attempt on this card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M10",
+      "label": "Series A total, RTX 4090",
+      "value": "117 of 120",
+      "unit": "correct answers",
+      "source": "S8",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "derived",
+      "derivation": "sum of the per-length scores over the lengths run",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold",
+        "stopped when host memory ran out after 4M; 5M not run",
+        "second attempt on this card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M11",
+      "label": "Series A answers of 24 at 262K/1M/2M/3M/4M/5M, H100 (2022)",
+      "value": "24 / 24 / 23 / 24 / 22 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S9",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M12",
+      "label": "Series A total, H100",
+      "value": "141 of 144",
+      "unit": "correct answers",
+      "source": "S9",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "derived",
+      "derivation": "sum of the per-length scores over the lengths run",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M13",
+      "label": "Series A answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 5090 (2025)",
+      "value": "24 / 24 / 24 / 21 / 21 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S10",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M14",
+      "label": "Series A total, RTX 5090",
+      "value": "138 of 144",
+      "unit": "correct answers",
+      "source": "S10",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "derived",
+      "derivation": "sum of the per-length scores over the lengths run",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M15",
+      "label": "Series A answers of 24 at 262K/1M/2M/3M/4M/5M, RTX PRO 6000 (2025)",
+      "value": "24 / 24 / 24 / 21 / 22 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S11",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M16",
+      "label": "Series A total, RTX PRO 6000",
+      "value": "139 of 144",
+      "unit": "correct answers",
+      "source": "S11",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.passed; equals scoreboard six_rung_vector",
+      "kind": "derived",
+      "derivation": "sum of the per-length scores over the lengths run",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M17",
+      "label": "Series A answers, eight cards, all lengths run",
+      "value": "1,050 of 1,080",
+      "unit": "correct answers",
+      "source": "S2",
+      "locator": "line 21; recomputed from the eight result files",
+      "kind": "derived",
+      "derivation": "sum over the eight result files",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold",
+        "45 of 48 card-lengths were run"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M18",
+      "label": "Series A answers by question family: exact",
+      "value": "540 of 540",
+      "unit": "correct answers",
+      "source": "S2",
+      "locator": "line 21; recomputed from probes[].family",
+      "kind": "derived",
+      "derivation": "count of probes passed, per family, over the eight result files",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M19",
+      "label": "Series A answers by question family: dead-end",
+      "value": "270 of 270",
+      "unit": "correct answers",
+      "source": "S2",
+      "locator": "line 21; recomputed from probes[].family",
+      "kind": "derived",
+      "derivation": "count of probes passed, per family, over the eight result files",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M20",
+      "label": "Series A answers by question family: multi-hop",
+      "value": "240 of 270",
+      "unit": "correct answers",
+      "source": "S2",
+      "locator": "line 21; recomputed from probes[].family",
+      "kind": "derived",
+      "derivation": "count of probes passed, per family, over the eight result files",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M21",
+      "label": "Series A cards answering 24 of 24 at 5,000,000 tokens",
+      "value": "4 of 6",
+      "unit": "cards that ran 5M",
+      "source": "S2",
+      "locator": "line 22; recomputed from the result files",
+      "kind": "derived",
+      "derivation": "count of cards with score 24 at 5,000,000",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "only 4M and 5M questions unseen (262K to 2M repeat an earlier run; 3M reuses its 5M questions)",
+        "development build 002edc0, not merged",
+        "internal checks, no outside reproduction",
+        "the rule sets no acceptance threshold",
+        "the other two cards answer 23 of 24 (A100, RTX 3090)",
+        "TITAN RTX and RTX 4090 did not run 5M"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M22",
+      "label": "Series A GPU memory in use across lengths run, Tesla V100",
+      "value": "18.96",
+      "unit": "GiB",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.measured_gpu_used_vram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M23",
+      "label": "Series A GPU memory in use across lengths run, TITAN RTX",
+      "value": "18.82",
+      "unit": "GiB",
+      "source": "S5",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.measured_gpu_used_vram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M24",
+      "label": "Series A GPU memory in use across lengths run, A100",
+      "value": "19.08",
+      "unit": "GiB",
+      "source": "S6",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.measured_gpu_used_vram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M25",
+      "label": "Series A GPU memory in use across lengths run, RTX 3090",
+      "value": "18.92",
+      "unit": "GiB",
+      "source": "S7",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.measured_gpu_used_vram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M26",
+      "label": "Series A GPU memory in use across lengths run, RTX 4090",
+      "value": "20.33 to 20.36",
+      "unit": "GiB",
+      "source": "S8",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.measured_gpu_used_vram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "one run per card",
+        "desktop card with 1,372 MiB in use before the run; not comparable with the other seven"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M27",
+      "label": "Series A GPU memory in use across lengths run, H100",
+      "value": "19.17",
+      "unit": "GiB",
+      "source": "S9",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.measured_gpu_used_vram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M28",
+      "label": "Series A GPU memory in use across lengths run, RTX 5090",
+      "value": "19.15",
+      "unit": "GiB",
+      "source": "S10",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.measured_gpu_used_vram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M29",
+      "label": "Series A GPU memory in use across lengths run, RTX PRO 6000",
+      "value": "19.20",
+      "unit": "GiB",
+      "source": "S11",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.measured_gpu_used_vram_gib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M30",
+      "label": "Series A GPU memory in use, seven cards (RTX 4090 apart)",
+      "value": "18.82 to 19.20",
+      "unit": "GiB",
+      "source": "S2",
+      "locator": "line 24; recomputed from the result files",
+      "kind": "derived",
+      "derivation": "min and max of the seven cards' values",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "with weights",
+        "same at every length run on each of the seven cards to 2 decimals"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M31",
+      "label": "Series A host RAM holding parked pages at 262K",
+      "value": 1.77,
+      "unit": "GiB",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.262144.parked_ram_gib; same value in all 8 result files that ran this length",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "parked pages are 4-bit (Q4_0)",
+        "8 of 8 cards ran this length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M32",
+      "label": "Series A host RAM holding parked pages at 1M",
+      "value": 8.75,
+      "unit": "GiB",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.1048576.parked_ram_gib; same value in all 8 result files that ran this length",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "parked pages are 4-bit (Q4_0)",
+        "8 of 8 cards ran this length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M33",
+      "label": "Series A host RAM holding parked pages at 2M",
+      "value": 17.89,
+      "unit": "GiB",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.2097152.parked_ram_gib; same value in all 8 result files that ran this length",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "parked pages are 4-bit (Q4_0)",
+        "8 of 8 cards ran this length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M34",
+      "label": "Series A host RAM holding parked pages at 3M",
+      "value": 27.02,
+      "unit": "GiB",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.3145728.parked_ram_gib; same value in all 8 result files that ran this length",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "parked pages are 4-bit (Q4_0)",
+        "8 of 8 cards ran this length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M35",
+      "label": "Series A host RAM holding parked pages at 4M",
+      "value": 36.15,
+      "unit": "GiB",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.4194304.parked_ram_gib; same value in all 7 result files that ran this length",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "parked pages are 4-bit (Q4_0)",
+        "7 of 8 cards ran this length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M36",
+      "label": "Series A host RAM holding parked pages at 5M",
+      "value": 43.15,
+      "unit": "GiB",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.5000000.parked_ram_gib; same value in all 6 result files that ran this length",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "parked pages are 4-bit (Q4_0)",
+        "6 of 8 cards ran this length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M37",
+      "label": "Series A decode probe at each length run, Tesla V100",
+      "value": "73.36 / 78.08 / 76.47 / 75.09 / 73.71 / 71.76",
+      "unit": "tok/s at 262K/1M/2M/3M/4M/5M",
+      "source": "S4",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.standalone_decode_probe.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "128 tokens of plain decoding after 4 warm-up tokens, 8 parked pages brought back first",
+        "one probe per length",
+        "median 74.4; largest distance from the median 4.9 %"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M38",
+      "label": "Series A decode probe at each length run, TITAN RTX",
+      "value": "20.96 / 23.78 / 24.51 / 24.04 / not run / not run",
+      "unit": "tok/s at 262K/1M/2M/3M/4M/5M",
+      "source": "S5",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.standalone_decode_probe.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "128 tokens of plain decoding after 4 warm-up tokens, 8 parked pages brought back first",
+        "one probe per length",
+        "median 23.9; largest distance from the median 12.3 %"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M39",
+      "label": "Series A decode probe at each length run, A100",
+      "value": "73.11 / 77.24 / 76.03 / 74.84 / 73.64 / 72.30",
+      "unit": "tok/s at 262K/1M/2M/3M/4M/5M",
+      "source": "S6",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.standalone_decode_probe.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "128 tokens of plain decoding after 4 warm-up tokens, 8 parked pages brought back first",
+        "one probe per length",
+        "median 74.2; largest distance from the median 4.0 %"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M40",
+      "label": "Series A decode probe at each length run, RTX 3090",
+      "value": "80.54 / 84.91 / 83.70 / 82.94 / 81.72 / 80.35",
+      "unit": "tok/s at 262K/1M/2M/3M/4M/5M",
+      "source": "S7",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.standalone_decode_probe.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "128 tokens of plain decoding after 4 warm-up tokens, 8 parked pages brought back first",
+        "one probe per length",
+        "median 82.3; largest distance from the median 3.1 %"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M41",
+      "label": "Series A decode probe at each length run, RTX 4090",
+      "value": "121.75 / 126.67 / 126.14 / 125.62 / 124.37 / not run",
+      "unit": "tok/s at 262K/1M/2M/3M/4M/5M",
+      "source": "S8",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.standalone_decode_probe.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "128 tokens of plain decoding after 4 warm-up tokens, 8 parked pages brought back first",
+        "one probe per length",
+        "median 125.6; largest distance from the median 3.1 %"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M42",
+      "label": "Series A decode probe at each length run, H100",
+      "value": "186.04 / 194.91 / 192.56 / 190.22 / 185.91 / 185.70",
+      "unit": "tok/s at 262K/1M/2M/3M/4M/5M",
+      "source": "S9",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.standalone_decode_probe.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "128 tokens of plain decoding after 4 warm-up tokens, 8 parked pages brought back first",
+        "one probe per length",
+        "median 188.1; largest distance from the median 3.6 %"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M43",
+      "label": "Series A decode probe at each length run, RTX 5090",
+      "value": "226.11 / 231.17 / 232.43 / 230.08 / 228.33 / 224.40",
+      "unit": "tok/s at 262K/1M/2M/3M/4M/5M",
+      "source": "S10",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.standalone_decode_probe.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "128 tokens of plain decoding after 4 warm-up tokens, 8 parked pages brought back first",
+        "one probe per length",
+        "median 229.2; largest distance from the median 2.1 %"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M44",
+      "label": "Series A decode probe at each length run, RTX PRO 6000",
+      "value": "239.94 / 248.92 / 245.95 / 243.18 / 240.71 / 237.90",
+      "unit": "tok/s at 262K/1M/2M/3M/4M/5M",
+      "source": "S11",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.standalone_decode_probe.decode_tok_per_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "128 tokens of plain decoding after 4 warm-up tokens, 8 parked pages brought back first",
+        "one probe per length",
+        "median 241.9; largest distance from the median 2.9 %"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M45",
+      "label": "First four-length run (#1021 v2): pass rule at 5,000,000 tokens",
+      "value": "not met on both cards",
+      "unit": "rule outcome",
+      "source": "S1",
+      "locator": "line 453",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "earlier build than Series A",
+        "24 questions per length",
+        "one run per card",
+        "the rule applies to the repulsor configuration"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M46",
+      "label": "First four-length run: repulsor configuration at 5M, each card",
+      "value": "22 of 24",
+      "unit": "correct answers",
+      "source": "S1",
+      "locator": "line 453",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "earlier build than Series A",
+        "24 questions per length",
+        "one run per card",
+        "the rule applies to the repulsor configuration"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M47",
+      "label": "First four-length run: ledger-only configuration at 5M, Tesla V100 / RTX PRO 6000",
+      "value": "23 of 24 / 22 of 24",
+      "unit": "correct answers",
+      "source": "S1",
+      "locator": "line 455",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "no pass rule of its own in that run",
+        "same scores as the random control on each card",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M48",
+      "label": "Series C sealed set answers of 24 at 262K/1M/2M/3M/4M/5M, Tesla V100",
+      "value": "24 / 23 / 23 / 24 / 24 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S13",
+      "locator": "six_scores; receipt_problems = []",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M49",
+      "label": "Series C sealed set total, Tesla V100",
+      "value": "142 of 144",
+      "unit": "correct answers",
+      "source": "S13",
+      "locator": "total, total_of",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M50",
+      "label": "Series C development set answers of 24 at 262K/1M/2M/3M/4M/5M, Tesla V100",
+      "value": "24 / 24 / 24 / 24 / 24 / 24 = 144 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S14",
+      "locator": "six_scores, total",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "questions the build was developed on",
+        "one run per card",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M51",
+      "label": "Series C sealed set answers of 24 at 262K/1M/2M/3M/4M/5M, A100",
+      "value": "24 / 24 / 22 / 24 / 23 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S15",
+      "locator": "six_scores; receipt_problems = []",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M52",
+      "label": "Series C sealed set total, A100",
+      "value": "141 of 144",
+      "unit": "correct answers",
+      "source": "S15",
+      "locator": "total, total_of",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M53",
+      "label": "Series C development set answers of 24 at 262K/1M/2M/3M/4M/5M, A100",
+      "value": "24 / 24 / 23 / 24 / 24 / 23 = 142 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S16",
+      "locator": "six_scores, total",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "questions the build was developed on",
+        "one run per card",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M54",
+      "label": "Series C sealed set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 3090",
+      "value": "24 / 23 / 22 / 24 / 24 / 23",
+      "unit": "correct of 24 per length",
+      "source": "S17",
+      "locator": "six_scores; receipt_problems = []",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M55",
+      "label": "Series C sealed set total, RTX 3090",
+      "value": "140 of 144",
+      "unit": "correct answers",
+      "source": "S17",
+      "locator": "total, total_of",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M56",
+      "label": "Series C development set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 3090",
+      "value": "24 / 24 / 24 / 24 / 23 / 23 = 142 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S18",
+      "locator": "six_scores, total",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "questions the build was developed on",
+        "one run per card",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M57",
+      "label": "Series C sealed set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 4090",
+      "value": "24 / 24 / 22 / 24 / 24 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S19",
+      "locator": "six_scores; receipt_problems = []",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M58",
+      "label": "Series C sealed set total, RTX 4090",
+      "value": "142 of 144",
+      "unit": "correct answers",
+      "source": "S19",
+      "locator": "total, total_of",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M59",
+      "label": "Series C development set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 4090",
+      "value": "24 / 24 / 24 / 23 / 23 / 24 = 142 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S20",
+      "locator": "six_scores, total",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "questions the build was developed on",
+        "one run per card",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M60",
+      "label": "Series C sealed set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 6000 Ada",
+      "value": "24 / 23 / 24 / 23 / 23 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S21",
+      "locator": "six_scores; receipt_problems = []",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M61",
+      "label": "Series C sealed set total, RTX 6000 Ada",
+      "value": "141 of 144",
+      "unit": "correct answers",
+      "source": "S21",
+      "locator": "total, total_of",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M62",
+      "label": "Series C development set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 6000 Ada",
+      "value": "24 / 24 / 24 / 23 / 24 / 24 = 143 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S22",
+      "locator": "six_scores, total",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "questions the build was developed on",
+        "one run per card",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M63",
+      "label": "Series C sealed set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 5090",
+      "value": "24 / 24 / 22 / 24 / 23 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S23",
+      "locator": "six_scores; receipt_problems = []",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M64",
+      "label": "Series C sealed set total, RTX 5090",
+      "value": "141 of 144",
+      "unit": "correct answers",
+      "source": "S23",
+      "locator": "total, total_of",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M65",
+      "label": "Series C development set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX 5090",
+      "value": "24 / 24 / 24 / 24 / 24 / 24 = 144 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S24",
+      "locator": "six_scores, total",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "questions the build was developed on",
+        "one run per card",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M66",
+      "label": "Series C sealed set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX PRO 6000 Max-Q",
+      "value": "24 / 24 / 22 / 24 / 23 / 24",
+      "unit": "correct of 24 per length",
+      "source": "S25",
+      "locator": "six_scores; receipt_problems = []",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length",
+        "different card from the Series A RTX PRO 6000 row",
+        "ledger board label: RTX PRO 6000 Max-Q Workstation Edition"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M67",
+      "label": "Series C sealed set total, RTX PRO 6000 Max-Q",
+      "value": "141 of 144",
+      "unit": "correct answers",
+      "source": "S25",
+      "locator": "total, total_of",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length",
+        "different card from the Series A RTX PRO 6000 row",
+        "ledger board label: RTX PRO 6000 Max-Q Workstation Edition"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M68",
+      "label": "Series C development set answers of 24 at 262K/1M/2M/3M/4M/5M, RTX PRO 6000 Max-Q",
+      "value": "24 / 24 / 24 / 24 / 24 / 24 = 144 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S26",
+      "locator": "six_scores, total",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "questions the build was developed on",
+        "one run per card",
+        "not yet in README_AGENTS.md",
+        "different card from the Series A RTX PRO 6000 row",
+        "ledger board label: RTX PRO 6000 Max-Q Workstation Edition"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M69",
+      "label": "Series C sealed set answers, seven cards",
+      "value": "988 of 1,008",
+      "unit": "correct answers",
+      "source": "S13",
+      "locator": "sum of total over the seven sealed re-grade files",
+      "kind": "derived",
+      "derivation": "sum of the seven totals",
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M70",
+      "label": "Series C cards answering 24 of 24 at 5,000,000 tokens, sealed set",
+      "value": "6 of 7",
+      "unit": "cards re-graded",
+      "source": "S13",
+      "locator": "six_scores[5] in the seven sealed re-grade files",
+      "kind": "derived",
+      "derivation": "count of cards with score 24 at 5,000,000",
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length",
+        "the RTX 3090 answers 23 of 24 at 5M"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M71",
+      "label": "Series C sealed set misses by question family (exact / dead-end / multi-hop)",
+      "value": "0 / 0 / 20",
+      "unit": "missed answers of 1,008",
+      "source": "S13",
+      "locator": "rungs.<length>.by_family in the seven sealed re-grade files",
+      "kind": "derived",
+      "derivation": "12/6/6 questions per length per family minus by_family, summed",
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "one run per card",
+        "re-graded with the frozen scorer",
+        "not yet in README_AGENTS.md",
+        "build ab6a10c0, development build, not merged",
+        "no card clean at every length"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M72",
+      "label": "Series C cards with 144 of 144 on the development set",
+      "value": "3 of 7 (Tesla V100, RTX 5090, RTX PRO 6000 Max-Q)",
+      "unit": "cards",
+      "source": "S13",
+      "locator": "total in the seven development re-grade files",
+      "kind": "derived",
+      "derivation": "count of development totals equal to 144",
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "questions the build was developed on",
+        "the other four: A100 142, RTX 3090 142, RTX 4090 142, RTX 6000 Ada 143",
+        "one run per card"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M73",
+      "label": "Series C attempt ledger: rtx_5090_sm120a, attempt 1, instance 63187518",
+      "value": "not run: boot timeout (600s)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=rtx_5090_sm120a, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M74",
+      "label": "Series C attempt ledger: rtx_4090_sm89, attempt 1, instance 63187558",
+      "value": "not run: boot timeout (600s)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=rtx_4090_sm89, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M75",
+      "label": "Series C attempt ledger: a100_sm80, attempt 1, instance 63187587",
+      "value": "not run: boot timeout (600s)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=a100_sm80, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M76",
+      "label": "Series C attempt ledger: h100_sm90, attempt 1, instance 63188996",
+      "value": "not run: boot timeout (600s)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=h100_sm90, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M77",
+      "label": "Series C attempt ledger: rtx_pro_4500_sm120a, attempt 1, instance 63193645",
+      "value": "not run: cudaErrorInvalidClusterSize at attn.cu:1991",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=rtx_pro_4500_sm120a, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0",
+        "rc 134",
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911, probe_cluster16_supported) on main."
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M78",
+      "label": "Series C attempt ledger: rtx_pro_4000_sm120a, attempt 1, instance 63193703",
+      "value": "not run: cudaErrorInvalidClusterSize at attn.cu:1991",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=rtx_pro_4000_sm120a, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0",
+        "rc 134",
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911, probe_cluster16_supported) on main."
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M79",
+      "label": "Series C attempt ledger: l40s_sm89, attempt 1, instance none",
+      "value": "not run: fail-closed warm-slot GPU mismatch (RTX PRO 4000 != L40S, $0)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=l40s_sm89, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M80",
+      "label": "Series C attempt ledger: l40s_sm89, attempt 2, instance 63194426",
+      "value": "not run: boot timeout (600s)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=l40s_sm89, attempt=2].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M81",
+      "label": "Series C attempt ledger: quadro_rtx_8000_sm75, attempt 1, instance 63194542",
+      "value": "not run: boot timeout (600s)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=quadro_rtx_8000_sm75, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M82",
+      "label": "Series C attempt ledger: h100_sm90, attempt 2, instance none",
+      "value": "cancelled before rental (offer taken before claim, $0)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=h100_sm90, attempt=2].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M83",
+      "label": "Series C attempt ledger: rtx_4080_sm89_exl3, attempt 1, instance 63196576",
+      "value": "not run: fail-closed admission (effective RAM 59.37 GiB < 60.0 GiB)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=rtx_4080_sm89_exl3, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M84",
+      "label": "Series C attempt ledger: rtx_4080_sm89_exl3, attempt 2, instance none",
+      "value": "not run: fail-closed warm-slot GPU mismatch (RTX 4090 != RTX 4080, $0)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=rtx_4080_sm89_exl3, attempt=2].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M85",
+      "label": "Series C attempt ledger: h100_sm90, attempt 3, instance none",
+      "value": "cancelled before rental (offer taken before claim, $0)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=h100_sm90, attempt=3].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M86",
+      "label": "Series C attempt ledger: rtx_3060_sm86_exl3, attempt 1, instance 63198786",
+      "value": "not run: fail-closed pre-upload CDN speed probe (6.41 MB/s < 30.0 MB/s)",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "attempts[card_slug=rtx_3060_sm86_exl3, attempt=1].status; sealed_rungs = 0",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M87",
+      "label": "Series C attempt ledger: rtx_5080_sm120a_exl3, not attempted",
+      "value": "not attempted: same launch path as the RTX PRO 4000/4500 crash",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "not_attempted_cards[card_slug=rtx_5080_sm120a_exl3].board_status",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0",
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M88",
+      "label": "Series C attempt ledger: rtx_5070_ti_sm120a_exl3, not attempted",
+      "value": "not attempted: same launch path as the RTX PRO 4000/4500 crash",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "not_attempted_cards[card_slug=rtx_5070_ti_sm120a_exl3].board_status",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0",
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M89",
+      "label": "Series C attempt ledger: rtx_5070_sm120a_exl3, not attempted",
+      "value": "not attempted: same launch path as the RTX PRO 4000/4500 crash",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "not_attempted_cards[card_slug=rtx_5070_sm120a_exl3].board_status",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0",
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M90",
+      "label": "Series C attempt ledger: rtx_5060_ti_sm120a_exl3, not attempted",
+      "value": "not attempted: same launch path as the RTX PRO 4000/4500 crash",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "not_attempted_cards[card_slug=rtx_5060_ti_sm120a_exl3].board_status",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0",
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M91",
+      "label": "Series C attempt ledger: rtx_5060_sm120a_exl3_8g, not attempted",
+      "value": "not attempted: same launch path as the RTX PRO 4000/4500 crash",
+      "unit": "ledger status",
+      "source": "S12",
+      "locator": "not_attempted_cards[card_slug=rtx_5060_sm120a_exl3_8g].board_status",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "DEVELOPMENT BUILD, NOT MERGED",
+      "caveats": [
+        "status text copied from the ledger",
+        "ledger is a live file; read at build time",
+        "pinned build ab6a10c0",
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M92",
+      "label": "Parked pages brought back per question, Tesla V100, sealed set, arm C (build ab6a10c0, rehydrate_top_k 4, v3_two_hop_bridge true, v3_rare_idf_selectivity true)",
+      "value": 5.14,
+      "unit": "pages per question (mean of 144)",
+      "source": "S27",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.probes[].rehydrated_pages",
+      "kind": "derived",
+      "derivation": "mean of rehydrated_pages over 144 probes",
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "Tesla V100 only",
+        "sealed question set a108ccc2",
+        "one run each",
+        "retrieval cost, not an answer score",
+        "not yet in README_AGENTS.md",
+        "per length: 262K 3.67, 1M 6.71, 2M 7.25, 3M 4.33, 4M 4.54, 5M 4.33"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M93",
+      "label": "Parked pages brought back per question, Tesla V100, sealed set, arm A1 (build 002edc0b, rehydrate_top_k 8, v3_two_hop_bridge false)",
+      "value": 8,
+      "unit": "pages per question (mean of 144)",
+      "source": "S28",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.probes[].rehydrated_pages",
+      "kind": "derived",
+      "derivation": "mean of rehydrated_pages over 144 probes",
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "Tesla V100 only",
+        "sealed question set a108ccc2",
+        "one run each",
+        "retrieval cost, not an answer score",
+        "not yet in README_AGENTS.md",
+        "per length: 262K 8.00, 1M 8.00, 2M 8.00, 3M 8.00, 4M 8.00, 5M 8.00"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M94",
+      "label": "Answers on the sealed set, Tesla V100, arm A1 (build 002edc0b, rehydrate_top_k 8, v3_two_hop_bridge false)",
+      "value": "24 / 23 / 23 / 24 / 24 / 23 = 141 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S29",
+      "locator": "six_scores, total; arm A1",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "same questions as the Series C Tesla V100 row",
+        "one run",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M95",
+      "label": "Parked pages brought back per question, Tesla V100, sealed set, arm A2 (build 002edc0b, rehydrate_top_k 16, v3_two_hop_bridge false)",
+      "value": 16,
+      "unit": "pages per question (mean of 144)",
+      "source": "S30",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.probes[].rehydrated_pages",
+      "kind": "derived",
+      "derivation": "mean of rehydrated_pages over 144 probes",
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "Tesla V100 only",
+        "sealed question set a108ccc2",
+        "one run each",
+        "retrieval cost, not an answer score",
+        "not yet in README_AGENTS.md",
+        "per length: 262K 16.00, 1M 16.00, 2M 16.00, 3M 16.00, 4M 16.00, 5M 16.00"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M96",
+      "label": "Answers on the sealed set, Tesla V100, arm A2 (build 002edc0b, rehydrate_top_k 16, v3_two_hop_bridge false)",
+      "value": "24 / 23 / 23 / 23 / 23 / 24 = 140 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S31",
+      "locator": "six_scores, total; arm A2",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "same questions as the Series C Tesla V100 row",
+        "one run",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M97",
+      "label": "Parked pages brought back per question, Tesla V100, sealed set, arm A1b (build ab6a10c0, rehydrate_top_k 8, v3_two_hop_bridge false, v3_rare_idf_selectivity false)",
+      "value": 8,
+      "unit": "pages per question (mean of 144)",
+      "source": "S32",
+      "locator": "arms.Arm3_Thermal_Ledger_DeepMetal.checkpoints.<length>.probes[].rehydrated_pages",
+      "kind": "derived",
+      "derivation": "mean of rehydrated_pages over 144 probes",
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "Tesla V100 only",
+        "sealed question set a108ccc2",
+        "one run each",
+        "retrieval cost, not an answer score",
+        "not yet in README_AGENTS.md",
+        "per length: 262K 8.00, 1M 8.00, 2M 8.00, 3M 8.00, 4M 8.00, 5M 8.00"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M98",
+      "label": "Answers on the sealed set, Tesla V100, arm A1b (build ab6a10c0, rehydrate_top_k 8, v3_two_hop_bridge false, v3_rare_idf_selectivity false)",
+      "value": "24 / 24 / 23 / 24 / 24 / 22 = 141 of 144",
+      "unit": "correct of 24 per length",
+      "source": "S33",
+      "locator": "six_scores, total; arm A1b",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN",
+      "caveats": [
+        "same questions as the Series C Tesla V100 row",
+        "one run",
+        "not yet in README_AGENTS.md"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M99",
+      "label": "H256 test: exactness checks printed PASS / FAIL (part 1)",
+      "value": "7 / 0",
+      "unit": "checks",
+      "source": "S35",
+      "locator": "lines ending [PASS]; lines containing [FAIL]",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M100",
+      "label": "H256 test: extra bytes per 256-dim parked vector",
+      "value": 0,
+      "unit": "bytes",
+      "source": "S35",
+      "locator": "line 'Extra metadata bytes per 256-dim Q4_0 vector'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "144 bytes per vector, 4.50 bits per element, with or without the rotation"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M101",
+      "label": "H256 test: reconstruction MSE, D=256, Gaussian N(0,1): raw / H256 / D*H256",
+      "value": "0.00738 / 0.00739 / 0.00740",
+      "unit": "mean squared error (2,048 vectors)",
+      "source": "S35",
+      "locator": "PART 2, D=256, row 'Gaussian N(0,1)'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256 = 1.00x; raw / H256 = 1.00x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M102",
+      "label": "H256 test: reconstruction MSE, D=256, LLM 15x Outliers (4 ch, mixed sign): raw / H256 / D*H256",
+      "value": "0.13606 / 0.01723 / 0.01723",
+      "unit": "mean squared error (2,048 vectors)",
+      "source": "S35",
+      "locator": "PART 2, D=256, row 'LLM 15x Outliers (4 ch, mixed sign)'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256 = 7.90x; raw / H256 = 7.90x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M103",
+      "label": "H256 test: reconstruction MSE, D=256, LLM 25x Outliers (4 ch, same sign): raw / H256 / D*H256",
+      "value": "0.32376 / 0.03182 / 0.03174",
+      "unit": "mean squared error (2,048 vectors)",
+      "source": "S35",
+      "locator": "PART 2, D=256, row 'LLM 25x Outliers (4 ch, same sign)'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256 = 10.20x; raw / H256 = 10.17x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M104",
+      "label": "H256 test: reconstruction MSE, D=256, LLM 30x Outliers (4 ch) + Heavy-Tail: raw / H256 / D*H256",
+      "value": "0.51285 / 0.06212 / 0.06204",
+      "unit": "mean squared error (2,048 vectors)",
+      "source": "S35",
+      "locator": "PART 2, D=256, row 'LLM 30x Outliers (4 ch) + Heavy-Tail'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256 = 8.27x; raw / H256 = 8.26x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M105",
+      "label": "H256 test: reconstruction MSE, D=512, Gaussian N(0,1): raw / H256 / D*H256",
+      "value": "0.00741 / 0.00739 / 0.00737",
+      "unit": "mean squared error (2,048 vectors)",
+      "source": "S35",
+      "locator": "PART 2, D=512, row 'Gaussian N(0,1)'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256 = 1.01x; raw / H256 = 1.00x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M106",
+      "label": "H256 test: reconstruction MSE, D=512, LLM 15x Outliers (4 ch, mixed sign): raw / H256 / D*H256",
+      "value": "0.13605 / 0.01715 / 0.01858",
+      "unit": "mean squared error (2,048 vectors)",
+      "source": "S35",
+      "locator": "PART 2, D=512, row 'LLM 15x Outliers (4 ch, mixed sign)'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256 = 7.32x; raw / H256 = 7.93x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M107",
+      "label": "H256 test: reconstruction MSE, D=512, LLM 25x Outliers (4 ch, same sign): raw / H256 / D*H256",
+      "value": "0.32438 / 0.03180 / 0.03455",
+      "unit": "mean squared error (2,048 vectors)",
+      "source": "S35",
+      "locator": "PART 2, D=512, row 'LLM 25x Outliers (4 ch, same sign)'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256 = 9.39x; raw / H256 = 10.20x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M108",
+      "label": "H256 test: reconstruction MSE, D=512, LLM 30x Outliers (4 ch) + Heavy-Tail: raw / H256 / D*H256",
+      "value": "0.51097 / 0.06174 / 0.06763",
+      "unit": "mean squared error (2,048 vectors)",
+      "source": "S35",
+      "locator": "PART 2, D=512, row 'LLM 30x Outliers (4 ch) + Heavy-Tail'",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256 = 7.56x; raw / H256 = 8.28x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M109",
+      "label": "H256 test: softmax KL to FP32 attention, D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=20x (mixed-sign): raw / H256 / D*H256",
+      "value": "0.11285 / 0.01109 / 0.01483",
+      "unit": "KL divergence",
+      "source": "S35",
+      "locator": "PART 3, 'D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=20x (mixed-sign)', column SoftmaxKL",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / H256 = 10.2x; raw / D*H256 = 7.6x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M110",
+      "label": "H256 test: top-1 needle found of 64, D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=20x (mixed-sign): FP32 / raw / H256 / D*H256",
+      "value": "58 / 55 / 59 / 56",
+      "unit": "queries of 64",
+      "source": "S35",
+      "locator": "PART 3, 'D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=20x (mixed-sign)', FP32 baseline line and column Top1Recall",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "2,048 keys, 64 queries"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M111",
+      "label": "H256 test: softmax KL to FP32 attention, D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=25x (same-sign): raw / H256 / D*H256",
+      "value": "0.17246 / 0.01581 / 0.01946",
+      "unit": "KL divergence",
+      "source": "S35",
+      "locator": "PART 3, 'D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=25x (same-sign)', column SoftmaxKL",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / H256 = 10.9x; raw / D*H256 = 8.9x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M112",
+      "label": "H256 test: top-1 needle found of 64, D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=25x (same-sign): FP32 / raw / H256 / D*H256",
+      "value": "44 / 35 / 45 / 44",
+      "unit": "queries of 64",
+      "source": "S35",
+      "locator": "PART 3, 'D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=25x (same-sign)', FP32 baseline line and column Top1Recall",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "2,048 keys, 64 queries"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M113",
+      "label": "H256 test: softmax KL to FP32 attention, D=512 (rotary=64, NoPE=448), L=2048 keys, Q=64, outliers=25x (mixed-sign): raw / H256 / D*H256",
+      "value": "0.19239 / 0.00823 / 0.01047",
+      "unit": "KL divergence",
+      "source": "S35",
+      "locator": "PART 3, 'D=512 (rotary=64, NoPE=448), L=2048 keys, Q=64, outliers=25x (mixed-sign)', column SoftmaxKL",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / H256 = 23.4x; raw / D*H256 = 18.4x (computed here)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M114",
+      "label": "H256 test: top-1 needle found of 64, D=512 (rotary=64, NoPE=448), L=2048 keys, Q=64, outliers=25x (mixed-sign): FP32 / raw / H256 / D*H256",
+      "value": "64 / 63 / 64 / 64",
+      "unit": "queries of 64",
+      "source": "S35",
+      "locator": "PART 3, 'D=512 (rotary=64, NoPE=448), L=2048 keys, Q=64, outliers=25x (mixed-sign)', FP32 baseline line and column Top1Recall",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "2,048 keys, 64 queries"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M115",
+      "label": "H256 test: MSE ratio raw / D*H256 on the six outlier cases, lowest to highest",
+      "value": "7.32x to 10.20x",
+      "unit": "ratio",
+      "source": "S35",
+      "locator": "PART 2, outlier rows, D=256 and D=512",
+      "kind": "derived",
+      "derivation": "raw MSE / D*H256 MSE per row",
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "D=256 alone: 7.90x to 10.20x",
+        "Gaussian rows (no outliers): 1.00x at both sizes"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M116",
+      "label": "H256 test: MSE ratio raw / H256 (no sign flip) on the six outlier cases, lowest to highest",
+      "value": "7.90x to 10.20x",
+      "unit": "ratio",
+      "source": "S35",
+      "locator": "PART 2, outlier rows, D=256 and D=512",
+      "kind": "derived",
+      "derivation": "raw MSE / H256 MSE per row",
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "D=256 alone: 7.90x to 10.17x",
+        "D=512 alone: 7.93x to 10.20x"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M117",
+      "label": "H256 test: softmax KL ratio raw / H256 over the three retrieval cases",
+      "value": "10.2x to 23.4x",
+      "unit": "ratio",
+      "source": "S35",
+      "locator": "PART 3, column SoftmaxKL",
+      "kind": "derived",
+      "derivation": "raw KL / H256 KL per case",
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "raw / D*H256: 7.6x to 18.4x"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M118",
+      "label": "H256 test: CPU time per vector, D=256: pack raw / with rotation; unpack raw / with rotation",
+      "value": "788.9 / 1594.5; 149.4 / 624.9",
+      "unit": "ns per vector",
+      "source": "S35",
+      "locator": "PART 4, line D=256",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "single thread, -O3 -march=native",
+        "the rotation adds time to parking and to bringing a page back"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M119",
+      "label": "H256 test: CPU time per vector, D=512: pack raw / with rotation; unpack raw / with rotation",
+      "value": "982.4 / 2236.0; 262.0 / 1221.6",
+      "unit": "ns per vector",
+      "source": "S35",
+      "locator": "PART 4, line D=512",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "caveats": [
+        "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
+        "CPU program, single thread",
+        "affects the precision of parked pages, not an answer score",
+        "one execution",
+        "single thread, -O3 -march=native",
+        "the rotation adds time to parking and to bringing a page back"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M120",
+      "label": "Four-V100 dense decode at 262K (262,258 prompt tokens)",
+      "value": 36.69,
+      "unit": "tok/s",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=262K].measurement.decode_tok_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows",
+        "timed over one 76-token answer (75 intervals, 2.044 s), no warm-up"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M121",
+      "label": "Four-V100 dense prefill at 262K",
+      "value": 2131.62,
+      "unit": "tok/s",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=262K].measurement.prefill_tok_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows",
+        "prompt tokens / time to first token (123.032 s)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M122",
+      "label": "Four-V100 dense: planted codes found at 262K",
+      "value": "3 of 3",
+      "unit": "codes",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=262K].exact_hits",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M123",
+      "label": "Four-V100 dense decode at 1M (1,049,520 prompt tokens)",
+      "value": 16.41,
+      "unit": "tok/s",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=1M].measurement.decode_tok_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows",
+        "timed over one 76-token answer (75 intervals, 4.57 s), no warm-up"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M124",
+      "label": "Four-V100 dense prefill at 1M",
+      "value": 985.55,
+      "unit": "tok/s",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=1M].measurement.prefill_tok_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows",
+        "prompt tokens / time to first token (1064.904 s)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M125",
+      "label": "Four-V100 dense: planted codes found at 1M",
+      "value": "3 of 3",
+      "unit": "codes",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=1M].exact_hits",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M126",
+      "label": "Four-V100 dense decode at 2M (2,099,185 prompt tokens)",
+      "value": 9.41,
+      "unit": "tok/s",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=2M].measurement.decode_tok_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows",
+        "timed over one 76-token answer (75 intervals, 7.973 s), no warm-up"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M127",
+      "label": "Four-V100 dense prefill at 2M",
+      "value": 570.22,
+      "unit": "tok/s",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=2M].measurement.prefill_tok_s",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows",
+        "prompt tokens / time to first token (3681.358 s)"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M128",
+      "label": "Four-V100 dense: planted codes found at 2M",
+      "value": "3 of 3",
+      "unit": "codes",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.rungs[label=2M].exact_hits",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M129",
+      "label": "Four-V100 dense decode change, 262K to 2M",
+      "value": -74.4,
+      "unit": "%",
+      "source": "S36",
+      "locator": "decode_tok_s at 262K and 2M",
+      "kind": "derived",
+      "derivation": "(decode at 2M / decode at 262K - 1) x 100",
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M130",
+      "label": "Four-V100 dense prefill change, 262K to 2M",
+      "value": -73.2,
+      "unit": "%",
+      "source": "S36",
+      "locator": "prefill_tok_s at 262K and 2M",
+      "kind": "derived",
+      "derivation": "(prefill at 2M / prefill at 262K - 1) x 100",
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "one model split across four Tesla V100 cards (TP4+EP4)",
+        "main 2528f73, the server, not the development test program",
+        "FP8 keys and FP4 values for every token",
+        "one request per length",
+        "three planted codes per length, not the 24-question test",
+        "not a controlled pair with the Series A rows"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M131",
+      "label": "Four-V100 dense: KV pool allocated at start",
+      "value": 8323072,
+      "unit": "tokens",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.server_pool_info.pool_tokens",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "capacity allocated, not a context length that was run",
+        "free memory per card before the pool 26,102 MiB, after 1,676 MiB",
+        "host memory not recorded in the result file"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M132",
+      "label": "Four-V100 dense: GPU memory in use per card at start",
+      "value": "30,870 to 30,886 of 32,768",
+      "unit": "MiB",
+      "source": "S36",
+      "locator": "arms.tp4_fp8k_fp4v.gpu_mem_at_boot[].used_mib",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN",
+      "caveats": [
+        "four cards",
+        "pool sized for 8,323,072 tokens"
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "id": "M133",
+      "label": "Four-V100 dense decode and prefill at 5,000,000 tokens",
+      "value": null,
+      "unit": "tok/s",
+      "source": "S36",
+      "locator": "no rung with this length in the file",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "PENDING #1058",
+      "caveats": [
+        "run not finished when this section was built"
+      ],
+      "status": "PENDING"
+    },
+    {
+      "id": "M134",
+      "label": "One Tesla V100, same program and probe: bounded window and dense decode at 131K to 655K (two runs each)",
+      "value": null,
+      "unit": "tok/s",
+      "source": null,
+      "locator": "no final result file in results/v100_dense_decode_967/",
+      "kind": "measured",
+      "derivation": null,
+      "scope_tag": "PENDING #967",
+      "caveats": [
+        "only a smoke-test file and run scripts are in the folder"
+      ],
+      "status": "PENDING"
+    }
+  ],
+  "pending": [
+    {
+      "item": "Series C attempt in progress: l40s_sm89, attempt 3, instance 63196317",
+      "work_item": "#1033",
+      "why": "ledger status: running"
+    },
+    {
+      "item": "Series C attempt in progress: rtx_4080_sm89_exl3, attempt 3, instance 63197341",
+      "work_item": "#1033",
+      "why": "ledger status: running"
+    },
+    {
+      "item": "Series C attempt in progress: rtx_3080_sm86_exl3_10g, attempt 1, instance 63197366",
+      "work_item": "#1033",
+      "why": "ledger status: running"
+    },
+    {
+      "item": "Series C attempt in progress: rtx_3060_ti_sm86_exl3_8g, attempt 1, instance 63198442",
+      "work_item": "#1033",
+      "why": "ledger status: running"
+    },
+    {
+      "item": "H256 rotation measured on a real model's parked pages and answer scores",
+      "work_item": "#984",
+      "why": "only generated vectors tested so far"
+    },
+    {
+      "item": "Four-V100 dense run at 5,000,000 tokens",
+      "work_item": "#1058",
+      "why": "run in progress"
+    },
+    {
+      "item": "One-card Tesla V100 decode series, bounded window against dense, order T, D, D, T",
+      "work_item": "#967",
+      "why": "run in progress; smoke file only"
+    },
+    {
+      "item": "Series C rows for cards not yet re-graded (L40S, EXL3 cards, H100)",
+      "work_item": "#1033",
+      "why": "runs not closed out"
+    },
+    {
+      "item": "Series C in README_AGENTS.md",
+      "work_item": "#1033",
+      "why": "not published yet"
+    },
+    {
+      "item": "Dense decode series on the same single card as a bounded row at 262K, 1M, 2M, 5M",
+      "work_item": "#967",
+      "why": "not measured"
+    }
+  ],
+  "brief_vs_source": [
+    {
+      "brief": "5.14 vs 8 pages/Q on V100",
+      "source": "mean rehydrated_pages 5.139 (arm C, build ab6a10c0) and 8.000 (arm A1, build 002edc0b), 144 probes each",
+      "used": "5.14 and 8.00"
+    },
+    {
+      "brief": "double-budget arm: 16 pages and 140 of 144",
+      "source": "arm A2: 16.00 pages per question, 140 of 144",
+      "used": "file values"
+    },
+    {
+      "brief": "pinned binary with the new retrieval off: 8 pages and 141",
+      "source": "arm A1b: 8.00 pages per question, 141 of 144",
+      "used": "file values"
+    },
+    {
+      "brief": "7.9x to 10.2x MSE reduction",
+      "source": "raw / D*H256 on outlier rows: D=256 7.90x to 10.20x; D=512 7.32x to 9.39x; Gaussian rows 1.00x",
+      "used": "7.32x to 10.20x over the six outlier rows"
+    },
+    {
+      "brief": "raw / plain-H256 MSE ratio 7.90x to 10.20x (auditor's reading)",
+      "source": "7.90x to 10.20x over the six outlier rows",
+      "used": "computed value"
+    },
+    {
+      "brief": "10.2x to 23.4x softmax KL reduction",
+      "source": "raw / H256: 10.2x to 23.4x; raw / D*H256: 7.6x to 18.4x",
+      "used": "both variants listed"
+    },
+    {
+      "brief": "H256 outlier stress test labelled synthetic",
+      "source": "the program generates its vectors with std::mt19937_64; it opens no file",
+      "used": "SYNTHETIC TEST"
+    },
+    {
+      "brief": "7 signed Series C Wave 1A cards in .../series_c/wave1/",
+      "source": "six sealed re-grade files in wave1/; the Tesla V100's is sealed6/v100_sealed6_C.regrade.json",
+      "used": "seven files, both folders"
+    },
+    {
+      "brief": "1.77->43.15 GiB RAM",
+      "source": "parked_ram_gib 1.77 at 262,144 and 43.15 at 5,000,000; the first four-length run printed 43.31 GiB at 5M (README)",
+      "used": "1.77 to 43.15 (Series A)"
+    }
+  ],
+  "charts": [
+    {
+      "file": "charts/a1_series_a_answers_grid.png",
+      "shows": "Series A answers of 24 per card per length",
+      "metric_ids": [
+        "M1",
+        "M3",
+        "M5",
+        "M7",
+        "M9",
+        "M11",
+        "M13",
+        "M15",
+        "M17",
+        "M21"
+      ],
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN"
+    },
+    {
+      "file": "charts/a2_series_c_answers_grid.png",
+      "shows": "Series C answers of 24, sealed and development; attempts not run",
+      "metric_ids": [
+        "M48",
+        "M51",
+        "M54",
+        "M57",
+        "M60",
+        "M63",
+        "M66",
+        "M50",
+        "M53",
+        "M56",
+        "M59",
+        "M62",
+        "M65",
+        "M68",
+        "M69",
+        "M70",
+        "M72"
+      ],
+      "scope_tag": "WHOLE MODEL, MEASURED · SEALED QUESTION SET · DEVELOPMENT QUESTION SET · DEVELOPMENT BUILD, NOT MERGED · ONE RUN"
+    },
+    {
+      "file": "charts/b_gpu_memory_and_parked_host_ram.png",
+      "shows": "GPU memory per card; parked host RAM by length",
+      "metric_ids": [
+        "M22",
+        "M23",
+        "M24",
+        "M25",
+        "M26",
+        "M27",
+        "M28",
+        "M29",
+        "M31",
+        "M32",
+        "M33",
+        "M34",
+        "M35",
+        "M36"
+      ],
+      "scope_tag": "WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN"
+    },
+    {
+      "file": "charts/c_decode_by_context_length.png",
+      "shows": "decode tok/s by length, Series A and four-V100 dense",
+      "metric_ids": [
+        "M37",
+        "M38",
+        "M39",
+        "M40",
+        "M41",
+        "M42",
+        "M43",
+        "M44",
+        "M120",
+        "M123",
+        "M126"
+      ],
+      "scope_tag": "WHOLE MODEL, MEASURED · ONE RUN"
+    },
+    {
+      "file": "charts/d_h256_rotation_generated_vectors.png",
+      "shows": "H256 test MSE and attention KL, generated vectors",
+      "metric_ids": [
+        "M101",
+        "M102",
+        "M103",
+        "M104",
+        "M105",
+        "M106",
+        "M107",
+        "M108",
+        "M109",
+        "M111",
+        "M113"
+      ],
+      "scope_tag": "SYNTHETIC TEST · PENDING #984"
+    }
+  ]
+}
