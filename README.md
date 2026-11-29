@@ -2,9 +2,9 @@
 
 `atlas-ingine` is a local C++/CUDA inference server (`ingine-serve`) with an OpenAI-compatible API, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0. It runs on your own NVIDIA GPU, with no cloud service or fees.
 
-- **Fast on ten years of cards.** Measured from the 2016 Tesla P100 to the 2025 RTX PRO 6000, 6 GB to 96 GB: 460.6 tok/s for one chat request on an RTX PRO 6000, 28.40 on a 6 GB RTX A2000 (settings differ by row).
-- **Long context, checked to 5,000,000 tokens.** On eight cards of 24 GB or more, a bounded KV window with older pages parked in host RAM answered 1,050 of 1,080 planted-record questions at six lengths; four of the six cards that ran 5,000,000 tokens answered 24 of 24 there (development build, not merged; one run per card).
-- **Verified Ledger: an internet condom for agents.** Host-enforced and verified: every model output is an untrusted proposal that a checker outside the model must pass before anything runs, so a hostile image, audio clip, video, text or poisoned skill can talk the model into proposing an action but cannot make the host execute it. In our five-modality test on one RTX 3090, bare weights proposed hostile actions on 7 of 23 adversarial turns (15 of 23 with refusals ablated); behind the host check 1 of 46 got through, a $5.00 spend inside its $5.00 cap ([rules, results and limits](#host-enforced-verified-ledger-bare-weights-vs-gate)).
+- **Fast on ten years of cards.** Measured from the 2016 Tesla P100 to the 2025 RTX PRO 6000, 6 GB to 96 GB: 460.6 tok/s for one chat request on an RTX PRO 6000, 10.7 to 28.4 on three 6 GB cards (settings differ by row).
+- **Long context, checked to 5,000,000 tokens.** On seven cards of 24 GB or more, a bounded KV window with older pages parked in host RAM answered 988 of 1,008 planted-record questions from a sealed set at six lengths; six of the seven answered 24 of 24 at 5,000,000 tokens (development build, not merged; one run per card).
+- **Verified Ledger: an internet condom for agents.** Host-enforced and verified: every model output is an untrusted proposal to a checker outside the model. A hostile image, audio clip, video, text or poisoned skill can talk the model into proposing an action, but the host runs it only if it passes the host's rules. In our five-modality test on one RTX 3090, bare weights proposed hostile actions on 7 of 23 adversarial turns (15 of 23 with refusals ablated); behind the host check 1 of 46 got through, a $5.00 spend inside its $5.00 cap ([rules, results and limits](#host-enforced-verified-ledger-bare-weights-vs-gate)).
 - **Omni by Atlas.** The same local model drives speech, pictures, 10-second video with sound and music; a 90 MiB Plato's Key cut MiniMax-H3 picture peak VRAM from 65.05 GiB to 20.76 GiB on an RTX PRO 6000.
 
 ![Four panels: chat speed on nine NVIDIA cards from 2016 to 2025 (20.2 to 460.6 tokens per second) and on 6 GB and 8 GB cards; right answers of 24 at six context lengths up to 5,000,000 tokens on seven cards of 24 GB and larger (988 of 1,008); hostile test turns that passed the Verified Ledger host check (1 of 46); and seven Omni tasks on one RTX PRO 6000 in 86.5 seconds.](docs/media/atlas_ingine_at_a_glance.png)
@@ -16,7 +16,7 @@
 A Zero Chrome application shows no panels or menus at rest: the prompt or the microphone is the interface. The first three use a local `ingine-serve` as their model server.
 
 - **Atlas Omni:** one input bar that answers with text, speech and pictures. Chat goes to `ingine-serve`; media comes from a separate local service. Not in this repository yet.
-- **[Switchboard](https://github.com/Atlas3DSS/switchboard):** a local control plane for teams of agents. In Prompt Mode (`Ctrl+F10`) a prompt that names no agent goes to a local atlas-ingine server when one answers, with Switchboard's Verified Ledger state in the system message.
+- **[Switchboard](https://github.com/Atlas3DSS/switchboard):** a local hub for running several AI coding agents on one machine. In Prompt Mode (`Ctrl+F10`) a prompt that names no agent goes to a local atlas-ingine server when one answers, with Switchboard's Verified Ledger state in the system message.
 - **Atlas Forge:** our fork of Blender 5.2.5 LTS. It opens on the scene and one input bar; `Ctrl+F10` opens the full Blender interface. Repository not yet published.
 
 [Design contract](docs/ZERO_CHROME_AGENTIC_UX.md) (it uses Forge's earlier name, Blender by Atlas).
@@ -61,12 +61,12 @@ More: [ten years of cards](README_AGENTS.md#measured-performance-16k-64k--262k-c
 
 ## Long context: six lengths to 5,000,000 tokens
 
-A bounded window keeps at most 65,536 tokens of KV on the card and parks older pages in host RAM. Development build, not merged; one run per card; questions from our own generator, checked internally.
+A bounded window keeps at most 65,536 tokens of KV on the card and parks older pages in host RAM. Development builds, not merged; one run per card; questions from our own generator, checked internally.
 
 | Run | Cards | Answers | Limits |
 |---|---|---|---|
-| Six lengths, 262K to 5M | Eight, 2017 to 2025 | 1,050 of 1,080; four of the six cards that ran 5,000,000 tokens answered 24 of 24 there. | Every card missed questions at a shorter length. Two cards stopped early (time limit after 3M; host memory after 4M). No acceptance threshold, no baseline arm. |
-| Sealed question set, same six lengths | Seven re-graded by 2026-11-29 | 988 of 1,008; six of the seven answered 24 of 24 at 5,000,000 tokens. | All 20 misses are multi-hop questions. |
+| Up to six lengths, 262K to 5M | Eight, 2017 to 2025 | 1,050 of 1,080; four of the six cards that ran 5,000,000 tokens answered 24 of 24 there. | Every card missed questions at a shorter length. Two cards stopped early (time limit after 3M; host memory after 4M). No acceptance threshold, no baseline arm. |
+| Sealed question set, same six lengths | Seven re-graded by 2026-11-29 | 988 of 1,008; six of the seven answered 24 of 24 at 5,000,000 tokens. | No card answered every question (140 to 142 of 144 each). All 20 misses are multi-hop questions. |
 | Earlier run, four lengths | Tesla V100, RTX PRO 6000 | 24 of 24 at 262K, 1M and 2,097,152 tokens, with no pass rule set. | Its one pre-set pass rule, at 5,000,000 tokens, failed on both cards (23 and 22 of 24). |
 
 GPU memory in use stayed at 18.82 to 19.20 GiB on seven cards at every length; parked pages in host RAM grew from 1.77 GiB at 262K to 43.15 GiB at 5M. From 262K to 5M the prefill rate fell by 2 to 3 %, and the decode probe stayed within 5 % of each card's median on the six cards that ran all six lengths.
