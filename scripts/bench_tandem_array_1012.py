@@ -836,6 +836,8 @@ def run_arm(
     hard_max_tokens: int,
     hard_reasoning_effort: str,
     log_dir: Path,
+    load_timeout_s: float = 600.0,
+    request_timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     log_path = log_dir / f"{arm_name}.server.log"
     print(f"\n=== Starting Arm {arm_name} on port {port} ===", flush=True)
@@ -844,7 +846,7 @@ def run_arm(
         proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, text=True)
         try:
             t_load0 = time.perf_counter()
-            health = wait_for_health(port, proc, timeout_s=600.0)
+            health = wait_for_health(port, proc, timeout_s=load_timeout_s)
             load_s = round(time.perf_counter() - t_load0, 2)
             vram_idle = query_gpu_vram_mib(os.environ.get("CUDA_VISIBLE_DEVICES"))
             print(f"  [{arm_name}] ready in {load_s}s | VRAM={vram_idle}", flush=True)
@@ -864,6 +866,7 @@ def run_arm(
                     "stream": True,
                     "stream_options": {"include_usage": True},
                 },
+                timeout_s=request_timeout_s,
             )
 
             fast_results = []
@@ -882,6 +885,7 @@ def run_arm(
                         "stream": True,
                         "stream_options": {"include_usage": True},
                     },
+                    timeout_s=request_timeout_s,
                 )
                 r["id"] = item["id"]
                 r["passed"] = score_fast_prompt(item, r["content"])
@@ -908,6 +912,7 @@ def run_arm(
                         "stream": True,
                         "stream_options": {"include_usage": True},
                     },
+                    timeout_s=request_timeout_s,
                 )
                 sc = score_hard_problem(prob, r["content"])
                 r["id"] = prob["id"]
@@ -937,6 +942,7 @@ def run_arm(
                             "stream": True,
                             "stream_options": {"include_usage": True},
                         },
+                        timeout_s=request_timeout_s,
                     )
                     r["id"] = sp["id"]
                     seam_results.append(r)
@@ -1013,6 +1019,8 @@ def main() -> int:
     ap.add_argument("--max-ctx", type=int, default=8192)
     ap.add_argument("--hard-max-tokens", type=int, default=2048)
     ap.add_argument("--hard-reasoning-effort", default="low", choices=["low", "medium", "high", "xhigh"])
+    ap.add_argument("--load-timeout-s", type=float, default=600.0)
+    ap.add_argument("--request-timeout-s", type=float, default=600.0)
     ap.add_argument("--port-base", type=int, default=18100)
     ap.add_argument("--arms", default="A,B,C")
     ap.add_argument("--output", required=True)
@@ -1080,6 +1088,8 @@ def main() -> int:
             args.hard_max_tokens,
             args.hard_reasoning_effort,
             out_path.parent,
+            load_timeout_s=args.load_timeout_s,
+            request_timeout_s=args.request_timeout_s,
         )
 
     if "B" in arms:
@@ -1107,6 +1117,8 @@ def main() -> int:
             args.hard_max_tokens,
             args.hard_reasoning_effort,
             out_path.parent,
+            load_timeout_s=args.load_timeout_s,
+            request_timeout_s=args.request_timeout_s,
         )
 
     if "C" in arms:
@@ -1145,6 +1157,8 @@ def main() -> int:
             args.hard_max_tokens,
             args.hard_reasoning_effort,
             out_path.parent,
+            load_timeout_s=args.load_timeout_s,
+            request_timeout_s=args.request_timeout_s,
         )
 
     out_path.write_text(json.dumps(report, indent=2) + "\n")
