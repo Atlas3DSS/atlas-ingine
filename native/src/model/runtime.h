@@ -96,7 +96,8 @@ class Decoder {
 
   // Opt-in FP64 evaluation of the full-attention log-scaling tau(pos) (kernels/common/log_scale_tau.h).
   // Off by default so existing outputs are unchanged; set before the first decode() (a captured CUDA graph
-  // keeps the value it was captured with). Contexts past 2^24 tokens need it on.
+  // keeps the value it was captured with). The two forms differ by at most 1 ulp of tau; the switch is for
+  // reproducing outputs computed with the FP64 form bit for bit.
   void set_log_scale_tau_fp64(bool on) noexcept { tau_fp64_ = on; }
   bool log_scale_tau_fp64() const noexcept { return tau_fp64_; }
 

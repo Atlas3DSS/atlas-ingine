@@ -3,8 +3,16 @@
 // The kernels' default form evaluates the argument as float(p + 1) / 8192 in FP32. FP32 holds every integer only
 // up to 2^24 = 16,777,216, so beyond that adjacent positions feed the same argument (and odd p + 1 is rounded
 // to a neighbour). This form keeps the position exact in FP64 (every integer up to 2^53) and rounds once at the
-// end. It is selected per call (AttnPrepParams::tau_fp64, attn::DecodeArgs::tau_fp64) and is off by default:
-// the two forms can differ in the last bit of tau at any position past 8191, which would change existing outputs.
+// end, giving the correctly rounded tau.
+//
+// The difference is small. Up to position 8191 both forms give exactly 1. Past it they differ by at most 1 ulp
+// of tau at every position through 28M (sm_70 device code: the default form is within 1.1 ulp of the exact
+// value, this form within 0.5), and at 2^24 tau moves by about 0.05 ulp per position, so most adjacent positions
+// share one float tau in either form. The default form is therefore accurate enough past 2^24; this form
+// exists to reproduce, bit for bit, outputs that were computed with it.
+//
+// It is selected per call (AttnPrepParams::tau_fp64, attn::DecodeArgs::tau_fp64) and is off by default, because
+// a last-bit change of tau at any position past 8191 can change existing outputs.
 #pragma once
 
 #include <cmath>

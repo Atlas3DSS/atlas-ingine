@@ -79,8 +79,8 @@ class Prefiller {
   EmbeddingResult embed(const EmbeddingRequest& req, int max_ctx, const PlatosKeyGpu* platos_key = nullptr);
 
   // Opt-in FP64 evaluation of the full-attention log-scaling tau(pos) in run() (kernels/common/log_scale_tau.h).
-  // Off by default so existing outputs are unchanged; contexts past 2^24 tokens need it on, together with
-  // Decoder::set_log_scale_tau_fp64.
+  // Off by default so existing outputs are unchanged. The two forms differ by at most 1 ulp of tau; turn it on,
+  // together with Decoder::set_log_scale_tau_fp64, to reproduce outputs computed with the FP64 form bit for bit.
   void set_log_scale_tau_fp64(bool on) noexcept { tau_fp64_ = on; }
   bool log_scale_tau_fp64() const noexcept { return tau_fp64_; }
 

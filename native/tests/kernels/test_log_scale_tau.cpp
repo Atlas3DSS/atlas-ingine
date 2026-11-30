@@ -1,6 +1,7 @@
 // CPU test of the FP64 log-scaling form the kernels select with tau_fp64 (kernels/common/log_scale_tau.h).
 // Past 2^24 the default FP32 argument float(p + 1) can no longer hold every position: adjacent positions
-// collapse onto one value. The FP64 form must keep every position exact and distinct there.
+// collapse onto one value. The FP64 form must keep every position exact and distinct there, and return the
+// correctly rounded tau.
 #include "kernels/common/log_scale_tau.h"
 
 #include <cmath>

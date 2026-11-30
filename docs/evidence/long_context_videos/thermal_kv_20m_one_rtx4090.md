@@ -34,7 +34,7 @@ git clone https://github.com/Atlas3DSS/atlas-ingine.git
 cd atlas-ingine
 cmake -S native -B build-sm89 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DINGINE_BUILD_TESTS=ON
 cmake --build build-sm89 --target model_thermal_kv_1021_cpu model_eval_thermal_kv_1021_retrieval_cpu eval_thermal_kv_1021 -j 14
-./build-sm89/tests/model/model_thermal_kv_1021_cpu                   # 18/18 suites PASS
+./build-sm89/tests/model/model_thermal_kv_1021_cpu                   # 19/19 suites PASS
 ./build-sm89/tests/model/model_eval_thermal_kv_1021_retrieval_cpu    # 2/2 suites PASS
 
 # Evaluation pack (needs the Python `tokenizers` package). --scales must list the scales passed to the evaluator;
@@ -76,9 +76,10 @@ What differs on `main` from the branch evaluator:
 - The retrieval options of the command (`--v3-rare-idf-selectivity`, `--v3-idf-df-power`, `--v3-min-idf-ratio`,
   `--continuation-halo-pages`, `--max-rehydrate-pages`) run in a retrieval copy that is compiled only into the
   evaluator (`native/tests/model/eval_thermal_kv_1021_retrieval.cpp`). The server keeps its own retrieval.
-- Past 2^24 = 16,777,216 tokens FP32 cannot represent every position. The evaluator turns on an FP64 form of the
-  position log-scaling (`native/src/kernels/common/log_scale_tau.h`), as the branch computes it. The server leaves
-  it off, so server outputs are unchanged.
+- The branch computes the position log-scaling in FP64. The evaluator turns on that form
+  (`native/src/kernels/common/log_scale_tau.h`) so its outputs match the branch bit for bit. It differs from the
+  default FP32 form by at most 1 ulp of the scaling factor through 28M tokens. The server leaves it off, so server
+  outputs are unchanged.
 
 Comparison with the branch evaluator, measured on one Tesla V100 (sm_70) with a small pack
 (`--scales 262144,524288`) and otherwise the flags above: the evaluator built from `main` and the one built

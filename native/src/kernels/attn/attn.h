@@ -44,7 +44,7 @@ struct DecodeArgs {
   // *pos - full_active_offset. Keeps tau(logical_pos) exact while reading/writing compacted physical KV rows.
   std::int64_t full_active_offset = 0;
   // Evaluate tau(p) with the position held exactly in FP64 (kernels/common/log_scale_tau.h). Off by default:
-  // the FP32 form is the reference for every existing output. Needed for positions past 2^24.
+  // the FP32 form is the reference for every existing output, and the two differ by at most 1 ulp of tau.
   bool tau_fp64 = false;
 };
 
