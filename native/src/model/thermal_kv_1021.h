@@ -425,6 +425,19 @@ class DeepMetalRamStore {
   std::uint64_t spill_rehydrated_pages() const noexcept { return spill_rehydrated_pages_; }
   std::uint64_t spill_crc_errors() const noexcept { return spill_crc_errors_; }
   std::uint64_t spill_io_errors() const noexcept { return spill_io_errors_; }
+  // Read-only views of the causal index for retrieval code that lives outside this class.
+  std::uint32_t token_doc_freq(std::int32_t tid) const noexcept {
+    const auto it = token_df_.find(tid);
+    return it == token_df_.end() ? 0u : it->second;
+  }
+  std::size_t indexed_token_count() const noexcept { return token_df_.size(); }
+  const std::vector<std::int32_t>* posting_list_for(std::int32_t tid) const noexcept {
+    const auto it = posting_list_.find(tid);
+    return it == posting_list_.end() ? nullptr : &it->second;
+  }
+  std::uint64_t total_sub_blocks() const noexcept { return total_sub_blocks_; }
+  const std::vector<double>& background_k_sum() const noexcept { return bg_k_sum_; }
+  const std::vector<double>& background_k_sq_sum() const noexcept { return bg_k_sq_sum_; }
   std::int64_t total_parked_tokens() const noexcept { return total_tokens_; }
   std::uint64_t used_ram_bytes() const noexcept { return used_bytes_; }
   std::uint64_t max_ram_bytes() const noexcept { return max_ram_bytes_; }

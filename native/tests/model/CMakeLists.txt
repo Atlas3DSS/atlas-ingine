@@ -59,6 +59,15 @@ if(TARGET ingine_model)
   add_executable(eval_kv_last_full eval_kv_last_full.cpp)
   target_link_libraries(eval_kv_last_full PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
   target_compile_definitions(eval_kv_last_full PRIVATE INGINE_GOLDEN_DIR="${PROJECT_SOURCE_DIR}/tests/golden")
+  # Arm3 streaming evaluator of the published 20M-token repro (docs/evidence/long_context_videos). Its retrieval
+  # (eval_thermal_kv_1021_retrieval.cpp) is an eval-only copy that is not linked into ingine_model; the CPU test
+  # pins it to DeepMetalRamStore::retrieve_top_k_v3 at neutral options.
+  find_package(Threads REQUIRED)
+  add_executable(eval_thermal_kv_1021 eval_thermal_kv_1021.cpp eval_thermal_kv_1021_retrieval.cpp)
+  target_link_libraries(eval_thermal_kv_1021 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json Threads::Threads)
+  ingine_add_test(NAME model_eval_thermal_kv_1021_retrieval_cpu
+                  SOURCES test_eval_thermal_kv_1021_retrieval_cpu.cpp eval_thermal_kv_1021_retrieval.cpp
+                  LIBS ingine_model Threads::Threads TIMEOUT 300)
   # Standalone #1034 Thermal-Sparse Speculative Drafting unit + CUDA parity & speed gate
   add_executable(eval_thermal_spec_1034 eval_thermal_spec_1034.cpp)
   target_link_libraries(eval_thermal_spec_1034 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
