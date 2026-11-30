@@ -471,6 +471,7 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
     prof_begin();
     pk::AttnPrepParams ap;
     ap.proj = proj_, ap.ld = R, ap.T = T, ap.pos0 = pos0, ap.full = layer.full;
+    ap.tau_fp64 = tau_fp64_;
     ap.q_scale = f32p(layer.q_scale), ap.r_scale = f32p(layer.r_scale);
     ap.k_w = f32p(layer.full ? layer.k_static : layer.k_conv);
     ap.v_w = f32p(layer.full ? layer.v_static : layer.v_conv);

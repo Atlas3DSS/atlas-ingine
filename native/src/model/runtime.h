@@ -94,6 +94,12 @@ class Decoder {
               const kernels::persona::PersonaDeviceTable* hooks = nullptr,
               std::int64_t full_active_offset = 0);
 
+  // Opt-in FP64 evaluation of the full-attention log-scaling tau(pos) (kernels/common/log_scale_tau.h).
+  // Off by default so existing outputs are unchanged; set before the first decode() (a captured CUDA graph
+  // keeps the value it was captured with). Contexts past 2^24 tokens need it on.
+  void set_log_scale_tau_fp64(bool on) noexcept { tau_fp64_ = on; }
+  bool log_scale_tau_fp64() const noexcept { return tau_fp64_; }
+
  private:
   const std::int64_t* block_table(const std::vector<const float*>& blocks);
 
@@ -103,6 +109,7 @@ class Decoder {
   bool pdl_;
   LoopCdMode loopcd_mode_ = LoopCdMode::Off;
   float loopcd_omega_ = 0.0f;
+  bool tau_fp64_ = false;
   DeviceBuffer attn_ws_;  // attn workspace for up to 8 rows (zeroed once)
   DeviceBuffer gates_ws_;  // message_gates non-cluster fallback workspace (zeroed once)
   DeviceBuffer router_ws_;  // router / router_hooked non-cluster fallback workspace (zeroed once)

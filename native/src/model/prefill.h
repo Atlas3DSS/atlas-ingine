@@ -78,6 +78,12 @@ class Prefiller {
   // that is freed before return so active chat KV remains untouched.
   EmbeddingResult embed(const EmbeddingRequest& req, int max_ctx, const PlatosKeyGpu* platos_key = nullptr);
 
+  // Opt-in FP64 evaluation of the full-attention log-scaling tau(pos) in run() (kernels/common/log_scale_tau.h).
+  // Off by default so existing outputs are unchanged; contexts past 2^24 tokens need it on, together with
+  // Decoder::set_log_scale_tau_fp64.
+  void set_log_scale_tau_fp64(bool on) noexcept { tau_fp64_ = on; }
+  bool log_scale_tau_fp64() const noexcept { return tau_fp64_; }
+
   int max_chunk() const { return max_chunk_; }
   int num_visits() const { return make_visit_plan(loop_passes_).num_visits; }
   std::size_t device_bytes() const;  // scratch held by this object
@@ -96,6 +102,7 @@ class Prefiller {
   int loop_passes_;
   LoopCdMode loopcd_mode_ = LoopCdMode::Off;
   float loopcd_omega_ = 0.0f;
+  bool tau_fp64_ = false;
   cudaStream_t stream_;
   std::unique_ptr<kernels::prefill::Gemm> gemm_;
   std::vector<DeviceBuffer> storage_;
