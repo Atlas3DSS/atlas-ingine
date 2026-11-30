@@ -36,10 +36,15 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 using ingine::engine::FakeGenerator;
+using ingine::serve::AutoScaleBridgeContext;
+using ingine::serve::AutoScaleBridgeMode;
 using ingine::serve::AutoScaleOptions;
 using ingine::serve::AutoScaleTier;
 using ingine::serve::ChatServer;
 using ingine::serve::ServerOptions;
+using ingine::serve::build_fast_talker_bridge_request;
+using ingine::serve::resolve_auto_scale_bridge_context;
+using ingine::serve::validate_auto_scale_options;
 using ingine::text::ChatFormat;
 
 #define CHECK(cond)                                                                         \
@@ -173,11 +178,14 @@ struct MockTierServer {
   //   6=complete first event + truncated `data: [DONE]\n` without trailing blank line,
   //   7=properly delimited control split across multiple chunks (including split `[DONE]` + blank line)
   std::atomic<int> sse_mode{0};
+  std::atomic<int> sse_first_chunk_delay_ms{0};
   std::atomic<int> sse_flood_chunks_sent{0};
   std::mutex mu;
   std::string last_auth;
   std::string last_model;
   std::string last_hop_hdr;
+  std::string last_body_raw;
+  std::string custom_reply;
   int last_message_count = 0;
   httplib::Server server;
   int port = 0;
@@ -193,18 +201,23 @@ struct MockTierServer {
         return;
       }
       const Json body = Json::parse(req.body);
+      std::string reply;
       {
         std::lock_guard<std::mutex> lk(mu);
         last_auth = req.has_header("Authorization") ? req.get_header_value("Authorization") : "";
         last_hop_hdr = req.has_header("X-Ingine-Auto-Scale-Hop") ? req.get_header_value("X-Ingine-Auto-Scale-Hop") : "";
+        last_body_raw = req.body;
         last_model = body.contains("model") && body["model"].is_string() ? body["model"].get<std::string>() : "";
         last_message_count =
             body.contains("messages") && body["messages"].is_array() ? static_cast<int>(body["messages"].size()) : 0;
+        reply = custom_reply.empty()
+                    ? ("[" + tier_tag + "] reply_msgs=" + std::to_string(last_message_count))
+                    : custom_reply;
       }
       const bool stream = body.contains("stream") && body["stream"].is_boolean() && body["stream"].get<bool>();
-      const std::string reply = "[" + tier_tag + "] reply_msgs=" + std::to_string(last_message_count);
       if (stream) {
         const int mode = sse_mode.load();
+        const int delay_ms = sse_first_chunk_delay_ms.load();
         res.status = 200;
         if (mode == 1) {
           res.set_content("", "text/event-stream");
@@ -222,6 +235,19 @@ struct MockTierServer {
                  {"choices", Json::array({{{"index", 0}, {"delta", {{"role", "assistant"}, {"content", reply}}}, {"finish_reason", nullptr}}})}}
                 .dump() +
             "\n\n";
+        if (delay_ms > 0 && mode == 0) {
+          // Stream via chunked provider so HTTP 200 text/event-stream headers flush immediately,
+          // then simulate realistic remote prefill latency before emitting the first SSE chunk!
+          res.set_chunked_content_provider("text/event-stream", [c1, delay_ms](std::size_t, httplib::DataSink& sink) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            const std::string done = "data: [DONE]\n\n";
+            if (!sink.write(c1.data(), c1.size())) return false;
+            if (!sink.write(done.data(), done.size())) return false;
+            sink.done();
+            return true;
+          });
+          return;
+        }
         if (mode == 3) {
           // Midstream drop: 1 valid event, closes without data: [DONE]
           res.set_content(c1, "text/event-stream");
@@ -810,6 +836,191 @@ void test_streaming_sse_and_exceeds_local_ctx(const ChatFormat& fmt) {
   std::printf("PASS test_streaming_sse_and_exceeds_local_ctx\n");
 }
 
+void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
+  // 1) Unit checks on bridge prompt builder + config resolver
+  {
+    AutoScaleOptions opts;
+    opts.enabled = true;
+    opts.fast_talker.base_url = "http://127.0.0.1:9999";
+    opts.fast_talker.model_override = "qwen3.5-0.8b-fast";
+    opts.bridge_mode = AutoScaleBridgeMode::Lace4thWall;
+    opts.bridge_max_tokens = 24;
+    validate_auto_scale_options(opts);
+
+    const Json req{{"model", "phone-s24u"},
+                   {"messages", Json::array({{{"role", "user"}, {"content", "Derive the Vulkan subgroup reduction kernel"}}})},
+                   {"verified_ledger_context", "Target GPU: Adreno 750; subgroup size 64"},
+                   {"thermal_heatmap_context", "Hot topic: subgroup reduction & KV bandwidth"},
+                   {"lace_steering", "playful, concise, witty"}};
+    const AutoScaleBridgeContext ctx =
+        resolve_auto_scale_bridge_context(req, std::nullopt, std::nullopt, std::nullopt, std::nullopt, opts);
+    CHECK(ctx.mode == AutoScaleBridgeMode::Lace4thWall);
+    CHECK(ctx.verified_ledger.find("Adreno 750") != std::string::npos);
+    CHECK(ctx.thermal_heatmap.find("subgroup reduction") != std::string::npos);
+
+    const Json ft_req = build_fast_talker_bridge_request(AutoScaleTier::Desktop, req, ctx, opts, /*stream=*/true);
+    CHECK(ft_req["model"] == "qwen3.5-0.8b-fast");
+    CHECK(ft_req["max_tokens"] == 24);
+    CHECK(ft_req["chat_template_kwargs"]["enable_thinking"] == false);
+    const std::string sys = ft_req["messages"][0]["content"].get<std::string>();
+    CHECK(sys.find("Lace") != std::string::npos);
+    CHECK(sys.find("Adreno 750") != std::string::npos);
+    CHECK(sys.find("subgroup reduction") != std::string::npos);
+    CHECK(sys.find("desktop GPU big brain") != std::string::npos);
+
+    // Default-OFF privacy: resolve_auto_scale_bridge_context must force Off when auto_scale is disabled!
+    AutoScaleOptions off_opts = opts;
+    off_opts.enabled = false;
+    const AutoScaleBridgeContext off_ctx =
+        resolve_auto_scale_bridge_context(req, std::string("lace-4th-wall"), std::nullopt, std::nullopt, std::nullopt, off_opts);
+    CHECK(off_ctx.mode == AutoScaleBridgeMode::Off);
+  }
+
+  MockTierServer fast_talker("fast08b");
+  fast_talker.custom_reply = "Hold tight, I'm poking the desktop RTX brain on that Adreno 750 subgroup math right now!";
+  MockTierServer desktop("desktop4090");
+  desktop.custom_reply = "Use subgroupAdd across 64-lane waves and store the partial sum once per subgroup.";
+
+  FakeGenerator local_gen(fmt.tokenizer(), "phone-27b", 4096);
+  ServerOptions opts;
+  opts.auto_scale.enabled = true;
+  opts.auto_scale.fast_talker.base_url = fast_talker.url();
+  opts.auto_scale.fast_talker.model_override = "qwen3.5-0.8b";
+  opts.auto_scale.phone_uses_fast_talker = true;
+  opts.auto_scale.bridge_mode = AutoScaleBridgeMode::Lace4thWall;
+  opts.auto_scale.bridge_max_tokens = 28;
+  opts.auto_scale.bridge_timeout_ms = 3000;
+  opts.auto_scale.desktop.base_url = desktop.url();
+  opts.auto_scale.desktop.model_override = "qwen3.6-27b-4090";
+
+  ChatServer srv(local_gen, fmt, opts);
+  CHECK(srv.bind("127.0.0.1", 0));
+  srv.start();
+
+  // 2) Simple Tier-0 turn routes straight to local 0.8B Fast Talker when phone_uses_fast_talker == true
+  {
+    const Json req{{"model", "phone-27b"},
+                   {"messages", Json::array({{{"role", "user"}, {"content", "Quick hi"}}})},
+                   {"max_tokens", 32}};
+    const auto r = post_chat(srv.port(), req);
+    CHECK(r.status == 200);
+    CHECK(r.header("x-ingine-tier") == "phone_fast_talker");
+    CHECK(r.header("x-ingine-route-reason").find("phone_fast_talker_0.8b") != std::string::npos);
+    CHECK(fast_talker.hits.load() == 1);
+    CHECK(desktop.hits.load() == 0);
+  }
+
+  // 3) Streaming SSE escalation with slower desktop prefill -> live 0.8B Lace bridge streams FIRST,
+  //    then clean \n\n handoff, then desktop high-intelligence tokens + [DONE]; upstream body stripped clean.
+  desktop.sse_first_chunk_delay_ms.store(220);
+  {
+    const Json req{{"model", "phone-27b"},
+                   {"messages", Json::array({{{"role", "user"},
+                                              {"content", "Refactor our Vulkan shader kernel benchmark for Adreno 750 subgroup reductions and verify coalesced memory access across 64-lane waves."}}})},
+                   {"verified_ledger_context", "Adreno 750 subgroup=64"},
+                   {"thermal_heatmap_context", "Vulkan shader hot loop"},
+                   {"stream", true},
+                   {"max_tokens", 128}};
+    const auto r = post_chat(srv.port(), req);
+    CHECK(r.status == 200);
+    CHECK(r.header("x-ingine-tier") == "desktop");
+    CHECK(r.header("x-ingine-bridge-mode") == "lace-4th-wall");
+    CHECK(r.header("x-ingine-bridge-tier") == "phone_fast_talker");
+    CHECK(r.header("x-ingine-bridge-status") == "streamed");
+    const std::size_t pos_bridge = r.body.find("poking the desktop RTX brain");
+    const std::size_t pos_handoff = r.body.find("bridge_handoff");
+    const std::size_t pos_desktop = r.body.find("subgroupAdd across 64-lane waves");
+    const std::size_t pos_done = r.body.find("data: [DONE]");
+    CHECK(pos_bridge != std::string::npos);
+    CHECK(pos_handoff != std::string::npos);
+    CHECK(pos_desktop != std::string::npos);
+    CHECK(pos_done != std::string::npos);
+    CHECK(pos_bridge < pos_handoff);
+    CHECK(pos_handoff < pos_desktop);
+    CHECK(pos_desktop < pos_done);
+    // Internal bridge/ledger fields must be stripped before forwarding to OpenAI upstream!
+    {
+      std::lock_guard<std::mutex> lk(desktop.mu);
+      CHECK(desktop.last_body_raw.find("verified_ledger_context") == std::string::npos);
+      CHECK(desktop.last_body_raw.find("thermal_heatmap_context") == std::string::npos);
+      CHECK(desktop.last_body_raw.find("bridge_mode") == std::string::npos);
+    }
+  }
+
+  // 4) Fast upstream beats slow bridge -> bridge skipped cleanly (zero bridge tokens emitted)
+  desktop.sse_first_chunk_delay_ms.store(0);
+  fast_talker.sse_first_chunk_delay_ms.store(300);
+  {
+    const Json req{{"model", "phone-27b"},
+                   {"messages", Json::array({{{"role", "user"}, {"content", "Quick desktop math"}}})},
+                   {"reasoning_effort", "medium"},
+                   {"stream", true},
+                   {"max_tokens", 64}};
+    const auto r = post_chat(srv.port(), req);
+    CHECK(r.status == 200);
+    CHECK(r.header("x-ingine-tier") == "desktop");
+    CHECK(r.header("x-ingine-bridge-status") == "skipped_upstream_faster");
+    CHECK(r.body.find("poking the desktop RTX brain") == std::string::npos);
+    CHECK(r.body.find("subgroupAdd across 64-lane waves") != std::string::npos);
+    CHECK(r.body.find("data: [DONE]") != std::string::npos);
+  }
+
+  // 5) Upstream HTTP 503 with live fast talker -> must NOT prematurely commit 200; falls back cleanly to local phone!
+  fast_talker.sse_first_chunk_delay_ms.store(0);
+  desktop.fail_status.store(503);
+  {
+    const Json req{{"model", "phone-27b"},
+                   {"messages", Json::array({{{"role", "user"}, {"content", "Desktop down fallback"}}})},
+                   {"reasoning_effort", "medium"},
+                   {"stream", true},
+                   {"max_tokens", 32}};
+    const auto r = post_chat(srv.port(), req);
+    CHECK(r.status == 200);
+    CHECK(r.header("x-ingine-tier") == "phone");
+    CHECK(r.header("x-ingine-requested-tier") == "desktop");
+    CHECK(r.header("x-ingine-route-reason").find("desktop_http_503") != std::string::npos);
+    CHECK(r.body.find("data: [DONE]") != std::string::npos);
+  }
+  desktop.fail_status.store(0);
+
+  // 6) Non-streaming parallel Lace bridge prepends grounded live phrase + attaches ingine_bridge metadata
+  {
+    const Json req{{"model", "phone-27b"},
+                   {"messages", Json::array({{{"role", "user"}, {"content", "Explain Vulkan memory barriers"}}})},
+                   {"reasoning_effort", "medium"},
+                   {"verified_ledger_context", "Adreno 750 coherent UBO"},
+                   {"thermal_heatmap_context", "barrier latency"},
+                   {"stream", false},
+                   {"max_tokens", 64}};
+    const auto r = post_chat(srv.port(), req);
+    CHECK(r.status == 200);
+    CHECK(r.header("x-ingine-tier") == "desktop");
+    CHECK(r.header("x-ingine-bridge-status") == "prepended");
+    const Json j = Json::parse(r.body);
+    CHECK(j["ingine_bridge"]["mode"] == "lace-4th-wall");
+    CHECK(j["ingine_bridge"]["ledger_grounded"] == true);
+    CHECK(j["ingine_bridge"]["heatmap_grounded"] == true);
+    const std::string content = j["choices"][0]["message"]["content"].get<std::string>();
+    CHECK(content.find("poking the desktop RTX brain") != std::string::npos);
+    CHECK(content.find("subgroupAdd across 64-lane waves") != std::string::npos);
+  }
+
+  // 7) Tier-0 fast talker down -> clean fallback to local 27B phone engine!
+  fast_talker.fail_status.store(503);
+  {
+    const Json req{{"model", "phone-27b"},
+                   {"messages", Json::array({{{"role", "user"}, {"content", "Hello"}}})},
+                   {"max_tokens", 16}};
+    const auto r = post_chat(srv.port(), req);
+    CHECK(r.status == 200);
+    CHECK(r.header("x-ingine-tier") == "phone");
+    CHECK(r.header("x-ingine-route-reason").find("phone_fast_talker_http_503") != std::string::npos);
+  }
+
+  srv.stop();
+  std::printf("PASS test_fast_talker_lace_bridge_and_tier0\n");
+}
+
 }  // namespace
 
 int main() {
@@ -822,6 +1033,7 @@ int main() {
   test_four_tier_continuous_session_and_step_down(fmt);
   test_paid_dc_gate_and_deterministic_fallbacks(fmt);
   test_streaming_sse_and_exceeds_local_ctx(fmt);
+  test_fast_talker_lace_bridge_and_tier0(fmt);
 
   std::printf("ALL serve_auto_scale_router TESTS PASSED\n");
   return 0;

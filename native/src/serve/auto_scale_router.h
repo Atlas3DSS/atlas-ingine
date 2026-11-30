@@ -34,6 +34,22 @@ enum class AutoScaleTier : std::uint8_t {
 const char* to_string(AutoScaleTier tier) noexcept;
 AutoScaleTier parse_auto_scale_tier(std::string_view s);
 
+enum class AutoScaleBridgeMode : std::uint8_t {
+  Off = 0,
+  Seamless = 1,
+  Lace4thWall = 2,
+};
+
+const char* to_string(AutoScaleBridgeMode mode) noexcept;
+AutoScaleBridgeMode parse_auto_scale_bridge_mode(std::string_view s);
+
+struct AutoScaleBridgeContext {
+  AutoScaleBridgeMode mode = AutoScaleBridgeMode::Off;
+  std::string verified_ledger;
+  std::string thermal_heatmap;
+  std::string lace_steering;
+};
+
 struct ParsedUpstreamUrl {
   std::string scheme;  // "http" or "https"
   std::string host;
@@ -70,6 +86,13 @@ struct AutoScaleOptions {
   // Paid datacenter burst tier is additionally gated behind explicit opt-in (first two hops are free).
   bool allow_paid_dc = false;
   AutoScaleTier local_tier = AutoScaleTier::Phone;
+  // Optional local 0.8B Fast Talker endpoint (e.g. on-device ARM64 KleidiAI llama-server) used for
+  // opt-in parallel escalation bridging and optional fast Tier-0 simple turns.
+  AutoScaleEndpoint fast_talker;
+  bool phone_uses_fast_talker = false;
+  AutoScaleBridgeMode bridge_mode = AutoScaleBridgeMode::Off;
+  int bridge_max_tokens = 28;
+  int bridge_timeout_ms = 3500;
   AutoScaleEndpoint desktop;
   AutoScaleEndpoint home_server;
   AutoScaleEndpoint dc;
@@ -120,6 +143,31 @@ struct AutoScaleForwardResult {
   std::string failure_reason;
 };
 
+// Builds a live, non-baked 0.8B Fast Talker bridge request (Lace 4th-wall or seamless opening clause),
+// grounded in the user's latest prompt plus optional Verified Ledger and thermal heatmap context.
+Json build_fast_talker_bridge_request(AutoScaleTier target_tier,
+                                      const Json& incoming_body,
+                                      const AutoScaleBridgeContext& ctx,
+                                      const AutoScaleOptions& opts,
+                                      bool stream);
+
+// Resolves effective bridge context from server defaults, request headers, and JSON body fields.
+// Always returns Off when opts.enabled == false or fast_talker is unconfigured.
+AutoScaleBridgeContext resolve_auto_scale_bridge_context(const Json& body,
+                                                         const std::optional<std::string>& header_bridge_mode,
+                                                         const std::optional<std::string>& header_ledger_ctx,
+                                                         const std::optional<std::string>& header_heatmap_ctx,
+                                                         const std::optional<std::string>& header_lace_steering,
+                                                         const AutoScaleOptions& opts);
+
+// Forwards a Tier-0 simple turn to the local 0.8B Fast Talker endpoint (when configured and opted-in).
+AutoScaleForwardResult forward_chat_completion_to_fast_talker(const AutoScaleEndpoint& fast_talker,
+                                                              const Json& incoming_body,
+                                                              bool stream,
+                                                              std::string_view route_reason,
+                                                              std::optional<AutoScaleTier> requested_tier,
+                                                              httplib::Response& res);
+
 // Forwards an OpenAI /v1/chat/completions request (streaming SSE or non-streaming JSON) to a configured remote tier.
 // On success (ok == true), populates `res` (including `x-ingine-tier`, `x-ingine-route-reason`, and optional
 // `x-ingine-requested-tier`). On failure (ok == false), leaves `res` uncommitted so the caller can fall back cleanly.
@@ -129,6 +177,18 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
                                                        bool stream,
                                                        std::string_view route_reason,
                                                        std::optional<AutoScaleTier> requested_tier,
+                                                       httplib::Response& res);
+
+// Same as above, plus optional parallel 0.8B Fast Talker bridge (Lace 4th-wall or seamless wave handoff)
+// while the escalated remote tier prefills.
+AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
+                                                       const AutoScaleEndpoint& endpoint,
+                                                       const Json& incoming_body,
+                                                       bool stream,
+                                                       std::string_view route_reason,
+                                                       std::optional<AutoScaleTier> requested_tier,
+                                                       const AutoScaleBridgeContext* bridge_ctx,
+                                                       const AutoScaleOptions* opts,
                                                        httplib::Response& res);
 
 }  // namespace ingine::serve
