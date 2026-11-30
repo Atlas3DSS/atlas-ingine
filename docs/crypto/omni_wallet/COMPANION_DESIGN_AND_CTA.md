@@ -25,8 +25,15 @@ bytes itself, and shows the X-ray with the label beside it. The host refuses the
 Two rules follow. Sign with hash-based signatures. Decide what may be signed from the raw bytes, by fixed rules,
 never from what the requester says.
 
-H1, H2 and H3 are premises to design against. This project reports no break of any scheme and has not seen or
-checked a result behind H1 or H2. Nothing below depends on either being true.
+H1, H2 and H3 are premises to design against. This project reports no break of any deployed scheme, and nothing
+below depends on H1 or H2 being true. For concrete context on H1: an unreviewed one-page proof circulated in
+November 2026 ("Cubic Decoding for Ternary-Error LWE at `2^(o(n / ln ln n))` Time", citing Kothari et al. §§4.2
+and 4.4) claims deterministic sub-exponential recovery for ternary-error LWE (`e in {-1, 0, 1}^m`, prime
+`q = n^(kappa + o(1))`, `m = ceil(n (ln ln n)^(2+eps))` independent uniform rows). We have not independently
+verified that note, and its restricted assumptions do not break standardised Module-LWE schemes (ML-KEM, ML-DSA),
+which use fixed sample budgets and wider error distributions. Because neither our hash-based custody path
+(SP 800-208 LMS/XMSS, FIPS 205 SLH-DSA) nor our 51 Lean 4 state-machine theorems depend on LWE or any lattice
+assumption, the architecture is structurally orthogonal to algebraic attacks on LWE variants.
 
 | | H1 | H2 | H3 |
 |---|---|---|---|

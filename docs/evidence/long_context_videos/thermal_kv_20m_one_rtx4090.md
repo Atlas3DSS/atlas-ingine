@@ -22,3 +22,29 @@
 - RTX 4090 8K-window 5M NVMe eval JSON: `sha256: 7e59adb563efef10bc89d7a2e57cdd59691ff801860e2fd02ca0e4639300eeda`
 - Tesla V100 20M host-RAM eval JSON: `sha256: 5ce72824d05f0fb6b7829f50ae767439c3a9652d01dd168ef0d6970a796f8b3e`
 - Film MP4 exact sha256 verified below before commit.
+
+## Exact Reproduction (Branch `repro/thermal-kv-20m-nvme`, commit `3b00307`)
+
+Until Tier-3 NVMe spill is forward-ported onto `main`'s production Arm3 runtime, reproduce the exact 20M RTX 4090 and 8K-window runs directly from branch `repro/thermal-kv-20m-nvme` (`3b00307`):
+
+```bash
+git clone -b repro/thermal-kv-20m-nvme https://github.com/Atlas3DSS/atlas-ingine.git
+cd atlas-ingine
+cmake -S native -B build-sm89 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DINGINE_BUILD_TESTS=ON
+cmake --build build-sm89 --target model_thermal_kv_1021_cpu eval_thermal_kv_1021 -j 14
+./build-sm89/tests/model/model_thermal_kv_1021_cpu   # 19/19 suites PASS
+
+# 20M RTX 4090 Tier-3 NVMe cold-page spill (64K active window; use --vram-max-tokens 8192 --vram-target-tokens 4096 for 8K):
+./build-sm89/tests/model/eval_thermal_kv_1021 \
+  --model-dir /path/to/Inkling-2-Mini-ingine \
+  --pack /path/to/thermal_kv_1021_pack.json \
+  --out ./rtx4090_20m_nvme_eval.json \
+  --arms Arm3_Thermal_Ledger_DeepMetal \
+  --scales 5000000,10000000,16000000,20000000 \
+  --vram-max-tokens 65536 --vram-target-tokens 32768 --prefill-chunk 2048 \
+  --rehydrate-top-k 4 --v3-rare-idf-selectivity --v3-idf-df-power 1.0 --v3-min-idf-ratio 0.45 \
+  --v3-two-hop-bridge --v3-two-hop-pass1-k 3 --continuation-halo-pages 1 --max-rehydrate-pages 8 \
+  --coarse-scan-threshold 24000 \
+  --nvme-spill-file /fast/nvme/atlas_4090_20m_kv_spill.bin --ram-q4-cap-gib 14 --host-ram-cap-gib 32 \
+  --decode-speed-probe-tokens 128 --dense-fp8 1
+```

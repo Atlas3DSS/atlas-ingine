@@ -76,9 +76,20 @@ falls. Two hypotheticals frame that, and neither is claimed to have happened:
 - **H2.** Classical elliptic-curve and RSA schemes fall and lattices fall. Hash-based and information-theoretic
   primitives remain.
 
-The experiments do not depend on either. Stateful hash-based signatures are standardised today, and interface
-hijack needs no cryptanalysis. H1 and H2 only say why the state-handling question may matter to more people
-later.
+The experiments do not depend on either. Stateful hash-based signatures are standardised today (SP 800-208;
+stateless hash-based signatures in FIPS 205), and interface hijack needs no cryptanalysis. H1 and H2 only say why
+the state-handling question may matter to more people later.
+
+As a concrete example of why H1 is treated as an engineering contingency: an unreviewed one-page proof circulated
+in November 2026 ("Cubic Decoding for Ternary-Error LWE at `2^(o(n / ln ln n))` Time", building on Kothari et al.
+§§4.2 and 4.4 on Borel degeneration and the multiset shadow inequality) claims deterministic sub-exponential key
+recovery for ternary-error LWE (`e in {-1, 0, 1}^m`, prime `q = n^(kappa + o(1))`, `m = ceil(n (ln ln n)^(2+eps))`
+independent uniform rows). That note has not undergone peer review, we have not independently verified it, and its
+narrow assumptions do not break standardised Module-LWE schemes (ML-KEM, ML-DSA), which use fixed sample budgets
+and wider error sets. Neither our hash-based custody design nor any of the 51 Lean 4 state-machine theorems in
+section 3 relies on LWE or any lattice assumption; the note illustrates the pace of algebraic attacks on
+restricted LWE variants and motivates hardening hash-based custody before any production lattice parameter set is
+threatened.
 
 ### 1.3 Contributions
 
