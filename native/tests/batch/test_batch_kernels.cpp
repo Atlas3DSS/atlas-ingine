@@ -31,9 +31,17 @@ namespace bk = ingine::kernels::batch;
 using ingine::ActT;
 using ingine::DeviceBuffer;
 
-constexpr int HQ = 24, HKV = 8, D = 128, DREL = 16, EXT = 1024, WIN = 1024, KV_DIM = HKV * D, H = 2304;
+// A tensor-parallel build gives each rank 1/INGINE_TP_SIZE of the heads, and the projection row shrinks
+// with them; these mirror kernels/batch/batch.cu and kernels/attn/attn.cu.
+#ifndef INGINE_TP_SIZE
+#define INGINE_TP_SIZE 1
+#endif
+constexpr int HQ = 24 / INGINE_TP_SIZE, HKV = 8 / INGINE_TP_SIZE, D = 128, DREL = 16, EXT = 1024, WIN = 1024,
+              KV_DIM = HKV * D, H = 2304;
 constexpr int NUM_FULL_VISITS = 8;
-constexpr int R_SLIDING = 8600, R_FULL = 8664;
+constexpr int SINK_PAD = (HQ + 7) & ~7;
+constexpr int R_SLIDING = 2 * HQ * D + HQ * DREL + SINK_PAD + 2 * KV_DIM, R_FULL = R_SLIDING + 2 * HKV * 4;
+static_assert(INGINE_TP_SIZE != 1 || (R_SLIDING == 8600 && R_FULL == 8664), "single-card projection row layout");
 
 int g_failures = 0;
 #define CHECK(cond)                                                                   \
@@ -211,8 +219,9 @@ void test_attn_workspace_layouts() {
   }
   // Explicit B=12 pin (the exact failure case from full-model parity a6667e7):
   const bk::AttnWorkspaceLayout l12 = bk::attn_workspace_layout(12);
-  CHECK(l12.splits == 2);
-  CHECK(l12.part_bytes == std::size_t(24) * 8 * 3 * (128 + 4) * sizeof(float));
+  const int splits12 = (128 + 12 * HKV - 1) / (12 * HKV);  // 2 on a single-card build: 24 slabs
+  CHECK(l12.splits == splits12);
+  CHECK(l12.part_bytes == std::size_t(12) * splits12 * HKV * 3 * (128 + 4) * sizeof(float));
   CHECK(l12.saved_nkv_offset >= l12.part_bytes);
 }
 
