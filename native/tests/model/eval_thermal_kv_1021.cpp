@@ -1087,6 +1087,19 @@ int main(int argc, char** argv) try {
       throw std::invalid_argument("--scales must be positive and strictly increasing");
     }
   }
+  // A scale with no probes would score 0 of 0 and count as a clean rung.
+  for (int sc : scales) {
+    bool has_probe = false;
+    for (const auto& pr : pack.at("probes")) {
+      if (pr.at("checkpoint_scale").get<int>() == sc) {
+        has_probe = true;
+        break;
+      }
+    }
+    if (!has_probe) {
+      throw std::invalid_argument("scale " + std::to_string(sc) + " has no probes in the pack; build the pack with this scale");
+    }
+  }
   const auto arms = parse_arms(arms_csv);
   const int max_rehydrate_toks = rehydrate_top_k * kDefaultMicroPageTokens;
   const int state_cap = vram_max_tokens + prefill_chunk + max_rehydrate_toks + 2048;
