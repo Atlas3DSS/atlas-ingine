@@ -1,0 +1,24 @@
+# Film: One RTX 4090 Ran to 20,000,000 Tokens (Thermal KV + Verified Ledger)
+
+- **Video (`1920×1080`, `60 fps`, `88 s`, no audio):** [thermal_kv_20m_one_rtx4090.mp4](../../media/thermal_kv_20m_one_rtx4090.mp4) (`sha256: 7d3cb76c553b1109e6f307199c00cd93eb3bbd32e1242b6b7d58793b417b3029`)
+- **Contact sheet (10 keyframes):** [thermal_kv_20m_one_rtx4090_contact_sheet.png](../../media/thermal_kv_20m_one_rtx4090_contact_sheet.png)
+
+## Measured Run Summary (Inkling-2-Mini, FP8 active KV, Q4_0 parked KV, 2026-11-30)
+
+| Metric | 1× RTX 4090 24 GiB (64K active + Tier-3 NVMe) | 1× RTX 4090 24 GiB (8K active + Tier-3 NVMe, 5M) | 1× Tesla V100 32 GiB (64K active, host RAM) |
+|---|---|---|---|
+| Context reached | **20,000,000 tokens** (`1h 46m`) | 5,000,000 tokens (`20.8m`) | 20,000,000 tokens (`3h 44m`) |
+| Peak GPU VRAM | `20.30 GiB` (`1.013 GiB` active KV) | **`19.42 GiB`** (`0.232 GiB` active KV, **`4.37×` smaller**) | `18.95 GiB` |
+| Parked host RAM @ max scale | **`18.81 GiB`** (**`9.34×` lower** vs V100 RAM) | `15.20 GiB` | `175.71 GiB` |
+| Tier-3 NVMe cold spill | `156.90 GiB` (`71,408` pages) | `28.80 GiB` (`13,106` pages) | `0` |
+| CRC32C page integrity checks | `947 / 947` passed (`0` failed) | `190 / 190` passed (`0` failed) | `1,363 / 1,363` passed (`0` failed) |
+| Standalone decode (128 tok) | `120.88` (5M), `123.97` (10M), `119.57` (16M), **`123.76 tok/s`** (20M) | **`123.86 tok/s`** (5M) | `72.26` (5M), `75.91` (10M), `71.51` (16M), `72.65 tok/s` (20M) |
+| 5M prefill / compaction time | `814.2 s` prefill / `579.9 s` compaction (`142` bursts) | **`627.8 s` (`1.30×` faster)** / **`478.0 s` (`1.21×` less)** (`813` bursts) | `2,559.4 s` / `527.8 s` |
+| 20M index query retrieval | `49–73 ms` across 24 questions (mean `56.5 ms`; index search before page rehydration) | — | `97–120 ms` (10M–20M) |
+| Accuracy (24 probes/scale) | `24/24` @ 5M, `24/24` @ 10M, `23/24` @ 16M, `22/24` @ 20M | `21/24` @ 5M (`18/18` ledger + dead-end, `3` multi-hop misses) | `24/24` @ 5M, `24/24` @ 10M, `22/24` @ 16M, `22/24` @ 20M |
+
+## Artifact Checksums
+- RTX 4090 20M NVMe eval JSON: `sha256: 4cc572d37c8829ed52504cfef7439a54ebd973c8b266590f25e83f5c35bdf037`
+- RTX 4090 8K-window 5M NVMe eval JSON: `sha256: 7e59adb563efef10bc89d7a2e57cdd59691ff801860e2fd02ca0e4639300eeda`
+- Tesla V100 20M host-RAM eval JSON: `sha256: 5ce72824d05f0fb6b7829f50ae767439c3a9652d01dd168ef0d6970a796f8b3e`
+- Film MP4 exact sha256 verified below before commit.
