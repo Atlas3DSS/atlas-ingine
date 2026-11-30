@@ -2,6 +2,7 @@
 // convolutions over time, message-gate pieces, taps, and the last row's logits. Arithmetic follows the PyTorch
 // reference operation by operation (separately rounded products/sums where torch runs separate kernels;
 // divisions by Python scalars as multiplications by the FP32 reciprocal, as torch does).
+#include "kernels/common/log_scale_tau.h"
 #include "kernels/prefill/common.cuh"
 #include "kernels/prefill/prefill.h"
 
@@ -46,7 +47,8 @@ __global__ void __launch_bounds__(256) attn_prep_kernel(const AttnPrepParams p) 
   const uint16_t* row = reinterpret_cast<const uint16_t*>(p.proj) + size_t(t) * p.ld;
   const int pos = p.pos0 + t;
   // model.log_scale: 1 + 0.1 * log(clamp((p + 1) / 8192, min=1))
-  const float tau = 1.f + 0.1f * logf(fmaxf(float(pos + 1) * (1.f / 8192.f), 1.f));
+  const float tau = p.tau_fp64 ? log_scale_tau_fp64(pos)
+                               : 1.f + 0.1f * logf(fmaxf(float(pos + 1) * (1.f / 8192.f), 1.f));
   const float qk_clip = 22.627416997969522f, rel_clip = 8.f;
 
   // q: heads warp + kKvHeads * i; 4 dims per lane

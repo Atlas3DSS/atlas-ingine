@@ -77,6 +77,7 @@
 // * Capturable: no allocation, no host sync, current stream; positions come from `pos` on the device.
 // * Positions are int32 on the device (row offsets 64-bit); the host caps full caches at 2^30 rows.
 // Ported from engine/csrc/attn/attn.cu (kernel bodies unchanged; torch launcher -> raw pointers).
+#include "kernels/common/log_scale_tau.h"
 #include "kernels/common/mma_sm70.cuh"
 #include "kernels/attn/attn.h"
 
@@ -245,6 +246,7 @@ struct Params {
     float* thermal_heat;
     int thermal_max_pages;
     long long full_active_offset;  // full layers only: logical_pos - physical_active_len (0 => stock uncompacted)
+    int tau_fp64;                  // nonzero: tau(p) through log_scale_tau_fp64 (exact positions past 2^24)
 };
 
 __device__ __forceinline__ float bf16r(float x) { return act::round_act(x); }
@@ -716,6 +718,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
     // half-warp per row. Fixed trip counts and clamped rows (no branches), so the reductions of a warp's
     // rows overlap. Results: scaled q (fp32, M = 1) or exact bf16 q (M > 1), bf16-valued rel.
     auto tau_of = [&](int t) {
+        if (p.tau_fp64) return p.log_scaling ? log_scale_tau_fp64((long long)p0_logical + t) : 1.f;
         return p.log_scaling ? 1.f + 0.1f * logf(fmaxf(float(p0_logical + t + 1) * (1.f / 8192.f), 1.f)) : 1.f;
     };
     if constexpr (M == 1) {  // 6 items, one per warp
@@ -1992,6 +1995,7 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
     p.cap = a.cache_rows;
     p.log_scaling = a.log_scaling;
     p.full_active_offset = full ? static_cast<long long>(a.full_active_offset) : 0ll;
+    p.tau_fp64 = (full && a.tau_fp64) ? 1 : 0;
     p.q_scale = a.q_scale;
     p.r_scale = a.r_scale;
     p.rel_proj = a.rel_proj;

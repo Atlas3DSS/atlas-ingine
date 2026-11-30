@@ -275,6 +275,7 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
         a.window = 0;
         a.log_scaling = true;
         a.full_active_offset = full_active_offset;
+        a.tau_fp64 = tau_fp64_;
         attn::attn_decode(a, stream);
       }
     } else {

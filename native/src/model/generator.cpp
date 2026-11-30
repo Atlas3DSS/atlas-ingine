@@ -299,13 +299,56 @@ std::string sha256_array_hex(const std::array<std::uint8_t, 32>& digest) {
   return out;
 }
 
+// Whether the zero-flag Arm3 elastic KV path applies to these options (single-GPU B=1 contiguous full-KV).
+bool elastic_kv_configured(const RuntimeOptions& o) {
+  return !o.strict_dense && !o.kv_paged && !o.kv_q4 && o.kv_cache_mode == KvCacheMode::PerPass &&
+         o.loop_passes == PASSES && o.max_batch == 1 && o.device_ids.size() <= 1 &&
+         o.max_ctx >= kElasticKvMinDenseCtx && o.elastic_max_ctx > o.max_ctx;
+}
+
+ElasticKvTuning elastic_tuning_of(const RuntimeOptions& o) {
+  ElasticKvTuning t;
+  t.vram_max_tokens = o.elastic_vram_max_tokens;
+  t.vram_target_tokens = o.elastic_vram_target_tokens;
+  t.nvme_spill = !o.elastic_nvme_spill_file.empty();
+  t.ram_q4_cap_bytes = t.nvme_spill ? (std::uint64_t(std::max(0, o.elastic_ram_q4_cap_gib)) << 30) : 0ULL;
+  return t;
+}
+
+// Elastic tuning (explicit window, Tier-3 spill) is validated at startup, before any weights are loaded, so a
+// bad window or an unusable spill file stops the process instead of failing the first long request. Returns
+// its argument; a no-op when no tuning is set.
+const RuntimeOptions& checked_elastic_tuning(const RuntimeOptions& o) {
+  const ElasticKvTuning tuning = elastic_tuning_of(o);
+  if (tuning.vram_max_tokens == 0 && tuning.vram_target_tokens == 0 && !tuning.nvme_spill) return o;
+  if (!elastic_kv_configured(o)) {
+    throw std::invalid_argument(
+        "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file need the Arm3 elastic KV path, which this "
+        "configuration disables (--strict-dense, --kv-paged, --kv-q4, batching, multi-GPU, a non-default KV "
+        "cache mode or loop passes, or --max-ctx < " + std::to_string(kElasticKvMinDenseCtx) + ")");
+  }
+  if (std::string e = validate_elastic_window_for_dense_ctx(o.max_ctx, o.prefill_chunk, tuning); !e.empty()) {
+    throw std::invalid_argument(e);
+  }
+  if (tuning.nvme_spill) {
+    if (o.elastic_ram_q4_cap_gib < 0) throw std::invalid_argument("--ram-q4-cap-gib must be >= 0");
+    std::string err;
+    if (!thermal1021::probe_nvme_spill_path(o.elastic_nvme_spill_file.string(), &err)) {
+      throw std::runtime_error("--nvme-spill-file: " + err);
+    }
+  }
+  return o;
+}
+
 class EngineGenerator final : public Generator {
  public:
   explicit EngineGenerator(const RuntimeOptions& options)
-      : EngineGenerator(options, std::make_unique<Runtime>(options), /*file_backed_runtime=*/true) {}
+      : EngineGenerator(options, std::make_unique<Runtime>(checked_elastic_tuning(options)),
+                        /*file_backed_runtime=*/true) {}
   EngineGenerator(const RuntimeOptions& options, Weights weights, Ablation ablation)
       : EngineGenerator(without_spec(options),
-                        std::make_unique<Runtime>(options, std::move(weights), std::move(ablation)),
+                        std::make_unique<Runtime>(checked_elastic_tuning(options), std::move(weights),
+                                                  std::move(ablation)),
                         /*file_backed_runtime=*/false) {}
 
   std::string model_id() const override {
@@ -328,8 +371,11 @@ class EngineGenerator final : public Generator {
     const std::uint64_t avail = (cap_bytes > 0) ? std::min(live_avail, cap_bytes) : live_avail;
     return evaluate_elastic_kv_admission(prompt_tokens, options_.max_ctx, options_.elastic_max_ctx,
                                          options_.strict_dense, elastic_enabled_, avail, reserve,
-                                         options_.prefill_chunk, max_new_tokens, rt_.state().kv_fp8);
+                                         options_.prefill_chunk, max_new_tokens, rt_.state().kv_fp8,
+                                         elastic_tuning());
   }
+
+  ElasticKvTuning elastic_tuning() const { return elastic_tuning_of(options_); }
 
   bool supports_images() const override { return vision_ != nullptr; }
   bool supports_embeddings() const override { return true; }
@@ -494,10 +540,9 @@ class EngineGenerator final : public Generator {
 
     // Zero-flag Arm3 elastic KV (default ON for single-GPU B=1 Inkling-2-Mini with contiguous full-KV;
     // Repulsor strictly OFF). Opt out via --strict-dense.
-    elastic_enabled_ = !options_.strict_dense && !options_.kv_paged && !options_.kv_q4 &&
-                       options_.kv_cache_mode == KvCacheMode::PerPass && options_.loop_passes == PASSES &&
-                       options_.max_batch == 1 && options_.device_ids.size() <= 1 &&
-                       options_.max_ctx >= kElasticKvMinDenseCtx && options_.elastic_max_ctx > options_.max_ctx;
+    elastic_enabled_ = elastic_kv_configured(options_);
+    // Re-checked against the runtime's final options (the constructors already checked the caller's).
+    checked_elastic_tuning(options_);
 
     // parked VRAM conversations are best-effort: a device allocation that fails releases them and retries.
     // HookControl prevents a copied ReleaseHook invoked outside arena.cu's registry lock from touching a
@@ -1798,10 +1843,15 @@ class EngineGenerator final : public Generator {
             if (prompt[std::size_t(pos)] >= 0) page_toks.push_back(prompt[std::size_t(pos)]);
           }
         }
+        const std::uint64_t spill_io_before = ram_store.spill_io_errors();
         const int pid = ram_store.park_page_q4(dec.logical_start, mp, packed, cent, dec.thermal_score,
                                                /*basin_score=*/0.0, dec.action, tag, /*taboo_suppressed=*/false,
                                                &page_toks);
         if (pid < 0) {
+          if (ram_store.spill_io_errors() != spill_io_before) {
+            throw std::runtime_error("elastic-arm3 NVMe spill write failed while parking Q4_0 KV page (" +
+                                     options_.elastic_nvme_spill_file.string() + ")");
+          }
           throw std::runtime_error("elastic-arm3 host RAM cap exceeded while parking Q4_0 KV page");
         }
       }
@@ -1869,14 +1919,30 @@ class EngineGenerator final : public Generator {
     cfg.recent_tail = thermal1021::kDefaultRecentTail;
     cfg.micro_page_tokens = thermal1021::kDefaultMicroPageTokens;
     const int elastic_chunk = elastic_prefill_chunk(options_.max_ctx, options_.prefill_chunk);
-    cfg.vram_max_tokens = elastic_vram_max_tokens(options_.max_ctx, options_.prefill_chunk);
-    cfg.vram_target_tokens = elastic_vram_target_tokens(options_.max_ctx, options_.prefill_chunk);
+    const ElasticKvTuning tuning = elastic_tuning();
+    const ElasticKvWindow window = resolve_elastic_window(options_.max_ctx, options_.prefill_chunk, tuning);
+    const bool window_overridden = (tuning.vram_max_tokens != 0 || tuning.vram_target_tokens != 0);
+    cfg.vram_max_tokens = window.vram_max_tokens;
+    cfg.vram_target_tokens = window.vram_target_tokens;
     cfg.rehydrate_top_k_pages = 8;
     cfg.use_post_rope_homology = false;
 
     // Keep runtime DeepMetalRamStore + working set strictly within the admitted <=80% host RAM budget.
     const std::uint64_t ram_cap = admission.admitted_store_ram_bytes;
     thermal1021::DeepMetalRamStore ram_store(ram_cap);
+    if (tuning.nvme_spill) {
+      std::string err;
+      if (!ram_store.configure_nvme_spill(options_.elastic_nvme_spill_file.string(), tuning.ram_q4_cap_bytes,
+                                          /*unlink_on_close=*/true, &err)) {
+        throw std::runtime_error("elastic-arm3 NVMe spill unavailable: " + err);
+      }
+    }
+    auto record_store_stats = [&] {
+      stats.elastic_parked_ram_bytes = ram_store.used_ram_bytes();
+      stats.elastic_spilled_pages = ram_store.spilled_page_count();
+      stats.elastic_spilled_disk_bytes = ram_store.spilled_disk_bytes();
+      stats.elastic_spill_rehydrated_pages = ram_store.spill_rehydrated_pages();
+    };
     const std::string req_sha = thermal1021::sha256_hex(prompt.data(), prompt.size() * sizeof(std::int32_t));
     const std::string model_sha = sha256_array_hex(base_identity_.model_sha256);
 
@@ -2020,6 +2086,16 @@ class EngineGenerator final : public Generator {
           for (const auto& hit : hits) {
             std::array<std::vector<float>, NUM_FULL_VISITS> ok_k, ok_v;
             if (!ram_store.rehydrate_page_f32(hit.page_id, ok_k, ok_v)) {
+              if (ram_store.spill_io_errors() != 0) {
+                throw std::runtime_error("elastic-arm3 short read or I/O error during NVMe spill rehydration of page " +
+                                         std::to_string(hit.page_id) + " (" +
+                                         options_.elastic_nvme_spill_file.string() + ")");
+              }
+              if (ram_store.spill_crc_errors() != 0) {
+                throw std::runtime_error("elastic-arm3 CRC32C verification failed during NVMe spill rehydration of page " +
+                                         std::to_string(hit.page_id) + " (" +
+                                         options_.elastic_nvme_spill_file.string() + ")");
+              }
               throw std::runtime_error("elastic-arm3 CRC32C verification failed during Host-RAM Q4_0 rehydration");
             }
             const int nt = ram_store.page(hit.page_id).n_tokens;
@@ -2091,7 +2167,7 @@ class EngineGenerator final : public Generator {
     stats.cache_evictions = request_evictions_;
     stats.kv_mode = "elastic-arm3";
     stats.kv_warning = admission.warning;
-    stats.elastic_parked_ram_bytes = ram_store.used_ram_bytes();
+    record_store_stats();
     stats.elastic_compactions = compactions_done;
 
     const int room = std::max(0, max_model_len() - n);
@@ -2159,9 +2235,17 @@ class EngineGenerator final : public Generator {
                                       req_sha, model_sha)) {
           ++compactions_done;
           stats.elastic_compactions = compactions_done;
-          stats.elastic_parked_ram_bytes = ram_store.used_ram_bytes();
+          record_store_stats();
         } else {
           break;
+        }
+      } else if (window_overridden && active_len > cfg.vram_max_tokens) {
+        // An explicit window also bounds decode growth; without one decode compacts only when the State is full.
+        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, empty_obs_q, cfg, ram_store, logical_pos,
+                                      req_sha, model_sha)) {
+          ++compactions_done;
+          stats.elastic_compactions = compactions_done;
+          record_store_stats();
         }
       }
       const std::int64_t full_off = std::int64_t(logical_pos) - std::int64_t(active_len);

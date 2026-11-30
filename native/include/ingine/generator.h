@@ -211,6 +211,10 @@ struct GenerateStats {
   std::string kv_warning;
   std::uint64_t elastic_parked_ram_bytes = 0;
   int elastic_compactions = 0;
+  // Tier-3 NVMe spill of this request (all zero unless --nvme-spill-file is configured).
+  std::uint64_t elastic_spilled_pages = 0;
+  std::uint64_t elastic_spilled_disk_bytes = 0;
+  std::uint64_t elastic_spill_rehydrated_pages = 0;
 };
 
 using PrefillCallback = std::function<void(const GenerateStats&)>;
@@ -316,6 +320,15 @@ struct RuntimeOptions {
   bool strict_dense = false;
   int elastic_max_ctx = kElasticKvDefaultMaxCtx;
   int elastic_host_ram_cap_gib = 0;  // 0 => auto-derived from live MemAvailable (<=80% admission gate)
+  // Optional elastic tuning, off by default (ElasticKvTuning in elastic_kv_policy.h).
+  // Active window: compact whenever active full-KV rows exceed elastic_vram_max_tokens, down to at most
+  // elastic_vram_target_tokens (0 => derived from max_ctx). The State is still sized by max_ctx.
+  int elastic_vram_max_tokens = 0;
+  int elastic_vram_target_tokens = 0;
+  // Tier-3 spill: parked Q4_0 payloads beyond elastic_ram_q4_cap_gib GiB of host RAM are written to this file
+  // (CRC32C-checked on read). Empty => off. The file is scratch: recreated per request and removed afterwards.
+  std::filesystem::path elastic_nvme_spill_file;
+  int elastic_ram_q4_cap_gib = 0;
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {

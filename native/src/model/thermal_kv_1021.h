@@ -306,6 +306,7 @@ struct ParkedPageRecord {
   // Optional (token_id, term_freq) sorted pairs populated only for BM25 text-chunk RAG arm (B2).
   std::vector<std::pair<std::int32_t, std::uint16_t>> token_tf;
   // Exact Q4_0 K/V bytes across all 8 visits: [8 * n_tokens * 576] for K followed by [8 * n_tokens * 576] for V.
+  // Empty for a page whose payload was spilled to the Tier-3 file (see DeepMetalRamStore::page_is_spilled).
   std::vector<std::uint8_t> q4_kv_payload;
 };
 
@@ -331,9 +332,28 @@ struct RetrievalOptions {
   std::array<float, kNumFullVisits * kKvHeads> head_weights{};  // normalized to sum 1.0 when enabled
 };
 
+// Checks that `spill_path` can hold a Tier-3 spill file: creates it if absent, writes and reads back one block
+// through the same pwrite/pread path the store uses, and removes the file again only if this call created it.
+// Returns false and sets `error` (path + errno text) on any failure. Never truncates an existing file.
+bool probe_nvme_spill_path(const std::string& spill_path, std::string* error = nullptr);
+
 class DeepMetalRamStore {
  public:
   explicit DeepMetalRamStore(std::uint64_t max_ram_bytes = kDefaultHostRamCapBytes);
+  ~DeepMetalRamStore();
+  // The store owns the spill file descriptor.
+  DeepMetalRamStore(const DeepMetalRamStore&) = delete;
+  DeepMetalRamStore& operator=(const DeepMetalRamStore&) = delete;
+
+  // Tier-3 cold-page spill (off unless configured). Once the Q4_0 payload bytes held in RAM would exceed
+  // `ram_q4_cap_bytes`, each further parked page writes its payload to `spill_path` (pwrite) instead of
+  // keeping it on the heap; centroids, coarse summaries, token IDs and the IDF index always stay in RAM.
+  // A spilled page is read back with pread and must match its CRC32C, exactly like a RAM page.
+  // The file is created or truncated here, so the path must not be shared with another store or process.
+  // Must be called on an empty store. Returns false and sets `error` if the file cannot be opened.
+  // An empty `spill_path` turns spill off again.
+  bool configure_nvme_spill(const std::string& spill_path, std::uint64_t ram_q4_cap_bytes,
+                            bool unlink_on_close = true, std::string* error = nullptr);
 
   // Park one micro-page (n_tokens <= kDefaultMicroPageTokens) of all 8 global visits from FP32 K/V [8][n_tokens*1024].
   // Computes Q4_0 payload, CRC32C checksum, and FP16 K-centroid. Fails closed (returns -1) if RAM cap exceeded.
@@ -357,6 +377,8 @@ class DeepMetalRamStore {
                            const std::vector<std::int32_t>& page_token_ids);
 
   // Verify CRC32C and re-hydrate exact packed Q4_0 bytes (0-bit-diff guarantee; fails closed on bit-flip!).
+  // For a spilled page a short read, an I/O error or a CRC32C mismatch returns false, clears `out_q4_kv`
+  // and increments spill_io_errors() or spill_crc_errors().
   bool rehydrate_page_q4(int page_id, std::vector<std::uint8_t>& out_q4_kv) const;
 
   // Verify CRC32C and unpack directly into FP32 [8][n_tokens * 1024] for K and V.
@@ -390,6 +412,32 @@ class DeepMetalRamStore {
   bool corrupt_byte_for_test(int page_id, std::size_t byte_offset);
 
   std::size_t page_count() const noexcept { return pages_.size(); }
+  // Tier-3 spill state. ram_q4_bytes() is the Q4_0 payload held on the heap; the spill counters stay zero
+  // while spill is not configured.
+  bool nvme_spill_enabled() const noexcept { return spill_fd_ >= 0; }
+  bool page_is_spilled(int page_id) const noexcept {
+    return page_id >= 0 && std::size_t(page_id) < spill_extents_.size() &&
+           spill_extents_[std::size_t(page_id)].offset >= 0;
+  }
+  std::size_t spilled_page_count() const noexcept { return spilled_pages_; }
+  std::uint64_t spilled_disk_bytes() const noexcept { return spilled_disk_bytes_; }
+  std::uint64_t ram_q4_bytes() const noexcept { return ram_q4_used_bytes_; }
+  std::uint64_t spill_rehydrated_pages() const noexcept { return spill_rehydrated_pages_; }
+  std::uint64_t spill_crc_errors() const noexcept { return spill_crc_errors_; }
+  std::uint64_t spill_io_errors() const noexcept { return spill_io_errors_; }
+  // Read-only views of the causal index for retrieval code that lives outside this class.
+  std::uint32_t token_doc_freq(std::int32_t tid) const noexcept {
+    const auto it = token_df_.find(tid);
+    return it == token_df_.end() ? 0u : it->second;
+  }
+  std::size_t indexed_token_count() const noexcept { return token_df_.size(); }
+  const std::vector<std::int32_t>* posting_list_for(std::int32_t tid) const noexcept {
+    const auto it = posting_list_.find(tid);
+    return it == posting_list_.end() ? nullptr : &it->second;
+  }
+  std::uint64_t total_sub_blocks() const noexcept { return total_sub_blocks_; }
+  const std::vector<double>& background_k_sum() const noexcept { return bg_k_sum_; }
+  const std::vector<double>& background_k_sq_sum() const noexcept { return bg_k_sq_sum_; }
   std::int64_t total_parked_tokens() const noexcept { return total_tokens_; }
   std::uint64_t used_ram_bytes() const noexcept { return used_bytes_; }
   std::uint64_t max_ram_bytes() const noexcept { return max_ram_bytes_; }
@@ -401,13 +449,35 @@ class DeepMetalRamStore {
   static constexpr std::uint32_t kDefaultMaxPostingDf = 512u;
   static constexpr std::uint64_t kHashNodeBytesDf = 48ULL;
   static constexpr std::uint64_t kHashNodeBytesPost = 64ULL;
+  // File extent of one spilled payload; offset < 0 marks a page whose payload is in RAM.
+  struct SpillExtent {
+    std::int64_t offset = -1;
+    std::uint32_t size = 0;
+  };
   std::uint64_t current_retained_bytes() const noexcept;
   std::uint64_t project_retained_bytes_after(std::uint64_t add_page_heap_bytes,
                                              const std::vector<std::int32_t>& uniq_toks) const noexcept;
+  std::uint64_t spill_index_retained_bytes() const noexcept;
+  std::uint64_t project_spill_index_bytes_after_park() const noexcept;
+  void close_spill_file() noexcept;
   std::uint64_t max_ram_bytes_ = kDefaultHostRamCapBytes;
   std::uint64_t used_bytes_ = 0;
   std::uint64_t page_heap_bytes_ = 0;
   std::uint64_t posting_vec_cap_bytes_ = 0;
+  // Tier-3 spill. Extents live beside pages_ (indexed by page_id) rather than inside ParkedPageRecord so the
+  // record layout, and with it the retained-heap figures of a store without spill, stay unchanged.
+  // spill_extents_ is empty until spill is configured.
+  int spill_fd_ = -1;
+  bool spill_unlink_on_close_ = true;
+  std::string spill_path_;
+  std::uint64_t ram_q4_cap_bytes_ = ~std::uint64_t(0);
+  std::uint64_t ram_q4_used_bytes_ = 0;
+  std::uint64_t spilled_disk_bytes_ = 0;
+  std::size_t spilled_pages_ = 0;
+  std::vector<SpillExtent> spill_extents_;
+  mutable std::uint64_t spill_rehydrated_pages_ = 0;
+  mutable std::uint64_t spill_crc_errors_ = 0;
+  mutable std::uint64_t spill_io_errors_ = 0;
   std::int64_t total_tokens_ = 0;
   std::uint64_t total_sub_blocks_ = 0;
   std::vector<double> bg_k_sum_;     // [kNumFullVisits * kKvDim] streaming causal background K sum

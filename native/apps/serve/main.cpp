@@ -118,6 +118,8 @@ int main(int argc, char** argv) {
       park_host_mb = 0;
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
   int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
+  int vram_max_tokens = 0, vram_target_tokens = 0, ram_q4_cap_gib = 0;
+  std::string nvme_spill_file;
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
   bool engine = false, fake = false, dense_fp8 = false, dense_q4 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false,
        no_vision = false, no_audio = false, atlas_6g = false, loop_bf16 = false, persona_probe_mode = false, no_prefix_cache = false,
@@ -157,6 +159,22 @@ int main(int argc, char** argv) {
             &prompt_renderer);
   ap.option("--max-ctx", "", "positions held by the full-attention caches (dense VRAM cap; Arm3 elastic KV extends to 2M by default unless --strict-dense)", &max_ctx);
   ap.flag("--strict-dense", "disable default Arm3 2M elastic KV and enforce dense-only --max-ctx", &strict_dense);
+  ap.option("--vram-max-tokens", "",
+            "Arm3 elastic KV: compact whenever active full-KV rows exceed this (default: derived from --max-ctx; "
+            "must not exceed that derived value)",
+            &vram_max_tokens);
+  ap.option("--vram-target-tokens", "",
+            "Arm3 elastic KV: compact down to at most this many active rows (default: derived; >= 1344 and at "
+            "least 256 below the window maximum)",
+            &vram_target_tokens);
+  ap.option("--nvme-spill-file", "",
+            "Arm3 elastic KV: scratch file for Tier-3 spill of cold Q4_0 pages (CRC32C-checked on read; off by "
+            "default; requires --ram-q4-cap-gib; one path per server process)",
+            &nvme_spill_file);
+  ap.option("--ram-q4-cap-gib", "",
+            "Arm3 elastic KV: GiB of parked Q4_0 pages kept in host RAM before further pages go to "
+            "--nvme-spill-file (0 spills every page)",
+            &ram_q4_cap_gib);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (default 3072; use 512 on 12 GB GPUs for 262K ctx)",
             &prefill_chunk);
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
@@ -457,6 +475,24 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: --split-layer and --deep-split-layer must be >= 0\n";
     return 2;
   }
+  const bool elastic_window_given = ap.given("--vram-max-tokens") || ap.given("--vram-target-tokens");
+  const bool elastic_spill_given = ap.given("--nvme-spill-file") || ap.given("--ram-q4-cap-gib");
+  if (elastic_window_given || elastic_spill_given) {
+    std::string elastic_err = ingine::model::validate_elastic_window_values(
+        ap.given("--vram-max-tokens"), vram_max_tokens, ap.given("--vram-target-tokens"), vram_target_tokens);
+    if (elastic_err.empty()) {
+      elastic_err = ingine::model::validate_elastic_spill_flags(nvme_spill_file, ap.given("--ram-q4-cap-gib"),
+                                                                ram_q4_cap_gib);
+    }
+    if (elastic_err.empty() && strict_dense) {
+      elastic_err = "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib tune the Arm3 "
+                    "elastic KV path and cannot be combined with --strict-dense";
+    }
+    if (!elastic_err.empty()) {
+      std::cerr << "ingine-serve: error: " << elastic_err << "\n";
+      return 2;
+    }
+  }
   if (!primary_pp_vram_caps_mb.empty()) {
     const std::size_t expected_stages =
         tandem_mode ? (deep_devices.empty() ? 1u : deep_devices.size())
@@ -756,6 +792,10 @@ int main(int argc, char** argv) {
       options.disable_p2p = no_p2p;
       if (!tandem_mode) options.pp_vram_caps_mb = primary_pp_vram_caps_mb;
       options.strict_dense = strict_dense;
+      options.elastic_vram_max_tokens = ap.given("--vram-max-tokens") ? vram_max_tokens : 0;
+      options.elastic_vram_target_tokens = ap.given("--vram-target-tokens") ? vram_target_tokens : 0;
+      options.elastic_nvme_spill_file = nvme_spill_file;
+      options.elastic_ram_q4_cap_gib = ram_q4_cap_gib;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__)
       maybe_log_gpu_unlock_notice(log);
@@ -900,6 +940,11 @@ int main(int argc, char** argv) {
 
     log.info("default sampling: temperature {} top_p {} top_k {}", server_options.sampling.temperature,
              server_options.sampling.top_p, server_options.sampling.top_k);
+    if ((elastic_window_given || elastic_spill_given) && !generator->elastic_kv_enabled()) {
+      throw std::invalid_argument(
+          "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib need the Arm3 elastic KV "
+          "path, which this model or configuration does not enable");
+    }
     ingine::serve::ChatServer server(*generator, fmt, server_options);
     if (!server.bind(host, port)) {
       log.critical("cannot bind {}:{}", host, port);

@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
 #include <iomanip>
 #include <limits>
 #include <numeric>
@@ -13,11 +15,51 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <sys/stat.h>
 #include <thread>
+#include <unistd.h>
 
 namespace ingine::model::thermal1021 {
 
 namespace {
+
+// Full-length positional write/read for the Tier-3 spill file. A short count that is not EINTR (end of file,
+// ENOSPC, EIO) is a failure: callers never see a partially transferred payload.
+bool pwrite_all(int fd, const void* buf, std::size_t len, std::int64_t offset) noexcept {
+  const auto* p = static_cast<const std::uint8_t*>(buf);
+  std::size_t done = 0;
+  while (done < len) {
+    const ssize_t w = ::pwrite(fd, p + done, len - done, static_cast<off_t>(offset + std::int64_t(done)));
+    if (w > 0) {
+      done += std::size_t(w);
+    } else if (w < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool pread_all(int fd, void* buf, std::size_t len, std::int64_t offset) noexcept {
+  auto* p = static_cast<std::uint8_t*>(buf);
+  std::size_t done = 0;
+  while (done < len) {
+    const ssize_t r = ::pread(fd, p + done, len - done, static_cast<off_t>(offset + std::int64_t(done)));
+    if (r > 0) {
+      done += std::size_t(r);
+    } else if (r < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string errno_text(const std::string& what, const std::string& path, int err) {
+  return what + " '" + path + "': " + std::strerror(err);
+}
 
 // ---- Castagnoli CRC32C (poly 0x82F63B78) ----
 const std::array<std::uint32_t, 256>& crc32c_table() noexcept {
@@ -749,10 +791,108 @@ void VerifiedLedger1021::clear() {
 }
 
 // ---- DeepMetalRamStore ----
+bool probe_nvme_spill_path(const std::string& spill_path, std::string* error) {
+  auto fail = [&](const std::string& what, int err) {
+    if (error) *error = errno_text(what, spill_path, err);
+    return false;
+  };
+  if (spill_path.empty()) {
+    if (error) *error = "spill file path is empty";
+    return false;
+  }
+  bool created = true;
+  int fd = ::open(spill_path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0 && errno == EEXIST) {
+    created = false;
+    fd = ::open(spill_path.c_str(), O_RDWR | O_CLOEXEC);
+  }
+  if (fd < 0) return fail("cannot open spill file", errno);
+
+  std::string what;
+  int err = 0;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    what = "cannot stat spill file", err = errno;
+  } else if (!S_ISREG(st.st_mode)) {
+    what = "spill path is not a regular file", err = EINVAL;
+  } else {
+    // One block written past the current end and read back, then the file is cut back to its original size.
+    std::array<std::uint8_t, 4096> wr{}, rd{};
+    for (std::size_t i = 0; i < wr.size(); ++i) wr[i] = std::uint8_t((i * 131u + 7u) & 0xffu);
+    const std::int64_t off = std::int64_t(st.st_size);
+    errno = 0;
+    if (!pwrite_all(fd, wr.data(), wr.size(), off)) {
+      what = "cannot write spill file", err = errno ? errno : EIO;
+    } else if (!pread_all(fd, rd.data(), rd.size(), off) || rd != wr) {
+      what = "cannot read back spill file", err = errno ? errno : EIO;
+    }
+    if (::ftruncate(fd, st.st_size) != 0 && what.empty()) {
+      what = "cannot truncate spill file", err = errno;
+    }
+  }
+  ::close(fd);
+  if (created) ::unlink(spill_path.c_str());
+  return what.empty() ? true : fail(what, err);
+}
+
 DeepMetalRamStore::DeepMetalRamStore(std::uint64_t max_ram_bytes)
     : max_ram_bytes_(max_ram_bytes),
       bg_k_sum_(std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0.0),
       bg_k_sq_sum_(std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0.0) {}
+
+DeepMetalRamStore::~DeepMetalRamStore() { close_spill_file(); }
+
+void DeepMetalRamStore::close_spill_file() noexcept {
+  if (spill_fd_ < 0) return;
+  ::close(spill_fd_);
+  spill_fd_ = -1;
+  if (spill_unlink_on_close_ && !spill_path_.empty()) ::unlink(spill_path_.c_str());
+}
+
+bool DeepMetalRamStore::configure_nvme_spill(const std::string& spill_path, std::uint64_t ram_q4_cap_bytes,
+                                             bool unlink_on_close, std::string* error) {
+  if (!pages_.empty()) {
+    if (error) *error = "spill must be configured before the first page is parked";
+    return false;
+  }
+  close_spill_file();
+  spill_path_.clear();
+  spill_path_.shrink_to_fit();
+  spill_extents_.clear();
+  spill_extents_.shrink_to_fit();
+  ram_q4_cap_bytes_ = ~std::uint64_t(0);
+  spilled_disk_bytes_ = 0;
+  spilled_pages_ = 0;
+  used_bytes_ = current_retained_bytes();
+  if (spill_path.empty()) return true;
+  const int fd = ::open(spill_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    if (error) *error = errno_text("cannot open spill file", spill_path, errno);
+    return false;
+  }
+  spill_fd_ = fd;
+  spill_path_ = spill_path;
+  spill_unlink_on_close_ = unlink_on_close;
+  ram_q4_cap_bytes_ = ram_q4_cap_bytes;
+  used_bytes_ = current_retained_bytes();
+  return true;
+}
+
+// Heap held by the spill bookkeeping. Zero for a store that never configured spill, so the retained-heap
+// figures of the RAM-only store are exactly those of current_retained_bytes() without this term.
+std::uint64_t DeepMetalRamStore::spill_index_retained_bytes() const noexcept {
+  const std::uint64_t path_heap = (spill_path_.capacity() > 15) ? std::uint64_t(spill_path_.capacity() + 1) : 0ULL;
+  return std::uint64_t(spill_extents_.capacity()) * sizeof(SpillExtent) + path_heap;
+}
+
+// Spill bookkeeping heap after one more park: every page parked while spill is configured appends one extent.
+std::uint64_t DeepMetalRamStore::project_spill_index_bytes_after_park() const noexcept {
+  if (spill_fd_ < 0) return spill_index_retained_bytes();
+  const std::size_t cap = spill_extents_.capacity();
+  const std::size_t next_cap = (spill_extents_.size() == cap) ? std::max<std::size_t>(1, cap * 2) : cap;
+  const std::uint64_t path_heap = (spill_path_.capacity() > 15) ? std::uint64_t(spill_path_.capacity() + 1) : 0ULL;
+  return std::uint64_t(next_cap) * sizeof(SpillExtent) + path_heap;
+}
 
 std::uint64_t DeepMetalRamStore::current_retained_bytes() const noexcept {
   const std::uint64_t pages_vec = std::uint64_t(pages_.capacity()) * sizeof(ParkedPageRecord);
@@ -763,7 +903,7 @@ std::uint64_t DeepMetalRamStore::current_retained_bytes() const noexcept {
       std::uint64_t(posting_list_.size()) * kHashNodeBytesPost +
       std::uint64_t(posting_list_.bucket_count()) * sizeof(void*) +
       posting_vec_cap_bytes_;
-  return pages_vec + page_heap_bytes_ + df_bytes + post_bytes;
+  return pages_vec + page_heap_bytes_ + df_bytes + post_bytes + spill_index_retained_bytes();
 }
 
 std::uint64_t DeepMetalRamStore::project_retained_bytes_after(
@@ -811,7 +951,8 @@ std::uint64_t DeepMetalRamStore::project_retained_bytes_after(
   const std::uint64_t proj_post =
       std::uint64_t(next_post_size) * kHashNodeBytesPost + std::uint64_t(next_post_bkt) * sizeof(void*) +
       posting_vec_cap_bytes_ + add_post_vec_bytes;
-  return proj_pages_vec + page_heap_bytes_ + add_page_heap_bytes + proj_df + proj_post;
+  return proj_pages_vec + page_heap_bytes_ + add_page_heap_bytes + proj_df + proj_post +
+         project_spill_index_bytes_after_park();
 }
 
 int DeepMetalRamStore::park_page_f32(std::int64_t logical_start, int n_tokens,
@@ -877,11 +1018,28 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
   }
   const std::uint64_t routing_heap =
       (routing_tag.has_value() && routing_tag->size() > 15) ? std::uint64_t(routing_tag->capacity() + 1) : 0ULL;
-  const std::uint64_t add_page_heap = std::uint64_t(packed_q4_kv.size()) +
+  // A spilled page keeps its payload in the Tier-3 file, so only its index (centroids, token IDs, tag,
+  // extent) is charged to retained host RAM. The decision is made before the cap check so the projection
+  // matches what the page will actually retain.
+  const bool spill_to_disk =
+      (spill_fd_ >= 0) && (ram_q4_used_bytes_ + std::uint64_t(packed_q4_kv.size()) > ram_q4_cap_bytes_);
+  const std::uint64_t add_page_heap = (spill_to_disk ? 0ULL : std::uint64_t(packed_q4_kv.size())) +
                                       std::uint64_t(k_centroid_fp16.size()) * sizeof(std::uint16_t) +
                                       std::uint64_t(uniq_toks.capacity()) * sizeof(std::int32_t) + routing_heap;
   if (project_retained_bytes_after(add_page_heap, uniq_toks) > max_ram_bytes_) {
     return -1;  // fail-closed BEFORE mutation: conservative retained Host-RAM cap exceeded
+  }
+  SpillExtent extent;
+  if (spill_to_disk) {
+    // Written before any store state changes: a failed write leaves the store exactly as it was (bytes past
+    // spilled_disk_bytes_ are never referenced and are overwritten by the next spilled page).
+    const std::int64_t off = std::int64_t(spilled_disk_bytes_);
+    if (!pwrite_all(spill_fd_, packed_q4_kv.data(), packed_q4_kv.size(), off)) {
+      ++spill_io_errors_;
+      return -1;
+    }
+    extent.offset = off;
+    extent.size = std::uint32_t(packed_q4_kv.size());
   }
   ParkedPageRecord rec;
   rec.page_id = int(pages_.size());
@@ -897,7 +1055,7 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
   rec.n_sub_blocks = n_sub;
   rec.k_centroid_fp16 = k_centroid_fp16;
   rec.unique_token_ids = std::move(uniq_toks);
-  rec.q4_kv_payload = packed_q4_kv;
+  if (!spill_to_disk) rec.q4_kv_payload = packed_q4_kv;
 
   // Update causal streaming background K mean & variance statistics across all parked sub-blocks,
   // and build compact [512] FP16 coarse stage-1 summary (8 visits x 64 pooled dims = 1 KiB/page).
@@ -944,6 +1102,13 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
       ((rec.routing_tag.has_value() && rec.routing_tag->size() > 15) ? std::uint64_t(rec.routing_tag->capacity() + 1) : 0ULL);
   pages_.push_back(std::move(rec));
   page_heap_bytes_ += rec_heap;
+  if (spill_fd_ >= 0) spill_extents_.push_back(extent);
+  if (spill_to_disk) {
+    spilled_disk_bytes_ += std::uint64_t(extent.size);
+    ++spilled_pages_;
+  } else {
+    ram_q4_used_bytes_ += std::uint64_t(packed_q4_kv.size());
+  }
   used_bytes_ = current_retained_bytes();
   total_tokens_ += n_tokens;
   return pages_.back().page_id;
@@ -1004,6 +1169,7 @@ int DeepMetalRamStore::park_text_chunk_bm25(std::int64_t logical_start, int n_to
       std::uint64_t(rec.token_tf.capacity()) * sizeof(std::pair<std::int32_t, std::uint16_t>);
   pages_.push_back(std::move(rec));
   page_heap_bytes_ += rec_heap;
+  if (spill_fd_ >= 0) spill_extents_.push_back(SpillExtent{});  // keeps extents indexed by page_id
   used_bytes_ = current_retained_bytes();
   total_tokens_ += n_tokens;
   return pages_.back().page_id;
@@ -1012,6 +1178,22 @@ int DeepMetalRamStore::park_text_chunk_bm25(std::int64_t logical_start, int n_to
 bool DeepMetalRamStore::rehydrate_page_q4(int page_id, std::vector<std::uint8_t>& out_q4_kv) const {
   if (page_id < 0 || std::size_t(page_id) >= pages_.size()) return false;
   const auto& rec = pages_[std::size_t(page_id)];
+  if (page_is_spilled(page_id)) {
+    const SpillExtent& ext = spill_extents_[std::size_t(page_id)];
+    out_q4_kv.resize(ext.size);
+    if (spill_fd_ < 0 || ext.size == 0 || !pread_all(spill_fd_, out_q4_kv.data(), ext.size, ext.offset)) {
+      ++spill_io_errors_;
+      out_q4_kv.clear();
+      return false;  // short read or I/O error: never hand back a partial payload
+    }
+    if (crc32c(out_q4_kv.data(), out_q4_kv.size()) != rec.payload_crc32c) {
+      ++spill_crc_errors_;
+      out_q4_kv.clear();
+      return false;  // fail-closed on 1-bit corruption of the spill file
+    }
+    ++spill_rehydrated_pages_;
+    return true;
+  }
   const std::uint32_t obs = crc32c(rec.q4_kv_payload.data(), rec.q4_kv_payload.size());
   if (obs != rec.payload_crc32c) {
     out_q4_kv.clear();
@@ -1560,6 +1742,15 @@ std::vector<int> DeepMetalRamStore::find_pages_overlapping(std::int64_t tok_star
 
 bool DeepMetalRamStore::corrupt_byte_for_test(int page_id, std::size_t byte_offset) {
   if (page_id < 0 || std::size_t(page_id) >= pages_.size()) return false;
+  if (page_is_spilled(page_id)) {
+    const SpillExtent& ext = spill_extents_[std::size_t(page_id)];
+    if (spill_fd_ < 0 || byte_offset >= ext.size) return false;
+    std::uint8_t b = 0;
+    const std::int64_t off = ext.offset + std::int64_t(byte_offset);
+    if (!pread_all(spill_fd_, &b, 1, off)) return false;
+    b ^= 0x01u;
+    return pwrite_all(spill_fd_, &b, 1, off);
+  }
   auto& payload = pages_[std::size_t(page_id)].q4_kv_payload;
   if (byte_offset >= payload.size()) return false;
   payload[byte_offset] ^= 0x01u;
@@ -1589,6 +1780,19 @@ void DeepMetalRamStore::clear() {
   posting_list_.clear();
   std::fill(bg_k_sum_.begin(), bg_k_sum_.end(), 0.0);
   std::fill(bg_k_sq_sum_.begin(), bg_k_sq_sum_.end(), 0.0);
+  // Spill stays configured: the file is emptied and reused from offset 0.
+  ram_q4_used_bytes_ = 0;
+  spilled_disk_bytes_ = 0;
+  spilled_pages_ = 0;
+  spill_rehydrated_pages_ = 0;
+  spill_crc_errors_ = 0;
+  spill_io_errors_ = 0;
+  spill_extents_.clear();
+  spill_extents_.shrink_to_fit();
+  if (spill_fd_ >= 0) {
+    if (::ftruncate(spill_fd_, 0) != 0) ++spill_io_errors_;
+    used_bytes_ = spill_index_retained_bytes();
+  }
 }
 
 // ---- Pre-Position Thermal Compaction Planner ----

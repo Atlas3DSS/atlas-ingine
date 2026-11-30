@@ -84,6 +84,9 @@ struct AttnPrepParams {
   int page_shift = 0;
   bool out_fp8 = false;
   bool out_q4 = false;
+  // Evaluate tau(pos) with the position held exactly in FP64 (kernels/common/log_scale_tau.h). Off by default:
+  // the FP32 form is the reference for every existing output, and the two differ by at most 1 ulp of tau.
+  bool tau_fp64 = false;
 };
 // model._qkv per token: q (scale, clip, tau, BF16), rel (scale, clip, tau, BF16), keys/values through the
 // static (sliding) or dynamic (full) conv, BF16, key clip / value RMS norm, stored at the cache precision.

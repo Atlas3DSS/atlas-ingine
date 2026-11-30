@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,9 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <vector>
 
 // Independent global operator new / delete allocation tracker (16-byte aligned header) so tests verify
@@ -978,6 +982,470 @@ void test_v3_compilerkv_head_weights() {
   std::printf("  [OK] test_v3_compilerkv_head_weights (O(1) retrieval-head table lookup)\n");
 }
 
+// ---- Tier-3 NVMe cold-page spill ----
+std::string spill_test_path(const char* tag) {
+  return (std::filesystem::temp_directory_path() /
+          ("ingine_thermal_kv_1021_spill_" + std::string(tag) + "_" + std::to_string(::getpid()) + ".bin"))
+      .string();
+}
+
+// One deterministic 256-token page (distinct content per `seed`) as packed Q4_0 + FP16 sub-block centroids.
+struct SpillTestPage {
+  std::vector<std::uint8_t> packed;
+  std::vector<std::uint16_t> cent;
+  std::vector<std::int32_t> toks;
+};
+
+SpillTestPage make_spill_test_page(int seed) {
+  const int mp = kDefaultMicroPageTokens;
+  const int n_sub = mp / kSubBlockTokens;
+  SpillTestPage pg;
+  pg.packed.resize(2ULL * std::size_t(kNumFullVisits) * std::size_t(mp) * std::size_t(kQ4RowBytes));
+  pg.cent.assign(std::size_t(n_sub) * std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0);
+  std::vector<float> row(static_cast<std::size_t>(kKvDim));
+  const std::size_t half = pg.packed.size() / 2;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    for (int t = 0; t < mp; ++t) {
+      for (int kv = 0; kv < 2; ++kv) {
+        for (int c = 0; c < kKvDim; ++c) {
+          row[std::size_t(c)] = std::sin(float(seed * 7919 + fi * 131 + t * 17 + c + kv * 3) * 0.011f) * (1.0f + 0.1f * float(seed % 5));
+        }
+        std::uint8_t* dst = pg.packed.data() + (kv ? half : 0) +
+                            (std::size_t(fi) * std::size_t(mp) + std::size_t(t)) * std::size_t(kQ4RowBytes);
+        pack_q4_0_row(row.data(), dst);
+        if (kv == 0) {
+          std::uint16_t* cdst = pg.cent.data() +
+                                (std::size_t(t / kSubBlockTokens) * std::size_t(kNumFullVisits) + std::size_t(fi)) * kKvDim;
+          if (t % kSubBlockTokens == 0) {
+            for (int c = 0; c < kKvDim; ++c) cdst[c] = f32_to_fp16_bits(row[std::size_t(c)]);
+          }
+        }
+      }
+    }
+  }
+  for (int i = 0; i < 24; ++i) pg.toks.push_back(40000 + seed * 24 + i);
+  pg.toks.push_back(7);
+  pg.toks.push_back(8 + (seed % 3));
+  return pg;
+}
+
+int park_spill_test_page(DeepMetalRamStore& store, const SpillTestPage& pg, int seed) {
+  const std::optional<std::string> tag =
+      (seed % 4 == 1) ? std::optional<std::string>("RIDGE_STEERABLE_long_routing_tag_on_heap") : std::nullopt;
+  return store.park_page_q4(std::int64_t(seed) * kDefaultMicroPageTokens, kDefaultMicroPageTokens, pg.packed, pg.cent,
+                            0.25 + 0.01 * seed, 0.0, StorageAction::WarmHostRamPark, tag, false, &pg.toks);
+}
+
+void test_nvme_spill_roundtrip_bit_identical_to_ram_store() {
+  const int n_pages = 10;
+  const std::uint64_t one_page_q4 =
+      2ULL * std::uint64_t(kNumFullVisits) * std::uint64_t(kDefaultMicroPageTokens) * std::uint64_t(kQ4RowBytes);
+  const std::string path = spill_test_path("roundtrip");
+  std::vector<SpillTestPage> pages;
+  for (int i = 0; i < n_pages; ++i) pages.push_back(make_spill_test_page(i));
+
+  std::string digest_ram, digest_spill;
+  {
+    DeepMetalRamStore ram(256ULL << 20);
+    DeepMetalRamStore spill(256ULL << 20);
+    CHECK(!ram.nvme_spill_enabled() && ram.spilled_page_count() == 0 && ram.spilled_disk_bytes() == 0 &&
+              ram.spill_rehydrated_pages() == 0 && ram.spill_crc_errors() == 0 && ram.spill_io_errors() == 0,
+          "a store without spill reports no spill state");
+    std::string err;
+    CHECK(spill.configure_nvme_spill(path, one_page_q4 * 2ULL, /*unlink_on_close=*/true, &err) && err.empty(),
+          "configure_nvme_spill ok");
+    CHECK(spill.nvme_spill_enabled(), "spill enabled after configure");
+    for (int i = 0; i < n_pages; ++i) {
+      CHECK(park_spill_test_page(ram, pages[std::size_t(i)], i) == i, "park RAM-only page");
+      CHECK(park_spill_test_page(spill, pages[std::size_t(i)], i) == i, "park spill-store page");
+    }
+    CHECK(spill.page_count() == std::size_t(n_pages) && spill.spilled_page_count() == std::size_t(n_pages - 2),
+          "first two pages stay in RAM, the remaining eight spill");
+    CHECK(spill.ram_q4_bytes() == one_page_q4 * 2ULL && spill.spilled_disk_bytes() == one_page_q4 * 8ULL,
+          "exact RAM and disk payload byte counts");
+    CHECK(ram.ram_q4_bytes() == one_page_q4 * std::uint64_t(n_pages), "RAM-only store holds every payload");
+    CHECK(std::filesystem::file_size(path) == one_page_q4 * 8ULL, "spill file holds exactly the spilled payloads");
+    CHECK(spill.total_parked_tokens() == ram.total_parked_tokens(), "same parked token count");
+
+    for (int i = 0; i < n_pages; ++i) {
+      const bool spilled = spill.page_is_spilled(i);
+      CHECK(spilled == (i >= 2) && !ram.page_is_spilled(i), "page_is_spilled matches the RAM cap");
+      CHECK(spill.page(i).q4_kv_payload.empty() == spilled, "a spilled page keeps no payload on the heap");
+      CHECK(spill.page(i).payload_crc32c == ram.page(i).payload_crc32c, "same CRC32C recorded at park time");
+      std::vector<std::uint8_t> a, b;
+      CHECK(ram.rehydrate_page_q4(i, a) && spill.rehydrate_page_q4(i, b), "rehydrate from both stores");
+      CHECK(a == b && a == pages[std::size_t(i)].packed, "spill round-trip is bit-identical to the RAM-only store");
+      std::array<std::vector<float>, kNumFullVisits> ka, va, kb, vb;
+      CHECK(ram.rehydrate_page_f32(i, ka, va) && spill.rehydrate_page_f32(i, kb, vb), "rehydrate f32 from both");
+      for (int fi = 0; fi < kNumFullVisits; ++fi) {
+        CHECK(ka[std::size_t(fi)].size() == kb[std::size_t(fi)].size() &&
+                  std::memcmp(ka[std::size_t(fi)].data(), kb[std::size_t(fi)].data(),
+                              ka[std::size_t(fi)].size() * sizeof(float)) == 0 &&
+                  std::memcmp(va[std::size_t(fi)].data(), vb[std::size_t(fi)].data(),
+                              va[std::size_t(fi)].size() * sizeof(float)) == 0,
+              "unpacked FP32 K/V bit-identical with and without spill");
+      }
+    }
+    CHECK(spill.spill_rehydrated_pages() == 16 && spill.spill_crc_errors() == 0 && spill.spill_io_errors() == 0,
+          "8 spilled pages read back twice each, no CRC or I/O errors");
+
+    // Retrieval reads only the RAM-resident index, so ranking and scores do not depend on where payloads live.
+    std::array<std::vector<float>, kNumFullVisits> q;
+    for (int fi = 0; fi < kNumFullVisits; ++fi) {
+      q[std::size_t(fi)].resize(std::size_t(2 * kQHeads * kHeadDim));
+      for (std::size_t i = 0; i < q[std::size_t(fi)].size(); ++i) {
+        q[std::size_t(fi)][i] = std::cos(float(fi * 37 + int(i)) * 0.013f);
+      }
+    }
+    const std::vector<std::int32_t> q_ids = {7, 40000 + 5 * 24, 40000 + 5 * 24 + 1};
+    const auto ha = ram.retrieve_top_k(q, 2, 4, false, &q_ids, 0.6);
+    const auto hb = spill.retrieve_top_k(q, 2, 4, false, &q_ids, 0.6);
+    CHECK(ha.size() == hb.size() && !ha.empty(), "same hit count");
+    for (std::size_t i = 0; i < ha.size(); ++i) {
+      CHECK(ha[i].page_id == hb[i].page_id &&
+                std::memcmp(&ha[i].final_score, &hb[i].final_score, sizeof(double)) == 0,
+            "identical ranking and bit-identical scores with and without spill");
+    }
+    digest_ram = ram.index_digest_sha256();
+    digest_spill = spill.index_digest_sha256();
+    CHECK(digest_ram == digest_spill, "index digest does not depend on spill placement");
+
+    // clear() keeps spill configured and reuses the file from offset 0.
+    spill.clear();
+    CHECK(spill.page_count() == 0 && spill.spilled_page_count() == 0 && spill.spilled_disk_bytes() == 0 &&
+              spill.ram_q4_bytes() == 0 && std::filesystem::file_size(path) == 0,
+          "clear() empties the spill file and counters");
+    CHECK(park_spill_test_page(spill, pages[0], 0) == 0 && !spill.page_is_spilled(0), "store reusable after clear");
+    CHECK(!spill.configure_nvme_spill(path, 0, true, &err) && !err.empty(),
+          "spill cannot be reconfigured once pages are parked");
+  }
+  CHECK(!std::filesystem::exists(path), "spill file removed when the store is destroyed (unlink_on_close)");
+
+  // Cap 0 spills every page; unlink_on_close=false leaves the file in place.
+  {
+    DeepMetalRamStore all_spill(256ULL << 20);
+    CHECK(all_spill.configure_nvme_spill(path, 0, /*unlink_on_close=*/false), "configure cap 0");
+    for (int i = 0; i < 3; ++i) CHECK(park_spill_test_page(all_spill, pages[std::size_t(i)], i) == i, "park");
+    CHECK(all_spill.spilled_page_count() == 3 && all_spill.ram_q4_bytes() == 0, "cap 0 spills every page");
+    std::vector<std::uint8_t> b;
+    CHECK(all_spill.rehydrate_page_q4(1, b) && b == pages[1].packed, "cap-0 page round-trips");
+  }
+  CHECK(std::filesystem::exists(path) && std::filesystem::file_size(path) == one_page_q4 * 3ULL,
+        "spill file kept when unlink_on_close is false");
+  std::filesystem::remove(path);
+
+  // Startup errors: an unopenable path is reported, never silently ignored.
+  {
+    DeepMetalRamStore bad(64ULL << 20);
+    std::string err;
+    const std::string missing_dir = "/nonexistent_ingine_spill_dir/spill.bin";
+    CHECK(!bad.configure_nvme_spill(missing_dir, 0, true, &err) && err.find(missing_dir) != std::string::npos,
+          "configure_nvme_spill reports the path that failed to open");
+    CHECK(!bad.nvme_spill_enabled(), "failed configure leaves spill off");
+    std::string perr;
+    CHECK(!probe_nvme_spill_path(missing_dir, &perr) && perr.find(missing_dir) != std::string::npos,
+          "probe_nvme_spill_path reports the path that failed");
+    CHECK(!probe_nvme_spill_path("", &perr), "empty spill path rejected");
+    CHECK(probe_nvme_spill_path(path, &perr) && !std::filesystem::exists(path),
+          "probe succeeds on a writable path and removes the file it created");
+    {
+      std::ofstream keep(path, std::ios::binary);
+      keep << "existing";
+    }
+    CHECK(probe_nvme_spill_path(path, &perr) && std::filesystem::file_size(path) == 8,
+          "probe leaves an existing file and its size untouched");
+    std::filesystem::remove(path);
+  }
+  std::printf("  [OK] test_nvme_spill_roundtrip_bit_identical_to_ram_store (10 pages, 8 spilled, payload/f32/ranking/digest identical)\n");
+}
+
+void test_nvme_spill_corruption_and_short_read_fail_closed() {
+  const std::uint64_t one_page_q4 =
+      2ULL * std::uint64_t(kNumFullVisits) * std::uint64_t(kDefaultMicroPageTokens) * std::uint64_t(kQ4RowBytes);
+  const std::string path = spill_test_path("corrupt");
+  {
+    DeepMetalRamStore store(256ULL << 20);
+    CHECK(store.configure_nvme_spill(path, one_page_q4, /*unlink_on_close=*/true), "configure");
+    std::vector<SpillTestPage> pages;
+    for (int i = 0; i < 6; ++i) {
+      pages.push_back(make_spill_test_page(i));
+      CHECK(park_spill_test_page(store, pages.back(), i) == i, "park");
+    }
+    CHECK(store.spilled_page_count() == 5, "pages 1..5 spilled");
+
+    // (a) One flipped bit through the test hook.
+    std::vector<std::uint8_t> out(3, 0xAB);
+    std::array<std::vector<float>, kNumFullVisits> k, v;
+    CHECK(store.corrupt_byte_for_test(2, 4096), "flip one bit of spilled page 2");
+    CHECK(!store.rehydrate_page_q4(2, out) && out.empty(), "corrupted spilled page fails closed with no payload");
+    CHECK(!store.rehydrate_page_f32(2, k, v), "f32 rehydration of a corrupted spilled page fails closed");
+    CHECK(store.spill_crc_errors() == 2 && store.spill_io_errors() == 0, "both attempts counted as CRC errors");
+
+    // (b) Corruption made behind the store's back, directly in the file (page 4 is the 4th spilled extent).
+    {
+      std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+      CHECK(bool(f), "open spill file externally");
+      const std::streamoff off = std::streamoff(3 * one_page_q4 + 99);
+      f.seekg(off);
+      char c = 0;
+      f.read(&c, 1);
+      c = char(c ^ 0x40);
+      f.seekp(off);
+      f.write(&c, 1);
+    }
+    CHECK(!store.rehydrate_page_q4(4, out) && out.empty(), "external spill-file corruption is detected");
+    CHECK(store.spill_crc_errors() == 3, "external corruption counted");
+
+    // (c) Untouched pages (RAM page 0, spilled pages 1 and 3) still round-trip exactly.
+    for (int i : {0, 1, 3}) {
+      CHECK(store.rehydrate_page_q4(i, out) && out == pages[std::size_t(i)].packed, "intact page still exact");
+    }
+
+    // (d) Short read: the file loses the tail of the last spilled page.
+    std::filesystem::resize_file(path, 5 * one_page_q4 - 1000);
+    CHECK(!store.rehydrate_page_q4(5, out) && out.empty(), "short read of a truncated spill file fails closed");
+    CHECK(!store.rehydrate_page_f32(5, k, v), "f32 rehydration of a truncated page fails closed");
+    CHECK(store.spill_io_errors() == 2 && store.spill_crc_errors() == 3, "short reads counted as I/O errors");
+    CHECK(store.rehydrate_page_q4(3, out) && out == pages[3].packed, "pages before the truncation still exact");
+    CHECK(store.spill_rehydrated_pages() == 3, "only verified reads of spilled pages count as rehydrated");
+  }
+  CHECK(!std::filesystem::exists(path), "spill file removed");
+  std::printf("  [OK] test_nvme_spill_corruption_and_short_read_fail_closed (bit flip, external edit, truncation)\n");
+}
+
+void test_nvme_spill_retained_heap_accounting() {
+  const int n_tok = kDefaultMicroPageTokens;
+  const std::size_t packed_sz = 2ULL * std::size_t(kNumFullVisits) * std::size_t(n_tok) * std::size_t(kQ4RowBytes);
+  const std::size_t cent_sz = std::size_t(n_tok / kSubBlockTokens) * std::size_t(kNumFullVisits) * std::size_t(kKvDim);
+  const std::vector<std::uint8_t> packed_q4(packed_sz, 0x33);
+  const std::vector<std::uint16_t> cent_fp16(cent_sz, 0x3800);
+  const int n_pages = 12;
+  std::vector<std::vector<std::int32_t>> ids(static_cast<std::size_t>(n_pages));
+  for (int p = 0; p < n_pages; ++p) {
+    for (int i = 0; i < n_tok; ++i) ids[std::size_t(p)].push_back(200000 + p * n_tok + i);
+  }
+  auto park = [&](DeepMetalRamStore& st, int p) {
+    return st.park_page_q4(std::int64_t(p) * n_tok, n_tok, packed_q4, cent_fp16, 0.5, 0.0,
+                           StorageAction::WarmHostRamPark, std::nullopt, false, &ids[std::size_t(p)]);
+  };
+  const std::string path = spill_test_path("accounting");
+  const std::uint64_t policy_cap = std::uint64_t(n_pages * n_tok) * ingine::model::kElasticKvParkedBytesPerToken;
+
+  // (a) RAM-only reference for the same pages.
+  DeepMetalRamStore ram_only(policy_cap);
+  for (int p = 0; p < n_pages; ++p) CHECK(park(ram_only, p) == p, "RAM-only park");
+
+  // (b) Spill store: retained bytes still upper-bound real heap growth, stay under the cap, and drop by the
+  //     spilled payload (the extent index is the only spill-specific heap).
+  {
+    DeepMetalRamStore store(policy_cap);
+    CHECK(store.configure_nvme_spill(path, std::uint64_t(packed_sz) * 3ULL, true), "configure 3-page RAM Q4 cap");
+    const std::int64_t live0 = g_live_new_bytes.load(std::memory_order_relaxed);
+    for (int p = 0; p < n_pages; ++p) {
+      CHECK(park(store, p) == p, "spill-store park");
+      const std::int64_t live = g_live_new_bytes.load(std::memory_order_relaxed) - live0;
+      CHECK(std::uint64_t(live) <= store.used_ram_bytes() && store.used_ram_bytes() <= policy_cap,
+            "after every park: live operator-new bytes <= used_ram_bytes <= cap with spill on");
+    }
+    CHECK(store.spilled_page_count() == std::size_t(n_pages - 3), "9 of 12 pages spilled");
+    const std::uint64_t spilled_payload = std::uint64_t(packed_sz) * std::uint64_t(n_pages - 3);
+    CHECK(store.used_ram_bytes() < ram_only.used_ram_bytes(), "spilled payloads are not charged to host RAM");
+    CHECK(store.used_ram_bytes() + spilled_payload >= ram_only.used_ram_bytes(),
+          "everything except the spilled payload is still charged");
+    CHECK(store.used_ram_bytes() + spilled_payload - ram_only.used_ram_bytes() <= 4096,
+          "spill adds only its small extent index to retained heap");
+    CHECK(store.ram_q4_bytes() == std::uint64_t(packed_sz) * 3ULL, "RAM Q4 payload held at the cap");
+    const std::uint64_t per_tok = store.used_ram_bytes() / std::uint64_t(n_pages * n_tok);
+    CHECK(per_tok < ingine::model::kElasticKvQ4PayloadBytesPerToken, "retained bytes/token below the payload rate");
+    // Policy estimate with spill still upper-bounds the real retained store.
+    ingine::model::ElasticKvTuning tuning;
+    tuning.nvme_spill = true;
+    tuning.ram_q4_cap_bytes = std::uint64_t(packed_sz) * 3ULL;
+    const int dense_ctx = 65536;
+    const int target_vram = ingine::model::elastic_vram_target_tokens(dense_ctx, 3072);
+    const std::uint64_t est_store = ingine::model::estimate_elastic_parked_store_bytes(
+        target_vram + n_pages * n_tok, dense_ctx, 3072, 0, tuning);
+    CHECK(est_store >= store.used_ram_bytes(), "spill-aware policy estimate upper-bounds the retained store");
+  }
+  CHECK(!std::filesystem::exists(path), "spill file removed");
+
+  // (c) A host-RAM cap too small for the RAM-only store is enough once payloads spill.
+  {
+    const std::uint64_t small_cap = std::uint64_t(packed_sz) * 4ULL;
+    DeepMetalRamStore ram_small(small_cap);
+    int ram_parked = 0;
+    while (ram_parked < n_pages && park(ram_small, ram_parked) == ram_parked) ++ram_parked;
+    CHECK(ram_parked >= 1 && ram_parked < 4, "RAM-only store refuses once payloads exceed the host-RAM cap");
+    DeepMetalRamStore spill_small(small_cap);
+    CHECK(spill_small.configure_nvme_spill(path, std::uint64_t(packed_sz), true), "configure 1-page RAM Q4 cap");
+    for (int p = 0; p < n_pages; ++p) CHECK(park(spill_small, p) == p, "all pages park under the same cap with spill");
+    CHECK(spill_small.used_ram_bytes() <= small_cap, "retained bytes within the small cap");
+  }
+
+  // (d) Fail-closed before mutation with spill on. Sweep host-RAM caps between "nothing fits" and "all 12
+  //     spilled pages fit": every park that is accepted keeps live <= used <= cap, and the first park that is
+  //     refused leaves the store, the spill file and the heap exactly as they were.
+  {
+    DeepMetalRamStore probe(policy_cap);
+    CHECK(probe.configure_nvme_spill(path, 0, true), "configure probe");
+    for (int p = 0; p < n_pages; ++p) CHECK(park(probe, p) == p, "probe park");
+    const std::uint64_t full_used = probe.used_ram_bytes();
+    probe.clear();
+    const std::string path2 = spill_test_path("accounting_tight");
+    bool saw_partial_refusal = false, saw_all_accepted = false;
+    const int n_caps = 48;
+    for (int ci = 0; ci <= n_caps; ++ci) {
+      const std::uint64_t cap = full_used * std::uint64_t(ci) / std::uint64_t(n_caps) + (ci == n_caps ? 65536ULL : 0ULL);
+      DeepMetalRamStore tight(cap);
+      CHECK(tight.configure_nvme_spill(path2, 0, true), "configure tight");
+      const std::int64_t live0 = g_live_new_bytes.load(std::memory_order_relaxed);
+      int parked = 0;
+      for (; parked < n_pages; ++parked) {
+        const std::uint64_t used_before = tight.used_ram_bytes();
+        const std::string digest_before = tight.index_digest_sha256();
+        const std::uint64_t disk_before = tight.spilled_disk_bytes();
+        const auto size_before = std::filesystem::file_size(path2);
+        const std::int64_t live_before = g_live_new_bytes.load(std::memory_order_relaxed);
+        const int rc = park(tight, parked);
+        const std::int64_t live_after = g_live_new_bytes.load(std::memory_order_relaxed);
+        if (rc == parked) {
+          CHECK(std::uint64_t(live_after - live0) <= tight.used_ram_bytes() + digest_before.capacity() + 1 &&
+                    tight.used_ram_bytes() <= cap,
+                "accepted spilled page keeps live <= used <= cap");
+          continue;
+        }
+        CHECK(rc == -1, "a page over the retained cap is refused");
+        CHECK(tight.page_count() == std::size_t(parked) && tight.used_ram_bytes() == used_before &&
+                  tight.spilled_disk_bytes() == disk_before && tight.spilled_page_count() == std::size_t(parked) &&
+                  tight.total_parked_tokens() == std::int64_t(parked) * n_tok,
+              "refusal leaves store counters unchanged");
+        CHECK(tight.index_digest_sha256() == digest_before && std::filesystem::file_size(path2) == size_before,
+              "refusal leaves the index digest and the spill file unchanged");
+        CHECK(live_after == live_before, "refusal leaves live heap unchanged");
+        CHECK(tight.spill_io_errors() == 0, "a RAM-cap refusal is not an I/O error");
+        if (parked > 0) saw_partial_refusal = true;
+        break;
+      }
+      if (parked == n_pages) saw_all_accepted = true;
+    }
+    CHECK(saw_partial_refusal && saw_all_accepted,
+          "cap sweep must exercise both a refusal on a populated spill store and full acceptance");
+  }
+
+  // (e) Flags-off path: a store that never configures spill, and one that configures then disables it, retain
+  //     exactly the same bytes as each other for identical parks.
+  {
+    DeepMetalRamStore toggled(policy_cap);
+    CHECK(toggled.configure_nvme_spill(path, 0, true), "configure");
+    CHECK(toggled.configure_nvme_spill("", 0, true) && !toggled.nvme_spill_enabled(), "empty path turns spill off");
+    CHECK(!std::filesystem::exists(path), "turning spill off removes the scratch file");
+    for (int p = 0; p < n_pages; ++p) CHECK(park(toggled, p) == p, "park after disabling spill");
+    CHECK(toggled.used_ram_bytes() == ram_only.used_ram_bytes() && toggled.spilled_page_count() == 0 &&
+              toggled.ram_q4_bytes() == ram_only.ram_q4_bytes(),
+          "spill off => retained-heap accounting identical to a store that never configured it");
+  }
+  std::printf("  [OK] test_nvme_spill_retained_heap_accounting (live_new <= used <= cap with spill; pre-mutation refusal; off == never configured)\n");
+}
+
+// Everything a failed park must leave untouched.
+struct SpillStoreSnapshot {
+  std::size_t pages, spilled_pages;
+  std::uint64_t used_ram, spilled_disk, ram_q4;
+  std::int64_t parked_tokens;
+  std::string index_digest;
+  bool operator==(const SpillStoreSnapshot& o) const {
+    return pages == o.pages && spilled_pages == o.spilled_pages && used_ram == o.used_ram &&
+           spilled_disk == o.spilled_disk && ram_q4 == o.ram_q4 && parked_tokens == o.parked_tokens &&
+           index_digest == o.index_digest;
+  }
+};
+
+SpillStoreSnapshot snapshot_spill_store(const DeepMetalRamStore& st) {
+  return {st.page_count(),   st.spilled_page_count(),   st.used_ram_bytes(),      st.spilled_disk_bytes(),
+          st.ram_q4_bytes(), st.total_parked_tokens(), st.index_digest_sha256()};
+}
+
+// park_page_q4 writes the payload before it changes any state, so a write that fails (device full, or cut
+// short part-way through) must return -1, count one I/O error and leave the store and the heap as they were.
+void test_nvme_spill_failed_write_leaves_store_unchanged() {
+  const SpillTestPage p0 = make_spill_test_page(0), p1 = make_spill_test_page(1), p2 = make_spill_test_page(2);
+  const std::uint64_t one_page_q4 = p0.packed.size();
+
+  // (a) Every write fails with ENOSPC: /dev/full accepts open() and refuses every write.
+  struct stat dev_full {};
+  const bool have_dev_full = ::stat("/dev/full", &dev_full) == 0 && S_ISCHR(dev_full.st_mode);
+  if (have_dev_full) {
+    DeepMetalRamStore st(256ULL << 20);
+    std::string err;
+    CHECK(st.configure_nvme_spill("/dev/full", 0, /*unlink_on_close=*/false, &err), "configure spill on /dev/full");
+    const SpillStoreSnapshot before = snapshot_spill_store(st);
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+      const std::int64_t live_before = g_live_new_bytes.load(std::memory_order_relaxed);
+      const int rc = park_spill_test_page(st, attempt == 1 ? p0 : p1, attempt - 1);
+      const std::int64_t live_after = g_live_new_bytes.load(std::memory_order_relaxed);
+      CHECK(rc == -1, "park on a full device is refused");
+      CHECK(live_after == live_before, "refused park on a full device leaves the heap unchanged");
+      CHECK(st.spill_io_errors() == std::uint64_t(attempt), "each failed spill write counts one I/O error");
+      CHECK(snapshot_spill_store(st) == before, "failed spill write leaves pages, bytes and index digest unchanged");
+    }
+    CHECK(st.spill_crc_errors() == 0 && st.spill_rehydrated_pages() == 0, "a failed write is not a CRC error or a read");
+  } else {
+    std::printf("  [note] /dev/full is not a character device here; the ENOSPC case was not run\n");
+  }
+
+  // (b) The third write is cut short by RLIMIT_FSIZE (2.5 payloads): pwrite stores half the payload, then
+  //     fails with EFBIG. The first two pages stay readable, and once the limit is lifted the same page
+  //     parks and the store equals a RAM-only store holding the same three pages.
+  const std::string path = spill_test_path("failed_write");
+  {
+    DeepMetalRamStore st(256ULL << 20), ram(256ULL << 20);
+    CHECK(st.configure_nvme_spill(path, 0, /*unlink_on_close=*/true), "configure cap 0");
+    CHECK(park_spill_test_page(st, p0, 0) == 0 && park_spill_test_page(st, p1, 1) == 1, "two pages spill");
+    CHECK(park_spill_test_page(ram, p0, 0) == 0 && park_spill_test_page(ram, p1, 1) == 1 &&
+              park_spill_test_page(ram, p2, 2) == 2,
+          "RAM-only reference parks three pages");
+    const SpillStoreSnapshot two_pages = snapshot_spill_store(st);
+
+    struct rlimit old_limit {};
+    CHECK(::getrlimit(RLIMIT_FSIZE, &old_limit) == 0, "getrlimit");
+    struct rlimit cut = old_limit;
+    cut.rlim_cur = rlim_t(one_page_q4 * 2ULL + one_page_q4 / 2ULL);
+    // A write past RLIMIT_FSIZE raises SIGXFSZ, which terminates the process unless ignored.
+    const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+    CHECK(::setrlimit(RLIMIT_FSIZE, &cut) == 0, "lower RLIMIT_FSIZE");
+    const std::int64_t live_before = g_live_new_bytes.load(std::memory_order_relaxed);
+    const int rc_cut = park_spill_test_page(st, p2, 2);
+    const std::int64_t live_after = g_live_new_bytes.load(std::memory_order_relaxed);
+    const bool restored = ::setrlimit(RLIMIT_FSIZE, &old_limit) == 0;
+    std::signal(SIGXFSZ, old_handler);
+    CHECK(restored, "restore RLIMIT_FSIZE");
+    CHECK(rc_cut == -1, "park whose spill write is cut short is refused");
+    CHECK(live_after == live_before, "partial spill write leaves the heap unchanged");
+    CHECK(st.spill_io_errors() == 1, "partial spill write counts one I/O error");
+    CHECK(snapshot_spill_store(st) == two_pages, "partial spill write leaves pages, bytes and index digest unchanged");
+    CHECK(std::filesystem::file_size(path) == one_page_q4 * 2ULL + one_page_q4 / 2ULL,
+          "the cut write reached the file: half of the third payload is on disk, unreferenced");
+
+    std::vector<std::uint8_t> a, b;
+    CHECK(st.rehydrate_page_q4(0, a) && a == p0.packed, "page 0 still reads back after the failed write");
+    CHECK(st.rehydrate_page_q4(1, a) && a == p1.packed, "page 1 still reads back after the failed write");
+
+    CHECK(park_spill_test_page(st, p2, 2) == 2, "the same page parks once the limit is lifted");
+    CHECK(st.spilled_page_count() == 3 && st.spilled_disk_bytes() == one_page_q4 * 3ULL &&
+              std::filesystem::file_size(path) == one_page_q4 * 3ULL,
+          "the retried page overwrites the partial payload at the same offset");
+    for (int i = 0; i < 3; ++i) {
+      CHECK(st.rehydrate_page_q4(i, a) && ram.rehydrate_page_q4(i, b) && a == b,
+            "after the retry every page is bit-identical to the RAM-only store");
+    }
+    CHECK(st.spill_crc_errors() == 0 && st.spill_io_errors() == 1, "no CRC error; the one I/O error stays counted");
+    CHECK(st.index_digest_sha256() == ram.index_digest_sha256(), "index digest equals the RAM-only store's");
+  }
+  CHECK(!std::filesystem::exists(path), "spill file removed");
+  std::printf("  [OK] test_nvme_spill_failed_write_leaves_store_unchanged (%s; RLIMIT_FSIZE partial write, then retry)\n",
+              have_dev_full ? "/dev/full ENOSPC" : "ENOSPC case not run");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1003,6 +1471,10 @@ int main(int argc, char** argv) {
   test_matched_ram_baselines_b1_b1b_b2();
   test_v3_two_hop_rare_idf_bridge_and_coarse_shortlist();
   test_v3_compilerkv_head_weights();
-  std::printf("thermal_kv_1021_cpu ok (15/15 suites PASSED)\n");
+  test_nvme_spill_roundtrip_bit_identical_to_ram_store();
+  test_nvme_spill_corruption_and_short_read_fail_closed();
+  test_nvme_spill_retained_heap_accounting();
+  test_nvme_spill_failed_write_leaves_store_unchanged();
+  std::printf("thermal_kv_1021_cpu ok (19/19 suites PASSED)\n");
   return 0;
 }
