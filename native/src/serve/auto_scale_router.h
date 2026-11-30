@@ -145,7 +145,7 @@ struct AutoScaleForwardResult {
 };
 
 // Builds a live, non-baked 0.8B Fast Talker bridge request (Lace 4th-wall or seamless opening clause),
-// grounded in the user's latest prompt plus optional Verified Ledger and thermal heatmap context.
+// built from the user's latest prompt plus optional caller-supplied context (not verified by the server).
 Json build_fast_talker_bridge_request(AutoScaleTier target_tier,
                                       const Json& incoming_body,
                                       const AutoScaleBridgeContext& ctx,

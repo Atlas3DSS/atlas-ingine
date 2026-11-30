@@ -749,7 +749,7 @@ Json build_fast_talker_bridge_request(AutoScaleTier target_tier,
   if (ctx.mode == AutoScaleBridgeMode::Seamless) {
     sys = "You are Atlas Inkling's instant 0.8B opening-clause fast talker running locally on the user's device. "
           "Write STRICTLY ONE crisp, grounded opening sentence (10 to 20 words) that directly frames the user's "
-          "question using any verified facts below, ending with a period. A deeper ";
+          "question using any context given below, ending with a period. A deeper ";
     sys += brain_label;
     sys += " will immediately continue right after your sentence, so do not answer the whole question and never use "
            "stalling filler.";
@@ -759,7 +759,7 @@ Json build_fast_talker_bridge_request(AutoScaleTier target_tier,
     sys += brain_label;
     sys += " right now. Break the 4th wall with ONE short, fresh, playful sentence (9 to 20 words) acknowledging "
            "you're poking the bigger brain for them while staying grounded in the user's exact topic and any "
-           "verified facts below. Never repeat canned slogans, never guess the final answer, and output plain text only.";
+           "context given below. Never repeat canned slogans, never guess the final answer, and output plain text only.";
   }
   if (!ctx.lace_steering.empty()) {
     sys += "\nLace persona steering: ";
@@ -824,7 +824,12 @@ static bool bridge_compatible_request(const Json& body) {
       present("top_logprobs")) {
     return false;
   }
-  if (auto it = body.find("n"); it != body.end() && it->is_number_integer() && it->get<long long>() > 1) return false;
+  // Constrained-output fields of other OpenAI-compatible servers a tier may run (llama-server, vLLM).
+  for (const char* key : {"grammar", "json_schema", "guided_json", "guided_regex", "guided_choice",
+                          "guided_grammar"}) {
+    if (present(key)) return false;
+  }
+  if (auto it = body.find("n"); it != body.end() && it->is_number() && it->get<double>() > 1.0) return false;
   if (auto it = body.find("logprobs"); it != body.end() && !it->is_null() &&
       !(it->is_boolean() && !it->get<bool>())) {
     return false;

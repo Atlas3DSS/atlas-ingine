@@ -869,6 +869,10 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
     CHECK(sys.find("Adreno 750") != std::string::npos);
     CHECK(sys.find("subgroup reduction") != std::string::npos);
     CHECK(sys.find("desktop GPU big brain") != std::string::npos);
+    // Caller-supplied context must not be presented to the fast talker as verified.
+    CHECK(sys.find("not verified by the server") != std::string::npos);
+    CHECK(sys.find("Verified Ledger") == std::string::npos);
+    CHECK(sys.find("verified facts") == std::string::npos);
 
     // Default-OFF privacy: resolve_auto_scale_bridge_context must force Off when auto_scale is disabled!
     AutoScaleOptions off_opts = opts;
@@ -904,6 +908,10 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
     CHECK(mode_for(with("stop", Json::array({"\n"}))) == AutoScaleBridgeMode::Off);
     CHECK(mode_for(with("n", 2)) == AutoScaleBridgeMode::Off);
     CHECK(mode_for(with("n", 1)) == AutoScaleBridgeMode::Lace4thWall);
+    CHECK(mode_for(with("n", 2.0)) == AutoScaleBridgeMode::Off);
+    for (const char* key : {"grammar", "json_schema", "guided_json", "guided_regex", "guided_choice", "guided_grammar"}) {
+      CHECK(mode_for(with(key, "x")) == AutoScaleBridgeMode::Off);
+    }
     CHECK(mode_for(with("logprobs", true)) == AutoScaleBridgeMode::Off);
     CHECK(mode_for(with("logprobs", false)) == AutoScaleBridgeMode::Lace4thWall);
 
@@ -1029,6 +1037,7 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
   desktop.fail_status.store(0);
 
   // 6) Non-streamed escalation: no bridge. The upstream answer is returned unchanged.
+  const int ft_hits_before_6 = fast_talker.hits.load();
   {
     const Json req{{"model", "phone-27b"},
                    {"messages", Json::array({{{"role", "user"}, {"content", "Explain Vulkan memory barriers"}}})},
@@ -1046,6 +1055,7 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
     const std::string content = j["choices"][0]["message"]["content"].get<std::string>();
     CHECK(content.find("poking the desktop RTX brain") == std::string::npos);
     CHECK(content.find("subgroupAdd across 64-lane waves") != std::string::npos);
+    CHECK(fast_talker.hits.load() == ft_hits_before_6);
   }
 
   // 6b) Streamed structured-output escalation: no bridge chunk may precede the upstream stream.
@@ -1064,8 +1074,24 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
     CHECK(r.body.find("bridge_0.8b") == std::string::npos);
     CHECK(r.body.find("poking the desktop RTX brain") == std::string::npos);
     CHECK(r.body.find("[DONE]") != std::string::npos);
+    CHECK(fast_talker.hits.load() == ft_hits_before_6);
   }
   desktop.sse_first_chunk_delay_ms.store(0);
+
+  // 6c) A local-tier turn with an image part is not sent to the text-only fast talker.
+  {
+    const Json req{
+        {"model", "phone-27b"},
+        {"messages",
+         Json::array({{{"role", "user"},
+                       {"content", Json::array({{{"type", "text"}, {"text", "Hello"}},
+                                                {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}}})}}})},
+        {"max_tokens", 16}};
+    const auto r = post_chat(srv.port(), req);
+    CHECK(fast_talker.hits.load() == ft_hits_before_6);
+    CHECK(r.header("x-ingine-tier") != "phone_fast_talker");
+    CHECK(r.header("x-ingine-route-reason").find("phone_fast_talker") == std::string::npos);
+  }
 
   // 7) Tier-0 fast talker down -> clean fallback to local 27B phone engine!
   fast_talker.fail_status.store(503);
