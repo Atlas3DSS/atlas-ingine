@@ -23,21 +23,31 @@
 - Tesla V100 20M host-RAM eval JSON: `sha256: 5ce72824d05f0fb6b7829f50ae767439c3a9652d01dd168ef0d6970a796f8b3e`
 - Film MP4 exact sha256 verified below before commit.
 
-## Exact Reproduction (Branch `repro/thermal-kv-20m-nvme`, commit `3b00307`)
+## Exact Reproduction
 
-Until Tier-3 NVMe spill is forward-ported onto `main`'s production Arm3 runtime, reproduce the exact 20M RTX 4090 and 8K-window runs directly from branch `repro/thermal-kv-20m-nvme` (`3b00307`):
+The runs above were measured on branch `repro/thermal-kv-20m-nvme` (commit `3b00307`), the original source of
+this feature. Tier-3 NVMe spill, the active-window flags and the Arm3 evaluator are now on `main`, so the same
+command builds and runs from `main`:
 
 ```bash
-git clone -b repro/thermal-kv-20m-nvme https://github.com/Atlas3DSS/atlas-ingine.git
+git clone https://github.com/Atlas3DSS/atlas-ingine.git
 cd atlas-ingine
 cmake -S native -B build-sm89 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89 -DINGINE_BUILD_TESTS=ON
-cmake --build build-sm89 --target model_thermal_kv_1021_cpu eval_thermal_kv_1021 -j 14
-./build-sm89/tests/model/model_thermal_kv_1021_cpu   # 19/19 suites PASS
+cmake --build build-sm89 --target model_thermal_kv_1021_cpu model_eval_thermal_kv_1021_retrieval_cpu eval_thermal_kv_1021 -j 14
+./build-sm89/tests/model/model_thermal_kv_1021_cpu                   # 18/18 suites PASS
+./build-sm89/tests/model/model_eval_thermal_kv_1021_retrieval_cpu    # 2/2 suites PASS
+
+# Evaluation pack (needs the Python `tokenizers` package). --scales must list the scales passed to the evaluator;
+# the token stream is built up to the last one, so the 20M run needs:
+python3 tools/build_thermal_kv_1021_pack.py \
+  --tokenizer /path/to/Inkling-2-Mini-ingine/tokenizer.json \
+  --out-dir /path/to/pack_20m \
+  --scales 5000000,10000000,16000000,20000000
 
 # 20M RTX 4090 Tier-3 NVMe cold-page spill (64K active window; use --vram-max-tokens 8192 --vram-target-tokens 4096 for 8K):
 ./build-sm89/tests/model/eval_thermal_kv_1021 \
   --model-dir /path/to/Inkling-2-Mini-ingine \
-  --pack /path/to/thermal_kv_1021_pack.json \
+  --pack /path/to/pack_20m/thermal_kv_1021_pack.json \
   --out ./rtx4090_20m_nvme_eval.json \
   --arms Arm3_Thermal_Ledger_DeepMetal \
   --scales 5000000,10000000,16000000,20000000 \
@@ -48,3 +58,41 @@ cmake --build build-sm89 --target model_thermal_kv_1021_cpu eval_thermal_kv_1021
   --nvme-spill-file /fast/nvme/atlas_4090_20m_kv_spill.bin --ram-q4-cap-gib 14 --host-ram-cap-gib 32 \
   --decode-speed-probe-tokens 128 --dense-fp8 1
 ```
+
+Flags:
+- `--vram-max-tokens` is the compaction trigger (compact whenever the active full-attention KV rows exceed it) and
+  `--vram-target-tokens` the level one compaction shrinks to. The target must be at least 1344 and at least 256
+  below the maximum.
+- `--nvme-spill-file` names a scratch file for parked Q4_0 page payloads; `--ram-q4-cap-gib` is how many GiB of
+  those payloads stay in host RAM before further pages are written to the file. Centroids, token IDs and the IDF
+  index always stay in RAM. Every page read back from the file is checked against its CRC32C; a mismatch or a short
+  read is counted (`crc_checks_failed`, `spill_crc_errors`, `spill_io_errors` in the report) and the page is not used.
+  The file is removed at exit unless `--keep-nvme-spill` is given.
+
+What differs on `main` from the branch evaluator:
+- Only `Arm3_Thermal_Ledger_DeepMetal` runs. Other arms, the Repulsor / AntiCart fit and gate, the causal-replay
+  modes and the OasisKV scorer options exit with `not available on main; use branch repro/thermal-kv-20m-nvme`.
+  The report lists these under `omitted_on_main`.
+- The retrieval options of the command (`--v3-rare-idf-selectivity`, `--v3-idf-df-power`, `--v3-min-idf-ratio`,
+  `--continuation-halo-pages`, `--max-rehydrate-pages`) run in a retrieval copy that is compiled only into the
+  evaluator (`native/tests/model/eval_thermal_kv_1021_retrieval.cpp`). The server keeps its own retrieval.
+- Past 2^24 = 16,777,216 tokens FP32 cannot represent every position. The evaluator turns on an FP64 form of the
+  position log-scaling (`native/src/kernels/common/log_scale_tau.h`), as the branch computes it. The server leaves
+  it off, so server outputs are unchanged.
+
+Comparison with the branch evaluator, measured on one Tesla V100 (sm_70) with a small pack
+(`--scales 262144,524288`) and otherwise the flags above: the evaluator built from `main` and the one built
+from `3b00307` produced identical checkpoint state hashes, rehydrated pages and answers
+- at 262,144 and 524,288 tokens with the 64K window, both without spill and with a 1 GiB RAM cap
+  (1,379 of 1,834 parked pages on the spill file at 524,288 tokens), and
+- at 262,144 tokens with the 8K window and every parked page on the spill file (`--ram-q4-cap-gib 0`).
+
+Runs from `main` with and without spill were also identical to each other, with 0 CRC32C failures. Nothing
+larger was compared: bit-identity with the branch beyond 524,288 tokens or on another GPU is expected but not
+measured, and the 20M run has not been repeated from `main`. The table at the top is the branch measurement.
+
+The server accepts the same four flags (`ingine-serve --help`): `--nvme-spill-file` with `--ram-q4-cap-gib`, and
+`--vram-max-tokens` / `--vram-target-tokens` as optional overrides of the window it derives from `--max-ctx`
+(the override may not exceed that derived value, and it does not change how much VRAM `--max-ctx` allocates).
+All four are off by default. The server's elastic context limit stays at 2M tokens, so the 20M figures above are
+evaluator runs, not server runs.
