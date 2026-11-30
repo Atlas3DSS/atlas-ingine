@@ -30,7 +30,7 @@ Adding bounded multi-session `ElasticParked` checkpointing in host RAM (strictly
 | Output sequence length (OSL, tok) | `avg 795` · `max 8,277` | `avg 856` · `max 8,277` | `avg 1,226` · **`max 26,571`** | `avg 1,087` · `max 15,919` |
 | Actual server prompt cache read % | **`94.49%`** (`10.30M` / `97.15%` ceil) | **`94.10%`** (`9.38M` / `96.95%` ceil) | **`94.47%`** (`40.27M` / `97.09%` ceil) | **`94.45%`** (`39.64M` / `97.09%` ceil) |
 | Server-log elastic `>65K` hit (`host_parked`) | **`91.18%`** (`92` turns) | **`91.50%`** (`87` turns) | **`94.09%`** (`211` turns) | **`94.07%`** (`208` turns) |
-| Time to First Token (TTFT) | `p50 1,996 ms` · `avg 8,315 ms` | `p50 2,512 ms` · `avg 10,237 ms` | `p50 8,777 ms` · `avg 24,974 ms` (`88.8%` queued) | `p50 12,327 ms` · `avg 28,091 ms` (`85.1%` queued) |
+| Time to First Token (TTFT) | `p50 1,996 ms` · `avg 8,315 ms` | `p50 2,512 ms` · `avg 10,237 ms` | `p50 8,777 ms` · `avg 24,974 ms` (`88.8%` queued) | `p50 12,327 ms` · `avg 28,091 ms` (`88.9%` prof queued) |
 | Inter-Token Latency (ITL) | **`p50 5.48 ms`** · `p99 7.42 ms` | **`p50 7.02 ms`** · `p99 10.63 ms` | **`p50 7.07 ms`** · **`p99 7.54 ms`** | **`p50 7.67 ms`** · `p99 9.29 ms` |
 | Interactivity (`tok/s/user`) | **`avg 185.5`** (`p95 285.9`) | **`avg 171.7`** (`p95 262.3`) | **`avg 175.0`** (`p95 268.6`, `p99 316.9`) | **`avg 172.2`** (`p95 278.8`, `p99 328.6`) |
 | Aggregate throughput (`in / out` tok/s) | `12,086 / 91.7` (`act 145.5`) | `10,714 / 86.5` (`act 132.5`) | **`11,835 / 100.0`** (`act 140.7`) | `11,562 / 87.1` (`act 129.3`) |
@@ -38,7 +38,7 @@ Adding bounded multi-session `ElasticParked` checkpointing in host RAM (strictly
 
 *Forensic audit notes (exact export fidelity):*
 - Profiling runs report `0` errors (`0.00%` error rate) and `0%` context overflow across all 4 runs (`783/783` profiling requests OK). The `900 s` exports record `osl_mismatch_count = 1` and `branch_stats.children_truncated = 3`; the `3600 s` exports record `osl_mismatch_count = 2` (`-0.5%` mean) and `branch_stats.children_truncated = 16/16` from the AgentX trace driver. All runs record `warmup_metrics.error_request_count = 44` (`InvalidInferenceResultError` on AgentX's 44 warmup priming calls, excluded from profiling metrics and passing `submission_valid`).
-- **Queue wait explains the `3600 s` TTFT shift:** Because `--max-batch 1` serializes `c=4` concurrent requests, server logs show `88.8%` (Vast `3600 s`) and `85.1%` (Local `3600 s`) of total first-token wait is `queued=` wait (vs `73.2%` in `900 s`), not prefix recompute.
+- **Queue wait explains the `3600 s` TTFT shift:** Because `--max-batch 1` serializes `c=4` concurrent requests, like-for-like profiling-only server logs show `88.8%` (Vast `3600 s`) and `88.9%` (Local `3600 s`, `85.1%` including warmup) of total first-token wait is `queued=` wait (vs `73.2%` in `900 s`), not prefix recompute.
 - An earlier local `r1` attempt inside a 36 GiB memory cgroup with `--park-host-mb 24576` hit `check_kv_admission` (>80% RAM guard) at `7/69` requests (`10.1%` > `10%` abort threshold) because dense and elastic park budgets each tracked `--park-host-mb`. Raising cgroup RAM to 58 GiB with `--park-host-mb 16384` (`r2`, above) cleared both `900 s` (`94/94`) and `3600 s` (`291/291`) with `0` errors.
 - The stock `main` (`6792100`) diagnostic log ends at `1,020 s` (`11/44` warmup requests completed after `960 s` against the `1,800 s` warmup allowance).
 *Raw exports:*
@@ -96,15 +96,34 @@ Each case places a subtle production-class bug (all existing tests pass on buggy
 - **Honest Python no-Docker audit ([python_nodocker_gold_verify_audit.json](swebench_pro_v2/python_nodocker_gold_verify_audit.json)):** An initial native Python 3.12 run without SWE-bench Pro's per-repo Docker containers scanned `55` tasks (`ansible`, `qutebrowser`, `openlibrary`); our mandatory gold-patch audit proved only `2/16` passed even with the gold patch (`14/16` failed gold due to missing Python 3.11 / `pytest-qt` Docker dependencies; `0/2` solved single-shot by 9B). Those 14 confounded tasks are excluded from scores and archived transparently.
 - *Raw artifacts:* [go_4090_summary.json](swebench_pro_v2/go_4090_summary.json) · [go_4090_tasks.jsonl](swebench_pro_v2/go_4090_tasks.jsonl) · [python_nodocker_gold_verify_audit.json](swebench_pro_v2/python_nodocker_gold_verify_audit.json).
 
-## 5. Official NVIDIA RULER (`4K..65K` Complete; `131K` & `262K` In Progress)
+## 5. Official NVIDIA RULER (`4K..262K` Complete — 9/13-Task Subset)
 
-*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`NVIDIA/RULER` commit `db43f92f`, official `string_match_all`/`string_match_part`, `9` tasks × `16` samples/length = `576` prompts, `0` errors) · SINGLE RTX 4090 (`Inkling-2-Mini` `--max-ctx 65536 --dense-fp8 --kv-fp8`, `temp=0.0`, `enable_thinking=False`). Note: `cwe` skipped because upstream `english_words.json` is an LFS stub in shallow clones.*
+*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`NVIDIA/RULER` commit `db43f92f`, official `string_match_all`/`string_match_part`, `9/13`-task subset × `16` samples/length × `6` lengths = `864` prompts, `0` errors) · SINGLE RTX 4090 (`Inkling-2-Mini` `--max-ctx 65536 --dense-fp8 --kv-fp8`, `temp=0.0`, `enable_thinking=False`). Note: `9/13` tasks evaluated (`niah_multikey_2`, `niah_multikey_3`, `niah_single_3` omitted from this run; `cwe` skipped because upstream `english_words.json` is an LFS stub in shallow clones); `65,536` blends `133` Elastic prompts (`>65,536` actual tok) with `11` Dense `fwe` prompts (`<=65,536` actual tok).*
 
 | Target Length | Regime (`>65,536` = Elastic Arm3) | Mean (9 tasks) | `niah_s1` | `niah_s2` | `mk_1` | `mval` | `mq` | `vt` | `fwe` | `qa_1` | `qa_2` | Avg Lat |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`4,096`** | `100%` Dense (`144/144`) | **`94.44%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `93.8` | `93.8` | `62.5` | `0.62 s` |
-| **`16,384`** | `100%` Dense (`144/144`) | **`92.55%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `97.5` | `97.9` | `75.0` | `62.5` | `2.31 s` |
-| **`32,768`** | `100%` Dense (`144/144`) | **`93.06%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `93.8` | `75.0` | `68.8` | `4.79 s` |
-| **`65,536`** (`avg 69.7K`) | **`92.4%` Elastic** (`133/144`) | **`79.83%`** | **`100.0`** | `81.3` | `75.0` | `78.1` | `82.8` | **`95.0`** | **`100.0`** | `50.0` | `56.3` | `19.85 s` |
+| **`4,096`** (`avg 4.0K`) | `100%` Dense (`144/144`) | **`94.44%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `93.8` | `93.8` | `62.5` | `0.62 s` |
+| **`16,384`** (`avg 17.2K`) | `100%` Dense (`144/144`) | **`92.55%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `97.5` | `97.9` | `75.0` | `62.5` | `2.31 s` |
+| **`32,768`** (`avg 34.6K`) | `100%` Dense (`144/144`) | **`93.06%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `93.8` | `75.0` | `68.8` | `4.79 s` |
+| **`65,536`** (`avg 69.7K`) | **`92.4%` Elastic** (`133` El + `11` Dense `fwe`) | **`79.83%`** | **`100.0`** | `81.2` | `75.0` | `78.1` | `82.8` | **`95.0`** | **`100.0`** | `50.0` | `56.2` | `19.85 s` |
+| **`131,072`** (`avg 140.5K`) | **`100%` Elastic** (`144/144`) | **`62.38%`** | **`100.0`** | `56.2` | `62.5` | `37.5` | `40.6` | **`100.0`** | **`89.6`** | `25.0` | `50.0` | `45.32 s` |
+| **`262,144`** (`avg 281.2K`) | **`100%` Elastic** (`144/144`) | **`57.89%`** | **`100.0`** | `62.5` | `56.2` | `35.9` | `29.7` | **`95.0`** | **`97.9`** | `12.5` | `31.2` | `99.17 s` |
 
-- *Raw artifacts:* [ruler_4k_65k_summary.json](ruler_4090/ruler_4k_65k_summary.json) · [ruler_4k_65k_samples.jsonl](ruler_4090/ruler_4k_65k_samples.jsonl). `131K` and `262K` RULER + full `4k..256k` BABILong will be appended as those parallel cards complete.
+- **Mechanistic finding:** Past the `65,536` Elastic Arm3 threshold, structured synthetic needle/tracking/frequency retrieval holds near ceiling through `281K` actual tokens (`niah_s1 = 100.0%`, `vt = 95.0%`, `fwe = 97.9%`), whereas dense-prose multi-needle and QA tasks (`mval`, `mq`, `qa_1`, `qa_2`) drop under single-shot Top-8 (`2,048`-tok) Q4_0 retrieval.
+- *Raw artifacts:* [ruler_4k_262k_summary.json](ruler_4090/ruler_4k_262k_summary.json) · [ruler_4k_262k_samples.jsonl](ruler_4090/ruler_4k_262k_samples.jsonl) · [ruler_4k_65k_summary.json](ruler_4090/ruler_4k_65k_summary.json) · [ruler_4k_65k_samples.jsonl](ruler_4090/ruler_4k_65k_samples.jsonl).
+
+## 6. Official BABILong (`4k..256k` Complete — `qa1..qa5`)
+
+*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`RMT-team/babilong`, `qa1..qa5` × `25` samples/cell × `6` lengths = `750` prompts, `0` errors) · SINGLE RTX 4090 (`Inkling-2-Mini` `--max-ctx 65536 --dense-fp8 --kv-fp8`, `temp=0.0`, `enable_thinking=False`).*
+
+| Target Length | Regime (`>65,536` = Elastic Arm3) | Mean (`qa1..qa5`) | `qa1` | `qa2` | `qa3` | `qa4` | `qa5` | Avg Prompt Tok | Avg Lat |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`4k`** | `100%` Dense (`125/125`) | **`78.40%`** | `100.0` | `48.0` | `64.0` | `88.0` | `92.0` | `4,068` | `0.66 s` |
+| **`16k`** | `100%` Dense (`125/125`) | **`74.40%`** | `88.0` | `48.0` | `60.0` | `88.0` | `88.0` | `16,592` | `2.48 s` |
+| **`32k`** | `100%` Dense (`125/125`) | **`69.60%`** | `96.0` | `48.0` | `32.0` | `80.0` | `92.0` | `33,165` | `5.06 s` |
+| **`64k`** | `33` Dense (`87.88%`) / `92` Elastic (`46.74%`) | **`57.60%`** | `60.0` | `44.0` | `36.0` | `68.0` | `80.0` | `66,375` | `16.29 s` |
+| **`128k`** | `100%` Elastic (`125/125`) | **`42.40%`** | `36.0` | `36.0` | `32.0` | `28.0` | `80.0` | `132,702` | `43.07 s` |
+| **`256k`** | `100%` Elastic (`125/125`) | **`31.20%`** | `48.0` | `16.0` | `24.0` | `16.0` | `52.0` | `264,157` | `90.29 s` |
+
+- **Boundary isolation at `64k`:** Within the exact same `64k` length bucket, the `33` prompts fitting on-card (`<=65,536` tok, Dense FP8 KV) scored **`87.88%`** while the `92` prompts spilling to Elastic Arm3 (`>65,536` tok, single-shot Top-8 Q4_0 retrieval) scored **`46.74%`**, with Dense outperforming Elastic on **all 5/5 tasks** (`qa1: 5/5 vs 10/20`, `qa2: 3/3 vs 8/22`, `qa3: 4/6 vs 5/19`, `qa4: 8/9 vs 9/16`, `qa5: 9/10 vs 11/15`). This isolates multi-hop prose degradation cleanly to single-shot Top-8 cold-page retrieval rather than base-model context decay.
+- *Raw artifacts:* [babilong_4k_256k_summary.json](babilong_4090/babilong_4k_256k_summary.json) · [babilong_4k_256k_samples.jsonl](babilong_4090/babilong_4k_256k_samples.jsonl).
