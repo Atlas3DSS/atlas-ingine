@@ -987,19 +987,25 @@ int main(int argc, char** argv) {
   std::string b300_ladder_csv;
   std::string build_commit;
   std::string rung_flush_cmd;
+  std::string nvme_spill_file;
+  std::string compare_v4_grid_csv;
   int vram_max_tokens = 65536;
   int vram_target_tokens = 32768;
   int prefill_chunk = 2048;
   int rehydrate_top_k = 8;
   int host_ram_cap_gib = 128;
+  int ram_q4_cap_gib = -1;
   int dense_max_scale = 262144;
   int coarse_scan_threshold = 24000;
+  int coarse_shortlist_k = 512;
   int v3_two_hop_pass1_k = 0;
   int continuation_halo_pages = 0;
   int max_rehydrate_pages = 0;
   double idf_weight = 0.6;
   double v3_idf_df_power = 0.0;
   double v3_min_idf_ratio = 0.0;
+  double oasis_radius_weight = 0.0;
+  double soft_query_pool_weight = 0.0;
   int decode_speed_probe_tokens = 0;
   int stop_below_rung_score = 0;
   int offload_vram_mb = 0;
@@ -1013,6 +1019,8 @@ int main(int argc, char** argv) {
   bool v3_two_hop_bridge = false;
   bool v3_rare_idf_selectivity = false;
   bool stop_after_first_miss = false;
+  bool keep_nvme_spill = false;
+  bool v5_bridge_relative_knee = false;
   bool dry_run_cpu = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -1048,6 +1056,8 @@ int main(int argc, char** argv) {
     else if (a == "--max-rehydrate-pages") max_rehydrate_pages = std::stoi(next());
     else if (a == "--idf-weight") idf_weight = std::stod(next());
     else if (a == "--coarse-scan-threshold") coarse_scan_threshold = std::stoi(next());
+    else if (a == "--coarse-shortlist-k") coarse_shortlist_k = std::stoi(next());
+    else if (a == "--v5-bridge-relative-knee") v5_bridge_relative_knee = true;
     else if (a == "--head-weights") head_weights_path = next();
     else if (a == "--causal-replay-probes") causal_replay_csv = next();
     else if (a == "--straddle-causal-replay-probes") straddle_causal_replay_csv = next();
@@ -1057,6 +1067,12 @@ int main(int argc, char** argv) {
     else if (a == "--stop-after-first-miss") stop_after_first_miss = true;
     else if (a == "--stop-below-rung-score") stop_below_rung_score = std::stoi(next());
     else if (a == "--rung-flush-cmd") rung_flush_cmd = next();
+    else if (a == "--nvme-spill-file") nvme_spill_file = next();
+    else if (a == "--ram-q4-cap-gib") ram_q4_cap_gib = std::stoi(next());
+    else if (a == "--keep-nvme-spill") keep_nvme_spill = true;
+    else if (a == "--oasis-radius-weight") oasis_radius_weight = std::stod(next());
+    else if (a == "--soft-query-pool-weight") soft_query_pool_weight = std::stod(next());
+    else if (a == "--compare-v4-grid") compare_v4_grid_csv = next();
     else if (a == "--dry-run-cpu") dry_run_cpu = true;
     else throw std::invalid_argument("unknown arg: " + a);
   }
@@ -1078,6 +1094,40 @@ int main(int argc, char** argv) {
   ret_opts.continuation_halo_pages = continuation_halo_pages;
   ret_opts.max_rehydrate_pages = max_rehydrate_pages;
   ret_opts.coarse_scan_threshold = coarse_scan_threshold;
+  ret_opts.coarse_shortlist_k = coarse_shortlist_k;
+  ret_opts.oasis_radius_weight = oasis_radius_weight;
+  ret_opts.soft_query_pool_weight = soft_query_pool_weight;
+  ret_opts.bridge_relative_idf_knee = v5_bridge_relative_knee;
+
+  struct V4CompareSpec {
+    std::string label;
+    double oasis_w = 0.0;
+    double softq_w = 0.0;
+    int coarse_k = -1;      // <0 => inherit baseline coarse_shortlist_k
+    int bridge_fix = -1;    // <0 => inherit baseline v5_bridge_relative_knee
+  };
+  std::vector<V4CompareSpec> v4_compare_specs;
+  if (!compare_v4_grid_csv.empty()) {
+    std::stringstream ss(compare_v4_grid_csv);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      if (item.empty()) continue;
+      std::vector<std::string> parts;
+      std::stringstream is(item);
+      std::string tok_p;
+      while (std::getline(is, tok_p, ':')) parts.push_back(tok_p);
+      if (parts.size() < 3 || parts.size() > 5) {
+        throw std::invalid_argument("bad --compare-v4-grid item (need label:oasis:softq[:coarse_k[:bridge_fix]]): " + item);
+      }
+      V4CompareSpec sp;
+      sp.label = parts[0];
+      sp.oasis_w = std::stod(parts[1]);
+      sp.softq_w = std::stod(parts[2]);
+      if (parts.size() >= 4) sp.coarse_k = std::stoi(parts[3]);
+      if (parts.size() >= 5) sp.bridge_fix = std::stoi(parts[4]);
+      v4_compare_specs.push_back(std::move(sp));
+    }
+  }
   const int effective_max_rehyd_pages =
       (max_rehydrate_pages > 0)
           ? max_rehydrate_pages
@@ -1419,7 +1469,12 @@ int main(int argc, char** argv) {
   for (int sc : scales) {
     const auto fp = compute_memory_footprint(sc, vram_max_tokens, std::max(0, sc - vram_target_tokens), 0,
                                              ActiveKvFormat::FP8, kDefaultMicroPageTokens, state_cap);
-    if (fp.total_host_ram_bytes > (std::uint64_t(host_ram_cap_gib) << 30)) {
+    const std::uint64_t effective_ram_bytes =
+        nvme_spill_file.empty()
+            ? (fp.total_host_ram_bytes + fp.centroid_index_ram_bytes)
+            : (std::min(fp.parked_q4_ram_bytes, std::uint64_t(std::max(0, ram_q4_cap_gib)) << 30) +
+               2ULL * fp.centroid_index_ram_bytes);
+    if (effective_ram_bytes > (std::uint64_t(host_ram_cap_gib) << 30)) {
       throw std::runtime_error("Host RAM footprint exceeds cap at scale " + std::to_string(sc));
     }
     mem_table.push_back({
@@ -2242,6 +2297,15 @@ int main(int argc, char** argv) {
 
     VerifiedLedger1021 ledger;
     DeepMetalRamStore ram_store(std::uint64_t(host_ram_cap_gib) << 30);
+    if (!nvme_spill_file.empty()) {
+      const std::uint64_t q4_cap_b = (ram_q4_cap_gib >= 0) ? (std::uint64_t(ram_q4_cap_gib) << 30) : 0ULL;
+      if (!ram_store.configure_nvme_spill(nvme_spill_file, q4_cap_b, !keep_nvme_spill)) {
+        throw std::runtime_error("Failed to open --nvme-spill-file: " + nvme_spill_file);
+      }
+      std::printf("  [%s] Tier-3 NVMe cold-page spill ENABLED: file=%s ram_q4_cap_gib=%d host_ram_cap_gib=%d\n",
+                  aname.c_str(), nvme_spill_file.c_str(), std::max(0, ram_q4_cap_gib), host_ram_cap_gib);
+      std::fflush(stdout);
+    }
 
     std::int64_t logical_pos = 0;
     int active_len = 0;
@@ -2274,15 +2338,26 @@ int main(int argc, char** argv) {
       if (use_kv_ram && next_scale_idx > 0 && logical_pos < target_scale) {
         const double cur_parked_gib = double(ram_store.used_ram_bytes()) / double(1ULL << 30);
         const double proj_add_gib = double(target_scale - logical_pos) * (8.63 / 1e6);
-        if (cur_parked_gib + proj_add_gib > double(host_ram_cap_gib)) {
+        double proj_total_gib = cur_parked_gib + proj_add_gib;
+        if (!nvme_spill_file.empty()) {
+          const auto fp_next = compute_memory_footprint(
+              target_scale, vram_max_tokens, std::max(0, target_scale - vram_target_tokens), 0,
+              ActiveKvFormat::FP8, kDefaultMicroPageTokens, state_cap);
+          const std::uint64_t q4_cap_b = std::uint64_t(std::max(0, ram_q4_cap_gib)) << 30;
+          const double proj_nvme_ram_gib =
+              double(std::min(fp_next.parked_q4_ram_bytes, q4_cap_b) + 2ULL * fp_next.centroid_index_ram_bytes) /
+              double(1ULL << 30);
+          proj_total_gib = std::max(cur_parked_gib, proj_nvme_ram_gib);
+        }
+        if (proj_total_gib > double(host_ram_cap_gib)) {
           arm_stopped_host_ram = true;
           arm_stop_reason = "host_ram_cap_gib";
           for (std::size_t r = next_scale_idx; r < scales.size(); ++r) {
             not_run_rungs_json[std::to_string(scales[r])] = "not run: host RAM";
           }
           std::printf("  [%s] Clean stop before scale %d: projected parked %.2f GiB (cur %.2f + %.2f) > host_ram_cap_gib=%d\n",
-                      aname.c_str(), target_scale, cur_parked_gib + proj_add_gib, cur_parked_gib, proj_add_gib,
-                      host_ram_cap_gib);
+                      aname.c_str(), target_scale, proj_total_gib, cur_parked_gib,
+                      std::max(0.0, proj_total_gib - cur_parked_gib), host_ram_cap_gib);
           std::fflush(stdout);
           break;
         }
@@ -2452,13 +2527,28 @@ int main(int argc, char** argv) {
               }
             }
 
-            // Parallel deterministic Q4_0 + 4x64-tok sub-block FP16-centroid packing across 8 threads, then sequential commit!
+            // Causally observe prefill context queries for #1337 B_plus_0.5Ctxt_fix txt_pool (zero cross-question leak).
+            if (use_kv_ram && !last_obs_q[0].empty()) {
+              const int n_obs_q = int(last_obs_q[0].size() / std::size_t(kQHeads * kHeadDim));
+              if (n_obs_q > 0) {
+                std::array<std::vector<float>, NUM_FULL_VISITS> obs_q_f32;
+                for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
+                  const auto& src = last_obs_q[std::size_t(fi)];
+                  obs_q_f32[std::size_t(fi)].resize(src.size());
+                  for (std::size_t i = 0; i < src.size(); ++i) obs_q_f32[std::size_t(fi)][i] = act_to_f32(src[i]);
+                }
+                ram_store.observe_prefill_queries(obs_q_f32, n_obs_q);
+              }
+            }
+
+            // Parallel deterministic Q4_0 + 4x64-tok sub-block FP16-centroid + coordinate-wise OasisKV Eq.3 packing across 8 threads!
             if (!park_pages.empty()) {
               const std::size_t n_pk = park_pages.size();
               const int n_sub = (mp + kSubBlockTokens - 1) / kSubBlockTokens;
               const std::size_t half_b = std::size_t(NUM_FULL_VISITS) * std::size_t(mp) * std::size_t(kQ4RowBytes);
               std::vector<std::vector<std::uint8_t>> packed_list(n_pk);
               std::vector<std::vector<std::uint16_t>> cent_list(n_pk);
+              std::vector<OasisSubblockQuant> oasis_list(n_pk);
               const std::size_t n_threads = std::min<std::size_t>(8, n_pk);
               std::vector<std::thread> pworkers;
               pworkers.reserve(n_threads);
@@ -2471,9 +2561,11 @@ int main(int argc, char** argv) {
                     packed.resize(half_b * 2);
                     // Layout: [n_sub][NUM_FULL_VISITS][KV_DIM] matching DeepMetalRamStore::park_page_q4
                     cent.resize(std::size_t(n_sub) * std::size_t(NUM_FULL_VISITS) * std::size_t(KV_DIM), 0);
+                    std::array<const float*, NUM_FULL_VISITS> k_ptrs{};
                     for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
                       const float* kf = aging_k[std::size_t(fi)].data() + std::size_t(p * mp) * KV_DIM;
                       const float* vf = aging_v[std::size_t(fi)].data() + std::size_t(p * mp) * KV_DIM;
+                      k_ptrs[std::size_t(fi)] = kf;
                       std::uint8_t* kdst = packed.data() + std::size_t(fi) * std::size_t(mp) * std::size_t(kQ4RowBytes);
                       std::uint8_t* vdst =
                           packed.data() + half_b + std::size_t(fi) * std::size_t(mp) * std::size_t(kQ4RowBytes);
@@ -2494,9 +2586,12 @@ int main(int argc, char** argv) {
                         const double inv_n = 1.0 / double(std::max(1, t1 - t0));
                         std::uint16_t* cdst =
                             cent.data() + (std::size_t(sb) * std::size_t(NUM_FULL_VISITS) + std::size_t(fi)) * KV_DIM;
-                        for (int c = 0; c < KV_DIM; ++c) cdst[c] = f32_to_fp16_bits(float(mean_k[std::size_t(c)] * inv_n));
+                        for (int c = 0; c < KV_DIM; ++c) {
+                          cdst[c] = f32_to_fp16_bits(float(mean_k[std::size_t(c)] * inv_n));
+                        }
                       }
                     }
+                    oasis_list[idx] = pack_oasis_subblock_quant_f32(k_ptrs, mp);
                   }
                 });
               }
@@ -2514,7 +2609,7 @@ int main(int argc, char** argv) {
                 }
                 const int pid = ram_store.park_page_q4(dec.logical_start, mp, packed_list[idx], cent_list[idx],
                                                        dec.thermal_score, page_inputs[std::size_t(p)].kv_basin_score,
-                                                       dec.action, tag, taboo, &page_toks);
+                                                       dec.action, tag, taboo, &page_toks, &oasis_list[idx]);
                 if (pid < 0) {
                   arm_stopped_host_ram = true;
                   arm_stop_reason = "host_ram_cap_gib";
@@ -2785,6 +2880,16 @@ int main(int argc, char** argv) {
         Json probe_rows = Json::array();
         Json causal_replay_json = Json::object();
         Json straddle_replay_json = Json::object();
+        Json v4_compare_json = Json::object();
+        struct V4Accum {
+          int passed = 0;
+          int changed_pages = 0;
+          double ret_ms_sum = 0.0;
+          Json gained = Json::array();
+          Json lost = Json::array();
+          Json rows = Json::array();
+        };
+        std::vector<V4Accum> v4_accums(v4_compare_specs.size());
         int n_pass = 0;
         int rung_coarse_probes = 0;
         std::uint64_t rung_cand_sum = 0;
@@ -2800,6 +2905,13 @@ int main(int argc, char** argv) {
           Json rehydrated_lstarts = Json::array();
           std::vector<PageRetrievalHit> natural_hits;
           RetrievalStats ret_stats;
+          // Retained per-probe query state for zero-drift paired V4 scorer comparison.
+          std::array<std::vector<float>, NUM_FULL_VISITS> saved_q_cap_f32;
+          int saved_qT = 0;
+          std::vector<std::int32_t> saved_q_ret_ids;
+          std::vector<std::int64_t> saved_active_gaps;
+          RetrievalOptions saved_arm_ret = ret_opts;
+          bool have_saved_q = false;
 
           if (use_kv_ram) {
             if (ram_store.page_count() > 0 && cfg.rehydrate_top_k_pages > 0) {
@@ -2915,6 +3027,14 @@ int main(int argc, char** argv) {
                   use_repulsor ? cfg.kv_basin_penalty_weight : 0.0, &q_ret_ids, &ret_stats,
                   active_gap_next_starts.empty() ? nullptr : &active_gap_next_starts);
               retrieve_ms = elapsed_s(t_ret) * 1000.0;
+              if (!v4_compare_specs.empty()) {
+                saved_q_cap_f32 = std::move(q_cap_f32);
+                saved_qT = qT;
+                saved_q_ret_ids = q_ret_ids;
+                saved_active_gaps = active_gap_next_starts;
+                saved_arm_ret = arm_ret;
+                have_saved_q = true;
+              }
               ++rung_ret_probes;
               if (ret_stats.used_coarse_shortlist) ++rung_coarse_probes;
               rung_cand_sum += std::uint64_t(ret_stats.candidates_scored);
@@ -2981,6 +3101,66 @@ int main(int argc, char** argv) {
               {"generated", gen},
               {"probe_seconds", elapsed_s(t_q)},
           });
+
+          // Zero-drift paired V4 scorer comparison on the EXACT same parked KV store & active checkpoint!
+          if (have_saved_q && !v4_compare_specs.empty()) {
+            for (std::size_t vi = 0; vi < v4_compare_specs.size(); ++vi) {
+              const auto& sp = v4_compare_specs[vi];
+              auto& acc = v4_accums[vi];
+              RetrievalOptions cand_ret = saved_arm_ret;
+              cand_ret.oasis_radius_weight = sp.oasis_w;
+              cand_ret.soft_query_pool_weight = sp.softq_w;
+              if (sp.coarse_k > 0) cand_ret.coarse_shortlist_k = sp.coarse_k;
+              if (sp.bridge_fix >= 0) cand_ret.bridge_relative_idf_knee = (sp.bridge_fix != 0);
+              const auto t_v4 = Clock::now();
+              auto cand_hits = ram_store.retrieve_top_k_v3(
+                  saved_q_cap_f32, saved_qT, cfg.rehydrate_top_k_pages, /*skip_taboo_suppressed=*/use_repulsor,
+                  cand_ret, use_repulsor ? &active_kv_basis : nullptr, use_repulsor ? cfg.kv_repulsor_beta : 0.0,
+                  use_repulsor ? cfg.kv_basin_penalty_weight : 0.0, &saved_q_ret_ids, nullptr,
+                  saved_active_gaps.empty() ? nullptr : &saved_active_gaps);
+              const double v4_ret_ms = elapsed_s(t_v4) * 1000.0;
+              acc.ret_ms_sum += v4_ret_ms;
+
+              // Check if ordered selected page IDs are identical to baseline (if so, decode is 100% bit-identical).
+              bool same_pages = (cand_hits.size() == natural_hits.size());
+              if (same_pages) {
+                for (std::size_t hi = 0; hi < cand_hits.size(); ++hi) {
+                  if (cand_hits[hi].page_id != natural_hits[hi].page_id) {
+                    same_pages = false;
+                    break;
+                  }
+                }
+              }
+              bool v4_ok = ok;
+              bool v4_forb = hit_forb;
+              std::string v4_gen = gen;
+              Json v4_lstarts = rehydrated_lstarts;
+              if (!same_pages) {
+                ++acc.changed_pages;
+                restore_active_snapshot(*st_ptr, ckpt_snap, stream);
+                int v4_rp = 0;
+                v4_lstarts = Json::array();
+                const int v4_alen = inject_rehydrated_pages(cand_hits, v4_rp, v4_lstarts, true);
+                v4_gen = run_greedy_decode(
+                    prefiller, *dec_ptr, *st_ptr, dec_buf, tok, suffix_ids, logical_pos, v4_alen,
+                    pr.at("max_gen_tokens").get<int>(), d_tok_buf, d_logits, d_pos, active_hooks, stream);
+                v4_forb = false;
+                v4_ok = grade_probe(pr, v4_gen, v4_forb);
+              }
+              if (v4_ok) ++acc.passed;
+              if (v4_ok && !ok) acc.gained.push_back(pid_str);
+              if (!v4_ok && ok) acc.lost.push_back(pid_str);
+              acc.rows.push_back({
+                  {"probe_id", pid_str},
+                  {"family", pr.at("family")},
+                  {"passed", v4_ok},
+                  {"same_pages_as_baseline", same_pages},
+                  {"retrieve_ms", v4_ret_ms},
+                  {"rehydrated_logical_starts", v4_lstarts},
+                  {"generated", v4_gen},
+              });
+            }
+          }
 
           // Optional 2x2 causal replay separating H1 (active eviction/suppression) vs H2 (distractor crowding)
           // vs H3 (decode residual-stream hook) on explicitly requested probe IDs (e.g. p1, p4, p5).
@@ -3255,11 +3435,43 @@ int main(int argc, char** argv) {
         const double cur_used_vram = sample_gpu_used_vram_gib(peak_gpu_used_vram_gib);
         const double peak_rss_gib = sample_process_peak_rss_gib();
         const std::string ret_path_label = (rung_coarse_probes > 0) ? "coarse retrieval path" : "exact full scan";
+        if (!v4_compare_specs.empty()) {
+          for (std::size_t vi = 0; vi < v4_compare_specs.size(); ++vi) {
+            const auto& sp = v4_compare_specs[vi];
+            const auto& acc = v4_accums[vi];
+            v4_compare_json[sp.label] = {
+                {"oasis_radius_weight", sp.oasis_w},
+                {"soft_query_pool_weight", sp.softq_w},
+                {"coarse_shortlist_k", sp.coarse_k > 0 ? sp.coarse_k : coarse_shortlist_k},
+                {"bridge_relative_idf_knee", sp.bridge_fix >= 0 ? (sp.bridge_fix != 0) : v5_bridge_relative_knee},
+                {"observed_prefill_queries", ram_store.observed_prefill_query_count()},
+                {"passed", acc.passed},
+                {"total", int(probe_rows.size())},
+                {"delta_vs_baseline", acc.passed - n_pass},
+                {"changed_pages_probes", acc.changed_pages},
+                {"gained_probes", acc.gained},
+                {"lost_probes", acc.lost},
+                {"mean_retrieve_ms", probe_rows.empty() ? 0.0 : acc.ret_ms_sum / double(probe_rows.size())},
+                {"probes", acc.rows},
+            };
+            std::printf("  [%s] Scale %d V4-CMP[%s] (oasis=%.2f softq=%.2f ck=%d br=%d): %d/%d (delta=%+d, changed=%d, gained=%zu, lost=%zu)\n",
+                        aname.c_str(), target_scale, sp.label.c_str(), sp.oasis_w, sp.softq_w,
+                        sp.coarse_k > 0 ? sp.coarse_k : coarse_shortlist_k,
+                        sp.bridge_fix >= 0 ? sp.bridge_fix : (v5_bridge_relative_knee ? 1 : 0),
+                        acc.passed, int(probe_rows.size()), acc.passed - n_pass, acc.changed_pages,
+                        acc.gained.size(), acc.lost.size());
+          }
+          std::fflush(stdout);
+        }
+
         checkpoints_json[std::to_string(target_scale)] = {
             {"scale_tokens", target_scale},
             {"active_slot_id", current_slot_id},
             {"active_len", active_len},
             {"parked_ram_pages", ram_store.page_count()},
+            {"spilled_nvme_pages", ram_store.spilled_page_count()},
+            {"spilled_nvme_gib", double(ram_store.spilled_disk_bytes()) / double(1ULL << 30)},
+            {"ram_q4_gib", double(ram_store.ram_q4_bytes()) / double(1ULL << 30)},
             {"parked_ram_tokens", ram_store.total_parked_tokens()},
             {"parked_ram_gib", double(ram_store.used_ram_bytes()) / double(1ULL << 30)},
             {"process_peak_rss_gib", peak_rss_gib},
@@ -3288,6 +3500,7 @@ int main(int argc, char** argv) {
             {"baton_handoff", baton_check},
             {"passed", n_pass},
             {"total", int(probe_rows.size())},
+            {"v4_scorer_compare", v4_compare_json},
             {"active_window_spans", active_spans_json},
             {"suppressed_logical_starts", supp_lstarts},
             {"active_injected_spans", active_injected_json},

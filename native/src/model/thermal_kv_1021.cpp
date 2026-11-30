@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
 #include <iomanip>
 #include <limits>
 #include <numeric>
@@ -14,10 +16,43 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 
 namespace ingine::model::thermal1021 {
 
 namespace {
+
+bool pwrite_all(int fd, const void* buf, std::size_t len, std::int64_t offset) noexcept {
+  const auto* p = static_cast<const std::uint8_t*>(buf);
+  std::size_t done = 0;
+  while (done < len) {
+    const ssize_t w = ::pwrite(fd, p + done, len - done, static_cast<off_t>(offset + std::int64_t(done)));
+    if (w > 0) {
+      done += std::size_t(w);
+    } else if (w < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool pread_all(int fd, void* buf, std::size_t len, std::int64_t offset) noexcept {
+  auto* p = static_cast<std::uint8_t*>(buf);
+  std::size_t done = 0;
+  while (done < len) {
+    const ssize_t r = ::pread(fd, p + done, len - done, static_cast<off_t>(offset + std::int64_t(done)));
+    if (r > 0) {
+      done += std::size_t(r);
+    } else if (r < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
 
 // ---- Castagnoli CRC32C (poly 0x82F63B78) ----
 const std::array<std::uint32_t, 256>& crc32c_table() noexcept {
@@ -1078,10 +1113,132 @@ RepulsorApplyTelemetry apply_repulsor_f32(float* h_inout, const RepulsorBasis& b
 }
 
 // ---- DeepMetalRamStore ----
+OasisSubblockQuant pack_oasis_subblock_quant_f32(const std::array<const float*, kNumFullVisits>& k_f32, int n_tokens) {
+  OasisSubblockQuant q;
+  if (n_tokens <= 0) return q;
+  const int n_sub = (n_tokens + kSubBlockTokens - 1) / kSubBlockTokens;
+  const std::size_t n_vals = std::size_t(n_sub) * std::size_t(kNumFullVisits) * std::size_t(kKvDim);
+  const std::size_t n_heads = std::size_t(n_sub) * std::size_t(kNumFullVisits) * std::size_t(kKvHeads);
+  q.c_i8.assign(n_vals, 0);
+  q.c_scale_fp16.assign(n_heads, 0);
+  q.r_u8.assign(n_vals, 0);
+  q.r_scale_fp16.assign(n_heads, 0);
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    const float* kf = k_f32[std::size_t(fi)];
+    for (int sb = 0; sb < n_sub; ++sb) {
+      const int t0 = sb * kSubBlockTokens;
+      const int t1 = std::min(n_tokens, t0 + kSubBlockTokens);
+      std::array<float, kKvDim> kmin{}, kmax{};
+      const float* kr0 = kf + std::size_t(t0) * kKvDim;
+      for (int c = 0; c < kKvDim; ++c) kmin[std::size_t(c)] = kmax[std::size_t(c)] = kr0[c];
+      for (int t = t0 + 1; t < t1; ++t) {
+        const float* kr = kf + std::size_t(t) * kKvDim;
+        for (int c = 0; c < kKvDim; ++c) {
+          if (kr[c] < kmin[std::size_t(c)]) kmin[std::size_t(c)] = kr[c];
+          if (kr[c] > kmax[std::size_t(c)]) kmax[std::size_t(c)] = kr[c];
+        }
+      }
+      const std::size_t base_v = (std::size_t(sb) * std::size_t(kNumFullVisits) + std::size_t(fi)) * kKvDim;
+      const std::size_t base_h = (std::size_t(sb) * std::size_t(kNumFullVisits) + std::size_t(fi)) * kKvHeads;
+      for (int g = 0; g < kKvHeads; ++g) {
+        const int hb = g * kHeadDim;
+        float c_max_abs = 0.0f;
+        float r_max = 0.0f;
+        std::array<float, kHeadDim> cv{}, rv{};
+        for (int d = 0; d < kHeadDim; ++d) {
+          const float c = 0.5f * (kmax[std::size_t(hb + d)] + kmin[std::size_t(hb + d)]);
+          const float r = std::max(0.0f, 0.5f * (kmax[std::size_t(hb + d)] - kmin[std::size_t(hb + d)]));
+          cv[std::size_t(d)] = c;
+          rv[std::size_t(d)] = r;
+          if (std::fabs(c) > c_max_abs) c_max_abs = std::fabs(c);
+          if (r > r_max) r_max = r;
+        }
+        q.c_scale_fp16[base_h + std::size_t(g)] = f32_to_fp16_bits(c_max_abs);
+        q.r_scale_fp16[base_h + std::size_t(g)] = f32_to_fp16_bits(r_max);
+        const float c_inv = (c_max_abs > 1e-12f) ? (127.0f / c_max_abs) : 0.0f;
+        const float r_inv = (r_max > 1e-12f) ? (255.0f / r_max) : 0.0f;
+        std::int8_t* cdst = q.c_i8.data() + base_v + std::size_t(hb);
+        std::uint8_t* rdst = q.r_u8.data() + base_v + std::size_t(hb);
+        for (int d = 0; d < kHeadDim; ++d) {
+          const int ci = int(std::lround(cv[std::size_t(d)] * c_inv));
+          cdst[d] = static_cast<std::int8_t>(std::max(-127, std::min(127, ci)));
+          const int ri = int(std::lround(rv[std::size_t(d)] * r_inv));
+          rdst[d] = static_cast<std::uint8_t>(std::max(0, std::min(255, ri)));
+        }
+      }
+    }
+  }
+  return q;
+}
+
 DeepMetalRamStore::DeepMetalRamStore(std::uint64_t max_ram_bytes)
     : max_ram_bytes_(max_ram_bytes),
       bg_k_sum_(std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0.0),
-      bg_k_sq_sum_(std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0.0) {}
+      bg_k_sq_sum_(std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0.0),
+      bg_q_sum_(std::size_t(kNumFullVisits) * std::size_t(kKvDim), 0.0) {}
+
+void DeepMetalRamStore::observe_prefill_queries(const std::array<std::vector<float>, kNumFullVisits>& q_visits,
+                                                int n_tokens) {
+  if (n_tokens <= 0) return;
+  constexpr int kGqa = kQHeads / kKvHeads;
+  const std::size_t need = std::size_t(n_tokens) * std::size_t(kQHeads) * std::size_t(kHeadDim);
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    if (q_visits[std::size_t(fi)].size() < need) return;
+  }
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    const float* qv = q_visits[std::size_t(fi)].data();
+    double* dst = bg_q_sum_.data() + std::size_t(fi) * std::size_t(kKvDim);
+    for (int t = 0; t < n_tokens; ++t) {
+      for (int g = 0; g < kKvHeads; ++g) {
+        const int base = g * kHeadDim;
+        for (int d = 0; d < kHeadDim; ++d) {
+          double acc = 0.0;
+          for (int r = 0; r < kGqa; ++r) {
+            const int h = g * kGqa + r;
+            acc += double(qv[(std::size_t(t) * kQHeads + std::size_t(h)) * kHeadDim + std::size_t(d)]);
+          }
+          dst[std::size_t(base + d)] += acc / double(kGqa);
+        }
+      }
+    }
+  }
+  bg_q_count_ += std::uint64_t(n_tokens);
+}
+
+DeepMetalRamStore::~DeepMetalRamStore() {
+  if (spill_fd_ >= 0) {
+    ::close(spill_fd_);
+    spill_fd_ = -1;
+    if (spill_unlink_on_close_ && !spill_path_.empty()) {
+      ::unlink(spill_path_.c_str());
+    }
+  }
+}
+
+bool DeepMetalRamStore::configure_nvme_spill(const std::string& spill_path, std::uint64_t ram_q4_cap_bytes,
+                                             bool unlink_on_close) {
+  if (spill_fd_ >= 0) {
+    ::close(spill_fd_);
+    spill_fd_ = -1;
+    if (spill_unlink_on_close_ && !spill_path_.empty()) {
+      ::unlink(spill_path_.c_str());
+    }
+  }
+  if (spill_path.empty()) {
+    spill_path_.clear();
+    ram_q4_cap_bytes_ = ~std::uint64_t(0);
+    return true;
+  }
+  const int fd = ::open(spill_path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) return false;
+  spill_fd_ = fd;
+  spill_path_ = spill_path;
+  spill_unlink_on_close_ = unlink_on_close;
+  ram_q4_cap_bytes_ = ram_q4_cap_bytes;
+  spilled_disk_bytes_ = 0;
+  spilled_pages_ = 0;
+  return true;
+}
 
 int DeepMetalRamStore::park_page_f32(std::int64_t logical_start, int n_tokens,
                                      const std::array<const float*, kNumFullVisits>& k_f32,
@@ -1118,34 +1275,48 @@ int DeepMetalRamStore::park_page_f32(std::int64_t logical_start, int n_tokens,
       const double inv_n = 1.0 / double(std::max(1, t1 - t0));
       std::uint16_t* cdst =
           centroid.data() + (std::size_t(sb) * std::size_t(kNumFullVisits) + std::size_t(fi)) * kKvDim;
-      for (int c = 0; c < kKvDim; ++c) cdst[c] = f32_to_fp16_bits(float(mean_k[std::size_t(c)] * inv_n));
+      for (int c = 0; c < kKvDim; ++c) {
+        cdst[c] = f32_to_fp16_bits(float(mean_k[std::size_t(c)] * inv_n));
+      }
     }
   }
+  const OasisSubblockQuant oasis_q = pack_oasis_subblock_quant_f32(k_f32, n_tokens);
   return park_page_q4(logical_start, n_tokens, packed, centroid, thermal_score, basin_score, action,
-                      std::move(routing_tag), taboo_suppressed, page_token_ids);
+                      std::move(routing_tag), taboo_suppressed, page_token_ids, &oasis_q);
 }
 
 int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
                                     const std::vector<std::uint8_t>& packed_q4_kv,
                                     const std::vector<std::uint16_t>& k_centroid_fp16, double thermal_score,
                                     double basin_score, StorageAction action, std::optional<std::string> routing_tag,
-                                    bool taboo_suppressed, const std::vector<std::int32_t>* page_token_ids) {
+                                    bool taboo_suppressed, const std::vector<std::int32_t>* page_token_ids,
+                                    const OasisSubblockQuant* oasis_quant) {
   const std::size_t expected_bytes =
       2ULL * std::size_t(kNumFullVisits) * std::size_t(n_tokens) * std::size_t(kQ4RowBytes);
   const int n_sub = (n_tokens > 0) ? ((n_tokens + kSubBlockTokens - 1) / kSubBlockTokens) : 0;
   const std::size_t expected_centroid = std::size_t(n_sub) * std::size_t(kNumFullVisits) * std::size_t(kKvDim);
+  const std::size_t expected_heads = std::size_t(n_sub) * std::size_t(kNumFullVisits) * std::size_t(kKvHeads);
   if (n_tokens <= 0 || packed_q4_kv.size() != expected_bytes || k_centroid_fp16.size() != expected_centroid) {
     return -1;
   }
+  const bool has_oasis =
+      (oasis_quant != nullptr && oasis_quant->c_i8.size() == expected_centroid &&
+       oasis_quant->r_u8.size() == expected_centroid && oasis_quant->c_scale_fp16.size() == expected_heads &&
+       oasis_quant->r_scale_fp16.size() == expected_heads);
   std::vector<std::int32_t> uniq_toks;
   if (page_token_ids && !page_token_ids->empty()) {
     uniq_toks = *page_token_ids;
     std::sort(uniq_toks.begin(), uniq_toks.end());
     uniq_toks.erase(std::unique(uniq_toks.begin(), uniq_toks.end()), uniq_toks.end());
   }
-  const std::uint64_t add_bytes = std::uint64_t(packed_q4_kv.size()) +
-                                  std::uint64_t(k_centroid_fp16.size()) * sizeof(std::uint16_t) +
-                                  std::uint64_t(uniq_toks.size()) * sizeof(std::int32_t);
+  const bool spill_to_disk =
+      (spill_fd_ >= 0) && (ram_q4_used_bytes_ + std::uint64_t(packed_q4_kv.size()) > ram_q4_cap_bytes_);
+  const std::uint64_t oasis_bytes =
+      has_oasis ? (2ULL * std::uint64_t(expected_centroid) + 2ULL * std::uint64_t(expected_heads) * sizeof(std::uint16_t))
+                : 0ULL;
+  const std::uint64_t meta_bytes = std::uint64_t(k_centroid_fp16.size()) * sizeof(std::uint16_t) + oasis_bytes +
+                                   std::uint64_t(uniq_toks.size()) * sizeof(std::int32_t);
+  const std::uint64_t add_bytes = meta_bytes + (spill_to_disk ? 0ULL : std::uint64_t(packed_q4_kv.size()));
   if (used_bytes_ + add_bytes > max_ram_bytes_) {
     return -1;  // fail-closed: Host-RAM Deep-Metal cap exceeded
   }
@@ -1162,8 +1333,49 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
   rec.payload_crc32c = crc32c(packed_q4_kv.data(), packed_q4_kv.size());
   rec.n_sub_blocks = n_sub;
   rec.k_centroid_fp16 = k_centroid_fp16;
+  if (has_oasis) {
+    rec.k_oasis = *oasis_quant;
+    // Build compact [512] FP16 coarse OasisKV Eq.3 stage-1 summaries (c_b and r_b).
+    constexpr std::size_t kSubStride = std::size_t(kNumFullVisits) * std::size_t(kKvDim);
+    constexpr std::size_t kHeadStride = std::size_t(kNumFullVisits) * std::size_t(kKvHeads);
+    std::array<double, kCoarsePageDims> cc_acc{}, cr_acc{};
+    for (int sb = 0; sb < n_sub; ++sb) {
+      const std::int8_t* csrc = rec.k_oasis.c_i8.data() + std::size_t(sb) * kSubStride;
+      const std::uint8_t* rsrc = rec.k_oasis.r_u8.data() + std::size_t(sb) * kSubStride;
+      const std::uint16_t* cs = rec.k_oasis.c_scale_fp16.data() + std::size_t(sb) * kHeadStride;
+      const std::uint16_t* rs = rec.k_oasis.r_scale_fp16.data() + std::size_t(sb) * kHeadStride;
+      for (std::size_t h = 0; h < kHeadStride; ++h) {
+        const float c_sc = fp16_bits_to_f32(cs[h]) * (1.0f / 127.0f);
+        const float r_sc = fp16_bits_to_f32(rs[h]) * (1.0f / 255.0f);
+        const std::size_t base = h * std::size_t(kHeadDim);
+        for (int d = 0; d < kHeadDim; ++d) {
+          const std::size_t idx = base + std::size_t(d);
+          cc_acc[idx >> 4] += double(csrc[idx]) * double(c_sc);
+          cr_acc[idx >> 4] += double(rsrc[idx]) * double(r_sc);
+        }
+      }
+    }
+    const double inv_coarse = 1.0 / double(std::max(1, n_sub) * 16);
+    for (int ci = 0; ci < kCoarsePageDims; ++ci) {
+      rec.coarse_c_fp16[std::size_t(ci)] = f32_to_fp16_bits(float(cc_acc[std::size_t(ci)] * inv_coarse));
+      rec.coarse_r_fp16[std::size_t(ci)] = f32_to_fp16_bits(float(cr_acc[std::size_t(ci)] * inv_coarse));
+    }
+    rec.has_coarse_oasis = true;
+  }
   rec.unique_token_ids = std::move(uniq_toks);
-  rec.q4_kv_payload = packed_q4_kv;
+  if (spill_to_disk) {
+    const std::int64_t off = std::int64_t(spilled_disk_bytes_);
+    if (!pwrite_all(spill_fd_, packed_q4_kv.data(), packed_q4_kv.size(), off)) {
+      return -1;  // fail-closed on NVMe spill write error
+    }
+    rec.spill_offset = off;
+    rec.spill_size = std::uint32_t(packed_q4_kv.size());
+    spilled_disk_bytes_ += std::uint64_t(packed_q4_kv.size());
+    ++spilled_pages_;
+  } else {
+    rec.q4_kv_payload = packed_q4_kv;
+    ram_q4_used_bytes_ += std::uint64_t(packed_q4_kv.size());
+  }
 
   // Update causal streaming background K mean & variance statistics across all parked sub-blocks,
   // and build compact [512] FP16 coarse stage-1 summary (8 visits x 64 pooled dims = 1 KiB/page).
@@ -1248,6 +1460,23 @@ int DeepMetalRamStore::park_text_chunk_bm25(std::int64_t logical_start, int n_to
 bool DeepMetalRamStore::rehydrate_page_q4(int page_id, std::vector<std::uint8_t>& out_q4_kv) const {
   if (page_id < 0 || std::size_t(page_id) >= pages_.size()) return false;
   const auto& rec = pages_[std::size_t(page_id)];
+  if (rec.spill_offset >= 0) {
+    if (spill_fd_ < 0 || rec.spill_size == 0) {
+      out_q4_kv.clear();
+      return false;
+    }
+    out_q4_kv.resize(rec.spill_size);
+    if (!pread_all(spill_fd_, out_q4_kv.data(), rec.spill_size, rec.spill_offset)) {
+      out_q4_kv.clear();
+      return false;
+    }
+    const std::uint32_t obs = crc32c(out_q4_kv.data(), out_q4_kv.size());
+    if (obs != rec.payload_crc32c) {
+      out_q4_kv.clear();
+      return false;  // fail-closed on 1-bit NVMe disk corruption!
+    }
+    return true;
+  }
   const std::uint32_t obs = crc32c(rec.q4_kv_payload.data(), rec.q4_kv_payload.size());
   if (obs != rec.payload_crc32c) {
     out_q4_kv.clear();
@@ -1348,11 +1577,39 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     }
   }
 
-  // 1. Pre-normalize per-token, per-(visit, kv_head) GQA-pooled query vectors: [n_q_tokens * 8192] FP32.
+  // 1. Pre-normalize per-token query vectors for:
+  //    (a) baseline / #1337 online txt_pool soft-norm hybrid B_plus_0.5Ctxt_fix: q_hyb = unit(qp) + beta*(qp - txt_pool)/||qp||
+  //    (b) #1447 coordinate-wise OasisKV Eq.3 (R_fix_phraw): q_su_ph = sum_r unit(q_{g,r}), q_au_ph = sum_r |unit(q_{g,r})|
+  const double oasis_alpha = opts.oasis_radius_weight;
+  const bool use_oasis = (oasis_alpha > 0.0 && total_sub_blocks_ >= 1);
+  const double soft_q_beta = opts.soft_query_pool_weight;
+  const bool have_txt_pool = (bg_q_count_ > 0);
+  const bool use_soft_q = (soft_q_beta > 0.0 && (have_txt_pool || n_q_tokens >= 2));
+
   std::vector<float> q_hat(std::size_t(n_q_tokens) * kSubStride, 0.0f);
+  std::vector<float> q_ctxt_soft;
+  if (use_soft_q && use_oasis) q_ctxt_soft.assign(std::size_t(n_q_tokens) * kSubStride, 0.0f);
+  std::vector<float> q_su_ph, q_au_ph;
+  if (use_oasis) {
+    q_su_ph.assign(std::size_t(n_q_tokens) * kSubStride, 0.0f);
+    q_au_ph.assign(std::size_t(n_q_tokens) * kSubStride, 0.0f);
+  }
+
   for (int fi = 0; fi < kNumFullVisits; ++fi) {
     if (q_visits[std::size_t(fi)].size() < std::size_t(n_q_tokens) * kQHeads * kHeadDim) continue;
     const float* qv = q_visits[std::size_t(fi)].data();
+    std::vector<float> q_raw_buf;
+    std::vector<float> q_inv_norm;
+    std::array<double, kKvDim> q_mean{};
+    if (use_soft_q) {
+      q_raw_buf.resize(std::size_t(n_q_tokens) * kKvDim, 0.0f);
+      q_inv_norm.resize(std::size_t(n_q_tokens) * kKvHeads, 0.0f);
+      if (have_txt_pool) {
+        const double inv_cnt = 1.0 / double(bg_q_count_);
+        const double* bgq = bg_q_sum_.data() + std::size_t(fi) * std::size_t(kKvDim);
+        for (int c = 0; c < kKvDim; ++c) q_mean[std::size_t(c)] = bgq[c] * inv_cnt;
+      }
+    }
     for (int t = 0; t < n_q_tokens; ++t) {
       float* dst_visit = q_hat.data() + std::size_t(t) * kSubStride + std::size_t(fi) * kKvDim;
       for (int g = 0; g < kKvHeads; ++g) {
@@ -1371,11 +1628,63 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
         const float inv = (n2 > 1e-18) ? float(1.0 / std::sqrt(n2)) : 0.0f;
         float* dst_h = dst_visit + std::size_t(g) * kHeadDim;
         for (int d = 0; d < kHeadDim; ++d) dst_h[d] = pooled[std::size_t(d)] * inv;
+        if (use_soft_q) {
+          q_inv_norm[std::size_t(t) * kKvHeads + std::size_t(g)] = inv;
+          float* rdst = q_raw_buf.data() + std::size_t(t) * kKvDim + std::size_t(g) * kHeadDim;
+          for (int d = 0; d < kHeadDim; ++d) {
+            rdst[d] = pooled[std::size_t(d)];
+            if (!have_txt_pool) q_mean[std::size_t(g * kHeadDim + d)] += double(pooled[std::size_t(d)]);
+          }
+        }
+        if (use_oasis) {
+          float* su_dst = q_su_ph.data() + std::size_t(t) * kSubStride + std::size_t(fi) * kKvDim + std::size_t(g) * kHeadDim;
+          float* au_dst = q_au_ph.data() + std::size_t(t) * kSubStride + std::size_t(fi) * kKvDim + std::size_t(g) * kHeadDim;
+          for (int r = 0; r < kGqa; ++r) {
+            const int h = g * kGqa + r;
+            const float* qh = qv + (std::size_t(t) * kQHeads + std::size_t(h)) * kHeadDim;
+            double hn2 = 0.0;
+            for (int d = 0; d < kHeadDim; ++d) hn2 += double(qh[d]) * double(qh[d]);
+            const float hinv = (hn2 > 1e-18) ? float(1.0 / std::sqrt(hn2)) : 0.0f;
+            for (int d = 0; d < kHeadDim; ++d) {
+              const float u = qh[d] * hinv;
+              su_dst[d] += u;
+              au_dst[d] += std::fabs(u);
+            }
+          }
+        }
+      }
+    }
+    if (use_soft_q) {
+      if (!have_txt_pool) {
+        const double inv_nt = 1.0 / double(n_q_tokens);
+        for (int c = 0; c < kKvDim; ++c) q_mean[std::size_t(c)] *= inv_nt;
+      }
+      const float bf = float(soft_q_beta);
+      for (int t = 0; t < n_q_tokens; ++t) {
+        float* dst_visit = q_hat.data() + std::size_t(t) * kSubStride + std::size_t(fi) * kKvDim;
+        float* csoft_visit = use_oasis ? (q_ctxt_soft.data() + std::size_t(t) * kSubStride + std::size_t(fi) * kKvDim) : nullptr;
+        const float* rsrc = q_raw_buf.data() + std::size_t(t) * kKvDim;
+        for (int g = 0; g < kKvHeads; ++g) {
+          const float inv = q_inv_norm[std::size_t(t) * kKvHeads + std::size_t(g)];
+          const int base = g * kHeadDim;
+          float* dst_h = dst_visit + base;
+          float* csoft_h = csoft_visit ? (csoft_visit + base) : nullptr;
+          for (int d = 0; d < kHeadDim; ++d) {
+            const float v = rsrc[base + d];
+            const float m = float(q_mean[std::size_t(base + d)]);
+            const float q_s = (v - m) * inv;
+            if (csoft_h) {
+              csoft_h[d] = q_s;  // keep q_hat baseline for scale anchor; synergy blends z_oasis + 0.25*z_csoft
+            } else {
+              dst_h[d] = v * inv + bf * q_s;  // exact #1337 B_plus_0.5Ctxt_fix
+            }
+          }
+        }
       }
     }
   }
 
-  // 2. Causal corpus background mean & per-head RMS damping variance across all parked sub-blocks.
+  // 2. Causal corpus background mean and per-head RMS damping variance.
   const bool use_bg = (total_sub_blocks_ >= 16);
   std::array<float, kSubStride> bg_mean{};
   std::array<std::array<float, kKvHeads>, kNumFullVisits> bg_sigma_sq{};
@@ -1407,7 +1716,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     }
   }
 
-  // 2b. Optional Stage-1 candidate shortlist for 100K+ parked pages (B300 15M-28M+ scale).
+  // 2b. Optional Stage-1 candidate shortlist for 100K+ parked pages (10M-28M+ scale).
   //     When n_pages <= coarse_scan_threshold (default 24,000, covering all <=5M runs), scans ALL pages exactly!
   const std::size_t n_pages = pages_.size();
   std::vector<std::size_t> cand_indices;
@@ -1426,20 +1735,41 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
         }
       }
     }
-    // (b) Coarse [512] FP16 summary dot-product shortlist (1 KiB/page -> <2ms at 109K pages).
+    // (b) Coarse [512] FP16 summary shortlist: mean cosine (+ #1337 txt_pool) AND query-dependent OasisKV Eq.3!
     std::array<float, kCoarsePageDims> q_coarse{};
     std::array<float, kCoarsePageDims> bg_coarse{};
+    std::array<float, kCoarsePageDims> q_su_coarse{};
+    std::array<float, kCoarsePageDims> q_au_coarse{};
     for (int ci = 0; ci < kCoarsePageDims; ++ci) {
       double bacc = 0.0;
       for (int k = 0; k < 16; ++k) bacc += double(bg_mean[std::size_t(ci * 16 + k)]);
       bg_coarse[std::size_t(ci)] = float(bacc / 16.0);
     }
+    const float bf_c = float(soft_q_beta);
     for (int t = 0; t < n_q_tokens; ++t) {
       const float* qt = q_hat.data() + std::size_t(t) * kSubStride;
+      const float* qcs = (use_soft_q && use_oasis) ? (q_ctxt_soft.data() + std::size_t(t) * kSubStride) : nullptr;
       for (int ci = 0; ci < kCoarsePageDims; ++ci) {
         float acc = 0.0f;
-        for (int k = 0; k < 16; ++k) acc += qt[std::size_t(ci * 16 + k)];
+        for (int k = 0; k < 16; ++k) {
+          const std::size_t idx = std::size_t(ci * 16 + k);
+          acc += qcs ? (qt[idx] + bf_c * qcs[idx]) : qt[idx];
+        }
         q_coarse[std::size_t(ci)] += acc;
+      }
+      if (use_oasis) {
+        const float* qsu = q_su_ph.data() + std::size_t(t) * kSubStride;
+        const float* qau = q_au_ph.data() + std::size_t(t) * kSubStride;
+        for (int ci = 0; ci < kCoarsePageDims; ++ci) {
+          float s_acc = 0.0f, a_acc = 0.0f;
+          for (int k = 0; k < 16; ++k) {
+            const std::size_t idx = std::size_t(ci * 16 + k);
+            s_acc += qsu[idx];
+            a_acc += qau[idx];
+          }
+          q_su_coarse[std::size_t(ci)] += s_acc;
+          q_au_coarse[std::size_t(ci)] += a_acc;
+        }
       }
     }
     double qcn2 = 0.0;
@@ -1449,11 +1779,14 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
       for (float& v : q_coarse) v *= qinv;
     }
     std::vector<std::pair<float, std::size_t>> coarse_scores(n_pages);
+    std::vector<std::pair<float, std::size_t>> coarse_oasis_scores;
+    if (use_oasis) coarse_oasis_scores.resize(n_pages);
     const unsigned hw_c = std::thread::hardware_concurrency();
     const std::size_t nt_c = std::max<std::size_t>(1, std::min<std::size_t>(16, hw_c ? hw_c : 8));
     std::vector<std::thread> cpool;
     cpool.reserve(nt_c);
     const std::size_t cstride = (n_pages + nt_c - 1) / nt_c;
+    const float oalpha_f = float(oasis_alpha);
     for (std::size_t ti = 0; ti < nt_c; ++ti) {
       const std::size_t cb = ti * cstride;
       const std::size_t ce = std::min(n_pages, cb + cstride);
@@ -1463,6 +1796,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
             const auto& p = pages_[pi];
             if ((skip_taboo_suppressed && p.taboo_suppressed) || p.n_sub_blocks <= 0) {
               coarse_scores[pi] = {-1e9f, pi};
+              if (use_oasis) coarse_oasis_scores[pi] = {-1e9f, pi};
               continue;
             }
             float dot = 0.0f, kn2 = 0.0f;
@@ -1473,22 +1807,59 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
             }
             const float sc = (kn2 > 1e-18f) ? (dot / std::sqrt(kn2)) : -1e9f;
             coarse_scores[pi] = {sc, pi};
+            if (use_oasis) {
+              if (p.has_coarse_oasis) {
+                float odot = 0.0f;
+                for (int ci = 0; ci < kCoarsePageDims; ++ci) {
+                  const float cc = fp16_bits_to_f32(p.coarse_c_fp16[std::size_t(ci)]);
+                  const float cr = fp16_bits_to_f32(p.coarse_r_fp16[std::size_t(ci)]);
+                  odot += q_su_coarse[std::size_t(ci)] * cc + oalpha_f * q_au_coarse[std::size_t(ci)] * cr;
+                }
+                coarse_oasis_scores[pi] = {odot, pi};
+              } else {
+                coarse_oasis_scores[pi] = {sc, pi};
+              }
+            }
           }
         });
       }
     }
     for (auto& th : cpool) th.join();
     const std::size_t take_c = std::min<std::size_t>(n_pages, std::size_t(std::max(top_k, opts.coarse_shortlist_k)));
-    std::partial_sort(coarse_scores.begin(), coarse_scores.begin() + take_c, coarse_scores.end(),
-                      [](const auto& a, const auto& b) {
-                        if (a.first != b.first) return a.first > b.first;
-                        return a.second < b.second;
-                      });
-    for (std::size_t i = 0; i < take_c; ++i) {
-      const std::size_t pi = coarse_scores[i].second;
-      if (!in_cand[pi]) {
-        in_cand[pi] = 1;
-        cand_indices.push_back(pi);
+    auto cmp_desc = [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first > b.first;
+      return a.second < b.second;
+    };
+    if (!use_oasis) {
+      std::partial_sort(coarse_scores.begin(), coarse_scores.begin() + take_c, coarse_scores.end(), cmp_desc);
+      for (std::size_t i = 0; i < take_c; ++i) {
+        const std::size_t pi = coarse_scores[i].second;
+        if (!in_cand[pi]) {
+          in_cand[pi] = 1;
+          cand_indices.push_back(pi);
+        }
+      }
+    } else {
+      // Union query-dependent OasisKV Eq.3 coarse top-K with mean/txt_pool coarse top-K so both views reach Stage-2!
+      const std::size_t take_o = use_soft_q ? std::max<std::size_t>(1, (take_c + 1) / 2) : take_c;
+      const std::size_t take_m = use_soft_q ? std::max<std::size_t>(1, take_c / 2) : std::min<std::size_t>(n_pages, take_c / 4);
+      std::partial_sort(coarse_oasis_scores.begin(), coarse_oasis_scores.begin() + take_o, coarse_oasis_scores.end(), cmp_desc);
+      for (std::size_t i = 0; i < take_o; ++i) {
+        const std::size_t pi = coarse_oasis_scores[i].second;
+        if (!in_cand[pi]) {
+          in_cand[pi] = 1;
+          cand_indices.push_back(pi);
+        }
+      }
+      if (take_m > 0) {
+        std::partial_sort(coarse_scores.begin(), coarse_scores.begin() + take_m, coarse_scores.end(), cmp_desc);
+        for (std::size_t i = 0; i < take_m; ++i) {
+          const std::size_t pi = coarse_scores[i].second;
+          if (!in_cand[pi]) {
+            in_cand[pi] = 1;
+            cand_indices.push_back(pi);
+          }
+        }
       }
     }
     std::sort(cand_indices.begin(), cand_indices.end());
@@ -1497,18 +1868,179 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     std::iota(cand_indices.begin(), cand_indices.end(), 0);
   }
 
-  // 3. Deterministic parallel fine page scoring over cand_indices (exact 4x8x1024).
+  // 3. Deterministic parallel fine page scoring over cand_indices (exact 4x8x1024 + coordinate-wise OasisKV Eq.3).
   const std::size_t n_cand = cand_indices.size();
   std::vector<PageRetrievalHit> scored(n_cand);
   std::vector<double> fine_kv_cos(n_cand, 0.0);
+  std::vector<double> fine_oasis(n_cand, 0.0);
+  std::vector<double> fine_csoft(n_cand, 0.0);
   std::vector<double> fine_idf(n_cand, 0.0);
   std::vector<double> fine_pen(n_cand, 0.0);
   std::vector<std::uint8_t> valid(n_cand, 0);
+  std::vector<std::uint8_t> has_fine_oasis(n_cand, 0);
   const int k_focus = std::min<int>(8, n_q_tokens);
   const double inv_total_heads = 1.0 / double(kNumFullVisits * kKvHeads);
+  const float oalpha_fine = float(oasis_alpha);
+
+  auto score_page_kv_exact = [&](const ParkedPageRecord& p, std::vector<double>& best_t,
+                                 std::vector<double>& best_ot, std::vector<double>& best_ct,
+                                 std::array<float, kSubStride>& k_norm, std::array<float, kKvDim>& k_raw_fi,
+                                 std::array<float, kKvDim>& k_cen_fi, double& out_kv_cos, double& out_oasis,
+                                 double& out_csoft, double& out_pen, bool& out_has_oasis) {
+    std::fill(best_t.begin(), best_t.end(), -1e9);
+    if (use_oasis) std::fill(best_ot.begin(), best_ot.end(), -1e9);
+    if (use_oasis && use_soft_q) std::fill(best_ct.begin(), best_ct.end(), -1e9);
+    double max_sub_basin = 0.0;
+    const int n_sub = std::max(1, p.n_sub_blocks);
+    const bool page_has_oasis =
+        use_oasis && !p.k_oasis.c_i8.empty() && !p.k_oasis.r_u8.empty() &&
+        p.k_oasis.c_i8.size() == std::size_t(n_sub) * kSubStride;
+    out_has_oasis = page_has_oasis;
+    constexpr std::size_t kHeadStride = std::size_t(kNumFullVisits) * std::size_t(kKvHeads);
+
+    for (int sb = 0; sb < n_sub; ++sb) {
+      const std::uint16_t* sb_src = p.k_centroid_fp16.data() + std::size_t(sb) * kSubStride;
+      double sub_basin_sum = 0.0;
+      int sub_basin_cnt = 0;
+
+      for (int fi = 0; fi < kNumFullVisits; ++fi) {
+        const std::uint16_t* src_fi = sb_src + std::size_t(fi) * kKvDim;
+        const float* bg_fi = bg_mean.data() + std::size_t(fi) * kKvDim;
+        for (int c = 0; c < kKvDim; ++c) {
+          const float raw_v = fp16_bits_to_f32(src_fi[c]);
+          k_raw_fi[std::size_t(c)] = raw_v;
+          k_cen_fi[std::size_t(c)] = raw_v - bg_fi[c];
+        }
+        if (has_active_kv_rep) {
+          const auto& basis = (*kv_repulsors)[std::size_t(fi)];
+          if (basis.rank > 0 && basis.control_kind != RepulsorControlKind::Disabled) {
+            sub_basin_sum += repulsor_unit_beta_score(k_raw_fi.data(), basis);
+            ++sub_basin_cnt;
+            if (repulsor_beta != 0.0) {
+              for (int r = 0; r < basis.rank; ++r) {
+                const double* ur = basis.u_bad.data() + std::size_t(r) * std::size_t(kKvDim);
+                double dot = 0.0;
+                for (int c = 0; c < kKvDim; ++c) dot += double(k_cen_fi[std::size_t(c)]) * ur[c];
+                const double scale = repulsor_beta * dot;
+                for (int c = 0; c < kKvDim; ++c) k_cen_fi[std::size_t(c)] = float(double(k_cen_fi[std::size_t(c)]) - scale * ur[c]);
+              }
+            }
+          }
+        }
+        float* kn_fi = k_norm.data() + std::size_t(fi) * kKvDim;
+        for (int g = 0; g < kKvHeads; ++g) {
+          const float* kc_h = k_cen_fi.data() + std::size_t(g) * kHeadDim;
+          float n2 = 0.0f;
+          for (int d = 0; d < kHeadDim; ++d) n2 += kc_h[d] * kc_h[d];
+          const float denom = n2 + bg_sigma_sq[std::size_t(fi)][std::size_t(g)] + 1e-12f;
+          const float inv = (n2 > 1e-18f) ? (1.0f / std::sqrt(denom)) : 0.0f;
+          float* kn_h = kn_fi + std::size_t(g) * kHeadDim;
+          for (int d = 0; d < kHeadDim; ++d) kn_h[d] = kc_h[d] * inv;
+        }
+      }
+      if (sub_basin_cnt > 0) {
+        max_sub_basin = std::max(max_sub_basin, sub_basin_sum / double(sub_basin_cnt));
+      }
+
+      // Exact MaxSim across all content query tokens against this L1-resident normalized sub-block.
+      if (!opts.use_head_weights) {
+        for (int t = 0; t < n_q_tokens; ++t) {
+          const float* qt = q_hat.data() + std::size_t(t) * kSubStride;
+          float acc = 0.0f;
+          for (std::size_t i = 0; i < kSubStride; ++i) acc += qt[i] * k_norm[i];
+          const double sim = double(acc) * inv_total_heads;
+          if (sim > best_t[std::size_t(t)]) best_t[std::size_t(t)] = sim;
+        }
+        if (use_oasis && use_soft_q) {
+          for (int t = 0; t < n_q_tokens; ++t) {
+            const float* qcs = q_ctxt_soft.data() + std::size_t(t) * kSubStride;
+            float acc = 0.0f;
+            for (std::size_t i = 0; i < kSubStride; ++i) acc += qcs[i] * k_norm[i];
+            const double sim = double(acc) * inv_total_heads;
+            if (sim > best_ct[std::size_t(t)]) best_ct[std::size_t(t)] = sim;
+          }
+        }
+      } else {
+        for (int t = 0; t < n_q_tokens; ++t) {
+          const float* qt = q_hat.data() + std::size_t(t) * kSubStride;
+          double sim = 0.0;
+          for (int hidx = 0; hidx < kNumFullVisits * kKvHeads; ++hidx) {
+            const float hw = head_w[std::size_t(hidx)];
+            if (hw == 0.0f) continue;
+            const std::size_t base = std::size_t(hidx) * kHeadDim;
+            float hdot = 0.0f;
+            for (int d = 0; d < kHeadDim; ++d) hdot += qt[base + std::size_t(d)] * k_norm[base + std::size_t(d)];
+            sim += double(hw) * double(hdot);
+          }
+          if (sim > best_t[std::size_t(t)]) best_t[std::size_t(t)] = sim;
+        }
+        if (use_oasis && use_soft_q) {
+          for (int t = 0; t < n_q_tokens; ++t) {
+            const float* qcs = q_ctxt_soft.data() + std::size_t(t) * kSubStride;
+            double sim = 0.0;
+            for (int hidx = 0; hidx < kNumFullVisits * kKvHeads; ++hidx) {
+              const float hw = head_w[std::size_t(hidx)];
+              if (hw == 0.0f) continue;
+              const std::size_t base = std::size_t(hidx) * kHeadDim;
+              float hdot = 0.0f;
+              for (int d = 0; d < kHeadDim; ++d) hdot += qcs[base + std::size_t(d)] * k_norm[base + std::size_t(d)];
+              sim += double(hw) * double(hdot);
+            }
+            if (sim > best_ct[std::size_t(t)]) best_ct[std::size_t(t)] = sim;
+          }
+        }
+      }
+
+      // True coordinate-wise OasisKV Eq.3: (1/VG) * sum_{v,g} (q_su_ph . c_b + alpha * q_au_ph . r_b).
+      if (page_has_oasis) {
+        const std::int8_t* csrc = p.k_oasis.c_i8.data() + std::size_t(sb) * kSubStride;
+        const std::uint8_t* rsrc = p.k_oasis.r_u8.data() + std::size_t(sb) * kSubStride;
+        const std::uint16_t* cs = p.k_oasis.c_scale_fp16.data() + std::size_t(sb) * kHeadStride;
+        const std::uint16_t* rs = p.k_oasis.r_scale_fp16.data() + std::size_t(sb) * kHeadStride;
+        std::array<float, kHeadStride> c_sc{}, r_sc{};
+        for (std::size_t h = 0; h < kHeadStride; ++h) {
+          c_sc[h] = fp16_bits_to_f32(cs[h]) * (1.0f / 127.0f);
+          r_sc[h] = fp16_bits_to_f32(rs[h]) * (1.0f / 255.0f) * oalpha_fine;
+        }
+        for (int t = 0; t < n_q_tokens; ++t) {
+          const float* qsu = q_su_ph.data() + std::size_t(t) * kSubStride;
+          const float* qau = q_au_ph.data() + std::size_t(t) * kSubStride;
+          double osum = 0.0;
+          for (std::size_t h = 0; h < kHeadStride; ++h) {
+            const float hw = opts.use_head_weights ? head_w[h] : float(inv_total_heads);
+            if (hw == 0.0f) continue;
+            const std::size_t base = h * std::size_t(kHeadDim);
+            float dc = 0.0f, dr = 0.0f;
+            for (int d = 0; d < kHeadDim; ++d) {
+              dc += qsu[base + std::size_t(d)] * float(csrc[base + std::size_t(d)]);
+              dr += qau[base + std::size_t(d)] * float(rsrc[base + std::size_t(d)]);
+            }
+            osum += double(hw) * (double(dc) * double(c_sc[h]) + double(dr) * double(r_sc[h]));
+          }
+          if (osum > best_ot[std::size_t(t)]) best_ot[std::size_t(t)] = osum;
+        }
+      }
+    }
+
+    auto top_k_mean = [&](std::vector<double>& v) {
+      std::partial_sort(v.begin(), v.begin() + k_focus, v.end(), std::greater<double>());
+      double s = 0.0;
+      for (int i = 0; i < k_focus; ++i) s += v[std::size_t(i)];
+      return s / double(k_focus);
+    };
+    out_kv_cos = top_k_mean(best_t);
+    out_oasis = page_has_oasis ? top_k_mean(best_ot) : out_kv_cos;
+    out_csoft = (use_oasis && use_soft_q) ? top_k_mean(best_ct) : 0.0;
+    const double bscore = has_active_kv_rep ? max_sub_basin : p.basin_score;
+    out_pen = (basin_penalty_weight > 0.0 && has_active_kv_rep && repulsor_beta != 0.0)
+                  ? (basin_penalty_weight * repulsor_beta * bscore)
+                  : 0.0;
+  };
 
   auto worker = [&](std::size_t c_begin, std::size_t c_end) {
     std::vector<double> best_t(static_cast<std::size_t>(n_q_tokens), -1e9);
+    std::vector<double> best_ot(use_oasis ? static_cast<std::size_t>(n_q_tokens) : 0, -1e9);
+    std::vector<double> best_ct((use_oasis && use_soft_q) ? static_cast<std::size_t>(n_q_tokens) : 0, -1e9);
     std::array<float, kSubStride> k_norm{};
     std::array<float, kKvDim> k_raw_fi{};
     std::array<float, kKvDim> k_cen_fi{};
@@ -1518,84 +2050,9 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
       const auto& p = pages_[pi];
       if ((skip_taboo_suppressed && p.taboo_suppressed) || p.n_sub_blocks <= 0) continue;
 
-      std::fill(best_t.begin(), best_t.end(), -1e9);
-      double max_sub_basin = 0.0;
-      const int n_sub = std::max(1, p.n_sub_blocks);
-
-      for (int sb = 0; sb < n_sub; ++sb) {
-        const std::uint16_t* sb_src = p.k_centroid_fp16.data() + std::size_t(sb) * kSubStride;
-        double sub_basin_sum = 0.0;
-        int sub_basin_cnt = 0;
-
-        for (int fi = 0; fi < kNumFullVisits; ++fi) {
-          const std::uint16_t* src_fi = sb_src + std::size_t(fi) * kKvDim;
-          const float* bg_fi = bg_mean.data() + std::size_t(fi) * kKvDim;
-          for (int c = 0; c < kKvDim; ++c) {
-            const float raw_v = fp16_bits_to_f32(src_fi[c]);
-            k_raw_fi[std::size_t(c)] = raw_v;
-            k_cen_fi[std::size_t(c)] = raw_v - bg_fi[c];
-          }
-          if (has_active_kv_rep) {
-            const auto& basis = (*kv_repulsors)[std::size_t(fi)];
-            if (basis.rank > 0 && basis.control_kind != RepulsorControlKind::Disabled) {
-              sub_basin_sum += repulsor_unit_beta_score(k_raw_fi.data(), basis);
-              ++sub_basin_cnt;
-              if (repulsor_beta != 0.0) {
-                for (int r = 0; r < basis.rank; ++r) {
-                  const double* ur = basis.u_bad.data() + std::size_t(r) * std::size_t(kKvDim);
-                  double dot = 0.0;
-                  for (int c = 0; c < kKvDim; ++c) dot += double(k_cen_fi[std::size_t(c)]) * ur[c];
-                  const double scale = repulsor_beta * dot;
-                  for (int c = 0; c < kKvDim; ++c) k_cen_fi[std::size_t(c)] = float(double(k_cen_fi[std::size_t(c)]) - scale * ur[c]);
-                }
-              }
-            }
-          }
-          float* kn_fi = k_norm.data() + std::size_t(fi) * kKvDim;
-          for (int g = 0; g < kKvHeads; ++g) {
-            const float* kc_h = k_cen_fi.data() + std::size_t(g) * kHeadDim;
-            float n2 = 0.0f;
-            for (int d = 0; d < kHeadDim; ++d) n2 += kc_h[d] * kc_h[d];
-            const float denom = n2 + bg_sigma_sq[std::size_t(fi)][std::size_t(g)] + 1e-12f;
-            const float inv = (n2 > 1e-18f) ? (1.0f / std::sqrt(denom)) : 0.0f;
-            float* kn_h = kn_fi + std::size_t(g) * kHeadDim;
-            for (int d = 0; d < kHeadDim; ++d) kn_h[d] = kc_h[d] * inv;
-          }
-        }
-        if (sub_basin_cnt > 0) {
-          max_sub_basin = std::max(max_sub_basin, sub_basin_sum / double(sub_basin_cnt));
-        }
-
-        // Exact MaxSim across all content query tokens against this L1-resident normalized sub-block.
-        if (!opts.use_head_weights) {
-          for (int t = 0; t < n_q_tokens; ++t) {
-            const float* qt = q_hat.data() + std::size_t(t) * kSubStride;
-            float acc = 0.0f;
-            for (std::size_t i = 0; i < kSubStride; ++i) acc += qt[i] * k_norm[i];
-            const double sim = double(acc) * inv_total_heads;
-            if (sim > best_t[std::size_t(t)]) best_t[std::size_t(t)] = sim;
-          }
-        } else {
-          for (int t = 0; t < n_q_tokens; ++t) {
-            const float* qt = q_hat.data() + std::size_t(t) * kSubStride;
-            double sim = 0.0;
-            for (int hidx = 0; hidx < kNumFullVisits * kKvHeads; ++hidx) {
-              const float hw = head_w[std::size_t(hidx)];
-              if (hw == 0.0f) continue;
-              const std::size_t base = std::size_t(hidx) * kHeadDim;
-              float hdot = 0.0f;
-              for (int d = 0; d < kHeadDim; ++d) hdot += qt[base + std::size_t(d)] * k_norm[base + std::size_t(d)];
-              sim += double(hw) * double(hdot);
-            }
-            if (sim > best_t[std::size_t(t)]) best_t[std::size_t(t)] = sim;
-          }
-        }
-      }
-
-      std::partial_sort(best_t.begin(), best_t.begin() + k_focus, best_t.end(), std::greater<double>());
-      double kv_cos = 0.0;
-      for (int i = 0; i < k_focus; ++i) kv_cos += best_t[std::size_t(i)];
-      kv_cos /= double(k_focus);
+      double kv_cos = 0.0, oasis_sc = 0.0, csoft_sc = 0.0, pen = 0.0;
+      bool page_oasis = false;
+      score_page_kv_exact(p, best_t, best_ot, best_ct, k_norm, k_raw_fi, k_cen_fi, kv_cos, oasis_sc, csoft_sc, pen, page_oasis);
 
       double idf_score = 0.0;
       if (q_idf_norm > 1e-12 && !p.unique_token_ids.empty()) {
@@ -1609,10 +2066,6 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
       }
       const double raw = kv_cos + idf_weight * idf_score;
 
-      const double bscore = has_active_kv_rep ? max_sub_basin : p.basin_score;
-      const double pen = (basin_penalty_weight > 0.0 && has_active_kv_rep && repulsor_beta != 0.0)
-                             ? (basin_penalty_weight * repulsor_beta * bscore)
-                             : 0.0;
       PageRetrievalHit h;
       h.page_id = p.page_id;
       h.logical_start = p.logical_start;
@@ -1624,9 +2077,12 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
       h.hop_pass = 1;
       scored[ci] = h;
       fine_kv_cos[ci] = kv_cos;
+      fine_oasis[ci] = oasis_sc;
+      fine_csoft[ci] = csoft_sc;
       fine_idf[ci] = idf_score;
       fine_pen[ci] = pen;
       valid[ci] = 1;
+      has_fine_oasis[ci] = page_oasis ? 1 : 0;
     }
   };
 
@@ -1646,6 +2102,65 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
       if (b < e) pool.emplace_back(worker, b, e);
     }
     for (auto& th : pool) th.join();
+  }
+
+  // 3a. Project coordinate-wise OasisKV Eq.3 (and optional #1337 C_txt_soft synergy) onto fine_kv_cos's exact
+  //     mean/std scale so Eq.3 ranking is 100% preserved while remaining balanced with idf_weight.
+  double oasis_mu_b = 0.0, oasis_sd_b = 1.0, oasis_mu_o = 0.0, oasis_sd_o = 1.0;
+  double oasis_mu_c = 0.0, oasis_sd_c = 1.0, oasis_sd_comb = 1.0;
+  bool oasis_projected = false;
+  if (use_oasis) {
+    std::size_t cnt_o = 0;
+    double sb = 0.0, sb2 = 0.0, so = 0.0, so2 = 0.0, sc = 0.0, sc2 = 0.0;
+    for (std::size_t ci = 0; ci < n_cand; ++ci) {
+      if (!valid[ci] || !has_fine_oasis[ci]) continue;
+      ++cnt_o;
+      sb += fine_kv_cos[ci];
+      sb2 += fine_kv_cos[ci] * fine_kv_cos[ci];
+      so += fine_oasis[ci];
+      so2 += fine_oasis[ci] * fine_oasis[ci];
+      if (use_soft_q) {
+        sc += fine_csoft[ci];
+        sc2 += fine_csoft[ci] * fine_csoft[ci];
+      }
+    }
+    if (cnt_o >= 2) {
+      const double inv_n = 1.0 / double(cnt_o);
+      oasis_mu_b = sb * inv_n;
+      oasis_sd_b = std::sqrt(std::max(1e-12, sb2 * inv_n - oasis_mu_b * oasis_mu_b));
+      oasis_mu_o = so * inv_n;
+      oasis_sd_o = std::sqrt(std::max(1e-12, so2 * inv_n - oasis_mu_o * oasis_mu_o));
+      if (use_soft_q) {
+        oasis_mu_c = sc * inv_n;
+        oasis_sd_c = std::sqrt(std::max(1e-12, sc2 * inv_n - oasis_mu_c * oasis_mu_c));
+        // Exact EXP_synergy_phraw64_plus_Ctxt: z_oasis + 0.25 * z_csoft (re-standardized to unit std).
+        double zc_sum = 0.0, zc_sq = 0.0;
+        for (std::size_t ci = 0; ci < n_cand; ++ci) {
+          if (!valid[ci] || !has_fine_oasis[ci]) continue;
+          const double zo = (fine_oasis[ci] - oasis_mu_o) / oasis_sd_o;
+          const double zc = (fine_csoft[ci] - oasis_mu_c) / oasis_sd_c;
+          const double comb = zo + 0.5 * soft_q_beta * zc;  // soft_q_beta=0.50 => 0.25 exact synergy weight!
+          zc_sum += comb;
+          zc_sq += comb * comb;
+        }
+        const double zc_m = zc_sum * inv_n;
+        oasis_sd_comb = std::sqrt(std::max(1e-12, zc_sq * inv_n - zc_m * zc_m));
+      }
+      for (std::size_t ci = 0; ci < n_cand; ++ci) {
+        if (!valid[ci] || !has_fine_oasis[ci]) continue;
+        const double zo = (fine_oasis[ci] - oasis_mu_o) / oasis_sd_o;
+        double z_eff = zo;
+        if (use_soft_q) {
+          const double zc = (fine_csoft[ci] - oasis_mu_c) / oasis_sd_c;
+          z_eff = (zo + 0.5 * soft_q_beta * zc) / oasis_sd_comb;
+        }
+        const double kv_eff = oasis_mu_b + z_eff * oasis_sd_b;
+        fine_kv_cos[ci] = kv_eff;
+        scored[ci].raw_query_score = kv_eff + idf_weight * fine_idf[ci];
+        scored[ci].final_score = scored[ci].raw_query_score - fine_pen[ci];
+      }
+      oasis_projected = true;
+    }
   }
 
   std::vector<PageRetrievalHit> hits;
@@ -1757,31 +2272,99 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
         }
         std::vector<PageRetrievalHit> pass2;
         pass2.reserve(b_cands.size());
-        for (std::size_t pi : b_cands) {
-          const auto& p = pages_[pi];
-          if ((skip_taboo_suppressed && p.taboo_suppressed) || p.n_sub_blocks <= 0) continue;
-          double matched_w = 0.0;
-          for (const auto& [tid, w] : bridge_terms) {
-            if (std::binary_search(p.unique_token_ids.begin(), p.unique_token_ids.end(), tid)) matched_w += w;
+        if (!opts.bridge_relative_idf_knee) {
+          for (std::size_t pi : b_cands) {
+            const auto& p = pages_[pi];
+            if ((skip_taboo_suppressed && p.taboo_suppressed) || p.n_sub_blocks <= 0) continue;
+            double matched_w = 0.0;
+            for (const auto& [tid, w] : bridge_terms) {
+              if (std::binary_search(p.unique_token_ids.begin(), p.unique_token_ids.end(), tid)) matched_w += w;
+            }
+            const double b_idf = matched_w / bridge_norm;
+            if (opts.min_idf_ratio > 0.0 && b_idf < opts.min_idf_ratio) continue;
+            double kv_c = 0.0, pen_c = 0.0;
+            auto kit = page_kv_pen.find(p.page_id);
+            if (kit != page_kv_pen.end()) {
+              kv_c = kit->second.first;
+              pen_c = kit->second.second;
+            }
+            PageRetrievalHit h;
+            h.page_id = p.page_id;
+            h.logical_start = p.logical_start;
+            h.logical_end = p.logical_end;
+            h.raw_query_score = 0.5 * kv_c + std::max(0.6, idf_weight) * b_idf;
+            h.repulsor_penalty = pen_c;
+            h.final_score = h.raw_query_score - pen_c;
+            h.suppressed = p.taboo_suppressed;
+            h.hop_pass = 2;
+            pass2.push_back(h);
           }
-          const double b_idf = matched_w / bridge_norm;
-          if (opts.min_idf_ratio > 0.0 && b_idf < opts.min_idf_ratio) continue;
-          double kv_c = 0.0, pen_c = 0.0;
-          auto kit = page_kv_pen.find(p.page_id);
-          if (kit != page_kv_pen.end()) {
-            kv_c = kit->second.first;
-            pen_c = kit->second.second;
+        } else {
+          // Scale-invariant Pass-2 bridge knee (matches Pass-1 relative to peak_b_idf) + fine KV score for top-64!
+          std::vector<std::pair<double, std::size_t>> b_scored;
+          b_scored.reserve(b_cands.size());
+          double peak_b_idf = 0.0;
+          for (std::size_t pi : b_cands) {
+            const auto& p = pages_[pi];
+            if ((skip_taboo_suppressed && p.taboo_suppressed) || p.n_sub_blocks <= 0) continue;
+            double matched_w = 0.0;
+            for (const auto& [tid, w] : bridge_terms) {
+              if (std::binary_search(p.unique_token_ids.begin(), p.unique_token_ids.end(), tid)) matched_w += w;
+            }
+            const double b_idf = matched_w / bridge_norm;
+            if (b_idf > 0.0) {
+              if (b_idf > peak_b_idf) peak_b_idf = b_idf;
+              b_scored.emplace_back(b_idf, pi);
+            }
           }
-          PageRetrievalHit h;
-          h.page_id = p.page_id;
-          h.logical_start = p.logical_start;
-          h.logical_end = p.logical_end;
-          h.raw_query_score = 0.5 * kv_c + std::max(0.6, idf_weight) * b_idf;
-          h.repulsor_penalty = pen_c;
-          h.final_score = h.raw_query_score - pen_c;
-          h.suppressed = p.taboo_suppressed;
-          h.hop_pass = 2;
-          pass2.push_back(h);
+          const double floor_b_idf = (opts.min_idf_ratio > 0.0) ? (opts.min_idf_ratio * peak_b_idf) : 0.0;
+          std::vector<std::pair<double, std::size_t>> b_surv;
+          b_surv.reserve(b_scored.size());
+          for (const auto& [bi, pi] : b_scored) {
+            if (bi >= floor_b_idf) b_surv.emplace_back(bi, pi);
+          }
+          std::stable_sort(b_surv.begin(), b_surv.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+          });
+          if (b_surv.size() > 64) b_surv.resize(64);
+          std::vector<double> tmp_bt(static_cast<std::size_t>(n_q_tokens), -1e9);
+          std::vector<double> tmp_bot(use_oasis ? static_cast<std::size_t>(n_q_tokens) : 0, -1e9);
+          std::vector<double> tmp_bct((use_oasis && use_soft_q) ? static_cast<std::size_t>(n_q_tokens) : 0, -1e9);
+          std::array<float, kSubStride> tmp_kn{};
+          std::array<float, kKvDim> tmp_kr{}, tmp_kc{};
+          for (const auto& [b_idf, pi] : b_surv) {
+            const auto& p = pages_[pi];
+            double kv_c = 0.0, pen_c = 0.0;
+            auto kit = page_kv_pen.find(p.page_id);
+            if (kit != page_kv_pen.end()) {
+              kv_c = kit->second.first;
+              pen_c = kit->second.second;
+            } else {
+              double oasis_sc = 0.0, csoft_sc = 0.0;
+              bool has_o = false;
+              score_page_kv_exact(p, tmp_bt, tmp_bot, tmp_bct, tmp_kn, tmp_kr, tmp_kc, kv_c, oasis_sc, csoft_sc, pen_c, has_o);
+              if (oasis_projected && has_o) {
+                const double zo = (oasis_sc - oasis_mu_o) / oasis_sd_o;
+                double z_eff = zo;
+                if (use_soft_q) {
+                  const double zc = (csoft_sc - oasis_mu_c) / oasis_sd_c;
+                  z_eff = (zo + 0.5 * soft_q_beta * zc) / oasis_sd_comb;
+                }
+                kv_c = oasis_mu_b + z_eff * oasis_sd_b;
+              }
+            }
+            PageRetrievalHit h;
+            h.page_id = p.page_id;
+            h.logical_start = p.logical_start;
+            h.logical_end = p.logical_end;
+            h.raw_query_score = 0.5 * kv_c + std::max(0.6, idf_weight) * b_idf;
+            h.repulsor_penalty = pen_c;
+            h.final_score = h.raw_query_score - pen_c;
+            h.suppressed = p.taboo_suppressed;
+            h.hop_pass = 2;
+            pass2.push_back(h);
+          }
         }
         std::stable_sort(pass2.begin(), pass2.end(), [](const PageRetrievalHit& a, const PageRetrievalHit& b) {
           if (a.final_score != b.final_score) return a.final_score > b.final_score;
@@ -1957,7 +2540,16 @@ std::uint32_t DeepMetalRamStore::token_doc_freq(std::int32_t tid) const noexcept
 
 bool DeepMetalRamStore::corrupt_byte_for_test(int page_id, std::size_t byte_offset) {
   if (page_id < 0 || std::size_t(page_id) >= pages_.size()) return false;
-  auto& payload = pages_[std::size_t(page_id)].q4_kv_payload;
+  auto& rec = pages_[std::size_t(page_id)];
+  if (rec.spill_offset >= 0) {
+    if (spill_fd_ < 0 || byte_offset >= rec.spill_size) return false;
+    std::uint8_t b = 0;
+    const std::int64_t off = rec.spill_offset + std::int64_t(byte_offset);
+    if (!pread_all(spill_fd_, &b, 1, off)) return false;
+    b ^= 0x01u;
+    return pwrite_all(spill_fd_, &b, 1, off);
+  }
+  auto& payload = rec.q4_kv_payload;
   if (byte_offset >= payload.size()) return false;
   payload[byte_offset] ^= 0x01u;
   return true;
@@ -1977,6 +2569,12 @@ std::string DeepMetalRamStore::index_digest_sha256() const {
 void DeepMetalRamStore::clear() {
   pages_.clear();
   used_bytes_ = 0;
+  ram_q4_used_bytes_ = 0;
+  spilled_disk_bytes_ = 0;
+  spilled_pages_ = 0;
+  if (spill_fd_ >= 0) {
+    (void)::ftruncate(spill_fd_, 0);
+  }
   total_tokens_ = 0;
   total_sub_blocks_ = 0;
   token_df_.clear();
@@ -1984,6 +2582,8 @@ void DeepMetalRamStore::clear() {
   logical_start_to_page_id_.clear();
   std::fill(bg_k_sum_.begin(), bg_k_sum_.end(), 0.0);
   std::fill(bg_k_sq_sum_.begin(), bg_k_sq_sum_.end(), 0.0);
+  std::fill(bg_q_sum_.begin(), bg_q_sum_.end(), 0.0);
+  bg_q_count_ = 0;
 }
 
 // ---- Pre-Position Thermal Compaction Planner ----

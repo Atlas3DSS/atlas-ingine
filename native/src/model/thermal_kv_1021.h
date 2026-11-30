@@ -341,6 +341,18 @@ RepulsorApplyTelemetry apply_repulsor_f32(float* h_inout, const RepulsorBasis& b
 // ---- 128 GiB Host-RAM Deep-Metal Parked KV Page Store (Q4_0 + CRC32C + Fast Query Rehydration) ----
 inline constexpr int kCoarsePageDims = 512;  // 8 visits x 64 pooled dims (1 KiB/page coarse stage-1 summary for 100K+ pages)
 
+// Coordinate-wise OasisKV Eq.3 (arXiv:2608.08097v2) quantized sub-block midpoint c_b=(k_max+k_min)/2
+// and non-negative half-radius r_b=(k_max-k_min)/2: ~64.5 KiB per 256-tok page (int8/uint8 + per-head FP16 scale).
+struct OasisSubblockQuant {
+  std::vector<std::int8_t> c_i8;              // [n_sub * 8 * 1024] symmetric int8 midpoint
+  std::vector<std::uint16_t> c_scale_fp16;    // [n_sub * 8 * 8] per-head FP16 scale (dequant = c_i8 * scale / 127)
+  std::vector<std::uint8_t> r_u8;             // [n_sub * 8 * 1024] unsigned uint8 half-radius (>= 0)
+  std::vector<std::uint16_t> r_scale_fp16;    // [n_sub * 8 * 8] per-head FP16 scale (dequant = r_u8 * scale / 255)
+};
+
+// Pack coordinate-wise OasisKV Eq.3 (c_b, r_b) for a page from FP32 keys [8][n_tokens * 1024].
+OasisSubblockQuant pack_oasis_subblock_quant_f32(const std::array<const float*, kNumFullVisits>& k_f32, int n_tokens);
+
 struct ParkedPageRecord {
   int page_id = -1;
   std::int64_t logical_start = 0;
@@ -356,15 +368,23 @@ struct ParkedPageRecord {
   // centered L2-normalized content-query MaxSim retrieval and scale-matched #965 basin scoring.
   int n_sub_blocks = 1;
   std::vector<std::uint16_t> k_centroid_fp16;
-  // Coarse 1-vector/page FP16 summary [512] (1 KiB/page -> ~109 MB at 28M tokens) for stage-1 candidate shortlist.
+  // Coordinate-wise OasisKV Eq.3 quantized midpoint c_b and non-negative half-radius r_b.
+  OasisSubblockQuant k_oasis;
+  // Coarse 1-vector/page FP16 summaries [512] for stage-1 candidate shortlist (mean, Oasis c_b, Oasis r_b).
   std::array<std::uint16_t, kCoarsePageDims> coarse_k_fp16{};
+  std::array<std::uint16_t, kCoarsePageDims> coarse_c_fp16{};
+  std::array<std::uint16_t, kCoarsePageDims> coarse_r_fp16{};
+  bool has_coarse_oasis = false;
   // Sorted unique token IDs belonging to this parked page (~600 B/page -> ~11 MiB at 5M) for strictly
   // causal generic token-IDF hybrid retrieval alongside KV sub-block cosine (zero keywords/regex!).
   std::vector<std::int32_t> unique_token_ids;
   // Optional (token_id, term_freq) sorted pairs populated only for BM25 text-chunk RAG arm (B2).
   std::vector<std::pair<std::int32_t, std::uint16_t>> token_tf;
   // Exact Q4_0 K/V bytes across all 8 visits: [8 * n_tokens * 576] for K followed by [8 * n_tokens * 576] for V.
+  // Empty when spilled to Tier-3 NVMe backing file (spill_offset >= 0).
   std::vector<std::uint8_t> q4_kv_payload;
+  std::int64_t spill_offset = -1;
+  std::uint32_t spill_size = 0;
 };
 
 struct PageRetrievalHit {
@@ -393,6 +413,10 @@ struct RetrievalOptions {
   int max_posting_df = 512;          // inverted posting list df cap (prevents stopword bloat at 100K+ pages)
   bool use_head_weights = false;     // CompilerKV-inspired (arXiv:2602.08686) O(1) [8][8] retrieval-head table
   std::array<float, kNumFullVisits * kKvHeads> head_weights{};  // normalized to sum 1.0 when enabled
+  // v4/v5 retrieval improvements (#1447 coordinate-wise OasisKV Eq.3 + #1337 online txt_pool + Pass-2 relative knee; 0/false => exact ab6a10c0):
+  double oasis_radius_weight = 0.0;     // coordinate-wise Eq.3 alpha (q_su_ph.c + alpha * q_au_ph.r in Stage-1 & Stage-2)
+  double soft_query_pool_weight = 0.0;  // #1337 B_plus_0.5Ctxt_fix beta using causal prefill txt_pool (0.50 confirmed)
+  bool bridge_relative_idf_knee = false;  // scale-invariant Pass-2 bridge knee (min_idf_ratio * peak_b_idf) + fine KV score
 };
 
 struct RetrievalStats {
@@ -406,9 +430,17 @@ struct RetrievalStats {
 class DeepMetalRamStore {
  public:
   explicit DeepMetalRamStore(std::uint64_t max_ram_bytes = kDefaultHostRamCapBytes);
+  ~DeepMetalRamStore();
+  DeepMetalRamStore(const DeepMetalRamStore&) = delete;
+  DeepMetalRamStore& operator=(const DeepMetalRamStore&) = delete;
+
+  // Enable Tier-3 NVMe/disk cold spill for Q4_0 payloads once RAM Q4 exceeds `ram_q4_cap_bytes`.
+  // Keeps all centroids, OasisKV radii, coarse summaries, and IDF postings hot in RAM; CRC32C-verified on pread.
+  bool configure_nvme_spill(const std::string& spill_path, std::uint64_t ram_q4_cap_bytes,
+                            bool unlink_on_close = true);
 
   // Park one micro-page (n_tokens <= kDefaultMicroPageTokens) of all 8 global visits from FP32 K/V [8][n_tokens*1024].
-  // Computes Q4_0 payload, CRC32C checksum, and FP16 K-centroid. Fails closed (returns -1) if RAM cap exceeded.
+  // Computes Q4_0 payload, CRC32C checksum, FP16 K-centroid, and OasisKV sub-block radii. Fails closed if RAM cap exceeded.
   int park_page_f32(std::int64_t logical_start, int n_tokens,
                     const std::array<const float*, kNumFullVisits>& k_f32,
                     const std::array<const float*, kNumFullVisits>& v_f32,
@@ -422,7 +454,12 @@ class DeepMetalRamStore {
                    const std::vector<std::uint16_t>& k_centroid_fp16,
                    double thermal_score, double basin_score, StorageAction action,
                    std::optional<std::string> routing_tag, bool taboo_suppressed,
-                   const std::vector<std::int32_t>* page_token_ids = nullptr);
+                   const std::vector<std::int32_t>* page_token_ids = nullptr,
+                   const OasisSubblockQuant* oasis_quant = nullptr);
+
+  // Causally observe prefill context queries (zero cross-question leak) for #1337 B_plus_0.5Ctxt_fix txt_pool.
+  void observe_prefill_queries(const std::array<std::vector<float>, kNumFullVisits>& q_visits, int n_tokens);
+  std::uint64_t observed_prefill_query_count() const noexcept { return bg_q_count_; }
 
   // Park a text-only chunk for standard Okapi BM25 RAG baseline (B2, zero KV payload bytes).
   int park_text_chunk_bm25(std::int64_t logical_start, int n_tokens,
@@ -472,6 +509,9 @@ class DeepMetalRamStore {
   bool corrupt_byte_for_test(int page_id, std::size_t byte_offset);
 
   std::size_t page_count() const noexcept { return pages_.size(); }
+  std::size_t spilled_page_count() const noexcept { return spilled_pages_; }
+  std::uint64_t spilled_disk_bytes() const noexcept { return spilled_disk_bytes_; }
+  std::uint64_t ram_q4_bytes() const noexcept { return ram_q4_used_bytes_; }
   std::int64_t total_parked_tokens() const noexcept { return total_tokens_; }
   std::uint64_t used_ram_bytes() const noexcept { return used_bytes_; }
   std::uint64_t max_ram_bytes() const noexcept { return max_ram_bytes_; }
@@ -483,10 +523,19 @@ class DeepMetalRamStore {
   static constexpr std::uint32_t kDefaultMaxPostingDf = 512u;
   std::uint64_t max_ram_bytes_ = kDefaultHostRamCapBytes;
   std::uint64_t used_bytes_ = 0;
+  std::uint64_t ram_q4_cap_bytes_ = ~std::uint64_t(0);
+  std::uint64_t ram_q4_used_bytes_ = 0;
+  std::uint64_t spilled_disk_bytes_ = 0;
+  std::size_t spilled_pages_ = 0;
+  int spill_fd_ = -1;
+  std::string spill_path_;
+  bool spill_unlink_on_close_ = true;
   std::int64_t total_tokens_ = 0;
   std::uint64_t total_sub_blocks_ = 0;
   std::vector<double> bg_k_sum_;     // [kNumFullVisits * kKvDim] streaming causal background K sum
   std::vector<double> bg_k_sq_sum_;  // [kNumFullVisits * kKvDim] streaming causal background K^2 sum
+  std::vector<double> bg_q_sum_;     // [kNumFullVisits * kKvDim] streaming causal prefill query mean (#1337 txt_pool)
+  std::uint64_t bg_q_count_ = 0;
   std::unordered_map<std::int32_t, std::uint32_t> token_df_;  // strictly causal document frequency across parked pages
   std::unordered_map<std::int32_t, std::vector<std::int32_t>> posting_list_;  // rare-token inverted index (df <= cap)
   std::unordered_map<std::int64_t, int> logical_start_to_page_id_;  // O(1) chronological continuation lookup

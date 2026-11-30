@@ -1123,6 +1123,190 @@ void test_series_c_continuation_halo_and_rare_idf_selectivity() {
   std::printf("  [OK] test_series_c_continuation_halo_and_rare_idf_selectivity (IDF/df + knee pruning + P+1 priority + active-gap + coarse stats)\n");
 }
 
+void test_v4_nvme_spill_and_oasis_softq_scorer() {
+  // 1. Tier-3 NVMe cold-page spill: caps RAM Q4 payload to 2 pages, spills 8 more pages to disk,
+  //    proves 0-bit-diff pread rehydration + fail-closed CRC32C on 1-bit disk corruption.
+  const std::string spill_path = "/tmp/test_thermal_kv_1021_v4_spill.bin";
+  DeepMetalRamStore store(64ULL << 20);
+  const int mp = kDefaultMicroPageTokens;
+  const std::uint64_t one_page_q4 = 2ULL * kNumFullVisits * std::uint64_t(mp) * kQ4RowBytes;
+  CHECK(store.configure_nvme_spill(spill_path, one_page_q4 * 2ULL, /*unlink_on_close=*/true),
+        "configure_nvme_spill ok");
+
+  std::array<std::vector<float>, kNumFullVisits> base_k, base_v;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    base_k[std::size_t(fi)].assign(std::size_t(mp) * kKvDim, 0.0f);
+    base_v[std::size_t(fi)].assign(std::size_t(mp) * kKvDim, 0.25f);
+    for (int t = 0; t < mp; ++t) base_k[std::size_t(fi)][std::size_t(t) * kKvDim + 0] = 2.0f;
+  }
+  auto park_page = [&](std::int64_t lstart, float spread_amp, float dir_val) {
+    auto kk = base_k;
+    for (int fi = 0; fi < kNumFullVisits; ++fi) {
+      for (int t = 0; t < mp; ++t) {
+        kk[std::size_t(fi)][std::size_t(t) * kKvDim + 5] = dir_val;
+        // Inject sharp alternating token spread inside sub-block 0 so centroid cancels but OasisKV radius is high!
+        if (t < kSubBlockTokens && spread_amp > 0.0f) {
+          const float sgn = (t % 2 == 0) ? 1.0f : -1.0f;
+          kk[std::size_t(fi)][std::size_t(t) * kKvDim + 12] = sgn * spread_amp;
+        }
+      }
+    }
+    std::array<const float*, kNumFullVisits> pk{}, pv{};
+    for (int fi = 0; fi < kNumFullVisits; ++fi) {
+      pk[std::size_t(fi)] = kk[std::size_t(fi)].data();
+      pv[std::size_t(fi)] = base_v[std::size_t(fi)].data();
+    }
+    return store.park_page_f32(lstart, mp, pk, pv, 0.5, 0.0, StorageAction::WarmHostRamPark, std::nullopt, false);
+  };
+
+  for (int i = 0; i < 8; ++i) {
+    CHECK(park_page(std::int64_t(i) * mp, 0.05f, 0.5f) >= 0, "park filler");
+  }
+  const int p_flat = park_page(100000, 0.01f, 0.6f);       // low intra-block spread
+  const int p_high_rad = park_page(200000, 6.0f, 0.55f);   // high intra-block spread (gold needle canceled in mean!)
+  CHECK(store.page_count() == 10, "10 pages parked");
+  CHECK(store.spilled_page_count() == 8 && store.ram_q4_bytes() == one_page_q4 * 2ULL,
+        "exact 2 pages in RAM Q4, 8 spilled to Tier-3 NVMe");
+  CHECK(store.spilled_disk_bytes() == one_page_q4 * 8ULL, "exact spilled disk byte count");
+
+  // Rehydrate a spilled page and verify exact CRC32C + non-empty payload
+  std::vector<std::uint8_t> raw_ok;
+  CHECK(store.rehydrate_page_q4(p_high_rad, raw_ok) && raw_ok.size() == one_page_q4,
+        "spilled NVMe page rehydrates cleanly with CRC32C");
+
+  // Query along dim 5 + dim 12 (slight edge to p_flat on centroid alone, but p_high_rad wins with OasisKV Eq.3 |q|.r!)
+  std::array<std::vector<float>, kNumFullVisits> qv;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    qv[std::size_t(fi)].assign(std::size_t(2 * kQHeads * kHeadDim), 0.0f);
+    for (int h = 0; h < kQHeads; ++h) {
+      qv[std::size_t(fi)][std::size_t(0 * kQHeads + h) * kHeadDim + 0] = 1.0f;  // boilerplate token
+      qv[std::size_t(fi)][std::size_t(1 * kQHeads + h) * kHeadDim + 0] = 0.8f;  // content token + shared boilerplate
+      qv[std::size_t(fi)][std::size_t(1 * kQHeads + h) * kHeadDim + 5] = 0.6f;
+      qv[std::size_t(fi)][std::size_t(1 * kQHeads + h) * kHeadDim + 12] = 0.6f;
+    }
+  }
+  RetrievalOptions opt_base;
+  opt_base.idf_weight = 0.0;
+  auto h_base = store.retrieve_top_k_v3(qv, 2, 3, false, opt_base);
+  RetrievalOptions opt_v4 = opt_base;
+  opt_v4.oasis_radius_weight = 0.50;
+  opt_v4.soft_query_pool_weight = 0.50;
+  auto h_v4 = store.retrieve_top_k_v3(qv, 2, 3, false, opt_v4);
+  CHECK(!h_base.empty() && !h_v4.empty() && h_v4[0].page_id == p_high_rad,
+        "OasisKV coordinate-wise Eq.3 + soft-query hybrid promotes high-spread needle page to #1");
+
+  // Flip 1 bit directly in the spilled NVMe backing file -> rehydrate MUST fail closed!
+  CHECK(store.corrupt_byte_for_test(p_high_rad, 4096), "corrupt 1 bit in spilled NVMe page");
+  std::vector<std::uint8_t> raw_bad;
+  CHECK(!store.rehydrate_page_q4(p_high_rad, raw_bad) && raw_bad.empty(),
+        "1-bit corruption on NVMe-spilled page MUST fail closed via CRC32C");
+  std::printf("  [OK] test_v4_nvme_spill_and_oasis_softq_scorer (Tier-3 NVMe pread/CRC32C + OasisKV Eq.3 + soft-q)\n");
+}
+
+void test_v5_oasis_eq3_coordwise_txtpool_and_bridge_knee() {
+  // 1. Query-dependent coordinate-wise OasisKV Eq.3 (Stage-1 coarse + Stage-2 fine):
+  //    p_match has spread on queried dim 12; p_noise has LARGER spread on unqueried dim 20.
+  //    Coordinate-wise |q|.r MUST beat both flat and unqueried-noise distractors in Stage-1 coarse AND Stage-2 fine!
+  DeepMetalRamStore store(256ULL << 20);
+  const int mp = kDefaultMicroPageTokens;
+  std::array<std::vector<float>, kNumFullVisits> base_k, base_v;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    base_k[std::size_t(fi)].assign(std::size_t(mp) * kKvDim, 0.0f);
+    base_v[std::size_t(fi)].assign(std::size_t(mp) * kKvDim, 0.1f);
+  }
+  auto park_coord = [&](std::int64_t lstart, int spread_dim, float spread_amp, float c0, float c5,
+                        const std::vector<std::int32_t>& toks) {
+    auto kk = base_k;
+    for (int fi = 0; fi < kNumFullVisits; ++fi) {
+      for (int t = 0; t < mp; ++t) {
+        kk[std::size_t(fi)][std::size_t(t) * kKvDim + 0] = c0;
+        kk[std::size_t(fi)][std::size_t(t) * kKvDim + 5] = c5;
+        if (spread_dim >= 0 && spread_amp > 0.0f) {
+          const float sgn = (t % 2 == 0) ? 1.0f : -1.0f;
+          kk[std::size_t(fi)][std::size_t(t) * kKvDim + std::size_t(spread_dim)] = sgn * spread_amp;
+        }
+      }
+    }
+    std::array<const float*, kNumFullVisits> pk{}, pv{};
+    for (int fi = 0; fi < kNumFullVisits; ++fi) {
+      pk[std::size_t(fi)] = kk[std::size_t(fi)].data();
+      pv[std::size_t(fi)] = base_v[std::size_t(fi)].data();
+    }
+    return store.park_page_f32(lstart, mp, pk, pv, 0.5, 0.0, StorageAction::WarmHostRamPark, std::nullopt, false, &toks);
+  };
+
+  for (int i = 0; i < 8; ++i) {
+    CHECK(park_coord(std::int64_t(i) * mp, -1, 0.0f, 2.0f, 0.2f, {100 + i}) >= 0, "park filler");
+  }
+  const int p_noise = park_coord(50000, 20, 12.0f, 2.0f, 0.2f, {500});  // huge spread on UNQUERIED dim 20
+  const int p_match = park_coord(60000, 12, 6.0f, 2.0f, 0.2f, {501});   // spread on QUERIED dim 12
+
+  // Observe boilerplate prefill context queries pointing along dim 0 (causal #1337 txt_pool).
+  std::array<std::vector<float>, kNumFullVisits> pre_q;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    pre_q[std::size_t(fi)].assign(std::size_t(4 * kQHeads * kHeadDim), 0.0f);
+    for (int t = 0; t < 4; ++t) {
+      for (int h = 0; h < kQHeads; ++h) {
+        pre_q[std::size_t(fi)][std::size_t(t * kQHeads + h) * kHeadDim + 0] = 3.0f;
+      }
+    }
+  }
+  store.observe_prefill_queries(pre_q, 4);
+  CHECK(store.observed_prefill_query_count() == 4, "observed prefill query count tracks causally");
+
+  // Query along dim 12 (tests coordinate-wise OasisKV Eq.3 rejecting unqueried dim-20 noise in Stage-1 coarse + Stage-2!)
+  std::array<std::vector<float>, kNumFullVisits> q12;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    q12[std::size_t(fi)].assign(std::size_t(1 * kQHeads * kHeadDim), 0.0f);
+    for (int h = 0; h < kQHeads; ++h) {
+      q12[std::size_t(fi)][std::size_t(h) * kHeadDim + 12] = 1.0f;
+    }
+  }
+  RetrievalOptions opt_eq3;
+  opt_eq3.idf_weight = 0.0;
+  opt_eq3.oasis_radius_weight = 0.50;
+  opt_eq3.coarse_scan_threshold = 4;  // force Stage-1 coarse shortlist!
+  opt_eq3.coarse_shortlist_k = 2;
+  RetrievalStats st_eq3{};
+  auto h_eq3 = store.retrieve_top_k_v3(q12, 1, 2, false, opt_eq3, nullptr, 0.0, 0.0, nullptr, &st_eq3);
+  CHECK(st_eq3.used_coarse_shortlist && !h_eq3.empty() && h_eq3[0].page_id == p_match && h_eq3[0].page_id != p_noise,
+        "Coordinate-wise OasisKV Eq.3 picks queried-dim radius over larger unqueried-dim noise in Stage-1 & Stage-2");
+
+  // 2. Pass-2 scale-invariant bridge knee (bridge_relative_idf_knee=true):
+  //    Pass-1 page has 30 rare bridge tokens; Hop-2 target matches 3 of them (raw b_idf = 3/30 = 0.10 < 0.45!).
+  std::vector<std::int32_t> p1_toks = {9001};  // query token
+  for (int b = 0; b < 30; ++b) p1_toks.push_back(70000 + b);
+  // Make all 30 tokens have df >= 2 across dummy pages so all 30 enter bridge_terms (inflating bridge_norm to 30 terms!).
+  for (int b = 0; b < 30; ++b) {
+    CHECK(park_coord(100000 + std::int64_t(b) * mp, -1, 0.0f, 1.0f, 0.0f, {70000 + b}) >= 0, "park bridge df2");
+  }
+  const int p_hop1 = park_coord(200000, -1, 0.0f, 1.0f, 0.5f, p1_toks);
+  const int p_hop2 = park_coord(250000, -1, 0.0f, 1.0f, 0.5f, {70000, 70001, 70002});  // matches 3/30 => raw b_idf ~ 0.10!
+  (void)p_hop1;
+  const std::vector<std::int32_t> q_toks = {9001};
+  RetrievalOptions opt_br_old;
+  opt_br_old.idf_weight = 0.6;
+  opt_br_old.inverse_sqrt_df_selectivity = true;
+  opt_br_old.idf_df_power = 1.0;
+  opt_br_old.min_idf_ratio = 0.45;
+  opt_br_old.two_hop_bridge = true;
+  opt_br_old.two_hop_pass1_k = 1;
+  opt_br_old.bridge_relative_idf_knee = false;
+  auto h_old = store.retrieve_top_k_v3(q12, 1, 2, false, opt_br_old, nullptr, 0.0, 0.0, &q_toks);
+  bool old_got_hop2 = false;
+  for (const auto& h : h_old) if (h.page_id == p_hop2 && h.hop_pass == 2) old_got_hop2 = true;
+  CHECK(!old_got_hop2, "Legacy absolute b_idf < 0.45 drops 3/30-term Hop-2 page (reproducing 16M/20M failure)");
+
+  RetrievalOptions opt_br_new = opt_br_old;
+  opt_br_new.bridge_relative_idf_knee = true;
+  auto h_new = store.retrieve_top_k_v3(q12, 1, 2, false, opt_br_new, nullptr, 0.0, 0.0, &q_toks);
+  bool new_got_hop2 = false;
+  for (const auto& h : h_new) if (h.page_id == p_hop2 && h.hop_pass == 2) new_got_hop2 = true;
+  CHECK(new_got_hop2, "V5 relative bridge_relative_idf_knee recovers 3/30-term Hop-2 page at rank 1 of Pass-2");
+
+  std::printf("  [OK] test_v5_oasis_eq3_coordwise_txtpool_and_bridge_knee (coord-wise Eq.3 Stage-1/2 + txt_pool + Pass-2 knee)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1150,6 +1334,8 @@ int main(int argc, char** argv) {
   test_v3_two_hop_rare_idf_bridge_and_coarse_shortlist();
   test_v3_compilerkv_head_weights();
   test_series_c_continuation_halo_and_rare_idf_selectivity();
-  std::printf("thermal_kv_1021_cpu ok (17/17 suites PASSED)\n");
+  test_v4_nvme_spill_and_oasis_softq_scorer();
+  test_v5_oasis_eq3_coordwise_txtpool_and_bridge_knee();
+  std::printf("thermal_kv_1021_cpu ok (19/19 suites PASSED)\n");
   return 0;
 }
