@@ -1,0 +1,111 @@
+{
+  "schema": "atlas-antipsyop-agentx/v1",
+  "run_label": "local-rtx4090-wsl2-c4-900s-ecache",
+  "hostname": "local-rtx4090-wsl2",
+  "start_utc": "2026-11-30T18:15:45Z",
+  "end_utc": "2026-11-30T18:38:59Z",
+  "elapsed_wall_s": 1394.12,
+  "agentx_returncode": 0,
+  "command": [
+    "<work_dir>/venv-agentx/bin/agentx",
+    "profile",
+    "--url",
+    "http://127.0.0.1:8003",
+    "--model",
+    "inkling-2-mini-abliterated",
+    "--tokenizer",
+    "<model_dir>",
+    "--public-dataset",
+    "semianalysis_cc_traces_weka_062126",
+    "--concurrency",
+    "4",
+    "--benchmark-duration",
+    "900",
+    "--random-seed",
+    "42",
+    "--warmup-grace-period",
+    "1800",
+    "--output-artifact-dir",
+    "<run_dir>/agentx_artifacts",
+    "--ui-type",
+    "simple"
+  ],
+  "git_commit": "6792100+342b805",
+  "patch_sha256": "e40c5766c3d15df09415528d253ae6d0937335a55fa16caf803ac235a8e6ecf9",
+  "server_health_before": {
+    "status": "ok",
+    "model": "inkling-2-mini-abliterated",
+    "model_family": "inkling2",
+    "max_model_len": 2097152,
+    "dense_max_model_len": 65536,
+    "elastic_kv_enabled": true,
+    "elastic_kv_mode": "elastic-arm3",
+    "elastic_repulsor_enabled": false,
+    "max_context": 2097152,
+    "kv_cache_mode": "per_pass",
+    "supported_kv_cache_modes": [
+      "per_pass"
+    ],
+    "kv_cache_mode_mutable": false,
+    "loop_passes": 3,
+    "loopcd": "off",
+    "supports_structured_output": true,
+    "supports_embeddings": true,
+    "embedding_dim": 2304,
+    "num_tap_layers": 48,
+    "platos_key_loaded": false,
+    "platos_key_out_dim": 0,
+    "warm_start": false,
+    "warm_start_tokens": 0,
+    "waiting": 0,
+    "running": false,
+    "active": 0,
+    "embed_waiting": 0,
+    "embed_running": false,
+    "max_batch": 1,
+    "max_queue": 256,
+    "input_modalities": [
+      "text"
+    ],
+    "auto_scale": {
+      "enabled": false,
+      "local_tier": "phone",
+      "allow_paid_dc": false,
+      "configured_tiers": [
+        "phone"
+      ]
+    }
+  },
+  "smoke_ignore_eos": {
+    "target_tokens": 32,
+    "completion_tokens": 32,
+    "finish_reason": "length",
+    "exact_osl_match": true,
+    "elapsed_s": 0.674,
+    "turn2_prompt_tokens": 45,
+    "turn2_cached_tokens": 33,
+    "turn2_completion_tokens": 16
+  },
+  "gpu_telemetry_summary": {
+    "samples": 654,
+    "mean_gpu_util_pct": 64.35,
+    "max_mem_used_mib": 21389.0,
+    "max_temp_c": 74.0,
+    "max_power_w": 383.05
+  },
+  "export_json_relpath": "agentx_artifacts/profile_export_aiperf.json",
+  "submission_valid": true,
+  "sha256": {
+    "agentx_artifacts/logs/aiperf.log": "9c58fbb497db300db9830917294cb78e67276269a541472de6847bd167bb9ff9",
+    "agentx_artifacts/profile_export.jsonl": "16e9b6731ff3f1b021d39eb169d4da5c7f70c493d7179b27782fbb111c24a60d",
+    "agentx_artifacts/profile_export_aiperf.csv": "8d7863d048402bf7b5cecd9d65e84c7eb68ae0c149ab86ced3b577fe6d448798",
+    "agentx_artifacts/profile_export_aiperf.json": "99e3071de6e4e6911d2deb6f7b63de330accf72da342af1bbfff6e1e0f36b518",
+    "agentx_artifacts/profile_export_aiperf_timeslices.csv": "b000713adde6dc57a299ed0c8218eda45aeba1a89ecfbb70ac30f18e5692af8c",
+    "agentx_artifacts/profile_export_aiperf_timeslices.json": "06d711763582e6127042548b0bf9bffa4bb40013b0c8d0d76a29e8edcb751682",
+    "agentx_artifacts/profile_export_console.txt": "030de73b4e9a485cebe7121f01cb26265373f42318e3fd91420c8870538f23be",
+    "agentx_stderr.log": "17984b6b4adf4dbfce24cd85ac247e35fdfad546692c96987904c9c428abab29",
+    "agentx_stdout.log": "97a52a0bf27c29283e0beafb994d40005b15ae2058eb382a654d4025e6f61d5c",
+    "gpu_telemetry.csv": "ff223f3c50c15814b8fccbf9971851b91157ba5d1dae5545e73cfd4c298a784c",
+    "ingine_serve_binary": "95485443cb24f1b37965ca79d5a4b73a9d5e2dae6bab457c0b67c47023ef99d4"
+  }
+}
