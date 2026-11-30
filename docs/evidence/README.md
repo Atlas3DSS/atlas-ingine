@@ -18,7 +18,7 @@ In these tables "brief" means a figure as first reported inside the project, bef
 
 ## 01_thermal_memory
 
-Improvement name: retaining & recovering evidence beyond active GPU working set. Paper: [PAPER.pdf](01_thermal_memory/PAPER.pdf) ([PAPER.md](01_thermal_memory/PAPER.md)) · table: [01_thermal_memory/evidence_table.md](01_thermal_memory/evidence_table.md) · data: [01_thermal_memory/data.json](01_thermal_memory/data.json)
+Improvement name: retaining & recovering evidence beyond active GPU working set. Table: [01_thermal_memory/evidence_table.md](01_thermal_memory/evidence_table.md) · data: [01_thermal_memory/data.json](01_thermal_memory/data.json)
 
 ![Series A answers of 24 per card per length](01_thermal_memory/charts/a1_series_a_answers_grid.png)
 
@@ -256,7 +256,7 @@ Improvement name: substantially faster candidate with a different numerical trad
 
 ## 05_monkeysnarks
 
-Improvement name: controlling what branch work enters the continuing investigation. Paper: [PAPER.pdf](05_monkeysnarks/PAPER.pdf) ([PAPER.md](05_monkeysnarks/PAPER.md)) · table: [05_monkeysnarks/evidence_table.md](05_monkeysnarks/evidence_table.md) · data: [05_monkeysnarks/data.json](05_monkeysnarks/data.json)
+Improvement name: controlling what branch work enters the continuing investigation. Table: [05_monkeysnarks/evidence_table.md](05_monkeysnarks/evidence_table.md) · data: [05_monkeysnarks/data.json](05_monkeysnarks/data.json)
 
 ![Recorded value of each invariant entry, per launch](05_monkeysnarks/charts/check_matrix.png)
 
