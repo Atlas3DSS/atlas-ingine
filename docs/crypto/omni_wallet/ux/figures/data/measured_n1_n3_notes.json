@@ -1,0 +1,15 @@
+{
+ "subtitle": "A leaf is reused when one one-time LMS leaf is released for two different messages. Every count is a summary field of a result file in torture/results_vast.",
+ "limit_counter": {
+  "text": "Supported configuration: batch 1, a compare-and-swap counter outside anything that can be snapshotted, SQLite synchronous=FULL, and the message fixed first. Batch 1,024 gave 0 reuse under crash and restart and is supported only where no copy of a running signer can exist. The outside counter was a locked file on the same host; no hardware counter was tested.",
+  "source": "PAPER_MAIN.md section 5.3"
+ },
+ "limit_n1": {
+  "text": "N1: only the emulator is killed, so loss of unflushed writes below the guest is not modelled. The analyzer drops an unterminated last line: 3 more leaves released at FULL; 13 more released and 11 more reused at NORMAL.",
+  "source": "ERRATA.md, N1 table and N1 limit rows"
+ },
+ "limit_race": {
+  "text": "The two-live-clones arm is reported and is not part of the suite's pass rule. The crash-and-restart zero is a statement about one signer; no unsupported mode inherits it.",
+  "source": "n2_vtpm.result.json race_note; PAPER_MAIN.md section 5.3"
+ }
+}

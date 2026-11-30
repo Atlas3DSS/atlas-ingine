@@ -1,0 +1,188 @@
+{
+ "note": "Tier that enforces each protection today (2026-11-29). Same cells as CAPABILITY_MATRIX.md section (a). dagger=true: the chain's mechanism is live; the contract or program for this purpose is not confirmed to exist, and on-chain verification cost is measured only on a local Anvil chain with unaudited contracts (torture/onchain_verify/results/onchain_verify.json), not on mainnet. tier_other: the tier for the rest of the account when tier covers one path only.",
+ "protections": [
+  "Hash-based signing",
+  "Destination allowlist",
+  "Velocity cap",
+  "Time-lock"
+ ],
+ "chains": [
+  {
+   "chain": "Ethereum mainnet",
+   "cells": [
+    {
+     "tier": 2,
+     "dagger": true,
+     "note": "contract account's own check",
+     "source": "A2.1, A3.13, A2.6"
+    },
+    {
+     "tier": 2,
+     "dagger": true,
+     "note": "Safe transaction guard",
+     "source": "A3.3"
+    },
+    {
+     "tier": 2,
+     "dagger": true,
+     "note": "guard keeping a total",
+     "source": "A3.3"
+    },
+    {
+     "tier": 2,
+     "dagger": false,
+     "note": "module route: Delay modifier on mainnet; owner-signed 2†",
+     "source": "A3.5, A3.16"
+    }
+   ]
+  },
+  {
+   "chain": "Ethereum L2s",
+   "cells": [
+    {
+     "tier": 2,
+     "dagger": true,
+     "note": "account contract",
+     "source": "A6.1, A6.2"
+    },
+    {
+     "tier": 2,
+     "dagger": true,
+     "note": "account contract",
+     "source": "A6.1, A6.2"
+    },
+    {
+     "tier": 2,
+     "dagger": true,
+     "note": "account contract",
+     "source": "A6.1, A6.2"
+    },
+    {
+     "tier": 2,
+     "dagger": true,
+     "note": "account contract",
+     "source": "A6.1, A6.2"
+    }
+   ]
+  },
+  {
+   "chain": "Bitcoin",
+   "cells": [
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "no specified hash-based route",
+     "source": "B1.2, B1.3"
+    },
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "or pre-signed transactions",
+     "source": "B2.6, B4.1"
+    },
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "off-chain only",
+     "source": "B4.1"
+    },
+    {
+     "tier": 1,
+     "dagger": false,
+     "note": "consensus time-locks",
+     "source": "B2.1, B2.2"
+    }
+   ]
+  },
+  {
+   "chain": "Solana",
+   "cells": [
+    {
+     "tier": 2,
+     "dagger": true,
+     "note": "none at the declared address; not searched further",
+     "source": "C2.1, C2.2"
+    },
+    {
+     "tier": 2,
+     "dagger": false,
+     "note": "spending-limit path 2; threshold proposals 3",
+     "source": "C3.2, C3.3",
+     "tier_other": 3
+    },
+    {
+     "tier": 2,
+     "dagger": false,
+     "note": "spending-limit path 2; threshold proposals 3",
+     "source": "C3.2, C3.3",
+     "tier_other": 3
+    },
+    {
+     "tier": 2,
+     "dagger": false,
+     "note": "on threshold proposals; spending-limit path not confirmed",
+     "source": "C3.3"
+    }
+   ]
+  },
+  {
+   "chain": "Cosmos SDK chains",
+   "cells": [
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "Osmosis: classic key acts beside the contract",
+     "source": "D1.4, D4.1"
+    },
+    {
+     "tier": 1,
+     "dagger": false,
+     "note": "grantee key 1 where authz is enabled; own key 3",
+     "source": "D3.1",
+     "tier_other": 3
+    },
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "authz limit is a total, not per window",
+     "source": "D3.1"
+    },
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "vesting schedules are tier 1",
+     "source": "D3.4"
+    }
+   ]
+  },
+  {
+   "chain": "Sui",
+   "cells": [
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "Move vaults planned by Sui",
+     "source": "E1.4"
+    },
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "tier 2 not confirmed",
+     "source": "not confirmed"
+    },
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "tier 2 not confirmed",
+     "source": "not confirmed"
+    },
+    {
+     "tier": 3,
+     "dagger": false,
+     "note": "tier 2 not confirmed",
+     "source": "not confirmed"
+    }
+   ]
+  }
+ ]
+}

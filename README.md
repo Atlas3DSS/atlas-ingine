@@ -122,3 +122,7 @@ A *Plato's Key* is a small linear matrix (22.5 to 271 MiB), fitted in closed for
 ---
 
 Full engineering reference, build instructions, benchmark tables, negative results, caveats and SHA-256 provenance: [**README_AGENTS.md**](README_AGENTS.md). License: Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
+
+## Cryptography & Wallet Formal Proofs
+
+Separate formal-verification and wallet-custody papers (standalone from the LLM inference engine): [docs/crypto](docs/crypto/README.md) · [PAPER_MAIN.pdf](docs/crypto/omni_wallet/PAPER_MAIN.pdf) ([Markdown](docs/crypto/omni_wallet/PAPER_MAIN.md), [Errata](docs/crypto/omni_wallet/ERRATA.md), [Torture Results](docs/crypto/omni_wallet/torture/RESULTS.md)) · [COMPANION_DESIGN_AND_CTA.pdf](docs/crypto/omni_wallet/COMPANION_DESIGN_AND_CTA.pdf) ([Markdown](docs/crypto/omni_wallet/COMPANION_DESIGN_AND_CTA.md), [Architecture](docs/crypto/omni_wallet/ux/ARCHITECTURE.md), [Capability Matrix](docs/crypto/omni_wallet/ux/CAPABILITY_MATRIX.md)) · Lean 4 proofs ([OmniWalletFormal.lean](docs/crypto/omni_wallet/lean/OmniWalletFormal.lean), [OmniWalletFormal_v2.lean](docs/crypto/omni_wallet/lean/OmniWalletFormal_v2.lean), [ConcurrentCounterAddendum.lean](docs/crypto/omni_wallet/lean/ConcurrentCounterAddendum.lean)).

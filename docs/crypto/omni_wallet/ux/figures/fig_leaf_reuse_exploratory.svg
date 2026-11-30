@@ -1,0 +1,298 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="864pt" height="374.4pt" viewBox="0 0 864 374.4" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:date>2026-11-29T19:46:51.066322</dc:date>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.2, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 374.4 
+L 864 374.4 
+L 864 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 285.12 271.44 
+L 838.08 271.44 
+L 838.08 67.392 
+L 285.12 67.392 
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="matplotlib.axis_1">
+    <g id="xtick_1">
+     <g id="line2d_1">
+      <path d="M 285.12 271.44 
+L 285.12 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #d9d9d9; stroke-width: 0.5; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_2">
+      <defs>
+       <path id="m918eb7ade9" d="M 0 0 
+L 0 3.5 
+" style="stroke: #666666; stroke-width: 0.8"/>
+      </defs>
+      <g>
+       <use xlink:href="#m918eb7ade9" x="285.12" y="271.44" style="fill: #666666; stroke: #666666; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_1">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #666666" x="285.12" y="285.277891" transform="rotate(-0 285.12 285.277891)">0</text>
+     </g>
+    </g>
+    <g id="xtick_2">
+     <g id="line2d_3">
+      <path d="M 358.848 271.44 
+L 358.848 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #d9d9d9; stroke-width: 0.5; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_4">
+      <g>
+       <use xlink:href="#m918eb7ade9" x="358.848" y="271.44" style="fill: #666666; stroke: #666666; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_2">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #666666" x="358.848" y="285.277891" transform="rotate(-0 358.848 285.277891)">10</text>
+     </g>
+    </g>
+    <g id="xtick_3">
+     <g id="line2d_5">
+      <path d="M 432.576 271.44 
+L 432.576 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #d9d9d9; stroke-width: 0.5; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_6">
+      <g>
+       <use xlink:href="#m918eb7ade9" x="432.576" y="271.44" style="fill: #666666; stroke: #666666; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_3">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #666666" x="432.576" y="285.277891" transform="rotate(-0 432.576 285.277891)">20</text>
+     </g>
+    </g>
+    <g id="xtick_4">
+     <g id="line2d_7">
+      <path d="M 506.304 271.44 
+L 506.304 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #d9d9d9; stroke-width: 0.5; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_8">
+      <g>
+       <use xlink:href="#m918eb7ade9" x="506.304" y="271.44" style="fill: #666666; stroke: #666666; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_4">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #666666" x="506.304" y="285.277891" transform="rotate(-0 506.304 285.277891)">30</text>
+     </g>
+    </g>
+    <g id="xtick_5">
+     <g id="line2d_9">
+      <path d="M 580.032 271.44 
+L 580.032 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #d9d9d9; stroke-width: 0.5; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_10">
+      <g>
+       <use xlink:href="#m918eb7ade9" x="580.032" y="271.44" style="fill: #666666; stroke: #666666; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_5">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #666666" x="580.032" y="285.277891" transform="rotate(-0 580.032 285.277891)">40</text>
+     </g>
+    </g>
+    <g id="xtick_6">
+     <g id="line2d_11">
+      <path d="M 653.76 271.44 
+L 653.76 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #d9d9d9; stroke-width: 0.5; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_12">
+      <g>
+       <use xlink:href="#m918eb7ade9" x="653.76" y="271.44" style="fill: #666666; stroke: #666666; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_6">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #666666" x="653.76" y="285.277891" transform="rotate(-0 653.76 285.277891)">50</text>
+     </g>
+    </g>
+    <g id="xtick_7">
+     <g id="line2d_13">
+      <path d="M 727.488 271.44 
+L 727.488 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #d9d9d9; stroke-width: 0.5; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_14">
+      <g>
+       <use xlink:href="#m918eb7ade9" x="727.488" y="271.44" style="fill: #666666; stroke: #666666; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_7">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #666666" x="727.488" y="285.277891" transform="rotate(-0 727.488 285.277891)">60</text>
+     </g>
+    </g>
+    <g id="xtick_8">
+     <g id="line2d_15">
+      <path d="M 801.216 271.44 
+L 801.216 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #d9d9d9; stroke-width: 0.5; stroke-linecap: square"/>
+     </g>
+     <g id="line2d_16">
+      <g>
+       <use xlink:href="#m918eb7ade9" x="801.216" y="271.44" style="fill: #666666; stroke: #666666; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_8">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #666666" x="801.216" y="285.277891" transform="rotate(-0 801.216 285.277891)">70</text>
+     </g>
+    </g>
+    <g id="text_9">
+     <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: middle; fill: #191919" x="561.6" y="298.278594" transform="rotate(-0 561.6 298.278594)">one-time leaf indices released more than once (fewer is better; 0 is the requirement)</text>
+    </g>
+   </g>
+   <g id="matplotlib.axis_2"/>
+   <g id="patch_3">
+    <path d="M 285.12 107.885247 
+L 498.9312 107.885247 
+L 498.9312 90.169451 
+L 285.12 90.169451 
+z
+" clip-path="url(#p4dd2a85258)" style="fill: #666666"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 285.12 174.319479 
+L 653.76 174.319479 
+L 653.76 156.603684 
+L 285.12 156.603684 
+z
+" clip-path="url(#p4dd2a85258)" style="fill: #666666"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 285.12 240.753712 
+L 653.76 240.753712 
+L 653.76 223.037916 
+L 285.12 223.037916 
+z
+" clip-path="url(#p4dd2a85258)" style="fill: #666666"/>
+   </g>
+   <g id="line2d_17">
+    <path d="M 285.12 271.44 
+L 285.12 67.392 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #666666; stroke-width: 0.8; stroke-linecap: square"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 285.12 271.44 
+L 838.08 271.44 
+" style="fill: none; stroke: #666666; stroke-width: 0.6; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="text_10">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="503.35488" y="101.365591" transform="rotate(-0 503.35488 101.365591)">29 reused  (of 3,581 released)</text>
+   </g>
+   <g id="text_11">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="101.365591" transform="rotate(-0 279.5904 101.365591)">release, then reserve (control)</text>
+   </g>
+   <g id="line2d_18">
+    <path d="M 285.12 121.172093 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #257de0; stroke-width: 1.5; stroke-linecap: square"/>
+    <defs>
+     <path id="m9dc421310a" d="M 0 8 
+L 0 -8 
+" style="stroke: #257de0; stroke-width: 2.4"/>
+    </defs>
+    <g clip-path="url(#p4dd2a85258)">
+     <use xlink:href="#m9dc421310a" x="285.12" y="121.172093" style="fill: #257de0; stroke: #257de0; stroke-width: 2.4"/>
+    </g>
+   </g>
+   <g id="text_12">
+    <text style="font-weight: 700; font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="289.54368" y="123.510335" transform="rotate(-0 289.54368 123.510335)">0 reused  (of 3,452 released)</text>
+   </g>
+   <g id="text_13">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="123.510335" transform="rotate(-0 279.5904 123.510335)">reserve in ledger, then release</text>
+   </g>
+   <g id="text_14">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="658.18368" y="167.799824" transform="rotate(-0 658.18368 167.799824)">50 reused  (of 200 released)</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="167.799824" transform="rotate(-0 279.5904 167.799824)">ledger alone</text>
+   </g>
+   <g id="line2d_19">
+    <path d="M 285.12 187.606326 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #257de0; stroke-width: 1.5; stroke-linecap: square"/>
+    <g clip-path="url(#p4dd2a85258)">
+     <use xlink:href="#m9dc421310a" x="285.12" y="187.606326" style="fill: #257de0; stroke: #257de0; stroke-width: 2.4"/>
+    </g>
+   </g>
+   <g id="text_16">
+    <text style="font-weight: 700; font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="289.54368" y="189.944568" transform="rotate(-0 289.54368 189.944568)">0 reused  (of 150 released)</text>
+   </g>
+   <g id="text_17">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="189.944568" transform="rotate(-0 279.5904 189.944568)">ledger + counter outside the snapshot</text>
+   </g>
+   <g id="text_18">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="658.18368" y="234.234056" transform="rotate(-0 658.18368 234.234056)">50 reused  (of 120 released)</text>
+   </g>
+   <g id="text_19">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="234.234056" transform="rotate(-0 279.5904 234.234056)">ledger alone</text>
+   </g>
+   <g id="line2d_20">
+    <path d="M 285.12 254.040558 
+" clip-path="url(#p4dd2a85258)" style="fill: none; stroke: #257de0; stroke-width: 1.5; stroke-linecap: square"/>
+    <g clip-path="url(#p4dd2a85258)">
+     <use xlink:href="#m9dc421310a" x="285.12" y="254.040558" style="fill: #257de0; stroke: #257de0; stroke-width: 2.4"/>
+    </g>
+   </g>
+   <g id="text_20">
+    <text style="font-weight: 700; font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="289.54368" y="256.3788" transform="rotate(-0 289.54368 256.3788)">0 reused  (of 70 released)</text>
+   </g>
+   <g id="text_21">
+    <text style="font-size: 9px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="256.3788" transform="rotate(-0 279.5904 256.3788)">ledger + shared outside counter</text>
+   </g>
+   <g id="text_22">
+    <text style="font-weight: 700; font-size: 9.6px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="81.907558" transform="rotate(-0 279.5904 81.907558)">Process killed 60 times</text>
+   </g>
+   <g id="text_23">
+    <text style="font-weight: 700; font-size: 9.6px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="148.34179" transform="rotate(-0 279.5904 148.34179)">Ledger files rolled back 50 signatures</text>
+   </g>
+   <g id="text_24">
+    <text style="font-weight: 700; font-size: 9.6px; font-family: 'DejaVu Sans'; text-anchor: end; fill: #191919" x="279.5904" y="214.776023" transform="rotate(-0 279.5904 214.776023)">Two clones of the ledger</text>
+   </g>
+  </g>
+  <g id="text_25">
+   <text style="font-weight: 700; font-size: 12px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #191919" x="12.96" y="22.222125" transform="rotate(-0 12.96 22.222125)">Leaf reuse stops only when a counter sits outside the ledger's own files  (exploratory test, memo #1225)</text>
+  </g>
+  <g id="text_26">
+   <text style="font-size: 8.8px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #666666" x="12.96" y="39.312" transform="rotate(-0 12.96 39.312)">A crash is covered by reserving before releasing. A rollback or a clone is not: the rolled-back ledger's hash chain still verified.</text>
+  </g>
+  <g id="text_27">
+   <text style="font-size: 8.6px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #666666" x="12.96" y="335.088" transform="rotate(-0 12.96 335.088)">Reservation in this test: one leaf reserved per signature; batch reservation was not part of this test.</text>
+  </g>
+  <g id="text_28">
+   <text style="font-size: 8.6px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #666666" x="12.96" y="348.192" transform="rotate(-0 12.96 348.192)">Limits: the test released leaf indices with a stand-in for signing; no real LMS key and no hardware module was used; the outside counter was a locked file; a power cut was not tested.</text>
+  </g>
+  <g id="text_29">
+   <text style="font-size: 8.6px; font-family: 'DejaVu Sans'; text-anchor: start; fill: #666666" x="12.96" y="361.296" transform="rotate(-0 12.96 361.296)">Exploratory record only. Tests N1 to N3 (emulator kill, virtual TPM counter, real LMS signer) have since run: see fig_measured_n1_n3.</text>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p4dd2a85258">
+   <rect x="285.12" y="67.392" width="552.96" height="204.048"/>
+  </clipPath>
+ </defs>
+</svg>

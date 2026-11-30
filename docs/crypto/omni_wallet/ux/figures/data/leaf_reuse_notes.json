@@ -1,0 +1,4 @@
+{
+ "reservation": "one leaf reserved per signature; batch reservation was not part of this test",
+ "source": "leaf_index_tests.py, reserve(): 'Advance the counter by one inside the gate's transaction'"
+}
