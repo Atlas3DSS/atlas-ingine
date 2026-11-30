@@ -256,7 +256,7 @@ Improvement name: substantially faster candidate with a different numerical trad
 
 ## 05_monkeysnarks
 
-Improvement name: controlling what branch work enters the continuing investigation. Paper: [PAPER.pdf](05_monkeysnarks/PAPER.pdf) ([PAPER.md](05_monkeysnarks/PAPER.md)) · table: [05_monkeysnarks/evidence_table.md](05_monkeysnarks/evidence_table.md) · data: [05_monkeysnarks/data.json](05_monkeysnarks/data.json)
+Improvement name: controlling what branch work enters the continuing investigation. Table: [05_monkeysnarks/evidence_table.md](05_monkeysnarks/evidence_table.md) · data: [05_monkeysnarks/data.json](05_monkeysnarks/data.json)
 
 ![Recorded value of each invariant entry, per launch](05_monkeysnarks/charts/check_matrix.png)
 
