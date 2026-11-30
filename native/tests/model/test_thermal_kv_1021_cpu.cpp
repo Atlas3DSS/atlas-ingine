@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +20,8 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -1344,6 +1347,105 @@ void test_nvme_spill_retained_heap_accounting() {
   std::printf("  [OK] test_nvme_spill_retained_heap_accounting (live_new <= used <= cap with spill; pre-mutation refusal; off == never configured)\n");
 }
 
+// Everything a failed park must leave untouched.
+struct SpillStoreSnapshot {
+  std::size_t pages, spilled_pages;
+  std::uint64_t used_ram, spilled_disk, ram_q4;
+  std::int64_t parked_tokens;
+  std::string index_digest;
+  bool operator==(const SpillStoreSnapshot& o) const {
+    return pages == o.pages && spilled_pages == o.spilled_pages && used_ram == o.used_ram &&
+           spilled_disk == o.spilled_disk && ram_q4 == o.ram_q4 && parked_tokens == o.parked_tokens &&
+           index_digest == o.index_digest;
+  }
+};
+
+SpillStoreSnapshot snapshot_spill_store(const DeepMetalRamStore& st) {
+  return {st.page_count(),   st.spilled_page_count(),   st.used_ram_bytes(),      st.spilled_disk_bytes(),
+          st.ram_q4_bytes(), st.total_parked_tokens(), st.index_digest_sha256()};
+}
+
+// park_page_q4 writes the payload before it changes any state, so a write that fails (device full, or cut
+// short part-way through) must return -1, count one I/O error and leave the store and the heap as they were.
+void test_nvme_spill_failed_write_leaves_store_unchanged() {
+  const SpillTestPage p0 = make_spill_test_page(0), p1 = make_spill_test_page(1), p2 = make_spill_test_page(2);
+  const std::uint64_t one_page_q4 = p0.packed.size();
+
+  // (a) Every write fails with ENOSPC: /dev/full accepts open() and refuses every write.
+  struct stat dev_full {};
+  const bool have_dev_full = ::stat("/dev/full", &dev_full) == 0 && S_ISCHR(dev_full.st_mode);
+  if (have_dev_full) {
+    DeepMetalRamStore st(256ULL << 20);
+    std::string err;
+    CHECK(st.configure_nvme_spill("/dev/full", 0, /*unlink_on_close=*/false, &err), "configure spill on /dev/full");
+    const SpillStoreSnapshot before = snapshot_spill_store(st);
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+      const std::int64_t live_before = g_live_new_bytes.load(std::memory_order_relaxed);
+      const int rc = park_spill_test_page(st, attempt == 1 ? p0 : p1, attempt - 1);
+      const std::int64_t live_after = g_live_new_bytes.load(std::memory_order_relaxed);
+      CHECK(rc == -1, "park on a full device is refused");
+      CHECK(live_after == live_before, "refused park on a full device leaves the heap unchanged");
+      CHECK(st.spill_io_errors() == std::uint64_t(attempt), "each failed spill write counts one I/O error");
+      CHECK(snapshot_spill_store(st) == before, "failed spill write leaves pages, bytes and index digest unchanged");
+    }
+    CHECK(st.spill_crc_errors() == 0 && st.spill_rehydrated_pages() == 0, "a failed write is not a CRC error or a read");
+  } else {
+    std::printf("  [note] /dev/full is not a character device here; the ENOSPC case was not run\n");
+  }
+
+  // (b) The third write is cut short by RLIMIT_FSIZE (2.5 payloads): pwrite stores half the payload, then
+  //     fails with EFBIG. The first two pages stay readable, and once the limit is lifted the same page
+  //     parks and the store equals a RAM-only store holding the same three pages.
+  const std::string path = spill_test_path("failed_write");
+  {
+    DeepMetalRamStore st(256ULL << 20), ram(256ULL << 20);
+    CHECK(st.configure_nvme_spill(path, 0, /*unlink_on_close=*/true), "configure cap 0");
+    CHECK(park_spill_test_page(st, p0, 0) == 0 && park_spill_test_page(st, p1, 1) == 1, "two pages spill");
+    CHECK(park_spill_test_page(ram, p0, 0) == 0 && park_spill_test_page(ram, p1, 1) == 1 &&
+              park_spill_test_page(ram, p2, 2) == 2,
+          "RAM-only reference parks three pages");
+    const SpillStoreSnapshot two_pages = snapshot_spill_store(st);
+
+    struct rlimit old_limit {};
+    CHECK(::getrlimit(RLIMIT_FSIZE, &old_limit) == 0, "getrlimit");
+    struct rlimit cut = old_limit;
+    cut.rlim_cur = rlim_t(one_page_q4 * 2ULL + one_page_q4 / 2ULL);
+    // A write past RLIMIT_FSIZE raises SIGXFSZ, which terminates the process unless ignored.
+    const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+    CHECK(::setrlimit(RLIMIT_FSIZE, &cut) == 0, "lower RLIMIT_FSIZE");
+    const std::int64_t live_before = g_live_new_bytes.load(std::memory_order_relaxed);
+    const int rc_cut = park_spill_test_page(st, p2, 2);
+    const std::int64_t live_after = g_live_new_bytes.load(std::memory_order_relaxed);
+    const bool restored = ::setrlimit(RLIMIT_FSIZE, &old_limit) == 0;
+    std::signal(SIGXFSZ, old_handler);
+    CHECK(restored, "restore RLIMIT_FSIZE");
+    CHECK(rc_cut == -1, "park whose spill write is cut short is refused");
+    CHECK(live_after == live_before, "partial spill write leaves the heap unchanged");
+    CHECK(st.spill_io_errors() == 1, "partial spill write counts one I/O error");
+    CHECK(snapshot_spill_store(st) == two_pages, "partial spill write leaves pages, bytes and index digest unchanged");
+    CHECK(std::filesystem::file_size(path) == one_page_q4 * 2ULL + one_page_q4 / 2ULL,
+          "the cut write reached the file: half of the third payload is on disk, unreferenced");
+
+    std::vector<std::uint8_t> a, b;
+    CHECK(st.rehydrate_page_q4(0, a) && a == p0.packed, "page 0 still reads back after the failed write");
+    CHECK(st.rehydrate_page_q4(1, a) && a == p1.packed, "page 1 still reads back after the failed write");
+
+    CHECK(park_spill_test_page(st, p2, 2) == 2, "the same page parks once the limit is lifted");
+    CHECK(st.spilled_page_count() == 3 && st.spilled_disk_bytes() == one_page_q4 * 3ULL &&
+              std::filesystem::file_size(path) == one_page_q4 * 3ULL,
+          "the retried page overwrites the partial payload at the same offset");
+    for (int i = 0; i < 3; ++i) {
+      CHECK(st.rehydrate_page_q4(i, a) && ram.rehydrate_page_q4(i, b) && a == b,
+            "after the retry every page is bit-identical to the RAM-only store");
+    }
+    CHECK(st.spill_crc_errors() == 0 && st.spill_io_errors() == 1, "no CRC error; the one I/O error stays counted");
+    CHECK(st.index_digest_sha256() == ram.index_digest_sha256(), "index digest equals the RAM-only store's");
+  }
+  CHECK(!std::filesystem::exists(path), "spill file removed");
+  std::printf("  [OK] test_nvme_spill_failed_write_leaves_store_unchanged (%s; RLIMIT_FSIZE partial write, then retry)\n",
+              have_dev_full ? "/dev/full ENOSPC" : "ENOSPC case not run");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1372,6 +1474,7 @@ int main(int argc, char** argv) {
   test_nvme_spill_roundtrip_bit_identical_to_ram_store();
   test_nvme_spill_corruption_and_short_read_fail_closed();
   test_nvme_spill_retained_heap_accounting();
-  std::printf("thermal_kv_1021_cpu ok (18/18 suites PASSED)\n");
+  test_nvme_spill_failed_write_leaves_store_unchanged();
+  std::printf("thermal_kv_1021_cpu ok (19/19 suites PASSED)\n");
   return 0;
 }
