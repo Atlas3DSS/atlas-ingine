@@ -1,5 +1,7 @@
 # Ingine by Atlas (Omni by Atlas)
 
+**For ML researchers:** all evidence is [here](docs/evidence/README.md#claims-in-the-readme-and-where-their-evidence-is), one row per claim in this README with its data, report or paper.
+
 `atlas-ingine` is a local C++/CUDA inference server (`ingine-serve`) with an OpenAI-compatible API, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0. It runs on your own NVIDIA GPU, with no cloud service or fees.
 
 - **Fast on ten years of cards.** Measured from the 2016 Tesla P100 to the 2025 RTX PRO 6000, 6 GB to 96 GB: 460.6 tok/s for one chat request on an RTX PRO 6000, 10.7 to 28.4 on three 6 GB cards (settings differ by row).
