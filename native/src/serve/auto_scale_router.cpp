@@ -95,6 +95,10 @@ Json prepare_forwarded_body(const Json& incoming_body, const AutoScaleEndpoint& 
   Json out = incoming_body;
   out.erase("auto_scale_tier");
   out.erase("ledger_escalate");
+  out.erase("bridge_mode");
+  out.erase("verified_ledger_context");
+  out.erase("thermal_heatmap_context");
+  out.erase("lace_steering");
   if (!endpoint.model_override.empty()) {
     out["model"] = endpoint.model_override;
   }
@@ -103,15 +107,164 @@ Json prepare_forwarded_body(const Json& incoming_body, const AutoScaleEndpoint& 
 }
 
 void set_tier_headers(httplib::Response& res,
-                      AutoScaleTier actual_tier,
+                      std::string_view actual_tier_label,
                       std::string_view route_reason,
                       std::optional<AutoScaleTier> requested_tier) {
-  res.set_header("x-ingine-tier", to_string(actual_tier));
+  res.set_header("x-ingine-tier", std::string(actual_tier_label));
   res.set_header("x-ingine-route-reason", std::string(route_reason));
-  if (requested_tier.has_value() && *requested_tier != actual_tier) {
+  if (requested_tier.has_value() && actual_tier_label != to_string(*requested_tier)) {
     res.set_header("x-ingine-requested-tier", to_string(*requested_tier));
   }
 }
+
+void set_tier_headers(httplib::Response& res,
+                      AutoScaleTier actual_tier,
+                      std::string_view route_reason,
+                      std::optional<AutoScaleTier> requested_tier) {
+  set_tier_headers(res, to_string(actual_tier), route_reason, requested_tier);
+}
+
+std::string truncate_utf8_safe(std::string_view s, std::size_t max_bytes) {
+  if (s.size() <= max_bytes) return std::string(s);
+  std::size_t cut = max_bytes;
+  // Step back over UTF-8 continuation bytes (10xxxxxx).
+  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0u) == 0x80u) --cut;
+  return std::string(s.substr(0, cut));
+}
+
+const char* human_tier_brain_label(AutoScaleTier tier) noexcept {
+  switch (tier) {
+    case AutoScaleTier::Phone: return "on-device brain";
+    case AutoScaleTier::Desktop: return "desktop GPU big brain";
+    case AutoScaleTier::HomeServer: return "home server heavy brain";
+    case AutoScaleTier::Dc: return "datacenter super-brain";
+  }
+  return "bigger brain";
+}
+
+std::string extract_latest_user_prompt(const Json& body) {
+  std::string last_user;
+  if (auto it = body.find("messages"); it != body.end() && it->is_array()) {
+    for (const Json& msg : *it) {
+      if (!msg.is_object()) continue;
+      auto rit = msg.find("role");
+      if (rit == msg.end() || !rit->is_string() || rit->get_ref<const std::string&>() != "user") continue;
+      std::string text;
+      if (auto cit = msg.find("content"); cit != msg.end()) extract_message_text(*cit, text);
+      if (!text.empty()) last_user = std::move(text);
+    }
+  }
+  return trim_ascii(last_user);
+}
+
+std::string make_bridge_sse_chunk(std::string_view delta_content, std::string_view wave_label) {
+  Json chunk = {
+      {"id", "ingine-bridge-08b"},
+      {"object", "chat.completion.chunk"},
+      {"choices",
+       Json::array({{{"index", 0},
+                     {"delta", {{"content", std::string(delta_content)}}},
+                     {"finish_reason", nullptr}}})},
+      {"ingine_wave", std::string(wave_label)},
+  };
+  return "data: " + dump(chunk) + "\n\n";
+}
+
+// Extracts incremental delta.content pieces from a 0.8B OpenAI SSE stream on strict blank-line boundaries.
+struct BridgeSseExtractor {
+  std::string line_carry;
+  std::string pending_data;
+  bool has_data = false;
+  bool saw_done = false;
+  bool in_think_block = false;
+  std::string think_carry;
+
+  template <typename EmitFn>
+  void feed(std::string_view incoming, EmitFn&& on_delta) {
+    if (incoming.empty() || saw_done) return;
+    line_carry.append(incoming.data(), incoming.size());
+    std::size_t pos = 0;
+    for (;;) {
+      const std::size_t nl = line_carry.find('\n', pos);
+      if (nl == std::string::npos) break;
+      std::string_view line(line_carry.data() + pos, nl - pos);
+      if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+      pos = nl + 1;
+      if (line.empty()) {
+        if (has_data) {
+          const std::string payload = trim_ascii(pending_data);
+          pending_data.clear();
+          has_data = false;
+          if (payload == "[DONE]") {
+            saw_done = true;
+            break;
+          }
+          try {
+            const Json ev = Json::parse(payload);
+            if (ev.is_object() && ev.contains("choices") && ev["choices"].is_array() && !ev["choices"].empty()) {
+              const Json& c0 = ev["choices"][0];
+              if (c0.is_object() && c0.contains("delta") && c0["delta"].is_object()) {
+                const Json& d = c0["delta"];
+                if (auto cit = d.find("content"); cit != d.end() && cit->is_string()) {
+                  std::string piece = cit->get<std::string>();
+                  // Filter out accidental <think>...</think> spans if any appear.
+                  if (!piece.empty()) {
+                    think_carry.append(piece);
+                    std::string visible;
+                    while (!think_carry.empty()) {
+                      if (in_think_block) {
+                        const std::size_t end_tag = think_carry.find("</think>");
+                        if (end_tag == std::string::npos) {
+                          if (think_carry.size() > 8) think_carry.erase(0, think_carry.size() - 8);
+                          break;
+                        }
+                        think_carry.erase(0, end_tag + 8);
+                        in_think_block = false;
+                      } else {
+                        const std::size_t start_tag = think_carry.find("<think>");
+                        if (start_tag == std::string::npos) {
+                          // Keep up to 6 trailing bytes only if they could start "<think>".
+                          std::size_t keep = 0;
+                          const std::size_t lt = think_carry.rfind('<');
+                          if (lt != std::string::npos && think_carry.size() - lt < 7) {
+                            const std::string_view tail(think_carry.data() + lt, think_carry.size() - lt);
+                            if (std::string_view("<think>").substr(0, tail.size()) == tail) {
+                              keep = tail.size();
+                            }
+                          }
+                          visible.append(think_carry.data(), think_carry.size() - keep);
+                          think_carry.erase(0, think_carry.size() - keep);
+                          break;
+                        }
+                        visible.append(think_carry.data(), start_tag);
+                        think_carry.erase(0, start_tag + 7);
+                        in_think_block = true;
+                      }
+                    }
+                    if (!visible.empty()) on_delta(visible);
+                  }
+                }
+              }
+            }
+          } catch (const Json::exception&) {
+          }
+        }
+        continue;
+      }
+      if (line.front() == ':') continue;
+      const std::size_t colon = line.find(':');
+      const std::string_view field = (colon == std::string_view::npos) ? line : line.substr(0, colon);
+      std::string_view value = (colon == std::string_view::npos) ? std::string_view{} : line.substr(colon + 1);
+      if (!value.empty() && value.front() == ' ') value.remove_prefix(1);
+      if (field == "data") {
+        if (has_data) pending_data.push_back('\n');
+        pending_data.append(value.data(), value.size());
+        has_data = true;
+      }
+    }
+    if (pos > 0) line_carry.erase(0, pos);
+  }
+};
 
 std::unique_ptr<httplib::Client> make_upstream_client(const ParsedUpstreamUrl& u, const AutoScaleEndpoint& ep) {
   std::string scheme_host_port = u.scheme + "://" + u.host;
@@ -271,6 +424,31 @@ struct SseRelayState {
 
 }  // namespace
 
+const char* to_string(AutoScaleBridgeMode mode) noexcept {
+  switch (mode) {
+    case AutoScaleBridgeMode::Off: return "off";
+    case AutoScaleBridgeMode::Seamless: return "seamless";
+    case AutoScaleBridgeMode::Lace4thWall: return "lace-4th-wall";
+  }
+  return "off";
+}
+
+AutoScaleBridgeMode parse_auto_scale_bridge_mode(std::string_view s) {
+  const std::string low = to_lower_ascii(trim_ascii(s));
+  if (low.empty() || low == "off" || low == "none" || low == "false" || low == "0") {
+    return AutoScaleBridgeMode::Off;
+  }
+  if (low == "seamless" || low == "opening" || low == "clause1") {
+    return AutoScaleBridgeMode::Seamless;
+  }
+  if (low == "lace-4th-wall" || low == "lace_4th_wall" || low == "lace" || low == "4th-wall" ||
+      low == "fourth-wall" || low == "whimsical") {
+    return AutoScaleBridgeMode::Lace4thWall;
+  }
+  throw std::invalid_argument("invalid auto-scale bridge mode '" + std::string(s) +
+                              "' (expected 'off', 'seamless', or 'lace-4th-wall')");
+}
+
 const char* to_string(AutoScaleTier tier) noexcept {
   switch (tier) {
     case AutoScaleTier::Phone: return "phone";
@@ -377,9 +555,16 @@ void validate_auto_scale_options(const AutoScaleOptions& opts) {
       throw std::invalid_argument(std::string("auto-scale endpoint '") + name + "' timeouts must be positive");
     }
   };
+  check_ep("fast_talker", opts.fast_talker);
   check_ep("desktop", opts.desktop);
   check_ep("home_server", opts.home_server);
   check_ep("dc", opts.dc);
+  if (opts.bridge_max_tokens < 8 || opts.bridge_max_tokens > 96) {
+    throw std::invalid_argument("auto-scale bridge_max_tokens must be in [8, 96]");
+  }
+  if (opts.bridge_timeout_ms < 200 || opts.bridge_timeout_ms > 15000) {
+    throw std::invalid_argument("auto-scale bridge_timeout_ms must be in [200, 15000]");
+  }
   if (opts.thresholds.desktop_prompt_tokens < 1 ||
       opts.thresholds.home_prompt_tokens < opts.thresholds.desktop_prompt_tokens ||
       opts.thresholds.dc_prompt_tokens < opts.thresholds.home_prompt_tokens) {
@@ -552,16 +737,176 @@ std::vector<AutoScaleTier> build_auto_scale_fallback_chain(AutoScaleTier start_t
   return chain;
 }
 
-AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
-                                                       const AutoScaleEndpoint& endpoint,
-                                                       const Json& incoming_body,
-                                                       bool stream,
-                                                       std::string_view route_reason,
-                                                       std::optional<AutoScaleTier> requested_tier,
-                                                       httplib::Response& res) {
+Json build_fast_talker_bridge_request(AutoScaleTier target_tier,
+                                      const Json& incoming_body,
+                                      const AutoScaleBridgeContext& ctx,
+                                      const AutoScaleOptions& opts,
+                                      bool stream) {
+  const std::string user_prompt = truncate_utf8_safe(extract_latest_user_prompt(incoming_body), 320);
+  const char* brain_label = human_tier_brain_label(target_tier);
+
+  std::string sys;
+  if (ctx.mode == AutoScaleBridgeMode::Seamless) {
+    sys = "You are Atlas Inkling's instant 0.8B opening-clause fast talker running locally on the user's device. "
+          "Write STRICTLY ONE crisp, grounded opening sentence (10 to 20 words) that directly frames the user's "
+          "question using any context given below, ending with a period. A deeper ";
+    sys += brain_label;
+    sys += " will immediately continue right after your sentence, so do not answer the whole question and never use "
+           "stalling filler.";
+  } else {
+    sys = "You are Lace, the sharp, warm, whimsical 0.8B fast-talker co-pilot running right on the user's phone. "
+          "You are escalating this turn to the ";
+    sys += brain_label;
+    sys += " right now. Break the 4th wall with ONE short, fresh, playful sentence (9 to 20 words) acknowledging "
+           "you're poking the bigger brain for them while staying grounded in the user's exact topic and any "
+           "context given below. Never repeat canned slogans, never guess the final answer, and output plain text only.";
+  }
+  if (!ctx.lace_steering.empty()) {
+    sys += "\nLace persona steering: ";
+    sys += truncate_utf8_safe(trim_ascii(ctx.lace_steering), 220);
+  }
+  if (!ctx.verified_ledger.empty()) {
+    sys += "\nCaller-supplied context (not verified by the server; stay consistent with it):\n";
+    sys += truncate_utf8_safe(trim_ascii(ctx.verified_ledger), 420);
+  }
+  if (!ctx.thermal_heatmap.empty()) {
+    sys += "\nActive thermal heatmap focus:\n";
+    sys += truncate_utf8_safe(trim_ascii(ctx.thermal_heatmap), 240);
+  }
+
+  std::string user_msg = "User's request: ";
+  user_msg += user_prompt.empty() ? "(general request)" : user_prompt;
+  if (ctx.mode == AutoScaleBridgeMode::Seamless) {
+    user_msg += "\nWrite your single grounded opening sentence now:";
+  } else {
+    user_msg += "\nWrite your single whimsical 4th-wall handoff sentence now:";
+  }
+
+  Json out = {
+      {"messages",
+       Json::array({
+           {{"role", "system"}, {"content", std::move(sys)}},
+           {{"role", "user"}, {"content", std::move(user_msg)}},
+       })},
+      {"max_tokens", std::clamp(opts.bridge_max_tokens, 8, 96)},
+      {"temperature", (ctx.mode == AutoScaleBridgeMode::Lace4thWall) ? 0.75 : 0.2},
+      {"top_p", 0.9},
+      {"stream", stream},
+      {"chat_template_kwargs", {{"enable_thinking", false}}},
+  };
+  if (!opts.fast_talker.model_override.empty()) {
+    out["model"] = opts.fast_talker.model_override;
+  } else if (auto it = incoming_body.find("model"); it != incoming_body.end() && it->is_string()) {
+    out["model"] = *it;
+  } else {
+    out["model"] = "fast-talker-0.8b";
+  }
+  return out;
+}
+
+// The bridge sentence reaches the client as ordinary answer content. It is therefore used only for streamed
+// plain-text turns: a non-streamed response gains nothing from it, and structured-output, tool, multi-choice and
+// logprob requests must receive the upstream answer unchanged.
+static bool bridge_compatible_request(const Json& body) {
+  auto present = [&](const char* key) {
+    auto it = body.find(key);
+    return it != body.end() && !it->is_null();
+  };
+  auto it_stream = body.find("stream");
+  if (it_stream == body.end() || !it_stream->is_boolean() || !it_stream->get<bool>()) return false;
+  if (auto it = body.find("response_format"); it != body.end() && !it->is_null()) {
+    if (!it->is_object()) return false;
+    auto t = it->find("type");
+    if (t == it->end() || !t->is_string() || t->get_ref<const std::string&>() != "text") return false;
+  }
+  if (auto it = body.find("tools"); it != body.end() && it->is_array() && !it->empty()) return false;
+  if (present("tool_choice") || present("functions") || present("function_call") || present("stop") ||
+      present("top_logprobs")) {
+    return false;
+  }
+  // Constrained-output fields of other OpenAI-compatible servers a tier may run (llama-server, vLLM).
+  for (const char* key : {"grammar", "json_schema", "guided_json", "guided_regex", "guided_choice",
+                          "guided_grammar"}) {
+    if (present(key)) return false;
+  }
+  if (auto it = body.find("n"); it != body.end() && it->is_number() && it->get<double>() > 1.0) return false;
+  if (auto it = body.find("logprobs"); it != body.end() && !it->is_null() &&
+      !(it->is_boolean() && !it->get<bool>())) {
+    return false;
+  }
+  return true;
+}
+
+bool auto_scale_fast_talker_eligible(const Json& body) {
+  auto it = body.find("messages");
+  if (it == body.end() || !it->is_array()) return false;
+  for (const Json& msg : *it) {
+    if (!msg.is_object()) return false;
+    auto cit = msg.find("content");
+    if (cit == msg.end() || cit->is_null() || cit->is_string()) continue;
+    if (!cit->is_array()) return false;
+    for (const Json& part : *cit) {
+      if (!part.is_object()) return false;
+      auto t = part.find("type");
+      if (t == part.end() || !t->is_string() || t->get_ref<const std::string&>() != "text") return false;
+    }
+  }
+  return true;
+}
+
+AutoScaleBridgeContext resolve_auto_scale_bridge_context(const Json& body,
+                                                         const std::optional<std::string>& header_bridge_mode,
+                                                         const std::optional<std::string>& header_ledger_ctx,
+                                                         const std::optional<std::string>& header_heatmap_ctx,
+                                                         const std::optional<std::string>& header_lace_steering,
+                                                         const AutoScaleOptions& opts) {
+  AutoScaleBridgeContext ctx;
+  if (!opts.enabled || !opts.fast_talker.configured()) {
+    return ctx;
+  }
+  ctx.mode = opts.bridge_mode;
+  std::string raw_mode;
+  if (header_bridge_mode.has_value() && !trim_ascii(*header_bridge_mode).empty()) {
+    raw_mode = trim_ascii(*header_bridge_mode);
+  } else if (auto it = body.find("bridge_mode"); it != body.end() && !it->is_null()) {
+    if (!it->is_string()) throw BadRequest("bridge_mode must be a string", "bridge_mode");
+    raw_mode = trim_ascii(it->get_ref<const std::string&>());
+  }
+  if (!raw_mode.empty()) {
+    try {
+      ctx.mode = parse_auto_scale_bridge_mode(raw_mode);
+    } catch (const std::invalid_argument& e) {
+      throw BadRequest(e.what(), "bridge_mode");
+    }
+  }
+  if (ctx.mode != AutoScaleBridgeMode::Off && !bridge_compatible_request(body)) {
+    ctx.mode = AutoScaleBridgeMode::Off;
+  }
+  auto read_str_field = [&](const std::optional<std::string>& hdr, const char* key) -> std::string {
+    if (hdr.has_value() && !trim_ascii(*hdr).empty()) return trim_ascii(*hdr);
+    if (auto it = body.find(key); it != body.end() && it->is_string()) {
+      return trim_ascii(it->get_ref<const std::string&>());
+    }
+    return {};
+  };
+  ctx.verified_ledger = read_str_field(header_ledger_ctx, "verified_ledger_context");
+  ctx.thermal_heatmap = read_str_field(header_heatmap_ctx, "thermal_heatmap_context");
+  ctx.lace_steering = read_str_field(header_lace_steering, "lace_steering");
+  return ctx;
+}
+
+namespace {
+
+AutoScaleForwardResult forward_direct_impl(std::string_view tier_label,
+                                           const AutoScaleEndpoint& endpoint,
+                                           const Json& incoming_body,
+                                           bool stream,
+                                           std::string_view route_reason,
+                                           std::optional<AutoScaleTier> requested_tier,
+                                           httplib::Response& res) {
   AutoScaleForwardResult out;
   if (!endpoint.configured()) {
-    out.failure_reason = std::string(to_string(tier)) + "_unconfigured";
+    out.failure_reason = std::string(tier_label) + "_unconfigured";
     return out;
   }
 
@@ -569,7 +914,7 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
   try {
     url = parse_upstream_url(endpoint.base_url);
   } catch (const std::exception&) {
-    out.failure_reason = std::string(to_string(tier)) + "_invalid_url";
+    out.failure_reason = std::string(tier_label) + "_invalid_url";
     return out;
   }
 
@@ -588,27 +933,27 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
     auto cli = make_upstream_client(url, endpoint);
     auto r = cli->Post(path, hdrs, payload, "application/json");
     if (!r) {
-      out.failure_reason = std::string(to_string(tier)) + "_unreachable";
+      out.failure_reason = std::string(tier_label) + "_unreachable";
       return out;
     }
     out.http_status = r->status;
     if (r->status != 200 || r->body.empty()) {
-      out.failure_reason = std::string(to_string(tier)) + "_http_" + std::to_string(r->status);
+      out.failure_reason = std::string(tier_label) + "_http_" + std::to_string(r->status);
       return out;
     }
     // Validate JSON response so corrupted/non-JSON upstreams trigger clean fallback.
     try {
       const Json check = Json::parse(r->body);
       if (!check.is_object()) {
-        out.failure_reason = std::string(to_string(tier)) + "_invalid_json";
+        out.failure_reason = std::string(tier_label) + "_invalid_json";
         return out;
       }
     } catch (const Json::exception&) {
-      out.failure_reason = std::string(to_string(tier)) + "_invalid_json";
+      out.failure_reason = std::string(tier_label) + "_invalid_json";
       return out;
     }
     res.status = 200;
-    set_tier_headers(res, tier, route_reason, requested_tier);
+    set_tier_headers(res, tier_label, route_reason, requested_tier);
     res.set_content(r->body, "application/json");
     out.ok = true;
     return out;
@@ -699,15 +1044,15 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
     if (!relay->first_valid_sse_ready) {
       out.http_status = relay->status;
       if (!relay->headers_ready) {
-        out.failure_reason = std::string(to_string(tier)) + "_unreachable";
+        out.failure_reason = std::string(tier_label) + "_unreachable";
       } else if (relay->status != 200) {
-        out.failure_reason = std::string(to_string(tier)) + "_http_" + std::to_string(relay->status);
+        out.failure_reason = std::string(tier_label) + "_http_" + std::to_string(relay->status);
       } else if (relay->invalid_content_type) {
-        out.failure_reason = std::string(to_string(tier)) + "_non_sse_content_type";
+        out.failure_reason = std::string(tier_label) + "_non_sse_content_type";
       } else if (relay->invalid_sse) {
-        out.failure_reason = std::string(to_string(tier)) + "_invalid_sse";
+        out.failure_reason = std::string(tier_label) + "_invalid_sse";
       } else {
-        out.failure_reason = std::string(to_string(tier)) + "_empty_sse";
+        out.failure_reason = std::string(tier_label) + "_empty_sse";
       }
       relay->client_aborted = true;
       lk.unlock();
@@ -720,10 +1065,11 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
   res.status = 200;
   res.set_header("Cache-Control", "no-cache");
   res.set_header("X-Accel-Buffering", "no");
-  set_tier_headers(res, tier, route_reason, requested_tier);
+  set_tier_headers(res, tier_label, route_reason, requested_tier);
+  const std::string tier_copy(tier_label);
   res.set_chunked_content_provider(
       "text/event-stream",
-      [relay, tier](std::size_t /*offset*/, httplib::DataSink& sink) {
+      [relay, tier_copy](std::size_t /*offset*/, httplib::DataSink& sink) {
         for (;;) {
           std::string chunk;
           bool finished = false;
@@ -756,7 +1102,7 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
             if (had_error || !saw_done) {
               engine::server_log().warn(
                   "auto-scale: midstream SSE failure on tier={} (transport_error={}, saw_done={}); aborting chunked stream",
-                  to_string(tier), had_error, saw_done);
+                  tier_copy, had_error, saw_done);
               // Return false without sink.done() so HTTP/1.1 clients observe an incomplete chunked transfer
               // rather than mistaking a truncated upstream for clean completion.
               return false;
@@ -774,6 +1120,422 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
         relay->cv.notify_all();
         if (relay->worker.joinable()) relay->worker.join();
       });
+
+  out.ok = true;
+  out.http_status = 200;
+  return out;
+}
+
+// Single-mutex parallel wave coordinator: streams 0.8B Fast Talker bridge tokens immediately while
+// the escalated upstream big brain prefills in parallel, preserving strict SSE validation and fallback.
+struct ParallelWaveState {
+  static constexpr std::size_t kMaxQueuedChunks = 64;
+  static constexpr std::size_t kMaxQueuedBytes = 1024u * 1024u;
+  static constexpr std::size_t kMaxBridgeChunks = 128;
+
+  std::mutex mu;
+  std::condition_variable cv;
+
+  // Upstream big-brain stream state
+  bool upstream_headers_ready = false;
+  bool upstream_headers_ok = false;
+  bool upstream_first_sse_ready = false;
+  bool upstream_invalid_ct = false;
+  bool upstream_invalid_sse = false;
+  bool upstream_transport_error = false;
+  int upstream_status = 0;
+  bool upstream_done = false;
+  SseEventParser upstream_parser;
+  std::string upstream_probe_buf;
+  std::size_t upstream_queued_bytes = 0;
+  std::deque<std::string> upstream_chunks;
+
+  // Local 0.8B Fast Talker bridge stream state
+  bool bridge_first_content_ready = false;
+  bool bridge_done = false;
+  bool bridge_aborted = false;
+  std::deque<std::string> bridge_chunks;
+  int bridge_chunks_emitted = 0;
+
+  bool client_aborted = false;
+  std::thread upstream_worker;
+  std::thread bridge_worker;
+
+  void stop_and_join() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      client_aborted = true;
+      bridge_aborted = true;
+    }
+    cv.notify_all();
+    if (bridge_worker.joinable()) bridge_worker.join();
+    if (upstream_worker.joinable()) upstream_worker.join();
+  }
+
+  ~ParallelWaveState() { stop_and_join(); }
+};
+
+}  // namespace
+
+AutoScaleForwardResult forward_chat_completion_to_fast_talker(const AutoScaleEndpoint& fast_talker,
+                                                              const Json& incoming_body,
+                                                              bool stream,
+                                                              std::string_view route_reason,
+                                                              std::optional<AutoScaleTier> requested_tier,
+                                                              httplib::Response& res) {
+  return forward_direct_impl("phone_fast_talker", fast_talker, incoming_body, stream, route_reason, requested_tier,
+                             res);
+}
+
+AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
+                                                       const AutoScaleEndpoint& endpoint,
+                                                       const Json& incoming_body,
+                                                       bool stream,
+                                                       std::string_view route_reason,
+                                                       std::optional<AutoScaleTier> requested_tier,
+                                                       httplib::Response& res) {
+  return forward_chat_completion_to_tier(tier, endpoint, incoming_body, stream, route_reason, requested_tier,
+                                         /*bridge_ctx=*/nullptr, /*opts=*/nullptr, res);
+}
+
+AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
+                                                       const AutoScaleEndpoint& endpoint,
+                                                       const Json& incoming_body,
+                                                       bool stream,
+                                                       std::string_view route_reason,
+                                                       std::optional<AutoScaleTier> requested_tier,
+                                                       const AutoScaleBridgeContext* bridge_ctx,
+                                                       const AutoScaleOptions* opts,
+                                                       httplib::Response& res) {
+  const bool use_bridge = stream && bridge_ctx != nullptr && bridge_ctx->mode != AutoScaleBridgeMode::Off &&
+                          opts != nullptr && opts->fast_talker.configured();
+  if (!use_bridge) {
+    return forward_direct_impl(to_string(tier), endpoint, incoming_body, stream, route_reason, requested_tier, res);
+  }
+
+  AutoScaleForwardResult out;
+  if (!endpoint.configured()) {
+    out.failure_reason = std::string(to_string(tier)) + "_unconfigured";
+    return out;
+  }
+  ParsedUpstreamUrl up_url;
+  try {
+    up_url = parse_upstream_url(endpoint.base_url);
+  } catch (const std::exception&) {
+    out.failure_reason = std::string(to_string(tier)) + "_invalid_url";
+    return out;
+  }
+  ParsedUpstreamUrl ft_url;
+  try {
+    ft_url = parse_upstream_url(opts->fast_talker.base_url);
+  } catch (const std::exception&) {
+    // Bad fast-talker URL should never block the escalated tier.
+    return forward_direct_impl(to_string(tier), endpoint, incoming_body, stream, route_reason, requested_tier, res);
+  }
+
+  const Json up_body = prepare_forwarded_body(incoming_body, endpoint, stream);
+  const std::string up_payload = dump(up_body);
+  const std::string up_path = completions_path_for(up_url);
+  httplib::Headers up_hdrs;
+  up_hdrs.emplace("Accept", stream ? "text/event-stream" : "application/json");
+  up_hdrs.emplace("X-Ingine-Auto-Scale-Hop", "1");
+  if (!endpoint.api_key.empty()) {
+    up_hdrs.emplace("Authorization", "Bearer " + endpoint.api_key);
+  }
+
+  const Json ft_body = build_fast_talker_bridge_request(tier, incoming_body, *bridge_ctx, *opts, stream);
+  const std::string ft_payload = dump(ft_body);
+  const std::string ft_path = completions_path_for(ft_url);
+  AutoScaleEndpoint ft_ep = opts->fast_talker;
+  ft_ep.read_timeout_ms = std::min(ft_ep.read_timeout_ms, std::max(500, opts->bridge_timeout_ms));
+  httplib::Headers ft_hdrs;
+  ft_hdrs.emplace("Accept", stream ? "text/event-stream" : "application/json");
+  ft_hdrs.emplace("X-Ingine-Auto-Scale-Hop", "1");
+  if (!ft_ep.api_key.empty()) {
+    ft_hdrs.emplace("Authorization", "Bearer " + ft_ep.api_key);
+  }
+
+  // Streaming SSE parallel wave: start escalated upstream AND local 0.8B Fast Talker bridge simultaneously.
+  auto state = std::make_shared<ParallelWaveState>();
+  const auto bridge_deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(std::clamp(opts->bridge_timeout_ms, 200, 15000));
+
+  state->upstream_worker = std::thread([state, up_url, endpoint, up_hdrs, up_path, up_payload]() {
+    auto cli = make_upstream_client(up_url, endpoint);
+    httplib::Request req;
+    req.method = "POST";
+    req.path = up_path;
+    req.headers = up_hdrs;
+    req.body = up_payload;
+    req.set_header("Content-Type", "application/json");
+    req.response_handler = [state](const httplib::Response& upstream_res) {
+      bool accept = (upstream_res.status == 200);
+      bool bad_ct = false;
+      if (accept && upstream_res.has_header("Content-Type")) {
+        const std::string ct = to_lower_ascii(upstream_res.get_header_value("Content-Type"));
+        if (!ct.empty() && ct.find("text/event-stream") == std::string::npos) {
+          bad_ct = true;
+          accept = false;
+        }
+      }
+      {
+        std::lock_guard<std::mutex> lk(state->mu);
+        state->upstream_status = upstream_res.status;
+        state->upstream_invalid_ct = bad_ct;
+        state->upstream_headers_ready = true;
+        state->upstream_headers_ok = accept;
+      }
+      state->cv.notify_all();
+      return accept;
+    };
+    req.content_receiver = [state](const char* data, std::size_t len, std::uint64_t /*offset*/,
+                                   std::uint64_t /*total*/) {
+      std::unique_lock<std::mutex> lk(state->mu);
+      if (state->client_aborted) return false;
+      if (len == 0) return true;
+      if (!state->upstream_first_sse_ready) {
+        state->upstream_probe_buf.append(data, len);
+        state->upstream_parser.feed(std::string_view(data, len));
+        if (state->upstream_parser.invalid ||
+            (!state->upstream_parser.first_event_dispatched &&
+             state->upstream_probe_buf.size() >= SseRelayState::kMaxProbeBytes)) {
+          state->upstream_invalid_sse = true;
+          state->cv.notify_all();
+          return false;
+        }
+        if (state->upstream_parser.first_event_dispatched) {
+          state->upstream_first_sse_ready = true;
+          state->upstream_queued_bytes += state->upstream_probe_buf.size();
+          state->upstream_chunks.push_back(std::move(state->upstream_probe_buf));
+          state->upstream_probe_buf.clear();
+          state->cv.notify_all();
+        }
+        return true;
+      }
+      state->cv.wait(lk, [&]() {
+        return state->client_aborted ||
+               (state->upstream_chunks.size() < ParallelWaveState::kMaxQueuedChunks &&
+                state->upstream_queued_bytes < ParallelWaveState::kMaxQueuedBytes);
+      });
+      if (state->client_aborted) return false;
+      state->upstream_parser.feed(std::string_view(data, len));
+      state->upstream_queued_bytes += len;
+      state->upstream_chunks.emplace_back(data, len);
+      state->cv.notify_all();
+      return true;
+    };
+    auto r = cli->send(req);
+    {
+      std::lock_guard<std::mutex> lk(state->mu);
+      if (!r && !state->client_aborted) {
+        state->upstream_transport_error = true;
+      }
+      state->upstream_done = true;
+    }
+    state->cv.notify_all();
+  });
+
+  state->bridge_worker = std::thread([state, ft_url, ft_ep, ft_hdrs, ft_path, ft_payload, bridge_deadline]() {
+    auto cli = make_upstream_client(ft_url, ft_ep);
+    httplib::Request req;
+    req.method = "POST";
+    req.path = ft_path;
+    req.headers = ft_hdrs;
+    req.body = ft_payload;
+    req.set_header("Content-Type", "application/json");
+    BridgeSseExtractor extractor;
+    req.response_handler = [state](const httplib::Response& ft_res) {
+      if (ft_res.status != 200) return false;
+      if (ft_res.has_header("Content-Type")) {
+        const std::string ct = to_lower_ascii(ft_res.get_header_value("Content-Type"));
+        if (!ct.empty() && ct.find("text/event-stream") == std::string::npos) return false;
+      }
+      std::lock_guard<std::mutex> lk(state->mu);
+      return !state->bridge_aborted && !state->client_aborted;
+    };
+    req.content_receiver = [state, &extractor, bridge_deadline](const char* data, std::size_t len,
+                                                                std::uint64_t /*offset*/, std::uint64_t /*total*/) {
+      if (std::chrono::steady_clock::now() >= bridge_deadline) return false;
+      {
+        std::lock_guard<std::mutex> lk(state->mu);
+        if (state->bridge_aborted || state->client_aborted) return false;
+      }
+      if (len == 0) return true;
+      bool keep_going = true;
+      extractor.feed(std::string_view(data, len), [&](const std::string& delta) {
+        std::lock_guard<std::mutex> lk(state->mu);
+        if (state->bridge_aborted || state->client_aborted ||
+            state->bridge_chunks_emitted >= static_cast<int>(ParallelWaveState::kMaxBridgeChunks)) {
+          keep_going = false;
+          return;
+        }
+        bool has_non_ws = false;
+        for (unsigned char c : delta) {
+          if (!std::isspace(c)) {
+            has_non_ws = true;
+            break;
+          }
+        }
+        if (!state->bridge_first_content_ready && !has_non_ws) return;
+        state->bridge_chunks.push_back(make_bridge_sse_chunk(delta, "bridge_0.8b"));
+        ++state->bridge_chunks_emitted;
+        if (!state->bridge_first_content_ready && has_non_ws) {
+          state->bridge_first_content_ready = true;
+        }
+        state->cv.notify_all();
+      });
+      return keep_going && !extractor.saw_done;
+    };
+    (void)cli->send(req);
+    {
+      std::lock_guard<std::mutex> lk(state->mu);
+      state->bridge_done = true;
+    }
+    state->cv.notify_all();
+  });
+
+  bool stream_bridge_wave = false;
+  {
+    std::unique_lock<std::mutex> lk(state->mu);
+    state->cv.wait(lk, [&]() {
+      return state->upstream_first_sse_ready || state->upstream_done ||
+             (state->upstream_headers_ok && state->bridge_first_content_ready);
+    });
+    if (state->upstream_done && !state->upstream_first_sse_ready) {
+      // Escalated upstream failed before emitting any valid SSE event -> leave `res` uncommitted for fallback!
+      out.http_status = state->upstream_status;
+      if (!state->upstream_headers_ready) {
+        out.failure_reason = std::string(to_string(tier)) + "_unreachable";
+      } else if (state->upstream_status != 200) {
+        out.failure_reason = std::string(to_string(tier)) + "_http_" + std::to_string(state->upstream_status);
+      } else if (state->upstream_invalid_ct) {
+        out.failure_reason = std::string(to_string(tier)) + "_non_sse_content_type";
+      } else if (state->upstream_invalid_sse) {
+        out.failure_reason = std::string(to_string(tier)) + "_invalid_sse";
+      } else {
+        out.failure_reason = std::string(to_string(tier)) + "_empty_sse";
+      }
+      lk.unlock();
+      state->stop_and_join();
+      return out;
+    }
+    if (state->upstream_first_sse_ready) {
+      // Upstream already delivered its first valid SSE event before bridge emitted anything -> skip bridge!
+      state->bridge_aborted = true;
+      stream_bridge_wave = false;
+    } else {
+      // Upstream accepted HTTP 200 text/event-stream and is prefilling; 0.8B bridge is ready to stream right now!
+      stream_bridge_wave = true;
+    }
+  }
+  state->cv.notify_all();
+
+  res.status = 200;
+  res.set_header("Cache-Control", "no-cache");
+  res.set_header("X-Accel-Buffering", "no");
+  set_tier_headers(res, tier, route_reason, requested_tier);
+  res.set_header("x-ingine-bridge-mode", to_string(bridge_ctx->mode));
+  res.set_header("x-ingine-bridge-tier", "phone_fast_talker");
+  res.set_header("x-ingine-bridge-status", stream_bridge_wave ? "streamed" : "skipped_upstream_faster");
+
+  res.set_chunked_content_provider(
+      "text/event-stream",
+      [state, tier, stream_bridge_wave, bridge_deadline](std::size_t /*offset*/, httplib::DataSink& sink) {
+        // Phase 1: Drain live 0.8B Lace-steered bridge wave (bounded by bridge_deadline).
+        if (stream_bridge_wave) {
+          bool wrote_bridge = false;
+          for (;;) {
+            std::string bchunk;
+            bool bdone = false;
+            {
+              std::unique_lock<std::mutex> lk(state->mu);
+              if (state->bridge_chunks.empty() && !state->bridge_done) {
+                if (!state->cv.wait_until(lk, bridge_deadline,
+                                          [&]() { return !state->bridge_chunks.empty() || state->bridge_done; })) {
+                  state->bridge_aborted = true;
+                  bdone = true;
+                }
+              }
+              if (!state->bridge_chunks.empty()) {
+                bchunk = std::move(state->bridge_chunks.front());
+                state->bridge_chunks.pop_front();
+              } else if (state->bridge_done) {
+                bdone = true;
+              }
+            }
+            if (!bchunk.empty()) {
+              if (!sink.write(bchunk.data(), bchunk.size())) {
+                {
+                  std::lock_guard<std::mutex> lk(state->mu);
+                  state->client_aborted = true;
+                  state->bridge_aborted = true;
+                }
+                state->cv.notify_all();
+                return false;
+              }
+              wrote_bridge = true;
+            } else if (bdone) {
+              break;
+            }
+          }
+          // Phase 2: Clean paragraph boundary separating 0.8B Lace bridge from Big Brain wave.
+          if (wrote_bridge) {
+            const std::string sep = make_bridge_sse_chunk("\n\n", "bridge_handoff");
+            if (!sink.write(sep.data(), sep.size())) {
+              {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->client_aborted = true;
+                state->bridge_aborted = true;
+              }
+              state->cv.notify_all();
+              return false;
+            }
+          }
+        }
+
+        // Phase 3: Stream buffered + live validated upstream Big Brain SSE events to [DONE].
+        for (;;) {
+          std::string chunk;
+          bool finished = false;
+          bool had_error = false;
+          bool saw_done = false;
+          {
+            std::unique_lock<std::mutex> lk(state->mu);
+            state->cv.wait(lk, [&]() { return !state->upstream_chunks.empty() || state->upstream_done; });
+            if (!state->upstream_chunks.empty()) {
+              chunk = std::move(state->upstream_chunks.front());
+              state->upstream_chunks.pop_front();
+              state->upstream_queued_bytes -= std::min(state->upstream_queued_bytes, chunk.size());
+              state->cv.notify_all();
+            } else {
+              finished = state->upstream_done;
+              had_error = state->upstream_transport_error || !state->upstream_first_sse_ready;
+              saw_done = state->upstream_parser.saw_done_event;
+            }
+          }
+          if (!chunk.empty()) {
+            if (!sink.write(chunk.data(), chunk.size())) {
+              {
+                std::lock_guard<std::mutex> lk(state->mu);
+                state->client_aborted = true;
+                state->bridge_aborted = true;
+              }
+              state->cv.notify_all();
+              return false;
+            }
+          } else if (finished) {
+            if (had_error || !saw_done) {
+              engine::server_log().warn(
+                  "auto-scale: midstream SSE failure on tier={} after bridge (transport_error={}, saw_done={}); aborting chunked stream",
+                  to_string(tier), had_error, saw_done);
+              return false;
+            }
+            sink.done();
+            return true;
+          }
+        }
+      },
+      [state](bool /*success*/) { state->stop_and_join(); });
 
   out.ok = true;
   out.http_status = 200;

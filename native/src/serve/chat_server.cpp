@@ -671,6 +671,13 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         }
         const AutoScalePlan plan = classify_auto_scale_route(
             parsed_body, hdr_tier, hdr_ledger, auto_scale_, max_model_len_, actual_prompt_tokens);
+        auto opt_hdr = [&](const char* name) -> std::optional<std::string> {
+          if (req.has_header(name)) return req.get_header_value(name);
+          return std::nullopt;
+        };
+        const AutoScaleBridgeContext bridge_ctx = resolve_auto_scale_bridge_context(
+            parsed_body, opt_hdr("X-Ingine-Bridge-Mode"), opt_hdr("X-Ingine-Ledger-Context"),
+            opt_hdr("X-Ingine-Heatmap-Context"), opt_hdr("X-Ingine-Lace-Steering"), auto_scale_);
         const std::vector<AutoScaleTier> chain = build_auto_scale_fallback_chain(plan.target_tier, auto_scale_);
         const bool want_stream =
             parsed_body.contains("stream") && parsed_body["stream"].is_boolean() && parsed_body["stream"].get<bool>();
@@ -683,16 +690,31 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
           if (!failures.empty()) eff_reason += ";fallback_after_" + failures;
           else if (candidate != plan.requested_tier) eff_reason += std::string(";routed_available_") + to_string(candidate);
           const AutoScaleForwardResult fwd = forward_chat_completion_to_tier(
-              candidate, *ep, parsed_body, want_stream, eff_reason, plan.requested_tier, res);
+              candidate, *ep, parsed_body, want_stream, eff_reason, plan.requested_tier, &bridge_ctx, &auto_scale_,
+              res);
           if (fwd.ok) {
-            engine::server_log().info("auto-scale: routed turn to tier={} (requested={}, reason={})",
-                                      to_string(candidate), to_string(plan.requested_tier), eff_reason);
+            engine::server_log().info("auto-scale: routed turn to tier={} (requested={}, bridge={}, reason={})",
+                                      to_string(candidate), to_string(plan.requested_tier), to_string(bridge_ctx.mode),
+                                      eff_reason);
             return;
           }
           if (!failures.empty()) failures.push_back(',');
           failures += fwd.failure_reason;
           engine::server_log().warn("auto-scale: tier={} failed ({}); falling back",
                                     to_string(candidate), fwd.failure_reason);
+        }
+        if (auto_scale_.phone_uses_fast_talker && auto_scale_.fast_talker.configured() && failures.empty() &&
+            plan.target_tier == auto_scale_.local_tier && auto_scale_fast_talker_eligible(parsed_body)) {
+          const AutoScaleForwardResult ft = forward_chat_completion_to_fast_talker(
+              auto_scale_.fast_talker, parsed_body, want_stream, plan.reason + ";phone_fast_talker_0.8b",
+              plan.requested_tier, res);
+          if (ft.ok) {
+            engine::server_log().info("auto-scale: routed simple turn to phone_fast_talker (reason={})", plan.reason);
+            return;
+          }
+          failures += ft.failure_reason;
+          engine::server_log().warn("auto-scale: phone_fast_talker failed ({}); falling back to local engine",
+                                    ft.failure_reason);
         }
         std::string local_reason = plan.reason;
         if (!failures.empty()) local_reason += ";fallback_to_" + std::string(to_string(auto_scale_.local_tier)) + "_after_" + failures;
