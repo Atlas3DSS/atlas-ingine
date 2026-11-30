@@ -13,12 +13,16 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -447,6 +451,1879 @@ void test_hc_ple_gdn_qsa_moe(std::mt19937& rng, cudaStream_t stream) {
   std::printf("PASS test_hc_ple_gdn_qsa_moe\n");
 }
 
+void test_qsa_select_top_k_gpu(std::mt19937& rng, cudaStream_t stream) {
+  auto cpu_qsa_select = [](const std::vector<float>& bscores, int cr, int pos, int width) {
+    const int n_kv = pos + 1;
+    if (n_kv <= width) {
+      std::vector<std::int32_t> all(static_cast<std::size_t>(n_kv));
+      std::iota(all.begin(), all.end(), 0);
+      return all;
+    }
+    const int n_blocks = n_kv / cr;
+    const int tail_start = n_blocks * cr;
+    std::vector<std::pair<float, int>> scored;
+    scored.reserve(static_cast<std::size_t>(n_kv));
+    for (int p = 0; p < n_kv; ++p) {
+      const float sc = (p >= tail_start) ? 1e9f : bscores[static_cast<std::size_t>(p / cr)];
+      scored.emplace_back(sc, p);
+    }
+    std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+      if (a.first != b.first) return a.first > b.first;
+      return a.second < b.second;
+    });
+    std::vector<std::int32_t> sel(static_cast<std::size_t>(width));
+    for (int i = 0; i < width; ++i) sel[static_cast<std::size_t>(i)] = scored[static_cast<std::size_t>(i)].second;
+    std::sort(sel.begin(), sel.end());
+    return sel;
+  };
+
+  auto check_case = [&](const std::vector<float>& bscores, int cr, int pos, int width) {
+    const int n_blocks = (pos + 1) / cr;
+    const auto cpu_sel = cpu_qsa_select(bscores, cr, pos, width);
+    DevVec<float> d_scores(bscores);
+    DevVec<std::int32_t> d_sel(cpu_sel.size());
+    qsa_select_top_k_positions_cuda(d_scores.p, n_blocks, cr, pos, width, d_sel.p, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto gpu_sel = d_sel.to_host();
+    CHECK(gpu_sel == cpu_sel);
+  };
+
+  // 1. Dense fallback + varied tail_len (0..3) and rem % cr (0..3)
+  {
+    const std::vector<std::tuple<int, int, int>> cases = {
+        {4, 7, 11},    // dense
+        {4, 13, 11},   // n_blocks=3, tail=2, rem=9 (rem%4=1)
+        {4, 14, 11},   // n_blocks=3, tail=3, rem=8 (rem%4=0)
+        {4, 15, 11},   // n_blocks=4, tail=0, rem=11 (rem%4=3)
+        {4, 16, 11},   // n_blocks=4, tail=1, rem=10 (rem%4=2)
+        {4, 65, 21},   // n_blocks=16, tail=2, rem=19 (rem%4=3)
+        {4, 1025, 67}, // n_blocks=256, tail=2, rem=65 (rem%4=1)
+        {4, 1029, 71}, // n_blocks=257, tail=2, rem=69 (crosses 256-block chunk boundary!)
+    };
+    for (const auto& [cr, pos, width] : cases) {
+      const int nb = (pos + 1) / cr;
+      auto scores = rand_f32(rng, static_cast<std::size_t>(std::max(1, nb)), 5.0f);
+      check_case(scores, cr, pos, width);
+    }
+  }
+
+  // 2. Heavy ties across multiple 256-block scan tiles including -0.0f vs +0.0f and negative values!
+  {
+    const int cr = 4;
+    const int pos = 1201;  // n_blocks=300, tail=2
+    const int nb = (pos + 1) / cr;
+    std::vector<float> scores(static_cast<std::size_t>(nb));
+    std::uniform_int_distribution<int> d_val(0, 3);
+    for (int b = 0; b < nb; ++b) {
+      const int v = d_val(rng);
+      scores[static_cast<std::size_t>(b)] = (v == 0) ? -2.5f : (v == 1 ? -0.0f : (v == 2 ? 0.0f : 3.25f));
+    }
+    for (int width : {15, 16, 17, 18, 255, 256, 257, 258, 601}) {
+      check_case(scores, cr, pos, width);
+    }
+    // All equal negative scores
+    std::vector<float> all_neg(static_cast<std::size_t>(nb), -7.5f);
+    for (int width : {11, 12, 13, 14}) {
+      check_case(all_neg, cr, pos, width);
+    }
+  }
+
+  // 3. Production 64K scale (n_blocks = 16384, width = 2051) with mixed random + injected ties!
+  {
+    const int cr = 4;
+    const int pos = 65535;
+    const int nb = (pos + 1) / cr;
+    auto scores = rand_f32(rng, static_cast<std::size_t>(nb), 10.0f);
+    // Inject deliberate ties near the top-K boundary
+    for (int b = 0; b < nb; b += 37) scores[static_cast<std::size_t>(b)] = 12.5f;
+    check_case(scores, cr, pos, 2051);
+    check_case(scores, cr, 65534, 2051);  // tail_len=3, rem=2048
+    check_case(scores, cr, 65533, 2051);  // tail_len=2, rem=2049 (rem%4=1)
+  }
+
+  std::printf("PASS test_qsa_select_top_k_gpu (bit-exact vs CPU stable_sort up to 64K)\n");
+}
+
+void test_bf16_kv_and_long_rope(std::mt19937& rng, cudaStream_t stream) {
+  // Part A: BF16 KV + BF16 idx_k attention vs FP32 reference across 16 tokens (dense -> sparse QSA)
+  {
+    const int nh = 4, nkvh = 2, hd = 32, rot = 16, idx_h = 2, idx_d = 32, cr = 4, topk = 8, max_ctx = 32;
+    const auto qnw = rand_f32(rng, hd, 1.0f), knw = rand_f32(rng, hd, 1.0f), iqnw = rand_f32(rng, idx_d, 1.0f),
+               iknw = rand_f32(rng, idx_d, 1.0f);
+    std::vector<float> k_cpu, v_cpu, ik_cpu;
+    DevVec<float> dqnw(qnw), dknw(knw), diqnw(iqnw), diknw(iknw);
+    DevVec<__nv_bfloat16> dkc_bf16(max_ctx * nkvh * hd), dvc_bf16(max_ctx * nkvh * hd), dikc_bf16(max_ctx * idx_d);
+    DevVec<float> dikc_f32(max_ctx * idx_d);
+    DevVec<float> dq_sc(nh * hd), dg_sc(nh * hd), dout(nh * hd), dscores_bf16(max_ctx), dscores_f32(max_ctx);
+    DevVec<std::int32_t> dsel_gpu(topk + cr - 1);
+
+    float max_attn_diff = 0.0f;
+    float max_score_rel = 0.0f;
+    for (int pos = 0; pos < 16; ++pos) {
+      const auto qg = rand_f32(rng, nh * 2 * hd), kr = rand_f32(rng, nkvh * hd), vr = rand_f32(rng, nkvh * hd);
+      const auto iq = rand_f32(rng, idx_h * idx_d), ik = rand_f32(rng, idx_d);
+      const auto sel = qsa_select_positions_f32(iq, ik, iqnw, iknw, 1e-6f, 1e7f, rot, idx_h, idx_d, cr, topk, pos, ik_cpu);
+      std::vector<float> o_cpu(nh * hd);
+      full_attn_qsa_step_f32(qg, kr, vr, qnw, knw, 1e-6f, 1e7f, nh, nkvh, hd, rot, pos, sel, k_cpu, v_cpu, o_cpu);
+
+      DevVec<float> dqg(qg), dkr(kr), dvr(vr), diq(iq), dik(ik);
+      const int n_blocks = (pos + 1) / cr;
+      qsa_indexer_append_and_score_f32_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, 1e7f, rot, idx_h, idx_d, cr, pos,
+                                           dikc_f32.p, n_blocks > 0 ? dscores_f32.p : nullptr, stream);
+      qsa_indexer_append_and_score_bf16_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, 1e7f, rot, idx_h, idx_d, cr, pos,
+                                            dikc_bf16.p, n_blocks > 0 ? dscores_bf16.p : nullptr, stream);
+
+      // Verify BF16 attention with identical selected positions against FP32 CPU reference
+      std::vector<std::int32_t> sel_i32(sel.begin(), sel.end());
+      DevVec<std::int32_t> dsel(sel_i32);
+      full_attn_qsa_step_bf16_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, 1e7f, nh, nkvh, hd, rot, pos, dsel.p,
+                                   static_cast<int>(sel_i32.size()), dkc_bf16.p, dvc_bf16.p, dq_sc.p, dg_sc.p, dout.p,
+                                   stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      max_attn_diff = std::max(max_attn_diff, max_abs_diff(o_cpu, dout.to_host()));
+
+      // Also verify full zero-sync GPU path (BF16 idx_k -> GPU top-K -> BF16 KV attention) produces finite results
+      if (pos + 1 > topk + cr - 1) {
+        qsa_select_top_k_positions_cuda(dscores_bf16.p, n_blocks, cr, pos, topk + cr - 1, dsel_gpu.p, stream);
+        full_attn_qsa_step_bf16_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, 1e7f, nh, nkvh, hd, rot, pos,
+                                     dsel_gpu.p, topk + cr - 1, dkc_bf16.p, dvc_bf16.p, dq_sc.p, dg_sc.p, dout.p,
+                                     stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (float v : dout.to_host()) CHECK(std::isfinite(v));
+      }
+
+      if (n_blocks > 0) {
+        const auto s32 = dscores_f32.to_host();
+        const auto sb16 = dscores_bf16.to_host();
+        float smax = 1.0f;
+        for (int b = 0; b < n_blocks; ++b) smax = std::max(smax, std::fabs(s32[static_cast<std::size_t>(b)]));
+        for (int b = 0; b < n_blocks; ++b) {
+          max_score_rel = std::max(max_score_rel,
+                                   std::fabs(s32[static_cast<std::size_t>(b)] - sb16[static_cast<std::size_t>(b)]) / smax);
+        }
+      }
+    }
+    std::printf("  BF16 KV attn max_abs=%.3e idx_score_rel=%.3e\n", max_attn_diff, max_score_rel);
+    CHECK(max_attn_diff < 1e-2f);
+    CHECK(max_score_rel < 2e-2f);
+  }
+
+  // Part B: FP64 mod-2*pi RoPE accuracy at rope_pos = 5,000,000+ (verifies optional rope_pos override & no FP32 collapse)
+  {
+    const int nh = 2, nkvh = 1, hd = 32, rot = 16;
+    const float eps = 1e-6f, theta = 1e7f;
+    const std::int64_t base_rope_pos = 5000000ll;
+    const auto qnw = rand_f32(rng, hd, 1.0f), knw = rand_f32(rng, hd, 1.0f);
+    DevVec<float> dqnw(qnw), dknw(knw), dq_sc(nh * hd), dg_sc(nh * hd), dout(nh * hd);
+    DevVec<__nv_bfloat16> dkc(4 * nkvh * hd), dvc(4 * nkvh * hd);
+
+    auto apply_rope_fp64_cpu = [&](std::vector<float>& v, int n_heads, std::int64_t rpos) {
+      constexpr double kTwoPi = 6.283185307179586476925286766559;
+      const int half = rot / 2;
+      for (int h = 0; h < n_heads; ++h) {
+        float* ptr = v.data() + static_cast<std::size_t>(h) * hd;
+        for (int j = 0; j < half; ++j) {
+          const double exp_v = -2.0 * double(j) / double(rot);
+          const double angle = std::fmod(double(rpos) * std::pow(double(theta), exp_v), kTwoPi);
+          const float c = static_cast<float>(std::cos(angle));
+          const float s = static_cast<float>(std::sin(angle));
+          const float x0 = ptr[j], x1 = ptr[j + half];
+          ptr[j] = x0 * c - x1 * s;
+          ptr[j + half] = x1 * c + x0 * s;
+        }
+      }
+    };
+
+    std::vector<std::vector<float>> k_hist, v_hist;
+    for (int t = 0; t < 3; ++t) {
+      const auto qg = rand_f32(rng, nh * 2 * hd), kr = rand_f32(rng, nkvh * hd), vr = rand_f32(rng, nkvh * hd);
+      DevVec<float> dqg(qg), dkr(kr), dvr(vr);
+      full_attn_qsa_step_bf16_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, eps, theta, nh, nkvh, hd, rot, t, nullptr, 0,
+                                   dkc.p, dvc.p, dq_sc.p, dg_sc.p, dout.p, stream, base_rope_pos + t);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+
+      // CPU FP64-reduced reference
+      std::vector<float> q(nh * hd), g(nh * hd), k(nkvh * hd);
+      for (int h = 0; h < nh; ++h) {
+        std::copy_n(qg.data() + h * 2 * hd, hd, q.data() + h * hd);
+        std::copy_n(qg.data() + h * 2 * hd + hd, hd, g.data() + h * hd);
+        auto qs = std::span<float>(q.data() + h * hd, hd);
+        rmsnorm_f32(qs, qnw, eps, qs);
+      }
+      rmsnorm_f32(kr, knw, eps, k);
+      apply_rope_fp64_cpu(q, nh, base_rope_pos + t);
+      apply_rope_fp64_cpu(k, nkvh, base_rope_pos + t);
+      k_hist.push_back(k);
+      v_hist.push_back(vr);
+
+      std::vector<float> o_cpu(nh * hd, 0.0f);
+      const float sc = 1.0f / std::sqrt(float(hd));
+      for (int h = 0; h < nh; ++h) {
+        std::vector<double> scores(static_cast<std::size_t>(t + 1));
+        double mx = -1e30;
+        for (int p = 0; p <= t; ++p) {
+          double dot = 0.0;
+          for (int d = 0; d < hd; ++d) dot += double(q[h * hd + d]) * double(k_hist[p][d]);
+          scores[p] = dot * sc;
+          mx = std::max(mx, scores[p]);
+        }
+        double denom = 0.0;
+        for (double& s : scores) {
+          s = std::exp(s - mx);
+          denom += s;
+        }
+        for (int d = 0; d < hd; ++d) {
+          double acc = 0.0;
+          for (int p = 0; p <= t; ++p) acc += (scores[p] / denom) * double(v_hist[p][d]);
+          const float sig = 1.0f / (1.0f + std::exp(-g[h * hd + d]));
+          o_cpu[h * hd + d] = static_cast<float>(acc) * sig;
+        }
+      }
+      CHECK(max_abs_diff(o_cpu, dout.to_host()) < 1e-2f);
+    }
+  }
+  std::printf("PASS test_bf16_kv_and_long_rope (BF16 KV/idx_k + 5M FP64-fmod RoPE verified)\n");
+}
+
+void test_batched_prefill_kernels_parity(std::mt19937& rng, cudaStream_t stream) {
+  for (int M : {17, 64}) {
+    // 1. Batched linear kernels (GGML F32/BF16, FP8, Elastic NVFP4/ATLAS3/ATLAS2)
+    {
+      const int out_f = 48, in_f = 128;
+      const auto x = rand_f32(rng, static_cast<std::size_t>(M) * in_f, 0.3f);
+      const auto w = rand_f32(rng, static_cast<std::size_t>(out_f) * in_f, 0.2f);
+      DevVec<float> dx(x), dw(w), dy_batched(M * out_f), dy_seq(M * out_f);
+      ggml_linear_f32_cuda(0, dw.p, dx.p, dy_batched.p, M, out_f, in_f, stream);
+      for (int t = 0; t < M; ++t) {
+        ggml_linear_f32_cuda(0, dw.p, dx.p + t * in_f, dy_seq.p + t * out_f, 1, out_f, in_f, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CHECK(max_abs_diff(dy_seq.to_host(), dy_batched.to_host()) < 1e-6f);
+
+      std::uniform_int_distribution<int> bd(0, 255);
+      std::vector<std::uint8_t> w_fp8(static_cast<std::size_t>(out_f) * in_f);
+      for (auto& b : w_fp8) {
+        b = static_cast<std::uint8_t>(bd(rng));
+        if (b == 0x7fu || b == 0xffu) b = 0x38u;
+      }
+      DevVec<std::uint8_t> dw8(w_fp8);
+      fp8_linear_f32_cuda(dw8.p, 0.05f, dx.p, dy_batched.p, M, out_f, in_f, stream);
+      for (int t = 0; t < M; ++t) {
+        fp8_linear_f32_cuda(dw8.p, 0.05f, dx.p + t * in_f, dy_seq.p + t * out_f, 1, out_f, in_f, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CHECK(max_abs_diff(dy_seq.to_host(), dy_batched.to_host()) < 1e-6f);
+    }
+
+    // 2. Batched HC ops (repeat, grouped_rmsnorm, silu_scale, gate_collapse, combine)
+    {
+      const int hc = 4, H = 64, hc_dim = hc * H;
+      const auto emb = rand_f32(rng, static_cast<std::size_t>(M) * H);
+      const auto wn = rand_f32(rng, hc_dim, 1.0f);
+      const auto gate = rand_f32(rng, static_cast<std::size_t>(M) * hc_dim);
+      const auto bo = rand_f32(rng, static_cast<std::size_t>(M) * H);
+      const auto inj = rand_f32(rng, static_cast<std::size_t>(M) * hc);
+      DevVec<float> demb(emb), dwn(wn), dgate(gate), dbo(bo), dinj(inj);
+      DevVec<float> dr_b(M * hc_dim), dr_s(M * hc_dim), dxn_b(M * hc_dim), dxn_s(M * hc_dim);
+      DevVec<float> dm_b(M * H), dm_s(M * H), dc_b(M * hc_dim), dc_s(M * hc_dim);
+
+      hc_init_repeat_batched_f32_cuda(demb.p, dr_b.p, M, hc, H, stream);
+      grouped_rmsnorm_batched_f32_cuda(dr_b.p, dwn.p, dxn_b.p, M, hc, H, 1e-6f, stream);
+      hc_gate_collapse_batched_f32_cuda(dxn_b.p, dgate.p, dm_b.p, M, hc, H, stream);
+      hc_combine_batched_f32_cuda(dr_b.p, dbo.p, dinj.p, dc_b.p, M, hc, H, stream);
+
+      for (int t = 0; t < M; ++t) {
+        hc_init_repeat_f32_cuda(demb.p + t * H, dr_s.p + t * hc_dim, hc, H, stream);
+        grouped_rmsnorm_f32_cuda(dr_s.p + t * hc_dim, dwn.p, dxn_s.p + t * hc_dim, hc, H, 1e-6f, stream);
+        hc_gate_collapse_f32_cuda(dxn_s.p + t * hc_dim, dgate.p + t * hc_dim, dm_s.p + t * H, hc, H, stream);
+        hc_combine_f32_cuda(dr_s.p + t * hc_dim, dbo.p + t * H, dinj.p + t * hc, dc_s.p + t * hc_dim, hc, H, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CHECK(max_abs_diff(dr_s.to_host(), dr_b.to_host()) < 1e-6f);
+      CHECK(max_abs_diff(dxn_s.to_host(), dxn_b.to_host()) < 1e-6f);
+      CHECK(max_abs_diff(dm_s.to_host(), dm_b.to_host()) < 1e-6f);
+      CHECK(max_abs_diff(dc_s.to_host(), dc_b.to_host()) < 1e-6f);
+    }
+
+    // 3. Batched PLE gate_value + dilated causal conv1d residual (output AND final state parity!)
+    {
+      const int hc = 2, H = 32, hc_dim = hc * H, kern = 4, dil = 3, hist = (kern - 1) * dil;
+      const auto hin = rand_f32(rng, static_cast<std::size_t>(M) * hc_dim);
+      const auto key = rand_f32(rng, static_cast<std::size_t>(M) * hc_dim);
+      const auto qry = rand_f32(rng, static_cast<std::size_t>(M) * hc_dim);
+      const auto val = rand_f32(rng, static_cast<std::size_t>(M) * H);
+      const auto norm = rand_f32(rng, static_cast<std::size_t>(M) * hc_dim);
+      const auto wconv = rand_f32(rng, hc_dim * kern);
+      const auto init_st = rand_f32(rng, hist * hc_dim);  // non-zero initial conv history!
+
+      DevVec<float> dhin(hin), dkey(key), dqry(qry), dval(val), dnorm(norm), dwconv(wconv);
+      DevVec<float> dst_b(init_st), dst_s(init_st);
+      DevVec<float> dg_b(M * hc_dim), dg_s(M * hc_dim), do_b(M * hc_dim), do_s(M * hc_dim);
+
+      ple_gate_value_batched_f32_cuda(dkey.p, dqry.p, dval.p, dg_b.p, M, hc, H, stream);
+      ple_conv_residual_prefill_f32_cuda(dhin.p, dg_b.p, dnorm.p, dwconv.p, dst_b.p, do_b.p, M, hc_dim, kern, dil,
+                                         stream);
+
+      for (int t = 0; t < M; ++t) {
+        ple_gate_value_f32_cuda(dkey.p + t * hc_dim, dqry.p + t * hc_dim, dval.p + t * H, dg_s.p + t * hc_dim, hc, H,
+                                stream);
+        ple_conv_residual_step_f32_cuda(dhin.p + t * hc_dim, dg_s.p + t * hc_dim, dnorm.p + t * hc_dim, dwconv.p,
+                                        dst_s.p, do_s.p + t * hc_dim, hc_dim, kern, dil, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CHECK(max_abs_diff(dg_s.to_host(), dg_b.to_host()) < 1e-6f);
+      CHECK(max_abs_diff(do_s.to_host(), do_b.to_host()) < 1e-6f);
+      CHECK(max_abs_diff(dst_s.to_host(), dst_b.to_host()) < 1e-6f);
+    }
+
+    // 4. Batched GDN prefill vs M sequential single-token steps (output + conv_state + recurrent_state!)
+    {
+      const int kh = 4, vh = 8, hd = 32, ck = 4;
+      const int conv_dim = 2 * kh * hd + vh * hd;
+      const int v_dim = vh * hd;
+      const auto qkv = rand_f32(rng, static_cast<std::size_t>(M) * conv_dim);
+      const auto z = rand_f32(rng, static_cast<std::size_t>(M) * v_dim);
+      const auto al = rand_f32(rng, static_cast<std::size_t>(M) * vh);
+      const auto be = rand_f32(rng, static_cast<std::size_t>(M) * vh);
+      const auto wconv = rand_f32(rng, conv_dim * ck);
+      const auto dtb = rand_f32(rng, vh);
+      const auto nw = rand_f32(rng, hd, 1.0f);
+      std::vector<float> ssm_a(vh, -0.5f);
+      const auto cst0 = rand_f32(rng, ck * conv_dim, 0.1f);
+      const auto rst0 = rand_f32(rng, vh * hd * hd, 0.05f);
+
+      DevVec<float> dqkv(qkv), dz(z), dal(al), dbe(be), dwconv(wconv), ddtb(dtb), da(ssm_a), dnw(nw);
+      DevVec<float> dcst_b(cst0), drst_b(rst0), dtmp_b(M * conv_dim), dout_b(M * v_dim);
+      DevVec<float> dcst_s(cst0), drst_s(rst0), dtmp_s(conv_dim), dout_s(M * v_dim);
+
+      gdn_prefill_sigmoid_f32_cuda(dqkv.p, dz.p, dal.p, dbe.p, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, M, ck, kh, vh, hd,
+                                   dcst_b.p, drst_b.p, dtmp_b.p, dout_b.p, stream);
+      for (int t = 0; t < M; ++t) {
+        gdn_step_sigmoid_f32_cuda(dqkv.p + t * conv_dim, dz.p + t * v_dim, dal.p + t * vh, dbe.p + t * vh, dwconv.p,
+                                  ddtb.p, da.p, dnw.p, 1e-6f, ck, kh, vh, hd, dcst_s.p, drst_s.p, dtmp_s.p,
+                                  dout_s.p + t * v_dim, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CHECK(max_abs_diff(dout_s.to_host(), dout_b.to_host()) < 1e-5f);
+      CHECK(max_abs_diff(dcst_s.to_host(), dcst_b.to_host()) < 1e-6f);
+      CHECK(max_abs_diff(drst_s.to_host(), drst_b.to_host()) < 1e-5f);
+    }
+
+    // 5. Batched FullAttn + QSA prefill (BOTH FP32 KV and BF16 KV!) crossing dense->sparse inside the chunk
+    {
+      const int nh = 4, nkvh = 2, hd = 32, rot = 16, idx_h = 2, idx_d = 32, cr = 4, topk = 8;
+      const int sparse_w = topk + cr - 1;  // 11 < M (both 17 and 64 straddle dense->sparse!)
+      const int max_ctx = M + 4;
+      const auto qnw = rand_f32(rng, hd, 1.0f), knw = rand_f32(rng, hd, 1.0f);
+      const auto iqnw = rand_f32(rng, idx_d, 1.0f), iknw = rand_f32(rng, idx_d, 1.0f);
+      const auto qg = rand_f32(rng, static_cast<std::size_t>(M) * nh * 2 * hd);
+      const auto kr = rand_f32(rng, static_cast<std::size_t>(M) * nkvh * hd);
+      const auto vr = rand_f32(rng, static_cast<std::size_t>(M) * nkvh * hd);
+      const auto iq = rand_f32(rng, static_cast<std::size_t>(M) * idx_h * idx_d);
+      const auto ik = rand_f32(rng, static_cast<std::size_t>(M) * idx_d);
+
+      DevVec<float> dqnw(qnw), dknw(knw), diqnw(iqnw), diknw(iknw), dqg(qg), dkr(kr), dvr(vr), diq(iq), dik(ik);
+      DevVec<float> dq_sc(M * nh * hd), dg_sc(M * nh * hd), dbscores(max_ctx);
+      DevVec<std::int32_t> dsel_tab(M * sparse_w), dsel_one(sparse_w);
+
+      // 5a. FP32 KV + idx_k prefill vs sequential
+      {
+        DevVec<float> dkc_b(max_ctx * nkvh * hd), dvc_b(max_ctx * nkvh * hd), dikc_b(max_ctx * idx_d);
+        DevVec<float> dkc_s(max_ctx * nkvh * hd), dvc_s(max_ctx * nkvh * hd), dikc_s(max_ctx * idx_d);
+        DevVec<float> dout_b(M * nh * hd), dout_s(M * nh * hd);
+
+        qsa_indexer_prefill_select_f32_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, 1e7f, rot, idx_h, idx_d, cr, topk, M,
+                                            0, dikc_b.p, dbscores.p, dsel_tab.p, sparse_w, stream);
+        full_attn_qsa_prefill_f32_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, 1e7f, nh, nkvh, hd, rot, M, 0,
+                                       dsel_tab.p, sparse_w, sparse_w, dkc_b.p, dvc_b.p, dq_sc.p, dg_sc.p, dout_b.p,
+                                       stream);
+        for (int t = 0; t < M; ++t) {
+          const bool sp = (t + 1 > sparse_w);
+          qsa_indexer_append_and_score_f32_cuda(diq.p + t * idx_h * idx_d, dik.p + t * idx_d, diqnw.p, diknw.p, 1e-6f,
+                                               1e7f, rot, idx_h, idx_d, cr, t, dikc_s.p, sp ? dbscores.p : nullptr,
+                                               stream);
+          if (sp) {
+            qsa_select_top_k_positions_cuda(dbscores.p, (t + 1) / cr, cr, t, sparse_w, dsel_one.p, stream);
+          }
+          full_attn_qsa_step_f32_cuda(dqg.p + t * nh * 2 * hd, dkr.p + t * nkvh * hd, dvr.p + t * nkvh * hd, dqnw.p,
+                                      dknw.p, 1e-6f, 1e7f, nh, nkvh, hd, rot, t, sp ? dsel_one.p : nullptr,
+                                      sp ? sparse_w : 0, dkc_s.p, dvc_s.p, dq_sc.p, dg_sc.p, dout_s.p + t * nh * hd,
+                                      stream);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(max_abs_diff(dout_s.to_host(), dout_b.to_host()) < 1e-6f);
+      }
+
+      // 5b. BF16 KV + idx_k prefill vs sequential
+      {
+        DevVec<__nv_bfloat16> dkc_b(max_ctx * nkvh * hd), dvc_b(max_ctx * nkvh * hd), dikc_b(max_ctx * idx_d);
+        DevVec<__nv_bfloat16> dkc_s(max_ctx * nkvh * hd), dvc_s(max_ctx * nkvh * hd), dikc_s(max_ctx * idx_d);
+        DevVec<float> dout_b(M * nh * hd), dout_s(M * nh * hd);
+
+        qsa_indexer_prefill_select_bf16_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, 1e7f, rot, idx_h, idx_d, cr, topk,
+                                             M, 0, dikc_b.p, dbscores.p, dsel_tab.p, sparse_w, stream);
+        full_attn_qsa_prefill_bf16_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, 1e7f, nh, nkvh, hd, rot, M, 0,
+                                        dsel_tab.p, sparse_w, sparse_w, dkc_b.p, dvc_b.p, dq_sc.p, dg_sc.p, dout_b.p,
+                                        stream);
+        for (int t = 0; t < M; ++t) {
+          const bool sp = (t + 1 > sparse_w);
+          qsa_indexer_append_and_score_bf16_cuda(diq.p + t * idx_h * idx_d, dik.p + t * idx_d, diqnw.p, diknw.p, 1e-6f,
+                                                1e7f, rot, idx_h, idx_d, cr, t, dikc_s.p, sp ? dbscores.p : nullptr,
+                                                stream);
+          if (sp) {
+            qsa_select_top_k_positions_cuda(dbscores.p, (t + 1) / cr, cr, t, sparse_w, dsel_one.p, stream);
+          }
+          full_attn_qsa_step_bf16_cuda(dqg.p + t * nh * 2 * hd, dkr.p + t * nkvh * hd, dvr.p + t * nkvh * hd, dqnw.p,
+                                       dknw.p, 1e-6f, 1e7f, nh, nkvh, hd, rot, t, sp ? dsel_one.p : nullptr,
+                                       sp ? sparse_w : 0, dkc_s.p, dvc_s.p, dq_sc.p, dg_sc.p, dout_s.p + t * nh * hd,
+                                       stream);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(max_abs_diff(dout_s.to_host(), dout_b.to_host()) < 1e-6f);
+      }
+    }
+
+    // 6. Batched Router + Batched Fused Elastic MoE + Batched Shared Expert
+    {
+      const int E = 16, top_k = 4, H = 64, ff_e = 64;
+      const auto rlog = rand_f32(rng, static_cast<std::size_t>(M) * E, 1.5f);
+      const auto x = rand_f32(rng, static_cast<std::size_t>(M) * H, 0.3f);
+      const auto sh_out = rand_f32(rng, static_cast<std::size_t>(M) * H, 0.3f);
+      const auto sh_gw = rand_f32(rng, H, 0.3f);
+      DevVec<float> drlog(rlog), dx(x), dsh_out(sh_out), dsh_gw(sh_gw);
+      DevVec<std::int32_t> dexp_b(M * top_k), dexp_s(M * top_k);
+      DevVec<float> dw_b(M * top_k), dw_s(M * top_k);
+
+      route_top_k_softmax_batched_f32_cuda(drlog.p, M, E, top_k, 1.0f, dexp_b.p, dw_b.p, stream);
+      for (int t = 0; t < M; ++t) {
+        route_top_k_softmax_f32_cuda(drlog.p + t * E, E, top_k, 1.0f, dexp_s.p + t * top_k, dw_s.p + t * top_k, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CHECK(dexp_b.to_host() == dexp_s.to_host());
+      CHECK(max_abs_diff(dw_s.to_host(), dw_b.to_host()) < 1e-6f);
+
+      std::uniform_int_distribution<int> bd(0, 255), de(2, 9), dm(0, 7);
+      auto rand_u8 = [&](std::size_t n) {
+        std::vector<std::uint8_t> v(n);
+        for (auto& b : v) b = static_cast<std::uint8_t>(bd(rng));
+        return v;
+      };
+      auto rand_e4m3 = [&](std::size_t n) {
+        std::vector<std::uint8_t> v(n);
+        for (auto& b : v) b = static_cast<std::uint8_t>((de(rng) << 3) | dm(rng));
+        return v;
+      };
+      // Test mixed formats (NVFP4 gate, ATLAS2 up, ATLAS3 down)
+      const std::size_t gc_s = static_cast<std::size_t>(ff_e) * (H / 2);
+      const std::size_t gs_s = static_cast<std::size_t>(ff_e) * (H / 16);
+      const std::size_t uc_s = static_cast<std::size_t>(ff_e) * (H / 4);
+      const std::size_t us_s = static_cast<std::size_t>(ff_e) * (H / 16);
+      const std::size_t dc_s = static_cast<std::size_t>(H) * (ff_e * 3 / 8);
+      const std::size_t ds_s = static_cast<std::size_t>(H) * (ff_e / 16);
+      DevVec<std::uint8_t> dgc(rand_u8(E * gc_s)), dgs(rand_e4m3(E * gs_s));
+      DevVec<std::uint8_t> duc(rand_u8(E * uc_s)), dus(rand_e4m3(E * us_s));
+      DevVec<std::uint8_t> ddc(rand_u8(E * dc_s)), dds(rand_e4m3(E * ds_s));
+      std::vector<float> s2(E, 0.05f);
+      DevVec<float> ds2(s2), dact_b(M * top_k * ff_e), dact_s(top_k * ff_e), dout_b(M * H), dout_s(M * H);
+
+      elastic_moe_gate_up_swiglu_topk_batched_f32_cuda(ElasticWeightFormat::Nvfp4, dgc.p, dgs.p, ds2.p, gc_s, gs_s,
+                                                       ElasticWeightFormat::Atlas2, duc.p, dus.p, ds2.p, uc_s, us_s,
+                                                       dexp_b.p, dx.p, dact_b.p, M, top_k, E, ff_e, H, stream);
+      elastic_moe_down_reduce_topk_batched_f32_cuda(ElasticWeightFormat::Atlas3, ddc.p, dds.p, ds2.p, dc_s, ds_s,
+                                                    dexp_b.p, dw_b.p, dact_b.p, dout_b.p, M, top_k, E, H, ff_e, stream);
+      shared_expert_gate_add_batched_f32_cuda(dout_b.p, dsh_out.p, dsh_gw.p, dx.p, M, H, stream);
+
+      for (int t = 0; t < M; ++t) {
+        elastic_moe_gate_up_swiglu_topk_f32_cuda(ElasticWeightFormat::Nvfp4, dgc.p, dgs.p, ds2.p, gc_s, gs_s,
+                                                 ElasticWeightFormat::Atlas2, duc.p, dus.p, ds2.p, uc_s, us_s,
+                                                 dexp_s.p + t * top_k, dx.p + t * H, dact_s.p, top_k, E, ff_e, H,
+                                                 stream);
+        elastic_moe_down_reduce_topk_f32_cuda(ElasticWeightFormat::Atlas3, ddc.p, dds.p, ds2.p, dc_s, ds_s,
+                                              dexp_s.p + t * top_k, dw_s.p + t * top_k, dact_s.p, dout_s.p + t * H,
+                                              top_k, E, H, ff_e, stream);
+        shared_expert_gate_add_f32_cuda(dout_s.p + t * H, dsh_out.p + t * H, dsh_gw.p, dx.p + t * H, H, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CHECK(max_abs_diff(dout_s.to_host(), dout_b.to_host()) < 1e-6f);
+    }
+  }
+  std::printf("PASS test_batched_prefill_kernels_parity (M=17 and M=64 vs M=1 sequential)\n");
+}
+
+std::uint16_t f32_to_bf16_rne_cpu(float x) noexcept {
+  std::uint32_t u = std::bit_cast<std::uint32_t>(x);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<std::uint16_t>((u >> 16) | 0x0040u);
+  const std::uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7fffu + lsb;
+  return static_cast<std::uint16_t>(u >> 16);
+}
+
+float bf16_to_f32_cpu(std::uint16_t h) noexcept {
+  return std::bit_cast<float>(static_cast<std::uint32_t>(h) << 16);
+}
+
+float decode_e4m3fn_cpu(std::uint8_t bits) noexcept {
+  const bool sign = (bits & 0x80u) != 0u;
+  const std::uint32_t exp = (bits >> 3) & 0x0fu;
+  const std::uint32_t mant = bits & 0x07u;
+  if (exp == 15u && mant == 7u) return std::bit_cast<float>(0x7fc00000u);
+  if (exp == 0u) {
+    const float v = std::ldexp(static_cast<float>(mant), -9);
+    return sign ? -v : v;
+  }
+  const std::uint32_t u = (sign ? 0x80000000u : 0u) | ((120u + exp) << 23) | (mant << 20);
+  return std::bit_cast<float>(u);
+}
+
+void test_tc_bf16_dequant_lt_parity(std::mt19937& rng, cudaStream_t stream) {
+  // 1. Exact RNE F32 <-> BF16 conversion roundtrip (including non-multiple-of-4 tail)
+  {
+    const auto vals = rand_f32(rng, 1027, 2.5f);
+    DevVec<float> df(vals), dr(vals.size());
+    DevVec<__nv_bfloat16> db(vals.size());
+    qwen4exp_f32_to_bf16_cuda(df.p, db.p, vals.size(), stream);
+    qwen4exp_bf16_to_f32_cuda(db.p, dr.p, vals.size(), stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<std::uint16_t> hb(vals.size());
+    CUDA_CHECK(cudaMemcpy(hb.data(), db.p, hb.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+    const auto hr = dr.to_host();
+    for (std::size_t i = 0; i < vals.size(); ++i) {
+      const std::uint16_t expected_b = f32_to_bf16_rne_cpu(vals[i]);
+      CHECK(hb[i] == expected_b);
+      CHECK(std::bit_cast<std::uint32_t>(hr[i]) == std::bit_cast<std::uint32_t>(bf16_to_f32_cpu(expected_b)));
+    }
+  }
+
+  // 2. Unaligned scalar fallback check on FP8 -> BF16 dequant (out_f=7, in_f=19)
+  {
+    std::uniform_int_distribution<int> bd(0, 255);
+    constexpr int kOut = 7, kIn = 19;
+    std::vector<std::uint8_t> w8(kOut * kIn);
+    for (auto& b : w8) {
+      b = static_cast<std::uint8_t>(bd(rng));
+      if (b == 0x7fu || b == 0xffu) b = 0x38u;
+    }
+    DevVec<std::uint8_t> dw8(w8);
+    DevVec<__nv_bfloat16> dbf(w8.size());
+    qwen4exp_dequant_fp8_to_bf16_cuda(dw8.p, kOut, kIn, dbf.p, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<std::uint16_t> hbf(w8.size());
+    CUDA_CHECK(cudaMemcpy(hbf.data(), dbf.p, hbf.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+    for (std::size_t i = 0; i < w8.size(); ++i) {
+      CHECK(hbf[i] == f32_to_bf16_rne_cpu(decode_e4m3fn_cpu(w8[i])));
+    }
+  }
+
+  // 3. TensorCore cuBLASLt 16-bit dequant parity vs exact FP32 linear (FP8 + NVFP4/ATLAS3/ATLAS2)
+  //    FP16->FP32 runs on ALL GPUs (sm_70 Volta through sm_120a Blackwell); BF16->FP32 runs on sm_80+.
+  constexpr int kM = 37, kOut = 96, kIn = 256;
+  const auto x = rand_f32(rng, static_cast<std::size_t>(kM) * kIn, 0.35f);
+  DevVec<float> dx(x), dy_ref(static_cast<std::size_t>(kM) * kOut), dy_tc(static_cast<std::size_t>(kM) * kOut);
+  DevVec<__nv_bfloat16> dx_bf(x.size()), dw_bf(static_cast<std::size_t>(kOut) * kIn);
+  DevVec<__half> dx_f16(x.size()), dw_f16(static_cast<std::size_t>(kOut) * kIn);
+  qwen4exp_f32_to_bf16_cuda(dx.p, dx_bf.p, x.size(), stream);
+  qwen4exp_f32_to_fp16_cuda(dx.p, dx_f16.p, x.size(), stream);
+
+  Qwen4ExpLtGemm lt_gemm(std::size_t(8) << 20);
+  const bool prefer_fp16 = lt_gemm.prefers_fp16();
+  auto check_gemm_rel = [&](const char* dtype_tag, const char* label, float tol) {
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto yref = dy_ref.to_host();
+    const auto ytc = dy_tc.to_host();
+    float ref_max = 1e-6f;
+    for (float v : yref) ref_max = std::max(ref_max, std::fabs(v));
+    const float abs_d = max_abs_diff(yref, ytc);
+    const float rel_d = abs_d / ref_max;
+    std::printf("  TC %s-dequant %-6s (M=%d,N=%d,K=%d): max_abs=%.3e rel=%.4f\n", dtype_tag, label, kM, kOut, kIn,
+                abs_d, rel_d);
+    CHECK(rel_d < tol);
+  };
+
+  std::uniform_int_distribution<int> bd(0, 255), de(2, 9), dm(0, 7);
+
+  // 3a. FP8
+  {
+    std::vector<std::uint8_t> w8(static_cast<std::size_t>(kOut) * kIn);
+    for (auto& b : w8) {
+      b = static_cast<std::uint8_t>(bd(rng));
+      if (b == 0x7fu || b == 0xffu) b = 0x38u;
+    }
+    DevVec<std::uint8_t> dw8(w8);
+    const float w_scale = 0.125f;
+    qwen4exp_dequant_fp8_to_bf16_cuda(dw8.p, kOut, kIn, dw_bf.p, stream);
+    qwen4exp_dequant_fp8_to_fp16_cuda(dw8.p, kOut, kIn, dw_f16.p, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<std::uint16_t> hbf(w8.size());
+    CUDA_CHECK(cudaMemcpy(hbf.data(), dw_bf.p, hbf.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+    for (std::size_t i = 0; i < w8.size(); ++i) {
+      CHECK(hbf[i] == f32_to_bf16_rne_cpu(decode_e4m3fn_cpu(w8[i])));
+    }
+    fp8_linear_f32_cuda(dw8.p, w_scale, dx.p, dy_ref.p, kM, kOut, kIn, stream);
+    CHECK(lt_gemm.try_run_fp16(dw_f16.p, dx_f16.p, dy_tc.p, kM, kOut, kIn, w_scale, stream));
+    check_gemm_rel("FP16", "FP8", 5e-3f);
+    if (!prefer_fp16) {
+      CHECK(lt_gemm.try_run(dw_bf.p, dx_bf.p, dy_tc.p, kM, kOut, kIn, w_scale, stream));
+      check_gemm_rel("BF16", "FP8", 1.5e-2f);
+    } else if (lt_gemm.try_run(dw_bf.p, dx_bf.p, dy_tc.p, kM, kOut, kIn, w_scale, stream)) {
+      check_gemm_rel("BF16", "FP8", 1.5e-2f);
+    }
+  }
+
+  // 3b. Elastic NVFP4 / ATLAS3 / ATLAS2
+  static constexpr float kE2M1Cpu[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                                         -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+  static constexpr float kAtlas3Cpu[8] = {-2.0f, -1.25f, -0.703125f, -0.2265625f, 0.2265625f, 0.703125f, 1.25f, 2.0f};
+  static constexpr float kAtlas2Cpu[4] = {-1.5f, -0.453125f, 0.453125f, 1.5f};
+
+  std::vector<std::uint8_t> h_sc(static_cast<std::size_t>(kOut) * (kIn / 16));
+  for (auto& b : h_sc) b = static_cast<std::uint8_t>((de(rng) << 3) | dm(rng));
+  DevVec<std::uint8_t> d_sc(h_sc);
+  const float factor = 0.25f;
+
+  const std::tuple<ElasticWeightFormat, const char*, std::size_t> fmts[] = {
+      {ElasticWeightFormat::Nvfp4, "NVFP4", static_cast<std::size_t>(kOut) * (kIn / 2)},
+      {ElasticWeightFormat::Atlas3, "ATLAS3", static_cast<std::size_t>(kOut) * (kIn * 3 / 8)},
+      {ElasticWeightFormat::Atlas2, "ATLAS2", static_cast<std::size_t>(kOut) * (kIn / 4)},
+  };
+  for (const auto& [fmt, label, code_bytes] : fmts) {
+    std::vector<std::uint8_t> h_c(code_bytes);
+    for (auto& b : h_c) b = static_cast<std::uint8_t>(bd(rng));
+    DevVec<std::uint8_t> d_c(h_c);
+
+    qwen4exp_dequant_elastic_to_bf16_cuda(fmt, d_c.p, d_sc.p, kOut, kIn, dw_bf.p, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<std::uint16_t> hbf(static_cast<std::size_t>(kOut) * kIn);
+    CUDA_CHECK(cudaMemcpy(hbf.data(), dw_bf.p, hbf.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+
+    const int nb = kIn / 16;
+    for (int r = 0; r < kOut; ++r) {
+      for (int b = 0; b < nb; ++b) {
+        const float sc = decode_e4m3fn_cpu(h_sc[static_cast<std::size_t>(r) * nb + b]);
+        float w16[16];
+        if (fmt == ElasticWeightFormat::Nvfp4) {
+          const std::uint8_t* p = h_c.data() + static_cast<std::size_t>(r) * (kIn / 2) + static_cast<std::size_t>(b) * 8;
+          for (int i = 0; i < 8; ++i) {
+            w16[2 * i] = kE2M1Cpu[p[i] & 0x0fu] * sc;
+            w16[2 * i + 1] = kE2M1Cpu[p[i] >> 4] * sc;
+          }
+        } else if (fmt == ElasticWeightFormat::Atlas3) {
+          const std::size_t row_b = static_cast<std::size_t>(kIn) * 3u / 8u;
+          const int pair = b >> 1;
+          const int half = b & 1;
+          const std::uint8_t* blk = h_c.data() + static_cast<std::size_t>(r) * row_b + static_cast<std::size_t>(pair) * 12u;
+          std::uint32_t lo = 0;
+          std::uint16_t hi = 0;
+          std::memcpy(&lo, blk + half * 4, 4);
+          std::memcpy(&hi, blk + 8 + half * 2, 2);
+          for (int i = 0; i < 16; ++i) {
+            const std::uint32_t code = ((lo >> (2 * i)) & 3u) | (((hi >> i) & 1u) << 2);
+            w16[i] = kAtlas3Cpu[code] * sc;
+          }
+        } else {
+          const std::uint8_t* p = h_c.data() + static_cast<std::size_t>(r) * (kIn / 4) + static_cast<std::size_t>(b) * 4;
+          std::uint32_t packed = 0;
+          std::memcpy(&packed, p, 4);
+          for (int i = 0; i < 16; ++i) {
+            w16[i] = kAtlas2Cpu[(packed >> (2 * i)) & 3u] * sc;
+          }
+        }
+        for (int i = 0; i < 16; ++i) {
+          const std::size_t idx = static_cast<std::size_t>(r) * kIn + static_cast<std::size_t>(b) * 16 + i;
+          CHECK(hbf[idx] == f32_to_bf16_rne_cpu(w16[i]));
+        }
+      }
+    }
+
+    qwen4exp_dequant_elastic_to_fp16_cuda(fmt, d_c.p, d_sc.p, kOut, kIn, dw_f16.p, stream);
+    elastic_linear_f32_cuda(fmt, d_c.p, d_sc.p, nullptr, factor, dx.p, dy_ref.p, kM, kOut, kIn, stream);
+    CHECK(lt_gemm.try_run_fp16(dw_f16.p, dx_f16.p, dy_tc.p, kM, kOut, kIn, factor, stream));
+    check_gemm_rel("FP16", label, 5e-3f);
+    if (!prefer_fp16) {
+      CHECK(lt_gemm.try_run(dw_bf.p, dx_bf.p, dy_tc.p, kM, kOut, kIn, factor, stream));
+      check_gemm_rel("BF16", label, 1.5e-2f);
+    }
+  }
+  lt_gemm.destroy();
+  std::printf("PASS test_tc_bf16_dequant_lt_parity (F32<->BF16/FP16 + FP8/NVFP4/ATLAS3/ATLAS2 cuBLASLt)\n");
+}
+
+void test_grouped_elastic_moe_parity(std::mt19937& rng, cudaStream_t stream) {
+  constexpr int kM = 32, kTopK = 10, kE = 64, kH = 256, kFfe = 128;
+
+  // Deliberately skewed routing: hot experts [0..3] get 15..25 tokens (multiple kTM=8 tiles),
+  // warm experts get 1..7 tokens, and cold experts get 0 tokens (empty-expert early exit).
+  std::vector<std::int32_t> h_exp(static_cast<std::size_t>(kM) * kTopK);
+  std::vector<float> h_w(static_cast<std::size_t>(kM) * kTopK);
+  std::uniform_real_distribution<float> wdist(0.05f, 0.35f);
+  std::uniform_int_distribution<int> warm_dist(4, 39);
+  for (int t = 0; t < kM; ++t) {
+    std::vector<int> chosen;
+    chosen.reserve(kTopK);
+    if (t < 25) chosen.push_back(0);
+    if (t < 19) chosen.push_back(1);
+    if (t % 2 == 0) chosen.push_back(2);  // 16 tokens -> exact 2 tiles
+    if (t % 2 == 1) chosen.push_back(3);  // 16 tokens -> exact 2 tiles
+    while (static_cast<int>(chosen.size()) < kTopK) {
+      const int cand = warm_dist(rng);
+      if (std::find(chosen.begin(), chosen.end(), cand) == chosen.end()) chosen.push_back(cand);
+    }
+    float wsum = 0.0f;
+    for (int k = 0; k < kTopK; ++k) {
+      h_exp[static_cast<std::size_t>(t) * kTopK + k] = chosen[static_cast<std::size_t>(k)];
+      h_w[static_cast<std::size_t>(t) * kTopK + k] = wdist(rng);
+      wsum += h_w[static_cast<std::size_t>(t) * kTopK + k];
+    }
+    for (int k = 0; k < kTopK; ++k) h_w[static_cast<std::size_t>(t) * kTopK + k] /= wsum;
+  }
+
+  const auto h_x = rand_f32(rng, static_cast<std::size_t>(kM) * kH, 0.3f);
+  std::vector<float> h_s2(kE);
+  std::uniform_real_distribution<float> s2dist(0.02f, 0.2f);
+  for (float& s : h_s2) s = s2dist(rng);
+
+  DevVec<std::int32_t> dexp(h_exp), doffsets(kE + 1), dsorted(kM * kTopK);
+  DevVec<float> dw(h_w), dx(h_x), ds2(h_s2);
+  DevVec<float> dact_ref(static_cast<std::size_t>(kM) * kTopK * kFfe);
+  DevVec<float> dact_grp(static_cast<std::size_t>(kM) * kTopK * kFfe);
+  DevVec<float> ddown_out(static_cast<std::size_t>(kM) * kTopK * kH);
+  DevVec<float> dout_ref(static_cast<std::size_t>(kM) * kH);
+  DevVec<float> dout_grp(static_cast<std::size_t>(kM) * kH);
+
+  // Verify counting-sort bucketing invariants first
+  moe_group_tokens_by_expert_cuda(dexp.p, kM, kTopK, kE, doffsets.p, dsorted.p, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const auto offsets = doffsets.to_host();
+  const auto sorted = dsorted.to_host();
+  CHECK(offsets[0] == 0);
+  CHECK(offsets[kE] == kM * kTopK);
+  std::vector<int> seen(static_cast<std::size_t>(kM) * kTopK, 0);
+  int empty_experts = 0;
+  for (int e = 0; e < kE; ++e) {
+    CHECK(offsets[static_cast<std::size_t>(e)] <= offsets[static_cast<std::size_t>(e + 1)]);
+    if (offsets[static_cast<std::size_t>(e)] == offsets[static_cast<std::size_t>(e + 1)]) ++empty_experts;
+    for (int i = offsets[static_cast<std::size_t>(e)]; i < offsets[static_cast<std::size_t>(e + 1)]; ++i) {
+      const int tk = sorted[static_cast<std::size_t>(i)];
+      CHECK(tk >= 0 && tk < kM * kTopK);
+      CHECK(h_exp[static_cast<std::size_t>(tk)] == e);
+      seen[static_cast<std::size_t>(tk)]++;
+    }
+  }
+  for (int c : seen) CHECK(c == 1);
+  CHECK(empty_experts >= 20);  // experts 40..63 are guaranteed empty
+
+  std::uniform_int_distribution<int> bd(0, 255), de(2, 9), dm(0, 7);
+  auto rand_u8 = [&](std::size_t n) {
+    std::vector<std::uint8_t> v(n);
+    for (auto& b : v) b = static_cast<std::uint8_t>(bd(rng));
+    return v;
+  };
+  auto rand_e4m3 = [&](std::size_t n) {
+    std::vector<std::uint8_t> v(n);
+    for (auto& b : v) b = static_cast<std::uint8_t>((de(rng) << 3) | dm(rng));
+    return v;
+  };
+  auto code_stride = [](ElasticWeightFormat fmt, int out_f, int in_f) -> std::size_t {
+    if (fmt == ElasticWeightFormat::Nvfp4) return static_cast<std::size_t>(out_f) * (in_f / 2);
+    if (fmt == ElasticWeightFormat::Atlas3) return static_cast<std::size_t>(out_f) * (in_f * 3 / 8);
+    return static_cast<std::size_t>(out_f) * (in_f / 4);
+  };
+
+  struct FmtCombo {
+    const char* name;
+    ElasticWeightFormat g, u, d;
+  };
+  const FmtCombo combos[] = {
+      {"NVFP4/NVFP4/NVFP4", ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Nvfp4},
+      {"ATLAS3/ATLAS3/ATLAS3", ElasticWeightFormat::Atlas3, ElasticWeightFormat::Atlas3, ElasticWeightFormat::Atlas3},
+      {"ATLAS2/ATLAS2/ATLAS2", ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas2},
+      {"NVFP4/ATLAS2/ATLAS3", ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas3},
+  };
+
+  for (const auto& cb : combos) {
+    const std::size_t gc_s = code_stride(cb.g, kFfe, kH);
+    const std::size_t uc_s = code_stride(cb.u, kFfe, kH);
+    const std::size_t dc_s = code_stride(cb.d, kH, kFfe);
+    const std::size_t gs_s = static_cast<std::size_t>(kFfe) * (kH / 16);
+    const std::size_t us_s = static_cast<std::size_t>(kFfe) * (kH / 16);
+    const std::size_t ds_s = static_cast<std::size_t>(kH) * (kFfe / 16);
+
+    DevVec<std::uint8_t> dgc(rand_u8(kE * gc_s)), dgs(rand_e4m3(kE * gs_s));
+    DevVec<std::uint8_t> duc(rand_u8(kE * uc_s)), dus(rand_e4m3(kE * us_s));
+    DevVec<std::uint8_t> ddc(rand_u8(kE * dc_s)), dds(rand_e4m3(kE * ds_s));
+
+    elastic_moe_gate_up_swiglu_topk_batched_f32_cuda(cb.g, dgc.p, dgs.p, ds2.p, gc_s, gs_s, cb.u, duc.p, dus.p, ds2.p,
+                                                     uc_s, us_s, dexp.p, dx.p, dact_ref.p, kM, kTopK, kE, kFfe, kH,
+                                                     stream);
+    elastic_moe_down_reduce_topk_batched_f32_cuda(cb.d, ddc.p, dds.p, ds2.p, dc_s, ds_s, dexp.p, dw.p, dact_ref.p,
+                                                  dout_ref.p, kM, kTopK, kE, kH, kFfe, stream);
+
+    moe_group_tokens_by_expert_cuda(dexp.p, kM, kTopK, kE, doffsets.p, dsorted.p, stream);
+    elastic_moe_gate_up_swiglu_grouped_f32_cuda(cb.g, dgc.p, dgs.p, ds2.p, gc_s, gs_s, cb.u, duc.p, dus.p, ds2.p, uc_s,
+                                                us_s, doffsets.p, dsorted.p, dx.p, dact_grp.p, kTopK, kE, kFfe, kH,
+                                                stream);
+    elastic_moe_down_grouped_f32_cuda(cb.d, ddc.p, dds.p, ds2.p, dc_s, ds_s, doffsets.p, dsorted.p, dact_grp.p,
+                                      ddown_out.p, kE, kH, kFfe, stream);
+    moe_weighted_reduce_topk_f32_cuda(dexp.p, dw.p, ddown_out.p, dout_grp.p, kM, kTopK, kE, kH, stream);
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const float act_diff = max_abs_diff(dact_ref.to_host(), dact_grp.to_host());
+    const float out_diff = max_abs_diff(dout_ref.to_host(), dout_grp.to_host());
+    std::printf("  Grouped MoE %-20s: act_diff=%.3e out_diff=%.3e\n", cb.name, act_diff, out_diff);
+    CHECK(act_diff < 1e-6f);
+    CHECK(out_diff < 1e-6f);
+  }
+  std::printf("PASS test_grouped_elastic_moe_parity (M=32, top_k=10, E=64, 4 format triples)\n");
+}
+
+void apply_partial_rope_neox_f32_cpu(float* x, int num_heads, int head_dim, int rotary_dim, std::int64_t pos,
+                                     double rope_theta, bool inverse) {
+  const int half = rotary_dim / 2;
+  const double two_pi = 6.283185307179586476925286766559;
+  for (int h = 0; h < num_heads; ++h) {
+    float* xh = x + static_cast<std::size_t>(h) * static_cast<std::size_t>(head_dim);
+    for (int i = 0; i < half; ++i) {
+      const double freq = std::pow(rope_theta, -static_cast<double>(2 * i) / static_cast<double>(rotary_dim));
+      double ang = std::fmod(static_cast<double>(pos) * freq, two_pi);
+      if (inverse) ang = -ang;
+      const double c = std::cos(ang);
+      const double s = std::sin(ang);
+      const double x0 = xh[i];
+      const double x1 = xh[i + half];
+      xh[i] = static_cast<float>(x0 * c - x1 * s);
+      xh[i + half] = static_cast<float>(x0 * s + x1 * c);
+    }
+  }
+}
+
+void test_thermal_bf16_kernels_parity(std::mt19937& rng, cudaStream_t stream) {
+  constexpr int kNumKvHeads = 2;
+  constexpr int kHeadDim = 256;
+  constexpr int kRotaryDim = 64;
+  constexpr int kKvStride = kNumKvHeads * kHeadDim;
+  constexpr float kTheta = 10000000.0f;
+
+  const std::vector<std::int64_t> positions = {0, 1, 63, 4096, 65535, 262144, 1000000, 5000000, 20000000};
+  const int N = static_cast<int>(positions.size());
+  const auto h_k_pre = rand_f32(rng, static_cast<std::size_t>(N) * kKvStride, 1.0f);
+  const auto h_v = rand_f32(rng, static_cast<std::size_t>(N) * kKvStride, 1.0f);
+
+  DevVec<float> dk_pre(h_k_pre), dv(h_v), dk_unrot(h_k_pre.size());
+  DevVec<__nv_bfloat16> dkc(h_k_pre.size()), dvc(h_v.size()), dkc2(h_k_pre.size());
+  DevVec<std::int64_t> dpos(positions);
+
+  // 1. rotate_f32_to_kv_bf16 vs CPU FP64 apply_partial_rope_neox_f32
+  qwen4exp_rotate_f32_to_kv_bf16_cuda(dk_pre.p, dv.p, dpos.p, N, kNumKvHeads, kHeadDim, kRotaryDim, kTheta, dkc.p,
+                                      dvc.p, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::vector<std::uint16_t> h_kc_gpu(h_k_pre.size()), h_vc_gpu(h_v.size());
+  CUDA_CHECK(cudaMemcpy(h_kc_gpu.data(), dkc.p, h_kc_gpu.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(h_vc_gpu.data(), dvc.p, h_vc_gpu.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+
+  float max_rot_diff = 0.0f;
+  for (int r = 0; r < N; ++r) {
+    std::vector<float> ref(h_k_pre.begin() + r * kKvStride, h_k_pre.begin() + (r + 1) * kKvStride);
+    apply_partial_rope_neox_f32_cpu(ref.data(), kNumKvHeads, kHeadDim, kRotaryDim,
+                                                       positions[static_cast<std::size_t>(r)],
+                                                       static_cast<double>(kTheta), false);
+    for (int h = 0; h < kNumKvHeads; ++h) {
+      for (int d = 0; d < kHeadDim; ++d) {
+        const std::size_t idx = static_cast<std::size_t>(r * kKvStride + h * kHeadDim + d);
+        const std::uint16_t ref_bf = f32_to_bf16_rne_cpu(ref[static_cast<std::size_t>(h * kHeadDim + d)]);
+        max_rot_diff = std::max(max_rot_diff, std::fabs(bf16_to_f32_cpu(h_kc_gpu[idx]) - bf16_to_f32_cpu(ref_bf)));
+        if (d >= kRotaryDim) CHECK(h_kc_gpu[idx] == ref_bf);
+        CHECK(h_vc_gpu[idx] == f32_to_bf16_rne_cpu(h_v[idx]));
+      }
+    }
+  }
+  CHECK(max_rot_diff < 1e-5f);
+
+  // 2. unrotate_k_bf16_to_f32 (full slice and non-zero slot_begin=3 slice)
+  qwen4exp_unrotate_k_bf16_to_f32_cuda(dkc.p, dpos.p, 0, N, kNumKvHeads, kHeadDim, kRotaryDim, kTheta, dk_unrot.p,
+                                       stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const float unrot_err = max_abs_diff(h_k_pre, dk_unrot.to_host());
+  CHECK(unrot_err < 0.03f);
+
+  constexpr int kBegin = 3;
+  const int sub_n = N - kBegin;
+  std::vector<std::int64_t> sub_pos(positions.begin() + kBegin, positions.end());
+  DevVec<std::int64_t> dsub_pos(sub_pos);
+  DevVec<float> dk_sub_unrot(static_cast<std::size_t>(sub_n) * kKvStride);
+  qwen4exp_unrotate_k_bf16_to_f32_cuda(dkc.p, dsub_pos.p, kBegin, sub_n, kNumKvHeads, kHeadDim, kRotaryDim, kTheta,
+                                       dk_sub_unrot.p, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::vector<float> h_k_sub(h_k_pre.begin() + kBegin * kKvStride, h_k_pre.end());
+  CHECK(max_abs_diff(h_k_sub, dk_sub_unrot.to_host()) < 0.03f);
+
+  // 3. rerotate_copy_k_bf16 with reversed src_slots: delta==0 is 0-bit-diff; delta!=0 shifts cleanly & NoPE 0-bit-diff
+  std::vector<int> src_slots(static_cast<std::size_t>(N));
+  std::vector<std::int64_t> deltas(static_cast<std::size_t>(N));
+  for (int r = 0; r < N; ++r) {
+    const int s = N - 1 - r;
+    src_slots[static_cast<std::size_t>(r)] = s;
+    deltas[static_cast<std::size_t>(r)] = (r < 2) ? 0 : (static_cast<std::int64_t>(r) - positions[static_cast<std::size_t>(s)]);
+  }
+  DevVec<int> dslots(src_slots);
+  DevVec<std::int64_t> ddeltas(deltas);
+  qwen4exp_rerotate_copy_k_bf16_cuda(dkc.p, dslots.p, ddeltas.p, N, kNumKvHeads, kHeadDim, kRotaryDim, kTheta, dkc2.p,
+                                     stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  std::vector<std::uint16_t> h_kc2(h_k_pre.size());
+  CUDA_CHECK(cudaMemcpy(h_kc2.data(), dkc2.p, h_kc2.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+
+  float max_rerot_err = 0.0f;
+  for (int r = 0; r < N; ++r) {
+    const int s = src_slots[static_cast<std::size_t>(r)];
+    std::vector<float> direct(h_k_pre.begin() + s * kKvStride, h_k_pre.begin() + (s + 1) * kKvStride);
+    const std::int64_t target_p = (r < 2) ? positions[static_cast<std::size_t>(s)] : static_cast<std::int64_t>(r);
+    apply_partial_rope_neox_f32_cpu(direct.data(), kNumKvHeads, kHeadDim, kRotaryDim, target_p,
+                                                       static_cast<double>(kTheta), false);
+    for (int h = 0; h < kNumKvHeads; ++h) {
+      for (int d = 0; d < kHeadDim; ++d) {
+        const std::size_t dst_idx = static_cast<std::size_t>(r * kKvStride + h * kHeadDim + d);
+        const std::size_t src_idx = static_cast<std::size_t>(s * kKvStride + h * kHeadDim + d);
+        if (r < 2 || d >= kRotaryDim) CHECK(h_kc2[dst_idx] == h_kc_gpu[src_idx]);
+        max_rerot_err = std::max(max_rerot_err,
+                                 std::fabs(bf16_to_f32_cpu(h_kc2[dst_idx]) - direct[static_cast<std::size_t>(h * kHeadDim + d)]));
+      }
+    }
+  }
+  CHECK(max_rerot_err < 0.04f);
+
+  // 4. gather_rows_bf16 for both V (row_elems=512) and QSA idx_k (row_elems=128)
+  for (int row_elems : {512, 128}) {
+    std::vector<std::uint16_t> h_src(static_cast<std::size_t>(N) * row_elems);
+    for (std::size_t i = 0; i < h_src.size(); ++i) h_src[i] = static_cast<std::uint16_t>((i * 131u + 17u) & 0xffffu);
+    DevVec<__nv_bfloat16> dsrc(h_src.size()), ddst(h_src.size());
+    CUDA_CHECK(cudaMemcpy(dsrc.p, h_src.data(), h_src.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice));
+    qwen4exp_gather_rows_bf16_cuda(dsrc.p, dslots.p, N, row_elems, ddst.p, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::vector<std::uint16_t> h_dst(h_src.size());
+    CUDA_CHECK(cudaMemcpy(h_dst.data(), ddst.p, h_dst.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost));
+    for (int r = 0; r < N; ++r) {
+      const int s = src_slots[static_cast<std::size_t>(r)];
+      for (int d = 0; d < row_elems; ++d) {
+        CHECK(h_dst[static_cast<std::size_t>(r) * row_elems + d] == h_src[static_cast<std::size_t>(s) * row_elems + d]);
+      }
+    }
+  }
+
+  // 5. full_attn_qsa_prefill_bf16_cuda pre-RoPE Q tap + qsa_indexer_prefill_select_bf16_cuda slot_rope_pos_dev
+  {
+    constexpr int kNh = 4, kNkvh = 2, kHd = 32, kRot = 16;
+    constexpr int kIdxH = 2, kIdxD = 32, kCr = 4, kTopK = 8;
+    constexpr int kSparseW = kTopK + kCr - 1;  // 11
+    constexpr int kM = 16;
+    constexpr std::int64_t kHugePos = 5000000ll;
+    // Non-contiguous slot_rope_pos: 4 sink slots [0..3], followed by slots at 5,000,000..5,000,011
+    std::vector<std::int64_t> slot_rpos(kM);
+    for (int t = 0; t < kM; ++t) slot_rpos[static_cast<std::size_t>(t)] = (t < 4) ? t : (kHugePos + (t - 4));
+
+    const auto qnw = rand_f32(rng, kHd, 1.0f), knw = rand_f32(rng, kHd, 1.0f);
+    const auto iqnw = rand_f32(rng, kIdxD, 1.0f), iknw = rand_f32(rng, kIdxD, 1.0f);
+    const auto qg = rand_f32(rng, static_cast<std::size_t>(kM) * kNh * 2 * kHd, 0.3f);
+    const auto kr = rand_f32(rng, static_cast<std::size_t>(kM) * kNkvh * kHd, 0.3f);
+    const auto vr = rand_f32(rng, static_cast<std::size_t>(kM) * kNkvh * kHd, 0.3f);
+    const auto iq = rand_f32(rng, static_cast<std::size_t>(kM) * kIdxH * kIdxD, 0.3f);
+    const auto ik = rand_f32(rng, static_cast<std::size_t>(kM) * kIdxD, 0.3f);
+
+    DevVec<float> dqnw(qnw), dknw(knw), diqnw(iqnw), diknw(iknw), dqg(qg), dkr(kr), dvr(vr), diq(iq), dik(ik);
+    DevVec<__nv_bfloat16> dkc_q(kM * kNkvh * kHd), dvc_q(kM * kNkvh * kHd), dikc_q(kM * kIdxD);
+    DevVec<float> dq_sc(kM * kNh * kHd), dg_sc(kM * kNh * kHd), dout_q(kM * kNh * kHd);
+    DevVec<float> dqtap(kM * kNh * kHd), dbscores(kM);
+    DevVec<std::int32_t> dsel_tab(kM * kSparseW);
+    DevVec<std::int64_t> dslot_rpos(slot_rpos);
+
+    qsa_indexer_prefill_select_bf16_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, kTheta, kRot, kIdxH, kIdxD, kCr, kTopK,
+                                         kM, 0, dikc_q.p, dbscores.p, dsel_tab.p, kSparseW, stream, kHugePos,
+                                         dslot_rpos.p);
+    full_attn_qsa_prefill_bf16_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, kTheta, kNh, kNkvh, kHd, kRot, kM, 0,
+                                    dsel_tab.p, kSparseW, kSparseW, dkc_q.p, dvc_q.p, dq_sc.p, dg_sc.p, dout_q.p,
+                                    stream, kHugePos, dqtap.p);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    const auto h_qtap = dqtap.to_host();
+    const auto h_out = dout_q.to_host();
+    const auto h_sel = dsel_tab.to_host();
+    for (float v : h_out) CHECK(std::isfinite(v));
+
+    // Verify q_pre_rope_out matches post-q_norm strictly pre-RoPE CPU reference
+    std::vector<float> q_ref(static_cast<std::size_t>(kM) * kNh * kHd);
+    for (int t = 0; t < kM; ++t) {
+      for (int h = 0; h < kNh; ++h) {
+        const float* src = qg.data() + (static_cast<std::size_t>(t) * kNh + h) * 2 * kHd;
+        float* dst = q_ref.data() + (static_cast<std::size_t>(t) * kNh + h) * kHd;
+        std::copy_n(src, kHd, dst);
+        auto qs = std::span<float>(dst, kHd);
+        rmsnorm_f32(qs, qnw, 1e-6f, qs);
+      }
+    }
+    const float qtap_diff = max_abs_diff(q_ref, h_qtap);
+    CHECK(qtap_diff < 1e-5f);
+
+    // Verify sparse rows (pos + 1 > kSparseW) have valid ascending selected positions in [0..t]
+    for (int t = kSparseW; t < kM; ++t) {
+      for (int j = 0; j < kSparseW; ++j) {
+        const int p = h_sel[static_cast<std::size_t>(t) * kSparseW + j];
+        CHECK(p >= 0 && p <= t);
+        if (j > 0) CHECK(p > h_sel[static_cast<std::size_t>(t) * kSparseW + j - 1]);
+      }
+    }
+
+    // Verify qsa_indexer_append_and_score_bf16_cuda with non-contiguous slot_rope_pos_dev matches CPU FP64 math
+    const int last_pos = kM - 1;
+    const std::int64_t q_rpos = slot_rpos[static_cast<std::size_t>(last_pos)];
+    qsa_indexer_append_and_score_bf16_cuda(diq.p + last_pos * kIdxH * kIdxD, dik.p + last_pos * kIdxD, diqnw.p,
+                                           diknw.p, 1e-6f, kTheta, kRot, kIdxH, kIdxD, kCr, last_pos, dikc_q.p,
+                                           dbscores.p, stream, q_rpos, dslot_rpos.p);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto gpu_scores = dbscores.to_host();
+    const int n_blocks = (last_pos + 1) / kCr;
+    float max_score_ref = 1.0f;
+    std::vector<float> cpu_scores(static_cast<std::size_t>(n_blocks), 0.0f);
+    for (int b = 0; b < n_blocks; ++b) {
+      std::vector<float> k_pool(kIdxD, 0.0f);
+      for (int off = 0; off < kCr; ++off) {
+        const int s = b * kCr + off;
+        for (int d = 0; d < kIdxD; ++d) {
+          k_pool[static_cast<std::size_t>(d)] +=
+              bf16_to_f32_cpu(f32_to_bf16_rne_cpu(ik[static_cast<std::size_t>(s) * kIdxD + d]));
+        }
+      }
+      for (float& v : k_pool) v /= static_cast<float>(kCr);
+      rmsnorm_f32(k_pool, iknw, 1e-6f, k_pool);
+      apply_partial_rope_neox_f32_cpu(k_pool.data(), 1, kIdxD, kRot,
+                                                         slot_rpos[static_cast<std::size_t>(b * kCr)],
+                                                         static_cast<double>(kTheta), false);
+      float bsum = 0.0f;
+      for (int h = 0; h < kIdxH; ++h) {
+        std::vector<float> qh(iq.begin() + (last_pos * kIdxH + h) * kIdxD,
+                              iq.begin() + (last_pos * kIdxH + h + 1) * kIdxD);
+        rmsnorm_f32(qh, iqnw, 1e-6f, qh);
+        apply_partial_rope_neox_f32_cpu(qh.data(), 1, kIdxD, kRot, q_rpos,
+                                                           static_cast<double>(kTheta), false);
+        float dot = 0.0f;
+        for (int d = 0; d < kIdxD; ++d) dot += qh[static_cast<std::size_t>(d)] * k_pool[static_cast<std::size_t>(d)];
+        if (dot > 0.0f) bsum += dot;
+      }
+      cpu_scores[static_cast<std::size_t>(b)] = bsum;
+      max_score_ref = std::max(max_score_ref, std::fabs(bsum));
+    }
+    for (int b = 0; b < n_blocks; ++b) {
+      const float err = std::fabs(gpu_scores[static_cast<std::size_t>(b)] - cpu_scores[static_cast<std::size_t>(b)]);
+      CHECK(err / max_score_ref < 1e-4f);
+    }
+  }
+
+  std::printf("PASS test_thermal_bf16_kernels_parity (0..20M RoPE rotate/unrotate/rerotate/gather + Q-tap + QSA slot_rope_pos)\n");
+}
+
+void test_prefill_optimizations_parity_and_bench(std::mt19937& rng, cudaStream_t stream) {
+  // 1. SMEM GDN prefill (production head_dim=128, num_k_heads=16, num_v_heads=48, M=64) vs single-step gdn_step_sigmoid
+  {
+    constexpr int kM = 64, kKh = 16, kVh = 48, kHd = 128, kCk = 4;
+    const int conv_dim = 2 * kKh * kHd + kVh * kHd;
+    const int v_dim = kVh * kHd;
+    const auto qkv = rand_f32(rng, static_cast<std::size_t>(kM) * conv_dim, 0.2f);
+    const auto z = rand_f32(rng, static_cast<std::size_t>(kM) * v_dim, 0.25f);
+    const auto al = rand_f32(rng, static_cast<std::size_t>(kM) * kVh, 0.25f);
+    const auto be = rand_f32(rng, static_cast<std::size_t>(kM) * kVh, 0.25f);
+    const auto wconv = rand_f32(rng, static_cast<std::size_t>(conv_dim) * kCk, 0.2f);
+    const auto dtb = rand_f32(rng, kVh, 0.1f);
+    const auto nw = rand_f32(rng, kHd, 1.0f);
+    std::vector<float> ssm_a(kVh, -0.5f);
+    const auto cst0 = rand_f32(rng, static_cast<std::size_t>(kCk) * conv_dim, 0.1f);
+    const auto rst0 = rand_f32(rng, static_cast<std::size_t>(kVh) * kHd * kHd, 0.05f);
+
+    DevVec<float> dqkv(qkv), dz(z), dal(al), dbe(be), dwconv(wconv), ddtb(dtb), da(ssm_a), dnw(nw);
+    DevVec<float> dcst_b(cst0), drst_b(rst0), dtmp_b(static_cast<std::size_t>(kM) * conv_dim),
+        dout_b(static_cast<std::size_t>(kM) * v_dim);
+    DevVec<float> dcst_s(cst0), drst_s(rst0), dtmp_s(conv_dim), dout_s(static_cast<std::size_t>(kM) * v_dim);
+
+    gdn_prefill_sigmoid_f32_cuda(dqkv.p, dz.p, dal.p, dbe.p, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, kM, kCk, kKh, kVh,
+                                 kHd, dcst_b.p, drst_b.p, dtmp_b.p, dout_b.p, stream);
+    for (int t = 0; t < kM; ++t) {
+      gdn_step_sigmoid_f32_cuda(dqkv.p + static_cast<std::size_t>(t) * conv_dim,
+                                dz.p + static_cast<std::size_t>(t) * v_dim, dal.p + static_cast<std::size_t>(t) * kVh,
+                                dbe.p + static_cast<std::size_t>(t) * kVh, dwconv.p, ddtb.p, da.p, dnw.p, 1e-6f, kCk,
+                                kKh, kVh, kHd, dcst_s.p, drst_s.p, dtmp_s.p,
+                                dout_s.p + static_cast<std::size_t>(t) * v_dim, stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const float out_diff = max_abs_diff(dout_s.to_host(), dout_b.to_host());
+    const float cst_diff = max_abs_diff(dcst_s.to_host(), dcst_b.to_host());
+    const float rst_diff = max_abs_diff(drst_s.to_host(), drst_b.to_host());
+    std::printf("  SMEM GDN prefill (M=%d, vh=%d, hd=%d): out_diff=%.3e conv_diff=%.3e rec_diff=%.3e\n", kM, kVh, kHd,
+                out_diff, cst_diff, rst_diff);
+    CHECK(out_diff == 0.0f);
+    CHECK(cst_diff == 0.0f);
+    CHECK(rst_diff == 0.0f);
+  }
+
+  // 2. Batched QSA prefill (M=64, pos_offset=2060, sparse_width=2051 + non-contiguous slot_rope_pos_dev at 5M)
+  //    vs legacy per-token path: verify 0 index diffs across BOTH BF16 and F32!
+  {
+    constexpr int kM = 64, kPosOff = 2060, kCr = 4, kTopK = 2048, kSparseW = kTopK + kCr - 1;
+    constexpr int kIdxH = 4, kIdxD = 128, kRot = 64;
+    constexpr int kTotalCtx = kPosOff + kM;
+    constexpr int kMaxBlocks = kTotalCtx / kCr;
+    constexpr float kTheta = 10000000.0f;
+    constexpr std::int64_t kHugePos = 5000000ll;
+
+    const auto iqnw = rand_f32(rng, kIdxD, 1.0f);
+    const auto iknw = rand_f32(rng, kIdxD, 1.0f);
+    const auto ik_hist = rand_f32(rng, static_cast<std::size_t>(kPosOff) * kIdxD, 0.35f);
+    const auto iq_chunk = rand_f32(rng, static_cast<std::size_t>(kM) * kIdxH * kIdxD, 0.35f);
+    const auto ik_chunk = rand_f32(rng, static_cast<std::size_t>(kM) * kIdxD, 0.35f);
+
+    // Non-contiguous slot_rope_pos: 64 sinks [0..63], parked gap, then 5,000,000+ slots!
+    std::vector<std::int64_t> slot_rpos(static_cast<std::size_t>(kTotalCtx));
+    for (int p = 0; p < kTotalCtx; ++p) {
+      slot_rpos[static_cast<std::size_t>(p)] = (p < 64) ? static_cast<std::int64_t>(p) : (kHugePos + (p - 64));
+    }
+    const std::int64_t chunk_rope_0 = slot_rpos[static_cast<std::size_t>(kPosOff)];
+
+    DevVec<float> diqnw(iqnw), diknw(iknw), diq(iq_chunk), dik(ik_chunk);
+    DevVec<std::int64_t> dsrpos(slot_rpos);
+    DevVec<float> dbscores(static_cast<std::size_t>(kMaxBlocks));
+    const std::size_t work_floats = qsa_indexer_prefill_work_floats(kM, kMaxBlocks, kIdxH, kIdxD);
+    DevVec<float> dqsa_work(work_floats);
+    DevVec<std::int32_t> dsel_leg(static_cast<std::size_t>(kM) * kSparseW);
+    DevVec<std::int32_t> dsel_bat(static_cast<std::size_t>(kM) * kSparseW);
+
+    // 2a. BF16 idx_k_cache + non-contiguous slot_rope_pos_dev at 5M
+    {
+      DevVec<float> dik_hist_f32(ik_hist);
+      DevVec<__nv_bfloat16> dikc_leg(static_cast<std::size_t>(kTotalCtx) * kIdxD);
+      DevVec<__nv_bfloat16> dikc_bat(static_cast<std::size_t>(kTotalCtx) * kIdxD);
+      qwen4exp_f32_to_bf16_cuda(dik_hist_f32.p, dikc_leg.p, ik_hist.size(), stream);
+      qwen4exp_f32_to_bf16_cuda(dik_hist_f32.p, dikc_bat.p, ik_hist.size(), stream);
+
+      qsa_indexer_prefill_select_bf16_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, kTheta, kRot, kIdxH, kIdxD, kCr,
+                                           kTopK, kM, kPosOff, dikc_leg.p, dbscores.p, dsel_leg.p, kSparseW, stream,
+                                           chunk_rope_0, dsrpos.p, nullptr, 0);
+      qsa_indexer_prefill_select_bf16_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, kTheta, kRot, kIdxH, kIdxD, kCr,
+                                           kTopK, kM, kPosOff, dikc_bat.p, dbscores.p, dsel_bat.p, kSparseW, stream,
+                                           chunk_rope_0, dsrpos.p, dqsa_work.p, work_floats);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto h_leg = dsel_leg.to_host();
+      const auto h_bat = dsel_bat.to_host();
+      int idx_diffs = 0;
+      for (std::size_t i = 0; i < h_leg.size(); ++i) {
+        if (h_leg[i] != h_bat[i]) ++idx_diffs;
+      }
+      std::printf("  Batched QSA BF16 (M=%d, pos=%d, width=%d, 5M slot_rope_pos): index_diffs=%d\n", kM, kPosOff,
+                  kSparseW, idx_diffs);
+      CHECK(idx_diffs == 0);
+    }
+
+    // 2b. F32 idx_k_cache + contiguous huge rope_pos_offset
+    {
+      DevVec<float> dikc_leg(static_cast<std::size_t>(kTotalCtx) * kIdxD);
+      DevVec<float> dikc_bat(static_cast<std::size_t>(kTotalCtx) * kIdxD);
+      CUDA_CHECK(cudaMemcpyAsync(dikc_leg.p, ik_hist.data(), ik_hist.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                 stream));
+      CUDA_CHECK(cudaMemcpyAsync(dikc_bat.p, ik_hist.data(), ik_hist.size() * sizeof(float), cudaMemcpyHostToDevice,
+                                 stream));
+
+      qsa_indexer_prefill_select_f32_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, kTheta, kRot, kIdxH, kIdxD, kCr, kTopK,
+                                          kM, kPosOff, dikc_leg.p, dbscores.p, dsel_leg.p, kSparseW, stream, kHugePos,
+                                          nullptr, 0);
+      qsa_indexer_prefill_select_f32_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, kTheta, kRot, kIdxH, kIdxD, kCr, kTopK,
+                                          kM, kPosOff, dikc_bat.p, dbscores.p, dsel_bat.p, kSparseW, stream, kHugePos,
+                                          dqsa_work.p, work_floats);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto h_leg = dsel_leg.to_host();
+      const auto h_bat = dsel_bat.to_host();
+      int idx_diffs = 0;
+      for (std::size_t i = 0; i < h_leg.size(); ++i) {
+        if (h_leg[i] != h_bat[i]) ++idx_diffs;
+      }
+      std::printf("  Batched QSA F32  (M=%d, pos=%d, width=%d, 5M rope_pos):      index_diffs=%d\n", kM, kPosOff,
+                  kSparseW, idx_diffs);
+      CHECK(idx_diffs == 0);
+    }
+  }
+
+  // 3. Fast warp-per-head hd256 GQA prefill (M=32, num_heads=24, num_kv_heads=2, head_dim=256, causal & QSA-sparse)
+  //    vs single-step full_attn_qsa_step (baseline 256-thread decode kernel) and CPU reference!
+  {
+    constexpr int kM = 32, kNh = 24, kNkvh = 2, kHd = 256, kRot = 64;
+    constexpr int kCr = 4, kTopK = 16, kSparseW = kTopK + kCr - 1;  // 19 < 32: straddles causal + QSA-sparse!
+    constexpr int kIdxH = 4, kIdxD = 128;
+    constexpr float kTheta = 10000000.0f;
+
+    const auto qnw = rand_f32(rng, kHd, 1.0f), knw = rand_f32(rng, kHd, 1.0f);
+    const auto iqnw = rand_f32(rng, kIdxD, 1.0f), iknw = rand_f32(rng, kIdxD, 1.0f);
+    const auto qg = rand_f32(rng, static_cast<std::size_t>(kM) * kNh * 2 * kHd, 0.25f);
+    const auto kr = rand_f32(rng, static_cast<std::size_t>(kM) * kNkvh * kHd, 0.25f);
+    const auto vr = rand_f32(rng, static_cast<std::size_t>(kM) * kNkvh * kHd, 0.25f);
+    const auto iq = rand_f32(rng, static_cast<std::size_t>(kM) * kIdxH * kIdxD, 0.25f);
+    const auto ik = rand_f32(rng, static_cast<std::size_t>(kM) * kIdxD, 0.25f);
+
+    DevVec<float> dqnw(qnw), dknw(knw), diqnw(iqnw), diknw(iknw), dqg(qg), dkr(kr), dvr(vr), diq(iq), dik(ik);
+    DevVec<float> dq_sc(static_cast<std::size_t>(kM) * kNh * kHd), dg_sc(static_cast<std::size_t>(kM) * kNh * kHd);
+    DevVec<float> dbscores(kM);
+    const std::size_t qsa_wf = qsa_indexer_prefill_work_floats(kM, kM / kCr, kIdxH, kIdxD);
+    DevVec<float> dqsa_work(qsa_wf);
+    DevVec<std::int32_t> dsel_tab(static_cast<std::size_t>(kM) * kSparseW);
+
+    // 3a. FP32 KV causal + QSA-sparse vs CPU FP64-accumulated reference AND baseline single-step decode kernel!
+    {
+      DevVec<float> dkc_b(static_cast<std::size_t>(kM) * kNkvh * kHd),
+          dvc_b(static_cast<std::size_t>(kM) * kNkvh * kHd);
+      DevVec<float> dkc_s(static_cast<std::size_t>(kM) * kNkvh * kHd),
+          dvc_s(static_cast<std::size_t>(kM) * kNkvh * kHd);
+      DevVec<float> dikc(static_cast<std::size_t>(kM) * kIdxD);
+      DevVec<float> dout_causal(static_cast<std::size_t>(kM) * kNh * kHd);
+      DevVec<float> dout_sparse(static_cast<std::size_t>(kM) * kNh * kHd);
+      DevVec<float> dout_ref_causal(static_cast<std::size_t>(kM) * kNh * kHd);
+      DevVec<float> dout_ref_sparse(static_cast<std::size_t>(kM) * kNh * kHd);
+
+      // Causal (dense) hd256 prefill vs baseline single-step decode kernel + CPU oracle
+      full_attn_qsa_prefill_f32_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, kTheta, kNh, kNkvh, kHd, kRot, kM, 0,
+                                     nullptr, 0, 0, dkc_b.p, dvc_b.p, dq_sc.p, dg_sc.p, dout_causal.p, stream);
+      for (int t = 0; t < kM; ++t) {
+        full_attn_qsa_step_f32_cuda(dqg.p + static_cast<std::size_t>(t) * kNh * 2 * kHd,
+                                    dkr.p + static_cast<std::size_t>(t) * kNkvh * kHd,
+                                    dvr.p + static_cast<std::size_t>(t) * kNkvh * kHd, dqnw.p, dknw.p, 1e-6f, kTheta,
+                                    kNh, kNkvh, kHd, kRot, t, nullptr, 0, dkc_s.p, dvc_s.p, dq_sc.p, dg_sc.p,
+                                    dout_ref_causal.p + static_cast<std::size_t>(t) * kNh * kHd, stream);
+      }
+      // QSA-sparse hd256 prefill vs baseline single-step decode kernel
+      qsa_indexer_prefill_select_f32_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, kTheta, kRot, kIdxH, kIdxD, kCr, kTopK,
+                                          kM, 0, dikc.p, dbscores.p, dsel_tab.p, kSparseW, stream, -1, dqsa_work.p,
+                                          qsa_wf);
+      full_attn_qsa_prefill_f32_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, kTheta, kNh, kNkvh, kHd, kRot, kM, 0,
+                                     dsel_tab.p, kSparseW, kSparseW, dkc_b.p, dvc_b.p, dq_sc.p, dg_sc.p, dout_sparse.p,
+                                     stream);
+      for (int t = 0; t < kM; ++t) {
+        const bool sp = (t + 1 > kSparseW);
+        full_attn_qsa_step_f32_cuda(dqg.p + static_cast<std::size_t>(t) * kNh * 2 * kHd,
+                                    dkr.p + static_cast<std::size_t>(t) * kNkvh * kHd,
+                                    dvr.p + static_cast<std::size_t>(t) * kNkvh * kHd, dqnw.p, dknw.p, 1e-6f, kTheta,
+                                    kNh, kNkvh, kHd, kRot, t, sp ? (dsel_tab.p + t * kSparseW) : nullptr,
+                                    sp ? kSparseW : 0, dkc_s.p, dvc_s.p, dq_sc.p, dg_sc.p,
+                                    dout_ref_sparse.p + static_cast<std::size_t>(t) * kNh * kHd, stream);
+      }
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto h_causal = dout_causal.to_host();
+      const auto h_ref_c = dout_ref_causal.to_host();
+      const auto h_sparse = dout_sparse.to_host();
+      const auto h_ref_s = dout_ref_sparse.to_host();
+      const float diff_c = max_abs_diff(h_ref_c, h_causal);
+      const float diff_s = max_abs_diff(h_ref_s, h_sparse);
+
+      // Also verify last causal token against CPU FP64-accumulated full_attn_qsa_step_f32 oracle!
+      std::vector<float> k_cpu, v_cpu, o_cpu(static_cast<std::size_t>(kNh) * kHd);
+      for (int t = 0; t < kM; ++t) {
+        std::vector<int> dense_sel(static_cast<std::size_t>(t + 1));
+        std::iota(dense_sel.begin(), dense_sel.end(), 0);
+        full_attn_qsa_step_f32(
+            std::span<const float>(qg.data() + static_cast<std::size_t>(t) * kNh * 2 * kHd, kNh * 2 * kHd),
+            std::span<const float>(kr.data() + static_cast<std::size_t>(t) * kNkvh * kHd, kNkvh * kHd),
+            std::span<const float>(vr.data() + static_cast<std::size_t>(t) * kNkvh * kHd, kNkvh * kHd), qnw, knw, 1e-6f,
+            kTheta, kNh, kNkvh, kHd, kRot, t, dense_sel, k_cpu, v_cpu, o_cpu);
+      }
+      std::vector<float> gpu_last(h_causal.begin() + static_cast<std::size_t>(kM - 1) * kNh * kHd, h_causal.end());
+      const float diff_cpu = max_abs_diff(o_cpu, gpu_last);
+      std::printf("  Fast hd256 GQA F32  (M=%d, nh=%d, nkvh=%d): causal_diff=%.3e sparse_diff=%.3e cpu_ref=%.3e\n", kM,
+                  kNh, kNkvh, diff_c, diff_s, diff_cpu);
+      CHECK(diff_c < 1e-5f);
+      CHECK(diff_s < 1e-5f);
+      CHECK(diff_cpu < 1e-4f);
+    }
+
+    // 3b. BF16 KV causal + QSA-sparse + small-m (m=1, m=3) dispatch vs baseline single-step decode kernel!
+    {
+      DevVec<__nv_bfloat16> dkc_b(static_cast<std::size_t>(kM) * kNkvh * kHd),
+          dvc_b(static_cast<std::size_t>(kM) * kNkvh * kHd);
+      DevVec<__nv_bfloat16> dkc_s(static_cast<std::size_t>(kM) * kNkvh * kHd),
+          dvc_s(static_cast<std::size_t>(kM) * kNkvh * kHd);
+      DevVec<__nv_bfloat16> dikc(static_cast<std::size_t>(kM) * kIdxD);
+      DevVec<float> dout_sparse(static_cast<std::size_t>(kM) * kNh * kHd);
+      DevVec<float> dout_ref_sparse(static_cast<std::size_t>(kM) * kNh * kHd);
+      DevVec<float> dout_m1(static_cast<std::size_t>(kNh) * kHd);
+
+      qsa_indexer_prefill_select_bf16_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, kTheta, kRot, kIdxH, kIdxD, kCr,
+                                           kTopK, kM, 0, dikc.p, dbscores.p, dsel_tab.p, kSparseW, stream, -1, nullptr,
+                                           dqsa_work.p, qsa_wf);
+      full_attn_qsa_prefill_bf16_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, kTheta, kNh, kNkvh, kHd, kRot, kM, 0,
+                                      dsel_tab.p, kSparseW, kSparseW, dkc_b.p, dvc_b.p, dq_sc.p, dg_sc.p, dout_sparse.p,
+                                      stream);
+      for (int t = 0; t < kM; ++t) {
+        const bool sp = (t + 1 > kSparseW);
+        full_attn_qsa_step_bf16_cuda(dqg.p + static_cast<std::size_t>(t) * kNh * 2 * kHd,
+                                     dkr.p + static_cast<std::size_t>(t) * kNkvh * kHd,
+                                     dvr.p + static_cast<std::size_t>(t) * kNkvh * kHd, dqnw.p, dknw.p, 1e-6f, kTheta,
+                                     kNh, kNkvh, kHd, kRot, t, sp ? (dsel_tab.p + t * kSparseW) : nullptr,
+                                     sp ? kSparseW : 0, dkc_s.p, dvc_s.p, dq_sc.p, dg_sc.p,
+                                     dout_ref_sparse.p + static_cast<std::size_t>(t) * kNh * kHd, stream);
+      }
+      // Also exercise m=1 (1-warp/CTA) path on token t=kM-1 over existing cache
+      full_attn_qsa_prefill_bf16_cuda(dqg.p + static_cast<std::size_t>(kM - 1) * kNh * 2 * kHd,
+                                      dkr.p + static_cast<std::size_t>(kM - 1) * kNkvh * kHd,
+                                      dvr.p + static_cast<std::size_t>(kM - 1) * kNkvh * kHd, dqnw.p, dknw.p, 1e-6f,
+                                      kTheta, kNh, kNkvh, kHd, kRot, 1, kM - 1, dsel_tab.p + (kM - 1) * kSparseW,
+                                      kSparseW, kSparseW, dkc_b.p, dvc_b.p, dq_sc.p, dg_sc.p, dout_m1.p, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto h_sp = dout_sparse.to_host();
+      const auto h_rs = dout_ref_sparse.to_host();
+      const float diff_bf16 = max_abs_diff(h_rs, h_sp);
+      std::vector<float> h_rs_last(h_rs.begin() + static_cast<std::size_t>(kM - 1) * kNh * kHd, h_rs.end());
+      const float diff_m1 = max_abs_diff(h_rs_last, dout_m1.to_host());
+      std::printf("  Fast hd256 GQA BF16 (M=%d, nh=%d, nkvh=%d): sparse_diff=%.3e m1_diff=%.3e\n", kM, kNh, kNkvh,
+                  diff_bf16, diff_m1);
+      CHECK(diff_bf16 < 1e-5f);
+      CHECK(diff_m1 < 1e-5f);
+    }
+  }
+
+  // 4. Grouped Elastic MoE kTM=16 + float4 loads (M=64, top_k=10, E=64) vs ungrouped batched
+  {
+    constexpr int kM = 64, kTopK = 10, kE = 64, kH = 256, kFfe = 128;
+    std::vector<std::int32_t> h_exp(static_cast<std::size_t>(kM) * kTopK);
+    std::vector<float> h_w(static_cast<std::size_t>(kM) * kTopK);
+    std::uniform_real_distribution<float> wdist(0.05f, 0.35f);
+    std::uniform_int_distribution<int> warm_dist(4, 47);
+    for (int t = 0; t < kM; ++t) {
+      std::vector<int> chosen;
+      chosen.reserve(kTopK);
+      if (t < 49) chosen.push_back(0);      // 49 tokens -> 3 full kTM=16 tiles + 1-token tail
+      if (t < 32) chosen.push_back(1);      // 32 tokens -> 2 exact kTM=16 tiles
+      if (t % 2 == 0) chosen.push_back(2);  // 32 tokens -> 2 exact kTM=16 tiles
+      if (t < 17) chosen.push_back(3);      // 17 tokens -> 1 full kTM=16 tile + 1-token tail
+      while (static_cast<int>(chosen.size()) < kTopK) {
+        const int cand = warm_dist(rng);
+        if (std::find(chosen.begin(), chosen.end(), cand) == chosen.end()) chosen.push_back(cand);
+      }
+      float wsum = 0.0f;
+      for (int k = 0; k < kTopK; ++k) {
+        h_exp[static_cast<std::size_t>(t) * kTopK + k] = chosen[static_cast<std::size_t>(k)];
+        h_w[static_cast<std::size_t>(t) * kTopK + k] = wdist(rng);
+        wsum += h_w[static_cast<std::size_t>(t) * kTopK + k];
+      }
+      for (int k = 0; k < kTopK; ++k) h_w[static_cast<std::size_t>(t) * kTopK + k] /= wsum;
+    }
+    const auto h_x = rand_f32(rng, static_cast<std::size_t>(kM) * kH, 0.3f);
+    std::vector<float> h_s2(kE, 0.07f);
+    DevVec<std::int32_t> dexp(h_exp), doffsets(kE + 1), dsorted(kM * kTopK);
+    DevVec<float> dw(h_w), dx(h_x), ds2(h_s2);
+    DevVec<float> dact_ref(static_cast<std::size_t>(kM) * kTopK * kFfe),
+        dact_grp(static_cast<std::size_t>(kM) * kTopK * kFfe);
+    DevVec<float> ddown_out(static_cast<std::size_t>(kM) * kTopK * kH);
+    DevVec<float> dout_ref(static_cast<std::size_t>(kM) * kH), dout_grp(static_cast<std::size_t>(kM) * kH);
+
+    std::uniform_int_distribution<int> bd(0, 255), de(2, 9), dm(0, 7);
+    auto rand_u8 = [&](std::size_t n) {
+      std::vector<std::uint8_t> v(n);
+      for (auto& b : v) b = static_cast<std::uint8_t>(bd(rng));
+      return v;
+    };
+    auto rand_e4m3 = [&](std::size_t n) {
+      std::vector<std::uint8_t> v(n);
+      for (auto& b : v) b = static_cast<std::uint8_t>((de(rng) << 3) | dm(rng));
+      return v;
+    };
+    auto code_stride = [](ElasticWeightFormat fmt, int out_f, int in_f) -> std::size_t {
+      if (fmt == ElasticWeightFormat::Nvfp4) return static_cast<std::size_t>(out_f) * (in_f / 2);
+      if (fmt == ElasticWeightFormat::Atlas3) return static_cast<std::size_t>(out_f) * (in_f * 3 / 8);
+      return static_cast<std::size_t>(out_f) * (in_f / 4);
+    };
+    struct Combo {
+      const char* name;
+      ElasticWeightFormat g, u, d;
+    };
+    const Combo combos[] = {
+        {"NVFP4/NVFP4/NVFP4", ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Nvfp4},
+        {"ATLAS3/ATLAS3/ATLAS3", ElasticWeightFormat::Atlas3, ElasticWeightFormat::Atlas3, ElasticWeightFormat::Atlas3},
+        {"ATLAS2/ATLAS2/ATLAS2", ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas2},
+        {"NVFP4/ATLAS2/ATLAS3", ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas3},
+    };
+    for (const auto& cb : combos) {
+      const std::size_t gc_s = code_stride(cb.g, kFfe, kH), uc_s = code_stride(cb.u, kFfe, kH),
+                        dc_s = code_stride(cb.d, kH, kFfe);
+      const std::size_t gs_s = static_cast<std::size_t>(kFfe) * (kH / 16),
+                        us_s = static_cast<std::size_t>(kFfe) * (kH / 16),
+                        ds_s = static_cast<std::size_t>(kH) * (kFfe / 16);
+      DevVec<std::uint8_t> dgc(rand_u8(kE * gc_s)), dgs(rand_e4m3(kE * gs_s));
+      DevVec<std::uint8_t> duc(rand_u8(kE * uc_s)), dus(rand_e4m3(kE * us_s));
+      DevVec<std::uint8_t> ddc(rand_u8(kE * dc_s)), dds(rand_e4m3(kE * ds_s));
+
+      elastic_moe_gate_up_swiglu_topk_batched_f32_cuda(cb.g, dgc.p, dgs.p, ds2.p, gc_s, gs_s, cb.u, duc.p, dus.p, ds2.p,
+                                                       uc_s, us_s, dexp.p, dx.p, dact_ref.p, kM, kTopK, kE, kFfe, kH,
+                                                       stream);
+      elastic_moe_down_reduce_topk_batched_f32_cuda(cb.d, ddc.p, dds.p, ds2.p, dc_s, ds_s, dexp.p, dw.p, dact_ref.p,
+                                                    dout_ref.p, kM, kTopK, kE, kH, kFfe, stream);
+      moe_group_tokens_by_expert_cuda(dexp.p, kM, kTopK, kE, doffsets.p, dsorted.p, stream);
+      elastic_moe_gate_up_swiglu_grouped_f32_cuda(cb.g, dgc.p, dgs.p, ds2.p, gc_s, gs_s, cb.u, duc.p, dus.p, ds2.p,
+                                                  uc_s, us_s, doffsets.p, dsorted.p, dx.p, dact_grp.p, kTopK, kE, kFfe,
+                                                  kH, stream);
+      elastic_moe_down_grouped_f32_cuda(cb.d, ddc.p, dds.p, ds2.p, dc_s, ds_s, doffsets.p, dsorted.p, dact_grp.p,
+                                        ddown_out.p, kE, kH, kFfe, stream);
+      moe_weighted_reduce_topk_f32_cuda(dexp.p, dw.p, ddown_out.p, dout_grp.p, kM, kTopK, kE, kH, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const float act_d = max_abs_diff(dact_ref.to_host(), dact_grp.to_host());
+      const float out_d = max_abs_diff(dout_ref.to_host(), dout_grp.to_host());
+      std::printf("  Grouped MoE kTM=16 (M=%d) %-20s: act_diff=%.3e out_diff=%.3e\n", kM, cb.name, act_d, out_d);
+      CHECK(act_d <= 1e-6f);
+      CHECK(out_d <= 1e-6f);
+    }
+  }
+
+  // 4b. TensorCore WMMA BF16-dequant Grouped Elastic MoE parity (all 4 format triples):
+  //     - Ragged M=64, E=64, top_k=10, H=256, ff_e=128 (exercises tile_m <16, =16, 17..31, =32, >32, and empty experts)
+  //     - Boundary N % 64 != 0 shape (M=40, E=16, top_k=4, H=160, ff_e=80)
+  //     - Production qwen4exp shape (M=1024, top_k=10, E=512, H=2560, ff_e=640)
+  {
+    auto fill_rand_u8_fast = [](std::vector<std::uint8_t>& v, std::uint64_t seed) {
+      std::uint64_t s = seed ? seed : 0x9e3779b97f4a7c15ull;
+      auto next64 = [&]() {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        return s * 0x2545f4914f6cdd1dull;
+      };
+      const std::size_t n8 = v.size() / 8;
+      auto* p64 = reinterpret_cast<std::uint64_t*>(v.data());
+      for (std::size_t i = 0; i < n8; ++i) p64[i] = next64();
+      for (std::size_t i = n8 * 8; i < v.size(); ++i) v[i] = static_cast<std::uint8_t>(next64() & 0xffu);
+    };
+    auto fill_rand_e4m3_fast = [](std::vector<std::uint8_t>& v, std::uint64_t seed) {
+      std::uint64_t s = seed ? seed : 0xd1b54a32d192ed03ull;
+      auto next64 = [&]() {
+        s ^= s >> 12;
+        s ^= s << 25;
+        s ^= s >> 27;
+        return s * 0x2545f4914f6cdd1dull;
+      };
+      // Positive E4M3FN scales in exponent [2..9] (0x10..0x4f, safe finite dynamic range).
+      const std::size_t n = v.size();
+      std::size_t i = 0;
+      for (; i + 8 <= n; i += 8) {
+        std::uint64_t r = next64();
+        for (int j = 0; j < 8; ++j) {
+          const std::uint8_t b = static_cast<std::uint8_t>((r >> (8 * j)) & 0x3fu);
+          v[i + static_cast<std::size_t>(j)] = static_cast<std::uint8_t>(0x10u + b);
+        }
+      }
+      for (; i < n; ++i) v[i] = static_cast<std::uint8_t>(0x10u + (next64() & 0x3fu));
+    };
+    auto code_stride = [](ElasticWeightFormat fmt, int out_f, int in_f) -> std::size_t {
+      if (fmt == ElasticWeightFormat::Nvfp4) return static_cast<std::size_t>(out_f) * (in_f / 2);
+      if (fmt == ElasticWeightFormat::Atlas3) return static_cast<std::size_t>(out_f) * (in_f * 3 / 8);
+      return static_cast<std::size_t>(out_f) * (in_f / 4);
+    };
+    auto rel_err_checked = [](const std::vector<float>& ref, const std::vector<float>& got, float& max_abs_out) {
+      CHECK(!ref.empty() && ref.size() == got.size());
+      float max_abs = 0.0f;
+      float ref_max = 1e-6f;
+      for (std::size_t i = 0; i < ref.size(); ++i) {
+        CHECK(std::isfinite(ref[i]) && std::isfinite(got[i]));
+        max_abs = std::max(max_abs, std::fabs(ref[i] - got[i]));
+        ref_max = std::max(ref_max, std::fabs(ref[i]));
+      }
+      max_abs_out = max_abs;
+      return max_abs / ref_max;
+    };
+    struct TcCombo {
+      const char* name;
+      ElasticWeightFormat g, u, d;
+    };
+    const TcCombo combos[] = {
+        {"NVFP4/NVFP4/NVFP4", ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Nvfp4},
+        {"ATLAS3/ATLAS3/ATLAS3", ElasticWeightFormat::Atlas3, ElasticWeightFormat::Atlas3, ElasticWeightFormat::Atlas3},
+        {"ATLAS2/ATLAS2/ATLAS2", ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas2},
+        {"NVFP4/ATLAS2/ATLAS3", ElasticWeightFormat::Nvfp4, ElasticWeightFormat::Atlas2, ElasticWeightFormat::Atlas3},
+    };
+
+    auto run_tc_parity_case = [&](const char* tag, int kM, int kTopK, int kE, int kH, int kFfe,
+                                  const std::vector<std::int32_t>& h_exp, const std::vector<float>& h_w,
+                                  std::uint64_t seed_base) {
+      const auto h_x = rand_f32(rng, static_cast<std::size_t>(kM) * kH, 0.25f);
+      std::vector<float> h_s2(static_cast<std::size_t>(kE));
+      for (int e = 0; e < kE; ++e) h_s2[static_cast<std::size_t>(e)] = 0.02f + 0.0003f * static_cast<float>(e % 64);
+
+      DevVec<std::int32_t> dexp(h_exp), doffsets(static_cast<std::size_t>(kE) + 1),
+          dsorted(static_cast<std::size_t>(kM) * kTopK);
+      DevVec<float> dw(h_w), dx(h_x), ds2(h_s2);
+      DevVec<float> dact_ref(static_cast<std::size_t>(kM) * kTopK * kFfe);
+      DevVec<float> dact_tc(static_cast<std::size_t>(kM) * kTopK * kFfe);
+      DevVec<float> ddown_ref(static_cast<std::size_t>(kM) * kTopK * kH);
+      DevVec<float> ddown_tc(static_cast<std::size_t>(kM) * kTopK * kH);
+      DevVec<float> dout_ref(static_cast<std::size_t>(kM) * kH);
+      DevVec<float> dout_tc(static_cast<std::size_t>(kM) * kH);
+
+      moe_group_tokens_by_expert_cuda(dexp.p, kM, kTopK, kE, doffsets.p, dsorted.p, stream);
+
+      std::uint64_t cseed = seed_base;
+      for (const auto& cb : combos) {
+        const std::size_t gc_s = code_stride(cb.g, kFfe, kH);
+        const std::size_t uc_s = code_stride(cb.u, kFfe, kH);
+        const std::size_t dc_s = code_stride(cb.d, kH, kFfe);
+        const std::size_t gs_s = static_cast<std::size_t>(kFfe) * (kH / 16);
+        const std::size_t us_s = static_cast<std::size_t>(kFfe) * (kH / 16);
+        const std::size_t ds_s = static_cast<std::size_t>(kH) * (kFfe / 16);
+
+        std::vector<std::uint8_t> hgc(static_cast<std::size_t>(kE) * gc_s);
+        std::vector<std::uint8_t> hgs(static_cast<std::size_t>(kE) * gs_s);
+        std::vector<std::uint8_t> huc(static_cast<std::size_t>(kE) * uc_s);
+        std::vector<std::uint8_t> hus(static_cast<std::size_t>(kE) * us_s);
+        std::vector<std::uint8_t> hdc(static_cast<std::size_t>(kE) * dc_s);
+        std::vector<std::uint8_t> hds(static_cast<std::size_t>(kE) * ds_s);
+        fill_rand_u8_fast(hgc, cseed + 1);
+        fill_rand_e4m3_fast(hgs, cseed + 2);
+        fill_rand_u8_fast(huc, cseed + 3);
+        fill_rand_e4m3_fast(hus, cseed + 4);
+        fill_rand_u8_fast(hdc, cseed + 5);
+        fill_rand_e4m3_fast(hds, cseed + 6);
+        cseed += 17;
+
+        DevVec<std::uint8_t> dgc(hgc), dgs(hgs), duc(huc), dus(hus), ddc(hdc), dds(hds);
+
+        // FP32 exact grouped reference
+        elastic_moe_gate_up_swiglu_grouped_f32_cuda(cb.g, dgc.p, dgs.p, ds2.p, gc_s, gs_s, cb.u, duc.p, dus.p, ds2.p,
+                                                    uc_s, us_s, doffsets.p, dsorted.p, dx.p, dact_ref.p, kTopK, kE,
+                                                    kFfe, kH, stream);
+        elastic_moe_down_grouped_f32_cuda(cb.d, ddc.p, dds.p, ds2.p, dc_s, ds_s, doffsets.p, dsorted.p, dact_ref.p,
+                                          ddown_ref.p, kE, kH, kFfe, stream);
+        moe_weighted_reduce_topk_f32_cuda(dexp.p, dw.p, ddown_ref.p, dout_ref.p, kM, kTopK, kE, kH, stream);
+
+        // TensorCore WMMA BF16-dequant grouped path
+        elastic_moe_gate_up_swiglu_grouped_tc_f32_cuda(cb.g, dgc.p, dgs.p, ds2.p, gc_s, gs_s, cb.u, duc.p, dus.p, ds2.p,
+                                                       uc_s, us_s, doffsets.p, dsorted.p, dx.p, dact_tc.p, kTopK, kE,
+                                                       kFfe, kH, stream);
+        elastic_moe_down_grouped_tc_f32_cuda(cb.d, ddc.p, dds.p, ds2.p, dc_s, ds_s, doffsets.p, dsorted.p, dact_tc.p,
+                                             ddown_tc.p, kE, kH, kFfe, stream);
+        moe_weighted_reduce_topk_f32_cuda(dexp.p, dw.p, ddown_tc.p, dout_tc.p, kM, kTopK, kE, kH, stream);
+
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        float act_abs = 0.0f, out_abs = 0.0f;
+        const float act_rel = rel_err_checked(dact_ref.to_host(), dact_tc.to_host(), act_abs);
+        const float out_rel = rel_err_checked(dout_ref.to_host(), dout_tc.to_host(), out_abs);
+        std::printf("  TC WMMA MoE [%s] %-20s: act_rel=%.5f (abs=%.3e) out_rel=%.5f (abs=%.3e)\n", tag, cb.name,
+                    act_rel, act_abs, out_rel, out_abs);
+        CHECK(act_rel <= 0.015f);
+        CHECK(out_rel <= 0.015f);
+      }
+    };
+
+    // Case 1: Ragged M=64, top_k=10, E=64, H=256, ff_e=128
+    // Covers tile_m <16 (e=4: 7), =16 (e=3: 16), 17..31 (e=2: 23), =32 (e=1: 32), >32 (e=0: 49), and empty experts (48..63)!
+    {
+      constexpr int kM = 64, kTopK = 10, kE = 64, kH = 256, kFfe = 128;
+      std::vector<std::int32_t> h_exp(static_cast<std::size_t>(kM) * kTopK);
+      std::vector<float> h_w(static_cast<std::size_t>(kM) * kTopK);
+      std::uniform_real_distribution<float> wdist(0.05f, 0.35f);
+      std::uniform_int_distribution<int> warm_dist(5, 47);
+      for (int t = 0; t < kM; ++t) {
+        std::vector<int> chosen;
+        chosen.reserve(kTopK);
+        if (t < 49) chosen.push_back(0);  // 49 tokens -> BM=32 + 17 (>32, 2nd tile has has_m1=true)
+        if (t < 32) chosen.push_back(1);  // 32 tokens -> exact BM=32
+        if (t < 23) chosen.push_back(2);  // 23 tokens -> 17..31 (1 tile, has_m1=true)
+        if (t < 16) chosen.push_back(3);  // 16 tokens -> exact 16 (has_m1=false)
+        if (t < 7) chosen.push_back(4);   // 7 tokens  -> <16 (has_m1=false)
+        while (static_cast<int>(chosen.size()) < kTopK) {
+          const int cand = warm_dist(rng);
+          if (std::find(chosen.begin(), chosen.end(), cand) == chosen.end()) chosen.push_back(cand);
+        }
+        float wsum = 0.0f;
+        for (int k = 0; k < kTopK; ++k) {
+          h_exp[static_cast<std::size_t>(t) * kTopK + k] = chosen[static_cast<std::size_t>(k)];
+          h_w[static_cast<std::size_t>(t) * kTopK + k] = wdist(rng);
+          wsum += h_w[static_cast<std::size_t>(t) * kTopK + k];
+        }
+        for (int k = 0; k < kTopK; ++k) h_w[static_cast<std::size_t>(t) * kTopK + k] /= wsum;
+      }
+      run_tc_parity_case("M=64 ragged", kM, kTopK, kE, kH, kFfe, h_exp, h_w, 1001ull);
+    }
+
+    // Case 2: Non-64-multiple boundary tile (H=160, ff_e=80 -> N % 64 != 0, N % 16 == 0, K % 32 == 0)
+    {
+      constexpr int kM = 40, kTopK = 4, kE = 16, kH = 160, kFfe = 80;
+      std::vector<std::int32_t> h_exp(static_cast<std::size_t>(kM) * kTopK);
+      std::vector<float> h_w(static_cast<std::size_t>(kM) * kTopK);
+      std::uniform_real_distribution<float> wdist(0.1f, 0.4f);
+      std::uniform_int_distribution<int> edist(2, 11);
+      for (int t = 0; t < kM; ++t) {
+        std::vector<int> chosen;
+        if (t < 35) chosen.push_back(0);
+        if (t < 19) chosen.push_back(1);
+        while (static_cast<int>(chosen.size()) < kTopK) {
+          const int cand = edist(rng);
+          if (std::find(chosen.begin(), chosen.end(), cand) == chosen.end()) chosen.push_back(cand);
+        }
+        float wsum = 0.0f;
+        for (int k = 0; k < kTopK; ++k) {
+          h_exp[static_cast<std::size_t>(t) * kTopK + k] = chosen[static_cast<std::size_t>(k)];
+          h_w[static_cast<std::size_t>(t) * kTopK + k] = wdist(rng);
+          wsum += h_w[static_cast<std::size_t>(t) * kTopK + k];
+        }
+        for (int k = 0; k < kTopK; ++k) h_w[static_cast<std::size_t>(t) * kTopK + k] /= wsum;
+      }
+      run_tc_parity_case("M=40 N%64!=0", kM, kTopK, kE, kH, kFfe, h_exp, h_w, 2002ull);
+    }
+
+    // Case 3: Production qwen4exp shape M=1024, top_k=10, E=512, H=2560, ff_e=640 (all 4 format triples!)
+    {
+      constexpr int kM = 1024, kTopK = 10, kE = 512, kH = 2560, kFfe = 640;
+      std::vector<std::int32_t> h_exp(static_cast<std::size_t>(kM) * kTopK);
+      std::vector<float> h_w(static_cast<std::size_t>(kM) * kTopK);
+      std::uniform_real_distribution<float> wdist(0.05f, 0.25f);
+      std::uniform_int_distribution<int> edist(0, kE - 1);
+      for (int t = 0; t < kM; ++t) {
+        float wsum = 0.0f;
+        for (int k = 0; k < kTopK; ++k) {
+          int cand = (t < 80 && k == 0) ? 0 : edist(rng);
+          // Avoid duplicate expert within the same token's top-k.
+          bool dup = true;
+          while (dup) {
+            dup = false;
+            for (int j = 0; j < k; ++j) {
+              if (h_exp[static_cast<std::size_t>(t) * kTopK + j] == cand) {
+                dup = true;
+                cand = (cand + 1) % kE;
+                break;
+              }
+            }
+          }
+          h_exp[static_cast<std::size_t>(t) * kTopK + k] = cand;
+          h_w[static_cast<std::size_t>(t) * kTopK + k] = wdist(rng);
+          wsum += h_w[static_cast<std::size_t>(t) * kTopK + k];
+        }
+        for (int k = 0; k < kTopK; ++k) h_w[static_cast<std::size_t>(t) * kTopK + k] /= wsum;
+      }
+      run_tc_parity_case("M=1024 prod", kM, kTopK, kE, kH, kFfe, h_exp, h_w, 3003ull);
+    }
+  }
+
+  // 5. Production-geometry micro-kernel timing (M=256 on active GPU)
+  {
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    auto time_ms = [&](auto&& fn, int iters) -> float {
+      fn();
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      CUDA_CHECK(cudaEventRecord(ev0, stream));
+      for (int i = 0; i < iters; ++i) fn();
+      CUDA_CHECK(cudaEventRecord(ev1, stream));
+      CUDA_CHECK(cudaEventSynchronize(ev1));
+      float ms = 0.0f;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+      return ms / static_cast<float>(iters);
+    };
+
+    constexpr int kBM = 256;
+    // 5a. GDN SMEM prefill vs 256x step (vh=48, kh=16, hd=128)
+    {
+      constexpr int kKh = 16, kVh = 48, kHd = 128, kCk = 4;
+      const int cdim = 2 * kKh * kHd + kVh * kHd, vdim = kVh * kHd;
+      DevVec<float> dqkv(static_cast<std::size_t>(kBM) * cdim), dz(static_cast<std::size_t>(kBM) * vdim);
+      DevVec<float> dal(static_cast<std::size_t>(kBM) * kVh), dbe(static_cast<std::size_t>(kBM) * kVh);
+      DevVec<float> dwc(static_cast<std::size_t>(cdim) * kCk), ddtb(kVh), da(kVh), dnw(kHd);
+      DevVec<float> dcst(static_cast<std::size_t>(kCk) * cdim), drst(static_cast<std::size_t>(kVh) * kHd * kHd);
+      DevVec<float> dtmp(static_cast<std::size_t>(kBM) * cdim), dout(static_cast<std::size_t>(kBM) * vdim);
+      CUDA_CHECK(cudaMemsetAsync(dqkv.p, 0, dqkv.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dz.p, 0, dz.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dal.p, 0, dal.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dbe.p, 0, dbe.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dwc.p, 0, dwc.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(ddtb.p, 0, ddtb.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(da.p, 0, da.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dnw.p, 0, dnw.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dcst.p, 0, dcst.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(drst.p, 0, drst.n * sizeof(float), stream));
+      const float gdn_smem_ms = time_ms(
+          [&]() {
+            gdn_prefill_sigmoid_f32_cuda(dqkv.p, dz.p, dal.p, dbe.p, dwc.p, ddtb.p, da.p, dnw.p, 1e-6f, kBM, kCk, kKh,
+                                         kVh, kHd, dcst.p, drst.p, dtmp.p, dout.p, stream);
+          },
+          5);
+      const float gdn_step_ms = time_ms(
+          [&]() {
+            for (int t = 0; t < kBM; ++t) {
+              gdn_step_sigmoid_f32_cuda(dqkv.p + static_cast<std::size_t>(t) * cdim,
+                                        dz.p + static_cast<std::size_t>(t) * vdim, dal.p + t * kVh, dbe.p + t * kVh,
+                                        dwc.p, ddtb.p, da.p, dnw.p, 1e-6f, kCk, kKh, kVh, kHd, dcst.p, drst.p, dtmp.p,
+                                        dout.p + static_cast<std::size_t>(t) * vdim, stream);
+            }
+          },
+          2);
+      std::printf("  [bench M=256] GDN (vh=48,hd=128): smem=%.3f ms vs step=%.3f ms (%.2fx)\n", gdn_smem_ms, gdn_step_ms,
+                  gdn_step_ms / std::max(gdn_smem_ms, 1e-6f));
+    }
+
+    // 5b. QSA BF16 batched vs legacy per-token (idx_h=4, idx_d=128, pos_offset=16384 -> 4160 blocks)
+    {
+      constexpr int kPosOff = 16384, kCr = 4, kTopK = 2048, kSparseW = kTopK + kCr - 1;
+      constexpr int kIdxH = 4, kIdxD = 128, kRot = 64;
+      const int total_ctx = kPosOff + kBM;
+      const int max_blk = total_ctx / kCr;
+      DevVec<float> diq(static_cast<std::size_t>(kBM) * kIdxH * kIdxD), dik(static_cast<std::size_t>(kBM) * kIdxD);
+      DevVec<float> diqnw(kIdxD), diknw(kIdxD), dbscores(max_blk);
+      DevVec<__nv_bfloat16> dikc(static_cast<std::size_t>(total_ctx) * kIdxD);
+      DevVec<std::int32_t> dsel(static_cast<std::size_t>(kBM) * kSparseW);
+      const std::size_t wf = qsa_indexer_prefill_work_floats(kBM, max_blk, kIdxH, kIdxD);
+      DevVec<float> dwork(wf);
+      CUDA_CHECK(cudaMemsetAsync(diq.p, 0, diq.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dik.p, 0, dik.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(diqnw.p, 0, diqnw.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(diknw.p, 0, diknw.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dikc.p, 0, dikc.n * sizeof(__nv_bfloat16), stream));
+      const float qsa_bat_ms = time_ms(
+          [&]() {
+            qsa_indexer_prefill_select_bf16_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, 1e7f, kRot, kIdxH, kIdxD, kCr,
+                                                 kTopK, kBM, kPosOff, dikc.p, dbscores.p, dsel.p, kSparseW, stream, -1,
+                                                 nullptr, dwork.p, wf);
+          },
+          5);
+      const float qsa_leg_ms = time_ms(
+          [&]() {
+            qsa_indexer_prefill_select_bf16_cuda(diq.p, dik.p, diqnw.p, diknw.p, 1e-6f, 1e7f, kRot, kIdxH, kIdxD, kCr,
+                                                 kTopK, kBM, kPosOff, dikc.p, dbscores.p, dsel.p, kSparseW, stream, -1,
+                                                 nullptr, nullptr, 0);
+          },
+          2);
+      std::printf("  [bench M=256] QSA BF16 (ctx=16K,w=2051): batched=%.3f ms vs legacy=%.3f ms (%.2fx)\n", qsa_bat_ms,
+                  qsa_leg_ms, qsa_leg_ms / std::max(qsa_bat_ms, 1e-6f));
+    }
+
+    // 5c. Fast hd256 GQA BF16 (nh=24, nkvh=2, hd=256, n_sel=2051)
+    {
+      constexpr int kNh = 24, kNkvh = 2, kHd = 256, kRot = 64, kSparseW = 2051, kPosOff = 4096;
+      const int total_ctx = kPosOff + kBM;
+      std::vector<std::int32_t> hsel(static_cast<std::size_t>(kBM) * kSparseW);
+      for (int t = 0; t < kBM; ++t) {
+        for (int j = 0; j < kSparseW; ++j) hsel[static_cast<std::size_t>(t) * kSparseW + j] = j * 2;
+      }
+      DevVec<std::int32_t> dsel(hsel);
+      DevVec<float> dqg(static_cast<std::size_t>(kBM) * kNh * 2 * kHd);
+      DevVec<float> dkr(static_cast<std::size_t>(kBM) * kNkvh * kHd), dvr(static_cast<std::size_t>(kBM) * kNkvh * kHd);
+      DevVec<float> dqnw(kHd), dknw(kHd), dqs(static_cast<std::size_t>(kBM) * kNh * kHd),
+          dgs(static_cast<std::size_t>(kBM) * kNh * kHd), dout(static_cast<std::size_t>(kBM) * kNh * kHd);
+      DevVec<__nv_bfloat16> dkc(static_cast<std::size_t>(total_ctx) * kNkvh * kHd),
+          dvc(static_cast<std::size_t>(total_ctx) * kNkvh * kHd);
+      CUDA_CHECK(cudaMemsetAsync(dqg.p, 0, dqg.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dkr.p, 0, dkr.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dvr.p, 0, dvr.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dqnw.p, 0, dqnw.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dknw.p, 0, dknw.n * sizeof(float), stream));
+      CUDA_CHECK(cudaMemsetAsync(dkc.p, 0, dkc.n * sizeof(__nv_bfloat16), stream));
+      CUDA_CHECK(cudaMemsetAsync(dvc.p, 0, dvc.n * sizeof(__nv_bfloat16), stream));
+      const float gqa_ms = time_ms(
+          [&]() {
+            full_attn_qsa_prefill_bf16_cuda(dqg.p, dkr.p, dvr.p, dqnw.p, dknw.p, 1e-6f, 1e7f, kNh, kNkvh, kHd, kRot,
+                                            kBM, kPosOff, dsel.p, kSparseW, kSparseW, dkc.p, dvc.p, dqs.p, dgs.p,
+                                            dout.p, stream);
+          },
+          5);
+      std::printf("  [bench M=256] Fast hd256 GQA BF16 (nh=24,nkvh=2,w=2051): %.3f ms\n", gqa_ms);
+    }
+
+    // 5d. Grouped Elastic MoE micro-benchmarks: ungrouped vs FP32 grouped kTM=16 vs TC WMMA grouped
+    //     at BOTH M=256 AND production M=1024 (E=512, top_k=10, H=2560, ff_e=640, NVFP4) + sub-kernel breakdown!
+    {
+      constexpr int kE = 512, kTopK = 10, kH = 2560, kFfe = 640;
+      const std::size_t gc_s = static_cast<std::size_t>(kFfe) * (kH / 2);
+      const std::size_t gs_s = static_cast<std::size_t>(kFfe) * (kH / 16);
+      const std::size_t dc_s = static_cast<std::size_t>(kH) * (kFfe / 2);
+      const std::size_t ds_s = static_cast<std::size_t>(kH) * (kFfe / 16);
+      DevVec<float> ds2(std::vector<float>(kE, 0.05f));
+      DevVec<std::uint8_t> dgc(static_cast<std::size_t>(kE) * gc_s), dgs(static_cast<std::size_t>(kE) * gs_s);
+      DevVec<std::uint8_t> duc(static_cast<std::size_t>(kE) * gc_s), dus(static_cast<std::size_t>(kE) * gs_s);
+      DevVec<std::uint8_t> ddc(static_cast<std::size_t>(kE) * dc_s), dds(static_cast<std::size_t>(kE) * ds_s);
+      CUDA_CHECK(cudaMemsetAsync(dgc.p, 0x33, dgc.n, stream));
+      CUDA_CHECK(cudaMemsetAsync(dgs.p, 0x38, dgs.n, stream));
+      CUDA_CHECK(cudaMemsetAsync(duc.p, 0x33, duc.n, stream));
+      CUDA_CHECK(cudaMemsetAsync(dus.p, 0x38, dus.n, stream));
+      CUDA_CHECK(cudaMemsetAsync(ddc.p, 0x33, ddc.n, stream));
+      CUDA_CHECK(cudaMemsetAsync(dds.p, 0x38, dds.n, stream));
+      DevVec<std::int32_t> doff(kE + 1);
+
+      for (int bm : {256, 1024}) {
+        std::vector<std::int32_t> hexp(static_cast<std::size_t>(bm) * kTopK);
+        std::vector<float> hw(static_cast<std::size_t>(bm) * kTopK, 0.1f);
+        std::uniform_int_distribution<int> ed(0, kE - 1);
+        for (auto& e : hexp) e = ed(rng);
+        DevVec<std::int32_t> dexp(hexp), dsorted(static_cast<std::size_t>(bm) * kTopK);
+        DevVec<float> dw(hw), dx(static_cast<std::size_t>(bm) * kH);
+        DevVec<float> dact(static_cast<std::size_t>(bm) * kTopK * kFfe);
+        DevVec<float> ddown(static_cast<std::size_t>(bm) * kTopK * kH), dout(static_cast<std::size_t>(bm) * kH);
+        CUDA_CHECK(cudaMemsetAsync(dx.p, 0, dx.n * sizeof(float), stream));
+
+        const int tc_iters = (bm == 1024) ? 5 : 8;
+        const int grp_iters = (bm == 1024) ? 3 : 5;
+        const int ung_iters = (bm == 1024) ? 2 : 3;
+
+        const float moe_tc_ms = time_ms(
+            [&]() {
+              moe_group_tokens_by_expert_cuda(dexp.p, bm, kTopK, kE, doff.p, dsorted.p, stream);
+              elastic_moe_gate_up_swiglu_grouped_tc_f32_cuda(
+                  ElasticWeightFormat::Nvfp4, dgc.p, dgs.p, ds2.p, gc_s, gs_s, ElasticWeightFormat::Nvfp4, duc.p, dus.p,
+                  ds2.p, gc_s, gs_s, doff.p, dsorted.p, dx.p, dact.p, kTopK, kE, kFfe, kH, stream);
+              elastic_moe_down_grouped_tc_f32_cuda(ElasticWeightFormat::Nvfp4, ddc.p, dds.p, ds2.p, dc_s, ds_s, doff.p,
+                                                   dsorted.p, dact.p, ddown.p, kE, kH, kFfe, stream);
+              moe_weighted_reduce_topk_f32_cuda(dexp.p, dw.p, ddown.p, dout.p, bm, kTopK, kE, kH, stream);
+            },
+            tc_iters);
+        const float grp_sort_ms = time_ms(
+            [&]() { moe_group_tokens_by_expert_cuda(dexp.p, bm, kTopK, kE, doff.p, dsorted.p, stream); }, 10);
+        const float tc_gu_ms = time_ms(
+            [&]() {
+              elastic_moe_gate_up_swiglu_grouped_tc_f32_cuda(
+                  ElasticWeightFormat::Nvfp4, dgc.p, dgs.p, ds2.p, gc_s, gs_s, ElasticWeightFormat::Nvfp4, duc.p, dus.p,
+                  ds2.p, gc_s, gs_s, doff.p, dsorted.p, dx.p, dact.p, kTopK, kE, kFfe, kH, stream);
+            },
+            tc_iters);
+        const float tc_dn_ms = time_ms(
+            [&]() {
+              elastic_moe_down_grouped_tc_f32_cuda(ElasticWeightFormat::Nvfp4, ddc.p, dds.p, ds2.p, dc_s, ds_s, doff.p,
+                                                   dsorted.p, dact.p, ddown.p, kE, kH, kFfe, stream);
+            },
+            tc_iters);
+        const float red_ms = time_ms(
+            [&]() { moe_weighted_reduce_topk_f32_cuda(dexp.p, dw.p, ddown.p, dout.p, bm, kTopK, kE, kH, stream); }, 10);
+        const float moe_grp_ms = time_ms(
+            [&]() {
+              moe_group_tokens_by_expert_cuda(dexp.p, bm, kTopK, kE, doff.p, dsorted.p, stream);
+              elastic_moe_gate_up_swiglu_grouped_f32_cuda(ElasticWeightFormat::Nvfp4, dgc.p, dgs.p, ds2.p, gc_s, gs_s,
+                                                          ElasticWeightFormat::Nvfp4, duc.p, dus.p, ds2.p, gc_s, gs_s,
+                                                          doff.p, dsorted.p, dx.p, dact.p, kTopK, kE, kFfe, kH, stream);
+              elastic_moe_down_grouped_f32_cuda(ElasticWeightFormat::Nvfp4, ddc.p, dds.p, ds2.p, dc_s, ds_s, doff.p,
+                                                dsorted.p, dact.p, ddown.p, kE, kH, kFfe, stream);
+              moe_weighted_reduce_topk_f32_cuda(dexp.p, dw.p, ddown.p, dout.p, bm, kTopK, kE, kH, stream);
+            },
+            grp_iters);
+        const float moe_ung_ms = time_ms(
+            [&]() {
+              elastic_moe_gate_up_swiglu_topk_batched_f32_cuda(ElasticWeightFormat::Nvfp4, dgc.p, dgs.p, ds2.p, gc_s,
+                                                               gs_s, ElasticWeightFormat::Nvfp4, duc.p, dus.p, ds2.p,
+                                                               gc_s, gs_s, dexp.p, dx.p, dact.p, bm, kTopK, kE, kFfe,
+                                                               kH, stream);
+              elastic_moe_down_reduce_topk_batched_f32_cuda(ElasticWeightFormat::Nvfp4, ddc.p, dds.p, ds2.p, dc_s, ds_s,
+                                                            dexp.p, dw.p, dact.p, dout.p, bm, kTopK, kE, kH, kFfe,
+                                                            stream);
+            },
+            ung_iters);
+        std::printf(
+            "  [bench M=%4d] MoE NVFP4 (E=512,k=10,H=2560,ff=640): tc_wmma=%.3f ms vs fp32_grp=%.3f ms (%.2fx) vs "
+            "ungrouped=%.3f ms (%.2fx)\n",
+            bm, moe_tc_ms, moe_grp_ms, moe_grp_ms / std::max(moe_tc_ms, 1e-6f), moe_ung_ms,
+            moe_ung_ms / std::max(moe_tc_ms, 1e-6f));
+        std::printf("                 breakdown: group=%.3f ms  tc_gate_up=%.3f ms  tc_down=%.3f ms  reduce=%.3f ms\n",
+                    grp_sort_ms, tc_gu_ms, tc_dn_ms, red_ms);
+      }
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+  }
+
+  std::printf("PASS test_prefill_optimizations_parity_and_bench\n");
+}
+
 }  // namespace
 
 int main() {
@@ -460,6 +2337,13 @@ int main() {
   std::mt19937 rng(20261126u);
   test_ggml_and_elastic_linear(rng, stream);
   test_hc_ple_gdn_qsa_moe(rng, stream);
+  test_qsa_select_top_k_gpu(rng, stream);
+  test_bf16_kv_and_long_rope(rng, stream);
+  test_batched_prefill_kernels_parity(rng, stream);
+  test_tc_bf16_dequant_lt_parity(rng, stream);
+  test_grouped_elastic_moe_parity(rng, stream);
+  test_thermal_bf16_kernels_parity(rng, stream);
+  test_prefill_optimizations_parity_and_bench(rng, stream);
   CUDA_CHECK(cudaStreamDestroy(stream));
   std::printf("qwen4exp_cuda_ops: PASS\n");
   return 0;

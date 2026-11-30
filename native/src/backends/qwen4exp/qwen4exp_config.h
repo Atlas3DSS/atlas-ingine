@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -111,5 +112,34 @@ struct Qwen4ExpConfig {
 
   void finalize_and_validate();
 };
+
+// Per-layer recurrent + KV/QSA state byte footprint (FP32 or 16-bit BF16 KV/idx_k).
+[[nodiscard]] std::uint64_t qwen4exp_layer_kv_state_bytes(const Qwen4ExpConfig& c, int il, int max_ctx,
+                                                          bool kv_bf16) noexcept;
+
+struct Qwen4ExpPpStagePlan {
+  std::vector<int> layer_stage;              // size == n_layers; stage index in [0, n_stages)
+  std::vector<int> stage_layer_counts;       // number of layers assigned to each stage
+  std::vector<std::uint64_t> stage_bytes;    // estimated resident + KV + fixed bytes on each stage
+  std::vector<std::int64_t> stage_headroom;  // stage_free_bytes[s] - stage_bytes[s]
+  std::int64_t min_headroom_bytes = 0;
+  int split_layer = 0;                       // first layer on stage 1 (0 when n_stages <= 1)
+};
+
+// Exact minimax-headroom contiguous pipeline-stage partitioner for arbitrary mixed-VRAM stage topologies
+// (e.g. [32G, 32G, 16G, 16G] or [32G, 16G, 32G, 16G] at 262K). Places `embed_cost` on stage 0,
+// `head_cost` on stage n_stages-1, and `fixed_stage_overhead` on every stage, maximizing
+// `min_s (stage_free_bytes[s] - stage_bytes[s])` across all non-empty contiguous partitions.
+// When `n_stages == 2 && explicit_split_layer > 0`, respects `explicit_split_layer` verbatim.
+[[nodiscard]] Qwen4ExpPpStagePlan plan_qwen4exp_pp_stages(std::span<const std::uint64_t> layer_cost,
+                                                          std::uint64_t embed_cost, std::uint64_t head_cost,
+                                                          std::uint64_t fixed_stage_overhead,
+                                                          std::span<const std::uint64_t> stage_free_bytes,
+                                                          int explicit_split_layer = 0);
+
+// Parse comma-separated positive per-stage VRAM caps in MiB (e.g. "32000,32000,16000,16000").
+// Throws std::invalid_argument on empty tokens, non-integers, or values <= 0.
+[[nodiscard]] std::vector<int> parse_pp_vram_caps_mb_csv(const std::string& csv,
+                                                         const char* flag_name = "--pp-vram-cap-mb");
 
 }  // namespace ingine::backends::qwen4exp

@@ -26,19 +26,60 @@
 
 namespace ingine::backends::qwen4exp {
 
+// Per-hop startup P2P probe outcome for consecutive pipeline stages (stage_src -> stage_dst).
+struct Qwen4ExpPpHopStatus {
+  int stage_src = 0;
+  int stage_dst = 0;
+  int src_dev = 0;
+  int dst_dev = 0;
+  bool peer_capable = false;
+  bool p2p_enabled = false;
+  bool corrupted = false;
+  std::size_t mismatches = 0;
+  std::string detail;
+};
+
+// Deterministic non-zero 32-bit probe word for source device `src_dev` at word index `k`.
+constexpr std::uint32_t qwen4exp_pp_p2p_probe_word(int src_dev, std::size_t k) noexcept {
+  return 0xA5C30000u ^ (static_cast<std::uint32_t>(src_dev + 1) * 0x01010101u) ^
+         static_cast<std::uint32_t>(k * 2654435761u);
+}
+
+// Runs a byte-exact 4 KiB poison+verify cudaMemcpyPeer probe for a single pipeline hop (src_dev -> dst_dev).
+// On copy error or any byte mismatch (e.g. Linux VT-d/AMD-Vi IOMMU translation-mode silent DMAR fault),
+// disables peer access on this hop (fail-closed) and falls back cleanly to pinned host staging without
+// disturbing independently verified NVLink hops on other device pairs.
+Qwen4ExpPpHopStatus probe_qwen4exp_pp_hop(int stage_src, int stage_dst, int src_dev, int dst_dev,
+                                          bool disable_p2p = false, bool force_fail = false);
+
 struct Qwen4ExpGpuLoadOptions {
   std::filesystem::path model_dir;
   int max_ctx = 4096;
   int device_id = 0;
-  // Optional multi-GPU pipeline-parallel device list (e.g. {0, 1} on a same-NUMA PIX pair).
+  // Optional multi-GPU pipeline-parallel device list (e.g. {0, 1, 2, 3} on heterogeneous 2x32GB+2x16GB V100s).
   // Empty or size 1 uses `device_id` (single-GPU mode). Size >= 2 enables pipeline parallelism across stages.
   std::vector<int> device_ids;
   // Pipeline split boundary for 2-GPU PP: layers [0, split_layer) live on device_ids[0],
   // layers [split_layer, num_hidden_layers) + output head live on device_ids[1].
-  // 0 = auto-select balanced split from live cudaMemGetInfo() on each GPU.
+  // 0 = auto-select balanced split via exact minimax-headroom DP from live cudaMemGetInfo() on each GPU.
   int split_layer = 0;
   bool verify_pins = false;
   bool prefix_cache = true;
+  // Store FullAttn K/V and QSA idx_k caches in 16-bit BF16 (27 KiB/tok vs 54 KiB/tok in FP32:
+  // 6.75 GiB vs 13.50 GiB at 262K; storage-only bit cast works across sm_70 Volta through sm_120a Blackwell).
+  // Set false for exact FP32 KV parity against the FP32 CPU reference.
+  bool kv_bf16 = true;
+  // Maximum tokens processed per batched prefill chunk (1 falls back to single-token sequential prefill).
+  int prefill_chunk = 128;
+  // Enable 16-bit TensorCore prefill (FP16->FP32 cuBLASLt + WMMA on sm_70/75; BF16->FP32 on sm_80+) when m >= 16.
+  // Default false keeps FP32 unit/parity tests bit-unchanged; register_qwen4exp_cuda_backend() enables true.
+  bool use_tc_prefill = false;
+  // Explicit kill-switch disabling all inter-GPU P2P and forcing pinned host staging across pipeline hops.
+  // Also honored via INGINE_PP_DISABLE_P2P=1.
+  bool disable_p2p = false;
+  // Optional per-stage VRAM cap in bytes (length == device_ids.size()) for mixed-VRAM budgeting/testing
+  // (e.g. simulating 2x32GB + 2x16GB on homogeneous 32GB GPUs). Also honored via INGINE_PP_VRAM_CAPS_MB.
+  std::vector<std::uint64_t> stage_vram_cap_bytes;
   // Optional cap in bytes for the GPU expert LRU cache (0 = auto-size from free VRAM).
   std::uint64_t expert_cache_bytes = 0;
   std::optional<ingine::model::CheckpointPinSpec> expected_pins;
@@ -55,8 +96,11 @@ struct Qwen4ExpGpuLoadStats {
   bool pins_verified = false;
   int split_layer = 0;
   bool peer_access_enabled = false;
+  bool p2p_disabled_by_user = false;
   std::vector<int> device_ids;
+  std::vector<int> stage_layer_counts;
   std::vector<std::uint64_t> per_device_bytes;
+  std::vector<Qwen4ExpPpHopStatus> pp_hops;
 };
 
 struct Qwen4ExpExpertCacheStats {
@@ -154,7 +198,15 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   std::vector<float> forward_token_logits_gpu(Qwen4ExpGpuSession& session, std::int32_t token_id,
                                               bool compute_logits = true);
 
+  // Batched chunked-prefill forward step (automatically sub-chunks spans larger than `options.prefill_chunk`).
+  // When `compute_last_logits` is true, writes the final token's [vocab_size] logits to `last_logits_out` (if non-null)
+  // and caches them in `session`.
+  void forward_chunk_gpu(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
+                         bool compute_last_logits = false, std::vector<float>* last_logits_out = nullptr);
+
  private:
+  void forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
+                              bool compute_last_logits, std::vector<float>* last_logits_out);
   friend class Qwen4ExpGpuSession;
   struct Impl;
   std::unique_ptr<Impl> impl_;

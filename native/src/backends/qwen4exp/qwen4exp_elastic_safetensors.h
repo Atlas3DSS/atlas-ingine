@@ -69,6 +69,13 @@ struct ElasticExpertLayout {
 
 class Qwen4ExpElasticSet {
  public:
+  Qwen4ExpElasticSet() = default;
+  Qwen4ExpElasticSet(const Qwen4ExpElasticSet& other);
+  Qwen4ExpElasticSet& operator=(const Qwen4ExpElasticSet& other);
+  Qwen4ExpElasticSet(Qwen4ExpElasticSet&&) noexcept = default;
+  Qwen4ExpElasticSet& operator=(Qwen4ExpElasticSet&&) noexcept = default;
+  ~Qwen4ExpElasticSet() = default;
+
   static bool is_elastic_dir(const std::filesystem::path& path);
   static Qwen4ExpElasticSet inspect_headers(const std::filesystem::path& dir);
 
@@ -104,6 +111,17 @@ class Qwen4ExpElasticSet {
   [[nodiscard]] bool has_embedded_ple() const noexcept { return ple_num_shards_ > 0 && ple_format_ != "external"; }
 
  private:
+  struct PleChunkPtrs {
+    const SafetensorsEntry* f32 = nullptr;
+    const SafetensorsEntry* bf16 = nullptr;
+    const SafetensorsEntry* q8_0_raw = nullptr;
+    const SafetensorsEntry* codes = nullptr;
+    const SafetensorsEntry* scales = nullptr;
+    float scale2 = 1.0f;
+  };
+
+  void resolve_cached_entries();
+
   Qwen4ExpConfig config_;
   ingine::model::CheckpointIdentity identity_;
   std::string profile_;
@@ -115,6 +133,9 @@ class Qwen4ExpElasticSet {
   std::unordered_map<std::string, SafetensorsEntry> tensors_;
   std::unordered_map<std::string, ElasticTensorKind> layer_kinds_;
   std::vector<float> ple_chunk_scale2_;
+  std::vector<PleChunkPtrs> ple_chunk_entries_;
+  const SafetensorsEntry* embed_weight_entry_ = nullptr;
+  const SafetensorsEntry* embed_scale_entry_ = nullptr;
   float embed_scale_ = 1.0f;
   ElasticTensorKind embed_kind_ = ElasticTensorKind::F32;
 };

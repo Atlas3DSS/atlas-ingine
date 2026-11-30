@@ -202,4 +202,182 @@ std::string Qwen4ExpConfig::canonical_fingerprint() const {
   return os.str();
 }
 
+std::uint64_t qwen4exp_layer_kv_state_bytes(const Qwen4ExpConfig& c, int il, int max_ctx, bool kv_bf16) noexcept {
+  std::uint64_t bytes = 0;
+  if (c.is_ple(il)) {
+    bytes += static_cast<std::uint64_t>(c.ple_conv_history_cols()) * static_cast<std::uint64_t>(c.hc_dim()) *
+             sizeof(float);
+  }
+  if (c.is_linear(il)) {
+    bytes += static_cast<std::uint64_t>(c.ssm_conv_kernel) * static_cast<std::uint64_t>(c.gdn_conv_dim()) *
+             sizeof(float);
+    bytes += static_cast<std::uint64_t>(c.ssm_time_step_rank) * static_cast<std::uint64_t>(c.ssm_state_size) *
+             static_cast<std::uint64_t>(c.ssm_state_size) * sizeof(float);
+  } else {
+    const std::uint64_t elem_b = kv_bf16 ? 2ull : 4ull;
+    const std::uint64_t kvb =
+        static_cast<std::uint64_t>(max_ctx) * static_cast<std::uint64_t>(c.full_kv_out_dim()) * elem_b;
+    bytes += 2ull * kvb;
+    if (c.has_qsa(il)) {
+      bytes += static_cast<std::uint64_t>(max_ctx) * static_cast<std::uint64_t>(c.indexer_key_length) * elem_b;
+    }
+  }
+  return bytes;
+}
+
+Qwen4ExpPpStagePlan plan_qwen4exp_pp_stages(std::span<const std::uint64_t> layer_cost, std::uint64_t embed_cost,
+                                            std::uint64_t head_cost, std::uint64_t fixed_stage_overhead,
+                                            std::span<const std::uint64_t> stage_free_bytes,
+                                            int explicit_split_layer) {
+  const int n_layers = static_cast<int>(layer_cost.size());
+  const int n_stages = static_cast<int>(stage_free_bytes.size());
+  if (n_layers <= 0) {
+    throw std::invalid_argument("plan_qwen4exp_pp_stages: layer_cost must be non-empty");
+  }
+  if (n_stages <= 0 || n_stages > n_layers) {
+    throw std::invalid_argument("plan_qwen4exp_pp_stages: n_stages (" + std::to_string(n_stages) +
+                                ") must be in [1, n_layers=" + std::to_string(n_layers) + "]");
+  }
+
+  std::vector<std::uint64_t> pref(static_cast<std::size_t>(n_layers) + 1u, 0ull);
+  for (int i = 0; i < n_layers; ++i) {
+    pref[static_cast<std::size_t>(i + 1)] = pref[static_cast<std::size_t>(i)] + layer_cost[static_cast<std::size_t>(i)];
+  }
+
+  auto stage_used = [&](int st, int a, int b) noexcept -> std::uint64_t {
+    std::uint64_t u = (pref[static_cast<std::size_t>(b)] - pref[static_cast<std::size_t>(a)]) + fixed_stage_overhead;
+    if (st == 0) u += embed_cost;
+    if (st == n_stages - 1) u += head_cost;
+    return u;
+  };
+  auto stage_hr = [&](int st, int a, int b) noexcept -> std::int64_t {
+    const std::uint64_t free_b = stage_free_bytes[static_cast<std::size_t>(st)];
+    const std::uint64_t used_b = stage_used(st, a, b);
+    return (free_b >= used_b) ? static_cast<std::int64_t>(free_b - used_b)
+                              : -static_cast<std::int64_t>(used_b - free_b);
+  };
+
+  std::vector<int> bounds(static_cast<std::size_t>(n_stages) + 1u, 0);
+  bounds[0] = 0;
+  bounds[static_cast<std::size_t>(n_stages)] = n_layers;
+
+  if (n_stages == 1) {
+    // Single stage covers [0, n_layers).
+  } else if (n_stages == 2 && explicit_split_layer > 0) {
+    if (explicit_split_layer >= n_layers) {
+      throw std::invalid_argument("plan_qwen4exp_pp_stages: split_layer=" + std::to_string(explicit_split_layer) +
+                                  " must be in [1, " + std::to_string(n_layers - 1) + "]");
+    }
+    bounds[1] = explicit_split_layer;
+  } else {
+    // Exact minimax-headroom DP over contiguous non-empty partitions (every stage gets >= 1 layer).
+    // Tie-breaker: prefer higher secondary worst headroom / tighter balance across stages.
+    constexpr std::int64_t kNegInf = std::numeric_limits<std::int64_t>::min() / 4;
+    const std::size_t stride = static_cast<std::size_t>(n_layers + 1);
+    std::vector<std::int64_t> dp_min(static_cast<std::size_t>(n_stages) * stride, kNegInf);
+    std::vector<double> dp_tie(static_cast<std::size_t>(n_stages) * stride, -std::numeric_limits<double>::infinity());
+    std::vector<int> parent(static_cast<std::size_t>(n_stages) * stride, -1);
+
+    auto idx = [&](int st, int end) noexcept -> std::size_t {
+      return static_cast<std::size_t>(st) * stride + static_cast<std::size_t>(end);
+    };
+
+    const int max_end_0 = n_layers - (n_stages - 1);
+    for (int end = 1; end <= max_end_0; ++end) {
+      const std::int64_t h = stage_hr(0, 0, end);
+      const double h_gb = static_cast<double>(h) * 1e-9;
+      dp_min[idx(0, end)] = h;
+      dp_tie[idx(0, end)] = -(h_gb * h_gb);
+      parent[idx(0, end)] = 0;
+    }
+
+    for (int st = 1; st < n_stages; ++st) {
+      const int end_lo = (st == n_stages - 1) ? n_layers : (st + 1);
+      const int end_hi = n_layers - (n_stages - 1 - st);
+      for (int end = end_lo; end <= end_hi; ++end) {
+        std::int64_t best_min = kNegInf;
+        double best_tie = -std::numeric_limits<double>::infinity();
+        int best_mid = -1;
+        for (int mid = st; mid < end; ++mid) {
+          const std::int64_t prev_min = dp_min[idx(st - 1, mid)];
+          if (prev_min == kNegInf) continue;
+          const std::int64_t h = stage_hr(st, mid, end);
+          const double h_gb = static_cast<double>(h) * 1e-9;
+          const std::int64_t cand_min = (prev_min < h) ? prev_min : h;
+          const double cand_tie = dp_tie[idx(st - 1, mid)] - (h_gb * h_gb);
+          if (cand_min > best_min || (cand_min == best_min && cand_tie > best_tie)) {
+            best_min = cand_min;
+            best_tie = cand_tie;
+            best_mid = mid;
+          }
+        }
+        dp_min[idx(st, end)] = best_min;
+        dp_tie[idx(st, end)] = best_tie;
+        parent[idx(st, end)] = best_mid;
+      }
+    }
+
+    int cur_end = n_layers;
+    for (int st = n_stages - 1; st >= 1; --st) {
+      const int cut = parent[idx(st, cur_end)];
+      if (cut <= 0 || cut >= cur_end) {
+        throw std::logic_error("plan_qwen4exp_pp_stages: failed to reconstruct valid DP partition");
+      }
+      bounds[static_cast<std::size_t>(st)] = cut;
+      cur_end = cut;
+    }
+  }
+
+  Qwen4ExpPpStagePlan plan;
+  plan.layer_stage.assign(static_cast<std::size_t>(n_layers), 0);
+  plan.stage_layer_counts.assign(static_cast<std::size_t>(n_stages), 0);
+  plan.stage_bytes.assign(static_cast<std::size_t>(n_stages), 0ull);
+  plan.stage_headroom.assign(static_cast<std::size_t>(n_stages), 0);
+  plan.min_headroom_bytes = std::numeric_limits<std::int64_t>::max();
+  for (int st = 0; st < n_stages; ++st) {
+    const int a = bounds[static_cast<std::size_t>(st)];
+    const int b = bounds[static_cast<std::size_t>(st + 1)];
+    for (int il = a; il < b; ++il) {
+      plan.layer_stage[static_cast<std::size_t>(il)] = st;
+    }
+    plan.stage_layer_counts[static_cast<std::size_t>(st)] = b - a;
+    plan.stage_bytes[static_cast<std::size_t>(st)] = stage_used(st, a, b);
+    const std::int64_t hr = stage_hr(st, a, b);
+    plan.stage_headroom[static_cast<std::size_t>(st)] = hr;
+    if (hr < plan.min_headroom_bytes) plan.min_headroom_bytes = hr;
+  }
+  plan.split_layer = (n_stages >= 2) ? bounds[1] : 0;
+  return plan;
+}
+
+std::vector<int> parse_pp_vram_caps_mb_csv(const std::string& csv, const char* flag_name) {
+  const std::string tag = flag_name ? std::string(flag_name) : std::string("--pp-vram-cap-mb");
+  if (csv.empty()) {
+    throw std::invalid_argument(tag + " must not be empty");
+  }
+  std::vector<int> out;
+  std::size_t pos = 0;
+  while (true) {
+    const std::size_t comma = csv.find(',', pos);
+    const std::string tok = (comma == std::string::npos) ? csv.substr(pos) : csv.substr(pos, comma - pos);
+    if (tok.empty()) {
+      throw std::invalid_argument(tag + " contains an empty entry in '" + csv + "'");
+    }
+    std::size_t idx = 0;
+    long long v = 0;
+    try {
+      v = std::stoll(tok, &idx, 10);
+    } catch (...) {
+      throw std::invalid_argument(tag + " invalid integer entry '" + tok + "'");
+    }
+    if (idx != tok.size() || v <= 0 || v > std::numeric_limits<int>::max()) {
+      throw std::invalid_argument(tag + " entry '" + tok + "' must be a positive MiB integer");
+    }
+    out.push_back(static_cast<int>(v));
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
+
 }  // namespace ingine::backends::qwen4exp

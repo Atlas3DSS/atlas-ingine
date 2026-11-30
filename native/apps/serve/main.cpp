@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
   std::string persona_spec, refusal_map, prompt_renderer = "ingine_chat_format_v1", cache_namespace_header;
   std::string warm_start_prompt, warm_start_file, warm_start_namespace;
   std::string platos_key, platos_key_metadata;
-  std::string mode = "single", devices_csv, deep_model_dir, deep_devices_csv, tandem_policy = "auto";
+  std::string mode = "single", devices_csv, pp_vram_caps_csv, deep_model_dir, deep_devices_csv, tandem_policy = "auto";
   int split_layer = 0, deep_split_layer = 0, deep_max_ctx = 8192;
   int tandem_clause_min = 8, tandem_clause_max = 24;
   int port = 8003, max_ctx = 65536, prefill_chunk = 3072, max_queue = 4, max_model_len = 0, park_mb = -1,
@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
   bool engine = false, fake = false, dense_fp8 = false, dense_q4 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false,
        no_vision = false, no_audio = false, atlas_6g = false, loop_bf16 = false, persona_probe_mode = false, no_prefix_cache = false,
-       strict_dense = false;
+       strict_dense = false, no_p2p = false;
   int portable_expert_cache_mb = 2560;
   bool auto_scale = false, auto_scale_allow_dc = false;
   std::string auto_scale_local_tier = "phone";
@@ -275,6 +275,12 @@ int main(int argc, char** argv) {
   ap.option("--devices", "", "optional comma-separated CUDA device ids for primary model PP (e.g. 0,1)", &devices_csv);
   ap.option("--split-layer", "", "optional PP split layer for primary model (0 = auto-balance from live free VRAM)",
             &split_layer);
+  ap.flag("--no-p2p",
+          "disable CUDA P2P across pipeline-parallel hops (force pinned host staging; safe for non-passthrough IOMMU)",
+          &no_p2p);
+  ap.option("--pp-vram-cap-mb", "",
+            "optional comma-separated per-stage VRAM caps in MiB for PP partitioning/cache sizing (e.g. 32000,32000,16000,16000)",
+            &pp_vram_caps_csv);
   ap.option("--deep-model-dir", "", "deep model checkpoint dir for --mode tandem-array (e.g. Qwen3.8-Flash-Next)",
             &deep_model_dir);
   ap.option("--deep-devices", "", "comma-separated CUDA device ids for --mode tandem-array deep model (e.g. 0,1)",
@@ -400,9 +406,27 @@ int main(int argc, char** argv) {
   const bool tandem_mode = (mode == "tandem-array");
   const auto parsed_tandem_policy = ingine::serve::parse_tandem_policy(tandem_policy);
   std::vector<int> primary_devices;
+  std::vector<int> primary_pp_vram_caps_mb;
   std::vector<int> deep_devices;
   try {
     if (!devices_csv.empty()) primary_devices = ingine::serve::parse_device_csv(devices_csv, "--devices");
+    if (!pp_vram_caps_csv.empty()) {
+      std::size_t pos = 0;
+      while (true) {
+        const std::size_t comma = pp_vram_caps_csv.find(',', pos);
+        const std::string tok =
+            (comma == std::string::npos) ? pp_vram_caps_csv.substr(pos) : pp_vram_caps_csv.substr(pos, comma - pos);
+        if (tok.empty()) throw std::invalid_argument("--pp-vram-cap-mb contains an empty entry");
+        std::size_t idx = 0;
+        const long long v = std::stoll(tok, &idx, 10);
+        if (idx != tok.size() || v <= 0 || v > std::numeric_limits<int>::max()) {
+          throw std::invalid_argument("--pp-vram-cap-mb entries must be positive MiB integers");
+        }
+        primary_pp_vram_caps_mb.push_back(static_cast<int>(v));
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+      }
+    }
     if (!deep_devices_csv.empty()) deep_devices = ingine::serve::parse_device_csv(deep_devices_csv, "--deep-devices");
   } catch (const std::invalid_argument& e) {
     std::cerr << "ingine-serve: error: " << e.what() << "\n";
@@ -411,6 +435,16 @@ int main(int argc, char** argv) {
   if (split_layer < 0 || deep_split_layer < 0) {
     std::cerr << "ingine-serve: error: --split-layer and --deep-split-layer must be >= 0\n";
     return 2;
+  }
+  if (!primary_pp_vram_caps_mb.empty()) {
+    const std::size_t expected_stages =
+        tandem_mode ? (deep_devices.empty() ? 1u : deep_devices.size())
+                    : (primary_devices.empty() ? 1u : primary_devices.size());
+    if (primary_pp_vram_caps_mb.size() != expected_stages) {
+      std::cerr << "ingine-serve: error: --pp-vram-cap-mb count (" << primary_pp_vram_caps_mb.size() << ") must match "
+                << (tandem_mode ? "--deep-devices" : "--devices") << " count (" << expected_stages << ")\n";
+      return 2;
+    }
   }
   if (tandem_mode) {
     if (deep_model_dir.empty()) {
@@ -698,6 +732,8 @@ int main(int argc, char** argv) {
       options.platos_key_metadata = platos_key_metadata;
       options.device_ids = primary_devices;
       options.split_layer = split_layer;
+      options.disable_p2p = no_p2p;
+      if (!tandem_mode) options.pp_vram_caps_mb = primary_pp_vram_caps_mb;
       options.strict_dense = strict_dense;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__)
@@ -810,6 +846,8 @@ int main(int argc, char** argv) {
         deep_opts.audio = false;
         deep_opts.device_ids = deep_devices;
         deep_opts.split_layer = deep_split_layer;
+        deep_opts.disable_p2p = no_p2p;
+        deep_opts.pp_vram_caps_mb = primary_pp_vram_caps_mb;
         deep_generator = ingine::model::make_generator(deep_opts);
 #else
         log.critical("--engine --mode tandem-array: this ingine-serve was built without ingine_model (src/model)");

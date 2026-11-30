@@ -503,7 +503,67 @@ Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_headers(const std::filesystem::pa
   set.identity_.shard_count = static_cast<std::uint32_t>(set.shards_.size());
   set.identity_.weight_manifest_verified = true;
   set.identity_.verification_level = ingine::model::VerificationLevel::HeadersOnly;
+  set.resolve_cached_entries();
   return set;
+}
+
+Qwen4ExpElasticSet::Qwen4ExpElasticSet(const Qwen4ExpElasticSet& other)
+    : config_(other.config_),
+      identity_(other.identity_),
+      profile_(other.profile_),
+      ple_format_(other.ple_format_),
+      ple_num_shards_(other.ple_num_shards_),
+      ple_chunk_rows_(other.ple_chunk_rows_),
+      total_tensor_bytes_(other.total_tensor_bytes_),
+      shards_(other.shards_),
+      tensors_(other.tensors_),
+      layer_kinds_(other.layer_kinds_),
+      ple_chunk_scale2_(other.ple_chunk_scale2_),
+      embed_scale_(other.embed_scale_),
+      embed_kind_(other.embed_kind_) {
+  resolve_cached_entries();
+}
+
+Qwen4ExpElasticSet& Qwen4ExpElasticSet::operator=(const Qwen4ExpElasticSet& other) {
+  if (this == &other) return *this;
+  config_ = other.config_;
+  identity_ = other.identity_;
+  profile_ = other.profile_;
+  ple_format_ = other.ple_format_;
+  ple_num_shards_ = other.ple_num_shards_;
+  ple_chunk_rows_ = other.ple_chunk_rows_;
+  total_tensor_bytes_ = other.total_tensor_bytes_;
+  shards_ = other.shards_;
+  tensors_ = other.tensors_;
+  layer_kinds_ = other.layer_kinds_;
+  ple_chunk_scale2_ = other.ple_chunk_scale2_;
+  embed_scale_ = other.embed_scale_;
+  embed_kind_ = other.embed_kind_;
+  resolve_cached_entries();
+  return *this;
+}
+
+void Qwen4ExpElasticSet::resolve_cached_entries() {
+  embed_weight_entry_ = find_tensor("token_embd.weight");
+  embed_scale_entry_ = (embed_kind_ == ElasticTensorKind::Nvfp4) ? find_tensor("token_embd.weight_scale") : nullptr;
+  ple_chunk_entries_.clear();
+  if (ple_num_shards_ <= 0 || ple_format_ == "external") return;
+  ple_chunk_entries_.resize(static_cast<std::size_t>(ple_num_shards_));
+  for (int i = 0; i < ple_num_shards_; ++i) {
+    const std::string pref = "ple.chunk_" + std::to_string(i);
+    auto& dst = ple_chunk_entries_[static_cast<std::size_t>(i)];
+    if (ple_format_ == "f32") {
+      dst.f32 = find_tensor(pref + ".f32");
+    } else if (ple_format_ == "q8_0") {
+      dst.q8_0_raw = find_tensor(pref + ".q8_0_raw");
+    } else if (ple_format_ == "nvfp4") {
+      dst.codes = find_tensor(pref + ".weight");
+      dst.scales = find_tensor(pref + ".weight_scale");
+      dst.scale2 = (static_cast<std::size_t>(i) < ple_chunk_scale2_.size())
+                       ? ple_chunk_scale2_[static_cast<std::size_t>(i)]
+                       : 1.0f;
+    }
+  }
 }
 
 const SafetensorsEntry* Qwen4ExpElasticSet::find_tensor(const std::string& name) const noexcept {
@@ -927,13 +987,27 @@ void Qwen4ExpElasticSet::read_embed_row_f32(std::uint64_t row_idx, std::span<flo
       H != static_cast<std::size_t>(config_.hidden_size)) {
     throw std::out_of_range("read_embed_row_f32 row or hidden size out of range");
   }
-  const auto& w = require_tensor("token_embd.weight");
+  const SafetensorsEntry& w = embed_weight_entry_ ? *embed_weight_entry_ : require_tensor("token_embd.weight");
   if (embed_kind_ == ElasticTensorKind::Nvfp4) {
     if ((H % 16) != 0) {
       throw std::invalid_argument("read_embed_row_f32 NVFP4 hidden size must be divisible by 16");
     }
-    const auto& sc_e = require_tensor("token_embd.weight_scale");
-    std::vector<std::uint8_t> codes(H / 2), scales(H / 16);
+    const SafetensorsEntry& sc_e =
+        embed_scale_entry_ ? *embed_scale_entry_ : require_tensor("token_embd.weight_scale");
+    std::array<std::uint8_t, 4096> codes_stack{};
+    std::array<std::uint8_t, 512> scales_stack{};
+    std::vector<std::uint8_t> codes_heap, scales_heap;
+    std::span<std::uint8_t> codes;
+    std::span<std::uint8_t> scales;
+    if (H / 2 <= codes_stack.size() && H / 16 <= scales_stack.size()) {
+      codes = std::span<std::uint8_t>(codes_stack.data(), H / 2);
+      scales = std::span<std::uint8_t>(scales_stack.data(), H / 16);
+    } else {
+      codes_heap.resize(H / 2);
+      scales_heap.resize(H / 16);
+      codes = codes_heap;
+      scales = scales_heap;
+    }
     read_tensor_bytes(w, checked_mul_u64(row_idx, H / 2, "embed nvfp4 code offset"), codes);
     read_tensor_bytes(sc_e, checked_mul_u64(row_idx, H / 16, "embed nvfp4 scale offset"), scales);
     for (std::size_t b = 0; b < H / 16; ++b) {
@@ -947,7 +1021,15 @@ void Qwen4ExpElasticSet::read_embed_row_f32(std::uint64_t row_idx, std::span<flo
     return;
   }
   if (embed_kind_ == ElasticTensorKind::Fp8) {
-    std::vector<std::uint8_t> row(H);
+    std::array<std::uint8_t, 8192> row_stack{};
+    std::vector<std::uint8_t> row_heap;
+    std::span<std::uint8_t> row;
+    if (H <= row_stack.size()) {
+      row = std::span<std::uint8_t>(row_stack.data(), H);
+    } else {
+      row_heap.resize(H);
+      row = row_heap;
+    }
     read_tensor_bytes(w, checked_mul_u64(row_idx, H, "embed fp8 offset"), row);
     for (std::size_t i = 0; i < H; ++i) out[i] = decode_e4m3fn_host(row[i]) * embed_scale_;
     return;
@@ -955,13 +1037,23 @@ void Qwen4ExpElasticSet::read_embed_row_f32(std::uint64_t row_idx, std::span<flo
   if (w.dtype != "F32" && w.dtype != "BF16") {
     throw std::invalid_argument("read_embed_row_f32 unsupported dense dtype '" + w.dtype + "'");
   }
-  const std::uint64_t elem_w = (w.dtype == "F32") ? 4u : 2u;
-  const std::uint64_t row_bytes = checked_mul_u64(H, elem_w, "embed dense row bytes");
-  std::vector<std::uint8_t> row(static_cast<std::size_t>(row_bytes));
-  read_tensor_bytes(w, checked_mul_u64(row_idx, row_bytes, "embed dense offset"), row);
   if (w.dtype == "F32") {
-    std::memcpy(out.data(), row.data(), row.size());
+    const std::uint64_t row_bytes = checked_mul_u64(H, 4u, "embed dense row bytes");
+    read_tensor_bytes(
+        w, checked_mul_u64(row_idx, row_bytes, "embed dense offset"),
+        std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(out.data()), static_cast<std::size_t>(row_bytes)));
   } else {
+    const std::uint64_t row_bytes = checked_mul_u64(H, 2u, "embed dense row bytes");
+    std::array<std::uint8_t, 16384> row_stack{};
+    std::vector<std::uint8_t> row_heap;
+    std::span<std::uint8_t> row;
+    if (row_bytes <= row_stack.size()) {
+      row = std::span<std::uint8_t>(row_stack.data(), static_cast<std::size_t>(row_bytes));
+    } else {
+      row_heap.resize(static_cast<std::size_t>(row_bytes));
+      row = row_heap;
+    }
+    read_tensor_bytes(w, checked_mul_u64(row_idx, row_bytes, "embed dense offset"), row);
     for (std::size_t i = 0; i < H; ++i) {
       std::uint16_t b = 0;
       std::memcpy(&b, row.data() + 2 * i, 2);
@@ -980,25 +1072,25 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
   }
   const std::uint64_t si_u64 = row_idx / ple_chunk_rows_;
   const std::uint64_t local_row = row_idx % ple_chunk_rows_;
-  if (si_u64 >= static_cast<std::uint64_t>(ple_num_shards_)) {
+  if (si_u64 >= static_cast<std::uint64_t>(ple_num_shards_) ||
+      si_u64 >= static_cast<std::uint64_t>(ple_chunk_entries_.size())) {
     throw std::out_of_range("read_ple_row_f32 row_idx exceeds embedded PLE shard range");
   }
-  const std::size_t si = static_cast<std::size_t>(si_u64);
-  const std::string p = "ple.chunk_" + std::to_string(si);
-  if (ple_format_ == "f32") {
-    const auto& e = require_tensor(p + ".f32");
+  const auto& chunk = ple_chunk_entries_[static_cast<std::size_t>(si_u64)];
+  if (chunk.f32 != nullptr) {
+    const auto& e = *chunk.f32;
     if (local_row >= static_cast<std::uint64_t>(e.shape.at(0)) ||
         static_cast<std::int64_t>(D) != e.shape.at(1)) {
       throw std::out_of_range("read_ple_row_f32 f32 row/dim mismatch");
     }
     const std::uint64_t row_bytes = checked_mul_u64(D, sizeof(float), "ple f32 row bytes");
-    std::vector<std::uint8_t> raw(static_cast<std::size_t>(row_bytes));
-    read_tensor_bytes(e, checked_mul_u64(local_row, row_bytes, "ple f32 offset"), raw);
-    std::memcpy(out.data(), raw.data(), raw.size());
+    read_tensor_bytes(
+        e, checked_mul_u64(local_row, row_bytes, "ple f32 offset"),
+        std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(out.data()), static_cast<std::size_t>(row_bytes)));
     return;
   }
-  if (ple_format_ == "q8_0") {
-    const auto& e = require_tensor(p + ".q8_0_raw");
+  if (chunk.q8_0_raw != nullptr) {
+    const auto& e = *chunk.q8_0_raw;
     if (local_row >= static_cast<std::uint64_t>(e.shape.at(0)) || (D % 32) != 0) {
       throw std::out_of_range("read_ple_row_f32 q8_0 row/dim mismatch");
     }
@@ -1006,23 +1098,47 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
     if (rb != (D / 32) * 34) {
       throw std::invalid_argument("read_ple_row_f32 q8_0 row byte width mismatch");
     }
-    std::vector<std::uint8_t> raw(rb);
+    std::array<std::uint8_t, 1024> raw_stack{};
+    std::vector<std::uint8_t> raw_heap;
+    std::span<std::uint8_t> raw;
+    if (rb <= raw_stack.size()) {
+      raw = std::span<std::uint8_t>(raw_stack.data(), rb);
+    } else {
+      raw_heap.resize(rb);
+      raw = raw_heap;
+    }
     read_tensor_bytes(e, checked_mul_u64(local_row, rb, "ple q8_0 offset"), raw);
     dequantize_row_to_f32(8u, raw, out);
     return;
   }
+  if (chunk.codes == nullptr || chunk.scales == nullptr) {
+    throw std::invalid_argument("read_ple_row_f32 missing pre-resolved PLE chunk entries");
+  }
   if ((D % 16) != 0) {
     throw std::invalid_argument("read_ple_row_f32 NVFP4 dim must be divisible by 16");
   }
-  const auto& w = require_tensor(p + ".weight");
-  const auto& sc_e = require_tensor(p + ".weight_scale");
+  const auto& w = *chunk.codes;
+  const auto& sc_e = *chunk.scales;
   if (local_row >= static_cast<std::uint64_t>(w.shape.at(0)) ||
       static_cast<std::int64_t>(D / 2) != w.shape.at(1) ||
       static_cast<std::int64_t>(D / 16) != sc_e.shape.at(1)) {
     throw std::out_of_range("read_ple_row_f32 NVFP4 row/dim mismatch");
   }
-  const float fac = ple_chunk_scale2_.at(si);
-  std::vector<std::uint8_t> codes(D / 2), scales(D / 16);
+  const float fac = chunk.scale2;
+  std::array<std::uint8_t, 512> codes_stack{};
+  std::array<std::uint8_t, 64> scales_stack{};
+  std::vector<std::uint8_t> codes_heap, scales_heap;
+  std::span<std::uint8_t> codes;
+  std::span<std::uint8_t> scales;
+  if (D / 2 <= codes_stack.size() && D / 16 <= scales_stack.size()) {
+    codes = std::span<std::uint8_t>(codes_stack.data(), D / 2);
+    scales = std::span<std::uint8_t>(scales_stack.data(), D / 16);
+  } else {
+    codes_heap.resize(D / 2);
+    scales_heap.resize(D / 16);
+    codes = codes_heap;
+    scales = scales_heap;
+  }
   read_tensor_bytes(w, checked_mul_u64(local_row, D / 2, "ple nvfp4 code offset"), codes);
   read_tensor_bytes(sc_e, checked_mul_u64(local_row, D / 16, "ple nvfp4 scale offset"), scales);
   for (std::size_t b = 0; b < D / 16; ++b) {

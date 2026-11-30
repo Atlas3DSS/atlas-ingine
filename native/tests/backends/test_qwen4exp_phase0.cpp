@@ -401,6 +401,33 @@ void test_ggml_dequantizers() {
     dequantize_row_to_f32(2, raw, out);
     for (float v : out) CHECK(std::fabs(v - 1.0f) < 1e-6f);
   }
+  // IQ4_NL: d=0.25, lo nibble=8 (lut=+1 -> +0.25), hi nibble=15 (lut=+113 -> +28.25)
+  {
+    std::vector<std::uint8_t> raw(18, 0xf8);
+    const std::uint16_t d = f32_to_fp16_simple(0.25f);
+    raw[0] = static_cast<std::uint8_t>(d & 0xffu);
+    raw[1] = static_cast<std::uint8_t>(d >> 8);
+    std::vector<float> out(32);
+    dequantize_row_to_f32(20, raw, out);
+    for (int i = 0; i < 16; ++i) CHECK(std::fabs(out[i] - 0.25f) < 1e-6f);
+    for (int i = 16; i < 32; ++i) CHECK(std::fabs(out[i] - 28.25f) < 1e-6f);
+  }
+  // IQ4_XS: d=0.5, sh=0xaaaa (hi bits=2 -> ls=32+1=33 for all 8 sub-blocks via sl=0x11), qs=0x98 (lut +1 / +13)
+  {
+    std::vector<std::uint8_t> raw(136, 0x98);
+    const std::uint16_t d = f32_to_fp16_simple(0.5f);
+    raw[0] = static_cast<std::uint8_t>(d & 0xffu);
+    raw[1] = static_cast<std::uint8_t>(d >> 8);
+    raw[2] = 0xaa;
+    raw[3] = 0xaa;
+    for (int i = 4; i < 8; ++i) raw[i] = 0x11;
+    std::vector<float> out(256);
+    dequantize_row_to_f32(23, raw, out);
+    for (int ib = 0; ib < 8; ++ib) {
+      for (int j = 0; j < 16; ++j) CHECK(std::fabs(out[32 * ib + j] - 0.5f) < 1e-6f);
+      for (int j = 16; j < 32; ++j) CHECK(std::fabs(out[32 * ib + j] - 6.5f) < 1e-6f);
+    }
+  }
   std::printf("PASS test_ggml_dequantizers\n");
 }
 
@@ -1552,6 +1579,133 @@ void test_real_quincy_elastic_packs() {
   }
 }
 
+void test_mixed_vram_pp_stage_planner_262k() {
+  // Exact Qwen3.8-Flash-Next 48-layer geometry (36 linear GDN + 12 full QSA @ 262,144 tokens).
+  Qwen4ExpConfig c;
+  c.vocab_size = 248320;
+  c.hidden_size = 2560;
+  c.num_hidden_layers = 48;
+  c.max_position_embeddings = 262144;
+  c.hc_mult = 4;
+  c.hc_low_rank = 320;
+  c.full_attention_interval = 4;
+  c.num_attention_heads = 24;
+  c.num_key_value_heads = 2;
+  c.head_dim = 256;
+  c.rotary_dim = 64;
+  c.indexer_head_count = 4;
+  c.indexer_key_length = 128;
+  c.indexer_top_k = 2048;
+  c.compress_ratios.assign(48, 0);
+  for (int il = 3; il < 48; il += 4) c.compress_ratios[static_cast<std::size_t>(il)] = 4;
+  c.ssm_conv_kernel = 4;
+  c.ssm_state_size = 128;
+  c.ssm_group_count = 16;
+  c.ssm_time_step_rank = 48;
+  c.ssm_inner_size = 6144;
+  c.expert_count = 512;
+  c.expert_used_count = 10;
+  c.expert_ffn_length = 640;
+  c.shared_expert_ffn_length = 640;
+  c.ple_layers = {1};
+  c.ple_ngram_size = 3;
+  c.ple_heads_per_ngram = 8;
+  c.ple_conv_kernel = 4;
+  c.ple_head_dim = 160;
+  c.ple_layer_multipliers = {1, 2, 3};
+  c.ple_head_offsets.assign(16, 0);
+  c.ple_head_vocab_sizes.assign(16, 100);
+  c.finalize_and_validate();
+
+  constexpr std::uint64_t kGiB = 1024ull * 1024ull * 1024ull;
+  std::uint64_t total_kv_f32 = 0, total_kv_bf16 = 0;
+  for (int il = 0; il < 48; ++il) {
+    if (!c.is_linear(il)) {
+      total_kv_f32 += qwen4exp_layer_kv_state_bytes(c, il, 262144, false);
+      total_kv_bf16 += qwen4exp_layer_kv_state_bytes(c, il, 262144, true);
+    }
+  }
+  // Exact 262K full-layer KV+idx_k math: 13.50 GiB in FP32, 6.75 GiB in BF16 (exact 2x reduction).
+  CHECK(total_kv_f32 == 14495514624ull);
+  CHECK(total_kv_bf16 == 7247757312ull);
+  CHECK(total_kv_f32 == total_kv_bf16 * 2ull);
+
+  // Build realistic 48-layer per-layer costs for both Elastic-56g (Mode A fit) and tight GGUF-72g @ 262K.
+  const std::uint64_t embed_cost = 640ull * 1024ull * 1024ull;   // ~0.63 GiB
+  const std::uint64_t head_cost = 1280ull * 1024ull * 1024ull;   // ~1.25 GiB (output_weight + output_hc)
+  const std::uint64_t fixed_ov = 768ull * 1024ull * 1024ull;     // ~0.75 GiB CUDA ctx + prefill scratch per card
+
+  auto check_mixed_topology = [&](const char* label, const std::vector<std::uint64_t>& free_v,
+                                  std::uint64_t per_layer_weight_b, bool kv_bf16) {
+    std::vector<std::uint64_t> lcost(48);
+    for (int il = 0; il < 48; ++il) {
+      lcost[static_cast<std::size_t>(il)] = per_layer_weight_b + qwen4exp_layer_kv_state_bytes(c, il, 262144, kv_bf16);
+    }
+    const auto plan = plan_qwen4exp_pp_stages(lcost, embed_cost, head_cost, fixed_ov, free_v, 0);
+    CHECK(plan.layer_stage.size() == 48u);
+    CHECK(plan.stage_layer_counts.size() == 4u);
+    int sum_l = 0;
+    for (int st = 0; st < 4; ++st) {
+      CHECK(plan.stage_layer_counts[static_cast<std::size_t>(st)] >= 1);
+      sum_l += plan.stage_layer_counts[static_cast<std::size_t>(st)];
+      // Every card (especially the 16 GiB tail card holding output_head + KV!) must retain >= 1 GiB headroom.
+      CHECK(plan.stage_headroom[static_cast<std::size_t>(st)] >= static_cast<std::int64_t>(kGiB));
+    }
+    CHECK(sum_l == 48);
+    // Verify monotonic non-decreasing stage assignment across layers 0..47.
+    for (int il = 1; il < 48; ++il) {
+      CHECK(plan.layer_stage[static_cast<std::size_t>(il)] >= plan.layer_stage[static_cast<std::size_t>(il - 1)]);
+    }
+    std::printf("  PP-DP %-28s kv=%s layers=[%d,%d,%d,%d] min_hr=%.2f GiB tail_hr=%.2f GiB\n", label,
+                kv_bf16 ? "bf16" : "fp32", plan.stage_layer_counts[0], plan.stage_layer_counts[1],
+                plan.stage_layer_counts[2], plan.stage_layer_counts[3],
+                static_cast<double>(plan.min_headroom_bytes) / static_cast<double>(kGiB),
+                static_cast<double>(plan.stage_headroom[3]) / static_cast<double>(kGiB));
+  };
+
+  // Realistic free VRAM on 2x32GB + 2x16GB V100s (~31 GiB free on 32G cards, ~15.2 GiB free on 16G cards).
+  const std::uint64_t f32g = 31ull * kGiB;
+  const std::uint64_t f16g = 15200ull * 1024ull * 1024ull;
+  const std::vector<std::uint64_t> topo_32_32_16_16 = {f32g, f32g, f16g, f16g};
+  const std::vector<std::uint64_t> topo_32_16_32_16 = {f32g, f16g, f32g, f16g};
+  const std::vector<std::uint64_t> topo_16_32_16_32 = {f16g, f32g, f16g, f32g};
+
+  // Elastic-56g (~1.16 GiB/layer) @ 262K BF16 KV (6.75 GiB) AND FP32 KV (13.50 GiB).
+  const std::uint64_t elastic_56g_per_layer = 1245ull * 1024ull * 1024ull;
+  check_mixed_topology("elastic56g [32,32,16,16]", topo_32_32_16_16, elastic_56g_per_layer, true);
+  check_mixed_topology("elastic56g [32,16,32,16]", topo_32_16_32_16, elastic_56g_per_layer, true);
+  check_mixed_topology("elastic56g [16,32,16,32]", topo_16_32_16_32, elastic_56g_per_layer, true);
+  check_mixed_topology("elastic56g [32,32,16,16]", topo_32_32_16_16, elastic_56g_per_layer, false);
+  check_mixed_topology("elastic56g [32,16,32,16]", topo_32_16_32_16, elastic_56g_per_layer, false);
+
+  // Tight 72 GiB GGUF (~1.50 GiB/layer) @ 262K BF16 KV: verify 16GB tail card still NEVER OOMs!
+  const std::uint64_t gguf_72g_per_layer = 1536ull * 1024ull * 1024ull;
+  check_mixed_topology("gguf72g    [32,32,16,16]", topo_32_32_16_16, gguf_72g_per_layer, true);
+  check_mixed_topology("gguf72g    [32,16,32,16]", topo_32_16_32_16, gguf_72g_per_layer, true);
+
+  // Verify explicit 2-stage split_layer override and CSV cap parser fail-closed rejections.
+  {
+    std::vector<std::uint64_t> lc(8, kGiB);
+    std::vector<std::uint64_t> fv = {16ull * kGiB, 16ull * kGiB};
+    const auto p2 = plan_qwen4exp_pp_stages(lc, 0, 0, 0, fv, 3);
+    CHECK(p2.split_layer == 3 && p2.stage_layer_counts[0] == 3 && p2.stage_layer_counts[1] == 5);
+  }
+  {
+    const auto caps = parse_pp_vram_caps_mb_csv("32000,32000,16000,16000");
+    CHECK(caps.size() == 4u && caps[0] == 32000 && caps[2] == 16000 && caps[3] == 16000);
+    for (const char* bad : {"", "32000,,16000", "0,16000", "-1,16000", "32G,16G", "32000,"}) {
+      bool threw = false;
+      try {
+        (void)parse_pp_vram_caps_mb_csv(bad);
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw);
+    }
+  }
+  std::printf("PASS test_mixed_vram_pp_stage_planner_262k\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1563,6 +1717,7 @@ int main() {
   test_ple_hash_and_eos_semantics();
   test_qsa_dense_and_sparse();
   test_mini_model_e2e();
+  test_mixed_vram_pp_stage_planner_262k();
   test_real_quincy_ud_q6_k_xl();
   test_real_quincy_elastic_packs();
   std::printf("qwen4exp_phase0: PASS\n");
