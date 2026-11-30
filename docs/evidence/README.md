@@ -18,7 +18,7 @@ In these tables "brief" means a figure as first reported inside the project, bef
 
 ## 01_thermal_memory
 
-Improvement name: retaining & recovering evidence beyond active GPU working set. Paper: [PAPER.pdf](01_thermal_memory/PAPER.pdf) ([PAPER.md](01_thermal_memory/PAPER.md)) · table: [01_thermal_memory/evidence_table.md](01_thermal_memory/evidence_table.md) · data: [01_thermal_memory/data.json](01_thermal_memory/data.json)
+Improvement name: retaining & recovering evidence beyond active GPU working set. Table: [01_thermal_memory/evidence_table.md](01_thermal_memory/evidence_table.md) · data: [01_thermal_memory/data.json](01_thermal_memory/data.json)
 
 ![Series A answers of 24 per card per length](01_thermal_memory/charts/a1_series_a_answers_grid.png)
 
