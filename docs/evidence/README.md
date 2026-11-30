@@ -6,6 +6,34 @@ Work-item numbers such as #984, job ids (job-...) and attestation ids (att-...) 
 
 In these tables "brief" means a figure as first reported inside the project, before it was checked against the file; "Brief against source" lists each such figure beside what the file holds.
 
+## Claims in the README and where their evidence is
+
+One row per verifiable claim in the top-level [README](../../README.md). Links go to the data, tables and reports already in this repository; nothing on this list is new. Paths are relative to this folder. Each linked section states its own scope and limits.
+
+| Claim in the README | Data and tables | Report or paper |
+|---|---|---|
+| Chat speed from the 2016 Tesla P100 to the 2025 RTX PRO 6000 (460.6 tok/s on an RTX PRO 6000; 10.7 to 28.4 on three 6 GB cards) | [Ten years of cards](../../README_AGENTS.md#measured-performance-16k-64k--262k-context-across-6-nvidia-generations) · [at a glance](../../README_AGENTS.md#1-local-inference-speed-long-context--edge-hardware-atlas-ingine) | [chart](../media/best_speeds_by_card.png) |
+| Six engines on one RTX 3090 (220.15 tok/s) and the RTX 5090 rows | [At a glance](../../README_AGENTS.md#1-local-inference-speed-long-context--edge-hardware-atlas-ingine) · [upstream RTX 5090 results](../../README_AGENTS.md#upstream-rtx-5090-and-abliteration-results) | [public recipes on one harness](../media/best_public_recipes_one_harness.png) |
+| Tesla V100 matched test against StrataEngine SQ-20 (463.4 against 258.6 tok/s at 64 requests) | [Tesla V100 section](../../README_AGENTS.md#tesla-v100-sm_70-matched-test-load-multi-gpu-and-other-engines-published-figures) | [single-card sheet](../media/v100_single_card.png) |
+| 25 cards, 6 GB to 48 GB, with the 9 GB checkpoint (25 of 25 at 16K, 23 of 25 at 64K) | [25-card tables](../../README_AGENTS.md#physical-gpu-measurements-with-the-9-gb-checkpoint) | [Physical GPU benchmarks](../consumer_gpu_911_benchmarks.md) |
+| Long context at six lengths to 5,000,000 tokens (1,050 of 1,080; sealed set 988 of 1,008) | [01_thermal_memory](#01_thermal_memory) · [evidence table](01_thermal_memory/evidence_table.md) · [data.json](01_thermal_memory/data.json) · [numbers](../../README_AGENTS.md#six-lengths-to-5000000-tokens-development-build-not-merged) | [Five-million-token ladder](../FIVE_MILLION_SILICON_LADDER.md) |
+| Past 5,000,000 tokens on one Tesla V100 32 GB (24 of 24 at 10 million; 22 of 24 at 24 million) | [Numbers](../../README_AGENTS.md#past-5000000-tokens-on-one-tesla-v100-32-gb-development-build-not-merged) | [single-card sheet](../media/v100_single_card.png) |
+| Bounded window against dense KV on one Tesla V100, 131K to 655K tokens | [01_thermal_memory](#01_thermal_memory) · [what is measured](../../README_AGENTS.md#speed-as-the-context-fills-what-is-measured) | [chart](01_thermal_memory/charts/e_one_v100_bounded_against_dense.png) |
+| 1,048,576 tokens with every token's keys and values on one Tesla V100 | [1M on 6 GB to 96 GB](../../README_AGENTS.md#1000000-token-context-6-gb-to-96-gb-silicon) | [single-card sheet](../media/v100_single_card.png) |
+| Earlier four-length run, whose pass rule at 5,000,000 tokens failed on both cards | [Numbers](../../README_AGENTS.md#2097152-and-5000000-tokens-in-bounded-gpu-memory-development-build-not-merged) | [01_thermal_memory](#01_thermal_memory) |
+| Verified Ledger, five modalities on one RTX 3090 (7 of 23 and 15 of 23 proposed; 1 of 46 past the host check) | [Result file](verified_ledger_safety/multimodal_safety_results_v2_3arm.json) | [Poisoned-skill and five-modality audit](../POISONED_SKILL_LEDGER_TEST.md) |
+| Adversarial images against bare weights (11 of 11) and the 18 live and 31 obfuscated vectors blocked | In the report | [Visual injection audit](../VISUAL_INJECTION_LEDGER_TEST.md) |
+| 500-turn preregistered ledger run (0 of 400 past the ledger; 42 of 100 benign in both arms) | [Table](../../README_AGENTS.md#3-verified-ledger-coding-hardware-cad--alignment-inkling-2-mini-unchanged-weights) | Scope notes in the table |
+| No detectable difference on BFCL v3, Robo Use, CypherBench and Text2Cypher, and other failures | [Negative results](../../README_AGENTS.md#4-published-negative-results--failure-boundaries) | [Soft-token NO-GO](../../README_AGENTS.md#no-go-long-document-soft-token-compression) |
+| Omni by Atlas: Plato's Key cut MiniMax-H3 picture peak VRAM from 65.05 GiB to 20.76 GiB; seven tasks on one RTX PRO 6000 | [Plato's Key benchmarks](../../README_AGENTS.md#2-omni-by-atlas--zero-gradient-platos-key-benchmarks-0-gradient-steps-0-trunk-edits) · [contact sheets, with failed transfers](../../modules/zero_gradient_omni_modal_grafting/COMPARISONS.md) | Paper: [PAPER.md](../../modules/zero_gradient_omni_modal_grafting/PAPER.md) · [PDF](../../modules/zero_gradient_omni_modal_grafting/PAPER.pdf) |
+| Pack quality: mean KLD against weight size, 22 rows | [All 22 rows](../../README_AGENTS.md#inkling-2-mini-packs-mean-kld-against-weight-size-all-22-rows) | [KLD against weight size](../KLD_VS_WEIGHT_SIZE.md) |
+| LoRA cartridges and stacking | [Technical reference](../LORA_CARTRIDGE_AGENT_GUIDE.md) | [Stacking report](../LORA_MANIFOLD_STACKING_REPORT.md) |
+| Async KV compaction, the SQ4 weight format, E0M3 kernel routes, branch receipts | [Sections](#sections) below | Each section's evidence table |
+
+Data in this folder that no README claim cites: [four Tesla V100 cards, one dense context](four_v100_dense_run/showcase_data.md) · [prefill data](long_context_videos/video3_prefill_data.md) and [decode data](long_context_videos/video4_decode_data.md) behind the long-context videos.
+
+Papers and addenda in one place: [Zero-Gradient Omni-Modal Grafting](../../modules/zero_gradient_omni_modal_grafting/PAPER.md) ([PDF](../../modules/zero_gradient_omni_modal_grafting/PAPER.pdf), [LaTeX](../../modules/zero_gradient_omni_modal_grafting/PAPER.tex)) · [cross-family scaling addendum](../../modules/zero_gradient_omni_modal_grafting/ADDENDUM_CROSS_FAMILY_SCALING.md) · [biological and robotics manifolds addendum](../../modules/zero_gradient_omni_modal_grafting/ADDENDUM_BIOLOGICAL_AND_ROBOTICS_MANIFOLDS.md) · [prior-art disclosure](../../modules/zero_gradient_omni_modal_grafting/PRIOR_ART_DISCLOSURE_v0.3.md) · [host-enforced alignment](../../modules/zero_gradient_omni_modal_grafting/HOST_ENFORCED_ALIGNMENT.md) · [papers hub on the website](https://monkeyalignment.com/papers/).
+
 ## Sections
 
 | Section | Improvement name | Scope tags present | VERIFIED | NOT VERIFIED | PENDING | Table |
