@@ -11,6 +11,7 @@
 #pragma once
 
 #include "core/act.h"
+#include "kernels/dense/dense.h"
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -132,7 +133,7 @@ void commit_store(const float* kv, const DraftParams* p, const CtxLayers& L, cud
 // xn = bf16(rms(res) * in_norm). Also clears the per-step picks (uint64 [GAMMA]).
 void embed_block(const ActT* embed, const float* embed_norm, const ActT* mask_embed,
                  const ActT* in_norm, const DraftParams* p, ActT* res, ActT* xn,
-                 unsigned long long* picks, cudaStream_t stream, bool embed_q4 = false);
+                 unsigned long long* picks, cudaStream_t stream, bool embed_q4 = false, bool embed_q8 = false);
 
 // A round's transition in one launch: sets p (commit_feats, ncommit, start, anchor, P) from the round inputs,
 // and does commit_mix and embed_block for those values (the same arithmetic as the two launches).
@@ -140,7 +141,7 @@ void round_begin(DraftParams* p, const RoundInputs& in, const ActT* alpha, const
                  const ActT* f_norm, const ActT* embed, const float* embed_norm,
                  const ActT* mask_embed, const ActT* in_norm, ActT* xin,
                  ActT* f_rnn, ActT* res, ActT* xn, unsigned long long* picks,
-                 cudaStream_t stream, bool embed_q4 = false);
+                 cudaStream_t stream, bool embed_q4 = false, bool embed_q8 = false);
 
 // q/k/v of the block rows: qkv fp32 [8, 5120] (BF16 values). q, k: bf16(rope(bf16(rms_head * norm))) at
 // positions P + i; v as is. q -> q_out bf16 [8, 24, 128]. Keys/values go to the cache (BF16 or E4M3 rows):
@@ -188,10 +189,26 @@ std::size_t topk_workspace_bytes(int rows, int V);
 void topk_candidates(const float* base, int rows, int V, const std::int32_t* map, float* cand_val,
                      std::int32_t* cand_idx, void* ws, cudaStream_t stream);
 
+// Row-sharded target unembedding reachable from rank 0 (single shard for TP1, peer-accessible shards for TP>1).
+struct HeadShards {
+  static constexpr int MAX_SHARDS = 4;
+  kernels::dense::Matrix shard[MAX_SHARDS]{};
+  int n_shards = 0;
+  int rows_per_shard = 0;
+  int total_rows = 0;
+  bool blocked() const noexcept { return n_shards > 0 && shard[0].blk_off != nullptr; }
+};
+
 // Copies head rows ids[0..n) of src [V, row_bytes] (+ the FP32 row scales of FP8 rows if src_scale) to dst
 // rows 0..n (+ dst_scale) and sets map[i] = ids[i]. row_bytes: a multiple of 16.
 void gather_head_rows(const void* src, const float* src_scale, std::size_t row_bytes, const std::int32_t* ids, int n,
                       void* dst, float* dst_scale, std::int32_t* map, cudaStream_t stream);
+// Sharded / blocked-Q6_K variant: copies rows ids[0..n) from hs into dst starting at row dst_row0.
+// When hs.blocked(), dst_w receives int8 codes [*, H] and dst_q6_scales receives FP32 scales [*, H/16] (stored
+// in a uint16_t buffer as two uint16s per float, matching gemv_blk_v70_kernel FMT 2).
+void gather_head_rows_shards(const HeadShards& hs, std::size_t row_bytes, const std::int32_t* ids, int n,
+                             int dst_row0, void* dst_w, float* dst_scale, std::uint16_t* dst_q6_scales,
+                             std::int32_t* map, cudaStream_t stream);
 
 // part[i, r] = sum_{c >= 512} rnn_w[r, c] z_i[c] in fp32, z_i[512:] = (h[i], f_rnn): the step-independent
 // part of the rnn projection. rnn_w bf16 [768, 5120], h bf16 [GAMMA, H], f_rnn bf16 [H], part fp32 [7, 768].
@@ -230,6 +247,9 @@ void markov_finish(const std::int32_t* cand_idx, const float* cand_logits, const
 // double -> bfloat16 conversion).
 void fold_head(const void* u, const float* u_scale, int rows, const ActT* hw, const ActT* hb,
                ActT* fold_w, ActT* fold_b, cudaStream_t stream);
+// Sharded / blocked-Q6_K variant of fold_head (reads remote shards over CUDA peer access when n_shards > 1).
+void fold_head_shards(const HeadShards& hs, const ActT* hw, const ActT* hb,
+                      ActT* fold_w, ActT* fold_b, cudaStream_t stream);
 
 // Fills n floats with `value`.
 void fill(float* x, std::size_t n, float value, cudaStream_t stream);
@@ -343,6 +363,81 @@ void dflash2_select_path(const float* cand_val, const std::int32_t* cand_idx, co
                          const ActT* pred_cb, const ActT* succ_cb, std::int32_t* prev_cand,
                          float* draft_logits, int V, float softcap, bool softcap_after_correction,
                          std::int32_t* tokens, float* conf, float* qstats, DraftParams* p,
+                         cudaStream_t stream);
+
+// ---- Batched multi-slot DSpark helpers (S <= 4 active slots, shared weights, per-slot contexts) ---------
+
+// Descriptor of up to kMaxBatchSlots active slots in a batched commit+draft step.
+// Passed via a device pointer `const BatchSlotDesc* slots` so captured CUDA graphs for a given active slot
+// count `S` work for any subset/permutation of physical slots without re-capture.
+inline constexpr int kMaxBatchSlots = 4;
+
+struct BatchSlotDesc {
+  DraftParams* params[kMaxBatchSlots] = {};
+  CtxLayers ctx[kMaxBatchSlots]{};
+  ActT* f_rnn[kMaxBatchSlots] = {};
+  ActT* state[kMaxBatchSlots] = {};
+  ActT* latent[kMaxBatchSlots] = {};
+  unsigned long long* picks[kMaxBatchSlots] = {};
+  std::int32_t* tokens[kMaxBatchSlots] = {};
+  float* conf[kMaxBatchSlots] = {};
+  float* qstats[kMaxBatchSlots] = {};
+  int count = 0;  // S in 1..kMaxBatchSlots
+};
+
+// Batched embed_block across S slots: writes res [S * BLOCK, H], xn [S * BLOCK, H], zeroes picks[s][0..6].
+void embed_block_batch(const ActT* embed, const float* embed_norm, const ActT* mask_embed,
+                       const ActT* in_norm, const BatchSlotDesc* slots, int S, ActT* res, ActT* xn,
+                       cudaStream_t stream, bool embed_q4 = false, bool embed_q8 = false);
+
+// Batched small commit across S slots (each slot commits up to max_commit <= BLOCK rows; total M = S * max_commit):
+// xin is [3, S * max_commit, H], kv is [S * max_commit, 3 * 2 * KV_DIM].
+void commit_mix_batch(const BatchSlotDesc* slots, int S, int max_commit, const ActT* alpha, const ActT* f_norm,
+                      ActT* xin, cudaStream_t stream);
+void commit_store_batch(const float* kv, const BatchSlotDesc* slots, int S, int max_commit, cudaStream_t stream);
+
+// Single-slot chunked prefill commit using FP8 wkv_all_ (no BF16 wkv_ctx / cuBLASLt needed):
+// `n` rows (1..chunk_stride, e.g. chunk_stride = 32) from `feats` [n, 4, H] at positions `start..start+n-1`.
+void prefill_commit_mix(const ActT* feats, int n, int chunk_stride, bool last_piece, const ActT* alpha,
+                        const CtxLayers& L, const ActT* f_norm, ActT* xin, ActT* f_rnn, cudaStream_t stream);
+void prefill_commit_store(const float* kv, int n, int start, int keep_from_local, const CtxLayers& L,
+                          cudaStream_t stream);
+
+// Batched qkv_rope across S slots for layer `layer` (0..2): qkv is [S * BLOCK, QKV_ROWS], q_out is [S * BLOCK, Q_DIM].
+void qkv_rope_batch(const float* qkv, const ActT* q_norm, const ActT* k_norm, const BatchSlotDesc* slots, int S,
+                    int layer, ActT* q_out, bool local, int ctx, cudaStream_t stream);
+
+// Graph-capturable single-slot block_attention that reads k_cache/v_cache/ctx_pos/params from device `slots[slot_idx]`.
+void block_attention_slot(const ActT* q_slot, const BatchSlotDesc* slots, int slot_idx, int layer, int nkeys,
+                          bool local, bool fp8, float* ws, ActT* out_slot, cudaStream_t stream);
+
+// Compacts rows 1..draft_len of each slot's 8-row block from xn [S * BLOCK, H] into h [S * draft_len, H].
+void gather_draft_h(const ActT* xn, int S, int draft_len, ActT* h, cudaStream_t stream);
+
+// Batched Markov head across S slots (greedy-only: no [7, V] draft_logits scatter):
+// draft_len in 1..GAMMA; h is [S * draft_len, H], part is [S * draft_len, RNN_OUT],
+// cand_val/cand_idx/cand_logits are [S * draft_len, CANDIDATES].
+void markov_pre_batch(const ActT* rnn_w, const ActT* h, const BatchSlotDesc* slots, int S, int draft_len, float* part,
+                      cudaStream_t stream);
+void markov_step_batch(int i, const ActT* rnn_w, const ActT* rnn_b, const ActT* w1, const float* part,
+                       const std::int32_t* cand_idx, const BatchSlotDesc* slots, int S, int draft_len,
+                       cudaStream_t stream);
+void markov_logits_batch(int i, const ActT* fold_w, const ActT* fold_b, const float* cand_val,
+                         const std::int32_t* cand_idx, const BatchSlotDesc* slots, int S, int draft_len,
+                         float* cand_logits, cudaStream_t stream);
+void markov_finish_batch(const std::int32_t* cand_idx, const float* cand_logits, const BatchSlotDesc* slots, int S,
+                         int draft_len, cudaStream_t stream);
+
+// Batched greedy acceptance across S slots (1 launch):
+// For each active slot i in [0, S): checks target_argmax[slot_row0[i] + j] == slots->tokens[i][j] for j < slot_m[i]-1,
+// writes out_accepted[i] = acc, out_commit[i] = acc + 1, out_next[i] = target_argmax[slot_row0[i] + acc],
+// and updates slots->params[i] for the subsequent batched commit + draft:
+//   commit_feats = taps + slot_row0[i] * 4 * H, ncommit = acc + 1, start = slot_pos[active_slots[i]],
+//   anchor = out_next[i], P = start + acc + 1.
+void batch_greedy_accept(const std::int32_t* target_argmax, const std::int32_t* active_slots,
+                         const std::int32_t* slot_row0, const std::int32_t* slot_m,
+                         const std::int64_t* slot_pos, const ActT* taps, const BatchSlotDesc* slots, int S,
+                         std::int32_t* out_accepted, std::int32_t* out_commit, std::int32_t* out_next,
                          cudaStream_t stream);
 
 }  // namespace ingine::kernels::draft

@@ -3,6 +3,7 @@
 // Only the first kAlloc experts hold weights; the router bias steers every token to them (several tiles per
 // expert, partial tiles).
 #include "kernels/prefill/prefill.h"
+#include "model/model_data.h"
 #include "prefill/prefill_test.h"
 
 #include <cuda_fp16.h>
@@ -20,7 +21,7 @@ namespace pk = ingine::kernels::prefill;
 
 namespace {
 
-constexpr int H = 2304, I = 1152, E = 128, TOPK = 8;
+constexpr int H = 2304, I = ingine::model::INTER_LOCAL, E = 128, TOPK = 8;  // 576 with INGINE_TP_ETP=ON (TP2)
 constexpr int kAlloc = 10;
 constexpr float kE2M1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 constexpr float kAtlas2[4] = {-1.5f, -0.453125f, 0.453125f, 1.5f};
