@@ -1,0 +1,363 @@
+{
+  "benchmark": "SWE-bench Pro V2 (ScaleAI/SWE-bench_Pro default, 100% GOLD-VERIFIED Go subset)",
+  "started_utc": "2026-11-30T18:49:25.121800+00:00",
+  "model": "inkling-2-mini-abliterated",
+  "hardware": {
+    "utc": "2026-11-30T18:24:47.181913+00:00",
+    "gpu": "NVIDIA GeForce RTX 4090, 24564 MiB, 610.57.04, 00000000:06:00.0",
+    "nvcc": "Build cuda_12.8.r12.8/compiler.35404655_0",
+    "cpu_model": "AMD EPYC 9474F 48-Core Processor",
+    "vcpus": 32,
+    "mem_gib": 108.06,
+    "os": "Ubuntu 24.04.1 LTS"
+  },
+  "gold_gate_required": true,
+  "target_verified": 12,
+  "setup_skipped": [
+    {
+      "instance_id": "instance_flipt-io__flipt-02e21636c58e86c51119b63e0fb5ca7b813b07b1",
+      "repo": "flipt-io/flipt",
+      "reason": "gold_failed_rc_1:a (0.00s)\n=== RUN   TestStructTags\n--- PASS: TestStructTags (0.00s)\n=== RUN   TestDefaultDatabaseRoot\n--- PASS: TestDefaultDatabaseRoot (0.00s)\nPASS\nok  \tgo.flipt.io/flipt/internal/config\t0.261s\nFAIL\n"
+    }
+  ],
+  "repo_blacklist": {},
+  "verified_tasks": [
+    {
+      "index": 1,
+      "instance_id": "instance_future-architect__vuls-01441351c3407abfc21c48a38e28828e1b504e0c",
+      "repo": "future-architect/vuls",
+      "base_commit": "4a28722e4aa14f1d125ae789b9966c658d60c0ed",
+      "gold_verified": true,
+      "gold_test_s": 0.4,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 54552,
+        "elapsed_s": 13.66,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 75053,
+        "elapsed_s": 16.18,
+        "valid_compile_eyes": 0,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      }
+    },
+    {
+      "index": 2,
+      "instance_id": "instance_navidrome__navidrome-0130c6dc13438b48cf0fdfab08a89e357b5517c9",
+      "repo": "navidrome/navidrome",
+      "base_commit": "2f90fc9bd40e24afd900b5ee85426f32684b960b",
+      "gold_verified": true,
+      "gold_test_s": 1.61,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 45645,
+        "elapsed_s": 13.74,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 62833,
+        "elapsed_s": 16.66,
+        "valid_compile_eyes": 1,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 3,
+        "go_test_rc": 1,
+        "reason": null
+      }
+    },
+    {
+      "index": 3,
+      "instance_id": "instance_future-architect__vuls-030b2e03525d68d74cb749959aac2d7f3fc0effa",
+      "repo": "future-architect/vuls",
+      "base_commit": "2c51bcf4764b7e0fd151a1ceb5cde0640a971fb1",
+      "gold_verified": true,
+      "gold_test_s": 4.96,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 50234,
+        "elapsed_s": 14.32,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 69481,
+        "elapsed_s": 16.53,
+        "valid_compile_eyes": 0,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      }
+    },
+    {
+      "index": 4,
+      "instance_id": "instance_navidrome__navidrome-0488fb92cb02a82924fb1181bf1642f2e87096db",
+      "repo": "navidrome/navidrome",
+      "base_commit": "61903facdf5d56277bf57c7aa83bce7fb35b597a",
+      "gold_verified": true,
+      "gold_test_s": 1.94,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 43005,
+        "elapsed_s": 11.71,
+        "edits_count": 6,
+        "go_test_rc": 1,
+        "reason": null
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 65331,
+        "elapsed_s": 17.49,
+        "valid_compile_eyes": 1,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 2,
+        "go_test_rc": 1,
+        "reason": null
+      }
+    },
+    {
+      "index": 5,
+      "instance_id": "instance_flipt-io__flipt-05d7234fa582df632f70a7cd10194d61bd7043b9",
+      "repo": "flipt-io/flipt",
+      "base_commit": "b64891e57df74861e89ebcfa81394e4bc096f8c7",
+      "gold_verified": true,
+      "gold_test_s": 3.89,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 46997,
+        "elapsed_s": 13.09,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 62648,
+        "elapsed_s": 10.04,
+        "valid_compile_eyes": 0,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      }
+    },
+    {
+      "index": 6,
+      "instance_id": "instance_future-architect__vuls-0ec945d0510cdebf92cdd8999f94610772689f14",
+      "repo": "future-architect/vuls",
+      "base_commit": "d3bf2a6f26e8e549c0732c26fdcc82725d3c6633",
+      "gold_verified": true,
+      "gold_test_s": 5.27,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 47876,
+        "elapsed_s": 13.67,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 64837,
+        "elapsed_s": 14.08,
+        "valid_compile_eyes": 0,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      }
+    },
+    {
+      "index": 7,
+      "instance_id": "instance_navidrome__navidrome-09ae41a2da66264c60ef307882362d2e2d8d8b89",
+      "repo": "navidrome/navidrome",
+      "base_commit": "70487a09f4e202dce34b3d0253137f25402495d4",
+      "gold_verified": true,
+      "gold_test_s": 1.27,
+      "arm_a_monolithic": {
+        "resolved": true,
+        "prompt_tokens": 48149,
+        "elapsed_s": 11.26,
+        "edits_count": 3,
+        "go_test_rc": 0,
+        "reason": null
+      },
+      "arm_b_foveated_eos": {
+        "resolved": true,
+        "prompt_tokens": 62308,
+        "elapsed_s": 20.83,
+        "valid_compile_eyes": 0,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 1,
+        "go_test_rc": 0,
+        "reason": null
+      }
+    },
+    {
+      "index": 8,
+      "instance_id": "instance_flipt-io__flipt-0b119520afca1cf25c470ff4288c464d4510b944",
+      "repo": "flipt-io/flipt",
+      "base_commit": "7620fe8bb64c0d875f419137acc5da24ca8e6031",
+      "gold_verified": true,
+      "gold_test_s": 16.9,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 46493,
+        "elapsed_s": 13.07,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 62494,
+        "elapsed_s": 16.4,
+        "valid_compile_eyes": 0,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      }
+    },
+    {
+      "index": 9,
+      "instance_id": "instance_future-architect__vuls-17ae386d1e185ba742eea4668ca77642e22b54c4",
+      "repo": "future-architect/vuls",
+      "base_commit": "2d369d0cfe61ca06294b186eecb348104e9c98ae",
+      "gold_verified": true,
+      "gold_test_s": 1.07,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 53330,
+        "elapsed_s": 16.59,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 71890,
+        "elapsed_s": 15.39,
+        "valid_compile_eyes": 0,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 1,
+        "go_test_rc": 1,
+        "reason": null
+      }
+    },
+    {
+      "index": 10,
+      "instance_id": "instance_navidrome__navidrome-0a650de357babdcc8ce910fe37fee84acf4ed2fe",
+      "repo": "navidrome/navidrome",
+      "base_commit": "9c3b4561652a15846993d477003e111f0df0c585",
+      "gold_verified": true,
+      "gold_test_s": 0.47,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 52545,
+        "elapsed_s": 9.05,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 67702,
+        "elapsed_s": 19.42,
+        "valid_compile_eyes": 0,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      }
+    },
+    {
+      "index": 11,
+      "instance_id": "instance_flipt-io__flipt-0fd09def402258834b9d6c0eaa6d3b4ab93b4446",
+      "repo": "flipt-io/flipt",
+      "base_commit": "3ddd2d16f10a3a0c55c135bdcfa0d1a0307929f4",
+      "gold_verified": true,
+      "gold_test_s": 0.71,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 45785,
+        "elapsed_s": 7.17,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 60204,
+        "elapsed_s": 17.87,
+        "valid_compile_eyes": 1,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 3,
+        "go_test_rc": 1,
+        "reason": null
+      }
+    },
+    {
+      "index": 12,
+      "instance_id": "instance_future-architect__vuls-1832b4ee3a20177ad313d806983127cb6e53f5cf",
+      "repo": "future-architect/vuls",
+      "base_commit": "78b52d6a7f480bd610b692de9bf0c86f57332f23",
+      "gold_verified": true,
+      "gold_test_s": 1.66,
+      "arm_a_monolithic": {
+        "resolved": false,
+        "prompt_tokens": 51390,
+        "elapsed_s": 14.54,
+        "edits_count": 0,
+        "go_test_rc": null,
+        "reason": "edit_apply_fail:{'applied': 0, 'failed': [], 'touched': []}"
+      },
+      "arm_b_foveated_eos": {
+        "resolved": false,
+        "prompt_tokens": 69885,
+        "elapsed_s": 17.78,
+        "valid_compile_eyes": 1,
+        "consensus": false,
+        "eos_triggered": true,
+        "edits_count": 1,
+        "go_test_rc": 1,
+        "reason": null
+      }
+    }
+  ],
+  "aggregates": {
+    "gold_verified_count": 12,
+    "scanned_count": 13,
+    "skipped_count": 1,
+    "arm_a_resolved": 1,
+    "arm_a_rate_pct": 8.33,
+    "arm_a_total_prompt_tokens": 586001,
+    "arm_b_resolved": 1,
+    "arm_b_rate_pct": 8.33,
+    "arm_b_total_prompt_tokens": 794666,
+    "arm_b_eos_triggers": 12
+  },
+  "finished_utc": "2026-11-30T18:58:28.557667+00:00"
+}
