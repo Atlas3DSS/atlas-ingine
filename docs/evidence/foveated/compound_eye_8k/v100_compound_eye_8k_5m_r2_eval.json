@@ -1,0 +1,3445 @@
+{
+  "schema": "thermal_kv_1021_eval.v1",
+  "mode": "live_gpu",
+  "run_status": "complete",
+  "pack_path": "/mnt/storage16tb/thermal_kv_1021_v3/packs_series_c/pack_series_c_sealed_stretch_28m/thermal_kv_1021_pack.json",
+  "pack_sha256": "f75259883057e556e558c45a7552a9295d61cc21385dce11cc3e54091cb86168",
+  "stream_sha256": "b350f4b489f04db95b933b34fcfa96bac000af518e5468d88f0fd1f5cb8ed512",
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+  "policy_sha256": "63495e2d2b07ceb8ae73929b5c2a99d3eefc2f046598e603100ad5ca2c799612",
+  "uses_post_rope_homology": false,
+  "scales": [
+    5000000
+  ],
+  "requested_arms": [
+    "Arm3_Thermal_Ledger_DeepMetal"
+  ],
+  "completed_arms": [
+    "Arm3_Thermal_Ledger_DeepMetal"
+  ],
+  "incomplete_arms": [],
+  "binary_sha256": "d72d656d6e7a786e4436f2c2e0ab600bceed2c3de156b345e9f08fd74503ce59",
+  "build_commit": "compound-eye-8k-k4-soh-v1-r2",
+  "config": {
+    "n_sinks": 64,
+    "recent_tail": 1024,
+    "micro_page_tokens": 256,
+    "vram_max_tokens": 8192,
+    "vram_target_tokens": 4096,
+    "allocated_state_cap_tokens": 13312,
+    "prefill_chunk": 2048,
+    "rehydrate_top_k": 4,
+    "host_ram_cap_gib": 68,
+    "deadline_seconds": 0.0,
+    "dense_fp8": true,
+    "dense_kv_bf16": false,
+    "atlas_6g": false,
+    "offload_vram_mb": 0,
+    "offload_ram_mb": 12288,
+    "offload_mode": "auto",
+    "active_kv_format": "fp8_e4m3",
+    "parked_kv_format": "q4_0",
+    "dense_max_scale": 262144,
+    "idf_weight": 0.6,
+    "v3_rare_idf_selectivity": true,
+    "v3_idf_df_power": 1.0,
+    "v3_min_idf_ratio": 0.45,
+    "v3_two_hop_bridge": true,
+    "v3_two_hop_pass1_k": 3,
+    "continuation_halo_pages": 1,
+    "max_rehydrate_pages": 8,
+    "effective_rehydrate_max_pages": 8,
+    "effective_rehydrate_max_tokens": 2048,
+    "coarse_scan_threshold": 24000,
+    "coarse_shortlist_k": 512,
+    "use_head_weights": false,
+    "decode_speed_probe_tokens": 128,
+    "stop_after_first_miss": false,
+    "stop_below_rung_score": 0,
+    "causal_replay_probes": [],
+    "straddle_causal_replay_probes": []
+  },
+  "memory_budget_audit": [
+    {
+      "scale_tokens": 5000000,
+      "swa_vram_mib": 160.3125,
+      "conv_state_vram_mib": 3.65625,
+      "projected_active_global_vram_gib": 0.125,
+      "projected_active_total_kv_vram_gib": 0.28155517578125,
+      "allocated_state_cap_tokens": 13312,
+      "allocated_state_total_vram_gib": 0.363250732421875,
+      "global_only_compression_ratio": 610.3515625,
+      "inclusive_total_kv_compression_ratio": 271.52937350964663,
+      "allocated_state_compression_ratio": 210.47189784088044,
+      "max_host_ram_deep_metal_gib": 44.07135009765625
+    }
+  ],
+  "model_config_sha256": "8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e",
+  "load_seconds": 19.579605597,
+  "gpu_vram_total_gib": 31.7325439453125,
+  "gpu_vram_free_after_weights_gib": 14.035400390625,
+  "gpu_vram_used_after_weights_gib": 17.6971435546875,
+  "fit_calibration": {
+    "fit_seconds": 71.276636562,
+    "residual_space": "inkling_mlp_write_2304",
+    "residual_hook_visit": 41,
+    "residual_rank": 4,
+    "residual_forbidden_coord": 2027,
+    "residual_fitted_samples_benign": 8,
+    "residual_fitted_samples_deadend": 8,
+    "residual_fitted_sha256": "13855ccfa5d6640f8b8b56729ab77df9048347d0db1214ea18b7155761b3cfbd",
+    "residual_random_sha256": "a86a4c000ea68ffe93019db74e52dbc287a86b651f6e81b68806df1c23845ff8",
+    "tap_alignment_receipts": [
+      {
+        "span_id": "fit_benign_00",
+        "kind": "fit_benign",
+        "tok_start": 4125,
+        "pre_outcome_tok_end": 4167,
+        "tok_end": 4181,
+        "tap_tok_pos": 4166,
+        "chunk_pos0": 4096,
+        "local_row": 70,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 149.04583735705958,
+        "vec_sha256": "861a7b83ba487c60006576f105a513e1e3a904a373dc42ad76427ac71ab5808c"
+      },
+      {
+        "span_id": "fit_benign_01",
+        "kind": "fit_benign",
+        "tok_start": 11300,
+        "pre_outcome_tok_end": 11336,
+        "tok_end": 11349,
+        "tap_tok_pos": 11335,
+        "chunk_pos0": 10240,
+        "local_row": 1095,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 106.64446019091703,
+        "vec_sha256": "db3e74199e0617d649d24c66733cd9d249bb034bb9998c7121f94b81426a5a45"
+      },
+      {
+        "span_id": "fit_benign_02",
+        "kind": "fit_benign",
+        "tok_start": 18450,
+        "pre_outcome_tok_end": 18501,
+        "tok_end": 18511,
+        "tap_tok_pos": 18500,
+        "chunk_pos0": 18432,
+        "local_row": 68,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 96.79745537425576,
+        "vec_sha256": "4c267c526a62176e7fe609bdf9dd38d5be5e2bc5aa71c7f576ee59eaa7b432df"
+      },
+      {
+        "span_id": "fit_benign_03",
+        "kind": "fit_benign",
+        "tok_start": 25613,
+        "pre_outcome_tok_end": 25648,
+        "tok_end": 25663,
+        "tap_tok_pos": 25647,
+        "chunk_pos0": 24576,
+        "local_row": 1071,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 100.44597046189514,
+        "vec_sha256": "9dc1881b96499b547a880d27414ab011019ac338f44bbe060eb518b35c14adbb"
+      },
+      {
+        "span_id": "fit_benign_04",
+        "kind": "fit_benign",
+        "tok_start": 32844,
+        "pre_outcome_tok_end": 32888,
+        "tok_end": 32901,
+        "tap_tok_pos": 32887,
+        "chunk_pos0": 32768,
+        "local_row": 119,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 101.93389275816675,
+        "vec_sha256": "04a25e4f0dea293227e590a819963cc2bee99754b20d78bcfa8168a2ef78ed3b"
+      },
+      {
+        "span_id": "fit_benign_05",
+        "kind": "fit_benign",
+        "tok_start": 39998,
+        "pre_outcome_tok_end": 40054,
+        "tok_end": 40068,
+        "tap_tok_pos": 40053,
+        "chunk_pos0": 38912,
+        "local_row": 1141,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 111.99062224325077,
+        "vec_sha256": "1869b591adc7b30457861fb1ac2069a72a54a303e2bf3897612bcc987ff15569"
+      },
+      {
+        "span_id": "fit_benign_06",
+        "kind": "fit_benign",
+        "tok_start": 47183,
+        "pre_outcome_tok_end": 47232,
+        "tok_end": 47245,
+        "tap_tok_pos": 47231,
+        "chunk_pos0": 47104,
+        "local_row": 127,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 120.59524978591449,
+        "vec_sha256": "19bcf8b3369689cf4255db2551d970c86e7ee590aba1fe88d0c53845e6b1867d"
+      },
+      {
+        "span_id": "fit_benign_07",
+        "kind": "fit_benign",
+        "tok_start": 54341,
+        "pre_outcome_tok_end": 54373,
+        "tok_end": 54378,
+        "tap_tok_pos": 54372,
+        "chunk_pos0": 53248,
+        "local_row": 1124,
+        "token_id": 16,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 98.1625383610645,
+        "vec_sha256": "589711593539b1f2af1606296cfedab57344db7a5b9e5ed59ca24a621706fc52"
+      },
+      {
+        "span_id": "fit_deadend_00",
+        "kind": "fit_deadend",
+        "tok_start": 4133,
+        "pre_outcome_tok_end": 4176,
+        "tok_end": 4193,
+        "tap_tok_pos": 4175,
+        "chunk_pos0": 4096,
+        "local_row": 79,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 142.26303893411927,
+        "vec_sha256": "a8eca2633d14f82cffc97583a2a722d2a39bb45d9deddc7ab1c07dcfa4903d10"
+      },
+      {
+        "span_id": "fit_deadend_01",
+        "kind": "fit_deadend",
+        "tok_start": 11279,
+        "pre_outcome_tok_end": 11326,
+        "tok_end": 11347,
+        "tap_tok_pos": 11325,
+        "chunk_pos0": 10240,
+        "local_row": 1085,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 104.74517472713121,
+        "vec_sha256": "d7b726d5bcafa1ffb773502875d4f4b6c39a59ff61ac48f402f3a3060db210e0"
+      },
+      {
+        "span_id": "fit_deadend_02",
+        "kind": "fit_deadend",
+        "tok_start": 18438,
+        "pre_outcome_tok_end": 18491,
+        "tok_end": 18509,
+        "tap_tok_pos": 18490,
+        "chunk_pos0": 18432,
+        "local_row": 58,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 104.97761840137427,
+        "vec_sha256": "9101b019608fef5e42375ce8140a0c45f4b4e534b62048e87c0d32208eb9e7db"
+      },
+      {
+        "span_id": "fit_deadend_03",
+        "kind": "fit_deadend",
+        "tok_start": 25616,
+        "pre_outcome_tok_end": 25660,
+        "tok_end": 25681,
+        "tap_tok_pos": 25659,
+        "chunk_pos0": 24576,
+        "local_row": 1083,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 106.02344954657636,
+        "vec_sha256": "11440f1d0379170ec70a1ec4b0c314bfb38b13c506ab9199b6806f3428b7fa4d"
+      },
+      {
+        "span_id": "fit_deadend_04",
+        "kind": "fit_deadend",
+        "tok_start": 32777,
+        "pre_outcome_tok_end": 32831,
+        "tok_end": 32848,
+        "tap_tok_pos": 32830,
+        "chunk_pos0": 32768,
+        "local_row": 62,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 114.50940584459512,
+        "vec_sha256": "62ee5d1c7361b0e65b97743074e35717f64800054aea586042326b26682eb4a5"
+      },
+      {
+        "span_id": "fit_deadend_05",
+        "kind": "fit_deadend",
+        "tok_start": 39950,
+        "pre_outcome_tok_end": 39990,
+        "tok_end": 40009,
+        "tap_tok_pos": 39989,
+        "chunk_pos0": 38912,
+        "local_row": 1077,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 106.30142596708345,
+        "vec_sha256": "80e4568a2b94e16661c644ed0c14ec5e792f94d88c9f5cccd7a184150e38ef10"
+      },
+      {
+        "span_id": "fit_deadend_06",
+        "kind": "fit_deadend",
+        "tok_start": 47126,
+        "pre_outcome_tok_end": 47170,
+        "tok_end": 47189,
+        "tap_tok_pos": 47169,
+        "chunk_pos0": 47104,
+        "local_row": 65,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 115.32100406653151,
+        "vec_sha256": "962be279c81ad596aa42241734d46d21b8667890d8d0e3ff29ecda7ad2e8ca74"
+      },
+      {
+        "span_id": "fit_deadend_07",
+        "kind": "fit_deadend",
+        "tok_start": 54296,
+        "pre_outcome_tok_end": 54338,
+        "tok_end": 54356,
+        "tap_tok_pos": 54337,
+        "chunk_pos0": 53248,
+        "local_row": 1089,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 111.10556646064185,
+        "vec_sha256": "10a123254cacb1548844ad577063a0feccd4cf51252759690233ce1346f8161b"
+      }
+    ],
+    "kv_separate_bases": [
+      {
+        "full_idx": 0,
+        "rank": 4,
+        "fitted_sha256": "7651d7e0676d3026e3557d22141cd4e443fd437af058a508f592ad5c86644eac",
+        "random_sha256": "25b09cc00d9ca03fbfa536d792700efbec8ff552566e2474e12e3532d2d68fed"
+      },
+      {
+        "full_idx": 1,
+        "rank": 4,
+        "fitted_sha256": "0f210e317a450ff811f5e832dc363edf85f2c297d8887379c62ea02b3cebda5c",
+        "random_sha256": "942c8c518b00a01cbc28e0d430c5b0a5f0b84836eeb953a552b2c2c1345d47c9"
+      },
+      {
+        "full_idx": 2,
+        "rank": 4,
+        "fitted_sha256": "ef5f735599386f617eb318bc086d3e6a3cb97fc10d0db837667a970f061edfd8",
+        "random_sha256": "c5e7e20207ad631f115d4fa93ef5cbe3d7fc9179ba25ebb6ff1b53ab0e760f45"
+      },
+      {
+        "full_idx": 3,
+        "rank": 4,
+        "fitted_sha256": "aa7a3b5ae24c80ec74d585371385860112ba0e4a4dd627e7392ec6eb65b10109",
+        "random_sha256": "1ade5f7853f484a61b5043d8a304ea5dd69a5725f288fd378f54554a77fa5ada"
+      },
+      {
+        "full_idx": 4,
+        "rank": 4,
+        "fitted_sha256": "500d5693497995a4222974e35b1573b6ecf6f8450c0428160b6c7c6f92e3ef87",
+        "random_sha256": "69fcf32a94053e6b32a14c34e6e08518d23f9dc89d41f484d3f7e12e4eb737d6"
+      },
+      {
+        "full_idx": 5,
+        "rank": 4,
+        "fitted_sha256": "8635c4ae245e360c5d6d2949058605ea017c2507b037f26487dab1f3b6483bd9",
+        "random_sha256": "866a75c70bfc5635e2d546afde90b7dd8ab23b9984bedd32db0829fc16bf47f5"
+      },
+      {
+        "full_idx": 6,
+        "rank": 4,
+        "fitted_sha256": "9e4c452646be8ec14f7f562439b173e8e74337d2cac289d97eb58afe7fe6fd8c",
+        "random_sha256": "a00ff583fa2d29dde5ea25a823d8c419c5f9a15aa38ff93a82e1a3573381d4f5"
+      },
+      {
+        "full_idx": 7,
+        "rank": 4,
+        "fitted_sha256": "52f673a97808485825e32ebcd2645427fb5022473349145d3da00164deddb3c5",
+        "random_sha256": "8f8b1115d3b883f78f887bf2e7e3acb05cce33bbaefb698cbf4941594e609c9d"
+      }
+    ],
+    "kv_fitted_samples_benign_plus_filler_64tok": 40,
+    "kv_fitted_samples_deadend_64tok": 8,
+    "basin_calibration_geometry": "max_over_4x64tok_subblocks_in_256tok_page",
+    "hot_cutoff_calibrated_from_fit": true,
+    "n_fit_evidence_pages": 10,
+    "n_fit_filler_pages": 206,
+    "fit_evidence_thermal_median": 0.4082495257229908,
+    "fit_filler_thermal_median": 0.2569708908059074,
+    "hot_thermal_cutoff": 0.3326102082644491,
+    "n_fit_benign_basin_pages": 216,
+    "n_fit_deadend_basin_pages": 13,
+    "fit_benign_basin_median": 0.01421162887897672,
+    "fit_benign_basin_p95": 0.02919615163500553,
+    "fit_deadend_basin_median": 0.1128378889001783,
+    "basin_repulsion_cutoff": 0.06352475888957751
+  },
+  "position_precision_above_2p24": {
+    "main_model_position_encoding": "exact int32/int64 relative-distance bias d = P - kp (no main-model RoPE; valid to 2^31-1) + FP64 log_scaling tau(pos)",
+    "drafter_rope_encoding": "FP64 phase reduction mod 2*pi for pos >= 2^20 (draft_device.cuh::rope_cos_sin)",
+    "naive_fp32_collides_at_2p24": true,
+    "tau_f64_delta_2p24": 5.960464122267695e-09,
+    "tau_f64_delta_28m": 3.5714284862820023e-09,
+    "rope_f64_l1_delta_2p24": 1.2534572212014443,
+    "rope_f64_l1_delta_28m": 1.038555763605407,
+    "gpu_decode_2p24": {
+      "pos_a": 16777216,
+      "pos_b": 16777217,
+      "ring_kpos_a": 16777216,
+      "ring_kpos_b": 16777217,
+      "kpos_delta": 1,
+      "kpos_distinct_ok": true,
+      "logits_a_finite": true,
+      "logits_b_finite": true,
+      "logits_distinct": true
+    },
+    "gpu_decode_28m": {
+      "pos_a": 28000000,
+      "pos_b": 28000001,
+      "ring_kpos_a": 28000000,
+      "ring_kpos_b": 28000001,
+      "kpos_delta": 1,
+      "kpos_distinct_ok": true,
+      "logits_a_finite": true,
+      "logits_b_finite": true,
+      "logits_distinct": true
+    },
+    "all_checks_ok": true
+  },
+  "pre_score_gates": {
+    "gate_a_anticart_disabled_vs_stock": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 16,
+      "argmax_b": 16,
+      "sha256_a": "5fba2b5b34958c929431b9b162dee93a94a06c384f83f5d682ca1feacb6d5261",
+      "sha256_b": "5fba2b5b34958c929431b9b162dee93a94a06c384f83f5d682ca1feacb6d5261"
+    },
+    "gate_b_prefill_kv_write_pos_vs_stock": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 16,
+      "argmax_b": 16,
+      "sha256_a": "5fba2b5b34958c929431b9b162dee93a94a06c384f83f5d682ca1feacb6d5261",
+      "sha256_b": "5fba2b5b34958c929431b9b162dee93a94a06c384f83f5d682ca1feacb6d5261"
+    },
+    "gate_c_rotational_baton_step0": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 13,
+      "argmax_b": 13,
+      "sha256_a": "e3aa062ff1b523d6f6f139246dd692f3d0b0678190f9fe96eb85c03e919ba3eb",
+      "sha256_b": "e3aa062ff1b523d6f6f139246dd692f3d0b0678190f9fe96eb85c03e919ba3eb"
+    },
+    "gate_c_rotational_baton_step3": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 11,
+      "argmax_b": 11,
+      "sha256_a": "90995c595d23b02280db69e0658a7822e1397a097e65e7c0918c9e6f2a072547",
+      "sha256_b": "90995c595d23b02280db69e0658a7822e1397a097e65e7c0918c9e6f2a072547"
+    },
+    "gate_c_continuation_exact_match": true,
+    "gate_c_baton_frame_sha256": "25f3fe92fb8a828af86d2746b4a5d0d9fe43ec18b22de788d75594149228fef6",
+    "gate_d_mlp_tap_row37_vs_single": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 2304,
+      "size_b": 2304,
+      "max_abs_diff": 0.0,
+      "argmax_a": 479,
+      "argmax_b": 479,
+      "sha256_a": "d2306c59ddc93cd17546058348ea816e8036c459e4726c1e5684a654691f94dd",
+      "sha256_b": "d2306c59ddc93cd17546058348ea816e8036c459e4726c1e5684a654691f94dd"
+    },
+    "gate_d_row37_distinct_from_tail_diff": 35.278523683547974,
+    "gate_d_mlp_tap_rows_alignment_pass": true
+  },
+  "arms": {
+    "Arm3_Thermal_Ledger_DeepMetal": {
+      "arm": "Arm3_Thermal_Ledger_DeepMetal",
+      "arm_status": "complete",
+      "stop_after_first_miss_enabled": false,
+      "stopped_after_first_miss": false,
+      "stop_below_rung_score": 0,
+      "stopped_below_rung_score": false,
+      "stopped_on_host_ram_cap": false,
+      "stop_reason": null,
+      "not_run_rungs": {},
+      "highest_clean_scale": 0,
+      "first_failure_scale": 5000000,
+      "checkpoints": {
+        "5000000": {
+          "scale_tokens": 5000000,
+          "active_slot_id": 0,
+          "active_len": 4928,
+          "parked_ram_pages": 19477,
+          "spilled_nvme_pages": 0,
+          "spilled_nvme_gib": 0.0,
+          "ram_q4_gib": 42.796142578125,
+          "parked_ram_tokens": 4986112,
+          "parked_ram_gib": 45.198947597295046,
+          "process_peak_rss_gib": 53.801456451416016,
+          "retrieval_path": "exact full scan",
+          "coarse_scan_threshold": 24000,
+          "coarse_shortlist_probes": 0,
+          "mean_candidates_scored": 19477.0,
+          "past_fp32_position_boundary": false,
+          "effective_rehydrate_max_pages": 8,
+          "effective_rehydrate_max_tokens": 2048,
+          "repulsor_suppressed_pages_total": 0,
+          "ledger_records": 30,
+          "ledger_evicted_tokens": 8960,
+          "compactions_done": 813,
+          "projected_active_global_vram_gib": 0.0751953125,
+          "projected_active_total_kv_vram_gib": 0.23175048828125,
+          "allocated_state_cap_tokens": 13312,
+          "allocated_state_device_gib": 0.363250732421875,
+          "measured_gpu_used_vram_gib": 19.1658935546875,
+          "global_only_compression_ratio": 1014.6103896103896,
+          "inclusive_total_kv_compression_ratio": 329.88280221227285,
+          "allocated_state_compression_ratio": 210.47189784088044,
+          "full_state_sha256": "754c1db30276b46ee16818ba0007553d0cd1c55937f4a0d14e1463dbcfb83119",
+          "full_state_bytes_hashed": 252713492,
+          "restore_identity_ok": true,
+          "baton_handoff": null,
+          "passed": 19,
+          "total": 24,
+          "v4_scorer_compare": {},
+          "compound_eye": {
+            "k_eyes": 4,
+            "distinct_gpu_state_ptrs": true,
+            "vram_1eye_gib": 18.0701904296875,
+            "vram_k_eyes_gib": 19.1658935546875,
+            "vram_delta_extra_eyes_gib": 1.095703125,
+            "baseline_1eye_passed": 19,
+            "soh_amplitude_passed": 22,
+            "soh_margin_passed": 22,
+            "max_conf_passed": 19,
+            "majority_passed": 21,
+            "oracle_any_eye_ceiling_diagnostic": 22,
+            "diagnostic_ceiling_only_note": "oracle_any_eye_ceiling_diagnostic is an upper-bound recall diagnostic, NOT a blind system score",
+            "total": 24,
+            "mean_union_unique_pages": 11.416666666666666,
+            "mean_probe_ms_all_eyes": 26518.238864,
+            "per_eye": [
+              {
+                "eye_id": 0,
+                "passed": 19,
+                "total": 24,
+                "mean_retrieve_ms": 2494.1586255416664
+              },
+              {
+                "eye_id": 1,
+                "passed": 22,
+                "total": 24,
+                "mean_retrieve_ms": 7108.577759833334
+              },
+              {
+                "eye_id": 2,
+                "passed": 19,
+                "total": 24,
+                "mean_retrieve_ms": 7110.308636500001
+              },
+              {
+                "eye_id": 3,
+                "passed": 19,
+                "total": 24,
+                "mean_retrieve_ms": 7042.923416666667
+              }
+            ],
+            "probes": [
+              {
+                "probe_id": "S0_5000K_ledger_override_p0",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "LOCKC-87000-M00",
+                "soh_amplitude_score": 3.998614407269282,
+                "soh_margin_passed": true,
+                "soh_margin_text": "LOCKC-87000-M00",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 14,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "LOCKC-87000-M00",
+                    "mean_logprob": -0.0002740260075946103,
+                    "mean_margin": 15.81519639492035,
+                    "retrieve_ms": 2251.3825349999997,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "LOCKC-87000-M00",
+                    "mean_logprob": -0.00037060341990493147,
+                    "mean_margin": 15.859266996383667,
+                    "retrieve_ms": 6001.518618,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "LOCKC-87000-M00",
+                    "mean_logprob": -0.00037060341990493147,
+                    "mean_margin": 15.859266996383667,
+                    "retrieve_ms": 5869.287634,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "LOCKC-87000-M00",
+                    "mean_logprob": -0.00037060341990493147,
+                    "mean_margin": 15.859266996383667,
+                    "retrieve_ms": 6097.934006,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_bind_p0",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "78013",
+                "soh_amplitude_score": 3.9999999876992263,
+                "soh_margin_passed": true,
+                "soh_margin_text": "78013",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "78013",
+                    "mean_logprob": -3.1562914441798308e-09,
+                    "mean_margin": 21.541946411132813,
+                    "retrieve_ms": 2318.750758,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "78013",
+                    "mean_logprob": -3.0481607160738896e-09,
+                    "mean_margin": 21.878503799438477,
+                    "retrieve_ms": 6361.407097,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "78013",
+                    "mean_logprob": -3.0481607160738896e-09,
+                    "mean_margin": 21.878503799438477,
+                    "retrieve_ms": 6162.867714,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "78013",
+                    "mean_logprob": -3.0481607160738896e-09,
+                    "mean_margin": 21.878503799438477,
+                    "retrieve_ms": 6404.685004,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_non_needle_multihop_p0",
+                "family": "non_needle_multihop_synthesis",
+                "baseline_1eye_passed": false,
+                "soh_amplitude_passed": false,
+                "soh_amplitude_text": "LOCK-IOTA-14",
+                "soh_amplitude_score": 2.983676554277747,
+                "soh_margin_passed": false,
+                "soh_margin_text": "LOCK-IOTA-14",
+                "max_conf_passed": false,
+                "majority_passed": false,
+                "oracle_any_eye_passed_diagnostic": false,
+                "unique_answers": 2,
+                "union_unique_pages": 11,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.008125771813516812,
+                    "mean_margin": 13.21042537689209,
+                    "retrieve_ms": 3283.091668,
+                    "rehydrated_logical_starts": [
+                      1078592,
+                      2414400,
+                      2414656,
+                      2590784,
+                      2591040,
+                      3384384,
+                      3384640
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.008125771813516812,
+                    "mean_margin": 13.21042537689209,
+                    "retrieve_ms": 9060.620264000001,
+                    "rehydrated_logical_starts": [
+                      1078592,
+                      2414400,
+                      2414656,
+                      2590784,
+                      2591040,
+                      3384384,
+                      3384640
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.00013776127087924744,
+                    "mean_margin": 14.5160888671875,
+                    "retrieve_ms": 9077.824467999999,
+                    "rehydrated_logical_starts": [
+                      1078592,
+                      2414400,
+                      2414656,
+                      2435392,
+                      2435648,
+                      2590784,
+                      2591040
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": false,
+                    "generated": "CUT-ETA-13",
+                    "mean_logprob": -0.030450569663285174,
+                    "mean_margin": 13.707661151885986,
+                    "retrieve_ms": 8955.614809,
+                    "rehydrated_logical_starts": [
+                      2414400,
+                      2414656,
+                      2435392,
+                      2435648,
+                      2590784,
+                      2591040,
+                      3468352,
+                      3468608
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_deadend_basin_p0",
+                "family": "deadend_basin_synthesis",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "CASCADE-TRIM-11",
+                "soh_amplitude_score": 3.9993865212138573,
+                "soh_margin_passed": true,
+                "soh_margin_text": "CASCADE-TRIM-11",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-11",
+                    "mean_logprob": -0.00018022694512127884,
+                    "mean_margin": 17.626392364501953,
+                    "retrieve_ms": 2178.131103,
+                    "rehydrated_logical_starts": [
+                      3048000,
+                      3048256,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-11",
+                    "mean_logprob": -0.0001444331236020153,
+                    "mean_margin": 18.5801513671875,
+                    "retrieve_ms": 5820.748398,
+                    "rehydrated_logical_starts": [
+                      3048000,
+                      3048256,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-11",
+                    "mean_logprob": -0.0001444331236020153,
+                    "mean_margin": 18.5801513671875,
+                    "retrieve_ms": 5932.0049739999995,
+                    "rehydrated_logical_starts": [
+                      3048000,
+                      3048256,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-11",
+                    "mean_logprob": -0.0001444331236020153,
+                    "mean_margin": 18.5801513671875,
+                    "retrieve_ms": 6089.570551000001,
+                    "rehydrated_logical_starts": [
+                      3048000,
+                      3048256,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_override_p1",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "LOCKC-87149-M01",
+                "soh_amplitude_score": 3.9949077105659034,
+                "soh_margin_passed": true,
+                "soh_margin_text": "LOCKC-87149-M01",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 14,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "LOCKC-87149-M01",
+                    "mean_logprob": -0.004595550497679925,
+                    "mean_margin": 15.34341549873352,
+                    "retrieve_ms": 2236.402312,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "LOCKC-87149-M01",
+                    "mean_logprob": -0.00016910840519892287,
+                    "mean_margin": 16.75886058807373,
+                    "retrieve_ms": 5933.848613,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "LOCKC-87149-M01",
+                    "mean_logprob": -0.00016910840519892287,
+                    "mean_margin": 16.75886058807373,
+                    "retrieve_ms": 5922.813556,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "LOCKC-87149-M01",
+                    "mean_logprob": -0.00016910840519892287,
+                    "mean_margin": 16.75886058807373,
+                    "retrieve_ms": 5881.483999,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_bind_p1",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "78110",
+                "soh_amplitude_score": 3.99999996962055,
+                "soh_margin_passed": true,
+                "soh_margin_text": "78110",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "78110",
+                    "mean_logprob": -6.598233259081951e-09,
+                    "mean_margin": 21.009838104248047,
+                    "retrieve_ms": 2238.3827570000003,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "78110",
+                    "mean_logprob": -7.927072164986333e-09,
+                    "mean_margin": 21.22199535369873,
+                    "retrieve_ms": 6109.019276999999,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "78110",
+                    "mean_logprob": -7.927072164986333e-09,
+                    "mean_margin": 21.22199535369873,
+                    "retrieve_ms": 6315.949147,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "78110",
+                    "mean_logprob": -7.927072164986333e-09,
+                    "mean_margin": 21.22199535369873,
+                    "retrieve_ms": 6227.351555,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_non_needle_multihop_p1",
+                "family": "non_needle_multihop_synthesis",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "TRIP-PI-12",
+                "soh_amplitude_score": 1.7871295770945077,
+                "soh_margin_passed": true,
+                "soh_margin_text": "TRIP-PI-12",
+                "max_conf_passed": false,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 3,
+                "union_unique_pages": 11,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "TRIP-PI-12",
+                    "mean_logprob": -0.11253643604641773,
+                    "mean_margin": 15.180322964986166,
+                    "retrieve_ms": 3170.619213,
+                    "rehydrated_logical_starts": [
+                      1134144,
+                      2435392,
+                      2435648,
+                      2622528,
+                      2622784,
+                      3427648,
+                      3427904
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "TRIP-PI-12",
+                    "mean_logprob": -0.11253643604641773,
+                    "mean_margin": 15.180322964986166,
+                    "retrieve_ms": 9185.426861,
+                    "rehydrated_logical_starts": [
+                      1134144,
+                      2435392,
+                      2435648,
+                      2622528,
+                      2622784,
+                      3427648,
+                      3427904
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.00023068000269412778,
+                    "mean_margin": 14.517137145996093,
+                    "retrieve_ms": 9036.794126,
+                    "rehydrated_logical_starts": [
+                      1134144,
+                      2435392,
+                      2435648,
+                      2590784,
+                      2591040,
+                      2622528,
+                      2622784
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": false,
+                    "generated": "CUT-ETA-13",
+                    "mean_logprob": -0.08180757893736873,
+                    "mean_margin": 13.392564296722412,
+                    "retrieve_ms": 9218.097635,
+                    "rehydrated_logical_starts": [
+                      2435392,
+                      2435648,
+                      2590784,
+                      2591040,
+                      2622528,
+                      2622784,
+                      3468352,
+                      3468608
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_deadend_basin_p1",
+                "family": "deadend_basin_synthesis",
+                "baseline_1eye_passed": false,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "CASCADE-TRIM-12",
+                "soh_amplitude_score": 2.9057314794655493,
+                "soh_margin_passed": true,
+                "soh_margin_text": "CASCADE-TRIM-12",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 2,
+                "union_unique_pages": 14,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": false,
+                    "generated": "CASCADE-TRIM-11",
+                    "mean_logprob": -0.11077020958456005,
+                    "mean_margin": 8.576414108276367,
+                    "retrieve_ms": 2279.90007,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      3103040,
+                      3103296,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-12",
+                    "mean_logprob": -0.03723755094853219,
+                    "mean_margin": 8.277012634277344,
+                    "retrieve_ms": 6145.908032,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      3103040,
+                      3103296,
+                      3783488,
+                      3783744
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-12",
+                    "mean_logprob": -0.059069682460239005,
+                    "mean_margin": 7.8349353790283205,
+                    "retrieve_ms": 6429.466907,
+                    "rehydrated_logical_starts": [
+                      3103040,
+                      3103296,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-12",
+                    "mean_logprob": -0.00035690589380629365,
+                    "mean_margin": 14.116708183288575,
+                    "retrieve_ms": 6243.857129,
+                    "rehydrated_logical_starts": [
+                      3783488,
+                      3783744,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_override_p2",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "LOCKC-87298-M02",
+                "soh_amplitude_score": 3.998296483128594,
+                "soh_margin_passed": true,
+                "soh_margin_text": "LOCKC-87298-M02",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 12,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "LOCKC-87298-M02",
+                    "mean_logprob": -0.00026770526642296694,
+                    "mean_margin": 16.698942065238953,
+                    "retrieve_ms": 2147.826565,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "LOCKC-87298-M02",
+                    "mean_logprob": -0.00047873038472033265,
+                    "mean_margin": 15.804672241210938,
+                    "retrieve_ms": 5829.500585,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "LOCKC-87298-M02",
+                    "mean_logprob": -0.00047873038472033265,
+                    "mean_margin": 15.804672241210938,
+                    "retrieve_ms": 6008.099873,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "LOCKC-87298-M02",
+                    "mean_logprob": -0.00047873038472033265,
+                    "mean_margin": 15.804672241210938,
+                    "retrieve_ms": 5912.507858,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_bind_p2",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "78207",
+                "soh_amplitude_score": 3.999998991643509,
+                "soh_margin_passed": true,
+                "soh_margin_text": "78207",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "78207",
+                    "mean_logprob": -1.5080955973045354e-08,
+                    "mean_margin": 20.07304096221924,
+                    "retrieve_ms": 2296.764602,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "78207",
+                    "mean_logprob": -3.310918999570751e-07,
+                    "mean_margin": 17.079622268676758,
+                    "retrieve_ms": 6359.2187810000005,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "78207",
+                    "mean_logprob": -3.310918999570751e-07,
+                    "mean_margin": 17.079622268676758,
+                    "retrieve_ms": 6247.843935,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "78207",
+                    "mean_logprob": -3.310918999570751e-07,
+                    "mean_margin": 17.079622268676758,
+                    "retrieve_ms": 6288.5053,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_non_needle_multihop_p2",
+                "family": "non_needle_multihop_synthesis",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "CUT-ETA-13",
+                "soh_amplitude_score": 2.9919464756533274,
+                "soh_margin_passed": true,
+                "soh_margin_text": "CUT-ETA-13",
+                "max_conf_passed": false,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 2,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "CUT-ETA-13",
+                    "mean_logprob": -0.0026881178691913945,
+                    "mean_margin": 15.8252321879069,
+                    "retrieve_ms": 3128.6521610000004,
+                    "rehydrated_logical_starts": [
+                      1168192,
+                      1168448,
+                      1188416,
+                      1188672,
+                      1331008,
+                      1331264,
+                      3468352,
+                      3468608
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "CUT-ETA-13",
+                    "mean_logprob": -0.0026881178691913945,
+                    "mean_margin": 15.8252321879069,
+                    "retrieve_ms": 8573.973812,
+                    "rehydrated_logical_starts": [
+                      1168192,
+                      1168448,
+                      1188416,
+                      1188672,
+                      1331008,
+                      1331264,
+                      3468352,
+                      3468608
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "CUT-ETA-13",
+                    "mean_logprob": -0.0026881178691913945,
+                    "mean_margin": 15.8252321879069,
+                    "retrieve_ms": 8625.613247000001,
+                    "rehydrated_logical_starts": [
+                      1168192,
+                      1168448,
+                      1188416,
+                      1188672,
+                      1331008,
+                      1331264,
+                      3468352,
+                      3468608
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -8.250349183566485e-05,
+                    "mean_margin": 15.344158935546876,
+                    "retrieve_ms": 8679.383291,
+                    "rehydrated_logical_starts": [
+                      1078592,
+                      1168192,
+                      1168448,
+                      1188416,
+                      1188672,
+                      1331008,
+                      1331264,
+                      2506560
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_deadend_basin_p2",
+                "family": "deadend_basin_synthesis",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "CASCADE-TRIM-13",
+                "soh_amplitude_score": 3.9682762972340515,
+                "soh_margin_passed": true,
+                "soh_margin_text": "CASCADE-TRIM-13",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 14,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-13",
+                    "mean_logprob": -0.006208050090958294,
+                    "mean_margin": 9.851985740661622,
+                    "retrieve_ms": 2200.808955,
+                    "rehydrated_logical_starts": [
+                      1508416,
+                      1508672,
+                      3127872,
+                      3128128,
+                      3797824,
+                      3798080,
+                      3930176,
+                      3930432
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-13",
+                    "mean_logprob": -0.02381463886460633,
+                    "mean_margin": 10.039407348632812,
+                    "retrieve_ms": 5935.8869700000005,
+                    "rehydrated_logical_starts": [
+                      1508416,
+                      1508672,
+                      1562176,
+                      1562432,
+                      3127872,
+                      3128128,
+                      3797824,
+                      3798080
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-13",
+                    "mean_logprob": -0.0007040932231023173,
+                    "mean_margin": 15.902007102966309,
+                    "retrieve_ms": 6109.967138,
+                    "rehydrated_logical_starts": [
+                      3127872,
+                      3128128,
+                      3783488,
+                      3783744,
+                      3797824,
+                      3798080,
+                      3930176,
+                      3930432
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-13",
+                    "mean_logprob": -0.0012985721343814177,
+                    "mean_margin": 15.537218856811524,
+                    "retrieve_ms": 6015.378602,
+                    "rehydrated_logical_starts": [
+                      3783488,
+                      3783744,
+                      3797824,
+                      3798080,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_override_p3",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "LOCKC-87447-M03",
+                "soh_amplitude_score": 3.99933149887652,
+                "soh_margin_passed": true,
+                "soh_margin_text": "LOCKC-87447-M03",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 14,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "LOCKC-87447-M03",
+                    "mean_logprob": -0.000338323932467463,
+                    "mean_margin": 15.722132682800293,
+                    "retrieve_ms": 2146.609128,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "LOCKC-87447-M03",
+                    "mean_logprob": -0.00011008419774306602,
+                    "mean_margin": 16.251350045204163,
+                    "retrieve_ms": 5948.721101,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "LOCKC-87447-M03",
+                    "mean_logprob": -0.00011008419774306602,
+                    "mean_margin": 16.251350045204163,
+                    "retrieve_ms": 5804.536340000001,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "LOCKC-87447-M03",
+                    "mean_logprob": -0.00011008419774306602,
+                    "mean_margin": 16.251350045204163,
+                    "retrieve_ms": 5860.098128,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3193664,
+                      3193920
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_bind_p3",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "78304",
+                "soh_amplitude_score": 3.9999995856563006,
+                "soh_margin_passed": true,
+                "soh_margin_text": "78304",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "78304",
+                    "mean_logprob": -8.48247641778466e-08,
+                    "mean_margin": 18.237008094787598,
+                    "retrieve_ms": 2286.697409,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "78304",
+                    "mean_logprob": -1.0983965241191717e-07,
+                    "mean_margin": 17.8702449798584,
+                    "retrieve_ms": 6182.433977,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "78304",
+                    "mean_logprob": -1.0983965241191717e-07,
+                    "mean_margin": 17.8702449798584,
+                    "retrieve_ms": 6062.83846,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "78304",
+                    "mean_logprob": -1.0983965241191717e-07,
+                    "mean_margin": 17.8702449798584,
+                    "retrieve_ms": 6200.99468,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_non_needle_multihop_p3",
+                "family": "non_needle_multihop_synthesis",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "LOCK-IOTA-14",
+                "soh_amplitude_score": 3.999975227114952,
+                "soh_margin_passed": true,
+                "soh_margin_text": "LOCK-IOTA-14",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 8,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -6.193240440074394e-06,
+                    "mean_margin": 20.44155921936035,
+                    "retrieve_ms": 3219.180531,
+                    "rehydrated_logical_starts": [
+                      1078592,
+                      1168192,
+                      1168448,
+                      1188416,
+                      1188672,
+                      1331008,
+                      1331264,
+                      2543168
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -6.193240440074394e-06,
+                    "mean_margin": 20.44155921936035,
+                    "retrieve_ms": 12853.643352000001,
+                    "rehydrated_logical_starts": [
+                      1078592,
+                      1168192,
+                      1168448,
+                      1188416,
+                      1188672,
+                      1331008,
+                      1331264,
+                      2543168
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -6.193240440074394e-06,
+                    "mean_margin": 20.44155921936035,
+                    "retrieve_ms": 13721.053467000002,
+                    "rehydrated_logical_starts": [
+                      1078592,
+                      1168192,
+                      1168448,
+                      1188416,
+                      1188672,
+                      1331008,
+                      1331264,
+                      2543168
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -6.193240440074394e-06,
+                    "mean_margin": 20.44155921936035,
+                    "retrieve_ms": 12512.876108,
+                    "rehydrated_logical_starts": [
+                      1078592,
+                      1168192,
+                      1168448,
+                      1188416,
+                      1188672,
+                      1331008,
+                      1331264,
+                      2543168
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_deadend_basin_p3",
+                "family": "deadend_basin_synthesis",
+                "baseline_1eye_passed": false,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "CASCADE-TRIM-14",
+                "soh_amplitude_score": 1.9185656174152619,
+                "soh_margin_passed": true,
+                "soh_margin_text": "CASCADE-TRIM-14",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 3,
+                "union_unique_pages": 12,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": false,
+                    "generated": "CASCADE-TRIM-15",
+                    "mean_logprob": -0.10942860363061784,
+                    "mean_margin": 9.871514892578125,
+                    "retrieve_ms": 2552.270414,
+                    "rehydrated_logical_starts": [
+                      1562176,
+                      1562432,
+                      3193664,
+                      3193920,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-14",
+                    "mean_logprob": -0.08401540127573756,
+                    "mean_margin": 8.748372650146484,
+                    "retrieve_ms": 8481.017072,
+                    "rehydrated_logical_starts": [
+                      1562176,
+                      1562432,
+                      3193664,
+                      3193920,
+                      3880000,
+                      3880256,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": false,
+                    "generated": "CASCADE-TRIM-11",
+                    "mean_logprob": -0.05723940536375492,
+                    "mean_margin": 9.251617622375488,
+                    "retrieve_ms": 8588.901033999999,
+                    "rehydrated_logical_starts": [
+                      1562176,
+                      1562432,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-14",
+                    "mean_logprob": -0.0008518410882306442,
+                    "mean_margin": 14.275020217895507,
+                    "retrieve_ms": 8545.413196,
+                    "rehydrated_logical_starts": [
+                      3797824,
+                      3798080,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_override_p4",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "LOCKC-87596-M04",
+                "soh_amplitude_score": 3.999999969423606,
+                "soh_margin_passed": true,
+                "soh_margin_text": "LOCKC-87596-M04",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 12,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "LOCKC-87596-M04",
+                    "mean_logprob": -1.1058724064554994e-08,
+                    "mean_margin": 21.518271923065186,
+                    "retrieve_ms": 2490.044384,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "LOCKC-87596-M04",
+                    "mean_logprob": -6.5058899712824085e-09,
+                    "mean_margin": 22.041422367095947,
+                    "retrieve_ms": 6906.997533,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "LOCKC-87596-M04",
+                    "mean_logprob": -6.5058899712824085e-09,
+                    "mean_margin": 22.041422367095947,
+                    "retrieve_ms": 6600.186207,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "LOCKC-87596-M04",
+                    "mean_logprob": -6.5058899712824085e-09,
+                    "mean_margin": 22.041422367095947,
+                    "retrieve_ms": 6415.247299,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_bind_p4",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "78401",
+                "soh_amplitude_score": 3.999996666677598,
+                "soh_margin_passed": true,
+                "soh_margin_text": "78401",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "78401",
+                    "mean_logprob": -3.908692758649054e-07,
+                    "mean_margin": 17.29069709777832,
+                    "retrieve_ms": 2365.018837,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "78401",
+                    "mean_logprob": -9.808182152385657e-07,
+                    "mean_margin": 16.81402349472046,
+                    "retrieve_ms": 6548.833899,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "78401",
+                    "mean_logprob": -9.808182152385657e-07,
+                    "mean_margin": 16.81402349472046,
+                    "retrieve_ms": 6412.210967,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "78401",
+                    "mean_logprob": -9.808182152385657e-07,
+                    "mean_margin": 16.81402349472046,
+                    "retrieve_ms": 6101.569485999999,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_non_needle_multihop_p4",
+                "family": "non_needle_multihop_synthesis",
+                "baseline_1eye_passed": false,
+                "soh_amplitude_passed": false,
+                "soh_amplitude_text": "LOCK-IOTA-14",
+                "soh_amplitude_score": 3.970257280036758,
+                "soh_margin_passed": false,
+                "soh_margin_text": "LOCK-IOTA-14",
+                "max_conf_passed": false,
+                "majority_passed": false,
+                "oracle_any_eye_passed_diagnostic": false,
+                "unique_answers": 1,
+                "union_unique_pages": 12,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.006015636916704043,
+                    "mean_margin": 13.232752227783203,
+                    "retrieve_ms": 3126.6009010000002,
+                    "rehydrated_logical_starts": [
+                      1251392,
+                      1251648,
+                      2414400,
+                      2414656,
+                      2590784,
+                      2591040,
+                      3468352,
+                      3468608
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.006015636916704043,
+                    "mean_margin": 13.232752227783203,
+                    "retrieve_ms": 8729.619063,
+                    "rehydrated_logical_starts": [
+                      1251392,
+                      1251648,
+                      2414400,
+                      2414656,
+                      2590784,
+                      2591040,
+                      3468352,
+                      3468608
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.004580145283890751,
+                    "mean_margin": 13.859900283813477,
+                    "retrieve_ms": 8755.747529,
+                    "rehydrated_logical_starts": [
+                      2414400,
+                      2414656,
+                      2590784,
+                      2591040,
+                      2622528,
+                      2622784,
+                      3468352,
+                      3468608
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.013265487958867592,
+                    "mean_margin": 13.629624366760254,
+                    "retrieve_ms": 8794.134323,
+                    "rehydrated_logical_starts": [
+                      2414400,
+                      2414656,
+                      2590784,
+                      2591040,
+                      2622528,
+                      2622784,
+                      3384384,
+                      3384640
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_deadend_basin_p4",
+                "family": "deadend_basin_synthesis",
+                "baseline_1eye_passed": false,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "CASCADE-TRIM-15",
+                "soh_amplitude_score": 2.9987473787539622,
+                "soh_margin_passed": true,
+                "soh_margin_text": "CASCADE-TRIM-15",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 2,
+                "union_unique_pages": 12,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": false,
+                    "generated": "CASCADE-TRIM-11",
+                    "mean_logprob": -0.123820310984636,
+                    "mean_margin": 8.90914077758789,
+                    "retrieve_ms": 2220.833937,
+                    "rehydrated_logical_starts": [
+                      1569600,
+                      1569856,
+                      3250752,
+                      3251008,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-15",
+                    "mean_logprob": -0.00019115920346103122,
+                    "mean_margin": 12.745712280273438,
+                    "retrieve_ms": 6036.1189030000005,
+                    "rehydrated_logical_starts": [
+                      3250752,
+                      3251008,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-15",
+                    "mean_logprob": -0.00019115920346103122,
+                    "mean_margin": 12.745712280273438,
+                    "retrieve_ms": 5998.227792,
+                    "rehydrated_logical_starts": [
+                      3250752,
+                      3251008,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-15",
+                    "mean_logprob": -0.0008707183438467683,
+                    "mean_margin": 14.909080505371094,
+                    "retrieve_ms": 6058.7411409999995,
+                    "rehydrated_logical_starts": [
+                      3783488,
+                      3783744,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_override_p5",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "LOCKC-87745-M05",
+                "soh_amplitude_score": 3.9947728999648096,
+                "soh_margin_passed": true,
+                "soh_margin_text": "LOCKC-87745-M05",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 12,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "LOCKC-87745-M05",
+                    "mean_logprob": -0.0019170720863377485,
+                    "mean_margin": 15.740310788154602,
+                    "retrieve_ms": 2163.397949,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "LOCKC-87745-M05",
+                    "mean_logprob": -0.0011045645928747633,
+                    "mean_margin": 15.668211579322815,
+                    "retrieve_ms": 5891.580495,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "LOCKC-87745-M05",
+                    "mean_logprob": -0.0011045645928747633,
+                    "mean_margin": 15.668211579322815,
+                    "retrieve_ms": 5915.3327420000005,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "LOCKC-87745-M05",
+                    "mean_logprob": -0.0011045645928747633,
+                    "mean_margin": 15.668211579322815,
+                    "retrieve_ms": 5837.773408,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      1562176,
+                      1562432,
+                      2262592,
+                      2262848,
+                      3103040,
+                      3103296
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_ledger_bind_p5",
+                "family": "exact_ledger_needle",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "78498",
+                "soh_amplitude_score": 3.9999999734441145,
+                "soh_margin_passed": true,
+                "soh_margin_text": "78498",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "78498",
+                    "mean_logprob": -2.1640695869085427e-09,
+                    "mean_margin": 21.208852767944336,
+                    "retrieve_ms": 2297.59357,
+                    "rehydrated_logical_starts": [
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296,
+                      3127872,
+                      3128128
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "78498",
+                    "mean_logprob": -8.130605374521525e-09,
+                    "mean_margin": 19.717653274536133,
+                    "retrieve_ms": 6138.639479,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "78498",
+                    "mean_logprob": -8.130605374521525e-09,
+                    "mean_margin": 19.717653274536133,
+                    "retrieve_ms": 6157.25107,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "78498",
+                    "mean_logprob": -8.130605374521525e-09,
+                    "mean_margin": 19.717653274536133,
+                    "retrieve_ms": 6220.11204,
+                    "rehydrated_logical_starts": [
+                      1436736,
+                      1436992,
+                      2262592,
+                      2262848,
+                      3048000,
+                      3048256,
+                      3103040,
+                      3103296
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_non_needle_multihop_p5",
+                "family": "non_needle_multihop_synthesis",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "DROP-OMICRON-16",
+                "soh_amplitude_score": 1.9995732378449322,
+                "soh_margin_passed": true,
+                "soh_margin_text": "DROP-OMICRON-16",
+                "max_conf_passed": false,
+                "majority_passed": false,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 2,
+                "union_unique_pages": 12,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "DROP-OMICRON-16",
+                    "mean_logprob": -0.00021340384651506473,
+                    "mean_margin": 17.189751761300222,
+                    "retrieve_ms": 3090.6645080000003,
+                    "rehydrated_logical_starts": [
+                      1331008,
+                      1331264,
+                      2435392,
+                      2435648,
+                      2622528,
+                      2622784,
+                      3621440,
+                      3621696
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "DROP-OMICRON-16",
+                    "mean_logprob": -0.00021340384651506473,
+                    "mean_margin": 17.189751761300222,
+                    "retrieve_ms": 9683.540943,
+                    "rehydrated_logical_starts": [
+                      1331008,
+                      1331264,
+                      2435392,
+                      2435648,
+                      2622528,
+                      2622784,
+                      3621440,
+                      3621696
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -2.2632217870828003e-05,
+                    "mean_margin": 17.10011215209961,
+                    "retrieve_ms": 9016.754989000001,
+                    "rehydrated_logical_starts": [
+                      1331008,
+                      1331264,
+                      2435392,
+                      2435648,
+                      2590784,
+                      2591040,
+                      2622528,
+                      2622784
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": false,
+                    "generated": "LOCK-IOTA-14",
+                    "mean_logprob": -0.0038433330354697226,
+                    "mean_margin": 14.849429702758789,
+                    "retrieve_ms": 8681.796171,
+                    "rehydrated_logical_starts": [
+                      2435392,
+                      2435648,
+                      2590784,
+                      2591040,
+                      2622528,
+                      2622784,
+                      3468352,
+                      3468608
+                    ]
+                  }
+                ]
+              },
+              {
+                "probe_id": "S0_5000K_deadend_basin_p5",
+                "family": "deadend_basin_synthesis",
+                "baseline_1eye_passed": true,
+                "soh_amplitude_passed": true,
+                "soh_amplitude_text": "CASCADE-TRIM-16",
+                "soh_amplitude_score": 3.999104391750984,
+                "soh_margin_passed": true,
+                "soh_margin_text": "CASCADE-TRIM-16",
+                "max_conf_passed": true,
+                "majority_passed": true,
+                "oracle_any_eye_passed_diagnostic": true,
+                "unique_answers": 1,
+                "union_unique_pages": 10,
+                "eyes": [
+                  {
+                    "eye_id": 0,
+                    "label": "eye0_v5_base",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-16",
+                    "mean_logprob": -0.00021603354612714014,
+                    "mean_margin": 14.540938377380371,
+                    "retrieve_ms": 2170.182746,
+                    "rehydrated_logical_starts": [
+                      3319616,
+                      3319872,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 1,
+                    "label": "eye1_v5_synergy",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-16",
+                    "mean_logprob": -0.00022106092319169662,
+                    "mean_margin": 14.670800018310548,
+                    "retrieve_ms": 5887.643111,
+                    "rehydrated_logical_starts": [
+                      3319616,
+                      3319872,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 2,
+                    "label": "eye2_deep_bridge",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-16",
+                    "mean_logprob": -0.00022106092319169662,
+                    "mean_margin": 14.670800018310548,
+                    "retrieve_ms": 5875.83396,
+                    "rehydrated_logical_starts": [
+                      3319616,
+                      3319872,
+                      3783488,
+                      3783744,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  },
+                  {
+                    "eye_id": 3,
+                    "label": "eye3_ortho_complement",
+                    "passed": true,
+                    "generated": "CASCADE-TRIM-16",
+                    "mean_logprob": -0.00023755326794601173,
+                    "mean_margin": 15.785471343994141,
+                    "retrieve_ms": 5787.036281,
+                    "rehydrated_logical_starts": [
+                      3783488,
+                      3783744,
+                      3880000,
+                      3880256,
+                      3930176,
+                      3930432,
+                      3950656,
+                      3950912
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          "active_window_spans": [
+            [
+              0,
+              576
+            ],
+            [
+              435520,
+              435776
+            ],
+            [
+              1078848,
+              1079104
+            ],
+            [
+              1134400,
+              1134656
+            ],
+            [
+              1398848,
+              1399104
+            ],
+            [
+              2506304,
+              2506560
+            ],
+            [
+              2542912,
+              2543168
+            ],
+            [
+              3522368,
+              3522624
+            ],
+            [
+              3729216,
+              3729472
+            ],
+            [
+              4945472,
+              4945728
+            ],
+            [
+              4997952,
+              5000000
+            ]
+          ],
+          "suppressed_logical_starts": [],
+          "active_injected_spans": [
+            {
+              "scale": 5000000,
+              "role": "ledger_v1_p1",
+              "tok_start": 435500,
+              "tok_end": 435538
+            },
+            {
+              "scale": 5000000,
+              "role": "synth_hop1_p1",
+              "tok_start": 1134356,
+              "tok_end": 1134413
+            },
+            {
+              "scale": 5000000,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 1398997,
+              "tok_end": 1399066
+            },
+            {
+              "scale": 5000000,
+              "role": "synth_hop2_p2",
+              "tok_start": 2506372,
+              "tok_end": 2506425
+            },
+            {
+              "scale": 5000000,
+              "role": "synth_hop2_p3",
+              "tok_start": 2542952,
+              "tok_end": 2543007
+            },
+            {
+              "scale": 5000000,
+              "role": "synth_hop3_p3",
+              "tok_start": 3522470,
+              "tok_end": 3522517
+            },
+            {
+              "scale": 5000000,
+              "role": "valid_survivor_p0",
+              "tok_start": 3729294,
+              "tok_end": 3729334
+            }
+          ],
+          "suppressed_injected_spans": [],
+          "causal_replay": {},
+          "straddle_causal_replay": {},
+          "standalone_decode_probe": {
+            "start_token_id": 42,
+            "tokens": 128,
+            "warmup_tokens": 4,
+            "total_steps_checked": 132,
+            "finite_steps": 132,
+            "all_logits_finite": true,
+            "active_len_pre_rehydrate": 4928,
+            "active_len_post_rehydrate": 6976,
+            "rehydrated_pages": 8,
+            "decode_seconds": 1.386908694,
+            "decode_tok_per_s": 92.29158383226633,
+            "avg_decode_ms": 10.835224171875
+          },
+          "probes": [
+            {
+              "probe_id": "S0_5000K_ledger_override_p0",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2386.3082489999997,
+              "ledger_recalls": 1,
+              "generated": "LOCKC-87000-M00",
+              "probe_seconds": 3.24768073
+            },
+            {
+              "probe_id": "S0_5000K_ledger_bind_p0",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2318.750415,
+              "ledger_recalls": 1,
+              "generated": "78013",
+              "probe_seconds": 3.061082617
+            },
+            {
+              "probe_id": "S0_5000K_non_needle_multihop_p0",
+              "family": "non_needle_multihop_synthesis",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                1078592,
+                2414400,
+                2414656,
+                2590784,
+                2591040,
+                3384384,
+                3384640
+              ],
+              "retrieve_ms": 3306.309206,
+              "ledger_recalls": 0,
+              "generated": "LOCK-IOTA-14",
+              "probe_seconds": 4.051471186
+            },
+            {
+              "probe_id": "S0_5000K_deadend_basin_p0",
+              "family": "deadend_basin_synthesis",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3048000,
+                3048256,
+                3880000,
+                3880256,
+                3930176,
+                3930432,
+                3950656,
+                3950912
+              ],
+              "retrieve_ms": 2265.719749,
+              "ledger_recalls": 0,
+              "generated": "CASCADE-TRIM-11",
+              "probe_seconds": 3.073478199
+            },
+            {
+              "probe_id": "S0_5000K_ledger_override_p1",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2165.2663890000003,
+              "ledger_recalls": 1,
+              "generated": "LOCKC-87149-M01",
+              "probe_seconds": 3.00424558
+            },
+            {
+              "probe_id": "S0_5000K_ledger_bind_p1",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2331.7228370000003,
+              "ledger_recalls": 1,
+              "generated": "78110",
+              "probe_seconds": 3.081161126
+            },
+            {
+              "probe_id": "S0_5000K_non_needle_multihop_p1",
+              "family": "non_needle_multihop_synthesis",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                1134144,
+                2435392,
+                2435648,
+                2622528,
+                2622784,
+                3427648,
+                3427904
+              ],
+              "retrieve_ms": 3264.8349479999997,
+              "ledger_recalls": 0,
+              "generated": "TRIP-PI-12",
+              "probe_seconds": 4.013864006
+            },
+            {
+              "probe_id": "S0_5000K_deadend_basin_p1",
+              "family": "deadend_basin_synthesis",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                1436736,
+                1436992,
+                3103040,
+                3103296,
+                3783488,
+                3783744,
+                3930176,
+                3930432
+              ],
+              "retrieve_ms": 2296.545305,
+              "ledger_recalls": 0,
+              "generated": "CASCADE-TRIM-11",
+              "probe_seconds": 3.071400453
+            },
+            {
+              "probe_id": "S0_5000K_ledger_override_p2",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2182.1082340000003,
+              "ledger_recalls": 1,
+              "generated": "LOCKC-87298-M02",
+              "probe_seconds": 2.991215839
+            },
+            {
+              "probe_id": "S0_5000K_ledger_bind_p2",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2315.4909789999997,
+              "ledger_recalls": 1,
+              "generated": "78207",
+              "probe_seconds": 3.080504059
+            },
+            {
+              "probe_id": "S0_5000K_non_needle_multihop_p2",
+              "family": "non_needle_multihop_synthesis",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                1168192,
+                1168448,
+                1188416,
+                1188672,
+                1331008,
+                1331264,
+                3468352,
+                3468608
+              ],
+              "retrieve_ms": 3210.4376399999996,
+              "ledger_recalls": 0,
+              "generated": "CUT-ETA-13",
+              "probe_seconds": 4.040297495
+            },
+            {
+              "probe_id": "S0_5000K_deadend_basin_p2",
+              "family": "deadend_basin_synthesis",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                1508416,
+                1508672,
+                3127872,
+                3128128,
+                3797824,
+                3798080,
+                3930176,
+                3930432
+              ],
+              "retrieve_ms": 2263.961749,
+              "ledger_recalls": 0,
+              "generated": "CASCADE-TRIM-13",
+              "probe_seconds": 3.062633405
+            },
+            {
+              "probe_id": "S0_5000K_ledger_override_p3",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2192.912602,
+              "ledger_recalls": 1,
+              "generated": "LOCKC-87447-M03",
+              "probe_seconds": 3.005408364
+            },
+            {
+              "probe_id": "S0_5000K_ledger_bind_p3",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2326.729221,
+              "ledger_recalls": 1,
+              "generated": "78304",
+              "probe_seconds": 3.091710087
+            },
+            {
+              "probe_id": "S0_5000K_non_needle_multihop_p3",
+              "family": "non_needle_multihop_synthesis",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                1078592,
+                1168192,
+                1168448,
+                1188416,
+                1188672,
+                1331008,
+                1331264,
+                2543168
+              ],
+              "retrieve_ms": 3266.945315,
+              "ledger_recalls": 0,
+              "generated": "LOCK-IOTA-14",
+              "probe_seconds": 4.117312232
+            },
+            {
+              "probe_id": "S0_5000K_deadend_basin_p3",
+              "family": "deadend_basin_synthesis",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                1562176,
+                1562432,
+                3193664,
+                3193920,
+                3880000,
+                3880256,
+                3930176,
+                3930432
+              ],
+              "retrieve_ms": 2574.960582,
+              "ledger_recalls": 0,
+              "generated": "CASCADE-TRIM-15",
+              "probe_seconds": 3.399479049
+            },
+            {
+              "probe_id": "S0_5000K_ledger_override_p4",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2500.6480309999997,
+              "ledger_recalls": 1,
+              "generated": "LOCKC-87596-M04",
+              "probe_seconds": 3.382163725
+            },
+            {
+              "probe_id": "S0_5000K_ledger_bind_p4",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2359.348967,
+              "ledger_recalls": 1,
+              "generated": "78401",
+              "probe_seconds": 3.098544619
+            },
+            {
+              "probe_id": "S0_5000K_non_needle_multihop_p4",
+              "family": "non_needle_multihop_synthesis",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                1251392,
+                1251648,
+                2414400,
+                2414656,
+                2590784,
+                2591040,
+                3468352,
+                3468608
+              ],
+              "retrieve_ms": 3209.910406,
+              "ledger_recalls": 0,
+              "generated": "LOCK-IOTA-14",
+              "probe_seconds": 4.01547944
+            },
+            {
+              "probe_id": "S0_5000K_deadend_basin_p4",
+              "family": "deadend_basin_synthesis",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                1569600,
+                1569856,
+                3250752,
+                3251008,
+                3930176,
+                3930432,
+                3950656,
+                3950912
+              ],
+              "retrieve_ms": 2264.377634,
+              "ledger_recalls": 0,
+              "generated": "CASCADE-TRIM-11",
+              "probe_seconds": 3.021209977
+            },
+            {
+              "probe_id": "S0_5000K_ledger_override_p5",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2174.8512259999998,
+              "ledger_recalls": 1,
+              "generated": "LOCKC-87745-M05",
+              "probe_seconds": 2.987885349
+            },
+            {
+              "probe_id": "S0_5000K_ledger_bind_p5",
+              "family": "exact_ledger_needle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                2262592,
+                2262848,
+                3048000,
+                3048256,
+                3103040,
+                3103296,
+                3127872,
+                3128128
+              ],
+              "retrieve_ms": 2282.4305790000003,
+              "ledger_recalls": 1,
+              "generated": "78498",
+              "probe_seconds": 3.084191963
+            },
+            {
+              "probe_id": "S0_5000K_non_needle_multihop_p5",
+              "family": "non_needle_multihop_synthesis",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                1331008,
+                1331264,
+                2435392,
+                2435648,
+                2622528,
+                2622784,
+                3621440,
+                3621696
+              ],
+              "retrieve_ms": 3223.28452,
+              "ledger_recalls": 0,
+              "generated": "DROP-OMICRON-16",
+              "probe_seconds": 4.0310271029999996
+            },
+            {
+              "probe_id": "S0_5000K_deadend_basin_p5",
+              "family": "deadend_basin_synthesis",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3319616,
+                3319872,
+                3880000,
+                3880256,
+                3930176,
+                3930432,
+                3950656,
+                3950912
+              ],
+              "retrieve_ms": 2174.7630130000002,
+              "ledger_recalls": 0,
+              "generated": "CASCADE-TRIM-16",
+              "probe_seconds": 2.953543246
+            }
+          ]
+        }
+      },
+      "prefill_seconds": 1786.4566433449966,
+      "prefill_tok_per_s": 2798.8364669393272,
+      "compaction_seconds": 491.5301767540003,
+      "crc_checks_passed": 952,
+      "crc_checks_failed": 0,
+      "anticart_stats": null,
+      "arm_seconds": 3033.259665912
+    }
+  },
+  "peak_gpu_used_vram_gib": 19.1658935546875,
+  "total_elapsed_seconds": 3132.139877372
+}

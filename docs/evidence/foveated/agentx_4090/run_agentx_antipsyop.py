@@ -100,6 +100,30 @@ def verify_ignore_eos_smoke(base_url: str, model_id: str) -> dict[str, Any]:
     return result
 
 
+def _sample_ingine_rss_mib() -> float:
+    """Return total VmRSS (MiB) of live ingine-serve processes on this host, or 0.0 if unavailable."""
+    total_kib = 0.0
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return 0.0
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+            if "ingine-serve" not in comm:
+                continue
+            for ln in (entry / "status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("VmRSS:"):
+                    parts = ln.split()
+                    if len(parts) >= 2:
+                        total_kib += float(parts[1])
+                    break
+        except OSError:
+            continue
+    return round(total_kib / 1024.0, 2)
+
+
 class GpuTelemetryRecorder:
     def __init__(self, out_csv: Path, interval_s: float = 2.0) -> None:
         self.out_csv = out_csv
@@ -110,6 +134,7 @@ class GpuTelemetryRecorder:
         self.max_mem_mib = 0.0
         self.max_temp_c = 0.0
         self.max_power_w = 0.0
+        self.max_server_rss_mib = 0.0
         self.gpu_utils: list[float] = []
 
     def start(self) -> None:
@@ -126,10 +151,12 @@ class GpuTelemetryRecorder:
         )
         with self.out_csv.open("w", encoding="utf-8") as f:
             f.write(
-                "ts_utc,gpu_name,util_gpu_pct,util_mem_pct,mem_used_mib,mem_total_mib,temp_c,power_w,sm_clock_mhz\n"
+                "ts_utc,gpu_name,util_gpu_pct,util_mem_pct,mem_used_mib,mem_total_mib,temp_c,power_w,sm_clock_mhz,server_rss_mib\n"
             )
             while not self._stop.is_set():
                 try:
+                    rss_mib = _sample_ingine_rss_mib()
+                    self.max_server_rss_mib = max(self.max_server_rss_mib, rss_mib)
                     proc = subprocess.run(
                         ["nvidia-smi", f"--query-gpu={query}", "--format=csv,noheader,nounits"],
                         capture_output=True,
@@ -141,7 +168,7 @@ class GpuTelemetryRecorder:
                         for line in proc.stdout.strip().splitlines():
                             parts = [p.strip() for p in line.split(",")]
                             if len(parts) >= 9:
-                                f.write(",".join(parts[:9]) + "\n")
+                                f.write(",".join(parts[:9] + [f"{rss_mib:.2f}"]) + "\n")
                                 f.flush()
                                 self.samples += 1
                                 try:
@@ -163,6 +190,7 @@ class GpuTelemetryRecorder:
             "max_mem_used_mib": self.max_mem_mib,
             "max_temp_c": self.max_temp_c,
             "max_power_w": self.max_power_w,
+            "max_server_rss_mib": self.max_server_rss_mib,
         }
 
 
