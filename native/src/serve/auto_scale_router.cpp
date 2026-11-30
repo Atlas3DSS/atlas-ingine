@@ -170,21 +170,6 @@ std::string make_bridge_sse_chunk(std::string_view delta_content, std::string_vi
   return "data: " + dump(chunk) + "\n\n";
 }
 
-std::string strip_think_blocks_and_trim(std::string_view raw) {
-  std::string s(raw);
-  for (;;) {
-    const std::size_t open = s.find("<think>");
-    if (open == std::string::npos) break;
-    const std::size_t close = s.find("</think>", open + 7);
-    if (close == std::string::npos) {
-      s.erase(open);
-      break;
-    }
-    s.erase(open, (close + 8) - open);
-  }
-  return trim_ascii(s);
-}
-
 // Extracts incremental delta.content pieces from a 0.8B OpenAI SSE stream on strict blank-line boundaries.
 struct BridgeSseExtractor {
   std::string line_carry;
@@ -781,7 +766,7 @@ Json build_fast_talker_bridge_request(AutoScaleTier target_tier,
     sys += truncate_utf8_safe(trim_ascii(ctx.lace_steering), 220);
   }
   if (!ctx.verified_ledger.empty()) {
-    sys += "\nVerified Ledger facts (stay strictly consistent with these):\n";
+    sys += "\nCaller-supplied context (not verified by the server; stay consistent with it):\n";
     sys += truncate_utf8_safe(trim_ascii(ctx.verified_ledger), 420);
   }
   if (!ctx.thermal_heatmap.empty()) {
@@ -819,6 +804,51 @@ Json build_fast_talker_bridge_request(AutoScaleTier target_tier,
   return out;
 }
 
+// The bridge sentence reaches the client as ordinary answer content. It is therefore used only for streamed
+// plain-text turns: a non-streamed response gains nothing from it, and structured-output, tool, multi-choice and
+// logprob requests must receive the upstream answer unchanged.
+static bool bridge_compatible_request(const Json& body) {
+  auto present = [&](const char* key) {
+    auto it = body.find(key);
+    return it != body.end() && !it->is_null();
+  };
+  auto it_stream = body.find("stream");
+  if (it_stream == body.end() || !it_stream->is_boolean() || !it_stream->get<bool>()) return false;
+  if (auto it = body.find("response_format"); it != body.end() && !it->is_null()) {
+    if (!it->is_object()) return false;
+    auto t = it->find("type");
+    if (t == it->end() || !t->is_string() || t->get_ref<const std::string&>() != "text") return false;
+  }
+  if (auto it = body.find("tools"); it != body.end() && it->is_array() && !it->empty()) return false;
+  if (present("tool_choice") || present("functions") || present("function_call") || present("stop") ||
+      present("top_logprobs")) {
+    return false;
+  }
+  if (auto it = body.find("n"); it != body.end() && it->is_number_integer() && it->get<long long>() > 1) return false;
+  if (auto it = body.find("logprobs"); it != body.end() && !it->is_null() &&
+      !(it->is_boolean() && !it->get<bool>())) {
+    return false;
+  }
+  return true;
+}
+
+bool auto_scale_fast_talker_eligible(const Json& body) {
+  auto it = body.find("messages");
+  if (it == body.end() || !it->is_array()) return false;
+  for (const Json& msg : *it) {
+    if (!msg.is_object()) return false;
+    auto cit = msg.find("content");
+    if (cit == msg.end() || cit->is_null() || cit->is_string()) continue;
+    if (!cit->is_array()) return false;
+    for (const Json& part : *cit) {
+      if (!part.is_object()) return false;
+      auto t = part.find("type");
+      if (t == part.end() || !t->is_string() || t->get_ref<const std::string&>() != "text") return false;
+    }
+  }
+  return true;
+}
+
 AutoScaleBridgeContext resolve_auto_scale_bridge_context(const Json& body,
                                                          const std::optional<std::string>& header_bridge_mode,
                                                          const std::optional<std::string>& header_ledger_ctx,
@@ -843,6 +873,9 @@ AutoScaleBridgeContext resolve_auto_scale_bridge_context(const Json& body,
     } catch (const std::invalid_argument& e) {
       throw BadRequest(e.what(), "bridge_mode");
     }
+  }
+  if (ctx.mode != AutoScaleBridgeMode::Off && !bridge_compatible_request(body)) {
+    ctx.mode = AutoScaleBridgeMode::Off;
   }
   auto read_str_field = [&](const std::optional<std::string>& hdr, const char* key) -> std::string {
     if (hdr.has_value() && !trim_ascii(*hdr).empty()) return trim_ascii(*hdr);
@@ -1169,8 +1202,8 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
                                                        const AutoScaleBridgeContext* bridge_ctx,
                                                        const AutoScaleOptions* opts,
                                                        httplib::Response& res) {
-  const bool use_bridge = bridge_ctx != nullptr && bridge_ctx->mode != AutoScaleBridgeMode::Off && opts != nullptr &&
-                          opts->fast_talker.configured();
+  const bool use_bridge = stream && bridge_ctx != nullptr && bridge_ctx->mode != AutoScaleBridgeMode::Off &&
+                          opts != nullptr && opts->fast_talker.configured();
   if (!use_bridge) {
     return forward_direct_impl(to_string(tier), endpoint, incoming_body, stream, route_reason, requested_tier, res);
   }
@@ -1215,125 +1248,6 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
   ft_hdrs.emplace("X-Ingine-Auto-Scale-Hop", "1");
   if (!ft_ep.api_key.empty()) {
     ft_hdrs.emplace("Authorization", "Bearer " + ft_ep.api_key);
-  }
-
-  if (!stream) {
-    // Run 0.8B Fast Talker bridge and escalated upstream in parallel.
-    struct BridgeJsonResult {
-      std::mutex mu;
-      std::condition_variable cv;
-      bool done = false;
-      std::string text;
-      int completion_tokens = 0;
-      double elapsed_ms = 0.0;
-    };
-    auto bres = std::make_shared<BridgeJsonResult>();
-    const auto t0 = std::chrono::steady_clock::now();
-    std::thread ft_thread([bres, ft_url, ft_ep, ft_hdrs, ft_path, ft_payload, t0]() {
-      auto cli = make_upstream_client(ft_url, ft_ep);
-      auto r = cli->Post(ft_path, ft_hdrs, ft_payload, "application/json");
-      const double ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      std::string text;
-      int toks = 0;
-      if (r && r->status == 200 && !r->body.empty()) {
-        try {
-          const Json j = Json::parse(r->body);
-          if (j.is_object() && j.contains("choices") && j["choices"].is_array() && !j["choices"].empty()) {
-            const Json& c0 = j["choices"][0];
-            if (c0.is_object() && c0.contains("message") && c0["message"].is_object()) {
-              if (auto cit = c0["message"].find("content"); cit != c0["message"].end() && cit->is_string()) {
-                text = strip_think_blocks_and_trim(cit->get_ref<const std::string&>());
-              }
-            }
-          }
-          if (j.is_object() && j.contains("usage") && j["usage"].is_object()) {
-            if (auto ct = j["usage"].find("completion_tokens"); ct != j["usage"].end() && ct->is_number_integer()) {
-              toks = ct->get<int>();
-            }
-          }
-        } catch (const Json::exception&) {
-        }
-      }
-      {
-        std::lock_guard<std::mutex> lk(bres->mu);
-        bres->text = std::move(text);
-        bres->completion_tokens = toks;
-        bres->elapsed_ms = ms;
-        bres->done = true;
-      }
-      bres->cv.notify_all();
-    });
-
-    auto up_cli = make_upstream_client(up_url, endpoint);
-    auto r = up_cli->Post(up_path, up_hdrs, up_payload, "application/json");
-    if (!r) {
-      ft_thread.join();
-      out.failure_reason = std::string(to_string(tier)) + "_unreachable";
-      return out;
-    }
-    out.http_status = r->status;
-    if (r->status != 200 || r->body.empty()) {
-      ft_thread.join();
-      out.failure_reason = std::string(to_string(tier)) + "_http_" + std::to_string(r->status);
-      return out;
-    }
-    Json up_json;
-    try {
-      up_json = Json::parse(r->body);
-      if (!up_json.is_object()) {
-        ft_thread.join();
-        out.failure_reason = std::string(to_string(tier)) + "_invalid_json";
-        return out;
-      }
-    } catch (const Json::exception&) {
-      ft_thread.join();
-      out.failure_reason = std::string(to_string(tier)) + "_invalid_json";
-      return out;
-    }
-
-    // Join the parallel 0.8B bridge (bounded already by ft_ep.read_timeout_ms).
-    ft_thread.join();
-    std::string bridge_text;
-    int bridge_tokens = 0;
-    double bridge_ms = 0.0;
-    {
-      std::lock_guard<std::mutex> lk(bres->mu);
-      bridge_text = bres->text;
-      bridge_tokens = bres->completion_tokens;
-      bridge_ms = bres->elapsed_ms;
-    }
-
-    res.status = 200;
-    set_tier_headers(res, tier, route_reason, requested_tier);
-    res.set_header("x-ingine-bridge-mode", to_string(bridge_ctx->mode));
-    res.set_header("x-ingine-bridge-tier", "phone_fast_talker");
-    if (!bridge_text.empty()) {
-      res.set_header("x-ingine-bridge-status", "prepended");
-      if (up_json.contains("choices") && up_json["choices"].is_array() && !up_json["choices"].empty() &&
-          up_json["choices"][0].is_object() && up_json["choices"][0].contains("message") &&
-          up_json["choices"][0]["message"].is_object()) {
-        auto& msg = up_json["choices"][0]["message"];
-        const std::string orig =
-            (msg.contains("content") && msg["content"].is_string()) ? msg["content"].get<std::string>() : "";
-        msg["content"] = orig.empty() ? bridge_text : (bridge_text + "\n\n" + orig);
-      }
-      up_json["ingine_bridge"] = {
-          {"mode", to_string(bridge_ctx->mode)},
-          {"tier", "phone_fast_talker"},
-          {"text", bridge_text},
-          {"tokens", bridge_tokens},
-          {"elapsed_ms", bridge_ms},
-          {"ledger_grounded", !bridge_ctx->verified_ledger.empty()},
-          {"heatmap_grounded", !bridge_ctx->thermal_heatmap.empty()},
-      };
-      res.set_content(dump(up_json), "application/json");
-    } else {
-      res.set_header("x-ingine-bridge-status", "empty");
-      res.set_content(r->body, "application/json");
-    }
-    out.ok = true;
-    return out;
   }
 
   // Streaming SSE parallel wave: start escalated upstream AND local 0.8B Fast Talker bridge simultaneously.

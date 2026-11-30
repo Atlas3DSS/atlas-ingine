@@ -704,7 +704,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
                                     to_string(candidate), fwd.failure_reason);
         }
         if (auto_scale_.phone_uses_fast_talker && auto_scale_.fast_talker.configured() && failures.empty() &&
-            plan.target_tier == auto_scale_.local_tier) {
+            plan.target_tier == auto_scale_.local_tier && auto_scale_fast_talker_eligible(parsed_body)) {
           const AutoScaleForwardResult ft = forward_chat_completion_to_fast_talker(
               auto_scale_.fast_talker, parsed_body, want_stream, plan.reason + ";phone_fast_talker_0.8b",
               plan.requested_tier, res);
@@ -712,7 +712,6 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
             engine::server_log().info("auto-scale: routed simple turn to phone_fast_talker (reason={})", plan.reason);
             return;
           }
-          if (!failures.empty()) failures.push_back(',');
           failures += ft.failure_reason;
           engine::server_log().warn("auto-scale: phone_fast_talker failed ({}); falling back to local engine",
                                     ft.failure_reason);

@@ -827,7 +827,7 @@ int main(int argc, char** argv) {
       server_options.auto_scale.allow_paid_dc = auto_scale && auto_scale_allow_dc;
       server_options.auto_scale.local_tier = ingine::serve::parse_auto_scale_tier(auto_scale_local_tier);
       server_options.auto_scale.fast_talker = {auto_scale_fast_talker_url, {}, auto_scale_fast_talker_model,
-                                               auto_scale_connect_timeout_ms, auto_scale_bridge_timeout_ms};
+                                               auto_scale_connect_timeout_ms, auto_scale_read_timeout_ms};
       server_options.auto_scale.phone_uses_fast_talker = auto_scale && auto_scale_phone_uses_fast_talker;
       server_options.auto_scale.bridge_mode =
           auto_scale ? ingine::serve::parse_auto_scale_bridge_mode(auto_scale_bridge_mode)

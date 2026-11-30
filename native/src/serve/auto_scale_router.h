@@ -43,6 +43,7 @@ enum class AutoScaleBridgeMode : std::uint8_t {
 const char* to_string(AutoScaleBridgeMode mode) noexcept;
 AutoScaleBridgeMode parse_auto_scale_bridge_mode(std::string_view s);
 
+// The three text fields come from the caller (request headers or body). The server does not verify them.
 struct AutoScaleBridgeContext {
   AutoScaleBridgeMode mode = AutoScaleBridgeMode::Off;
   std::string verified_ledger;
@@ -152,13 +153,18 @@ Json build_fast_talker_bridge_request(AutoScaleTier target_tier,
                                       bool stream);
 
 // Resolves effective bridge context from server defaults, request headers, and JSON body fields.
-// Always returns Off when opts.enabled == false or fast_talker is unconfigured.
+// Always returns Off when opts.enabled == false or fast_talker is unconfigured, and for any request that is not a
+// streamed plain-text turn (non-streamed, response_format other than text, tools, tool_choice, stop, n > 1,
+// logprobs): the bridge sentence is delivered as answer content and must not alter those responses.
 AutoScaleBridgeContext resolve_auto_scale_bridge_context(const Json& body,
                                                          const std::optional<std::string>& header_bridge_mode,
                                                          const std::optional<std::string>& header_ledger_ctx,
                                                          const std::optional<std::string>& header_heatmap_ctx,
                                                          const std::optional<std::string>& header_lace_steering,
                                                          const AutoScaleOptions& opts);
+
+// True when every message is plain text. Turns with image, audio or other non-text parts stay on the local engine.
+bool auto_scale_fast_talker_eligible(const Json& body);
 
 // Forwards a Tier-0 simple turn to the local 0.8B Fast Talker endpoint (when configured and opted-in).
 AutoScaleForwardResult forward_chat_completion_to_fast_talker(const AutoScaleEndpoint& fast_talker,
@@ -179,8 +185,8 @@ AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
                                                        std::optional<AutoScaleTier> requested_tier,
                                                        httplib::Response& res);
 
-// Same as above, plus optional parallel 0.8B Fast Talker bridge (Lace 4th-wall or seamless wave handoff)
-// while the escalated remote tier prefills.
+// Same as above, plus an optional parallel 0.8B Fast Talker bridge sentence (Lace 4th-wall or seamless) streamed
+// while the escalated remote tier prefills. Streamed requests only; others are forwarded unchanged.
 AutoScaleForwardResult forward_chat_completion_to_tier(AutoScaleTier tier,
                                                        const AutoScaleEndpoint& endpoint,
                                                        const Json& incoming_body,

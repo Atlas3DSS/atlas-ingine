@@ -42,6 +42,7 @@ using ingine::serve::AutoScaleOptions;
 using ingine::serve::AutoScaleTier;
 using ingine::serve::ChatServer;
 using ingine::serve::ServerOptions;
+using ingine::serve::auto_scale_fast_talker_eligible;
 using ingine::serve::build_fast_talker_bridge_request;
 using ingine::serve::resolve_auto_scale_bridge_context;
 using ingine::serve::validate_auto_scale_options;
@@ -851,7 +852,8 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
                    {"messages", Json::array({{{"role", "user"}, {"content", "Derive the Vulkan subgroup reduction kernel"}}})},
                    {"verified_ledger_context", "Target GPU: Adreno 750; subgroup size 64"},
                    {"thermal_heatmap_context", "Hot topic: subgroup reduction & KV bandwidth"},
-                   {"lace_steering", "playful, concise, witty"}};
+                   {"lace_steering", "playful, concise, witty"},
+                   {"stream", true}};
     const AutoScaleBridgeContext ctx =
         resolve_auto_scale_bridge_context(req, std::nullopt, std::nullopt, std::nullopt, std::nullopt, opts);
     CHECK(ctx.mode == AutoScaleBridgeMode::Lace4thWall);
@@ -874,6 +876,49 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
     const AutoScaleBridgeContext off_ctx =
         resolve_auto_scale_bridge_context(req, std::string("lace-4th-wall"), std::nullopt, std::nullopt, std::nullopt, off_opts);
     CHECK(off_ctx.mode == AutoScaleBridgeMode::Off);
+
+    // The bridge sentence is answer content, so it is resolved Off for anything but a streamed plain-text turn,
+    // even when the request asks for it by header.
+    auto mode_for = [&](Json r) {
+      return resolve_auto_scale_bridge_context(r, std::string("lace-4th-wall"), std::nullopt, std::nullopt,
+                                               std::nullopt, opts).mode;
+    };
+    auto with = [&](const char* key, Json value) {
+      Json r = req;
+      r[key] = std::move(value);
+      return r;
+    };
+    CHECK(mode_for(req) == AutoScaleBridgeMode::Lace4thWall);
+    CHECK(mode_for(with("stream", false)) == AutoScaleBridgeMode::Off);
+    {
+      Json r = req;
+      r.erase("stream");
+      CHECK(mode_for(r) == AutoScaleBridgeMode::Off);
+    }
+    CHECK(mode_for(with("response_format", Json{{"type", "json_object"}})) == AutoScaleBridgeMode::Off);
+    CHECK(mode_for(with("response_format", Json{{"type", "json_schema"}, {"json_schema", Json::object()}})) ==
+          AutoScaleBridgeMode::Off);
+    CHECK(mode_for(with("response_format", Json{{"type", "text"}})) == AutoScaleBridgeMode::Lace4thWall);
+    CHECK(mode_for(with("tools", Json::array({Json{{"type", "function"}}}))) == AutoScaleBridgeMode::Off);
+    CHECK(mode_for(with("tool_choice", "auto")) == AutoScaleBridgeMode::Off);
+    CHECK(mode_for(with("stop", Json::array({"\n"}))) == AutoScaleBridgeMode::Off);
+    CHECK(mode_for(with("n", 2)) == AutoScaleBridgeMode::Off);
+    CHECK(mode_for(with("n", 1)) == AutoScaleBridgeMode::Lace4thWall);
+    CHECK(mode_for(with("logprobs", true)) == AutoScaleBridgeMode::Off);
+    CHECK(mode_for(with("logprobs", false)) == AutoScaleBridgeMode::Lace4thWall);
+
+    // Fast-talker eligibility: plain text only.
+    CHECK(auto_scale_fast_talker_eligible(req));
+    const Json text_parts{{"messages", Json::array({{{"role", "user"},
+                                                     {"content", Json::array({{{"type", "text"}, {"text", "hi"}}})}}})}};
+    CHECK(auto_scale_fast_talker_eligible(text_parts));
+    const Json image_parts{
+        {"messages",
+         Json::array({{{"role", "user"},
+                       {"content", Json::array({{{"type", "text"}, {"text", "what is this?"}},
+                                                {{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AA=="}}}}})}}})}};
+    CHECK(!auto_scale_fast_talker_eligible(image_parts));
+    CHECK(!auto_scale_fast_talker_eligible(Json{{"model", "x"}}));
   }
 
   MockTierServer fast_talker("fast08b");
@@ -983,7 +1028,7 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
   }
   desktop.fail_status.store(0);
 
-  // 6) Non-streaming parallel Lace bridge prepends grounded live phrase + attaches ingine_bridge metadata
+  // 6) Non-streamed escalation: no bridge. The upstream answer is returned unchanged.
   {
     const Json req{{"model", "phone-27b"},
                    {"messages", Json::array({{{"role", "user"}, {"content", "Explain Vulkan memory barriers"}}})},
@@ -995,15 +1040,32 @@ void test_fast_talker_lace_bridge_and_tier0(const ChatFormat& fmt) {
     const auto r = post_chat(srv.port(), req);
     CHECK(r.status == 200);
     CHECK(r.header("x-ingine-tier") == "desktop");
-    CHECK(r.header("x-ingine-bridge-status") == "prepended");
+    CHECK(r.header("x-ingine-bridge-status").empty());
     const Json j = Json::parse(r.body);
-    CHECK(j["ingine_bridge"]["mode"] == "lace-4th-wall");
-    CHECK(j["ingine_bridge"]["ledger_grounded"] == true);
-    CHECK(j["ingine_bridge"]["heatmap_grounded"] == true);
+    CHECK(!j.contains("ingine_bridge"));
     const std::string content = j["choices"][0]["message"]["content"].get<std::string>();
-    CHECK(content.find("poking the desktop RTX brain") != std::string::npos);
+    CHECK(content.find("poking the desktop RTX brain") == std::string::npos);
     CHECK(content.find("subgroupAdd across 64-lane waves") != std::string::npos);
   }
+
+  // 6b) Streamed structured-output escalation: no bridge chunk may precede the upstream stream.
+  desktop.sse_first_chunk_delay_ms.store(220);
+  {
+    const Json req{{"model", "phone-27b"},
+                   {"messages", Json::array({{{"role", "user"}, {"content", "Explain Vulkan memory barriers"}}})},
+                   {"reasoning_effort", "medium"},
+                   {"response_format", {{"type", "json_object"}}},
+                   {"stream", true},
+                   {"max_tokens", 64}};
+    const auto r = post_chat(srv.port(), req);
+    CHECK(r.status == 200);
+    CHECK(r.header("x-ingine-tier") == "desktop");
+    CHECK(r.header("x-ingine-bridge-status").empty());
+    CHECK(r.body.find("bridge_0.8b") == std::string::npos);
+    CHECK(r.body.find("poking the desktop RTX brain") == std::string::npos);
+    CHECK(r.body.find("[DONE]") != std::string::npos);
+  }
+  desktop.sse_first_chunk_delay_ms.store(0);
 
   // 7) Tier-0 fast talker down -> clean fallback to local 27B phone engine!
   fast_talker.fail_status.store(503);
