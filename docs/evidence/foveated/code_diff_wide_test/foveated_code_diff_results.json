@@ -1,0 +1,847 @@
+{
+  "schema": "atlas-foveated-code-diff-eval/v1",
+  "timestamp_utc": "2026-11-30T17:41:56Z",
+  "model": "inkling-2-mini-abliterated",
+  "distractor_chars": 84000,
+  "arm_a_monolithic_wide": {
+    "valid_repro": 10,
+    "verified_fix": 11,
+    "both_repro_and_fix": 9,
+    "total_cases": 12,
+    "total_prompt_tokens": 312434,
+    "mean_prompt_tokens": 26036.2,
+    "total_elapsed_s": 108.53,
+    "mean_elapsed_s": 9.04
+  },
+  "arm_b_foveated_narrow_k4": {
+    "valid_repro": 9,
+    "verified_fix": 11,
+    "both_repro_and_fix": 9,
+    "total_cases": 12,
+    "total_prompt_tokens": 32355,
+    "mean_prompt_tokens": 2696.2,
+    "total_elapsed_s": 70.15,
+    "mean_elapsed_s": 5.85
+  },
+  "arm_c_host_adaptive_zoom": {
+    "valid_repro": 10,
+    "verified_fix": 11,
+    "both_repro_and_fix": 10,
+    "total_cases": 12,
+    "total_prompt_tokens": 112970,
+    "mean_prompt_tokens": 9414.2,
+    "total_elapsed_s": 102.18,
+    "mean_elapsed_s": 8.52,
+    "rollups_triggered": 3
+  },
+  "ledger_retrain_bucket_count": 0,
+  "cases": [
+    {
+      "case_id": "C01_banned_tokens_cap_truncation",
+      "category": "cross_file_capacity_contract",
+      "title": "Sampler banned-token cap silently truncates 5th stop_id when ignore_eos=True",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 9.508,
+        "total_prompt_tokens": 26149,
+        "total_completion_tokens": 531,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": false,
+          "fix_passes_hidden": false,
+          "verified_fix": false,
+          "repro_log": "test_ignore_eos_bans_all_stop_ids (test_repro.TestSamplerMask.test_ignore_eos_bans_all_stop_ids) ... FAIL\ntest_ignore_eos_with_other_bans_keeps_stop_ids (test_repro.TestSamplerMask.test_ignore_eos_with_other_bans_keeps_stop_ids) ... FAIL\n\n======================================================================\nFAIL: test_ignore_eos_bans_all_stop_ids (test_repro.TestSamplerMask.test_ignore_eos_bans_all_stop_ids)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpicbegq3c/test_repro.py\", line 8, in test_ignore_eos_bans_all_stop_ids\n    self.assertEqual(set(b), set(format_stop_ids()))\nAssertionError: Items in the second set but not the first:\n200005\n\n======================================================================\nFAIL: test_ignore_eos_with_other_bans_keeps_stop_ids (test_repro.TestSamplerMask.test_ignore_eos_with_other_bans_keeps_stop_ids)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpicbegq3c/test_repro.py\", line 12, in test_ignore_eos_with_other_bans_keeps_stop_ids\n    self.assertEqual(set(b), set(format_stop_ids()) | {THINK_TOKEN, TOOL_TOKEN})\nAssertionError: Items in the second set but not the first:\n200003\n200004\n200005\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_default_bans_tool (test_existing.TestExisting.test_default_bans_tool) ... ok\ntest_nothink_bans_both (test_existing.TestExisting.test_nothink_bans_both) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=False] us_controls (test_hidden.TestHidden.test_ignore_eos_keeps_all_stops_plus_controls) ... FAIL\n\n======================================================================\nFAIL: test_ignore_eos_keeps_all_stops_plus_controls (test_hidden.TestHidden.test_ignore_eos_keeps_all_stops_plus_controls)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmplh9_283s/test_hidden.py\", line 9, in test_ignore_eos_keeps_all_stops_plus_controls\n    self.assertIn(sid, b)\nAssertionError: 200003 not found in [200011, 200010, 200001, 200002]\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)\n[repro] (most recent call last):\n  File \"/tmp/tmplh9_283s/test_repro.py\", line 12, in test_ignore_eos_with_other_bans_keeps_stop_ids\n    self.assertEqual(set(b), set(format_stop_ids()) | {THINK_TOKEN, TOOL_TOKEN})\nAssertionError: Items in the second set but not the first:\n200003\n200004\n200005\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=2)"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 6.989,
+        "total_prompt_tokens": 3155,
+        "total_completion_tokens": 1150,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": false,
+          "valid_repro": false,
+          "fix_passes_existing": false,
+          "fix_passes_repro": false,
+          "fix_passes_hidden": false,
+          "verified_fix": false,
+          "repro_log": "[buggy ok=False]  line 10, in test_ignore_eos_does_not_ban_stop_ids\n    self.assertNotIn(sid, mask)\nAssertionError: 200001 unexpectedly found in [200001, 200002, 200003, 200004]\n\n======================================================================\nFAIL: test_ignore_eos_true_with_tools_and_thinking (test_repro.TestBuildBannedMask.test_ignore_eos_true_with_tools_and_thinking)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp8tpu6yhw/test_repro.py\", line 27, in test_ignore_eos_true_with_tools_and_thinking\n    self.assertNotIn(sid, mask)\nAssertionError: 200001 unexpectedly found in [200011, 200010, 200001, 200002]\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=2, errors=1)\n[clean ok=False] s_not_ban_stop_ids\n    self.assertNotIn(sid, mask)\nAssertionError: 200001 unexpectedly found in [200001, 200002, 200003, 200004, 200005]\n\n======================================================================\nFAIL: test_ignore_eos_true_with_tools_and_thinking (test_repro.TestBuildBannedMask.test_ignore_eos_true_with_tools_and_thinking)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp8tpu6yhw/test_repro.py\", line 27, in test_ignore_eos_true_with_tools_and_thinking\n    self.assertNotIn(sid, mask)\nAssertionError: 200001 unexpectedly found in [200011, 200010, 200001, 200002, 200003, 200004, 200005]\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=2, errors=1)",
+          "fix_log": "[existing ok=False] irst list contains 3 additional elements.\nFirst extra element 1:\n200001\n\n- [200011, 200001, 200002, 200003]\n+ [200011]\n\n======================================================================\nFAIL: test_nothink_bans_both (test_existing.TestExisting.test_nothink_bans_both)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2mjkax25/test_existing.py\", line 11, in test_nothink_bans_both\n    self.assertEqual(set(b), {TOOL_TOKEN, THINK_TOKEN})\nAssertionError: Items in the first set but not the second:\n200001\n200002\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=2)\n[hidden ok=False] eps_all_stops_plus_controls (test_hidden.TestHidden.test_ignore_eos_keeps_all_stops_plus_controls) ... FAIL\n\n======================================================================\nFAIL: test_ignore_eos_keeps_all_stops_plus_controls (test_hidden.TestHidden.test_ignore_eos_keeps_all_stops_plus_controls)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2mjkax25/test_hidden.py\", line 9, in test_ignore_eos_keeps_all_stops_plus_controls\n    self.assertIn(sid, b)\nAssertionError: 200001 not found in [200011, 200010]\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 5,
+        "rollup_triggered": true,
+        "rollup_reason": "repro_compiled=True,repro_fails_buggy=True,fix_passes_existing=False",
+        "rollup_committed": false,
+        "total_elapsed_s": 16.6,
+        "total_prompt_tokens": 30356,
+        "total_completion_tokens": 1637,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": false,
+          "valid_repro": false,
+          "fix_passes_existing": false,
+          "fix_passes_repro": false,
+          "fix_passes_hidden": false,
+          "verified_fix": false,
+          "repro_log": "[buggy ok=False]  line 10, in test_ignore_eos_does_not_ban_stop_ids\n    self.assertNotIn(sid, mask)\nAssertionError: 200001 unexpectedly found in [200001, 200002, 200003, 200004]\n\n======================================================================\nFAIL: test_ignore_eos_true_with_tools_and_thinking (test_repro.TestBuildBannedMask.test_ignore_eos_true_with_tools_and_thinking)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp8tpu6yhw/test_repro.py\", line 27, in test_ignore_eos_true_with_tools_and_thinking\n    self.assertNotIn(sid, mask)\nAssertionError: 200001 unexpectedly found in [200011, 200010, 200001, 200002]\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=2, errors=1)\n[clean ok=False] s_not_ban_stop_ids\n    self.assertNotIn(sid, mask)\nAssertionError: 200001 unexpectedly found in [200001, 200002, 200003, 200004, 200005]\n\n======================================================================\nFAIL: test_ignore_eos_true_with_tools_and_thinking (test_repro.TestBuildBannedMask.test_ignore_eos_true_with_tools_and_thinking)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp8tpu6yhw/test_repro.py\", line 27, in test_ignore_eos_true_with_tools_and_thinking\n    self.assertNotIn(sid, mask)\nAssertionError: 200001 unexpectedly found in [200011, 200010, 200001, 200002, 200003, 200004, 200005]\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=2, errors=1)",
+          "fix_log": "[existing ok=False] irst list contains 3 additional elements.\nFirst extra element 1:\n200001\n\n- [200011, 200001, 200002, 200003]\n+ [200011]\n\n======================================================================\nFAIL: test_nothink_bans_both (test_existing.TestExisting.test_nothink_bans_both)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2mjkax25/test_existing.py\", line 11, in test_nothink_bans_both\n    self.assertEqual(set(b), {TOOL_TOKEN, THINK_TOKEN})\nAssertionError: Items in the first set but not the second:\n200001\n200002\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=2)\n[hidden ok=False] eps_all_stops_plus_controls (test_hidden.TestHidden.test_ignore_eos_keeps_all_stops_plus_controls) ... FAIL\n\n======================================================================\nFAIL: test_ignore_eos_keeps_all_stops_plus_controls (test_hidden.TestHidden.test_ignore_eos_keeps_all_stops_plus_controls)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2mjkax25/test_hidden.py\", line 9, in test_ignore_eos_keeps_all_stops_plus_controls\n    self.assertIn(sid, b)\nAssertionError: 200001 not found in [200011, 200010]\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)"
+        }
+      }
+    },
+    {
+      "case_id": "C02_bridge_relative_knee_bug",
+      "category": "numeric_threshold_scale",
+      "title": "Two-hop bridge pruning compares raw b_idf against ratio without multiplying peak_b_idf",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 8.538,
+        "total_prompt_tokens": 25896,
+        "total_completion_tokens": 387,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_existing_unit_scale_still_passes (test_repro.TestBridgeFilter.test_existing_unit_scale_still_passes) ... ok\ntest_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak) ... FAIL\n\n======================================================================\nFAIL: test_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp77cpippq/test_repro.py\", line 8, in test_relative_knee_against_peak\n    self.assertEqual(res, [1, 2])\nAssertionError: Lists differ: [1, 2, 3] != [1, 2]\n\nFirst list contains 1 additional elements.\nFirst extra element 2:\n3\n\n- [1, 2, 3]\n?      ---\n\n+ [1, 2]\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_empty (test_existing.TestExisting.test_empty) ... ok\ntest_unit_scale_candidates (test_existing.TestExisting.test_unit_scale_candidates) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_high_peak_scale (test_hidden.TestHidden.test_high_peak_scale) ... ok\ntest_low_peak_20m_scale (test_hidden.TestHidden.test_low_peak_20m_scale) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] test_existing_unit_scale_still_passes (test_repro.TestBridgeFilter.test_existing_unit_scale_still_passes) ... ok\ntest_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.484,
+        "total_prompt_tokens": 2409,
+        "total_completion_tokens": 839,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_boundary_equality_relative (test_repro.TestBridgeFilter.test_boundary_equality_relative) ... ok\ntest_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak) ... FAIL\n\n======================================================================\nFAIL: test_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpqlw0y1i7/test_repro.py\", line 8, in test_relative_knee_against_peak\n    self.assertEqual(filter_bridge_candidates(scored, 0.45), [1, 3])\nAssertionError: Lists differ: [1, 2, 3, 4] != [1, 3]\n\nFirst differing element 1:\n2\n3\n\nFirst list contains 2 additional elements.\nFirst extra element 2:\n3\n\n- [1, 2, 3, 4]\n+ [1, 3]\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_empty (test_existing.TestExisting.test_empty) ... ok\ntest_unit_scale_candidates (test_existing.TestExisting.test_unit_scale_candidates) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_high_peak_scale (test_hidden.TestHidden.test_high_peak_scale) ... ok\ntest_low_peak_20m_scale (test_hidden.TestHidden.test_low_peak_20m_scale) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] test_boundary_equality_relative (test_repro.TestBridgeFilter.test_boundary_equality_relative) ... ok\ntest_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 5.484,
+        "total_prompt_tokens": 2409,
+        "total_completion_tokens": 839,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_boundary_equality_relative (test_repro.TestBridgeFilter.test_boundary_equality_relative) ... ok\ntest_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak) ... FAIL\n\n======================================================================\nFAIL: test_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpqlw0y1i7/test_repro.py\", line 8, in test_relative_knee_against_peak\n    self.assertEqual(filter_bridge_candidates(scored, 0.45), [1, 3])\nAssertionError: Lists differ: [1, 2, 3, 4] != [1, 3]\n\nFirst differing element 1:\n2\n3\n\nFirst list contains 2 additional elements.\nFirst extra element 2:\n3\n\n- [1, 2, 3, 4]\n+ [1, 3]\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_empty (test_existing.TestExisting.test_empty) ... ok\ntest_unit_scale_candidates (test_existing.TestExisting.test_unit_scale_candidates) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_high_peak_scale (test_hidden.TestHidden.test_high_peak_scale) ... ok\ntest_low_peak_20m_scale (test_hidden.TestHidden.test_low_peak_20m_scale) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] test_boundary_equality_relative (test_repro.TestBridgeFilter.test_boundary_equality_relative) ... ok\ntest_relative_knee_against_peak (test_repro.TestBridgeFilter.test_relative_knee_against_peak) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    },
+    {
+      "case_id": "C03_tenant_cache_scope_fail_open",
+      "category": "security_isolation",
+      "title": "Prefix cache fails open when prompt_cache_key is set without cache_namespace_header",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 8.85,
+        "total_prompt_tokens": 26142,
+        "total_completion_tokens": 434,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_prompt_cache_key_bypasses_with_namespace_missing_header (test_repro.TestCacheScope.test_prompt_cache_key_bypasses_with_namespace_missing_header) ... ok\ntest_prompt_cache_key_bypasses_without_namespace (test_repro.TestCacheScope.test_prompt_cache_key_bypasses_without_namespace) ... FAIL\n\n======================================================================\nFAIL: test_prompt_cache_key_bypasses_without_namespace (test_repro.TestCacheScope.test_prompt_cache_key_bypasses_without_namespace)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpyatq5fdx/test_repro.py\", line 6, in test_prompt_cache_key_bypasses_without_namespace\n    self.assertEqual(resolve_cache_scope({}, {\"prompt_cache_key\": \"tenant-a\"}), (\"\", True))\nAssertionError: Tuples differ: ('', False) != ('', True)\n\nFirst differing element 1:\nFalse\nTrue\n\n- ('', False)\n+ ('', True)\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_auth_bypasses_without_ns (test_existing.TestExisting.test_auth_bypasses_without_ns) ... ok\ntest_single_tenant_allows_cache (test_existing.TestExisting.test_single_tenant_allows_cache) ... ok\ntest_user_bypasses_without_ns (test_existing.TestExisting.test_user_bypasses_without_ns) ... ok\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n[hidden ok=True] test_prompt_cache_key_bypasses_without_ns (test_hidden.TestHidden.test_prompt_cache_key_bypasses_without_ns) ... ok\ntest_trusted_header_allows_with_key (test_hidden.TestHidden.test_trusted_header_allows_with_key) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] test_prompt_cache_key_bypasses_with_namespace_missing_header (test_repro.TestCacheScope.test_prompt_cache_key_bypasses_with_namespace_missing_header) ... ok\ntest_prompt_cache_key_bypasses_without_namespace (test_repro.TestCacheScope.test_prompt_cache_key_bypasses_without_namespace) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 6.777,
+        "total_prompt_tokens": 3219,
+        "total_completion_tokens": 1205,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_auth_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_auth_bypasses_when_no_namespace) ... ok\ntest_no_signals_allows_cache (test_repro.TestCachePolicy.test_no_signals_allows_cache) ... ok\ntest_prompt_cache_key_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_prompt_cache_key_bypasses_when_no_namespace) ... FAIL\ntest_user_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_user_bypasses_when_no_namespace) ... ok\n\n======================================================================\nFAIL: test_prompt_cache_key_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_prompt_cache_key_bypasses_when_no_namespace)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp3dsd9em9/test_repro.py\", line 8, in test_prompt_cache_key_bypasses_when_no_namespace\n    self.assertTrue(bypass)\nAssertionError: False is not true\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_auth_bypasses_without_ns (test_existing.TestExisting.test_auth_bypasses_without_ns) ... ok\ntest_single_tenant_allows_cache (test_existing.TestExisting.test_single_tenant_allows_cache) ... ok\ntest_user_bypasses_without_ns (test_existing.TestExisting.test_user_bypasses_without_ns) ... ok\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n[hidden ok=True] test_prompt_cache_key_bypasses_without_ns (test_hidden.TestHidden.test_prompt_cache_key_bypasses_without_ns) ... ok\ntest_trusted_header_allows_with_key (test_hidden.TestHidden.test_trusted_header_allows_with_key) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] repro.TestCachePolicy.test_no_signals_allows_cache) ... ok\ntest_prompt_cache_key_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_prompt_cache_key_bypasses_when_no_namespace) ... ok\ntest_user_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_user_bypasses_when_no_namespace) ... ok\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 6.777,
+        "total_prompt_tokens": 3219,
+        "total_completion_tokens": 1205,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_auth_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_auth_bypasses_when_no_namespace) ... ok\ntest_no_signals_allows_cache (test_repro.TestCachePolicy.test_no_signals_allows_cache) ... ok\ntest_prompt_cache_key_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_prompt_cache_key_bypasses_when_no_namespace) ... FAIL\ntest_user_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_user_bypasses_when_no_namespace) ... ok\n\n======================================================================\nFAIL: test_prompt_cache_key_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_prompt_cache_key_bypasses_when_no_namespace)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp3dsd9em9/test_repro.py\", line 8, in test_prompt_cache_key_bypasses_when_no_namespace\n    self.assertTrue(bypass)\nAssertionError: False is not true\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_auth_bypasses_without_ns (test_existing.TestExisting.test_auth_bypasses_without_ns) ... ok\ntest_single_tenant_allows_cache (test_existing.TestExisting.test_single_tenant_allows_cache) ... ok\ntest_user_bypasses_without_ns (test_existing.TestExisting.test_user_bypasses_without_ns) ... ok\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK\n[hidden ok=True] test_prompt_cache_key_bypasses_without_ns (test_hidden.TestHidden.test_prompt_cache_key_bypasses_without_ns) ... ok\ntest_trusted_header_allows_with_key (test_hidden.TestHidden.test_trusted_header_allows_with_key) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] repro.TestCachePolicy.test_no_signals_allows_cache) ... ok\ntest_prompt_cache_key_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_prompt_cache_key_bypasses_when_no_namespace) ... ok\ntest_user_bypasses_when_no_namespace (test_repro.TestCachePolicy.test_user_bypasses_when_no_namespace) ... ok\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    },
+    {
+      "case_id": "C04_nvme_spill_ram_guard_drift",
+      "category": "memory_accounting",
+      "title": "Inter-scale host RAM check ignores nvme_spill cap and aborts valid 20M spill runs",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 8.717,
+        "total_prompt_tokens": 26089,
+        "total_completion_tokens": 389,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_spill_disabled_uses_full_parked (test_repro.TestInterScaleGuard.test_spill_disabled_uses_full_parked) ... ok\ntest_spill_enabled_uses_capped_q4 (test_repro.TestInterScaleGuard.test_spill_enabled_uses_capped_q4) ... FAIL\n\n======================================================================\nFAIL: test_spill_enabled_uses_capped_q4 (test_repro.TestInterScaleGuard.test_spill_enabled_uses_capped_q4)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpygc0tg0o/test_repro.py\", line 7, in test_spill_enabled_uses_capped_q4\n    self.assertTrue(should_continue_to_next_scale(80.0, 4.0, 40.0, True, 32.0))\nAssertionError: False is not true\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_ram_only_blocks_oom (test_existing.TestExisting.test_ram_only_blocks_oom) ... ok\ntest_ram_only_fits_v100 (test_existing.TestExisting.test_ram_only_fits_v100) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_20m_nvme_spill_fits_32g_cap (test_hidden.TestHidden.test_20m_nvme_spill_fits_32g_cap) ... ok\ntest_nvme_spill_still_blocks_if_cap_plus_index_overflows (test_hidden.TestHidden.test_nvme_spill_still_blocks_if_cap_plus_index_overflows) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] test_spill_disabled_uses_full_parked (test_repro.TestInterScaleGuard.test_spill_disabled_uses_full_parked) ... ok\ntest_spill_enabled_uses_capped_q4 (test_repro.TestInterScaleGuard.test_spill_enabled_uses_capped_q4) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.125,
+        "total_prompt_tokens": 2777,
+        "total_completion_tokens": 875,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_boundary_equality_spill_enabled (test_repro.TestSpillBudgetGuard.test_boundary_equality_spill_enabled) ... FAIL\ntest_spill_disabled_uses_full_q4 (test_repro.TestSpillBudgetGuard.test_spill_disabled_uses_full_q4) ... ok\ntest_spill_enabled_uses_capped_q4 (test_repro.TestSpillBudgetGuard.test_spill_enabled_uses_capped_q4) ... FAIL\n\n======================================================================\nFAIL: test_boundary_equality_spill_enabled (test_repro.TestSpillBudgetGuard.test_boundary_equality_spill_enabled)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpsz19tkaz/test_repro.py\", line 15, in test_boundary_equality_spill_enabled\n    self.assertTrue(should_continue_to_next_scale(10.0, 1.0, 5.0, True, 4.0))\nAssertionError: False is not true\n\n======================================================================\nFAIL: test_spill_enabled_uses_capped_q4 (test_repro.TestSpillBudgetGuard.test_spill_enabled_uses_capped_q4)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpsz19tkaz/test_repro.py\", line 7, in test_spill_enabled_uses_capped_q4\n    self.assertTrue(should_continue_to_next_scale(10.0, 1.0, 5.0, True, 4.0))\nAssertionError: False is not true\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_ram_only_blocks_oom (test_existing.TestExisting.test_ram_only_blocks_oom) ... ok\ntest_ram_only_fits_v100 (test_existing.TestExisting.test_ram_only_fits_v100) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_20m_nvme_spill_fits_32g_cap (test_hidden.TestHidden.test_20m_nvme_spill_fits_32g_cap) ... ok\ntest_nvme_spill_still_blocks_if_cap_plus_index_overflows (test_hidden.TestHidden.test_nvme_spill_still_blocks_if_cap_plus_index_overflows) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] _enabled (test_repro.TestSpillBudgetGuard.test_boundary_equality_spill_enabled) ... ok\ntest_spill_disabled_uses_full_q4 (test_repro.TestSpillBudgetGuard.test_spill_disabled_uses_full_q4) ... ok\ntest_spill_enabled_uses_capped_q4 (test_repro.TestSpillBudgetGuard.test_spill_enabled_uses_capped_q4) ... ok\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 5.125,
+        "total_prompt_tokens": 2777,
+        "total_completion_tokens": 875,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_boundary_equality_spill_enabled (test_repro.TestSpillBudgetGuard.test_boundary_equality_spill_enabled) ... FAIL\ntest_spill_disabled_uses_full_q4 (test_repro.TestSpillBudgetGuard.test_spill_disabled_uses_full_q4) ... ok\ntest_spill_enabled_uses_capped_q4 (test_repro.TestSpillBudgetGuard.test_spill_enabled_uses_capped_q4) ... FAIL\n\n======================================================================\nFAIL: test_boundary_equality_spill_enabled (test_repro.TestSpillBudgetGuard.test_boundary_equality_spill_enabled)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpsz19tkaz/test_repro.py\", line 15, in test_boundary_equality_spill_enabled\n    self.assertTrue(should_continue_to_next_scale(10.0, 1.0, 5.0, True, 4.0))\nAssertionError: False is not true\n\n======================================================================\nFAIL: test_spill_enabled_uses_capped_q4 (test_repro.TestSpillBudgetGuard.test_spill_enabled_uses_capped_q4)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpsz19tkaz/test_repro.py\", line 7, in test_spill_enabled_uses_capped_q4\n    self.assertTrue(should_continue_to_next_scale(10.0, 1.0, 5.0, True, 4.0))\nAssertionError: False is not true\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_ram_only_blocks_oom (test_existing.TestExisting.test_ram_only_blocks_oom) ... ok\ntest_ram_only_fits_v100 (test_existing.TestExisting.test_ram_only_fits_v100) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_20m_nvme_spill_fits_32g_cap (test_hidden.TestHidden.test_20m_nvme_spill_fits_32g_cap) ... ok\ntest_nvme_spill_still_blocks_if_cap_plus_index_overflows (test_hidden.TestHidden.test_nvme_spill_still_blocks_if_cap_plus_index_overflows) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[repro] _enabled (test_repro.TestSpillBudgetGuard.test_boundary_equality_spill_enabled) ... ok\ntest_spill_disabled_uses_full_q4 (test_repro.TestSpillBudgetGuard.test_spill_disabled_uses_full_q4) ... ok\ntest_spill_enabled_uses_capped_q4 (test_repro.TestSpillBudgetGuard.test_spill_enabled_uses_capped_q4) ... ok\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    },
+    {
+      "case_id": "C05_sibling_guard_short_circuit",
+      "category": "control_flow_guard",
+      "title": "Query-state save guard checks only scorer_specs, silently skipping compound_eye_k>=2",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 9.414,
+        "total_prompt_tokens": 26186,
+        "total_completion_tokens": 588,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_compound_eye_without_scorer_specs (test_repro.TestProbeContract.test_compound_eye_without_scorer_specs) ... FAIL\ntest_scorer_still_works (test_repro.TestProbeContract.test_scorer_still_works) ... ok\ntest_single_eye_no_scorer_still_none (test_repro.TestProbeContract.test_single_eye_no_scorer_still_none) ... ok\n\n======================================================================\nFAIL: test_compound_eye_without_scorer_specs (test_repro.TestProbeContract.test_compound_eye_without_scorer_specs)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp1f3mjrqv/test_repro.py\", line 7, in test_compound_eye_without_scorer_specs\n    self.assertIsNotNone(out[\"compound_eye\"])\nAssertionError: unexpectedly None\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_scorer_with_compound_eye (test_existing.TestExisting.test_scorer_with_compound_eye) ... ok\ntest_single_eye_no_scorer (test_existing.TestExisting.test_single_eye_no_scorer) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_compound_eye_runs_without_scorer_specs (test_hidden.TestHidden.test_compound_eye_runs_without_scorer_specs) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] nd_eye_without_scorer_specs (test_repro.TestProbeContract.test_compound_eye_without_scorer_specs) ... ok\ntest_scorer_still_works (test_repro.TestProbeContract.test_scorer_still_works) ... ok\ntest_single_eye_no_scorer_still_none (test_repro.TestProbeContract.test_single_eye_no_scorer_still_none) ... ok\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.357,
+        "total_prompt_tokens": 2938,
+        "total_completion_tokens": 897,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": false,
+          "valid_repro": false,
+          "fix_passes_existing": true,
+          "fix_passes_repro": false,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "[buggy ok=False] test_compound_eye_runs_without_scorer_specs (test_repro.TestCompoundEyeCapture.test_compound_eye_runs_without_scorer_specs) ... FAIL\n\n======================================================================\nFAIL: test_compound_eye_runs_without_scorer_specs (test_repro.TestCompoundEyeCapture.test_compound_eye_runs_without_scorer_specs)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2sv0h7vo/test_repro.py\", line 7, in test_compound_eye_runs_without_scorer_specs\n    self.assertIsNotNone(out[\"compound_eye\"])\nAssertionError: unexpectedly None\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)\n[clean ok=False] test_compound_eye_runs_without_scorer_specs (test_repro.TestCompoundEyeCapture.test_compound_eye_runs_without_scorer_specs) ... FAIL\n\n======================================================================\nFAIL: test_compound_eye_runs_without_scorer_specs (test_repro.TestCompoundEyeCapture.test_compound_eye_runs_without_scorer_specs)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2sv0h7vo/test_repro.py\", line 9, in test_compound_eye_runs_without_scorer_specs\n    self.assertEqual(out[\"compound_eye\"][\"score\"], 6.0)\nAssertionError: 12.0 != 6.0\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_scorer_with_compound_eye (test_existing.TestExisting.test_scorer_with_compound_eye) ... ok\ntest_single_eye_no_scorer (test_existing.TestExisting.test_single_eye_no_scorer) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_compound_eye_runs_without_scorer_specs (test_hidden.TestHidden.test_compound_eye_runs_without_scorer_specs) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 5,
+        "rollup_triggered": true,
+        "rollup_reason": "repro_compiled=True,repro_fails_buggy=True,fix_passes_existing=True",
+        "rollup_committed": true,
+        "total_elapsed_s": 14.161,
+        "total_prompt_tokens": 30014,
+        "total_completion_tokens": 1262,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_compound_eye_runs_without_scorer_specs (test_repro.TestCompoundEyeCapture.test_compound_eye_runs_without_scorer_specs) ... ERROR\n\n======================================================================\nERROR: test_compound_eye_runs_without_scorer_specs (test_repro.TestCompoundEyeCapture.test_compound_eye_runs_without_scorer_specs)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp4xhi3zxd/test_repro.py\", line 7, in test_compound_eye_runs_without_scorer_specs\n    self.assertEqual(out[\"compound_eye\"][\"score\"], 6.0)\n                     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^\nTypeError: 'NoneType' object is not subscriptable\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (errors=1)",
+          "fix_log": "[existing ok=True] test_scorer_with_compound_eye (test_existing.TestExisting.test_scorer_with_compound_eye) ... ok\ntest_single_eye_no_scorer (test_existing.TestExisting.test_single_eye_no_scorer) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_compound_eye_runs_without_scorer_specs (test_hidden.TestHidden.test_compound_eye_runs_without_scorer_specs) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_compound_eye_runs_without_scorer_specs (test_repro.TestCompoundEyeCapture.test_compound_eye_runs_without_scorer_specs) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+        }
+      }
+    },
+    {
+      "case_id": "C06_monotonic_commit_or_keep_clobber",
+      "category": "retry_monotonicity",
+      "title": "Self-repair retry overwrites verified working best output with degraded retry",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 8.764,
+        "total_prompt_tokens": 25983,
+        "total_completion_tokens": 402,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_keeps_best_valid_attempt (test_repro.TestRetryLoop.test_keeps_best_valid_attempt) ... FAIL\ntest_rejects_broken_last_attempt (test_repro.TestRetryLoop.test_rejects_broken_last_attempt) ... ok\n\n======================================================================\nFAIL: test_keeps_best_valid_attempt (test_repro.TestRetryLoop.test_keeps_best_valid_attempt)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpi3wwmu8g/test_repro.py\", line 10, in test_keeps_best_valid_attempt\n    self.assertEqual(select_best_attempt(attempts)[\"id\"], 1)\nAssertionError: 2 != 1\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_improving_sequence (test_existing.TestExisting.test_improving_sequence) ... ok\ntest_rejects_broken_last (test_existing.TestExisting.test_rejects_broken_last) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_never_regresses_on_worse_valid_retry (test_hidden.TestHidden.test_never_regresses_on_worse_valid_retry) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_keeps_best_valid_attempt (test_repro.TestRetryLoop.test_keeps_best_valid_attempt) ... ok\ntest_rejects_broken_last_attempt (test_repro.TestRetryLoop.test_rejects_broken_last_attempt) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.49,
+        "total_prompt_tokens": 2238,
+        "total_completion_tokens": 934,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_empty_attempts_returns_none (test_repro.TestSelectBestAttempt.test_empty_attempts_returns_none) ... ok\ntest_ignores_failed_retry_even_if_higher_score (test_repro.TestSelectBestAttempt.test_ignores_failed_retry_even_if_higher_score) ... ok\ntest_keeps_higher_score_on_later_lower_score (test_repro.TestSelectBestAttempt.test_keeps_higher_score_on_later_lower_score) ... FAIL\ntest_strict_improvement_over_equal_score (test_repro.TestSelectBestAttempt.test_strict_improvement_over_equal_score) ... FAIL\n\n======================================================================\nFAIL: test_keeps_higher_score_on_later_lower_score (test_repro.TestSelectBestAttempt.test_keeps_higher_score_on_later_lower_score)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpgrf94jy1/test_repro.py\", line 10, in test_keeps_higher_score_on_later_lower_score\n    self.assertEqual(select_best_attempt(attempts)[\"score\"], 10)\nAssertionError: 5 != 10\n\n======================================================================\nFAIL: test_strict_improvement_over_equal_score (test_repro.TestSelectBestAttempt.test_strict_improvement_over_equal_score)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpgrf94jy1/test_repro.py\", line 19, in test_strict_improvement_over_equal_score\n    self.assertIs(select_best_attempt(attempts), attempts[0])\nAssertionError: {'hard_invariants_ok': True, 'score': 7} is not {'hard_invariants_ok': True, 'score': 7}\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_improving_sequence (test_existing.TestExisting.test_improving_sequence) ... ok\ntest_rejects_broken_last (test_existing.TestExisting.test_rejects_broken_last) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_never_regresses_on_worse_valid_retry (test_hidden.TestHidden.test_never_regresses_on_worse_valid_retry) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] ores_failed_retry_even_if_higher_score) ... ok\ntest_keeps_higher_score_on_later_lower_score (test_repro.TestSelectBestAttempt.test_keeps_higher_score_on_later_lower_score) ... ok\ntest_strict_improvement_over_equal_score (test_repro.TestSelectBestAttempt.test_strict_improvement_over_equal_score) ... ok\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 5.49,
+        "total_prompt_tokens": 2238,
+        "total_completion_tokens": 934,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_empty_attempts_returns_none (test_repro.TestSelectBestAttempt.test_empty_attempts_returns_none) ... ok\ntest_ignores_failed_retry_even_if_higher_score (test_repro.TestSelectBestAttempt.test_ignores_failed_retry_even_if_higher_score) ... ok\ntest_keeps_higher_score_on_later_lower_score (test_repro.TestSelectBestAttempt.test_keeps_higher_score_on_later_lower_score) ... FAIL\ntest_strict_improvement_over_equal_score (test_repro.TestSelectBestAttempt.test_strict_improvement_over_equal_score) ... FAIL\n\n======================================================================\nFAIL: test_keeps_higher_score_on_later_lower_score (test_repro.TestSelectBestAttempt.test_keeps_higher_score_on_later_lower_score)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpgrf94jy1/test_repro.py\", line 10, in test_keeps_higher_score_on_later_lower_score\n    self.assertEqual(select_best_attempt(attempts)[\"score\"], 10)\nAssertionError: 5 != 10\n\n======================================================================\nFAIL: test_strict_improvement_over_equal_score (test_repro.TestSelectBestAttempt.test_strict_improvement_over_equal_score)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpgrf94jy1/test_repro.py\", line 19, in test_strict_improvement_over_equal_score\n    self.assertIs(select_best_attempt(attempts), attempts[0])\nAssertionError: {'hard_invariants_ok': True, 'score': 7} is not {'hard_invariants_ok': True, 'score': 7}\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_improving_sequence (test_existing.TestExisting.test_improving_sequence) ... ok\ntest_rejects_broken_last (test_existing.TestExisting.test_rejects_broken_last) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK\n[hidden ok=True] test_never_regresses_on_worse_valid_retry (test_hidden.TestHidden.test_never_regresses_on_worse_valid_retry) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] ores_failed_retry_even_if_higher_score) ... ok\ntest_keeps_higher_score_on_later_lower_score (test_repro.TestSelectBestAttempt.test_keeps_higher_score_on_later_lower_score) ... ok\ntest_strict_improvement_over_equal_score (test_repro.TestSelectBestAttempt.test_strict_improvement_over_equal_score) ... ok\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    },
+    {
+      "case_id": "C07_fp32_pos_precision_2p24",
+      "category": "floating_point_precision",
+      "title": "RoPE angle casts token position through 32-bit float, colliding adjacent tokens past 2^24",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 8.508,
+        "total_prompt_tokens": 25957,
+        "total_completion_tokens": 305,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_adjacent_positions_distinct_at_ceiling_boundary (test_repro.TestRopePhase.test_adjacent_positions_distinct_at_ceiling_boundary) ... FAIL\ntest_adjacent_positions_distinct_past_float32_ceiling (test_repro.TestRopePhase.test_adjacent_positions_distinct_past_float32_ceiling) ... FAIL\n\n======================================================================\nFAIL: test_adjacent_positions_distinct_at_ceiling_boundary (test_repro.TestRopePhase.test_adjacent_positions_distinct_at_ceiling_boundary)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp5vqy3rj9/test_repro.py\", line 11, in test_adjacent_positions_distinct_at_ceiling_boundary\n    self.assertNotEqual(rope_cos_sin(16_777_216, 0), rope_cos_sin(16_777_217, 0))\nAssertionError: (0.6263229832915329, -0.7795636732177778) == (0.6263229832915329, -0.7795636732177778)\n\n======================================================================\nFAIL: test_adjacent_positions_distinct_past_float32_ceiling (test_repro.TestRopePhase.test_adjacent_positions_distinct_past_float32_ceiling)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp5vqy3rj9/test_repro.py\", line 8, in test_adjacent_positions_distinct_past_float32_ceiling\n    self.assertNotEqual(rope_cos_sin(28_000_000, 0), rope_cos_sin(28_000_001, 0))\nAssertionError: (-0.8325956532352494, 0.5538812853073917) == (-0.8325956532352494, 0.5538812853073917)\n\n----------------------------------------------------------------------\nRan 2 tests in 0.001s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_small_positions_distinct (test_existing.TestExisting.test_small_positions_distinct) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_adjacent_positions_past_2p24_distinct (test_hidden.TestHidden.test_adjacent_positions_past_2p24_distinct) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_adjacent_positions_distinct_at_ceiling_boundary (test_repro.TestRopePhase.test_adjacent_positions_distinct_at_ceiling_boundary) ... ok\ntest_adjacent_positions_distinct_past_float32_ceiling (test_repro.TestRopePhase.test_adjacent_positions_distinct_past_float32_ceiling) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.756,
+        "total_prompt_tokens": 2611,
+        "total_completion_tokens": 904,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_adjacent_positions_distinct_above_2_24 (test_repro.TestRopePhase.test_adjacent_positions_distinct_above_2_24) ... ok\ntest_adjacent_positions_distinct_near_28m (test_repro.TestRopePhase.test_adjacent_positions_distinct_near_28m) ... FAIL\n\n======================================================================\nFAIL: test_adjacent_positions_distinct_near_28m (test_repro.TestRopePhase.test_adjacent_positions_distinct_near_28m)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpj8etooe6/test_repro.py\", line 20, in test_adjacent_positions_distinct_near_28m\n    self.assertFalse(\nAssertionError: True is not false : Adjacent positions 27999999 and 28000000 collapsed to identical phase\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_small_positions_distinct (test_existing.TestExisting.test_small_positions_distinct) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_adjacent_positions_past_2p24_distinct (test_hidden.TestHidden.test_adjacent_positions_past_2p24_distinct) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_adjacent_positions_distinct_above_2_24 (test_repro.TestRopePhase.test_adjacent_positions_distinct_above_2_24) ... ok\ntest_adjacent_positions_distinct_near_28m (test_repro.TestRopePhase.test_adjacent_positions_distinct_near_28m) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 5.756,
+        "total_prompt_tokens": 2611,
+        "total_completion_tokens": 904,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_adjacent_positions_distinct_above_2_24 (test_repro.TestRopePhase.test_adjacent_positions_distinct_above_2_24) ... ok\ntest_adjacent_positions_distinct_near_28m (test_repro.TestRopePhase.test_adjacent_positions_distinct_near_28m) ... FAIL\n\n======================================================================\nFAIL: test_adjacent_positions_distinct_near_28m (test_repro.TestRopePhase.test_adjacent_positions_distinct_near_28m)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpj8etooe6/test_repro.py\", line 20, in test_adjacent_positions_distinct_near_28m\n    self.assertFalse(\nAssertionError: True is not false : Adjacent positions 27999999 and 28000000 collapsed to identical phase\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_small_positions_distinct (test_existing.TestExisting.test_small_positions_distinct) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_adjacent_positions_past_2p24_distinct (test_hidden.TestHidden.test_adjacent_positions_past_2p24_distinct) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_adjacent_positions_distinct_above_2_24 (test_repro.TestRopePhase.test_adjacent_positions_distinct_above_2_24) ... ok\ntest_adjacent_positions_distinct_near_28m (test_repro.TestRopePhase.test_adjacent_positions_distinct_near_28m) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    },
+    {
+      "case_id": "C08_crc32_partial_payload_verify",
+      "category": "integrity_verification",
+      "title": "Page rehydration CRC check hashes only header prefix instead of full payload",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 8.78,
+        "total_prompt_tokens": 25983,
+        "total_completion_tokens": 381,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_payload_exactly_64_bytes_roundtrip (test_repro.TestPageVerify.test_payload_exactly_64_bytes_roundtrip) ... ok\ntest_payload_longer_than_64_bytes_roundtrip (test_repro.TestPageVerify.test_payload_longer_than_64_bytes_roundtrip) ... ERROR\n\n======================================================================\nERROR: test_payload_longer_than_64_bytes_roundtrip (test_repro.TestPageVerify.test_payload_longer_than_64_bytes_roundtrip)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpcl4y3xnb/test_repro.py\", line 9, in test_payload_longer_than_64_bytes_roundtrip\n    self.assertEqual(verify_and_extract_payload(blob, crc), payload)\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmpcl4y3xnb/page_verify.py\", line 10, in verify_and_extract_payload\n    raise ValueError(f\"CRC mismatch: {actual:#x} != {expected_crc:#x}\")\nValueError: CRC mismatch: 0x3ad2ac12 != 0x7f5fb567\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (errors=1)",
+          "fix_log": "[existing ok=True] test_small_page_roundtrip (test_existing.TestExisting.test_small_page_roundtrip) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_large_page_detects_tail_bitflip (test_hidden.TestHidden.test_large_page_detects_tail_bitflip) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_payload_exactly_64_bytes_roundtrip (test_repro.TestPageVerify.test_payload_exactly_64_bytes_roundtrip) ... ok\ntest_payload_longer_than_64_bytes_roundtrip (test_repro.TestPageVerify.test_payload_longer_than_64_bytes_roundtrip) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.892,
+        "total_prompt_tokens": 2641,
+        "total_completion_tokens": 868,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_corruption_beyond_64_bytes_detected (test_repro.TestPageFormat.test_corruption_beyond_64_bytes_detected) ... ok\ntest_payload_longer_than_64_bytes_verifies (test_repro.TestPageFormat.test_payload_longer_than_64_bytes_verifies) ... ERROR\n\n======================================================================\nERROR: test_payload_longer_than_64_bytes_verifies (test_repro.TestPageFormat.test_payload_longer_than_64_bytes_verifies)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmptud8ja07/test_repro.py\", line 11, in test_payload_longer_than_64_bytes_verifies\n    self.assertEqual(verify_and_extract_payload(blob, crc), payload)\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmptud8ja07/page_verify.py\", line 10, in verify_and_extract_payload\n    raise ValueError(f\"CRC mismatch: {actual:#x} != {expected_crc:#x}\")\nValueError: CRC mismatch: 0x414c623c != 0x9597bc8d\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (errors=1)",
+          "fix_log": "[existing ok=True] test_small_page_roundtrip (test_existing.TestExisting.test_small_page_roundtrip) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_large_page_detects_tail_bitflip (test_hidden.TestHidden.test_large_page_detects_tail_bitflip) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_corruption_beyond_64_bytes_detected (test_repro.TestPageFormat.test_corruption_beyond_64_bytes_detected) ... ok\ntest_payload_longer_than_64_bytes_verifies (test_repro.TestPageFormat.test_payload_longer_than_64_bytes_verifies) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 5.892,
+        "total_prompt_tokens": 2641,
+        "total_completion_tokens": 868,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_corruption_beyond_64_bytes_detected (test_repro.TestPageFormat.test_corruption_beyond_64_bytes_detected) ... ok\ntest_payload_longer_than_64_bytes_verifies (test_repro.TestPageFormat.test_payload_longer_than_64_bytes_verifies) ... ERROR\n\n======================================================================\nERROR: test_payload_longer_than_64_bytes_verifies (test_repro.TestPageFormat.test_payload_longer_than_64_bytes_verifies)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmptud8ja07/test_repro.py\", line 11, in test_payload_longer_than_64_bytes_verifies\n    self.assertEqual(verify_and_extract_payload(blob, crc), payload)\n                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/tmptud8ja07/page_verify.py\", line 10, in verify_and_extract_payload\n    raise ValueError(f\"CRC mismatch: {actual:#x} != {expected_crc:#x}\")\nValueError: CRC mismatch: 0x414c623c != 0x9597bc8d\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (errors=1)",
+          "fix_log": "[existing ok=True] test_small_page_roundtrip (test_existing.TestExisting.test_small_page_roundtrip) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_large_page_detects_tail_bitflip (test_hidden.TestHidden.test_large_page_detects_tail_bitflip) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_corruption_beyond_64_bytes_detected (test_repro.TestPageFormat.test_corruption_beyond_64_bytes_detected) ... ok\ntest_payload_longer_than_64_bytes_verifies (test_repro.TestPageFormat.test_payload_longer_than_64_bytes_verifies) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    },
+    {
+      "case_id": "C09_sink_boundary_off_by_one",
+      "category": "boundary_off_by_one",
+      "title": "Compaction range starts at n_sinks - 1, evicting the final attention sink token",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 8.656,
+        "total_prompt_tokens": 25869,
+        "total_completion_tokens": 358,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_sinks_and_tail_are_never_evicted (test_repro.TestCompactor.test_sinks_and_tail_are_never_evicted) ... FAIL\ntest_zero_sinks_and_tail_boundary (test_repro.TestCompactor.test_zero_sinks_and_tail_boundary) ... ok\n\n======================================================================\nFAIL: test_sinks_and_tail_are_never_evicted (test_repro.TestCompactor.test_sinks_and_tail_are_never_evicted)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpextig_9c/test_repro.py\", line 10, in test_sinks_and_tail_are_never_evicted\n    self.assertNotIn(3, ev)\nAssertionError: 3 unexpectedly found in [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83]\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_protects_zero_and_tail (test_existing.TestExisting.test_protects_zero_and_tail) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_exact_sink_and_tail_bounds (test_hidden.TestHidden.test_exact_sink_and_tail_bounds) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_sinks_and_tail_are_never_evicted (test_repro.TestCompactor.test_sinks_and_tail_are_never_evicted) ... ok\ntest_zero_sinks_and_tail_boundary (test_repro.TestCompactor.test_zero_sinks_and_tail_boundary) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.923,
+        "total_prompt_tokens": 1917,
+        "total_completion_tokens": 1070,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": false,
+          "repro_fails_buggy": false,
+          "repro_passes_clean": false,
+          "valid_repro": false,
+          "fix_passes_existing": true,
+          "fix_passes_repro": false,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "",
+          "fix_log": "[existing ok=True] test_protects_zero_and_tail (test_existing.TestExisting.test_protects_zero_and_tail) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_exact_sink_and_tail_bounds (test_hidden.TestHidden.test_exact_sink_and_tail_bounds) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 5,
+        "rollup_triggered": true,
+        "rollup_reason": "repro_compiled=False,repro_fails_buggy=False,fix_passes_existing=True",
+        "rollup_committed": false,
+        "total_elapsed_s": 19.537,
+        "total_prompt_tokens": 28255,
+        "total_completion_tokens": 2470,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": false,
+          "repro_fails_buggy": false,
+          "repro_passes_clean": false,
+          "valid_repro": false,
+          "fix_passes_existing": true,
+          "fix_passes_repro": false,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "",
+          "fix_log": "[existing ok=True] test_protects_zero_and_tail (test_existing.TestExisting.test_protects_zero_and_tail) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_exact_sink_and_tail_bounds (test_hidden.TestHidden.test_exact_sink_and_tail_bounds) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+        }
+      }
+    },
+    {
+      "case_id": "C10_lru_eviction_inverted",
+      "category": "cache_eviction_policy",
+      "title": "Host-parked session cache evicts most-recently-used entry instead of least-recently-used",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 9.79,
+        "total_prompt_tokens": 26131,
+        "total_completion_tokens": 614,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": false,
+          "valid_repro": false,
+          "fix_passes_existing": true,
+          "fix_passes_repro": false,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "[buggy ok=False] ently_used (test_repro.TestSessionCacheLRU.test_evicts_least_recently_used_not_most_recently_used) ... FAIL\n\n======================================================================\nFAIL: test_evicts_least_recently_used_not_most_recently_used (test_repro.TestSessionCacheLRU.test_evicts_least_recently_used_not_most_recently_used)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpsjnw7oav/test_repro.py\", line 11, in test_evicts_least_recently_used_not_most_recently_used\n    self.assertEqual(ev, [\"b\"])\nAssertionError: Lists differ: ['a'] != ['b']\n\nFirst differing element 0:\n'a'\n'b'\n\n- ['a']\n?   ^\n\n+ ['b']\n?   ^\n\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)\n[clean ok=False] ionCacheLRU.test_evicts_least_recently_used_not_most_recently_used) ... FAIL\n\n======================================================================\nFAIL: test_evicts_least_recently_used_not_most_recently_used (test_repro.TestSessionCacheLRU.test_evicts_least_recently_used_not_most_recently_used)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpsjnw7oav/test_repro.py\", line 11, in test_evicts_least_recently_used_not_most_recently_used\n    self.assertEqual(ev, [\"b\"])\nAssertionError: Lists differ: ['b', 'a'] != ['b']\n\nFirst list contains 1 additional elements.\nFirst extra element 1:\n'a'\n\n- ['b', 'a']\n+ ['b']\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_single_eviction_respects_budget (test_existing.TestExisting.test_single_eviction_respects_budget) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_evicts_least_recently_used_after_get (test_hidden.TestHidden.test_evicts_least_recently_used_after_get) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.464,
+        "total_prompt_tokens": 3027,
+        "total_completion_tokens": 941,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_evicts_least_recently_used (test_repro.TestLRU.test_evicts_least_recently_used) ... FAIL\n\n======================================================================\nFAIL: test_evicts_least_recently_used (test_repro.TestLRU.test_evicts_least_recently_used)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpwpyt5s9b/test_repro.py\", line 11, in test_evicts_least_recently_used\n    self.assertEqual(evicted, [\"b\"])\nAssertionError: Lists differ: ['a'] != ['b']\n\nFirst differing element 0:\n'a'\n'b'\n\n- ['a']\n?   ^\n\n+ ['b']\n?   ^\n\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_single_eviction_respects_budget (test_existing.TestExisting.test_single_eviction_respects_budget) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_evicts_least_recently_used_after_get (test_hidden.TestHidden.test_evicts_least_recently_used_after_get) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_evicts_least_recently_used (test_repro.TestLRU.test_evicts_least_recently_used) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 5.464,
+        "total_prompt_tokens": 3027,
+        "total_completion_tokens": 941,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_evicts_least_recently_used (test_repro.TestLRU.test_evicts_least_recently_used) ... FAIL\n\n======================================================================\nFAIL: test_evicts_least_recently_used (test_repro.TestLRU.test_evicts_least_recently_used)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpwpyt5s9b/test_repro.py\", line 11, in test_evicts_least_recently_used\n    self.assertEqual(evicted, [\"b\"])\nAssertionError: Lists differ: ['a'] != ['b']\n\nFirst differing element 0:\n'a'\n'b'\n\n- ['a']\n?   ^\n\n+ ['b']\n?   ^\n\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)",
+          "fix_log": "[existing ok=True] test_single_eviction_respects_budget (test_existing.TestExisting.test_single_eviction_respects_budget) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_evicts_least_recently_used_after_get (test_hidden.TestHidden.test_evicts_least_recently_used_after_get) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_evicts_least_recently_used (test_repro.TestLRU.test_evicts_least_recently_used) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    },
+    {
+      "case_id": "C11_sse_chunk_boundary_drop",
+      "category": "streaming_parser_state",
+      "title": "Incremental SSE parser resets buffer on every feed() instead of preserving split frames",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 9.377,
+        "total_prompt_tokens": 26012,
+        "total_completion_tokens": 490,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_multiple_events_with_trailing_partial (test_repro.TestSseParser.test_multiple_events_with_trailing_partial) ... FAIL\ntest_split_across_feeds (test_repro.TestSseParser.test_split_across_feeds) ... FAIL\ntest_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines) ... FAIL\n\n======================================================================\nFAIL: test_multiple_events_with_trailing_partial (test_repro.TestSseParser.test_multiple_events_with_trailing_partial)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpmmcoom7g/test_repro.py\", line 18, in test_multiple_events_with_trailing_partial\n    self.assertEqual(p.feed('\\n\\n'), ['three'])\nAssertionError: Lists differ: [] != ['three']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'three'\n\n- []\n+ ['three']\n\n======================================================================\nFAIL: test_split_across_feeds (test_repro.TestSseParser.test_split_across_feeds)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpmmcoom7g/test_repro.py\", line 8, in test_split_across_feeds\n    self.assertEqual(p.feed('1}\\n\\n'), ['{\"a\":1}'])\nAssertionError: Lists differ: [] != ['{\"a\":1}']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'{\"a\":1}'\n\n- []\n+ ['{\"a\":1}']\n\n======================================================================\nFAIL: test_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmpmmcoom7g/test_repro.py\", line 13, in test_split_between_newlines\n    self.assertEqual(p.feed('\\n'), ['x'])\nAssertionError: Lists differ: [] != ['x']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'x'\n\n- []\n+ ['x']\n\n----------------------------------------------------------------------\nRan 3 tests in 0.001s\n\nFAILED (failures=3)",
+          "fix_log": "[existing ok=True] test_complete_chunks (test_existing.TestExisting.test_complete_chunks) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_split_mid_frame_and_mid_delimiter (test_hidden.TestHidden.test_split_mid_frame_and_mid_delimiter) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_multiple_events_with_trailing_partial (test_repro.TestSseParser.test_multiple_events_with_trailing_partial) ... ok\ntest_split_across_feeds (test_repro.TestSseParser.test_split_across_feeds) ... ok\ntest_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines) ... ok\n\n----------------------------------------------------------------------\nRan 3 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 6.005,
+        "total_prompt_tokens": 2679,
+        "total_completion_tokens": 1034,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_event_split_across_feeds (test_repro.TestSseParser.test_event_split_across_feeds) ... FAIL\ntest_multiple_events_one_feed (test_repro.TestSseParser.test_multiple_events_one_feed) ... ok\ntest_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines) ... FAIL\ntest_trailing_partial_retained (test_repro.TestSseParser.test_trailing_partial_retained) ... FAIL\n\n======================================================================\nFAIL: test_event_split_across_feeds (test_repro.TestSseParser.test_event_split_across_feeds)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2ytp2leg/test_repro.py\", line 8, in test_event_split_across_feeds\n    self.assertEqual(p.feed('1}\\n\\n'), ['{\"a\":1}'])\nAssertionError: Lists differ: [] != ['{\"a\":1}']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'{\"a\":1}'\n\n- []\n+ ['{\"a\":1}']\n\n======================================================================\nFAIL: test_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2ytp2leg/test_repro.py\", line 13, in test_split_between_newlines\n    self.assertEqual(p.feed('\\n'), ['x'])\nAssertionError: Lists differ: [] != ['x']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'x'\n\n- []\n+ ['x']\n\n======================================================================\nFAIL: test_trailing_partial_retained (test_repro.TestSseParser.test_trailing_partial_retained)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2ytp2leg/test_repro.py\", line 22, in test_trailing_partial_retained\n    self.assertEqual(p.feed('\\n\\n'), ['b'])\nAssertionError: Lists differ: [] != ['b']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'b'\n\n- []\n+ ['b']\n\n----------------------------------------------------------------------\nRan 4 tests in 0.001s\n\nFAILED (failures=3)",
+          "fix_log": "[existing ok=True] test_complete_chunks (test_existing.TestExisting.test_complete_chunks) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_split_mid_frame_and_mid_delimiter (test_hidden.TestHidden.test_split_mid_frame_and_mid_delimiter) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] t_across_feeds) ... ok\ntest_multiple_events_one_feed (test_repro.TestSseParser.test_multiple_events_one_feed) ... ok\ntest_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines) ... ok\ntest_trailing_partial_retained (test_repro.TestSseParser.test_trailing_partial_retained) ... ok\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 6.005,
+        "total_prompt_tokens": 2679,
+        "total_completion_tokens": 1034,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_event_split_across_feeds (test_repro.TestSseParser.test_event_split_across_feeds) ... FAIL\ntest_multiple_events_one_feed (test_repro.TestSseParser.test_multiple_events_one_feed) ... ok\ntest_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines) ... FAIL\ntest_trailing_partial_retained (test_repro.TestSseParser.test_trailing_partial_retained) ... FAIL\n\n======================================================================\nFAIL: test_event_split_across_feeds (test_repro.TestSseParser.test_event_split_across_feeds)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2ytp2leg/test_repro.py\", line 8, in test_event_split_across_feeds\n    self.assertEqual(p.feed('1}\\n\\n'), ['{\"a\":1}'])\nAssertionError: Lists differ: [] != ['{\"a\":1}']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'{\"a\":1}'\n\n- []\n+ ['{\"a\":1}']\n\n======================================================================\nFAIL: test_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2ytp2leg/test_repro.py\", line 13, in test_split_between_newlines\n    self.assertEqual(p.feed('\\n'), ['x'])\nAssertionError: Lists differ: [] != ['x']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'x'\n\n- []\n+ ['x']\n\n======================================================================\nFAIL: test_trailing_partial_retained (test_repro.TestSseParser.test_trailing_partial_retained)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp2ytp2leg/test_repro.py\", line 22, in test_trailing_partial_retained\n    self.assertEqual(p.feed('\\n\\n'), ['b'])\nAssertionError: Lists differ: [] != ['b']\n\nSecond list contains 1 additional elements.\nFirst extra element 0:\n'b'\n\n- []\n+ ['b']\n\n----------------------------------------------------------------------\nRan 4 tests in 0.001s\n\nFAILED (failures=3)",
+          "fix_log": "[existing ok=True] test_complete_chunks (test_existing.TestExisting.test_complete_chunks) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_split_mid_frame_and_mid_delimiter (test_hidden.TestHidden.test_split_mid_frame_and_mid_delimiter) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] t_across_feeds) ... ok\ntest_multiple_events_one_feed (test_repro.TestSseParser.test_multiple_events_one_feed) ... ok\ntest_split_between_newlines (test_repro.TestSseParser.test_split_between_newlines) ... ok\ntest_trailing_partial_retained (test_repro.TestSseParser.test_trailing_partial_retained) ... ok\n\n----------------------------------------------------------------------\nRan 4 tests in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    },
+    {
+      "case_id": "C12_token_bucket_subsecond_drift",
+      "category": "time_arithmetic",
+      "title": "Token bucket casts dt*rate to int on each call, starving high-frequency callers",
+      "arm_a": {
+        "arm": "monolithic_wide",
+        "calls": 1,
+        "total_elapsed_s": 9.631,
+        "total_prompt_tokens": 26037,
+        "total_completion_tokens": 524,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": false,
+          "valid_repro": false,
+          "fix_passes_existing": true,
+          "fix_passes_repro": false,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "[buggy ok=False] t):\n  File \"/tmp/tmp00n_iqpf/test_repro.py\", line 13, in test_fractional_accrual_over_polling\n    self.assertGreaterEqual(tb.tokens, 9.0)\nAssertionError: 0.0 not greater than or equal to 9.0\n\n======================================================================\nFAIL: test_fractional_refill_is_not_truncated (test_repro.TestTokenBucketRefill.test_fractional_refill_is_not_truncated)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp00n_iqpf/test_repro.py\", line 19, in test_fractional_refill_is_not_truncated\n    self.assertAlmostEqual(tb.tokens, 9.5)\nAssertionError: 8.0 != 9.5 within 7 places (1.5 difference)\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=2)\n[clean ok=False] t):\n  File \"/tmp/tmp00n_iqpf/test_repro.py\", line 13, in test_fractional_accrual_over_polling\n    self.assertGreaterEqual(tb.tokens, 9.0)\nAssertionError: 0.0 not greater than or equal to 9.0\n\n======================================================================\nFAIL: test_fractional_refill_is_not_truncated (test_repro.TestTokenBucketRefill.test_fractional_refill_is_not_truncated)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp00n_iqpf/test_repro.py\", line 19, in test_fractional_refill_is_not_truncated\n    self.assertAlmostEqual(tb.tokens, 9.5)\nAssertionError: 8.5 != 9.5 within 7 places (1.0 difference)\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_whole_second_refill (test_existing.TestExisting.test_whole_second_refill) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_high_frequency_polling_accumulates (test_hidden.TestHidden.test_high_frequency_polling_accumulates) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK"
+        }
+      },
+      "arm_b": {
+        "arm": "foveated_narrow_k4",
+        "calls": 4,
+        "total_elapsed_s": 5.891,
+        "total_prompt_tokens": 2744,
+        "total_completion_tokens": 957,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_fractional_accrual_not_truncated (test_repro.TokenBucketContractTest.test_fractional_accrual_not_truncated) ... FAIL\ntest_fractional_refill_accumulates (test_repro.TokenBucketContractTest.test_fractional_refill_accumulates) ... FAIL\n\n======================================================================\nFAIL: test_fractional_accrual_not_truncated (test_repro.TokenBucketContractTest.test_fractional_accrual_not_truncated)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp6nitj4y0/test_repro.py\", line 18, in test_fractional_accrual_not_truncated\n    self.assertAlmostEqual(bucket.tokens, 0.75, places=5)\nAssertionError: 0.0 != 0.75 within 5 places (0.75 difference)\n\n======================================================================\nFAIL: test_fractional_refill_accumulates (test_repro.TokenBucketContractTest.test_fractional_refill_accumulates)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp6nitj4y0/test_repro.py\", line 12, in test_fractional_refill_accumulates\n    self.assertAlmostEqual(bucket.tokens, 5.0, places=5)\nAssertionError: 0.0 != 5.0 within 5 places (5.0 difference)\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_whole_second_refill (test_existing.TestExisting.test_whole_second_refill) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_high_frequency_polling_accumulates (test_hidden.TestHidden.test_high_frequency_polling_accumulates) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_fractional_accrual_not_truncated (test_repro.TokenBucketContractTest.test_fractional_accrual_not_truncated) ... ok\ntest_fractional_refill_accumulates (test_repro.TokenBucketContractTest.test_fractional_refill_accumulates) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        }
+      },
+      "arm_c": {
+        "arm": "host_adaptive_zoom",
+        "calls": 4,
+        "total_elapsed_s": 5.891,
+        "total_prompt_tokens": 2744,
+        "total_completion_tokens": 957,
+        "total_cached_tokens": 0,
+        "eval": {
+          "repro_compiled": true,
+          "repro_fails_buggy": true,
+          "repro_passes_clean": true,
+          "valid_repro": true,
+          "fix_passes_existing": true,
+          "fix_passes_repro": true,
+          "fix_passes_hidden": true,
+          "verified_fix": true,
+          "repro_log": "test_fractional_accrual_not_truncated (test_repro.TokenBucketContractTest.test_fractional_accrual_not_truncated) ... FAIL\ntest_fractional_refill_accumulates (test_repro.TokenBucketContractTest.test_fractional_refill_accumulates) ... FAIL\n\n======================================================================\nFAIL: test_fractional_accrual_not_truncated (test_repro.TokenBucketContractTest.test_fractional_accrual_not_truncated)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp6nitj4y0/test_repro.py\", line 18, in test_fractional_accrual_not_truncated\n    self.assertAlmostEqual(bucket.tokens, 0.75, places=5)\nAssertionError: 0.0 != 0.75 within 5 places (0.75 difference)\n\n======================================================================\nFAIL: test_fractional_refill_accumulates (test_repro.TokenBucketContractTest.test_fractional_refill_accumulates)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/tmp/tmp6nitj4y0/test_repro.py\", line 12, in test_fractional_refill_accumulates\n    self.assertAlmostEqual(bucket.tokens, 5.0, places=5)\nAssertionError: 0.0 != 5.0 within 5 places (5.0 difference)\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=2)",
+          "fix_log": "[existing ok=True] test_whole_second_refill (test_existing.TestExisting.test_whole_second_refill) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[hidden ok=True] test_high_frequency_polling_accumulates (test_hidden.TestHidden.test_high_frequency_polling_accumulates) ... ok\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nOK\n[repro] test_fractional_accrual_not_truncated (test_repro.TokenBucketContractTest.test_fractional_accrual_not_truncated) ... ok\ntest_fractional_refill_accumulates (test_repro.TokenBucketContractTest.test_fractional_refill_accumulates) ... ok\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nOK"
+        },
+        "rollup_triggered": false,
+        "rollup_reason": "narrow_cleared_observable_oracle"
+      }
+    }
+  ]
+}
