@@ -1,0 +1,162 @@
+RETEST START 2026-11-29T17:40:43-06:00
+===== RUN kernels_moe 2026-11-29T17:40:43-06:00 =====
+Test project /home/gpayton/atlas-ingine/native/build-hip-gfx1151
+    Start 24: kernels_moe
+1/1 Test #24: kernels_moe ......................***Failed    8.02 sec
+PASS moe_up nvfp4 M=1: n=9216 worst err/tol=0.245 at 125 (got -32.25 ref -32.1265) out-of-tol=0 off-rounding=0.0002
+PASS moe_up nvfp4 M=3: n=27648 worst err/tol=0.524 at 18391 (got -0.957031 ref -0.965983) out-of-tol=0 off-rounding=0.0003
+PASS moe_up nvfp4 M=8: n=73728 worst err/tol=0.333 at 41747 (got -0.275391 ref -0.273303) out-of-tol=0 off-rounding=0.0002
+PASS dequant_experts nvfp4 [2304, 2304]: 0 mismatches (max_diff=0.00e+00)
+PASS moe_up mxfp8 M=1: n=9216 worst err/tol=0.239 at 7786 (got -4.03125 ref -4.04686) out-of-tol=0 off-rounding=0.0002
+PASS moe_up mxfp8 M=3: n=27648 worst err/tol=0.239 at 11201 (got 4 ref 4.01548) out-of-tol=0 off-rounding=0.0002
+PASS moe_up mxfp8 M=8: n=73728 worst err/tol=0.456 at 45334 (got -0.232422 ref -0.229874) out-of-tol=0 off-rounding=0.0006
+PASS dequant_experts mxfp8 [2304, 2304]: 0 mismatches (max_diff=0.00e+00)
+PASS moe_up atlas2 M=1: n=9216 worst err/tol=0.239 at 8289 (got -16.25 ref -16.3115) out-of-tol=0 off-rounding=0.0002
+PASS moe_up atlas2 M=3: n=27648 worst err/tol=0.503 at 18504 (got 0.199219 ref 0.196667) out-of-tol=0 off-rounding=0.0004
+PASS moe_up atlas2 M=8: n=73728 worst err/tol=0.276 at 47260 (got -1.92188 ref -1.91306) out-of-tol=0 off-rounding=0.0002
+PASS dequant_experts atlas2 [2304, 2304]: 0 mismatches (max_diff=0.00e+00)
+PASS moe_up atlas3 M=1: n=9216 worst err/tol=0.240 at 2021 (got -33.25 ref -33.1253) out-of-tol=0 off-rounding=0.0001
+PASS moe_up atlas3 M=3: n=27648 worst err/tol=0.355 at 9501 (got -8.5625 ref -8.51461) out-of-tol=0 off-rounding=0.0003
+PASS moe_up atlas3 M=8: n=73728 worst err/tol=0.289 at 4655 (got -19.25 ref -19.338) out-of-tol=0 off-rounding=0.0001
+PASS dequant_experts atlas3 [2304, 2304]: 0 mismatches (max_diff=0.00e+00)
+PASS moe_up exl3_2 M=1: n=9216 worst err/tol=0.450 at 3006 (got -0.785156 ref -0.778334) out-of-tol=0 off-rounding=0.2370
+PASS moe_up exl3_2 M=3: n=27648 worst err/tol=0.295 at 19550 (got -0.192383 ref -0.194161) out-of-tol=0 off-rounding=0.1752
+PASS moe_up exl3_2 M=8: n=73728 worst err/tol=0.418 at 39238 (got -0.263672 ref -0.260714) out-of-tol=0 off-rounding=0.1760
+PASS dequant_experts exl3_2 [2304, 2304]: 0 mismatches (max_diff=1.22e-04)
+PASS moe_up exl3_3 M=1: n=9216 worst err/tol=0.318 at 1216 (got -0.220703 ref -0.222764) out-of-tol=0 off-rounding=0.2223
+PASS moe_up exl3_3 M=3: n=27648 worst err/tol=0.286 at 19130 (got -0.181641 ref -0.179977) out-of-tol=0 off-rounding=0.1782
+PASS moe_up exl3_3 M=8: n=73728 worst err/tol=0.626 at 50755 (got -0.6875 ref -0.678981) out-of-tol=0 off-rounding=0.1776
+PASS dequant_experts exl3_3 [2304, 2304]: 0 mismatches (max_diff=1.22e-04)
+PASS moe_down nvfp4 M=1 expert sum: n=2304 worst err/tol=0.196 at 1655 (got 32.25 ref 32.3728) out-of-tol=0 off-rounding=0.0004
+PASS moe_down conv out: n=2304 worst err/tol=0.025 at 1761 (got 0.632427 ref 0.632428) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got 0.0898438 ref 0.0898438) out-of-tol=0 off-rounding=0.0000
+PASS moe_down nvfp4 M=3 expert sum: n=6912 worst err/tol=0.200 at 4039 (got 32.25 ref 32.3737) out-of-tol=0 off-rounding=0.0003
+PASS moe_down conv out: n=6912 worst err/tol=0.036 at 6477 (got -0.153232 ref -0.153233) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -9.9375 ref -9.9375) out-of-tol=0 off-rounding=0.0000
+PASS moe_down nvfp4 M=8 expert sum: n=18432 worst err/tol=0.196 at 9723 (got -32.5 ref -32.3756) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv out: n=18432 worst err/tol=0.052 at 16954 (got -0.118685 ref -0.118684) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got 3.71875 ref 3.71875) out-of-tol=0 off-rounding=0.0000
+PASS dequant_experts nvfp4 [2304, 1152]: 0 mismatches (max_diff=0.00e+00)
+PASS moe_down mxfp8 M=1 expert sum: n=2304 worst err/tol=0.191 at 1215 (got -8.25 ref -8.22016) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv out: n=2304 worst err/tol=0.024 at 1973 (got 0.134346 ref 0.134346) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -0.104492 ref -0.104492) out-of-tol=0 off-rounding=0.0000
+PASS moe_down mxfp8 M=3 expert sum: n=6912 worst err/tol=0.199 at 4327 (got -8.0625 ref -8.09364) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv out: n=6912 worst err/tol=0.033 at 3504 (got -0.151977 ref -0.151977) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -2.95312 ref -2.95312) out-of-tol=0 off-rounding=0.0000
+PASS moe_down mxfp8 M=8 expert sum: n=18432 worst err/tol=0.194 at 2760 (got -8 ref -8.03012) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv out: n=18432 worst err/tol=0.032 at 16822 (got -0.00357004 ref -0.00357024) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -6.28125 ref -6.28125) out-of-tol=0 off-rounding=0.0000
+PASS dequant_experts mxfp8 [2304, 1152]: 0 mismatches (max_diff=0.00e+00)
+PASS moe_down atlas2 M=1 expert sum: n=2304 worst err/tol=0.170 at 731 (got -8.6875 ref -8.65693) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv out: n=2304 worst err/tol=0.028 at 1469 (got -0.511186 ref -0.511186) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got 0.65625 ref 0.65625) out-of-tol=0 off-rounding=0.0000
+PASS moe_down atlas2 M=3 expert sum: n=6912 worst err/tol=0.191 at 5943 (got -16.125 ref -16.0661) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv out: n=6912 worst err/tol=0.032 at 5763 (got -0.0744108 ref -0.0744111) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got 15.1875 ref 15.1875) out-of-tol=0 off-rounding=0.0000
+PASS moe_down atlas2 M=8 expert sum: n=18432 worst err/tol=0.196 at 7392 (got 16.5 ref 16.5612) out-of-tol=0 off-rounding=0.0001
+PASS moe_down conv out: n=18432 worst err/tol=0.038 at 16753 (got -0.0712167 ref -0.0712163) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got 1.78906 ref 1.78906) out-of-tol=0 off-rounding=0.0000
+PASS dequant_experts atlas2 [2304, 1152]: 0 mismatches (max_diff=0.00e+00)
+PASS moe_down atlas3 M=1 expert sum: n=2304 worst err/tol=0.164 at 904 (got -8.25 ref -8.2193) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv out: n=2304 worst err/tol=0.029 at 139 (got 0.316878 ref 0.316878) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got 0.199219 ref 0.199219) out-of-tol=0 off-rounding=0.0000
+PASS moe_down atlas3 M=3 expert sum: n=6912 worst err/tol=0.196 at 1257 (got 17 ref 16.9379) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv out: n=6912 worst err/tol=0.033 at 2259 (got -0.135059 ref -0.135058) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -7.375 ref -7.375) out-of-tol=0 off-rounding=0.0000
+PASS moe_down atlas3 M=8 expert sum: n=18432 worst err/tol=0.196 at 4497 (got 16.125 ref 16.1874) out-of-tol=0 off-rounding=0.0003
+PASS moe_down conv out: n=18432 worst err/tol=0.043 at 7405 (got -0.0350038 ref -0.0350042) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -10.9375 ref -10.9375) out-of-tol=0 off-rounding=0.0000
+PASS dequant_experts atlas3 [2304, 1152]: 0 mismatches (max_diff=0.00e+00)
+FAIL moe_down exl3_2 M=1 expert sum: n=2304 worst err/tol=0.382 at 623 (got 0.208008 ref 0.2111) out-of-tol=0 off-rounding=0.1975
+PASS moe_down conv out: n=2304 worst err/tol=0.016 at 230 (got 0.0351056 ref 0.0351056) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -0.115723 ref -0.115723) out-of-tol=0 off-rounding=0.0000
+PASS moe_down exl3_2 M=3 expert sum: n=6912 worst err/tol=0.717 at 6570 (got 0.0351562 ref 0.0320504) out-of-tol=0 off-rounding=0.1377
+PASS moe_down conv out: n=6912 worst err/tol=0.021 at 2611 (got 0.00100625 ref 0.00100628) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -0.120605 ref -0.120605) out-of-tol=0 off-rounding=0.0000
+PASS moe_down exl3_2 M=8 expert sum: n=18432 worst err/tol=0.672 at 14034 (got 0.0583496 ref 0.0546459) out-of-tol=0 off-rounding=0.1277
+PASS moe_down conv out: n=18432 worst err/tol=0.019 at 14745 (got 0.00472334 ref 0.00472337) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got 0.257812 ref 0.257812) out-of-tol=0 off-rounding=0.0000
+PASS dequant_experts exl3_2 [2304, 1152]: 0 mismatches (max_diff=2.44e-04)
+FAIL moe_down exl3_3 M=1 expert sum: n=2304 worst err/tol=0.545 at 659 (got 0.0976562 ref 0.0944943) out-of-tol=0 off-rounding=0.1532
+PASS moe_down conv out: n=2304 worst err/tol=0.015 at 1371 (got -0.0342405 ref -0.0342405) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -0.193359 ref -0.193359) out-of-tol=0 off-rounding=0.0000
+PASS moe_down exl3_3 M=3 expert sum: n=6912 worst err/tol=0.596 at 1251 (got -0.0600586 ref -0.0630955) out-of-tol=0 off-rounding=0.1312
+PASS moe_down conv out: n=6912 worst err/tol=0.020 at 2342 (got -0.00314045 ref -0.00314041) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -0.0118408 ref -0.0118408) out-of-tol=0 off-rounding=0.0000
+PASS moe_down exl3_3 M=8 expert sum: n=18432 worst err/tol=0.542 at 13577 (got -0.0415039 ref -0.0444235) out-of-tol=0 off-rounding=0.1293
+PASS moe_down conv out: n=18432 worst err/tol=0.019 at 5479 (got 0.0132785 ref 0.0132784) out-of-tol=0 off-rounding=0.0000
+PASS moe_down conv state: n=6912 worst err/tol=0.000 at 0 (got -0.232422 ref -0.232422) out-of-tol=0 off-rounding=0.0000
+PASS dequant_experts exl3_3 [2304, 1152]: 0 mismatches (max_diff=1.22e-04)
+SOME FAILED
+
+
+0% tests passed, 1 tests failed out of 1
+
+Label Time Summary:
+gpu    =   8.02 sec*proc (1 test)
+
+Total Test time (real) =   8.02 sec
+
+The following tests FAILED:
+	 24 - kernels_moe (Failed)                              gpu
+Errors while running CTest
+RESULT kernels_moe rc=8
+===== RUN model_reuse 2026-11-29T17:40:51-06:00 =====
+Test project /home/gpayton/atlas-ingine/native/build-hip-gfx1151
+    Start 32: model_reuse
+1/1 Test #32: model_reuse ......................***Failed  454.60 sec
+device memory low: released 2 VRAM parked conversation(s)
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 200 tokens): 64 tokens
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 1300 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 200 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 1300 tokens): 64 tokens
+PASS interleaved conversations, 2048 MiB parking without spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking without spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking without spec: follow-ups reuse none 0 / none 0, outputs equal
+PASS a failed allocation releases the parked conversations and the request completes (reuse checkpoint, then none)
+PASS interleaved conversations, 2048 MiB parking with spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking with spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking with spec: follow-ups reuse none 0 / none 0, outputs equal
+SOME FAILED
+
+
+0% tests passed, 1 tests failed out of 1
+
+Label Time Summary:
+gpu      = 454.60 sec*proc (1 test)
+model    = 454.60 sec*proc (1 test)
+
+Total Test time (real) = 454.60 sec
+
+The following tests FAILED:
+	 32 - model_reuse (Failed)                              gpu model
+Errors while running CTest
+RESULT model_reuse rc=8
+===== RUN spec_conditional_fallback 2026-11-29T17:48:26-06:00 =====
+Test project /home/gpayton/atlas-ingine/native/build-hip-gfx1151
+    Start 57: spec_conditional_fallback
+1/1 Test #57: spec_conditional_fallback ........***Failed   26.40 sec
+INFO paired SWITCH-vs-eager comparison unavailable on this device (conditional SWITCH unsupported); eager path qualified
+PASS device reports conditional SWITCH unavailable
+PASS eager run executed speculative rounds
+PASS all phases executed on the eager speculative path without SWITCH
+PASS eager forced replay exercised draft rejection / rollback
+PASS hooked persona profile alters output vs unhooked baseline on eager path
+FAIL unhooked decode after hooked request restores baseline on eager path
+
+FAILED (1 failures)
+
+
+0% tests passed, 1 tests failed out of 1
+
+Label Time Summary:
+gpu      =  26.40 sec*proc (1 test)
+model    =  26.40 sec*proc (1 test)
+
+Total Test time (real) =  26.40 sec
+
+The following tests FAILED:
+	 57 - spec_conditional_fallback (Failed)                gpu model
+Errors while running CTest
+RESULT spec_conditional_fallback rc=8
+RETEST_DONE 2026-11-29T17:48:52-06:00
