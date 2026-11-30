@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <unistd.h>
 
 using namespace ingine::model;
@@ -246,6 +247,167 @@ int main() {
     CHECK(rem_reclaim.has_value() && *rem_reclaim == (4ULL << 30));
 
     fs::remove_all(tmp, ec);
+  }
+
+  // Elastic tuning (explicit active window, Tier-3 NVMe spill). A default ElasticKvTuning must leave every
+  // tuned function equal to its untuned counterpart, so the flags-off path is unchanged.
+  {
+    const ElasticKvTuning off;
+    for (int dctx : {4096, 8192, 16384, 32768, 65536, 262144}) {
+      for (int chunk : {512, 1024, 2048, 3072}) {
+        const ElasticKvWindow w = resolve_elastic_window(dctx, chunk, off);
+        CHECK(w.vram_max_tokens == elastic_vram_max_tokens(dctx, chunk));
+        CHECK(w.vram_target_tokens == elastic_vram_target_tokens(dctx, chunk));
+        CHECK(validate_elastic_window_for_dense_ctx(dctx, chunk, off).empty());
+        for (bool fp8 : {false, true}) {
+          CHECK(elastic_kv_working_set_bytes(dctx, chunk, fp8, off) == elastic_kv_working_set_bytes(dctx, chunk, fp8));
+          for (int prompt : {1000, 70000, 500000, 2000000}) {
+            for (int max_new : {0, 4096}) {
+              CHECK(estimate_elastic_parked_store_bytes(prompt, dctx, chunk, max_new, off) ==
+                    estimate_elastic_parked_store_bytes(prompt, dctx, chunk, max_new));
+              CHECK(estimate_elastic_ram_bytes(prompt, dctx, chunk, fp8, max_new, off) ==
+                    estimate_elastic_ram_bytes(prompt, dctx, chunk, fp8, max_new));
+              for (std::uint64_t avail : {0ULL, 4ULL << 30, 64ULL << 30, 512ULL << 30}) {
+                const auto a = evaluate_elastic_kv_admission(prompt, dctx, kElasticKvDefaultMaxCtx, false, true, avail,
+                                                             0, chunk, max_new, fp8);
+                const auto b = evaluate_elastic_kv_admission(prompt, dctx, kElasticKvDefaultMaxCtx, false, true, avail,
+                                                             0, chunk, max_new, fp8, off);
+                CHECK(a.decision == b.decision && a.use_elastic == b.use_elastic && a.kv_mode == b.kv_mode);
+                CHECK(a.admitted_max_new_tokens == b.admitted_max_new_tokens);
+                CHECK(a.estimated_host_ram_bytes == b.estimated_host_ram_bytes);
+                CHECK(a.admitted_store_ram_bytes == b.admitted_store_ram_bytes);
+                CHECK(a.host_ram_fraction == b.host_ram_fraction);
+                CHECK(a.warning == b.warning && a.error == b.error);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Explicit active window: resolution and validation.
+  {
+    ElasticKvTuning t;
+    t.vram_max_tokens = 8192;
+    t.vram_target_tokens = 4096;
+    const ElasticKvWindow w = resolve_elastic_window(65536, 2048, t);
+    CHECK(w.vram_max_tokens == 8192 && w.vram_target_tokens == 4096);
+    CHECK(validate_elastic_window_for_dense_ctx(65536, 2048, t).empty());
+
+    ElasticKvTuning only_max;
+    only_max.vram_max_tokens = 16384;
+    const ElasticKvWindow w2 = resolve_elastic_window(65536, 3072, only_max);
+    CHECK(w2.vram_max_tokens == 16384 && w2.vram_target_tokens == 8192);
+    CHECK(validate_elastic_window_for_dense_ctx(65536, 3072, only_max).empty());
+
+    ElasticKvTuning only_target;
+    only_target.vram_target_tokens = 4096;
+    const ElasticKvWindow w3 = resolve_elastic_window(65536, 3072, only_target);
+    CHECK(w3.vram_max_tokens == elastic_vram_max_tokens(65536, 3072) && w3.vram_target_tokens == 4096);
+    CHECK(validate_elastic_window_for_dense_ctx(65536, 3072, only_target).empty());
+
+    // The window must fit the dense State: at most the derived maximum for --max-ctx.
+    ElasticKvTuning too_big;
+    too_big.vram_max_tokens = 65536;
+    too_big.vram_target_tokens = 32768;
+    const std::string e_big = validate_elastic_window_for_dense_ctx(65536, 2048, too_big);
+    CHECK(e_big.find("--vram-max-tokens 65536 exceeds") != std::string::npos);
+    CHECK(e_big.find("--max-ctx 65536") != std::string::npos);
+    ElasticKvTuning at_limit;
+    at_limit.vram_max_tokens = elastic_vram_max_tokens(65536, 2048);
+    CHECK(validate_elastic_window_for_dense_ctx(65536, 2048, at_limit).empty());
+
+    // target < max with room for one micro-page, and sane minimums.
+    CHECK(validate_elastic_window_values(true, 8192, true, 8192).find("below --vram-max-tokens") != std::string::npos);
+    CHECK(validate_elastic_window_values(true, 8192, true, 8000).find("below --vram-max-tokens") != std::string::npos);
+    CHECK(validate_elastic_window_values(true, 8192, true, 7936).empty());
+    CHECK(validate_elastic_window_values(true, 8192, true, 9000).find("below --vram-max-tokens") != std::string::npos);
+    CHECK(validate_elastic_window_values(true, 1024, false, 0).find("--vram-max-tokens must be >= 1600") !=
+          std::string::npos);
+    CHECK(validate_elastic_window_values(true, 0, false, 0).find("--vram-max-tokens must be >=") != std::string::npos);
+    CHECK(validate_elastic_window_values(true, -5, false, 0).find("--vram-max-tokens must be >=") != std::string::npos);
+    CHECK(validate_elastic_window_values(false, 0, true, 1000).find("--vram-target-tokens must be >= 1344") !=
+          std::string::npos);
+    CHECK(validate_elastic_window_values(false, 0, true, 1344).empty());
+    CHECK(validate_elastic_window_values(true, 1600, true, 1344).empty());
+    CHECK(validate_elastic_window_values(false, 0, false, 0).empty());
+    ElasticKvTuning neg;
+    neg.vram_target_tokens = -1;
+    CHECK(!validate_elastic_window_for_dense_ctx(65536, 3072, neg).empty());
+    // A lone target at or above the derived maximum is rejected.
+    ElasticKvTuning lone_target_high;
+    lone_target_high.vram_target_tokens = elastic_vram_max_tokens(65536, 3072);
+    CHECK(validate_elastic_window_for_dense_ctx(65536, 3072, lone_target_high).find("below the active window maximum") !=
+          std::string::npos);
+
+    // A smaller target parks more tokens, so the host-RAM estimate grows with it.
+    const std::uint64_t est_default = estimate_elastic_parked_store_bytes(1000000, 65536, 2048, 0, ElasticKvTuning{});
+    const std::uint64_t est_small = estimate_elastic_parked_store_bytes(1000000, 65536, 2048, 0, t);
+    CHECK(est_small > est_default);
+    CHECK(est_small == std::uint64_t(1000000 - 4096) * kElasticKvParkedBytesPerToken);
+    CHECK(elastic_kv_working_set_bytes(65536, 2048, false, t) <= elastic_kv_working_set_bytes(65536, 2048, false));
+  }
+
+  // Tier-3 spill flag pairing and spill-aware host-RAM estimate under the unchanged 3 bands.
+  {
+    CHECK(validate_elastic_spill_flags("", false, 0).empty());
+    CHECK(validate_elastic_spill_flags("/x/spill.bin", true, 14).empty());
+    CHECK(validate_elastic_spill_flags("/x/spill.bin", true, 0).empty());
+    CHECK(validate_elastic_spill_flags("", true, 14) == "--ram-q4-cap-gib requires --nvme-spill-file");
+    CHECK(validate_elastic_spill_flags("/x/spill.bin", false, 0).find("--nvme-spill-file requires --ram-q4-cap-gib") !=
+          std::string::npos);
+    CHECK(validate_elastic_spill_flags("/x/spill.bin", true, -1).find("--ram-q4-cap-gib must be between") !=
+          std::string::npos);
+
+    ElasticKvTuning spill;
+    spill.nvme_spill = true;
+    spill.ram_q4_cap_bytes = 2ULL << 30;
+    const int dctx = 65536, chunk = 3072, prompt = 2000000;
+    const int target = elastic_vram_target_tokens(dctx, chunk);
+    const std::uint64_t overflow = std::uint64_t(prompt - target);
+    const std::uint64_t est_ram_only = estimate_elastic_parked_store_bytes(prompt, dctx, chunk, 0);
+    const std::uint64_t est_spill = estimate_elastic_parked_store_bytes(prompt, dctx, chunk, 0, spill);
+    CHECK(est_ram_only == overflow * kElasticKvParkedBytesPerToken);
+    CHECK(est_spill == (2ULL << 30) + overflow * (kElasticKvCentroidBytesPerToken + kElasticKvIndexMetaBytesPerToken +
+                                                  kElasticKvSpillExtentBytesPerToken));
+    CHECK(est_spill < est_ram_only);
+    // Payload below the Q4 cap never spills, so only the extent index is added.
+    ElasticKvTuning big_cap = spill;
+    big_cap.ram_q4_cap_bytes = 1ULL << 40;
+    CHECK(estimate_elastic_parked_store_bytes(prompt, dctx, chunk, 0, big_cap) ==
+          est_ram_only + overflow * kElasticKvSpillExtentBytesPerToken);
+
+    // Same prompt, same 16 GiB of available host RAM: refused without spill, admitted quietly with it.
+    const std::uint64_t avail = 16ULL << 30;
+    const auto adm_ram = evaluate_elastic_kv_admission(prompt, dctx, kElasticKvDefaultMaxCtx, false, true, avail, 0,
+                                                       chunk, 0, false);
+    const auto adm_spill = evaluate_elastic_kv_admission(prompt, dctx, kElasticKvDefaultMaxCtx, false, true, avail, 0,
+                                                         chunk, 0, false, spill);
+    CHECK(adm_ram.decision == ElasticKvDecision::Refuse);
+    CHECK(adm_spill.decision == ElasticKvDecision::AllowQuiet && adm_spill.use_elastic);
+    CHECK(adm_spill.host_ram_fraction <= kElasticKvQuietRamFraction);
+    CHECK(adm_spill.estimated_host_ram_bytes == est_spill + elastic_kv_working_set_bytes(dctx, chunk, false));
+    // The store cap handed to DeepMetalRamStore is still 80% of available RAM minus the working set.
+    CHECK(adm_spill.admitted_store_ram_bytes ==
+          std::uint64_t(double(avail) * kElasticKvRefuseRamFraction) - elastic_kv_working_set_bytes(dctx, chunk, false));
+    CHECK(adm_spill.admitted_store_ram_bytes >= est_spill);
+    // Warn and refuse bands still apply to the RAM-resident estimate with spill on.
+    const std::uint64_t est_total = adm_spill.estimated_host_ram_bytes;
+    const auto adm_warn = evaluate_elastic_kv_admission(prompt, dctx, kElasticKvDefaultMaxCtx, false, true,
+                                                        std::uint64_t(double(est_total) / 0.65), 0, chunk, 0, false, spill);
+    CHECK(adm_warn.decision == ElasticKvDecision::AllowWarn && !adm_warn.warning.empty());
+    const auto adm_refuse = evaluate_elastic_kv_admission(prompt, dctx, kElasticKvDefaultMaxCtx, false, true,
+                                                          std::uint64_t(double(est_total) / 0.90), 0, chunk, 0, false, spill);
+    CHECK(adm_refuse.decision == ElasticKvDecision::Refuse && adm_refuse.admitted_store_ram_bytes == 0);
+    const auto adm_zero_ram = evaluate_elastic_kv_admission(prompt, dctx, kElasticKvDefaultMaxCtx, false, true, 0, 0,
+                                                            chunk, 0, false, spill);
+    CHECK(adm_zero_ram.decision == ElasticKvDecision::Refuse);
+    // Spill never widens the context ceiling or overrides --strict-dense.
+    CHECK(evaluate_elastic_kv_admission(kElasticKvDefaultMaxCtx, dctx, kElasticKvDefaultMaxCtx, false, true,
+                                        1ULL << 40, 0, chunk, 0, false, spill).decision == ElasticKvDecision::Refuse);
+    CHECK(evaluate_elastic_kv_admission(70000, dctx, kElasticKvDefaultMaxCtx, true, false, 1ULL << 40, 0, chunk, 0,
+                                        false, spill).decision == ElasticKvDecision::Refuse);
   }
 
 #if defined(__linux__)

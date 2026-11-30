@@ -12,6 +12,8 @@ if(TARGET ingine_model)
   ingine_add_test(NAME model_dflash2_e2e SOURCES test_dflash2_e2e.cpp LIBS ingine_model ingine_text GPU MODEL TIMEOUT 900)
   ingine_add_test(NAME model_loopcd_e2e SOURCES test_loopcd_e2e.cpp LIBS ingine_model ingine_text GPU MODEL TIMEOUT 900)
   ingine_add_test(NAME model_gpu_elastic_kv_2m SOURCES test_gpu_elastic_kv_2m.cpp LIBS ingine_model ingine_text nlohmann_json::nlohmann_json GPU MODEL TIMEOUT 900)
+  # Arm3 elastic tuning in the generator: Tier-3 NVMe spill output equals RAM-only, explicit active window (~20 GB)
+  ingine_add_test(NAME model_gpu_elastic_kv_spill SOURCES test_gpu_elastic_kv_spill.cpp LIBS ingine_model ingine_text nlohmann_json::nlohmann_json GPU MODEL TIMEOUT 900)
   # Stage 3 (#826): verified root-prefix checkpoint, forks, exact-root, byte-capped pinned host-RAM parking,
   # LRU eviction, memory-pressure fallback, and restore-vs-recompute latency crossover
   ingine_add_test(NAME model_cache_stage3 SOURCES test_cache_stage3.cpp LIBS ingine_model ingine_text GPU MODEL TIMEOUT 1200)

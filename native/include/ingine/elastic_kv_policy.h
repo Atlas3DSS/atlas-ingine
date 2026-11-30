@@ -8,6 +8,11 @@
 //       >  50% and <= 80%         : AllowWarn  (kv_mode="elastic-arm3", explicit warning header + log)
 //       >  80% available host RAM : Refuse     (plain upfront refusal before touching GPU/RAM / OOM)
 // Pure Arm3 scope: Repulsor is strictly OFF on the default elastic path.
+//
+// Optional operator tuning (ElasticKvTuning, all off by default): an explicit active window
+// (--vram-max-tokens / --vram-target-tokens) and Tier-3 NVMe spill of cold Q4_0 payloads
+// (--nvme-spill-file / --ram-q4-cap-gib). With spill on, only the payload bytes that stay in RAM (at most the
+// Q4 cap) plus the always-resident index count toward the host-RAM estimate; the bands themselves are unchanged.
 #pragma once
 
 #include <algorithm>
@@ -47,6 +52,13 @@ inline constexpr std::uint64_t kElasticKvIndexMetaBytesPerToken = 768ULL;  // co
 inline constexpr std::uint64_t kElasticKvParkedBytesPerToken =
     kElasticKvQ4PayloadBytesPerToken + kElasticKvCentroidBytesPerToken + kElasticKvIndexMetaBytesPerToken;  // 10,240 B/tok
 
+// Tier-3 spill keeps one 16-byte file extent per parked page in a doubling vector: <= 32 B / 256 tok, rounded up.
+inline constexpr std::uint64_t kElasticKvSpillExtentBytesPerToken = 1ULL;
+// Smallest explicit active window: sinks (64) + exact recent tail (1024) + one micro-page (256) must stay in
+// VRAM, and one compaction step must be able to park at least one whole micro-page.
+inline constexpr int kElasticKvMinWindowTargetTokens = 1344;
+inline constexpr int kElasticKvMinWindowGapTokens = 256;
+
 inline constexpr std::uint64_t kElasticKvRuntimeOverheadBytes = 512ULL << 20;  // 512 MiB rehydration/ledger headroom
 inline constexpr std::uint64_t kElasticKvMinCompactionScratchBytes = 16ULL << 20;  // Pass 1/2 per-page score/park cap
 inline constexpr bool kElasticKvRepulsorDefaultEnabled = false;
@@ -55,6 +67,20 @@ enum class ElasticKvDecision : std::uint8_t {
   AllowQuiet = 0,
   AllowWarn = 1,
   Refuse = 2,
+};
+
+// Operator overrides of the elastic window and Tier-3 spill. A default-constructed value leaves every
+// function below returning exactly what it returns without the argument.
+struct ElasticKvTuning {
+  int vram_max_tokens = 0;     // 0 => derived from dense_max_ctx; else compact whenever active rows exceed it
+  int vram_target_tokens = 0;  // 0 => derived; else compact down to at most this many active rows
+  bool nvme_spill = false;     // cold Q4_0 payloads beyond ram_q4_cap_bytes go to the spill file
+  std::uint64_t ram_q4_cap_bytes = 0;  // Q4_0 payload bytes kept in host RAM before pages spill (nvme_spill only)
+};
+
+struct ElasticKvWindow {
+  int vram_max_tokens = 0;
+  int vram_target_tokens = 0;
 };
 
 struct ElasticKvAdmission {
@@ -250,6 +276,84 @@ inline int elastic_vram_target_tokens(int dense_max_ctx, int prefill_chunk = 307
   return std::max(1344, std::min(32768, vmax / 2));
 }
 
+// Active window in effect: the derived defaults unless the operator set one or both bounds. A lone
+// vram_max_tokens derives its target with the same rule as elastic_vram_target_tokens().
+inline ElasticKvWindow resolve_elastic_window(int dense_max_ctx, int prefill_chunk,
+                                              const ElasticKvTuning& tuning) noexcept {
+  ElasticKvWindow w;
+  w.vram_max_tokens = elastic_vram_max_tokens(dense_max_ctx, prefill_chunk);
+  w.vram_target_tokens = elastic_vram_target_tokens(dense_max_ctx, prefill_chunk);
+  if (tuning.vram_max_tokens > 0) {
+    w.vram_max_tokens = tuning.vram_max_tokens;
+    w.vram_target_tokens = std::max(kElasticKvMinWindowTargetTokens, std::min(32768, w.vram_max_tokens / 2));
+  }
+  if (tuning.vram_target_tokens > 0) w.vram_target_tokens = tuning.vram_target_tokens;
+  return w;
+}
+
+// Bounds every explicit window must satisfy regardless of where the State capacity comes from.
+// `given_*` is false for a flag that was not passed. Returns an empty string when valid.
+inline std::string validate_elastic_window_values(bool given_max, int vram_max_tokens, bool given_target,
+                                                  int vram_target_tokens) {
+  if (given_max && vram_max_tokens < kElasticKvMinWindowTargetTokens + kElasticKvMinWindowGapTokens) {
+    return "--vram-max-tokens must be >= " +
+           std::to_string(kElasticKvMinWindowTargetTokens + kElasticKvMinWindowGapTokens) + " (got " +
+           std::to_string(vram_max_tokens) + ")";
+  }
+  if (given_target && vram_target_tokens < kElasticKvMinWindowTargetTokens) {
+    return "--vram-target-tokens must be >= " + std::to_string(kElasticKvMinWindowTargetTokens) +
+           " (64 sink + 1024 recent-tail + 256 page tokens stay in VRAM; got " +
+           std::to_string(vram_target_tokens) + ")";
+  }
+  if (given_max && given_target && vram_target_tokens + kElasticKvMinWindowGapTokens > vram_max_tokens) {
+    return "--vram-target-tokens (" + std::to_string(vram_target_tokens) + ") must be at least " +
+           std::to_string(kElasticKvMinWindowGapTokens) + " tokens below --vram-max-tokens (" +
+           std::to_string(vram_max_tokens) + ")";
+  }
+  return {};
+}
+
+// Server-side check: the explicit window must also fit the dense State sized by --max-ctx (active rows plus one
+// prefill chunk plus rehydration headroom), i.e. stay at or below the derived maximum.
+inline std::string validate_elastic_window_for_dense_ctx(int dense_max_ctx, int prefill_chunk,
+                                                         const ElasticKvTuning& tuning) {
+  const bool given_max = tuning.vram_max_tokens != 0;
+  const bool given_target = tuning.vram_target_tokens != 0;
+  if (!given_max && !given_target) return {};
+  if (std::string e = validate_elastic_window_values(given_max, tuning.vram_max_tokens, given_target,
+                                                     tuning.vram_target_tokens);
+      !e.empty()) {
+    return e;
+  }
+  const int derived_max = elastic_vram_max_tokens(dense_max_ctx, prefill_chunk);
+  if (given_max && tuning.vram_max_tokens > derived_max) {
+    return "--vram-max-tokens " + std::to_string(tuning.vram_max_tokens) + " exceeds " +
+           std::to_string(derived_max) + ", the largest active window that fits --max-ctx " +
+           std::to_string(dense_max_ctx) + " with --prefill-chunk " + std::to_string(prefill_chunk) +
+           "; raise --max-ctx or lower the window";
+  }
+  const ElasticKvWindow w = resolve_elastic_window(dense_max_ctx, prefill_chunk, tuning);
+  if (w.vram_target_tokens + kElasticKvMinWindowGapTokens > w.vram_max_tokens) {
+    return "--vram-target-tokens (" + std::to_string(w.vram_target_tokens) + ") must be at least " +
+           std::to_string(kElasticKvMinWindowGapTokens) + " tokens below the active window maximum (" +
+           std::to_string(w.vram_max_tokens) + ")";
+  }
+  return {};
+}
+
+// --nvme-spill-file and --ram-q4-cap-gib are only meaningful together. `ram_q4_cap_gib` < 0 means not given.
+inline std::string validate_elastic_spill_flags(const std::string& nvme_spill_file, bool given_ram_q4_cap,
+                                                int ram_q4_cap_gib) {
+  if (nvme_spill_file.empty() && given_ram_q4_cap) return "--ram-q4-cap-gib requires --nvme-spill-file";
+  if (!nvme_spill_file.empty() && !given_ram_q4_cap) {
+    return "--nvme-spill-file requires --ram-q4-cap-gib (GiB of Q4_0 pages kept in host RAM; 0 spills every page)";
+  }
+  if (given_ram_q4_cap && (ram_q4_cap_gib < 0 || ram_q4_cap_gib > (1 << 20))) {
+    return "--ram-q4-cap-gib must be between 0 and 1048576 (got " + std::to_string(ram_q4_cap_gib) + ")";
+  }
+  return {};
+}
+
 inline std::uint64_t elastic_kv_compaction_scratch_bytes(int dense_max_ctx, int prefill_chunk = 3072,
                                                          bool kv_fp8 = false) noexcept {
   // Exact peak host-RAM scratch of streamed compact_active_state_arm3:
@@ -284,6 +388,41 @@ inline std::uint64_t estimate_elastic_ram_bytes(int prompt_tokens, int dense_max
          elastic_kv_working_set_bytes(dense_max_ctx, prefill_chunk, kv_fp8);
 }
 
+// Tuned variants: identical to the functions above for a default ElasticKvTuning.
+inline std::uint64_t elastic_kv_working_set_bytes(int dense_max_ctx, int prefill_chunk, bool kv_fp8,
+                                                  const ElasticKvTuning& tuning) noexcept {
+  if (tuning.vram_max_tokens == 0 && tuning.vram_target_tokens == 0) {
+    return elastic_kv_working_set_bytes(dense_max_ctx, prefill_chunk, kv_fp8);
+  }
+  const int target_vram = resolve_elastic_window(dense_max_ctx, prefill_chunk, tuning).vram_target_tokens;
+  const int chunk = elastic_prefill_chunk(dense_max_ctx, prefill_chunk);
+  const std::uint64_t row_bytes = kv_fp8 ? 1024ULL : 2048ULL;
+  const std::uint64_t pass3_bytes = std::uint64_t(target_vram + chunk) * row_bytes;
+  return std::max(kElasticKvMinCompactionScratchBytes, pass3_bytes) + kElasticKvRuntimeOverheadBytes;
+}
+
+// Host RAM the parked store retains. With Tier-3 spill only min(payload, ram_q4_cap_bytes) of the Q4_0 payload
+// is resident; centroids, the retained index bound and the spill extents are always resident.
+inline std::uint64_t estimate_elastic_parked_store_bytes(int prompt_tokens, int dense_max_ctx, int prefill_chunk,
+                                                         int max_new_tokens, const ElasticKvTuning& tuning) noexcept {
+  const int target_vram = resolve_elastic_window(dense_max_ctx, prefill_chunk, tuning).vram_target_tokens;
+  const std::int64_t horizon_tokens =
+      std::int64_t(std::max(0, prompt_tokens)) + std::int64_t(std::max(0, max_new_tokens));
+  const std::uint64_t overflow_toks =
+      (horizon_tokens > target_vram) ? std::uint64_t(horizon_tokens - target_vram) : 0ULL;
+  if (!tuning.nvme_spill) return overflow_toks * kElasticKvParkedBytesPerToken;
+  const std::uint64_t ram_payload =
+      std::min(overflow_toks * kElasticKvQ4PayloadBytesPerToken, tuning.ram_q4_cap_bytes);
+  return ram_payload + overflow_toks * (kElasticKvCentroidBytesPerToken + kElasticKvIndexMetaBytesPerToken +
+                                        kElasticKvSpillExtentBytesPerToken);
+}
+
+inline std::uint64_t estimate_elastic_ram_bytes(int prompt_tokens, int dense_max_ctx, int prefill_chunk, bool kv_fp8,
+                                                int max_new_tokens, const ElasticKvTuning& tuning) noexcept {
+  return estimate_elastic_parked_store_bytes(prompt_tokens, dense_max_ctx, prefill_chunk, max_new_tokens, tuning) +
+         elastic_kv_working_set_bytes(dense_max_ctx, prefill_chunk, kv_fp8, tuning);
+}
+
 inline std::string format_gib(std::uint64_t bytes) {
   char buf[32];
   std::snprintf(buf, sizeof(buf), "%.2f", double(bytes) / double(1ULL << 30));
@@ -294,7 +433,8 @@ inline ElasticKvAdmission evaluate_elastic_kv_admission(int prompt_tokens, int d
                                                         bool strict_dense, bool elastic_enabled,
                                                         std::uint64_t available_host_ram_bytes,
                                                         int reserve_tokens = 0, int prefill_chunk = 3072,
-                                                        int max_new_tokens = 0, bool kv_fp8 = false) {
+                                                        int max_new_tokens = 0, bool kv_fp8 = false,
+                                                        const ElasticKvTuning& tuning = {}) {
   ElasticKvAdmission out;
   out.available_host_ram_bytes = available_host_ram_bytes;
   const int res = std::max(0, reserve_tokens);
@@ -335,7 +475,7 @@ inline ElasticKvAdmission evaluate_elastic_kv_admission(int prompt_tokens, int d
   out.kv_mode = "elastic-arm3";
   out.admitted_max_new_tokens = bounded_new;
   out.estimated_host_ram_bytes =
-      estimate_elastic_ram_bytes(prompt_tokens, dense_max_ctx, prefill_chunk, kv_fp8, bounded_new);
+      estimate_elastic_ram_bytes(prompt_tokens, dense_max_ctx, prefill_chunk, kv_fp8, bounded_new, tuning);
   if (available_host_ram_bytes == 0) {
     out.decision = ElasticKvDecision::Refuse;
     out.host_ram_fraction = 1.0;
@@ -346,7 +486,7 @@ inline ElasticKvAdmission evaluate_elastic_kv_admission(int prompt_tokens, int d
     return out;
   }
 
-  const std::uint64_t working_set = elastic_kv_working_set_bytes(dense_max_ctx, prefill_chunk, kv_fp8);
+  const std::uint64_t working_set = elastic_kv_working_set_bytes(dense_max_ctx, prefill_chunk, kv_fp8, tuning);
   const std::uint64_t admitted_total =
       std::uint64_t(double(available_host_ram_bytes) * kElasticKvRefuseRamFraction);
   out.admitted_store_ram_bytes = (admitted_total > working_set) ? (admitted_total - working_set) : 0ULL;

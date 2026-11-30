@@ -1254,6 +1254,15 @@ void test_nvme_spill_retained_heap_accounting() {
     CHECK(store.ram_q4_bytes() == std::uint64_t(packed_sz) * 3ULL, "RAM Q4 payload held at the cap");
     const std::uint64_t per_tok = store.used_ram_bytes() / std::uint64_t(n_pages * n_tok);
     CHECK(per_tok < ingine::model::kElasticKvQ4PayloadBytesPerToken, "retained bytes/token below the payload rate");
+    // Policy estimate with spill still upper-bounds the real retained store.
+    ingine::model::ElasticKvTuning tuning;
+    tuning.nvme_spill = true;
+    tuning.ram_q4_cap_bytes = std::uint64_t(packed_sz) * 3ULL;
+    const int dense_ctx = 65536;
+    const int target_vram = ingine::model::elastic_vram_target_tokens(dense_ctx, 3072);
+    const std::uint64_t est_store = ingine::model::estimate_elastic_parked_store_bytes(
+        target_vram + n_pages * n_tok, dense_ctx, 3072, 0, tuning);
+    CHECK(est_store >= store.used_ram_bytes(), "spill-aware policy estimate upper-bounds the retained store");
   }
   CHECK(!std::filesystem::exists(path), "spill file removed");
 
