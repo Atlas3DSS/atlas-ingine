@@ -23,30 +23,30 @@ Before adding persistent elastic session caching, stock `main` (`6792100` + `ign
 
 Adding bounded multi-session `ElasticParked` checkpointing in host RAM (strictly capped by `--park-host-mb 24576`, exact identity + prefix match, snapping ~2,048 tokens before `body_end` so trailing turn divergence preserves reuse) dropped a verified `143,034`-token Turn 2 from `44.665 s` to `1.628 s` TTFT (`27.4×` faster, `140,716` cached tokens, `132.1 tok/s` decode) and cleared the official `900 s` AgentX run cleanly:
 
-| Metric (`c=4`, seed `42`, full `semianalysis_cc_traces_weka_062126`, zero `--unsafe-override`) | Vast RTX 4090 `900 s` (Linux, `park=24G`) | Local RTX 4090 `900 s` (WSL2, `park=16G`) | Vast RTX 4090 **`3600 s` (60-min)** (Linux, `park=24G`) |
-|---|---|---|---|
-| `submission_valid` | **`true`** (`104/104` OK, `0` err, `0%` overflow) | **`true`** (`94/94` OK, `0` err, `0%` overflow) | **`true`** (**`294/294` OK**, `0` err, `0%` overflow) |
-| Input sequence length (ISL, tok) | `avg 104,808` · `p99 479,398` · `max 481,999` | `avg 105,997` · `p99 479,672` · `max 481,998` | `avg 144,998` · `p99 530,943` · **`max 538,521`** |
-| Output sequence length (OSL, `ignore_eos=true`, tok) | `avg 795` · `p99 6,664` · `max 8,277` | `avg 856` · `p99 6,786` · `max 8,277` | `avg 1,226` · `p99 11,238` · **`max 26,571`** |
-| Actual server prefix cache read (`overall_usage_prompt_cache_read_pct`) | **`94.49%`** (`10.30M` read vs `97.15%` ceiling) | **`94.10%`** (`9.38M` read vs `96.95%` ceiling) | **`94.47%`** (**`40.27M`** read vs `97.09%` ceiling) |
-| Server-log elastic `>65K` cache hit (`reuse=host_parked`) | **`91.18%`** (`92` turns) · dense: `89.29%` (`60` incl. smoke / `58` >60 tok) | **`91.50%`** (`87` turns) · dense: `88.74%` (`53` incl. smoke / `51` >60 tok) | **`94.09%`** (`211` turns) · dense: `85.21%` (`127` >60 tok) |
-| Time to First Token (TTFT) | **`p50 1,996 ms`** · `avg 8,315 ms` · `p90 31,569 ms` · `p99 59,234 ms` | **`p50 2,512 ms`** · `avg 10,237 ms` · `p90 33,234 ms` · `p99 78,223 ms` | **`p50 8,777 ms`** · `avg 24,974 ms` · `p90 73,039 ms` · `p99 117,303 ms` |
-| Inter-Token Latency (ITL) | **`p50 5.48 ms`** · `avg 5.78 ms` · `p99 7.42 ms` | **`p50 7.02 ms`** · `avg 6.36 ms` · `p99 10.63 ms` | **`p50 7.07 ms`** · `avg 6.10 ms` · **`p99 7.54 ms`** |
-| Output throughput per user (`output_token_throughput_per_user`) | **`avg 185.5 tok/s/user`** (`p50 182.4`, `p95 285.9`) | **`avg 171.7 tok/s/user`** (`p50 143.0`, `p95 262.3`) | **`avg 175.0 tok/s/user`** (`p50 141.5`, `p95 268.6`, `p99 316.9`) |
-| Aggregate throughput (`c=4`, 1× RTX 4090) | `12,085.6` in / `91.66` out tok/s (`active 145.5`) | `10,713.7` in / `86.49` out tok/s (`active 132.5`) | **`11,835.2` in / `100.04` out tok/s** (`active 140.7`) |
-| Peak GPU telemetry | `20,980 / 24,564 MiB` · `62 °C` · `303.5 W` · `65.7%` util | `21,389 / 24,564 MiB` · `74 °C` · `383.1 W` · `64.4%` util | **`21,000 / 24,564 MiB`** (+20 MiB vs 900s, zero leak) · `64 °C` · `305.6 W` · `78.7%` util |
+| Metric (`c=4`, seed `42`, full `semianalysis_cc_traces_weka_062126`, zero `--unsafe-override`) | Vast 4090 `900 s` (Linux, `park=24G`) | Local 4090 `900 s` (WSL2, `park=16G`) | Vast 4090 **`3600 s`** (Linux, `park=24G`) | Local 4090 **`3600 s`** (WSL2, `park=16G`) |
+|---|---|---|---|---|
+| `submission_valid` | **`true`** (`104/104`, `0` err, `0%` ovf) | **`true`** (`94/94`, `0` err, `0%` ovf) | **`true`** (`294/294`, `0` err, `0%` ovf) | **`true`** (`291/291`, `0` err, `0%` ovf) |
+| Input sequence length (ISL, tok) | `avg 104,808` · `max 481,999` | `avg 105,997` · `max 481,998` | `avg 144,998` · **`max 538,521`** | `avg 144,225` · **`max 538,521`** |
+| Output sequence length (OSL, tok) | `avg 795` · `max 8,277` | `avg 856` · `max 8,277` | `avg 1,226` · **`max 26,571`** | `avg 1,087` · `max 15,919` |
+| Actual server prompt cache read % | **`94.49%`** (`10.30M` / `97.15%` ceil) | **`94.10%`** (`9.38M` / `96.95%` ceil) | **`94.47%`** (`40.27M` / `97.09%` ceil) | **`94.45%`** (`39.64M` / `97.09%` ceil) |
+| Server-log elastic `>65K` hit (`host_parked`) | **`91.18%`** (`92` turns) | **`91.50%`** (`87` turns) | **`94.09%`** (`211` turns) | **`94.07%`** (`208` turns) |
+| Time to First Token (TTFT) | `p50 1,996 ms` · `avg 8,315 ms` | `p50 2,512 ms` · `avg 10,237 ms` | `p50 8,777 ms` · `avg 24,974 ms` (`88.8%` queued) | `p50 12,327 ms` · `avg 28,091 ms` (`85.1%` queued) |
+| Inter-Token Latency (ITL) | **`p50 5.48 ms`** · `p99 7.42 ms` | **`p50 7.02 ms`** · `p99 10.63 ms` | **`p50 7.07 ms`** · **`p99 7.54 ms`** | **`p50 7.67 ms`** · `p99 9.29 ms` |
+| Interactivity (`tok/s/user`) | **`avg 185.5`** (`p95 285.9`) | **`avg 171.7`** (`p95 262.3`) | **`avg 175.0`** (`p95 268.6`, `p99 316.9`) | **`avg 172.2`** (`p95 278.8`, `p99 328.6`) |
+| Aggregate throughput (`in / out` tok/s) | `12,086 / 91.7` (`act 145.5`) | `10,714 / 86.5` (`act 132.5`) | **`11,835 / 100.0`** (`act 140.7`) | `11,562 / 87.1` (`act 129.3`) |
+| Peak GPU VRAM / Temp / Power | `20,980 MiB` · `62 °C` · `303.5 W` | `21,389 MiB` · `74 °C` · `383.1 W` | `21,000 MiB` · `64 °C` · `305.6 W` | `22,088 MiB` · `75 °C` · `382.4 W` |
 
 *Forensic audit notes (exact export fidelity):*
-- Profiling runs report `0` errors (`0.00%` error rate) and `0%` context overflow. The `900 s` exports record `osl_mismatch_count = 1` and `branch_stats.children_truncated = 3`; the `3600 s` export records `osl_mismatch_count = 2` (two replies `61%` and `88%` short, `-0.5%` mean) and `branch_stats.children_truncated = 16/16` from the AgentX trace driver. All three runs record `warmup_metrics.error_request_count = 44` (`InvalidInferenceResultError` on AgentX's 44 warmup priming calls, which are excluded from profiling metrics and do not fail `submission_valid`).
-- **Queue wait explains the `3600 s` TTFT shift:** Because `--max-batch 1` serializes `c=4` concurrent requests, server logs show `6,511` of `7,331 s` (`88.8%`) of total first-token wait in the `3600 s` run is `queued=` wait (vs `73.2%` in `900 s`), not prefix recompute.
-- An earlier local `r1` attempt inside a 36 GiB memory cgroup with `--park-host-mb 24576` hit `check_kv_admission` (>80% RAM guard) at `7/69` requests (`10.1%` > `10%` abort threshold) because dense and elastic park budgets each tracked `--park-host-mb`. Raising cgroup RAM to 58 GiB with `--park-host-mb 16384` (`r2`, above) cleared `94/94` with `0` errors and `52 GiB` available host RAM.
+- Profiling runs report `0` errors (`0.00%` error rate) and `0%` context overflow across all 4 runs (`783/783` profiling requests OK). The `900 s` exports record `osl_mismatch_count = 1` and `branch_stats.children_truncated = 3`; the `3600 s` exports record `osl_mismatch_count = 2` (`-0.5%` mean) and `branch_stats.children_truncated = 16/16` from the AgentX trace driver. All runs record `warmup_metrics.error_request_count = 44` (`InvalidInferenceResultError` on AgentX's 44 warmup priming calls, excluded from profiling metrics and passing `submission_valid`).
+- **Queue wait explains the `3600 s` TTFT shift:** Because `--max-batch 1` serializes `c=4` concurrent requests, server logs show `88.8%` (Vast `3600 s`) and `85.1%` (Local `3600 s`) of total first-token wait is `queued=` wait (vs `73.2%` in `900 s`), not prefix recompute.
+- An earlier local `r1` attempt inside a 36 GiB memory cgroup with `--park-host-mb 24576` hit `check_kv_admission` (>80% RAM guard) at `7/69` requests (`10.1%` > `10%` abort threshold) because dense and elastic park budgets each tracked `--park-host-mb`. Raising cgroup RAM to 58 GiB with `--park-host-mb 16384` (`r2`, above) cleared both `900 s` (`94/94`) and `3600 s` (`291/291`) with `0` errors.
 - The stock `main` (`6792100`) diagnostic log ends at `1,020 s` (`11/44` warmup requests completed after `960 s` against the `1,800 s` warmup allowance).
 *Raw exports:*
-- Vast `900 s`: [profile_export_aiperf.json](agentx_4090/vast_4090_c4_900s_ecache/profile_export_aiperf.json) · [profile_export.jsonl](agentx_4090/vast_4090_c4_900s_ecache/profile_export.jsonl) (`148` records) · [antipsyop_receipt.json](agentx_4090/vast_4090_c4_900s_ecache/antipsyop_receipt.json)
+- Vast `900 s`: [profile_export_aiperf.json](agentx_4090/vast_4090_c4_900s_ecache/profile_export_aiperf.json) · [profile_export.jsonl](agentx_4090/vast_4090_c4_900s_ecache/profile_export.jsonl) · [antipsyop_receipt.json](agentx_4090/vast_4090_c4_900s_ecache/antipsyop_receipt.json)
 - Local `900 s`: [profile_export_aiperf.json](agentx_4090/local_4090_c4_900s_ecache/profile_export_aiperf.json) · [profile_export.jsonl](agentx_4090/local_4090_c4_900s_ecache/profile_export.jsonl) · [antipsyop_receipt.json](agentx_4090/local_4090_c4_900s_ecache/antipsyop_receipt.json) · [gpu_telemetry.csv](agentx_4090/local_4090_c4_900s_ecache/gpu_telemetry.csv)
-- Vast `3600 s` (60-min): [profile_export_aiperf.json](agentx_4090/vast_4090_c4_3600s_ecache/profile_export_aiperf.json) · [profile_export.jsonl](agentx_4090/vast_4090_c4_3600s_ecache/profile_export.jsonl) · [antipsyop_receipt.json](agentx_4090/vast_4090_c4_3600s_ecache/antipsyop_receipt.json) · [gpu_telemetry.csv](agentx_4090/vast_4090_c4_3600s_ecache/gpu_telemetry.csv)
+- Vast `3600 s`: [profile_export_aiperf.json](agentx_4090/vast_4090_c4_3600s_ecache/profile_export_aiperf.json) · [profile_export.jsonl](agentx_4090/vast_4090_c4_3600s_ecache/profile_export.jsonl) · [antipsyop_receipt.json](agentx_4090/vast_4090_c4_3600s_ecache/antipsyop_receipt.json) · [gpu_telemetry.csv](agentx_4090/vast_4090_c4_3600s_ecache/gpu_telemetry.csv)
+- Local `3600 s`: [profile_export_aiperf.json](agentx_4090/local_4090_c4_3600s_ecache/profile_export_aiperf.json) · [profile_export.jsonl](agentx_4090/local_4090_c4_3600s_ecache/profile_export.jsonl) · [antipsyop_receipt.json](agentx_4090/local_4090_c4_3600s_ecache/antipsyop_receipt.json) · [gpu_telemetry.csv](agentx_4090/local_4090_c4_3600s_ecache/gpu_telemetry.csv)
 - Runner & patch: [run_agentx_antipsyop.py](agentx_4090/run_agentx_antipsyop.py) · [agentx_ignore_eos_plus_elastic_cache.patch](agentx_4090/agentx_ignore_eos_plus_elastic_cache.patch).
-*In progress:* Matched local RTX 4090 `3600 s` run, official RULER (`4K..256K`), and official BABILong (`4k..256k`) will be appended as they complete.
 
 ## 2. Foveated Multi-Eye + Host-Gated Eye-of-Sauron Code-Diff Benchmark
 
@@ -95,3 +95,16 @@ Each case places a subtle production-class bug (all existing tests pass on buggy
   - *Honest measurement note:* Because raw model text was not persisted on parse misses, `1/12` reflects single-shot edit-format/truncation compliance (`10/12` Arm A and `6/12` Arm B had `0` applied edits) as much as underlying bug-solving ability.
 - **Honest Python no-Docker audit ([python_nodocker_gold_verify_audit.json](swebench_pro_v2/python_nodocker_gold_verify_audit.json)):** An initial native Python 3.12 run without SWE-bench Pro's per-repo Docker containers scanned `55` tasks (`ansible`, `qutebrowser`, `openlibrary`); our mandatory gold-patch audit proved only `2/16` passed even with the gold patch (`14/16` failed gold due to missing Python 3.11 / `pytest-qt` Docker dependencies; `0/2` solved single-shot by 9B). Those 14 confounded tasks are excluded from scores and archived transparently.
 - *Raw artifacts:* [go_4090_summary.json](swebench_pro_v2/go_4090_summary.json) · [go_4090_tasks.jsonl](swebench_pro_v2/go_4090_tasks.jsonl) · [python_nodocker_gold_verify_audit.json](swebench_pro_v2/python_nodocker_gold_verify_audit.json).
+
+## 5. Official NVIDIA RULER (`4K..65K` Complete; `131K` & `262K` In Progress)
+
+*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`NVIDIA/RULER` commit `db43f92f`, official `string_match_all`/`string_match_part`, `9` tasks × `16` samples/length = `576` prompts, `0` errors) · SINGLE RTX 4090 (`Inkling-2-Mini` `--max-ctx 65536 --dense-fp8 --kv-fp8`, `temp=0.0`, `enable_thinking=False`). Note: `cwe` skipped because upstream `english_words.json` is an LFS stub in shallow clones.*
+
+| Target Length | Regime (`>65,536` = Elastic Arm3) | Mean (9 tasks) | `niah_s1` | `niah_s2` | `mk_1` | `mval` | `mq` | `vt` | `fwe` | `qa_1` | `qa_2` | Avg Lat |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`4,096`** | `100%` Dense (`144/144`) | **`94.44%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `93.8` | `93.8` | `62.5` | `0.62 s` |
+| **`16,384`** | `100%` Dense (`144/144`) | **`92.55%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `97.5` | `97.9` | `75.0` | `62.5` | `2.31 s` |
+| **`32,768`** | `100%` Dense (`144/144`) | **`93.06%`** | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `100.0` | `93.8` | `75.0` | `68.8` | `4.79 s` |
+| **`65,536`** (`avg 69.7K`) | **`92.4%` Elastic** (`133/144`) | **`79.83%`** | **`100.0`** | `81.3` | `75.0` | `78.1` | `82.8` | **`95.0`** | **`100.0`** | `50.0` | `56.3` | `19.85 s` |
+
+- *Raw artifacts:* [ruler_4k_65k_summary.json](ruler_4090/ruler_4k_65k_summary.json) · [ruler_4k_65k_samples.jsonl](ruler_4090/ruler_4k_65k_samples.jsonl). `131K` and `262K` RULER + full `4k..256k` BABILong will be appended as those parallel cards complete.
