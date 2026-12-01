@@ -2,11 +2,11 @@
   "experiment": "Switchboard #1580: Ambiguity-Triggered Short-SMS 2-Hop Neighbor Consensus + Recall-vs-Quantization Ablation on BABILong 64k / 128k Elastic Cliff",
   "generated_utc": "2026-12-01T01:46:14.626892+00:00",
   "switchboard_queue_id": 1580,
-  "switchboard_job_id": "job-1130142815-c963c8",
-  "gpu_workboard_lease": "gpu-20261130T222815Z-2630282d",
+  "switchboard_job_id": "[job-id]",
+  "gpu_workboard_lease": "[lease-id]",
   "cost_usd": 0.0,
   "hardware": {
-    "host": "monkeypc (local RTX 4090, 0 USD Vast cost)",
+    "host": "local_4090 (local RTX 4090, 0 USD Vast cost)",
     "gpu_csv": "NVIDIA GeForce RTX 4090, 24564 MiB, 23377 MiB, 616.92"
   },
   "provenance": {

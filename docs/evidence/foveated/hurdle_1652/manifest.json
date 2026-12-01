@@ -21,7 +21,7 @@
       "sha256": "5a2dbf1c07aecc1b4cbe6ba66c9e7b83c4993a270586010eb38f7f180f583aad"
     },
     {
-      "path": "raw_logs/ingine_serve_quincy.log",
+      "path": "raw_logs/ingine_serve_client-host.log",
       "size_bytes": 56667,
       "sha256": "76e29bcd2a11151158a8dcad45b32ac92b8a51ff6c733d919eb9051563af5c86"
     },

@@ -17,12 +17,12 @@ Switchboard queue item `#1652` (`key=hurdle-agent-eval-20261130`), executed `202
 
 ## Serving Configuration & Test Environment
 
-- **Inference host & GPU:** Quincy (`v100`), single `Tesla V100-PCIE-32GB` (`GPU 3`, UUID `GPU-30ab07ae-8f44-df0e-ce62-9b6b088f1d00`, `21,246 / 32,768 MiB` VRAM, `432 GiB` host RAM free). Zero GPU/RAM load placed on Devbox RTX PRO 6000 (`#1657`), Devbox RTX 3090, or MonkeyPC (`#1580`).
-- **Switchboard job:** `job-1130160218-1db738` (`gpu-workboard` `gpu-20261201T000219Z-22000e3e`).
-- **Binary:** `/mnt/storage16tb/atlas-ingine-1081-sm70/native/build-1081-sm70/apps/serve/ingine-serve` (`sha256: 4d9a415b180ebb088fd16b65800b92a84459588af6cb4633261d665d323f9414`).
-- **Checkpoint:** `/mnt/nvme/models/Inkling-2-Mini-ingine` (`model_id: inkling-2-mini`, `Inkling2LoopForConditionalGeneration`, NVFP4, 3 loop passes).
+- **Inference host & GPU:** client-host (`client-host`), single `Tesla V100-PCIE-32GB` (`GPU 3`, UUID `GPU-[redacted]`, `21,246 / 32,768 MiB` VRAM, `432 GiB` host RAM free). Zero GPU/RAM load placed on workstation RTX PRO 6000 (`#1657`), workstation RTX 3090, or local_4090 (`#1580`).
+- **Switchboard job:** `[job-id]` (`gpu-workboard` `[lease-id]`).
+- **Binary:** `[local-disk]/atlas-ingine-1081-sm70/native/build-1081-sm70/apps/serve/ingine-serve` (`sha256: 4d9a415b180ebb088fd16b65800b92a84459588af6cb4633261d665d323f9414`).
+- **Checkpoint:** `[local-disk]/models/Inkling-2-Mini-ingine` (`model_id: inkling-2-mini`, `Inkling2LoopForConditionalGeneration`, NVFP4, 3 loop passes).
 - **Exact serve flags:** `--engine --host 127.0.0.1 --port 8014 --max-ctx 65536 --dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --no-vision --no-audio --temperature 0 --model-id inkling-2-mini --log-level INFO`.
-- **Harness & CLIs (Devbox CPU via SSH port forward `127.0.0.1:8014` -> `v100:8014`):** `togethercomputer/hurdle@0.5.0` (commit `acd0e7a59de153008021ab35ed83d65b99f34a13`), `claude` `2.1.333`, `codex` `0.172.0`, `node` `v26.12.1`.
+- **Harness & CLIs (workstation CPU via SSH port forward `127.0.0.1:8014` -> `client-host:8014`):** `togethercomputer/hurdle@0.5.0` (commit `acd0e7a59de153008021ab35ed83d65b99f34a13`), `claude` `2.1.333`, `codex` `0.172.0`, `node` `v26.12.1`.
 
 ## Per-Suite Summary
 
@@ -101,7 +101,7 @@ Switchboard queue item `#1652` (`key=hurdle-agent-eval-20261130`), executed `202
 - `summary.json` — Complete structured metrics, serving telemetry, failure taxonomy, and per-task check outputs.
 - `per_task_results.csv` — Flat per-task metrics table.
 - `raw_logs/proxy_traffic.jsonl` — All `100` HTTP request/response records through the observability proxy.
-- `raw_logs/ingine_serve_quincy.log` — Full Quincy `journalctl` server log (`214` lines, `105` completions).
+- `raw_logs/ingine_serve_client-host.log` — Full client-host `journalctl` server log (`214` lines, `105` completions).
 - `raw_logs/probes_and_compat.json` — Exact Probe A/B/C JSON responses and direct Claude Code / Codex / Hurdle compatibility records.
 - `raw_logs/hurdle_local_endpoint.patch` & `raw_logs/ingine_hurdle_proxy.py` — Exact reproduction diff and compatibility shim.
 - `raw_logs/runs/` — All `16` final Hurdle revision records (`revision_final.json`), full agent transcripts (`transcript.ndjson`), and captured workspace artifacts (`artifact__*`).

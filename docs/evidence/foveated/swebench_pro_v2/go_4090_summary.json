@@ -4,7 +4,7 @@
   "model": "inkling-2-mini-abliterated",
   "hardware": {
     "utc": "2026-11-30T18:24:47.181913+00:00",
-    "gpu": "NVIDIA GeForce RTX 4090, 24564 MiB, 610.57.04, 00000000:06:00.0",
+    "gpu": "NVIDIA GeForce RTX 4090, 24564 MiB, 610.57.04, [redacted-bus]",
     "nvcc": "Build cuda_12.8.r12.8/compiler.35404655_0",
     "cpu_model": "AMD EPYC 9474F 48-Core Processor",
     "vcpus": 32,

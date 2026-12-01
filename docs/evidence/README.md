@@ -17,7 +17,7 @@ In these tables "brief" means a figure as first reported inside the project, bef
 | [05_monkeysnarks](#05_monkeysnarks) | controlling what branch work enters the continuing investigation | MECHANISM TEST · PENDING #1056 | 114 | 2 | 1 | [evidence_table.md](05_monkeysnarks/evidence_table.md) |
 | [foveated](foveated/README.md) | external benchmarks and agent serving (AgentX, RULER, BABILong, Hurdle, SWE-bench Pro, the 100M NVMe spill run) | WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK · DEVELOPMENT BUILD | n/a | n/a | n/a | [README.md](foveated/README.md) · [SHA256SUMS.txt](foveated/SHA256SUMS.txt) |
 
-`foveated` is kept as hash-pinned run files (180 lines in its `SHA256SUMS.txt`) with its own README; its rows are not in the VERIFIED counts above.
+`foveated` is kept as hash-pinned run files (181 lines in its `SHA256SUMS.txt`) with its own README; its rows are not in the VERIFIED counts above.
 
 ## 01_thermal_memory
 

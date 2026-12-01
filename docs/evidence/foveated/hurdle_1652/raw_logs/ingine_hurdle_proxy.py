@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Transparent observability + Claude Code 2.1.333 compatibility proxy for local ingine-serve.
 
-Forwards all HTTP requests to Quincy ingine-serve (tunneled on 127.0.0.1:8014).
+Forwards all HTTP requests to client-host ingine-serve (tunneled on 127.0.0.1:8014).
 Normalizes ONLY Claude Code 2.1.333's inline messages[i].role == "system" blocks on
 POST /v1/messages* (which ingine-serve's native/src/serve/anthropic.cpp:112 rejects
 with HTTP 400), and strips query params on GET /v1/models?... if needed.

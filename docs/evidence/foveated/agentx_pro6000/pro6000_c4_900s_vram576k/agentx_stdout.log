@@ -58,7 +58,7 @@
 16:53:38.785 INFO         lane=03  sample_time= 56%  root_next= 82/191 ( 43% turns)  live=1 ready=1  trace_id=0196085d85d2075a50b74cd8795ffbdcea9a (trajectory_source.py:436)
 16:53:38.785 INFO     Initialized 2 phase(s): ['Warmup', 'Profiling'] (phase_orchestrator.py:235)
 16:53:39.930 INFO     Dataset client initialized and freed 9843 conversations from memory (dataset_manager.py:345)
-16:53:43.932 INFO     Populated mmap cache entry /home/orwel/.cache/aiperf/dataset_mmap/0f050ee8c549005b6471d5fd1f8dd54a (mmap_cache.py:648)
+16:53:43.932 INFO     Populated mmap cache entry ~/.cache/aiperf/dataset_mmap/0f050ee8c549005b6471d5fd1f8dd54a (mmap_cache.py:648)
 16:53:43.936 INFO     Dataset configured in 283.10 seconds (dataset_manager.py:275)
 16:53:43.937 INFO     All services configured in 285.06 seconds (system_controller.py:318)
 16:53:43.938 INFO     AIPerf System is CONFIGURED (system_controller.py:296)
