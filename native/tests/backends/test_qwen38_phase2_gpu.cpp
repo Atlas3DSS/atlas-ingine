@@ -1,4 +1,5 @@
 #include "backends/qwen38/qwen38_backend.h"
+#include "backends/qwen38/qwen38_cuda_ops.h"
 #include "backends/qwen38/qwen38_dense_gpu.h"
 #include "backends/qwen38/qwen38_manifest.h"
 #include "backends/qwen38/qwen38_tc_sm120.h"
@@ -502,6 +503,404 @@ void test_thermal_kv_overflow_and_ignore_eos(const std::filesystem::path& dir, c
 
 }  // namespace
 
+std::uint64_t read_self_rss_bytes() {
+  std::ifstream f("/proc/self/statm");
+  std::uint64_t size_pages = 0, resident_pages = 0;
+  if (!(f >> size_pages >> resident_pages)) return 0;
+  const long page_sz = ::sysconf(_SC_PAGESIZE);
+  return resident_pages * static_cast<std::uint64_t>(page_sz > 0 ? page_sz : 4096);
+}
+
+// Phase 2.5 Fix (c): Verify all compaction/gather CUDA kernels succeed cleanly for count > 65535 (gridDim.y cap).
+void test_grid_dim_y_over_65535_compaction() {
+  constexpr int kCount = 70000;  // strictly > CUDA 65,535 gridDim.y hardware limit
+  constexpr int kKvHeads = 1;
+  constexpr int kHeadDim = 16;
+  constexpr int kRotaryDim = 16;
+  constexpr float kTheta = 10000.0f;
+  const std::size_t elems = static_cast<std::size_t>(kCount) * static_cast<std::size_t>(kHeadDim);
+
+  std::vector<float> h_k_pre(elems);
+  std::vector<float> h_v_in(elems);
+  std::vector<std::int64_t> h_pos(kCount);
+  std::vector<std::int64_t> h_delta(kCount);
+  std::vector<int> h_slots(kCount);
+  for (int r = 0; r < kCount; ++r) {
+    h_pos[static_cast<std::size_t>(r)] = static_cast<std::int64_t>(r % 257);
+    h_delta[static_cast<std::size_t>(r)] = (r % 2 == 0) ? 0 : 3;
+    h_slots[static_cast<std::size_t>(r)] = kCount - 1 - r;
+    for (int d = 0; d < kHeadDim; ++d) {
+      h_k_pre[static_cast<std::size_t>(r) * kHeadDim + d] =
+          0.05f * static_cast<float>(((r * 13 + d * 7) % 19) - 9);
+      h_v_in[static_cast<std::size_t>(r) * kHeadDim + d] =
+          0.1f * static_cast<float>(((r * 5 + d * 3) % 17) - 8);
+    }
+  }
+
+  float* d_k_pre = nullptr;
+  float* d_v_in = nullptr;
+  float* d_k_unrot = nullptr;
+  float* d_g_f32 = nullptr;
+  __nv_bfloat16* d_k_bf16 = nullptr;
+  __nv_bfloat16* d_v_bf16 = nullptr;
+  __nv_bfloat16* d_k_rerot = nullptr;
+  __nv_bfloat16* d_v_gath = nullptr;
+  std::int64_t* d_pos = nullptr;
+  std::int64_t* d_delta = nullptr;
+  int* d_slots = nullptr;
+
+  CHECK(cudaMalloc(&d_k_pre, elems * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_v_in, elems * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_k_unrot, elems * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_g_f32, elems * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_k_bf16, elems * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_v_bf16, elems * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_k_rerot, elems * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_v_gath, elems * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_pos, static_cast<std::size_t>(kCount) * sizeof(std::int64_t)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_delta, static_cast<std::size_t>(kCount) * sizeof(std::int64_t)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_slots, static_cast<std::size_t>(kCount) * sizeof(int)) == cudaSuccess);
+
+  CHECK(cudaMemcpy(d_k_pre, h_k_pre.data(), elems * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_v_in, h_v_in.data(), elems * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_pos, h_pos.data(), static_cast<std::size_t>(kCount) * sizeof(std::int64_t),
+                   cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_delta, h_delta.data(), static_cast<std::size_t>(kCount) * sizeof(std::int64_t),
+                   cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_slots, h_slots.data(), static_cast<std::size_t>(kCount) * sizeof(int), cudaMemcpyHostToDevice) ==
+        cudaSuccess);
+
+  // 1. rotate_f32_to_kv_bf16 (>65535 rows)
+  qwen38_cuda_rotate_f32_to_kv_bf16(d_k_pre, d_v_in, d_pos, kCount, kKvHeads, kHeadDim, kRotaryDim, kTheta, d_k_bf16,
+                                    d_v_bf16, nullptr);
+  // 2. unrotate_k_bf16_to_f32 (>65535 rows) -> must invert rotate back to h_k_pre within BF16 tolerance
+  qwen38_cuda_unrotate_k_bf16_to_f32(d_k_bf16, d_pos, 0, kCount, kKvHeads, kHeadDim, kRotaryDim, kTheta, d_k_unrot,
+                                     nullptr);
+  // 3. rerotate_copy_k_bf16 (>65535 rows)
+  qwen38_cuda_rerotate_copy_k_bf16(d_k_bf16, d_slots, d_delta, kCount, kKvHeads, kHeadDim, kRotaryDim, kTheta,
+                                   d_k_rerot, nullptr);
+  // 4. gather_rows_bf16 & gather_rows_f32 (>65535 rows)
+  qwen38_cuda_gather_rows_bf16(d_v_bf16, d_slots, kCount, kHeadDim, d_v_gath, nullptr);
+  qwen38_cuda_gather_rows_f32(d_v_in, d_slots, kCount, kHeadDim, d_g_f32, nullptr);
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+  std::vector<float> h_unrot(elems);
+  std::vector<float> h_gf32(elems);
+  std::vector<std::uint16_t> h_v_bf16(elems);
+  std::vector<std::uint16_t> h_v_gath(elems);
+  std::vector<std::uint16_t> h_k_bf16(elems);
+  std::vector<std::uint16_t> h_k_rerot(elems);
+  CHECK(cudaMemcpy(h_unrot.data(), d_k_unrot, elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(h_gf32.data(), d_g_f32, elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(h_v_bf16.data(), d_v_bf16, elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(h_v_gath.data(), d_v_gath, elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(h_k_bf16.data(), d_k_bf16, elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(h_k_rerot.data(), d_k_rerot, elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+  // Check boundary rows strictly below, at, and strictly above the 65,535 CUDA gridDim.y limit!
+  for (int r : {0, 1, 65534, 65535, 65536, 69998, 69999}) {
+    const int src_r = h_slots[static_cast<std::size_t>(r)];
+    for (int d = 0; d < kHeadDim; ++d) {
+      const float ref_k = h_k_pre[static_cast<std::size_t>(r) * kHeadDim + d];
+      const float got_k = h_unrot[static_cast<std::size_t>(r) * kHeadDim + d];
+      CHECK(std::isfinite(got_k));
+      CHECK(std::fabs(got_k - ref_k) < 0.02f);
+      CHECK(h_v_gath[static_cast<std::size_t>(r) * kHeadDim + d] ==
+            h_v_bf16[static_cast<std::size_t>(src_r) * kHeadDim + d]);
+      CHECK(h_gf32[static_cast<std::size_t>(r) * kHeadDim + d] ==
+            h_v_in[static_cast<std::size_t>(src_r) * kHeadDim + d]);
+      if (h_delta[static_cast<std::size_t>(r)] == 0) {
+        CHECK(h_k_rerot[static_cast<std::size_t>(r) * kHeadDim + d] ==
+              h_k_bf16[static_cast<std::size_t>(src_r) * kHeadDim + d]);
+      }
+    }
+  }
+
+  cudaFree(d_k_pre);
+  cudaFree(d_v_in);
+  cudaFree(d_k_unrot);
+  cudaFree(d_g_f32);
+  cudaFree(d_k_bf16);
+  cudaFree(d_v_bf16);
+  cudaFree(d_k_rerot);
+  cudaFree(d_v_gath);
+  cudaFree(d_pos);
+  cudaFree(d_delta);
+  cudaFree(d_slots);
+  std::printf("  [OK] Fix (c) gridDim.y > 65535 compaction/gather kernels (count=%d verified across 65535 boundary)\n",
+              kCount);
+}
+
+// Phase 2.5 Fix (e): Verify 0-ULP bit-exact parity between sm_120a-repacked inverse dequant-to-BF16 and row-major
+// dequant-to-BF16 (used by cuBLASLt BF16 TC prefill M>=16 while keeping native sm_120a MMA decode for M<16).
+void test_sm120_repacked_bf16_dequant_parity() {
+  constexpr int kN = 128;
+  constexpr int kK = 256;
+  const std::size_t fp8_bytes = static_cast<std::size_t>(kN) * kK;
+  const std::size_t fp4_w_bytes = static_cast<std::size_t>(kN) * (kK / 2);
+  const std::size_t fp4_s_bytes = static_cast<std::size_t>(kN) * (kK / 16);
+  const std::size_t bf16_bytes = static_cast<std::size_t>(kN) * kK * sizeof(std::uint16_t);
+
+  std::vector<std::uint8_t> h_fp8(fp8_bytes);
+  std::vector<std::uint8_t> h_fp4_w(fp4_w_bytes);
+  std::vector<std::uint8_t> h_fp4_s(fp4_s_bytes);
+  for (std::size_t i = 0; i < fp8_bytes; ++i) {
+    std::uint8_t b = static_cast<std::uint8_t>((i * 73u + 19u) & 0xffu);
+    if ((b & 0x7fu) == 0x7fu) b ^= 1u;  // finite E4M3FN
+    h_fp8[i] = b;
+  }
+  for (std::size_t i = 0; i < fp4_w_bytes; ++i) {
+    h_fp4_w[i] = static_cast<std::uint8_t>((i * 131u + 7u) & 0xffu);
+  }
+  for (std::size_t i = 0; i < fp4_s_bytes; ++i) {
+    std::uint8_t b = static_cast<std::uint8_t>((i * 41u + 11u) & 0x7fu);  // positive finite E4M3FN scales
+    if (b == 0x7fu) b = 0x7eu;
+    h_fp4_s[i] = b;
+  }
+
+  std::uint8_t *d_fp8_raw = nullptr, *d_fp8_rep = nullptr;
+  std::uint8_t *d_fp4_w_raw = nullptr, *d_fp4_w_rep = nullptr;
+  std::uint8_t *d_fp4_s_raw = nullptr, *d_fp4_s_rep = nullptr;
+  __nv_bfloat16 *d_ref = nullptr, *d_got = nullptr;
+  CHECK(cudaMalloc(&d_fp8_raw, fp8_bytes) == cudaSuccess);
+  CHECK(cudaMalloc(&d_fp8_rep, fp8_bytes) == cudaSuccess);
+  CHECK(cudaMalloc(&d_fp4_w_raw, fp4_w_bytes) == cudaSuccess);
+  CHECK(cudaMalloc(&d_fp4_w_rep, fp4_w_bytes) == cudaSuccess);
+  CHECK(cudaMalloc(&d_fp4_s_raw, fp4_s_bytes) == cudaSuccess);
+  CHECK(cudaMalloc(&d_fp4_s_rep, fp4_s_bytes) == cudaSuccess);
+  CHECK(cudaMalloc(&d_ref, bf16_bytes) == cudaSuccess);
+  CHECK(cudaMalloc(&d_got, bf16_bytes) == cudaSuccess);
+
+  CHECK(cudaMemcpy(d_fp8_raw, h_fp8.data(), fp8_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_fp4_w_raw, h_fp4_w.data(), fp4_w_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_fp4_s_raw, h_fp4_s.data(), fp4_s_bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+
+  std::vector<std::uint16_t> h_ref(static_cast<std::size_t>(kN) * kK);
+  std::vector<std::uint16_t> h_got(static_cast<std::size_t>(kN) * kK);
+
+  // 1. TargetCalFp8E4m3 repack -> inverse BF16 dequant == row-major BF16 dequant (0-ULP bit-exact!)
+  qwen38_tc_sm120_repack_weights(d_fp8_raw, nullptr, d_fp8_rep, nullptr, kN, kK, Qwen38Sm120TcKind::TargetCalFp8E4m3,
+                                 nullptr);
+  qwen38_cuda_dequant_fp8_to_bf16(d_fp8_raw, kN, kK, d_ref, nullptr);
+  qwen38_tc_sm120_dequant_fp8_to_bf16(d_fp8_rep, kN, kK, d_got, nullptr);
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+  CHECK(cudaMemcpy(h_ref.data(), d_ref, bf16_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(h_got.data(), d_got, bf16_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(std::memcmp(h_ref.data(), h_got.data(), bf16_bytes) == 0);
+
+  // 2. TargetNvfp4W4a16 repack -> inverse BF16 dequant == row-major BF16 dequant (0-ULP bit-exact!)
+  qwen38_tc_sm120_repack_weights(d_fp4_w_raw, d_fp4_s_raw, d_fp4_w_rep, d_fp4_s_rep, kN, kK,
+                                 Qwen38Sm120TcKind::TargetNvfp4W4a16, nullptr);
+  qwen38_cuda_dequant_nvfp4_to_bf16(d_fp4_w_raw, d_fp4_s_raw, kN, kK, d_ref, nullptr);
+  qwen38_tc_sm120_dequant_nvfp4_to_bf16(d_fp4_w_rep, d_fp4_s_rep, kN, kK, d_got, nullptr);
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+  CHECK(cudaMemcpy(h_ref.data(), d_ref, bf16_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(h_got.data(), d_got, bf16_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(std::memcmp(h_ref.data(), h_got.data(), bf16_bytes) == 0);
+
+  cudaFree(d_fp8_raw);
+  cudaFree(d_fp8_rep);
+  cudaFree(d_fp4_w_raw);
+  cudaFree(d_fp4_w_rep);
+  cudaFree(d_fp4_s_raw);
+  cudaFree(d_fp4_s_rep);
+  cudaFree(d_ref);
+  cudaFree(d_got);
+  std::printf("  [OK] Fix (e) sm_120a repacked FP8 & NVFP4 -> BF16 inverse dequant 0-ULP bit-exact parity\n");
+}
+
+// Phase 2.5 Fixes (a), (b), (d): elastic_kv_enabled + check_kv_admission, Thermal KV >vram_max multi-session prefix
+// reuse + Dense->Thermal promotion + ancestor superseding + isolation, and multi-request Host RSS stability.
+void test_phase25_thermal_reuse_admission_and_rss(const std::filesystem::path& dir, const CheckpointPinSpec& pins) {
+  // Fix (d): dense-only backend reports elastic_kv_enabled() == false and refuses > max_ctx.
+  {
+    Qwen38DenseLoadOptions opt_dense;
+    opt_dense.model_dir = dir;
+    opt_dense.max_ctx = 512;
+    opt_dense.prefill_chunk = 64;
+    opt_dense.verify_pins = true;
+    opt_dense.expected_pins = pins;
+    opt_dense.thermal_enabled = false;
+    Qwen38DenseBackend be_dense(opt_dense);
+    CHECK(!be_dense.elastic_kv_enabled());
+    CHECK(be_dense.dense_max_model_len() == 512);
+    CHECK(be_dense.check_kv_admission(100, 16).decision == ElasticKvDecision::AllowQuiet);
+    CHECK(be_dense.check_kv_admission(600, 16).decision == ElasticKvDecision::Refuse);
+  }
+
+  Qwen38DenseLoadOptions opt;
+  opt.model_dir = dir;
+  opt.max_ctx = 512;
+  opt.logical_max_ctx = 589824;
+  opt.prefill_chunk = 64;
+  opt.verify_pins = true;
+  opt.expected_pins = pins;
+  opt.thermal_enabled = true;
+  opt.thermal_vram_max_tokens = 256;
+  opt.thermal_vram_target_tokens = 128;
+  opt.thermal_q_tail_tokens = 24;
+  opt.park_mb = 8;
+  opt.park_host_mb = 32;
+  opt.thermal_host_ram_cap_bytes = 64ull << 20;
+
+  Qwen38DenseBackend be(opt);
+  // Fix (d): Thermal backend reports elastic_kv_enabled() == true, dense_max_model_len() == 256, and admits >256.
+  CHECK(be.elastic_kv_enabled());
+  CHECK(be.dense_max_model_len() == 256);
+  CHECK(be.max_model_len() == 589824);
+  {
+    const auto a_dense = be.check_kv_admission(100, 16);
+    CHECK(a_dense.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(!a_dense.use_elastic);
+    CHECK(a_dense.kv_mode == "dense");
+
+    const auto a_th = be.check_kv_admission(600, 16);
+    CHECK(a_th.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(a_th.use_elastic);
+    CHECK(a_th.kv_mode == "thermal-q4");
+
+    const auto a_over = be.check_kv_admission(589824, 16);
+    CHECK(a_over.decision == ElasticKvDecision::Refuse);
+  }
+
+  Sampling greedy;
+  greedy.temperature = 0.0f;
+
+  auto make_seq = [](int seed, int len) {
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(len));
+    for (int i = 0; i < len; ++i) {
+      ids[static_cast<std::size_t>(i)] = (i * 11 + seed * 17 + 3) % 64;
+    }
+    return ids;
+  };
+
+  // [B2] Exact boundary parity between check_kv_admission() and generate_request_on_session() at S == dense_max_model_len().
+  {
+    const auto seq_255 = make_seq(70, 255);
+    const auto seq_256 = make_seq(71, 256);
+
+    const auto adm_255_dense = be.check_kv_admission(255, 4);
+    CHECK(adm_255_dense.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm_255_dense.kv_mode == "dense");
+    GenerateStats st_255_dense;
+    (void)run_generate(be, seq_255, 4, greedy, {}, "", false, 0, &st_255_dense);
+    CHECK(st_255_dense.kv_mode == "dense");
+
+    const auto adm_256_th = be.check_kv_admission(256, 4);
+    CHECK(adm_256_th.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm_256_th.kv_mode == "thermal-q4");
+    GenerateStats st_256_th;
+    (void)run_generate(be, seq_256, 4, greedy, {}, "", false, 0, &st_256_th);
+    CHECK(st_256_th.kv_mode == "thermal-q4");
+
+    const auto adm_255_spill = be.check_kv_admission(255, 300);
+    CHECK(adm_255_spill.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm_255_spill.kv_mode == "thermal-q4");
+    GenerateStats st_255_spill;
+    (void)run_generate(be, seq_255, 300, greedy, {}, "", false, 0, &st_255_spill);
+    CHECK(st_255_spill.kv_mode == "thermal-q4");
+  }
+
+  // Fix (a): Interleaved Thermal KV multi-session prefix reuse (> vram_max = 256).
+  const auto conv_a = make_seq(1, 600);
+  const auto conv_b = make_seq(2, 600);
+  auto conv_a_t2 = conv_a;
+  for (int i = 0; i < 60; ++i) conv_a_t2.push_back((i * 7 + 5) % 64);
+
+  GenerateStats st_a1, st_b1, st_a2, st_a2_exact, st_iso;
+  const auto out_a1 = run_generate(be, conv_a, 6, greedy, {}, "agentx-th", true, 0, &st_a1);
+  CHECK(out_a1.size() == 6);
+  CHECK(st_a1.kv_mode == "thermal-q4");
+  CHECK(st_a1.reuse == Reuse::None);
+  CHECK(st_a1.reused_tokens == 0);
+  CHECK(be.cache_stats().vram_entries == 1);
+  CHECK(be.cache_stats().host_used_bytes > 0);  // cold DeepMetalMultiStore accounted!
+
+  const auto out_b1 = run_generate(be, conv_b, 6, greedy, {}, "agentx-th", true, 0, &st_b1);
+  CHECK(out_b1.size() == 6);
+  CHECK(st_b1.kv_mode == "thermal-q4");
+  CHECK(st_b1.reuse == Reuse::None);
+  CHECK(be.cache_stats().vram_entries == 2);
+
+  // Interleaved return to Conv A Turn 2 -> MUST hit Parked with reused_tokens == 600 - 24 = 576 and supersede Turn 1!
+  const auto out_a2 = run_generate(be, conv_a_t2, 6, greedy, {}, "agentx-th", true, 0, &st_a2);
+  CHECK(out_a2.size() == 6);
+  CHECK(st_a2.kv_mode == "thermal-q4");
+  CHECK(st_a2.reuse == Reuse::Parked);
+  CHECK(st_a2.reused_tokens == 576);
+  CHECK(st_a2.restored_bytes.value_or(0) > 0);
+  CHECK(be.cache_stats().vram_entries == 2);  // Turn 1 superseded in-place, not duplicated!
+
+  // Exact context reuse (same 636 ctx tokens, different 24-token query tail) -> reused_tokens == 636, 0 compactions!
+  auto conv_a_t2_diff_q = conv_a_t2;
+  for (std::size_t i = conv_a_t2.size() - 24; i < conv_a_t2.size(); ++i) {
+    conv_a_t2_diff_q[i] = (conv_a_t2_diff_q[i] + 1) % 64;
+  }
+  const auto out_a2_eq = run_generate(be, conv_a_t2_diff_q, 6, greedy, {}, "agentx-th", true, 0, &st_a2_exact);
+  CHECK(out_a2_eq.size() == 6);
+  CHECK(st_a2_exact.reuse == Reuse::Parked);
+  CHECK(st_a2_exact.reused_tokens == 636);
+  CHECK(st_a2_exact.elastic_compactions == 0);
+
+  // Fail-closed namespace isolation on Thermal KV cache!
+  (void)run_generate(be, conv_a_t2, 4, greedy, {}, "other-tenant", true, 0, &st_iso);
+  CHECK(st_iso.reuse == Reuse::None);
+  CHECK(st_iso.reused_tokens == 0);
+
+  // Lossless Dense -> Thermal promotion: 180-tok Dense turn promoted directly into 560-tok Thermal Turn 2!
+  const auto conv_c_dense = make_seq(9, 180);
+  auto conv_c_thermal = conv_c_dense;
+  for (int i = 0; i < 380; ++i) conv_c_thermal.push_back((i * 3 + 19) % 64);
+  GenerateStats st_c1, st_c2;
+  (void)run_generate(be, conv_c_dense, 4, greedy, {}, "promo-ns", true, 0, &st_c1);
+  CHECK(st_c1.kv_mode == "dense");
+  (void)run_generate(be, conv_c_thermal, 4, greedy, {}, "promo-ns", true, 0, &st_c2);
+  CHECK(st_c2.kv_mode == "thermal-q4");
+  CHECK(st_c2.reuse == Reuse::Parked);
+  CHECK(st_c2.reused_tokens == 180);
+
+  // Fix (b): Multi-request Host RSS stability across 10 consecutive long uncached Thermal KV requests (1200 tok each).
+  const auto rss_seq = make_seq(42, 1200);
+  std::uint64_t rss_after_warmup = 0;
+  std::uint64_t rss_after_final = 0;
+  for (int iter = 0; iter < 10; ++iter) {
+    GenerateStats st_r;
+    const auto out_r = run_generate(be, rss_seq, 4, greedy, {}, "", false, 0, &st_r);
+    CHECK(out_r.size() == 4);
+    CHECK(st_r.kv_mode == "thermal-q4");
+    CHECK(st_r.elastic_compactions > 0);
+    if (iter == 1) rss_after_warmup = read_self_rss_bytes();
+    if (iter == 9) rss_after_final = read_self_rss_bytes();
+  }
+  const std::int64_t rss_delta_bytes =
+      static_cast<std::int64_t>(rss_after_final) - static_cast<std::int64_t>(rss_after_warmup);
+  // Must NOT climb monotonically across 8 full Thermal requests (allow <= 16 MiB allocator noise).
+  CHECK(rss_delta_bytes < static_cast<std::int64_t>(16ull << 20));
+
+  // Also verify tight thermal_host_ram_cap_bytes LRU eviction bounds parked cold RAM cleanly across 8 distinct convs.
+  {
+    Qwen38DenseLoadOptions opt_cap = opt;
+    opt_cap.thermal_host_ram_cap_bytes = 2ull << 20;  // 2 MiB tight cold-store cap
+    Qwen38DenseBackend be_cap(opt_cap);
+    // Upfront admission must refuse a prompt whose Q4_0 cold store exceeds the 2 MiB cap before touching GPU/RAM.
+    CHECK(be_cap.check_kv_admission(500000, 16).decision == ElasticKvDecision::Refuse);
+    for (int i = 0; i < 8; ++i) {
+      const auto seq_i = make_seq(100 + i, 1000);
+      GenerateStats st_i;
+      const auto out_i = run_generate(be_cap, seq_i, 4, greedy, {}, "cap-ns", true, 0, &st_i);
+      CHECK(out_i.size() == 4);
+      CHECK(be_cap.cache_stats().host_used_bytes <= (2ull << 20));
+    }
+    const std::uint64_t freed_cap = be_cap.evict_caches(0);
+    CHECK(freed_cap > 0);
+    CHECK(be_cap.cache_stats().host_used_bytes == 0);
+    CHECK(be_cap.cache_stats().vram_entries == 0);
+  }
+
+  std::printf("  [OK] Fixes (a)+(b)+(d) admission + Thermal >vram_max reuse (576/636 + 180 promo) + RSS stability (delta=%.2f MiB)\n",
+              static_cast<double>(rss_delta_bytes) / double(1ull << 20));
+}
+
 int main() {
   {
     const auto gemm = Qwen38DenseBackend::self_check_gemm_parity(0);
@@ -511,10 +910,13 @@ int main() {
                 gemm.attn_fast_vs_ref_max_abs, gemm.batch_invariance_max_abs);
   }
   test_sm120_plan_matrix();
+  test_grid_dim_y_over_65535_compaction();
+  test_sm120_repacked_bf16_dequant_parity();
   TempDir td("synth");
   const auto pins = build_synthetic_qwen38_checkpoint(td.path);
   test_tc_guard_parking_and_ignore_eos(td.path, pins);
   test_thermal_kv_overflow_and_ignore_eos(td.path, pins);
+  test_phase25_thermal_reuse_admission_and_rss(td.path, pins);
   std::printf("PASS test_qwen38_phase2_gpu\n");
   return 0;
 }

@@ -12,6 +12,7 @@
 //     exact 0-ULP (bit-for-bit memcmp == 0) row parity across M=1..8, 16, 17, 24, 25, 32, 33, 64, 65, and 256.
 #pragma once
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -48,6 +49,15 @@ std::size_t qwen38_tc_sm120_required_partial_floats(int max_m, int n, const Qwen
 // Output byte sizes equal raw input byte sizes identically for all supported shapes (0 extra resident weight VRAM).
 void qwen38_tc_sm120_repack_weights(const std::uint8_t* src_w, const std::uint8_t* src_s, std::uint8_t* dst_w,
                                     std::uint8_t* dst_s, int n, int k, Qwen38Sm120TcKind kind, cudaStream_t stream);
+
+// Portable inverse dequantization from sm_120a-repacked layouts to row-major BF16 [n, k] for cuBLASLt TC prefill.
+// Layout contract (0-ULP bit-identical to qwen38_cuda_dequant_{fp8,nvfp4}_to_bf16):
+//   - qwen38_tc_sm120_dequant_fp8_to_bf16: exclusively inverts TargetCalFp8E4m3 (m16n8k32; NOT DFlash2Fp8W8a16Col).
+//   - qwen38_tc_sm120_dequant_nvfp4_to_bf16: exclusively inverts TargetNvfp4W4a16 (m16n8k16).
+void qwen38_tc_sm120_dequant_fp8_to_bf16(const std::uint8_t* w_repacked, int n, int k, __nv_bfloat16* out_bf16,
+                                         cudaStream_t stream);
+void qwen38_tc_sm120_dequant_nvfp4_to_bf16(const std::uint8_t* w_repacked, const std::uint8_t* s_repacked, int n, int k,
+                                           __nv_bfloat16* out_bf16, cudaStream_t stream);
 
 // Produces row-independent E4M3FN byte activations `x_e4m3 [m, k]` for TargetCalFp8E4m3 (`inv_f32[r] = 1.0f`).
 void qwen38_tc_sm120_produce_e4m3(const float* x_f32, std::uint8_t* x_e4m3, float* inv_f32, int m, int k,

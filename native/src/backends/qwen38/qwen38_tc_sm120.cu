@@ -252,6 +252,121 @@ __global__ void repack_fp8_m16n8k16_kernel(const std::uint8_t* __restrict__ src,
   reinterpret_cast<uint4*>(dst)[i] = w;
 }
 
+// ---- Portable inverse dequant-to-BF16 kernels (0-ULP match with row-major qwen38_cuda_dequant_*_to_bf16) ---
+
+__device__ __forceinline__ std::uint16_t f32_to_bf16_rn_bits(float x) {
+  std::uint32_t u = __float_as_uint(x);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return static_cast<std::uint16_t>((u >> 16) | 0x0040u);
+  const std::uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7fffu + lsb;
+  return static_cast<std::uint16_t>(u >> 16);
+}
+
+__device__ __forceinline__ float decode_e4m3fn_f32(std::uint8_t bits) {
+  const std::uint8_t sign = (bits >> 7) & 1u;
+  const std::uint8_t exp = (bits >> 3) & 0x0fu;
+  const std::uint8_t mant = bits & 0x07u;
+  if (exp == 0x0fu && mant == 0x07u) return __uint_as_float(0x7fc00000u);
+  float val = 0.0f;
+  if (exp == 0) {
+    val = ldexpf(static_cast<float>(mant) * 0.125f, -6);
+  } else {
+    val = ldexpf(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+  }
+  return sign ? -val : val;
+}
+
+__device__ __forceinline__ float decode_e2m1_f32(std::uint8_t nibble) {
+  static constexpr float kTable[16] = {0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+                                       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+  return kTable[nibble & 0x0fu];
+}
+
+__global__ void dequant_fp8_m16n8k32_to_bf16_kernel(const uint4* __restrict__ w_repacked, int n, int k,
+                                                    std::uint16_t* __restrict__ out_bf16, bool aligned8) {
+  const int kb_count = k / 64;
+  const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * kb_count * 32;
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total_lanes) return;
+  const int lane = static_cast<int>(i & 31);
+  const std::int64_t blk = i >> 5;
+  const int kb = static_cast<int>(blk % kb_count);
+  const int nw = static_cast<int>(blk / kb_count);
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int row = nw * 8 + g;
+  const uint4 w = w_repacked[i];
+  std::uint16_t* drow = out_bf16 + static_cast<std::size_t>(row) * static_cast<std::size_t>(k) +
+                        static_cast<std::size_t>(kb) * 64;
+
+  auto store4 = [&](std::uint16_t* dst, std::uint32_t p) {
+    const std::uint16_t h0 = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>(p & 0xffu)));
+    const std::uint16_t h1 = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 8) & 0xffu)));
+    const std::uint16_t h2 = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 16) & 0xffu)));
+    const std::uint16_t h3 = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 24) & 0xffu)));
+    if (aligned8) {
+      *reinterpret_cast<uint2*>(dst) = make_uint2(static_cast<unsigned int>(h0) | (static_cast<unsigned int>(h1) << 16),
+                                                  static_cast<unsigned int>(h2) | (static_cast<unsigned int>(h3) << 16));
+    } else {
+      dst[0] = h0;
+      dst[1] = h1;
+      dst[2] = h2;
+      dst[3] = h3;
+    }
+  };
+  store4(drow + 4 * t, w.x);
+  store4(drow + 16 + 4 * t, w.y);
+  store4(drow + 32 + 4 * t, w.z);
+  store4(drow + 48 + 4 * t, w.w);
+}
+
+__global__ void dequant_nvfp4_m16n8k16_to_bf16_kernel(const uint4* __restrict__ w_repacked,
+                                                      const uint2* __restrict__ s_repacked, int n, int k,
+                                                      std::uint16_t* __restrict__ out_bf16, bool aligned4) {
+  const int kb_count = k / 128;
+  const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * kb_count * 32;
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total_lanes) return;
+  const int lane = static_cast<int>(i & 31);
+  const std::int64_t blk = i >> 5;
+  const int kb = static_cast<int>(blk % kb_count);
+  const int nw = static_cast<int>(blk / kb_count);
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const int row = nw * 8 + g;
+  const uint4 w = w_repacked[i];
+  const uint2 sc = s_repacked[blk * 8 + g];
+  std::uint16_t* drow = out_bf16 + static_cast<std::size_t>(row) * static_cast<std::size_t>(k) +
+                        static_cast<std::size_t>(kb) * 128;
+
+  auto store_pair = [&](std::uint16_t* dst, std::uint8_t byte, float scale) {
+    const std::uint16_t h0 = f32_to_bf16_rn_bits(decode_e2m1_f32(byte & 0x0fu) * scale);
+    const std::uint16_t h1 = f32_to_bf16_rn_bits(decode_e2m1_f32((byte >> 4) & 0x0fu) * scale);
+    if (aligned4) {
+      *reinterpret_cast<std::uint32_t*>(dst) = static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16);
+    } else {
+      dst[0] = h0;
+      dst[1] = h1;
+    }
+  };
+  auto store_two_steps = [&](int s0, std::uint32_t word, std::uint8_t sc_b0, std::uint8_t sc_b1) {
+    const float fsc0 = decode_e4m3fn_f32(sc_b0);
+    const float fsc1 = decode_e4m3fn_f32(sc_b1);
+    std::uint16_t* d0 = drow + 16 * s0;
+    std::uint16_t* d1 = drow + 16 * (s0 + 1);
+    store_pair(d0 + 2 * t, static_cast<std::uint8_t>(word & 0xffu), fsc0);
+    store_pair(d0 + 8 + 2 * t, static_cast<std::uint8_t>((word >> 8) & 0xffu), fsc0);
+    store_pair(d1 + 2 * t, static_cast<std::uint8_t>((word >> 16) & 0xffu), fsc1);
+    store_pair(d1 + 8 + 2 * t, static_cast<std::uint8_t>((word >> 24) & 0xffu), fsc1);
+  };
+  store_two_steps(0, w.x, static_cast<std::uint8_t>(sc.x & 0xffu), static_cast<std::uint8_t>((sc.x >> 8) & 0xffu));
+  store_two_steps(2, w.y, static_cast<std::uint8_t>((sc.x >> 16) & 0xffu),
+                  static_cast<std::uint8_t>((sc.x >> 24) & 0xffu));
+  store_two_steps(4, w.z, static_cast<std::uint8_t>(sc.y & 0xffu), static_cast<std::uint8_t>((sc.y >> 8) & 0xffu));
+  store_two_steps(6, w.w, static_cast<std::uint8_t>((sc.y >> 16) & 0xffu),
+                  static_cast<std::uint8_t>((sc.y >> 24) & 0xffu));
+}
+
 // ---- Fixed-order __fadd_rn split-K epilogue kernel ---------------------------------------------------------
 
 __global__ void finish_split_f32_kernel(const float* __restrict__ partial, const float* __restrict__ inv,
@@ -786,6 +901,32 @@ void qwen38_tc_sm120_repack_weights(const std::uint8_t* src_w, const std::uint8_
   } else {
     tc_sm120_detail::repack_fp8_m16n8k16_kernel<<<blocks, 256, 0, stream>>>(src_w, dst_w, n, k);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_tc_sm120_dequant_fp8_to_bf16(const std::uint8_t* w_repacked, int n, int k, __nv_bfloat16* out_bf16,
+                                         cudaStream_t stream) {
+  if (!w_repacked || !out_bf16 || n <= 0 || k <= 0 || (n % 8) != 0 || (k % 64) != 0) {
+    throw std::invalid_argument("qwen38_tc_sm120_dequant_fp8_to_bf16 invalid args");
+  }
+  const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * (k / 64) * 32;
+  const bool aligned8 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 7u) == 0u);
+  tc_sm120_detail::dequant_fp8_m16n8k32_to_bf16_kernel<<<static_cast<int>((total_lanes + 255) / 256), 256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(w_repacked), n, k, reinterpret_cast<std::uint16_t*>(out_bf16), aligned8);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_tc_sm120_dequant_nvfp4_to_bf16(const std::uint8_t* w_repacked, const std::uint8_t* s_repacked, int n, int k,
+                                           __nv_bfloat16* out_bf16, cudaStream_t stream) {
+  if (!w_repacked || !s_repacked || !out_bf16 || n <= 0 || k <= 0 || (n % 8) != 0 || (k % 128) != 0) {
+    throw std::invalid_argument("qwen38_tc_sm120_dequant_nvfp4_to_bf16 invalid args");
+  }
+  const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * (k / 128) * 32;
+  const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 3u) == 0u);
+  tc_sm120_detail::dequant_nvfp4_m16n8k16_to_bf16_kernel<<<static_cast<int>((total_lanes + 255) / 256), 256, 0,
+                                                           stream>>>(
+      reinterpret_cast<const uint4*>(w_repacked), reinterpret_cast<const uint2*>(s_repacked), n, k,
+      reinterpret_cast<std::uint16_t*>(out_bf16), aligned4);
   CUDA_CHECK(cudaGetLastError());
 }
 

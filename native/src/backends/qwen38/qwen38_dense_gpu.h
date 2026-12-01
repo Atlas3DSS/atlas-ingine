@@ -207,6 +207,9 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   std::string model_id() const override;
   std::string model_family() const override { return "qwen3_5"; }
   int max_model_len() const override;
+  bool elastic_kv_enabled() const override;
+  int dense_max_model_len() const override;
+  ingine::model::ElasticKvAdmission check_kv_admission(int prompt_tokens, int max_new_tokens = 1) const override;
   bool supports_logit_masker() const override { return false; }
   std::vector<ingine::model::KvCacheMode> supported_kv_cache_modes() const override {
     return {ingine::model::KvCacheMode::PerPass};

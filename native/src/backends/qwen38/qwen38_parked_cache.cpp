@@ -44,26 +44,40 @@ Qwen38ParkedCache::Qwen38ParkedCache(std::size_t vram_budget_bytes, std::size_t 
 Qwen38ParkedCache::~Qwen38ParkedCache() { clear(); }
 
 void Qwen38ParkedCache::free_entry_buffer(Qwen38ParkedEntry& e) noexcept {
-  if (!e.payload.ptr) return;
-  if (e.in_vram) {
-    if (alloc_.free_vram) alloc_.free_vram(e.payload.ptr);
-  } else {
-    if (alloc_.free_host) alloc_.free_host(e.payload.ptr);
+  if (e.payload.ptr) {
+    if (e.in_vram) {
+      if (alloc_.free_vram) alloc_.free_vram(e.payload.ptr);
+    } else {
+      if (alloc_.free_host) alloc_.free_host(e.payload.ptr);
+    }
+    e.payload.ptr = nullptr;
   }
-  e.payload.ptr = nullptr;
+  e.thermal.reset();
+}
+
+void Qwen38ParkedCache::release_thermal_accounting(Qwen38ParkedEntry& e) noexcept {
+  if (!e.is_thermal || !e.thermal.has_value()) return;
+  const std::uint64_t sb = e.thermal->store_ram_bytes;
+  const std::uint64_t cur = thermal_store_used_bytes_.load(std::memory_order_relaxed);
+  thermal_store_used_bytes_.store((cur >= sb) ? (cur - sb) : 0, std::memory_order_relaxed);
+  e.thermal->store_ram_bytes = 0;
 }
 
 void Qwen38ParkedCache::refresh_counts() noexcept {
   stats_.vram_entries = vram_entries_.size();
   stats_.host_entries = host_entries_.size();
   std::uint64_t roots = 0;
+  std::size_t thermals = 0;
   for (const auto& e : vram_entries_) {
     if (e.is_root_prefix) ++roots;
+    if (e.is_thermal) ++thermals;
   }
   for (const auto& e : host_entries_) {
     if (e.is_root_prefix) ++roots;
+    if (e.is_thermal) ++thermals;
   }
   stats_.root_entries = roots;
+  thermal_entries_count_ = thermals;
   stats_.vram_peak_bytes = std::max(stats_.vram_peak_bytes, stats_.vram_used_bytes);
   stats_.host_peak_bytes = std::max(stats_.host_peak_bytes, stats_.host_used_bytes);
 }
@@ -88,6 +102,7 @@ bool Qwen38ParkedCache::evict_one_host(int* evictions_out) {
   auto victim = pick_lru_victim(host_entries_);
   if (victim == host_entries_.end()) return false;
   const std::size_t bytes = static_cast<std::size_t>(victim->payload.total_bytes());
+  release_thermal_accounting(*victim);
   free_entry_buffer(*victim);
   host_entries_.erase(victim);
   stats_.host_used_bytes = (stats_.host_used_bytes >= bytes) ? (stats_.host_used_bytes - bytes) : 0;
@@ -135,6 +150,7 @@ bool Qwen38ParkedCache::evict_one_vram(bool allow_demote, bool pressure_release,
   }
 
   if (!demoted) {
+    release_thermal_accounting(moved);
     free_entry_buffer(moved);
     ++stats_.vram_evictions;
     if (evictions_out) ++(*evictions_out);
@@ -146,9 +162,9 @@ bool Qwen38ParkedCache::evict_one_vram(bool allow_demote, bool pressure_release,
 
 bool Qwen38ParkedCache::erase_exact_locked(const ingine::model::BackendStateIdentity& id,
                                            std::span<const std::int32_t> tokens,
-                                           std::span<const std::uint8_t> token_mask) noexcept {
+                                           std::span<const std::uint8_t> token_mask, bool is_thermal) noexcept {
   auto matches = [&](const Qwen38ParkedEntry& e) {
-    return e.tokens.size() == tokens.size() && e.token_mask.size() == token_mask.size() &&
+    return e.is_thermal == is_thermal && e.tokens.size() == tokens.size() && e.token_mask.size() == token_mask.size() &&
            e.identity.is_reusable_with(id) &&
            prefix_matches_opt_mask(e.tokens, e.token_mask, tokens, token_mask, tokens.size());
   };
@@ -156,6 +172,7 @@ bool Qwen38ParkedCache::erase_exact_locked(const ingine::model::BackendStateIden
   for (auto it = vram_entries_.begin(); it != vram_entries_.end();) {
     if (matches(*it)) {
       const std::size_t bytes = static_cast<std::size_t>(it->payload.total_bytes());
+      release_thermal_accounting(*it);
       free_entry_buffer(*it);
       it = vram_entries_.erase(it);
       stats_.vram_used_bytes = (stats_.vram_used_bytes >= bytes) ? (stats_.vram_used_bytes - bytes) : 0;
@@ -167,6 +184,7 @@ bool Qwen38ParkedCache::erase_exact_locked(const ingine::model::BackendStateIden
   for (auto it = host_entries_.begin(); it != host_entries_.end();) {
     if (matches(*it)) {
       const std::size_t bytes = static_cast<std::size_t>(it->payload.total_bytes());
+      release_thermal_accounting(*it);
       free_entry_buffer(*it);
       it = host_entries_.erase(it);
       stats_.host_used_bytes = (stats_.host_used_bytes >= bytes) ? (stats_.host_used_bytes - bytes) : 0;
@@ -184,7 +202,7 @@ bool Qwen38ParkedCache::contains_exact(const ingine::model::BackendStateIdentity
                                        std::span<const std::uint8_t> token_mask) const noexcept {
   if (!id.is_reusable_with(id) || tokens.empty()) return false;
   auto matches = [&](const Qwen38ParkedEntry& e) {
-    return e.tokens.size() == tokens.size() && e.token_mask.size() == token_mask.size() &&
+    return !e.is_thermal && e.tokens.size() == tokens.size() && e.token_mask.size() == token_mask.size() &&
            e.identity.is_reusable_with(id) &&
            prefix_matches_opt_mask(e.tokens, e.token_mask, tokens, token_mask, tokens.size());
   };
@@ -210,7 +228,7 @@ Qwen38ParkedLookup Qwen38ParkedCache::find_longest_prefix(const ingine::model::B
 
   auto scan = [&](std::list<Qwen38ParkedEntry>& tier, bool is_vram) {
     for (auto& e : tier) {
-      if (!e.payload.ptr) continue;
+      if (e.is_thermal || !e.payload.ptr) continue;
       const std::size_t n = e.tokens.size();
       if (n < min_len || n > prompt_ids.size()) continue;
       if (best != nullptr) {
@@ -235,6 +253,127 @@ Qwen38ParkedLookup Qwen38ParkedCache::find_longest_prefix(const ingine::model::B
     best->last_use_seq = ++use_seq_;
   }
   return Qwen38ParkedLookup{best, best_vram};
+}
+
+Qwen38ParkedLookup Qwen38ParkedCache::find_longest_thermal_prefix(
+    const ingine::model::BackendStateIdentity& query_id, std::span<const std::int32_t> ctx_ids,
+    std::span<const std::uint8_t> ctx_mask, int micro_page_tokens, int n_sinks, std::uint8_t rope_mode,
+    bool hadamard_h256_kv, int phys_cap, int exact_max_active_len, std::size_t min_len) noexcept {
+  if (!query_id.is_reusable_with(query_id) || ctx_ids.size() < min_len || phys_cap <= 0) {
+    return {};
+  }
+
+  Qwen38ParkedEntry* best = nullptr;
+  bool best_vram = false;
+
+  auto scan = [&](std::list<Qwen38ParkedEntry>& tier, bool is_vram) {
+    for (auto& e : tier) {
+      if (!e.payload.ptr) continue;
+      const std::size_t n = e.tokens.size();
+      if (n < min_len || n > ctx_ids.size()) continue;
+      if (e.is_thermal) {
+        if (!e.thermal.has_value() || !e.thermal->store_owner) continue;
+        const auto& snap = *e.thermal;
+        if (snap.micro_page_tokens != micro_page_tokens || snap.n_sinks != n_sinks || snap.rope_mode != rope_mode ||
+            snap.hadamard_h256_kv != hadamard_h256_kv) {
+          continue;
+        }
+        if (snap.active_len <= 0 || snap.active_len > phys_cap) continue;
+        if (n == ctx_ids.size() && snap.active_len > exact_max_active_len) continue;
+      } else {
+        // Dense->Thermal promotion: active dense slots [0..n) must fit physical VRAM (and exact cap if no streaming).
+        if (n > static_cast<std::size_t>(phys_cap)) continue;
+        if (n == ctx_ids.size() && n > static_cast<std::size_t>(exact_max_active_len)) continue;
+      }
+      if (best != nullptr) {
+        if (n < best->tokens.size()) continue;
+        if (n == best->tokens.size()) {
+          if (best->is_thermal && !e.is_thermal) continue;
+          if (best->is_thermal == e.is_thermal) {
+            if (best_vram && !is_vram) continue;
+            if (best_vram == is_vram && e.last_use_seq <= best->last_use_seq) continue;
+          }
+        }
+      }
+      if (!e.identity.is_reusable_with(query_id)) continue;
+      if (!prefix_matches_opt_mask(e.tokens, e.token_mask, ctx_ids, ctx_mask, n)) continue;
+      best = &e;
+      best_vram = is_vram;
+    }
+  };
+
+  scan(vram_entries_, true);
+  scan(host_entries_, false);
+  if (best != nullptr) {
+    best->last_use_seq = ++use_seq_;
+  }
+  return Qwen38ParkedLookup{best, best_vram};
+}
+
+std::shared_ptr<void> Qwen38ParkedCache::detach_thermal_store(const Qwen38ParkedEntry* entry_ptr) noexcept {
+  if (!entry_ptr) return nullptr;
+  auto detach_from = [&](std::list<Qwen38ParkedEntry>& tier, std::size_t& used_bytes) -> std::shared_ptr<void> {
+    for (auto it = tier.begin(); it != tier.end(); ++it) {
+      if (&(*it) != entry_ptr) continue;
+      if (!it->is_thermal || !it->thermal.has_value()) return nullptr;
+      std::shared_ptr<void> out = std::move(it->thermal->store_owner);
+      const std::size_t bytes = static_cast<std::size_t>(it->payload.total_bytes());
+      release_thermal_accounting(*it);
+      free_entry_buffer(*it);
+      tier.erase(it);
+      used_bytes = (used_bytes >= bytes) ? (used_bytes - bytes) : 0;
+      refresh_counts();
+      return out;
+    }
+    return nullptr;
+  };
+  if (auto out = detach_from(vram_entries_, stats_.vram_used_bytes)) return out;
+  return detach_from(host_entries_, stats_.host_used_bytes);
+}
+
+bool Qwen38ParkedCache::evict_one_thermal_store(int* evictions_out) noexcept {
+  auto pick = [&](bool allow_roots) -> std::pair<std::list<Qwen38ParkedEntry>*, std::list<Qwen38ParkedEntry>::iterator> {
+    std::list<Qwen38ParkedEntry>* best_tier = nullptr;
+    std::list<Qwen38ParkedEntry>::iterator best_it;
+    bool best_is_host = false;
+    auto consider = [&](std::list<Qwen38ParkedEntry>& tier, bool is_host) {
+      for (auto it = tier.begin(); it != tier.end(); ++it) {
+        if (!it->is_thermal) continue;
+        if (!allow_roots && it->is_root_prefix) continue;
+        if (best_tier == nullptr || it->last_use_seq < best_it->last_use_seq ||
+            (it->last_use_seq == best_it->last_use_seq && is_host && !best_is_host)) {
+          best_tier = &tier;
+          best_it = it;
+          best_is_host = is_host;
+        }
+      }
+    };
+    consider(host_entries_, true);
+    consider(vram_entries_, false);
+    return {best_tier, best_it};
+  };
+
+  auto [tier, it] = pick(/*allow_roots=*/false);
+  if (tier == nullptr) {
+    std::tie(tier, it) = pick(/*allow_roots=*/true);
+  }
+  if (tier == nullptr) return false;
+
+  const bool is_vram = (tier == &vram_entries_);
+  const std::size_t bytes = static_cast<std::size_t>(it->payload.total_bytes());
+  release_thermal_accounting(*it);
+  free_entry_buffer(*it);
+  tier->erase(it);
+  if (is_vram) {
+    stats_.vram_used_bytes = (stats_.vram_used_bytes >= bytes) ? (stats_.vram_used_bytes - bytes) : 0;
+    ++stats_.vram_evictions;
+  } else {
+    stats_.host_used_bytes = (stats_.host_used_bytes >= bytes) ? (stats_.host_used_bytes - bytes) : 0;
+    ++stats_.host_evictions;
+  }
+  if (evictions_out) ++(*evictions_out);
+  refresh_counts();
+  return true;
 }
 
 void* Qwen38ParkedCache::reserve_vram_buffer(std::size_t bytes, int* evictions_out) {
@@ -283,8 +422,32 @@ bool Qwen38ParkedCache::commit_entry(Qwen38ParkedEntry&& entry, int* evictions_o
     free_entry_buffer(entry);
     return false;
   }
-  // Remove any prior duplicate of the exact same (identity, tokens, token_mask).
-  erase_exact_locked(entry.identity, entry.tokens, entry.token_mask);
+  std::uint64_t thermal_bytes = 0;
+  if (entry.is_thermal) {
+    if (!entry.thermal.has_value() || !entry.thermal->store_owner || entry.thermal->active_len <= 0 ||
+        entry.thermal->logical_len != static_cast<std::int64_t>(entry.tokens.size())) {
+      free_entry_buffer(entry);
+      return false;
+    }
+    thermal_bytes = entry.thermal->store_ram_bytes;
+    if (thermal_store_budget_bytes_ > 0 && thermal_bytes > thermal_store_budget_bytes_) {
+      free_entry_buffer(entry);
+      return false;
+    }
+  }
+  // Remove any prior duplicate of the exact same (identity, tokens, token_mask, is_thermal).
+  erase_exact_locked(entry.identity, entry.tokens, entry.token_mask, entry.is_thermal);
+
+  if (entry.is_thermal && thermal_store_budget_bytes_ > 0) {
+    while (thermal_store_used_bytes_.load(std::memory_order_relaxed) + thermal_bytes > thermal_store_budget_bytes_ &&
+           thermal_entries_count_ > 0) {
+      if (!evict_one_thermal_store(evictions_out)) break;
+    }
+    if (thermal_store_used_bytes_.load(std::memory_order_relaxed) + thermal_bytes > thermal_store_budget_bytes_) {
+      free_entry_buffer(entry);
+      return false;
+    }
+  }
 
   entry.last_use_seq = ++use_seq_;
   if (entry.in_vram) {
@@ -301,6 +464,7 @@ bool Qwen38ParkedCache::commit_entry(Qwen38ParkedEntry&& entry, int* evictions_o
     }
     stats_.vram_used_bytes += bytes;
     stats_.d2d_park_bytes += bytes;
+    if (thermal_bytes > 0) thermal_store_used_bytes_.fetch_add(thermal_bytes, std::memory_order_relaxed);
     vram_entries_.push_back(std::move(entry));
   } else {
     if (bytes > host_budget_bytes_) {
@@ -316,6 +480,7 @@ bool Qwen38ParkedCache::commit_entry(Qwen38ParkedEntry&& entry, int* evictions_o
     }
     stats_.host_used_bytes += bytes;
     stats_.d2h_park_bytes += bytes;
+    if (thermal_bytes > 0) thermal_store_used_bytes_.fetch_add(thermal_bytes, std::memory_order_relaxed);
     host_entries_.push_back(std::move(entry));
   }
   refresh_counts();
@@ -349,6 +514,7 @@ void Qwen38ParkedCache::clear() noexcept {
   host_entries_.clear();
   stats_.vram_used_bytes = 0;
   stats_.host_used_bytes = 0;
+  thermal_store_used_bytes_.store(0, std::memory_order_relaxed);
   refresh_counts();
 }
 

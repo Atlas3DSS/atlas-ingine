@@ -14,10 +14,13 @@
 #include "ingine/model_backend.h"
 #include "ingine/prefix_cache.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -37,15 +40,33 @@ struct Qwen38ParkedPayload {
   }
 };
 
+// Optional Thermal KV streaming snapshot attached to a parked entry (logical prefix > active VRAM window).
+// `store_owner` holds a type-erased std::shared_ptr<DeepMetalMultiStore> so CPU-only builds need no CUDA/core link.
+struct Qwen38ThermalSnapshot {
+  int active_len = 0;
+  std::int64_t logical_len = 0;
+  int micro_page_tokens = 0;
+  int n_sinks = 0;
+  std::uint8_t rope_mode = 0;
+  bool hadamard_h256_kv = false;
+  std::vector<std::int64_t> slot_logical_pos;
+  std::vector<std::int64_t> slot_rope_pos;
+  std::vector<std::int32_t> slot_token_ids;
+  std::shared_ptr<void> store_owner;
+  std::uint64_t store_ram_bytes = 0;
+};
+
 struct Qwen38ParkedEntry {
   ingine::model::BackendStateIdentity identity;
   std::vector<std::int32_t> tokens;
   std::vector<std::uint8_t> token_mask;
   bool is_root_prefix = false;
+  bool is_thermal = false;
   bool has_tip_logits = false;
   int tip_logits_pos = -1;
   std::vector<float> tip_logits;
   Qwen38ParkedPayload payload;
+  std::optional<Qwen38ThermalSnapshot> thermal;
   bool in_vram = false;
   std::uint64_t last_use_seq = 0;
 };
@@ -75,13 +96,36 @@ class Qwen38ParkedCache {
 
   [[nodiscard]] std::size_t vram_budget_bytes() const noexcept { return vram_budget_bytes_; }
   [[nodiscard]] std::size_t host_budget_bytes() const noexcept { return host_budget_bytes_; }
+  [[nodiscard]] std::uint64_t thermal_store_budget_bytes() const noexcept { return thermal_store_budget_bytes_; }
+  [[nodiscard]] std::uint64_t thermal_store_used_bytes() const noexcept {
+    return thermal_store_used_bytes_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::size_t thermal_entries_count() const noexcept { return thermal_entries_count_; }
+  void set_thermal_store_budget(std::uint64_t budget_bytes) noexcept { thermal_store_budget_bytes_ = budget_bytes; }
   [[nodiscard]] bool enabled() const noexcept { return vram_budget_bytes_ > 0 || host_budget_bytes_ > 0; }
 
-  // Finds the longest fail-closed matching prefix (<= prompt_ids.size()) across Tier-0 VRAM and Tier-1 Host.
-  // Prefers longer match; ties prefer Tier-0 VRAM, then most-recently-used. Updates LRU order on hit.
+  // Finds the longest fail-closed matching dense prefix (<= prompt_ids.size()) across Tier-0 VRAM and Tier-1 Host.
+  // Skips Thermal KV snapshots. Prefers longer match; ties prefer Tier-0 VRAM, then MRU. Updates LRU on hit.
   Qwen38ParkedLookup find_longest_prefix(const ingine::model::BackendStateIdentity& query_id,
                                          std::span<const std::int32_t> prompt_ids,
                                          std::span<const std::uint8_t> token_mask, std::size_t min_len = 1) noexcept;
+
+  // Finds the longest fail-closed matching prefix (<= ctx_ids.size()) usable to resume Thermal KV streaming.
+  // Matches compatible Thermal snapshots (exact micro_page/n_sinks/rope_mode/hadamard_h256_kv & active_len bounds)
+  // as well as Dense checkpoints eligible for lossless Dense->Thermal promotion. Updates LRU on hit.
+  Qwen38ParkedLookup find_longest_thermal_prefix(const ingine::model::BackendStateIdentity& query_id,
+                                                 std::span<const std::int32_t> ctx_ids,
+                                                 std::span<const std::uint8_t> ctx_mask, int micro_page_tokens,
+                                                 int n_sinks, std::uint8_t rope_mode, bool hadamard_h256_kv,
+                                                 int phys_cap, int exact_max_active_len,
+                                                 std::size_t min_len = 1) noexcept;
+
+  // Detaches the type-erased cold store from a matched Thermal entry and immediately frees its superseded active
+  // payload + removes the entry from the cache (zero-copy in-place conversation extension with no ancestor bloat).
+  std::shared_ptr<void> detach_thermal_store(const Qwen38ParkedEntry* entry_ptr) noexcept;
+
+  // Evicts the least-recently-used Thermal entry (freeing both active payload and cold store). Returns true if freed.
+  bool evict_one_thermal_store(int* evictions_out = nullptr) noexcept;
 
   // Checks if an exact (identity, tokens, token_mask) checkpoint is already parked in either tier.
   [[nodiscard]] bool contains_exact(const ingine::model::BackendStateIdentity& id,
@@ -127,8 +171,9 @@ class Qwen38ParkedCache {
 
  private:
   void free_entry_buffer(Qwen38ParkedEntry& e) noexcept;
+  void release_thermal_accounting(Qwen38ParkedEntry& e) noexcept;
   bool erase_exact_locked(const ingine::model::BackendStateIdentity& id, std::span<const std::int32_t> tokens,
-                          std::span<const std::uint8_t> token_mask) noexcept;
+                          std::span<const std::uint8_t> token_mask, bool is_thermal) noexcept;
   std::list<Qwen38ParkedEntry>::iterator pick_lru_victim(std::list<Qwen38ParkedEntry>& tier) noexcept;
   bool evict_one_vram(bool allow_demote, bool pressure_release, int* evictions_out);
   bool evict_one_host(int* evictions_out);
@@ -136,6 +181,9 @@ class Qwen38ParkedCache {
 
   std::size_t vram_budget_bytes_ = 0;
   std::size_t host_budget_bytes_ = 0;
+  std::uint64_t thermal_store_budget_bytes_ = 0;
+  std::atomic<std::uint64_t> thermal_store_used_bytes_{0};
+  std::size_t thermal_entries_count_ = 0;
   Qwen38ParkedAllocator alloc_;
   std::list<Qwen38ParkedEntry> vram_entries_;
   std::list<Qwen38ParkedEntry> host_entries_;

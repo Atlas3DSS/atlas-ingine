@@ -840,8 +840,12 @@ int main(int argc, char** argv) {
         if (park_mb < -1 || park_host_mb < 0) {
           throw std::invalid_argument("qwen38-dense requires --park-mb >= -1 and --park-host-mb >= 0");
         }
-        if (strict_dense && (kv_q4 || vram_max_tokens > 0 || kv_vram_mb > 0)) {
+        if (strict_dense && (kv_q4 || vram_max_tokens > 0 || vram_target_tokens > 0 || kv_vram_mb > 0 ||
+                             ram_q4_cap_gib > 0)) {
           throw std::invalid_argument("qwen38-dense --strict-dense cannot be combined with --kv-q4 / Thermal KV options");
+        }
+        if (!nvme_spill_file.empty()) {
+          throw std::invalid_argument("qwen38-dense does not yet support --nvme-spill-file");
         }
         if (vram_max_tokens > 0 && vram_target_tokens >= vram_max_tokens) {
           throw std::invalid_argument("qwen38-dense requires --vram-target-tokens < --vram-max-tokens");
@@ -857,6 +861,11 @@ int main(int argc, char** argv) {
         if (fake_ctx > 5242880 || (strict_dense && fake_ctx > native_ctx)) {
           throw std::invalid_argument("qwen38-dense --max-ctx exceeds supported limit");
         }
+        const bool fake_thermal =
+            !strict_dense && (kv_q4 || vram_max_tokens > 0 || vram_target_tokens > 0 || kv_vram_mb > 0 ||
+                              ram_q4_cap_gib > 0 || fake_ctx > native_ctx);
+        const int fake_dense_ctx =
+            fake_thermal ? std::min(fake_ctx, (vram_max_tokens > 0 ? vram_max_tokens : 24576)) : fake_ctx;
         auto qfake = std::make_unique<ingine::engine::FakeGenerator>(
             fmt.tokenizer(), "Qwen3.8-27B-NVFP4-fake", fake_ctx,
             ingine::engine::FakeGenerator::Responder{}, fake_delay, /*loop_passes=*/1,
@@ -866,6 +875,9 @@ int main(int argc, char** argv) {
         qfake->set_supports_images(false);
         qfake->set_embedding_dim(5120);
         qfake->set_num_tap_layers(64);
+        if (fake_thermal) {
+          qfake->configure_elastic_kv(true, fake_dense_ctx, fake_ctx);
+        }
         if (!platos_key.empty()) qfake->load_platos_key(platos_key, platos_key_metadata);
         generator = std::move(qfake);
       } else if (is_deepseek) {
