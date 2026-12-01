@@ -214,7 +214,7 @@ int main() {
       f << s << "\n";
     };
 
-    // Case A: root has NO memory.max (like real cgroup2 root on devbox), leaf sets 4 GiB max / 1 GiB cur -> 3 GiB.
+    // Case A: root has NO memory.max (like real cgroup2 root on workstation), leaf sets 4 GiB max / 1 GiB cur -> 3 GiB.
     write_txt(leaf / "memory.max", std::to_string(4ULL << 30));
     write_txt(leaf / "memory.current", std::to_string(1ULL << 30));
     auto rem_leaf = detect_cgroup_available_ram_bytes_from(proc_cg.string(), root.string());

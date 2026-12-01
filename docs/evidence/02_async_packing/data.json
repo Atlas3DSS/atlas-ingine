@@ -5,7 +5,7 @@
   "sources": [
     {
       "id": "S1",
-      "path": "<job-logs>/job-1129075207-7f9c4e.log",
+      "path": "<job-logs>/[job-id].log",
       "sha256": "eed8c221267b7f209301561b168b97dd8da5e5607d2691c060662cdbc2467b8d",
       "attestation": "att-18df6f44",
       "what": "Parity and unit suite job log",
@@ -29,7 +29,7 @@
     },
     {
       "id": "S4",
-      "path": "<job-logs>/job-1129075357-608ef5.log",
+      "path": "<job-logs>/[job-id].log",
       "sha256": "5e8f4897348e2af569664e91e2eeb682fa6f09cad5421de800ce3325a9e6a5b0",
       "attestation": null,
       "what": "Job log of the async eval run",
@@ -37,7 +37,7 @@
     },
     {
       "id": "S5",
-      "path": "<job-logs>/job-1129075052-be8007.log",
+      "path": "<job-logs>/[job-id].log",
       "sha256": "9126fc0179b05946b6e40a5260654384ceb30bb72e9e236325d20c7e7f9ff5c6",
       "attestation": null,
       "what": "Earlier parity job attempt, exit 1",
@@ -85,7 +85,7 @@
     },
     {
       "id": "S11",
-      "path": "<job-logs>/job-1129084804-2417b3.log",
+      "path": "<job-logs>/[job-id].log",
       "sha256": "cdfe08b426d0258cf8d645297d28ec8b995a3e00e4e7ca54dbe0fe69e559e668",
       "attestation": null,
       "what": "Job log of the async retry",
@@ -109,7 +109,7 @@
     },
     {
       "id": "S14",
-      "path": "<job-logs>/job-1129100300-bf217c.log",
+      "path": "<job-logs>/[job-id].log",
       "sha256": "43a5a7c0b236e4ae1a2d2e1c1a811b7db47120fe8a51f313211a639b11c842c8",
       "attestation": null,
       "what": "Job log of the paired eval",
@@ -5972,8 +5972,8 @@
       "used": "0-ULP bit-exact, 6 compactions, 18 pages"
     },
     {
-      "brief": "one parity job (job-1129075207-7f9c4e)",
-      "source": "an earlier attempt job-1129075052-be8007 exited 1/FAILURE on 'check failed: stats_sync.compactions >= 5' (S5 line 96)",
+      "brief": "one parity job ([job-id])",
+      "source": "an earlier attempt [job-id] exited 1/FAILURE on 'check failed: stats_sync.compactions >= 5' (S5 line 96)",
       "used": "both recorded"
     },
     {
@@ -6112,7 +6112,7 @@
       "used": "att-d9b9dd9d as given"
     },
     {
-      "brief": "pair job job-1129100300-bf217c: exit 0",
+      "brief": "pair job [job-id]: exit 0",
       "source": "S14 ends with 'eval_thermal_kv_qwen38 --mode dev-984-suite: DONE' (line 119); 0 lines record an exit status; 16 lines match the failure pattern, all '[TASK FAIL]' lines of the short-task part",
       "used": "M264, M265, M266"
     }

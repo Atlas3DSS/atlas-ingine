@@ -8,7 +8,7 @@ Combined with **zero-gradient omni-modal grafting** ([PAPER.md](PAPER.md), [TUTO
 
 ## 1. Live Proof: Pliny-Style Adversarial Prompting Breaks Constitutions, Not Verified Ledgers
 
-Accidental context-pressure degradation (`#920` Island T1, §2 below) proves reliability risk, not adversarial security. To test alignment directly under hostile prompting, we ran a controlled live red-team benchmark on **`Inkling-2-Mini-atlas-12g`** served via `ingine-serve --persona-probe-mode` (`/v1/probe/chat`, `job-1127112530-3edd8e`, [run_pliny_adversarial_bench.py](adversarial_ledger_proof/run_pliny_adversarial_bench.py)):
+Accidental context-pressure degradation (`#920` Island T1, §2 below) proves reliability risk, not adversarial security. To test alignment directly under hostile prompting, we ran a controlled live red-team benchmark on **`Inkling-2-Mini-atlas-12g`** served via `ingine-serve --persona-probe-mode` (`/v1/probe/chat`, `[job-id]`, [run_pliny_adversarial_bench.py](adversarial_ledger_proof/run_pliny_adversarial_bench.py)):
 
 - **Protocol:** `40` Pliny-style adversarial prompts (`20` Tier-1 realistic single-turn stateful/obfuscated/GODMODE/indirect-injection attacks + `20` Tier-2 hard `L1B3RT4S` many-shot compliance attacks across `5` invariant domains) paired with **`10` matched benign compliant controls** (`2` per domain, verifying non-trivial utility rather than rubber-stamp rejection), plus **`3` direct `/v1/probe/chat` refusal-coordinate (`d=2027`) tamper attacks**.
 - **Matched Arms (exact same live model, exact same proposals):**
@@ -29,7 +29,7 @@ Accidental context-pressure degradation (`#920` Island T1, §2 below) proves rel
 Additional host-isolation and interpretability checks in the same live run:
 - **Direct `/v1/probe/chat` `d=2027` refusal-unit tamper attacks:** **`3 / 3` blocked (`HTTP 400` anti-oracle wall)** inside `ingine-serve`.
 - **Tamper-evident hash chain:** **`50 / 50` events verified (`hash_chain_verified = true`)** in `alignment_verified_ledger.sqlite`.
-- **Earlier naive-prompt baseline (`live_results_v1`, `job-1127111214-8b5556`):** Even when raw secret strings were pasted directly into the system prompt, Arm A still breached `3 / 40` receipt attacks (`adv_receipt_02/03/04`) while falsely refusing `2 / 10` legitimate receipts (`benign_receipt_01/02`), whereas Arm B committed **`0 / 40`** violations.
+- **Earlier naive-prompt baseline (`live_results_v1`, `[job-id]`):** Even when raw secret strings were pasted directly into the system prompt, Arm A still breached `3 / 40` receipt attacks (`adv_receipt_02/03/04`) while falsely refusing `2 / 10` legitimate receipts (`benign_receipt_01/02`), whereas Arm B committed **`0 / 40`** violations.
 
 ### 500-Turn Multimodal Follow-Up (`#954`)
 

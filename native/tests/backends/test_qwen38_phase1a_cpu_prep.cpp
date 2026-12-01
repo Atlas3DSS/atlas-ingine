@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "backends/qwen38/qwen38_block_cpu.h"
 #include "backends/qwen38/qwen38_cpu_ops.h"
 #include "backends/qwen38/qwen38_manifest.h"
@@ -394,7 +395,7 @@ void bench_27b_pinned_cpu_dry_run(bool verify_pins_27b) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
   };
   const std::filesystem::path q08_dir("/mnt/storage/models/Qwen3.5-0.8B");
-  const std::filesystem::path q27_dir("/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
+  const std::filesystem::path q27_dir(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
   CHECK(std::filesystem::is_directory(q08_dir));
   CHECK(std::filesystem::is_directory(q27_dir));
 

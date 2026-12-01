@@ -3,25 +3,25 @@
   "work_item": "#833",
   "status": "phase0_frozen_plan",
   "base_branch": {
-    "repo": "/home/orwel/dev_genius/engines/atlas-ingine",
-    "worktree": "/home/orwel/dev_genius/engines/atlas-ingine-deepseek",
+    "repo": "~/dev_genius/engines/atlas-ingine",
+    "worktree": "~/dev_genius/engines/atlas-ingine-deepseek",
     "branch": "feat/backend-deepseek-v41",
     "base_commit": "5e9b41d59f860b5e020b9aa64bc489304218b924"
   },
   "reference_baseline": {
     "handoff_md": {
-      "path": "/home/orwel/dev_genius/experiments/dsv41-quincy/HANDOFF.md",
+      "path": "~/dev_genius/experiments/dsv41-quincy/HANDOFF.md",
       "bytes": 13117,
       "sha256": "92b360a0666cbff536df70c847afebb189ae0012d5bd1c9eceed83bc4ccffaa8"
     },
     "prompts_jsonl": {
-      "path": "/home/orwel/dev_genius/experiments/dsv41-quincy/quality/prompts.jsonl",
+      "path": "~/dev_genius/experiments/dsv41-quincy/quality/prompts.jsonl",
       "bytes": 8067,
       "sha256": "cb26e54ec9c2da48583b2d305ad02bffa07fb853c782c81f30df5864cf44e6dc",
       "count": 30
     },
     "answers_q8_jsonl": {
-      "path": "/home/orwel/dev_genius/experiments/dsv41-quincy/quality/answers-Q8.jsonl",
+      "path": "~/dev_genius/experiments/dsv41-quincy/quality/answers-Q8.jsonl",
       "bytes": 129724,
       "sha256": "e5952192b86f4042025a43653e14706daa0bd6a8ce88b663e3d32d676f17b471",
       "count": 30,
@@ -52,17 +52,17 @@
   },
   "reference_engines": {
     "llama_cpp_dsv41": {
-      "path": "/home/orwel/dev_genius/engines/llama.cpp-dsv41",
+      "path": "~/dev_genius/engines/llama.cpp-dsv41",
       "branch": "dsv41-fleet",
       "commit": "cbd3e85c6c96ee1e375084f67a358c599d70bd59"
     },
     "llama_cpp_dsv41_mtp": {
-      "path": "/home/orwel/dev_genius/engines/llama.cpp-dsv41-mtp",
+      "path": "~/dev_genius/engines/llama.cpp-dsv41-mtp",
       "branch": "dsv41-mtp",
       "commit": "701fc434d5c1b2c284582d3c81718941a4738651"
     },
     "llama_cpp_pr30817": {
-      "path": "/home/orwel/dev_genius/engines/llama.cpp-pr30817",
+      "path": "~/dev_genius/engines/llama.cpp-pr30817",
       "commit": "b72050d03ae14bb3cb5138ecefab3f3f65157d31"
     }
   },
@@ -104,7 +104,7 @@
   "checkpoints": {
     "primary": {
       "id": "DeepSeek-V4.1-Flash-1017-Q8_0 (mrfakename)",
-      "dir": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0",
+      "dir": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0",
       "schema": "A (deepseek41.engram.*)",
       "shard_count": 10,
       "tensor_count": 1046,
@@ -124,70 +124,70 @@
       "shards": [
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00001-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00001-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00001-of-00010.gguf",
           "bytes": 43322444352,
           "is_symlink": false,
           "sha256": "1344d6af67cad84abe93da0f454a6bfa8aef3ec0022f71906e9edb40f23812b3"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00002-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00002-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00002-of-00010.gguf",
           "bytes": 43316676000,
           "is_symlink": false,
           "sha256": "b93249203c3bde33d7738a50ab976879514d49f5b9c3564f6270dee54142418f"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00003-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00003-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00003-of-00010.gguf",
           "bytes": 43316676032,
           "is_symlink": false,
           "sha256": "96e5fe684c77232b39bea4ca5e9d49fc0fb2082ea2bde93b5a9a08a4a6363284"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00004-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00004-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00004-of-00010.gguf",
           "bytes": 43316676032,
           "is_symlink": false,
           "sha256": "0a529b1909a0693f3b6c58804424ce27d190d616f19f7c45a3ad62533e943b7c"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00005-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00005-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00005-of-00010.gguf",
           "bytes": 43316676032,
           "is_symlink": false,
           "sha256": "812b6f08b3b87c20ea2a7e6f8afc946b6b99471404bcb172dd943f7a82ade95d"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00006-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00006-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00006-of-00010.gguf",
           "bytes": 43316676032,
           "is_symlink": false,
           "sha256": "ee1ba2a0d5b7f89e1e70929f4773bf8e19310a66dfa270af3269711cd5f2c51f"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00007-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00007-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00007-of-00010.gguf",
           "bytes": 28877784064,
           "is_symlink": false,
           "sha256": "89c73265da70f074b0c7ddcbdf86f151cb27d2258ad2dee99c28263d40ca0612"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00008-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00008-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00008-of-00010.gguf",
           "bytes": 104449677888,
           "is_symlink": false,
           "sha256": "096b13ad2b1875e043053d68cf4cd2cc1f54f4f5df9b07629c4f90be7b776559"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00009-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00009-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00009-of-00010.gguf",
           "bytes": 104452537696,
           "is_symlink": false,
           "sha256": "cdcd2cdd1657cd60354fdb63dc899731665448ed53229dfdd32dd2ca1d517945"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-Q8_0-00010-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00010-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00010-of-00010.gguf",
           "bytes": 10268402880,
           "is_symlink": false,
           "sha256": "cb9325b45fc4c585caa83c24f2f6985b7a872ec0546e4fe5af98456631d0c33c"
@@ -269,7 +269,7 @@
     },
     "compatibility_variant_iq2": {
       "id": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram (acrogenesis)",
-      "dir": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS",
+      "dir": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS",
       "schema": "A (deepseek41.engram.*)",
       "shard_count": 10,
       "tensor_count": 1046,
@@ -278,56 +278,56 @@
       "shards": [
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00001-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00001-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00001-of-00010.gguf",
           "bytes": 21027092128,
           "is_symlink": false,
           "sha256": "5eeb4867ffa53d23210395cc9f69423769a27fdcf3fc7dcadaab74c435aa01b7"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00002-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00002-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00002-of-00010.gguf",
           "bytes": 21021328800,
           "is_symlink": false,
           "sha256": "03f9d07360b343ad7ce35bea591ac627dfe223d99c82bd4af49a2260d70f3820"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00003-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00003-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00003-of-00010.gguf",
           "bytes": 21021328832,
           "is_symlink": false,
           "sha256": "621859c563fec81156e1898ca77c9967263d0a3af0b6b344cb16ae227510ca8d"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00004-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00004-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00004-of-00010.gguf",
           "bytes": 21021328832,
           "is_symlink": false,
           "sha256": "5ab7bdbe5ec949630094fe9e7a22a8039df3c160820a538a0d8493c4f92a4e58"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00005-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00005-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00005-of-00010.gguf",
           "bytes": 21021328832,
           "is_symlink": false,
           "sha256": "8a0c65d6bb76625c342cf62a95d74e7ca266282376ccb07aeeb1ec6004ba6306"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00006-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00006-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00006-of-00010.gguf",
           "bytes": 21021328832,
           "is_symlink": false,
           "sha256": "7eede4801336ac5700fe226b2b6d21907412f05c5803d91c63d8ac7c44bac4a2"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00007-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00007-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00007-of-00010.gguf",
           "bytes": 14014219264,
           "is_symlink": false,
           "sha256": "c4a96e9547e88f113e3184a470e2041687f4e9f9a64a7b03185c3a74cd4556fb"
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00008-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00008-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00008-of-00010.gguf",
           "bytes": 104449677888,
           "is_symlink": true,
           "symlink_target": "/mnt/storage/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00008-of-00010.gguf",
@@ -335,7 +335,7 @@
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00009-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00009-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00009-of-00010.gguf",
           "bytes": 104452537696,
           "is_symlink": true,
           "symlink_target": "/mnt/storage/models/gguf/dsv41/mrfakename-Q8_0/DeepSeek-V4.1-Flash-1017-Q8_0-00009-of-00010.gguf",
@@ -343,7 +343,7 @@
         },
         {
           "file": "DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00010-of-00010.gguf",
-          "path": "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00010-of-00010.gguf",
+          "path": "~/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS/DeepSeek-V4.1-Flash-1017-IQ2_XXS-Experts-Q8-Dense-Engram-00010-of-00010.gguf",
           "bytes": 10268402880,
           "is_symlink": false,
           "sha256": "cb9325b45fc4c585caa83c24f2f6985b7a872ec0546e4fe5af98456631d0c33c"
@@ -364,7 +364,7 @@
     },
     "optional_phase4_mtp_draft": {
       "id": "DeepSeek-V4.1-Flash-1017-MTP-Q8_0 (DSpark dflash)",
-      "path": "/home/orwel/dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf",
+      "path": "~/dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf",
       "arch": "dflash",
       "shard_count": 1,
       "tensor_count": 78,

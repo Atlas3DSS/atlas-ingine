@@ -2,9 +2,9 @@
 
 - **Work item**: `#833` (P3 -> **DOING**, unblocked by owner 2026-11-25 for Phase 1 CUDA kernel/Gate 1 implementation + Vast.ai qualification; `#849` elastic quant packs added)
 - **Agent / Project**: `ds-integration` on project `chemistry`
-- **Isolated worktree / Branch**: `/home/orwel/dev_genius/engines/atlas-ingine-deepseek` on `feat/backend-deepseek-v41` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
+- **Isolated worktree / Branch**: `~/engines/atlas-ingine-deepseek` on `feat/backend-deepseek-v41` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
 - **Machine-readable pin manifest**: [`results/deepseek_v41_phase0_pins.json`](../results/deepseek_v41_phase0_pins.json)
-- **Phase 0 status**: Signed off by `astartes-maxima` across loader/Engram (`att-71b2e1fb` at `4a516306`), `#821` adoption (`6c95458`), and all host-adapter follow-ups (`att-2b708dd0` at `94ce39d`, reporting `DeepSeekSession::state_bytes()` and `ResidencyReport::host_ram_bytes` accurately as **retained session-buffer capacity** reflecting `std::vector` allocation growth). Shared `#821` CPU `ModelBackend` contract (`b4b7b76a`, `att-22aee74a`) remains frozen with 0-byte diff. Keep `main` and Devbox PRO 6000 untouched.
+- **Phase 0 status**: Signed off by `astartes-maxima` across loader/Engram (`att-71b2e1fb` at `4a516306`), `#821` adoption (`6c95458`), and all host-adapter follow-ups (`att-2b708dd0` at `94ce39d`, reporting `DeepSeekSession::state_bytes()` and `ResidencyReport::host_ram_bytes` accurately as **retained session-buffer capacity** reflecting `std::vector` allocation growth). Shared `#821` CPU `ModelBackend` contract (`b4b7b76a`, `att-22aee74a`) remains frozen with 0-byte diff. Keep `main` and workstation PRO 6000 untouched.
 
 ---
 
@@ -33,8 +33,8 @@ Alongside the native DeepSeek-V4.1-Flash-1017 CUDA backend, `#833` includes nati
 ## 1. Preserved Reference & Pinned Checkpoints
 
 ### 1.1 Known-Good Behavioral Anchor (`answers-Q8.jsonl`)
-- **Handoff & corpus**: `/home/orwel/dev_genius/experiments/dsv41-quincy/HANDOFF.md` (`sha256: 92b360a0...`) and `quality/prompts.jsonl` (`sha256: cb26e54e...`, 30 prompts: `p01..p10` polymer, `p11..p20` labtech, `c01..c10` coding).
-- **Clean non-speculative greedy baseline**: `/home/orwel/dev_genius/experiments/dsv41-quincy/quality/answers-Q8.jsonl` (`sha256: e5952192...`), generated during Run 8h on `llama.cpp-dsv41` (`cbd3e85c6c96ee1e375084f67a358c599d70bd59`, `mrfakename-Q8_0` pack) with `--no-think`, `temperature = 0.0`, `max_tokens = 1200`, speculation **off**:
+- **Handoff & corpus**: `~/experiments/dsv41-quincy/HANDOFF.md` (`sha256: 92b360a0...`) and `quality/prompts.jsonl` (`sha256: cb26e54e...`, 30 prompts: `p01..p10` polymer, `p11..p20` labtech, `c01..c10` coding).
+- **Clean non-speculative greedy baseline**: `~/experiments/dsv41-quincy/quality/answers-Q8.jsonl` (`sha256: e5952192...`), generated during Run 8h on `llama.cpp-dsv41` (`cbd3e85c6c96ee1e375084f67a358c599d70bd59`, `mrfakename-Q8_0` pack) with `--no-think`, `temperature = 0.0`, `max_tokens = 1200`, speculation **off**:
   - 30 completions: `finish_reason = "stop"` (22) and `"length"` capped at 1200 tokens (8: `p07, p09, p10, p11, p17, p18, c03, c06`).
   - `prompt_n = 32..78`, `predicted_n = 257..1200`, observed `5.69..9.13 tok/s`.
   - MTP-SWEEP legs (`llama.cpp-dsv41-mtp`, `701fc434`) stay excluded from base-decode parity per `HANDOFF.md` (draft alters near-tie greedy continuations after 82–256 chars in Run 13).
@@ -43,11 +43,11 @@ Alongside the native DeepSeek-V4.1-Flash-1017 CUDA backend, `#833` includes nati
 
 | Role | Pack / Path | Schema | Shards / Tensors | Footprint Breakdown |
 |---|---|---|---:|---|
-| **Primary Baseline** | `mrfakename-Q8_0`<br>`/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0` | Schema A (`deepseek41.engram.*`) | 10 shards / 1,046 | **507.95 GB** total tensor data (`208.90 GB` Q8_0 Engram shards 8–9 + `288.78 GB` MXFP4 routed experts + `10.27 GB` Q8_0/BF16/F32 dense backbone) |
-| **Compat Variant B (Schema B + Mixed Quant)** | `Mix-256G` (`abliterated`)<br>`/mnt/storage/models/Mix-256G` | Schema B (`deepseek41.ple.*` concatenated PLE + explicit source layers) | 7 shards / 1,043 | **346.37 GB** total tensor data (`110.60 GB` IQ4_NL `per_layer_token_embd` + `228.01 GB` mixed MXFP4/IQ3_XXS/IQ3_S/IQ2_S experts + `7.76 GB` Q8_0/Q6_K/Q5_K/F32/BF16 dense) |
-| **Compat Variant A (Small-VRAM Footprint)** | `acrogenesis-IQ2_XXS`<br>`/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS` | Schema A (`deepseek41.engram.*`) | 10 shards / 1,046 | **359.31 GB** total tensor data (`208.90 GB` shared Q8_0 Engram symlinks + `140.14 GB` IQ2_XXS experts + `10.27 GB` Q8_0/BF16/F32 dense) |
+| **Primary Baseline** | `mrfakename-Q8_0`<br>`~/models/gguf/dsv41/mrfakename-Q8_0` | Schema A (`deepseek41.engram.*`) | 10 shards / 1,046 | **507.95 GB** total tensor data (`208.90 GB` Q8_0 Engram shards 8–9 + `288.78 GB` MXFP4 routed experts + `10.27 GB` Q8_0/BF16/F32 dense backbone) |
+| **Compat Variant B (Schema B + Mixed Quant)** | `Mix-256G` (`abliterated`)<br>`[local-disk]/models/Mix-256G` | Schema B (`deepseek41.ple.*` concatenated PLE + explicit source layers) | 7 shards / 1,043 | **346.37 GB** total tensor data (`110.60 GB` IQ4_NL `per_layer_token_embd` + `228.01 GB` mixed MXFP4/IQ3_XXS/IQ3_S/IQ2_S experts + `7.76 GB` Q8_0/Q6_K/Q5_K/F32/BF16 dense) |
+| **Compat Variant A (Small-VRAM Footprint)** | `acrogenesis-IQ2_XXS`<br>`~/models/gguf/dsv41/acrogenesis-IQ2_XXS` | Schema A (`deepseek41.engram.*`) | 10 shards / 1,046 | **359.31 GB** total tensor data (`208.90 GB` shared Q8_0 Engram symlinks + `140.14 GB` IQ2_XXS experts + `10.27 GB` Q8_0/BF16/F32 dense) |
 | **Phase 4 Draft (Optional)** | `DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf` | `arch = dflash` | 1 shard / 78 | **7.97 GB** (3 MTP layers, `dspark_block_size = 5`, `128` MXFP4 experts/top-`3`) |
-| **HF Config / Tokenizer / Encoding** | `/mnt/storage/models/DeepSeek-V4.1-Flash-1017` | HF `deepseek_v41` | metadata + partial shards 44–46 | Pinned `config.json` (`8be45ce0...`), `tokenizer.json` (`c90dfa01...`), `tokenizer_config.json` (`6ac8c8dc...`), `encoding/encoding.py` (`13231c59...`), `inference/{engram,model}.py` |
+| **HF Config / Tokenizer / Encoding** | `[local-disk]/models/DeepSeek-V4.1-Flash-1017` | HF `deepseek_v41` | metadata + partial shards 44–46 | Pinned `config.json` (`8be45ce0...`), `tokenizer.json` (`c90dfa01...`), `tokenizer_config.json` (`6ac8c8dc...`), `encoding/encoding.py` (`13231c59...`), `inference/{engram,model}.py` |
 
 Exact per-shard file metadata, Mix-256G `.verified.json` hashes, IQ2 `SHA256SUMS`, and golden SHA-256 pins are frozen in [`results/deepseek_v41_phase0_pins.json`](../results/deepseek_v41_phase0_pins.json).
 
@@ -102,7 +102,7 @@ Implemented and oracle-tested on CPU in `native/src/model/deepseek/`:
 
 ## 4. Memory Placement, Execution Topology & Telemetry Plan
 
-Designed for 1x **RTX PRO 6000 96 GB VRAM** + **512+ GB Host RAM** + **NVMe**, plus Devbox-vs-Cloud flexibility:
+Designed for 1x **RTX PRO 6000 96 GB VRAM** + **512+ GB Host RAM** + **NVMe**, plus workstation-vs-Cloud flexibility:
 
 1. **Tier 0 — Device VRAM (~10.27 GB fixed dense + KV + hot expert cache)**:
    - Always resident on GPU: embeddings (`token_embd` + `output`), all 40 layers' attention/MLA/CSA/indexer weights, routers, shared experts, Hyper-Connections & norms (`10.27 GB` in Q8_0/IQ2, `~7.76 GB` in Mix-256G), plus dual CSA KV cache + indexer cache + workspace (`~6–16 GB` depending on context).
@@ -126,11 +126,11 @@ Every benchmark / validation run reports:
 ## 5. Cloud & Queue Execution Policy + Staged Gates
 
 ### 5.1 Queue & Cloud GPU Discipline
-- **Local queue**: Devbox PRO 6000 stays strictly locked to `#826 -> #827 -> #829 -> #838 -> #835 -> #821 -> ...`; do NOT touch Devbox PRO 6000 or `main`.
+- **Local queue**: workstation PRO 6000 stays strictly locked to `#826 -> #827 -> #829 -> #838 -> #835 -> #821 -> ...`; do NOT touch workstation PRO 6000 or `main`.
 - **Cloud qualification order (owner policy + 2026-11-25 Vast.ai Phase 1 unblock)**:
-  1. Check Google Cloud (`/home/orwel/.local/bin/gcloud`, project `gen-lang-client-0170916850`) **FIRST** before spending Vast.ai cash (`astartes-maxima` previously observed `GPUS_ALL_REGIONS limit 0`; re-verify quota before renting).
+  1. Check Google Cloud (`~/.local/bin/gcloud`, project `gen-lang-client-0170916850`) **FIRST** before spending Vast.ai cash (`astartes-maxima` previously observed `GPUS_ALL_REGIONS limit 0`; re-verify quota before renting).
   2. With GCP quota at 0 and owner explicit authorization on 2026-11-25 moving `#833` to `DOING`, `#833` is pre-authorized for up to **`USD 4.00` total** on Vast.ai (verified `amd64` GPU; shared team balance `USD 20.91`, `0/2` auto-refills used, `USD 5.00`/refill, team-wide hard cap `<= 2x` refills before owner `GO/NO-GO`), **strictly AFTER `astartes-maxima` clears the pinned Gate 1 SHA, exact command, placement, and runtime bound**.
-  3. Target SKU for Gate 1: single verified `amd64` GPU (`sm_86`/`sm_89`/`sm_120a`, `>= 16 GB` VRAM, `< 5 GiB` peak VRAM, `<= 16 GiB` host RAM) using self-contained Open-FD SHA-256 verified real slices (`deepseek_extract_gate1_slice`, `2.75 GiB` total across `mrfakename`/`Mix-256G`/`acrogenesis`), so no 507 GB download is needed for Gate 1 block parity. Target SKU for Phase 2/3 full model runs: `>= 96 GB` VRAM + `>= 384 GB` RAM NVMe for `mrfakename-Q8_0` (`<= 48 GB` / `2x` GPU for `IQ2_XXS` / `Mix-256G` legs). Rsync all evidence back to Devbox, destroy the instance **immediately** on finish (`USD 0.00/hr` idle), and report instance ID + start/end balance to `inkling-agent`.
+  3. Target SKU for Gate 1: single verified `amd64` GPU (`sm_86`/`sm_89`/`sm_120a`, `>= 16 GB` VRAM, `< 5 GiB` peak VRAM, `<= 16 GiB` host RAM) using self-contained Open-FD SHA-256 verified real slices (`deepseek_extract_gate1_slice`, `2.75 GiB` total across `mrfakename`/`Mix-256G`/`acrogenesis`), so no 507 GB download is needed for Gate 1 block parity. Target SKU for Phase 2/3 full model runs: `>= 96 GB` VRAM + `>= 384 GB` RAM NVMe for `mrfakename-Q8_0` (`<= 48 GB` / `2x` GPU for `IQ2_XXS` / `Mix-256G` legs). Rsync all evidence back to workstation, destroy the instance **immediately** on finish (`USD 0.00/hr` idle), and report instance ID + start/end balance to `inkling-agent`.
 
 ### 5.2 Staged Qualification Gates
 

@@ -41,7 +41,7 @@ PINNED_SIGN_TEXT = (
     "and ty to the open source community for being amazing"
 )
 DEFAULT_BLENDER_BIN = "/mnt/storage/blender_by_atlas/install_desktop/blender"
-DEFAULT_FOUNDER_REF = "/home/orwel/dev_genius/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png"
+DEFAULT_FOUNDER_REF = os.path.expanduser("~/dev_genius/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png")
 FONT_BOLD = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
 DEFAULT_YAWS = (0, 60, 120, 180, 240, 300, 330, 345)
 

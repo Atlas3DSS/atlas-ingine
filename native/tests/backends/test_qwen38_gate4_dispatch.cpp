@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "backends/qwen38/qwen38_backend.h"
 #include "engine/fake_generator.h"
 #include "ingine/model_backend.h"
@@ -122,7 +123,7 @@ std::filesystem::path resolve_qwen_model_dir() {
   if (const char* env = std::getenv("INGINE_QWEN38_MODEL_DIR"); env && *env) {
     return std::filesystem::path(env);
   }
-  return std::filesystem::path("/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
+  return std::filesystem::path(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
 }
 
 std::filesystem::path resolve_inkling_model_dir() {

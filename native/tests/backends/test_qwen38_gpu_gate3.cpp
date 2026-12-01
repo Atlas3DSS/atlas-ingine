@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "backends/qwen38/qwen38_dense_gpu.h"
 #include "backends/qwen38/qwen38_gate2_metrics.h"
 #include "backends/qwen38/qwen38_gate3_metrics.h"
@@ -289,7 +290,7 @@ int main_impl(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
-  std::string q27_dir = "/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f";
+  std::string q27_dir = ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
   std::string ref_dir = "/mnt/storage/flare/release-references";
   std::string json_out;
   int prefill_chunk = 256;

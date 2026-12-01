@@ -188,7 +188,7 @@ def parse_inkling_direction(raw_text: str) -> Dict[str, str]:
 
 
 # ======================================================================================
-# Subprocess GPU Workers (strictly isolated so VRAM & Devbox/G4-4 RAM stay lean!)
+# Subprocess GPU Workers (strictly isolated so VRAM & workstation/G4-4 RAM stay lean!)
 # ======================================================================================
 
 
@@ -1449,7 +1449,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--project-conds-only", action="store_true", help="Stop right after projecting Packet A .pt conds + conds_manifest.json for handoff to G4-4")
     ap.add_argument("--master-audio-override", default=None, help="Optional custom 48 kHz master audio (e.g. timbre-converted vocal mix) for Mode B")
 
-    # Fleet-configurable model & code paths (Devbox PRO 6000 / Colab G4-4 / Vast)
+    # Fleet-configurable model & code paths (workstation PRO 6000 / Colab G4-4 / Vast)
     ap.add_argument("--repo-root", default=DEFAULT_PATHS["repo_root"])
     ap.add_argument("--comfy-root", default=DEFAULT_PATHS["comfy_root"])
     ap.add_argument("--comfy-python", default=DEFAULT_PATHS["comfy_python"])

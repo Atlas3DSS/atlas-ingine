@@ -5,7 +5,7 @@
 #   3. batch-cold (--max-batch 4 --max-kv-tokens 131072)
 set -euo pipefail
 
-REPO="${1:-/home/orwel/dev_genius/engines/atlas-ingine-cache-s1}"
+REPO="${1:-$HOME/dev_genius/engines/atlas-ingine-cache-s1}"
 SERVE_BIN="${SERVE_BIN:-$REPO/native/build-s1/apps/serve/ingine-serve}"
 MODEL_DIR="${MODEL_DIR:-/mnt/storage/models/Inkling-2-Mini-ingine}"
 TRACES_DIR="${TRACES_DIR:-$REPO/results/cache_stage1_traces}"

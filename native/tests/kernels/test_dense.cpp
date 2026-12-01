@@ -1097,7 +1097,7 @@ uint64_t lock_router(LockGen& g, int M) {
 
 // [M - 1][mix, message_gates, router]
 #if INGINE_ACT_FP16
-// Qualified Volta sm_70 FP16 (CUDA 12.9) bit locks, verified across independent Quincy V100 runs.
+// Qualified Volta sm_70 FP16 (CUDA 12.9) bit locks, verified across independent client-host V100 runs.
 constexpr uint64_t kLock[8][3] = {
     {0x90d012dac41ef6f7ull, 0x8d93fe0355778e3eull, 0xc2ffc1208f974015ull},
     {0x8289e7eb027711a9ull, 0xcefab781310f9d30ull, 0x8accde320be102dcull},

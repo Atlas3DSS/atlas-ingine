@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "backends/qwen38/qwen38_backend.h"
 #include "backends/qwen38/qwen38_config.h"
 #include "backends/qwen38/qwen38_manifest.h"
@@ -421,7 +422,7 @@ void test_family_enum_and_detection() {
   CHECK(std::string(to_string(VerificationLevel::HeadersOnly)) == "headers_only");
 
   // Exact SF & GGUF packs on disk.
-  const std::filesystem::path q27("/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
+  const std::filesystem::path q27(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
   if (std::filesystem::is_directory(q27)) {
     CHECK(detect_model_family(q27) == ModelFamily::Qwen3_5);
     CHECK(detect_checkpoint_format(q27) == CheckpointFormat::Safetensors);
@@ -431,9 +432,10 @@ void test_family_enum_and_detection() {
     CHECK(detect_model_family(q08) == ModelFamily::Qwen3_5);
     CHECK(detect_checkpoint_format(q08) == CheckpointFormat::Safetensors);
   }
-  for (const char* ds_dir : {"/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0",
-                             "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS",
-                             "/mnt/storage/models/Mix-256G"}) {
+  for (const std::string& ds_dir : std::initializer_list<std::string>{
+           ingine::test::home_path("dev_genius/models/gguf/dsv41/mrfakename-Q8_0"),
+           ingine::test::home_path("dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS"),
+           "/mnt/storage/models/Mix-256G"}) {
     if (std::filesystem::is_directory(ds_dir)) {
       CHECK(detect_checkpoint_format(ds_dir) == CheckpointFormat::Gguf);
       CHECK(detect_model_family(ds_dir) == ModelFamily::DeepSeekV4);
@@ -444,12 +446,12 @@ void test_family_enum_and_detection() {
     CHECK(detect_checkpoint_format(ds_hf) == CheckpointFormat::Safetensors);
     CHECK(detect_model_family(ds_hf) == ModelFamily::DeepSeekV4);
   }
-  const std::filesystem::path ds_mtp("/home/orwel/dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf");
+  const std::filesystem::path ds_mtp(ingine::test::home_path("dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf"));
   if (std::filesystem::is_regular_file(ds_mtp)) {
     CHECK(detect_checkpoint_format(ds_mtp) == CheckpointFormat::Gguf);
     CHECK_THROWS(detect_model_family(ds_mtp), std::invalid_argument);
   }
-  const std::filesystem::path glm_synth("/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya/data/glm5-synth.gguf");
+  const std::filesystem::path glm_synth(ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya/data/glm5-synth.gguf"));
   if (std::filesystem::is_regular_file(glm_synth)) {
     CHECK(detect_checkpoint_format(glm_synth) == CheckpointFormat::Gguf);
     CHECK(detect_model_family(glm_synth) == ModelFamily::GlmFlash);

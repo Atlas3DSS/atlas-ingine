@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "backends/qwen38/qwen38_block_cpu.h"
 #include "backends/qwen38/qwen38_cpu_ops.h"
 #include "backends/qwen38/qwen38_cuda_ops.h"
@@ -235,7 +236,7 @@ int main_impl(int argc, char** argv) {
   std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
   std::string q08_dir = "/mnt/storage/models/Qwen3.5-0.8B";
-  std::string q27_dir = "/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f";
+  std::string q27_dir = ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
   std::string json_out;
   bool verify_pins = true;  // Fail-closed qualification default.
   bool diagnostic_mode = false;

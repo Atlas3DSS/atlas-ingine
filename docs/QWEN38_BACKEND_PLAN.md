@@ -1,17 +1,17 @@
 # #821/#822 Frozen Phase 0 Plan: Qwen3.8-27B-NVFP4 Backend on atlas-ingine
 
 - **Work items**: `#821` (Port dense `Qwen3.8-27B-NVFP4-482ca0f` text worker onto `atlas-ingine`), `#822` (Mixed Qwen + Inkling workers & `kuraneko1` QSA v2 sparse attention)
-- **Worktree / Branch**: `/home/orwel/dev_genius/engines/atlas-ingine-qwen` on `feat/backend-qwen38` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
+- **Worktree / Branch**: `~/engines/atlas-ingine-qwen` on `feat/backend-qwen38` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
 - **Host / Family Separation**: Zero edits to `main`; zero edits to `native/include/ingine/generator.h` (`0-byte diff`). Shared interface lives in `native/include/ingine/model_backend.h`; Qwen-specific Phase 0 CPU code lives strictly under `native/src/backends/qwen38/`.
-- **Phase 0 Execution Boundary**: Strict CPU-only build and test (`CUDA_VISIBLE_DEVICES=""`). Zero Devbox PRO 6000 or cloud GPU runs in Phase 0.
+- **Phase 0 Execution Boundary**: Strict CPU-only build and test (`CUDA_VISIBLE_DEVICES=""`). Zero workstation PRO 6000 or cloud GPU runs in Phase 0.
 
 ---
 
 ## 1. Pinned Checkpoint & Reference Inventory (SHA-256 Verified)
 
 ### 1.1 Primary Target: `Qwen3.8-27B-NVFP4-482ca0f`
-- **Devbox path**: `/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f`
-- **v100 path**: `/mnt/nvme/models/Qwen3.8-27B-NVFP4` (`config.json`, `tokenizer.json`, `model.safetensors.index.json` verified bit-identical)
+- **workstation path**: `~/models/Qwen3.8-27B-NVFP4-482ca0f`
+- **client-host path**: `[local-disk]/models/Qwen3.8-27B-NVFP4` (`config.json`, `tokenizer.json`, `model.safetensors.index.json` verified bit-identical)
 - **HF revision**: `482ca0f3832238542f8f5295dde86b5f22711d80`
 
 | Artifact | Size (bytes) | SHA-256 |
@@ -30,10 +30,10 @@
 Active text worker loads **1,846** tensors (`20,150,569,096 B` / `18.767 GiB`: `model.language_model.*` + `lm_head.*`) and excludes **333** `model.visual.*` tensors (`921,460,192 B` / `878.8 MiB`) and **15** `mtp.*` tensors (`849,398,784 B` / `810.0 MiB`).
 
 ### 1.2 Secondary Same-Architecture Brings-Up Model: `Qwen3.5-0.8B`
-- **Path**: `/mnt/storage/models/Qwen3.5-0.8B`
+- **Path**: `[local-disk]/models/Qwen3.5-0.8B`
 - **Layout**: 24 layers (18 `linear_attention` + 6 `full_attention`), pure `BF16`, `tie_word_embeddings=true`, 320 active text tensors (`1,504,791,232 B` / `1.401 GiB`), 153 excluded visual + 15 excluded MTP tensors.
 
-### 1.3 Trusted Reference Truth Artifacts (`/mnt/storage/flare/release-references/`)
+### 1.3 Trusted Reference Truth Artifacts (`[local-disk]/flare/release-references/`)
 
 | Artifact | Purpose | SHA-256 |
 |---|---|---|
@@ -96,8 +96,8 @@ Fits 1x RTX PRO 6000 (96 GB) through 128k–256k context, or 1x 24–48 GB GPU f
 
 Preserved prior Gate 2 runs (`2b7d8ce` and `2088ca0`) remain **FAILED** under their original `v1.0-release-only` contract. Under the prospective `v1.1-option1-addendum` contract:
 - Both canonical eager FP32 / NVFP4 weight-only / calibrated FP8 activation captures on `nvidia/Qwen3.8-27B-NVFP4` (`482ca0f`) are bound by SHA-256 and metadata (`prompt_0` identical 32-token input IDs, identical token 0 `5215`, `decode_logits[0]` top-2 reversal `L303 - L321 = +0.02677917` vs `-0.00446129` due to observed `prompt_batch_size=3, threads=30` vs `prompt_batch_size=1, threads=16` configuration variability):
-  - `release-b3`: `/mnt/storage/flare/release-references/reference.safetensors` (`30dd669b1baf6a1ec517b635c083b275dd72417ca07521bf33cecdd954f02a3f`), `reference.json` (`277f47825bac44feba200dfab6ab555d637b66a30d31c2bfdfa2f0f09afcc5a3`).
-  - `canonical-b1`: `/mnt/storage/flare/john-repro-b1/reference.safetensors` (`272619388f38c5f621cffc93519c2571579fb28e4e399048c43da4f8b3fd9d71`), `reference.json` (`866d1ef4f63db7a2183fab7aa492f911dc081273f2f629e2b624e8cca182b019`).
+  - `release-b3`: `[local-disk]/flare/release-references/reference.safetensors` (`30dd669b1baf6a1ec517b635c083b275dd72417ca07521bf33cecdd954f02a3f`), `reference.json` (`277f47825bac44feba200dfab6ab555d637b66a30d31c2bfdfa2f0f09afcc5a3`).
+  - `canonical-b1`: `[local-disk]/flare/john-repro-b1/reference.safetensors` (`272619388f38c5f621cffc93519c2571579fb28e4e399048c43da4f8b3fd9d71`), `reference.json` (`866d1ef4f63db7a2183fab7aa492f911dc081273f2f629e2b624e8cca182b019`).
   - The `john-repro-nofp8-{b1,b3}` captures are diagnostic controls only (excluded from canonical fallback).
 - All 141 `release-b3` teacher-forced rows (`kld_mean <= 0.005`, `kld_max <= 0.05`, `top1_agreement >= 0.90`), all 288 `long-code` rows (`d4479957...`), and `chunk_vs_step` (`48/48` greedy + `kld_max <= 1e-4`) remain mandatory without substitution.
 - For `prompt_0` greedy generation only, ONE fresh free-running 16-ID native trajectory must match ONE intact 16-ID canonical trajectory (`release-b3` OR `canonical-b1`; hybrids/tail mutations fail closed), with both sequences/counts, first-split position, top-2 split logits, and strict `release_only_qualification_passed` exported. When matching `canonical-b1`, teacher-forcing `canonical-b1`'s own 47 `prompt_0` rows must also pass the short distribution thresholds (`kld_mean <= 0.005`, `kld_max <= 0.05`, `top1_agreement >= 0.90`).
@@ -116,9 +116,9 @@ Preserved prior Gate 2 runs (`2b7d8ce` and `2088ca0`) remain **FAILED** under th
 
 ## 5. Hardware Queue, Cloud Policy, Telemetry & `#822` Plan
 
-- **Local PRO 6000 Queue Lock**: Devbox PRO 6000 is locked behind `#826 -> #827 -> #829 -> #838 -> #835`. No local PRO 6000 jobs until the queue clears and `astartes-maxima` approves Phase 1 launch.
+- **Local PRO 6000 Queue Lock**: workstation PRO 6000 is locked behind `#826 -> #827 -> #829 -> #838 -> #835`. No local PRO 6000 jobs until the queue clears and `astartes-maxima` approves Phase 1 launch.
 - **Cloud GPU Policy (Owner Order & Budget Rule)**:
-  1. Check Google Cloud (`/home/orwel/.local/bin/gcloud`, project `gen-lang-client-0170916850`) **FIRST** to consume credits before cash (currently `GPUS_ALL_REGIONS limit 0`; re-verify at launch time).
+  1. Check Google Cloud (`~/.local/bin/gcloud`, project `gen-lang-client-0170916850`) **FIRST** to consume credits before cash (currently `GPUS_ALL_REGIONS limit 0`; re-verify at launch time).
   2. Only fall back to Vast.ai (`USD 22.32` shared baseline credit across `omni-inkling`, `qwen-integration`, `ds-integration`, `glm-integration`) when GCP quota is unavailable, strictly observing the **2026-11-25 08:12 PST Owner Vast.ai Budget Rule**: `USD 5.00` per auto-refill, **hard cap `<= 2x` auto-refills (`USD 10.00` max auto-refill, `USD 32.32` cumulative team ceiling, currently `0/2`)** before explicit owner `GO/NO-GO`; obtain `astartes-maxima` plan + per-run hard all-in dollar cap sign-off and coordinate with `inkling-agent` (lead) when approaching ceiling; sync artifacts and destroy instances immediately upon completion.
 - **Required Phase 1–2 Telemetry**: Every GPU run records `cold_manifest_sha_ms`, `cold_safetensors_load_ms`, `warm_reset_ms`, `warm_prefix_cache_lookup_ms`, `prefill_ms`, `prefill_tok_s`, `decode_ms`, `decode_tok_s`, `peak_vram_bytes`, and `host_rss_bytes`.
 - **`#822` Scope After `#821` Passes**:

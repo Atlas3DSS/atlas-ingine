@@ -2,6 +2,7 @@
 """Continue 01_gaussian_splats with the upgraded WebGL2 per-vertex buffer binding inspector on GPU 6."""
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import sys
@@ -23,7 +24,7 @@ from verifier import verify_html  # noqa: E402
 
 
 def main() -> int:
-    out_root = Path("/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848")
+    out_root = Path(os.path.expanduser("~/dev_genius/experiments/kernals/results/loktar_showcase_848"))
     work_dir = out_root / "01_gaussian_splats"
     ledger_path = out_root / "verified_ledger.sqlite"
     summary_path = work_dir / "run_summary.json"

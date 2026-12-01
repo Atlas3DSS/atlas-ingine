@@ -61,7 +61,7 @@
   },
   {
    "id": "S8",
-   "path": "<job-logs>/job-1129080425-c8c092.log",
+   "path": "<job-logs>/[job-id].log",
    "sha256": "255d5019bb81175f07597b0d64d5f8f38ed6688481224272451340556b08219e",
    "attestation": null,
    "what": "job log tail of the S1 run",

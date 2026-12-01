@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "glm5/glm5_config.h"
 #include "glm5/glm5_cuda_ops.h"
 #include "glm5/glm5_cuda_runner.h"
@@ -1118,7 +1119,7 @@ nlohmann::ordered_json run_suite3_big(const std::filesystem::path& maya_dir, con
 int main(int argc, char** argv) {
   install_signal_handlers();
 
-  std::filesystem::path maya_dir = "/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya";
+  std::filesystem::path maya_dir = ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya");
   if (const char* env = std::getenv("GLM5_MAYA_DIR"); env != nullptr && *env) maya_dir = env;
   std::filesystem::path big_gguf;
   std::filesystem::path oracle_route_trace_manifest;

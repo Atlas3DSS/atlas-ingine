@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "model/deepseek/backend.h"
 #include "model/deepseek/block_cpu.h"
 #include "model/deepseek/chat_format.h"
@@ -330,9 +331,11 @@ void test_real_parent_gguf_placements_and_pins() {
 
   std::string err;
   // Prompts + answers-Q8 SHA-256 verification.
-  const fs::path prompts_path = pins.at("reference_baseline").at("prompts_jsonl").at("path").get<std::string>();
+  const fs::path prompts_path =
+      ingine::test::expand_home(pins.at("reference_baseline").at("prompts_jsonl").at("path").get<std::string>());
   const std::string prompts_sha = pins.at("reference_baseline").at("prompts_jsonl").at("sha256").get<std::string>();
-  const fs::path answers_path = pins.at("reference_baseline").at("answers_q8_jsonl").at("path").get<std::string>();
+  const fs::path answers_path =
+      ingine::test::expand_home(pins.at("reference_baseline").at("answers_q8_jsonl").at("path").get<std::string>());
   const std::string answers_sha = pins.at("reference_baseline").at("answers_q8_jsonl").at("sha256").get<std::string>();
 
   if (fs::exists(prompts_path) && fs::exists(answers_path)) {
@@ -346,7 +349,7 @@ void test_real_parent_gguf_placements_and_pins() {
     REQUIRE(!load_verified_reference_answers_jsonl(answers_path, std::string(64, 'f'), &answers, &err));
     REQUIRE(answers.size() == 30);
 
-    const fs::path tok_dir = pins.at("hf_tokenizer_and_encoding").at("dir").get<std::string>();
+    const fs::path tok_dir = ingine::test::expand_home(pins.at("hf_tokenizer_and_encoding").at("dir").get<std::string>());
     const fs::path tok_path = tok_dir / "tokenizer.json";
     const std::string tok_sha =
         pins.at("hf_tokenizer_and_encoding").at("files").at("tokenizer.json").at("sha256").get<std::string>();
@@ -433,7 +436,7 @@ void test_real_parent_gguf_placements_and_pins() {
       }
     }
   };
-  check_real_pack("mrfakename-Q8_0", "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0");
+  check_real_pack("mrfakename-Q8_0", ingine::test::home_path("dev_genius/models/gguf/dsv41/mrfakename-Q8_0"));
   check_real_pack("Mix-256G", "/mnt/storage/models/Mix-256G");
 }
 

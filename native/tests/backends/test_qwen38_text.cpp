@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "text/chat.h"
 #include "text/tokenizer.h"
 
@@ -277,7 +278,7 @@ void test_release_reference_prompts(const Tokenizer& tok, const ChatFormat& fmt)
 }  // namespace
 
 int main() {
-  const std::filesystem::path model_dir("/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
+  const std::filesystem::path model_dir(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
   if (!std::filesystem::is_directory(model_dir)) {
     std::printf("skip: Qwen3.8 checkpoint not present at %s\n", model_dir.c_str());
     return 77;

@@ -19,7 +19,7 @@ When frozen hidden states from $N$ distinct open-weight LLM families are combine
 | 2 | `+ Inkling-2-Mini` | `0.91455` | `0.96159` | **`0.96260`** (`rel_l2=0.02578`) | `out_blend2_inkling_qwen38` (sealed Confirm-160 verified) |
 | 3 | `+ DeepSeek-V4.1-Flash` | `0.84470` | `0.96247` | **`0.96320`** (`rel_l2=0.02563`) | `out_blend3_qwen_ink_ds41` (sealed Confirm-160 verified) |
 | 4 | `+ GLM-5.3-Flash` | `0.93426` | `0.96419` | *held (`0/160`)* | `out_blend4_qwen_ink_ds41_glm53` (`val_dev` only) |
-| 5 | `+ Ling-3.2-air` | — | **`0.96854`** | *held (`0/160`)* | `job-1127130833-ae74c9`: `r2=0.999423`, `rel_l2=0.02316` (`-14.1%` rel_l2 vs Qwen3.8; 16-group paired cosine `p = 3.052e-5` vs Qwen3.8) |
+| 5 | `+ Ling-3.2-air` | — | **`0.96854`** | *held (`0/160`)* | `[job-id]`: `r2=0.999423`, `rel_l2=0.02316` (`-14.1%` rel_l2 vs Qwen3.8; 16-group paired cosine `p = 3.052e-5` vs Qwen3.8) |
 
 Two structural details stand out in the measured data:
 

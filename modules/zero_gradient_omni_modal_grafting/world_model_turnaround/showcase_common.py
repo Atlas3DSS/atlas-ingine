@@ -5,13 +5,13 @@ Implements the exact pinned seams from:
   - /mnt/storage/omni_gate2_runs/phase0_912_spinup/OMNI_INKLING_SHOWCASE_VIDEO_AND_RELEASE_SPEC.md
   - /mnt/storage/omni_local_fallback/run_packetA_fl2va_and_nvfp4_check.py
   - /mnt/storage/omni_local_fallback/run_packetD_yue2_native_gate0.py
-  - /home/orwel/dev_genius/ComfyUI/comfy_extras/nodes_minimax_h3.py
-  - /home/orwel/dev_genius/ComfyUI/comfy/ldm/minimax/model.py
-  - /home/orwel/dev_genius/ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-Contex-Loop/master_audio_context.py
+  - ~/dev_genius/ComfyUI/comfy_extras/nodes_minimax_h3.py
+  - ~/dev_genius/ComfyUI/comfy/ldm/minimax/model.py
+  - ~/dev_genius/ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-Contex-Loop/master_audio_context.py
 
 Zero GPU / zero torch imports happen at module import time so CPU unit tests, preflight
 SHA-256 verification, AV-grid planning, audio slicing, and --dry-run runs stay fast and
-lightweight (<50 MiB RSS, zero writes to Devbox / or /tmp).
+lightweight (<50 MiB RSS, zero writes to workstation / or /tmp).
 """
 from __future__ import annotations
 
@@ -49,45 +49,45 @@ EXPECTED_EXPORTER_SHA256 = "5b4c6445ab5f7bfe3930c688cd4e594b2ad44bf9291c7858aa07
 
 PINNED_OWNER_ASSETS: Dict[str, Dict[str, str]] = {
     "monkey_avatar": {
-        "path": "/home/orwel/.local/state/music-video-studio/brand/monkey-avatar.png",
+        "path": os.path.expanduser("~/.local/state/music-video-studio/brand/monkey-avatar.png"),
         "sha256": "1885d3f4531ee2e7e1af45ce2f2ae026fafb3fff2b8b1f08f70622c69cf99b26",
     },
     "kf_01_host_hook": {
-        "path": "/home/orwel/dev_genius/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png",
+        "path": os.path.expanduser("~/dev_genius/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png"),
         "sha256": "1f46b7e83a6671a6a3fe4e3e26296cfa6809f067578dc6b90f36458955b9ae61",
     },
     "kf_06_host_cta": {
-        "path": "/home/orwel/dev_genius/resin-mega-test-event/trailer/keyframes/kf_06_host_cta.png",
+        "path": os.path.expanduser("~/dev_genius/resin-mega-test-event/trailer/keyframes/kf_06_host_cta.png"),
         "sha256": "58ce5e73e22bdfd77d6c1d443fa8c70402020425bdc8fe5bccd72f9394c36b93",
     },
     "owner_manifesto_wav": {
-        "path": "/home/orwel/dev_genius/experiments/kernals/million_tokens_film/owner_voice/owner_manifesto.wav",
+        "path": os.path.expanduser("~/dev_genius/experiments/kernals/million_tokens_film/owner_voice/owner_manifesto.wav"),
         "sha256": "4ed38f6ca9366e792897b4490981cf515cb20be9c85e67bebbddc55e022f0c11",
     },
     "owner_manifesto_whisper": {
-        "path": "/home/orwel/dev_genius/experiments/kernals/million_tokens_film/owner_voice/owner_manifesto_whisper.json",
+        "path": os.path.expanduser("~/dev_genius/experiments/kernals/million_tokens_film/owner_voice/owner_manifesto_whisper.json"),
         "sha256": "b936326f7874ef1779fdd2909216d0b3d6a90fa288c0b01edb0c764373e522dd",
     },
 }
 
 DEFAULT_PATHS: Dict[str, str] = {
     "repo_root": "/mnt/storage/omni-platos-key-dev",
-    "comfy_root": "/home/orwel/dev_genius/ComfyUI",
-    "comfy_python": "/home/orwel/dev_genius/ComfyUI/.venv/bin/python",
+    "comfy_root": os.path.expanduser("~/dev_genius/ComfyUI"),
+    "comfy_python": os.path.expanduser("~/dev_genius/ComfyUI/.venv/bin/python"),
     "keys_dir": "/mnt/storage/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7",
     "inkling_dir": "/mnt/storage/omni_local_fallback/models/inkling",
     "exporter_bin": "/mnt/storage/omni_local_fallback/build_cpp_platos_key/vision_embed_exporter",
     "ingine_serve_bin": "/mnt/storage/omni_local_fallback/atlas-ingine-build/apps/serve/ingine-serve",
-    "fl2va_dit_path": "/home/orwel/dev_genius/models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
-    "ref2va_dit_path": "/home/orwel/dev_genius/ComfyUI/models/diffusion_models/H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
-    "hybrid_dit_path": "/home/orwel/dev_genius/ComfyUI/models/diffusion_models/H3/minimax_h3_hybrid_fl2va_ref2va_b30-49-int8.safetensors",
-    "image_dit_path": "/home/orwel/dev_genius/models/minimax_h3_image_pruned_nvfp4.safetensors",
-    "image_vae_path": "/home/orwel/dev_genius/models/minimax_h3_image_vae_fp16.safetensors",
-    "video_vae_path": "/home/orwel/dev_genius/models/minimax_h3_video_vae_int8_convrot.safetensors",
-    "audio_vae_path": "/home/orwel/dev_genius/models/minimax_h3_audio_vae_fp32.safetensors",
-    "upscaler_path": "/home/orwel/dev_genius/ComfyUI/models/latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
-    "siglip2_dir": "/home/orwel/.cache/huggingface/hub/models--google--siglip2-so400m-patch16-512/snapshots/ceea1cba8130d8271436da4828633198c176a775",
-    "whisper_dir": "/home/orwel/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2/snapshots/4df90f75321148c3a29a9e2351b7ddf8f5b115a8",
+    "fl2va_dit_path": os.path.expanduser("~/dev_genius/models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+    "ref2va_dit_path": os.path.expanduser("~/dev_genius/ComfyUI/models/diffusion_models/H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
+    "hybrid_dit_path": os.path.expanduser("~/dev_genius/ComfyUI/models/diffusion_models/H3/minimax_h3_hybrid_fl2va_ref2va_b30-49-int8.safetensors"),
+    "image_dit_path": os.path.expanduser("~/dev_genius/models/minimax_h3_image_pruned_nvfp4.safetensors"),
+    "image_vae_path": os.path.expanduser("~/dev_genius/models/minimax_h3_image_vae_fp16.safetensors"),
+    "video_vae_path": os.path.expanduser("~/dev_genius/models/minimax_h3_video_vae_int8_convrot.safetensors"),
+    "audio_vae_path": os.path.expanduser("~/dev_genius/models/minimax_h3_audio_vae_fp32.safetensors"),
+    "upscaler_path": os.path.expanduser("~/dev_genius/ComfyUI/models/latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"),
+    "siglip2_dir": os.path.expanduser("~/.cache/huggingface/hub/models--google--siglip2-so400m-patch16-512/snapshots/ceea1cba8130d8271436da4828633198c176a775"),
+    "whisper_dir": os.path.expanduser("~/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2/snapshots/4df90f75321148c3a29a9e2351b7ddf8f5b115a8"),
     "qwen_tts_deps": "/mnt/storage/omni_local_fallback/qwen_tts_deps",
     "yue2_deps": "/mnt/storage/omni_local_fallback/yue2_deps",
     "yue2_model_dir": "/mnt/storage/models/yue2/YuE2-3B",
@@ -97,13 +97,13 @@ DEFAULT_PATHS: Dict[str, str] = {
 }
 
 FFMPEG = (
-    "/home/orwel/.local/bin/ffmpeg"
-    if Path("/home/orwel/.local/bin/ffmpeg").is_file()
+    os.path.expanduser("~/.local/bin/ffmpeg")
+    if Path(os.path.expanduser("~/.local/bin/ffmpeg")).is_file()
     else (shutil.which("ffmpeg") or "ffmpeg")
 )
 FFPROBE = (
-    "/home/orwel/.local/bin/ffprobe"
-    if Path("/home/orwel/.local/bin/ffprobe").is_file()
+    os.path.expanduser("~/.local/bin/ffprobe")
+    if Path(os.path.expanduser("~/.local/bin/ffprobe")).is_file()
     else (shutil.which("ffprobe") or "ffprobe")
 )
 FONT_BOLD = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"

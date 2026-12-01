@@ -446,7 +446,7 @@ void test_four_tier_continuous_session_and_step_down(const ChatFormat& fmt) {
   opts.auto_scale.allow_paid_dc = true;
   opts.auto_scale.local_tier = AutoScaleTier::Phone;
   opts.auto_scale.desktop = {desktop.url(), "desktop-secret", "rtx4090-model", 1000, 5000};
-  opts.auto_scale.home_server = {home.url(), "home-secret", "quincy-model", 1000, 5000};
+  opts.auto_scale.home_server = {home.url(), "home-secret", "client-host-model", 1000, 5000};
   opts.auto_scale.dc = {dc.url(), "dc-secret", "b300-model", 1000, 5000};
 
   ChatServer srv(gen, fmt, opts);
@@ -486,7 +486,7 @@ void test_four_tier_continuous_session_and_step_down(const ChatFormat& fmt) {
     history.push_back({{"role", "assistant"}, {"content", j["choices"][0]["message"]["content"]}});
   }
 
-  // Turn 3: Ledger escalate -> Hop 2 FREE Home Server (Quincy / PRO 6000)
+  // Turn 3: Ledger escalate -> Hop 2 FREE Home Server (client-host / PRO 6000)
   history.push_back({{"role", "user"}, {"content", "Cross-check against ledger state."}});
   {
     const auto r = post_chat(srv.port(), {{"model", "phone-s24u"}, {"messages", history}, {"max_tokens", 256}},
@@ -496,7 +496,7 @@ void test_four_tier_continuous_session_and_step_down(const ChatFormat& fmt) {
     CHECK(r.header("x-ingine-route-reason") == "home_server_ledger_escalate");
     CHECK(desktop.hits.load() == 1 && home.hits.load() == 1 && dc.hits.load() == 0);
     CHECK(home.last_auth == "Bearer home-secret");
-    CHECK(home.last_model == "quincy-model");
+    CHECK(home.last_model == "client-host-model");
     CHECK(home.last_message_count == 5);
     const Json j = Json::parse(r.body);
     history.push_back({{"role", "assistant"}, {"content", j["choices"][0]["message"]["content"]}});
@@ -638,7 +638,7 @@ void test_streaming_sse_and_exceeds_local_ctx(const ChatFormat& fmt) {
   ServerOptions opts;
   opts.auto_scale.enabled = true;
   opts.auto_scale.desktop = {desktop.url(), "", "rtx4090-sse", 500, 3000};
-  opts.auto_scale.home_server = {home.url(), "", "quincy-longctx", 500, 3000};
+  opts.auto_scale.home_server = {home.url(), "", "client-host-longctx", 500, 3000};
 
   ChatServer srv(gen, fmt, opts);
   CHECK(srv.bind("127.0.0.1", 0));
@@ -691,7 +691,7 @@ void test_streaming_sse_and_exceeds_local_ctx(const ChatFormat& fmt) {
     CHECK(r.status == 200);
     CHECK(r.header("x-ingine-tier") == "home_server");
     CHECK(r.header("x-ingine-route-reason") == "home_server_exceeds_local_ctx");
-    CHECK(home.last_model == "quincy-longctx");
+    CHECK(home.last_model == "client-host-longctx");
   }
 
   // 4) SSE upstream returning 200 text/event-stream with ZERO body bytes must fall back cleanly (not return empty 200!)

@@ -4,7 +4,7 @@
 //   3. Exact PLE 64-bit XOR-multiply n-gram hash + EOS segment reset + dilated depthwise causal conv1d
 //   4. QSA block-4 indexer dense equivalence & sparse top-k selection (always-visible tail + top blocks)
 //   5. End-to-end 4-layer Qwen4ExpMiniModelCpu (GDN + PLE + GDN + FullAttn+QSA + Top-2 MoE + shared expert)
-//   6. Real Quincy 6-shard UD-Q6_K_XL schema + streaming pread Layer 0..3 CPU forward (when INGINE_QWEN4EXP_GGUF_DIR set)
+//   6. Real client-host 6-shard UD-Q6_K_XL schema + streaming pread Layer 0..3 CPU forward (when INGINE_QWEN4EXP_GGUF_DIR set)
 #include "backends/qwen4exp/qwen4exp_config.h"
 #include "backends/qwen4exp/qwen4exp_cpu_ops.h"
 #include "backends/qwen4exp/qwen4exp_elastic_safetensors.h"
@@ -498,10 +498,10 @@ void test_mini_model_e2e() {
   std::printf("PASS test_mini_model_e2e\n");
 }
 
-void test_real_quincy_ud_q6_k_xl() {
+void test_real_client_host_ud_q6_k_xl() {
   const char* env = std::getenv("INGINE_QWEN4EXP_GGUF_DIR");
   if (!env || !*env || !std::filesystem::is_directory(env)) {
-    std::printf("SKIP test_real_quincy_ud_q6_k_xl (INGINE_QWEN4EXP_GGUF_DIR unset or absent)\n");
+    std::printf("SKIP test_real_client_host_ud_q6_k_xl (INGINE_QWEN4EXP_GGUF_DIR unset or absent)\n");
     return;
   }
   const std::filesystem::path dir(env);
@@ -547,7 +547,7 @@ void test_real_quincy_ud_q6_k_xl() {
     CHECK(l2 > 0.0);
     std::printf("  real UD-Q6_K_XL pos=%d tok=%d L0..L3 out_l2=%.4f\n", pos, prompt[pos], std::sqrt(l2));
   }
-  std::printf("PASS test_real_quincy_ud_q6_k_xl (6 shards, 1224 tensors, L0..L3 streaming forward verified)\n");
+  std::printf("PASS test_real_client_host_ud_q6_k_xl (6 shards, 1224 tensors, L0..L3 streaming forward verified)\n");
 }
 
 void write_tiny_safetensors(const std::filesystem::path& path,
@@ -1534,7 +1534,7 @@ void test_elastic_consumer_layout_rejections() {
   std::printf("PASS test_elastic_consumer_layout_rejections (33 dense/MoE/PLE/config layout & boundary cases)\n");
 }
 
-void test_real_quincy_elastic_packs() {
+void test_real_client_host_elastic_packs() {
   int checked = 0;
   for (const char* p : {
            "/mnt/storage16tb/models/Qwen3.8-Flash-Next-atlas-70g-ingine",
@@ -1543,7 +1543,7 @@ void test_real_quincy_elastic_packs() {
        }) {
     const std::filesystem::path dir(p);
     if (!Qwen4ExpElasticSet::is_elastic_dir(dir)) {
-      std::printf("SKIP test_real_quincy_elastic_packs (%s not present)\n", p);
+      std::printf("SKIP test_real_client_host_elastic_packs (%s not present)\n", p);
       continue;
     }
     const auto eset = Qwen4ExpElasticSet::inspect_headers(dir);
@@ -1575,7 +1575,7 @@ void test_real_quincy_elastic_packs() {
                 static_cast<unsigned long long>(eset.total_tensor_bytes()), std::sqrt(l2));
   }
   if (checked > 0) {
-    std::printf("PASS test_real_quincy_elastic_packs (%d real 130-shard packs passed full 48-layer schema validation)\n",
+    std::printf("PASS test_real_client_host_elastic_packs (%d real 130-shard packs passed full 48-layer schema validation)\n",
                 checked);
   }
 }
@@ -1971,8 +1971,8 @@ int main() {
   test_mixed_vram_pp_stage_planner_262k();
   test_qwen4_loop_ready_cpu_schedule_and_taps();
   test_ple_interleaved_prefetch_and_cache_budget();
-  test_real_quincy_ud_q6_k_xl();
-  test_real_quincy_elastic_packs();
+  test_real_client_host_ud_q6_k_xl();
+  test_real_client_host_elastic_packs();
   std::printf("qwen4exp_phase0: PASS\n");
   return 0;
 }

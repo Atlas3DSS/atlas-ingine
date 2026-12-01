@@ -12,7 +12,7 @@
   "stop_reason": "converged_verified_pass",
   "total_iters": 9,
   "ledger_stats": {
-    "db_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/verified_ledger.sqlite",
+    "db_path": "results/loktar_showcase_848/verified_ledger.sqlite",
     "env_version": "v1_chromium1248_webgl2",
     "active_facts": 3,
     "stale_facts": 0,
@@ -77,7 +77,7 @@
         "failure_logged": true,
         "error_signature": "TOKEN_TRUNCATION"
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/02_articulated_creature/iter_01/app.html"
+      "html_path": "results/loktar_showcase_848/02_articulated_creature/iter_01/app.html"
     },
     {
       "iter": 2,
@@ -105,7 +105,7 @@
         "failure_logged": true,
         "error_signature": "JS_PAGE_ERROR"
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/02_articulated_creature/iter_02/app.html"
+      "html_path": "results/loktar_showcase_848/02_articulated_creature/iter_02/app.html"
     },
     {
       "iter": 3,
@@ -133,7 +133,7 @@
         "failure_logged": true,
         "error_signature": "JS_PAGE_ERROR"
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/02_articulated_creature/iter_03/app.html"
+      "html_path": "results/loktar_showcase_848/02_articulated_creature/iter_03/app.html"
     },
     {
       "iter": 4,
@@ -160,7 +160,7 @@
         "repair_linked": true,
         "failure_logged": false
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/02_articulated_creature/iter_04/app.html"
+      "html_path": "results/loktar_showcase_848/02_articulated_creature/iter_04/app.html"
     },
     {
       "iter": 5,
@@ -187,7 +187,7 @@
         "repair_linked": false,
         "failure_logged": false
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/02_articulated_creature/iter_05/app.html"
+      "html_path": "results/loktar_showcase_848/02_articulated_creature/iter_05/app.html"
     },
     {
       "iter": 6,
@@ -215,7 +215,7 @@
         "failure_logged": true,
         "error_signature": "CAMERA_TOO_CLOSE_CROPPED"
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/02_articulated_creature/iter_06/app.html"
+      "html_path": "results/loktar_showcase_848/02_articulated_creature/iter_06/app.html"
     },
     {
       "iter": 7,
@@ -243,7 +243,7 @@
         "failure_logged": true,
         "error_signature": "CAMERA_TOO_CLOSE_CROPPED"
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/02_articulated_creature/iter_07/app.html"
+      "html_path": "results/loktar_showcase_848/02_articulated_creature/iter_07/app.html"
     },
     {
       "iter": 8,
@@ -270,7 +270,7 @@
         "repair_linked": true,
         "failure_logged": false
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/02_articulated_creature/iter_08/app.html"
+      "html_path": "results/loktar_showcase_848/02_articulated_creature/iter_08/app.html"
     }
   ]
 }

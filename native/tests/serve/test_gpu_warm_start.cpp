@@ -10,6 +10,7 @@
 //      (on SM80+ and paged B>1 paths) or vs the ordinary live-extend control (on SM70 FP16 B=1).
 //   4. Fresh warm-started server #2 (mismatched namespace): /health warm_start=true, warm_start_tokens==W,
 //      first mismatched request reports cached_tokens == 0 and produces bit-identical raw greedy token IDs vs cold.
+#include "common/home_path.h"
 #include "ingine/generator.h"
 #include "serve/chat_server.h"
 #include "text/chat.h"
@@ -409,7 +410,7 @@ int main(int argc, char** argv) {
   std::filesystem::path ink_dir = default_inkling_dir();
   std::filesystem::path qwen_dir = (env_qwen && *env_qwen)
                                        ? std::filesystem::path(env_qwen)
-                                       : std::filesystem::path("/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
+                                       : std::filesystem::path(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
   int max_tokens = 24;
   std::string out_path;
 

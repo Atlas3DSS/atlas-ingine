@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-GPU CPU Unit & End-to-End Dry-Run Test Suite for #912 Showcase Scripts.
 
-Verifies without touching any GPU or writing >100 MB to Devbox / or /tmp:
+Verifies without touching any GPU or writing >100 MB to workstation / or /tmp:
   1. MiniMax-H3 exact 17k+5 / 40 Hz / 24 fps AV-grid math & 39-frame phase-aligned chaining.
   2. Cryptographic append-only hash-chained ShowcaseTraceLogger + tamper detection.
   3. Fail-closed SHA-256 verification against all real owner assets & Packet A Plato's Keys.

@@ -1,21 +1,21 @@
 {
-  "out_dir": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z",
-  "ledger_sqlite": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/celebration_video_ledger.sqlite",
+  "out_dir": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z",
+  "ledger_sqlite": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/celebration_video_ledger.sqlite",
   "model": "inkling-2-mini",
   "iters_completed": 16,
   "best_iter": 2,
   "best_composite_score": 71.0,
-  "best_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02.blend",
+  "best_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02.blend",
   "best_renders": [
-    "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0013.png",
-    "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0061.png",
-    "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0121.png",
-    "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0180.png",
-    "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0228.png"
+    "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0013.png",
+    "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0061.png",
+    "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0121.png",
+    "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0180.png",
+    "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0228.png"
   ],
-  "progression_sheet_png": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/hillclimb_progression.png",
+  "progression_sheet_png": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/hillclimb_progression.png",
   "final_1080p_mp4": {
-    "out_mp4": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/celebration_10yr_nvidia_inkling_1080p.mp4",
+    "out_mp4": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/celebration_10yr_nvidia_inkling_1080p.mp4",
     "n_scene_frames": 240,
     "n_final_frames": 348,
     "first_scene_frame": 1,
@@ -81,13 +81,13 @@
       },
       "blender_seconds": 9.86,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_01/iter_01.blend",
       "failed_reasons": [
         "no_deep_overlap: deep_overlaps=6 [['CoreRing_0', 'CoreRing_1'], ['CoreRing_0', 'CoreRing_2'], ['CoreRing_1', 'CoreRing_2'], ['CoreRing_1', 'CoreCrystal'], ['CoreRing_2', 'CoreCrystal'], ['CoreCrystal', 'CoreInner']]",
         "framing_coverage: cov=[36.98, 53.65, 25.8, 12.78, 13.04], in_view=[0.6819, 0.436, 0.1697, 0.1301, 0.0752]"
@@ -133,13 +133,13 @@
       },
       "blender_seconds": 8.07,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_02/iter_02.blend",
       "failed_reasons": [
         "framing_coverage: cov=[28.88, 24.5, 12.81, 9.21, 9.24], in_view=[0.3923, 0.311, 0.1585, 0.1707, 0.1585]"
       ]
@@ -184,13 +184,13 @@
       },
       "blender_seconds": 7.04,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_03/iter_03.blend",
       "failed_reasons": [
         "framing_coverage: cov=[23.42, 12.48, 4.49, 1.72, 1.56], in_view=[0.1504, 0.1118, 0.063, 0.0, 0.0]"
       ]
@@ -235,13 +235,13 @@
       },
       "blender_seconds": 7.07,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_04/iter_04.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.64, 5.48, 0.0, 0.0], in_view=[0.0, 0.0122, 0.0, 0.0, 0.0]"
       ]
@@ -284,13 +284,13 @@
       },
       "blender_seconds": 7.28,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_05/iter_05.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.24, 1.57], in_view=[0.0, 0.0, 0.0, 0.0122, 0.0132]"
       ]
@@ -333,13 +333,13 @@
       },
       "blender_seconds": 7.02,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_06/iter_06.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 0.7], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -382,13 +382,13 @@
       },
       "blender_seconds": 7.85,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_07/iter_07.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 0.0], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -431,13 +431,13 @@
       },
       "blender_seconds": 7.82,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_08/iter_08.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.16, 0.0], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -480,13 +480,13 @@
       },
       "blender_seconds": 7.9,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_09/iter_09.blend",
       "failed_reasons": [
         "framing_coverage: cov=[3.73, 5.3, 6.17, 5.26, 5.27], in_view=[0.0396, 0.1138, 0.1504, 0.1504, 0.1392]"
       ]
@@ -529,13 +529,13 @@
       },
       "blender_seconds": 7.82,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_10/iter_10.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 0.0], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -578,13 +578,13 @@
       },
       "blender_seconds": 7.92,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_11/iter_11.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 0.7], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -627,13 +627,13 @@
       },
       "blender_seconds": 7.49,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_12/iter_12.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 0.0], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -676,13 +676,13 @@
       },
       "blender_seconds": 7.6,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_13/iter_13.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 1.15], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -725,13 +725,13 @@
       },
       "blender_seconds": 7.59,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_14/iter_14.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 0.0], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -774,13 +774,13 @@
       },
       "blender_seconds": 8.65,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_15/iter_15.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 0.0], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]
@@ -823,13 +823,13 @@
       },
       "blender_seconds": 8.13,
       "saved_renders": [
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0013.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0061.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0121.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0180.png",
-        "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0228.png"
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0013.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0061.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0121.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0180.png",
+        "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16_f0228.png"
       ],
-      "saved_blend": "/home/orwel/dev_genius/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16.blend",
+      "saved_blend": "~/experiments/kernals/celebration_video/runs/celebration_20261124T055141Z/iterations/iter_16/iter_16.blend",
       "failed_reasons": [
         "framing_coverage: cov=[0.0, 0.0, 0.0, 0.0, 0.0], in_view=[0.0, 0.0, 0.0, 0.0, 0.0]"
       ]

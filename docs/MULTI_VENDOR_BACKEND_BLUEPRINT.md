@@ -211,9 +211,9 @@ Every candidate is Apache-2.0 or MIT (compatible with `atlas-ingine`'s Apache-2.
 
 ### 5.3 Local Verification vs. Target Hardware Qualification Matrix
 
-Current local hosts (`devbox` RTX 3090 / RTX PRO 6000, `monkeypc` RTX 4090, `quincy` 7× V100) and Vast.ai RTX PRO 6000 Blackwell hosts are NVIDIA-only without `hipcc`, Apple Metal/macOS, or `icpx`/oneAPI installed:
+Current local hosts (`workstation` RTX 3090 / RTX PRO 6000, `local_4090` RTX 4090, `client-host` 7× V100) and Vast.ai RTX PRO 6000 Blackwell hosts are NVIDIA-only without `hipcc`, Apple Metal/macOS, or `icpx`/oneAPI installed:
 
-| Gate | Runs Locally / NVIDIA (`devbox` / `quincy` / Blackwell) | Requires Target Hardware (AMD / Apple / Intel) |
+| Gate | Runs Locally / NVIDIA (`workstation` / `client-host` / Blackwell) | Requires Target Hardware (AMD / Apple / Intel) |
 |---|---|---|
 | Zero-CUDA CPU build (`BF16` & `FP16`), `core_vendor_portability`, `hal_embed_q4_parity`, host CTests, `ingine-serve --fake` | **Yes** | — |
 | CUDA `multiarch-dev` zero-regression (`kernels_bitlock`, `hal_embed_q4_parity`, `hal_embed_q4_capture`, `spec_conditional_fallback`, `core_vendor_portability`, FP64 oracles, `ingine-validate`, 64K `ingine-bench`) | **Yes (`sb run` / Blackwell)** | — |
@@ -223,7 +223,7 @@ Current local hosts (`devbox` RTX 3090 / RTX PRO 6000, `monkeypc` RTX 4090, `qui
 
 ## 6. Phase 3 Target Vendor Implementation & Project Maya / StrataEngine Architecture Study
 
-All Phase 3 backend code stays **100% pure native `atlas-ingine` C++** (zero Python runtime fallbacks and zero `llama.cpp`/`vLLM`/`PyTorch` runtime shims). The local Devbox carries **compile/host-testable slices (`feat/multi-vendor-phase3`)**, while target hardware qualification on physical AMD, Apple Silicon, and Intel GPUs remains pending.
+All Phase 3 backend code stays **100% pure native `atlas-ingine` C++** (zero Python runtime fallbacks and zero `llama.cpp`/`vLLM`/`PyTorch` runtime shims). The local workstation carries **compile/host-testable slices (`feat/multi-vendor-phase3`)**, while target hardware qualification on physical AMD, Apple Silicon, and Intel GPUs remains pending.
 
 ### 6.1 Genuine Cheap-Compute & Bandwidth Savings Studied from Project Maya & StrataEngine
 
@@ -243,7 +243,7 @@ Consistent with `core/ops.h`, whenever a caller runs `TokenBoundsMode::DeferredF
 
 | Engine / Baseline | Hardware & Context | Status & Measured / Target Role |
 |---|---|---|
-| **`atlas-ingine` (`feat/multi-vendor-backends @ 15309801`)** | RTX PRO 6000 Blackwell WS (`sm_120`), `NVFP4+MXFP8`, `--dense-fp8 --kv-fp8 --spec`, 64K ctx | **HAL signed off (`att-20afe6df`, container `att-91d3b0b1`)**: **`506.8 tok/s`** chat, **`622.7 tok/s`** code, **`14,137 tok/s`** 64K prefill; 48/48 bitlock deterministic; 3/3 model-goldens PASS. *Baseline note:* reported standalone — the `README.md` `fa4ecb9` native row (`460.6 / 586.1`, `job-1124071206-ce294a`) used `--max-ctx 4096 --runs 3` without long prefill and the 64K README rows use Elastic weights (`atlas-12g`/`atlas-10g`), so a matched back-to-back pre-HAL (`b823de5`) vs `15309801` native 64K PRO 6000 comparison remains staged for one post-queue local PRO 6000 lease. |
+| **`atlas-ingine` (`feat/multi-vendor-backends @ 15309801`)** | RTX PRO 6000 Blackwell WS (`sm_120`), `NVFP4+MXFP8`, `--dense-fp8 --kv-fp8 --spec`, 64K ctx | **HAL signed off (`att-20afe6df`, container `att-91d3b0b1`)**: **`506.8 tok/s`** chat, **`622.7 tok/s`** code, **`14,137 tok/s`** 64K prefill; 48/48 bitlock deterministic; 3/3 model-goldens PASS. *Baseline note:* reported standalone — the `README.md` `fa4ecb9` native row (`460.6 / 586.1`, `[job-id]`) used `--max-ctx 4096 --runs 3` without long prefill and the 64K README rows use Elastic weights (`atlas-12g`/`atlas-10g`), so a matched back-to-back pre-HAL (`b823de5`) vs `15309801` native 64K PRO 6000 comparison remains staged for one post-queue local PRO 6000 lease. |
 | **`atlas-ingine` Native (`feat/multi-vendor-phase3`)** | AMD HIP (`INGINE_BACKEND=HIP`), Apple MLX/Metal (`INGINE_BACKEND=MLX`), Intel SYCL (`INGINE_BACKEND=SYCL`) | **Compile/host-testable pure C++20 slices**: locally verified via `core_vendor_portability`, `core_arch_ops_cuda` (NVCC `--Werror cross-execution-space-call` device execution of shared `arch_ops.cuh`/`warp.cuh`), `core_mlx_uploader_host` (real `safetensors_upload_mlx.cpp` TU), plus CPU/CUDA zero-regression suites; target HIP/Metal/SYCL device TUs (`hal_{hip,mlx,sycl}.cpp`, `ops_{hip,mlx,sycl}.cpp`, `embed_q4_hip.hip`, `safetensors_upload_{hip,sycl}.cpp`) are source-reviewed only and await target GPU hardware/SDK qualification |
 | **Project Maya (`v1.1.73`/`v1.1.75` MIT)** | RTX 3090 24 GB bare multi-turn Blender (6 seqs / 24 shots; different engine/workload) + AMD ROCm/HIP / Apple Metal ref | External baseline (`README.md` RTX 3090 bare showdown: `atlas-ingine` Native `220.15 tok/s` = `1.86×` Project Maya `118.26 tok/s`, different kernel stack) |
 | **StrataEngine** | Tesla P100 16 GB (thinking off, prompt length unstated; different hardware/workload) | External baseline (`README.md`: `35.0 tok/s`, not directly comparable to `--effort medium` thinking-on runs) |
