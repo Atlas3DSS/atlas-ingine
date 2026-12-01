@@ -58,7 +58,8 @@ void Qwen38ParkedCache::free_entry_buffer(Qwen38ParkedEntry& e) noexcept {
 void Qwen38ParkedCache::release_thermal_accounting(Qwen38ParkedEntry& e) noexcept {
   if (!e.is_thermal || !e.thermal.has_value()) return;
   const std::uint64_t sb = e.thermal->store_ram_bytes;
-  thermal_store_used_bytes_ = (thermal_store_used_bytes_ >= sb) ? (thermal_store_used_bytes_ - sb) : 0;
+  const std::uint64_t cur = thermal_store_used_bytes_.load(std::memory_order_relaxed);
+  thermal_store_used_bytes_.store((cur >= sb) ? (cur - sb) : 0, std::memory_order_relaxed);
   e.thermal->store_ram_bytes = 0;
 }
 
@@ -438,10 +439,11 @@ bool Qwen38ParkedCache::commit_entry(Qwen38ParkedEntry&& entry, int* evictions_o
   erase_exact_locked(entry.identity, entry.tokens, entry.token_mask, entry.is_thermal);
 
   if (entry.is_thermal && thermal_store_budget_bytes_ > 0) {
-    while (thermal_store_used_bytes_ + thermal_bytes > thermal_store_budget_bytes_ && thermal_entries_count_ > 0) {
+    while (thermal_store_used_bytes_.load(std::memory_order_relaxed) + thermal_bytes > thermal_store_budget_bytes_ &&
+           thermal_entries_count_ > 0) {
       if (!evict_one_thermal_store(evictions_out)) break;
     }
-    if (thermal_store_used_bytes_ + thermal_bytes > thermal_store_budget_bytes_) {
+    if (thermal_store_used_bytes_.load(std::memory_order_relaxed) + thermal_bytes > thermal_store_budget_bytes_) {
       free_entry_buffer(entry);
       return false;
     }
@@ -462,7 +464,7 @@ bool Qwen38ParkedCache::commit_entry(Qwen38ParkedEntry&& entry, int* evictions_o
     }
     stats_.vram_used_bytes += bytes;
     stats_.d2d_park_bytes += bytes;
-    thermal_store_used_bytes_ += thermal_bytes;
+    if (thermal_bytes > 0) thermal_store_used_bytes_.fetch_add(thermal_bytes, std::memory_order_relaxed);
     vram_entries_.push_back(std::move(entry));
   } else {
     if (bytes > host_budget_bytes_) {
@@ -478,7 +480,7 @@ bool Qwen38ParkedCache::commit_entry(Qwen38ParkedEntry&& entry, int* evictions_o
     }
     stats_.host_used_bytes += bytes;
     stats_.d2h_park_bytes += bytes;
-    thermal_store_used_bytes_ += thermal_bytes;
+    if (thermal_bytes > 0) thermal_store_used_bytes_.fetch_add(thermal_bytes, std::memory_order_relaxed);
     host_entries_.push_back(std::move(entry));
   }
   refresh_counts();
@@ -512,7 +514,7 @@ void Qwen38ParkedCache::clear() noexcept {
   host_entries_.clear();
   stats_.vram_used_bytes = 0;
   stats_.host_used_bytes = 0;
-  thermal_store_used_bytes_ = 0;
+  thermal_store_used_bytes_.store(0, std::memory_order_relaxed);
   refresh_counts();
 }
 

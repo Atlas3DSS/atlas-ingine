@@ -774,6 +774,33 @@ void test_phase25_thermal_reuse_admission_and_rss(const std::filesystem::path& d
     return ids;
   };
 
+  // [B2] Exact boundary parity between check_kv_admission() and generate_request_on_session() at S == dense_max_model_len().
+  {
+    const auto seq_255 = make_seq(70, 255);
+    const auto seq_256 = make_seq(71, 256);
+
+    const auto adm_255_dense = be.check_kv_admission(255, 4);
+    CHECK(adm_255_dense.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm_255_dense.kv_mode == "dense");
+    GenerateStats st_255_dense;
+    (void)run_generate(be, seq_255, 4, greedy, {}, "", false, 0, &st_255_dense);
+    CHECK(st_255_dense.kv_mode == "dense");
+
+    const auto adm_256_th = be.check_kv_admission(256, 4);
+    CHECK(adm_256_th.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm_256_th.kv_mode == "thermal-q4");
+    GenerateStats st_256_th;
+    (void)run_generate(be, seq_256, 4, greedy, {}, "", false, 0, &st_256_th);
+    CHECK(st_256_th.kv_mode == "thermal-q4");
+
+    const auto adm_255_spill = be.check_kv_admission(255, 300);
+    CHECK(adm_255_spill.decision == ElasticKvDecision::AllowQuiet);
+    CHECK(adm_255_spill.kv_mode == "thermal-q4");
+    GenerateStats st_255_spill;
+    (void)run_generate(be, seq_255, 300, greedy, {}, "", false, 0, &st_255_spill);
+    CHECK(st_255_spill.kv_mode == "thermal-q4");
+  }
+
   // Fix (a): Interleaved Thermal KV multi-session prefix reuse (> vram_max = 256).
   const auto conv_a = make_seq(1, 600);
   const auto conv_b = make_seq(2, 600);

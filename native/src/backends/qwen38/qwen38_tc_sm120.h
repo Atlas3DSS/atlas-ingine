@@ -51,7 +51,9 @@ void qwen38_tc_sm120_repack_weights(const std::uint8_t* src_w, const std::uint8_
                                     std::uint8_t* dst_s, int n, int k, Qwen38Sm120TcKind kind, cudaStream_t stream);
 
 // Portable inverse dequantization from sm_120a-repacked layouts to row-major BF16 [n, k] for cuBLASLt TC prefill.
-// Output BF16 bits match qwen38_cuda_dequant_{fp8,nvfp4}_to_bf16 bit-for-bit (0-ULP).
+// Layout contract (0-ULP bit-identical to qwen38_cuda_dequant_{fp8,nvfp4}_to_bf16):
+//   - qwen38_tc_sm120_dequant_fp8_to_bf16: exclusively inverts TargetCalFp8E4m3 (m16n8k32; NOT DFlash2Fp8W8a16Col).
+//   - qwen38_tc_sm120_dequant_nvfp4_to_bf16: exclusively inverts TargetNvfp4W4a16 (m16n8k16).
 void qwen38_tc_sm120_dequant_fp8_to_bf16(const std::uint8_t* w_repacked, int n, int k, __nv_bfloat16* out_bf16,
                                          cudaStream_t stream);
 void qwen38_tc_sm120_dequant_nvfp4_to_bf16(const std::uint8_t* w_repacked, const std::uint8_t* s_repacked, int n, int k,

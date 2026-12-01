@@ -14,6 +14,7 @@
 #include "ingine/model_backend.h"
 #include "ingine/prefix_cache.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -96,7 +97,9 @@ class Qwen38ParkedCache {
   [[nodiscard]] std::size_t vram_budget_bytes() const noexcept { return vram_budget_bytes_; }
   [[nodiscard]] std::size_t host_budget_bytes() const noexcept { return host_budget_bytes_; }
   [[nodiscard]] std::uint64_t thermal_store_budget_bytes() const noexcept { return thermal_store_budget_bytes_; }
-  [[nodiscard]] std::uint64_t thermal_store_used_bytes() const noexcept { return thermal_store_used_bytes_; }
+  [[nodiscard]] std::uint64_t thermal_store_used_bytes() const noexcept {
+    return thermal_store_used_bytes_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] std::size_t thermal_entries_count() const noexcept { return thermal_entries_count_; }
   void set_thermal_store_budget(std::uint64_t budget_bytes) noexcept { thermal_store_budget_bytes_ = budget_bytes; }
   [[nodiscard]] bool enabled() const noexcept { return vram_budget_bytes_ > 0 || host_budget_bytes_ > 0; }
@@ -179,7 +182,7 @@ class Qwen38ParkedCache {
   std::size_t vram_budget_bytes_ = 0;
   std::size_t host_budget_bytes_ = 0;
   std::uint64_t thermal_store_budget_bytes_ = 0;
-  std::uint64_t thermal_store_used_bytes_ = 0;
+  std::atomic<std::uint64_t> thermal_store_used_bytes_{0};
   std::size_t thermal_entries_count_ = 0;
   Qwen38ParkedAllocator alloc_;
   std::list<Qwen38ParkedEntry> vram_entries_;

@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <unordered_set>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -338,6 +340,25 @@ void test_thermal_snapshot_parking_and_store_budget() {
     CHECK(promo.entry != nullptr);
     CHECK(!promo.entry->is_thermal);
     CHECK(promo.entry->tokens == dense_pref);
+
+    // [B1] Concurrent reader thread reading thermal_store_used_bytes() while writer mutates cache (atomic, race-free).
+    {
+      std::atomic<bool> done{false};
+      std::uint64_t max_seen = 0;
+      std::thread reader([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+          const std::uint64_t v = cache.thermal_store_used_bytes();
+          if (v > max_seen) max_seen = v;
+        }
+      });
+      for (int i = 0; i < 64; ++i) {
+        CHECK(park_thermal(cache, id_a, {100 + i, 200 + i}, 200, 3000, 1000, false));
+        cache.evict_one_thermal_store();
+      }
+      done.store(true, std::memory_order_release);
+      reader.join();
+      CHECK(max_seen <= 9000);
+    }
 
     cache.clear();
     CHECK(live_stores == 0);

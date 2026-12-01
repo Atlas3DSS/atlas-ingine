@@ -915,6 +915,9 @@ struct Qwen38DenseBackend::Impl {
         w_bf16 = tc_w_bf16.ptr;
         if (p.quant == Qwen38LinearQuantKind::Fp8E4M3) {
           if (p.tc_sm120) {
+            if (p.tc_sm120_plan.kind != Qwen38Sm120TcKind::TargetCalFp8E4m3) {
+              throw std::logic_error("proj_forward_f32: unexpected sm_120a FP8 layout kind for BF16 prefill");
+            }
             qwen38_tc_sm120_dequant_fp8_to_bf16(p.w_u8, p.out_features, p.in_features, tc_w_bf16.ptr, ctx.stream);
           } else {
             qwen38_cuda_dequant_fp8_to_bf16(p.w_u8, p.out_features, p.in_features, tc_w_bf16.ptr, ctx.stream);
@@ -930,6 +933,9 @@ struct Qwen38DenseBackend::Impl {
           alpha = p.weight_scale_2;
         } else {
           if (p.tc_sm120) {
+            if (p.tc_sm120_plan.kind != Qwen38Sm120TcKind::TargetNvfp4W4a16) {
+              throw std::logic_error("proj_forward_f32: unexpected sm_120a NVFP4 layout kind for BF16 prefill");
+            }
             qwen38_tc_sm120_dequant_nvfp4_to_bf16(p.w_u8, p.w_scales, p.out_features, p.in_features, tc_w_bf16.ptr,
                                                   ctx.stream);
           } else {
@@ -3539,7 +3545,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
   // with persistent multi-session prefix/parking reuse and bounded cgroup-safe Host RAM accounting.
   const bool engage_thermal = impl_->opts.thermal_enabled &&
                               (static_cast<int>(S) + eff_max_new > impl_->opts.max_ctx ||
-                               static_cast<int>(S) > impl_->opts.thermal_vram_max_tokens);
+                               static_cast<int>(S) >= impl_->opts.thermal_vram_max_tokens);
   if (engage_thermal) {
     const auto& c = manifest().config;
     const int q_tail = std::clamp(impl_->opts.thermal_q_tail_tokens, 1, std::max(1, static_cast<int>(S) - 1));
@@ -3633,9 +3639,9 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
             // Exact context match: borrow read-only without copying or detaching.
             active_store = std::move(src_store);
             store_parked_in_cache = true;
-          } else if (is_root && impl_->thermal_ram_budget_bytes > 0 &&
-                     impl_->parked_cache->thermal_store_used_bytes() + src_store->used_ram_bytes() <=
-                         impl_->thermal_ram_budget_bytes) {
+          } else if (is_root && (impl_->thermal_ram_budget_bytes == 0 ||
+                                 impl_->parked_cache->thermal_store_used_bytes() + src_store->used_ram_bytes() <=
+                                     impl_->thermal_ram_budget_bytes)) {
             // Shared root prefix fits RAM budget: clone so sibling conversations keep hitting the root.
             active_store = std::make_shared<ingine::thermal_multi::DeepMetalMultiStore>(*src_store);
           } else {
