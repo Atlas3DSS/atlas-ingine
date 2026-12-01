@@ -836,6 +836,8 @@ def run_arm(
     hard_max_tokens: int,
     hard_reasoning_effort: str,
     log_dir: Path,
+    load_timeout_s: float = 600.0,
+    request_timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     log_path = log_dir / f"{arm_name}.server.log"
     print(f"\n=== Starting Arm {arm_name} on port {port} ===", flush=True)
@@ -844,7 +846,7 @@ def run_arm(
         proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, text=True)
         try:
             t_load0 = time.perf_counter()
-            health = wait_for_health(port, proc, timeout_s=600.0)
+            health = wait_for_health(port, proc, timeout_s=load_timeout_s)
             load_s = round(time.perf_counter() - t_load0, 2)
             vram_idle = query_gpu_vram_mib(os.environ.get("CUDA_VISIBLE_DEVICES"))
             print(f"  [{arm_name}] ready in {load_s}s | VRAM={vram_idle}", flush=True)
@@ -864,6 +866,7 @@ def run_arm(
                     "stream": True,
                     "stream_options": {"include_usage": True},
                 },
+                timeout_s=request_timeout_s,
             )
 
             fast_results = []
@@ -882,6 +885,7 @@ def run_arm(
                         "stream": True,
                         "stream_options": {"include_usage": True},
                     },
+                    timeout_s=request_timeout_s,
                 )
                 r["id"] = item["id"]
                 r["passed"] = score_fast_prompt(item, r["content"])
@@ -908,6 +912,7 @@ def run_arm(
                         "stream": True,
                         "stream_options": {"include_usage": True},
                     },
+                    timeout_s=request_timeout_s,
                 )
                 sc = score_hard_problem(prob, r["content"])
                 r["id"] = prob["id"]
@@ -937,6 +942,7 @@ def run_arm(
                             "stream": True,
                             "stream_options": {"include_usage": True},
                         },
+                        timeout_s=request_timeout_s,
                     )
                     r["id"] = sp["id"]
                     seam_results.append(r)
@@ -996,11 +1002,25 @@ def main() -> int:
     ap.add_argument("--platos-key", default="")
     ap.add_argument("--fast-dense-fp8", action="store_true", help="Pass --dense-fp8 for FP8-dense Inkling packs")
     ap.add_argument("--devices", default="0,1")
+    ap.add_argument("--deep-devices", default="", help="Override --deep-devices for Arm C (defaults to --devices)")
+    ap.add_argument("--deep-solo-devices", default="", help="Override --devices for Arm B solo (defaults to --devices)")
     ap.add_argument("--deep-solo-split-layer", type=int, default=0)
     ap.add_argument("--tandem-split-layer", type=int, default=18)
+    ap.add_argument("--deep-arm-name", default="B_qwen4exp_pp2_solo")
+    ap.add_argument("--deep-tokenizer", default="")
+    ap.add_argument("--deep-pins-json", default="")
+    ap.add_argument("--deep-pin-key", default="primary")
+    ap.add_argument("--deep-allow-unverified", action="store_true")
+    ap.add_argument("--deep-host-ram-gb", type=float, default=0.0)
+    ap.add_argument("--deep-vram-gb", type=float, default=0.0)
+    ap.add_argument("--deep-kv-reserve-gb", type=float, default=0.0)
+    ap.add_argument("--deep-lru-min-slots", type=int, default=0)
+    ap.add_argument("--deep-prefill-chunk", type=int, default=0)
     ap.add_argument("--max-ctx", type=int, default=8192)
     ap.add_argument("--hard-max-tokens", type=int, default=2048)
     ap.add_argument("--hard-reasoning-effort", default="low", choices=["low", "medium", "high", "xhigh"])
+    ap.add_argument("--load-timeout-s", type=float, default=600.0)
+    ap.add_argument("--request-timeout-s", type=float, default=600.0)
     ap.add_argument("--port-base", type=int, default=18100)
     ap.add_argument("--arms", default="A,B,C")
     ap.add_argument("--output", required=True)
@@ -1012,11 +1032,32 @@ def main() -> int:
     has_pk = bool(args.platos_key)
     pk_flags = ["--platos-key", args.platos_key] if has_pk else []
     fast_extra = ["--dense-fp8"] if args.fast_dense_fp8 else []
+    deep_devices_c = args.deep_devices or args.devices
+    deep_devices_b = args.deep_solo_devices or args.devices
+    deep_extra: list[str] = []
+    if args.deep_tokenizer:
+        deep_extra += ["--deep-tokenizer", args.deep_tokenizer]
+    if args.deep_pins_json:
+        deep_extra += ["--deep-pins-json", args.deep_pins_json, "--deep-pin-key", args.deep_pin_key]
+    if args.deep_allow_unverified:
+        deep_extra += ["--deep-allow-unverified"]
+    if args.deep_host_ram_gb > 0:
+        deep_extra += ["--deep-host-ram-gb", str(args.deep_host_ram_gb)]
+    if args.deep_vram_gb > 0:
+        deep_extra += ["--deep-vram-gb", str(args.deep_vram_gb)]
+    if args.deep_kv_reserve_gb > 0:
+        deep_extra += ["--deep-kv-reserve-gb", str(args.deep_kv_reserve_gb)]
+    if args.deep_lru_min_slots > 0:
+        deep_extra += ["--deep-lru-min-slots", str(args.deep_lru_min_slots)]
+    if args.deep_prefill_chunk > 0:
+        deep_extra += ["--deep-prefill-chunk", str(args.deep_prefill_chunk)]
 
     report: dict[str, Any] = {
         "benchmark": "tandem_array_1012_3arm",
         "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
         "devices_arg": args.devices,
+        "deep_devices_arm_c": deep_devices_c,
+        "deep_solo_devices_arm_b": deep_devices_b,
         "max_ctx": args.max_ctx,
         "hard_max_tokens": args.hard_max_tokens,
         "hard_reasoning_effort": args.hard_reasoning_effort,
@@ -1047,6 +1088,8 @@ def main() -> int:
             args.hard_max_tokens,
             args.hard_reasoning_effort,
             out_path.parent,
+            load_timeout_s=args.load_timeout_s,
+            request_timeout_s=args.request_timeout_s,
         )
 
     if "B" in arms:
@@ -1058,14 +1101,15 @@ def main() -> int:
             "--max-ctx",
             str(args.max_ctx),
             "--devices",
-            args.devices,
+            deep_devices_b,
             "--split-layer",
             str(args.deep_solo_split_layer),
             "--port",
             str(args.port_base + 1),
+            *deep_extra,
         ]
-        report["arms"]["B_qwen4exp_pp2_solo"] = run_arm(
-            "B_qwen4exp_pp2_solo",
+        report["arms"][args.deep_arm_name] = run_arm(
+            args.deep_arm_name,
             cmd_b,
             args.port_base + 1,
             has_pk,
@@ -1073,6 +1117,8 @@ def main() -> int:
             args.hard_max_tokens,
             args.hard_reasoning_effort,
             out_path.parent,
+            load_timeout_s=args.load_timeout_s,
+            request_timeout_s=args.request_timeout_s,
         )
 
     if "C" in arms:
@@ -1090,7 +1136,7 @@ def main() -> int:
             "--deep-max-ctx",
             str(args.max_ctx),
             "--deep-devices",
-            args.devices,
+            deep_devices_c,
             "--deep-split-layer",
             str(args.tandem_split_layer),
             "--tandem-policy",
@@ -1100,6 +1146,7 @@ def main() -> int:
             str(args.port_base + 2),
             *fast_extra,
             *pk_flags,
+            *deep_extra,
         ]
         report["arms"]["C_tandem_array"] = run_arm(
             "C_tandem_array",
@@ -1110,6 +1157,8 @@ def main() -> int:
             args.hard_max_tokens,
             args.hard_reasoning_effort,
             out_path.parent,
+            load_timeout_s=args.load_timeout_s,
+            request_timeout_s=args.request_timeout_s,
         )
 
     out_path.write_text(json.dumps(report, indent=2) + "\n")

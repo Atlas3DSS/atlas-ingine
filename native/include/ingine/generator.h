@@ -331,6 +331,14 @@ struct RuntimeOptions {
   int elastic_ram_q4_cap_gib = 0;
   // Arm3 trailing query-tail probe length in tokens (0 => default 24 or INGINE_ELASTIC_Q_TAIL; valid range 1..256).
   int elastic_q_tail_tokens = 0;
+  // Optional 3-tier placement caps & GGUF verification controls (DeepSeek-V4.1-Flash, #1030).
+  std::uint64_t deep_host_ram_budget_bytes = 0;
+  std::uint64_t deep_vram_budget_bytes = 0;
+  std::uint64_t deep_kv_reserve_bytes = 0;
+  std::uint64_t deep_lru_min_slots = 0;
+  std::filesystem::path deep_pins_json;
+  std::string deep_pin_key = "primary";
+  bool deep_allow_unverified = false;
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {

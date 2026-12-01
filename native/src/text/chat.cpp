@@ -1,5 +1,6 @@
 #include "text/chat.h"
 
+#include "model/deepseek/chat_format.h"
 #include "text/jinja.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"
@@ -48,6 +49,7 @@ struct FormatData {
   int32_t content_text = -1, content_thinking = -1, content_invoke_tool_json = -1, end_message = -1, end_sampling = -1,
           endoftext = -1;
   int32_t im_start = -1, im_end = -1, think = -1, end_think = -1, tool_call = -1, end_tool_call = -1;
+  int32_t ds_bos = -1, ds_system = -1, ds_user = -1, ds_assistant = -1;
   std::unordered_set<int32_t> stop_ids;
   std::unordered_map<int32_t, int> content_kind;  // tag id -> StreamParser kind (1 thinking, 2 text, 3 tool json)
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
@@ -355,16 +357,48 @@ std::vector<Delta> merge_deltas(const std::vector<Delta>& deltas) {
 
 // ---- ChatFormat -----------------------------------------------------------------------------------------------
 
-ChatFormat ChatFormat::load(const std::filesystem::path& model_dir) {
-  Tokenizer loaded_tok = Tokenizer::load(model_dir);
+ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::filesystem::path& tokenizer_override) {
+  std::filesystem::path tok_path = tokenizer_override;
+  if (tok_path.empty()) {
+    const auto direct = model_dir / "tokenizer.json";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(direct, ec)) {
+      tok_path = direct;
+    } else if (std::filesystem::is_regular_file(model_dir, ec) && model_dir.extension() == ".gguf" &&
+               std::filesystem::is_regular_file(model_dir.parent_path() / "tokenizer.json", ec)) {
+      tok_path = model_dir.parent_path() / "tokenizer.json";
+    } else if (std::filesystem::is_regular_file(model_dir.parent_path() / "tokenizer.json", ec)) {
+      tok_path = model_dir.parent_path() / "tokenizer.json";
+    } else {
+      tok_path = direct;
+    }
+  }
+  Tokenizer loaded_tok = Tokenizer::load_file(tok_path);
   const std::filesystem::path tmpl_path = model_dir / "chat_template.jinja";
   const bool is_gemma_bpe = (loaded_tok.split_mode() == Tokenizer::SplitMode::GemmaBpe);
+  const bool is_deepseek = loaded_tok.token_id("<｜begin▁of▁sentence｜>").has_value() &&
+                           loaded_tok.token_id("<｜end▁of▁sentence｜>").has_value() &&
+                           loaded_tok.token_id("<｜User｜>").has_value() &&
+                           loaded_tok.token_id("<｜Assistant｜>").has_value() &&
+                           loaded_tok.token_id("<think>").has_value() &&
+                           loaded_tok.token_id("</think>").has_value();
   const std::string tmpl_src =
-      (is_gemma_bpe && !std::filesystem::is_regular_file(tmpl_path)) ? std::string{} : read_file(tmpl_path);
+      ((is_gemma_bpe || is_deepseek) && !std::filesystem::is_regular_file(tmpl_path)) ? std::string{} : read_file(tmpl_path);
   auto data = std::make_shared<detail::FormatData>(
       detail::FormatData{ChatFormatKind::Inkling2, std::move(loaded_tok), JinjaTemplate(tmpl_src)});
   const Tokenizer& tok = data->tokenizer;
-  if (tok.token_id(MESSAGE_MODEL).has_value()) {
+  if (is_deepseek) {
+    data->kind = ChatFormatKind::DeepSeekV4;
+    data->ds_bos = require_id(tok, "<｜begin▁of▁sentence｜>");
+    data->endoftext = require_id(tok, "<｜end▁of▁sentence｜>");
+    data->ds_system = tok.token_id("<｜System｜>").value_or(-1);
+    data->ds_user = require_id(tok, "<｜User｜>");
+    data->ds_assistant = require_id(tok, "<｜Assistant｜>");
+    data->think = require_id(tok, "<think>");
+    data->end_think = require_id(tok, "</think>");
+    data->content_thinking = data->think;
+    data->stop_ids = {data->endoftext};
+  } else if (tok.token_id(MESSAGE_MODEL).has_value()) {
     data->kind = ChatFormatKind::Inkling2;
     data->message_model = require_id(tok, MESSAGE_MODEL);
     data->message_user = require_id(tok, MESSAGE_USER);
@@ -469,6 +503,10 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   Json effort;
   if (data_->kind == ChatFormatKind::Inkling2) {
     effort = normalize_effort(options.reasoning_effort);
+  } else if (data_->kind == ChatFormatKind::DeepSeekV4) {
+    if (!options.reasoning_effort.is_null()) {
+      effort = options.reasoning_effort;
+    }
   } else if (thinking_enabled && !options.reasoning_effort.is_null()) {
     if (!options.reasoning_effort.is_string()) {
       throw ChatError("invalid reasoning_effort: expected one of xhigh, medium, low", "reasoning_effort");
@@ -551,19 +589,53 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   }
 
   RenderedPrompt prompt;
-  try {
-    prompt.text = data_->chat_template.render(context);
-  } catch (const TemplateError& e) {
-    throw ChatError(std::string("chat template error: ") + e.what());
-  }
-  if (data_->kind == ChatFormatKind::Inkling2) {
-    if (!thinking_enabled) {
-      prompt.text += MESSAGE_MODEL;
-      prompt.text += CONTENT_TEXT;
-      prompt.prefill_ids = no_thinking_prefill();
+  if (data_->kind == ChatFormatKind::DeepSeekV4) {
+    Json ds_case = Json::object();
+    ds_case["messages"] = context["messages"];
+    if (!context["tools"].is_null()) {
+      ds_case["tools"] = context["tools"];
+      auto& ds_msgs = ds_case["messages"];
+      if (ds_msgs.is_array() && !ds_msgs.empty() && ds_msgs[0].is_object() &&
+          ds_msgs[0].value("role", std::string{}) != "system") {
+        Json with_sys = Json::array();
+        with_sys.push_back(Json{{"role", "system"}, {"content", ""}});
+        for (auto& m : ds_msgs) with_sys.push_back(std::move(m));
+        ds_msgs = std::move(with_sys);
+      }
     }
-  } else {
+    ds_case["thinking_mode"] = thinking_enabled ? "thinking" : "chat";
+    if (thinking_enabled && !effort.is_null()) {
+      if (effort.is_string()) {
+        const std::string low = uni::py_lower(uni::py_strip(effort.get_ref<const std::string&>()));
+        if (low == "none" || low == "minimal" || low == "low") ds_case["reasoning_effort"] = "low";
+        else if (low == "medium" || low == "high") ds_case["reasoning_effort"] = "high";
+        else if (low == "xhigh" || low == "max") ds_case["reasoning_effort"] = "max";
+        else throw ChatError("invalid reasoning_effort " + py::repr(effort) + " for deepseek_v4", "reasoning_effort");
+      } else {
+        ds_case["reasoning_effort"] = effort;
+      }
+    }
+    ingine::model::deepseek::EncodeOptions ds_opts;
+    std::string ds_err;
+    if (!ingine::model::deepseek::encode_openai_case_json(ds_case, ds_opts, &prompt.text, &ds_err)) {
+      throw ChatError("deepseek chat render error: " + ds_err);
+    }
     if (thinking_enabled) prompt.prefill_ids = {data_->think};
+  } else {
+    try {
+      prompt.text = data_->chat_template.render(context);
+    } catch (const TemplateError& e) {
+      throw ChatError(std::string("chat template error: ") + e.what());
+    }
+    if (data_->kind == ChatFormatKind::Inkling2) {
+      if (!thinking_enabled) {
+        prompt.text += MESSAGE_MODEL;
+        prompt.text += CONTENT_TEXT;
+        prompt.prefill_ids = no_thinking_prefill();
+      }
+    } else {
+      if (thinking_enabled) prompt.prefill_ids = {data_->think};
+    }
   }
   prompt.ids = encode_prompt(*data_, prompt.text, prompt.stats);
   // Verified stable root-prefix boundary directly on the actual rendered token IDs:
@@ -588,6 +660,19 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         root_end = pos;
       } else {
         break;
+      }
+    }
+  } else if (data_->kind == ChatFormatKind::DeepSeekV4 && data_->ds_system >= 0) {
+    std::size_t pos = 0;
+    if (pos < prompt.ids.size() && prompt.ids[pos] == data_->ds_bos) ++pos;
+    if (pos < prompt.ids.size() && prompt.ids[pos] == data_->ds_system) {
+      ++pos;
+      while (pos < prompt.ids.size() && prompt.ids[pos] != data_->ds_user &&
+             prompt.ids[pos] != data_->ds_assistant) {
+        ++pos;
+      }
+      if (pos < prompt.ids.size() && prompt.ids[pos] == data_->ds_user) {
+        root_end = pos;
       }
     }
   }
@@ -630,6 +715,19 @@ RenderedPrompt ChatFormat::render_system_prefix(std::string_view system_prompt, 
         if (pos < full.ids.size() && full.ids[pos] == data_->im_start) {
           prefix_end = pos;
         }
+      }
+    }
+  } else if (data_->kind == ChatFormatKind::DeepSeekV4 && data_->ds_system >= 0) {
+    std::size_t pos = 0;
+    if (pos < full.ids.size() && full.ids[pos] == data_->ds_bos) ++pos;
+    if (pos < full.ids.size() && full.ids[pos] == data_->ds_system) {
+      ++pos;
+      while (pos < full.ids.size() && full.ids[pos] != data_->ds_user &&
+             full.ids[pos] != data_->ds_assistant) {
+        ++pos;
+      }
+      if (pos < full.ids.size() && full.ids[pos] == data_->ds_user) {
+        prefix_end = pos;
       }
     }
   }
@@ -679,7 +777,7 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::v
     stop_.push_back(std::move(s));
   }
   hold_len_ = longest - 1;
-  if (fmt_->kind == ChatFormatKind::Qwen3_5) {
+  if (fmt_->kind == ChatFormatKind::Qwen3_5 || fmt_->kind == ChatFormatKind::DeepSeekV4) {
     state_ = State::Body;
     kind_ = Kind::Text;
   }
@@ -701,7 +799,7 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     saw_stop_token_ = true;
     return out;
   }
-  if (fmt.kind == ChatFormatKind::Qwen3_5) {
+  if (fmt.kind == ChatFormatKind::Qwen3_5 || fmt.kind == ChatFormatKind::DeepSeekV4) {
     if (tok == fmt.think) {
       if (state_ != State::Body || kind_ != Kind::Thinking) {
         end_body(out);
@@ -841,7 +939,20 @@ void StreamParser::end_body(std::vector<Delta>& out) {
   const std::string tail = detok_flush();
   if (!tail.empty()) route(tail, out);
   if (stopped_by_string_) return;
-  if (kind_ == Kind::Text && !hold_.empty()) {
+  if (fmt_->kind == ChatFormatKind::DeepSeekV4) {
+    if (kind_ == Kind::Text && !ds_dsml_hold_.empty()) {
+      std::string rem = std::move(ds_dsml_hold_);
+      ds_dsml_hold_.clear();
+      this->text(rem, out);
+      if (stopped_by_string_) return;
+    }
+    if (kind_ == Kind::Text && !hold_.empty()) {
+      emit_content(hold_, out);
+      hold_.clear();
+    } else if (kind_ == Kind::ToolXml) {
+      close_deepseek_tool(out, false);
+    }
+  } else if (kind_ == Kind::Text && !hold_.empty()) {
     emit_content(hold_, out);
     hold_.clear();
   } else if (kind_ == Kind::ToolJson && tool_) {
@@ -858,6 +969,18 @@ void StreamParser::route(const std::string& text, std::vector<Delta>& out) {
     reasoning_ += text;
     out.push_back(Delta{.reasoning_content = text});
   } else if (kind_ == Kind::Text) {
+    if (fmt_->kind == ChatFormatKind::DeepSeekV4) {
+      std::string s = text;
+      if (qwen_strip_leading_newlines_) {
+        std::size_t i = 0;
+        while (i < s.size() && s[i] == '\n') ++i;
+        if (i == s.size()) return;
+        qwen_strip_leading_newlines_ = false;
+        s = s.substr(i);
+      }
+      route_deepseek_text(std::move(s), out);
+      return;
+    }
     if (fmt_->kind == ChatFormatKind::Qwen3_5 && qwen_strip_leading_newlines_) {
       std::size_t i = 0;
       while (i < text.size() && text[i] == '\n') ++i;
@@ -870,8 +993,127 @@ void StreamParser::route(const std::string& text, std::vector<Delta>& out) {
   } else if (kind_ == Kind::ToolJson) {
     tool_text(text, out);
   } else if (kind_ == Kind::ToolXml) {
-    xml_tool_buf_ += text;
+    if (fmt_->kind == ChatFormatKind::DeepSeekV4) {
+      route_deepseek_text(text, out);
+    } else {
+      xml_tool_buf_ += text;
+    }
   }
+}
+
+namespace {
+std::size_t longest_suffix_prefix_bytes(std::string_view buf, std::string_view needle) {
+  if (needle.size() <= 1 || buf.empty()) return 0;
+  const std::size_t max_k = std::min(buf.size(), needle.size() - 1);
+  for (std::size_t k = max_k; k > 0; --k) {
+    if (buf.substr(buf.size() - k, k) == needle.substr(0, k)) return k;
+  }
+  return 0;
+}
+}  // namespace
+
+void StreamParser::route_deepseek_text(std::string incoming, std::vector<Delta>& out) {
+  static constexpr std::string_view kDsmlOpen = "<｜DSML｜ calls>";
+  static constexpr std::string_view kDsmlOpenNl = "\n\n<｜DSML｜ calls>";
+  static constexpr std::string_view kDsmlClose = "</｜DSML｜ calls>";
+
+  if (kind_ == Kind::Text) {
+    ds_dsml_hold_ += incoming;
+  } else if (kind_ == Kind::ToolXml) {
+    xml_tool_buf_ += incoming;
+  }
+
+  while (!stopped_by_string_) {
+    if (kind_ == Kind::Text) {
+      const std::size_t p_nl = ds_dsml_hold_.find(kDsmlOpenNl);
+      const std::size_t p_open = ds_dsml_hold_.find(kDsmlOpen);
+      if (p_nl != std::string::npos && (p_open == std::string::npos || p_nl <= p_open)) {
+        if (p_nl > 0) this->text(ds_dsml_hold_.substr(0, p_nl), out);
+        if (stopped_by_string_) {
+          ds_dsml_hold_.clear();
+          return;
+        }
+        if (!hold_.empty()) {
+          emit_content(hold_, out);
+          hold_.clear();
+        }
+        xml_tool_buf_ = ds_dsml_hold_.substr(p_nl + 2);
+        ds_dsml_hold_.clear();
+        kind_ = Kind::ToolXml;
+        continue;
+      }
+      if (p_open != std::string::npos) {
+        if (p_open > 0) this->text(ds_dsml_hold_.substr(0, p_open), out);
+        if (stopped_by_string_) {
+          ds_dsml_hold_.clear();
+          return;
+        }
+        if (!hold_.empty()) {
+          emit_content(hold_, out);
+          hold_.clear();
+        }
+        xml_tool_buf_ = ds_dsml_hold_.substr(p_open);
+        ds_dsml_hold_.clear();
+        kind_ = Kind::ToolXml;
+        continue;
+      }
+      const std::size_t keep = std::max(longest_suffix_prefix_bytes(ds_dsml_hold_, kDsmlOpenNl),
+                                        longest_suffix_prefix_bytes(ds_dsml_hold_, kDsmlOpen));
+      if (ds_dsml_hold_.size() > keep) {
+        const std::size_t emit_n = ds_dsml_hold_.size() - keep;
+        std::string safe = ds_dsml_hold_.substr(0, emit_n);
+        ds_dsml_hold_.erase(0, emit_n);
+        this->text(safe, out);
+        if (stopped_by_string_) ds_dsml_hold_.clear();
+      }
+      break;
+    } else if (kind_ == Kind::ToolXml) {
+      const std::size_t p_end = xml_tool_buf_.find(kDsmlClose);
+      if (p_end != std::string::npos) {
+        const std::size_t block_end = p_end + kDsmlClose.size();
+        std::string rest = xml_tool_buf_.substr(block_end);
+        xml_tool_buf_.resize(block_end);
+        close_deepseek_tool(out, /*complete=*/true);
+        kind_ = Kind::Text;
+        qwen_strip_leading_newlines_ = true;
+        if (!rest.empty()) {
+          std::size_t i = 0;
+          while (i < rest.size() && rest[i] == '\n') ++i;
+          if (i < rest.size()) {
+            qwen_strip_leading_newlines_ = false;
+            ds_dsml_hold_ += rest.substr(i);
+            continue;
+          }
+        }
+      }
+      break;
+    } else {
+      break;
+    }
+  }
+}
+
+void StreamParser::close_deepseek_tool(std::vector<Delta>& out, bool complete) {
+  if (xml_tool_buf_.empty()) return;
+  if (complete) {
+    ingine::model::deepseek::ParsedAssistantMessage parsed;
+    std::string err;
+    if (ingine::model::deepseek::parse_completion_text(
+            "\n\n" + xml_tool_buf_, ingine::model::deepseek::ThinkingMode::Chat, &parsed, &err) &&
+        !parsed.tool_calls.empty()) {
+      for (const auto& tc : parsed.tool_calls) {
+        const std::string full_name = tc.ns.empty() ? tc.name : (tc.ns + "::" + tc.name);
+        const std::string id = tc.id.empty() ? new_id_() : tc.id;
+        const int index = static_cast<int>(tool_calls_.size());
+        tool_calls_.push_back(ToolCall{id, full_name, tc.arguments_json});
+        out.push_back(Delta{.tool_call = ToolCallDelta{index, id, full_name, tc.arguments_json}});
+      }
+      xml_tool_buf_.clear();
+      return;
+    }
+  }
+  emit_content(xml_tool_buf_, out);
+  xml_tool_buf_.clear();
 }
 
 void StreamParser::emit_content(std::string_view text, std::vector<Delta>& out) {

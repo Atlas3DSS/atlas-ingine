@@ -47,6 +47,7 @@ enum class ChatFormatKind : std::uint8_t {
   Inkling2 = 0,
   Qwen3_5 = 1,
   EmbeddingGemma2 = 2,
+  DeepSeekV4 = 3,
 };
 
 // Invalid chat request (HTTP 400); `param` names the offending request field. what() is the Python message.
@@ -166,6 +167,8 @@ class StreamParser {
   void tool_text(const std::string& text, std::vector<Delta>& out);
   void close_tool(std::vector<Delta>& out);
   void close_qwen_tool(std::vector<Delta>& out, bool complete);
+  void route_deepseek_text(std::string text, std::vector<Delta>& out);
+  void close_deepseek_tool(std::vector<Delta>& out, bool complete);
 
   std::shared_ptr<const detail::FormatData> fmt_;
   std::vector<std::string> stop_;
@@ -179,6 +182,7 @@ class StreamParser {
   std::string hold_;  // content withheld while it may begin a stop string
   std::optional<ToolState> tool_;
   std::string xml_tool_buf_;
+  std::string ds_dsml_hold_;
   bool qwen_strip_leading_newlines_ = false;
   std::string reasoning_, content_;
   std::vector<ToolCall> tool_calls_;
@@ -193,7 +197,9 @@ class StreamParser {
 // methods are thread-safe.
 class ChatFormat {
  public:
-  static ChatFormat load(const std::filesystem::path& model_dir);  // tokenizer.json + chat_template.jinja
+  // Loads tokenizer.json (or explicit override / parent fallback for GGUF-only dirs) + chat_template.jinja.
+  static ChatFormat load(const std::filesystem::path& model_dir,
+                         const std::filesystem::path& tokenizer_override = {});
 
   // ChatFormat.render(messages, tools=tools, reasoning_effort=..., enable_thinking=..., **template_kwargs).
   // `tools` null = absent. Throws ChatError. The ids are tokenised incrementally against the most recent renders

@@ -63,7 +63,8 @@ struct TokenBoundary {
 
 class Tokenizer {
  public:
-  static Tokenizer load(const std::filesystem::path& model_dir);  // reads model_dir/tokenizer.json
+  static Tokenizer load(const std::filesystem::path& model_dir);  // reads model_dir/tokenizer.json (or json file)
+  static Tokenizer load_file(const std::filesystem::path& tokenizer_json);
   static Tokenizer from_json(std::string_view tokenizer_json);
 
   // special: recognise added tokens in the text (tokenizer.encode(text, add_special_tokens=False));
@@ -96,7 +97,7 @@ class Tokenizer {
   std::size_t vocab_size() const noexcept { return token_bytes_.size(); }
 
   enum class NormalizerKind : std::uint8_t { None = 0, Nfc = 1, ReplaceSpaceToMetaspace = 2 };
-  enum class SplitMode : std::uint8_t { O200k = 0, Qwen2 = 1, ChatGlm4 = 2, GemmaBpe = 3 };
+  enum class SplitMode : std::uint8_t { O200k = 0, Qwen2 = 1, ChatGlm4 = 2, GemmaBpe = 3, DeepSeek = 4 };
 
   NormalizerKind normalizer_kind() const noexcept { return normalizer_; }
   SplitMode split_mode() const noexcept { return split_mode_; }
