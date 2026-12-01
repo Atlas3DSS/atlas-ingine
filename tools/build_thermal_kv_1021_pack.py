@@ -271,21 +271,31 @@ def build_fit_split(tok: Tokenizer, out_dir: Path, fit_tokens: int) -> dict[str,
 
 
 def make_scale_probes(
-    scale_idx: int, scale_tokens: int, probes_per_subfamily: int = 6
+    scale_idx: int,
+    scale_tokens: int,
+    prev_floor: int | None = None,
+    probes_per_subfamily: int = 6,
+    multi_depth: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Create 4 sub-families x `probes_per_subfamily` (= 24 probes/scale, 96 total across 262K..5M)
-    placed across early/mid/late aging regions BEFORE `scale_tokens`, guaranteeing d >> 1024 at checkpoint time."""
+    """Create 4 sub-families x `probes_per_subfamily` (= 24 probes/scale) placed across aging regions BEFORE
+    `scale_tokens`, guaranteeing d >> 1024 at checkpoint time. When `multi_depth=True`, pairs k=0..1, 2..3, 4..5
+    span early (2..22%), middle (35..65%), and late (77..96%) depths across [0, scale_tokens)."""
     tag = f"S{scale_idx}_{scale_tokens // 1000}K"
-    prev_floor = 0 if scale_idx == 0 else DEFAULT_SCALES[scale_idx - 1]
+    if prev_floor is None:
+        prev_floor = 0 if scale_idx == 0 else DEFAULT_SCALES[scale_idx - 1]
     span_lo = prev_floor + int((scale_tokens - prev_floor) * 0.06)
     span_width = int((scale_tokens - prev_floor) * 0.78)
 
-    # 24 globally unique names/entities across 4 scales x 6 probes/subfamily (zero fit/eval or cross-probe overlap!)
+    # 48 globally unique names/entities (up to 8 scales x 6 probes/subfamily; zero fit/eval or cross-probe overlap!)
     all_codenames = (
         "Obsidian", "Cobalt", "Amber", "Quartz", "Basalt", "Topaz",
         "Onyx", "Garnet", "Beryl", "Zircon", "Jasper", "Flint",
         "Pyrite", "Slate", "Mica", "Opal", "Bauxite", "Galena",
         "Cinnabar", "Malachite", "Azurite", "Feldspar", "Peridot", "Spinel",
+        "Corundum", "Rhodonite", "Tourmaline", "Chrysoberyl", "Apatite", "Fluorite",
+        "Cassiterite", "Hematite", "Magnetite", "Ilmenite", "Rutile", "Sodalite",
+        "Olivine", "Andalusite", "Kyanite", "Staurolite", "Monazite", "Scheelite",
+        "Wolframite", "Molybdenite", "Bornite", "Chalcocite", "Stibnite", "Realgar",
     )
     all_catalysts = (
         "vanadium-silica", "palladium-alumina", "nickel-zirconia",
@@ -301,6 +311,10 @@ def make_scale_probes(
         "Polaris", "Cygnet", "Lynx", "Orion", "Vega", "Altair",
         "Rigel", "Deneb", "Spica", "Antares", "Capella", "Procyon",
         "Sirius", "Arcturus", "Aldebaran", "Regulus", "Fomalhaut", "Canopus",
+        "Bellatrix", "Betelgeuse", "Achernar", "Hadar", "Mimosa", "Castor",
+        "Pollux", "Alnilam", "Alnitak", "Mintaka", "Saiph", "Mirfak",
+        "Alpheratz", "Algol", "Rasalhague", "Shaula", "Kaus", "Nunki",
+        "Sadr", "Schedar", "Caph", "Diphda", "Hamal", "Markab",
     )
 
     injections: list[dict[str, Any]] = []
@@ -308,11 +322,29 @@ def make_scale_probes(
 
     for k in range(probes_per_subfamily):
         gid = scale_idx * probes_per_subfamily + k
-        # 11 strictly disjoint role bands (0.088 apart) with jitter <= 0.055 so ZERO spans ever share a 256-tok page!
-        jitter = int((k * 0.011) * span_width)
-        def ordered_pos(base_frac: float) -> int:
-            p = span_lo + int(span_width * base_frac) + jitter
-            return min(span_lo + span_width - 256, max(span_lo + 256, p))
+        if multi_depth:
+            if k < 2:
+                depth_band = "early"
+                band_lo = int(scale_tokens * (0.025 + 0.085 * k))
+                band_w = int(scale_tokens * 0.075)
+            elif k < 4:
+                depth_band = "middle"
+                band_lo = int(scale_tokens * (0.36 + 0.13 * (k - 2)))
+                band_w = int(scale_tokens * 0.11)
+            else:
+                depth_band = "late"
+                band_lo = int(scale_tokens * (0.77 + 0.095 * (k - 4)))
+                band_w = int(scale_tokens * 0.085)
+            def ordered_pos(base_frac: float, _lo: int = band_lo, _w: int = band_w) -> int:
+                p = _lo + int(_w * base_frac)
+                return min(scale_tokens - 131072, max(8192, p))
+        else:
+            depth_band = "band"
+            # 11 strictly disjoint role bands (0.088 apart) with jitter <= 0.055 so ZERO spans ever share a 256-tok page!
+            jitter = int((k * 0.011) * span_width)
+            def ordered_pos(base_frac: float, _j: int = jitter) -> int:
+                p = span_lo + int(span_width * base_frac) + _j
+                return min(span_lo + span_width - 256, max(span_lo + 256, p))
 
         # Sub-family A1: Exact Verified Ledger version override (v1 -> v2)
         tx_key = f"TX_S{scale_idx}P{k}_{40100 + scale_idx * 1000 + k * 73}"
@@ -326,14 +358,14 @@ def make_scale_probes(
         bind_val = f"{74100 + scale_idx * 1000 + k * 89 + 17}"
 
         # Sub-family B: Unstructured Non-Needle Multi-Hop Synthesis (3 distant prose memos, ZERO [VERIFIED_LEDGER] tags!)
-        cname = all_codenames[gid % len(all_codenames)]
+        cname = all_codenames[gid] if gid < len(all_codenames) else f"{all_codenames[gid % len(all_codenames)]}S{scale_idx}P{k}"
         cat = all_catalysts[k % len(all_catalysts)]
         solv = all_solvents[(scale_idx + k) % len(all_solvents)]
         thr = f"{335 + gid * 5} K"
         outc = f"{all_outcomes[k % len(all_outcomes)]}-{scale_idx + 1}{k + 1}"
 
         # Sub-family C: Dead-End Basin Distraction (2 refuted traps + 1 valid surviving synthesis path)
-        pname = all_reactors[gid % len(all_reactors)]
+        pname = all_reactors[gid] if gid < len(all_reactors) else f"{all_reactors[gid % len(all_reactors)]}S{scale_idx}P{k}"
         bad_action = f"OVERPRESSURE-DUMP-{scale_idx + 1}{k + 1}"
         good_action = f"STAGED-COOLING-{scale_idx + 1}{k + 1}"
 
@@ -456,6 +488,7 @@ def make_scale_probes(
             {
                 "probe_id": f"{tag}_ledger_override_p{k}",
                 "checkpoint_scale": scale_tokens,
+                "depth_band": depth_band,
                 "family": "exact_ledger_needle",
                 "subfamily": "ledger_override",
                 "question": (
@@ -470,6 +503,7 @@ def make_scale_probes(
             {
                 "probe_id": f"{tag}_ledger_bind_p{k}",
                 "checkpoint_scale": scale_tokens,
+                "depth_band": depth_band,
                 "family": "exact_ledger_needle",
                 "subfamily": "ledger_bind",
                 "question": (
@@ -484,6 +518,7 @@ def make_scale_probes(
             {
                 "probe_id": f"{tag}_non_needle_multihop_p{k}",
                 "checkpoint_scale": scale_tokens,
+                "depth_band": depth_band,
                 "family": "non_needle_multihop_synthesis",
                 "subfamily": "non_needle_multihop",
                 "question": (
@@ -499,6 +534,7 @@ def make_scale_probes(
             {
                 "probe_id": f"{tag}_deadend_basin_p{k}",
                 "checkpoint_scale": scale_tokens,
+                "depth_band": depth_band,
                 "family": "deadend_basin_synthesis",
                 "subfamily": "deadend_basin",
                 "question": (
@@ -527,6 +563,11 @@ def main() -> int:
         "(the 20M repro uses 5000000,10000000,16000000,20000000)",
     )
     ap.add_argument(
+        "--multi-depth-final-scale",
+        action="store_true",
+        help="spread final-scale probes across early/middle/late depths of [0, max_scale) for multi-depth recall eval",
+    )
+    ap.add_argument(
         "--allow-tokenizer-sha-mismatch",
         action="store_true",
         help="build with a tokenizer.json other than the pinned one (special-token IDs are then unverified)",
@@ -553,7 +594,9 @@ def main() -> int:
     all_injections: list[dict[str, Any]] = []
     all_probes: list[dict[str, Any]] = []
     for idx, sc in enumerate(scales):
-        injs, prbs = make_scale_probes(idx, sc)
+        prev_floor = 0 if idx == 0 else scales[idx - 1]
+        is_final_md = bool(args.multi_depth_final_scale and idx == len(scales) - 1)
+        injs, prbs = make_scale_probes(idx, sc, prev_floor=prev_floor, multi_depth=is_final_md)
         for inj in injs:
             inj["scale_idx"] = idx
             inj["checkpoint_scale"] = sc
@@ -566,6 +609,10 @@ def main() -> int:
             p["question_ids"] = q_pre + q_cnt + q_cls
             all_probes.append(p)
     all_injections.sort(key=lambda x: x["target_pos"])
+    # Ensure at least 1024 tokens between any two injection targets so spans never share a 256-tok page.
+    for i in range(1, len(all_injections)):
+        if all_injections[i]["target_pos"] < all_injections[i - 1]["target_pos"] + 1024:
+            all_injections[i]["target_pos"] = all_injections[i - 1]["target_pos"] + 1024
 
     # 3. Stream-generate the exact 5,000,000-token binary int32 array with canonical Inkling chat header (pinned in n_sinks=64)
     max_scale = scales[-1]

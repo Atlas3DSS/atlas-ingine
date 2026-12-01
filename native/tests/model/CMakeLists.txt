@@ -68,6 +68,9 @@ if(TARGET ingine_model)
   ingine_add_test(NAME model_eval_thermal_kv_1021_retrieval_cpu
                   SOURCES test_eval_thermal_kv_1021_retrieval_cpu.cpp eval_thermal_kv_1021_retrieval.cpp
                   LIBS ingine_model Threads::Threads TIMEOUT 300)
+  ingine_add_test(NAME model_thermal_kv_100m_overflow_cpu
+                  SOURCES test_thermal_kv_100m_overflow_cpu.cpp eval_thermal_kv_1021_retrieval.cpp
+                  LIBS ingine_model Threads::Threads TIMEOUT 300)
   # Standalone #1034 Thermal-Sparse Speculative Drafting unit + CUDA parity & speed gate
   add_executable(eval_thermal_spec_1034 eval_thermal_spec_1034.cpp)
   target_link_libraries(eval_thermal_spec_1034 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
