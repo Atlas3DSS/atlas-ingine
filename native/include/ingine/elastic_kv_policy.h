@@ -402,6 +402,29 @@ struct ResolvedElasticRetrievalConfig {
   int rehydrate_top_k = kElasticDefaultRehydrateTopK;
 };
 
+inline ResolvedElasticRetrievalConfig resolve_elastic_retrieval_config(const ElasticRetrievalConfig& cfg) noexcept {
+  ResolvedElasticRetrievalConfig out;
+  if (cfg.v3_preset) {
+    out.rare_idf_selectivity = true;
+    out.idf_df_power = kElasticV3PresetIdfDfPower;
+    out.min_idf_ratio = kElasticV3PresetMinIdfRatio;
+    out.two_hop_bridge = true;
+    out.two_hop_pass1_k = kElasticV3PresetTwoHopPass1K;
+    out.continuation_halo_pages = kElasticV3PresetContinuationHaloPages;
+    out.max_rehydrate_pages = kElasticV3PresetMaxRehydratePages;
+    out.rehydrate_top_k = kElasticV3PresetRehydrateTopK;
+  }
+  if (cfg.rare_idf_selectivity) out.rare_idf_selectivity = true;
+  if (cfg.idf_df_power.has_value()) out.idf_df_power = *cfg.idf_df_power;
+  if (cfg.min_idf_ratio.has_value()) out.min_idf_ratio = *cfg.min_idf_ratio;
+  if (cfg.two_hop_bridge) out.two_hop_bridge = true;
+  if (cfg.two_hop_pass1_k.has_value()) out.two_hop_pass1_k = *cfg.two_hop_pass1_k;
+  if (cfg.continuation_halo_pages.has_value()) out.continuation_halo_pages = *cfg.continuation_halo_pages;
+  if (cfg.max_rehydrate_pages.has_value()) out.max_rehydrate_pages = *cfg.max_rehydrate_pages;
+  if (cfg.rehydrate_top_k.has_value()) out.rehydrate_top_k = *cfg.rehydrate_top_k;
+  return out;
+}
+
 inline std::string validate_elastic_retrieval_config(const ElasticRetrievalConfig& cfg) {
   if (cfg.idf_df_power.has_value() &&
       (!std::isfinite(*cfg.idf_df_power) || *cfg.idf_df_power < 0.0 || *cfg.idf_df_power > 4.0)) {
@@ -425,30 +448,13 @@ inline std::string validate_elastic_retrieval_config(const ElasticRetrievalConfi
   if (cfg.rehydrate_top_k.has_value() && (*cfg.rehydrate_top_k < 1 || *cfg.rehydrate_top_k > 64)) {
     return "--rehydrate-top-k must be between 1 and 64 (got " + std::to_string(*cfg.rehydrate_top_k) + ")";
   }
-  return {};
-}
-
-inline ResolvedElasticRetrievalConfig resolve_elastic_retrieval_config(const ElasticRetrievalConfig& cfg) noexcept {
-  ResolvedElasticRetrievalConfig out;
-  if (cfg.v3_preset) {
-    out.rare_idf_selectivity = true;
-    out.idf_df_power = kElasticV3PresetIdfDfPower;
-    out.min_idf_ratio = kElasticV3PresetMinIdfRatio;
-    out.two_hop_bridge = true;
-    out.two_hop_pass1_k = kElasticV3PresetTwoHopPass1K;
-    out.continuation_halo_pages = kElasticV3PresetContinuationHaloPages;
-    out.max_rehydrate_pages = kElasticV3PresetMaxRehydratePages;
-    out.rehydrate_top_k = kElasticV3PresetRehydrateTopK;
+  const ResolvedElasticRetrievalConfig resolved = resolve_elastic_retrieval_config(cfg);
+  if (resolved.max_rehydrate_pages > 0 && resolved.max_rehydrate_pages < resolved.rehydrate_top_k) {
+    return "--max-rehydrate-pages (" + std::to_string(resolved.max_rehydrate_pages) +
+           ") must be 0 (auto) or >= effective --rehydrate-top-k (" +
+           std::to_string(resolved.rehydrate_top_k) + ")";
   }
-  if (cfg.rare_idf_selectivity) out.rare_idf_selectivity = true;
-  if (cfg.idf_df_power.has_value()) out.idf_df_power = *cfg.idf_df_power;
-  if (cfg.min_idf_ratio.has_value()) out.min_idf_ratio = *cfg.min_idf_ratio;
-  if (cfg.two_hop_bridge) out.two_hop_bridge = true;
-  if (cfg.two_hop_pass1_k.has_value()) out.two_hop_pass1_k = *cfg.two_hop_pass1_k;
-  if (cfg.continuation_halo_pages.has_value()) out.continuation_halo_pages = *cfg.continuation_halo_pages;
-  if (cfg.max_rehydrate_pages.has_value()) out.max_rehydrate_pages = *cfg.max_rehydrate_pages;
-  if (cfg.rehydrate_top_k.has_value()) out.rehydrate_top_k = *cfg.rehydrate_top_k;
-  return out;
+  return {};
 }
 
 inline std::string validate_elastic_q_tail_tokens(bool given, int q_tail_tokens) {

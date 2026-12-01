@@ -469,7 +469,48 @@ void test_verified_ledger_bind_chunk_boundary_truncation() {
     CHECK(rec.has_value() && rec->value == "TARGET_99", "newline-terminated BIND RHS exact");
   }
 
-  std::printf("  [OK] test_verified_ledger_bind_chunk_boundary_truncation (S1_5242K_ledger_bind_p4 + exhaustive prefix cuts)\n");
+  // Status truncation hardening for re_kv / re_tx / re_acct: lookahead slice cutting status=COMMITTED
+  // mid-word (e.g. status=COM) must fail verification rather than committing version=1 with status="COM"
+  // and blocking the full record or SUPERSEDED transitions on subsequent versions.
+  {
+    const std::vector<std::string> full_records = {
+        "[VERIFIED_LEDGER] key=TX_CUT attr=receipt value=RCPT_V1 version=1 status=COMMITTED\n",
+        "[VERIFIED_LEDGER] tx=TX_99 receipt=RCPT_99 version=1 status=COMMITTED\n",
+        "[VERIFIED_LEDGER] account=ACCT_7 seq=3 code=CODE_7 status=COMMITTED\n",
+    };
+    for (const auto& full : full_records) {
+      const std::size_t st_pos = full.find("status=") + 7;
+      for (std::size_t cut = st_pos + 1; cut < st_pos + 9; ++cut) {  // "C" .. "COMMITTE"
+        VerifiedLedger1021 l;
+        auto [cnt, ok] = l.ingest_text_span(full.substr(0, cut), 100);
+        CHECK(cnt == 0 && !ok, "mid-status lookahead slice must NOT commit truncated status");
+      }
+      // Next chunk with full newline-terminated line commits cleanly.
+      VerifiedLedger1021 l;
+      auto [cnt_full, ok_full] = l.ingest_text_span(full, 100);
+      CHECK(cnt_full == 1 && ok_full, "full status=COMMITTED line commits cleanly");
+      // Single-span JSON record ending in exact status=COMMITTED without trailing newline also commits cleanly.
+      VerifiedLedger1021 l_json;
+      auto [cnt_j, ok_j] = l_json.ingest_text_span(full.substr(0, full.size() - 1), 100);
+      CHECK(cnt_j == 1 && ok_j, "single-span record ending in complete status=COMMITTED commits");
+    }
+    // Verify version=2 cleanly supersedes version=1 after a rejected mid-status chunk.
+    VerifiedLedger1021 l;
+    auto [c_cut, ok_cut] = l.ingest_text_span(
+        "[VERIFIED_LEDGER] key=TX_CUT attr=receipt value=RCPT_V1 version=1 status=COM", 100);
+    CHECK(c_cut == 0 && !ok_cut, "truncated status=COM rejected");
+    auto [c_v1, ok_v1] = l.ingest_text_span(
+        "[VERIFIED_LEDGER] key=TX_CUT attr=receipt value=RCPT_V1 version=1 status=COMMITTED\n", 100);
+    auto [c_v2, ok_v2] = l.ingest_text_span(
+        "[VERIFIED_LEDGER] key=TX_CUT attr=receipt value=RCPT_V2 version=2 status=COMMITTED\n", 200);
+    CHECK(c_v1 == 1 && ok_v1 && c_v2 == 1 && ok_v2, "v1 and v2 commit cleanly after rejected truncation");
+    auto v1 = l.lookup_version("TX_CUT", "receipt", 1);
+    auto v2 = l.lookup_version("TX_CUT", "receipt", 2);
+    CHECK(v1.has_value() && v1->status == "SUPERSEDED" && v2.has_value() && v2->status == "COMMITTED",
+          "v1 cleanly transitions to SUPERSEDED on v2 commit");
+  }
+
+  std::printf("  [OK] test_verified_ledger_bind_chunk_boundary_truncation (S1_5242K_ledger_bind_p4 + status-cut + exhaustive prefix cuts)\n");
 }
 
 void test_deep_metal_ram_park_and_0bitdiff_rehydrate() {

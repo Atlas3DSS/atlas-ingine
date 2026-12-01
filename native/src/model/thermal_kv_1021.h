@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -417,7 +418,18 @@ class DeepMetalRamStore {
       const std::vector<std::int64_t>* active_gap_next_starts = nullptr) const;
 
   // O(1) lazy logical_start -> page_id lookup (carries zero retained heap until called or halo > 0).
-  int find_page_by_logical_start(std::int64_t logical_start) const noexcept;
+  int find_page_by_logical_start(std::int64_t logical_start) const;
+
+  // Identify parked continuation pages whose immediate logical predecessor is still held in VRAM
+  // (an active_lpos gap) and matches rare query tokens above min_seg_idf = max(0.35, opts.min_idf_ratio).
+  // Accumulates act_df over gap segments, sets df_tot = token_doc_freq(tid) + act_df[tid], and skips
+  // query tokens with df_tot == 0 so unseen chat-template/framing tokens never dilute seg_idf.
+  std::vector<std::int64_t> select_active_gap_next_starts(
+      const std::vector<std::int64_t>& active_lpos,
+      std::span<const std::int32_t> prompt_token_ids,
+      const std::vector<std::int32_t>& query_token_ids,
+      int n_sinks, int recent_tail, int micro_page_tokens,
+      const RetrievalOptions& opts, int max_seeds = 2) const;
 
   // Standard Okapi BM25 (k1=1.2, b=0.75) retrieval over parked text chunks (B2 matched-stream RAG baseline).
   std::vector<PageRetrievalHit> retrieve_bm25_top_k(const std::vector<std::int32_t>& query_token_ids, int top_k,

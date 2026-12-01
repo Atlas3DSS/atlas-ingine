@@ -514,6 +514,48 @@ int main() {
       bad.rehydrate_top_k = 0;
       CHECK(!validate_elastic_retrieval_config(bad).empty());
     }
+    // max_rehydrate_pages > 0 must be >= effective rehydrate_top_k (0 means auto).
+    {
+      ElasticRetrievalConfig bad;
+      bad.max_rehydrate_pages = 2;
+      bad.rehydrate_top_k = 8;
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.v3_preset = true;
+      bad.max_rehydrate_pages = 2;  // preset rehydrate_top_k=4
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.max_rehydrate_pages = 2;  // default rehydrate_top_k=8
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.v3_preset = true;
+      bad.rehydrate_top_k = 10;  // preset max_rehydrate_pages=8
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig ok_auto;
+      ok_auto.v3_preset = true;
+      ok_auto.max_rehydrate_pages = 0;
+      CHECK(validate_elastic_retrieval_config(ok_auto).empty());
+    }
+    {
+      ElasticRetrievalConfig ok_eq;
+      ok_eq.v3_preset = true;
+      ok_eq.max_rehydrate_pages = 4;
+      CHECK(validate_elastic_retrieval_config(ok_eq).empty());
+    }
+    {
+      ElasticRetrievalConfig ok_pair;
+      ok_pair.max_rehydrate_pages = 2;
+      ok_pair.rehydrate_top_k = 2;
+      CHECK(validate_elastic_retrieval_config(ok_pair).empty());
+    }
   }
 
 #if defined(__linux__)

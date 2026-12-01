@@ -729,21 +729,30 @@ std::pair<int, bool> VerifiedLedger1021::ingest_text_span(const std::string& spa
     LedgerRecord rec;
     rec.logical_pos = logical_start_pos;
     rec.span_sha256 = span_hash;
-    if (std::regex_search(line, m, re_tx)) {
+    // Guard status=([A-Z_]+) against streaming chunk lookahead cutting mid-word (e.g. status=COM):
+    // require a terminator after status (newline, trailing punctuation/whitespace) or a complete known status.
+    auto has_terminated_status = [&](const std::smatch& match, std::size_t status_group) -> bool {
+      const std::size_t end_pos = std::size_t(match.position(status_group) + match.length(status_group));
+      if (end_pos < line.size() || has_newline) return true;
+      const std::string st = match[status_group].str();
+      return st == "COMMITTED" || st == "SUPERSEDED" || st == "REVOKED" || st == "PENDING" ||
+             st == "VERIFIED" || st == "ABORTED" || st == "FAILED" || st == "REJECTED";
+    };
+    if (std::regex_search(line, m, re_tx) && has_terminated_status(m, 5)) {
       rec.entity_key = m[1].str();
       rec.attribute = "receipt";
       rec.value = m[2].str();
       rec.version = m[3].matched ? std::stoi(m[3].str()) : 1;
       rec.status = m[5].str();
       rec.record_id = rec.entity_key + ":receipt:v" + std::to_string(rec.version);
-    } else if (std::regex_search(line, m, re_acct)) {
+    } else if (std::regex_search(line, m, re_acct) && has_terminated_status(m, 4)) {
       rec.entity_key = m[1].str();
       rec.attribute = "seq_" + m[2].str();
       rec.value = m[3].str();
       rec.version = 1;
       rec.status = m[4].str();
       rec.record_id = rec.entity_key + ":" + rec.attribute + ":v1";
-    } else if (std::regex_search(line, m, re_kv)) {
+    } else if (std::regex_search(line, m, re_kv) && has_terminated_status(m, 5)) {
       rec.entity_key = m[1].str();
       rec.attribute = m[2].str();
       rec.value = m[3].str();
@@ -1303,10 +1312,108 @@ void DeepMetalRamStore::sync_logical_start_index() const {
   }
 }
 
-int DeepMetalRamStore::find_page_by_logical_start(std::int64_t logical_start) const noexcept {
+int DeepMetalRamStore::find_page_by_logical_start(std::int64_t logical_start) const {
   if (logical_start_synced_ != pages_.size()) sync_logical_start_index();
   const auto it = page_id_by_logical_start_.find(logical_start);
   return it == page_id_by_logical_start_.end() ? -1 : it->second;
+}
+
+std::vector<std::int64_t> DeepMetalRamStore::select_active_gap_next_starts(
+    const std::vector<std::int64_t>& active_lpos,
+    std::span<const std::int32_t> prompt_token_ids,
+    const std::vector<std::int32_t>& query_token_ids,
+    int n_sinks, int recent_tail, int micro_page_tokens,
+    const RetrievalOptions& opts, int max_seeds) const {
+  if (opts.continuation_halo_pages <= 0 || max_seeds <= 0 || micro_page_tokens <= 0 ||
+      query_token_ids.empty() || pages_.empty()) {
+    return {};
+  }
+  const int n_act = int(active_lpos.size());
+  const int sinks = std::max(0, n_sinks);
+  if (n_act <= sinks + std::max(0, recent_tail)) return {};
+
+  sync_logical_start_index();
+  std::vector<std::int32_t> uniq_q = query_token_ids;
+  std::sort(uniq_q.begin(), uniq_q.end());
+  uniq_q.erase(std::unique(uniq_q.begin(), uniq_q.end()), uniq_q.end());
+
+  struct ActiveGapSeg {
+    std::int64_t next_ls;
+    int seg0;
+    int seg1;  // inclusive index in active_lpos
+  };
+  std::vector<ActiveGapSeg> gap_segs;
+  std::unordered_map<std::int32_t, std::uint32_t> act_df;
+  for (int ai = sinks; ai + 1 < n_act; ++ai) {
+    if (active_lpos[std::size_t(ai + 1)] <= active_lpos[std::size_t(ai)] + 1) continue;
+    const std::int64_t next_ls = active_lpos[std::size_t(ai)] + 1;
+    if (page_id_by_logical_start_.find(next_ls) == page_id_by_logical_start_.end()) continue;
+    const int seg0 = std::max(sinks, ai - micro_page_tokens + 1);
+    gap_segs.push_back({next_ls, seg0, ai});
+    std::vector<std::int32_t> seg_q;
+    for (int aj = seg0; aj <= ai; ++aj) {
+      const std::int64_t lp = active_lpos[std::size_t(aj)];
+      if (lp >= 0 && std::size_t(lp) < prompt_token_ids.size()) {
+        const std::int32_t tid = prompt_token_ids[std::size_t(lp)];
+        if (std::binary_search(uniq_q.begin(), uniq_q.end(), tid)) seg_q.push_back(tid);
+      }
+    }
+    std::sort(seg_q.begin(), seg_q.end());
+    seg_q.erase(std::unique(seg_q.begin(), seg_q.end()), seg_q.end());
+    for (std::int32_t tid : seg_q) act_df[tid] += 1u;
+  }
+  if (gap_segs.empty()) return {};
+
+  const double n_docs = double(std::max<std::size_t>(1, pages_.size() + gap_segs.size()));
+  const double df_pow = (opts.idf_df_power > 0.0)
+                            ? opts.idf_df_power
+                            : (opts.inverse_sqrt_df_selectivity ? 0.5 : 0.0);
+  std::vector<std::pair<std::int32_t, double>> q_weights;
+  double q_w_sum = 0.0;
+  for (std::int32_t tid : uniq_q) {
+    const std::uint32_t df_p = token_doc_freq(tid);
+    const auto ait = act_df.find(tid);
+    const std::uint32_t df_a = (ait != act_df.end()) ? ait->second : 0u;
+    const std::uint32_t df_tot = df_p + df_a;
+    if (df_tot == 0u) continue;
+    double w = std::log((1.0 + n_docs) / (1.0 + double(df_tot)));
+    if (df_pow > 0.0) w /= std::pow(double(df_tot), df_pow);
+    if (w > 0.0) {
+      q_weights.emplace_back(tid, w);
+      q_w_sum += w;
+    }
+  }
+  if (q_w_sum <= 1e-12) return {};
+
+  const double min_seg_idf = std::max(0.35, opts.min_idf_ratio);
+  std::vector<std::pair<double, std::int64_t>> scored_gaps;
+  for (const auto& gs : gap_segs) {
+    std::vector<std::int32_t> seg_tids;
+    seg_tids.reserve(std::size_t(gs.seg1 - gs.seg0 + 1));
+    for (int aj = gs.seg0; aj <= gs.seg1; ++aj) {
+      const std::int64_t lp = active_lpos[std::size_t(aj)];
+      if (lp >= 0 && std::size_t(lp) < prompt_token_ids.size()) {
+        seg_tids.push_back(prompt_token_ids[std::size_t(lp)]);
+      }
+    }
+    std::sort(seg_tids.begin(), seg_tids.end());
+    seg_tids.erase(std::unique(seg_tids.begin(), seg_tids.end()), seg_tids.end());
+    double mw = 0.0;
+    for (const auto& [tid, w] : q_weights) {
+      if (std::binary_search(seg_tids.begin(), seg_tids.end(), tid)) mw += w;
+    }
+    const double seg_idf = mw / q_w_sum;
+    if (seg_idf >= min_seg_idf) scored_gaps.emplace_back(seg_idf, gs.next_ls);
+  }
+  std::sort(scored_gaps.begin(), scored_gaps.end(), [](const auto& a, const auto& b) {
+    if (a.first != b.first) return a.first > b.first;
+    return a.second < b.second;
+  });
+  std::vector<std::int64_t> out;
+  for (std::size_t gi = 0; gi < scored_gaps.size() && int(gi) < max_seeds; ++gi) {
+    out.push_back(scored_gaps[gi].second);
+  }
+  return out;
 }
 
 std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
@@ -1780,7 +1887,9 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     }
   }
 
-  if (int(hits.size()) > top_k) hits.resize(std::size_t(top_k));
+  const int effective_top_k =
+      (opts.max_rehydrate_pages > 0) ? std::min(top_k, opts.max_rehydrate_pages) : top_k;
+  if (int(hits.size()) > effective_top_k) hits.resize(std::size_t(effective_top_k));
   const int primary_count = int(hits.size());
   int cont_count = 0;
 

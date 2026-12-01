@@ -404,6 +404,98 @@ void test_store_v3_matches_repro_retrieval_all_modes() {
               cases.size());
 }
 
+void test_active_gap_seeding_and_max_rehydrate_cap() {
+  constexpr int mp = kDefaultMicroPageTokens;
+  constexpr int n_sinks = 64;
+  constexpr int recent_tail = 64;
+  DeepMetalRamStore ram(256ULL << 20);
+  // Park 12 filler pages (logical starts 2048..5119), plus parked continuation pages at
+  // logical_start = 64 + mp (320) and logical_start = 64 + 3*mp (832) whose predecessors stay hot in VRAM.
+  const std::int64_t gap1_next = n_sinks + mp;
+  const std::int64_t gap2_next = n_sinks + 3 * mp;
+  std::vector<std::int32_t> prompt(8192, 10);
+  const std::int32_t rare_tid = 9001;
+  const std::int32_t low_wt_tid = 9002;
+  const std::int32_t distractor_tid = 9003;
+  // Put rare_tid in active gap segment [64..319] (next_ls = 320) AND in 2 parked pages (df_p = 2, df_a = 1 -> df_tot = 3).
+  prompt[std::size_t(n_sinks + 10)] = rare_tid;
+  // Put a second active gap at [64+2*mp..64+3*mp-1] (next_ls = 832) containing only a high-df filler token.
+  prompt[std::size_t(n_sinks + 2 * mp + 10)] = distractor_tid;
+
+  for (int i = 0; i < 12; ++i) {
+    std::vector<std::int32_t> tids(mp, 20 + i);
+    if (i < 2) tids[0] = rare_tid;
+    if (i < 6) tids[1] = distractor_tid;
+    if (i == 3) tids[2] = low_wt_tid;
+    park_synthetic_page(ram, 2048 + std::int64_t(i) * mp, 0x7000u + std::uint32_t(i), tids, false);
+  }
+  park_synthetic_page(ram, gap1_next, 0x8001u, std::vector<std::int32_t>(mp, 777), false);
+  park_synthetic_page(ram, gap2_next, 0x8002u, std::vector<std::int32_t>(mp, 778), false);
+  const int cont_pid = ram.find_page_by_logical_start(gap1_next);
+  CHECK(cont_pid >= 0, "continuation page indexed by logical_start");
+
+  // Active VRAM holds sinks [0..63], active seg 1 [64..319] (gap -> 320), active seg 2 [576..831] (gap -> 832),
+  // and recent tail [6000..6063].
+  std::vector<std::int64_t> active_lpos;
+  for (int i = 0; i < n_sinks; ++i) active_lpos.push_back(i);
+  for (int i = n_sinks; i < n_sinks + mp; ++i) active_lpos.push_back(i);
+  for (int i = n_sinks + 2 * mp; i < n_sinks + 3 * mp; ++i) active_lpos.push_back(i);
+  for (int i = 6000; i < 6000 + recent_tail; ++i) active_lpos.push_back(i);
+
+  // Query includes 20 unseen chat-template/framing tokens (absent from both ram_store and active gaps!)
+  // alongside rare_tid. Unseen tokens have df_tot == 0 and must be skipped rather than getting df=1 weight.
+  std::vector<std::int32_t> q_ids = {rare_tid};
+  for (int u = 0; u < 20; ++u) q_ids.push_back(50000 + u);
+
+  RetrievalOptions opts;
+  opts.inverse_sqrt_df_selectivity = true;
+  opts.idf_df_power = 1.0;
+  opts.min_idf_ratio = 0.45;
+  opts.two_hop_bridge = true;
+  opts.two_hop_pass1_k = 3;
+  opts.continuation_halo_pages = 1;
+  opts.max_rehydrate_pages = 8;
+
+  const auto seeds = ram.select_active_gap_next_starts(
+      active_lpos, prompt, q_ids, n_sinks, recent_tail, mp, opts);
+  CHECK(seeds.size() == 1 && seeds[0] == gap1_next,
+        "unseen chat-template tokens must not dilute active-gap IDF below min_seg_idf");
+
+  // Passing seeds into retrieve_top_k_v3 rehydrates continuation page gap1_next (hop_pass=3).
+  std::array<std::vector<float>, kNumFullVisits> qv;
+  std::uint32_t qst = 0x9999u;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    qv[std::size_t(fi)].resize(std::size_t(4) * kQHeads * kHeadDim);
+    for (float& x : qv[std::size_t(fi)]) x = prand(qst);
+  }
+  const auto hits = ram.retrieve_top_k_v3(qv, 4, 2, false, opts, &q_ids, nullptr, &seeds);
+  bool found_cont = false;
+  for (const auto& h : hits) {
+    if (h.page_id == cont_pid && h.logical_start == gap1_next && h.hop_pass == 3) found_cont = true;
+  }
+  CHECK(found_cont, "active-gap seed rehydrates parked continuation page via retrieve_top_k_v3");
+
+  // Verify min_seg_idf floor max(0.35, min_idf_ratio): when a gap only holds distractor_tid (high df)
+  // while query asks for both rare low_wt_tid (df=1) and distractor_tid (df=7), seg_idf < 0.35 -> not seeded.
+  RetrievalOptions low_floor = opts;
+  low_floor.min_idf_ratio = 0.0;
+  const std::vector<std::int32_t> q_low = {low_wt_tid, distractor_tid};
+  const auto no_seeds = ram.select_active_gap_next_starts(
+      active_lpos, prompt, q_low, n_sinks, recent_tail, mp, low_floor);
+  CHECK(no_seeds.empty(), "min_seg_idf enforces 0.35 floor even when min_idf_ratio == 0.0");
+
+  // Verify max_rehydrate_pages is strictly enforced by retrieve_top_k_v3 even when continuation_halo_pages == 0.
+  RetrievalOptions cap_no_halo;
+  cap_no_halo.continuation_halo_pages = 0;
+  cap_no_halo.max_rehydrate_pages = 2;
+  RetrievalStats cap_stats{};
+  const auto capped_hits = ram.retrieve_top_k_v3(qv, 4, 8, false, cap_no_halo, &q_ids, &cap_stats);
+  CHECK(capped_hits.size() == 2 && cap_stats.primary_hits == 2 && cap_stats.continuation_hits == 0,
+        "max_rehydrate_pages caps hits even when continuation_halo_pages == 0");
+
+  std::printf("  [OK] test_active_gap_seeding_and_max_rehydrate_cap (no template IDF dilution + cap with halo=0)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -411,6 +503,7 @@ int main() {
   test_neutral_options_match_store_retrieval();
   test_repro_options_halo_and_rare_idf_selectivity();
   test_store_v3_matches_repro_retrieval_all_modes();
-  std::printf("eval_thermal_kv_1021_retrieval_cpu ok (3/3 suites PASSED)\n");
+  test_active_gap_seeding_and_max_rehydrate_cap();
+  std::printf("eval_thermal_kv_1021_retrieval_cpu ok (4/4 suites PASSED)\n");
   return 0;
 }
