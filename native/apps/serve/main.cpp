@@ -1012,6 +1012,10 @@ int main(int argc, char** argv) {
         deep_opts.max_ctx = deep_max_ctx;
         if (deep_prefill_chunk > 0) deep_opts.prefill_chunk = deep_prefill_chunk;
         deep_opts.prefix_cache = !no_prefix_cache;
+        deep_opts.park_mb = park_mb;
+        deep_opts.park_host_mb = park_host_mb;
+        deep_opts.strict_dense = strict_dense;
+        deep_opts.elastic_q_tail_tokens = elastic_q_tail_given ? elastic_q_tail : 0;
         deep_opts.vision = false;
         deep_opts.audio = false;
         deep_opts.device_ids = deep_devices;

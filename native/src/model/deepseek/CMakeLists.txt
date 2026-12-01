@@ -5,6 +5,7 @@ add_library(ingine_model_deepseek_host STATIC
   engram.cpp
   scalar_ops.cpp
   block_cpu.cpp
+  elastic_parked_cache.cpp
   backend.cpp
   tiered_weights.cpp
   phase2_eval.cpp

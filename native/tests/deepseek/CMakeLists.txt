@@ -70,3 +70,9 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     ORACLE
     TIMEOUT 3600)
 endif()
+
+ingine_add_test(NAME deepseek_ultron_harness_test
+  SOURCES test_deepseek_ultron_harness.cpp
+  LIBS ingine_model_deepseek_host ingine_serve ingine_engine httplib::httplib nlohmann_json::nlohmann_json
+  LABELS deepseek serve cpu
+  TIMEOUT 180)

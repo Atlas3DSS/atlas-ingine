@@ -4,6 +4,7 @@
 // ingine::model::ModelBackend contract.
 
 #include "ingine/model_backend.h"
+#include "model/deepseek/elastic_parked_cache.h"
 #include "model/deepseek/engram.h"
 #include "model/deepseek/gguf_reader.h"
 
@@ -106,6 +107,10 @@ class DeepSeekSession : public ingine::model::BackendSession {
   std::size_t save_checkpoint();
   void clear_checkpoints();
   std::vector<std::size_t> saved_checkpoint_lengths() const;
+  void set_cache_namespace(std::string cache_namespace);
+  DeepSeekParkedEntry capture_parked_snapshot(const ingine::model::BackendStateIdentity& req_identity,
+                                              bool is_root_prefix = false) const;
+  bool restore_parked_snapshot(const DeepSeekParkedEntry& entry, std::string* err = nullptr);
 
   const EngramHashSession& engram_session() const noexcept { return engram_; }
   bool has_engram_session() const noexcept { return has_engram_; }
@@ -186,6 +191,8 @@ class DeepSeekHostBackend final : public ingine::model::ModelBackend {
   ingine::model::BackendSession* acquire_session(int slot = 0) override;
   void release_session(int slot = 0) override;
 
+  ingine::model::PrefixCacheStats cache_stats() const override;
+  bool park_session_prefix(int slot = 0, std::string cache_namespace = {}, bool is_root_prefix = false);
   ingine::model::SessionLookupResult prepare_request_prefix(const ingine::model::BackendRequest& req,
                                                             int slot = 0);
 
@@ -223,6 +230,7 @@ class DeepSeekHostBackend final : public ingine::model::ModelBackend {
   ingine::model::WorkerProfile worker_profile_;
   mutable std::mutex slots_mu_;
   std::vector<SlotState> slots_;
+  DeepSeekParkedCache parked_cache_;
 };
 
 }  // namespace ingine::model::deepseek

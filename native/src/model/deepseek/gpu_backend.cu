@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -317,6 +318,147 @@ uint64_t DeepSeekGpuSession::latest_checkpoint_bytes() const noexcept {
   return checkpoints_.empty() ? 0ULL : checkpoints_.back().total_snapshot_bytes;
 }
 
+void DeepSeekGpuSession::set_cache_namespace(std::string cache_namespace) {
+  std::lock_guard<std::mutex> lock(session_mu_);
+  identity_.cache_namespace = std::move(cache_namespace);
+}
+
+DeepSeekParkedEntry DeepSeekGpuSession::capture_parked_snapshot(
+    const ingine::model::BackendStateIdentity& req_identity,
+    bool is_root_prefix) const {
+  std::lock_guard<std::mutex> lock(session_mu_);
+  ScopedCudaDeviceGuard dev_guard(device_id_);
+  if (compute_stream_) CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+
+  DeepSeekParkedEntry entry;
+  entry.identity = req_identity;
+  entry.tokens = committed_tokens_;
+  entry.token_mask = committed_token_mask_;
+  entry.prefix_digest_sha256 = compute_prefix_digest(committed_tokens_.size());
+  entry.is_root_prefix = is_root_prefix;
+
+  const size_t L = layer_kv_.size();
+  const int hd = config_.head_dim;
+  const int idx_d = config_.index_head_dim;
+  entry.layers.resize(L);
+  for (size_t l = 0; l < L; ++l) {
+    const auto& lk = layer_kv_[l];
+    auto& dst = entry.layers[l];
+    dst.win_len_seen = lk.win_len_seen;
+    dst.comp_len_seen = lk.comp_len_seen;
+    const size_t win_floats = static_cast<size_t>(std::max(0, lk.win_len_seen)) * hd;
+    if (win_floats > 0) {
+      dst.window_kv.resize(win_floats);
+      lk.window_kv_cache.copy_to_host(dst.window_kv.data(), win_floats * sizeof(float));
+    }
+    if (lk.is_kv_source && lk.compress_ratio > 0) {
+      const size_t comp_floats = static_cast<size_t>(std::max(0, lk.comp_len_seen)) * hd;
+      if (comp_floats > 0) {
+        dst.compress_kv.resize(comp_floats);
+        lk.compress_kv_cache.copy_to_host(dst.compress_kv.data(), comp_floats * sizeof(float));
+      }
+      const size_t idx_floats = static_cast<size_t>(std::max(0, lk.comp_len_seen)) * idx_d;
+      if (idx_floats > 0) {
+        dst.indexer_k.resize(idx_floats);
+        lk.indexer_k_cache.copy_to_host(dst.indexer_k.data(), idx_floats * sizeof(float));
+      }
+      const size_t part_floats = static_cast<size_t>(lk.compress_ratio) * hd;
+      if (part_floats > 0) {
+        dst.comp_partial_kv.resize(part_floats);
+        dst.comp_partial_score.resize(part_floats);
+        lk.comp_partial_kv.copy_to_host(dst.comp_partial_kv.data(), part_floats * sizeof(float));
+        lk.comp_partial_score.copy_to_host(dst.comp_partial_score.data(), part_floats * sizeof(float));
+      }
+    }
+  }
+  entry.bytes = entry.compute_bytes();
+  return entry;
+}
+
+bool DeepSeekGpuSession::restore_parked_snapshot(const DeepSeekParkedEntry& entry,
+                                                 std::size_t* out_h2d_bytes) {
+  std::lock_guard<std::mutex> lock(session_mu_);
+  ScopedCudaDeviceGuard dev_guard(device_id_);
+  if (entry.tokens.empty() || entry.tokens.size() != entry.token_mask.size()) return false;
+  if (entry.tokens.size() > static_cast<size_t>(max_ctx_)) return false;
+  if (entry.layers.size() != layer_kv_.size()) return false;
+
+  reset_locked();
+  std::size_t h2d_bytes = 0;
+  for (size_t l = 0; l < layer_kv_.size(); ++l) {
+    auto& lk = layer_kv_[l];
+    const auto& src = entry.layers[l];
+    lk.win_len_seen = src.win_len_seen;
+    lk.comp_len_seen = src.comp_len_seen;
+    if (!src.window_kv.empty()) {
+      const size_t b = src.window_kv.size() * sizeof(float);
+      if (b > lk.window_kv_cache.bytes) { reset_locked(); return false; }
+      lk.window_kv_cache.copy_from_host(src.window_kv.data(), b);
+      h2d_bytes += b;
+    }
+    if (lk.is_kv_source && lk.compress_ratio > 0) {
+      if (!src.compress_kv.empty()) {
+        const size_t b = src.compress_kv.size() * sizeof(float);
+        if (b > lk.compress_kv_cache.bytes) { reset_locked(); return false; }
+        lk.compress_kv_cache.copy_from_host(src.compress_kv.data(), b);
+        h2d_bytes += b;
+      }
+      if (!src.indexer_k.empty()) {
+        const size_t b = src.indexer_k.size() * sizeof(float);
+        if (b > lk.indexer_k_cache.bytes) { reset_locked(); return false; }
+        lk.indexer_k_cache.copy_from_host(src.indexer_k.data(), b);
+        h2d_bytes += b;
+      }
+      if (!src.comp_partial_kv.empty()) {
+        const size_t b = src.comp_partial_kv.size() * sizeof(float);
+        if (b > lk.comp_partial_kv.bytes) { reset_locked(); return false; }
+        lk.comp_partial_kv.copy_from_host(src.comp_partial_kv.data(), b);
+        h2d_bytes += b;
+      }
+      if (!src.comp_partial_score.empty()) {
+        const size_t b = src.comp_partial_score.size() * sizeof(float);
+        if (b > lk.comp_partial_score.bytes) { reset_locked(); return false; }
+        lk.comp_partial_score.copy_from_host(src.comp_partial_score.data(), b);
+        h2d_bytes += b;
+      }
+    }
+  }
+  if (compute_stream_) CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
+
+  committed_tokens_ = entry.tokens;
+  committed_token_mask_ = entry.token_mask;
+  identity_ = entry.identity;
+
+  std::vector<int64_t> discard_hashes;
+  std::string err;
+  if (!engram_.step(committed_tokens_.data(), committed_token_mask_.data(),
+                    committed_tokens_.size(), &discard_hashes, &err)) {
+    reset_locked();
+    return false;
+  }
+
+  // Record a matching in-session checkpoint at the restored boundary so subsequent live truncations work.
+  GpuCheckpointEntry ck;
+  ck.token_count = committed_tokens_.size();
+  ck.prefix_digest_sha256 = compute_prefix_digest(ck.token_count);
+  ck.window_kv_snapshots.resize(layer_kv_.size());
+  ck.comp_partial_kv_snaps.resize(layer_kv_.size());
+  ck.comp_partial_score_snaps.resize(layer_kv_.size());
+  for (size_t l = 0; l < layer_kv_.size(); ++l) {
+    ck.window_kv_snapshots[l] = entry.layers[l].window_kv;
+    ck.comp_partial_kv_snaps[l] = entry.layers[l].comp_partial_kv;
+    ck.comp_partial_score_snaps[l] = entry.layers[l].comp_partial_score;
+    ck.total_snapshot_bytes += (ck.window_kv_snapshots[l].size() +
+                                ck.comp_partial_kv_snaps[l].size() +
+                                ck.comp_partial_score_snaps[l].size()) *
+                               sizeof(float);
+  }
+  checkpoints_.push_back(std::move(ck));
+  owned_bytes_.store(compute_state_bytes_locked(), std::memory_order_relaxed);
+  if (out_h2d_bytes) *out_h2d_bytes = h2d_bytes;
+  return true;
+}
+
 std::size_t DeepSeekGpuSession::restorable_prefix_len(std::size_t max_prefix_len) const noexcept {
   std::lock_guard<std::mutex> lock(session_mu_);
   const std::size_t tip = committed_tokens_.size();
@@ -426,6 +568,11 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
   capabilities_ = deepseek_capabilities(pack_.config, options_.max_batch);
   state_identity_ = make_deepseek_state_identity(pack_, profile_, options_);
   worker_profile_ = make_deepseek_worker_profile(pack_, profile_, options_);
+  const std::size_t host_park_budget =
+      (options_.prefix_cache && options_.park_host_mb > 0)
+          ? (static_cast<std::size_t>(options_.park_host_mb) << 20)
+          : 0ULL;
+  parked_cache_.reset_budget(host_park_budget);
 
   size_t free_v = 0, tot_v = 0;
   CUDA_CHECK(cudaMemGetInfo(&free_v, &tot_v));
@@ -1629,6 +1776,7 @@ void DeepSeekGpuBackend::reset_session() {
   std::lock_guard<std::mutex> lock(exec_mu_);
   ScopedCudaDeviceGuard dev_guard(ctx_.device);
   if (default_session_) default_session_->reset();
+  parked_cache_.clear();
 }
 
 std::unique_ptr<ingine::model::BackendSession> DeepSeekGpuBackend::create_session() {
@@ -1782,7 +1930,8 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate(
     const ingine::model::PrefillCallback& on_prefill) {
   ingine::model::BackendRequest req;
   req.prompt = prompt;
-  req.use_prefix_cache = true;
+  req.use_prefix_cache = options_.prefix_cache && !prompt.bypass_prefix_cache;
+  req.cache_namespace = prompt.cache_namespace;
   return generate_request(req, max_new_tokens, sampling, stop_ids, on_tokens, on_prefill);
 }
 
@@ -1802,50 +1951,108 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   stats.prompt_tokens = n_prompt;
 
   const auto req_start = std::chrono::steady_clock::now();
+  const bool effective_prefix_cache =
+      options_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
+  ingine::model::BackendStateIdentity req_identity = state_identity_;
+  if (!req.cache_namespace.empty()) {
+    req_identity.cache_namespace = req.cache_namespace;
+  } else if (!req.prompt.cache_namespace.empty()) {
+    req_identity.cache_namespace = req.prompt.cache_namespace;
+  }
+
+  std::vector<std::uint8_t> default_mask;
+  std::span<const std::uint8_t> eff_mask = req.token_mask;
+  if (eff_mask.empty()) {
+    default_mask.assign(req.prompt.ids.size(), 1U);
+    eff_mask = default_mask;
+  }
+
   std::size_t reused = 0;
-  if (req.use_prefix_cache) {
-    std::vector<std::uint8_t> default_mask;
-    std::span<const std::uint8_t> eff_mask = req.token_mask;
-    if (eff_mask.empty()) {
-      default_mask.assign(req.prompt.ids.size(), 1U);
-      eff_mask = default_mask;
+  if (effective_prefix_cache && n_prompt > 0) {
+    const std::size_t max_reusable = static_cast<std::size_t>(n_prompt - 1);
+    ingine::model::SessionLookupQuery q{req_identity, req.prompt.ids, eff_mask, req.prompt.images, true};
+    const auto live_probe = ingine::model::lookup_session_prefix(*default_session_, q);
+    std::size_t live_reusable = 0;
+    if (live_probe.hit && live_probe.reused_tokens > 0) {
+      live_reusable = (live_probe.reused_tokens == static_cast<std::size_t>(n_prompt))
+                          ? default_session_->restorable_prefix_len(max_reusable)
+                          : live_probe.reused_tokens;
     }
-    ingine::model::SessionLookupQuery q{state_identity_, req.prompt.ids, eff_mask, req.prompt.images, true};
-    if (!req.cache_namespace.empty()) q.identity.cache_namespace = req.cache_namespace;
-    const auto res = ingine::model::restore_session_prefix(*default_session_, q);
-    if (res.hit && res.reused_tokens > 0) {
-      reused = res.reused_tokens;
-      stats.reuse = res.reuse;
+    const DeepSeekParkedEntry* parked_hit =
+        req.prompt.images.empty()
+            ? parked_cache_.find_longest_prefix(req_identity, req.prompt.ids, eff_mask, max_reusable)
+            : nullptr;
+    const std::size_t parked_len = parked_hit ? parked_hit->tokens.size() : 0ULL;
+
+    if (parked_hit && parked_len > live_reusable) {
+      const auto res_t0 = std::chrono::steady_clock::now();
+      std::size_t h2d_bytes = 0;
+      if (default_session_->restore_parked_snapshot(*parked_hit, &h2d_bytes)) {
+        parked_cache_.record_h2d_restore(h2d_bytes);
+        reused = parked_len;
+        stats.reuse = ingine::model::Reuse::HostParked;
+        stats.restore_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - res_t0).count();
+      } else {
+        default_session_->reset();
+        default_session_->set_cache_namespace(req_identity.cache_namespace);
+      }
+    } else if (live_reusable > 0) {
+      if (live_probe.reused_tokens == static_cast<std::size_t>(n_prompt)) {
+        if (default_session_->try_restore_prefix(live_reusable)) {
+          reused = live_reusable;
+          stats.reuse = ingine::model::Reuse::Checkpoint;
+        } else {
+          default_session_->reset();
+          default_session_->set_cache_namespace(req_identity.cache_namespace);
+        }
+      } else {
+        const auto res = ingine::model::restore_session_prefix(*default_session_, q);
+        if (res.hit && res.reused_tokens > 0) {
+          reused = res.reused_tokens;
+          stats.reuse = res.reuse;
+        } else {
+          default_session_->reset();
+          default_session_->set_cache_namespace(req_identity.cache_namespace);
+        }
+      }
     } else {
       default_session_->reset();
+      default_session_->set_cache_namespace(req_identity.cache_namespace);
     }
   } else {
     default_session_->reset();
+    default_session_->set_cache_namespace(req_identity.cache_namespace);
   }
   stats.reused_tokens = static_cast<int>(reused);
-
-  // If entire prompt already cached in live tip, still re-evaluate last token to get fresh logits cleanly.
-  if (reused == static_cast<size_t>(n_prompt) && n_prompt > 0) {
-    const size_t safe_len = default_session_->restorable_prefix_len(static_cast<size_t>(n_prompt - 1));
-    if (safe_len > 0 && default_session_->try_restore_prefix(safe_len)) {
-      reused = safe_len;
-      stats.reused_tokens = static_cast<int>(reused);
-    } else {
-      default_session_->reset();
-      reused = 0;
-      stats.reused_tokens = 0;
-      stats.reuse = ingine::model::Reuse::None;
-    }
-  }
 
   std::mt19937_64 rng(sampling.seed.value_or(0x44533431ULL));
   int32_t next_tok = 0;
   const int chunk_cap = gpu_cfg_.prefill_chunk;
   int pos = static_cast<int>(reused);
 
+  // Persistent multi-session host-RAM parking (bounded by park_host_mb, q_tail=24 pre-tail boundary).
+  const bool allow_park = effective_prefix_cache && parked_cache_.budget_bytes() > 0 &&
+                          req.prompt.images.empty() && req_identity.is_reusable_with(req_identity);
+  const int root_target =
+      (allow_park && req.prompt.root_prefix_tokens > static_cast<int>(reused) &&
+       req.prompt.root_prefix_tokens < n_prompt)
+          ? req.prompt.root_prefix_tokens
+          : 0;
+  const int raw_park_target =
+      allow_park ? compute_deepseek_park_target(n_prompt, chunk_cap, options_.elastic_q_tail_tokens,
+                                                std::getenv("INGINE_ELASTIC_Q_TAIL"))
+                 : 0;
+  const int park_target =
+      (allow_park && raw_park_target > static_cast<int>(reused) && raw_park_target < n_prompt)
+          ? raw_park_target
+          : 0;
+
   const auto pf_t0 = std::chrono::steady_clock::now();
   while (pos < n_prompt) {
-    const int len = std::min(chunk_cap, n_prompt - pos);
+    int len = std::min(chunk_cap, n_prompt - pos);
+    if (root_target > pos && pos + len > root_target) len = root_target - pos;
+    if (park_target > pos && pos + len > park_target) len = park_target - pos;
     const bool is_last_chunk = (pos + len == n_prompt);
     const auto tok_sp = req.prompt.ids.subspan(static_cast<size_t>(pos), static_cast<size_t>(len));
     const auto mask_sp = req.token_mask.empty()
@@ -1872,7 +2079,14 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
           });
     }
     pos += len;
+    if (allow_park && root_target > 0 && pos == root_target) {
+      parked_cache_.insert(default_session_->capture_parked_snapshot(req_identity, /*is_root_prefix=*/true));
+    }
+    if (allow_park && park_target > 0 && pos == park_target && park_target != root_target) {
+      parked_cache_.insert(default_session_->capture_parked_snapshot(req_identity, /*is_root_prefix=*/false));
+    }
   }
+  stats.elastic_parked_ram_bytes = parked_cache_.used_bytes();
   stats.prefill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count();
   const int prefilled = n_prompt - static_cast<int>(reused);
   if (stats.prefill_seconds > 0.0 && prefilled > 0) {
@@ -1959,14 +2173,20 @@ void DeepSeekGpuBackend::reset_telemetry() {
   telemetry_.shard_digests_verified = pack_.shard_digests_verified;
 }
 
+ingine::model::PrefixCacheStats DeepSeekGpuBackend::cache_stats() const {
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  return parked_cache_.stats();
+}
+
 ingine::model::ResidencyReport DeepSeekGpuBackend::residency_report() const {
+  std::lock_guard<std::mutex> lock(exec_mu_);
   const auto& p = host_store_.plan();
   ingine::model::ResidencyReport r;
   r.weights_device_bytes = dense_vram_bytes_ + lru_slab_.total_bytes();
   r.state_device_bytes = default_session_ ? default_session_->state_bytes() : 0ULL;
   r.cache_device_bytes = lru_slab_.total_bytes();
   r.device_bytes = r.weights_device_bytes + r.state_device_bytes;
-  r.host_ram_bytes = host_region_.size();
+  r.host_ram_bytes = host_region_.size() + parked_cache_.used_bytes();
   r.mmap_bytes = p.nvme_engram_bytes + p.nvme_routed_bytes;
   r.process_rss_bytes = ingine::process_rss_bytes();
   return r;

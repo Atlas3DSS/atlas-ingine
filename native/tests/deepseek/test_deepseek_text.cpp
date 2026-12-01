@@ -15,7 +15,10 @@ int main() {
   const std::string golden_path = source_deepseek_test_dir() + "/golden_deepseek_text.json";
   const auto golden = load_ordered_json(golden_path);
 
-  const std::string tok_path = "/mnt/storage/models/DeepSeek-V4.1-Flash-1017/tokenizer.json";
+  const char* env_tok = std::getenv("DEEPSEEK_TOKENIZER_JSON");
+  const std::string tok_path = (env_tok && env_tok[0] != '\0')
+                                   ? std::string(env_tok)
+                                   : "/mnt/storage/models/DeepSeek-V4.1-Flash-1017/tokenizer.json";
   if (!fs::exists(tok_path)) {
     std::printf("skip: missing %s\n", tok_path.c_str());
     return 77;

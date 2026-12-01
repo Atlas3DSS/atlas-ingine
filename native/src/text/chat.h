@@ -167,6 +167,8 @@ class StreamParser {
   void tool_text(const std::string& text, std::vector<Delta>& out);
   void close_tool(std::vector<Delta>& out);
   void close_qwen_tool(std::vector<Delta>& out, bool complete);
+  void route_deepseek_text(std::string text, std::vector<Delta>& out);
+  void close_deepseek_tool(std::vector<Delta>& out, bool complete);
 
   std::shared_ptr<const detail::FormatData> fmt_;
   std::vector<std::string> stop_;
@@ -180,6 +182,7 @@ class StreamParser {
   std::string hold_;  // content withheld while it may begin a stop string
   std::optional<ToolState> tool_;
   std::string xml_tool_buf_;
+  std::string ds_dsml_hold_;
   bool qwen_strip_leading_newlines_ = false;
   std::string reasoning_, content_;
   std::vector<ToolCall> tool_calls_;

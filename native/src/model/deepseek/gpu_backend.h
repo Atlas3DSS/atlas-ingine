@@ -10,6 +10,7 @@
 #include "core/paged_tier.h"
 #include "ingine/model_backend.h"
 #include "model/deepseek/backend.h"
+#include "model/deepseek/elastic_parked_cache.h"
 #include "model/deepseek/engram.h"
 #include "model/deepseek/gguf_reader.h"
 #include "model/deepseek/phase2_eval.h"
@@ -61,6 +62,10 @@ class DeepSeekGpuSession final : public ingine::model::BackendSession {
   std::size_t save_checkpoint();
   std::vector<std::size_t> saved_checkpoint_lengths() const;
   bool has_saved_checkpoint(std::size_t len) const noexcept;
+  void set_cache_namespace(std::string cache_namespace);
+  DeepSeekParkedEntry capture_parked_snapshot(const ingine::model::BackendStateIdentity& req_identity,
+                                              bool is_root_prefix = false) const;
+  bool restore_parked_snapshot(const DeepSeekParkedEntry& entry, std::size_t* out_h2d_bytes = nullptr);
   const EngramHashSession& engram_session() const noexcept { return engram_; }
   uint64_t latest_checkpoint_bytes() const noexcept;
 
@@ -174,6 +179,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
                                const ingine::model::LogitCallback& on_logits,
                                std::span<const std::uint8_t> token_mask = {}) override;
 
+  ingine::model::PrefixCacheStats cache_stats() const override;
   ingine::model::ResidencyReport residency_report() const override;
   ingine::model::AdmissionEstimate admission_estimate(int max_ctx, int max_batch) const override;
 
@@ -318,6 +324,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   mutable DeepSeekPhase2Telemetry telemetry_;
 
   std::unique_ptr<DeepSeekGpuSession> default_session_;
+  DeepSeekParkedCache parked_cache_;
   bool default_session_in_use_ = false;
   bool last_eval_restored_checkpoint_ = false;
   std::size_t last_eval_reused_tokens_ = 0;

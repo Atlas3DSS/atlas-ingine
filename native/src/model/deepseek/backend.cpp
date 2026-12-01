@@ -644,6 +644,51 @@ std::vector<std::size_t> DeepSeekSession::saved_checkpoint_lengths() const {
   return out;
 }
 
+void DeepSeekSession::set_cache_namespace(std::string cache_namespace) {
+  std::lock_guard<std::mutex> lock(session_mu_);
+  identity_.cache_namespace = std::move(cache_namespace);
+}
+
+DeepSeekParkedEntry DeepSeekSession::capture_parked_snapshot(
+    const ingine::model::BackendStateIdentity& req_identity,
+    bool is_root_prefix) const {
+  std::lock_guard<std::mutex> lock(session_mu_);
+  DeepSeekParkedEntry entry;
+  entry.identity = req_identity;
+  entry.tokens = committed_tokens_;
+  entry.token_mask = committed_token_mask_;
+  entry.prefix_digest_sha256 = compute_prefix_digest(committed_tokens_.size());
+  entry.is_root_prefix = is_root_prefix;
+  entry.bytes = entry.compute_bytes();
+  return entry;
+}
+
+bool DeepSeekSession::restore_parked_snapshot(const DeepSeekParkedEntry& entry, std::string* err) {
+  std::lock_guard<std::mutex> lock(session_mu_);
+  if (entry.tokens.empty() || entry.tokens.size() != entry.token_mask.size()) {
+    if (err) *err = "DeepSeekSession::restore_parked_snapshot: empty or mismatched snapshot";
+    return false;
+  }
+  if (max_ctx_ > 0 && entry.tokens.size() > max_ctx_) {
+    if (err) *err = "DeepSeekSession::restore_parked_snapshot: snapshot exceeds max_ctx";
+    return false;
+  }
+  reset_locked();
+  if (has_engram_) {
+    std::vector<std::int64_t> discard;
+    if (!engram_.step(entry.tokens.data(), entry.token_mask.data(), entry.tokens.size(), &discard, err)) {
+      reset_locked();
+      return false;
+    }
+  }
+  identity_ = entry.identity;
+  committed_tokens_ = entry.tokens;
+  committed_token_mask_ = entry.token_mask;
+  checkpoints_.push_back(SavedCheckpoint{committed_tokens_.size(), compute_prefix_digest(committed_tokens_.size())});
+  owned_bytes_.store(compute_owned_bytes_locked(), std::memory_order_release);
+  return true;
+}
+
 std::string DeepSeekSession::compute_prefix_digest(std::size_t len) const {
   std::vector<std::uint8_t> buf;
   buf.reserve(len * (sizeof(std::int32_t) + sizeof(std::uint8_t)));
@@ -664,7 +709,10 @@ DeepSeekHostBackend::DeepSeekHostBackend(GgufPack pack,
       profile_(std::move(profile)),
       capabilities_(deepseek_capabilities(pack_.config, options_.max_batch)),
       state_identity_(make_deepseek_state_identity(pack_, profile_, options_)),
-      worker_profile_(make_deepseek_worker_profile(pack_, profile_, options_)) {
+      worker_profile_(make_deepseek_worker_profile(pack_, profile_, options_)),
+      parked_cache_((options_.prefix_cache && options_.park_host_mb > 0)
+                        ? (static_cast<std::size_t>(options_.park_host_mb) << 20)
+                        : 0ULL) {
   const int nslots = std::max(1, options_.max_batch);
   slots_.resize(static_cast<std::size_t>(nslots));
   for (auto& slot : slots_) {
@@ -767,6 +815,7 @@ void DeepSeekHostBackend::reset_session() {
   for (auto& slot : slots_) {
     if (slot.session) slot.session->reset();
   }
+  parked_cache_.clear();
 }
 
 std::unique_ptr<ingine::model::BackendSession> DeepSeekHostBackend::create_session() {
@@ -788,6 +837,28 @@ void DeepSeekHostBackend::release_session(int slot) {
   slots_[static_cast<std::size_t>(slot)].in_use = false;
 }
 
+ingine::model::PrefixCacheStats DeepSeekHostBackend::cache_stats() const {
+  std::lock_guard<std::mutex> lock(slots_mu_);
+  return parked_cache_.stats();
+}
+
+bool DeepSeekHostBackend::park_session_prefix(int slot, std::string cache_namespace, bool is_root_prefix) {
+  std::lock_guard<std::mutex> lock(slots_mu_);
+  if (!options_.prefix_cache || parked_cache_.budget_bytes() == 0) return false;
+  if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size() ||
+      !slots_[static_cast<std::size_t>(slot)].session) {
+    return false;
+  }
+  auto& sess = *slots_[static_cast<std::size_t>(slot)].session;
+  ingine::model::BackendStateIdentity id = state_identity_;
+  if (!cache_namespace.empty()) {
+    id.cache_namespace = std::move(cache_namespace);
+  } else if (!sess.identity().cache_namespace.empty()) {
+    id.cache_namespace = sess.identity().cache_namespace;
+  }
+  return parked_cache_.insert(sess.capture_parked_snapshot(id, is_root_prefix));
+}
+
 ingine::model::SessionLookupResult DeepSeekHostBackend::prepare_request_prefix(
     const ingine::model::BackendRequest& req,
     int slot) {
@@ -800,13 +871,20 @@ ingine::model::SessionLookupResult DeepSeekHostBackend::prepare_request_prefix(
     eff_mask = default_mask;
   }
 
+  const bool effective_use_cache =
+      options_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
+
   ingine::model::SessionLookupQuery q;
   q.identity = state_identity_;
-  if (!req.cache_namespace.empty()) q.identity.cache_namespace = req.cache_namespace;
+  if (!req.cache_namespace.empty()) {
+    q.identity.cache_namespace = req.cache_namespace;
+  } else if (!req.prompt.cache_namespace.empty()) {
+    q.identity.cache_namespace = req.prompt.cache_namespace;
+  }
   q.prompt_ids = req.prompt.ids;
   q.prompt_mask = eff_mask;
   q.images = req.prompt.images;
-  q.use_prefix_cache = req.use_prefix_cache;
+  q.use_prefix_cache = effective_use_cache;
 
   std::lock_guard<std::mutex> lock(slots_mu_);
   if (slot < 0 || static_cast<std::size_t>(slot) >= slots_.size() ||
@@ -814,7 +892,26 @@ ingine::model::SessionLookupResult DeepSeekHostBackend::prepare_request_prefix(
     return ingine::model::SessionLookupResult{
         false, 0, ingine::model::Reuse::None, "invalid_session_slot"};
   }
-  return ingine::model::restore_session_prefix(*slots_[static_cast<std::size_t>(slot)].session, q);
+  auto& sess = *slots_[static_cast<std::size_t>(slot)].session;
+  const auto live_probe = ingine::model::lookup_session_prefix(sess, q);
+  const DeepSeekParkedEntry* parked =
+      (effective_use_cache && req.prompt.images.empty())
+          ? parked_cache_.find_longest_prefix(q.identity, req.prompt.ids, eff_mask, req.prompt.ids.size())
+          : nullptr;
+  const std::size_t parked_len = parked ? parked->tokens.size() : 0ULL;
+  if (parked && (!live_probe.hit || parked_len > live_probe.reused_tokens)) {
+    std::string restore_err;
+    if (sess.restore_parked_snapshot(*parked, &restore_err)) {
+      parked_cache_.record_h2d_restore(parked->bytes);
+      return ingine::model::SessionLookupResult{
+          true, parked_len, ingine::model::Reuse::HostParked, "hit_host_parked"};
+    }
+  }
+  const auto res = ingine::model::restore_session_prefix(sess, q);
+  if (!res.hit) {
+    sess.set_cache_namespace(q.identity.cache_namespace);
+  }
+  return res;
 }
 
 void DeepSeekHostBackend::evaluate_teacher_forced(
@@ -850,6 +947,7 @@ ingine::model::ResidencyReport DeepSeekHostBackend::residency_report() const {
     for (const auto& slot : slots_) {
       if (slot.session) rep.host_ram_bytes += slot.session->state_bytes();
     }
+    rep.host_ram_bytes += parked_cache_.used_bytes();
   }
   rep.process_rss_bytes = read_process_rss_bytes();
   return rep;
