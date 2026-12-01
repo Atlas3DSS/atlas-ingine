@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <optional>
 #include <sstream>
@@ -58,6 +59,10 @@ inline constexpr std::uint64_t kElasticKvSpillExtentBytesPerToken = 1ULL;
 // VRAM, and one compaction step must be able to park at least one whole micro-page.
 inline constexpr int kElasticKvMinWindowTargetTokens = 1344;
 inline constexpr int kElasticKvMinWindowGapTokens = 256;
+// Trailing query-tail probe length for Arm3 cold-page retrieval (#1580: shrinking from 256 -> 24 removes ~236
+// trailing distractor tokens and recovered 45 -> 58 / 92 on paired 64K BABILong while keeping latency lower).
+inline constexpr int kElasticKvDefaultQueryTailTokens = 24;
+inline constexpr int kElasticKvMaxQueryTailTokens = 256;
 
 inline constexpr std::uint64_t kElasticKvRuntimeOverheadBytes = 512ULL << 20;  // 512 MiB rehydration/ledger headroom
 inline constexpr std::uint64_t kElasticKvMinCompactionScratchBytes = 16ULL << 20;  // Pass 1/2 per-page score/park cap
@@ -352,6 +357,36 @@ inline std::string validate_elastic_spill_flags(const std::string& nvme_spill_fi
     return "--ram-q4-cap-gib must be between 0 and 1048576 (got " + std::to_string(ram_q4_cap_gib) + ")";
   }
   return {};
+}
+
+inline std::string validate_elastic_q_tail_tokens(bool given, int q_tail_tokens) {
+  if (given && (q_tail_tokens < 1 || q_tail_tokens > kElasticKvMaxQueryTailTokens)) {
+    return "--elastic-q-tail must be between 1 and " + std::to_string(kElasticKvMaxQueryTailTokens) + " (got " +
+           std::to_string(q_tail_tokens) + ")";
+  }
+  return {};
+}
+
+// Effective trailing query-tail window for Arm3 cold-page retrieval: explicit CLI/RuntimeOptions value > 0,
+// else INGINE_ELASTIC_Q_TAIL env override in [1, 256], else kElasticKvDefaultQueryTailTokens (24).
+inline int resolve_elastic_q_tail_tokens(int configured_q_tail, int prompt_len, int prefill_chunk,
+                                         const char* env_override = nullptr) noexcept {
+  if (prompt_len <= 1) return 0;
+  int q_tail = kElasticKvDefaultQueryTailTokens;
+  if (configured_q_tail > 0) {
+    q_tail = configured_q_tail;
+  } else if (env_override && env_override[0] != '\0') {
+    char* end = nullptr;
+    const long v = std::strtol(env_override, &end, 10);
+    if (end != env_override) {
+      while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') ++end;
+      if (*end == '\0' && v > 0) {
+        q_tail = int(std::min<long>(v, kElasticKvMaxQueryTailTokens));
+      }
+    }
+  }
+  const int upper = std::min(kElasticKvMaxQueryTailTokens, std::max(1, prefill_chunk));
+  return std::min(std::clamp(q_tail, 1, upper), prompt_len - 1);
 }
 
 inline std::uint64_t elastic_kv_compaction_scratch_bytes(int dense_max_ctx, int prefill_chunk = 3072,

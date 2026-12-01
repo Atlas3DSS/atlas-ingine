@@ -320,12 +320,17 @@ ElasticKvTuning elastic_tuning_of(const RuntimeOptions& o) {
 // its argument; a no-op when no tuning is set.
 const RuntimeOptions& checked_elastic_tuning(const RuntimeOptions& o) {
   const ElasticKvTuning tuning = elastic_tuning_of(o);
-  if (tuning.vram_max_tokens == 0 && tuning.vram_target_tokens == 0 && !tuning.nvme_spill) return o;
+  const bool q_tail_given = (o.elastic_q_tail_tokens != 0);
+  if (tuning.vram_max_tokens == 0 && tuning.vram_target_tokens == 0 && !tuning.nvme_spill && !q_tail_given) return o;
   if (!elastic_kv_configured(o)) {
     throw std::invalid_argument(
-        "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file need the Arm3 elastic KV path, which this "
-        "configuration disables (--strict-dense, --kv-paged, --kv-q4, batching, multi-GPU, a non-default KV "
-        "cache mode or loop passes, or --max-ctx < " + std::to_string(kElasticKvMinDenseCtx) + ")");
+        "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--elastic-q-tail need the Arm3 elastic KV path, "
+        "which this configuration disables (--strict-dense, --kv-paged, --kv-q4, batching, multi-GPU, a non-default "
+        "KV cache mode or loop passes, or --max-ctx < " +
+        std::to_string(kElasticKvMinDenseCtx) + ")");
+  }
+  if (std::string e = validate_elastic_q_tail_tokens(q_tail_given, o.elastic_q_tail_tokens); !e.empty()) {
+    throw std::invalid_argument(e);
   }
   if (std::string e = validate_elastic_window_for_dense_ctx(o.max_ctx, o.prefill_chunk, tuning); !e.empty()) {
     throw std::invalid_argument(e);
@@ -1941,7 +1946,10 @@ class EngineGenerator final : public Generator {
 
     // Split off the trailing query window [body_end .. n) so Top-K rehydrated pages from DeepMetal Host-RAM
     // are injected BEFORE the final query/turn-close tokens are prefilled and produce token 0 logits.
-    int q_tail = std::min(256, std::max(32, n / 64));
+    // Default q_tail=24 (overrideable via --elastic-q-tail or INGINE_ELASTIC_Q_TAIL) avoids trailing distractor dilution.
+    const int base_q_tail = resolve_elastic_q_tail_tokens(options_.elastic_q_tail_tokens, n, options_.prefill_chunk,
+                                                          std::getenv("INGINE_ELASTIC_Q_TAIL"));
+    int q_tail = base_q_tail;
     int body_end = n - q_tail;
     for (const PromptImage& img : full_prompt.images) {
       if (img.pos < body_end && img.pos + img.tokens() > body_end) {
@@ -1951,7 +1959,7 @@ class EngineGenerator final : public Generator {
       }
     }
     if (body_end <= cfg.n_sinks + cfg.recent_tail || q_tail > options_.prefill_chunk) {
-      q_tail = std::min(std::min(256, options_.prefill_chunk), n - 1);
+      q_tail = std::min(base_q_tail, n - 1);
       body_end = n - q_tail;
     }
 

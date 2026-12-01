@@ -118,7 +118,7 @@ int main(int argc, char** argv) {
       park_host_mb = 0;
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
   int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
-  int vram_max_tokens = 0, vram_target_tokens = 0, ram_q4_cap_gib = 0;
+  int vram_max_tokens = 0, vram_target_tokens = 0, ram_q4_cap_gib = 0, elastic_q_tail = 0;
   std::string nvme_spill_file;
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
   bool engine = false, fake = false, dense_fp8 = false, dense_q4 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false,
@@ -175,6 +175,10 @@ int main(int argc, char** argv) {
             "Arm3 elastic KV: GiB of parked Q4_0 pages kept in host RAM before further pages go to "
             "--nvme-spill-file (0 spills every page)",
             &ram_q4_cap_gib);
+  ap.option("--elastic-q-tail", "",
+            "Arm3 elastic KV: trailing query-tail probe tokens for cold-page retrieval (default 24; 1..256; "
+            "also overrideable via INGINE_ELASTIC_Q_TAIL)",
+            &elastic_q_tail);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (default 3072; use 512 on 12 GB GPUs for 262K ctx)",
             &prefill_chunk);
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
@@ -477,16 +481,20 @@ int main(int argc, char** argv) {
   }
   const bool elastic_window_given = ap.given("--vram-max-tokens") || ap.given("--vram-target-tokens");
   const bool elastic_spill_given = ap.given("--nvme-spill-file") || ap.given("--ram-q4-cap-gib");
-  if (elastic_window_given || elastic_spill_given) {
+  const bool elastic_q_tail_given = ap.given("--elastic-q-tail");
+  if (elastic_window_given || elastic_spill_given || elastic_q_tail_given) {
     std::string elastic_err = ingine::model::validate_elastic_window_values(
         ap.given("--vram-max-tokens"), vram_max_tokens, ap.given("--vram-target-tokens"), vram_target_tokens);
     if (elastic_err.empty()) {
       elastic_err = ingine::model::validate_elastic_spill_flags(nvme_spill_file, ap.given("--ram-q4-cap-gib"),
                                                                 ram_q4_cap_gib);
     }
+    if (elastic_err.empty()) {
+      elastic_err = ingine::model::validate_elastic_q_tail_tokens(elastic_q_tail_given, elastic_q_tail);
+    }
     if (elastic_err.empty() && strict_dense) {
-      elastic_err = "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib tune the Arm3 "
-                    "elastic KV path and cannot be combined with --strict-dense";
+      elastic_err = "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib/--elastic-q-tail tune "
+                    "the Arm3 elastic KV path and cannot be combined with --strict-dense";
     }
     if (!elastic_err.empty()) {
       std::cerr << "ingine-serve: error: " << elastic_err << "\n";
@@ -796,6 +804,7 @@ int main(int argc, char** argv) {
       options.elastic_vram_target_tokens = ap.given("--vram-target-tokens") ? vram_target_tokens : 0;
       options.elastic_nvme_spill_file = nvme_spill_file;
       options.elastic_ram_q4_cap_gib = ram_q4_cap_gib;
+      options.elastic_q_tail_tokens = elastic_q_tail_given ? elastic_q_tail : 0;
       generator = ingine::model::make_generator(options);
 #if defined(__linux__)
       maybe_log_gpu_unlock_notice(log);
