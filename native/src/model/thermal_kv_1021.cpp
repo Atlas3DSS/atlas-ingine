@@ -18,10 +18,15 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <nmmintrin.h>
+#endif
 
 namespace ingine::model::thermal1021 {
 
 namespace {
+
+static_assert(sizeof(off_t) >= 8, "Tier-3 NVMe spill requires 64-bit off_t for >2 GiB spill files");
 
 // Full-length positional write/read for the Tier-3 spill file. A short count that is not EINTR (end of file,
 // ENOSPC, EIO) is a failure: callers never see a partially transferred payload.
@@ -341,7 +346,34 @@ std::optional<int> resolve_fit_tap_in_chunk(int chunk_pos0, int chunk_len, int s
   return std::nullopt;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("sse4.2"))) static std::uint32_t crc32c_hw_sse42(const void* data, std::size_t len) noexcept {
+  const auto* p = static_cast<const std::uint8_t*>(data);
+  std::uint64_t crc = 0xffffffffULL;
+  std::size_t i = 0;
+  while (i < len && (reinterpret_cast<std::uintptr_t>(p + i) & 7u) != 0u) {
+    crc = _mm_crc32_u8(static_cast<std::uint32_t>(crc), p[i]);
+    ++i;
+  }
+  while (i + 8 <= len) {
+    std::uint64_t v = 0;
+    std::memcpy(&v, p + i, sizeof(v));
+    crc = _mm_crc32_u64(crc, v);
+    i += 8;
+  }
+  while (i < len) {
+    crc = _mm_crc32_u8(static_cast<std::uint32_t>(crc), p[i]);
+    ++i;
+  }
+  return static_cast<std::uint32_t>(crc) ^ 0xffffffffu;
+}
+#endif
+
 std::uint32_t crc32c(const void* data, std::size_t len) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  static const bool has_sse42 = __builtin_cpu_supports("sse4.2");
+  if (has_sse42) return crc32c_hw_sse42(data, len);
+#endif
   const auto& tbl = crc32c_table();
   const auto* p = static_cast<const std::uint8_t*>(data);
   std::uint32_t crc = 0xffffffffu;
@@ -396,7 +428,9 @@ std::uint16_t f32_to_fp16_bits(float x) noexcept {
   return static_cast<std::uint16_t>(sign | (std::uint32_t(new_exp) << 10) | h_mant);
 }
 
-float fp16_bits_to_f32(std::uint16_t h) noexcept {
+namespace {
+
+float fp16_bits_to_f32_ref(std::uint16_t h) noexcept {
   const std::uint32_t sign = std::uint32_t(h & 0x8000u) << 16;
   const std::uint32_t exp = (h >> 10) & 0x1fu;
   const std::uint32_t mant = h & 0x3ffu;
@@ -423,6 +457,19 @@ float fp16_bits_to_f32(std::uint16_t h) noexcept {
   std::memcpy(&out, &u, sizeof(out));
   return out;
 }
+
+const std::array<float, 65536>& fp16_to_f32_lut() noexcept {
+  static const std::array<float, 65536> lut = [] {
+    std::array<float, 65536> t{};
+    for (std::uint32_t i = 0; i < 65536u; ++i) t[i] = fp16_bits_to_f32_ref(static_cast<std::uint16_t>(i));
+    return t;
+  }();
+  return lut;
+}
+
+}  // namespace
+
+float fp16_bits_to_f32(std::uint16_t h) noexcept { return fp16_to_f32_lut()[h]; }
 
 // Exact match to atlas-ingine rows.cu:139-167 Q4_0 layout (512B nibbles | 64B FP16 scales)
 void pack_q4_0_row(const float* src_f32, std::uint8_t* dst_576) {
@@ -1033,6 +1080,12 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
   if (spill_to_disk) {
     // Written before any store state changes: a failed write leaves the store exactly as it was (bytes past
     // spilled_disk_bytes_ are never referenced and are overwritten by the next spilled page).
+    const std::uint64_t max_off = std::uint64_t(std::numeric_limits<std::int64_t>::max());
+    if (packed_q4_kv.size() > std::uint64_t(std::numeric_limits<std::uint32_t>::max()) ||
+        spilled_disk_bytes_ > max_off - std::uint64_t(packed_q4_kv.size())) {
+      ++spill_io_errors_;
+      return -1;
+    }
     const std::int64_t off = std::int64_t(spilled_disk_bytes_);
     if (!pwrite_all(spill_fd_, packed_q4_kv.data(), packed_q4_kv.size(), off)) {
       ++spill_io_errors_;

@@ -329,6 +329,8 @@ struct RuntimeOptions {
   // (CRC32C-checked on read). Empty => off. The file is scratch: recreated per request and removed afterwards.
   std::filesystem::path elastic_nvme_spill_file;
   int elastic_ram_q4_cap_gib = 0;
+  // Arm3 trailing query-tail probe length in tokens (0 => default 24 or INGINE_ELASTIC_Q_TAIL; valid range 1..256).
+  int elastic_q_tail_tokens = 0;
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {

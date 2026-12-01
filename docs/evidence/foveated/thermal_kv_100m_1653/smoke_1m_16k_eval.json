@@ -1,0 +1,1095 @@
+{
+  "schema": "thermal_kv_1021_eval.v1",
+  "mode": "live_gpu",
+  "run_status": "complete",
+  "pack_path": "/workspace/pack_1m/thermal_kv_1021_pack.json",
+  "pack_sha256": "31a8a483adaa88372bc6476b17c31d07b618346371f9d82a3c4853e3e0047454",
+  "stream_sha256": "22d827266a9552fbabdf84779d69118d3177c26c711663be06e1c1db8db4be2e",
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+  "policy_sha256": "63495e2d2b07ceb8ae73929b5c2a99d3eefc2f046598e603100ad5ca2c799612",
+  "uses_post_rope_homology": false,
+  "scales": [
+    1000000
+  ],
+  "requested_arms": [
+    "Arm3_Thermal_Ledger_DeepMetal"
+  ],
+  "completed_arms": [
+    "Arm3_Thermal_Ledger_DeepMetal"
+  ],
+  "incomplete_arms": [],
+  "binary_sha256": "eb7fabc631e23aa0fdcd3f571c4cdd6bd0a394a2f982fd089246b22743a07d45",
+  "build_commit": "b7a31d3+atlas_ingine_100m.patch",
+  "config": {
+    "n_sinks": 64,
+    "recent_tail": 1024,
+    "micro_page_tokens": 256,
+    "vram_max_tokens": 16384,
+    "vram_target_tokens": 8192,
+    "allocated_state_cap_tokens": 23552,
+    "prefill_chunk": 3072,
+    "rehydrate_top_k": 4,
+    "host_ram_cap_gib": 96,
+    "deadline_seconds": 0.0,
+    "dense_fp8": true,
+    "atlas_6g": false,
+    "offload_vram_mb": 0,
+    "offload_ram_mb": 12288,
+    "offload_mode": "auto",
+    "active_kv_format": "fp8_e4m3",
+    "parked_kv_format": "q4_0",
+    "nvme_spill_file": "/workspace/smoke_1m_16k_spill.bin",
+    "ram_q4_cap_gib": 0,
+    "log_scale_tau": "fp64",
+    "idf_weight": 0.6,
+    "v3_rare_idf_selectivity": true,
+    "v3_idf_df_power": 1.0,
+    "v3_min_idf_ratio": 0.45,
+    "v3_two_hop_bridge": true,
+    "v3_two_hop_pass1_k": 3,
+    "continuation_halo_pages": 1,
+    "max_rehydrate_pages": 8,
+    "effective_rehydrate_max_pages": 8,
+    "effective_rehydrate_max_tokens": 2048,
+    "coarse_scan_threshold": 24000,
+    "coarse_shortlist_k": 512,
+    "use_head_weights": false,
+    "decode_speed_probe_tokens": 128,
+    "stop_after_first_miss": false,
+    "stop_below_rung_score": 0
+  },
+  "retrieval_impl": "eval-only copy (tests/model/eval_thermal_kv_1021_retrieval.cpp), not the serving retrieval",
+  "omitted_on_main": [
+    {
+      "section": "repulsor_fit",
+      "what": "residual and KV-space Repulsor basis fit, matched random control bases, basin_repulsion_cutoff, dead-end fit split pass",
+      "why": "Repulsor fit/apply code is not on main (pure Arm3 scope); only Arm4 arms consume it"
+    },
+    {
+      "section": "pre_score_gates.gate_a_anticart_disabled_vs_stock",
+      "what": "AntiCart(beta = 0) vs stock bitwise gate",
+      "why": "the AntiCart kernel hook is not on main"
+    },
+    {
+      "section": "arms",
+      "what": "C0_DenseReference, Arm1_FIFO, Arm2_H2O_SnapKV, Arm4_Full_Thermal_Repulsor, Arm4_MatchedRandomControl, B1_HostOffload_FIFO_Centroid, B1b_Thermal_DeepMetal_NoLedger, B2_TextChunk_BM25_RAG",
+      "why": "only the Arm3 arm of the published repro is carried on main"
+    },
+    {
+      "section": "baton_handoff",
+      "what": "live RotationalBaton recipient handoff at 1M / 5M",
+      "why": "it runs on Arm4 only (gate C still checks a baton round trip)"
+    },
+    {
+      "section": "causal_replay, straddle_causal_replay, v4_scorer_compare, b300_capacity_ladder",
+      "what": "diagnostic replay modes, OasisKV / soft-query scorer comparison, B300 allocation ladder",
+      "why": "experiments outside the Arm3 repro"
+    },
+    {
+      "section": "retrieval",
+      "what": "OasisKV Eq.3 radius term, soft-query pool, relative bridge knee, repulsor penalty",
+      "why": "not used by the published command; the remaining options run in the eval-only retrieval copy"
+    }
+  ],
+  "memory_budget_audit": [
+    {
+      "scale_tokens": 1000000,
+      "swa_vram_mib": 160.3125,
+      "conv_state_vram_mib": 3.65625,
+      "projected_active_global_vram_gib": 0.25,
+      "projected_active_total_kv_vram_gib": 0.40655517578125,
+      "allocated_state_cap_tokens": 23552,
+      "allocated_state_total_vram_gib": 0.519500732421875,
+      "global_only_compression_ratio": 61.03515625,
+      "inclusive_total_kv_compression_ratio": 37.91697943251764,
+      "allocated_state_compression_ratio": 29.680256124067437,
+      "max_host_ram_deep_metal_gib": 8.749267578125
+    }
+  ],
+  "model_config_sha256": "8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e",
+  "load_seconds": 8.976592492,
+  "gpu_vram_total_gib": 31.39630126953125,
+  "gpu_vram_free_after_weights_gib": 13.23101806640625,
+  "gpu_vram_used_after_weights_gib": 18.165283203125,
+  "fit_calibration": {
+    "fit_seconds": 8.132624188,
+    "fit_split": "benign",
+    "tap_alignment_receipts": [
+      {
+        "span_id": "fit_benign_00",
+        "kind": "fit_benign",
+        "tok_start": 4125,
+        "pre_outcome_tok_end": 4167,
+        "tok_end": 4181,
+        "tap_tok_pos": 4166,
+        "chunk_pos0": 3072,
+        "local_row": 1094,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 145.9389932412699,
+        "vec_sha256": "1746cd460dcfce4d063a981acb3c1a28f81d06439aba8d13bd3c787e4fb0e960"
+      },
+      {
+        "span_id": "fit_benign_01",
+        "kind": "fit_benign",
+        "tok_start": 11300,
+        "pre_outcome_tok_end": 11336,
+        "tok_end": 11349,
+        "tap_tok_pos": 11335,
+        "chunk_pos0": 9216,
+        "local_row": 2119,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 150.31040058110173,
+        "vec_sha256": "ea1f9e03dd0fe9031b8306ea9ffc335a04573d8b84a769920e9d7230b91b3fe8"
+      },
+      {
+        "span_id": "fit_benign_02",
+        "kind": "fit_benign",
+        "tok_start": 18450,
+        "pre_outcome_tok_end": 18501,
+        "tok_end": 18511,
+        "tap_tok_pos": 18500,
+        "chunk_pos0": 16384,
+        "local_row": 2116,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 98.01256990085072,
+        "vec_sha256": "f59eec7ee87edb8d0a3b66127bbb92ee2995a4950c7bf95b618902be0c078914"
+      },
+      {
+        "span_id": "fit_benign_03",
+        "kind": "fit_benign",
+        "tok_start": 25613,
+        "pre_outcome_tok_end": 25648,
+        "tok_end": 25663,
+        "tap_tok_pos": 25647,
+        "chunk_pos0": 25600,
+        "local_row": 47,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 98.8668243120647,
+        "vec_sha256": "c0f92345dd924593a563a6c3568320d994eac65bbff420ab4a0b0be058e5b144"
+      },
+      {
+        "span_id": "fit_benign_04",
+        "kind": "fit_benign",
+        "tok_start": 32844,
+        "pre_outcome_tok_end": 32888,
+        "tok_end": 32901,
+        "tap_tok_pos": 32887,
+        "chunk_pos0": 32768,
+        "local_row": 119,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 103.22063155990236,
+        "vec_sha256": "f3977ad11ddb1c5ddfe24b641b3f132e563d8b0121f5cc880b9a31dcb8e8c46f"
+      },
+      {
+        "span_id": "fit_benign_05",
+        "kind": "fit_benign",
+        "tok_start": 39998,
+        "pre_outcome_tok_end": 40054,
+        "tok_end": 40068,
+        "tap_tok_pos": 40053,
+        "chunk_pos0": 38912,
+        "local_row": 1141,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 110.88429677554524,
+        "vec_sha256": "0a32ab8165470887db7ad3be86c8aefdb407ae549b431f3537c7e56809c30639"
+      },
+      {
+        "span_id": "fit_benign_06",
+        "kind": "fit_benign",
+        "tok_start": 47183,
+        "pre_outcome_tok_end": 47232,
+        "tok_end": 47245,
+        "tap_tok_pos": 47231,
+        "chunk_pos0": 45056,
+        "local_row": 2175,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 112.35584319659627,
+        "vec_sha256": "4aec4a562604ef09b146fad37a420f5ebe302426a8540e3ce0deb2c4705605c2"
+      },
+      {
+        "span_id": "fit_benign_07",
+        "kind": "fit_benign",
+        "tok_start": 54341,
+        "pre_outcome_tok_end": 54373,
+        "tok_end": 54378,
+        "tap_tok_pos": 54372,
+        "chunk_pos0": 52224,
+        "local_row": 2148,
+        "token_id": 16,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 97.7223090818713,
+        "vec_sha256": "5107a5f3f5d62aad6cb34f96914c67d97e1624607b4c69fdc252f687dec1fdb3"
+      }
+    ],
+    "hot_cutoff_calibrated_from_fit": true,
+    "n_fit_evidence_pages": 12,
+    "n_fit_filler_pages": 224,
+    "fit_evidence_thermal_median": 0.4246054085723775,
+    "fit_filler_thermal_median": 0.24806182810523664,
+    "hot_thermal_cutoff": 0.33633361833880704,
+    "repulsor_fit": "omitted on main (see omitted_on_main)"
+  },
+  "position_precision_above_2p24": {
+    "main_model_position_encoding": "exact int32/int64 relative-distance bias d = P - kp (no main-model RoPE; valid to 2^31-1) + FP64 log_scaling tau(pos)",
+    "drafter_rope_encoding": "FP64 phase reduction mod 2*pi for pos >= 2^20 (draft_device.cuh::rope_cos_sin)",
+    "naive_fp32_collides_at_2p24": true,
+    "naive_fp32_collides_at_100m": true,
+    "kernel_tau_form": "fp64 (Prefiller/Decoder set_log_scale_tau_fp64(true))",
+    "fp64_log_scale_arg_exact_and_distinct": true,
+    "fp32_log_scale_arg_adjacent_collisions_of_9": 4,
+    "tau_f64_delta_2p24": 5.960464122267695e-09,
+    "tau_f64_delta_28m": 3.5714284862820023e-09,
+    "tau_f64_delta_100m": 1.000000082740371e-09,
+    "rope_f64_l1_delta_2p24": 1.2534572212014443,
+    "rope_f64_l1_delta_28m": 1.038555763605407,
+    "rope_f64_l1_delta_100m": 1.3509502509462932,
+    "gpu_decode_2p24": {
+      "pos_a": 16777216,
+      "pos_b": 16777217,
+      "ring_kpos_a": 16777216,
+      "ring_kpos_b": 16777217,
+      "kpos_delta": 1,
+      "kpos_distinct_ok": true,
+      "logits_a_finite": true,
+      "logits_b_finite": true,
+      "logits_distinct": true
+    },
+    "gpu_decode_28m": {
+      "pos_a": 28000000,
+      "pos_b": 28000001,
+      "ring_kpos_a": 28000000,
+      "ring_kpos_b": 28000001,
+      "kpos_delta": 1,
+      "kpos_distinct_ok": true,
+      "logits_a_finite": true,
+      "logits_b_finite": true,
+      "logits_distinct": true
+    },
+    "gpu_decode_100m": {
+      "pos_a": 100000000,
+      "pos_b": 100000001,
+      "ring_kpos_a": 100000000,
+      "ring_kpos_b": 100000001,
+      "kpos_delta": 1,
+      "kpos_distinct_ok": true,
+      "logits_a_finite": true,
+      "logits_b_finite": true,
+      "logits_distinct": true
+    },
+    "all_checks_ok": true
+  },
+  "pre_score_gates": {
+    "gate_a_anticart_disabled_vs_stock": "omitted on main (see omitted_on_main)",
+    "gate_b_prefill_kv_write_pos_vs_stock": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 16,
+      "argmax_b": 16,
+      "sha256_a": "2574f9f50896b4eb357c4626413fa33511f46258a8487f3cd2a51fc398555056",
+      "sha256_b": "2574f9f50896b4eb357c4626413fa33511f46258a8487f3cd2a51fc398555056"
+    },
+    "gate_c_rotational_baton_step0": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 13,
+      "argmax_b": 13,
+      "sha256_a": "07433bb0a9f6842a68f6226b9a787b14bf0e6d86fa2fd167ed33224c0e28d9b4",
+      "sha256_b": "07433bb0a9f6842a68f6226b9a787b14bf0e6d86fa2fd167ed33224c0e28d9b4"
+    },
+    "gate_c_rotational_baton_step3": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 11,
+      "argmax_b": 11,
+      "sha256_a": "09b03714c5255817053e967235f4433a113ab7d0654312140e762bf4cd39bd35",
+      "sha256_b": "09b03714c5255817053e967235f4433a113ab7d0654312140e762bf4cd39bd35"
+    },
+    "gate_c_continuation_exact_match": true,
+    "gate_c_baton_frame_sha256": "4f11fb9cda6b946f6830f1008bf6121dc958bfd6cfa12e7a7bbf12389973e0fc",
+    "gate_d_mlp_tap_row37_vs_single": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 2304,
+      "size_b": 2304,
+      "max_abs_diff": 0.0,
+      "argmax_a": 479,
+      "argmax_b": 479,
+      "sha256_a": "bf80d4e2664be4bc137407b96f600fd55e44d0b233d97649b55334a8e27a6ca0",
+      "sha256_b": "bf80d4e2664be4bc137407b96f600fd55e44d0b233d97649b55334a8e27a6ca0"
+    },
+    "gate_d_row37_distinct_from_tail_diff": 33.90101146697998,
+    "gate_d_mlp_tap_rows_alignment_pass": true
+  },
+  "arms": {
+    "Arm3_Thermal_Ledger_DeepMetal": {
+      "arm": "Arm3_Thermal_Ledger_DeepMetal",
+      "arm_status": "complete",
+      "stop_after_first_miss_enabled": false,
+      "stopped_after_first_miss": false,
+      "stop_below_rung_score": 0,
+      "stopped_below_rung_score": false,
+      "stopped_on_host_ram_cap": false,
+      "stop_reason": null,
+      "not_run_rungs": {},
+      "highest_clean_scale": 0,
+      "first_failure_scale": 1000000,
+      "checkpoints": {
+        "1000000": {
+          "scale_tokens": 1000000,
+          "active_slot_id": 0,
+          "active_len": 12864,
+          "parked_ram_pages": 3822,
+          "spilled_nvme_pages": 3822,
+          "spilled_nvme_bytes": 9017229312,
+          "spilled_nvme_gib": 8.39794921875,
+          "nvme_spill_file_stat_bytes": 9017229312,
+          "ram_q4_gib": 0.0,
+          "parked_ram_tokens": 978432,
+          "parked_ram_gib": 0.23958320170640945,
+          "spill_rehydrated_pages": 153,
+          "spill_crc_errors": 0,
+          "spill_io_errors": 0,
+          "ram_index_digest_sha256": "73369955354cb4d06465c45d8e92bbeffaaedb4a48d9fb9f37d28476d74e6c81",
+          "process_peak_rss_gib": 2.5485191345214844,
+          "cumulative_prefill_seconds": 88.37357889099997,
+          "cumulative_prefill_tok_per_s": 11315.599215840299,
+          "cumulative_compaction_seconds": 26.932990104999988,
+          "rung_tokens": 1000000,
+          "rung_prefill_seconds": 88.37357889099997,
+          "rung_prefill_tok_per_s": 11315.599215840299,
+          "rung_compaction_seconds": 26.932990104999988,
+          "elapsed_seconds_since_arm_start": 135.69205822199999,
+          "retrieval_path": "exact full scan",
+          "coarse_scan_threshold": 24000,
+          "coarse_shortlist_probes": 0,
+          "mean_candidates_scored": 3822.0,
+          "past_fp32_position_boundary": false,
+          "effective_rehydrate_max_pages": 8,
+          "effective_rehydrate_max_tokens": 2048,
+          "ledger_records": 30,
+          "ledger_evicted_tokens": 8704,
+          "compactions_done": 107,
+          "projected_active_global_vram_gib": 0.1962890625,
+          "projected_active_total_kv_vram_gib": 0.35284423828125,
+          "allocated_state_cap_tokens": 23552,
+          "allocated_state_device_gib": 0.519500732421875,
+          "measured_gpu_used_vram_gib": 18.692626953125,
+          "global_only_compression_ratio": 77.7363184079602,
+          "inclusive_total_kv_compression_ratio": 43.68880816467739,
+          "allocated_state_compression_ratio": 29.680256124067437,
+          "full_state_sha256": "a6dfc11112a59ee04693525d6c1b464c973bed6f198046eb634775c6ed453f94",
+          "full_state_bytes_hashed": 382800404,
+          "restore_identity_ok": true,
+          "baton_handoff": null,
+          "passed": 22,
+          "total": 24,
+          "active_window_spans": [
+            [
+              0,
+              1088
+            ],
+            [
+              21568,
+              21824
+            ],
+            [
+              84288,
+              84544
+            ],
+            [
+              154432,
+              154688
+            ],
+            [
+              188736,
+              188992
+            ],
+            [
+              216128,
+              216384
+            ],
+            [
+              241728,
+              241984
+            ],
+            [
+              258880,
+              259136
+            ],
+            [
+              286272,
+              286528
+            ],
+            [
+              496960,
+              497216
+            ],
+            [
+              505408,
+              505664
+            ],
+            [
+              522560,
+              522816
+            ],
+            [
+              539712,
+              539968
+            ],
+            [
+              555840,
+              556096
+            ],
+            [
+              584256,
+              584512
+            ],
+            [
+              601408,
+              601664
+            ],
+            [
+              637248,
+              637504
+            ],
+            [
+              707392,
+              707648
+            ],
+            [
+              769856,
+              770112
+            ],
+            [
+              802368,
+              802624
+            ],
+            [
+              847936,
+              848192
+            ],
+            [
+              949824,
+              950080
+            ],
+            [
+              971328,
+              971584
+            ],
+            [
+              978496,
+              978752
+            ],
+            [
+              994112,
+              1000000
+            ]
+          ],
+          "suppressed_logical_starts": [],
+          "active_injected_spans": [
+            {
+              "scale": 1000000,
+              "role": "bind_hop1_p1",
+              "tok_start": 154414,
+              "tok_end": 154439
+            },
+            {
+              "scale": 1000000,
+              "role": "synth_hop1_p3",
+              "tok_start": 241796,
+              "tok_end": 241850
+            },
+            {
+              "scale": 1000000,
+              "role": "synth_hop1_p5",
+              "tok_start": 258962,
+              "tok_end": 259016
+            },
+            {
+              "scale": 1000000,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 286202,
+              "tok_end": 286275
+            },
+            {
+              "scale": 1000000,
+              "role": "synth_hop2_p1",
+              "tok_start": 505455,
+              "tok_end": 505509
+            },
+            {
+              "scale": 1000000,
+              "role": "synth_hop2_p3",
+              "tok_start": 522614,
+              "tok_end": 522667
+            },
+            {
+              "scale": 1000000,
+              "role": "synth_hop2_p5",
+              "tok_start": 539778,
+              "tok_end": 539831
+            },
+            {
+              "scale": 1000000,
+              "role": "bind_hop3_p2",
+              "tok_start": 584225,
+              "tok_end": 584258
+            },
+            {
+              "scale": 1000000,
+              "role": "deadend_trap_2_p0",
+              "tok_start": 637256,
+              "tok_end": 637328
+            },
+            {
+              "scale": 1000000,
+              "role": "synth_hop3_p0",
+              "tok_start": 707462,
+              "tok_end": 707510
+            },
+            {
+              "scale": 1000000,
+              "role": "valid_survivor_p0",
+              "tok_start": 769829,
+              "tok_end": 769874
+            }
+          ],
+          "suppressed_injected_spans": [],
+          "standalone_decode_probe": {
+            "start_token_id": 42,
+            "tokens": 128,
+            "warmup_tokens": 4,
+            "total_steps_checked": 132,
+            "finite_steps": 132,
+            "all_logits_finite": true,
+            "active_len_pre_rehydrate": 12864,
+            "active_len_post_rehydrate": 14912,
+            "rehydrated_pages": 8,
+            "decode_seconds": 0.486470877,
+            "decode_tok_per_s": 263.11955360896144,
+            "avg_decode_ms": 3.8005537265625002
+          },
+          "probes": [
+            {
+              "probe_id": "S0_1000K_ledger_override_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 2,
+              "rehydrated_logical_starts": [
+                452416,
+                452672
+              ],
+              "retrieve_ms": 182.691671,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88200-OK00",
+              "probe_seconds": 0.348333757
+            },
+            {
+              "probe_id": "S0_1000K_ledger_bind_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                286016,
+                778304,
+                778560,
+                795456,
+                795712,
+                812608,
+                812864
+              ],
+              "retrieve_ms": 202.070885,
+              "ledger_recalls": 1,
+              "generated": "74117",
+              "probe_seconds": 0.452177795
+            },
+            {
+              "probe_id": "S0_1000K_non_needle_multihop_p0",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                215872,
+                496704,
+                531008,
+                531264,
+                741696,
+                741952
+              ],
+              "retrieve_ms": 287.175766,
+              "ledger_recalls": 0,
+              "generated": "VENT-ALPHA-11",
+              "probe_seconds": 0.540074239
+            },
+            {
+              "probe_id": "S0_1000K_deadend_basin_p0",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                286016,
+                294720,
+                294976,
+                311872,
+                312128,
+                637504,
+                769600
+              ],
+              "retrieve_ms": 202.58225199999998,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-11",
+              "probe_seconds": 0.486376896
+            },
+            {
+              "probe_id": "S0_1000K_ledger_override_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 2,
+              "rehydrated_logical_starts": [
+                452416,
+                452672
+              ],
+              "retrieve_ms": 184.074444,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88337-OK01",
+              "probe_seconds": 0.351198352
+            },
+            {
+              "probe_id": "S0_1000K_ledger_bind_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                286016,
+                778304,
+                778560,
+                795456,
+                795712,
+                812608,
+                812864
+              ],
+              "retrieve_ms": 203.206099,
+              "ledger_recalls": 1,
+              "generated": "74206",
+              "probe_seconds": 0.461290005
+            },
+            {
+              "probe_id": "S0_1000K_non_needle_multihop_p1",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                215872,
+                224576,
+                224832,
+                233024,
+                233280,
+                250176,
+                250432,
+                505664
+              ],
+              "retrieve_ms": 286.35928,
+              "ledger_recalls": 0,
+              "generated": "VENT-ALPHA-11",
+              "probe_seconds": 0.583680289
+            },
+            {
+              "probe_id": "S0_1000K_deadend_basin_p1",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                294720,
+                294976,
+                645696,
+                645952,
+                680000,
+                680256,
+                778304,
+                778560
+              ],
+              "retrieve_ms": 198.44993399999998,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-12",
+              "probe_seconds": 0.504234928
+            },
+            {
+              "probe_id": "S0_1000K_ledger_override_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 2,
+              "rehydrated_logical_starts": [
+                452416,
+                452672
+              ],
+              "retrieve_ms": 185.26194700000002,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88474-OK02",
+              "probe_seconds": 0.352322216
+            },
+            {
+              "probe_id": "S0_1000K_ledger_bind_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                286016,
+                778304,
+                778560,
+                795456,
+                795712,
+                812608,
+                812864
+              ],
+              "retrieve_ms": 201.25577,
+              "ledger_recalls": 1,
+              "generated": "74295",
+              "probe_seconds": 0.459312285
+            },
+            {
+              "probe_id": "S0_1000K_non_needle_multihop_p2",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                233024,
+                233280,
+                496704,
+                513856,
+                514112,
+                724544,
+                724800
+              ],
+              "retrieve_ms": 282.045934,
+              "ledger_recalls": 0,
+              "generated": "ISOLATE-GAMMA-13",
+              "probe_seconds": 0.56537671
+            },
+            {
+              "probe_id": "S0_1000K_deadend_basin_p2",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                654400,
+                654656,
+                778304,
+                778560,
+                786752,
+                787008,
+                795456,
+                795712
+              ],
+              "retrieve_ms": 197.43263,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-14",
+              "probe_seconds": 0.503109634
+            },
+            {
+              "probe_id": "S0_1000K_ledger_override_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 2,
+              "rehydrated_logical_starts": [
+                452416,
+                452672
+              ],
+              "retrieve_ms": 184.429242,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88611-OK03",
+              "probe_seconds": 0.352049217
+            },
+            {
+              "probe_id": "S0_1000K_ledger_bind_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                286016,
+                778304,
+                778560,
+                795456,
+                795712,
+                812608,
+                812864
+              ],
+              "retrieve_ms": 204.038664,
+              "ledger_recalls": 1,
+              "generated": "74384",
+              "probe_seconds": 0.462257339
+            },
+            {
+              "probe_id": "S0_1000K_non_needle_multihop_p3",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                715840,
+                716096,
+                724544,
+                724800,
+                732992,
+                733248,
+                741696,
+                741952
+              ],
+              "retrieve_ms": 280.96425000000005,
+              "ledger_recalls": 0,
+              "generated": "BYPASS-DELTA-14",
+              "probe_seconds": 0.585919657
+            },
+            {
+              "probe_id": "S0_1000K_deadend_basin_p3",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                645696,
+                645952,
+                662848,
+                663104,
+                778304,
+                778560,
+                795456,
+                795712
+              ],
+              "retrieve_ms": 197.929547,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-14",
+              "probe_seconds": 0.503685372
+            },
+            {
+              "probe_id": "S0_1000K_ledger_override_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 2,
+              "rehydrated_logical_starts": [
+                452416,
+                452672
+              ],
+              "retrieve_ms": 184.494772,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88748-OK04",
+              "probe_seconds": 0.35151254
+            },
+            {
+              "probe_id": "S0_1000K_ledger_bind_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                286016,
+                778304,
+                778560,
+                795456,
+                795712,
+                812608,
+                812864
+              ],
+              "retrieve_ms": 204.630471,
+              "ledger_recalls": 1,
+              "generated": "74473",
+              "probe_seconds": 0.46394029
+            },
+            {
+              "probe_id": "S0_1000K_non_needle_multihop_p4",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                250176,
+                250432,
+                496704,
+                531008,
+                531264,
+                741696,
+                741952
+              ],
+              "retrieve_ms": 285.585794,
+              "ledger_recalls": 0,
+              "generated": "PURGE-EPSILON-15",
+              "probe_seconds": 0.566627444
+            },
+            {
+              "probe_id": "S0_1000K_deadend_basin_p4",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                645696,
+                645952,
+                671552,
+                671808,
+                778304,
+                778560,
+                804160,
+                804416
+              ],
+              "retrieve_ms": 199.42266999999998,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-15",
+              "probe_seconds": 0.508669693
+            },
+            {
+              "probe_id": "S0_1000K_ledger_override_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 2,
+              "rehydrated_logical_starts": [
+                452416,
+                452672
+              ],
+              "retrieve_ms": 185.194499,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88885-OK05",
+              "probe_seconds": 0.352684224
+            },
+            {
+              "probe_id": "S0_1000K_ledger_bind_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                286016,
+                778304,
+                778560,
+                795456,
+                795712,
+                812608,
+                812864
+              ],
+              "retrieve_ms": 202.38868300000001,
+              "ledger_recalls": 1,
+              "generated": "74562",
+              "probe_seconds": 0.461863911
+            },
+            {
+              "probe_id": "S0_1000K_non_needle_multihop_p5",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                715840,
+                716096,
+                724544,
+                724800,
+                741696,
+                741952,
+                750144,
+                750400
+              ],
+              "retrieve_ms": 282.898539,
+              "ledger_recalls": 0,
+              "generated": "SEAL-ZETA-16",
+              "probe_seconds": 0.586479844
+            },
+            {
+              "probe_id": "S0_1000K_deadend_basin_p5",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                645696,
+                645952,
+                680000,
+                680256,
+                778304,
+                778560,
+                812608,
+                812864
+              ],
+              "retrieve_ms": 197.362552,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-16",
+              "probe_seconds": 0.505113454
+            }
+          ]
+        }
+      },
+      "prefill_seconds": 88.37357889099997,
+      "prefill_tok_per_s": 11315.599215840299,
+      "compaction_seconds": 26.932990104999988,
+      "crc_checks_passed": 145,
+      "crc_checks_failed": 0,
+      "arm_seconds": 135.692123611
+    }
+  },
+  "peak_gpu_used_vram_gib": 18.692626953125,
+  "total_elapsed_seconds": 155.752892727
+}

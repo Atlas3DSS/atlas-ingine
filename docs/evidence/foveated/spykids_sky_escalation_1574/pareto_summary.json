@@ -1,0 +1,496 @@
+{
+  "benchmark": "Spy-Kids Thermal Array + SNARK-Kill Bounded <=8K Sky-Escalation Pareto Sweep (#1574)",
+  "queue_item": 1574,
+  "queue_key": "spykids-sky-micro-escalation-20261130",
+  "protocol": "snark_kill_monotonic_commit_or_keep",
+  "dataset": "ScaleAI/SWE-bench_Pro (default / test, 12 double-gold-verified Go tasks)",
+  "local_model": "inkling-2-mini-abliterated",
+  "sky_model": "anthropic/claude-sonnet-4.6",
+  "sky_provider": "OpenRouter",
+  "sky_temperature": 0.0,
+  "sky_max_tokens": 4096,
+  "started_utc": "2026-11-30T23:36:30.025344+00:00",
+  "updated_utc": "2026-11-30T23:40:07.248345+00:00",
+  "local_9b_baseline": {
+    "gold_verified_count": 12,
+    "arm_a_monolithic_resolved": 1,
+    "arm_a_monolithic_rate_pct": 8.33,
+    "arm_a_total_prompt_tokens": 586001,
+    "arm_b_foveated_eos_resolved": 1,
+    "arm_b_foveated_eos_rate_pct": 8.33,
+    "arm_b_total_prompt_tokens": 794666,
+    "retained_solved_instance_ids": [
+      "instance_navidrome__navidrome-09ae41a2da66264c60ef307882362d2e2d8d8b89"
+    ]
+  },
+  "gold_gate": {
+    "verified_count": 12,
+    "total_count": 12,
+    "tasks": [
+      {
+        "index": 1,
+        "instance_id": "instance_future-architect__vuls-01441351c3407abfc21c48a38e28828e1b504e0c",
+        "repo": "future-architect/vuls",
+        "base_commit": "4a28722e4aa14f1d125ae789b9966c658d60c0ed",
+        "pkgs": [
+          "./contrib/snmp2cpe/pkg/cpe"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 1.07,
+        "gold_rc": 0,
+        "gold_elapsed_s": 0.45,
+        "double_gold_verified": true
+      },
+      {
+        "index": 2,
+        "instance_id": "instance_navidrome__navidrome-0130c6dc13438b48cf0fdfab08a89e357b5517c9",
+        "repo": "navidrome/navidrome",
+        "base_commit": "2f90fc9bd40e24afd900b5ee85426f32684b960b",
+        "pkgs": [
+          "./scanner"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 28.17,
+        "gold_rc": 0,
+        "gold_elapsed_s": 1.52,
+        "double_gold_verified": true
+      },
+      {
+        "index": 3,
+        "instance_id": "instance_future-architect__vuls-030b2e03525d68d74cb749959aac2d7f3fc0effa",
+        "repo": "future-architect/vuls",
+        "base_commit": "2c51bcf4764b7e0fd151a1ceb5cde0640a971fb1",
+        "pkgs": [
+          "./scanner"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 46.21,
+        "gold_rc": 0,
+        "gold_elapsed_s": 7.76,
+        "double_gold_verified": true
+      },
+      {
+        "index": 4,
+        "instance_id": "instance_navidrome__navidrome-0488fb92cb02a82924fb1181bf1642f2e87096db",
+        "repo": "navidrome/navidrome",
+        "base_commit": "61903facdf5d56277bf57c7aa83bce7fb35b597a",
+        "pkgs": [
+          "./core/artwork",
+          "./server/subsonic"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 4.2,
+        "gold_rc": 0,
+        "gold_elapsed_s": 1.37,
+        "double_gold_verified": true
+      },
+      {
+        "index": 5,
+        "instance_id": "instance_flipt-io__flipt-05d7234fa582df632f70a7cd10194d61bd7043b9",
+        "repo": "flipt-io/flipt",
+        "base_commit": "b64891e57df74861e89ebcfa81394e4bc096f8c7",
+        "pkgs": [
+          "./internal/storage/fs/object",
+          "./internal/storage/fs"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 10.88,
+        "gold_rc": 0,
+        "gold_elapsed_s": 3.66,
+        "double_gold_verified": true
+      },
+      {
+        "index": 6,
+        "instance_id": "instance_future-architect__vuls-0ec945d0510cdebf92cdd8999f94610772689f14",
+        "repo": "future-architect/vuls",
+        "base_commit": "d3bf2a6f26e8e549c0732c26fdcc82725d3c6633",
+        "pkgs": [
+          "./scanner"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 39.9,
+        "gold_rc": 0,
+        "gold_elapsed_s": 6.15,
+        "double_gold_verified": true
+      },
+      {
+        "index": 7,
+        "instance_id": "instance_navidrome__navidrome-09ae41a2da66264c60ef307882362d2e2d8d8b89",
+        "repo": "navidrome/navidrome",
+        "base_commit": "70487a09f4e202dce34b3d0253137f25402495d4",
+        "pkgs": [
+          "./server/subsonic"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 3.59,
+        "gold_rc": 0,
+        "gold_elapsed_s": 2.39,
+        "double_gold_verified": true
+      },
+      {
+        "index": 8,
+        "instance_id": "instance_flipt-io__flipt-0b119520afca1cf25c470ff4288c464d4510b944",
+        "repo": "flipt-io/flipt",
+        "base_commit": "7620fe8bb64c0d875f419137acc5da24ca8e6031",
+        "pkgs": [
+          "./internal/cleanup"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 8.94,
+        "gold_rc": 0,
+        "gold_elapsed_s": 16.26,
+        "double_gold_verified": true
+      },
+      {
+        "index": 9,
+        "instance_id": "instance_future-architect__vuls-17ae386d1e185ba742eea4668ca77642e22b54c4",
+        "repo": "future-architect/vuls",
+        "base_commit": "2d369d0cfe61ca06294b186eecb348104e9c98ae",
+        "pkgs": [
+          "./oval"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 25.66,
+        "gold_rc": 0,
+        "gold_elapsed_s": 0.85,
+        "double_gold_verified": true
+      },
+      {
+        "index": 10,
+        "instance_id": "instance_navidrome__navidrome-0a650de357babdcc8ce910fe37fee84acf4ed2fe",
+        "repo": "navidrome/navidrome",
+        "base_commit": "9c3b4561652a15846993d477003e111f0df0c585",
+        "pkgs": [
+          "./server/subsonic/responses"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 2.02,
+        "gold_rc": 0,
+        "gold_elapsed_s": 0.49,
+        "double_gold_verified": true
+      },
+      {
+        "index": 11,
+        "instance_id": "instance_flipt-io__flipt-0fd09def402258834b9d6c0eaa6d3b4ab93b4446",
+        "repo": "flipt-io/flipt",
+        "base_commit": "3ddd2d16f10a3a0c55c135bdcfa0d1a0307929f4",
+        "pkgs": [
+          "./internal/config"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 4.59,
+        "gold_rc": 0,
+        "gold_elapsed_s": 1.18,
+        "double_gold_verified": true
+      },
+      {
+        "index": 12,
+        "instance_id": "instance_future-architect__vuls-1832b4ee3a20177ad313d806983127cb6e53f5cf",
+        "repo": "future-architect/vuls",
+        "base_commit": "78b52d6a7f480bd610b692de9bf0c86f57332f23",
+        "pkgs": [
+          "./config",
+          "./scanner"
+        ],
+        "base_rc": 1,
+        "base_elapsed_s": 7.25,
+        "gold_rc": 0,
+        "gold_elapsed_s": 2.06,
+        "double_gold_verified": true
+      }
+    ]
+  },
+  "sweep_totals": {
+    "total_sky_api_calls": 55,
+    "total_sky_prompt_tokens": 808299,
+    "total_sky_completion_tokens": 160975,
+    "total_sky_cost_usd": 4.839522,
+    "total_snark_kill_rejections": 52,
+    "total_regressions_on_local_9b_solved": 0
+  },
+  "pareto_arms": [
+    {
+      "budget_arm": "B_2048",
+      "budget_cap_tokens": 2048,
+      "is_bounded": true,
+      "tasks_total": 12,
+      "local_9b_retained_count": 1,
+      "local_9b_regressed_count": 0,
+      "sky_escalated_count": 11,
+      "resolved_count": 1,
+      "resolved_fraction": "1/12",
+      "resolved_rate_pct": 8.33,
+      "incremental_sky_rescues": 0,
+      "sky_prompt_tokens": 17987,
+      "sky_completion_tokens": 19601,
+      "sky_total_tokens": 37588,
+      "sky_mean_prompt_tokens": 1635.2,
+      "sky_max_prompt_tokens": 1705,
+      "sky_min_prompt_tokens": 1527,
+      "budget_cap_violations": 0,
+      "sky_cost_usd": 0.347976,
+      "total_tokens_local9b_arm_b_plus_sky": 832254,
+      "total_tokens_local9b_arm_a_plus_sky": 623589,
+      "sky_wall_time_s": 223.81,
+      "go_verify_wall_time_s": 27.0,
+      "total_wall_time_s": 250.81,
+      "parseable_edit_tasks": 11,
+      "parseable_edit_rate_pct": 100.0,
+      "apply_success_tasks": 9,
+      "go_build_pass_tasks": 2,
+      "snark_kill_rejections_total": 11,
+      "snark_kill_rejections_by_reason": {
+        "go_test_fail": 2,
+        "go_build_fail": 7,
+        "edit_apply_fail": 2
+      },
+      "snark_kill_rejections_go_test_fail": 2,
+      "snark_kill_rejections_go_build_fail": 7,
+      "rescues_per_100k_sky_tokens": 0.0,
+      "cost_usd_per_rescue": null,
+      "resolved_instance_ids": [
+        "instance_navidrome__navidrome-09ae41a2da66264c60ef307882362d2e2d8d8b89"
+      ],
+      "rescued_instance_ids": [],
+      "sky_tokens_pct_of_full_context": 6.67,
+      "sky_token_reduction_vs_full_pct": 93.33,
+      "pareto_optimal": true,
+      "utopia_distance": 1.0022
+    },
+    {
+      "budget_arm": "B_4096",
+      "budget_cap_tokens": 4096,
+      "is_bounded": true,
+      "tasks_total": 12,
+      "local_9b_retained_count": 1,
+      "local_9b_regressed_count": 0,
+      "sky_escalated_count": 11,
+      "resolved_count": 1,
+      "resolved_fraction": "1/12",
+      "resolved_rate_pct": 8.33,
+      "incremental_sky_rescues": 0,
+      "sky_prompt_tokens": 36676,
+      "sky_completion_tokens": 34888,
+      "sky_total_tokens": 71564,
+      "sky_mean_prompt_tokens": 3334.2,
+      "sky_max_prompt_tokens": 3483,
+      "sky_min_prompt_tokens": 3195,
+      "budget_cap_violations": 0,
+      "sky_cost_usd": 0.633348,
+      "total_tokens_local9b_arm_b_plus_sky": 866230,
+      "total_tokens_local9b_arm_a_plus_sky": 657565,
+      "sky_wall_time_s": 416.06,
+      "go_verify_wall_time_s": 67.27,
+      "total_wall_time_s": 483.33,
+      "parseable_edit_tasks": 11,
+      "parseable_edit_rate_pct": 100.0,
+      "apply_success_tasks": 10,
+      "go_build_pass_tasks": 1,
+      "snark_kill_rejections_total": 11,
+      "snark_kill_rejections_by_reason": {
+        "go_build_fail": 9,
+        "edit_apply_fail": 1,
+        "go_test_fail": 1
+      },
+      "snark_kill_rejections_go_test_fail": 1,
+      "snark_kill_rejections_go_build_fail": 9,
+      "rescues_per_100k_sky_tokens": 0.0,
+      "cost_usd_per_rescue": null,
+      "resolved_instance_ids": [
+        "instance_navidrome__navidrome-09ae41a2da66264c60ef307882362d2e2d8d8b89"
+      ],
+      "rescued_instance_ids": [],
+      "sky_tokens_pct_of_full_context": 12.7,
+      "sky_token_reduction_vs_full_pct": 87.3,
+      "pareto_optimal": false
+    },
+    {
+      "budget_arm": "B_8192",
+      "budget_cap_tokens": 8192,
+      "is_bounded": true,
+      "tasks_total": 12,
+      "local_9b_retained_count": 1,
+      "local_9b_regressed_count": 0,
+      "sky_escalated_count": 11,
+      "resolved_count": 1,
+      "resolved_fraction": "1/12",
+      "resolved_rate_pct": 8.33,
+      "incremental_sky_rescues": 0,
+      "sky_prompt_tokens": 75667,
+      "sky_completion_tokens": 36309,
+      "sky_total_tokens": 111976,
+      "sky_mean_prompt_tokens": 6878.8,
+      "sky_max_prompt_tokens": 7123,
+      "sky_min_prompt_tokens": 6579,
+      "budget_cap_violations": 0,
+      "sky_cost_usd": 0.771636,
+      "total_tokens_local9b_arm_b_plus_sky": 906642,
+      "total_tokens_local9b_arm_a_plus_sky": 697977,
+      "sky_wall_time_s": 481.0,
+      "go_verify_wall_time_s": 21.82,
+      "total_wall_time_s": 502.82,
+      "parseable_edit_tasks": 11,
+      "parseable_edit_rate_pct": 100.0,
+      "apply_success_tasks": 10,
+      "go_build_pass_tasks": 2,
+      "snark_kill_rejections_total": 11,
+      "snark_kill_rejections_by_reason": {
+        "go_build_fail": 8,
+        "edit_apply_fail": 1,
+        "go_test_fail": 2
+      },
+      "snark_kill_rejections_go_test_fail": 2,
+      "snark_kill_rejections_go_build_fail": 8,
+      "rescues_per_100k_sky_tokens": 0.0,
+      "cost_usd_per_rescue": null,
+      "resolved_instance_ids": [
+        "instance_navidrome__navidrome-09ae41a2da66264c60ef307882362d2e2d8d8b89"
+      ],
+      "rescued_instance_ids": [],
+      "sky_tokens_pct_of_full_context": 19.88,
+      "sky_token_reduction_vs_full_pct": 80.12,
+      "pareto_optimal": false
+    },
+    {
+      "budget_arm": "B_16384",
+      "budget_cap_tokens": 16384,
+      "is_bounded": true,
+      "tasks_total": 12,
+      "local_9b_retained_count": 1,
+      "local_9b_regressed_count": 0,
+      "sky_escalated_count": 11,
+      "resolved_count": 1,
+      "resolved_fraction": "1/12",
+      "resolved_rate_pct": 8.33,
+      "incremental_sky_rescues": 0,
+      "sky_prompt_tokens": 151985,
+      "sky_completion_tokens": 32808,
+      "sky_total_tokens": 184793,
+      "sky_mean_prompt_tokens": 13816.8,
+      "sky_max_prompt_tokens": 14351,
+      "sky_min_prompt_tokens": 13491,
+      "budget_cap_violations": 0,
+      "sky_cost_usd": 0.948075,
+      "total_tokens_local9b_arm_b_plus_sky": 979459,
+      "total_tokens_local9b_arm_a_plus_sky": 770794,
+      "sky_wall_time_s": 429.39,
+      "go_verify_wall_time_s": 52.59,
+      "total_wall_time_s": 481.98,
+      "parseable_edit_tasks": 11,
+      "parseable_edit_rate_pct": 100.0,
+      "apply_success_tasks": 10,
+      "go_build_pass_tasks": 5,
+      "snark_kill_rejections_total": 11,
+      "snark_kill_rejections_by_reason": {
+        "go_build_fail": 5,
+        "edit_apply_fail": 1,
+        "go_test_fail": 5
+      },
+      "snark_kill_rejections_go_test_fail": 5,
+      "snark_kill_rejections_go_build_fail": 5,
+      "rescues_per_100k_sky_tokens": 0.0,
+      "cost_usd_per_rescue": null,
+      "resolved_instance_ids": [
+        "instance_navidrome__navidrome-09ae41a2da66264c60ef307882362d2e2d8d8b89"
+      ],
+      "rescued_instance_ids": [],
+      "sky_tokens_pct_of_full_context": 32.8,
+      "sky_token_reduction_vs_full_pct": 67.2,
+      "pareto_optimal": false
+    },
+    {
+      "budget_arm": "full_context",
+      "budget_cap_tokens": null,
+      "is_bounded": false,
+      "tasks_total": 12,
+      "local_9b_retained_count": 1,
+      "local_9b_regressed_count": 0,
+      "sky_escalated_count": 11,
+      "resolved_count": 4,
+      "resolved_fraction": "4/12",
+      "resolved_rate_pct": 33.33,
+      "incremental_sky_rescues": 3,
+      "sky_prompt_tokens": 525984,
+      "sky_completion_tokens": 37369,
+      "sky_total_tokens": 563353,
+      "sky_mean_prompt_tokens": 47816.7,
+      "sky_max_prompt_tokens": 53544,
+      "sky_min_prompt_tokens": 38397,
+      "budget_cap_violations": 0,
+      "sky_cost_usd": 2.138487,
+      "total_tokens_local9b_arm_b_plus_sky": 1358019,
+      "total_tokens_local9b_arm_a_plus_sky": 1149354,
+      "sky_wall_time_s": 479.05,
+      "go_verify_wall_time_s": 46.86,
+      "total_wall_time_s": 525.91,
+      "parseable_edit_tasks": 11,
+      "parseable_edit_rate_pct": 100.0,
+      "apply_success_tasks": 10,
+      "go_build_pass_tasks": 6,
+      "snark_kill_rejections_total": 8,
+      "snark_kill_rejections_by_reason": {
+        "go_build_fail": 4,
+        "edit_apply_fail": 1,
+        "go_test_fail": 3
+      },
+      "snark_kill_rejections_go_test_fail": 3,
+      "snark_kill_rejections_go_build_fail": 4,
+      "rescues_per_100k_sky_tokens": 0.533,
+      "cost_usd_per_rescue": 0.7128,
+      "resolved_instance_ids": [
+        "instance_flipt-io__flipt-0b119520afca1cf25c470ff4288c464d4510b944",
+        "instance_future-architect__vuls-01441351c3407abfc21c48a38e28828e1b504e0c",
+        "instance_navidrome__navidrome-09ae41a2da66264c60ef307882362d2e2d8d8b89",
+        "instance_navidrome__navidrome-0a650de357babdcc8ce910fe37fee84acf4ed2fe"
+      ],
+      "rescued_instance_ids": [
+        "instance_flipt-io__flipt-0b119520afca1cf25c470ff4288c464d4510b944",
+        "instance_future-architect__vuls-01441351c3407abfc21c48a38e28828e1b504e0c",
+        "instance_navidrome__navidrome-0a650de357babdcc8ce910fe37fee84acf4ed2fe"
+      ],
+      "sky_tokens_pct_of_full_context": 100.0,
+      "sky_token_reduction_vs_full_pct": 0.0,
+      "pareto_optimal": true,
+      "utopia_distance": 1.0
+    }
+  ],
+  "pareto_analysis": {
+    "pareto_frontier_arms": [
+      "B_2048",
+      "full_context"
+    ],
+    "pareto_knee_arm": "full_context",
+    "pareto_knee_reason": "Minimum anchored utopia-point distance (1.0) among rescuing Pareto-frontier arms: full_context achieves 4/12 (+3 Sky rescues, 563353 Sky tokens, $2.1385 USD, 0.0% Sky token reduction vs full_context; best overall resolved=4/12).",
+    "comparison_le_8k_vs_16k_vs_full": {
+      "best_le_8k": {
+        "arm": "B_2048",
+        "resolved": "1/12",
+        "incremental_rescues": 0,
+        "sky_total_tokens": 37588,
+        "sky_cost_usd": 0.347976
+      },
+      "B_16384": {
+        "arm": "B_16384",
+        "resolved": "1/12",
+        "incremental_rescues": 0,
+        "sky_total_tokens": 184793,
+        "sky_cost_usd": 0.948075
+      },
+      "full_context": {
+        "arm": "full_context",
+        "resolved": "4/12",
+        "incremental_rescues": 3,
+        "sky_total_tokens": 563353,
+        "sky_cost_usd": 2.138487
+      }
+    }
+  },
+  "budget_order": [
+    "B_2048",
+    "B_4096",
+    "B_8192",
+    "B_16384",
+    "full_context"
+  ],
+  "finished_utc": "2026-11-30T23:40:07.248387+00:00"
+}

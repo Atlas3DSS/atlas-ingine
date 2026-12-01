@@ -1,0 +1,64 @@
+{
+  "schema": "atlas-antipsyop-pro6000-notes/v1",
+  "arm_label": "pro6000-c4-3600s-vram576k",
+  "comparison_row_label": "96 GB VRAM exact-dense <=589K + 44 GiB VRAM park (<2 GiB host RSS)",
+  "rtx4090_comparison_label": "24 GB RTX 4090 dense <=65K + Elastic Arm3 + host-RAM park",
+  "architectural_comparison_notes": {
+    "harder_attention_and_host_ram_cap_on_pro6000": "--max-ctx 589824 runs exact dense FP8 attention across 100% of AgentX turns up to 538K ISL (9x higher dense context than RTX 4090 dense_max_ctx=65536 sparse Elastic Top-8 Q4_0 \u2014 substantially heavier attention compute per long turn), while staying strictly inside Devbox 4 GiB cgroup2 host-RAM cap (--park-host-mb 0, <2 GiB host RSS).",
+    "hardware_and_tier_difference": "44 GiB Tier-0 VRAM prefix park (--park-mb 45056) eliminates PCIe host-RAM restore stalls that the 24 GB RTX 4090 paid (14.6-19.1 GiB host-RAM ElasticParked). Elastic Arm3 remains enabled above 589,824 up to 2,097,152 tokens.",
+    "engine_parity_note": "atlas-ingine HEAD b7a31d3 merged PR #109 (feat/thermal-kv-nvme-spill-on-main) without ignore_eos or ElasticParked; this run uses exact commit 342b805 (6792100+342b805, patch sha256 e40c5766c3d15df09415528d253ae6d0937335a55fa16caf803ac235a8e6ecf9) compiled for sm_120a with CUDA 13.4.92 for exact engine parity with Local and Vast RTX 4090 runs."
+  },
+  "hardware": {
+    "host": "devbox (wtatum84)",
+    "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "gpu_uuid": "GPU-d739b9c5-bfbb-e95a-bbf1-7122f38c2cf1",
+    "cuda_arch": "sm_120a",
+    "cuda_toolkit": "13.4.92",
+    "agentx_client_host": "quincy (v100 CPU-only, CUDA_VISIBLE_DEVICES=empty, 0 Quincy GPUs touched)",
+    "agentx_client_transport": "SSH reverse tunnel 127.0.0.1:18013 -> 127.0.0.1:8013 over 1000 Mbps local LAN (0.159 ms avg RTT)",
+    "agentx_client_reason": "agentx SemiAnalysisCCTracesWekaLoader materializes all 393 Weka traces as Pydantic objects (>11 GiB Python heap), exceeding Devbox 12 GiB hard safety ceiling; offloading client-only to Quincy CPU keeps Devbox total cgroup <=4 GiB and ingine-serve VmRSS <1.2 GiB"
+  },
+  "serving_flags": {
+    "model_dir": "/mnt/storage/models/Inkling-2-Mini-ingine",
+    "model_id": "inkling-2-mini-abliterated",
+    "ablation": "/mnt/storage/models/Inkling-2-Mini-ingine/inkling-2-mini-abliterated.safetensors",
+    "max_ctx": 589824,
+    "max_model_len": 2097152,
+    "kv_mode": "elastic-arm3",
+    "kv_cache_mode": "per_pass",
+    "loop_passes": 3,
+    "dense_fp8": true,
+    "kv_fp8": true,
+    "spec": true,
+    "spec_threshold": 0.8,
+    "no_vision": true,
+    "park_mb": 45056,
+    "park_host_mb": 0,
+    "max_batch": 1,
+    "max_queue": 256
+  },
+  "model_sha256": {
+    "model-00001-of-00001.safetensors": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+    "mtp.safetensors": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+    "inkling-2-mini-abliterated.safetensors": "45686f11454c98c9e393aac4129695d0c2b86e90327e7f61421eff470bc0dcb9",
+    "tokenizer.json": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+    "config.json": "8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e"
+  },
+  "binary_sha256": "8f92b63dde8419aeff0e03bd596edcea4e94b53760fc7dd2119e05b39fcb5b11",
+  "pro6000_filtered_telemetry": {
+    "samples": 1911,
+    "mean_gpu_util_pct": 79.6,
+    "max_mem_used_mib": 76327.0,
+    "max_temp_c": 78.0,
+    "max_power_w": 509.01,
+    "max_server_rss_mib_sampled": 3336.44,
+    "server_vm_hwm_mib": 3336.44,
+    "server_vm_rss_end_mib": 3336.44,
+    "cgroup_memory_peak_bytes": 4295069696,
+    "cgroup_memory_max": "4294967296"
+  },
+  "extra_sha256": {
+    "ingine_serve.log": "0ce21a61e196372799936f3bbeb754c152fa234eb4e03e959b55ce6c662cee04",
+    "antipsyop_receipt.json": "c54e306188e97cfe6d7e2f1404b9b1e8538eeab716b741d4be4664c35b1798de"
+  }
+}

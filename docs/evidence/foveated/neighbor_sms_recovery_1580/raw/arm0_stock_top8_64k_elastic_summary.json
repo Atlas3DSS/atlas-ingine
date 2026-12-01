@@ -1,0 +1,60 @@
+{
+  "arm": "arm0_stock_top8",
+  "suite": "64k_elastic",
+  "length": "64k",
+  "started_utc": "2026-11-30T22:28:41.013199+00:00",
+  "finished_utc": "2026-11-30T22:56:17.890098+00:00",
+  "model": "inkling-2-mini-abliterated",
+  "setup": {
+    "babilong_repo": "https://github.com/booydar/babilong",
+    "babilong_commit": "7a6efee29f5cac03c3c410e6799c80fd2ffe3610",
+    "hf_dataset": "RMT-team/babilong"
+  },
+  "total_samples": 92,
+  "total_correct": 45,
+  "overall_accuracy_pct": 48.91,
+  "total_errors": 0,
+  "avg_latency_s": 17.94,
+  "by_task": {
+    "qa1": {
+      "n": 20,
+      "correct": 10,
+      "accuracy_pct": 50.0,
+      "errors": 0,
+      "avg_latency_s": 17.78,
+      "avg_prompt_tokens": 67353.9
+    },
+    "qa2": {
+      "n": 22,
+      "correct": 8,
+      "accuracy_pct": 36.36,
+      "errors": 0,
+      "avg_latency_s": 17.7,
+      "avg_prompt_tokens": 67350.3
+    },
+    "qa3": {
+      "n": 19,
+      "correct": 6,
+      "accuracy_pct": 31.58,
+      "errors": 0,
+      "avg_latency_s": 17.99,
+      "avg_prompt_tokens": 67181.2
+    },
+    "qa4": {
+      "n": 16,
+      "correct": 9,
+      "accuracy_pct": 56.25,
+      "errors": 0,
+      "avg_latency_s": 18.17,
+      "avg_prompt_tokens": 66706.2
+    },
+    "qa5": {
+      "n": 15,
+      "correct": 12,
+      "accuracy_pct": 80.0,
+      "errors": 0,
+      "avg_latency_s": 18.19,
+      "avg_prompt_tokens": 66985.1
+    }
+  }
+}

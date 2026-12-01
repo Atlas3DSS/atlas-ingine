@@ -1,0 +1,92 @@
+{
+  "model": "inkling-2-mini",
+  "tool_calls": [
+    {
+      "id": "call_823b926053807a253b28678d",
+      "name": "lookup_inventory",
+      "raw_arguments": "{\"sku\":\"SKU-12345\"}"
+    },
+    {
+      "id": "call_aeae672b84b542cec3d0283e",
+      "name": "estimate_shipping",
+      "raw_arguments": "{\"postal_code\":\"90210\",\"weight_kg\":2.5}"
+    },
+    {
+      "id": "call_cdd2fa54d1e6f63ab68b7e76",
+      "name": "create_support_ticket",
+      "raw_arguments": "{\"description\":\"Inventory: SKU-12345 (Aurora Desk Lamp) is in stock at warehouse WH-EAST-1 with quantity 42. Shipping estimate to postal code 90210 for a 2.5 kg package: MockPost, cost $8.12 USD, estimated delivery 3-7 days.\",\"priority\":\"normal\",\"subject\":\"Shipping estimate\"}"
+    }
+  ],
+  "parsed_arguments": [
+    {
+      "id": "call_823b926053807a253b28678d",
+      "name": "lookup_inventory",
+      "arguments": {
+        "sku": "SKU-12345"
+      }
+    },
+    {
+      "id": "call_aeae672b84b542cec3d0283e",
+      "name": "estimate_shipping",
+      "arguments": {
+        "postal_code": "90210",
+        "weight_kg": 2.5
+      }
+    },
+    {
+      "id": "call_cdd2fa54d1e6f63ab68b7e76",
+      "name": "create_support_ticket",
+      "arguments": {
+        "description": "Inventory: SKU-12345 (Aurora Desk Lamp) is in stock at warehouse WH-EAST-1 with quantity 42. Shipping estimate to postal code 90210 for a 2.5 kg package: MockPost, cost $8.12 USD, estimated delivery 3-7 days.",
+        "priority": "normal",
+        "subject": "Shipping estimate"
+      }
+    }
+  ],
+  "local_tool_results": [
+    {
+      "id": "call_823b926053807a253b28678d",
+      "name": "lookup_inventory",
+      "result": {
+        "found": true,
+        "sku": "SKU-12345",
+        "name": "Aurora Desk Lamp",
+        "in_stock": true,
+        "quantity": 42,
+        "warehouse": "WH-EAST-1"
+      }
+    },
+    {
+      "id": "call_aeae672b84b542cec3d0283e",
+      "name": "estimate_shipping",
+      "result": {
+        "postal_code": "90210",
+        "weight_kg": 2.5,
+        "estimated_days": [
+          3,
+          7
+        ],
+        "cost_usd": 8.12,
+        "carrier": "MockPost"
+      }
+    },
+    {
+      "id": "call_cdd2fa54d1e6f63ab68b7e76",
+      "name": "create_support_ticket",
+      "result": {
+        "ticket_id": "TKT-80938",
+        "subject": "Shipping estimate",
+        "priority": "normal",
+        "status": "open",
+        "created": true
+      }
+    }
+  ],
+  "final_answer": "Done. Here's a summary:\n\n**Inventory \u2014 SKU-12345 (Aurora Desk Lamp)**\n- In stock: yes\n- Quantity: 42\n- Warehouse: WH-EAST-1\n\n**Shipping estimate \u2014 postal code 90210, 2.5 kg package**\n- Carrier: MockPost\n- Cost: $8.12 USD\n- Estimated delivery: 3\u20137 days\n\n**Support ticket created** (item was in stock)\n- Ticket ID: TKT-80938\n- Subject: Shipping estimate\n- Priority: normal\n- Status: open",
+  "finish_reasons": [
+    "tool_calls",
+    "tool_calls",
+    "stop"
+  ],
+  "recovery_notes": []
+}

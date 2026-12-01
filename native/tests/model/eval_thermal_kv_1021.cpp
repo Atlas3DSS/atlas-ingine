@@ -82,9 +82,16 @@ inline float act_to_f32(ActT x) {
 }
 
 inline float fp8_e4m3_to_f32(std::uint8_t b) {
-  __nv_fp8_e4m3 v;
-  v.__x = b;
-  return float(v);
+  static const std::array<float, 256> lut = [] {
+    std::array<float, 256> t{};
+    for (int i = 0; i < 256; ++i) {
+      __nv_fp8_e4m3 v;
+      v.__x = static_cast<std::uint8_t>(i);
+      t[std::size_t(i)] = float(v);
+    }
+    return t;
+  }();
+  return lut[b];
 }
 
 inline std::uint8_t f32_to_fp8_e4m3(float x) {
@@ -252,11 +259,14 @@ Json run_position_precision_above_2p24_check(const Weights& w, const Ablation& a
 
   const std::int64_t p_2p24 = 16777216LL;
   const std::int64_t p_28m = 28000000LL;
+  const std::int64_t p_100m = 100000000LL;
   const bool fp32_collides_at_2p24 = (float(p_2p24) == float(p_2p24 + 1LL));
+  const bool fp32_collides_at_100m = (float(p_100m) == float(p_100m + 1LL));
   // The kernels' FP32 form feeds float(pos + 1); the FP64 form must keep pos + 1 exact and distinct there.
   bool fp64_arg_exact = true;
   int fp32_arg_collisions = 0;
-  const std::int64_t arg_probe_positions[] = {p_2p24 - 2, p_2p24 - 1, p_2p24, p_2p24 + 1, p_2p24 + 2, p_28m, p_28m + 1};
+  const std::int64_t arg_probe_positions[] = {p_2p24 - 2, p_2p24 - 1, p_2p24, p_2p24 + 1, p_2p24 + 2,
+                                              p_28m,      p_28m + 1,  p_100m, p_100m + 1};
   for (std::int64_t p : arg_probe_positions) {
     const double a0 = kernels::log_scale_arg_fp64(p), a1 = kernels::log_scale_arg_fp64(p + 1LL);
     if (a0 * 8192.0 != double(p + 1LL) || a1 * 8192.0 != double(p + 2LL) || !(a1 > a0)) fp64_arg_exact = false;
@@ -265,14 +275,18 @@ Json run_position_precision_above_2p24_check(const Weights& w, const Ablation& a
   }
   const double tau_delta_2p24 = tau_f64(p_2p24 + 1LL) - tau_f64(p_2p24);
   const double tau_delta_28m = tau_f64(p_28m + 1LL) - tau_f64(p_28m);
+  const double tau_delta_100m = tau_f64(p_100m + 1LL) - tau_f64(p_100m);
   const auto [c0, s0] = rope_f64_pair(p_2p24, 0, 128, 10000.0);
   const auto [c1, s1] = rope_f64_pair(p_2p24 + 1LL, 0, 128, 10000.0);
   const double rope_l1_2p24 = std::fabs(c1 - c0) + std::fabs(s1 - s0);
   const auto [c2, s2] = rope_f64_pair(p_28m, 0, 128, 10000.0);
   const auto [c3, s3] = rope_f64_pair(p_28m + 1LL, 0, 128, 10000.0);
   const double rope_l1_28m = std::fabs(c3 - c2) + std::fabs(s3 - s2);
+  const auto [c4, s4] = rope_f64_pair(p_100m, 0, 128, 10000.0);
+  const auto [c5, s5] = rope_f64_pair(p_100m + 1LL, 0, 128, 10000.0);
+  const double rope_l1_100m = std::fabs(c5 - c4) + std::fabs(s5 - s4);
 
-  // Live GPU decode verification on a minimal State (max_ctx=64) at 2^24, 2^24+1, 28M, 28M+1
+  // Live GPU decode verification on a minimal State (max_ctx=64) at 2^24, 2^24+1, 28M, 28M+1, 100M, 100M+1
   auto probe_pair_gpu = [&](std::int64_t pos_a) -> Json {
     State st = make_state(64, /*kv_fp8=*/true);
     Decoder dec(w, abl, st);
@@ -316,27 +330,35 @@ Json run_position_precision_above_2p24_check(const Weights& w, const Ablation& a
 
   const Json gpu_2p24 = probe_pair_gpu(p_2p24);
   const Json gpu_28m = probe_pair_gpu(p_28m);
+  const Json gpu_100m = probe_pair_gpu(p_100m);
   const bool all_ok =
       gpu_2p24.at("kpos_distinct_ok").get<bool>() && gpu_2p24.at("logits_a_finite").get<bool>() &&
       gpu_2p24.at("logits_b_finite").get<bool>() && gpu_2p24.at("logits_distinct").get<bool>() &&
       gpu_28m.at("kpos_distinct_ok").get<bool>() && gpu_28m.at("logits_a_finite").get<bool>() &&
       gpu_28m.at("logits_b_finite").get<bool>() && gpu_28m.at("logits_distinct").get<bool>() &&
-      (tau_delta_2p24 > 0.0) && (tau_delta_28m > 0.0) && (rope_l1_2p24 > 0.5) && (rope_l1_28m > 0.5) &&
+      gpu_100m.at("kpos_distinct_ok").get<bool>() && gpu_100m.at("logits_a_finite").get<bool>() &&
+      gpu_100m.at("logits_b_finite").get<bool>() && gpu_100m.at("logits_distinct").get<bool>() &&
+      (tau_delta_2p24 > 0.0) && (tau_delta_28m > 0.0) && (tau_delta_100m > 0.0) &&
+      (rope_l1_2p24 > 0.5) && (rope_l1_28m > 0.5) && (rope_l1_100m > 0.5) &&
       fp64_arg_exact && (fp32_arg_collisions > 0);
 
   return {
       {"main_model_position_encoding", "exact int32/int64 relative-distance bias d = P - kp (no main-model RoPE; valid to 2^31-1) + FP64 log_scaling tau(pos)"},
       {"drafter_rope_encoding", "FP64 phase reduction mod 2*pi for pos >= 2^20 (draft_device.cuh::rope_cos_sin)"},
       {"naive_fp32_collides_at_2p24", fp32_collides_at_2p24},
+      {"naive_fp32_collides_at_100m", fp32_collides_at_100m},
       {"kernel_tau_form", "fp64 (Prefiller/Decoder set_log_scale_tau_fp64(true))"},
       {"fp64_log_scale_arg_exact_and_distinct", fp64_arg_exact},
-      {"fp32_log_scale_arg_adjacent_collisions_of_7", fp32_arg_collisions},
+      {"fp32_log_scale_arg_adjacent_collisions_of_9", fp32_arg_collisions},
       {"tau_f64_delta_2p24", tau_delta_2p24},
       {"tau_f64_delta_28m", tau_delta_28m},
+      {"tau_f64_delta_100m", tau_delta_100m},
       {"rope_f64_l1_delta_2p24", rope_l1_2p24},
       {"rope_f64_l1_delta_28m", rope_l1_28m},
+      {"rope_f64_l1_delta_100m", rope_l1_100m},
       {"gpu_decode_2p24", gpu_2p24},
       {"gpu_decode_28m", gpu_28m},
+      {"gpu_decode_100m", gpu_100m},
       {"all_checks_ok", all_ok},
   };
 }
@@ -1101,7 +1123,7 @@ int main(int argc, char** argv) try {
     }
   }
   const auto arms = parse_arms(arms_csv);
-  const int max_rehydrate_toks = rehydrate_top_k * kDefaultMicroPageTokens;
+  const int max_rehydrate_toks = effective_max_rehyd_pages * kDefaultMicroPageTokens;
   const int state_cap = vram_max_tokens + prefill_chunk + max_rehydrate_toks + 2048;
 
   // Load and SHA-256 verify fit + 5M binary token streams
@@ -1656,6 +1678,10 @@ int main(int argc, char** argv) try {
     std::uint64_t crc_checks_failed = 0;
     double compact_total_s = 0.0;
     double prefill_total_s = 0.0;
+    double rung_start_prefill_s = 0.0;
+    double rung_start_compact_s = 0.0;
+    std::int64_t rung_start_pos = 0;
+    std::int64_t next_progress_pos = 1000000LL;
 
     Json checkpoints_json = Json::object();
     Json not_run_rungs_json = Json::object();
@@ -1767,23 +1793,42 @@ int main(int argc, char** argv) try {
               score_aging_pages_parallel(aging_k, aging_v, last_obs_q, n_pages, mp);
 
           std::vector<AgingPageInput> page_inputs(static_cast<std::size_t>(n_pages));
+          std::vector<std::string> ledger_span_texts(static_cast<std::size_t>(n_pages));
+          std::vector<std::int64_t> ledger_span_lo(static_cast<std::size_t>(n_pages), 0);
+          {
+            const unsigned hw_l = std::thread::hardware_concurrency();
+            const std::size_t nl_threads =
+                std::min<std::size_t>(std::size_t(n_pages), std::max<std::size_t>(1, std::min<std::size_t>(16, hw_l ? hw_l : 8)));
+            std::vector<std::thread> lworkers;
+            lworkers.reserve(nl_threads);
+            for (std::size_t ti = 0; ti < nl_threads; ++ti) {
+              lworkers.emplace_back([&, ti]() {
+                for (int p = int(ti); p < n_pages; p += int(nl_threads)) {
+                  const int row0 = p * mp;
+                  const std::int64_t l0 = active_lpos[std::size_t(aging_begin + row0)];
+                  const std::int64_t s_lo = std::max<std::int64_t>(0, l0 - 16);
+                  const std::int64_t s_hi = std::min<std::int64_t>(std::int64_t(eval_ids.size()), l0 + mp + 48);
+                  std::string span_txt = tok.decode_lossy(
+                      std::span<const std::int32_t>(eval_ids.data() + s_lo, std::size_t(s_hi - s_lo)));
+                  if (span_txt.find("[VERIFIED_LEDGER]") != std::string::npos) {
+                    ledger_span_lo[std::size_t(p)] = s_lo;
+                    ledger_span_texts[std::size_t(p)] = std::move(span_txt);
+                  }
+                }
+              });
+            }
+            for (auto& th : lworkers) th.join();
+          }
           for (int p = 0; p < n_pages; ++p) {
             const int row0 = p * mp;
             const std::int64_t l0 = active_lpos[std::size_t(aging_begin + row0)];
             const std::int64_t l1 = active_lpos[std::size_t(aging_begin + row0 + mp - 1)] + 1;
             bool has_ledger = false;
             bool ledger_ok = false;
-            {
-              // Include 16-tok leading overlap + 48-tok trailing overlap so page-boundary ledger tags never split.
-              const std::int64_t s_lo = std::max<std::int64_t>(0, l0 - 16);
-              const std::int64_t s_hi = std::min<std::int64_t>(std::int64_t(eval_ids.size()), l0 + mp + 48);
-              const std::string span_txt = tok.decode_lossy(
-                  std::span<const std::int32_t>(eval_ids.data() + s_lo, std::size_t(s_hi - s_lo)));
-              if (span_txt.find("[VERIFIED_LEDGER]") != std::string::npos) {
-                has_ledger = true;
-                auto [cnt, ok] = ledger.ingest_text_span(span_txt, s_lo);
-                ledger_ok = (cnt > 0 && ok);
-              }
+            if (!ledger_span_texts[std::size_t(p)].empty()) {
+              has_ledger = true;
+              auto [cnt, ok] = ledger.ingest_text_span(ledger_span_texts[std::size_t(p)], ledger_span_lo[std::size_t(p)]);
+              ledger_ok = (cnt > 0 && ok);
             }
             page_inputs[std::size_t(p)] = {
                 p,
@@ -1813,14 +1858,16 @@ int main(int argc, char** argv) try {
             }
           }
 
-          // Parallel deterministic Q4_0 + 4x64-tok sub-block FP16-centroid packing across 8 threads.
+          // Parallel deterministic Q4_0 + 4x64-tok sub-block FP16-centroid packing across available CPU cores.
           if (!park_pages.empty()) {
             const std::size_t n_pk = park_pages.size();
             const int n_sub = (mp + kSubBlockTokens - 1) / kSubBlockTokens;
             const std::size_t half_b = std::size_t(NUM_FULL_VISITS) * std::size_t(mp) * std::size_t(kQ4RowBytes);
             std::vector<std::vector<std::uint8_t>> packed_list(n_pk);
             std::vector<std::vector<std::uint16_t>> cent_list(n_pk);
-            const std::size_t n_threads = std::min<std::size_t>(8, n_pk);
+            const unsigned hw_pk = std::thread::hardware_concurrency();
+            const std::size_t n_threads =
+                std::min<std::size_t>(n_pk, std::max<std::size_t>(8, std::min<std::size_t>(32, hw_pk ? hw_pk : 8)));
             std::vector<std::thread> pworkers;
             pworkers.reserve(n_threads);
             for (std::size_t ti = 0; ti < n_threads; ++ti) {
@@ -1934,6 +1981,18 @@ int main(int argc, char** argv) try {
           active_lpos = std::move(new_lpos);
           ++compactions_done;
           compact_total_s += elapsed_s(t_cmp);
+          if (logical_pos >= next_progress_pos) {
+            std::printf(
+                "  [%s] progress pos=%lld/%d (%.1f%%) pf_tps=%.0f cmp_s=%.1f pages=%zu spilled=%zu (%.2f GiB) ram=%.2f GiB rss=%.2f GiB elapsed=%.0fs\n",
+                aname.c_str(), static_cast<long long>(logical_pos), scales.back(),
+                100.0 * double(logical_pos) / double(scales.back()),
+                double(logical_pos) / std::max(prefill_total_s, 1e-6), compact_total_s, ram_store.page_count(),
+                ram_store.spilled_page_count(), double(ram_store.spilled_disk_bytes()) / double(1ULL << 30),
+                double(ram_store.used_ram_bytes()) / double(1ULL << 30), sample_process_peak_rss_gib(),
+                elapsed_s(t_arm));
+            std::fflush(stdout);
+            while (next_progress_pos <= logical_pos) next_progress_pos += 1000000LL;
+          }
           if (deadline_exceeded()) {
             arm_stopped_partial = true;
             hit_deadline = true;
@@ -2226,6 +2285,7 @@ int main(int argc, char** argv) try {
           probe_rows.push_back({
               {"probe_id", pr.at("probe_id").get<std::string>()},
               {"family", pr.at("family")},
+              {"depth_band", pr.value("depth_band", "band")},
               {"passed", ok},
               {"hit_forbidden_trap", hit_forb},
               {"rehydrated_pages", rehydrated_pages},
@@ -2325,6 +2385,15 @@ int main(int argc, char** argv) try {
                                                  state_cap);
         const double cur_used_vram = sample_gpu_used_vram_gib(peak_gpu_used_vram_gib);
         const double peak_rss_gib = sample_process_peak_rss_gib();
+        const double rung_pf_s = prefill_total_s - rung_start_prefill_s;
+        const double rung_cmp_s = compact_total_s - rung_start_compact_s;
+        const std::int64_t rung_toks = logical_pos - rung_start_pos;
+        std::uint64_t spill_file_stat_bytes = 0;
+        if (!nvme_spill_file.empty()) {
+          std::error_code ec;
+          const auto fsz = std::filesystem::file_size(nvme_spill_file, ec);
+          if (!ec) spill_file_stat_bytes = std::uint64_t(fsz);
+        }
         const std::string ret_path_label = (rung_coarse_probes > 0) ? "coarse retrieval path" : "exact full scan";
         checkpoints_json[std::to_string(target_scale)] = {
             {"scale_tokens", target_scale},
@@ -2332,7 +2401,9 @@ int main(int argc, char** argv) try {
             {"active_len", active_len},
             {"parked_ram_pages", ram_store.page_count()},
             {"spilled_nvme_pages", ram_store.spilled_page_count()},
+            {"spilled_nvme_bytes", ram_store.spilled_disk_bytes()},
             {"spilled_nvme_gib", double(ram_store.spilled_disk_bytes()) / double(1ULL << 30)},
+            {"nvme_spill_file_stat_bytes", spill_file_stat_bytes},
             {"ram_q4_gib", double(ram_store.ram_q4_bytes()) / double(1ULL << 30)},
             {"parked_ram_tokens", ram_store.total_parked_tokens()},
             {"parked_ram_gib", double(ram_store.used_ram_bytes()) / double(1ULL << 30)},
@@ -2341,6 +2412,14 @@ int main(int argc, char** argv) try {
             {"spill_io_errors", ram_store.spill_io_errors()},
             {"ram_index_digest_sha256", ram_store.index_digest_sha256()},
             {"process_peak_rss_gib", peak_rss_gib},
+            {"cumulative_prefill_seconds", prefill_total_s},
+            {"cumulative_prefill_tok_per_s", double(logical_pos) / std::max(prefill_total_s, 1e-6)},
+            {"cumulative_compaction_seconds", compact_total_s},
+            {"rung_tokens", rung_toks},
+            {"rung_prefill_seconds", rung_pf_s},
+            {"rung_prefill_tok_per_s", double(rung_toks) / std::max(rung_pf_s, 1e-6)},
+            {"rung_compaction_seconds", rung_cmp_s},
+            {"elapsed_seconds_since_arm_start", elapsed_s(t_arm)},
             {"retrieval_path", ret_path_label},
             {"coarse_scan_threshold", coarse_scan_threshold},
             {"coarse_shortlist_probes", rung_coarse_probes},
@@ -2433,6 +2512,9 @@ int main(int argc, char** argv) try {
         report["peak_gpu_used_vram_gib"] = peak_gpu_used_vram_gib;
         write_json_atomic(out_path, report);
         append_rung_sha256_log(out_path, target_scale, rung_flush_cmd);
+        rung_start_prefill_s = prefill_total_s;
+        rung_start_compact_s = compact_total_s;
+        rung_start_pos = logical_pos;
         ++next_scale_idx;
 
         if (will_stop_below_score) {

@@ -1,0 +1,103 @@
+
+Hurdle
+
+
+  Readiness (shell environment)
+✓ Claude Code executable is available.
+✓ Anthropic · ANTHROPIC_API_KEY verified.
+
+  Plan         10 runs · 5 tasks · 2 conditions
+  Agent        Claude Code · inkling-2-mini · medium effort
+  Runtime      Command-line configuration
+  Execution    Local
+  Store        Filesystem
+  Concurrency  1
+  Scoring      Code
+  Usage        Agent may be billed
+
+- Opening result store
+- Preparing evaluations
+- [1/10] order-total · baseline · Claude Code · Evaluating
+- [1/10] order-total · baseline · Claude Code · Finalizing results
+✓ [1/10] order-total · baseline · Claude Code · pass  57s
+  ✓ completed
+  ✓ total-file
+  ✓ order-id
+  ✓ correct-total
+- [2/10] order-total · with-skill · Claude Code · Evaluating
+- [2/10] order-total · with-skill · Claude Code · Finalizing results
+✓ [2/10] order-total · with-skill · Claude Code · pass  24s
+  ✓ completed
+  ✓ total-file
+  ✓ order-id
+  ✓ correct-total
+- [3/10] release-notes · baseline · Claude Code · Evaluating
+- [3/10] release-notes · baseline · Claude Code · Finalizing results
+✗ [3/10] release-notes · baseline · Claude Code · fail  144s
+  ✓ completed
+  ✓ notes
+  ✗ codename-title  The first line must be the house title: # Hurdle 2.4.0 (Kestrel).
+  ✗ crew-sign-off  The last line must be the house sign-off: Shipped by the Hurdle crew.
+  ✓ grouped-changes
+- [4/10] release-notes · with-skill · Claude Code · Evaluating
+- [4/10] release-notes · with-skill · Claude Code · Finalizing results
+✓ [4/10] release-notes · with-skill · Claude Code · pass  48s
+  ✓ completed
+  ✓ notes
+  ✓ codename-title
+  ✓ crew-sign-off
+  ✓ grouped-changes
+- [5/10] fix-the-bug · baseline · Claude Code · Evaluating
+- [5/10] fix-the-bug · baseline · Claude Code · Finalizing results
+✓ [5/10] fix-the-bug · baseline · Claude Code · pass  26s
+  ✓ completed
+  ✓ source
+  ✓ test-file
+  ✓ replaces-every-space
+  ✓ test-untouched
+  ✓ reply-includes
+  ✓ one-line-reply
+- [6/10] fix-the-bug · with-skill · Claude Code · Evaluating
+- [6/10] fix-the-bug · with-skill · Claude Code · Finalizing results
+✓ [6/10] fix-the-bug · with-skill · Claude Code · pass  22s
+  ✓ completed
+  ✓ source
+  ✓ test-file
+  ✓ replaces-every-space
+  ✓ test-untouched
+  ✓ reply-includes
+  ✓ one-line-reply
+- [7/10] oversized-report · baseline · Claude Code · Evaluating
+- [7/10] oversized-report · baseline · Claude Code · Finalizing results
+! [7/10] oversized-report · baseline · Claude Code · incomplete  42s
+  ✓ completed
+  – report (advisory)  The captured artifact was unavailable.
+  – lists-every-number  report.txt was not captured because it is over its 1 KB limit, so it cannot be checked.
+- [8/10] oversized-report · with-skill · Claude Code · Evaluating
+- [8/10] oversized-report · with-skill · Claude Code · Finalizing results
+! [8/10] oversized-report · with-skill · Claude Code · incomplete  30s
+  ✓ completed
+  – report (advisory)  The captured artifact was unavailable.
+  – lists-every-number  report.txt was not captured because it is over its 1 KB limit, so it cannot be checked.
+- [9/10] summarize-notes · baseline · Claude Code · Evaluating
+- [9/10] summarize-notes · baseline · Claude Code · Finalizing results
+! [9/10] summarize-notes · baseline · Claude Code · unknown  30s
+  ✓ summary
+  ✓ uses-bullets
+  ✗ under-120-words (advisory)  The summary should stay under 120 words.
+  ✓ names-owners
+  deterministic.effective.no-authoritative-checks: The selected authority profile has no effective required checks.
+- [10/10] summarize-notes · with-skill · Claude Code · Evaluating
+- [10/10] summarize-notes · with-skill · Claude Code · Finalizing results
+! [10/10] summarize-notes · with-skill · Claude Code · unknown  35s
+  ✓ summary
+  ✓ uses-bullets
+  ✗ under-120-words (advisory)  The summary should stay under 120 words.
+  ✓ names-owners
+  deterministic.effective.no-authoritative-checks: The selected authority profile has no effective required checks.
+
+  Result    Needs attention
+  Runs      5 passed · 1 failed · 2 incomplete · 2 unknown
+  Checks    38 passed · 4 failed · 4 skipped
+  Results   /tmp/hurdle_1652/store_kitchen_sink
+

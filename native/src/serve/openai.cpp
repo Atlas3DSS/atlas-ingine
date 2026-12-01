@@ -461,14 +461,41 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   }
   // body.get("reasoning_effort", kwargs.pop("reasoning_effort", None))
   Json effort = kwargs.contains("reasoning_effort") ? kwargs["reasoning_effort"] : Json();
+  bool has_explicit_effort = !effort.is_null();
   kwargs.erase("reasoning_effort");
-  if (auto it = body.find("reasoning_effort"); it != body.end()) effort = *it;
+  if (auto it = body.find("reasoning_effort"); it != body.end()) {
+    effort = *it;
+    has_explicit_effort = !effort.is_null();
+  }
   // kwargs.pop("enable_thinking", body.get("enable_thinking", True))
   Json enable_thinking = true;
-  if (auto it = body.find("enable_thinking"); it != body.end()) enable_thinking = *it;
+  bool has_explicit_enable_thinking = false;
+  if (auto it = body.find("enable_thinking"); it != body.end()) {
+    enable_thinking = *it;
+    has_explicit_enable_thinking = true;
+  }
   if (kwargs.contains("enable_thinking")) {
     enable_thinking = kwargs["enable_thinking"];
+    has_explicit_enable_thinking = true;
     kwargs.erase("enable_thinking");
+  }
+  // Together / OpenRouter / Hurdle reasoning object: {"enabled": false|true, "effort": "..."}.
+  // Explicit enable_thinking and reasoning_effort keep precedence when both are passed.
+  if (auto it = body.find("reasoning"); it != body.end() && !it->is_null()) {
+    if (!it->is_object()) throw BadRequest("'reasoning' must be an object", "reasoning");
+    if (auto en = it->find("enabled"); en != it->end() && !en->is_null()) {
+      if (!en->is_boolean()) throw BadRequest("'reasoning.enabled' must be a boolean", "reasoning");
+      if (!has_explicit_enable_thinking) {
+        enable_thinking = *en;
+        has_explicit_enable_thinking = true;
+      }
+    }
+    if (auto ef = it->find("effort"); ef != it->end() && !ef->is_null()) {
+      if (!has_explicit_effort) {
+        effort = *ef;
+        has_explicit_effort = true;
+      }
+    }
   }
   if (!enable_thinking.is_boolean()) throw BadRequest("'enable_thinking' must be a boolean", "enable_thinking");
   const bool thinking_enabled = enable_thinking.get<bool>();
@@ -544,6 +571,18 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
       req.sampling.banned_tokens.push_back(id);
     }
   }
+  // Standard vLLM/SGLang/AgentX benchmark option: ignore_eos=true bans stop tokens so generation runs to max_tokens.
+  if (auto it = body.find("ignore_eos"); it != body.end() && !it->is_null()) {
+    if (!it->is_boolean()) throw BadRequest("'ignore_eos' must be a boolean", "ignore_eos");
+    if (it->get<bool>()) {
+      for (const int32_t id : fmt.stop_ids()) {
+        if (id >= 0 && std::find(req.sampling.banned_tokens.begin(), req.sampling.banned_tokens.end(), id) ==
+                           req.sampling.banned_tokens.end()) {
+          req.sampling.banned_tokens.push_back(id);
+        }
+      }
+    }
+  }
   // Token-level JSON / JSON-Schema FSM masker (nullptr for default/text -> zero overhead).
   if (parsed_rf.spec.mode != text::JsonFormatMode::None) {
     try {
@@ -574,6 +613,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
         req.has_user_or_cache_key = true;
       }
     }
+  }
+  if (const Json* u = get(body, "user"); u != nullptr && u->is_string() && !u->get_ref<const std::string&>().empty()) {
+    req.user_id = u->get<std::string>();
   }
   if (auto it = body.find("stream"); it != body.end()) {
     if (!it->is_boolean()) throw BadRequest("'stream' must be a boolean", "stream");

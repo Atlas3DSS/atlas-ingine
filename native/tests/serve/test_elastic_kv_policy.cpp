@@ -410,6 +410,36 @@ int main() {
                                         false, spill).decision == ElasticKvDecision::Refuse);
   }
 
+  // Elastic query-tail window default (#1580: q_tail == 24) and CLI / env overrides.
+  {
+    CHECK(kElasticKvDefaultQueryTailTokens == 24);
+    for (int prompt_len : {4096, 12500, 65536, 131072, 262144, 2097152}) {
+      CHECK(resolve_elastic_q_tail_tokens(0, prompt_len, 3072, nullptr) == 24);
+      CHECK(resolve_elastic_q_tail_tokens(0, prompt_len, 3072, "") == 24);
+    }
+    // Explicit CLI/RuntimeOptions value takes precedence over env override; clamps to [1, min(256, chunk, prompt-1)].
+    CHECK(resolve_elastic_q_tail_tokens(64, 65536, 3072, "128") == 64);
+    CHECK(resolve_elastic_q_tail_tokens(512, 65536, 3072, nullptr) == 256);
+    CHECK(resolve_elastic_q_tail_tokens(128, 65536, 64, nullptr) == 64);
+    CHECK(resolve_elastic_q_tail_tokens(0, 10, 3072, nullptr) == 9);
+    CHECK(resolve_elastic_q_tail_tokens(0, 1, 3072, nullptr) == 0);
+    // Env override INGINE_ELASTIC_Q_TAIL works cleanly and ignores malformed/non-positive values.
+    CHECK(resolve_elastic_q_tail_tokens(0, 65536, 3072, "48") == 48);
+    CHECK(resolve_elastic_q_tail_tokens(0, 65536, 3072, "256") == 256);
+    CHECK(resolve_elastic_q_tail_tokens(0, 65536, 3072, "999") == 256);
+    CHECK(resolve_elastic_q_tail_tokens(0, 65536, 3072, "0") == 24);
+    CHECK(resolve_elastic_q_tail_tokens(0, 65536, 3072, "-5") == 24);
+    CHECK(resolve_elastic_q_tail_tokens(0, 65536, 3072, "abc") == 24);
+    // Validation bounds for --elastic-q-tail.
+    CHECK(validate_elastic_q_tail_tokens(false, 0).empty());
+    CHECK(validate_elastic_q_tail_tokens(true, 1).empty());
+    CHECK(validate_elastic_q_tail_tokens(true, 24).empty());
+    CHECK(validate_elastic_q_tail_tokens(true, 256).empty());
+    CHECK(!validate_elastic_q_tail_tokens(true, 0).empty());
+    CHECK(!validate_elastic_q_tail_tokens(true, -1).empty());
+    CHECK(!validate_elastic_q_tail_tokens(true, 257).empty());
+  }
+
 #if defined(__linux__)
   CHECK(detect_available_host_ram_bytes() > 0);
 #endif

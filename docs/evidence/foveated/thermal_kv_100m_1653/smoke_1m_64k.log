@@ -1,0 +1,18 @@
+[2026-12-01T00:19:56+00:00] Building 1M smoke pack...
+Built #1021 pack in /workspace/pack_1m: n_tokens=1000000, scales=[1000000], spans=66, probes=24, stream_sha256=22d827266a9552fb..., pack_sha256=31a8a483adaa8837...
+[2026-12-01T00:19:56+00:00] Building 100M 7-scale multi-depth pack (1M,5M,10M,25M,50M,75M,100M)...
+Built #1021 pack in /workspace/pack_100m: n_tokens=100000000, scales=[1000000, 5000000, 10000000, 25000000, 50000000, 75000000, 100000000], spans=462, probes=168, stream_sha256=c66dd0844f705863..., pack_sha256=a39bae957dc6810b...
+[2026-12-01T00:19:59+00:00] Running 1M smoke test (64K/32K, prefill_chunk=3072, Tier-3 NVMe cap=0)...
+eval_thermal_kv_1021 on main runs Arm3_Thermal_Ledger_DeepMetal only. Not run here (not available on main; use branch repro/thermal-kv-20m-nvme):
+  - repulsor_fit: residual and KV-space Repulsor basis fit, matched random control bases, basin_repulsion_cutoff, dead-end fit split pass
+  - pre_score_gates.gate_a_anticart_disabled_vs_stock: AntiCart(beta = 0) vs stock bitwise gate
+  - arms: C0_DenseReference, Arm1_FIFO, Arm2_H2O_SnapKV, Arm4_Full_Thermal_Repulsor, Arm4_MatchedRandomControl, B1_HostOffload_FIFO_Centroid, B1b_Thermal_DeepMetal_NoLedger, B2_TextChunk_BM25_RAG
+  - baton_handoff: live RotationalBaton recipient handoff at 1M / 5M
+  - causal_replay, straddle_causal_replay, v4_scorer_compare, b300_capacity_ladder: diagnostic replay modes, OasisKV / soft-query scorer comparison, B300 allocation ladder
+  - retrieval: OasisKV Eq.3 radius term, soft-query pool, relative bridge knee, repulsor penalty
+  Position precision above 2^24 verified on GPU (FP64 tau; 2^24 & 28M kpos delta=1, finite & distinct logits)
+== Running Arm3_Thermal_Ledger_DeepMetal (elapsed=21.3s) ==
+  [Arm3_Thermal_Ledger_DeepMetal] Tier-3 NVMe cold-page spill ENABLED: file=/workspace/smoke_1m_spill.bin ram_q4_cap_gib=0 host_ram_cap_gib=96
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 1000000 reached (slot=0, active=52800, parked=3666, ledger=30, compactions=28, pf=109.4s, cmp=37.3s)
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 1000000 standalone decode (128 tok, active=52800->54848, finite=true): 235.93 tok/s (4.24 ms/tok)
+eval_thermal_kv_1021 FINISHED status=complete (197.4s) -> /workspace/out/smoke_1m_64k_eval.json

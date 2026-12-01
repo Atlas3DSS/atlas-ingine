@@ -1,0 +1,112 @@
+{
+  "schema": "atlas-antipsyop-agentx/v1",
+  "run_label": "pro6000-c4-900s-vram576k",
+  "hostname": "wtatum84",
+  "start_utc": "2026-12-01T00:48:54Z",
+  "end_utc": "2026-12-01T01:14:43Z",
+  "elapsed_wall_s": 1549.01,
+  "agentx_returncode": 0,
+  "command": [
+    "/tmp/agentx_quincy_bridge.sh",
+    "profile",
+    "--url",
+    "http://127.0.0.1:8013",
+    "--model",
+    "inkling-2-mini-abliterated",
+    "--tokenizer",
+    "/mnt/storage/models/Inkling-2-Mini-ingine",
+    "--public-dataset",
+    "semianalysis_cc_traces_weka_062126",
+    "--concurrency",
+    "4",
+    "--benchmark-duration",
+    "900",
+    "--random-seed",
+    "42",
+    "--warmup-grace-period",
+    "1800",
+    "--output-artifact-dir",
+    "/home/orwel/dev_genius/experiments/kernals/results/agentx_pro6000_20261130/pro6000_c4_900s_vram576k/agentx_artifacts",
+    "--ui-type",
+    "simple"
+  ],
+  "git_commit": "6792100+342b805",
+  "patch_sha256": "e40c5766c3d15df09415528d253ae6d0937335a55fa16caf803ac235a8e6ecf9",
+  "server_health_before": {
+    "status": "ok",
+    "model": "inkling-2-mini-abliterated",
+    "model_family": "inkling2",
+    "max_model_len": 2097152,
+    "dense_max_model_len": 589824,
+    "elastic_kv_enabled": true,
+    "elastic_kv_mode": "elastic-arm3",
+    "elastic_repulsor_enabled": false,
+    "max_context": 2097152,
+    "kv_cache_mode": "per_pass",
+    "supported_kv_cache_modes": [
+      "per_pass"
+    ],
+    "kv_cache_mode_mutable": false,
+    "loop_passes": 3,
+    "loopcd": "off",
+    "supports_structured_output": true,
+    "supports_embeddings": true,
+    "embedding_dim": 2304,
+    "num_tap_layers": 48,
+    "platos_key_loaded": false,
+    "platos_key_out_dim": 0,
+    "warm_start": false,
+    "warm_start_tokens": 0,
+    "waiting": 0,
+    "running": false,
+    "active": 0,
+    "embed_waiting": 0,
+    "embed_running": false,
+    "max_batch": 1,
+    "max_queue": 256,
+    "input_modalities": [
+      "text"
+    ],
+    "auto_scale": {
+      "enabled": false,
+      "local_tier": "phone",
+      "allow_paid_dc": false,
+      "configured_tiers": [
+        "phone"
+      ]
+    }
+  },
+  "smoke_ignore_eos": {
+    "target_tokens": 32,
+    "completion_tokens": 32,
+    "finish_reason": "length",
+    "exact_osl_match": true,
+    "elapsed_s": 0.472,
+    "turn2_prompt_tokens": 45,
+    "turn2_cached_tokens": 33,
+    "turn2_completion_tokens": 16
+  },
+  "gpu_telemetry_summary": {
+    "samples": 1486,
+    "mean_gpu_util_pct": 32.51,
+    "max_mem_used_mib": 76341.0,
+    "max_temp_c": 78.0,
+    "max_power_w": 505.58,
+    "max_server_rss_mib": 1639.77
+  },
+  "export_json_relpath": "agentx_artifacts/profile_export_aiperf.json",
+  "submission_valid": true,
+  "sha256": {
+    "agentx_artifacts/logs/aiperf.log": "1ef86b9837f966df4d0c3f3c95ed882a9bf19bd31b2988cf3f0094ff5cf380ba",
+    "agentx_artifacts/profile_export.jsonl": "810840b1ca88eb4243a68042570c3746a05dc58096b31daf710853ed8a60606b",
+    "agentx_artifacts/profile_export_aiperf.csv": "2701d07838c8c51078ef86b220f65e9ee20096233927dddd25b1e9660c3c66c2",
+    "agentx_artifacts/profile_export_aiperf.json": "f1d02e91513dccc10ce45557d4c61ba102f8930d933ba3cc674f6b72b0586600",
+    "agentx_artifacts/profile_export_aiperf_timeslices.csv": "be5a880b6be51d4c3e2819006b68f42de2446347c659e685ce2af9b587bfaf69",
+    "agentx_artifacts/profile_export_aiperf_timeslices.json": "b202176fd5617d8d7bb1a5027dd9478583f4215b8a120280ed2aaf01c0516f81",
+    "agentx_artifacts/profile_export_console.txt": "1e79b6b5781a8b6e15aaf0a897c59f5f32e4e2f7f7b4e54a284962f6207dba86",
+    "agentx_stderr.log": "3b47d8a33974210427c3fd79b267d4a9a755dcf9fd881ae23a08309bd0454802",
+    "agentx_stdout.log": "fcb9f7d2949977833421790c2c6963d9b6604a78ffe528559ac9f6bf7750c657",
+    "gpu_telemetry.csv": "b8c9d6df937880f9ab5ef3c9f736ff8a9f53bdb0c4c31f0da701665ac2a2d21b",
+    "ingine_serve_binary": "8f92b63dde8419aeff0e03bd596edcea4e94b53760fc7dd2119e05b39fcb5b11"
+  }
+}

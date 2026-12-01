@@ -320,12 +320,17 @@ ElasticKvTuning elastic_tuning_of(const RuntimeOptions& o) {
 // its argument; a no-op when no tuning is set.
 const RuntimeOptions& checked_elastic_tuning(const RuntimeOptions& o) {
   const ElasticKvTuning tuning = elastic_tuning_of(o);
-  if (tuning.vram_max_tokens == 0 && tuning.vram_target_tokens == 0 && !tuning.nvme_spill) return o;
+  const bool q_tail_given = (o.elastic_q_tail_tokens != 0);
+  if (tuning.vram_max_tokens == 0 && tuning.vram_target_tokens == 0 && !tuning.nvme_spill && !q_tail_given) return o;
   if (!elastic_kv_configured(o)) {
     throw std::invalid_argument(
-        "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file need the Arm3 elastic KV path, which this "
-        "configuration disables (--strict-dense, --kv-paged, --kv-q4, batching, multi-GPU, a non-default KV "
-        "cache mode or loop passes, or --max-ctx < " + std::to_string(kElasticKvMinDenseCtx) + ")");
+        "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--elastic-q-tail need the Arm3 elastic KV path, "
+        "which this configuration disables (--strict-dense, --kv-paged, --kv-q4, batching, multi-GPU, a non-default "
+        "KV cache mode or loop passes, or --max-ctx < " +
+        std::to_string(kElasticKvMinDenseCtx) + ")");
+  }
+  if (std::string e = validate_elastic_q_tail_tokens(q_tail_given, o.elastic_q_tail_tokens); !e.empty()) {
+    throw std::invalid_argument(e);
   }
   if (std::string e = validate_elastic_window_for_dense_ctx(o.max_ctx, o.prefill_chunk, tuning); !e.empty()) {
     throw std::invalid_argument(e);
@@ -1929,26 +1934,22 @@ class EngineGenerator final : public Generator {
 
     // Keep runtime DeepMetalRamStore + working set strictly within the admitted <=80% host RAM budget.
     const std::uint64_t ram_cap = admission.admitted_store_ram_bytes;
-    thermal1021::DeepMetalRamStore ram_store(ram_cap);
-    if (tuning.nvme_spill) {
-      std::string err;
-      if (!ram_store.configure_nvme_spill(options_.elastic_nvme_spill_file.string(), tuning.ram_q4_cap_bytes,
-                                          /*unlink_on_close=*/true, &err)) {
-        throw std::runtime_error("elastic-arm3 NVMe spill unavailable: " + err);
-      }
-    }
-    auto record_store_stats = [&] {
-      stats.elastic_parked_ram_bytes = ram_store.used_ram_bytes();
-      stats.elastic_spilled_pages = ram_store.spilled_page_count();
-      stats.elastic_spilled_disk_bytes = ram_store.spilled_disk_bytes();
-      stats.elastic_spill_rehydrated_pages = ram_store.spill_rehydrated_pages();
-    };
     const std::string req_sha = thermal1021::sha256_hex(prompt.data(), prompt.size() * sizeof(std::int32_t));
     const std::string model_sha = sha256_array_hex(base_identity_.model_sha256);
 
+    StateIdentity req_identity = base_identity_;
+    if (sampling.persona && !sampling.persona->is_unhooked()) {
+      req_identity.persona_key = sampling.persona->cache_key;
+      req_identity.persona_fingerprint = sampling.persona->fingerprint_sha256;
+    }
+    req_identity.cache_namespace = full_prompt.cache_namespace;
+
     // Split off the trailing query window [body_end .. n) so Top-K rehydrated pages from DeepMetal Host-RAM
     // are injected BEFORE the final query/turn-close tokens are prefilled and produce token 0 logits.
-    int q_tail = std::min(256, std::max(32, n / 64));
+    // Default q_tail=24 (overrideable via --elastic-q-tail or INGINE_ELASTIC_Q_TAIL) avoids trailing distractor dilution.
+    const int base_q_tail = resolve_elastic_q_tail_tokens(options_.elastic_q_tail_tokens, n, options_.prefill_chunk,
+                                                          std::getenv("INGINE_ELASTIC_Q_TAIL"));
+    int q_tail = base_q_tail;
     int body_end = n - q_tail;
     for (const PromptImage& img : full_prompt.images) {
       if (img.pos < body_end && img.pos + img.tokens() > body_end) {
@@ -1958,9 +1959,75 @@ class EngineGenerator final : public Generator {
       }
     }
     if (body_end <= cfg.n_sinks + cfg.recent_tail || q_tail > options_.prefill_chunk) {
-      q_tail = std::min(std::min(256, options_.prefill_chunk), n - 1);
+      q_tail = std::min(base_q_tail, n - 1);
       body_end = n - q_tail;
     }
+
+    int logical_pos = 0;
+    int active_len = 0;
+    int compactions_done = 0;
+    std::vector<std::int64_t> active_lpos;
+    active_lpos.reserve(std::size_t(options_.max_ctx));
+    std::array<std::vector<ActT>, NUM_FULL_VISITS> last_obs_q;
+    std::unique_ptr<thermal1021::DeepMetalRamStore> ram_store_ptr;
+    int reused_tokens = 0;
+    Reuse reuse_path = Reuse::None;
+    std::size_t restored_bytes = 0;
+    double restore_seconds = 0.0;
+
+    // Persistent multi-session Arm3 Elastic KV prefix cache (bounded by host_park_budget_, strict identity match).
+    // Disabled when Tier-3 NVMe spill is active so the per-request scratch spill file is always unlinked on exit.
+    const bool allow_elastic_cache =
+        !bypass_reuse && host_park_budget_ > 0 && full_prompt.images.empty() && !tuning.nvme_spill;
+    if (allow_elastic_cache && !elastic_parked_.empty()) {
+      auto best_it = elastic_parked_.end();
+      std::size_t best_len = 0;
+      for (auto it = elastic_parked_.begin(); it != elastic_parked_.end(); ++it) {
+        if (!(it->identity == req_identity)) continue;
+        if (it->tokens.empty() || int(it->tokens.size()) > body_end) continue;
+        if (it->tokens.size() <= best_len) continue;
+        if (std::equal(it->tokens.begin(), it->tokens.end(), prompt.begin())) {
+          best_len = it->tokens.size();
+          best_it = it;
+        }
+      }
+      if (best_it != elastic_parked_.end()) {
+        ElasticParked hit = std::move(*best_it);
+        elastic_parked_.erase(best_it);
+        const auto t_res = std::chrono::steady_clock::now();
+        std::size_t copied = rt_.restore_checkpoint(hit.ckpt_host.data());
+        copied += rt_.restore_full_rows(hit.rows_host.data(), hit.active_len);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        st.length = hit.logical_pos;
+        logical_pos = hit.logical_pos;
+        active_len = hit.active_len;
+        active_lpos = std::move(hit.active_lpos);
+        last_obs_q = std::move(hit.last_obs_q);
+        ram_store_ptr = std::move(hit.ram_store);
+        reused_tokens = hit.logical_pos;
+        reuse_path = Reuse::HostParked;
+        restored_bytes = copied;
+        restore_seconds = seconds_since(t_res);
+        cache_stats_.h2d_restore_bytes += copied;
+      }
+    }
+    if (!ram_store_ptr) {
+      ram_store_ptr = std::make_unique<thermal1021::DeepMetalRamStore>(ram_cap);
+      if (tuning.nvme_spill) {
+        std::string err;
+        if (!ram_store_ptr->configure_nvme_spill(options_.elastic_nvme_spill_file.string(), tuning.ram_q4_cap_bytes,
+                                                 /*unlink_on_close=*/true, &err)) {
+          throw std::runtime_error("elastic-arm3 NVMe spill unavailable: " + err);
+        }
+      }
+    }
+    thermal1021::DeepMetalRamStore& ram_store = *ram_store_ptr;
+    auto record_store_stats = [&] {
+      stats.elastic_parked_ram_bytes = ram_store.used_ram_bytes();
+      stats.elastic_spilled_pages = ram_store.spilled_page_count();
+      stats.elastic_spilled_disk_bytes = ram_store.spilled_disk_bytes();
+      stats.elastic_spill_rehydrated_pages = ram_store.spill_rehydrated_pages();
+    };
 
     struct EncodedImg {
       const PromptImage* image;
@@ -1993,16 +2060,52 @@ class EngineGenerator final : public Generator {
       }
     };
 
-    int logical_pos = 0;
-    int active_len = 0;
-    int compactions_done = 0;
-    std::vector<std::int64_t> active_lpos;
-    active_lpos.reserve(std::size_t(options_.max_ctx));
-    std::array<std::vector<ActT>, NUM_FULL_VISITS> last_obs_q;
-
-    // Phase 1: Stream & compact prompt body [0 .. body_end) inside existing State VRAM.
+    // Phase 1: Stream & compact prompt body [logical_pos .. body_end) inside existing State VRAM.
+    // Snapshot cleanly at `park_target` (~2048 tokens before body_end so trailing turn-edit/subagent divergence
+    // still hits the cached session prefix at ~99% reuse) and keep ram_store unmodified after the snapshot.
+    const int park_target =
+        (allow_elastic_cache && body_end > 4096) ? std::max(logical_pos, body_end - 2048) : body_end;
+    bool have_body_snap = false;
+    std::vector<std::uint8_t> body_ckpt_host;
+    std::vector<std::uint8_t> body_rows_host;
+    int body_snap_logical_pos = 0;
+    int body_snap_active_len = 0;
+    std::vector<std::int64_t> body_snap_active_lpos;
+    std::array<std::vector<ActT>, NUM_FULL_VISITS> body_snap_last_obs_q;
+    std::size_t body_snap_page_count = 0;
+    auto try_take_body_snap = [&]() {
+      if (have_body_snap || !allow_elastic_cache || logical_pos < 256 || active_len > options_.max_ctx) return;
+      const int rem_tail = (body_end - logical_pos) + q_tail + cfg.rehydrate_top_k_pages * cfg.micro_page_tokens + 256;
+      if (active_len + rem_tail > cfg.vram_max_tokens && active_len > cfg.vram_target_tokens) {
+        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, last_obs_q, cfg, ram_store, logical_pos,
+                                      req_sha, model_sha)) {
+          ++compactions_done;
+        }
+      }
+      const std::size_t ckpt_b = rt_.checkpoint_bytes();
+      const std::size_t rows_b = rt_.full_rows_bytes(active_len);
+      const std::size_t est_total = ckpt_b + rows_b + ram_store.used_ram_bytes();
+      if (est_total <= host_park_budget_) {
+        body_ckpt_host.resize(ckpt_b);
+        body_rows_host.resize(rows_b);
+        rt_.save_checkpoint(body_ckpt_host.data());
+        rt_.save_full_rows(body_rows_host.data(), active_len);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        cache_stats_.d2h_park_bytes += ckpt_b + rows_b;
+        body_snap_logical_pos = logical_pos;
+        body_snap_active_len = active_len;
+        body_snap_active_lpos = active_lpos;
+        body_snap_last_obs_q = last_obs_q;
+        body_snap_page_count = ram_store.page_count();
+        have_body_snap = true;
+      }
+    };
+    if (logical_pos >= park_target) try_take_body_snap();
     while (logical_pos < body_end) {
-      const int T = std::min(elastic_chunk, body_end - logical_pos);
+      int T = std::min(elastic_chunk, body_end - logical_pos);
+      if (!have_body_snap && logical_pos < park_target && logical_pos + T > park_target) {
+        T = park_target - logical_pos;
+      }
       prepare_images_for_span(logical_pos, T);
       CUDA_CHECK(cudaMemcpyAsync(chunk_tokens_.p, prompt.data() + logical_pos, std::size_t(T) * sizeof(std::int32_t),
                                  cudaMemcpyHostToDevice, stream));
@@ -2025,7 +2128,41 @@ class EngineGenerator final : public Generator {
           ++compactions_done;
         }
       }
+      if (!have_body_snap && logical_pos >= park_target) try_take_body_snap();
     }
+    auto commit_elastic_park = [&]() {
+      if (!have_body_snap || !ram_store_ptr || ram_store_ptr->page_count() != body_snap_page_count) return;
+      const std::size_t entry_bytes =
+          body_ckpt_host.size() + body_rows_host.size() + ram_store_ptr->used_ram_bytes();
+      if (entry_bytes > host_park_budget_) return;
+      auto total_elastic_bytes = [&]() {
+        std::size_t sum = 0;
+        for (const auto& ep : elastic_parked_) sum += ep.bytes;
+        return sum;
+      };
+      while (!elastic_parked_.empty() && total_elastic_bytes() + entry_bytes > host_park_budget_) {
+        auto victim = std::min_element(elastic_parked_.begin(), elastic_parked_.end(),
+                                       [](const ElasticParked& a, const ElasticParked& b) { return a.used < b.used; });
+        elastic_parked_.erase(victim);
+        ++cache_stats_.host_evictions;
+        ++request_evictions_;
+      }
+      if (total_elastic_bytes() + entry_bytes <= host_park_budget_) {
+        ElasticParked ep;
+        ep.identity = req_identity;
+        ep.tokens.assign(prompt.begin(), prompt.begin() + body_snap_logical_pos);
+        ep.logical_pos = body_snap_logical_pos;
+        ep.active_len = body_snap_active_len;
+        ep.active_lpos = std::move(body_snap_active_lpos);
+        ep.last_obs_q = std::move(body_snap_last_obs_q);
+        ep.ckpt_host = std::move(body_ckpt_host);
+        ep.rows_host = std::move(body_rows_host);
+        ep.ram_store = std::move(ram_store_ptr);
+        ep.bytes = entry_bytes;
+        ep.used = ++clock_;
+        elastic_parked_.push_back(std::move(ep));
+      }
+    };
 
     // Phase 2: Query-tail probe -> hybrid KV-centroid + rare-token-IDF Top-K CRC-verified rehydration.
     if (ram_store.page_count() > 0 && q_tail > 0) {
@@ -2160,10 +2297,10 @@ class EngineGenerator final : public Generator {
     // Phase 4: Bounded-VRAM decode loop with true logical_pos & full_active_offset.
     stats.prompt_tokens = n;
     stats.image_tokens = image_tokens;
-    stats.reused_tokens = 0;
-    stats.reuse = Reuse::None;
-    stats.restored_bytes = 0u;
-    stats.restore_seconds = 0.0;
+    stats.reused_tokens = reused_tokens;
+    stats.reuse = reuse_path;
+    stats.restored_bytes = restored_bytes;
+    stats.restore_seconds = restore_seconds;
     stats.cache_evictions = request_evictions_;
     stats.kv_mode = "elastic-arm3";
     stats.kv_warning = admission.warning;
@@ -2176,6 +2313,7 @@ class EngineGenerator final : public Generator {
       stats.prefill_seconds = seconds_since(t);
       if (on_prefill) on_prefill(stats);
       stats.decode_seconds = 0.0;
+      commit_elastic_park();
       forget_state();
       return;
     }
@@ -2257,8 +2395,23 @@ class EngineGenerator final : public Generator {
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     stats.decode_seconds = seconds_since(t);
+    commit_elastic_park();
     forget_state();
   }
+
+  struct ElasticParked {
+    StateIdentity identity;
+    std::vector<std::int32_t> tokens;
+    int logical_pos = 0;
+    int active_len = 0;
+    std::vector<std::int64_t> active_lpos;
+    std::array<std::vector<ActT>, NUM_FULL_VISITS> last_obs_q;
+    std::vector<std::uint8_t> ckpt_host;
+    std::vector<std::uint8_t> rows_host;
+    std::unique_ptr<thermal1021::DeepMetalRamStore> ram_store;
+    std::size_t bytes = 0;
+    std::uint64_t used = 0;
+  };
 
   RuntimeOptions options_;
   bool elastic_enabled_ = false;
@@ -2294,6 +2447,7 @@ class EngineGenerator final : public Generator {
   bool live_bypass_reuse_ = false;
   persona::RefusalMap refusal_map_;
   std::list<Parked> parked_;
+  std::list<ElasticParked> elastic_parked_;
   std::size_t park_budget_ = 0;       // Tier-0 VRAM bytes
   std::size_t host_park_budget_ = 0;  // Tier-1 pinned host RAM bytes
   PrefixCacheStats cache_stats_;

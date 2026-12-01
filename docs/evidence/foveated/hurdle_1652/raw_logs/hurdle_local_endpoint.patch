@@ -1,0 +1,46 @@
+diff --git a/harness/lib/agent-adapters/claude-code.mjs b/harness/lib/agent-adapters/claude-code.mjs
+index ae00a84..375510b 100644
+--- a/harness/lib/agent-adapters/claude-code.mjs
++++ b/harness/lib/agent-adapters/claude-code.mjs
+@@ -20,7 +20,9 @@ const ALLOWED_ENVIRONMENT_NAMES = Object.freeze([
+   "LC_ALL",
+   "TERM",
+   "ANTHROPIC_API_KEY",
++  "ANTHROPIC_BASE_URL",
+   "CLAUDE_CODE_OAUTH_TOKEN",
++  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+ ]);
+ const LEGACY_C52_PRINT_PROTOCOL = "claude-code-legacy-c52-print-v1";
+ const LEGACY_C52_TOGETHER_CLI_VERSION = "2.31.0";
+diff --git a/harness/lib/agent-readiness.mjs b/harness/lib/agent-readiness.mjs
+index 33f4daf..6ca5bfc 100644
+--- a/harness/lib/agent-readiness.mjs
++++ b/harness/lib/agent-readiness.mjs
+@@ -63,13 +63,16 @@ function versionAtLeast(version, minimum) {
+   return true;
+ }
+ 
+-async function checkApiKey(provider, name, key, fetch) {
++async function checkApiKey(provider, name, key, fetch, runtimeEnv = {}) {
+   const anthropic = provider === "Anthropic";
+   const together = provider === "Together";
+   const recovery = anthropic ? CLAUDE_RECOVERY : together ? "Set a valid TOGETHER_API_KEY in .env.local; configured values override the shell." : CODEX_RECOVERY;
++  const anthropicBase = nonblank(runtimeEnv?.ANTHROPIC_BASE_URL)
++    ? runtimeEnv.ANTHROPIC_BASE_URL.trim().replace(/\/+$/u, "")
++    : "https://api.anthropic.com";
+   try {
+     const response = await fetch(anthropic
+-      ? "https://api.anthropic.com/v1/models?limit=1"
++      ? `${anthropicBase}/v1/models?limit=1`
+       : together ? "https://api.together.ai/v1/models" : "https://api.openai.com/v1/models", {
+       method: "GET",
+       headers: anthropic
+@@ -118,7 +121,7 @@ export async function checkAgentReadiness({
+     // Cache within this invocation only. Never persist a credential or its hash.
+     const id = `${provider}:${key}`;
+     if (verified.has(id)) return;
+-    const checked = await checkApiKey(provider, name, key, fetch);
++    const checked = await checkApiKey(provider, name, key, fetch, runtimeEnv);
+     const displayed = { ...checked, message: `${checked.message}${suffix}` };
+     verified.set(id, displayed);
+     checks.push(displayed);

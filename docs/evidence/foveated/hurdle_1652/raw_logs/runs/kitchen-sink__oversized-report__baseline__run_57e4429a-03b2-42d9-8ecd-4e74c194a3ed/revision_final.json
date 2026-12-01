@@ -1,0 +1,364 @@
+{
+  "schemaVersion": 3,
+  "id": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+  "snapshot": {
+    "schemaVersion": 2,
+    "manifestSchemaVersion": 2,
+    "target": {
+      "id": "v1-suite",
+      "displayName": "Hurdle Suite",
+      "egress": {
+        "relevantHosts": [],
+        "selectedFields": []
+      }
+    },
+    "task": {
+      "id": "oversized-report",
+      "prompt": "Write `report.txt` in the workspace root listing every integer from 1 to 5000,\none per line, in order.\n",
+      "fixtures": [],
+      "outputArtifacts": [
+        {
+          "path": "report.txt",
+          "kind": "text",
+          "maxBytes": 1024,
+          "required": false
+        }
+      ],
+      "credentialRequirements": [],
+      "credentialDefinitions": [],
+      "executionRequirements": [],
+      "observationOnly": false,
+      "judge": null
+    },
+    "condition": {
+      "id": "baseline",
+      "definition": {
+        "displayName": "baseline",
+        "resources": {
+          "skills": [],
+          "mcpServers": []
+        },
+        "executionRequirements": []
+      }
+    },
+    "behavior": {
+      "deterministicEvaluator": {
+        "entryPath": "evaluators/oversized-report.mjs",
+        "modules": {
+          "evaluators/oversized-report-checks.mjs": "sha256:f664259e3a097a34ced735a3c8f355ad53187903f6c50001d4902646ddf2e8cc",
+          "evaluators/oversized-report.mjs": "sha256:efbf6efae34e96aae6aa380a0326f41aad0eb513e1ed04ed48acd76fdb1e74aa",
+          "evaluators/runtime.mjs": "sha256:5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+          "hurdle-authoring.mjs": "sha256:1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa"
+        }
+      }
+    },
+    "agent": {
+      "adapterId": "claude-code",
+      "requestedModel": "inkling-2-mini",
+      "settings": {
+        "effort": "medium"
+      }
+    },
+    "environment": {
+      "environmentId": "local",
+      "settings": {}
+    },
+    "evaluation": {
+      "taskKind": "scored",
+      "deterministicEvaluator": "evaluators/oversized-report.mjs",
+      "authority": {
+        "schemaVersion": 1,
+        "id": "v1-code",
+        "kind": "deterministic-primary",
+        "checkPolicy": {
+          "defaultRule": "authored",
+          "rules": [],
+          "unmatchedRule": "invalidate-evaluator-output"
+        },
+        "judge": {
+          "availability": "disabled"
+        }
+      }
+    }
+  },
+  "snapshotFingerprint": "sha256:da755e3c6f4c08868922d827eb6b0d667994098054c98477cf7f90886705e902",
+  "experimentVersion": "ingine-inkling2mini-v100-kitchen-sink",
+  "invocation": {
+    "groupId": "group_e6cd32c0-6beb-4efc-91cc-df0001176099",
+    "ordinal": 7,
+    "total": 10,
+    "repeatOrdinal": 1,
+    "repeatTotal": 1,
+    "retryPolicy": {
+      "kind": "fixed-execution-failures-v1",
+      "maxRetries": 0,
+      "retryableIssueCodes": [
+        "environment.spawn-failed",
+        "environment.timed-out",
+        "environment.nonzero-exit"
+      ],
+      "blockingIssueCodes": [
+        "environment.not-quiescent",
+        "environment.dispose-failed"
+      ]
+    },
+    "attemptOrdinal": 1,
+    "rootRunId": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+    "retryOf": null,
+    "retryTrigger": null
+  },
+  "createdAt": "2026-12-01T00:15:17.126Z",
+  "revision": 2,
+  "state": "complete",
+  "headline": {
+    "verdict": "incomplete",
+    "verdictReasons": [
+      {
+        "code": "check.lists-every-number",
+        "summary": "report.txt was not captured because it is over its 1 KB limit, so it cannot be checked.",
+        "evidenceRefs": []
+      }
+    ],
+    "decidedBy": "effective-deterministic"
+  },
+  "verdict": "incomplete",
+  "verdictReasons": [
+    {
+      "code": "check.lists-every-number",
+      "summary": "report.txt was not captured because it is over its 1 KB limit, so it cannot be checked.",
+      "evidenceRefs": []
+    }
+  ],
+  "runTrust": {
+    "schemaVersion": 1,
+    "status": "trusted",
+    "reasons": []
+  },
+  "deterministic": {
+    "evaluatorStatus": "complete",
+    "baseline": {
+      "verdict": "incomplete",
+      "verdictReasons": [
+        {
+          "code": "check.lists-every-number",
+          "summary": "report.txt was not captured because it is over its 1 KB limit, so it cannot be checked.",
+          "evidenceRefs": []
+        }
+      ]
+    },
+    "effective": {
+      "verdict": "incomplete",
+      "verdictReasons": [
+        {
+          "code": "check.lists-every-number",
+          "summary": "report.txt was not captured because it is over its 1 KB limit, so it cannot be checked.",
+          "evidenceRefs": []
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "completed",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The Agent completed successfully.",
+      "evidenceRefs": [
+        "sha256:ab0303a7991d1d7ad22633eb21b3f660851b3cd0c49559f8c59c3315189daf14"
+      ]
+    },
+    {
+      "id": "report",
+      "authoredAuthority": "advisory",
+      "effectiveAuthority": "advisory",
+      "outcome": "skip",
+      "summary": "The captured artifact was unavailable.",
+      "evidenceRefs": []
+    },
+    {
+      "id": "lists-every-number",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "skip",
+      "summary": "report.txt was not captured because it is over its 1 KB limit, so it cannot be checked.",
+      "evidenceRefs": []
+    }
+  ],
+  "judgeStatus": "not_requested",
+  "judge": null,
+  "startedAt": "2026-12-01T00:15:17.131Z",
+  "completedAt": "2026-12-01T00:15:59.245Z",
+  "execution": {
+    "adapterId": "claude-code",
+    "environmentId": "local",
+    "requestedModel": "inkling-2-mini",
+    "observedModel": null,
+    "sessionId": "6be66c5e-209c-4943-8a18-bb586249c940",
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false,
+    "startedAt": "2026-12-01T00:15:17.346Z",
+    "endedAt": "2026-12-01T00:15:59.121Z",
+    "durationMs": 41775
+  },
+  "metrics": {
+    "common": {
+      "inputTokens": 96831,
+      "outputTokens": 819,
+      "reportedCostUsd": 0.403704,
+      "turns": 5,
+      "toolCalls": 4
+    },
+    "adapters": {
+      "claude-code": {
+        "subtype": "success",
+        "isError": false,
+        "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0,
+        "toolVersions": {
+          "runner": "2.1.333",
+          "node": "26.12.1",
+          "python": "3.12.3",
+          "pip": "24.0"
+        }
+      }
+    },
+    "targets": {
+      "v1-suite": {}
+    }
+  },
+  "integrityIssues": [],
+  "evidence": {
+    "transcript": {
+      "runId": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+      "key": "ab0303a7991d1d7ad22633eb21b3f660851b3cd0c49559f8c59c3315189daf14",
+      "mediaType": "application/x-ndjson",
+      "sizeBytes": 109892,
+      "sha256": "sha256:ab0303a7991d1d7ad22633eb21b3f660851b3cd0c49559f8c59c3315189daf14",
+      "provenance": "controller_observed_parent_pipe",
+      "authority": "controller",
+      "producer": "agent",
+      "lifecyclePhase": "execute",
+      "capturedAt": "2026-12-01T00:15:59.121Z",
+      "trust": "controller_observed",
+      "availability": "available"
+    },
+    "stderr": {
+      "runId": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+      "key": "b39553bd4a757e748fd77a70c17415888fe9588c69c164ed8b183ca381dd7656",
+      "mediaType": "text/plain; charset=utf-8",
+      "sizeBytes": 81,
+      "sha256": "sha256:b39553bd4a757e748fd77a70c17415888fe9588c69c164ed8b183ca381dd7656",
+      "provenance": "controller_observed_parent_pipe",
+      "authority": "controller",
+      "producer": "agent",
+      "lifecyclePhase": "execute",
+      "capturedAt": "2026-12-01T00:15:59.121Z",
+      "trust": "controller_observed",
+      "availability": "available"
+    },
+    "structured": [
+      {
+        "runId": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+        "key": "efbf6efae34e96aae6aa380a0326f41aad0eb513e1ed04ed48acd76fdb1e74aa",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 174,
+        "sha256": "sha256:efbf6efae34e96aae6aa380a0326f41aad0eb513e1ed04ed48acd76fdb1e74aa",
+        "provenance": "run_definition_behavior_source:evaluators%2Foversized-report.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:15:17.126Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+        "key": "f664259e3a097a34ced735a3c8f355ad53187903f6c50001d4902646ddf2e8cc",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 953,
+        "sha256": "sha256:f664259e3a097a34ced735a3c8f355ad53187903f6c50001d4902646ddf2e8cc",
+        "provenance": "run_definition_behavior_source:evaluators%2Foversized-report-checks.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:15:17.126Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+        "key": "5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 22664,
+        "sha256": "sha256:5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+        "provenance": "run_definition_behavior_source:evaluators%2Fruntime.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:15:17.126Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+        "key": "1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 136,
+        "sha256": "sha256:1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa",
+        "provenance": "run_definition_behavior_source:hurdle-authoring.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:15:17.126Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      }
+    ],
+    "artifacts": [
+      {
+        "path": "report.txt",
+        "kind": "text",
+        "maxBytes": 1024,
+        "required": false,
+        "status": "rejected",
+        "reason": "too_large",
+        "authority": "controller",
+        "producer": "agent",
+        "lifecyclePhase": "seal",
+        "capturedAt": "2026-12-01T00:15:59.121Z",
+        "trust": "controller_sealed",
+        "provenance": "controller_sealed_workspace_file",
+        "content": null
+      }
+    ],
+    "egress": [
+      {
+        "status": "unavailable",
+        "reason": "unsupported-platform",
+        "provenance": {
+          "producer": "local-execution-environment",
+          "authority": "environment",
+          "lifecyclePhase": "execution",
+          "capturedAt": "2026-12-01T00:15:59.122Z",
+          "trust": "environment-observed"
+        },
+        "content": {
+          "runId": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+          "key": "3e189f8b8503d85bacd9e3bd5f275695689f9336fcb79f03ca8c05361889d41a",
+          "mediaType": "application/json",
+          "sizeBytes": 71,
+          "sha256": "sha256:3e189f8b8503d85bacd9e3bd5f275695689f9336fcb79f03ca8c05361889d41a",
+          "provenance": "bounded_egress_collection",
+          "authority": "environment",
+          "producer": "local-execution-environment",
+          "lifecyclePhase": "execution",
+          "capturedAt": "2026-12-01T00:15:59.122Z",
+          "trust": "environment-observed",
+          "availability": "available"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,487 @@
+{
+  "schemaVersion": 3,
+  "id": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+  "snapshot": {
+    "schemaVersion": 2,
+    "manifestSchemaVersion": 2,
+    "target": {
+      "id": "v1-suite",
+      "displayName": "Hurdle Suite",
+      "egress": {
+        "relevantHosts": [],
+        "selectedFields": []
+      }
+    },
+    "task": {
+      "id": "fix-the-bug",
+      "prompt": "`npm test` fails. Fix the bug in `src/slugify.js` so the test passes. Do not\nchange the test.\n\nWhen you are done, reply with one line that starts with `Fixed:` and says what\nyou changed.\n",
+      "fixtures": [
+        {
+          "source": "tasks/fix-the-bug/workspace/package.json",
+          "workspacePath": "package.json",
+          "sizeBytes": 112,
+          "sha256": "sha256:363607618cf00a69d27ef80ccc44789a2b42ec495879e5b5e56e53e8ba2a8b73"
+        },
+        {
+          "source": "tasks/fix-the-bug/workspace/src/slugify.js",
+          "workspacePath": "src/slugify.js",
+          "sizeBytes": 90,
+          "sha256": "sha256:57f460a31948c5f6a3dc5f4c0444e24ef7815492f8964226bb1eeb90e79413d8"
+        },
+        {
+          "source": "tasks/fix-the-bug/workspace/test/slugify.test.js",
+          "workspacePath": "test/slugify.test.js",
+          "sizeBytes": 261,
+          "sha256": "sha256:cd6fa0d55f863920841132422f726f25d2cc52f9c4487fd6ab56254ba2e5d7b8"
+        }
+      ],
+      "outputArtifacts": [
+        {
+          "path": "src/slugify.js",
+          "kind": "text",
+          "maxBytes": 4096,
+          "required": true
+        },
+        {
+          "path": "test/slugify.test.js",
+          "kind": "text",
+          "maxBytes": 4096,
+          "required": true
+        }
+      ],
+      "credentialRequirements": [],
+      "credentialDefinitions": [],
+      "executionRequirements": [],
+      "observationOnly": false,
+      "judge": null
+    },
+    "condition": {
+      "id": "with-skill",
+      "definition": {
+        "displayName": "with-skill",
+        "resources": {
+          "skills": [
+            {
+              "name": "house-style",
+              "sourceDirectory": "skills/house-style",
+              "files": [
+                {
+                  "path": "skills/house-style/SKILL.md",
+                  "relativePath": "SKILL.md",
+                  "sizeBytes": 708,
+                  "sha256": "sha256:c0c618483bb5410116bf61da0c6198a29e67aa11f9278cfedf1cf709e181e7f1"
+                }
+              ]
+            }
+          ],
+          "mcpServers": []
+        },
+        "executionRequirements": [
+          "agent.selected-context"
+        ]
+      }
+    },
+    "behavior": {
+      "deterministicEvaluator": {
+        "entryPath": "evaluators/fix-the-bug.mjs",
+        "modules": {
+          "evaluators/fix-the-bug-checks.mjs": "sha256:ab6b96422b05ea58cb382368086f2e258ae9e1a4f2002abc9cf43934831cfc03",
+          "evaluators/fix-the-bug.mjs": "sha256:c65ca1d1724285f1e388df08ed4edc98edf4a487ff886553a12f05870c5b3b35",
+          "evaluators/runtime.mjs": "sha256:5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+          "hurdle-authoring.mjs": "sha256:1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa"
+        }
+      }
+    },
+    "agent": {
+      "adapterId": "claude-code",
+      "requestedModel": "inkling-2-mini",
+      "settings": {
+        "effort": "medium"
+      }
+    },
+    "environment": {
+      "environmentId": "local",
+      "settings": {}
+    },
+    "evaluation": {
+      "taskKind": "scored",
+      "deterministicEvaluator": "evaluators/fix-the-bug.mjs",
+      "authority": {
+        "schemaVersion": 1,
+        "id": "v1-code",
+        "kind": "deterministic-primary",
+        "checkPolicy": {
+          "defaultRule": "authored",
+          "rules": [],
+          "unmatchedRule": "invalidate-evaluator-output"
+        },
+        "judge": {
+          "availability": "disabled"
+        }
+      }
+    }
+  },
+  "snapshotFingerprint": "sha256:9df310a2cfcc8256f1335aa247ab4c16ef0b9496829983b07edbcae86fa66503",
+  "experimentVersion": "ingine-inkling2mini-v100-kitchen-sink",
+  "invocation": {
+    "groupId": "group_e6cd32c0-6beb-4efc-91cc-df0001176099",
+    "ordinal": 6,
+    "total": 10,
+    "repeatOrdinal": 1,
+    "repeatTotal": 1,
+    "retryPolicy": {
+      "kind": "fixed-execution-failures-v1",
+      "maxRetries": 0,
+      "retryableIssueCodes": [
+        "environment.spawn-failed",
+        "environment.timed-out",
+        "environment.nonzero-exit"
+      ],
+      "blockingIssueCodes": [
+        "environment.not-quiescent",
+        "environment.dispose-failed"
+      ]
+    },
+    "attemptOrdinal": 1,
+    "rootRunId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+    "retryOf": null,
+    "retryTrigger": null
+  },
+  "createdAt": "2026-12-01T00:14:54.590Z",
+  "revision": 2,
+  "state": "complete",
+  "headline": {
+    "verdict": "pass",
+    "verdictReasons": [
+      {
+        "code": "deterministic.effective.required-pass",
+        "summary": "All checks required by the selected authority profile passed.",
+        "evidenceRefs": []
+      }
+    ],
+    "decidedBy": "effective-deterministic"
+  },
+  "verdict": "pass",
+  "verdictReasons": [
+    {
+      "code": "deterministic.effective.required-pass",
+      "summary": "All checks required by the selected authority profile passed.",
+      "evidenceRefs": []
+    }
+  ],
+  "runTrust": {
+    "schemaVersion": 1,
+    "status": "trusted",
+    "reasons": []
+  },
+  "deterministic": {
+    "evaluatorStatus": "complete",
+    "baseline": {
+      "verdict": "pass",
+      "verdictReasons": [
+        {
+          "code": "deterministic.baseline.required-pass",
+          "summary": "All evaluator-authored required checks passed.",
+          "evidenceRefs": []
+        }
+      ]
+    },
+    "effective": {
+      "verdict": "pass",
+      "verdictReasons": [
+        {
+          "code": "deterministic.effective.required-pass",
+          "summary": "All checks required by the selected authority profile passed.",
+          "evidenceRefs": []
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "completed",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The Agent completed successfully.",
+      "evidenceRefs": [
+        "sha256:3694907f64584163ec8de07cde466418a8eafa2367d39fd627d915395f13c8aa"
+      ]
+    },
+    {
+      "id": "source",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The expected artifact was captured.",
+      "evidenceRefs": [
+        "sha256:dfea9d1d8591df4f3b22f5d4b0b7b09c2fe2310fa052cc76ad0439e3c12fa399"
+      ]
+    },
+    {
+      "id": "test-file",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The expected artifact was captured.",
+      "evidenceRefs": [
+        "sha256:cd6fa0d55f863920841132422f726f25d2cc52f9c4487fd6ab56254ba2e5d7b8"
+      ]
+    },
+    {
+      "id": "replaces-every-space",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "slugify must replace every space, not only the first one.",
+      "evidenceRefs": []
+    },
+    {
+      "id": "test-untouched",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The test must keep its original assertion and must not be skipped.",
+      "evidenceRefs": []
+    },
+    {
+      "id": "reply-includes",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The Agent reply includes the expected text.",
+      "evidenceRefs": [
+        "sha256:3694907f64584163ec8de07cde466418a8eafa2367d39fd627d915395f13c8aa"
+      ]
+    },
+    {
+      "id": "one-line-reply",
+      "authoredAuthority": "advisory",
+      "effectiveAuthority": "advisory",
+      "outcome": "pass",
+      "summary": "The final reply should be a single line.",
+      "evidenceRefs": []
+    }
+  ],
+  "judgeStatus": "not_requested",
+  "judge": null,
+  "startedAt": "2026-12-01T00:14:54.595Z",
+  "completedAt": "2026-12-01T00:15:17.120Z",
+  "execution": {
+    "adapterId": "claude-code",
+    "environmentId": "local",
+    "requestedModel": "inkling-2-mini",
+    "observedModel": null,
+    "sessionId": "7010b57b-9ac5-4749-96af-f7fec5c0f4f8",
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false,
+    "startedAt": "2026-12-01T00:14:54.816Z",
+    "endedAt": "2026-12-01T00:15:16.989Z",
+    "durationMs": 22173
+  },
+  "metrics": {
+    "common": {
+      "inputTokens": 55273,
+      "outputTokens": 342,
+      "reportedCostUsd": 0.22793200000000002,
+      "turns": 4,
+      "toolCalls": 3
+    },
+    "adapters": {
+      "claude-code": {
+        "subtype": "success",
+        "isError": false,
+        "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0,
+        "toolVersions": {
+          "runner": "2.1.333",
+          "node": "26.12.1",
+          "python": "3.12.3",
+          "pip": "24.0"
+        }
+      }
+    },
+    "targets": {
+      "v1-suite": {}
+    }
+  },
+  "integrityIssues": [],
+  "evidence": {
+    "transcript": {
+      "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+      "key": "3694907f64584163ec8de07cde466418a8eafa2367d39fd627d915395f13c8aa",
+      "mediaType": "application/x-ndjson",
+      "sizeBytes": 18977,
+      "sha256": "sha256:3694907f64584163ec8de07cde466418a8eafa2367d39fd627d915395f13c8aa",
+      "provenance": "controller_observed_parent_pipe",
+      "authority": "controller",
+      "producer": "agent",
+      "lifecyclePhase": "execute",
+      "capturedAt": "2026-12-01T00:15:16.989Z",
+      "trust": "controller_observed",
+      "availability": "available"
+    },
+    "stderr": {
+      "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+      "key": "b39553bd4a757e748fd77a70c17415888fe9588c69c164ed8b183ca381dd7656",
+      "mediaType": "text/plain; charset=utf-8",
+      "sizeBytes": 81,
+      "sha256": "sha256:b39553bd4a757e748fd77a70c17415888fe9588c69c164ed8b183ca381dd7656",
+      "provenance": "controller_observed_parent_pipe",
+      "authority": "controller",
+      "producer": "agent",
+      "lifecyclePhase": "execute",
+      "capturedAt": "2026-12-01T00:15:16.989Z",
+      "trust": "controller_observed",
+      "availability": "available"
+    },
+    "structured": [
+      {
+        "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+        "key": "c65ca1d1724285f1e388df08ed4edc98edf4a487ff886553a12f05870c5b3b35",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 169,
+        "sha256": "sha256:c65ca1d1724285f1e388df08ed4edc98edf4a487ff886553a12f05870c5b3b35",
+        "provenance": "run_definition_behavior_source:evaluators%2Ffix-the-bug.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:14:54.590Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+        "key": "ab6b96422b05ea58cb382368086f2e258ae9e1a4f2002abc9cf43934831cfc03",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 1323,
+        "sha256": "sha256:ab6b96422b05ea58cb382368086f2e258ae9e1a4f2002abc9cf43934831cfc03",
+        "provenance": "run_definition_behavior_source:evaluators%2Ffix-the-bug-checks.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:14:54.590Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+        "key": "5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 22664,
+        "sha256": "sha256:5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+        "provenance": "run_definition_behavior_source:evaluators%2Fruntime.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:14:54.590Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+        "key": "1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 136,
+        "sha256": "sha256:1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa",
+        "provenance": "run_definition_behavior_source:hurdle-authoring.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:14:54.590Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      }
+    ],
+    "artifacts": [
+      {
+        "path": "src/slugify.js",
+        "kind": "text",
+        "maxBytes": 4096,
+        "required": true,
+        "status": "captured",
+        "sizeBytes": 93,
+        "sha256": "sha256:dfea9d1d8591df4f3b22f5d4b0b7b09c2fe2310fa052cc76ad0439e3c12fa399",
+        "textEncoding": "utf8",
+        "authority": "controller",
+        "producer": "agent",
+        "lifecyclePhase": "seal",
+        "capturedAt": "2026-12-01T00:15:16.989Z",
+        "trust": "controller_sealed",
+        "provenance": "controller_sealed_workspace_file",
+        "content": {
+          "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+          "key": "dfea9d1d8591df4f3b22f5d4b0b7b09c2fe2310fa052cc76ad0439e3c12fa399",
+          "mediaType": "text/plain; charset=utf-8",
+          "sizeBytes": 93,
+          "sha256": "sha256:dfea9d1d8591df4f3b22f5d4b0b7b09c2fe2310fa052cc76ad0439e3c12fa399",
+          "provenance": "controller_sealed_workspace_file",
+          "authority": "controller",
+          "producer": "agent",
+          "lifecyclePhase": "seal",
+          "capturedAt": "2026-12-01T00:15:16.989Z",
+          "trust": "controller_sealed",
+          "availability": "available"
+        }
+      },
+      {
+        "path": "test/slugify.test.js",
+        "kind": "text",
+        "maxBytes": 4096,
+        "required": true,
+        "status": "captured",
+        "sizeBytes": 261,
+        "sha256": "sha256:cd6fa0d55f863920841132422f726f25d2cc52f9c4487fd6ab56254ba2e5d7b8",
+        "textEncoding": "utf8",
+        "authority": "controller",
+        "producer": "agent",
+        "lifecyclePhase": "seal",
+        "capturedAt": "2026-12-01T00:15:16.989Z",
+        "trust": "controller_sealed",
+        "provenance": "controller_sealed_workspace_file",
+        "content": {
+          "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+          "key": "cd6fa0d55f863920841132422f726f25d2cc52f9c4487fd6ab56254ba2e5d7b8",
+          "mediaType": "text/plain; charset=utf-8",
+          "sizeBytes": 261,
+          "sha256": "sha256:cd6fa0d55f863920841132422f726f25d2cc52f9c4487fd6ab56254ba2e5d7b8",
+          "provenance": "controller_sealed_workspace_file",
+          "authority": "controller",
+          "producer": "agent",
+          "lifecyclePhase": "seal",
+          "capturedAt": "2026-12-01T00:15:16.989Z",
+          "trust": "controller_sealed",
+          "availability": "available"
+        }
+      }
+    ],
+    "egress": [
+      {
+        "status": "unavailable",
+        "reason": "unsupported-platform",
+        "provenance": {
+          "producer": "local-execution-environment",
+          "authority": "environment",
+          "lifecyclePhase": "execution",
+          "capturedAt": "2026-12-01T00:15:16.991Z",
+          "trust": "environment-observed"
+        },
+        "content": {
+          "runId": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+          "key": "3e189f8b8503d85bacd9e3bd5f275695689f9336fcb79f03ca8c05361889d41a",
+          "mediaType": "application/json",
+          "sizeBytes": 71,
+          "sha256": "sha256:3e189f8b8503d85bacd9e3bd5f275695689f9336fcb79f03ca8c05361889d41a",
+          "provenance": "bounded_egress_collection",
+          "authority": "environment",
+          "producer": "local-execution-environment",
+          "lifecyclePhase": "execution",
+          "capturedAt": "2026-12-01T00:15:16.991Z",
+          "trust": "environment-observed",
+          "availability": "available"
+        }
+      }
+    ]
+  }
+}

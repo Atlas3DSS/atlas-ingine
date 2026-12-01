@@ -30,9 +30,9 @@ struct SamplerRng {
 };
 
 struct BannedTokens {
-  static constexpr int kMax = 4;
+  static constexpr int kMax = 16;
   int count = 0;
-  std::int32_t ids[kMax] = {-1, -1, -1, -1};
+  std::int32_t ids[kMax] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 };
 
 struct SamplingParams {
