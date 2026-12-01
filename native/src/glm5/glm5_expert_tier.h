@@ -119,7 +119,7 @@ class Glm5ExpertTierManager {
   void sync_all_slot_readers() noexcept;
   void destroy_slot_events() noexcept;
   void ensure_slice_ptr_buffers(std::size_t count);
-  void ensure_group_buffers(int T, int k_used, int n_expert, int H);
+  void ensure_group_buffers(int T, int k_used, int n_expert, int H, cudaStream_t compute_stream);
   std::uint64_t release_group_buffers();
 
   Glm5Config cfg_;

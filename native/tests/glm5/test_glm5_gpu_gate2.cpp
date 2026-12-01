@@ -1874,6 +1874,7 @@ int main(int argc, char** argv) {
       cudaFree(dmstok); cudaFree(dmsti);
 
       // 2H.4: forward_chunk_no_logits + forward_chunk_last_logits matches single-chunk forward_chunk_last_logits bitwise
+      // (both unequal 2-chunk split and pre-warmed 4x equal-size multi-chunk split with zero scratch realloc)
       backend_hot.runner().reset();
       const std::vector<float> one_shot_logits = backend_hot.runner().forward_chunk_last_logits(long_toks);
       backend_hot.runner().reset();
@@ -1882,6 +1883,19 @@ int main(int argc, char** argv) {
           backend_hot.runner().forward_chunk_last_logits(std::span<const std::int32_t>(long_toks).subspan(5));
       check(bitwise_equal_f32(one_shot_logits, split_logits),
             "Phase-3 forward_chunk_no_logits intermediate prefill matches single-chunk logits bitwise");
+
+      backend_hot.runner().reset();
+      const auto res_before_warm = backend_hot.residency_report();
+      const auto long_span = std::span<const std::int32_t>(long_toks);
+      backend_hot.runner().forward_chunk_no_logits(long_span.subspan(0, 3));
+      backend_hot.runner().forward_chunk_no_logits(long_span.subspan(3, 3));
+      backend_hot.runner().forward_chunk_no_logits(long_span.subspan(6, 3));
+      const std::vector<float> warm_4chunk_logits =
+          backend_hot.runner().forward_chunk_last_logits(long_span.subspan(9, 3));
+      const auto res_after_warm = backend_hot.residency_report();
+      check(bitwise_equal_f32(one_shot_logits, warm_4chunk_logits) &&
+                res_after_warm.cache_device_bytes == res_before_warm.cache_device_bytes,
+            "Phase-3 warm 4-chunk forward_chunk_no_logits (zero scratch realloc) matches one-shot bitwise");
     }
 
     // 2E: In-place mutation fail-closed on runtime backend

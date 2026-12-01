@@ -686,7 +686,9 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(std::span<const std::int32
     if (trace != nullptr) trace->int_seams[key] = download_i32(buf, count, stream_);
   };
 
-  d_tokens_.copy_from_host(tokens.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t));
+  check_cuda_call(cudaMemcpyAsync(d_tokens_.p, tokens.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice, stream_),
+                  "cudaMemcpyAsync d_tokens");
   if (!quantized_weights_ || token_embd_.type_id == 0u) {
     glm5_cuda_embed_hc_init(static_cast<const float*>(token_embd_.buf.p),
                             static_cast<const std::int32_t*>(d_tokens_.p), static_cast<float*>(d_R_a_.p), T, hc, H,

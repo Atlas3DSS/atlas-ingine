@@ -107,7 +107,7 @@ struct BlockDecoder<1u> {
   static constexpr bool kIsGeneric = false;
   static constexpr std::uint32_t kBlkElems = 1;
   struct State {};
-  static __device__ __forceinline__ float decode_elem(const std::uint8_t* row_ptr, int col) {
+  static __device__ __forceinline__ float decode_elem(const std::uint8_t* row_ptr, std::uint64_t col) {
     return quant_detail::fp16_to_f32(quant_detail::u16_le(row_ptr + static_cast<std::size_t>(col) * 2u));
   }
 };
@@ -118,7 +118,7 @@ struct BlockDecoder<30u> {
   static constexpr bool kIsGeneric = false;
   static constexpr std::uint32_t kBlkElems = 1;
   struct State {};
-  static __device__ __forceinline__ float decode_elem(const std::uint8_t* row_ptr, int col) {
+  static __device__ __forceinline__ float decode_elem(const std::uint8_t* row_ptr, std::uint64_t col) {
     return quant_detail::bf16_to_f32(quant_detail::u16_le(row_ptr + static_cast<std::size_t>(col) * 2u));
   }
 };
@@ -129,8 +129,8 @@ struct BlockDecoder<0u> {
   static constexpr bool kIsGeneric = false;
   static constexpr std::uint32_t kBlkElems = 1;
   struct State {};
-  static __device__ __forceinline__ float decode_elem(const std::uint8_t* row_ptr, int col) {
-    return reinterpret_cast<const float*>(row_ptr)[col];
+  static __device__ __forceinline__ float decode_elem(const std::uint8_t* row_ptr, std::uint64_t col) {
+    return reinterpret_cast<const float*>(row_ptr)[static_cast<std::size_t>(col)];
   }
 };
 
@@ -687,7 +687,7 @@ __global__ void dequant_elemwise_typed_kernel(const std::uint8_t* __restrict__ s
                                               std::uint64_t n_elems) {
   const std::uint64_t idx = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (idx >= n_elems) return;
-  dst[idx] = BlockDecoder<TypeId>::decode_elem(src, static_cast<int>(idx));
+  dst[idx] = BlockDecoder<TypeId>::decode_elem(src, idx);
 }
 
 __global__ void embed_hc_init_quant_kernel(std::uint32_t type_id, const std::uint8_t* __restrict__ emb,

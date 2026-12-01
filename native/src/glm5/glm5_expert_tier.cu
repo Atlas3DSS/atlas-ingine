@@ -328,9 +328,13 @@ void Glm5ExpertTierManager::ensure_slice_ptr_buffers(std::size_t count) {
   d_slice_down_ptrs_ = ingine::DeviceBuffer(bytes);
 }
 
-void Glm5ExpertTierManager::ensure_group_buffers(int T, int k_used, int n_expert, int H) {
+void Glm5ExpertTierManager::ensure_group_buffers(int T, int k_used, int n_expert, int H,
+                                                 cudaStream_t compute_stream) {
   const int max_tiles = glm5_cuda_moe_group_max_tiles(T, k_used, n_expert, kGlm5MoeGroupTileT);
   if (T <= group_T_cap_ && max_tiles <= group_max_tiles_cap_ && d_group_total_tiles_.p != nullptr) return;
+  if (d_group_total_tiles_.p != nullptr) {
+    check_cuda(cudaStreamSynchronize(compute_stream), "Glm5ExpertTierManager::ensure_group_buffers sync");
+  }
   group_T_cap_ = std::max(group_T_cap_, T);
   group_max_tiles_cap_ = std::max(group_max_tiles_cap_, max_tiles);
   const std::size_t n_slots = static_cast<std::size_t>(group_T_cap_) * static_cast<std::size_t>(k_used);
@@ -434,7 +438,7 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
 
   if (lay.all_hot) {
     if (T > 1 && cfg_.n_expert <= kGlm5MoeGroupMaxExperts) {
-      ensure_group_buffers(T, k_used, cfg_.n_expert, H);
+      ensure_group_buffers(T, k_used, cfg_.n_expert, H, compute_stream);
       const int max_tiles = glm5_cuda_moe_group_max_tiles(T, k_used, cfg_.n_expert, kGlm5MoeGroupTileT);
       glm5_cuda_moe_group_tokens(
           d_topk_ids, T, k_used, cfg_.n_expert, kGlm5MoeGroupTileT, static_cast<std::int32_t*>(d_group_tiles_.p),
@@ -675,6 +679,8 @@ Glm5ExpertTierStats Glm5ExpertTierManager::stats() const noexcept {
   for (const auto& lay : layers_) {
     ptr_bytes += lay.d_all_hot_gate_ptrs.bytes + lay.d_all_hot_up_ptrs.bytes + lay.d_all_hot_down_ptrs.bytes;
   }
+  ptr_bytes += d_group_tiles_.bytes + d_group_total_tiles_.bytes + d_sorted_tok_.bytes + d_sorted_ti_.bytes +
+               d_moe_down_slots_.bytes;
   s.ptr_table_vram_bytes = ptr_bytes;
   s.warm_host_bytes = warm_region_.size();
   s.bounce_host_bytes = bounce_.valid() ? (static_cast<std::uint64_t>(bounce_.num_slots()) * bounce_.slot_bytes()) : 0;
