@@ -317,7 +317,7 @@ struct PageRetrievalHit {
   double raw_query_score = 0.0;
   double final_score = 0.0;
   bool suppressed = false;
-  int hop_pass = 1;  // 1 = direct retrieval, 2 = v3 general rare-IDF bridge expansion
+  int hop_pass = 1;  // 1 = direct retrieval, 2 = v3 general rare-IDF bridge expansion, 3 = continuation halo
 };
 
 // Strictly causal, domain-agnostic v3 retrieval options (defaults reproduce exact v2 behavior).
@@ -330,6 +330,20 @@ struct RetrievalOptions {
   int max_posting_df = 512;          // inverted posting list df cap (prevents stopword bloat at 100K+ pages)
   bool use_head_weights = false;     // CompilerKV-inspired (arXiv:2602.08686) O(1) [8][8] retrieval-head table
   std::array<float, kNumFullVisits * kKvHeads> head_weights{};  // normalized to sum 1.0 when enabled
+  // v3 rare-IDF selectivity, score-knee pruning, and contiguous continuation halo (neutral defaults preserve v2):
+  bool inverse_sqrt_df_selectivity = false;  // rare-term selectivity w = idf / sqrt(df) when idf_df_power == 0
+  double idf_df_power = 0.0;                 // w = idf / df^p (0 => plain idf; 0.5 => idf/sqrt(df); 1.0 => idf/df)
+  double min_idf_ratio = 0.0;                // 0 => off; > 0 => drop primary/bridge hits below ratio * peak_idf
+  int continuation_halo_pages = 0;           // 0 => off; n => append up to n contiguous successor pages (hop_pass=3)
+  int max_rehydrate_pages = 0;               // 0 => top_k * (1 + continuation_halo_pages); > 0 => hard cap on returned pages
+};
+
+struct RetrievalStats {
+  bool used_coarse_shortlist = false;
+  std::size_t pages_total = 0;
+  std::size_t candidates_scored = 0;
+  int primary_hits = 0;
+  int continuation_hits = 0;
 };
 
 // Checks that `spill_path` can hold a Tier-3 spill file: creates it if absent, writes and reads back one block
@@ -398,7 +412,12 @@ class DeepMetalRamStore {
   std::vector<PageRetrievalHit> retrieve_top_k_v3(
       const std::array<std::vector<float>, kNumFullVisits>& q_visits, int n_q_tokens, int top_k,
       bool skip_taboo_suppressed, const RetrievalOptions& opts,
-      const std::vector<std::int32_t>* query_token_ids = nullptr) const;
+      const std::vector<std::int32_t>* query_token_ids = nullptr,
+      RetrievalStats* out_stats = nullptr,
+      const std::vector<std::int64_t>* active_gap_next_starts = nullptr) const;
+
+  // O(1) lazy logical_start -> page_id lookup (carries zero retained heap until called or halo > 0).
+  int find_page_by_logical_start(std::int64_t logical_start) const noexcept;
 
   // Standard Okapi BM25 (k1=1.2, b=0.75) retrieval over parked text chunks (B2 matched-stream RAG baseline).
   std::vector<PageRetrievalHit> retrieve_bm25_top_k(const std::vector<std::int32_t>& query_token_ids, int top_k,
@@ -482,6 +501,9 @@ class DeepMetalRamStore {
   std::uint64_t total_sub_blocks_ = 0;
   std::vector<double> bg_k_sum_;     // [kNumFullVisits * kKvDim] streaming causal background K sum
   std::vector<double> bg_k_sq_sum_;  // [kNumFullVisits * kKvDim] streaming causal background K^2 sum
+  void sync_logical_start_index() const;
+  mutable std::unordered_map<std::int64_t, int> page_id_by_logical_start_;
+  mutable std::size_t logical_start_synced_ = 0;
   std::unordered_map<std::int32_t, std::uint32_t> token_df_;  // strictly causal document frequency across parked pages
   std::unordered_map<std::int32_t, std::vector<std::int32_t>> posting_list_;  // rare-token inverted index (df <= cap)
   std::vector<ParkedPageRecord> pages_;

@@ -16,6 +16,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -357,6 +358,97 @@ inline std::string validate_elastic_spill_flags(const std::string& nvme_spill_fi
     return "--ram-q4-cap-gib must be between 0 and 1048576 (got " + std::to_string(ram_q4_cap_gib) + ")";
   }
   return {};
+}
+
+// Arm3 v3 rare-IDF + two-hop + continuation-halo serving retrieval configuration.
+// Neutral defaults (all zero/false) keep flat Arm3 retrieval (rehydrate_top_k=8).
+// Setting `v3_preset=true` (--elastic-v3-preset) selects the Phase-B 10M 24/24 configuration
+// (rehydrate_top_k=4, rare-IDF idf/df power=1.0, min_idf_ratio=0.45, two-hop bridge pass1_k=3,
+// continuation_halo_pages=1, max_rehydrate_pages=8); any explicit field override takes precedence.
+inline constexpr int kElasticDefaultRehydrateTopK = 8;
+inline constexpr int kElasticV3PresetRehydrateTopK = 4;
+inline constexpr double kElasticV3PresetIdfDfPower = 1.0;
+inline constexpr double kElasticV3PresetMinIdfRatio = 0.45;
+inline constexpr int kElasticV3PresetTwoHopPass1K = 3;
+inline constexpr int kElasticV3PresetContinuationHaloPages = 1;
+inline constexpr int kElasticV3PresetMaxRehydratePages = 8;
+
+struct ElasticRetrievalConfig {
+  bool v3_preset = false;                      // --elastic-v3-preset (10M 24/24 Phase-B bundle)
+  bool rare_idf_selectivity = false;           // --v3-rare-idf-selectivity (idf/sqrt(df) when idf_df_power == 0)
+  std::optional<double> idf_df_power;          // unset => 0.0 flat or 1.0 preset; valid [0.0, 4.0]
+  std::optional<double> min_idf_ratio;         // unset => 0.0 flat or 0.45 preset; valid [0.0, 1.0]
+  bool two_hop_bridge = false;                 // --v3-two-hop-bridge
+  std::optional<int> two_hop_pass1_k;          // unset => 0 auto or 3 preset; valid [0, 64]
+  std::optional<int> continuation_halo_pages;  // unset => 0 off or 1 preset; valid [0, 8]
+  std::optional<int> max_rehydrate_pages;      // unset => 0 auto or 8 preset; valid [0, 64]
+  std::optional<int> rehydrate_top_k;          // unset => 8 flat or 4 preset; valid [1, 64]
+
+  bool any_set() const noexcept {
+    return v3_preset || rare_idf_selectivity || idf_df_power.has_value() || min_idf_ratio.has_value() ||
+           two_hop_bridge || two_hop_pass1_k.has_value() || continuation_halo_pages.has_value() ||
+           max_rehydrate_pages.has_value() || rehydrate_top_k.has_value();
+  }
+};
+
+struct ResolvedElasticRetrievalConfig {
+  bool rare_idf_selectivity = false;
+  double idf_df_power = 0.0;
+  double min_idf_ratio = 0.0;
+  bool two_hop_bridge = false;
+  int two_hop_pass1_k = 0;
+  int continuation_halo_pages = 0;
+  int max_rehydrate_pages = 0;
+  int rehydrate_top_k = kElasticDefaultRehydrateTopK;
+};
+
+inline std::string validate_elastic_retrieval_config(const ElasticRetrievalConfig& cfg) {
+  if (cfg.idf_df_power.has_value() &&
+      (!std::isfinite(*cfg.idf_df_power) || *cfg.idf_df_power < 0.0 || *cfg.idf_df_power > 4.0)) {
+    return "--v3-idf-df-power must be between 0.0 and 4.0";
+  }
+  if (cfg.min_idf_ratio.has_value() &&
+      (!std::isfinite(*cfg.min_idf_ratio) || *cfg.min_idf_ratio < 0.0 || *cfg.min_idf_ratio > 1.0)) {
+    return "--v3-min-idf-ratio must be between 0.0 and 1.0";
+  }
+  if (cfg.two_hop_pass1_k.has_value() && (*cfg.two_hop_pass1_k < 0 || *cfg.two_hop_pass1_k > 64)) {
+    return "--v3-two-hop-pass1-k must be between 0 and 64 (got " + std::to_string(*cfg.two_hop_pass1_k) + ")";
+  }
+  if (cfg.continuation_halo_pages.has_value() &&
+      (*cfg.continuation_halo_pages < 0 || *cfg.continuation_halo_pages > 8)) {
+    return "--continuation-halo-pages must be between 0 and 8 (got " +
+           std::to_string(*cfg.continuation_halo_pages) + ")";
+  }
+  if (cfg.max_rehydrate_pages.has_value() && (*cfg.max_rehydrate_pages < 0 || *cfg.max_rehydrate_pages > 64)) {
+    return "--max-rehydrate-pages must be between 0 and 64 (got " + std::to_string(*cfg.max_rehydrate_pages) + ")";
+  }
+  if (cfg.rehydrate_top_k.has_value() && (*cfg.rehydrate_top_k < 1 || *cfg.rehydrate_top_k > 64)) {
+    return "--rehydrate-top-k must be between 1 and 64 (got " + std::to_string(*cfg.rehydrate_top_k) + ")";
+  }
+  return {};
+}
+
+inline ResolvedElasticRetrievalConfig resolve_elastic_retrieval_config(const ElasticRetrievalConfig& cfg) noexcept {
+  ResolvedElasticRetrievalConfig out;
+  if (cfg.v3_preset) {
+    out.rare_idf_selectivity = true;
+    out.idf_df_power = kElasticV3PresetIdfDfPower;
+    out.min_idf_ratio = kElasticV3PresetMinIdfRatio;
+    out.two_hop_bridge = true;
+    out.two_hop_pass1_k = kElasticV3PresetTwoHopPass1K;
+    out.continuation_halo_pages = kElasticV3PresetContinuationHaloPages;
+    out.max_rehydrate_pages = kElasticV3PresetMaxRehydratePages;
+    out.rehydrate_top_k = kElasticV3PresetRehydrateTopK;
+  }
+  if (cfg.rare_idf_selectivity) out.rare_idf_selectivity = true;
+  if (cfg.idf_df_power.has_value()) out.idf_df_power = *cfg.idf_df_power;
+  if (cfg.min_idf_ratio.has_value()) out.min_idf_ratio = *cfg.min_idf_ratio;
+  if (cfg.two_hop_bridge) out.two_hop_bridge = true;
+  if (cfg.two_hop_pass1_k.has_value()) out.two_hop_pass1_k = *cfg.two_hop_pass1_k;
+  if (cfg.continuation_halo_pages.has_value()) out.continuation_halo_pages = *cfg.continuation_halo_pages;
+  if (cfg.max_rehydrate_pages.has_value()) out.max_rehydrate_pages = *cfg.max_rehydrate_pages;
+  if (cfg.rehydrate_top_k.has_value()) out.rehydrate_top_k = *cfg.rehydrate_top_k;
+  return out;
 }
 
 inline std::string validate_elastic_q_tail_tokens(bool given, int q_tail_tokens) {

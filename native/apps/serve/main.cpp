@@ -122,6 +122,9 @@ int main(int argc, char** argv) {
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
   int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
   int vram_max_tokens = 0, vram_target_tokens = 0, ram_q4_cap_gib = 0, elastic_q_tail = 0;
+  bool elastic_v3_preset = false, v3_rare_idf_selectivity = false, v3_two_hop_bridge = false;
+  double v3_idf_df_power = 0.0, v3_min_idf_ratio = 0.0;
+  int v3_two_hop_pass1_k = 0, continuation_halo_pages = 0, max_rehydrate_pages = 0, rehydrate_top_k = 0;
   std::string nvme_spill_file;
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
   bool engine = false, fake = false, dense_fp8 = false, dense_q4 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false,
@@ -182,6 +185,35 @@ int main(int argc, char** argv) {
             "Arm3 elastic KV: trailing query-tail probe tokens for cold-page retrieval (default 24; 1..256; "
             "also overrideable via INGINE_ELASTIC_Q_TAIL)",
             &elastic_q_tail);
+  ap.flag("--elastic-v3-preset",
+          "Arm3 elastic KV: enable the 10M 24/24 Phase-B v3 retrieval bundle (rehydrate-top-k=4, "
+          "idf-df-power=1.0, min-idf-ratio=0.45, two-hop-bridge pass1-k=3, continuation-halo-pages=1, "
+          "max-rehydrate-pages=8); individual --v3-* flags override preset values",
+          &elastic_v3_preset);
+  ap.flag("--v3-rare-idf-selectivity",
+          "Arm3 elastic KV: weight query/bridge tokens by idf/sqrt(df) (when --v3-idf-df-power is 0)",
+          &v3_rare_idf_selectivity);
+  ap.option("--v3-idf-df-power", "",
+            "Arm3 elastic KV: rare-IDF selectivity exponent p in idf / df^p (default 0.0; 1.0 => idf/df; 0.0..4.0)",
+            &v3_idf_df_power);
+  ap.option("--v3-min-idf-ratio", "",
+            "Arm3 elastic KV: score-knee distractor pruning floor ratio * peak_idf (default 0.0 off; 0.0..1.0)",
+            &v3_min_idf_ratio);
+  ap.flag("--v3-two-hop-bridge",
+          "Arm3 elastic KV: enable Pass-2 rare-IDF bridge expansion from Pass-1 pages",
+          &v3_two_hop_bridge);
+  ap.option("--v3-two-hop-pass1-k", "",
+            "Arm3 elastic KV: number of Pass-1 pages kept before Pass-2 bridge expansion (default 0 auto; 0..64)",
+            &v3_two_hop_pass1_k);
+  ap.option("--continuation-halo-pages", "",
+            "Arm3 elastic KV: append up to N contiguous successor pages per primary/bridge hit (default 0 off; 0..8)",
+            &continuation_halo_pages);
+  ap.option("--max-rehydrate-pages", "",
+            "Arm3 elastic KV: hard cap on total rehydrated pages including continuation halo (default 0 auto; 0..64)",
+            &max_rehydrate_pages);
+  ap.option("--rehydrate-top-k", "",
+            "Arm3 elastic KV: primary+bridge top-K cold pages rehydrated before halo (default 8 flat, 4 preset; 1..64)",
+            &rehydrate_top_k);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (default 3072; use 512 on 12 GB GPUs for 262K ctx)",
             &prefill_chunk);
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
@@ -500,10 +532,22 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: --split-layer and --deep-split-layer must be >= 0\n";
     return 2;
   }
+  ingine::model::ElasticRetrievalConfig elastic_retrieval_cfg;
+  elastic_retrieval_cfg.v3_preset = elastic_v3_preset;
+  elastic_retrieval_cfg.rare_idf_selectivity = v3_rare_idf_selectivity;
+  if (ap.given("--v3-idf-df-power")) elastic_retrieval_cfg.idf_df_power = v3_idf_df_power;
+  if (ap.given("--v3-min-idf-ratio")) elastic_retrieval_cfg.min_idf_ratio = v3_min_idf_ratio;
+  elastic_retrieval_cfg.two_hop_bridge = v3_two_hop_bridge;
+  if (ap.given("--v3-two-hop-pass1-k")) elastic_retrieval_cfg.two_hop_pass1_k = v3_two_hop_pass1_k;
+  if (ap.given("--continuation-halo-pages")) elastic_retrieval_cfg.continuation_halo_pages = continuation_halo_pages;
+  if (ap.given("--max-rehydrate-pages")) elastic_retrieval_cfg.max_rehydrate_pages = max_rehydrate_pages;
+  if (ap.given("--rehydrate-top-k")) elastic_retrieval_cfg.rehydrate_top_k = rehydrate_top_k;
+
   const bool elastic_window_given = ap.given("--vram-max-tokens") || ap.given("--vram-target-tokens");
   const bool elastic_spill_given = ap.given("--nvme-spill-file") || ap.given("--ram-q4-cap-gib");
   const bool elastic_q_tail_given = ap.given("--elastic-q-tail");
-  if (elastic_window_given || elastic_spill_given || elastic_q_tail_given) {
+  const bool elastic_ret_given = elastic_retrieval_cfg.any_set();
+  if (elastic_window_given || elastic_spill_given || elastic_q_tail_given || elastic_ret_given) {
     std::string elastic_err = ingine::model::validate_elastic_window_values(
         ap.given("--vram-max-tokens"), vram_max_tokens, ap.given("--vram-target-tokens"), vram_target_tokens);
     if (elastic_err.empty()) {
@@ -513,9 +557,12 @@ int main(int argc, char** argv) {
     if (elastic_err.empty()) {
       elastic_err = ingine::model::validate_elastic_q_tail_tokens(elastic_q_tail_given, elastic_q_tail);
     }
+    if (elastic_err.empty()) {
+      elastic_err = ingine::model::validate_elastic_retrieval_config(elastic_retrieval_cfg);
+    }
     if (elastic_err.empty() && strict_dense) {
-      elastic_err = "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib/--elastic-q-tail tune "
-                    "the Arm3 elastic KV path and cannot be combined with --strict-dense";
+      elastic_err = "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib/--elastic-q-tail/"
+                    "--elastic-v3-preset/--v3-* tune the Arm3 elastic KV path and cannot be combined with --strict-dense";
     }
     if (!elastic_err.empty()) {
       std::cerr << "ingine-serve: error: " << elastic_err << "\n";
@@ -926,6 +973,7 @@ int main(int argc, char** argv) {
       options.elastic_nvme_spill_file = nvme_spill_file;
       options.elastic_ram_q4_cap_gib = ram_q4_cap_gib;
       options.elastic_q_tail_tokens = elastic_q_tail_given ? elastic_q_tail : 0;
+      options.elastic_retrieval = elastic_retrieval_cfg;
       options.deep_host_ram_budget_bytes = gib_to_bytes(deep_host_ram_gb);
       options.deep_vram_budget_bytes = gib_to_bytes(deep_vram_gb);
       options.deep_kv_reserve_bytes = gib_to_bytes(deep_kv_reserve_gb);

@@ -331,6 +331,8 @@ struct RuntimeOptions {
   int elastic_ram_q4_cap_gib = 0;
   // Arm3 trailing query-tail probe length in tokens (0 => default 24 or INGINE_ELASTIC_Q_TAIL; valid range 1..256).
   int elastic_q_tail_tokens = 0;
+  // Arm3 v3 rare-IDF + two-hop + continuation-halo retrieval options (neutral flat defaults; opt-in via --elastic-v3-preset or --v3-*).
+  ElasticRetrievalConfig elastic_retrieval;
   // Optional 3-tier placement caps & GGUF verification controls (DeepSeek-V4.1-Flash / GLM-5.3-Flash, #1030).
   std::uint64_t deep_host_ram_budget_bytes = 0;
   std::uint64_t deep_vram_budget_bytes = 0;

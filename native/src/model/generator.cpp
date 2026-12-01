@@ -323,15 +323,22 @@ ElasticKvTuning elastic_tuning_of(const RuntimeOptions& o) {
 const RuntimeOptions& checked_elastic_tuning(const RuntimeOptions& o) {
   const ElasticKvTuning tuning = elastic_tuning_of(o);
   const bool q_tail_given = (o.elastic_q_tail_tokens != 0);
-  if (tuning.vram_max_tokens == 0 && tuning.vram_target_tokens == 0 && !tuning.nvme_spill && !q_tail_given) return o;
+  const bool ret_given = o.elastic_retrieval.any_set();
+  if (tuning.vram_max_tokens == 0 && tuning.vram_target_tokens == 0 && !tuning.nvme_spill && !q_tail_given &&
+      !ret_given) {
+    return o;
+  }
   if (!elastic_kv_configured(o)) {
     throw std::invalid_argument(
-        "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--elastic-q-tail need the Arm3 elastic KV path, "
-        "which this configuration disables (--strict-dense, --kv-paged, --kv-q4, batching, multi-GPU, a non-default "
-        "KV cache mode or loop passes, or --max-ctx < " +
+        "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--elastic-q-tail/--elastic-v3-preset/--v3-* "
+        "need the Arm3 elastic KV path, which this configuration disables (--strict-dense, --kv-paged, --kv-q4, "
+        "batching, multi-GPU, a non-default KV cache mode or loop passes, or --max-ctx < " +
         std::to_string(kElasticKvMinDenseCtx) + ")");
   }
   if (std::string e = validate_elastic_q_tail_tokens(q_tail_given, o.elastic_q_tail_tokens); !e.empty()) {
+    throw std::invalid_argument(e);
+  }
+  if (std::string e = validate_elastic_retrieval_config(o.elastic_retrieval); !e.empty()) {
     throw std::invalid_argument(e);
   }
   if (std::string e = validate_elastic_window_for_dense_ctx(o.max_ctx, o.prefill_chunk, tuning); !e.empty()) {
@@ -2168,8 +2175,25 @@ class EngineGenerator final : public Generator {
 
     // Phase 2: Query-tail probe -> hybrid KV-centroid + rare-token-IDF Top-K CRC-verified rehydration.
     if (ram_store.page_count() > 0 && q_tail > 0) {
+      const ResolvedElasticRetrievalConfig ret_cfg = resolve_elastic_retrieval_config(options_.elastic_retrieval);
+      thermal1021::RetrievalOptions ret_opts;
+      ret_opts.inverse_sqrt_df_selectivity = ret_cfg.rare_idf_selectivity;
+      ret_opts.idf_df_power = ret_cfg.idf_df_power;
+      ret_opts.min_idf_ratio = ret_cfg.min_idf_ratio;
+      ret_opts.two_hop_bridge = ret_cfg.two_hop_bridge;
+      ret_opts.two_hop_pass1_k = ret_cfg.two_hop_pass1_k;
+      ret_opts.continuation_halo_pages = ret_cfg.continuation_halo_pages;
+      ret_opts.max_rehydrate_pages = ret_cfg.max_rehydrate_pages;
+
+      const int configured_top_k = (ret_cfg.rehydrate_top_k > 0) ? ret_cfg.rehydrate_top_k : cfg.rehydrate_top_k_pages;
+      const int desired_rehyd_pages =
+          (ret_opts.max_rehydrate_pages > 0)
+              ? ret_opts.max_rehydrate_pages
+              : ((ret_opts.continuation_halo_pages > 0)
+                     ? configured_top_k * (1 + ret_opts.continuation_halo_pages)
+                     : configured_top_k);
       const int desired_rehyd_toks =
-          std::min<int>(cfg.rehydrate_top_k_pages, int(ram_store.page_count())) * cfg.micro_page_tokens;
+          std::min<int>(desired_rehyd_pages, int(ram_store.page_count())) * cfg.micro_page_tokens;
       if (active_len + desired_rehyd_toks + q_tail + 64 > options_.max_ctx && active_len > cfg.vram_target_tokens) {
         if (compact_active_state_arm3(st, active_len, active_lpos, prompt, last_obs_q, cfg, ram_store, logical_pos,
                                       req_sha, model_sha)) {
@@ -2179,7 +2203,11 @@ class EngineGenerator final : public Generator {
       const int avail_rehyd_pages =
           std::max(0, (options_.max_ctx - active_len - q_tail - 64) / cfg.micro_page_tokens);
       const int top_k_pages =
-          std::min<int>(std::min<int>(cfg.rehydrate_top_k_pages, int(ram_store.page_count())), avail_rehyd_pages);
+          std::min<int>(std::min<int>(configured_top_k, int(ram_store.page_count())), avail_rehyd_pages);
+      if (ret_opts.continuation_halo_pages > 0) {
+        const int budget_cap = std::min<int>(desired_rehyd_pages, avail_rehyd_pages);
+        ret_opts.max_rehydrate_pages = std::max(top_k_pages, budget_cap);
+      }
       if (top_k_pages > 0) {
         prepare_images_for_span(body_end, q_tail);
         rt_.save_checkpoint(checkpoint_.p);
@@ -2210,9 +2238,81 @@ class EngineGenerator final : public Generator {
           const std::int32_t tid = prompt[std::size_t(body_end + i)];
           if (tid >= 0) q_ret_ids.push_back(tid);
         }
-        // Pure Arm3 retrieval (hybrid KV-centroid + causal token-IDF; no Repulsor path).
-        auto hits = ram_store.retrieve_top_k_v3(q_cap_f32, q_tail, top_k_pages, /*skip_taboo_suppressed=*/false,
-                                                thermal1021::RetrievalOptions{}, &q_ret_ids);
+
+        // Optional active-gap continuation seeds when continuation_halo_pages > 0: if a page still held in VRAM
+        // matches rare query tokens and its immediate logical successor was parked, seed its continuation chain.
+        std::vector<std::int64_t> active_gap_next_starts;
+        if (ret_opts.continuation_halo_pages > 0 && !q_ret_ids.empty() &&
+            int(active_lpos.size()) > cfg.n_sinks + cfg.recent_tail) {
+          std::vector<std::int32_t> uniq_q = q_ret_ids;
+          std::sort(uniq_q.begin(), uniq_q.end());
+          uniq_q.erase(std::unique(uniq_q.begin(), uniq_q.end()), uniq_q.end());
+          const int n_act = int(active_lpos.size());
+          struct ActiveGapSeg {
+            std::int64_t next_ls;
+            int seg0;
+            int seg1;
+          };
+          std::vector<ActiveGapSeg> gap_segs;
+          for (int ai = cfg.n_sinks; ai + 1 < n_act; ++ai) {
+            if (active_lpos[std::size_t(ai + 1)] > active_lpos[std::size_t(ai)] + 1) {
+              const std::int64_t next_ls = active_lpos[std::size_t(ai)] + 1;
+              if (ram_store.find_page_by_logical_start(next_ls) >= 0) {
+                const int seg0 = std::max(cfg.n_sinks, ai - cfg.micro_page_tokens + 1);
+                gap_segs.push_back({next_ls, seg0, ai + 1});
+              }
+            }
+          }
+          if (!gap_segs.empty()) {
+            const double df_pow = (ret_opts.idf_df_power > 0.0)
+                                      ? ret_opts.idf_df_power
+                                      : (ret_opts.inverse_sqrt_df_selectivity ? 0.5 : 0.0);
+            const double n_docs = double(ram_store.page_count()) + double(gap_segs.size());
+            std::vector<std::pair<std::int32_t, double>> q_weights;
+            double q_w_sum = 0.0;
+            for (std::int32_t tid : uniq_q) {
+              const std::uint32_t df = std::max<std::uint32_t>(1u, ram_store.token_doc_freq(tid));
+              const double base = std::log((1.0 + n_docs) / (1.0 + double(df)));
+              if (base <= 0.0) continue;
+              const double w = (df_pow <= 0.0) ? base
+                                               : ((df_pow == 0.5) ? (base / std::sqrt(double(df)))
+                                                                  : ((df_pow == 1.0) ? (base / double(df))
+                                                                                     : (base / std::pow(double(df), df_pow))));
+              q_weights.emplace_back(tid, w);
+              q_w_sum += w;
+            }
+            if (q_w_sum > 1e-12) {
+              const double min_seg_idf = (ret_opts.min_idf_ratio > 0.0) ? ret_opts.min_idf_ratio : 0.25;
+              std::vector<std::pair<double, std::int64_t>> scored_gaps;
+              for (const auto& gs : gap_segs) {
+                std::vector<std::int32_t> seg_tids;
+                seg_tids.reserve(std::size_t(gs.seg1 - gs.seg0));
+                for (int aj = gs.seg0; aj < gs.seg1; ++aj) {
+                  const std::int64_t lp = active_lpos[std::size_t(aj)];
+                  if (lp >= 0 && std::size_t(lp) < prompt.size()) seg_tids.push_back(prompt[std::size_t(lp)]);
+                }
+                std::sort(seg_tids.begin(), seg_tids.end());
+                seg_tids.erase(std::unique(seg_tids.begin(), seg_tids.end()), seg_tids.end());
+                double mw = 0.0;
+                for (const auto& [tid, w] : q_weights) {
+                  if (std::binary_search(seg_tids.begin(), seg_tids.end(), tid)) mw += w;
+                }
+                const double seg_idf = mw / q_w_sum;
+                if (seg_idf >= min_seg_idf) scored_gaps.emplace_back(seg_idf, gs.next_ls);
+              }
+              std::sort(scored_gaps.begin(), scored_gaps.end(),
+                        [](const auto& a, const auto& b) { return a.first > b.first; });
+              for (std::size_t gi = 0; gi < scored_gaps.size() && gi < 2; ++gi) {
+                active_gap_next_starts.push_back(scored_gaps[gi].second);
+              }
+            }
+          }
+        }
+
+        // Pure Arm3 retrieval (hybrid KV-centroid + causal token-IDF + optional v3 rare-IDF/two-hop/halo; no Repulsor).
+        auto hits = ram_store.retrieve_top_k_v3(
+            q_cap_f32, q_tail, top_k_pages, /*skip_taboo_suppressed=*/false, ret_opts, &q_ret_ids, nullptr,
+            active_gap_next_starts.empty() ? nullptr : &active_gap_next_starts);
         std::stable_sort(hits.begin(), hits.end(),
                          [](const thermal1021::PageRetrievalHit& a, const thermal1021::PageRetrievalHit& b) {
                            if (a.logical_start != b.logical_start) return a.logical_start < b.logical_start;
