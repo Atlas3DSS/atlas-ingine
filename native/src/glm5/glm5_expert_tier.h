@@ -119,6 +119,8 @@ class Glm5ExpertTierManager {
   void sync_all_slot_readers() noexcept;
   void destroy_slot_events() noexcept;
   void ensure_slice_ptr_buffers(std::size_t count);
+  void ensure_group_buffers(int T, int k_used, int n_expert, int H);
+  std::uint64_t release_group_buffers();
 
   Glm5Config cfg_;
   Glm5ExpertTierConfig tier_cfg_;
@@ -146,6 +148,14 @@ class Glm5ExpertTierManager {
   ingine::DeviceBuffer d_slice_gate_ptrs_;
   ingine::DeviceBuffer d_slice_up_ptrs_;
   ingine::DeviceBuffer d_slice_down_ptrs_;
+
+  int group_T_cap_ = 0;
+  int group_max_tiles_cap_ = 0;
+  ingine::DeviceBuffer d_group_tiles_;
+  ingine::DeviceBuffer d_group_total_tiles_;
+  ingine::DeviceBuffer d_sorted_tok_;
+  ingine::DeviceBuffer d_sorted_ti_;
+  ingine::DeviceBuffer d_moe_down_slots_;
 
   bool parked_ = false;
   std::uint64_t pin_gen_ = 0;

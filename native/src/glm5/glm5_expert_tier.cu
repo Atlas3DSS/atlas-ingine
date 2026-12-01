@@ -328,6 +328,32 @@ void Glm5ExpertTierManager::ensure_slice_ptr_buffers(std::size_t count) {
   d_slice_down_ptrs_ = ingine::DeviceBuffer(bytes);
 }
 
+void Glm5ExpertTierManager::ensure_group_buffers(int T, int k_used, int n_expert, int H) {
+  const int max_tiles = glm5_cuda_moe_group_max_tiles(T, k_used, n_expert, kGlm5MoeGroupTileT);
+  if (T <= group_T_cap_ && max_tiles <= group_max_tiles_cap_ && d_group_total_tiles_.p != nullptr) return;
+  group_T_cap_ = std::max(group_T_cap_, T);
+  group_max_tiles_cap_ = std::max(group_max_tiles_cap_, max_tiles);
+  const std::size_t n_slots = static_cast<std::size_t>(group_T_cap_) * static_cast<std::size_t>(k_used);
+  d_group_tiles_ = ingine::DeviceBuffer(static_cast<std::size_t>(group_max_tiles_cap_) * 3u * sizeof(std::int32_t));
+  d_group_total_tiles_ = ingine::DeviceBuffer(sizeof(std::int32_t));
+  d_sorted_tok_ = ingine::DeviceBuffer(n_slots * sizeof(std::int32_t));
+  d_sorted_ti_ = ingine::DeviceBuffer(n_slots * sizeof(std::int32_t));
+  d_moe_down_slots_ = ingine::DeviceBuffer(n_slots * static_cast<std::size_t>(H) * sizeof(float));
+}
+
+std::uint64_t Glm5ExpertTierManager::release_group_buffers() {
+  const std::uint64_t freed = d_group_tiles_.bytes + d_group_total_tiles_.bytes + d_sorted_tok_.bytes +
+                              d_sorted_ti_.bytes + d_moe_down_slots_.bytes;
+  d_group_tiles_ = ingine::DeviceBuffer{};
+  d_group_total_tiles_ = ingine::DeviceBuffer{};
+  d_sorted_tok_ = ingine::DeviceBuffer{};
+  d_sorted_ti_ = ingine::DeviceBuffer{};
+  d_moe_down_slots_ = ingine::DeviceBuffer{};
+  group_T_cap_ = 0;
+  group_max_tiles_cap_ = 0;
+  return freed;
+}
+
 void Glm5ExpertTierManager::ensure_ready() {
   if (total_routed_experts_ == 0) {
     parked_ = false;
@@ -360,6 +386,7 @@ std::uint64_t Glm5ExpertTierManager::park_weights(std::uint64_t /*target_free_by
   d_slice_up_ptrs_ = ingine::DeviceBuffer{};
   d_slice_down_ptrs_ = ingine::DeviceBuffer{};
   slice_ptr_cap_ = 0;
+  freed += release_group_buffers();
 
   parked_ = true;
   return freed;
@@ -382,6 +409,9 @@ std::uint64_t Glm5ExpertTierManager::evict_caches(std::uint64_t target_free_byte
       slice_ptr_cap_ = 0;
     }
   }
+  if (target_free_bytes > 0) {
+    freed += release_group_buffers();
+  }
   return freed;
 }
 
@@ -403,13 +433,41 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
   const int ff_exp = lay.ff_exp;
 
   if (lay.all_hot) {
-    glm5_cuda_moe_gate_up_swiglu_indexed(
-        d_normed, d_topk_ids, reinterpret_cast<const void* const*>(lay.d_all_hot_gate_ptrs.p),
-        reinterpret_cast<const void* const*>(lay.d_all_hot_up_ptrs.p), lay.gate_type, lay.up_type, d_exp_hidden, T,
-        H, k_used, ff_exp, cfg_.swiglu_limit_exp, compute_stream);
-    glm5_cuda_moe_down_accum_indexed(
-        d_exp_hidden, d_topk_ids, d_topk_weights, reinterpret_cast<const void* const*>(lay.d_all_hot_down_ptrs.p),
-        lay.down_type, d_moe_out, T, H, k_used, ff_exp, compute_stream);
+    if (T > 1 && cfg_.n_expert <= kGlm5MoeGroupMaxExperts) {
+      ensure_group_buffers(T, k_used, cfg_.n_expert, H);
+      const int max_tiles = glm5_cuda_moe_group_max_tiles(T, k_used, cfg_.n_expert, kGlm5MoeGroupTileT);
+      glm5_cuda_moe_group_tokens(
+          d_topk_ids, T, k_used, cfg_.n_expert, kGlm5MoeGroupTileT, static_cast<std::int32_t*>(d_group_tiles_.p),
+          static_cast<std::int32_t*>(d_group_total_tiles_.p), static_cast<std::int32_t*>(d_sorted_tok_.p),
+          static_cast<std::int32_t*>(d_sorted_ti_.p), compute_stream);
+      if (lay.gate_type == lay.up_type) {
+        glm5_cuda_moe_gate_up_swiglu_grouped(
+            d_normed, reinterpret_cast<const void* const*>(lay.d_all_hot_gate_ptrs.p),
+            reinterpret_cast<const void* const*>(lay.d_all_hot_up_ptrs.p), lay.gate_type, lay.up_type,
+            static_cast<const std::int32_t*>(d_group_tiles_.p),
+            static_cast<const std::int32_t*>(d_group_total_tiles_.p), max_tiles,
+            static_cast<const std::int32_t*>(d_sorted_tok_.p), static_cast<const std::int32_t*>(d_sorted_ti_.p),
+            d_exp_hidden, H, k_used, ff_exp, cfg_.swiglu_limit_exp, compute_stream);
+      } else {
+        glm5_cuda_moe_gate_up_swiglu_indexed(
+            d_normed, d_topk_ids, reinterpret_cast<const void* const*>(lay.d_all_hot_gate_ptrs.p),
+            reinterpret_cast<const void* const*>(lay.d_all_hot_up_ptrs.p), lay.gate_type, lay.up_type, d_exp_hidden, T,
+            H, k_used, ff_exp, cfg_.swiglu_limit_exp, compute_stream);
+      }
+      glm5_cuda_moe_down_grouped(
+          d_exp_hidden, d_topk_weights, reinterpret_cast<const void* const*>(lay.d_all_hot_down_ptrs.p), lay.down_type,
+          static_cast<const std::int32_t*>(d_group_tiles_.p), static_cast<const std::int32_t*>(d_group_total_tiles_.p),
+          max_tiles, static_cast<const std::int32_t*>(d_sorted_ti_.p), static_cast<float*>(d_moe_down_slots_.p),
+          d_moe_out, T, H, k_used, ff_exp, compute_stream);
+    } else {
+      glm5_cuda_moe_gate_up_swiglu_indexed(
+          d_normed, d_topk_ids, reinterpret_cast<const void* const*>(lay.d_all_hot_gate_ptrs.p),
+          reinterpret_cast<const void* const*>(lay.d_all_hot_up_ptrs.p), lay.gate_type, lay.up_type, d_exp_hidden, T,
+          H, k_used, ff_exp, cfg_.swiglu_limit_exp, compute_stream);
+      glm5_cuda_moe_down_accum_indexed(
+          d_exp_hidden, d_topk_ids, d_topk_weights, reinterpret_cast<const void* const*>(lay.d_all_hot_down_ptrs.p),
+          lay.down_type, d_moe_out, T, H, k_used, ff_exp, compute_stream);
+    }
     hot_hits_ += static_cast<std::uint64_t>(T) * static_cast<std::uint64_t>(k_used);
     return;
   }

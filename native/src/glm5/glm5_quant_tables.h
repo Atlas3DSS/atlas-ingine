@@ -6,13 +6,16 @@
 #include <math.h>
 #include <cstdint>
 #include <cstring>
+#if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#endif
 
 namespace ingine::glm5 {
 
 #if defined(__CUDACC__)
 #define GLM5_Q_HD __host__ __device__ __forceinline__
 #define GLM5_Q_DECODE __device__ __forceinline__
-#define GLM5_Q_TABLE(type, name, size) static const __device__ __constant__ type name[size] = {
+#define GLM5_Q_TABLE(type, name, size) static const __device__ type name[size] = {
 #define GLM5_Q_TABLE_END() };
 #else
 #define GLM5_Q_HD inline
@@ -87,16 +90,33 @@ GLM5_Q_HD constexpr bool glm5_ggml_type_supported(std::uint32_t type_id) noexcep
 
 namespace quant_detail {
 
+template <typename T>
+GLM5_Q_HD T ldg_table(const T* ptr) noexcept {
+#if defined(__CUDA_ARCH__)
+  return __ldg(ptr);
+#else
+  return *ptr;
+#endif
+}
+
 GLM5_Q_HD float fp32_from_bits(std::uint32_t bits) noexcept {
+#if defined(__CUDA_ARCH__)
+  return __uint_as_float(bits);
+#else
   float f = 0.0f;
   std::memcpy(&f, &bits, sizeof(f));
   return f;
+#endif
 }
 
 GLM5_Q_HD std::uint32_t fp32_to_bits(float f) noexcept {
+#if defined(__CUDA_ARCH__)
+  return __float_as_uint(f);
+#else
   std::uint32_t bits = 0;
   std::memcpy(&bits, &f, sizeof(bits));
   return bits;
+#endif
 }
 
 GLM5_Q_HD std::uint16_t u16_le(const std::uint8_t* p) noexcept {
@@ -109,6 +129,9 @@ GLM5_Q_HD std::uint32_t u32_le(const std::uint8_t* p) noexcept {
 }
 
 GLM5_Q_HD float fp16_to_f32(std::uint16_t h) noexcept {
+#if defined(__CUDA_ARCH__)
+  return __half2float(__ushort_as_half(h));
+#else
   const std::uint32_t w = static_cast<std::uint32_t>(h) << 16;
   const std::uint32_t sign = w & 0x80000000u;
   const std::uint32_t two_w = w + w;
@@ -119,6 +142,7 @@ GLM5_Q_HD float fp16_to_f32(std::uint16_t h) noexcept {
   const std::uint32_t cutoff = 1u << 27;
   const std::uint32_t result = sign | (two_w < cutoff ? fp32_to_bits(denormalized) : fp32_to_bits(normalized));
   return fp32_from_bits(result);
+#endif
 }
 
 GLM5_Q_HD std::uint16_t f32_to_fp16(float f) noexcept {
@@ -1348,14 +1372,14 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
       const std::uint32_t k = j & 15u;
       const std::uint8_t qbyte = blk[1 + k];
       const std::uint8_t q = (j < 16u) ? (qbyte & 0x0Fu) : (qbyte >> 4);
-      return static_cast<float>(k_kvalues_fp4[q]) * d;
+      return static_cast<float>(ldg_table(&k_kvalues_fp4[q])) * d;
     }
     case 20: {  // IQ4_NL (QK=32, 18 B)
       const float d = fp16_to_f32(u16_le(blk));
       const std::uint32_t k = j & 15u;
       const std::uint8_t qbyte = blk[2 + k];
       const std::uint8_t q = (j < 16u) ? (qbyte & 0x0Fu) : (qbyte >> 4);
-      return static_cast<float>(k_kvalues_iq4nl[q]) * d;
+      return static_cast<float>(ldg_table(&k_kvalues_iq4nl[q])) * d;
     }
     case 42: {  // Q2_0 (QK=64, 18 B)
       const float d = fp16_to_f32(u16_le(blk));
@@ -1439,9 +1463,9 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
       const std::uint32_t aux32_1 = u32_le(blk + 2u + 8u * ib32 + 4u);
       const float db = d * (0.5f + static_cast<float>(aux32_1 >> 28)) * 0.25f;
       const std::uint8_t grid_idx = blk[2u + 8u * ib32 + l];
-      const std::uint8_t grid_val = static_cast<std::uint8_t>(k_iq2xxs_grid[grid_idx] >> (8u * k));
-      const std::uint8_t signs = k_ksigns_iq2xs[(aux32_1 >> (7u * l)) & 127u];
-      const float s = (signs & k_kmask_iq2xs[k]) ? -1.0f : 1.0f;
+      const std::uint8_t grid_val = static_cast<std::uint8_t>(ldg_table(&k_iq2xxs_grid[grid_idx]) >> (8u * k));
+      const std::uint8_t signs = ldg_table(&k_ksigns_iq2xs[(aux32_1 >> (7u * l)) & 127u]);
+      const float s = (signs & ldg_table(&k_kmask_iq2xs[k])) ? -1.0f : 1.0f;
       return db * static_cast<float>(grid_val) * s;
     }
     case 17: {  // IQ2_XS (QK=256, 74 B): d[2], qs[32 u16], scales[8]
@@ -1452,9 +1476,9 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
       const std::uint8_t sc_byte = blk[66u + ib32];
       const float db = d * (0.5f + static_cast<float>((l < 2u) ? (sc_byte & 0x0Fu) : (sc_byte >> 4))) * 0.25f;
       const std::uint16_t q16 = u16_le(blk + 2u + 2u * (4u * ib32 + l));
-      const std::uint8_t grid_val = static_cast<std::uint8_t>(k_iq2xs_grid[q16 & 511u] >> (8u * k));
-      const std::uint8_t signs = k_ksigns_iq2xs[q16 >> 9];
-      const float s = (signs & k_kmask_iq2xs[k]) ? -1.0f : 1.0f;
+      const std::uint8_t grid_val = static_cast<std::uint8_t>(ldg_table(&k_iq2xs_grid[q16 & 511u]) >> (8u * k));
+      const std::uint8_t signs = ldg_table(&k_ksigns_iq2xs[q16 >> 9]);
+      const float s = (signs & ldg_table(&k_kmask_iq2xs[k])) ? -1.0f : 1.0f;
       return db * static_cast<float>(grid_val) * s;
     }
     case 22: {  // IQ2_S (QK=256, 82 B): d[2], qs[64], qh[8], scales[8]
@@ -1466,9 +1490,9 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
       const float db = d * (0.5f + static_cast<float>((l < 2u) ? (sc_byte & 0x0Fu) : (sc_byte >> 4))) * 0.25f;
       const std::uint32_t g_idx = static_cast<std::uint32_t>(blk[2u + 4u * ib32 + l]) |
                                   ((static_cast<std::uint32_t>(blk[66u + ib32]) << (8u - 2u * l)) & 0x300u);
-      const std::uint8_t grid_val = static_cast<std::uint8_t>(k_iq2s_grid[g_idx] >> (8u * k));
+      const std::uint8_t grid_val = static_cast<std::uint8_t>(ldg_table(&k_iq2s_grid[g_idx]) >> (8u * k));
       const std::uint8_t sign_byte = blk[34u + 4u * ib32 + l];
-      const float s = (sign_byte & k_kmask_iq2xs[k]) ? -1.0f : 1.0f;
+      const float s = (sign_byte & ldg_table(&k_kmask_iq2xs[k])) ? -1.0f : 1.0f;
       return db * static_cast<float>(grid_val) * s;
     }
     case 18: {  // IQ3_XXS (QK=256, 98 B): d[2], qs[96]
@@ -1478,10 +1502,10 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
       const std::uint32_t k = j & 7u;
       const std::uint32_t aux32 = u32_le(blk + 66u + 4u * ib32);
       const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
-      const std::uint8_t signs = k_ksigns_iq2xs[(aux32 >> (7u * l)) & 127u];
+      const std::uint8_t signs = ldg_table(&k_ksigns_iq2xs[(aux32 >> (7u * l)) & 127u]);
       const std::uint8_t q_idx = blk[2u + 8u * ib32 + 2u * l + (k >> 2)];
-      const std::uint8_t grid_val = static_cast<std::uint8_t>(k_iq3xxs_grid[q_idx] >> (8u * (k & 3u)));
-      const float s = (signs & k_kmask_iq2xs[k]) ? -1.0f : 1.0f;
+      const std::uint8_t grid_val = static_cast<std::uint8_t>(ldg_table(&k_iq3xxs_grid[q_idx]) >> (8u * (k & 3u)));
+      const float s = (signs & ldg_table(&k_kmask_iq2xs[k])) ? -1.0f : 1.0f;
       return db * static_cast<float>(grid_val) * s;
     }
     case 21: {  // IQ3_S (QK=256, 110 B): d[2], qs[64], qh[8], signs[32], scales[4]
@@ -1494,9 +1518,9 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
       const float db = d * static_cast<float>(1u + 2u * sc_nib);
       const std::uint32_t q_lo = blk[2u + 8u * ib32 + 2u * l + (k >> 2)];
       const std::uint32_t q_hi = (static_cast<std::uint32_t>(blk[66u + ib32]) << (8u - 2u * l - (k >> 2))) & 256u;
-      const std::uint8_t grid_val = static_cast<std::uint8_t>(k_iq3s_grid[q_lo | q_hi] >> (8u * (k & 3u)));
+      const std::uint8_t grid_val = static_cast<std::uint8_t>(ldg_table(&k_iq3s_grid[q_lo | q_hi]) >> (8u * (k & 3u)));
       const std::uint8_t sign_byte = blk[74u + 4u * ib32 + l];
-      const float s = (sign_byte & k_kmask_iq2xs[k]) ? -1.0f : 1.0f;
+      const float s = (sign_byte & ldg_table(&k_kmask_iq2xs[k])) ? -1.0f : 1.0f;
       return db * static_cast<float>(grid_val) * s;
     }
     case 19: {  // IQ1_S (QK=256, 50 B): d[2], qs[32], qh[8 u16]
@@ -1509,7 +1533,7 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
       const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
       const std::uint32_t g_idx =
           static_cast<std::uint32_t>(blk[2u + 4u * ib + l]) | ((static_cast<std::uint32_t>(qh >> (3u * l)) & 7u) << 8);
-      const auto gv = static_cast<std::int8_t>(static_cast<std::uint8_t>(k_iq1s_grid[g_idx] >> (8u * k)));
+      const auto gv = static_cast<std::int8_t>(static_cast<std::uint8_t>(ldg_table(&k_iq1s_grid[g_idx]) >> (8u * k)));
       return dl * (static_cast<float>(gv) + delta);
     }
     case 29: {  // IQ1_M (QK=256, 56 B): qs[32], qh[16], scales[8]
@@ -1533,7 +1557,7 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
                                       : (static_cast<std::uint32_t>(blk[4u * ib + l]) |
                                          ((static_cast<std::uint32_t>(qh_byte) << 4) & 0x700u));
       const float delta = (((l & 1u) == 0u) ? (qh_byte & 0x08u) : (qh_byte & 0x80u)) ? -0.125f : 0.125f;
-      const auto gv = static_cast<std::int8_t>(static_cast<std::uint8_t>(k_iq1s_grid[g_idx] >> (8u * k)));
+      const auto gv = static_cast<std::int8_t>(static_cast<std::uint8_t>(ldg_table(&k_iq1s_grid[g_idx]) >> (8u * k)));
       return dl * (static_cast<float>(gv) + delta);
     }
     case 23: {  // IQ4_XS (QK=256, 136 B): d[2], scales_h[2], scales_l[4], qs[128]
@@ -1546,7 +1570,7 @@ GLM5_Q_DECODE float decode_elem_f32(std::uint32_t type_id, const std::uint8_t* b
       const std::uint32_t r32 = j & 31u;
       const std::uint8_t qbyte = blk[8u + 16u * ib + (r32 & 15u)];
       const std::uint8_t qv = (r32 < 16u) ? (qbyte & 0x0Fu) : (qbyte >> 4);
-      return dl * static_cast<float>(k_kvalues_iq4nl[qv]);
+      return dl * static_cast<float>(ldg_table(&k_kvalues_iq4nl[qv]));
     }
     default:
       return 0.0f;
