@@ -19,6 +19,7 @@
 #include "backends/qwen38/qwen38_dense_gpu.h"
 #include "backends/qwen4exp/qwen4exp_gpu.h"
 #include "model/deepseek/gpu_backend.h"
+#include "glm5/glm5_runtime_backend.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/host_memory.h"
@@ -2566,6 +2567,14 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
 #else
       deepseek::register_deepseek_cuda_backend();
       return BackendRegistry::instance().create(ModelFamily::DeepSeekV4, options);
+#endif
+    }
+    if (family == ModelFamily::GlmFlash) {
+#if INGINE_TP_SIZE > 1
+      throw std::invalid_argument("glm5-cuda does not support INGINE_TP_SIZE > 1");
+#else
+      glm5::register_glm5_cuda_backend();
+      return BackendRegistry::instance().create(ModelFamily::GlmFlash, options);
 #endif
     }
     if (family != ModelFamily::Inkling2) {

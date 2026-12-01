@@ -1,0 +1,42 @@
+{
+  "schema": "glm5_oracle_route_trace_v1",
+  "oracle_source": "project-maya/ref/glm.py",
+  "oracle_script_sha256": "b9a5709c3cbfe2cbab6437384ef05f388a403d0107d876b071b7129620d8bb11",
+  "fixture_generator_sha256": "af2ef4012c4abaa7bd4d7690c34532554c7f4433ccc81e38126d3c19e40a31b7",
+  "fixture_name": "glm5-big",
+  "fixture_seed": 777,
+  "fixture_gguf_sha256": "f50b897e7e0f5cb76d9814048c13b49c61716eb1956a5d233d9c8a4efb750e96",
+  "golden_logits_sha256": "f2d452726ab74704c35fa1c9f311ff1e86e05904749ab8da8131862d1c9918b0",
+  "tokens_sha256": "d831e7f53842625290910e4d5a0c5125be73d839a85879bec9c298e68d4ceb6a",
+  "oracle_logits_sha256": "a1506f7048d341072c4e920e97100a02f0d2045598158a6ecc45efa9f5c66730",
+  "oracle_vs_golden_top1_matches": 512,
+  "oracle_vs_golden_max_abs": 0.0003326535224914551,
+  "oracle_vs_golden_kl_p99": 7.170490938928749e-11,
+  "n_tokens": 512,
+  "vocab_size": 512,
+  "n_layers": 45,
+  "n_layer_dense_lead": 3,
+  "n_moe_layers": 42,
+  "n_expert": 32,
+  "n_expert_used": 8,
+  "files": {
+    "oracle_argmax_i32": {
+      "path": "oracle_argmax.i32",
+      "elems": 512,
+      "bytes": 2048,
+      "sha256": "1e3cb9bff4901518b9852b6881cfd4910eb4061e785e07422854e609d8685ad6"
+    },
+    "oracle_topk_i32": {
+      "path": "oracle_topk.i32",
+      "elems": 172032,
+      "bytes": 688128,
+      "sha256": "292ef01a150290ccbd5ff9d588f1172b9ef7ece98770d95a4d6db726d3fbb357"
+    },
+    "oracle_probs_biased_f32": {
+      "path": "oracle_probs_biased.f32",
+      "elems": 688128,
+      "bytes": 2752512,
+      "sha256": "2865cce05a1f18a6558094f3cadfe1ce0a5bb0f0f375364c86fa2130ea66e407"
+    }
+  }
+}

@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "description": "Frozen Stage 2B external-reference qualification contract for GLM-5.3-Flash Maya-XS (#834).",
+  "model": {
+    "profile_key": "maya_xs_iq1_s",
+    "hf_repo": "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
+    "hf_subdir": "Maya-XS",
+    "revision": "6f6c6a8394c32f556c09bea0a06dce0b76a3dc37",
+    "architecture": "glm5-next",
+    "trunk_layers": 45,
+    "n_expert": 288,
+    "n_expert_used": 8,
+    "total_bytes": 73411389088,
+    "expected_manifest_sha256": "eca5194da6f51d2faad49629e51f72c84b30e58885eafd2ea5c650c7c496b662",
+    "shards": [
+      {
+        "filename": "GLM-5.3-Flash-Maya-XS-IQ1_S-00001-of-00002.gguf",
+        "byte_size": 47584640960,
+        "sha256": "711b427e55fa6da1cbe28933eb00174424f6201f0210b5e4a216d5e33b6222c7"
+      },
+      {
+        "filename": "GLM-5.3-Flash-Maya-XS-IQ1_S-00002-of-00002.gguf",
+        "byte_size": 25826748128,
+        "sha256": "a9841bc37abef5e3e5bc84e49e753b67f7e249098e8e9bc3dd17415104112885"
+      }
+    ]
+  },
+  "tokenizer": {
+    "hf_repo": "zai-org/GLM-5.3-Flash",
+    "revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+    "tokenizer_json_filename": "tokenizer.json",
+    "tokenizer_json_bytes": 20217442,
+    "tokenizer_json_sha256": "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+    "vocab_gguf_hf_repo": "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
+    "vocab_gguf_revision": "6f6c6a8394c32f556c09bea0a06dce0b76a3dc37",
+    "vocab_gguf_path": "vision/GLM-5.3-Flash-vocab.gguf",
+    "vocab_gguf_bytes": 9426880,
+    "vocab_gguf_sha256": "8f53cb1bd2e631c14ef413e3284735d9e53f3c508d07a6f609e705b487105912",
+    "chat_template_rel": "native/tests/glm5/fixtures/glm5_tools_chat_template.jinja",
+    "chat_template_bytes": 10648,
+    "chat_template_sha256": "a4fddbbf0b432101a296c17094f8bc5a2b0d30713b5b5cd92f86be78511aa724",
+    "vocab_size": 154880,
+    "stop_ids": [
+      154820,
+      154827,
+      154829
+    ],
+    "think_open_id": 154841,
+    "think_close_id": 154842,
+    "cross_tokenizer_verified": true
+  },
+  "oracle": {
+    "repo": "https://github.com/realugbun/llama.cpp.git",
+    "revision": "2eb2530ec4da95453e8ea7d68f937da174dfe799",
+    "runtime_id": "realugbun/llama.cpp@2eb2530ec4da95453e8ea7d68f937da174dfe799",
+    "exporter_source_rel": "native/tests/glm5/glm5_stage2b_ref_export.cpp",
+    "cmake_flags": [
+      "-DGGML_CUDA=ON",
+      "-DGGML_CUDA_FORCE_CUBLAS=ON",
+      "-DGGML_CUDA_FA=OFF",
+      "-DLLAMA_BUILD_TESTS=OFF",
+      "-DLLAMA_BUILD_EXAMPLES=OFF",
+      "-DLLAMA_BUILD_TOOLS=OFF",
+      "-DLLAMA_BUILD_COMMON=OFF"
+    ],
+    "eval_params": {
+      "n_ctx": 512,
+      "n_batch": 64,
+      "n_ubatch": 64,
+      "n_gpu_layers": 999,
+      "kv_type_k": "bf16",
+      "kv_type_v": "bf16",
+      "flash_attn": false,
+      "speculation": false,
+      "greedy_temperature": 0.0
+    }
+  },
+  "routing_tie_rules": {
+    "rule_id": "unordered_topk_set_with_verified_tie_audit_v1",
+    "comparison": "unordered_k_set_equality",
+    "k_used": 8,
+    "native_exact_tie_break": "lowest_expert_index_wins_strict_gt",
+    "oracle_exact_tie_break": "ggml_argsort_top_k_desc_unordered_set",
+    "require_both_sets_score_valid": true,
+    "exact_tie_epsilon": 1e-06,
+    "boundary_margin_max": 0.0001,
+    "min_exact_match_rate": 0.99,
+    "require_tie_resolved_match_rate": 1.0,
+    "require_first_moe_layer_tie_resolved_rate": 1.0,
+    "moe_routing_probes_checked": 16
+  },
+  "quantized_parity_gates": {
+    "max_median_abs_diff": 1.5,
+    "min_cosine": 0.65,
+    "min_logit_std": 0.1,
+    "min_greedy_unique_tokens": 4,
+    "max_non_monotonic_drift_ratio": 2.0
+  },
+  "nl_case": {
+    "prompt_text_file": "stage2b/nl_prompt.txt",
+    "prompt_text_bytes": 674,
+    "prompt_text_sha256": "0112a3c388baf0d52fa33e5bc45b0cf24eaaf4c78f904893124a057d5d7a9520",
+    "prompt_ids_file": "stage2b/nl_prompt_ids.i32",
+    "prompt_ids_bytes": 512,
+    "prompt_ids_count": 128,
+    "prompt_ids_sha256": "78699608a07ad58dfa73c3f9830963968c58d76f6926c8f6051d9eb46ca872dc",
+    "positions_checked": 127,
+    "greedy_prefix_tokens": 65,
+    "greedy_decode_tokens": 64,
+    "moe_routing_probes_checked": 16
+  },
+  "tool_thinking_case": {
+    "messages": [
+      {
+        "role": "user",
+        "content": "Check the 3-day weather forecast for Tokyo and the current local time in Asia/Tokyo using the tools."
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get weather forecast for a city",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string"
+              },
+              "days": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "get_time",
+          "description": "Get current local time in an IANA timezone",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "tz": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "tz"
+            ]
+          }
+        }
+      }
+    ],
+    "options": {
+      "enable_thinking": true,
+      "reasoning_effort": "high"
+    },
+    "prompt_text_file": "stage2b/tool_thinking_prompt.txt",
+    "prompt_text_bytes": 1002,
+    "prompt_text_sha256": "4241838eba2944c8679806cdca80cd52d5e79ebbb25cf2795cff98f473dcc29d",
+    "prompt_ids_file": "stage2b/tool_thinking_prompt_ids.i32",
+    "prompt_ids_bytes": 948,
+    "prompt_ids_count": 237,
+    "prompt_ids_sha256": "363d0252cb4ece29ade4044c0b9fd08267ab70c3708ddf83126431ed8e54a1ae",
+    "prefill_ids": [
+      154841
+    ],
+    "stop_ids": [
+      154820,
+      154827,
+      154829
+    ],
+    "decode_max_tokens": 128
+  }
+}

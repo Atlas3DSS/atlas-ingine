@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "description": "Pinned verified external GLM-5.3-Flash GGUF checkpoints for Phase 2 Gate 2 and #849 Elastic Quant Pack baseline verification.",
+  "profiles": {
+    "maya_xs_iq1_s": {
+      "hf_repo": "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
+      "hf_subdir": "Maya-XS",
+      "revision": "6f6c6a8394c32f556c09bea0a06dce0b76a3dc37",
+      "architecture": "glm5-next",
+      "raw_block_count": 46,
+      "nextn_predict_layers": 1,
+      "trunk_layers": 45,
+      "n_expert": 288,
+      "n_expert_used": 8,
+      "total_bytes": 73411389088,
+      "shards": [
+        {
+          "filename": "GLM-5.3-Flash-Maya-XS-IQ1_S-00001-of-00002.gguf",
+          "byte_size": 47584640960,
+          "sha256": "711b427e55fa6da1cbe28933eb00174424f6201f0210b5e4a216d5e33b6222c7"
+        },
+        {
+          "filename": "GLM-5.3-Flash-Maya-XS-IQ1_S-00002-of-00002.gguf",
+          "byte_size": 25826748128,
+          "sha256": "a9841bc37abef5e3e5bc84e49e753b67f7e249098e8e9bc3dd17415104112885"
+        }
+      ]
+    },
+    "maya_s_v2_iq2_xxs": {
+      "hf_repo": "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
+      "hf_subdir": "Maya-S-v2-IQ2_XXS",
+      "revision": "6f6c6a8394c32f556c09bea0a06dce0b76a3dc37",
+      "architecture": "glm5-next",
+      "raw_block_count": 46,
+      "nextn_predict_layers": 1,
+      "trunk_layers": 45,
+      "n_expert": 288,
+      "n_expert_used": 8,
+      "total_bytes": 96468592256,
+      "shards": [
+        {
+          "filename": "GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-00001-of-00003.gguf",
+          "byte_size": 47835993056,
+          "sha256": "e56ef50efd71d81ddf6249e08bd2ef5af96ed348c2b7a004491d46168d0ecaa7"
+        },
+        {
+          "filename": "GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-00002-of-00003.gguf",
+          "byte_size": 47797478080,
+          "sha256": "2d65d88a69f8dc124c8d24bd33b33161ddab218918b4253ad4f500aeede84df5"
+        },
+        {
+          "filename": "GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-00003-of-00003.gguf",
+          "byte_size": 835121120,
+          "sha256": "a6a981c4fee7a53d78bdbd97d8f465d48ddf439cf938ff90617f395e0351b5a6"
+        }
+      ]
+    },
+    "rco_152e_iq2_xxs": {
+      "hf_repo": "lapadatbogdan/GLM-5.3-Flash-Coder-RCO-152E-GGUF",
+      "revision": "22b67db7dc99aa82e45e32042f933181067bb6cf",
+      "architecture": "glm5-next",
+      "raw_block_count": 45,
+      "nextn_predict_layers": 0,
+      "trunk_layers": 45,
+      "n_expert": 152,
+      "n_expert_used": 8,
+      "total_bytes": 47447306496,
+      "shards": [
+        {
+          "filename": "GLM-5.3-Flash-Coder-RCO-152E-IQ2_XXS.gguf",
+          "byte_size": 47447306496,
+          "sha256": "4fa2efdfde5565ca135753c4b34838e85b032e24af17ba12ccb8ba3dc4fce3f7"
+        }
+      ]
+    }
+  }
+}

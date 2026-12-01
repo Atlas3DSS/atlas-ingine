@@ -329,11 +329,11 @@ int main(int argc, char** argv) {
             &deep_lru_min_slots);
   ap.option("--deep-prefill-chunk", "", "prefill chunk size for deep backend (0 = backend default 256)",
             &deep_prefill_chunk);
-  ap.option("--deep-pins-json", "", "JSON pin manifest for SHA-256 verified DeepSeek GGUF pack loading",
+  ap.option("--deep-pins-json", "", "JSON pin manifest for SHA-256 verified DeepSeek/GLM-5 3-tier GGUF pack loading",
             &deep_pins_json);
   ap.option("--deep-pin-key", "", "checkpoint key inside --deep-pins-json (default: primary)", &deep_pin_key);
   ap.flag("--deep-allow-unverified",
-          "allow loading unpinned DeepSeek GGUF pack without SHA-256 verification (cache reuse stays disabled)",
+          "allow loading unpinned DeepSeek/GLM-5 3-tier GGUF pack without SHA-256 verification (cache reuse stays disabled)",
           &deep_allow_unverified);
   ap.option("--tandem-policy", "{auto,prefix-handoff,fast-only,deep-only,verify-escalate}",
             "routing policy for --mode tandem-array (default: auto)", &tandem_policy,
@@ -592,13 +592,14 @@ int main(int argc, char** argv) {
       }
     }
 
-    // In --mode tandem-array, --deep-tokenizer belongs strictly to --deep-model-dir (line 755); never apply it to the primary fast model.
+    // In --mode tandem-array, --deep-tokenizer belongs strictly to --deep-model-dir; never apply it to the primary fast model.
     const ingine::text::ChatFormat fmt =
         tandem_mode ? ingine::text::ChatFormat::load(model_dir)
                     : ingine::text::ChatFormat::load(model_dir, deep_tokenizer);
     const bool is_qwen35 = (fmt.kind() == ingine::text::ChatFormatKind::Qwen3_5);
     const bool is_eg2 = (fmt.kind() == ingine::text::ChatFormatKind::EmbeddingGemma2);
     const bool is_deepseek = (fmt.kind() == ingine::text::ChatFormatKind::DeepSeekV4);
+    const bool is_glm5 = (fmt.kind() == ingine::text::ChatFormatKind::Glm5);
     const bool loop_passes_explicit = ap.given("--loop-passes");
     if (is_eg2) {
       if (loop_passes_explicit) {
@@ -684,6 +685,38 @@ int main(int argc, char** argv) {
       no_vision = true;
       no_audio = true;
     }
+    if (is_glm5) {
+      if (loop_passes_explicit) {
+        throw std::invalid_argument("glm5-flash is a non-looped architecture and does not support --loop-passes");
+      }
+      if (parsed_loopcd_mode != ingine::model::LoopCdMode::Off) {
+        throw std::invalid_argument("glm5-flash is a non-looped architecture and does not support --loopcd");
+      }
+      if (loop_bf16) {
+        throw std::invalid_argument("glm5-flash does not support --loop-bf16");
+      }
+      if (parsed_attn_requant != ingine::model::AttnRequantMode::Off) {
+        throw std::invalid_argument("glm5-flash does not support --attn-requant");
+      }
+      if (expert_swaps != 0) {
+        throw std::invalid_argument("glm5-flash does not support --expert-swaps");
+      }
+      if (spec) {
+        throw std::invalid_argument("glm5-flash Phase 2 host/serve bridge does not support --spec");
+      }
+      if (max_batch > 1) {
+        throw std::invalid_argument("glm5-flash requires --max-batch 1");
+      }
+      if (!ablation.empty() || personas != nullptr || persona_probe_mode || !refusal_map.empty()) {
+        throw std::invalid_argument("glm5-flash does not support Inkling ablation/persona hooks");
+      }
+      if (!ap.given("--max-ctx")) max_ctx = 8192;
+      if (!ap.given("--prefill-chunk")) {
+        prefill_chunk = deep_prefill_chunk > 0 ? deep_prefill_chunk : 256;
+      }
+      no_vision = true;
+      no_audio = true;
+    }
     std::unique_ptr<ingine::model::Generator> generator;
     if (fake) {
       const auto parsed_kv_mode = ingine::model::parse_kv_cache_mode(kv_cache_mode);
@@ -741,6 +774,16 @@ int main(int argc, char** argv) {
         dfake->set_supports_images(false);
         dfake->set_supports_audio(false);
         generator = std::move(dfake);
+      } else if (is_glm5) {
+        auto gfake = std::make_unique<ingine::engine::FakeGenerator>(
+            fmt.tokenizer(), "GLM-5.3-Flash-fake", max_ctx,
+            ingine::engine::FakeGenerator::Responder{}, fake_delay, /*loop_passes=*/1,
+            ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
+        gfake->set_model_family("glm_flash");
+        gfake->set_supports_logit_masker(false);
+        gfake->set_supports_images(false);
+        gfake->set_supports_audio(false);
+        generator = std::move(gfake);
       } else {
         if (loop_passes != 3) {
           if (parsed_kv_mode == ingine::model::KvCacheMode::LastFull) {
@@ -999,6 +1042,8 @@ int main(int argc, char** argv) {
           dfake->set_model_family("qwen4exp");
         } else if (deep_fmt->kind() == ingine::text::ChatFormatKind::DeepSeekV4) {
           dfake->set_model_family("deepseek_v4");
+        } else if (deep_fmt->kind() == ingine::text::ChatFormatKind::Glm5) {
+          dfake->set_model_family("glm_flash");
         } else {
           dfake->set_model_family("inkling2");
         }

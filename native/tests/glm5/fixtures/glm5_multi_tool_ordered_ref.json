@@ -1,0 +1,504 @@
+{
+  "jinja_env": {
+    "trim_blocks": true,
+    "lstrip_blocks": true
+  },
+  "source_templates": {
+    "zai_serve_sha256": "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+    "maya_tools_sha256": "a4fddbbf0b432101a296c17094f8bc5a2b0d30713b5b5cd92f86be78511aa724",
+    "nv_fp4_sha256": "0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5"
+  },
+  "cases": [
+    {
+      "name": "ordered_3tool_reordered",
+      "options": {
+        "reasoning_effort": "high",
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Check Tokyo weather, time, and FX."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "reasoning_content": "Call all three tools in parallel.",
+          "tool_calls": [
+            {
+              "id": "call_a",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Tokyo",
+                  "days": 3
+                }
+              }
+            },
+            {
+              "id": "call_b",
+              "type": "function",
+              "function": {
+                "name": "get_time",
+                "arguments": {
+                  "tz": "Asia/Tokyo"
+                }
+              }
+            },
+            {
+              "id": "call_c",
+              "type": "function",
+              "function": {
+                "name": "convert_fx",
+                "arguments": {
+                  "amount": 100,
+                  "pair": "USD/JPY"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_c",
+          "content": "{\"jpy\":15000}"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_a",
+          "content": "{\"temp_c\":18}"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_b",
+          "content": "{\"time\":\"14:30\"}"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get forecast",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "days": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get local time",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "tz": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tz"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "convert_fx",
+            "description": "Convert currency",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "type": "number"
+                },
+                "pair": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "amount",
+                "pair"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_text": "[gMASK]<sop><|system|>Reasoning Effort: High<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get forecast\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get local time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"tz\": {\"type\": \"string\"}}, \"required\": [\"tz\"]}}\n{\"name\": \"convert_fx\", \"description\": \"Convert currency\", \"parameters\": {\"type\": \"object\", \"properties\": {\"amount\": {\"type\": \"number\"}, \"pair\": {\"type\": \"string\"}}, \"required\": [\"amount\", \"pair\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Check Tokyo weather, time, and FX.<|assistant|><think>Call all three tools in parallel.</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>get_time<arg_key>tz</arg_key><arg_value>Asia/Tokyo</arg_value></tool_call><tool_call>convert_fx<arg_key>amount</arg_key><arg_value>100</arg_value><arg_key>pair</arg_key><arg_value>USD/JPY</arg_value></tool_call><|observation|><tool_response>{\"temp_c\":18}</tool_response><tool_response>{\"time\":\"14:30\"}</tool_response><tool_response>{\"jpy\":15000}</tool_response><|assistant|><think>"
+    },
+    {
+      "name": "fallback_unknown_id",
+      "options": {
+        "reasoning_effort": "high",
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Check Tokyo weather and time."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_a",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Tokyo",
+                  "days": 3
+                }
+              }
+            },
+            {
+              "id": "call_b",
+              "type": "function",
+              "function": {
+                "name": "get_time",
+                "arguments": {
+                  "tz": "Asia/Tokyo"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_b",
+          "content": "{\"time\":\"14:30\"}"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_unknown",
+          "content": "{\"err\":\"unknown\"}"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get forecast",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "days": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get local time",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "tz": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tz"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "convert_fx",
+            "description": "Convert currency",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "type": "number"
+                },
+                "pair": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "amount",
+                "pair"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_text": "[gMASK]<sop><|system|>Reasoning Effort: High<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get forecast\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get local time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"tz\": {\"type\": \"string\"}}, \"required\": [\"tz\"]}}\n{\"name\": \"convert_fx\", \"description\": \"Convert currency\", \"parameters\": {\"type\": \"object\", \"properties\": {\"amount\": {\"type\": \"number\"}, \"pair\": {\"type\": \"string\"}}, \"required\": [\"amount\", \"pair\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Check Tokyo weather and time.<|assistant|><think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>get_time<arg_key>tz</arg_key><arg_value>Asia/Tokyo</arg_value></tool_call><|observation|><tool_response>{\"time\":\"14:30\"}</tool_response><tool_response>{\"err\":\"unknown\"}</tool_response><|assistant|><think>"
+    },
+    {
+      "name": "fallback_duplicate_id",
+      "options": {
+        "reasoning_effort": "high",
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Check weather twice."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_a",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Tokyo",
+                  "days": 3
+                }
+              }
+            },
+            {
+              "id": "call_b",
+              "type": "function",
+              "function": {
+                "name": "get_time",
+                "arguments": {
+                  "tz": "Asia/Tokyo"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_b",
+          "content": "{\"first\":1}"
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_b",
+          "content": "{\"second\":2}"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get forecast",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "days": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get local time",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "tz": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tz"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "convert_fx",
+            "description": "Convert currency",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "type": "number"
+                },
+                "pair": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "amount",
+                "pair"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_text": "[gMASK]<sop><|system|>Reasoning Effort: High<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get forecast\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get local time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"tz\": {\"type\": \"string\"}}, \"required\": [\"tz\"]}}\n{\"name\": \"convert_fx\", \"description\": \"Convert currency\", \"parameters\": {\"type\": \"object\", \"properties\": {\"amount\": {\"type\": \"number\"}, \"pair\": {\"type\": \"string\"}}, \"required\": [\"amount\", \"pair\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Check weather twice.<|assistant|><think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>get_time<arg_key>tz</arg_key><arg_value>Asia/Tokyo</arg_value></tool_call><|observation|><tool_response>{\"first\":1}</tool_response><tool_response>{\"second\":2}</tool_response><|assistant|><think>"
+    },
+    {
+      "name": "list_of_outputs_reordered",
+      "options": {
+        "reasoning_effort": "high",
+        "enable_thinking": true
+      },
+      "messages": [
+        {
+          "role": "user",
+          "content": "Batch tool outputs."
+        },
+        {
+          "role": "assistant",
+          "content": "",
+          "tool_calls": [
+            {
+              "id": "call_a",
+              "type": "function",
+              "function": {
+                "name": "get_weather",
+                "arguments": {
+                  "city": "Tokyo",
+                  "days": 3
+                }
+              }
+            },
+            {
+              "id": "call_b",
+              "type": "function",
+              "function": {
+                "name": "get_time",
+                "arguments": {
+                  "tz": "Asia/Tokyo"
+                }
+              }
+            },
+            {
+              "id": "call_c",
+              "type": "function",
+              "function": {
+                "name": "convert_fx",
+                "arguments": {
+                  "amount": 100,
+                  "pair": "USD/JPY"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": [
+            {
+              "tool_call_id": "call_c",
+              "output": "{\"jpy\":15000}"
+            },
+            {
+              "tool_call_id": "call_a",
+              "output": "{\"temp_c\":18}"
+            },
+            {
+              "tool_call_id": "call_b",
+              "output": "{\"time\":\"14:30\"}"
+            }
+          ]
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Get forecast",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {
+                  "type": "string"
+                },
+                "days": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "city"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "get_time",
+            "description": "Get local time",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "tz": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tz"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "convert_fx",
+            "description": "Convert currency",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "type": "number"
+                },
+                "pair": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "amount",
+                "pair"
+              ]
+            }
+          }
+        }
+      ],
+      "expected_text": "[gMASK]<sop><|system|>Reasoning Effort: High<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"name\": \"get_weather\", \"description\": \"Get forecast\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}\n{\"name\": \"get_time\", \"description\": \"Get local time\", \"parameters\": {\"type\": \"object\", \"properties\": {\"tz\": {\"type\": \"string\"}}, \"required\": [\"tz\"]}}\n{\"name\": \"convert_fx\", \"description\": \"Convert currency\", \"parameters\": {\"type\": \"object\", \"properties\": {\"amount\": {\"type\": \"number\"}, \"pair\": {\"type\": \"string\"}}, \"required\": [\"amount\", \"pair\"]}}\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call><|user|>Batch tool outputs.<|assistant|><think></think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Tokyo</arg_value><arg_key>days</arg_key><arg_value>3</arg_value></tool_call><tool_call>get_time<arg_key>tz</arg_key><arg_value>Asia/Tokyo</arg_value></tool_call><tool_call>convert_fx<arg_key>amount</arg_key><arg_value>100</arg_value><arg_key>pair</arg_key><arg_value>USD/JPY</arg_value></tool_call><|observation|><tool_response>{\"temp_c\":18}</tool_response><tool_response>{\"time\":\"14:30\"}</tool_response><tool_response>{\"jpy\":15000}</tool_response><|assistant|><think>"
+    }
+  ]
+}

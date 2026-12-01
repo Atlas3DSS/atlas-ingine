@@ -1,0 +1,16 @@
+{
+  "pos": 250,
+  "prefix_len": 251,
+  "got_argmax": 421,
+  "want_argmax": 378,
+  "cpp_ref_argmax": 421,
+  "want_top1_margin": 0.04126882553100586,
+  "got_margin": 0.05711555480957031,
+  "kl": 0.02247326182924569,
+  "n_moe_layers": 42,
+  "n_expert": 32,
+  "n_expert_used": 8,
+  "topk_sha256": "830078ce9fa98ad0bc03a9a4b68e94e362c0d4079b42fff557460120c4f05020",
+  "probs_biased_sha256": "f1bff0f5d3bf96e8e0a7981d57aae369b64d2acbbd39cee1126a45e9c0e4d254",
+  "logits_sha256": "2cb799384ab7d59fbf15373a7e9e1ef64892e1bda5965847b07768ffe35acad8"
+}

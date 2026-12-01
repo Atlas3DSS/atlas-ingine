@@ -27,6 +27,10 @@
 #include <string_view>
 #include <vector>
 
+namespace ingine::glm5 {
+class Glm5StreamParser;
+}  // namespace ingine::glm5
+
 namespace ingine::text {
 
 inline constexpr std::string_view MESSAGE_MODEL = "<|message_model|>";
@@ -48,6 +52,7 @@ enum class ChatFormatKind : std::uint8_t {
   Qwen3_5 = 1,
   EmbeddingGemma2 = 2,
   DeepSeekV4 = 3,
+  Glm5 = 4,
 };
 
 // Invalid chat request (HTTP 400); `param` names the offending request field. what() is the Python message.
@@ -191,6 +196,7 @@ class StreamParser {
   bool stopped_by_string_ = false;
   std::optional<std::string> matched_stop_sequence_;
   std::optional<std::string> finish_reason_;
+  std::shared_ptr<ingine::glm5::Glm5StreamParser> glm5_parser_;
 };
 
 // Tokenizer-bound renderer and parser factory. Immutable after load except for the render cache (below); all
