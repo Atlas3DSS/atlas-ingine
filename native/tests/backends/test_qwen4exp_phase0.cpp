@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -1787,6 +1788,175 @@ void test_qwen4_loop_ready_cpu_schedule_and_taps() {
   std::printf("PASS test_qwen4_loop_ready_cpu_schedule_and_taps\n");
 }
 
+void test_ple_interleaved_prefetch_and_cache_budget() {
+  // 1. Interleaved NVFP4 vs split NVFP4 bit-exact parity + 1 pread vs 2 preads per cold row.
+  TempDir td_split("ple_split");
+  TempDir td_inter("ple_inter");
+  TempDir td_auto("ple_auto");
+
+  const auto split_pk = SyntheticElasticPack::make_valid(/*with_ple=*/true, /*f32_embed=*/false);
+  split_pk.write_to(td_split.path);
+
+  auto make_interleaved_from_split = [&](const std::string& fmt) {
+    SyntheticElasticPack pk = split_pk;
+    pk.ple_format = fmt;
+    pk.ple_chunks.clear();
+    for (std::size_t si = 0; si < split_pk.ple_chunks.size(); ++si) {
+      const auto& sc = split_pk.ple_chunks[si];
+      const std::string pref = "ple.chunk_" + std::to_string(si);
+      const auto& cw = sc.at(pref + ".weight");
+      const auto& cs = sc.at(pref + ".weight_scale");
+      const auto& cs2 = sc.at(pref + ".weight_scale_2");
+      const std::int64_t rows = cw.shape[0];
+      const std::size_t code_b = cw.bytes.size() / static_cast<std::size_t>(rows);
+      const std::size_t scale_b = cs.bytes.size() / static_cast<std::size_t>(rows);
+      std::vector<std::uint8_t> ilv(static_cast<std::size_t>(rows) * (code_b + scale_b));
+      for (std::int64_t r = 0; r < rows; ++r) {
+        std::uint8_t* dst = ilv.data() + static_cast<std::size_t>(r) * (code_b + scale_b);
+        std::memcpy(dst, cw.bytes.data() + static_cast<std::size_t>(r) * code_b, code_b);
+        std::memcpy(dst + code_b, cs.bytes.data() + static_cast<std::size_t>(r) * scale_b, scale_b);
+      }
+      std::map<std::string, StTensor> ch;
+      ch[pref + ".nvfp4_interleaved"] =
+          StTensor{"U8", {rows, static_cast<std::int64_t>(code_b + scale_b)}, std::move(ilv)};
+      ch[pref + ".weight_scale_2"] = cs2;
+      pk.ple_chunks.push_back(std::move(ch));
+    }
+    return pk;
+  };
+
+  make_interleaved_from_split("nvfp4_interleaved").write_to(td_inter.path);
+  make_interleaved_from_split("nvfp4").write_to(td_auto.path);
+
+  const auto split_set = Qwen4ExpElasticSet::inspect_headers(td_split.path);
+  const auto inter_set = Qwen4ExpElasticSet::inspect_headers(td_inter.path);
+  const auto auto_set = Qwen4ExpElasticSet::inspect_headers(td_auto.path);
+  CHECK(split_set.ple_read_calls() == 0);
+  CHECK(inter_set.ple_read_calls() == 0);
+  CHECK(auto_set.ple_read_calls() == 0);
+
+  std::vector<float> a(16, 0.0f), b(16, 0.0f), c(16, 0.0f);
+  for (std::uint64_t r = 0; r < 4; ++r) {
+    split_set.read_ple_row_f32(r, a);
+    inter_set.read_ple_row_f32(r, b);
+    auto_set.read_ple_row_f32(r, c);
+    CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+    CHECK(std::memcmp(a.data(), c.data(), a.size() * sizeof(float)) == 0);
+    CHECK(split_set.ple_read_calls() == (r + 1) * 2);
+    CHECK(inter_set.ple_read_calls() == (r + 1) * 1);
+    CHECK(auto_set.ple_read_calls() == (r + 1) * 1);
+  }
+
+  // 2. Fail-closed rejections for malformed / mixed interleaved PLE layouts.
+  {
+    TempDir td_missing("ple_bad_missing");
+    auto bad = split_pk;
+    bad.ple_format = "nvfp4_interleaved";
+    bad.write_to(td_missing.path);
+    CHECK_THROWS((void)Qwen4ExpElasticSet::inspect_headers(td_missing.path));
+  }
+  {
+    TempDir td_width("ple_bad_width");
+    auto bad = make_interleaved_from_split("nvfp4_interleaved");
+    auto& t = bad.ple_chunks[0]["ple.chunk_0.nvfp4_interleaved"];
+    t.shape = {2, 8};
+    t.bytes.resize(16);
+    bad.write_to(td_width.path);
+    CHECK_THROWS((void)Qwen4ExpElasticSet::inspect_headers(td_width.path));
+  }
+  {
+    TempDir td_mix("ple_bad_mix");
+    auto bad = make_interleaved_from_split("nvfp4");
+    bad.ple_chunks[0]["ple.chunk_0.weight"] = split_pk.ple_chunks[0].at("ple.chunk_0.weight");
+    bad.write_to(td_mix.path);
+    CHECK_THROWS((void)Qwen4ExpElasticSet::inspect_headers(td_mix.path));
+  }
+
+  // 3. Batch POSIX_FADV_WILLNEED coalescing + ElasticSet/GgufSet prefetch hooks.
+  {
+    TempDir td_fadv("ple_fadv");
+    const auto fpath = td_fadv.path / "probe.bin";
+    {
+      std::ofstream f(fpath, std::ios::binary);
+      std::vector<char> zeros(16384, 0);
+      f.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    }
+    const int fd = ::open(fpath.c_str(), O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(qwen4exp_prefetch_extents({}) == 0);
+    const std::vector<Qwen4ExpPrefetchExtent> bad_extents = {
+        {-1, 0, 100},
+        {fd, 128, 0},
+    };
+    CHECK(qwen4exp_prefetch_extents(bad_extents) == 0);
+    const std::vector<Qwen4ExpPrefetchExtent> same_page = {
+        {fd, 500, 90},
+        {fd, 100, 90},
+    };
+    CHECK(qwen4exp_prefetch_extents(same_page) == 1);
+    const std::vector<Qwen4ExpPrefetchExtent> adjacent_pages = {
+        {fd, 4000, 196},
+        {fd, 8192, 64},
+    };
+    CHECK(qwen4exp_prefetch_extents(adjacent_pages) == 1);
+    const std::vector<Qwen4ExpPrefetchExtent> disjoint_pages = {
+        {fd, 0, 64},
+        {fd, 12288, 64},
+    };
+    CHECK(qwen4exp_prefetch_extents(disjoint_pages) == 2);
+    ::close(fd);
+  }
+  {
+    const std::uint64_t rows[] = {3, 0, 3, 99999};
+    const std::size_t issued = inter_set.prefetch_ple_rows(rows);
+    CHECK(issued >= 1);
+    std::vector<float> r0(16, 0.0f), s0(16, 0.0f);
+    inter_set.read_ple_row_f32(0, r0);
+    split_set.read_ple_row_f32(0, s0);
+    CHECK(std::memcmp(r0.data(), s0.data(), r0.size() * sizeof(float)) == 0);
+  }
+  {
+    TempDir td_gguf("ple_gguf_prefetch");
+    write_synthetic_qwen4exp_shards(td_gguf.path);
+    const auto gg = Qwen4ExpGgufSet::inspect_headers(td_gguf.path);
+    const auto& t = gg.require_tensor("per_layer_token_embd.weight");
+    const std::uint64_t rows[] = {230, 0, 230, 99999};
+    const std::size_t issued = gg.prefetch_tensor_rows(t, rows);
+    CHECK(issued >= 1);
+    std::vector<float> r0(4, 0.0f);
+    gg.read_tensor_row_f32(t, 0, r0);
+    for (float v : r0) CHECK(std::fabs(v - 0.05f) < 1e-6f);
+  }
+
+  // 4. --ple-cache-mb / compute_ple_cache_geometry & qwen4exp_ple_cache_set.
+  {
+    const auto g_def = compute_ple_cache_geometry(/*ple_head_dim=*/160, /*requested_bytes=*/0);
+    CHECK(g_def.num_sets == (1u << 17));
+    CHECK(g_def.ways == 4u);
+    CHECK(g_def.num_slots == (1u << 19));
+
+    const std::uint64_t four_gib = 4096ull << 20;
+    const auto g_4g = compute_ple_cache_geometry(/*ple_head_dim=*/160, four_gib);
+    CHECK(g_4g.ways == 4u);
+    CHECK(g_4g.alloc_bytes <= four_gib);
+    CHECK(g_4g.num_slots > 6000000u);
+
+    const std::uint64_t one_mib = 1ull << 20;
+    const auto g_1m = compute_ple_cache_geometry(/*ple_head_dim=*/160, one_mib);
+    CHECK(g_1m.alloc_bytes <= one_mib);
+    CHECK(g_1m.num_sets >= 1u);
+    CHECK(g_1m.num_slots == g_1m.num_sets * g_1m.ways);
+
+    for (std::uint64_t r = 0; r < 64; ++r) {
+      const std::size_t s_def = qwen4exp_ple_cache_set(r, g_def.num_sets);
+      const std::size_t s_4g = qwen4exp_ple_cache_set(r, g_4g.num_sets);
+      CHECK(s_def < g_def.num_sets);
+      CHECK(s_4g < g_4g.num_sets);
+      CHECK(s_4g == qwen4exp_ple_cache_set(r, g_4g.num_sets));
+    }
+  }
+  std::printf("PASS test_ple_interleaved_prefetch_and_cache_budget\n");
+}
 }  // namespace
 
 int main() {
@@ -1800,6 +1970,7 @@ int main() {
   test_mini_model_e2e();
   test_mixed_vram_pp_stage_planner_262k();
   test_qwen4_loop_ready_cpu_schedule_and_taps();
+  test_ple_interleaved_prefetch_and_cache_budget();
   test_real_quincy_ud_q6_k_xl();
   test_real_quincy_elastic_packs();
   std::printf("qwen4exp_phase0: PASS\n");

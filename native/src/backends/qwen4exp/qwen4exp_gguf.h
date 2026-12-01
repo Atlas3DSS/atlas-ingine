@@ -126,6 +126,9 @@ class Qwen4ExpGgufSet {
   std::vector<float> read_tensor_rows_f32(const GgufTensorEntry& entry, std::uint64_t first_row,
                                           std::uint64_t count) const;
   // Reads raw quantized bytes for `count` contiguous rows starting at `first_row` via POSIX pread.
+  // Batch OS page-cache readahead (POSIX_FADV_WILLNEED) for sparse tensor rows ahead of pread() workers.
+  std::size_t prefetch_tensor_rows(const GgufTensorEntry& entry,
+                                   std::span<const std::uint64_t> row_indices) const noexcept;
   void read_tensor_rows_raw(const GgufTensorEntry& entry, std::uint64_t first_row, std::uint64_t count,
                             std::span<std::uint8_t> out_raw) const;
 

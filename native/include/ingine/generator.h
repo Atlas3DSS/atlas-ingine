@@ -265,6 +265,9 @@ struct RuntimeOptions {
   //                         "uva" (2-tier HOT VRAM + zero-copy UVA pinned RAM, CUDA-graph capturable).
   int offload_vram_mb = 0;
   int offload_ram_mb = 12288;
+  // qwen4exp: host RAM cap in MiB for the decoded-F32 PLE row cache
+  // (0 = default 524,288 rows / ~320 MiB at ple_head_dim=160).
+  int ple_cache_mb = 0;
   std::string offload_mode = "auto";
   std::filesystem::path expert_ranking;     // optional JSON per-layer [24][128] homology/frequency scores
   std::filesystem::path dump_router_stats;  // optional JSON output path for observed [24][128] router hits

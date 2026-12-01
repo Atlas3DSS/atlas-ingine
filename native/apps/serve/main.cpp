@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
   int port = 8003, max_ctx = 65536, prefill_chunk = 3072, max_queue = 4, max_model_len = 0, park_mb = -1,
       park_host_mb = 0;
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
-  int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
+  int offload_vram_mb = 0, offload_ram_mb = 12288, ple_cache_mb = 0, expert_swaps = 0;
   int vram_max_tokens = 0, vram_target_tokens = 0, ram_q4_cap_gib = 0, elastic_q_tail = 0;
   bool elastic_v3_preset = false, v3_rare_idf_selectivity = false, v3_two_hop_bridge = false;
   double v3_idf_df_power = 0.0, v3_min_idf_ratio = 0.0;
@@ -252,6 +252,9 @@ int main(int argc, char** argv) {
   ap.option("--offload-vram-mb", "", "tiered MoE offloading VRAM cap in MiB (0 = off, e.g. 5888 for 6 GB GPU)",
             &offload_vram_mb);
   ap.option("--offload-ram-mb", "", "pinned host RAM cap in MiB for WARM experts (default 12288)", &offload_ram_mb);
+  ap.option("--ple-cache-mb", "",
+            "qwen4exp: host RAM cap in MiB for decoded-F32 PLE row cache (0 = default 524,288 rows / ~320 MiB)",
+            &ple_cache_mb);
   ap.option("--offload-mode", "{auto,dma-lru,uva}", "tiered offload transport mode", &offload_mode,
             {"auto", "dma-lru", "uva"});
   ap.option("--expert-ranking", "", "optional JSON with per-layer [24][128] homology/frequency scores", &expert_ranking);
@@ -580,6 +583,10 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+  if (ple_cache_mb < 0) {
+    std::cerr << "ingine-serve: error: --ple-cache-mb must be >= 0\n";
+    return 2;
+  }
   if (!std::isfinite(deep_host_ram_gb) || deep_host_ram_gb < 0.0 ||
       !std::isfinite(deep_vram_gb) || deep_vram_gb < 0.0 ||
       !std::isfinite(deep_kv_reserve_gb) || deep_kv_reserve_gb < 0.0 ||
@@ -771,6 +778,9 @@ int main(int argc, char** argv) {
       }
       no_vision = true;
       no_audio = true;
+    }
+    if (!is_qwen4exp && ap.given("--ple-cache-mb")) {
+      throw std::invalid_argument("--ple-cache-mb is only supported for qwen4exp");
     }
     if (is_qwen4exp) {
       if (parsed_loopcd_mode != ingine::model::LoopCdMode::Off) {
@@ -1029,6 +1039,7 @@ int main(int argc, char** argv) {
       options.audio = !no_audio;
       options.offload_vram_mb = offload_vram_mb;
       options.offload_ram_mb = offload_ram_mb;
+      options.ple_cache_mb = ple_cache_mb;
       options.offload_mode = offload_mode;
       options.expert_ranking = expert_ranking;
       options.dump_router_stats = dump_router_stats;

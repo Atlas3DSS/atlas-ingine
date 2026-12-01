@@ -472,8 +472,8 @@ void write_tiny_safetensors_gpu(const std::filesystem::path& path,
   out.write(reinterpret_cast<const char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
 }
 
-void test_synthetic_elastic_all_resident_vs_tiered_cache() {
-  TempDir td("synth_elastic_e2e");
+int write_synth_elastic_pack_gpu(const std::filesystem::path& dir, bool interleaved_ple,
+                                 const std::string& ple_format_name) {
   std::mt19937 rng(20261127u);
   using EntryTuple = std::tuple<std::string, std::string, std::vector<std::int64_t>, std::vector<std::uint8_t>>;
   std::vector<EntryTuple> m_entries;
@@ -625,23 +625,40 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
     add_bf16(p + "ffn_gate_inp.weight", {E, H}, 0.25f);
     add_f32(p + "ffn_gate_inp_shexp.weight", {H}, 0.1f);
   }
-  write_tiny_safetensors_gpu(td.path / "model-00001-of-00001.safetensors", m_entries);
+  write_tiny_safetensors_gpu(dir / "model-00001-of-00001.safetensors", m_entries);
 
   for (int si = 0; si < 2; ++si) {
     const std::string fn = "ple-0000" + std::to_string(si + 1) + "-of-00002.safetensors";
     const std::string pref = "ple.chunk_" + std::to_string(si);
-    write_tiny_safetensors_gpu(td.path / fn, {
-        {pref + ".weight", "U8", {20, 8}, u8_rand(20 * 8)},
-        {pref + ".weight_scale", "F8_E4M3", {20, 1}, std::vector<std::uint8_t>(20, 0x38u)},
-        {pref + ".weight_scale_2", "F32", {}, f32_scalar(0.05f)},
-    });
-    weight_map[pref + ".weight"] = fn;
-    weight_map[pref + ".weight_scale"] = fn;
-    weight_map[pref + ".weight_scale_2"] = fn;
+    auto codes = u8_rand(20 * 8);
+    std::vector<std::uint8_t> scales(20, 0x38u);
+    auto s2 = f32_scalar(0.05f);
+    if (!interleaved_ple) {
+      write_tiny_safetensors_gpu(dir / fn, {
+          {pref + ".weight", "U8", {20, 8}, std::move(codes)},
+          {pref + ".weight_scale", "F8_E4M3", {20, 1}, std::move(scales)},
+          {pref + ".weight_scale_2", "F32", {}, std::move(s2)},
+      });
+      weight_map[pref + ".weight"] = fn;
+      weight_map[pref + ".weight_scale"] = fn;
+      weight_map[pref + ".weight_scale_2"] = fn;
+    } else {
+      std::vector<std::uint8_t> ilv(20 * 9);
+      for (int r = 0; r < 20; ++r) {
+        std::memcpy(ilv.data() + static_cast<std::size_t>(r) * 9, codes.data() + static_cast<std::size_t>(r) * 8, 8);
+        ilv[static_cast<std::size_t>(r) * 9 + 8] = scales[static_cast<std::size_t>(r)];
+      }
+      write_tiny_safetensors_gpu(dir / fn, {
+          {pref + ".nvfp4_interleaved", "U8", {20, 9}, std::move(ilv)},
+          {pref + ".weight_scale_2", "F32", {}, std::move(s2)},
+      });
+      weight_map[pref + ".nvfp4_interleaved"] = fn;
+      weight_map[pref + ".weight_scale_2"] = fn;
+    }
   }
 
   {
-    std::ofstream cfg(td.path / "config.json");
+    std::ofstream cfg(dir / "config.json");
     cfg << R"({
       "model_type": "qwen4exp",
       "architectures": ["Qwen4ExpForCausalLM"],
@@ -688,7 +705,7 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
     })";
   }
   {
-    std::ofstream idx(td.path / "model.safetensors.index.json");
+    std::ofstream idx(dir / "model.safetensors.index.json");
     idx << "{\"metadata\":{\"total_size\":1024},\"weight_map\":{";
     bool first = true;
     for (const auto& [k, sf] : weight_map) {
@@ -699,7 +716,7 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
     idx << "}}\n";
   }
   {
-    std::ofstream qcfg(td.path / "hf_quant_config.json");
+    std::ofstream qcfg(dir / "hf_quant_config.json");
     qcfg << "{\"producer\":{\"name\":\"atlas-ingine-elastic\",\"version\":\"1.0\"},"
          << "\"quantization\":{\"quant_algo\":\"MIXED_PRECISION\",\"quantized_layers\":{";
     bool first = true;
@@ -709,9 +726,15 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
       qcfg << "\"" << k << "\":" << vj;
     }
     qcfg << "}},\"atlas_elastic\":{\"family\":\"qwen4exp\",\"profile\":\"atlas-56g\","
-         << "\"ple\":{\"format\":\"nvfp4\",\"num_shards\":2,\"chunk_rows\":20}}}\n";
+         << "\"ple\":{\"format\":\"" << ple_format_name << "\",\"num_shards\":2,\"chunk_rows\":20}}}\n";
   }
 
+  return V;
+}
+
+void test_synthetic_elastic_all_resident_vs_tiered_cache() {
+  TempDir td("synth_elastic_e2e");
+  const int V = write_synth_elastic_pack_gpu(td.path, /*interleaved_ple=*/false, "nvfp4");
   const std::vector<std::int32_t> seq = {3, 7, 11, 2, 19, 5, 13, 17, 23, 1, 4, 8, 12, 15};
 
   // Mode A: Elastic AllResident GPU
@@ -1638,6 +1661,77 @@ void test_real_gguf_if_configured() {
   std::printf("PASS test_real_gguf_if_configured\n");
 }
 
+void test_ple_interleaved_prefetch_and_cache_budget_gpu() {
+  TempDir td_split("ple_gpu_split");
+  TempDir td_inter("ple_gpu_inter");
+  TempDir td_auto("ple_gpu_auto");
+  const int V = write_synth_elastic_pack_gpu(td_split.path, /*interleaved_ple=*/false, "nvfp4");
+  CHECK(write_synth_elastic_pack_gpu(td_inter.path, /*interleaved_ple=*/true, "nvfp4_interleaved") == V);
+  CHECK(write_synth_elastic_pack_gpu(td_auto.path, /*interleaved_ple=*/true, "nvfp4") == V);
+
+  const std::vector<std::int32_t> prefill_seq = {3, 7, 11, 2, 19, 5, 13, 17, 23, 1, 4, 8, 12,
+                                                 15, 6, 9, 21, 0, 14, 18, 22, 10, 16, 20, 3};
+  const std::vector<std::int32_t> decode_seq = {19, 2, 17, 5};
+
+  auto run_pack = [&](const std::filesystem::path& dir, std::uint64_t ple_bytes, std::uint64_t* out_slots,
+                      std::uint64_t* out_alloc_bytes) {
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = dir;
+    opts.max_ctx = 64;
+    opts.prefill_chunk = 8;
+    opts.ple_cache_bytes = ple_bytes;
+    Qwen4ExpGpuBackend gpu(opts);
+    const auto& st = gpu.load_stats();
+    if (out_slots) *out_slots = st.ple_cache_slots;
+    if (out_alloc_bytes) *out_alloc_bytes = st.ple_cache_bytes;
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    CHECK(gs != nullptr);
+    std::vector<float> logits;
+    gpu.forward_chunk_gpu(*gs, prefill_seq, /*compute_last_logits=*/false, &logits);
+    for (std::size_t i = 0; i < decode_seq.size(); ++i) {
+      logits = gpu.forward_token_logits_gpu(*gs, decode_seq[i], /*compute_logits=*/i + 1 == decode_seq.size());
+    }
+    CHECK(logits.size() == static_cast<std::size_t>(V));
+    for (float v : logits) CHECK(std::isfinite(v));
+    return logits;
+  };
+
+  std::uint64_t split_slots = 0, split_bytes = 0;
+  std::uint64_t inter_slots = 0, inter_bytes = 0;
+  std::uint64_t auto_slots = 0, auto_bytes = 0;
+  const auto logits_split = run_pack(td_split.path, /*ple_bytes=*/0, &split_slots, &split_bytes);
+  const auto logits_inter = run_pack(td_inter.path, /*ple_bytes=*/0, &inter_slots, &inter_bytes);
+  const auto logits_auto = run_pack(td_auto.path, /*ple_bytes=*/0, &auto_slots, &auto_bytes);
+
+  CHECK(split_slots == (1u << 19));
+  CHECK(inter_slots == (1u << 19));
+  CHECK(auto_slots == (1u << 19));
+  CHECK(split_bytes > 0 && inter_bytes == split_bytes && auto_bytes == split_bytes);
+  CHECK(std::memcmp(logits_split.data(), logits_inter.data(), logits_split.size() * sizeof(float)) == 0);
+  CHECK(std::memcmp(logits_split.data(), logits_auto.data(), logits_split.size() * sizeof(float)) == 0);
+
+  // Small host PLE cache budget (1024 B -> 12 slots < 40 rows -> exercises host cache evictions + refetch)
+  std::uint64_t tiny_slots = 0, tiny_bytes = 0;
+  const auto logits_tiny = run_pack(td_inter.path, /*ple_bytes=*/1024, &tiny_slots, &tiny_bytes);
+  CHECK(tiny_slots < 40u);
+  CHECK(tiny_bytes <= 1024u);
+  CHECK(std::memcmp(logits_split.data(), logits_tiny.data(), logits_split.size() * sizeof(float)) == 0);
+
+  // Expanded host PLE cache budget (64 MiB at ple_head_dim=16 -> exceeds default 524,288 rows)
+  std::uint64_t big_slots = 0, big_bytes = 0;
+  constexpr std::uint64_t k64M = 64ull << 20;
+  const auto logits_big = run_pack(td_inter.path, k64M, &big_slots, &big_bytes);
+  CHECK(big_slots > (1u << 19));
+  CHECK(big_bytes <= k64M);
+  CHECK(std::memcmp(logits_split.data(), logits_big.data(), logits_split.size() * sizeof(float)) == 0);
+
+  std::printf("PASS test_ple_interleaved_prefetch_and_cache_budget_gpu (default_slots=%llu tiny_slots=%llu big_slots=%llu)\n",
+              static_cast<unsigned long long>(inter_slots),
+              static_cast<unsigned long long>(tiny_slots),
+              static_cast<unsigned long long>(big_slots));
+}
+
 }  // namespace
 
 int main() {
@@ -1654,6 +1748,7 @@ int main() {
     test_chunked_prefill_parity();
     test_pp4_mixed_vram_and_selective_p2p_guard();
     test_qwen4exp_loop_ready_taps_and_parking();
+    test_ple_interleaved_prefetch_and_cache_budget_gpu();
   }
   test_real_gguf_if_configured();
   std::printf("qwen4exp_gpu_e2e: PASS\n");
