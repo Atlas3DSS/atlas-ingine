@@ -2,6 +2,8 @@
 
 Verified measurements, harnesses, patches, and negative findings for foveated narrow-window execution, host-gated Eye-of-Sauron escalation, and external SemiAnalysis InferenceX `AgentX` multi-turn serving on single consumer GPUs. Every artifact hash is pinned in [SHA256SUMS.txt](SHA256SUMS.txt).
 
+*Redactions: the user name, home and mount paths, host names, GPU serial identifiers, PCI addresses and job identifiers in these files are replaced by fixed placeholders (`user`, `~/`, `[local-disk]/`, `workstation`, `client-host`, `local_4090`, `GPU-[redacted]`, `[redacted-bus]`, `[job-id]`, `[lease-id]`). No line was removed and no number was changed. [REDACTIONS.json](REDACTIONS.json) lists the files and counts; sections 9 to 11 have a `MANIFEST.json` each. `SHA256SUMS.txt` describes the files as published; hashes stored inside receipts and manifests describe the files before redaction.*
+
 ## 1. SemiAnalysis InferenceX AgentX — Single RTX 4090 (External Anti-Psyop Benchmark)
 
 *Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`agentx-harness==1.0.14`, date-pinned full corpus `semianalysis_cc_traces_weka_062126`, zero `--unsafe-override`, zero client truncation) · PATCHED OVER `main` `6792100` (patch [agentx_ignore_eos_plus_elastic_cache.patch](agentx_4090/agentx_ignore_eos_plus_elastic_cache.patch)).*
@@ -50,7 +52,7 @@ Adding bounded multi-session `ElasticParked` checkpointing in host RAM (strictly
 
 ### Single RTX PRO 6000 Blackwell (`96 GB` VRAM — Exact Dense `<=589K` + `44 GiB` VRAM Park, `<=4 GiB` Host Cgroup)
 
-*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`agentx-harness==1.0.14`, `semianalysis_cc_traces_weka_062126`, `c=4`, seed `42`, zero `--unsafe-override`) · SINGLE RTX PRO 6000 BLACKWELL (`sm_120a`, CUDA `13.4.92`, `--max-ctx 589824 --dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --no-vision --park-mb 45056 --park-host-mb 0 --max-batch 1 --max-queue 256`; client load driver on Quincy CPU over localhost SSH tunnel to stay inside Devbox's `4 GiB` cgroup2 RAM cap). Hardware/tier difference vs RTX 4090: PRO 6000 runs exact dense FP8 attention across `<=589,824` tokens with `44 GiB` Tier-0 VRAM parking (`0` host-RAM parking), whereas RTX 4090 runs dense `<=65,536` + Elastic Arm3 Q4_0 + host-RAM parking.*
+*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`agentx-harness==1.0.14`, `semianalysis_cc_traces_weka_062126`, `c=4`, seed `42`, zero `--unsafe-override`) · SINGLE RTX PRO 6000 BLACKWELL (`sm_120a`, CUDA `13.4.92`, `--max-ctx 589824 --dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --no-vision --park-mb 45056 --park-host-mb 0 --max-batch 1 --max-queue 256`; client load driver on client-host CPU over localhost SSH tunnel to stay inside workstation's `4 GiB` cgroup2 RAM cap). Hardware/tier difference vs RTX 4090: PRO 6000 runs exact dense FP8 attention across `<=589,824` tokens with `44 GiB` Tier-0 VRAM parking (`0` host-RAM parking), whereas RTX 4090 runs dense `<=65,536` + Elastic Arm3 Q4_0 + host-RAM parking.*
 
 | Metric (`c=4`, seed `42`, `semianalysis_cc_traces_weka_062126`) | PRO 6000 **`900 s`** (`vram576k`) | PRO 6000 **`3600 s`** (`vram576k`, `att-49b5d2bf`) |
 |---|---|---|
@@ -66,7 +68,7 @@ Adding bounded multi-session `ElasticParked` checkpointing in host RAM (strictly
 
 *Forensic audit notes:*
 - `osl_mismatch_count = 0` in both runs; `branch_stats.children_truncated = 17` (`900 s`) and `16` (`3600 s`) in the AgentX trace exports.
-- The `19` errors in the `3600 s` run consist of `15` upfront `HTTP 400` refusals from `check_kv_admission` on prompts of `591,652..624,995` tokens (above `--max-ctx 589824`, where Elastic Arm3 required `~5.87–6.22 GiB` host RAM against `0.93–1.24 GiB` remaining inside Devbox's `4 GiB` cgroup2 RAM cap) plus `4` `InvalidInferenceResultError` empty-stream events; `0` OOMs and `0` crashes occurred.
+- The `19` errors in the `3600 s` run consist of `15` upfront `HTTP 400` refusals from `check_kv_admission` on prompts of `591,652..624,995` tokens (above `--max-ctx 589824`, where Elastic Arm3 required `~5.87–6.22 GiB` host RAM against `0.93–1.24 GiB` remaining inside workstation's `4 GiB` cgroup2 RAM cap) plus `4` `InvalidInferenceResultError` empty-stream events; `0` OOMs and `0` crashes occurred.
 - *Raw exports:* [agentx_pro6000/SHA256SUMS.txt](agentx_pro6000/SHA256SUMS.txt) (`22/22` primary files; the 4 multi-MB 1 s timeslice dumps are omitted from git and remain SHA-256 pinned inside each `antipsyop_receipt.json`):
   - `900 s`: [profile_export_aiperf.json](agentx_pro6000/pro6000_c4_900s_vram576k/agentx_artifacts/profile_export_aiperf.json) · [profile_export.jsonl](agentx_pro6000/pro6000_c4_900s_vram576k/agentx_artifacts/profile_export.jsonl) · [antipsyop_receipt.json](agentx_pro6000/pro6000_c4_900s_vram576k/antipsyop_receipt.json) · [pro6000_config_notes.json](agentx_pro6000/pro6000_c4_900s_vram576k/pro6000_config_notes.json) · [gpu_telemetry.csv](agentx_pro6000/pro6000_c4_900s_vram576k/gpu_telemetry.csv)
   - `3600 s`: [profile_export_aiperf.json](agentx_pro6000/pro6000_c4_3600s_vram576k/agentx_artifacts/profile_export_aiperf.json) · [profile_export.jsonl](agentx_pro6000/pro6000_c4_3600s_vram576k/agentx_artifacts/profile_export.jsonl) · [antipsyop_receipt.json](agentx_pro6000/pro6000_c4_3600s_vram576k/antipsyop_receipt.json) · [pro6000_config_notes.json](agentx_pro6000/pro6000_c4_3600s_vram576k/pro6000_config_notes.json) · [gpu_telemetry.csv](agentx_pro6000/pro6000_c4_3600s_vram576k/gpu_telemetry.csv)
@@ -109,18 +111,20 @@ Each case places a subtle production-class bug (all existing tests pass on buggy
 
 ## 4. Official SWE-bench Pro V2 (External Repository-Level Verification — Gold-Verified Go Subset)
 
-*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`ScaleAI/SWE-bench_Pro`, `default` config, `642` V2 test tasks) · SINGLE RTX 4090 (`Inkling-2-Mini` 9B, `temp=0.0`, single-shot `SEARCH/REPLACE`, `enable_thinking=False`).*
+*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`ScaleAI/SWE-bench_Pro`, `default` config, `642` V2 test tasks) · SINGLE RTX 4090 (`Inkling-2-Mini`, `temp=0.0`, single-shot `SEARCH/REPLACE`, `enable_thinking=False`).*
 
 - **Double gold-patch environment gate (zero false-negative confounds):** Every task entering the Go benchmark passed BOTH `base_commit + test_patch -> FAIL` AND `base_commit + gold_patch + test_patch -> PASS (rc == 0)` natively via `go test` across `future-architect/vuls`, `navidrome/navidrome`, and `flipt-io/flipt` (`12/13` scanned passed gold gate; `1` `flipt` task skipped).
 - **Results (`12/12` gold-verified Go tasks):**
   - **Arm A (`monolithic_wide`, `~48.8K` tok/task):** **`1/12` (`8.33%`)** resolved (`navidrome-09ae41a2`), `586,001` total prompt tokens (`10/12` replies produced `0` parseable `SEARCH/REPLACE` edits; `go test` ran on `2/12`).
-  - **Arm B (`foveated_spykids_eos`, `K=4` blind eyes + blind `go build` gate + Eye-of-Sauron):** **`1/12` (`8.33%`)** resolved (`navidrome-09ae41a2`), `794,666` total prompt tokens (`6/12` replies produced parseable edits — `3×` Arm A — while `6/12` had `0` parseable edits; `12/12` triggered Eye-of-Sauron because single-shot 9B blind eyes did not reach cross-eye consensus without multi-turn tool/test feedback).
+  - **Arm B (`foveated_spykids_eos`, `K=4` blind eyes + blind `go build` gate + Eye-of-Sauron):** **`1/12` (`8.33%`)** resolved (`navidrome-09ae41a2`), `794,666` total prompt tokens (`6/12` replies produced parseable edits — `3×` Arm A — while `6/12` had `0` parseable edits; `12/12` triggered Eye-of-Sauron because single-shot blind eyes did not reach cross-eye consensus without multi-turn tool/test feedback).
   - *Honest measurement note:* Because raw model text was not persisted on parse misses, `1/12` reflects single-shot edit-format/truncation compliance (`10/12` Arm A and `6/12` Arm B had `0` applied edits) as much as underlying bug-solving ability.
-- **Honest Python no-Docker audit ([python_nodocker_gold_verify_audit.json](swebench_pro_v2/python_nodocker_gold_verify_audit.json)):** An initial native Python 3.12 run without SWE-bench Pro's per-repo Docker containers scanned `55` tasks (`ansible`, `qutebrowser`, `openlibrary`); our mandatory gold-patch audit proved only `2/16` passed even with the gold patch (`14/16` failed gold due to missing Python 3.11 / `pytest-qt` Docker dependencies; `0/2` solved single-shot by 9B). Those 14 confounded tasks are excluded from scores and archived transparently.
-- **Bounded Sky-Escalation Pareto Sweep (`#1574`, [spykids_sky_escalation_1574/pareto_summary.json](spykids_sky_escalation_1574/pareto_summary.json)):** Escalating the `11` unsolved Go tasks from local 9B (`1/12` retained with monotonic `commit-or-keep`, `0` regressions) to `anthropic/claude-sonnet-4.6` under bounded prompt budgets (`B_2048`, `B_4096`, `B_8192`, `B_16384`) yielded **`0` incremental rescues** (`1/12` across all four bounded arms, `37,588..184,793` Sky tokens, `$0.35..$0.95` USD), whereas `full_context` reached **`4/12`** (`+3` rescues, `563,353` Sky tokens, `$2.14` USD, `$0.71/rescue`). Bounded micro-escalations `<=16K` did not carry enough cross-file context for single-shot repository patches.
+- **Honest Python no-Docker audit ([python_nodocker_gold_verify_audit.json](swebench_pro_v2/python_nodocker_gold_verify_audit.json)):** An initial native Python 3.12 run without SWE-bench Pro's per-repo Docker containers scanned `55` tasks (`ansible`, `qutebrowser`, `openlibrary`); our mandatory gold-patch audit proved only `2/16` passed even with the gold patch (`14/16` failed gold due to missing Python 3.11 / `pytest-qt` Docker dependencies; `0/2` solved single-shot by the local model). Those 14 confounded tasks are excluded from scores and archived transparently.
+- **Bounded Sky-Escalation Pareto Sweep (`#1574`, [spykids_sky_escalation_1574/pareto_summary.json](spykids_sky_escalation_1574/pareto_summary.json)):** Escalating the `11` unsolved Go tasks from the local model (`1/12` retained with monotonic `commit-or-keep`, `0` regressions) to `anthropic/claude-sonnet-4.6` under bounded prompt budgets (`B_2048`, `B_4096`, `B_8192`, `B_16384`) yielded **`0` incremental rescues** (`1/12` across all four bounded arms, `37,588..184,793` Sky tokens, `$0.35..$0.95` USD), whereas `full_context` reached **`4/12`** (`+3` rescues, `563,353` Sky tokens, `$2.14` USD, `$0.71/rescue`). Bounded micro-escalations `<=16K` did not carry enough cross-file context for single-shot repository patches.
 - *Raw artifacts:* [go_4090_summary.json](swebench_pro_v2/go_4090_summary.json) · [go_4090_tasks.jsonl](swebench_pro_v2/go_4090_tasks.jsonl) · [python_nodocker_gold_verify_audit.json](swebench_pro_v2/python_nodocker_gold_verify_audit.json) · [spykids_sky_escalation_1574/pareto_summary.json](spykids_sky_escalation_1574/pareto_summary.json) · [spykids_sky_escalation_1574/pareto_tasks.jsonl](spykids_sky_escalation_1574/pareto_tasks.jsonl) · [spykids_sky_escalation_1574/SHA256SUMS.txt](spykids_sky_escalation_1574/SHA256SUMS.txt).
 
 ## 5. Official NVIDIA RULER (`4K..262K` Complete — 9/13-Task Subset)
+
+*Superseded for the 24-token query and the full 13 tasks by [section 10](#10-ruler-1313-and-babilong-with-the-24-token-query-1720). The run below is the earlier one, with the 256-token query.*
 
 *Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`NVIDIA/RULER` commit `db43f92f`, official `string_match_all`/`string_match_part`, `9/13`-task subset × `16` samples/length × `6` lengths = `864` prompts, `0` errors) · SINGLE RTX 4090 (`Inkling-2-Mini` `--max-ctx 65536 --dense-fp8 --kv-fp8`, `temp=0.0`, `enable_thinking=False`). Note: `9/13` tasks evaluated (`niah_multikey_2`, `niah_multikey_3`, `niah_single_3` omitted from this run; `cwe` skipped because upstream `english_words.json` is an LFS stub in shallow clones); `65,536` blends `133` Elastic prompts (`>65,536` actual tok) with `11` Dense `fwe` prompts (`<=65,536` actual tok).*
 
@@ -137,6 +141,8 @@ Each case places a subtle production-class bug (all existing tests pass on buggy
 - *Raw artifacts:* [ruler_4k_262k_summary.json](ruler_4090/ruler_4k_262k_summary.json) · [ruler_4k_262k_samples.jsonl](ruler_4090/ruler_4k_262k_samples.jsonl) · [ruler_4k_65k_summary.json](ruler_4090/ruler_4k_65k_summary.json) · [ruler_4k_65k_samples.jsonl](ruler_4090/ruler_4k_65k_samples.jsonl).
 
 ## 6. Official BABILong (`4k..256k` Complete — `qa1..qa5`)
+
+*The `64k..256k` rows with the 24-token query are in [section 10](#10-ruler-1313-and-babilong-with-the-24-token-query-1720). The run below is the earlier one, with the 256-token query.*
 
 *Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`RMT-team/babilong`, `qa1..qa5` × `25` samples/cell × `6` lengths = `750` prompts, `0` errors) · SINGLE RTX 4090 (`Inkling-2-Mini` `--max-ctx 65536 --dense-fp8 --kv-fp8`, `temp=0.0`, `enable_thinking=False`).*
 
@@ -181,6 +187,8 @@ Each case places a subtle production-class bug (all existing tests pass on buggy
 
 ## 8. 100M-Token Tier-3 NVMe Spill Overflow Audit & 1M RTX 5090 Calibration (`#1653`)
 
+*The live run at 104,857,600 tokens is in [section 9](#9-live-104857600-token-nvme-spill-run-on-one-rtx-5090-1653). The checks below came before it.*
+
 *Scope: CPU OVERFLOW & INDEX PROOF (`400,000` pages / `102.4M` tokens) + LIVE RTX 5090 1M TIER-3 NVME SPILL SMOKE (`eval_thermal_kv_1021`, `Inkling-2-Mini`, `--ram-q4-cap-gib 0`, `--prefill-chunk 3072`).*
 
 - **CPU overflow & speed verification (`model_thermal_kv_100m_overflow_cpu`, `4/4` suites PASS):**
@@ -191,3 +199,53 @@ Each case places a subtle production-class bug (all existing tests pass on buggy
   - `64K/32K` active window: **`24/24`** passed, `9,144 tok/s` prefill (`109.4 s`), `37.3 s` compaction, `8.06 GiB` spilled (`0` CRC errors), `19.44 GiB` peak VRAM, `6.54 GiB` RSS, `235.9 tok/s` decode; live GPU `100,000,000` vs `100,000,001` FP64 `tau` check passed (`kpos_delta=1`, finite & distinct logits).
   - `16K/8K` active window: **`22/24`** passed, `11,316 tok/s` prefill (`88.4 s`), `26.9 s` compaction, `8.40 GiB` spilled (`0` CRC errors), `18.69 GiB` peak VRAM, `2.55 GiB` RSS, `263.1 tok/s` decode.
 - *Raw artifacts:* [thermal_kv_100m_1653/code_audit_100m.md](thermal_kv_100m_1653/code_audit_100m.md) · [thermal_kv_100m_1653/cpu_overflow_test_output.txt](thermal_kv_100m_1653/cpu_overflow_test_output.txt) · [thermal_kv_100m_1653/smoke_1m_64k_eval.json](thermal_kv_100m_1653/smoke_1m_64k_eval.json) · [thermal_kv_100m_1653/smoke_1m_16k_eval.json](thermal_kv_100m_1653/smoke_1m_16k_eval.json) · [thermal_kv_100m_1653/smoke_1m_compare.log](thermal_kv_100m_1653/smoke_1m_compare.log) · [thermal_kv_100m_1653/SHA256SUMS.txt](thermal_kv_100m_1653/SHA256SUMS.txt).
+
+## 9. Live 104,857,600-Token NVMe Spill Run on One RTX 5090 (`#1653`)
+
+*Scope: WHOLE MODEL, MEASURED · ONE RUN · SYNTHETIC TEST (a deterministic filler stream with `264` planted spans and `96` questions, not natural prose) · SINGLE RTX 5090 32 GB on a rented host with `124 GiB` RAM · `main` at `965944c`, evaluation program `eval_thermal_kv_1021` (one arm, `Arm3_Thermal_Ledger_DeepMetal`, no baseline arm, not through `ingine-serve`). The four lengths are checkpoints of one stream, not four runs.*
+
+| Length (tokens) | Right of 24 | GPU memory | Host RAM peak | Pages on NVMe | Mean page search | Decode probe (128 tok) |
+|---:|---:|---:|---:|---:|---:|---:|
+| `1,048,576` | `24` | `19.44 GiB` | `6.92 GiB` | `8.64 GiB` | `216.6 ms` | `249.08 tok/s` |
+| `10,485,760` | `24` | `19.44 GiB` | `9.23 GiB` | `89.47 GiB` | `36.2 ms` | `243.64 tok/s` |
+| `52,428,800` | `22` | `19.44 GiB` | `19.48 GiB` | `449.31 GiB` | `54.4 ms` | `239.07 tok/s` |
+| `104,857,600` | `24` | `19.44 GiB` | `32.30 GiB` | `899.13 GiB` | `75.3 ms` | `229.47 tok/s` |
+
+- `94 / 96` over the four lengths; at `104,857,600` tokens `8 / 8` early, `8 / 8` middle and `8 / 8` late in the stream. Both misses are three-step questions at `52,428,800` tokens: one had every page it needed and still answered wrong, one ran out of its `8`-page budget.
+- `704 / 704` page checksums passed on the questions (`0` checksum or I/O errors). The run took `16,371.0 s` (`4 h 32 min 51 s`) end to end: `11,605.5 s` (`3 h 13 min`) of prefill at `9,035.2 tok/s` and `3,878.6 s` (`1 h 04 min`) writing pages to the drive. A question at the last length took `0.464 s` start to finish. The decode probe excludes page search and the question's own prefill.
+- *Files:* [VERDICT_REPORT.md](thermal_kv_100m_rtx5090/VERDICT_REPORT.md) · [thermal_kv_100m_rtx5090_eval.json](thermal_kv_100m_rtx5090/thermal_kv_100m_rtx5090_eval.json) · [sanity_1m_eval.json](thermal_kv_100m_rtx5090/sanity_1m_eval.json) · [MANIFEST.json](thermal_kv_100m_rtx5090/MANIFEST.json) · [SHA256SUMS.txt](thermal_kv_100m_rtx5090/SHA256SUMS.txt). The evaluation program uses its own copy of the retrieval code, checked bit-identical to the server's on CPU ([cpu_eval_retrieval.log](thermal_kv_100m_rtx5090/cpu_eval_retrieval.log)). The question pack and the rental provider's receipts are not published (the report states the rental price); `MANIFEST.json` lists what was redacted.
+
+## 10. RULER `13/13` and BABILong with the 24-Token Query (`#1720`)
+
+*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARKS (`NVIDIA/RULER` `db43f92f`, all `13` tasks × `16` prompts × `6` lengths = `1,248` prompts; `RMT-team/babilong`, `qa1..qa5` × `25` prompts × `3` lengths = `375` prompts; `0` errors) · RTX 4090 24 GB cards (`4K..64K` and BABILong on `b7a31d3` with `INGINE_ELASTIC_Q_TAIL=24`; RULER `128K` and `256K` on `c1c110d` plus a read-only logging patch, three rented cards).*
+
+| | `4K` | `16K` | `32K` | `64K` | `128K` | `256K` |
+|---|---:|---:|---:|---:|---:|---:|
+| RULER, 13 tasks, 24-token query | `96.15` | `94.70` | `94.90` | `89.47` | `84.56` | `82.60` |
+| RULER, the 9 tasks of section 5, 24-token query | `94.44` | `92.55` | `93.06` | `90.76` | `86.59` | `84.46` |
+| RULER, the 9 tasks of section 5, 256-token query | `94.44` | `92.55` | `93.06` | `79.83` | `62.38` | `57.89` |
+| BABILong, 24-token query | — | — | — | `69.60` | `52.00` | `41.60` |
+| BABILong, 256-token query (section 6) | — | — | — | `57.60` | `42.40` | `31.20` |
+
+- The query length was chosen on the `92` BABILong prompts at `64k` that exceed the window (section 6). RULER and BABILong at `128k` and `256k` were not used to choose it.
+- Mean of the 13 tasks over `4K..128K`: `91.96`. On the same five-length mean, eight rows of the published table (`500` prompts a task, with `8K`, without `256K`) are higher: `Jamba-1.5-large` `95.92`, `Gemini-1.5-Pro` `95.78`, `Qwen2.5-14B-Instruct-1M` `94.82`, `Qwen3-235B-A22B` `94.62`, `Qwen3-14B` `93.92`, `Jamba-1.5-mini` `93.56`, `Qwen3-32B` `93.28`, `EXAONE-4.0-32B` `92.74`. `Qwen2.5-7B-Instruct-1M` is `91.14` and `Qwen3-30B-A3B` `90.50`. The README figure draws seven selected rows of that table (`87.24` to `95.78`) and seven selected models from the public BABILong result files; at `16` and `25` prompts a cell, rows within a few points of ours cannot be told apart.
+- Where it still falls: `cwe` `45.00` at `128K` and `51.25` at `256K`; `niah_multikey_3` `75.00`, `75.00` and `68.75` at `64K`, `128K` and `256K`. Worse than with the 256-token query: RULER `qa_2` at `64K` (`56.25` to `50.00`) and `vt` at `128K` (`100.00` to `97.50`); BABILong `qa3` at `128k` (`32.0` to `28.0`). BABILong gained `50` answers and lost `10` over the `375` prompts.
+- *Files:* [report.md](gold1_ruler13_babilong_qtail24/report.md) · [gold1_summary.json](gold1_ruler13_babilong_qtail24/gold1_summary.json) · [ruler13_4k_256k_qtail24_summary.json](gold1_ruler13_babilong_qtail24/ruler13_4k_256k_qtail24_summary.json) · [babilong_64k_256k_qtail24_summary.json](gold1_ruler13_babilong_qtail24/babilong_64k_256k_qtail24_summary.json) · [MANIFEST.json](gold1_ruler13_babilong_qtail24/MANIFEST.json) · [SHA256SUMS.txt](gold1_ruler13_babilong_qtail24/SHA256SUMS.txt). Per-sample files are not published.
+
+## 11. AgentX on One RTX PRO 6000: Two Engines, Same Model (`#1721`)
+
+*Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`agentx-harness==1.0.14`, `semianalysis_cc_traces_weka_062126`, `c=4`, seed `42`, `900 s`) · SINGLE RTX PRO 6000 BLACKWELL · `Inkling-2-Mini` at two quantizations: `atlas-ingine` NVFP4 (the `900 s` run of section 1) and a third-party in-progress llama.cpp port of this model (commit `d7cb78c`, branch `inkling2-loop`, not a llama.cpp release) on a Q8_0 GGUF: 8-bit weights against our 4-bit. No 4-bit GGUF ran; an NVFP4 GGUF failed to load.*
+
+| Metric | `atlas-ingine` | llama.cpp port |
+|---|---:|---:|
+| `submission_valid` | `true` | `false` (`33.2%` of the window covered, `95%` required) |
+| Requests answered | `189` | `49` |
+| Output throughput | `166.10 tok/s` | `9.74 tok/s` |
+| Per-session speed | `350.70 tok/s` | `45.80 tok/s` |
+| First token, `p50` / `p99` | `382.3 ms` / `83,246.5 ms` | `3,161.6 ms` / `19,646.0 ms` |
+| Longest prompt answered | `495,859` tokens | `72,041` tokens |
+| Peak VRAM / host RSS | `74.55 GiB` / `1.60 GiB` | `87.60 GiB` / `4.18 GiB` |
+
+- The llama.cpp figures cover short prompts only: its long turns did not finish inside the `900 s` window, which is also why its `p99` first-token wait is the lower one. It was run with four independent `524,288`-token slots after two other configurations failed ([SUMMARY.md](gold2_agentx_matched_engines/SUMMARY.md)).
+- With `Qwen3.8-27B` the same comparison has no result. Our backend for that model stopped at warm-up (`max_ctx <= 262,144`); SGLang `0.5.9` answered `54` requests at `12.35` output tok/s and was not `submission_valid` (`83.9%` covered); vLLM `0.16.0` does not support this architecture (registry check, not run).
+- *Files:* [SUMMARY.md](gold2_agentx_matched_engines/SUMMARY.md) · [summary.json](gold2_agentx_matched_engines/summary.json) · [MANIFEST.json](gold2_agentx_matched_engines/MANIFEST.json) · [SHA256SUMS.txt](gold2_agentx_matched_engines/SHA256SUMS.txt), with the `profile_export_aiperf.json` and receipt of each run. Raw server and harness logs are not published.

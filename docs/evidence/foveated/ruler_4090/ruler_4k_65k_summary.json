@@ -16,7 +16,7 @@
   },
   "hardware": {
     "utc": "2026-11-30T18:32:59.468845+00:00",
-    "gpu": "NVIDIA GeForce RTX 4090, 24564 MiB, 620.73.04, 00000000:41:00.0",
+    "gpu": "NVIDIA GeForce RTX 4090, 24564 MiB, 620.73.04, [redacted-bus]",
     "nvcc": "Build cuda_12.8.r12.8/compiler.35404655_0",
     "cpu_model": "AMD EPYC 7642 48-Core Processor",
     "vcpus": 192,

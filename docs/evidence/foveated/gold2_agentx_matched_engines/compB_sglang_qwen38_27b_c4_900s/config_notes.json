@@ -1,0 +1,20 @@
+{
+  "schema": "atlas-gold2-config-disclosure/v1",
+  "comparison": "Comparison B: Shared Qwen3.8-27B (Qwen3_5ForConditionalGeneration) on 1x RTX PRO 6000 Blackwell (96 GiB)",
+  "engine": "SGLang 0.5.9 (PyTorch 2.9.1+cu128)",
+  "selected_config": "fp8w_fp8kv_triton_589k",
+  "serving_flags": "--context-length 589824 --quantization fp8 --kv-cache-dtype fp8_e4m3 --attention-backend triton",
+  "model_path": "~/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+  "model_id": "qwen38-27b",
+  "quantization_disclosure": "SGLang 0.5.9 rejects ModelOpt MIXED_PRECISION (FP8+NVFP4) checkpoints (modelopt_quant.py:1053), so SGLang serves the exact same Qwen3.8-27B model from its BF16 HF weights with online FP8 quantization (--quantization fp8, RadixAttention, chunked prefill 8192, --attention-backend triton, SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 --context-length 589824). vLLM 0.16.0 does NOT support Qwen3_5ForConditionalGeneration (verified from vllm ModelRegistry).",
+  "env_overrides": {
+    "SGLANG_DISABLE_CUDNN_CHECK": "1 (CuDNN 9.10 vs 9.15 Conv3d multimodal check; text-only benchmark)",
+    "SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN": "1 (allows 589,824 ctx to avoid sandbagging SGLang on >262K AgentX turns)",
+    "PYTHONPATH": "/tmp/gold2_agentx_scripts/pyshim (shims missing mistral_common.ReasoningEffort for transformers AutoProcessor)"
+  },
+  "cgroup_memory_peak_bytes": 17179869184,
+  "extra_sha256": {
+    "server.log": "4c3117b0da847fa0fc44ad945d300b366d7f535799891f7bd2aa03c117aaf05a",
+    "antipsyop_receipt.json": "7b78e9696db63b8f75d9c51e16eb18d72952ab2705f5ede30016a5d73112de78"
+  }
+}

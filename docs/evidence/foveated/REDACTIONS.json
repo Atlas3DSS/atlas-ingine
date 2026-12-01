@@ -1,0 +1,341 @@
+{
+ "folder": "docs/evidence/foveated",
+ "scope": "README.md and every folder except thermal_kv_100m_rtx5090, gold1_ruler13_babilong_qtail24, gold2_agentx_matched_engines (each of those has its own MANIFEST.json)",
+ "redacted": "User name, home and mount paths, host names, GPU serial identifiers, PCI addresses, rental numbers, job and lease identifiers, each replaced by a fixed placeholder. No line was removed and no number in any file was changed.",
+ "placeholders": {
+  "host_client": "client-host",
+  "host_main": "workstation",
+  "job_id": "[job-id]",
+  "home_results": "results/",
+  "mount_path": "[local-disk]/",
+  "gpu_uuid": "GPU-[redacted]",
+  "host_alias": "client-host",
+  "home_path": "~/",
+  "user_name": "user",
+  "lease_id": "[lease-id]",
+  "host_wsl": "local_4090",
+  "pci_bus": "[redacted-bus]",
+  "rental_id": "[rental-id]",
+  "container_host": "rented-host"
+ },
+ "replacements_by_rule": {
+  "host_client": 18,
+  "host_main": 18,
+  "job_id": 6,
+  "home_results": 2,
+  "mount_path": 12,
+  "gpu_uuid": 4,
+  "host_alias": 219,
+  "home_path": 35,
+  "user_name": 468,
+  "lease_id": 3,
+  "host_wsl": 2,
+  "pci_bus": 7,
+  "rental_id": 1,
+  "container_host": 1
+ },
+ "hashes": "SHA256SUMS.txt here and in each folder describe the files as published. Hashes stored inside receipts, manifests and summaries (for example the sha256 map of an antipsyop_receipt.json, or hurdle_1652/manifest.json) describe the files before redaction and were not changed; sha256_before below is that earlier hash for each file changed here.",
+ "files": [
+  {
+   "file": "README.md",
+   "sha256_before": "b98ebc500e6844cbd65f49802eb078e87cea7a2a4212f16ef571841443ffcb68",
+   "redactions": {
+    "host_client": 1,
+    "host_main": 2
+   }
+  },
+  {
+   "file": "agentx_pro6000/pro6000_c4_3600s_vram576k/agentx_stderr.log",
+   "sha256_before": "71129ff6abf2c7c948891722ce96597e06c5ac216fd05cc5f6703318ea9bffa7",
+   "redactions": {
+    "job_id": 1,
+    "host_client": 1
+   }
+  },
+  {
+   "file": "agentx_pro6000/pro6000_c4_3600s_vram576k/antipsyop_receipt.json",
+   "sha256_before": "c54e306188e97cfe6d7e2f1404b9b1e8538eeab716b741d4be4664c35b1798de",
+   "redactions": {
+    "home_results": 1,
+    "mount_path": 1,
+    "host_client": 1,
+    "host_main": 1
+   }
+  },
+  {
+   "file": "agentx_pro6000/pro6000_c4_3600s_vram576k/pro6000_config_notes.json",
+   "sha256_before": "b5adc33c39ce336081c06a33241c45f8f8a8e27b2c1f7f4db667fd4a3ed8f1e6",
+   "redactions": {
+    "gpu_uuid": 1,
+    "mount_path": 2,
+    "host_client": 3,
+    "host_main": 5,
+    "host_alias": 1
+   }
+  },
+  {
+   "file": "agentx_pro6000/pro6000_c4_900s_vram576k/agentx_artifacts/logs/aiperf.log",
+   "sha256_before": "1ef86b9837f966df4d0c3f3c95ed882a9bf19bd31b2988cf3f0094ff5cf380ba",
+   "redactions": {
+    "home_path": 1
+   }
+  },
+  {
+   "file": "agentx_pro6000/pro6000_c4_900s_vram576k/agentx_stderr.log",
+   "sha256_before": "3b47d8a33974210427c3fd79b267d4a9a755dcf9fd881ae23a08309bd0454802",
+   "redactions": {
+    "job_id": 1,
+    "host_client": 1
+   }
+  },
+  {
+   "file": "agentx_pro6000/pro6000_c4_900s_vram576k/agentx_stdout.log",
+   "sha256_before": "fcb9f7d2949977833421790c2c6963d9b6604a78ffe528559ac9f6bf7750c657",
+   "redactions": {
+    "home_path": 1
+   }
+  },
+  {
+   "file": "agentx_pro6000/pro6000_c4_900s_vram576k/antipsyop_receipt.json",
+   "sha256_before": "60930611b4b8fb6e9d87164bb65639912ce1b05987813f1967059462e5e2e071",
+   "redactions": {
+    "home_results": 1,
+    "mount_path": 1,
+    "host_client": 1,
+    "host_main": 1
+   }
+  },
+  {
+   "file": "agentx_pro6000/pro6000_c4_900s_vram576k/pro6000_config_notes.json",
+   "sha256_before": "742051e71d26b9d5721c8a6308102aaa872e5c5ce2978627932eabd5205d1831",
+   "redactions": {
+    "gpu_uuid": 1,
+    "mount_path": 2,
+    "host_client": 3,
+    "host_main": 5,
+    "host_alias": 1
+   }
+  },
+  {
+   "file": "compound_eye_8k/v100_compound_eye_8k_5m_r1_eval.json",
+   "sha256_before": "c06637edad139fc9efadfd414b099c09712b3855b9a08e4d5442208b10a50223",
+   "redactions": {
+    "mount_path": 1
+   }
+  },
+  {
+   "file": "compound_eye_8k/v100_compound_eye_8k_5m_r2_eval.json",
+   "sha256_before": "952915acf58b4679c90cd7252d89e956c4f71b0758b55e00040dadb882cb6b2a",
+   "redactions": {
+    "mount_path": 1
+   }
+  },
+  {
+   "file": "hurdle_1652/SHA256SUMS.txt",
+   "sha256_before": "4c2aa1bc25dc18c0278b225cc13bc946aeb7b5526d7dc882d275daea1baea373",
+   "redactions": {
+    "host_client": 1
+   }
+  },
+  {
+   "file": "hurdle_1652/manifest.json",
+   "sha256_before": "dc7bda9140786602a9f6b1991c881a2ff0302e63674b5840e476e77b9528a98a",
+   "redactions": {
+    "host_client": 1
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/ingine_hurdle_proxy.py",
+   "sha256_before": "5a2dbf1c07aecc1b4cbe6ba66c9e7b83c4993a270586010eb38f7f180f583aad",
+   "redactions": {
+    "host_client": 1
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/ingine_serve_client-host.log",
+   "renamed": true,
+   "sha256_before": "76e29bcd2a11151158a8dcad45b32ac92b8a51ff6c733d919eb9051563af5c86",
+   "redactions": {
+    "job_id": 1,
+    "host_alias": 214
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/concurrency-smoke__copy-alpha__baseline__run_37b79d32-7de4-4d14-be5b-9e214a10e6c2/transcript.ndjson",
+   "sha256_before": "6968e1342c6b625b0c5bac6699265c62570f2b9483a4c9cb9e2dfc2cf0156bf9",
+   "redactions": {
+    "user_name": 12
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/concurrency-smoke__copy-beta__baseline__run_12b649c8-719b-488c-b727-6e4f4821501a/transcript.ndjson",
+   "sha256_before": "3e6e8cbd715ce62a84909209fa356666a78ea6bbeb365b650428028d887addf2",
+   "redactions": {
+    "user_name": 28
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/concurrency-smoke__copy-gamma__baseline__run_5b7f39ff-59d5-49f0-9b75-18238908fcb1/transcript.ndjson",
+   "sha256_before": "37156885c6ba8a81eec45002104ec3d1271fc5c86e7bec05fb54f257223496ff",
+   "redactions": {
+    "user_name": 28
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/copy-message__copy-message__baseline__run_0ae6f8e5-6745-4bdc-becf-08e48ae59e42/transcript.ndjson",
+   "sha256_before": "1c3c83611009bfdce8b98dcd7860cc313aa8706c0bbe95d9445d47debc7c128e",
+   "redactions": {
+    "user_name": 12
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/kitchen-sink__fix-the-bug__baseline__run_c72e6901-485a-452c-8f83-073d45fdda91/transcript.ndjson",
+   "sha256_before": "735e7b94dfbed71ea5f42e3f2539a03053733699807d8061652f16e554b40977",
+   "redactions": {
+    "user_name": 24
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/kitchen-sink__fix-the-bug__with-skill__run_bbac7457-d2c6-484b-b806-0a3702777d72/transcript.ndjson",
+   "sha256_before": "3694907f64584163ec8de07cde466418a8eafa2367d39fd627d915395f13c8aa",
+   "redactions": {
+    "user_name": 28
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/kitchen-sink__oversized-report__baseline__run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed/transcript.ndjson",
+   "sha256_before": "ab0303a7991d1d7ad22633eb21b3f660851b3cd0c49559f8c59c3315189daf14",
+   "redactions": {
+    "user_name": 40
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/kitchen-sink__oversized-report__with-skill__run_c52d748c-26ee-4335-a53e-aaaf23a32f1c/transcript.ndjson",
+   "sha256_before": "8c9fe2ad1e9d0fc179c572f7e70aaa5a66db3d1c332642b2763919d6fe7fb27d",
+   "redactions": {
+    "user_name": 16
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/kitchen-sink__release-notes__baseline__run_46e7f584-66d3-4f74-b327-9029c2ef832f/transcript.ndjson",
+   "sha256_before": "5b51ec99548ec6d8d0072d5868193aab840ba47e0143fc0a328b66ba295d4d21",
+   "redactions": {
+    "home_path": 30,
+    "user_name": 136
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/kitchen-sink__release-notes__with-skill__run_46ae6692-b4b7-4582-b247-410b9330fa15/transcript.ndjson",
+   "sha256_before": "137f502c76fbf707b59ce3df4409ed8fc0268c66edba245c867b6203988b5f7c",
+   "redactions": {
+    "user_name": 56
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/kitchen-sink__summarize-notes__baseline__run_d6fceac0-d1d0-4148-83ef-c07f92c49870/transcript.ndjson",
+   "sha256_before": "1f467cf5200e8c513eefe7959b1bae240d5d986ccfcc23f116516b40c38656ff",
+   "redactions": {
+    "user_name": 28
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/kitchen-sink__summarize-notes__with-skill__run_86f4c9a8-c23b-45cf-ac60-200fb3d84d8a/transcript.ndjson",
+   "sha256_before": "6a019f6216622fcf08536f65f25a583a022c5ba5baf045cea0b8e0710fe44058",
+   "redactions": {
+    "user_name": 32
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/local-api__local-api-basic__baseline__run_c32915e5-75a7-4926-b51f-0800841a1a28/transcript.ndjson",
+   "sha256_before": "271b2b065db7bba1f55285225c3acfe6e8cdb62c6017f4916d12eaeae0fa85c7",
+   "redactions": {
+    "user_name": 16
+   }
+  },
+  {
+   "file": "hurdle_1652/raw_logs/runs/local-api__local-tool-calling-agent-loop__baseline__run_59559b0e-0964-49dd-b0e8-aaf0f5346f04/transcript.ndjson",
+   "sha256_before": "5072473210194a9aa13d2ec2e1165b1f66e6ff6acaa08a40a0f62ae1260e6d9b",
+   "redactions": {
+    "user_name": 12
+   }
+  },
+  {
+   "file": "hurdle_1652/report.md",
+   "sha256_before": "2dc23a0da79290b92740c88575e210d7bcdea093f8e9ba403abd712c60db615c",
+   "redactions": {
+    "gpu_uuid": 1,
+    "mount_path": 2,
+    "job_id": 1,
+    "lease_id": 1,
+    "host_wsl": 1,
+    "host_client": 3,
+    "host_main": 3,
+    "host_alias": 2
+   }
+  },
+  {
+   "file": "hurdle_1652/summary.json",
+   "sha256_before": "d31fa9c1da6a96f40b1811153e8ff3c38ad4170b4bd2bdea7d669691af8320f4",
+   "redactions": {
+    "gpu_uuid": 1,
+    "mount_path": 2,
+    "job_id": 1,
+    "lease_id": 1,
+    "host_client": 1,
+    "host_alias": 1
+   }
+  },
+  {
+   "file": "neighbor_sms_recovery_1580/raw/binary_sha256.txt",
+   "sha256_before": "ec1e446d2cad4c899098fc9aca8dec8b33c6ef57e76ac9fe6f5523c053ca35ae",
+   "redactions": {
+    "home_path": 3
+   }
+  },
+  {
+   "file": "neighbor_sms_recovery_1580/summary.json",
+   "sha256_before": "bf2fe53d02ebfffdb9403505c74df64706050462064a20bb4b421c0ad7223c1e",
+   "redactions": {
+    "job_id": 1,
+    "lease_id": 1,
+    "host_wsl": 1
+   }
+  },
+  {
+   "file": "ruler_4090/ruler_4k_262k_summary.json",
+   "sha256_before": "44f48dcbc91ccd64112d659cc7f3b17bdc6c961f41430156be70f86eda5ab5ae",
+   "redactions": {
+    "pci_bus": 5
+   }
+  },
+  {
+   "file": "ruler_4090/ruler_4k_65k_summary.json",
+   "sha256_before": "da7ca27ba8f1b805f14dc6f4314516aff65f2cd0740d92bbd0fd6b977aea005a",
+   "redactions": {
+    "pci_bus": 1
+   }
+  },
+  {
+   "file": "swebench_pro_v2/go_4090_summary.json",
+   "sha256_before": "ea2939af2f6dc056fcaea6b345e4fb6d8437d56cf1ba7172b013fc06d9c54ee9",
+   "redactions": {
+    "pci_bus": 1
+   }
+  },
+  {
+   "file": "thermal_kv_100m_1653/code_audit_100m.md",
+   "sha256_before": "9d20ac71c0d2b13d9d8756b03ae31bec230c3e441bd5c802dd4ae495c933c5d1",
+   "redactions": {
+    "host_main": 1
+   }
+  },
+  {
+   "file": "agentx_4090/vast_4090_c4_900s_ecache/antipsyop_receipt.json",
+   "sha256_before": "40c6477a43c3a414ceab5154e6fc6a0af1308c9189d5803f332e343c7a53e829",
+   "redactions": {
+    "rental_id": 1,
+    "container_host": 1
+   }
+  }
+ ]
+}

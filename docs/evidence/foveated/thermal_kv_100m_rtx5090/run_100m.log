@@ -1,0 +1,125 @@
+[run-100m] 2026-12-01T10:16:51+00:00 START Live 100M (104,857,600 tok) Tier-3 NVMe Spill Proof on RTX 5090 (sm_120a)
+eval_thermal_kv_1021 on main runs Arm3_Thermal_Ledger_DeepMetal only. Not run here (not available on main; use branch repro/thermal-kv-20m-nvme):
+  - repulsor_fit: residual and KV-space Repulsor basis fit, matched random control bases, basin_repulsion_cutoff, dead-end fit split pass
+  - pre_score_gates.gate_a_anticart_disabled_vs_stock: AntiCart(beta = 0) vs stock bitwise gate
+  - arms: C0_DenseReference, Arm1_FIFO, Arm2_H2O_SnapKV, Arm4_Full_Thermal_Repulsor, Arm4_MatchedRandomControl, B1_HostOffload_FIFO_Centroid, B1b_Thermal_DeepMetal_NoLedger, B2_TextChunk_BM25_RAG
+  - baton_handoff: live RotationalBaton recipient handoff at 1M / 5M
+  - causal_replay, straddle_causal_replay, v4_scorer_compare, b300_capacity_ladder: diagnostic replay modes, OasisKV / soft-query scorer comparison, B300 allocation ladder
+  - retrieval: OasisKV Eq.3 radius term, soft-query pool, relative bridge knee, repulsor penalty
+  Position precision above 2^24 verified on GPU (FP64 tau; 2^24 & 28M kpos delta=1, finite & distinct logits)
+== Running Arm3_Thermal_Ledger_DeepMetal (elapsed=21.9s) ==
+  [Arm3_Thermal_Ledger_DeepMetal] Tier-3 NVMe cold-page spill ENABLED: file=/workspace/spill_100m_rtx5090.bin ram_q4_cap_gib=0 host_ram_cap_gib=96
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=1013760/104857600 (1.0%) pf_tps=9101 cmp_s=36.4 pages=3798 spilled=3798 (8.35 GiB) ram=0.24 GiB rss=6.92 GiB elapsed=156s
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 1048576 reached (slot=0, active=33792, parked=3930, ledger=30, compactions=30, pf=115.3s, cmp=37.6s)
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 1048576 standalone decode (128 tok, active=33792->35840, finite=true): 249.08 tok/s (4.01 ms/tok)
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=2028544/104857600 (1.9%) pf_tps=9071 cmp_s=73.9 pages=7756 spilled=7756 (17.04 GiB) ram=0.49 GiB rss=7.17 GiB elapsed=333s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=3008512/104857600 (2.9%) pf_tps=9060 cmp_s=110.3 pages=11573 spilled=11573 (25.43 GiB) ram=0.73 GiB rss=7.41 GiB elapsed=487s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=4022272/104857600 (3.8%) pf_tps=9054 cmp_s=147.9 pages=15532 spilled=15532 (34.13 GiB) ram=0.97 GiB rss=7.66 GiB elapsed=645s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=5002240/104857600 (4.8%) pf_tps=9050 cmp_s=184.3 pages=19354 spilled=19354 (42.53 GiB) ram=1.23 GiB rss=7.90 GiB elapsed=799s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=6016000/104857600 (5.7%) pf_tps=9047 cmp_s=221.8 pages=23307 spilled=23307 (51.21 GiB) ram=1.47 GiB rss=8.14 GiB elapsed=957s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=7029760/104857600 (6.7%) pf_tps=9046 cmp_s=259.8 pages=27259 spilled=27259 (59.90 GiB) ram=1.71 GiB rss=8.39 GiB elapsed=1115s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=8009728/104857600 (7.6%) pf_tps=9045 cmp_s=296.4 pages=31085 spilled=31085 (68.30 GiB) ram=1.95 GiB rss=8.63 GiB elapsed=1267s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=9023488/104857600 (8.6%) pf_tps=9044 cmp_s=334.2 pages=35045 spilled=35045 (77.00 GiB) ram=2.23 GiB rss=8.88 GiB elapsed=1425s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=10003456/104857600 (9.5%) pf_tps=9043 cmp_s=370.7 pages=38873 spilled=38873 (85.41 GiB) ram=2.46 GiB rss=9.12 GiB elapsed=1577s
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 10485760 reached (slot=0, active=41984, parked=40721, ledger=65, compactions=309, pf=1159.5s, cmp=388.3s)
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 10485760 standalone decode (128 tok, active=41984->44032, finite=true): 243.64 tok/s (4.10 ms/tok)
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=11017216/104857600 (10.5%) pf_tps=9043 cmp_s=408.2 pages=42833 spilled=42833 (94.12 GiB) ram=2.71 GiB rss=9.37 GiB elapsed=1750s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=12030976/104857600 (11.5%) pf_tps=9043 cmp_s=445.7 pages=46792 spilled=46792 (102.81 GiB) ram=2.95 GiB rss=9.61 GiB elapsed=1908s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=13010944/104857600 (12.4%) pf_tps=9042 cmp_s=482.0 pages=50619 spilled=50619 (111.22 GiB) ram=3.18 GiB rss=9.85 GiB elapsed=2060s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=14024704/104857600 (13.4%) pf_tps=9041 cmp_s=519.5 pages=54577 spilled=54577 (119.92 GiB) ram=3.43 GiB rss=10.10 GiB elapsed=2217s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=15004672/104857600 (14.3%) pf_tps=9041 cmp_s=555.8 pages=58402 spilled=58402 (128.32 GiB) ram=3.66 GiB rss=10.34 GiB elapsed=2369s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=16018432/104857600 (15.3%) pf_tps=9040 cmp_s=593.5 pages=62359 spilled=62359 (137.02 GiB) ram=3.90 GiB rss=10.59 GiB elapsed=2526s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=17032192/104857600 (16.2%) pf_tps=9040 cmp_s=631.1 pages=66315 spilled=66315 (145.71 GiB) ram=4.22 GiB rss=10.84 GiB elapsed=2684s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=18012160/104857600 (17.2%) pf_tps=9039 cmp_s=667.8 pages=70140 spilled=70140 (154.12 GiB) ram=4.46 GiB rss=11.07 GiB elapsed=2837s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=19025920/104857600 (18.1%) pf_tps=9039 cmp_s=705.4 pages=74098 spilled=74098 (162.81 GiB) ram=4.70 GiB rss=11.32 GiB elapsed=2994s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=20005888/104857600 (19.1%) pf_tps=9039 cmp_s=741.7 pages=77926 spilled=77926 (171.22 GiB) ram=4.94 GiB rss=11.56 GiB elapsed=3146s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=21019648/104857600 (20.0%) pf_tps=9038 cmp_s=779.2 pages=81886 spilled=81886 (179.93 GiB) ram=5.18 GiB rss=11.81 GiB elapsed=3304s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=22033408/104857600 (21.0%) pf_tps=9038 cmp_s=816.7 pages=85846 spilled=85846 (188.63 GiB) ram=5.42 GiB rss=12.06 GiB elapsed=3461s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=23013376/104857600 (21.9%) pf_tps=9038 cmp_s=852.8 pages=89674 spilled=89674 (197.04 GiB) ram=5.66 GiB rss=12.30 GiB elapsed=3613s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=24027136/104857600 (22.9%) pf_tps=9038 cmp_s=890.4 pages=93634 spilled=93634 (205.74 GiB) ram=5.90 GiB rss=12.55 GiB elapsed=3770s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=25007104/104857600 (23.8%) pf_tps=9038 cmp_s=926.7 pages=97462 spilled=97462 (214.15 GiB) ram=6.13 GiB rss=12.79 GiB elapsed=3922s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=26020864/104857600 (24.8%) pf_tps=9037 cmp_s=964.4 pages=101420 spilled=101420 (222.85 GiB) ram=6.38 GiB rss=13.03 GiB elapsed=4079s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=27000832/104857600 (25.8%) pf_tps=9037 cmp_s=1000.8 pages=105245 spilled=105245 (231.25 GiB) ram=6.61 GiB rss=13.27 GiB elapsed=4232s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=28014592/104857600 (26.7%) pf_tps=9037 cmp_s=1038.3 pages=109204 spilled=109204 (239.95 GiB) ram=6.86 GiB rss=13.52 GiB elapsed=4389s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=29028352/104857600 (27.7%) pf_tps=9037 cmp_s=1076.0 pages=113162 spilled=113162 (248.65 GiB) ram=7.10 GiB rss=13.77 GiB elapsed=4546s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=30008320/104857600 (28.6%) pf_tps=9037 cmp_s=1112.2 pages=116986 spilled=116986 (257.05 GiB) ram=7.33 GiB rss=14.01 GiB elapsed=4698s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=31022080/104857600 (29.6%) pf_tps=9037 cmp_s=1149.7 pages=120945 spilled=120945 (265.75 GiB) ram=7.58 GiB rss=14.26 GiB elapsed=4856s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=32002048/104857600 (30.5%) pf_tps=9037 cmp_s=1185.8 pages=124773 spilled=124773 (274.16 GiB) ram=7.81 GiB rss=14.50 GiB elapsed=5007s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=33015808/104857600 (31.5%) pf_tps=9037 cmp_s=1223.1 pages=128733 spilled=128733 (282.86 GiB) ram=8.05 GiB rss=14.74 GiB elapsed=5164s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=34029568/104857600 (32.5%) pf_tps=9037 cmp_s=1260.6 pages=132693 spilled=132693 (291.56 GiB) ram=8.45 GiB rss=14.99 GiB elapsed=5321s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=35009536/104857600 (33.4%) pf_tps=9037 cmp_s=1296.6 pages=136516 spilled=136516 (299.96 GiB) ram=8.68 GiB rss=15.23 GiB elapsed=5473s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=36023296/104857600 (34.4%) pf_tps=9037 cmp_s=1334.3 pages=140474 spilled=140474 (308.66 GiB) ram=8.93 GiB rss=15.48 GiB elapsed=5630s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=37003264/104857600 (35.3%) pf_tps=9037 cmp_s=1370.5 pages=144301 spilled=144301 (317.07 GiB) ram=9.16 GiB rss=15.72 GiB elapsed=5782s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=38017024/104857600 (36.3%) pf_tps=9037 cmp_s=1408.0 pages=148260 spilled=148260 (325.77 GiB) ram=9.41 GiB rss=15.97 GiB elapsed=5939s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=39030784/104857600 (37.2%) pf_tps=9037 cmp_s=1445.6 pages=152218 spilled=152218 (334.46 GiB) ram=9.65 GiB rss=16.21 GiB elapsed=6097s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=40010752/104857600 (38.2%) pf_tps=9037 cmp_s=1481.6 pages=156046 spilled=156046 (342.87 GiB) ram=9.88 GiB rss=16.45 GiB elapsed=6249s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=41024512/104857600 (39.1%) pf_tps=9037 cmp_s=1519.0 pages=160006 spilled=160006 (351.58 GiB) ram=10.13 GiB rss=16.70 GiB elapsed=6406s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=42004480/104857600 (40.1%) pf_tps=9037 cmp_s=1555.2 pages=163834 spilled=163834 (359.99 GiB) ram=10.36 GiB rss=16.94 GiB elapsed=6557s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=43018240/104857600 (41.0%) pf_tps=9037 cmp_s=1592.5 pages=167793 spilled=167793 (368.69 GiB) ram=10.60 GiB rss=17.19 GiB elapsed=6714s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=44032000/104857600 (42.0%) pf_tps=9037 cmp_s=1629.8 pages=171752 spilled=171752 (377.38 GiB) ram=10.85 GiB rss=17.44 GiB elapsed=6871s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=45011968/104857600 (42.9%) pf_tps=9037 cmp_s=1665.9 pages=175580 spilled=175580 (385.80 GiB) ram=11.08 GiB rss=17.68 GiB elapsed=7023s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=46025728/104857600 (43.9%) pf_tps=9037 cmp_s=1703.6 pages=179539 spilled=179539 (394.49 GiB) ram=11.33 GiB rss=17.92 GiB elapsed=7180s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=47005696/104857600 (44.8%) pf_tps=9037 cmp_s=1739.8 pages=183367 spilled=183367 (402.91 GiB) ram=11.56 GiB rss=18.16 GiB elapsed=7332s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=48019456/104857600 (45.8%) pf_tps=9037 cmp_s=1777.2 pages=187327 spilled=187327 (411.61 GiB) ram=11.80 GiB rss=18.41 GiB elapsed=7489s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=49033216/104857600 (46.8%) pf_tps=9037 cmp_s=1814.8 pages=191287 spilled=191287 (420.31 GiB) ram=12.05 GiB rss=18.66 GiB elapsed=7646s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=50013184/104857600 (47.7%) pf_tps=9037 cmp_s=1851.1 pages=195115 spilled=195115 (428.72 GiB) ram=12.28 GiB rss=18.90 GiB elapsed=7798s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=51026944/104857600 (48.7%) pf_tps=9037 cmp_s=1888.5 pages=199075 spilled=199075 (437.42 GiB) ram=12.52 GiB rss=19.15 GiB elapsed=7955s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=52006912/104857600 (49.6%) pf_tps=9037 cmp_s=1924.5 pages=202901 spilled=202901 (445.83 GiB) ram=12.76 GiB rss=19.39 GiB elapsed=8107s
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 52428800 reached (slot=0, active=49152, parked=204485, ledger=106, compactions=1550, pf=5801.7s, cmp=1939.5s)
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 52428800 standalone decode (128 tok, active=49152->51200, finite=true): 239.07 tok/s (4.18 ms/tok)
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=53021696/104857600 (50.6%) pf_tps=9037 cmp_s=1961.9 pages=206863 spilled=206863 (454.53 GiB) ram=13.00 GiB rss=19.64 GiB elapsed=8282s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=54001664/104857600 (51.5%) pf_tps=9037 cmp_s=1998.1 pages=210691 spilled=210691 (462.94 GiB) ram=13.24 GiB rss=19.88 GiB elapsed=8433s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=55015424/104857600 (52.5%) pf_tps=9037 cmp_s=2035.5 pages=214651 spilled=214651 (471.65 GiB) ram=13.48 GiB rss=20.13 GiB elapsed=8590s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=56029184/104857600 (53.4%) pf_tps=9036 cmp_s=2073.2 pages=218610 spilled=218610 (480.34 GiB) ram=13.72 GiB rss=20.37 GiB elapsed=8748s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=57009152/104857600 (54.4%) pf_tps=9036 cmp_s=2109.4 pages=222437 spilled=222437 (488.75 GiB) ram=13.96 GiB rss=20.61 GiB elapsed=8900s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=58022912/104857600 (55.3%) pf_tps=9036 cmp_s=2146.8 pages=226397 spilled=226397 (497.45 GiB) ram=14.20 GiB rss=20.86 GiB elapsed=9058s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=59002880/104857600 (56.3%) pf_tps=9036 cmp_s=2183.1 pages=230224 spilled=230224 (505.86 GiB) ram=14.44 GiB rss=21.10 GiB elapsed=9210s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=60016640/104857600 (57.2%) pf_tps=9036 cmp_s=2220.6 pages=234184 spilled=234184 (514.56 GiB) ram=14.68 GiB rss=21.35 GiB elapsed=9368s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=61030400/104857600 (58.2%) pf_tps=9036 cmp_s=2258.1 pages=238144 spilled=238144 (523.27 GiB) ram=14.92 GiB rss=21.60 GiB elapsed=9525s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=62010368/104857600 (59.1%) pf_tps=9036 cmp_s=2294.4 pages=241972 spilled=241972 (531.68 GiB) ram=15.16 GiB rss=21.84 GiB elapsed=9677s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=63024128/104857600 (60.1%) pf_tps=9036 cmp_s=2331.8 pages=245932 spilled=245932 (540.38 GiB) ram=15.40 GiB rss=22.08 GiB elapsed=9834s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=64004096/104857600 (61.0%) pf_tps=9036 cmp_s=2367.9 pages=249760 spilled=249760 (548.79 GiB) ram=15.64 GiB rss=22.32 GiB elapsed=9986s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=65017856/104857600 (62.0%) pf_tps=9036 cmp_s=2405.6 pages=253720 spilled=253720 (557.49 GiB) ram=15.88 GiB rss=22.57 GiB elapsed=10143s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=66031616/104857600 (63.0%) pf_tps=9036 cmp_s=2443.2 pages=257680 spilled=257680 (566.19 GiB) ram=16.12 GiB rss=22.82 GiB elapsed=10300s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=67011584/104857600 (63.9%) pf_tps=9036 cmp_s=2479.5 pages=261508 spilled=261508 (574.60 GiB) ram=16.36 GiB rss=23.06 GiB elapsed=10452s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=68025344/104857600 (64.9%) pf_tps=9036 cmp_s=2517.3 pages=265468 spilled=265468 (583.30 GiB) ram=16.90 GiB rss=23.33 GiB elapsed=10610s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=69005312/104857600 (65.8%) pf_tps=9036 cmp_s=2553.7 pages=269296 spilled=269296 (591.71 GiB) ram=17.14 GiB rss=23.55 GiB elapsed=10762s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=70019072/104857600 (66.8%) pf_tps=9036 cmp_s=2591.3 pages=273256 spilled=273256 (600.42 GiB) ram=17.38 GiB rss=23.79 GiB elapsed=10919s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=71032832/104857600 (67.7%) pf_tps=9036 cmp_s=2628.8 pages=277216 spilled=277216 (609.12 GiB) ram=17.63 GiB rss=24.04 GiB elapsed=11076s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=72012800/104857600 (68.7%) pf_tps=9036 cmp_s=2665.0 pages=281044 spilled=281044 (617.53 GiB) ram=17.86 GiB rss=24.28 GiB elapsed=11228s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=73026560/104857600 (69.6%) pf_tps=9036 cmp_s=2702.4 pages=285004 spilled=285004 (626.23 GiB) ram=18.10 GiB rss=24.53 GiB elapsed=11385s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=74006528/104857600 (70.6%) pf_tps=9036 cmp_s=2738.8 pages=288832 spilled=288832 (634.64 GiB) ram=18.34 GiB rss=24.77 GiB elapsed=11537s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=75020288/104857600 (71.5%) pf_tps=9036 cmp_s=2776.2 pages=292792 spilled=292792 (643.34 GiB) ram=18.58 GiB rss=25.02 GiB elapsed=11694s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=76000256/104857600 (72.5%) pf_tps=9036 cmp_s=2812.5 pages=296620 spilled=296620 (651.75 GiB) ram=18.82 GiB rss=25.26 GiB elapsed=11846s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=77014016/104857600 (73.4%) pf_tps=9036 cmp_s=2850.2 pages=300580 spilled=300580 (660.45 GiB) ram=19.06 GiB rss=25.50 GiB elapsed=12004s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=78027776/104857600 (74.4%) pf_tps=9036 cmp_s=2887.7 pages=304540 spilled=304540 (669.16 GiB) ram=19.30 GiB rss=25.75 GiB elapsed=12161s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=79007744/104857600 (75.3%) pf_tps=9036 cmp_s=2924.1 pages=308368 spilled=308368 (677.57 GiB) ram=19.54 GiB rss=25.99 GiB elapsed=12313s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=80021504/104857600 (76.3%) pf_tps=9036 cmp_s=2961.7 pages=312328 spilled=312328 (686.27 GiB) ram=19.78 GiB rss=26.24 GiB elapsed=12471s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=81001472/104857600 (77.2%) pf_tps=9036 cmp_s=2998.0 pages=316155 spilled=316155 (694.68 GiB) ram=20.02 GiB rss=26.48 GiB elapsed=12623s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=82015232/104857600 (78.2%) pf_tps=9036 cmp_s=3035.3 pages=320114 spilled=320114 (703.38 GiB) ram=20.26 GiB rss=26.73 GiB elapsed=12780s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=83028992/104857600 (79.2%) pf_tps=9036 cmp_s=3073.1 pages=324074 spilled=324074 (712.08 GiB) ram=20.50 GiB rss=26.98 GiB elapsed=12937s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=84008960/104857600 (80.1%) pf_tps=9036 cmp_s=3109.2 pages=327902 spilled=327902 (720.49 GiB) ram=20.74 GiB rss=27.21 GiB elapsed=13089s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=85022720/104857600 (81.1%) pf_tps=9036 cmp_s=3146.6 pages=331860 spilled=331860 (729.18 GiB) ram=20.98 GiB rss=27.46 GiB elapsed=13246s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=86002688/104857600 (82.0%) pf_tps=9036 cmp_s=3183.0 pages=335688 spilled=335688 (737.60 GiB) ram=21.22 GiB rss=27.70 GiB elapsed=13398s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=87016448/104857600 (83.0%) pf_tps=9036 cmp_s=3220.4 pages=339647 spilled=339647 (746.29 GiB) ram=21.46 GiB rss=27.95 GiB elapsed=13555s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=88030208/104857600 (84.0%) pf_tps=9036 cmp_s=3257.8 pages=343607 spilled=343607 (755.00 GiB) ram=21.70 GiB rss=28.20 GiB elapsed=13712s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=89010176/104857600 (84.9%) pf_tps=9037 cmp_s=3293.8 pages=347435 spilled=347435 (763.41 GiB) ram=21.94 GiB rss=28.44 GiB elapsed=13863s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=90023936/104857600 (85.9%) pf_tps=9037 cmp_s=3331.2 pages=351395 spilled=351395 (772.11 GiB) ram=22.18 GiB rss=28.69 GiB elapsed=14020s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=91003904/104857600 (86.8%) pf_tps=9036 cmp_s=3367.3 pages=355222 spilled=355222 (780.52 GiB) ram=22.41 GiB rss=28.93 GiB elapsed=14172s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=92017664/104857600 (87.8%) pf_tps=9036 cmp_s=3405.0 pages=359181 spilled=359181 (789.22 GiB) ram=22.66 GiB rss=29.17 GiB elapsed=14329s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=93031424/104857600 (88.7%) pf_tps=9036 cmp_s=3442.6 pages=363141 spilled=363141 (797.92 GiB) ram=22.90 GiB rss=29.42 GiB elapsed=14487s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=94011392/104857600 (89.7%) pf_tps=9036 cmp_s=3478.7 pages=366969 spilled=366969 (806.33 GiB) ram=23.14 GiB rss=29.66 GiB elapsed=14638s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=95025152/104857600 (90.6%) pf_tps=9036 cmp_s=3516.3 pages=370926 spilled=370926 (815.02 GiB) ram=23.38 GiB rss=29.91 GiB elapsed=14796s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=96005120/104857600 (91.6%) pf_tps=9036 cmp_s=3552.6 pages=374754 spilled=374754 (823.43 GiB) ram=23.61 GiB rss=30.15 GiB elapsed=14948s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=97018880/104857600 (92.5%) pf_tps=9036 cmp_s=3590.1 pages=378713 spilled=378713 (832.13 GiB) ram=23.86 GiB rss=30.40 GiB elapsed=15105s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=98032640/104857600 (93.5%) pf_tps=9036 cmp_s=3627.7 pages=382673 spilled=382673 (840.83 GiB) ram=24.10 GiB rss=30.64 GiB elapsed=15262s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=99012608/104857600 (94.4%) pf_tps=9036 cmp_s=3663.6 pages=386501 spilled=386501 (849.25 GiB) ram=24.33 GiB rss=30.88 GiB elapsed=15413s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=100026368/104857600 (95.4%) pf_tps=9036 cmp_s=3701.0 pages=390461 spilled=390461 (857.95 GiB) ram=24.58 GiB rss=31.13 GiB elapsed=15571s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=101006336/104857600 (96.3%) pf_tps=9036 cmp_s=3737.3 pages=394289 spilled=394289 (866.36 GiB) ram=24.81 GiB rss=31.37 GiB elapsed=15723s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=102020096/104857600 (97.3%) pf_tps=9035 cmp_s=3774.9 pages=398249 spilled=398249 (875.06 GiB) ram=25.06 GiB rss=31.62 GiB elapsed=15880s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=103000064/104857600 (98.2%) pf_tps=9035 cmp_s=3811.2 pages=402077 spilled=402077 (883.47 GiB) ram=25.29 GiB rss=31.86 GiB elapsed=16033s
+  [Arm3_Thermal_Ledger_DeepMetal] progress pos=104013824/104857600 (99.2%) pf_tps=9035 cmp_s=3848.6 pages=406037 spilled=406037 (892.17 GiB) ram=25.53 GiB rss=32.11 GiB elapsed=16190s
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 104857600 reached (slot=0, active=65536, parked=409205, ledger=120, compactions=3101, pf=11605.5s, cmp=3878.6s)
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 104857600 standalone decode (128 tok, active=65536->67584, finite=true): 229.47 tok/s (4.36 ms/tok)
+eval_thermal_kv_1021 FINISHED status=complete (16371.0s) -> /workspace/out/thermal_kv_100m_rtx5090_eval.json
+[run-100m] 2026-12-01T14:49:44+00:00 FINISHED rc=0

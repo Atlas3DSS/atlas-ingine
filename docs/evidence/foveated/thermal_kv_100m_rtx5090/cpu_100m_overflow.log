@@ -1,0 +1,6 @@
+Running 100M-token (400,000-page) Tier-3 NVMe spill & index overflow CPU test suite...
+  [OK] crc32c (13.12 GB/s) + 65536-entry fp16_bits_to_f32 LUT bit-identical
+  [OK] 100M footprint: State=1.254 GiB VRAM, Q4_0=858.03 GiB spill, Centroids=23.83 GiB RAM; FP64 tau exact
+  [OK] 64-bit Tier-3 spill verified: real DeepMetalRamStore 4.16 GiB (>UINT32_MAX) + sparse 878.91 GiB (400K pages)
+  [OK] 400,000-page index (102.4M tok, >65536 uint16) + 390,625-page Stage-1 coarse scan = 38.8 ms (16 threads)
+PASS test_thermal_kv_100m_overflow_cpu (4/4 suites PASSED)

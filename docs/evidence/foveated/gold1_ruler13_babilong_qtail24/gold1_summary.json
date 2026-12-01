@@ -1,0 +1,394 @@
+{
+  "experiment": "Gold Proof #1 (Switchboard #1720): External Public Leaderboard Proof of q_tail=24 Arm3 Elastic KV on 1x RTX 4090",
+  "generated_utc": "2026-12-01T12:14:18.211968+00:00",
+  "switchboard_queue_id": 1720,
+  "switchboard_local_4090_job_id": "[job-id]",
+  "vast_contracts_destroyed_verified_zero_lingering": [
+    "[rental-id]",
+    "[rental-id]",
+    "[rental-id]"
+  ],
+  "total_prompts_evaluated": 1623,
+  "total_errors": 0,
+  "weights_sha256_verified": {
+    "model-00001-of-00001.safetensors": "65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1",
+    "inkling-2-mini-abliterated.safetensors": "45686f11454c98c9e393aac4129695d0c2b86e90327e7f61421eff470bc0dcb9",
+    "mtp.safetensors": "7c3b651317f01f73bcf4e1dceba66ef8b7e1a1eac6bc171e882e690a4b10a1d2",
+    "tokenizer.json": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6"
+  },
+  "elastic_qtail24_log_audit": {
+    "local_4090_babilong": 343,
+    "local_4090_ruler_4k_64k_raw": 211,
+    "vast_128k": 208,
+    "vast_256k_a": 112,
+    "vast_256k_b": 96
+  },
+  "shards": {
+    "local_4090": {
+      "host": "local_4090 (local WSL2 Linux, Switchboard [job-id], gpu-workboard [lease-id])",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "gpu_mem_mib": 24564,
+      "gpu_driver": "616.92",
+      "gpu_uuid": "GPU-[redacted]",
+      "ingine_commit": "b7a31d30d88407cdb5e0a3896a5fb409d4b7657a (+ INGINE_ELASTIC_Q_TAIL=24, identical q_tail=24 logic to c1c110d)",
+      "binary_sha256": "a01e13ff2649177a125cc1a053147c1c40eecb61cd03f03bb75e74ec57ac61e3",
+      "covers": [
+        "BABILong 64k/128k/256k (375 prompts)",
+        "RULER 13/13 4K/16K/32K/64K (832 prompts)"
+      ]
+    },
+    "vast_128k": {
+      "host": "vast-[rental-id] ([region] (Vast.ai contract [rental-id], destroyed & verified 0 lingering))",
+      "vast_contract_id": "[rental-id]",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "gpu_mem_mib": 24564,
+      "gpu_driver": "610.57.04",
+      "gpu_uuid": "GPU-[redacted]",
+      "gpu_pci_bus_id": "[redacted-bus]",
+      "cpu_model": "AMD EPYC 9474F 48-Core Processor",
+      "vcpus": 32,
+      "mem_gib": 108.06,
+      "ingine_commit": "c1c110d5883e5793e9e2a3e6b7701c5f8c818054 (+ read-only [elastic-qtail] stderr audit log)",
+      "binary_sha256": "b00b05622119a48ff5ac94dc58e387b6af0e514b27daeaa98738aa16f9c77d0c",
+      "covers": [
+        "RULER 13/13 128K (208 prompts)"
+      ]
+    },
+    "vast_256k_a": {
+      "host": "vast-[rental-id] ([region] (Vast.ai contract [rental-id], destroyed & verified 0 lingering))",
+      "vast_contract_id": "[rental-id]",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "gpu_mem_mib": 24564,
+      "gpu_driver": "610.57.04",
+      "gpu_uuid": "GPU-[redacted]",
+      "gpu_pci_bus_id": "[redacted-bus]",
+      "cpu_model": "AMD EPYC 9474F 48-Core Processor",
+      "vcpus": 32,
+      "mem_gib": 108.06,
+      "ingine_commit": "c1c110d5883e5793e9e2a3e6b7701c5f8c818054 (+ read-only [elastic-qtail] stderr audit log)",
+      "binary_sha256": "f97959bcf2453252e6c86094588b2d6a25b5399424736abee1378b8b8cb7daa0",
+      "covers": [
+        "RULER 256K Part 1: niah_s1..3, mk_1..3, mval (112 prompts)"
+      ]
+    },
+    "vast_256k_b": {
+      "host": "vast-[rental-id] ([region] (Vast.ai contract [rental-id], destroyed & verified 0 lingering))",
+      "vast_contract_id": "[rental-id]",
+      "gpu_name": "NVIDIA GeForce RTX 4090",
+      "gpu_mem_mib": 24564,
+      "gpu_driver": "615.71.09",
+      "gpu_uuid": "GPU-[redacted]",
+      "gpu_pci_bus_id": "[redacted-bus]",
+      "cpu_model": "AMD EPYC 7713 64-Core Processor",
+      "vcpus": 256,
+      "mem_gib": 503.64,
+      "ingine_commit": "c1c110d5883e5793e9e2a3e6b7701c5f8c818054 (+ read-only [elastic-qtail] stderr audit log)",
+      "binary_sha256": "392179012c9fe204fbeacb59cb293f869f4d3046fdcb5ddbc8d8c1fce25c4ece",
+      "covers": [
+        "RULER 256K Part 2: mq, vt, cwe, fwe, qa_1, qa_2 (96 prompts)"
+      ]
+    }
+  },
+  "ruler_13_summary": {
+    "4096": {
+      "tasks_evaluated": 13,
+      "mean_13_score_pct": 96.15,
+      "mean_9_matched_score_pct": 94.44,
+      "stock_qtail256_mean_9_score_pct": 94.44,
+      "delta_9_matched_vs_stock_pts": 0.0,
+      "total_errors": 0,
+      "avg_prompt_tokens": 4009.2,
+      "dense_samples": 208,
+      "elastic_samples": 0,
+      "avg_latency_s": 0.6,
+      "stock_qtail256_avg_latency_s": 0.62,
+      "shards_used": [
+        "local_4090"
+      ]
+    },
+    "16384": {
+      "tasks_evaluated": 13,
+      "mean_13_score_pct": 94.7,
+      "mean_9_matched_score_pct": 92.55,
+      "stock_qtail256_mean_9_score_pct": 92.55,
+      "delta_9_matched_vs_stock_pts": 0.0,
+      "total_errors": 0,
+      "avg_prompt_tokens": 17175.5,
+      "dense_samples": 208,
+      "elastic_samples": 0,
+      "avg_latency_s": 2.26,
+      "stock_qtail256_avg_latency_s": 2.31,
+      "shards_used": [
+        "local_4090"
+      ]
+    },
+    "32768": {
+      "tasks_evaluated": 13,
+      "mean_13_score_pct": 94.9,
+      "mean_9_matched_score_pct": 93.06,
+      "stock_qtail256_mean_9_score_pct": 93.06,
+      "delta_9_matched_vs_stock_pts": 0.0,
+      "total_errors": 0,
+      "avg_prompt_tokens": 34683.6,
+      "dense_samples": 208,
+      "elastic_samples": 0,
+      "avg_latency_s": 4.73,
+      "stock_qtail256_avg_latency_s": 4.79,
+      "shards_used": [
+        "local_4090"
+      ]
+    },
+    "65536": {
+      "tasks_evaluated": 13,
+      "mean_13_score_pct": 89.47,
+      "mean_9_matched_score_pct": 90.76,
+      "stock_qtail256_mean_9_score_pct": 79.83,
+      "delta_9_matched_vs_stock_pts": 10.93,
+      "total_errors": 0,
+      "avg_prompt_tokens": 69807.9,
+      "dense_samples": 11,
+      "elastic_samples": 197,
+      "avg_latency_s": 17.15,
+      "stock_qtail256_avg_latency_s": 19.85,
+      "shards_used": [
+        "local_4090"
+      ]
+    },
+    "131072": {
+      "tasks_evaluated": 13,
+      "mean_13_score_pct": 84.56,
+      "mean_9_matched_score_pct": 86.59,
+      "stock_qtail256_mean_9_score_pct": 62.38,
+      "delta_9_matched_vs_stock_pts": 24.21,
+      "total_errors": 0,
+      "avg_prompt_tokens": 140526.7,
+      "dense_samples": 0,
+      "elastic_samples": 208,
+      "avg_latency_s": 41.6,
+      "stock_qtail256_avg_latency_s": 45.32,
+      "shards_used": [
+        "vast_128k"
+      ]
+    },
+    "262144": {
+      "tasks_evaluated": 13,
+      "mean_13_score_pct": 82.6,
+      "mean_9_matched_score_pct": 84.46,
+      "stock_qtail256_mean_9_score_pct": 57.89,
+      "delta_9_matched_vs_stock_pts": 26.57,
+      "total_errors": 0,
+      "avg_prompt_tokens": 280504.0,
+      "dense_samples": 0,
+      "elastic_samples": 208,
+      "avg_latency_s": 101.53,
+      "stock_qtail256_avg_latency_s": 99.17,
+      "shards_used": [
+        "vast_256k_a",
+        "vast_256k_b"
+      ]
+    }
+  },
+  "ruler_overall": {
+    "mean_13_4k_to_128k_pct": 91.96,
+    "mean_13_4k_to_256k_pct": 90.4,
+    "mean_9_4k_to_256k_pct": 90.31,
+    "stock_mean_9_4k_to_256k_pct": 80.02,
+    "mean_9_elastic_64k_to_256k_pct": 87.27,
+    "stock_mean_9_elastic_64k_to_256k_pct": 66.7
+  },
+  "babilong_summary": {
+    "64k": {
+      "tasks_evaluated": 5,
+      "samples": 125,
+      "mean_accuracy_pct": 69.6,
+      "stock_qtail256_mean_accuracy_pct": 57.6,
+      "delta_vs_stock_pts": 12.0,
+      "rescues_vs_stock": 16,
+      "regressions_vs_stock": 1,
+      "net_sample_delta": 15,
+      "task_accuracy_pct": {
+        "qa1": 84.0,
+        "qa2": 44.0,
+        "qa3": 40.0,
+        "qa4": 92.0,
+        "qa5": 88.0
+      },
+      "total_errors": 0,
+      "avg_prompt_tokens": 66375.3,
+      "dense_samples": 33,
+      "elastic_samples": 92,
+      "dense_accuracy_pct": 87.88,
+      "elastic_accuracy_pct": 63.04,
+      "avg_latency_s": 15.04,
+      "stock_qtail256_avg_latency_s": 16.29
+    },
+    "128k": {
+      "tasks_evaluated": 5,
+      "samples": 125,
+      "mean_accuracy_pct": 52.0,
+      "stock_qtail256_mean_accuracy_pct": 42.4,
+      "delta_vs_stock_pts": 9.6,
+      "rescues_vs_stock": 17,
+      "regressions_vs_stock": 5,
+      "net_sample_delta": 12,
+      "task_accuracy_pct": {
+        "qa1": 52.0,
+        "qa2": 36.0,
+        "qa3": 28.0,
+        "qa4": 56.0,
+        "qa5": 88.0
+      },
+      "total_errors": 0,
+      "avg_prompt_tokens": 132701.8,
+      "dense_samples": 0,
+      "elastic_samples": 125,
+      "dense_accuracy_pct": null,
+      "elastic_accuracy_pct": 52.0,
+      "avg_latency_s": 40.77,
+      "stock_qtail256_avg_latency_s": 43.07
+    },
+    "256k": {
+      "tasks_evaluated": 5,
+      "samples": 125,
+      "mean_accuracy_pct": 41.6,
+      "stock_qtail256_mean_accuracy_pct": 31.2,
+      "delta_vs_stock_pts": 10.4,
+      "rescues_vs_stock": 17,
+      "regressions_vs_stock": 4,
+      "net_sample_delta": 13,
+      "task_accuracy_pct": {
+        "qa1": 48.0,
+        "qa2": 20.0,
+        "qa3": 28.0,
+        "qa4": 40.0,
+        "qa5": 72.0
+      },
+      "total_errors": 0,
+      "avg_prompt_tokens": 264156.5,
+      "dense_samples": 0,
+      "elastic_samples": 125,
+      "dense_accuracy_pct": null,
+      "elastic_accuracy_pct": 41.6,
+      "avg_latency_s": 87.53,
+      "stock_qtail256_avg_latency_s": 90.29
+    }
+  },
+  "babilong_mean_64k_256k_pct": 54.4,
+  "babilong_stock_mean_64k_256k_pct": 43.73,
+  "public_baselines_verified": {
+    "nvidia_ruler_readme_13tasks": {
+      "source": "https://github.com/NVIDIA/RULER README.md (commit db43f92f; upstream uses n=500/task, includes 8K, omits 256K)",
+      "models": {
+        "Gemini-1.5-Pro": {
+          "4K": 96.7,
+          "16K": 96.0,
+          "32K": 95.9,
+          "64K": 95.9,
+          "128K": 94.4
+        },
+        "Qwen2.5-7B-Instruct-1M": {
+          "4K": 96.8,
+          "16K": 93.0,
+          "32K": 91.1,
+          "64K": 90.4,
+          "128K": 84.4
+        },
+        "GLM-4-9B-Chat-1M": {
+          "4K": 94.7,
+          "16K": 92.1,
+          "32K": 89.9,
+          "64K": 86.7,
+          "128K": 83.1
+        },
+        "GPT-4-1106-preview": {
+          "4K": 96.6,
+          "16K": 95.2,
+          "32K": 93.2,
+          "64K": 87.0,
+          "128K": 81.2
+        },
+        "Qwen3-8B": {
+          "4K": 96.3,
+          "16K": 91.8,
+          "32K": 91.2,
+          "64K": 82.1,
+          "128K": 77.4
+        },
+        "Llama-3.1-8B-Instruct": {
+          "4K": 95.5,
+          "16K": 91.6,
+          "32K": 87.4,
+          "64K": 84.7,
+          "128K": 77.0
+        },
+        "Llama-3.1-70B-Instruct": {
+          "4K": 96.5,
+          "16K": 95.4,
+          "32K": 94.8,
+          "64K": 88.4,
+          "128K": 66.6
+        }
+      }
+    },
+    "rmt_babilong_evals_qa1_qa5": {
+      "source": "RMT-team/babilong_evals (HF) + booydar/babilong (commit 7a6efee2), scored with official babilong.metrics.compare_answers (n=100/task = 500/len; upstream evaluates 64k, 128k, 512k, 1M rather than 256k)",
+      "models": {
+        "Qwen2.5-72B-Instruct": {
+          "4k": 75.2,
+          "16k": 70.6,
+          "32k": 68.2,
+          "64k": 66.4,
+          "128k": 57.8
+        },
+        "Gemini-1.5-Pro-002": {
+          "4k": 78.0,
+          "16k": 71.8,
+          "32k": 67.4,
+          "64k": 63.6,
+          "128k": 56.8,
+          "512k": 46.2,
+          "1M": 35.8
+        },
+        "Gemini-3-Flash-Preview": {
+          "4k": 89.1,
+          "16k": 74.5,
+          "32k": 63.6,
+          "64k": 59.4,
+          "128k": 48.4,
+          "512k": 51.6,
+          "1M": 50.6
+        },
+        "Qwen2.5-7B-Instruct": {
+          "4k": 65.9,
+          "16k": 62.8,
+          "32k": 59.9,
+          "64k": 55.4,
+          "128k": 45.0
+        },
+        "Llama-3.1-70B-Instruct": {
+          "4k": 74.2,
+          "16k": 65.0,
+          "32k": 59.4,
+          "64k": 53.4,
+          "128k": 45.0
+        },
+        "Llama-3.1-8B-Instruct": {
+          "4k": 65.8,
+          "16k": 60.4,
+          "32k": 55.6,
+          "64k": 48.8,
+          "128k": 38.6
+        },
+        "Llama-3.1-8B-UltraLong-1M": {
+          "4k": 64.2,
+          "16k": 54.9,
+          "32k": 51.5,
+          "64k": 46.8,
+          "128k": 43.0,
+          "512k": 30.0,
+          "1M": 22.8
+        }
+      }
+    }
+  }
+}

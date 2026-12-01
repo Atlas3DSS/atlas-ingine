@@ -32,7 +32,7 @@
   - Patch extends `run_position_precision_above_2p24_check` (`eval_thermal_kv_1021.cpp`) to also verify live GPU decode at `100,000,000` vs `100,000,001`.
 - **Stage-1 coarse scan latency at `390,625` pages:**
   - `coarse_k_fp16` is `512` FP16 dims (`1 KiB/page` inline inside `ParkedPageRecord`; `381.5 MiB` total).
-  - Measured on Devbox (16 threads, with bit-exact 65,536-entry `fp16_bits_to_f32` LUT): **`63.2 ms`** per full `390,625`-page Stage-1 scan (`~1.5 s` total for 24 probes).
+  - Measured on workstation (16 threads, with bit-exact 65,536-entry `fp16_bits_to_f32` LUT): **`63.2 ms`** per full `390,625`-page Stage-1 scan (`~1.5 s` total for 24 probes).
 
 ## 3. Exact VRAM, Host-RAM, and NVMe Spill Budget at `100,000,000` Tokens
 

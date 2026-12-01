@@ -1,0 +1,23 @@
+Running #1021 Thermal KV Compaction CPU test suite...
+  [OK] test_crypto_and_crc32c (NIST SHA-256 + streaming Sha256Hasher + RFC3720 CRC32C)
+  [OK] test_geometry_and_5m_footprint (active_kv=1.16 GiB [incl=66.10x, global=76.29x], alloc_state=1.35 GiB [56.73x], host_ram=42.34 GiB)
+  [OK] test_fit_tap_alignment_and_thermal_calibration (local_row=859, hot_cut=0.6085)
+  [OK] test_q4_0_roundtrip (mse=0.012318)
+  [OK] test_d_ge_1024_invariance_and_boundaries (frozen_diff=0.0, near_diff=0.10073, tau_diff=0.05654)
+  [OK] test_thermal_route_983_contract (8/8 flag combos + fail-closed missing/invalid)
+  [OK] test_verified_ledger_commit_before_discard
+  [OK] test_verified_ledger_bind_chunk_boundary_truncation (S1_5242K_ledger_bind_p4 + status-cut + exhaustive prefix cuts)
+  [OK] counted-alloc cap check: 8-page live_new=19577296 B <= used=19691984 B <= cap=20971520 B; tight & repeated-token clean
+  [OK] test_deep_metal_ram_park_and_0bitdiff_rehydrate (0-bit-diff + 1-bit corruption + counted-alloc cap bound)
+  [OK] test_compaction_planner_and_5m_simulation (3 arms x 5M streaming verified)
+  [OK] test_rotational_baton_handoff (0-bit-diff + 1-bit corruption fail-closed)
+  [OK] test_subblock_maxsim_and_norm_outlier_immunity (rank_syn=0 vs rank_out=-1)
+  [OK] test_hybrid_kv_idf_retrieval (3-term #1, 2-term #2 over 36 fillers)
+  [OK] test_matched_ram_baselines_b1_b1b_b2 (B1 FIFO-RAM, B1b NoLedger, B2 Okapi BM25)
+  [OK] test_v3_two_hop_rare_idf_bridge_and_coarse_shortlist (2-hop bridge + coarse stage-1 + trace)
+  [OK] test_v3_compilerkv_head_weights (O(1) retrieval-head table lookup)
+  [OK] test_nvme_spill_roundtrip_bit_identical_to_ram_store (10 pages, 8 spilled, payload/f32/ranking/digest identical)
+  [OK] test_nvme_spill_corruption_and_short_read_fail_closed (bit flip, external edit, truncation)
+  [OK] test_nvme_spill_retained_heap_accounting (live_new <= used <= cap with spill; pre-mutation refusal; off == never configured)
+  [OK] test_nvme_spill_failed_write_leaves_store_unchanged (/dev/full ENOSPC; RLIMIT_FSIZE partial write, then retry)
+thermal_kv_1021_cpu ok (20/20 suites PASSED)

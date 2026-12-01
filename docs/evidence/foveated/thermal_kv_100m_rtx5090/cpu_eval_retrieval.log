@@ -1,0 +1,6 @@
+Running eval_thermal_kv_1021 retrieval CPU tests...
+  [OK] test_neutral_options_match_store_retrieval (216 retrievals: same pages, order and score bits as retrieve_top_k_v3)
+  [OK] test_repro_options_halo_and_rare_idf_selectivity (idf/df + knee + P+1 priority + active gap + cap)
+  [OK] test_store_v3_matches_repro_retrieval_all_modes (4 v3 presets bit-identical to evaluator)
+  [OK] test_active_gap_seeding_and_max_rehydrate_cap (no template IDF dilution + cap with halo=0)
+eval_thermal_kv_1021_retrieval_cpu ok (4/4 suites PASSED)

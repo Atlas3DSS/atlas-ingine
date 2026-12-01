@@ -1,0 +1,110 @@
+{
+ "bundle": "thermal_kv_100m_rtx5090",
+ "source_folder": "thermal_kv_100m_rtx5090_20261201",
+ "source_files_listed": 34,
+ "files_published": 15,
+ "not_published": "per-sample dumps, raw server and harness logs, rental receipts and sealed question packs; their hashes are in the source hash list, which is kept with the run",
+ "redacted": "GPU serial identifiers, PCI addresses, IP addresses, rental instance and contract numbers, regions, local paths, host names, job and lease identifiers. No number in any file was changed.",
+ "added": "Each run report has one added first line pointing to its scoped statement in ../README.md, and its links to files that are not published are plain names.",
+ "files": [
+  {
+   "file": "VERDICT_REPORT.md",
+   "sha256": "cd53791ef17a16c3112a61bcc932c02f7901df86cf72ced3b743e0fb7acd86e0",
+   "source_sha256": "3f5f3073f11a7e2c93a86e559e6200ecf7a0827aea6ce4a17eb3c2ccadbf3271",
+   "redactions": {
+    "gpu_uuid": 1,
+    "rental_id": 7,
+    "host_client": 2,
+    "region": 1,
+    "link_to_unpublished_file": 5,
+    "scope_line_added": 1
+   }
+  },
+  {
+   "file": "thermal_kv_100m_rtx5090_eval.json",
+   "sha256": "ced3b0654ed8767cd4081d0969fde5842ba879141d6397fe90ad27ebb975cf89",
+   "source_sha256": "ced3b0654ed8767cd4081d0969fde5842ba879141d6397fe90ad27ebb975cf89",
+   "redactions": {}
+  },
+  {
+   "file": "sanity_1m_eval.json",
+   "sha256": "47e9ebeb1a2cbf0aa3767758ff19097fbecdfecba44b689ca23cb32cf92770ca",
+   "source_sha256": "47e9ebeb1a2cbf0aa3767758ff19097fbecdfecba44b689ca23cb32cf92770ca",
+   "redactions": {}
+  },
+  {
+   "file": "run_100m.log",
+   "sha256": "c3f2ed81801fa2dc3e38fee498d86f07414697c21fc8e2c2e8b408294ffb6b86",
+   "source_sha256": "c3f2ed81801fa2dc3e38fee498d86f07414697c21fc8e2c2e8b408294ffb6b86",
+   "redactions": {}
+  },
+  {
+   "file": "run_100m_rung_telemetry.log",
+   "sha256": "c5d8ff03dde90719fb8728332aab719cd0bd62d3a1428b7c51f6cb1874125b27",
+   "source_sha256": "c5d8ff03dde90719fb8728332aab719cd0bd62d3a1428b7c51f6cb1874125b27",
+   "redactions": {}
+  },
+  {
+   "file": "run_100m_timeseries.log",
+   "sha256": "c04620296191fdf748dab7b1bd9d8d94f734570d734fcd4199492ee6021c8345",
+   "source_sha256": "c04620296191fdf748dab7b1bd9d8d94f734570d734fcd4199492ee6021c8345",
+   "redactions": {}
+  },
+  {
+   "file": "run_100m_driver.sh",
+   "sha256": "d37af9f36cbc5837647f8219c7727a521c3337624eab823c7bdfe2600cbabb0e",
+   "source_sha256": "d37af9f36cbc5837647f8219c7727a521c3337624eab823c7bdfe2600cbabb0e",
+   "redactions": {}
+  },
+  {
+   "file": "commit_verify.txt",
+   "sha256": "a0f993c9bc52c7b5d590d0e41ea8fb54b7eceb167e787053c3f521e67602acf9",
+   "source_sha256": "a0f993c9bc52c7b5d590d0e41ea8fb54b7eceb167e787053c3f521e67602acf9",
+   "redactions": {}
+  },
+  {
+   "file": "cpu_100m_overflow.log",
+   "sha256": "f5e40d602fa4021ec45e0603af736eb800cf5daf55a54a1747eacdb370acf935",
+   "source_sha256": "f5e40d602fa4021ec45e0603af736eb800cf5daf55a54a1747eacdb370acf935",
+   "redactions": {}
+  },
+  {
+   "file": "cpu_eval_retrieval.log",
+   "sha256": "4c1f824df4e5d5987693e56625e89d9c23c776de02d2a151c28eba5c748085e9",
+   "source_sha256": "4c1f824df4e5d5987693e56625e89d9c23c776de02d2a151c28eba5c748085e9",
+   "redactions": {}
+  },
+  {
+   "file": "cpu_thermal_kv_1021.log",
+   "sha256": "000be6ef77e090f892aa1f33e026c8db887920dc23545d520990d02afbed679b",
+   "source_sha256": "000be6ef77e090f892aa1f33e026c8db887920dc23545d520990d02afbed679b",
+   "redactions": {}
+  },
+  {
+   "file": "cpu_serve_elastic_kv_policy.log",
+   "sha256": "85bbd4a920e8b4f030f87614278774e666de35620d0217a04d0120af866204f9",
+   "source_sha256": "85bbd4a920e8b4f030f87614278774e666de35620d0217a04d0120af866204f9",
+   "redactions": {}
+  },
+  {
+   "file": "binaries.sha256",
+   "sha256": "4f295d5505f39072c21fb8b279e9aeac8c0a73bb9e7821e4673cfc0ad9f6188c",
+   "source_sha256": "4f295d5505f39072c21fb8b279e9aeac8c0a73bb9e7821e4673cfc0ad9f6188c",
+   "redactions": {}
+  },
+  {
+   "file": "model_weights.sha256",
+   "sha256": "b96cc1477a4cb37eb07f0cff675e2ebda1953dde996a818579a696e3b683535e",
+   "source_sha256": "3ac971e54d6ed9b9dbc502e79d22b31e288161fa5970afa59c48572918b4bac2",
+   "redactions": {
+    "host_client": 1
+   }
+  },
+  {
+   "file": "packs.sha256",
+   "sha256": "af1f7963c3f65153ef6d371cb26638a76b3291636f8aa52413429182f5488374",
+   "source_sha256": "af1f7963c3f65153ef6d371cb26638a76b3291636f8aa52413429182f5488374",
+   "redactions": {}
+  }
+ ]
+}

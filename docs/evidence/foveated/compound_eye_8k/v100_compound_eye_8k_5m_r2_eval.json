@@ -2,7 +2,7 @@
   "schema": "thermal_kv_1021_eval.v1",
   "mode": "live_gpu",
   "run_status": "complete",
-  "pack_path": "/mnt/storage16tb/thermal_kv_1021_v3/packs_series_c/pack_series_c_sealed_stretch_28m/thermal_kv_1021_pack.json",
+  "pack_path": "[local-disk]/thermal_kv_1021_v3/packs_series_c/pack_series_c_sealed_stretch_28m/thermal_kv_1021_pack.json",
   "pack_sha256": "f75259883057e556e558c45a7552a9295d61cc21385dce11cc3e54091cb86168",
   "stream_sha256": "b350f4b489f04db95b933b34fcfa96bac000af518e5468d88f0fd1f5cb8ed512",
   "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",

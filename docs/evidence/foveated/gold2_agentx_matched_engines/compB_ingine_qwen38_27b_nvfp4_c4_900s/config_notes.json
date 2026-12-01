@@ -1,0 +1,26 @@
+{
+  "schema": "atlas-gold2-config-disclosure/v1",
+  "comparison": "Comparison B: Shared Qwen3.8-27B (Qwen3_5ForConditionalGeneration) on 1x RTX PRO 6000 Blackwell (96 GiB)",
+  "engine": "atlas-ingine (qwen38-dense backend, commit 6792100+342b805 sm_120a)",
+  "binary_path": "/tmp/build_agentx_pro6000_sm120a/apps/serve/ingine-serve",
+  "binary_sha256": "8f92b63dde8419aeff0e03bd596edcea4e94b53760fc7dd2119e05b39fcb5b11",
+  "model_path": "[local-disk]/models/.Qwen3.8-27B-NVFP4-482ca0f.rollback-hdd",
+  "model_id": "qwen38-27b-nvfp4",
+  "serving_flags": {
+    "max_ctx": 262144,
+    "dense_fp8": true,
+    "no_vision": true,
+    "max_batch": 1,
+    "max_queue": 256,
+    "kv_format": "gdn_f32_conv_bf16_kv_bf16",
+    "prefix_cache": true,
+    "park_mb": 0
+  },
+  "backend_limitation_disclosure": "atlas-ingine qwen38-dense Phase 1 enforces max_ctx <= max_position_embeddings (262,144), max_batch=1, dense BF16 KV, and no multi-conversation VRAM/host parking (unlike the flagship Inkling-2-Mini backend which supports 2M context + Elastic Arm3 + 44 GiB VRAM park). Turns >262,144 on the unfiltered Weka AgentX corpus fail with HTTP 400 and are recorded honestly.",
+  "server_vm_hwm_mib": 1021.08,
+  "cgroup_memory_peak_bytes": 10737418240,
+  "extra_sha256": {
+    "server.log": "f68c02a9449fe6fef4f7663b2b59bc6f902bae23c879ad713acca2b7a58415db",
+    "antipsyop_receipt.json": "49c4c4a1dc5a79fd757033fd9f7478bc9e41d814b031d4cbec81b1be4631162b"
+  }
+}
