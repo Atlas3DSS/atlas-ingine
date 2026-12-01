@@ -73,7 +73,11 @@ class SpecLoop {
     float temperature, top_p;
     int top_k;
     int num_banned = 0;
-    std::array<std::int32_t, kernels::head::BannedTokens::kMax> banned{-1, -1, -1, -1};
+    std::array<std::int32_t, kernels::head::BannedTokens::kMax> banned = [] {
+      std::array<std::int32_t, kernels::head::BannedTokens::kMax> a{};
+      a.fill(-1);
+      return a;
+    }();
     bool operator==(const AcceptKey&) const = default;
   };
   AcceptKey accept_key_{};

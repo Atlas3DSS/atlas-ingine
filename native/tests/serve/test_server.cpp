@@ -1046,6 +1046,30 @@ void test_response_format_and_tool_ban() {
     CHECK(std::find(ban.begin(), ban.end(), think_tok) == ban.end());
   }
 
+  // ignore_eos=true bans all format stop_ids so AgentX/vLLM-compatible OSL replay does not truncate early.
+  r = chat(s->port(), {{"ignore_eos", true}});
+  CHECK(r.status == 200);
+  {
+    const auto calls = s->gen->calls();
+    const auto& ban = calls.back().sampling.banned_tokens;
+    const auto stops = g_fmt->stop_ids();
+    CHECK(!stops.empty());
+    for (int32_t sid : stops) {
+      CHECK(std::find(ban.begin(), ban.end(), sid) != ban.end());
+    }
+  }
+  // ignore_eos=false leaves stop_ids unbanned; non-boolean ignore_eos fails closed with 400.
+  r = chat(s->port(), {{"ignore_eos", false}});
+  CHECK(r.status == 200);
+  {
+    const auto calls = s->gen->calls();
+    const auto& ban = calls.back().sampling.banned_tokens;
+    for (int32_t sid : g_fmt->stop_ids()) {
+      CHECK(std::find(ban.begin(), ban.end(), sid) == ban.end());
+    }
+  }
+  CHECK(chat(s->port(), {{"ignore_eos", "yes"}}).status == 400);
+
   // Invalid response_format & unsupported/unsatisfiable json_schema -> explicit 400 before generation
   CHECK(chat(s->port(), {{"response_format", "json_object"}}).status == 400);
   CHECK(chat(s->port(), {{"response_format", {{"type", "xml"}}}}).status == 400);

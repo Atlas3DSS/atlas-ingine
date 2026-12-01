@@ -544,6 +544,18 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
       req.sampling.banned_tokens.push_back(id);
     }
   }
+  // Standard vLLM/SGLang/AgentX benchmark option: ignore_eos=true bans stop tokens so generation runs to max_tokens.
+  if (auto it = body.find("ignore_eos"); it != body.end() && !it->is_null()) {
+    if (!it->is_boolean()) throw BadRequest("'ignore_eos' must be a boolean", "ignore_eos");
+    if (it->get<bool>()) {
+      for (const int32_t id : fmt.stop_ids()) {
+        if (id >= 0 && std::find(req.sampling.banned_tokens.begin(), req.sampling.banned_tokens.end(), id) ==
+                           req.sampling.banned_tokens.end()) {
+          req.sampling.banned_tokens.push_back(id);
+        }
+      }
+    }
+  }
   // Token-level JSON / JSON-Schema FSM masker (nullptr for default/text -> zero overhead).
   if (parsed_rf.spec.mode != text::JsonFormatMode::None) {
     try {
