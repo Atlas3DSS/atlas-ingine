@@ -21,6 +21,7 @@
 // lose to the plain argmax by more than --tie-margin (single positions of this model can move by several
 // logits between kernel widths, so one long path is not evidence either way). Prints the gap distribution.
 // N > 1024 covers the sliding-window ring wrap and the drafter's context buckets.
+#include "case_filter.h"
 #include "ingine/generator.h"
 
 #include "core/arena.h"
@@ -54,10 +55,14 @@ fs::path default_model_dir() {
 }
 
 struct Args {
-  fs::path model_dir = default_model_dir();
+  fs::path model_dir;
+  fs::path default_model_dir_arg;
+  fs::path orig_model_dir;
   fs::path ablation;  // --ablation; default: the file the goldens were made with, <golden>/ablation.safetensors
   fs::path golden = fs::path(INGINE_REPO_DIR) / "native" / "tests" / "golden" / "model";
   std::string filter;
+  bool skip_missing_orig = false;
+  bool include_orig = false;
   bool generate = false;
   bool spec = false;  // --generate / --path with DSpark speculative decoding
   int path_tokens = 0;        // --path N
@@ -78,13 +83,16 @@ struct Args {
 
 void usage() {
   std::printf(
-      "usage: ingine-validate [--model-dir DIR] [--ablation FILE] [--golden DIR] [--cases SUBSTR] [--generate [--spec]]\n"
-      "                       [--path N [--spec] [--tie-margin X] [--max-gap-rate R]] [--max-kl X] [--max-mean-kl X]\n"
-      "                       [--min-top1 F] [--loop-bf16] [--attn-requant off|q5_k] [--offload-vram-mb N]\n"
-      "                       [--offload-ram-mb N] [--offload-mode auto|dma-lru|uva] [--expert-swaps N] [--no-dense-fp8]\n"
+      "usage: ingine-validate [--model-dir DIR] [--default-model-dir DIR] [--orig-model-dir DIR] [--ablation FILE]\n"
+      "                       [--golden DIR] [--cases SUBSTR] [--skip-missing-orig] [--include-orig]\n"
+      "                       [--generate [--spec]] [--path N [--spec] [--tie-margin X] [--max-gap-rate R]]\n"
+      "                       [--max-kl X] [--max-mean-kl X] [--min-top1 F] [--loop-bf16]\n"
+      "                       [--attn-requant off|q5_k] [--offload-vram-mb N] [--offload-ram-mb N]\n"
+      "                       [--offload-mode auto|dma-lru|uva] [--expert-swaps N] [--no-dense-fp8]\n"
       "                       [--stage-digests FILE]\n"
       "--cases takes comma-separated name substrings; --ablation defaults to <golden>/ablation.safetensors, the\n"
-      "plain-projection file the goldens of the abliterated model were made with\n");
+      "plain-projection file the goldens of the abliterated model were made with;\n"
+      "--skip-missing-orig skips maintainer-local orig_* cases when the gated original pack is absent.\n");
 }
 
 struct Stage {
@@ -353,9 +361,13 @@ int main(int argc, char** argv) {
       return argv[++i];
     };
     if (k == "--model-dir") a.model_dir = val();
+    else if (k == "--default-model-dir") a.default_model_dir_arg = val();
+    else if (k == "--orig-model-dir") a.orig_model_dir = val();
     else if (k == "--ablation") a.ablation = val();
     else if (k == "--golden") a.golden = val();
     else if (k == "--cases") a.filter = val();
+    else if (k == "--skip-missing-orig") a.skip_missing_orig = true;
+    else if (k == "--include-orig") a.include_orig = true;
     else if (k == "--generate") a.generate = true;
     else if (k == "--spec") a.spec = true;
     else if (k == "--path") a.path_tokens = std::stoi(val());
@@ -377,26 +389,49 @@ int main(int argc, char** argv) {
       return k == "--help" || k == "-h" ? 0 : 2;
     }
   }
+  if (a.model_dir.empty()) {
+    if (const char* env = std::getenv("INGINE_MODEL_DIR"); env != nullptr && *env != '\0') {
+      a.model_dir = env;
+    } else if (!a.default_model_dir_arg.empty()) {
+      a.model_dir = a.default_model_dir_arg;
+    } else {
+      a.model_dir = default_model_dir();
+    }
+  }
+  if (a.orig_model_dir.empty()) {
+    if (const char* env = std::getenv("INGINE_ORIG_MODEL_DIR"); env != nullptr && *env != '\0') {
+      a.orig_model_dir = env;
+    }
+  }
+  if (!a.include_orig) {
+    if (const char* env = std::getenv("INGINE_VALIDATE_INCLUDE_ORIG"); env != nullptr && std::strcmp(env, "1") == 0) {
+      a.include_orig = true;
+    }
+  }
   if (a.ablation.empty()) a.ablation = a.golden / "ablation.safetensors";
   try {
     const nlohmann::json manifest = load_json(a.golden / "manifest.json");
+    ingine::validate::CaseSelectionOptions sel_opt;
+    sel_opt.filter = a.filter;
+    sel_opt.skip_missing_orig = a.skip_missing_orig;
+    sel_opt.include_orig = a.include_orig;
+    sel_opt.orig_model_dir = a.orig_model_dir;
+    const ingine::validate::CaseSelectionResult sel = ingine::validate::select_manifest_cases(manifest, sel_opt);
+    for (const auto& skipped : sel.skipped_orig) {
+      std::printf("SKIP %-22s (gated original pack absent: '%s' not found; set INGINE_ORIG_MODEL_DIR or pass --include-orig)\n",
+                  skipped.c_str(), sel.orig_pack_hint.c_str());
+    }
     // one runtime per (ablated, kv_fp8) configuration, loaded one at a time
     std::map<std::pair<bool, bool>, std::vector<nlohmann::json>> groups;
-    for (const auto& c : manifest.at("cases")) {
-      const std::string name = c.at("name");
-      if (!a.filter.empty()) {
-        bool hit = false;
-        for (std::size_t b = 0; b <= a.filter.size();) {
-          const std::size_t e = std::min(a.filter.find(',', b), a.filter.size());
-          hit |= e > b && name.find(a.filter.substr(b, e - b)) != std::string::npos;
-          b = e + 1;
-        }
-        if (!hit) continue;
-      }
+    for (const auto& c : sel.selected) {
       groups[{c.at("ablated").get<bool>(), c.at("kv_fp8").get<bool>()}].push_back(
           load_json(a.golden / c.at("file").get<std::string>()));
     }
     if (groups.empty()) {
+      if (!sel.skipped_orig.empty()) {
+        std::printf("SKIP: all matching golden cases require the absent gated original pack\n");
+        return 77;
+      }
       std::printf("no golden cases selected\n");
       return 1;
     }
@@ -409,7 +444,7 @@ int main(int argc, char** argv) {
     }
     for (const auto& [key, cases] : groups) {
       RuntimeOptions opt;
-      opt.model_dir = a.model_dir;
+      opt.model_dir = (!key.first && !sel.resolved_orig_model_dir.empty()) ? sel.resolved_orig_model_dir : a.model_dir;
       opt.ablation = key.first ? a.ablation : fs::path();
       opt.kv_fp8 = key.second;
       opt.dense_fp8 = a.force_no_dense_fp8 ? false : manifest.value("dense_fp8", true);
