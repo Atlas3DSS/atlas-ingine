@@ -28,7 +28,7 @@
   "user_name": 468,
   "lease_id": 3,
   "host_wsl": 2,
-  "pci_bus": 4
+  "pci_bus": 7
  },
  "hashes": "SHA256SUMS.txt here and in each folder describe the files as published. Hashes stored inside receipts, manifests and summaries (for example the sha256 map of an antipsyop_receipt.json, or hurdle_1652/manifest.json) describe the files before redaction and were not changed; sha256_before below is that earlier hash for each file changed here.",
  "files": [
@@ -301,7 +301,7 @@
    "file": "ruler_4090/ruler_4k_262k_summary.json",
    "sha256_before": "44f48dcbc91ccd64112d659cc7f3b17bdc6c961f41430156be70f86eda5ab5ae",
    "redactions": {
-    "pci_bus": 2
+    "pci_bus": 5
    }
   },
   {
