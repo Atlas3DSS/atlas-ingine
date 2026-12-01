@@ -269,7 +269,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path == "/health":
             b = b'{{"status":"ok"}}'
         elif self.path == "/v1/models":
-            b = b'{{"object":"list","data":[{{"id":"mock-strix"}}]}}'
+            b = b'{{"object":"list","data":[{{"id":"Qwen3.8-Flash-Next"}}]}}'
         else:
             self.send_response(404); self.end_headers(); return
         self.send_response(200)
@@ -444,7 +444,12 @@ class TestStrixHaloVerify(unittest.TestCase):
         # Bare summary_metrics without raw evidence CANNOT pass.
         bare_report = {
             "preflight": {"rocm": {"gfx1151_detected": True}},
-            "bench": {"mode": "live_engine", "fake_smoke": False, "summary_metrics": dict(bench["summary_metrics"])},
+            "bench": {
+                "mode": "live_engine",
+                "fake_smoke": False,
+                "model_id": "Qwen3.8-Flash-Next",
+                "summary_metrics": dict(bench["summary_metrics"]),
+            },
         }
         s_bare = shv.score_report(bare_report)
         self.assertEqual(s_bare["verdict"], "INCOMPLETE_UNMEASURED")
@@ -1020,6 +1025,257 @@ class TestStrixHaloVerify(unittest.TestCase):
             self.assertEqual(s_sil["verdict"], "PASS_FLOOR_UNBOUND_IDENTITY")
             self.assertFalse(s_sil["hardware_verified"])
             self.assertEqual(s_sil["passed"], 11)
+
+    def test_zero_cuda_linkage_ignores_libicudata_and_catches_cuda_libs(self) -> None:
+        self.assertFalse(shv.is_cuda_ldd_line("\tlibicudata.so.78 => /usr/lib/libicudata.so.78 (0x00007f23fe000000)"))
+        self.assertFalse(shv.is_cuda_ldd_line("\tlibamdhip64.so.7 => /opt/rocm/lib/libamdhip64.so.7 (0x00007f0000000000)"))
+        self.assertFalse(shv.is_cuda_ldd_line("\tlibhipblaslt.so.1 => /opt/rocm/lib/libhipblaslt.so.1 (0x00007f0000000000)"))
+        self.assertTrue(shv.is_cuda_ldd_line("\tlibcudart.so.12 => /usr/local/cuda/lib64/libcudart.so.12 (0x00007f0000000000)"))
+        self.assertTrue(shv.is_cuda_ldd_line("\tlibcublasLt.so.12 => /usr/local/cuda/lib64/libcublasLt.so.12 (0x00007f0000000000)"))
+        self.assertTrue(shv.is_cuda_ldd_line("\tlibcuda.so.1 => /lib/x86_64-linux-gnu/libcuda.so.1 (0x00007f0000000000)"))
+
+    def test_parse_ctest_summary_counts_subprocess_aborted_and_exceptions(self) -> None:
+        sample = "\n".join(
+            [
+                " 1/5 Test #1: core_dtype .......................   Passed    0.02 sec",
+                " 2/5 Test #2: model_runtime ....................Subprocess aborted***Exception:   3.61 sec",
+                " 3/5 Test #3: prefill_moe ......................***Failed   15.05 sec",
+                " 4/5 Test #4: model_reuse ......................***Timeout 900.12 sec",
+                " 5/5 Test #5: optional_test ....................***Skipped   0.01 sec",
+            ]
+        )
+        s = shv.parse_ctest_summary(sample)
+        self.assertEqual(s["passed"], 1)
+        self.assertEqual(s["failed"], 3)
+        self.assertEqual(s["skipped"], 1)
+        self.assertEqual(s["total_observed"], 5)
+
+    def test_preflight_memory_warnings_and_max_ctx_auto_sizing(self) -> None:
+        w_low = shv.build_preflight_memory_warnings(
+            {"MemAvailable": 20 << 30},
+            [{"card": "card1", "mem_info_gtt_used": 73 << 30}],
+        )
+        self.assertEqual(len(w_low), 2)
+        w_ok = shv.build_preflight_memory_warnings(
+            {"MemAvailable": 118 << 30},
+            [{"card": "card1", "mem_info_vram_used": 2 << 30, "mem_info_gtt_used": 1 << 30}],
+        )
+        self.assertEqual(w_ok, [])
+
+        auto_131k = shv.resolve_serve_args_with_max_ctx([], [8192, 32768, 131072, 96000], fake_smoke=False)
+        self.assertIn("--max-ctx", auto_131k)
+        ctx_val = int(auto_131k[auto_131k.index("--max-ctx") + 1])
+        self.assertGreaterEqual(ctx_val, 143360)
+        self.assertEqual(shv.resolve_serve_args_with_max_ctx([], [34816], fake_smoke=False), [])
+        user_args = ["--max-ctx", "262144", "--kv-fp8"]
+        self.assertEqual(shv.resolve_serve_args_with_max_ctx(user_args, [131072], fake_smoke=False), user_args)
+        p = shv.build_parser()
+        a_bt = p.parse_args(["build-test", "--ctest-timeout", "14400"])
+        self.assertEqual(a_bt.ctest_timeout, 14400.0)
+        a_all = p.parse_args(["all", "--model-dir", "/tmp/m", "--out-dir", "/tmp/o", "--ctest-timeout", "10800"])
+        self.assertEqual(a_all.ctest_timeout, 10800.0)
+
+    def test_prefill_sse_falls_back_to_total_s_and_legacy_score_guard(self) -> None:
+        """max_completion_tokens=1 emitting a pre-prefill role chunk + hidden <think> token must time to total_s."""
+        class _RoleChunkPrefillHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                role_chunk = {
+                    "id": "chatcmpl-role",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                    "usage": None,
+                }
+                self.wfile.write(f"data: {json.dumps(role_chunk)}\n\n".encode("utf-8"))
+                self.wfile.flush()
+                time.sleep(0.08)
+                finish_chunk = {
+                    "id": "chatcmpl-role",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                    "usage": None,
+                }
+                usage_chunk = {
+                    "id": "chatcmpl-role",
+                    "object": "chat.completion.chunk",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 8638,
+                        "completion_tokens": 1,
+                        "total_tokens": 8639,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    },
+                }
+                self.wfile.write(f"data: {json.dumps(finish_chunk)}\n\n".encode("utf-8"))
+                self.wfile.write(f"data: {json.dumps(usage_chunk)}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        server = _ThreadedHTTPServer(("127.0.0.1", 0), _RoleChunkPrefillHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            res = shv.sse_chat_completion(
+                f"http://127.0.0.1:{port}",
+                "Qwen3.8-Flash-Next",
+                [{"role": "user", "content": "hello"}],
+                max_completion_tokens=1,
+                temperature=0.0,
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(res["chunks_seen"], 3)
+        self.assertEqual(res["completion_tokens"], 1)
+        self.assertEqual(res["ttft_s"], res["total_s"])
+        self.assertGreaterEqual(res["ttft_s"], 0.07)
+        self.assertEqual(res["decode_s"], 0.0)
+        self.assertEqual(res["decode_tok_s"], 0.0)
+        self.assertAlmostEqual(res["prefill_tok_s"], 8638.0 / res["total_s"], places=3)
+
+        # Legacy 2a1fa4f2/684288cb dump guard: completion_tokens=1 with tiny role-chunk ttft_s vs real total_s
+        # must score from total_s (1119 tok/s FAIL) instead of falsely passing with 3.4M tok/s!
+        bench = _make_qualifying_bench()
+        bench["prefill_runs"]["8192"] = {
+            "target_tokens": 8192,
+            "prompt_tokens": 8359,
+            "cached_tokens": 0,
+            "uncached_prompt_tokens": 8359,
+            "completion_tokens": 1,
+            "chunks_seen": 3,
+            "ttft_s": 0.0025285,
+            "decode_s": 7.47,
+            "total_s": 7.47,
+            "prefill_tok_s": 3305912.6,
+        }
+        sc = shv.score_report({"preflight": {"rocm": {"gfx1151_detected": True}}, "bench": bench})
+        row8k = next(r for r in sc["rows"] if r["key"] == "prefill_8k_tok_s")
+        self.assertAlmostEqual(row8k["measured"], 8359.0 / 7.47, places=2)
+        self.assertEqual(row8k["status"], "FAIL")
+        self.assertEqual(sc["verdict"], "FAIL_STRIX_HALO_FLOOR")
+
+    def test_refuses_mismatched_model_floor_and_separates_inkling_baseline(self) -> None:
+        """Refuse to grade Inkling-2-Mini against Qwen3.8-Flash-Next floor; keep separate baseline track."""
+        bench = _make_qualifying_bench()
+        bench["model_id"] = "inkling-2-mini-abliterated"
+        bench["model_identity"]["model_id"] = "inkling-2-mini-abliterated"
+        report = {"preflight": {"rocm": {"gfx1151_detected": True}}, "bench": bench}
+
+        # 1. Default floor is Qwen3.8-Flash-Next -> MUST refuse Inkling-2-Mini cleanly.
+        s_refused = shv.score_report(report)
+        self.assertEqual(s_refused["verdict"], "REFUSED_MODEL_FLOOR_MISMATCH")
+        self.assertFalse(s_refused["hardware_verified"])
+        self.assertFalse(s_refused["floor_model_matched"])
+        self.assertEqual(s_refused["served_model_family"], "inkling-2-mini")
+        self.assertEqual(s_refused["floor_model"], "qwen3.8-flash-next")
+        self.assertEqual(s_refused["passed"], 0)
+        self.assertEqual(s_refused["failed"], 0)
+        self.assertEqual(s_refused["refused"], 11)
+        self.assertTrue(all(r["status"] == "REFUSED_MODEL_MISMATCH" and r["measured"] is not None for r in s_refused["rows"]))
+        self.assertIsNotNone(s_refused["floor_refusal_reason"])
+        md_ref = shv.render_scorecard_markdown(report, s_refused)
+        self.assertIn("REFUSED_MODEL_FLOOR_MISMATCH", md_ref)
+        self.assertIn("Floor Refusal:", md_ref)
+
+        # CLI `score` MUST return exit 2 on floor mismatch even when --allow-unmeasured is set.
+        with tempfile.TemporaryDirectory() as td:
+            rpt_path = Path(td) / "inkling_report.json"
+            rpt_path.write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(shv.main(["score", str(rpt_path), "--allow-unmeasured"]), 2)
+            # Explicit --floor-model inkling-2-mini records baseline metrics without Qwen3.8 PASS/FAIL.
+            self.assertEqual(shv.main(["score", str(rpt_path), "--floor-model", "inkling-2-mini"]), 2)
+            self.assertEqual(shv.main(["score", str(rpt_path), "--floor-model", "inkling-2-mini", "--allow-unmeasured"]), 0)
+
+        # 2. Inkling-2-Mini baseline profile (`--floor-model inkling-2-mini` or `auto`) records all 11 metrics cleanly.
+        for fm in ("inkling-2-mini", "auto"):
+            s_ink = shv.score_report(report, floor_model=fm)
+            self.assertEqual(s_ink["verdict"], "UNSCORED_NO_PINNED_FLOOR")
+            self.assertFalse(s_ink["hardware_verified"])
+            self.assertTrue(s_ink["floor_model_matched"])
+            self.assertFalse(s_ink["floor_pinned"])
+            self.assertEqual(s_ink["recorded"], 11)
+            self.assertEqual(s_ink["passed"], 0)
+            self.assertEqual(s_ink["failed"], 0)
+            self.assertTrue(all(r["status"] == "RECORDED" for r in s_ink["rows"]))
+
+        # 3. Conversely, scoring Qwen3.8-Flash-Next against --floor-model inkling-2-mini also refuses.
+        q_bench = _make_qualifying_bench()
+        s_rev = shv.score_report({"preflight": {"rocm": {"gfx1151_detected": True}}, "bench": q_bench}, floor_model="inkling-2-mini")
+        self.assertEqual(s_rev["verdict"], "REFUSED_MODEL_FLOOR_MISMATCH")
+
+        # 4. Unknown model refused against both default and auto.
+        u_bench = _make_qualifying_bench()
+        u_bench["model_id"] = "some-other-model-7b"
+        u_bench["model_identity"]["model_id"] = "some-other-model-7b"
+        self.assertEqual(
+            shv.score_report({"preflight": {"rocm": {"gfx1151_detected": True}}, "bench": u_bench})["verdict"],
+            "REFUSED_MODEL_FLOOR_MISMATCH",
+        )
+
+    def test_serve_cli_args_recorded_in_bench_json_and_scorecard(self) -> None:
+        """Exact ingine-serve CLI args (--spec, --dense-fp8, --kv-fp8, --max-ctx) are persisted in bench JSON."""
+        merged = shv.merge_serve_cli_flags(
+            ["--park-host-mb", "4096"],
+            spec=True,
+            dense_fp8=True,
+            kv_fp8=True,
+            max_ctx=163840,
+        )
+        parsed = shv.parse_serve_cli_flags(merged)
+        self.assertTrue(parsed["spec"])
+        self.assertTrue(parsed["dense_fp8"])
+        self.assertTrue(parsed["kv_fp8"])
+        self.assertEqual(parsed["max_ctx"], 163840)
+        self.assertEqual(parsed["effective_max_ctx"], 163840)
+        self.assertEqual(parsed["park_host_mb"], 4096)
+
+        with tempfile.TemporaryDirectory() as td:
+            serve_bin = Path(td) / "mock_serve.py"
+            model_dir = Path(td) / "model"
+            model_dir.mkdir()
+            _write_mock_serve_launcher(serve_bin)
+            res = shv.run_benchmark_suite(
+                base_url=None,
+                serve_bin=serve_bin,
+                model_dir=model_dir,
+                model_id_override=None,
+                fake_smoke=False,
+                extra_serve_args=merged,
+                decode_max_tokens=4,
+                prefill_lengths=[64],
+                agent_lengths=[64],
+                cold_tokens=64,
+                startup_timeout_s=10.0,
+            )
+            scfg = res["serve_config"]
+            self.assertIn("--spec", scfg["main_cmd"])
+            self.assertIn("--dense-fp8", scfg["main_cmd"])
+            self.assertIn("--kv-fp8", scfg["main_cmd"])
+            self.assertIn("--max-ctx", scfg["main_cmd"])
+            self.assertIn("163840", scfg["main_cmd"])
+            self.assertTrue(scfg["flags"]["spec"])
+            self.assertTrue(scfg["flags"]["dense_fp8"])
+            self.assertTrue(scfg["flags"]["kv_fp8"])
+            self.assertEqual(scfg["flags"]["max_ctx"], 163840)
+            self.assertIsNotNone(scfg["cold_cmd"])
+            report = {"preflight": {"rocm": {"gfx1151_detected": True}}, "bench": res}
+            md = shv.render_scorecard_markdown(report, shv.score_report(report))
+            self.assertIn("spec=True", md)
+            self.assertIn("dense_fp8=True", md)
+            self.assertIn("kv_fp8=True", md)
+            self.assertIn("max_ctx=163840", md)
 
 
 if __name__ == "__main__":
