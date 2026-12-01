@@ -588,15 +588,17 @@ void Qwen4ExpSessionCpu::reset() {
   } else {
     ple_token_history.clear();
   }
+  const std::size_t n_visits = static_cast<std::size_t>(cfg.total_visits());
   ple_conv_states.assign(static_cast<std::size_t>(cfg.num_hidden_layers), {});
-  gdn_conv_states.assign(static_cast<std::size_t>(cfg.num_hidden_layers), {});
-  gdn_recurrent_states.assign(static_cast<std::size_t>(cfg.num_hidden_layers), {});
-  k_caches.assign(static_cast<std::size_t>(cfg.num_hidden_layers), {});
-  v_caches.assign(static_cast<std::size_t>(cfg.num_hidden_layers), {});
-  idx_k_caches.assign(static_cast<std::size_t>(cfg.num_hidden_layers), {});
+  gdn_conv_states.assign(n_visits, {});
+  gdn_recurrent_states.assign(n_visits, {});
+  k_caches.assign(n_visits, {});
+  v_caches.assign(n_visits, {});
+  idx_k_caches.assign(n_visits, {});
 }
 
-Qwen4ExpMiniModelCpu Qwen4ExpMiniModelCpu::make_synthetic(std::uint32_t seed, int top_k_budget) {
+Qwen4ExpMiniModelCpu Qwen4ExpMiniModelCpu::make_synthetic(std::uint32_t seed, int top_k_budget,
+                                                          int loop_start_layer, int loop_end_layer, int loop_passes) {
   Qwen4ExpMiniModelCpu m;
   Qwen4ExpConfig& c = m.cfg_;
   c.architecture = "qwen4exp";
@@ -604,6 +606,9 @@ Qwen4ExpMiniModelCpu Qwen4ExpMiniModelCpu::make_synthetic(std::uint32_t seed, in
   c.vocab_size = 64;
   c.hidden_size = 32;
   c.num_hidden_layers = 4;  // L0 GDN, L1 GDN+PLE, L2 GDN, L3 FullAttn+QSA
+  c.loop_start_layer = loop_start_layer;
+  c.loop_end_layer = loop_end_layer;
+  c.loop_passes = loop_passes;
   c.max_position_embeddings = 256;
   c.rms_norm_eps = 1e-6f;
   c.hc_mult = 4;
@@ -729,6 +734,11 @@ Qwen4ExpMiniModelCpu Qwen4ExpMiniModelCpu::make_synthetic(std::uint32_t seed, in
 }
 
 std::vector<float> Qwen4ExpMiniModelCpu::forward_token(Qwen4ExpSessionCpu& session, std::int32_t token_id) const {
+  return forward_token_with_taps(session, token_id, {});
+}
+
+std::vector<float> Qwen4ExpMiniModelCpu::forward_token_with_taps(Qwen4ExpSessionCpu& session, std::int32_t token_id,
+                                                                 const Qwen4ExpVisitTapCallback& on_tap) const {
   if (token_id < 0 || token_id >= cfg_.vocab_size) {
     throw std::out_of_range("Qwen4ExpMiniModelCpu: token_id out of range");
   }
@@ -761,9 +771,15 @@ std::vector<float> Qwen4ExpMiniModelCpu::forward_token(Qwen4ExpSessionCpu& sessi
   std::vector<float> inject(static_cast<std::size_t>(hc));
   std::vector<float> next_res(static_cast<std::size_t>(hc_dim));
 
-  for (int il = 0; il < cfg_.num_hidden_layers; ++il) {
+  const auto schedule = cfg_.visit_schedule();
+  std::vector<float> tap_mean(on_tap ? static_cast<std::size_t>(H) : 0);
+  const float inv_hc = 1.0f / static_cast<float>(hc);
+  for (const auto& vs : schedule) {
+    const int il = vs.layer;
+    const int sv = vs.visit;
     const auto& L = layers_[static_cast<std::size_t>(il)];
-    if (L.has_ple) {
+    // Pass-1 PLE guard: PLE n-gram conditioning injects once per token on pass == 0.
+    if (L.has_ple && vs.pass == 0) {
       ple_step_f32(cfg_, res_hc, ple_emb, L.ple_key, L.ple_value, L.ple_norm_key, L.ple_norm_query, L.ple_norm_conv,
                    L.ple_conv1d, session.ple_conv_states[static_cast<std::size_t>(il)], next_res);
       res_hc.swap(next_res);
@@ -784,7 +800,7 @@ std::vector<float> Qwen4ExpMiniModelCpu::forward_token(Qwen4ExpSessionCpu& sessi
       std::vector<float> gdn_out(static_cast<std::size_t>(cfg_.gdn_value_dim()));
       gdn_step_sigmoid_f32(qkv, z, alpha, beta, L.ssm_conv1d, L.ssm_dt_bias, L.ssm_a, L.ssm_norm, cfg_.rms_norm_eps,
                            cfg_.ssm_conv_kernel, cfg_.ssm_group_count, cfg_.ssm_time_step_rank, cfg_.ssm_state_size,
-                           session.gdn_conv_states[il], session.gdn_recurrent_states[il], gdn_out);
+                           session.gdn_conv_states[sv], session.gdn_recurrent_states[sv], gdn_out);
       matvec_f32(L.ssm_out, gdn_out, H, cfg_.gdn_value_dim(), block_out);
     } else {
       std::vector<int> sel;
@@ -795,7 +811,7 @@ std::vector<float> Qwen4ExpMiniModelCpu::forward_token(Qwen4ExpSessionCpu& sessi
         matvec_f32(L.idx_k_proj, cur, cfg_.indexer_key_length, H, ik);
         sel = qsa_select_positions_f32(iq, ik, L.idx_q_norm, L.idx_k_norm, cfg_.rms_norm_eps, cfg_.rope_theta,
                                        cfg_.rotary_dim, cfg_.indexer_head_count, cfg_.indexer_key_length,
-                                       cfg_.compress_ratios[il], cfg_.indexer_top_k, pos, session.idx_k_caches[il]);
+                                       cfg_.compress_ratios[il], cfg_.indexer_top_k, pos, session.idx_k_caches[sv]);
       }
       std::vector<float> qg(static_cast<std::size_t>(cfg_.full_q_out_dim()));
       std::vector<float> kr(static_cast<std::size_t>(cfg_.full_kv_out_dim()));
@@ -806,7 +822,7 @@ std::vector<float> Qwen4ExpMiniModelCpu::forward_token(Qwen4ExpSessionCpu& sessi
       std::vector<float> attn_out(static_cast<std::size_t>(cfg_.num_attention_heads) * cfg_.head_dim);
       full_attn_qsa_step_f32(qg, kr, vr, L.attn_q_norm, L.attn_k_norm, cfg_.rms_norm_eps, cfg_.rope_theta,
                              cfg_.num_attention_heads, cfg_.num_key_value_heads, cfg_.head_dim, cfg_.rotary_dim, pos,
-                             sel, session.k_caches[il], session.v_caches[il], attn_out);
+                             sel, session.k_caches[sv], session.v_caches[sv], attn_out);
       matvec_f32(L.w_o, attn_out, H, cfg_.num_attention_heads * cfg_.head_dim, block_out);
     }
 
@@ -820,6 +836,17 @@ std::vector<float> Qwen4ExpMiniModelCpu::forward_token(Qwen4ExpSessionCpu& sessi
                      cfg_.expert_ffn_length, cfg_.shared_expert_ffn_length, cfg_.expert_weights_scale, block_out);
     hc_combine_f32(res_hc, block_out, inject, hc, H, next_res);
     res_hc.swap(next_res);
+
+    if (on_tap) {
+      for (int h = 0; h < H; ++h) {
+        double sum = 0.0;
+        for (int s_idx = 0; s_idx < hc; ++s_idx) {
+          sum += static_cast<double>(res_hc[static_cast<std::size_t>(s_idx) * H + static_cast<std::size_t>(h)]);
+        }
+        tap_mean[static_cast<std::size_t>(h)] = static_cast<float>(sum * inv_hc);
+      }
+      on_tap(Qwen4ExpVisitTap{vs.visit, vs.layer, vs.pass, vs.zone, hc, H, 1, tap_mean, res_hc});
+    }
   }
 
   hc_mix_f32(res_hc, output_hc_norm_, output_hc_down_, output_hc_up_, {}, hc, H, cfg_.hc_low_rank, cfg_.rms_norm_eps,
@@ -840,8 +867,9 @@ std::vector<float> Qwen4ExpMiniModelCpu::forward_sequence_last_logits(Qwen4ExpSe
 
 void forward_gguf_layer_cpu(const Qwen4ExpGgufSet& gguf, Qwen4ExpSessionCpu& session, int layer_idx,
                             std::int32_t token_id, int pos, std::span<const float> res_hc_in,
-                            std::span<float> res_hc_out) {
+                            std::span<float> res_hc_out, int state_visit_idx, int loop_pass) {
   const Qwen4ExpConfig& c = gguf.config();
+  const int sv = (state_visit_idx >= 0) ? state_visit_idx : layer_idx;
   const int H = c.hidden_size;
   const int hc = c.hc_mult;
   const int hc_dim = c.hc_dim();
@@ -851,7 +879,7 @@ void forward_gguf_layer_cpu(const Qwen4ExpGgufSet& gguf, Qwen4ExpSessionCpu& ses
   std::vector<float> res_hc(res_hc_in.begin(), res_hc_in.end());
   std::vector<float> next_res(static_cast<std::size_t>(hc_dim));
 
-  if (c.is_ple(layer_idx)) {
+  if (c.is_ple(layer_idx) && loop_pass == 0) {
     std::vector<std::int32_t> ple_rows(static_cast<std::size_t>(c.ple_n_heads()));
     ple_hash_step(c, token_id, session.ple_token_history, ple_rows);
     std::vector<float> ple_emb(static_cast<std::size_t>(H));
@@ -887,7 +915,7 @@ void forward_gguf_layer_cpu(const Qwen4ExpGgufSet& gguf, Qwen4ExpSessionCpu& ses
     gdn_step_sigmoid_f32(qkv, z, alpha, beta, load(p + "ssm_conv1d.weight"), load(p + "ssm_dt.bias"),
                          load(p + "ssm_a"), load(p + "ssm_norm.weight"), c.rms_norm_eps, c.ssm_conv_kernel,
                          c.ssm_group_count, c.ssm_time_step_rank, c.ssm_state_size,
-                         session.gdn_conv_states[layer_idx], session.gdn_recurrent_states[layer_idx], gdn_out);
+                         session.gdn_conv_states[sv], session.gdn_recurrent_states[sv], gdn_out);
     matvec_f32(load(p + "ssm_out.weight"), gdn_out, H, c.gdn_value_dim(), block_out);
   } else {
     std::vector<int> sel;
@@ -899,7 +927,7 @@ void forward_gguf_layer_cpu(const Qwen4ExpGgufSet& gguf, Qwen4ExpSessionCpu& ses
       sel = qsa_select_positions_f32(iq, ik, load(p + "indexer.q_norm.weight"), load(p + "indexer.k_norm.weight"),
                                      c.rms_norm_eps, c.rope_theta, c.rotary_dim, c.indexer_head_count,
                                      c.indexer_key_length, c.compress_ratios[layer_idx], c.indexer_top_k, pos,
-                                     session.idx_k_caches[layer_idx]);
+                                     session.idx_k_caches[sv]);
     }
     std::vector<float> qg(static_cast<std::size_t>(c.full_q_out_dim()));
     std::vector<float> kr(static_cast<std::size_t>(c.full_kv_out_dim()));
@@ -910,7 +938,7 @@ void forward_gguf_layer_cpu(const Qwen4ExpGgufSet& gguf, Qwen4ExpSessionCpu& ses
     std::vector<float> attn_out(static_cast<std::size_t>(c.num_attention_heads) * c.head_dim);
     full_attn_qsa_step_f32(qg, kr, vr, load(p + "attn_q_norm.weight"), load(p + "attn_k_norm.weight"), c.rms_norm_eps,
                            c.rope_theta, c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rotary_dim, pos,
-                           sel, session.k_caches[layer_idx], session.v_caches[layer_idx], attn_out);
+                           sel, session.k_caches[sv], session.v_caches[sv], attn_out);
     matvec_f32(load(p + "attn_output.weight"), attn_out, H, c.num_attention_heads * c.head_dim, block_out);
   }
 
@@ -995,7 +1023,8 @@ void matvec_gguf_tensor_f32(const Qwen4ExpGgufSet& gguf, const GgufTensorEntry& 
 std::vector<float> forward_gguf_token_logits_cpu(const Qwen4ExpGgufSet& gguf, Qwen4ExpSessionCpu& session,
                                                  std::int32_t token_id, bool compute_logits,
                                                  std::vector<double>* layer_l2_out,
-                                                 std::vector<float>* result_norm_out, int num_threads) {
+                                                 std::vector<float>* result_norm_out, int num_threads,
+                                                 const Qwen4ExpVisitTapCallback& on_tap) {
   const Qwen4ExpConfig& c = gguf.config();
   if (token_id < 0 || token_id >= c.vocab_size) {
     throw std::out_of_range("forward_gguf_token_logits_cpu: token_id out of range");
@@ -1013,17 +1042,30 @@ std::vector<float> forward_gguf_token_logits_cpu(const Qwen4ExpGgufSet& gguf, Qw
     std::copy_n(emb.data(), H, res_a.data() + static_cast<std::size_t>(s) * H);
   }
 
+  const auto schedule = c.visit_schedule();
+  std::vector<float> tap_mean(on_tap ? static_cast<std::size_t>(H) : 0);
+  const float inv_hc = 1.0f / static_cast<float>(hc);
   if (layer_l2_out) {
     layer_l2_out->clear();
-    layer_l2_out->reserve(static_cast<std::size_t>(c.num_hidden_layers));
+    layer_l2_out->reserve(schedule.size());
   }
-  for (int il = 0; il < c.num_hidden_layers; ++il) {
-    forward_gguf_layer_cpu(gguf, session, il, token_id, pos, res_a, res_b);
+  for (const auto& vs : schedule) {
+    forward_gguf_layer_cpu(gguf, session, vs.layer, token_id, pos, res_a, res_b, vs.visit, vs.pass);
     res_a.swap(res_b);
     if (layer_l2_out) {
       double ss = 0.0;
       for (float v : res_a) ss += double(v) * double(v);
       layer_l2_out->push_back(std::sqrt(ss));
+    }
+    if (on_tap) {
+      for (int h = 0; h < H; ++h) {
+        double sum = 0.0;
+        for (int s_idx = 0; s_idx < hc; ++s_idx) {
+          sum += static_cast<double>(res_a[static_cast<std::size_t>(s_idx) * H + static_cast<std::size_t>(h)]);
+        }
+        tap_mean[static_cast<std::size_t>(h)] = static_cast<float>(sum * inv_hc);
+      }
+      on_tap(Qwen4ExpVisitTap{vs.visit, vs.layer, vs.pass, vs.zone, hc, H, 1, tap_mean, res_a});
     }
   }
 

@@ -15,6 +15,7 @@
 #include "backends/qwen4exp/qwen4exp_gpu.h"
 #include "ingine/generator.h"
 #include "ingine/model_backend.h"
+#include "ingine/thermal_kv_multi.h"
 
 #include <cuda_runtime.h>
 
@@ -121,7 +122,9 @@ struct GgufWriter {
   void align32() { while ((buf.size() % 32) != 0) buf.push_back(0); }
 };
 
-void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, int n_layers = 2) {
+void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, int n_layers = 2,
+                                            int loop_start_layer = 0, int loop_end_layer = 0, int loop_passes = 1,
+                                            int ple_layer = 0) {
   CHECK(n_layers >= 2 && (n_layers % 2) == 0);
   std::mt19937 rng(20261126u);
   struct TensorSpec {
@@ -202,7 +205,7 @@ void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, in
   std::vector<std::uint32_t> comp_ratios;
   for (int il = 0; il < n_layers; ++il) {
     const bool is_lin = ((il + 1) % 2) != 0;
-    add_layer(il < n_layers / 2 ? s1 : s2, il, is_lin, il == 0);
+    add_layer(il < n_layers / 2 ? s1 : s2, il, is_lin, il == ple_layer);
     comp_ratios.push_back(is_lin ? 0u : 4u);
   }
 
@@ -211,7 +214,8 @@ void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, in
     w.put_bytes("GGUF", 4);
     w.put<std::uint32_t>(3);
     w.put<std::uint64_t>(ts.size());
-    w.put<std::uint64_t>(with_kv ? 38 : 1);
+    const bool has_loop_kv = (loop_start_layer > 0 || loop_end_layer > 0 || loop_passes != 1);
+    w.put<std::uint64_t>(with_kv ? (has_loop_kv ? 41 : 38) : 1);
     if (with_kv) {
       w.kv_str("general.architecture", "qwen4exp");
       w.kv_str("general.name", "Qwen3.8-Flash-Next-GpuTest");
@@ -242,7 +246,12 @@ void write_random_synthetic_qwen4exp_shards(const std::filesystem::path& dir, in
       w.kv_u32("qwen4exp.expert_used_count", 2);
       w.kv_u32("qwen4exp.expert_feed_forward_length", 32);
       w.kv_u32("qwen4exp.expert_shared_feed_forward_length", 32);
-      w.kv_u32_arr("qwen4exp.ple.layers", {0});
+      if (has_loop_kv) {
+        w.kv_u32("qwen4exp.loop_start_layer", static_cast<std::uint32_t>(loop_start_layer));
+        w.kv_u32("qwen4exp.loop_end_layer", static_cast<std::uint32_t>(loop_end_layer));
+        w.kv_u32("qwen4exp.loop_passes", static_cast<std::uint32_t>(loop_passes));
+      }
+      w.kv_u32_arr("qwen4exp.ple.layers", {static_cast<std::uint32_t>(ple_layer)});
       w.kv_u32("qwen4exp.ple.ngram_size", 3);
       w.kv_u32("qwen4exp.ple.heads_per_ngram", 4);
       w.kv_u32("qwen4exp.ple.conv_kernel", 4);
@@ -890,6 +899,79 @@ void test_synthetic_elastic_all_resident_vs_tiered_cache() {
       }
     }
   }
+  // Mode E: Thermal KV async_compaction=true vs async_compaction=false 0-ULP bit-exact parity across 5+ compactions.
+  {
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = 64;
+    opts.kv_bf16 = true;
+    opts.prefill_chunk = 8;
+    Qwen4ExpGpuBackend gpu(opts);
+
+    ingine::thermal_multi::ThermalKvGeometry geom;
+    geom.model_family = "qwen4exp_synth";
+    geom.num_full_layers = gpu.config().num_full_layers;
+    geom.num_q_heads = gpu.config().num_attention_heads;
+    geom.num_kv_heads = gpu.config().num_key_value_heads;
+    geom.head_dim = gpu.config().head_dim;
+    geom.rotary_dim = gpu.config().rotary_dim;
+    geom.rope_theta = static_cast<double>(gpu.config().rope_theta);
+    geom.native_max_ctx = 128;
+    geom.aux_idx_dim = 0;  // synthetic idx_d=16 is not %32
+    geom.micro_page_tokens = 8;
+    geom.sub_block_tokens = 4;
+
+    std::vector<std::int32_t> long_doc(160);
+    for (std::size_t i = 0; i < long_doc.size(); ++i) {
+      long_doc[i] = static_cast<std::int32_t>((i * 7u + 3u) % static_cast<std::size_t>(V));
+    }
+    const std::vector<std::int32_t> query = {2, 5, 11, 17};
+    const std::vector<std::int32_t> stops = {0};
+
+    auto run_thermal_mode = [&](bool async_flag, ingine::thermal_multi::DeepMetalMultiStore& store_out,
+                                Qwen4ExpThermalStats& st_out, std::vector<std::int32_t>& gen_out) {
+      auto sess = gpu.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+      CHECK(gs != nullptr);
+      Qwen4ExpThermalConfig tcfg;
+      tcfg.rope_mode = ingine::thermal_multi::SparseRopeMode::CompactSlotPos;
+      tcfg.vram_max_tokens = 36;
+      tcfg.vram_target_tokens = 20;
+      tcfg.n_sinks = 4;
+      tcfg.recent_tail = 8;
+      tcfg.micro_page_tokens = 8;
+      tcfg.rehydrate_top_k = 2;
+      tcfg.async_compaction = async_flag;
+      gpu.stream_prefill_thermal(*gs, long_doc, tcfg, store_out, st_out, true);
+      gpu.rehydrate_and_generate_thermal(*gs, query, 6, stops, tcfg, store_out, gen_out, st_out);
+    };
+
+    ingine::thermal_multi::DeepMetalMultiStore store_sync(geom), store_async(geom);
+    Qwen4ExpThermalStats stats_sync, stats_async;
+    std::vector<std::int32_t> gen_sync, gen_async;
+    run_thermal_mode(false, store_sync, stats_sync, gen_sync);
+    run_thermal_mode(true, store_async, stats_async, gen_async);
+
+    CHECK(stats_sync.compactions >= 5);
+    CHECK(stats_async.compactions == stats_sync.compactions);
+    CHECK(stats_async.pages_parked == stats_sync.pages_parked);
+    CHECK(store_async.page_count() == store_sync.page_count());
+    CHECK(store_async.used_ram_bytes() == store_sync.used_ram_bytes());
+    for (int pid = 0; pid < store_sync.page_count(); ++pid) {
+      const auto& ps = store_sync.page(pid);
+      const auto& pa = store_async.page(pid);
+      CHECK(pa.logical_start == ps.logical_start);
+      CHECK(pa.logical_end == ps.logical_end);
+      CHECK(pa.payload_crc32c == ps.payload_crc32c);
+      CHECK(pa.q4_payload == ps.q4_payload);
+      CHECK(pa.k_centroid_fp16 == ps.k_centroid_fp16);
+      CHECK(pa.coarse_k_fp16 == ps.coarse_k_fp16);
+      CHECK(pa.unique_token_ids == ps.unique_token_ids);
+    }
+    CHECK(gen_async == gen_sync);
+    std::printf("  Thermal async-vs-sync compaction parity: 0-ULP bit-exact across %d compactions / %d pages (gen=%zu tok)\n",
+                stats_async.compactions, stats_async.pages_parked, gen_async.size());
+  }
   std::printf("PASS test_synthetic_elastic_all_resident_vs_tiered_cache\n");
 }
 
@@ -1105,6 +1187,290 @@ void test_pp4_mixed_vram_and_selective_p2p_guard() {
   std::printf("PASS test_pp4_mixed_vram_and_selective_p2p_guard\n");
 }
 
+void test_qwen4exp_loop_ready_taps_and_parking() {
+  // 1. loop_passes == 1 bit-exact QNF regression: compare unlooped {0,0,1} vs loop-window {1,3,1} (0-ULP exact).
+  {
+    TempDir td0("q4_loop1_a"), td1("q4_loop1_b");
+    write_random_synthetic_qwen4exp_shards(td0.path, /*n_layers=*/4, 0, 0, 1, /*ple_layer=*/1);
+    write_random_synthetic_qwen4exp_shards(td1.path, /*n_layers=*/4, 1, 3, 1, /*ple_layer=*/1);
+
+    const std::vector<std::int32_t> seq = {1, 5, 9, 13, 17, 21};
+    auto run_logits = [&](const std::filesystem::path& dir, int expected_taps) {
+      Qwen4ExpGpuLoadOptions opts;
+      opts.model_dir = dir;
+      opts.max_ctx = 64;
+      opts.kv_bf16 = false;
+      Qwen4ExpGpuBackend gpu(opts);
+      CHECK(gpu.loop_passes() == 1);
+      CHECK(gpu.num_tap_layers() == expected_taps);
+      auto sess = gpu.create_session();
+      auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+      std::vector<float> out;
+      gpu.forward_chunk_gpu(*gs, seq, /*compute_last_logits=*/true, &out);
+      return out;
+    };
+    const auto lg0 = run_logits(td0.path, 4);
+    const auto lg1 = run_logits(td1.path, 4);
+    CHECK(lg0.size() == lg1.size());
+    for (std::size_t i = 0; i < lg0.size(); ++i) CHECK(lg0[i] == lg1[i]);
+
+    // Fail-closed: non-looped checkpoint rejects explicit loop_passes > 1.
+    bool threw = false;
+    try {
+      Qwen4ExpGpuLoadOptions bad_opts;
+      bad_opts.model_dir = td0.path;
+      bad_opts.max_ctx = 64;
+      bad_opts.loop_passes = 2;
+      Qwen4ExpGpuBackend bad_gpu(bad_opts);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+    std::printf("  loop_passes==1 bit-exact QNF regression + fail-closed loop_passes>1: 0-ULP PASS\n");
+  }
+
+  // 2. Looped Qwen 4 parity (loop_start=1, loop_end=3, n_layers=4, ple_layer=1 inside Zone 2, loop_passes=2 & 3):
+  //    - CPU GGUF reference vs GPU logits across multi-token sequence
+  //    - Zone-1/2/3 visit-indexed representation tap hooks (GPU vs CPU exact match across every visit)
+  //    - Pass-1 PLE guard (layer 1 PLE executes only on pass==0)
+  //    - /v1/embeddings embed(tap_layer) early-exit matches tap hooks
+  for (int passes : {2, 3}) {
+    const std::string tag = "q4_loop_p" + std::to_string(passes);
+    TempDir td(tag.c_str());
+    write_random_synthetic_qwen4exp_shards(td.path, /*n_layers=*/4, /*loop_start=*/1, /*loop_end=*/3, passes,
+                                           /*ple_layer=*/1);
+    const auto gguf = Qwen4ExpGgufSet::inspect_headers(td.path);
+    CHECK(gguf.config().is_looped());
+    CHECK(gguf.config().loop_passes == passes);
+    const int expected_visits = 1 + passes * 2 + 1;
+    CHECK(gguf.config().total_visits() == expected_visits);
+
+    const std::vector<std::int32_t> seq = {2, 7, 11, 19, 22, 4};
+    Qwen4ExpSessionCpu cpu_sess(gguf.config());
+    std::vector<std::vector<std::vector<float>>> cpu_taps(
+        seq.size(), std::vector<std::vector<float>>(static_cast<std::size_t>(expected_visits)));
+    std::vector<float> cpu_last_logits;
+    std::vector<float> cpu_last_norm;
+    for (std::size_t ti = 0; ti < seq.size(); ++ti) {
+      const bool last_tok = (ti + 1 == seq.size());
+      cpu_last_logits = forward_gguf_token_logits_cpu(
+          gguf, cpu_sess, seq[ti], /*compute_logits=*/last_tok, nullptr, last_tok ? &cpu_last_norm : nullptr, 1,
+          [&](const Qwen4ExpVisitTap& tap) {
+            CHECK(tap.visit >= 0 && tap.visit < expected_visits);
+            cpu_taps[ti][static_cast<std::size_t>(tap.visit)].assign(tap.hidden_states.begin(),
+                                                                     tap.hidden_states.end());
+          });
+    }
+
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = 64;
+    opts.prefill_chunk = 3;
+    opts.kv_bf16 = false;
+    Qwen4ExpGpuBackend gpu(opts);
+    CHECK(gpu.loop_passes() == passes);
+    CHECK(gpu.num_tap_layers() == expected_visits);
+    CHECK(gpu.tap_embedding_dim() == 32);
+
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    std::vector<std::vector<std::vector<float>>> gpu_taps(
+        seq.size(), std::vector<std::vector<float>>(static_cast<std::size_t>(expected_visits)));
+    std::size_t tok_cursor = 0;
+    std::vector<float> gpu_last_logits;
+    for (std::size_t off = 0; off < seq.size(); off += 3) {
+      const std::size_t len = std::min<std::size_t>(3, seq.size() - off);
+      const bool last_c = (off + len == seq.size());
+      gpu.forward_chunk_with_taps(
+          *gs, std::span<const std::int32_t>(seq).subspan(off, len),
+          [&](const Qwen4ExpVisitTap& tap) {
+            CHECK(tap.num_tokens == static_cast<int>(len));
+            for (std::size_t k = 0; k < len; ++k) {
+              const float* row = tap.hidden_states.data() + k * static_cast<std::size_t>(tap.hidden_size);
+              gpu_taps[tok_cursor + k][static_cast<std::size_t>(tap.visit)].assign(row, row + tap.hidden_size);
+            }
+          },
+          last_c, last_c ? &gpu_last_logits : nullptr);
+      tok_cursor += len;
+    }
+
+    const float lg_diff = max_abs_checked(cpu_last_logits, gpu_last_logits, cpu_last_logits.size());
+    float max_tap_diff = 0.0f;
+    for (std::size_t ti = 0; ti < seq.size(); ++ti) {
+      for (int v = 0; v < expected_visits; ++v) {
+        max_tap_diff = std::max(
+            max_tap_diff, max_abs_checked(cpu_taps[ti][static_cast<std::size_t>(v)],
+                                          gpu_taps[ti][static_cast<std::size_t>(v)], 32));
+      }
+    }
+    std::printf("  Looped Qwen4 GPU vs CPU (passes=%d, visits=%d): logits max_abs=%.3e tap max_abs=%.3e\n", passes,
+                expected_visits, lg_diff, max_tap_diff);
+    CHECK(lg_diff < 5e-4f);
+    CHECK(max_tap_diff < 5e-4f);
+
+    const auto rep_before_embed = gpu.residency_report();
+
+    // Check embed(tap_layer) in Zone 1 (0), Zone 2 pass 1 (3), and Zone 3 (expected_visits-1) matches last-token tap.
+    for (int tap_v : {0, 3, expected_visits - 1}) {
+      ingine::model::EmbeddingRequest ereq;
+      ereq.inputs = {seq};
+      ereq.pooling = ingine::model::EmbeddingPooling::LastToken;
+      ereq.normalize = false;
+      ereq.tap_layer = tap_v;
+      const auto eres = gpu.embed(ereq);
+      CHECK(eres.embeddings.size() == 1);
+      CHECK(eres.stats.effective_tap_layer == tap_v);
+      CHECK(eres.stats.lm_head_skipped);
+      const float ediff = max_abs_checked(eres.embeddings[0], gpu_taps.back()[static_cast<std::size_t>(tap_v)], 32);
+      CHECK(ediff < 1e-6f);
+    }
+
+    // Check default embed() (no tap_layer) returns output_hc_mix (matches CPU result_norm_out, differs from raw tap).
+    {
+      ingine::model::EmbeddingRequest ereq;
+      ereq.inputs = {seq};
+      ereq.pooling = ingine::model::EmbeddingPooling::LastToken;
+      ereq.normalize = false;
+      const auto eres = gpu.embed(ereq);
+      CHECK(eres.embeddings.size() == 1);
+      CHECK(eres.stats.effective_tap_layer == -1);
+      CHECK(eres.stats.lm_head_skipped);
+      const float norm_diff = max_abs_checked(eres.embeddings[0], cpu_last_norm, 32);
+      const float tap_diff = max_abs_checked(eres.embeddings[0], gpu_taps.back().back(), 32);
+      CHECK(norm_diff < 5e-4f);
+      CHECK(tap_diff > 1e-3f);
+    }
+
+    // Verify embed_session KV is counted in residency_report() and released by evict_caches().
+    const auto rep_after_embed = gpu.residency_report();
+    CHECK(rep_after_embed.state_device_bytes > rep_before_embed.state_device_bytes);
+    const std::uint64_t expected_embed_bytes = rep_after_embed.state_device_bytes - rep_before_embed.state_device_bytes;
+    const std::uint64_t evicted = gpu.evict_caches(0);
+    CHECK(evicted >= expected_embed_bytes);
+    CHECK(gpu.residency_report().state_device_bytes == rep_before_embed.state_device_bytes);
+
+    // Multi-stage PP=2 loop-wrap test (Stage 0/1 with split_layer=2, host-staging forced so Stage-0 wrap uses h_stage_res).
+    {
+      ScopedEnv force_hs("INGINE_PP_FORCE_HOST_STAGING", "1");
+      int dev_count = 0;
+      CHECK(cudaGetDeviceCount(&dev_count) == cudaSuccess);
+      Qwen4ExpGpuLoadOptions pp_opts;
+      pp_opts.model_dir = td.path;
+      pp_opts.max_ctx = 64;
+      pp_opts.prefill_chunk = 3;
+      pp_opts.kv_bf16 = false;
+      pp_opts.device_ids = (dev_count >= 2) ? std::vector<int>{0, 1} : std::vector<int>{0, 0};
+      pp_opts.split_layer = 2;
+      pp_opts.disable_p2p = true;
+      Qwen4ExpGpuBackend pp_gpu(pp_opts);
+      auto pp_sess = pp_gpu.create_session();
+      auto* pp_gs = dynamic_cast<Qwen4ExpGpuSession*>(pp_sess.get());
+      CHECK(pp_gs != nullptr);
+      std::vector<float> pp_logits;
+      pp_gpu.forward_chunk_gpu(*pp_gs, seq, /*compute_last_logits=*/true, &pp_logits);
+      const float pp_diff = max_abs_checked(cpu_last_logits, pp_logits, cpu_last_logits.size());
+      CHECK(pp_diff < 5e-4f);
+    }
+  }
+
+  // 3. Multi-session VRAM & Host Conversation Parking (park_mb + park_host_mb) + ignore_eos (banned_tokens).
+  {
+    TempDir td("q4_park_ignore_eos");
+    write_random_synthetic_qwen4exp_shards(td.path, /*n_layers=*/4, 1, 3, 2, /*ple_layer=*/1);
+
+    const std::vector<std::int32_t> pa = {1, 3, 5, 7, 9, 11};
+    const std::vector<std::int32_t> pb = {2, 4, 6, 8, 10};
+    const std::vector<std::int32_t> pa_ext = {1, 3, 5, 7, 9, 11, 13};
+    const std::vector<std::int32_t> stops = {0};
+
+    auto test_park_cfg = [&](std::uint64_t vram_b, std::uint64_t host_b, const char* label) {
+      Qwen4ExpGpuLoadOptions opts;
+      opts.model_dir = td.path;
+      opts.max_ctx = 64;
+      opts.prefill_chunk = 8;
+      opts.kv_bf16 = true;
+      opts.prefix_cache = true;
+      opts.park_vram_bytes = vram_b;
+      opts.park_host_bytes = host_b;
+      Qwen4ExpGpuBackend gpu(opts);
+
+      // Baseline uninterrupted Session A extension output.
+      std::vector<std::int32_t> base_toks;
+      {
+        ingine::model::BackendRequest ra;
+        ra.prompt.ids = pa;
+        ra.cache_namespace = "sess_a";
+        gpu.generate_request(ra, 1, ingine::model::Sampling{.temperature = 0.0f}, stops,
+                             [&](std::span<const std::int32_t> t) {
+                               base_toks.insert(base_toks.end(), t.begin(), t.end());
+                               return true;
+                             });
+        ra.prompt.ids = pa_ext;
+        const auto st_ext = gpu.generate_request(
+            ra, 3, ingine::model::Sampling{.temperature = 0.0f}, stops,
+            [&](std::span<const std::int32_t> t) {
+              base_toks.insert(base_toks.end(), t.begin(), t.end());
+              return true;
+            });
+        CHECK(st_ext.reuse == ingine::model::Reuse::Extend);
+        CHECK(st_ext.reused_tokens == static_cast<int>(pa.size()));
+      }
+
+      // Now interleave Session A -> Session B (displaces A into park) -> Session A (restores from park!).
+      gpu.evict_caches(0);
+      gpu.reset_session();
+      std::vector<std::int32_t> park_toks;
+      ingine::model::BackendRequest ra, rb;
+      ra.prompt.ids = pa;
+      ra.cache_namespace = "sess_a";
+      rb.prompt.ids = pb;
+      rb.cache_namespace = "sess_b";
+
+      gpu.generate_request(ra, 1, ingine::model::Sampling{.temperature = 0.0f}, stops,
+                           [&](std::span<const std::int32_t> t) {
+                             park_toks.insert(park_toks.end(), t.begin(), t.end());
+                             return true;
+                           });
+      const auto st_b = gpu.generate_request(rb, 1, ingine::model::Sampling{.temperature = 0.0f}, stops,
+                                             [](std::span<const std::int32_t>) { return true; });
+      CHECK(st_b.reuse == ingine::model::Reuse::None);
+
+      ra.prompt.ids = pa_ext;
+      const auto st_restore = gpu.generate_request(
+          ra, 3, ingine::model::Sampling{.temperature = 0.0f}, stops,
+          [&](std::span<const std::int32_t> t) {
+            park_toks.insert(park_toks.end(), t.begin(), t.end());
+            return true;
+          });
+      CHECK(st_restore.reuse == (vram_b > 0 ? ingine::model::Reuse::Parked : ingine::model::Reuse::HostParked));
+      CHECK(st_restore.reused_tokens == static_cast<int>(pa.size()));
+      CHECK(st_restore.restored_bytes.value_or(0) > 0);
+      CHECK(park_toks == base_toks);
+
+      // Verify ignore_eos semantics via banned_tokens on greedy decode.
+      const std::int32_t top_tok = park_toks.back();
+      std::vector<std::int32_t> banned_toks;
+      gpu.generate_request(
+          ra, 2, ingine::model::Sampling{.temperature = 0.0f, .banned_tokens = {top_tok}}, stops,
+          [&](std::span<const std::int32_t> t) {
+            banned_toks.insert(banned_toks.end(), t.begin(), t.end());
+            return true;
+          });
+      CHECK(!banned_toks.empty());
+      for (std::int32_t t : banned_toks) CHECK(t != top_tok);
+
+      const auto cs = gpu.cache_stats();
+      std::printf("  Multi-session parking [%s]: restored=%llu B (d2d_rst=%llu h2d_rst=%llu) exact PASS\n", label,
+                  static_cast<unsigned long long>(st_restore.restored_bytes.value_or(0)), static_cast<unsigned long long>(cs.d2d_restore_bytes),
+                  static_cast<unsigned long long>(cs.h2d_restore_bytes));
+    };
+
+    test_park_cfg(64ull << 20, 0ull, "vram_park");
+    test_park_cfg(0ull, 64ull << 20, "host_park");
+  }
+  std::printf("PASS test_qwen4exp_loop_ready_taps_and_parking\n");
+}
+
 void test_real_gguf_if_configured() {
   const char* gguf_dir = std::getenv("INGINE_QWEN4EXP_GGUF_DIR");
   if (!gguf_dir || !*gguf_dir) return;
@@ -1287,6 +1653,7 @@ int main() {
     test_synthetic_elastic_all_resident_vs_tiered_cache();
     test_chunked_prefill_parity();
     test_pp4_mixed_vram_and_selective_p2p_guard();
+    test_qwen4exp_loop_ready_taps_and_parking();
   }
   test_real_gguf_if_configured();
   std::printf("qwen4exp_gpu_e2e: PASS\n");

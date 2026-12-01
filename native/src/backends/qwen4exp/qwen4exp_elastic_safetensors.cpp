@@ -257,6 +257,9 @@ Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_headers(const std::filesystem::pa
   c.shared_expert_ffn_length = kv.value(p + "expert_shared_feed_forward_length", 0);
   c.expert_weights_scale = kv.value(p + "expert_weights_scale", 1.0f);
   if (c.expert_weights_scale == 0.0f) c.expert_weights_scale = 1.0f;
+  c.loop_start_layer = kv.value(p + "loop_start_layer", 0);
+  c.loop_end_layer = kv.value(p + "loop_end_layer", 0);
+  c.loop_passes = kv.value(p + "loop_passes", 1);
 
   if (kv.contains(p + "ple.layers")) {
     if (!kv[p + "ple.layers"].is_array()) {

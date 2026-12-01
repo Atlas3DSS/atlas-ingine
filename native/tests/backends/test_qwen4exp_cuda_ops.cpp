@@ -9,6 +9,7 @@
 #include "backends/qwen4exp/qwen4exp_cuda_ops.h"
 #include "backends/qwen4exp/qwen4exp_gguf.h"
 #include "core/device.h"
+#include "ingine/thermal_kv_multi.h"
 
 #include <cuda_runtime.h>
 
@@ -1275,26 +1276,6 @@ void test_grouped_elastic_moe_parity(std::mt19937& rng, cudaStream_t stream) {
   std::printf("PASS test_grouped_elastic_moe_parity (M=32, top_k=10, E=64, 4 format triples)\n");
 }
 
-void apply_partial_rope_neox_f32_cpu(float* x, int num_heads, int head_dim, int rotary_dim, std::int64_t pos,
-                                     double rope_theta, bool inverse) {
-  const int half = rotary_dim / 2;
-  const double two_pi = 6.283185307179586476925286766559;
-  for (int h = 0; h < num_heads; ++h) {
-    float* xh = x + static_cast<std::size_t>(h) * static_cast<std::size_t>(head_dim);
-    for (int i = 0; i < half; ++i) {
-      const double freq = std::pow(rope_theta, -static_cast<double>(2 * i) / static_cast<double>(rotary_dim));
-      double ang = std::fmod(static_cast<double>(pos) * freq, two_pi);
-      if (inverse) ang = -ang;
-      const double c = std::cos(ang);
-      const double s = std::sin(ang);
-      const double x0 = xh[i];
-      const double x1 = xh[i + half];
-      xh[i] = static_cast<float>(x0 * c - x1 * s);
-      xh[i + half] = static_cast<float>(x0 * s + x1 * c);
-    }
-  }
-}
-
 void test_thermal_bf16_kernels_parity(std::mt19937& rng, cudaStream_t stream) {
   constexpr int kNumKvHeads = 2;
   constexpr int kHeadDim = 256;
@@ -1322,7 +1303,7 @@ void test_thermal_bf16_kernels_parity(std::mt19937& rng, cudaStream_t stream) {
   float max_rot_diff = 0.0f;
   for (int r = 0; r < N; ++r) {
     std::vector<float> ref(h_k_pre.begin() + r * kKvStride, h_k_pre.begin() + (r + 1) * kKvStride);
-    apply_partial_rope_neox_f32_cpu(ref.data(), kNumKvHeads, kHeadDim, kRotaryDim,
+    ingine::thermal_multi::apply_partial_rope_neox_f32(ref.data(), kNumKvHeads, kHeadDim, kRotaryDim,
                                                        positions[static_cast<std::size_t>(r)],
                                                        static_cast<double>(kTheta), false);
     for (int h = 0; h < kNumKvHeads; ++h) {
@@ -1376,7 +1357,7 @@ void test_thermal_bf16_kernels_parity(std::mt19937& rng, cudaStream_t stream) {
     const int s = src_slots[static_cast<std::size_t>(r)];
     std::vector<float> direct(h_k_pre.begin() + s * kKvStride, h_k_pre.begin() + (s + 1) * kKvStride);
     const std::int64_t target_p = (r < 2) ? positions[static_cast<std::size_t>(s)] : static_cast<std::int64_t>(r);
-    apply_partial_rope_neox_f32_cpu(direct.data(), kNumKvHeads, kHeadDim, kRotaryDim, target_p,
+    ingine::thermal_multi::apply_partial_rope_neox_f32(direct.data(), kNumKvHeads, kHeadDim, kRotaryDim, target_p,
                                                        static_cast<double>(kTheta), false);
     for (int h = 0; h < kNumKvHeads; ++h) {
       for (int d = 0; d < kHeadDim; ++d) {
@@ -1492,7 +1473,7 @@ void test_thermal_bf16_kernels_parity(std::mt19937& rng, cudaStream_t stream) {
       }
       for (float& v : k_pool) v /= static_cast<float>(kCr);
       rmsnorm_f32(k_pool, iknw, 1e-6f, k_pool);
-      apply_partial_rope_neox_f32_cpu(k_pool.data(), 1, kIdxD, kRot,
+      ingine::thermal_multi::apply_partial_rope_neox_f32(k_pool.data(), 1, kIdxD, kRot,
                                                          slot_rpos[static_cast<std::size_t>(b * kCr)],
                                                          static_cast<double>(kTheta), false);
       float bsum = 0.0f;
@@ -1500,7 +1481,7 @@ void test_thermal_bf16_kernels_parity(std::mt19937& rng, cudaStream_t stream) {
         std::vector<float> qh(iq.begin() + (last_pos * kIdxH + h) * kIdxD,
                               iq.begin() + (last_pos * kIdxH + h + 1) * kIdxD);
         rmsnorm_f32(qh, iqnw, 1e-6f, qh);
-        apply_partial_rope_neox_f32_cpu(qh.data(), 1, kIdxD, kRot, q_rpos,
+        ingine::thermal_multi::apply_partial_rope_neox_f32(qh.data(), 1, kIdxD, kRot, q_rpos,
                                                            static_cast<double>(kTheta), false);
         float dot = 0.0f;
         for (int d = 0; d < kIdxD; ++d) dot += qh[static_cast<std::size_t>(d)] * k_pool[static_cast<std::size_t>(d)];

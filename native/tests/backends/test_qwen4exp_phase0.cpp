@@ -1706,6 +1706,87 @@ void test_mixed_vram_pp_stage_planner_262k() {
   std::printf("PASS test_mixed_vram_pp_stage_planner_262k\n");
 }
 
+void test_qwen4_loop_ready_cpu_schedule_and_taps() {
+  // 1. Default non-looped QNF config has total_visits() == num_hidden_layers and unaltered fingerprint.
+  const auto qnf_model = Qwen4ExpMiniModelCpu::make_synthetic(20261201u, /*top_k_budget=*/4);
+  CHECK(qnf_model.config().loop_passes == 1);
+  CHECK(!qnf_model.config().has_loop_window());
+  CHECK(!qnf_model.config().is_looped());
+  CHECK(qnf_model.config().total_visits() == 4);
+  const auto win1_model = Qwen4ExpMiniModelCpu::make_synthetic(20261201u, /*top_k_budget=*/4, 1, 3, 1);
+  CHECK(win1_model.config().total_visits() == 4);
+  CHECK(!win1_model.config().is_looped());
+
+  // 2. loop_passes == 1 with loop_start_layer/end_layer configured is 0-ULP bit-exact vs non-looped QNF.
+  const std::vector<std::int32_t> seq = {3, 7, 15, 29, 11};
+  Qwen4ExpSessionCpu s_qnf(qnf_model.config()), s_win1(win1_model.config());
+  const auto l_qnf = qnf_model.forward_sequence_last_logits(s_qnf, seq);
+  const auto l_win1 = win1_model.forward_sequence_last_logits(s_win1, seq);
+  CHECK(l_qnf.size() == l_win1.size());
+  for (std::size_t i = 0; i < l_qnf.size(); ++i) CHECK(l_qnf[i] == l_win1[i]);
+
+  // 3. Fail-closed invalid loop configs.
+  {
+    Qwen4ExpConfig bad = qnf_model.config();
+    bad.loop_passes = 2;  // empty window [0, 0) cannot loop > 1
+    bool threw = false;
+    try {
+      bad.finalize_and_validate();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+  {
+    Qwen4ExpConfig bad = qnf_model.config();
+    bad.loop_start_layer = 3;
+    bad.loop_end_layer = 1;
+    bool threw = false;
+    try {
+      bad.finalize_and_validate();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    CHECK(threw);
+  }
+
+  // 4. Looped schedule (loop_start=1, loop_end=3, loop_passes=2 & 3): verify Zone 1/2/3 visit sequence, taps, PerPass
+  //    GDN independence, and pass-1 PLE guard.
+  for (int passes : {2, 3}) {
+    const auto looped = Qwen4ExpMiniModelCpu::make_synthetic(20261201u, /*top_k_budget=*/4, 1, 3, passes);
+    CHECK(looped.config().is_looped());
+    CHECK(looped.config().total_visits() == 1 + passes * 2 + 1);
+    const auto sched = looped.config().visit_schedule();
+    CHECK(static_cast<int>(sched.size()) == looped.config().total_visits());
+    CHECK(sched.front().zone == Qwen4ExpLoopZone::Prologue && sched.front().layer == 0 && sched.front().pass == 0);
+    CHECK(sched[1].zone == Qwen4ExpLoopZone::LoopBody && sched[1].layer == 1 && sched[1].pass == 0);
+    CHECK(sched[3].zone == Qwen4ExpLoopZone::LoopBody && sched[3].layer == 1 && sched[3].pass == 1);
+    CHECK(sched.back().zone == Qwen4ExpLoopZone::Epilogue && sched.back().layer == 3 && sched.back().pass == 0);
+
+    Qwen4ExpSessionCpu sloop(looped.config());
+    int tap_count = 0;
+    for (std::size_t ti = 0; ti < seq.size(); ++ti) {
+      std::vector<int> seen_visits;
+      const auto lg = looped.forward_token_with_taps(sloop, seq[ti], [&](const Qwen4ExpVisitTap& tap) {
+        CHECK(tap.hidden_size == looped.config().hidden_size);
+        CHECK(tap.hc_mult == looped.config().hc_mult);
+        CHECK(tap.num_tokens == 1);
+        CHECK(tap.hidden_states.size() == static_cast<std::size_t>(tap.hidden_size));
+        CHECK(tap.hc_streams.size() == static_cast<std::size_t>(tap.hc_mult * tap.hidden_size));
+        for (float v : tap.hidden_states) CHECK(std::isfinite(v));
+        seen_visits.push_back(tap.visit);
+        ++tap_count;
+      });
+      CHECK(static_cast<int>(seen_visits.size()) == looped.config().total_visits());
+      for (float v : lg) CHECK(std::isfinite(v));
+    }
+    CHECK(tap_count == static_cast<int>(seq.size()) * looped.config().total_visits());
+    // Different passes of Zone-2 layer 1 maintain distinct PerPass GDN recurrent states.
+    CHECK(sloop.gdn_recurrent_states[1] != sloop.gdn_recurrent_states[3]);
+  }
+  std::printf("PASS test_qwen4_loop_ready_cpu_schedule_and_taps\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1718,6 +1799,7 @@ int main() {
   test_qsa_dense_and_sparse();
   test_mini_model_e2e();
   test_mixed_vram_pp_stage_planner_262k();
+  test_qwen4_loop_ready_cpu_schedule_and_taps();
   test_real_quincy_ud_q6_k_xl();
   test_real_quincy_elastic_packs();
   std::printf("qwen4exp_phase0: PASS\n");

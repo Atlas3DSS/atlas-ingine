@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string>
@@ -17,6 +18,40 @@ enum class Qwen4ExpLayerKind : std::uint8_t {
 };
 
 const char* to_string(Qwen4ExpLayerKind kind) noexcept;
+
+// Topological zone of a layer/visit in a loop-capable Qwen4/QNF schedule:
+//   Prologue (Zone 1): [0, loop_start_layer) (or all layers when no loop window is configured)
+//   LoopBody (Zone 2): [loop_start_layer, loop_end_layer) executed `loop_passes` times
+//   Epilogue (Zone 3): [loop_end_layer, num_hidden_layers)
+enum class Qwen4ExpLoopZone : std::uint8_t {
+  Prologue = 1,
+  LoopBody = 2,
+  Epilogue = 3,
+};
+
+const char* to_string(Qwen4ExpLoopZone zone) noexcept;
+
+struct Qwen4ExpVisitStep {
+  int visit = 0;  // 0-based execution visit index in [0, total_visits)
+  int layer = 0;  // 0-based physical layer index in [0, num_hidden_layers)
+  int pass = 0;   // 0-based pass index inside Zone 2; 0 outside Zone 2
+  Qwen4ExpLoopZone zone = Qwen4ExpLoopZone::Prologue;
+};
+
+// Zone-1/2/3 visit-indexed representation tap payload for Multi-Chart Atlas / MoE Cleaving / Woodbury Grafting.
+struct Qwen4ExpVisitTap {
+  int visit = 0;
+  int layer = 0;
+  int pass = 0;
+  Qwen4ExpLoopZone zone = Qwen4ExpLoopZone::Prologue;
+  int hc_mult = 0;
+  int hidden_size = 0;
+  int num_tokens = 0;
+  std::span<const float> hidden_states;  // [num_tokens, hidden_size] stream-mean reduced representation
+  std::span<const float> hc_streams;     // [num_tokens, hc_mult, hidden_size] full HC residual streams
+};
+
+using Qwen4ExpVisitTapCallback = std::function<void(const Qwen4ExpVisitTap&)>;
 
 struct Qwen4ExpConfig {
   std::string architecture = "qwen4exp";
@@ -71,6 +106,11 @@ struct Qwen4ExpConfig {
   std::vector<std::uint64_t> ple_head_offsets;
   std::vector<std::uint64_t> ple_head_vocab_sizes;
 
+  // Recurrent loop window (Qwen 4 loop-ready; defaults non-looped on Qwen3.8-Flash-Next with zero overhead).
+  int loop_start_layer = 0;
+  int loop_end_layer = 0;
+  int loop_passes = 1;
+
   // Derived layer schedule.
   std::vector<Qwen4ExpLayerKind> layer_types;
   std::vector<std::uint8_t> is_ple_layer;
@@ -106,6 +146,14 @@ struct Qwen4ExpConfig {
     return layer >= 0 && static_cast<std::size_t>(layer) < compress_ratios.size() && compress_ratios[layer] > 0 &&
            indexer_head_count > 0 && indexer_key_length > 0 && indexer_top_k > 0;
   }
+  [[nodiscard]] bool has_loop_window() const noexcept { return loop_end_layer > loop_start_layer; }
+  [[nodiscard]] bool is_looped() const noexcept { return has_loop_window() && loop_passes > 1; }
+  [[nodiscard]] int total_visits() const noexcept {
+    if (!has_loop_window()) return num_hidden_layers;
+    const int body = loop_end_layer - loop_start_layer;
+    return loop_start_layer + loop_passes * body + (num_hidden_layers - loop_end_layer);
+  }
+  [[nodiscard]] std::vector<Qwen4ExpVisitStep> visit_schedule() const;
 
   // Canonical fingerprint string bound into BackendStateIdentity::family_state_fingerprint.
   [[nodiscard]] std::string canonical_fingerprint() const;
@@ -116,6 +164,9 @@ struct Qwen4ExpConfig {
 // Per-layer recurrent + KV/QSA state byte footprint (FP32 or 16-bit BF16 KV/idx_k).
 [[nodiscard]] std::uint64_t qwen4exp_layer_kv_state_bytes(const Qwen4ExpConfig& c, int il, int max_ctx,
                                                           bool kv_bf16) noexcept;
+// Per-visit state byte footprint under PerPass recurrent/KV ownership (counts PLE conv state only on pass == 0).
+[[nodiscard]] std::uint64_t qwen4exp_visit_kv_state_bytes(const Qwen4ExpConfig& c, const Qwen4ExpVisitStep& vs,
+                                                          int max_ctx, bool kv_bf16) noexcept;
 
 struct Qwen4ExpPpStagePlan {
   std::vector<int> layer_stage;              // size == n_layers; stage index in [0, n_stages)

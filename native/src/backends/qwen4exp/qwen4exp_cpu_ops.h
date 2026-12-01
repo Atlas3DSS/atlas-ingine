@@ -133,10 +133,13 @@ struct Qwen4ExpSessionCpu {
 
 class Qwen4ExpMiniModelCpu {
  public:
-  static Qwen4ExpMiniModelCpu make_synthetic(std::uint32_t seed = 20261126u, int top_k_budget = 8);
+  static Qwen4ExpMiniModelCpu make_synthetic(std::uint32_t seed = 20261126u, int top_k_budget = 8,
+                                             int loop_start_layer = 0, int loop_end_layer = 0, int loop_passes = 1);
 
   [[nodiscard]] const Qwen4ExpConfig& config() const noexcept { return cfg_; }
   std::vector<float> forward_token(Qwen4ExpSessionCpu& session, std::int32_t token_id) const;
+  std::vector<float> forward_token_with_taps(Qwen4ExpSessionCpu& session, std::int32_t token_id,
+                                             const Qwen4ExpVisitTapCallback& on_tap) const;
   std::vector<float> forward_sequence_last_logits(Qwen4ExpSessionCpu& session,
                                                   std::span<const std::int32_t> token_ids) const;
 
@@ -153,7 +156,7 @@ class Qwen4ExpMiniModelCpu {
 // and gathered PLE rows (works directly on 169 GB UD-Q6_K_XL shards in < 1 GiB RAM!).
 void forward_gguf_layer_cpu(const Qwen4ExpGgufSet& gguf, Qwen4ExpSessionCpu& session, int layer_idx,
                             std::int32_t token_id, int pos, std::span<const float> res_hc_in,
-                            std::span<float> res_hc_out);
+                            std::span<float> res_hc_out, int state_visit_idx = -1, int loop_pass = 0);
 
 // Streaming multi-threaded row-slab matvec directly against a quantized GGUF 2D tensor [in_features, out_features].
 void matvec_gguf_tensor_f32(const Qwen4ExpGgufSet& gguf, const GgufTensorEntry& entry, std::span<const float> x,
@@ -166,6 +169,7 @@ std::vector<float> forward_gguf_token_logits_cpu(const Qwen4ExpGgufSet& gguf, Qw
                                                  std::int32_t token_id, bool compute_logits = true,
                                                  std::vector<double>* layer_l2_out = nullptr,
                                                  std::vector<float>* result_norm_out = nullptr,
-                                                 int num_threads = 0);
+                                                 int num_threads = 0,
+                                                 const Qwen4ExpVisitTapCallback& on_tap = {});
 
 }  // namespace ingine::backends::qwen4exp
