@@ -444,7 +444,40 @@ struct Qwen38DenseBackend::Impl {
   DevBuf<float> tc_partial_f32;
   std::uint64_t tc_sm120_nvfp4_calls = 0;
   std::uint64_t tc_sm120_fp8_calls = 0;
+  // Unified Tier-0 VRAM backing pool for immutable DeepMetalMultiStore Q4_0 cold pages + exact
+  // deduplicated atomic Host-RAM accounting across zero-copy shared MultiParkedPage handles.
+  struct ColdVramPool {
+    int device_id = 0;
+    std::atomic<std::size_t> vram_budget_bytes{0};
+    std::function<std::size_t()> parked_vram_used_fn;
+    std::atomic<std::uint64_t> live_vram_bytes{0};
+    std::atomic<std::uint64_t> live_host_bytes{0};
+    std::atomic<std::uint64_t> total_uploads{0};
+    std::atomic<std::uint64_t> total_downloads{0};
+    std::atomic<std::uint64_t> total_host_fallbacks{0};
+    std::mutex transfer_mu;
+    cudaStream_t transfer_stream = nullptr;
+
+    explicit ColdVramPool(int dev_id) : device_id(dev_id) {
+      if (cudaSetDevice(device_id) == cudaSuccess) {
+        (void)cudaStreamCreateWithFlags(&transfer_stream, cudaStreamNonBlocking);
+      }
+    }
+    ~ColdVramPool() {
+      if (transfer_stream != nullptr) {
+        (void)cudaSetDevice(device_id);
+        (void)cudaStreamDestroy(transfer_stream);
+        transfer_stream = nullptr;
+      }
+    }
+    ColdVramPool(const ColdVramPool&) = delete;
+    ColdVramPool& operator=(const ColdVramPool&) = delete;
+  };
+
+  std::shared_ptr<ColdVramPool> cold_vram_pool;
+  std::shared_ptr<ingine::thermal_multi::ColdPayloadTier> cold_payload_tier;
   std::unique_ptr<Qwen38ParkedCache> parked_cache;
+  Qwen38GdnWyContext gdn_wy_ctx;
   std::uint64_t thermal_ram_budget_bytes = ingine::thermal_multi::kDefaultHostRamCapBytes;
   std::uint64_t live_ram_pressure_floor_bytes = 0;
 
@@ -699,12 +732,12 @@ struct Qwen38DenseBackend::Impl {
   };
   ThermalPacker thermal_packer;
 
-  void enforce_thermal_host_ram_budget(std::uint64_t active_store_needed_bytes, int* evictions_out = nullptr) noexcept {
+  void enforce_thermal_host_ram_budget(std::uint64_t extra_needed_bytes, int* evictions_out = nullptr) noexcept {
     if (!parked_cache || parked_cache->thermal_entries_count() == 0) return;
     bool evicted_any = false;
     while (parked_cache->thermal_entries_count() > 0) {
       const bool over_budget = (thermal_ram_budget_bytes > 0) &&
-                               (parked_cache->thermal_store_used_bytes() + active_store_needed_bytes >
+                               (parked_cache->thermal_store_used_bytes() + extra_needed_bytes >
                                 thermal_ram_budget_bytes);
       bool under_pressure = false;
       if (!over_budget && live_ram_pressure_floor_bytes > 0) {
@@ -717,6 +750,34 @@ struct Qwen38DenseBackend::Impl {
       trim_glibc_heap();
     }
     if (evicted_any) trim_glibc_heap();
+  }
+
+  // Called strictly on the main scheduler thread before submitting compaction sub-batches to ThermalPacker.
+  // Demotes/evicts LRU parked checkpoints as needed so incoming cold Q4 pages fit inside unified Tier-0 VRAM (--park-mb).
+  void ensure_cold_vram_headroom(std::uint64_t need_bytes, int* evictions_out = nullptr) noexcept {
+    if (!parked_cache || !cold_vram_pool || need_bytes == 0) return;
+    const std::size_t budget = parked_cache->vram_budget_bytes();
+    if (budget == 0 || need_bytes > budget) return;
+    while (static_cast<std::uint64_t>(parked_cache->vram_used_bytes()) +
+               cold_vram_pool->live_vram_bytes.load(std::memory_order_relaxed) + need_bytes >
+           budget) {
+      if (!parked_cache->evict_one_vram_for_external(evictions_out)) break;
+    }
+  }
+
+  void gdn_prefill_f32(const float* conv_out_packed, const float* z_seq, const float* a_seq, const float* b_seq,
+                       const float* a_log, const float* dt_bias, const float* norm_weight, float rms_eps, int seq_len,
+                       int num_k_heads, int num_v_heads, int k_dim, int v_dim, float* recurrent_state,
+                       float* out_seq) {
+    if (opts.use_chunkwise_gdn && seq_len >= 16) {
+      qwen38_cuda_gdn_chunkwise_wy_prefill_f32(conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight,
+                                               rms_eps, seq_len, num_k_heads, num_v_heads, k_dim, v_dim,
+                                               recurrent_state, gdn_scratch.ptr, out_seq, gdn_wy_ctx, ctx.stream);
+    } else {
+      qwen38_cuda_gdn_recurrent_prefill_f32(conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight, rms_eps,
+                                            seq_len, num_k_heads, num_v_heads, k_dim, v_dim, recurrent_state,
+                                            gdn_scratch.ptr, out_seq, ctx.stream);
+    }
   }
 
   std::string make_numeric_abi(bool tc_prefill_active, bool use_fast_attn) const {
@@ -732,6 +793,9 @@ struct Qwen38DenseBackend::Impl {
       abi = "act=f32;attn=bf16;mlp=bf16;gdn=f32;kv=bf16";
     }
     abi += (use_fast_attn ? ";attn_kernel=gqa64" : ";attn_kernel=ref");
+    if (opts.use_chunkwise_gdn) {
+      abi += ";gdn_prefill=wy_chunk64";
+    }
     if (tc_prefill_active && shifter_stats.mode == Qwen38ShifterMode::Off) {
       abi += ";prefill=tc_bf16";
     }
@@ -757,8 +821,9 @@ struct Qwen38DenseBackend::Impl {
     const std::uint64_t cublas_bytes =
         static_cast<std::uint64_t>(cublas_ws.count) +
         static_cast<std::uint64_t>(tc_w_bf16.count + tc_x_bf16.count) * sizeof(__nv_bfloat16);
+    const std::uint64_t gdn_wy_bytes = gdn_wy_ctx.device_bytes();
     const std::uint64_t shifter_bytes = shifter_stats.resident_bytes + shifter_stats.workspace_bytes;
-    return embed_bytes + thermal_bytes + cublas_bytes + shifter_bytes;
+    return embed_bytes + thermal_bytes + cublas_bytes + gdn_wy_bytes + shifter_bytes;
   }
 
   explicit Impl(int dev_id) : ctx(dev_id) {
@@ -771,7 +836,14 @@ struct Qwen38DenseBackend::Impl {
   ~Impl() {
     ctx.bind_to_current_thread();
     thermal_packer.shutdown();
+    if (cold_vram_pool) {
+      cold_vram_pool->vram_budget_bytes.store(0, std::memory_order_relaxed);
+      cold_vram_pool->parked_vram_used_fn = nullptr;
+    }
     parked_cache.reset();
+    gdn_wy_ctx.release();
+    cold_payload_tier.reset();
+    cold_vram_pool.reset();
     clear_shifter_plans();
     for (auto& [k, p] : lt_plans) {
       if (p.c) cublasLtMatrixLayoutDestroy(p.c);
@@ -1068,9 +1140,8 @@ struct Qwen38DenseBackend::Impl {
           float* rec_st = sess.state_->rec_states[lin_idx].ptr;
           qwen38_cuda_causal_conv1d_silu_prefill_f32(qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim,
                                                      conv_st, conv_out.ptr, ctx.stream);
-          qwen38_cuda_gdn_recurrent_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias,
-                                                l.linear_norm_weight, c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st,
-                                                gdn_scratch.ptr, core_out.ptr, ctx.stream);
+          gdn_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight,
+                          c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st, core_out.ptr);
           proj_forward_f32(l.out_proj, core_out.ptr, M, residual.ptr);
           ++lin_idx;
         } else {
@@ -1217,9 +1288,8 @@ struct Qwen38DenseBackend::Impl {
         float* rec_st = sess.state_->rec_states[lin_idx].ptr;
         qwen38_cuda_causal_conv1d_silu_prefill_f32(qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim, conv_st,
                                                    conv_out.ptr, ctx.stream);
-        qwen38_cuda_gdn_recurrent_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias,
-                                              l.linear_norm_weight, c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st,
-                                              gdn_scratch.ptr, core_out.ptr, ctx.stream);
+        gdn_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight,
+                        c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st, core_out.ptr);
         proj_forward_f32(l.out_proj, core_out.ptr, M, residual.ptr);
         ++lin_idx;
       } else {
@@ -1423,7 +1493,7 @@ struct Qwen38DenseBackend::Impl {
                                std::span<const std::int32_t> logical_tokens, std::span<const std::uint8_t> token_mask,
                                const Qwen38ThermalConfig& cfg, bool hadamard_h256_kv,
                                std::shared_ptr<ingine::thermal_multi::DeepMetalMultiStore> store, bool is_root_prefix,
-                               int* evictions_out) {
+                               bool is_intermediate, int* evictions_out) {
     if (!parked_cache || !parked_cache->enabled() || !store) return false;
     auto& st = *sess.state_;
     if (!st.thermal_active || st.thermal_active_len <= 0 ||
@@ -1434,7 +1504,9 @@ struct Qwen38DenseBackend::Impl {
 
     const std::uint64_t store_bytes = store->used_ram_bytes();
     if (thermal_ram_budget_bytes > 0 && store_bytes > thermal_ram_budget_bytes) return false;
-    enforce_thermal_host_ram_budget(store_bytes, evictions_out);
+    // When ColdVramPool tracks unique MultiParkedPages atomically, `store` is already counted in live_host_bytes.
+    const std::uint64_t extra_host = (store->cold_payload_tier() == cold_payload_tier) ? 0ull : store_bytes;
+    enforce_thermal_host_ram_budget(extra_host, evictions_out);
 
     const std::uint64_t gdn_conv_bytes = static_cast<std::uint64_t>(st.gdn_conv_total_floats) * sizeof(float);
     const std::uint64_t gdn_rec_bytes = static_cast<std::uint64_t>(st.gdn_rec_total_floats) * sizeof(float);
@@ -1513,6 +1585,7 @@ struct Qwen38DenseBackend::Impl {
     entry.token_mask.assign(token_mask.begin(), token_mask.end());
     entry.is_root_prefix = is_root_prefix;
     entry.is_thermal = true;
+    entry.is_intermediate = is_intermediate;
     entry.has_tip_logits = false;
     entry.tip_logits_pos = -1;
     entry.payload.ptr = buf;
@@ -2909,7 +2982,12 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
       constexpr std::size_t kAutoHeadroom = 4096ull << 20;
       if (vram_free_after > kAutoHeadroom) {
         const std::size_t avail = vram_free_after - kAutoHeadroom;
-        const std::size_t auto_cap = (avail >= (24576ull << 20)) ? (12288ull << 20) : (3072ull << 20);
+        // Phase 3: In Thermal mode on large-VRAM GPUs (e.g. 96 GiB Blackwell with ~67 GiB free), scale unified
+        // Tier-0 VRAM pool up to 48 GiB to hold >2M cold Q4 tokens + active multi-session checkpoints on GPU.
+        const std::size_t auto_cap =
+            (options.thermal_enabled && avail >= (24576ull << 20))
+                ? (49152ull << 20)
+                : ((avail >= (24576ull << 20)) ? (12288ull << 20) : (3072ull << 20));
         park_vram_bytes = std::min(auto_cap, avail);
       }
     }
@@ -2972,8 +3050,101 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
       impl_->live_ram_pressure_floor_bytes = 0;
     }
 
+    impl_->cold_vram_pool = std::make_shared<Impl::ColdVramPool>(options.device_id);
+    impl_->cold_vram_pool->vram_budget_bytes.store(park_vram_bytes, std::memory_order_relaxed);
     impl_->parked_cache = std::make_unique<Qwen38ParkedCache>(park_vram_bytes, park_host_bytes, std::move(alloc));
     impl_->parked_cache->set_thermal_store_budget(impl_->thermal_ram_budget_bytes);
+
+    auto pool = impl_->cold_vram_pool;
+    Qwen38ParkedCache* cache_raw = impl_->parked_cache.get();
+    pool->parked_vram_used_fn = [cache_raw]() noexcept -> std::size_t { return cache_raw->vram_used_bytes(); };
+    impl_->parked_cache->set_external_vram_used_fn(
+        [pool]() noexcept -> std::uint64_t { return pool->live_vram_bytes.load(std::memory_order_relaxed); });
+    impl_->parked_cache->set_external_thermal_host_used_fn(
+        [pool]() noexcept -> std::uint64_t { return pool->live_host_bytes.load(std::memory_order_relaxed); });
+
+    auto tier = std::make_shared<ingine::thermal_multi::ColdPayloadTier>();
+    tier->alloc_payload = [pool](std::size_t bytes) -> void* {
+      const std::size_t budget = pool->vram_budget_bytes.load(std::memory_order_relaxed);
+      if (budget == 0 || bytes == 0 || bytes > budget || pool->transfer_stream == nullptr) {
+        pool->total_host_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+      }
+      const std::uint64_t parked_used =
+          pool->parked_vram_used_fn ? static_cast<std::uint64_t>(pool->parked_vram_used_fn()) : 0ull;
+      std::uint64_t cur = pool->live_vram_bytes.load(std::memory_order_relaxed);
+      while (true) {
+        if (parked_used + cur + bytes > budget) {
+          pool->total_host_fallbacks.fetch_add(1, std::memory_order_relaxed);
+          return nullptr;
+        }
+        if (pool->live_vram_bytes.compare_exchange_weak(cur, cur + bytes, std::memory_order_relaxed)) {
+          break;
+        }
+      }
+      if (cudaSetDevice(pool->device_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        pool->live_vram_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        pool->total_host_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+      }
+      void* p = nullptr;
+      if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        (void)cudaGetLastError();
+        pool->live_vram_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+        pool->total_host_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+      }
+      return p;
+    };
+    tier->free_payload = [pool](void* ptr, std::size_t bytes) noexcept {
+      if (!ptr) return;
+      (void)cudaSetDevice(pool->device_id);
+      (void)cudaFree(ptr);
+      std::uint64_t cur = pool->live_vram_bytes.load(std::memory_order_relaxed);
+      while (!pool->live_vram_bytes.compare_exchange_weak(cur, (cur >= bytes) ? (cur - bytes) : 0ull,
+                                                          std::memory_order_relaxed)) {}
+    };
+    tier->upload_payload = [pool](void* dst_ext, const void* src_host, std::size_t bytes) -> bool {
+      if (!dst_ext || !src_host || pool->transfer_stream == nullptr) return false;
+      std::lock_guard<std::mutex> lk(pool->transfer_mu);
+      if (cudaSetDevice(pool->device_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      if (cudaMemcpyAsync(dst_ext, src_host, bytes, cudaMemcpyHostToDevice, pool->transfer_stream) != cudaSuccess ||
+          cudaStreamSynchronize(pool->transfer_stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      pool->total_uploads.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    };
+    tier->download_payload = [pool](void* dst_host, const void* src_ext, std::size_t bytes) -> bool {
+      if (!dst_host || !src_ext || pool->transfer_stream == nullptr) return false;
+      std::lock_guard<std::mutex> lk(pool->transfer_mu);
+      if (cudaSetDevice(pool->device_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      if (cudaMemcpyAsync(dst_host, src_ext, bytes, cudaMemcpyDeviceToHost, pool->transfer_stream) != cudaSuccess ||
+          cudaStreamSynchronize(pool->transfer_stream) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      pool->total_downloads.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    };
+    tier->on_page_host_alloc = [pool](std::uint64_t hb) noexcept {
+      pool->live_host_bytes.fetch_add(hb, std::memory_order_relaxed);
+    };
+    tier->on_page_host_free = [pool](std::uint64_t hb) noexcept {
+      std::uint64_t cur = pool->live_host_bytes.load(std::memory_order_relaxed);
+      while (!pool->live_host_bytes.compare_exchange_weak(cur, (cur >= hb) ? (cur - hb) : 0ull,
+                                                          std::memory_order_relaxed)) {}
+    };
+    impl_->cold_payload_tier = std::move(tier);
+
     load_stats_.park_vram_budget_bytes = park_vram_bytes;
     load_stats_.park_host_budget_bytes = park_host_bytes;
   }
@@ -3058,14 +3229,20 @@ ingine::model::ElasticKvAdmission Qwen38DenseBackend::check_kv_admission(int pro
   const std::uint64_t q4_bytes_per_tok = num_full * 2ull * (kv_dim / 32ull) * 18ull;
   const std::uint64_t centroid_bytes_per_tok =
       (4ull * num_full * kv_dim * 2ull) / static_cast<std::uint64_t>(ingine::thermal_multi::kDefaultMicroPageTokens);
-  const std::uint64_t parked_bytes_per_tok = q4_bytes_per_tok + centroid_bytes_per_tok + 768ull;
   const int target_toks = std::max(0, impl_->opts.thermal_vram_target_tokens);
   const std::uint64_t parked_tokens =
       (prompt_tokens > target_toks) ? static_cast<std::uint64_t>(prompt_tokens - target_toks) : 0ull;
   const std::uint64_t batch_toks =
       static_cast<std::uint64_t>(std::min(2048, std::max(64, impl_->opts.thermal_vram_max_tokens)));
   const std::uint64_t working_set_bytes = batch_toks * num_full * kv_dim * 6ull;  // bounded pinned K(F32)+V(BF16) slabs
-  const std::uint64_t store_est_bytes = parked_tokens * parked_bytes_per_tok;
+  const std::uint64_t q4_est_bytes = parked_tokens * q4_bytes_per_tok;
+  const std::uint64_t meta_est_bytes = parked_tokens * (centroid_bytes_per_tok + 768ull);
+  const std::uint64_t cold_vram_budget =
+      (impl_->cold_vram_pool != nullptr) ? static_cast<std::uint64_t>(impl_->cold_vram_pool->vram_budget_bytes.load(
+                                               std::memory_order_relaxed))
+                                         : 0ull;
+  const std::uint64_t vram_absorbed_q4 = std::min<std::uint64_t>(q4_est_bytes, cold_vram_budget);
+  const std::uint64_t store_est_bytes = meta_est_bytes + (q4_est_bytes - vram_absorbed_q4);
   out.estimated_host_ram_bytes = working_set_bytes + store_est_bytes;
 
   const std::uint64_t live_avail = ingine::model::detect_available_host_ram_bytes();
@@ -3120,6 +3297,10 @@ ingine::model::ElasticKvAdmission Qwen38DenseBackend::check_kv_admission(int pro
 ingine::model::PrefixCacheStats Qwen38DenseBackend::cache_stats() const {
   ingine::model::PrefixCacheStats cs = impl_->parked_cache ? impl_->parked_cache->stats()
                                                            : ingine::model::PrefixCacheStats{};
+  if (impl_->cold_vram_pool) {
+    cs.vram_used_bytes += static_cast<std::size_t>(impl_->cold_vram_pool->live_vram_bytes.load(std::memory_order_relaxed));
+    cs.vram_peak_bytes = std::max(cs.vram_peak_bytes, cs.vram_used_bytes);
+  }
   if (impl_->parked_cache) {
     cs.host_used_bytes += static_cast<std::size_t>(impl_->parked_cache->thermal_store_used_bytes());
     cs.host_peak_bytes = std::max(cs.host_peak_bytes, cs.host_used_bytes);
@@ -3155,7 +3336,9 @@ ingine::model::ResidencyReport Qwen38DenseBackend::residency_report() const {
   const auto parked = impl_->parked_cache ? impl_->parked_cache->stats() : ingine::model::PrefixCacheStats{};
   r.weights_device_bytes = load_stats_.weights_device_bytes;
   r.state_device_bytes = impl_->default_session ? impl_->default_session->state_bytes() : impl_->max_state_bytes;
-  r.cache_device_bytes = static_cast<std::uint64_t>(parked.vram_used_bytes);
+  const std::uint64_t cold_vram =
+      impl_->cold_vram_pool ? impl_->cold_vram_pool->live_vram_bytes.load(std::memory_order_relaxed) : 0ull;
+  r.cache_device_bytes = static_cast<std::uint64_t>(parked.vram_used_bytes) + cold_vram;
   r.device_bytes = r.weights_device_bytes + r.state_device_bytes + load_stats_.scratch_device_bytes +
                    impl_->lazy_scratch_device_bytes() + r.cache_device_bytes;
   const std::uint64_t ckpt_bytes =
@@ -3174,6 +3357,8 @@ std::uint64_t Qwen38DenseBackend::evict_caches(std::uint64_t target_free_bytes) 
   std::uint64_t freed = 0;
   if (impl_->parked_cache) {
     const std::uint64_t thermal_before = impl_->parked_cache->thermal_store_used_bytes();
+    const std::uint64_t cold_vram_before =
+        impl_->cold_vram_pool ? impl_->cold_vram_pool->live_vram_bytes.load(std::memory_order_relaxed) : 0ull;
     freed += impl_->parked_cache->evict_vram(target_free_bytes, /*allow_demote=*/(target_free_bytes > 0));
     if (target_free_bytes == 0 || freed < target_free_bytes) {
       const std::uint64_t rem = (target_free_bytes == 0) ? 0 : (target_free_bytes - freed);
@@ -3182,6 +3367,11 @@ std::uint64_t Qwen38DenseBackend::evict_caches(std::uint64_t target_free_bytes) 
     const std::uint64_t thermal_after = impl_->parked_cache->thermal_store_used_bytes();
     if (thermal_before > thermal_after) {
       freed += (thermal_before - thermal_after);
+    }
+    const std::uint64_t cold_vram_after =
+        impl_->cold_vram_pool ? impl_->cold_vram_pool->live_vram_bytes.load(std::memory_order_relaxed) : 0ull;
+    if (cold_vram_before > cold_vram_after) {
+      freed += (cold_vram_before - cold_vram_after);
     }
   }
   if (impl_->default_session && (target_free_bytes == 0 || freed < target_free_bytes)) {
@@ -3635,17 +3825,16 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
           impl_->restore_thermal_checkpoint(sess, *tlookup.entry, tlookup.from_vram);
           auto src_store =
               std::static_pointer_cast<ingine::thermal_multi::DeepMetalMultiStore>(tlookup.entry->thermal->store_owner);
+          const bool keep_in_cache = is_root || tlookup.entry->is_intermediate;
           if (reused_len == ctx_ids.size()) {
             // Exact context match: borrow read-only without copying or detaching.
             active_store = std::move(src_store);
             store_parked_in_cache = true;
-          } else if (is_root && (impl_->thermal_ram_budget_bytes == 0 ||
-                                 impl_->parked_cache->thermal_store_used_bytes() + src_store->used_ram_bytes() <=
-                                     impl_->thermal_ram_budget_bytes)) {
-            // Shared root prefix fits RAM budget: clone so sibling conversations keep hitting the root.
-            active_store = std::make_shared<ingine::thermal_multi::DeepMetalMultiStore>(*src_store);
+          } else if (keep_in_cache) {
+            // Zero-copy shared-page clone so sibling/retried turns keep hitting root & intermediate checkpoints.
+            active_store = src_store->clone_shared();
           } else {
-            // Proper conversation extension: adopt store in-place and immediately free superseded ancestor.
+            // Proper tip extension: adopt store in-place and immediately free superseded tip's active VRAM buffer.
             src_store.reset();
             auto detached = impl_->parked_cache->detach_thermal_store(tlookup.entry);
             active_store = std::static_pointer_cast<ingine::thermal_multi::DeepMetalMultiStore>(std::move(detached));
@@ -3668,6 +3857,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
             st.thermal_slot_rope_pos[i] = static_cast<std::int64_t>(i);
           }
           active_store = std::make_shared<ingine::thermal_multi::DeepMetalMultiStore>(geom, tcfg.host_ram_cap_bytes);
+          if (impl_->cold_payload_tier) active_store->set_cold_payload_tier(impl_->cold_payload_tier);
         }
       }
     }
@@ -3675,6 +3865,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
     if (!active_store) {
       active_store = std::make_shared<ingine::thermal_multi::DeepMetalMultiStore>(geom, tcfg.host_ram_cap_bytes);
+      if (impl_->cold_payload_tier) active_store->set_cold_payload_tier(impl_->cold_payload_tier);
     }
 
     Qwen38ThermalStats tstats;
@@ -3682,25 +3873,55 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     const auto tp0 = std::chrono::steady_clock::now();
     if (reused_len < ctx_ids.size()) {
       std::size_t cursor = reused_len;
+      struct ThermalCkptStop {
+        std::size_t pos = 0;
+        bool is_root = false;
+        bool is_intermediate = false;
+      };
+      std::vector<ThermalCkptStop> stops;
       const std::size_t root_pos =
           (can_save_thermal && req.prompt.root_prefix_tokens > 0 &&
            static_cast<std::size_t>(req.prompt.root_prefix_tokens) < ctx_ids.size())
               ? static_cast<std::size_t>(req.prompt.root_prefix_tokens)
               : 0;
-      if (root_pos > cursor) {
-        stream_prefill_thermal(sess, ctx_ids.subspan(cursor, root_pos - cursor), tcfg, *active_store, tstats,
+      if (can_save_thermal && impl_->parked_cache && impl_->parked_cache->enabled()) {
+        if (root_pos > cursor) {
+          stops.push_back(ThermalCkptStop{root_pos, true, false});
+        }
+        // Phase 3: Save up to `thermal_max_intermediate_checkpoints` trailing block-boundary checkpoints
+        // (every `thermal_checkpoint_stride` tokens) using zero-copy shared MultiParkedPage clones so
+        // Primer -> Turn-1 shared prefixes diverging before the tip hit 97-99% prefix reuse.
+        if (impl_->opts.thermal_checkpoint_stride > 0 && impl_->opts.thermal_max_intermediate_checkpoints > 0 &&
+            ctx_ids.size() > 1) {
+          const std::size_t stride = static_cast<std::size_t>(impl_->opts.thermal_checkpoint_stride);
+          const std::size_t max_interm = static_cast<std::size_t>(impl_->opts.thermal_max_intermediate_checkpoints);
+          std::size_t boundary = ((ctx_ids.size() - 1) / stride) * stride;
+          std::size_t added = 0;
+          while (boundary > cursor && added < max_interm) {
+            if (boundary != root_pos) {
+              stops.push_back(ThermalCkptStop{boundary, false, true});
+              ++added;
+            }
+            if (boundary < stride) break;
+            boundary -= stride;
+          }
+        }
+        std::sort(stops.begin(), stops.end(),
+                  [](const ThermalCkptStop& a, const ThermalCkptStop& b) { return a.pos < b.pos; });
+      }
+
+      for (const auto& stop : stops) {
+        if (stop.pos <= cursor || stop.pos >= ctx_ids.size()) continue;
+        stream_prefill_thermal(sess, ctx_ids.subspan(cursor, stop.pos - cursor), tcfg, *active_store, tstats,
                                /*reset_first=*/(cursor == 0));
-        cursor = root_pos;
-        if (impl_->parked_cache && impl_->parked_cache->enabled() &&
-            (impl_->thermal_ram_budget_bytes == 0 ||
-             impl_->parked_cache->thermal_store_used_bytes() + active_store->used_ram_bytes() * 2ull <=
-                 impl_->thermal_ram_budget_bytes)) {
-          auto root_store = std::make_shared<ingine::thermal_multi::DeepMetalMultiStore>(*active_store);
-          const std::span<const std::uint8_t> root_mask =
-              ctx_mask.empty() ? std::span<const std::uint8_t>{} : ctx_mask.subspan(0, root_pos);
-          (void)impl_->park_thermal_checkpoint(sess, req_id, ctx_ids.subspan(0, root_pos), root_mask, tcfg,
-                                               geom.hadamard_h256_kv, std::move(root_store), /*is_root_prefix=*/true,
-                                               &evictions);
+        cursor = stop.pos;
+        if (impl_->parked_cache && impl_->parked_cache->enabled()) {
+          auto stop_store = active_store->clone_shared();
+          const std::span<const std::uint8_t> stop_mask =
+              ctx_mask.empty() ? std::span<const std::uint8_t>{} : ctx_mask.subspan(0, stop.pos);
+          (void)impl_->park_thermal_checkpoint(sess, req_id, ctx_ids.subspan(0, stop.pos), stop_mask, tcfg,
+                                               geom.hadamard_h256_kv, std::move(stop_store), stop.is_root,
+                                               stop.is_intermediate, &evictions);
         }
       }
       stream_prefill_thermal(sess, ctx_ids.subspan(cursor), tcfg, *active_store, tstats,
@@ -3708,7 +3929,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
       if (can_save_thermal && impl_->parked_cache && impl_->parked_cache->enabled()) {
         store_parked_in_cache =
             impl_->park_thermal_checkpoint(sess, req_id, ctx_ids, ctx_mask, tcfg, geom.hadamard_h256_kv, active_store,
-                                           /*is_root_prefix=*/false, &evictions);
+                                           /*is_root_prefix=*/false, /*is_intermediate=*/false, &evictions);
       }
     } else {
       tstats.logical_tokens_streamed = sess.state_->thermal_logical_len;
@@ -4177,13 +4398,12 @@ ingine::model::EmbeddingResult Qwen38DenseBackend::embed(const ingine::model::Em
             qwen38_cuda_causal_conv1d_silu_prefill_f32(
                 impl_->qkv.ptr + static_cast<std::size_t>(off) * cd, l.conv1d_weight, L, cd, c.linear_conv_kernel_dim,
                 impl_->embed_conv_tmp.ptr, impl_->conv_out.ptr + static_cast<std::size_t>(off) * cd, impl_->ctx.stream);
-            qwen38_cuda_gdn_recurrent_prefill_f32(
-                impl_->conv_out.ptr + static_cast<std::size_t>(off) * cd,
-                impl_->z_buf.ptr + static_cast<std::size_t>(off) * vd,
-                impl_->a_buf.ptr + static_cast<std::size_t>(off) * nhv,
-                impl_->b_buf.ptr + static_cast<std::size_t>(off) * nhv, l.a_log, l.dt_bias, l.linear_norm_weight,
-                c.rms_norm_eps, L, nkh, nhv, k_dim, v_dim, impl_->embed_rec_tmp.ptr, impl_->gdn_scratch.ptr,
-                impl_->core_out.ptr + static_cast<std::size_t>(off) * vd, impl_->ctx.stream);
+            impl_->gdn_prefill_f32(impl_->conv_out.ptr + static_cast<std::size_t>(off) * cd,
+                                   impl_->z_buf.ptr + static_cast<std::size_t>(off) * vd,
+                                   impl_->a_buf.ptr + static_cast<std::size_t>(off) * nhv,
+                                   impl_->b_buf.ptr + static_cast<std::size_t>(off) * nhv, l.a_log, l.dt_bias,
+                                   l.linear_norm_weight, c.rms_norm_eps, L, nkh, nhv, k_dim, v_dim,
+                                   impl_->embed_rec_tmp.ptr, impl_->core_out.ptr + static_cast<std::size_t>(off) * vd);
             off += L;
           }
           impl_->proj_forward_f32(l.out_proj, impl_->core_out.ptr, packed_T, impl_->residual.ptr);
@@ -4275,11 +4495,9 @@ ingine::model::EmbeddingResult Qwen38DenseBackend::embed(const ingine::model::Em
                                                        c.linear_conv_kernel_dim,
                                                        tmp_sess.state_->conv_states[lin_idx].ptr, impl_->conv_out.ptr,
                                                        impl_->ctx.stream);
-            qwen38_cuda_gdn_recurrent_prefill_f32(impl_->conv_out.ptr, impl_->z_buf.ptr, impl_->a_buf.ptr,
-                                                  impl_->b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight,
-                                                  c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim,
-                                                  tmp_sess.state_->rec_states[lin_idx].ptr, impl_->gdn_scratch.ptr,
-                                                  impl_->core_out.ptr, impl_->ctx.stream);
+            impl_->gdn_prefill_f32(impl_->conv_out.ptr, impl_->z_buf.ptr, impl_->a_buf.ptr, impl_->b_buf.ptr, l.a_log,
+                                   l.dt_bias, l.linear_norm_weight, c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim,
+                                   tmp_sess.state_->rec_states[lin_idx].ptr, impl_->core_out.ptr);
             impl_->proj_forward_f32(l.out_proj, impl_->core_out.ptr, M, impl_->residual.ptr);
             ++lin_idx;
           } else {
@@ -4452,9 +4670,12 @@ void Qwen38DenseBackend::stream_prefill_thermal(Qwen38DenseSession& session, std
 
   constexpr int kMaxCompactBatchPages = 8;  // <= 2048 tokens/batch => <= 192 MiB fixed pinned slab on 27B
   const int compact_batch_tokens = std::max(micro, kMaxCompactBatchPages * micro);
-  const std::uint64_t q4_page_est_bytes =
-      static_cast<std::uint64_t>(micro) *
-      (static_cast<std::uint64_t>(geom.parked_q4_bytes_per_token()) + 1280ull);
+  const std::uint64_t q4_only_page_bytes =
+      static_cast<std::uint64_t>(micro) * static_cast<std::uint64_t>(geom.parked_q4_bytes_per_token());
+  const std::uint64_t meta_only_page_bytes = static_cast<std::uint64_t>(micro) * 1280ull;
+  const std::uint64_t q4_page_est_bytes = q4_only_page_bytes + meta_only_page_bytes;
+  const bool store_uses_pool = (impl_->cold_payload_tier != nullptr && store.cold_payload_tier() == impl_->cold_payload_tier);
+  const bool cold_vram_active = store_uses_pool && impl_->parked_cache && impl_->parked_cache->vram_budget_bytes() > 0;
 
   struct ScopedCudaEvent {
     cudaEvent_t ev = nullptr;
@@ -4495,8 +4716,13 @@ void Qwen38DenseBackend::stream_prefill_thermal(Qwen38DenseSession& session, std
         if (cfg.async_compaction) {
           stats.async_wait_ms += impl_->thermal_packer.wait_idle(&stats.pages_parked, &stats.async_park_ms);
         }
-        impl_->enforce_thermal_host_ram_budget(store.used_ram_bytes() +
-                                               static_cast<std::uint64_t>(sub_pages) * q4_page_est_bytes);
+        if (cold_vram_active) {
+          impl_->ensure_cold_vram_headroom(static_cast<std::uint64_t>(sub_pages) * q4_only_page_bytes);
+        }
+        const std::uint64_t sub_host_need =
+            static_cast<std::uint64_t>(sub_pages) * (cold_vram_active ? meta_only_page_bytes : q4_page_est_bytes);
+        const std::uint64_t extra_host_need = store_uses_pool ? sub_host_need : (store.used_ram_bytes() + sub_host_need);
+        impl_->enforce_thermal_host_ram_budget(extra_host_need);
 
         const std::size_t sub_kv_floats = static_cast<std::size_t>(sub_count) * static_cast<std::size_t>(kv_dim);
         if (impl_->thermal_k_f32_tmp.count < sub_kv_floats) impl_->thermal_k_f32_tmp.allocate(sub_kv_floats);
@@ -4747,6 +4973,15 @@ void register_qwen38_cuda_backend() {
           }
           if (const char* env_sm120 = std::getenv("INGINE_QWEN38_TC_SM120"); env_sm120 && env_sm120[0] == '0') {
             load_opts.allow_tc_sm120 = false;
+          }
+          if (const char* env_gdn = std::getenv("INGINE_QWEN38_GDN_CHUNK"); env_gdn && env_gdn[0] == '0') {
+            load_opts.use_chunkwise_gdn = false;
+          }
+          if (const char* env_stride = std::getenv("INGINE_QWEN38_THERMAL_CKPT_STRIDE"); env_stride && env_stride[0]) {
+            load_opts.thermal_checkpoint_stride = std::max(0, std::atoi(env_stride));
+          }
+          if (const char* env_mi = std::getenv("INGINE_QWEN38_THERMAL_MAX_INTERMEDIATE"); env_mi && env_mi[0]) {
+            load_opts.thermal_max_intermediate_checkpoints = std::max(0, std::atoi(env_mi));
           }
           load_opts.revision = plan.revision;
           return std::make_unique<Qwen38DenseBackend>(load_opts);

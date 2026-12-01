@@ -386,6 +386,7 @@ void DeepMetalMultiStore::clear() {
   std::fill(bg_k_sum_.begin(), bg_k_sum_.end(), 0.0);
   std::fill(bg_k_sq_sum_.begin(), bg_k_sq_sum_.end(), 0.0);
   used_bytes_ = 0;
+  used_external_bytes_ = 0;
   total_tokens_ = 0;
   total_sub_blocks_ = 0;
 }
@@ -497,7 +498,17 @@ std::vector<std::int64_t> DeepMetalMultiStore::collect_active_gap_next_starts(
 
 bool DeepMetalMultiStore::corrupt_byte_for_test(int page_id, std::size_t byte_offset) {
   if (page_id < 0 || static_cast<std::size_t>(page_id) >= pages_.size()) return false;
-  auto& rec = pages_[static_cast<std::size_t>(page_id)];
+  auto& rec = *pages_[static_cast<std::size_t>(page_id)];
+  if (rec.is_externally_backed()) {
+    if (!cold_tier_ || !cold_tier_->download_payload || !cold_tier_->upload_payload ||
+        byte_offset >= rec.external_payload_bytes) {
+      return false;
+    }
+    std::vector<std::uint8_t> tmp(rec.external_payload_bytes);
+    if (!cold_tier_->download_payload(tmp.data(), rec.external_payload.get(), tmp.size())) return false;
+    tmp[byte_offset] ^= 0x01u;
+    return cold_tier_->upload_payload(rec.external_payload.get(), tmp.data(), tmp.size());
+  }
   if (byte_offset >= rec.q4_payload.size()) return false;
   rec.q4_payload[byte_offset] ^= 0x01u;
   return true;
@@ -537,10 +548,14 @@ int DeepMetalMultiStore::park_page_pre_rope_f32(std::int64_t logical_start, int 
     std::sort(uniq_toks.begin(), uniq_toks.end());
     uniq_toks.erase(std::unique(uniq_toks.begin(), uniq_toks.end()), uniq_toks.end());
   }
-  const std::uint64_t add_bytes = std::uint64_t(total_payload) +
-                                  std::uint64_t(centroid_elems) * sizeof(std::uint16_t) +
-                                  std::uint64_t(uniq_toks.size()) * sizeof(std::int32_t);
-  if (used_bytes_ + add_bytes > max_ram_bytes_) return -1;
+  const bool has_external_tier = cold_tier_ && cold_tier_->alloc_payload && cold_tier_->free_payload &&
+                                 cold_tier_->upload_payload && cold_tier_->download_payload;
+  const std::uint64_t meta_host_bytes = std::uint64_t(centroid_elems) * sizeof(std::uint16_t) +
+                                        std::uint64_t(uniq_toks.size()) * sizeof(std::int32_t);
+  if (used_bytes_ + meta_host_bytes > max_ram_bytes_) return -1;
+  if (!has_external_tier && used_bytes_ + meta_host_bytes + std::uint64_t(total_payload) > max_ram_bytes_) {
+    return -1;
+  }
 
   std::vector<std::uint8_t> packed(total_payload, 0);
   std::vector<std::uint16_t> centroid(centroid_elems, 0);
@@ -622,22 +637,56 @@ int DeepMetalMultiStore::park_page_pre_rope_f32(std::int64_t logical_start, int 
     for (auto& w : workers) w.join();
   }
 
-  MultiParkedPage rec;
-  rec.page_id = static_cast<int>(pages_.size());
-  rec.logical_start = logical_start;
-  rec.logical_end = logical_start + n_tokens;
-  rec.n_tokens = n_tokens;
-  rec.thermal_score = thermal_score;
-  rec.payload_crc32c = crc32c(packed.data(), packed.size());
-  rec.n_sub_blocks = n_sub;
-  rec.k_centroid_fp16 = std::move(centroid);
-  rec.unique_token_ids = std::move(uniq_toks);
-  rec.q4_payload = std::move(packed);
+  auto page_raw = std::make_unique<MultiParkedPage>();
+  page_raw->page_id = static_cast<int>(pages_.size());
+  page_raw->logical_start = logical_start;
+  page_raw->logical_end = logical_start + n_tokens;
+  page_raw->n_tokens = n_tokens;
+  page_raw->thermal_score = thermal_score;
+  page_raw->payload_crc32c = crc32c(packed.data(), packed.size());
+  page_raw->n_sub_blocks = n_sub;
+  page_raw->k_centroid_fp16 = std::move(centroid);
+  page_raw->unique_token_ids = std::move(uniq_toks);
+
+  bool placed_external = false;
+  if (has_external_tier && total_payload > 0) {
+    void* ext_ptr = cold_tier_->alloc_payload(total_payload);
+    if (ext_ptr != nullptr) {
+      if (cold_tier_->upload_payload(ext_ptr, packed.data(), total_payload)) {
+        auto tier_keep = cold_tier_;
+        const std::size_t ext_sz = total_payload;
+        try {
+          page_raw->external_payload = std::shared_ptr<void>(
+              ext_ptr, [tier = std::move(tier_keep), ext_sz](void* p) noexcept {
+                if (p && tier && tier->free_payload) tier->free_payload(p, ext_sz);
+              });
+          page_raw->external_payload_bytes = total_payload;
+          std::vector<std::uint8_t>().swap(packed);
+          placed_external = true;
+        } catch (...) {
+          cold_tier_->free_payload(ext_ptr, total_payload);
+          throw;
+        }
+      } else {
+        cold_tier_->free_payload(ext_ptr, total_payload);
+      }
+    }
+  }
+
+  if (!placed_external) {
+    if (used_bytes_ + meta_host_bytes + std::uint64_t(total_payload) > max_ram_bytes_) {
+      return -1;
+    }
+    page_raw->q4_payload = std::move(packed);
+  }
+
+  const std::uint64_t page_host_bytes = meta_host_bytes + (placed_external ? 0ULL : std::uint64_t(total_payload));
+  page_raw->host_ram_bytes = page_host_bytes;
 
   std::array<double, kCoarseBins> coarse_acc{};
   std::array<int, kCoarseBins> coarse_cnt{};
   for (int sb = 0; sb < n_sub; ++sb) {
-    const std::uint16_t* src = rec.k_centroid_fp16.data() + static_cast<std::size_t>(sb) * sub_stride;
+    const std::uint16_t* src = page_raw->k_centroid_fp16.data() + static_cast<std::size_t>(sb) * sub_stride;
     for (std::size_t idx = 0; idx < sub_stride; ++idx) {
       const double v = double(fp16_bits_to_f32(src[idx]));
       bg_k_sum_[idx] += v;
@@ -651,23 +700,45 @@ int DeepMetalMultiStore::park_page_pre_rope_f32(std::int64_t logical_start, int 
     const double avg = (coarse_cnt[static_cast<std::size_t>(bi)] > 0)
                            ? (coarse_acc[static_cast<std::size_t>(bi)] / double(coarse_cnt[static_cast<std::size_t>(bi)]))
                            : 0.0;
-    rec.coarse_k_fp16[static_cast<std::size_t>(bi)] = f32_to_fp16_bits(float(avg));
+    page_raw->coarse_k_fp16[static_cast<std::size_t>(bi)] = f32_to_fp16_bits(float(avg));
+  }
+
+  std::shared_ptr<MultiParkedPage> rec;
+  if (cold_tier_ && cold_tier_->on_page_host_free) {
+    auto tier_keep = cold_tier_;
+    if (tier_keep->on_page_host_alloc) tier_keep->on_page_host_alloc(page_host_bytes);
+    try {
+      rec = std::shared_ptr<MultiParkedPage>(
+          page_raw.get(), [tier = std::move(tier_keep), page_host_bytes](MultiParkedPage* p) noexcept {
+            delete p;
+            if (tier && tier->on_page_host_free) tier->on_page_host_free(page_host_bytes);
+          });
+      page_raw.release();
+    } catch (...) {
+      if (cold_tier_->on_page_host_free) cold_tier_->on_page_host_free(page_host_bytes);
+      throw;
+    }
+  } else {
+    if (cold_tier_ && cold_tier_->on_page_host_alloc) cold_tier_->on_page_host_alloc(page_host_bytes);
+    rec = std::shared_ptr<MultiParkedPage>(page_raw.release());
   }
 
   total_sub_blocks_ += static_cast<std::uint64_t>(n_sub);
-  for (std::int32_t tid : rec.unique_token_ids) {
+  for (std::int32_t tid : rec->unique_token_ids) {
     const std::uint32_t df = ++token_df_[tid];
     if (df <= 512u) {
-      posting_list_[tid].push_back(rec.page_id);
+      posting_list_[tid].push_back(rec->page_id);
     } else if (df == 513u) {
       posting_list_.erase(tid);
     }
   }
-  logical_start_to_page_id_[rec.logical_start] = rec.page_id;
+  logical_start_to_page_id_[rec->logical_start] = rec->page_id;
+  const int out_page_id = rec->page_id;
   pages_.push_back(std::move(rec));
-  used_bytes_ += add_bytes;
+  used_bytes_ += page_host_bytes;
+  if (placed_external) used_external_bytes_ += std::uint64_t(total_payload);
   total_tokens_ += n_tokens;
-  return pages_.back().page_id;
+  return out_page_id;
 }
 
 bool DeepMetalMultiStore::rehydrate_page_f32(int page_id,
@@ -675,12 +746,32 @@ bool DeepMetalMultiStore::rehydrate_page_f32(int page_id,
                                              std::vector<std::vector<float>>& out_v,
                                              std::vector<std::vector<float>>* out_aux_idx_pre_rope) const {
   if (page_id < 0 || static_cast<std::size_t>(page_id) >= pages_.size()) return false;
-  const auto& rec = pages_[static_cast<std::size_t>(page_id)];
-  if (crc32c(rec.q4_payload.data(), rec.q4_payload.size()) != rec.payload_crc32c) {
+  const auto& rec = *pages_[static_cast<std::size_t>(page_id)];
+  auto fail_closed = [&]() -> bool {
     out_k_pre_rope.clear();
     out_v.clear();
     if (out_aux_idx_pre_rope) out_aux_idx_pre_rope->clear();
     return false;
+  };
+
+  std::vector<std::uint8_t> downloaded;
+  const std::uint8_t* payload_data = nullptr;
+  std::size_t payload_size = 0;
+  if (rec.is_externally_backed()) {
+    if (!cold_tier_ || !cold_tier_->download_payload) return fail_closed();
+    downloaded.resize(rec.external_payload_bytes);
+    if (!cold_tier_->download_payload(downloaded.data(), rec.external_payload.get(), downloaded.size())) {
+      return fail_closed();
+    }
+    payload_data = downloaded.data();
+    payload_size = downloaded.size();
+  } else {
+    payload_data = rec.q4_payload.data();
+    payload_size = rec.q4_payload.size();
+  }
+
+  if (crc32c(payload_data, payload_size) != rec.payload_crc32c) {
+    return fail_closed();
   }
 
   const int L = geom_.num_full_layers;
@@ -703,7 +794,7 @@ bool DeepMetalMultiStore::rehydrate_page_f32(int page_id,
     auto& ko = out_k_pre_rope[static_cast<std::size_t>(l)];
     ko.resize(static_cast<std::size_t>(rec.n_tokens) * static_cast<std::size_t>(kv_dim));
     const std::uint8_t* ksrc =
-        rec.q4_payload.data() + static_cast<std::size_t>(l) * static_cast<std::size_t>(rec.n_tokens) * q4_row;
+        payload_data + static_cast<std::size_t>(l) * static_cast<std::size_t>(rec.n_tokens) * q4_row;
     for (int t = 0; t < rec.n_tokens; ++t) {
       float* dst = ko.data() + static_cast<std::size_t>(t) * static_cast<std::size_t>(kv_dim);
       unpack_q4_0_vec(ksrc + static_cast<std::size_t>(t) * q4_row, kv_dim, dst);
@@ -712,7 +803,7 @@ bool DeepMetalMultiStore::rehydrate_page_f32(int page_id,
     if (!geom_.mla_shared_kv) {
       auto& vo = out_v[static_cast<std::size_t>(l)];
       vo.resize(static_cast<std::size_t>(rec.n_tokens) * static_cast<std::size_t>(kv_dim));
-      const std::uint8_t* vsrc = rec.q4_payload.data() + k_section +
+      const std::uint8_t* vsrc = payload_data + k_section +
                                  static_cast<std::size_t>(l) * static_cast<std::size_t>(rec.n_tokens) * q4_row;
       for (int t = 0; t < rec.n_tokens; ++t) {
         float* dst = vo.data() + static_cast<std::size_t>(t) * static_cast<std::size_t>(kv_dim);
@@ -723,7 +814,7 @@ bool DeepMetalMultiStore::rehydrate_page_f32(int page_id,
     if (aux_dim > 0 && out_aux_idx_pre_rope) {
       auto& ao = (*out_aux_idx_pre_rope)[static_cast<std::size_t>(l)];
       ao.resize(static_cast<std::size_t>(rec.n_tokens) * static_cast<std::size_t>(aux_dim));
-      const std::uint8_t* asrc = rec.q4_payload.data() + k_section + v_section +
+      const std::uint8_t* asrc = payload_data + k_section + v_section +
                                  static_cast<std::size_t>(l) * static_cast<std::size_t>(rec.n_tokens) * aux_row;
       for (int t = 0; t < rec.n_tokens; ++t) {
         unpack_q4_0_vec(asrc + static_cast<std::size_t>(t) * aux_row, aux_dim,
@@ -886,7 +977,7 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
     }
     std::vector<std::pair<float, std::size_t>> cscores(n_pages);
     for (std::size_t pi = 0; pi < n_pages; ++pi) {
-      const auto& p = pages_[pi];
+      const auto& p = *pages_[pi];
       if (p.n_sub_blocks <= 0) {
         cscores[pi] = {-1e9f, pi};
         continue;
@@ -931,7 +1022,7 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
     std::vector<float> k_norm(sub_stride, 0.0f);
     for (std::size_t ci = c_begin; ci < c_end; ++ci) {
       const std::size_t pi = cand_indices[ci];
-      const auto& p = pages_[pi];
+      const auto& p = *pages_[pi];
       if (p.n_sub_blocks <= 0) continue;
       std::fill(best_t.begin(), best_t.end(), -1e9);
       for (int sb = 0; sb < p.n_sub_blocks; ++sb) {
@@ -1053,7 +1144,7 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
       const std::uint32_t max_bridge_df = std::max<std::uint32_t>(8u, std::uint32_t(n_pages / 1000u));
       std::unordered_map<std::int32_t, double> bridge_w_map;
       for (const auto& h : pass1) {
-        const auto& rec = pages_[static_cast<std::size_t>(h.page_id)];
+        const auto& rec = *pages_[static_cast<std::size_t>(h.page_id)];
         for (std::int32_t tid : rec.unique_token_ids) {
           if (!uniq_q_sorted.empty() && std::binary_search(uniq_q_sorted.begin(), uniq_q_sorted.end(), tid)) continue;
           auto it = token_df_.find(tid);
@@ -1095,7 +1186,7 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
           } else {
             for (std::size_t pi = 0; pi < n_pages; ++pi) {
               if (!picked[pi] && !seen[pi] &&
-                  std::binary_search(pages_[pi].unique_token_ids.begin(), pages_[pi].unique_token_ids.end(), tid)) {
+                  std::binary_search(pages_[pi]->unique_token_ids.begin(), pages_[pi]->unique_token_ids.end(), tid)) {
                 seen[pi] = 1;
                 b_cands.push_back(pi);
               }
@@ -1105,7 +1196,7 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
         std::vector<MultiRetrievalHit> pass2;
         pass2.reserve(b_cands.size());
         for (std::size_t pi : b_cands) {
-          const auto& p = pages_[pi];
+          const auto& p = *pages_[pi];
           if (p.n_sub_blocks <= 0) continue;
           double matched_w = 0.0;
           for (const auto& [tid, w] : bridge_terms) {
@@ -1163,7 +1254,7 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
       for (int step = 0; step < opts.continuation_halo_pages && static_cast<int>(hits.size()) < cap; ++step) {
         const int next_pid = find_page_by_logical_start(next_ls);
         if (next_pid < 0 || static_cast<std::size_t>(next_pid) >= n_pages) break;
-        const auto& np = pages_[static_cast<std::size_t>(next_pid)];
+        const auto& np = *pages_[static_cast<std::size_t>(next_pid)];
         next_ls = np.logical_end;
         if (in_out[static_cast<std::size_t>(next_pid)] || np.n_sub_blocks <= 0) continue;
         MultiRetrievalHit ch;

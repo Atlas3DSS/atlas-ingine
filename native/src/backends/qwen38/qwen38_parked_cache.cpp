@@ -78,6 +78,7 @@ void Qwen38ParkedCache::refresh_counts() noexcept {
   }
   stats_.root_entries = roots;
   thermal_entries_count_ = thermals;
+  vram_used_bytes_atomic_.store(stats_.vram_used_bytes, std::memory_order_relaxed);
   stats_.vram_peak_bytes = std::max(stats_.vram_peak_bytes, stats_.vram_used_bytes);
   stats_.host_peak_bytes = std::max(stats_.host_peak_bytes, stats_.host_used_bytes);
 }
@@ -376,16 +377,36 @@ bool Qwen38ParkedCache::evict_one_thermal_store(int* evictions_out) noexcept {
   return true;
 }
 
+bool Qwen38ParkedCache::evict_one_vram_for_external(int* evictions_out) {
+  if (!vram_entries_.empty()) {
+    return evict_one_vram(/*allow_demote=*/true, /*pressure_release=*/false, evictions_out);
+  }
+  if (thermal_entries_count_ > 0) {
+    return evict_one_thermal_store(evictions_out);
+  }
+  return false;
+}
+
 void* Qwen38ParkedCache::reserve_vram_buffer(std::size_t bytes, int* evictions_out) {
   if (bytes == 0 || bytes > vram_budget_bytes_ || !alloc_.alloc_vram) return nullptr;
-  while (stats_.vram_used_bytes + bytes > vram_budget_bytes_ && !vram_entries_.empty()) {
+  auto total_vram_used = [&]() noexcept -> std::uint64_t {
+    return static_cast<std::uint64_t>(stats_.vram_used_bytes) + external_vram_used_bytes();
+  };
+  while (total_vram_used() + bytes > vram_budget_bytes_ && !vram_entries_.empty()) {
     if (!evict_one_vram(/*allow_demote=*/true, /*pressure_release=*/false, evictions_out)) break;
   }
-  if (stats_.vram_used_bytes + bytes > vram_budget_bytes_) return nullptr;
+  while (total_vram_used() + bytes > vram_budget_bytes_ && thermal_entries_count_ > 0) {
+    if (!evict_one_thermal_store(evictions_out)) break;
+  }
+  if (total_vram_used() + bytes > vram_budget_bytes_) return nullptr;
 
   void* ptr = alloc_.alloc_vram(bytes);
-  while (ptr == nullptr && !vram_entries_.empty()) {
-    if (!evict_one_vram(/*allow_demote=*/true, /*pressure_release=*/true, evictions_out)) break;
+  while (ptr == nullptr && (!vram_entries_.empty() || thermal_entries_count_ > 0)) {
+    if (!vram_entries_.empty()) {
+      if (!evict_one_vram(/*allow_demote=*/true, /*pressure_release=*/true, evictions_out)) break;
+    } else {
+      if (!evict_one_thermal_store(evictions_out)) break;
+    }
     ptr = alloc_.alloc_vram(bytes);
   }
   return ptr;
@@ -439,11 +460,11 @@ bool Qwen38ParkedCache::commit_entry(Qwen38ParkedEntry&& entry, int* evictions_o
   erase_exact_locked(entry.identity, entry.tokens, entry.token_mask, entry.is_thermal);
 
   if (entry.is_thermal && thermal_store_budget_bytes_ > 0) {
-    while (thermal_store_used_bytes_.load(std::memory_order_relaxed) + thermal_bytes > thermal_store_budget_bytes_ &&
-           thermal_entries_count_ > 0) {
+    const std::uint64_t add_host = external_thermal_host_used_fn_ ? 0ull : thermal_bytes;
+    while (thermal_store_used_bytes() + add_host > thermal_store_budget_bytes_ && thermal_entries_count_ > 0) {
       if (!evict_one_thermal_store(evictions_out)) break;
     }
-    if (thermal_store_used_bytes_.load(std::memory_order_relaxed) + thermal_bytes > thermal_store_budget_bytes_) {
+    if (thermal_store_used_bytes() + add_host > thermal_store_budget_bytes_) {
       free_entry_buffer(entry);
       return false;
     }
@@ -455,10 +476,16 @@ bool Qwen38ParkedCache::commit_entry(Qwen38ParkedEntry&& entry, int* evictions_o
       free_entry_buffer(entry);
       return false;
     }
-    while (stats_.vram_used_bytes + bytes > vram_budget_bytes_ && !vram_entries_.empty()) {
+    auto total_vram_used = [&]() noexcept -> std::uint64_t {
+      return static_cast<std::uint64_t>(stats_.vram_used_bytes) + external_vram_used_bytes();
+    };
+    while (total_vram_used() + bytes > vram_budget_bytes_ && !vram_entries_.empty()) {
       if (!evict_one_vram(/*allow_demote=*/true, /*pressure_release=*/false, evictions_out)) break;
     }
-    if (stats_.vram_used_bytes + bytes > vram_budget_bytes_) {
+    while (total_vram_used() + bytes > vram_budget_bytes_ && thermal_entries_count_ > 0) {
+      if (!evict_one_thermal_store(evictions_out)) break;
+    }
+    if (total_vram_used() + bytes > vram_budget_bytes_) {
       free_entry_buffer(entry);
       return false;
     }
