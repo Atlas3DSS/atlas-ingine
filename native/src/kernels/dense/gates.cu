@@ -357,9 +357,11 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_sm8x_down_kernel(
     for (int i = 0; i < DCH; ++i) wv[i] = l2::ld_stream<WEIGHT_L2>(wr + (i * 32 + lane) * 8, wpol);
   }
 
-#pragma unroll
-  for (int m0 = 0; m0 < M; m0 += XG) {
-    if (m0 > 0) __syncthreads();
+  // One m-block per CTA (blockIdx.y): the grid is G*CL, independent of M, so at M=16 every CTA walked 4
+  // staging rounds with only 16 CTAs on 80 SMs - latency-bound (6.9 us at M=4 vs 38 us at M=16). Splitting M
+  // across CTAs keeps the same total work but restores parallelism. At M <= XMAX this is one block and identical.
+  const int m0 = int(blockIdx.y) * XG;
+  {
     float xh[XG][XPT], xm[XG][XPT], ss[2 * XG];
 #pragma unroll
     for (int j = 0; j < XG; ++j) {
@@ -421,10 +423,11 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_sm8x_down_kernel(
     }
   }
   __syncthreads();
-  if (t < M) {
-    const float4 p0 = *reinterpret_cast<const float4*>(&part[t][0][0]);
-    const float4 p1 = *reinterpret_cast<const float4*>(&part[t][1][0]);
-    float* dst = gall_out + (size_t(g) * M + t) * RANK + rank * C::RPC;
+  if (t < XG && m0 + t < M) {
+    const int mm = m0 + t;
+    const float4 p0 = *reinterpret_cast<const float4*>(&part[mm][0][0]);
+    const float4 p1 = *reinterpret_cast<const float4*>(&part[mm][1][0]);
+    float* dst = gall_out + (size_t(g) * M + mm) * RANK + rank * C::RPC;
     dst[0] = round_bf16(p0.x + p1.x);
     dst[1] = round_bf16(p0.y + p1.y);
     dst[2] = round_bf16(p0.z + p1.z);
@@ -591,7 +594,8 @@ void launch_gates_sm8x(int G, int M, const GateArgs& a, void* workspace, cudaStr
         }
       }
     }
-    gates_sm8x_down_kernel<CL, FG32, MM><<<G * CL, C::NT, 0, stream>>>(a, sc.gall);
+    const int mb = (MM + C::XMAX - 1) / C::XMAX;
+    gates_sm8x_down_kernel<CL, FG32, MM><<<dim3(G * CL, mb), C::NT, 0, stream>>>(a, sc.gall);
     CUDA_CHECK(cudaGetLastError());
     if (stage_fg) {
       static std::atomic<uint32_t> fg_attr{0};
@@ -629,7 +633,15 @@ void launch_gates_sm8x(int G, int M, const GateArgs& a, void* workspace, cudaStr
     case 6: go(std::integral_constant<int, 6>{}); break;
     case 7: go(std::integral_constant<int, 7>{}); break;
     case 8: go(std::integral_constant<int, 8>{}); break;
-    default: require(false, "message_gates: M must be in 1..8");
+    case 9: go(std::integral_constant<int, 9>{}); break;
+    case 10: go(std::integral_constant<int, 10>{}); break;
+    case 11: go(std::integral_constant<int, 11>{}); break;
+    case 12: go(std::integral_constant<int, 12>{}); break;
+    case 13: go(std::integral_constant<int, 13>{}); break;
+    case 14: go(std::integral_constant<int, 14>{}); break;
+    case 15: go(std::integral_constant<int, 15>{}); break;
+    case 16: go(std::integral_constant<int, 16>{}); break;
+    default: require(false, "message_gates: M must be in 1..16");
   }
 }
 
@@ -714,7 +726,15 @@ void launch_gates(int G, int M, const GateArgs& a, bool pdl, void* workspace, cu
     case 6: go(std::integral_constant<int, 6>{}); break;
     case 7: go(std::integral_constant<int, 7>{}); break;
     case 8: go(std::integral_constant<int, 8>{}); break;
-    default: require(false, "message_gates: M must be in 1..8");
+    case 9: go(std::integral_constant<int, 9>{}); break;
+    case 10: go(std::integral_constant<int, 10>{}); break;
+    case 11: go(std::integral_constant<int, 11>{}); break;
+    case 12: go(std::integral_constant<int, 12>{}); break;
+    case 13: go(std::integral_constant<int, 13>{}); break;
+    case 14: go(std::integral_constant<int, 14>{}); break;
+    case 15: go(std::integral_constant<int, 15>{}); break;
+    case 16: go(std::integral_constant<int, 16>{}); break;
+    default: require(false, "message_gates: M must be in 1..16");
   }
 }
 
@@ -726,7 +746,7 @@ void message_gates(const float* h, bool h_shared, const float* msg, int G, int M
                    const void* w_forget, const void* w_gain, bool fg_fp32, const float* norm_w,
                    ActT* out_bf16, float* out_f32, bool pdl, cudaStream_t stream, void* workspace,
                    std::size_t workspace_bytes) {
-  require(G >= 1 && G <= 3 && M >= 1 && M <= 8, "message_gates: G in 1..3, M in 1..8");
+  require(G >= 1 && G <= 3 && M >= 1 && M <= 16, "message_gates: G in 1..3, M in 1..16");
   require(h && msg && w_down && w_forget && w_gain && norm_w && out_bf16, "message_gates: null argument");
   require(workspace != nullptr, "message_gates: null workspace");
   require(workspace_bytes >= kGatesWorkspaceBytes,

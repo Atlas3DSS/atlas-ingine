@@ -47,7 +47,7 @@ using ingine::test::Rng;
 namespace pk = ingine::kernels::prefill;
 
 constexpr int kH = HIDDEN;
-constexpr int kI = INTER;
+constexpr int kI = INTER_LOCAL;  // 576 with INGINE_TP_ETP=ON (TP2 expert tensor parallel)
 constexpr int kE = EXPERTS;
 constexpr int kTopK = TOP_K;
 constexpr int kAlloc = 10;

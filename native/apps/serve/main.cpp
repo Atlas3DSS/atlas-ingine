@@ -119,7 +119,9 @@ int main(int argc, char** argv) {
   int tandem_clause_min = 8, tandem_clause_max = 24;
   int port = 8003, max_ctx = 65536, prefill_chunk = 3072, max_queue = 4, max_model_len = 0, park_mb = -1,
       park_host_mb = 0;
-  int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
+  int max_batch = 1, max_kv_tokens = 0, loop_passes = 3, draft_ctx = 16384;
+  int prefill_interleave_chunk = 512;
+  double mixed_decode_ratio = 0.80;
   int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
   int vram_max_tokens = 0, vram_target_tokens = 0, ram_q4_cap_gib = 0, elastic_q_tail = 0;
   std::string nvme_spill_file;
@@ -184,6 +186,12 @@ int main(int argc, char** argv) {
             &elastic_q_tail);
   ap.option("--prefill-chunk", "", "tokens per prefill chunk (default 3072; use 512 on 12 GB GPUs for 262K ctx)",
             &prefill_chunk);
+  ap.option("--prefill-interleave-chunk", "",
+            "max prefill tokens per slice interleaved with active decode slots (default 512; 0 disables interleaving)",
+            &prefill_interleave_chunk);
+  ap.option("--mixed-decode-ratio", "",
+            "target per-stream decode speed floor during mixed read+decode as fraction of max_batch decode (default 0.80)",
+            &mixed_decode_ratio);
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
   ap.flag("--dense-fp8", "FP8 E4M3 dense projections and head (row scales)", &dense_fp8);
   ap.flag("--spec", "speculative decoding (DSpark mtp.safetensors, or DFlash2 with --dflash2-dir)", &spec);
@@ -234,6 +242,7 @@ int main(int argc, char** argv) {
             &expert_swaps);
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
+  ap.option("--draft-ctx", "", "batched DSpark global ring slots per stream (default 16384; 0 = 65536). Lower it to free VRAM for verify CUDA graphs (8192 is the 4x256K setting)", &draft_ctx);
   ap.option("--park-mb", "",
             "device memory (MiB) for conversations displaced by another one, released when memory runs short, "
             "0 = off (default: min(3072, free memory after start-up - 4096))",
@@ -850,6 +859,7 @@ int main(int argc, char** argv) {
       options.draft_thermal_budget = ap.given("--draft-thermal-budget") ? draft_thermal_budget : -1;
       options.draft_thermal_rope = ap.given("--draft-thermal-rope") ? draft_thermal_rope : std::string{};
       options.spec_threshold = float(spec_threshold);
+      options.draft_ctx = draft_ctx;
       options.park_mb = park_mb;
       options.park_host_mb = park_host_mb;
       options.prefix_cache = !no_prefix_cache;
@@ -862,6 +872,8 @@ int main(int argc, char** argv) {
       options.dump_router_stats = dump_router_stats;
       options.max_batch = max_batch;
       options.max_kv_tokens = max_kv_tokens;
+      options.prefill_interleave_chunk = prefill_interleave_chunk;
+      options.mixed_decode_ratio = float(mixed_decode_ratio);
       options.loop_passes = loop_passes;
       options.loop_passes_explicit = loop_passes_explicit;
       options.loopcd_mode = parsed_loopcd_mode;
