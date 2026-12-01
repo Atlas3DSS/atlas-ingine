@@ -782,7 +782,7 @@ print("RENDER_1080P_DONE", scene.frame_start, scene.frame_end, scene.cycles.devi
         fps=fps,
     )
     ffmpeg_cmd = [
-        shutil.which("ffmpeg") or "/home/orwel/.local/bin/ffmpeg",
+        shutil.which("ffmpeg") or os.path.expanduser("~/.local/bin/ffmpeg"),
         "-y", "-v", "error",
         "-framerate", str(int(fps)),
         "-start_number", "1",

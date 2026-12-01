@@ -1,7 +1,7 @@
 # Phase 0 Frozen Plan (#834): Native GLM-5.3-Flash Backend for `atlas-ingine`
 
 - **Workstream:** Switchboard `#834` (agent `glm-integration`, project `chemistry`)
-- **Worktree & Branch:** `/home/orwel/dev_genius/engines/atlas-ingine-glm` on `feat/backend-glm53` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
+- **Worktree & Branch:** `~/engines/atlas-ingine-glm` on `feat/backend-glm53` (branched from `main` @ `5e9b41d59f860b5e020b9aa64bc489304218b924`)
 - **Shared Contract References:** `sb work show 821` (Phase 0 shared host contract owned by `qwen-integration`), `#827` (`native/include/ingine/prefix_cache.h`), `#835` (`native/src/core/hal.h`, `docs/MULTI_VENDOR_BACKEND_BLUEPRINT.md`), `#836` (park/consult/resume)
 - **Status:** Phase 0 (CPU audit, frozen plan, CPU config/GGUF/tokenizer/chat/reference scaffolding, unit tests). Zero GPU touch; zero cloud spend.
 
@@ -13,13 +13,13 @@
 
 | Host | Checked Paths | GLM-5.3-Flash Findings |
 |---|---|---|
-| **Devbox** (`wtatum84`) | `/home/orwel/.cache/huggingface/hub`, `/mnt/storage/models`, `/mnt/storage/nvme-offload`, `/home/orwel/dev_genius/models`, `/home/orwel/dev_genius/engines/atlas-v6-refs` | **No runnable GLM-5.3-Flash weight shards on disk.** Confirmed `#834` caveat: `/home/orwel/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-FP4-Local/snapshots/76348ddb2be2e35e39ecfc00e75dc07703f4f3d5/` contains ONLY `chat_template.jinja` (`10,950` B, SHA-256 `0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5`) and zero safetensors/config/tokenizer files. |
-| **Quincy** (`v100`) | `/mnt/nvme`, `/mnt/nvme2`, `/mnt/storage16tb/models`, `/mnt/storage16tb/scratch`, `/mnt/bank`, `/mnt/spinning1`, `/home/orwel` | No GLM-5.3-Flash shards on disk (only Triton kernel cache directories and generic `conversion/{glm,chatglm}.py` scripts). |
-| **MonkeyPC** (`monkeypc-wsl-lan`) | `/home/orwel`, `/home/orwel/.cache/huggingface/hub`, `/mnt/c/huggingface_cache`, `/mnt/e/huggingface_cache` | No GLM-5.3-Flash shards on disk. |
+| **workstation** (`workstation`) | `~/.cache/huggingface/hub`, `[local-disk]/models`, `[local-disk]/nvme-offload`, `~/models`, `~/engines/atlas-v6-refs` | **No runnable GLM-5.3-Flash weight shards on disk.** Confirmed `#834` caveat: `~/.cache/huggingface/hub/models--nvidia--GLM-5.3-Flash-FP4-Local/snapshots/76348ddb2be2e35e39ecfc00e75dc07703f4f3d5/` contains ONLY `chat_template.jinja` (`10,950` B, SHA-256 `0c4099f3382d6c92700dfb99725025360966fd73032f0ecf32377c0d9e6309c5`) and zero safetensors/config/tokenizer files. |
+| **client-host** (`client-host`) | `[local-disk]`, `[local-disk]`, `[local-disk]/models`, `[local-disk]/scratch`, `[local-disk]`, `[local-disk]`, `~` | No GLM-5.3-Flash shards on disk (only Triton kernel cache directories and generic `conversion/{glm,chatglm}.py` scripts). |
+| **local_4090** (`local_4090-wsl-lan`) | `~`, `~/.cache/huggingface/hub`, `[local-disk]/huggingface_cache`, `[local-disk]/huggingface_cache` | No GLM-5.3-Flash shards on disk. |
 
 ### 1.2 Local Reference Runtimes, Synthetic Fixtures, Templates & Prior Run Evidence
 
-1. **Project Maya v1.1.73** (`/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya`, commit `f9a053dcb5a983bef4c3835a8a7f270170bf0e85`, MIT):
+1. **Project Maya v1.1.73** (`~/engines/atlas-v6-refs/project-maya`, commit `f9a053dcb5a983bef4c3835a8a7f270170bf0e85`, MIT):
    - **Teacher-forced FP32/FP64 Oracle:** `ref/glm.py` (668 lines; pinned against vendored `ref/upstream-llama.cpp/glm5-next.cpp @ 272aad8b`, `ref/load.py` lazy GGUF loader).
    - **Design & Verification Docs:** `docs/GLM5-FLASH.md`, `docs/GLM53.md`, `docs/MODELS.md`, `serve/glm_dsa_template.py`.
    - **Offline Synthetic GGUF + Dumps:**
@@ -37,7 +37,7 @@
      - `bench/results/2026-11-14-3xv100-32gb-glm-concurrency/README.md`: `peasantsmith/GLM-5.3-Flash-Maya-GGUF` `Maya-S-v2-IQ2_XXS` (96.47 GB, v1.1.63 on 3x V100 32GB: `60.9` tok/s solo median, `1,049` tok/s 12K prefill, `98` tok/s aggregate at `--parallel 4`).
      - `docs/GLM5-FLASH.md` §8.2 & §8.2.1: F32 synthetic 512-token parity (`KL p99 1.7e-7`, `510/512` argmax vs `llama.cpp`, 2 flips explained by `< 1.2e-5` MoE router boundary) and real `UD-IQ1_S` vs `llama.cpp` CPU cross-check (`p50 |Δlogit| 0.31–1.29`, `cos-sim 0.70–0.97`, exact top-8 MoE ids).
 2. **Independent C++ Reference Runtime:**
-   - `/home/orwel/dev_genius/engines/atlas-v6-refs/realugbun-llama` implements `LLM_ARCH_GLM5_NEXT` in `src/models/glm5-next.cpp`, `src/llama-memory-hybrid-idx.cpp`, and `src/llama-graph.cpp` (serves as our independent GGUF CPU/CUDA reference oracle for real weights).
+   - `~/engines/atlas-v6-refs/realugbun-llama` implements `LLM_ARCH_GLM5_NEXT` in `src/models/glm5-next.cpp`, `src/llama-memory-hybrid-idx.cpp`, and `src/llama-graph.cpp` (serves as our independent GGUF CPU/CUDA reference oracle for real weights).
 
 ### 1.3 Pinned Checkpoints & Second Compatible Same-Architecture Variant (Zero New Backend Code)
 
@@ -118,7 +118,7 @@ Per `astartes-maxima` (`sb work show 821` and frozen `b4b7b76ae1fbb9d5a470962943
    `glm5_gpu_gate1 --maya-dir <staged_maya_dir> --big-gguf <staged_dir>/glm5-big.gguf --json-out <staged_dir>/glm5_gate1_report.json --require-gpu --require-big`
    Qualification requires all three suites (units, `glm5-synth` with all 17 seams + greedy chain, and `glm5-big`) to run and pass fail-closed with strict same-sized finite negative controls, strict `read_f32_file_strict` byte-count oracle checks, and live GPU-vs-reference expert-ID comparison before attributing any 512-token top-1 flip to a `< 1e-4` MoE router boundary.
 2. **Fixture Staging:** Upload only `glm5-synth.gguf`, `glm5-synth-dumps/`, `glm5-synth-dumps12/`, `glm5-big-dumps/`, `tools/glm_synth_gguf.py`, and `tools/glm_big_fixture.py` (~15 MB total), then generate `glm5-big.gguf` (`seed=777`, 45L, 1.2 GB) locally on the Vast.ai instance before running `glm5_gpu_gate1`.
-3. **Budget & Cleanup Contract:** Pre-authorized sub-cap `<= USD 4.00` inside the team-wide 2x `USD 5.00` auto-refill ceiling (expected single-GPU runtime `< 20 min` on a verified amd64 RTX 3090/4090/A4000/L4). Rsync `glm5_gate1_report.json` and full logs back to Devbox, destroy the Vast.ai instance immediately on finish (`USD 0.00/hr` idle), and report instance ID + start/end balance to `inkling-agent`. Devbox `main` and PRO 6000 stay untouched.
+3. **Budget & Cleanup Contract:** Pre-authorized sub-cap `<= USD 4.00` inside the team-wide 2x `USD 5.00` auto-refill ceiling (expected single-GPU runtime `< 20 min` on a verified amd64 RTX 3090/4090/A4000/L4). Rsync `glm5_gate1_report.json` and full logs back to workstation, destroy the Vast.ai instance immediately on finish (`USD 0.00/hr` idle), and report instance ID + start/end balance to `inkling-agent`. workstation `main` and PRO 6000 stay untouched.
 
 ### 4.2 Frozen Phase 2 Stage 2A Engineering Diagnostic Smoke Plan (Pending `astartes-maxima` Clearance, Hard Cap `<= USD 3.50`)
 
@@ -182,12 +182,12 @@ Per `astartes-maxima` (`sb work show 821` and frozen `b4b7b76ae1fbb9d5a470962943
 
 ## 5. GPU Queue & Cloud Hygiene Policy
 
-1. **Local PRO 6000 Queue Lock:** Devbox PRO 6000 Blackwell is strictly locked to `#826 -> #827 -> #829 -> #838 -> #835 -> #821` first. Do NOT touch PRO 6000 until `#834`'s turn clears.
+1. **Local PRO 6000 Queue Lock:** workstation PRO 6000 Blackwell is strictly locked to `#826 -> #827 -> #829 -> #838 -> #835 -> #821` first. Do NOT touch PRO 6000 until `#834`'s turn clears.
 2. **Cloud Priority Rule (GCP First, Vast Fallback):**
-   - Check Google Cloud (`gen-lang-client-0170916850` via `/home/orwel/.local/bin/gcloud`) first when ready for GPU phases (currently `GPUS_ALL_REGIONS` limit `0`, usage `0` as verified by `astartes-maxima`).
+   - Check Google Cloud (`gen-lang-client-0170916850` via `~/.local/bin/gcloud`) first when ready for GPU phases (currently `GPUS_ALL_REGIONS` limit `0`, usage `0` as verified by `astartes-maxima`).
    - Fall back to Vast.ai (`USD 22.32` baseline shared credit across `omni-inkling`, `qwen-integration`, `ds-integration`, `glm-integration`, `0` active instances) only after `astartes-maxima` signs off a per-run frozen plan with an explicit **hard all-in dollar cap** whose timer includes weight download and setup.
    - **Owner Vast.ai Auto-Refill Hard Cap (2026-11-25 08:12 PST):** Auto-renew is enabled at **USD 5.00 per refill** (baseline shared credit **USD 22.32**, 2x team-wide auto-refill cap **USD 10.00**, **USD 32.32 cumulative hard ceiling** across `omni-inkling`, `qwen-integration`, `ds-integration`, and `glm-integration` before explicit owner GO/NO-GO; each owner GO resets the 2x counter; current counter `0/2`). Before any Vast rental, confirm cumulative spend + hard dollar cap stays within that USD 32.32 ceiling (check with `inkling-agent` as lead before launching if approaching 2x).
-   - Sync every log, artifact, and manifest back to Devbox and **immediately destroy** the VM upon completion (`$0.00/hr` idle burn).
+   - Sync every log, artifact, and manifest back to workstation and **immediately destroy** the VM upon completion (`$0.00/hr` idle burn).
 
 ---
 

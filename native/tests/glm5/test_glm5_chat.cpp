@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "glm5/glm5_chat.h"
 
 #include <nlohmann/json.hpp>
@@ -127,7 +128,7 @@ std::string read_text(const std::filesystem::path& p) {
 int main() {
   const std::string tok_json = make_glm_tokenizer_json();
   std::filesystem::path maya_tools_tmpl =
-      "/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya/tools/glm_chat_template.jinja";
+      ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya/tools/glm_chat_template.jinja");
   const char* env = std::getenv("GLM5_CHAT_TEMPLATE_PATH");
   const bool env_set = (env != nullptr && *env != '\0');
   if (env_set) maya_tools_tmpl = env;
@@ -260,7 +261,7 @@ int main() {
 
   // 6. Verify canonical zai-org template honesty: cannot claim ordered role='tool' support in llama-jinja
   std::filesystem::path zai_tmpl =
-      "/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya/serve/glm5_chat_template.jinja";
+      ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya/serve/glm5_chat_template.jinja");
   const char* zai_env = std::getenv("GLM5_ZAI_CHAT_TEMPLATE_PATH");
   const bool zai_env_set = (zai_env != nullptr && *zai_env != '\0');
   if (zai_env_set) zai_tmpl = zai_env;

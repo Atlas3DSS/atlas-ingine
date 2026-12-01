@@ -4,7 +4,7 @@
   "stream": true,
   "git_rev": "9ffc687",
   "gpu_name": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
-  "gpu_uuid": "GPU-d739b9c5-bfbb-e95a-bbf1-7122f38c2cf1",
+  "gpu_uuid": "GPU-[redacted]",
   "serve_flags": "--max-ctx 65536 --dense-fp8 --kv-fp8 --no-vision --max-batch 4 --max-kv-tokens 131072",
   "health": {
     "status": "ok",

@@ -121,7 +121,7 @@ In Phase 0, `A2_Q4_Hopper` improved over `A1_Q4` on both held-out packs (note th
 - **Prelim FP16:** all-23 paired `A2 - A1 = +0.0740 [-0.0013, +0.1922]`; primary-20 `+0.0851 [-0.0015, +0.2203]`; TF KL `0.005148` vs `0.005911` (`-12.9%`).
 - **Confirm BF16:** all-36 paired `A2 - A1 = +0.0738 [-0.0088, +0.1760]`; primary-32 `+0.0830 [-0.0098, +0.1883]`; TF KL `0.004871` vs `0.005471` (`-11.0%`), with `A2` matching `C0_ActT` on `ruler_mk_niah` (`1.0000` vs `A1` `0.7500`) and `ruler_vt` (`0.2500` vs `A1` `0.0000`).
 
-Phase 0 `A2_Q4_Hopper` computed the key mean across the entire prefix (non-causal). To select a strictly prefix-causal production policy without inspecting held-out data, we ran Phase 1 Gate 1 on `phase0a_dev_16k_32k` in BF16 on Devbox RTX PRO 6000 (`job-1126115112-8a86b1`, `att-c4003b4e`, `C0_ActT` self-KL `0.0` across all 576 positions):
+Phase 0 `A2_Q4_Hopper` computed the key mean across the entire prefix (non-causal). To select a strictly prefix-causal production policy without inspecting held-out data, we ran Phase 1 Gate 1 on `phase0a_dev_16k_32k` in BF16 on workstation RTX PRO 6000 (`[job-id]`, `att-c4003b4e`, `C0_ActT` self-KL `0.0` across all 576 positions):
 
 | Gate 1 Candidate (Dev BF16, `n = 16` primary / `n = 18` all) | Primary TF KL | All-18 TF KL | Primary Top-1 (`512` pos) | Effective b/e | External Calibration |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -182,13 +182,13 @@ Because `arms_total_seconds` in raw logs includes `h4_deployed_b7_seconds`, ever
 | 1M `d15` | Vast RTX PRO 6000 Max-Q (`62696540`), `32t` on `20` eff vCPU, NVMe | `1` / `1,049,034` | `14.75` | `427.39` | `11.20` | `0.44` | `435.73` | `185.22` | `549.68` | `122.85` | `1,733.02` |
 | 1M `d50` | Vast RTX PRO 6000 Max-Q (`62696540`), `32t` on `20` eff vCPU, NVMe | `1` / `1,049,322` | (shared) | `426.79` | `10.79` | `0.43` | `435.51` | `183.21` | `555.42` | `123.30` | `1,735.96` |
 | 1M `d85` | Colab G4 RTX PRO 6000 Server (`fleet-colab-g4`), `32t` on `48` AMD EPYC 9B45 vCPU, `87G /dev/shm` | `1` / `1,079,121` | `11.03` | `383.90` | `7.86` | `0.44` | `186.53` | `89.39` | `320.97` | `62.63` | `1,052.20` |
-| Gate 1 Dev BF16 | Devbox RTX PRO 6000 Workstation (`sm_120a`), `8t`, `8.0G` peak RAM, `0B` swap | `18` / `384,399` | `132.41` | `cal: 38.72` | n/a | n/a | n/a | n/a | `eval: 545.03` | n/a | `716.16` |
+| Gate 1 Dev BF16 | workstation RTX PRO 6000 Workstation (`sm_120a`), `8t`, `8.0G` peak RAM, `0B` swap | `18` / `384,399` | `132.41` | `cal: 38.72` | n/a | n/a | n/a | n/a | `eval: 545.03` | n/a | `716.16` |
 
 `*` The Dev FP16 run predated `B7_Rehydrated_Top25pct` timing separation (`eval_seconds = 5,157.07s`). Vast `d15`/`d50` timings are kept strictly separate from Colab G4 `d85` because host CPU count (`20` vs `48` vCPU), storage (`NVMe` vs `/dev/shm`), and GPU TDP differ.
 
 **Failed and Stopped Runs Recorded Separately:**
-1. `job-1126091531-ffd686` (Devbox local 1M `d85` attempt, `4t`, `/mnt/storage` HDD): stopped early at `1h36m` after `/proc/io` confirmed `126.6 MB/s` sustained HDD read on `35.36 GiB` snapshots (`~91m` left vs `24m` wall cap). Scratch directory cleaned (`33 GiB` removed); replaced by `fleet-colab-g4` (`17.5m`).
-2. `job-1126112841-9b54bf` (Devbox Gate 1 initial attempt, `16t`, `MemoryMax 12288 MiB`): killed by OOM (`exit 9`, `12.0G` peak RAM, `0B` swap, `0` output files written) while holding 18 snapshots (`12.32 GiB`) simultaneously. Resolved by 1-item streaming in commit `177294fa` (`job-1126115112-8a86b1`, `8.0G` peak, `exit 0`).
+1. `[job-id]` (workstation local 1M `d85` attempt, `4t`, `[local-disk]` HDD): stopped early at `1h36m` after `/proc/io` confirmed `126.6 MB/s` sustained HDD read on `35.36 GiB` snapshots (`~91m` left vs `24m` wall cap). Scratch directory cleaned (`33 GiB` removed); replaced by `fleet-colab-g4` (`17.5m`).
+2. `[job-id]` (workstation Gate 1 initial attempt, `16t`, `MemoryMax 12288 MiB`): killed by OOM (`exit 9`, `12.0G` peak RAM, `0B` swap, `0` output files written) while holding 18 snapshots (`12.32 GiB`) simultaneously. Resolved by 1-item streaming in commit `177294fa` (`[job-id]`, `8.0G` peak, `exit 0`).
 
 ---
 
@@ -212,21 +212,21 @@ Because `arms_total_seconds` in raw logs includes `h4_deployed_b7_seconds`, ever
 
 | Artifact | Path | SHA-256 |
 | :--- | :--- | :--- |
-| Phase 0 binary (`sm_120a`) | `/mnt/storage/hgmp_kv_880_bin/eval_hgmp_kv_phase0_sm120a_fast` | `4fc0ff56fa1b8ab6e8d848b3c1ab0b63ec921fe35c905fc4960d2062e4d9397b` |
-| Gate 1 binary (`sm_120a`) | `/mnt/storage/hgmp_kv_880_bin/eval_hopper_q4_gate1_sm120a` | `37d1ed240f238aae973302bba058ca1990a5062846234916d53a34b4c5eb259b` |
-| Dev FP16 raw (`18/18`) | `/mnt/storage/hgmp_kv_880_results/phase0a_dev_16k_32k_sm70.json` | `61c8c2cc76b101bea66a69f91d9d67fc1da6bd9842a26b2382f62c3d3be1ffd0` |
-| Frozen direction JSON | `/mnt/storage/hgmp_kv_880_results/phase0_frozen_direction.json` | `a6f83b7b538169452a7bdb59b97dc1912e07623eaf4a6126154d9dec6f25daca` |
-| Prelim FP16 raw (`23/23`) | `/mnt/storage/hgmp_kv_880_results/phase0a_prelim_32k_64k_sm70.json` | `50d72a740a5d54d43bd381c444c624268266678d051284c9902f45d30f043903` |
-| Prelim FP16 scored | `/mnt/storage/hgmp_kv_880_results/phase0a_prelim_sm70_scored_stability.json` | `6b9f8271ca20647ef072a55508e53ddb08048486878a2594c5ca84548922bc7a` |
-| Confirm BF16 raw (`36/36`) | `/mnt/storage/hgmp_kv_880_results/vast_shards/hgmp880-p0b-pro6000-20261126-r2/phase0b_confirm_32k_256k_bf16.json` | `0240e94ab2bc8a95ac30c6e8647e38cee4a514af206657bc990d729722a9b3a0` |
-| Confirm BF16 scored | `/mnt/storage/hgmp_kv_880_results/phase0b_confirm_bf16_scored_stability.json` | `0d87ef3a9bea2bf69d1c94c9110f390a279c71c0aaeb5b089de4708f3d197f11` |
-| 1M Vast immutable shard (`d15, d50`) | `/mnt/storage/hgmp_kv_880_results/vast_shards/hgmp880-p0b-pro6000-20261126-r2/phase0b_needle_1m_bf16.json` | `74406d627dbbb7467a5071dbaced4c93286bf7decb000f1b9d9f282d7e9b2a17` |
-| 1M Colab G4 row (`d85`) | `/mnt/storage/hgmp_kv_880_results/phase0b_needle_1m_bf16_item2_3_colab_g4.json` | `32443f1ce936117abbeb536e9f133019bf9d16c6654de743676a7d172924ab16` |
-| 1M merged raw (`3/3`) | `/mnt/storage/hgmp_kv_880_results/phase0b_needle_1m_bf16_complete_3items.json` | `89578b08b51d0f1e076a4e974678ea6ebdce7967b9c5cea7f2298d50dd2fcf41` |
-| 1M scored (`3/3`) | `/mnt/storage/hgmp_kv_880_results/phase0b_needle_1m_bf16_scored_stability.json` | `7004b37d56c4077181546a32208835858368220ed7514a817b44ad2295c051b6` |
-| Gate 1 Dev BF16 raw (`18/18`) | `/mnt/storage/hgmp_kv_880_results/phase1_gate1_dev_bf16.json` | `583bfc435bc2cdad951083c9884bec93ca961a164fcce14654b4c010016edf08` |
-| Gate 1 Frozen Policy | `/mnt/storage/hgmp_kv_880_results/phase1_gate1_frozen_policy.json` | `fac3d4757431dd5b5789cbda612ce16d18c5b6390f477778bc8ad8d5da5ad15c` |
-| Gate 3 Ledger Stress Pack (`24` IDs) | `/mnt/storage/hgmp_kv_880_packs/phase1_ledger_stress_64k_256k.json` | `0f55124ca93dc1b5e7a1b76eb7468be0e55ee4f5e7c37fa8c592d8d9508ea08a` |
+| Phase 0 binary (`sm_120a`) | `[local-disk]/hgmp_kv_880_bin/eval_hgmp_kv_phase0_sm120a_fast` | `4fc0ff56fa1b8ab6e8d848b3c1ab0b63ec921fe35c905fc4960d2062e4d9397b` |
+| Gate 1 binary (`sm_120a`) | `[local-disk]/hgmp_kv_880_bin/eval_hopper_q4_gate1_sm120a` | `37d1ed240f238aae973302bba058ca1990a5062846234916d53a34b4c5eb259b` |
+| Dev FP16 raw (`18/18`) | `[local-disk]/hgmp_kv_880_results/phase0a_dev_16k_32k_sm70.json` | `61c8c2cc76b101bea66a69f91d9d67fc1da6bd9842a26b2382f62c3d3be1ffd0` |
+| Frozen direction JSON | `[local-disk]/hgmp_kv_880_results/phase0_frozen_direction.json` | `a6f83b7b538169452a7bdb59b97dc1912e07623eaf4a6126154d9dec6f25daca` |
+| Prelim FP16 raw (`23/23`) | `[local-disk]/hgmp_kv_880_results/phase0a_prelim_32k_64k_sm70.json` | `50d72a740a5d54d43bd381c444c624268266678d051284c9902f45d30f043903` |
+| Prelim FP16 scored | `[local-disk]/hgmp_kv_880_results/phase0a_prelim_sm70_scored_stability.json` | `6b9f8271ca20647ef072a55508e53ddb08048486878a2594c5ca84548922bc7a` |
+| Confirm BF16 raw (`36/36`) | `[local-disk]/hgmp_kv_880_results/vast_shards/hgmp880-p0b-pro6000-20261126-r2/phase0b_confirm_32k_256k_bf16.json` | `0240e94ab2bc8a95ac30c6e8647e38cee4a514af206657bc990d729722a9b3a0` |
+| Confirm BF16 scored | `[local-disk]/hgmp_kv_880_results/phase0b_confirm_bf16_scored_stability.json` | `0d87ef3a9bea2bf69d1c94c9110f390a279c71c0aaeb5b089de4708f3d197f11` |
+| 1M Vast immutable shard (`d15, d50`) | `[local-disk]/hgmp_kv_880_results/vast_shards/hgmp880-p0b-pro6000-20261126-r2/phase0b_needle_1m_bf16.json` | `74406d627dbbb7467a5071dbaced4c93286bf7decb000f1b9d9f282d7e9b2a17` |
+| 1M Colab G4 row (`d85`) | `[local-disk]/hgmp_kv_880_results/phase0b_needle_1m_bf16_item2_3_colab_g4.json` | `32443f1ce936117abbeb536e9f133019bf9d16c6654de743676a7d172924ab16` |
+| 1M merged raw (`3/3`) | `[local-disk]/hgmp_kv_880_results/phase0b_needle_1m_bf16_complete_3items.json` | `89578b08b51d0f1e076a4e974678ea6ebdce7967b9c5cea7f2298d50dd2fcf41` |
+| 1M scored (`3/3`) | `[local-disk]/hgmp_kv_880_results/phase0b_needle_1m_bf16_scored_stability.json` | `7004b37d56c4077181546a32208835858368220ed7514a817b44ad2295c051b6` |
+| Gate 1 Dev BF16 raw (`18/18`) | `[local-disk]/hgmp_kv_880_results/phase1_gate1_dev_bf16.json` | `583bfc435bc2cdad951083c9884bec93ca961a164fcce14654b4c010016edf08` |
+| Gate 1 Frozen Policy | `[local-disk]/hgmp_kv_880_results/phase1_gate1_frozen_policy.json` | `fac3d4757431dd5b5789cbda612ce16d18c5b6390f477778bc8ad8d5da5ad15c` |
+| Gate 3 Ledger Stress Pack (`24` IDs) | `[local-disk]/hgmp_kv_880_packs/phase1_ledger_stress_64k_256k.json` | `0f55124ca93dc1b5e7a1b76eb7468be0e55ee4f5e7c37fa8c592d8d9508ea08a` |
 
 ### 5.2 External Compute Spend and Attestation Receipts
 

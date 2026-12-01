@@ -2,6 +2,7 @@
 """Generate before/after comparison cards, Verified Ledger JSON dump, interactive index.html gallery, and SHOWCASE_REPORT.md."""
 from __future__ import annotations
 
+import os
 import json
 import sqlite3
 import sys
@@ -61,7 +62,7 @@ def make_text_placeholder_png(out_png: Path, heading: str, body_lines: list[str]
 
 
 def main() -> int:
-    root = Path("/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848")
+    root = Path(os.path.expanduser("~/dev_genius/experiments/kernals/results/loktar_showcase_848"))
     s1 = json.loads((root / "01_gaussian_splats/run_summary.json").read_text())
     s2 = json.loads((root / "02_articulated_creature/run_summary.json").read_text())
     s3 = json.loads((root / "03_atari_arcade/run_summary.json").read_text())
@@ -149,7 +150,7 @@ def main() -> int:
   <h1>Inkling-2-Mini + Verified Ledger Self-Improvement Showcase (#848)</h1>
   <p class="lead">
     Every single line of HTML, WebGL2 GLSL ES 3.00, 3D kinematics, and Atari arcade game logic below was authored and self-repaired solely by
-    <strong>Inkling-2-Mini</strong> served via <strong>atlas-ingine</strong> (<code>build-sm70-v3/ingine-serve --spec</code> + native vision tower on Quincy V100, $0.00 cloud spend),
+    <strong>Inkling-2-Mini</strong> served via <strong>atlas-ingine</strong> (<code>build-sm70-v3/ingine-serve --spec</code> + native vision tower on client-host V100, $0.00 cloud spend),
     paired with the official SQLite <strong>VerifiedLedger</strong> (<code>atlas-ingine/ledger/verified_ledger.py</code>), an automated headless Chromium-1248 WebGL2 state-machine inspector &amp; Playwright playtester, and an explicit pivot / bounded-stopping controller.
   </p>
   <div class="pills">
@@ -157,7 +158,7 @@ def main() -> int:
     <span class="pill ok">Articulated 31-Joint Dragon: Attempt-0 FAIL (0.0) &rarr; Final PASS (85.2/100)</span>
     <span class="pill ok">Atari Arcade Playtest: Attempt-0 FAIL (46.0) &rarr; Final PASS (94.2/100)</span>
     <span class="pill">VerifiedLedger Active Winners: {len(ledger_dump['winners'])} | Linked Repair Rules: {len(ledger_dump['repairs'])} | Logged Failures: {ledger_dump['failure_log_count']}</span>
-    <span class="pill">Compute Cost: $0.00 Vast.ai (Local Quincy V100)</span>
+    <span class="pill">Compute Cost: $0.00 Vast.ai (Local client-host V100)</span>
   </div>
 
   <div class="grid">
@@ -266,9 +267,9 @@ def main() -> int:
 
 ## Summary
 
-All three targets addressing `@loktar00`'s four critiques of stock Inkling-2-Mini were **100% authored and self-repaired by Inkling-2-Mini itself** (zero hand-written target HTML/JS/GLSL) via `atlas-ingine` (`/mnt/nvme/v100-knapcio-bench/build-sm70-v3/apps/serve/ingine-serve --spec`, native vision tower enabled) on local Quincy V100 GPUs (**$0.00** Vast.ai spend, GPUs 0–3 kept clear for `v100-port-agent`, zero Devbox PRO 6000 impact).
+All three targets addressing `@loktar00`'s four critiques of stock Inkling-2-Mini were **100% authored and self-repaired by Inkling-2-Mini itself** (zero hand-written target HTML/JS/GLSL) via `atlas-ingine` (`/mnt/nvme/v100-knapcio-bench/build-sm70-v3/apps/serve/ingine-serve --spec`, native vision tower enabled) on local client-host V100 GPUs (**$0.00** Vast.ai spend, GPUs 0–3 kept clear for `v100-port-agent`, zero workstation PRO 6000 impact).
 
-The self-improvement loop paired the official 4-bank SQLite **Verified Ledger** (`/home/orwel/dev_genius/engines/atlas-ingine/ledger/verified_ledger.py`) with a headless Chromium-1248 Playwright WebGL2 state-machine inspector, pixel/motion/playtest oracle, native Inkling-2-Mini vision self-review, and an explicit pivot + bounded-stopping controller.
+The self-improvement loop paired the official 4-bank SQLite **Verified Ledger** (`~/dev_genius/engines/atlas-ingine/ledger/verified_ledger.py`) with a headless Chromium-1248 Playwright WebGL2 state-machine inspector, pixel/motion/playtest oracle, native Inkling-2-Mini vision self-review, and an explicit pivot + bounded-stopping controller.
 
 ## Before / After Results
 

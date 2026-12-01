@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "backends/qwen38/qwen38_config.h"
 #include "backends/qwen38/qwen38_manifest.h"
 #include "backends/qwen38/qwen38_backend.h"
@@ -395,7 +396,7 @@ void test_synthetic_manifest() {
 }
 
 void test_real_checkpoints() {
-  const std::filesystem::path q27("/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
+  const std::filesystem::path q27(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
   if (std::filesystem::is_directory(q27)) {
     const auto m = Qwen38Manifest::inspect(q27, false, "482ca0f3832238542f8f5295dde86b5f22711d80");
     CHECK(m.config.num_hidden_layers == 64);

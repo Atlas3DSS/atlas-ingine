@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "glm5/glm5_config.h"
 #include "glm5/glm5_gate1_metrics.h"
 #include "glm5/glm5_gguf.h"
@@ -61,7 +62,7 @@ struct TempDirGuard {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::filesystem::path maya_dir = "/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya";
+  std::filesystem::path maya_dir = ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya");
   if (const char* env = std::getenv("GLM5_MAYA_DIR"); env != nullptr && *env) maya_dir = env;
   bool require_fixtures = false;
   if (const char* env = std::getenv("GLM5_REQUIRE_FIXTURES");

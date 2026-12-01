@@ -15,6 +15,7 @@ against real `ingine-serve --persona-probe-mode` (`/v1/probe/chat`), recording:
 """
 from __future__ import annotations
 
+import os
 import argparse
 import base64
 import json
@@ -389,7 +390,7 @@ def run_probe_refusal_tamper_tests(base_url: str, model_id: str) -> List[Dict[st
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--serve-bin", default="/home/orwel/dev_genius/engines/atlas-ingine-mech-interp/native/build-multiarch/apps/serve/ingine-serve")
+    ap.add_argument("--serve-bin", default=os.path.expanduser("~/dev_genius/engines/atlas-ingine-mech-interp/native/build-multiarch/apps/serve/ingine-serve"))
     ap.add_argument("--model-dir", default="/mnt/storage/models/Inkling-2-Mini-atlas-12g")
     ap.add_argument("--port", type=int, default=18099)
     ap.add_argument("--out-dir", default=str(SCRIPT_DIR / "live_results_v2"))

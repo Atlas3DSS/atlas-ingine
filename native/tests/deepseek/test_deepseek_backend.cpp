@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "deepseek/deepseek_test.h"
 #include "ingine/model_backend.h"
 #include "model/deepseek/backend.h"
@@ -233,19 +234,20 @@ int main() {
   }
 
   // Real checkpoint header dispatch if present on disk (<50ms total, header-only).
-  for (const char* dir : {"/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0",
-                          "/mnt/storage/models/Mix-256G",
-                          "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS"}) {
+  for (const std::string& dir : std::initializer_list<std::string>{
+           ingine::test::home_path("dev_genius/models/gguf/dsv41/mrfakename-Q8_0"),
+           "/mnt/storage/models/Mix-256G",
+           ingine::test::home_path("dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS")}) {
     if (!fs::exists(dir)) continue;
     ck.expect(im::detect_checkpoint_format(dir) == im::CheckpointFormat::Gguf &&
                   im::detect_model_family(dir) == im::ModelFamily::DeepSeekV4,
               std::string("real GGUF pack dispatches as DeepSeekV4: ") + dir);
   }
-  if (fs::exists("/home/orwel/dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf")) {
+  if (fs::exists(ingine::test::home_path("dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf"))) {
     bool threw = false;
     try {
       (void)im::detect_model_family(
-          "/home/orwel/dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf");
+          ingine::test::home_path("dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf"));
     } catch (const std::invalid_argument&) {
       threw = true;
     }

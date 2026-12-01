@@ -115,7 +115,7 @@
   "contact_sheet_sha256": "52c4c1f8811a3859b2c6cfe45457063b1a22cef8d6ce2af266c236a77b9e2c6e",
   "engine": "CYCLES",
   "focal_mm": 26.0,
-  "founder_ref_path": "/home/orwel/dev_genius/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png",
+  "founder_ref_path": "~/dev_genius/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png",
   "founder_ref_sha256": "1f46b7e83a6671a6a3fe4e3e26296cfa6809f067578dc6b90f36458955b9ae61",
   "height": 768,
   "samples": 40,

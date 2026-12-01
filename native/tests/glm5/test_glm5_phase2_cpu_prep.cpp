@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "glm5/glm5_backend.h"
 #include "glm5/glm5_config.h"
 #include "glm5/glm5_expert_profile.h"
@@ -194,7 +195,7 @@ SimpleGgufKV kv_f32_arr(std::string k, const std::vector<float>& vals) {
 
 int main(int argc, char** argv) {
   bool require_fixtures = false;
-  std::filesystem::path maya_dir = "/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya";
+  std::filesystem::path maya_dir = ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya");
   if (const char* env = std::getenv("GLM5_MAYA_DIR"); env != nullptr && *env) maya_dir = env;
   if (const char* env = std::getenv("GLM5_REQUIRE_FIXTURES");
       env != nullptr && (std::string_view(env) == "1" || std::string_view(env) == "true")) {

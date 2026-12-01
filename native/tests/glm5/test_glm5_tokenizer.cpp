@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -221,7 +222,7 @@ int main() {
 
   // 3. Retain real Qwen3.8-27B ID goldens under unified NormalizerKind::Nfc + SplitMode::Qwen2.
   {
-    std::filesystem::path qwen_tok_path = "/home/orwel/dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f/tokenizer.json";
+    std::filesystem::path qwen_tok_path = ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f/tokenizer.json");
     for (const char* alt : {"/mnt/storage/models/Qwen3.8-27B-atlas-11g-ingine/tokenizer.json",
                             "/mnt/nvme/models/Qwen3.8-27B-NVFP4/tokenizer.json"}) {
       if (!std::filesystem::is_regular_file(qwen_tok_path) && std::filesystem::is_regular_file(alt)) {

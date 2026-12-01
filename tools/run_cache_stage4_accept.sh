@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stage 4 (#827) Independent Joint Acceptance Gate on Devbox RTX PRO 6000 Blackwell (sm_120a)
+# Stage 4 (#827) Independent Joint Acceptance Gate on workstation RTX PRO 6000 Blackwell (sm_120a)
 # Runs on the combined #825 + #826 SHA:
 #   1. GPU Stage 2 batched prefix parity & full edge-case matrix (batch_prefix_parity)
 #   2. GPU Stage 3 root-prefix + host-RAM parking + disk provenance (model_cache_stage3 FP8 + Q4)
@@ -10,7 +10,7 @@
 #      plus automated turn-by-turn output parity & latency/ceiling summary!
 set -euo pipefail
 
-REPO="/home/orwel/dev_genius/engines/atlas-ingine-cache-827"
+REPO="$HOME/dev_genius/engines/atlas-ingine-cache-827"
 BUILD="$REPO/native/build-sm120a"
 SERVE_BIN="$BUILD/apps/serve/ingine-serve"
 MODEL_DIR="/mnt/storage/models/Inkling-2-Mini-ingine"

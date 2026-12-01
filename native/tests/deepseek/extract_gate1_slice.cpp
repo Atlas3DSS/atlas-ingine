@@ -1,3 +1,4 @@
+#include "../common/home_path.h"
 #include "model/deepseek/block_cpu.h"
 #include "model/deepseek/gguf_reader.h"
 
@@ -50,7 +51,7 @@ int main(int argc, char** argv) {
   std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
   std::string out_dir = "/mnt/storage/deepseek833_gate1_slices";
-  std::string pins_path = "/home/orwel/dev_genius/engines/atlas-ingine-deepseek/results/deepseek_v41_phase0_pins.json";
+  std::string pins_path = ingine::test::home_path("dev_genius/engines/atlas-ingine-deepseek/results/deepseek_v41_phase0_pins.json");
   bool verify_touched_shards = false;
 
   for (int i = 1; i < argc; ++i) {
@@ -84,7 +85,7 @@ int main(int argc, char** argv) {
   const std::vector<Spec> specs = {
       {"mrfakename",
        "primary",
-       "/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0",
+       ingine::test::home_path("dev_genius/models/gguf/dsv41/mrfakename-Q8_0"),
        "mrfakename_l0_2_slice.bin",
        {0, 1, 2},
        false},
@@ -96,7 +97,7 @@ int main(int argc, char** argv) {
        true},
       {"acrogenesis",
        "compatibility_variant_iq2",
-       "/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS",
+       ingine::test::home_path("dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS"),
        "acrogenesis_l2_slice.bin",
        {2},
        false},

@@ -4,7 +4,7 @@
 100% Scientific Integrity: ZERO human-written target game code.
 Every single line of all 4 Bijan Bowen 3D WebGL2 games is authored & self-repaired by Inkling-2-Mini:
   - Attempt 0 (Stock One-Shot): Bare prompt on GPU 4, NO Verified Ledger, NO vision critique.
-  - Rounds 1..3 (3-Archetype Parallel Tournament across Quincy V100 GPUs 4, 5, 6 = ~300 tok/s):
+  - Rounds 1..3 (3-Archetype Parallel Tournament across client-host V100 GPUs 4, 5, 6 = ~300 tok/s):
       * Agent A (GPU 4, port 18604) — Graphics & WebGL2 Shader Architect
       * Agent B (GPU 5, port 18605) — 3D Physics & Gameplay Systems Engineer
       * Agent C (GPU 6, port 18606) — Visual Polish, Atmosphere, HUD & Audio Director
@@ -33,7 +33,7 @@ from typing import Any, Optional
 if "/usr/lib/python3/dist-packages" not in sys.path:
     sys.path.append("/usr/lib/python3/dist-packages")
 
-ATLAS_INGINE_ROOT = Path("/home/orwel/dev_genius/engines/atlas-ingine")
+ATLAS_INGINE_ROOT = Path(os.path.expanduser("~/dev_genius/engines/atlas-ingine"))
 if str(ATLAS_INGINE_ROOT) not in sys.path:
     sys.path.insert(0, str(ATLAS_INGINE_ROOT))
 
@@ -172,7 +172,7 @@ Output ONLY the complete self-contained HTML file inside a single ```html ... ``
 
 
 class _MultiSshTunnels:
-    """Open 3 clean SSH tunnels to Quincy GPUs 4, 5, 6 (18604, 18605, 18606) and close on exit."""
+    """Open 3 clean SSH tunnels to client-host GPUs 4, 5, 6 (18604, 18605, 18606) and close on exit."""
 
     def __init__(self, remote_host: str, ports: list[int]) -> None:
         self.remote_host = remote_host
@@ -540,7 +540,7 @@ def run_game_tournament(
                     (adir / "app.html").write_text(code, encoding="utf-8")
                 return {"arch": arch, "adir": adir, "llm": llm, "code": code}
 
-            # Run all 3 Inkling-2-Mini specialists SIMULTANEOUSLY across Quincy GPUs 4, 5, 6!
+            # Run all 3 Inkling-2-Mini specialists SIMULTANEOUSLY across client-host GPUs 4, 5, 6!
             gen_results = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
                 futs = [ex.submit(_run_specialist, a) for a in ARCHETYPES]
@@ -668,7 +668,7 @@ def run_game_tournament(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--games", nargs="+", default=["stock_offroad_4x4", "bowling_horror_3d", "skate_to_gta_city", "multiplayer_3d_racing"])
-    ap.add_argument("--out-root", default="/home/orwel/dev_genius/experiments/kernals/results/bijanbowen_showcase_854")
+    ap.add_argument("--out-root", default=os.path.expanduser("~/dev_genius/experiments/kernals/results/bijanbowen_showcase_854"))
     ap.add_argument("--max-rounds", type=int, default=3)
     args = ap.parse_args()
 
@@ -677,7 +677,7 @@ def main() -> int:
     all_summaries = {}
 
     with _MultiSshTunnels("v100", [18604, 18605, 18606]) as urls:
-        print(f"Connected to 3-GPU Quincy Inkling-2-Mini Array: {urls}", flush=True)
+        print(f"Connected to 3-GPU client-host Inkling-2-Mini Array: {urls}", flush=True)
         for g in args.games:
             all_summaries[g] = run_game_tournament(g, urls, ledger_path, out_root, max_rounds=args.max_rounds)
 

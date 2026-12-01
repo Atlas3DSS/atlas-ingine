@@ -77,7 +77,7 @@ SANS = "'Noto Sans','Liberation Sans',Arial,sans-serif"
 SERIF = "'Noto Serif','DejaVu Serif',Georgia,serif"
 MONO = "'DejaVu Sans Mono','Liberation Mono',monospace"
 
-FFMPEG = "/home/orwel/.local/bin/ffmpeg" if os.path.exists("/home/orwel/.local/bin/ffmpeg") else "ffmpeg"
+FFMPEG = os.path.expanduser("~/.local/bin/ffmpeg") if os.path.exists(os.path.expanduser("~/.local/bin/ffmpeg")) else "ffmpeg"
 
 PINNED_HASHES: Dict[str, str] = {}
 
@@ -101,8 +101,8 @@ def find_font(family: str, bold: bool = False) -> str:
         names = ["NotoSans-Bold.ttf" if bold else "NotoSans-Regular.ttf", "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"]
     dirs = [
         os.path.expanduser("~/.local/share/fonts/noto-core"),
-        "/home/orwel/.local/share/fonts/noto-core",
-        "/home/orwel/.agy-william/.local/share/fonts/noto-core",
+        os.path.expanduser("~/.local/share/fonts/noto-core"),
+        os.path.expanduser("~/.agy-william/.local/share/fonts/noto-core"),
         "/usr/share/fonts/truetype/noto",
         "/usr/share/fonts/truetype/dejavu",
         "/usr/share/fonts/truetype/liberation",
@@ -128,7 +128,7 @@ def get_font(family: str, bold: bool, size: int) -> ImageFont.FreeTypeFont:
 def find_chrome() -> str:
     pats = [
         os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"),
-        "/home/orwel/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell",
+        os.path.expanduser("~/.cache/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell"),
     ]
     found: List[str] = []
     for pat in pats:

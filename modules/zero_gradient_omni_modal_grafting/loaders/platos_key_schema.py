@@ -1063,14 +1063,14 @@ AUTHORITATIVE_CONFIRM160_LOCK_ROOT = Path("/mnt/storage16tb/omni943_wave_a/confi
 
 
 def default_canonical_confirm160_lock_root() -> Path:
-    """Single authoritative host/store lock root (Quincy /mnt/storage16tb/omni943_wave_a/confirm160_canonical_locks).
+    """Single authoritative host/store lock root (client-host /mnt/storage16tb/omni943_wave_a/confirm160_canonical_locks).
 
     Fail-closed on any host where the single authoritative store is not mounted (never splits across two hosts).
     """
     if not AUTHORITATIVE_CONFIRM160_LOCK_ROOT.parent.is_dir():
         raise RuntimeError(
             f"Authoritative confirm160 lock store {AUTHORITATIVE_CONFIRM160_LOCK_ROOT.parent} is not mounted on this host; "
-            f"confirm160 extraction and evaluation MUST run strictly against the single authoritative Quincy store."
+            f"confirm160 extraction and evaluation MUST run strictly against the single authoritative client-host store."
         )
     return AUTHORITATIVE_CONFIRM160_LOCK_ROOT
 

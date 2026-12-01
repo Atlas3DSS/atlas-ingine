@@ -58,7 +58,7 @@ EXPECTED_STAGE2B_DIAG_PATCH_BYTES = 10734
 DEFAULT_RUNNER_REL = "scripts/glm5_phase2_vast_runner.py"
 DEPENDENCIES_CMAKE_REL = "native/cmake/Dependencies.cmake"
 
-DEFAULT_MAYA_DIR = Path("/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya")
+DEFAULT_MAYA_DIR = Path(os.path.expanduser("~/dev_genius/engines/atlas-v6-refs/project-maya"))
 EXPERT_PROFILE_REL = "data/expert-profile-glm.bin"
 STAGED_MAYA_DIR_NAME = "maya-fixtures"
 EXPECTED_EXPERT_PROFILE_SHA256 = "53b03a13482b6fedc599d149be2d69f88c38d9edc4611a740da46314ab1dc5a7"

@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "deepseek/deepseek_test.h"
 #include "model/deepseek/gguf_reader.h"
 
@@ -619,7 +620,7 @@ int main() {
 
   // 4. Validate real GGUF pack headers on disk (reads ONLY headers, <50ms total).
   struct RealCheck {
-    const char* path;
+    std::string path;
     size_t shards;
     size_t tensors;
     GgufSchemaKind schema;
@@ -628,16 +629,16 @@ int main() {
     uint64_t non_engram_bytes;
   };
   const RealCheck checks[] = {
-      {"/home/orwel/dev_genius/models/gguf/dsv41/mrfakename-Q8_0", 10, 1046,
+      {ingine::test::home_path("dev_genius/models/gguf/dsv41/mrfakename-Q8_0"), 10, 1046,
        GgufSchemaKind::SchemaA_Engram, DeepSeekVariant::BaseV41Flash,
        208902215200ULL, 299046175168ULL},
       {"/mnt/storage/models/Mix-256G", 7, 1043,
        GgufSchemaKind::SchemaB_Ple, DeepSeekVariant::BaseV41Flash,
        110595290400ULL, 235777157568ULL},
-      {"/home/orwel/dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS", 10, 1046,
+      {ingine::test::home_path("dev_genius/models/gguf/dsv41/acrogenesis-IQ2_XXS"), 10, 1046,
        GgufSchemaKind::SchemaA_Engram, DeepSeekVariant::BaseV41Flash,
        208902215200ULL, 150410527168ULL},
-      {"/home/orwel/dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf", 1, 78,
+      {ingine::test::home_path("dev_genius/models/gguf/dsv41/DeepSeek-V4.1-Flash-1017-MTP-Q8_0.gguf"), 1, 78,
        GgufSchemaKind::Unknown, DeepSeekVariant::DSparkMtp,
        0ULL, 7967705480ULL},
   };

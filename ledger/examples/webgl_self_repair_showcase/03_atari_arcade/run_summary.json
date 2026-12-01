@@ -12,7 +12,7 @@
   "stop_reason": "converged_verified_pass",
   "total_iters": 2,
   "ledger_stats": {
-    "db_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/verified_ledger.sqlite",
+    "db_path": "results/loktar_showcase_848/verified_ledger.sqlite",
     "env_version": "v1_chromium1248_webgl2",
     "active_facts": 3,
     "stale_facts": 0,
@@ -49,7 +49,7 @@
         "failure_logged": true,
         "error_signature": "NO_SCORING_OR_COLLISIONS"
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/03_atari_arcade/iter_00/app.html"
+      "html_path": "results/loktar_showcase_848/03_atari_arcade/iter_00/app.html"
     },
     {
       "iter": 1,
@@ -76,7 +76,7 @@
         "repair_linked": true,
         "failure_logged": false
       },
-      "html_path": "/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848/03_atari_arcade/iter_01/app.html"
+      "html_path": "results/loktar_showcase_848/03_atari_arcade/iter_01/app.html"
     }
   ]
 }

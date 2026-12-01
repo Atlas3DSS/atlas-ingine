@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "glm5/glm5_backend.h"
 #include "glm5/glm5_config.h"
 #include "glm5/glm5_gguf.h"
@@ -90,7 +91,7 @@ class DummyGlmBackend final : public ModelBackend {
 }  // namespace
 
 int main() {
-  std::filesystem::path maya_dir = "/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya";
+  std::filesystem::path maya_dir = ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya");
   if (const char* env = std::getenv("GLM5_MAYA_DIR"); env != nullptr && *env) maya_dir = env;
   const std::filesystem::path synth = maya_dir / "data" / "glm5-synth.gguf";
   if (!std::filesystem::is_regular_file(synth)) {

@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "glm5/glm5_gguf.h"
 #include "glm5/glm5_config.h"
 
@@ -344,7 +345,7 @@ int main() {
 
   // 6. Verify single-shard Project Maya glm5-synth.gguf opens and passes SHA-256 verification.
   {
-    std::filesystem::path maya_dir = "/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya";
+    std::filesystem::path maya_dir = ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya");
     const char* env = std::getenv("GLM5_MAYA_DIR");
     const bool env_set = (env != nullptr && *env != '\0');
     if (env_set) maya_dir = env;

@@ -13,7 +13,7 @@
   "stop_reason": "converged_verified_champion",
   "total_candidates": 7,
   "ledger_stats": {
-    "db_path": "/home/orwel/dev_genius/experiments/kernals/results/bijanbowen_showcase_854/verified_ledger.sqlite",
+    "db_path": "results/bijanbowen_showcase_854/verified_ledger.sqlite",
     "env_version": "v1_bijan_array_webgl2",
     "active_facts": 5,
     "stale_facts": 0,

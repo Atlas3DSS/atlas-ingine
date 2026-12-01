@@ -1,3 +1,4 @@
+#include "common/home_path.h"
 #include "glm5/glm5_chat.h"
 #include "glm5/glm5_config.h"
 #include "glm5/glm5_cuda_ops.h"
@@ -584,7 +585,7 @@ void verify_tool_thinking_contract(const std::filesystem::path& template_overrid
   if (tmpl_path.empty()) {
     const auto bundled = std::filesystem::path(GLM5_TEST_FIXTURES_DIR) / "glm5_tools_chat_template.jinja";
     const std::filesystem::path maya_tmpl =
-        "/home/orwel/dev_genius/engines/atlas-v6-refs/project-maya/tools/glm_chat_template.jinja";
+        ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya/tools/glm_chat_template.jinja");
     tmpl_path = std::filesystem::is_regular_file(bundled) ? bundled : maya_tmpl;
   }
   check(std::filesystem::is_regular_file(tmpl_path), "GLM-5 standalone tools chat template exists");

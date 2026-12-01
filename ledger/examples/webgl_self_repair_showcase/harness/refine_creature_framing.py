@@ -2,6 +2,7 @@
 """Continue 02_articulated_creature with the upgraded CAMERA_TOO_CLOSE_CROPPED framing verifier on GPU 5."""
 from __future__ import annotations
 
+import os
 import json
 import shutil
 import sys
@@ -23,7 +24,7 @@ from verifier import verify_html  # noqa: E402
 
 
 def main() -> int:
-    out_root = Path("/home/orwel/dev_genius/experiments/kernals/results/loktar_showcase_848")
+    out_root = Path(os.path.expanduser("~/dev_genius/experiments/kernals/results/loktar_showcase_848"))
     work_dir = out_root / "02_articulated_creature"
     ledger_path = out_root / "verified_ledger.sqlite"
     summary_path = work_dir / "run_summary.json"

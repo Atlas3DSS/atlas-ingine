@@ -34,7 +34,7 @@ import numpy as np
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
-CHROME_EXECUTABLE = "/home/orwel/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome"
+CHROME_EXECUTABLE = os.path.expanduser("~/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome")
 CHROME_ARGS = [
     "--use-gl=angle",
     "--use-angle=swiftshader",
