@@ -1,3 +1,5 @@
+> Run report as written at the time of the run. The scoped statement of this result, with its limits, is section 9 of [../README.md](../README.md).
+
 # Queue #1653 — Live 100,000,000-Token (`104,857,600` tok = 100 Mi) Tier-3 NVMe Spill Proof on 1× Consumer 32 GB RTX 5090 (`sm_120a`)
 
 ## Verdict
@@ -22,7 +24,7 @@ Built cleanly from `Atlas3DSS/atlas-ingine@main` commit `965944cd1adc49107effb8e
 
 - **Repository / Commit:** `https://github.com/Atlas3DSS/atlas-ingine.git` @ `965944cd1adc49107effb8e5b7cbf2c8ee034d62` (clean detached clone, `0` dirty files; verified ancestors `561c81b5704bae251c1ec537081241bbe18bae13` and `c622c6d6adcdb10f69b57cecc6190b9e4fb669c5`).
 - **Vast.ai Node:** Instance `[rental-id]` (`label=tkv100m-5090-20261201`, verified offer `[rental-id]`, [region], `$0.800/hr` GPU base / `$1.1889/hr` total with `1,400 GB` NVMe; image `nvidia/cuda:12.8.1-devel-ubuntu24.04`).
-- **Hardware Verification ([vast_hardware_smoke.log](vast_hardware_smoke.log)):**
+- **Hardware Verification (`vast_hardware_smoke.log` (not published)):**
   - **GPU:** 1× `NVIDIA GeForce RTX 5090` (`GPU-[redacted]`, `32,607 MiB` VRAM, compute cap `12.0` / `sm_120a`, driver `595.91.07`, CUDA `12.8.93`).
   - **Host:** `AMD Ryzen 9 7950X` (`32` logical CPUs with `sse4_2`, `avx512f`, `sha_ni`), `124 GiB` RAM (`119 GiB` available).
   - **NVMe:** `SOLIDIGM SSDPFKKW020X7` (`1.4 TB` allocated on `/`), measured **`5.2 GB/s` direct write**, **`5.8 GB/s` direct read**, **`4.3 GB/s` buffered+`fdatasync` write** (`NVME_SMOKE_OK=1`).
@@ -39,7 +41,7 @@ Built cleanly from `Atlas3DSS/atlas-ingine@main` commit `965944cd1adc49107effb8e
   - `model_eval_thermal_kv_1021_retrieval_cpu` ([cpu_eval_retrieval.log](cpu_eval_retrieval.log)): **4/4 PASSED** (includes `test_store_v3_matches_repro_retrieval_all_modes` and `test_active_gap_seeding_and_max_rehydrate_cap`).
   - `serve_elastic_kv_policy` ([cpu_serve_elastic_kv_policy.log](cpu_serve_elastic_kv_policy.log)): **PASS (`10,363` checks)**.
 - **Pinned Model Weights (`satellitedown/Inkling-2-Mini-abliterated-ingine`, [model_weights.sha256](model_weights.sha256)):**
-  - Verified bit-identical to client-host `#1786` (`MODEL_SHA256_MATCH_QUINCY_1786=OK`):
+  - Verified bit-identical to client-host `#1786` (`MODEL_SHA256_MATCH_CLIENT_HOST_1786=OK`):
     - `model-00001-of-00001.safetensors`: `65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1`
     - `tokenizer.json`: `7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6`
     - `config.json`: `8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e`
@@ -51,7 +53,7 @@ Built cleanly from `Atlas3DSS/atlas-ingine@main` commit `965944cd1adc49107effb8e
 
 ## 1M Sanity Check (Pre-Flight Gate)
 
-Executed prior to the 100M stream ([sanity_1m_eval.json](sanity_1m_eval.json), [sanity_1m.log](sanity_1m.log)):
+Executed prior to the 100M stream ([sanity_1m_eval.json](sanity_1m_eval.json), `sanity_1m.log` (not published)):
 - **Accuracy:** **`24 / 24` (`100.0%`)** (`12/12` exact, `6/6` dead-end, `6/6` multi-hop, `0` traps)
 - **Throughput:** `9,102.1 tok/s` prefill (`115.20 s`), `37.52 s` compaction (`30` compactions), `249.00 tok/s` standalone 128-tok decode (`4.02 ms/tok`, `finite=true`), `201.0 s` total wall time
 - **Memory & Spill:** `19.443 GiB` VRAM, `6.522 GiB` peak RSS, `8.635 GiB` (`3,930` pages, `9,272,033,280` B) NVMe spill, `154 / 154` CRC32C passed (`0` CRC/IO errors).
@@ -92,7 +94,7 @@ Exact flags (`64K/32K` active window, FP8 active / Q4_0 Tier-3 NVMe spill, `--ra
 
 ## Scope Boundaries & Limitations
 
-1. **Synthetic structured stress benchmark vs. natural 100M-token documents:** The `104,857,600`-token stream ([pack_100m_thermal_kv_1021_pack.json](pack_100m_thermal_kv_1021_pack.json)) is a deterministic synthetic filler stream containing `264` injected structured spans (`BIND`/`OVERRIDE` Verified Ledger records, 3-hop synthetic campaign memos, and dead-end basin traps). The `94 / 96` (`24 / 24` at `100M`) result proves mechanical cold-NVMe retention, retrieval, and ledger integrity at `100 Mi` scale; it does not directly establish equivalent recall on unconstrained natural `100M`-token prose, books, or codebases.
+1. **Synthetic structured stress benchmark vs. natural 100M-token documents:** The `104,857,600`-token stream (`pack_100m_thermal_kv_1021_pack.json` (not published)) is a deterministic synthetic filler stream containing `264` injected structured spans (`BIND`/`OVERRIDE` Verified Ledger records, 3-hop synthetic campaign memos, and dead-end basin traps). The `94 / 96` (`24 / 24` at `100M`) result proves mechanical cold-NVMe retention, retrieval, and ledger integrity at `100 Mi` scale; it does not directly establish equivalent recall on unconstrained natural `100M`-token prose, books, or codebases.
 2. **Standalone 128-token decode micro-probe vs. end-to-end query & ingestion latency:** `229.47 tok/s` (`4.36 ms/tok`) measures `128` timed decode steps (after `4` warmup steps) on the compacted `65,536 -> 67,584` active VRAM window; it excludes Stage-1+2 retrieval (`mean 75.26 ms`, `max 88.69 ms`), CRC32C NVMe rehydration/splice, and query prefill. Full end-to-end eval `probe_seconds` at `100M` averages **`0.464 s`** (`0.4635 s`, range **`0.412–0.504 s`**), and continuous `104.86M`-token streaming ingestion took **`16,371.0 s` (`4h 32m 51s`)** including `3,878.6 s` across `3,101` compactions.
 3. **Single-arm `main` scope & eval-only retrieval copy:** As recorded in [thermal_kv_100m_rtx5090_eval.json](thermal_kv_100m_rtx5090_eval.json) (`omitted_on_main`, `retrieval_impl`), this run evaluates `Arm3_Thermal_Ledger_DeepMetal` only (no baseline comparison arms or live `ingine-serve` HTTP soak at `100M`) using the eval-only retrieval copy (`tests/model/eval_thermal_kv_1021_retrieval.cpp`), which passed bit-identical parity against serving `retrieve_top_k_v3` across all `4` v3 presets ([cpu_eval_retrieval.log](cpu_eval_retrieval.log)).
 
@@ -100,7 +102,7 @@ Exact flags (`64K/32K` active window, FP8 active / Q4_0 Tier-3 NVMe spill, `--ra
 
 ## Teardown & Verification
 
-- Raw `965,435,719,680`-byte spill file (`/workspace/spill_100m_rtx5090.bin`) was cleaned on exit per [run_100m_driver.sh](run_100m_driver.sh) prior to full instance destruction verified in [vast_destroy_verify.log](vast_destroy_verify.log).
+- Raw `965,435,719,680`-byte spill file (`/workspace/spill_100m_rtx5090.bin`) was cleaned on exit per [run_100m_driver.sh](run_100m_driver.sh) prior to full instance destruction verified in `vast_destroy_verify.log` (not published).
 - All 26 remote output/log/pack files were verified bit-identical to remote SHA-256 (`remote_artifacts.sha256`) before destroying instance `[rental-id]`.
-- Instance `[rental-id]` destroyed and confirmed absent from `vastai show instances` (`CONFIRMED_[rental-id]_DESTROYED_AND_GONE=OK`, [vast_destroy_verify.log](vast_destroy_verify.log)). No other Vast instances were touched.
+- Instance `[rental-id]` destroyed and confirmed absent from `vastai show instances` (`CONFIRMED_[rental-id]_DESTROYED_AND_GONE=OK`, `vast_destroy_verify.log` (not published)). No other Vast instances were touched.
 - Full directory integrity sealed and verified via `sha256sum -c SHA256SUMS.txt`.

@@ -16,7 +16,7 @@
     "--model",
     "inkling-2-mini-q8_0",
     "--tokenizer",
-    "/mnt/storage/models/Inkling-2-Mini-ingine",
+    "[local-disk]/models/Inkling-2-Mini-ingine",
     "--public-dataset",
     "semianalysis_cc_traces_weka_062126",
     "--concurrency",

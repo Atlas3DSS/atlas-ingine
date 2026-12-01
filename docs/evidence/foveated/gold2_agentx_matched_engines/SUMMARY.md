@@ -1,3 +1,5 @@
+> Run report as written at the time of the run. The scoped statement of this result, with its limits, is section 11 of [../README.md](../README.md).
+
 # Gold Proof #2: Matched 1x RTX PRO 6000 Blackwell Official SemiAnalysis AgentX Comparison
 
 - **Queue item:** `#1721` (`gold-proof-2-agentx-matched-external-engines-20261130`)

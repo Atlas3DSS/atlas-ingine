@@ -25,7 +25,7 @@
   },
   "shards": {
     "local_4090": {
-      "host": "local_4090 (local WSL2 Linux, Switchboard job-1130192827-1e0e6c, gpu-workboard gpu-20261201T032828Z-548a5233)",
+      "host": "local_4090 (local WSL2 Linux, Switchboard [job-id], gpu-workboard [lease-id])",
       "gpu_name": "NVIDIA GeForce RTX 4090",
       "gpu_mem_mib": 24564,
       "gpu_driver": "616.92",

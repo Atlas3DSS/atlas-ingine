@@ -1,3 +1,5 @@
+> Run report as written at the time of the run. The scoped statement of this result, with its limits, is section 10 of [../README.md](../README.md).
+
 # Gold Proof #1 (Switchboard #1720): Blind Public Leaderboard Evaluation of Arm3 Elastic KV `q_tail=24` on Single RTX 4090
 
 *Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARKS (`NVIDIA/RULER` commit `db43f92f`, full `13/13` tasks × `16` samples × `6` lengths = `1,248` prompts; `RMT-team/babilong` / `booydar/babilong` commit `7a6efee2`, `qa1..qa5` × `25` samples × `3` lengths = `375` prompts; `1,623` total prompts, `0` errors, `0` skipped tasks) · SINGLE-CARD 24.6 GB RTX 4090 (`Inkling-2-Mini` NVFP4 MoE + `--dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --no-vision --max-ctx 65536`, `q_tail=24`, `cfg_topk=8`, `park_host_mb=0`, `temperature=0.0`, `enable_thinking=False`).*
@@ -119,7 +121,7 @@ All 4 GPUs are verified standard `24,564 MiB` NVIDIA GeForce RTX 4090 cards (zer
 
 | Shard | Host / Contract | GPU UUID (`24,564 MiB` RTX 4090) | Commit / Binary SHA-256 | Scope Covered | Elastic `q_tail=24 cfg_topk=8` Log Audit | Teardown |
 |---|---|---|---|---|---|---|
-| `local_4090` | Local WSL2 (`job-1130192827-1e0e6c`) | `GPU-[redacted]` | `b7a31d3` + `INGINE_ELASTIC_Q_TAIL=24` (`a01e13ff...`) | BABILong `64k..256k` (`375`) + RULER `4K..64K` (`832`) | `343/343` (BABILong) + `211/211` (RULER raw), `0` bad | Stopped cleanly after `64K`, GPU `0%` |
+| `local_4090` | Local WSL2 (`[job-id]`) | `GPU-[redacted]` | `b7a31d3` + `INGINE_ELASTIC_Q_TAIL=24` (`a01e13ff...`) | BABILong `64k..256k` (`375`) + RULER `4K..64K` (`832`) | `343/343` (BABILong) + `211/211` (RULER raw), `0` bad | Stopped cleanly after `64K`, GPU `0%` |
 | `vast_128k` | Vast `[rental-id]` ([region]) | `GPU-[redacted]` | `c1c110d` + read-only stderr log (`b00b0562...`) | RULER `13/13` `128K` (`208`) | `208/208`, `0` bad | Destroyed & verified `0` lingering |
 | `vast_256k_a` | Vast `[rental-id]` ([region]) | `GPU-[redacted]` | `c1c110d` + read-only stderr log (`f97959bc...`) | RULER `256K` Part 1 (`112`: `niah_s1..3, mk_1..3, mval`) | `112/112`, `0` bad | Destroyed & verified `0` lingering |
 | `vast_256k_b` | Vast `[rental-id]` ([region]) | `GPU-[redacted]` | `c1c110d` + read-only stderr log (`39217901...`) | RULER `256K` Part 2 (`96`: `mq, vt, cwe, fwe, qa_1, qa_2`) | `96/96`, `0` bad | Destroyed & verified `0` lingering |

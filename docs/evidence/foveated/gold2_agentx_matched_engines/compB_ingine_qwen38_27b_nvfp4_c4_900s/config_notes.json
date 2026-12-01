@@ -4,7 +4,7 @@
   "engine": "atlas-ingine (qwen38-dense backend, commit 6792100+342b805 sm_120a)",
   "binary_path": "/tmp/build_agentx_pro6000_sm120a/apps/serve/ingine-serve",
   "binary_sha256": "8f92b63dde8419aeff0e03bd596edcea4e94b53760fc7dd2119e05b39fcb5b11",
-  "model_path": "/mnt/storage/models/.Qwen3.8-27B-NVFP4-482ca0f.rollback-hdd",
+  "model_path": "[local-disk]/models/.Qwen3.8-27B-NVFP4-482ca0f.rollback-hdd",
   "model_id": "qwen38-27b-nvfp4",
   "serving_flags": {
     "max_ctx": 262144,

@@ -4,18 +4,20 @@
  "source_files_listed": 49,
  "files_published": 10,
  "not_published": "per-sample dumps, raw server and harness logs, rental receipts and sealed question packs; their hashes are in the source hash list, which is kept with the run",
- "redacted": "GPU serial identifiers, PCI addresses, IP addresses, rental instance and contract numbers, regions, local paths and host names. No number in any file was changed.",
+ "redacted": "GPU serial identifiers, PCI addresses, IP addresses, rental instance and contract numbers, regions, local paths, host names, job and lease identifiers. No number in any file was changed.",
+ "added": "Each run report has one added first line pointing to its scoped statement in ../README.md, and its links to files that are not published are plain names.",
  "files": [
   {
    "file": "SUMMARY.md",
-   "sha256": "e1bebacf56e20dd6bf5a1d131f3f0e99a517108a0b85e14eeddd7d3240750f30",
+   "sha256": "d322516342b967c5acbb340f6de9ef78e73c7aae988d78a54ccb6bf2db88803c",
    "source_sha256": "9ccbe0a57c4918293e98885e4c5ffbd066980863bca4436633b96d783398c3e6",
    "redactions": {
     "gpu_uuid": 1,
     "home_path": 1,
     "host_wsl": 1,
     "host_client": 1,
-    "host_main": 1
+    "host_main": 1,
+    "scope_line_added": 1
    }
   },
   {
@@ -38,21 +40,23 @@
   },
   {
    "file": "compA_llamacpp_inkling2_q8_0_nokvu_c4_900s/antipsyop_receipt.json",
-   "sha256": "24271d0c2c5ddc9b6ed87be5dce301893b27d70e9871e1a2d87193927c9290c7",
+   "sha256": "63d9f9e8cf4fd64455386ba69e17e0da84252abba117a198bc5f1e7f780530f8",
    "source_sha256": "d517121b29e84ec49253e6a191ca1d9747323c95afe2faccc35677c8ed078012",
    "redactions": {
     "gpu_uuid": 1,
     "home_results": 1,
+    "mount_path": 1,
     "host_client": 1,
     "host_main": 1
    }
   },
   {
    "file": "compA_llamacpp_inkling2_q8_0_nokvu_c4_900s/config_notes.json",
-   "sha256": "57221ce84d6241aedf9db8230c77b2768eb55a91f11d790b7776281bf70c7e72",
+   "sha256": "56557da9dac8926d334c26579177caae968d23a37267a76625b51eb493e8cbe5",
    "source_sha256": "ceaafe2e74f7da90bfc1bb831d812d7bdd3728f1268afd86d8cad7b53832e662",
    "redactions": {
-    "home_path": 1
+    "home_path": 1,
+    "mount_path": 1
    }
   },
   {
@@ -83,20 +87,23 @@
   },
   {
    "file": "compB_ingine_qwen38_27b_nvfp4_c4_900s/antipsyop_receipt.json",
-   "sha256": "fa27caee8a41e2f30960d98e2dee96112c7b9d677976cac48ebb308dc56d0f01",
+   "sha256": "0e3193cc38e05513b3956db4204e24a50e900c4165b1cde5f3330e281fa6aa2f",
    "source_sha256": "49c4c4a1dc5a79fd757033fd9f7478bc9e41d814b031d4cbec81b1be4631162b",
    "redactions": {
     "gpu_uuid": 1,
     "home_results": 1,
+    "mount_path": 1,
     "host_client": 1,
     "host_main": 1
    }
   },
   {
    "file": "compB_ingine_qwen38_27b_nvfp4_c4_900s/config_notes.json",
-   "sha256": "8381fa3cacb112bdab7ec8c0e92065762b9ad8f8195fe59dba1f2a9e24f8fab0",
+   "sha256": "fe457803e45cc0a9ffba56e032dc4ec28dcbc85c410ed4b184917df1589e2a23",
    "source_sha256": "8381fa3cacb112bdab7ec8c0e92065762b9ad8f8195fe59dba1f2a9e24f8fab0",
-   "redactions": {}
+   "redactions": {
+    "mount_path": 1
+   }
   }
  ]
 }

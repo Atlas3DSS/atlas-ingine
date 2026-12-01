@@ -4,17 +4,20 @@
  "source_files_listed": 34,
  "files_published": 15,
  "not_published": "per-sample dumps, raw server and harness logs, rental receipts and sealed question packs; their hashes are in the source hash list, which is kept with the run",
- "redacted": "GPU serial identifiers, PCI addresses, IP addresses, rental instance and contract numbers, regions, local paths and host names. No number in any file was changed.",
+ "redacted": "GPU serial identifiers, PCI addresses, IP addresses, rental instance and contract numbers, regions, local paths, host names, job and lease identifiers. No number in any file was changed.",
+ "added": "Each run report has one added first line pointing to its scoped statement in ../README.md, and its links to files that are not published are plain names.",
  "files": [
   {
    "file": "VERDICT_REPORT.md",
-   "sha256": "b2747327e376e00d55017c6a58e0a24a9ce3a917883d05ee18c6e754acabd521",
+   "sha256": "cd53791ef17a16c3112a61bcc932c02f7901df86cf72ced3b743e0fb7acd86e0",
    "source_sha256": "3f5f3073f11a7e2c93a86e559e6200ecf7a0827aea6ce4a17eb3c2ccadbf3271",
    "redactions": {
     "gpu_uuid": 1,
     "rental_id": 7,
-    "host_client": 1,
-    "region": 1
+    "host_client": 2,
+    "region": 1,
+    "link_to_unpublished_file": 5,
+    "scope_line_added": 1
    }
   },
   {
@@ -91,9 +94,11 @@
   },
   {
    "file": "model_weights.sha256",
-   "sha256": "3ac971e54d6ed9b9dbc502e79d22b31e288161fa5970afa59c48572918b4bac2",
+   "sha256": "b96cc1477a4cb37eb07f0cff675e2ebda1953dde996a818579a696e3b683535e",
    "source_sha256": "3ac971e54d6ed9b9dbc502e79d22b31e288161fa5970afa59c48572918b4bac2",
-   "redactions": {}
+   "redactions": {
+    "host_client": 1
+   }
   },
   {
    "file": "packs.sha256",

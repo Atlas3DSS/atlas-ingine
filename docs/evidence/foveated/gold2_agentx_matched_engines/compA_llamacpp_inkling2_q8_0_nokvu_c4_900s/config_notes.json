@@ -5,7 +5,7 @@
   "engine_version": "version: 1.0.0-dev (build 39, commit d7cb78c)\nbuilt with GNU 13.3.0 for Linux x86_64",
   "binary_path": "~/engines/llama.cpp-inkling2-mini/build-cuda-pro6000/bin/llama-server",
   "binary_sha256": "7e970a18f8e24730639f169fc42b1673a8133da475cc074f74e6482f3bd20e88",
-  "model_path": "/mnt/storage/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q8_0.gguf",
+  "model_path": "[local-disk]/models/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q8_0.gguf",
   "model_id": "inkling-2-mini-q8_0",
   "weight_quantization": "Q8_0 GGUF (26.05 GiB VRAM; Maya-L NVFP4 GGUF failed llama.cpp tensor schema check 'blk.24.attn_q.weight not found')",
   "kv_quantization": "Q8_0 K + Q8_0 V, FlashAttention ON, 4 independent 524,288-token slots (-c 2097152 -np 4 -no-kvu = 35.26 GiB KV + 25.44 GiB compute = 86.75 GiB VRAM)",

@@ -16,7 +16,7 @@
     "--model",
     "qwen38-27b-nvfp4",
     "--tokenizer",
-    "/mnt/storage/models/.Qwen3.8-27B-NVFP4-482ca0f.rollback-hdd",
+    "[local-disk]/models/.Qwen3.8-27B-NVFP4-482ca0f.rollback-hdd",
     "--public-dataset",
     "semianalysis_cc_traces_weka_062126",
     "--concurrency",
