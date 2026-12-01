@@ -1839,9 +1839,18 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
     if (cp < 0 || cp >= T) throw std::out_of_range("evaluate_teacher_forced: capture_position out of range");
   }
 
+  const bool effective_prefix_cache =
+      options_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
+  ingine::model::BackendStateIdentity req_identity = state_identity_;
+  if (!req.cache_namespace.empty()) {
+    req_identity.cache_namespace = req.cache_namespace;
+  } else if (!req.prompt.cache_namespace.empty()) {
+    req_identity.cache_namespace = req.prompt.cache_namespace;
+  }
+
   std::size_t reused = 0;
   bool restored_ck = false;
-  if (req.use_prefix_cache) {
+  if (effective_prefix_cache) {
     const int min_cap = caps.empty() ? T : caps.front();
     std::vector<std::uint8_t> default_mask;
     std::span<const std::uint8_t> eff_mask = req.token_mask;
@@ -1849,8 +1858,7 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
       default_mask.assign(req.prompt.ids.size(), 1U);
       eff_mask = default_mask;
     }
-    ingine::model::SessionLookupQuery q{state_identity_, req.prompt.ids, eff_mask, req.prompt.images, true};
-    if (!req.cache_namespace.empty()) q.identity.cache_namespace = req.cache_namespace;
+    ingine::model::SessionLookupQuery q{req_identity, req.prompt.ids, eff_mask, req.prompt.images, true};
     auto res = ingine::model::lookup_session_prefix(*default_session_, q);
     if (res.hit && res.reused_tokens > 0) {
       std::size_t target = std::min<std::size_t>(res.reused_tokens, static_cast<std::size_t>(min_cap));
@@ -1860,12 +1868,15 @@ void DeepSeekGpuBackend::evaluate_teacher_forced(
         restored_ck = true;
       } else {
         default_session_->reset();
+        default_session_->set_cache_namespace(req_identity.cache_namespace);
       }
     } else {
       default_session_->reset();
+      default_session_->set_cache_namespace(req_identity.cache_namespace);
     }
   } else {
     default_session_->reset();
+    default_session_->set_cache_namespace(req_identity.cache_namespace);
   }
   last_eval_restored_checkpoint_ = restored_ck;
   last_eval_reused_tokens_ = reused;

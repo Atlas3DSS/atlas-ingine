@@ -360,7 +360,20 @@ void test_host_backend_multi_session_elastic_parked(Checker& ck) {
   rt.prefix_cache = true;
   rt.park_host_mb = 4;
 
+  {
+    ingine::model::RuntimeOptions bad_park = rt;
+    bad_park.park_mb = 512;
+    bool threw = false;
+    try {
+      ds::validate_deepseek_runtime_options(pack.config, bad_park);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    ck.expect(threw, "DeepSeek rejects device park_mb > 0 while allowing park_host_mb > 0");
+  }
   ds::DeepSeekHostBackend backend(std::move(pack), rt);
+  ck.expect(backend.capabilities().supports_host_park,
+            "DeepSeek capabilities advertises supports_host_park=true");
   ck.expect(backend.cache_stats().host_budget_bytes == (4ULL << 20), "host_budget_bytes == 4 MiB");
 
   // Commit session A on slot 0 and park it under tenantA namespace.
@@ -554,6 +567,19 @@ void test_deepseek_v1_messages_dsml_ignore_eos_and_c32(Checker& ck) {
     };
     return cli.Post("/v1/messages", hdrs, body.dump(), "application/json");
   };
+
+  // OpenAI/Anthropic callers declaring tools without a leading system message must still get DSML tool schemas.
+  {
+    const Json user_only = Json::array({{{"role", "user"}, {"content", "Check inventory."}}});
+    const Json tools = Json::array({{
+        {"type", "function"},
+        {"function", {{"name", "lookup_inventory"}, {"description", "Look up SKU"}, {"parameters", {{"type", "object"}}}}},
+    }});
+    const auto rendered = fmt.render(user_only, tools, {});
+    ck.expect(rendered.text.find("## Tools") != std::string::npos &&
+                  rendered.text.find("lookup_inventory") != std::string::npos,
+              "DeepSeekV4 ChatFormat::render emits DSML tool schemas even when no system message precedes user");
+  }
 
   const auto r1 = post_messages("sk-tenant-alpha", "Turn 1");
   const auto r2 = post_messages("sk-tenant-beta", "Turn 1");

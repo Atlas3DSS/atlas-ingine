@@ -592,7 +592,17 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   if (data_->kind == ChatFormatKind::DeepSeekV4) {
     Json ds_case = Json::object();
     ds_case["messages"] = context["messages"];
-    if (!context["tools"].is_null()) ds_case["tools"] = context["tools"];
+    if (!context["tools"].is_null()) {
+      ds_case["tools"] = context["tools"];
+      auto& ds_msgs = ds_case["messages"];
+      if (ds_msgs.is_array() && !ds_msgs.empty() && ds_msgs[0].is_object() &&
+          ds_msgs[0].value("role", std::string{}) != "system") {
+        Json with_sys = Json::array();
+        with_sys.push_back(Json{{"role", "system"}, {"content", ""}});
+        for (auto& m : ds_msgs) with_sys.push_back(std::move(m));
+        ds_msgs = std::move(with_sys);
+      }
+    }
     ds_case["thinking_mode"] = thinking_enabled ? "thinking" : "chat";
     if (thinking_enabled && !effort.is_null()) {
       if (effort.is_string()) {

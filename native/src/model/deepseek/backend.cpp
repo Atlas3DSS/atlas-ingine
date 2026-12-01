@@ -225,7 +225,7 @@ ingine::model::BackendCapabilities deepseek_capabilities(const DeepSeekV41Config
   caps.supports_continuous_batching = max_supported_batch > 1;
   caps.max_supported_batch = max_supported_batch > 0 ? max_supported_batch : 1;
   caps.supports_prefix_cache = true;
-  caps.supports_host_park = false;
+  caps.supports_host_park = true;
   caps.supports_weight_parking = false;
   caps.supports_tiered_residency = true;
   caps.supports_disk_checkpoint = false;
