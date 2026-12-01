@@ -1,0 +1,17 @@
+suite,task,condition,concurrency,verdict,designed_verdict,matches_designed_verdict,run_trust,exit_code,duration_ms,turns,tool_calls,input_tokens,output_tokens,checks_passed,checks_failed,checks_skipped,failure_category,run_id
+copy-message,copy-message,baseline,1,pass,pass,True,trusted,0,26064,4,3,64299,441,3,0,0,none,run_0ae6f8e5-6745-4bdc-becf-08e48ae59e42
+concurrency-smoke,copy-beta,baseline,3,pass,pass,True,trusted,0,83792,5,4,81036,542,3,0,0,none,run_12b649c8-719b-488c-b727-6e4f4821501a
+concurrency-smoke,copy-alpha,baseline,3,pass,pass,True,trusted,0,70311,4,3,64352,501,3,0,0,none,run_37b79d32-7de4-4d14-be5b-9e214a10e6c2
+concurrency-smoke,copy-gamma,baseline,3,pass,pass,True,trusted,0,90193,5,4,81075,556,3,0,0,none,run_5b7f39ff-59d5-49f0-9b75-18238908fcb1
+kitchen-sink,order-total,baseline,1,pass,pass,True,trusted,0,48908,4,3,65145,668,4,0,0,none,run_2a0d8fef-e601-4148-9173-adb528e60ef2
+kitchen-sink,order-total,with-skill,1,pass,pass,True,trusted,0,23512,4,3,55105,566,4,0,0,none,run_9b54e0cb-4a9b-48ce-b15b-dee875786a8d
+kitchen-sink,release-notes,baseline,1,fail,fail,True,trusted,0,144405,13,12,254727,2874,3,2,0,designed_baseline_missing_skill,run_46e7f584-66d3-4f74-b327-9029c2ef832f
+kitchen-sink,release-notes,with-skill,1,pass,pass,True,trusted,0,48266,8,6,100487,1750,5,0,0,none,run_46ae6692-b4b7-4582-b247-410b9330fa15
+kitchen-sink,fix-the-bug,baseline,1,pass,pass,True,trusted,0,26554,4,3,65085,382,7,0,0,none,run_c72e6901-485a-452c-8f83-073d45fdda91
+kitchen-sink,fix-the-bug,with-skill,1,pass,pass,True,trusted,0,22173,4,3,55273,342,7,0,0,none,run_bbac7457-d2c6-484b-b806-0a3702777d72
+kitchen-sink,oversized-report,baseline,1,incomplete,incomplete,True,trusted,0,41775,5,4,96831,819,1,0,2,designed_artifact_size_cap,run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed
+kitchen-sink,oversized-report,with-skill,1,incomplete,incomplete,True,trusted,0,29897,5,4,69044,719,1,0,2,designed_artifact_size_cap,run_c52d748c-26ee-4335-a53e-aaaf23a32f1c
+kitchen-sink,summarize-notes,baseline,1,unknown,unknown,True,trusted,0,29723,4,3,65805,833,3,1,0,advisory_verbosity_over_120_words,run_d6fceac0-d1d0-4148-83ef-c07f92c49870
+kitchen-sink,summarize-notes,with-skill,1,unknown,unknown,True,trusted,0,34861,5,4,71679,1214,3,1,0,advisory_verbosity_over_120_words,run_86f4c9a8-c23b-45cf-ac60-200fb3d84d8a
+local-api,local-api-basic,baseline,1,fail,pass,False,trusted,0,38570,5,4,82933,1146,4,1,0,thinking_budget_exhaustion_short_max_tokens,run_c32915e5-75a7-4926-b51f-0800841a1a28
+local-api,local-tool-calling-agent-loop,baseline,1,pass,pass,True,trusted,0,124822,7,6,145940,8306,5,0,0,none,run_59559b0e-0964-49dd-b0e8-aaf0f5346f04

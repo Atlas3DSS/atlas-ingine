@@ -1,0 +1,41 @@
+
+Hurdle
+
+
+  Readiness (shell environment)
+✓ Claude Code executable is available.
+✓ Anthropic · ANTHROPIC_API_KEY verified.
+
+  Plan         2 runs · 2 tasks · 1 condition
+  Agent        Claude Code · inkling-2-mini · medium effort
+  Runtime      Command-line configuration
+  Execution    Local
+  Store        Filesystem
+  Concurrency  1
+  Scoring      Code
+  Usage        Agent may be billed
+
+- Opening result store
+- Preparing evaluations
+- [1/2] local-api-basic · baseline · Claude Code · Evaluating
+- [1/2] local-api-basic · baseline · Claude Code · Finalizing results
+✗ [1/2] local-api-basic · baseline · Claude Code · fail  38s
+  ✓ completed
+  ✓ completion
+  ✓ model-matches-ingine
+  ✗ completion-shape  The saved completion includes a non-empty reply and positive prompt/completion/total token usage.
+  ✓ reply-reports-tokens
+- [2/2] local-tool-calling-agent-loop · baseline · Claude Code · Evaluating
+- [2/2] local-tool-calling-agent-loop · baseline · Claude Code · Finalizing results
+✓ [2/2] local-tool-calling-agent-loop · baseline · Claude Code · pass  125s
+  ✓ completed
+  ✓ tool-loop-results
+  ✓ artifact-schema
+  ✓ model-is-inkling
+  ✓ two-turn-finish-reasons
+
+  Result    Needs attention
+  Runs      1 passed · 1 failed
+  Checks    9 passed · 1 failed
+  Results   /tmp/hurdle_1652/store_local_api
+

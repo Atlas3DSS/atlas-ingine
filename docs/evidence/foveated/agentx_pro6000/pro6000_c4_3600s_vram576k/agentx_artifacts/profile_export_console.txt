@@ -1,0 +1,157 @@
+
+
+                                                       NVIDIA AIPerf | Error Summary                                                        
+┏━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━┓
+┃ Code ┃                        Type ┃ Message                                                                                     ┃ Count ┃
+┡━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━┩
+│  N/A │ InvalidInferenceResultError │ InvalidInferenceResultError('Invalid inference result: No responses with actual content     │     4 │
+│      │                             │ were received from the server (only usage/metadata, null/empty data, or [DONE] markers)')   │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 591652 tokens +    │     1 │
+│      │                             │ 660 max output tokens requires ~5.87 GiB host RAM (474.4% > 80% of 1.24 GiB available host  │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 593322 tokens +    │     1 │
+│      │                             │ 352 max output tokens requires ~5.88 GiB host RAM (482.2% > 80% of 1.22 GiB available host  │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 595182 tokens +    │     1 │
+│      │                             │ 1658 max output tokens requires ~5.91 GiB host RAM (492.3% > 80% of 1.20 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 597108 tokens +    │     1 │
+│      │                             │ 2460 max output tokens requires ~5.94 GiB host RAM (502.6% > 80% of 1.18 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 599097 tokens +    │     1 │
+│      │                             │ 1269 max output tokens requires ~5.95 GiB host RAM (510.7% > 80% of 1.16 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 600704 tokens +    │     1 │
+│      │                             │ 1372 max output tokens requires ~5.96 GiB host RAM (519.8% > 80% of 1.15 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 602374 tokens +    │     1 │
+│      │                             │ 4578 max output tokens requires ~6.01 GiB host RAM (534.9% > 80% of 1.12 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 605255 tokens +    │     1 │
+│      │                             │ 2166 max output tokens requires ~6.01 GiB host RAM (544.8% > 80% of 1.10 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 607819 tokens +    │     1 │
+│      │                             │ 8311 max output tokens requires ~6.10 GiB host RAM (562.3% > 80% of 1.08 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 610702 tokens +    │     1 │
+│      │                             │ 4851 max output tokens requires ~6.09 GiB host RAM (572.3% > 80% of 1.06 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 615438 tokens +    │     1 │
+│      │                             │ 4004 max output tokens requires ~6.13 GiB host RAM (604.9% > 80% of 1.01 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 616980 tokens +    │     1 │
+│      │                             │ 1910 max output tokens requires ~6.12 GiB host RAM (616.9% > 80% of 0.99 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 618653 tokens +    │     1 │
+│      │                             │ 2194 max output tokens requires ~6.14 GiB host RAM (631.6% > 80% of 0.97 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 621218 tokens +    │     1 │
+│      │                             │ 334 max output tokens requires ~6.15 GiB host RAM (644.4% > 80% of 0.95 GiB available host  │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+│  400 │                 Bad Request │ {"error":{"message":"refusing elastic-arm3 upfront before OOM: prompt of 624995 tokens +    │     1 │
+│      │                             │ 4450 max output tokens requires ~6.22 GiB host RAM (666.5% > 80% of 0.93 GiB available host │       │
+│      │                             │ RAM); shorten the prompt/max_tokens, free host RAM, or pass --strict-dense for dense-only   │       │
+│      │                             │ cap 589824","type":"invalid_request_error","param":"messages","code":400}}                  │       │
+└──────┴─────────────────────────────┴─────────────────────────────────────────────────────────────────────────────────────────────┴───────┘
+
+
+                                                NVIDIA AIPerf | LLM Metrics: Effective                                                
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━┓
+┃                                    Metric ┃        avg ┃  min ┃          max ┃          p99 ┃        p90 ┃        p50 ┃        std ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━┩
+│          Effective Concurrency (requests) │       1.70 │ 0.00 │         7.00 │         6.00 │       4.00 │       1.00 │       1.49 │
+│  Effective Decode Throughput (tokens/sec) │     156.97 │ 0.00 │    14,486.30 │       524.78 │     384.07 │     159.09 │     178.33 │
+│ Effective Prefill Throughput (tokens/sec) │  21,331.86 │ 0.00 │ 1,764,092.10 │   445,436.23 │  32,973.23 │   2,590.55 │  88,806.24 │
+│   Effective Decode Concurrency (requests) │       0.55 │ 0.00 │         1.00 │         1.00 │       1.00 │       1.00 │       0.50 │
+│  Effective Prefill Concurrency (requests) │       1.11 │ 0.00 │         7.00 │         6.00 │       3.00 │       1.00 │       1.41 │
+│   Effective Total Throughput (tokens/sec) │  21,488.83 │ 0.00 │ 1,764,092.10 │   445,436.23 │  32,973.23 │   2,783.78 │  88,793.30 │
+│      Effective Decode Throughput Per User │     156.97 │ 0.00 │    14,486.30 │       524.78 │     384.07 │     159.09 │     178.33 │
+│                         (tokens/sec/user) │            │      │              │              │            │            │            │
+│     Effective Prefill Throughput Per User │  17,636.33 │ 0.00 │ 1,764,092.10 │   440,241.69 │  16,460.49 │   1,525.86 │  87,435.99 │
+│                         (tokens/sec/user) │            │      │              │              │            │            │            │
+│                 Tokens In Flight (tokens) │ 370,413.93 │ 0.00 │ 1,249,028.00 │ 1,242,061.00 │ 851,400.64 │ 312,643.32 │ 342,556.40 │
+│         Effective Latency (CO-aware) (ms) │  12,667.01 │ 5.29 │    94,794.16 │    82,958.92 │  34,563.80 │   4,169.62 │  18,749.82 │
+└───────────────────────────────────────────┴────────────┴──────┴──────────────┴──────────────┴────────────┴────────────┴────────────┘
+                                              NVIDIA AIPerf | LLM Metrics: Active                                               
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━┓
+┃                                 Metric ┃       avg ┃    min ┃          max ┃        p99 ┃       p90 ┃       p50 ┃        std ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━┩
+│  Active Decode Throughput (tokens/sec) │    284.77 │   0.00 │    14,486.30 │     619.43 │    424.37 │    257.42 │     145.94 │
+│ Active Prefill Throughput (tokens/sec) │ 39,477.31 │ 800.14 │ 1,764,092.10 │ 700,191.61 │ 60,420.52 │ 11,415.03 │ 117,807.99 │
+│      Active Decode Throughput Per User │    284.77 │   0.00 │    14,486.30 │     619.43 │    424.37 │    257.42 │     145.94 │
+│                      (tokens/sec/user) │           │        │              │            │           │           │            │
+│     Active Prefill Throughput Per User │ 32,638.27 │ 800.14 │ 1,764,092.10 │ 675,632.37 │ 49,333.33 │  6,391.59 │ 116,869.59 │
+│                      (tokens/sec/user) │           │        │              │            │           │           │            │
+│   Active Total Throughput (tokens/sec) │ 27,924.31 │   0.00 │ 1,764,092.10 │ 634,376.82 │ 42,482.31 │  7,130.53 │ 100,328.06 │
+└────────────────────────────────────────┴───────────┴────────┴──────────────┴────────────┴───────────┴───────────┴────────────┘
+                                                 NVIDIA AIPerf | LLM Metrics: Usage                                                 
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━┓
+┃                                  Metric ┃           avg ┃    min ┃        max ┃        p99 ┃        p90 ┃       p50 ┃        std ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━┩
+│            Usage Prompt Tokens (tokens) │    165,863.42 │ 474.00 │ 584,995.00 │ 576,001.60 │ 489,425.80 │ 94,224.00 │ 163,725.02 │
+│ Usage Prompt Cache Read Tokens (tokens) │    153,877.28 │   0.00 │ 582,112.00 │ 573,817.62 │ 487,729.60 │ 82,751.00 │ 166,051.23 │
+│        Usage Completion Tokens (tokens) │      1,221.52 │   6.00 │  26,571.00 │   9,785.06 │   3,809.80 │    306.00 │   2,306.53 │
+│             Usage Total Tokens (tokens) │    167,084.94 │ 498.00 │ 587,529.00 │ 577,553.46 │ 491,796.20 │ 96,179.00 │ 164,302.22 │
+│      Total Usage Prompt Tokens (tokens) │ 76,794,764.00 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│    Total Usage Prompt Cache Read Tokens │ 71,245,181.00 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│                                (tokens) │               │        │            │            │            │           │            │
+│       Overall Usage Prompt Cache Read % │         92.77 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│                                     (%) │               │        │            │            │            │           │            │
+│  Total Usage Completion Tokens (tokens) │    565,565.00 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│       Total Usage Total Tokens (tokens) │ 77,360,329.00 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+└─────────────────────────────────────────┴───────────────┴────────┴────────────┴────────────┴────────────┴───────────┴────────────┘
+                                                        NVIDIA AIPerf | LLM Metrics                                                         
+┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━━┳━━━━━━━━━━━┳━━━━━━━━━━━━┓
+┃                                             Metric ┃        avg ┃    min ┃        max ┃        p99 ┃        p90 ┃       p50 ┃        std ┃
+┡━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━━╇━━━━━━━━━━━╇━━━━━━━━━━━━┩
+│                           Time to First Token (ms) │   8,652.89 │  53.40 │  91,400.33 │  76,551.81 │  27,104.99 │  1,071.66 │  16,777.50 │
+│                          Time to Second Token (ms) │       7.17 │   3.94 │      18.00 │      13.41 │      10.70 │      6.45 │       2.08 │
+│                    Time to First Output Token (ms) │   9,369.91 │  76.55 │  91,400.33 │  75,562.13 │  29,381.22 │  2,201.62 │  17,150.37 │
+│                               Request Latency (ms) │  12,904.23 │ 117.15 │  94,789.55 │  83,067.10 │  35,131.68 │  4,508.88 │  18,818.23 │
+│                               Decode Duration (ms) │   4,251.35 │  14.37 │  78,221.77 │  33,692.33 │  12,959.42 │    947.48 │   8,101.18 │
+│                          Full Decode Duration (ms) │   4,286.07 │  15.25 │  78,222.45 │  33,693.08 │  12,960.19 │    966.52 │   8,117.97 │
+│                           Inter Token Latency (ms) │       3.28 │   0.56 │       6.30 │       5.47 │       4.70 │      3.06 │       0.86 │
+│                  Full-Response Inter Token Latency │       3.30 │   1.77 │       6.30 │       5.48 │       4.71 │      3.07 │       0.83 │
+│                                               (ms) │            │        │            │            │            │           │            │
+│                   Output Token Throughput Per User │     328.72 │ 158.76 │   1,782.03 │     535.78 │     402.00 │    326.39 │     123.94 │
+│                                  (tokens/sec/user) │            │        │            │            │            │           │            │
+│      E2E Output Token Throughput (tokens/sec/user) │     161.12 │   0.31 │     458.47 │     396.07 │     311.42 │    166.81 │     111.16 │
+│     Full-Response Output Token Throughput Per User │     320.15 │ 158.75 │     564.09 │     497.38 │     401.20 │    325.91 │      71.18 │
+│                                  (tokens/sec/user) │            │        │            │            │            │           │            │
+│                    Output Sequence Length (tokens) │   1,221.52 │   6.00 │  26,571.00 │   9,785.06 │   3,809.80 │    306.00 │   2,306.53 │
+│                     Input Sequence Length (tokens) │ 165,863.42 │ 474.00 │ 584,995.00 │ 576,001.60 │ 489,425.80 │ 94,224.00 │ 163,725.02 │
+│               Output Token Throughput (tokens/sec) │     157.10 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│                Input Token Throughput (tokens/sec) │  21,331.86 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│                  Request Throughput (requests/sec) │       0.13 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│               Completed Requests (Success + Error) │     482.00 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│                                         (requests) │            │        │            │            │            │           │            │
+│                             Request Error Rate (%) │       3.94 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│                           Request Count (requests) │     463.00 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+│               Time to First Token (error-adjusted) │        N/A │  53.40 │        N/A │        N/A │  40,471.93 │  1,225.59 │        N/A │
+│                                               (ms) │            │        │            │            │            │           │            │
+│                   Request Latency (error-adjusted) │        N/A │ 117.15 │        N/A │        N/A │  51,767.20 │  4,941.01 │        N/A │
+│                                               (ms) │            │        │            │            │            │           │            │
+│              Full Decode Duration (error-adjusted) │        N/A │  15.25 │        N/A │        N/A │  18,325.59 │  1,046.06 │        N/A │
+│                                               (ms) │            │        │            │            │            │           │            │
+│                   Decode Duration (error-adjusted) │        N/A │  14.37 │        N/A │        N/A │  18,218.74 │  1,043.91 │        N/A │
+│                                               (ms) │            │        │            │            │            │           │            │
+│ Full-Response Inter Token Latency (error-adjusted) │        N/A │   1.77 │        N/A │        N/A │       4.94 │      3.09 │        N/A │
+│                                               (ms) │            │        │            │            │            │           │            │
+│               Inter Token Latency (error-adjusted) │        N/A │   0.56 │        N/A │        N/A │       4.94 │      3.08 │        N/A │
+│                                               (ms) │            │        │            │            │            │           │            │
+│                   Theoretical Prefix Cache Hit (%) │      97.62 │    N/A │        N/A │        N/A │        N/A │       N/A │        N/A │
+└────────────────────────────────────────────────────┴────────────┴────────┴────────────┴────────────┴────────────┴───────────┴────────────┘

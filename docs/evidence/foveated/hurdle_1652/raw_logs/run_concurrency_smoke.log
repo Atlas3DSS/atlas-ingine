@@ -1,0 +1,45 @@
+
+Hurdle
+
+
+  Readiness (shell environment)
+✓ Claude Code executable is available.
+✓ Anthropic · ANTHROPIC_API_KEY verified.
+
+  Plan         3 runs · 3 tasks · 1 condition
+  Agent        Claude Code · inkling-2-mini · medium effort
+  Runtime      Command-line configuration
+  Execution    Local
+  Store        Filesystem
+  Concurrency  3
+  Scoring      Code
+  Usage        Agent may be billed
+
+- Opening result store
+- Preparing evaluations
+- [1/3] copy-alpha · baseline · Claude Code · Evaluating
+- 2 active · 0/3 done · 2 Evaluating
+- 3 active · 0/3 done · 3 Evaluating
+- 3 active · 0/3 done · 1 Finalizing results · 2 Evaluating
+✓ [1/3] copy-alpha · baseline · Claude Code · pass  70s
+  ✓ completed
+  ✓ answer
+  ✓ exact-copy
+- 2 active · 1/3 done · 2 Evaluating
+- 2 active · 1/3 done · 1 Finalizing results · 1 Evaluating
+✓ [2/3] copy-beta · baseline · Claude Code · pass  84s
+  ✓ completed
+  ✓ answer
+  ✓ exact-copy
+- [3/3] copy-gamma · baseline · Claude Code · Evaluating
+- [3/3] copy-gamma · baseline · Claude Code · Finalizing results
+✓ [3/3] copy-gamma · baseline · Claude Code · pass  90s
+  ✓ completed
+  ✓ answer
+  ✓ exact-copy
+
+  Result    Passed
+  Runs      3 passed
+  Checks    9 passed
+  Results   /tmp/hurdle_1652/store_concurrency_smoke
+

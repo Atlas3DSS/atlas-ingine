@@ -1,0 +1,90 @@
+{
+  "arm": "arm1_topk128",
+  "suite": "64k_elastic",
+  "length": "64k",
+  "started_utc": "2026-12-01T00:06:13.697561+00:00",
+  "finished_utc": "2026-12-01T00:43:46.983703+00:00",
+  "model": "inkling-2-mini-abliterated",
+  "setup": {
+    "babilong_repo": "https://github.com/booydar/babilong",
+    "babilong_commit": "7a6efee29f5cac03c3c410e6799c80fd2ffe3610",
+    "hf_dataset": "RMT-team/babilong"
+  },
+  "total_samples": 92,
+  "total_correct": 63,
+  "overall_accuracy_pct": 68.48,
+  "total_errors": 0,
+  "avg_latency_s": 24.42,
+  "by_task": {
+    "qa1": {
+      "n": 20,
+      "correct": 16,
+      "accuracy_pct": 80.0,
+      "errors": 0,
+      "avg_latency_s": 24.42,
+      "avg_prompt_tokens": 67353.9,
+      "hop1_correct": 10,
+      "hop1_accuracy_pct": 50.0,
+      "rescues": 7,
+      "regressions": 1,
+      "net_delta": 6
+    },
+    "qa2": {
+      "n": 22,
+      "correct": 12,
+      "accuracy_pct": 54.55,
+      "errors": 0,
+      "avg_latency_s": 24.86,
+      "avg_prompt_tokens": 67350.3,
+      "hop1_correct": 8,
+      "hop1_accuracy_pct": 36.36,
+      "rescues": 6,
+      "regressions": 2,
+      "net_delta": 4
+    },
+    "qa3": {
+      "n": 19,
+      "correct": 6,
+      "accuracy_pct": 31.58,
+      "errors": 0,
+      "avg_latency_s": 24.54,
+      "avg_prompt_tokens": 67181.2,
+      "hop1_correct": 6,
+      "hop1_accuracy_pct": 31.58,
+      "rescues": 3,
+      "regressions": 3,
+      "net_delta": 0
+    },
+    "qa4": {
+      "n": 16,
+      "correct": 15,
+      "accuracy_pct": 93.75,
+      "errors": 0,
+      "avg_latency_s": 23.94,
+      "avg_prompt_tokens": 66706.2,
+      "hop1_correct": 9,
+      "hop1_accuracy_pct": 56.25,
+      "rescues": 6,
+      "regressions": 0,
+      "net_delta": 6
+    },
+    "qa5": {
+      "n": 15,
+      "correct": 14,
+      "accuracy_pct": 93.33,
+      "errors": 0,
+      "avg_latency_s": 24.13,
+      "avg_prompt_tokens": 66985.1,
+      "hop1_correct": 12,
+      "hop1_accuracy_pct": 80.0,
+      "rescues": 2,
+      "regressions": 0,
+      "net_delta": 2
+    }
+  },
+  "hop1_total_correct": 45,
+  "hop1_overall_accuracy_pct": 48.91,
+  "total_rescues": 24,
+  "total_regressions": 6,
+  "net_delta": 18
+}

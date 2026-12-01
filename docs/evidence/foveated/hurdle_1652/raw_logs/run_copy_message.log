@@ -1,0 +1,31 @@
+
+Hurdle
+
+
+  Readiness (shell environment)
+✓ Claude Code executable is available.
+✓ Anthropic · ANTHROPIC_API_KEY verified.
+
+  Plan         1 run · 1 task · 1 condition
+  Agent        Claude Code · inkling-2-mini · medium effort
+  Runtime      Command-line configuration
+  Execution    Local
+  Store        Filesystem
+  Concurrency  1
+  Scoring      Code
+  Usage        Agent may be billed
+
+- Opening result store
+- Preparing evaluations
+- [1/1] copy-message · baseline · Claude Code · Evaluating
+- [1/1] copy-message · baseline · Claude Code · Finalizing results
+✓ [1/1] copy-message · baseline · Claude Code · pass  26s
+  ✓ completed
+  ✓ answer
+  ✓ exact-copy
+
+  Result    Passed
+  Runs      1 passed
+  Checks    3 passed
+  Results   /tmp/hurdle_1652/store_copy_message
+

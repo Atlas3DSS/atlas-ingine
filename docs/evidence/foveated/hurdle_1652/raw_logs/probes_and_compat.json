@@ -1,0 +1,124 @@
+{
+  "probe_a_together_reasoning_disabled_max32": {
+    "http_status": 200,
+    "response": {
+      "id": "chatcmpl-2bdea06d8b5e5754bfa01483c152bfc4",
+      "object": "chat.completion",
+      "created": 1796084602,
+      "model": "inkling-2-mini",
+      "kv_mode": "dense",
+      "kv_cache_mode": "per_pass",
+      "loop_passes": 3,
+      "system_fingerprint": null,
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "The user asks: \"In one short sentence, explain what an agent evaluation checks.\" Need answer concise. Need understand concept. Agent evaluation likely",
+            "refusal": null
+          },
+          "logprobs": null,
+          "finish_reason": "length"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 32,
+        "total_tokens": 59,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    }
+  },
+  "probe_b_ingine_enable_thinking_false_max32": {
+    "http_status": 200,
+    "response": {
+      "id": "chatcmpl-a7949809161f77cf5411187eb0cf148d",
+      "object": "chat.completion",
+      "created": 1796084602,
+      "model": "inkling-2-mini",
+      "kv_mode": "dense",
+      "kv_cache_mode": "per_pass",
+      "loop_passes": 3,
+      "system_fingerprint": null,
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "An agent evaluation checks whether an AI agent performs tasks accurately, reliably, and safely according to defined goals and constraints.",
+            "reasoning_content": null,
+            "refusal": null
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 26,
+        "total_tokens": 53,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        }
+      }
+    }
+  },
+  "probe_c_chat_template_kwargs_max32": {
+    "http_status": 200,
+    "response": {
+      "id": "chatcmpl-8fc7f7698173904c8989284267697b6d",
+      "object": "chat.completion",
+      "created": 1796084603,
+      "model": "inkling-2-mini",
+      "kv_mode": "dense",
+      "kv_cache_mode": "per_pass",
+      "loop_passes": 3,
+      "system_fingerprint": null,
+      "choices": [
+        {
+          "index": 0,
+          "message": {
+            "role": "assistant",
+            "content": "An agent evaluation checks whether an AI agent performs tasks accurately, reliably, and safely according to defined goals and constraints.",
+            "reasoning_content": null,
+            "refusal": null
+          },
+          "logprobs": null,
+          "finish_reason": "stop"
+        }
+      ],
+      "usage": {
+        "prompt_tokens": 27,
+        "completion_tokens": 26,
+        "total_tokens": 53,
+        "prompt_tokens_details": {
+          "cached_tokens": 27
+        }
+      }
+    }
+  },
+  "direct_claude_code_2_1_333_error_without_shim": {
+    "cli_version": "2.1.333 (Claude Code)",
+    "http_status": 400,
+    "error": "API Error: 400 messages[1].role must be 'user' or 'assistant'",
+    "root_cause": "Claude Code 2.1.333 sends inline role='system' messages inside messages[] on POST /v1/messages?beta=true; ingine-serve native/src/serve/anthropic.cpp:112 strictly requires role in {'user','assistant'}."
+  },
+  "direct_codex_0_172_0_error": {
+    "cli_version": "codex-cli 0.172.0",
+    "error": "Error loading config.toml: `wire_api = \"chat\"` is no longer supported. How to fix: set `wire_api = \"responses\"` in your provider config.",
+    "root_cause": "Codex 0.172.0 removed chat/completions wire_api and requires OpenAI Responses API (/v1/responses), which ingine-serve does not implement."
+  },
+  "upstream_hurdle_0_5_0_local_endpoint_gaps": {
+    "hurdle_version": "0.5.0",
+    "git_commit": "acd0e7a59de153008021ab35ed83d65b99f34a13",
+    "gaps": [
+      "harness/lib/agent-adapters/claude-code.mjs:13-24 ALLOWED_ENVIRONMENT_NAMES omits ANTHROPIC_BASE_URL (strips custom local Anthropic endpoint).",
+      "harness/lib/agent-adapters/codex.mjs:6-33,234 strips OPENAI_BASE_URL and passes --ignore-user-config.",
+      "harness/lib/agent-readiness.mjs:66-97 hardcodes https://api.anthropic.com/v1/models?limit=1, https://api.openai.com/v1/models, and https://api.together.ai/v1/models."
+    ]
+  }
+}

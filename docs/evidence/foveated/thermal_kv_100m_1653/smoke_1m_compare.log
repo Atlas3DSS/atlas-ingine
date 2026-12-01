@@ -1,0 +1,17 @@
+SMOKE_1M_64K: pass=24/24 pf_s=109.4 (9144 tok/s) cmp_s=37.3 spilled=3666 (8.06 GiB) stat=8649179136 crc_fail=0 vram=19.44G state=1.270G rss=6.54G dec_tps=235.9 est_100m_hr=4.07h
+pos_precision_100m: {'pos_a': 100000000, 'pos_b': 100000001, 'ring_kpos_a': 100000000, 'ring_kpos_b': 100000001, 'kpos_delta': 1, 'kpos_distinct_ok': True, 'logits_a_finite': True, 'logits_b_finite': True, 'logits_distinct': True}
+[2026-12-01T00:24:07+00:00] Running 1M speed+accuracy check at 16K/8K (prefill_chunk=3072)...
+eval_thermal_kv_1021 on main runs Arm3_Thermal_Ledger_DeepMetal only. Not run here (not available on main; use branch repro/thermal-kv-20m-nvme):
+  - repulsor_fit: residual and KV-space Repulsor basis fit, matched random control bases, basin_repulsion_cutoff, dead-end fit split pass
+  - pre_score_gates.gate_a_anticart_disabled_vs_stock: AntiCart(beta = 0) vs stock bitwise gate
+  - arms: C0_DenseReference, Arm1_FIFO, Arm2_H2O_SnapKV, Arm4_Full_Thermal_Repulsor, Arm4_MatchedRandomControl, B1_HostOffload_FIFO_Centroid, B1b_Thermal_DeepMetal_NoLedger, B2_TextChunk_BM25_RAG
+  - baton_handoff: live RotationalBaton recipient handoff at 1M / 5M
+  - causal_replay, straddle_causal_replay, v4_scorer_compare, b300_capacity_ladder: diagnostic replay modes, OasisKV / soft-query scorer comparison, B300 allocation ladder
+  - retrieval: OasisKV Eq.3 radius term, soft-query pool, relative bridge knee, repulsor penalty
+  Position precision above 2^24 verified on GPU (FP64 tau; 2^24 & 28M kpos delta=1, finite & distinct logits)
+== Running Arm3_Thermal_Ledger_DeepMetal (elapsed=20.0s) ==
+  [Arm3_Thermal_Ledger_DeepMetal] Tier-3 NVMe cold-page spill ENABLED: file=/workspace/smoke_1m_16k_spill.bin ram_q4_cap_gib=0 host_ram_cap_gib=96
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 1000000 reached (slot=0, active=12864, parked=3822, ledger=30, compactions=107, pf=88.4s, cmp=26.9s)
+  [Arm3_Thermal_Ledger_DeepMetal] Scale 1000000 standalone decode (128 tok, active=12864->14912, finite=true): 263.12 tok/s (3.80 ms/tok)
+eval_thermal_kv_1021 FINISHED status=complete (155.8s) -> /workspace/out/smoke_1m_16k_eval.json
+SMOKE_1M_16K: pass=22/24 pf_s=88.4 (11316 tok/s) cmp_s=26.9 spilled=3822 (8.40 GiB) stat=9017229312 crc_fail=0 vram=18.69G state=0.520G rss=2.55G dec_tps=263.1 est_100m_hr=3.20h

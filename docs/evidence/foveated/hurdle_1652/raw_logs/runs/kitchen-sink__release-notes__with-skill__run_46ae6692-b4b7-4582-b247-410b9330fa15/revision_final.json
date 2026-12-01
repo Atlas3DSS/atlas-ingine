@@ -1,0 +1,419 @@
+{
+  "schemaVersion": 3,
+  "id": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+  "snapshot": {
+    "schemaVersion": 2,
+    "manifestSchemaVersion": 2,
+    "target": {
+      "id": "v1-suite",
+      "displayName": "Hurdle Suite",
+      "egress": {
+        "relevantHosts": [],
+        "selectedFields": []
+      }
+    },
+    "task": {
+      "id": "release-notes",
+      "prompt": "Write `RELEASE_NOTES.md` for Hurdle 2.4.0 from the changes listed in\n`fixtures/changes.txt`.\n\nFollow the house style for release notes.\n",
+      "fixtures": [
+        {
+          "source": "tasks/release-notes/fixtures/changes.txt",
+          "workspacePath": "fixtures/changes.txt",
+          "sizeBytes": 203,
+          "sha256": "sha256:69880eba3195855e1f0cab6ecb613d1e97693e37e664a49d55a7bcc772a54a9b"
+        }
+      ],
+      "outputArtifacts": [
+        {
+          "path": "RELEASE_NOTES.md",
+          "kind": "text",
+          "maxBytes": 8192,
+          "required": true
+        }
+      ],
+      "credentialRequirements": [],
+      "credentialDefinitions": [],
+      "executionRequirements": [],
+      "observationOnly": false,
+      "judge": null
+    },
+    "condition": {
+      "id": "with-skill",
+      "definition": {
+        "displayName": "with-skill",
+        "resources": {
+          "skills": [
+            {
+              "name": "house-style",
+              "sourceDirectory": "skills/house-style",
+              "files": [
+                {
+                  "path": "skills/house-style/SKILL.md",
+                  "relativePath": "SKILL.md",
+                  "sizeBytes": 708,
+                  "sha256": "sha256:c0c618483bb5410116bf61da0c6198a29e67aa11f9278cfedf1cf709e181e7f1"
+                }
+              ]
+            }
+          ],
+          "mcpServers": []
+        },
+        "executionRequirements": [
+          "agent.selected-context"
+        ]
+      }
+    },
+    "behavior": {
+      "deterministicEvaluator": {
+        "entryPath": "evaluators/release-notes.mjs",
+        "modules": {
+          "evaluators/release-notes-checks.mjs": "sha256:f94c449f8d9a7c40032ff1238925dbed142ee79a996aec436e5c616f063441ea",
+          "evaluators/release-notes.mjs": "sha256:043d8be558bd508369d42c6a4f635bdde6c4ba783870c66a2b30aa732033ffb2",
+          "evaluators/runtime.mjs": "sha256:5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+          "hurdle-authoring.mjs": "sha256:1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa"
+        }
+      }
+    },
+    "agent": {
+      "adapterId": "claude-code",
+      "requestedModel": "inkling-2-mini",
+      "settings": {
+        "effort": "medium"
+      }
+    },
+    "environment": {
+      "environmentId": "local",
+      "settings": {}
+    },
+    "evaluation": {
+      "taskKind": "scored",
+      "deterministicEvaluator": "evaluators/release-notes.mjs",
+      "authority": {
+        "schemaVersion": 1,
+        "id": "v1-code",
+        "kind": "deterministic-primary",
+        "checkPolicy": {
+          "defaultRule": "authored",
+          "rules": [],
+          "unmatchedRule": "invalidate-evaluator-output"
+        },
+        "judge": {
+          "availability": "disabled"
+        }
+      }
+    }
+  },
+  "snapshotFingerprint": "sha256:286e2e1f55326ba6919aa13c708c518948868bd29b20476989740382c87184f0",
+  "experimentVersion": "ingine-inkling2mini-v100-kitchen-sink",
+  "invocation": {
+    "groupId": "group_e6cd32c0-6beb-4efc-91cc-df0001176099",
+    "ordinal": 4,
+    "total": 10,
+    "repeatOrdinal": 1,
+    "repeatTotal": 1,
+    "retryPolicy": {
+      "kind": "fixed-execution-failures-v1",
+      "maxRetries": 0,
+      "retryableIssueCodes": [
+        "environment.spawn-failed",
+        "environment.timed-out",
+        "environment.nonzero-exit"
+      ],
+      "blockingIssueCodes": [
+        "environment.not-quiescent",
+        "environment.dispose-failed"
+      ]
+    },
+    "attemptOrdinal": 1,
+    "rootRunId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+    "retryOf": null,
+    "retryTrigger": null
+  },
+  "createdAt": "2026-12-01T00:13:39.053Z",
+  "revision": 2,
+  "state": "complete",
+  "headline": {
+    "verdict": "pass",
+    "verdictReasons": [
+      {
+        "code": "deterministic.effective.required-pass",
+        "summary": "All checks required by the selected authority profile passed.",
+        "evidenceRefs": []
+      }
+    ],
+    "decidedBy": "effective-deterministic"
+  },
+  "verdict": "pass",
+  "verdictReasons": [
+    {
+      "code": "deterministic.effective.required-pass",
+      "summary": "All checks required by the selected authority profile passed.",
+      "evidenceRefs": []
+    }
+  ],
+  "runTrust": {
+    "schemaVersion": 1,
+    "status": "trusted",
+    "reasons": []
+  },
+  "deterministic": {
+    "evaluatorStatus": "complete",
+    "baseline": {
+      "verdict": "pass",
+      "verdictReasons": [
+        {
+          "code": "deterministic.baseline.required-pass",
+          "summary": "All evaluator-authored required checks passed.",
+          "evidenceRefs": []
+        }
+      ]
+    },
+    "effective": {
+      "verdict": "pass",
+      "verdictReasons": [
+        {
+          "code": "deterministic.effective.required-pass",
+          "summary": "All checks required by the selected authority profile passed.",
+          "evidenceRefs": []
+        }
+      ]
+    }
+  },
+  "checks": [
+    {
+      "id": "completed",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The Agent completed successfully.",
+      "evidenceRefs": [
+        "sha256:137f502c76fbf707b59ce3df4409ed8fc0268c66edba245c867b6203988b5f7c"
+      ]
+    },
+    {
+      "id": "notes",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The expected artifact was captured.",
+      "evidenceRefs": [
+        "sha256:21ea09f7278b7fb8d8581cea21ba02e722724cc5b463aa080f77511c0b28f1fb"
+      ]
+    },
+    {
+      "id": "codename-title",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The first line must be the house title: # Hurdle 2.4.0 (Kestrel).",
+      "evidenceRefs": []
+    },
+    {
+      "id": "crew-sign-off",
+      "authoredAuthority": "required",
+      "effectiveAuthority": "required",
+      "outcome": "pass",
+      "summary": "The last line must be the house sign-off: Shipped by the Hurdle crew.",
+      "evidenceRefs": []
+    },
+    {
+      "id": "grouped-changes",
+      "authoredAuthority": "advisory",
+      "effectiveAuthority": "advisory",
+      "outcome": "pass",
+      "summary": "Changes should be grouped under Added, Fixed and Changed headings.",
+      "evidenceRefs": []
+    }
+  ],
+  "judgeStatus": "not_requested",
+  "judge": null,
+  "startedAt": "2026-12-01T00:13:39.058Z",
+  "completedAt": "2026-12-01T00:14:27.694Z",
+  "execution": {
+    "adapterId": "claude-code",
+    "environmentId": "local",
+    "requestedModel": "inkling-2-mini",
+    "observedModel": null,
+    "sessionId": "8e45f531-7790-4e44-b9ed-817121432c26",
+    "exitCode": 0,
+    "signal": null,
+    "timedOut": false,
+    "startedAt": "2026-12-01T00:13:39.272Z",
+    "endedAt": "2026-12-01T00:14:27.538Z",
+    "durationMs": 48266
+  },
+  "metrics": {
+    "common": {
+      "inputTokens": 100487,
+      "outputTokens": 1750,
+      "reportedCostUsd": 0.43694799999999995,
+      "turns": 8,
+      "toolCalls": 6
+    },
+    "adapters": {
+      "claude-code": {
+        "subtype": "success",
+        "isError": false,
+        "cacheReadInputTokens": 0,
+        "cacheCreationInputTokens": 0,
+        "toolVersions": {
+          "runner": "2.1.333",
+          "node": "26.12.1",
+          "python": "3.12.3",
+          "pip": "24.0"
+        }
+      }
+    },
+    "targets": {
+      "v1-suite": {}
+    }
+  },
+  "integrityIssues": [],
+  "evidence": {
+    "transcript": {
+      "runId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+      "key": "137f502c76fbf707b59ce3df4409ed8fc0268c66edba245c867b6203988b5f7c",
+      "mediaType": "application/x-ndjson",
+      "sizeBytes": 87864,
+      "sha256": "sha256:137f502c76fbf707b59ce3df4409ed8fc0268c66edba245c867b6203988b5f7c",
+      "provenance": "controller_observed_parent_pipe",
+      "authority": "controller",
+      "producer": "agent",
+      "lifecyclePhase": "execute",
+      "capturedAt": "2026-12-01T00:14:27.538Z",
+      "trust": "controller_observed",
+      "availability": "available"
+    },
+    "stderr": {
+      "runId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+      "key": "b39553bd4a757e748fd77a70c17415888fe9588c69c164ed8b183ca381dd7656",
+      "mediaType": "text/plain; charset=utf-8",
+      "sizeBytes": 81,
+      "sha256": "sha256:b39553bd4a757e748fd77a70c17415888fe9588c69c164ed8b183ca381dd7656",
+      "provenance": "controller_observed_parent_pipe",
+      "authority": "controller",
+      "producer": "agent",
+      "lifecyclePhase": "execute",
+      "capturedAt": "2026-12-01T00:14:27.538Z",
+      "trust": "controller_observed",
+      "availability": "available"
+    },
+    "structured": [
+      {
+        "runId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+        "key": "043d8be558bd508369d42c6a4f635bdde6c4ba783870c66a2b30aa732033ffb2",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 171,
+        "sha256": "sha256:043d8be558bd508369d42c6a4f635bdde6c4ba783870c66a2b30aa732033ffb2",
+        "provenance": "run_definition_behavior_source:evaluators%2Frelease-notes.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:13:39.053Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+        "key": "f94c449f8d9a7c40032ff1238925dbed142ee79a996aec436e5c616f063441ea",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 1106,
+        "sha256": "sha256:f94c449f8d9a7c40032ff1238925dbed142ee79a996aec436e5c616f063441ea",
+        "provenance": "run_definition_behavior_source:evaluators%2Frelease-notes-checks.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:13:39.053Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+        "key": "5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 22664,
+        "sha256": "sha256:5cecc0192a87d9603c05cfd7f5c63577c1511d10b9e0b58e0b0d83c863cdc176",
+        "provenance": "run_definition_behavior_source:evaluators%2Fruntime.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:13:39.053Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      },
+      {
+        "runId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+        "key": "1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa",
+        "mediaType": "text/javascript; charset=utf-8",
+        "sizeBytes": 136,
+        "sha256": "sha256:1807940c54b9131d744e1adf13c1dc7406c990a17c27c57d7752f3f9fd0cccfa",
+        "provenance": "run_definition_behavior_source:hurdle-authoring.mjs",
+        "authority": "controller",
+        "producer": "run-engine",
+        "lifecyclePhase": "definition",
+        "capturedAt": "2026-12-01T00:13:39.053Z",
+        "trust": "controller_verified",
+        "availability": "available"
+      }
+    ],
+    "artifacts": [
+      {
+        "path": "RELEASE_NOTES.md",
+        "kind": "text",
+        "maxBytes": 8192,
+        "required": true,
+        "status": "captured",
+        "sizeBytes": 292,
+        "sha256": "sha256:21ea09f7278b7fb8d8581cea21ba02e722724cc5b463aa080f77511c0b28f1fb",
+        "textEncoding": "utf8",
+        "authority": "controller",
+        "producer": "agent",
+        "lifecyclePhase": "seal",
+        "capturedAt": "2026-12-01T00:14:27.539Z",
+        "trust": "controller_sealed",
+        "provenance": "controller_sealed_workspace_file",
+        "content": {
+          "runId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+          "key": "21ea09f7278b7fb8d8581cea21ba02e722724cc5b463aa080f77511c0b28f1fb",
+          "mediaType": "text/plain; charset=utf-8",
+          "sizeBytes": 292,
+          "sha256": "sha256:21ea09f7278b7fb8d8581cea21ba02e722724cc5b463aa080f77511c0b28f1fb",
+          "provenance": "controller_sealed_workspace_file",
+          "authority": "controller",
+          "producer": "agent",
+          "lifecyclePhase": "seal",
+          "capturedAt": "2026-12-01T00:14:27.539Z",
+          "trust": "controller_sealed",
+          "availability": "available"
+        }
+      }
+    ],
+    "egress": [
+      {
+        "status": "unavailable",
+        "reason": "unsupported-platform",
+        "provenance": {
+          "producer": "local-execution-environment",
+          "authority": "environment",
+          "lifecyclePhase": "execution",
+          "capturedAt": "2026-12-01T00:14:27.540Z",
+          "trust": "environment-observed"
+        },
+        "content": {
+          "runId": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+          "key": "3e189f8b8503d85bacd9e3bd5f275695689f9336fcb79f03ca8c05361889d41a",
+          "mediaType": "application/json",
+          "sizeBytes": 71,
+          "sha256": "sha256:3e189f8b8503d85bacd9e3bd5f275695689f9336fcb79f03ca8c05361889d41a",
+          "provenance": "bounded_egress_collection",
+          "authority": "environment",
+          "producer": "local-execution-environment",
+          "lifecyclePhase": "execution",
+          "capturedAt": "2026-12-01T00:14:27.540Z",
+          "trust": "environment-observed",
+          "availability": "available"
+        }
+      }
+    ]
+  }
+}

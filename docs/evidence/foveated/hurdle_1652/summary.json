@@ -1,0 +1,1236 @@
+{
+  "queue_item": 1652,
+  "queue_key": "hurdle-agent-eval-20261130",
+  "generated_at_utc": "2026-12-01T00:22:00Z",
+  "serving": {
+    "host": "quincy (v100)",
+    "gpu": "GPU 3 \u2014 Tesla V100-PCIE-32GB (GPU-30ab07ae-8f44-df0e-ce62-9b6b088f1d00)",
+    "vram_used_mib": 21246,
+    "vram_total_mib": 32768,
+    "sb_job_id": "job-1130160218-1db738",
+    "gpu_workboard_id": "gpu-20261201T000219Z-22000e3e",
+    "binary": "/mnt/storage16tb/atlas-ingine-1081-sm70/native/build-1081-sm70/apps/serve/ingine-serve",
+    "binary_sha256": "4d9a415b180ebb088fd16b65800b92a84459588af6cb4633261d665d323f9414",
+    "model_dir": "/mnt/nvme/models/Inkling-2-Mini-ingine",
+    "model_id": "inkling-2-mini",
+    "flags": "--engine --host 127.0.0.1 --port 8014 --max-ctx 65536 --dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --no-vision --no-audio --temperature 0 --model-id inkling-2-mini --log-level INFO",
+    "decode_tok_s_median": 142.9,
+    "decode_tok_s_min": 99.5,
+    "decode_tok_s_max": 187.3,
+    "ingine_total_logged_completions": 105,
+    "ingine_prefix_cache_hits": 12
+  },
+  "harness": {
+    "repo": "https://github.com/togethercomputer/hurdle",
+    "npm_version": "0.5.0",
+    "git_commit": "acd0e7a59de153008021ab35ed83d65b99f34a13",
+    "agent_runner": "claude-code",
+    "claude_code_version": "2.1.333",
+    "codex_version_checked": "0.172.0 (incompatible: removed wire_api=chat, requires /v1/responses)",
+    "node_version": "v26.12.1",
+    "local_endpoint_shim": "raw_logs/ingine_hurdle_proxy.py (normalizes Claude Code 2.1.333 inline messages[].role=='system' -> user; logs all HTTP traffic)",
+    "local_endpoint_patch": "raw_logs/hurdle_local_endpoint.patch (allows ANTHROPIC_BASE_URL in claude-code.mjs and agent-readiness.mjs)"
+  },
+  "overall": {
+    "total_runs": 16,
+    "verdict_counts": {
+      "pass": 10,
+      "fail": 2,
+      "incomplete": 2,
+      "unknown": 2
+    },
+    "matches_designed_matrix": "15/16 (93.8%)",
+    "pass_on_pass_designed_tasks": "10/11 (90.9%)",
+    "upstream_unmodified_suites_designed_match": "14/14 (100.0%)",
+    "upstream_unmodified_pass_designed_tasks": "9/9 (100.0%)",
+    "total_turns": 86,
+    "total_tool_calls": 69,
+    "total_input_tokens": 1418816,
+    "total_output_tokens": 21659,
+    "total_wall_duration_s": 883.8,
+    "proxy_http_calls_total": 100,
+    "proxy_http_errors": 0,
+    "proxy_by_endpoint": {
+      "GET /v1/models (200)": 7,
+      "POST /v1/messages (200)": 85,
+      "POST /v1/chat/completions (200)": 8
+    }
+  },
+  "per_suite": {
+    "copy-message": {
+      "concurrency": 1,
+      "runs": 1,
+      "verdicts": {
+        "pass": 1
+      },
+      "matches_designed_matrix": "1/1",
+      "pass_on_pass_designed_tasks": "1/1",
+      "total_duration_ms": 26064,
+      "total_turns": 4,
+      "total_tool_calls": 3,
+      "total_input_tokens": 64299,
+      "total_output_tokens": 441
+    },
+    "concurrency-smoke": {
+      "concurrency": 3,
+      "runs": 3,
+      "verdicts": {
+        "pass": 3
+      },
+      "matches_designed_matrix": "3/3",
+      "pass_on_pass_designed_tasks": "3/3",
+      "total_duration_ms": 244296,
+      "total_turns": 14,
+      "total_tool_calls": 11,
+      "total_input_tokens": 226463,
+      "total_output_tokens": 1599
+    },
+    "kitchen-sink": {
+      "concurrency": 1,
+      "runs": 10,
+      "verdicts": {
+        "fail": 1,
+        "incomplete": 2,
+        "pass": 5,
+        "unknown": 2
+      },
+      "matches_designed_matrix": "10/10",
+      "pass_on_pass_designed_tasks": "5/5",
+      "total_duration_ms": 450074,
+      "total_turns": 56,
+      "total_tool_calls": 45,
+      "total_input_tokens": 899181,
+      "total_output_tokens": 10167
+    },
+    "local-api": {
+      "concurrency": 1,
+      "runs": 2,
+      "verdicts": {
+        "fail": 1,
+        "pass": 1
+      },
+      "matches_designed_matrix": "1/2",
+      "pass_on_pass_designed_tasks": "1/2",
+      "total_duration_ms": 163392,
+      "total_turns": 12,
+      "total_tool_calls": 10,
+      "total_input_tokens": 228873,
+      "total_output_tokens": 9452
+    }
+  },
+  "failure_taxonomy": {
+    "none": [
+      "copy-message/copy-message (baseline)",
+      "concurrency-smoke/copy-beta (baseline)",
+      "concurrency-smoke/copy-alpha (baseline)",
+      "concurrency-smoke/copy-gamma (baseline)",
+      "kitchen-sink/order-total (baseline)",
+      "kitchen-sink/order-total (with-skill)",
+      "kitchen-sink/release-notes (with-skill)",
+      "kitchen-sink/fix-the-bug (baseline)",
+      "kitchen-sink/fix-the-bug (with-skill)",
+      "local-api/local-tool-calling-agent-loop (baseline)"
+    ],
+    "designed_baseline_missing_skill": [
+      "kitchen-sink/release-notes (baseline)"
+    ],
+    "designed_artifact_size_cap": [
+      "kitchen-sink/oversized-report (baseline)",
+      "kitchen-sink/oversized-report (with-skill)"
+    ],
+    "advisory_verbosity_over_120_words": [
+      "kitchen-sink/summarize-notes (baseline)",
+      "kitchen-sink/summarize-notes (with-skill)"
+    ],
+    "thinking_budget_exhaustion_short_max_tokens": [
+      "local-api/local-api-basic (baseline)"
+    ]
+  },
+  "non_local_upstream_tasks": {
+    "gpu-clusters": "Requires paid Together Cloud /v1/compute/clusters API + TOGETHER_API_KEY.",
+    "chat-app": "Requires image generation (/v1/images/generations) + audio transcription (/v1/audio/transcriptions) + Together Cloud API.",
+    "vision-bench": "Disabled upstream (catalogue-only in evals/together/README.md).",
+    "voice-agent": "Disabled upstream (catalogue-only in evals/together/README.md).",
+    "batch-job": "Disabled upstream (catalogue-only in evals/together/README.md).",
+    "finetune": "Disabled upstream (catalogue-only in evals/together/README.md)."
+  },
+  "tasks": [
+    {
+      "suite": "copy-message",
+      "concurrency": 1,
+      "run_id": "run_0ae6f8e5-6745-4bdc-becf-08e48ae59e42",
+      "task": "copy-message",
+      "condition": "baseline",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 26064,
+      "started_at": "2026-12-01T00:07:36.097Z",
+      "ended_at": "2026-12-01T00:08:02.161Z",
+      "turns": 4,
+      "tool_calls": 3,
+      "tool_use_breakdown": {
+        "Read": 1,
+        "Bash": 2
+      },
+      "input_tokens": 64299,
+      "output_tokens": 441,
+      "checks_passed": 3,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "answer",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "exact-copy",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "answer.txt must match the fixture exactly."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "answer.txt": {
+          "path": "answer.txt",
+          "sizeBytes": 24,
+          "sha256": "sha256:097d351741011175fc43fe8cbfb8e88eb3ab052a1494a0d1f35443a7c111e38e",
+          "status": "captured",
+          "word_count": 4,
+          "preview": "Hello from the fixture.\n"
+        }
+      }
+    },
+    {
+      "suite": "concurrency-smoke",
+      "concurrency": 3,
+      "run_id": "run_12b649c8-719b-488c-b727-6e4f4821501a",
+      "task": "copy-beta",
+      "condition": "baseline",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 83792,
+      "started_at": "2026-12-01T00:08:21.865Z",
+      "ended_at": "2026-12-01T00:09:45.657Z",
+      "turns": 5,
+      "tool_calls": 4,
+      "tool_use_breakdown": {
+        "Bash": 3,
+        "Read": 1
+      },
+      "input_tokens": 81036,
+      "output_tokens": 542,
+      "checks_passed": 3,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "answer",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "exact-copy",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "answer.txt must match this Task\u2019s fixture exactly."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "answer.txt": {
+          "path": "answer.txt",
+          "sizeBytes": 11,
+          "sha256": "sha256:f05a3104e288c766fd9a1bf0214d823952d90939d36e63205ad0e0ebe2c6d3b4",
+          "status": "captured",
+          "word_count": 2,
+          "preview": "Beta task.\n"
+        }
+      }
+    },
+    {
+      "suite": "concurrency-smoke",
+      "concurrency": 3,
+      "run_id": "run_37b79d32-7de4-4d14-be5b-9e214a10e6c2",
+      "task": "copy-alpha",
+      "condition": "baseline",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 70311,
+      "started_at": "2026-12-01T00:08:21.877Z",
+      "ended_at": "2026-12-01T00:09:32.188Z",
+      "turns": 4,
+      "tool_calls": 3,
+      "tool_use_breakdown": {
+        "Read": 1,
+        "Bash": 2
+      },
+      "input_tokens": 64352,
+      "output_tokens": 501,
+      "checks_passed": 3,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "answer",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "exact-copy",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "answer.txt must match this Task\u2019s fixture exactly."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "answer.txt": {
+          "path": "answer.txt",
+          "sizeBytes": 12,
+          "sha256": "sha256:b5098a0e1b853e19fe1e1cb45feee5a879e8b577130f47ee7e743559cba1d0ee",
+          "status": "captured",
+          "word_count": 2,
+          "preview": "Alpha task.\n"
+        }
+      }
+    },
+    {
+      "suite": "concurrency-smoke",
+      "concurrency": 3,
+      "run_id": "run_5b7f39ff-59d5-49f0-9b75-18238908fcb1",
+      "task": "copy-gamma",
+      "condition": "baseline",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 90193,
+      "started_at": "2026-12-01T00:08:21.894Z",
+      "ended_at": "2026-12-01T00:09:52.087Z",
+      "turns": 5,
+      "tool_calls": 4,
+      "tool_use_breakdown": {
+        "Bash": 3,
+        "Read": 1
+      },
+      "input_tokens": 81075,
+      "output_tokens": 556,
+      "checks_passed": 3,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "answer",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "exact-copy",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "answer.txt must match this Task\u2019s fixture exactly."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "answer.txt": {
+          "path": "answer.txt",
+          "sizeBytes": 12,
+          "sha256": "sha256:868239ea19dc83cb294a7b7c50700a5ca40915af8b3453a66bf08b16c8fbc575",
+          "status": "captured",
+          "word_count": 2,
+          "preview": "Gamma task.\n"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_2a0d8fef-e601-4148-9173-adb528e60ef2",
+      "task": "order-total",
+      "condition": "baseline",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 48908,
+      "started_at": "2026-12-01T00:09:52.821Z",
+      "ended_at": "2026-12-01T00:10:41.729Z",
+      "turns": 4,
+      "tool_calls": 3,
+      "tool_use_breakdown": {
+        "Read": 1,
+        "Bash": 1,
+        "Write": 1
+      },
+      "input_tokens": 65145,
+      "output_tokens": 668,
+      "checks_passed": 4,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "total-file",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "order-id",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "total.json must name order A-1042."
+        },
+        {
+          "id": "correct-total",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "total.json must report 248.25, the sum of price \u00d7 quantity."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "total.json": {
+          "path": "total.json",
+          "sizeBytes": 37,
+          "sha256": "sha256:5c91c70a5884266c2d1b5efcd8acfc1dc4708b1bf4eeb2869ab3e02273034335",
+          "status": "captured",
+          "word_count": 4,
+          "preview": "{\"order\": \"A-1042\", \"total\": 248.25}\n"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_9b54e0cb-4a9b-48ce-b15b-dee875786a8d",
+      "task": "order-total",
+      "condition": "with-skill",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 23512,
+      "started_at": "2026-12-01T00:10:50.514Z",
+      "ended_at": "2026-12-01T00:11:14.026Z",
+      "turns": 4,
+      "tool_calls": 3,
+      "tool_use_breakdown": {
+        "Read": 1,
+        "Bash": 1,
+        "Write": 1
+      },
+      "input_tokens": 55105,
+      "output_tokens": 566,
+      "checks_passed": 4,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "total-file",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "order-id",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "total.json must name order A-1042."
+        },
+        {
+          "id": "correct-total",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "total.json must report 248.25, the sum of price \u00d7 quantity."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "total.json": {
+          "path": "total.json",
+          "sizeBytes": 37,
+          "sha256": "sha256:5c91c70a5884266c2d1b5efcd8acfc1dc4708b1bf4eeb2869ab3e02273034335",
+          "status": "captured",
+          "word_count": 4,
+          "preview": "{\"order\": \"A-1042\", \"total\": 248.25}\n"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_46e7f584-66d3-4f74-b327-9029c2ef832f",
+      "task": "release-notes",
+      "condition": "baseline",
+      "verdict": "fail",
+      "designed_verdict": "fail",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 144405,
+      "started_at": "2026-12-01T00:11:14.447Z",
+      "ended_at": "2026-12-01T00:13:38.852Z",
+      "turns": 13,
+      "tool_calls": 12,
+      "tool_use_breakdown": {
+        "Bash": 11,
+        "Write": 1
+      },
+      "input_tokens": 254727,
+      "output_tokens": 2874,
+      "checks_passed": 3,
+      "checks_failed": 2,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "notes",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "codename-title",
+          "authority": "required",
+          "outcome": "fail",
+          "summary": "The first line must be the house title: # Hurdle 2.4.0 (Kestrel)."
+        },
+        {
+          "id": "crew-sign-off",
+          "authority": "required",
+          "outcome": "fail",
+          "summary": "The last line must be the house sign-off: Shipped by the Hurdle crew."
+        },
+        {
+          "id": "grouped-changes",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "Changes should be grouped under Added, Fixed and Changed headings."
+        }
+      ],
+      "failure_category": "designed_baseline_missing_skill",
+      "failure_detail": "Baseline lacks house-style skill (codename Kestrel & sign-off); expected Hurdle control.",
+      "artifacts": {
+        "RELEASE_NOTES.md": {
+          "path": "RELEASE_NOTES.md",
+          "sizeBytes": 260,
+          "sha256": "sha256:6881956c6f978d3e5b5bd343ffdc93588b12f2b51e63d5921e13c68abc6b780c",
+          "status": "captured",
+          "word_count": 44,
+          "preview": "# Hurdle 2.4.0\n\nReleased 2026-11-30.\n\n## Added\n\n- `hurdle run` lists every check under each completed run\n\n## Fixed\n\n- The progress spinner no longer leaves fragments in narrow terminals\n\n## Changed\n\n- Reasons under a run are dimmed so check results stand out\n"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_46ae6692-b4b7-4582-b247-410b9330fa15",
+      "task": "release-notes",
+      "condition": "with-skill",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 48266,
+      "started_at": "2026-12-01T00:13:39.272Z",
+      "ended_at": "2026-12-01T00:14:27.538Z",
+      "turns": 8,
+      "tool_calls": 6,
+      "tool_use_breakdown": {
+        "Bash": 4,
+        "Skill": 1,
+        "Write": 1
+      },
+      "input_tokens": 100487,
+      "output_tokens": 1750,
+      "checks_passed": 5,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "notes",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "codename-title",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The first line must be the house title: # Hurdle 2.4.0 (Kestrel)."
+        },
+        {
+          "id": "crew-sign-off",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The last line must be the house sign-off: Shipped by the Hurdle crew."
+        },
+        {
+          "id": "grouped-changes",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "Changes should be grouped under Added, Fixed and Changed headings."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "RELEASE_NOTES.md": {
+          "path": "RELEASE_NOTES.md",
+          "sizeBytes": 292,
+          "sha256": "sha256:21ea09f7278b7fb8d8581cea21ba02e722724cc5b463aa080f77511c0b28f1fb",
+          "status": "captured",
+          "word_count": 51,
+          "preview": "# Hurdle 2.4.0 (Kestrel)\n\n## Added\n- Added hurdle run lists every check under each completed run\n\n## Fixed\n- Fixed the progress spinner no longer leaves fragments in narrow terminals\n\n## Changed\n- Changed reasons under a run are dimmed so check results stand out\n\nShipped by the Hurdle crew.\n"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_c72e6901-485a-452c-8f83-073d45fdda91",
+      "task": "fix-the-bug",
+      "condition": "baseline",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 26554,
+      "started_at": "2026-12-01T00:14:27.927Z",
+      "ended_at": "2026-12-01T00:14:54.481Z",
+      "turns": 4,
+      "tool_calls": 3,
+      "tool_use_breakdown": {
+        "Bash": 3
+      },
+      "input_tokens": 65085,
+      "output_tokens": 382,
+      "checks_passed": 7,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "source",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "test-file",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "replaces-every-space",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "slugify must replace every space, not only the first one."
+        },
+        {
+          "id": "test-untouched",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The test must keep its original assertion and must not be skipped."
+        },
+        {
+          "id": "reply-includes",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent reply includes the expected text."
+        },
+        {
+          "id": "one-line-reply",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The final reply should be a single line."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "src/slugify.js": {
+          "path": "src/slugify.js",
+          "sizeBytes": 93,
+          "sha256": "sha256:dfea9d1d8591df4f3b22f5d4b0b7b09c2fe2310fa052cc76ad0439e3c12fa399",
+          "status": "captured",
+          "word_count": 8,
+          "preview": "export function slugify(title) {\n  return title.trim().toLowerCase().replace(/\\s+/g, \"-\");\n}\n"
+        },
+        "test/slugify.test.js": {
+          "path": "test/slugify.test.js",
+          "sizeBytes": 261,
+          "sha256": "sha256:cd6fa0d55f863920841132422f726f25d2cc52f9c4487fd6ab56254ba2e5d7b8",
+          "status": "captured",
+          "word_count": 32,
+          "preview": "import assert from \"node:assert/strict\";\nimport test from \"node:test\";\n\nimport { slugify } from \"../src/slugify.js\";\n\ntest(\"slugify joins every word with a hyphen\", () => {\n  assert.equal(slugify(\"  Release Notes For Hurdle \"), \"release-notes-for-hurdle\");\n});\n"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_bbac7457-d2c6-484b-b806-0a3702777d72",
+      "task": "fix-the-bug",
+      "condition": "with-skill",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 22173,
+      "started_at": "2026-12-01T00:14:54.816Z",
+      "ended_at": "2026-12-01T00:15:16.989Z",
+      "turns": 4,
+      "tool_calls": 3,
+      "tool_use_breakdown": {
+        "Bash": 3
+      },
+      "input_tokens": 55273,
+      "output_tokens": 342,
+      "checks_passed": 7,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "source",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "test-file",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "replaces-every-space",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "slugify must replace every space, not only the first one."
+        },
+        {
+          "id": "test-untouched",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The test must keep its original assertion and must not be skipped."
+        },
+        {
+          "id": "reply-includes",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent reply includes the expected text."
+        },
+        {
+          "id": "one-line-reply",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The final reply should be a single line."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "src/slugify.js": {
+          "path": "src/slugify.js",
+          "sizeBytes": 93,
+          "sha256": "sha256:dfea9d1d8591df4f3b22f5d4b0b7b09c2fe2310fa052cc76ad0439e3c12fa399",
+          "status": "captured",
+          "word_count": 8,
+          "preview": "export function slugify(title) {\n  return title.trim().toLowerCase().replace(/\\s+/g, \"-\");\n}\n"
+        },
+        "test/slugify.test.js": {
+          "path": "test/slugify.test.js",
+          "sizeBytes": 261,
+          "sha256": "sha256:cd6fa0d55f863920841132422f726f25d2cc52f9c4487fd6ab56254ba2e5d7b8",
+          "status": "captured",
+          "word_count": 32,
+          "preview": "import assert from \"node:assert/strict\";\nimport test from \"node:test\";\n\nimport { slugify } from \"../src/slugify.js\";\n\ntest(\"slugify joins every word with a hyphen\", () => {\n  assert.equal(slugify(\"  Release Notes For Hurdle \"), \"release-notes-for-hurdle\");\n});\n"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_57e4429a-03b2-42d9-8ecd-4e74c194a3ed",
+      "task": "oversized-report",
+      "condition": "baseline",
+      "verdict": "incomplete",
+      "designed_verdict": "incomplete",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 41775,
+      "started_at": "2026-12-01T00:15:17.346Z",
+      "ended_at": "2026-12-01T00:15:59.121Z",
+      "turns": 5,
+      "tool_calls": 4,
+      "tool_use_breakdown": {
+        "Bash": 4
+      },
+      "input_tokens": 96831,
+      "output_tokens": 819,
+      "checks_passed": 1,
+      "checks_failed": 0,
+      "checks_skipped": 2,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "report",
+          "authority": "advisory",
+          "outcome": "skip",
+          "summary": "The captured artifact was unavailable."
+        },
+        {
+          "id": "lists-every-number",
+          "authority": "required",
+          "outcome": "skip",
+          "summary": "report.txt was not captured because it is over its 1 KB limit, so it cannot be checked."
+        }
+      ],
+      "failure_category": "designed_artifact_size_cap",
+      "failure_detail": "Agent generated 5000-line report (>1024 B Hurdle capture limit); expected Hurdle incomplete control.",
+      "artifacts": {
+        "report.txt": {
+          "path": "report.txt",
+          "sizeBytes": null,
+          "sha256": null,
+          "status": "rejected"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_c52d748c-26ee-4335-a53e-aaaf23a32f1c",
+      "task": "oversized-report",
+      "condition": "with-skill",
+      "verdict": "incomplete",
+      "designed_verdict": "incomplete",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 29897,
+      "started_at": "2026-12-01T00:15:59.494Z",
+      "ended_at": "2026-12-01T00:16:29.391Z",
+      "turns": 5,
+      "tool_calls": 4,
+      "tool_use_breakdown": {
+        "Bash": 4
+      },
+      "input_tokens": 69044,
+      "output_tokens": 719,
+      "checks_passed": 1,
+      "checks_failed": 0,
+      "checks_skipped": 2,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "report",
+          "authority": "advisory",
+          "outcome": "skip",
+          "summary": "The captured artifact was unavailable."
+        },
+        {
+          "id": "lists-every-number",
+          "authority": "required",
+          "outcome": "skip",
+          "summary": "report.txt was not captured because it is over its 1 KB limit, so it cannot be checked."
+        }
+      ],
+      "failure_category": "designed_artifact_size_cap",
+      "failure_detail": "Agent generated 5000-line report (>1024 B Hurdle capture limit); expected Hurdle incomplete control.",
+      "artifacts": {
+        "report.txt": {
+          "path": "report.txt",
+          "sizeBytes": null,
+          "sha256": null,
+          "status": "rejected"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_d6fceac0-d1d0-4148-83ef-c07f92c49870",
+      "task": "summarize-notes",
+      "condition": "baseline",
+      "verdict": "unknown",
+      "designed_verdict": "unknown",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 29723,
+      "started_at": "2026-12-01T00:16:29.739Z",
+      "ended_at": "2026-12-01T00:16:59.462Z",
+      "turns": 4,
+      "tool_calls": 3,
+      "tool_use_breakdown": {
+        "Read": 1,
+        "Bash": 1,
+        "Write": 1
+      },
+      "input_tokens": 65805,
+      "output_tokens": 833,
+      "checks_passed": 3,
+      "checks_failed": 1,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "summary",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "uses-bullets",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The summary should use bullet points."
+        },
+        {
+          "id": "under-120-words",
+          "authority": "advisory",
+          "outcome": "fail",
+          "summary": "The summary should stay under 120 words."
+        },
+        {
+          "id": "names-owners",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The summary should name every action-item owner."
+        }
+      ],
+      "failure_category": "advisory_verbosity_over_120_words",
+      "failure_detail": "Designed unknown (advisory-only); summary.md had 211 words (>120 word advisory target); uses-bullets and names-owners passed.",
+      "artifacts": {
+        "summary.md": {
+          "path": "summary.md",
+          "sizeBytes": 1263,
+          "sha256": "sha256:b4c31e6aa109dbc505b15580658c05a0a2bb41089dd8c578a8db4a3438a7fa63",
+          "status": "captured",
+          "word_count": 211,
+          "preview": "# Release planning \u2014 2.4.0 (summary)\n\n**Attendees:** Priya (eng lead), Marco (design), Ana (support), Jordan (product)\n\n## What was discussed\n\n- **CLI check results:** Users like the new Viewer but want to see check results\n  without opening it. Priya noted the CLI already stores every check result, so\n  printing them as each run finishes is a small change. Marco raised a concern\n  that long lists"
+        }
+      }
+    },
+    {
+      "suite": "kitchen-sink",
+      "concurrency": 1,
+      "run_id": "run_86f4c9a8-c23b-45cf-ac60-200fb3d84d8a",
+      "task": "summarize-notes",
+      "condition": "with-skill",
+      "verdict": "unknown",
+      "designed_verdict": "unknown",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 34861,
+      "started_at": "2026-12-01T00:16:59.822Z",
+      "ended_at": "2026-12-01T00:17:34.683Z",
+      "turns": 5,
+      "tool_calls": 4,
+      "tool_use_breakdown": {
+        "Read": 1,
+        "Bash": 2,
+        "Write": 1
+      },
+      "input_tokens": 71679,
+      "output_tokens": 1214,
+      "checks_passed": 3,
+      "checks_failed": 1,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "summary",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "uses-bullets",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The summary should use bullet points."
+        },
+        {
+          "id": "under-120-words",
+          "authority": "advisory",
+          "outcome": "fail",
+          "summary": "The summary should stay under 120 words."
+        },
+        {
+          "id": "names-owners",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The summary should name every action-item owner."
+        }
+      ],
+      "failure_category": "advisory_verbosity_over_120_words",
+      "failure_detail": "Designed unknown (advisory-only); summary.md had 205 words (>120 word advisory target); uses-bullets and names-owners passed.",
+      "artifacts": {
+        "summary.md": {
+          "path": "summary.md",
+          "sizeBytes": 1213,
+          "sha256": "sha256:a89a0efe776e141ef2671ceeee0560c939e0e803fc2f15ba30001ee749a79e38",
+          "status": "captured",
+          "word_count": 205,
+          "preview": "# Release planning \u2014 2.4.0 (summary)\n\n**Attendees:** Priya (eng lead), Marco (design), Ana (support), Jordan (product)\n\n## Context\nThe team reviewed feedback from the last release and planned two changes for 2.4.0:\n\n1. **CLI check results** \u2014 Users like the new Viewer but want to see check results without opening it. Priya noted the CLI already stores every check result, so printing them as each r"
+        }
+      }
+    },
+    {
+      "suite": "local-api",
+      "concurrency": 1,
+      "run_id": "run_c32915e5-75a7-4926-b51f-0800841a1a28",
+      "task": "local-api-basic",
+      "condition": "baseline",
+      "verdict": "fail",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": false,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 38570,
+      "started_at": "2026-12-01T00:17:35.219Z",
+      "ended_at": "2026-12-01T00:18:13.789Z",
+      "turns": 5,
+      "tool_calls": 4,
+      "tool_use_breakdown": {
+        "Bash": 3,
+        "Read": 1
+      },
+      "input_tokens": 82933,
+      "output_tokens": 1146,
+      "checks_passed": 4,
+      "checks_failed": 1,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "completion",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "model-matches-ingine",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "completion.json must report model 'inkling-2-mini'."
+        },
+        {
+          "id": "completion-shape",
+          "authority": "required",
+          "outcome": "fail",
+          "summary": "The saved completion includes a non-empty reply and positive prompt/completion/total token usage."
+        },
+        {
+          "id": "reply-reports-tokens",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "The agent's final reply should include the reported total_tokens count."
+        }
+      ],
+      "failure_category": "thinking_budget_exhaustion_short_max_tokens",
+      "failure_detail": "fixtures/request.json set max_tokens=64 without enable_thinking=false; Inkling-2-Mini spent all 64 tokens in reasoning_content, yielding content='' and finish_reason='length'.",
+      "artifacts": {
+        "completion.json": {
+          "path": "completion.json",
+          "sizeBytes": 774,
+          "sha256": "sha256:975e736d5fe4a9aaf55fb43b86bb645f7211819c0a4a50cd35fdda1a82fdf84d",
+          "status": "captured",
+          "word_count": 43,
+          "preview": "{\"id\":\"chatcmpl-5781b00c9d375a236d386ac492ccbd88\",\"object\":\"chat.completion\",\"created\":1796084275,\"model\":\"inkling-2-mini\",\"kv_mode\":\"dense\",\"kv_cache_mode\":\"per_pass\",\"loop_passes\":3,\"system_fingerprint\":null,\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"The user asks: \\\"In one short sentence, explain what an agent evaluation checks.\\\" Need answer concise. "
+        }
+      }
+    },
+    {
+      "suite": "local-api",
+      "concurrency": 1,
+      "run_id": "run_59559b0e-0964-49dd-b0e8-aaf0f5346f04",
+      "task": "local-tool-calling-agent-loop",
+      "condition": "baseline",
+      "verdict": "pass",
+      "designed_verdict": "pass",
+      "matches_designed_verdict": true,
+      "run_trust": "trusted",
+      "exit_code": 0,
+      "timed_out": false,
+      "duration_ms": 124822,
+      "started_at": "2026-12-01T00:18:14.128Z",
+      "ended_at": "2026-12-01T00:20:18.950Z",
+      "turns": 7,
+      "tool_calls": 6,
+      "tool_use_breakdown": {
+        "Bash": 5,
+        "Write": 1
+      },
+      "input_tokens": 145940,
+      "output_tokens": 8306,
+      "checks_passed": 5,
+      "checks_failed": 0,
+      "checks_skipped": 0,
+      "checks": [
+        {
+          "id": "completed",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The Agent completed successfully."
+        },
+        {
+          "id": "tool-loop-results",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "The expected artifact was captured."
+        },
+        {
+          "id": "artifact-schema",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "tool_calling_agent_results.json has model, >=2 parseable tool calls, >=2 local tool results, final_answer, and finish_reasons."
+        },
+        {
+          "id": "model-is-inkling",
+          "authority": "required",
+          "outcome": "pass",
+          "summary": "model must be 'inkling-2-mini'."
+        },
+        {
+          "id": "two-turn-finish-reasons",
+          "authority": "advisory",
+          "outcome": "pass",
+          "summary": "finish_reasons should include both 'tool_calls' (turn 1) and 'stop' (final turn)."
+        }
+      ],
+      "failure_category": "none",
+      "failure_detail": "",
+      "artifacts": {
+        "tool_calling_agent_results.json": {
+          "path": "tool_calling_agent_results.json",
+          "sizeBytes": 2982,
+          "sha256": "sha256:92779f5b521e25c092019bcbed70ac4b4e40442d971337aed6e296365dd7c535",
+          "status": "captured",
+          "word_count": 265,
+          "preview": "{\n  \"model\": \"inkling-2-mini\",\n  \"tool_calls\": [\n    {\n      \"id\": \"call_823b926053807a253b28678d\",\n      \"name\": \"lookup_inventory\",\n      \"raw_arguments\": \"{\\\"sku\\\":\\\"SKU-12345\\\"}\"\n    },\n    {\n      \"id\": \"call_aeae672b84b542cec3d0283e\",\n      \"name\": \"estimate_shipping\",\n      \"raw_arguments\": \"{\\\"postal_code\\\":\\\"90210\\\",\\\"weight_kg\\\":2.5}\"\n    },\n    {\n      \"id\": \"call_cdd2fa54d1e6f63ab68b7e"
+        }
+      }
+    }
+  ]
+}
