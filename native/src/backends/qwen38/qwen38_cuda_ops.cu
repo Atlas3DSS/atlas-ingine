@@ -303,36 +303,39 @@ __global__ void partial_rope_neox_kernel(ActIO* __restrict__ qk, int m, int num_
   store_act(qk, off + j + half, x1 * c + x0 * s);
 }
 
+constexpr int kMaxGridDimY = 65535;
+
 __global__ void unrotate_k_bf16_to_f32_kernel(const std::uint16_t* __restrict__ k_cache,
                                               const std::int64_t* __restrict__ old_rope_pos, int slot_begin, int count,
                                               int num_kv_heads, int head_dim, int rotary_dim, float rope_theta,
                                               float* __restrict__ out_f32) {
-  const int row = blockIdx.y;
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int kv_stride = num_kv_heads * head_dim;
-  if (row >= count || tid >= kv_stride) return;
+  if (tid >= kv_stride) return;
 
   const int h = tid / head_dim;
   const int d = tid % head_dim;
   const int half = rotary_dim >> 1;
-  const std::size_t src_base = (static_cast<std::size_t>(slot_begin + row) * static_cast<std::size_t>(num_kv_heads) +
-                                static_cast<std::size_t>(h)) *
-                               static_cast<std::size_t>(head_dim);
-  const std::size_t dst_base = (static_cast<std::size_t>(row) * static_cast<std::size_t>(num_kv_heads) +
-                                static_cast<std::size_t>(h)) *
-                               static_cast<std::size_t>(head_dim);
-
-  if (d >= rotary_dim) {
-    out_f32[dst_base + d] = dev_bf16_to_f32(k_cache[src_base + d]);
-    return;
-  }
   const int j = (d < half) ? d : (d - half);
-  const float x0 = dev_bf16_to_f32(k_cache[src_base + j]);
-  const float x1 = dev_bf16_to_f32(k_cache[src_base + j + half]);
-  float c = 1.0f, s = 0.0f;
-  dev_rope_neox_cos_sin_fp64(old_rope_pos[row], j, rotary_dim, rope_theta, c, s);
-  // Inverse rotation by -pos: c' = c, s' = -s.
-  out_f32[dst_base + d] = (d < half) ? (x0 * c + x1 * s) : (x1 * c - x0 * s);
+  for (int row = static_cast<int>(blockIdx.y); row < count; row += static_cast<int>(gridDim.y)) {
+    const std::size_t src_base = (static_cast<std::size_t>(slot_begin + row) * static_cast<std::size_t>(num_kv_heads) +
+                                  static_cast<std::size_t>(h)) *
+                                 static_cast<std::size_t>(head_dim);
+    const std::size_t dst_base = (static_cast<std::size_t>(row) * static_cast<std::size_t>(num_kv_heads) +
+                                  static_cast<std::size_t>(h)) *
+                                 static_cast<std::size_t>(head_dim);
+
+    if (d >= rotary_dim) {
+      out_f32[dst_base + d] = dev_bf16_to_f32(k_cache[src_base + d]);
+      continue;
+    }
+    const float x0 = dev_bf16_to_f32(k_cache[src_base + j]);
+    const float x1 = dev_bf16_to_f32(k_cache[src_base + j + half]);
+    float c = 1.0f, s = 0.0f;
+    dev_rope_neox_cos_sin_fp64(old_rope_pos[row], j, rotary_dim, rope_theta, c, s);
+    // Inverse rotation by -pos: c' = c, s' = -s.
+    out_f32[dst_base + d] = (d < half) ? (x0 * c + x1 * s) : (x1 * c - x0 * s);
+  }
 }
 
 __global__ void rerotate_copy_k_bf16_kernel(const std::uint16_t* __restrict__ src_k_cache,
@@ -340,34 +343,35 @@ __global__ void rerotate_copy_k_bf16_kernel(const std::uint16_t* __restrict__ sr
                                             const std::int64_t* __restrict__ delta_pos, int count, int num_kv_heads,
                                             int head_dim, int rotary_dim, float rope_theta,
                                             std::uint16_t* __restrict__ dst_k_cache) {
-  const int row = blockIdx.y;
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int kv_stride = num_kv_heads * head_dim;
-  if (row >= count || tid >= kv_stride) return;
+  if (tid >= kv_stride) return;
 
   const int h = tid / head_dim;
   const int d = tid % head_dim;
   const int half = rotary_dim >> 1;
-  const int src_slot = src_slots[row];
-  const std::int64_t delta = delta_pos[row];
-  const std::size_t src_base = (static_cast<std::size_t>(src_slot) * static_cast<std::size_t>(num_kv_heads) +
-                                static_cast<std::size_t>(h)) *
-                               static_cast<std::size_t>(head_dim);
-  const std::size_t dst_base = (static_cast<std::size_t>(row) * static_cast<std::size_t>(num_kv_heads) +
-                                static_cast<std::size_t>(h)) *
-                               static_cast<std::size_t>(head_dim);
-
-  if (delta == 0 || d >= rotary_dim) {
-    dst_k_cache[dst_base + d] = src_k_cache[src_base + d];
-    return;
-  }
   const int j = (d < half) ? d : (d - half);
-  const float x0 = dev_bf16_to_f32(src_k_cache[src_base + j]);
-  const float x1 = dev_bf16_to_f32(src_k_cache[src_base + j + half]);
-  float c = 1.0f, s = 0.0f;
-  dev_rope_neox_cos_sin_fp64(delta, j, rotary_dim, rope_theta, c, s);
-  const float out_v = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
-  dst_k_cache[dst_base + d] = dev_f32_to_bf16(out_v);
+  for (int row = static_cast<int>(blockIdx.y); row < count; row += static_cast<int>(gridDim.y)) {
+    const int src_slot = src_slots[row];
+    const std::int64_t delta = delta_pos[row];
+    const std::size_t src_base = (static_cast<std::size_t>(src_slot) * static_cast<std::size_t>(num_kv_heads) +
+                                  static_cast<std::size_t>(h)) *
+                                 static_cast<std::size_t>(head_dim);
+    const std::size_t dst_base = (static_cast<std::size_t>(row) * static_cast<std::size_t>(num_kv_heads) +
+                                  static_cast<std::size_t>(h)) *
+                                 static_cast<std::size_t>(head_dim);
+
+    if (delta == 0 || d >= rotary_dim) {
+      dst_k_cache[dst_base + d] = src_k_cache[src_base + d];
+      continue;
+    }
+    const float x0 = dev_bf16_to_f32(src_k_cache[src_base + j]);
+    const float x1 = dev_bf16_to_f32(src_k_cache[src_base + j + half]);
+    float c = 1.0f, s = 0.0f;
+    dev_rope_neox_cos_sin_fp64(delta, j, rotary_dim, rope_theta, c, s);
+    const float out_v = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    dst_k_cache[dst_base + d] = dev_f32_to_bf16(out_v);
+  }
 }
 
 __global__ void rotate_f32_to_kv_bf16_kernel(const float* __restrict__ k_pre_rope_f32, const float* __restrict__ v_f32,
@@ -375,30 +379,31 @@ __global__ void rotate_f32_to_kv_bf16_kernel(const float* __restrict__ k_pre_rop
                                              int num_kv_heads, int head_dim, int rotary_dim, float rope_theta,
                                              std::uint16_t* __restrict__ k_dst_bf16,
                                              std::uint16_t* __restrict__ v_dst_bf16) {
-  const int row = blockIdx.y;
   const int tid = blockIdx.x * blockDim.x + threadIdx.x;
   const int kv_stride = num_kv_heads * head_dim;
-  if (row >= count || tid >= kv_stride) return;
+  if (tid >= kv_stride) return;
 
   const int h = tid / head_dim;
   const int d = tid % head_dim;
   const int half = rotary_dim >> 1;
-  const std::size_t base = (static_cast<std::size_t>(row) * static_cast<std::size_t>(num_kv_heads) +
-                            static_cast<std::size_t>(h)) *
-                           static_cast<std::size_t>(head_dim);
-  v_dst_bf16[base + d] = dev_f32_to_bf16(v_f32[base + d]);
-
-  if (d >= rotary_dim) {
-    k_dst_bf16[base + d] = dev_f32_to_bf16(k_pre_rope_f32[base + d]);
-    return;
-  }
   const int j = (d < half) ? d : (d - half);
-  const float x0 = k_pre_rope_f32[base + j];
-  const float x1 = k_pre_rope_f32[base + j + half];
-  float c = 1.0f, s = 0.0f;
-  dev_rope_neox_cos_sin_fp64(target_rope_pos[row], j, rotary_dim, rope_theta, c, s);
-  const float out_v = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
-  k_dst_bf16[base + d] = dev_f32_to_bf16(out_v);
+  for (int row = static_cast<int>(blockIdx.y); row < count; row += static_cast<int>(gridDim.y)) {
+    const std::size_t base = (static_cast<std::size_t>(row) * static_cast<std::size_t>(num_kv_heads) +
+                              static_cast<std::size_t>(h)) *
+                             static_cast<std::size_t>(head_dim);
+    v_dst_bf16[base + d] = dev_f32_to_bf16(v_f32[base + d]);
+
+    if (d >= rotary_dim) {
+      k_dst_bf16[base + d] = dev_f32_to_bf16(k_pre_rope_f32[base + d]);
+      continue;
+    }
+    const float x0 = k_pre_rope_f32[base + j];
+    const float x1 = k_pre_rope_f32[base + j + half];
+    float c = 1.0f, s = 0.0f;
+    dev_rope_neox_cos_sin_fp64(target_rope_pos[row], j, rotary_dim, rope_theta, c, s);
+    const float out_v = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    k_dst_bf16[base + d] = dev_f32_to_bf16(out_v);
+  }
 }
 
 template <typename ActIO>
@@ -1358,32 +1363,33 @@ __global__ void dequant_nvfp4_to_bf16_kernel(const std::uint8_t* __restrict__ w_
                                              const std::uint8_t* __restrict__ block_scales, int n_rows,
                                              int in_features, std::uint16_t* __restrict__ out_bf16, bool aligned16) {
   const int blocks = in_features >> 4;
-  const int r = blockIdx.y;
   const int b = blockIdx.x * blockDim.x + threadIdx.x;
-  if (r >= n_rows || b >= blocks) return;
-  const float sc = dev_decode_e4m3fn(block_scales[static_cast<std::size_t>(r) * blocks + b]);
-  const std::size_t p_base = static_cast<std::size_t>(r) * static_cast<std::size_t>(in_features >> 1) +
-                             static_cast<std::size_t>(b * 8);
-  const std::size_t o_base = static_cast<std::size_t>(r) * static_cast<std::size_t>(in_features) +
-                             static_cast<std::size_t>(b * 16);
-  std::uint32_t packed[8];
-  #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const std::uint8_t pb = w_packed[p_base + i];
-    const std::uint16_t h0 = dev_f32_to_bf16(dev_decode_e2m1(pb & 0x0fu) * sc);
-    const std::uint16_t h1 = dev_f32_to_bf16(dev_decode_e2m1((pb >> 4) & 0x0fu) * sc);
-    packed[i] = static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16);
-  }
-  if (aligned16) {
-    auto* dst4 = reinterpret_cast<uint4*>(out_bf16 + o_base);
-    dst4[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
-    dst4[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
-  } else {
-    std::uint16_t* dst = out_bf16 + o_base;
+  if (b >= blocks) return;
+  for (int r = static_cast<int>(blockIdx.y); r < n_rows; r += static_cast<int>(gridDim.y)) {
+    const float sc = dev_decode_e4m3fn(block_scales[static_cast<std::size_t>(r) * blocks + b]);
+    const std::size_t p_base = static_cast<std::size_t>(r) * static_cast<std::size_t>(in_features >> 1) +
+                               static_cast<std::size_t>(b * 8);
+    const std::size_t o_base = static_cast<std::size_t>(r) * static_cast<std::size_t>(in_features) +
+                               static_cast<std::size_t>(b * 16);
+    std::uint32_t packed[8];
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      dst[2 * i] = static_cast<std::uint16_t>(packed[i] & 0xffffu);
-      dst[2 * i + 1] = static_cast<std::uint16_t>(packed[i] >> 16);
+      const std::uint8_t pb = w_packed[p_base + i];
+      const std::uint16_t h0 = dev_f32_to_bf16(dev_decode_e2m1(pb & 0x0fu) * sc);
+      const std::uint16_t h1 = dev_f32_to_bf16(dev_decode_e2m1((pb >> 4) & 0x0fu) * sc);
+      packed[i] = static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16);
+    }
+    if (aligned16) {
+      auto* dst4 = reinterpret_cast<uint4*>(out_bf16 + o_base);
+      dst4[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+      dst4[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+    } else {
+      std::uint16_t* dst = out_bf16 + o_base;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        dst[2 * i] = static_cast<std::uint16_t>(packed[i] & 0xffffu);
+        dst[2 * i + 1] = static_cast<std::uint16_t>(packed[i] >> 16);
+      }
     }
   }
 }
@@ -1430,12 +1436,13 @@ __global__ void embed_lookup_bf16_kernel(const std::uint16_t* __restrict__ embed
 
 __global__ void gather_rows_bf16_kernel(const std::uint16_t* __restrict__ src, const int* __restrict__ row_indices,
                                         int num_rows, int hidden_size, std::uint16_t* __restrict__ dst) {
-  const int row = blockIdx.y;
   const int d = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row >= num_rows || d >= hidden_size) return;
-  const int src_row = row_indices[row];
-  dst[static_cast<std::size_t>(row) * hidden_size + d] =
-      src[static_cast<std::size_t>(src_row) * hidden_size + d];
+  if (d >= hidden_size) return;
+  for (int row = static_cast<int>(blockIdx.y); row < num_rows; row += static_cast<int>(gridDim.y)) {
+    const int src_row = row_indices[row];
+    dst[static_cast<std::size_t>(row) * hidden_size + d] =
+        src[static_cast<std::size_t>(src_row) * hidden_size + d];
+  }
 }
 
 __global__ void quant_fp8_act_f32_kernel(const float* __restrict__ x_in, float inv_scale, float input_scale,
@@ -1692,12 +1699,13 @@ __global__ void embed_lookup_f32_kernel(const std::uint16_t* __restrict__ embed_
 
 __global__ void gather_rows_f32_kernel(const float* __restrict__ src, const int* __restrict__ row_indices,
                                        int num_rows, int hidden_size, float* __restrict__ dst) {
-  const int row = blockIdx.y;
   const int d = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row >= num_rows || d >= hidden_size) return;
-  const int src_row = row_indices[row];
-  dst[static_cast<std::size_t>(row) * hidden_size + d] =
-      src[static_cast<std::size_t>(src_row) * hidden_size + d];
+  if (d >= hidden_size) return;
+  for (int row = static_cast<int>(blockIdx.y); row < num_rows; row += static_cast<int>(gridDim.y)) {
+    const int src_row = row_indices[row];
+    dst[static_cast<std::size_t>(row) * hidden_size + d] =
+        src[static_cast<std::size_t>(src_row) * hidden_size + d];
+  }
 }
 
 __global__ void swiglu_mul_f32_kernel(const float* __restrict__ gate, const float* __restrict__ up,
@@ -2143,7 +2151,7 @@ void qwen38_cuda_dequant_nvfp4_to_bf16(const std::uint8_t* w_packed, const std::
   }
   const int blocks = in_features >> 4;
   const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 15u) == 0u);
-  dequant_nvfp4_to_bf16_kernel<<<dim3((blocks + 255) / 256, n_rows), 256, 0, stream>>>(
+  dequant_nvfp4_to_bf16_kernel<<<dim3((blocks + 255) / 256, std::min(n_rows, kMaxGridDimY)), 256, 0, stream>>>(
       w_packed, block_scales_e4m3, n_rows, in_features, reinterpret_cast<std::uint16_t*>(out_bf16), aligned16);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -2186,7 +2194,7 @@ void qwen38_cuda_embed_lookup_bf16(const __nv_bfloat16* embed_table, const std::
 void qwen38_cuda_gather_rows_bf16(const __nv_bfloat16* src, const int* row_indices, int num_rows, int hidden_size,
                                   __nv_bfloat16* dst, cudaStream_t stream) {
   if (num_rows <= 0 || hidden_size <= 0) return;
-  gather_rows_bf16_kernel<<<dim3((hidden_size + 255) / 256, num_rows), 256, 0, stream>>>(
+  gather_rows_bf16_kernel<<<dim3((hidden_size + 255) / 256, std::min(num_rows, kMaxGridDimY)), 256, 0, stream>>>(
       reinterpret_cast<const std::uint16_t*>(src), row_indices, num_rows, hidden_size,
       reinterpret_cast<std::uint16_t*>(dst));
   CUDA_CHECK(cudaGetLastError());
@@ -2331,7 +2339,7 @@ void qwen38_cuda_embed_lookup_f32(const __nv_bfloat16* embed_table, const std::i
 void qwen38_cuda_gather_rows_f32(const float* src, const int* row_indices, int num_rows, int hidden_size,
                                  float* dst, cudaStream_t stream) {
   if (num_rows <= 0 || hidden_size <= 0) return;
-  gather_rows_f32_kernel<<<dim3((hidden_size + 255) / 256, num_rows), 256, 0, stream>>>(
+  gather_rows_f32_kernel<<<dim3((hidden_size + 255) / 256, std::min(num_rows, kMaxGridDimY)), 256, 0, stream>>>(
       src, row_indices, num_rows, hidden_size, dst);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -2510,7 +2518,7 @@ void qwen38_cuda_unrotate_k_bf16_to_f32(const __nv_bfloat16* k_cache, const std:
     throw std::invalid_argument("qwen38_cuda_unrotate_k_bf16_to_f32 invalid shape");
   }
   const int kv_stride = num_kv_heads * head_dim;
-  unrotate_k_bf16_to_f32_kernel<<<dim3((kv_stride + 255) / 256, count), 256, 0, stream>>>(
+  unrotate_k_bf16_to_f32_kernel<<<dim3((kv_stride + 255) / 256, std::min(count, kMaxGridDimY)), 256, 0, stream>>>(
       reinterpret_cast<const std::uint16_t*>(k_cache), old_rope_pos_dev, slot_begin, count, num_kv_heads, head_dim,
       rotary_dim, rope_theta, k_pre_rope_out);
   CUDA_CHECK(cudaGetLastError());
@@ -2525,7 +2533,7 @@ void qwen38_cuda_rerotate_copy_k_bf16(const __nv_bfloat16* src_k_cache, const in
     throw std::invalid_argument("qwen38_cuda_rerotate_copy_k_bf16 invalid shape");
   }
   const int kv_stride = num_kv_heads * head_dim;
-  rerotate_copy_k_bf16_kernel<<<dim3((kv_stride + 255) / 256, count), 256, 0, stream>>>(
+  rerotate_copy_k_bf16_kernel<<<dim3((kv_stride + 255) / 256, std::min(count, kMaxGridDimY)), 256, 0, stream>>>(
       reinterpret_cast<const std::uint16_t*>(src_k_cache), src_slots_dev, delta_pos_dev, count, num_kv_heads, head_dim,
       rotary_dim, rope_theta, reinterpret_cast<std::uint16_t*>(dst_k_cache));
   CUDA_CHECK(cudaGetLastError());
@@ -2540,7 +2548,7 @@ void qwen38_cuda_rotate_f32_to_kv_bf16(const float* k_pre_rope_f32, const float*
     throw std::invalid_argument("qwen38_cuda_rotate_f32_to_kv_bf16 invalid shape");
   }
   const int kv_stride = num_kv_heads * head_dim;
-  rotate_f32_to_kv_bf16_kernel<<<dim3((kv_stride + 255) / 256, count), 256, 0, stream>>>(
+  rotate_f32_to_kv_bf16_kernel<<<dim3((kv_stride + 255) / 256, std::min(count, kMaxGridDimY)), 256, 0, stream>>>(
       k_pre_rope_f32, v_f32, target_rope_pos_dev, count, num_kv_heads, head_dim, rotary_dim, rope_theta,
       reinterpret_cast<std::uint16_t*>(k_cache_dst), reinterpret_cast<std::uint16_t*>(v_cache_dst));
   CUDA_CHECK(cudaGetLastError());

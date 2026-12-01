@@ -25,7 +25,10 @@ void validate_qwen38_profile_selection(const ingine::model::BackendCapabilities&
 
 bool qwen38_should_enable_thermal(const Qwen38Config& config, const ingine::model::RuntimeOptions& options) noexcept {
   if (options.strict_dense) return false;
-  if (options.kv_q4 || options.elastic_vram_max_tokens > 0 || options.kv_vram_mb > 0) return true;
+  if (options.kv_q4 || options.elastic_vram_max_tokens > 0 || options.elastic_vram_target_tokens > 0 ||
+      options.kv_vram_mb > 0 || options.elastic_ram_q4_cap_gib > 0.0) {
+    return true;
+  }
   // Auto-enable Thermal KV on production checkpoints (max_position_embeddings >= 32K) whenever requested
   // logical context exceeds native dense window (e.g. --max-ctx 589824 or 5242880).
   if (config.max_position_embeddings >= 32768 && options.max_ctx > config.max_position_embeddings) return true;
@@ -166,9 +169,13 @@ void validate_qwen38_runtime_options(const Qwen38Config& config, const ingine::m
                                 std::string(ingine::model::to_string(options.kv_cache_mode)) +
                                 "' (only per_pass is supported)");
   }
-  if (options.strict_dense &&
-      (options.kv_q4 || options.elastic_vram_max_tokens > 0 || options.kv_vram_mb > 0)) {
+  if (options.strict_dense && (options.kv_q4 || options.elastic_vram_max_tokens > 0 ||
+                               options.elastic_vram_target_tokens > 0 || options.kv_vram_mb > 0 ||
+                               options.elastic_ram_q4_cap_gib > 0.0)) {
     throw std::invalid_argument("qwen38-dense --strict-dense cannot be combined with --kv-q4 / Thermal KV options");
+  }
+  if (!options.elastic_nvme_spill_file.empty()) {
+    throw std::invalid_argument("qwen38-dense does not yet support --nvme-spill-file");
   }
   if (options.kv_fp8) {
     throw std::invalid_argument("qwen38-dense does not yet support kv_fp8");

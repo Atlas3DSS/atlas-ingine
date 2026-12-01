@@ -239,9 +239,119 @@ void test_oom_graceful_fallback() {
 
 }  // namespace
 
+void test_thermal_snapshot_parking_and_store_budget() {
+  FakeArena arena;
+  int live_stores = 0;
+  auto make_dummy_store = [&]() -> std::shared_ptr<void> {
+    ++live_stores;
+    return std::shared_ptr<void>(new int(42), [&](void* p) {
+      delete static_cast<int*>(p);
+      --live_stores;
+    });
+  };
+  auto park_thermal = [&](Qwen38ParkedCache& cache, const BackendStateIdentity& id,
+                          const std::vector<std::int32_t>& toks, int active_len, std::uint64_t store_bytes,
+                          std::size_t payload_bytes, bool is_root, int* ev_out = nullptr) -> bool {
+    void* buf = cache.reserve_vram_buffer(payload_bytes, ev_out);
+    bool in_vram = (buf != nullptr);
+    if (!buf) buf = cache.reserve_host_buffer(payload_bytes, ev_out);
+    if (!buf) return false;
+    std::memset(buf, 0x5a, payload_bytes);
+    Qwen38ThermalSnapshot snap;
+    snap.active_len = active_len;
+    snap.logical_len = static_cast<std::int64_t>(toks.size());
+    snap.micro_page_tokens = 256;
+    snap.n_sinks = 64;
+    snap.rope_mode = 0;
+    snap.hadamard_h256_kv = true;
+    snap.store_owner = make_dummy_store();
+    snap.store_ram_bytes = store_bytes;
+
+    Qwen38ParkedEntry e;
+    e.identity = id;
+    e.tokens = toks;
+    e.is_root_prefix = is_root;
+    e.is_thermal = true;
+    e.payload.ptr = buf;
+    e.payload.kv_k_bytes = payload_bytes;
+    e.thermal = std::move(snap);
+    e.in_vram = in_vram;
+    return cache.commit_entry(std::move(e), ev_out);
+  };
+
+  {
+    Qwen38ParkedCache cache(4000, 4000, arena.make_allocator());
+    cache.set_thermal_store_budget(9000);
+    const auto id_a = make_id("tenant-a");
+    const auto id_b = make_id("tenant-b");
+
+    const std::vector<std::int32_t> conv_a = {1, 2, 3, 4, 5, 6};
+    const std::vector<std::int32_t> conv_b = {1, 2, 9, 8, 7, 6};
+    const std::vector<std::int32_t> conv_c = {7, 8, 9, 10, 11, 12};
+
+    CHECK(park_thermal(cache, id_a, conv_a, 200, 4000, 1000, false));
+    CHECK(park_thermal(cache, id_a, conv_b, 200, 4000, 1000, false));
+    CHECK(live_stores == 2);
+    CHECK(cache.thermal_entries_count() == 2);
+    CHECK(cache.thermal_store_used_bytes() == 8000);
+
+    // Dense lookup MUST skip thermal snapshots (fail-closed).
+    CHECK(cache.find_longest_prefix(id_a, conv_a, {}).entry == nullptr);
+
+    // Thermal lookup hits Conv A on matching identity + window geometry.
+    const std::vector<std::int32_t> conv_a_t2 = {1, 2, 3, 4, 5, 6, 99, 100};
+    auto hit = cache.find_longest_thermal_prefix(id_a, conv_a_t2, {}, 256, 64, 0, true, 512, 480);
+    CHECK(hit.entry != nullptr);
+    CHECK(hit.from_vram);
+    CHECK(hit.entry->is_thermal);
+    CHECK(hit.entry->tokens == conv_a);
+
+    // Fail-closed checks: wrong namespace, wrong micro_page, wrong rope_mode, wrong hadamard_h256_kv.
+    CHECK(cache.find_longest_thermal_prefix(id_b, conv_a_t2, {}, 256, 64, 0, true, 512, 480).entry == nullptr);
+    CHECK(cache.find_longest_thermal_prefix(id_a, conv_a_t2, {}, 128, 64, 0, true, 512, 480).entry == nullptr);
+    CHECK(cache.find_longest_thermal_prefix(id_a, conv_a_t2, {}, 256, 64, 1, true, 512, 480).entry == nullptr);
+    CHECK(cache.find_longest_thermal_prefix(id_a, conv_a_t2, {}, 256, 64, 0, false, 512, 480).entry == nullptr);
+
+    // Detach Conv A store in-place: transfers ownership without cloning and immediately frees superseded VRAM payload.
+    auto detached = cache.detach_thermal_store(hit.entry);
+    CHECK(detached != nullptr);
+    CHECK(live_stores == 2);
+    CHECK(cache.thermal_entries_count() == 1);
+    CHECK(cache.thermal_store_used_bytes() == 4000);
+    CHECK(cache.stats().vram_used_bytes == 1000);
+    detached.reset();
+    CHECK(live_stores == 1);
+
+    // Budget enforcement: committing Conv C (6000 B) when Conv B (4000 B) is cached exceeds 9000 B -> evicts Conv B!
+    int ev = 0;
+    CHECK(park_thermal(cache, id_a, conv_c, 200, 6000, 1000, false, &ev));
+    CHECK(ev >= 1);
+    CHECK(live_stores == 1);
+    CHECK(cache.thermal_entries_count() == 1);
+    CHECK(cache.thermal_store_used_bytes() == 6000);
+
+    // Dense -> Thermal promotion: a Dense entry is matched by find_longest_thermal_prefix when no longer Thermal hit exists.
+    const std::vector<std::int32_t> dense_pref = {20, 21, 22};
+    const std::vector<std::int32_t> thermal_ext = {20, 21, 22, 23, 24, 25};
+    CHECK(park_helper(cache, id_a, dense_pref, 500, false, 0x33));
+    auto promo = cache.find_longest_thermal_prefix(id_a, thermal_ext, {}, 256, 64, 0, true, 512, 480);
+    CHECK(promo.entry != nullptr);
+    CHECK(!promo.entry->is_thermal);
+    CHECK(promo.entry->tokens == dense_pref);
+
+    cache.clear();
+    CHECK(live_stores == 0);
+    CHECK(cache.thermal_store_used_bytes() == 0);
+    CHECK(cache.thermal_entries_count() == 0);
+  }
+  CHECK(arena.live_vram.empty());
+  CHECK(arena.live_host.empty());
+}
+
 int main() {
   test_tier0_demotion_and_root_protection();
   test_oom_graceful_fallback();
+  test_thermal_snapshot_parking_and_store_budget();
   std::printf("PASS test_qwen38_parked_cache_cpu\n");
   return 0;
 }

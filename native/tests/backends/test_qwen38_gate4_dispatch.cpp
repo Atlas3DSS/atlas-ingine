@@ -269,6 +269,24 @@ void test_resolve_qwen38_runtime_options() {
     CHECK(plan.phys_max_ctx >= 16384);
     CHECK(plan.phys_max_ctx <= 32768);
   }
+  // Phase 2.5 Fix (d): --vram-target-tokens alone enables Thermal KV; --strict-dense rejects it; --nvme-spill-file fails pre-load.
+  {
+    RuntimeOptions target_only;
+    target_only.model_dir = nvfp4_dir;
+    target_only.max_ctx = 65536;
+    target_only.elastic_vram_target_tokens = 16384;
+    const auto plan = resolve_qwen38_runtime_options(target_only);
+    CHECK(plan.thermal_enabled);
+    CHECK(plan.thermal_vram_target_tokens == 16384);
+
+    RuntimeOptions bad_strict = target_only;
+    bad_strict.strict_dense = true;
+    CHECK_THROWS(resolve_qwen38_runtime_options(bad_strict), std::invalid_argument);
+
+    RuntimeOptions bad_spill = target_only;
+    bad_spill.elastic_nvme_spill_file = "/tmp/unsupported_spill.bin";
+    CHECK_THROWS(resolve_qwen38_runtime_options(bad_spill), std::invalid_argument);
+  }
 
   // BF16 Qwen3.8 checkpoint rejects dense_fp8=true fail-closed and allows dense_fp8=false.
   TempDir bf16_synth("bf16");
