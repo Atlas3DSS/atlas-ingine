@@ -62,6 +62,7 @@ struct Qwen38ParkedEntry {
   std::vector<std::uint8_t> token_mask;
   bool is_root_prefix = false;
   bool is_thermal = false;
+  bool is_intermediate = false;
   bool has_tip_logits = false;
   int tip_logits_pos = -1;
   std::vector<float> tip_logits;
@@ -96,12 +97,27 @@ class Qwen38ParkedCache {
 
   [[nodiscard]] std::size_t vram_budget_bytes() const noexcept { return vram_budget_bytes_; }
   [[nodiscard]] std::size_t host_budget_bytes() const noexcept { return host_budget_bytes_; }
+  [[nodiscard]] std::size_t vram_used_bytes() const noexcept {
+    return vram_used_bytes_atomic_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t external_vram_used_bytes() const noexcept {
+    return external_vram_used_fn_ ? external_vram_used_fn_() : 0ull;
+  }
   [[nodiscard]] std::uint64_t thermal_store_budget_bytes() const noexcept { return thermal_store_budget_bytes_; }
   [[nodiscard]] std::uint64_t thermal_store_used_bytes() const noexcept {
-    return thermal_store_used_bytes_.load(std::memory_order_relaxed);
+    return external_thermal_host_used_fn_ ? external_thermal_host_used_fn_()
+                                          : thermal_store_used_bytes_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] std::size_t thermal_entries_count() const noexcept { return thermal_entries_count_; }
   void set_thermal_store_budget(std::uint64_t budget_bytes) noexcept { thermal_store_budget_bytes_ = budget_bytes; }
+  // Registers an external atomic VRAM residency reader (e.g., Tier-0 VRAM cold Q4 pages) sharing vram_budget_bytes_.
+  void set_external_vram_used_fn(std::function<std::uint64_t()> fn) noexcept {
+    external_vram_used_fn_ = std::move(fn);
+  }
+  // Registers a deduplicated atomic Thermal Host-RAM residency reader (exact unique MultiParkedPage bytes).
+  void set_external_thermal_host_used_fn(std::function<std::uint64_t()> fn) noexcept {
+    external_thermal_host_used_fn_ = std::move(fn);
+  }
   [[nodiscard]] bool enabled() const noexcept { return vram_budget_bytes_ > 0 || host_budget_bytes_ > 0; }
 
   // Finds the longest fail-closed matching dense prefix (<= prompt_ids.size()) across Tier-0 VRAM and Tier-1 Host.
@@ -126,6 +142,10 @@ class Qwen38ParkedCache {
 
   // Evicts the least-recently-used Thermal entry (freeing both active payload and cold store). Returns true if freed.
   bool evict_one_thermal_store(int* evictions_out = nullptr) noexcept;
+
+  // Frees one Tier-0 VRAM checkpoint (demoting to Tier-1 Host if permitted) to make room for external Tier-0 VRAM
+  // allocations (such as cold Q4 Thermal pages). Falls back to evicting an LRU Thermal store if no VRAM checkpoints exist.
+  bool evict_one_vram_for_external(int* evictions_out = nullptr);
 
   // Checks if an exact (identity, tokens, token_mask) checkpoint is already parked in either tier.
   [[nodiscard]] bool contains_exact(const ingine::model::BackendStateIdentity& id,
@@ -181,8 +201,11 @@ class Qwen38ParkedCache {
 
   std::size_t vram_budget_bytes_ = 0;
   std::size_t host_budget_bytes_ = 0;
+  std::atomic<std::size_t> vram_used_bytes_atomic_{0};
   std::uint64_t thermal_store_budget_bytes_ = 0;
   std::atomic<std::uint64_t> thermal_store_used_bytes_{0};
+  std::function<std::uint64_t()> external_vram_used_fn_;
+  std::function<std::uint64_t()> external_thermal_host_used_fn_;
   std::size_t thermal_entries_count_ = 0;
   Qwen38ParkedAllocator alloc_;
   std::list<Qwen38ParkedEntry> vram_entries_;

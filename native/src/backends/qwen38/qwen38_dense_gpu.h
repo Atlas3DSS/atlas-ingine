@@ -64,12 +64,15 @@ struct Qwen38DenseLoadOptions {
   bool use_fast_attn = true;
   bool use_tc_prefill = true;     // cuBLASLt BF16-dequant TensorCore prefill for m >= 16 (SM >= 80, auto-guarded)
   bool allow_tc_sm120 = true;     // native Blackwell sm_120a TensorCore MMA (FP8 m16n8k32 + NVFP4 m16n8k16)
-  int park_mb = 0;                // Tier-0 VRAM conversation parking MiB (-1 auto, 0 off, >0 cap)
+  bool use_chunkwise_gdn = true;  // Phase 3 WY + cuBLASLt batched FP32 GDN prefill for m >= 16 (exact CUBLAS_COMPUTE_32F)
+  int park_mb = 0;                // Tier-0 VRAM conversation parking + cold Q4 pool MiB (-1 auto, 0 off, >0 cap)
   int park_host_mb = 0;           // Tier-1 pinned host RAM conversation parking MiB (0 off, >0 cap)
   bool thermal_enabled = false;   // Phase 2 H256 rotated Q4_0 Thermal KV overflow (up to 5M logical context)
   int thermal_vram_max_tokens = kQwen38DefaultThermalVramMax;
   int thermal_vram_target_tokens = kQwen38DefaultThermalVramTarget;
   int thermal_q_tail_tokens = kQwen38DefaultThermalQTail;
+  int thermal_checkpoint_stride = 4096;          // Phase 3 intermediate GDN+Thermal block-boundary checkpoint stride (<=0 off)
+  int thermal_max_intermediate_checkpoints = 2;  // Phase 3 max trailing intermediate checkpoints saved per prompt (0 off)
   std::uint64_t thermal_host_ram_cap_bytes = ingine::thermal_multi::kDefaultHostRamCapBytes;
   std::string revision = "482ca0f";
   int device_id = 0;

@@ -11,7 +11,10 @@
 #include "ingine/thermal_kv_multi.h"
 #include "model/thermal_kv_1021.h"
 
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <random>
@@ -476,6 +479,145 @@ void test_h256_rotated_q4_0_thermal_kv() {
 
 }  // namespace
 
+void test_cold_payload_tier_and_clone_shared() {
+  ThermalKvGeometry geom = ThermalKvGeometry::qwen38_27b();
+  geom.num_full_layers = 2;
+  geom.num_kv_heads = 2;
+  geom.head_dim = 256;
+  geom.micro_page_tokens = 32;
+  geom.sub_block_tokens = 16;
+  geom.hadamard_h256_kv = true;
+
+  const int L = geom.num_full_layers;
+  const int kv_dim = geom.kv_dim();
+  const int nt = geom.micro_page_tokens;
+  const std::size_t one_page_q4 = static_cast<std::size_t>(nt) * geom.parked_q4_bytes_per_token();
+
+  std::atomic<std::uint64_t> cap_ext{one_page_q4};  // fits exactly 1 page in external tier initially
+  std::atomic<std::uint64_t> live_ext{0};
+  std::atomic<std::uint64_t> live_host{0};
+  std::atomic<int> uploads{0};
+  std::atomic<int> downloads{0};
+
+  auto tier = std::make_shared<ColdPayloadTier>();
+  tier->alloc_payload = [&](std::size_t bytes) -> void* {
+    if (live_ext.load() + bytes > cap_ext.load()) return nullptr;
+    void* p = std::malloc(bytes);
+    if (p) live_ext.fetch_add(bytes);
+    return p;
+  };
+  tier->free_payload = [&](void* p, std::size_t bytes) {
+    if (!p) return;
+    std::free(p);
+    live_ext.fetch_sub(bytes);
+  };
+  tier->upload_payload = [&](void* dst, const void* src, std::size_t bytes) -> bool {
+    std::memcpy(dst, src, bytes);
+    uploads.fetch_add(1);
+    return true;
+  };
+  tier->download_payload = [&](void* dst, const void* src, std::size_t bytes) -> bool {
+    std::memcpy(dst, src, bytes);
+    downloads.fetch_add(1);
+    return true;
+  };
+  tier->on_page_host_alloc = [&](std::uint64_t hb) { live_host.fetch_add(hb); };
+  tier->on_page_host_free = [&](std::uint64_t hb) { live_host.fetch_sub(hb); };
+
+  auto make_kv = [&](int seed) {
+    std::vector<std::vector<float>> ks(static_cast<std::size_t>(L),
+                                       std::vector<float>(static_cast<std::size_t>(nt * kv_dim)));
+    std::vector<std::vector<float>> vs(static_cast<std::size_t>(L),
+                                       std::vector<float>(static_cast<std::size_t>(nt * kv_dim)));
+    std::mt19937 rng(static_cast<std::uint32_t>(seed));
+    std::normal_distribution<float> norm(0.0f, 0.5f);
+    for (int l = 0; l < L; ++l) {
+      for (float& x : ks[static_cast<std::size_t>(l)]) x = norm(rng);
+      for (float& x : vs[static_cast<std::size_t>(l)]) x = norm(rng);
+    }
+    return std::make_pair(std::move(ks), std::move(vs));
+  };
+
+  auto [k0, v0] = make_kv(11);
+  auto [k1, v1] = make_kv(22);
+  auto [k2, v2] = make_kv(33);
+  std::vector<const float*> kp0 = {k0[0].data(), k0[1].data()};
+  std::vector<const float*> vp0 = {v0[0].data(), v0[1].data()};
+  std::vector<const float*> kp1 = {k1[0].data(), k1[1].data()};
+  std::vector<const float*> vp1 = {v1[0].data(), v1[1].data()};
+  std::vector<const float*> kp2 = {k2[0].data(), k2[1].data()};
+  std::vector<const float*> vp2 = {v2[0].data(), v2[1].data()};
+  std::vector<std::int32_t> t0(static_cast<std::size_t>(nt), 101);
+  std::vector<std::int32_t> t1(static_cast<std::size_t>(nt), 202);
+  std::vector<std::int32_t> t2(static_cast<std::size_t>(nt), 303);
+
+  // Reference host-only store for bit-exact rehydration comparison.
+  DeepMetalMultiStore ref_store(geom);
+  CHECK(ref_store.park_page_pre_rope_f32(0, nt, kp0, vp0, nullptr, 0.0, &t0) == 0);
+  std::vector<std::vector<float>> ref_k0, ref_v0;
+  CHECK(ref_store.rehydrate_page_f32(0, ref_k0, ref_v0));
+
+  {
+    DeepMetalMultiStore store(geom);
+    store.set_cold_payload_tier(tier);
+
+    // Page 0 lands in external tier (zero host Q4_0 bytes).
+    CHECK(store.park_page_pre_rope_f32(0, nt, kp0, vp0, nullptr, 0.0, &t0) == 0);
+    CHECK(store.page(0).is_externally_backed());
+    CHECK(store.page(0).q4_payload.empty());
+    CHECK(store.used_external_bytes() == one_page_q4);
+    CHECK(live_ext.load() == one_page_q4);
+    CHECK(live_host.load() == store.used_ram_bytes());
+    CHECK(store.used_ram_bytes() < ref_store.used_ram_bytes());
+    CHECK(uploads.load() == 1);
+
+    // Rehydrate from external tier -> bit-exact match with Host reference!
+    std::vector<std::vector<float>> rk0, rv0;
+    CHECK(store.rehydrate_page_f32(0, rk0, rv0));
+    CHECK(downloads.load() == 1);
+    CHECK(rk0 == ref_k0);
+    CHECK(rv0 == ref_v0);
+
+    // Page 1 exceeds external cap -> transparent Host RAM fallback!
+    CHECK(store.park_page_pre_rope_f32(nt, nt, kp1, vp1, nullptr, 0.0, &t1) == 1);
+    CHECK(!store.page(1).is_externally_backed());
+    CHECK(store.page(1).q4_payload.size() == one_page_q4);
+    CHECK(live_ext.load() == one_page_q4);
+    CHECK(live_host.load() == store.used_ram_bytes());
+
+    // clone_shared(): ZERO duplicate external or host MultiParkedPage accounting!
+    const std::uint64_t ext_before = live_ext.load();
+    const std::uint64_t host_before = live_host.load();
+    auto clone = store.clone_shared();
+    CHECK(live_ext.load() == ext_before);
+    CHECK(live_host.load() == host_before);
+    CHECK(clone->page_count() == 2);
+
+    // Raise external cap and append page 2 ONLY to clone -> store stays at 2 pages!
+    cap_ext.store(one_page_q4 * 2u);
+    CHECK(clone->park_page_pre_rope_f32(2 * nt, nt, kp2, vp2, nullptr, 0.0, &t2) == 2);
+    CHECK(clone->page_count() == 3);
+    CHECK(store.page_count() == 2);
+    CHECK(live_ext.load() == one_page_q4 * 2u);
+
+    // Clearing original store preserves shared pages still held by clone!
+    store.clear();
+    CHECK(live_ext.load() == one_page_q4 * 2u);
+    CHECK(clone->rehydrate_page_f32(0, rk0, rv0));
+    CHECK(rk0 == ref_k0);
+
+    // CRC32C tamper detection on externally-backed page 0 fails closed!
+    CHECK(clone->corrupt_byte_for_test(0, 9));
+    CHECK(!clone->rehydrate_page_f32(0, rk0, rv0));
+    CHECK(rk0.empty());
+  }
+
+  // All external and deduplicated host accounting drops to exact 0 after last owner dies!
+  CHECK(live_ext.load() == 0);
+  CHECK(live_host.load() == 0);
+  std::printf("  [OK] Phase 3 ColdPayloadTier (external upload/download/fallback/CRC32C) + zero-copy clone_shared()\n");
+}
+
 int main() {
   test_geometries_and_5m_footprints();
   test_q4_0_bit_exact_with_inkling_and_multi_dim();
@@ -483,6 +625,7 @@ int main() {
   test_deepmetal_multi_store_qwen38_and_qwen4exp();
   test_series_c_build3_ab6a10c0_parity();
   test_h256_rotated_q4_0_thermal_kv();
+  test_cold_payload_tier_and_clone_shared();
   std::printf(g_fail ? "FAILED (%d checks)\n"
                      : "PASS thermal_kv_multi_cpu (all geometries, FP64 RoPE, Q4_0, v3 Build 3 ab6a10c0, H256 KV)\n",
               g_fail);

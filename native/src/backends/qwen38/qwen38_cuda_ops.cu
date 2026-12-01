@@ -3,10 +3,14 @@
 
 #include "core/device.h"
 
+#include <cublasLt.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ingine::backends::qwen38 {
@@ -1886,6 +1890,231 @@ __global__ void gdn_recurrent_prefill_exact_f32_kernel(
   }
 }
 
+constexpr int kWyChunk = 64;
+
+inline void wy_lt_check(cublasStatus_t st, const char* what) {
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error(std::string("qwen38_cuda_gdn_chunkwise_wy_prefill_f32 cuBLASLt ") + what + " failed (" +
+                             std::to_string(static_cast<int>(st)) + ")");
+  }
+}
+
+// Stage 1: Gather [c, vh, i, d] chunked Q/K/K_beta/K_g_beta/V_beta and cumulative log-decay G_cum / G_end.
+// Grid: N_c * num_v_heads (1D, avoids gridDim.y cap), Block: 128 threads (coalesced along d).
+__global__ void gdn_wy_stage1_gather_kernel(const float* __restrict__ q_norm, const float* __restrict__ k_norm,
+                                            const float* __restrict__ conv_out_packed, const float* __restrict__ a_seq,
+                                            const float* __restrict__ b_seq, const float* __restrict__ a_log,
+                                            const float* __restrict__ dt_bias, int seq_len, int num_k_heads,
+                                            int num_v_heads, int k_dim, int v_dim, float* __restrict__ Q_chk,
+                                            float* __restrict__ K_chk, float* __restrict__ K_beta,
+                                            float* __restrict__ K_g_beta, float* __restrict__ V_beta,
+                                            float* __restrict__ G_cum, float* __restrict__ G_end) {
+  const int slice = static_cast<int>(blockIdx.x);
+  const int c = slice / num_v_heads;
+  const int vh = slice % num_v_heads;
+  const int repeat_factor = num_v_heads / num_k_heads;
+  const int kh = vh / repeat_factor;
+  const int t_start = c * kWyChunk;
+  const int L_chunk = min(kWyChunk, seq_len - t_start);
+  const int kd_total = num_k_heads * k_dim;
+  const int vd_total = num_v_heads * v_dim;
+  const int cd = 2 * kd_total + vd_total;
+
+  __shared__ float s_g[kWyChunk];
+  __shared__ float s_beta[kWyChunk];
+
+  if (threadIdx.x < kWyChunk) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i < L_chunk) {
+      const int t = t_start + i;
+      const std::size_t ab_off = static_cast<std::size_t>(t) * static_cast<std::size_t>(num_v_heads) + vh;
+      s_beta[i] = 1.0f / (1.0f + expf(-b_seq[ab_off]));
+      const float neg_exp_alog = -expf(a_log[vh]);
+      s_g[i] = neg_exp_alog * dev_softplus(a_seq[ab_off] + dt_bias[vh]);
+    } else {
+      s_beta[i] = 0.0f;
+      s_g[i] = 0.0f;
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    float acc = 0.0f;
+    for (int r = 0; r < kWyChunk; ++r) {
+      acc += s_g[r];
+      s_g[r] = acc;
+    }
+    G_end[slice] = s_g[L_chunk - 1];
+  }
+  __syncthreads();
+
+  if (threadIdx.x < kWyChunk) {
+    G_cum[static_cast<std::size_t>(slice) * kWyChunk + threadIdx.x] = s_g[threadIdx.x];
+  }
+
+  const std::size_t base_k = static_cast<std::size_t>(slice) * kWyChunk * static_cast<std::size_t>(k_dim);
+  const std::size_t base_v = static_cast<std::size_t>(slice) * kWyChunk * static_cast<std::size_t>(v_dim);
+
+  for (int i = 0; i < kWyChunk; ++i) {
+    const std::size_t dst_k = base_k + static_cast<std::size_t>(i) * static_cast<std::size_t>(k_dim);
+    const std::size_t dst_v = base_v + static_cast<std::size_t>(i) * static_cast<std::size_t>(v_dim);
+    if (i < L_chunk) {
+      const int t = t_start + i;
+      const float b_i = s_beta[i];
+      const float bg_i = b_i * expf(s_g[i]);
+      const std::size_t qk_off =
+          (static_cast<std::size_t>(t) * static_cast<std::size_t>(num_k_heads) + kh) * static_cast<std::size_t>(k_dim);
+      const std::size_t v_off =
+          static_cast<std::size_t>(t) * static_cast<std::size_t>(cd) + static_cast<std::size_t>(2 * kd_total + vh * v_dim);
+      for (int d = static_cast<int>(threadIdx.x); d < k_dim; d += static_cast<int>(blockDim.x)) {
+        const float qv = q_norm[qk_off + d];
+        const float kv = k_norm[qk_off + d];
+        Q_chk[dst_k + d] = qv;
+        K_chk[dst_k + d] = kv;
+        K_beta[dst_k + d] = kv * b_i;
+        K_g_beta[dst_k + d] = kv * bg_i;
+      }
+      for (int d = static_cast<int>(threadIdx.x); d < v_dim; d += static_cast<int>(blockDim.x)) {
+        V_beta[dst_v + d] = conv_out_packed[v_off + d] * b_i;
+      }
+    } else {
+      for (int d = static_cast<int>(threadIdx.x); d < k_dim; d += static_cast<int>(blockDim.x)) {
+        Q_chk[dst_k + d] = 0.0f;
+        K_chk[dst_k + d] = 0.0f;
+        K_beta[dst_k + d] = 0.0f;
+        K_g_beta[dst_k + d] = 0.0f;
+      }
+      for (int d = static_cast<int>(threadIdx.x); d < v_dim; d += static_cast<int>(blockDim.x)) {
+        V_beta[dst_v + d] = 0.0f;
+      }
+    }
+  }
+}
+
+// Stage 2: Exact 64x64 unit lower-triangular inversion T_wy = (I + M)^{-1} in-place on A_raw,
+// and fused causal log-decay scaling QK -> P. Grid: N_c * num_v_heads, Block: 64 threads.
+__global__ void gdn_wy_stage2_invert_and_scale_kernel(const float* __restrict__ G_cum, int seq_len, int num_v_heads,
+                                                      float* __restrict__ A_raw_inout, float* __restrict__ QK_inout) {
+  const int slice = static_cast<int>(blockIdx.x);
+  const int c = slice / num_v_heads;
+  const int L_chunk = min(kWyChunk, seq_len - c * kWyChunk);
+  const int tid = static_cast<int>(threadIdx.x);
+
+  __shared__ float s_g[kWyChunk];
+  __shared__ float s_M[kWyChunk][kWyChunk + 1];
+  __shared__ float s_T[kWyChunk][kWyChunk + 1];
+
+  s_g[tid] = G_cum[static_cast<std::size_t>(slice) * kWyChunk + tid];
+  __syncthreads();
+
+  float* a_slice = A_raw_inout + static_cast<std::size_t>(slice) * (kWyChunk * kWyChunk);
+  float* qk_slice = QK_inout + static_cast<std::size_t>(slice) * (kWyChunk * kWyChunk);
+
+  for (int i = 0; i < kWyChunk; ++i) {
+    const bool valid_i = (i < L_chunk);
+    const float decay = (valid_i && tid <= i) ? expf(s_g[i] - s_g[tid]) : 0.0f;
+    s_M[i][tid] = (valid_i && tid < i) ? (a_slice[i * kWyChunk + tid] * decay) : 0.0f;
+    qk_slice[i * kWyChunk + tid] = (valid_i && tid <= i) ? (qk_slice[i * kWyChunk + tid] * decay) : 0.0f;
+    s_T[i][tid] = (i == tid) ? 1.0f : 0.0f;
+  }
+  __syncthreads();
+
+  for (int i = 1; i < L_chunk; ++i) {
+    if (tid < i) {
+      float acc = 0.0f;
+      for (int k = tid; k < i; ++k) {
+        acc += s_M[i][k] * s_T[k][tid];
+      }
+      s_T[i][tid] = -acc;
+    }
+    __syncthreads();
+  }
+
+  for (int i = 0; i < kWyChunk; ++i) {
+    a_slice[i * kWyChunk + tid] = s_T[i][tid];
+  }
+}
+
+// Stage 2b: In-place decay scaling Q_chk -> Q_g (exp(G_i)) and K_chk -> K_end (exp(G_end - G_i)).
+__global__ void gdn_wy_stage2b_scale_qk_kernel(const float* __restrict__ G_cum, const float* __restrict__ G_end,
+                                               int seq_len, int num_v_heads, int k_dim, float* __restrict__ Q_inout,
+                                               float* __restrict__ K_inout) {
+  const int slice = static_cast<int>(blockIdx.x);
+  const int c = slice / num_v_heads;
+  const int L_chunk = min(kWyChunk, seq_len - c * kWyChunk);
+
+  __shared__ float s_g[kWyChunk];
+  if (threadIdx.x < kWyChunk) {
+    s_g[threadIdx.x] = G_cum[static_cast<std::size_t>(slice) * kWyChunk + threadIdx.x];
+  }
+  __syncthreads();
+
+  const float g_end = G_end[slice];
+  const std::size_t base_k = static_cast<std::size_t>(slice) * kWyChunk * static_cast<std::size_t>(k_dim);
+  for (int i = 0; i < L_chunk; ++i) {
+    const float eg = expf(s_g[i]);
+    const float eg_end = expf(g_end - s_g[i]);
+    const std::size_t off = base_k + static_cast<std::size_t>(i) * static_cast<std::size_t>(k_dim);
+    for (int d = static_cast<int>(threadIdx.x); d < k_dim; d += static_cast<int>(blockDim.x)) {
+      Q_inout[off + d] *= eg;
+      K_inout[off + d] *= eg_end;
+    }
+  }
+}
+
+// Stage 4 helper: Snapshot incoming chunk state S -> H_all[c] and decay S *= exp(G_end[c]).
+__global__ void gdn_wy_stage4_snapshot_and_decay_state_kernel(float* __restrict__ S, float* __restrict__ H_all_c,
+                                                              const float* __restrict__ G_end_c, int num_v_heads,
+                                                              std::size_t state_elems) {
+  const int vh = static_cast<int>(blockIdx.y);
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (vh >= num_v_heads || idx >= state_elems) return;
+  const std::size_t off = static_cast<std::size_t>(vh) * state_elems + idx;
+  const float s_old = S[off];
+  H_all_c[off] = s_old;
+  S[off] = s_old * expf(G_end_c[vh]);
+}
+
+// Stage 5: RMSNorm + SiLU(z) gating and scatter from [c, vh, i, vd] -> [t, vh, vd].
+// Grid: seq_len * num_v_heads (1D, avoids gridDim.y cap).
+__global__ void gdn_wy_stage5_rmsnorm_scatter_kernel(const float* __restrict__ O_chk, const float* __restrict__ z_seq,
+                                                     const float* __restrict__ norm_weight, float rms_eps, int seq_len,
+                                                     int num_v_heads, int v_dim, float* __restrict__ out_seq) {
+  const int blk = static_cast<int>(blockIdx.x);
+  const int t = blk / num_v_heads;
+  const int vh = blk % num_v_heads;
+  if (t >= seq_len) return;
+  const int c = t / kWyChunk;
+  const int i = t - c * kWyChunk;
+  const std::size_t slice = static_cast<std::size_t>(c) * static_cast<std::size_t>(num_v_heads) + vh;
+  const float* core = O_chk + (slice * kWyChunk + static_cast<std::size_t>(i)) * static_cast<std::size_t>(v_dim);
+  const std::size_t zv_off =
+      (static_cast<std::size_t>(t) * static_cast<std::size_t>(num_v_heads) + vh) * static_cast<std::size_t>(v_dim);
+
+  float sq_sum = 0.0f;
+  for (int vd = static_cast<int>(threadIdx.x); vd < v_dim; vd += static_cast<int>(blockDim.x)) {
+    const float v = core[vd];
+    sq_sum += v * v;
+  }
+  sq_sum = warp_sum(sq_sum);
+  __shared__ float s_red[8];
+  if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = sq_sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float tot = 0.0f;
+    const int wcount = static_cast<int>(blockDim.x >> 5);
+    for (int w = 0; w < wcount; ++w) tot += s_red[w];
+    s_red[0] = rsqrtf(tot / static_cast<float>(v_dim) + rms_eps);
+  }
+  __syncthreads();
+
+  const float inv_rms = s_red[0];
+  for (int vd = static_cast<int>(threadIdx.x); vd < v_dim; vd += static_cast<int>(blockDim.x)) {
+    const float zv = z_seq[zv_off + vd];
+    out_seq[zv_off + vd] = norm_weight[vd] * (core[vd] * inv_rms) * dev_silu(zv);
+  }
+}
+
 }  // namespace
 
 void qwen38_cuda_f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t n, cudaStream_t stream) {
@@ -2597,6 +2826,319 @@ void qwen38_cuda_gdn_recurrent_prefill_f32(const float* conv_out_packed, const f
         qn, kn, conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight, rms_eps, seq_len, num_k_heads,
         num_v_heads, k_dim, v_dim, recurrent_state, out_seq);
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+struct Qwen38GdnWyContext::Impl {
+  struct LtPlanKey {
+    int op_mode = 0;  // 0=NN, 1=NT, 2=TN in row-major C = op(A) @ op(B)
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    int batch = 0;
+    bool operator==(const LtPlanKey&) const = default;
+  };
+  struct LtPlanKeyHash {
+    std::size_t operator()(const LtPlanKey& x) const noexcept {
+      std::size_t h = static_cast<std::size_t>(x.op_mode);
+      h = h * 1315423911u + static_cast<std::size_t>(x.m);
+      h = h * 1315423911u + static_cast<std::size_t>(x.n);
+      h = h * 1315423911u + static_cast<std::size_t>(x.k);
+      h = h * 1315423911u + static_cast<std::size_t>(x.batch);
+      return h;
+    }
+  };
+  struct LtPlan {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a = nullptr;
+    cublasLtMatrixLayout_t b = nullptr;
+    cublasLtMatrixLayout_t c = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool has_algo = false;
+  };
+
+  int device_id = -1;
+  cublasLtHandle_t lt = nullptr;
+  void* lt_ws = nullptr;
+  std::size_t lt_ws_bytes = 0;
+  float* scratch = nullptr;
+  std::size_t scratch_floats = 0;
+  std::unordered_map<LtPlanKey, LtPlan, LtPlanKeyHash> plans;
+
+  void clear_plans() noexcept {
+    for (auto& kv : plans) {
+      auto& p = kv.second;
+      if (p.c) cublasLtMatrixLayoutDestroy(p.c);
+      if (p.b) cublasLtMatrixLayoutDestroy(p.b);
+      if (p.a) cublasLtMatrixLayoutDestroy(p.a);
+      if (p.op) cublasLtMatmulDescDestroy(p.op);
+    }
+    plans.clear();
+  }
+
+  void release() noexcept {
+    if (device_id >= 0) (void)cudaSetDevice(device_id);
+    clear_plans();
+    if (lt) {
+      cublasLtDestroy(lt);
+      lt = nullptr;
+    }
+    if (lt_ws) {
+      (void)cudaFree(lt_ws);
+      lt_ws = nullptr;
+      lt_ws_bytes = 0;
+    }
+    if (scratch) {
+      (void)cudaFree(scratch);
+      scratch = nullptr;
+      scratch_floats = 0;
+    }
+    device_id = -1;
+  }
+
+  ~Impl() { release(); }
+
+  void ensure_ready(std::size_t need_floats) {
+    int cur_dev = 0;
+    CUDA_CHECK(cudaGetDevice(&cur_dev));
+    if (device_id >= 0 && device_id != cur_dev) {
+      release();
+    }
+    device_id = cur_dev;
+    if (!lt) {
+      wy_lt_check(cublasLtCreate(&lt), "create");
+    }
+    constexpr std::size_t kWsBytes = 4ull << 20;
+    if (!lt_ws) {
+      CUDA_CHECK(cudaMalloc(&lt_ws, kWsBytes));
+      lt_ws_bytes = kWsBytes;
+    }
+    if (scratch_floats < need_floats) {
+      if (scratch) {
+        CUDA_CHECK(cudaFree(scratch));
+        scratch = nullptr;
+        scratch_floats = 0;
+      }
+      CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&scratch), need_floats * sizeof(float)));
+      scratch_floats = need_floats;
+    }
+  }
+
+  const LtPlan& get_plan(int op_mode, int m, int n, int k, int batch) {
+    const LtPlanKey key{op_mode, m, n, k, batch};
+    auto it = plans.find(key);
+    if (it != plans.end()) return it->second;
+    if (plans.size() >= 256) clear_plans();
+
+    LtPlan p;
+    cublasLtMatmulPreference_t pref = nullptr;
+    auto cleanup = [&]() {
+      if (pref) cublasLtMatmulPreferenceDestroy(pref);
+      if (p.c) cublasLtMatrixLayoutDestroy(p.c);
+      if (p.b) cublasLtMatrixLayoutDestroy(p.b);
+      if (p.a) cublasLtMatrixLayoutDestroy(p.a);
+      if (p.op) cublasLtMatmulDescDestroy(p.op);
+    };
+    try {
+      // Exact IEEE FP32 accumulation (CUBLAS_COMPUTE_32F — zero TF32 truncation drift across long contexts).
+      wy_lt_check(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc_create");
+      const cublasOperation_t ta = (op_mode == 1) ? CUBLAS_OP_T : CUBLAS_OP_N;
+      const cublasOperation_t tb = (op_mode == 2) ? CUBLAS_OP_T : CUBLAS_OP_N;
+      wy_lt_check(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "ta");
+      wy_lt_check(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)), "tb");
+
+      // Row-major C[m,n] = op(A)[m,k] @ op(B)[k,n] <=> Col-major C^T[n,m] = op_lt(B)[n,k] @ op_lt(A)[k,m].
+      const std::uint64_t a_rows = (op_mode == 1) ? static_cast<std::uint64_t>(k) : static_cast<std::uint64_t>(n);
+      const std::uint64_t a_cols = (op_mode == 1) ? static_cast<std::uint64_t>(n) : static_cast<std::uint64_t>(k);
+      const std::int64_t a_ld = static_cast<std::int64_t>(a_rows);
+      const std::uint64_t b_rows = (op_mode == 2) ? static_cast<std::uint64_t>(m) : static_cast<std::uint64_t>(k);
+      const std::uint64_t b_cols = (op_mode == 2) ? static_cast<std::uint64_t>(k) : static_cast<std::uint64_t>(m);
+      const std::int64_t b_ld = static_cast<std::int64_t>(b_rows);
+
+      wy_lt_check(cublasLtMatrixLayoutCreate(&p.a, CUDA_R_32F, a_rows, a_cols, a_ld), "layout_a");
+      wy_lt_check(cublasLtMatrixLayoutCreate(&p.b, CUDA_R_32F, b_rows, b_cols, b_ld), "layout_b");
+      wy_lt_check(cublasLtMatrixLayoutCreate(&p.c, CUDA_R_32F, static_cast<std::uint64_t>(n),
+                                             static_cast<std::uint64_t>(m), static_cast<std::int64_t>(n)),
+                  "layout_c");
+
+      const std::int32_t bcnt = static_cast<std::int32_t>(batch);
+      const std::int64_t stride_lt_a = static_cast<std::int64_t>(k) * static_cast<std::int64_t>(n);
+      const std::int64_t stride_lt_b = static_cast<std::int64_t>(m) * static_cast<std::int64_t>(k);
+      const std::int64_t stride_lt_c = static_cast<std::int64_t>(m) * static_cast<std::int64_t>(n);
+      wy_lt_check(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bcnt, sizeof(bcnt)),
+                  "a_batch");
+      wy_lt_check(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bcnt, sizeof(bcnt)),
+                  "b_batch");
+      wy_lt_check(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bcnt, sizeof(bcnt)),
+                  "c_batch");
+      wy_lt_check(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_lt_a,
+                                                   sizeof(stride_lt_a)),
+                  "a_stride");
+      wy_lt_check(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_lt_b,
+                                                   sizeof(stride_lt_b)),
+                  "b_stride");
+      wy_lt_check(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_lt_c,
+                                                   sizeof(stride_lt_c)),
+                  "c_stride");
+
+      wy_lt_check(cublasLtMatmulPreferenceCreate(&pref), "pref_create");
+      wy_lt_check(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes,
+                                                       sizeof(lt_ws_bytes)),
+                  "pref_ws");
+      cublasLtMatmulHeuristicResult_t heur{};
+      int found = 0;
+      const cublasStatus_t hst = cublasLtMatmulAlgoGetHeuristic(lt, p.op, p.a, p.b, p.c, p.c, pref, 1, &heur, &found);
+      cublasLtMatmulPreferenceDestroy(pref);
+      pref = nullptr;
+      if (hst == CUBLAS_STATUS_SUCCESS && found > 0) {
+        p.algo = heur.algo;
+        p.has_algo = true;
+      }
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+    return plans.emplace(key, p).first->second;
+  }
+
+  void run_gemm(int op_mode, int m, int n, int k, int batch, float alpha, const float* A, const float* B, float beta,
+                float* C, cudaStream_t stream) {
+    const LtPlan& p = get_plan(op_mode, m, n, k, batch);
+    wy_lt_check(cublasLtMatmul(lt, p.op, &alpha, B, p.a, A, p.b, &beta, C, p.c, C, p.c,
+                               p.has_algo ? &p.algo : nullptr, lt_ws, lt_ws_bytes, stream),
+                "matmul");
+  }
+};
+
+Qwen38GdnWyContext::Qwen38GdnWyContext() : impl_(std::make_unique<Impl>()) {}
+Qwen38GdnWyContext::~Qwen38GdnWyContext() = default;
+
+void Qwen38GdnWyContext::release() noexcept {
+  if (impl_) impl_->release();
+}
+
+std::uint64_t Qwen38GdnWyContext::device_bytes() const noexcept {
+  if (!impl_) return 0ull;
+  return static_cast<std::uint64_t>(impl_->scratch_floats) * sizeof(float) +
+         static_cast<std::uint64_t>(impl_->lt_ws_bytes);
+}
+
+void qwen38_cuda_gdn_chunkwise_wy_prefill_f32(const float* conv_out_packed, const float* z_seq, const float* a_seq,
+                                              const float* b_seq, const float* a_log, const float* dt_bias,
+                                              const float* norm_weight, float rms_eps, int seq_len, int num_k_heads,
+                                              int num_v_heads, int k_dim, int v_dim, float* recurrent_state,
+                                              float* qk_norm_scratch, float* out_seq, Qwen38GdnWyContext& wy_ctx,
+                                              cudaStream_t stream) {
+  if (seq_len == 0) return;
+  if (seq_len < 0 || num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads % num_k_heads != 0 || k_dim <= 0 ||
+      k_dim > 256 || v_dim <= 0 || v_dim > 512) {
+    throw std::invalid_argument("qwen38_cuda_gdn_chunkwise_wy_prefill_f32 invalid dimensions");
+  }
+  if (seq_len < 16) {
+    qwen38_cuda_gdn_recurrent_prefill_f32(conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight, rms_eps,
+                                          seq_len, num_k_heads, num_v_heads, k_dim, v_dim, recurrent_state,
+                                          qk_norm_scratch, out_seq, stream, false);
+    return;
+  }
+
+  // Stage 0: Identical L2 normalization of Q and K (q scaled by 1/sqrt(k_dim)).
+  const std::size_t qk_elems = static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(num_k_heads * k_dim);
+  float* qn = qk_norm_scratch;
+  float* kn = qn + qk_elems;
+  gdn_normalize_qk_packed_f32_kernel<<<dim3(num_k_heads, seq_len), 128, 0, stream>>>(
+      conv_out_packed, seq_len, num_k_heads, num_v_heads, k_dim, v_dim, qn, kn);
+  CUDA_CHECK(cudaGetLastError());
+
+  const int n_chunks = (seq_len + kWyChunk - 1) / kWyChunk;
+  const int B_all = n_chunks * num_v_heads;
+  const std::size_t ck_elems = static_cast<std::size_t>(B_all) * kWyChunk * static_cast<std::size_t>(k_dim);
+  const std::size_t cv_elems = static_cast<std::size_t>(B_all) * kWyChunk * static_cast<std::size_t>(v_dim);
+  const std::size_t cc_elems = static_cast<std::size_t>(B_all) * kWyChunk * kWyChunk;
+  const std::size_t state_elems = static_cast<std::size_t>(k_dim) * static_cast<std::size_t>(v_dim);
+  const std::size_t h_all_elems = static_cast<std::size_t>(B_all) * state_elems;
+  const std::size_t g_cum_elems = static_cast<std::size_t>(B_all) * kWyChunk;
+  const std::size_t g_end_elems = static_cast<std::size_t>(B_all);
+
+  auto align64 = [](std::size_t x) noexcept { return (x + 63u) & ~std::size_t(63u); };
+  std::size_t off = 0;
+  const std::size_t o_Q = off;       off += align64(ck_elems);
+  const std::size_t o_K = off;       off += align64(ck_elems);
+  const std::size_t o_Kbeta = off;   off += align64(ck_elems);  // reused for W after Stage 1b
+  const std::size_t o_Kgbeta = off;  off += align64(ck_elems);
+  const std::size_t o_Vbeta = off;   off += align64(cv_elems);  // reused for O_chk after Stage 3
+  const std::size_t o_U = off;       off += align64(cv_elems);  // updated in-place to V_new (Delta) in Stage 4
+  const std::size_t o_A = off;       off += align64(cc_elems);  // updated in-place to T_wy in Stage 2
+  const std::size_t o_QK = off;      off += align64(cc_elems);  // updated in-place to P in Stage 2
+  const std::size_t o_Hall = off;    off += align64(h_all_elems);
+  const std::size_t o_Gcum = off;    off += align64(g_cum_elems);
+  const std::size_t o_Gend = off;    off += align64(g_end_elems);
+
+  auto* ctx = wy_ctx.impl();
+  ctx->ensure_ready(off);
+  float* base = ctx->scratch;
+  float* Q_chk = base + o_Q;
+  float* K_chk = base + o_K;
+  float* K_beta = base + o_Kbeta;
+  float* K_g_beta = base + o_Kgbeta;
+  float* V_beta = base + o_Vbeta;
+  float* U_buf = base + o_U;
+  float* A_raw = base + o_A;
+  float* QK_buf = base + o_QK;
+  float* H_all = base + o_Hall;
+  float* G_cum = base + o_Gcum;
+  float* G_end = base + o_Gend;
+
+  // Stage 1: Coalesced chunk gather + cumulative log-decay.
+  gdn_wy_stage1_gather_kernel<<<B_all, 128, 0, stream>>>(qn, kn, conv_out_packed, a_seq, b_seq, a_log, dt_bias, seq_len,
+                                                         num_k_heads, num_v_heads, k_dim, v_dim, Q_chk, K_chk, K_beta,
+                                                         K_g_beta, V_beta, G_cum, G_end);
+  CUDA_CHECK(cudaGetLastError());
+
+  // Stage 1b: Intra-chunk Gram products A_raw = K_beta @ K_chk^T and QK = Q_chk @ K_chk^T.
+  ctx->run_gemm(/*NT=*/1, kWyChunk, kWyChunk, k_dim, B_all, 1.0f, K_beta, K_chk, 0.0f, A_raw, stream);
+  ctx->run_gemm(/*NT=*/1, kWyChunk, kWyChunk, k_dim, B_all, 1.0f, Q_chk, K_chk, 0.0f, QK_buf, stream);
+
+  // Stage 2: Exact 64x64 triangular inversion A_raw -> T_wy and causal decay QK -> P.
+  gdn_wy_stage2_invert_and_scale_kernel<<<B_all, kWyChunk, 0, stream>>>(G_cum, seq_len, num_v_heads, A_raw, QK_buf);
+  CUDA_CHECK(cudaGetLastError());
+
+  // Stage 2b: In-place Q_chk -> Q_g and K_chk -> K_end.
+  gdn_wy_stage2b_scale_qk_kernel<<<B_all, 128, 0, stream>>>(G_cum, G_end, seq_len, num_v_heads, k_dim, Q_chk, K_chk);
+  CUDA_CHECK(cudaGetLastError());
+
+  // Stage 3: WY factors W = T_wy @ K_g_beta (into K_beta) and U = T_wy @ V_beta.
+  float* W_buf = K_beta;
+  ctx->run_gemm(/*NN=*/0, kWyChunk, k_dim, kWyChunk, B_all, 1.0f, A_raw, K_g_beta, 0.0f, W_buf, stream);
+  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, kWyChunk, B_all, 1.0f, A_raw, V_beta, 0.0f, U_buf, stream);
+
+  // Stage 4: Inter-chunk recurrence across only n_chunks = ceil(seq_len / 64) steps (batch = num_v_heads).
+  const std::size_t chunk_ck = static_cast<std::size_t>(num_v_heads) * kWyChunk * static_cast<std::size_t>(k_dim);
+  const std::size_t chunk_cv = static_cast<std::size_t>(num_v_heads) * kWyChunk * static_cast<std::size_t>(v_dim);
+  const std::size_t chunk_state = static_cast<std::size_t>(num_v_heads) * state_elems;
+  const dim3 state_grid(static_cast<unsigned int>((state_elems + 255u) / 256u),
+                        static_cast<unsigned int>(num_v_heads));
+  for (int c = 0; c < n_chunks; ++c) {
+    const float* W_c = W_buf + static_cast<std::size_t>(c) * chunk_ck;
+    const float* K_end_c = K_chk + static_cast<std::size_t>(c) * chunk_ck;
+    float* U_c = U_buf + static_cast<std::size_t>(c) * chunk_cv;  // becomes V_new_c = Delta_c
+    float* H_c = H_all + static_cast<std::size_t>(c) * chunk_state;
+    const float* G_end_c = G_end + static_cast<std::size_t>(c) * static_cast<std::size_t>(num_v_heads);
+
+    ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, k_dim, num_v_heads, -1.0f, W_c, recurrent_state, 1.0f, U_c, stream);
+    gdn_wy_stage4_snapshot_and_decay_state_kernel<<<state_grid, 256, 0, stream>>>(recurrent_state, H_c, G_end_c,
+                                                                                   num_v_heads, state_elems);
+    CUDA_CHECK(cudaGetLastError());
+    ctx->run_gemm(/*TN=*/2, k_dim, v_dim, kWyChunk, num_v_heads, 1.0f, K_end_c, U_c, 1.0f, recurrent_state, stream);
+  }
+
+  // Stage 5: Parallel intra+inter chunk outputs O_chk = Q_g @ H_all + P @ V_new (reuses V_beta buffer).
+  float* O_chk = V_beta;
+  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, k_dim, B_all, 1.0f, Q_chk, H_all, 0.0f, O_chk, stream);
+  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, kWyChunk, B_all, 1.0f, QK_buf, U_buf, 1.0f, O_chk, stream);
+
+  const int block = ((std::max(32, std::min(256, v_dim)) + 31) / 32) * 32;
+  gdn_wy_stage5_rmsnorm_scatter_kernel<<<seq_len * num_v_heads, block, 0, stream>>>(
+      O_chk, z_seq, norm_weight, rms_eps, seq_len, num_v_heads, v_dim, out_seq);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -369,10 +369,90 @@ void test_thermal_snapshot_parking_and_store_budget() {
   CHECK(arena.live_host.empty());
 }
 
+void test_unified_external_vram_budget_and_intermediate() {
+  FakeArena arena;
+  std::atomic<std::uint64_t> ext_vram{0};
+  std::atomic<std::uint64_t> ext_host{0};
+  const auto id = make_id();
+
+  {
+    Qwen38ParkedCache cache(/*vram_budget=*/4000, /*host_budget=*/8000, arena.make_allocator());
+    cache.set_thermal_store_budget(5000);
+    cache.set_external_vram_used_fn([&]() noexcept { return ext_vram.load(std::memory_order_relaxed); });
+    cache.set_external_thermal_host_used_fn([&]() noexcept { return ext_host.load(std::memory_order_relaxed); });
+
+    auto park_th = [&](std::vector<std::int32_t> toks, std::uint64_t store_ext_vram, std::uint64_t store_host,
+                       std::size_t active_bytes, bool is_interm, int* ev_out = nullptr) -> bool {
+      void* p = cache.reserve_vram_buffer(active_bytes, ev_out);
+      bool in_vram = (p != nullptr);
+      if (!p) p = cache.reserve_host_buffer(active_bytes, ev_out);
+      if (!p) return false;
+      ext_vram.fetch_add(store_ext_vram, std::memory_order_relaxed);
+      ext_host.fetch_add(store_host, std::memory_order_relaxed);
+      std::shared_ptr<void> owner(new int(1), [&, store_ext_vram, store_host](int* ip) {
+        delete ip;
+        ext_vram.fetch_sub(store_ext_vram, std::memory_order_relaxed);
+        ext_host.fetch_sub(store_host, std::memory_order_relaxed);
+      });
+      Qwen38ParkedEntry e;
+      e.identity = id;
+      e.tokens = std::move(toks);
+      e.is_thermal = true;
+      e.is_intermediate = is_interm;
+      e.in_vram = in_vram;
+      e.payload.ptr = p;
+      e.payload.gdn_conv_bytes = active_bytes;
+      Qwen38ThermalSnapshot snap;
+      snap.active_len = 64;
+      snap.logical_len = static_cast<std::int64_t>(e.tokens.size());
+      snap.micro_page_tokens = 256;
+      snap.n_sinks = 64;
+      snap.rope_mode = 0;
+      snap.hadamard_h256_kv = true;
+      snap.store_owner = std::move(owner);
+      snap.store_ram_bytes = store_host;
+      e.thermal = std::move(snap);
+      return cache.commit_entry(std::move(e), ev_out);
+    };
+
+    // Commit intermediate + tip sharing 4000 B total VRAM budget:
+    // Entry 1: active=1000 B (VRAM) + ext_vram=1500 B -> total VRAM = 2500 B <= 4000 B.
+    CHECK(park_th({1, 2, 3}, 1500, 500, 1000, /*is_interm=*/true));
+    CHECK(cache.vram_used_bytes() == 1000);
+    CHECK(cache.external_vram_used_bytes() == 1500);
+    CHECK(cache.thermal_store_used_bytes() == 500);
+
+    const std::vector<std::int32_t> q_ids = {1, 2, 3, 99};
+    auto hit_i = cache.find_longest_thermal_prefix(id, q_ids, {}, 256, 64, 0, true, 512, 480);
+    CHECK(hit_i.entry != nullptr);
+    CHECK(hit_i.entry->is_intermediate);
+
+    // Requesting 2000 B active VRAM now exceeds unified 4000 B budget (1000 + 1500 + 2000 = 4500 > 4000)
+    // -> reserve_vram_buffer demotes Entry 1 to Host, freeing 1000 B VRAM so 1500 + 2000 = 3500 <= 4000 succeeds!
+    int ev = 0;
+    CHECK(park_th({4, 5, 6}, 0, 500, 2000, /*is_interm=*/false, &ev));
+    CHECK(cache.stats().host_demotions >= 1);
+    CHECK(cache.vram_used_bytes() + cache.external_vram_used_bytes() <= 4000);
+
+    // evict_one_vram_for_external demotes Entry 2 (VRAM -> Host) first, then evicts Thermal store when VRAM empty.
+    CHECK(cache.evict_one_vram_for_external());
+    CHECK(cache.vram_used_bytes() == 0);
+    CHECK(cache.evict_one_vram_for_external());
+    CHECK(cache.external_vram_used_bytes() == 0);
+
+    cache.clear();
+  }
+  CHECK(ext_vram.load() == 0);
+  CHECK(ext_host.load() == 0);
+  CHECK(arena.live_vram.empty());
+  CHECK(arena.live_host.empty());
+}
+
 int main() {
   test_tier0_demotion_and_root_protection();
   test_oom_graceful_fallback();
   test_thermal_snapshot_parking_and_store_budget();
+  test_unified_external_vram_budget_and_intermediate();
   std::printf("PASS test_qwen38_parked_cache_cpu\n");
   return 0;
 }

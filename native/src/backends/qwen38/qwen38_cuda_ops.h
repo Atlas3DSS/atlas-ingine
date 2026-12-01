@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <memory>
 
 namespace ingine::backends::qwen38 {
 
@@ -194,6 +195,36 @@ void qwen38_cuda_gdn_recurrent_prefill_f32(const float* conv_out_packed, const f
                                            int num_v_heads, int k_dim, int v_dim, float* recurrent_state,
                                            float* qk_norm_scratch, float* out_seq, cudaStream_t stream = nullptr,
                                            bool force_global_fallback = false);
+
+// Owns lazy device scratch buffers and cached cuBLASLt strided-batched FP32 GEMM plans for chunkwise WY GDN prefill.
+// Non-copyable; must be created, used, and destroyed on the same CUDA device.
+class Qwen38GdnWyContext {
+ public:
+  Qwen38GdnWyContext();
+  ~Qwen38GdnWyContext();
+  Qwen38GdnWyContext(const Qwen38GdnWyContext&) = delete;
+  Qwen38GdnWyContext& operator=(const Qwen38GdnWyContext&) = delete;
+
+  void release() noexcept;
+  [[nodiscard]] std::uint64_t device_bytes() const noexcept;
+
+  struct Impl;
+  Impl* impl() noexcept { return impl_.get(); }
+
+ private:
+  std::unique_ptr<Impl> impl_;
+};
+
+// Chunkwise-parallel WY + cuBLASLt strided-batched FP32 GDN prefill (chunk_size = 64).
+// Algebraically equivalent to qwen38_cuda_gdn_recurrent_prefill_f32 (exact IEEE CUBLAS_COMPUTE_32F accumulation;
+// zero TF32 truncation drift). Delegates automatically to the exact recurrent kernel when seq_len < 16.
+// qk_norm_scratch must hold at least 2 * seq_len * num_k_heads * k_dim floats.
+void qwen38_cuda_gdn_chunkwise_wy_prefill_f32(const float* conv_out_packed, const float* z_seq, const float* a_seq,
+                                              const float* b_seq, const float* a_log, const float* dt_bias,
+                                              const float* norm_weight, float rms_eps, int seq_len, int num_k_heads,
+                                              int num_v_heads, int k_dim, int v_dim, float* recurrent_state,
+                                              float* qk_norm_scratch, float* out_seq, Qwen38GdnWyContext& wy_ctx,
+                                              cudaStream_t stream = nullptr);
 
 // Runs a 1-layer or 4-layer block bundle on the active CUDA device with BF16 activation boundaries
 // and F32 GDN recurrent state. Caller must ensure a valid CUDA device is active.

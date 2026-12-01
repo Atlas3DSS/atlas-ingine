@@ -16,6 +16,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -173,6 +175,22 @@ struct MultiRetrievalStats {
   int continuation_hits = 0;
 };
 
+// Optional external backing tier (e.g. GPU Tier-0 VRAM) for immutable Q4_0 cold page payloads,
+// plus optional deduplicated host-bytes accounting hooks invoked once per unique MultiParkedPage lifetime.
+struct ColdPayloadTier {
+  // Allocate `bytes` in external tier; return nullptr to fall back transparently to Host RAM.
+  std::function<void*(std::size_t bytes)> alloc_payload;
+  // Release a previously allocated external payload buffer.
+  std::function<void(void* ptr, std::size_t bytes)> free_payload;
+  // Copy `bytes` from host `src` into external `dst`. Returns false on transfer failure.
+  std::function<bool(void* dst_ext, const void* src_host, std::size_t bytes)> upload_payload;
+  // Copy `bytes` from external `src` into host `dst`. Returns false on transfer failure.
+  std::function<bool(void* dst_host, const void* src_ext, std::size_t bytes)> download_payload;
+  // Deduplicated Host-RAM residency hooks (called once per unique MultiParkedPage creation / final destruction).
+  std::function<void(std::uint64_t host_bytes)> on_page_host_alloc;
+  std::function<void(std::uint64_t host_bytes)> on_page_host_free;
+};
+
 struct MultiParkedPage {
   int page_id = -1;
   std::int64_t logical_start = 0;
@@ -186,7 +204,18 @@ struct MultiParkedPage {
   std::vector<std::int32_t> unique_token_ids;
   // Packed Q4_0 payload: [K: L * n_tok * q4_row] + [V: L * n_tok * q4_row (if !mla_shared_kv)] +
   //                      [aux_idx: L * n_tok * aux_q4_row (if aux_idx_dim > 0)].
+  // Empty when `external_payload` holds the Q4_0 bytes in Tier-0 VRAM.
   std::vector<std::uint8_t> q4_payload;
+  std::shared_ptr<void> external_payload;
+  std::size_t external_payload_bytes = 0;
+  std::uint64_t host_ram_bytes = 0;
+
+  [[nodiscard]] bool is_externally_backed() const noexcept {
+    return external_payload != nullptr && external_payload_bytes > 0;
+  }
+  [[nodiscard]] std::size_t payload_bytes() const noexcept {
+    return is_externally_backed() ? external_payload_bytes : q4_payload.size();
+  }
 };
 
 class DeepMetalMultiStore {
@@ -234,18 +263,30 @@ class DeepMetalMultiStore {
   std::uint32_t token_doc_freq(std::int32_t tid) const noexcept;
   bool corrupt_byte_for_test(int page_id, std::size_t byte_offset);
 
+  void set_cold_payload_tier(std::shared_ptr<ColdPayloadTier> tier) noexcept { cold_tier_ = std::move(tier); }
+  [[nodiscard]] std::shared_ptr<ColdPayloadTier> cold_payload_tier() const noexcept { return cold_tier_; }
+
+  // Creates a shallow clone sharing immutable MultiParkedPage handles (zero copy of Q4_0 payloads,
+  // Tier-0 VRAM buffers, centroids, or unique token vectors) while isolating future page appends.
+  [[nodiscard]] std::shared_ptr<DeepMetalMultiStore> clone_shared() const {
+    return std::make_shared<DeepMetalMultiStore>(*this);
+  }
+
   const ThermalKvGeometry& geometry() const noexcept { return geom_; }
   std::size_t page_count() const noexcept { return pages_.size(); }
   std::int64_t total_parked_tokens() const noexcept { return total_tokens_; }
   std::uint64_t used_ram_bytes() const noexcept { return used_bytes_; }
+  std::uint64_t used_external_bytes() const noexcept { return used_external_bytes_; }
+  std::uint64_t total_payload_bytes() const noexcept { return used_bytes_ + used_external_bytes_; }
   std::uint64_t max_ram_bytes() const noexcept { return max_ram_bytes_; }
-  const MultiParkedPage& page(int page_id) const { return pages_.at(static_cast<std::size_t>(page_id)); }
+  const MultiParkedPage& page(int page_id) const { return *pages_.at(static_cast<std::size_t>(page_id)); }
   void clear();
 
  private:
   ThermalKvGeometry geom_;
   std::uint64_t max_ram_bytes_ = kDefaultHostRamCapBytes;
   std::uint64_t used_bytes_ = 0;
+  std::uint64_t used_external_bytes_ = 0;
   std::int64_t total_tokens_ = 0;
   std::uint64_t total_sub_blocks_ = 0;
   std::vector<double> bg_k_sum_;     // [num_full_layers * kv_dim]
@@ -253,7 +294,8 @@ class DeepMetalMultiStore {
   std::unordered_map<std::int32_t, std::uint32_t> token_df_;
   std::unordered_map<std::int32_t, std::vector<std::int32_t>> posting_list_;
   std::unordered_map<std::int64_t, int> logical_start_to_page_id_;
-  std::vector<MultiParkedPage> pages_;
+  std::shared_ptr<ColdPayloadTier> cold_tier_;
+  std::vector<std::shared_ptr<MultiParkedPage>> pages_;
 };
 
 }  // namespace ingine::thermal_multi
