@@ -178,9 +178,9 @@ Because `arms_total_seconds` in raw logs includes `h4_deployed_b7_seconds`, ever
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Dev FP16 | V100-PCIE-32GB, `16t`, NVMe | `18` / `385,016` | `21.16` | `575.56` | `15.10` | `8.66` | `160.06` | `93.68` | `4,302.21*` | incl.* | `5,155.75` |
 | Prelim FP16 | V100-PCIE-32GB, `16t`, NVMe | `23` / `915,174` | `20.24` | `1,571.65` | `32.74` | `15.28` | `381.25` | `167.69` | `2,649.58` | `239.93` | `5,058.84` |
-| Confirm BF16 | Vast RTX PRO 6000 Max-Q (`62696540`), `32t` on `20` eff vCPU, NVMe | `36` / `3,849,935` | `14.63` | `504.91` | `54.93` | `2.61` | `1,310.09` | `533.76` | `2,937.62` | `434.70` | `5,780.28` |
-| 1M `d15` | Vast RTX PRO 6000 Max-Q (`62696540`), `32t` on `20` eff vCPU, NVMe | `1` / `1,049,034` | `14.75` | `427.39` | `11.20` | `0.44` | `435.73` | `185.22` | `549.68` | `122.85` | `1,733.02` |
-| 1M `d50` | Vast RTX PRO 6000 Max-Q (`62696540`), `32t` on `20` eff vCPU, NVMe | `1` / `1,049,322` | (shared) | `426.79` | `10.79` | `0.43` | `435.51` | `183.21` | `555.42` | `123.30` | `1,735.96` |
+| Confirm BF16 | Vast RTX PRO 6000 Max-Q (`[rental-id]`), `32t` on `20` eff vCPU, NVMe | `36` / `3,849,935` | `14.63` | `504.91` | `54.93` | `2.61` | `1,310.09` | `533.76` | `2,937.62` | `434.70` | `5,780.28` |
+| 1M `d15` | Vast RTX PRO 6000 Max-Q (`[rental-id]`), `32t` on `20` eff vCPU, NVMe | `1` / `1,049,034` | `14.75` | `427.39` | `11.20` | `0.44` | `435.73` | `185.22` | `549.68` | `122.85` | `1,733.02` |
+| 1M `d50` | Vast RTX PRO 6000 Max-Q (`[rental-id]`), `32t` on `20` eff vCPU, NVMe | `1` / `1,049,322` | (shared) | `426.79` | `10.79` | `0.43` | `435.51` | `183.21` | `555.42` | `123.30` | `1,735.96` |
 | 1M `d85` | Colab G4 RTX PRO 6000 Server (`fleet-colab-g4`), `32t` on `48` AMD EPYC 9B45 vCPU, `87G /dev/shm` | `1` / `1,079,121` | `11.03` | `383.90` | `7.86` | `0.44` | `186.53` | `89.39` | `320.97` | `62.63` | `1,052.20` |
 | Gate 1 Dev BF16 | workstation RTX PRO 6000 Workstation (`sm_120a`), `8t`, `8.0G` peak RAM, `0B` swap | `18` / `384,399` | `132.41` | `cal: 38.72` | n/a | n/a | n/a | n/a | `eval: 545.03` | n/a | `716.16` |
 
@@ -230,6 +230,6 @@ Because `arms_total_seconds` in raw logs includes `h4_deployed_b7_seconds`, ever
 
 ### 5.2 External Compute Spend and Attestation Receipts
 
-- **Vast.ai (`#885`):** `$4.541` (`contract 62696540`) + `$0.004` (`contract 62695086`) = **`$4.545` total** (`att-f4d0e87c`, confirmed `att-94a24102`, zero remaining instances).
+- **Vast.ai (`#885`):** `$4.541` (`contract [rental-id]`) + `$0.004` (`contract [rental-id]`) = **`$4.545` total** (`att-f4d0e87c`, confirmed `att-94a24102`, zero remaining instances).
 - **Google Colab G4 (`fleet-colab-g4`):** Pre-paid CU balance logged at `2,470.36 CU` (11:27:41 PST) and `2,460.80 CU` after `d85` completion across two live G4 sessions (`~5.6 CU` attributable to `d85` 17.5m run plus staging; session warm-handed back to `agent-24`).
 - **Attestation Receipts:** `att-048619a3` (dev direction freeze), `att-01d0b3c9` (prelim FP16), `att-21045c83` (independent prelim verification), `att-baf4e8ec` (confirm BF16), `att-82a19df1` (independent confirm verification + strict MV sensitivity), `att-f4d0e87c` (Vast 2-row 1M + billing), `att-94a24102` (independent Vast verification), `att-ae276a49` (3/3 1M merge + score), `att-1036e665` (Phase 1 Gate 0 CPU oracle), `att-e354e62c` (Gate 3 frozen 24-ID ledger stress pack), `att-c4003b4e` (Phase 1 Gate 1 dev calibration).

@@ -1711,7 +1711,7 @@
     },
     {
       "id": "M73",
-      "label": "Series C attempt ledger: rtx_5090_sm120a, attempt 1, instance 63187518",
+      "label": "Series C attempt ledger: rtx_5090_sm120a, attempt 1, instance [rental-id]",
       "value": "not run: boot timeout (600s)",
       "unit": "ledger status",
       "source": "S12",
@@ -1728,7 +1728,7 @@
     },
     {
       "id": "M74",
-      "label": "Series C attempt ledger: rtx_4090_sm89, attempt 1, instance 63187558",
+      "label": "Series C attempt ledger: rtx_4090_sm89, attempt 1, instance [rental-id]",
       "value": "not run: boot timeout (600s)",
       "unit": "ledger status",
       "source": "S12",
@@ -1745,7 +1745,7 @@
     },
     {
       "id": "M75",
-      "label": "Series C attempt ledger: a100_sm80, attempt 1, instance 63187587",
+      "label": "Series C attempt ledger: a100_sm80, attempt 1, instance [rental-id]",
       "value": "not run: boot timeout (600s)",
       "unit": "ledger status",
       "source": "S12",
@@ -1762,7 +1762,7 @@
     },
     {
       "id": "M76",
-      "label": "Series C attempt ledger: h100_sm90, attempt 1, instance 63188996",
+      "label": "Series C attempt ledger: h100_sm90, attempt 1, instance [rental-id]",
       "value": "not run: boot timeout (600s)",
       "unit": "ledger status",
       "source": "S12",
@@ -1779,7 +1779,7 @@
     },
     {
       "id": "M77",
-      "label": "Series C attempt ledger: rtx_pro_4500_sm120a, attempt 1, instance 63193645",
+      "label": "Series C attempt ledger: rtx_pro_4500_sm120a, attempt 1, instance [rental-id]",
       "value": "not run: cudaErrorInvalidClusterSize at attn.cu:1991",
       "unit": "ledger status",
       "source": "S12",
@@ -1798,7 +1798,7 @@
     },
     {
       "id": "M78",
-      "label": "Series C attempt ledger: rtx_pro_4000_sm120a, attempt 1, instance 63193703",
+      "label": "Series C attempt ledger: rtx_pro_4000_sm120a, attempt 1, instance [rental-id]",
       "value": "not run: cudaErrorInvalidClusterSize at attn.cu:1991",
       "unit": "ledger status",
       "source": "S12",
@@ -1834,7 +1834,7 @@
     },
     {
       "id": "M80",
-      "label": "Series C attempt ledger: l40s_sm89, attempt 2, instance 63194426",
+      "label": "Series C attempt ledger: l40s_sm89, attempt 2, instance [rental-id]",
       "value": "not run: boot timeout (600s)",
       "unit": "ledger status",
       "source": "S12",
@@ -1851,7 +1851,7 @@
     },
     {
       "id": "M81",
-      "label": "Series C attempt ledger: quadro_rtx_8000_sm75, attempt 1, instance 63194542",
+      "label": "Series C attempt ledger: quadro_rtx_8000_sm75, attempt 1, instance [rental-id]",
       "value": "not run: boot timeout (600s)",
       "unit": "ledger status",
       "source": "S12",
@@ -1885,7 +1885,7 @@
     },
     {
       "id": "M83",
-      "label": "Series C attempt ledger: rtx_4080_sm89_exl3, attempt 1, instance 63196576",
+      "label": "Series C attempt ledger: rtx_4080_sm89_exl3, attempt 1, instance [rental-id]",
       "value": "not run: fail-closed admission (effective RAM 59.37 GiB < 60.0 GiB)",
       "unit": "ledger status",
       "source": "S12",
@@ -1936,7 +1936,7 @@
     },
     {
       "id": "M86",
-      "label": "Series C attempt ledger: rtx_3060_sm86_exl3, attempt 1, instance 63198786",
+      "label": "Series C attempt ledger: rtx_3060_sm86_exl3, attempt 1, instance [rental-id]",
       "value": "not run: fail-closed pre-upload CDN speed probe (6.41 MB/s < 30.0 MB/s)",
       "unit": "ledger status",
       "source": "S12",
@@ -4201,22 +4201,22 @@
   ],
   "pending": [
     {
-      "item": "Series C attempt in progress: l40s_sm89, attempt 3, instance 63196317",
+      "item": "Series C attempt in progress: l40s_sm89, attempt 3, instance [rental-id]",
       "work_item": "#1033",
       "why": "ledger status: running"
     },
     {
-      "item": "Series C attempt in progress: rtx_4080_sm89_exl3, attempt 3, instance 63197341",
+      "item": "Series C attempt in progress: rtx_4080_sm89_exl3, attempt 3, instance [rental-id]",
       "work_item": "#1033",
       "why": "ledger status: running"
     },
     {
-      "item": "Series C attempt in progress: rtx_3080_sm86_exl3_10g, attempt 1, instance 63197366",
+      "item": "Series C attempt in progress: rtx_3080_sm86_exl3_10g, attempt 1, instance [rental-id]",
       "work_item": "#1033",
       "why": "ledger status: running"
     },
     {
-      "item": "Series C attempt in progress: rtx_3060_ti_sm86_exl3_8g, attempt 1, instance 63198442",
+      "item": "Series C attempt in progress: rtx_3060_ti_sm86_exl3_8g, attempt 1, instance [rental-id]",
       "work_item": "#1033",
       "why": "ledger status: running"
     },

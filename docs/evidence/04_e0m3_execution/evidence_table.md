@@ -9,7 +9,7 @@
 | S5 | \<engines\>/shifter-poc/install/lib/libshifter_quant_e0m3.so | d42698656b95 | none | installed patched E0M3 library |
 | S6 | \<engines\>/shifter-poc/shifter/components/shifter-quant/include/shifter_quant/cuda/tools/specialize_e0m3.py | 94c08f88fee0 | none | upstream patch script; defines the count |
 | S7 | \<engines\>/shifter-poc/bench_shifter_vs_atlas.cu | 77b97d0d2da9 | none | benchmark source defining arms and fields |
-| S8 | \<job-logs\>/job-1129080425-c8c092.log | 255d5019bb81 | none | job log tail of the S1 run |
+| S8 | \<job-logs\>/[job-id].log | 255d5019bb81 | none | job log tail of the S1 run |
 | S9 | \<engines\>/shifter-poc/shifter/LICENSE | c71d239df917 | none | upstream shifter licence file, repo HEAD |
 
 ## Metrics

@@ -2,20 +2,20 @@
 
 | id | path | sha256 first 12 | attestation | what |
 |---|---|---|---|---|
-| S1 | \<job-logs\>/job-1129075207-7f9c4e.log | eed8c221267b | att-18df6f44 | Parity and unit suite job log |
+| S1 | \<job-logs\>/[job-id].log | eed8c221267b | att-18df6f44 | Parity and unit suite job log |
 | S2 | \<engines\>/atlas-ingine-qwen-5m/native/build-qwen5m/dev_eval_qwen4exp_56g_wmma_b3_64k_512k.json | 01e19704845e | att-56b9bee0 | Sync compaction eval, 64K to 512K |
 | S3 | \<engines\>/atlas-ingine-qwen-5m/native/build-qwen5m/dev_eval_qwen4exp_56g_async_1m_2m.json | b3f6033c0a21 |  | Async compaction eval, 64K and 1M arms |
-| S4 | \<job-logs\>/job-1129075357-608ef5.log | 5e8f4897348e |  | Job log of the async eval run |
-| S5 | \<job-logs\>/job-1129075052-be8007.log | 9126fc0179b0 |  | Earlier parity job attempt, exit 1 |
+| S4 | \<job-logs\>/[job-id].log | 5e8f4897348e |  | Job log of the async eval run |
+| S5 | \<job-logs\>/[job-id].log | 9126fc0179b0 |  | Earlier parity job attempt, exit 1 |
 | S6 | git:\<engines\>/atlas-ingine-qwen-5m@8652c3592c35d27e1446398826099fa7b39c0795:native/src/backends/qwen4exp/qwen4exp_gpu.cu | 8eee09ca3786 |  | Timing field code at async commit |
 | S7 | git:\<engines\>/atlas-ingine-qwen-5m@3a842d87c084add848b7b4029f608ebe9e50199b:native/src/backends/qwen4exp/qwen4exp_gpu.cu | 9895345234ec |  | Timing field code at sync commit |
 | S8 | git:\<engines\>/atlas-ingine-qwen-5m@8652c3592c35d27e1446398826099fa7b39c0795:native/tests/backends/test_qwen4exp_gpu_e2e.cpp | 3c619dff4b6f |  | Parity test body at async commit |
 | S9 | \<tracker\>/batch-1129090836-aaec80.md | 23758947f5a4 |  | the figures as first reported |
 | S10 | \<engines\>/atlas-ingine-qwen-5m/native/build-qwen5m/dev_eval_qwen4exp_56g_async_4way_1m_2m.json | 5eb271d35f63 | att-192b29ed | Async retry eval, 64K, 1M, 2M arms |
-| S11 | \<job-logs\>/job-1129084804-2417b3.log | cdfe08b426d0 |  | Job log of the async retry |
+| S11 | \<job-logs\>/[job-id].log | cdfe08b426d0 |  | Job log of the async retry |
 | S12 | git:\<engines\>/atlas-ingine-qwen-5m@9ffe0b9f327b2431ad1ee8e9e2fa20f0cb5db17c:native/src/backends/qwen4exp/qwen4exp_gpu.cu | 4b2609a71ac3 |  | Timing field code at retry commit |
 | S13 | \<engines\>/atlas-ingine-qwen-5m/native/build-qwen5m/dev_eval_qwen38_984_integration_pro6000.json | 26e9bb826151 | att-d9b9dd9d | Paired sync and async eval, 64K-512K |
-| S14 | \<job-logs\>/job-1129100300-bf217c.log | 43a5a7c0b236 |  | Job log of the paired eval |
+| S14 | \<job-logs\>/[job-id].log | 43a5a7c0b236 |  | Job log of the paired eval |
 | S15 | git:\<engines\>/atlas-ingine-qwen-5m@e3f044621d3925ebe0b06d030c81e33dc7ae9b29:native/src/backends/qwen38/qwen38_dense_gpu.cu | ff5c78d47528 |  | Timing field code at pair commit |
 
 ## Metrics
@@ -295,7 +295,7 @@
 | CPU + RTX 3090 6/6 suites PASS | no literal 6/6 line; 6 of 6 processes end in a PASS or ok line (derived); 2 are CPU binaries by name, 2 print 'NVIDIA GeForce RTX 3090 sm_86', 2 print no device | 6 of 6 |
 | 17/17 Inkling 0-regression | 'thermal_kv_1021_cpu ok (17/17 suites PASSED)' (S1 line 18); 'Inkling' on 0 lines, 'regress' on 0 lines | 17/17 |
 | 0-ULP bit-exact async-vs-sync, 6 compactions / 18 pages | line 94 adds '(gen=2 tok)'; the test runs a synthetic model on a 160-token document (S8 lines 788, 800) inside qwen4exp_gpu_e2e, which prints no device | 0-ULP bit-exact, 6 compactions, 18 pages |
-| one parity job (job-1129075207-7f9c4e) | an earlier attempt job-1129075052-be8007 exited 1/FAILURE on 'check failed: stats_sync.compactions >= 5' (S5 line 96) | both recorded |
+| one parity job ([job-id]) | an earlier attempt [job-id] exited 1/FAILURE on 'check failed: stats_sync.compactions >= 5' (S5 line 96) | both recorded |
 | parity job at commit 8652c35 | no commit in S1; last log line 2026-11-29T07:52:36-08:00; committer date of 8652c35 is 2026-11-29T07:53:38-08:00 |  |
 | sync file at commit 3a842d8; async file at commit 8652c35 | neither JSON has a commit key; S2 has no async keys, and the stats code has none at 3a842d8 (S7) and has them at 8652c35 (S6) |  |
 | attestations att-18df6f44, att-56b9bee0 | ids appear in the brief (S9), not in S1 or S2; hub attests table: att-18df6f44 ok=1 checks=1 failed=0; att-56b9bee0 ok=1 checks=1 failed=0 | att-18df6f44, att-56b9bee0 as given |
@@ -323,7 +323,7 @@
 | pair: sync arm async_park_ms=4,092.0, 20,410.1, 40,788.2 | in a sync arm the field is foreground time in run_park_batch(), counted inside compact_ms (S15 lines 3059-3061); it is 82.5 %, 88.3 %, 88.6 % of the sync compact_ms | M248, M253, M258 |
 | pair: 6 runs quoted | S13 holds 19 long-context arms; the other 13 turn on H256 KV or Shifter | M183 |
 | pair attestation att-d9b9dd9d | id is not in S13 or S14; hub attests table: att-d9b9dd9d ok=1 checks=2 failed=0 | att-d9b9dd9d as given |
-| pair job job-1129100300-bf217c: exit 0 | S14 ends with 'eval_thermal_kv_qwen38 --mode dev-984-suite: DONE' (line 119); 0 lines record an exit status; 16 lines match the failure pattern, all '[TASK FAIL]' lines of the short-task part | M264, M265, M266 |
+| pair job [job-id]: exit 0 | S14 ends with 'eval_thermal_kv_qwen38 --mode dev-984-suite: DONE' (line 119); 0 lines record an exit status; 16 lines match the failure pattern, all '[TASK FAIL]' lines of the short-task part | M264, M265, M266 |
 
 ## Pending
 
