@@ -1466,9 +1466,20 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     }
     if (cache_namespace.empty()) bypass_prefix_cache = true;
   } else {
-    const bool has_auth = (req.has_header("Authorization") && !req.get_header_value("Authorization").empty()) ||
-                          (req.has_header("x-api-key") && !req.get_header_value("x-api-key").empty());
-    if (request.has_isolation_hint || request.has_user_or_cache_key || has_auth) bypass_prefix_cache = true;
+    // Scope /v1/messages prefix caching by SHA-256 of caller credentials and metadata.user_id so multi-turn
+    // Anthropic/Claude Code sessions get prefix-cache reuse while keeping distinct keys, users, and unscoped
+    // callers strictly isolated (raw secrets are never stored in cache namespaces).
+    const std::string auth = req.has_header("Authorization") ? req.get_header_value("Authorization") : std::string();
+    const std::string api_key = req.has_header("x-api-key") ? req.get_header_value("x-api-key") : std::string();
+    const std::string& user_id = request.user_id;
+    if (!auth.empty() || !api_key.empty() || !user_id.empty()) {
+      const std::string scope = "anthropic:v1:" + std::to_string(auth.size()) + ":" + auth + ":" +
+                                std::to_string(api_key.size()) + ":" + api_key + ":" +
+                                std::to_string(user_id.size()) + ":" + user_id;
+      cache_namespace = "anthropic:" + persona::sha256_hex(scope);
+    } else if (request.has_isolation_hint || request.has_user_or_cache_key) {
+      bypass_prefix_cache = true;
+    }
   }
   auto job = std::make_shared<engine::Job>(request.prompt_ids, request.max_new_tokens, request.sampling,
                                            std::move(request.images), request.root_prefix_tokens,

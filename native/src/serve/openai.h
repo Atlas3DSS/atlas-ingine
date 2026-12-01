@@ -51,6 +51,7 @@ struct ChatRequest {
   bool stream = false;
   bool include_usage = false;
   bool has_user_or_cache_key = false;  // true if JSON body specifies non-empty `user` or `prompt_cache_key`
+  std::string user_id;                 // optional non-empty string `user` (or Anthropic `metadata.user_id`)
 };
 
 // Validates `body` (a JSON object) and renders the prompt. Throws BadRequest or text::ChatError. Sampling fields

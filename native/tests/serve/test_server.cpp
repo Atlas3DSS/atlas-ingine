@@ -540,6 +540,39 @@ void test_thinking_controls() {
   CHECK(s->gen->calls().back().prompt_ids == render(MSGS, "max").ids);
   chat(s->port(), {{"chat_template_kwargs", {{"reasoning_effort", "low"}}}});
   CHECK(s->gen->calls().back().prompt_ids == render(MSGS, "low").ids);
+
+  // Together / OpenRouter / Hurdle schema: reasoning: {"enabled": false} disables thinking identically to enable_thinking: false.
+  {
+    Chat r = chat(s->port(), {{"reasoning", {{"enabled", false}}}});
+    CHECK(r.status == 200);
+    const Json& m = r.body["choices"][0]["message"];
+    CHECK(m["content"] == "Plain answer." && m["reasoning_content"].is_null());
+    const auto call = s->gen->calls().back();
+    CHECK(call.prompt_ids == render(MSGS, "none", false).ids);
+    CHECK(std::find(call.sampling.banned_tokens.begin(), call.sampling.banned_tokens.end(),
+                    g_fmt->content_thinking_id()) != call.sampling.banned_tokens.end());
+  }
+  // reasoning: {"enabled": true} keeps thinking enabled; explicit enable_thinking keeps precedence.
+  {
+    Chat r = chat(s->port(), {{"reasoning", {{"enabled", true}}}});
+    CHECK(r.status == 200);
+    const auto& ban = s->gen->calls().back().sampling.banned_tokens;
+    CHECK(std::find(ban.begin(), ban.end(), g_fmt->content_thinking_id()) == ban.end());
+
+    Chat r_over = chat(s->port(), {{"reasoning", {{"enabled", false}}}, {"enable_thinking", true}});
+    CHECK(r_over.status == 200);
+    const auto& ban_over = s->gen->calls().back().sampling.banned_tokens;
+    CHECK(std::find(ban_over.begin(), ban_over.end(), g_fmt->content_thinking_id()) == ban_over.end());
+  }
+  // reasoning: {"effort": "low"} propagates reasoning_effort when top-level reasoning_effort is omitted.
+  {
+    Chat r = chat(s->port(), {{"reasoning", {{"effort", "low"}}}});
+    CHECK(r.status == 200);
+    CHECK(s->gen->calls().back().prompt_ids == render(MSGS, "low").ids);
+  }
+  // Invalid reasoning / reasoning.enabled fail closed with HTTP 400.
+  CHECK(chat(s->port(), {{"reasoning", "off"}}).status == 400);
+  CHECK(chat(s->port(), {{"reasoning", {{"enabled", "no"}}}}).status == 400);
 }
 
 void test_sampling_and_max_tokens() {
@@ -1911,17 +1944,42 @@ void test_anthropic_messages_api() {
     const auto& banned = calls_tr.back().sampling.banned_tokens;
     CHECK(std::find(banned.begin(), banned.end(), g_fmt->content_thinking_id()) != banned.end());
 
-    // x-api-key header fails closed for prefix caching when cache_namespace_header is unset.
+    // x-api-key and metadata.user_id route into distinct SHA-256 tenant namespaces with prefix caching enabled
+    // (never leaking raw credentials into cache_namespace, never sharing across tenants/unscoped callers).
     const Json req_ok = {{"model", "inkling-test"}, {"max_tokens", 32}, {"messages", MSGS}};
+    Response nr_unscoped = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(req_ok));
+    CHECK(nr_unscoped.status == 200);
+    const auto c_unscoped = s->gen->calls().back();
+    CHECK(!c_unscoped.bypass_prefix_cache && c_unscoped.cache_namespace.empty());
+
     Response kr = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(req_ok),
                           httplib::Headers{{"x-api-key", "sk-ant-test"}});
-    CHECK(kr.status == 200 && s->gen->calls().back().bypass_prefix_cache);
+    CHECK(kr.status == 200);
+    const auto c_key1 = s->gen->calls().back();
+    CHECK(!c_key1.bypass_prefix_cache && c_key1.cache_namespace.starts_with("anthropic:"));
+    CHECK(c_key1.cache_namespace.find("sk-ant-test") == std::string::npos);
 
-    // metadata.user_id also triggers fail-closed prefix-cache isolation.
+    Response kr2 = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(req_ok),
+                           httplib::Headers{{"x-api-key", "sk-ant-other"}});
+    CHECK(kr2.status == 200);
+    const auto c_key2 = s->gen->calls().back();
+    CHECK(!c_key2.bypass_prefix_cache && c_key2.cache_namespace != c_key1.cache_namespace);
+
     Json req_uid = req_ok;
     req_uid["metadata"] = {{"user_id", "omarchy-user-1"}};
     Response ur = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(req_uid));
-    CHECK(ur.status == 200 && s->gen->calls().back().bypass_prefix_cache);
+    CHECK(ur.status == 200);
+    const auto c_uid1 = s->gen->calls().back();
+    CHECK(!c_uid1.bypass_prefix_cache && c_uid1.cache_namespace.starts_with("anthropic:"));
+    CHECK(c_uid1.cache_namespace.find("omarchy-user-1") == std::string::npos);
+    CHECK(c_uid1.cache_namespace != c_key1.cache_namespace);
+
+    Json req_uid2 = req_ok;
+    req_uid2["metadata"] = {{"user_id", "omarchy-user-2"}};
+    Response ur2 = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(req_uid2));
+    CHECK(ur2.status == 200);
+    const auto c_uid2 = s->gen->calls().back();
+    CHECK(!c_uid2.bypass_prefix_cache && c_uid2.cache_namespace != c_uid1.cache_namespace);
 
     // Unsupported tool_choice ('any' and named 'tool') fail closed before inference (HTTP 400).
     const std::size_t calls_before = s->gen->calls().size();
@@ -1992,6 +2050,107 @@ void test_anthropic_messages_api() {
     CHECK(s_text == "alpha beta ");
     CHECK(s_reason == "stop_sequence");
     CHECK(s_seq == stop_seq);
+  }
+
+  // 5. Claude Code 2.1.333 compatibility (#1652): inline role="system" inside messages[] folds cleanly into the
+  //    leading system prompt (HTTP 200, root_prefix_tokens > 0) AND multi-turn /v1/messages with x-api-key +
+  //    metadata.user_id achieves scoped prefix-cache reuse on turn 2 while isolating distinct tenants.
+  {
+    auto s = serve(THINK_TEXT);
+    // Stateful namespace-scoped prefix cache simulator hooked onto FakeGenerator to verify end-to-end reuse wiring.
+    struct MockPrefixEntry {
+      std::string ns;
+      std::vector<int32_t> ids;
+    };
+    std::vector<MockPrefixEntry> cache;
+    s->gen->set_prefill_stats_hook([&](std::span<const int32_t> prompt, ingine::model::GenerateStats& st) {
+      const auto call = s->gen->calls().back();
+      if (call.bypass_prefix_cache) return;
+      int best = 0;
+      for (const auto& e : cache) {
+        if (e.ns == call.cache_namespace && !e.ids.empty() && e.ids.size() <= prompt.size() &&
+            std::equal(e.ids.begin(), e.ids.end(), prompt.begin())) {
+          best = std::max(best, int(e.ids.size()));
+        }
+      }
+      if (best > 0) {
+        st.reuse = ingine::model::Reuse::Checkpoint;
+        st.reused_tokens = best;
+        st.restored_bytes = std::uint64_t(best) * 1024ull;
+      }
+      cache.push_back(MockPrefixEntry{call.cache_namespace, std::vector<int32_t>(prompt.begin(), prompt.end())});
+    });
+
+    const httplib::Headers hdr_a{{"x-api-key", "sk-ant-claude-code-a"}};
+    const httplib::Headers hdr_b{{"x-api-key", "sk-ant-claude-code-b"}};
+    const Json turn1 = {
+        {"model", "inkling-test"},
+        {"max_tokens", 64},
+        {"system", Json::array({{{"type", "text"}, {"text", "Top system rules."}, {"cache_control", {{"type", "ephemeral"}}}}})},
+        {"metadata", {{"user_id", "session-hurdle-1652"}}},
+        {"messages",
+         Json::array({
+             {{"role", "user"}, {"content", Json::array({{{"type", "text"}, {"text", "Inspect repo."}}})}},
+             {{"role", "system"},
+              {"content",
+               Json::array({{{"type", "text"}, {"text", "<system-reminder>Workspace context.</system-reminder>"}}})}},
+         })},
+    };
+    Response r1 = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(turn1), hdr_a);
+    CHECK(r1.status == 200);
+    const Json j1 = Json::parse(r1.body);
+    CHECK(j1["usage"]["cache_read_input_tokens"].get<int>() == 0);
+    const auto c1 = s->gen->calls().back();
+    CHECK(!c1.bypass_prefix_cache && c1.cache_namespace.starts_with("anthropic:") && c1.root_prefix_tokens > 0);
+    const std::string rendered1 = g_fmt->tokenizer().decode(c1.prompt_ids);
+    CHECK(rendered1.find("Top system rules.") != std::string::npos);
+    CHECK(rendered1.find("Workspace context.") != std::string::npos);
+    CHECK(rendered1.find("Workspace context.") < rendered1.find("Inspect repo."));
+
+    // Turn 2 with same x-api-key + metadata.user_id and extended conversation hits Turn 1's exact cached prefix!
+    Json turn2 = turn1;
+    turn2["messages"].push_back({{"role", "assistant"}, {"content", j1["content"]}});
+    turn2["messages"].push_back({{"role", "user"}, {"content", "Continue with step 2."}});
+    Response r2 = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(turn2), hdr_a);
+    CHECK(r2.status == 200);
+    const Json j2 = Json::parse(r2.body);
+    const auto c2 = s->gen->calls().back();
+    CHECK(!c2.bypass_prefix_cache && c2.cache_namespace == c1.cache_namespace);
+    CHECK(c2.prompt_ids.size() > c1.prompt_ids.size());
+    CHECK(std::equal(c1.prompt_ids.begin(), c1.prompt_ids.end(), c2.prompt_ids.begin()));
+    CHECK(j2["usage"]["cache_read_input_tokens"].get<int>() == int(c1.prompt_ids.size()));
+
+    // Streaming Turn 2 also reports cache_read_input_tokens > 0 in message_delta.
+    Json turn2_stream = turn2;
+    turn2_stream["stream"] = true;
+    Response r2s = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(turn2_stream), hdr_a);
+    CHECK(r2s.status == 200);
+    int sse_cached = -1;
+    for (const auto& [ev, d] : parse_anthropic_sse(r2s.body)) {
+      if (ev == "message_delta") sse_cached = d["usage"]["cache_read_input_tokens"].get<int>();
+    }
+    CHECK(sse_cached == int(c2.prompt_ids.size()));
+
+    // Different API key (tenant B) with the exact same prompt gets isolated namespace and 0 cache_read_input_tokens!
+    Response r2b = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(turn2), hdr_b);
+    CHECK(r2b.status == 200);
+    const Json j2b = Json::parse(r2b.body);
+    CHECK(s->gen->calls().back().cache_namespace != c1.cache_namespace);
+    CHECK(j2b["usage"]["cache_read_input_tokens"].get<int>() == 0);
+
+    // Inline string role="system" without top-level system also succeeds; unsupported role still returns 400.
+    const Json inline_only = {
+        {"model", "inkling-test"},
+        {"max_tokens", 32},
+        {"messages", Json::array({{{"role", "system"}, {"content", "Inline only."}}, {{"role", "user"}, {"content", "Hi"}}})},
+    };
+    CHECK(request(s->port(), "POST", "/v1/messages", ingine::serve::dump(inline_only)).status == 200);
+    const Json bad_role = {
+        {"model", "inkling-test"},
+        {"max_tokens", 32},
+        {"messages", Json::array({{{"role", "tool"}, {"content", "nope"}}})},
+    };
+    CHECK(request(s->port(), "POST", "/v1/messages", ingine::serve::dump(bad_role)).status == 400);
   }
 }
 

@@ -20,22 +20,23 @@ const std::string* string_at(const Json& obj, const char* key) {
   return (it != obj.end() && it->is_string()) ? &it->get_ref<const std::string&>() : nullptr;
 }
 
-std::string join_text_blocks(const Json& value, const char* field_name) {
+std::string join_text_blocks(const Json& value, const char* field_name, const char* error_param = nullptr) {
+  const char* param = error_param ? error_param : field_name;
   if (value.is_string()) return value.get<std::string>();
-  if (!value.is_array()) throw BadRequest(std::string("'") + field_name + "' must be a string or list of blocks", field_name);
+  if (!value.is_array()) throw BadRequest(std::string("'") + field_name + "' must be a string or list of blocks", param);
   std::string out;
   for (std::size_t i = 0; i < value.size(); ++i) {
     const Json& blk = value[i];
     if (!blk.is_object()) {
-      throw BadRequest(std::string("'") + field_name + "[" + std::to_string(i) + "]' must be an object", field_name);
+      throw BadRequest(std::string("'") + field_name + "[" + std::to_string(i) + "]' must be an object", param);
     }
     const std::string* type = string_at(blk, "type");
     if (!type || *type != "text") {
-      throw BadRequest(std::string("'") + field_name + "[" + std::to_string(i) + "]' only supports type 'text'", field_name);
+      throw BadRequest(std::string("'") + field_name + "[" + std::to_string(i) + "]' only supports type 'text'", param);
     }
     const std::string* text = string_at(blk, "text");
     if (!text) {
-      throw BadRequest(std::string("'") + field_name + "[" + std::to_string(i) + "].text' must be a string", field_name);
+      throw BadRequest(std::string("'") + field_name + "[" + std::to_string(i) + "].text' must be a string", param);
     }
     if (!out.empty() && !text->empty()) out += "\n\n";
     out += *text;
@@ -95,29 +96,43 @@ Json translate_messages(const Json& body) {
   if (!msgs || !msgs->is_array() || msgs->empty()) {
     throw BadRequest("'messages' must be a non-empty list", "messages");
   }
-  Json out = Json::array();
+  std::string system_text;
+  bool has_system = false;
   if (const Json* sys = get(body, "system")) {
-    const std::string sys_text = join_text_blocks(*sys, "system");
-    if (!sys_text.empty()) {
-      out.push_back(Json{{"role", "system"}, {"content", sys_text}});
-    }
+    system_text = join_text_blocks(*sys, "system");
+    has_system = !system_text.empty();
   }
 
+  Json conv = Json::array();
   for (std::size_t i = 0; i < msgs->size(); ++i) {
     const Json& m = (*msgs)[i];
     if (!m.is_object()) {
       throw BadRequest("messages[" + std::to_string(i) + "] must be an object", "messages");
     }
     const std::string* role = string_at(m, "role");
-    if (!role || (*role != "user" && *role != "assistant")) {
-      throw BadRequest("messages[" + std::to_string(i) + "].role must be 'user' or 'assistant'", "messages");
+    if (!role || (*role != "system" && *role != "user" && *role != "assistant")) {
+      throw BadRequest("messages[" + std::to_string(i) + "].role must be 'system', 'user', or 'assistant'",
+                       "messages");
     }
     const auto cit = m.find("content");
     if (cit == m.end() || cit->is_null()) {
       throw BadRequest("messages[" + std::to_string(i) + "].content is required", "messages");
     }
+    if (*role == "system") {
+      // Fold inline system entries (emitted by Claude Code >=2.1.333 inside messages[]) into the leading
+      // system prompt so every chat template (including Qwen/Inkling) accepts the payload and root-prefix
+      // caching covers the full system context.
+      const std::string fld = "messages[" + std::to_string(i) + "].content";
+      const std::string part = join_text_blocks(*cit, fld.c_str(), "messages");
+      if (!part.empty()) {
+        if (!system_text.empty()) system_text += "\n\n";
+        system_text += part;
+      }
+      has_system = true;
+      continue;
+    }
     if (cit->is_string()) {
-      out.push_back(Json{{"role", *role}, {"content", *cit}});
+      conv.push_back(Json{{"role", *role}, {"content", *cit}});
       continue;
     }
     if (!cit->is_array()) {
@@ -143,9 +158,9 @@ Json translate_messages(const Json& body) {
             if (!joined.empty() && !s.empty()) joined += "\n";
             joined += s;
           }
-          out.push_back(Json{{"role", "user"}, {"content", std::move(joined)}});
+          conv.push_back(Json{{"role", "user"}, {"content", std::move(joined)}});
         } else {
-          out.push_back(Json{{"role", "user"}, {"content", user_parts}});
+          conv.push_back(Json{{"role", "user"}, {"content", user_parts}});
         }
         user_parts = Json::array();
       };
@@ -176,7 +191,7 @@ Json translate_messages(const Json& body) {
               tool_content = std::string("[tool_error] ") + tool_content.get_ref<const std::string&>();
             }
           }
-          out.push_back(Json{{"role", "tool"}, {"tool_call_id", *tid}, {"content", std::move(tool_content)}});
+          conv.push_back(Json{{"role", "tool"}, {"tool_call_id", *tid}, {"content", std::move(tool_content)}});
         } else if (*type == "text") {
           const std::string* text = string_at(blk, "text");
           if (!text) {
@@ -239,8 +254,14 @@ Json translate_messages(const Json& body) {
     Json amsg{{"role", "assistant"}, {"content", text}};
     if (!reasoning.empty()) amsg["reasoning_content"] = std::move(reasoning);
     if (!tool_calls.empty()) amsg["tool_calls"] = std::move(tool_calls);
-    out.push_back(std::move(amsg));
+    conv.push_back(std::move(amsg));
   }
+
+  Json out = Json::array();
+  if (!system_text.empty() || (has_system && conv.empty())) {
+    out.push_back(Json{{"role", "system"}, {"content", std::move(system_text)}});
+  }
+  for (Json& item : conv) out.push_back(std::move(item));
   return out;
 }
 
