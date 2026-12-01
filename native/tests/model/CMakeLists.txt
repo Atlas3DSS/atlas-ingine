@@ -68,6 +68,8 @@ if(TARGET ingine_model)
   ingine_add_test(NAME model_eval_thermal_kv_1021_retrieval_cpu
                   SOURCES test_eval_thermal_kv_1021_retrieval_cpu.cpp eval_thermal_kv_1021_retrieval.cpp
                   LIBS ingine_model Threads::Threads TIMEOUT 300)
+  ingine_add_test(NAME model_thermal_kv_multi_cpu SOURCES test_thermal_kv_multi_cpu.cpp
+                  LIBS ingine_model nlohmann_json::nlohmann_json)
   ingine_add_test(NAME model_thermal_kv_100m_overflow_cpu
                   SOURCES test_thermal_kv_100m_overflow_cpu.cpp eval_thermal_kv_1021_retrieval.cpp
                   LIBS ingine_model Threads::Threads TIMEOUT 300)

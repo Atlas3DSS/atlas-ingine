@@ -13,6 +13,13 @@ ingine_add_test(
 )
 
 ingine_add_test(
+  NAME qwen38_parked_cache_cpu
+  SOURCES test_qwen38_parked_cache_cpu.cpp
+  LIBS ingine_qwen38_cpu ingine_engine
+  LABELS backend qwen38 cpu
+)
+
+ingine_add_test(
   NAME qwen38_text
   SOURCES test_qwen38_text.cpp
   LIBS ingine_qwen38_cpu ingine_text nlohmann_json::nlohmann_json
@@ -144,6 +151,15 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     LABELS backend qwen38
     GPU
     TIMEOUT 600
+  )
+
+  ingine_add_test(
+    NAME qwen38_phase2_gpu
+    SOURCES test_qwen38_phase2_gpu.cpp
+    LIBS ingine_qwen38_cuda ingine_qwen38_cpu ingine_core ingine_engine nlohmann_json::nlohmann_json
+    LABELS backend qwen38 phase2
+    GPU
+    TIMEOUT 300
   )
 
   add_executable(qwen38_elastic_eval test_qwen38_elastic_eval.cpp)

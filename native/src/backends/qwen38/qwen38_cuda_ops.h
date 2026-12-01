@@ -166,7 +166,24 @@ void qwen38_cuda_full_attn_gated_f32_kvbf16(const float* q_with_gate, float* k_r
                                             __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, int max_cache_len,
                                             float* q_scratch, float* gate_scratch, float* out_attn,
                                             cudaStream_t stream = nullptr, float* split_scratch = nullptr,
-                                            std::size_t split_scratch_floats = 0, bool use_fast_attn = true);
+                                            std::size_t split_scratch_floats = 0, bool use_fast_attn = true,
+                                            std::int64_t rope_pos_offset = -1, float* q_pre_rope_out = nullptr,
+                                            float* k_pre_rope_out = nullptr);
+
+// Thermal KV / DeepMetal v3 BF16 cache kernels (#880 pre-RoPE unrotate + CompactSlotPos delta-RoPE):
+void qwen38_cuda_unrotate_k_bf16_to_f32(const __nv_bfloat16* k_cache, const std::int64_t* old_rope_pos_dev,
+                                        int slot_begin, int count, int num_kv_heads, int head_dim, int rotary_dim,
+                                        float rope_theta, float* k_pre_rope_out, cudaStream_t stream = nullptr);
+
+void qwen38_cuda_rerotate_copy_k_bf16(const __nv_bfloat16* src_k_cache, const int* src_slots_dev,
+                                      const std::int64_t* delta_pos_dev, int count, int num_kv_heads, int head_dim,
+                                      int rotary_dim, float rope_theta, __nv_bfloat16* dst_k_cache,
+                                      cudaStream_t stream = nullptr);
+
+void qwen38_cuda_rotate_f32_to_kv_bf16(const float* k_pre_rope_f32, const float* v_f32,
+                                       const std::int64_t* target_rope_pos_dev, int count, int num_kv_heads,
+                                       int head_dim, int rotary_dim, float rope_theta, __nv_bfloat16* k_cache_dst,
+                                       __nv_bfloat16* v_cache_dst, cudaStream_t stream = nullptr);
 
 // Batch-size-invariant exact recurrent GDN prefill over packed conv_out [seq_len, 2*kd + vd].
 // Executes identical FP32 recurrence order for seq_len == 1 and seq_len > 1 (0 ULP diff).

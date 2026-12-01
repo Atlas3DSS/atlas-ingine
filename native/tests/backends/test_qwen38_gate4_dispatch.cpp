@@ -193,15 +193,26 @@ void test_resolve_qwen38_runtime_options() {
       [](auto& o) { o.loop_passes = 1; },
       [](auto& o) { o.loop_passes = 6; },
       [](auto& o) { o.loop_passes_explicit = true; },
-      [](auto& o) { o.park_host_mb = 512; },
-      [](auto& o) { o.park_mb = 512; },
+      [](auto& o) { o.park_host_mb = -1; },
+      [](auto& o) { o.park_mb = -2; },
       [](auto& o) { o.vision = true; },
       [](auto& o) { o.spec = true; },
       [](auto& o) { o.max_batch = 2; },
       [](auto& o) { o.kv_fp8 = true; },
-      [](auto& o) { o.kv_q4 = true; },
+      [](auto& o) {
+        o.strict_dense = true;
+        o.kv_q4 = true;
+      },
+      [](auto& o) {
+        o.strict_dense = true;
+        o.max_ctx = 589824;
+      },
+      [](auto& o) { o.max_ctx = 6000000; },
+      [](auto& o) {
+        o.elastic_vram_max_tokens = 8192;
+        o.elastic_vram_target_tokens = 8192;
+      },
       [](auto& o) { o.kv_paged = true; },
-      [](auto& o) { o.kv_vram_mb = 512; },
       [](auto& o) { o.kv_swap_dir = "/tmp"; },
       [](auto& o) { o.offload_vram_mb = 5888; },
       [](auto& o) { o.max_kv_tokens = 4096; },
@@ -222,6 +233,41 @@ void test_resolve_qwen38_runtime_options() {
     bad.dense_fp8 = false;
     mut(bad);
     CHECK_THROWS(resolve_qwen38_runtime_options(bad), std::invalid_argument);
+  }
+
+  // Phase 2: multi-session VRAM+host parking, TC prefill, sm_120a flag, and >=589K / 5M Thermal KV dispatch.
+  {
+    RuntimeOptions p2;
+    p2.model_dir = nvfp4_dir;
+    p2.max_ctx = 589824;
+    p2.prefill_chunk = 1024;
+    p2.park_mb = 2048;
+    p2.park_host_mb = 8192;
+    const auto plan = resolve_qwen38_runtime_options(p2);
+    CHECK(plan.thermal_enabled);
+    CHECK(plan.kv_cache_mode == "thermal_q4");
+    CHECK(plan.max_ctx == 589824);
+    CHECK(plan.phys_max_ctx == 32768);
+    CHECK(plan.park_mb == 2048);
+    CHECK(plan.park_host_mb == 8192);
+    CHECK(plan.use_tc_prefill);
+    CHECK(plan.allow_tc_sm120);
+  }
+  {
+    RuntimeOptions p5m;
+    p5m.model_dir = nvfp4_dir;
+    p5m.max_ctx = 5242880;
+    p5m.prefill_chunk = 1024;
+    p5m.kv_q4 = true;
+    p5m.elastic_vram_max_tokens = 16384;
+    p5m.elastic_vram_target_tokens = 8192;
+    const auto plan = resolve_qwen38_runtime_options(p5m);
+    CHECK(plan.thermal_enabled);
+    CHECK(plan.max_ctx == 5242880);
+    CHECK(plan.thermal_vram_max_tokens == 16384);
+    CHECK(plan.thermal_vram_target_tokens == 8192);
+    CHECK(plan.phys_max_ctx >= 16384);
+    CHECK(plan.phys_max_ctx <= 32768);
   }
 
   // BF16 Qwen3.8 checkpoint rejects dense_fp8=true fail-closed and allows dense_fp8=false.
@@ -462,6 +508,41 @@ void test_qwen_fake_http_server(const std::filesystem::path& qwen_dir) {
     CHECK(res && res->status == 200);
     const auto calls = gen.calls();
     CHECK(calls.back().bypass_prefix_cache);
+  }
+
+  // 6b. Phase 2: ignore_eos=true forwards every Qwen3.5 stop token into sampling.banned_tokens.
+  {
+    const Json body{{"messages", Json::array({{{"role", "user"}, {"content", "ignore eos check"}}})},
+                    {"max_tokens", 16},
+                    {"ignore_eos", true}};
+    const auto res = cli.Post("/v1/chat/completions", body.dump(), "application/json");
+    CHECK(res && res->status == 200);
+    const auto calls = gen.calls();
+    CHECK(!calls.empty());
+    const auto& banned = calls.back().sampling.banned_tokens;
+    for (std::int32_t sid : fmt.stop_ids()) {
+      CHECK(std::find(banned.begin(), banned.end(), sid) != banned.end());
+    }
+  }
+
+  // 6c. Phase 2: Direct Anthropic /v1/messages endpoint works end-to-end on Qwen3.8 chat format.
+  {
+    const Json body{
+        {"model", "Qwen3.8-27B-NVFP4-fake"},
+        {"max_tokens", 32},
+        {"system", "You are a concise assistant."},
+        {"messages", Json::array({{{"role", "user"}, {"content", "hello anthropic"}}})},
+    };
+    const httplib::Headers hdrs{{"anthropic-version", "2023-06-01"}, {"x-api-key", "sk-ant-test-1855"}};
+    const auto res = cli.Post("/v1/messages", hdrs, body.dump(), "application/json");
+    CHECK(res && res->status == 200);
+    const Json j = Json::parse(res->body);
+    CHECK(j["type"] == "message");
+    CHECK(j["role"] == "assistant");
+    CHECK(j.contains("content") && j["content"].is_array() && !j["content"].empty());
+    const auto calls = gen.calls();
+    CHECK(!calls.empty());
+    CHECK(calls.back().cache_namespace.rfind("anthropic:", 0) == 0);
   }
   srv.stop();
 

@@ -1,47 +1,59 @@
 #include "backends/qwen38/qwen38_backend.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <initializer_list>
 #include <stdexcept>
+#include <string>
 
 namespace ingine::backends::qwen38 {
+
 namespace {
 
-bool contains_mode(const std::vector<std::string>& allowed, std::string_view value) noexcept {
-  return std::find(allowed.begin(), allowed.end(), value) != allowed.end();
-}
-
-void validate_qwen38_profile_selection(const ingine::model::BackendCapabilities& caps,
-                                       std::string_view kv_cache_mode, std::string_view gear) {
-  if (!contains_mode(caps.supported_kv_cache_modes, kv_cache_mode)) {
-    throw std::invalid_argument("qwen38-dense unsupported kv_cache_mode: '" + std::string(kv_cache_mode) + "'");
+void validate_qwen38_profile_selection(const ingine::model::BackendCapabilities& caps, std::string_view kv_cache_mode,
+                                       std::string_view gear) {
+  if (std::find(caps.supported_kv_cache_modes.begin(), caps.supported_kv_cache_modes.end(), kv_cache_mode) ==
+      caps.supported_kv_cache_modes.end()) {
+    throw std::invalid_argument("qwen38-dense unsupported kv_cache_mode: " + std::string(kv_cache_mode));
   }
-  if (!contains_mode(caps.supported_gears, gear)) {
-    throw std::invalid_argument("qwen38-dense unsupported gear: '" + std::string(gear) + "'");
+  if (std::find(caps.supported_gears.begin(), caps.supported_gears.end(), gear) == caps.supported_gears.end()) {
+    throw std::invalid_argument("qwen38-dense unsupported gear: " + std::string(gear));
   }
 }
 
 }  // namespace
 
+bool qwen38_should_enable_thermal(const Qwen38Config& config, const ingine::model::RuntimeOptions& options) noexcept {
+  if (options.strict_dense) return false;
+  if (options.kv_q4 || options.elastic_vram_max_tokens > 0 || options.kv_vram_mb > 0) return true;
+  // Auto-enable Thermal KV on production checkpoints (max_position_embeddings >= 32K) whenever requested
+  // logical context exceeds native dense window (e.g. --max-ctx 589824 or 5242880).
+  if (config.max_position_embeddings >= 32768 && options.max_ctx > config.max_position_embeddings) return true;
+  return false;
+}
+
 ingine::model::BackendCapabilities qwen38_dense_capabilities(const Qwen38Config& config, int max_supported_batch) {
-  config.validate();
   ingine::model::BackendCapabilities caps;
   caps.family = ingine::model::ModelFamily::Qwen3_5;
   caps.backend_name = "qwen38-dense";
-  caps.architecture = !config.architectures.empty() ? config.architectures.front() : "Qwen3_5ForConditionalGeneration";
+  caps.architecture = config.architectures.empty() ? "Qwen3_5ForConditionalGeneration" : config.architectures.front();
   caps.supports_text = true;
   caps.supports_images = false;
+  caps.supports_audio = false;
   caps.supports_speculation = false;
-  caps.supports_continuous_batching = max_supported_batch > 1;
-  caps.max_supported_batch = max_supported_batch > 0 ? max_supported_batch : 1;
+  caps.supports_continuous_batching = (max_supported_batch > 1);
+  caps.max_supported_batch = std::max(1, max_supported_batch);
   caps.supports_prefix_cache = true;
-  caps.supports_host_park = false;
+  caps.supports_host_park = true;
+  caps.supports_weight_parking = false;
+  caps.supports_tiered_residency = true;
   caps.supports_disk_checkpoint = false;
   caps.supports_persona_hooks = false;
   caps.supports_ablation = false;
   caps.supports_logit_capture = true;
+  caps.supports_mtp = false;
   caps.supported_gears = {"dense"};
-  caps.supported_kv_cache_modes = {"dense_bf16"};
+  caps.supported_kv_cache_modes = {"dense_bf16", "thermal_q4"};
   if (config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4) {
     caps.supported_quant_layouts = {"mixed_fp8_nvfp4_w4a16"};
   } else {
@@ -65,24 +77,25 @@ ingine::model::BackendStateIdentity make_qwen38_state_identity(const Qwen38Manif
 
   const auto live_cfg_fp = qwen38_config_fingerprint(manifest.config);
   const std::string live_cfg_hex = qwen38_config_fingerprint_hex(manifest.config);
+  const bool is_thermal = (kv_cache_mode == "thermal_q4");
 
   ingine::model::BackendStateIdentity id;
   id.family = ingine::model::ModelFamily::Qwen3_5;
   id.backend_name = "qwen38-dense";
   id.checkpoint = manifest.checkpoint;
-  // Bind the effective parsed execution config into verification status: if config fields were
-  // mutated in memory after inspection, revoke verification fail-closed.
   if (manifest.parsed_config_fingerprint != live_cfg_fp) {
     id.checkpoint.verification_level = ingine::model::VerificationLevel::Unverified;
     id.checkpoint.shard_digests_verified = false;
   }
-  id.state_layout_id = "qwen3_5_gdn_kv_v1";
+  id.state_layout_id = is_thermal ? "qwen3_5_gdn_thermal_q4_v2" : "qwen3_5_gdn_kv_v1";
   id.act_dtype = ingine::model::ActivationDtype::Bf16;
   id.numeric_abi = manifest.config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4
-                       ? "act=bf16;attn=fp8_e4m3_cal;mlp=nvfp4_w4a16;gdn=f32;kv=bf16"
-                       : "act=bf16;attn=bf16;mlp=bf16;gdn=f32;kv=bf16";
+                       ? (is_thermal ? "act=bf16;attn=fp8_e4m3_cal;mlp=nvfp4_w4a16;gdn=f32;kv=thermal_q4_h256"
+                                     : "act=bf16;attn=fp8_e4m3_cal;mlp=nvfp4_w4a16;gdn=f32;kv=bf16")
+                       : (is_thermal ? "act=bf16;attn=bf16;mlp=bf16;gdn=f32;kv=thermal_q4_h256"
+                                     : "act=bf16;attn=bf16;mlp=bf16;gdn=f32;kv=bf16");
   id.weight_precision = to_string(manifest.config.weight_precision);
-  id.kv_format = "gdn_f32_conv_bf16_kv_bf16";
+  id.kv_format = is_thermal ? "gdn_f32_conv_f32_thermal_q4_h256" : "gdn_f32_conv_bf16_kv_bf16";
   id.kv_cache_mode = std::string(kv_cache_mode);
   id.gear = std::string(gear);
   id.max_ctx = options.max_ctx;
@@ -128,7 +141,15 @@ ingine::model::WorkerProfile make_qwen38_worker_profile(const Qwen38Manifest& ma
 }
 
 void validate_qwen38_runtime_options(const Qwen38Config& config, const ingine::model::RuntimeOptions& options) {
-  const auto caps = qwen38_dense_capabilities(config);
+  auto caps = qwen38_dense_capabilities(config);
+  const bool thermal = qwen38_should_enable_thermal(config, options);
+  if (thermal) {
+    if (options.max_ctx > kQwen38ThermalMaxCtx) {
+      throw std::invalid_argument("qwen38-dense Thermal KV max_ctx " + std::to_string(options.max_ctx) +
+                                  " exceeds ceiling " + std::to_string(kQwen38ThermalMaxCtx));
+    }
+    caps.max_position_embeddings = std::max(caps.max_position_embeddings, kQwen38ThermalMaxCtx);
+  }
   ingine::model::validate_runtime_options_against_capabilities(caps, options);
 
   if (config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4 && !options.dense_fp8) {
@@ -143,31 +164,42 @@ void validate_qwen38_runtime_options(const Qwen38Config& config, const ingine::m
   if (options.kv_cache_mode != ingine::model::KvCacheMode::PerPass) {
     throw std::invalid_argument("qwen38-dense does not support kv_cache_mode '" +
                                 std::string(ingine::model::to_string(options.kv_cache_mode)) +
-                                "' (only per_pass/dense_bf16 is supported)");
+                                "' (only per_pass is supported)");
+  }
+  if (options.strict_dense &&
+      (options.kv_q4 || options.elastic_vram_max_tokens > 0 || options.kv_vram_mb > 0)) {
+    throw std::invalid_argument("qwen38-dense --strict-dense cannot be combined with --kv-q4 / Thermal KV options");
   }
   if (options.kv_fp8) {
     throw std::invalid_argument("qwen38-dense does not yet support kv_fp8");
   }
-  if (options.kv_q4) {
-    throw std::invalid_argument("qwen38-dense does not support kv_q4");
+  if (options.kv_paged && options.kv_vram_mb <= 0) {
+    throw std::invalid_argument("qwen38-dense requires contiguous or Thermal KV slots (kv_paged unsupported)");
   }
-  if (options.kv_paged) {
-    throw std::invalid_argument("qwen38-dense Phase 1 requires contiguous dense KV/GDN slots (kv_paged unsupported)");
+  if (!options.kv_swap_dir.empty()) {
+    throw std::invalid_argument("qwen38-dense does not support legacy kv_swap_dir");
   }
-  if (options.kv_vram_mb != 0 || !options.kv_swap_dir.empty()) {
-    throw std::invalid_argument("qwen38-dense does not support tiered KV swap options");
+  if (options.kv_vram_mb < 0) {
+    throw std::invalid_argument("qwen38-dense kv_vram_mb must be >= 0");
   }
   if (options.offload_vram_mb != 0) {
-    throw std::invalid_argument("qwen38-dense does not support offload_vram_mb in Phase 1");
+    throw std::invalid_argument("qwen38-dense does not support Inkling MoE offload_vram_mb");
   }
-  if (options.park_mb > 0) {
-    throw std::invalid_argument("qwen38-dense does not support host/VRAM conversation parking yet");
+  if (options.park_mb < -1) {
+    throw std::invalid_argument("qwen38-dense park_mb must be >= -1");
   }
-  if (options.park_host_mb > 0) {
-    throw std::invalid_argument("qwen38-dense does not support host conversation parking (park_host_mb)");
+  if (options.park_host_mb < 0) {
+    throw std::invalid_argument("qwen38-dense park_host_mb must be >= 0");
+  }
+  if (options.elastic_vram_max_tokens < 0 || options.elastic_vram_target_tokens < 0) {
+    throw std::invalid_argument("qwen38-dense elastic_vram_max_tokens/target_tokens must be >= 0");
+  }
+  if (options.elastic_vram_max_tokens > 0 && options.elastic_vram_target_tokens > 0 &&
+      options.elastic_vram_target_tokens >= options.elastic_vram_max_tokens) {
+    throw std::invalid_argument("qwen38-dense elastic_vram_target_tokens must be < elastic_vram_max_tokens");
   }
   if (options.max_kv_tokens != 0) {
-    throw std::invalid_argument("qwen38-dense does not support shared paged pool max_kv_tokens in Phase 1");
+    throw std::invalid_argument("qwen38-dense does not support shared paged pool max_kv_tokens");
   }
   if (!options.expert_ranking.empty() || !options.dump_router_stats.empty()) {
     throw std::invalid_argument("qwen38-dense has no MoE router/expert ranking hooks");
@@ -176,7 +208,7 @@ void validate_qwen38_runtime_options(const Qwen38Config& config, const ingine::m
     throw std::invalid_argument("qwen38-dense does not support refusal_map hooks");
   }
   if (!options.dflash2_dir.empty()) {
-    throw std::invalid_argument("qwen38-dense does not support --dflash2-dir (speculative decoding unsupported)");
+    throw std::invalid_argument("qwen38-dense DFlash2 speculative decoding is gated behind a separate optional flag");
   }
   if (options.loopcd_mode != ingine::model::LoopCdMode::Off) {
     throw std::invalid_argument("qwen38-dense is a non-looped dense architecture and does not support --loopcd");
@@ -202,7 +234,6 @@ Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::Ru
   }
   const Qwen38Config config = Qwen38Config::load(options.model_dir / "config.json");
   ingine::model::RuntimeOptions normalized = options;
-  // MixedFp8Nvfp4 checkpoints use calibrated FP8 attention natively even when the CLI omits --dense-fp8.
   if (config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4) {
     normalized.dense_fp8 = true;
   }
@@ -215,13 +246,59 @@ Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::Ru
   plan.verify_pins = !allow_unpinned;
   plan.use_calibrated_fp8 = (config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4);
   plan.prefix_cache = normalized.prefix_cache;
+  plan.park_mb = normalized.park_mb;
+  plan.park_host_mb = normalized.park_host_mb;
+  plan.thermal_enabled = qwen38_should_enable_thermal(config, normalized);
+  plan.kv_cache_mode = plan.thermal_enabled ? "thermal_q4" : "dense_bf16";
+
+  if (const char* env_tc = std::getenv("INGINE_QWEN38_TC_PREFILL"); env_tc && env_tc[0] == '0') {
+    plan.use_tc_prefill = false;
+  }
+  if (const char* env_sm120 = std::getenv("INGINE_QWEN38_TC_SM120"); env_sm120 && env_sm120[0] == '0') {
+    plan.allow_tc_sm120 = false;
+  }
+
+  if (plan.thermal_enabled) {
+    int vram_max = normalized.elastic_vram_max_tokens;
+    if (vram_max <= 0 && normalized.kv_vram_mb > 0) {
+      const std::uint64_t bytes_per_tok =
+          static_cast<std::uint64_t>(std::max(1, config.num_full_layers)) * 2ull *
+          static_cast<std::uint64_t>(std::max(1, config.full_kv_proj_out_dim())) * 2ull;
+      const std::uint64_t budget_bytes = static_cast<std::uint64_t>(normalized.kv_vram_mb) << 20;
+      const std::uint64_t toks = budget_bytes / std::max<std::uint64_t>(1ull, bytes_per_tok);
+      vram_max = static_cast<int>(std::clamp<std::uint64_t>(toks, 1024ull, static_cast<std::uint64_t>(plan.max_ctx)));
+    }
+    if (vram_max <= 0) {
+      vram_max = std::min(kQwen38DefaultThermalVramMax, plan.max_ctx);
+    }
+    vram_max = std::min(vram_max, plan.max_ctx);
+
+    int vram_target = normalized.elastic_vram_target_tokens;
+    if (vram_target <= 0) {
+      vram_target = std::min(kQwen38DefaultThermalVramTarget, std::max(64, (vram_max * 2) / 3));
+    }
+    if (vram_target >= vram_max && vram_max > 64) {
+      vram_target = std::max(64, (vram_max * 2) / 3);
+    }
+
+    const int headroom = std::max(8192, plan.prefill_chunk + 512);
+    plan.thermal_vram_max_tokens = vram_max;
+    plan.thermal_vram_target_tokens = vram_target;
+    plan.thermal_q_tail_tokens =
+        (normalized.elastic_q_tail_tokens > 0) ? normalized.elastic_q_tail_tokens : kQwen38DefaultThermalQTail;
+    plan.thermal_host_ram_cap_bytes =
+        (normalized.elastic_ram_q4_cap_gib > 0.0)
+            ? static_cast<std::uint64_t>(normalized.elastic_ram_q4_cap_gib * double(1ull << 30))
+            : (64ull << 30);
+    plan.phys_max_ctx = std::min(plan.max_ctx, vram_max + headroom);
+    plan.prefill_chunk = std::min(plan.prefill_chunk, std::max(1, plan.phys_max_ctx));
+  } else {
+    plan.phys_max_ctx = plan.max_ctx;
+  }
   return plan;
 }
 
 std::size_t find_qwen35_pre_suffix_checkpoint(std::span<const std::int32_t> prompt_ids) noexcept {
-  // Pinned Qwen3.5 / Qwen3.8 BPE + special token IDs (verified from tokenizer.json):
-  //   <|im_start|>=248045, <|im_end|>=248046, assistant=74455, \n=198, \n\n=271,
-  //   <think>=248068, </think>=248069.
   constexpr std::int32_t kImStart = 248045;
   constexpr std::int32_t kImEnd = 248046;
   constexpr std::int32_t kAssistant = 74455;
@@ -238,8 +315,6 @@ std::size_t find_qwen35_pre_suffix_checkpoint(std::span<const std::int32_t> prom
     for (std::int32_t expected : suffix) {
       if (prompt_ids[idx++] != expected) return 0;
     }
-    // Require a completed prior turn boundary (`<|im_end|>\n` or `<|im_end|>`) directly before
-    // `<|im_start|>assistant...` so synthetic non-chat prompts never trigger unintended checkpoints.
     if (start >= 2 && prompt_ids[start - 1] == kNewline && prompt_ids[start - 2] == kImEnd) {
       return start;
     }
@@ -249,18 +324,14 @@ std::size_t find_qwen35_pre_suffix_checkpoint(std::span<const std::int32_t> prom
     return 0;
   };
 
-  // Check longest suffixes first:
-  // 1. enable_thinking=false: <|im_start|>assistant\n<think>\n\n</think>\n\n (7 tokens)
   if (const std::size_t p =
           match_tail({kImStart, kAssistant, kNewline, kThink, kDoubleNewline, kEndThink, kDoubleNewline});
       p > 0) {
     return p;
   }
-  // 2. enable_thinking=true: <|im_start|>assistant\n<think>\n (5 tokens)
   if (const std::size_t p = match_tail({kImStart, kAssistant, kNewline, kThink, kNewline}); p > 0) {
     return p;
   }
-  // 3. Bare assistant generation prompt: <|im_start|>assistant\n (3 tokens)
   if (const std::size_t p = match_tail({kImStart, kAssistant, kNewline}); p > 0) {
     return p;
   }

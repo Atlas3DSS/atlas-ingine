@@ -703,9 +703,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0) {
         throw std::invalid_argument("qwen38-dense has no MoE experts and does not support --expert-swaps");
       }
-      if (!ap.given("--max-ctx")) max_ctx = 8192;
-      if (!ap.given("--prefill-chunk")) prefill_chunk = 256;
-      // Phase 1 Qwen3.8 backend is text-only (ingine-serve defaults vision enabled for Inkling).
+      if (!ap.given("--max-ctx")) max_ctx = 32768;
+      if (!ap.given("--prefill-chunk")) prefill_chunk = 1024;
+      // Phase 2 Qwen3.8 backend is text-only (ingine-serve defaults vision enabled for Inkling).
       no_vision = true;
     }
     if (is_deepseek) {
@@ -834,17 +834,18 @@ int main(int argc, char** argv) {
         }
         if (spec) throw std::invalid_argument("qwen38-dense does not support --spec");
         if (max_batch > 1) throw std::invalid_argument("qwen38-dense Phase 1 requires --max-batch 1");
-        if (kv_fp8 || kv_q4 || kv_paged || kv_vram_mb != 0) {
-          throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp8/--kv-q4/--kv-paged options");
+        if (kv_fp8 || kv_paged) {
+          throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp8/--kv-paged options");
         }
-        if (offload_vram_mb != 0 || park_mb > 0 || park_host_mb > 0) {
-          throw std::invalid_argument("qwen38-dense does not support Inkling offload/parking options");
+        if (offload_vram_mb != 0) {
+          throw std::invalid_argument("qwen38-dense does not support Inkling --offload-vram-mb");
         }
         if (!ablation.empty() || personas != nullptr || persona_probe_mode || !refusal_map.empty()) {
           throw std::invalid_argument("qwen38-dense does not support Inkling ablation/persona hooks");
         }
+        const int fake_ctx = ap.given("--max-ctx") ? max_ctx : tokenizer_max_length(model_dir);
         auto qfake = std::make_unique<ingine::engine::FakeGenerator>(
-            fmt.tokenizer(), "Qwen3.8-27B-NVFP4-fake", tokenizer_max_length(model_dir),
+            fmt.tokenizer(), "Qwen3.8-27B-NVFP4-fake", fake_ctx,
             ingine::engine::FakeGenerator::Responder{}, fake_delay, /*loop_passes=*/1,
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         qfake->set_model_family("qwen3_5");
