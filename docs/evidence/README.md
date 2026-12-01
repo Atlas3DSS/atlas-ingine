@@ -15,7 +15,7 @@ In these tables "brief" means a figure as first reported inside the project, bef
 | [03_shifter_sq4](#03_shifter_sq4) | compact, lower-error candidate for tested projections | KERNEL MICROBENCHMARK · SYNTHETIC TEST · PENDING #984 | 1384 | 6 | 1 | [evidence_table.md](03_shifter_sq4/evidence_table.md) |
 | [04_e0m3_execution](#04_e0m3_execution) | substantially faster candidate with a different numerical trade-off | KERNEL MICROBENCHMARK · SYNTHETIC TEST · PENDING #984 | 1127 | 6 | 1 | [evidence_table.md](04_e0m3_execution/evidence_table.md) |
 | [05_monkeysnarks](#05_monkeysnarks) | controlling what branch work enters the continuing investigation | MECHANISM TEST · PENDING #1056 | 114 | 2 | 1 | [evidence_table.md](05_monkeysnarks/evidence_table.md) |
-| [foveated](foveated/README.md) | external benchmarks and agent serving (AgentX, RULER, BABILong, Hurdle, SWE-bench Pro, 100M spill checks) | WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK · DEVELOPMENT BUILD | n/a | n/a | n/a | [README.md](foveated/README.md) · [SHA256SUMS.txt](foveated/SHA256SUMS.txt) |
+| [foveated](foveated/README.md) | external benchmarks and agent serving (AgentX, RULER, BABILong, Hurdle, SWE-bench Pro, NVMe spill overflow checks) | WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK · DEVELOPMENT BUILD | n/a | n/a | n/a | [README.md](foveated/README.md) · [SHA256SUMS.txt](foveated/SHA256SUMS.txt) |
 
 `foveated` is kept as hash-pinned run files (145 lines in its `SHA256SUMS.txt`) with its own README; its rows are not in the VERIFIED counts above.
 
