@@ -637,6 +637,30 @@ def read_safetensors_keys(path: Path) -> list[str]:
     return [k for k in hdr.keys() if k != "__metadata__"]
 
 
+def expected_ple_chunk_keys(eff_ple_fmt: str, shard_idx: int) -> list[str]:
+    pref = f"ple.chunk_{shard_idx}"
+    if eff_ple_fmt == "q8_0":
+        return [f"{pref}.q8_0_raw"]
+    if eff_ple_fmt == "f32":
+        return [f"{pref}.f32"]
+    if eff_ple_fmt == "nvfp4_interleaved":
+        return [f"{pref}.nvfp4_interleaved", f"{pref}.weight_scale_2"]
+    return [f"{pref}.weight", f"{pref}.weight_scale", f"{pref}.weight_scale_2"]
+
+
+def validate_ple_shard_keys(path: Path, eff_ple_fmt: str, shard_idx: int) -> list[str]:
+    if not is_valid_safetensors(path):
+        raise ValueError(f"invalid or corrupt PLE safetensors shard: {path}")
+    actual = read_safetensors_keys(path)
+    expected = expected_ple_chunk_keys(eff_ple_fmt, shard_idx)
+    if set(actual) != set(expected):
+        raise ValueError(
+            f"PLE shard key mismatch for {path} under format {eff_ple_fmt!r}: "
+            f"expected {expected}, found {actual}"
+        )
+    return actual
+
+
 def is_valid_safetensors(path: Path) -> bool:
     """Verify file exists, has valid JSON header, and exact expected byte length."""
     try:
@@ -927,7 +951,7 @@ def main() -> None:
 
     # 3. Host-only PLE table packaging (0 GB VRAM) — quantized ONCE and hardlinked across all profiles!
     eff_ple_fmt = args.ple_format
-    if eff_ple_fmt == "nvfp4" and "per_layer_token_embd.weight" in tensors:
+    if eff_ple_fmt in ("nvfp4", "nvfp4_interleaved") and "per_layer_token_embd.weight" in tensors:
         if tensors["per_layer_token_embd.weight"].in_features % 32 != 0:
             eff_ple_fmt = "f32"
     ple_info: dict[str, Any] = {"format": eff_ple_fmt, "host_only": True}
@@ -949,17 +973,10 @@ def main() -> None:
             fname = f"ple-{si + 1:05d}-of-{n_ple_shards:05d}.safetensors"
             fpath0 = dst_map[p0] / fname
             if args.resume and is_valid_safetensors(fpath0):
-                keys = read_safetensors_keys(fpath0)
+                keys = validate_ple_shard_keys(fpath0, eff_ple_fmt, si)
             elif reuse_dir is not None and (reuse_dir / fname).is_file():
+                keys = validate_ple_shard_keys(reuse_dir / fname, eff_ple_fmt, si)
                 link_or_copy(reuse_dir / fname, fpath0)
-                if eff_ple_fmt == "q8_0":
-                    keys = [f"ple.chunk_{si}.q8_0_raw"]
-                elif eff_ple_fmt == "f32":
-                    keys = [f"ple.chunk_{si}.f32"]
-                elif eff_ple_fmt == "nvfp4_interleaved":
-                    keys = [f"ple.chunk_{si}.nvfp4_interleaved", f"ple.chunk_{si}.weight_scale_2"]
-                else:
-                    keys = [f"ple.chunk_{si}.weight", f"ple.chunk_{si}.weight_scale", f"ple.chunk_{si}.weight_scale_2"]
             else:
                 if eff_ple_fmt == "q8_0":
                     with pt.shard_path.open("rb") as f:

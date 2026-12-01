@@ -458,6 +458,7 @@ std::vector<int> parse_pp_vram_caps_mb_csv(const std::string& csv, const char* f
 std::size_t qwen4exp_prefetch_extents(std::span<const Qwen4ExpPrefetchExtent> extents) noexcept {
 #if defined(__linux__)
   if (extents.empty()) return 0;
+  try {
   std::vector<Qwen4ExpPrefetchExtent> sorted;
   sorted.reserve(extents.size());
   for (const auto& e : extents) {
@@ -476,7 +477,8 @@ std::size_t qwen4exp_prefetch_extents(std::span<const Qwen4ExpPrefetchExtent> ex
   std::uint64_t cur_end = 0;
 
   auto flush = [&]() noexcept {
-    if (cur_fd >= 0 && cur_end > cur_begin) {
+    constexpr std::uint64_t kMaxOffT = static_cast<std::uint64_t>(std::numeric_limits<off_t>::max());
+    if (cur_fd >= 0 && cur_end > cur_begin && cur_begin <= kMaxOffT && (cur_end - cur_begin) <= kMaxOffT) {
       (void)::posix_fadvise(cur_fd, static_cast<off_t>(cur_begin), static_cast<off_t>(cur_end - cur_begin),
                             POSIX_FADV_WILLNEED);
       ++issued;
@@ -507,6 +509,9 @@ std::size_t qwen4exp_prefetch_extents(std::span<const Qwen4ExpPrefetchExtent> ex
   }
   flush();
   return issued;
+  } catch (...) {
+    return 0;
+  }
 #else
   (void)extents;
   return 0;

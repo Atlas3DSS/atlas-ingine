@@ -1210,6 +1210,7 @@ std::size_t Qwen4ExpElasticSet::prefetch_ple_rows(std::span<const std::uint64_t>
     return 0;
   }
   if (config_.ple_head_dim <= 0) return 0;
+  try {
   const std::uint64_t D = static_cast<std::uint64_t>(config_.ple_head_dim);
   std::vector<Qwen4ExpPrefetchExtent> extents;
   extents.reserve(row_indices.size() * 2u);
@@ -1252,11 +1253,17 @@ std::size_t Qwen4ExpElasticSet::prefetch_ple_rows(std::span<const std::uint64_t>
       if ((D % 16u) != 0) continue;
       const std::uint64_t c_rb = D / 2u;
       const std::uint64_t s_rb = D / 16u;
-      push_entry_extent(*chunk.codes, local_row * c_rb, c_rb);
-      push_entry_extent(*chunk.scales, local_row * s_rb, s_rb);
+      if (local_row <= std::numeric_limits<std::uint64_t>::max() / c_rb &&
+          local_row <= std::numeric_limits<std::uint64_t>::max() / s_rb) {
+        push_entry_extent(*chunk.codes, local_row * c_rb, c_rb);
+        push_entry_extent(*chunk.scales, local_row * s_rb, s_rb);
+      }
     }
   }
   return qwen4exp_prefetch_extents(extents);
+  } catch (...) {
+    return 0;
+  }
 }
 
 }  // namespace ingine::backends::qwen4exp
