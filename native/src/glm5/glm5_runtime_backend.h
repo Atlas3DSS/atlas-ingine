@@ -142,7 +142,8 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
   void evaluate_teacher_forced_impl(std::span<const std::int32_t> token_ids, std::span<const int> capture_positions,
                                     bool use_prefix_cache, const std::string& cache_namespace,
                                     const ingine::model::LogitCallback& on_logits,
-                                    std::span<const std::uint8_t> token_mask);
+                                    std::span<const std::uint8_t> token_mask,
+                                    bool bypass_prefix_cache = false);
   std::int32_t sample_next_token(std::span<const float> logits, const ingine::model::Sampling& sampling,
                                  std::mt19937_64& rng) const;
 

@@ -430,15 +430,16 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
   ingine::model::GenerateStats stats;
   stats.prompt_tokens = prompt_len;
 
-  const bool allow_cache =
-      !bcfg_.allow_unverified && bcfg_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
+  const bool allow_save =
+      !bcfg_.allow_unverified && bcfg_.prefix_cache && !req.prompt.bypass_prefix_cache;
+  const bool allow_restore = allow_save && req.use_prefix_cache;
   const std::string effective_ns =
       !req.cache_namespace.empty()
           ? req.cache_namespace
           : (!req.prompt.cache_namespace.empty() ? req.prompt.cache_namespace : bcfg_.cache_namespace);
 
   std::size_t reused = 0;
-  if (allow_cache && req.prompt.ids.size() > 1) {
+  if (allow_restore && req.prompt.ids.size() > 1) {
     ingine::model::SessionLookupQuery q;
     q.identity = worker_profile_.state_identity;
     q.identity.cache_namespace = effective_ns;
@@ -461,7 +462,7 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
   }
 
   const std::size_t root_pos =
-      (allow_cache && req.prompt.root_prefix_tokens > 0 &&
+      (allow_save && req.prompt.root_prefix_tokens > 0 &&
        static_cast<std::size_t>(req.prompt.root_prefix_tokens) < req.prompt.ids.size())
           ? static_cast<std::size_t>(req.prompt.root_prefix_tokens)
           : 0;
@@ -482,7 +483,7 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
       session_->save_checkpoint(/*pin_root=*/true);
     }
   }
-  if (allow_cache) {
+  if (allow_save) {
     session_->save_checkpoint();
   } else {
     session_->sync_committed_from_runner();
@@ -516,7 +517,7 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     cur_logits = runner_->forward_chunk_last_logits(step_in);
     session_->sync_committed_from_runner();
   }
-  if (allow_cache) {
+  if (allow_save) {
     session_->save_checkpoint();
   } else {
     session_->sync_committed_from_runner();
@@ -529,7 +530,8 @@ void Glm5RuntimeBackend::evaluate_teacher_forced_impl(std::span<const std::int32
                                                       std::span<const int> capture_positions, bool use_prefix_cache,
                                                       const std::string& cache_namespace,
                                                       const ingine::model::LogitCallback& on_logits,
-                                                      std::span<const std::uint8_t> token_mask) {
+                                                      std::span<const std::uint8_t> token_mask,
+                                                      bool bypass_prefix_cache) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   ensure_backing_unchanged();
@@ -555,11 +557,12 @@ void Glm5RuntimeBackend::evaluate_teacher_forced_impl(std::span<const std::int32
     min_cap_pos = std::min(min_cap_pos, pos);
   }
 
-  const bool allow_cache = !bcfg_.allow_unverified && bcfg_.prefix_cache && use_prefix_cache;
+  const bool allow_save = !bcfg_.allow_unverified && bcfg_.prefix_cache && !bypass_prefix_cache;
+  const bool allow_restore = allow_save && use_prefix_cache;
   const std::string effective_ns = cache_namespace.empty() ? bcfg_.cache_namespace : cache_namespace;
 
   std::size_t reused = 0;
-  if (allow_cache && min_cap_pos > 0) {
+  if (allow_restore && min_cap_pos > 0) {
     ingine::model::SessionLookupQuery q;
     q.identity = worker_profile_.state_identity;
     q.identity.cache_namespace = effective_ns;
@@ -603,7 +606,7 @@ void Glm5RuntimeBackend::evaluate_teacher_forced_impl(std::span<const std::int32
     }
     cursor += chunk_len;
   }
-  if (allow_cache) {
+  if (allow_save) {
     session_->save_checkpoint();
   } else {
     session_->sync_committed_from_runner();
@@ -630,7 +633,7 @@ void Glm5RuntimeBackend::evaluate_teacher_forced(const ingine::model::BackendReq
           : (!req.prompt.cache_namespace.empty() ? req.prompt.cache_namespace : bcfg_.cache_namespace);
   evaluate_teacher_forced_impl(req.prompt.ids, capture_positions,
                                req.use_prefix_cache && !req.prompt.bypass_prefix_cache, effective_ns, on_logits,
-                               req.token_mask);
+                               req.token_mask, req.prompt.bypass_prefix_cache);
 }
 
 ingine::model::ResidencyReport Glm5RuntimeBackend::residency_report() const {
