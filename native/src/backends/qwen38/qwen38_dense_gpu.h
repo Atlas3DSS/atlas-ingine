@@ -6,6 +6,7 @@
 #include "backends/qwen38/qwen38_manifest.h"
 #include "ingine/model_backend.h"
 #include "ingine/platos_key.h"
+#include "ingine/thermal_kv_multi.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -17,15 +18,59 @@
 
 namespace ingine::backends::qwen38 {
 
+enum class Qwen38ShifterMode : std::uint8_t {
+  Off = 0,
+  Sq4W4A8 = 1,          // SQ4-G8-A1S1 W4A8 (INT8 TC prefill + __dp4a decode + 6*RMS outlier protection)
+  Shi4W4A8 = 2,         // SHI4-G8 W4A8 (INT8 TC prefill + __dp4a decode + 6*RMS outlier protection)
+  Shi4E0M3_3P_Phased = 3,  // SHI4-G8 phased: SM120 E0M3 3-pass A4 on prefill (M>=16) + A8 on decode (M<16)
+  Shi4E0M3_2P_Phased = 4,  // SHI4-G8 phased: SM120 E0M3 2-pass A4 on prefill (M>=16) + A8 on decode (M<16)
+  Shi4E0M3_3P_All = 5,     // SHI4-G8 E0M3 3-pass A4 on all M (diagnostic)
+  Shi4E0M3_2P_All = 6,     // SHI4-G8 E0M3 2-pass A4 on all M (diagnostic)
+};
+
+const char* to_string(Qwen38ShifterMode mode) noexcept;
+Qwen38ShifterMode parse_qwen38_shifter_mode(const std::string& s);
+
+struct Qwen38ShifterStats {
+  Qwen38ShifterMode mode = Qwen38ShifterMode::Off;
+  int fitted_projections = 0;
+  int total_projections = 0;
+  bool mlp_only = false;
+  bool e0m3_active = false;
+  std::uint32_t protection_cap = 0;
+  int fit_iters = 0;
+  double fit_ms = 0.0;
+  std::uint64_t resident_bytes = 0;
+  std::uint64_t workspace_bytes = 0;
+  std::string prefill_route;
+  std::string decode_route;
+};
+
+struct Qwen38TcSm120DispatchStats {
+  bool enabled = false;
+  std::uint64_t target_nvfp4_calls = 0;
+  std::uint64_t target_fp8_calls = 0;
+};
+
 struct Qwen38DenseLoadOptions {
   std::filesystem::path model_dir;
-  int max_ctx = 4224;
+  int max_ctx = 4224;             // physical VRAM KV slot capacity
+  int logical_max_ctx = 0;        // logical max context (0 => max_ctx; up to 5M in Thermal KV mode)
   int prefill_chunk = 256;
   bool verify_pins = true;
   bool use_calibrated_fp8 = true;
   bool prefix_cache = true;
   bool pre_suffix_checkpoint = true;
   bool use_fast_attn = true;
+  bool use_tc_prefill = true;     // cuBLASLt BF16-dequant TensorCore prefill for m >= 16 (SM >= 80, auto-guarded)
+  bool allow_tc_sm120 = true;     // native Blackwell sm_120a TensorCore MMA (FP8 m16n8k32 + NVFP4 m16n8k16)
+  int park_mb = 0;                // Tier-0 VRAM conversation parking MiB (-1 auto, 0 off, >0 cap)
+  int park_host_mb = 0;           // Tier-1 pinned host RAM conversation parking MiB (0 off, >0 cap)
+  bool thermal_enabled = false;   // Phase 2 H256 rotated Q4_0 Thermal KV overflow (up to 5M logical context)
+  int thermal_vram_max_tokens = kQwen38DefaultThermalVramMax;
+  int thermal_vram_target_tokens = kQwen38DefaultThermalVramTarget;
+  int thermal_q_tail_tokens = kQwen38DefaultThermalQTail;
+  std::uint64_t thermal_host_ram_cap_bytes = ingine::thermal_multi::kDefaultHostRamCapBytes;
   std::string revision = "482ca0f";
   int device_id = 0;
   std::optional<ingine::model::CheckpointPinSpec> expected_pins;
@@ -42,6 +87,13 @@ struct Qwen38DenseLoadStats {
   std::uint64_t peak_vram_bytes = 0;
   std::uint64_t host_rss_bytes = 0;
   bool pins_verified = false;
+  bool tc_prefill_active = false;
+  bool tc_sm120_enabled = false;
+  int tc_sm120_repacked_nvfp4 = 0;
+  int tc_sm120_repacked_fp8 = 0;
+  std::uint64_t tc_sm120_repack_peak_vram_bytes = 0;
+  std::uint64_t park_vram_budget_bytes = 0;
+  std::uint64_t park_host_budget_bytes = 0;
 };
 
 struct Qwen38GemmParityReport {
@@ -54,6 +106,46 @@ struct Qwen38GemmParityReport {
   float attn_fast_vs_ref_max_abs = 0.0f;
   float attn_batch_invariance_max_abs = 0.0f;
   bool passed = false;
+};
+
+struct Qwen38ThermalConfig {
+  ingine::thermal_multi::SparseRopeMode rope_mode = ingine::thermal_multi::SparseRopeMode::CompactSlotPos;
+  int vram_max_tokens = 24576;      // active physical KV slot ceiling during streaming (must leave query headroom <= max_ctx)
+  int vram_target_tokens = 16384;   // post-compaction active KV watermark
+  int n_sinks = 64;                 // pinned leading sink tokens
+  int recent_tail = 4096;           // recent tail preserved during compaction & query splice
+  int micro_page_tokens = 256;      // tokens per DeepMetal Q4_0 parked micro-page
+  int rehydrate_top_k = 8;          // top-K primary pages retrieved (+ optional P+1 continuation halo)
+  int max_query_probe_tokens = 32;  // tail query tokens tapped for pre-RoPE Q probe
+  bool async_compaction = true;     // overlap Q4_0 host packing with subsequent GPU prefill chunks (0-ULP bit-exact)
+  ingine::thermal_multi::MultiRetrievalOptions retrieval{};
+  std::uint64_t host_ram_cap_bytes = ingine::thermal_multi::kDefaultHostRamCapBytes;
+};
+
+struct Qwen38ThermalStats {
+  std::int64_t logical_tokens_streamed = 0;
+  int active_vram_tokens = 0;
+  std::int64_t parked_ram_tokens = 0;
+  int compactions = 0;
+  int pages_parked = 0;
+  int pages_rehydrated = 0;
+  int tokens_rehydrated = 0;
+  std::uint64_t parked_ram_bytes = 0;
+  double stream_prefill_ms = 0.0;
+  double compact_ms = 0.0;
+  double compact_gpu_ms = 0.0;
+  double async_park_ms = 0.0;
+  double async_wait_ms = 0.0;
+  double query_probe_ms = 0.0;
+  double retrieve_ms = 0.0;
+  double rehydrate_splice_ms = 0.0;
+  double query_answer_prefill_ms = 0.0;
+  double decode_ms = 0.0;
+  int finite_decode_steps = 0;
+  int nonfinite_decode_steps = 0;
+  std::vector<ingine::thermal_multi::MultiRetrievalHit> retrieved_hits;
+  ingine::thermal_multi::MultiRetrievalStats retrieval_stats;
+  ingine::thermal_multi::MultiMemoryFootprint footprint;
 };
 
 class Qwen38DenseBackend;
@@ -98,6 +190,14 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
 
   // Lightweight unit check comparing batched FP32 GEMM + GDN exact recurrent prefill against M=1 and Gate 1 kernels.
   static Qwen38GemmParityReport self_check_gemm_parity(int device_id = 0);
+
+  // Shifter Quant (yufenghuang/shifter Apache-2.0) runtime integration (#984).
+  // Re-quantizes eligible loaded linear projections (K % 512 == 0, N % 128 == 0) calibration-free on GPU
+  // without reloading weights from disk; pass Off to restore native Atlas Elastic/FP8/BF16 dispatch.
+  static bool shifter_quant_compiled_in() noexcept;
+  Qwen38ShifterStats configure_shifter_mode(Qwen38ShifterMode mode, int fit_iters = 4, bool mlp_only = false,
+                                            std::uint32_t protection_cap = 16, float a4_clipping_factor = 1.0f);
+  [[nodiscard]] const Qwen38ShifterStats& shifter_stats() const noexcept;
 
   [[nodiscard]] const Qwen38Manifest& manifest() const noexcept;
   [[nodiscard]] const Qwen38Config& config() const noexcept { return manifest().config; }
@@ -175,6 +275,8 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   [[nodiscard]] const ingine::model::SessionLookupResult& last_lookup() const noexcept;
   [[nodiscard]] double last_lookup_ms() const noexcept;
   [[nodiscard]] double last_reset_ms() const noexcept;
+  [[nodiscard]] Qwen38TcSm120DispatchStats tc_sm120_stats() const noexcept;
+  void reset_tc_sm120_stats() noexcept;
 
   // Test/benchmark-only A/B toggle for #883 (resets default session and updates numeric_abi fail-closed).
   void configure_883_ablation(bool pre_suffix_checkpoint, bool use_fast_attn);
@@ -190,6 +292,20 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
                              double* prefill_ms_out = nullptr, double* decode_ms_out = nullptr,
                              Qwen38DenseSession* session = nullptr,
                              const ingine::model::LogitCallback& on_step_logits = {});
+
+  // Phase 1 Thermal KV / DeepMetal v3 streaming prefill + query-time pre-RoPE retrieval & rehydration.
+  // Supports arbitrary logical lengths (64K -> 5M+) inside bounded physical KV VRAM (`cfg.vram_max_tokens <= max_ctx`)
+  // with selectable `SparseRopeMode::RawLogicalPos` vs `SparseRopeMode::CompactSlotPos`.
+  void stream_prefill_thermal(Qwen38DenseSession& session, std::span<const std::int32_t> tokens,
+                              const Qwen38ThermalConfig& cfg,
+                              ingine::thermal_multi::DeepMetalMultiStore& store,
+                              Qwen38ThermalStats& stats, bool reset_first = true);
+
+  void rehydrate_and_generate_thermal(Qwen38DenseSession& session, std::span<const std::int32_t> query_tokens,
+                                      int max_new_tokens, std::span<const std::int32_t> stop_ids,
+                                      const Qwen38ThermalConfig& cfg,
+                                      const ingine::thermal_multi::DeepMetalMultiStore& store,
+                                      std::vector<std::int32_t>& out_tokens, Qwen38ThermalStats& stats);
 
  private:
   friend class Qwen38DenseSession;

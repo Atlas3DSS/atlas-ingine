@@ -703,9 +703,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0) {
         throw std::invalid_argument("qwen38-dense has no MoE experts and does not support --expert-swaps");
       }
-      if (!ap.given("--max-ctx")) max_ctx = 8192;
-      if (!ap.given("--prefill-chunk")) prefill_chunk = 256;
-      // Phase 1 Qwen3.8 backend is text-only (ingine-serve defaults vision enabled for Inkling).
+      if (!ap.given("--max-ctx")) max_ctx = 32768;
+      if (!ap.given("--prefill-chunk")) prefill_chunk = 1024;
+      // Phase 2 Qwen3.8 backend is text-only (ingine-serve defaults vision enabled for Inkling).
       no_vision = true;
     }
     if (is_deepseek) {
@@ -833,18 +833,32 @@ int main(int argc, char** argv) {
                                       " (only per_pass is supported)");
         }
         if (spec) throw std::invalid_argument("qwen38-dense does not support --spec");
-        if (max_batch > 1) throw std::invalid_argument("qwen38-dense Phase 1 requires --max-batch 1");
-        if (kv_fp8 || kv_q4 || kv_paged || kv_vram_mb != 0) {
-          throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp8/--kv-q4/--kv-paged options");
+        if (max_batch > 1) throw std::invalid_argument("qwen38-dense requires --max-batch 1");
+        if (kv_fp8 || (kv_paged && kv_vram_mb <= 0)) {
+          throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp8/--kv-paged options");
         }
-        if (offload_vram_mb != 0 || park_mb > 0 || park_host_mb > 0) {
-          throw std::invalid_argument("qwen38-dense does not support Inkling offload/parking options");
+        if (park_mb < -1 || park_host_mb < 0) {
+          throw std::invalid_argument("qwen38-dense requires --park-mb >= -1 and --park-host-mb >= 0");
+        }
+        if (strict_dense && (kv_q4 || vram_max_tokens > 0 || kv_vram_mb > 0)) {
+          throw std::invalid_argument("qwen38-dense --strict-dense cannot be combined with --kv-q4 / Thermal KV options");
+        }
+        if (vram_max_tokens > 0 && vram_target_tokens >= vram_max_tokens) {
+          throw std::invalid_argument("qwen38-dense requires --vram-target-tokens < --vram-max-tokens");
+        }
+        if (offload_vram_mb != 0) {
+          throw std::invalid_argument("qwen38-dense does not support Inkling --offload-vram-mb");
         }
         if (!ablation.empty() || personas != nullptr || persona_probe_mode || !refusal_map.empty()) {
           throw std::invalid_argument("qwen38-dense does not support Inkling ablation/persona hooks");
         }
+        const int native_ctx = tokenizer_max_length(model_dir);
+        const int fake_ctx = ap.given("--max-ctx") ? max_ctx : native_ctx;
+        if (fake_ctx > 5242880 || (strict_dense && fake_ctx > native_ctx)) {
+          throw std::invalid_argument("qwen38-dense --max-ctx exceeds supported limit");
+        }
         auto qfake = std::make_unique<ingine::engine::FakeGenerator>(
-            fmt.tokenizer(), "Qwen3.8-27B-NVFP4-fake", tokenizer_max_length(model_dir),
+            fmt.tokenizer(), "Qwen3.8-27B-NVFP4-fake", fake_ctx,
             ingine::engine::FakeGenerator::Responder{}, fake_delay, /*loop_passes=*/1,
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         qfake->set_model_family("qwen3_5");

@@ -277,14 +277,33 @@ void test_synthetic_manifest() {
     CHECK_THROWS(validate_qwen38_runtime_options(m_self.config, bad_ctx), std::invalid_argument);
   }
   for (const auto& mutator : std::vector<std::function<void(ingine::model::RuntimeOptions&)>>{
-           [](auto& o) { o.kv_vram_mb = 256; },
-           [](auto& o) { o.park_mb = 512; },
+           [](auto& o) { o.park_mb = -2; },
+           [](auto& o) { o.park_host_mb = -1; },
+           [](auto& o) { o.kv_fp8 = true; },
+           [](auto& o) {
+             o.strict_dense = true;
+             o.kv_q4 = true;
+           },
            [](auto& o) { o.max_kv_tokens = 1024; },
            [](auto& o) { o.refusal_map = "/tmp/refusal.json"; },
        }) {
     ingine::model::RuntimeOptions bad = bf16_opts;
     mutator(bad);
     CHECK_THROWS(validate_qwen38_runtime_options(m_self.config, bad), std::invalid_argument);
+  }
+  // Phase 2 options (park_mb, park_host_mb, kv_q4, kv_vram_mb) are valid on qwen38-dense.
+  {
+    ingine::model::RuntimeOptions p2 = bf16_opts;
+    p2.park_mb = 512;
+    p2.park_host_mb = 1024;
+    p2.kv_q4 = true;
+    p2.kv_vram_mb = 256;
+    validate_qwen38_runtime_options(m_self.config, p2);
+    const auto caps = qwen38_dense_capabilities(m_self.config);
+    CHECK(caps.supports_host_park);
+    CHECK(caps.supports_tiered_residency);
+    CHECK(std::find(caps.supported_kv_cache_modes.begin(), caps.supported_kv_cache_modes.end(), "thermal_q4") !=
+          caps.supported_kv_cache_modes.end());
   }
 
   // External expected-vs-consumed pinning: ONLY inspect_pinned() unlocks reuse!
