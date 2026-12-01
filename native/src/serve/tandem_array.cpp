@@ -328,15 +328,17 @@ ChatRequest build_deep_continuation_request(const Json& body, const text::ChatFo
                                             bool in_thinking, int remaining_max_new_tokens) {
   Json deep_body = body;
   deep_body["enable_thinking"] = in_thinking;
-  // Normalize Inkling-specific reasoning_effort values ("minimal", "high", "max", floats) for Qwen3.5/Qwen4Exp/DeepSeekV4.
+  // Normalize Inkling-specific reasoning_effort values ("minimal", "high", "max", floats) for Qwen3.5/Qwen4Exp/DeepSeekV4/Glm5.
   if (deep_fmt.kind() == text::ChatFormatKind::Qwen3_5 ||
-      deep_fmt.kind() == text::ChatFormatKind::DeepSeekV4) {
+      deep_fmt.kind() == text::ChatFormatKind::DeepSeekV4 ||
+      deep_fmt.kind() == text::ChatFormatKind::Glm5) {
     if (const auto it = deep_body.find("reasoning_effort"); it != deep_body.end()) {
       if (!in_thinking) {
         deep_body.erase("reasoning_effort");
       } else if (it->is_string()) {
         const std::string low = to_lower_ascii(it->get_ref<const std::string&>());
-        if (deep_fmt.kind() == text::ChatFormatKind::Qwen3_5) {
+        if (deep_fmt.kind() == text::ChatFormatKind::Qwen3_5 ||
+            deep_fmt.kind() == text::ChatFormatKind::Glm5) {
           if (low == "high" || low == "max") deep_body["reasoning_effort"] = "xhigh";
           else if (low == "minimal" || low == "none") deep_body["reasoning_effort"] = "low";
           else if (low != "low" && low != "medium" && low != "xhigh") deep_body.erase("reasoning_effort");

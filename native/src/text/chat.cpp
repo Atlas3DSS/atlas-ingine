@@ -1,6 +1,7 @@
 #include "text/chat.h"
 
 #include "model/deepseek/chat_format.h"
+#include "glm5/glm5_chat.h"
 #include "text/jinja.h"
 #include "text/pyjson.h"
 #include "text/unicode.h"
@@ -54,6 +55,7 @@ struct FormatData {
   std::unordered_map<int32_t, int> content_kind;  // tag id -> StreamParser kind (1 thinking, 2 text, 3 tool json)
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
   std::unique_ptr<VocabIndexCache> vocab_cache = std::make_unique<VocabIndexCache>();
+  std::shared_ptr<ingine::glm5::Glm5ChatFormat> glm5;
 };
 }  // namespace detail
 
@@ -382,8 +384,15 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
                            loaded_tok.token_id("<｜Assistant｜>").has_value() &&
                            loaded_tok.token_id("<think>").has_value() &&
                            loaded_tok.token_id("</think>").has_value();
+  const bool is_glm5 = (loaded_tok.split_mode() == Tokenizer::SplitMode::ChatGlm4) &&
+                       loaded_tok.token_id("<|user|>").has_value() &&
+                       loaded_tok.token_id("<|observation|>").has_value() &&
+                       loaded_tok.token_id("<think>").has_value() &&
+                       loaded_tok.token_id("</think>").has_value();
   const std::string tmpl_src =
-      ((is_gemma_bpe || is_deepseek) && !std::filesystem::is_regular_file(tmpl_path)) ? std::string{} : read_file(tmpl_path);
+      ((is_gemma_bpe || is_deepseek || is_glm5) && !std::filesystem::is_regular_file(tmpl_path))
+          ? std::string{}
+          : read_file(tmpl_path);
   auto data = std::make_shared<detail::FormatData>(
       detail::FormatData{ChatFormatKind::Inkling2, std::move(loaded_tok), JinjaTemplate(tmpl_src)});
   const Tokenizer& tok = data->tokenizer;
@@ -398,6 +407,15 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
     data->end_think = require_id(tok, "</think>");
     data->content_thinking = data->think;
     data->stop_ids = {data->endoftext};
+  } else if (is_glm5) {
+    data->kind = ChatFormatKind::Glm5;
+    auto glm5_fmt = std::make_shared<ingine::glm5::Glm5ChatFormat>(
+        ingine::glm5::Glm5ChatFormat::load_with_tokenizer(model_dir, tok_path));
+    data->think = require_id(tok, "<think>");
+    data->end_think = require_id(tok, "</think>");
+    if (const auto eos = tok.token_id(ENDOFTEXT)) data->endoftext = *eos;
+    for (int32_t sid : glm5_fmt->stop_ids()) data->stop_ids.insert(sid);
+    data->glm5 = std::move(glm5_fmt);
   } else if (tok.token_id(MESSAGE_MODEL).has_value()) {
     data->kind = ChatFormatKind::Inkling2;
     data->message_model = require_id(tok, MESSAGE_MODEL);
@@ -482,6 +500,7 @@ std::vector<int32_t> ChatFormat::stop_ids() const {
 }
 
 std::vector<int32_t> ChatFormat::no_thinking_prefill() const {
+  if (data_->kind == ChatFormatKind::Glm5) return {data_->think, data_->end_think};
   if (data_->kind != ChatFormatKind::Inkling2) return {};
   return {data_->message_model, data_->content_text};
 }
@@ -497,6 +516,11 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
     throw ChatError("embedding_gemma2 is an embeddings-only encoder; use POST /v1/embeddings", "model");
   }
   const auto t0 = std::chrono::steady_clock::now();
+  if (data_->kind == ChatFormatKind::Glm5) {
+    RenderedPrompt prompt = data_->glm5->render(messages, tools, options);
+    prompt.stats.render_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return prompt;
+  }
   Json msgs = normalize_messages(messages);
   if (!tools.is_null() && !tools.is_array()) throw ChatError("'tools' must be a list", "tools");
   const bool thinking_enabled = py::truthy(options.enable_thinking);
@@ -745,7 +769,15 @@ RenderedPrompt ChatFormat::render_system_prefix(std::string_view system_prompt, 
 
 StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop,
                                 std::function<std::string()> id_factory) const {
-  StreamParser p(data_, std::move(stop), std::move(id_factory));
+  StreamParser p(data_, stop, id_factory);
+  if (data_->kind == ChatFormatKind::Glm5) {
+    p.glm5_parser_ =
+        std::make_shared<ingine::glm5::Glm5StreamParser>(data_->glm5->parser(prefill_ids, std::move(stop), std::move(id_factory)));
+    p.num_tokens_ = p.glm5_parser_->num_tokens();
+    p.finish_reason_ = p.glm5_parser_->finish_reason();
+    p.saw_stop_token_ = p.glm5_parser_->finished();
+    return p;
+  }
   for (const int32_t t : prefill_ids) p.feed(t);
   p.num_tokens_ = 0;  // count generated tokens only
   return p;
@@ -784,12 +816,20 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::v
 }
 
 Completion StreamParser::result() const {
+  if (glm5_parser_) return glm5_parser_->result();
   return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_};
 }
 
 std::string StreamParser::decode(std::span<const int32_t> ids) const { return fmt_->tokenizer.decode_lossy(ids); }
 
 std::vector<Delta> StreamParser::feed(int32_t tok) {
+  if (glm5_parser_) {
+    std::vector<Delta> out = glm5_parser_->feed(tok);
+    num_tokens_ = glm5_parser_->num_tokens();
+    finish_reason_ = glm5_parser_->finish_reason();
+    saw_stop_token_ = glm5_parser_->finished();
+    return out;
+  }
   std::vector<Delta> out;
   if (finished()) return out;
   ++num_tokens_;
@@ -877,6 +917,13 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
 }
 
 std::vector<Delta> StreamParser::finish() {
+  if (glm5_parser_) {
+    std::vector<Delta> out = glm5_parser_->finish();
+    num_tokens_ = glm5_parser_->num_tokens();
+    finish_reason_ = glm5_parser_->finish_reason();
+    saw_stop_token_ = glm5_parser_->finished();
+    return out;
+  }
   std::vector<Delta> out;
   if (finish_reason_) return out;
   if (!(saw_stop_token_ || stopped_by_string_)) end_body(out);

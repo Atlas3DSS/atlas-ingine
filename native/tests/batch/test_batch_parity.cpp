@@ -97,7 +97,11 @@ int main(int argc, char** argv) {
   // 2. Run BatchGenerator (max_batch=64 on >36 GiB, else 16) across B=1, B=8, B=max_batch via Scheduler!
   size_t free_b = 0, total_b = 0;
   cudaMemGetInfo(&free_b, &total_b);
-  const int max_batch = (free_b > (std::size_t(36) << 30)) ? 64 : 16;
+  int max_batch = (free_b > (std::size_t(36) << 30)) ? 64 : 16;
+  if (const char* env_mb = std::getenv("INGINE_BATCH_PARITY_MAX_BATCH"); env_mb && *env_mb) {
+    const int parsed = std::atoi(env_mb);
+    if (parsed >= 2 && parsed <= 128) max_batch = parsed;
+  }
   std::printf("batch_parity: testing up to max_batch=%d (free VRAM %.1f GiB)\n", max_batch, double(free_b) / (1 << 30));
   std::fflush(stdout);
 
@@ -150,7 +154,10 @@ int main(int argc, char** argv) {
 
   // 2b. Concurrent B=8 (GEMV path) and B=max_batch (cuBLASLt + grouped MoE path) via continuous-batching Scheduler
   ingine::engine::Scheduler sched(*bgen, stop, max_batch * 2);
-  for (int B : {8, max_batch}) {
+  std::vector<int> test_batches = {8};
+  if (max_batch > 32) test_batches.push_back(32);
+  if (max_batch != 8) test_batches.push_back(max_batch);
+  for (int B : test_batches) {
     std::vector<std::shared_ptr<ingine::engine::Job>> jobs;
     jobs.reserve(static_cast<std::size_t>(B));
     for (int i = 0; i < B; ++i) {

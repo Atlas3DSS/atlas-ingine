@@ -28,7 +28,7 @@
       "inherits": "release",
       "binaryDir": "${sourceDir}/build-install",
       "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "86;89;120a",
+        "CMAKE_CUDA_ARCHITECTURES": "86;89;100a;103a;120a",
         "CMAKE_CUDA_COMPILER": "${sourceDir}/../.cuda-toolkit/nvidia/cu13/bin/nvcc",
         "CUDAToolkit_ROOT": "${sourceDir}/../.cuda-toolkit/nvidia/cu13",
         "CMAKE_BUILD_WITH_INSTALL_RPATH": "ON",
@@ -37,7 +37,7 @@
     },
     {
       "name": "multiarch-dev",
-      "displayName": "Multi-arch (sm_86/89/120a) binaries and FP64-oracle tests with private CUDA 13.4",
+      "displayName": "Multi-arch (sm_86/89/100a/103a/120a) binaries and FP64-oracle tests with private CUDA 13.4",
       "inherits": "install",
       "binaryDir": "${sourceDir}/build-multiarch",
       "cacheVariables": {
@@ -102,6 +102,66 @@
       "name": "sm121-dev",
       "displayName": "NVIDIA DGX Spark GB10 (sm_121a) binaries and tests (physically unmeasured on GB10)",
       "inherits": "sm121",
+      "cacheVariables": {
+        "INGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "sm100a",
+      "displayName": "NVIDIA Datacenter Blackwell B200 (sm_100a, tcgen05/PTX, CUDA 12.8+) release binaries",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-sm100a",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "100a",
+        "INGINE_BUILD_APPS": "ON",
+        "INGINE_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "sm100a-dev",
+      "displayName": "NVIDIA Datacenter Blackwell B200 (sm_100a, tcgen05/PTX) binaries and tests",
+      "inherits": "sm100a",
+      "cacheVariables": {
+        "INGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "sm103a",
+      "displayName": "NVIDIA Datacenter Blackwell Ultra B300 (sm_103a, tcgen05/PTX, CUDA 12.9+) release binaries",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-sm103a",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "103a",
+        "INGINE_BUILD_APPS": "ON",
+        "INGINE_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "sm103a-dev",
+      "displayName": "NVIDIA Datacenter Blackwell Ultra B300 (sm_103a, tcgen05/PTX) binaries and tests",
+      "inherits": "sm103a",
+      "cacheVariables": {
+        "INGINE_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "b200-b300",
+      "displayName": "NVIDIA Datacenter Blackwell B200+B300 (sm_100a;sm_103a, tcgen05/PTX, CUDA 12.9+) release binaries",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-b200-b300",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "100a;103a",
+        "INGINE_BUILD_APPS": "ON",
+        "INGINE_BUILD_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "b200-b300-dev",
+      "displayName": "NVIDIA Datacenter Blackwell B200+B300 (sm_100a;sm_103a, tcgen05/PTX) binaries and tests",
+      "inherits": "b200-b300",
       "cacheVariables": {
         "INGINE_BUILD_TESTS": "ON"
       }
@@ -224,6 +284,12 @@
     { "name": "legacy-fp16", "configurePreset": "legacy-fp16" },
     { "name": "sm121", "configurePreset": "sm121" },
     { "name": "sm121-dev", "configurePreset": "sm121-dev" },
+    { "name": "sm100a", "configurePreset": "sm100a" },
+    { "name": "sm100a-dev", "configurePreset": "sm100a-dev" },
+    { "name": "sm103a", "configurePreset": "sm103a" },
+    { "name": "sm103a-dev", "configurePreset": "sm103a-dev" },
+    { "name": "b200-b300", "configurePreset": "b200-b300" },
+    { "name": "b200-b300-dev", "configurePreset": "b200-b300-dev" },
     { "name": "cpu-dev", "configurePreset": "cpu-dev" },
     { "name": "hip-dev", "configurePreset": "hip-dev" },
     { "name": "hip-strix-dev", "configurePreset": "hip-strix-dev" },
@@ -258,6 +324,21 @@
     {
       "name": "sm121-dev",
       "configurePreset": "sm121-dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "sm100a-dev",
+      "configurePreset": "sm100a-dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "sm103a-dev",
+      "configurePreset": "sm103a-dev",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "b200-b300-dev",
+      "configurePreset": "b200-b300-dev",
       "output": { "outputOnFailure": true }
     },
     {

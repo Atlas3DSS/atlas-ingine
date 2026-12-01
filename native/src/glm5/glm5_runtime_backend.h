@@ -1,0 +1,147 @@
+// Live #821 ModelBackend & BackendSession implementation for quantized tiered GLM-5.3-Flash.
+#pragma once
+
+#include "glm5/glm5_backend.h"
+#include "glm5/glm5_config.h"
+#include "glm5/glm5_cuda_runner.h"
+#include "glm5/glm5_gguf.h"
+#include "ingine/model_backend.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <random>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace ingine::glm5 {
+
+struct Glm5RuntimeBackendConfig {
+  int device_id = 0;
+  std::string model_id;
+  int max_ctx = 4096;
+  int prefill_chunk = 256;
+  std::string kv_cache_mode = "kda_f32_dsa_bf16";
+  std::string gear = "dense";
+  std::string runtime_profile = "phase2_quant_tiered";
+  std::string cache_namespace;
+  Glm5ActDtype act_dtype = Glm5ActDtype::FP32;
+  Glm5IndexerFormat indexer_format = Glm5IndexerFormat::BF16;
+  bool use_quantized_weights = true;
+  bool vram_budget_is_total = false;
+  Glm5ExpertTierConfig tier_config{};
+  std::size_t max_checkpoints_per_session = 32;
+  std::uint64_t default_rng_seed = 20261125ull;
+};
+
+class Glm5LiveSession final : public ingine::model::BackendSession {
+ public:
+  Glm5LiveSession(ingine::model::BackendStateIdentity identity, std::shared_ptr<const Glm5GgufSet> gguf,
+                  Glm5CudaRunner* runner_opt, std::size_t state_bytes, std::size_t max_checkpoints = 32,
+                  int device_id = 0);
+
+  void reset() override;
+  int device_id() const noexcept { return device_id_; }
+  std::size_t state_bytes() const noexcept override { return state_bytes_; }
+  std::span<const std::int32_t> committed_tokens() const noexcept override { return committed_tokens_; }
+  const ingine::model::BackendStateIdentity& identity() const noexcept override { return identity_; }
+  void truncate(std::size_t new_token_count) override;
+  std::size_t restorable_prefix_len(std::size_t max_prefix_len) const noexcept override;
+  bool try_restore_prefix(std::size_t prefix_len) override;
+
+  // Live runner synchronization + #827 checkpoint management.
+  void save_checkpoint();
+  void sync_committed_from_runner();
+  std::size_t checkpoint_count() const noexcept { return checkpoints_.size(); }
+  std::uint64_t last_restored_bytes() const noexcept { return last_restored_bytes_; }
+  double last_restore_seconds() const noexcept { return last_restore_seconds_; }
+
+ private:
+  void ensure_backing_unchanged() const;
+
+  ingine::model::BackendStateIdentity identity_;
+  std::shared_ptr<const Glm5GgufSet> gguf_;
+  Glm5CudaRunner* runner_ = nullptr;
+  std::size_t state_bytes_ = 0;
+  std::size_t max_checkpoints_ = 32;
+  std::vector<std::int32_t> committed_tokens_;
+  std::map<std::size_t, Glm5StateCheckpoint> checkpoints_;
+  std::uint64_t last_restored_bytes_ = 0;
+  double last_restore_seconds_ = 0.0;
+  int device_id_ = 0;
+};
+
+class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
+ public:
+  Glm5RuntimeBackend(const Glm5Config& cfg, std::shared_ptr<const Glm5GgufSet> gguf,
+                     const Glm5VerifiedCheckpoint& checkpoint, Glm5RuntimeBackendConfig backend_cfg);
+
+  std::string model_id() const override { return worker_profile_.model_id; }
+  int max_model_len() const override { return bcfg_.max_ctx; }
+
+  using ingine::model::ModelBackend::generate;
+
+  ingine::model::GenerateStats generate(
+      std::span<const std::int32_t> prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
+      std::span<const std::int32_t> stop_ids,
+      const std::function<bool(std::span<const std::int32_t>)>& on_tokens) override;
+
+  ingine::model::GenerateStats generate(
+      const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
+      std::span<const std::int32_t> stop_ids,
+      const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
+      const ingine::model::PrefillCallback& on_prefill) override;
+
+  const ingine::model::BackendCapabilities& capabilities() const override { return worker_profile_.capabilities; }
+  const ingine::model::WorkerProfile& worker_profile() const override { return worker_profile_; }
+  const ingine::model::BackendStateIdentity& state_identity() const override { return worker_profile_.state_identity; }
+  void reset_session() override;
+
+  std::unique_ptr<ingine::model::BackendSession> create_session() override;
+  ingine::model::BackendSession* acquire_session(int slot = 0) override;
+  void release_session(int slot = 0) override;
+
+  ingine::model::GenerateStats generate_request(
+      const ingine::model::BackendRequest& req, int max_new_tokens, const ingine::model::Sampling& sampling,
+      std::span<const std::int32_t> stop_ids,
+      const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
+      const ingine::model::PrefillCallback& on_prefill = {}) override;
+
+  void evaluate_teacher_forced(std::span<const std::int32_t> token_ids, std::span<const int> capture_positions,
+                               bool use_prefix_cache, const ingine::model::LogitCallback& on_logits,
+                               std::span<const std::uint8_t> token_mask = {}) override;
+
+  void evaluate_teacher_forced(const ingine::model::BackendRequest& req, std::span<const int> capture_positions,
+                               const ingine::model::LogitCallback& on_logits) override;
+
+  ingine::model::ResidencyReport residency_report() const override;
+  ingine::model::AdmissionEstimate admission_estimate(int max_ctx, int max_batch) const override;
+  void park_weights() override;
+  std::uint64_t evict_caches(std::uint64_t target_free_bytes) override;
+
+  Glm5CudaRunner& runner() noexcept { return *runner_; }
+  const Glm5CudaRunner& runner() const noexcept { return *runner_; }
+  Glm5LiveSession& live_session() noexcept { return *session_; }
+  const Glm5Config& config() const noexcept { return cfg_; }
+  Glm5ExpertTierStats tier_stats() const noexcept { return runner_->tier_stats(); }
+  std::uint64_t peak_device_bytes() const noexcept { return runner_->peak_device_bytes(); }
+
+ private:
+  void ensure_backing_unchanged() const;
+  std::int32_t sample_next_token(std::span<const float> logits, const ingine::model::Sampling& sampling,
+                                 std::mt19937_64& rng) const;
+
+  std::shared_ptr<const Glm5GgufSet> gguf_;
+  Glm5Config cfg_;
+  Glm5VerifiedCheckpoint checkpoint_;
+  Glm5RuntimeBackendConfig bcfg_;
+  ingine::model::WorkerProfile worker_profile_;
+  std::unique_ptr<Glm5CudaRunner> runner_;
+  std::unique_ptr<Glm5LiveSession> session_;
+};
+
+void register_glm5_cuda_backend();
+
+}  // namespace ingine::glm5
