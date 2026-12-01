@@ -85,6 +85,15 @@ class FakeGenerator final : public model::Generator {
   int loop_passes() const override { return loop_passes_; }
   model::LoopCdMode loopcd_mode() const override { return loopcd_mode_; }
   void set_loopcd_mode(model::LoopCdMode mode) { loopcd_mode_ = mode; }
+  std::string backend_name() const override { return backend_name_; }
+  std::string device_arch() const override { return device_arch_; }
+  std::optional<std::string> content_sha256() const override { return content_sha256_; }
+  void set_runtime_identity(std::string backend, std::string arch,
+                            std::optional<std::string> content_sha256 = std::nullopt) {
+    backend_name_ = std::move(backend);
+    device_arch_ = std::move(arch);
+    content_sha256_ = std::move(content_sha256);
+  }
   model::GenerateStats generate(std::span<const int32_t> prompt, int max_new_tokens,
                                 const model::Sampling& sampling, std::span<const int32_t> stop_ids,
                                 const std::function<bool(std::span<const int32_t>)>& on_tokens) override {
@@ -159,6 +168,9 @@ class FakeGenerator final : public model::Generator {
   std::optional<std::uint64_t> mock_available_host_ram_bytes_;
   int loop_passes_;
   model::LoopCdMode loopcd_mode_ = model::LoopCdMode::Off;
+  std::string backend_name_;
+  std::string device_arch_;
+  std::optional<std::string> content_sha256_;
   bool supports_images_ = true;
   bool supports_audio_ = false;
   bool is_encoder_only_ = false;

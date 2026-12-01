@@ -187,6 +187,9 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       supported_kv_cache_modes_(generator.supported_kv_cache_modes()),
       loop_passes_(generator.loop_passes()),
       loopcd_mode_(generator.loopcd_mode()),
+      backend_name_(generator.backend_name()),
+      device_arch_(generator.device_arch()),
+      content_sha256_(generator.content_sha256()),
       supports_logit_masker_(generator.supports_logit_masker()),
       supports_audio_(generator.supports_audio()),
       is_encoder_only_(generator.is_encoder_only()),
@@ -316,6 +319,9 @@ Json ChatServer::model_card() const {
             {"platos_key_out_dim", platos_key_out_dim_},
             {"input_modalities", std::move(modalities)}};
   if (is_encoder_only_) card["encoder_only"] = true;
+  if (!backend_name_.empty()) card["backend"] = backend_name_;
+  if (!device_arch_.empty()) card["selected_device_arch"] = device_arch_;
+  if (content_sha256_.has_value() && !content_sha256_->empty()) card["content_sha256"] = *content_sha256_;
   if (!matryoshka_dims_.empty()) card["matryoshka_dims"] = matryoshka_dims_;
   if (!embedding_prompt_prefixes_.empty()) {
     Json pnames = Json::array();
@@ -467,6 +473,9 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     if (supports_audio_) modalities.push_back("audio");
     health["input_modalities"] = std::move(modalities);
     if (is_encoder_only_) health["encoder_only"] = true;
+    if (!backend_name_.empty()) health["backend"] = backend_name_;
+    if (!device_arch_.empty()) health["selected_device_arch"] = device_arch_;
+    if (content_sha256_.has_value() && !content_sha256_->empty()) health["content_sha256"] = *content_sha256_;
     if (!matryoshka_dims_.empty()) health["matryoshka_dims"] = matryoshka_dims_;
     if (!platos_key_tap_spec_.empty()) health["platos_key_tap_spec"] = platos_key_tap_spec_;
     if (platos_key_) {
