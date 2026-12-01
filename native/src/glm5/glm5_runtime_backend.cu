@@ -68,6 +68,7 @@ void Glm5LiveSession::reset() {
   Glm5ScopedCudaDeviceGuard dev_guard(device_id_);
   committed_tokens_.clear();
   checkpoints_.clear();
+  pinned_root_len_.reset();
   last_restored_bytes_ = 0;
   last_restore_seconds_ = 0.0;
   if (runner_ != nullptr) {
@@ -75,7 +76,12 @@ void Glm5LiveSession::reset() {
   }
 }
 
-void Glm5LiveSession::save_checkpoint() {
+void Glm5LiveSession::reset_for_namespace(std::string cache_namespace) {
+  reset();
+  identity_.cache_namespace = std::move(cache_namespace);
+}
+
+void Glm5LiveSession::save_checkpoint(bool pin_root) {
   Glm5ScopedCudaDeviceGuard dev_guard(device_id_);
   ensure_backing_unchanged();
   if (runner_ == nullptr) {
@@ -86,8 +92,15 @@ void Glm5LiveSession::save_checkpoint() {
   Glm5StateCheckpoint ckpt = runner_->capture_checkpoint();
   const std::size_t key = ckpt.tokens.size();
   checkpoints_.insert_or_assign(key, std::move(ckpt));
+  if (pin_root) {
+    pinned_root_len_ = key;
+  }
   while (checkpoints_.size() > max_checkpoints_) {
-    checkpoints_.erase(checkpoints_.begin());
+    auto victim = checkpoints_.begin();
+    if (pinned_root_len_ && victim->first == *pinned_root_len_ && checkpoints_.size() > 1) {
+      ++victim;
+    }
+    checkpoints_.erase(victim);
   }
 }
 
@@ -328,7 +341,8 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate(
     const ingine::model::PrefillCallback& on_prefill) {
   ingine::model::BackendRequest req;
   req.prompt = prompt;
-  req.use_prefix_cache = true;
+  req.use_prefix_cache = bcfg_.prefix_cache && !prompt.bypass_prefix_cache;
+  req.cache_namespace = prompt.cache_namespace;
   return generate_request(req, max_new_tokens, sampling, stop_ids, on_tokens, on_prefill);
 }
 
@@ -362,11 +376,17 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
   ingine::model::GenerateStats stats;
   stats.prompt_tokens = prompt_len;
 
+  const bool allow_cache = bcfg_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
+  const std::string effective_ns =
+      !req.cache_namespace.empty()
+          ? req.cache_namespace
+          : (!req.prompt.cache_namespace.empty() ? req.prompt.cache_namespace : bcfg_.cache_namespace);
+
   std::size_t reused = 0;
-  if (req.use_prefix_cache && req.prompt.ids.size() > 1) {
+  if (allow_cache && req.prompt.ids.size() > 1) {
     ingine::model::SessionLookupQuery q;
     q.identity = worker_profile_.state_identity;
-    if (!req.cache_namespace.empty()) q.identity.cache_namespace = req.cache_namespace;
+    q.identity.cache_namespace = effective_ns;
     q.prompt_ids = req.prompt.ids.first(req.prompt.ids.size() - 1);
     q.use_prefix_cache = true;
     const auto res = ingine::model::restore_session_prefix(*session_, q);
@@ -379,22 +399,39 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
         stats.restore_seconds = session_->last_restore_seconds();
       }
     } else {
-      session_->reset();
+      session_->reset_for_namespace(effective_ns);
     }
   } else {
-    session_->reset();
+    session_->reset_for_namespace(effective_ns);
   }
+
+  const std::size_t root_pos =
+      (allow_cache && req.prompt.root_prefix_tokens > 0 &&
+       static_cast<std::size_t>(req.prompt.root_prefix_tokens) < req.prompt.ids.size())
+          ? static_cast<std::size_t>(req.prompt.root_prefix_tokens)
+          : 0;
+  const bool need_root_ckpt = (root_pos > 0 && session_->restorable_prefix_len(root_pos) != root_pos);
 
   const auto t_prefill0 = std::chrono::steady_clock::now();
   std::vector<float> cur_logits;
   std::size_t cursor = reused;
   while (cursor < req.prompt.ids.size()) {
-    const std::size_t chunk_len =
+    std::size_t chunk_len =
         std::min(static_cast<std::size_t>(bcfg_.prefill_chunk), req.prompt.ids.size() - cursor);
+    if (need_root_ckpt && cursor < root_pos && cursor + chunk_len > root_pos) {
+      chunk_len = root_pos - cursor;
+    }
     cur_logits = runner_->forward_chunk_last_logits(req.prompt.ids.subspan(cursor, chunk_len));
     cursor += chunk_len;
+    if (need_root_ckpt && cursor == root_pos) {
+      session_->save_checkpoint(/*pin_root=*/true);
+    }
   }
-  session_->save_checkpoint();
+  if (allow_cache) {
+    session_->save_checkpoint();
+  } else {
+    session_->sync_committed_from_runner();
+  }
   stats.prefill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_prefill0).count();
 
   if (on_prefill) on_prefill(stats);
@@ -424,7 +461,11 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     cur_logits = runner_->forward_chunk_last_logits(step_in);
     session_->sync_committed_from_runner();
   }
-  session_->save_checkpoint();
+  if (allow_cache) {
+    session_->save_checkpoint();
+  } else {
+    session_->sync_committed_from_runner();
+  }
   stats.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_decode0).count();
   return stats;
 }
@@ -467,10 +508,10 @@ void Glm5RuntimeBackend::evaluate_teacher_forced(std::span<const std::int32_t> t
     if (res.hit) {
       reused = res.reused_tokens;
     } else {
-      session_->reset();
+      session_->reset_for_namespace(bcfg_.cache_namespace);
     }
   } else {
-    session_->reset();
+    session_->reset_for_namespace(bcfg_.cache_namespace);
   }
 
   std::vector<int> sorted_caps(capture_positions.begin(), capture_positions.end());
@@ -611,6 +652,8 @@ void register_glm5_cuda_backend() {
           bcfg.prefill_chunk = rt.prefill_chunk > 0 ? std::min(rt.prefill_chunk, 1024) : 256;
           bcfg.use_quantized_weights = true;
           bcfg.vram_budget_is_total = true;
+          bcfg.prefix_cache = rt.prefix_cache;
+          bcfg.max_checkpoints_per_session = 8;
           bcfg.tier_config.hot_vram_budget_bytes =
               rt.deep_vram_budget_bytes > 0 ? rt.deep_vram_budget_bytes : std::numeric_limits<std::uint64_t>::max();
           bcfg.tier_config.warm_ram_budget_bytes = rt.deep_host_ram_budget_bytes;

@@ -827,6 +827,7 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     std::vector<Delta> out = glm5_parser_->feed(tok);
     num_tokens_ = glm5_parser_->num_tokens();
     finish_reason_ = glm5_parser_->finish_reason();
+    matched_stop_sequence_ = glm5_parser_->stop_sequence();
     saw_stop_token_ = glm5_parser_->finished();
     return out;
   }
@@ -921,6 +922,7 @@ std::vector<Delta> StreamParser::finish() {
     std::vector<Delta> out = glm5_parser_->finish();
     num_tokens_ = glm5_parser_->num_tokens();
     finish_reason_ = glm5_parser_->finish_reason();
+    matched_stop_sequence_ = glm5_parser_->stop_sequence();
     saw_stop_token_ = glm5_parser_->finished();
     return out;
   }

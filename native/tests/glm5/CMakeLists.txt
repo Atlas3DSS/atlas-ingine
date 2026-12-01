@@ -18,3 +18,5 @@ if(INGINE_BACKEND STREQUAL "CUDA")
   ingine_add_test(NAME glm5_gpu_gate2 SOURCES test_glm5_gpu_gate2.cpp LIBS ingine_glm5_cuda ingine_glm5_cpu ingine_core nlohmann_json::nlohmann_json ARGS --no-gpu-ok LABELS glm5 phase2 GPU ORACLE TIMEOUT 3600)
   target_compile_definitions(glm5_gpu_gate2 PRIVATE GLM5_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 endif()
+
+ingine_add_test(NAME glm5_anthropic_serve SOURCES test_glm5_anthropic_serve.cpp LIBS ingine_serve ingine_glm5_cpu LABELS glm5 serve cpu TIMEOUT 60)

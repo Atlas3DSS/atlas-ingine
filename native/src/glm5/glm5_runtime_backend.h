@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <span>
 #include <string>
@@ -31,6 +32,7 @@ struct Glm5RuntimeBackendConfig {
   Glm5IndexerFormat indexer_format = Glm5IndexerFormat::BF16;
   bool use_quantized_weights = true;
   bool vram_budget_is_total = false;
+  bool prefix_cache = true;
   Glm5ExpertTierConfig tier_config{};
   std::size_t max_checkpoints_per_session = 32;
   std::uint64_t default_rng_seed = 20261125ull;
@@ -52,7 +54,8 @@ class Glm5LiveSession final : public ingine::model::BackendSession {
   bool try_restore_prefix(std::size_t prefix_len) override;
 
   // Live runner synchronization + #827 checkpoint management.
-  void save_checkpoint();
+  void reset_for_namespace(std::string cache_namespace);
+  void save_checkpoint(bool pin_root = false);
   void sync_committed_from_runner();
   std::size_t checkpoint_count() const noexcept { return checkpoints_.size(); }
   std::uint64_t last_restored_bytes() const noexcept { return last_restored_bytes_; }
@@ -68,6 +71,7 @@ class Glm5LiveSession final : public ingine::model::BackendSession {
   std::size_t max_checkpoints_ = 32;
   std::vector<std::int32_t> committed_tokens_;
   std::map<std::size_t, Glm5StateCheckpoint> checkpoints_;
+  std::optional<std::size_t> pinned_root_len_;
   std::uint64_t last_restored_bytes_ = 0;
   double last_restore_seconds_ = 0.0;
   int device_id_ = 0;

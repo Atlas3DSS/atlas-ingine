@@ -24,6 +24,7 @@ struct Glm5FormatData {
   text::JinjaTemplate chat_template;
   std::optional<std::int32_t> think_open_id;
   std::optional<std::int32_t> think_close_id;
+  std::optional<std::int32_t> user_id;
   std::unordered_set<std::int32_t> stop_ids;
   bool template_has_unique = false;
   bool supports_ordered_tool_responses = false;
@@ -45,6 +46,7 @@ class Glm5StreamParser {
   text::Completion result() const;
   int num_tokens() const noexcept { return num_tokens_; }
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
+  const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_sequence_; }
 
  private:
   enum class Mode { Outside, Thinking, InToolName, InArgKey, ExpectArgValue, InArgValue, AfterArgValue };
@@ -84,6 +86,7 @@ class Glm5StreamParser {
   int num_tokens_ = 0;
   bool saw_stop_token_ = false;
   bool stopped_by_string_ = false;
+  std::optional<std::string> matched_stop_sequence_;
   std::optional<std::string> finish_reason_;
 };
 

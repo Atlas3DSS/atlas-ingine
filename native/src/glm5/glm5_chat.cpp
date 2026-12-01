@@ -16,10 +16,8 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 
-constexpr std::array<std::string_view, 8> kTags = {
-    "<think>",     "</think>",     "<tool_call>", "</tool_call>",
-    "<arg_key>",   "</arg_key>",   "<arg_value>", "</arg_value>",
-};
+constexpr std::array<std::string_view, 1> kThinkingTags = {"</think>"};
+constexpr std::array<std::string_view, 3> kOutsideTags = {"<think>", "</think>", "<tool_call>"};
 
 std::string read_file_bytes(const std::filesystem::path& path) {
   std::ifstream in(path, std::ios::binary);
@@ -49,25 +47,24 @@ bool starts_with(std::string_view s, std::string_view prefix) noexcept {
   return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
 }
 
-// Returns true iff `tail` is a non-empty strict prefix of any tag in kTags.
-bool is_partial_tag_prefix(std::string_view tail) noexcept {
+// Returns true iff `tail` is a non-empty strict prefix of any tag in `tags`.
+bool is_partial_tag_prefix(std::string_view tail, std::span<const std::string_view> tags) noexcept {
   if (tail.empty() || tail[0] != '<') return false;
-  for (std::string_view tag : kTags) {
+  for (std::string_view tag : tags) {
     if (tail.size() < tag.size() && tag.compare(0, tail.size(), tail) == 0) return true;
   }
   return false;
 }
 
-// Finds earliest index in `s` that starts a known tag (complete or partial prefix at end of `s`).
-// Returns std::string_view::npos if no known tag or trailing partial tag exists.
-std::size_t find_tag_or_partial(std::string_view s) noexcept {
+// Finds earliest index in `s` that starts an active tag for the current mode (complete or trailing partial prefix).
+std::size_t find_tag_or_partial(std::string_view s, std::span<const std::string_view> tags) noexcept {
   std::size_t pos = 0;
   while ((pos = s.find('<', pos)) != std::string_view::npos) {
     const std::string_view tail = s.substr(pos);
-    for (std::string_view tag : kTags) {
+    for (std::string_view tag : tags) {
       if (starts_with(tail, tag)) return pos;
     }
-    if (is_partial_tag_prefix(tail)) return pos;
+    if (is_partial_tag_prefix(tail, tags)) return pos;
     ++pos;
   }
   return std::string_view::npos;
@@ -192,40 +189,56 @@ void Glm5StreamParser::process_pending(bool eof, std::vector<text::Delta>& out) 
     if (mode_ == Mode::Thinking || mode_ == Mode::Outside) {
       const bool thinking = (mode_ == Mode::Thinking);
 
-      // Check for complete tags right at pending_[0].
-      if (starts_with(pending_, "<think>")) {
-        pending_.erase(0, 7);
-        mode_ = Mode::Thinking;
-        continue;
-      }
-      if (starts_with(pending_, "</think>")) {
-        pending_.erase(0, 8);
-        mode_ = Mode::Outside;
-        continue;
-      }
-      if (starts_with(pending_, "<tool_call>")) {
-        pending_.erase(0, 11);
-        cur_tool_ = ToolAccum{};
-        cur_tool_.index = next_tool_index_++;
-        cur_tool_.id = new_id_();
-        mode_ = Mode::InToolName;
-        continue;
+      // Check for complete active tags right at pending_[0].
+      if (thinking) {
+        if (starts_with(pending_, "</think>")) {
+          pending_.erase(0, 8);
+          mode_ = Mode::Outside;
+          continue;
+        }
+      } else {
+        if (starts_with(pending_, "<think>")) {
+          pending_.erase(0, 7);
+          mode_ = Mode::Thinking;
+          continue;
+        }
+        if (starts_with(pending_, "</think>")) {
+          pending_.erase(0, 8);
+          mode_ = Mode::Outside;
+          continue;
+        }
+        if (starts_with(pending_, "<tool_call>")) {
+          pending_.erase(0, 11);
+          cur_tool_ = ToolAccum{};
+          cur_tool_.index = next_tool_index_++;
+          cur_tool_.id = new_id_();
+          mode_ = Mode::InToolName;
+          continue;
+        }
       }
 
-      const std::size_t tag_pos = find_tag_or_partial(pending_);
+      const std::span<const std::string_view> active_tags =
+          thinking ? std::span<const std::string_view>(kThinkingTags)
+                   : std::span<const std::string_view>(kOutsideTags);
+      const std::size_t tag_pos = find_tag_or_partial(pending_, active_tags);
       const std::string_view scan_slice =
           tag_pos == std::string_view::npos ? std::string_view(pending_) : std::string_view(pending_).substr(0, tag_pos);
 
       // Check caller stop strings inside the text slice before any tag.
       std::size_t best_stop = std::string_view::npos;
+      const std::string* best_stop_str = nullptr;
       for (const std::string& s : stop_) {
         const std::size_t p = scan_slice.find(s);
-        if (p != std::string_view::npos && p < best_stop) best_stop = p;
+        if (p != std::string_view::npos && p < best_stop) {
+          best_stop = p;
+          best_stop_str = &s;
+        }
       }
       if (best_stop != std::string_view::npos) {
         emit_text(thinking, scan_slice.substr(0, best_stop), out);
         pending_.clear();
         stopped_by_string_ = true;
+        if (best_stop_str) matched_stop_sequence_ = *best_stop_str;
         finish_reason_ = tool_calls_.empty() ? "stop" : "tool_calls";
         return;
       }
@@ -372,7 +385,7 @@ std::vector<text::Delta> Glm5StreamParser::finish() {
 }
 
 text::Completion Glm5StreamParser::result() const {
-  return text::Completion{reasoning_, content_, tool_calls_, finish_reason_};
+  return text::Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_};
 }
 
 std::string_view Glm5ChatFormat::default_template_source() noexcept {
@@ -669,6 +682,7 @@ Glm5ChatFormat Glm5ChatFormat::from_strings(std::string_view tokenizer_json, std
   auto data = std::make_shared<Glm5FormatData>(std::move(tok), std::move(tmpl));
   data->think_open_id = data->tokenizer.token_id("<think>");
   data->think_close_id = data->tokenizer.token_id("</think>");
+  data->user_id = data->tokenizer.token_id("<|user|>");
   for (std::string_view stop_tok : {"<|endoftext|>", "<|user|>", "<|observation|>"}) {
     if (const auto id = data->tokenizer.token_id(stop_tok)) {
       data->stop_ids.insert(*id);
@@ -746,6 +760,12 @@ text::RenderedPrompt Glm5ChatFormat::render(const Json& messages, const Json& to
     }
   }
   prompt.ids = data_->tokenizer.encode(prompt.text, true);
+  if (data_->user_id) {
+    const auto it = std::find(prompt.ids.begin(), prompt.ids.end(), *data_->user_id);
+    if (it != prompt.ids.end() && it != prompt.ids.begin()) {
+      prompt.root_prefix_tokens = static_cast<int>(it - prompt.ids.begin());
+    }
+  }
   return prompt;
 }
 

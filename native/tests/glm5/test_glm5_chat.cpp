@@ -380,6 +380,44 @@ int main() {
     std::filesystem::remove_all(no_tmpl_dir);
   }
 
+  // 9. Stray XML tags in thinking/outside text do not stall parser; stop_sequence & root_prefix_tokens populated
+  {
+    const auto prefill = std::vector<std::int32_t>{*tok.token_id("<think>")};
+    const std::string gen =
+        "Considering <tool_call>fake<arg_key>k</arg_key> inside think</think>"
+        "Use <arg_key> and </tool_call> in prose."
+        "<tool_call>Read<arg_key>file_path</arg_key><arg_value>message.txt</arg_value></tool_call><|user|>";
+    const auto gen_ids = tok.encode(gen, true);
+    int id_seq = 0;
+    Glm5StreamParser sp = fmt.parser(prefill, {}, [&] { return "stray_" + std::to_string(id_seq++); });
+    for (std::int32_t id : gen_ids) sp.feed(id);
+    sp.finish();
+    const Completion comp = sp.result();
+    check(comp.reasoning_content == "Considering <tool_call>fake<arg_key>k</arg_key> inside think",
+          "thinking preserves literal <tool_call>/<arg_key> mentions without prematurely switching modes");
+    check(comp.content == "Use <arg_key> and </tool_call> in prose.",
+          "outside prose preserves stray <arg_key>/</tool_call> without stalling parser");
+    check(comp.tool_calls.size() == 1 && comp.tool_calls[0].name == "Read" &&
+              comp.tool_calls[0].arguments.find("message.txt") != std::string::npos,
+          "real <tool_call> after stray XML tags parses cleanly");
+    check(comp.finish_reason && *comp.finish_reason == "tool_calls", "real tool call sets finish_reason == tool_calls");
+
+    const auto stop_ids = tok.encode("alpha STOP_SEQ beta", true);
+    const Completion stop_comp = fmt.parse(stop_ids, {}, {"STOP_SEQ"});
+    check(stop_comp.stop_sequence && *stop_comp.stop_sequence == "STOP_SEQ",
+          "Glm5StreamParser records matched stop_sequence");
+
+    const Json root_msgs = Json::array({
+        {{"role", "system"}, {"content", "You are a helpful coding assistant."}},
+        {{"role", "user"}, {"content", "Read message.txt"}},
+    });
+    const RenderedPrompt rp = fmt.render(root_msgs, Json(), ChatOptions{});
+    const auto user_id = *tok.token_id("<|user|>");
+    check(rp.root_prefix_tokens > 0 && static_cast<std::size_t>(rp.root_prefix_tokens) < rp.ids.size() &&
+              rp.ids[static_cast<std::size_t>(rp.root_prefix_tokens)] == user_id,
+          "Glm5ChatFormat::render sets root_prefix_tokens at the first <|user|> boundary");
+  }
+
   std::printf("glm5_chat: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }
