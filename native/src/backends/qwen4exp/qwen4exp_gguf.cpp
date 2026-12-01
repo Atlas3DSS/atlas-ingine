@@ -1069,6 +1069,15 @@ void Qwen4ExpGgufSet::parse_config_from_kv() {
   if (const auto* ws = opt(p + "expert_weights_scale")) {
     config_.expert_weights_scale = static_cast<float>(ws->as_f64());
   }
+  if (const auto* ls = opt(p + "loop_start_layer")) {
+    config_.loop_start_layer = static_cast<int>(ls->as_i64());
+  }
+  if (const auto* le = opt(p + "loop_end_layer")) {
+    config_.loop_end_layer = static_cast<int>(le->as_i64());
+  }
+  if (const auto* lp = opt(p + "loop_passes")) {
+    config_.loop_passes = static_cast<int>(lp->as_i64());
+  }
 
   if (const auto* pl = opt(p + "ple.layers")) {
     const auto arr = pl->as_i64_array();

@@ -28,6 +28,15 @@ const char* to_string(Qwen4ExpLayerKind kind) noexcept {
   return "unknown";
 }
 
+const char* to_string(Qwen4ExpLoopZone zone) noexcept {
+  switch (zone) {
+    case Qwen4ExpLoopZone::Prologue: return "zone1_prologue";
+    case Qwen4ExpLoopZone::LoopBody: return "zone2_loop_body";
+    case Qwen4ExpLoopZone::Epilogue: return "zone3_epilogue";
+  }
+  return "unknown";
+}
+
 void Qwen4ExpConfig::finalize_and_validate() {
   if (architecture != "qwen4exp") {
     throw std::invalid_argument("Qwen4ExpConfig requires architecture == 'qwen4exp', got '" + architecture + "'");
@@ -84,6 +93,15 @@ void Qwen4ExpConfig::finalize_and_validate() {
   }
   if (!std::isfinite(expert_weights_scale) || expert_weights_scale <= 0.0f) {
     throw std::invalid_argument("Qwen4ExpConfig: expert_weights_scale must be finite and positive");
+  }
+  if (loop_passes < 1 || loop_passes > 16) {
+    throw std::invalid_argument("Qwen4ExpConfig: loop_passes must be in [1, 16]");
+  }
+  if (loop_start_layer < 0 || loop_end_layer < loop_start_layer || loop_end_layer > num_hidden_layers) {
+    throw std::invalid_argument("Qwen4ExpConfig: invalid [loop_start_layer, loop_end_layer) bounds");
+  }
+  if (loop_passes > 1 && loop_start_layer == loop_end_layer) {
+    throw std::invalid_argument("Qwen4ExpConfig: loop_passes > 1 requires loop_start_layer < loop_end_layer");
   }
 
   // Derive hybrid layer schedule if caller did not populate layer_types explicitly.
@@ -199,7 +217,60 @@ std::string Qwen4ExpConfig::canonical_fingerprint() const {
      << ";moe=" << expert_count << "x" << expert_used_count << ":" << expert_ffn_length << "+"
      << shared_expert_ffn_length << ";ple=" << ple_layers.size() << ":" << ple_ngram_size << "x" << ple_heads_per_ngram
      << "x" << ple_head_dim;
+  if (has_loop_window() || loop_passes != 1) {
+    os << ";loop=" << loop_start_layer << ".." << loop_end_layer << "x" << loop_passes;
+  }
   return os.str();
+}
+
+std::vector<Qwen4ExpVisitStep> Qwen4ExpConfig::visit_schedule() const {
+  std::vector<Qwen4ExpVisitStep> out;
+  if (num_hidden_layers <= 0) return out;
+  out.reserve(static_cast<std::size_t>(total_visits()));
+  int v = 0;
+  if (!has_loop_window()) {
+    for (int il = 0; il < num_hidden_layers; ++il) {
+      out.push_back(Qwen4ExpVisitStep{v++, il, 0, Qwen4ExpLoopZone::Prologue});
+    }
+    return out;
+  }
+  for (int il = 0; il < loop_start_layer; ++il) {
+    out.push_back(Qwen4ExpVisitStep{v++, il, 0, Qwen4ExpLoopZone::Prologue});
+  }
+  for (int pass = 0; pass < loop_passes; ++pass) {
+    for (int il = loop_start_layer; il < loop_end_layer; ++il) {
+      out.push_back(Qwen4ExpVisitStep{v++, il, pass, Qwen4ExpLoopZone::LoopBody});
+    }
+  }
+  for (int il = loop_end_layer; il < num_hidden_layers; ++il) {
+    out.push_back(Qwen4ExpVisitStep{v++, il, 0, Qwen4ExpLoopZone::Epilogue});
+  }
+  return out;
+}
+
+std::uint64_t qwen4exp_visit_kv_state_bytes(const Qwen4ExpConfig& c, const Qwen4ExpVisitStep& vs, int max_ctx,
+                                            bool kv_bf16) noexcept {
+  const int il = vs.layer;
+  std::uint64_t bytes = 0;
+  if (vs.pass == 0 && c.is_ple(il)) {
+    bytes += static_cast<std::uint64_t>(c.ple_conv_history_cols()) * static_cast<std::uint64_t>(c.hc_dim()) *
+             sizeof(float);
+  }
+  if (c.is_linear(il)) {
+    bytes += static_cast<std::uint64_t>(c.ssm_conv_kernel) * static_cast<std::uint64_t>(c.gdn_conv_dim()) *
+             sizeof(float);
+    bytes += static_cast<std::uint64_t>(c.ssm_time_step_rank) * static_cast<std::uint64_t>(c.ssm_state_size) *
+             static_cast<std::uint64_t>(c.ssm_state_size) * sizeof(float);
+  } else {
+    const std::uint64_t elem_b = kv_bf16 ? 2ull : 4ull;
+    const std::uint64_t kvb =
+        static_cast<std::uint64_t>(max_ctx) * static_cast<std::uint64_t>(c.full_kv_out_dim()) * elem_b;
+    bytes += 2ull * kvb;
+    if (c.has_qsa(il)) {
+      bytes += static_cast<std::uint64_t>(max_ctx) * static_cast<std::uint64_t>(c.indexer_key_length) * elem_b;
+    }
+  }
+  return bytes;
 }
 
 std::uint64_t qwen4exp_layer_kv_state_bytes(const Qwen4ExpConfig& c, int il, int max_ctx, bool kv_bf16) noexcept {

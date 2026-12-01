@@ -14,6 +14,7 @@
 #include "backends/qwen4exp/qwen4exp_config.h"
 #include "backends/qwen4exp/qwen4exp_gguf.h"
 #include "ingine/model_backend.h"
+#include "ingine/thermal_kv_multi.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -82,6 +83,13 @@ struct Qwen4ExpGpuLoadOptions {
   std::vector<std::uint64_t> stage_vram_cap_bytes;
   // Optional cap in bytes for the GPU expert LRU cache (0 = auto-size from free VRAM).
   std::uint64_t expert_cache_bytes = 0;
+  // Optional Qwen 4 loop overrides (-1 / 0 = preserve model checkpoint config, which defaults 0, 0, 1 on QNF).
+  int loop_start_layer = -1;
+  int loop_end_layer = -1;
+  int loop_passes = 0;
+  // Multi-session conversation parking budgets (bytes; 0 = disabled).
+  std::uint64_t park_vram_bytes = 0;
+  std::uint64_t park_host_bytes = 0;
   std::optional<ingine::model::CheckpointPinSpec> expected_pins;
 };
 
@@ -108,6 +116,45 @@ struct Qwen4ExpExpertCacheStats {
   std::uint64_t misses = 0;
   std::uint64_t slots_capacity = 0;
   std::uint64_t slots_used = 0;
+};
+
+struct Qwen4ExpThermalConfig {
+  ingine::thermal_multi::SparseRopeMode rope_mode = ingine::thermal_multi::SparseRopeMode::CompactSlotPos;
+  int vram_max_tokens = 24576;      // active physical KV slot ceiling during streaming (must leave query headroom <= max_ctx)
+  int vram_target_tokens = 16384;   // post-compaction active KV watermark
+  int n_sinks = 64;                 // pinned leading sink tokens
+  int recent_tail = 4096;           // recent tail preserved during compaction & query splice
+  int micro_page_tokens = 256;      // tokens per DeepMetal Q4_0 parked micro-page
+  int rehydrate_top_k = 8;          // top-K primary pages retrieved (+ optional P+1 continuation halo)
+  int max_query_probe_tokens = 32;  // tail query tokens tapped for pre-RoPE Q probe
+  bool async_compaction = true;     // overlap Q4_0 host packing with subsequent GPU prefill chunks (0-ULP bit-exact)
+  ingine::thermal_multi::MultiRetrievalOptions retrieval{};
+  std::uint64_t host_ram_cap_bytes = ingine::thermal_multi::kDefaultHostRamCapBytes;
+};
+
+struct Qwen4ExpThermalStats {
+  std::int64_t logical_tokens_streamed = 0;
+  int active_vram_tokens = 0;
+  std::int64_t parked_ram_tokens = 0;
+  int compactions = 0;
+  int pages_parked = 0;
+  int pages_rehydrated = 0;
+  int tokens_rehydrated = 0;
+  std::uint64_t parked_ram_bytes = 0;
+  double stream_prefill_ms = 0.0;
+  double compact_ms = 0.0;
+  double async_park_ms = 0.0;
+  double async_wait_ms = 0.0;
+  double query_probe_ms = 0.0;
+  double retrieve_ms = 0.0;
+  double rehydrate_splice_ms = 0.0;
+  double query_answer_prefill_ms = 0.0;
+  double decode_ms = 0.0;
+  int finite_decode_steps = 0;
+  int nonfinite_decode_steps = 0;
+  std::vector<ingine::thermal_multi::MultiRetrievalHit> retrieved_hits;
+  ingine::thermal_multi::MultiRetrievalStats retrieval_stats;
+  ingine::thermal_multi::MultiMemoryFootprint footprint;
 };
 
 class Qwen4ExpGpuBackend;
@@ -154,8 +201,15 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   std::vector<ingine::model::KvCacheMode> supported_kv_cache_modes() const override {
     return {ingine::model::KvCacheMode::PerPass};
   }
-  int loop_passes() const override { return 1; }
+  int loop_passes() const override { return config().loop_passes; }
   ingine::model::PrefixCacheStats cache_stats() const override;
+
+  // Zone-1/2/3 representation tap hooks + batched embedding interface (/v1/embeddings; reuses dedicated embed_session).
+  bool supports_embeddings() const override { return true; }
+  int embedding_dim() const override { return config().hidden_size; }
+  int tap_embedding_dim() const override { return config().hidden_size; }
+  int num_tap_layers() const override { return config().total_visits(); }
+  ingine::model::EmbeddingResult embed(const ingine::model::EmbeddingRequest& req) override;
 
   using ingine::model::ModelBackend::generate;
   ingine::model::GenerateStats generate(std::span<const std::int32_t> prompt, int max_new_tokens,
@@ -204,9 +258,36 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   void forward_chunk_gpu(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
                          bool compute_last_logits = false, std::vector<float>* last_logits_out = nullptr);
 
+  // Visit-indexed Zone-1/2/3 representation tap execution (zero overhead when on_tap == nullptr).
+  void forward_chunk_with_taps(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
+                               const Qwen4ExpVisitTapCallback& on_tap, bool compute_last_logits = false,
+                               std::vector<float>* last_logits_out = nullptr, int stop_visit = -1,
+                               std::vector<float>* final_hidden_out = nullptr);
+
+  // Phase 2b Thermal KV / DeepMetal v3 streaming prefill + query-time pre-RoPE retrieval & rehydration.
+  // Requires `options.kv_bf16 == true`. Supports arbitrary logical lengths (64K -> 5M+) inside bounded
+  // physical KV VRAM (`cfg.vram_max_tokens <= max_ctx`) including QSA `idx_k` parking/compaction/rehydration.
+  void stream_prefill_thermal(Qwen4ExpGpuSession& session, std::span<const std::int32_t> tokens,
+                              const Qwen4ExpThermalConfig& cfg,
+                              ingine::thermal_multi::DeepMetalMultiStore& store,
+                              Qwen4ExpThermalStats& stats, bool reset_first = true);
+
+  void rehydrate_and_generate_thermal(Qwen4ExpGpuSession& session, std::span<const std::int32_t> query_tokens,
+                                      int max_new_tokens, std::span<const std::int32_t> stop_ids,
+                                      const Qwen4ExpThermalConfig& cfg,
+                                      const ingine::thermal_multi::DeepMetalMultiStore& store,
+                                      std::vector<std::int32_t>& out_tokens, Qwen4ExpThermalStats& stats);
+
  private:
   void forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
                               bool compute_last_logits, std::vector<float>* last_logits_out);
+  void forward_chunk_step_impl(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids, int phys_pos,
+                               std::int64_t rope_pos, bool update_committed_tokens, bool compute_last_logits,
+                               std::vector<float>* last_logits_out, const std::vector<int>* full_visit_to_store_idx,
+                               std::vector<std::vector<float>>* q_pre_rope_tap_out, std::size_t tap_row_offset,
+                               bool use_slot_rope_pos_for_qsa,
+                               const Qwen4ExpVisitTapCallback* on_visit_tap = nullptr, int stop_visit = -1,
+                               std::vector<float>* final_hidden_out = nullptr);
   friend class Qwen4ExpGpuSession;
   struct Impl;
   std::unique_ptr<Impl> impl_;

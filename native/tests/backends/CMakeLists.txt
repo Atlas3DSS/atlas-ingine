@@ -61,6 +61,10 @@ if(INGINE_BACKEND STREQUAL "CUDA")
     ORACLE
     TIMEOUT 300
   )
+
+  add_executable(eval_thermal_kv_qwen4exp eval_thermal_kv_qwen4exp.cpp)
+  ingine_internal_includes(eval_thermal_kv_qwen4exp)
+  target_link_libraries(eval_thermal_kv_qwen4exp PRIVATE ingine_qwen4exp_cuda ingine_qwen4exp_cpu ingine_core ingine_text nlohmann_json::nlohmann_json CUDA::cudart CUDA::cublasLt)
 endif()
 
 ingine_add_test(

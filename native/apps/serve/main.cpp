@@ -5,6 +5,7 @@
 #include "engine/log.h"
 #include "image/image.h"
 #include "ingine/generator.h"
+#include "ingine/model_backend.h"
 #include "ingine/persona.h"
 #include "serve/auto_scale_router.h"
 #include "serve/chat_server.h"
@@ -643,7 +644,14 @@ int main(int argc, char** argv) {
     const ingine::text::ChatFormat fmt =
         tandem_mode ? ingine::text::ChatFormat::load(model_dir)
                     : ingine::text::ChatFormat::load(model_dir, deep_tokenizer);
-    const bool is_qwen35 = (fmt.kind() == ingine::text::ChatFormatKind::Qwen3_5);
+    const bool is_qwen4exp = [&]() {
+      try {
+        return ingine::model::detect_model_family(model_dir) == ingine::model::ModelFamily::Qwen4Exp;
+      } catch (const std::exception&) {
+        return false;
+      }
+    }();
+    const bool is_qwen35 = !is_qwen4exp && (fmt.kind() == ingine::text::ChatFormatKind::Qwen3_5);
     const bool is_eg2 = (fmt.kind() == ingine::text::ChatFormatKind::EmbeddingGemma2);
     const bool is_deepseek = (fmt.kind() == ingine::text::ChatFormatKind::DeepSeekV4);
     const bool is_glm5 = (fmt.kind() == ingine::text::ChatFormatKind::Glm5);
@@ -764,6 +772,41 @@ int main(int argc, char** argv) {
       no_vision = true;
       no_audio = true;
     }
+    if (is_qwen4exp) {
+      if (parsed_loopcd_mode != ingine::model::LoopCdMode::Off) {
+        throw std::invalid_argument("qwen4exp does not support --loopcd");
+      }
+      if (loop_bf16) {
+        throw std::invalid_argument("qwen4exp does not support --loop-bf16");
+      }
+      if (parsed_attn_requant != ingine::model::AttnRequantMode::Off) {
+        throw std::invalid_argument("qwen4exp does not support --attn-requant");
+      }
+      if (expert_swaps != 0) {
+        throw std::invalid_argument("qwen4exp manages MoE tiers automatically and does not use --expert-swaps");
+      }
+      if (spec) {
+        throw std::invalid_argument("qwen4exp does not support --spec");
+      }
+      if (max_batch > 1) {
+        throw std::invalid_argument("qwen4exp requires --max-batch 1");
+      }
+      if (!ablation.empty() || personas != nullptr || persona_probe_mode || !refusal_map.empty()) {
+        throw std::invalid_argument("qwen4exp does not support Inkling ablation/persona hooks");
+      }
+      if (!platos_key.empty()) {
+        throw std::invalid_argument("qwen4exp does not support --platos-key");
+      }
+      if (ingine::model::parse_kv_cache_mode(kv_cache_mode) == ingine::model::KvCacheMode::LastFull) {
+        throw std::invalid_argument("qwen4exp requires --kv-cache-mode per_pass (does not support last_full)");
+      }
+      if (!ap.given("--max-ctx")) max_ctx = 8192;
+      if (!ap.given("--prefill-chunk")) {
+        prefill_chunk = deep_prefill_chunk > 0 ? deep_prefill_chunk : 256;
+      }
+      no_vision = true;
+      no_audio = true;
+    }
     std::unique_ptr<ingine::model::Generator> generator;
     if (fake) {
       const auto parsed_kv_mode = ingine::model::parse_kv_cache_mode(kv_cache_mode);
@@ -831,6 +874,19 @@ int main(int argc, char** argv) {
         gfake->set_supports_images(false);
         gfake->set_supports_audio(false);
         generator = std::move(gfake);
+      } else if (is_qwen4exp) {
+        const int eff_passes = loop_passes_explicit ? loop_passes : 1;
+        auto q4fake = std::make_unique<ingine::engine::FakeGenerator>(
+            fmt.tokenizer(), "Qwen3.8-Flash-Next-fake", max_ctx,
+            ingine::engine::FakeGenerator::Responder{}, fake_delay, eff_passes,
+            ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
+        q4fake->set_model_family("qwen4exp");
+        q4fake->set_supports_logit_masker(false);
+        q4fake->set_supports_images(false);
+        q4fake->set_supports_audio(false);
+        q4fake->set_embedding_dim(2560);
+        q4fake->set_num_tap_layers(48);
+        generator = std::move(q4fake);
       } else {
         if (loop_passes != 3) {
           if (parsed_kv_mode == ingine::model::KvCacheMode::LastFull) {

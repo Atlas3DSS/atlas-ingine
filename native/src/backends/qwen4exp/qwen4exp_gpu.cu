@@ -10,6 +10,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -152,6 +153,9 @@ struct DevBuf {
   std::uint8_t* u8() noexcept { return static_cast<std::uint8_t*>(p); }
   const std::uint8_t* u8() const noexcept { return static_cast<const std::uint8_t*>(p); }
   std::int32_t* i32() noexcept { return static_cast<std::int32_t*>(p); }
+  const std::int32_t* i32() const noexcept { return static_cast<const std::int32_t*>(p); }
+  std::int64_t* i64() noexcept { return static_cast<std::int64_t*>(p); }
+  const std::int64_t* i64() const noexcept { return static_cast<const std::int64_t*>(p); }
 };
 
 void ensure_dev_buf(DevBuf& buf, std::size_t need_bytes, cudaStream_t stream) {
@@ -179,6 +183,11 @@ __global__ void scatter_rows_f32_kernel(const float* __restrict__ src, const std
   if (r >= count || c >= cols) return;
   const int dr = dst_rows[r];
   dst[static_cast<std::size_t>(dr) * cols + c] = src[static_cast<std::size_t>(r) * cols + c];
+}
+
+__global__ void fill_iota_i64_kernel(std::int64_t* __restrict__ dst, std::int64_t start_val, int count) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) dst[i] = start_val + static_cast<std::int64_t>(i);
 }
 
 struct DevQuantWeight {
@@ -451,6 +460,13 @@ struct StageCtx {
   DevBuf d_moe_offsets, d_moe_sorted_tk, d_moe_down_out;
   DevBuf d_moe_x_grouped, d_moe_t_idx, d_moe_tk_idx;
 
+  // Lazily allocated Thermal KV / DeepMetal v3 scratch buffers on `device_id` (0 VRAM when unused).
+  DevBuf d_thermal_k_tmp, d_thermal_v_tmp, d_thermal_idx_tmp;
+  DevBuf d_thermal_k_f32_tmp, d_thermal_v_f32_tmp, d_thermal_idx_f32_tmp;
+  DevBuf d_thermal_q_tap;
+  DevBuf d_thermal_slots, d_thermal_pos, d_thermal_delta;
+  DevBuf d_slot_rope_pos;
+
   // Lazily allocated fully batched QSA indexer prefill scratch.
   DevBuf d_qsa_prefill_work;
 
@@ -715,6 +731,14 @@ struct Qwen4ExpGpuSession::StateImpl {
   bool has_last_logits = false;
   std::size_t total_state_bytes = 0;
   std::vector<std::uint64_t> stage_state_bytes;
+
+  // Phase 2b Thermal KV / DeepMetal v3 streaming slot tracking.
+  bool thermal_active = false;
+  std::int64_t thermal_logical_len = 0;
+  int thermal_active_len = 0;
+  std::vector<std::int64_t> thermal_slot_logical_pos;
+  std::vector<std::int64_t> thermal_slot_rope_pos;
+  std::vector<std::int32_t> thermal_slot_token_ids;
 };
 
 struct Qwen4ExpGpuBackend::Impl {
@@ -732,7 +756,36 @@ struct Qwen4ExpGpuBackend::Impl {
     return static_cast<std::size_t>(x) & kPleCacheSetMask;
   }
 
+  struct ParkedSessionData {
+    BackendStateIdentity identity;
+    std::vector<std::int32_t> committed_tokens;
+    std::vector<std::int32_t> ple_token_history;
+    std::vector<float> last_logits;
+    bool has_last_logits = false;
+    std::size_t byte_size = 0;
+
+    // Host buffers (when parked on host) OR device buffers (when parked in VRAM):
+    bool on_device = false;
+    std::vector<std::vector<std::uint8_t>> host_ple_conv;
+    std::vector<std::vector<std::uint8_t>> host_gdn_conv;
+    std::vector<std::vector<std::uint8_t>> host_gdn_rec;
+    std::vector<std::vector<std::uint8_t>> host_k;
+    std::vector<std::vector<std::uint8_t>> host_v;
+    std::vector<std::vector<std::uint8_t>> host_idx_k;
+
+    std::vector<DevBuf> dev_ple_conv;
+    std::vector<DevBuf> dev_gdn_conv;
+    std::vector<DevBuf> dev_gdn_rec;
+    std::vector<DevBuf> dev_k;
+    std::vector<DevBuf> dev_v;
+    std::vector<DevBuf> dev_idx_k;
+  };
+
   Qwen4ExpGpuLoadOptions opts;
+  Qwen4ExpConfig resolved_cfg;
+  std::vector<Qwen4ExpVisitStep> visit_schedule;
+  std::vector<int> full_visit_indices;
+  std::vector<int> full_visit_to_store_idx;
   bool is_elastic = false;
   std::optional<Qwen4ExpGgufSet> gguf;
   std::optional<Qwen4ExpElasticSet> elastic;
@@ -762,6 +815,11 @@ struct Qwen4ExpGpuBackend::Impl {
   std::int32_t* h_moe_tk_idx_pinned = nullptr;
 
   std::unique_ptr<Qwen4ExpGpuSession> default_session;
+  std::unique_ptr<Qwen4ExpGpuSession> embed_session;
+  std::list<ParkedSessionData> vram_park_lru;
+  std::list<ParkedSessionData> host_park_lru;
+  std::uint64_t park_vram_budget = 0;
+  std::uint64_t park_host_budget = 0;
   PrefixCacheStats cache_stats{};
   // Lazily allocated host-RAM 4-way set-associative decoded-F32 PLE row cache (read-only weight rows, session-independent).
   std::vector<std::uint64_t> ple_cache_tags;
@@ -805,6 +863,9 @@ struct Qwen4ExpGpuBackend::Impl {
       }
     }
     default_session.reset();
+    embed_session.reset();
+    vram_park_lru.clear();
+    host_park_lru.clear();
     layers.clear();
     output_hc_norm.reset();
     output_hc_down = {};
@@ -854,46 +915,53 @@ Qwen4ExpGpuSession::Qwen4ExpGpuSession(Qwen4ExpGpuBackend& owner) : owner_(owner
   const bool kv_bf16 = owner_.impl_->opts.kv_bf16;
   const std::size_t kv_elem_bytes = kv_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
   const std::size_t n_stages = owner_.impl_->stages.size();
+  const std::size_t n_visits = static_cast<std::size_t>(c.total_visits());
   state_->identity = owner_.state_identity();
   state_->ple_conv_states.resize(static_cast<std::size_t>(c.num_hidden_layers));
-  state_->gdn_conv_states.resize(static_cast<std::size_t>(c.num_hidden_layers));
-  state_->gdn_recurrent_states.resize(static_cast<std::size_t>(c.num_hidden_layers));
-  state_->k_caches.resize(static_cast<std::size_t>(c.num_hidden_layers));
-  state_->v_caches.resize(static_cast<std::size_t>(c.num_hidden_layers));
-  state_->idx_k_caches.resize(static_cast<std::size_t>(c.num_hidden_layers));
+  state_->gdn_conv_states.resize(n_visits);
+  state_->gdn_recurrent_states.resize(n_visits);
+  state_->k_caches.resize(n_visits);
+  state_->v_caches.resize(n_visits);
+  state_->idx_k_caches.resize(n_visits);
   state_->stage_state_bytes.assign(n_stages, 0ull);
 
   ScopedCudaDevice dev_guard(owner_.impl_->stages[0]->device_id);
   std::size_t bytes = 0;
   for (int il = 0; il < c.num_hidden_layers; ++il) {
+    if (!c.is_ple(il)) continue;
     const int st = owner_.impl_->layer_stage[static_cast<std::size_t>(il)];
     CUDA_CHECK(cudaSetDevice(owner_.impl_->stages[static_cast<std::size_t>(st)]->device_id));
-    std::size_t layer_b = 0;
-    if (c.is_ple(il)) {
-      const std::size_t b = static_cast<std::size_t>(c.ple_conv_history_cols()) * c.hc_dim() * sizeof(float);
-      state_->ple_conv_states[il] = DevBuf(b);
-      layer_b += b;
-    }
+    const std::size_t b = static_cast<std::size_t>(c.ple_conv_history_cols()) * c.hc_dim() * sizeof(float);
+    state_->ple_conv_states[il] = DevBuf(b);
+    bytes += b;
+    state_->stage_state_bytes[static_cast<std::size_t>(st)] += b;
+  }
+  for (const auto& vs : owner_.impl_->visit_schedule) {
+    const int il = vs.layer;
+    const int sv = vs.visit;
+    const int st = owner_.impl_->layer_stage[static_cast<std::size_t>(il)];
+    CUDA_CHECK(cudaSetDevice(owner_.impl_->stages[static_cast<std::size_t>(st)]->device_id));
+    std::size_t visit_b = 0;
     if (c.is_linear(il)) {
       const std::size_t cb = static_cast<std::size_t>(c.ssm_conv_kernel) * c.gdn_conv_dim() * sizeof(float);
       const std::size_t rb =
           static_cast<std::size_t>(c.ssm_time_step_rank) * c.ssm_state_size * c.ssm_state_size * sizeof(float);
-      state_->gdn_conv_states[il] = DevBuf(cb);
-      state_->gdn_recurrent_states[il] = DevBuf(rb);
-      layer_b += cb + rb;
+      state_->gdn_conv_states[sv] = DevBuf(cb);
+      state_->gdn_recurrent_states[sv] = DevBuf(rb);
+      visit_b += cb + rb;
     } else {
       const std::size_t kvb = static_cast<std::size_t>(max_ctx) * c.full_kv_out_dim() * kv_elem_bytes;
-      state_->k_caches[il] = DevBuf(kvb);
-      state_->v_caches[il] = DevBuf(kvb);
-      layer_b += 2 * kvb;
+      state_->k_caches[sv] = DevBuf(kvb);
+      state_->v_caches[sv] = DevBuf(kvb);
+      visit_b += 2 * kvb;
       if (c.has_qsa(il)) {
         const std::size_t ib = static_cast<std::size_t>(max_ctx) * c.indexer_key_length * kv_elem_bytes;
-        state_->idx_k_caches[il] = DevBuf(ib);
-        layer_b += ib;
+        state_->idx_k_caches[sv] = DevBuf(ib);
+        visit_b += ib;
       }
     }
-    bytes += layer_b;
-    state_->stage_state_bytes[static_cast<std::size_t>(st)] += layer_b;
+    bytes += visit_b;
+    state_->stage_state_bytes[static_cast<std::size_t>(st)] += visit_b;
   }
   state_->total_state_bytes = bytes;
   reset();
@@ -907,6 +975,12 @@ void Qwen4ExpGpuSession::reset() {
   state_->committed_tokens.clear();
   state_->has_last_logits = false;
   state_->last_logits.clear();
+  state_->thermal_active = false;
+  state_->thermal_logical_len = 0;
+  state_->thermal_active_len = 0;
+  state_->thermal_slot_logical_pos.clear();
+  state_->thermal_slot_rope_pos.clear();
+  state_->thermal_slot_token_ids.clear();
   if (c.ple_ngram_size >= 2) {
     state_->ple_token_history.assign(static_cast<std::size_t>(c.ple_ngram_size - 1), c.ple_eos_token_id);
   } else {
@@ -917,11 +991,17 @@ void Qwen4ExpGpuSession::reset() {
     auto& sctx = *owner_.impl_->stages[static_cast<std::size_t>(st)];
     CUDA_CHECK(cudaSetDevice(sctx.device_id));
     state_->ple_conv_states[il].zero(sctx.stream);
-    state_->gdn_conv_states[il].zero(sctx.stream);
-    state_->gdn_recurrent_states[il].zero(sctx.stream);
-    state_->k_caches[il].zero(sctx.stream);
-    state_->v_caches[il].zero(sctx.stream);
-    state_->idx_k_caches[il].zero(sctx.stream);
+  }
+  for (const auto& vs : owner_.impl_->visit_schedule) {
+    const int st = owner_.impl_->layer_stage[static_cast<std::size_t>(vs.layer)];
+    auto& sctx = *owner_.impl_->stages[static_cast<std::size_t>(st)];
+    CUDA_CHECK(cudaSetDevice(sctx.device_id));
+    const int sv = vs.visit;
+    state_->gdn_conv_states[sv].zero(sctx.stream);
+    state_->gdn_recurrent_states[sv].zero(sctx.stream);
+    state_->k_caches[sv].zero(sctx.stream);
+    state_->v_caches[sv].zero(sctx.stream);
+    state_->idx_k_caches[sv].zero(sctx.stream);
   }
   owner_.impl_->sync_all_stages();
 }
@@ -968,8 +1048,18 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
   impl_->opts.prefill_chunk = std::max(1, options.prefill_chunk);
   impl_->devices = devices;
 
-  const auto& c = impl_->cfg();
+  impl_->resolved_cfg = impl_->cfg();
+  if (options.loop_start_layer >= 0) impl_->resolved_cfg.loop_start_layer = options.loop_start_layer;
+  if (options.loop_end_layer >= 0) impl_->resolved_cfg.loop_end_layer = options.loop_end_layer;
+  if (options.loop_passes > 0) impl_->resolved_cfg.loop_passes = options.loop_passes;
+  impl_->resolved_cfg.finalize_and_validate();
+  impl_->visit_schedule = impl_->resolved_cfg.visit_schedule();
+  const auto& c = impl_->resolved_cfg;
   const bool is_elastic = impl_->is_elastic;
+  impl_->park_vram_budget = options.park_vram_bytes;
+  impl_->park_host_budget = options.park_host_bytes;
+  impl_->cache_stats.vram_budget_bytes = static_cast<std::size_t>(impl_->park_vram_budget);
+  impl_->cache_stats.host_budget_bytes = static_cast<std::size_t>(impl_->park_host_budget);
   load_stats_.pins_verified = impl_->ckpt_id().shard_digests_verified;
   const int n_layers = c.num_hidden_layers;
   const int n_stages = static_cast<int>(devices.size());
@@ -1044,10 +1134,10 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
     } else {
       for (const auto& [name, entry] : impl_->gguf->tensors()) add_tensor_cost(name, entry.byte_size);
     }
-    for (int il = 0; il < n_layers; ++il) {
-      const std::uint64_t kv_b = qwen4exp_layer_kv_state_bytes(c, il, options.max_ctx, options.kv_bf16);
-      full_layer_cost[static_cast<std::size_t>(il)] += kv_b;
-      resident_layer_cost[static_cast<std::size_t>(il)] += kv_b;
+    for (const auto& vs : impl_->visit_schedule) {
+      const std::uint64_t kv_b = qwen4exp_visit_kv_state_bytes(c, vs, options.max_ctx, options.kv_bf16);
+      full_layer_cost[static_cast<std::size_t>(vs.layer)] += kv_b;
+      resident_layer_cost[static_cast<std::size_t>(vs.layer)] += kv_b;
     }
 
     std::unordered_map<int, int> dev_stage_cnt;
@@ -1149,13 +1239,18 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
   load_stats_.split_layer = impl_->split_layer;
   load_stats_.peer_access_enabled = any_distinct_hop && all_distinct_hops_p2p;
 
-  for (int il = 0; il < n_layers; ++il) {
-    auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(il)])];
-    if (c.is_ple(il)) sctx.has_ple = true;
-    if (c.is_linear(il)) {
+  impl_->full_visit_indices.clear();
+  impl_->full_visit_to_store_idx.assign(impl_->visit_schedule.size(), -1);
+  for (const auto& vs : impl_->visit_schedule) {
+    auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+    if (c.is_ple(vs.layer) && vs.pass == 0) sctx.has_ple = true;
+    if (c.is_linear(vs.layer)) {
       sctx.has_linear = true;
     } else {
       sctx.has_full = true;
+      impl_->full_visit_to_store_idx[static_cast<std::size_t>(vs.visit)] =
+          static_cast<int>(impl_->full_visit_indices.size());
+      impl_->full_visit_indices.push_back(vs.visit);
     }
   }
 
@@ -1474,7 +1569,7 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
       return b;
     };
     if (st == 0) sctx.d_emb = alloc_f32(P * H);
-    if (st > 0) {
+    if (n_stages > 1) {
       CUDA_CHECK(cudaMallocHost(&sctx.h_stage_res, P * static_cast<std::size_t>(hc_dim) * sizeof(float)));
     }
     sctx.d_res_a = alloc_f32(P * hc_dim);
@@ -1564,6 +1659,7 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
   profile_.capabilities.architecture = c.architecture;
   profile_.capabilities.supports_text = true;
   profile_.capabilities.supports_prefix_cache = options.prefix_cache;
+  profile_.capabilities.supports_host_park = (options.park_host_bytes > 0);
   profile_.capabilities.supports_images = false;
   profile_.capabilities.supports_continuous_batching = false;
   profile_.capabilities.supports_speculation = false;
@@ -1723,7 +1819,7 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
 
 Qwen4ExpGpuBackend::~Qwen4ExpGpuBackend() = default;
 
-const Qwen4ExpConfig& Qwen4ExpGpuBackend::config() const noexcept { return impl_->cfg(); }
+const Qwen4ExpConfig& Qwen4ExpGpuBackend::config() const noexcept { return impl_->resolved_cfg; }
 Qwen4ExpExpertCacheStats Qwen4ExpGpuBackend::expert_cache_stats() const noexcept {
   Qwen4ExpExpertCacheStats out{};
   for (const auto& st : impl_->stages) {
@@ -1755,11 +1851,16 @@ BackendSession* Qwen4ExpGpuBackend::acquire_session(int slot) {
 void Qwen4ExpGpuBackend::release_session(int /*slot*/) {}
 
 ResidencyReport Qwen4ExpGpuBackend::residency_report() const {
+  std::lock_guard lock(impl_->mu);
   ResidencyReport r;
   r.weights_device_bytes = load_stats_.dense_device_bytes +
                            (load_stats_.all_experts_resident ? load_stats_.expert_device_bytes : 0ull);
-  r.cache_device_bytes = load_stats_.all_experts_resident ? 0ull : load_stats_.expert_device_bytes;
-  r.state_device_bytes = load_stats_.kv_state_device_bytes;
+  r.cache_device_bytes = (load_stats_.all_experts_resident ? 0ull : load_stats_.expert_device_bytes) +
+                         static_cast<std::uint64_t>(impl_->cache_stats.vram_used_bytes);
+  const std::uint64_t embed_state_bytes =
+      impl_->embed_session ? static_cast<std::uint64_t>(impl_->embed_session->state_bytes()) : 0ull;
+  r.state_device_bytes = load_stats_.kv_state_device_bytes + embed_state_bytes;
+  r.host_ram_bytes = static_cast<std::uint64_t>(impl_->cache_stats.host_used_bytes);
   r.device_bytes = r.weights_device_bytes + r.cache_device_bytes + r.state_device_bytes +
                    load_stats_.scratch_device_bytes;
   r.mmap_bytes = impl_->total_tensor_bytes();
@@ -1770,8 +1871,8 @@ AdmissionEstimate Qwen4ExpGpuBackend::admission_estimate(int max_ctx, int max_ba
   AdmissionEstimate est;
   const auto& c = config();
   std::uint64_t state_bytes = 0;
-  for (int il = 0; il < c.num_hidden_layers; ++il) {
-    state_bytes += qwen4exp_layer_kv_state_bytes(c, il, max_ctx, impl_->opts.kv_bf16);
+  for (const auto& vs : impl_->visit_schedule) {
+    state_bytes += qwen4exp_visit_kv_state_bytes(c, vs, max_ctx, impl_->opts.kv_bf16);
   }
   est.required_device_bytes = load_stats_.dense_device_bytes + state_bytes * std::max(1, max_batch) +
                               256ull * 1024ull * 1024ull;
@@ -1803,25 +1904,42 @@ std::uint64_t Qwen4ExpGpuBackend::evict_caches(std::uint64_t /*target_free_bytes
   std::lock_guard lock(impl_->mu);
   std::uint64_t total = 0;
   for (auto& st : impl_->stages) total += st->expert_cache.clear();
+  for (const auto& e : impl_->vram_park_lru) {
+    total += static_cast<std::uint64_t>(e.byte_size);
+    ++impl_->cache_stats.vram_evictions;
+  }
+  impl_->vram_park_lru.clear();
+  impl_->cache_stats.vram_used_bytes = 0;
+  impl_->cache_stats.vram_entries = 0;
+  impl_->host_park_lru.clear();
+  impl_->cache_stats.host_used_bytes = 0;
+  impl_->cache_stats.host_entries = 0;
+  if (impl_->embed_session) {
+    total += static_cast<std::uint64_t>(impl_->embed_session->state_bytes());
+    impl_->embed_session.reset();
+  }
   return total;
 }
 
-void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
-                                                bool compute_last_logits, std::vector<float>* last_logits_out) {
+void Qwen4ExpGpuBackend::forward_chunk_step_impl(
+    Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids, int phys_pos, std::int64_t rope_pos,
+    bool update_committed_tokens, bool compute_last_logits, std::vector<float>* last_logits_out,
+    const std::vector<int>* full_visit_to_store_idx, std::vector<std::vector<float>>* q_pre_rope_tap_out,
+    std::size_t tap_row_offset, bool use_slot_rope_pos_for_qsa, const Qwen4ExpVisitTapCallback* on_visit_tap,
+    int stop_visit, std::vector<float>* final_hidden_out) {
   const int m = static_cast<int>(token_ids.size());
   if (m <= 0) {
     if (last_logits_out) last_logits_out->clear();
     return;
   }
   if (m > impl_->opts.prefill_chunk) {
-    throw std::invalid_argument("Qwen4ExpGpuBackend::forward_chunk_step_gpu: chunk exceeds prefill_chunk");
+    throw std::invalid_argument("Qwen4ExpGpuBackend::forward_chunk_step_impl: chunk exceeds prefill_chunk");
   }
 
   const auto& c = config();
   const bool is_elastic = impl_->is_elastic;
   const bool kv_bf16 = impl_->opts.kv_bf16;
   auto& st = *session.state_;
-  const int phys_pos = static_cast<int>(st.committed_tokens.size());
   if (phys_pos < 0 || phys_pos + m > impl_->opts.max_ctx) {
     throw std::runtime_error("Qwen4ExpGpuBackend: context length exceeded max_ctx");
   }
@@ -1837,6 +1955,20 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
   StageCtx* sctx = impl_->stages[0].get();
   ScopedCudaDevice dev_guard(sctx->device_id);
   cudaStream_t s = sctx->stream;
+
+  if (use_slot_rope_pos_for_qsa) {
+    const std::int64_t r0 = (rope_pos >= 0) ? rope_pos : static_cast<std::int64_t>(phys_pos);
+    for (int st_i = 0; st_i < n_stages; ++st_i) {
+      auto& stc = *impl_->stages[static_cast<std::size_t>(st_i)];
+      if (!stc.has_full) continue;
+      CUDA_CHECK(cudaSetDevice(stc.device_id));
+      ensure_dev_buf(stc.d_slot_rope_pos, static_cast<std::size_t>(impl_->opts.max_ctx) * sizeof(std::int64_t),
+                     stc.stream);
+      fill_iota_i64_kernel<<<(m + 255) / 256, 256, 0, stc.stream>>>(stc.d_slot_rope_pos.i64() + phys_pos, r0, m);
+      CUDA_CHECK(cudaGetLastError());
+    }
+    CUDA_CHECK(cudaSetDevice(sctx->device_id));
+  }
 
   // Ensure stage 0 does not overwrite d_res_a/d_res_b while stage 1 is still reading the prior chunk's buffer.
   if (n_stages > 1 && impl_->stages[1]->xfer_consumed_valid) {
@@ -1969,18 +2101,19 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
     if (wi) run_linear(*wi, sctx->d_xn.f32(), sctx->d_inject.f32(), batch_m);
   };
 
+  const bool force_host_staging = (std::getenv("INGINE_PP_FORCE_HOST_STAGING") != nullptr);
   auto handoff_to_stage = [&](int next_stage) {
     StageCtx* prev = sctx;
     StageCtx* next = impl_->stages[static_cast<std::size_t>(next_stage)].get();
     const std::size_t xfer_bytes = static_cast<std::size_t>(m) * static_cast<std::size_t>(hc_dim) * sizeof(float);
 
     CUDA_CHECK(cudaEventRecord(prev->xfer_ready, prev->stream));
-    if (next->device_id == prev->device_id) {
+    if (next->device_id == prev->device_id && !force_host_staging) {
       CUDA_CHECK(cudaStreamWaitEvent(next->stream, prev->xfer_ready, 0));
       CUDA_CHECK(cudaMemcpyAsync(next->d_res_a.p, res_in, xfer_bytes, cudaMemcpyDeviceToDevice, next->stream));
       CUDA_CHECK(cudaEventRecord(next->xfer_consumed, next->stream));
       next->xfer_consumed_valid = true;
-    } else if (next->p2p_from_prev) {
+    } else if (next_stage == cur_stage + 1 && next->p2p_from_prev) {
       CUDA_CHECK(cudaSetDevice(next->device_id));
       if (next_stage + 1 < n_stages && impl_->stages[static_cast<std::size_t>(next_stage + 1)]->xfer_consumed_valid) {
         CUDA_CHECK(cudaStreamWaitEvent(next->stream,
@@ -1993,6 +2126,9 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
       next->xfer_consumed_valid = true;
     } else {
       // Non-P2P fallback via per-stage pinned host staging; synchronize prior H2D on `next->h_stage_res` before overwrite.
+      if (next->h_stage_res == nullptr) {
+        throw std::runtime_error("handoff_to_stage: missing host-staging buffer on stage " + std::to_string(next_stage));
+      }
       if (next->xfer_consumed_valid) {
         CUDA_CHECK(cudaEventSynchronize(next->xfer_consumed));
       }
@@ -2018,14 +2154,18 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
   std::vector<std::int32_t> ple_rows;
   std::vector<std::int32_t> ple_chunk_rows;
 
-  for (int il = 0; il < c.num_hidden_layers; ++il) {
+  std::vector<float> tap_hc_host;
+  std::vector<float> tap_mean_host;
+  for (const auto& vs : impl_->visit_schedule) {
+    const int il = vs.layer;
+    const int sv = vs.visit;
     const auto& L = impl_->layers[static_cast<std::size_t>(il)];
     if (L.stage_idx != cur_stage) {
       handoff_to_stage(L.stage_idx);
     }
 
-    // Optional PLE module (4-way set-associative host-RAM decoded-F32 cache + sorted parallel prefetch -> async H2D).
-    if (L.has_ple && has_ple_table) {
+    // Optional PLE module (Pass-1 PLE guard: runs strictly once per token on pass == 0).
+    if (L.has_ple && has_ple_table && vs.pass == 0) {
       const int n_ple_heads = c.ple_n_heads();
       const std::size_t ple_d = static_cast<std::size_t>(c.ple_head_dim);
       const std::size_t total_ple_lookups = static_cast<std::size_t>(m) * static_cast<std::size_t>(n_ple_heads);
@@ -2195,7 +2335,7 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
       gdn_prefill_sigmoid_f32_cuda(sctx->d_qkv.f32(), sctx->d_z.f32(), sctx->d_alpha.f32(), sctx->d_beta.f32(),
                                    L.ssm_conv1d.f32(), L.ssm_dt_bias.f32(), L.ssm_a.f32(), L.ssm_norm.f32(),
                                    c.rms_norm_eps, m, c.ssm_conv_kernel, c.ssm_group_count, c.ssm_time_step_rank,
-                                   c.ssm_state_size, st.gdn_conv_states[il].f32(), st.gdn_recurrent_states[il].f32(),
+                                   c.ssm_state_size, st.gdn_conv_states[sv].f32(), st.gdn_recurrent_states[sv].f32(),
                                    sctx->d_conv_tmp.f32(), sctx->d_gdn_out.f32(), s);
       run_linear(L.ssm_out, sctx->d_gdn_out.f32(), sctx->d_block_out.f32(), m);
     } else {
@@ -2225,18 +2365,19 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
           qsa_work_floats = sctx->d_qsa_prefill_work.bytes / sizeof(float);
         }
         if (kv_bf16) {
+          const std::int64_t* slot_rpos_dev = use_slot_rope_pos_for_qsa ? sctx->d_slot_rope_pos.i64() : nullptr;
           qsa_indexer_prefill_select_bf16_cuda(sctx->d_iq.f32(), sctx->d_ik.f32(), L.idx_q_norm.f32(),
                                                L.idx_k_norm.f32(), c.rms_norm_eps, c.rope_theta, c.rotary_dim,
                                                c.indexer_head_count, c.indexer_key_length, cr, c.indexer_top_k, m,
-                                               phys_pos, st.idx_k_caches[il].bf16(), sctx->d_block_scores.f32(),
-                                               sctx->d_sel_pos.i32(), sctx->qsa_sel_stride, s, -1, nullptr,
+                                               phys_pos, st.idx_k_caches[sv].bf16(), sctx->d_block_scores.f32(),
+                                               sctx->d_sel_pos.i32(), sctx->qsa_sel_stride, s, rope_pos, slot_rpos_dev,
                                                qsa_work_ptr, qsa_work_floats);
         } else {
           qsa_indexer_prefill_select_f32_cuda(sctx->d_iq.f32(), sctx->d_ik.f32(), L.idx_q_norm.f32(),
                                               L.idx_k_norm.f32(), c.rms_norm_eps, c.rope_theta, c.rotary_dim,
                                               c.indexer_head_count, c.indexer_key_length, cr, c.indexer_top_k, m,
-                                              phys_pos, st.idx_k_caches[il].f32(), sctx->d_block_scores.f32(),
-                                              sctx->d_sel_pos.i32(), sctx->qsa_sel_stride, s, -1, qsa_work_ptr,
+                                              phys_pos, st.idx_k_caches[sv].f32(), sctx->d_block_scores.f32(),
+                                              sctx->d_sel_pos.i32(), sctx->qsa_sel_stride, s, rope_pos, qsa_work_ptr,
                                               qsa_work_floats);
         }
         sel_table = sctx->d_sel_pos.i32();
@@ -2245,19 +2386,37 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
       run_linear(L.attn_k, sctx->d_cur.f32(), sctx->d_kr.f32(), m);
       run_linear(L.attn_v, sctx->d_cur.f32(), sctx->d_vr.f32(), m);
       if (kv_bf16) {
+        float* q_tap_ptr = nullptr;
+        if (q_pre_rope_tap_out != nullptr) {
+          const std::size_t attn_dim =
+              static_cast<std::size_t>(c.num_attention_heads) * static_cast<std::size_t>(c.head_dim);
+          ensure_dev_buf(sctx->d_thermal_q_tap, static_cast<std::size_t>(m) * attn_dim * sizeof(float), s);
+          q_tap_ptr = sctx->d_thermal_q_tap.f32();
+        }
         full_attn_qsa_prefill_bf16_cuda(sctx->d_qg.f32(), sctx->d_kr.f32(), sctx->d_vr.f32(), L.attn_q_norm.f32(),
                                         L.attn_k_norm.f32(), c.rms_norm_eps, c.rope_theta, c.num_attention_heads,
                                         c.num_key_value_heads, c.head_dim, c.rotary_dim, m, phys_pos, sel_table,
-                                        sctx->qsa_sel_stride, sparse_width, st.k_caches[il].bf16(),
-                                        st.v_caches[il].bf16(), sctx->d_q_sc.f32(), sctx->d_g_sc.f32(),
-                                        sctx->d_attn_out.f32(), s, -1, nullptr);
+                                        sctx->qsa_sel_stride, sparse_width, st.k_caches[sv].bf16(),
+                                        st.v_caches[sv].bf16(), sctx->d_q_sc.f32(), sctx->d_g_sc.f32(),
+                                        sctx->d_attn_out.f32(), s, rope_pos, q_tap_ptr);
+        if (q_pre_rope_tap_out != nullptr && full_visit_to_store_idx != nullptr) {
+          const int store_l = (*full_visit_to_store_idx)[static_cast<std::size_t>(sv)];
+          if (store_l >= 0) {
+            const std::size_t attn_dim =
+                static_cast<std::size_t>(c.num_attention_heads) * static_cast<std::size_t>(c.head_dim);
+            const std::size_t copy_floats = static_cast<std::size_t>(m) * attn_dim;
+            float* dst = (*q_pre_rope_tap_out)[static_cast<std::size_t>(store_l)].data() + tap_row_offset * attn_dim;
+            CUDA_CHECK(cudaMemcpyAsync(dst, sctx->d_thermal_q_tap.p, copy_floats * sizeof(float),
+                                       cudaMemcpyDeviceToHost, s));
+          }
+        }
       } else {
         full_attn_qsa_prefill_f32_cuda(sctx->d_qg.f32(), sctx->d_kr.f32(), sctx->d_vr.f32(), L.attn_q_norm.f32(),
                                        L.attn_k_norm.f32(), c.rms_norm_eps, c.rope_theta, c.num_attention_heads,
                                        c.num_key_value_heads, c.head_dim, c.rotary_dim, m, phys_pos, sel_table,
-                                       sctx->qsa_sel_stride, sparse_width, st.k_caches[il].f32(),
-                                       st.v_caches[il].f32(), sctx->d_q_sc.f32(), sctx->d_g_sc.f32(),
-                                       sctx->d_attn_out.f32(), s, -1);
+                                       sctx->qsa_sel_stride, sparse_width, st.k_caches[sv].f32(),
+                                       st.v_caches[sv].f32(), sctx->d_q_sc.f32(), sctx->d_g_sc.f32(),
+                                       sctx->d_attn_out.f32(), s, rope_pos);
       }
       run_linear(L.attn_output, sctx->d_attn_out.f32(), sctx->d_block_out.f32(), m);
     }
@@ -2487,9 +2646,34 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
 
     hc_combine_batched_f32_cuda(res_in, sctx->d_block_out.f32(), sctx->d_inject.f32(), res_out, m, hc, H, s);
     std::swap(res_in, res_out);
+
+    if (on_visit_tap != nullptr && *on_visit_tap) {
+      const std::size_t n_hc_floats = static_cast<std::size_t>(m) * static_cast<std::size_t>(hc_dim);
+      tap_hc_host.resize(n_hc_floats);
+      tap_mean_host.resize(static_cast<std::size_t>(m) * static_cast<std::size_t>(H));
+      CUDA_CHECK(cudaMemcpyAsync(tap_hc_host.data(), res_in, n_hc_floats * sizeof(float), cudaMemcpyDeviceToHost, s));
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      const float inv_hc = 1.0f / static_cast<float>(hc);
+      for (int t = 0; t < m; ++t) {
+        const float* src_t = tap_hc_host.data() + static_cast<std::size_t>(t) * static_cast<std::size_t>(hc_dim);
+        float* dst_t = tap_mean_host.data() + static_cast<std::size_t>(t) * static_cast<std::size_t>(H);
+        for (int h = 0; h < H; ++h) {
+          double sum = 0.0;
+          for (int s_idx = 0; s_idx < hc; ++s_idx) {
+            sum += static_cast<double>(src_t[static_cast<std::size_t>(s_idx) * H + static_cast<std::size_t>(h)]);
+          }
+          dst_t[static_cast<std::size_t>(h)] = static_cast<float>(sum * inv_hc);
+        }
+      }
+      (*on_visit_tap)(
+          Qwen4ExpVisitTap{vs.visit, vs.layer, vs.pass, vs.zone, hc, H, m, tap_mean_host, tap_hc_host});
+    }
+    if (stop_visit >= 0 && sv == stop_visit) break;
   }
 
-  st.committed_tokens.insert(st.committed_tokens.end(), token_ids.begin(), token_ids.end());
+  if (update_committed_tokens) {
+    st.committed_tokens.insert(st.committed_tokens.end(), token_ids.begin(), token_ids.end());
+  }
 
   if (compute_last_logits) {
     if (cur_stage != n_stages - 1) handoff_to_stage(n_stages - 1);
@@ -2500,13 +2684,1125 @@ void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std
     CUDA_CHECK(
         cudaMemcpyAsync(impl_->h_logits_pinned, sctx->d_logits.p, vocab * sizeof(float), cudaMemcpyDeviceToHost, s));
     CUDA_CHECK(cudaStreamSynchronize(s));
-    st.last_logits.assign(impl_->h_logits_pinned, impl_->h_logits_pinned + vocab);
-    st.has_last_logits = true;
-    if (last_logits_out) *last_logits_out = st.last_logits;
+    if (update_committed_tokens) {
+      st.last_logits.assign(impl_->h_logits_pinned, impl_->h_logits_pinned + vocab);
+      st.has_last_logits = true;
+      if (last_logits_out) *last_logits_out = st.last_logits;
+    } else if (last_logits_out) {
+      last_logits_out->assign(impl_->h_logits_pinned, impl_->h_logits_pinned + vocab);
+    }
   } else {
-    st.has_last_logits = false;
+    if (update_committed_tokens) st.has_last_logits = false;
     if (last_logits_out) last_logits_out->clear();
   }
+  if (final_hidden_out != nullptr && stop_visit < 0) {
+    if (cur_stage != n_stages - 1) handoff_to_stage(n_stages - 1);
+    run_hc_mix(res_in, impl_->output_hc_norm, impl_->output_hc_down, impl_->output_hc_up, nullptr, m);
+    final_hidden_out->resize(static_cast<std::size_t>(m) * static_cast<std::size_t>(H));
+    CUDA_CHECK(cudaMemcpyAsync(final_hidden_out->data(), sctx->d_cur.p,
+                               final_hidden_out->size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaStreamSynchronize(s));
+  }
+}
+
+void Qwen4ExpGpuBackend::forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
+                                                bool compute_last_logits, std::vector<float>* last_logits_out) {
+  const int pos0 = static_cast<int>(session.state_->committed_tokens.size());
+  forward_chunk_step_impl(session, token_ids, pos0, -1, /*update_committed_tokens=*/true, compute_last_logits,
+                          last_logits_out, nullptr, nullptr, 0, false, nullptr, -1);
+}
+
+void Qwen4ExpGpuBackend::forward_chunk_with_taps(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
+                                                 const Qwen4ExpVisitTapCallback& on_tap, bool compute_last_logits,
+                                                 std::vector<float>* last_logits_out, int stop_visit,
+                                                 std::vector<float>* final_hidden_out) {
+  if (token_ids.empty()) {
+    if (last_logits_out) last_logits_out->clear();
+    if (final_hidden_out) final_hidden_out->clear();
+    return;
+  }
+  const auto& c = config();
+  const std::size_t cur_pos = session.state_->committed_tokens.size();
+  if (cur_pos + token_ids.size() > static_cast<std::size_t>(impl_->opts.max_ctx)) {
+    throw std::runtime_error("Qwen4ExpGpuBackend::forward_chunk_with_taps: context length exceeded max_ctx");
+  }
+  for (std::int32_t tok : token_ids) {
+    if (tok < 0 || tok >= c.vocab_size) {
+      throw std::out_of_range("Qwen4ExpGpuBackend::forward_chunk_with_taps: token_id out of range");
+    }
+  }
+  const Qwen4ExpVisitTapCallback* tap_ptr = on_tap ? &on_tap : nullptr;
+  if (final_hidden_out) {
+    final_hidden_out->clear();
+    final_hidden_out->reserve(token_ids.size() * static_cast<std::size_t>(c.hidden_size));
+  }
+  std::vector<float> chunk_final;
+  const std::size_t chunk_cap = static_cast<std::size_t>(std::max(1, impl_->opts.prefill_chunk));
+  for (std::size_t off = 0; off < token_ids.size(); off += chunk_cap) {
+    const std::size_t n = std::min(chunk_cap, token_ids.size() - off);
+    const bool need_logits = compute_last_logits && (off + n == token_ids.size());
+    const int pos0 = static_cast<int>(session.state_->committed_tokens.size());
+    forward_chunk_step_impl(session, token_ids.subspan(off, n), pos0, -1, /*update_committed_tokens=*/true,
+                            need_logits, need_logits ? last_logits_out : nullptr, nullptr, nullptr, 0, false, tap_ptr,
+                            stop_visit, (final_hidden_out && stop_visit < 0) ? &chunk_final : nullptr);
+    if (final_hidden_out && stop_visit < 0) {
+      final_hidden_out->insert(final_hidden_out->end(), chunk_final.begin(), chunk_final.end());
+    }
+  }
+}
+
+ingine::model::EmbeddingResult Qwen4ExpGpuBackend::embed(const ingine::model::EmbeddingRequest& req) {
+  std::lock_guard lock(impl_->mu);
+  const auto& c = config();
+  const int H = c.hidden_size;
+  const int V = c.vocab_size;
+  const int n_taps = c.total_visits();
+  if (req.inputs.empty()) throw std::invalid_argument("embed: inputs must not be empty");
+  if (!req.images.empty()) throw std::invalid_argument("embed: qwen4exp does not support images");
+  if (!req.audios.empty()) throw std::invalid_argument("embed: qwen4exp does not support audio");
+  if (req.use_platos_key) {
+    throw std::invalid_argument("embed: platos_key requested but qwen4exp has no platos_key loaded");
+  }
+  if (req.tap_layer.has_value() && (*req.tap_layer < 0 || *req.tap_layer >= n_taps)) {
+    throw std::invalid_argument("embed: tap_layer " + std::to_string(*req.tap_layer) + " out of range [0, " +
+                                std::to_string(n_taps - 1) + "]");
+  }
+  if (req.dimensions.has_value() && (*req.dimensions <= 0 || *req.dimensions > H)) {
+    throw std::invalid_argument("embed: dimensions must be in [1, " + std::to_string(H) + "]");
+  }
+
+  const bool use_tap = req.tap_layer.has_value();
+  const int stop_visit = use_tap ? *req.tap_layer : -1;
+  if (!impl_->embed_session) {
+    impl_->embed_session = std::unique_ptr<Qwen4ExpGpuSession>(new Qwen4ExpGpuSession(*this));
+  }
+
+  ingine::model::EmbeddingResult res;
+  res.embeddings.reserve(req.inputs.size());
+  int total_tokens = 0;
+  const auto t0 = std::chrono::steady_clock::now();
+
+  for (const auto& seq : req.inputs) {
+    if (seq.empty()) throw std::invalid_argument("embed: input sequence must not be empty");
+    if (static_cast<int>(seq.size()) > impl_->opts.max_ctx) {
+      throw std::invalid_argument("embed: input sequence length exceeds max_model_len");
+    }
+    for (std::int32_t tid : seq) {
+      if (tid < 0 || tid >= V) {
+        throw std::out_of_range("embed: token id out of vocab range");
+      }
+    }
+    total_tokens += static_cast<int>(seq.size());
+    impl_->embed_session->reset();
+
+    std::vector<float> seq_rows;
+    seq_rows.reserve(seq.size() * static_cast<std::size_t>(H));
+    if (use_tap) {
+      auto on_tap = [&](const Qwen4ExpVisitTap& tap) {
+        if (tap.visit == stop_visit) {
+          seq_rows.insert(seq_rows.end(), tap.hidden_states.begin(), tap.hidden_states.end());
+        }
+      };
+      forward_chunk_with_taps(*impl_->embed_session, seq, on_tap, /*compute_last_logits=*/false, nullptr, stop_visit);
+    } else {
+      forward_chunk_with_taps(*impl_->embed_session, seq, {}, /*compute_last_logits=*/false, nullptr, -1, &seq_rows);
+    }
+
+    const std::size_t T = seq.size();
+    std::vector<float> pooled(static_cast<std::size_t>(H), 0.0f);
+    if (req.pooling == ingine::model::EmbeddingPooling::Mean) {
+      const float inv_t = 1.0f / static_cast<float>(T);
+      for (int h = 0; h < H; ++h) {
+        double sum = 0.0;
+        for (std::size_t t = 0; t < T; ++t) {
+          sum += static_cast<double>(seq_rows[t * static_cast<std::size_t>(H) + static_cast<std::size_t>(h)]);
+        }
+        pooled[static_cast<std::size_t>(h)] = static_cast<float>(sum * inv_t);
+      }
+    } else if (req.pooling == ingine::model::EmbeddingPooling::LastToken) {
+      const float* last = seq_rows.data() + (T - 1) * static_cast<std::size_t>(H);
+      std::copy_n(last, H, pooled.data());
+    } else {
+      std::copy_n(seq_rows.data(), H, pooled.data());
+    }
+
+    auto l2_norm_vec = [](std::vector<float>& v) {
+      double ss = 0.0;
+      for (float x : v) ss += static_cast<double>(x) * static_cast<double>(x);
+      if (ss > 0.0) {
+        const float inv = static_cast<float>(1.0 / std::sqrt(ss));
+        for (float& x : v) x *= inv;
+      }
+    };
+    if (req.dimensions.has_value()) {
+      if (req.normalize) l2_norm_vec(pooled);
+      pooled.resize(static_cast<std::size_t>(*req.dimensions));
+    }
+    if (req.normalize) l2_norm_vec(pooled);
+    res.embeddings.push_back(std::move(pooled));
+  }
+
+  res.stats.total_prompt_tokens = total_tokens;
+  res.stats.prefill_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  res.stats.effective_tap_layer = req.tap_layer.value_or(-1);
+  res.stats.output_dim = req.dimensions.value_or(H);
+  res.stats.kv_slots_allocated = impl_->opts.max_ctx;
+  res.stats.lm_head_skipped = true;
+  return res;
+}
+
+void Qwen4ExpGpuBackend::stream_prefill_thermal(Qwen4ExpGpuSession& session, std::span<const std::int32_t> tokens,
+                                                const Qwen4ExpThermalConfig& cfg,
+                                                ingine::thermal_multi::DeepMetalMultiStore& store,
+                                                Qwen4ExpThermalStats& stats, bool reset_first) {
+  if (!impl_->opts.kv_bf16) {
+    throw std::invalid_argument("stream_prefill_thermal: qwen4exp thermal KV requires opts.kv_bf16 == true");
+  }
+  const auto& c = config();
+  const int V = c.vocab_size;
+  const int num_full = static_cast<int>(impl_->full_visit_indices.size());
+  const int kv_dim = c.full_kv_out_dim();
+  const int idx_dim = c.indexer_key_length;
+  const int micro = cfg.micro_page_tokens;
+
+  const auto& geom = store.geometry();
+  if (geom.num_full_layers != num_full || geom.num_q_heads != c.num_attention_heads ||
+      geom.num_kv_heads != c.num_key_value_heads || geom.head_dim != c.head_dim || geom.rotary_dim != c.rotary_dim ||
+      geom.micro_page_tokens != micro || geom.mla_shared_kv) {
+    throw std::invalid_argument("stream_prefill_thermal: DeepMetalMultiStore geometry does not match qwen4exp config");
+  }
+  if (geom.aux_idx_dim != 0 && geom.aux_idx_dim != idx_dim) {
+    throw std::invalid_argument("stream_prefill_thermal: DeepMetalMultiStore aux_idx_dim mismatch");
+  }
+  if (cfg.vram_max_tokens <= 0 || cfg.vram_max_tokens > impl_->opts.max_ctx || cfg.vram_target_tokens <= 0 ||
+      cfg.vram_target_tokens >= cfg.vram_max_tokens || micro <= 0 || cfg.n_sinks < 0 ||
+      cfg.n_sinks + micro > cfg.vram_max_tokens) {
+    throw std::invalid_argument("stream_prefill_thermal: invalid thermal window configuration");
+  }
+  for (std::int32_t tid : tokens) {
+    if (tid < 0 || tid >= V) {
+      throw std::invalid_argument("stream_prefill_thermal: token id out of vocab range");
+    }
+  }
+
+  auto& st = *session.state_;
+  if (reset_first) {
+    session.reset();
+    store.clear();
+    stats = Qwen4ExpThermalStats{};
+    st.thermal_active = true;
+  } else if (!st.thermal_active) {
+    throw std::logic_error("stream_prefill_thermal: reset_first=false on non-thermal session");
+  }
+
+  const bool park_aux_idx = (geom.aux_idx_dim > 0);
+  const bool use_slot_rpos = (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::RawLogicalPos);
+  const int n_stages = static_cast<int>(impl_->stages.size());
+  std::vector<int> stage_full_count(static_cast<std::size_t>(n_stages), 0);
+  for (int l = 0; l < num_full; ++l) {
+    const int sv = impl_->full_visit_indices[static_cast<std::size_t>(l)];
+    const int il = impl_->visit_schedule[static_cast<std::size_t>(sv)].layer;
+    const int st_i = impl_->layer_stage[static_cast<std::size_t>(il)];
+    ++stage_full_count[static_cast<std::size_t>(st_i)];
+  }
+
+  const std::size_t layer_kv_elems = static_cast<std::size_t>(impl_->opts.max_ctx) * static_cast<std::size_t>(kv_dim);
+  const std::size_t layer_idx_elems = static_cast<std::size_t>(impl_->opts.max_ctx) * static_cast<std::size_t>(idx_dim);
+  const std::size_t page_floats = static_cast<std::size_t>(micro) * static_cast<std::size_t>(kv_dim);
+  const std::size_t aux_page_floats = static_cast<std::size_t>(micro) * static_cast<std::size_t>(idx_dim);
+
+  ScopedCudaDevice dev_guard(impl_->stages[0]->device_id);
+  for (int st_i = 0; st_i < n_stages; ++st_i) {
+    auto& sctx = *impl_->stages[static_cast<std::size_t>(st_i)];
+    if (!sctx.has_full) continue;
+    CUDA_CHECK(cudaSetDevice(sctx.device_id));
+    const std::size_t nf = static_cast<std::size_t>(std::max(1, stage_full_count[static_cast<std::size_t>(st_i)]));
+    ensure_dev_buf(sctx.d_thermal_k_tmp, layer_kv_elems * sizeof(__nv_bfloat16), sctx.stream);
+    ensure_dev_buf(sctx.d_thermal_v_tmp, layer_kv_elems * sizeof(__nv_bfloat16), sctx.stream);
+    if (idx_dim > 0) {
+      ensure_dev_buf(sctx.d_thermal_idx_tmp, layer_idx_elems * sizeof(__nv_bfloat16), sctx.stream);
+    }
+    ensure_dev_buf(sctx.d_thermal_k_f32_tmp, nf * page_floats * sizeof(float), sctx.stream);
+    ensure_dev_buf(sctx.d_thermal_v_f32_tmp, nf * page_floats * sizeof(float), sctx.stream);
+    if (park_aux_idx) {
+      ensure_dev_buf(sctx.d_thermal_idx_f32_tmp, nf * aux_page_floats * sizeof(float), sctx.stream);
+    }
+    ensure_dev_buf(sctx.d_thermal_slots, static_cast<std::size_t>(impl_->opts.max_ctx) * sizeof(int), sctx.stream);
+    ensure_dev_buf(sctx.d_thermal_pos, static_cast<std::size_t>(impl_->opts.max_ctx) * sizeof(std::int64_t),
+                   sctx.stream);
+    ensure_dev_buf(sctx.d_thermal_delta, static_cast<std::size_t>(impl_->opts.max_ctx) * sizeof(std::int64_t),
+                   sctx.stream);
+    if (use_slot_rpos) {
+      ensure_dev_buf(sctx.d_slot_rope_pos, static_cast<std::size_t>(impl_->opts.max_ctx) * sizeof(std::int64_t),
+                     sctx.stream);
+    }
+  }
+
+  struct PinnedSlabF32 {
+    float* ptr = nullptr;
+    std::size_t cap = 0;
+    bool pinned = false;
+    std::vector<float> fallback;
+    ~PinnedSlabF32() { release(); }
+    void release() noexcept {
+      if (pinned && ptr) cudaFreeHost(ptr);
+      ptr = nullptr;
+      cap = 0;
+      pinned = false;
+      fallback.clear();
+    }
+    void ensure(std::size_t n) {
+      if (n <= cap) return;
+      release();
+      if (n == 0) return;
+      void* p_alloc = nullptr;
+      if (cudaHostAlloc(&p_alloc, n * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+        ptr = static_cast<float*>(p_alloc);
+        cap = n;
+        pinned = true;
+      } else {
+        (void)cudaGetLastError();
+        fallback.resize(n);
+        ptr = fallback.data();
+        cap = n;
+        pinned = false;
+      }
+    }
+    float* data() noexcept { return ptr; }
+  };
+
+  struct PinnedSlabU16 {
+    std::uint16_t* ptr = nullptr;
+    std::size_t cap = 0;
+    bool pinned = false;
+    std::vector<std::uint16_t> fallback;
+    ~PinnedSlabU16() { release(); }
+    void release() noexcept {
+      if (pinned && ptr) cudaFreeHost(ptr);
+      ptr = nullptr;
+      cap = 0;
+      pinned = false;
+      fallback.clear();
+    }
+    void ensure(std::size_t n) {
+      if (n <= cap) return;
+      release();
+      if (n == 0) return;
+      void* p_alloc = nullptr;
+      if (cudaHostAlloc(&p_alloc, n * sizeof(std::uint16_t), cudaHostAllocDefault) == cudaSuccess) {
+        ptr = static_cast<std::uint16_t*>(p_alloc);
+        cap = n;
+        pinned = true;
+      } else {
+        (void)cudaGetLastError();
+        fallback.resize(n);
+        ptr = fallback.data();
+        cap = n;
+        pinned = false;
+      }
+    }
+    std::uint16_t* data() noexcept { return ptr; }
+  };
+
+  auto unpack_bf16_exact = [](const std::uint16_t* s_ptr, float* dst, std::size_t n) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::uint32_t bits = static_cast<std::uint32_t>(s_ptr[i]) << 16;
+      float v = 0.0f;
+      std::memcpy(&v, &bits, sizeof(v));
+      dst[i] = v;
+    }
+  };
+
+  PinnedSlabF32 host_k_slab;
+  PinnedSlabU16 host_v_slab;
+  PinnedSlabU16 host_aux_slab;
+
+  struct ParkBatchJob {
+    int evict_count = 0;
+    std::vector<std::int64_t> page_logical_starts;
+    std::vector<std::int32_t> batch_token_ids;
+    std::vector<std::uint8_t> layer_has_aux;
+  };
+
+  std::vector<float> worker_v_page(static_cast<std::size_t>(num_full) * page_floats);
+  std::vector<float> worker_aux_page(park_aux_idx ? static_cast<std::size_t>(num_full) * aux_page_floats : 0u);
+  std::vector<const float*> worker_k_ptrs(static_cast<std::size_t>(num_full), nullptr);
+  std::vector<const float*> worker_v_ptrs(static_cast<std::size_t>(num_full), nullptr);
+  std::vector<const float*> worker_aux_ptrs(park_aux_idx ? static_cast<std::size_t>(num_full) : 0u, nullptr);
+  for (int l = 0; l < num_full; ++l) {
+    worker_v_ptrs[static_cast<std::size_t>(l)] = worker_v_page.data() + static_cast<std::size_t>(l) * page_floats;
+    if (park_aux_idx) {
+      worker_aux_ptrs[static_cast<std::size_t>(l)] =
+          worker_aux_page.data() + static_cast<std::size_t>(l) * aux_page_floats;
+    }
+  }
+  std::vector<std::int32_t> worker_page_tids(static_cast<std::size_t>(micro), 0);
+
+  auto run_park_batch = [&](const ParkBatchJob& job) -> int {
+    const int n_pages = job.evict_count / micro;
+    const std::size_t evict_kv_floats = static_cast<std::size_t>(job.evict_count) * static_cast<std::size_t>(kv_dim);
+    const std::size_t evict_aux_floats = static_cast<std::size_t>(job.evict_count) * static_cast<std::size_t>(idx_dim);
+    for (int pi = 0; pi < n_pages; ++pi) {
+      const std::size_t p_kv_off = static_cast<std::size_t>(pi) * page_floats;
+      const std::size_t p_aux_off = static_cast<std::size_t>(pi) * aux_page_floats;
+      for (int l = 0; l < num_full; ++l) {
+        const std::size_t lu = static_cast<std::size_t>(l);
+        worker_k_ptrs[lu] = host_k_slab.data() + lu * evict_kv_floats + p_kv_off;
+        unpack_bf16_exact(host_v_slab.data() + lu * evict_kv_floats + p_kv_off,
+                          worker_v_page.data() + lu * page_floats, page_floats);
+        if (park_aux_idx) {
+          float* adst = worker_aux_page.data() + lu * aux_page_floats;
+          if (job.layer_has_aux[lu]) {
+            unpack_bf16_exact(host_aux_slab.data() + lu * evict_aux_floats + p_aux_off, adst, aux_page_floats);
+          } else {
+            std::memset(adst, 0, aux_page_floats * sizeof(float));
+          }
+        }
+      }
+      const std::size_t t0 = static_cast<std::size_t>(pi) * static_cast<std::size_t>(micro);
+      std::memcpy(worker_page_tids.data(), job.batch_token_ids.data() + t0,
+                  static_cast<std::size_t>(micro) * sizeof(std::int32_t));
+      const int pid = store.park_page_pre_rope_f32(job.page_logical_starts[static_cast<std::size_t>(pi)], micro,
+                                                   worker_k_ptrs, worker_v_ptrs,
+                                                   park_aux_idx ? &worker_aux_ptrs : nullptr, 0.0, &worker_page_tids);
+      if (pid < 0) {
+        throw std::runtime_error("stream_prefill_thermal: DeepMetalMultiStore::park_page_pre_rope_f32 failed");
+      }
+    }
+    return n_pages;
+  };
+
+  struct AsyncParkWorker {
+    std::function<int(const ParkBatchJob&)> fn;
+    std::mutex mu;
+    std::condition_variable cv_job;
+    std::condition_variable cv_done;
+    ParkBatchJob pending;
+    bool has_job = false;
+    bool stop = false;
+    std::exception_ptr err;
+    int pages_parked = 0;
+    double park_ms = 0.0;
+    std::thread thr;
+
+    explicit AsyncParkWorker(bool enable, std::function<int(const ParkBatchJob&)> f) : fn(std::move(f)) {
+      if (!enable) return;
+      thr = std::thread([this]() {
+        for (;;) {
+          ParkBatchJob job;
+          {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_job.wait(lk, [&]() { return has_job || stop; });
+            if (stop && !has_job) return;
+            job = std::move(pending);
+          }
+          const auto tp0 = std::chrono::steady_clock::now();
+          int parked_now = 0;
+          std::exception_ptr local_err;
+          try {
+            parked_now = fn(job);
+          } catch (...) {
+            local_err = std::current_exception();
+          }
+          const double dt_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+          {
+            std::lock_guard<std::mutex> lk(mu);
+            pages_parked += parked_now;
+            park_ms += dt_ms;
+            if (local_err && !err) err = local_err;
+            has_job = false;
+          }
+          cv_done.notify_one();
+        }
+      });
+    }
+
+    ~AsyncParkWorker() {
+      if (!thr.joinable()) return;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        stop = true;
+      }
+      cv_job.notify_one();
+      thr.join();
+    }
+
+    double wait_idle() {
+      if (!thr.joinable()) return 0.0;
+      const auto tw0 = std::chrono::steady_clock::now();
+      std::exception_ptr rethrow_err;
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&]() { return !has_job; });
+        if (err) {
+          rethrow_err = err;
+          err = nullptr;
+        }
+      }
+      const double wait_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+      if (rethrow_err) std::rethrow_exception(rethrow_err);
+      return wait_ms;
+    }
+
+    void submit(ParkBatchJob&& job) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        pending = std::move(job);
+        has_job = true;
+      }
+      cv_job.notify_one();
+    }
+  };
+
+  AsyncParkWorker async_worker(cfg.async_compaction, run_park_batch);
+
+  const auto t_stream0 = std::chrono::steady_clock::now();
+  const int step_cap = std::max(1, impl_->opts.prefill_chunk);
+  const std::size_t total_n = tokens.size();
+
+  for (std::size_t off = 0; off < total_n; off += static_cast<std::size_t>(step_cap)) {
+    const int M = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(step_cap), total_n - off));
+
+    while (st.thermal_active_len + M > cfg.vram_max_tokens) {
+      const auto t_c0 = std::chrono::steady_clock::now();
+      const int evict_begin = std::min(cfg.n_sinks, st.thermal_active_len);
+      const int min_evict = ((st.thermal_active_len + M - cfg.vram_max_tokens + micro - 1) / micro) * micro;
+      const int want_evict = ((st.thermal_active_len + M - cfg.vram_target_tokens + micro - 1) / micro) * micro;
+      const int max_evict = ((st.thermal_active_len - evict_begin) / micro) * micro;
+      const int evict_count = std::min(max_evict, std::max(min_evict, want_evict));
+      if (evict_count <= 0 || evict_count < min_evict) {
+        throw std::invalid_argument("stream_prefill_thermal: unable to evict enough micro-pages to fit next chunk");
+      }
+
+      if (cfg.async_compaction) {
+        stats.async_wait_ms += async_worker.wait_idle();
+      }
+
+      const int n_evict_pages = evict_count / micro;
+      const std::size_t evict_kv_floats = static_cast<std::size_t>(evict_count) * static_cast<std::size_t>(kv_dim);
+      const std::size_t evict_aux_floats = static_cast<std::size_t>(evict_count) * static_cast<std::size_t>(idx_dim);
+      host_k_slab.ensure(static_cast<std::size_t>(num_full) * evict_kv_floats);
+      host_v_slab.ensure(static_cast<std::size_t>(num_full) * evict_kv_floats);
+      if (park_aux_idx) {
+        host_aux_slab.ensure(static_cast<std::size_t>(num_full) * evict_aux_floats);
+      }
+
+      for (int st_i = 0; st_i < n_stages; ++st_i) {
+        auto& sctx = *impl_->stages[static_cast<std::size_t>(st_i)];
+        if (!sctx.has_full) continue;
+        CUDA_CHECK(cudaSetDevice(sctx.device_id));
+        ensure_dev_buf(sctx.d_thermal_k_f32_tmp, evict_kv_floats * sizeof(float), sctx.stream);
+        CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_pos.p, st.thermal_slot_rope_pos.data() + evict_begin,
+                                   static_cast<std::size_t>(evict_count) * sizeof(std::int64_t), cudaMemcpyHostToDevice,
+                                   sctx.stream));
+      }
+
+      std::vector<std::uint8_t> layer_has_aux(static_cast<std::size_t>(num_full), 0u);
+      for (int l = 0; l < num_full; ++l) {
+        const int sv = impl_->full_visit_indices[static_cast<std::size_t>(l)];
+        const int il = impl_->visit_schedule[static_cast<std::size_t>(sv)].layer;
+        const auto& L = impl_->layers[static_cast<std::size_t>(il)];
+        auto& sctx = *impl_->stages[static_cast<std::size_t>(L.stage_idx)];
+        CUDA_CHECK(cudaSetDevice(sctx.device_id));
+        const std::size_t lu = static_cast<std::size_t>(l);
+        qwen4exp_unrotate_k_bf16_to_f32_cuda(st.k_caches[static_cast<std::size_t>(sv)].bf16(),
+                                             sctx.d_thermal_pos.i64(), evict_begin, evict_count, c.num_key_value_heads,
+                                             c.head_dim, c.rotary_dim, c.rope_theta, sctx.d_thermal_k_f32_tmp.f32(),
+                                             sctx.stream);
+        CUDA_CHECK(cudaMemcpyAsync(host_k_slab.data() + lu * evict_kv_floats, sctx.d_thermal_k_f32_tmp.p,
+                                   evict_kv_floats * sizeof(float), cudaMemcpyDeviceToHost, sctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(host_v_slab.data() + lu * evict_kv_floats,
+                                   st.v_caches[static_cast<std::size_t>(sv)].bf16() +
+                                       static_cast<std::size_t>(evict_begin) * static_cast<std::size_t>(kv_dim),
+                                   evict_kv_floats * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, sctx.stream));
+        if (park_aux_idx && L.has_qsa && st.idx_k_caches[static_cast<std::size_t>(sv)].p != nullptr) {
+          layer_has_aux[lu] = 1u;
+          CUDA_CHECK(cudaMemcpyAsync(host_aux_slab.data() + lu * evict_aux_floats,
+                                     st.idx_k_caches[static_cast<std::size_t>(sv)].bf16() +
+                                         static_cast<std::size_t>(evict_begin) * static_cast<std::size_t>(idx_dim),
+                                     evict_aux_floats * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, sctx.stream));
+        }
+      }
+      impl_->sync_all_stages();
+
+      ParkBatchJob job;
+      job.evict_count = evict_count;
+      job.page_logical_starts.resize(static_cast<std::size_t>(n_evict_pages));
+      for (int pi = 0; pi < n_evict_pages; ++pi) {
+        job.page_logical_starts[static_cast<std::size_t>(pi)] =
+            st.thermal_slot_logical_pos[static_cast<std::size_t>(evict_begin + pi * micro)];
+      }
+      job.batch_token_ids.assign(st.thermal_slot_token_ids.begin() + evict_begin,
+                                 st.thermal_slot_token_ids.begin() + evict_begin + evict_count);
+      job.layer_has_aux = std::move(layer_has_aux);
+
+      if (cfg.async_compaction) {
+        async_worker.submit(std::move(job));
+      } else {
+        const auto tp0 = std::chrono::steady_clock::now();
+        stats.pages_parked += run_park_batch(job);
+        stats.async_park_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+      }
+
+      const int keep_count = st.thermal_active_len - evict_count;
+      std::vector<int> src_slots(static_cast<std::size_t>(keep_count));
+      std::vector<std::int64_t> delta_pos(static_cast<std::size_t>(keep_count), 0);
+      std::vector<std::int64_t> new_logical(static_cast<std::size_t>(keep_count));
+      std::vector<std::int64_t> new_rope(static_cast<std::size_t>(keep_count));
+      std::vector<std::int32_t> new_tids(static_cast<std::size_t>(keep_count));
+
+      for (int i = 0; i < evict_begin; ++i) {
+        src_slots[static_cast<std::size_t>(i)] = i;
+        delta_pos[static_cast<std::size_t>(i)] = 0;
+        new_logical[static_cast<std::size_t>(i)] = st.thermal_slot_logical_pos[static_cast<std::size_t>(i)];
+        new_rope[static_cast<std::size_t>(i)] = st.thermal_slot_rope_pos[static_cast<std::size_t>(i)];
+        new_tids[static_cast<std::size_t>(i)] = st.thermal_slot_token_ids[static_cast<std::size_t>(i)];
+      }
+      const int tail_src_begin = evict_begin + evict_count;
+      for (int old_s = tail_src_begin; old_s < st.thermal_active_len; ++old_s) {
+        const int new_s = evict_begin + (old_s - tail_src_begin);
+        const std::int64_t old_r = st.thermal_slot_rope_pos[static_cast<std::size_t>(old_s)];
+        const std::int64_t new_r = (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                                       ? static_cast<std::int64_t>(new_s)
+                                       : old_r;
+        src_slots[static_cast<std::size_t>(new_s)] = old_s;
+        delta_pos[static_cast<std::size_t>(new_s)] = new_r - old_r;
+        new_logical[static_cast<std::size_t>(new_s)] = st.thermal_slot_logical_pos[static_cast<std::size_t>(old_s)];
+        new_rope[static_cast<std::size_t>(new_s)] = new_r;
+        new_tids[static_cast<std::size_t>(new_s)] = st.thermal_slot_token_ids[static_cast<std::size_t>(old_s)];
+      }
+
+      if (keep_count > 0) {
+        for (int st_i = 0; st_i < n_stages; ++st_i) {
+          auto& sctx = *impl_->stages[static_cast<std::size_t>(st_i)];
+          if (!sctx.has_full) continue;
+          CUDA_CHECK(cudaSetDevice(sctx.device_id));
+          CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_slots.p, src_slots.data(),
+                                     static_cast<std::size_t>(keep_count) * sizeof(int), cudaMemcpyHostToDevice,
+                                     sctx.stream));
+          CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_delta.p, delta_pos.data(),
+                                     static_cast<std::size_t>(keep_count) * sizeof(std::int64_t),
+                                     cudaMemcpyHostToDevice, sctx.stream));
+          if (use_slot_rpos) {
+            CUDA_CHECK(cudaMemcpyAsync(sctx.d_slot_rope_pos.p, new_rope.data(),
+                                       static_cast<std::size_t>(keep_count) * sizeof(std::int64_t),
+                                       cudaMemcpyHostToDevice, sctx.stream));
+          }
+        }
+        for (int l = 0; l < num_full; ++l) {
+          const int sv = impl_->full_visit_indices[static_cast<std::size_t>(l)];
+          const int il = impl_->visit_schedule[static_cast<std::size_t>(sv)].layer;
+          const auto& L = impl_->layers[static_cast<std::size_t>(il)];
+          auto& sctx = *impl_->stages[static_cast<std::size_t>(L.stage_idx)];
+          CUDA_CHECK(cudaSetDevice(sctx.device_id));
+          __nv_bfloat16* kc = st.k_caches[static_cast<std::size_t>(sv)].bf16();
+          __nv_bfloat16* vc = st.v_caches[static_cast<std::size_t>(sv)].bf16();
+          qwen4exp_rerotate_copy_k_bf16_cuda(kc, sctx.d_thermal_slots.i32(), sctx.d_thermal_delta.i64(), keep_count,
+                                               c.num_key_value_heads, c.head_dim, c.rotary_dim, c.rope_theta,
+                                               sctx.d_thermal_k_tmp.bf16(), sctx.stream);
+          qwen4exp_gather_rows_bf16_cuda(vc, sctx.d_thermal_slots.i32(), keep_count, kv_dim,
+                                         sctx.d_thermal_v_tmp.bf16(), sctx.stream);
+          const std::size_t kv_bytes =
+              static_cast<std::size_t>(keep_count) * static_cast<std::size_t>(kv_dim) * sizeof(__nv_bfloat16);
+          CUDA_CHECK(cudaMemcpyAsync(kc, sctx.d_thermal_k_tmp.p, kv_bytes, cudaMemcpyDeviceToDevice, sctx.stream));
+          CUDA_CHECK(cudaMemcpyAsync(vc, sctx.d_thermal_v_tmp.p, kv_bytes, cudaMemcpyDeviceToDevice, sctx.stream));
+          if (L.has_qsa && st.idx_k_caches[static_cast<std::size_t>(sv)].p != nullptr) {
+            __nv_bfloat16* idxc = st.idx_k_caches[static_cast<std::size_t>(sv)].bf16();
+            qwen4exp_gather_rows_bf16_cuda(idxc, sctx.d_thermal_slots.i32(), keep_count, idx_dim,
+                                           sctx.d_thermal_idx_tmp.bf16(), sctx.stream);
+            const std::size_t idx_bytes =
+                static_cast<std::size_t>(keep_count) * static_cast<std::size_t>(idx_dim) * sizeof(__nv_bfloat16);
+            CUDA_CHECK(
+                cudaMemcpyAsync(idxc, sctx.d_thermal_idx_tmp.p, idx_bytes, cudaMemcpyDeviceToDevice, sctx.stream));
+          }
+        }
+        impl_->sync_all_stages();
+      }
+
+      st.thermal_active_len = keep_count;
+      st.thermal_slot_logical_pos.swap(new_logical);
+      st.thermal_slot_rope_pos.swap(new_rope);
+      st.thermal_slot_token_ids.swap(new_tids);
+      ++stats.compactions;
+      stats.compact_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
+    }
+
+    const int phys_pos = st.thermal_active_len;
+    const std::int64_t rope_pos = (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                                      ? static_cast<std::int64_t>(phys_pos)
+                                      : st.thermal_logical_len;
+    const std::span<const std::int32_t> chunk = tokens.subspan(off, static_cast<std::size_t>(M));
+    forward_chunk_step_impl(session, chunk, phys_pos, rope_pos, /*update_committed_tokens=*/false,
+                            /*compute_last_logits=*/false, nullptr, nullptr, nullptr, 0, use_slot_rpos);
+    for (int i = 0; i < M; ++i) {
+      st.thermal_slot_logical_pos.push_back(st.thermal_logical_len + static_cast<std::int64_t>(i));
+      st.thermal_slot_rope_pos.push_back(rope_pos + static_cast<std::int64_t>(i));
+      st.thermal_slot_token_ids.push_back(chunk[static_cast<std::size_t>(i)]);
+    }
+    st.thermal_active_len += M;
+    st.thermal_logical_len += M;
+  }
+
+  if (cfg.async_compaction) {
+    stats.async_wait_ms += async_worker.wait_idle();
+    stats.pages_parked += async_worker.pages_parked;
+    stats.async_park_ms += async_worker.park_ms;
+  }
+
+  impl_->sync_all_stages();
+  stats.stream_prefill_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_stream0).count();
+  stats.logical_tokens_streamed = st.thermal_logical_len;
+  stats.active_vram_tokens = st.thermal_active_len;
+  stats.parked_ram_tokens = static_cast<std::int64_t>(store.page_count()) * static_cast<std::int64_t>(micro);
+  stats.parked_ram_bytes = store.used_ram_bytes();
+}
+
+void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& session,
+                                                         std::span<const std::int32_t> query_tokens,
+                                                         int max_new_tokens, std::span<const std::int32_t> stop_ids,
+                                                         const Qwen4ExpThermalConfig& cfg,
+                                                         const ingine::thermal_multi::DeepMetalMultiStore& store,
+                                                         std::vector<std::int32_t>& out_tokens,
+                                                         Qwen4ExpThermalStats& stats) {
+  out_tokens.clear();
+  auto& st = *session.state_;
+  if (!st.thermal_active) {
+    throw std::logic_error("rehydrate_and_generate_thermal: session has not been initialized with stream_prefill_thermal");
+  }
+  const auto& c = config();
+  const int V = c.vocab_size;
+  const int Q = static_cast<int>(query_tokens.size());
+  if (Q <= 0) throw std::invalid_argument("rehydrate_and_generate_thermal: empty query_tokens");
+  if (max_new_tokens < 1) throw std::invalid_argument("rehydrate_and_generate_thermal: max_new_tokens must be >= 1");
+  for (std::int32_t tid : query_tokens) {
+    if (tid < 0 || tid >= V) {
+      throw std::invalid_argument("rehydrate_and_generate_thermal: query token id out of vocab range");
+    }
+  }
+  const int step_cap = std::max(1, impl_->opts.prefill_chunk);
+  if (st.thermal_active_len + Q + max_new_tokens > impl_->opts.max_ctx) {
+    throw std::invalid_argument("rehydrate_and_generate_thermal: active_len + query + max_new_tokens exceeds max_ctx");
+  }
+
+  const int n_layers = c.num_hidden_layers;
+  const int n_visits = c.total_visits();
+  const int num_full = static_cast<int>(impl_->full_visit_indices.size());
+  const int kv_dim = c.full_kv_out_dim();
+  const int idx_dim = c.indexer_key_length;
+  const int attn_dim = c.num_attention_heads * c.head_dim;
+  const bool park_aux_idx = (store.geometry().aux_idx_dim > 0);
+  const bool use_slot_rpos = (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::RawLogicalPos);
+
+  ScopedCudaDevice dev_guard(impl_->stages[0]->device_id);
+
+  if (store.page_count() > 0) {
+    std::vector<std::int32_t> saved_ple_history = st.ple_token_history;
+    std::vector<std::vector<std::uint8_t>> saved_ple_conv(static_cast<std::size_t>(n_layers));
+    std::vector<std::vector<std::uint8_t>> saved_gdn_conv(static_cast<std::size_t>(n_visits));
+    std::vector<std::vector<std::uint8_t>> saved_gdn_rec(static_cast<std::size_t>(n_visits));
+    for (int il = 0; il < n_layers; ++il) {
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(il)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      if (st.ple_conv_states[static_cast<std::size_t>(il)].bytes > 0) {
+        saved_ple_conv[static_cast<std::size_t>(il)].resize(st.ple_conv_states[static_cast<std::size_t>(il)].bytes);
+        CUDA_CHECK(cudaMemcpyAsync(saved_ple_conv[static_cast<std::size_t>(il)].data(),
+                                   st.ple_conv_states[static_cast<std::size_t>(il)].p,
+                                   st.ple_conv_states[static_cast<std::size_t>(il)].bytes, cudaMemcpyDeviceToHost,
+                                   sctx.stream));
+      }
+    }
+    for (const auto& vs : impl_->visit_schedule) {
+      const int sv = vs.visit;
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      if (st.gdn_conv_states[static_cast<std::size_t>(sv)].bytes > 0) {
+        saved_gdn_conv[static_cast<std::size_t>(sv)].resize(st.gdn_conv_states[static_cast<std::size_t>(sv)].bytes);
+        CUDA_CHECK(cudaMemcpyAsync(saved_gdn_conv[static_cast<std::size_t>(sv)].data(),
+                                   st.gdn_conv_states[static_cast<std::size_t>(sv)].p,
+                                   st.gdn_conv_states[static_cast<std::size_t>(sv)].bytes, cudaMemcpyDeviceToHost,
+                                   sctx.stream));
+      }
+      if (st.gdn_recurrent_states[static_cast<std::size_t>(sv)].bytes > 0) {
+        saved_gdn_rec[static_cast<std::size_t>(sv)].resize(st.gdn_recurrent_states[static_cast<std::size_t>(sv)].bytes);
+        CUDA_CHECK(cudaMemcpyAsync(saved_gdn_rec[static_cast<std::size_t>(sv)].data(),
+                                   st.gdn_recurrent_states[static_cast<std::size_t>(sv)].p,
+                                   st.gdn_recurrent_states[static_cast<std::size_t>(sv)].bytes, cudaMemcpyDeviceToHost,
+                                   sctx.stream));
+      }
+    }
+    impl_->sync_all_stages();
+
+    const int pre_active = st.thermal_active_len;
+    const std::int64_t pre_logical = st.thermal_logical_len;
+
+    const auto t_p0 = std::chrono::steady_clock::now();
+    std::vector<std::vector<float>> q_tap_all(
+        static_cast<std::size_t>(num_full),
+        std::vector<float>(static_cast<std::size_t>(Q) * static_cast<std::size_t>(attn_dim), 0.0f));
+    for (int off = 0; off < Q; off += step_cap) {
+      const int M = std::min(step_cap, Q - off);
+      const int phys_pos = pre_active + off;
+      const std::int64_t rope_pos = (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                                        ? static_cast<std::int64_t>(phys_pos)
+                                        : (pre_logical + static_cast<std::int64_t>(off));
+      forward_chunk_step_impl(
+          session, query_tokens.subspan(static_cast<std::size_t>(off), static_cast<std::size_t>(M)), phys_pos, rope_pos,
+          /*update_committed_tokens=*/false, /*compute_last_logits=*/false, nullptr, &impl_->full_visit_to_store_idx,
+          &q_tap_all, static_cast<std::size_t>(off), use_slot_rpos);
+    }
+    impl_->sync_all_stages();
+    stats.query_probe_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_p0).count();
+
+    const int n_probe = std::min(Q, std::max(1, cfg.max_query_probe_tokens));
+    const int probe_row0 = Q - n_probe;
+    std::vector<std::vector<float>> q_probe(static_cast<std::size_t>(num_full));
+    for (int l = 0; l < num_full; ++l) {
+      const float* s_ptr = q_tap_all[static_cast<std::size_t>(l)].data() +
+                           static_cast<std::size_t>(probe_row0) * static_cast<std::size_t>(attn_dim);
+      q_probe[static_cast<std::size_t>(l)].assign(
+          s_ptr, s_ptr + static_cast<std::size_t>(n_probe) * static_cast<std::size_t>(attn_dim));
+    }
+
+    const auto t_r0 = std::chrono::steady_clock::now();
+    std::vector<std::int32_t> query_tids(query_tokens.begin(), query_tokens.end());
+    const auto active_gaps = store.collect_active_gap_next_starts(
+        st.thermal_slot_logical_pos, st.thermal_slot_token_ids, query_tids, cfg.n_sinks, cfg.micro_page_tokens,
+        cfg.retrieval);
+    stats.retrieved_hits = store.retrieve_top_k_v3(q_probe, n_probe, cfg.rehydrate_top_k, cfg.retrieval, &query_tids,
+                                                   &stats.retrieval_stats,
+                                                   active_gaps.empty() ? nullptr : &active_gaps);
+    stats.retrieve_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_r0).count();
+
+    const auto t_s0 = std::chrono::steady_clock::now();
+    std::vector<int> pids;
+    pids.reserve(stats.retrieved_hits.size());
+    for (const auto& h : stats.retrieved_hits) {
+      if (h.page_id >= 0 && std::find(pids.begin(), pids.end(), h.page_id) == pids.end()) {
+        pids.push_back(h.page_id);
+      }
+    }
+    std::sort(pids.begin(), pids.end(), [&](int a, int b) {
+      return store.page(a).logical_start < store.page(b).logical_start;
+    });
+
+    const int S_len = std::min(cfg.n_sinks, pre_active);
+    const int max_kv_for_splice = impl_->opts.max_ctx - Q - max_new_tokens;
+    const int min_tail = std::min(cfg.recent_tail, pre_active - S_len);
+    const int max_rehyd_tokens = std::max(0, max_kv_for_splice - S_len - min_tail);
+
+    std::vector<int> splice_pids;
+    int R_len = 0;
+    for (int pid : pids) {
+      const int nt = store.page(pid).n_tokens;
+      if (R_len + nt <= max_rehyd_tokens) {
+        splice_pids.push_back(pid);
+        R_len += nt;
+      }
+    }
+
+    const int T_len = std::min(pre_active - S_len, std::max(0, max_kv_for_splice - S_len - R_len));
+    const int new_active_len = S_len + R_len + T_len;
+
+    std::vector<std::vector<float>> rehyd_k_all(
+        static_cast<std::size_t>(num_full),
+        std::vector<float>(static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim)));
+    std::vector<std::vector<float>> rehyd_v_all(
+        static_cast<std::size_t>(num_full),
+        std::vector<float>(static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim)));
+    std::vector<std::vector<float>> rehyd_aux_all(
+        park_aux_idx ? static_cast<std::size_t>(num_full) : 0u,
+        std::vector<float>(park_aux_idx ? static_cast<std::size_t>(R_len) * static_cast<std::size_t>(idx_dim) : 0u));
+    std::vector<std::int64_t> rehyd_logical(static_cast<std::size_t>(R_len));
+    std::vector<std::int64_t> rehyd_rope(static_cast<std::size_t>(R_len));
+
+    int r_cur = 0;
+    std::vector<std::vector<float>> pk, pv, paux;
+    for (int pid : splice_pids) {
+      if (!store.rehydrate_page_f32(pid, pk, pv, park_aux_idx ? &paux : nullptr)) {
+        throw std::runtime_error("rehydrate_and_generate_thermal: CRC32C rehydration failed for page " +
+                                 std::to_string(pid));
+      }
+      const auto& pg = store.page(pid);
+      const int nt = pg.n_tokens;
+      const std::size_t kv_floats = static_cast<std::size_t>(nt) * static_cast<std::size_t>(kv_dim);
+      const std::size_t aux_floats = static_cast<std::size_t>(nt) * static_cast<std::size_t>(idx_dim);
+      for (int l = 0; l < num_full; ++l) {
+        std::memcpy(rehyd_k_all[static_cast<std::size_t>(l)].data() +
+                        static_cast<std::size_t>(r_cur) * static_cast<std::size_t>(kv_dim),
+                    pk[static_cast<std::size_t>(l)].data(), kv_floats * sizeof(float));
+        std::memcpy(rehyd_v_all[static_cast<std::size_t>(l)].data() +
+                        static_cast<std::size_t>(r_cur) * static_cast<std::size_t>(kv_dim),
+                    pv[static_cast<std::size_t>(l)].data(), kv_floats * sizeof(float));
+        if (park_aux_idx) {
+          std::memcpy(rehyd_aux_all[static_cast<std::size_t>(l)].data() +
+                          static_cast<std::size_t>(r_cur) * static_cast<std::size_t>(idx_dim),
+                      paux[static_cast<std::size_t>(l)].data(), aux_floats * sizeof(float));
+        }
+      }
+      for (int i = 0; i < nt; ++i) {
+        const std::int64_t lp = pg.logical_start + static_cast<std::int64_t>(i);
+        rehyd_logical[static_cast<std::size_t>(r_cur + i)] = lp;
+        rehyd_rope[static_cast<std::size_t>(r_cur + i)] =
+            (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                ? static_cast<std::int64_t>(S_len + r_cur + i)
+                : lp;
+      }
+      r_cur += nt;
+    }
+
+    std::vector<int> tail_src_slots(static_cast<std::size_t>(T_len));
+    std::vector<std::int64_t> tail_delta_pos(static_cast<std::size_t>(T_len), 0);
+    std::vector<std::int64_t> new_logical(static_cast<std::size_t>(new_active_len));
+    std::vector<std::int64_t> new_rope(static_cast<std::size_t>(new_active_len));
+    std::vector<std::int32_t> new_tids(static_cast<std::size_t>(new_active_len), 0);
+    for (int i = 0; i < S_len; ++i) {
+      new_logical[static_cast<std::size_t>(i)] = st.thermal_slot_logical_pos[static_cast<std::size_t>(i)];
+      new_rope[static_cast<std::size_t>(i)] = st.thermal_slot_rope_pos[static_cast<std::size_t>(i)];
+      new_tids[static_cast<std::size_t>(i)] = st.thermal_slot_token_ids[static_cast<std::size_t>(i)];
+    }
+    for (int i = 0; i < R_len; ++i) {
+      new_logical[static_cast<std::size_t>(S_len + i)] = rehyd_logical[static_cast<std::size_t>(i)];
+      new_rope[static_cast<std::size_t>(S_len + i)] = rehyd_rope[static_cast<std::size_t>(i)];
+    }
+    const int tail_old_begin = pre_active - T_len;
+    for (int i = 0; i < T_len; ++i) {
+      const int old_s = tail_old_begin + i;
+      const int new_s = S_len + R_len + i;
+      const std::int64_t old_r = st.thermal_slot_rope_pos[static_cast<std::size_t>(old_s)];
+      const std::int64_t new_r = (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                                     ? static_cast<std::int64_t>(new_s)
+                                     : old_r;
+      tail_src_slots[static_cast<std::size_t>(i)] = old_s;
+      tail_delta_pos[static_cast<std::size_t>(i)] = new_r - old_r;
+      new_logical[static_cast<std::size_t>(new_s)] = st.thermal_slot_logical_pos[static_cast<std::size_t>(old_s)];
+      new_rope[static_cast<std::size_t>(new_s)] = new_r;
+      new_tids[static_cast<std::size_t>(new_s)] = st.thermal_slot_token_ids[static_cast<std::size_t>(old_s)];
+    }
+
+    const std::size_t rehyd_kv_floats = static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim);
+    const std::size_t rehyd_aux_floats = static_cast<std::size_t>(R_len) * static_cast<std::size_t>(idx_dim);
+    const std::size_t tail_kv_elems = static_cast<std::size_t>(T_len) * static_cast<std::size_t>(kv_dim);
+    const std::size_t tail_idx_elems = static_cast<std::size_t>(T_len) * static_cast<std::size_t>(idx_dim);
+    const int n_stages = static_cast<int>(impl_->stages.size());
+    for (int st_i = 0; st_i < n_stages; ++st_i) {
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(st_i)];
+      if (!sctx.has_full) continue;
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      if (R_len > 0) {
+        ensure_dev_buf(sctx.d_thermal_pos, static_cast<std::size_t>(R_len) * sizeof(std::int64_t), sctx.stream);
+        ensure_dev_buf(sctx.d_thermal_k_f32_tmp, rehyd_kv_floats * sizeof(float), sctx.stream);
+        ensure_dev_buf(sctx.d_thermal_v_f32_tmp, rehyd_kv_floats * sizeof(float), sctx.stream);
+        if (park_aux_idx && rehyd_aux_floats > 0) {
+          ensure_dev_buf(sctx.d_thermal_idx_f32_tmp, rehyd_aux_floats * sizeof(float), sctx.stream);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_pos.p, rehyd_rope.data(),
+                                   static_cast<std::size_t>(R_len) * sizeof(std::int64_t), cudaMemcpyHostToDevice,
+                                   sctx.stream));
+      }
+      if (T_len > 0) {
+        ensure_dev_buf(sctx.d_thermal_slots, static_cast<std::size_t>(T_len) * sizeof(int), sctx.stream);
+        ensure_dev_buf(sctx.d_thermal_delta, static_cast<std::size_t>(T_len) * sizeof(std::int64_t), sctx.stream);
+        ensure_dev_buf(sctx.d_thermal_k_tmp, tail_kv_elems * sizeof(__nv_bfloat16), sctx.stream);
+        ensure_dev_buf(sctx.d_thermal_v_tmp, tail_kv_elems * sizeof(__nv_bfloat16), sctx.stream);
+        if (idx_dim > 0 && tail_idx_elems > 0) {
+          ensure_dev_buf(sctx.d_thermal_idx_tmp, tail_idx_elems * sizeof(__nv_bfloat16), sctx.stream);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_slots.p, tail_src_slots.data(),
+                                   static_cast<std::size_t>(T_len) * sizeof(int), cudaMemcpyHostToDevice, sctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_delta.p, tail_delta_pos.data(),
+                                   static_cast<std::size_t>(T_len) * sizeof(std::int64_t), cudaMemcpyHostToDevice,
+                                   sctx.stream));
+      }
+      if (use_slot_rpos && new_active_len > 0) {
+        ensure_dev_buf(sctx.d_slot_rope_pos, static_cast<std::size_t>(new_active_len) * sizeof(std::int64_t),
+                       sctx.stream);
+        CUDA_CHECK(cudaMemcpyAsync(sctx.d_slot_rope_pos.p, new_rope.data(),
+                                   static_cast<std::size_t>(new_active_len) * sizeof(std::int64_t),
+                                   cudaMemcpyHostToDevice, sctx.stream));
+      }
+    }
+    for (int l = 0; l < num_full; ++l) {
+      const int sv = impl_->full_visit_indices[static_cast<std::size_t>(l)];
+      const int il = impl_->visit_schedule[static_cast<std::size_t>(sv)].layer;
+      const auto& L = impl_->layers[static_cast<std::size_t>(il)];
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(L.stage_idx)];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      __nv_bfloat16* kc = st.k_caches[static_cast<std::size_t>(sv)].bf16();
+      __nv_bfloat16* vc = st.v_caches[static_cast<std::size_t>(sv)].bf16();
+      __nv_bfloat16* idxc = (L.has_qsa && st.idx_k_caches[static_cast<std::size_t>(sv)].p != nullptr)
+                                ? st.idx_k_caches[static_cast<std::size_t>(sv)].bf16()
+                                : nullptr;
+
+      if (T_len > 0) {
+        qwen4exp_rerotate_copy_k_bf16_cuda(kc, sctx.d_thermal_slots.i32(), sctx.d_thermal_delta.i64(), T_len,
+                                             c.num_key_value_heads, c.head_dim, c.rotary_dim, c.rope_theta,
+                                             sctx.d_thermal_k_tmp.bf16(), sctx.stream);
+        qwen4exp_gather_rows_bf16_cuda(vc, sctx.d_thermal_slots.i32(), T_len, kv_dim, sctx.d_thermal_v_tmp.bf16(),
+                                       sctx.stream);
+        if (idxc != nullptr) {
+          qwen4exp_gather_rows_bf16_cuda(idxc, sctx.d_thermal_slots.i32(), T_len, idx_dim,
+                                         sctx.d_thermal_idx_tmp.bf16(), sctx.stream);
+        }
+      }
+
+      if (R_len > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_k_f32_tmp.p, rehyd_k_all[static_cast<std::size_t>(l)].data(),
+                                   rehyd_kv_floats * sizeof(float), cudaMemcpyHostToDevice, sctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_v_f32_tmp.p, rehyd_v_all[static_cast<std::size_t>(l)].data(),
+                                   rehyd_kv_floats * sizeof(float), cudaMemcpyHostToDevice, sctx.stream));
+        qwen4exp_rotate_f32_to_kv_bf16_cuda(
+            sctx.d_thermal_k_f32_tmp.f32(), sctx.d_thermal_v_f32_tmp.f32(), sctx.d_thermal_pos.i64(), R_len,
+            c.num_key_value_heads, c.head_dim, c.rotary_dim, c.rope_theta,
+            kc + static_cast<std::size_t>(S_len) * static_cast<std::size_t>(kv_dim),
+            vc + static_cast<std::size_t>(S_len) * static_cast<std::size_t>(kv_dim), sctx.stream);
+        if (idxc != nullptr) {
+          __nv_bfloat16* idx_dst = idxc + static_cast<std::size_t>(S_len) * static_cast<std::size_t>(idx_dim);
+          if (park_aux_idx) {
+            CUDA_CHECK(cudaMemcpyAsync(sctx.d_thermal_idx_f32_tmp.p, rehyd_aux_all[static_cast<std::size_t>(l)].data(),
+                                       rehyd_aux_floats * sizeof(float), cudaMemcpyHostToDevice, sctx.stream));
+            qwen4exp_f32_to_bf16_cuda(sctx.d_thermal_idx_f32_tmp.f32(), idx_dst, rehyd_aux_floats, sctx.stream);
+          } else {
+            CUDA_CHECK(cudaMemsetAsync(idx_dst, 0, rehyd_aux_floats * sizeof(__nv_bfloat16), sctx.stream));
+          }
+        }
+      }
+
+      if (T_len > 0) {
+        const std::size_t tail_kv_bytes =
+            static_cast<std::size_t>(T_len) * static_cast<std::size_t>(kv_dim) * sizeof(__nv_bfloat16);
+        const std::size_t dst_kv_off = static_cast<std::size_t>(S_len + R_len) * static_cast<std::size_t>(kv_dim);
+        CUDA_CHECK(cudaMemcpyAsync(kc + dst_kv_off, sctx.d_thermal_k_tmp.p, tail_kv_bytes, cudaMemcpyDeviceToDevice,
+                                   sctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(vc + dst_kv_off, sctx.d_thermal_v_tmp.p, tail_kv_bytes, cudaMemcpyDeviceToDevice,
+                                   sctx.stream));
+        if (idxc != nullptr) {
+          const std::size_t tail_idx_bytes =
+              static_cast<std::size_t>(T_len) * static_cast<std::size_t>(idx_dim) * sizeof(__nv_bfloat16);
+          const std::size_t dst_idx_off = static_cast<std::size_t>(S_len + R_len) * static_cast<std::size_t>(idx_dim);
+          CUDA_CHECK(cudaMemcpyAsync(idxc + dst_idx_off, sctx.d_thermal_idx_tmp.p, tail_idx_bytes,
+                                     cudaMemcpyDeviceToDevice, sctx.stream));
+        }
+      }
+    }
+
+    st.ple_token_history = std::move(saved_ple_history);
+    for (int il = 0; il < n_layers; ++il) {
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(il)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      if (!saved_ple_conv[static_cast<std::size_t>(il)].empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(st.ple_conv_states[static_cast<std::size_t>(il)].p,
+                                   saved_ple_conv[static_cast<std::size_t>(il)].data(),
+                                   st.ple_conv_states[static_cast<std::size_t>(il)].bytes, cudaMemcpyHostToDevice,
+                                   sctx.stream));
+      }
+    }
+    for (const auto& vs : impl_->visit_schedule) {
+      const int sv = vs.visit;
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      if (!saved_gdn_conv[static_cast<std::size_t>(sv)].empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(st.gdn_conv_states[static_cast<std::size_t>(sv)].p,
+                                   saved_gdn_conv[static_cast<std::size_t>(sv)].data(),
+                                   st.gdn_conv_states[static_cast<std::size_t>(sv)].bytes, cudaMemcpyHostToDevice,
+                                   sctx.stream));
+      }
+      if (!saved_gdn_rec[static_cast<std::size_t>(sv)].empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(st.gdn_recurrent_states[static_cast<std::size_t>(sv)].p,
+                                   saved_gdn_rec[static_cast<std::size_t>(sv)].data(),
+                                   st.gdn_recurrent_states[static_cast<std::size_t>(sv)].bytes, cudaMemcpyHostToDevice,
+                                   sctx.stream));
+      }
+    }
+    impl_->sync_all_stages();
+
+    st.thermal_active_len = new_active_len;
+    st.thermal_slot_logical_pos.swap(new_logical);
+    st.thermal_slot_rope_pos.swap(new_rope);
+    st.thermal_slot_token_ids.swap(new_tids);
+    stats.pages_rehydrated = static_cast<int>(splice_pids.size());
+    stats.tokens_rehydrated = R_len;
+    stats.rehydrate_splice_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_s0).count();
+  }
+
+  const auto t_qa0 = std::chrono::steady_clock::now();
+  std::vector<float> logits;
+  for (int off = 0; off < Q; off += step_cap) {
+    const int M = std::min(step_cap, Q - off);
+    const bool is_last = (off + M == Q);
+    const int phys_pos = st.thermal_active_len;
+    const std::int64_t rope_pos = (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                                      ? static_cast<std::int64_t>(phys_pos)
+                                      : st.thermal_logical_len;
+    const std::span<const std::int32_t> chunk =
+        query_tokens.subspan(static_cast<std::size_t>(off), static_cast<std::size_t>(M));
+    forward_chunk_step_impl(session, chunk, phys_pos, rope_pos, /*update_committed_tokens=*/false, is_last,
+                            is_last ? &logits : nullptr, nullptr, nullptr, 0, use_slot_rpos);
+    for (int i = 0; i < M; ++i) {
+      st.thermal_slot_logical_pos.push_back(st.thermal_logical_len + static_cast<std::int64_t>(i));
+      st.thermal_slot_rope_pos.push_back(rope_pos + static_cast<std::int64_t>(i));
+      st.thermal_slot_token_ids.push_back(chunk[static_cast<std::size_t>(i)]);
+    }
+    st.thermal_active_len += M;
+    st.thermal_logical_len += M;
+  }
+  stats.query_answer_prefill_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_qa0).count();
+
+  const auto t_dec0 = std::chrono::steady_clock::now();
+  auto pick_greedy_checked = [&](const std::vector<float>& lg, std::int32_t& tok_out) -> bool {
+    if (static_cast<int>(lg.size()) < V) return false;
+    float best_v = -std::numeric_limits<float>::infinity();
+    std::int32_t best_id = 0;
+    for (int i = 0; i < V; ++i) {
+      const float v = lg[static_cast<std::size_t>(i)];
+      if (!std::isfinite(v)) return false;
+      if (v > best_v) {
+        best_v = v;
+        best_id = i;
+      }
+    }
+    tok_out = best_id;
+    return true;
+  };
+
+  stats.finite_decode_steps = 0;
+  stats.nonfinite_decode_steps = 0;
+  for (int step = 0; step < max_new_tokens; ++step) {
+    std::int32_t next_tok = 0;
+    if (!pick_greedy_checked(logits, next_tok)) {
+      ++stats.nonfinite_decode_steps;
+      break;
+    }
+    ++stats.finite_decode_steps;
+    out_tokens.push_back(next_tok);
+    if (std::find(stop_ids.begin(), stop_ids.end(), next_tok) != stop_ids.end()) break;
+    if (step + 1 == max_new_tokens) break;
+
+    const std::int32_t tok_arr[1] = {next_tok};
+    const int phys_pos = st.thermal_active_len;
+    const std::int64_t rope_pos = (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                                      ? static_cast<std::int64_t>(phys_pos)
+                                      : st.thermal_logical_len;
+    forward_chunk_step_impl(session, std::span<const std::int32_t>(tok_arr, 1), phys_pos, rope_pos,
+                            /*update_committed_tokens=*/false, /*compute_last_logits=*/true, &logits, nullptr, nullptr,
+                            0, use_slot_rpos);
+    st.thermal_slot_logical_pos.push_back(st.thermal_logical_len);
+    st.thermal_slot_rope_pos.push_back(rope_pos);
+    st.thermal_slot_token_ids.push_back(next_tok);
+    ++st.thermal_active_len;
+    ++st.thermal_logical_len;
+  }
+  impl_->sync_all_stages();
+  stats.decode_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
+  stats.active_vram_tokens = st.thermal_active_len;
 }
 
 void Qwen4ExpGpuBackend::forward_chunk_gpu(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
@@ -2576,22 +3872,332 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
   BackendStateIdentity req_id = profile_.state_identity;
   req_id.cache_namespace = req.cache_namespace;
 
-  std::size_t start = 0;
-  if (req.use_prefix_cache && st.identity.cache_namespace == req_id.cache_namespace && !st.committed_tokens.empty()) {
+  const auto& cfg_ref = config();
+  const std::size_t kv_elem_bytes = impl_->opts.kv_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+  const std::size_t kv_row_bytes = static_cast<std::size_t>(cfg_ref.full_kv_out_dim()) * kv_elem_bytes;
+  const std::size_t idx_row_bytes = static_cast<std::size_t>(cfg_ref.indexer_key_length) * kv_elem_bytes;
+
+  auto capture_session_to_park = [&](bool on_device) -> Impl::ParkedSessionData {
+    Impl::ParkedSessionData entry;
+    entry.identity = st.identity;
+    entry.committed_tokens = st.committed_tokens;
+    entry.ple_token_history = st.ple_token_history;
+    entry.last_logits = st.last_logits;
+    entry.has_last_logits = st.has_last_logits;
+    entry.on_device = on_device;
     const std::size_t tip = st.committed_tokens.size();
-    if (tip <= ids.size() && std::equal(st.committed_tokens.begin(), st.committed_tokens.end(), ids.begin())) {
-      start = tip;
-      stats.reused_tokens = static_cast<int>(tip);
-      stats.reuse = Reuse::Extend;
-      stats.restored_bytes = 0;
-      stats.restore_seconds = 0.0;
+    const std::size_t n_layers_cfg = static_cast<std::size_t>(cfg_ref.num_hidden_layers);
+    const std::size_t n_visits_cfg = impl_->visit_schedule.size();
+    if (on_device) {
+      entry.dev_ple_conv.resize(n_layers_cfg);
+      entry.dev_gdn_conv.resize(n_visits_cfg);
+      entry.dev_gdn_rec.resize(n_visits_cfg);
+      entry.dev_k.resize(n_visits_cfg);
+      entry.dev_v.resize(n_visits_cfg);
+      entry.dev_idx_k.resize(n_visits_cfg);
     } else {
+      entry.host_ple_conv.resize(n_layers_cfg);
+      entry.host_gdn_conv.resize(n_visits_cfg);
+      entry.host_gdn_rec.resize(n_visits_cfg);
+      entry.host_k.resize(n_visits_cfg);
+      entry.host_v.resize(n_visits_cfg);
+      entry.host_idx_k.resize(n_visits_cfg);
+    }
+    std::size_t total_b = 0;
+    ScopedCudaDevice dev_guard(impl_->stages[0]->device_id);
+    for (int il = 0; il < cfg_ref.num_hidden_layers; ++il) {
+      const auto b = st.ple_conv_states[static_cast<std::size_t>(il)].bytes;
+      if (b == 0) continue;
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(il)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      if (on_device) {
+        entry.dev_ple_conv[static_cast<std::size_t>(il)] = DevBuf(b);
+        CUDA_CHECK(cudaMemcpyAsync(entry.dev_ple_conv[static_cast<std::size_t>(il)].p,
+                                   st.ple_conv_states[static_cast<std::size_t>(il)].p, b, cudaMemcpyDeviceToDevice,
+                                   sctx.stream));
+      } else {
+        entry.host_ple_conv[static_cast<std::size_t>(il)].resize(b);
+        CUDA_CHECK(cudaMemcpyAsync(entry.host_ple_conv[static_cast<std::size_t>(il)].data(),
+                                   st.ple_conv_states[static_cast<std::size_t>(il)].p, b, cudaMemcpyDeviceToHost,
+                                   sctx.stream));
+      }
+      total_b += b;
+    }
+    for (const auto& vs : impl_->visit_schedule) {
+      const std::size_t sv = static_cast<std::size_t>(vs.visit);
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      auto copy_slice = [&](const DevBuf& src_buf, std::size_t nb, DevBuf& dev_dst,
+                            std::vector<std::uint8_t>& host_dst) {
+        if (nb == 0 || src_buf.p == nullptr) return;
+        if (on_device) {
+          dev_dst = DevBuf(nb);
+          CUDA_CHECK(cudaMemcpyAsync(dev_dst.p, src_buf.p, nb, cudaMemcpyDeviceToDevice, sctx.stream));
+        } else {
+          host_dst.resize(nb);
+          CUDA_CHECK(cudaMemcpyAsync(host_dst.data(), src_buf.p, nb, cudaMemcpyDeviceToHost, sctx.stream));
+        }
+        total_b += nb;
+      };
+      if (cfg_ref.is_linear(vs.layer)) {
+        copy_slice(st.gdn_conv_states[sv], st.gdn_conv_states[sv].bytes, entry.dev_gdn_conv[sv],
+                   entry.host_gdn_conv[sv]);
+        copy_slice(st.gdn_recurrent_states[sv], st.gdn_recurrent_states[sv].bytes, entry.dev_gdn_rec[sv],
+                   entry.host_gdn_rec[sv]);
+      } else {
+        const std::size_t kv_nb = tip * kv_row_bytes;
+        copy_slice(st.k_caches[sv], kv_nb, entry.dev_k[sv], entry.host_k[sv]);
+        copy_slice(st.v_caches[sv], kv_nb, entry.dev_v[sv], entry.host_v[sv]);
+        if (cfg_ref.has_qsa(vs.layer)) {
+          copy_slice(st.idx_k_caches[sv], tip * idx_row_bytes, entry.dev_idx_k[sv], entry.host_idx_k[sv]);
+        }
+      }
+    }
+    impl_->sync_all_stages();
+    entry.byte_size = total_b;
+    return entry;
+  };
+
+  auto insert_into_host_park = [&](Impl::ParkedSessionData&& entry) {
+    if (impl_->park_host_budget == 0 || entry.byte_size > impl_->park_host_budget) return;
+    entry.on_device = false;
+    while (!impl_->host_park_lru.empty() &&
+           impl_->cache_stats.host_used_bytes + entry.byte_size > impl_->park_host_budget) {
+      impl_->cache_stats.host_used_bytes -= impl_->host_park_lru.back().byte_size;
+      impl_->host_park_lru.pop_back();
+      ++impl_->cache_stats.host_evictions;
+    }
+    impl_->cache_stats.host_used_bytes += entry.byte_size;
+    impl_->cache_stats.host_peak_bytes =
+        std::max(impl_->cache_stats.host_peak_bytes, impl_->cache_stats.host_used_bytes);
+    impl_->cache_stats.d2h_park_bytes += entry.byte_size;
+    impl_->host_park_lru.push_front(std::move(entry));
+    impl_->cache_stats.host_entries = impl_->host_park_lru.size();
+  };
+
+  auto park_active_session = [&]() {
+    if (!req.use_prefix_cache || st.committed_tokens.empty() || st.thermal_active) return;
+    if (impl_->park_vram_budget == 0 && impl_->park_host_budget == 0) return;
+
+    auto same_key = [&](const Impl::ParkedSessionData& e) {
+      return e.identity.cache_namespace == st.identity.cache_namespace &&
+             e.committed_tokens == st.committed_tokens;
+    };
+    for (auto it = impl_->vram_park_lru.begin(); it != impl_->vram_park_lru.end();) {
+      if (same_key(*it)) {
+        impl_->cache_stats.vram_used_bytes -= it->byte_size;
+        it = impl_->vram_park_lru.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    impl_->cache_stats.vram_entries = impl_->vram_park_lru.size();
+    for (auto it = impl_->host_park_lru.begin(); it != impl_->host_park_lru.end();) {
+      if (same_key(*it)) {
+        impl_->cache_stats.host_used_bytes -= it->byte_size;
+        it = impl_->host_park_lru.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    impl_->cache_stats.host_entries = impl_->host_park_lru.size();
+
+    const std::size_t tip = st.committed_tokens.size();
+    std::size_t est_bytes = 0;
+    for (int il = 0; il < cfg_ref.num_hidden_layers; ++il) est_bytes += st.ple_conv_states[il].bytes;
+    for (const auto& vs : impl_->visit_schedule) {
+      if (cfg_ref.is_linear(vs.layer)) {
+        est_bytes += st.gdn_conv_states[vs.visit].bytes + st.gdn_recurrent_states[vs.visit].bytes;
+      } else {
+        est_bytes += 2 * tip * kv_row_bytes + (cfg_ref.has_qsa(vs.layer) ? tip * idx_row_bytes : 0);
+      }
+    }
+    if (impl_->park_vram_budget > 0 && est_bytes <= impl_->park_vram_budget) {
+      auto entry = capture_session_to_park(/*on_device=*/true);
+      while (!impl_->vram_park_lru.empty() &&
+             impl_->cache_stats.vram_used_bytes + entry.byte_size > impl_->park_vram_budget) {
+        auto victim = std::move(impl_->vram_park_lru.back());
+        impl_->vram_park_lru.pop_back();
+        impl_->cache_stats.vram_used_bytes -= victim.byte_size;
+        ++impl_->cache_stats.vram_evictions;
+        if (impl_->park_host_budget > 0 && victim.byte_size <= impl_->park_host_budget) {
+          // Demote evicted VRAM slot cleanly into host-RAM parking.
+          Impl::ParkedSessionData h_victim;
+          h_victim.identity = std::move(victim.identity);
+          h_victim.committed_tokens = std::move(victim.committed_tokens);
+          h_victim.ple_token_history = std::move(victim.ple_token_history);
+          h_victim.last_logits = std::move(victim.last_logits);
+          h_victim.has_last_logits = victim.has_last_logits;
+          h_victim.byte_size = victim.byte_size;
+          h_victim.on_device = false;
+          h_victim.host_ple_conv.resize(victim.dev_ple_conv.size());
+          h_victim.host_gdn_conv.resize(victim.dev_gdn_conv.size());
+          h_victim.host_gdn_rec.resize(victim.dev_gdn_rec.size());
+          h_victim.host_k.resize(victim.dev_k.size());
+          h_victim.host_v.resize(victim.dev_v.size());
+          h_victim.host_idx_k.resize(victim.dev_idx_k.size());
+          ScopedCudaDevice dg(impl_->stages[0]->device_id);
+          for (std::size_t il = 0; il < victim.dev_ple_conv.size(); ++il) {
+            if (victim.dev_ple_conv[il].bytes == 0) continue;
+            auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[il])];
+            CUDA_CHECK(cudaSetDevice(sctx.device_id));
+            h_victim.host_ple_conv[il].resize(victim.dev_ple_conv[il].bytes);
+            CUDA_CHECK(cudaMemcpyAsync(h_victim.host_ple_conv[il].data(), victim.dev_ple_conv[il].p,
+                                       victim.dev_ple_conv[il].bytes, cudaMemcpyDeviceToHost, sctx.stream));
+          }
+          for (const auto& vs : impl_->visit_schedule) {
+            const std::size_t sv = static_cast<std::size_t>(vs.visit);
+            auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[vs.layer])];
+            CUDA_CHECK(cudaSetDevice(sctx.device_id));
+            auto dem = [&](const DevBuf& db, std::vector<std::uint8_t>& hb) {
+              if (db.bytes == 0 || !db.p) return;
+              hb.resize(db.bytes);
+              CUDA_CHECK(cudaMemcpyAsync(hb.data(), db.p, db.bytes, cudaMemcpyDeviceToHost, sctx.stream));
+            };
+            dem(victim.dev_gdn_conv[sv], h_victim.host_gdn_conv[sv]);
+            dem(victim.dev_gdn_rec[sv], h_victim.host_gdn_rec[sv]);
+            dem(victim.dev_k[sv], h_victim.host_k[sv]);
+            dem(victim.dev_v[sv], h_victim.host_v[sv]);
+            dem(victim.dev_idx_k[sv], h_victim.host_idx_k[sv]);
+          }
+          impl_->sync_all_stages();
+          ++impl_->cache_stats.host_demotions;
+          insert_into_host_park(std::move(h_victim));
+        }
+      }
+      impl_->cache_stats.vram_used_bytes += entry.byte_size;
+      impl_->cache_stats.vram_peak_bytes =
+          std::max(impl_->cache_stats.vram_peak_bytes, impl_->cache_stats.vram_used_bytes);
+      impl_->cache_stats.d2d_park_bytes += entry.byte_size;
+      impl_->vram_park_lru.push_front(std::move(entry));
+      impl_->cache_stats.vram_entries = impl_->vram_park_lru.size();
+    } else if (impl_->park_host_budget > 0 && est_bytes <= impl_->park_host_budget) {
+      auto entry = capture_session_to_park(/*on_device=*/false);
+      insert_into_host_park(std::move(entry));
+    }
+  };
+
+  auto restore_session_from_park = [&](const Impl::ParkedSessionData& entry) {
+    sess.reset();
+    st.identity = entry.identity;
+    st.committed_tokens = entry.committed_tokens;
+    st.ple_token_history = entry.ple_token_history;
+    st.last_logits = entry.last_logits;
+    st.has_last_logits = entry.has_last_logits;
+    ScopedCudaDevice dev_guard(impl_->stages[0]->device_id);
+    const cudaMemcpyKind kind = entry.on_device ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+    for (int il = 0; il < cfg_ref.num_hidden_layers; ++il) {
+      const std::size_t ilu = static_cast<std::size_t>(il);
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[ilu])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      if (entry.on_device) {
+        if (ilu < entry.dev_ple_conv.size() && entry.dev_ple_conv[ilu].bytes > 0 && entry.dev_ple_conv[ilu].p) {
+          CUDA_CHECK(cudaMemcpyAsync(st.ple_conv_states[ilu].p, entry.dev_ple_conv[ilu].p,
+                                     entry.dev_ple_conv[ilu].bytes, kind, sctx.stream));
+        }
+      } else if (ilu < entry.host_ple_conv.size() && !entry.host_ple_conv[ilu].empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(st.ple_conv_states[ilu].p, entry.host_ple_conv[ilu].data(),
+                                   entry.host_ple_conv[ilu].size(), kind, sctx.stream));
+      }
+    }
+    for (const auto& vs : impl_->visit_schedule) {
+      const std::size_t sv = static_cast<std::size_t>(vs.visit);
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      auto rst = [&](DevBuf& dst, const std::vector<DevBuf>& src_d,
+                     const std::vector<std::vector<std::uint8_t>>& src_h) {
+        if (entry.on_device) {
+          if (sv < src_d.size() && src_d[sv].bytes > 0 && src_d[sv].p) {
+            CUDA_CHECK(cudaMemcpyAsync(dst.p, src_d[sv].p, src_d[sv].bytes, kind, sctx.stream));
+          }
+        } else if (sv < src_h.size() && !src_h[sv].empty()) {
+          CUDA_CHECK(cudaMemcpyAsync(dst.p, src_h[sv].data(), src_h[sv].size(), kind, sctx.stream));
+        }
+      };
+      rst(st.gdn_conv_states[sv], entry.dev_gdn_conv, entry.host_gdn_conv);
+      rst(st.gdn_recurrent_states[sv], entry.dev_gdn_rec, entry.host_gdn_rec);
+      rst(st.k_caches[sv], entry.dev_k, entry.host_k);
+      rst(st.v_caches[sv], entry.dev_v, entry.host_v);
+      rst(st.idx_k_caches[sv], entry.dev_idx_k, entry.host_idx_k);
+    }
+    impl_->sync_all_stages();
+    if (entry.on_device) {
+      impl_->cache_stats.d2d_restore_bytes += entry.byte_size;
+    } else {
+      impl_->cache_stats.h2d_restore_bytes += entry.byte_size;
+    }
+  };
+
+  auto is_reusable_park = [&](const Impl::ParkedSessionData& e) -> bool {
+    const std::size_t tip = e.committed_tokens.size();
+    if (tip == 0 || tip > ids.size()) return false;
+    if (tip == ids.size() && !e.has_last_logits) return false;
+    if (e.identity.cache_namespace != req_id.cache_namespace ||
+        e.identity.family_state_fingerprint != req_id.family_state_fingerprint ||
+        e.identity.max_ctx != req_id.max_ctx || e.identity.kv_format != req_id.kv_format) {
+      return false;
+    }
+    return std::equal(e.committed_tokens.begin(), e.committed_tokens.end(), ids.begin());
+  };
+
+  std::size_t start = 0;
+  if (req.use_prefix_cache && st.identity.cache_namespace == req_id.cache_namespace &&
+      st.identity.family_state_fingerprint == req_id.family_state_fingerprint && !st.committed_tokens.empty() &&
+      st.committed_tokens.size() <= ids.size() &&
+      (st.committed_tokens.size() < ids.size() || st.has_last_logits) &&
+      std::equal(st.committed_tokens.begin(), st.committed_tokens.end(), ids.begin())) {
+    const std::size_t tip = st.committed_tokens.size();
+    start = tip;
+    stats.reused_tokens = static_cast<int>(tip);
+    stats.reuse = Reuse::Extend;
+    stats.restored_bytes = 0;
+    stats.restore_seconds = 0.0;
+  } else {
+    auto best_v = impl_->vram_park_lru.end();
+    auto best_h = impl_->host_park_lru.end();
+    if (req.use_prefix_cache) {
+      for (auto it = impl_->vram_park_lru.begin(); it != impl_->vram_park_lru.end(); ++it) {
+        if (is_reusable_park(*it) &&
+            (best_v == impl_->vram_park_lru.end() || it->committed_tokens.size() > best_v->committed_tokens.size())) {
+          best_v = it;
+        }
+      }
+      for (auto it = impl_->host_park_lru.begin(); it != impl_->host_park_lru.end(); ++it) {
+        if (is_reusable_park(*it) &&
+            (best_h == impl_->host_park_lru.end() || it->committed_tokens.size() > best_h->committed_tokens.size())) {
+          best_h = it;
+        }
+      }
+    }
+    const std::size_t len_v = (best_v != impl_->vram_park_lru.end()) ? best_v->committed_tokens.size() : 0;
+    const std::size_t len_h = (best_h != impl_->host_park_lru.end()) ? best_h->committed_tokens.size() : 0;
+    if (len_v > 0 || len_h > 0) {
+      const auto tr0 = std::chrono::steady_clock::now();
+      const bool take_v = (len_v >= len_h);
+      Impl::ParkedSessionData chosen;
+      if (take_v) {
+        chosen = std::move(*best_v);
+        impl_->vram_park_lru.erase(best_v);
+        impl_->cache_stats.vram_used_bytes -= chosen.byte_size;
+        impl_->cache_stats.vram_entries = impl_->vram_park_lru.size();
+      } else {
+        chosen = std::move(*best_h);
+        impl_->host_park_lru.erase(best_h);
+        impl_->cache_stats.host_used_bytes -= chosen.byte_size;
+        impl_->cache_stats.host_entries = impl_->host_park_lru.size();
+      }
+      park_active_session();
+      restore_session_from_park(chosen);
+      start = chosen.committed_tokens.size();
+      stats.reused_tokens = static_cast<int>(start);
+      stats.reuse = take_v ? Reuse::Parked : Reuse::HostParked;
+      stats.restored_bytes = chosen.byte_size;
+      stats.restore_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
+    } else {
+      park_active_session();
       sess.reset();
       st.identity = req_id;
     }
-  } else {
-    sess.reset();
-    st.identity = req_id;
   }
 
   const auto tp0 = std::chrono::steady_clock::now();
@@ -2691,6 +4297,23 @@ void register_qwen4exp_cuda_backend() {
           opts.use_tc_prefill = true;
           opts.kv_bf16 = true;
           opts.disable_p2p = rt.disable_p2p;
+          if (rt.loop_passes_explicit) {
+            opts.loop_passes = rt.loop_passes;
+          }
+          if (rt.park_mb > 0) {
+            opts.park_vram_bytes = static_cast<std::uint64_t>(rt.park_mb) * 1024ull * 1024ull;
+          } else if (rt.park_mb < 0) {
+            ScopedCudaDevice park_dev_guard(rt.device_ids.empty() ? 0 : rt.device_ids[0]);
+            std::size_t free_v = 0, total_v = 0;
+            if (cudaMemGetInfo(&free_v, &total_v) == cudaSuccess && free_v > (4ull << 30)) {
+              opts.park_vram_bytes = std::min<std::uint64_t>(256ull << 20, free_v / 8ull);
+            } else {
+              (void)cudaGetLastError();
+            }
+          }
+          if (rt.park_host_mb > 0) {
+            opts.park_host_bytes = static_cast<std::uint64_t>(rt.park_host_mb) * 1024ull * 1024ull;
+          }
           if (!rt.device_ids.empty()) {
             opts.device_ids = rt.device_ids;
             opts.device_id = rt.device_ids[0];

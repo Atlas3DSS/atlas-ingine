@@ -194,6 +194,7 @@ if(INGINE_KLEIDIAI_TARGET)
   target_compile_definitions(ingine_core PRIVATE INGINE_HAVE_KLEIDIAI=1)
 endif()
 
+target_sources(ingine_core PRIVATE thermal_kv_multi.cpp)
 ingine_internal_includes(ingine_core)
 target_include_directories(ingine_core PUBLIC ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 if(INGINE_ACT_FP16)
