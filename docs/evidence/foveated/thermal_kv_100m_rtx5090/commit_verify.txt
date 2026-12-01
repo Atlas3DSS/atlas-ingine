@@ -1,0 +1,8 @@
+HEAD=965944cd1adc49107effb8e5b7cbf2c8ee034d62
+ancestor_561c81b=OK
+ancestor_c622c6d=OK
+git_status_dirty=0
+965944c Merge pull request #115 from Atlas3DSS/fix/1849-bind-truncation-v3-serve
+85e9395 fix(thermal-kv,serve): address PR #115 Pass-1 audit (active-gap IDF, max-rehydrate cap, status truncation)
+88bb1a6 fix(thermal-kv,serve): require BIND terminator on chunk lookahead & port v3 rare-IDF/two-hop/halo retrieval (#1849)
+ab13a98 Merge pull request #113 from Atlas3DSS/feat/1783-glm53-sm100a-b300

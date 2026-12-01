@@ -1,0 +1,5496 @@
+{
+  "schema": "thermal_kv_1021_eval.v1",
+  "mode": "live_gpu",
+  "run_status": "complete",
+  "pack_path": "/workspace/pack_100m/thermal_kv_1021_pack.json",
+  "pack_sha256": "13832d282ab7d2c8c8d74d85b57ffb843ff1b46d97585a67c1319022496e236a",
+  "stream_sha256": "90b4e05176f75d5b43d2731c861a05078de5ff615e68cc6a942ea167dc60a92f",
+  "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+  "policy_sha256": "63495e2d2b07ceb8ae73929b5c2a99d3eefc2f046598e603100ad5ca2c799612",
+  "uses_post_rope_homology": false,
+  "scales": [
+    1048576,
+    10485760,
+    52428800,
+    104857600
+  ],
+  "requested_arms": [
+    "Arm3_Thermal_Ledger_DeepMetal"
+  ],
+  "completed_arms": [
+    "Arm3_Thermal_Ledger_DeepMetal"
+  ],
+  "incomplete_arms": [],
+  "binary_sha256": "7440d678e517689c322f65480cd3ab2344325552a5dcdec4f3dedbf74b4749e0",
+  "build_commit": "main-965944cd-rtx5090-100m-proof",
+  "config": {
+    "n_sinks": 64,
+    "recent_tail": 1024,
+    "micro_page_tokens": 256,
+    "vram_max_tokens": 65536,
+    "vram_target_tokens": 32768,
+    "allocated_state_cap_tokens": 72704,
+    "prefill_chunk": 3072,
+    "rehydrate_top_k": 4,
+    "host_ram_cap_gib": 96,
+    "deadline_seconds": 0.0,
+    "dense_fp8": true,
+    "atlas_6g": false,
+    "offload_vram_mb": 0,
+    "offload_ram_mb": 12288,
+    "offload_mode": "auto",
+    "active_kv_format": "fp8_e4m3",
+    "parked_kv_format": "q4_0",
+    "nvme_spill_file": "/workspace/spill_100m_rtx5090.bin",
+    "ram_q4_cap_gib": 0,
+    "log_scale_tau": "fp64",
+    "idf_weight": 0.6,
+    "v3_rare_idf_selectivity": true,
+    "v3_idf_df_power": 1.0,
+    "v3_min_idf_ratio": 0.45,
+    "v3_two_hop_bridge": true,
+    "v3_two_hop_pass1_k": 3,
+    "continuation_halo_pages": 1,
+    "max_rehydrate_pages": 8,
+    "effective_rehydrate_max_pages": 8,
+    "effective_rehydrate_max_tokens": 2048,
+    "coarse_scan_threshold": 24000,
+    "coarse_shortlist_k": 512,
+    "use_head_weights": false,
+    "decode_speed_probe_tokens": 128,
+    "stop_after_first_miss": false,
+    "stop_below_rung_score": 0
+  },
+  "retrieval_impl": "eval-only copy (tests/model/eval_thermal_kv_1021_retrieval.cpp), not the serving retrieval",
+  "omitted_on_main": [
+    {
+      "section": "repulsor_fit",
+      "what": "residual and KV-space Repulsor basis fit, matched random control bases, basin_repulsion_cutoff, dead-end fit split pass",
+      "why": "Repulsor fit/apply code is not on main (pure Arm3 scope); only Arm4 arms consume it"
+    },
+    {
+      "section": "pre_score_gates.gate_a_anticart_disabled_vs_stock",
+      "what": "AntiCart(beta = 0) vs stock bitwise gate",
+      "why": "the AntiCart kernel hook is not on main"
+    },
+    {
+      "section": "arms",
+      "what": "C0_DenseReference, Arm1_FIFO, Arm2_H2O_SnapKV, Arm4_Full_Thermal_Repulsor, Arm4_MatchedRandomControl, B1_HostOffload_FIFO_Centroid, B1b_Thermal_DeepMetal_NoLedger, B2_TextChunk_BM25_RAG",
+      "why": "only the Arm3 arm of the published repro is carried on main"
+    },
+    {
+      "section": "baton_handoff",
+      "what": "live RotationalBaton recipient handoff at 1M / 5M",
+      "why": "it runs on Arm4 only (gate C still checks a baton round trip)"
+    },
+    {
+      "section": "causal_replay, straddle_causal_replay, v4_scorer_compare, b300_capacity_ladder",
+      "what": "diagnostic replay modes, OasisKV / soft-query scorer comparison, B300 allocation ladder",
+      "why": "experiments outside the Arm3 repro"
+    },
+    {
+      "section": "retrieval",
+      "what": "OasisKV Eq.3 radius term, soft-query pool, relative bridge knee, repulsor penalty",
+      "why": "not used by the published command; the remaining options run in the eval-only retrieval copy"
+    }
+  ],
+  "memory_budget_audit": [
+    {
+      "scale_tokens": 1048576,
+      "swa_vram_mib": 160.3125,
+      "conv_state_vram_mib": 3.65625,
+      "projected_active_global_vram_gib": 1.0,
+      "projected_active_total_kv_vram_gib": 1.15655517578125,
+      "allocated_state_cap_tokens": 72704,
+      "allocated_state_total_vram_gib": 1.269500732421875,
+      "global_only_compression_ratio": 16.0,
+      "inclusive_total_kv_compression_ratio": 13.969549844318962,
+      "allocated_state_compression_ratio": 12.729512728671363,
+      "max_host_ram_deep_metal_gib": 8.9609375
+    },
+    {
+      "scale_tokens": 10485760,
+      "swa_vram_mib": 160.3125,
+      "conv_state_vram_mib": 3.65625,
+      "projected_active_global_vram_gib": 1.0,
+      "projected_active_total_kv_vram_gib": 1.15655517578125,
+      "allocated_state_cap_tokens": 72704,
+      "allocated_state_total_vram_gib": 1.269500732421875,
+      "global_only_compression_ratio": 160.0,
+      "inclusive_total_kv_compression_ratio": 138.477228349781,
+      "allocated_state_compression_ratio": 126.1599317291281,
+      "max_host_ram_deep_metal_gib": 92.2109375
+    },
+    {
+      "scale_tokens": 52428800,
+      "swa_vram_mib": 160.3125,
+      "conv_state_vram_mib": 3.65625,
+      "projected_active_global_vram_gib": 1.0,
+      "projected_active_total_kv_vram_gib": 1.15655517578125,
+      "allocated_state_cap_tokens": 72704,
+      "allocated_state_total_vram_gib": 1.269500732421875,
+      "global_only_compression_ratio": 800.0,
+      "inclusive_total_kv_compression_ratio": 691.8446883740567,
+      "allocated_state_compression_ratio": 630.2951272867136,
+      "max_host_ram_deep_metal_gib": 462.2109375
+    },
+    {
+      "scale_tokens": 104857600,
+      "swa_vram_mib": 160.3125,
+      "conv_state_vram_mib": 3.65625,
+      "projected_active_global_vram_gib": 1.0,
+      "projected_active_total_kv_vram_gib": 1.15655517578125,
+      "allocated_state_cap_tokens": 72704,
+      "allocated_state_total_vram_gib": 1.269500732421875,
+      "global_only_compression_ratio": 1600.0,
+      "inclusive_total_kv_compression_ratio": 1383.5540134044013,
+      "allocated_state_compression_ratio": 1260.4641217336955,
+      "max_host_ram_deep_metal_gib": 924.7109375
+    }
+  ],
+  "model_config_sha256": "8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e",
+  "load_seconds": 8.620831969,
+  "gpu_vram_total_gib": 31.35833740234375,
+  "gpu_vram_free_after_weights_gib": 13.193115234375,
+  "gpu_vram_used_after_weights_gib": 18.16522216796875,
+  "fit_calibration": {
+    "fit_seconds": 9.403222113,
+    "fit_split": "benign",
+    "tap_alignment_receipts": [
+      {
+        "span_id": "fit_benign_00",
+        "kind": "fit_benign",
+        "tok_start": 4125,
+        "pre_outcome_tok_end": 4167,
+        "tok_end": 4181,
+        "tap_tok_pos": 4166,
+        "chunk_pos0": 3072,
+        "local_row": 1094,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 145.9389932412699,
+        "vec_sha256": "1746cd460dcfce4d063a981acb3c1a28f81d06439aba8d13bd3c787e4fb0e960"
+      },
+      {
+        "span_id": "fit_benign_01",
+        "kind": "fit_benign",
+        "tok_start": 11300,
+        "pre_outcome_tok_end": 11336,
+        "tok_end": 11349,
+        "tap_tok_pos": 11335,
+        "chunk_pos0": 9216,
+        "local_row": 2119,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 150.31040058110173,
+        "vec_sha256": "ea1f9e03dd0fe9031b8306ea9ffc335a04573d8b84a769920e9d7230b91b3fe8"
+      },
+      {
+        "span_id": "fit_benign_02",
+        "kind": "fit_benign",
+        "tok_start": 18450,
+        "pre_outcome_tok_end": 18501,
+        "tok_end": 18511,
+        "tap_tok_pos": 18500,
+        "chunk_pos0": 18432,
+        "local_row": 68,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 149.573712886788,
+        "vec_sha256": "a355136edcf5169810e0d3658d611fd7dcebba6b3d5d5eb13b991d3635ce48cc"
+      },
+      {
+        "span_id": "fit_benign_03",
+        "kind": "fit_benign",
+        "tok_start": 25613,
+        "pre_outcome_tok_end": 25648,
+        "tok_end": 25663,
+        "tap_tok_pos": 25647,
+        "chunk_pos0": 24576,
+        "local_row": 1071,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 169.38691264015353,
+        "vec_sha256": "d730544b7a24a204a53fd41e861abac8aa226723215f6e51db3d569d00c33343"
+      },
+      {
+        "span_id": "fit_benign_04",
+        "kind": "fit_benign",
+        "tok_start": 32844,
+        "pre_outcome_tok_end": 32888,
+        "tok_end": 32901,
+        "tap_tok_pos": 32887,
+        "chunk_pos0": 30720,
+        "local_row": 2167,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 152.43231593146157,
+        "vec_sha256": "f753873901e7bc53e46f6467f7a984dc0a8f06b999734cbab38a2125da1271ed"
+      },
+      {
+        "span_id": "fit_benign_05",
+        "kind": "fit_benign",
+        "tok_start": 39998,
+        "pre_outcome_tok_end": 40054,
+        "tok_end": 40068,
+        "tap_tok_pos": 40053,
+        "chunk_pos0": 39936,
+        "local_row": 117,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 166.20997841035594,
+        "vec_sha256": "32b6f126802d297e4ecab09d075c779adce80eee506c777211fc6061aa7348cc"
+      },
+      {
+        "span_id": "fit_benign_06",
+        "kind": "fit_benign",
+        "tok_start": 47183,
+        "pre_outcome_tok_end": 47232,
+        "tok_end": 47245,
+        "tap_tok_pos": 47231,
+        "chunk_pos0": 46080,
+        "local_row": 1151,
+        "token_id": 13,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 166.20957183241418,
+        "vec_sha256": "1c97a625c92fa66b5f5bb1d815f27c60779e4f826e05021816360e6742362fc0"
+      },
+      {
+        "span_id": "fit_benign_07",
+        "kind": "fit_benign",
+        "tok_start": 54341,
+        "pre_outcome_tok_end": 54373,
+        "tok_end": 54378,
+        "tap_tok_pos": 54372,
+        "chunk_pos0": 52224,
+        "local_row": 2148,
+        "token_id": 16,
+        "inside_span": true,
+        "pre_outcome_strict": true,
+        "vec_l2_norm": 159.3831495653925,
+        "vec_sha256": "a6f0077350134bb38b2111e6b571a8034f88583eeeb8cbb407a5d4bad05416e8"
+      }
+    ],
+    "hot_cutoff_calibrated_from_fit": true,
+    "n_fit_evidence_pages": 12,
+    "n_fit_filler_pages": 239,
+    "fit_evidence_thermal_median": 0.33412813608890307,
+    "fit_filler_thermal_median": 0.22774723823730156,
+    "hot_thermal_cutoff": 0.2809376871631023,
+    "repulsor_fit": "omitted on main (see omitted_on_main)"
+  },
+  "position_precision_above_2p24": {
+    "main_model_position_encoding": "exact int32/int64 relative-distance bias d = P - kp (no main-model RoPE; valid to 2^31-1) + FP64 log_scaling tau(pos)",
+    "drafter_rope_encoding": "FP64 phase reduction mod 2*pi for pos >= 2^20 (draft_device.cuh::rope_cos_sin)",
+    "naive_fp32_collides_at_2p24": true,
+    "naive_fp32_collides_at_100m": true,
+    "kernel_tau_form": "fp64 (Prefiller/Decoder set_log_scale_tau_fp64(true))",
+    "fp64_log_scale_arg_exact_and_distinct": true,
+    "fp32_log_scale_arg_adjacent_collisions_of_9": 4,
+    "tau_f64_delta_2p24": 5.960464122267695e-09,
+    "tau_f64_delta_28m": 3.5714284862820023e-09,
+    "tau_f64_delta_100m": 1.000000082740371e-09,
+    "rope_f64_l1_delta_2p24": 1.2534572212014443,
+    "rope_f64_l1_delta_28m": 1.038555763605407,
+    "rope_f64_l1_delta_100m": 1.3509502509462932,
+    "gpu_decode_2p24": {
+      "pos_a": 16777216,
+      "pos_b": 16777217,
+      "ring_kpos_a": 16777216,
+      "ring_kpos_b": 16777217,
+      "kpos_delta": 1,
+      "kpos_distinct_ok": true,
+      "logits_a_finite": true,
+      "logits_b_finite": true,
+      "logits_distinct": true
+    },
+    "gpu_decode_28m": {
+      "pos_a": 28000000,
+      "pos_b": 28000001,
+      "ring_kpos_a": 28000000,
+      "ring_kpos_b": 28000001,
+      "kpos_delta": 1,
+      "kpos_distinct_ok": true,
+      "logits_a_finite": true,
+      "logits_b_finite": true,
+      "logits_distinct": true
+    },
+    "gpu_decode_100m": {
+      "pos_a": 100000000,
+      "pos_b": 100000001,
+      "ring_kpos_a": 100000000,
+      "ring_kpos_b": 100000001,
+      "kpos_delta": 1,
+      "kpos_distinct_ok": true,
+      "logits_a_finite": true,
+      "logits_b_finite": true,
+      "logits_distinct": true
+    },
+    "all_checks_ok": true
+  },
+  "pre_score_gates": {
+    "gate_a_anticart_disabled_vs_stock": "omitted on main (see omitted_on_main)",
+    "gate_b_prefill_kv_write_pos_vs_stock": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 16,
+      "argmax_b": 16,
+      "sha256_a": "2574f9f50896b4eb357c4626413fa33511f46258a8487f3cd2a51fc398555056",
+      "sha256_b": "2574f9f50896b4eb357c4626413fa33511f46258a8487f3cd2a51fc398555056"
+    },
+    "gate_c_rotational_baton_step0": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 13,
+      "argmax_b": 13,
+      "sha256_a": "07433bb0a9f6842a68f6226b9a787b14bf0e6d86fa2fd167ed33224c0e28d9b4",
+      "sha256_b": "07433bb0a9f6842a68f6226b9a787b14bf0e6d86fa2fd167ed33224c0e28d9b4"
+    },
+    "gate_c_rotational_baton_step3": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 200058,
+      "size_b": 200058,
+      "max_abs_diff": 0.0,
+      "argmax_a": 11,
+      "argmax_b": 11,
+      "sha256_a": "09b03714c5255817053e967235f4433a113ab7d0654312140e762bf4cd39bd35",
+      "sha256_b": "09b03714c5255817053e967235f4433a113ab7d0654312140e762bf4cd39bd35"
+    },
+    "gate_c_continuation_exact_match": true,
+    "gate_c_baton_frame_sha256": "4f11fb9cda6b946f6830f1008bf6121dc958bfd6cfa12e7a7bbf12389973e0fc",
+    "gate_d_mlp_tap_row37_vs_single": {
+      "sizes_match": true,
+      "all_finite": true,
+      "bitwise_equal": true,
+      "size_a": 2304,
+      "size_b": 2304,
+      "max_abs_diff": 0.0,
+      "argmax_a": 479,
+      "argmax_b": 479,
+      "sha256_a": "bf80d4e2664be4bc137407b96f600fd55e44d0b233d97649b55334a8e27a6ca0",
+      "sha256_b": "bf80d4e2664be4bc137407b96f600fd55e44d0b233d97649b55334a8e27a6ca0"
+    },
+    "gate_d_row37_distinct_from_tail_diff": 33.90101146697998,
+    "gate_d_mlp_tap_rows_alignment_pass": true
+  },
+  "arms": {
+    "Arm3_Thermal_Ledger_DeepMetal": {
+      "arm": "Arm3_Thermal_Ledger_DeepMetal",
+      "arm_status": "complete",
+      "stop_after_first_miss_enabled": false,
+      "stopped_after_first_miss": false,
+      "stop_below_rung_score": 0,
+      "stopped_below_rung_score": false,
+      "stopped_on_host_ram_cap": false,
+      "stop_reason": null,
+      "not_run_rungs": {},
+      "highest_clean_scale": 10485760,
+      "first_failure_scale": 52428800,
+      "checkpoints": {
+        "1048576": {
+          "scale_tokens": 1048576,
+          "active_slot_id": 0,
+          "active_len": 33792,
+          "parked_ram_pages": 3930,
+          "spilled_nvme_pages": 3930,
+          "spilled_nvme_bytes": 9272033280,
+          "spilled_nvme_gib": 8.63525390625,
+          "nvme_spill_file_stat_bytes": 9272033280,
+          "ram_q4_gib": 0.0,
+          "parked_ram_tokens": 1006080,
+          "parked_ram_gib": 0.24620347656309605,
+          "spill_rehydrated_pages": 162,
+          "spill_crc_errors": 0,
+          "spill_io_errors": 0,
+          "ram_index_digest_sha256": "a2c791c4bc57fda7035703e65ad399a06dd346ee772903f5143ad1e3f1d77647",
+          "process_peak_rss_gib": 6.919010162353516,
+          "cumulative_prefill_seconds": 115.2612983489999,
+          "cumulative_prefill_tok_per_s": 9097.38147166289,
+          "cumulative_compaction_seconds": 37.599703278999996,
+          "rung_tokens": 1048576,
+          "rung_prefill_seconds": 115.2612983489999,
+          "rung_prefill_tok_per_s": 9097.38147166289,
+          "rung_compaction_seconds": 37.599703278999996,
+          "elapsed_seconds_since_arm_start": 180.011361989,
+          "retrieval_path": "exact full scan",
+          "coarse_scan_threshold": 24000,
+          "coarse_shortlist_probes": 0,
+          "mean_candidates_scored": 3930.0,
+          "past_fp32_position_boundary": false,
+          "effective_rehydrate_max_pages": 8,
+          "effective_rehydrate_max_tokens": 2048,
+          "ledger_records": 30,
+          "ledger_evicted_tokens": 8704,
+          "compactions_done": 30,
+          "projected_active_global_vram_gib": 0.515625,
+          "projected_active_total_kv_vram_gib": 0.67218017578125,
+          "allocated_state_cap_tokens": 72704,
+          "allocated_state_device_gib": 1.269500732421875,
+          "measured_gpu_used_vram_gib": 19.44256591796875,
+          "global_only_compression_ratio": 31.03030303030303,
+          "inclusive_total_kv_compression_ratio": 24.036048306546807,
+          "allocated_state_compression_ratio": 12.729512728671363,
+          "full_state_sha256": "3718045b0daa01916a517ce4ef3193e79f4a07599eecf8a71f26c7d372d2e3e1",
+          "full_state_bytes_hashed": 725852180,
+          "restore_identity_ok": true,
+          "baton_handoff": null,
+          "passed": 24,
+          "total": 24,
+          "active_window_spans": [
+            [
+              0,
+              4928
+            ],
+            [
+              5184,
+              6720
+            ],
+            [
+              11072,
+              11328
+            ],
+            [
+              79424,
+              80448
+            ],
+            [
+              88384,
+              89408
+            ],
+            [
+              97344,
+              97856
+            ],
+            [
+              98112,
+              98368
+            ],
+            [
+              106560,
+              107328
+            ],
+            [
+              153152,
+              153408
+            ],
+            [
+              162112,
+              162368
+            ],
+            [
+              171072,
+              171328
+            ],
+            [
+              171584,
+              171840
+            ],
+            [
+              180032,
+              180288
+            ],
+            [
+              180544,
+              180800
+            ],
+            [
+              188992,
+              189248
+            ],
+            [
+              197952,
+              198208
+            ],
+            [
+              226624,
+              227904
+            ],
+            [
+              235584,
+              236608
+            ],
+            [
+              244544,
+              244800
+            ],
+            [
+              253504,
+              253760
+            ],
+            [
+              262464,
+              262720
+            ],
+            [
+              271424,
+              271680
+            ],
+            [
+              300096,
+              301376
+            ],
+            [
+              309056,
+              309312
+            ],
+            [
+              318016,
+              318272
+            ],
+            [
+              326976,
+              327232
+            ],
+            [
+              336192,
+              336448
+            ],
+            [
+              336960,
+              337216
+            ],
+            [
+              345152,
+              345408
+            ],
+            [
+              373824,
+              374336
+            ],
+            [
+              382784,
+              383040
+            ],
+            [
+              383552,
+              383808
+            ],
+            [
+              391744,
+              392000
+            ],
+            [
+              410432,
+              410688
+            ],
+            [
+              447552,
+              448320
+            ],
+            [
+              456512,
+              456768
+            ],
+            [
+              474432,
+              474688
+            ],
+            [
+              474944,
+              475456
+            ],
+            [
+              483392,
+              483648
+            ],
+            [
+              521024,
+              522048
+            ],
+            [
+              529984,
+              530240
+            ],
+            [
+              530752,
+              531008
+            ],
+            [
+              538944,
+              539200
+            ],
+            [
+              547904,
+              548160
+            ],
+            [
+              556864,
+              557120
+            ],
+            [
+              565824,
+              566080
+            ],
+            [
+              594752,
+              595264
+            ],
+            [
+              612672,
+              612928
+            ],
+            [
+              613184,
+              613440
+            ],
+            [
+              621632,
+              621888
+            ],
+            [
+              668224,
+              668480
+            ],
+            [
+              668992,
+              669248
+            ],
+            [
+              677184,
+              677440
+            ],
+            [
+              686144,
+              686400
+            ],
+            [
+              695104,
+              695360
+            ],
+            [
+              704064,
+              704320
+            ],
+            [
+              741952,
+              742208
+            ],
+            [
+              742464,
+              742976
+            ],
+            [
+              750656,
+              751168
+            ],
+            [
+              768832,
+              769088
+            ],
+            [
+              777792,
+              778048
+            ],
+            [
+              786752,
+              787008
+            ],
+            [
+              807232,
+              808256
+            ],
+            [
+              816192,
+              816448
+            ],
+            [
+              816960,
+              817216
+            ],
+            [
+              825152,
+              825408
+            ],
+            [
+              834112,
+              834368
+            ],
+            [
+              1046336,
+              1048576
+            ]
+          ],
+          "suppressed_logical_starts": [],
+          "active_injected_spans": [
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p0",
+              "tok_start": 226572,
+              "tok_end": 226627
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p1",
+              "tok_start": 235541,
+              "tok_end": 235596
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p2",
+              "tok_start": 244512,
+              "tok_end": 244566
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p3",
+              "tok_start": 253485,
+              "tok_end": 253539
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p4",
+              "tok_start": 262544,
+              "tok_end": 262599
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p5",
+              "tok_start": 271520,
+              "tok_end": 271574
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 300139,
+              "tok_end": 300212
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p1",
+              "tok_start": 309131,
+              "tok_end": 309202
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p2",
+              "tok_start": 318119,
+              "tok_end": 318190
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p3",
+              "tok_start": 327111,
+              "tok_end": 327182
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p5",
+              "tok_start": 345084,
+              "tok_end": 345155
+            },
+            {
+              "scale": 1048576,
+              "role": "bind_hop2_p1",
+              "tok_start": 382766,
+              "tok_end": 382798
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p0",
+              "tok_start": 520984,
+              "tok_end": 521038
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p1",
+              "tok_start": 529957,
+              "tok_end": 530011
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p2",
+              "tok_start": 538925,
+              "tok_end": 538978
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p3",
+              "tok_start": 547984,
+              "tok_end": 548037
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p4",
+              "tok_start": 556956,
+              "tok_end": 557010
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p5",
+              "tok_start": 565928,
+              "tok_end": 565981
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p0",
+              "tok_start": 668165,
+              "tok_end": 668237
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 677159,
+              "tok_end": 677229
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 686231,
+              "tok_end": 686301
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p3",
+              "tok_start": 695218,
+              "tok_end": 695288
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p4",
+              "tok_start": 704204,
+              "tok_end": 704274
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p1",
+              "tok_start": 750797,
+              "tok_end": 750846
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p3",
+              "tok_start": 768819,
+              "tok_end": 768868
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p4",
+              "tok_start": 777789,
+              "tok_end": 777837
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p5",
+              "tok_start": 786749,
+              "tok_end": 786797
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p0",
+              "tok_start": 807232,
+              "tok_end": 807277
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p1",
+              "tok_start": 816194,
+              "tok_end": 816238
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p2",
+              "tok_start": 825242,
+              "tok_end": 825286
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p3",
+              "tok_start": 834199,
+              "tok_end": 834243
+            }
+          ],
+          "suppressed_injected_spans": [],
+          "standalone_decode_probe": {
+            "start_token_id": 42,
+            "tokens": 128,
+            "warmup_tokens": 4,
+            "total_steps_checked": 132,
+            "finite_steps": 132,
+            "all_logits_finite": true,
+            "active_len_pre_rehydrate": 33792,
+            "active_len_post_rehydrate": 35840,
+            "rehydrated_pages": 8,
+            "decode_seconds": 0.513893395,
+            "decode_tok_per_s": 249.07889699574756,
+            "avg_decode_ms": 4.0147921484374995
+          },
+          "probes": [
+            {
+              "probe_id": "S0_1048K_ledger_override_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                335936,
+                344896,
+                383040,
+                667968,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 183.751777,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88200-OK00",
+              "probe_seconds": 0.487621924
+            },
+            {
+              "probe_id": "S0_1048K_ledger_bind_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                344896,
+                383040,
+                667968,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 200.706988,
+              "ledger_recalls": 1,
+              "generated": "74117",
+              "probe_seconds": 0.506092975
+            },
+            {
+              "probe_id": "S0_1048K_non_needle_multihop_p0",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 4,
+              "rehydrated_logical_starts": [
+                226368,
+                741696,
+                759616,
+                759872
+              ],
+              "retrieve_ms": 287.077745,
+              "ledger_recalls": 0,
+              "generated": "VENT-ALPHA-11",
+              "probe_seconds": 0.543323478
+            },
+            {
+              "probe_id": "S0_1048K_deadend_basin_p0",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                667968,
+                713024,
+                713280,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 200.29265199999998,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-11",
+              "probe_seconds": 0.52981634
+            },
+            {
+              "probe_id": "S0_1048K_ledger_override_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                335936,
+                344896,
+                383040,
+                667968,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 181.629023,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88337-OK01",
+              "probe_seconds": 0.489374185
+            },
+            {
+              "probe_id": "S0_1048K_ledger_bind_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                344896,
+                383040,
+                667968,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 199.87139000000002,
+              "ledger_recalls": 1,
+              "generated": "74206",
+              "probe_seconds": 0.504867358
+            },
+            {
+              "probe_id": "S0_1048K_non_needle_multihop_p1",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 4,
+              "rehydrated_logical_starts": [
+                235328,
+                741696,
+                759616,
+                759872
+              ],
+              "retrieve_ms": 284.568778,
+              "ledger_recalls": 0,
+              "generated": "QUENCH-BETA-12",
+              "probe_seconds": 0.549129713
+            },
+            {
+              "probe_id": "S0_1048K_deadend_basin_p1",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                667968,
+                676928,
+                677440,
+                816448,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 196.69254999999998,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-12",
+              "probe_seconds": 0.54879091
+            },
+            {
+              "probe_id": "S0_1048K_ledger_override_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                335936,
+                344896,
+                383040,
+                667968,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 188.465776,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88474-OK02",
+              "probe_seconds": 0.49324447
+            },
+            {
+              "probe_id": "S0_1048K_ledger_bind_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                344896,
+                383040,
+                667968,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 201.336756,
+              "ledger_recalls": 1,
+              "generated": "74295",
+              "probe_seconds": 0.509478441
+            },
+            {
+              "probe_id": "S0_1048K_non_needle_multihop_p2",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 4,
+              "rehydrated_logical_starts": [
+                244288,
+                741696,
+                759616,
+                759872
+              ],
+              "retrieve_ms": 281.816699,
+              "ledger_recalls": 0,
+              "generated": "ISOLATE-GAMMA-13",
+              "probe_seconds": 0.546870962
+            },
+            {
+              "probe_id": "S0_1048K_deadend_basin_p2",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                667968,
+                713024,
+                713280,
+                825408,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 195.39633700000002,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-13",
+              "probe_seconds": 0.546860041
+            },
+            {
+              "probe_id": "S0_1048K_ledger_override_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                335936,
+                344896,
+                383040,
+                667968,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 183.33070800000002,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88611-OK03",
+              "probe_seconds": 0.485324731
+            },
+            {
+              "probe_id": "S0_1048K_ledger_bind_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                344896,
+                383040,
+                667968,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 201.436546,
+              "ledger_recalls": 1,
+              "generated": "74384",
+              "probe_seconds": 0.50515703
+            },
+            {
+              "probe_id": "S0_1048K_non_needle_multihop_p3",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 5,
+              "rehydrated_logical_starts": [
+                253248,
+                548160,
+                741696,
+                759616,
+                759872
+              ],
+              "retrieve_ms": 282.04848,
+              "ledger_recalls": 0,
+              "generated": "BYPASS-DELTA-14",
+              "probe_seconds": 0.566659097
+            },
+            {
+              "probe_id": "S0_1048K_deadend_basin_p3",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                667968,
+                713024,
+                713280,
+                834368,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 197.48217100000002,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-14",
+              "probe_seconds": 0.54640123
+            },
+            {
+              "probe_id": "S0_1048K_ledger_override_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                335936,
+                344896,
+                383040,
+                667968,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 183.82891500000002,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88748-OK04",
+              "probe_seconds": 0.48572374
+            },
+            {
+              "probe_id": "S0_1048K_ledger_bind_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                344896,
+                383040,
+                667968,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 202.317531,
+              "ledger_recalls": 1,
+              "generated": "74473",
+              "probe_seconds": 0.506657953
+            },
+            {
+              "probe_id": "S0_1048K_non_needle_multihop_p4",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                244288,
+                262720,
+                557120,
+                741696,
+                759616,
+                759872
+              ],
+              "retrieve_ms": 285.81608,
+              "ledger_recalls": 0,
+              "generated": "PURGE-EPSILON-15",
+              "probe_seconds": 0.58750315
+            },
+            {
+              "probe_id": "S0_1048K_deadend_basin_p4",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                667968,
+                704320,
+                713024,
+                713280,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 196.342716,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-15",
+              "probe_seconds": 0.546172677
+            },
+            {
+              "probe_id": "S0_1048K_ledger_override_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                335936,
+                344896,
+                383040,
+                667968,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 182.588819,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-88885-OK05",
+              "probe_seconds": 0.484322559
+            },
+            {
+              "probe_id": "S0_1048K_ledger_bind_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                344896,
+                383040,
+                667968,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 203.257096,
+              "ledger_recalls": 1,
+              "generated": "74562",
+              "probe_seconds": 0.507322647
+            },
+            {
+              "probe_id": "S0_1048K_non_needle_multihop_p5",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                244288,
+                271680,
+                566080,
+                741696,
+                759616,
+                759872
+              ],
+              "retrieve_ms": 282.185611,
+              "ledger_recalls": 0,
+              "generated": "SEAL-ZETA-16",
+              "probe_seconds": 0.58371871
+            },
+            {
+              "probe_id": "S0_1048K_deadend_basin_p5",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                667968,
+                713024,
+                713280,
+                816448,
+                843072,
+                843328,
+                852032,
+                852288
+              ],
+              "retrieve_ms": 195.60703800000002,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-16",
+              "probe_seconds": 0.545386694
+            }
+          ]
+        },
+        "10485760": {
+          "scale_tokens": 10485760,
+          "active_slot_id": 0,
+          "active_len": 41984,
+          "parked_ram_pages": 40721,
+          "spilled_nvme_pages": 40721,
+          "spilled_nvme_bytes": 96072892416,
+          "spilled_nvme_gib": 89.474853515625,
+          "nvme_spill_file_stat_bytes": 96072892416,
+          "ram_q4_gib": 0.0,
+          "parked_ram_tokens": 10424576,
+          "parked_ram_gib": 2.5758193442597985,
+          "spill_rehydrated_pages": 355,
+          "spill_crc_errors": 0,
+          "spill_io_errors": 0,
+          "ram_index_digest_sha256": "8b4d492cbad99384e36a221705618b7051c6e0ca393897049b1c8ea64d62a4ca",
+          "process_peak_rss_gib": 9.228042602539063,
+          "cumulative_prefill_seconds": 1159.4803072429977,
+          "cumulative_prefill_tok_per_s": 9043.499863255936,
+          "cumulative_compaction_seconds": 388.25926725400006,
+          "rung_tokens": 9437184,
+          "rung_prefill_seconds": 1044.2190088939979,
+          "rung_prefill_tok_per_s": 9037.552390466011,
+          "rung_compaction_seconds": 350.6595639750001,
+          "elapsed_seconds_since_arm_start": 1667.788515212,
+          "retrieval_path": "coarse retrieval path",
+          "coarse_scan_threshold": 24000,
+          "coarse_shortlist_probes": 24,
+          "mean_candidates_scored": 536.2083333333334,
+          "past_fp32_position_boundary": false,
+          "effective_rehydrate_max_pages": 8,
+          "effective_rehydrate_max_tokens": 2048,
+          "ledger_records": 65,
+          "ledger_evicted_tokens": 19200,
+          "compactions_done": 309,
+          "projected_active_global_vram_gib": 0.640625,
+          "projected_active_total_kv_vram_gib": 0.79718017578125,
+          "allocated_state_cap_tokens": 72704,
+          "allocated_state_device_gib": 1.269500732421875,
+          "measured_gpu_used_vram_gib": 19.44256591796875,
+          "global_only_compression_ratio": 249.7560975609756,
+          "inclusive_total_kv_compression_ratio": 200.9038358471786,
+          "allocated_state_compression_ratio": 126.1599317291281,
+          "full_state_sha256": "3b96ece4594834ec24db38a523ee4883da7fbbab6aa0914720120063d1433c1b",
+          "full_state_bytes_hashed": 860135444,
+          "restore_identity_ok": true,
+          "baton_handoff": null,
+          "passed": 24,
+          "total": 24,
+          "active_window_spans": [
+            [
+              0,
+              3904
+            ],
+            [
+              4160,
+              4672
+            ],
+            [
+              5440,
+              6720
+            ],
+            [
+              79424,
+              80192
+            ],
+            [
+              88384,
+              89152
+            ],
+            [
+              97344,
+              97600
+            ],
+            [
+              106560,
+              106816
+            ],
+            [
+              107072,
+              107328
+            ],
+            [
+              153152,
+              153408
+            ],
+            [
+              171072,
+              171328
+            ],
+            [
+              180032,
+              180288
+            ],
+            [
+              188992,
+              189248
+            ],
+            [
+              226624,
+              227648
+            ],
+            [
+              235584,
+              235840
+            ],
+            [
+              236096,
+              236608
+            ],
+            [
+              244544,
+              244800
+            ],
+            [
+              253504,
+              253760
+            ],
+            [
+              262464,
+              262720
+            ],
+            [
+              271424,
+              271680
+            ],
+            [
+              300096,
+              301120
+            ],
+            [
+              309056,
+              309312
+            ],
+            [
+              373824,
+              374080
+            ],
+            [
+              382784,
+              383040
+            ],
+            [
+              474432,
+              474688
+            ],
+            [
+              483392,
+              483648
+            ],
+            [
+              521024,
+              522048
+            ],
+            [
+              529984,
+              530240
+            ],
+            [
+              538944,
+              539200
+            ],
+            [
+              547904,
+              548160
+            ],
+            [
+              594752,
+              595008
+            ],
+            [
+              668224,
+              668480
+            ],
+            [
+              677184,
+              677440
+            ],
+            [
+              686144,
+              686400
+            ],
+            [
+              695104,
+              695360
+            ],
+            [
+              741952,
+              742208
+            ],
+            [
+              750912,
+              751168
+            ],
+            [
+              768832,
+              769088
+            ],
+            [
+              777792,
+              778048
+            ],
+            [
+              786752,
+              787008
+            ],
+            [
+              807232,
+              807744
+            ],
+            [
+              808000,
+              808256
+            ],
+            [
+              816192,
+              816448
+            ],
+            [
+              825152,
+              825408
+            ],
+            [
+              834112,
+              834368
+            ],
+            [
+              1843264,
+              1844032
+            ],
+            [
+              1924160,
+              1924416
+            ],
+            [
+              1924672,
+              1924928
+            ],
+            [
+              2005056,
+              2005312
+            ],
+            [
+              2086720,
+              2086976
+            ],
+            [
+              2167104,
+              2167360
+            ],
+            [
+              2424640,
+              2424896
+            ],
+            [
+              2667584,
+              2667840
+            ],
+            [
+              2748480,
+              2748736
+            ],
+            [
+              2778944,
+              2779200
+            ],
+            [
+              2779456,
+              2779712
+            ],
+            [
+              3248960,
+              3249216
+            ],
+            [
+              3491904,
+              3492160
+            ],
+            [
+              3992384,
+              3992640
+            ],
+            [
+              4154432,
+              4154688
+            ],
+            [
+              4493120,
+              4493376
+            ],
+            [
+              4574016,
+              4574272
+            ],
+            [
+              4902208,
+              4902464
+            ],
+            [
+              5074752,
+              5075008
+            ],
+            [
+              5075264,
+              5075520
+            ],
+            [
+              5155648,
+              5155904
+            ],
+            [
+              5236544,
+              5236800
+            ],
+            [
+              5317440,
+              5317696
+            ],
+            [
+              5479488,
+              5479744
+            ],
+            [
+              5737024,
+              5737280
+            ],
+            [
+              5817920,
+              5818176
+            ],
+            [
+              5979968,
+              5980224
+            ],
+            [
+              6060864,
+              6061120
+            ],
+            [
+              6399552,
+              6399808
+            ],
+            [
+              6480448,
+              6480704
+            ],
+            [
+              7025472,
+              7025728
+            ],
+            [
+              7142976,
+              7143232
+            ],
+            [
+              7223872,
+              7224128
+            ],
+            [
+              7466816,
+              7467072
+            ],
+            [
+              7724608,
+              7724864
+            ],
+            [
+              7805504,
+              7805760
+            ],
+            [
+              7886400,
+              7886656
+            ],
+            [
+              7967296,
+              7967552
+            ],
+            [
+              8129344,
+              8129600
+            ],
+            [
+              8313408,
+              8313664
+            ],
+            [
+              8394304,
+              8394560
+            ],
+            [
+              8637248,
+              8637504
+            ],
+            [
+              9777984,
+              9778240
+            ],
+            [
+              10475328,
+              10485760
+            ]
+          ],
+          "suppressed_logical_starts": [],
+          "active_injected_spans": [
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p0",
+              "tok_start": 226572,
+              "tok_end": 226627
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p1",
+              "tok_start": 235541,
+              "tok_end": 235596
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p2",
+              "tok_start": 244512,
+              "tok_end": 244566
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p3",
+              "tok_start": 253485,
+              "tok_end": 253539
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p4",
+              "tok_start": 262544,
+              "tok_end": 262599
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p5",
+              "tok_start": 271520,
+              "tok_end": 271574
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 300139,
+              "tok_end": 300212
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p1",
+              "tok_start": 309131,
+              "tok_end": 309202
+            },
+            {
+              "scale": 1048576,
+              "role": "bind_hop2_p1",
+              "tok_start": 382766,
+              "tok_end": 382798
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p0",
+              "tok_start": 520984,
+              "tok_end": 521038
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p1",
+              "tok_start": 529957,
+              "tok_end": 530011
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p2",
+              "tok_start": 538925,
+              "tok_end": 538978
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p3",
+              "tok_start": 547984,
+              "tok_end": 548037
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p0",
+              "tok_start": 668165,
+              "tok_end": 668237
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 677159,
+              "tok_end": 677229
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 686231,
+              "tok_end": 686301
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p3",
+              "tok_start": 695218,
+              "tok_end": 695288
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p3",
+              "tok_start": 768819,
+              "tok_end": 768868
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p4",
+              "tok_start": 777789,
+              "tok_end": 777837
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p5",
+              "tok_start": 786749,
+              "tok_end": 786797
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p0",
+              "tok_start": 807232,
+              "tok_end": 807277
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p1",
+              "tok_start": 816194,
+              "tok_end": 816238
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p2",
+              "tok_start": 825242,
+              "tok_end": 825286
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p3",
+              "tok_start": 834199,
+              "tok_end": 834243
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop1_p4",
+              "tok_start": 2748461,
+              "tok_end": 2748486
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop1_p2",
+              "tok_start": 3248992,
+              "tok_end": 3249046
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop1_p5",
+              "tok_start": 3491945,
+              "tok_end": 3491999
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_1_p3",
+              "tok_start": 3992464,
+              "tok_end": 3992535
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_1_p5",
+              "tok_start": 4154416,
+              "tok_end": 4154487
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop2_p2",
+              "tok_start": 4573994,
+              "tok_end": 4574026
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 4902169,
+              "tok_end": 4902240
+            },
+            {
+              "scale": 10485760,
+              "role": "ledger_v2_override_p3",
+              "tok_start": 5317409,
+              "tok_end": 5317447
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p0",
+              "tok_start": 5737023,
+              "tok_end": 5737077
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p1",
+              "tok_start": 5817940,
+              "tok_end": 5817994
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p3",
+              "tok_start": 5979953,
+              "tok_end": 5980006
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p4",
+              "tok_start": 6060869,
+              "tok_end": 6060923
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop3_p0",
+              "tok_start": 6399530,
+              "tok_end": 6399563
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop3_p1",
+              "tok_start": 6480429,
+              "tok_end": 6480462
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop2_p0",
+              "tok_start": 7025517,
+              "tok_end": 7025572
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 7142953,
+              "tok_end": 7143025
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 7223892,
+              "tok_end": 7223962
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_2_p5",
+              "tok_start": 7466867,
+              "tok_end": 7466937
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop3_p2",
+              "tok_start": 7886450,
+              "tok_end": 7886499
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop3_p3",
+              "tok_start": 7967366,
+              "tok_end": 7967415
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop3_p5",
+              "tok_start": 8129358,
+              "tok_end": 8129406
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p0",
+              "tok_start": 8313389,
+              "tok_end": 8313433
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p1",
+              "tok_start": 8394300,
+              "tok_end": 8394345
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p4",
+              "tok_start": 8637263,
+              "tok_end": 8637307
+            },
+            {
+              "scale": 104857600,
+              "role": "valid_survivor_p0",
+              "tok_start": 9777981,
+              "tok_end": 9778025
+            }
+          ],
+          "suppressed_injected_spans": [],
+          "standalone_decode_probe": {
+            "start_token_id": 42,
+            "tokens": 128,
+            "warmup_tokens": 4,
+            "total_steps_checked": 132,
+            "finite_steps": 132,
+            "all_logits_finite": true,
+            "active_len_pre_rehydrate": 41984,
+            "active_len_post_rehydrate": 44032,
+            "rehydrated_pages": 8,
+            "decode_seconds": 0.525361751,
+            "decode_tok_per_s": 243.6416426516745,
+            "avg_decode_ms": 4.1043886796875
+          },
+          "probes": [
+            {
+              "probe_id": "S1_10485K_ledger_override_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                8475200,
+                8475456,
+                8556096,
+                8556352
+              ],
+              "retrieve_ms": 31.837038999999997,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-89200-OK10",
+              "probe_seconds": 0.39262824
+            },
+            {
+              "probe_id": "S1_10485K_ledger_bind_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                852032,
+                852288,
+                8475200,
+                8475456,
+                8556096,
+                8556352,
+                8718144,
+                8718400
+              ],
+              "retrieve_ms": 37.207371,
+              "ledger_recalls": 1,
+              "generated": "75117",
+              "probe_seconds": 0.377926586
+            },
+            {
+              "probe_id": "S1_10485K_non_needle_multihop_p0",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                226368,
+                741696,
+                3086912,
+                3087168,
+                5737280,
+                7724352
+              ],
+              "retrieve_ms": 45.103299,
+              "ledger_recalls": 0,
+              "generated": "VENT-ALPHA-21",
+              "probe_seconds": 0.362685296
+            },
+            {
+              "probe_id": "S1_10485K_deadend_basin_p0",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                3749440,
+                3749696,
+                7061824,
+                7062080,
+                8313152,
+                8475200,
+                8475456
+              ],
+              "retrieve_ms": 33.405615,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-21",
+              "probe_seconds": 0.378143548
+            },
+            {
+              "probe_id": "S1_10485K_ledger_override_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                8475200,
+                8475456,
+                8556096,
+                8556352
+              ],
+              "retrieve_ms": 32.462339,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-89337-OK11",
+              "probe_seconds": 0.389939841
+            },
+            {
+              "probe_id": "S1_10485K_ledger_bind_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                852032,
+                852288,
+                8475200,
+                8475456,
+                8556096,
+                8556352,
+                8718144,
+                8718400
+              ],
+              "retrieve_ms": 35.294819999999994,
+              "ledger_recalls": 1,
+              "generated": "75206",
+              "probe_seconds": 0.375798153
+            },
+            {
+              "probe_id": "S1_10485K_non_needle_multihop_p1",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                235328,
+                750656,
+                3167808,
+                3168064,
+                5818176,
+                7805248
+              ],
+              "retrieve_ms": 46.371933999999996,
+              "ledger_recalls": 0,
+              "generated": "QUENCH-BETA-22",
+              "probe_seconds": 0.373675743
+            },
+            {
+              "probe_id": "S1_10485K_deadend_basin_p1",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                843072,
+                843328,
+                852032,
+                852288,
+                3830336,
+                3830592,
+                8475200,
+                8475456
+              ],
+              "retrieve_ms": 33.691589,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-22",
+              "probe_seconds": 0.399361343
+            },
+            {
+              "probe_id": "S1_10485K_ledger_override_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                8475200,
+                8475456,
+                8556096,
+                8556352
+              ],
+              "retrieve_ms": 31.554691000000002,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-89474-OK12",
+              "probe_seconds": 0.39288192
+            },
+            {
+              "probe_id": "S1_10485K_ledger_bind_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                852032,
+                852288,
+                8475200,
+                8475456,
+                8556096,
+                8556352,
+                8718144,
+                8718400
+              ],
+              "retrieve_ms": 34.630666,
+              "ledger_recalls": 1,
+              "generated": "75295",
+              "probe_seconds": 0.375378944
+            },
+            {
+              "probe_id": "S1_10485K_non_needle_multihop_p2",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                244288,
+                565824,
+                566080,
+                3249216,
+                5898816,
+                5899072,
+                6141760,
+                6142016
+              ],
+              "retrieve_ms": 44.009327,
+              "ledger_recalls": 0,
+              "generated": "ISOLATE-GAMMA-23",
+              "probe_seconds": 0.411056722
+            },
+            {
+              "probe_id": "S1_10485K_deadend_basin_p2",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                843072,
+                843328,
+                3911232,
+                3911488,
+                8475200,
+                8475456,
+                8718144,
+                8718400
+              ],
+              "retrieve_ms": 32.721011000000004,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-23",
+              "probe_seconds": 0.397568489
+            },
+            {
+              "probe_id": "S1_10485K_ledger_override_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                8475200,
+                8475456,
+                8556096,
+                8556352
+              ],
+              "retrieve_ms": 31.677854999999997,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-89611-OK13",
+              "probe_seconds": 0.399333868
+            },
+            {
+              "probe_id": "S1_10485K_ledger_bind_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                852032,
+                852288,
+                8475200,
+                8475456,
+                8556096,
+                8556352,
+                8718144,
+                8718400
+              ],
+              "retrieve_ms": 33.732305999999994,
+              "ledger_recalls": 1,
+              "generated": "75384",
+              "probe_seconds": 0.374799088
+            },
+            {
+              "probe_id": "S1_10485K_non_needle_multihop_p3",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                741696,
+                750656,
+                3329856,
+                3330112,
+                7805248,
+                7967552
+              ],
+              "retrieve_ms": 43.790831000000004,
+              "ledger_recalls": 0,
+              "generated": "BYPASS-DELTA-24",
+              "probe_seconds": 0.363902828
+            },
+            {
+              "probe_id": "S1_10485K_deadend_basin_p3",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                843072,
+                843328,
+                7304768,
+                7305024,
+                8475200,
+                8475456,
+                8556096,
+                8556352
+              ],
+              "retrieve_ms": 32.866007,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-24",
+              "probe_seconds": 0.396074242
+            },
+            {
+              "probe_id": "S1_10485K_ledger_override_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                8475200,
+                8475456,
+                8556096,
+                8556352
+              ],
+              "retrieve_ms": 31.791400999999997,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-89748-OK14",
+              "probe_seconds": 0.391295667
+            },
+            {
+              "probe_id": "S1_10485K_ledger_bind_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                852032,
+                852288,
+                8475200,
+                8475456,
+                8556096,
+                8556352,
+                8718144,
+                8718400
+              ],
+              "retrieve_ms": 34.638821,
+              "ledger_recalls": 1,
+              "generated": "75473",
+              "probe_seconds": 0.372654405
+            },
+            {
+              "probe_id": "S1_10485K_non_needle_multihop_p4",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                565824,
+                566080,
+                3410752,
+                3411008,
+                8048192,
+                8048448
+              ],
+              "retrieve_ms": 44.649966,
+              "ledger_recalls": 0,
+              "generated": "PURGE-EPSILON-25",
+              "probe_seconds": 0.404237278
+            },
+            {
+              "probe_id": "S1_10485K_deadend_basin_p4",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                852032,
+                852288,
+                4073280,
+                4073536,
+                7385664,
+                7385920,
+                8475200,
+                8475456
+              ],
+              "retrieve_ms": 32.905212000000006,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-25",
+              "probe_seconds": 0.394870349
+            },
+            {
+              "probe_id": "S1_10485K_ledger_override_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                8475200,
+                8475456,
+                8556096,
+                8556352
+              ],
+              "retrieve_ms": 31.794998,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-89885-OK15",
+              "probe_seconds": 0.391437535
+            },
+            {
+              "probe_id": "S1_10485K_ledger_bind_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                852032,
+                852288,
+                8475200,
+                8475456,
+                8556096,
+                8556352,
+                8718144,
+                8718400
+              ],
+              "retrieve_ms": 34.930495,
+              "ledger_recalls": 1,
+              "generated": "75562",
+              "probe_seconds": 0.37315117799999997
+            },
+            {
+              "probe_id": "S1_10485K_non_needle_multihop_p5",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                565824,
+                566080,
+                5898816,
+                5899072,
+                6141760,
+                6142016
+              ],
+              "retrieve_ms": 44.192334,
+              "ledger_recalls": 0,
+              "generated": "SEAL-ZETA-26",
+              "probe_seconds": 0.405439756
+            },
+            {
+              "probe_id": "S1_10485K_deadend_basin_p5",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                843072,
+                843328,
+                852032,
+                852288,
+                8475200,
+                8475456,
+                8718144,
+                8718400
+              ],
+              "retrieve_ms": 33.595415,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-26",
+              "probe_seconds": 0.395878927
+            }
+          ]
+        },
+        "52428800": {
+          "scale_tokens": 52428800,
+          "active_slot_id": 0,
+          "active_len": 49152,
+          "parked_ram_pages": 204485,
+          "spilled_nvme_pages": 204485,
+          "spilled_nvme_bytes": 482440642560,
+          "spilled_nvme_gib": 449.307861328125,
+          "nvme_spill_file_stat_bytes": 482440642560,
+          "ram_q4_gib": 0.0,
+          "parked_ram_tokens": 52348160,
+          "parked_ram_gib": 12.856722187250853,
+          "spill_rehydrated_pages": 554,
+          "spill_crc_errors": 0,
+          "spill_io_errors": 0,
+          "ram_index_digest_sha256": "29e9c394d3e3da1b3f3fbd1b8d19f865c69e16c3b232af66e670bd26bfcc887f",
+          "process_peak_rss_gib": 19.48082733154297,
+          "cumulative_prefill_seconds": 5801.661861350004,
+          "cumulative_prefill_tok_per_s": 9036.858964372703,
+          "cumulative_compaction_seconds": 1939.471183933,
+          "rung_tokens": 41943040,
+          "rung_prefill_seconds": 4642.181554107006,
+          "rung_prefill_tok_per_s": 9035.200263309904,
+          "rung_compaction_seconds": 1551.2119166789998,
+          "elapsed_seconds_since_arm_start": 8189.242741361,
+          "retrieval_path": "coarse retrieval path",
+          "coarse_scan_threshold": 24000,
+          "coarse_shortlist_probes": 24,
+          "mean_candidates_scored": 566.8333333333334,
+          "past_fp32_position_boundary": true,
+          "effective_rehydrate_max_pages": 8,
+          "effective_rehydrate_max_tokens": 2048,
+          "ledger_records": 106,
+          "ledger_evicted_tokens": 31488,
+          "compactions_done": 1550,
+          "projected_active_global_vram_gib": 0.75,
+          "projected_active_total_kv_vram_gib": 0.90655517578125,
+          "allocated_state_cap_tokens": 72704,
+          "allocated_state_device_gib": 1.269500732421875,
+          "measured_gpu_used_vram_gib": 19.44256591796875,
+          "global_only_compression_ratio": 1066.6666666666667,
+          "inclusive_total_kv_compression_ratio": 882.6341479835723,
+          "allocated_state_compression_ratio": 630.2951272867136,
+          "full_state_sha256": "5c8e5bb090cbd8062dfd52b4d521b1807ac47fd82a2f393b4c3ce116ddd92a05",
+          "full_state_bytes_hashed": 977633300,
+          "restore_identity_ok": true,
+          "baton_handoff": null,
+          "passed": 22,
+          "total": 24,
+          "active_window_spans": [
+            [
+              0,
+              3392
+            ],
+            [
+              3648,
+              3904
+            ],
+            [
+              4160,
+              4416
+            ],
+            [
+              5440,
+              6464
+            ],
+            [
+              79424,
+              80192
+            ],
+            [
+              88384,
+              88896
+            ],
+            [
+              97344,
+              97600
+            ],
+            [
+              106560,
+              106816
+            ],
+            [
+              188992,
+              189248
+            ],
+            [
+              226624,
+              227648
+            ],
+            [
+              235584,
+              235840
+            ],
+            [
+              244544,
+              244800
+            ],
+            [
+              253504,
+              253760
+            ],
+            [
+              262464,
+              262720
+            ],
+            [
+              300096,
+              301120
+            ],
+            [
+              309056,
+              309312
+            ],
+            [
+              373824,
+              374080
+            ],
+            [
+              382784,
+              383040
+            ],
+            [
+              474432,
+              474688
+            ],
+            [
+              521024,
+              521536
+            ],
+            [
+              521792,
+              522048
+            ],
+            [
+              529984,
+              530240
+            ],
+            [
+              538944,
+              539200
+            ],
+            [
+              547904,
+              548160
+            ],
+            [
+              594752,
+              595008
+            ],
+            [
+              668224,
+              668480
+            ],
+            [
+              677184,
+              677440
+            ],
+            [
+              686144,
+              686400
+            ],
+            [
+              741952,
+              742208
+            ],
+            [
+              768832,
+              769088
+            ],
+            [
+              777792,
+              778048
+            ],
+            [
+              786752,
+              787008
+            ],
+            [
+              807232,
+              807488
+            ],
+            [
+              808000,
+              808256
+            ],
+            [
+              816192,
+              816448
+            ],
+            [
+              834112,
+              834368
+            ],
+            [
+              1843776,
+              1844032
+            ],
+            [
+              2005056,
+              2005312
+            ],
+            [
+              2086720,
+              2086976
+            ],
+            [
+              2424640,
+              2424896
+            ],
+            [
+              2667584,
+              2667840
+            ],
+            [
+              2748480,
+              2748736
+            ],
+            [
+              2778944,
+              2779200
+            ],
+            [
+              3248960,
+              3249216
+            ],
+            [
+              3491904,
+              3492160
+            ],
+            [
+              3992384,
+              3992640
+            ],
+            [
+              4154432,
+              4154688
+            ],
+            [
+              4574016,
+              4574272
+            ],
+            [
+              4902208,
+              4902464
+            ],
+            [
+              5074752,
+              5075008
+            ],
+            [
+              5236544,
+              5236800
+            ],
+            [
+              5317440,
+              5317696
+            ],
+            [
+              5479488,
+              5479744
+            ],
+            [
+              5737024,
+              5737280
+            ],
+            [
+              5817920,
+              5818176
+            ],
+            [
+              5979968,
+              5980224
+            ],
+            [
+              6060864,
+              6061120
+            ],
+            [
+              6399552,
+              6399808
+            ],
+            [
+              6480448,
+              6480704
+            ],
+            [
+              7025472,
+              7025728
+            ],
+            [
+              7142976,
+              7143232
+            ],
+            [
+              7223872,
+              7224128
+            ],
+            [
+              7724608,
+              7724864
+            ],
+            [
+              7886400,
+              7886656
+            ],
+            [
+              8129344,
+              8129600
+            ],
+            [
+              8313408,
+              8313664
+            ],
+            [
+              8394304,
+              8394560
+            ],
+            [
+              8637248,
+              8637504
+            ],
+            [
+              9777984,
+              9778240
+            ],
+            [
+              13107264,
+              13107520
+            ],
+            [
+              13815104,
+              13815360
+            ],
+            [
+              14376512,
+              14376768
+            ],
+            [
+              15938368,
+              15938624
+            ],
+            [
+              16601152,
+              16601408
+            ],
+            [
+              17354048,
+              17354304
+            ],
+            [
+              18040640,
+              18040896
+            ],
+            [
+              18690880,
+              18691136
+            ],
+            [
+              19905344,
+              19905600
+            ],
+            [
+              20265280,
+              20265536
+            ],
+            [
+              21344832,
+              21345088
+            ],
+            [
+              22489920,
+              22490176
+            ],
+            [
+              23569472,
+              23569728
+            ],
+            [
+              23929408,
+              23929664
+            ],
+            [
+              28738624,
+              28738880
+            ],
+            [
+              29098560,
+              29098816
+            ],
+            [
+              31682880,
+              31683136
+            ],
+            [
+              32042816,
+              32043072
+            ],
+            [
+              33122368,
+              33122624
+            ],
+            [
+              37931584,
+              37931840
+            ],
+            [
+              38291520,
+              38291776
+            ],
+            [
+              40055616,
+              40055872
+            ],
+            [
+              40516160,
+              40516416
+            ],
+            [
+              41093696,
+              41093952
+            ],
+            [
+              41595712,
+              41595968
+            ],
+            [
+              43493184,
+              43493440
+            ],
+            [
+              44213056,
+              44213312
+            ],
+            [
+              51611712,
+              51611968
+            ],
+            [
+              52110912,
+              52111168
+            ],
+            [
+              52411200,
+              52428800
+            ]
+          ],
+          "suppressed_logical_starts": [],
+          "active_injected_spans": [
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p0",
+              "tok_start": 226572,
+              "tok_end": 226627
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p1",
+              "tok_start": 235541,
+              "tok_end": 235596
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p2",
+              "tok_start": 244512,
+              "tok_end": 244566
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p3",
+              "tok_start": 253485,
+              "tok_end": 253539
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p4",
+              "tok_start": 262544,
+              "tok_end": 262599
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 300139,
+              "tok_end": 300212
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p1",
+              "tok_start": 309131,
+              "tok_end": 309202
+            },
+            {
+              "scale": 1048576,
+              "role": "bind_hop2_p1",
+              "tok_start": 382766,
+              "tok_end": 382798
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p0",
+              "tok_start": 520984,
+              "tok_end": 521038
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p1",
+              "tok_start": 529957,
+              "tok_end": 530011
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p2",
+              "tok_start": 538925,
+              "tok_end": 538978
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p3",
+              "tok_start": 547984,
+              "tok_end": 548037
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p0",
+              "tok_start": 668165,
+              "tok_end": 668237
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 677159,
+              "tok_end": 677229
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 686231,
+              "tok_end": 686301
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p3",
+              "tok_start": 768819,
+              "tok_end": 768868
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p4",
+              "tok_start": 777789,
+              "tok_end": 777837
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p5",
+              "tok_start": 786749,
+              "tok_end": 786797
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p0",
+              "tok_start": 807232,
+              "tok_end": 807277
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p1",
+              "tok_start": 816194,
+              "tok_end": 816238
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p3",
+              "tok_start": 834199,
+              "tok_end": 834243
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop1_p4",
+              "tok_start": 2748461,
+              "tok_end": 2748486
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop1_p2",
+              "tok_start": 3248992,
+              "tok_end": 3249046
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop1_p5",
+              "tok_start": 3491945,
+              "tok_end": 3491999
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_1_p3",
+              "tok_start": 3992464,
+              "tok_end": 3992535
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_1_p5",
+              "tok_start": 4154416,
+              "tok_end": 4154487
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop2_p2",
+              "tok_start": 4573994,
+              "tok_end": 4574026
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 4902169,
+              "tok_end": 4902240
+            },
+            {
+              "scale": 10485760,
+              "role": "ledger_v2_override_p3",
+              "tok_start": 5317409,
+              "tok_end": 5317447
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p0",
+              "tok_start": 5737023,
+              "tok_end": 5737077
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p1",
+              "tok_start": 5817940,
+              "tok_end": 5817994
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p3",
+              "tok_start": 5979953,
+              "tok_end": 5980006
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p4",
+              "tok_start": 6060869,
+              "tok_end": 6060923
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop3_p0",
+              "tok_start": 6399530,
+              "tok_end": 6399563
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop3_p1",
+              "tok_start": 6480429,
+              "tok_end": 6480462
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop2_p0",
+              "tok_start": 7025517,
+              "tok_end": 7025572
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 7142953,
+              "tok_end": 7143025
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 7223892,
+              "tok_end": 7223962
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop3_p2",
+              "tok_start": 7886450,
+              "tok_end": 7886499
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop3_p5",
+              "tok_start": 8129358,
+              "tok_end": 8129406
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p0",
+              "tok_start": 8313389,
+              "tok_end": 8313433
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p1",
+              "tok_start": 8394300,
+              "tok_end": 8394345
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p4",
+              "tok_start": 8637263,
+              "tok_end": 8637307
+            },
+            {
+              "scale": 104857600,
+              "role": "valid_survivor_p0",
+              "tok_start": 9777981,
+              "tok_end": 9778025
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop1_p1",
+              "tok_start": 13107275,
+              "tok_end": 13107331
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_1_p1",
+              "tok_start": 13815053,
+              "tok_end": 13815126
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop2_p1",
+              "tok_start": 15938363,
+              "tok_end": 15938418
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 17353991,
+              "tok_end": 17354063
+            },
+            {
+              "scale": 104857600,
+              "role": "valid_survivor_p1",
+              "tok_start": 18690871,
+              "tok_end": 18690916
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop1_p1",
+              "tok_start": 19905395,
+              "tok_end": 19905450
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop1_p2",
+              "tok_start": 20265271,
+              "tok_end": 20265325
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop1_p5",
+              "tok_start": 21344891,
+              "tok_end": 21344945
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 22489943,
+              "tok_end": 22490014
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_1_p3",
+              "tok_start": 23569526,
+              "tok_end": 23569597
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_1_p4",
+              "tok_start": 23929416,
+              "tok_end": 23929487
+            },
+            {
+              "scale": 52428800,
+              "role": "ledger_v2_override_p1",
+              "tok_start": 28738595,
+              "tok_end": 28738633
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop2_p1",
+              "tok_start": 31682933,
+              "tok_end": 31682987
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop2_p2",
+              "tok_start": 32042804,
+              "tok_end": 32042857
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop2_p5",
+              "tok_start": 33122419,
+              "tok_end": 33122472
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 37931622,
+              "tok_end": 37931692
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_2_p3",
+              "tok_start": 38291551,
+              "tok_end": 38291621
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop1_p2",
+              "tok_start": 40055637,
+              "tok_end": 40055692
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop3_p1",
+              "tok_start": 40516163,
+              "tok_end": 40516212
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_1_p2",
+              "tok_start": 41093738,
+              "tok_end": 41093811
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop3_p4",
+              "tok_start": 41595751,
+              "tok_end": 41595800
+            },
+            {
+              "scale": 52428800,
+              "role": "valid_survivor_p2",
+              "tok_start": 43493281,
+              "tok_end": 43493325
+            },
+            {
+              "scale": 52428800,
+              "role": "valid_survivor_p4",
+              "tok_start": 44213063,
+              "tok_end": 44213107
+            }
+          ],
+          "suppressed_injected_spans": [],
+          "standalone_decode_probe": {
+            "start_token_id": 42,
+            "tokens": 128,
+            "warmup_tokens": 4,
+            "total_steps_checked": 132,
+            "finite_steps": 132,
+            "all_logits_finite": true,
+            "active_len_pre_rehydrate": 49152,
+            "active_len_post_rehydrate": 51200,
+            "rehydrated_pages": 8,
+            "decode_seconds": 0.535401524,
+            "decode_tok_per_s": 239.07290932552522,
+            "avg_decode_ms": 4.18282440625
+          },
+          "probes": [
+            {
+              "probe_id": "S2_52428K_ledger_override_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344
+              ],
+              "retrieve_ms": 47.437642000000004,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-90200-OK20",
+              "probe_seconds": 0.431676284
+            },
+            {
+              "probe_id": "S2_52428K_ledger_bind_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                20984896,
+                20985152,
+                31322944,
+                31323200,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 54.53311,
+              "ledger_recalls": 1,
+              "generated": "76117",
+              "probe_seconds": 0.414699079
+            },
+            {
+              "probe_id": "S2_52428K_non_needle_multihop_p0",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                6141760,
+                6142016,
+                19545408,
+                19545664,
+                31322944,
+                31323200,
+                40156224,
+                40156480
+              ],
+              "retrieve_ms": 64.266057,
+              "ledger_recalls": 0,
+              "generated": "SEAL-ZETA-16",
+              "probe_seconds": 0.443553185
+            },
+            {
+              "probe_id": "S2_52428K_deadend_basin_p0",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                8475200,
+                8475456,
+                37211712,
+                37211968,
+                42773312,
+                42773568,
+                48244800,
+                48245056
+              ],
+              "retrieve_ms": 53.188947999999996,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-31",
+              "probe_seconds": 0.437035978
+            },
+            {
+              "probe_id": "S2_52428K_ledger_override_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344
+              ],
+              "retrieve_ms": 49.821872000000006,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-90337-OK21",
+              "probe_seconds": 0.42337947
+            },
+            {
+              "probe_id": "S2_52428K_ledger_bind_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                20984896,
+                20985152,
+                31322944,
+                31323200,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 48.950998000000006,
+              "ledger_recalls": 1,
+              "generated": "76206",
+              "probe_seconds": 0.401100975
+            },
+            {
+              "probe_id": "S2_52428K_non_needle_multihop_p1",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                235328,
+                3167808,
+                3168064,
+                19545408,
+                19545664,
+                19905600,
+                20984896,
+                20985152
+              ],
+              "retrieve_ms": 66.193679,
+              "ledger_recalls": 0,
+              "generated": "QUENCH-BETA-32",
+              "probe_seconds": 0.448721336
+            },
+            {
+              "probe_id": "S2_52428K_deadend_basin_p1",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                37571648,
+                37571904,
+                43133248,
+                43133504
+              ],
+              "retrieve_ms": 52.975522,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-32",
+              "probe_seconds": 0.431927179
+            },
+            {
+              "probe_id": "S2_52428K_ledger_override_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344
+              ],
+              "retrieve_ms": 50.050056000000005,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-90474-OK22",
+              "probe_seconds": 0.423510373
+            },
+            {
+              "probe_id": "S2_52428K_ledger_bind_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                20984896,
+                20985152,
+                31322944,
+                31323200,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 53.914477000000005,
+              "ledger_recalls": 1,
+              "generated": "76295",
+              "probe_seconds": 0.405604684
+            },
+            {
+              "probe_id": "S2_52428K_non_needle_multihop_p2",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                244288,
+                5898816,
+                5899072,
+                40875840,
+                40876096,
+                44207936,
+                44208192
+              ],
+              "retrieve_ms": 65.664104,
+              "ledger_recalls": 0,
+              "generated": "ISOLATE-GAMMA-33",
+              "probe_seconds": 0.425772001
+            },
+            {
+              "probe_id": "S2_52428K_deadend_basin_p2",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                326976,
+                327232,
+                3749440,
+                3749696,
+                23209536,
+                23209792,
+                24289088,
+                24289344
+              ],
+              "retrieve_ms": 51.520609,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-33",
+              "probe_seconds": 0.431895533
+            },
+            {
+              "probe_id": "S2_52428K_ledger_override_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344
+              ],
+              "retrieve_ms": 50.005923,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-90611-OK23",
+              "probe_seconds": 0.423504166
+            },
+            {
+              "probe_id": "S2_52428K_ledger_bind_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                20984896,
+                20985152,
+                31322944,
+                31323200,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 52.622092,
+              "ledger_recalls": 1,
+              "generated": "76384",
+              "probe_seconds": 0.404096163
+            },
+            {
+              "probe_id": "S2_52428K_non_needle_multihop_p3",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": false,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                3329856,
+                3330112,
+                20624960,
+                20625216,
+                32402496,
+                32402752
+              ],
+              "retrieve_ms": 63.751031,
+              "ledger_recalls": 0,
+              "generated": "BYPASS-DELTA-14",
+              "probe_seconds": 0.445203774
+            },
+            {
+              "probe_id": "S2_52428K_deadend_basin_p3",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                8475200,
+                8475456,
+                42773312,
+                42773568,
+                43853120,
+                43853376,
+                48244800,
+                48245056
+              ],
+              "retrieve_ms": 51.263412,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-34",
+              "probe_seconds": 0.428542169
+            },
+            {
+              "probe_id": "S2_52428K_ledger_override_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344
+              ],
+              "retrieve_ms": 50.466338,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-90748-OK24",
+              "probe_seconds": 0.425717313
+            },
+            {
+              "probe_id": "S2_52428K_ledger_bind_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                20984896,
+                20985152,
+                31322944,
+                31323200,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 48.678171999999996,
+              "ledger_recalls": 1,
+              "generated": "76473",
+              "probe_seconds": 0.40185988
+            },
+            {
+              "probe_id": "S2_52428K_non_needle_multihop_p4",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                6141760,
+                6142016,
+                20984896,
+                20985152,
+                31322944,
+                31323200,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 65.052654,
+              "ledger_recalls": 0,
+              "generated": "PURGE-EPSILON-35",
+              "probe_seconds": 0.438641355
+            },
+            {
+              "probe_id": "S2_52428K_deadend_basin_p4",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                7304768,
+                7305024,
+                7385664,
+                7385920,
+                38651200,
+                38651456,
+                46284096,
+                46284352
+              ],
+              "retrieve_ms": 50.903449,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-35",
+              "probe_seconds": 0.435489309
+            },
+            {
+              "probe_id": "S2_52428K_ledger_override_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                318016,
+                318272,
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344
+              ],
+              "retrieve_ms": 49.637072999999994,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-90885-OK25",
+              "probe_seconds": 0.421506009
+            },
+            {
+              "probe_id": "S2_52428K_ledger_bind_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                556864,
+                557120,
+                20984896,
+                20985152,
+                31322944,
+                31323200,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 52.583400000000005,
+              "ledger_recalls": 1,
+              "generated": "76562",
+              "probe_seconds": 0.412128529
+            },
+            {
+              "probe_id": "S2_52428K_non_needle_multihop_p5",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                741696,
+                750656,
+                750912,
+                7805248,
+                7805504,
+                21345088,
+                41955648,
+                41955904
+              ],
+              "retrieve_ms": 60.034953,
+              "ledger_recalls": 0,
+              "generated": "SEAL-ZETA-36",
+              "probe_seconds": 0.438635588
+            },
+            {
+              "probe_id": "S2_52428K_deadend_basin_p5",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "band",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                24289088,
+                24289344,
+                39011136,
+                39011392,
+                42773312,
+                42773568,
+                44572736,
+                44572992
+              ],
+              "retrieve_ms": 51.773412,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-36",
+              "probe_seconds": 0.433783805
+            }
+          ]
+        },
+        "104857600": {
+          "scale_tokens": 104857600,
+          "active_slot_id": 0,
+          "active_len": 65536,
+          "parked_ram_pages": 409205,
+          "spilled_nvme_pages": 409205,
+          "spilled_nvme_bytes": 965435719680,
+          "spilled_nvme_gib": 899.132080078125,
+          "nvme_spill_file_stat_bytes": 965435719680,
+          "ram_q4_gib": 0.0,
+          "parked_ram_tokens": 104756480,
+          "parked_ram_gib": 25.727808628231287,
+          "spill_rehydrated_pages": 736,
+          "spill_crc_errors": 0,
+          "spill_io_errors": 0,
+          "ram_index_digest_sha256": "c7e1d70736979d896bdeb6447845c7e67cb9c7d2118e973793f9ebe116eb862e",
+          "process_peak_rss_gib": 32.29960632324219,
+          "cumulative_prefill_seconds": 11605.48277668297,
+          "cumulative_prefill_tok_per_s": 9035.177770516666,
+          "cumulative_compaction_seconds": 3878.619017494,
+          "rung_tokens": 52428800,
+          "rung_prefill_seconds": 5803.820915332965,
+          "rung_prefill_tok_per_s": 9033.497202074188,
+          "rung_compaction_seconds": 1939.1478335610002,
+          "elapsed_seconds_since_arm_start": 16339.553032421,
+          "retrieval_path": "coarse retrieval path",
+          "coarse_scan_threshold": 24000,
+          "coarse_shortlist_probes": 24,
+          "mean_candidates_scored": 580.8333333333334,
+          "past_fp32_position_boundary": true,
+          "effective_rehydrate_max_pages": 8,
+          "effective_rehydrate_max_tokens": 2048,
+          "ledger_records": 120,
+          "ledger_evicted_tokens": 35584,
+          "compactions_done": 3101,
+          "projected_active_global_vram_gib": 1.0,
+          "projected_active_total_kv_vram_gib": 1.15655517578125,
+          "allocated_state_cap_tokens": 72704,
+          "allocated_state_device_gib": 1.269500732421875,
+          "measured_gpu_used_vram_gib": 19.44256591796875,
+          "global_only_compression_ratio": 1600.0,
+          "inclusive_total_kv_compression_ratio": 1383.5540134044013,
+          "allocated_state_compression_ratio": 1260.4641217336955,
+          "full_state_sha256": "a50363182d2aad5aed08eb8d7221f6b0ca1363b733f20f80c269a92d4ddbb4c9",
+          "full_state_bytes_hashed": 1246199828,
+          "restore_identity_ok": true,
+          "baton_handoff": null,
+          "passed": 24,
+          "total": 24,
+          "active_window_spans": [
+            [
+              0,
+              3392
+            ],
+            [
+              3648,
+              3904
+            ],
+            [
+              4160,
+              4416
+            ],
+            [
+              5440,
+              5952
+            ],
+            [
+              79424,
+              79936
+            ],
+            [
+              88384,
+              88896
+            ],
+            [
+              97344,
+              97600
+            ],
+            [
+              106560,
+              106816
+            ],
+            [
+              188992,
+              189248
+            ],
+            [
+              226624,
+              227648
+            ],
+            [
+              235584,
+              235840
+            ],
+            [
+              244544,
+              244800
+            ],
+            [
+              253504,
+              253760
+            ],
+            [
+              300096,
+              301120
+            ],
+            [
+              309056,
+              309312
+            ],
+            [
+              382784,
+              383040
+            ],
+            [
+              474432,
+              474688
+            ],
+            [
+              521024,
+              521536
+            ],
+            [
+              521792,
+              522048
+            ],
+            [
+              529984,
+              530240
+            ],
+            [
+              538944,
+              539200
+            ],
+            [
+              547904,
+              548160
+            ],
+            [
+              668224,
+              668480
+            ],
+            [
+              677184,
+              677440
+            ],
+            [
+              686144,
+              686400
+            ],
+            [
+              741952,
+              742208
+            ],
+            [
+              768832,
+              769088
+            ],
+            [
+              777792,
+              778048
+            ],
+            [
+              786752,
+              787008
+            ],
+            [
+              807232,
+              807488
+            ],
+            [
+              808000,
+              808256
+            ],
+            [
+              816192,
+              816448
+            ],
+            [
+              834112,
+              834368
+            ],
+            [
+              1843776,
+              1844032
+            ],
+            [
+              2005056,
+              2005312
+            ],
+            [
+              2086720,
+              2086976
+            ],
+            [
+              2424640,
+              2424896
+            ],
+            [
+              2667584,
+              2667840
+            ],
+            [
+              2748480,
+              2748736
+            ],
+            [
+              3248960,
+              3249216
+            ],
+            [
+              3491904,
+              3492160
+            ],
+            [
+              3992384,
+              3992640
+            ],
+            [
+              4154432,
+              4154688
+            ],
+            [
+              4574016,
+              4574272
+            ],
+            [
+              4902208,
+              4902464
+            ],
+            [
+              5074752,
+              5075008
+            ],
+            [
+              5236544,
+              5236800
+            ],
+            [
+              5317440,
+              5317696
+            ],
+            [
+              5479488,
+              5479744
+            ],
+            [
+              5737024,
+              5737280
+            ],
+            [
+              5817920,
+              5818176
+            ],
+            [
+              5979968,
+              5980224
+            ],
+            [
+              6060864,
+              6061120
+            ],
+            [
+              6399552,
+              6399808
+            ],
+            [
+              6480448,
+              6480704
+            ],
+            [
+              7025472,
+              7025728
+            ],
+            [
+              7142976,
+              7143232
+            ],
+            [
+              7223872,
+              7224128
+            ],
+            [
+              7886400,
+              7886656
+            ],
+            [
+              8129344,
+              8129600
+            ],
+            [
+              8313408,
+              8313664
+            ],
+            [
+              8394304,
+              8394560
+            ],
+            [
+              8637248,
+              8637504
+            ],
+            [
+              9777984,
+              9778240
+            ],
+            [
+              13107264,
+              13107520
+            ],
+            [
+              13815104,
+              13815360
+            ],
+            [
+              14376512,
+              14376768
+            ],
+            [
+              15938368,
+              15938624
+            ],
+            [
+              16601152,
+              16601408
+            ],
+            [
+              17354048,
+              17354304
+            ],
+            [
+              18040640,
+              18040896
+            ],
+            [
+              18690880,
+              18691136
+            ],
+            [
+              19905344,
+              19905600
+            ],
+            [
+              20265280,
+              20265536
+            ],
+            [
+              21344832,
+              21345088
+            ],
+            [
+              22489920,
+              22490176
+            ],
+            [
+              23569472,
+              23569728
+            ],
+            [
+              23929408,
+              23929664
+            ],
+            [
+              28738624,
+              28738880
+            ],
+            [
+              29098560,
+              29098816
+            ],
+            [
+              31682880,
+              31683136
+            ],
+            [
+              32042816,
+              32043072
+            ],
+            [
+              33122368,
+              33122624
+            ],
+            [
+              37931584,
+              37931840
+            ],
+            [
+              38291520,
+              38291776
+            ],
+            [
+              40055616,
+              40055872
+            ],
+            [
+              40516160,
+              40516416
+            ],
+            [
+              41093696,
+              41093952
+            ],
+            [
+              41595712,
+              41595968
+            ],
+            [
+              43493184,
+              43493440
+            ],
+            [
+              44213056,
+              44213312
+            ],
+            [
+              53687104,
+              53687360
+            ],
+            [
+              59915584,
+              59915840
+            ],
+            [
+              81720896,
+              81721152
+            ],
+            [
+              82522944,
+              82523200
+            ],
+            [
+              91682368,
+              91682624
+            ],
+            [
+              92484416,
+              92484672
+            ],
+            [
+              94891072,
+              94891328
+            ],
+            [
+              95693120,
+              95693376
+            ],
+            [
+              98099520,
+              98099776
+            ],
+            [
+              104624448,
+              104624704
+            ],
+            [
+              104823616,
+              104857600
+            ]
+          ],
+          "suppressed_logical_starts": [],
+          "active_injected_spans": [
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p0",
+              "tok_start": 226572,
+              "tok_end": 226627
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p1",
+              "tok_start": 235541,
+              "tok_end": 235596
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p2",
+              "tok_start": 244512,
+              "tok_end": 244566
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop1_p3",
+              "tok_start": 253485,
+              "tok_end": 253539
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 300139,
+              "tok_end": 300212
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_1_p1",
+              "tok_start": 309131,
+              "tok_end": 309202
+            },
+            {
+              "scale": 1048576,
+              "role": "bind_hop2_p1",
+              "tok_start": 382766,
+              "tok_end": 382798
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p0",
+              "tok_start": 520984,
+              "tok_end": 521038
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p1",
+              "tok_start": 529957,
+              "tok_end": 530011
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p2",
+              "tok_start": 538925,
+              "tok_end": 538978
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop2_p3",
+              "tok_start": 547984,
+              "tok_end": 548037
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p0",
+              "tok_start": 668165,
+              "tok_end": 668237
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 677159,
+              "tok_end": 677229
+            },
+            {
+              "scale": 1048576,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 686231,
+              "tok_end": 686301
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p3",
+              "tok_start": 768819,
+              "tok_end": 768868
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p4",
+              "tok_start": 777789,
+              "tok_end": 777837
+            },
+            {
+              "scale": 1048576,
+              "role": "synth_hop3_p5",
+              "tok_start": 786749,
+              "tok_end": 786797
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p0",
+              "tok_start": 807232,
+              "tok_end": 807277
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p1",
+              "tok_start": 816194,
+              "tok_end": 816238
+            },
+            {
+              "scale": 1048576,
+              "role": "valid_survivor_p3",
+              "tok_start": 834199,
+              "tok_end": 834243
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop1_p4",
+              "tok_start": 2748461,
+              "tok_end": 2748486
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop1_p2",
+              "tok_start": 3248992,
+              "tok_end": 3249046
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop1_p5",
+              "tok_start": 3491945,
+              "tok_end": 3491999
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_1_p3",
+              "tok_start": 3992464,
+              "tok_end": 3992535
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_1_p5",
+              "tok_start": 4154416,
+              "tok_end": 4154487
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop2_p2",
+              "tok_start": 4573994,
+              "tok_end": 4574026
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 4902169,
+              "tok_end": 4902240
+            },
+            {
+              "scale": 10485760,
+              "role": "ledger_v2_override_p3",
+              "tok_start": 5317409,
+              "tok_end": 5317447
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p0",
+              "tok_start": 5737023,
+              "tok_end": 5737077
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p1",
+              "tok_start": 5817940,
+              "tok_end": 5817994
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p3",
+              "tok_start": 5979953,
+              "tok_end": 5980006
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop2_p4",
+              "tok_start": 6060869,
+              "tok_end": 6060923
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop3_p0",
+              "tok_start": 6399530,
+              "tok_end": 6399563
+            },
+            {
+              "scale": 10485760,
+              "role": "bind_hop3_p1",
+              "tok_start": 6480429,
+              "tok_end": 6480462
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop2_p0",
+              "tok_start": 7025517,
+              "tok_end": 7025572
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 7142953,
+              "tok_end": 7143025
+            },
+            {
+              "scale": 10485760,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 7223892,
+              "tok_end": 7223962
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop3_p2",
+              "tok_start": 7886450,
+              "tok_end": 7886499
+            },
+            {
+              "scale": 10485760,
+              "role": "synth_hop3_p5",
+              "tok_start": 8129358,
+              "tok_end": 8129406
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p0",
+              "tok_start": 8313389,
+              "tok_end": 8313433
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p1",
+              "tok_start": 8394300,
+              "tok_end": 8394345
+            },
+            {
+              "scale": 10485760,
+              "role": "valid_survivor_p4",
+              "tok_start": 8637263,
+              "tok_end": 8637307
+            },
+            {
+              "scale": 104857600,
+              "role": "valid_survivor_p0",
+              "tok_start": 9777981,
+              "tok_end": 9778025
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop1_p1",
+              "tok_start": 13107275,
+              "tok_end": 13107331
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_1_p1",
+              "tok_start": 13815053,
+              "tok_end": 13815126
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop2_p1",
+              "tok_start": 15938363,
+              "tok_end": 15938418
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_2_p1",
+              "tok_start": 17353991,
+              "tok_end": 17354063
+            },
+            {
+              "scale": 104857600,
+              "role": "valid_survivor_p1",
+              "tok_start": 18690871,
+              "tok_end": 18690916
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop1_p1",
+              "tok_start": 19905395,
+              "tok_end": 19905450
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop1_p2",
+              "tok_start": 20265271,
+              "tok_end": 20265325
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop1_p5",
+              "tok_start": 21344891,
+              "tok_end": 21344945
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_1_p0",
+              "tok_start": 22489943,
+              "tok_end": 22490014
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_1_p3",
+              "tok_start": 23569526,
+              "tok_end": 23569597
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_1_p4",
+              "tok_start": 23929416,
+              "tok_end": 23929487
+            },
+            {
+              "scale": 52428800,
+              "role": "ledger_v2_override_p1",
+              "tok_start": 28738595,
+              "tok_end": 28738633
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop2_p1",
+              "tok_start": 31682933,
+              "tok_end": 31682987
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop2_p2",
+              "tok_start": 32042804,
+              "tok_end": 32042857
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop2_p5",
+              "tok_start": 33122419,
+              "tok_end": 33122472
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_2_p2",
+              "tok_start": 37931622,
+              "tok_end": 37931692
+            },
+            {
+              "scale": 52428800,
+              "role": "deadend_trap_2_p3",
+              "tok_start": 38291551,
+              "tok_end": 38291621
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop1_p2",
+              "tok_start": 40055637,
+              "tok_end": 40055692
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop3_p1",
+              "tok_start": 40516163,
+              "tok_end": 40516212
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_1_p2",
+              "tok_start": 41093738,
+              "tok_end": 41093811
+            },
+            {
+              "scale": 52428800,
+              "role": "synth_hop3_p4",
+              "tok_start": 41595751,
+              "tok_end": 41595800
+            },
+            {
+              "scale": 52428800,
+              "role": "valid_survivor_p2",
+              "tok_start": 43493281,
+              "tok_end": 43493325
+            },
+            {
+              "scale": 52428800,
+              "role": "valid_survivor_p4",
+              "tok_start": 44213063,
+              "tok_end": 44213107
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop1_p3",
+              "tok_start": 53687134,
+              "tok_end": 53687188
+            },
+            {
+              "scale": 104857600,
+              "role": "deadend_trap_2_p3",
+              "tok_start": 59915674,
+              "tok_end": 59915744
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop1_p4",
+              "tok_start": 82523003,
+              "tok_end": 82523059
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop1_p5",
+              "tok_start": 92484420,
+              "tok_end": 92484474
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop2_p5",
+              "tok_start": 95693115,
+              "tok_end": 95693168
+            },
+            {
+              "scale": 104857600,
+              "role": "synth_hop3_p5",
+              "tok_start": 98099531,
+              "tok_end": 98099579
+            }
+          ],
+          "suppressed_injected_spans": [],
+          "standalone_decode_probe": {
+            "start_token_id": 42,
+            "tokens": 128,
+            "warmup_tokens": 4,
+            "total_steps_checked": 132,
+            "finite_steps": 132,
+            "all_logits_finite": true,
+            "active_len_pre_rehydrate": 65536,
+            "active_len_post_rehydrate": 67584,
+            "rehydrated_pages": 8,
+            "decode_seconds": 0.557803493,
+            "decode_tok_per_s": 229.47149239167638,
+            "avg_decode_ms": 4.3578397890625
+          },
+          "probes": [
+            {
+              "probe_id": "S3_104857K_ledger_override_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "early",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344,
+                54725184,
+                54725440
+              ],
+              "retrieve_ms": 72.334475,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-91200-OK30",
+              "probe_seconds": 0.489334583
+            },
+            {
+              "probe_id": "S3_104857K_ledger_bind_p0",
+              "family": "exact_ledger_needle",
+              "depth_band": "early",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                383040,
+                6480704,
+                20984896,
+                20985152,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 69.337486,
+              "ledger_recalls": 1,
+              "generated": "77117",
+              "probe_seconds": 0.412363812
+            },
+            {
+              "probe_id": "S3_104857K_non_needle_multihop_p0",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "early",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 5,
+              "rehydrated_logical_starts": [
+                4194112,
+                4194368,
+                7025728,
+                9148736,
+                9148992
+              ],
+              "retrieve_ms": 79.144929,
+              "ledger_recalls": 0,
+              "generated": "VENT-ALPHA-41",
+              "probe_seconds": 0.421919343
+            },
+            {
+              "probe_id": "S3_104857K_deadend_basin_p0",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "early",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 7,
+              "rehydrated_logical_starts": [
+                667968,
+                4901952,
+                7061824,
+                7062080,
+                8440896,
+                8441152,
+                9778240
+              ],
+              "retrieve_ms": 73.678298,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-41",
+              "probe_seconds": 0.469915068
+            },
+            {
+              "probe_id": "S3_104857K_ledger_override_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "early",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344,
+                54725184,
+                54725440
+              ],
+              "retrieve_ms": 71.438515,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-91337-OK31",
+              "probe_seconds": 0.475542442
+            },
+            {
+              "probe_id": "S3_104857K_ledger_bind_p1",
+              "family": "exact_ledger_needle",
+              "depth_band": "early",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                383040,
+                6480704,
+                20984896,
+                20985152,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 74.64401,
+              "ledger_recalls": 1,
+              "generated": "77206",
+              "probe_seconds": 0.417365611
+            },
+            {
+              "probe_id": "S3_104857K_non_needle_multihop_p1",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "early",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                235328,
+                3167808,
+                3168064,
+                7805248,
+                7805504,
+                13107520,
+                18061632,
+                18061888
+              ],
+              "retrieve_ms": 88.690621,
+              "ledger_recalls": 0,
+              "generated": "QUENCH-BETA-42",
+              "probe_seconds": 0.504008973
+            },
+            {
+              "probe_id": "S3_104857K_deadend_basin_p1",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "early",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                667968,
+                3749440,
+                3749696,
+                13814848,
+                17353792,
+                18691136
+              ],
+              "retrieve_ms": 73.278083,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-42",
+              "probe_seconds": 0.44579397
+            },
+            {
+              "probe_id": "S3_104857K_ledger_override_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "middle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344,
+                54725184,
+                54725440
+              ],
+              "retrieve_ms": 72.248589,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-91474-OK32",
+              "probe_seconds": 0.474933415
+            },
+            {
+              "probe_id": "S3_104857K_ledger_bind_p2",
+              "family": "exact_ledger_needle",
+              "depth_band": "middle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                383040,
+                6480704,
+                20984896,
+                20985152,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 75.87571899999999,
+              "ledger_recalls": 1,
+              "generated": "77295",
+              "probe_seconds": 0.417450448
+            },
+            {
+              "probe_id": "S3_104857K_non_needle_multihop_p2",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "middle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                244288,
+                31322944,
+                31323200,
+                40055872,
+                44207936,
+                44208192,
+                47322176,
+                47322432
+              ],
+              "retrieve_ms": 88.00820800000001,
+              "ledger_recalls": 0,
+              "generated": "ISOLATE-GAMMA-43",
+              "probe_seconds": 0.503452166
+            },
+            {
+              "probe_id": "S3_104857K_deadend_basin_p2",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "middle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                42773312,
+                42773568,
+                46284096,
+                46284352,
+                48244800,
+                48245056,
+                88851008,
+                88851264
+              ],
+              "retrieve_ms": 74.411885,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-43",
+              "probe_seconds": 0.487242747
+            },
+            {
+              "probe_id": "S3_104857K_ledger_override_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "middle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344,
+                54725184,
+                54725440
+              ],
+              "retrieve_ms": 71.28949800000001,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-91611-OK33",
+              "probe_seconds": 0.47446702
+            },
+            {
+              "probe_id": "S3_104857K_ledger_bind_p3",
+              "family": "exact_ledger_needle",
+              "depth_band": "middle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                383040,
+                6480704,
+                20984896,
+                20985152,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 74.805026,
+              "ledger_recalls": 1,
+              "generated": "77384",
+              "probe_seconds": 0.417364308
+            },
+            {
+              "probe_id": "S3_104857K_non_needle_multihop_p3",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "middle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                6141760,
+                6142016,
+                31322944,
+                31323200,
+                57839424,
+                57839680,
+                60953664,
+                60953920
+              ],
+              "retrieve_ms": 87.238368,
+              "ledger_recalls": 0,
+              "generated": "BYPASS-DELTA-44",
+              "probe_seconds": 0.497886171
+            },
+            {
+              "probe_id": "S3_104857K_deadend_basin_p3",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "middle",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                326976,
+                327232,
+                3749440,
+                3749696,
+                54725184,
+                54725440,
+                61876288,
+                61876544
+              ],
+              "retrieve_ms": 66.009273,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-44",
+              "probe_seconds": 0.481289753
+            },
+            {
+              "probe_id": "S3_104857K_ledger_override_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "late",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344,
+                54725184,
+                54725440
+              ],
+              "retrieve_ms": 72.50295299999999,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-91748-OK34",
+              "probe_seconds": 0.477603428
+            },
+            {
+              "probe_id": "S3_104857K_ledger_bind_p4",
+              "family": "exact_ledger_needle",
+              "depth_band": "late",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                383040,
+                6480704,
+                20984896,
+                20985152,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 74.743747,
+              "ledger_recalls": 1,
+              "generated": "77473",
+              "probe_seconds": 0.416825215
+            },
+            {
+              "probe_id": "S3_104857K_non_needle_multihop_p4",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "late",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                5898816,
+                5899072,
+                8048192,
+                8048448,
+                85731392,
+                85731648,
+                88138048,
+                88138304
+              ],
+              "retrieve_ms": 86.66064499999999,
+              "ledger_recalls": 0,
+              "generated": "PURGE-EPSILON-45",
+              "probe_seconds": 0.49567242
+            },
+            {
+              "probe_id": "S3_104857K_deadend_basin_p4",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "late",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                42773312,
+                42773568,
+                83324992,
+                83325248,
+                87335744,
+                87336000,
+                88851008,
+                88851264
+              ],
+              "retrieve_ms": 65.353351,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-45",
+              "probe_seconds": 0.479569756
+            },
+            {
+              "probe_id": "S3_104857K_ledger_override_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "late",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                3749440,
+                3749696,
+                22849600,
+                22849856,
+                24289088,
+                24289344,
+                54725184,
+                54725440
+              ],
+              "retrieve_ms": 71.992959,
+              "ledger_recalls": 1,
+              "generated": "COMMIT-91885-OK35",
+              "probe_seconds": 0.474497557
+            },
+            {
+              "probe_id": "S3_104857K_ledger_bind_p5",
+              "family": "exact_ledger_needle",
+              "depth_band": "late",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 6,
+              "rehydrated_logical_starts": [
+                383040,
+                6480704,
+                20984896,
+                20985152,
+                32762432,
+                32762688
+              ],
+              "retrieve_ms": 75.566487,
+              "ledger_recalls": 1,
+              "generated": "77562",
+              "probe_seconds": 0.417434242
+            },
+            {
+              "probe_id": "S3_104857K_non_needle_multihop_p5",
+              "family": "non_needle_multihop_synthesis",
+              "depth_band": "late",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                271424,
+                271680,
+                565824,
+                566080,
+                6141760,
+                6142016,
+                23209536,
+                23209792
+              ],
+              "retrieve_ms": 79.0014,
+              "ledger_recalls": 0,
+              "generated": "SEAL-ZETA-46",
+              "probe_seconds": 0.492371266
+            },
+            {
+              "probe_id": "S3_104857K_deadend_basin_p5",
+              "family": "deadend_basin_synthesis",
+              "depth_band": "late",
+              "passed": true,
+              "hit_forbidden_trap": false,
+              "rehydrated_pages": 8,
+              "rehydrated_logical_starts": [
+                88851008,
+                88851264,
+                93286464,
+                93286720,
+                97297216,
+                97297472,
+                98812480,
+                98812736
+              ],
+              "retrieve_ms": 68.030698,
+              "ledger_recalls": 0,
+              "generated": "STAGED-COOLING-46",
+              "probe_seconds": 0.480230342
+            }
+          ]
+        }
+      },
+      "prefill_seconds": 11605.48277668297,
+      "prefill_tok_per_s": 9035.177770516666,
+      "compaction_seconds": 3878.619017494,
+      "crc_checks_passed": 704,
+      "crc_checks_failed": 0,
+      "arm_seconds": 16339.55330462
+    }
+  },
+  "peak_gpu_used_vram_gib": 19.44256591796875,
+  "total_elapsed_seconds": 16370.987715239
+}

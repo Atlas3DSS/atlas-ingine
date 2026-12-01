@@ -1,0 +1,56 @@
+=== [TELEM run_100m_rung] 2026-12-01T10:20:13+00:00 ===
+2026/12/01 10:20:13.495, NVIDIA GeForce RTX 5090, 19910 MiB, 32607 MiB, 0 %, 0 %, 91.81 W, 40, 2917 MHz, 13801 MHz
+pid=16690
+VmPeak:	44127272 kB
+VmSize:	40100308 kB
+VmHWM:	 7255108 kB
+VmRSS:	 3390260 kB
+RssAnon:	 3177620 kB
+RssFile:	  204448 kB
+Threads:	5
+spill_file=/workspace/spill_100m_rtx5090.bin size_bytes=9272033280 blocks_512=33561464
+overlay         1.4T   37G  1.4T   3% /
+               total        used        free      shared  buff/cache   available
+Mem:           124Gi       9.4Gi        46Gi        12Mi        69Gi       115Gi
+=== [TELEM run_100m_rung] 2026-12-01T10:45:01+00:00 ===
+2026/12/01 10:45:01.274, NVIDIA GeForce RTX 5090, 19910 MiB, 32607 MiB, 0 %, 0 %, 92.44 W, 40, 2917 MHz, 13801 MHz
+pid=16690
+VmPeak:	46575592 kB
+VmSize:	42811668 kB
+VmHWM:	 9676304 kB
+VmRSS:	 6075048 kB
+RssAnon:	 5866504 kB
+RssFile:	  200352 kB
+Threads:	5
+spill_file=/workspace/spill_100m_rtx5090.bin size_bytes=96072892416 blocks_512=201333552
+overlay         1.4T  117G  1.3T   9% /
+               total        used        free      shared  buff/cache   available
+Mem:           124Gi        11Gi       5.0Gi        12Mi       108Gi       113Gi
+=== [TELEM run_100m_rung] 2026-12-01T12:33:42+00:00 ===
+2026/12/01 12:33:42.728, NVIDIA GeForce RTX 5090, 19910 MiB, 32607 MiB, 0 %, 0 %, 84.46 W, 39, 2685 MHz, 13801 MHz
+pid=16690
+VmPeak:	57378332 kB
+VmSize:	53848216 kB
+VmHWM:	20427128 kB
+VmRSS:	17061672 kB
+RssAnon:	16853640 kB
+RssFile:	  199840 kB
+Threads:	5
+spill_file=/workspace/spill_100m_rtx5090.bin size_bytes=482440642560 blocks_512=956307912
+overlay         1.4T  477G  924G  35% /
+               total        used        free      shared  buff/cache   available
+Mem:           124Gi        22Gi       4.4Gi        12Mi        98Gi       102Gi
+=== [TELEM run_100m_rung] 2026-12-01T14:49:33+00:00 ===
+2026/12/01 14:49:33.038, NVIDIA GeForce RTX 5090, 19910 MiB, 32607 MiB, 0 %, 0 %, 69.21 W, 38, 2475 MHz, 13801 MHz
+pid=16690
+VmPeak:	70904668 kB
+VmSize:	67899840 kB
+VmHWM:	33868592 kB
+VmRSS:	31030100 kB
+RssAnon:	30824000 kB
+RssFile:	  197908 kB
+Threads:	5
+spill_file=/workspace/spill_100m_rtx5090.bin size_bytes=965435719680 blocks_512=1892000216
+overlay         1.4T  923G  478G  66% /
+               total        used        free      shared  buff/cache   available
+Mem:           124Gi        35Gi       3.6Gi        12Mi        86Gi        89Gi

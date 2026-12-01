@@ -1,0 +1,107 @@
+{
+  "schema": "atlas-gold2-agentx-external/v1",
+  "run_label": "compB-ingine-qwen38-27b-nvfp4-c4-900s",
+  "engine_name": "atlas-ingine-qwen38",
+  "hostname": "workstation",
+  "gpu_uuid": "GPU-[redacted]",
+  "start_utc": "2026-12-01T05:55:17Z",
+  "end_utc": "2026-12-01T06:00:35Z",
+  "elapsed_wall_s": 318.22,
+  "agentx_returncode": 1,
+  "command": [
+    "/tmp/gold2_agentx_scripts/client-host_bridge.sh",
+    "profile",
+    "--url",
+    "http://127.0.0.1:18023",
+    "--model",
+    "qwen38-27b-nvfp4",
+    "--tokenizer",
+    "/mnt/storage/models/.Qwen3.8-27B-NVFP4-482ca0f.rollback-hdd",
+    "--public-dataset",
+    "semianalysis_cc_traces_weka_062126",
+    "--concurrency",
+    "4",
+    "--benchmark-duration",
+    "900",
+    "--random-seed",
+    "42",
+    "--warmup-grace-period",
+    "1800",
+    "--output-artifact-dir",
+    "results/gold2_agentx_matched_engines_20261130/compB_ingine_qwen38_27b_nvfp4_c4_900s/agentx_artifacts",
+    "--ui-type",
+    "simple"
+  ],
+  "server_health_before": {
+    "status": "ok",
+    "model": "qwen38-27b-nvfp4",
+    "model_family": "qwen3_5",
+    "max_model_len": 262144,
+    "dense_max_model_len": 262144,
+    "elastic_kv_enabled": false,
+    "elastic_kv_mode": "dense",
+    "elastic_repulsor_enabled": false,
+    "max_context": 262144,
+    "kv_cache_mode": "per_pass",
+    "supported_kv_cache_modes": [
+      "per_pass"
+    ],
+    "kv_cache_mode_mutable": false,
+    "loop_passes": 1,
+    "loopcd": "off",
+    "supports_structured_output": false,
+    "supports_embeddings": true,
+    "embedding_dim": 5120,
+    "num_tap_layers": 64,
+    "platos_key_loaded": false,
+    "platos_key_out_dim": 0,
+    "warm_start": false,
+    "warm_start_tokens": 0,
+    "waiting": 0,
+    "running": false,
+    "active": 0,
+    "embed_waiting": 0,
+    "embed_running": false,
+    "max_batch": 1,
+    "max_queue": 256,
+    "input_modalities": [
+      "text"
+    ],
+    "auto_scale": {
+      "enabled": false,
+      "local_tier": "phone",
+      "allow_paid_dc": false,
+      "configured_tiers": [
+        "phone"
+      ]
+    }
+  },
+  "smoke_ignore_eos": {
+    "target_tokens": 32,
+    "completion_tokens": 32,
+    "finish_reason": "length",
+    "exact_osl_match": true,
+    "elapsed_s": 2.379,
+    "turn2_prompt_tokens": 200,
+    "turn2_cached_tokens": 176,
+    "turn2_completion_tokens": 16
+  },
+  "gpu_telemetry_summary": {
+    "samples": 153,
+    "mean_gpu_util_pct": 13.85,
+    "max_mem_used_mib": 38736.0,
+    "max_temp_c": 57.0,
+    "max_power_w": 500.9,
+    "max_server_rss_mib": 993.77,
+    "max_server_hwm_mib": 1021.08
+  },
+  "export_json_relpath": null,
+  "submission_valid": null,
+  "sha256": {
+    "agentx_artifacts/logs/aiperf.log": "64ca6a26da1c30442b02dc4e74f5da69b54487f4b2bd7dbad76b7997c14e5e74",
+    "agentx_stderr.log": "4858111e8362fc07693c62c81a8412a9114fd0eea74a891d7374b34eba2dea79",
+    "agentx_stdout.log": "6495fdbbaacdfaa44b33fd1c34b6ba01defb6d41bdd7645e9cc4f222efc4f17e",
+    "gpu_telemetry.csv": "7a8f0ee61d0b6ec8cbd7d2f32ca336f6a7307e66c0fb1c72020783bc0a02b544",
+    "engine_binary": "8f92b63dde8419aeff0e03bd596edcea4e94b53760fc7dd2119e05b39fcb5b11"
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "schema": "atlas-gold2-agentx-external/v1",
+  "run_label": "compB-sglang-qwen38-27b-c4-900s",
+  "engine_name": "SGLang-0.5.9",
+  "hostname": "workstation",
+  "gpu_uuid": "GPU-[redacted]",
+  "start_utc": "2026-12-01T04:54:03Z",
+  "end_utc": "2026-12-01T05:47:41Z",
+  "elapsed_wall_s": 3218.1,
+  "agentx_returncode": 1,
+  "command": [
+    "/tmp/gold2_agentx_scripts/client-host_bridge.sh",
+    "profile",
+    "--url",
+    "http://127.0.0.1:18022",
+    "--model",
+    "qwen38-27b",
+    "--tokenizer",
+    "~/.cache/huggingface/hub/models--Qwen--Qwen3.8-27B/snapshots/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+    "--public-dataset",
+    "semianalysis_cc_traces_weka_062126",
+    "--concurrency",
+    "4",
+    "--benchmark-duration",
+    "900",
+    "--random-seed",
+    "42",
+    "--warmup-grace-period",
+    "1800",
+    "--output-artifact-dir",
+    "results/gold2_agentx_matched_engines_20261130/compB_sglang_qwen38_27b_c4_900s/agentx_artifacts",
+    "--ui-type",
+    "simple"
+  ],
+  "server_health_before": {
+    "status_code": 503,
+    "raw": ""
+  },
+  "smoke_ignore_eos": {
+    "target_tokens": 32,
+    "completion_tokens": 32,
+    "finish_reason": "length",
+    "exact_osl_match": true,
+    "elapsed_s": 10.707,
+    "turn2_prompt_tokens": 162,
+    "turn2_cached_tokens": null,
+    "turn2_completion_tokens": 16
+  },
+  "gpu_telemetry_summary": {
+    "samples": 1536,
+    "mean_gpu_util_pct": 88.67,
+    "max_mem_used_mib": 87022.0,
+    "max_temp_c": 77.0,
+    "max_power_w": 512.55,
+    "max_server_rss_mib": 5374.62,
+    "max_server_hwm_mib": 8474.25
+  },
+  "export_json_relpath": "agentx_artifacts/profile_export_aiperf.json",
+  "submission_valid": false,
+  "sha256": {
+    "agentx_artifacts/logs/aiperf.log": "260e449d2507e92dd99f82d3a4c9a6d3484fd72a4c58023e44630026dc7c9728",
+    "agentx_artifacts/profile_export.jsonl": "baf64def78a94495a80608acd5e3d79e1390f6503fe26566cd891d1b5fdfd95e",
+    "agentx_artifacts/profile_export_aiperf.csv": "222d0817bc6d546e7a326d385f0a97d7107d572d1df1f877540c86139671061e",
+    "agentx_artifacts/profile_export_aiperf.json": "05c129b8009b16861857b17c93f1333b60db70384314a6cf462b1bd804b23fc4",
+    "agentx_artifacts/profile_export_aiperf_timeslices.csv": "a2a9d56808aea632a42b58dccf64266cdeb6bbd49852cabaf9e631f4c046bdaa",
+    "agentx_artifacts/profile_export_aiperf_timeslices.json": "ff88eba0eed7a86b8f637eb1111046898628f53bf2e0974fd0abdb38d9577b63",
+    "agentx_artifacts/profile_export_console.txt": "90ceea1ee679cc3c371c1df539bd9b46e10cac21ddfbe396042dc8073b0ecd05",
+    "agentx_stderr.log": "321bb7d65522d3d413a3eca5781b3a4e6faffafb18ee83fff5503d15c4c9dcb1",
+    "agentx_stdout.log": "1be9eaf3690039fe7d88cf11076d4ea4854721ca56af4bb1bb21045b5c79cf00",
+    "gpu_telemetry.csv": "243eafa244a00615ba847fc71f88aabce5f75494d9652bcf0411f6ccb7f427e0"
+  }
+}

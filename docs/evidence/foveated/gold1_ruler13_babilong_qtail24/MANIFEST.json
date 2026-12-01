@@ -1,0 +1,54 @@
+{
+ "bundle": "gold1_ruler13_babilong_qtail24",
+ "source_folder": "gold1_ruler13_babilong_qtail24_20261130",
+ "source_files_listed": 47,
+ "files_published": 4,
+ "not_published": "per-sample dumps, raw server and harness logs, rental receipts and sealed question packs; their hashes are in the source hash list, which is kept with the run",
+ "redacted": "GPU serial identifiers, PCI addresses, IP addresses, rental instance and contract numbers, regions, local paths and host names. No number in any file was changed.",
+ "files": [
+  {
+   "file": "report.md",
+   "sha256": "7e7885376113ecb42a12f1a35c25bdba797bcd580b19b33be800d7ce865d4a0c",
+   "source_sha256": "348b77f9fb8418a11a5b430f0f617ebe881d15dd2f9dcd9bf88ba433f4423a58",
+   "redactions": {
+    "gpu_uuid": 4,
+    "rental_id": 4,
+    "host_wsl": 6,
+    "region": 3
+   }
+  },
+  {
+   "file": "gold1_summary.json",
+   "sha256": "10098f56fe48dbd149346ffb4caf214036f50cef272b17933695da90fd328d11",
+   "source_sha256": "09821c0b8753b7a3dd768d6e4d3a44deecd29b86ab17444fa5fb11a65aa9aee4",
+   "redactions": {
+    "rental_id": 12,
+    "gpu_uuid": 4,
+    "pci_bus": 3,
+    "host_wsl": 9,
+    "region": 3
+   }
+  },
+  {
+   "file": "ruler13_4k_256k_qtail24_summary.json",
+   "sha256": "f7bfe1ce8e787e50fed6a15792d8ca1c49cb8a7c62f9b312c8ad42bc60255cf5",
+   "source_sha256": "e86c0b30bc119f38dda90e94336a3f94220a2c4331a1feb43706ae1e5698059b",
+   "redactions": {
+    "rental_id": 9,
+    "gpu_uuid": 82,
+    "pci_bus": 3,
+    "host_wsl": 60,
+    "region": 3
+   }
+  },
+  {
+   "file": "babilong_64k_256k_qtail24_summary.json",
+   "sha256": "454993d142e03acf961f1e87d175adefe2a3cbeab0c3d0958505b89ab7adfe4a",
+   "source_sha256": "dfd5d37e3e2022b45a167236e6376250119de5c11c5916c6c4cc49201ceccab4",
+   "redactions": {
+    "gpu_uuid": 1,
+    "host_wsl": 1
+   }
+  }
+ ]
+}

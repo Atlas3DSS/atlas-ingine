@@ -1,0 +1,187 @@
+{
+  "schema": "atlas-gold2-matched-engines-summary/v1",
+  "queue_item": 1721,
+  "hardware": "1x NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GiB VRAM, sm_120a, workstation GPU 1 UUID GPU-[redacted]) + client-host CPU-only agentx-harness==1.0.14 client over 127.0.0.1 SSH reverse tunnel",
+  "workload": "Official SemiAnalysis AgentX (900s, c=4, seed=42, full semianalysis_cc_traces_weka_062126 393/393 traces, zero --unsafe-override)",
+  "comparison_A_inkling2_mini": {
+    "atlas_ingine_baseline": {
+      "label": "CompA: atlas-ingine (Inkling-2-Mini NVFP4)",
+      "dir": "results/agentx_pro6000_20261130/pro6000_c4_900s_vram576k",
+      "rc": 0,
+      "wall_s": 1549.01,
+      "submission_valid": true,
+      "submission_invalid_reasons": null,
+      "metric_duration_coverage": [
+        {
+          "phase_name": "profiling",
+          "expected_duration_seconds": 900.0,
+          "required_ratio": 0.95,
+          "ttft_ratio": 0.9895316738844444,
+          "inter_token_latency_ratio": 1.0
+        }
+      ],
+      "req_ok": 189.0,
+      "err_rate_pct": 0.0,
+      "error_summary": [],
+      "osl_mismatch_count": 0.0,
+      "out_tok_s": 166.09694059152523,
+      "total_tok_s": 20015.24772666909,
+      "tok_s_user_avg": 350.70034572692487,
+      "tok_s_user_p50": 350.7367622051175,
+      "ttft_p50_ms": 382.332401,
+      "ttft_p99_ms": 83246.4839142,
+      "itl_p50_ms": 2.8511411056910565,
+      "itl_p99_ms": 5.038601219318653,
+      "isl_p50": 61690.0,
+      "isl_max": 495859.0,
+      "prefix_cache_pct_api": 94.02258170477748,
+      "mean_gpu_util_pct": 65.02,
+      "peak_vram_mib": 76341.0,
+      "peak_vram_gib": 74.55,
+      "peak_temp_c": 78.0,
+      "peak_power_w": 505.58,
+      "peak_rss_mib": 1639.77,
+      "peak_hwm_mib": 1639.77,
+      "cgroup_peak_bytes": 4294971392
+    },
+    "llama_cpp_inkling2_mini": {
+      "label": "CompA: llama.cpp (Inkling-2-Mini Q8_0, -no-kvu 4x524K)",
+      "dir": "results/gold2_agentx_matched_engines_20261130/compA_llamacpp_inkling2_q8_0_nokvu_c4_900s",
+      "rc": 1,
+      "wall_s": 5248.75,
+      "submission_valid": false,
+      "submission_invalid_reasons": [
+        "insufficient_profile_metric_coverage"
+      ],
+      "metric_duration_coverage": [
+        {
+          "phase_name": "profiling",
+          "expected_duration_seconds": 900.0,
+          "required_ratio": 0.95,
+          "ttft_ratio": 0.33210028572444444,
+          "inter_token_latency_ratio": 0.67958206208
+        }
+      ],
+      "req_ok": 49.0,
+      "err_rate_pct": 0.0,
+      "error_summary": [],
+      "osl_mismatch_count": 0.0,
+      "out_tok_s": 9.73973870548653,
+      "total_tok_s": 2356.2522542283364,
+      "tok_s_user_avg": 45.79512138179755,
+      "tok_s_user_p50": 47.70180149314493,
+      "ttft_p50_ms": 3161.6271239999996,
+      "ttft_p99_ms": 19645.986385159962,
+      "itl_p50_ms": 20.963568852713177,
+      "itl_p99_ms": 1753.1544575300682,
+      "isl_p50": 47577.0,
+      "isl_max": 72041.0,
+      "prefix_cache_pct_api": 93.71186018942687,
+      "mean_gpu_util_pct": 95.52,
+      "peak_vram_mib": 89702.0,
+      "peak_vram_gib": 87.6,
+      "peak_temp_c": 64.0,
+      "peak_power_w": 405.1,
+      "peak_rss_mib": 4275.49,
+      "peak_hwm_mib": 4363.1,
+      "cgroup_peak_bytes": 9992028160
+    },
+    "diagnostics": {
+      "maya_nvfp4_gguf": "Failed llama.cpp tensor schema check: tensor 'blk.24.attn_q.weight' not found",
+      "kvu_1m_ub192_aborted": "Unified KV (-kvu) inflated n_kv across all 4 slots once slot 0 hit 433K (2,453.8s = 176.6 tok/s; slot 1 dropped to 107.8 tok/s). Switched to -no-kvu 4x524K independent slots.",
+      "nokvu_cacheidle_oom": "Reached 42/44 warmup before --cache-idle-slots attempted to dump a 9,421 MiB slot state to host RAM, exceeding 10 GiB cgroup. Fixed with --cache-ram 0 --no-cache-idle-slots --ctx-checkpoints 4 (--mem 16) for full v2 run."
+    }
+  },
+  "comparison_B_qwen38_27b": {
+    "sglang_0_5_9": {
+      "label": "CompB: SGLang 0.5.9 (Qwen3.8-27B online-FP8 + FP8 KV, 589K)",
+      "dir": "results/gold2_agentx_matched_engines_20261130/compB_sglang_qwen38_27b_c4_900s",
+      "rc": 1,
+      "wall_s": 3218.1,
+      "submission_valid": false,
+      "submission_invalid_reasons": [
+        "insufficient_profile_metric_coverage"
+      ],
+      "metric_duration_coverage": [
+        {
+          "phase_name": "profiling",
+          "expected_duration_seconds": 900.0,
+          "required_ratio": 0.95,
+          "ttft_ratio": 0.8391745931377778,
+          "inter_token_latency_ratio": 0.9181808878933333
+        }
+      ],
+      "req_ok": 54.0,
+      "err_rate_pct": 0.0,
+      "error_summary": [],
+      "osl_mismatch_count": 0.0,
+      "out_tok_s": 12.353682241793848,
+      "total_tok_s": 3480.831959676546,
+      "tok_s_user_avg": 15.500043566110575,
+      "tok_s_user_p50": 17.046287537130546,
+      "ttft_p50_ms": 1735.9044605,
+      "ttft_p99_ms": 404378.69075013,
+      "itl_p50_ms": 58.66387919166666,
+      "itl_p99_ms": 376.94339537814795,
+      "isl_p50": 53071.5,
+      "isl_max": 465604.0,
+      "prefix_cache_pct_api": null,
+      "mean_gpu_util_pct": 88.67,
+      "peak_vram_mib": 87022.0,
+      "peak_vram_gib": 84.98,
+      "peak_temp_c": 77.0,
+      "peak_power_w": 512.55,
+      "peak_rss_mib": 5374.62,
+      "peak_hwm_mib": 8474.25,
+      "cgroup_peak_bytes": 17179869184,
+      "server_log_prefix_cache_pct": 67.26
+    },
+    "atlas_ingine_qwen38_unfiltered": {
+      "label": "CompB: atlas-ingine qwen38-dense Phase 1 (Qwen3.8-27B-NVFP4, unfiltered 393/393)",
+      "dir": "results/gold2_agentx_matched_engines_20261130/compB_ingine_qwen38_27b_nvfp4_c4_900s",
+      "rc": 1,
+      "wall_s": 318.22,
+      "submission_valid": null,
+      "submission_invalid_reasons": null,
+      "metric_duration_coverage": null,
+      "req_ok": null,
+      "err_rate_pct": null,
+      "error_summary": null,
+      "osl_mismatch_count": null,
+      "out_tok_s": null,
+      "total_tok_s": null,
+      "tok_s_user_avg": null,
+      "tok_s_user_p50": null,
+      "ttft_p50_ms": null,
+      "ttft_p99_ms": null,
+      "itl_p50_ms": null,
+      "itl_p99_ms": null,
+      "isl_p50": null,
+      "isl_max": null,
+      "prefix_cache_pct_api": null,
+      "mean_gpu_util_pct": 13.85,
+      "peak_vram_mib": 38736.0,
+      "peak_vram_gib": 37.83,
+      "peak_temp_c": 57.0,
+      "peak_power_w": 500.9,
+      "peak_rss_mib": 993.77,
+      "peak_hwm_mib": 1021.08,
+      "cgroup_peak_bytes": 10737418240
+    },
+    "atlas_ingine_qwen38_262k_diagnostic": {
+      "dir": "results/gold2_agentx_matched_engines_20261130/compB_ingine_qwen38_27b_nvfp4_maxctx262k_c4_900s",
+      "measured_prefill_49134_tok_s": 396.036,
+      "measured_prefill_49134_tps": 124.06,
+      "measured_prefill_65791_tok_s": 561.316,
+      "measured_prefill_65791_tps": 117.21,
+      "measured_decode_tps": 38.9,
+      "peak_vram_gib": 37.71,
+      "limitation": "qwen38-dense Phase 1 enforces max_ctx <= 262,144, max_batch=1, park_mb=0 (single-slot cache); c=4 interleaved warmup projects ~6h without multi-conversation parking."
+    },
+    "vllm_0_16_0_compatibility": {
+      "supported": false,
+      "verified_via": "vllm.model_executor.models.registry.ModelRegistry.get_supported_archs()",
+      "reason": "vLLM 0.16.0 in ~/venv lacks Qwen3_5ForConditionalGeneration, Inkling2, Qwen4Exp, DeepseekV41, and Glm5Next (zero overlap with atlas-ingine supported families)."
+    }
+  }
+}
