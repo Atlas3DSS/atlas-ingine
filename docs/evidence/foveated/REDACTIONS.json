@@ -1,7 +1,7 @@
 {
  "folder": "docs/evidence/foveated",
  "scope": "README.md and every folder except thermal_kv_100m_rtx5090, gold1_ruler13_babilong_qtail24, gold2_agentx_matched_engines (each of those has its own MANIFEST.json)",
- "redacted": "User name, home and mount paths, host names, GPU serial identifiers, PCI addresses, job and lease identifiers, each replaced by a fixed placeholder. No line was removed and no number in any file was changed.",
+ "redacted": "User name, home and mount paths, host names, GPU serial identifiers, PCI addresses, rental numbers, job and lease identifiers, each replaced by a fixed placeholder. No line was removed and no number in any file was changed.",
  "placeholders": {
   "host_client": "client-host",
   "host_main": "workstation",
@@ -14,7 +14,9 @@
   "user_name": "user",
   "lease_id": "[lease-id]",
   "host_wsl": "local_4090",
-  "pci_bus": "[redacted-bus]"
+  "pci_bus": "[redacted-bus]",
+  "rental_id": "[rental-id]",
+  "container_host": "rented-host"
  },
  "replacements_by_rule": {
   "host_client": 18,
@@ -28,7 +30,9 @@
   "user_name": 468,
   "lease_id": 3,
   "host_wsl": 2,
-  "pci_bus": 7
+  "pci_bus": 7,
+  "rental_id": 1,
+  "container_host": 1
  },
  "hashes": "SHA256SUMS.txt here and in each folder describe the files as published. Hashes stored inside receipts, manifests and summaries (for example the sha256 map of an antipsyop_receipt.json, or hurdle_1652/manifest.json) describe the files before redaction and were not changed; sha256_before below is that earlier hash for each file changed here.",
  "files": [
@@ -323,6 +327,14 @@
    "sha256_before": "9d20ac71c0d2b13d9d8756b03ae31bec230c3e441bd5c802dd4ae495c933c5d1",
    "redactions": {
     "host_main": 1
+   }
+  },
+  {
+   "file": "agentx_4090/vast_4090_c4_900s_ecache/antipsyop_receipt.json",
+   "sha256_before": "40c6477a43c3a414ceab5154e6fc6a0af1308c9189d5803f332e343c7a53e829",
+   "redactions": {
+    "rental_id": 1,
+    "container_host": 1
    }
   }
  ]

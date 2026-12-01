@@ -1,7 +1,7 @@
 {
   "schema": "atlas-antipsyop-agentx/v1",
-  "run_label": "vast-63356895-4090-c4-900s-ecache",
-  "hostname": "792195de85d1",
+  "run_label": "vast-[rental-id]-4090-c4-900s-ecache",
+  "hostname": "rented-host",
   "start_utc": "2026-11-30T17:26:27Z",
   "end_utc": "2026-11-30T17:49:02Z",
   "elapsed_wall_s": 1355.33,
