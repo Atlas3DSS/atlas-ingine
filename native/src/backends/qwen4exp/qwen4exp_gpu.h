@@ -83,6 +83,9 @@ struct Qwen4ExpGpuLoadOptions {
   std::vector<std::uint64_t> stage_vram_cap_bytes;
   // Optional cap in bytes for the GPU expert LRU cache (0 = auto-size from free VRAM).
   std::uint64_t expert_cache_bytes = 0;
+  // Optional cap in bytes for the host RAM decoded-F32 PLE row cache
+  // (0 = default 524,288 rows / ~320 MiB at ple_head_dim=160).
+  std::uint64_t ple_cache_bytes = 0;
   // Optional Qwen 4 loop overrides (-1 / 0 = preserve model checkpoint config, which defaults 0, 0, 1 on QNF).
   int loop_start_layer = -1;
   int loop_end_layer = -1;
@@ -98,6 +101,8 @@ struct Qwen4ExpGpuLoadStats {
   std::uint64_t dense_device_bytes = 0;
   std::uint64_t expert_device_bytes = 0;
   std::uint64_t expert_cache_slots = 0;
+  std::uint64_t ple_cache_slots = 0;
+  std::uint64_t ple_cache_bytes = 0;
   std::uint64_t kv_state_device_bytes = 0;
   std::uint64_t scratch_device_bytes = 0;
   bool all_experts_resident = false;
@@ -192,6 +197,8 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   [[nodiscard]] const Qwen4ExpConfig& config() const noexcept;
   [[nodiscard]] const Qwen4ExpGpuLoadStats& load_stats() const noexcept { return load_stats_; }
   [[nodiscard]] Qwen4ExpExpertCacheStats expert_cache_stats() const noexcept;
+  [[nodiscard]] std::size_t ple_cache_slots() const noexcept;
+  [[nodiscard]] std::uint64_t ple_cache_bytes() const noexcept;
 
   // ingine::model::Generator
   std::string model_id() const override;

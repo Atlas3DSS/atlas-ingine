@@ -743,17 +743,14 @@ struct Qwen4ExpGpuSession::StateImpl {
 
 struct Qwen4ExpGpuBackend::Impl {
   static constexpr int kHostRing = StageCtx::kHostRing;
-  static constexpr std::size_t kPleCacheSets = std::size_t(1) << 17;  // 131,072 sets x 4 ways = 524,288 rows (~320 MiB)
   static constexpr std::size_t kPleCacheWays = 4u;
-  static constexpr std::size_t kPleCacheSlots = kPleCacheSets * kPleCacheWays;
-  static constexpr std::size_t kPleCacheSetMask = kPleCacheSets - 1u;
 
-  static std::size_t ple_cache_set(std::uint64_t row_idx) noexcept {
-    std::uint64_t x = row_idx;
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    return static_cast<std::size_t>(x) & kPleCacheSetMask;
+  std::size_t ple_cache_sets = std::size_t(1) << 17;  // 131,072 sets x 4 ways = 524,288 rows (~320 MiB at D=160)
+  std::size_t ple_cache_slots = (std::size_t(1) << 17) * kPleCacheWays;
+  std::uint64_t ple_cache_alloc_bytes = 0;
+
+  std::size_t ple_set_index(std::uint64_t row_idx) const noexcept {
+    return qwen4exp_ple_cache_set(row_idx, ple_cache_sets);
   }
 
   struct ParkedSessionData {
@@ -1060,6 +1057,14 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
   impl_->park_host_budget = options.park_host_bytes;
   impl_->cache_stats.vram_budget_bytes = static_cast<std::size_t>(impl_->park_vram_budget);
   impl_->cache_stats.host_budget_bytes = static_cast<std::size_t>(impl_->park_host_budget);
+  if (c.ple_head_dim > 0) {
+    const auto ple_geom = compute_ple_cache_geometry(c.ple_head_dim, options.ple_cache_bytes);
+    impl_->ple_cache_sets = ple_geom.num_sets;
+    impl_->ple_cache_slots = ple_geom.num_slots;
+    impl_->ple_cache_alloc_bytes = ple_geom.alloc_bytes;
+    load_stats_.ple_cache_slots = static_cast<std::uint64_t>(ple_geom.num_slots);
+    load_stats_.ple_cache_bytes = ple_geom.alloc_bytes;
+  }
   load_stats_.pins_verified = impl_->ckpt_id().shard_digests_verified;
   const int n_layers = c.num_hidden_layers;
   const int n_stages = static_cast<int>(devices.size());
@@ -1820,6 +1825,14 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
 Qwen4ExpGpuBackend::~Qwen4ExpGpuBackend() = default;
 
 const Qwen4ExpConfig& Qwen4ExpGpuBackend::config() const noexcept { return impl_->resolved_cfg; }
+std::size_t Qwen4ExpGpuBackend::ple_cache_slots() const noexcept {
+  return impl_->ple_cache_slots;
+}
+
+std::uint64_t Qwen4ExpGpuBackend::ple_cache_bytes() const noexcept {
+  return impl_->ple_cache_alloc_bytes;
+}
+
 Qwen4ExpExpertCacheStats Qwen4ExpGpuBackend::expert_cache_stats() const noexcept {
   Qwen4ExpExpertCacheStats out{};
   for (const auto& st : impl_->stages) {
@@ -2171,9 +2184,9 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
       const std::size_t total_ple_lookups = static_cast<std::size_t>(m) * static_cast<std::size_t>(n_ple_heads);
 
       if (impl_->ple_cache_tags.empty() && ple_d > 0) {
-        impl_->ple_cache_tags.assign(Impl::kPleCacheSlots, ~0ULL);
-        impl_->ple_cache_rr.assign(Impl::kPleCacheSets, 0u);
-        impl_->ple_cache_data.resize(Impl::kPleCacheSlots * ple_d);
+        impl_->ple_cache_tags.assign(impl_->ple_cache_slots, ~0ULL);
+        impl_->ple_cache_rr.assign(impl_->ple_cache_sets, 0u);
+        impl_->ple_cache_data.resize(impl_->ple_cache_slots * ple_d);
       }
 
       ple_rows.resize(static_cast<std::size_t>(n_ple_heads));
@@ -2205,15 +2218,15 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
           const std::uint64_t row_idx =
               static_cast<std::uint64_t>(ple_chunk_rows[r_base + static_cast<std::size_t>(h)]);
           const std::size_t dst_off = t_base + static_cast<std::size_t>(h) * ple_d;
-          const std::size_t base_slot = Impl::ple_cache_set(row_idx) * Impl::kPleCacheWays;
-          std::size_t hit_slot = Impl::kPleCacheSlots;
+          const std::size_t base_slot = impl_->ple_set_index(row_idx) * Impl::kPleCacheWays;
+          std::size_t hit_slot = impl_->ple_cache_slots;
           for (std::size_t w = 0; w < Impl::kPleCacheWays; ++w) {
             if (impl_->ple_cache_tags[base_slot + w] == row_idx) {
               hit_slot = base_slot + w;
               break;
             }
           }
-          if (hit_slot < Impl::kPleCacheSlots) {
+          if (hit_slot < impl_->ple_cache_slots) {
             std::memcpy(h_ple + dst_off, impl_->ple_cache_data.data() + hit_slot * ple_d, ple_d * sizeof(float));
           } else {
             misses.push_back(PleMissRef{row_idx, dst_off});
@@ -2239,6 +2252,17 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
           while (j < misses.size() && misses[j].row_idx == misses[i].row_idx) ++j;
           uniq.push_back(UniquePleMiss{misses[i].row_idx, i, j - i});
           i = j;
+        }
+
+        if (uniq.size() >= 2u) {
+          std::vector<std::uint64_t> uniq_rows;
+          uniq_rows.reserve(uniq.size());
+          for (const auto& u : uniq) uniq_rows.push_back(u.row_idx);
+          if (is_elastic) {
+            (void)impl_->elastic->prefetch_ple_rows(uniq_rows);
+          } else {
+            (void)impl_->gguf->prefetch_tensor_rows(*impl_->ple_table_entry, uniq_rows);
+          }
         }
 
         auto decode_range = [&](std::size_t u_begin, std::size_t u_end) {
@@ -2284,9 +2308,9 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
         }
 
         for (const auto& u : uniq) {
-          const std::size_t set_idx = Impl::ple_cache_set(u.row_idx);
+          const std::size_t set_idx = impl_->ple_set_index(u.row_idx);
           const std::size_t base_slot = set_idx * Impl::kPleCacheWays;
-          std::size_t dst_slot = Impl::kPleCacheSlots;
+          std::size_t dst_slot = impl_->ple_cache_slots;
           for (std::size_t w = 0; w < Impl::kPleCacheWays; ++w) {
             const std::uint64_t tag = impl_->ple_cache_tags[base_slot + w];
             if (tag == u.row_idx || tag == ~0ULL) {
@@ -2294,7 +2318,7 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
               break;
             }
           }
-          if (dst_slot == Impl::kPleCacheSlots) {
+          if (dst_slot == impl_->ple_cache_slots) {
             const std::size_t way = static_cast<std::size_t>(impl_->ple_cache_rr[set_idx] & 3u);
             impl_->ple_cache_rr[set_idx] = static_cast<std::uint8_t>((way + 1u) & 3u);
             dst_slot = base_slot + way;
@@ -4327,6 +4351,9 @@ void register_qwen4exp_cuda_backend() {
           }
           if (rt.offload_vram_mb > 0) {
             opts.expert_cache_bytes = static_cast<std::uint64_t>(rt.offload_vram_mb) * 1024ull * 1024ull;
+          }
+          if (rt.ple_cache_mb > 0) {
+            opts.ple_cache_bytes = static_cast<std::uint64_t>(rt.ple_cache_mb) * 1024ull * 1024ull;
           }
           return std::make_unique<Qwen4ExpGpuBackend>(opts);
         },

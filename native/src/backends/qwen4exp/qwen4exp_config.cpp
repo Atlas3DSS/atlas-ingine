@@ -1,6 +1,10 @@
 #include "backends/qwen4exp/qwen4exp_config.h"
 
+#include <algorithm>
 #include <cmath>
+#if defined(__linux__)
+#include <fcntl.h>
+#endif
 #include <cstdint>
 #include <limits>
 #include <sstream>
@@ -449,6 +453,101 @@ std::vector<int> parse_pp_vram_caps_mb_csv(const std::string& csv, const char* f
     pos = comma + 1;
   }
   return out;
+}
+
+std::size_t qwen4exp_prefetch_extents(std::span<const Qwen4ExpPrefetchExtent> extents) noexcept {
+#if defined(__linux__)
+  if (extents.empty()) return 0;
+  std::vector<Qwen4ExpPrefetchExtent> sorted;
+  sorted.reserve(extents.size());
+  for (const auto& e : extents) {
+    if (e.fd >= 0 && e.length > 0) sorted.push_back(e);
+  }
+  if (sorted.empty()) return 0;
+  std::sort(sorted.begin(), sorted.end(), [](const Qwen4ExpPrefetchExtent& a, const Qwen4ExpPrefetchExtent& b) {
+    if (a.fd != b.fd) return a.fd < b.fd;
+    return a.offset < b.offset;
+  });
+
+  constexpr std::uint64_t kPageMask = 4096ull - 1ull;
+  std::size_t issued = 0;
+  int cur_fd = -1;
+  std::uint64_t cur_begin = 0;
+  std::uint64_t cur_end = 0;
+
+  auto flush = [&]() noexcept {
+    if (cur_fd >= 0 && cur_end > cur_begin) {
+      (void)::posix_fadvise(cur_fd, static_cast<off_t>(cur_begin), static_cast<off_t>(cur_end - cur_begin),
+                            POSIX_FADV_WILLNEED);
+      ++issued;
+    }
+    cur_fd = -1;
+    cur_begin = 0;
+    cur_end = 0;
+  };
+
+  for (const auto& e : sorted) {
+    const std::uint64_t p_begin = e.offset & ~kPageMask;
+    const std::uint64_t raw_end =
+        (e.offset <= std::numeric_limits<std::uint64_t>::max() - e.length)
+            ? (e.offset + e.length)
+            : std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t p_end =
+        (raw_end <= std::numeric_limits<std::uint64_t>::max() - kPageMask)
+            ? ((raw_end + kPageMask) & ~kPageMask)
+            : raw_end;
+    if (e.fd == cur_fd && p_begin <= cur_end) {
+      cur_end = std::max(cur_end, p_end);
+    } else {
+      flush();
+      cur_fd = e.fd;
+      cur_begin = p_begin;
+      cur_end = p_end;
+    }
+  }
+  flush();
+  return issued;
+#else
+  (void)extents;
+  return 0;
+#endif
+}
+
+Qwen4ExpPleCacheGeometry compute_ple_cache_geometry(int ple_head_dim, std::uint64_t requested_bytes) noexcept {
+  Qwen4ExpPleCacheGeometry g;
+  if (ple_head_dim <= 0) return g;
+  constexpr std::size_t kWays = 4u;
+  constexpr std::size_t kDefaultSets = std::size_t(1) << 17;  // 524,288 slots (~320 MiB at ple_head_dim=160)
+  const std::uint64_t row_data_bytes = static_cast<std::uint64_t>(ple_head_dim) * sizeof(float);
+  const std::uint64_t bytes_per_set =
+      static_cast<std::uint64_t>(kWays) * (row_data_bytes + sizeof(std::uint64_t)) + sizeof(std::uint8_t);
+  std::size_t sets = kDefaultSets;
+  if (requested_bytes > 0) {
+    const std::uint64_t fit = requested_bytes / bytes_per_set;
+    const std::uint64_t capped = std::max<std::uint64_t>(
+        1ull, std::min<std::uint64_t>(fit, static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max() / kWays)));
+    sets = static_cast<std::size_t>(capped);
+  }
+  g.ways = kWays;
+  g.num_sets = sets;
+  g.num_slots = sets * kWays;
+  g.alloc_bytes = static_cast<std::uint64_t>(sets) * bytes_per_set;
+  return g;
+}
+
+std::size_t qwen4exp_ple_cache_set(std::uint64_t row_idx, std::size_t num_sets) noexcept {
+  if (num_sets <= 1u) return 0u;
+  std::uint64_t x = row_idx;
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  if ((num_sets & (num_sets - 1u)) == 0u) {
+    return static_cast<std::size_t>(x) & (num_sets - 1u);
+  }
+  x *= 0xc4ceb9fe1a85ec53ULL;
+  x ^= x >> 33;
+  return static_cast<std::size_t>(
+      (static_cast<unsigned __int128>(x) * static_cast<unsigned __int128>(num_sets)) >> 64);
 }
 
 }  // namespace ingine::backends::qwen4exp

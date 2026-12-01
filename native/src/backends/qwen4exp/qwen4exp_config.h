@@ -193,4 +193,29 @@ struct Qwen4ExpPpStagePlan {
 [[nodiscard]] std::vector<int> parse_pp_vram_caps_mb_csv(const std::string& csv,
                                                          const char* flag_name = "--pp-vram-cap-mb");
 
+struct Qwen4ExpPrefetchExtent {
+  int fd = -1;
+  std::uint64_t offset = 0;
+  std::uint64_t length = 0;
+};
+
+// Sorts valid extents by (fd, offset), coalesces overlapping/adjacent 4 KiB OS pages, and issues
+// non-blocking POSIX_FADV_WILLNEED hints. Returns the number of posix_fadvise() syscalls issued.
+std::size_t qwen4exp_prefetch_extents(std::span<const Qwen4ExpPrefetchExtent> extents) noexcept;
+
+struct Qwen4ExpPleCacheGeometry {
+  std::size_t num_sets = 0;
+  std::size_t num_slots = 0;
+  std::size_t ways = 4u;
+  std::uint64_t alloc_bytes = 0;
+};
+
+// Computes 4-way set-associative host PLE cache geometry.
+// `requested_bytes == 0` preserves the default 131,072 sets x 4 ways = 524,288 rows (~320 MiB at ple_head_dim=160).
+[[nodiscard]] Qwen4ExpPleCacheGeometry compute_ple_cache_geometry(int ple_head_dim,
+                                                                  std::uint64_t requested_bytes) noexcept;
+
+// Maps a PLE row index deterministically into [0, num_sets).
+[[nodiscard]] std::size_t qwen4exp_ple_cache_set(std::uint64_t row_idx, std::size_t num_sets) noexcept;
+
 }  // namespace ingine::backends::qwen4exp

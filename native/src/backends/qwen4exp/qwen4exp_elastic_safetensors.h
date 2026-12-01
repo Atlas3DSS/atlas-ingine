@@ -7,6 +7,7 @@
 #include "core/safetensors.h"
 #include "ingine/model_backend.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -108,13 +109,34 @@ class Qwen4ExpElasticSet {
   // O(1) host-side row lookup for token_embd (FP8, NVFP4, BF16, or F32) and host-only PLE shards (NVFP4, Q8_0, or F32).
   void read_embed_row_f32(std::uint64_t row_idx, std::span<float> out) const;
   void read_ple_row_f32(std::uint64_t row_idx, std::span<float> out) const;
+  // Batch OS page-cache readahead (POSIX_FADV_WILLNEED) for embedded PLE rows ahead of synchronous pread() workers.
+  std::size_t prefetch_ple_rows(std::span<const std::uint64_t> row_indices) const noexcept;
+  [[nodiscard]] std::uint64_t ple_read_calls() const noexcept {
+    return ple_read_calls_.calls.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] bool has_embedded_ple() const noexcept { return ple_num_shards_ > 0 && ple_format_ != "external"; }
 
  private:
+  struct PleReadCounter {
+    mutable std::atomic<std::uint64_t> calls{0};
+    PleReadCounter() = default;
+    PleReadCounter(const PleReadCounter&) noexcept : calls(0) {}
+    PleReadCounter& operator=(const PleReadCounter&) noexcept {
+      calls.store(0, std::memory_order_relaxed);
+      return *this;
+    }
+    PleReadCounter(PleReadCounter&& o) noexcept : calls(o.calls.load(std::memory_order_relaxed)) {}
+    PleReadCounter& operator=(PleReadCounter&& o) noexcept {
+      calls.store(o.calls.load(std::memory_order_relaxed), std::memory_order_relaxed);
+      return *this;
+    }
+  };
+
   struct PleChunkPtrs {
     const SafetensorsEntry* f32 = nullptr;
     const SafetensorsEntry* bf16 = nullptr;
     const SafetensorsEntry* q8_0_raw = nullptr;
+    const SafetensorsEntry* nvfp4_interleaved = nullptr;
     const SafetensorsEntry* codes = nullptr;
     const SafetensorsEntry* scales = nullptr;
     float scale2 = 1.0f;
@@ -134,6 +156,7 @@ class Qwen4ExpElasticSet {
   std::unordered_map<std::string, ElasticTensorKind> layer_kinds_;
   std::vector<float> ple_chunk_scale2_;
   std::vector<PleChunkPtrs> ple_chunk_entries_;
+  PleReadCounter ple_read_calls_;
   const SafetensorsEntry* embed_weight_entry_ = nullptr;
   const SafetensorsEntry* embed_scale_entry_ = nullptr;
   float embed_scale_ = 1.0f;

@@ -36,6 +36,19 @@ float decode_e4m3fn_host(std::uint8_t b) noexcept {
   return s ? -v : v;
 }
 
+void dequant_nvfp4_row_host(std::span<const std::uint8_t> codes, std::span<const std::uint8_t> scales,
+                            float scale2, std::span<float> out) noexcept {
+  const std::size_t n_blocks = scales.size();
+  for (std::size_t b = 0; b < n_blocks; ++b) {
+    const float sc = decode_e4m3fn_host(scales[b]) * scale2;
+    for (int i = 0; i < 8; ++i) {
+      const std::uint8_t pb = codes[b * 8u + static_cast<std::size_t>(i)];
+      out[b * 16u + static_cast<std::size_t>(2 * i)] = kE2M1Host[pb & 0x0fu] * sc;
+      out[b * 16u + static_cast<std::size_t>(2 * i + 1)] = kE2M1Host[pb >> 4] * sc;
+    }
+  }
+}
+
 float bf16_to_f32_host(std::uint16_t b) noexcept {
   const std::uint32_t bits = static_cast<std::uint32_t>(b) << 16;
   float out = 0.0f;
@@ -203,8 +216,8 @@ Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_headers(const std::filesystem::pa
     if (set.ple_num_shards_ < 0) {
       throw std::invalid_argument("hf_quant_config.json atlas_elastic.ple.num_shards must be >= 0");
     }
-    if (set.ple_format_ != "external" && set.ple_format_ != "nvfp4" && set.ple_format_ != "q8_0" &&
-        set.ple_format_ != "f32") {
+    if (set.ple_format_ != "external" && set.ple_format_ != "nvfp4" &&
+        set.ple_format_ != "nvfp4_interleaved" && set.ple_format_ != "q8_0" && set.ple_format_ != "f32") {
       throw std::invalid_argument("unsupported atlas_elastic.ple.format: '" + set.ple_format_ + "'");
     }
     if (set.ple_format_ == "external" && set.ple_num_shards_ > 0) {
@@ -444,23 +457,47 @@ Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_headers(const std::filesystem::pa
       total_ple_rows = checked_add_u64(total_ple_rows, rows_u, "total_ple_rows");
     };
 
-    if (set.ple_format_ == "nvfp4") {
+    if (set.ple_format_ == "nvfp4" || set.ple_format_ == "nvfp4_interleaved") {
       if ((c.ple_head_dim % 16) != 0) {
         throw std::invalid_argument("NVFP4 PLE requires ple_head_dim divisible by 16");
       }
+      const std::int64_t interleaved_cols = (ple_dim / 2) + (ple_dim / 16);
       set.ple_chunk_scale2_.resize(static_cast<std::size_t>(set.ple_num_shards_), 1.0f);
       for (int i = 0; i < set.ple_num_shards_; ++i) {
         const std::string pref = "ple.chunk_" + std::to_string(i);
-        const auto& w = set.require_tensor(pref + ".weight");
-        const auto& sc = set.require_tensor(pref + ".weight_scale");
+        const auto* inter = set.find_tensor(pref + ".nvfp4_interleaved");
+        const auto* w = set.find_tensor(pref + ".weight");
+        const auto* sc = set.find_tensor(pref + ".weight_scale");
         const auto& sc2 = set.require_tensor(pref + ".weight_scale_2");
-        if (w.dtype != "U8" || w.shape.size() != 2 || w.shape[1] != ple_dim / 2) {
-          throw std::invalid_argument(pref + ".weight NVFP4 dtype/shape mismatch against ple_head_dim");
+        if (set.ple_format_ == "nvfp4_interleaved") {
+          if (inter == nullptr) {
+            throw std::invalid_argument(pref + ".nvfp4_interleaved missing for ple.format == nvfp4_interleaved");
+          }
+          if (w != nullptr || sc != nullptr) {
+            throw std::invalid_argument(
+                pref + ": split weight/weight_scale disallowed for ple.format == nvfp4_interleaved");
+          }
+        } else {
+          if (inter != nullptr && (w != nullptr || sc != nullptr)) {
+            throw std::invalid_argument(pref + ": mixes nvfp4_interleaved and split weight/weight_scale tensors");
+          }
         }
-        check_chunk_rows(pref, i, w.shape[0]);
-        if (sc.dtype != "F8_E4M3" || sc.shape.size() != 2 || sc.shape[0] != w.shape[0] ||
-            sc.shape[1] != ple_dim / 16) {
-          throw std::invalid_argument(pref + ".weight_scale NVFP4 dtype/shape mismatch against ple_head_dim");
+        if (inter != nullptr) {
+          if (inter->dtype != "U8" || inter->shape.size() != 2 || inter->shape[1] != interleaved_cols) {
+            throw std::invalid_argument(pref + ".nvfp4_interleaved dtype/shape mismatch against ple_head_dim");
+          }
+          check_chunk_rows(pref, i, inter->shape[0]);
+        } else {
+          const auto& rw = set.require_tensor(pref + ".weight");
+          const auto& rsc = set.require_tensor(pref + ".weight_scale");
+          if (rw.dtype != "U8" || rw.shape.size() != 2 || rw.shape[1] != ple_dim / 2) {
+            throw std::invalid_argument(pref + ".weight NVFP4 dtype/shape mismatch against ple_head_dim");
+          }
+          check_chunk_rows(pref, i, rw.shape[0]);
+          if (rsc.dtype != "F8_E4M3" || rsc.shape.size() != 2 || rsc.shape[0] != rw.shape[0] ||
+              rsc.shape[1] != ple_dim / 16) {
+            throw std::invalid_argument(pref + ".weight_scale NVFP4 dtype/shape mismatch against ple_head_dim");
+          }
         }
         validate_scalar_entry(sc2, pref);
         set.ple_chunk_scale2_[static_cast<std::size_t>(i)] = set.read_scalar_f32(sc2);
@@ -559,9 +596,12 @@ void Qwen4ExpElasticSet::resolve_cached_entries() {
       dst.f32 = find_tensor(pref + ".f32");
     } else if (ple_format_ == "q8_0") {
       dst.q8_0_raw = find_tensor(pref + ".q8_0_raw");
-    } else if (ple_format_ == "nvfp4") {
-      dst.codes = find_tensor(pref + ".weight");
-      dst.scales = find_tensor(pref + ".weight_scale");
+    } else if (ple_format_ == "nvfp4" || ple_format_ == "nvfp4_interleaved") {
+      dst.nvfp4_interleaved = find_tensor(pref + ".nvfp4_interleaved");
+      if (dst.nvfp4_interleaved == nullptr) {
+        dst.codes = find_tensor(pref + ".weight");
+        dst.scales = find_tensor(pref + ".weight_scale");
+      }
       dst.scale2 = (static_cast<std::size_t>(i) < ple_chunk_scale2_.size())
                        ? ple_chunk_scale2_[static_cast<std::size_t>(i)]
                        : 1.0f;
@@ -1013,14 +1053,7 @@ void Qwen4ExpElasticSet::read_embed_row_f32(std::uint64_t row_idx, std::span<flo
     }
     read_tensor_bytes(w, checked_mul_u64(row_idx, H / 2, "embed nvfp4 code offset"), codes);
     read_tensor_bytes(sc_e, checked_mul_u64(row_idx, H / 16, "embed nvfp4 scale offset"), scales);
-    for (std::size_t b = 0; b < H / 16; ++b) {
-      const float sc = decode_e4m3fn_host(scales[b]) * embed_scale_;
-      for (int i = 0; i < 8; ++i) {
-        const std::uint8_t pb = codes[b * 8 + i];
-        out[b * 16 + 2 * i] = kE2M1Host[pb & 0x0fu] * sc;
-        out[b * 16 + 2 * i + 1] = kE2M1Host[pb >> 4] * sc;
-      }
-    }
+    dequant_nvfp4_row_host(codes, scales, embed_scale_, out);
     return;
   }
   if (embed_kind_ == ElasticTensorKind::Fp8) {
@@ -1087,6 +1120,7 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
       throw std::out_of_range("read_ple_row_f32 f32 row/dim mismatch");
     }
     const std::uint64_t row_bytes = checked_mul_u64(D, sizeof(float), "ple f32 row bytes");
+    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
     read_tensor_bytes(
         e, checked_mul_u64(local_row, row_bytes, "ple f32 offset"),
         std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(out.data()), static_cast<std::size_t>(row_bytes)));
@@ -1110,8 +1144,32 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
       raw_heap.resize(rb);
       raw = raw_heap;
     }
+    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
     read_tensor_bytes(e, checked_mul_u64(local_row, rb, "ple q8_0 offset"), raw);
     dequantize_row_to_f32(8u, raw, out);
+    return;
+  }
+  if (chunk.nvfp4_interleaved != nullptr) {
+    const auto& e = *chunk.nvfp4_interleaved;
+    const std::size_t code_bytes = D / 2u;
+    const std::size_t scale_bytes = D / 16u;
+    const std::size_t row_bytes = code_bytes + scale_bytes;
+    if ((D % 16) != 0 || local_row >= static_cast<std::uint64_t>(e.shape.at(0)) ||
+        static_cast<std::int64_t>(row_bytes) != e.shape.at(1)) {
+      throw std::out_of_range("read_ple_row_f32 nvfp4_interleaved row/dim mismatch");
+    }
+    std::array<std::uint8_t, 576> raw_stack{};
+    std::vector<std::uint8_t> raw_heap;
+    std::span<std::uint8_t> raw;
+    if (row_bytes <= raw_stack.size()) {
+      raw = std::span<std::uint8_t>(raw_stack.data(), row_bytes);
+    } else {
+      raw_heap.resize(row_bytes);
+      raw = raw_heap;
+    }
+    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
+    read_tensor_bytes(e, checked_mul_u64(local_row, row_bytes, "ple nvfp4_interleaved offset"), raw);
+    dequant_nvfp4_row_host(raw.first(code_bytes), raw.subspan(code_bytes, scale_bytes), chunk.scale2, out);
     return;
   }
   if (chunk.codes == nullptr || chunk.scales == nullptr) {
@@ -1127,7 +1185,6 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
       static_cast<std::int64_t>(D / 16) != sc_e.shape.at(1)) {
     throw std::out_of_range("read_ple_row_f32 NVFP4 row/dim mismatch");
   }
-  const float fac = chunk.scale2;
   std::array<std::uint8_t, 512> codes_stack{};
   std::array<std::uint8_t, 64> scales_stack{};
   std::vector<std::uint8_t> codes_heap, scales_heap;
@@ -1142,16 +1199,64 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
     codes = codes_heap;
     scales = scales_heap;
   }
+  ple_read_calls_.calls.fetch_add(2u, std::memory_order_relaxed);
   read_tensor_bytes(w, checked_mul_u64(local_row, D / 2, "ple nvfp4 code offset"), codes);
   read_tensor_bytes(sc_e, checked_mul_u64(local_row, D / 16, "ple nvfp4 scale offset"), scales);
-  for (std::size_t b = 0; b < D / 16; ++b) {
-    const float sc = decode_e4m3fn_host(scales[b]) * fac;
-    for (int i = 0; i < 8; ++i) {
-      const std::uint8_t pb = codes[b * 8 + i];
-      out[b * 16 + 2 * i] = kE2M1Host[pb & 0x0fu] * sc;
-      out[b * 16 + 2 * i + 1] = kE2M1Host[pb >> 4] * sc;
+  dequant_nvfp4_row_host(codes, scales, chunk.scale2, out);
+}
+
+std::size_t Qwen4ExpElasticSet::prefetch_ple_rows(std::span<const std::uint64_t> row_indices) const noexcept {
+  if (ple_num_shards_ <= 0 || ple_chunk_rows_ == 0 || ple_format_ == "external" || row_indices.empty()) {
+    return 0;
+  }
+  if (config_.ple_head_dim <= 0) return 0;
+  const std::uint64_t D = static_cast<std::uint64_t>(config_.ple_head_dim);
+  std::vector<Qwen4ExpPrefetchExtent> extents;
+  extents.reserve(row_indices.size() * 2u);
+
+  auto push_entry_extent = [&](const SafetensorsEntry& e, std::uint64_t rel_off, std::uint64_t len) noexcept {
+    if (e.shard_index >= shards_.size() || !shards_[e.shard_index].file) return;
+    const auto& sf = *shards_[e.shard_index].file;
+    if (sf.is_weight_pack() || sf.fd() < 0) return;
+    if (rel_off > e.byte_size || len == 0 || len > e.byte_size - rel_off) return;
+    if (e.data_offset > std::numeric_limits<std::uint64_t>::max() - rel_off) return;
+    extents.push_back(Qwen4ExpPrefetchExtent{sf.fd(), e.data_offset + rel_off, len});
+  };
+
+  for (std::uint64_t row_idx : row_indices) {
+    const std::uint64_t si_u64 = row_idx / ple_chunk_rows_;
+    const std::uint64_t local_row = row_idx % ple_chunk_rows_;
+    if (si_u64 >= static_cast<std::uint64_t>(ple_num_shards_) ||
+        si_u64 >= static_cast<std::uint64_t>(ple_chunk_entries_.size())) {
+      continue;
+    }
+    const auto& chunk = ple_chunk_entries_[static_cast<std::size_t>(si_u64)];
+    if (chunk.f32 != nullptr) {
+      const std::uint64_t rb = D * sizeof(float);
+      if (local_row <= std::numeric_limits<std::uint64_t>::max() / rb) {
+        push_entry_extent(*chunk.f32, local_row * rb, rb);
+      }
+    } else if (chunk.q8_0_raw != nullptr) {
+      if ((D % 32u) != 0) continue;
+      const std::uint64_t rb = (D / 32u) * 34u;
+      if (local_row <= std::numeric_limits<std::uint64_t>::max() / rb) {
+        push_entry_extent(*chunk.q8_0_raw, local_row * rb, rb);
+      }
+    } else if (chunk.nvfp4_interleaved != nullptr) {
+      if ((D % 16u) != 0) continue;
+      const std::uint64_t rb = (D / 2u) + (D / 16u);
+      if (local_row <= std::numeric_limits<std::uint64_t>::max() / rb) {
+        push_entry_extent(*chunk.nvfp4_interleaved, local_row * rb, rb);
+      }
+    } else if (chunk.codes != nullptr && chunk.scales != nullptr) {
+      if ((D % 16u) != 0) continue;
+      const std::uint64_t c_rb = D / 2u;
+      const std::uint64_t s_rb = D / 16u;
+      push_entry_extent(*chunk.codes, local_row * c_rb, c_rb);
+      push_entry_extent(*chunk.scales, local_row * s_rb, s_rb);
     }
   }
+  return qwen4exp_prefetch_extents(extents);
 }
 
 }  // namespace ingine::backends::qwen4exp

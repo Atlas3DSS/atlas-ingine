@@ -1282,6 +1282,27 @@ void Qwen4ExpGgufSet::read_tensor_row_f32(const GgufTensorEntry& entry, std::uin
   dequantize_row_to_f32(entry.type_id, raw, out_f32);
 }
 
+std::size_t Qwen4ExpGgufSet::prefetch_tensor_rows(const GgufTensorEntry& entry,
+                                                 std::span<const std::uint64_t> row_indices) const noexcept {
+  if (row_indices.empty() || entry.shard_index >= shards_.size()) return 0;
+  const auto& sh = shards_[entry.shard_index];
+  if (!sh.cached_fd || *sh.cached_fd < 0) return 0;
+  const int fd = *sh.cached_fd;
+  const std::uint64_t total_rows = entry.num_rows();
+  const std::uint64_t rb = entry.row_bytes();
+  if (rb == 0 || total_rows == 0) return 0;
+  std::vector<Qwen4ExpPrefetchExtent> extents;
+  extents.reserve(row_indices.size());
+  for (std::uint64_t r : row_indices) {
+    if (r >= total_rows) continue;
+    if (r > std::numeric_limits<std::uint64_t>::max() / rb) continue;
+    const std::uint64_t off = r * rb;
+    if (entry.data_offset > std::numeric_limits<std::uint64_t>::max() - off) continue;
+    extents.push_back(Qwen4ExpPrefetchExtent{fd, entry.data_offset + off, rb});
+  }
+  return qwen4exp_prefetch_extents(extents);
+}
+
 void Qwen4ExpGgufSet::read_tensor_rows_raw(const GgufTensorEntry& entry, std::uint64_t first_row, std::uint64_t count,
                                            std::span<std::uint8_t> out_raw) const {
   const std::uint64_t total_rows = entry.num_rows();

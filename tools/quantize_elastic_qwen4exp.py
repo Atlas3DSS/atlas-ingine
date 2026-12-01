@@ -681,8 +681,8 @@ def main() -> None:
                     help="Comma-separated multi-profile single-pass mode (e.g. atlas-70g,atlas-56g,atlas-42g)")
     ap.add_argument("--dst-root", default="",
                     help="Destination root for --profiles (writes <dst-root>/Qwen3.8-Flash-Next-<prof>-ingine)")
-    ap.add_argument("--ple-format", choices=("nvfp4", "q8_0", "f32", "external"), default="nvfp4",
-                    help="Host-only PLE table packaging: nvfp4 (~28.8 GB), q8_0 (~54.4 GB), f32, or external")
+    ap.add_argument("--ple-format", choices=("nvfp4", "nvfp4_interleaved", "q8_0", "f32", "external"), default="nvfp4",
+                    help="Host-only PLE packaging: nvfp4 (split), nvfp4_interleaved (1 pread/row), q8_0, f32, or external")
     ap.add_argument("--reuse-ple-dir", default="",
                     help="Optional existing Elastic pack dir to hardlink/copy pre-built ple-*.safetensors shards from")
     ap.add_argument("--copy-tokenizer-from", default="",
@@ -956,6 +956,8 @@ def main() -> None:
                     keys = [f"ple.chunk_{si}.q8_0_raw"]
                 elif eff_ple_fmt == "f32":
                     keys = [f"ple.chunk_{si}.f32"]
+                elif eff_ple_fmt == "nvfp4_interleaved":
+                    keys = [f"ple.chunk_{si}.nvfp4_interleaved", f"ple.chunk_{si}.weight_scale_2"]
                 else:
                     keys = [f"ple.chunk_{si}.weight", f"ple.chunk_{si}.weight_scale", f"ple.chunk_{si}.weight_scale_2"]
             else:
@@ -970,11 +972,19 @@ def main() -> None:
                     w_f32 = read_gguf_tensor_f32(pt, row0=r0, n_rows=cnt, dev=dev).to(dev)
                     codes, sc, sc2 = quantize_codebook_nd(w_f32, "nvfp4", per_expert=False)
                     del w_f32
-                    sd = {
-                        f"ple.chunk_{si}.weight": codes.cpu(),
-                        f"ple.chunk_{si}.weight_scale": sc.cpu(),
-                        f"ple.chunk_{si}.weight_scale_2": sc2.cpu(),
-                    }
+                    if eff_ple_fmt == "nvfp4_interleaved":
+                        interleaved = torch.cat([codes, sc.view(torch.uint8)], dim=1).contiguous()
+                        sd = {
+                            f"ple.chunk_{si}.nvfp4_interleaved": interleaved.cpu(),
+                            f"ple.chunk_{si}.weight_scale_2": sc2.cpu(),
+                        }
+                        del interleaved
+                    else:
+                        sd = {
+                            f"ple.chunk_{si}.weight": codes.cpu(),
+                            f"ple.chunk_{si}.weight_scale": sc.cpu(),
+                            f"ple.chunk_{si}.weight_scale_2": sc2.cpu(),
+                        }
                     del codes, sc, sc2
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
