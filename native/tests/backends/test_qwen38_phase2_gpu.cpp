@@ -373,12 +373,25 @@ void test_tc_guard_parking_and_ignore_eos(const std::filesystem::path& dir, cons
     }
   }
 
-  // Verify evict_caches(0) drains both VRAM and Host tiers.
+  // C1: Verify evict_caches(0) drains both VRAM and Host tiers WITHOUT wasted VRAM->Host demotions.
+  const auto cs_before_evict = be.cache_stats();
+  CHECK(cs_before_evict.vram_entries > 0);
   const std::uint64_t freed = be.evict_caches(0);
   CHECK(freed > 0);
+  const auto cs_after_evict = be.cache_stats();
   CHECK(be.residency_report().cache_device_bytes == 0);
+  CHECK(cs_after_evict.vram_entries == 0);
+  CHECK(cs_after_evict.host_entries == 0);
+  CHECK(cs_after_evict.host_demotions == cs_before_evict.host_demotions);
+  CHECK(cs_after_evict.d2h_park_bytes == cs_before_evict.d2h_park_bytes);
+
+  // B2: Verify configure_shifter_mode(Off) invalidates parked_cache cleanly (fail-closed ABI transition).
+  (void)run_generate(be, conv_a, 4, greedy, {}, "agentx", true, 32);
+  CHECK(be.cache_stats().vram_entries > 0);
+  (void)be.configure_shifter_mode(Qwen38ShifterMode::Off);
   CHECK(be.cache_stats().vram_entries == 0);
   CHECK(be.cache_stats().host_entries == 0);
+  CHECK(be.residency_report().cache_device_bytes == 0);
 
   std::printf("  [OK] tc_prefill guard + Tier-0 VRAM / Tier-1 Host parking + root + isolation + ignore_eos\n");
 }
@@ -447,7 +460,43 @@ void test_thermal_kv_overflow_and_ignore_eos(const std::filesystem::path& dir, c
     CHECK(t != toks1[0]);
   }
 
-  std::printf("  [OK] Thermal KV H256 Q4_0 overflow (600 > 512 phys, logical 589824, compactions=%d, parked=%llu B) + ignore_eos\n",
+  // C2: Verify lazy Thermal KV scratch buffers are accounted for in residency_report().device_bytes.
+  const auto rr_thermal = be.residency_report();
+  CHECK(rr_thermal.device_bytes >
+        rr_thermal.weights_device_bytes + rr_thermal.state_device_bytes + be.load_stats().scratch_device_bytes);
+
+  // B1 regression 1: prefill_chunk (320) >= vram_max_tokens (256) must clamp cleanly instead of throwing
+  // "unable to evict enough micro-pages to fit next chunk".
+  {
+    Qwen38DenseLoadOptions opt_b1 = opt;
+    opt_b1.prefill_chunk = 320;
+    opt_b1.thermal_vram_max_tokens = 256;
+    opt_b1.thermal_vram_target_tokens = 128;
+    Qwen38DenseBackend be_b1(opt_b1);
+    GenerateStats st_b1;
+    const auto toks_b1 = run_generate(be_b1, long_prompt, 8, greedy, {}, "", false, 0, &st_b1);
+    CHECK(st_b1.kv_mode == "thermal-q4");
+    CHECK(st_b1.elastic_compactions > 0);
+    CHECK(st_b1.generated_tokens == 8);
+    CHECK(toks_b1.size() == 8);
+  }
+
+  // B1 regression 2: large max_new_tokens squeezing avail_for_stream below prefill_chunk must clamp cleanly.
+  {
+    Qwen38DenseLoadOptions opt_b1b = opt;
+    opt_b1b.prefill_chunk = 256;
+    opt_b1b.thermal_vram_max_tokens = 256;
+    opt_b1b.thermal_vram_target_tokens = 128;
+    Qwen38DenseBackend be_b1b(opt_b1b);
+    GenerateStats st_b1b;
+    const auto toks_b1b = run_generate(be_b1b, long_prompt, 400, greedy, {}, "", false, 0, &st_b1b);
+    CHECK(st_b1b.kv_mode == "thermal-q4");
+    CHECK(st_b1b.elastic_compactions > 0);
+    CHECK(st_b1b.generated_tokens >= 1);
+    CHECK(!toks_b1b.empty());
+  }
+
+  std::printf("  [OK] Thermal KV H256 Q4_0 overflow (600 > 512 phys, logical 589824, compactions=%d, parked=%llu B) + ignore_eos + B1/C2 regressions\n",
               st1.elastic_compactions, static_cast<unsigned long long>(st1.elastic_parked_ram_bytes));
 }
 

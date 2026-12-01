@@ -436,6 +436,48 @@ struct Qwen38DenseBackend::Impl {
   std::uint64_t tc_sm120_fp8_calls = 0;
   std::unique_ptr<Qwen38ParkedCache> parked_cache;
 
+  std::string make_numeric_abi(bool tc_prefill_active, bool use_fast_attn) const {
+    const auto& c = manifest.config;
+    std::string abi;
+    if (use_tc_sm120) {
+      abi = "act=f16_tc;attn=fp8_e4m3_cal_tc;mlp=nvfp4_w4a16_tc;gdn=f32;kv=bf16;proj=sm120a_tc";
+    } else if (!manifest.elastic_profile.empty()) {
+      abi = "act=f32;elastic=" + manifest.elastic_profile + ";gdn=f32;kv=bf16";
+    } else if (c.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4) {
+      abi = "act=f32;attn=fp8_e4m3_cal;mlp=nvfp4_w4a32;gdn=f32;kv=bf16";
+    } else {
+      abi = "act=f32;attn=bf16;mlp=bf16;gdn=f32;kv=bf16";
+    }
+    abi += (use_fast_attn ? ";attn_kernel=gqa64" : ";attn_kernel=ref");
+    if (!use_tc_sm120 && tc_prefill_active && shifter_stats.mode == Qwen38ShifterMode::Off) {
+      abi += ";prefill=tc_bf16";
+    }
+    if (shifter_stats.mode != Qwen38ShifterMode::Off) {
+      abi += std::string(";shifter=") + to_string(shifter_stats.mode) + (shifter_stats.mlp_only ? ":mlp" : ":all");
+    }
+    return abi;
+  }
+
+  std::uint64_t lazy_scratch_device_bytes() const noexcept {
+    const std::uint64_t embed_bytes =
+        static_cast<std::uint64_t>(embed_conv_tmp.count + embed_rec_tmp.count + embed_pooled_dev.count +
+                                   embed_proj_dev.count) *
+            sizeof(float) +
+        static_cast<std::uint64_t>(embed_k_tmp.count + embed_v_tmp.count) * sizeof(__nv_bfloat16) +
+        static_cast<std::uint64_t>(embed_offsets_dev.count) * sizeof(std::int32_t);
+    const std::uint64_t thermal_bytes =
+        static_cast<std::uint64_t>(thermal_k_tmp.count + thermal_v_tmp.count) * sizeof(__nv_bfloat16) +
+        static_cast<std::uint64_t>(thermal_k_f32_tmp.count + thermal_v_f32_tmp.count + thermal_q_tap_tmp.count) *
+            sizeof(float) +
+        static_cast<std::uint64_t>(thermal_slots_dev.count) * sizeof(int) +
+        static_cast<std::uint64_t>(thermal_pos_dev.count) * sizeof(std::int64_t);
+    const std::uint64_t cublas_bytes =
+        static_cast<std::uint64_t>(cublas_ws.count) +
+        static_cast<std::uint64_t>(tc_w_bf16.count + tc_x_bf16.count) * sizeof(__nv_bfloat16);
+    const std::uint64_t shifter_bytes = shifter_stats.resident_bytes + shifter_stats.workspace_bytes;
+    return embed_bytes + thermal_bytes + cublas_bytes + shifter_bytes;
+  }
+
   explicit Impl(int dev_id) : ctx(dev_id) {
     ctx.bind_to_current_thread();
     cudaDeviceProp prop{};
@@ -1012,8 +1054,7 @@ struct Qwen38DenseBackend::Impl {
     entry.payload.kv_k_bytes = kv_k_bytes;
     entry.payload.kv_v_bytes = kv_v_bytes;
     entry.in_vram = dest_in_vram;
-    parked_cache->commit_entry(std::move(entry));
-    return true;
+    return parked_cache->commit_entry(std::move(entry), evictions_out);
   }
 
   void restore_parked_checkpoint(Qwen38DenseSession& sess, const Qwen38ParkedEntry& entry, bool from_vram) {
@@ -1978,22 +2019,9 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   ropt.max_batch = 1;
   const std::string kv_mode_str = options.thermal_enabled ? "thermal_q4" : "dense_bf16";
   profile_ = make_qwen38_worker_profile(m, ropt, kv_mode_str, "dense");
-  if (impl_->use_tc_sm120) {
-    profile_.state_identity.act_dtype = ingine::model::ActivationDtype::Fp16;
-    profile_.state_identity.numeric_abi =
-        std::string("act=f16_tc;attn=fp8_e4m3_cal_tc;mlp=nvfp4_w4a16_tc;gdn=f32;kv=bf16;proj=sm120a_tc") +
-        (options.use_fast_attn ? ";attn_kernel=gqa64" : ";attn_kernel=ref");
-  } else {
-    profile_.state_identity.act_dtype = ingine::model::ActivationDtype::Fp32;
-    profile_.state_identity.numeric_abi =
-        std::string(!m.elastic_profile.empty()
-                        ? ("act=f32;elastic=" + m.elastic_profile + ";gdn=f32;kv=bf16")
-                        : ((c.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4)
-                               ? "act=f32;attn=fp8_e4m3_cal;mlp=nvfp4_w4a32;gdn=f32;kv=bf16"
-                               : "act=f32;attn=bf16;mlp=bf16;gdn=f32;kv=bf16")) +
-        (options.use_fast_attn ? ";attn_kernel=gqa64" : ";attn_kernel=ref") +
-        (tc_prefill_active ? ";prefill=tc_bf16" : "");
-  }
+  profile_.state_identity.act_dtype =
+      impl_->use_tc_sm120 ? ingine::model::ActivationDtype::Fp16 : ingine::model::ActivationDtype::Fp32;
+  profile_.state_identity.numeric_abi = impl_->make_numeric_abi(tc_prefill_active, options.use_fast_attn);
   profile_.state_identity.kv_format =
       options.thermal_enabled ? "gdn_f32_conv_f32_kv_thermal_q4" : "gdn_f32_conv_f32_kv_bf16";
   load_stats_.tc_prefill_active = tc_prefill_active;
@@ -2522,8 +2550,8 @@ ingine::model::ResidencyReport Qwen38DenseBackend::residency_report() const {
   r.weights_device_bytes = load_stats_.weights_device_bytes;
   r.state_device_bytes = impl_->default_session ? impl_->default_session->state_bytes() : impl_->max_state_bytes;
   r.cache_device_bytes = static_cast<std::uint64_t>(parked.vram_used_bytes);
-  r.device_bytes =
-      r.weights_device_bytes + r.state_device_bytes + load_stats_.scratch_device_bytes + r.cache_device_bytes;
+  r.device_bytes = r.weights_device_bytes + r.state_device_bytes + load_stats_.scratch_device_bytes +
+                   impl_->lazy_scratch_device_bytes() + r.cache_device_bytes;
   const std::uint64_t ckpt_bytes =
       (impl_->default_session ? impl_->default_session->saved_checkpoint_bytes() : 0ull) +
       static_cast<std::uint64_t>(parked.host_used_bytes);
@@ -2538,7 +2566,7 @@ ingine::model::ResidencyReport Qwen38DenseBackend::residency_report() const {
 std::uint64_t Qwen38DenseBackend::evict_caches(std::uint64_t target_free_bytes) {
   std::uint64_t freed = 0;
   if (impl_->parked_cache) {
-    freed += impl_->parked_cache->evict_vram(target_free_bytes);
+    freed += impl_->parked_cache->evict_vram(target_free_bytes, /*allow_demote=*/(target_free_bytes > 0));
     if (target_free_bytes == 0 || freed < target_free_bytes) {
       const std::uint64_t rem = (target_free_bytes == 0) ? 0 : (target_free_bytes - freed);
       freed += impl_->parked_cache->evict_host(rem);
@@ -2574,19 +2602,7 @@ void Qwen38DenseBackend::reset_tc_sm120_stats() noexcept {
 void Qwen38DenseBackend::configure_883_ablation(bool pre_suffix_checkpoint, bool use_fast_attn) {
   impl_->opts.pre_suffix_checkpoint = pre_suffix_checkpoint;
   impl_->opts.use_fast_attn = use_fast_attn;
-  const auto& c = manifest().config;
-  if (impl_->use_tc_sm120) {
-    profile_.state_identity.numeric_abi =
-        std::string("act=f16_tc;attn=fp8_e4m3_cal_tc;mlp=nvfp4_w4a16_tc;gdn=f32;kv=bf16;proj=sm120a_tc") +
-        (use_fast_attn ? ";attn_kernel=gqa64" : ";attn_kernel=ref");
-  } else {
-    profile_.state_identity.numeric_abi =
-        std::string((c.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4)
-                        ? "act=f32;attn=fp8_e4m3_cal;mlp=nvfp4_w4a32;gdn=f32;kv=bf16"
-                        : "act=f32;attn=bf16;mlp=bf16;gdn=f32;kv=bf16") +
-        (use_fast_attn ? ";attn_kernel=gqa64" : ";attn_kernel=ref") +
-        (load_stats_.tc_prefill_active ? ";prefill=tc_bf16" : "");
-  }
+  profile_.state_identity.numeric_abi = impl_->make_numeric_abi(load_stats_.tc_prefill_active, use_fast_attn);
   if (impl_->default_session) {
     impl_->default_session->reset();
   }
@@ -3907,7 +3923,10 @@ void Qwen38DenseBackend::stream_prefill_thermal(Qwen38DenseSession& session, std
   ScopedCudaEvent ev_c0, ev_c1, ev_c2, ev_c3;
 
   const auto t_stream0 = std::chrono::steady_clock::now();
-  const int step_cap = std::max(1, impl_->opts.prefill_chunk);
+  // Clamp streaming step to the evictable window (vram_max_tokens - n_sinks - (micro - 1)) so maximal
+  // micro-page eviction always leaves enough free slots for the next chunk (guaranteed >= 1 by validation above).
+  const int max_evictable_step = std::max(1, cfg.vram_max_tokens - cfg.n_sinks - (micro - 1));
+  const int step_cap = std::max(1, std::min(impl_->opts.prefill_chunk, max_evictable_step));
   const std::size_t total_n = tokens.size();
 
   for (std::size_t off = 0; off < total_n; off += static_cast<std::size_t>(step_cap)) {
@@ -4226,12 +4245,19 @@ const Qwen38ShifterStats& Qwen38DenseBackend::shifter_stats() const noexcept { r
 
 Qwen38ShifterStats Qwen38DenseBackend::configure_shifter_mode(Qwen38ShifterMode mode, int fit_iters, bool mlp_only,
                                                               std::uint32_t protection_cap, float a4_clipping_factor) {
+  if (mode != Qwen38ShifterMode::Off && impl_->use_tc_sm120) {
+    throw std::logic_error(
+        "Qwen38DenseBackend::configure_shifter_mode cannot run when sm_120a in-place weight repacking is active; "
+        "reload with allow_tc_sm120=false or INGINE_QWEN38_TC_SM120=0");
+  }
   impl_->ctx.bind_to_current_thread();
   impl_->ctx.synchronize();
   impl_->clear_shifter_plans();
+  profile_.state_identity.numeric_abi = impl_->make_numeric_abi(load_stats_.tc_prefill_active, impl_->opts.use_fast_attn);
+  if (impl_->default_session) impl_->default_session->reset();
+  if (impl_->parked_cache) impl_->parked_cache->clear();
 
   if (mode == Qwen38ShifterMode::Off) {
-    if (impl_->default_session) impl_->default_session->reset();
     return impl_->shifter_stats;
   }
 
@@ -4332,6 +4358,9 @@ Qwen38ShifterStats Qwen38DenseBackend::configure_shifter_mode(Qwen38ShifterMode 
   try {
     for (std::size_t pi = 0; pi < candidates.size(); ++pi) {
       DevProj& p = *candidates[pi];
+      if (p.tc_sm120) {
+        throw std::logic_error("configure_shifter_mode encountered sm_120a-repacked projection");
+      }
       const std::size_t N = static_cast<std::size_t>(p.out_features);
       const std::size_t K = static_cast<std::size_t>(p.in_features);
       const std::size_t elems = N * K;
@@ -4493,10 +4522,17 @@ Qwen38ShifterStats Qwen38DenseBackend::configure_shifter_mode(Qwen38ShifterMode 
     stats.resident_bytes = total_resident_bytes;
     stats.workspace_bytes = static_cast<std::uint64_t>(max_ws_bytes);
     impl_->shifter_stats = stats;
+    profile_.state_identity.numeric_abi =
+        impl_->make_numeric_abi(load_stats_.tc_prefill_active, impl_->opts.use_fast_attn);
     if (impl_->default_session) impl_->default_session->reset();
+    if (impl_->parked_cache) impl_->parked_cache->clear();
     return impl_->shifter_stats;
   } catch (...) {
     impl_->clear_shifter_plans();
+    profile_.state_identity.numeric_abi =
+        impl_->make_numeric_abi(load_stats_.tc_prefill_active, impl_->opts.use_fast_attn);
+    if (impl_->default_session) impl_->default_session->reset();
+    if (impl_->parked_cache) impl_->parked_cache->clear();
     throw;
   }
 #endif
