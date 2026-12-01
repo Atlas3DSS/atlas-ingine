@@ -47,6 +47,7 @@ class Glm5StreamParser {
   int num_tokens() const noexcept { return num_tokens_; }
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
   const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_sequence_; }
+  bool stopped_by_string() const noexcept { return stopped_by_string_; }
 
  private:
   enum class Mode { Outside, Thinking, InToolName, InArgKey, ExpectArgValue, InArgValue, AfterArgValue };
@@ -95,8 +96,10 @@ class Glm5ChatFormat {
   static Glm5ChatFormat load(const std::filesystem::path& model_dir);
   static Glm5ChatFormat load_with_tokenizer(const std::filesystem::path& model_dir,
                                             const std::filesystem::path& tokenizer_override = {});
+  static Glm5ChatFormat load_with_loaded_tokenizer(const std::filesystem::path& model_dir, text::Tokenizer tok);
   static std::string_view default_template_source() noexcept;
   static Glm5ChatFormat from_strings(std::string_view tokenizer_json, std::string_view template_source);
+  static Glm5ChatFormat from_tokenizer(text::Tokenizer tok, std::string_view template_source);
 
   text::RenderedPrompt render(const nlohmann::ordered_json& messages, const nlohmann::ordered_json& tools,
                               const text::ChatOptions& options) const;

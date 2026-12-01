@@ -27,6 +27,7 @@ struct Glm5RunnerConfig {
   Glm5DsaStorageFormat indexer_storage = Glm5DsaStorageFormat::BF16;
   bool use_quantized_weights = true;
   bool vram_budget_is_total = false;
+  std::uint64_t kv_workspace_reserve_bytes = 2ULL << 30;
   Glm5ExpertTierConfig tier_config{};
 };
 

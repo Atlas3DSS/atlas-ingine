@@ -306,12 +306,14 @@ void Glm5CudaRunner::init_from_gguf(const Glm5GgufSet& set) {
     if (quantized_weights_ && cfg_.num_moe_layers() > 0) {
       Glm5ExpertTierConfig effective_tier_cfg = rcfg_.tier_config;
       if (rcfg_.vram_budget_is_total) {
+        const std::uint64_t kv_ws_guard =
+            rcfg_.kv_workspace_reserve_bytes > 0 ? rcfg_.kv_workspace_reserve_bytes : (2ULL << 30);
         const std::uint64_t reserved = fixed_weights_device_bytes_ + state_device_bytes_ +
-                                       effective_tier_cfg.lru_vram_budget_bytes + (2ULL << 30);
+                                       effective_tier_cfg.lru_vram_budget_bytes + kv_ws_guard;
         if (effective_tier_cfg.hot_vram_budget_bytes == std::numeric_limits<std::uint64_t>::max()) {
           std::size_t free_b = 0, total_b = 0;
           if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const std::uint64_t guard = effective_tier_cfg.lru_vram_budget_bytes + (2ULL << 30);
+            const std::uint64_t guard = effective_tier_cfg.lru_vram_budget_bytes + kv_ws_guard;
             effective_tier_cfg.hot_vram_budget_bytes = (free_b > guard) ? (free_b - guard) : 0ULL;
           }
         } else {

@@ -134,6 +134,15 @@ int main() {
 
   const ingine::text::ChatFormat fmt = ingine::text::ChatFormat::load(tmp);
   check(fmt.kind() == ingine::text::ChatFormatKind::Glm5, "ChatFormat::load detects Glm5 from tokenizer.json");
+  check(fmt.content_thinking_id() == *fmt.tokenizer().token_id("<think>"),
+        "ChatFormat exposes content_thinking_id == <think> for Glm5");
+  {
+    const auto sys_pref = fmt.render_system_prefix("You are Claude Code.", ingine::text::ChatOptions{});
+    check(sys_pref.root_prefix_tokens > 0 && sys_pref.ids.size() == static_cast<std::size_t>(sys_pref.root_prefix_tokens) &&
+              sys_pref.text.find("You are Claude Code.") != std::string::npos &&
+              sys_pref.text.find("<|user|>") == std::string::npos,
+          "ChatFormat::render_system_prefix works cleanly for Glm5");
+  }
 
   auto responder = [&](std::span<const std::int32_t> prompt_ids) -> std::variant<std::vector<std::int32_t>, std::string> {
     const std::string ptxt = fmt.decode(prompt_ids);
@@ -308,6 +317,10 @@ int main() {
       check(msg["content"] == "Direct non-thinking reply." && msg["reasoning_content"].is_null() &&
                 j["choices"][0]["finish_reason"] == "stop",
             "Probe A disables thinking cleanly and emits visible content");
+      const auto c_probe = gen->calls().back();
+      const auto& banned = c_probe.sampling.banned_tokens;
+      check(std::find(banned.begin(), banned.end(), fmt.content_thinking_id()) != banned.end(),
+            "Probe A reasoning.enabled=false bans <think> token via content_thinking_id");
     }
   }
 

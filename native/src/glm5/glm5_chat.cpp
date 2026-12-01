@@ -652,6 +652,20 @@ Glm5ChatFormat Glm5ChatFormat::load(const std::filesystem::path& model_dir) {
   return load_with_tokenizer(model_dir, {});
 }
 
+Glm5ChatFormat Glm5ChatFormat::load_with_loaded_tokenizer(const std::filesystem::path& model_dir, text::Tokenizer tok) {
+  const std::filesystem::path tmpl_direct = model_dir / "chat_template.jinja";
+  const std::filesystem::path tmpl_parent = model_dir.parent_path() / "chat_template.jinja";
+  std::string tmpl_src;
+  if (std::filesystem::is_regular_file(tmpl_direct)) {
+    tmpl_src = read_file_bytes(tmpl_direct);
+  } else if (std::filesystem::is_regular_file(tmpl_parent)) {
+    tmpl_src = read_file_bytes(tmpl_parent);
+  } else {
+    tmpl_src = std::string(default_template_source());
+  }
+  return from_tokenizer(std::move(tok), tmpl_src);
+}
+
 Glm5ChatFormat Glm5ChatFormat::load_with_tokenizer(const std::filesystem::path& model_dir,
                                                    const std::filesystem::path& tokenizer_override) {
   std::filesystem::path tok_path = tokenizer_override;
@@ -663,21 +677,14 @@ Glm5ChatFormat Glm5ChatFormat::load_with_tokenizer(const std::filesystem::path& 
       tok_path = direct;
     }
   }
-  const std::filesystem::path tmpl_direct = model_dir / "chat_template.jinja";
-  const std::filesystem::path tmpl_parent = model_dir.parent_path() / "chat_template.jinja";
-  std::string tmpl_src;
-  if (std::filesystem::is_regular_file(tmpl_direct)) {
-    tmpl_src = read_file_bytes(tmpl_direct);
-  } else if (std::filesystem::is_regular_file(tmpl_parent)) {
-    tmpl_src = read_file_bytes(tmpl_parent);
-  } else {
-    tmpl_src = std::string(default_template_source());
-  }
-  return from_strings(read_file_bytes(tok_path), tmpl_src);
+  return load_with_loaded_tokenizer(model_dir, text::Tokenizer::load_file(tok_path));
 }
 
 Glm5ChatFormat Glm5ChatFormat::from_strings(std::string_view tokenizer_json, std::string_view template_source) {
-  text::Tokenizer tok = text::Tokenizer::from_json(tokenizer_json);
+  return from_tokenizer(text::Tokenizer::from_json(tokenizer_json), template_source);
+}
+
+Glm5ChatFormat Glm5ChatFormat::from_tokenizer(text::Tokenizer tok, std::string_view template_source) {
   text::JinjaTemplate tmpl{std::string(template_source)};
   auto data = std::make_shared<Glm5FormatData>(std::move(tok), std::move(tmpl));
   data->think_open_id = data->tokenizer.token_id("<think>");

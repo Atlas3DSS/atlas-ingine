@@ -1456,6 +1456,43 @@ int main(int argc, char** argv) {
                       : worker_err);
     }
 
+    // 2G: Security & isolation invariants (allow_unverified never forges PinnedVerified; cache_namespace + root_prefix_tokens)
+    {
+      auto unv_gguf = std::make_shared<Glm5GgufSet>(tg.dir);
+      Glm5VerifiedCheckpoint unv_ckpt;
+      unv_ckpt.shard_count = static_cast<std::uint32_t>(unv_gguf->shards().size());
+      unv_ckpt.source_format = "gguf";
+      unv_ckpt.weight_backing = Glm5WeightBacking::DiskBackedOpenSet;
+      unv_ckpt.verified = false;
+      Glm5RuntimeBackendConfig cfg_unv = cfg_hot;
+      cfg_unv.allow_unverified = true;
+      cfg_unv.prefix_cache = true;  // must be forced off when allow_unverified=true
+      Glm5RuntimeBackend be_unv(syn_cfg, unv_gguf, unv_ckpt, cfg_unv);
+      check(be_unv.state_identity().checkpoint.verification_level == ingine::model::VerificationLevel::Unverified &&
+                !be_unv.state_identity().checkpoint.shard_digests_verified &&
+                !be_unv.capabilities().supports_prefix_cache &&
+                !be_unv.state_identity().is_reusable_with(be_unv.state_identity()),
+            "allow_unverified stays VerificationLevel::Unverified with prefix-cache disabled");
+      const auto unv_st1 = be_unv.generate(ingine::model::Prompt{prompt, {}, 0, "anthropic:unv", false}, 2, greedy, {}, {}, {});
+      const auto unv_st2 = be_unv.generate(ingine::model::Prompt{prompt, {}, 0, "anthropic:unv", false}, 2, greedy, {}, {}, {});
+      check(unv_st1.reused_tokens == 0 && unv_st2.reused_tokens == 0,
+            "allow_unverified never reuses cached prefixes across calls");
+
+      // Scoped namespace reuse + root-prefix checkpoint + cross-namespace isolation
+      Glm5RuntimeBackendConfig cfg_ns = cfg_hot;
+      cfg_ns.prefix_cache = true;
+      Glm5RuntimeBackend be_ns(syn_cfg, syn_gguf, ckpt, cfg_ns);
+      const int root_len = std::max(2, static_cast<int>(prompt.size()) / 2);
+      const auto st_a1 = be_ns.generate(ingine::model::Prompt{prompt, {}, root_len, "anthropic:tenantA", false}, 2, greedy, {}, {}, {});
+      std::vector<std::int32_t> prompt_a2(prompt.begin(), prompt.begin() + root_len);
+      prompt_a2.push_back((prompt.back() + 7) % syn_cfg.vocab_size);
+      prompt_a2.push_back((prompt.back() + 11) % syn_cfg.vocab_size);
+      const auto st_a2 = be_ns.generate(ingine::model::Prompt{prompt_a2, {}, root_len, "anthropic:tenantA", false}, 2, greedy, {}, {}, {});
+      const auto st_b1 = be_ns.generate(ingine::model::Prompt{prompt_a2, {}, root_len, "anthropic:tenantB", false}, 2, greedy, {}, {}, {});
+      check(st_a1.reused_tokens == 0 && st_a2.reused_tokens == root_len && st_b1.reused_tokens == 0,
+            "scoped cache_namespace reuses pinned root_prefix_tokens within tenantA and isolates tenantB");
+    }
+
     // 2E: In-place mutation fail-closed on runtime backend
     {
       std::ofstream app(tg.dir / "synth-00001-of-00002.gguf", std::ios::binary | std::ios::app);

@@ -43,28 +43,37 @@ Glm5CacheProfile build_cache_profile(const Glm5RuntimeBackendConfig& bcfg) {
 
 Glm5LiveSession::Glm5LiveSession(ingine::model::BackendStateIdentity identity, std::shared_ptr<const Glm5GgufSet> gguf,
                                  Glm5CudaRunner* runner_opt, std::size_t state_bytes, std::size_t max_checkpoints,
-                                 int device_id)
+                                 int device_id, bool allow_unverified)
     : identity_(std::move(identity)),
       gguf_(std::move(gguf)),
       runner_(runner_opt),
       state_bytes_(state_bytes),
       max_checkpoints_(std::max<std::size_t>(1, max_checkpoints)),
-      device_id_(runner_ != nullptr ? runner_->device_id() : device_id) {
+      device_id_(runner_ != nullptr ? runner_->device_id() : device_id),
+      allow_unverified_(allow_unverified) {
   if (!gguf_) {
-    throw std::invalid_argument("Glm5LiveSession: non-null verified Glm5GgufSet is required");
+    throw std::invalid_argument("Glm5LiveSession: non-null Glm5GgufSet is required");
   }
 }
 
 void Glm5LiveSession::ensure_backing_unchanged() const {
-  if (gguf_->is_mutated() || !gguf_->is_verified()) {
-    throw std::runtime_error("Glm5LiveSession: backing GGUF set is unverified or mutated");
+  if (gguf_->is_mutated()) {
+    throw std::runtime_error("Glm5LiveSession: backing GGUF set was mutated");
   }
-  if (!gguf_->fast_stat_unchanged()) {
-    (void)gguf_->revalidate_verified();
+  if (!allow_unverified_) {
+    if (!gguf_->is_verified()) {
+      throw std::runtime_error("Glm5LiveSession: backing GGUF set is unverified or mutated");
+    }
+    if (!gguf_->fast_stat_unchanged()) {
+      (void)gguf_->revalidate_verified();
+    }
+  } else if (!gguf_->fast_stat_unchanged()) {
+    throw std::runtime_error("Glm5LiveSession: unverified backing GGUF stat changed on disk");
   }
 }
 
 void Glm5LiveSession::reset() {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   Glm5ScopedCudaDeviceGuard dev_guard(device_id_);
   committed_tokens_.clear();
   checkpoints_.clear();
@@ -77,11 +86,14 @@ void Glm5LiveSession::reset() {
 }
 
 void Glm5LiveSession::reset_for_namespace(std::string cache_namespace) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   reset();
   identity_.cache_namespace = std::move(cache_namespace);
 }
 
 void Glm5LiveSession::save_checkpoint(bool pin_root) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  if (allow_unverified_) return;
   Glm5ScopedCudaDeviceGuard dev_guard(device_id_);
   ensure_backing_unchanged();
   if (runner_ == nullptr) {
@@ -105,13 +117,15 @@ void Glm5LiveSession::save_checkpoint(bool pin_root) {
 }
 
 void Glm5LiveSession::sync_committed_from_runner() {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   if (runner_ == nullptr) return;
   const auto live = runner_->committed_tokens();
   committed_tokens_.assign(live.begin(), live.end());
 }
 
 std::size_t Glm5LiveSession::restorable_prefix_len(std::size_t max_prefix_len) const noexcept {
-  if (gguf_->is_mutated() || !gguf_->is_verified() || !gguf_->fast_stat_unchanged()) return 0;
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  if (allow_unverified_ || gguf_->is_mutated() || !gguf_->is_verified() || !gguf_->fast_stat_unchanged()) return 0;
   const std::size_t tip = committed_tokens_.size();
   const std::size_t cap = std::min(max_prefix_len, tip);
   if (cap == 0) return 0;
@@ -123,6 +137,10 @@ std::size_t Glm5LiveSession::restorable_prefix_len(std::size_t max_prefix_len) c
 }
 
 void Glm5LiveSession::truncate(std::size_t new_token_count) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  if (allow_unverified_) {
+    throw std::logic_error("Glm5LiveSession::truncate: prefix cache disabled for unverified checkpoints");
+  }
   Glm5ScopedCudaDeviceGuard dev_guard(device_id_);
   ensure_backing_unchanged();
   if (new_token_count == 0 || new_token_count > committed_tokens_.size()) {
@@ -151,6 +169,8 @@ void Glm5LiveSession::truncate(std::size_t new_token_count) {
 }
 
 bool Glm5LiveSession::try_restore_prefix(std::size_t prefix_len) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  if (allow_unverified_) return false;
   try {
     ensure_backing_unchanged();
   } catch (...) {
@@ -180,20 +200,41 @@ Glm5RuntimeBackend::Glm5RuntimeBackend(const Glm5Config& cfg, std::shared_ptr<co
   if (!bcfg_.model_id.empty()) {
     cfg_.model_name = bcfg_.model_id;
   }
-  if (!gguf_ || gguf_->is_mutated() || !gguf_->is_verified()) {
-    throw std::invalid_argument("Glm5RuntimeBackend: requires an open verified unmutated Glm5GgufSet");
-  }
-  checkpoint_.validate();
-  if (gguf_->shards().size() != checkpoint_.shard_count ||
-      gguf_->verified_manifest_sha256() != checkpoint_.manifest_sha256) {
-    throw std::invalid_argument("Glm5RuntimeBackend: checkpoint digest disagrees with open Glm5GgufSet");
+  if (!gguf_ || gguf_->is_mutated()) {
+    throw std::invalid_argument("Glm5RuntimeBackend: requires an open unmutated Glm5GgufSet");
   }
   if (bcfg_.max_ctx <= 0 || bcfg_.prefill_chunk <= 0) {
     throw std::invalid_argument("Glm5RuntimeBackend: max_ctx and prefill_chunk must be positive");
   }
-
   const Glm5CacheProfile cprof = build_cache_profile(bcfg_);
-  worker_profile_ = make_glm5_worker_profile(cfg_, checkpoint_, cprof, bcfg_.kv_cache_mode, bcfg_.gear, 1, true);
+  if (bcfg_.allow_unverified) {
+    // Explicit --deep-allow-unverified path: never forge PinnedVerified and keep prefix-cache strictly disabled.
+    bcfg_.prefix_cache = false;
+    Glm5VerifiedCheckpoint synth_ckpt;
+    synth_ckpt.manifest_sha256.fill(0x01u);  // temporary placeholder strictly for profile layout; cleared below
+    synth_ckpt.shard_count = static_cast<std::uint32_t>(std::max<std::size_t>(1, gguf_->shards().size()));
+    synth_ckpt.source_format = "gguf";
+    synth_ckpt.weight_backing = Glm5WeightBacking::DiskBackedOpenSet;
+    synth_ckpt.verified = true;
+    worker_profile_ = make_glm5_worker_profile(cfg_, synth_ckpt, cprof, bcfg_.kv_cache_mode, bcfg_.gear, 1, true);
+    worker_profile_.capabilities.supports_prefix_cache = false;
+    worker_profile_.state_identity.checkpoint.verification_level = ingine::model::VerificationLevel::Unverified;
+    worker_profile_.state_identity.checkpoint.weight_manifest_verified = false;
+    worker_profile_.state_identity.checkpoint.shard_digests_verified = false;
+    worker_profile_.state_identity.checkpoint.shard_set_sha256.fill(0u);
+    checkpoint_.verified = false;
+    checkpoint_.manifest_sha256.fill(0u);
+  } else {
+    if (!gguf_->is_verified()) {
+      throw std::invalid_argument("Glm5RuntimeBackend: requires an open verified unmutated Glm5GgufSet");
+    }
+    checkpoint_.validate();
+    if (gguf_->shards().size() != checkpoint_.shard_count ||
+        gguf_->verified_manifest_sha256() != checkpoint_.manifest_sha256) {
+      throw std::invalid_argument("Glm5RuntimeBackend: checkpoint digest disagrees with open Glm5GgufSet");
+    }
+    worker_profile_ = make_glm5_worker_profile(cfg_, checkpoint_, cprof, bcfg_.kv_cache_mode, bcfg_.gear, 1, true);
+  }
 
   Glm5RunnerConfig rcfg;
   rcfg.device_id = bcfg_.device_id;
@@ -202,6 +243,7 @@ Glm5RuntimeBackend::Glm5RuntimeBackend(const Glm5Config& cfg, std::shared_ptr<co
   rcfg.indexer_storage = dsa_storage_from_indexer_format(cprof.indexer_format);
   rcfg.use_quantized_weights = bcfg_.use_quantized_weights;
   rcfg.vram_budget_is_total = bcfg_.vram_budget_is_total;
+  rcfg.kv_workspace_reserve_bytes = bcfg_.kv_workspace_reserve_bytes;
   rcfg.tier_config = bcfg_.tier_config;
 
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
@@ -211,29 +253,40 @@ Glm5RuntimeBackend::Glm5RuntimeBackend(const Glm5Config& cfg, std::shared_ptr<co
                                       glm5_dsa_storage_elem_bytes(rcfg.indexer_storage));
   session_ = std::make_unique<Glm5LiveSession>(worker_profile_.state_identity, gguf_, runner_.get(),
                                                static_cast<std::size_t>(est.total_session_bytes),
-                                               bcfg_.max_checkpoints_per_session, bcfg_.device_id);
+                                               bcfg_.max_checkpoints_per_session, bcfg_.device_id,
+                                               bcfg_.allow_unverified);
 }
 
 void Glm5RuntimeBackend::ensure_backing_unchanged() const {
-  if (gguf_->is_mutated() || !gguf_->is_verified()) {
+  if (gguf_->is_mutated()) {
     throw std::runtime_error("Glm5RuntimeBackend: backing GGUF set invalidated");
   }
-  if (!gguf_->fast_stat_unchanged()) {
-    (void)gguf_->revalidate_verified();
+  if (!bcfg_.allow_unverified) {
+    if (!gguf_->is_verified()) {
+      throw std::runtime_error("Glm5RuntimeBackend: backing GGUF set invalidated");
+    }
+    if (!gguf_->fast_stat_unchanged()) {
+      (void)gguf_->revalidate_verified();
+    }
+  } else if (!gguf_->fast_stat_unchanged()) {
+    throw std::runtime_error("Glm5RuntimeBackend: unverified backing GGUF stat changed on disk");
   }
 }
 
 void Glm5RuntimeBackend::reset_session() {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   ensure_backing_unchanged();
   session_->reset();
 }
 
 std::unique_ptr<ingine::model::BackendSession> Glm5RuntimeBackend::create_session() {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   ensure_backing_unchanged();
   return std::make_unique<Glm5LiveSession>(worker_profile_.state_identity, gguf_, nullptr, session_->state_bytes(),
-                                           bcfg_.max_checkpoints_per_session, bcfg_.device_id);
+                                           bcfg_.max_checkpoints_per_session, bcfg_.device_id,
+                                           bcfg_.allow_unverified);
 }
 
 ingine::model::BackendSession* Glm5RuntimeBackend::acquire_session(int slot) {
@@ -350,6 +403,7 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     const ingine::model::BackendRequest& req, int max_new_tokens, const ingine::model::Sampling& sampling,
     std::span<const std::int32_t> stop_ids, const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
     const ingine::model::PrefillCallback& on_prefill) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   ensure_backing_unchanged();
   ingine::model::validate_request_against_capabilities(capabilities(), max_model_len(), req.prompt, max_new_tokens,
@@ -376,7 +430,8 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
   ingine::model::GenerateStats stats;
   stats.prompt_tokens = prompt_len;
 
-  const bool allow_cache = bcfg_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
+  const bool allow_cache =
+      !bcfg_.allow_unverified && bcfg_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
   const std::string effective_ns =
       !req.cache_namespace.empty()
           ? req.cache_namespace
@@ -470,10 +525,12 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
   return stats;
 }
 
-void Glm5RuntimeBackend::evaluate_teacher_forced(std::span<const std::int32_t> token_ids,
-                                                 std::span<const int> capture_positions, bool use_prefix_cache,
-                                                 const ingine::model::LogitCallback& on_logits,
-                                                 std::span<const std::uint8_t> token_mask) {
+void Glm5RuntimeBackend::evaluate_teacher_forced_impl(std::span<const std::int32_t> token_ids,
+                                                      std::span<const int> capture_positions, bool use_prefix_cache,
+                                                      const std::string& cache_namespace,
+                                                      const ingine::model::LogitCallback& on_logits,
+                                                      std::span<const std::uint8_t> token_mask) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   ensure_backing_unchanged();
   if (!token_mask.empty()) {
@@ -498,20 +555,24 @@ void Glm5RuntimeBackend::evaluate_teacher_forced(std::span<const std::int32_t> t
     min_cap_pos = std::min(min_cap_pos, pos);
   }
 
+  const bool allow_cache = !bcfg_.allow_unverified && bcfg_.prefix_cache && use_prefix_cache;
+  const std::string effective_ns = cache_namespace.empty() ? bcfg_.cache_namespace : cache_namespace;
+
   std::size_t reused = 0;
-  if (use_prefix_cache && min_cap_pos > 0) {
+  if (allow_cache && min_cap_pos > 0) {
     ingine::model::SessionLookupQuery q;
     q.identity = worker_profile_.state_identity;
+    q.identity.cache_namespace = effective_ns;
     q.prompt_ids = token_ids.first(static_cast<std::size_t>(min_cap_pos));
     q.use_prefix_cache = true;
     const auto res = ingine::model::restore_session_prefix(*session_, q);
     if (res.hit) {
       reused = res.reused_tokens;
     } else {
-      session_->reset_for_namespace(bcfg_.cache_namespace);
+      session_->reset_for_namespace(effective_ns);
     }
   } else {
-    session_->reset_for_namespace(bcfg_.cache_namespace);
+    session_->reset_for_namespace(effective_ns);
   }
 
   std::vector<int> sorted_caps(capture_positions.begin(), capture_positions.end());
@@ -542,7 +603,19 @@ void Glm5RuntimeBackend::evaluate_teacher_forced(std::span<const std::int32_t> t
     }
     cursor += chunk_len;
   }
-  session_->save_checkpoint();
+  if (allow_cache) {
+    session_->save_checkpoint();
+  } else {
+    session_->sync_committed_from_runner();
+  }
+}
+
+void Glm5RuntimeBackend::evaluate_teacher_forced(std::span<const std::int32_t> token_ids,
+                                                 std::span<const int> capture_positions, bool use_prefix_cache,
+                                                 const ingine::model::LogitCallback& on_logits,
+                                                 std::span<const std::uint8_t> token_mask) {
+  evaluate_teacher_forced_impl(token_ids, capture_positions, use_prefix_cache, bcfg_.cache_namespace, on_logits,
+                               token_mask);
 }
 
 void Glm5RuntimeBackend::evaluate_teacher_forced(const ingine::model::BackendRequest& req,
@@ -551,10 +624,17 @@ void Glm5RuntimeBackend::evaluate_teacher_forced(const ingine::model::BackendReq
   if (!req.prompt.images.empty()) {
     throw std::invalid_argument("Glm5RuntimeBackend: images are not supported");
   }
-  evaluate_teacher_forced(req.prompt.ids, capture_positions, req.use_prefix_cache, on_logits, req.token_mask);
+  const std::string effective_ns =
+      !req.cache_namespace.empty()
+          ? req.cache_namespace
+          : (!req.prompt.cache_namespace.empty() ? req.prompt.cache_namespace : bcfg_.cache_namespace);
+  evaluate_teacher_forced_impl(req.prompt.ids, capture_positions,
+                               req.use_prefix_cache && !req.prompt.bypass_prefix_cache, effective_ns, on_logits,
+                               req.token_mask);
 }
 
 ingine::model::ResidencyReport Glm5RuntimeBackend::residency_report() const {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   return runner_->residency_report();
 }
 
@@ -563,11 +643,13 @@ ingine::model::AdmissionEstimate Glm5RuntimeBackend::admission_estimate(int max_
 }
 
 void Glm5RuntimeBackend::park_weights() {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   (void)runner_->park_weights(0);
 }
 
 std::uint64_t Glm5RuntimeBackend::evict_caches(std::uint64_t target_free_bytes) {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   return runner_->evict_caches(target_free_bytes);
 }
@@ -625,23 +707,30 @@ void register_glm5_cuda_backend() {
           }
           std::map<std::string, std::array<std::uint8_t, 32>> expected_map;
           std::shared_ptr<Glm5GgufSet> gguf;
+          bool unverified_mode = false;
           if (!rt.deep_pins_json.empty()) {
             const std::string key = rt.deep_pin_key.empty() ? "maya_xs_iq1_s" : rt.deep_pin_key;
             expected_map = load_glm5_pin_map_from_json(rt.deep_pins_json, key);
             gguf = std::make_shared<Glm5GgufSet>(Glm5GgufSet::open_verified(rt.model_dir, expected_map));
           } else if (rt.deep_allow_unverified) {
+            // Keep unverified checkpoints strictly unverified: do NOT self-hash/forge PinnedVerified.
             gguf = std::make_shared<Glm5GgufSet>(rt.model_dir);
-            for (const auto& d : gguf->compute_shard_digests()) {
-              expected_map.emplace(d.filename, d.sha256);
-            }
-            (void)gguf->verify_digests(expected_map);
+            unverified_mode = true;
           } else {
             throw std::invalid_argument(
                 "glm5-cuda requires --deep-pins-json (pinned verification) or explicit --deep-allow-unverified");
           }
 
           const Glm5Config cfg = Glm5Config::from_gguf_metadata(gguf->metadata());
-          const Glm5VerifiedCheckpoint ckpt = Glm5VerifiedCheckpoint::from_gguf_set(*gguf, expected_map);
+          Glm5VerifiedCheckpoint ckpt;
+          if (!unverified_mode) {
+            ckpt = Glm5VerifiedCheckpoint::from_gguf_set(*gguf, expected_map);
+          } else {
+            ckpt.shard_count = static_cast<std::uint32_t>(gguf->shards().size());
+            ckpt.source_format = "gguf";
+            ckpt.weight_backing = Glm5WeightBacking::DiskBackedOpenSet;
+            ckpt.verified = false;
+          }
           validate_glm5_runtime_options(cfg, rt, /*enable_phase2_tier_and_park=*/true);
 
           Glm5RuntimeBackendConfig bcfg;
@@ -652,13 +741,14 @@ void register_glm5_cuda_backend() {
           bcfg.prefill_chunk = rt.prefill_chunk > 0 ? std::min(rt.prefill_chunk, 1024) : 256;
           bcfg.use_quantized_weights = true;
           bcfg.vram_budget_is_total = true;
-          bcfg.prefix_cache = rt.prefix_cache;
+          bcfg.allow_unverified = unverified_mode;
+          bcfg.prefix_cache = !unverified_mode && rt.prefix_cache;
           bcfg.max_checkpoints_per_session = 8;
           bcfg.tier_config.hot_vram_budget_bytes =
               rt.deep_vram_budget_bytes > 0 ? rt.deep_vram_budget_bytes : std::numeric_limits<std::uint64_t>::max();
           bcfg.tier_config.warm_ram_budget_bytes = rt.deep_host_ram_budget_bytes;
           if (rt.deep_kv_reserve_bytes > 0) {
-            bcfg.tier_config.lru_vram_budget_bytes = std::min<std::uint64_t>(rt.deep_kv_reserve_bytes, 1ULL << 30);
+            bcfg.kv_workspace_reserve_bytes = rt.deep_kv_reserve_bytes;
           }
           if (rt.deep_lru_min_slots > 0) {
             bcfg.tier_config.min_lru_slots = static_cast<int>(rt.deep_lru_min_slots);

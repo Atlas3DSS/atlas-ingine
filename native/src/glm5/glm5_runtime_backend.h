@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <span>
@@ -33,6 +34,8 @@ struct Glm5RuntimeBackendConfig {
   bool use_quantized_weights = true;
   bool vram_budget_is_total = false;
   bool prefix_cache = true;
+  bool allow_unverified = false;
+  std::uint64_t kv_workspace_reserve_bytes = 2ULL << 30;
   Glm5ExpertTierConfig tier_config{};
   std::size_t max_checkpoints_per_session = 32;
   std::uint64_t default_rng_seed = 20261125ull;
@@ -42,7 +45,7 @@ class Glm5LiveSession final : public ingine::model::BackendSession {
  public:
   Glm5LiveSession(ingine::model::BackendStateIdentity identity, std::shared_ptr<const Glm5GgufSet> gguf,
                   Glm5CudaRunner* runner_opt, std::size_t state_bytes, std::size_t max_checkpoints = 32,
-                  int device_id = 0);
+                  int device_id = 0, bool allow_unverified = false);
 
   void reset() override;
   int device_id() const noexcept { return device_id_; }
@@ -75,6 +78,8 @@ class Glm5LiveSession final : public ingine::model::BackendSession {
   std::uint64_t last_restored_bytes_ = 0;
   double last_restore_seconds_ = 0.0;
   int device_id_ = 0;
+  bool allow_unverified_ = false;
+  mutable std::recursive_mutex mu_;
 };
 
 class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
@@ -134,6 +139,10 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
 
  private:
   void ensure_backing_unchanged() const;
+  void evaluate_teacher_forced_impl(std::span<const std::int32_t> token_ids, std::span<const int> capture_positions,
+                                    bool use_prefix_cache, const std::string& cache_namespace,
+                                    const ingine::model::LogitCallback& on_logits,
+                                    std::span<const std::uint8_t> token_mask);
   std::int32_t sample_next_token(std::span<const float> logits, const ingine::model::Sampling& sampling,
                                  std::mt19937_64& rng) const;
 
@@ -144,6 +153,7 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
   ingine::model::WorkerProfile worker_profile_;
   std::unique_ptr<Glm5CudaRunner> runner_;
   std::unique_ptr<Glm5LiveSession> session_;
+  mutable std::recursive_mutex mu_;
 };
 
 void register_glm5_cuda_backend();

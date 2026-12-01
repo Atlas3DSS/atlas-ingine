@@ -410,9 +410,10 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
   } else if (is_glm5) {
     data->kind = ChatFormatKind::Glm5;
     auto glm5_fmt = std::make_shared<ingine::glm5::Glm5ChatFormat>(
-        ingine::glm5::Glm5ChatFormat::load_with_tokenizer(model_dir, tok_path));
+        ingine::glm5::Glm5ChatFormat::load_with_loaded_tokenizer(model_dir, tok));
     data->think = require_id(tok, "<think>");
     data->end_think = require_id(tok, "</think>");
+    data->content_thinking = data->think;
     if (const auto eos = tok.token_id(ENDOFTEXT)) data->endoftext = *eos;
     for (int32_t sid : glm5_fmt->stop_ids()) data->stop_ids.insert(sid);
     data->glm5 = std::move(glm5_fmt);
@@ -754,6 +755,11 @@ RenderedPrompt ChatFormat::render_system_prefix(std::string_view system_prompt, 
         prefix_end = pos;
       }
     }
+  } else if (data_->kind == ChatFormatKind::Glm5) {
+    // Capture the leading [gMASK]<sop><|system|>... block strictly before the first <|user|> token.
+    if (full.root_prefix_tokens > 0 && static_cast<std::size_t>(full.root_prefix_tokens) < full.ids.size()) {
+      prefix_end = static_cast<std::size_t>(full.root_prefix_tokens);
+    }
   }
   if (prefix_end == 0 || prefix_end >= full.ids.size()) {
     throw ChatError("chat template did not emit a reusable leading system prefix", "warm_start_prompt");
@@ -827,8 +833,9 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     std::vector<Delta> out = glm5_parser_->feed(tok);
     num_tokens_ = glm5_parser_->num_tokens();
     finish_reason_ = glm5_parser_->finish_reason();
+    stopped_by_string_ = glm5_parser_->stopped_by_string();
     matched_stop_sequence_ = glm5_parser_->stop_sequence();
-    saw_stop_token_ = glm5_parser_->finished();
+    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_;
     return out;
   }
   std::vector<Delta> out;
@@ -922,8 +929,9 @@ std::vector<Delta> StreamParser::finish() {
     std::vector<Delta> out = glm5_parser_->finish();
     num_tokens_ = glm5_parser_->num_tokens();
     finish_reason_ = glm5_parser_->finish_reason();
+    stopped_by_string_ = glm5_parser_->stopped_by_string();
     matched_stop_sequence_ = glm5_parser_->stop_sequence();
-    saw_stop_token_ = glm5_parser_->finished();
+    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_;
     return out;
   }
   std::vector<Delta> out;
