@@ -1482,6 +1482,8 @@ int main(int argc, char** argv) {
       Glm5RuntimeBackendConfig cfg_ns = cfg_hot;
       cfg_ns.prefix_cache = true;
       Glm5RuntimeBackend be_ns(syn_cfg, syn_gguf, ckpt, cfg_ns);
+      check(be_ns.model_family() == "glm_flash" && be_ns.loop_passes() == 1,
+            "Glm5RuntimeBackend reports model_family == glm_flash and loop_passes == 1");
       const int root_len = std::max(2, static_cast<int>(prompt.size()) / 2);
       const auto st_a1 = be_ns.generate(ingine::model::Prompt{prompt, {}, root_len, "anthropic:tenantA", false}, 2, greedy, {}, {}, {});
       std::vector<std::int32_t> prompt_a2(prompt.begin(), prompt.begin() + root_len);

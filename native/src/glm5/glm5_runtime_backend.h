@@ -88,6 +88,8 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
                      const Glm5VerifiedCheckpoint& checkpoint, Glm5RuntimeBackendConfig backend_cfg);
 
   std::string model_id() const override { return worker_profile_.model_id; }
+  std::string model_family() const override { return "glm_flash"; }
+  int loop_passes() const override { return 1; }
   int max_model_len() const override { return bcfg_.max_ctx; }
 
   using ingine::model::ModelBackend::generate;
