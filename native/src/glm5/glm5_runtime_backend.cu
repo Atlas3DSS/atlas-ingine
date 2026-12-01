@@ -477,7 +477,12 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     if (need_root_ckpt && cursor < root_pos && cursor + chunk_len > root_pos) {
       chunk_len = root_pos - cursor;
     }
-    cur_logits = runner_->forward_chunk_last_logits(req.prompt.ids.subspan(cursor, chunk_len));
+    const bool is_final_chunk = (cursor + chunk_len >= req.prompt.ids.size());
+    if (is_final_chunk) {
+      cur_logits = runner_->forward_chunk_last_logits(req.prompt.ids.subspan(cursor, chunk_len));
+    } else {
+      runner_->forward_chunk_no_logits(req.prompt.ids.subspan(cursor, chunk_len));
+    }
     cursor += chunk_len;
     if (need_root_ckpt && cursor == root_pos) {
       session_->save_checkpoint(/*pin_root=*/true);

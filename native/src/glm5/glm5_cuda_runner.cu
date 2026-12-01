@@ -552,11 +552,15 @@ void Glm5CudaRunner::ensure_scratch(int T, int total_pools, int logits_rows_need
 
 std::vector<float> Glm5CudaRunner::forward_chunk(std::span<const std::int32_t> tokens, Glm5ForwardTrace* trace,
                                                  const Glm5RouteOverrideSpec* route_overrides) {
-  return forward_chunk_impl(tokens, false, trace, route_overrides);
+  return forward_chunk_impl(tokens, false, true, trace, route_overrides);
 }
 
 std::vector<float> Glm5CudaRunner::forward_chunk_last_logits(std::span<const std::int32_t> tokens) {
-  return forward_chunk_impl(tokens, true, nullptr, nullptr);
+  return forward_chunk_impl(tokens, true, true, nullptr, nullptr);
+}
+
+void Glm5CudaRunner::forward_chunk_no_logits(std::span<const std::int32_t> tokens) {
+  (void)forward_chunk_impl(tokens, true, false, nullptr, nullptr);
 }
 
 Glm5SharedRouterResult Glm5CudaRunner::eval_router_on_shared_ffn_norm(std::span<const float> shared_ffn_norm,
@@ -636,7 +640,7 @@ Glm5SharedRouterResult Glm5CudaRunner::eval_router_on_shared_ffn_norm(std::span<
 }
 
 std::vector<float> Glm5CudaRunner::forward_chunk_impl(std::span<const std::int32_t> tokens, bool last_token_only,
-                                                      Glm5ForwardTrace* trace,
+                                                      bool compute_logits, Glm5ForwardTrace* trace,
                                                       const Glm5RouteOverrideSpec* route_overrides) {
   Glm5ScopedCudaDeviceGuard dev_guard(device_id_);
   if (tokens.empty()) {
@@ -657,8 +661,8 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(std::span<const std::int32
     expert_tier_->ensure_ready();
   }
   const int total_pools = (pos0 + T) / cfg_.idx_kpool;
-  const int out_rows = last_token_only ? 1 : T;
-  ensure_scratch(T, total_pools, out_rows);
+  const int out_rows = !compute_logits ? 0 : (last_token_only ? 1 : T);
+  ensure_scratch(T, total_pools, std::max(1, out_rows));
 
   const int H = cfg_.n_embd;
   const int hc = cfg_.hc_mult;
@@ -682,7 +686,9 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(std::span<const std::int32
     if (trace != nullptr) trace->int_seams[key] = download_i32(buf, count, stream_);
   };
 
-  d_tokens_.copy_from_host(tokens.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t));
+  check_cuda_call(cudaMemcpyAsync(d_tokens_.p, tokens.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t),
+                                  cudaMemcpyHostToDevice, stream_),
+                  "cudaMemcpyAsync d_tokens");
   if (!quantized_weights_ || token_embd_.type_id == 0u) {
     glm5_cuda_embed_hc_init(static_cast<const float*>(token_embd_.buf.p),
                             static_cast<const std::int32_t*>(d_tokens_.p), static_cast<float*>(d_R_a_.p), T, hc, H,
@@ -1073,26 +1079,24 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(std::span<const std::int32
         run_linear(lw.ffn_down_shexp, static_cast<const float*>(d_ffn_act_.p), static_cast<float*>(d_shexp_out_.p), T,
                    H, ff_sh);
         maybe_record("ffn_shexp-" + std::to_string(il), d_shexp_out_, static_cast<std::size_t>(T) * H);
-        check_cuda_call(
-            cudaMemcpyAsync(d_block_out_.p, d_moe_out_.p, static_cast<std::size_t>(T) * H * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_),
-            "cudaMemcpyAsync moe_out");
-        glm5_cuda_add_inplace(static_cast<float*>(d_block_out_.p), static_cast<const float*>(d_shexp_out_.p), T * H,
+        glm5_cuda_add_inplace(static_cast<float*>(d_moe_out_.p), static_cast<const float*>(d_shexp_out_.p), T * H,
                               stream_);
-      } else {
-        check_cuda_call(
-            cudaMemcpyAsync(d_block_out_.p, d_moe_out_.p, static_cast<std::size_t>(T) * H * sizeof(float),
-                            cudaMemcpyDeviceToDevice, stream_),
-            "cudaMemcpyAsync moe_out");
       }
-      maybe_record("ffn_out-" + std::to_string(il), d_block_out_, static_cast<std::size_t>(T) * H);
+      maybe_record("ffn_out-" + std::to_string(il), d_moe_out_, static_cast<std::size_t>(T) * H);
     }
 
-    glm5_cuda_hc_post(static_cast<const float*>(d_block_out_.p), static_cast<const float*>(R_cur->p),
+    const float* ffn_out_ptr =
+        lw.is_dense_ffn ? static_cast<const float*>(d_block_out_.p) : static_cast<const float*>(d_moe_out_.p);
+    glm5_cuda_hc_post(ffn_out_ptr, static_cast<const float*>(R_cur->p),
                       static_cast<const float*>(d_hc_post_.p), static_cast<const float*>(d_hc_comb_.p),
                       static_cast<float*>(R_next->p), T, hc, H, stream_);
     std::swap(R_cur, R_next);
     maybe_record("l_out-" + std::to_string(il), *R_cur, static_cast<std::size_t>(T) * hc * H);
+  }
+
+  if (!compute_logits) {
+    committed_tokens_.insert(committed_tokens_.end(), tokens.begin(), tokens.end());
+    return {};
   }
 
   glm5_cuda_hc_head_mean(static_cast<const float*>(R_cur->p), static_cast<float*>(d_mixed_.p), T, hc, H, stream_);

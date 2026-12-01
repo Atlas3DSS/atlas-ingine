@@ -77,6 +77,7 @@ class Glm5CudaRunner final {
   std::vector<float> forward_chunk(std::span<const std::int32_t> tokens, Glm5ForwardTrace* trace = nullptr,
                                    const Glm5RouteOverrideSpec* route_overrides = nullptr);
   std::vector<float> forward_chunk_last_logits(std::span<const std::int32_t> tokens);
+  void forward_chunk_no_logits(std::span<const std::int32_t> tokens);
 
   // Diagnostic shared-router-input replay using production CUDA router weights/kernels across all MoE layers.
   Glm5SharedRouterResult eval_router_on_shared_ffn_norm(std::span<const float> shared_ffn_norm, int probes);
@@ -190,7 +191,7 @@ class Glm5CudaRunner final {
   ingine::DeviceBuffer upload_f32_tensor(const Glm5GgufSet& set, const std::string& name);
   QuantDeviceTensor upload_weight_matrix(const Glm5GgufSet& set, const std::string& name);
   std::vector<float> forward_chunk_impl(std::span<const std::int32_t> tokens, bool last_token_only,
-                                        Glm5ForwardTrace* trace,
+                                        bool compute_logits, Glm5ForwardTrace* trace,
                                         const Glm5RouteOverrideSpec* route_overrides);
 
   Glm5Config cfg_;

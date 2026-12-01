@@ -1,5 +1,6 @@
 #include "glm5/glm5_chat.h"
 #include "glm5/glm5_config.h"
+#include "glm5/glm5_cuda_ops.h"
 #include "glm5/glm5_cuda_quant.h"
 #include "glm5/glm5_cuda_runner.h"
 #include "glm5/glm5_expert_profile.h"
@@ -1025,6 +1026,217 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (mode == "bench-phase3") {
+    // Standalone Phase-3 CUDA kernel benchmark at real GLM-5.3-Flash dimensions (H=4096, 288E, k=8, ff_exp=1536, IQ1_S).
+    auto time_cuda_ms = [](int iters, auto&& fn) -> double {
+      fn();
+      CUDA_OK(cudaDeviceSynchronize());
+      cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+      CUDA_OK(cudaEventCreate(&ev0));
+      CUDA_OK(cudaEventCreate(&ev1));
+      CUDA_OK(cudaEventRecord(ev0, nullptr));
+      for (int i = 0; i < iters; ++i) fn();
+      CUDA_OK(cudaEventRecord(ev1, nullptr));
+      CUDA_OK(cudaEventSynchronize(ev1));
+      float ms = 0.0f;
+      CUDA_OK(cudaEventElapsedTime(&ms, ev0, ev1));
+      cudaEventDestroy(ev0);
+      cudaEventDestroy(ev1);
+      return static_cast<double>(ms) / static_cast<double>(iters);
+    };
+
+    std::mt19937 brng(18581858);
+    constexpr int H = 4096;
+    constexpr int FF = 1536;
+    constexpr int E = 288;
+    constexpr int K = 8;
+    constexpr int T_PRE = 512;
+
+    // 1) Dense 4096x4096 IQ1_S & Q8_0 linear at T=1 and T=512
+    const auto iq1_mat = make_valid_random_blocks(19u, static_cast<std::uint64_t>(H) * H, brng);
+    const auto q8_mat = make_valid_random_blocks(8u, static_cast<std::uint64_t>(H) * H, brng);
+    std::vector<float> h_x(static_cast<std::size_t>(T_PRE) * H, 0.01f);
+    void* d_iq1 = nullptr;
+    void* d_q8 = nullptr;
+    float* d_x = nullptr;
+    float* d_y = nullptr;
+    CUDA_OK(cudaMalloc(&d_iq1, iq1_mat.size()));
+    CUDA_OK(cudaMalloc(&d_q8, q8_mat.size()));
+    CUDA_OK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_y, h_x.size() * sizeof(float)));
+    CUDA_OK(cudaMemcpy(d_iq1, iq1_mat.data(), iq1_mat.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_q8, q8_mat.data(), q8_mat.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    const double lin_iq1_t1 = time_cuda_ms(20, [&] { glm5_cuda_linear_quant(19u, d_iq1, d_x, d_y, 1, H, H, nullptr); });
+    const double lin_iq1_t512 = time_cuda_ms(5, [&] { glm5_cuda_linear_quant(19u, d_iq1, d_x, d_y, T_PRE, H, H, nullptr); });
+    const double lin_q8_t1 = time_cuda_ms(20, [&] { glm5_cuda_linear_quant(8u, d_q8, d_x, d_y, 1, H, H, nullptr); });
+    const double lin_q8_t512 = time_cuda_ms(5, [&] { glm5_cuda_linear_quant(8u, d_q8, d_x, d_y, T_PRE, H, H, nullptr); });
+    cudaFree(d_iq1);
+    cudaFree(d_q8);
+
+    // 2) MoE 288E x k=8 x (H=4096, FF=1536) IQ1_S: ungrouped indexed vs grouped
+    const std::size_t gate_exp_bytes = (static_cast<std::size_t>(FF) * H / 256u) * 50u;
+    const std::size_t down_exp_bytes = (static_cast<std::size_t>(H) * FF / 256u) * 50u;
+    // Allocate 16 distinct random expert blobs and alias across 288 ptr slots to keep benchmark VRAM < 1 GB
+    constexpr int kUniqueExp = 16;
+    const auto g_blob = make_valid_random_blocks(19u, static_cast<std::uint64_t>(kUniqueExp) * FF * H, brng);
+    const auto u_blob = make_valid_random_blocks(19u, static_cast<std::uint64_t>(kUniqueExp) * FF * H, brng);
+    const auto d_blob = make_valid_random_blocks(19u, static_cast<std::uint64_t>(kUniqueExp) * H * FF, brng);
+    std::uint8_t* d_g_pool = nullptr;
+    std::uint8_t* d_u_pool = nullptr;
+    std::uint8_t* d_d_pool = nullptr;
+    CUDA_OK(cudaMalloc(&d_g_pool, g_blob.size()));
+    CUDA_OK(cudaMalloc(&d_u_pool, u_blob.size()));
+    CUDA_OK(cudaMalloc(&d_d_pool, d_blob.size()));
+    CUDA_OK(cudaMemcpy(d_g_pool, g_blob.data(), g_blob.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_u_pool, u_blob.data(), u_blob.size(), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_d_pool, d_blob.data(), d_blob.size(), cudaMemcpyHostToDevice));
+
+    std::vector<const void*> h_gptrs(E), h_uptrs(E), h_dptrs(E);
+    for (int e = 0; e < E; ++e) {
+      h_gptrs[e] = d_g_pool + static_cast<std::size_t>(e % kUniqueExp) * gate_exp_bytes;
+      h_uptrs[e] = d_u_pool + static_cast<std::size_t>(e % kUniqueExp) * gate_exp_bytes;
+      h_dptrs[e] = d_d_pool + static_cast<std::size_t>(e % kUniqueExp) * down_exp_bytes;
+    }
+    void** d_gptrs = nullptr;
+    void** d_uptrs = nullptr;
+    void** d_dptrs = nullptr;
+    CUDA_OK(cudaMalloc(&d_gptrs, E * sizeof(void*)));
+    CUDA_OK(cudaMalloc(&d_uptrs, E * sizeof(void*)));
+    CUDA_OK(cudaMalloc(&d_dptrs, E * sizeof(void*)));
+    CUDA_OK(cudaMemcpy(d_gptrs, h_gptrs.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_uptrs, h_uptrs.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_dptrs, h_dptrs.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
+
+    std::vector<std::int32_t> h_topk(static_cast<std::size_t>(T_PRE) * K);
+    std::vector<float> h_tw(static_cast<std::size_t>(T_PRE) * K, 0.125f);
+    for (int t = 0; t < T_PRE; ++t) {
+      for (int i = 0; i < K; ++i) h_topk[t * K + i] = static_cast<std::int32_t>((t * 17 + i * 31) % E);
+    }
+    std::int32_t* d_topk = nullptr;
+    float* d_tw = nullptr;
+    float* d_eh = nullptr;
+    float* d_dslots = nullptr;
+    std::int32_t* d_tiles = nullptr;
+    std::int32_t* d_tot_tiles = nullptr;
+    std::int32_t* d_stok = nullptr;
+    std::int32_t* d_sti = nullptr;
+    const int max_tiles = glm5_cuda_moe_group_max_tiles(T_PRE, K, E, kGlm5MoeGroupTileT);
+    CUDA_OK(cudaMalloc(&d_topk, h_topk.size() * sizeof(std::int32_t)));
+    CUDA_OK(cudaMalloc(&d_tw, h_tw.size() * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_eh, static_cast<std::size_t>(T_PRE) * K * FF * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_dslots, static_cast<std::size_t>(T_PRE) * K * H * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_tiles, static_cast<std::size_t>(max_tiles) * 3u * sizeof(std::int32_t)));
+    CUDA_OK(cudaMalloc(&d_tot_tiles, sizeof(std::int32_t)));
+    CUDA_OK(cudaMalloc(&d_stok, h_topk.size() * sizeof(std::int32_t)));
+    CUDA_OK(cudaMalloc(&d_sti, h_topk.size() * sizeof(std::int32_t)));
+    CUDA_OK(cudaMemcpy(d_topk, h_topk.data(), h_topk.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+    CUDA_OK(cudaMemcpy(d_tw, h_tw.data(), h_tw.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    const double moe_t1_ms = time_cuda_ms(20, [&] {
+      glm5_cuda_moe_gate_up_swiglu_indexed(d_x, d_topk, d_gptrs, d_uptrs, 19u, 19u, d_eh, 1, H, K, FF, 7.0f, nullptr);
+      glm5_cuda_moe_down_accum_indexed(d_eh, d_topk, d_tw, d_dptrs, 19u, d_y, 1, H, K, FF, nullptr);
+    });
+    const double moe_t512_idx_ms = time_cuda_ms(2, [&] {
+      glm5_cuda_moe_gate_up_swiglu_indexed(d_x, d_topk, d_gptrs, d_uptrs, 19u, 19u, d_eh, T_PRE, H, K, FF, 7.0f, nullptr);
+      glm5_cuda_moe_down_accum_indexed(d_eh, d_topk, d_tw, d_dptrs, 19u, d_y, T_PRE, H, K, FF, nullptr);
+    });
+    const double moe_grp_sort_ms = time_cuda_ms(5, [&] {
+      glm5_cuda_moe_group_tokens(d_topk, T_PRE, K, E, kGlm5MoeGroupTileT, d_tiles, d_tot_tiles, d_stok, d_sti, nullptr);
+    });
+    std::int32_t h_tot_tiles = 0;
+    CUDA_OK(cudaMemcpy(&h_tot_tiles, d_tot_tiles, sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+    const double moe_grp_gu_ms = time_cuda_ms(5, [&] {
+      glm5_cuda_moe_gate_up_swiglu_grouped(d_x, d_gptrs, d_uptrs, 19u, 19u, d_tiles, d_tot_tiles, max_tiles, d_stok,
+                                           d_sti, d_eh, H, K, FF, 7.0f, nullptr);
+    });
+    const double moe_grp_dn_ms = time_cuda_ms(5, [&] {
+      glm5_cuda_moe_down_grouped(d_eh, d_tw, d_dptrs, 19u, d_tiles, d_tot_tiles, max_tiles, d_sti, d_dslots, d_y,
+                                 T_PRE, H, K, FF, nullptr);
+    });
+    const double moe_t512_grp_ms = time_cuda_ms(5, [&] {
+      glm5_cuda_moe_group_tokens(d_topk, T_PRE, K, E, kGlm5MoeGroupTileT, d_tiles, d_tot_tiles, d_stok, d_sti, nullptr);
+      glm5_cuda_moe_gate_up_swiglu_grouped(d_x, d_gptrs, d_uptrs, 19u, 19u, d_tiles, d_tot_tiles, max_tiles, d_stok,
+                                           d_sti, d_eh, H, K, FF, 7.0f, nullptr);
+      glm5_cuda_moe_down_grouped(d_eh, d_tw, d_dptrs, 19u, d_tiles, d_tot_tiles, max_tiles, d_sti, d_dslots, d_y,
+                                 T_PRE, H, K, FF, nullptr);
+    });
+
+    cudaFree(d_g_pool); cudaFree(d_u_pool); cudaFree(d_d_pool);
+    cudaFree(d_gptrs); cudaFree(d_uptrs); cudaFree(d_dptrs);
+    cudaFree(d_topk); cudaFree(d_tw); cudaFree(d_eh); cudaFree(d_dslots);
+    cudaFree(d_tiles); cudaFree(d_tot_tiles); cudaFree(d_stok); cudaFree(d_sti);
+    cudaFree(d_x); cudaFree(d_y);
+
+    // 3) KDA scan (nh=32, dk=128, T=512)
+    constexpr int NH_KDA = 32, DK = 128;
+    float *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_g1 = nullptr, *d_beta = nullptr, *d_S = nullptr, *d_o = nullptr;
+    CUDA_OK(cudaMalloc(&d_q, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_k, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_v, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_g1, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_beta, static_cast<std::size_t>(T_PRE) * NH_KDA * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_S, static_cast<std::size_t>(NH_KDA) * DK * DK * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_o, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMemset(d_q, 0, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMemset(d_k, 0, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMemset(d_v, 0, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMemset(d_g1, 0, static_cast<std::size_t>(T_PRE) * NH_KDA * DK * sizeof(float)));
+    CUDA_OK(cudaMemset(d_beta, 0, static_cast<std::size_t>(T_PRE) * NH_KDA * sizeof(float)));
+    CUDA_OK(cudaMemset(d_S, 0, static_cast<std::size_t>(NH_KDA) * DK * DK * sizeof(float)));
+    const double kda_t512_ms = time_cuda_ms(10, [&] {
+      glm5_cuda_kda_scan_stateful(d_q, d_k, d_v, d_g1, d_beta, d_S, d_o, T_PRE, NH_KDA, DK, nullptr);
+    });
+    cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_g1); cudaFree(d_beta); cudaFree(d_S); cudaFree(d_o);
+
+    // 4) DSA pool scoring + parallel radix top-k at pos=15000, T=512, total_pools=3878
+    constexpr int POS0 = 15000, TOTAL_POOLS = (POS0 + T_PRE) / 4, IDX_H = 32, IDX_D = 128, TOPK = 2048, KPOOL = 4;
+    constexpr int MAX_CELLS = TOPK + KPOOL;
+    float *d_iq = nullptr, *d_iw = nullptr, *d_scores = nullptr;
+    void* d_pk = nullptr;
+    std::int32_t *d_cc = nullptr, *d_ci = nullptr;
+    CUDA_OK(cudaMalloc(&d_iq, static_cast<std::size_t>(T_PRE) * IDX_H * IDX_D * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_pk, static_cast<std::size_t>(TOTAL_POOLS) * IDX_D * 2u));  // BF16
+    CUDA_OK(cudaMalloc(&d_iw, static_cast<std::size_t>(T_PRE) * IDX_H * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_scores, static_cast<std::size_t>(T_PRE) * TOTAL_POOLS * sizeof(float)));
+    CUDA_OK(cudaMalloc(&d_cc, static_cast<std::size_t>(T_PRE) * sizeof(std::int32_t)));
+    CUDA_OK(cudaMalloc(&d_ci, static_cast<std::size_t>(T_PRE) * MAX_CELLS * sizeof(std::int32_t)));
+    std::vector<float> h_sc(static_cast<std::size_t>(T_PRE) * TOTAL_POOLS);
+    std::uniform_real_distribution<float> dist(-2.0f, 10.0f);
+    for (float& v : h_sc) v = dist(brng);
+    CUDA_OK(cudaMemset(d_iq, 0, static_cast<std::size_t>(T_PRE) * IDX_H * IDX_D * sizeof(float)));
+    CUDA_OK(cudaMemset(d_pk, 0, static_cast<std::size_t>(TOTAL_POOLS) * IDX_D * 2u));
+    CUDA_OK(cudaMemset(d_iw, 0, static_cast<std::size_t>(T_PRE) * IDX_H * sizeof(float)));
+    const double dsa_score_ms = time_cuda_ms(5, [&] {
+      glm5_cuda_dsa_score_pools_typed(d_iq, d_pk, Glm5DsaStorageFormat::BF16, d_iw, d_scores, T_PRE, TOTAL_POOLS, IDX_H,
+                                      IDX_D, nullptr);
+    });
+    CUDA_OK(cudaMemcpy(d_scores, h_sc.data(), h_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const double dsa_sel_ms = time_cuda_ms(10, [&] {
+      glm5_cuda_dsa_select_cells(d_scores, nullptr, d_cc, d_ci, POS0, T_PRE, TOTAL_POOLS, KPOOL, TOPK, true, MAX_CELLS,
+                                 nullptr);
+    });
+    cudaFree(d_iq); cudaFree(d_pk); cudaFree(d_iw); cudaFree(d_scores); cudaFree(d_cc); cudaFree(d_ci);
+
+    std::printf(
+        "bench-phase3 (real GLM-5.3-Flash dims, T_pre=%d, pos=%d):\n"
+        "  linear 4096x4096 IQ1_S : T=1 %.3f ms | T=512 %.3f ms (%.1f tok/s single-op)\n"
+        "  linear 4096x4096 Q8_0  : T=1 %.3f ms | T=512 %.3f ms (%.1f tok/s single-op)\n"
+        "  MoE 288E k=8 IQ1_S     : T=1 %.3f ms | T=512 indexed %.3f ms | T=512 grouped %.3f ms (grouped speedup %.2fx)\n"
+        "    grouped breakdown    : sort %.3f ms | gate_up %.3f ms | down+red %.3f ms | tiles=%d (max=%d)\n"
+        "  KDA scan nh=32 dk=128  : T=512 %.3f ms\n"
+        "  DSA score pos=15k BF16 : T=512 %.3f ms\n"
+        "  DSA select pos=15k     : T=512 %.3f ms\n",
+        T_PRE, POS0,
+        lin_iq1_t1, lin_iq1_t512, 512000.0 / lin_iq1_t512,
+        lin_q8_t1, lin_q8_t512, 512000.0 / lin_q8_t512,
+        moe_t1_ms, moe_t512_idx_ms, moe_t512_grp_ms, moe_t512_idx_ms / moe_t512_grp_ms,
+        moe_grp_sort_ms, moe_grp_gu_ms, moe_grp_dn_ms, h_tot_tiles, max_tiles,
+        kda_t512_ms, dsa_score_ms, dsa_sel_ms);
+    return 0;
+  }
+
   Glm5Phase2Report report;
   report.mode = mode;
   report.diagnostic_smoke = diagnostic_smoke;
@@ -1493,6 +1705,197 @@ int main(int argc, char** argv) {
       const auto st_b1 = be_ns.generate(ingine::model::Prompt{prompt_a2, {}, root_len, "anthropic:tenantB", false}, 2, greedy, {}, {}, {});
       check(st_a1.reused_tokens == 0 && st_a2.reused_tokens == root_len && st_b1.reused_tokens == 0,
             "scoped cache_namespace reuses pinned root_prefix_tokens within tenantA and isolates tenantB");
+    }
+
+    // 2H: Phase-3 fast kernels — bitwise parity (parallel radix DSA select, tiled linear, grouped MoE, no-logits prefill)
+    {
+      // 2H.1: Parallel radix-select + bitonic-sort dsa_select_cells vs CPU exact selection sort at pos=15000 (with ties)
+      constexpr int T_SEL = 8;
+      constexpr int POS0_SEL = 15000;
+      constexpr int KPOOL_SEL = 4;
+      constexpr int TOPK_SEL = 2048;
+      constexpr int TOT_POOLS_SEL = (POS0_SEL + T_SEL) / KPOOL_SEL;
+      constexpr int MAX_CELLS_SEL = TOPK_SEL + KPOOL_SEL;
+      std::mt19937 sel_rng(185801);
+      std::vector<float> h_scores(static_cast<std::size_t>(T_SEL) * TOT_POOLS_SEL);
+      for (int t = 0; t < T_SEL; ++t) {
+        for (int p = 0; p < TOT_POOLS_SEL; ++p) {
+          // Deliberate exact ties (including -0.0f / +0.0f and quantized values) to test tie-breaking
+          const int bucket = static_cast<int>(sel_rng() % 200);
+          if (bucket == 0) h_scores[t * TOT_POOLS_SEL + p] = -0.0f;
+          else if (bucket == 1) h_scores[t * TOT_POOLS_SEL + p] = 0.0f;
+          else if (bucket < 20) h_scores[t * TOT_POOLS_SEL + p] = 3.5f;  // heavy tie band
+          else h_scores[t * TOT_POOLS_SEL + p] = static_cast<float>(bucket - 50) * 0.25f;
+        }
+      }
+      float* d_sc = nullptr;
+      std::int32_t* d_cc = nullptr;
+      std::int32_t* d_ci = nullptr;
+      CUDA_OK(cudaMalloc(&d_sc, h_scores.size() * sizeof(float)));
+      CUDA_OK(cudaMalloc(&d_cc, T_SEL * sizeof(std::int32_t)));
+      CUDA_OK(cudaMalloc(&d_ci, static_cast<std::size_t>(T_SEL) * MAX_CELLS_SEL * sizeof(std::int32_t)));
+      CUDA_OK(cudaMemcpy(d_sc, h_scores.data(), h_scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+      glm5_cuda_dsa_select_cells(d_sc, nullptr, d_cc, d_ci, POS0_SEL, T_SEL, TOT_POOLS_SEL, KPOOL_SEL, TOPK_SEL, true,
+                                 MAX_CELLS_SEL, nullptr);
+      CUDA_OK(cudaDeviceSynchronize());
+      std::vector<std::int32_t> g_cc(T_SEL);
+      std::vector<std::int32_t> g_ci(static_cast<std::size_t>(T_SEL) * MAX_CELLS_SEL);
+      CUDA_OK(cudaMemcpy(g_cc.data(), d_cc, T_SEL * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+      CUDA_OK(cudaMemcpy(g_ci.data(), d_ci, g_ci.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+      cudaFree(d_sc); cudaFree(d_cc); cudaFree(d_ci);
+
+      bool sel_exact = true;
+      for (int t = 0; t < T_SEL && sel_exact; ++t) {
+        const int abs_pos = POS0_SEL + t;
+        const int n_vis = (abs_pos + 1) / KPOOL_SEL;
+        const int take = std::min(n_vis, TOPK_SEL / KPOOL_SEL);
+        std::vector<int> idx(n_vis);
+        std::iota(idx.begin(), idx.end(), 0);
+        const float* sc = h_scores.data() + static_cast<std::size_t>(t) * TOT_POOLS_SEL;
+        std::partial_sort(idx.begin(), idx.begin() + take, idx.end(), [&](int a, int b) {
+          if (sc[a] != sc[b]) return sc[a] > sc[b];
+          return a < b;
+        });
+        std::vector<std::int32_t> ref_cells;
+        for (int s = 0; s < take; ++s) {
+          for (int m = 0; m < KPOOL_SEL; ++m) ref_cells.push_back(idx[s] * KPOOL_SEL + m);
+        }
+        for (int c = n_vis * KPOOL_SEL; c <= abs_pos; ++c) ref_cells.push_back(c);
+        if (g_cc[t] != static_cast<std::int32_t>(ref_cells.size())) sel_exact = false;
+        for (std::size_t i = 0; i < ref_cells.size() && sel_exact; ++i) {
+          if (g_ci[static_cast<std::size_t>(t) * MAX_CELLS_SEL + i] != ref_cells[i]) sel_exact = false;
+        }
+      }
+      check(sel_exact, "Phase-3 parallel radix-select dsa_select_cells matches CPU exact top-k + ties at pos=15000");
+
+      // 2H.2: Tiled linear_quant T=1 vs T=19 bitwise identity across IQ1_S, IQ2_XXS, Q4_K, Q6_K, Q8_0
+      bool lin_exact = true;
+      constexpr int LT = 19, LOUT = 48, LIN = 512;
+      std::vector<float> hx(LT * LIN);
+      for (int i = 0; i < LT * LIN; ++i) hx[i] = static_cast<float>((i % 29) - 14) * 0.03125f;
+      float *dlx = nullptr, *dly_bat = nullptr, *dly_one = nullptr;
+      CUDA_OK(cudaMalloc(&dlx, hx.size() * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dly_bat, static_cast<std::size_t>(LT) * LOUT * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dly_one, static_cast<std::size_t>(LT) * LOUT * sizeof(float)));
+      CUDA_OK(cudaMemcpy(dlx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice));
+      for (std::uint32_t tid_q : {19u, 16u, 12u, 14u, 8u}) {
+        const auto raw_w = make_valid_random_blocks(tid_q, static_cast<std::uint64_t>(LOUT) * LIN, sel_rng);
+        void* dlw = nullptr;
+        CUDA_OK(cudaMalloc(&dlw, raw_w.size()));
+        CUDA_OK(cudaMemcpy(dlw, raw_w.data(), raw_w.size(), cudaMemcpyHostToDevice));
+        glm5_cuda_linear_quant(tid_q, dlw, dlx, dly_bat, LT, LOUT, LIN, nullptr);
+        for (int t = 0; t < LT; ++t) {
+          glm5_cuda_linear_quant(tid_q, dlw, dlx + static_cast<std::size_t>(t) * LIN,
+                                 dly_one + static_cast<std::size_t>(t) * LOUT, 1, LOUT, LIN, nullptr);
+        }
+        CUDA_OK(cudaDeviceSynchronize());
+        std::vector<float> y_bat(LT * LOUT), y_one(LT * LOUT);
+        CUDA_OK(cudaMemcpy(y_bat.data(), dly_bat, y_bat.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CUDA_OK(cudaMemcpy(y_one.data(), dly_one, y_one.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (!bitwise_equal_f32(y_bat, y_one)) lin_exact = false;
+        cudaFree(dlw);
+      }
+      cudaFree(dlx); cudaFree(dly_bat); cudaFree(dly_one);
+      check(lin_exact, "Phase-3 tiled linear_quant T=19 matches T=1 bitwise across IQ1_S/IQ2_XXS/Q4_K/Q6_K/Q8_0");
+
+      // 2H.3: GPU-resident grouped MoE vs ungrouped indexed MoE bitwise identity on IQ1_S (T=33, 16E, k=4)
+      constexpr int MT = 33, MH = 512, MFF = 256, ME = 16, MK = 4;
+      const std::size_t mg_eb = (static_cast<std::size_t>(MFF) * MH / 256u) * 50u;
+      const std::size_t md_eb = (static_cast<std::size_t>(MH) * MFF / 256u) * 50u;
+      const auto mg_raw = make_valid_random_blocks(19u, static_cast<std::uint64_t>(ME) * MFF * MH, sel_rng);
+      const auto mu_raw = make_valid_random_blocks(19u, static_cast<std::uint64_t>(ME) * MFF * MH, sel_rng);
+      const auto md_raw = make_valid_random_blocks(19u, static_cast<std::uint64_t>(ME) * MH * MFF, sel_rng);
+      std::uint8_t *dmg = nullptr, *dmu = nullptr, *dmd = nullptr;
+      CUDA_OK(cudaMalloc(&dmg, mg_raw.size())); CUDA_OK(cudaMalloc(&dmu, mu_raw.size())); CUDA_OK(cudaMalloc(&dmd, md_raw.size()));
+      CUDA_OK(cudaMemcpy(dmg, mg_raw.data(), mg_raw.size(), cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpy(dmu, mu_raw.data(), mu_raw.size(), cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpy(dmd, md_raw.data(), md_raw.size(), cudaMemcpyHostToDevice));
+      std::vector<const void*> hmgp(ME), hmup(ME), hmdp(ME);
+      for (int e = 0; e < ME; ++e) {
+        hmgp[e] = dmg + static_cast<std::size_t>(e) * mg_eb;
+        hmup[e] = dmu + static_cast<std::size_t>(e) * mg_eb;
+        hmdp[e] = dmd + static_cast<std::size_t>(e) * md_eb;
+      }
+      void **dmgp = nullptr, **dmup = nullptr, **dmdp = nullptr;
+      CUDA_OK(cudaMalloc(&dmgp, ME * sizeof(void*))); CUDA_OK(cudaMalloc(&dmup, ME * sizeof(void*))); CUDA_OK(cudaMalloc(&dmdp, ME * sizeof(void*)));
+      CUDA_OK(cudaMemcpy(dmgp, hmgp.data(), ME * sizeof(void*), cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpy(dmup, hmup.data(), ME * sizeof(void*), cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpy(dmdp, hmdp.data(), ME * sizeof(void*), cudaMemcpyHostToDevice));
+
+      std::vector<float> hmx(MT * MH), hmw(MT * MK);
+      std::vector<std::int32_t> hmtk(MT * MK);
+      for (int i = 0; i < MT * MH; ++i) hmx[i] = static_cast<float>((i % 23) - 11) * 0.0625f;
+      for (int t = 0; t < MT; ++t) {
+        for (int i = 0; i < MK; ++i) {
+          hmtk[t * MK + i] = static_cast<std::int32_t>((t * 5 + i * 3) % ME);
+          hmw[t * MK + i] = 0.25f + 0.05f * static_cast<float>(i);
+        }
+      }
+      float *dmx = nullptr, *dmw = nullptr, *dmeh_i = nullptr, *dmeh_g = nullptr, *dmo_i = nullptr, *dmo_g = nullptr, *dmslots = nullptr;
+      std::int32_t *dmtk = nullptr, *dmtiles = nullptr, *dmtot = nullptr, *dmstok = nullptr, *dmsti = nullptr;
+      const int mmax_t = glm5_cuda_moe_group_max_tiles(MT, MK, ME, kGlm5MoeGroupTileT);
+      CUDA_OK(cudaMalloc(&dmx, hmx.size() * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dmw, hmw.size() * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dmtk, hmtk.size() * sizeof(std::int32_t)));
+      CUDA_OK(cudaMalloc(&dmeh_i, static_cast<std::size_t>(MT) * MK * MFF * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dmeh_g, static_cast<std::size_t>(MT) * MK * MFF * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dmo_i, static_cast<std::size_t>(MT) * MH * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dmo_g, static_cast<std::size_t>(MT) * MH * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dmslots, static_cast<std::size_t>(MT) * MK * MH * sizeof(float)));
+      CUDA_OK(cudaMalloc(&dmtiles, static_cast<std::size_t>(mmax_t) * 3u * sizeof(std::int32_t)));
+      CUDA_OK(cudaMalloc(&dmtot, sizeof(std::int32_t)));
+      CUDA_OK(cudaMalloc(&dmstok, hmtk.size() * sizeof(std::int32_t)));
+      CUDA_OK(cudaMalloc(&dmsti, hmtk.size() * sizeof(std::int32_t)));
+      CUDA_OK(cudaMemcpy(dmx, hmx.data(), hmx.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpy(dmw, hmw.data(), hmw.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CUDA_OK(cudaMemcpy(dmtk, hmtk.data(), hmtk.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
+
+      glm5_cuda_moe_gate_up_swiglu_indexed(dmx, dmtk, dmgp, dmup, 19u, 19u, dmeh_i, MT, MH, MK, MFF, 7.0f, nullptr);
+      glm5_cuda_moe_down_accum_indexed(dmeh_i, dmtk, dmw, dmdp, 19u, dmo_i, MT, MH, MK, MFF, nullptr);
+
+      glm5_cuda_moe_group_tokens(dmtk, MT, MK, ME, kGlm5MoeGroupTileT, dmtiles, dmtot, dmstok, dmsti, nullptr);
+      glm5_cuda_moe_gate_up_swiglu_grouped(dmx, dmgp, dmup, 19u, 19u, dmtiles, dmtot, mmax_t, dmstok, dmsti, dmeh_g,
+                                           MH, MK, MFF, 7.0f, nullptr);
+      glm5_cuda_moe_down_grouped(dmeh_g, dmw, dmdp, 19u, dmtiles, dmtot, mmax_t, dmsti, dmslots, dmo_g, MT, MH, MK,
+                                 MFF, nullptr);
+      CUDA_OK(cudaDeviceSynchronize());
+
+      std::vector<float> eh_i(MT * MK * MFF), eh_g(MT * MK * MFF), mo_i(MT * MH), mo_g(MT * MH);
+      CUDA_OK(cudaMemcpy(eh_i.data(), dmeh_i, eh_i.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CUDA_OK(cudaMemcpy(eh_g.data(), dmeh_g, eh_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CUDA_OK(cudaMemcpy(mo_i.data(), dmo_i, mo_i.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CUDA_OK(cudaMemcpy(mo_g.data(), dmo_g, mo_g.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      check(bitwise_equal_f32(eh_i, eh_g) && bitwise_equal_f32(mo_i, mo_g),
+            "Phase-3 GPU-grouped IQ1_S MoE (T=33) matches ungrouped indexed MoE bitwise");
+
+      cudaFree(dmg); cudaFree(dmu); cudaFree(dmd); cudaFree(dmgp); cudaFree(dmup); cudaFree(dmdp);
+      cudaFree(dmx); cudaFree(dmw); cudaFree(dmtk); cudaFree(dmeh_i); cudaFree(dmeh_g);
+      cudaFree(dmo_i); cudaFree(dmo_g); cudaFree(dmslots); cudaFree(dmtiles); cudaFree(dmtot);
+      cudaFree(dmstok); cudaFree(dmsti);
+
+      // 2H.4: forward_chunk_no_logits + forward_chunk_last_logits matches single-chunk forward_chunk_last_logits bitwise
+      // (both unequal 2-chunk split and pre-warmed 4x equal-size multi-chunk split with zero scratch realloc)
+      backend_hot.runner().reset();
+      const std::vector<float> one_shot_logits = backend_hot.runner().forward_chunk_last_logits(long_toks);
+      backend_hot.runner().reset();
+      backend_hot.runner().forward_chunk_no_logits(std::span<const std::int32_t>(long_toks).first(5));
+      const std::vector<float> split_logits =
+          backend_hot.runner().forward_chunk_last_logits(std::span<const std::int32_t>(long_toks).subspan(5));
+      check(bitwise_equal_f32(one_shot_logits, split_logits),
+            "Phase-3 forward_chunk_no_logits intermediate prefill matches single-chunk logits bitwise");
+
+      backend_hot.runner().reset();
+      const auto res_before_warm = backend_hot.residency_report();
+      const auto long_span = std::span<const std::int32_t>(long_toks);
+      backend_hot.runner().forward_chunk_no_logits(long_span.subspan(0, 3));
+      backend_hot.runner().forward_chunk_no_logits(long_span.subspan(3, 3));
+      backend_hot.runner().forward_chunk_no_logits(long_span.subspan(6, 3));
+      const std::vector<float> warm_4chunk_logits =
+          backend_hot.runner().forward_chunk_last_logits(long_span.subspan(9, 3));
+      const auto res_after_warm = backend_hot.residency_report();
+      check(bitwise_equal_f32(one_shot_logits, warm_4chunk_logits) &&
+                res_after_warm.cache_device_bytes == res_before_warm.cache_device_bytes,
+            "Phase-3 warm 4-chunk forward_chunk_no_logits (zero scratch realloc) matches one-shot bitwise");
     }
 
     // 2E: In-place mutation fail-closed on runtime backend
