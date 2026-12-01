@@ -440,6 +440,124 @@ int main() {
     CHECK(!validate_elastic_q_tail_tokens(true, 257).empty());
   }
 
+  // Elastic v3 serving retrieval config: neutral flat defaults, --elastic-v3-preset (10M 24/24 Phase-B),
+  // explicit field overrides, and range/NaN/negative validation.
+  {
+    ElasticRetrievalConfig def_cfg;
+    CHECK(!def_cfg.any_set());
+    CHECK(validate_elastic_retrieval_config(def_cfg).empty());
+    const auto r_def = resolve_elastic_retrieval_config(def_cfg);
+    CHECK(!r_def.rare_idf_selectivity);
+    CHECK(r_def.idf_df_power == 0.0);
+    CHECK(r_def.min_idf_ratio == 0.0);
+    CHECK(!r_def.two_hop_bridge);
+    CHECK(r_def.two_hop_pass1_k == 0);
+    CHECK(r_def.continuation_halo_pages == 0);
+    CHECK(r_def.max_rehydrate_pages == 0);
+    CHECK(r_def.rehydrate_top_k == kElasticDefaultRehydrateTopK);
+
+    ElasticRetrievalConfig preset_cfg;
+    preset_cfg.v3_preset = true;
+    CHECK(preset_cfg.any_set());
+    CHECK(validate_elastic_retrieval_config(preset_cfg).empty());
+    const auto r_pre = resolve_elastic_retrieval_config(preset_cfg);
+    CHECK(r_pre.rare_idf_selectivity);
+    CHECK(r_pre.idf_df_power == 1.0);
+    CHECK(r_pre.min_idf_ratio == 0.45);
+    CHECK(r_pre.two_hop_bridge);
+    CHECK(r_pre.two_hop_pass1_k == 3);
+    CHECK(r_pre.continuation_halo_pages == 1);
+    CHECK(r_pre.max_rehydrate_pages == 8);
+    CHECK(r_pre.rehydrate_top_k == 4);
+
+    // Explicit overrides win over --elastic-v3-preset.
+    ElasticRetrievalConfig ov = preset_cfg;
+    ov.idf_df_power = 0.5;
+    ov.continuation_halo_pages = 0;
+    ov.rehydrate_top_k = 6;
+    CHECK(validate_elastic_retrieval_config(ov).empty());
+    const auto r_ov = resolve_elastic_retrieval_config(ov);
+    CHECK(r_ov.idf_df_power == 0.5);
+    CHECK(r_ov.continuation_halo_pages == 0);
+    CHECK(r_ov.rehydrate_top_k == 6);
+    CHECK(r_ov.min_idf_ratio == 0.45);
+    CHECK(r_ov.two_hop_bridge);
+
+    // Invalid bounds rejected.
+    {
+      ElasticRetrievalConfig bad;
+      bad.idf_df_power = -0.1;
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.idf_df_power = 4.5;
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.min_idf_ratio = 1.5;
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.continuation_halo_pages = -1;
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.continuation_halo_pages = 9;
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.rehydrate_top_k = 0;
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    // max_rehydrate_pages > 0 must be >= effective rehydrate_top_k (0 means auto).
+    {
+      ElasticRetrievalConfig bad;
+      bad.max_rehydrate_pages = 2;
+      bad.rehydrate_top_k = 8;
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.v3_preset = true;
+      bad.max_rehydrate_pages = 2;  // preset rehydrate_top_k=4
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.max_rehydrate_pages = 2;  // default rehydrate_top_k=8
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig bad;
+      bad.v3_preset = true;
+      bad.rehydrate_top_k = 10;  // preset max_rehydrate_pages=8
+      CHECK(!validate_elastic_retrieval_config(bad).empty());
+    }
+    {
+      ElasticRetrievalConfig ok_auto;
+      ok_auto.v3_preset = true;
+      ok_auto.max_rehydrate_pages = 0;
+      CHECK(validate_elastic_retrieval_config(ok_auto).empty());
+    }
+    {
+      ElasticRetrievalConfig ok_eq;
+      ok_eq.v3_preset = true;
+      ok_eq.max_rehydrate_pages = 4;
+      CHECK(validate_elastic_retrieval_config(ok_eq).empty());
+    }
+    {
+      ElasticRetrievalConfig ok_pair;
+      ok_pair.max_rehydrate_pages = 2;
+      ok_pair.rehydrate_top_k = 2;
+      CHECK(validate_elastic_retrieval_config(ok_pair).empty());
+    }
+  }
+
 #if defined(__linux__)
   CHECK(detect_available_host_ram_bytes() > 0);
 #endif

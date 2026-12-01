@@ -400,6 +400,119 @@ void test_verified_ledger_commit_before_discard() {
   std::printf("  [OK] test_verified_ledger_commit_before_discard\n");
 }
 
+
+void test_verified_ledger_bind_chunk_boundary_truncation() {
+  // Exact regression for #1786 S1_5242K_ledger_bind_p4: streaming chunk lookahead sliced
+  // "[VERIFIED_LEDGER] BIND SYM_LEAF_S1_P4 = SYM_MID_S1_P4.\n" mid-RHS to
+  // "[VERIFIED_LEDGER] BIND SYM_LEAF_S1_P4 = SYM_MID_S1" (no trailing '.' and no '\n').
+  // Previously re_bind's optional '\.?' committed the truncated RHS as version=1, causing
+  // commit_and_verify() on the next overlapping chunk to silently reject the full RHS.
+  {
+    VerifiedLedger1021 ledger;
+    const std::string prior_chunks =
+        "[VERIFIED_LEDGER] BIND SYM_ROOT_S1_P4 = 75473.\n"
+        "[VERIFIED_LEDGER] BIND SYM_MID_S1_P4 = SYM_ROOT_S1_P4.\n";
+    auto [c0, ok0] = ledger.ingest_text_span(prior_chunks, 100000);
+    CHECK(c0 == 2 && ok0, "prior hops commit cleanly");
+
+    // Chunk 1 lookahead [3567600..3570736) cuts bind_hop3_p4 mid-identifier (no '.', no '\n').
+    const std::string truncated_chunk =
+        "routine telemetry prose before boundary\n"
+        "[VERIFIED_LEDGER] BIND SYM_LEAF_S1_P4 = SYM_MID_S1";
+    auto [c1, ok1] = ledger.ingest_text_span(truncated_chunk, 3567600);
+    CHECK(c1 == 0 && !ok1, "unterminated mid-RHS BIND chunk must NOT commit");
+    CHECK(!ledger.lookup_latest("SYM_LEAF_S1_P4", "BIND").has_value(),
+          "truncated SYM_LEAF_S1_P4 must not be present in ledger");
+
+    // Chunk 2 overlapping lookahead [3570672..3573808) contains the complete BIND line.
+    const std::string full_chunk =
+        "[VERIFIED_LEDGER] BIND SYM_LEAF_S1_P4 = SYM_MID_S1_P4.\n"
+        "subsequent prose line\n";
+    auto [c2, ok2] = ledger.ingest_text_span(full_chunk, 3570672);
+    CHECK(c2 == 1 && ok2, "full BIND line commits cleanly on next overlapping chunk");
+
+    auto rec = ledger.lookup_latest("SYM_LEAF_S1_P4", "BIND");
+    CHECK(rec.has_value() && rec->version == 1 && rec->value == "SYM_MID_S1_P4",
+          "full RHS SYM_MID_S1_P4 stored as version=1");
+    auto resolved = ledger.resolve_bind_chain("SYM_LEAF_S1_P4");
+    CHECK(resolved.has_value() && *resolved == "75473",
+          "3-hop S1_5242K_ledger_bind_p4 BIND chain resolves to 75473");
+  }
+
+  // Exhaustive prefix-cut sweep: NO prefix before '.' or '\n' may commit a truncated RHS.
+  {
+    const std::string full_line = "[VERIFIED_LEDGER] BIND SYM_LEAF_S1_P4 = SYM_MID_S1_P4.\n";
+    const std::size_t dot_pos = full_line.find('.');
+    for (std::size_t cut = 1; cut < full_line.size(); ++cut) {
+      VerifiedLedger1021 l;
+      const std::string prefix = full_line.substr(0, cut);
+      auto [cnt, ok] = l.ingest_text_span(prefix, 0);
+      if (cut <= dot_pos) {
+        CHECK(cnt == 0 && !l.lookup_latest("SYM_LEAF_S1_P4", "BIND").has_value(),
+              "prefix cut before terminating period must never commit partial BIND RHS");
+        (void)ok;
+      } else {
+        // Cut includes terminating '.' (even without '\n'): must commit exact full RHS.
+        CHECK(cnt == 1 && ok, "explicit period terminator commits even without trailing newline");
+        auto rec = l.lookup_latest("SYM_LEAF_S1_P4", "BIND");
+        CHECK(rec.has_value() && rec->value == "SYM_MID_S1_P4", "period-terminated RHS exact");
+      }
+    }
+  }
+
+  // Newline-terminated BIND without a period must also commit cleanly (including CRLF).
+  {
+    VerifiedLedger1021 l;
+    auto [cnt, ok] = l.ingest_text_span("[VERIFIED_LEDGER] BIND SYM_NO_DOT = TARGET_99\r\n", 0);
+    CHECK(cnt == 1 && ok, "newline-terminated BIND without period commits");
+    auto rec = l.lookup_latest("SYM_NO_DOT", "BIND");
+    CHECK(rec.has_value() && rec->value == "TARGET_99", "newline-terminated BIND RHS exact");
+  }
+
+  // Status truncation hardening for re_kv / re_tx / re_acct: lookahead slice cutting status=COMMITTED
+  // mid-word (e.g. status=COM) must fail verification rather than committing version=1 with status="COM"
+  // and blocking the full record or SUPERSEDED transitions on subsequent versions.
+  {
+    const std::vector<std::string> full_records = {
+        "[VERIFIED_LEDGER] key=TX_CUT attr=receipt value=RCPT_V1 version=1 status=COMMITTED\n",
+        "[VERIFIED_LEDGER] tx=TX_99 receipt=RCPT_99 version=1 status=COMMITTED\n",
+        "[VERIFIED_LEDGER] account=ACCT_7 seq=3 code=CODE_7 status=COMMITTED\n",
+    };
+    for (const auto& full : full_records) {
+      const std::size_t st_pos = full.find("status=") + 7;
+      for (std::size_t cut = st_pos + 1; cut < st_pos + 9; ++cut) {  // "C" .. "COMMITTE"
+        VerifiedLedger1021 l;
+        auto [cnt, ok] = l.ingest_text_span(full.substr(0, cut), 100);
+        CHECK(cnt == 0 && !ok, "mid-status lookahead slice must NOT commit truncated status");
+      }
+      // Next chunk with full newline-terminated line commits cleanly.
+      VerifiedLedger1021 l;
+      auto [cnt_full, ok_full] = l.ingest_text_span(full, 100);
+      CHECK(cnt_full == 1 && ok_full, "full status=COMMITTED line commits cleanly");
+      // Single-span JSON record ending in exact status=COMMITTED without trailing newline also commits cleanly.
+      VerifiedLedger1021 l_json;
+      auto [cnt_j, ok_j] = l_json.ingest_text_span(full.substr(0, full.size() - 1), 100);
+      CHECK(cnt_j == 1 && ok_j, "single-span record ending in complete status=COMMITTED commits");
+    }
+    // Verify version=2 cleanly supersedes version=1 after a rejected mid-status chunk.
+    VerifiedLedger1021 l;
+    auto [c_cut, ok_cut] = l.ingest_text_span(
+        "[VERIFIED_LEDGER] key=TX_CUT attr=receipt value=RCPT_V1 version=1 status=COM", 100);
+    CHECK(c_cut == 0 && !ok_cut, "truncated status=COM rejected");
+    auto [c_v1, ok_v1] = l.ingest_text_span(
+        "[VERIFIED_LEDGER] key=TX_CUT attr=receipt value=RCPT_V1 version=1 status=COMMITTED\n", 100);
+    auto [c_v2, ok_v2] = l.ingest_text_span(
+        "[VERIFIED_LEDGER] key=TX_CUT attr=receipt value=RCPT_V2 version=2 status=COMMITTED\n", 200);
+    CHECK(c_v1 == 1 && ok_v1 && c_v2 == 1 && ok_v2, "v1 and v2 commit cleanly after rejected truncation");
+    auto v1 = l.lookup_version("TX_CUT", "receipt", 1);
+    auto v2 = l.lookup_version("TX_CUT", "receipt", 2);
+    CHECK(v1.has_value() && v1->status == "SUPERSEDED" && v2.has_value() && v2->status == "COMMITTED",
+          "v1 cleanly transitions to SUPERSEDED on v2 commit");
+  }
+
+  std::printf("  [OK] test_verified_ledger_bind_chunk_boundary_truncation (S1_5242K_ledger_bind_p4 + status-cut + exhaustive prefix cuts)\n");
+}
+
 void test_deep_metal_ram_park_and_0bitdiff_rehydrate() {
   DeepMetalRamStore store(64ULL << 20);  // 64 MiB cap for unit test
   const int n_tok = 256;
@@ -1463,6 +1576,7 @@ int main(int argc, char** argv) {
   test_d_ge_1024_invariance_and_boundaries();
   test_thermal_route_983_contract(emit_dir);
   test_verified_ledger_commit_before_discard();
+  test_verified_ledger_bind_chunk_boundary_truncation();
   test_deep_metal_ram_park_and_0bitdiff_rehydrate();
   test_compaction_planner_and_5m_simulation();
   test_rotational_baton_handoff();
@@ -1475,6 +1589,6 @@ int main(int argc, char** argv) {
   test_nvme_spill_corruption_and_short_read_fail_closed();
   test_nvme_spill_retained_heap_accounting();
   test_nvme_spill_failed_write_leaves_store_unchanged();
-  std::printf("thermal_kv_1021_cpu ok (19/19 suites PASSED)\n");
+  std::printf("thermal_kv_1021_cpu ok (20/20 suites PASSED)\n");
   return 0;
 }
