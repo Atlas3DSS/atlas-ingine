@@ -12,7 +12,7 @@ For the Master Evidence Directory see [../README.md](../README.md); for the `Qwe
 
 | Benchmark | Hardware & Headline | Section |
 |---|---|---|
-| **SemiAnalysis AgentX (`1× RTX 4090`)** | `4` valid runs (`900 s` & `3,600 s`, `783/783` OK, `87.1–100.0` out tok/s, max ISL `538,521`) | [§1 RTX 4090](#1-semianalysis-inferencex-agentx--single-rtx-4090-external-anti-psyop-benchmark) |
+| **SemiAnalysis AgentX (`1× RTX 4090`)** | `4` valid runs (`900 s` & `3,600 s`, `783/783` OK, `86.5–100.0` out tok/s, max ISL `538,521`) | [§1 RTX 4090](#1-semianalysis-inferencex-agentx--single-rtx-4090-external-anti-psyop-benchmark) |
 | **SemiAnalysis AgentX (`1× RTX PRO 6000`)** | Valid `189/189` (`900 s`, `166.10` out tok/s, `382 ms` p50 TTFT) & `463/482` (`3,600 s`, max ISL `584,995`) | [§1 PRO 6000](#single-rtx-pro-6000-blackwell-96-gb-vram--exact-dense-589k--44-gib-vram-park-4-gib-host-cgroup) |
 | **AgentX Two-Engine Same-Model (`PRO 6000`)** | `atlas-ingine` NVFP4 (`166.10` tok/s, valid) vs. `llama.cpp` branch Q8_0 (`9.74` tok/s, not valid) | [§11 Two-Engine AgentX](#11-agentx-on-one-rtx-pro-6000-two-engines-same-model-1721) |
 | **Live `100M`-Token NVMe Spill (`1× RTX 5090`)** | `104,857,600` tok, `24/24` at `100M` (`94/96` total), flat `19.44 GiB` VRAM, `899.13 GiB` NVMe, `704/704` CRC OK | [§9 Live 100M Run](#9-live-104857600-token-nvme-spill-run-on-one-rtx-5090-1653) · [§8 Overflow & 1M Audit](#8-100m-token-tier-3-nvme-spill-overflow-audit--1m-rtx-5090-calibration-1653) |
