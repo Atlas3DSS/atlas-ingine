@@ -1509,6 +1509,16 @@ class BatchGenerator final : public Generator {
     bool recorded_restore_events = false;
     const int root_boundary =
         cache_eligible ? validate_root_prefix_tokens(prompt, full_prompt.images, full_prompt.root_prefix_tokens) : 0;
+    // Clean-room pre-<think> (plen - 1 / pre-opener) dual-snapshot boundary for drop_thinking multi-turn reuse,
+    // informed conceptually by tobi/dgx-station-autoresearch (docs/knowledge/; unlicensed — zero source code copied).
+    int pre_think_boundary = 0;
+    if (cache_eligible) {
+      int raw_pre_think = full_prompt.pre_think_prefix_tokens;
+      if (raw_pre_think <= 0) {
+        raw_pre_think = int(find_inkling2_pre_think_boundary(prompt, kInkling2MessageModelId, kInkling2ContentThinkingId));
+      }
+      pre_think_boundary = validate_pre_think_prefix_tokens(prompt, full_prompt.images, raw_pre_think);
+    }
 
     if (L == n && hit != nullptr) {
       // Exact prompt hit: zero prefill compute and zero full-KV gather.
@@ -1577,6 +1587,10 @@ class BatchGenerator final : public Generator {
             target_end > std::size_t(root_boundary)) {
           target_end = std::size_t(root_boundary);
         }
+        if (pre_think_boundary > L && pre_think_boundary < n && start < std::size_t(pre_think_boundary) &&
+            target_end > std::size_t(pre_think_boundary)) {
+          target_end = std::size_t(pre_think_boundary);
+        }
         const int T = int(target_end - start);
         for (; next_image < full_prompt.images.size() &&
                std::size_t(full_prompt.images[next_image].pos) < start + std::size_t(T);
@@ -1621,6 +1635,10 @@ class BatchGenerator final : public Generator {
         if (cache_eligible && root_boundary > L && root_boundary < n && start == std::size_t(root_boundary)) {
           CUDA_CHECK(cudaStreamSynchronize(stream_));
           evictions += snapshot_and_publish(s, identity, prompt.subspan(0, std::size_t(root_boundary)), true);
+        } else if (cache_eligible && pre_think_boundary > L && pre_think_boundary < n &&
+                   start == std::size_t(pre_think_boundary)) {
+          CUDA_CHECK(cudaStreamSynchronize(stream_));
+          evictions += snapshot_and_publish(s, identity, prompt.subspan(0, std::size_t(pre_think_boundary)), false);
         }
       }
       if (!encoded.empty()) CUDA_CHECK(cudaStreamSynchronize(stream_));

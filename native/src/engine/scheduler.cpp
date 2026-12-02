@@ -40,11 +40,12 @@ std::string type_name(const std::exception& e) {
 
 Job::Job(std::vector<int32_t> prompt_ids_, int max_new_tokens_, model::Sampling sampling_,
          std::vector<model::PromptImage> images_, int root_prefix_tokens_, std::string cache_namespace_,
-         bool bypass_prefix_cache_)
+         bool bypass_prefix_cache_, int pre_think_prefix_tokens_)
     : id("chatcmpl-" + random_hex32()),
       prompt_ids(std::move(prompt_ids_)),
       images(std::move(images_)),
       root_prefix_tokens(root_prefix_tokens_),
+      pre_think_prefix_tokens(pre_think_prefix_tokens_),
       cache_namespace(std::move(cache_namespace_)),
       bypass_prefix_cache(bypass_prefix_cache_),
       max_new_tokens(max_new_tokens_),
@@ -398,7 +399,8 @@ void Scheduler::loop_batched() {
         try {
           admitted = generator_.can_admit_slot(
               model::Prompt{candidate->prompt_ids, candidate->images, candidate->root_prefix_tokens,
-                            candidate->cache_namespace, candidate->bypass_prefix_cache},
+                            candidate->cache_namespace, candidate->bypass_prefix_cache,
+                            candidate->pre_think_prefix_tokens},
               c_eff, candidate->sampling);
         } catch (const std::exception& e) {
           server_log().error("admission check failed: {}: {}", type_name(e), e.what());
@@ -449,7 +451,7 @@ void Scheduler::loop_batched() {
                                       std::to_string(max_len));
         }
         model::Prompt prompt{job->prompt_ids, job->images, job->root_prefix_tokens, job->cache_namespace,
-                             job->bypass_prefix_cache};
+                             job->bypass_prefix_cache, job->pre_think_prefix_tokens};
         if (chunked_prefill) {
           const int slot = generator_.begin_slot_prefill(prompt, eff_max, job->sampling);
           if (slot < 0) {
@@ -735,7 +737,7 @@ void Scheduler::run(Job& job) {
     const auto on_prefill = [&](const model::GenerateStats& pst) { job.set_prefill_stats(pst); };
     const model::GenerateStats st = generator_.generate(
         model::Prompt{job.prompt_ids, job.images, job.root_prefix_tokens, job.cache_namespace,
-                      job.bypass_prefix_cache},
+                      job.bypass_prefix_cache, job.pre_think_prefix_tokens},
         job.max_new_tokens, job.sampling, stop_list_, on_tokens, on_prefill);
     job.set_prefill_stats(st);
     // prefix reuse of the prompt: the path, the tokens reused and recomputed, restored bytes, prefill time

@@ -1,10 +1,14 @@
 // CUDA-free refcounted paged full-KV page pool and exact prefix checkpoint cache for batched (B>1) decoding (#825).
 //
+// Clean-room implementation of an O(1) IntrusiveFreeList-backed KV block/page allocator and non-rescanning LRU
+// eviction loop informed conceptually by tobi/dgx-station-autoresearch (docs/knowledge/; unlicensed — zero source
+// code copied).
+//
 // Invariants enforced by this module:
 //   1. Only committed immutable full pages (all 64 rows written & stream-synchronized) may be shared across
 //      active slots or cached checkpoints. Partial tail pages (<64 rows) are ALWAYS private to one slot.
 //   2. Every physical page p tracks active_refs[p] (live slots) and cache_refs[p] (cached checkpoints).
-//      A page returns to free_pages ONLY when active_refs[p] == 0 && cache_refs[p] == 0.
+//      A page returns to free lists ONLY when active_refs[p] == 0 && cache_refs[p] == 0.
 //   3. Evicting a checkpoint decrements cache_refs[p] without disturbing live sibling slots (active_refs[p] > 0).
 //   4. Evictable cache pages (active_refs == 0 && cache_refs > 0) NEVER starve active admission or decode growth:
 //      ensure_free_pages() evicts LRU checkpoints until enough physical pages are free (or cache is empty),
@@ -13,6 +17,7 @@
 //      StateIdentity::operator== and exact std::equal over the full prefix token IDs.
 #pragma once
 
+#include "ingine/intrusive_free_list.h"
 #include "ingine/prefix_cache.h"
 
 #include <algorithm>
@@ -22,6 +27,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,13 +46,17 @@ class PagedKvPagePool {
     kv_only_pages_ = num_pages;
     pages_per_block_ = 0;
     num_blocks_ = 0;
-    empty_blocks_ = 0;
+    open_kv_free_pages_ = 0;
+    evictable_pages_ = 0;
     active_refs_.assign(std::size_t(num_pages), 0);
     cache_refs_.assign(std::size_t(num_pages), 0);
     committed_.assign(std::size_t(num_pages), false);
+    block_page_next_free_.clear();
     blocks_.clear();
-    free_pages_.resize(std::size_t(num_pages));
-    for (int i = 0; i < num_pages; ++i) free_pages_[std::size_t(i)] = num_pages - 1 - i;
+    kv_only_free_.init(num_pages, /*fill_ascending=*/true);
+    empty_blocks_list_.init(0, false);
+    kv_blocks_with_free_.init(0, false);
+    reclaimable_kv_blocks_.init(0, false);
   }
 
   // Unified ring/KV block pool mode (when kv_page_cap < 0) or dedicated-ring + capped-KV mode (when kv_page_cap >= 0).
@@ -73,66 +83,66 @@ class PagedKvPagePool {
       num_blocks_ = total_pages / pages_per_block;
       num_pages_ = total_pages;
     }
-    empty_blocks_ = num_blocks_;
+    open_kv_free_pages_ = 0;
+    evictable_pages_ = 0;
     active_refs_.assign(std::size_t(num_pages_), 0);
     cache_refs_.assign(std::size_t(num_pages_), 0);
     committed_.assign(std::size_t(num_pages_), false);
-    free_pages_.resize(std::size_t(kv_only_pages_));
-    for (int i = 0; i < kv_only_pages_; ++i) free_pages_[std::size_t(i)] = kv_only_pages_ - 1 - i;
+    block_page_next_free_.assign(std::size_t(num_pages_), IntrusiveFreeList::kInvalid);
     blocks_.assign(std::size_t(num_blocks_), BlockState{});
+    kv_only_free_.init(kv_only_pages_, /*fill_ascending=*/true);
+    empty_blocks_list_.init(num_blocks_, /*fill_ascending=*/true);
+    kv_blocks_with_free_.init(num_blocks_, false);
+    reclaimable_kv_blocks_.init(num_blocks_, false);
   }
 
   int num_pages() const noexcept { return num_pages_; }
   int num_blocks() const noexcept { return num_blocks_; }
   int pages_per_block() const noexcept { return pages_per_block_; }
-  int empty_block_count() const noexcept { return empty_blocks_; }
+  int empty_block_count() const noexcept { return empty_blocks_list_.size(); }
   bool is_unified_mode() const noexcept { return unified_mode_; }
   int ring_block_cost_in_kv_pages() const noexcept { return unified_mode_ ? pages_per_block_ : 0; }
 
+  // O(1) free page count.
   int free_count() const noexcept {
-    int total = int(free_pages_.size());
+    int total = kv_only_free_.size();
     if (unified_mode_) {
-      for (const BlockState& b : blocks_) {
-        if (b.kind == BlockKind::Kv) total += int(b.free_pages.size());
-      }
-      total += empty_blocks_ * pages_per_block_;
+      total += open_kv_free_pages_;
+      total += empty_blocks_list_.size() * pages_per_block_;
     }
     return total;
   }
 
-  int evictable_count() const noexcept {
-    int n = 0;
-    for (int p = 0; p < num_pages_; ++p) {
-      if (active_refs_[std::size_t(p)] == 0 && cache_refs_[std::size_t(p)] > 0) ++n;
-    }
-    return n;
-  }
+  // O(1) evictable page count (pages with active_refs == 0 && cache_refs > 0).
+  int evictable_count() const noexcept { return evictable_pages_; }
 
   int available_for_admission() const noexcept { return free_count() + evictable_count(); }
 
   // Returns true iff at least one ring block is currently Empty or can be reclaimed by evicting non-protected cached
-  // pages from a Kv block with zero active_refs.
+  // pages from a Kv block with zero active_refs. O(1) when protected_pages == nullptr.
   bool has_available_ring_block(const std::vector<bool>* protected_pages = nullptr) const noexcept {
     if (!unified_mode_ && !dedicated_ring_mode_) return true;
-    if (empty_blocks_ > 0) return true;
+    if (!empty_blocks_list_.empty()) return true;
     if (!unified_mode_) return false;
-    for (int b = 0; b < num_blocks_; ++b) {
-      if (blocks_[std::size_t(b)].kind != BlockKind::Kv) continue;
-      if (blocks_[std::size_t(b)].active_pages != 0) continue;
+    if (!protected_pages) return !reclaimable_kv_blocks_.empty();
+    bool found = false;
+    reclaimable_kv_blocks_.for_each([&](int b) -> bool {
+      const int p0 = kv_only_pages_ + b * pages_per_block_;
       bool has_protected = false;
-      if (protected_pages) {
-        const int p0 = block_start_page(b);
-        for (int off = 0; off < pages_per_block_; ++off) {
-          const int p = p0 + off;
-          if (std::size_t(p) < protected_pages->size() && (*protected_pages)[std::size_t(p)]) {
-            has_protected = true;
-            break;
-          }
+      for (int off = 0; off < pages_per_block_; ++off) {
+        const int p = p0 + off;
+        if (std::size_t(p) < protected_pages->size() && (*protected_pages)[std::size_t(p)]) {
+          has_protected = true;
+          break;
         }
       }
-      if (!has_protected) return true;
-    }
-    return false;
+      if (!has_protected) {
+        found = true;
+        return false;  // stop early
+      }
+      return true;
+    });
+    return found;
   }
 
   int block_start_page(int block_idx) const {
@@ -140,30 +150,27 @@ class PagedKvPagePool {
     return kv_only_pages_ + block_idx * pages_per_block_;
   }
 
-  // Allocates a sliding-ring block (prefers highest-index Empty block, opposite the low-index Kv zone).
+  // O(1) sliding-ring block allocation (pops from back of empty_blocks_list_, opposite the low-index Kv zone).
   // Sets `needs_zero_out = true` iff the block previously held KV pages (may contain arbitrary FP8 bit patterns).
   int alloc_ring_block(bool& needs_zero_out) {
     needs_zero_out = false;
-    if (empty_blocks_ <= 0) return -1;
-    for (int b = num_blocks_ - 1; b >= 0; --b) {
-      BlockState& bs = blocks_[std::size_t(b)];
-      if (bs.kind == BlockKind::Empty) {
-        bs.kind = BlockKind::Ring;
-        --empty_blocks_;
-        needs_zero_out = bs.dirty_from_kv;
-        bs.dirty_from_kv = false;
-        return b;
-      }
-    }
-    return -1;
+    const int b = empty_blocks_list_.pop_back();
+    if (b < 0) return -1;
+    BlockState& bs = blocks_[std::size_t(b)];
+    if (bs.kind != BlockKind::Empty) throw std::logic_error("PagedKvPagePool: corrupted empty_blocks_list");
+    bs.kind = BlockKind::Ring;
+    needs_zero_out = bs.dirty_from_kv;
+    bs.dirty_from_kv = false;
+    return b;
   }
 
+  // O(1) sliding-ring block release (recycles to back of empty_blocks_list_).
   void free_ring_block(int block_idx) {
     if (block_idx < 0 || block_idx >= num_blocks_) throw std::out_of_range("PagedKvPagePool: block_idx out of range");
     BlockState& bs = blocks_[std::size_t(block_idx)];
     if (bs.kind != BlockKind::Ring) throw std::logic_error("PagedKvPagePool: freeing non-Ring block");
     bs.kind = BlockKind::Empty;
-    ++empty_blocks_;
+    empty_blocks_list_.push_back(block_idx);
   }
 
   int active_refs(int p) const {
@@ -179,41 +186,52 @@ class PagedKvPagePool {
     return committed_[std::size_t(p)];
   }
 
-  // Allocates a fresh private page for an active slot (active_refs = 1, cache_refs = 0, committed = false).
+  // O(1) private page allocation (active_refs = 1, cache_refs = 0, committed = false).
   int alloc_private_page() {
     int p = -1;
-    if (!free_pages_.empty()) {
-      p = free_pages_.back();
-      free_pages_.pop_back();
+    if (!kv_only_free_.empty()) {
+      p = kv_only_free_.pop_front();
     } else if (unified_mode_) {
-      // Pack into the lowest-index already-open Kv block first so upper blocks stay Empty for sliding rings.
-      for (int b = 0; b < num_blocks_; ++b) {
+      if (!kv_blocks_with_free_.empty()) {
+        // Pack into an already-open Kv block in O(1) so upper Empty blocks remain available for sliding rings.
+        const int b = kv_blocks_with_free_.front();
         BlockState& bs = blocks_[std::size_t(b)];
-        if (bs.kind == BlockKind::Kv && !bs.free_pages.empty()) {
-          p = bs.free_pages.back();
-          bs.free_pages.pop_back();
-          ++bs.live_pages;
-          ++bs.active_pages;
-          break;
+        if (bs.kind != BlockKind::Kv || bs.live_pages >= pages_per_block_)
+          throw std::logic_error("PagedKvPagePool: corrupted kv_blocks_with_free state");
+        if (bs.free_head != IntrusiveFreeList::kInvalid) {
+          p = bs.free_head;
+          bs.free_head = block_page_next_free_[std::size_t(p)];
+          block_page_next_free_[std::size_t(p)] = IntrusiveFreeList::kInvalid;
+        } else {
+          if (bs.next_unopened >= pages_per_block_)
+            throw std::logic_error("PagedKvPagePool: corrupted Kv block bump cursor");
+          p = kv_only_pages_ + b * pages_per_block_ + bs.next_unopened;
+          ++bs.next_unopened;
         }
-      }
-      if (p < 0 && empty_blocks_ > 0) {
-        for (int b = 0; b < num_blocks_; ++b) {
-          BlockState& bs = blocks_[std::size_t(b)];
-          if (bs.kind == BlockKind::Empty) {
-            bs.kind = BlockKind::Kv;
-            bs.dirty_from_kv = true;
-            --empty_blocks_;
-            const int base = block_start_page(b);
-            bs.free_pages.resize(std::size_t(pages_per_block_ - 1));
-            for (int i = 0; i < pages_per_block_ - 1; ++i) {
-              bs.free_pages[std::size_t(i)] = base + pages_per_block_ - 1 - i;
-            }
-            p = base;
-            bs.live_pages = 1;
-            bs.active_pages = 1;
-            break;
-          }
+        ++bs.live_pages;
+        --open_kv_free_pages_;
+        if (bs.active_pages == 0 && reclaimable_kv_blocks_.contains(b)) {
+          reclaimable_kv_blocks_.remove(b);
+        }
+        ++bs.active_pages;
+        if (bs.live_pages == pages_per_block_) {
+          kv_blocks_with_free_.remove(b);
+        }
+      } else if (!empty_blocks_list_.empty()) {
+        // Open an Empty block from the low-index front in O(1) with zero page-list initialization loop.
+        const int b = empty_blocks_list_.pop_front();
+        BlockState& bs = blocks_[std::size_t(b)];
+        if (bs.kind != BlockKind::Empty) throw std::logic_error("PagedKvPagePool: corrupted empty_blocks_list");
+        bs.kind = BlockKind::Kv;
+        bs.dirty_from_kv = true;
+        bs.live_pages = 1;
+        bs.active_pages = 1;
+        bs.next_unopened = 1;
+        bs.free_head = IntrusiveFreeList::kInvalid;
+        p = kv_only_pages_ + b * pages_per_block_;
+        open_kv_free_pages_ += (pages_per_block_ - 1);
+        if (pages_per_block_ > 1) {
+          kv_blocks_with_free_.push_front(b);
         }
       }
     }
@@ -225,54 +243,130 @@ class PagedKvPagePool {
     return p;
   }
 
-  // Retains an already-committed immutable page for a new active slot (zero-copy sharing).
+  // O(1) retains an already-committed immutable page for a new active slot (zero-copy sharing).
   void retain_committed_page(int p) {
     check_page(p);
     const auto idx = std::size_t(p);
     if (!committed_[idx] || (active_refs_[idx] == 0 && cache_refs_[idx] == 0))
       throw std::logic_error("PagedKvPagePool: cannot retain uncommitted or unowned page");
-    if (unified_mode_ && p >= kv_only_pages_ && active_refs_[idx] == 0) {
-      ++blocks_[std::size_t((p - kv_only_pages_) / pages_per_block_)].active_pages;
+    if (active_refs_[idx] == 0) {
+      if (cache_refs_[idx] > 0) --evictable_pages_;
+      if (unified_mode_ && p >= kv_only_pages_) {
+        const int b = (p - kv_only_pages_) / pages_per_block_;
+        BlockState& bs = blocks_[std::size_t(b)];
+        if (bs.active_pages == 0 && reclaimable_kv_blocks_.contains(b)) {
+          reclaimable_kv_blocks_.remove(b);
+        }
+        ++bs.active_pages;
+      }
     }
     ++active_refs_[idx];
   }
 
-  // Releases one active-slot reference; returns page to free pool iff no active or cache refs remain.
+  // O(1) releases one active-slot reference; returns page to free pool iff no active or cache refs remain.
   void release_active_page(int p) {
     check_page(p);
     const auto idx = std::size_t(p);
     if (active_refs_[idx] <= 0) throw std::logic_error("PagedKvPagePool: active_refs underflow");
     --active_refs_[idx];
-    if (unified_mode_ && p >= kv_only_pages_ && active_refs_[idx] == 0) {
-      --blocks_[std::size_t((p - kv_only_pages_) / pages_per_block_)].active_pages;
-    }
-    if (active_refs_[idx] == 0 && cache_refs_[idx] == 0) {
-      committed_[idx] = false;
-      return_freed_page(p);
+    if (active_refs_[idx] == 0) {
+      if (unified_mode_ && p >= kv_only_pages_) {
+        const int b = (p - kv_only_pages_) / pages_per_block_;
+        --blocks_[std::size_t(b)].active_pages;
+      }
+      if (cache_refs_[idx] > 0) {
+        ++evictable_pages_;
+        if (unified_mode_ && p >= kv_only_pages_) {
+          const int b = (p - kv_only_pages_) / pages_per_block_;
+          const BlockState& bs = blocks_[std::size_t(b)];
+          if (bs.active_pages == 0 && bs.live_pages > 0 && !reclaimable_kv_blocks_.contains(b)) {
+            reclaimable_kv_blocks_.push_back(b);
+          }
+        }
+      } else {
+        committed_[idx] = false;
+        return_freed_page(p);
+      }
     }
   }
 
-  // Marks an active slot's full page as committed immutable and adds a cache reference.
+  // O(1) marks an active slot's full page as committed immutable and adds a cache reference.
   // Caller MUST have synchronized the GPU stream that wrote all 64 rows of `p` before calling this.
   void pin_for_cache(int p) {
     check_page(p);
     const auto idx = std::size_t(p);
     if (active_refs_[idx] <= 0 && !committed_[idx])
       throw std::logic_error("PagedKvPagePool: cannot pin unowned uncommitted page");
+    if (active_refs_[idx] == 0 && cache_refs_[idx] == 0) ++evictable_pages_;
     committed_[idx] = true;
     ++cache_refs_[idx];
   }
 
-  // Removes one cache reference; returns page to free pool iff no active or cache refs remain.
+  // O(1) removes one cache reference; returns page to free pool iff no active or cache refs remain.
   void unpin_from_cache(int p) {
     check_page(p);
     const auto idx = std::size_t(p);
     if (cache_refs_[idx] <= 0) throw std::logic_error("PagedKvPagePool: cache_refs underflow");
     --cache_refs_[idx];
     if (active_refs_[idx] == 0 && cache_refs_[idx] == 0) {
+      --evictable_pages_;
       committed_[idx] = false;
       return_freed_page(p);
     }
+  }
+
+  // Exhaustive O(num_pages + num_blocks) consistency audit for unit & fuzz testing.
+  [[nodiscard]] bool verify_invariants() const noexcept {
+    if (!kv_only_free_.verify_invariants() || !empty_blocks_list_.verify_invariants() ||
+        !kv_blocks_with_free_.verify_invariants() || !reclaimable_kv_blocks_.verify_invariants()) {
+      return false;
+    }
+    int brute_evictable = 0;
+    for (int p = 0; p < num_pages_; ++p) {
+      const auto idx = std::size_t(p);
+      if (active_refs_[idx] < 0 || cache_refs_[idx] < 0) return false;
+      if (active_refs_[idx] == 0 && cache_refs_[idx] > 0) ++brute_evictable;
+      if (active_refs_[idx] == 0 && cache_refs_[idx] == 0 && committed_[idx]) return false;
+      if (p < kv_only_pages_) {
+        const bool should_free = (active_refs_[idx] == 0 && cache_refs_[idx] == 0);
+        if (kv_only_free_.contains(p) != should_free) return false;
+      }
+    }
+    if (brute_evictable != evictable_pages_) return false;
+
+    int brute_empty = 0;
+    int brute_open_kv_free = 0;
+    for (int b = 0; b < num_blocks_; ++b) {
+      const BlockState& bs = blocks_[std::size_t(b)];
+      if (bs.kind == BlockKind::Empty) {
+        ++brute_empty;
+        if (!empty_blocks_list_.contains(b)) return false;
+        if (kv_blocks_with_free_.contains(b) || reclaimable_kv_blocks_.contains(b)) return false;
+        if (bs.live_pages != 0 || bs.active_pages != 0) return false;
+      } else if (bs.kind == BlockKind::Ring) {
+        if (empty_blocks_list_.contains(b) || kv_blocks_with_free_.contains(b) || reclaimable_kv_blocks_.contains(b)) {
+          return false;
+        }
+      } else {
+        if (!unified_mode_) return false;
+        if (empty_blocks_list_.contains(b)) return false;
+        const int p0 = kv_only_pages_ + b * pages_per_block_;
+        int live = 0, active = 0;
+        for (int off = 0; off < pages_per_block_; ++off) {
+          const int p = p0 + off;
+          if (active_refs_[std::size_t(p)] > 0 || cache_refs_[std::size_t(p)] > 0) ++live;
+          if (active_refs_[std::size_t(p)] > 0) ++active;
+        }
+        if (live != bs.live_pages || active != bs.active_pages || live <= 0 || live > pages_per_block_) return false;
+        const int blk_free = pages_per_block_ - live;
+        brute_open_kv_free += blk_free;
+        if (kv_blocks_with_free_.contains(b) != (blk_free > 0)) return false;
+        if (reclaimable_kv_blocks_.contains(b) != (active == 0)) return false;
+      }
+    }
+    if (brute_empty != empty_blocks_list_.size()) return false;
+    if (brute_open_kv_free != open_kv_free_pages_) return false;
+    return true;
   }
 
  private:
@@ -280,8 +374,9 @@ class PagedKvPagePool {
     BlockKind kind = BlockKind::Empty;
     int live_pages = 0;
     int active_pages = 0;
+    int next_unopened = 0;
+    std::int32_t free_head = IntrusiveFreeList::kInvalid;
     bool dirty_from_kv = false;
-    std::vector<int> free_pages;
   };
 
   void check_page(int p) const {
@@ -290,7 +385,7 @@ class PagedKvPagePool {
 
   void return_freed_page(int p) {
     if (!unified_mode_ || p < kv_only_pages_) {
-      free_pages_.push_back(p);
+      kv_only_free_.push_front(p);
       return;
     }
     const int b = (p - kv_only_pages_) / pages_per_block_;
@@ -299,11 +394,21 @@ class PagedKvPagePool {
       throw std::logic_error("PagedKvPagePool: corrupted Kv block state on release");
     --bs.live_pages;
     if (bs.live_pages == 0) {
+      open_kv_free_pages_ -= (pages_per_block_ - 1);
+      if (kv_blocks_with_free_.contains(b)) kv_blocks_with_free_.remove(b);
+      if (reclaimable_kv_blocks_.contains(b)) reclaimable_kv_blocks_.remove(b);
       bs.kind = BlockKind::Empty;
-      bs.free_pages.clear();
-      ++empty_blocks_;
+      bs.next_unopened = 0;
+      bs.free_head = IntrusiveFreeList::kInvalid;
+      empty_blocks_list_.push_front(b);
     } else {
-      bs.free_pages.push_back(p);
+      block_page_next_free_[std::size_t(p)] = bs.free_head;
+      bs.free_head = p;
+      ++open_kv_free_pages_;
+      if (!kv_blocks_with_free_.contains(b)) kv_blocks_with_free_.push_front(b);
+      if (bs.active_pages == 0 && !reclaimable_kv_blocks_.contains(b)) {
+        reclaimable_kv_blocks_.push_back(b);
+      }
     }
   }
 
@@ -313,11 +418,16 @@ class PagedKvPagePool {
   int kv_only_pages_ = 0;
   int pages_per_block_ = 0;
   int num_blocks_ = 0;
-  int empty_blocks_ = 0;
+  int open_kv_free_pages_ = 0;
+  int evictable_pages_ = 0;
   std::vector<int> active_refs_;
   std::vector<int> cache_refs_;
   std::vector<bool> committed_;
-  std::vector<int> free_pages_;
+  std::vector<std::int32_t> block_page_next_free_;
+  IntrusiveFreeList kv_only_free_;
+  IntrusiveFreeList empty_blocks_list_;
+  IntrusiveFreeList kv_blocks_with_free_;
+  IntrusiveFreeList reclaimable_kv_blocks_;
   std::vector<BlockState> blocks_;
 };
 
@@ -378,13 +488,11 @@ class BatchPrefixCache {
   int reclaimable_pages_excluding(const PagedKvPagePool& pool, std::uint64_t protected_entry_id = 0) const {
     const int base = pool.evictable_count();
     if (protected_entry_id == 0 || base == 0) return base;
+    const auto found = id_index_.find(protected_entry_id);
+    if (found == id_index_.end()) return base;
     int held_by_protected = 0;
-    for (const Entry& e : entries_) {
-      if (e.id != protected_entry_id) continue;
-      for (int p : e.committed_pages) {
-        if (pool.active_refs(p) == 0 && pool.cache_refs(p) > 0) ++held_by_protected;
-      }
-      break;
+    for (int p : found->second->committed_pages) {
+      if (pool.active_refs(p) == 0 && pool.cache_refs(p) > 0) ++held_by_protected;
     }
     return base > held_by_protected ? (base - held_by_protected) : 0;
   }
@@ -415,10 +523,13 @@ class BatchPrefixCache {
   }
 
   // Returns true iff an exact (identity, tokens) entry already exists (and promotes it to MRU).
+  // Uses exact_index_ strictly as an accelerator; always verifies exact StateIdentity::operator== and std::equal.
   bool touch_exact(const StateIdentity& identity, std::span<const std::int32_t> tokens) {
     const std::uint64_t id_hash = hash_state_identity(identity);
     const std::uint64_t tok_hash = hash_token_prefix(tokens);
-    for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+    const auto range = exact_index_.equal_range(exact_key(id_hash, tok_hash));
+    for (auto mit = range.first; mit != range.second; ++mit) {
+      auto it = mit->second;
       if (it->identity_hash != id_hash || it->prefix_hash != tok_hash) continue;
       if (it->tokens.size() != tokens.size()) continue;
       if (!(it->identity == identity)) continue;
@@ -439,13 +550,13 @@ class BatchPrefixCache {
     if (protected_entry_id == 0) {
       return pool.has_available_ring_block(nullptr);
     }
+    const auto found = id_index_.find(protected_entry_id);
+    if (found == id_index_.end()) {
+      return pool.has_available_ring_block(nullptr);
+    }
     std::vector<bool> prot(std::size_t(pool.num_pages()), false);
-    for (const Entry& e : entries_) {
-      if (e.id != protected_entry_id) continue;
-      for (int p : e.committed_pages) {
-        if (p >= 0 && p < pool.num_pages()) prot[std::size_t(p)] = true;
-      }
-      break;
+    for (int p : found->second->committed_pages) {
+      if (p >= 0 && p < pool.num_pages()) prot[std::size_t(p)] = true;
     }
     return pool.has_available_ring_block(&prot);
   }
@@ -457,13 +568,13 @@ class BatchPrefixCache {
       const bool allow_root = (pass == 1);
       auto it = entries_.end();
       while (it != entries_.begin() && pool.empty_block_count() == 0) {
-        --it;
-        if (it->id == protected_entry_id) continue;
-        if (!allow_root && it->is_root) continue;
-        auto victim = it;
+        auto victim = std::prev(it);
+        if (victim->id == protected_entry_id || (!allow_root && victim->is_root)) {
+          it = victim;
+          continue;
+        }
         evict_entry(pool, victim);
         ++evicted;
-        it = entries_.end();
       }
     }
     return evicted;
@@ -479,13 +590,13 @@ class BatchPrefixCache {
       const bool allow_root = (pass == 1);
       auto it = entries_.end();
       while (it != entries_.begin() && pool.free_count() < needed_free_pages) {
-        --it;
-        if (it->id == protected_entry_id) continue;
-        if (!allow_root && it->is_root) continue;
-        auto victim = it;
+        auto victim = std::prev(it);
+        if (victim->id == protected_entry_id || (!allow_root && victim->is_root)) {
+          it = victim;
+          continue;
+        }
         evict_entry(pool, victim);
         ++evicted;
-        it = entries_.end();  // restart from LRU tail after erase
       }
     }
     return evicted;
@@ -498,12 +609,13 @@ class BatchPrefixCache {
       const bool allow_root = (pass == 1);
       auto it = entries_.end();
       while (it != entries_.begin() && stats_.vram_used_bytes + needed_bytes > stats_.vram_budget_bytes) {
-        --it;
-        if (it->id == protected_entry_id) continue;
-        if (!allow_root && it->is_root) continue;
-        evict_entry(pool, it);
+        auto victim = std::prev(it);
+        if (victim->id == protected_entry_id || (!allow_root && victim->is_root)) {
+          it = victim;
+          continue;
+        }
+        evict_entry(pool, victim);
         ++evicted;
-        it = entries_.end();
       }
     }
     return evicted;
@@ -522,15 +634,41 @@ class BatchPrefixCache {
     if (stats_.vram_used_bytes + entry.private_vram_bytes > stats_.vram_budget_bytes) {
       return {false, evicted};
     }
-    // Transactional publish: allocate list node first (only throwing step), then commit refs/counters + noexcept splice.
+    // Transactional publish: perform all potentially-throwing allocations (list node + hash-index nodes) BEFORE
+    // pinning pages in `pool` or updating counters, rolling back cleanly on any exception.
     std::list<Entry> node;
     node.push_front(std::move(entry));
-    Entry& inserted = node.front();
-    inserted.id = ++next_id_;
+    auto node_it = node.begin();
+    Entry& inserted = *node_it;
+    const std::uint64_t assigned_id = next_id_ + 1;
+    inserted.id = assigned_id;
     inserted.identity_hash = hash_state_identity(inserted.identity);
     inserted.prefix_hash = hash_token_prefix(inserted.tokens);
-    for (int p : inserted.committed_pages) pool.pin_for_cache(p);
+    const std::uint64_t ekey = exact_key(inserted.identity_hash, inserted.prefix_hash);
 
+    auto id_ins = id_index_.emplace(assigned_id, node_it);
+    typename std::unordered_multimap<std::uint64_t, EntryIter>::iterator exact_ins;
+    try {
+      exact_ins = exact_index_.emplace(ekey, node_it);
+    } catch (...) {
+      id_index_.erase(id_ins.first);
+      throw;
+    }
+
+    std::size_t pinned = 0;
+    try {
+      for (int p : inserted.committed_pages) {
+        pool.pin_for_cache(p);
+        ++pinned;
+      }
+    } catch (...) {
+      for (std::size_t i = 0; i < pinned; ++i) pool.unpin_from_cache(inserted.committed_pages[i]);
+      exact_index_.erase(exact_ins);
+      id_index_.erase(id_ins.first);
+      throw;
+    }
+
+    next_id_ = assigned_id;
     stats_.vram_used_bytes += inserted.private_vram_bytes;
     stats_.vram_peak_bytes = std::max(stats_.vram_peak_bytes, stats_.vram_used_bytes);
     ++stats_.vram_entries;
@@ -551,7 +689,21 @@ class BatchPrefixCache {
   }
 
  private:
-  void evict_entry(PagedKvPagePool& pool, typename std::list<Entry>::iterator it) {
+  using EntryIter = typename std::list<Entry>::iterator;
+
+  static std::uint64_t exact_key(std::uint64_t id_hash, std::uint64_t prefix_hash) noexcept {
+    return id_hash ^ (prefix_hash * 0x9e3779b97f4a7c15ull);
+  }
+
+  void evict_entry(PagedKvPagePool& pool, EntryIter it) {
+    id_index_.erase(it->id);
+    const auto range = exact_index_.equal_range(exact_key(it->identity_hash, it->prefix_hash));
+    for (auto mit = range.first; mit != range.second; ++mit) {
+      if (mit->second == it) {
+        exact_index_.erase(mit);
+        break;
+      }
+    }
     for (int p : it->committed_pages) pool.unpin_from_cache(p);
     stats_.vram_used_bytes =
         (stats_.vram_used_bytes >= it->private_vram_bytes) ? (stats_.vram_used_bytes - it->private_vram_bytes) : 0;
@@ -563,6 +715,8 @@ class BatchPrefixCache {
 
   std::uint64_t next_id_ = 0;
   std::list<Entry> entries_;  // MRU at front, LRU at back
+  std::unordered_map<std::uint64_t, EntryIter> id_index_;
+  std::unordered_multimap<std::uint64_t, EntryIter> exact_index_;
   PrefixCacheStats stats_{};
 };
 

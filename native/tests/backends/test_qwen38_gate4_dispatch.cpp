@@ -718,6 +718,55 @@ void test_qwen35_pre_suffix_checkpoint(const std::filesystem::path& qwen_dir) {
   const std::size_t pre1_nt = find_qwen35_pre_suffix_checkpoint(p1_nt.ids);
   CHECK(pre1_nt == pre1 && pre1_nt + 7 == p1_nt.ids.size());
   CHECK(prefix_matches_exact(p1.ids, p1_nt.ids, pre1));
+
+  // 3. Pre-<think> dual-snapshot boundary on drop_thinking (preserve_thinking=false) 3-turn conversation:
+  //    ChatFormat::render populates pre_think_prefix_tokens right before <think> (AFTER <|im_start|>assistant\n),
+  //    matching Turn 2 & Turn 3 exactly up to the divergence point and saving 3 more tokens than pre_suffix.
+  CHECK(p1.pre_think_prefix_tokens > 0 && std::size_t(p1.pre_think_prefix_tokens) + 2 == p1.ids.size());
+  CHECK(p1.ids[std::size_t(p1.pre_think_prefix_tokens)] == 248068);  // <think>
+  CHECK(p1_nt.pre_think_prefix_tokens == p1.pre_think_prefix_tokens);
+  CHECK(std::size_t(p1_nt.pre_think_prefix_tokens) + 4 == p1_nt.ids.size());
+
+  ChatOptions drop_opts;
+  drop_opts.enable_thinking = true;
+  drop_opts.reasoning_effort = "medium";
+  drop_opts.template_kwargs = Json{{"preserve_thinking", false}};
+  const Json d1 = Json::array({{{"role", "user"}, {"content", "Explain intrusive free lists in one sentence."}}});
+  const Json d2 = Json::array({
+      {{"role", "user"}, {"content", "Explain intrusive free lists in one sentence."}},
+      {{"role", "assistant"},
+       {"reasoning_content", "Turn 1 hidden reasoning that drop_thinking strips."},
+       {"content", "An intrusive free list stores prev/next links inside pre-allocated slot nodes for O(1) recycle."}},
+      {{"role", "user"}, {"content", "Now explain dual-snapshot pre-think caching."}},
+  });
+  const Json d3 = Json::array({
+      {{"role", "user"}, {"content", "Explain intrusive free lists in one sentence."}},
+      {{"role", "assistant"},
+       {"reasoning_content", "Turn 1 hidden reasoning that drop_thinking strips."},
+       {"content", "An intrusive free list stores prev/next links inside pre-allocated slot nodes for O(1) recycle."}},
+      {{"role", "user"}, {"content", "Now explain dual-snapshot pre-think caching."}},
+      {{"role", "assistant"},
+       {"reasoning_content", "Turn 2 hidden reasoning stripped on Turn 3."},
+       {"content", "It snapshots right before <think> so Turn 3 matches Turn 2's history after drop_thinking."}},
+      {{"role", "user"}, {"content", "Summarize both in 10 words."}},
+  });
+  const RenderedPrompt rd1 = fmt.render(d1, nullptr, drop_opts);
+  const RenderedPrompt rd2 = fmt.render(d2, nullptr, drop_opts);
+  const RenderedPrompt rd3 = fmt.render(d3, nullptr, drop_opts);
+  CHECK(rd1.pre_think_prefix_tokens > 0 && std::size_t(rd1.pre_think_prefix_tokens) + 2 == rd1.ids.size());
+  CHECK(rd2.pre_think_prefix_tokens > rd1.pre_think_prefix_tokens &&
+        std::size_t(rd2.pre_think_prefix_tokens) + 2 == rd2.ids.size());
+  CHECK(rd3.pre_think_prefix_tokens > rd2.pre_think_prefix_tokens);
+  // Turn 1 -> Turn 2 and Turn 2 -> Turn 3 match 100% up to pre_think_prefix_tokens and diverge right at <think>!
+  CHECK(prefix_matches_exact(rd1.ids, rd2.ids, std::size_t(rd1.pre_think_prefix_tokens)));
+  CHECK(rd1.ids[std::size_t(rd1.pre_think_prefix_tokens)] != rd2.ids[std::size_t(rd1.pre_think_prefix_tokens)]);
+  CHECK(prefix_matches_exact(rd2.ids, rd3.ids, std::size_t(rd2.pre_think_prefix_tokens)));
+  CHECK(rd2.ids[std::size_t(rd2.pre_think_prefix_tokens)] != rd3.ids[std::size_t(rd2.pre_think_prefix_tokens)]);
+
+  // Bare 4-token <|im_end|>\n<|im_start|>assistant\n<think> (exact plen - 1) also detected.
+  std::vector<std::int32_t> bare_think(rd1.ids.begin(), rd1.ids.end() - 1);  // strip trailing \n -> ends in <think>
+  CHECK(find_qwen35_pre_suffix_checkpoint(bare_think) + 4 == bare_think.size());
+  CHECK(ingine::model::find_pre_think_boundary(bare_think, 248068, 248069, 198, 271) + 1 == bare_think.size());
 }
 
 void test_883_followup_restore_predicate() {

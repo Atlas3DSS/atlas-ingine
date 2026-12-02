@@ -39,6 +39,7 @@ class FakeGenerator final : public model::Generator {
     int root_prefix_tokens = 0;
     std::string cache_namespace;
     bool bypass_prefix_cache = false;
+    int pre_think_prefix_tokens = 0;
     int yielded = 0;
     bool cancelled = false;
     bool done = false;

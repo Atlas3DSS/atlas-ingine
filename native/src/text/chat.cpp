@@ -1,5 +1,6 @@
 #include "text/chat.h"
 
+#include "ingine/prefix_cache.h"
 #include "model/deepseek/chat_format.h"
 #include "glm5/glm5_chat.h"
 #include "text/jinja.h"
@@ -50,6 +51,7 @@ struct FormatData {
   int32_t content_text = -1, content_thinking = -1, content_invoke_tool_json = -1, end_message = -1, end_sampling = -1,
           endoftext = -1;
   int32_t im_start = -1, im_end = -1, think = -1, end_think = -1, tool_call = -1, end_tool_call = -1;
+  int32_t newline_id = -1, double_newline_id = -1;
   int32_t ds_bos = -1, ds_system = -1, ds_user = -1, ds_assistant = -1;
   std::unordered_set<int32_t> stop_ids;
   std::unordered_map<int32_t, int> content_kind;  // tag id -> StreamParser kind (1 thinking, 2 text, 3 tool json)
@@ -448,6 +450,8 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
     data->end_think = require_id(tok, "</think>");
     data->tool_call = require_id(tok, "<tool_call>");
     data->end_tool_call = require_id(tok, "</tool_call>");
+    if (const auto nl = tok.encode("\n", /*special=*/false); nl.size() == 1) data->newline_id = nl[0];
+    if (const auto dnl = tok.encode("\n\n", /*special=*/false); dnl.size() == 1) data->double_newline_id = dnl[0];
     data->stop_ids = {data->endoftext, data->im_end};
   } else if (is_gemma_bpe && tok.token_id("<bos>").has_value() && tok.token_id("<eos>").has_value()) {
     data->kind = ChatFormatKind::EmbeddingGemma2;
@@ -519,6 +523,8 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
   const auto t0 = std::chrono::steady_clock::now();
   if (data_->kind == ChatFormatKind::Glm5) {
     RenderedPrompt prompt = data_->glm5->render(messages, tools, options);
+    prompt.pre_think_prefix_tokens =
+        int(ingine::model::find_pre_think_boundary(prompt.ids, data_->think, data_->end_think));
     prompt.stats.render_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return prompt;
   }
@@ -702,6 +708,13 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
     }
   }
   prompt.root_prefix_tokens = int(root_end);
+  if (data_->kind == ChatFormatKind::Inkling2) {
+    prompt.pre_think_prefix_tokens = int(ingine::model::find_inkling2_pre_think_boundary(
+        prompt.ids, data_->message_model, data_->content_thinking));
+  } else {
+    prompt.pre_think_prefix_tokens = int(ingine::model::find_pre_think_boundary(
+        prompt.ids, data_->think, data_->end_think, data_->newline_id, data_->double_newline_id));
+  }
   prompt.stats.render_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   return prompt;
 }

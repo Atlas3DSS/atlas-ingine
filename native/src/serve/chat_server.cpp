@@ -812,7 +812,8 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
   }
   auto job = std::make_shared<engine::Job>(request.prompt_ids, request.max_new_tokens, request.sampling,
                                            std::move(request.images), request.root_prefix_tokens,
-                                           std::move(cache_namespace), bypass_prefix_cache);
+                                           std::move(cache_namespace), bypass_prefix_cache,
+                                           request.pre_think_prefix_tokens);
   if (!scheduler_.submit(job)) {
     res.set_header("Retry-After", "1");
     send_error(res, 503, "server busy: request queue is full");
@@ -984,7 +985,7 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
     initial_deep_job = std::make_shared<engine::Job>(initial_deep_req.prompt_ids, initial_deep_req.max_new_tokens,
                                                      initial_deep_req.sampling, std::vector<model::PromptImage>{},
                                                      initial_deep_req.root_prefix_tokens, cache_namespace,
-                                                     bypass_prefix_cache);
+                                                     bypass_prefix_cache, initial_deep_req.pre_think_prefix_tokens);
     if (!deep_scheduler_->submit(initial_deep_job)) {
       res.set_header("Retry-After", "1");
       send_error(res, 503, "server busy: deep request queue is full");
@@ -996,7 +997,8 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
                                  : fast_request.max_new_tokens;
     initial_fast_job = std::make_shared<engine::Job>(fast_request.prompt_ids, fast_max_new, fast_request.sampling,
                                                      fast_request.images, fast_request.root_prefix_tokens,
-                                                     cache_namespace, bypass_prefix_cache);
+                                                     cache_namespace, bypass_prefix_cache,
+                                                     fast_request.pre_think_prefix_tokens);
     if (!scheduler_.submit(initial_fast_job)) {
       res.set_header("Retry-After", "1");
       send_error(res, 503, "server busy: request queue is full");
@@ -1121,7 +1123,7 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
                                                prefix_text, deep_in_thinking, remaining_max_new);
         djob = std::make_shared<engine::Job>(dreq.prompt_ids, dreq.max_new_tokens, dreq.sampling,
                                              std::vector<model::PromptImage>{}, dreq.root_prefix_tokens, st.cache_ns,
-                                             st.bypass_cache);
+                                             st.bypass_cache, dreq.pre_think_prefix_tokens);
         if (!deep_scheduler_->submit(djob)) {
           out.failure = "deep request queue is full";
           return;
@@ -1492,7 +1494,8 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
   }
   auto job = std::make_shared<engine::Job>(request.prompt_ids, request.max_new_tokens, request.sampling,
                                            std::move(request.images), request.root_prefix_tokens,
-                                           std::move(cache_namespace), bypass_prefix_cache);
+                                           std::move(cache_namespace), bypass_prefix_cache,
+                                           request.pre_think_prefix_tokens);
   if (!scheduler_.submit(job)) {
     res.set_header("Retry-After", "1");
     send_anthropic_error(res, 503, "server busy: request queue is full");

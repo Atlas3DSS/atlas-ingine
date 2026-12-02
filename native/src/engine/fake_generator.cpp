@@ -210,6 +210,7 @@ model::GenerateStats FakeGenerator::warm_start(const model::Prompt& full_prompt,
     c.root_prefix_tokens = full_prompt.root_prefix_tokens;
     c.cache_namespace = full_prompt.cache_namespace;
     c.bypass_prefix_cache = full_prompt.bypass_prefix_cache;
+    c.pre_think_prefix_tokens = full_prompt.pre_think_prefix_tokens;
     c.done = true;
     warm_start_calls_.push_back(std::move(c));
   }
@@ -249,7 +250,8 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
     index = calls_.size();
     calls_.push_back(Call{std::vector<int32_t>(prompt.begin(), prompt.end()), max_new_tokens, sampling,
                           int(full_prompt.images.size()), image_tokens, full_prompt.root_prefix_tokens,
-                          full_prompt.cache_namespace, full_prompt.bypass_prefix_cache});
+                          full_prompt.cache_namespace, full_prompt.bypass_prefix_cache,
+                          full_prompt.pre_think_prefix_tokens});
     hook = prefill_stats_hook_;
     warmed_ids = warmed_ids_;
     warmed_ns = warmed_namespace_;

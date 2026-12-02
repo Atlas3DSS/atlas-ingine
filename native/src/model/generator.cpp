@@ -720,6 +720,12 @@ class EngineGenerator final : public Generator {
                               (sampling.persona && sampling.persona->bypasses_prefix_reuse());
     const int root_prefix_tokens =
         validate_root_prefix_tokens(prompt, full_prompt.images, full_prompt.root_prefix_tokens);
+    int raw_pre_think = full_prompt.pre_think_prefix_tokens;
+    if (raw_pre_think <= 0) {
+      raw_pre_think = int(find_inkling2_pre_think_boundary(prompt, kInkling2MessageModelId, kInkling2ContentThinkingId));
+    }
+    const int pre_think_prefix_tokens =
+        validate_pre_think_prefix_tokens(prompt, full_prompt.images, raw_pre_think);
     std::lock_guard<std::mutex> lock(mutex_);
     struct OwnerGuard {
       std::atomic<std::thread::id>& tid;
@@ -733,7 +739,8 @@ class EngineGenerator final : public Generator {
     bool restore_timed = false;
     try {
       rt_.set_persona(sampling.persona.get());
-      prefill(prompt, full_prompt.images, root_prefix_tokens, req_identity, bypass_reuse, stats, restore_timed);
+      prefill(prompt, full_prompt.images, root_prefix_tokens, pre_think_prefix_tokens, req_identity, bypass_reuse, stats,
+              restore_timed);
       stats.prompt_tokens = n;
       stats.image_tokens = image_tokens;
       auto finalize_restore_timing = [&] {
@@ -958,7 +965,8 @@ class EngineGenerator final : public Generator {
   }
 
   void prefill(std::span<const std::int32_t> ids, std::span<const PromptImage> images, int root_prefix_tokens,
-               const StateIdentity& req_identity, bool bypass_reuse, GenerateStats& stats, bool& restore_timed) {
+               int pre_think_prefix_tokens, const StateIdentity& req_identity, bool bypass_reuse, GenerateStats& stats,
+               bool& restore_timed) {
     const std::vector<std::int32_t>& prev = tokens_in_state_;
     const std::size_t n = ids.size();
     const std::vector<VerifiedImageSpan> req_images = build_verified_images(images);
@@ -1156,13 +1164,35 @@ class EngineGenerator final : public Generator {
             : 0u;
     const std::vector<VerifiedImageSpan> root_images =
         root_len > 0 ? filter_images_in_prefix(req_images, root_len) : std::vector<VerifiedImageSpan>{};
-    bool need_root_capture = !resumed_unverified_legacy && root_len > 0 &&
-                             !has_exact_parked(ids.subspan(0, root_len), root_images, req_identity, /*mark_root=*/true);
+    bool need_root_capture =
+        !resumed_unverified_legacy && root_len > 0 &&
+        !has_exact_parked(ids.subspan(0, root_len), root_images, req_identity, /*mark_root=*/true, /*mark_pre_think=*/false);
     // Only promote an exact-length restored checkpoint to a reusable root when full runtime/drafter state AND
     // boundary logits at root_len - 1 are proved (never promote a logit-less or drafter-less disk resume).
     if (need_root_capture && start == root_len && stats.reuse == Reuse::Checkpoint && resumed_has_full_state) {
-      capture_root_checkpoint(ids.subspan(0, root_len), root_images, req_identity, request_evictions_);
+      capture_interior_checkpoint(ids.subspan(0, root_len), root_images, req_identity, /*is_root=*/true,
+                                  /*is_pre_think=*/false, request_evictions_);
       need_root_capture = false;
+    }
+
+    // Clean-room pre-<think> (plen - 1 / pre-opener) dual-snapshot boundary for drop_thinking multi-turn reuse,
+    // informed conceptually by tobi/dgx-station-autoresearch (docs/knowledge/; unlicensed — zero source code copied).
+    const std::size_t pre_think_len =
+        (!bypass_reuse && !resumed_unverified_legacy && can_park_any() &&
+         pre_think_prefix_tokens >= int(kMinPreThinkTokens) && std::size_t(pre_think_prefix_tokens) < n)
+            ? std::size_t(pre_think_prefix_tokens)
+            : 0u;
+    const std::vector<VerifiedImageSpan> pre_think_images =
+        pre_think_len > 0 ? filter_images_in_prefix(req_images, pre_think_len) : std::vector<VerifiedImageSpan>{};
+    bool need_pre_think_capture =
+        !resumed_unverified_legacy && pre_think_len > 0 &&
+        !has_exact_parked(ids.subspan(0, pre_think_len), pre_think_images, req_identity,
+                          /*mark_root=*/(pre_think_len == root_len), /*mark_pre_think=*/true);
+    if (need_pre_think_capture && start == pre_think_len && stats.reuse == Reuse::Checkpoint && resumed_has_full_state) {
+      capture_interior_checkpoint(ids.subspan(0, pre_think_len), pre_think_images, req_identity,
+                                  /*is_root=*/(pre_think_len == root_len), /*is_pre_think=*/true, request_evictions_);
+      if (pre_think_len == root_len) need_root_capture = false;
+      need_pre_think_capture = false;
     }
 
     st.length = int(start);  // decode steps advance the state without its host-side length
@@ -1185,10 +1215,13 @@ class EngineGenerator final : public Generator {
     st.thermal_min_qpos = std::max(0, int(n) - 256);
     for (std::size_t s = start; s < n;) {
       std::size_t step = std::min(chunk, n - s);
-      // Split once at the verified root boundary so sliding rings, conv states, drafter context, and exact
-      // logits at root_len - 1 can be snapshotted in one pass with zero recomputation.
+      // Split at verified root / pre-<think> boundaries so sliding rings, conv states, drafter context, and exact
+      // boundary logits can be snapshotted in one pass with zero recomputation.
       if (need_root_capture && s < root_len && s + step > root_len) {
         step = root_len - s;
+      }
+      if (need_pre_think_capture && s < pre_think_len && s + step > pre_think_len) {
+        step = pre_think_len - s;
       }
       const int T = int(step);
       for (; next_image < images.size() && std::size_t(images[next_image].pos) < s + step; ++next_image) {
@@ -1224,8 +1257,16 @@ class EngineGenerator final : public Generator {
       }
       const std::size_t done = s + step;
       if (need_root_capture && done == root_len) {
-        capture_root_checkpoint(ids.subspan(0, root_len), root_images, req_identity, request_evictions_);
+        const bool also_pre_think = (need_pre_think_capture && root_len == pre_think_len);
+        capture_interior_checkpoint(ids.subspan(0, root_len), root_images, req_identity, /*is_root=*/true,
+                                    also_pre_think, request_evictions_);
         need_root_capture = false;
+        if (also_pre_think) need_pre_think_capture = false;
+      }
+      if (need_pre_think_capture && done == pre_think_len) {
+        capture_interior_checkpoint(ids.subspan(0, pre_think_len), pre_think_images, req_identity, /*is_root=*/false,
+                                    /*is_pre_think=*/true, request_evictions_);
+        need_pre_think_capture = false;
       }
       if (!drafter_ && options_.ablation.empty() && !rt_.ablation().active && images.empty() &&
           req_identity.persona_key == 0 && req_identity.cache_namespace.empty() && !bypass_reuse &&
@@ -1290,7 +1331,8 @@ class EngineGenerator final : public Generator {
     StateIdentity identity;
     std::uint64_t id_hash = 0;
     std::uint64_t prefix_hash = 0;
-    bool is_root = false;  // root checkpoints are never erased as superseded by longer child extensions
+    bool is_root = false;       // root checkpoints are never erased as superseded by longer child extensions
+    bool is_pre_think = false;  // pre-<think> dual snapshots survive same-turn full-prompt parking
     ParkTier tier = ParkTier::Vram;
     DeviceBuffer vram_data;
     PinnedHostBuffer host_data;
@@ -1302,6 +1344,7 @@ class EngineGenerator final : public Generator {
   };
   static constexpr std::size_t kMinParked = 256;       // shorter non-root prompts are cheaper to prefill than to keep
   static constexpr std::size_t kMinRootTokens = 64;    // skip bare ~12-tok effort-only prefixes with no system/tools
+  static constexpr std::size_t kMinPreThinkTokens = 16;  // dual-snapshot pre-<think> boundary for drop_thinking turns
   static constexpr std::uint64_t kHostSafetyReserveBytes = std::uint64_t(256) << 20;  // keep >=256 MiB host RAM free
 
   bool can_park_any() const noexcept { return park_budget_ > 0 || host_park_budget_ > 0; }
@@ -1351,13 +1394,14 @@ class EngineGenerator final : public Generator {
   PrefixCacheStats cache_stats_locked() const noexcept { return cache_stats_; }
 
   bool has_exact_parked(std::span<const std::int32_t> prefix, const std::vector<VerifiedImageSpan>& imgs,
-                        const StateIdentity& identity, bool mark_root) {
+                        const StateIdentity& identity, bool mark_root, bool mark_pre_think = false) {
     const std::uint64_t ih = hash_state_identity(identity);
     const std::uint64_t ph = hash_token_prefix(prefix);
     for (Parked& p : parked_) {
       if (p.id_hash == ih && p.prefix_hash == ph && p.ids.size() == prefix.size() && p.identity == identity &&
           p.images == imgs && std::equal(p.ids.begin(), p.ids.end(), prefix.begin())) {
         if (mark_root) p.is_root = true;
+        if (mark_pre_think) p.is_pre_think = true;
         p.used = ++clock_;
         refresh_cache_usage_locked();
         return true;
@@ -1373,7 +1417,7 @@ class EngineGenerator final : public Generator {
     const std::uint64_t ih = hash_state_identity(identity);
     Parked* best = nullptr;
     for (Parked& p : parked_) {
-      const std::size_t min_len = p.is_root ? kMinRootTokens : kMinParked;
+      const std::size_t min_len = p.is_root ? kMinRootTokens : (p.is_pre_think ? kMinPreThinkTokens : kMinParked);
       if (p.id_hash != ih || p.ids.size() < min_len || p.ids.size() <= live || p.ids.size() > ids.size()) continue;
       if (best && p.ids.size() < best->ids.size()) continue;
       if (best && p.ids.size() == best->ids.size() && best->tier == ParkTier::Vram) continue;
@@ -1525,23 +1569,31 @@ class EngineGenerator final : public Generator {
   // Copies the current packed checkpoint in `checkpoint_` plus full rows [0, n) from `rt_.state()` into a new
   // Tier-0 VRAM or Tier-1 pinned host RAM entry. Never fails the request and never evicts `keep_entry`.
   void store_parked_from_checkpoint(std::span<const std::int32_t> ids, const std::vector<VerifiedImageSpan>& imgs,
-                                    const StateIdentity& identity, bool is_root, const Parked* keep_entry,
-                                    int& req_evictions) {
+                                    const StateIdentity& identity, bool is_root, bool is_pre_think,
+                                    const Parked* keep_entry, int& req_evictions) {
     const std::size_t n = ids.size();
-    const std::size_t min_len = is_root ? kMinRootTokens : kMinParked;
+    const std::size_t min_len = is_root ? kMinRootTokens : (is_pre_think ? kMinPreThinkTokens : kMinParked);
     if (!can_park_any() || n < min_len) return;
-    if (has_exact_parked(ids, imgs, identity, is_root)) return;
+    if (has_exact_parked(ids, imgs, identity, is_root, is_pre_think)) return;
 
     auto kept = [&](const Parked& p) { return keep_entry && &p == keep_entry; };
 
     // A non-root parked prefix of this conversation (same StateIdentity & verified images) is superseded by it.
     // Root checkpoints (`p.is_root == true`) are NEVER erased as superseded so forks immediately after the
     // root boundary still hit the root checkpoint even after a sibling conversation grows longer.
+    // Likewise, pre-<think> dual snapshots (`p.is_pre_think == true`) are NOT superseded by a full-prompt
+    // (`!is_pre_think`) park from the same turn; they are only superseded when a later turn captures a longer
+    // pre-<think> snapshot (`is_pre_think == true`) of the same conversation.
     if (!is_root) {
+      auto is_superseded = [&](const Parked& p) {
+        if (kept(p) || p.is_root || p.ids.size() >= n || !(p.identity == identity)) return false;
+        if (p.is_pre_think && !is_pre_think) return false;
+        if (!p.is_pre_think && is_pre_think) return false;
+        return std::equal(p.ids.begin(), p.ids.end(), ids.begin()) && images_match_prefix(p.images, imgs, p.ids.size());
+      };
       bool any_superseded = false;
       for (const Parked& p : parked_) {
-        if (!kept(p) && !p.is_root && p.identity == identity && p.ids.size() < n &&
-            std::equal(p.ids.begin(), p.ids.end(), ids.begin()) && images_match_prefix(p.images, imgs, p.ids.size())) {
+        if (is_superseded(p)) {
           any_superseded = true;
           break;
         }
@@ -1549,9 +1601,7 @@ class EngineGenerator final : public Generator {
       if (any_superseded) {
         CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
         for (auto it = parked_.begin(); it != parked_.end();) {
-          if (!kept(*it) && !it->is_root && it->identity == identity && it->ids.size() < n &&
-              std::equal(it->ids.begin(), it->ids.end(), ids.begin()) &&
-              images_match_prefix(it->images, imgs, it->ids.size())) {
+          if (is_superseded(*it)) {
             it = parked_.erase(it);
           } else {
             ++it;
@@ -1569,6 +1619,7 @@ class EngineGenerator final : public Generator {
     entry.id_hash = hash_state_identity(identity);
     entry.prefix_hash = hash_token_prefix(ids);
     entry.is_root = is_root;
+    entry.is_pre_think = is_pre_think;
     entry.bytes = l.bytes;
 
     bool allocated = false;
@@ -1668,14 +1719,15 @@ class EngineGenerator final : public Generator {
   void park_live(const Parked* keep_entry, int& req_evictions) {
     if (checkpoint_ids_.empty()) return;
     store_parked_from_checkpoint(checkpoint_ids_, checkpoint_images_, checkpoint_identity_, /*is_root=*/false,
-                                 keep_entry, req_evictions);
+                                 /*is_pre_think=*/false, keep_entry, req_evictions);
   }
 
-  // Captures the live state at an exact verified root-prefix boundary `root_ids` right after prefilling to it.
-  // Uses the pre-allocated fixed `checkpoint_` device staging buffer (zero dynamic device staging allocation) and
-  // books the exact live-to-staging D2D bytes copied into `cache_stats_.d2d_park_bytes`.
-  void capture_root_checkpoint(std::span<const std::int32_t> root_ids, const std::vector<VerifiedImageSpan>& root_imgs,
-                               const StateIdentity& identity, int& req_evictions) {
+  // Captures the live state at an exact verified interior boundary (root-prefix or pre-<think> dual snapshot)
+  // right after prefilling to it. Uses the pre-allocated fixed `checkpoint_` device staging buffer (zero dynamic
+  // device staging allocation) and books the exact live-to-staging D2D bytes copied into `cache_stats_.d2d_park_bytes`.
+  void capture_interior_checkpoint(std::span<const std::int32_t> prefix_ids,
+                                   const std::vector<VerifiedImageSpan>& prefix_imgs, const StateIdentity& identity,
+                                   bool is_root, bool is_pre_think, int& req_evictions) {
     char* p = static_cast<char*>(checkpoint_.p);
     std::size_t staging_d2d = rt_.save_checkpoint(p);
     if (drafter_) staging_d2d += drafter_->save_checkpoint(p + checkpoint_drafter_);
@@ -1683,7 +1735,7 @@ class EngineGenerator final : public Generator {
                                rt_.stream()));
     staging_d2d += logits_.bytes;
     cache_stats_.d2d_park_bytes += staging_d2d;
-    store_parked_from_checkpoint(root_ids, root_imgs, identity, /*is_root=*/true, nullptr, req_evictions);
+    store_parked_from_checkpoint(prefix_ids, prefix_imgs, identity, is_root, is_pre_think, nullptr, req_evictions);
   }
 
   // Puts a parked conversation (VRAM or pinned host RAM) back into the fixed `checkpoint_` staging buffer and

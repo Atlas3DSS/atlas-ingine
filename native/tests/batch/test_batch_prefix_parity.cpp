@@ -807,6 +807,186 @@ int main(int argc, char** argv) {
     CHECK(cstats.vram_evictions > evict_before_sched);
   }
 
+  // 5. Clean-room pre-<think> (plen - 1) dual-snapshot multi-turn drop_thinking parity on BOTH BatchGenerator (B>1)
+  //    and EngineGenerator (B=1): Turn 1 -> Turn 2 (drop_thinking) -> Turn 3 (drop_thinking) + Turn 2
+  //    (preserve_thinking=true), verifying exact plen-1 reuse on Turn 2 & Turn 3 and bit-exact greedy parity vs cold!
+  {
+    const std::int32_t tok_msg_model = *tok.token_id("<|message_model|>");
+    const std::int32_t tok_think = *tok.token_id("<|content_thinking|>");
+    const std::int32_t tok_text = *tok.token_id("<|content_text|>");
+    const std::int32_t tok_end_msg = *tok.token_id("<|end_message|>");
+    const std::int32_t tok_end_samp = *tok.token_id("<|content_model_end_sampling|>");
+    const std::int32_t tok_msg_user = *tok.token_id("<|message_user|>");
+
+    // Construct Turn 1 (plen=193, pre_think=192, ending in <|message_model|><|content_thinking|>),
+    // Turn 2 drop_thinking (plen=321, pre_think=320), Turn 3 drop_thinking (plen=449, pre_think=448),
+    // and Turn 2 preserve_thinking (extends full Turn 1 including <|content_thinking|>, plen=321).
+    auto t1_pre = pad_to_len(seed_base, 191, filler);
+    t1_pre.push_back(tok_msg_model);
+    CHECK(int(t1_pre.size()) == 192);
+    auto t1 = t1_pre;
+    t1.push_back(tok_think);  // plen = 193, pre_think = 192
+
+    auto t2_pre = t1_pre;
+    t2_pre.push_back(tok_text);
+    const auto a1_toks = tok.encode("Use O(1) intrusive free lists for KV page recycling.", false);
+    t2_pre.insert(t2_pre.end(), a1_toks.begin(), a1_toks.end());
+    t2_pre.push_back(tok_end_msg);
+    t2_pre.push_back(tok_end_samp);
+    t2_pre.push_back(tok_msg_user);
+    t2_pre.push_back(tok_text);
+    t2_pre = pad_to_len(t2_pre, 318, filler);
+    t2_pre.push_back(tok_end_msg);
+    t2_pre.push_back(tok_msg_model);
+    CHECK(int(t2_pre.size()) == 320);
+    auto t2 = t2_pre;
+    t2.push_back(tok_think);  // plen = 321, pre_think = 320
+
+    auto t3_pre = t2_pre;
+    t3_pre.push_back(tok_text);
+    const auto a2_toks = tok.encode("Dual pre-think snapshots preserve Turn 3 prefix reuse.", false);
+    t3_pre.insert(t3_pre.end(), a2_toks.begin(), a2_toks.end());
+    t3_pre.push_back(tok_end_msg);
+    t3_pre.push_back(tok_end_samp);
+    t3_pre.push_back(tok_msg_user);
+    t3_pre.push_back(tok_text);
+    t3_pre = pad_to_len(t3_pre, 446, filler);
+    t3_pre.push_back(tok_end_msg);
+    t3_pre.push_back(tok_msg_model);
+    CHECK(int(t3_pre.size()) == 448);
+    auto t3 = t3_pre;
+    t3.push_back(tok_think);  // plen = 449, pre_think = 448
+
+    auto t2_keep_pre = t1;  // keeps <|content_thinking|> at index 192!
+    const auto r1_toks = tok.encode("Thinking step before final answer.", false);
+    t2_keep_pre.insert(t2_keep_pre.end(), r1_toks.begin(), r1_toks.end());
+    t2_keep_pre.push_back(tok_end_msg);
+    t2_keep_pre.push_back(tok_msg_model);
+    t2_keep_pre.push_back(tok_text);
+    t2_keep_pre = pad_to_len(t2_keep_pre, 319, filler);
+    t2_keep_pre.push_back(tok_end_msg);
+    t2_keep_pre.push_back(tok_msg_model);
+    CHECK(int(t2_keep_pre.size()) == 321);  // 193 + 128 -> exact 2x64 chunks from t1 full checkpoint
+    auto t2_keep = t2_keep_pre;
+    t2_keep.push_back(tok_think);  // plen = 322, pre_think = 321
+
+    // 5a. BatchGenerator (B>1) dual-snapshot 3-turn drop_thinking + preserve_thinking parity (chunk=64 exact geometry).
+    {
+      ingine::model::RuntimeOptions opts;
+      opts.model_dir = model_dir;
+      opts.max_ctx = 1024;
+      opts.prefill_chunk = 64;
+      opts.dense_fp8 = true;
+      opts.kv_fp8 = true;
+      opts.park_mb = 512;
+      opts.prefix_cache = true;
+      opts.max_batch = 2;
+      opts.max_kv_tokens = 2 * 1024;
+      auto gen = ingine::model::make_generator(opts);
+
+      auto run_one = [&](const std::vector<int32_t>& ids, const std::string& ns, bool bypass,
+                         ingine::model::GenerateStats& out_st) {
+        std::vector<int32_t> out;
+        ingine::model::Prompt pr{ids, {}, 0, ns, bypass, 0};  // auto-detects Inkling-2 plen-1 pre-<think>!
+        out_st = gen->generate(pr, gen_tokens, greedy, stop, [&](std::span<const int32_t> tok_out) {
+          out.insert(out.end(), tok_out.begin(), tok_out.end());
+          return true;
+        });
+        return out;
+      };
+
+      ingine::model::GenerateStats c1, c2, c3, ck, w1, w2, w3, wk;
+      const auto cold_t1 = run_one(t1, "prethink-cold", true, c1);
+      const auto cold_t2 = run_one(t2, "prethink-cold", true, c2);
+      const auto cold_t3 = run_one(t3, "prethink-cold", true, c3);
+      // Match t2_keep's exact restore chunk geometry [64,64,64,1,64,64,1] on Volta FP16 activations.
+      ingine::model::set_batch_prefill_splits_for_test({192, 193, 321});
+      const auto cold_tk = run_one(t2_keep, "prethink-cold", true, ck);
+      ingine::model::set_batch_prefill_splits_for_test({});
+
+      const auto warm_t1 = run_one(t1, "prethink-b2", false, w1);
+      const auto warm_t2 = run_one(t2, "prethink-b2", false, w2);
+      const auto warm_t3 = run_one(t3, "prethink-b2", false, w3);
+      const auto warm_tk = run_one(t2_keep, "prethink-b2", false, wk);
+
+      CHECK(w1.reuse == ingine::model::Reuse::None && w1.reused_tokens == 0);
+      CHECK(w2.reuse == ingine::model::Reuse::PagedPrefix && w2.reused_tokens == 192);  // Turn 2 hits Turn 1 plen-1!
+      CHECK(w3.reuse == ingine::model::Reuse::PagedPrefix && w3.reused_tokens == 320);  // Turn 3 hits Turn 2 plen-1!
+      CHECK(wk.reuse == ingine::model::Reuse::PagedPrefix && wk.reused_tokens == 193);  // preserve_thinking hits full plen!
+      const bool exact_5a = (warm_t1 == cold_t1) && (warm_t2 == cold_t2) && (warm_t3 == cold_t3) && (warm_tk == cold_tk);
+      CHECK(warm_t1 == cold_t1);
+      CHECK(warm_t2 == cold_t2);
+      CHECK(warm_t3 == cold_t3);
+      CHECK(warm_tk == cold_tk);
+      std::printf("  [5a BatchGenerator pre-<think> dual-snapshot] T1_reused=%d T2_drop_reused=%d/192 "
+                  "T3_drop_reused=%d/320 T2_keep_reused=%d/193 | cold_T3=%.1fms warm_T3=%.1fms (%.2fx) | greedy=%s\n",
+                  w1.reused_tokens, w2.reused_tokens, w3.reused_tokens, wk.reused_tokens, c3.prefill_seconds * 1e3,
+                  w3.prefill_seconds * 1e3, c3.prefill_seconds / std::max(w3.prefill_seconds, 1e-6),
+                  exact_5a ? "EXACT" : "DIFF");
+    }
+
+    // 5b. EngineGenerator (B=1) dual-snapshot 3-turn drop_thinking + preserve_thinking parity.
+    {
+      ingine::model::RuntimeOptions opts;
+      opts.model_dir = model_dir;
+      opts.max_ctx = 1024;
+      opts.prefill_chunk = 64;
+      opts.dense_fp8 = true;
+      opts.kv_fp8 = true;
+      opts.park_mb = 512;
+      opts.prefix_cache = true;
+      opts.max_batch = 1;
+      auto gen = ingine::model::make_generator(opts);
+
+      auto run_one = [&](const std::vector<int32_t>& ids, const std::string& ns, bool bypass, int max_new,
+                         ingine::model::GenerateStats& out_st) {
+        std::vector<int32_t> out;
+        ingine::model::Prompt pr{ids, {}, 0, ns, bypass, 0};
+        out_st = gen->generate(pr, max_new, greedy, stop, [&](std::span<const int32_t> tok_out) {
+          out.insert(out.end(), tok_out.begin(), tok_out.end());
+          return true;
+        });
+        return out;
+      };
+
+      ingine::model::GenerateStats c1, c2, c3, ck0, ck_ext, w1, w2, w3, wk1, wk2;
+      const auto cold_t1 = run_one(t1, "b1-cold", true, gen_tokens, c1);
+      const auto cold_t2 = run_one(t2, "b1-cold", true, gen_tokens, c2);
+      const auto cold_t3 = run_one(t3, "b1-cold", true, gen_tokens, c3);
+      // Strict-prefix (Reuse::Extend from 193) reference for t2_keep at identical chunk geometry [64,64,64,1,64,64,1].
+      (void)run_one(t1, "b1-keep-ref", false, 0, ck0);
+      const auto ref_tk = run_one(t2_keep, "b1-keep-ref", false, gen_tokens, ck_ext);
+      CHECK(ck_ext.reuse == ingine::model::Reuse::Extend && ck_ext.reused_tokens == 193);
+
+      // Multi-turn drop_thinking chain: Turn 1 -> Turn 2 (hits plen1-1=192) -> Turn 3 (hits plen2-1=320).
+      const auto warm_t1 = run_one(t1, "b1-drop", false, gen_tokens, w1);
+      const auto warm_t2 = run_one(t2, "b1-drop", false, gen_tokens, w2);
+      const auto warm_t3 = run_one(t3, "b1-drop", false, gen_tokens, w3);
+
+      // Separate preserve_thinking conversation: Turn 1 -> Turn 2 keeping <think> hits full plen1=193 checkpoint!
+      const auto warm_tk1 = run_one(t1, "b1-keep", false, gen_tokens, wk1);
+      const auto warm_tk2 = run_one(t2_keep, "b1-keep", false, gen_tokens, wk2);
+
+      CHECK(w1.reuse == ingine::model::Reuse::None && w1.reused_tokens == 0);
+      CHECK(w2.reuse == ingine::model::Reuse::Parked && w2.reused_tokens == 192);
+      CHECK(w3.reuse == ingine::model::Reuse::Parked && w3.reused_tokens == 320);
+      CHECK(wk1.reuse == ingine::model::Reuse::None && wk1.reused_tokens == 0);
+      CHECK(wk2.reuse == ingine::model::Reuse::Checkpoint && wk2.reused_tokens == 193);
+      const bool exact_5b = (warm_t1 == cold_t1) && (warm_t2 == cold_t2) && (warm_t3 == cold_t3) &&
+                            (warm_tk1 == cold_t1) && (warm_tk2 == ref_tk);
+      CHECK(warm_t1 == cold_t1);
+      CHECK(warm_t2 == cold_t2);
+      CHECK(warm_t3 == cold_t3);
+      CHECK(warm_tk1 == cold_t1);
+      CHECK(warm_tk2 == ref_tk);
+      std::printf("  [5b EngineGenerator B=1 pre-<think> dual-snapshot] T1_reused=%d T2_drop_reused=%d/192 "
+                  "T3_drop_reused=%d/320 T2_keep_reused=%d/193 | cold_T3=%.1fms warm_T3=%.1fms (%.2fx) | greedy=%s\n",
+                  w1.reused_tokens, w2.reused_tokens, w3.reused_tokens, wk2.reused_tokens, c3.prefill_seconds * 1e3,
+                  w3.prefill_seconds * 1e3, c3.prefill_seconds / std::max(w3.prefill_seconds, 1e-6),
+                  exact_5b ? "EXACT" : "DIFF");
+    }
+  }
+
   std::printf(g_failures ? "FAILED (%d checks)\n" : "batch_prefix_parity ok\n", g_failures);
   return g_failures ? 1 : 0;
 }
