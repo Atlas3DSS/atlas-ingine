@@ -1698,9 +1698,10 @@ void test_phase4_b1_b2_b3_regressions(const std::filesystem::path& dir, const Ch
 
 
 void test_phase5_gpu_thermal_rehydration_parity_and_speed() {
-  // 1. Exact 0-byte diff parity: GPU-direct Q4_0+H256+RoPE rehydration vs CPU rehydrate_page_f32 + rotate_f32_to_kv_bf16.
+  // 1. Exact 0-byte diff parity: GPU-direct Q4_0+H256+RoPE rehydration vs CPU rehydrate_page_f32 + rotate_f32_to_kv_bf16
+  //    at 8L x 256t (524,288 rotary elements) to catch any FMA contraction asymmetry between GPU and CPU fallback.
   {
-    const int L = 2, n_tokens = 64, nkvh = 4, hd = 256, rd = 64, kv_dim = nkvh * hd;
+    const int L = 8, n_tokens = 256, nkvh = 4, hd = 256, rd = 64, kv_dim = nkvh * hd;
     const float theta = 10000000.0f;
     ingine::thermal_multi::ThermalKvGeometry geom = ingine::thermal_multi::ThermalKvGeometry::qwen38_27b();
     geom.num_full_layers = L;
@@ -1767,7 +1768,7 @@ void test_phase5_gpu_thermal_rehydration_parity_and_speed() {
     CHECK(cudaMemcpy(d_old_pos, h_old_pos.data(), static_cast<std::size_t>(n_tokens) * sizeof(std::int64_t), cudaMemcpyHostToDevice) == cudaSuccess);
     CHECK(cudaMemcpy(d_new_pos, h_new_pos.data(), static_cast<std::size_t>(n_tokens) * sizeof(std::int64_t), cudaMemcpyHostToDevice) == cudaSuccess);
     CHECK(cudaMalloc(&d_packed, payload_bytes) == cudaSuccess);
-    CHECK(cudaMalloc(&d_cent, static_cast<std::size_t>(4 * L * kv_dim) * 2u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_cent, static_cast<std::size_t>((n_tokens / 16) * L * kv_dim) * 2u) == cudaSuccess);
     CHECK(cudaMalloc(&d_crc, kQwen38Crc32cScratchU32 * sizeof(std::uint32_t)) == cudaSuccess);
     CHECK(cudaMalloc(&d_crc_out, sizeof(std::uint32_t)) == cudaSuccess);
     CHECK(cudaMalloc(&d_cs, static_cast<std::size_t>(2 * n_tokens * (rd / 2)) * sizeof(float)) == cudaSuccess);
@@ -2133,6 +2134,8 @@ int main() {
   test_phase4_gpu_thermal_pack_parity_and_speed();
   test_phase4_multislot_chunked_prefill_and_batched_decode(td.path, pins);
   test_phase4_b1_b2_b3_regressions(td.path, pins);
+  Qwen38DenseBackend::self_check_phase5_proj_guards(0);
+  std::printf("  [OK] Phase 5 projection cache invalidation, FP8 alignment & lazy VRAM telemetry guards\n");
   test_phase5_gpu_thermal_rehydration_parity_and_speed();
   test_phase5_conv1d_2d_swiglu_and_fp8_unpack_parity();
   test_phase5_batched_decode_kernels_and_cuda_graph_parity(td.path, pins);

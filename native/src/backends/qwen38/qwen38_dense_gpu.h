@@ -200,6 +200,7 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
 
   // Lightweight unit check comparing batched FP32 GEMM + GDN exact recurrent prefill against M=1 and Gate 1 kernels.
   static Qwen38GemmParityReport self_check_gemm_parity(int device_id = 0);
+  static void self_check_phase5_proj_guards(int device_id = 0);
 
   // Shifter Quant (yufenghuang/shifter Apache-2.0) runtime integration (#984).
   // Re-quantizes eligible loaded linear projections (K % 512 == 0, N % 128 == 0) calibration-free on GPU

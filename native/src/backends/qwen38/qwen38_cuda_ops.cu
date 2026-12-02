@@ -403,7 +403,8 @@ __global__ void rotate_f32_to_kv_bf16_kernel(const float* __restrict__ k_pre_rop
     const float x1 = k_pre_rope_f32[base + j + half];
     float c = 1.0f, s = 0.0f;
     dev_rope_neox_cos_sin_fp64(target_rope_pos[row], j, rotary_dim, rope_theta, c, s);
-    const float out_v = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    const float out_v = (d < half) ? __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s))
+                                   : __fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s));
     k_dst_bf16[base + d] = dev_f32_to_bf16(out_v);
   }
 }
@@ -441,30 +442,30 @@ __global__ void causal_conv1d_silu_prefill_2d_kernel(const ActIO* __restrict__ x
   constexpr int kTileT = 16;
   const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
   if (c >= conv_dim) return;
-  const int t0 = static_cast<int>(blockIdx.y) * kTileT;
-  if (t0 >= seq_len) return;
-  const int t_end = min(seq_len, t0 + kTileT);
-
   float w[8]{};
-  float st[8]{};
   const int base = c * kernel_size;
   for (int k = 0; k < kernel_size; ++k) {
     w[k] = conv_weight[base + k];
   }
-  for (int k = 1; k < kernel_size; ++k) {
-    const int src_t = t0 - kernel_size + k;
-    if (src_t < 0) {
-      st[k] = conv_state_in[base + kernel_size + src_t];
-    } else {
-      st[k] = load_act(x_seq, static_cast<std::size_t>(src_t) * static_cast<std::size_t>(conv_dim) + c);
+  const int tile_stride = static_cast<int>(gridDim.y) * kTileT;
+  for (int t0 = static_cast<int>(blockIdx.y) * kTileT; t0 < seq_len; t0 += tile_stride) {
+    const int t_end = min(seq_len, t0 + kTileT);
+    float st[8]{};
+    for (int k = 1; k < kernel_size; ++k) {
+      const int src_t = t0 - kernel_size + k;
+      if (src_t < 0) {
+        st[k] = conv_state_in[base + kernel_size + src_t];
+      } else {
+        st[k] = load_act(x_seq, static_cast<std::size_t>(src_t) * static_cast<std::size_t>(conv_dim) + c);
+      }
     }
-  }
-  for (int t = t0; t < t_end; ++t) {
-    for (int k = 0; k + 1 < kernel_size; ++k) st[k] = st[k + 1];
-    st[kernel_size - 1] = load_act(x_seq, static_cast<std::size_t>(t) * static_cast<std::size_t>(conv_dim) + c);
-    float acc = 0.0f;
-    for (int k = 0; k < kernel_size; ++k) acc += st[k] * w[k];
-    store_act(out_seq, static_cast<std::size_t>(t) * static_cast<std::size_t>(conv_dim) + c, dev_silu(acc));
+    for (int t = t0; t < t_end; ++t) {
+      for (int k = 0; k + 1 < kernel_size; ++k) st[k] = st[k + 1];
+      st[kernel_size - 1] = load_act(x_seq, static_cast<std::size_t>(t) * static_cast<std::size_t>(conv_dim) + c);
+      float acc = 0.0f;
+      for (int k = 0; k < kernel_size; ++k) acc += st[k] * w[k];
+      store_act(out_seq, static_cast<std::size_t>(t) * static_cast<std::size_t>(conv_dim) + c, dev_silu(acc));
+    }
   }
 }
 
@@ -2726,7 +2727,8 @@ void qwen38_cuda_causal_conv1d_silu_prefill_f32(const float* x_seq, const float*
   if (seq_len <= 0 || conv_dim <= 0) return;
   if (kernel_size < 1 || kernel_size > 8) throw std::invalid_argument("causal_conv1d_silu unsupported kernel_size");
   if (out_seq != x_seq && seq_len >= 16) {
-    const dim3 grid(static_cast<unsigned int>((conv_dim + 255) / 256), static_cast<unsigned int>((seq_len + 15) / 16));
+    const unsigned int grid_y = std::min<unsigned int>(65535u, static_cast<unsigned int>((seq_len + 15) / 16));
+    const dim3 grid(static_cast<unsigned int>((conv_dim + 255) / 256), grid_y);
     causal_conv1d_silu_prefill_2d_kernel<float><<<grid, 256, 0, stream>>>(
         x_seq, conv_weight, conv_state, seq_len, conv_dim, kernel_size, out_seq);
     CUDA_CHECK(cudaGetLastError());
@@ -2748,7 +2750,8 @@ void qwen38_cuda_causal_conv1d_silu_prefill_bf16(const __nv_bfloat16* x_seq, con
   const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x_seq);
   auto* o_u16 = reinterpret_cast<std::uint16_t*>(out_seq);
   if (out_seq != x_seq && seq_len >= 16) {
-    const dim3 grid(static_cast<unsigned int>((conv_dim + 255) / 256), static_cast<unsigned int>((seq_len + 15) / 16));
+    const unsigned int grid_y = std::min<unsigned int>(65535u, static_cast<unsigned int>((seq_len + 15) / 16));
+    const dim3 grid(static_cast<unsigned int>((conv_dim + 255) / 256), grid_y);
     causal_conv1d_silu_prefill_2d_kernel<std::uint16_t><<<grid, 256, 0, stream>>>(
         x_u16, conv_weight, conv_state, seq_len, conv_dim, kernel_size, o_u16);
     CUDA_CHECK(cudaGetLastError());

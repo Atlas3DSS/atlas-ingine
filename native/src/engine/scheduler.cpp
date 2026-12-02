@@ -5,10 +5,12 @@
 #include <cxxabi.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <limits>
 #include <random>
 #include <span>
 #include <typeinfo>
@@ -536,7 +538,15 @@ void Scheduler::loop_batched() {
         static const int kLivePrefillBudget = []() {
           const char* env = std::getenv("INGINE_PREFILL_LIVE_CHUNK");
           if (!env || !env[0]) return 512;
-          return std::max(0, std::atoi(env));
+          char* end = nullptr;
+          errno = 0;
+          const long v = std::strtol(env, &end, 10);
+          while (end && (*end == ' ' || *end == '\t')) ++end;
+          if (end == env || !end || *end != '\0' || errno == ERANGE || v < 0 ||
+              v > static_cast<long>(std::numeric_limits<int>::max())) {
+            return 512;
+          }
+          return static_cast<int>(v);
         }();
         const int prefill_budget = live.empty() ? 0 : kLivePrefillBudget;
         const bool ready = generator_.step_slot_prefill_budget(p.slot, prefill_budget, first_tok, st);
