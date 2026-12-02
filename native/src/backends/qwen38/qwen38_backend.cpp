@@ -340,6 +340,9 @@ std::size_t find_qwen35_pre_suffix_checkpoint(std::span<const std::int32_t> prom
   if (const std::size_t p = match_tail({kImStart, kAssistant, kNewline, kThink, kNewline}); p > 0) {
     return p;
   }
+  if (const std::size_t p = match_tail({kImStart, kAssistant, kNewline, kThink}); p > 0) {
+    return p;
+  }
   if (const std::size_t p = match_tail({kImStart, kAssistant, kNewline}); p > 0) {
     return p;
   }

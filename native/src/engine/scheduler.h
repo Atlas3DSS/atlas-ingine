@@ -36,12 +36,13 @@ class Job {
  public:
   Job(std::vector<int32_t> prompt_ids, int max_new_tokens, model::Sampling sampling,
       std::vector<model::PromptImage> images = {}, int root_prefix_tokens = 0, std::string cache_namespace = {},
-      bool bypass_prefix_cache = false);
+      bool bypass_prefix_cache = false, int pre_think_prefix_tokens = 0);
 
   const std::string id;  // "chatcmpl-" + 32 hex digits
   const std::vector<int32_t> prompt_ids;
   const std::vector<model::PromptImage> images;  // the prompt's images, by position (see model::Prompt)
   const int root_prefix_tokens;
+  const int pre_think_prefix_tokens;
   const std::string cache_namespace;
   const bool bypass_prefix_cache;
   const int max_new_tokens;

@@ -646,6 +646,7 @@ struct Qwen38DenseBackend::Impl {
     bool is_thermal = false;
     std::vector<std::int32_t> owned_ids;
     int root_prefix_tokens = 0;
+    int pre_think_prefix_tokens = 0;
     std::string cache_namespace;
     bool bypass_prefix_cache = false;
     int max_new_tokens = 0;
@@ -689,6 +690,7 @@ struct Qwen38DenseBackend::Impl {
       is_thermal = false;
       owned_ids.clear();
       root_prefix_tokens = 0;
+      pre_think_prefix_tokens = 0;
       cache_namespace.clear();
       bypass_prefix_cache = false;
       max_new_tokens = 0;
@@ -5202,8 +5204,17 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
        static_cast<std::size_t>(req.prompt.root_prefix_tokens) < S)
           ? static_cast<std::size_t>(req.prompt.root_prefix_tokens)
           : 0;
+  // Clean-room pre-<think> (plen - 1 / pre-opener) dual-snapshot stop for drop_thinking multi-turn reuse,
+  // informed conceptually by tobi/dgx-station-autoresearch (docs/knowledge/; unlicensed — zero source code copied).
+  const int explicit_pre_think =
+      can_save_ckpt ? ingine::model::validate_pre_think_prefix_tokens(req.prompt.ids, {},
+                                                                      req.prompt.pre_think_prefix_tokens)
+                    : 0;
   const std::size_t pre_suffix_pos =
-      (can_save_ckpt && impl_->opts.pre_suffix_checkpoint) ? find_qwen35_pre_suffix_checkpoint(req.prompt.ids) : 0;
+      (explicit_pre_think > 0)
+          ? static_cast<std::size_t>(explicit_pre_think)
+          : ((can_save_ckpt && impl_->opts.pre_suffix_checkpoint) ? find_qwen35_pre_suffix_checkpoint(req.prompt.ids)
+                                                                  : 0);
 
   // Build strictly increasing interior checkpoint stops (root prefix, pre-suffix) in (reused_tokens, S).
   std::vector<std::pair<std::size_t, bool>> interior_stops;
@@ -5346,6 +5357,7 @@ int Qwen38DenseBackend::begin_slot_prefill(const ingine::model::Prompt& prompt, 
     auto& sess = impl_->session_for_slot(slot_id);
     bs.owned_ids.assign(prompt.ids.begin(), prompt.ids.end());
     bs.root_prefix_tokens = prompt.root_prefix_tokens;
+    bs.pre_think_prefix_tokens = prompt.pre_think_prefix_tokens;
     bs.cache_namespace = prompt.cache_namespace;
     bs.bypass_prefix_cache = prompt.bypass_prefix_cache;
     bs.max_new_tokens = eff_max_new;
@@ -5619,8 +5631,15 @@ int Qwen38DenseBackend::begin_slot_prefill(const ingine::model::Prompt& prompt, 
           (bs.can_save_ckpt && bs.root_prefix_tokens > 0 && static_cast<std::size_t>(bs.root_prefix_tokens) < S)
               ? static_cast<std::size_t>(bs.root_prefix_tokens)
               : 0;
+      const int explicit_pre_think =
+          bs.can_save_ckpt
+              ? ingine::model::validate_pre_think_prefix_tokens(id_span, {}, bs.pre_think_prefix_tokens)
+              : 0;
       const std::size_t pre_suffix_pos =
-          (bs.can_save_ckpt && impl_->opts.pre_suffix_checkpoint) ? find_qwen35_pre_suffix_checkpoint(id_span) : 0;
+          (explicit_pre_think > 0)
+              ? static_cast<std::size_t>(explicit_pre_think)
+              : ((bs.can_save_ckpt && impl_->opts.pre_suffix_checkpoint) ? find_qwen35_pre_suffix_checkpoint(id_span)
+                                                                         : 0);
       if (root_pos > bs.dense_cursor && root_pos < S) {
         bs.dense_stops.emplace_back(root_pos, true);
       }

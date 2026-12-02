@@ -530,6 +530,10 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   text::RenderedPrompt prompt = fmt.render(effective_messages, effective_tools, options);
   ChatRequest req;
   int root_prefix_tokens = prompt.root_prefix_tokens;
+  const std::size_t pre_think_tail =
+      (prompt.pre_think_prefix_tokens > 0 && std::size_t(prompt.pre_think_prefix_tokens) < prompt.ids.size())
+          ? (prompt.ids.size() - std::size_t(prompt.pre_think_prefix_tokens))
+          : 0u;
   if (!image_parts.empty()) {
     // Images are only permitted in user/tool turns (strictly at or after the leading system root);
     // defensively zero root_prefix_tokens if any placeholder somehow preceded it.
@@ -541,6 +545,9 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     expand_images(image_parts, image_options, prompt.ids, req.images);
   }
   req.root_prefix_tokens = model::validate_root_prefix_tokens(prompt.ids, req.images, root_prefix_tokens);
+  const int pre_think_after_expand =
+      (pre_think_tail > 0 && prompt.ids.size() > pre_think_tail) ? int(prompt.ids.size() - pre_think_tail) : 0;
+  req.pre_think_prefix_tokens = model::validate_pre_think_prefix_tokens(prompt.ids, req.images, pre_think_after_expand);
 
   const int64_t room = int64_t(max_model_len) - int64_t(prompt.ids.size());
   if (room <= 0) {

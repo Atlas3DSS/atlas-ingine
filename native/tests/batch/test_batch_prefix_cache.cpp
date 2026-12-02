@@ -7,12 +7,17 @@
 //   6. Fail-closed StateIdentity isolation & hash-collision resistance (exact operator== and token-ID std::equal).
 //   7. Root-prefix boundary validation (validate_root_prefix_tokens, including straddling PromptImage).
 #include "ingine/generator.h"
+#include "ingine/intrusive_free_list.h"
 #include "model/batch_prefix_cache.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -606,6 +611,422 @@ void test_unified_ring_kv_pool_invariants() {
     CHECK(peak_active >= expected_min_peak);
     CHECK(pool.empty_block_count() == kBlocks);
     CHECK(pool.free_count() == kBlocks * P + kTail);
+    CHECK(pool.verify_invariants());
+  }
+}
+
+void test_intrusive_free_list_and_fuzz() {
+  ingine::IntrusiveFreeList fl;
+  fl.init(0, true);
+  CHECK(fl.empty() && fl.size() == 0 && fl.pop_front() == -1 && fl.pop_back() == -1 && fl.verify_invariants());
+
+  fl.init(5, true);
+  CHECK(fl.size() == 5 && fl.front() == 0 && fl.back() == 4 && fl.verify_invariants());
+  CHECK(fl.pop_front() == 0);
+  CHECK(fl.pop_back() == 4);
+  fl.remove(2);  // middle unlink
+  CHECK(fl.size() == 2 && !fl.contains(2) && fl.front() == 1 && fl.back() == 3 && fl.verify_invariants());
+  fl.push_front(0);
+  fl.push_back(4);
+  CHECK(fl.size() == 4 && fl.verify_invariants());
+
+  // Fail-closed exceptions: double-push, remove-absent, out-of-range.
+  bool threw = false;
+  try { fl.push_front(1); } catch (const std::logic_error&) { threw = true; }
+  CHECK(threw);
+  threw = false;
+  try { fl.remove(2); } catch (const std::logic_error&) { threw = true; }
+  CHECK(threw);
+  threw = false;
+  try { fl.push_back(5); } catch (const std::out_of_range&) { threw = true; }
+  CHECK(threw);
+  threw = false;
+  try { fl.remove(-1); } catch (const std::out_of_range&) { threw = true; }
+  CHECK(threw);
+
+  fl.clear();
+  CHECK(fl.empty() && fl.verify_invariants());
+
+  // Differential 50,000-op fuzzing against std::deque + std::unordered_set oracle.
+  constexpr int kCap = 128;
+  fl.init(kCap, false);
+  std::deque<int> dq;
+  std::unordered_set<int> present;
+  std::mt19937 rng(0xC0FFEE13u);
+  for (int step = 0; step < 50000; ++step) {
+    const int op = int(rng() % 5);
+    if (op == 0 || op == 1) {
+      const int id = int(rng() % kCap);
+      if (!present.count(id)) {
+        if (op == 0) {
+          fl.push_front(id);
+          dq.push_front(id);
+        } else {
+          fl.push_back(id);
+          dq.push_back(id);
+        }
+        present.insert(id);
+      }
+    } else if (op == 2) {
+      const int got = fl.pop_front();
+      if (dq.empty()) {
+        CHECK(got == -1);
+      } else {
+        CHECK(got == dq.front());
+        present.erase(dq.front());
+        dq.pop_front();
+      }
+    } else if (op == 3) {
+      const int got = fl.pop_back();
+      if (dq.empty()) {
+        CHECK(got == -1);
+      } else {
+        CHECK(got == dq.back());
+        present.erase(dq.back());
+        dq.pop_back();
+      }
+    } else if (!dq.empty()) {
+      const std::size_t idx = rng() % dq.size();
+      const int id = dq[idx];
+      fl.remove(id);
+      dq.erase(dq.begin() + std::ptrdiff_t(idx));
+      present.erase(id);
+    }
+    CHECK(fl.size() == int(dq.size()));
+    if (!dq.empty()) {
+      CHECK(fl.front() == dq.front() && fl.back() == dq.back());
+    }
+    if ((step & 255) == 0) CHECK(fl.verify_invariants());
+  }
+  CHECK(fl.verify_invariants());
+}
+
+void test_paged_pool_fuzz_and_45k_benchmark() {
+  // 1. Mixed-block invariant regression + randomized unified-mode fuzzing.
+  {
+    PagedKvPagePool pool;
+    pool.init_unified(8 * 4 + 3, 4);
+    CHECK(pool.verify_invariants());
+    // Allocate 3 tail + 2 pages from block 0: pin page 0 for cache, release both active refs -> block 0 reclaimable!
+    std::vector<int> tail;
+    for (int i = 0; i < 3; ++i) tail.push_back(pool.alloc_private_page());
+    const int p0 = pool.alloc_private_page();
+    const int p1 = pool.alloc_private_page();
+    pool.pin_for_cache(p0);
+    pool.release_active_page(p0);  // p0 cache-only, p1 still active -> block 0 NOT reclaimable yet
+    CHECK(pool.verify_invariants());
+    pool.release_active_page(p1);  // p1 freed (cache_refs==0) while p0 stays cached -> block 0 becomes reclaimable!
+    CHECK(pool.verify_invariants());
+    CHECK(pool.evictable_count() == 1);
+    pool.unpin_from_cache(p0);     // block 0 returns to Empty!
+    for (int p : tail) pool.release_active_page(p);
+    CHECK(pool.free_count() == 35 && pool.empty_block_count() == 8 && pool.verify_invariants());
+  }
+
+  // Randomized unified pool fuzzing (alloc/retain/release/pin/unpin/ring).
+  {
+    PagedKvPagePool pool;
+    pool.init_unified(32 * 8 + 5, 8);
+    std::vector<int> active_held;
+    std::vector<int> cached_held;
+    std::vector<int> rings_held;
+    std::mt19937 rng(0x51A7E22u);
+    for (int step = 0; step < 10000; ++step) {
+      const int op = int(rng() % 7);
+      if (op == 0) {
+        const int p = pool.alloc_private_page();
+        if (p >= 0) active_held.push_back(p);
+      } else if (op == 1 && !active_held.empty()) {
+        const std::size_t i = rng() % active_held.size();
+        pool.pin_for_cache(active_held[i]);
+        cached_held.push_back(active_held[i]);
+      } else if (op == 2 && !cached_held.empty()) {
+        const std::size_t i = rng() % cached_held.size();
+        pool.retain_committed_page(cached_held[i]);
+        active_held.push_back(cached_held[i]);
+      } else if (op == 3 && !active_held.empty()) {
+        const std::size_t i = rng() % active_held.size();
+        pool.release_active_page(active_held[i]);
+        active_held.erase(active_held.begin() + std::ptrdiff_t(i));
+      } else if (op == 4 && !cached_held.empty()) {
+        const std::size_t i = rng() % cached_held.size();
+        pool.unpin_from_cache(cached_held[i]);
+        cached_held.erase(cached_held.begin() + std::ptrdiff_t(i));
+      } else if (op == 5) {
+        bool nz = false;
+        const int b = pool.alloc_ring_block(nz);
+        if (b >= 0) rings_held.push_back(b);
+      } else if (op == 6 && !rings_held.empty()) {
+        const std::size_t i = rng() % rings_held.size();
+        pool.free_ring_block(rings_held[i]);
+        rings_held.erase(rings_held.begin() + std::ptrdiff_t(i));
+      }
+      if ((step & 63) == 0) CHECK(pool.verify_invariants());
+    }
+    for (int p : active_held) pool.release_active_page(p);
+    for (int p : cached_held) pool.unpin_from_cache(p);
+    for (int b : rings_held) pool.free_ring_block(b);
+    CHECK(pool.free_count() == 32 * 8 + 5 && pool.empty_block_count() == 32 && pool.evictable_count() == 0);
+    CHECK(pool.verify_invariants());
+  }
+
+  // 2. Microbenchmark: O(1) IntrusiveFreeList PagedKvPagePool vs reference linear-scan pool at 45k-tok warm admit/evict.
+  //    Simulates 2,048 unified blocks x 16 pages/block (32,768 physical KV pages = ~2M tokens) with 45k-token prompts
+  //    (704 pages/admit) repeated 16 warm admit/evict cycles while querying free_count()/evictable_count().
+  {
+    constexpr int kBlocks = 2048;
+    constexpr int kP = 16;
+    constexpr int kTotalPages = kBlocks * kP;
+    constexpr int kPromptPages = 704;  // ~45,056 tokens at 64 tok/page
+    constexpr int kWarmCycles = 16;
+
+    struct LinearBaselinePool {
+      struct Blk {
+        int kind = 0;  // 0 empty, 1 kv, 2 ring
+        int live = 0;
+        std::vector<int> free_pages;
+      };
+      int P = 0;
+      std::vector<int> active, cache;
+      std::vector<Blk> blocks;
+      void init(int nb, int p) {
+        P = p;
+        active.assign(std::size_t(nb * p), 0);
+        cache.assign(std::size_t(nb * p), 0);
+        blocks.assign(std::size_t(nb), Blk{});
+      }
+      int free_count() const {
+        int t = 0;
+        for (const auto& b : blocks) {
+          if (b.kind == 0) t += P;
+          else if (b.kind == 1) t += int(b.free_pages.size());
+        }
+        return t;
+      }
+      int evictable_count() const {
+        int n = 0;
+        for (std::size_t i = 0; i < active.size(); ++i)
+          if (active[i] == 0 && cache[i] > 0) ++n;
+        return n;
+      }
+      int alloc_page() {
+        for (auto& b : blocks) {
+          if (b.kind == 1 && !b.free_pages.empty()) {
+            int p = b.free_pages.back();
+            b.free_pages.pop_back();
+            ++b.live;
+            active[std::size_t(p)] = 1;
+            return p;
+          }
+        }
+        for (int bi = 0; bi < int(blocks.size()); ++bi) {
+          if (blocks[std::size_t(bi)].kind == 0) {
+            auto& b = blocks[std::size_t(bi)];
+            b.kind = 1;
+            b.free_pages.resize(std::size_t(P - 1));
+            for (int k = 0; k < P - 1; ++k) b.free_pages[std::size_t(k)] = bi * P + P - 1 - k;
+            b.live = 1;
+            active[std::size_t(bi * P)] = 1;
+            return bi * P;
+          }
+        }
+        return -1;
+      }
+      void free_page(int p) {
+        active[std::size_t(p)] = 0;
+        auto& b = blocks[std::size_t(p / P)];
+        if (--b.live == 0) {
+          b.kind = 0;
+          b.free_pages.clear();
+        } else {
+          b.free_pages.push_back(p);
+        }
+      }
+    };
+
+    // Pre-fill 1,800 blocks (leaving blocks 0..1799 full) so linear scans traverse deep into the pool on each alloc.
+    PagedKvPagePool o1_pool;
+    o1_pool.init_unified(kTotalPages, kP);
+    LinearBaselinePool lin_pool;
+    lin_pool.init(kBlocks, kP);
+    std::vector<int> o1_bg, lin_bg;
+    o1_bg.reserve(1800 * kP);
+    lin_bg.reserve(1800 * kP);
+    for (int i = 0; i < 1800 * kP; ++i) {
+      o1_bg.push_back(o1_pool.alloc_private_page());
+      lin_bg.push_back(lin_pool.alloc_page());
+    }
+
+    std::vector<int> batch;
+    batch.reserve(kPromptPages);
+    volatile std::int64_t sink = 0;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int c = 0; c < kWarmCycles; ++c) {
+      batch.clear();
+      for (int i = 0; i < kPromptPages; ++i) {
+        sink += o1_pool.free_count() + o1_pool.evictable_count();
+        batch.push_back(o1_pool.alloc_private_page());
+      }
+      for (int p : batch) o1_pool.release_active_page(p);
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    for (int c = 0; c < kWarmCycles; ++c) {
+      batch.clear();
+      for (int i = 0; i < kPromptPages; ++i) {
+        sink += lin_pool.free_count() + lin_pool.evictable_count();
+        batch.push_back(lin_pool.alloc_page());
+      }
+      for (int p : batch) lin_pool.free_page(p);
+    }
+    const auto t2 = std::chrono::steady_clock::now();
+
+    const double o1_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double lin_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    std::printf("  [bench 45k-tok warm admit/evict x%d across %d blocks (%d pages)] O(1) IntrusiveFreeList=%.3f ms vs "
+                "linear-scan=%.3f ms (speedup=%.1fx)\n",
+                kWarmCycles, kBlocks, kTotalPages, o1_ms, lin_ms, lin_ms / std::max(o1_ms, 1e-6));
+    CHECK(o1_pool.verify_invariants());
+    CHECK(o1_ms < lin_ms);  // O(1) must strictly beat O(N) linear scan at 32k pages
+    for (int p : o1_bg) o1_pool.release_active_page(p);
+    CHECK(o1_pool.free_count() == kTotalPages && o1_pool.empty_block_count() == kBlocks && o1_pool.verify_invariants());
+  }
+}
+
+void test_pre_think_boundary_and_dual_snapshot_multiturn() {
+  using ingine::model::find_inkling2_pre_think_boundary;
+  using ingine::model::find_pre_think_boundary;
+  using ingine::model::validate_pre_think_prefix_tokens;
+
+  // 1. Boundary detectors (exact plen-1, plen-2 <think>\n, plen-2 <think></think>, plen-4 no-think, Inkling-2).
+  constexpr std::int32_t kThink = 248068;
+  constexpr std::int32_t kEndThink = 248069;
+  constexpr std::int32_t kNl = 198;
+  constexpr std::int32_t kDnl = 271;
+  {
+    const std::vector<std::int32_t> p_bare = {10, 20, 30, kThink};
+    CHECK(find_pre_think_boundary(p_bare, kThink, kEndThink, kNl, kDnl) == 3);  // exact plen - 1
+
+    const std::vector<std::int32_t> p_nl = {10, 20, 30, kThink, kNl};
+    CHECK(find_pre_think_boundary(p_nl, kThink, kEndThink, kNl, kDnl) == 3);    // plen - 2
+
+    const std::vector<std::int32_t> p_glm_nt = {10, 20, 30, kThink, kEndThink};
+    CHECK(find_pre_think_boundary(p_glm_nt, kThink, kEndThink) == 3);           // plen - 2
+
+    const std::vector<std::int32_t> p_qwen_nt = {10, 20, 30, kThink, kDnl, kEndThink, kDnl};
+    CHECK(find_pre_think_boundary(p_qwen_nt, kThink, kEndThink, kNl, kDnl) == 3);  // plen - 4
+
+    const std::vector<std::int32_t> p_none = {10, 20, 30, 40};
+    CHECK(find_pre_think_boundary(p_none, kThink, kEndThink, kNl, kDnl) == 0);
+
+    const std::vector<std::int32_t> p_ink = {10, 20, ingine::model::kInkling2MessageModelId,
+                                             ingine::model::kInkling2ContentThinkingId};
+    CHECK(find_inkling2_pre_think_boundary(p_ink, ingine::model::kInkling2MessageModelId,
+                                           ingine::model::kInkling2ContentThinkingId) == 3);  // exact plen - 1
+
+    PromptImage img;
+    img.pos = 2;
+    img.height = 80;
+    img.width = 80;  // 4 tokens [2, 6)
+    const std::vector<PromptImage> imgs = {img};
+    const std::vector<std::int32_t> p_img = {1, 2, -1, -1, -1, -1, 7, kThink};
+    CHECK(validate_pre_think_prefix_tokens(p_img, imgs, 7) == 7);
+    CHECK(validate_pre_think_prefix_tokens(p_img, imgs, 8) == 0);  // must be strictly < plen
+    CHECK(validate_pre_think_prefix_tokens(p_img, imgs, 4) == 0);  // straddles image [2, 6)
+    CHECK(validate_pre_think_prefix_tokens(p_img, imgs, 0) == 0);
+  }
+
+  // 2. 3-turn drop_thinking + preserve_thinking dual-snapshot prefix cache lifecycle in BatchPrefixCache.
+  {
+    PagedKvPagePool pool;
+    pool.init(32);
+    BatchPrefixCache<DummyPayload> cache;
+    cache.set_vram_budget(64 * 1024);
+    const StateIdentity id = make_id("multi-turn-think");
+
+    // Turn 1: 129 tokens ending with <think> -> pre-think snapshot at 128 (2 full pages, tail=0) + full at 129 (tail=1).
+    auto t1 = make_tokens(128, 1000);
+    t1.push_back(kThink);
+    const std::size_t pre1 = find_pre_think_boundary(t1, kThink);
+    CHECK(pre1 == 128);
+    const int p0 = pool.alloc_private_page();
+    const int p1 = pool.alloc_private_page();
+    const int p_tail1 = pool.alloc_private_page();
+    {
+      BatchPrefixEntry<DummyPayload> e_pre;
+      e_pre.identity = id;
+      e_pre.tokens.assign(t1.begin(), t1.begin() + std::ptrdiff_t(pre1));
+      e_pre.committed_pages = {p0, p1};
+      e_pre.tail_tokens = 0;
+      e_pre.private_vram_bytes = 256;
+      CHECK(cache.publish(pool, std::move(e_pre)).first);
+
+      BatchPrefixEntry<DummyPayload> e_full;
+      e_full.identity = id;
+      e_full.tokens = t1;
+      e_full.committed_pages = {p0, p1};  // zero-copy shared pages!
+      e_full.tail_tokens = 1;
+      e_full.private_vram_bytes = 256;
+      CHECK(cache.publish(pool, std::move(e_full)).first);
+    }
+    CHECK(pool.cache_refs(p0) == 2 && pool.cache_refs(p1) == 2);
+    pool.release_active_page(p0);
+    pool.release_active_page(p1);
+    pool.release_active_page(p_tail1);
+    CHECK(pool.verify_invariants());
+
+    // Turn 2 (drop_thinking): strips <think> at index 128, appends answer1 + user2 + <think> (total 194, pre2 = 193).
+    auto t2 = std::vector<std::int32_t>(t1.begin(), t1.begin() + std::ptrdiff_t(pre1));
+    for (int i = 0; i < 65; ++i) t2.push_back(5000 + i);
+    t2.push_back(kThink);
+    const auto* hit2 = cache.find_longest_prefix(id, t2);
+    CHECK(hit2 != nullptr && hit2->tokens.size() == 128);  // hits Turn 1 pre-<think> snapshot!
+
+    // Turn 2 retains p0, p1 zero-copy, allocates page 2 + tail, publishes dual snapshots at 193 and 194.
+    pool.retain_committed_page(p0);
+    pool.retain_committed_page(p1);
+    const int p2 = pool.alloc_private_page();
+    const int p_tail2 = pool.alloc_private_page();
+    const std::size_t pre2 = find_pre_think_boundary(t2, kThink);
+    CHECK(pre2 == 193);
+    {
+      BatchPrefixEntry<DummyPayload> e_pre2;
+      e_pre2.identity = id;
+      e_pre2.tokens.assign(t2.begin(), t2.begin() + std::ptrdiff_t(pre2));
+      e_pre2.committed_pages = {p0, p1, p2};
+      e_pre2.tail_tokens = 1;
+      e_pre2.private_vram_bytes = 256;
+      CHECK(cache.publish(pool, std::move(e_pre2)).first);
+
+      BatchPrefixEntry<DummyPayload> e_full2;
+      e_full2.identity = id;
+      e_full2.tokens = t2;
+      e_full2.committed_pages = {p0, p1, p2};
+      e_full2.tail_tokens = 2;
+      e_full2.private_vram_bytes = 256;
+      CHECK(cache.publish(pool, std::move(e_full2)).first);
+    }
+    pool.release_active_page(p0);
+    pool.release_active_page(p1);
+    pool.release_active_page(p2);
+    pool.release_active_page(p_tail2);
+
+    // Turn 3 (drop_thinking): strips Turn 2 <think> at index 193 -> MUST hit Turn 2 pre-<think> snapshot (193)!
+    auto t3 = std::vector<std::int32_t>(t2.begin(), t2.begin() + std::ptrdiff_t(pre2));
+    for (int i = 0; i < 40; ++i) t3.push_back(9000 + i);
+    t3.push_back(kThink);
+    const auto* hit3 = cache.find_longest_prefix(id, t3);
+    CHECK(hit3 != nullptr && hit3->tokens.size() == 193);
+
+    // Turn 2 (preserve_thinking=true): keeps Turn 1 <think> -> MUST hit Turn 1 full snapshot (129)!
+    auto t2_keep = t1;
+    for (int i = 0; i < 30; ++i) t2_keep.push_back(7000 + i);
+    const auto* hit2_keep = cache.find_longest_prefix(id, t2_keep);
+    CHECK(hit2_keep != nullptr && hit2_keep->tokens.size() == 129);
+
+    cache.clear(pool);
+    CHECK(pool.free_count() == 32 && pool.evictable_count() == 0 && pool.verify_invariants());
   }
 }
 
@@ -618,6 +1039,9 @@ int main() {
   test_private_vram_budget_and_root_validation();
   test_transactional_publish_and_prompt_aware_admission();
   test_unified_ring_kv_pool_invariants();
+  test_intrusive_free_list_and_fuzz();
+  test_paged_pool_fuzz_and_45k_benchmark();
+  test_pre_think_boundary_and_dual_snapshot_multiturn();
   std::printf(g_failures ? "FAILED (%d checks)\n" : "batch_prefix_cache ok\n", g_failures);
   return g_failures ? 1 : 0;
 }

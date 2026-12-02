@@ -83,6 +83,71 @@ inline std::uint64_t hash_token_prefix(std::span<const std::int32_t> ids) noexce
   return h;
 }
 
+// Clean-room implementation of pre-<think> (plen - 1 / pre-opener) dual-snapshot boundary detection informed
+// conceptually by tobi/dgx-station-autoresearch (docs/knowledge/; unlicensed — zero source code copied).
+//
+// In multi-turn thinking conversations with drop_thinking (where Turn t+1 strips Turn t's <think>...</think>
+// reasoning block), Turn t's prompt ends with a thinking opener (<think>, <think>\n, or empty no-think
+// <think>\n\n</think>\n\n) that is absent from Turn t+1's rendered history. Capturing a secondary snapshot
+// strictly before the trailing thinking opener preserves O(new turn) prefix hits on Turn 2, Turn 3, ...
+// while retaining the full-prompt / post-decode snapshot for preserve_thinking turns.
+//
+// Returns a strict interior boundary in (0, prompt_ids.size()), or 0 if no trailing thinking opener matches.
+inline std::size_t find_pre_think_boundary(std::span<const std::int32_t> prompt_ids, std::int32_t think_token_id,
+                                           std::int32_t end_think_token_id = -1,
+                                           std::int32_t newline_token_id = -1,
+                                           std::int32_t double_newline_token_id = -1) noexcept {
+  if (think_token_id < 0 || prompt_ids.size() < 2) return 0;
+  const std::size_t n = prompt_ids.size();
+  // 1. Direct trailing <think> (exact plen - 1 boundary; e.g. DeepSeek-V4, GLM-5, or Qwen3.8 without trailing \n).
+  if (prompt_ids[n - 1] == think_token_id) {
+    return n - 1;
+  }
+  // 2. Trailing <think>\n (plen - 2; e.g. Qwen3.8 enable_thinking=true).
+  if (newline_token_id >= 0 && n > 2 && prompt_ids[n - 2] == think_token_id &&
+      prompt_ids[n - 1] == newline_token_id) {
+    return n - 2;
+  }
+  // 3. Trailing <think></think> (plen - 2; e.g. GLM-5 enable_thinking=false).
+  if (end_think_token_id >= 0 && n > 2 && prompt_ids[n - 2] == think_token_id &&
+      prompt_ids[n - 1] == end_think_token_id) {
+    return n - 2;
+  }
+  // 4. Trailing <think>\n\n</think>\n\n (plen - 4 with fused \n\n token; e.g. Qwen3.8 enable_thinking=false).
+  if (end_think_token_id >= 0 && double_newline_token_id >= 0 && n > 4 &&
+      prompt_ids[n - 4] == think_token_id && prompt_ids[n - 3] == double_newline_token_id &&
+      prompt_ids[n - 2] == end_think_token_id && prompt_ids[n - 1] == double_newline_token_id) {
+    return n - 4;
+  }
+  // 5. Trailing <think>\n\n</think>\n\n with unfused single \n tokens (plen - 6).
+  if (end_think_token_id >= 0 && newline_token_id >= 0 && n > 6 &&
+      prompt_ids[n - 6] == think_token_id && prompt_ids[n - 5] == newline_token_id &&
+      prompt_ids[n - 4] == newline_token_id && prompt_ids[n - 3] == end_think_token_id &&
+      prompt_ids[n - 2] == newline_token_id && prompt_ids[n - 1] == newline_token_id) {
+    return n - 6;
+  }
+  return 0;
+}
+
+// Inkling-2 pre-<|content_thinking|> boundary detector (exact plen - 1 right after <|message_model|>).
+// Matches [..., <|message_model|>, <|content_thinking|>] so a follow-up drop_thinking turn rendering
+// [..., <|message_model|>, <|content_text|>, ...] hits the pre-thinking snapshot at plen - 1.
+inline std::size_t find_inkling2_pre_think_boundary(std::span<const std::int32_t> prompt_ids,
+                                                    std::int32_t message_model_id,
+                                                    std::int32_t content_thinking_id) noexcept {
+  if (message_model_id < 0 || content_thinking_id < 0 || prompt_ids.size() < 3) return 0;
+  const std::size_t n = prompt_ids.size();
+  if (prompt_ids[n - 2] == message_model_id && prompt_ids[n - 1] == content_thinking_id) {
+    return n - 1;
+  }
+  return 0;
+}
+
+// Inkling-2 canonical special token IDs for direct engine-level pre-thinking detection when a Prompt caller
+// omits an explicit pre_think_prefix_tokens hint.
+inline constexpr std::int32_t kInkling2MessageModelId = 200001;
+inline constexpr std::int32_t kInkling2ContentThinkingId = 200008;
+
 // Exact runtime accounting for prefix-cache / conversation-parking memory, transfers, and evictions.
 struct PrefixCacheStats {
   std::size_t vram_budget_bytes = 0;

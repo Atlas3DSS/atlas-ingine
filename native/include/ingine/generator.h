@@ -142,13 +142,15 @@ struct PromptImage {
 };
 
 // A prompt: token ids, images in position order (without overlap), optional verified root-prefix snapshot
-// boundary hint (0 = none; never a trust key), optional cache isolation namespace, and per-request bypass.
+// boundary hint (0 = none; never a trust key), optional cache isolation namespace, per-request bypass,
+// and optional verified pre-<think> dual-snapshot boundary hint (0 = none; strictly inside (0, ids.size())).
 struct Prompt {
   std::span<const std::int32_t> ids;
   std::span<const PromptImage> images;
   int root_prefix_tokens = 0;
   std::string cache_namespace;
   bool bypass_prefix_cache = false;
+  int pre_think_prefix_tokens = 0;
 };
 
 // Validates that `root_prefix_tokens` lies inside [0, ids.size()] and does not straddle any PromptImage.
@@ -160,6 +162,17 @@ inline int validate_root_prefix_tokens(std::span<const std::int32_t> ids, std::s
     if (img.pos < root_prefix_tokens && img.pos + img.tokens() > root_prefix_tokens) return 0;
   }
   return root_prefix_tokens;
+}
+
+// Validates that `pre_think_prefix_tokens` lies strictly inside (0, ids.size()) and does not straddle any
+// PromptImage. Returns the validated boundary (or 0 if invalid/out-of-range).
+inline int validate_pre_think_prefix_tokens(std::span<const std::int32_t> ids, std::span<const PromptImage> images,
+                                            int pre_think_prefix_tokens) noexcept {
+  if (pre_think_prefix_tokens <= 0 || std::size_t(pre_think_prefix_tokens) >= ids.size()) return 0;
+  for (const PromptImage& img : images) {
+    if (img.pos < pre_think_prefix_tokens && img.pos + img.tokens() > pre_think_prefix_tokens) return 0;
+  }
+  return pre_think_prefix_tokens;
 }
 
 // How the prompt reused the state of earlier requests (reused_tokens were not prefilled again).
