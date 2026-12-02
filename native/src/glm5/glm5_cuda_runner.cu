@@ -2294,8 +2294,10 @@ std::uint64_t Glm5CudaRunner::park_weights(std::uint64_t target_free_bytes) {
     freed += expert_tier_->park_weights(target_free_bytes);
   }
   if (tc_ctx_ != nullptr) {
-    freed += tc_ctx_->scratch_bytes();
+    const std::uint64_t tc_before = tc_ctx_->scratch_bytes();
     tc_ctx_->release_scratch();
+    const std::uint64_t tc_after = tc_ctx_->scratch_bytes();
+    if (tc_before > tc_after) freed += (tc_before - tc_after);
   }
   freed += scratch_device_bytes_;
   release_scratch();
@@ -2311,8 +2313,10 @@ std::uint64_t Glm5CudaRunner::evict_caches(std::uint64_t target_free_bytes) {
   }
   if (target_free_bytes > 0) {
     if (tc_ctx_ != nullptr) {
-      freed += tc_ctx_->scratch_bytes();
+      const std::uint64_t tc_before = tc_ctx_->scratch_bytes();
       tc_ctx_->release_scratch();
+      const std::uint64_t tc_after = tc_ctx_->scratch_bytes();
+      if (tc_before > tc_after) freed += (tc_before - tc_after);
     }
     freed += scratch_device_bytes_;
     release_scratch();

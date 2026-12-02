@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -33,6 +34,7 @@ void pread_exact(int fd, std::uint64_t offset, std::uint64_t nbytes, void* dst, 
   while (done < nbytes) {
     const ssize_t n = ::pread(fd, out + done, static_cast<std::size_t>(nbytes - done),
                               static_cast<off_t>(offset + done));
+    if (n < 0 && errno == EINTR) continue;
     if (n <= 0) {
       throw std::runtime_error("Glm5SafetensorsSet: pread failed for " + what);
     }
@@ -472,7 +474,7 @@ void Glm5SafetensorsSet::parse_shard_header(std::size_t shard_idx) {
     }
     const std::uint64_t rel_beg = offs[0].get<std::uint64_t>();
     const std::uint64_t rel_end = offs[1].get<std::uint64_t>();
-    if (rel_end < rel_beg || sh.data_offset + rel_end > sh.file_size) {
+    if (rel_end < rel_beg || rel_end > (sh.file_size - sh.data_offset)) {
       throw std::runtime_error("Glm5SafetensorsSet: out-of-range data_offsets for " + name);
     }
     e.abs_offset = sh.data_offset + rel_beg;
@@ -784,7 +786,16 @@ void validate_glm5_safetensors_tensors(const Glm5Config& cfg, const Glm5Safetens
       check_matrix_or_nvfp4(set, ap + "q_a_proj", q_lora, H);
       check_matrix_or_nvfp4(set, ap + "q_b_proj", nh * mk, q_lora);
       check_matrix_or_nvfp4(set, ap + "kv_a_proj_with_mqa", kv_lora, H);
-      check_matrix_or_nvfp4(set, ap + "kv_b_proj", nh * (mk + mv), kv_lora);
+      {
+        const auto& kv_b = set.at_tensor(ap + "kv_b_proj.weight");
+        check_shape_eq(kv_b,
+                       {static_cast<std::uint64_t>(nh) * static_cast<std::uint64_t>(mk + mv),
+                        static_cast<std::uint64_t>(kv_lora)});
+        if (kv_b.dtype != "BF16" && kv_b.dtype != "F16" && kv_b.dtype != "F32") {
+          throw std::invalid_argument("Glm5SafetensorsSet: kv_b_proj.weight must be BF16/F16/F32 (got " + kv_b.dtype +
+                                      ")");
+        }
+      }
       check_matrix_or_nvfp4(set, ap + "o_proj", H, nh * mv);
 
       const std::string ip = ap + "indexer.";

@@ -74,7 +74,7 @@ class Glm5TcContext {
   int device_arch() const noexcept { return arch_; }
   std::uint64_t scratch_bytes() const noexcept { return x_bf16_.bytes + w_bf16_.bytes + lt_workspace_.bytes; }
 
-  // Dispatches BF16 linear via cublasLt BF16 Tensor Cores on SM>=80 (T >= 2), falling back to warp BF16 on SM70 / T==1.
+  // Dispatches BF16 linear via cublasLt BF16 Tensor Cores on SM>=80 (T >= 8), falling back to warp BF16 on SM70 / T < 8.
   void linear_bf16(const void* w_bf16, const float* x_f32, float* y_f32, int T, int out_dim, int in_dim,
                    cudaStream_t stream);
 

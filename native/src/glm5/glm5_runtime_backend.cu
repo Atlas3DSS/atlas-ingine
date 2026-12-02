@@ -230,6 +230,15 @@ void Glm5LiveSession::set_identity_namespace(std::string cache_namespace) {
   }
 }
 
+void Glm5LiveSession::clear_metadata() {
+  std::lock_guard<std::recursive_mutex> lock(mu_);
+  committed_tokens_.clear();
+  checkpoints_.clear();
+  pinned_root_len_.reset();
+  last_restored_bytes_ = 0;
+  last_restore_seconds_ = 0.0;
+}
+
 void Glm5LiveSession::save_checkpoint(bool pin_root) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
   if (allow_unverified_) return;
@@ -285,11 +294,13 @@ void Glm5LiveSession::truncate(std::size_t new_token_count) {
   if (new_token_count == 0 || new_token_count > committed_tokens_.size()) {
     throw std::logic_error("Glm5LiveSession::truncate: invalid prefix length");
   }
-  if (new_token_count == committed_tokens_.size() && runner_ != nullptr &&
-      runner_->committed_tokens_slot(slot_).size() == new_token_count) {
-    last_restored_bytes_ = 0;
-    last_restore_seconds_ = 0.0;
-    return;
+  if (new_token_count == committed_tokens_.size() && runner_ != nullptr) {
+    const auto live = runner_->committed_tokens_slot(slot_);
+    if (live.size() == new_token_count && std::equal(live.begin(), live.end(), committed_tokens_.begin())) {
+      last_restored_bytes_ = 0;
+      last_restore_seconds_ = 0.0;
+      return;
+    }
   }
   const auto it = checkpoints_.find(new_token_count);
   if (it == checkpoints_.end()) {
@@ -316,11 +327,13 @@ bool Glm5LiveSession::try_restore_prefix(std::size_t prefix_len) {
     return false;
   }
   if (prefix_len == 0 || prefix_len > committed_tokens_.size()) return false;
-  if (prefix_len == committed_tokens_.size() && runner_ != nullptr &&
-      runner_->committed_tokens_slot(slot_).size() == prefix_len) {
-    last_restored_bytes_ = 0;
-    last_restore_seconds_ = 0.0;
-    return true;
+  if (prefix_len == committed_tokens_.size() && runner_ != nullptr) {
+    const auto live = runner_->committed_tokens_slot(slot_);
+    if (live.size() == prefix_len && std::equal(live.begin(), live.end(), committed_tokens_.begin())) {
+      last_restored_bytes_ = 0;
+      last_restore_seconds_ = 0.0;
+      return true;
+    }
   }
   if (restorable_prefix_len(prefix_len) != prefix_len) return false;
   try {
@@ -686,6 +699,10 @@ int Glm5RuntimeBackend::begin_slot_prefill(const ingine::model::Prompt& prompt, 
   }
   if (slot_id < 0) return -1;
 
+  if (slot_id == 0 && session_ != nullptr) {
+    session_->clear_metadata();
+  }
+
   auto& bs = batch_slots_[static_cast<std::size_t>(slot_id)];
   bs.reset_active();
 
@@ -1045,6 +1062,9 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     std::span<const std::int32_t> stop_ids, const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
     const ingine::model::PrefillCallback& on_prefill) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
+  if (!batch_slots_.empty() && batch_slots_[0].in_use) {
+    throw std::logic_error("Glm5RuntimeBackend::generate_request: slot 0 is currently in use by batched prefill/decode");
+  }
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   ensure_backing_unchanged();
   ingine::model::validate_request_against_capabilities(capabilities(), max_model_len(), req.prompt, max_new_tokens,
@@ -1056,6 +1076,9 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     if (tok < 0 || tok >= cfg_.vocab_size) {
       throw std::out_of_range("Glm5RuntimeBackend: prompt token id out of vocab");
     }
+  }
+  if (!batch_slots_.empty()) {
+    batch_slots_[0].live_id = ingine::model::BackendStateIdentity{};
   }
 
   int eff_max_new =
@@ -1215,6 +1238,10 @@ void Glm5RuntimeBackend::evaluate_teacher_forced_impl(std::span<const std::int32
                                                       std::span<const std::uint8_t> token_mask,
                                                       bool bypass_prefix_cache) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
+  if (!batch_slots_.empty() && batch_slots_[0].in_use) {
+    throw std::logic_error(
+        "Glm5RuntimeBackend::evaluate_teacher_forced: slot 0 is currently in use by batched prefill/decode");
+  }
   Glm5ScopedCudaDeviceGuard dev_guard(bcfg_.device_id);
   ensure_backing_unchanged();
   if (!token_mask.empty()) {
@@ -1230,6 +1257,9 @@ void Glm5RuntimeBackend::evaluate_teacher_forced_impl(std::span<const std::int32
     if (tok < 0 || tok >= cfg_.vocab_size) {
       throw std::out_of_range("Glm5RuntimeBackend::evaluate_teacher_forced: token id out of vocab");
     }
+  }
+  if (!batch_slots_.empty()) {
+    batch_slots_[0].live_id = ingine::model::BackendStateIdentity{};
   }
   int min_cap_pos = static_cast<int>(token_ids.size());
   for (int pos : capture_positions) {
@@ -1436,8 +1466,10 @@ void register_glm5_cuda_backend() {
           bcfg.park_host_mb = rt.park_host_mb;
           bcfg.thermal_vram_max_tokens = rt.elastic_vram_max_tokens;
           bcfg.thermal_vram_target_tokens = rt.elastic_vram_target_tokens;
-          if (rt.elastic_host_ram_cap_gib > 0) {
-            bcfg.thermal_host_ram_cap_bytes = static_cast<std::uint64_t>(rt.elastic_host_ram_cap_gib) << 30;
+          const int ram_cap_gib =
+              (rt.elastic_ram_q4_cap_gib > 0) ? rt.elastic_ram_q4_cap_gib : rt.elastic_host_ram_cap_gib;
+          if (ram_cap_gib > 0) {
+            bcfg.thermal_host_ram_cap_bytes = static_cast<std::uint64_t>(ram_cap_gib) << 30;
           }
           bcfg.tier_config.hot_vram_budget_bytes =
               rt.deep_vram_budget_bytes > 0 ? rt.deep_vram_budget_bytes : std::numeric_limits<std::uint64_t>::max();

@@ -572,7 +572,7 @@ __global__ void moe_down_reduce_slots_kernel(const float* __restrict__ d_down_sl
   moe_out[idx] = sum;
 }
 
-void run_cublaslt_bf16_gemm(cublasLtHandle_t handle, void* workspace, std::size_t workspace_bytes,
+bool run_cublaslt_bf16_gemm(cublasLtHandle_t handle, void* workspace, std::size_t workspace_bytes,
                             const void* w_bf16_rowmajor, const void* x_bf16_rowmajor, float* y_f32_rowmajor,
                             const float* alpha_ptr, const float* beta_ptr, bool pointer_mode_device, int T, int N,
                             int K, cudaStream_t stream) {
@@ -624,16 +624,16 @@ void run_cublaslt_bf16_gemm(cublasLtHandle_t handle, void* workspace, std::size_
 
   cublasLtMatmulHeuristicResult_t heur{};
   int returned = 0;
-  check_cublas_tc(cublasLtMatmulAlgoGetHeuristic(handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1, &heur,
-                                                 &returned),
-                  "AlgoGetHeuristic");
-  if (returned == 0) {
-    throw std::runtime_error("run_cublaslt_bf16_gemm: no heuristic found for BF16xBF16->FP32");
+  const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(handle, op_desc, a_desc, b_desc, c_desc, c_desc, pref, 1,
+                                                           &heur, &returned);
+  if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+    return false;
   }
   check_cublas_tc(cublasLtMatmul(handle, op_desc, alpha_ptr, w_bf16_rowmajor, a_desc, x_bf16_rowmajor, b_desc,
                                  beta_ptr, y_f32_rowmajor, c_desc, y_f32_rowmajor, c_desc, &heur.algo, workspace,
                                  workspace_bytes, stream),
                   "cublasLtMatmul");
+  return true;
 }
 
 }  // namespace
@@ -760,18 +760,38 @@ void glm5_cuda_moe_down_nvfp4_grouped(const float* expert_hidden, const float* t
 Glm5TcContext::Glm5TcContext(int device_id)
     : device_id_(device_id), arch_(glm5_tc_device_arch(device_id)), tc_enabled_(glm5_tc_env_enabled()) {
   if (tc_enabled_ && arch_ >= 80) {
-    if (cublasLtCreate(&lt_handle_) == CUBLAS_STATUS_SUCCESS) {
-      lt_workspace_ = ingine::DeviceBuffer(kLtWorkspaceBytes);
-      d_zero_f32_ = ingine::DeviceBuffer(sizeof(float));
-      const float z = 0.0f;
-      d_zero_f32_.copy_from_host(&z, sizeof(float));
-    } else {
-      lt_handle_ = nullptr;
+    int prev_dev = 0;
+    bool restore_dev = false;
+    if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id_) {
+      if (cudaSetDevice(device_id_) == cudaSuccess) restore_dev = true;
     }
+    try {
+      if (cublasLtCreate(&lt_handle_) == CUBLAS_STATUS_SUCCESS) {
+        lt_workspace_ = ingine::DeviceBuffer(kLtWorkspaceBytes);
+        d_zero_f32_ = ingine::DeviceBuffer(sizeof(float));
+        const float z = 0.0f;
+        d_zero_f32_.copy_from_host(&z, sizeof(float));
+      } else {
+        lt_handle_ = nullptr;
+      }
+    } catch (...) {
+      if (lt_handle_ != nullptr) {
+        (void)cublasLtDestroy(lt_handle_);
+        lt_handle_ = nullptr;
+      }
+      if (restore_dev) (void)cudaSetDevice(prev_dev);
+      throw;
+    }
+    if (restore_dev) (void)cudaSetDevice(prev_dev);
   }
 }
 
 Glm5TcContext::~Glm5TcContext() {
+  int prev_dev = 0;
+  bool restore_dev = false;
+  if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != device_id_) {
+    if (cudaSetDevice(device_id_) == cudaSuccess) restore_dev = true;
+  }
   release_scratch();
   d_zero_f32_ = ingine::DeviceBuffer{};
   lt_workspace_ = ingine::DeviceBuffer{};
@@ -779,6 +799,7 @@ Glm5TcContext::~Glm5TcContext() {
     (void)cublasLtDestroy(lt_handle_);
     lt_handle_ = nullptr;
   }
+  if (restore_dev) (void)cudaSetDevice(prev_dev);
 }
 
 void Glm5TcContext::release_scratch() {
@@ -798,7 +819,9 @@ void Glm5TcContext::ensure_w_bf16(std::size_t elems) {
 
 void Glm5TcContext::linear_bf16(const void* w_bf16, const float* x_f32, float* y_f32, int T, int out_dim, int in_dim,
                                 cudaStream_t stream) {
-  if (!tc_bf16_supported() || T < 2) {
+  // Keep small decode batches (T < 8, including B=1..4) on the FP32-activation warp kernel so B=1 and B=4
+  // decode share identical numeric precision and skip per-call cuBLASLt heuristic overhead; use TC for T >= 8 prefill.
+  if (!tc_bf16_supported() || T < 8) {
     glm5_cuda_linear_quant(30u, w_bf16, x_f32, y_f32, T, out_dim, in_dim, stream);
     return;
   }
@@ -810,8 +833,10 @@ void Glm5TcContext::linear_bf16(const void* w_bf16, const float* x_f32, float* y
 
   const float alpha = 1.0f;
   const float beta = 0.0f;
-  run_cublaslt_bf16_gemm(lt_handle_, lt_workspace_.p, lt_workspace_.bytes, w_bf16, x_bf16_.p, y_f32, &alpha, &beta,
-                         /*pointer_mode_device=*/false, T, out_dim, in_dim, stream);
+  if (!run_cublaslt_bf16_gemm(lt_handle_, lt_workspace_.p, lt_workspace_.bytes, w_bf16, x_bf16_.p, y_f32, &alpha,
+                              &beta, /*pointer_mode_device=*/false, T, out_dim, in_dim, stream)) {
+    glm5_cuda_linear_quant(30u, w_bf16, x_f32, y_f32, T, out_dim, in_dim, stream);
+  }
 }
 
 void Glm5TcContext::linear_nvfp4(const void* bundle_dev, const float* x_f32, float* y_f32, int T, int out_dim,
@@ -839,9 +864,11 @@ void Glm5TcContext::linear_nvfp4(const void* bundle_dev, const float* x_f32, flo
 
   // Zero-sync device-side alpha pointing directly to Glm5Nvfp4BundleHeader::weight_scale_2 inside bundle_dev.
   const auto* hdr_dev = static_cast<const Glm5Nvfp4BundleHeader*>(bundle_dev);
-  run_cublaslt_bf16_gemm(lt_handle_, lt_workspace_.p, lt_workspace_.bytes, w_bf16_.p, x_bf16_.p, y_f32,
-                         &hdr_dev->weight_scale_2, static_cast<const float*>(d_zero_f32_.p),
-                         /*pointer_mode_device=*/true, T, out_dim, in_dim, stream);
+  if (!run_cublaslt_bf16_gemm(lt_handle_, lt_workspace_.p, lt_workspace_.bytes, w_bf16_.p, x_bf16_.p, y_f32,
+                              &hdr_dev->weight_scale_2, static_cast<const float*>(d_zero_f32_.p),
+                              /*pointer_mode_device=*/true, T, out_dim, in_dim, stream)) {
+    glm5_cuda_linear_nvfp4_direct(bundle_dev, x_f32, y_f32, T, out_dim, in_dim, stream);
+  }
 }
 
 }  // namespace ingine::glm5

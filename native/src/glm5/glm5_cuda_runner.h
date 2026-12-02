@@ -134,6 +134,7 @@ class Glm5CudaRunner final {
   bool thermal_enabled() const noexcept { return thermal_enabled_; }
   int thermal_vram_max_tokens() const noexcept { return thermal_vram_max_tokens_; }
   int thermal_vram_target_tokens() const noexcept { return thermal_vram_target_tokens_; }
+  std::uint64_t thermal_host_ram_cap_bytes() const noexcept { return thermal_host_ram_cap_bytes_; }
   Glm5DsaStorageFormat kv_storage_format() const noexcept { return kv_storage_; }
   Glm5DsaStorageFormat indexer_storage_format() const noexcept { return indexer_storage_; }
   std::span<const std::int32_t> committed_tokens() const noexcept { return slots_[0].committed_tokens; }

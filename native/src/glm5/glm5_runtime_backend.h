@@ -76,6 +76,7 @@ class Glm5LiveSession final : public ingine::model::BackendSession {
   // Live runner synchronization + #827 checkpoint management.
   void reset_for_namespace(std::string cache_namespace);
   void set_identity_namespace(std::string cache_namespace);
+  void clear_metadata();
   void save_checkpoint(bool pin_root = false);
   void sync_committed_from_runner();
   std::size_t checkpoint_count() const noexcept { return checkpoints_.size(); }
@@ -183,6 +184,7 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
   const Glm5Config& config() const noexcept { return cfg_; }
   Glm5ExpertTierStats tier_stats() const noexcept { return runner_->tier_stats(); }
   std::uint64_t peak_device_bytes() const noexcept { return runner_->peak_device_bytes(); }
+  std::uint64_t thermal_host_ram_cap_bytes() const noexcept { return bcfg_.thermal_host_ram_cap_bytes; }
 
  private:
   struct BatchSlotMeta {

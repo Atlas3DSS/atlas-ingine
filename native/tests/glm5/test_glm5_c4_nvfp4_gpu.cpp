@@ -397,12 +397,16 @@ void test_nvfp4_and_tc_kernels_gpu() {
     for (std::size_t i = 0; i < y_ref.size(); ++i) diff_tc = std::max(diff_tc, std::fabs(y_ref[i] - y_tc[i]));
     check(diff_tc < 2e-2f, "Glm5TcContext::linear_nvfp4 T=" + std::to_string(T) + " max_diff=" + std::to_string(diff_tc));
 
+    const bool uses_tc_bf16 = tc.tc_bf16_supported() && (T >= 8);
     std::vector<float> y_ref_bf16(static_cast<std::size_t>(T) * N, 0.0f);
     for (int t = 0; t < T; ++t) {
       for (int o = 0; o < N; ++o) {
         double acc = 0.0;
         for (int k = 0; k < K; ++k) {
-          acc += static_cast<double>(x_h[static_cast<std::size_t>(t) * K + k]) *
+          const float x_val = uses_tc_bf16 ? glm5_bf16_bits_to_f32(glm5_f32_to_bf16_bits(
+                                                 x_h[static_cast<std::size_t>(t) * K + k]))
+                                           : x_h[static_cast<std::size_t>(t) * K + k];
+          acc += static_cast<double>(x_val) *
                  static_cast<double>(glm5_bf16_bits_to_f32(w_bf16[static_cast<std::size_t>(o) * K + k]));
         }
         y_ref_bf16[static_cast<std::size_t>(t) * N + o] = static_cast<float>(acc);
@@ -414,10 +418,18 @@ void test_nvfp4_and_tc_kernels_gpu() {
     std::vector<float> y_bf16(y_ref.size());
     cudaMemcpy(y_bf16.data(), d_y.p, d_y.bytes, cudaMemcpyDeviceToHost);
     float diff_bf16 = 0.0f;
+    float diff_bf16_vs_fp32x = 0.0f;
     for (std::size_t i = 0; i < y_ref_bf16.size(); ++i) {
       diff_bf16 = std::max(diff_bf16, std::fabs(y_ref_bf16[i] - y_bf16[i]));
+      diff_bf16_vs_fp32x = std::max(diff_bf16_vs_fp32x, std::fabs(y_ref[i] - y_bf16[i]));
     }
-    check(diff_bf16 < 1e-3f, "Glm5TcContext::linear_bf16 T=" + std::to_string(T) + " max_diff=" + std::to_string(diff_bf16));
+    check(diff_bf16 < 1e-3f,
+          "Glm5TcContext::linear_bf16 T=" + std::to_string(T) + " max_diff_exact=" + std::to_string(diff_bf16));
+    if (uses_tc_bf16) {
+      check(diff_bf16_vs_fp32x < 2e-2f,
+            "Glm5TcContext::linear_bf16 TC T=" + std::to_string(T) +
+                " max_diff_fp32x=" + std::to_string(diff_bf16_vs_fp32x));
+    }
   }
 
   cudaStreamDestroy(stream);
@@ -684,6 +696,78 @@ void test_thermal_kv_q4_compaction_and_registry(const SyntheticCheckpoint& sc) {
         "registered backend has max_batch=4 and chunked prefill");
   check(reg_be->worker_profile().kv_cache_mode == "kda_f32_dsa_fp8_e4m3",
         "registered backend wired rt.kv_fp8 -> kda_f32_dsa_fp8_e4m3");
+
+  // Verify [B1]: --ram-q4-cap-gib (rt.elastic_ram_q4_cap_gib) propagates into thermal_host_ram_cap_bytes.
+  RuntimeOptions rt_q4 = rt;
+  rt_q4.kv_q4 = true;
+  rt_q4.elastic_vram_max_tokens = 24;
+  rt_q4.elastic_vram_target_tokens = 16;
+  rt_q4.elastic_ram_q4_cap_gib = 12;
+  rt_q4.elastic_host_ram_cap_gib = 0;
+  auto reg_q4_base = BackendRegistry::instance().create(ModelFamily::GlmFlash, rt_q4);
+  auto* reg_q4 = dynamic_cast<Glm5RuntimeBackend*>(reg_q4_base.get());
+  check(reg_q4 != nullptr, "registered thermal Q4 backend created");
+  if (reg_q4 != nullptr) {
+    check(reg_q4->thermal_host_ram_cap_bytes() == (12ull << 30),
+          "elastic_ram_q4_cap_gib propagates to Glm5RuntimeBackend::thermal_host_ram_cap_bytes");
+    check(reg_q4->runner().thermal_host_ram_cap_bytes() == (12ull << 30),
+          "elastic_ram_q4_cap_gib propagates to Glm5CudaRunner::thermal_host_ram_cap_bytes");
+  }
+
+  // Verify [B3]: cross-API slot-0 isolation between session_ (generate_request/evaluate_teacher_forced)
+  // and batch_slots_[0] (begin_slot_prefill/release_slot).
+  {
+    auto* c4_ptr = dynamic_cast<Glm5RuntimeBackend*>(reg_be.get());
+    check(c4_ptr != nullptr, "registered c4 backend downcast");
+    if (c4_ptr != nullptr) {
+      const std::vector<std::int32_t> p_a = {1, 2, 3, 4, 5};
+      const std::vector<std::int32_t> p_b = {6, 7, 8, 9, 10};
+      const std::vector<std::int32_t> p_b_ext = {6, 7, 8, 9, 10, 11};
+      Sampling g;
+      g.temperature = 0.0f;
+
+      // 1) Active slot 0 rejects generate_request and evaluate_teacher_forced.
+      const int s0 = c4_ptr->begin_slot_prefill(Prompt{p_a, {}, 0, "tenant_A", false}, 2, g);
+      check(s0 == 0, "slot 0 acquired by begin_slot_prefill");
+      bool gen_threw = false;
+      try {
+        (void)c4_ptr->generate(Prompt{p_b, {}, 0, "tenant_B", false}, 1, g, {},
+                               [](std::span<const std::int32_t>) { return true; });
+      } catch (const std::logic_error&) {
+        gen_threw = true;
+      }
+      check(gen_threw, "generate_request rejects when batch_slots_[0] is in_use");
+
+      bool tf_threw = false;
+      try {
+        const std::array<int, 1> caps = {0};
+        c4_ptr->evaluate_teacher_forced(p_b, caps, false, [](const LogitStep&) {});
+      } catch (const std::logic_error&) {
+        tf_threw = true;
+      }
+      check(tf_threw, "evaluate_teacher_forced rejects when batch_slots_[0] is in_use");
+
+      std::int32_t first_a = -1;
+      GenerateStats st_a;
+      while (!c4_ptr->step_slot_prefill(s0, first_a, st_a)) {
+      }
+      c4_ptr->release_slot(s0);
+
+      // 2) generate_request under tenant_B clears batch_slots_[0].live_id so tenant_A extending P_B cannot Extend.
+      (void)c4_ptr->generate(Prompt{p_b, {}, 0, "tenant_B", false}, 1, g, {},
+                             [](std::span<const std::int32_t>) { return true; });
+      std::int32_t first_cross = -1;
+      GenerateStats st_cross;
+      const int s_cross = c4_ptr->start_slot(Prompt{p_b_ext, {}, 0, "tenant_A", false}, 1, g, first_cross, st_cross);
+      check(s_cross == 0, "slot 0 reacquired after generate_request");
+      check(st_cross.reuse == Reuse::None && st_cross.reused_tokens == 0,
+            "tenant_A cannot Reuse::Extend tenant_B live slot-0 state written by generate_request");
+      // 3) Acquiring slot 0 via begin_slot_prefill cleared session_ metadata.
+      check(c4_ptr->live_session().committed_tokens().empty(),
+            "begin_slot_prefill on slot 0 cleared Glm5LiveSession metadata");
+      c4_ptr->release_slot(s_cross);
+    }
+  }
 }
 
 }  // namespace
