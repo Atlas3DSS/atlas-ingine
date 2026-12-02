@@ -73,6 +73,7 @@ Bounded-window KV parking, asynchronous compaction, multi-GPU dense baselines, a
 
 - **Key measurements:** Launch 3 of 3 passed `14/14` exit invariants (1-bit flip detection in parked pages, cross-root replay rejection on verify/gate paths, ledger hash-chain re-verification, `0.0` root-logit drift on one probe, `797 -> 60` token rollup). Launches 1 and 2 failed before a binary rebuild; adversarial claim rejection, zero-copy measurement, and size-independent verify time are explicitly not shown.
 - **Files:** [05_monkeysnarks/evidence_table.md](05_monkeysnarks/evidence_table.md) · [05_monkeysnarks/data.json](05_monkeysnarks/data.json) · [3 inline charts & full caveats](CHARTS_AND_TABLES.md#05_monkeysnarks)
+- **Concept & ZK Bridge Explainer:** [docs/MONKEYSNARKS_AND_COUNTERFACTUAL_SNARKS.md](../MONKEYSNARKS_AND_COUNTERFACTUAL_SNARKS.md) (~400-word human overview + complete agent/technical specification linking Layer-1 KV rollups, CounterfactualSNARKs, and Layer-2 BN254 Groth16 ZK-SNARKs).
 
 ---
 
