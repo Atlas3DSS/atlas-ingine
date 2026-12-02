@@ -516,6 +516,9 @@ class Generator {
   virtual int loop_passes() const { return 3; }
   virtual LoopCdMode loopcd_mode() const { return LoopCdMode::Off; }
   virtual AttnRequantMode attn_requant_mode() const { return AttnRequantMode::Off; }
+  virtual std::string backend_name() const { return {}; }
+  virtual std::string device_arch() const { return {}; }
+  virtual std::optional<std::string> content_sha256() const { return std::nullopt; }
   virtual std::string offload_summary() const { return {}; }
   virtual PrefixCacheStats cache_stats() const { return {}; }
 

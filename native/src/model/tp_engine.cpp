@@ -13,6 +13,7 @@
 #include "core/act.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/hal.h"
 #include "core/host_memory.h"
 #include "core/ops.h"
 #include "engine/log.h"
@@ -24,6 +25,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/prefill/prefill.h"
 #include "model/drafter.h"
+#include "model/kv_checkpoint.h"
 #include "model/model_kernels.h"
 #include "model/runtime.h"
 #include "model/weights_gguf.h"
@@ -1544,6 +1546,13 @@ class TpBatchGenerator final : public Generator {
       MEMLOG(r, "decoder");
       CUDA_CHECK(cudaStreamSynchronize(pool_.stream(r)));
     });
+    {
+      const hal::DeviceCaps dev_caps = hal::query_device_caps(0);
+      backend_name_ = hal::backend_name(dev_caps.backend);
+      device_arch_ = dev_caps.arch_name;
+      content_sha256_ = compute_runtime_content_sha256(ranks_[0].weights.content_sha256, options_.ablation,
+                                                       ranks_[0].ablation.active);
+    }
 
     // Step 3: warmup & capture power-of-2 buckets across all 4 ranks concurrently
     const char* no_graph = std::getenv("INGINE_TP_NO_GRAPH");
@@ -1597,6 +1606,9 @@ class TpBatchGenerator final : public Generator {
   }
   bool supports_images() const override { return false; }
   int max_batch_size() const override { return options_.max_batch; }
+  std::string backend_name() const override { return backend_name_; }
+  std::string device_arch() const override { return device_arch_; }
+  std::optional<std::string> content_sha256() const override { return content_sha256_; }
 
   std::string offload_summary() const override {
     return pool_.summary("batch", "max_batch=" + std::to_string(options_.max_batch) +
@@ -1837,6 +1849,9 @@ class TpBatchGenerator final : public Generator {
   std::vector<int> slot_pos_host_;
   std::vector<bool> slot_in_use_;
   std::vector<SlotMeta> slot_meta_;
+  std::string backend_name_;
+  std::string device_arch_;
+  std::optional<std::string> content_sha256_;
   mutable std::mutex mu_;
 };
 
@@ -2151,6 +2166,13 @@ class TpSpecGenerator final : public Generator {
       rk.ckpt = DeviceBuffer(state_ckpt_bytes(rk.state));
       CUDA_CHECK(cudaStreamSynchronize(pool_.stream(r)));
     });
+    {
+      const hal::DeviceCaps dev_caps = hal::query_device_caps(0);
+      backend_name_ = hal::backend_name(dev_caps.backend);
+      device_arch_ = dev_caps.arch_name;
+      content_sha256_ = compute_runtime_content_sha256(ranks_[0].weights.content_sha256, options_.ablation,
+                                                       ranks_[0].ablation.active);
+    }
 
     // Capture decode CUDA graphs for M in widths
     const char* no_graph = std::getenv("INGINE_TP_NO_GRAPH");
@@ -2242,6 +2264,9 @@ class TpSpecGenerator final : public Generator {
     throw std::invalid_argument("warm_start is not supported by TP4 generators (no prefix cache)");
   }
   bool supports_images() const override { return false; }
+  std::string backend_name() const override { return backend_name_; }
+  std::string device_arch() const override { return device_arch_; }
+  std::optional<std::string> content_sha256() const override { return content_sha256_; }
 
   std::string offload_summary() const override {
     return pool_.summary(options_.spec ? "spec-b1" : "plain-b1",
@@ -2655,6 +2680,9 @@ class TpSpecGenerator final : public Generator {
   PinnedHostBuffer host_drafts_, host_accept_;
   std::vector<std::int32_t> tokens_in_state_, ckpt_ids_;
   std::string ckpt_namespace_;
+  std::string backend_name_;
+  std::string device_arch_;
+  std::optional<std::string> content_sha256_;
   std::mutex mu_;
 };
 

@@ -101,6 +101,14 @@ void clear_kv_checkpoint_sigterm() noexcept;
 std::array<std::uint8_t, 32> sha256_bytes(const void* data, std::size_t len) noexcept;
 std::array<std::uint8_t, 32> sha256_file_or_zero(const std::filesystem::path& path);
 
+// Canonical runtime content_sha256 exposed on /health, /v1/models, and startup logs across
+// EngineGenerator, BatchGenerator, TpBatchGenerator, and TpSpecGenerator.
+// - Un-ablated: raw weight-package content_sha256 hex (matches INGPACK1 header digest).
+// - Ablated: SHA-256(weights_sha256 (32B) || sha256_file_or_zero(ablation_path) (32B)) hex.
+std::optional<std::string> compute_runtime_content_sha256(
+    const std::optional<std::array<std::uint8_t, 32>>& weights_sha256,
+    const std::filesystem::path& ablation_path, bool ablation_active);
+
 // Combine per-32MiB-chunk SHA-256 digests of one safetensors tensor into its canonical content digest.
 std::array<std::uint8_t, 32> sha256_tensor_from_chunk_digests(
     std::string_view name, std::string_view dtype, std::span<const std::int64_t> shape, std::uint64_t bytes,

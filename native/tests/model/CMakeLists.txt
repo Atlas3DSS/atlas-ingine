@@ -30,7 +30,8 @@ if(TARGET ingine_model)
   endif()
   # full-model parity against the Python engine's goldens (tools/goldens_model.py); ~20 GB of GPU memory
   if(TARGET ingine-validate)
-    set(_validate ingine-validate --model-dir ${INGINE_TEST_MODEL_DIR} --golden ${PROJECT_SOURCE_DIR}/tests/golden/model)
+    # Skip maintainer-local orig_* cases cleanly when the gated original pack is absent.
+    set(_validate ingine-validate --default-model-dir ${INGINE_TEST_MODEL_DIR} --golden ${PROJECT_SOURCE_DIR}/tests/golden/model --skip-missing-orig)
     add_test(NAME model_parity COMMAND ${_validate})
     # exact greedy continuations only where the goldens have no near ties (long and FP8-cache cases flip at ties)
     set(_greedy_cases --cases kv16_chat,kv16_t300 --min-top1 1)
@@ -43,7 +44,7 @@ if(TARGET ingine_model)
     add_test(NAME model_path COMMAND ${_validate} --path 1500 --cases abl_kv8_t300)
     add_test(NAME model_path_spec COMMAND ${_validate} --path 3000 --spec --cases abl_kv8 --max-gap-rate 15)
     set_tests_properties(model_parity model_parity_generate model_parity_spec model_path model_path_spec PROPERTIES
-      LABELS "gpu;model" RESOURCE_LOCK gpu TIMEOUT 3600)
+      LABELS "gpu;model" RESOURCE_LOCK gpu SKIP_RETURN_CODE 77 TIMEOUT 3600)
   endif()
   # image input on the full model: colours and text of images, prompt caches with images, an image over several
   # prefill chunks (~22 GB of GPU memory)
@@ -79,3 +80,8 @@ if(TARGET ingine_model)
 else()
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)
 endif()
+
+ingine_add_test(NAME model_validate_case_filter
+                SOURCES test_validate_case_filter.cpp
+                LIBS nlohmann_json::nlohmann_json)
+target_include_directories(model_validate_case_filter PRIVATE ${PROJECT_SOURCE_DIR}/apps/validate)

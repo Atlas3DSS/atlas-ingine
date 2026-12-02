@@ -342,6 +342,24 @@ void test_models_and_health() {
         h["supported_kv_cache_modes"] == Json::array({"per_pass", "last_full"}) &&
         h["kv_cache_mode_mutable"] == false && h["warm_start"] == false && h["warm_start_tokens"] == 0 &&
         h["waiting"] == 0 && h["running"] == false && h["max_queue"] == 4);
+  // Default FakeGenerator leaves runtime hardware/model identity unset so --fake stays unbound.
+  CHECK(!m.contains("backend") && !m.contains("selected_device_arch") && !m.contains("content_sha256"));
+  CHECK(!h.contains("backend") && !h.contains("selected_device_arch") && !h.contains("content_sha256"));
+  {
+    const std::string fake_sha(64, 'a');
+    FakeGenerator fg_id(g_fmt->tokenizer(), "inkling-id", 1 << 20);
+    fg_id.set_runtime_identity("hip", "gfx1151", fake_sha);
+    ChatServer srv_id(fg_id, *g_fmt);
+    CHECK(srv_id.bind("127.0.0.1", 0));
+    srv_id.start();
+    Json hid = health(srv_id.port());
+    Json mid = Json::parse(request(srv_id.port(), "GET", "/v1/models").body)["data"][0];
+    Json mid_single = Json::parse(request(srv_id.port(), "GET", "/v1/models/inkling-id").body);
+    srv_id.stop();
+    CHECK(hid["backend"] == "hip" && hid["selected_device_arch"] == "gfx1151" && hid["content_sha256"] == fake_sha);
+    CHECK(mid["backend"] == "hip" && mid["selected_device_arch"] == "gfx1151" && mid["content_sha256"] == fake_sha);
+    CHECK(mid_single == mid);
+  }
   CHECK(request(s->port(), "GET", "/health/").status == 200);
   Response nope = request(s->port(), "GET", "/nope");
   CHECK(nope.status == 404 && Json::parse(nope.body)["error"]["type"] == "not_found_error");

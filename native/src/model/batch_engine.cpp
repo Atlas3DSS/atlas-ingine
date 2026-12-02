@@ -6,6 +6,7 @@
 #include "core/act.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/hal.h"
 #include "core/host_memory.h"
 #include "core/ops.h"
 #include "core/safetensors.h"
@@ -1325,6 +1326,9 @@ class BatchGenerator final : public Generator {
   bool supports_images() const override { return vision_ != nullptr; }
   int max_batch_size() const override { return options_.max_batch; }
   bool supports_batched_spec() const override { return drafter_ != nullptr; }
+  std::string backend_name() const override { return backend_name_; }
+  std::string device_arch() const override { return device_arch_; }
+  std::optional<std::string> content_sha256() const override { return content_sha256_; }
   PrefixCacheStats cache_stats() const override {
     std::lock_guard<std::mutex> lock(mutex_);
     return prefix_cache_.stats();
@@ -2523,6 +2527,14 @@ class BatchGenerator final : public Generator {
       std::memcpy(id_buf.data() + 32, abl_h.data(), 32);
     }
     model_sha256_ = sha256_bytes(id_buf.data(), id_buf.size());
+    {
+      int active_dev = 0;
+      CUDA_CHECK(cudaGetDevice(&active_dev));
+      const hal::DeviceCaps dev_caps = hal::query_device_caps(active_dev);
+      backend_name_ = hal::backend_name(dev_caps.backend);
+      device_arch_ = dev_caps.arch_name;
+      content_sha256_ = compute_runtime_content_sha256(weights_.content_sha256, options_.ablation, ablation_.active);
+    }
     enforce_lease_now("weights+prefiller");
 
     // Size and allocate BatchDrafter BEFORE BatchStatePool page reservation so VRAM headroom is exact.
@@ -2699,6 +2711,9 @@ class BatchGenerator final : public Generator {
   Weights weights_;
   Ablation ablation_;
   std::array<std::uint8_t, 32> model_sha256_{};
+  std::string backend_name_;
+  std::string device_arch_;
+  std::optional<std::string> content_sha256_;
   int prefill_chunk_ = 3072;
   int max_verify_width_ = 1;
   std::size_t free_at_entry_ = 0;

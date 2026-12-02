@@ -1288,6 +1288,19 @@ int main(int argc, char** argv) {
                                               : std::string("off"),
              generator->has_platos_key() ? fmt::format("on(out_dim={})", generator->platos_key_out_dim())
                                          : std::string("off"));
+    {
+      std::string id_line;
+      if (!generator->backend_name().empty()) id_line += "backend=" + generator->backend_name();
+      if (!generator->device_arch().empty()) {
+        if (!id_line.empty()) id_line += " ";
+        id_line += "selected_device_arch=" + generator->device_arch();
+      }
+      if (const auto sha = generator->content_sha256(); sha.has_value() && !sha->empty()) {
+        if (!id_line.empty()) id_line += " ";
+        id_line += "content_sha256=" + *sha;
+      }
+      if (!id_line.empty()) log.info("runtime identity: {}", id_line);
+    }
     bool listened = true;
     std::thread listener([&] {
       listened = server.listen();

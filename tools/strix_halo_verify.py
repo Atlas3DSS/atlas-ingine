@@ -63,6 +63,61 @@ STRIX_HALO_TARGET_FLOOR: tuple[MetricRule, ...] = (
     MetricRule("cold_34k_s", "Cold Load + 34K Run", "s", "<", 19.0),
 )
 
+
+@dataclass(frozen=True)
+class ModelFloorSpec:
+    canonical_id: str
+    display_name: str
+    rules: tuple[MetricRule, ...] | None  # None => no owner-pinned floor exists yet (record-only baseline)
+    source_note: str
+
+
+MODEL_FLOOR_SPECS: dict[str, ModelFloorSpec] = {
+    "qwen3.8-flash-next": ModelFloorSpec(
+        canonical_id="qwen3.8-flash-next",
+        display_name="Qwen3.8-Flash-Next",
+        rules=STRIX_HALO_TARGET_FLOOR,
+        source_note=(
+            "Owner-pinned minimum target floor for Qwen3.8-Flash-Next on AMD Strix Halo gfx1151 "
+            "(peonist-ai/halogen-flash-server 0.20.7 numbers only; proprietary Peonist EULA — strict zero code reuse)."
+        ),
+    ),
+    "inkling-2-mini": ModelFloorSpec(
+        canonical_id="inkling-2-mini",
+        display_name="Inkling-2-Mini",
+        rules=None,
+        source_note=(
+            "No Strix Halo performance floor is pinned for Inkling-2-Mini (separate from the pinned "
+            "Qwen3.8-Flash-Next floor); measured metrics are recorded without PASS/FAIL floor grading."
+        ),
+    ),
+}
+
+DEFAULT_FLOOR_MODEL = "qwen3.8-flash-next"
+
+
+def canonicalize_floor_model(model_id: str | None) -> str | None:
+    """Map a served model identifier to its canonical floor-registry key, or None if unrecognized."""
+    if not isinstance(model_id, str):
+        return None
+    raw = model_id.strip().lower()
+    if not raw:
+        return None
+    # Strip optional org/path prefix (e.g. satellitedown/Inkling-2-Mini-abliterated-ingine).
+    base = raw.rsplit("/", 1)[-1]
+    compact = re.sub(r"[^a-z0-9]+", "-", base).strip("-")
+    if not compact:
+        return None
+    if compact in ("qwen3-8-flash-next", "qwen38-flash-next", "qwen4exp") or (
+        "qwen3-8-flash-next" in compact or "qwen38-flash-next" in compact or compact.startswith("qwen4exp-")
+    ):
+        return "qwen3.8-flash-next"
+    if compact in ("inkling-2-mini", "inkling2-mini", "inkling2") or (
+        "inkling-2-mini" in compact or "inkling2-mini" in compact
+    ):
+        return "inkling-2-mini"
+    return None
+
 DECODE_PROMPTS: dict[str, list[dict[str, str]]] = {
     "code": [
         {
@@ -285,9 +340,62 @@ def collect_model_provenance(model_dir: Path | None, hash_packs: bool = False) -
     }
 
 
+def read_drm_gpu_meminfo() -> list[dict[str, Any]]:
+    """Read AMDGPU VRAM/GTT sysfs counters when available (works even without rocm-smi CLI)."""
+    cards: list[dict[str, Any]] = []
+    drm_root = Path("/sys/class/drm")
+    if not drm_root.exists():
+        return cards
+    for card in sorted(drm_root.glob("card[0-9]*")):
+        if "-" in card.name:
+            continue
+        dev = card / "device"
+        fields = ("mem_info_vram_total", "mem_info_vram_used", "mem_info_gtt_total", "mem_info_gtt_used")
+        row: dict[str, Any] = {"card": card.name}
+        found = False
+        for fn in fields:
+            fp = dev / fn
+            if fp.exists():
+                try:
+                    row[fn] = int(fp.read_text(encoding="utf-8", errors="replace").strip())
+                    found = True
+                except (OSError, ValueError):
+                    pass
+        if found:
+            cards.append(row)
+    return cards
+
+
+def build_preflight_memory_warnings(meminfo: dict[str, int], gpu_mem: list[dict[str, Any]]) -> list[str]:
+    warnings: list[str] = []
+    gib = float(1 << 30)
+    avail = meminfo.get("MemAvailable")
+    if isinstance(avail, int) and avail < (40 << 30):
+        warnings.append(
+            f"Low host/unified MemAvailable ({avail / gib:.1f} GiB < 40.0 GiB); "
+            "stop background GPU/LLM services before running full model tests or benchmarks."
+        )
+    for card in gpu_mem:
+        vram_used = card.get("mem_info_vram_used")
+        gtt_used = card.get("mem_info_gtt_used")
+        used_max = max(v for v in (vram_used, gtt_used) if isinstance(v, int)) if any(
+            isinstance(v, int) for v in (vram_used, gtt_used)
+        ) else 0
+        if used_max > (16 << 30):
+            warnings.append(
+                f"{card.get('card', 'gpu')} already has {used_max / gib:.1f} GiB GPU/GTT memory in use; "
+                "model tests may hit hipErrorOutOfMemory under contention."
+            )
+    return warnings
+
+
 def run_preflight(repo_root: Path, model_dir: Path | None, require_gfx1151: bool, hash_packs: bool) -> dict[str, Any]:
+    if model_dir is not None:
+        model_dir = model_dir.expanduser()
     meminfo_path = Path("/proc/meminfo")
     meminfo = parse_meminfo_bytes(meminfo_path.read_text(encoding="utf-8", errors="replace")) if meminfo_path.exists() else {}
+    gpu_mem = read_drm_gpu_meminfo()
+    warnings = build_preflight_memory_warnings(meminfo, gpu_mem)
 
     cpu_model = platform.processor()
     cpuinfo_path = Path("/proc/cpuinfo")
@@ -317,6 +425,8 @@ def run_preflight(repo_root: Path, model_dir: Path | None, require_gfx1151: bool
         "cpu_model": cpu_model,
         "cpu_count": os.cpu_count(),
         "memory_bytes": meminfo,
+        "gpu_memory_sysfs": gpu_mem,
+        "warnings": warnings,
         "rocm": {
             "rocminfo_rc": rocminfo.get("returncode"),
             "gfx_targets": gfx_targets,
@@ -357,6 +467,12 @@ def resolve_preset_build_dir(native_dir: Path, preset: str) -> Path:
     return native_dir / f"build-{preset}"
 
 
+_CUDA_SONAME_RE = re.compile(
+    r"\blib(?:cuda|cudart|cublas|cublaslt|nvrtc|nccl|cufft|cusparse|cusolver|cudnn|nvtx)(?:[._0-9-]*\.so\b|\b)",
+    re.IGNORECASE,
+)
+
+
 def parse_ctest_summary(output: str) -> dict[str, Any]:
     passed = 0
     failed = 0
@@ -364,7 +480,9 @@ def parse_ctest_summary(output: str) -> dict[str, Any]:
     tests: list[dict[str, str]] = []
     for line in output.splitlines():
         m = re.search(
-            r"Test\s+#\d+:\s+(\S+)\s+\.+\s*(\*\*\*Skipped|Passed|\*\*\*Failed|\*\*\*Not Run|\*\*\*Timeout|\*\*\*Exception)",
+            r"Test\s+#\d+:\s+(\S+)\s+\.+\s*"
+            r"(\*\*\*Skipped|Passed|\*\*\*Failed|\*\*\*Not Run|\*\*\*Timeout|\*\*\*Exception(?::\s*[^\s]+)?|"
+            r"Subprocess aborted|Subprocess killed)",
             line,
         )
         if m:
@@ -385,6 +503,11 @@ def parse_ctest_summary(output: str) -> dict[str, Any]:
     }
 
 
+def is_cuda_ldd_line(line: str) -> bool:
+    """Match actual CUDA/NVIDIA shared-library linkage without false-matching ICU (libicudata.so)."""
+    return bool(_CUDA_SONAME_RE.search(line))
+
+
 def check_zero_cuda_linkage(binaries: list[Path]) -> dict[str, Any]:
     checked: list[dict[str, Any]] = []
     clean = True
@@ -396,7 +519,7 @@ def check_zero_cuda_linkage(binaries: list[Path]) -> dict[str, Any]:
             checked.append({"binary": str(b), "status": "ldd_unavailable", "cuda_libs": []})
             continue
         res = run_capture([ldd_bin, str(b)])
-        cuda_hits = [ln.strip() for ln in res.get("stdout", "").splitlines() if "cuda" in ln.lower() or "cublas" in ln.lower()]
+        cuda_hits = [ln.strip() for ln in res.get("stdout", "").splitlines() if is_cuda_ldd_line(ln)]
         if cuda_hits:
             clean = False
         checked.append({"binary": str(b), "returncode": res.get("returncode"), "cuda_libs": cuda_hits})
@@ -410,13 +533,15 @@ def run_build_and_test(
     ctest_regex: str | None,
     model_dir: Path | None,
     extra_cmake_args: list[str],
+    ctest_timeout_s: float = 7200.0,
 ) -> dict[str, Any]:
     native_dir = repo_root / "native"
     build_dir = resolve_preset_build_dir(native_dir, preset)
+    resolved_model_dir = model_dir.expanduser().resolve() if model_dir is not None else None
 
     cfg_cmd = ["cmake", "--preset", preset]
-    if model_dir is not None:
-        cfg_cmd.append(f"-DINGINE_TEST_MODEL_DIR={model_dir}")
+    if resolved_model_dir is not None:
+        cfg_cmd.append(f"-DINGINE_TEST_MODEL_DIR:PATH={resolved_model_dir}")
     cfg_cmd.extend(extra_cmake_args)
 
     t0 = time.monotonic()
@@ -447,10 +572,27 @@ def run_build_and_test(
     if ctest_regex:
         ctest_cmd.extend(["-R", ctest_regex])
     env = os.environ.copy()
-    if model_dir is not None:
-        env["INGINE_MODEL_DIR"] = str(model_dir)
-    proc = subprocess.run(ctest_cmd, cwd=str(native_dir), env=env, capture_output=True, text=True, timeout=1800.0, check=False)
-    ctest_out = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
+    if resolved_model_dir is not None:
+        env["INGINE_MODEL_DIR"] = str(resolved_model_dir)
+    ctest_timed_out = False
+    try:
+        proc = subprocess.run(
+            ctest_cmd,
+            cwd=str(native_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=ctest_timeout_s,
+            check=False,
+        )
+        ctest_rc: int | None = proc.returncode
+        ctest_out = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
+    except subprocess.TimeoutExpired as exc:
+        ctest_timed_out = True
+        ctest_rc = None
+        out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        ctest_out = out_s + ("\n" + err_s if err_s else "") + f"\n[ctest timed out after {ctest_timeout_s}s]\n"
     summary = parse_ctest_summary(ctest_out)
 
     serve_bin = build_dir / "apps" / "serve" / "ingine-serve"
@@ -462,14 +604,15 @@ def run_build_and_test(
         cuda_ok = True
 
     return {
-        "ok": proc.returncode == 0 and cuda_ok,
-        "stage": "complete",
+        "ok": (not ctest_timed_out) and ctest_rc == 0 and cuda_ok,
+        "stage": "ctest_timeout" if ctest_timed_out else "complete",
         "preset": preset,
         "build_dir": str(build_dir),
         "serve_bin": str(serve_bin) if serve_bin.exists() else None,
         "pack_bin": str(pack_bin) if pack_bin.exists() else None,
         "elapsed_s": round(time.monotonic() - t0, 3),
-        "ctest_returncode": proc.returncode,
+        "ctest_timeout_s": ctest_timeout_s,
+        "ctest_returncode": ctest_rc,
         "ctest_summary": summary,
         "ctest_tail": ctest_out[-4000:],
         "zero_cuda_audit": cuda_audit,
@@ -498,6 +641,7 @@ def sse_chat_completion(
     max_completion_tokens: int,
     temperature: float = 0.0,
     timeout_s: float = 600.0,
+    extra_body: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(base_url)
     scheme = parsed.scheme or "http"
@@ -506,25 +650,27 @@ def sse_chat_completion(
     prefix = parsed.path.rstrip("/")
     path = f"{prefix}/v1/chat/completions"
 
-    payload = json.dumps(
-        {
-            "model": model_id,
-            "messages": messages,
-            "temperature": temperature,
-            "max_completion_tokens": max_completion_tokens,
-            "stream": True,
-            "stream_options": {"include_usage": True},
-        }
-    ).encode("utf-8")
+    req_obj: dict[str, Any] = {
+        "model": model_id,
+        "messages": messages,
+        "temperature": temperature,
+        "max_completion_tokens": max_completion_tokens,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if extra_body:
+        req_obj.update(extra_body)
+    payload = json.dumps(req_obj).encode("utf-8")
 
     conn_cls = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     conn = conn_cls(host, port, timeout=timeout_s)
     t_start = time.monotonic()
     first_token_t: float | None = None
-    first_chunk_t: float | None = None
     chunks_seen = 0
     text_parts: list[str] = []
     usage: dict[str, Any] = {}
+    finish_reason: str | None = None
+    response_headers: dict[str, str] = {}
 
     try:
         conn.request(
@@ -534,6 +680,7 @@ def sse_chat_completion(
             headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
         )
         resp = conn.getresponse()
+        response_headers = {k.lower(): v for k, v in resp.getheaders()}
         if resp.status != 200:
             body = resp.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"POST {path} failed with HTTP {resp.status}: {body[:500]}")
@@ -549,8 +696,6 @@ def sse_chat_completion(
             if data_str == "[DONE]":
                 break
             now = time.monotonic()
-            if first_chunk_t is None:
-                first_chunk_t = now
             obj = json.loads(data_str)
             chunks_seen += 1
             if isinstance(obj.get("usage"), dict):
@@ -562,6 +707,8 @@ def sse_chat_completion(
                 has_tool = bool(delta.get("tool_calls"))
                 if (piece or has_tool) and first_token_t is None:
                     first_token_t = now
+                if choices[0].get("finish_reason") is not None:
+                    finish_reason = str(choices[0].get("finish_reason"))
                 if isinstance(piece, str) and piece:
                     text_parts.append(piece)
         t_end = time.monotonic()
@@ -569,7 +716,10 @@ def sse_chat_completion(
         conn.close()
 
     if first_token_t is None:
-        first_token_t = first_chunk_t if first_chunk_t is not None else t_end
+        # Never fall back to the pre-prefill SSE role/metadata chunk ({"role": "assistant", "content": ""});
+        # when max_completion_tokens=1 emits no visible text/tool chunk (e.g. control token <think>),
+        # time TTFT/prefill to the end of the request (total_s).
+        first_token_t = t_end
 
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
@@ -582,9 +732,9 @@ def sse_chat_completion(
     if completion_tokens > 1 and (t_end - first_token_t) > 0.0:
         decode_s = t_end - first_token_t
         decode_tok_s = (completion_tokens - 1) / decode_s
-    elif completion_tokens >= 1 and total_s > 0.0:
-        decode_s = total_s
-        decode_tok_s = completion_tokens / decode_s
+    elif completion_tokens == 1:
+        decode_s = max(0.0, t_end - first_token_t)
+        decode_tok_s = 0.0
     else:
         decode_s = 0.0
         decode_tok_s = 0.0
@@ -598,6 +748,8 @@ def sse_chat_completion(
         "uncached_prompt_tokens": uncached_prompt,
         "completion_tokens": completion_tokens,
         "chunks_seen": chunks_seen,
+        "finish_reason": finish_reason,
+        "kv_mode": response_headers.get("x-ingine-kv-mode"),
         "ttft_s": ttft_s,
         "decode_s": decode_s,
         "total_s": total_s,
@@ -958,6 +1110,92 @@ def find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
+def _has_cli_flag(args: list[str], flag: str) -> bool:
+    prefix = flag + "="
+    return any(a == flag or a.startswith(prefix) for a in args)
+
+
+def _get_cli_option(args: list[str], flag: str) -> str | None:
+    prefix = flag + "="
+    for i, a in enumerate(args):
+        if a == flag and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith(prefix):
+            return a[len(prefix) :]
+    return None
+
+
+def _parse_int_opt(val: str | None) -> int | None:
+    if val is None:
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        return None
+
+
+def parse_serve_cli_flags(args: list[str]) -> dict[str, Any]:
+    """Extract key ingine-serve performance/runtime flags from an explicit argv list."""
+    dflash2_dir = _get_cli_option(args, "--dflash2-dir")
+    spec_flag = _has_cli_flag(args, "--spec") or bool(dflash2_dir)
+    dense_fp8_flag = _has_cli_flag(args, "--dense-fp8")
+    kv_fp8_flag = _has_cli_flag(args, "--kv-fp8") or _has_cli_flag(args, "--kv-fp4v")
+    kv_q4_flag = _has_cli_flag(args, "--kv-q4")
+    max_ctx_val = _parse_int_opt(_get_cli_option(args, "--max-ctx"))
+    return {
+        "spec": spec_flag,
+        "dense_fp8": dense_fp8_flag,
+        "kv_fp8": kv_fp8_flag,
+        "kv_q4": kv_q4_flag,
+        "max_ctx": max_ctx_val,
+        "effective_max_ctx": max_ctx_val if max_ctx_val is not None else 65536,
+        "park_host_mb": _parse_int_opt(_get_cli_option(args, "--park-host-mb")),
+        "elastic_q_tail": _parse_int_opt(_get_cli_option(args, "--elastic-q-tail")),
+        "strict_dense": _has_cli_flag(args, "--strict-dense"),
+        "max_batch": _parse_int_opt(_get_cli_option(args, "--max-batch")),
+        "dflash2_dir": dflash2_dir,
+        "ablation": _get_cli_option(args, "--ablation"),
+    }
+
+
+def merge_serve_cli_flags(
+    extra_args: list[str],
+    *,
+    spec: bool = False,
+    dense_fp8: bool = False,
+    kv_fp8: bool = False,
+    max_ctx: int | None = None,
+) -> list[str]:
+    out = list(extra_args)
+    if spec and not _has_cli_flag(out, "--spec"):
+        out.append("--spec")
+    if dense_fp8 and not _has_cli_flag(out, "--dense-fp8"):
+        out.append("--dense-fp8")
+    if kv_fp8 and not _has_cli_flag(out, "--kv-fp8"):
+        out.append("--kv-fp8")
+    if max_ctx is not None and not _has_cli_flag(out, "--max-ctx"):
+        out.extend(["--max-ctx", str(int(max_ctx))])
+    return out
+
+
+def resolve_serve_args_with_max_ctx(
+    extra_args: list[str],
+    target_lengths: list[int],
+    fake_smoke: bool,
+) -> list[str]:
+    """Ensure managed ingine-serve starts with --max-ctx covering all requested prompt lengths + margin."""
+    out = list(extra_args)
+    if fake_smoke or _has_cli_flag(out, "--max-ctx"):
+        return out
+    max_len = max((int(x) for x in target_lengths if x and int(x) > 0), default=0)
+    # Prompts are generated with ~1.02x word margin plus system/turn-2 overhead and completion tokens.
+    needed = int(max_len * 1.06) + 4096
+    if needed > 65536:
+        rounded = ((needed + 4095) // 4096) * 4096
+        out.extend(["--max-ctx", str(rounded)])
+    return out
+
+
 def launch_serve_process(
     serve_bin: Path,
     model_dir: Path,
@@ -968,7 +1206,7 @@ def launch_serve_process(
     cmd = [
         str(serve_bin),
         "--model-dir",
-        str(model_dir),
+        str(model_dir.expanduser().resolve()),
         "--host",
         "127.0.0.1",
         "--port",
@@ -978,6 +1216,7 @@ def launch_serve_process(
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     proc._ingine_log_capture = _attach_process_log_capture(proc)  # type: ignore[attr-defined]
+    proc._ingine_cmd = list(cmd)  # type: ignore[attr-defined]
     return proc
 
 
@@ -1056,7 +1295,14 @@ def _compute_prefill_tok_s(run: dict[str, Any]) -> float | None:
     ttft_s = run.get("ttft_s")
     if cached != 0 or uncached <= 0 or not isinstance(ttft_s, (int, float)) or ttft_s <= 0.0:
         return None
-    return round(uncached / float(ttft_s), 3)
+    eff_ttft = float(ttft_s)
+    comp_toks = int(run.get("completion_tokens") or 0)
+    total_s = run.get("total_s")
+    if comp_toks == 1 and isinstance(total_s, (int, float)) and float(total_s) > eff_ttft:
+        # A 1-token prefill probe has no post-TTFT decode phase; guard against legacy dumps where
+        # a pre-prefill SSE role chunk was recorded as ttft_s.
+        eff_ttft = float(total_s)
+    return round(uncached / eff_ttft, 3)
 
 
 def extract_verified_metrics(bench: dict[str, Any]) -> tuple[dict[str, float | None], dict[str, str]]:
@@ -1244,13 +1490,21 @@ def run_benchmark_suite(
     managed_proc: subprocess.Popen[str] | None = None
     active_url = base_url
     startup_ready_s: float | None = None
+    main_serve_args: list[str] = list(extra_serve_args)
+    main_serve_cmd: list[str] | None = None
+    cold_serve_args: list[str] = list(extra_serve_args)
+    cold_serve_cmd: list[str] | None = None
 
     if active_url is None:
         if serve_bin is None or model_dir is None:
             raise ValueError("Provide either --base-url or both --serve-bin and --model-dir")
         port = find_free_port()
         active_url = f"http://127.0.0.1:{port}"
-        managed_proc = launch_serve_process(serve_bin, model_dir, port, fake_smoke, extra_serve_args)
+        main_serve_args = resolve_serve_args_with_max_ctx(
+            extra_serve_args, [*prefill_lengths, *agent_lengths], fake_smoke
+        )
+        managed_proc = launch_serve_process(serve_bin, model_dir, port, fake_smoke, main_serve_args)
+        main_serve_cmd = list(getattr(managed_proc, "_ingine_cmd", []))
         startup_ready_s = wait_for_health(active_url, managed_proc, startup_timeout_s)
     else:
         wait_for_health(active_url, None, min(startup_timeout_s, 30.0))
@@ -1338,7 +1592,7 @@ def run_benchmark_suite(
     cold_run: dict[str, Any]
     cold_runtime_info: dict[str, Any] | None = None
     cold_logs = ""
-    if base_url is None and serve_bin is not None and model_dir is not None:
+    if base_url is None and serve_bin is not None and model_dir is not None and cold_tokens > 0:
         cold_port = find_free_port()
         cold_url = f"http://127.0.0.1:{cold_port}"
         cold_nonce = uuid.uuid4().hex[:12]
@@ -1348,8 +1602,10 @@ def run_benchmark_suite(
             {"role": "system", "content": "You are a concise assistant."},
             {"role": "user", "content": cold_text + "\nSummarize in one sentence."},
         ]
+        cold_serve_args = resolve_serve_args_with_max_ctx(extra_serve_args, [cold_tokens], fake_smoke)
         cold_t0 = time.monotonic()
-        cold_proc = launch_serve_process(serve_bin, model_dir, cold_port, fake_smoke, extra_serve_args)
+        cold_proc = launch_serve_process(serve_bin, model_dir, cold_port, fake_smoke, cold_serve_args)
+        cold_serve_cmd = list(getattr(cold_proc, "_ingine_cmd", []))
         try:
             cold_ready_s = wait_for_health(cold_url, cold_proc, startup_timeout_s)
             cold_runtime_info = detect_server_runtime_info(cold_url, model_id_override)
@@ -1375,7 +1631,7 @@ def run_benchmark_suite(
     else:
         cold_run = {
             "measured": False,
-            "reason": "UNMEASURED_EXTERNAL_SERVER",
+            "reason": "SKIPPED_BY_CONFIG" if (base_url is None and cold_tokens <= 0) else "UNMEASURED_EXTERNAL_SERVER",
             "cold_total_s": None,
         }
 
@@ -1485,6 +1741,16 @@ def run_benchmark_suite(
         "fake_smoke": fake_smoke,
         "server_origin": server_origin,
         "model_id": model_id,
+        "serve_config": {
+            "serve_bin": str(serve_bin) if serve_bin is not None else None,
+            "main_cmd": main_serve_cmd,
+            "cold_cmd": cold_serve_cmd,
+            "extra_serve_args": list(extra_serve_args),
+            "effective_main_args": list(main_serve_args),
+            "effective_cold_args": list(cold_serve_args) if cold_serve_cmd is not None else [],
+            "flags": parse_serve_cli_flags(main_serve_args),
+            "cold_flags": parse_serve_cli_flags(cold_serve_args) if cold_serve_cmd is not None else None,
+        },
         "accelerator": {
             "backend": resolved_backend,
             "selected_device_arch": resolved_arch,
@@ -1531,6 +1797,7 @@ def score_report(
     expected_model_sha256: str | None = None,
     expected_backend: str | None = None,
     expected_device_arch: str | None = None,
+    floor_model: str = DEFAULT_FLOOR_MODEL,
 ) -> dict[str, Any]:
     preflight = report.get("preflight") or {}
     bench = report.get("bench") or {}
@@ -1560,6 +1827,34 @@ def score_report(
     )
 
     model_ident = bench.get("model_identity") if isinstance(bench.get("model_identity"), dict) else {}
+    served_model_id_raw = bench.get("model_id") or model_ident.get("model_id")
+    served_model_id = str(served_model_id_raw).strip() if isinstance(served_model_id_raw, str) and served_model_id_raw.strip() else None
+    served_model_family = canonicalize_floor_model(served_model_id)
+
+    req_floor = str(floor_model or DEFAULT_FLOOR_MODEL).strip().lower()
+    if req_floor == "auto":
+        resolved_floor_key = served_model_family if served_model_family in MODEL_FLOOR_SPECS else DEFAULT_FLOOR_MODEL
+    else:
+        resolved_floor_key = canonicalize_floor_model(req_floor) or req_floor
+        if resolved_floor_key not in MODEL_FLOOR_SPECS:
+            raise ValueError(
+                f"Unknown floor_model '{floor_model}'; expected one of: auto, {', '.join(MODEL_FLOOR_SPECS)}"
+            )
+    floor_spec = MODEL_FLOOR_SPECS[resolved_floor_key]
+    floor_model_matched = served_model_family == floor_spec.canonical_id
+    floor_refusal_reason: str | None = None
+    if (not fake_smoke) and is_live_engine and (not floor_model_matched):
+        hint = (
+            " Pass --floor-model inkling-2-mini to emit an ungraded Inkling-2-Mini baseline scorecard."
+            if served_model_family == "inkling-2-mini"
+            else " Provide a report from the model pinned for this floor."
+        )
+        floor_refusal_reason = (
+            f"Refused to score served model '{served_model_id or 'unknown'}' "
+            f"(family='{served_model_family or 'unknown'}') against floor pinned for "
+            f"'{floor_spec.display_name}'.{hint}"
+        )
+
     model_source = _canonical_source([str(model_ident.get("source") or "missing")])
     model_conflict = bool(model_ident.get("conflict", False)) or (model_source == "conflict")
     model_entry_matched = model_ident.get("model_entry_matched")
@@ -1590,34 +1885,58 @@ def score_report(
     passed_count = 0
     failed_count = 0
     unmeasured_count = 0
+    recorded_count = 0
+    refused_count = 0
 
     for rule in STRIX_HALO_TARGET_FLOOR:
         val = verified_metrics.get(rule.key)
         note = eligibility_notes.get(rule.key, "")
+        target_str = f"{rule.op} {rule.threshold}" if floor_spec.rules is not None else f"unpinned ({floor_spec.display_name})"
         if fake_smoke:
             status = "UNMEASURED_FAKE"
             note = "fake smoke mode" + (f"; {note}" if note else "")
+            unmeasured_count += 1
+        elif floor_refusal_reason is not None:
+            status = "REFUSED_MODEL_MISMATCH"
+            note = f"floor pinned for {floor_spec.display_name}, served {served_model_id or 'unknown'}" + (
+                f"; {note}" if note else ""
+            )
+            refused_count += 1
+            unmeasured_count += 1
+        elif floor_spec.rules is None:
+            if val is not None:
+                status = "RECORDED"
+                recorded_count += 1
+            else:
+                status = "UNMEASURED"
+                unmeasured_count += 1
         else:
             status = evaluate_metric(rule, val)
-        if status == "PASS":
-            passed_count += 1
-        elif status == "FAIL":
-            failed_count += 1
-        else:
-            unmeasured_count += 1
+            if status == "PASS":
+                passed_count += 1
+            elif status == "FAIL":
+                failed_count += 1
+            else:
+                unmeasured_count += 1
         rows.append(
             {
                 "key": rule.key,
                 "label": rule.label,
                 "unit": rule.unit,
-                "target": f"{rule.op} {rule.threshold}",
+                "target": target_str,
                 "measured": val,
                 "status": status,
                 "note": note,
             }
         )
 
-    all_metrics_pass = (not fake_smoke) and (passed_count == len(STRIX_HALO_TARGET_FLOOR))
+    has_pinned_floor = floor_spec.rules is not None
+    all_metrics_pass = (
+        (not fake_smoke)
+        and floor_model_matched
+        and has_pinned_floor
+        and (passed_count == len(STRIX_HALO_TARGET_FLOOR))
+    )
     hardware_verified = (
         is_live_engine
         and all_metrics_pass
@@ -1630,6 +1949,10 @@ def score_report(
         verdict = "UNMEASURED_FAKE_MODE"
     elif not is_live_engine:
         verdict = "UNMEASURED_NON_LIVE_MODE"
+    elif floor_refusal_reason is not None:
+        verdict = "REFUSED_MODEL_FLOOR_MISMATCH"
+    elif not has_pinned_floor:
+        verdict = "UNSCORED_NO_PINNED_FLOOR"
     elif unmeasured_count > 0:
         verdict = "INCOMPLETE_UNMEASURED"
     elif not all_metrics_pass:
@@ -1653,6 +1976,14 @@ def score_report(
         "verdict": verdict,
         "hardware_verified": hardware_verified,
         "all_metrics_pass": all_metrics_pass,
+        "floor_model": floor_spec.canonical_id,
+        "floor_model_display": floor_spec.display_name,
+        "floor_pinned": has_pinned_floor,
+        "floor_source_note": floor_spec.source_note,
+        "served_model_id": served_model_id,
+        "served_model_family": served_model_family,
+        "floor_model_matched": floor_model_matched,
+        "floor_refusal_reason": floor_refusal_reason,
         "gfx1151_detected": gfx1151,
         "selected_backend": selected_backend,
         "selected_device_arch": selected_arch,
@@ -1671,6 +2002,8 @@ def score_report(
         "mode": mode,
         "passed": passed_count,
         "failed": failed_count,
+        "recorded": recorded_count,
+        "refused": refused_count,
         "unmeasured": unmeasured_count,
         "total": len(STRIX_HALO_TARGET_FLOOR),
         "rows": rows,
@@ -1681,16 +2014,27 @@ def render_scorecard_markdown(report: dict[str, Any], score: dict[str, Any]) -> 
     preflight = report.get("preflight") or {}
     rocm = preflight.get("rocm") or {}
     bt = report.get("build_test") or {}
+    bench = report.get("bench") or {}
+    serve_cfg = bench.get("serve_config") if isinstance(bench.get("serve_config"), dict) else {}
+    serve_flags = serve_cfg.get("flags") if isinstance(serve_cfg.get("flags"), dict) else {}
     lines = [
         "# AMD Strix Halo (`gfx1151`) Verification Scorecard (`#835` / `#859`)",
         "",
         f"- **Verdict:** `{score['verdict']}` (`hardware_verified={score['hardware_verified']}`, `mode={score['mode']}`)",
+        f"- **Served Model / Floor Profile:** `served={score.get('served_model_id')}` (`family={score.get('served_model_family')}`), `floor={score.get('floor_model_display')}` (`matched={score.get('floor_model_matched')}`, `pinned={score.get('floor_pinned')}`)",
         f"- **Host / Kernel:** `{preflight.get('hostname')}` / `{preflight.get('kernel')}`",
         f"- **ROCm Targets:** `{rocm.get('gfx_targets')}` (`gfx1151_detected={rocm.get('gfx1151_detected')}`)",
         f"- **Selected Accelerator:** `backend={score.get('selected_backend')}`, `arch={score.get('selected_device_arch')}` (`verified={score.get('selected_accelerator_verified')}`)",
         f"- **Model Pack SHA-256:** `observed={score.get('observed_model_sha256')}`, `expected={score.get('expected_model_sha256')}` (`verified={score.get('model_identity_verified')}`)",
         f"- **Git HEAD:** `{((preflight.get('git') or {}).get('head'))}` (dirty=`{((preflight.get('git') or {}).get('dirty'))}`)",
     ]
+    if serve_cfg:
+        eff_args = serve_cfg.get("effective_main_args") or []
+        lines.append(
+            f"- **Serve CLI Args:** `args={eff_args}` "
+            f"(`spec={serve_flags.get('spec')}`, `dense_fp8={serve_flags.get('dense_fp8')}`, "
+            f"`kv_fp8={serve_flags.get('kv_fp8')}`, `max_ctx={serve_flags.get('effective_max_ctx')}`)"
+        )
     if bt:
         cs = bt.get("ctest_summary") or {}
         lines.append(
@@ -1698,13 +2042,14 @@ def render_scorecard_markdown(report: dict[str, Any], score: dict[str, Any]) -> 
             f"(passed={cs.get('passed', 0)}, failed={cs.get('failed', 0)}, skipped={cs.get('skipped', 0)}, "
             f"zero_cuda_clean=`{((bt.get('zero_cuda_audit') or {}).get('zero_cuda_clean'))}`)"
         )
+    if score.get("floor_refusal_reason"):
+        lines.extend(["", f"> **Floor Refusal:** {score['floor_refusal_reason']}"])
     lines.extend(
         [
             "",
-            "> Target floor numbers are owner-pinned benchmarks to beat (`peonist-ai/halogen-flash-server 0.20.7`",
-            "> numbers only; proprietary Peonist EULA — strict zero code reuse).",
+            f"> {score.get('floor_source_note') or MODEL_FLOOR_SPECS[DEFAULT_FLOOR_MODEL].source_note}",
             "",
-            "| Metric | Owner Floor | Measured | Unit | Status | Notes |",
+            "| Metric | Target Floor | Measured | Unit | Status | Notes |",
             "|---|---|---|---|---|---|",
         ]
     )
@@ -1741,6 +2086,7 @@ def build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--preset", default="hip-strix-dev")
     bt.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4)))
     bt.add_argument("--ctest-regex", default=None)
+    bt.add_argument("--ctest-timeout", type=float, default=7200.0)
     bt.add_argument("--model-dir", type=Path, default=None)
     bt.add_argument("--extra-cmake-args", default="")
     bt.add_argument("--out", type=Path, default=None)
@@ -1751,6 +2097,10 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--model-dir", type=Path, default=None)
     bn.add_argument("--model-id", default=None)
     bn.add_argument("--fake-smoke", action="store_true", help="Launch ingine-serve --fake for harness smoke testing only.")
+    bn.add_argument("--spec", action="store_true", help="Pass --spec to managed ingine-serve.")
+    bn.add_argument("--dense-fp8", action="store_true", help="Pass --dense-fp8 to managed ingine-serve.")
+    bn.add_argument("--kv-fp8", action="store_true", help="Pass --kv-fp8 to managed ingine-serve.")
+    bn.add_argument("--max-ctx", type=int, default=None, help="Pass --max-ctx N to managed ingine-serve.")
     bn.add_argument("--extra-serve-args", default="")
     bn.add_argument("--decode-max-tokens", type=int, default=256)
     bn.add_argument("--prefill-lengths", default="8192,32768,131072")
@@ -1762,8 +2112,13 @@ def build_parser() -> argparse.ArgumentParser:
     bn.add_argument("--selected-backend", default=None)
     bn.add_argument("--out", type=Path, default=None)
 
-    sc = sub.add_parser("score", help="Score a saved verification report JSON against the Strix Halo floor.")
+    sc = sub.add_parser("score", help="Score a saved verification report JSON against a model-pinned Strix Halo floor.")
     sc.add_argument("report_json", type=Path)
+    sc.add_argument(
+        "--floor-model",
+        default=DEFAULT_FLOOR_MODEL,
+        help="Target floor profile: qwen3.8-flash-next (default, pinned Strix Halo floor), inkling-2-mini (unpinned baseline), or auto.",
+    )
     sc.add_argument("--expected-model-sha256", default=None)
     sc.add_argument("--selected-device-arch", default=None)
     sc.add_argument("--selected-backend", default=None)
@@ -1775,15 +2130,25 @@ def build_parser() -> argparse.ArgumentParser:
     al.add_argument("--preset", default="hip-strix-dev")
     al.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 4)))
     al.add_argument("--ctest-regex", default=None)
+    al.add_argument("--ctest-timeout", type=float, default=7200.0)
     al.add_argument("--extra-cmake-args", default="")
     al.add_argument("--model-dir", type=Path, required=True)
     al.add_argument("--model-id", default=None)
+    al.add_argument(
+        "--floor-model",
+        default=DEFAULT_FLOOR_MODEL,
+        help="Target floor profile: qwen3.8-flash-next (default, pinned Strix Halo floor), inkling-2-mini (unpinned baseline), or auto.",
+    )
     al.add_argument("--expected-model-sha256", default=None)
     al.add_argument("--selected-device-arch", default=None)
     al.add_argument("--selected-backend", default=None)
     al.add_argument("--require-gfx1151", action="store_true")
     al.add_argument("--hash-packs", action="store_true")
     al.add_argument("--fake-smoke", action="store_true")
+    al.add_argument("--spec", action="store_true", help="Pass --spec to managed ingine-serve.")
+    al.add_argument("--dense-fp8", action="store_true", help="Pass --dense-fp8 to managed ingine-serve.")
+    al.add_argument("--kv-fp8", action="store_true", help="Pass --kv-fp8 to managed ingine-serve.")
+    al.add_argument("--max-ctx", type=int, default=None, help="Pass --max-ctx N to managed ingine-serve.")
     al.add_argument("--extra-serve-args", default="")
     al.add_argument("--decode-max-tokens", type=int, default=256)
     al.add_argument("--prefill-lengths", default="8192,32768,131072")
@@ -1820,18 +2185,27 @@ def main(argv: list[str] | None = None) -> int:
             args.ctest_regex,
             args.model_dir,
             shlex.split(args.extra_cmake_args),
+            ctest_timeout_s=args.ctest_timeout,
         )
         write_json(args.out, res)
+        sys.stdout.flush()
         return 0 if res["ok"] else 2
 
     if args.command == "bench":
+        serve_args = merge_serve_cli_flags(
+            shlex.split(args.extra_serve_args),
+            spec=args.spec,
+            dense_fp8=args.dense_fp8,
+            kv_fp8=args.kv_fp8,
+            max_ctx=args.max_ctx,
+        )
         res = run_benchmark_suite(
             base_url=args.base_url,
             serve_bin=args.serve_bin,
             model_dir=args.model_dir,
             model_id_override=args.model_id,
             fake_smoke=args.fake_smoke,
-            extra_serve_args=shlex.split(args.extra_serve_args),
+            extra_serve_args=serve_args,
             decode_max_tokens=args.decode_max_tokens,
             prefill_lengths=parse_csv_ints(args.prefill_lengths),
             agent_lengths=parse_csv_ints(args.agent_lengths),
@@ -1851,6 +2225,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_model_sha256=args.expected_model_sha256,
             expected_backend=args.selected_backend,
             expected_device_arch=args.selected_device_arch,
+            floor_model=args.floor_model,
         )
         md = render_scorecard_markdown(report, score)
         if args.markdown_out is not None:
@@ -1863,6 +2238,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.allow_unmeasured and score["verdict"] in (
             "UNMEASURED_FAKE_MODE",
             "UNMEASURED_NON_LIVE_MODE",
+            "UNSCORED_NO_PINNED_FLOOR",
             "INCOMPLETE_UNMEASURED",
             "PASS_FLOOR_NON_GFX1151",
             "PASS_FLOOR_UNBOUND_IDENTITY",
@@ -1885,19 +2261,28 @@ def main(argv: list[str] | None = None) -> int:
             args.ctest_regex,
             args.model_dir,
             shlex.split(args.extra_cmake_args),
+            ctest_timeout_s=args.ctest_timeout,
         )
         report["build_test"] = bt
+        write_json(args.out_dir / "strix_halo_report.json", report)
+        sys.stdout.flush()
         if not bt["ok"] or not bt.get("serve_bin"):
-            write_json(args.out_dir / "strix_halo_report.json", report)
             return 2
 
+        serve_args = merge_serve_cli_flags(
+            shlex.split(args.extra_serve_args),
+            spec=args.spec,
+            dense_fp8=args.dense_fp8,
+            kv_fp8=args.kv_fp8,
+            max_ctx=args.max_ctx,
+        )
         bench = run_benchmark_suite(
             base_url=None,
             serve_bin=Path(bt["serve_bin"]),
             model_dir=args.model_dir,
             model_id_override=args.model_id,
             fake_smoke=args.fake_smoke,
-            extra_serve_args=shlex.split(args.extra_serve_args),
+            extra_serve_args=serve_args,
             decode_max_tokens=args.decode_max_tokens,
             prefill_lengths=parse_csv_ints(args.prefill_lengths),
             agent_lengths=parse_csv_ints(args.agent_lengths),
@@ -1913,6 +2298,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_model_sha256=args.expected_model_sha256,
             expected_backend=args.selected_backend,
             expected_device_arch=args.selected_device_arch,
+            floor_model=args.floor_model,
         )
         report["score"] = score
 
@@ -1925,6 +2311,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.allow_unmeasured and score["verdict"] in (
             "UNMEASURED_FAKE_MODE",
             "UNMEASURED_NON_LIVE_MODE",
+            "UNSCORED_NO_PINNED_FLOOR",
             "INCOMPLETE_UNMEASURED",
             "PASS_FLOOR_NON_GFX1151",
             "PASS_FLOOR_UNBOUND_IDENTITY",

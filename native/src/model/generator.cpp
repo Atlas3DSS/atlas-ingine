@@ -22,6 +22,7 @@
 #include "glm5/glm5_runtime_backend.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/hal.h"
 #include "core/host_memory.h"
 #include "core/ops.h"
 #include "ingine/model_backend.h"
@@ -426,6 +427,9 @@ class EngineGenerator final : public Generator {
   int loop_passes() const override { return options_.loop_passes; }
   LoopCdMode loopcd_mode() const override { return options_.loopcd_mode; }
   AttnRequantMode attn_requant_mode() const override { return options_.attn_requant; }
+  std::string backend_name() const override { return backend_name_; }
+  std::string device_arch() const override { return device_arch_; }
+  std::optional<std::string> content_sha256() const override { return content_sha256_; }
 
   std::string offload_summary() const override {
     std::string out;
@@ -517,6 +521,14 @@ class EngineGenerator final : public Generator {
     base_identity_.spec_enabled = (drafter_ != nullptr);
     if (has_verified_producer_) {
       disk_producer_sha_ = compute_disk_producer_sha256(base_identity_);
+    }
+    {
+      int active_dev = 0;
+      CUDA_CHECK(cudaGetDevice(&active_dev));
+      const hal::DeviceCaps dev_caps = hal::query_device_caps(active_dev);
+      backend_name_ = hal::backend_name(dev_caps.backend);
+      device_arch_ = dev_caps.arch_name;
+      content_sha256_ = compute_runtime_content_sha256(rt_.weights().content_sha256, options_.ablation, ablation_active);
     }
 
     // the vision tower's weights are resident: loaded before the park budget below is measured
@@ -2478,6 +2490,9 @@ class EngineGenerator final : public Generator {
   StateIdentity base_identity_;
   bool has_verified_producer_ = false;
   std::array<std::uint8_t, 32> disk_producer_sha_{};
+  std::string backend_name_;
+  std::string device_arch_;
+  std::optional<std::string> content_sha256_;
   StateIdentity live_identity_;
   StateIdentity checkpoint_identity_;
   std::vector<std::int32_t> checkpoint_ids_;
