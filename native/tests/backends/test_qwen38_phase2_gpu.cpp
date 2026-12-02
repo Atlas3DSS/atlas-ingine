@@ -1696,6 +1696,421 @@ void test_phase4_b1_b2_b3_regressions(const std::filesystem::path& dir, const Ch
   std::printf("  [OK] Phase 4 [B1]-[B3] regressions: Dense->Thermal-promote->Dense parity, clamped max_new_tokens concurrency, and S==1 large-max_new isolation\n");
 }
 
+
+void test_phase5_gpu_thermal_rehydration_parity_and_speed() {
+  // 1. Exact 0-byte diff parity: GPU-direct Q4_0+H256+RoPE rehydration vs CPU rehydrate_page_f32 + rotate_f32_to_kv_bf16.
+  {
+    const int L = 2, n_tokens = 64, nkvh = 4, hd = 256, rd = 64, kv_dim = nkvh * hd;
+    const float theta = 10000000.0f;
+    ingine::thermal_multi::ThermalKvGeometry geom = ingine::thermal_multi::ThermalKvGeometry::qwen38_27b();
+    geom.num_full_layers = L;
+    geom.micro_page_tokens = n_tokens;
+    geom.sub_block_tokens = 16;
+    geom.hadamard_h256_kv = true;
+    const std::size_t q4_row = geom.q4_row_bytes();
+    const std::size_t payload_bytes = 2u * static_cast<std::size_t>(L) * static_cast<std::size_t>(n_tokens) * q4_row;
+
+    std::mt19937 rng(202612051u);
+    std::normal_distribution<float> nd(0.0f, 0.8f);
+    std::vector<std::uint16_t> h_k_src(static_cast<std::size_t>(L * n_tokens * kv_dim));
+    std::vector<std::uint16_t> h_v_src(static_cast<std::size_t>(L * n_tokens * kv_dim));
+    for (auto& u : h_k_src) u = f32_to_bf16(nd(rng));
+    for (auto& u : h_v_src) u = f32_to_bf16(nd(rng));
+
+    std::vector<std::int64_t> h_old_pos(static_cast<std::size_t>(n_tokens));
+    std::vector<std::int64_t> h_new_pos(static_cast<std::size_t>(n_tokens));
+    for (int t = 0; t < n_tokens; ++t) {
+      h_old_pos[static_cast<std::size_t>(t)] = 1000 + t;
+      h_new_pos[static_cast<std::size_t>(t)] = 64 + t;
+    }
+
+    const int dst_slot_begin = 16;
+    const int cap_slots = dst_slot_begin + n_tokens + 8;
+    std::vector<__nv_bfloat16*> d_ks(L), d_vs(L), d_k_gpu(L), d_v_gpu(L), d_k_cpu(L), d_v_cpu(L);
+    for (int l = 0; l < L; ++l) {
+      CHECK(cudaMalloc(&d_ks[l], static_cast<std::size_t>(n_tokens * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMalloc(&d_vs[l], static_cast<std::size_t>(n_tokens * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMemcpy(d_ks[l], h_k_src.data() + static_cast<std::size_t>(l * n_tokens * kv_dim),
+                       static_cast<std::size_t>(n_tokens * kv_dim) * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(cudaMemcpy(d_vs[l], h_v_src.data() + static_cast<std::size_t>(l * n_tokens * kv_dim),
+                       static_cast<std::size_t>(n_tokens * kv_dim) * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(cudaMalloc(&d_k_gpu[l], static_cast<std::size_t>(cap_slots * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMalloc(&d_v_gpu[l], static_cast<std::size_t>(cap_slots * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMalloc(&d_k_cpu[l], static_cast<std::size_t>(cap_slots * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMalloc(&d_v_cpu[l], static_cast<std::size_t>(cap_slots * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMemset(d_k_gpu[l], 0, static_cast<std::size_t>(cap_slots * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMemset(d_v_gpu[l], 0, static_cast<std::size_t>(cap_slots * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMemset(d_k_cpu[l], 0, static_cast<std::size_t>(cap_slots * kv_dim) * 2u) == cudaSuccess);
+      CHECK(cudaMemset(d_v_cpu[l], 0, static_cast<std::size_t>(cap_slots * kv_dim) * 2u) == cudaSuccess);
+    }
+
+    const __nv_bfloat16** d_k_in_ptrs = nullptr;
+    const __nv_bfloat16** d_v_in_ptrs = nullptr;
+    __nv_bfloat16** d_k_out_ptrs = nullptr;
+    __nv_bfloat16** d_v_out_ptrs = nullptr;
+    CHECK(cudaMalloc(&d_k_in_ptrs, static_cast<std::size_t>(L) * sizeof(void*)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_v_in_ptrs, static_cast<std::size_t>(L) * sizeof(void*)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_k_out_ptrs, static_cast<std::size_t>(L) * sizeof(void*)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_v_out_ptrs, static_cast<std::size_t>(L) * sizeof(void*)) == cudaSuccess);
+    CHECK(cudaMemcpy(d_k_in_ptrs, d_ks.data(), static_cast<std::size_t>(L) * sizeof(void*), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_v_in_ptrs, d_vs.data(), static_cast<std::size_t>(L) * sizeof(void*), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_k_out_ptrs, d_k_gpu.data(), static_cast<std::size_t>(L) * sizeof(void*), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_v_out_ptrs, d_v_gpu.data(), static_cast<std::size_t>(L) * sizeof(void*), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    std::int64_t *d_old_pos = nullptr, *d_new_pos = nullptr;
+    std::uint8_t* d_packed = nullptr;
+    std::uint16_t* d_cent = nullptr;
+    std::uint32_t *d_crc = nullptr, *d_crc_out = nullptr;
+    float* d_cs = nullptr;
+    CHECK(cudaMalloc(&d_old_pos, static_cast<std::size_t>(n_tokens) * sizeof(std::int64_t)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_new_pos, static_cast<std::size_t>(n_tokens) * sizeof(std::int64_t)) == cudaSuccess);
+    CHECK(cudaMemcpy(d_old_pos, h_old_pos.data(), static_cast<std::size_t>(n_tokens) * sizeof(std::int64_t), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_new_pos, h_new_pos.data(), static_cast<std::size_t>(n_tokens) * sizeof(std::int64_t), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMalloc(&d_packed, payload_bytes) == cudaSuccess);
+    CHECK(cudaMalloc(&d_cent, static_cast<std::size_t>(4 * L * kv_dim) * 2u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_crc, kQwen38Crc32cScratchU32 * sizeof(std::uint32_t)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_crc_out, sizeof(std::uint32_t)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_cs, static_cast<std::size_t>(2 * n_tokens * (rd / 2)) * sizeof(float)) == cudaSuccess);
+
+    qwen38_cuda_pack_thermal_page_q4_0(d_k_in_ptrs, d_v_in_ptrs, d_old_pos, 0, n_tokens, L, nkvh, hd, rd, theta, 16,
+                                       true, d_packed, d_cent, d_crc, nullptr, d_cs);
+    std::uint32_t pack_crc = 0;
+    CHECK(cudaMemcpy(&pack_crc, d_crc + kQwen38Crc32cChunks, sizeof(pack_crc), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+    // Independent qwen38_cuda_crc32c_async must match CPU crc32c bit-exact and detect 1-bit tamper.
+    qwen38_cuda_crc32c_async(d_packed, payload_bytes, d_crc, nullptr, d_crc_out);
+    std::uint32_t check_crc = 0;
+    CHECK(cudaMemcpy(&check_crc, d_crc_out, sizeof(check_crc), cudaMemcpyDeviceToHost) == cudaSuccess);
+    std::vector<std::uint8_t> h_packed(payload_bytes);
+    CHECK(cudaMemcpy(h_packed.data(), d_packed, payload_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(pack_crc == ingine::thermal_multi::crc32c(h_packed.data(), h_packed.size()));
+    CHECK(check_crc == pack_crc);
+
+    // GPU-direct rehydration into [dst_slot_begin .. dst_slot_begin + n_tokens)
+    qwen38_cuda_rehydrate_thermal_page_q4_0_to_kv_bf16(d_packed, d_new_pos, dst_slot_begin, n_tokens, L, nkvh, hd, rd,
+                                                       theta, true, d_k_out_ptrs, d_v_out_ptrs, nullptr, d_cs);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    // Reference CPU unpack + H256 + rotate_f32_to_kv_bf16
+    float *d_kf32 = nullptr, *d_vf32 = nullptr;
+    CHECK(cudaMalloc(&d_kf32, static_cast<std::size_t>(n_tokens * kv_dim) * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_vf32, static_cast<std::size_t>(n_tokens * kv_dim) * sizeof(float)) == cudaSuccess);
+    const std::size_t k_sec = static_cast<std::size_t>(L * n_tokens) * q4_row;
+    for (int l = 0; l < L; ++l) {
+      std::vector<float> hk(static_cast<std::size_t>(n_tokens * kv_dim));
+      std::vector<float> hv(static_cast<std::size_t>(n_tokens * kv_dim));
+      for (int t = 0; t < n_tokens; ++t) {
+        const std::size_t row_off = (static_cast<std::size_t>(l * n_tokens + t)) * q4_row;
+        ingine::thermal_multi::unpack_q4_0_vec(h_packed.data() + row_off, kv_dim, hk.data() + t * kv_dim);
+        ingine::thermal_multi::fwht_256_blocks_inplace(hk.data() + t * kv_dim, kv_dim);
+        ingine::thermal_multi::unpack_q4_0_vec(h_packed.data() + k_sec + row_off, kv_dim, hv.data() + t * kv_dim);
+        ingine::thermal_multi::fwht_256_blocks_inplace(hv.data() + t * kv_dim, kv_dim);
+      }
+      CHECK(cudaMemcpy(d_kf32, hk.data(), hk.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(cudaMemcpy(d_vf32, hv.data(), hv.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+      qwen38_cuda_rotate_f32_to_kv_bf16(
+          d_kf32, d_vf32, d_new_pos, n_tokens, nkvh, hd, rd, theta,
+          d_k_cpu[l] + static_cast<std::size_t>(dst_slot_begin * kv_dim),
+          d_v_cpu[l] + static_cast<std::size_t>(dst_slot_begin * kv_dim), nullptr);
+    }
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    for (int l = 0; l < L; ++l) {
+      std::vector<std::uint16_t> kg(static_cast<std::size_t>(cap_slots * kv_dim));
+      std::vector<std::uint16_t> kc(static_cast<std::size_t>(cap_slots * kv_dim));
+      std::vector<std::uint16_t> vg(static_cast<std::size_t>(cap_slots * kv_dim));
+      std::vector<std::uint16_t> vc(static_cast<std::size_t>(cap_slots * kv_dim));
+      CHECK(cudaMemcpy(kg.data(), d_k_gpu[l], kg.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(kc.data(), d_k_cpu[l], kc.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(vg.data(), d_v_gpu[l], vg.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(vc.data(), d_v_cpu[l], vc.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(kg == kc);
+      CHECK(vg == vc);
+    }
+
+    // Tamper 1 byte in VRAM and confirm GPU CRC32C mismatches.
+    std::uint8_t flipped = static_cast<std::uint8_t>(h_packed[123] ^ 0x01u);
+    CHECK(cudaMemcpy(d_packed + 123, &flipped, 1, cudaMemcpyHostToDevice) == cudaSuccess);
+    qwen38_cuda_crc32c_async(d_packed, payload_bytes, d_crc, nullptr, d_crc_out);
+    std::uint32_t bad_crc = 0;
+    CHECK(cudaMemcpy(&bad_crc, d_crc_out, sizeof(bad_crc), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(bad_crc != pack_crc);
+
+    cudaFree(d_kf32); cudaFree(d_vf32); cudaFree(d_old_pos); cudaFree(d_new_pos);
+    cudaFree(d_packed); cudaFree(d_cent); cudaFree(d_crc); cudaFree(d_crc_out); cudaFree(d_cs);
+    cudaFree(d_k_in_ptrs); cudaFree(d_v_in_ptrs); cudaFree(d_k_out_ptrs); cudaFree(d_v_out_ptrs);
+    for (int l = 0; l < L; ++l) {
+      cudaFree(d_ks[l]); cudaFree(d_vs[l]); cudaFree(d_k_gpu[l]); cudaFree(d_v_gpu[l]);
+      cudaFree(d_k_cpu[l]); cudaFree(d_v_cpu[l]);
+    }
+  }
+  std::printf("  [OK] Phase 5 GPU-direct Thermal Q4_0+H256+RoPE rehydration + CRC32C (0-byte diff vs CPU, tamper rejected)\n");
+}
+
+void test_phase5_conv1d_2d_swiglu_and_fp8_unpack_parity() {
+  // 1. 2D causal_conv1d_silu_prefill 0-ULP parity vs seq_len=1 sequential reference (output + final conv_state).
+  {
+    const int M = 137, cd = 512, K = 4;
+    std::mt19937 rng(202612052u);
+    std::normal_distribution<float> nd(0.0f, 0.5f);
+    std::vector<float> h_x(static_cast<std::size_t>(M * cd)), h_w(static_cast<std::size_t>(cd * K)),
+        h_s0(static_cast<std::size_t>(cd * K));
+    for (float& v : h_x) v = nd(rng);
+    for (float& v : h_w) v = nd(rng);
+    for (float& v : h_s0) v = nd(rng);
+
+    float *d_x = nullptr, *d_w = nullptr, *d_s2d = nullptr, *d_s1 = nullptr, *d_o2d = nullptr, *d_o1 = nullptr;
+    CHECK(cudaMalloc(&d_x, h_x.size() * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_w, h_w.size() * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_s2d, h_s0.size() * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_s1, h_s0.size() * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_o2d, h_x.size() * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_o1, h_x.size() * 4u) == cudaSuccess);
+    CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_w, h_w.data(), h_w.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_s2d, h_s0.data(), h_s0.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_s1, h_s0.data(), h_s0.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    qwen38_cuda_causal_conv1d_silu_prefill_f32(d_x, d_w, M, cd, K, d_s2d, d_o2d, nullptr);
+    for (int t = 0; t < M; ++t) {
+      qwen38_cuda_causal_conv1d_silu_prefill_f32(d_x + static_cast<std::size_t>(t * cd), d_w, 1, cd, K, d_s1,
+                                                 d_o1 + static_cast<std::size_t>(t * cd), nullptr);
+    }
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<float> o2d(h_x.size()), o1(h_x.size()), s2d(h_s0.size()), s1(h_s0.size());
+    CHECK(cudaMemcpy(o2d.data(), d_o2d, o2d.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(o1.data(), d_o1, o1.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(s2d.data(), d_s2d, s2d.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(s1.data(), d_s1, s1.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(o2d == o1);
+    CHECK(s2d == s1);
+    cudaFree(d_x); cudaFree(d_w); cudaFree(d_s2d); cudaFree(d_s1); cudaFree(d_o2d); cudaFree(d_o1);
+  }
+
+  // 2. Vectorized swiglu_mul_f32 + fused swiglu_mul_to_bf16 0-ULP parity vs scalar f32_to_bf16.
+  {
+    const std::size_t N = 4096;
+    std::mt19937 rng(202612053u);
+    std::normal_distribution<float> nd(0.0f, 1.2f);
+    std::vector<float> h_g(N), h_u(N);
+    for (float& v : h_g) v = nd(rng);
+    for (float& v : h_u) v = nd(rng);
+    float *d_g = nullptr, *d_u = nullptr, *d_of = nullptr;
+    __nv_bfloat16 *d_bf_ref = nullptr, *d_bf_fused = nullptr;
+    CHECK(cudaMalloc(&d_g, N * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_u, N * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_of, N * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_bf_ref, N * 2u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_bf_fused, N * 2u) == cudaSuccess);
+    CHECK(cudaMemcpy(d_g, h_g.data(), N * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_u, h_u.data(), N * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    qwen38_cuda_swiglu_mul_f32(d_g, d_u, d_of, N, nullptr);
+    qwen38_cuda_f32_to_bf16(d_of, d_bf_ref, N, nullptr);
+    qwen38_cuda_swiglu_mul_to_bf16(d_g, d_u, d_bf_fused, N, nullptr);
+    std::vector<std::uint16_t> b_ref(N), b_fused(N);
+    CHECK(cudaMemcpy(b_ref.data(), d_bf_ref, N * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(b_fused.data(), d_bf_fused, N * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(b_ref == b_fused);
+    cudaFree(d_g); cudaFree(d_u); cudaFree(d_of); cudaFree(d_bf_ref); cudaFree(d_bf_fused);
+  }
+
+  // 3. qwen38_tc_sm120_unpack_fp8_to_rowmajor exact 0-byte inverse of repack_weights(TargetCalFp8E4m3).
+  {
+    const int N = 128, K = 256;
+    std::vector<std::uint8_t> h_raw(static_cast<std::size_t>(N * K));
+    for (std::size_t i = 0; i < h_raw.size(); ++i) {
+      h_raw[i] = static_cast<std::uint8_t>((i * 73u + 19u) & 0xffu);
+    }
+    std::uint8_t *d_raw = nullptr, *d_rep = nullptr, *d_unp = nullptr;
+    CHECK(cudaMalloc(&d_raw, h_raw.size()) == cudaSuccess);
+    CHECK(cudaMalloc(&d_rep, h_raw.size()) == cudaSuccess);
+    CHECK(cudaMalloc(&d_unp, h_raw.size()) == cudaSuccess);
+    CHECK(cudaMemcpy(d_raw, h_raw.data(), h_raw.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    qwen38_tc_sm120_repack_weights(d_raw, nullptr, d_rep, nullptr, N, K, Qwen38Sm120TcKind::TargetCalFp8E4m3, nullptr);
+    qwen38_tc_sm120_unpack_fp8_to_rowmajor(d_rep, N, K, d_unp, nullptr);
+    std::vector<std::uint8_t> h_unp(h_raw.size());
+    CHECK(cudaMemcpy(h_unp.data(), d_unp, h_unp.size(), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(h_unp == h_raw);
+    cudaFree(d_raw); cudaFree(d_rep); cudaFree(d_unp);
+  }
+  std::printf("  [OK] Phase 5 2D conv1d (0-ULP), fused swiglu_to_bf16 (0-ULP), and sm_120a FP8 row-major unpack (0-byte diff)\n");
+}
+
+void test_phase5_batched_decode_kernels_and_cuda_graph_parity(
+    const std::filesystem::path& model_dir, const ingine::model::CheckpointPinSpec& pins) {
+  // 1. Direct batched 27B-head_dim=256 decode kernel parity (B=4 with heterogeneous kv_len={1, 18, 132, 300} + distinct rope_pos).
+  {
+    const int B = 4, nh = 24, nkvh = 4, hd = 256, rd = 64, kv_stride = nkvh * hd, max_ctx = 320;
+    const int h_phys[4] = {0, 17, 131, 299};
+    const std::int64_t h_rope[4] = {0, 42, 2000, 150000};
+    std::mt19937 rng(202612054u);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    std::vector<float> h_qg(static_cast<std::size_t>(B * nh * 2 * hd));
+    std::vector<float> h_kr(static_cast<std::size_t>(B * kv_stride));
+    std::vector<float> h_vr(static_cast<std::size_t>(B * kv_stride));
+    std::vector<std::uint16_t> h_qn(hd), h_kn(hd);
+    for (float& v : h_qg) v = nd(rng);
+    for (float& v : h_kr) v = nd(rng);
+    for (float& v : h_vr) v = nd(rng);
+    for (int i = 0; i < hd; ++i) {
+      h_qn[static_cast<std::size_t>(i)] = f32_to_bf16(nd(rng) * 0.1f);
+      h_kn[static_cast<std::size_t>(i)] = f32_to_bf16(nd(rng) * 0.1f);
+    }
+
+    std::vector<__nv_bfloat16*> d_kc_b(B), d_vc_b(B), d_kc_ref(B), d_vc_ref(B);
+    for (int b = 0; b < B; ++b) {
+      std::vector<std::uint16_t> init_k(static_cast<std::size_t>(max_ctx * kv_stride));
+      std::vector<std::uint16_t> init_v(static_cast<std::size_t>(max_ctx * kv_stride));
+      for (auto& u : init_k) u = f32_to_bf16(nd(rng));
+      for (auto& u : init_v) u = f32_to_bf16(nd(rng));
+      CHECK(cudaMalloc(&d_kc_b[b], init_k.size() * 2u) == cudaSuccess);
+      CHECK(cudaMalloc(&d_vc_b[b], init_v.size() * 2u) == cudaSuccess);
+      CHECK(cudaMalloc(&d_kc_ref[b], init_k.size() * 2u) == cudaSuccess);
+      CHECK(cudaMalloc(&d_vc_ref[b], init_v.size() * 2u) == cudaSuccess);
+      CHECK(cudaMemcpy(d_kc_b[b], init_k.data(), init_k.size() * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(cudaMemcpy(d_vc_b[b], init_v.data(), init_v.size() * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(cudaMemcpy(d_kc_ref[b], init_k.data(), init_k.size() * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+      CHECK(cudaMemcpy(d_vc_ref[b], init_v.data(), init_v.size() * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    }
+
+    __nv_bfloat16 *d_qn = nullptr, *d_kn = nullptr;
+    __nv_bfloat16 **d_kp = nullptr, **d_vp = nullptr;
+    int* d_pp = nullptr;
+    std::int64_t* d_rp = nullptr;
+    float *d_qg = nullptr, *d_kr = nullptr, *d_kr_copy = nullptr, *d_vr = nullptr;
+    float *d_qt = nullptr, *d_gt = nullptr, *d_sp = nullptr, *d_ao_b = nullptr, *d_ao_ref = nullptr;
+    const std::size_t sp_f = std::max(qwen38_cuda_full_attn_decode_batch_scratch_floats(B, nh),
+                                      static_cast<std::size_t>(nh * 32 * 260));
+    CHECK(cudaMalloc(&d_qn, hd * 2u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_kn, hd * 2u) == cudaSuccess);
+    CHECK(cudaMemcpy(d_qn, h_qn.data(), hd * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_kn, h_kn.data(), hd * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMalloc(&d_kp, B * sizeof(void*)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_vp, B * sizeof(void*)) == cudaSuccess);
+    CHECK(cudaMemcpy(d_kp, d_kc_b.data(), B * sizeof(void*), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_vp, d_vc_b.data(), B * sizeof(void*), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMalloc(&d_pp, B * sizeof(int)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_rp, B * sizeof(std::int64_t)) == cudaSuccess);
+    CHECK(cudaMemcpy(d_pp, h_phys, B * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_rp, h_rope, B * sizeof(std::int64_t), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMalloc(&d_qg, h_qg.size() * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_kr, h_kr.size() * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_kr_copy, h_kr.size() * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_vr, h_vr.size() * 4u) == cudaSuccess);
+    CHECK(cudaMemcpy(d_qg, h_qg.data(), h_qg.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_kr, h_kr.data(), h_kr.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_kr_copy, h_kr.data(), h_kr.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_vr, h_vr.data(), h_vr.size() * 4u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMalloc(&d_qt, static_cast<std::size_t>(B * nh * hd) * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_gt, static_cast<std::size_t>(B * nh * hd) * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_sp, sp_f * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_ao_b, static_cast<std::size_t>(B * nh * hd) * 4u) == cudaSuccess);
+    CHECK(cudaMalloc(&d_ao_ref, static_cast<std::size_t>(B * nh * hd) * 4u) == cudaSuccess);
+
+    qwen38_cuda_full_attn_decode_batch_f32_kvbf16(d_qg, d_kr, d_vr, d_qn, d_kn, 1e-6f, 1e7f, B, d_pp, d_rp, nh, nkvh,
+                                                 hd, rd, d_kp, d_vp, d_qt, d_gt, d_sp, sp_f, d_ao_b, true, nullptr);
+    for (int b = 0; b < B; ++b) {
+      qwen38_cuda_full_attn_gated_f32_kvbf16(
+          d_qg + static_cast<std::size_t>(b * nh * 2 * hd), d_kr_copy + static_cast<std::size_t>(b * kv_stride),
+          d_vr + static_cast<std::size_t>(b * kv_stride), d_qn, d_kn, 1e-6f, 1e7f, 1, h_phys[b], nh, nkvh, hd, rd,
+          d_kc_ref[b], d_vc_ref[b], max_ctx, d_qt, d_gt, d_ao_ref + static_cast<std::size_t>(b * nh * hd), nullptr,
+          d_sp, sp_f, true, h_rope[b], nullptr, nullptr, nullptr);
+    }
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<float> ao_b(static_cast<std::size_t>(B * nh * hd)), ao_r(static_cast<std::size_t>(B * nh * hd));
+    CHECK(cudaMemcpy(ao_b.data(), d_ao_b, ao_b.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(ao_r.data(), d_ao_ref, ao_r.size() * 4u, cudaMemcpyDeviceToHost) == cudaSuccess);
+    float max_diff = 0.0f;
+    for (std::size_t i = 0; i < ao_b.size(); ++i) {
+      CHECK(std::isfinite(ao_b[i]));
+      max_diff = std::max(max_diff, std::fabs(ao_b[i] - ao_r[i]));
+    }
+    CHECK(max_diff < 1e-5f);
+
+    cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_kp); cudaFree(d_vp); cudaFree(d_pp); cudaFree(d_rp);
+    cudaFree(d_qg); cudaFree(d_kr); cudaFree(d_kr_copy); cudaFree(d_vr);
+    cudaFree(d_qt); cudaFree(d_gt); cudaFree(d_sp); cudaFree(d_ao_b); cudaFree(d_ao_ref);
+    for (int b = 0; b < B; ++b) {
+      cudaFree(d_kc_b[b]); cudaFree(d_vc_b[b]); cudaFree(d_kc_ref[b]); cudaFree(d_vc_ref[b]);
+    }
+  }
+
+  // 2. End-to-end backend parity: (a) CUDA Graph decode vs eager decode across mixed Dense+Thermal B=1..4
+  //    (warmup -> capture -> graph replay -> slot permutation), and (b) GPU-direct vs CPU Thermal rehydration.
+  auto make_opts = [&](bool decode_graph, bool gpu_rehyd) {
+    Qwen38DenseLoadOptions o;
+    o.model_dir = model_dir;
+    o.max_ctx = 320;
+    o.logical_max_ctx = 2048;
+    o.prefill_chunk = 64;
+    o.max_batch = 4;
+    o.verify_pins = true;
+    o.expected_pins = pins;
+    o.thermal_enabled = true;
+    o.thermal_vram_max_tokens = 256;
+    o.thermal_vram_target_tokens = 160;
+    o.thermal_q_tail_tokens = 24;
+    o.park_mb = 32;
+    o.park_host_mb = 64;
+    o.use_gpu_thermal_pack = true;
+    o.use_gpu_thermal_rehyd = gpu_rehyd;
+    o.use_decode_graph = decode_graph;
+    return o;
+  };
+
+  auto run_mixed_batch = [&](const Qwen38DenseLoadOptions& o) {
+    Qwen38DenseBackend be(o);
+    ingine::engine::Scheduler sched(be, /*stop_ids=*/{}, /*max_queue=*/8);
+    ingine::model::Sampling greedy{};
+    greedy.temperature = 0.0f;
+    std::vector<std::int32_t> p0(400), p1(360), p2(96), p3(64);
+    for (std::size_t i = 0; i < p0.size(); ++i) p0[i] = static_cast<std::int32_t>(1 + (i * 7) % 60);
+    for (std::size_t i = 0; i < p1.size(); ++i) p1[i] = static_cast<std::int32_t>(1 + (i * 11) % 60);
+    for (std::size_t i = 0; i < p2.size(); ++i) p2[i] = static_cast<std::int32_t>(1 + (i * 5) % 60);
+    for (std::size_t i = 0; i < p3.size(); ++i) p3[i] = static_cast<std::int32_t>(1 + (i * 13) % 60);
+
+    auto collect = [](const std::shared_ptr<ingine::engine::Job>& j) {
+      std::vector<std::int32_t> out;
+      for (;;) {
+        auto b = j->take(std::chrono::seconds(30));
+        CHECK(!b.failure.has_value());
+        out.insert(out.end(), b.tokens.begin(), b.tokens.end());
+        if (b.end) break;
+      }
+      return out;
+    };
+
+    auto j0 = std::make_shared<ingine::engine::Job>(p0, 14, greedy, std::vector<PromptImage>{}, 0, "p5-a", false);
+    auto j1 = std::make_shared<ingine::engine::Job>(p1, 10, greedy, std::vector<PromptImage>{}, 0, "p5-b", false);
+    auto j2 = std::make_shared<ingine::engine::Job>(p2, 12, greedy, std::vector<PromptImage>{}, 0, "p5-c", false);
+    auto j3 = std::make_shared<ingine::engine::Job>(p3, 8, greedy, std::vector<PromptImage>{}, 0, "p5-d", false);
+    CHECK(sched.submit(j0));
+    CHECK(sched.submit(j1));
+    CHECK(sched.submit(j2));
+    CHECK(sched.submit(j3));
+
+    std::vector<std::vector<std::int32_t>> res = {collect(j0), collect(j1), collect(j2), collect(j3)};
+
+    // Second wave reusing parked Thermal checkpoint (exercises async Tier-0 restore + GPU-direct rehydration + graph reuse!)
+    std::vector<std::int32_t> p0_turn2 = p0;
+    p0_turn2.push_back(17);
+    p0_turn2.push_back(23);
+    auto j0b = std::make_shared<ingine::engine::Job>(p0_turn2, 10, greedy, std::vector<PromptImage>{}, 0, "p5-a", false);
+    CHECK(sched.submit(j0b));
+    res.push_back(collect(j0b));
+    sched.close();
+    return res;
+  };
+
+  const auto ref_eager_cpu_rehyd = run_mixed_batch(make_opts(/*decode_graph=*/false, /*gpu_rehyd=*/false));
+  const auto fast_graph_gpu_rehyd = run_mixed_batch(make_opts(/*decode_graph=*/true, /*gpu_rehyd=*/true));
+  CHECK(ref_eager_cpu_rehyd == fast_graph_gpu_rehyd);
+  std::printf("  [OK] Phase 5 Batched FlashDecoding (B=4 27B head_dim=256 <1e-5) + CUDA Graph decode + GPU-direct Thermal rehydration end-to-end exact parity\n");
+}
+
 int main() {
   {
     const auto gemm = Qwen38DenseBackend::self_check_gemm_parity(0);
@@ -1718,6 +2133,9 @@ int main() {
   test_phase4_gpu_thermal_pack_parity_and_speed();
   test_phase4_multislot_chunked_prefill_and_batched_decode(td.path, pins);
   test_phase4_b1_b2_b3_regressions(td.path, pins);
+  test_phase5_gpu_thermal_rehydration_parity_and_speed();
+  test_phase5_conv1d_2d_swiglu_and_fp8_unpack_parity();
+  test_phase5_batched_decode_kernels_and_cuda_graph_parity(td.path, pins);
   std::printf("PASS test_qwen38_phase2_gpu\n");
   return 0;
 }

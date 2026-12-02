@@ -56,6 +56,10 @@ void qwen38_tc_sm120_repack_weights(const std::uint8_t* src_w, const std::uint8_
 //   - qwen38_tc_sm120_dequant_nvfp4_to_bf16: exclusively inverts TargetNvfp4W4a16 (m16n8k16).
 void qwen38_tc_sm120_dequant_fp8_to_bf16(const std::uint8_t* w_repacked, int n, int k, __nv_bfloat16* out_bf16,
                                          cudaStream_t stream);
+// Unpacks sm_120a-repacked TargetCalFp8E4m3 weights back to row-major E4M3FN bytes [n, k] (0-ULP bit-exact)
+// for native cuBLASLt FP8 E4M3 Tensor Core prefill on SM >= 89.
+void qwen38_tc_sm120_unpack_fp8_to_rowmajor(const std::uint8_t* w_repacked, int n, int k, std::uint8_t* out_u8,
+                                            cudaStream_t stream);
 void qwen38_tc_sm120_dequant_nvfp4_to_bf16(const std::uint8_t* w_repacked, const std::uint8_t* s_repacked, int n, int k,
                                            __nv_bfloat16* out_bf16, cudaStream_t stream);
 

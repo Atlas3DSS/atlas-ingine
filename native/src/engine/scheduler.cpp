@@ -533,7 +533,13 @@ void Scheduler::loop_batched() {
       try {
         int32_t first_tok = 0;
         model::GenerateStats st;
-        const bool ready = generator_.step_slot_prefill(p.slot, first_tok, st);
+        static const int kLivePrefillBudget = []() {
+          const char* env = std::getenv("INGINE_PREFILL_LIVE_CHUNK");
+          if (!env || !env[0]) return 512;
+          return std::max(0, std::atoi(env));
+        }();
+        const int prefill_budget = live.empty() ? 0 : kLivePrefillBudget;
+        const bool ready = generator_.step_slot_prefill_budget(p.slot, prefill_budget, first_tok, st);
         if (ready) {
           PrefillEntry done_entry = std::move(p);
           prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));

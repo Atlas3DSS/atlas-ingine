@@ -587,6 +587,12 @@ class Generator {
   virtual bool step_slot_prefill(int /*slot*/, int32_t& /*first_token*/, GenerateStats& /*stats*/) {
     throw std::logic_error("this generator does not support chunked prefill");
   }
+  // Optional budgeted chunked-prefill hook: max_chunk_tokens > 0 caps this prefill step
+  // (e.g. smaller chunks while decode slots are live); <= 0 uses full prefill_chunk.
+  virtual bool step_slot_prefill_budget(int slot, int /*max_chunk_tokens*/, int32_t& first_token,
+                                        GenerateStats& stats) {
+    return step_slot_prefill(slot, first_token, stats);
+  }
 
   // Releases `slot` and returns its KV pages immediately. Safe to call on any active slot.
   virtual void release_slot(int /*slot*/) {}

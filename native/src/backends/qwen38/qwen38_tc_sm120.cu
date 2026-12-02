@@ -263,17 +263,22 @@ __device__ __forceinline__ std::uint16_t f32_to_bf16_rn_bits(float x) {
 }
 
 __device__ __forceinline__ float decode_e4m3fn_f32(std::uint8_t bits) {
-  const std::uint8_t sign = (bits >> 7) & 1u;
-  const std::uint8_t exp = (bits >> 3) & 0x0fu;
-  const std::uint8_t mant = bits & 0x07u;
+  const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x80u) << 24;
+  const std::uint32_t exp = (bits >> 3) & 0x0fu;
+  const std::uint32_t mant = bits & 0x07u;
   if (exp == 0x0fu && mant == 0x07u) return __uint_as_float(0x7fc00000u);
-  float val = 0.0f;
-  if (exp == 0) {
-    val = ldexpf(static_cast<float>(mant) * 0.125f, -6);
-  } else {
-    val = ldexpf(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+  if (exp == 0u) {
+    if (mant == 0u) return __uint_as_float(sign);
+    return __uint_as_float(sign | __float_as_uint(static_cast<float>(mant) * 0x1p-9f));
   }
-  return sign ? -val : val;
+  return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
+}
+
+__device__ __forceinline__ void store_f16x2_as_bf16_pair(std::uint32_t h2, std::uint16_t* dst) {
+  const __half2 hh = *reinterpret_cast<const __half2*>(&h2);
+  const float2 f = __half22float2(hh);
+  dst[0] = f32_to_bf16_rn_bits(f.x);
+  dst[1] = f32_to_bf16_rn_bits(f.y);
 }
 
 __device__ __forceinline__ float decode_e2m1_f32(std::uint8_t nibble) {
@@ -301,10 +306,8 @@ __global__ void dequant_fp8_m16n8k32_to_bf16_kernel(const uint4* __restrict__ w_
 
   std::uint16_t* srow = smem[warp_id][g];
   auto put4 = [&](int off, std::uint32_t p) {
-    srow[off + 0] = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>(p & 0xffu)));
-    srow[off + 1] = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 8) & 0xffu)));
-    srow[off + 2] = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 16) & 0xffu)));
-    srow[off + 3] = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 24) & 0xffu)));
+    store_f16x2_as_bf16_pair(fp8pair_to_f16x2(p & 0xffffu), srow + off);
+    store_f16x2_as_bf16_pair(fp8pair_to_f16x2(p >> 16), srow + off + 2);
   };
   put4(4 * t, w.x);
   put4(16 + 4 * t, w.y);
@@ -330,6 +333,52 @@ __global__ void dequant_fp8_m16n8k32_to_bf16_kernel(const uint4* __restrict__ w_
   }
 }
 
+__global__ void unpack_fp8_m16n8k32_to_rowmajor_kernel(const uint4* __restrict__ w_repacked, int n, int k,
+                                                       std::uint8_t* __restrict__ out_u8, bool aligned2) {
+  __shared__ std::uint8_t smem[8][8][64];
+  const int kb_count = k / 64;
+  const std::int64_t total_blks = static_cast<std::int64_t>(n / 8) * kb_count;
+  const int warp_id = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const std::int64_t blk = static_cast<std::int64_t>(blockIdx.x) * 8 + warp_id;
+  if (blk >= total_blks) return;
+
+  const int kb = static_cast<int>(blk % kb_count);
+  const int nw = static_cast<int>(blk / kb_count);
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const uint4 w = w_repacked[blk * 32 + lane];
+  std::uint8_t* srow = smem[warp_id][g];
+  auto put4 = [&](int off, std::uint32_t p) {
+    srow[off + 0] = static_cast<std::uint8_t>(p & 0xffu);
+    srow[off + 1] = static_cast<std::uint8_t>((p >> 8) & 0xffu);
+    srow[off + 2] = static_cast<std::uint8_t>((p >> 16) & 0xffu);
+    srow[off + 3] = static_cast<std::uint8_t>((p >> 24) & 0xffu);
+  };
+  put4(4 * t, w.x);
+  put4(16 + 4 * t, w.y);
+  put4(32 + 4 * t, w.z);
+  put4(48 + 4 * t, w.w);
+  __syncwarp();
+
+  const std::size_t col_base = static_cast<std::size_t>(kb) * 64u;
+  const int c2 = 2 * lane;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    std::uint8_t* dst =
+        out_u8 + static_cast<std::size_t>(nw * 8 + r) * static_cast<std::size_t>(k) + col_base + c2;
+    const std::uint8_t b0 = smem[warp_id][r][c2 + 0];
+    const std::uint8_t b1 = smem[warp_id][r][c2 + 1];
+    if (aligned2) {
+      *reinterpret_cast<std::uint16_t*>(dst) =
+          static_cast<std::uint16_t>(b0) | (static_cast<std::uint16_t>(b1) << 8);
+    } else {
+      dst[0] = b0;
+      dst[1] = b1;
+    }
+  }
+}
+
 __global__ void dequant_nvfp4_m16n8k16_to_bf16_kernel(const uint4* __restrict__ w_repacked,
                                                       const uint2* __restrict__ s_repacked, int n, int k,
                                                       std::uint16_t* __restrict__ out_bf16, bool aligned8) {
@@ -350,19 +399,15 @@ __global__ void dequant_nvfp4_m16n8k16_to_bf16_kernel(const uint4* __restrict__ 
   const uint2 sc = s_repacked[blk * 8 + g];
 
   std::uint16_t* srow = smem[warp_id][g];
-  auto put_pair = [&](int off, std::uint8_t byte, float scale) {
-    srow[off + 0] = f32_to_bf16_rn_bits(decode_e2m1_f32(byte & 0x0fu) * scale);
-    srow[off + 1] = f32_to_bf16_rn_bits(decode_e2m1_f32((byte >> 4) & 0x0fu) * scale);
-  };
   auto put_two_steps = [&](int s0, std::uint32_t word, std::uint8_t sc_b0, std::uint8_t sc_b1) {
-    const float fsc0 = decode_e4m3fn_f32(sc_b0);
-    const float fsc1 = decode_e4m3fn_f32(sc_b1);
+    const std::uint32_t sc0_h2 = fp8_scale_to_f16x2(sc_b0);
+    const std::uint32_t sc1_h2 = fp8_scale_to_f16x2(sc_b1);
     const int o0 = 16 * s0;
     const int o1 = 16 * (s0 + 1);
-    put_pair(o0 + 2 * t, static_cast<std::uint8_t>(word & 0xffu), fsc0);
-    put_pair(o0 + 8 + 2 * t, static_cast<std::uint8_t>((word >> 8) & 0xffu), fsc0);
-    put_pair(o1 + 2 * t, static_cast<std::uint8_t>((word >> 16) & 0xffu), fsc1);
-    put_pair(o1 + 8 + 2 * t, static_cast<std::uint8_t>((word >> 24) & 0xffu), fsc1);
+    store_f16x2_as_bf16_pair(fp4pair_to_f16x2(word & 0xffu, sc0_h2), srow + o0 + 2 * t);
+    store_f16x2_as_bf16_pair(fp4pair_to_f16x2((word >> 8) & 0xffu, sc0_h2), srow + o0 + 8 + 2 * t);
+    store_f16x2_as_bf16_pair(fp4pair_to_f16x2((word >> 16) & 0xffu, sc1_h2), srow + o1 + 2 * t);
+    store_f16x2_as_bf16_pair(fp4pair_to_f16x2((word >> 24) & 0xffu, sc1_h2), srow + o1 + 8 + 2 * t);
   };
   put_two_steps(0, w.x, static_cast<std::uint8_t>(sc.x & 0xffu), static_cast<std::uint8_t>((sc.x >> 8) & 0xffu));
   put_two_steps(2, w.y, static_cast<std::uint8_t>((sc.x >> 16) & 0xffu),
@@ -941,6 +986,18 @@ void qwen38_tc_sm120_dequant_fp8_to_bf16(const std::uint8_t* w_repacked, int n, 
   const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 3u) == 0u);
   tc_sm120_detail::dequant_fp8_m16n8k32_to_bf16_kernel<<<static_cast<int>((total_blks + 7) / 8), 256, 0, stream>>>(
       reinterpret_cast<const uint4*>(w_repacked), n, k, reinterpret_cast<std::uint16_t*>(out_bf16), aligned4);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_tc_sm120_unpack_fp8_to_rowmajor(const std::uint8_t* w_repacked, int n, int k, std::uint8_t* out_u8,
+                                            cudaStream_t stream) {
+  if (!w_repacked || !out_u8 || n <= 0 || k <= 0 || (n % 8) != 0 || (k % 64) != 0) {
+    throw std::invalid_argument("qwen38_tc_sm120_unpack_fp8_to_rowmajor invalid args");
+  }
+  const std::int64_t total_blks = static_cast<std::int64_t>(n / 8) * (k / 64);
+  const bool aligned2 = ((reinterpret_cast<std::uintptr_t>(out_u8) & 1u) == 0u);
+  tc_sm120_detail::unpack_fp8_m16n8k32_to_rowmajor_kernel<<<static_cast<int>((total_blks + 7) / 8), 256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(w_repacked), n, k, out_u8, aligned2);
   CUDA_CHECK(cudaGetLastError());
 }
 
