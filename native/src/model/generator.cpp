@@ -25,7 +25,6 @@
 #include "core/hal.h"
 #include "core/host_memory.h"
 #include "core/ops.h"
-#include "core/sha256.h"
 #include "ingine/model_backend.h"
 #include "kernels/head/head.h"
 #include "model/batch_engine.h"
@@ -529,10 +528,7 @@ class EngineGenerator final : public Generator {
       const hal::DeviceCaps dev_caps = hal::query_device_caps(active_dev);
       backend_name_ = hal::backend_name(dev_caps.backend);
       device_arch_ = dev_caps.arch_name;
-      if (rt_.weights().content_sha256.has_value()) {
-        content_sha256_ = ablation_active ? ingine::sha256_hex(base_identity_.model_sha256)
-                                          : ingine::sha256_hex(*rt_.weights().content_sha256);
-      }
+      content_sha256_ = compute_runtime_content_sha256(rt_.weights().content_sha256, options_.ablation, ablation_active);
     }
 
     // the vision tower's weights are resident: loaded before the park budget below is measured

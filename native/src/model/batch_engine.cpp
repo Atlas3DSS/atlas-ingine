@@ -10,7 +10,6 @@
 #include "core/host_memory.h"
 #include "core/ops.h"
 #include "core/safetensors.h"
-#include "core/sha256.h"
 #include "ingine/batch_spec_plan.h"
 #include "ingine/platos_key.h"
 #include "kernels/batch/batch.h"
@@ -2534,19 +2533,7 @@ class BatchGenerator final : public Generator {
       const hal::DeviceCaps dev_caps = hal::query_device_caps(active_dev);
       backend_name_ = hal::backend_name(dev_caps.backend);
       device_arch_ = dev_caps.arch_name;
-      const bool ablation_active = ablation_.active || !options_.ablation.empty();
-      if (weights_.content_sha256.has_value()) {
-        if (ablation_active) {
-          std::array<std::uint8_t, 64> sha_buf{};
-          std::memcpy(sha_buf.data(), weights_.content_sha256->data(), 32);
-          const auto abl_h =
-              options_.ablation.empty() ? std::array<std::uint8_t, 32>{} : sha256_file_or_zero(options_.ablation);
-          std::memcpy(sha_buf.data() + 32, abl_h.data(), 32);
-          content_sha256_ = ingine::sha256_hex(sha256_bytes(sha_buf.data(), sha_buf.size()));
-        } else {
-          content_sha256_ = ingine::sha256_hex(*weights_.content_sha256);
-        }
-      }
+      content_sha256_ = compute_runtime_content_sha256(weights_.content_sha256, options_.ablation, ablation_.active);
     }
     enforce_lease_now("weights+prefiller");
 

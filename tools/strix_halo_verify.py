@@ -87,8 +87,8 @@ MODEL_FLOOR_SPECS: dict[str, ModelFloorSpec] = {
         display_name="Inkling-2-Mini",
         rules=None,
         source_note=(
-            "No Strix Halo performance floor is pinned for Inkling-2-Mini (separate from the Qwen3.8-Flash-Next "
-            "#859 floor); measured metrics are recorded without PASS/FAIL floor grading."
+            "No Strix Halo performance floor is pinned for Inkling-2-Mini (separate from the pinned "
+            "Qwen3.8-Flash-Next floor); measured metrics are recorded without PASS/FAIL floor grading."
         ),
     ),
 }
@@ -2117,7 +2117,7 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument(
         "--floor-model",
         default=DEFAULT_FLOOR_MODEL,
-        help="Target floor profile: qwen3.8-flash-next (default, pinned #859 floor), inkling-2-mini (unpinned baseline), or auto.",
+        help="Target floor profile: qwen3.8-flash-next (default, pinned Strix Halo floor), inkling-2-mini (unpinned baseline), or auto.",
     )
     sc.add_argument("--expected-model-sha256", default=None)
     sc.add_argument("--selected-device-arch", default=None)
@@ -2137,7 +2137,7 @@ def build_parser() -> argparse.ArgumentParser:
     al.add_argument(
         "--floor-model",
         default=DEFAULT_FLOOR_MODEL,
-        help="Target floor profile: qwen3.8-flash-next (default, pinned #859 floor), inkling-2-mini (unpinned baseline), or auto.",
+        help="Target floor profile: qwen3.8-flash-next (default, pinned Strix Halo floor), inkling-2-mini (unpinned baseline), or auto.",
     )
     al.add_argument("--expected-model-sha256", default=None)
     al.add_argument("--selected-device-arch", default=None)

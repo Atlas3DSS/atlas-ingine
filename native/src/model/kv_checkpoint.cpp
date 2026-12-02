@@ -3,6 +3,7 @@
 #include "core/act.h"
 #include "core/device.h"
 #include "core/safetensors.h"
+#include "core/sha256.h"
 #include "model/paged_kv.h"
 
 #include <errno.h>
@@ -925,6 +926,20 @@ int load_kv_checkpoint(State& st, const std::filesystem::path& model_dir,
                        std::span<const std::int32_t> full_prompt, float* d_logits,
                        const std::filesystem::path& path, cudaStream_t stream) {
   return load_kv_checkpoint_checked(st, model_dir, full_prompt, d_logits, path, stream, nullptr).info.pos;
+}
+
+std::optional<std::string> compute_runtime_content_sha256(
+    const std::optional<std::array<std::uint8_t, 32>>& weights_sha256,
+    const std::filesystem::path& ablation_path, bool ablation_active) {
+  if (!weights_sha256.has_value()) return std::nullopt;
+  if (!ablation_active && ablation_path.empty()) {
+    return ingine::sha256_hex(*weights_sha256);
+  }
+  std::array<std::uint8_t, 64> sha_buf{};
+  std::memcpy(sha_buf.data(), weights_sha256->data(), 32);
+  const auto abl_h = ablation_path.empty() ? std::array<std::uint8_t, 32>{} : sha256_file_or_zero(ablation_path);
+  std::memcpy(sha_buf.data() + 32, abl_h.data(), 32);
+  return ingine::sha256_hex(sha256_bytes(sha_buf.data(), sha_buf.size()));
 }
 
 }  // namespace ingine::model

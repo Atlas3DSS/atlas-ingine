@@ -406,6 +406,7 @@ def check_elastic_qtail24_and_parked_cache(
     dense_ctx: int = 32768,
     park_host_mb: int = 8192,
     target_tokens: int = 64000,
+    max_completion_tokens: int = 128,
     extra_serve_args: list[str] | None = None,
     fake_smoke: bool = False,
     startup_timeout_s: float = 180.0,
@@ -473,7 +474,7 @@ def check_elastic_qtail24_and_parked_cache(
             active_url,
             model_id,
             t1_msgs,
-            max_completion_tokens=48,
+            max_completion_tokens=max_completion_tokens,
             temperature=0.0,
             timeout_s=timeout_s,
         )
@@ -510,7 +511,7 @@ def check_elastic_qtail24_and_parked_cache(
             active_url,
             model_id,
             t2_msgs,
-            max_completion_tokens=48,
+            max_completion_tokens=max_completion_tokens,
             temperature=0.0,
             timeout_s=timeout_s,
         )
@@ -689,6 +690,19 @@ def render_full_parity_summary(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _finalize_parity_artifacts(out_dir: Path, report: dict[str, Any]) -> dict[str, Any]:
+    """Write report + summary, seal SHA256SUMS, stamp verified manifest status, and re-seal."""
+    shv.write_json(out_dir / "full_parity_report.json", report)
+    (out_dir / "FULL_PARITY_SUMMARY.md").write_text(render_full_parity_summary(report), encoding="utf-8")
+    write_sha256sums(out_dir)
+    report["sha256sums"] = verify_sha256sums(out_dir)
+    shv.write_json(out_dir / "full_parity_report.json", report)
+    (out_dir / "FULL_PARITY_SUMMARY.md").write_text(render_full_parity_summary(report), encoding="utf-8")
+    write_sha256sums(out_dir)
+    report["sha256sums"] = verify_sha256sums(out_dir)
+    return report
+
+
 def run_full_parity(
     *,
     repo_root: Path,
@@ -714,6 +728,7 @@ def run_full_parity(
     elastic_target_tokens: int = 64000,
     elastic_dense_ctx: int = 32768,
     elastic_park_host_mb: int = 8192,
+    elastic_max_tokens: int = 128,
     ignore_eos_max_tokens: int = 48,
     anthropic_prefix_words: int = 900,
     startup_timeout_s: float = 180.0,
@@ -741,17 +756,16 @@ def run_full_parity(
     shv.write_json(out_dir / "preflight.json", preflight)
     if not preflight.get("ok"):
         report["all_gates_pass"] = False
-        shv.write_json(out_dir / "full_parity_report.json", report)
-        (out_dir / "FULL_PARITY_SUMMARY.md").write_text(render_full_parity_summary(report), encoding="utf-8")
-        write_sha256sums(out_dir)
-        report["sha256sums"] = verify_sha256sums(out_dir)
-        return report
+        return _finalize_parity_artifacts(out_dir, report)
 
     # 2. Build + CTest 0-fail + Zero-CUDA audit
     if skip_build:
-        if serve_bin_override is None or not serve_bin_override.exists():
+        if serve_bin_override is None:
             raise ValueError("--skip-build requires an existing --serve-bin")
-        serve_bin = serve_bin_override.expanduser().resolve()
+        expanded_serve_bin = serve_bin_override.expanduser()
+        if not expanded_serve_bin.exists():
+            raise ValueError("--skip-build requires an existing --serve-bin")
+        serve_bin = expanded_serve_bin.resolve()
         bt: dict[str, Any] = {
             "ok": True,
             "skipped": True,
@@ -777,11 +791,7 @@ def run_full_parity(
     shv.write_json(out_dir / "build_test.json", bt)
     if not ctest_zero_fail or not bt.get("serve_bin"):
         report["all_gates_pass"] = False
-        shv.write_json(out_dir / "full_parity_report.json", report)
-        (out_dir / "FULL_PARITY_SUMMARY.md").write_text(render_full_parity_summary(report), encoding="utf-8")
-        write_sha256sums(out_dir)
-        report["sha256sums"] = verify_sha256sums(out_dir)
-        return report
+        return _finalize_parity_artifacts(out_dir, report)
 
     serve_bin = Path(bt["serve_bin"])
 
@@ -881,6 +891,7 @@ def run_full_parity(
         dense_ctx=elastic_dense_ctx,
         park_host_mb=elastic_park_host_mb,
         target_tokens=elastic_target_tokens,
+        max_completion_tokens=elastic_max_tokens,
         extra_serve_args=plain_args,
         fake_smoke=fake_smoke,
         startup_timeout_s=startup_timeout_s,
@@ -902,18 +913,7 @@ def run_full_parity(
     report["all_gates_pass"] = all(bool(v) for v in report["gates"].values())
 
     # 8. Write master report, human summary, and SHA256SUMS (then self-verify SHA256SUMS).
-    shv.write_json(out_dir / "full_parity_report.json", report)
-    (out_dir / "FULL_PARITY_SUMMARY.md").write_text(render_full_parity_summary(report), encoding="utf-8")
-    write_sha256sums(out_dir)
-    sums_ver = verify_sha256sums(out_dir)
-    report["sha256sums"] = sums_ver
-    # Re-write summary + report with sha256sums verification count? Keep SHA256SUMS strictly matching files on disk:
-    # write summary with expected file count first, or re-seal SHA256SUMS once after stamping report/summary.
-    shv.write_json(out_dir / "full_parity_report.json", report)
-    (out_dir / "FULL_PARITY_SUMMARY.md").write_text(render_full_parity_summary(report), encoding="utf-8")
-    write_sha256sums(out_dir)
-    report["sha256sums"] = verify_sha256sums(out_dir)
-    return report
+    return _finalize_parity_artifacts(out_dir, report)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -948,6 +948,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--elastic-target-tokens", type=int, default=64000)
     p.add_argument("--elastic-dense-ctx", type=int, default=32768)
     p.add_argument("--elastic-park-host-mb", type=int, default=8192)
+    p.add_argument("--elastic-max-tokens", type=int, default=128)
     p.add_argument("--ignore-eos-max-tokens", type=int, default=48)
     p.add_argument("--anthropic-prefix-words", type=int, default=900)
     p.add_argument("--startup-timeout-s", type=float, default=180.0)
@@ -986,6 +987,7 @@ def main(argv: list[str] | None = None) -> int:
         elastic_target_tokens=args.elastic_target_tokens,
         elastic_dense_ctx=args.elastic_dense_ctx,
         elastic_park_host_mb=args.elastic_park_host_mb,
+        elastic_max_tokens=args.elastic_max_tokens,
         ignore_eos_max_tokens=args.ignore_eos_max_tokens,
         anthropic_prefix_words=args.anthropic_prefix_words,
         startup_timeout_s=args.startup_timeout_s,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 import subprocess
 import sys
@@ -11,12 +12,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 sys.path.insert(0, str(TOOLS_DIR))
 
 import strix_halo_full_parity as sfp  # noqa: E402
+import strix_halo_verify as shv  # noqa: E402
 
 
 def _write_full_parity_mock_serve(path: Path, sha256_hex: str) -> None:
@@ -415,6 +418,77 @@ class TestStrixHaloFullParity(unittest.TestCase):
         self.assertTrue(wrapper.exists())
         res = subprocess.run(["bash", "-n", str(wrapper)], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
+        help_res = subprocess.run([str(wrapper), "--help"], capture_output=True, text=True)
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("Usage:", help_res.stdout)
+        self.assertIn("--elastic-max-tokens", help_res.stdout)
+
+    def test_skip_build_expands_tilde_serve_bin_and_early_fail_seals_sha256sums(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            tilde_bin = fake_home / "ingine-serve-mock"
+            tilde_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            tilde_bin.chmod(0o755)
+
+            model_dir = root / "Inkling-2-Mini-ingine"
+            model_dir.mkdir()
+            (model_dir / "config.json").write_text('{"model_type": "inkling2"}\n', encoding="utf-8")
+
+            # Early-fail path 1: preflight fails (require_gfx1151=True with no gfx1151 detected) -> Gate 8 still sealed.
+            out_pre = root / "out_preflight_fail"
+            with mock.patch.object(shv, "parse_gfx_targets_from_rocminfo", return_value=[]):
+                rep_pre = sfp.run_full_parity(
+                    repo_root=REPO_ROOT,
+                    model_dir=model_dir,
+                    out_dir=out_pre,
+                    preset="cpu-dev",
+                    require_gfx1151=True,
+                    skip_build=True,
+                    serve_bin_override=Path("~/ingine-serve-mock"),
+                    node_label="early-fail-preflight",
+                )
+            self.assertFalse(rep_pre["all_gates_pass"])
+            self.assertFalse(rep_pre["gates"]["preflight"])
+            self.assertTrue(rep_pre["sha256sums"]["ok"])
+            disk_pre = json.loads((out_pre / "full_parity_report.json").read_text(encoding="utf-8"))
+            self.assertIn("sha256sums", disk_pre)
+            self.assertTrue(disk_pre["sha256sums"]["ok"])
+            summary_pre = (out_pre / "FULL_PARITY_SUMMARY.md").read_text(encoding="utf-8")
+            self.assertIn("| 8. `SHA256SUMS` Manifest | **PASS** |", summary_pre)
+            chk_pre = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(out_pre), capture_output=True, text=True)
+            self.assertEqual(chk_pre.returncode, 0, chk_pre.stdout + chk_pre.stderr)
+
+            # Early-fail path 2: --skip-build with `~/...` expands tilde before .exists(); mock dirty ldd -> build gate fails,
+            # proving tilde expansion succeeded (no ValueError) AND build early-fail path seals SHA256SUMS accurately.
+            out_bt = root / "out_build_fail"
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}), mock.patch.object(
+                shv,
+                "check_zero_cuda_linkage",
+                return_value={"zero_cuda_clean": False, "checked": [{"binary": str(tilde_bin), "cuda_libs": ["libcudart.so"]}]},
+            ):
+                rep_bt = sfp.run_full_parity(
+                    repo_root=REPO_ROOT,
+                    model_dir=model_dir,
+                    out_dir=out_bt,
+                    preset="cpu-dev",
+                    require_gfx1151=False,
+                    skip_build=True,
+                    serve_bin_override=Path("~/ingine-serve-mock"),
+                    node_label="early-fail-build",
+                )
+            self.assertFalse(rep_bt["all_gates_pass"])
+            self.assertTrue(rep_bt["gates"]["preflight"])
+            self.assertFalse(rep_bt["gates"]["build_ctest_zero_cuda"])
+            self.assertEqual(rep_bt["build_test"]["serve_bin"], str(tilde_bin.resolve()))
+            self.assertTrue(rep_bt["sha256sums"]["ok"])
+            disk_bt = json.loads((out_bt / "full_parity_report.json").read_text(encoding="utf-8"))
+            self.assertTrue(disk_bt["sha256sums"]["ok"])
+            summary_bt = (out_bt / "FULL_PARITY_SUMMARY.md").read_text(encoding="utf-8")
+            self.assertIn("| 8. `SHA256SUMS` Manifest | **PASS** |", summary_bt)
+            chk_bt = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=str(out_bt), capture_output=True, text=True)
+            self.assertEqual(chk_bt.returncode, 0, chk_bt.stdout + chk_bt.stderr)
 
 
 if __name__ == "__main__":

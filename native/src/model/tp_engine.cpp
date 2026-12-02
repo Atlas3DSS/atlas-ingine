@@ -16,7 +16,6 @@
 #include "core/hal.h"
 #include "core/host_memory.h"
 #include "core/ops.h"
-#include "core/sha256.h"
 #include "engine/log.h"
 #include "kernels/attn/attn.h"
 #include "kernels/batch/batch.h"
@@ -26,6 +25,7 @@
 #include "kernels/moe/moe.h"
 #include "kernels/prefill/prefill.h"
 #include "model/drafter.h"
+#include "model/kv_checkpoint.h"
 #include "model/model_kernels.h"
 #include "model/runtime.h"
 #include "model/weights_gguf.h"
@@ -1550,9 +1550,8 @@ class TpBatchGenerator final : public Generator {
       const hal::DeviceCaps dev_caps = hal::query_device_caps(0);
       backend_name_ = hal::backend_name(dev_caps.backend);
       device_arch_ = dev_caps.arch_name;
-      if (ranks_[0].weights.content_sha256.has_value()) {
-        content_sha256_ = ingine::sha256_hex(*ranks_[0].weights.content_sha256);
-      }
+      content_sha256_ = compute_runtime_content_sha256(ranks_[0].weights.content_sha256, options_.ablation,
+                                                       ranks_[0].ablation.active);
     }
 
     // Step 3: warmup & capture power-of-2 buckets across all 4 ranks concurrently
@@ -2171,9 +2170,8 @@ class TpSpecGenerator final : public Generator {
       const hal::DeviceCaps dev_caps = hal::query_device_caps(0);
       backend_name_ = hal::backend_name(dev_caps.backend);
       device_arch_ = dev_caps.arch_name;
-      if (ranks_[0].weights.content_sha256.has_value()) {
-        content_sha256_ = ingine::sha256_hex(*ranks_[0].weights.content_sha256);
-      }
+      content_sha256_ = compute_runtime_content_sha256(ranks_[0].weights.content_sha256, options_.ablation,
+                                                       ranks_[0].ablation.active);
     }
 
     // Capture decode CUDA graphs for M in widths
