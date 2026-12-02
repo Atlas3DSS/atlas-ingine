@@ -371,18 +371,37 @@ MultiMemoryFootprint compute_multi_footprint(const ThermalKvGeometry& geom, std:
   return mf;
 }
 
+namespace {
+inline const std::array<float, 65536>& fp16_to_f32_lut() noexcept {
+  static const std::array<float, 65536> lut = []() {
+    std::array<float, 65536> t{};
+    for (std::uint32_t i = 0; i < 65536u; ++i) {
+      t[i] = fp16_bits_to_f32(static_cast<std::uint16_t>(i));
+    }
+    return t;
+  }();
+  return lut;
+}
+}  // namespace
+
 DeepMetalMultiStore::DeepMetalMultiStore(ThermalKvGeometry geom, std::uint64_t max_ram_bytes)
-    : geom_(std::move(geom)), max_ram_bytes_(max_ram_bytes) {
+    : geom_(std::move(geom)), max_ram_bytes_(max_ram_bytes), lex_index_(std::make_shared<LexicalIndex>()) {
   geom_.validate();
   bg_k_sum_.assign(geom_.sub_stride(), 0.0);
   bg_k_sq_sum_.assign(geom_.sub_stride(), 0.0);
 }
 
+void DeepMetalMultiStore::detach_lex_index() {
+  if (!lex_index_) {
+    lex_index_ = std::make_shared<LexicalIndex>();
+  } else if (lex_index_.use_count() > 1) {
+    lex_index_ = std::make_shared<LexicalIndex>(*lex_index_);
+  }
+}
+
 void DeepMetalMultiStore::clear() {
   pages_.clear();
-  token_df_.clear();
-  posting_list_.clear();
-  logical_start_to_page_id_.clear();
+  lex_index_ = std::make_shared<LexicalIndex>();
   std::fill(bg_k_sum_.begin(), bg_k_sum_.end(), 0.0);
   std::fill(bg_k_sq_sum_.begin(), bg_k_sq_sum_.end(), 0.0);
   used_bytes_ = 0;
@@ -392,13 +411,15 @@ void DeepMetalMultiStore::clear() {
 }
 
 int DeepMetalMultiStore::find_page_by_logical_start(std::int64_t logical_start) const noexcept {
-  auto it = logical_start_to_page_id_.find(logical_start);
-  return (it != logical_start_to_page_id_.end()) ? it->second : -1;
+  if (!lex_index_) return -1;
+  auto it = lex_index_->logical_start_to_page_id.find(logical_start);
+  return (it != lex_index_->logical_start_to_page_id.end()) ? it->second : -1;
 }
 
 std::uint32_t DeepMetalMultiStore::token_doc_freq(std::int32_t tid) const noexcept {
-  auto it = token_df_.find(tid);
-  return (it == token_df_.end()) ? 0u : it->second;
+  if (!lex_index_) return 0u;
+  auto it = lex_index_->token_df.find(tid);
+  return (it == lex_index_->token_df.end()) ? 0u : it->second;
 }
 
 std::vector<std::int64_t> DeepMetalMultiStore::collect_active_gap_next_starts(
@@ -724,15 +745,16 @@ int DeepMetalMultiStore::park_page_pre_rope_f32(std::int64_t logical_start, int 
   }
 
   total_sub_blocks_ += static_cast<std::uint64_t>(n_sub);
+  detach_lex_index();
   for (std::int32_t tid : rec->unique_token_ids) {
-    const std::uint32_t df = ++token_df_[tid];
+    const std::uint32_t df = ++lex_index_->token_df[tid];
     if (df <= 512u) {
-      posting_list_[tid].push_back(rec->page_id);
+      lex_index_->posting_list[tid].push_back(rec->page_id);
     } else if (df == 513u) {
-      posting_list_.erase(tid);
+      lex_index_->posting_list.erase(tid);
     }
   }
-  logical_start_to_page_id_[rec->logical_start] = rec->page_id;
+  lex_index_->logical_start_to_page_id[rec->logical_start] = rec->page_id;
   const int out_page_id = rec->page_id;
   pages_.push_back(std::move(rec));
   used_bytes_ += page_host_bytes;
@@ -829,15 +851,16 @@ int DeepMetalMultiStore::park_page_prepacked_external(std::int64_t logical_start
   }
 
   total_sub_blocks_ += static_cast<std::uint64_t>(n_sub);
+  detach_lex_index();
   for (std::int32_t tid : rec->unique_token_ids) {
-    const std::uint32_t df = ++token_df_[tid];
+    const std::uint32_t df = ++lex_index_->token_df[tid];
     if (df <= 512u) {
-      posting_list_[tid].push_back(rec->page_id);
+      lex_index_->posting_list[tid].push_back(rec->page_id);
     } else if (df == 513u) {
-      posting_list_.erase(tid);
+      lex_index_->posting_list.erase(tid);
     }
   }
-  logical_start_to_page_id_[rec->logical_start] = rec->page_id;
+  lex_index_->logical_start_to_page_id[rec->logical_start] = rec->page_id;
   const int out_page_id = rec->page_id;
   pages_.push_back(std::move(rec));
   used_bytes_ += page_host_bytes;
@@ -962,15 +985,15 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
   std::vector<std::pair<std::int32_t, double>> q_idf_terms;
   std::vector<std::int32_t> uniq_q_sorted;
   double q_idf_norm = 0.0;
-  if (query_token_ids && !query_token_ids->empty() && !token_df_.empty() && opts.idf_weight > 0.0) {
+  if (query_token_ids && !query_token_ids->empty() && !lex_index_->token_df.empty() && opts.idf_weight > 0.0) {
     uniq_q_sorted = *query_token_ids;
     std::sort(uniq_q_sorted.begin(), uniq_q_sorted.end());
     uniq_q_sorted.erase(std::unique(uniq_q_sorted.begin(), uniq_q_sorted.end()), uniq_q_sorted.end());
     const double n_docs = double(pages_.size());
     const std::uint32_t max_df = std::max<std::uint32_t>(1u, std::uint32_t(pages_.size() / 2));
     for (std::int32_t tid : uniq_q_sorted) {
-      auto it = token_df_.find(tid);
-      if (it == token_df_.end() || it->second == 0 || it->second > max_df) continue;
+      auto it = lex_index_->token_df.find(tid);
+      if (it == lex_index_->token_df.end() || it->second == 0 || it->second > max_df) continue;
       const double w = idf_term_weight(n_docs, it->second);
       if (w > 0.0) {
         q_idf_terms.emplace_back(tid, w);
@@ -1045,8 +1068,8 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
     std::vector<std::uint8_t> in_cand(n_pages, 0);
     for (const auto& [tid, w] : q_idf_terms) {
       (void)w;
-      auto pit = posting_list_.find(tid);
-      if (pit == posting_list_.end()) continue;
+      auto pit = lex_index_->posting_list.find(tid);
+      if (pit == lex_index_->posting_list.end()) continue;
       for (std::int32_t pid : pit->second) {
         if (pid >= 0 && static_cast<std::size_t>(pid) < n_pages && !in_cand[static_cast<std::size_t>(pid)]) {
           in_cand[static_cast<std::size_t>(pid)] = 1;
@@ -1122,9 +1145,13 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
   const int k_focus = std::min<int>(8, n_q_tokens);
   const double inv_total_heads = 1.0 / double(L * nkv);
 
+  const auto& f16_lut = fp16_to_f32_lut();
+  const float* bg_mean_ptr = bg_mean.data();
+  const float* bg_sig_ptr = bg_sigma_sq.data();
   auto worker = [&](std::size_t c_begin, std::size_t c_end) {
     std::vector<double> best_t(static_cast<std::size_t>(n_q_tokens), -1e9);
     std::vector<float> k_norm(sub_stride, 0.0f);
+    float* kn_ptr = k_norm.data();
     for (std::size_t ci = c_begin; ci < c_end; ++ci) {
       const std::size_t pi = cand_indices[ci];
       const auto& p = *pages_[pi];
@@ -1136,25 +1163,50 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
           const std::size_t l_off = static_cast<std::size_t>(l) * static_cast<std::size_t>(kv_dim);
           for (int g = 0; g < nkv; ++g) {
             const std::size_t h_off = l_off + static_cast<std::size_t>(g) * static_cast<std::size_t>(hd);
+            float* dst_h = kn_ptr + h_off;
+            const std::uint16_t* src_h = sb_src + h_off;
+            const float* bg_h = bg_mean_ptr + h_off;
             float n2 = 0.0f;
-            for (int d = 0; d < d_begin; ++d) k_norm[h_off + static_cast<std::size_t>(d)] = 0.0f;
+            for (int d = 0; d < d_begin; ++d) dst_h[d] = 0.0f;
             for (int d = d_begin; d < hd; ++d) {
-              const float kc = fp16_bits_to_f32(sb_src[h_off + static_cast<std::size_t>(d)]) -
-                               bg_mean[h_off + static_cast<std::size_t>(d)];
-              k_norm[h_off + static_cast<std::size_t>(d)] = kc;
+              const float kc = f16_lut[src_h[d]] - bg_h[d];
+              dst_h[d] = kc;
               n2 += kc * kc;
             }
             const float denom =
-                n2 + bg_sigma_sq[static_cast<std::size_t>(l) * static_cast<std::size_t>(nkv) + static_cast<std::size_t>(g)] +
+                n2 + bg_sig_ptr[static_cast<std::size_t>(l) * static_cast<std::size_t>(nkv) + static_cast<std::size_t>(g)] +
                 1e-12f;
             const float inv = (n2 > 1e-18f) ? (1.0f / std::sqrt(denom)) : 0.0f;
-            for (int d = d_begin; d < hd; ++d) k_norm[h_off + static_cast<std::size_t>(d)] *= inv;
+            for (int d = d_begin; d < hd; ++d) dst_h[d] *= inv;
           }
         }
-        for (int t = 0; t < n_q_tokens; ++t) {
+        int t = 0;
+        for (; t + 3 < n_q_tokens; t += 4) {
+          const float* qt0 = q_hat.data() + static_cast<std::size_t>(t + 0) * sub_stride;
+          const float* qt1 = q_hat.data() + static_cast<std::size_t>(t + 1) * sub_stride;
+          const float* qt2 = q_hat.data() + static_cast<std::size_t>(t + 2) * sub_stride;
+          const float* qt3 = q_hat.data() + static_cast<std::size_t>(t + 3) * sub_stride;
+          float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+          for (std::size_t idx = 0; idx < sub_stride; ++idx) {
+            const float kv = kn_ptr[idx];
+            a0 += qt0[idx] * kv;
+            a1 += qt1[idx] * kv;
+            a2 += qt2[idx] * kv;
+            a3 += qt3[idx] * kv;
+          }
+          const double s0 = double(a0) * inv_total_heads;
+          const double s1 = double(a1) * inv_total_heads;
+          const double s2 = double(a2) * inv_total_heads;
+          const double s3 = double(a3) * inv_total_heads;
+          if (s0 > best_t[static_cast<std::size_t>(t + 0)]) best_t[static_cast<std::size_t>(t + 0)] = s0;
+          if (s1 > best_t[static_cast<std::size_t>(t + 1)]) best_t[static_cast<std::size_t>(t + 1)] = s1;
+          if (s2 > best_t[static_cast<std::size_t>(t + 2)]) best_t[static_cast<std::size_t>(t + 2)] = s2;
+          if (s3 > best_t[static_cast<std::size_t>(t + 3)]) best_t[static_cast<std::size_t>(t + 3)] = s3;
+        }
+        for (; t < n_q_tokens; ++t) {
           const float* qt = q_hat.data() + static_cast<std::size_t>(t) * sub_stride;
           float acc = 0.0f;
-          for (std::size_t idx = 0; idx < sub_stride; ++idx) acc += qt[idx] * k_norm[idx];
+          for (std::size_t idx = 0; idx < sub_stride; ++idx) acc += qt[idx] * kn_ptr[idx];
           const double sim = double(acc) * inv_total_heads;
           if (sim > best_t[static_cast<std::size_t>(t)]) best_t[static_cast<std::size_t>(t)] = sim;
         }
@@ -1235,7 +1287,7 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
   }
 
   // 4. General 2-hop rare-IDF bridge expansion from surviving Pass-1 pages.
-  if (opts.two_hop_bridge && !hits.empty() && top_k > 1 && !token_df_.empty()) {
+  if (opts.two_hop_bridge && !hits.empty() && top_k > 1 && !lex_index_->token_df.empty()) {
     const int k1 = (opts.two_hop_pass1_k > 0) ? std::min(top_k, opts.two_hop_pass1_k) : std::max(2, top_k / 2);
     const int take_p1 = std::min<int>(k1, static_cast<int>(hits.size()));
     const int k2 = top_k - take_p1;
@@ -1252,8 +1304,8 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
         const auto& rec = *pages_[static_cast<std::size_t>(h.page_id)];
         for (std::int32_t tid : rec.unique_token_ids) {
           if (!uniq_q_sorted.empty() && std::binary_search(uniq_q_sorted.begin(), uniq_q_sorted.end(), tid)) continue;
-          auto it = token_df_.find(tid);
-          if (it == token_df_.end() || it->second < 2u || it->second > max_bridge_df) continue;
+          auto it = lex_index_->token_df.find(tid);
+          if (it == lex_index_->token_df.end() || it->second < 2u || it->second > max_bridge_df) continue;
           const double w = idf_term_weight(n_docs, it->second);
           if (w > 0.0) bridge_w_map[tid] = std::max(bridge_w_map[tid], w);
         }
@@ -1279,8 +1331,8 @@ std::vector<MultiRetrievalHit> DeepMetalMultiStore::retrieve_top_k_v3(
         std::vector<std::uint8_t> seen(n_pages, 0);
         for (const auto& [tid, w] : bridge_terms) {
           (void)w;
-          auto pit = posting_list_.find(tid);
-          if (pit != posting_list_.end()) {
+          auto pit = lex_index_->posting_list.find(tid);
+          if (pit != lex_index_->posting_list.end()) {
             for (std::int32_t pid : pit->second) {
               if (pid >= 0 && static_cast<std::size_t>(pid) < n_pages && !picked[static_cast<std::size_t>(pid)] &&
                   !seen[static_cast<std::size_t>(pid)]) {

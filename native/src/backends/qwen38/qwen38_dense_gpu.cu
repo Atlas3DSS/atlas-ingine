@@ -449,6 +449,12 @@ struct Qwen38DenseBackend::Impl {
   DevBuf<std::uint16_t> thermal_centroids_dev;
   DevBuf<std::uint32_t> thermal_crc_dev;
   DevBuf<float> thermal_rope_cs_dev;
+  DevBuf<__nv_bfloat16*> thermal_mut_k_ptrs_dev;
+  DevBuf<__nv_bfloat16*> thermal_mut_v_ptrs_dev;
+  DevBuf<std::uint32_t> thermal_rehyd_crc_out_dev;
+  DevBuf<std::uint8_t> thermal_rehyd_q4_staging_dev;
+  DevBuf<float> thermal_saved_conv_dev;
+  DevBuf<float> thermal_saved_rec_dev;
 
   // Lazily allocated cuBLASLt TensorCore BF16-dequant prefill handle & reusable single-matrix scratch (0 VRAM when unused).
   struct LtPlan {
@@ -458,8 +464,17 @@ struct Qwen38DenseBackend::Impl {
     cublasLtMatrixLayout_t c = nullptr;
     cublasLtMatmulAlgo_t algo{};
   };
+  struct LtFp8Plan {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a = nullptr;
+    cublasLtMatrixLayout_t b = nullptr;
+    cublasLtMatrixLayout_t c = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+    bool supported = false;
+  };
   cublasLtHandle_t cublas_lt = nullptr;
   std::unordered_map<std::uint64_t, LtPlan> lt_plans;
+  std::unordered_map<std::uint64_t, LtFp8Plan> lt_fp8_plans;
   DevBuf<std::uint8_t> cublas_ws;
   DevBuf<__nv_bfloat16> tc_w_bf16;
   DevBuf<__nv_bfloat16> tc_x_bf16;
@@ -467,6 +482,10 @@ struct Qwen38DenseBackend::Impl {
   int tc_x_cached_m = 0;
   int tc_x_cached_k = 0;
   float tc_x_cached_scale = -1.0f;
+  const float* tc_x_fp8_cached_src = nullptr;
+  int tc_x_fp8_cached_m = 0;
+  int tc_x_fp8_cached_k = 0;
+  float tc_x_fp8_cached_scale = -1.0f;
 
   // Optional Shifter Quant runtime state (#984, zero VRAM when mode == Off).
   Qwen38ShifterStats shifter_stats{};
@@ -515,14 +534,75 @@ struct Qwen38DenseBackend::Impl {
   }
 
   bool cublas_bf16_supported = false;
+  bool cublas_fp8_supported = false;
   int logical_max_ctx = 0;
   bool use_tc_sm120 = false;
   DevBuf<std::uint8_t> tc_x_e4m3;
   DevBuf<__half> tc_x_f16;
   DevBuf<float> tc_inv_f32;
   DevBuf<float> tc_partial_f32;
+  std::size_t tc_x_e4m3_init_count = 0;
+  std::size_t tc_inv_f32_init_count = 0;
   std::uint64_t tc_sm120_nvfp4_calls = 0;
   std::uint64_t tc_sm120_fp8_calls = 0;
+  const float* tc_sm120_x_cached_src = nullptr;
+  int tc_sm120_x_cached_m = 0;
+  int tc_sm120_x_cached_k = 0;
+  Qwen38Sm120TcKind tc_sm120_x_cached_kind = Qwen38Sm120TcKind::TargetCalFp8E4m3;
+  float tc_sm120_x_cached_scale = -1.0f;
+
+  // Phase 5 batched graph-capture-safe decode buffers and per-B CUDA Graph cache.
+  DevBuf<int> decode_phys_pos_dev;
+  DevBuf<std::int64_t> decode_rope_pos_dev;
+  DevBuf<float*> decode_conv_ptrs_dev;
+  DevBuf<float*> decode_rec_ptrs_dev;
+  DevBuf<__nv_bfloat16*> decode_k_ptrs_dev;
+  DevBuf<__nv_bfloat16*> decode_v_ptrs_dev;
+  DevBuf<float> decode_split_scratch_dev;
+  struct DecodeGraphPtrFingerprint {
+    const void* token_ids = nullptr;
+    const void* phys_pos = nullptr;
+    const void* rope_pos = nullptr;
+    const void* conv_ptrs = nullptr;
+    const void* rec_ptrs = nullptr;
+    const void* k_ptrs = nullptr;
+    const void* v_ptrs = nullptr;
+    const void* split_scratch = nullptr;
+    const void* tc_x_e4m3_p = nullptr;
+    const void* tc_x_f16_p = nullptr;
+    const void* tc_inv_p = nullptr;
+    const void* tc_partial_p = nullptr;
+    const void* act_quant_p = nullptr;
+    bool operator==(const DecodeGraphPtrFingerprint&) const = default;
+  };
+  struct DecodeGraphEntry {
+    cudaGraphExec_t exec = nullptr;
+    DecodeGraphPtrFingerprint fp{};
+    std::uint64_t nvfp4_calls = 0;
+    std::uint64_t fp8_calls = 0;
+    int warmup_runs = 0;
+  };
+  std::unordered_map<int, DecodeGraphEntry> decode_graphs;
+  std::vector<int> last_decode_slots;
+  bool decode_graph_disabled = false;
+
+  void clear_decode_graphs() noexcept {
+    for (auto& [b, entry] : decode_graphs) {
+      if (entry.exec != nullptr) {
+        (void)cudaGraphExecDestroy(entry.exec);
+        entry.exec = nullptr;
+      }
+    }
+    decode_graphs.clear();
+    last_decode_slots.clear();
+  }
+
+  DecodeGraphPtrFingerprint current_decode_graph_fp() const noexcept {
+    return DecodeGraphPtrFingerprint{
+        token_ids_dev.ptr, decode_phys_pos_dev.ptr, decode_rope_pos_dev.ptr, decode_conv_ptrs_dev.ptr,
+        decode_rec_ptrs_dev.ptr, decode_k_ptrs_dev.ptr, decode_v_ptrs_dev.ptr, decode_split_scratch_dev.ptr,
+        tc_x_e4m3.ptr, tc_x_f16.ptr, tc_inv_f32.ptr, tc_partial_f32.ptr, act_quant_scratch.ptr};
+  }
   // Unified Tier-0 VRAM backing pool for immutable DeepMetalMultiStore Q4_0 cold pages + exact
   // deduplicated atomic Host-RAM accounting across zero-copy shared MultiParkedPage handles.
   struct ColdVramPool {
@@ -536,6 +616,7 @@ struct Qwen38DenseBackend::Impl {
     std::atomic<std::uint64_t> total_host_fallbacks{0};
     std::mutex transfer_mu;
     cudaStream_t transfer_stream = nullptr;
+    std::atomic<cudaStream_t> compute_stream{nullptr};
 
     explicit ColdVramPool(int dev_id) : device_id(dev_id) {
       if (cudaSetDevice(device_id) == cudaSuccess) {
@@ -939,7 +1020,8 @@ struct Qwen38DenseBackend::Impl {
     if (opts.use_chunkwise_gdn && seq_len >= 16) {
       qwen38_cuda_gdn_chunkwise_wy_prefill_f32(conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight,
                                                rms_eps, seq_len, num_k_heads, num_v_heads, k_dim, v_dim,
-                                               recurrent_state, gdn_scratch.ptr, out_seq, gdn_wy_ctx, ctx.stream);
+                                               recurrent_state, gdn_scratch.ptr, out_seq, gdn_wy_ctx, ctx.stream,
+                                               opts.use_gdn_tf32);
     } else {
       qwen38_cuda_gdn_recurrent_prefill_f32(conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight, rms_eps,
                                             seq_len, num_k_heads, num_v_heads, k_dim, v_dim, recurrent_state,
@@ -968,6 +1050,12 @@ struct Qwen38DenseBackend::Impl {
     }
     if (tc_prefill_active && shifter_stats.mode == Qwen38ShifterMode::Off) {
       abi += ";prefill=tc_bf16";
+      if (opts.use_fp8_prefill && cublas_fp8_supported) {
+        abi += ";prefill_fp8=1";
+      }
+    }
+    if (opts.use_gdn_tf32 && cublas_bf16_supported) {
+      abi += ";gdn_tf32=1";
     }
     if (shifter_stats.mode != Qwen38ShifterMode::Off) {
       abi += std::string(";shifter=") + to_string(shifter_stats.mode) + (shifter_stats.mlp_only ? ":mlp" : ":all");
@@ -990,15 +1078,33 @@ struct Qwen38DenseBackend::Impl {
         static_cast<std::uint64_t>(thermal_pos_dev.count) * sizeof(std::int64_t) +
         static_cast<std::uint64_t>(thermal_k_ptrs_dev.count + thermal_v_ptrs_dev.count) * sizeof(const __nv_bfloat16*) +
         static_cast<std::uint64_t>(thermal_centroids_dev.count) * sizeof(std::uint16_t) +
-        static_cast<std::uint64_t>(thermal_crc_dev.count) * sizeof(std::uint32_t) +
-        static_cast<std::uint64_t>(thermal_rope_cs_dev.count) * sizeof(float);
+        static_cast<std::uint64_t>(thermal_crc_dev.count + thermal_rehyd_crc_out_dev.count) * sizeof(std::uint32_t) +
+        static_cast<std::uint64_t>(thermal_rope_cs_dev.count + thermal_saved_conv_dev.count +
+                                   thermal_saved_rec_dev.count) *
+            sizeof(float) +
+        static_cast<std::uint64_t>(thermal_mut_k_ptrs_dev.count + thermal_mut_v_ptrs_dev.count) *
+            sizeof(__nv_bfloat16*) +
+        static_cast<std::uint64_t>(thermal_rehyd_q4_staging_dev.count);
+    const std::uint64_t decode_bytes =
+        static_cast<std::uint64_t>(decode_phys_pos_dev.count) * sizeof(int) +
+        static_cast<std::uint64_t>(decode_rope_pos_dev.count) * sizeof(std::int64_t) +
+        static_cast<std::uint64_t>(decode_conv_ptrs_dev.count + decode_rec_ptrs_dev.count) * sizeof(float*) +
+        static_cast<std::uint64_t>(decode_k_ptrs_dev.count + decode_v_ptrs_dev.count) * sizeof(__nv_bfloat16*) +
+        static_cast<std::uint64_t>(decode_split_scratch_dev.count) * sizeof(float);
+    const std::uint64_t tc_e4m3_extra =
+        (tc_x_e4m3.count > tc_x_e4m3_init_count) ? static_cast<std::uint64_t>(tc_x_e4m3.count - tc_x_e4m3_init_count)
+                                                 : 0ull;
+    const std::uint64_t tc_inv_extra =
+        (tc_inv_f32.count > tc_inv_f32_init_count)
+            ? static_cast<std::uint64_t>(tc_inv_f32.count - tc_inv_f32_init_count) * sizeof(float)
+            : 0ull;
     const std::uint64_t cublas_bytes =
-        static_cast<std::uint64_t>(cublas_ws.count) +
+        static_cast<std::uint64_t>(cublas_ws.count) + tc_e4m3_extra + tc_inv_extra +
         static_cast<std::uint64_t>(tc_w_bf16.count + tc_x_bf16.count) * sizeof(__nv_bfloat16);
     const std::uint64_t gdn_wy_bytes = gdn_wy_ctx.device_bytes();
     const std::uint64_t attn_tc_bytes = attn_tc_ctx.device_bytes();
     const std::uint64_t shifter_bytes = shifter_stats.resident_bytes + shifter_stats.workspace_bytes;
-    return embed_bytes + thermal_bytes + cublas_bytes + gdn_wy_bytes + attn_tc_bytes + shifter_bytes;
+    return embed_bytes + thermal_bytes + decode_bytes + cublas_bytes + gdn_wy_bytes + attn_tc_bytes + shifter_bytes;
   }
 
   explicit Impl(int dev_id) : ctx(dev_id) {
@@ -1006,12 +1112,16 @@ struct Qwen38DenseBackend::Impl {
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev_id) == cudaSuccess) {
       cublas_bf16_supported = (prop.major >= 8);
+      cublas_fp8_supported = (prop.major > 8 || (prop.major == 8 && prop.minor >= 9));
     }
   }
   ~Impl() {
     ctx.bind_to_current_thread();
     thermal_packer.shutdown();
+    ctx.synchronize();
+    clear_decode_graphs();
     if (cold_vram_pool) {
+      cold_vram_pool->compute_stream.store(nullptr, std::memory_order_release);
       cold_vram_pool->vram_budget_bytes.store(0, std::memory_order_relaxed);
       cold_vram_pool->parked_vram_used_fn = nullptr;
     }
@@ -1032,6 +1142,13 @@ struct Qwen38DenseBackend::Impl {
       if (p.op) cublasLtMatmulDescDestroy(p.op);
     }
     lt_plans.clear();
+    for (auto& [k, p] : lt_fp8_plans) {
+      if (p.c) cublasLtMatrixLayoutDestroy(p.c);
+      if (p.b) cublasLtMatrixLayoutDestroy(p.b);
+      if (p.a) cublasLtMatrixLayoutDestroy(p.a);
+      if (p.op) cublasLtMatmulDescDestroy(p.op);
+    }
+    lt_fp8_plans.clear();
     if (cublas_lt != nullptr) {
       cublasLtDestroy(cublas_lt);
       cublas_lt = nullptr;
@@ -1105,6 +1222,66 @@ struct Qwen38DenseBackend::Impl {
            "matmul");
   }
 
+  bool try_run_cublas_lt_fp8_to_f32(const std::uint8_t* w_e4m3, const std::uint8_t* x_e4m3, float* out_f32, int m,
+                                    int out_f, int in_f, float alpha) {
+    if ((in_f & 15) != 0 || (out_f & 15) != 0 || (m & 15) != 0 ||
+        ((reinterpret_cast<std::uintptr_t>(w_e4m3) | reinterpret_cast<std::uintptr_t>(x_e4m3) |
+          reinterpret_cast<std::uintptr_t>(out_f32)) &
+         15u) != 0u) {
+      return false;
+    }
+    ensure_cublas_lt();
+    const std::uint64_t key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(m)) << 40) |
+                              (static_cast<std::uint64_t>(static_cast<std::uint32_t>(out_f)) << 20) |
+                              static_cast<std::uint64_t>(static_cast<std::uint32_t>(in_f));
+    auto it = lt_fp8_plans.find(key);
+    if (it == lt_fp8_plans.end()) {
+      LtFp8Plan p;
+      cublasLtMatmulPreference_t pref = nullptr;
+      auto cleanup = [&]() {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (p.c) cublasLtMatrixLayoutDestroy(p.c);
+        if (p.b) cublasLtMatrixLayoutDestroy(p.b);
+        if (p.a) cublasLtMatrixLayoutDestroy(p.a);
+        if (p.op) cublasLtMatmulDescDestroy(p.op);
+        p = LtFp8Plan{};
+      };
+      const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+      const std::size_t ws_bytes = cublas_ws.count;
+      cublasLtMatmulHeuristicResult_t heur{};
+      int found = 0;
+      const bool ok =
+          cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&p.a, CUDA_R_8F_E4M3, in_f, out_f, in_f) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&p.b, CUDA_R_8F_E4M3, in_f, m, in_f) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatrixLayoutCreate(&p.c, CUDA_R_32F, out_f, m, out_f) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulPreferenceCreate(&pref) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+                                               sizeof(ws_bytes)) == CUBLAS_STATUS_SUCCESS &&
+          cublasLtMatmulAlgoGetHeuristic(cublas_lt, p.op, p.a, p.b, p.c, p.c, pref, 1, &heur, &found) ==
+              CUBLAS_STATUS_SUCCESS &&
+          found > 0;
+      if (pref) cublasLtMatmulPreferenceDestroy(pref);
+      pref = nullptr;
+      if (ok) {
+        p.algo = heur.algo;
+        p.supported = true;
+      } else {
+        cleanup();
+      }
+      it = lt_fp8_plans.emplace(key, p).first;
+    }
+    const LtFp8Plan& p = it->second;
+    if (!p.supported) return false;
+    const float beta = 0.0f;
+    const cublasStatus_t st =
+        cublasLtMatmul(cublas_lt, p.op, &alpha, w_e4m3, p.a, x_e4m3, p.b, &beta, out_f32, p.c, out_f32, p.c, &p.algo,
+                       cublas_ws.ptr, cublas_ws.count, ctx.stream);
+    return st == CUBLAS_STATUS_SUCCESS;
+  }
+
   void tc_sm120_run_with_produced(const DevProj& p, int m, float gain, float* out) {
     const bool is_cal_fp8 = (p.tc_sm120_plan.kind == Qwen38Sm120TcKind::TargetCalFp8E4m3);
     const bool is_fp4 = (p.quant == Qwen38LinearQuantKind::Nvfp4);
@@ -1115,22 +1292,46 @@ struct Qwen38DenseBackend::Impl {
     else ++tc_sm120_fp8_calls;
   }
 
-  void tc_sm120_proj_single(const DevProj& p, const float* x, int m, float* out) {
+  void tc_sm120_proj_single(const DevProj& p, const float* x, int m, float* out, bool reuse_cached_x = false) {
+    const float eff_scale =
+        (p.tc_sm120_plan.kind == Qwen38Sm120TcKind::TargetCalFp8E4m3) ? p.input_scale : 0.0f;
+    const bool hit = reuse_cached_x && (tc_sm120_x_cached_src == x) && (tc_sm120_x_cached_m == m) &&
+                     (tc_sm120_x_cached_k == p.in_features) && (tc_sm120_x_cached_kind == p.tc_sm120_plan.kind) &&
+                     (tc_sm120_x_cached_scale == eff_scale);
     if (p.tc_sm120_plan.kind == Qwen38Sm120TcKind::TargetCalFp8E4m3) {
-      qwen38_tc_sm120_produce_e4m3(x, tc_x_e4m3.ptr, tc_inv_f32.ptr, m, p.in_features, p.input_scale, ctx.stream);
+      if (!hit) {
+        qwen38_tc_sm120_produce_e4m3(x, tc_x_e4m3.ptr, tc_inv_f32.ptr, m, p.in_features, p.input_scale, ctx.stream);
+        tc_sm120_x_cached_src = x;
+        tc_sm120_x_cached_m = m;
+        tc_sm120_x_cached_k = p.in_features;
+        tc_sm120_x_cached_kind = p.tc_sm120_plan.kind;
+        tc_sm120_x_cached_scale = eff_scale;
+      }
       tc_sm120_run_with_produced(p, m, p.input_scale * p.weight_scale, out);
     } else {
       const float gain = (p.quant == Qwen38LinearQuantKind::Nvfp4) ? p.weight_scale_2 : p.weight_scale;
-      qwen38_tc_sm120_produce_f16(x, tc_x_f16.ptr, tc_inv_f32.ptr, m, p.in_features, ctx.stream);
+      if (!hit) {
+        qwen38_tc_sm120_produce_f16(x, tc_x_f16.ptr, tc_inv_f32.ptr, m, p.in_features, ctx.stream);
+        tc_sm120_x_cached_src = x;
+        tc_sm120_x_cached_m = m;
+        tc_sm120_x_cached_k = p.in_features;
+        tc_sm120_x_cached_kind = p.tc_sm120_plan.kind;
+        tc_sm120_x_cached_scale = eff_scale;
+      }
       tc_sm120_run_with_produced(p, m, gain, out);
     }
   }
 
   void proj_forward_f32(const DevProj& p, const float* x, int m, float* out, bool reuse_cached_x_bf16 = false) {
     if (m <= 0) throw std::invalid_argument("proj_forward_f32 m <= 0");
+    if (!reuse_cached_x_bf16) {
+      tc_x_cached_src = nullptr;
+      tc_x_fp8_cached_src = nullptr;
+      tc_sm120_x_cached_src = nullptr;
+    }
 #if defined(INGINE_HAS_SHIFTER_QUANT)
     if (p.shq_plan != nullptr) {
-      tc_x_cached_src = nullptr;
+      tc_x_cached_src = nullptr; tc_x_fp8_cached_src = nullptr; tc_sm120_x_cached_src = nullptr;
       shq_status st = SHQ_OK;
       if (p.shq_phased) {
         const shq_activation act = (m >= 16) ? SHQ_ACTIVATION_A4 : SHQ_ACTIVATION_A8;
@@ -1145,6 +1346,42 @@ struct Qwen38DenseBackend::Impl {
       return;
     }
 #endif
+    if (opts.use_tc_prefill && opts.use_fp8_prefill && cublas_fp8_supported && m >= 16 &&
+        p.quant == Qwen38LinearQuantKind::Fp8E4M3 && opts.use_calibrated_fp8 && p.input_scale > 0.0f &&
+        (!p.tc_sm120 || p.tc_sm120_plan.kind == Qwen38Sm120TcKind::TargetCalFp8E4m3) &&
+        (p.in_features & 63) == 0 && (p.out_features & 15) == 0 && (m & 15) == 0) {
+      const std::size_t x_elems = static_cast<std::size_t>(m) * static_cast<std::size_t>(p.in_features);
+      if (tc_x_e4m3.count < x_elems) {
+        tc_x_e4m3.allocate(x_elems);
+        tc_x_fp8_cached_src = nullptr;
+      }
+      if (tc_inv_f32.count < static_cast<std::size_t>(m)) {
+        tc_inv_f32.allocate(static_cast<std::size_t>(m));
+      }
+      const bool hit_fp8_x = reuse_cached_x_bf16 && (tc_x_fp8_cached_src == x) && (tc_x_fp8_cached_m == m) &&
+                             (tc_x_fp8_cached_k == p.in_features) && (tc_x_fp8_cached_scale == p.input_scale);
+      if (!hit_fp8_x) {
+        qwen38_tc_sm120_produce_e4m3(x, tc_x_e4m3.ptr, tc_inv_f32.ptr, m, p.in_features, p.input_scale, ctx.stream);
+        tc_x_fp8_cached_src = x;
+        tc_x_fp8_cached_m = m;
+        tc_x_fp8_cached_k = p.in_features;
+        tc_x_fp8_cached_scale = p.input_scale;
+      }
+      const std::uint8_t* w_e4m3 = p.w_u8;
+      if (p.tc_sm120) {
+        const std::size_t w_elems =
+            static_cast<std::size_t>(p.out_features) * static_cast<std::size_t>(p.in_features);
+        const std::size_t need_bf16 = (w_elems + 1u) >> 1;
+        if (tc_w_bf16.count < need_bf16) tc_w_bf16.allocate(need_bf16);
+        auto* dst_u8 = reinterpret_cast<std::uint8_t*>(tc_w_bf16.ptr);
+        qwen38_tc_sm120_unpack_fp8_to_rowmajor(p.w_u8, p.out_features, p.in_features, dst_u8, ctx.stream);
+        w_e4m3 = dst_u8;
+      }
+      if (try_run_cublas_lt_fp8_to_f32(w_e4m3, tc_x_e4m3.ptr, out, m, p.out_features, p.in_features,
+                                       p.input_scale * p.weight_scale)) {
+        return;
+      }
+    }
     if (opts.use_tc_prefill && cublas_bf16_supported && m >= 16) {
       const std::size_t x_elems = static_cast<std::size_t>(m) * static_cast<std::size_t>(p.in_features);
       const float eff_in_scale =
@@ -1153,7 +1390,7 @@ struct Qwen38DenseBackend::Impl {
               : 0.0f;
       if (tc_x_bf16.count < x_elems) {
         tc_x_bf16.allocate(x_elems);
-        tc_x_cached_src = nullptr;
+        tc_x_cached_src = nullptr; tc_x_fp8_cached_src = nullptr;
       }
       const bool hit_x_cache = reuse_cached_x_bf16 && (tc_x_cached_src == x) && (tc_x_cached_m == m) &&
                                (tc_x_cached_k == p.in_features) && (tc_x_cached_scale == eff_in_scale);
@@ -1216,11 +1453,12 @@ struct Qwen38DenseBackend::Impl {
       run_cublas_lt_bf16_to_f32(w_bf16, tc_x_bf16.ptr, out, m, p.out_features, p.in_features, alpha);
       return;
     }
-    tc_x_cached_src = nullptr;
+    tc_x_cached_src = nullptr; tc_x_fp8_cached_src = nullptr;
     if (p.tc_sm120) {
-      tc_sm120_proj_single(p, x, m, out);
+      tc_sm120_proj_single(p, x, m, out, reuse_cached_x_bf16);
       return;
     }
+    tc_sm120_x_cached_src = nullptr;
 
     if (p.quant == Qwen38LinearQuantKind::Bf16) {
       qwen38_cuda_bf16_linear_f32_batched(x, p.w_bf16, m, p.out_features, p.in_features, out, ctx.stream);
@@ -1360,9 +1598,30 @@ struct Qwen38DenseBackend::Impl {
                                               normed.ptr, ctx.stream);
         proj_forward_f32(l.gate_proj, normed.ptr, M, mlp_gate.ptr, false);
         proj_forward_f32(l.up_proj, normed.ptr, M, mlp_up.ptr, true);
-        qwen38_cuda_swiglu_mul_f32(mlp_gate.ptr, mlp_up.ptr, mlp_gate.ptr, static_cast<std::size_t>(M * I),
-                                   ctx.stream);
-        proj_forward_f32(l.down_proj, mlp_gate.ptr, M, residual.ptr);
+        const bool fuse_down_bf16 =
+            opts.use_tc_prefill && cublas_bf16_supported && M >= 16 &&
+            (l.down_proj.quant != Qwen38LinearQuantKind::Fp8E4M3 || !opts.use_calibrated_fp8 ||
+             l.down_proj.input_scale <= 0.0f)
+#if defined(INGINE_HAS_SHIFTER_QUANT)
+            && (l.down_proj.shq_plan == nullptr)
+#endif
+            ;
+        if (fuse_down_bf16) {
+          const std::size_t n_mi = static_cast<std::size_t>(M) * static_cast<std::size_t>(I);
+          if (tc_x_bf16.count < n_mi) tc_x_bf16.allocate(n_mi);
+          qwen38_cuda_swiglu_mul_to_bf16(mlp_gate.ptr, mlp_up.ptr, tc_x_bf16.ptr, n_mi, ctx.stream);
+          tc_x_cached_src = mlp_gate.ptr;
+          tc_x_cached_m = M;
+          tc_x_cached_k = I;
+          tc_x_cached_scale = 0.0f;
+          tc_x_fp8_cached_src = nullptr;
+          tc_sm120_x_cached_src = nullptr;
+          proj_forward_f32(l.down_proj, mlp_gate.ptr, M, residual.ptr, true);
+        } else {
+          qwen38_cuda_swiglu_mul_f32(mlp_gate.ptr, mlp_up.ptr, mlp_gate.ptr, static_cast<std::size_t>(M * I),
+                                     ctx.stream);
+          proj_forward_f32(l.down_proj, mlp_gate.ptr, M, residual.ptr);
+        }
         qwen38_cuda_add_residual_f32(hidden.ptr, residual.ptr, static_cast<std::size_t>(M * H), ctx.stream);
       }
 
@@ -1515,11 +1774,34 @@ struct Qwen38DenseBackend::Impl {
                                             ctx.stream);
       proj_forward_f32(l.gate_proj, normed.ptr, M, mlp_gate.ptr, false);
       proj_forward_f32(l.up_proj, normed.ptr, M, mlp_up.ptr, true);
-      qwen38_cuda_swiglu_mul_f32(mlp_gate.ptr, mlp_up.ptr, mlp_gate.ptr, static_cast<std::size_t>(M * I), ctx.stream);
-      proj_forward_f32(l.down_proj, mlp_gate.ptr, M, residual.ptr);
+      const bool fuse_down_bf16 =
+          opts.use_tc_prefill && cublas_bf16_supported && M >= 16 &&
+          (l.down_proj.quant != Qwen38LinearQuantKind::Fp8E4M3 || !opts.use_calibrated_fp8 ||
+           l.down_proj.input_scale <= 0.0f)
+#if defined(INGINE_HAS_SHIFTER_QUANT)
+          && (l.down_proj.shq_plan == nullptr)
+#endif
+          ;
+      if (fuse_down_bf16) {
+        const std::size_t n_mi = static_cast<std::size_t>(M) * static_cast<std::size_t>(I);
+        if (tc_x_bf16.count < n_mi) tc_x_bf16.allocate(n_mi);
+        qwen38_cuda_swiglu_mul_to_bf16(mlp_gate.ptr, mlp_up.ptr, tc_x_bf16.ptr, n_mi, ctx.stream);
+        tc_x_cached_src = mlp_gate.ptr;
+        tc_x_cached_m = M;
+        tc_x_cached_k = I;
+        tc_x_cached_scale = 0.0f;
+        tc_x_fp8_cached_src = nullptr;
+        tc_sm120_x_cached_src = nullptr;
+        proj_forward_f32(l.down_proj, mlp_gate.ptr, M, residual.ptr, true);
+      } else {
+        qwen38_cuda_swiglu_mul_f32(mlp_gate.ptr, mlp_up.ptr, mlp_gate.ptr, static_cast<std::size_t>(M * I), ctx.stream);
+        proj_forward_f32(l.down_proj, mlp_gate.ptr, M, residual.ptr);
+      }
       qwen38_cuda_add_residual_f32(hidden.ptr, residual.ptr, static_cast<std::size_t>(M * H), ctx.stream);
     }
 
+    const bool need_host_readout =
+        (compute_last_logits && last_logits_out != nullptr) || (q_pre_rope_tap_out != nullptr);
     if (compute_last_logits && last_logits_out != nullptr) {
       const float* x_last = hidden.ptr + static_cast<std::size_t>(M - 1) * static_cast<std::size_t>(H);
       qwen38_cuda_rmsnorm_zero_centered_f32(x_last, final_norm, c.rms_norm_eps, 1, H, cap_normed.ptr, ctx.stream);
@@ -1528,7 +1810,9 @@ struct Qwen38DenseBackend::Impl {
       CUDA_CHECK(cudaMemcpyAsync(last_logits_out->data(), logits_f32.ptr, static_cast<std::size_t>(V) * sizeof(float),
                                  cudaMemcpyDeviceToHost, ctx.stream));
     }
-    ctx.synchronize();
+    if (need_host_readout) {
+      ctx.synchronize();
+    }
   }
 
   // True batched M=B decode across active Dense and/or Thermal slots: reads all 48 layers of weights
@@ -1549,10 +1833,6 @@ struct Qwen38DenseBackend::Impl {
     const int nkh = c.linear_num_key_heads;
     const int k_dim = c.linear_key_head_dim;
     const int v_dim = c.linear_value_head_dim;
-    const int vd = nhv * v_dim;
-    const int attn_dim = c.full_q_proj_out_dim() / 2;
-    const int q_gate_dim = c.full_q_proj_out_dim();
-    const int kv_dim = c.full_kv_proj_out_dim();
 
     std::vector<int> phys_pos(static_cast<std::size_t>(B), 0);
     std::vector<std::int64_t> rope_pos(static_cast<std::size_t>(B), 0);
@@ -1577,88 +1857,231 @@ struct Qwen38DenseBackend::Impl {
       }
     }
 
+    const int num_lin = c.num_linear_layers;
+    const int num_full = c.num_full_layers;
+    const std::size_t need_lin_ptrs = static_cast<std::size_t>(num_lin) * static_cast<std::size_t>(B);
+    const std::size_t need_full_ptrs = static_cast<std::size_t>(num_full) * static_cast<std::size_t>(B);
+    const std::size_t need_split =
+        qwen38_cuda_full_attn_decode_batch_scratch_floats(B, c.num_attention_heads);
+    bool ptrs_reallocated = false;
+    if (decode_phys_pos_dev.count < static_cast<std::size_t>(B)) {
+      decode_phys_pos_dev.allocate(static_cast<std::size_t>(B));
+      ptrs_reallocated = true;
+    }
+    if (decode_rope_pos_dev.count < static_cast<std::size_t>(B)) {
+      decode_rope_pos_dev.allocate(static_cast<std::size_t>(B));
+      ptrs_reallocated = true;
+    }
+    if (need_lin_ptrs > 0 && decode_conv_ptrs_dev.count < need_lin_ptrs) {
+      decode_conv_ptrs_dev.allocate(need_lin_ptrs);
+      ptrs_reallocated = true;
+    }
+    if (need_lin_ptrs > 0 && decode_rec_ptrs_dev.count < need_lin_ptrs) {
+      decode_rec_ptrs_dev.allocate(need_lin_ptrs);
+      ptrs_reallocated = true;
+    }
+    if (need_full_ptrs > 0 && decode_k_ptrs_dev.count < need_full_ptrs) {
+      decode_k_ptrs_dev.allocate(need_full_ptrs);
+      ptrs_reallocated = true;
+    }
+    if (need_full_ptrs > 0 && decode_v_ptrs_dev.count < need_full_ptrs) {
+      decode_v_ptrs_dev.allocate(need_full_ptrs);
+      ptrs_reallocated = true;
+    }
+    if (need_split > 0 && decode_split_scratch_dev.count < need_split) {
+      decode_split_scratch_dev.allocate(need_split);
+    }
+
+    const bool slots_changed = ptrs_reallocated || (static_cast<int>(last_decode_slots.size()) != B) ||
+                               !std::equal(slots.begin(), slots.end(), last_decode_slots.begin());
+    if (slots_changed) {
+      std::vector<float*> h_conv_ptrs(need_lin_ptrs);
+      std::vector<float*> h_rec_ptrs(need_lin_ptrs);
+      std::vector<__nv_bfloat16*> h_k_ptrs(need_full_ptrs);
+      std::vector<__nv_bfloat16*> h_v_ptrs(need_full_ptrs);
+      for (int b = 0; b < B; ++b) {
+        auto& st = *session_for_slot(slots[static_cast<std::size_t>(b)]).state_;
+        for (int li = 0; li < num_lin; ++li) {
+          h_conv_ptrs[static_cast<std::size_t>(li) * static_cast<std::size_t>(B) + b] = st.conv_states[static_cast<std::size_t>(li)].ptr;
+          h_rec_ptrs[static_cast<std::size_t>(li) * static_cast<std::size_t>(B) + b] = st.rec_states[static_cast<std::size_t>(li)].ptr;
+        }
+        for (int fi = 0; fi < num_full; ++fi) {
+          h_k_ptrs[static_cast<std::size_t>(fi) * static_cast<std::size_t>(B) + b] = st.k_caches[static_cast<std::size_t>(fi)].ptr;
+          h_v_ptrs[static_cast<std::size_t>(fi) * static_cast<std::size_t>(B) + b] = st.v_caches[static_cast<std::size_t>(fi)].ptr;
+        }
+      }
+      if (need_lin_ptrs > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(decode_conv_ptrs_dev.ptr, h_conv_ptrs.data(), need_lin_ptrs * sizeof(float*),
+                                   cudaMemcpyHostToDevice, ctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(decode_rec_ptrs_dev.ptr, h_rec_ptrs.data(), need_lin_ptrs * sizeof(float*),
+                                   cudaMemcpyHostToDevice, ctx.stream));
+      }
+      if (need_full_ptrs > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(decode_k_ptrs_dev.ptr, h_k_ptrs.data(), need_full_ptrs * sizeof(__nv_bfloat16*),
+                                   cudaMemcpyHostToDevice, ctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(decode_v_ptrs_dev.ptr, h_v_ptrs.data(), need_full_ptrs * sizeof(__nv_bfloat16*),
+                                   cudaMemcpyHostToDevice, ctx.stream));
+      }
+      last_decode_slots.assign(slots.begin(), slots.end());
+    }
+
     CUDA_CHECK(cudaMemcpyAsync(token_ids_dev.ptr, tokens.data(), static_cast<std::size_t>(B) * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, ctx.stream));
-    if (embed_quant == Qwen38LinearQuantKind::Fp8E4M3) {
-      qwen38_cuda_embed_lookup_fp8_f32(embed_u8, embed_scale, token_ids_dev.ptr, B, H, V, hidden.ptr, ctx.stream);
-    } else if (embed_quant == Qwen38LinearQuantKind::Nvfp4) {
-      qwen38_cuda_embed_lookup_nvfp4_f32(embed_u8, embed_scales, embed_scale, token_ids_dev.ptr, B, H, V, hidden.ptr,
-                                         ctx.stream);
-    } else {
-      qwen38_cuda_embed_lookup_f32(embed_tokens, token_ids_dev.ptr, B, H, V, hidden.ptr, ctx.stream);
-    }
+    CUDA_CHECK(cudaMemcpyAsync(decode_phys_pos_dev.ptr, phys_pos.data(), static_cast<std::size_t>(B) * sizeof(int),
+                               cudaMemcpyHostToDevice, ctx.stream));
+    CUDA_CHECK(cudaMemcpyAsync(decode_rope_pos_dev.ptr, rope_pos.data(),
+                               static_cast<std::size_t>(B) * sizeof(std::int64_t), cudaMemcpyHostToDevice, ctx.stream));
 
-    std::size_t lin_idx = 0;
-    std::size_t full_idx = 0;
-    for (std::size_t li = 0; li < layers.size(); ++li) {
-      const auto& l = layers[li];
-      qwen38_cuda_rmsnorm_zero_centered_f32(hidden.ptr, l.input_layernorm, c.rms_norm_eps, B, H, normed.ptr,
-                                            ctx.stream);
-      if (l.kind == Qwen38LayerKind::LinearAttention) {
-        proj_forward_f32(l.in_proj_qkv, normed.ptr, B, qkv.ptr, false);
-        proj_forward_f32(l.in_proj_z, normed.ptr, B, z_buf.ptr, true);
-        proj_forward_f32(l.in_proj_a, normed.ptr, B, a_buf.ptr, true);
-        proj_forward_f32(l.in_proj_b, normed.ptr, B, b_buf.ptr, true);
-
-        for (int b = 0; b < B; ++b) {
-          auto& st = *session_for_slot(slots[static_cast<std::size_t>(b)]).state_;
-          float* conv_st = st.conv_states[lin_idx].ptr;
-          float* rec_st = st.rec_states[lin_idx].ptr;
-          qwen38_cuda_causal_conv1d_silu_prefill_f32(
-              qkv.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(cd), l.conv1d_weight, 1, cd,
-              c.linear_conv_kernel_dim, conv_st, conv_out.ptr, ctx.stream);
-          gdn_prefill_f32(conv_out.ptr, z_buf.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(vd),
-                          a_buf.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(nhv),
-                          b_buf.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(nhv), l.a_log, l.dt_bias,
-                          l.linear_norm_weight, c.rms_norm_eps, 1, nkh, nhv, k_dim, v_dim, rec_st,
-                          core_out.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(vd));
-        }
-        proj_forward_f32(l.out_proj, core_out.ptr, B, residual.ptr, false);
-        ++lin_idx;
+    auto launch_decode_body = [&]() {
+      tc_x_cached_src = nullptr;
+      tc_x_fp8_cached_src = nullptr;
+      tc_sm120_x_cached_src = nullptr;
+      if (embed_quant == Qwen38LinearQuantKind::Fp8E4M3) {
+        qwen38_cuda_embed_lookup_fp8_f32(embed_u8, embed_scale, token_ids_dev.ptr, B, H, V, hidden.ptr, ctx.stream);
+      } else if (embed_quant == Qwen38LinearQuantKind::Nvfp4) {
+        qwen38_cuda_embed_lookup_nvfp4_f32(embed_u8, embed_scales, embed_scale, token_ids_dev.ptr, B, H, V, hidden.ptr,
+                                           ctx.stream);
       } else {
-        proj_forward_f32(l.q_proj, normed.ptr, B, q_gate.ptr, false);
-        proj_forward_f32(l.k_proj, normed.ptr, B, k_raw.ptr, true);
-        proj_forward_f32(l.v_proj, normed.ptr, B, v_raw.ptr, true);
-        for (int b = 0; b < B; ++b) {
-          auto& st = *session_for_slot(slots[static_cast<std::size_t>(b)]).state_;
-          qwen38_cuda_full_attn_gated_f32_kvbf16(
-              q_gate.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(q_gate_dim),
-              k_raw.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(kv_dim),
-              v_raw.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(kv_dim), l.q_norm, l.k_norm,
-              c.rms_norm_eps, c.rope_theta, 1, phys_pos[static_cast<std::size_t>(b)], c.num_attention_heads,
-              c.num_key_value_heads, c.head_dim, c.rotary_dim, st.k_caches[full_idx].ptr, st.v_caches[full_idx].ptr,
-              opts.max_ctx, q_tmp.ptr, gate_tmp.ptr,
-              attn_out.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(attn_dim), ctx.stream,
-              attn_split_scratch.ptr, attn_split_scratch.count, opts.use_fast_attn,
-              rope_pos[static_cast<std::size_t>(b)], nullptr, nullptr, nullptr);
-        }
-        proj_forward_f32(l.o_proj, attn_out.ptr, B, residual.ptr, false);
-        ++full_idx;
+        qwen38_cuda_embed_lookup_f32(embed_tokens, token_ids_dev.ptr, B, H, V, hidden.ptr, ctx.stream);
       }
 
-      qwen38_cuda_add_residual_f32(hidden.ptr, residual.ptr, static_cast<std::size_t>(B) * static_cast<std::size_t>(H),
-                                   ctx.stream);
-      qwen38_cuda_rmsnorm_zero_centered_f32(hidden.ptr, l.post_attention_layernorm, c.rms_norm_eps, B, H, normed.ptr,
-                                            ctx.stream);
-      proj_forward_f32(l.gate_proj, normed.ptr, B, mlp_gate.ptr, false);
-      proj_forward_f32(l.up_proj, normed.ptr, B, mlp_up.ptr, true);
-      qwen38_cuda_swiglu_mul_f32(mlp_gate.ptr, mlp_up.ptr, mlp_gate.ptr,
-                                 static_cast<std::size_t>(B) * static_cast<std::size_t>(I), ctx.stream);
-      proj_forward_f32(l.down_proj, mlp_gate.ptr, B, residual.ptr, false);
-      qwen38_cuda_add_residual_f32(hidden.ptr, residual.ptr, static_cast<std::size_t>(B) * static_cast<std::size_t>(H),
-                                   ctx.stream);
+      std::size_t lin_idx = 0;
+      std::size_t full_idx = 0;
+      for (std::size_t li = 0; li < layers.size(); ++li) {
+        const auto& l = layers[li];
+        qwen38_cuda_rmsnorm_zero_centered_f32(hidden.ptr, l.input_layernorm, c.rms_norm_eps, B, H, normed.ptr,
+                                              ctx.stream);
+        if (l.kind == Qwen38LayerKind::LinearAttention) {
+          proj_forward_f32(l.in_proj_qkv, normed.ptr, B, qkv.ptr, false);
+          proj_forward_f32(l.in_proj_z, normed.ptr, B, z_buf.ptr, true);
+          proj_forward_f32(l.in_proj_a, normed.ptr, B, a_buf.ptr, true);
+          proj_forward_f32(l.in_proj_b, normed.ptr, B, b_buf.ptr, true);
+
+          qwen38_cuda_causal_conv1d_silu_decode_batch_f32(
+              qkv.ptr, l.conv1d_weight, B, cd, c.linear_conv_kernel_dim,
+              decode_conv_ptrs_dev.ptr + lin_idx * static_cast<std::size_t>(B), conv_out.ptr, ctx.stream);
+          qwen38_cuda_gdn_decode_step_batch_f32(
+              conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight, c.rms_norm_eps,
+              B, nkh, nhv, k_dim, v_dim, decode_rec_ptrs_dev.ptr + lin_idx * static_cast<std::size_t>(B),
+              gdn_scratch.ptr, core_out.ptr, ctx.stream);
+          proj_forward_f32(l.out_proj, core_out.ptr, B, residual.ptr, false);
+          ++lin_idx;
+        } else {
+          proj_forward_f32(l.q_proj, normed.ptr, B, q_gate.ptr, false);
+          proj_forward_f32(l.k_proj, normed.ptr, B, k_raw.ptr, true);
+          proj_forward_f32(l.v_proj, normed.ptr, B, v_raw.ptr, true);
+          qwen38_cuda_full_attn_decode_batch_f32_kvbf16(
+              q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, B,
+              decode_phys_pos_dev.ptr, decode_rope_pos_dev.ptr, c.num_attention_heads, c.num_key_value_heads,
+              c.head_dim, c.rotary_dim, decode_k_ptrs_dev.ptr + full_idx * static_cast<std::size_t>(B),
+              decode_v_ptrs_dev.ptr + full_idx * static_cast<std::size_t>(B), q_tmp.ptr, gate_tmp.ptr,
+              decode_split_scratch_dev.ptr, decode_split_scratch_dev.count, attn_out.ptr, opts.use_fast_attn,
+              ctx.stream);
+          proj_forward_f32(l.o_proj, attn_out.ptr, B, residual.ptr, false);
+          ++full_idx;
+        }
+
+        qwen38_cuda_add_residual_f32(hidden.ptr, residual.ptr, static_cast<std::size_t>(B) * static_cast<std::size_t>(H),
+                                     ctx.stream);
+        qwen38_cuda_rmsnorm_zero_centered_f32(hidden.ptr, l.post_attention_layernorm, c.rms_norm_eps, B, H, normed.ptr,
+                                              ctx.stream);
+        proj_forward_f32(l.gate_proj, normed.ptr, B, mlp_gate.ptr, false);
+        proj_forward_f32(l.up_proj, normed.ptr, B, mlp_up.ptr, true);
+        qwen38_cuda_swiglu_mul_f32(mlp_gate.ptr, mlp_up.ptr, mlp_gate.ptr,
+                                   static_cast<std::size_t>(B) * static_cast<std::size_t>(I), ctx.stream);
+        proj_forward_f32(l.down_proj, mlp_gate.ptr, B, residual.ptr, false);
+        qwen38_cuda_add_residual_f32(hidden.ptr, residual.ptr, static_cast<std::size_t>(B) * static_cast<std::size_t>(H),
+                                     ctx.stream);
+      }
+
+      if (B <= kLogitBatchMax) {
+        qwen38_cuda_rmsnorm_zero_centered_f32(hidden.ptr, final_norm, c.rms_norm_eps, B, H, cap_normed.ptr, ctx.stream);
+        lm_head_forward_f32(cap_normed.ptr, B, logits_f32.ptr);
+      }
+    };
+
+    const bool can_graph = opts.use_decode_graph && !decode_graph_disabled && (B < 16) && (B <= kLogitBatchMax) &&
+                           (shifter_stats.mode == Qwen38ShifterMode::Off);
+    out_logits_bv.resize(static_cast<std::size_t>(B) * static_cast<std::size_t>(V));
+    bool launched_via_graph = false;
+    if (can_graph) {
+      auto& ge = decode_graphs[B];
+      const DecodeGraphPtrFingerprint cur_fp = current_decode_graph_fp();
+      if (ge.exec != nullptr && ge.fp != cur_fp) {
+        (void)cudaGraphExecDestroy(ge.exec);
+        ge.exec = nullptr;
+      }
+      if (ge.exec == nullptr && ge.warmup_runs >= 1) {
+        cudaGraph_t graph = nullptr;
+        const std::uint64_t nv_before = tc_sm120_nvfp4_calls;
+        const std::uint64_t fp_before = tc_sm120_fp8_calls;
+        if (cudaStreamBeginCapture(ctx.stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+          bool cap_ok = true;
+          try {
+            launch_decode_body();
+          } catch (...) {
+            cap_ok = false;
+          }
+          const cudaError_t end_st = cudaStreamEndCapture(ctx.stream, &graph);
+          if (cap_ok && end_st == cudaSuccess && graph != nullptr) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+            const cudaError_t inst_st = cudaGraphInstantiate(&ge.exec, graph, 0);
+#else
+            const cudaError_t inst_st = cudaGraphInstantiate(&ge.exec, graph, nullptr, nullptr, 0);
+#endif
+            (void)cudaGraphDestroy(graph);
+            if (inst_st == cudaSuccess && ge.exec != nullptr) {
+              ge.fp = cur_fp;
+              ge.nvfp4_calls = tc_sm120_nvfp4_calls - nv_before;
+              ge.fp8_calls = tc_sm120_fp8_calls - fp_before;
+              tc_sm120_nvfp4_calls = nv_before;
+              tc_sm120_fp8_calls = fp_before;
+            } else {
+              (void)cudaGetLastError();
+              ge.exec = nullptr;
+              decode_graph_disabled = true;
+            }
+          } else {
+            if (graph != nullptr) (void)cudaGraphDestroy(graph);
+            (void)cudaGetLastError();
+            tc_sm120_nvfp4_calls = nv_before;
+            tc_sm120_fp8_calls = fp_before;
+            decode_graph_disabled = true;
+          }
+        } else {
+          (void)cudaGetLastError();
+          decode_graph_disabled = true;
+        }
+      }
+      if (ge.exec != nullptr) {
+        CUDA_CHECK(cudaGraphLaunch(ge.exec, ctx.stream));
+        tc_sm120_nvfp4_calls += ge.nvfp4_calls;
+        tc_sm120_fp8_calls += ge.fp8_calls;
+        launched_via_graph = true;
+      } else {
+        ++ge.warmup_runs;
+      }
     }
 
-    out_logits_bv.resize(static_cast<std::size_t>(B) * static_cast<std::size_t>(V));
-    for (int b0 = 0; b0 < B; b0 += kLogitBatchMax) {
-      const int bc = std::min(kLogitBatchMax, B - b0);
-      const float* x_strip = hidden.ptr + static_cast<std::size_t>(b0) * static_cast<std::size_t>(H);
-      qwen38_cuda_rmsnorm_zero_centered_f32(x_strip, final_norm, c.rms_norm_eps, bc, H, cap_normed.ptr, ctx.stream);
-      lm_head_forward_f32(cap_normed.ptr, bc, logits_f32.ptr);
-      CUDA_CHECK(cudaMemcpyAsync(out_logits_bv.data() + static_cast<std::size_t>(b0) * static_cast<std::size_t>(V),
-                                 logits_f32.ptr,
-                                 static_cast<std::size_t>(bc) * static_cast<std::size_t>(V) * sizeof(float),
+    if (!launched_via_graph) {
+      launch_decode_body();
+    }
+
+    if (B <= kLogitBatchMax) {
+      CUDA_CHECK(cudaMemcpyAsync(out_logits_bv.data(), logits_f32.ptr,
+                                 static_cast<std::size_t>(B) * static_cast<std::size_t>(V) * sizeof(float),
                                  cudaMemcpyDeviceToHost, ctx.stream));
+    } else {
+      for (int b0 = 0; b0 < B; b0 += kLogitBatchMax) {
+        const int bc = std::min(kLogitBatchMax, B - b0);
+        const float* x_strip = hidden.ptr + static_cast<std::size_t>(b0) * static_cast<std::size_t>(H);
+        qwen38_cuda_rmsnorm_zero_centered_f32(x_strip, final_norm, c.rms_norm_eps, bc, H, cap_normed.ptr, ctx.stream);
+        lm_head_forward_f32(cap_normed.ptr, bc, logits_f32.ptr);
+        CUDA_CHECK(cudaMemcpyAsync(out_logits_bv.data() + static_cast<std::size_t>(b0) * static_cast<std::size_t>(V),
+                                   logits_f32.ptr,
+                                   static_cast<std::size_t>(bc) * static_cast<std::size_t>(V) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, ctx.stream));
+      }
     }
     ctx.synchronize();
 
@@ -1753,7 +2176,9 @@ struct Qwen38DenseBackend::Impl {
           off += kv_layer_bytes;
         }
       }
-      ctx.synchronize();
+      if (!dest_in_vram) {
+        ctx.synchronize();
+      }
     } catch (...) {
       parked_cache->release_uncommitted_buffer(buf, dest_in_vram);
       throw;
@@ -1815,7 +2240,9 @@ struct Qwen38DenseBackend::Impl {
         off += kv_layer_bytes;
       }
     }
-    ctx.synchronize();
+    if (!from_vram) {
+      ctx.synchronize();
+    }
 
     std::vector<SavedCheckpoint>().swap(st.checkpoints);
     st.thermal_active = false;
@@ -1913,7 +2340,9 @@ struct Qwen38DenseBackend::Impl {
           off += kv_layer_bytes;
         }
       }
-      ctx.synchronize();
+      if (!dest_in_vram) {
+        ctx.synchronize();
+      }
     } catch (...) {
       parked_cache->release_uncommitted_buffer(buf, dest_in_vram);
       throw;
@@ -1989,7 +2418,9 @@ struct Qwen38DenseBackend::Impl {
         off += kv_layer_bytes;
       }
     }
-    ctx.synchronize();
+    if (!from_vram) {
+      ctx.synchronize();
+    }
 
     std::vector<SavedCheckpoint>().swap(st.checkpoints);
     st.thermal_active = true;
@@ -2039,26 +2470,29 @@ struct Qwen38DenseBackend::Impl {
     const int step_cap = std::max(1, opts.prefill_chunk);
 
     if (store.page_count() > 0 && cfg.rehydrate_top_k > 0) {
-      std::vector<float> saved_conv(st.gdn_conv_total_floats);
-      std::vector<float> saved_rec(st.gdn_rec_total_floats);
+      if (st.gdn_conv_total_floats > 0 && thermal_saved_conv_dev.count < st.gdn_conv_total_floats) {
+        thermal_saved_conv_dev.allocate(st.gdn_conv_total_floats);
+      }
+      if (st.gdn_rec_total_floats > 0 && thermal_saved_rec_dev.count < st.gdn_rec_total_floats) {
+        thermal_saved_rec_dev.allocate(st.gdn_rec_total_floats);
+      }
       {
         std::size_t off_c = 0;
         for (const auto& b : st.conv_states) {
           if (b.count > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(saved_conv.data() + off_c, b.ptr, b.count * sizeof(float),
-                                       cudaMemcpyDeviceToHost, ctx.stream));
+            CUDA_CHECK(cudaMemcpyAsync(thermal_saved_conv_dev.ptr + off_c, b.ptr, b.count * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, ctx.stream));
             off_c += b.count;
           }
         }
         std::size_t off_r = 0;
         for (const auto& b : st.rec_states) {
           if (b.count > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(saved_rec.data() + off_r, b.ptr, b.count * sizeof(float),
-                                       cudaMemcpyDeviceToHost, ctx.stream));
+            CUDA_CHECK(cudaMemcpyAsync(thermal_saved_rec_dev.ptr + off_r, b.ptr, b.count * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, ctx.stream));
             off_r += b.count;
           }
         }
-        ctx.synchronize();
       }
 
       const int pre_active = st.thermal_active_len;
@@ -2132,54 +2566,137 @@ struct Qwen38DenseBackend::Impl {
       const int T_len = std::min(pre_active - S_len, std::max(0, max_kv_for_splice - S_len - R_len));
       const int new_active_len = S_len + R_len + T_len;
 
-      std::vector<std::vector<float>> rehyd_k_all(
-          static_cast<std::size_t>(num_full),
-          std::vector<float>(static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim)));
-      std::vector<std::vector<float>> rehyd_v_all(
-          static_cast<std::size_t>(num_full),
-          std::vector<float>(static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim)));
+      const auto& geom = store.geometry();
+      const bool can_gpu_rehyd =
+          opts.use_gpu_thermal_rehyd && !geom.mla_shared_kv && geom.aux_idx_dim == 0 && c.head_dim > 0 &&
+          c.head_dim <= 256 && (256 % c.head_dim == 0) && (!geom.hadamard_h256_kv || (kv_dim % 256 == 0)) &&
+          std::all_of(splice_pids.begin(), splice_pids.end(), [&](int pid) {
+            const auto& pg = store.page(pid);
+            return !pg.is_externally_backed() ||
+                   (cold_payload_tier != nullptr && store.cold_payload_tier() == cold_payload_tier);
+          });
+
       std::vector<std::int64_t> rehyd_logical(static_cast<std::size_t>(R_len));
       std::vector<std::int64_t> rehyd_rope(static_cast<std::size_t>(R_len));
+      std::vector<const std::uint8_t*> gpu_page_ptrs;
+      std::vector<int> gpu_page_tokens;
+      std::vector<std::vector<float>> rehyd_k_all;
+      std::vector<std::vector<float>> rehyd_v_all;
 
-      int r_cur = 0;
-      std::vector<std::vector<float>> pk, pv;
-      for (int pid : splice_pids) {
-        if (!store.rehydrate_page_f32(pid, pk, pv, nullptr)) {
-          throw std::runtime_error("rehydrate_and_generate_thermal: CRC32C rehydration failed for page " +
-                                   std::to_string(pid));
+      if (R_len > 0 && can_gpu_rehyd) {
+        const std::size_t n_pages = splice_pids.size();
+        const std::size_t q4_row = geom.q4_row_bytes();
+        gpu_page_ptrs.resize(n_pages, nullptr);
+        gpu_page_tokens.resize(n_pages, 0);
+        std::vector<std::size_t> gpu_page_bytes(n_pages, 0u);
+        std::size_t host_stage_total = 0u;
+        for (std::size_t i = 0; i < n_pages; ++i) {
+          const auto& pg = store.page(splice_pids[i]);
+          const std::size_t expected =
+              2u * static_cast<std::size_t>(num_full) * static_cast<std::size_t>(pg.n_tokens) * q4_row;
+          const std::size_t actual = pg.payload_bytes();
+          if (actual != expected) {
+            throw std::runtime_error("rehydrate_and_generate_thermal: CRC32C rehydration failed for page " +
+                                     std::to_string(splice_pids[i]));
+          }
+          gpu_page_tokens[i] = pg.n_tokens;
+          gpu_page_bytes[i] = actual;
+          if (!pg.is_externally_backed()) {
+            host_stage_total += actual;
+          }
         }
-        const auto& pg = store.page(pid);
-        const int nt = pg.n_tokens;
-        const std::size_t floats = static_cast<std::size_t>(nt) * static_cast<std::size_t>(kv_dim);
-        for (int l = 0; l < num_full; ++l) {
-          std::memcpy(rehyd_k_all[static_cast<std::size_t>(l)].data() +
-                          static_cast<std::size_t>(r_cur) * static_cast<std::size_t>(kv_dim),
-                      pk[static_cast<std::size_t>(l)].data(), floats * sizeof(float));
-          std::memcpy(rehyd_v_all[static_cast<std::size_t>(l)].data() +
-                          static_cast<std::size_t>(r_cur) * static_cast<std::size_t>(kv_dim),
-                      pv[static_cast<std::size_t>(l)].data(), floats * sizeof(float));
+        if (host_stage_total > 0u && thermal_rehyd_q4_staging_dev.count < host_stage_total) {
+          thermal_rehyd_q4_staging_dev.allocate(host_stage_total);
         }
-        for (int i = 0; i < nt; ++i) {
-          const std::int64_t lp = pg.logical_start + static_cast<std::int64_t>(i);
-          rehyd_logical[static_cast<std::size_t>(r_cur + i)] = lp;
-          rehyd_rope[static_cast<std::size_t>(r_cur + i)] =
-              (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
-                  ? static_cast<std::int64_t>(S_len + r_cur + i)
-                  : lp;
+        std::size_t stage_off = 0u;
+        int r_cur = 0;
+        for (std::size_t i = 0; i < n_pages; ++i) {
+          const auto& pg = store.page(splice_pids[i]);
+          if (pg.is_externally_backed()) {
+            gpu_page_ptrs[i] = static_cast<const std::uint8_t*>(pg.external_payload.get());
+          } else {
+            std::uint8_t* dst = thermal_rehyd_q4_staging_dev.ptr + stage_off;
+            CUDA_CHECK(cudaMemcpyAsync(dst, pg.q4_payload.data(), gpu_page_bytes[i], cudaMemcpyHostToDevice,
+                                       ctx.stream));
+            gpu_page_ptrs[i] = dst;
+            stage_off += gpu_page_bytes[i];
+          }
+          for (int k = 0; k < pg.n_tokens; ++k) {
+            const std::int64_t lp = pg.logical_start + static_cast<std::int64_t>(k);
+            rehyd_logical[static_cast<std::size_t>(r_cur + k)] = lp;
+            rehyd_rope[static_cast<std::size_t>(r_cur + k)] =
+                (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                    ? static_cast<std::int64_t>(S_len + r_cur + k)
+                    : lp;
+          }
+          r_cur += pg.n_tokens;
         }
-        r_cur += nt;
+
+        // Fail-closed GPU CRC32C check across all selected pages BEFORE mutating active KV caches.
+        if (thermal_crc_dev.count < kQwen38Crc32cScratchU32) {
+          thermal_crc_dev.allocate(kQwen38Crc32cScratchU32);
+        }
+        if (thermal_rehyd_crc_out_dev.count < n_pages) {
+          thermal_rehyd_crc_out_dev.allocate(n_pages);
+        }
+        for (std::size_t i = 0; i < n_pages; ++i) {
+          qwen38_cuda_crc32c_async(gpu_page_ptrs[i], gpu_page_bytes[i], thermal_crc_dev.ptr, ctx.stream,
+                                   thermal_rehyd_crc_out_dev.ptr + i);
+        }
+        std::vector<std::uint32_t> crc_host(n_pages, 0u);
+        CUDA_CHECK(cudaMemcpyAsync(crc_host.data(), thermal_rehyd_crc_out_dev.ptr,
+                                   n_pages * sizeof(std::uint32_t), cudaMemcpyDeviceToHost, ctx.stream));
+        ctx.synchronize();
+        for (std::size_t i = 0; i < n_pages; ++i) {
+          if (crc_host[i] != store.page(splice_pids[i]).payload_crc32c) {
+            throw std::runtime_error("rehydrate_and_generate_thermal: CRC32C rehydration failed for page " +
+                                     std::to_string(splice_pids[i]));
+          }
+        }
+      } else if (R_len > 0) {
+        rehyd_k_all.assign(static_cast<std::size_t>(num_full),
+                           std::vector<float>(static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim)));
+        rehyd_v_all.assign(static_cast<std::size_t>(num_full),
+                           std::vector<float>(static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim)));
+        int r_cur = 0;
+        std::vector<std::vector<float>> pk, pv;
+        for (int pid : splice_pids) {
+          if (!store.rehydrate_page_f32(pid, pk, pv, nullptr)) {
+            throw std::runtime_error("rehydrate_and_generate_thermal: CRC32C rehydration failed for page " +
+                                     std::to_string(pid));
+          }
+          const auto& pg = store.page(pid);
+          const int nt = pg.n_tokens;
+          const std::size_t floats = static_cast<std::size_t>(nt) * static_cast<std::size_t>(kv_dim);
+          for (int l = 0; l < num_full; ++l) {
+            std::memcpy(rehyd_k_all[static_cast<std::size_t>(l)].data() +
+                            static_cast<std::size_t>(r_cur) * static_cast<std::size_t>(kv_dim),
+                        pk[static_cast<std::size_t>(l)].data(), floats * sizeof(float));
+            std::memcpy(rehyd_v_all[static_cast<std::size_t>(l)].data() +
+                            static_cast<std::size_t>(r_cur) * static_cast<std::size_t>(kv_dim),
+                        pv[static_cast<std::size_t>(l)].data(), floats * sizeof(float));
+          }
+          for (int i = 0; i < nt; ++i) {
+            const std::int64_t lp = pg.logical_start + static_cast<std::int64_t>(i);
+            rehyd_logical[static_cast<std::size_t>(r_cur + i)] = lp;
+            rehyd_rope[static_cast<std::size_t>(r_cur + i)] =
+                (cfg.rope_mode == ingine::thermal_multi::SparseRopeMode::CompactSlotPos)
+                    ? static_cast<std::int64_t>(S_len + r_cur + i)
+                    : lp;
+          }
+          r_cur += nt;
+        }
       }
 
       std::vector<int> tail_src_slots(static_cast<std::size_t>(T_len));
-      std::vector<std::int64_t> tail_delta_pos(static_cast<std::size_t>(T_len), 0);
-      std::vector<std::int64_t> new_logical(static_cast<std::size_t>(new_active_len));
-      std::vector<std::int64_t> new_rope(static_cast<std::size_t>(new_active_len));
-      std::vector<std::int32_t> new_tids(static_cast<std::size_t>(new_active_len), 0);
-
-      for (int i = 0; i < S_len; ++i) {
-        new_logical[static_cast<std::size_t>(i)] = st.thermal_slot_logical_pos[static_cast<std::size_t>(i)];
-        new_rope[static_cast<std::size_t>(i)] = st.thermal_slot_rope_pos[static_cast<std::size_t>(i)];
-        new_tids[static_cast<std::size_t>(i)] = st.thermal_slot_token_ids[static_cast<std::size_t>(i)];
+      std::vector<std::int64_t> tail_delta_pos(static_cast<std::size_t>(T_len));
+      std::vector<std::int64_t> new_logical(static_cast<std::size_t>(new_active_len), 0);
+      std::vector<std::int64_t> new_rope(static_cast<std::size_t>(new_active_len), 0);
+      std::vector<std::int32_t> new_tids(static_cast<std::size_t>(new_active_len), -1);
+      for (int s = 0; s < S_len; ++s) {
+        new_logical[static_cast<std::size_t>(s)] = st.thermal_slot_logical_pos[static_cast<std::size_t>(s)];
+        new_rope[static_cast<std::size_t>(s)] = st.thermal_slot_rope_pos[static_cast<std::size_t>(s)];
+        new_tids[static_cast<std::size_t>(s)] = st.thermal_slot_token_ids[static_cast<std::size_t>(s)];
       }
       for (int r = 0; r < R_len; ++r) {
         new_logical[static_cast<std::size_t>(S_len + r)] = rehyd_logical[static_cast<std::size_t>(r)];
@@ -2200,56 +2717,34 @@ struct Qwen38DenseBackend::Impl {
         new_tids[static_cast<std::size_t>(new_s)] = st.thermal_slot_token_ids[static_cast<std::size_t>(old_s)];
       }
 
-      const std::size_t layer_kv_elems = static_cast<std::size_t>(opts.max_ctx) * static_cast<std::size_t>(kv_dim);
-      if (thermal_k_tmp.count < layer_kv_elems) thermal_k_tmp.allocate(layer_kv_elems);
-      if (thermal_v_tmp.count < layer_kv_elems) thermal_v_tmp.allocate(layer_kv_elems);
-      const std::size_t rehyd_floats = static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim);
-      if (R_len > 0) {
-        if (thermal_k_f32_tmp.count < rehyd_floats) thermal_k_f32_tmp.allocate(rehyd_floats);
-        if (thermal_v_f32_tmp.count < rehyd_floats) thermal_v_f32_tmp.allocate(rehyd_floats);
-      }
       const std::size_t need_pos = static_cast<std::size_t>(std::max(R_len, T_len));
-      if (thermal_pos_dev.count < need_pos) thermal_pos_dev.allocate(need_pos);
-      if (T_len > 0 && thermal_slots_dev.count < static_cast<std::size_t>(T_len)) {
-        thermal_slots_dev.allocate(static_cast<std::size_t>(T_len));
-      }
+      if (need_pos > 0 && thermal_pos_dev.count < need_pos) thermal_pos_dev.allocate(need_pos);
 
-      for (int l = 0; l < num_full; ++l) {
-        __nv_bfloat16* kc = st.k_caches[static_cast<std::size_t>(l)].ptr;
-        __nv_bfloat16* vc = st.v_caches[static_cast<std::size_t>(l)].ptr;
-
-        if (T_len > 0) {
-          CUDA_CHECK(cudaMemcpyAsync(thermal_slots_dev.ptr, tail_src_slots.data(),
-                                     static_cast<std::size_t>(T_len) * sizeof(int), cudaMemcpyHostToDevice,
-                                     ctx.stream));
-          CUDA_CHECK(cudaMemcpyAsync(thermal_pos_dev.ptr, tail_delta_pos.data(),
-                                     static_cast<std::size_t>(T_len) * sizeof(std::int64_t), cudaMemcpyHostToDevice,
-                                     ctx.stream));
+      // Step A: Move and re-rotate active tail [pre_active - T_len .. pre_active) -> [S_len + R_len .. S_len + R_len + T_len)
+      // FIRST so [S_len .. S_len + R_len) is completely disjoint before writing rehydrated pages.
+      if (T_len > 0) {
+        const std::size_t layer_kv_elems = static_cast<std::size_t>(opts.max_ctx) * static_cast<std::size_t>(kv_dim);
+        if (thermal_k_tmp.count < layer_kv_elems) thermal_k_tmp.allocate(layer_kv_elems);
+        if (thermal_v_tmp.count < layer_kv_elems) thermal_v_tmp.allocate(layer_kv_elems);
+        if (thermal_slots_dev.count < static_cast<std::size_t>(T_len)) {
+          thermal_slots_dev.allocate(static_cast<std::size_t>(T_len));
+        }
+        CUDA_CHECK(cudaMemcpyAsync(thermal_slots_dev.ptr, tail_src_slots.data(),
+                                   static_cast<std::size_t>(T_len) * sizeof(int), cudaMemcpyHostToDevice,
+                                   ctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(thermal_pos_dev.ptr, tail_delta_pos.data(),
+                                   static_cast<std::size_t>(T_len) * sizeof(std::int64_t), cudaMemcpyHostToDevice,
+                                   ctx.stream));
+        const std::size_t tail_bytes =
+            static_cast<std::size_t>(T_len) * static_cast<std::size_t>(kv_dim) * sizeof(__nv_bfloat16);
+        const std::size_t dst_off = static_cast<std::size_t>(S_len + R_len) * static_cast<std::size_t>(kv_dim);
+        for (int l = 0; l < num_full; ++l) {
+          __nv_bfloat16* kc = st.k_caches[static_cast<std::size_t>(l)].ptr;
+          __nv_bfloat16* vc = st.v_caches[static_cast<std::size_t>(l)].ptr;
           qwen38_cuda_rerotate_copy_k_bf16(kc, thermal_slots_dev.ptr, thermal_pos_dev.ptr, T_len,
                                            c.num_key_value_heads, c.head_dim, c.rotary_dim, c.rope_theta,
                                            thermal_k_tmp.ptr, ctx.stream);
           qwen38_cuda_gather_rows_bf16(vc, thermal_slots_dev.ptr, T_len, kv_dim, thermal_v_tmp.ptr, ctx.stream);
-        }
-
-        if (R_len > 0) {
-          CUDA_CHECK(cudaMemcpyAsync(thermal_pos_dev.ptr, rehyd_rope.data(),
-                                     static_cast<std::size_t>(R_len) * sizeof(std::int64_t), cudaMemcpyHostToDevice,
-                                     ctx.stream));
-          CUDA_CHECK(cudaMemcpyAsync(thermal_k_f32_tmp.ptr, rehyd_k_all[static_cast<std::size_t>(l)].data(),
-                                     rehyd_floats * sizeof(float), cudaMemcpyHostToDevice, ctx.stream));
-          CUDA_CHECK(cudaMemcpyAsync(thermal_v_f32_tmp.ptr, rehyd_v_all[static_cast<std::size_t>(l)].data(),
-                                     rehyd_floats * sizeof(float), cudaMemcpyHostToDevice, ctx.stream));
-          qwen38_cuda_rotate_f32_to_kv_bf16(
-              thermal_k_f32_tmp.ptr, thermal_v_f32_tmp.ptr, thermal_pos_dev.ptr, R_len, c.num_key_value_heads,
-              c.head_dim, c.rotary_dim, c.rope_theta,
-              kc + static_cast<std::size_t>(S_len) * static_cast<std::size_t>(kv_dim),
-              vc + static_cast<std::size_t>(S_len) * static_cast<std::size_t>(kv_dim), ctx.stream);
-        }
-
-        if (T_len > 0) {
-          const std::size_t tail_bytes =
-              static_cast<std::size_t>(T_len) * static_cast<std::size_t>(kv_dim) * sizeof(__nv_bfloat16);
-          const std::size_t dst_off = static_cast<std::size_t>(S_len + R_len) * static_cast<std::size_t>(kv_dim);
           CUDA_CHECK(cudaMemcpyAsync(kc + dst_off, thermal_k_tmp.ptr, tail_bytes, cudaMemcpyDeviceToDevice,
                                      ctx.stream));
           CUDA_CHECK(cudaMemcpyAsync(vc + dst_off, thermal_v_tmp.ptr, tail_bytes, cudaMemcpyDeviceToDevice,
@@ -2257,24 +2752,84 @@ struct Qwen38DenseBackend::Impl {
         }
       }
 
+      // Step B: Populate disjoint rehydrated window [S_len .. S_len + R_len).
+      if (R_len > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(thermal_pos_dev.ptr, rehyd_rope.data(),
+                                   static_cast<std::size_t>(R_len) * sizeof(std::int64_t), cudaMemcpyHostToDevice,
+                                   ctx.stream));
+        if (can_gpu_rehyd) {
+          if (thermal_mut_k_ptrs_dev.count < static_cast<std::size_t>(num_full)) {
+            thermal_mut_k_ptrs_dev.allocate(static_cast<std::size_t>(num_full));
+          }
+          if (thermal_mut_v_ptrs_dev.count < static_cast<std::size_t>(num_full)) {
+            thermal_mut_v_ptrs_dev.allocate(static_cast<std::size_t>(num_full));
+          }
+          std::vector<__nv_bfloat16*> host_k_ptrs(static_cast<std::size_t>(num_full));
+          std::vector<__nv_bfloat16*> host_v_ptrs(static_cast<std::size_t>(num_full));
+          for (int l = 0; l < num_full; ++l) {
+            host_k_ptrs[static_cast<std::size_t>(l)] = st.k_caches[static_cast<std::size_t>(l)].ptr;
+            host_v_ptrs[static_cast<std::size_t>(l)] = st.v_caches[static_cast<std::size_t>(l)].ptr;
+          }
+          CUDA_CHECK(cudaMemcpyAsync(thermal_mut_k_ptrs_dev.ptr, host_k_ptrs.data(),
+                                     static_cast<std::size_t>(num_full) * sizeof(__nv_bfloat16*),
+                                     cudaMemcpyHostToDevice, ctx.stream));
+          CUDA_CHECK(cudaMemcpyAsync(thermal_mut_v_ptrs_dev.ptr, host_v_ptrs.data(),
+                                     static_cast<std::size_t>(num_full) * sizeof(__nv_bfloat16*),
+                                     cudaMemcpyHostToDevice, ctx.stream));
+          int max_page_nt = 0;
+          for (int nt : gpu_page_tokens) max_page_nt = std::max(max_page_nt, nt);
+          const std::size_t cs_floats =
+              2u * static_cast<std::size_t>(max_page_nt) * static_cast<std::size_t>(c.rotary_dim / 2);
+          if (cs_floats > 0u && thermal_rope_cs_dev.count < cs_floats) {
+            thermal_rope_cs_dev.allocate(cs_floats);
+          }
+          int r_cur = 0;
+          for (std::size_t i = 0; i < gpu_page_ptrs.size(); ++i) {
+            const int nt = gpu_page_tokens[i];
+            qwen38_cuda_rehydrate_thermal_page_q4_0_to_kv_bf16(
+                gpu_page_ptrs[i], thermal_pos_dev.ptr + r_cur, S_len + r_cur, nt, num_full, c.num_key_value_heads,
+                c.head_dim, c.rotary_dim, c.rope_theta, geom.hadamard_h256_kv, thermal_mut_k_ptrs_dev.ptr,
+                thermal_mut_v_ptrs_dev.ptr, ctx.stream,
+                (cs_floats > 0u) ? thermal_rope_cs_dev.ptr : nullptr);
+            r_cur += nt;
+          }
+        } else {
+          const std::size_t rehyd_floats = static_cast<std::size_t>(R_len) * static_cast<std::size_t>(kv_dim);
+          if (thermal_k_f32_tmp.count < rehyd_floats) thermal_k_f32_tmp.allocate(rehyd_floats);
+          if (thermal_v_f32_tmp.count < rehyd_floats) thermal_v_f32_tmp.allocate(rehyd_floats);
+          for (int l = 0; l < num_full; ++l) {
+            __nv_bfloat16* kc = st.k_caches[static_cast<std::size_t>(l)].ptr;
+            __nv_bfloat16* vc = st.v_caches[static_cast<std::size_t>(l)].ptr;
+            CUDA_CHECK(cudaMemcpyAsync(thermal_k_f32_tmp.ptr, rehyd_k_all[static_cast<std::size_t>(l)].data(),
+                                       rehyd_floats * sizeof(float), cudaMemcpyHostToDevice, ctx.stream));
+            CUDA_CHECK(cudaMemcpyAsync(thermal_v_f32_tmp.ptr, rehyd_v_all[static_cast<std::size_t>(l)].data(),
+                                       rehyd_floats * sizeof(float), cudaMemcpyHostToDevice, ctx.stream));
+            qwen38_cuda_rotate_f32_to_kv_bf16(
+                thermal_k_f32_tmp.ptr, thermal_v_f32_tmp.ptr, thermal_pos_dev.ptr, R_len, c.num_key_value_heads,
+                c.head_dim, c.rotary_dim, c.rope_theta,
+                kc + static_cast<std::size_t>(S_len) * static_cast<std::size_t>(kv_dim),
+                vc + static_cast<std::size_t>(S_len) * static_cast<std::size_t>(kv_dim), ctx.stream);
+          }
+        }
+      }
+
       {
         std::size_t off_c = 0;
         for (auto& b : st.conv_states) {
           if (b.count > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(b.ptr, saved_conv.data() + off_c, b.count * sizeof(float),
-                                       cudaMemcpyHostToDevice, ctx.stream));
+            CUDA_CHECK(cudaMemcpyAsync(b.ptr, thermal_saved_conv_dev.ptr + off_c, b.count * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, ctx.stream));
             off_c += b.count;
           }
         }
         std::size_t off_r = 0;
         for (auto& b : st.rec_states) {
           if (b.count > 0) {
-            CUDA_CHECK(cudaMemcpyAsync(b.ptr, saved_rec.data() + off_r, b.count * sizeof(float),
-                                       cudaMemcpyHostToDevice, ctx.stream));
+            CUDA_CHECK(cudaMemcpyAsync(b.ptr, thermal_saved_rec_dev.ptr + off_r, b.count * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, ctx.stream));
             off_r += b.count;
           }
         }
-        ctx.synchronize();
       }
 
       st.thermal_active_len = new_active_len;
@@ -2849,6 +3404,116 @@ Qwen38GemmParityReport Qwen38DenseBackend::self_check_gemm_parity(int device_id)
   return rep;
 }
 
+void Qwen38DenseBackend::self_check_phase5_proj_guards(int device_id) {
+  Impl impl(device_id);
+  impl.ctx.bind_to_current_thread();
+  impl.opts.use_tc_prefill = true;
+  impl.opts.use_fp8_prefill = true;
+  impl.opts.use_calibrated_fp8 = true;
+
+  constexpr int M = 16;
+  constexpr int K48 = 48;  // divisible by 16, NOT divisible by 64
+  constexpr int K64 = 64;
+  constexpr int N = 16;
+  impl.act_quant_scratch.allocate(static_cast<std::size_t>(M * K64));
+
+  std::mt19937 rng(202612059u);
+  std::normal_distribution<float> nd(0.0f, 0.35f);
+  std::vector<float> h_x1(static_cast<std::size_t>(M * K64)), h_x2(static_cast<std::size_t>(M * K64));
+  for (float& v : h_x1) v = nd(rng);
+  for (float& v : h_x2) v = nd(rng);
+  std::vector<std::uint16_t> h_w_bf16(static_cast<std::size_t>(N * K64));
+  for (auto& v : h_w_bf16) v = f32_to_bf16(nd(rng));
+  std::vector<std::uint8_t> h_w_fp8_48(static_cast<std::size_t>(N * K48));
+  for (auto& v : h_w_fp8_48) v = quantize_e4m3fn(nd(rng));
+  std::vector<std::uint8_t> h_w_fp8_64(static_cast<std::size_t>(N * K64));
+  for (auto& v : h_w_fp8_64) v = quantize_e4m3fn(nd(rng));
+
+  DevBuf<float> d_x(h_x1.size()), d_out(static_cast<std::size_t>(M * N + 4)), d_ref(static_cast<std::size_t>(M * N));
+  DevBuf<std::uint16_t> d_w_bf16(h_w_bf16.size());
+  DevBuf<std::uint8_t> d_w_fp8_48(h_w_fp8_48.size()), d_w_fp8_64(h_w_fp8_64.size());
+  CUDA_CHECK(cudaMemcpy(d_x.ptr, h_x1.data(), h_x1.size() * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_w_bf16.ptr, h_w_bf16.data(), h_w_bf16.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_w_fp8_48.ptr, h_w_fp8_48.data(), h_w_fp8_48.size(), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_w_fp8_64.ptr, h_w_fp8_64.data(), h_w_fp8_64.size(), cudaMemcpyHostToDevice));
+
+  DevProj p_bf16;
+  p_bf16.quant = Qwen38LinearQuantKind::Bf16;
+  p_bf16.w_bf16 = reinterpret_cast<const __nv_bfloat16*>(d_w_bf16.ptr);
+  p_bf16.out_features = N;
+  p_bf16.in_features = K64;
+
+  DevProj p_fp8_64;
+  p_fp8_64.quant = Qwen38LinearQuantKind::Fp8E4M3;
+  p_fp8_64.w_u8 = d_w_fp8_64.ptr;
+  p_fp8_64.out_features = N;
+  p_fp8_64.in_features = K64;
+  p_fp8_64.weight_scale = 0.25f;
+  p_fp8_64.input_scale = 0.5f;
+
+  DevProj p_fp8_48 = p_fp8_64;
+  p_fp8_48.w_u8 = d_w_fp8_48.ptr;
+  p_fp8_48.in_features = K48;
+
+  // Unconditional cross-path cache invalidation when reuse_cached_x_bf16 is false.
+  impl.tc_x_cached_src = d_x.ptr;
+  impl.tc_x_cached_m = M;
+  impl.tc_x_cached_k = K64;
+  impl.tc_x_cached_scale = 0.0f;
+  impl.tc_x_fp8_cached_src = d_x.ptr;
+  impl.tc_x_fp8_cached_m = M;
+  impl.tc_x_fp8_cached_k = K64;
+  impl.tc_x_fp8_cached_scale = p_fp8_64.input_scale;
+  impl.tc_sm120_x_cached_src = d_x.ptr;
+  impl.tc_sm120_x_cached_m = M;
+  impl.tc_sm120_x_cached_k = K64;
+  impl.proj_forward_f32(p_fp8_64, d_x.ptr, M, d_out.ptr, /*reuse_cached_x_bf16=*/false);
+  if (impl.tc_sm120_x_cached_src != nullptr) {
+    throw std::runtime_error("self_check_phase5_proj_guards: tc_sm120_x_cached_src not invalidated");
+  }
+  if (impl.cublas_fp8_supported && impl.tc_x_cached_src != nullptr) {
+    throw std::runtime_error("self_check_phase5_proj_guards: tc_x_cached_src stale after cublas_fp8");
+  }
+  if (!impl.cublas_fp8_supported && impl.tc_x_fp8_cached_src != nullptr) {
+    throw std::runtime_error("self_check_phase5_proj_guards: tc_x_fp8_cached_src stale after non-fp8 path");
+  }
+  if (!impl.cublas_bf16_supported && impl.tc_x_cached_src != nullptr) {
+    throw std::runtime_error("self_check_phase5_proj_guards: tc_x_cached_src stale after scalar path");
+  }
+  // Overwrite d_x in-place and run FP8 (reuse=false) -> BF16 (reuse=true): BF16 must not read stale x1.
+  CUDA_CHECK(cudaMemcpy(d_x.ptr, h_x2.data(), h_x2.size() * sizeof(float), cudaMemcpyHostToDevice));
+  impl.proj_forward_f32(p_fp8_64, d_x.ptr, M, d_out.ptr, /*reuse_cached_x_bf16=*/false);
+  impl.proj_forward_f32(p_bf16, d_x.ptr, M, d_out.ptr, /*reuse_cached_x_bf16=*/true);
+  qwen38_cuda_bf16_linear_f32_batched(d_x.ptr, p_bf16.w_bf16, M, N, K64, d_ref.ptr, impl.ctx.stream);
+  impl.ctx.synchronize();
+  std::vector<float> h_out(static_cast<std::size_t>(M * N)), h_ref(static_cast<std::size_t>(M * N));
+  CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.ptr, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref.ptr, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+  for (std::size_t i = 0; i < h_out.size(); ++i) {
+    if (std::fabs(h_out[i] - h_ref[i]) > 2e-2f) {
+      throw std::runtime_error("self_check_phase5_proj_guards: cross-path stale activation detected");
+    }
+  }
+
+  // Calibrated FP8 with in_features % 64 != 0 (48) must fall back cleanly instead of throwing.
+  impl.proj_forward_f32(p_fp8_48, d_x.ptr, M, d_out.ptr, /*reuse_cached_x_bf16=*/false);
+  // Unaligned out_f32 (+1 float = 4B alignment, not 16B) must be rejected cleanly by try_run_cublas_lt_fp8_to_f32.
+  if (impl.try_run_cublas_lt_fp8_to_f32(d_w_fp8_64.ptr, d_w_fp8_64.ptr, d_out.ptr + 1, M, N, K64, 1.0f)) {
+    throw std::runtime_error("self_check_phase5_proj_guards: unaligned out_f32 accepted by cublasLt FP8");
+  }
+
+  // Lazy scratch telemetry must account for thermal rehydration and batched decode buffers.
+  const std::uint64_t before_bytes = impl.lazy_scratch_device_bytes();
+  impl.thermal_saved_rec_dev.allocate(1024);
+  impl.decode_split_scratch_dev.allocate(512);
+  impl.thermal_rehyd_q4_staging_dev.allocate(2048);
+  const std::uint64_t after_bytes = impl.lazy_scratch_device_bytes();
+  const std::uint64_t expected_delta = (1024ull + 512ull) * sizeof(float) + 2048ull;
+  if (after_bytes - before_bytes != expected_delta) {
+    throw std::runtime_error("self_check_phase5_proj_guards: lazy_scratch_device_bytes delta mismatch");
+  }
+}
+
 Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
     : impl_(std::make_unique<Impl>(options.device_id)) {
   if (options.max_ctx <= 0 || options.prefill_chunk <= 0) {
@@ -3317,6 +3982,8 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
           sizeof(float) +
       impl_->tc_x_f16.count * sizeof(__half) + impl_->tc_x_e4m3.count +
       (impl_->token_ids_dev.count + impl_->gather_rows_dev.count) * sizeof(std::int32_t);
+  impl_->tc_x_e4m3_init_count = impl_->tc_x_e4m3.count;
+  impl_->tc_inv_f32_init_count = impl_->tc_inv_f32.count;
 
   impl_->default_session.reset(new Qwen38DenseSession(*this));
   impl_->max_state_bytes = impl_->default_session->state_bytes();
@@ -3370,6 +4037,7 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
     alloc.free_vram = [impl_raw](void* p) {
       if (!p) return;
       impl_raw->ctx.bind_to_current_thread();
+      (void)cudaStreamSynchronize(impl_raw->ctx.stream);
       (void)cudaFree(p);
     };
     alloc.alloc_host = [](std::size_t bytes) -> void* {
@@ -3419,6 +4087,7 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
     impl_->parked_cache->set_thermal_store_budget(impl_->thermal_ram_budget_bytes);
 
     auto pool = impl_->cold_vram_pool;
+    pool->compute_stream.store(impl_->ctx.stream, std::memory_order_release);
     Qwen38ParkedCache* cache_raw = impl_->parked_cache.get();
     pool->parked_vram_used_fn = [cache_raw]() noexcept -> std::size_t { return cache_raw->vram_used_bytes(); };
     impl_->parked_cache->set_external_vram_used_fn(
@@ -3463,6 +4132,9 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
     tier->free_payload = [pool](void* ptr, std::size_t bytes) noexcept {
       if (!ptr) return;
       (void)cudaSetDevice(pool->device_id);
+      if (cudaStream_t cst = pool->compute_stream.load(std::memory_order_acquire); cst != nullptr) {
+        (void)cudaStreamSynchronize(cst);
+      }
       (void)cudaFree(ptr);
       std::uint64_t cur = pool->live_vram_bytes.load(std::memory_order_relaxed);
       while (!pool->live_vram_bytes.compare_exchange_weak(cur, (cur >= bytes) ? (cur - bytes) : 0ull,
@@ -4952,7 +5624,14 @@ int Qwen38DenseBackend::slot_max_new_tokens(int slot, int requested_max_new) con
 }
 
 bool Qwen38DenseBackend::step_slot_prefill(int slot, std::int32_t& first_token, ingine::model::GenerateStats& stats) {
+  return step_slot_prefill_budget(slot, 0, first_token, stats);
+}
+
+bool Qwen38DenseBackend::step_slot_prefill_budget(int slot, int max_chunk_tokens, std::int32_t& first_token,
+                                                  ingine::model::GenerateStats& stats) {
   impl_->ctx.bind_to_current_thread();
+  const int eff_chunk = (max_chunk_tokens > 0) ? std::min(impl_->opts.prefill_chunk, max_chunk_tokens)
+                                               : impl_->opts.prefill_chunk;
   if (slot < 0 || slot >= impl_->opts.max_batch) {
     throw std::invalid_argument("Qwen38DenseBackend::step_slot_prefill invalid slot");
   }
@@ -4972,7 +5651,7 @@ bool Qwen38DenseBackend::step_slot_prefill(int slot, std::int32_t& first_token, 
     if (!bs.thermal_context_done) {
       const int micro = bs.tcfg.micro_page_tokens;
       const int max_evictable_step = std::max(1, bs.tcfg.vram_max_tokens - bs.tcfg.n_sinks - (micro - 1));
-      const int step_cap = std::max(1, std::min(impl_->opts.prefill_chunk, max_evictable_step));
+      const int step_cap = std::max(1, std::min(eff_chunk, max_evictable_step));
       std::size_t next_end = std::min(bs.thermal_ctx_len, bs.thermal_cursor + static_cast<std::size_t>(step_cap));
       while (bs.thermal_stop_idx < bs.thermal_stops.size() &&
              bs.thermal_stops[bs.thermal_stop_idx].pos <= bs.thermal_cursor) {
@@ -5001,7 +5680,7 @@ bool Qwen38DenseBackend::step_slot_prefill(int slot, std::int32_t& first_token, 
       if (bs.thermal_cursor >= bs.thermal_ctx_len) {
         if (bs.thermal_can_save && impl_->parked_cache && impl_->parked_cache->enabled()) {
           (void)impl_->park_thermal_checkpoint(sess, bs.req_id, ctx_ids, {}, bs.tcfg, bs.thermal_had_h256,
-                                               bs.thermal_store->clone_shared(), false, false, &bs.cache_evictions);
+                                               bs.thermal_store, false, false, &bs.cache_evictions);
         }
         bs.thermal_context_done = true;
       }
@@ -5046,7 +5725,7 @@ bool Qwen38DenseBackend::step_slot_prefill(int slot, std::int32_t& first_token, 
     return true;
   }
 
-  std::size_t next_end = std::min(S, bs.dense_cursor + static_cast<std::size_t>(impl_->opts.prefill_chunk));
+  std::size_t next_end = std::min(S, bs.dense_cursor + static_cast<std::size_t>(eff_chunk));
   while (bs.dense_stop_idx < bs.dense_stops.size() && bs.dense_stops[bs.dense_stop_idx].first <= bs.dense_cursor) {
     ++bs.dense_stop_idx;
   }
@@ -6092,6 +6771,18 @@ void register_qwen38_cuda_backend() {
           }
           if (const char* env_gtp = std::getenv("INGINE_QWEN38_GPU_THERMAL_PACK"); env_gtp && env_gtp[0] == '0') {
             load_opts.use_gpu_thermal_pack = false;
+          }
+          if (const char* env_gtr = std::getenv("INGINE_QWEN38_GPU_THERMAL_REHYD"); env_gtr && env_gtr[0] == '0') {
+            load_opts.use_gpu_thermal_rehyd = false;
+          }
+          if (const char* env_fp8p = std::getenv("INGINE_QWEN38_FP8_PREFILL"); env_fp8p && env_fp8p[0] == '0') {
+            load_opts.use_fp8_prefill = false;
+          }
+          if (const char* env_gtf = std::getenv("INGINE_QWEN38_GDN_TF32"); env_gtf && env_gtf[0] == '0') {
+            load_opts.use_gdn_tf32 = false;
+          }
+          if (const char* env_dg = std::getenv("INGINE_QWEN38_DECODE_GRAPH"); env_dg && env_dg[0] == '0') {
+            load_opts.use_decode_graph = false;
           }
           if (const char* env_stride = std::getenv("INGINE_QWEN38_THERMAL_CKPT_STRIDE"); env_stride && env_stride[0]) {
             load_opts.thermal_checkpoint_stride = std::max(0, std::atoi(env_stride));

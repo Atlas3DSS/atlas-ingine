@@ -724,6 +724,76 @@ void test_park_page_prepacked_external() {
   std::printf("  [OK] Phase 4 DeepMetalMultiStore::park_page_prepacked_external (zero-copy, CRC32C fail-closed, exact accounting)\n");
 }
 
+void test_phase5_cow_clone_isolation_and_retrieval() {
+  ThermalKvGeometry g = ThermalKvGeometry::qwen38_27b();
+  g.num_full_layers = 2;
+  g.num_q_heads = 4;
+  g.num_kv_heads = 2;
+  g.head_dim = 64;
+  g.rotary_dim = 32;
+  g.hadamard_h256_kv = false;
+  g.micro_page_tokens = 16;
+  g.sub_block_tokens = 8;
+  const int L = g.num_full_layers;
+  const int T = g.micro_page_tokens;
+  const int kv = g.kv_dim();
+
+  DeepMetalMultiStore store_a(g);
+  std::mt19937 rng(20261205u);
+  std::normal_distribution<float> nd(0.0f, 0.5f);
+  auto park_one = [&](DeepMetalMultiStore& st, std::int64_t lstart, std::int32_t rare_tok) {
+    std::vector<std::vector<float>> ks(static_cast<std::size_t>(L), std::vector<float>(static_cast<std::size_t>(T * kv)));
+    std::vector<std::vector<float>> vs(static_cast<std::size_t>(L), std::vector<float>(static_cast<std::size_t>(T * kv)));
+    std::vector<const float*> kp(static_cast<std::size_t>(L)), vp(static_cast<std::size_t>(L));
+    for (int l = 0; l < L; ++l) {
+      for (float& x : ks[static_cast<std::size_t>(l)]) x = nd(rng);
+      for (float& x : vs[static_cast<std::size_t>(l)]) x = nd(rng);
+      kp[static_cast<std::size_t>(l)] = ks[static_cast<std::size_t>(l)].data();
+      vp[static_cast<std::size_t>(l)] = vs[static_cast<std::size_t>(l)].data();
+    }
+    std::vector<std::int32_t> tids(static_cast<std::size_t>(T), 100);
+    tids[0] = rare_tok;
+    return st.park_page_pre_rope_f32(lstart, T, kp, vp, nullptr, 1.0, &tids);
+  };
+
+  for (int p = 0; p < 4; ++p) {
+    CHECK(park_one(store_a, static_cast<std::int64_t>(p * T), 1000 + p) == p);
+  }
+  auto store_b = store_a.clone_shared();
+  CHECK(store_b != nullptr);
+  CHECK(store_b->page_count() == 4);
+
+  // Query before mutation: store_a and CoW clone store_b must match identically.
+  std::vector<std::vector<float>> q_probe(static_cast<std::size_t>(L),
+                                          std::vector<float>(static_cast<std::size_t>(2 * g.num_q_heads * g.head_dim), 0.1f));
+  std::vector<std::int32_t> q_tids = {1002};
+  MultiRetrievalOptions ropt{};
+  ropt.max_rehydrate_pages = 4;
+  const auto hits_a0 = store_a.retrieve_top_k_v3(q_probe, 2, 2, ropt, &q_tids);
+  const auto hits_b0 = store_b->retrieve_top_k_v3(q_probe, 2, 2, ropt, &q_tids);
+  CHECK(hits_a0.size() == hits_b0.size() && !hits_a0.empty());
+  for (std::size_t i = 0; i < hits_a0.size(); ++i) {
+    CHECK(hits_a0[i].page_id == hits_b0[i].page_id);
+    CHECK(std::fabs(hits_a0[i].final_score - hits_b0[i].final_score) < 1e-12);
+  }
+
+  // Mutating clone triggers CoW detach without modifying parent lexical/start indices.
+  CHECK(park_one(*store_b, static_cast<std::int64_t>(4 * T), 9999) == 4);
+  CHECK(store_a.page_count() == 4);
+  CHECK(store_b->page_count() == 5);
+  CHECK(store_a.find_page_by_logical_start(static_cast<std::int64_t>(4 * T)) == -1);
+  CHECK(store_b->find_page_by_logical_start(static_cast<std::int64_t>(4 * T)) == 4);
+  std::vector<std::int32_t> q_rare = {9999};
+  const auto hits_a1 = store_a.retrieve_top_k_v3(q_probe, 2, 2, ropt, &q_rare);
+  const auto hits_b1 = store_b->retrieve_top_k_v3(q_probe, 2, 2, ropt, &q_rare);
+  bool b_saw_p4 = false, a_saw_p4 = false;
+  for (const auto& h : hits_b1) if (h.page_id == 4) b_saw_p4 = true;
+  for (const auto& h : hits_a1) if (h.page_id == 4) a_saw_p4 = true;
+  CHECK(b_saw_p4);
+  CHECK(!a_saw_p4);
+  std::printf("  [OK] Phase 5 CoW clone_shared isolation + fast FP16 LUT retrieval parity\n");
+}
+
 int main() {
   test_geometries_and_5m_footprints();
   test_q4_0_bit_exact_with_inkling_and_multi_dim();
@@ -733,6 +803,7 @@ int main() {
   test_h256_rotated_q4_0_thermal_kv();
   test_cold_payload_tier_and_clone_shared();
   test_park_page_prepacked_external();
+  test_phase5_cow_clone_isolation_and_retrieval();
   std::printf(g_fail ? "FAILED (%d checks)\n"
                      : "PASS thermal_kv_multi_cpu (all geometries, FP64 RoPE, Q4_0, v3 Build 3 ab6a10c0, H256 KV)\n",
               g_fail);

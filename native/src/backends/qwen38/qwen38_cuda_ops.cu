@@ -29,17 +29,15 @@ __device__ __forceinline__ std::uint16_t dev_f32_to_bf16(float x) {
 }
 
 __device__ __forceinline__ float dev_decode_e4m3fn(std::uint8_t bits) {
-  const std::uint8_t sign = (bits >> 7) & 1u;
-  const std::uint8_t exp = (bits >> 3) & 0x0fu;
-  const std::uint8_t mant = bits & 0x07u;
+  const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x80u) << 24;
+  const std::uint32_t exp = (bits >> 3) & 0x0fu;
+  const std::uint32_t mant = bits & 0x07u;
   if (exp == 0x0fu && mant == 0x07u) return __uint_as_float(0x7fc00000u);
-  float val = 0.0f;
-  if (exp == 0) {
-    val = ldexpf(static_cast<float>(mant) * 0.125f, -6);
-  } else {
-    val = ldexpf(1.0f + static_cast<float>(mant) * 0.125f, static_cast<int>(exp) - 7);
+  if (exp == 0u) {
+    if (mant == 0u) return __uint_as_float(sign);
+    return __uint_as_float(sign | __float_as_uint(static_cast<float>(mant) * 0x1p-9f));
   }
-  return sign ? -val : val;
+  return __uint_as_float(sign | ((exp + 120u) << 23) | (mant << 20));
 }
 
 __device__ __forceinline__ std::uint8_t dev_quantize_e4m3fn(float x) {
@@ -373,7 +371,7 @@ __global__ void rerotate_copy_k_bf16_kernel(const std::uint16_t* __restrict__ sr
     const float x1 = dev_bf16_to_f32(src_k_cache[src_base + j + half]);
     float c = 1.0f, s = 0.0f;
     dev_rope_neox_cos_sin_fp64(delta, j, rotary_dim, rope_theta, c, s);
-    const float out_v = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    const float out_v = (d < half) ? __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s)) : __fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s));
     dst_k_cache[dst_base + d] = dev_f32_to_bf16(out_v);
   }
 }
@@ -405,7 +403,8 @@ __global__ void rotate_f32_to_kv_bf16_kernel(const float* __restrict__ k_pre_rop
     const float x1 = k_pre_rope_f32[base + j + half];
     float c = 1.0f, s = 0.0f;
     dev_rope_neox_cos_sin_fp64(target_rope_pos[row], j, rotary_dim, rope_theta, c, s);
-    const float out_v = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    const float out_v = (d < half) ? __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s))
+                                   : __fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s));
     k_dst_bf16[base + d] = dev_f32_to_bf16(out_v);
   }
 }
@@ -433,6 +432,59 @@ __global__ void causal_conv1d_silu_prefill_kernel(const ActIO* __restrict__ x_se
     store_act(out_seq, static_cast<std::size_t>(t) * static_cast<std::size_t>(conv_dim) + c, dev_silu(acc));
   }
   for (int k = 0; k < kernel_size; ++k) conv_state[base + k] = st[k];
+}
+
+template <typename ActIO>
+__global__ void causal_conv1d_silu_prefill_2d_kernel(const ActIO* __restrict__ x_seq,
+                                                     const float* __restrict__ conv_weight,
+                                                     const float* __restrict__ conv_state_in, int seq_len, int conv_dim,
+                                                     int kernel_size, ActIO* __restrict__ out_seq) {
+  constexpr int kTileT = 16;
+  const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (c >= conv_dim) return;
+  float w[8]{};
+  const int base = c * kernel_size;
+  for (int k = 0; k < kernel_size; ++k) {
+    w[k] = conv_weight[base + k];
+  }
+  const int tile_stride = static_cast<int>(gridDim.y) * kTileT;
+  for (int t0 = static_cast<int>(blockIdx.y) * kTileT; t0 < seq_len; t0 += tile_stride) {
+    const int t_end = min(seq_len, t0 + kTileT);
+    float st[8]{};
+    for (int k = 1; k < kernel_size; ++k) {
+      const int src_t = t0 - kernel_size + k;
+      if (src_t < 0) {
+        st[k] = conv_state_in[base + kernel_size + src_t];
+      } else {
+        st[k] = load_act(x_seq, static_cast<std::size_t>(src_t) * static_cast<std::size_t>(conv_dim) + c);
+      }
+    }
+    for (int t = t0; t < t_end; ++t) {
+      for (int k = 0; k + 1 < kernel_size; ++k) st[k] = st[k + 1];
+      st[kernel_size - 1] = load_act(x_seq, static_cast<std::size_t>(t) * static_cast<std::size_t>(conv_dim) + c);
+      float acc = 0.0f;
+      for (int k = 0; k < kernel_size; ++k) acc += st[k] * w[k];
+      store_act(out_seq, static_cast<std::size_t>(t) * static_cast<std::size_t>(conv_dim) + c, dev_silu(acc));
+    }
+  }
+}
+
+template <typename ActIO>
+__global__ void causal_conv1d_update_state_kernel(const ActIO* __restrict__ x_seq, int seq_len, int conv_dim,
+                                                  int kernel_size, float* __restrict__ conv_state) {
+  const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (c >= conv_dim) return;
+  const int base = c * kernel_size;
+  float st_new[8]{};
+  for (int k = 0; k < kernel_size; ++k) {
+    const int src_t = seq_len - kernel_size + k;
+    if (src_t < 0) {
+      st_new[k] = conv_state[base + kernel_size + src_t];
+    } else {
+      st_new[k] = load_act(x_seq, static_cast<std::size_t>(src_t) * static_cast<std::size_t>(conv_dim) + c);
+    }
+  }
+  for (int k = 0; k < kernel_size; ++k) conv_state[base + k] = st_new[k];
 }
 
 template <typename ActIO>
@@ -825,6 +877,7 @@ __global__ void causal_gqa_gated_attn_kernel(const ActIO* __restrict__ q, const 
 constexpr int kQwenAttnBlockK = 64;
 constexpr int kQwenAttnHeadDim = 256;
 constexpr int kQwenAttnPartStride = kQwenAttnHeadDim + 4;  // o[256], m, l, pad[2] (16-byte aligned for float4)
+static_assert(static_cast<std::size_t>(kQwenAttnPartStride) == kQwen38DecodeBatchPartStride);
 
 __device__ __forceinline__ void unpack_bf16x8_u4(uint4 raw, float (&dst)[8]) {
   dst[0] = dev_bf16_to_f32(static_cast<std::uint16_t>(raw.x & 0xffffu));
@@ -1718,6 +1771,35 @@ __global__ void swiglu_mul_f32_kernel(const float* __restrict__ gate, const floa
   if (i < n) out[i] = dev_silu(gate[i]) * up[i];
 }
 
+__global__ void swiglu_mul_f32_vec4_kernel(const float4* __restrict__ gate, const float4* __restrict__ up,
+                                           float4* __restrict__ out, std::size_t n4) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n4) return;
+  const float4 g = gate[i];
+  const float4 u = up[i];
+  out[i] = make_float4(dev_silu(g.x) * u.x, dev_silu(g.y) * u.y, dev_silu(g.z) * u.z, dev_silu(g.w) * u.w);
+}
+
+__global__ void swiglu_mul_to_bf16_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                          std::uint16_t* __restrict__ out_bf16, std::size_t n) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) out_bf16[i] = dev_f32_to_bf16(dev_silu(gate[i]) * up[i]);
+}
+
+__global__ void swiglu_mul_to_bf16_vec4_kernel(const float4* __restrict__ gate, const float4* __restrict__ up,
+                                               uint2* __restrict__ out_bf16_4, std::size_t n4) {
+  const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n4) return;
+  const float4 g = gate[i];
+  const float4 u = up[i];
+  const std::uint16_t h0 = dev_f32_to_bf16(dev_silu(g.x) * u.x);
+  const std::uint16_t h1 = dev_f32_to_bf16(dev_silu(g.y) * u.y);
+  const std::uint16_t h2 = dev_f32_to_bf16(dev_silu(g.z) * u.z);
+  const std::uint16_t h3 = dev_f32_to_bf16(dev_silu(g.w) * u.w);
+  out_bf16_4[i] = make_uint2(static_cast<unsigned int>(h0) | (static_cast<unsigned int>(h1) << 16),
+                             static_cast<unsigned int>(h2) | (static_cast<unsigned int>(h3) << 16));
+}
+
 __global__ void add_residual_f32_kernel(float* __restrict__ hidden, const float* __restrict__ residual, std::size_t n) {
   const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) hidden[i] += residual[i];
@@ -2115,6 +2197,406 @@ __global__ void gdn_wy_stage5_rmsnorm_scatter_kernel(const float* __restrict__ O
   }
 }
 
+
+// ---- Phase 5 Batched Graph-Capture-Safe Single-Token Decode Kernels ----
+
+__global__ void causal_conv1d_silu_decode_batch_f32_kernel(const float* __restrict__ x_batch,
+                                                           const float* __restrict__ conv_weight, int batch,
+                                                           int conv_dim, int kernel_size,
+                                                           float* const* __restrict__ conv_state_ptrs,
+                                                           float* __restrict__ out_batch) {
+  const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  const int b = static_cast<int>(blockIdx.y);
+  if (b >= batch || c >= conv_dim) return;
+
+  float* conv_state = conv_state_ptrs[b];
+  const int base = c * kernel_size;
+  float st[8]{};
+  for (int k = 0; k + 1 < kernel_size; ++k) {
+    st[k] = conv_state[base + k + 1];
+  }
+  const std::size_t io_idx = static_cast<std::size_t>(b) * static_cast<std::size_t>(conv_dim) + c;
+  st[kernel_size - 1] = x_batch[io_idx];
+  float acc = 0.0f;
+  for (int k = 0; k < kernel_size; ++k) {
+    acc += st[k] * conv_weight[base + k];
+    conv_state[base + k] = st[k];
+  }
+  out_batch[io_idx] = dev_silu(acc);
+}
+
+__global__ void gdn_decode_step_batch_f32_kernel(
+    const float* __restrict__ q_norm, const float* __restrict__ k_norm, const float* __restrict__ conv_out_batch,
+    const float* __restrict__ z_batch, const float* __restrict__ a_batch, const float* __restrict__ b_batch,
+    const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ norm_weight,
+    float rms_eps, int batch, int num_k_heads, int num_v_heads, int k_dim, int v_dim,
+    float* const* __restrict__ rec_state_ptrs, float* __restrict__ out_batch) {
+  const int vh = static_cast<int>(blockIdx.x);
+  const int b = static_cast<int>(blockIdx.y);
+  if (b >= batch || vh >= num_v_heads) return;
+
+  const int repeat_factor = num_v_heads / num_k_heads;
+  const int kh = vh / repeat_factor;
+  const int kd_total = num_k_heads * k_dim;
+  const int vd_total = num_v_heads * v_dim;
+  const int cd = 2 * kd_total + vd_total;
+
+  __shared__ float sqh[256];
+  __shared__ float skh[256];
+  __shared__ float s_core[512];
+  __shared__ float s_red[8];
+
+  const std::size_t qk_off =
+      (static_cast<std::size_t>(b) * static_cast<std::size_t>(num_k_heads) + kh) * static_cast<std::size_t>(k_dim);
+  for (int d = static_cast<int>(threadIdx.x); d < k_dim; d += static_cast<int>(blockDim.x)) {
+    sqh[d] = q_norm[qk_off + d];
+    skh[d] = k_norm[qk_off + d];
+  }
+  __syncthreads();
+
+  const std::size_t state_elems = static_cast<std::size_t>(k_dim) * static_cast<std::size_t>(v_dim);
+  float* state = rec_state_ptrs[b] + static_cast<std::size_t>(vh) * state_elems;
+
+  const std::size_t ab_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(num_v_heads) + vh;
+  const float beta = 1.0f / (1.0f + expf(-b_batch[ab_off]));
+  const float g = (-expf(a_log[vh])) * dev_softplus(a_batch[ab_off] + dt_bias[vh]);
+  const float decay = expf(g);
+
+  const std::size_t v_in_off =
+      static_cast<std::size_t>(b) * static_cast<std::size_t>(cd) + static_cast<std::size_t>(2 * kd_total + vh * v_dim);
+  const std::size_t zv_off =
+      static_cast<std::size_t>(b) * static_cast<std::size_t>(vd_total) + static_cast<std::size_t>(vh * v_dim);
+
+  float sq_sum = 0.0f;
+  for (int vd = static_cast<int>(threadIdx.x); vd < v_dim; vd += static_cast<int>(blockDim.x)) {
+    float kv_mem = 0.0f;
+    for (int kd = 0; kd < k_dim; ++kd) {
+      kv_mem += (state[static_cast<std::size_t>(kd) * static_cast<std::size_t>(v_dim) + vd] * decay) * skh[kd];
+    }
+    const float delta = (conv_out_batch[v_in_off + vd] - kv_mem) * beta;
+    float core_vd = 0.0f;
+    for (int kd = 0; kd < k_dim; ++kd) {
+      const std::size_t idx = static_cast<std::size_t>(kd) * static_cast<std::size_t>(v_dim) + vd;
+      const float ns = state[idx] * decay + skh[kd] * delta;
+      state[idx] = ns;
+      core_vd += ns * sqh[kd];
+    }
+    s_core[vd] = core_vd;
+    sq_sum += core_vd * core_vd;
+  }
+
+  sq_sum = warp_sum(sq_sum);
+  if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = sq_sum;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float tot = 0.0f;
+    const int wcount = static_cast<int>(blockDim.x >> 5);
+    for (int i = 0; i < wcount; ++i) tot += s_red[i];
+    s_red[0] = rsqrtf(tot / static_cast<float>(v_dim) + rms_eps);
+  }
+  __syncthreads();
+
+  const float inv_rms = s_red[0];
+  for (int vd = static_cast<int>(threadIdx.x); vd < v_dim; vd += static_cast<int>(blockDim.x)) {
+    const float zv = z_batch[zv_off + vd];
+    out_batch[zv_off + vd] = norm_weight[vd] * (s_core[vd] * inv_rms) * dev_silu(zv);
+  }
+}
+
+__global__ void full_attn_decode_prep_q_batch_kernel(
+    const float* __restrict__ q_with_gate_batch, const std::uint16_t* __restrict__ q_norm_w, float rms_eps,
+    float rope_theta, const std::int64_t* __restrict__ rope_pos_dev, int batch, int num_heads, int head_dim,
+    int rotary_dim, float* __restrict__ q_out, float* __restrict__ gate_out) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int b = static_cast<int>(blockIdx.y);
+  const int d = static_cast<int>(threadIdx.x);
+  if (b >= batch || h >= num_heads) return;
+
+  __shared__ float smem_q[256];
+  __shared__ float smem_red[8];
+
+  const std::size_t src_base =
+      (static_cast<std::size_t>(b) * static_cast<std::size_t>(num_heads) + h) * static_cast<std::size_t>(2 * head_dim);
+  const std::size_t dst_base =
+      (static_cast<std::size_t>(b) * static_cast<std::size_t>(num_heads) + h) * static_cast<std::size_t>(head_dim);
+
+  float qv = 0.0f;
+  if (d < head_dim) {
+    qv = q_with_gate_batch[src_base + d];
+    gate_out[dst_base + d] = q_with_gate_batch[src_base + head_dim + d];
+  }
+  float sq = warp_sum(qv * qv);
+  if ((d & 31) == 0) smem_red[d >> 5] = sq;
+  __syncthreads();
+  float tot = (d < 8) ? smem_red[d] : 0.0f;
+  if (d < 32) {
+    tot = warp_sum(tot);
+    if (d == 0) smem_red[0] = rsqrtf(tot / static_cast<float>(head_dim) + rms_eps);
+  }
+  __syncthreads();
+  const float inv_rms = smem_red[0];
+
+  if (d < head_dim) {
+    smem_q[d] = qv * inv_rms * (1.0f + dev_bf16_to_f32(q_norm_w[d]));
+  }
+  __syncthreads();
+
+  if (d < head_dim) {
+    if (d >= rotary_dim) {
+      q_out[dst_base + d] = smem_q[d];
+    } else {
+      const int half = rotary_dim >> 1;
+      const int j = (d < half) ? d : (d - half);
+      float c = 1.0f, s = 0.0f;
+      dev_rope_neox_cos_sin_fp64(rope_pos_dev[b], j, rotary_dim, rope_theta, c, s);
+      const float x0 = smem_q[j];
+      const float x1 = smem_q[j + half];
+      q_out[dst_base + d] = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    }
+  }
+}
+
+__global__ void full_attn_decode_prep_kv_batch_kernel(
+    const float* __restrict__ k_raw_batch, const float* __restrict__ v_in_batch,
+    const std::uint16_t* __restrict__ k_norm_w, float rms_eps, float rope_theta,
+    const int* __restrict__ phys_pos_dev, const std::int64_t* __restrict__ rope_pos_dev, int batch, int num_kv_heads,
+    int head_dim, int rotary_dim, __nv_bfloat16* const* __restrict__ k_cache_ptrs,
+    __nv_bfloat16* const* __restrict__ v_cache_ptrs) {
+  const int kvh = static_cast<int>(blockIdx.x);
+  const int b = static_cast<int>(blockIdx.y);
+  const int d = static_cast<int>(threadIdx.x);
+  if (b >= batch || kvh >= num_kv_heads) return;
+
+  __shared__ float smem_k[256];
+  __shared__ float smem_red[8];
+
+  const int kv_stride = num_kv_heads * head_dim;
+  const std::size_t src_base =
+      (static_cast<std::size_t>(b) * static_cast<std::size_t>(num_kv_heads) + kvh) * static_cast<std::size_t>(head_dim);
+
+  float kv = (d < head_dim) ? k_raw_batch[src_base + d] : 0.0f;
+  float sq = warp_sum(kv * kv);
+  if ((d & 31) == 0) smem_red[d >> 5] = sq;
+  __syncthreads();
+  float tot = (d < 8) ? smem_red[d] : 0.0f;
+  if (d < 32) {
+    tot = warp_sum(tot);
+    if (d == 0) smem_red[0] = rsqrtf(tot / static_cast<float>(head_dim) + rms_eps);
+  }
+  __syncthreads();
+  const float inv_rms = smem_red[0];
+
+  if (d < head_dim) {
+    smem_k[d] = kv * inv_rms * (1.0f + dev_bf16_to_f32(k_norm_w[d]));
+  }
+  __syncthreads();
+
+  if (d < head_dim) {
+    float k_rot = smem_k[d];
+    if (d < rotary_dim) {
+      const int half = rotary_dim >> 1;
+      const int j = (d < half) ? d : (d - half);
+      float c = 1.0f, s = 0.0f;
+      dev_rope_neox_cos_sin_fp64(rope_pos_dev[b], j, rotary_dim, rope_theta, c, s);
+      const float x0 = smem_k[j];
+      const float x1 = smem_k[j + half];
+      k_rot = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    }
+    const std::size_t dst_off =
+        static_cast<std::size_t>(phys_pos_dev[b]) * static_cast<std::size_t>(kv_stride) +
+        static_cast<std::size_t>(kvh * head_dim + d);
+    reinterpret_cast<std::uint16_t*>(k_cache_ptrs[b])[dst_off] = dev_f32_to_bf16(k_rot);
+    reinterpret_cast<std::uint16_t*>(v_cache_ptrs[b])[dst_off] = dev_f32_to_bf16(v_in_batch[src_base + d]);
+  }
+}
+
+template <int G_PER_WARP, int WARPS_PER_KV>
+__global__ void qwen38_gqa_attn_decode_batch_splitk_kernel(
+    const float* __restrict__ q_batch, __nv_bfloat16* const* __restrict__ k_cache_ptrs,
+    __nv_bfloat16* const* __restrict__ v_cache_ptrs, const int* __restrict__ phys_pos_dev, int batch, int num_heads,
+    int num_kv_heads, float* __restrict__ split_scratch) {
+  const int split = static_cast<int>(blockIdx.x);
+  const int kvh = static_cast<int>(blockIdx.y);
+  const int b = static_cast<int>(blockIdx.z);
+  const int warp = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  if (split >= kQwen38DecodeBatchSplits || kvh >= num_kv_heads || b >= batch || warp >= WARPS_PER_KV) return;
+
+  constexpr int kGroup = G_PER_WARP * WARPS_PER_KV;
+  const int h_base = kvh * kGroup + warp * G_PER_WARP;
+  const int d0 = lane * 8;
+  const int kv_len = phys_pos_dev[b] + 1;
+  const int per_split = (kv_len + kQwen38DecodeBatchSplits - 1) / kQwen38DecodeBatchSplits;
+  const int t_start = split * per_split;
+  const int t_end = min(kv_len, t_start + per_split);
+
+  const std::size_t scratch_b_base = static_cast<std::size_t>(b) * static_cast<std::size_t>(num_heads);
+  if (t_start >= kv_len) {
+#pragma unroll
+    for (int g = 0; g < G_PER_WARP; ++g) {
+      float* dst = split_scratch +
+                   ((scratch_b_base + static_cast<std::size_t>(h_base + g)) *
+                        static_cast<std::size_t>(kQwen38DecodeBatchSplits) +
+                    static_cast<std::size_t>(split)) *
+                       kQwenAttnPartStride;
+      if (lane == 0) {
+        dst[kQwenAttnHeadDim] = -1e38f;
+        dst[kQwenAttnHeadDim + 1] = 0.0f;
+      }
+    }
+    return;
+  }
+
+  const float* q_row = q_batch + static_cast<std::size_t>(b) * static_cast<std::size_t>(num_heads) * kQwenAttnHeadDim;
+  const auto* k_cache = reinterpret_cast<const std::uint16_t*>(k_cache_ptrs[b]);
+  const auto* v_cache = reinterpret_cast<const std::uint16_t*>(v_cache_ptrs[b]);
+  const std::size_t kv_stride = static_cast<std::size_t>(num_kv_heads) * kQwenAttnHeadDim;
+  const std::size_t kvh_off = static_cast<std::size_t>(kvh) * kQwenAttnHeadDim + d0;
+  const float scale = rsqrtf(static_cast<float>(kQwenAttnHeadDim));
+
+  float q_reg[G_PER_WARP][8];
+  float o_blk[G_PER_WARP][8];
+  float m_blk[G_PER_WARP];
+  float l_blk[G_PER_WARP];
+#pragma unroll
+  for (int g = 0; g < G_PER_WARP; ++g) {
+    load_f32x8(q_row + static_cast<std::size_t>(h_base + g) * kQwenAttnHeadDim + d0, q_reg[g]);
+    m_blk[g] = -1e38f;
+    l_blk[g] = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) o_blk[g][j] = 0.0f;
+  }
+
+  for (int t = t_start; t < t_end; ++t) {
+    const std::size_t off = static_cast<std::size_t>(t) * kv_stride + kvh_off;
+    const uint4 k_u4 = __ldg(reinterpret_cast<const uint4*>(k_cache + off));
+    const uint4 v_u4 = __ldg(reinterpret_cast<const uint4*>(v_cache + off));
+    float kf[8], vf[8];
+    unpack_bf16x8_u4(k_u4, kf);
+    unpack_bf16x8_u4(v_u4, vf);
+
+#pragma unroll
+    for (int g = 0; g < G_PER_WARP; ++g) {
+      const float score = warp_dot_8_scaled(q_reg[g], kf, scale);
+      const float m_new = fmaxf(m_blk[g], score);
+      const float alpha = (t == t_start) ? 0.0f : expf(m_blk[g] - m_new);
+      const float p = expf(score - m_new);
+      l_blk[g] = fmaf(l_blk[g], alpha, p);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        o_blk[g][j] = fmaf(p, vf[j], o_blk[g][j] * alpha);
+      }
+      m_blk[g] = m_new;
+    }
+  }
+
+#pragma unroll
+  for (int g = 0; g < G_PER_WARP; ++g) {
+    float* dst = split_scratch +
+                 ((scratch_b_base + static_cast<std::size_t>(h_base + g)) *
+                      static_cast<std::size_t>(kQwen38DecodeBatchSplits) +
+                  static_cast<std::size_t>(split)) *
+                     kQwenAttnPartStride;
+    store_f32x8(dst + d0, o_blk[g]);
+    if (lane == 0) {
+      dst[kQwenAttnHeadDim] = m_blk[g];
+      dst[kQwenAttnHeadDim + 1] = l_blk[g];
+    }
+  }
+}
+
+__global__ void qwen38_gqa_attn_decode_batch_combine_kernel(const float* __restrict__ split_scratch,
+                                                            const float* __restrict__ gate_batch, int batch,
+                                                            int num_heads, float* __restrict__ out_batch) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int b = static_cast<int>(blockIdx.y);
+  const int d = static_cast<int>(threadIdx.x);
+  if (b >= batch || h >= num_heads || d >= kQwenAttnHeadDim) return;
+
+  const std::size_t hb = static_cast<std::size_t>(b) * static_cast<std::size_t>(num_heads) + h;
+  const float* base = split_scratch + hb * static_cast<std::size_t>(kQwen38DecodeBatchSplits) * kQwenAttnPartStride;
+  float m_acc = base[kQwenAttnHeadDim];
+  float l_acc = base[kQwenAttnHeadDim + 1];
+  float o_acc = base[d];
+
+  for (int s = 1; s < kQwen38DecodeBatchSplits; ++s) {
+    const float* p = base + static_cast<std::size_t>(s) * kQwenAttnPartStride;
+    const float l_s = p[kQwenAttnHeadDim + 1];
+    if (l_s == 0.0f) continue;
+    const float m_s = p[kQwenAttnHeadDim];
+    const float o_s = p[d];
+    const float m_new = fmaxf(m_acc, m_s);
+    const float alpha = expf(m_acc - m_new);
+    const float beta = expf(m_s - m_new);
+    l_acc = fmaf(l_s, beta, l_acc * alpha);
+    o_acc = fmaf(o_s, beta, o_acc * alpha);
+    m_acc = m_new;
+  }
+
+  const std::size_t off = hb * kQwenAttnHeadDim + d;
+  const float gv = 1.0f / (1.0f + expf(-gate_batch[off]));
+  out_batch[off] = (o_acc / l_acc) * gv;
+}
+
+__global__ void qwen38_gqa_attn_decode_batch_generic_kernel(
+    const float* __restrict__ q_batch, const float* __restrict__ gate_batch,
+    __nv_bfloat16* const* __restrict__ k_cache_ptrs, __nv_bfloat16* const* __restrict__ v_cache_ptrs,
+    const int* __restrict__ phys_pos_dev, int batch, int num_heads, int num_kv_heads, int head_dim,
+    float* __restrict__ out_batch) {
+  const int h = static_cast<int>(blockIdx.x);
+  const int b = static_cast<int>(blockIdx.y);
+  const int d = static_cast<int>(threadIdx.x);
+  if (b >= batch || h >= num_heads) return;
+
+  __shared__ float s_q[256];
+  __shared__ float s_red[8];
+  __shared__ float s_score;
+
+  const int group = num_heads / num_kv_heads;
+  const int kvh = h / group;
+  const int kv_len = phys_pos_dev[b] + 1;
+  const std::size_t q_base =
+      (static_cast<std::size_t>(b) * static_cast<std::size_t>(num_heads) + h) * static_cast<std::size_t>(head_dim);
+  const auto* k_cache = reinterpret_cast<const std::uint16_t*>(k_cache_ptrs[b]);
+  const auto* v_cache = reinterpret_cast<const std::uint16_t*>(v_cache_ptrs[b]);
+  const std::size_t kv_stride = static_cast<std::size_t>(num_kv_heads) * static_cast<std::size_t>(head_dim);
+  const float scale = rsqrtf(static_cast<float>(head_dim));
+
+  const float qd = (d < head_dim) ? q_batch[q_base + d] : 0.0f;
+  if (d < head_dim) s_q[d] = qd;
+  __syncthreads();
+
+  float m_acc = -1e38f;
+  float l_acc = 0.0f;
+  float o_acc = 0.0f;
+  for (int t = 0; t < kv_len; ++t) {
+    const std::size_t kv_off = static_cast<std::size_t>(t) * kv_stride + static_cast<std::size_t>(kvh * head_dim);
+    const float prod = (d < head_dim) ? (s_q[d] * dev_bf16_to_f32(k_cache[kv_off + d])) : 0.0f;
+    float sum = warp_sum(prod);
+    if ((d & 31) == 0) s_red[d >> 5] = sum;
+    __syncthreads();
+    if (d < 32) {
+      float tot = (d < 8) ? s_red[d] : 0.0f;
+      tot = warp_sum(tot);
+      if (d == 0) s_score = tot * scale;
+    }
+    __syncthreads();
+    const float sc = s_score;
+    const float m_new = fmaxf(m_acc, sc);
+    const float alpha = (t == 0) ? 0.0f : expf(m_acc - m_new);
+    const float p = expf(sc - m_new);
+    l_acc = fmaf(l_acc, alpha, p);
+    if (d < head_dim) {
+      o_acc = fmaf(p, dev_bf16_to_f32(v_cache[kv_off + d]), o_acc * alpha);
+    }
+    m_acc = m_new;
+  }
+  if (d < head_dim) {
+    const float gv = 1.0f / (1.0f + expf(-gate_batch[q_base + d]));
+    out_batch[q_base + d] = (o_acc / l_acc) * gv;
+  }
+}
+
 }  // namespace
 
 void qwen38_cuda_f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t n, cudaStream_t stream) {
@@ -2242,7 +2724,19 @@ void qwen38_cuda_causal_conv1d_silu_step_bf16(const __nv_bfloat16* x_in, const f
 void qwen38_cuda_causal_conv1d_silu_prefill_f32(const float* x_seq, const float* conv_weight, int seq_len, int conv_dim,
                                                 int kernel_size, float* conv_state, float* out_seq,
                                                 cudaStream_t stream) {
+  if (seq_len <= 0 || conv_dim <= 0) return;
   if (kernel_size < 1 || kernel_size > 8) throw std::invalid_argument("causal_conv1d_silu unsupported kernel_size");
+  if (out_seq != x_seq && seq_len >= 16) {
+    const unsigned int grid_y = std::min<unsigned int>(65535u, static_cast<unsigned int>((seq_len + 15) / 16));
+    const dim3 grid(static_cast<unsigned int>((conv_dim + 255) / 256), grid_y);
+    causal_conv1d_silu_prefill_2d_kernel<float><<<grid, 256, 0, stream>>>(
+        x_seq, conv_weight, conv_state, seq_len, conv_dim, kernel_size, out_seq);
+    CUDA_CHECK(cudaGetLastError());
+    causal_conv1d_update_state_kernel<float><<<(conv_dim + 255) / 256, 256, 0, stream>>>(
+        x_seq, seq_len, conv_dim, kernel_size, conv_state);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   causal_conv1d_silu_prefill_kernel<float><<<(conv_dim + 255) / 256, 256, 0, stream>>>(
       x_seq, conv_weight, seq_len, conv_dim, kernel_size, conv_state, out_seq);
   CUDA_CHECK(cudaGetLastError());
@@ -2251,10 +2745,23 @@ void qwen38_cuda_causal_conv1d_silu_prefill_f32(const float* x_seq, const float*
 void qwen38_cuda_causal_conv1d_silu_prefill_bf16(const __nv_bfloat16* x_seq, const float* conv_weight, int seq_len,
                                                  int conv_dim, int kernel_size, float* conv_state,
                                                  __nv_bfloat16* out_seq, cudaStream_t stream) {
+  if (seq_len <= 0 || conv_dim <= 0) return;
   if (kernel_size < 1 || kernel_size > 8) throw std::invalid_argument("causal_conv1d_silu unsupported kernel_size");
+  const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x_seq);
+  auto* o_u16 = reinterpret_cast<std::uint16_t*>(out_seq);
+  if (out_seq != x_seq && seq_len >= 16) {
+    const unsigned int grid_y = std::min<unsigned int>(65535u, static_cast<unsigned int>((seq_len + 15) / 16));
+    const dim3 grid(static_cast<unsigned int>((conv_dim + 255) / 256), grid_y);
+    causal_conv1d_silu_prefill_2d_kernel<std::uint16_t><<<grid, 256, 0, stream>>>(
+        x_u16, conv_weight, conv_state, seq_len, conv_dim, kernel_size, o_u16);
+    CUDA_CHECK(cudaGetLastError());
+    causal_conv1d_update_state_kernel<std::uint16_t><<<(conv_dim + 255) / 256, 256, 0, stream>>>(
+        x_u16, seq_len, conv_dim, kernel_size, conv_state);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
   causal_conv1d_silu_prefill_kernel<std::uint16_t><<<(conv_dim + 255) / 256, 256, 0, stream>>>(
-      reinterpret_cast<const std::uint16_t*>(x_seq), conv_weight, seq_len, conv_dim, kernel_size, conv_state,
-      reinterpret_cast<std::uint16_t*>(out_seq));
+      x_u16, conv_weight, seq_len, conv_dim, kernel_size, conv_state, o_u16);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2575,7 +3082,36 @@ void qwen38_cuda_gather_rows_f32(const float* src, const int* row_indices, int n
 
 void qwen38_cuda_swiglu_mul_f32(const float* gate, const float* up, float* out, std::size_t n, cudaStream_t stream) {
   if (n == 0) return;
-  swiglu_mul_f32_kernel<<<(n + 255) / 256, 256, 0, stream>>>(gate, up, out, n);
+  const bool aligned = ((n & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(gate) | reinterpret_cast<std::uintptr_t>(up) |
+                         reinterpret_cast<std::uintptr_t>(out)) &
+                        15u) == 0u;
+  if (aligned) {
+    const std::size_t n4 = n >> 2;
+    swiglu_mul_f32_vec4_kernel<<<(n4 + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up),
+        reinterpret_cast<float4*>(out), n4);
+  } else {
+    swiglu_mul_f32_kernel<<<(n + 255) / 256, 256, 0, stream>>>(gate, up, out, n);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_cuda_swiglu_mul_to_bf16(const float* gate, const float* up, __nv_bfloat16* out_bf16, std::size_t n,
+                                    cudaStream_t stream) {
+  if (n == 0) return;
+  const bool aligned = ((n & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(gate) | reinterpret_cast<std::uintptr_t>(up)) & 15u) == 0u &&
+                       ((reinterpret_cast<std::uintptr_t>(out_bf16) & 7u) == 0u);
+  if (aligned) {
+    const std::size_t n4 = n >> 2;
+    swiglu_mul_to_bf16_vec4_kernel<<<(n4 + 255) / 256, 256, 0, stream>>>(
+        reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up),
+        reinterpret_cast<uint2*>(out_bf16), n4);
+  } else {
+    swiglu_mul_to_bf16_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+        gate, up, reinterpret_cast<std::uint16_t*>(out_bf16), n);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3019,6 +3555,90 @@ __global__ void pack_thermal_page_q4_0_kernel(const __nv_bfloat16* const* __rest
         sd[0] = static_cast<std::uint8_t>(d_bits & 0xffu);
         sd[1] = static_cast<std::uint8_t>((d_bits >> 8) & 0xffu);
       }
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void rehydrate_thermal_page_q4_0_to_kv_bf16_kernel(
+    const std::uint8_t* __restrict__ src_packed, const std::int64_t* __restrict__ target_rope_pos,
+    const float2* __restrict__ precomp_cs, int dst_slot_begin, int n_tokens, int num_layers, int num_kv_heads,
+    int head_dim, int rotary_dim, float rope_theta, bool use_h256, __nv_bfloat16* const* __restrict__ k_caches,
+    __nv_bfloat16* const* __restrict__ v_caches) {
+  __shared__ float smem[256];
+  const int t = static_cast<int>(blockIdx.x);
+  const int l = static_cast<int>(blockIdx.y);
+  const int is_v = static_cast<int>(blockIdx.z);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int kv_dim = num_kv_heads * head_dim;
+  const std::size_t q4_row = static_cast<std::size_t>(kv_dim / 32) * 18u;
+  const std::size_t nib_bytes = static_cast<std::size_t>(kv_dim / 2);
+  const std::size_t k_section = static_cast<std::size_t>(num_layers) * static_cast<std::size_t>(n_tokens) * q4_row;
+
+  const std::uint8_t* src_row =
+      src_packed + (is_v ? k_section : 0u) +
+      (static_cast<std::size_t>(l) * static_cast<std::size_t>(n_tokens) + static_cast<std::size_t>(t)) * q4_row;
+  auto* dst_u16 = reinterpret_cast<std::uint16_t*>(is_v ? v_caches[l] : k_caches[l]);
+  const int dst_slot = dst_slot_begin + t;
+  const std::int64_t rope_pos = is_v ? 0 : target_rope_pos[t];
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int half = rotary_dim >> 1;
+
+  for (int off = 0; off < kv_dim; off += 256) {
+    const int d_global = off + tid;
+    float val = 0.0f;
+    if (d_global < kv_dim) {
+      const int b = (off >> 5) + warp;
+      const std::uint8_t* sd = src_row + nib_bytes + static_cast<std::size_t>(b) * 2u;
+      const std::uint16_t d_bits =
+          static_cast<std::uint16_t>(sd[0]) | (static_cast<std::uint16_t>(sd[1]) << 8u);
+      const float d_raw = dev_fp16_bits_to_f32(d_bits);
+      const float d = isfinite(d_raw) ? d_raw : 0.0f;
+      const std::uint8_t packed = src_row[static_cast<std::size_t>(b) * 16u + static_cast<std::size_t>(lane >> 1)];
+      const int q = ((lane & 1) == 0) ? static_cast<int>(packed & 0xfu) : static_cast<int>((packed >> 4) & 0xfu);
+      val = (static_cast<float>(q) - 8.0f) * d;
+    }
+    smem[tid] = val;
+    __syncthreads();
+
+    if (use_h256) {
+#pragma unroll
+      for (int len = 1; len < 256; len <<= 1) {
+        const float a = smem[tid];
+        const float b = smem[tid ^ len];
+        __syncthreads();
+        smem[tid] = ((tid & len) == 0) ? (a + b) : (b - a);
+        __syncthreads();
+      }
+      smem[tid] *= 0.0625f;
+      __syncthreads();
+    }
+
+    if (d_global < kv_dim) {
+      float out_v = smem[tid];
+      if (!is_v) {
+        const int d_in_head = d_global % head_dim;
+        if (d_in_head < rotary_dim) {
+          const int j = (d_in_head < half) ? d_in_head : (d_in_head - half);
+          const int head_local = tid - d_in_head;
+          const float x0 = smem[head_local + j];
+          const float x1 = smem[head_local + j + half];
+          float c = 1.0f, s = 0.0f;
+          if (precomp_cs != nullptr) {
+            const float2 cs = precomp_cs[static_cast<std::size_t>(t) * static_cast<std::size_t>(half) +
+                                         static_cast<std::size_t>(j)];
+            c = cs.x;
+            s = cs.y;
+          } else {
+            dev_rope_neox_cos_sin_fp64(rope_pos, j, rotary_dim, rope_theta, c, s);
+          }
+          out_v = (d_in_head < half) ? __fsub_rn(__fmul_rn(x0, c), __fmul_rn(x1, s))
+                                     : __fadd_rn(__fmul_rn(x1, c), __fmul_rn(x0, s));
+        }
+      }
+      dst_u16[static_cast<std::size_t>(dst_slot) * static_cast<std::size_t>(kv_dim) +
+              static_cast<std::size_t>(d_global)] = dev_f32_to_bf16(out_v);
     }
     __syncthreads();
   }
@@ -3688,6 +4308,23 @@ void qwen38_cuda_pack_thermal_page_q4_0(const __nv_bfloat16* const* k_caches_dev
       rope_theta, sub_block_tokens, dst_centroids_dev);
   CUDA_CHECK(cudaGetLastError());
 
+  qwen38_cuda_crc32c_async(dst_packed_dev, total_bytes, crc_scratch_dev, stream,
+                           crc_scratch_dev + kQwen38Crc32cChunks);
+}
+
+void qwen38_cuda_crc32c_async(const std::uint8_t* data_dev, std::size_t total_bytes, std::uint32_t* crc_scratch_dev,
+                              cudaStream_t stream, std::uint32_t* out_crc_dev) {
+  if (crc_scratch_dev == nullptr) {
+    throw std::invalid_argument("qwen38_cuda_crc32c_async: null crc_scratch_dev");
+  }
+  std::uint32_t* out_crc_ptr = (out_crc_dev != nullptr) ? out_crc_dev : (crc_scratch_dev + kQwen38Crc32cChunks);
+  if (total_bytes == 0) {
+    CUDA_CHECK(cudaMemsetAsync(out_crc_ptr, 0, sizeof(std::uint32_t), stream));
+    return;
+  }
+  if (data_dev == nullptr) {
+    throw std::invalid_argument("qwen38_cuda_crc32c_async: null data_dev");
+  }
   const std::size_t chunk_len =
       std::max<std::size_t>(1u, (total_bytes + static_cast<std::size_t>(kQwen38Crc32cChunks) - 1u) /
                                     static_cast<std::size_t>(kQwen38Crc32cChunks));
@@ -3707,13 +4344,12 @@ void qwen38_cuda_pack_thermal_page_q4_0(const __nv_bfloat16* const* k_caches_dev
                                   : attn_tc_detail::host_crc32c_build_advance_matrix(last_group_len);
 
   attn_tc_detail::crc32c_chunks_kernel<<<(active_chunks + 31) / 32, 32, 0, stream>>>(
-      dst_packed_dev, total_bytes, chunk_len, active_chunks, crc_scratch_dev);
+      data_dev, total_bytes, chunk_len, active_chunks, crc_scratch_dev);
   CUDA_CHECK(cudaGetLastError());
 
   // Layout inside crc_scratch_dev (exact kQwen38Crc32cScratchU32 = Chunks + 1 + Groups uint32s):
-  // [0 .. Chunks-1]: partial CRCs, [Chunks]: final CRC32C, [Chunks+1 .. Chunks+Groups]: group CRCs.
-  std::uint32_t* out_crc_ptr = crc_scratch_dev + kQwen38Crc32cChunks;
-  std::uint32_t* group_crcs = out_crc_ptr + 1;
+  // [0 .. Chunks-1]: partial CRCs, [Chunks]: default final CRC32C, [Chunks+1 .. Chunks+Groups]: group CRCs.
+  std::uint32_t* group_crcs = crc_scratch_dev + kQwen38Crc32cChunks + 1;
 
   attn_tc_detail::crc32c_combine_groups_kernel<<<active_groups, 1, 0, stream>>>(
       crc_scratch_dev, active_chunks, per_group, active_groups, mat_chunk, mat_last_chunk, group_crcs);
@@ -3721,6 +4357,38 @@ void qwen38_cuda_pack_thermal_page_q4_0(const __nv_bfloat16* const* k_caches_dev
 
   attn_tc_detail::crc32c_combine_final_kernel<<<1, 1, 0, stream>>>(
       group_crcs, active_groups, mat_full_group, mat_last_group, out_crc_ptr);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_cuda_rehydrate_thermal_page_q4_0_to_kv_bf16(
+    const std::uint8_t* src_packed_dev, const std::int64_t* target_rope_pos_dev, int dst_slot_begin, int n_tokens,
+    int num_layers, int num_kv_heads, int head_dim, int rotary_dim, float rope_theta, bool use_h256,
+    __nv_bfloat16* const* k_caches_dev, __nv_bfloat16* const* v_caches_dev, cudaStream_t stream,
+    float* rope_cos_sin_dev) {
+  if (n_tokens <= 0) return;
+  if (src_packed_dev == nullptr || target_rope_pos_dev == nullptr || k_caches_dev == nullptr ||
+      v_caches_dev == nullptr) {
+    throw std::invalid_argument("qwen38_cuda_rehydrate_thermal_page_q4_0_to_kv_bf16: null pointer argument");
+  }
+  const int kv_dim = num_kv_heads * head_dim;
+  if (dst_slot_begin < 0 || num_layers <= 0 || num_kv_heads <= 0 || head_dim <= 0 || head_dim > 256 ||
+      (256 % head_dim) != 0 || (kv_dim % 32) != 0 || rotary_dim < 0 || rotary_dim > head_dim ||
+      (rotary_dim & 1) != 0 || (use_h256 && (kv_dim % 256) != 0)) {
+    throw std::invalid_argument("qwen38_cuda_rehydrate_thermal_page_q4_0_to_kv_bf16: invalid geometry");
+  }
+  const float2* precomp_cs = nullptr;
+  if (rope_cos_sin_dev != nullptr && rotary_dim > 0) {
+    const int half = rotary_dim >> 1;
+    const int total_pairs = n_tokens * half;
+    auto* cs_out = reinterpret_cast<float2*>(rope_cos_sin_dev);
+    attn_tc_detail::thermal_precompute_rope_cos_sin_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
+        target_rope_pos_dev, n_tokens, rotary_dim, rope_theta, cs_out);
+    CUDA_CHECK(cudaGetLastError());
+    precomp_cs = cs_out;
+  }
+  attn_tc_detail::rehydrate_thermal_page_q4_0_to_kv_bf16_kernel<<<dim3(n_tokens, num_layers, 2), 256, 0, stream>>>(
+      src_packed_dev, target_rope_pos_dev, precomp_cs, dst_slot_begin, n_tokens, num_layers, num_kv_heads, head_dim,
+      rotary_dim, rope_theta, use_h256, k_caches_dev, v_caches_dev);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3777,6 +4445,7 @@ struct Qwen38GdnWyContext::Impl {
     int n = 0;
     int k = 0;
     int batch = 0;
+    int tf32 = 0;
     bool operator==(const LtPlanKey&) const = default;
   };
   struct LtPlanKeyHash {
@@ -3786,6 +4455,7 @@ struct Qwen38GdnWyContext::Impl {
       h = h * 1315423911u + static_cast<std::size_t>(x.n);
       h = h * 1315423911u + static_cast<std::size_t>(x.k);
       h = h * 1315423911u + static_cast<std::size_t>(x.batch);
+      h = h * 1315423911u + static_cast<std::size_t>(x.tf32);
       return h;
     }
   };
@@ -3799,6 +4469,7 @@ struct Qwen38GdnWyContext::Impl {
   };
 
   int device_id = -1;
+  int sm_major = 0;
   cublasLtHandle_t lt = nullptr;
   void* lt_ws = nullptr;
   std::size_t lt_ws_bytes = 0;
@@ -3845,11 +4516,15 @@ struct Qwen38GdnWyContext::Impl {
     if (device_id >= 0 && device_id != cur_dev) {
       release();
     }
+    if (device_id != cur_dev) {
+      cudaDeviceProp prop{};
+      sm_major = (cudaGetDeviceProperties(&prop, cur_dev) == cudaSuccess) ? prop.major : 0;
+    }
     device_id = cur_dev;
     if (!lt) {
       wy_lt_check(cublasLtCreate(&lt), "create");
     }
-    constexpr std::size_t kWsBytes = 4ull << 20;
+    constexpr std::size_t kWsBytes = 16ull << 20;
     if (!lt_ws) {
       CUDA_CHECK(cudaMalloc(&lt_ws, kWsBytes));
       lt_ws_bytes = kWsBytes;
@@ -3865,8 +4540,9 @@ struct Qwen38GdnWyContext::Impl {
     }
   }
 
-  const LtPlan& get_plan(int op_mode, int m, int n, int k, int batch) {
-    const LtPlanKey key{op_mode, m, n, k, batch};
+  const LtPlan& get_plan(int op_mode, int m, int n, int k, int batch, bool use_tf32) {
+    const int tf32_flag = (use_tf32 && sm_major >= 8) ? 1 : 0;
+    const LtPlanKey key{op_mode, m, n, k, batch, tf32_flag};
     auto it = plans.find(key);
     if (it != plans.end()) return it->second;
     if (plans.size() >= 256) clear_plans();
@@ -3881,8 +4557,9 @@ struct Qwen38GdnWyContext::Impl {
       if (p.op) cublasLtMatmulDescDestroy(p.op);
     };
     try {
-      // Exact IEEE FP32 accumulation (CUBLAS_COMPUTE_32F — zero TF32 truncation drift across long contexts).
-      wy_lt_check(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F), "desc_create");
+      const cublasComputeType_t ctype =
+          (tf32_flag != 0) ? CUBLAS_COMPUTE_32F_FAST_TF32 : CUBLAS_COMPUTE_32F;
+      wy_lt_check(cublasLtMatmulDescCreate(&p.op, ctype, CUDA_R_32F), "desc_create");
       const cublasOperation_t ta = (op_mode == 1) ? CUBLAS_OP_T : CUBLAS_OP_N;
       const cublasOperation_t tb = (op_mode == 2) ? CUBLAS_OP_T : CUBLAS_OP_N;
       wy_lt_check(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)), "ta");
@@ -3943,8 +4620,8 @@ struct Qwen38GdnWyContext::Impl {
   }
 
   void run_gemm(int op_mode, int m, int n, int k, int batch, float alpha, const float* A, const float* B, float beta,
-                float* C, cudaStream_t stream) {
-    const LtPlan& p = get_plan(op_mode, m, n, k, batch);
+                float* C, cudaStream_t stream, bool use_tf32 = false) {
+    const LtPlan& p = get_plan(op_mode, m, n, k, batch, use_tf32);
     wy_lt_check(cublasLtMatmul(lt, p.op, &alpha, B, p.a, A, p.b, &beta, C, p.c, C, p.c,
                                p.has_algo ? &p.algo : nullptr, lt_ws, lt_ws_bytes, stream),
                 "matmul");
@@ -3969,7 +4646,7 @@ void qwen38_cuda_gdn_chunkwise_wy_prefill_f32(const float* conv_out_packed, cons
                                               const float* norm_weight, float rms_eps, int seq_len, int num_k_heads,
                                               int num_v_heads, int k_dim, int v_dim, float* recurrent_state,
                                               float* qk_norm_scratch, float* out_seq, Qwen38GdnWyContext& wy_ctx,
-                                              cudaStream_t stream) {
+                                              cudaStream_t stream, bool allow_tf32) {
   if (seq_len == 0) return;
   if (seq_len < 0 || num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads % num_k_heads != 0 || k_dim <= 0 ||
       k_dim > 256 || v_dim <= 0 || v_dim > 512) {
@@ -4036,8 +4713,8 @@ void qwen38_cuda_gdn_chunkwise_wy_prefill_f32(const float* conv_out_packed, cons
   CUDA_CHECK(cudaGetLastError());
 
   // Stage 1b: Intra-chunk Gram products A_raw = K_beta @ K_chk^T and QK = Q_chk @ K_chk^T.
-  ctx->run_gemm(/*NT=*/1, kWyChunk, kWyChunk, k_dim, B_all, 1.0f, K_beta, K_chk, 0.0f, A_raw, stream);
-  ctx->run_gemm(/*NT=*/1, kWyChunk, kWyChunk, k_dim, B_all, 1.0f, Q_chk, K_chk, 0.0f, QK_buf, stream);
+  ctx->run_gemm(/*NT=*/1, kWyChunk, kWyChunk, k_dim, B_all, 1.0f, K_beta, K_chk, 0.0f, A_raw, stream, allow_tf32);
+  ctx->run_gemm(/*NT=*/1, kWyChunk, kWyChunk, k_dim, B_all, 1.0f, Q_chk, K_chk, 0.0f, QK_buf, stream, allow_tf32);
 
   // Stage 2: Exact 64x64 triangular inversion A_raw -> T_wy and causal decay QK -> P.
   gdn_wy_stage2_invert_and_scale_kernel<<<B_all, kWyChunk, 0, stream>>>(G_cum, seq_len, num_v_heads, A_raw, QK_buf);
@@ -4049,10 +4726,12 @@ void qwen38_cuda_gdn_chunkwise_wy_prefill_f32(const float* conv_out_packed, cons
 
   // Stage 3: WY factors W = T_wy @ K_g_beta (into K_beta) and U = T_wy @ V_beta.
   float* W_buf = K_beta;
-  ctx->run_gemm(/*NN=*/0, kWyChunk, k_dim, kWyChunk, B_all, 1.0f, A_raw, K_g_beta, 0.0f, W_buf, stream);
-  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, kWyChunk, B_all, 1.0f, A_raw, V_beta, 0.0f, U_buf, stream);
+  ctx->run_gemm(/*NN=*/0, kWyChunk, k_dim, kWyChunk, B_all, 1.0f, A_raw, K_g_beta, 0.0f, W_buf, stream, allow_tf32);
+  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, kWyChunk, B_all, 1.0f, A_raw, V_beta, 0.0f, U_buf, stream, allow_tf32);
 
-  // Stage 4: Inter-chunk recurrence across only n_chunks = ceil(seq_len / 64) steps (batch = num_v_heads).
+  // Stage 4: Inter-chunk recurrence across n_chunks = ceil(seq_len / 64) steps (batch = num_v_heads).
+  // Uses TF32 Tensor Cores on SM >= 80 when allow_tf32=true (with 3 MiB recurrent_state L2-resident)
+  // and exact IEEE CUBLAS_COMPUTE_32F on SM70 / allow_tf32=false.
   const std::size_t chunk_ck = static_cast<std::size_t>(num_v_heads) * kWyChunk * static_cast<std::size_t>(k_dim);
   const std::size_t chunk_cv = static_cast<std::size_t>(num_v_heads) * kWyChunk * static_cast<std::size_t>(v_dim);
   const std::size_t chunk_state = static_cast<std::size_t>(num_v_heads) * state_elems;
@@ -4065,22 +4744,112 @@ void qwen38_cuda_gdn_chunkwise_wy_prefill_f32(const float* conv_out_packed, cons
     float* H_c = H_all + static_cast<std::size_t>(c) * chunk_state;
     const float* G_end_c = G_end + static_cast<std::size_t>(c) * static_cast<std::size_t>(num_v_heads);
 
-    ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, k_dim, num_v_heads, -1.0f, W_c, recurrent_state, 1.0f, U_c, stream);
+    ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, k_dim, num_v_heads, -1.0f, W_c, recurrent_state, 1.0f, U_c, stream,
+                  allow_tf32);
     gdn_wy_stage4_snapshot_and_decay_state_kernel<<<state_grid, 256, 0, stream>>>(recurrent_state, H_c, G_end_c,
                                                                                    num_v_heads, state_elems);
     CUDA_CHECK(cudaGetLastError());
-    ctx->run_gemm(/*TN=*/2, k_dim, v_dim, kWyChunk, num_v_heads, 1.0f, K_end_c, U_c, 1.0f, recurrent_state, stream);
+    ctx->run_gemm(/*TN=*/2, k_dim, v_dim, kWyChunk, num_v_heads, 1.0f, K_end_c, U_c, 1.0f, recurrent_state, stream,
+                  allow_tf32);
   }
 
   // Stage 5: Parallel intra+inter chunk outputs O_chk = Q_g @ H_all + P @ V_new (reuses V_beta buffer).
   float* O_chk = V_beta;
-  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, k_dim, B_all, 1.0f, Q_chk, H_all, 0.0f, O_chk, stream);
-  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, kWyChunk, B_all, 1.0f, QK_buf, U_buf, 1.0f, O_chk, stream);
+  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, k_dim, B_all, 1.0f, Q_chk, H_all, 0.0f, O_chk, stream, allow_tf32);
+  ctx->run_gemm(/*NN=*/0, kWyChunk, v_dim, kWyChunk, B_all, 1.0f, QK_buf, U_buf, 1.0f, O_chk, stream, allow_tf32);
 
   const int block = ((std::max(32, std::min(256, v_dim)) + 31) / 32) * 32;
   gdn_wy_stage5_rmsnorm_scatter_kernel<<<seq_len * num_v_heads, block, 0, stream>>>(
       O_chk, z_seq, norm_weight, rms_eps, seq_len, num_v_heads, v_dim, out_seq);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_cuda_causal_conv1d_silu_decode_batch_f32(const float* x_batch, const float* conv_weight, int batch,
+                                                     int conv_dim, int kernel_size,
+                                                     float* const* conv_state_ptrs_dev, float* out_batch,
+                                                     cudaStream_t stream) {
+  if (batch <= 0 || conv_dim <= 0) return;
+  if (kernel_size < 1 || kernel_size > 8) throw std::invalid_argument("causal_conv1d_silu unsupported kernel_size");
+  causal_conv1d_silu_decode_batch_f32_kernel<<<dim3((conv_dim + 255) / 256, batch), 256, 0, stream>>>(
+      x_batch, conv_weight, batch, conv_dim, kernel_size, conv_state_ptrs_dev, out_batch);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_cuda_gdn_decode_step_batch_f32(const float* conv_out_batch, const float* z_batch, const float* a_batch,
+                                           const float* b_batch, const float* a_log, const float* dt_bias,
+                                           const float* norm_weight, float rms_eps, int batch, int num_k_heads,
+                                           int num_v_heads, int k_dim, int v_dim, float* const* rec_state_ptrs_dev,
+                                           float* qk_norm_scratch, float* out_batch, cudaStream_t stream) {
+  if (batch <= 0) return;
+  if (num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads % num_k_heads != 0 || k_dim <= 0 || k_dim > 256 ||
+      v_dim <= 0 || v_dim > 512) {
+    throw std::invalid_argument("qwen38_cuda_gdn_decode_step_batch_f32 invalid dimensions");
+  }
+  const std::size_t qk_elems = static_cast<std::size_t>(batch) * static_cast<std::size_t>(num_k_heads * k_dim);
+  float* qn = qk_norm_scratch;
+  float* kn = qn + qk_elems;
+  gdn_normalize_qk_packed_f32_kernel<<<dim3(num_k_heads, batch), 128, 0, stream>>>(
+      conv_out_batch, batch, num_k_heads, num_v_heads, k_dim, v_dim, qn, kn);
+  CUDA_CHECK(cudaGetLastError());
+
+  const int block = ((std::max(32, std::min(256, v_dim)) + 31) / 32) * 32;
+  gdn_decode_step_batch_f32_kernel<<<dim3(num_v_heads, batch), block, 0, stream>>>(
+      qn, kn, conv_out_batch, z_batch, a_batch, b_batch, a_log, dt_bias, norm_weight, rms_eps, batch, num_k_heads,
+      num_v_heads, k_dim, v_dim, rec_state_ptrs_dev, out_batch);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_cuda_full_attn_decode_batch_f32_kvbf16(
+    const float* q_with_gate_batch, const float* k_raw_batch, const float* v_in_batch,
+    const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w, float rms_eps, float rope_theta, int batch,
+    const int* phys_pos_dev, const std::int64_t* rope_pos_dev, int num_heads, int num_kv_heads, int head_dim,
+    int rotary_dim, __nv_bfloat16* const* k_cache_ptrs_dev, __nv_bfloat16* const* v_cache_ptrs_dev,
+    float* q_scratch, float* gate_scratch, float* split_scratch, std::size_t split_scratch_floats,
+    float* out_attn_batch, bool use_fast_attn, cudaStream_t stream) {
+  if (batch <= 0) return;
+  if (head_dim <= 0 || head_dim > 256 || num_heads <= 0 || num_kv_heads <= 0 || num_heads % num_kv_heads != 0) {
+    throw std::invalid_argument("qwen38_cuda_full_attn_decode_batch_f32_kvbf16 invalid dimensions");
+  }
+  full_attn_decode_prep_q_batch_kernel<<<dim3(num_heads, batch), 256, 0, stream>>>(
+      q_with_gate_batch, reinterpret_cast<const std::uint16_t*>(q_norm_w), rms_eps, rope_theta, rope_pos_dev, batch,
+      num_heads, head_dim, rotary_dim, q_scratch, gate_scratch);
+  CUDA_CHECK(cudaGetLastError());
+
+  full_attn_decode_prep_kv_batch_kernel<<<dim3(num_kv_heads, batch), 256, 0, stream>>>(
+      k_raw_batch, v_in_batch, reinterpret_cast<const std::uint16_t*>(k_norm_w), rms_eps, rope_theta, phys_pos_dev,
+      rope_pos_dev, batch, num_kv_heads, head_dim, rotary_dim, k_cache_ptrs_dev, v_cache_ptrs_dev);
+  CUDA_CHECK(cudaGetLastError());
+
+  const int group = num_heads / num_kv_heads;
+  const std::size_t need_scratch = qwen38_cuda_full_attn_decode_batch_scratch_floats(batch, num_heads);
+  const bool fast_shape = use_fast_attn && (head_dim == kQwenAttnHeadDim) &&
+                          (group == 6 || group == 4 || group == 2 || group == 1) &&
+                          (split_scratch != nullptr) && (split_scratch_floats >= need_scratch);
+  if (fast_shape) {
+    const dim3 sgrid(kQwen38DecodeBatchSplits, num_kv_heads, batch);
+    if (group == 6) {
+      qwen38_gqa_attn_decode_batch_splitk_kernel<3, 2><<<sgrid, 64, 0, stream>>>(
+          q_scratch, k_cache_ptrs_dev, v_cache_ptrs_dev, phys_pos_dev, batch, num_heads, num_kv_heads, split_scratch);
+    } else if (group == 4) {
+      qwen38_gqa_attn_decode_batch_splitk_kernel<4, 1><<<sgrid, 32, 0, stream>>>(
+          q_scratch, k_cache_ptrs_dev, v_cache_ptrs_dev, phys_pos_dev, batch, num_heads, num_kv_heads, split_scratch);
+    } else if (group == 2) {
+      qwen38_gqa_attn_decode_batch_splitk_kernel<2, 1><<<sgrid, 32, 0, stream>>>(
+          q_scratch, k_cache_ptrs_dev, v_cache_ptrs_dev, phys_pos_dev, batch, num_heads, num_kv_heads, split_scratch);
+    } else {
+      qwen38_gqa_attn_decode_batch_splitk_kernel<1, 1><<<sgrid, 32, 0, stream>>>(
+          q_scratch, k_cache_ptrs_dev, v_cache_ptrs_dev, phys_pos_dev, batch, num_heads, num_kv_heads, split_scratch);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    qwen38_gqa_attn_decode_batch_combine_kernel<<<dim3(num_heads, batch), kQwenAttnHeadDim, 0, stream>>>(
+        split_scratch, gate_scratch, batch, num_heads, out_attn_batch);
+    CUDA_CHECK(cudaGetLastError());
+  } else {
+    qwen38_gqa_attn_decode_batch_generic_kernel<<<dim3(num_heads, batch), 256, 0, stream>>>(
+        q_scratch, gate_scratch, k_cache_ptrs_dev, v_cache_ptrs_dev, phys_pos_dev, batch, num_heads, num_kv_heads,
+        head_dim, out_attn_batch);
+    CUDA_CHECK(cudaGetLastError());
+  }
 }
 
 Qwen38BlockRunOutput run_qwen38_blocks_gpu(const Qwen38BlockBundleHost& bundle, bool use_chunk_prefill, int chunk_size,

@@ -299,11 +299,16 @@ class DeepMetalMultiStore {
   std::uint64_t used_external_bytes_ = 0;
   std::int64_t total_tokens_ = 0;
   std::uint64_t total_sub_blocks_ = 0;
+  struct LexicalIndex {
+    std::unordered_map<std::int32_t, std::uint32_t> token_df;
+    std::unordered_map<std::int32_t, std::vector<std::int32_t>> posting_list;
+    std::unordered_map<std::int64_t, int> logical_start_to_page_id;
+  };
+  void detach_lex_index();
+
   std::vector<double> bg_k_sum_;     // [num_full_layers * kv_dim]
   std::vector<double> bg_k_sq_sum_;  // [num_full_layers * kv_dim]
-  std::unordered_map<std::int32_t, std::uint32_t> token_df_;
-  std::unordered_map<std::int32_t, std::vector<std::int32_t>> posting_list_;
-  std::unordered_map<std::int64_t, int> logical_start_to_page_id_;
+  std::shared_ptr<LexicalIndex> lex_index_;
   std::shared_ptr<ColdPayloadTier> cold_tier_;
   std::vector<std::shared_ptr<MultiParkedPage>> pages_;
 };

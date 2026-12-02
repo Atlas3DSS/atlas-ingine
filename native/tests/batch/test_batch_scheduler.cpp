@@ -1285,6 +1285,13 @@ class FakeChunkedPrefillGenerator final : public ingine::model::Generator {
     return requested_max_new;
   }
 
+  std::vector<int> seen_prefill_budgets;
+
+  bool step_slot_prefill_budget(int slot, int max_chunk_tokens, int32_t& first_token, GenerateStats& stats) override {
+    seen_prefill_budgets.push_back(max_chunk_tokens);
+    return step_slot_prefill(slot, first_token, stats);
+  }
+
   bool step_slot_prefill(int slot, int32_t& first_token, GenerateStats& stats) override {
     auto& s = slots_.at(static_cast<std::size_t>(slot));
     const int step = std::min(chunk_size_, s.prompt_len - s.cursor);
@@ -1456,6 +1463,31 @@ void test_chunked_prefill_midflight_cancel_and_slot_cap() {
     CHECK(out5 == (std::vector<int32_t>{501, 502, 503}));
     CHECK(out6 == (std::vector<int32_t>{601, 602, 603, 604, 605, 606, 607, 608}));
     CHECK(gen.released_slots.load() == 2);
+  }
+
+  // 3. Phase 5 dynamic prefill chunk budget: passes 0 (full chunk) when live decode is empty,
+  //    and positive live budget (512 default) once any slot is actively decoding.
+  {
+    FakeChunkedPrefillGenerator gen(2, /*chunk_size=*/4);
+    Scheduler sched(gen, /*stop_ids=*/{9999}, /*max_queue=*/4);
+    auto j_short = std::make_shared<Job>(std::vector<int32_t>(4, 7), 6, Sampling{});
+    auto j_long = std::make_shared<Job>(std::vector<int32_t>(20, 8), 3, Sampling{});
+    CHECK(sched.submit(j_short));
+    CHECK(sched.submit(j_long));
+
+    const auto out7 = collect_all(j_short);
+    const auto out8 = collect_all(j_long);
+    sched.close();
+
+    CHECK(out7 == (std::vector<int32_t>{701, 702, 703, 704, 705, 706}));
+    CHECK(out8 == (std::vector<int32_t>{801, 802, 803}));
+    CHECK(!gen.seen_prefill_budgets.empty());
+    CHECK(gen.seen_prefill_budgets.front() == 0);
+    bool saw_live_budget = false;
+    for (int b : gen.seen_prefill_budgets) {
+      if (b > 0) saw_live_budget = true;
+    }
+    CHECK(saw_live_budget);
   }
 }
 

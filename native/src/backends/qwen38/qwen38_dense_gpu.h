@@ -68,6 +68,10 @@ struct Qwen38DenseLoadOptions {
   int max_batch = 1;              // Phase 4 continuous batching + chunked-prefill interleaving slots (1..32)
   bool use_attn_tc = true;        // Phase 4 tiled cuBLASLt FlashAttention-2 prefill (SM>=80 BF16, SM70 FP16)
   bool use_gpu_thermal_pack = true;  // Phase 4 GPU-direct Tier-0 VRAM Thermal Q4_0 + H256 + CRC32C compaction
+  bool use_gpu_thermal_rehyd = true;  // Phase 5 GPU-direct Tier-0 VRAM Thermal Q4_0 + H256 + CRC32C rehydration
+  bool use_fp8_prefill = true;        // Phase 5 native cuBLASLt FP8 E4M3 prefill on SM >= 89 (auto-fallback to BF16)
+  bool use_gdn_tf32 = true;           // Phase 5 TF32 TensorCore GDN WY batched GEMMs on SM >= 80 (SM70 stays FP32)
+  bool use_decode_graph = true;       // Phase 5 CUDA Graph capture for batched decode (B < 16; INGINE_QWEN38_DECODE_GRAPH=0 off)
   int park_mb = 0;                // Tier-0 VRAM conversation parking + cold Q4 pool MiB (-1 auto, 0 off, >0 cap)
   int park_host_mb = 0;           // Tier-1 pinned host RAM conversation parking MiB (0 off, >0 cap)
   bool thermal_enabled = false;   // Phase 2 H256 rotated Q4_0 Thermal KV overflow (up to 5M logical context)
@@ -196,6 +200,7 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
 
   // Lightweight unit check comparing batched FP32 GEMM + GDN exact recurrent prefill against M=1 and Gate 1 kernels.
   static Qwen38GemmParityReport self_check_gemm_parity(int device_id = 0);
+  static void self_check_phase5_proj_guards(int device_id = 0);
 
   // Shifter Quant (yufenghuang/shifter Apache-2.0) runtime integration (#984).
   // Re-quantizes eligible loaded linear projections (K % 512 == 0, N % 128 == 0) calibration-free on GPU
@@ -264,6 +269,8 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   int slot_prefill_remaining_tokens(int slot) const override;
   int slot_max_new_tokens(int slot, int requested_max_new) const override;
   bool step_slot_prefill(int slot, std::int32_t& first_token, ingine::model::GenerateStats& stats) override;
+  bool step_slot_prefill_budget(int slot, int max_chunk_tokens, std::int32_t& first_token,
+                                ingine::model::GenerateStats& stats) override;
   int start_slot(const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
                  std::int32_t& first_token, ingine::model::GenerateStats& stats) override;
   void step_slots(std::span<const ingine::model::BatchSlotStep> inputs,
