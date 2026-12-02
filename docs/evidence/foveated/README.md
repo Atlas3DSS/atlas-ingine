@@ -4,6 +4,34 @@ Verified measurements, harnesses, patches, and negative findings for foveated na
 
 *Redactions: the user name, home and mount paths, host names, GPU serial identifiers, PCI addresses and job identifiers in these files are replaced by fixed placeholders (`user`, `~/`, `[local-disk]/`, `workstation`, `client-host`, `local_4090`, `GPU-[redacted]`, `[redacted-bus]`, `[job-id]`, `[lease-id]`). No line was removed and no number was changed. [REDACTIONS.json](REDACTIONS.json) lists the files and counts; sections 9 to 11 have a `MANIFEST.json` each. `SHA256SUMS.txt` describes the files as published; hashes stored inside receipts and manifests describe the files before redaction.*
 
+## Quick-Find Directory
+
+For the Master Evidence Directory see [../README.md](../README.md); for the `Qwen3.8-27B` 3-engine valid AgentX run and rented `B300` economics see [../v4_agentx_economics/README.md](../v4_agentx_economics/README.md).
+
+### (A) Standard External Benchmarks
+
+| Benchmark | Hardware & Headline | Section |
+|---|---|---|
+| **SemiAnalysis AgentX (`1× RTX 4090`)** | `4` valid runs (`900 s` & `3,600 s`, `783/783` OK, `87.1–100.0` out tok/s, max ISL `538,521`) | [§1 RTX 4090](#1-semianalysis-inferencex-agentx--single-rtx-4090-external-anti-psyop-benchmark) |
+| **SemiAnalysis AgentX (`1× RTX PRO 6000`)** | Valid `189/189` (`900 s`, `166.10` out tok/s, `382 ms` p50 TTFT) & `463/482` (`3,600 s`, max ISL `584,995`) | [§1 PRO 6000](#single-rtx-pro-6000-blackwell-96-gb-vram--exact-dense-589k--44-gib-vram-park-4-gib-host-cgroup) |
+| **AgentX Two-Engine Same-Model (`PRO 6000`)** | `atlas-ingine` NVFP4 (`166.10` tok/s, valid) vs. `llama.cpp` branch Q8_0 (`9.74` tok/s, not valid) | [§11 Two-Engine AgentX](#11-agentx-on-one-rtx-pro-6000-two-engines-same-model-1721) |
+| **Live `100M`-Token NVMe Spill (`1× RTX 5090`)** | `104,857,600` tok, `24/24` at `100M` (`94/96` total), flat `19.44 GiB` VRAM, `899.13 GiB` NVMe, `704/704` CRC OK | [§9 Live 100M Run](#9-live-104857600-token-nvme-spill-run-on-one-rtx-5090-1653) · [§8 Overflow & 1M Audit](#8-100m-token-tier-3-nvme-spill-overflow-audit--1m-rtx-5090-calibration-1653) |
+| **Official NVIDIA RULER `13/13` (`4K–256K`)** | `91.96%` (`4K–128K` mean), `82.60%` (`256K`) with `q_tail=24` (`1,248` prompts, `RTX 4090`) | [§10 RULER 13/13 (`q_tail=24`)](#10-ruler-1313-and-babilong-with-the-24-token-query-1720) · [§5 Prior 9/13 (`q_tail=256`)](#5-official-nvidia-ruler-4k262k-complete--913-task-subset) |
+| **Official BABILong (`qa1..qa5`, `4K–256K`)** | `69.6%` (`64K`), `52.0%` (`128K`), `41.6%` (`256K`) with `q_tail=24` (`RTX 4090`) | [§10 BABILong (`q_tail=24`)](#10-ruler-1313-and-babilong-with-the-24-token-query-1720) · [§6 Full 4K–256K Baseline](#6-official-babilong-4k256k-complete--qa1qa5) |
+| **Hurdle `0.5.0` + Claude Code (`1× V100`)** | `10/11` pass-expected + `5/5` controls (`86` turns, `69` tool calls, `142.9 tok/s` median) | [§7 Hurdle Agent Eval](#7-hurdle-togethercomputerhurdle050-agent-evaluation-against-local-ingine-serve-1652) |
+| **Official SWE-bench Pro V2 (Go Subset)** | `1/12` gold-verified Go tasks single-shot on `RTX 4090` (`14/16` no-Docker Python excluded) | [§4 SWE-bench Pro V2](#4-official-swe-bench-pro-v2-external-repository-level-verification--gold-verified-go-subset) |
+
+### (B) Internal Mechanism & Stress Ablations
+
+| Subfolder | Mechanism Studied & Key Finding | Section & Primary Artifact |
+|---|---|---|
+| `code_diff_wide_test/` | Foveated multi-eye (`K=4`) + host-gated Eye-of-Sauron on `12` multi-file repo bugs (`10/12` both repro+fix at `2.77×` fewer prompt tokens) | [§2 Code-Diff Benchmark](#2-foveated-multi-eye--host-gated-eye-of-sauron-code-diff-benchmark) · [results](code_diff_wide_test/foveated_code_diff_results.json) |
+| `compound_eye_8k/` | Narrow-fovea `8K` compound-eye (`K=4` GPU slots in `19.17 GiB`, blind Feynman SOH `22/24` vs. `19/24` 1-eye at `5M` on `V100`) | [§3 Compound-Eye 5M](#3-narrow-fovea-8k-compound-eye-k4-concurrent-gpu-slots--blind-feynman-soh-collapse-at-5000000-tokens) · [r2 eval](compound_eye_8k/v100_compound_eye_8k_5m_r2_eval.json) |
+| `spykids_sky_escalation_1574/` | Bounded cloud-escalation Pareto sweep (`2K–16K` = `0` rescues vs. full context `+3` rescues to `4/12` on SWE-bench Pro Go) | [§4 Sky Escalation](#4-official-swe-bench-pro-v2-external-repository-level-verification--gold-verified-go-subset) · [pareto summary](spykids_sky_escalation_1574/pareto_summary.json) |
+| `neighbor_sms_recovery_1580/` | Paired `64K`/`128K` BABILong recall-vs-quantization ablation (`q_tail=24` fix `45->58/92`; no measurable Q4_0 loss; Short-SMS dense `72/92`) | [§6 BABILong Ablation](#6-official-babilong-4k256k-complete--qa1qa5) · [summary](neighbor_sms_recovery_1580/summary.json) |
+
+---
+
 ## 1. SemiAnalysis InferenceX AgentX — Single RTX 4090 (External Anti-Psyop Benchmark)
 
 *Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARK (`agentx-harness==1.0.14`, date-pinned full corpus `semianalysis_cc_traces_weka_062126`, zero `--unsafe-override`, zero client truncation) · PATCHED OVER `main` `6792100` (patch [agentx_ignore_eos_plus_elastic_cache.patch](agentx_4090/agentx_ignore_eos_plus_elastic_cache.patch)).*
