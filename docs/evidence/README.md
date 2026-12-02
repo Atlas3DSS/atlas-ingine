@@ -11,8 +11,8 @@ Measured results, raw exports, scope tags, and SHA-256 verification manifests fo
 
 External harnesses, matched same-model engine runs, card-hour economics, and the live `100M`-token NVMe spill run.
 
-- **[v4 AgentX Serving & Card-Hour Economics](v4_agentx_economics/README.md)** — Audited post-PR `#124` summary for the [v4 spec sheet](../media/atlas_ingine_v4_spec_sheet.png) and [card-hour economics chart](../media/atlas_ingine_v4_card_hour_economics.png):
-  - [SCOREBOARD_27B_3WAY_SUMMARY.md](v4_agentx_economics/SCOREBOARD_27B_3WAY_SUMMARY.md): Same-model `Qwen3.8-27B` (`NVFP4`) 3-engine valid AgentX run on `1× RTX PRO 6000` (`SGLang 0.5.23` `69.83`, `vLLM 0.34.0` `19.04`, `Atlas-Ingine PR #124` `13.72` output tok/s at `329.30 W` / `0.042 tok/s/W` / `3.60 GiB` RSS), plus `Inkling-2-Mini` across `1× PRO 6000`, `1× RTX 4090`, and rented `1× B300 SXM6 AC`.
+- **[v4 AgentX Serving & Card-Hour Economics](v4_agentx_economics/README.md)** — Audited post-PR `#127` summary for the [v4 spec sheet](../media/atlas_ingine_v4_spec_sheet.png) and [card-hour economics chart](../media/atlas_ingine_v4_card_hour_economics.png):
+  - [SCOREBOARD_27B_3WAY_SUMMARY.md](v4_agentx_economics/SCOREBOARD_27B_3WAY_SUMMARY.md): Same-model `Qwen3.8-27B` (`NVFP4`) 3-engine valid AgentX run on `1× RTX PRO 6000` (`SGLang 0.5.23` `69.83`, `Atlas-Ingine PR #127` `23.41` output tok/s at `390.31 W` / `0.060 tok/s/W` / `3.52 GiB` RSS — beating `vLLM 0.34.0` `19.04`), plus `Inkling-2-Mini` across `1× PRO 6000`, `1× RTX 4090`, and rented `1× B300 SXM6 AC`.
   - [V4_PROVENANCE.md](v4_agentx_economics/V4_PROVENANCE.md) · [SHA256SUMS.txt](v4_agentx_economics/SHA256SUMS.txt): TCO/break-even assumptions, media hashes, and source artifact SHA-256 pins.
 
 ### Direct Links to External Benchmarks (`foveated/`)

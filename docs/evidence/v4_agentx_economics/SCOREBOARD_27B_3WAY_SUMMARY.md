@@ -17,32 +17,35 @@
 | Engine | KV & Cache Configuration | `submission_valid` | Profiling Reqs (`900 s`) | Output tok/s | Total tok/s | TTFT avg / p50 / p99 (ms) | ITL p50 / p99 (ms) | Per-User p50 (tok/s) | Peak VRAM | Host RAM (RSS / cgroup) | Scored Power (`tok/s/W`) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`SGLang 0.5.23`** | FP8 E4M3 KV (`1.055M` tok) + 200-slot Mamba Radix cache | `true` | `88` | **`69.83`** | **`9,645.18`** | `1,792.9` / `617.7` / `26,750.6` | `19.36` / `66.59` | `51.65` | `89.95 GiB` | `20.03 GiB` / `16.00 GiB` | `431.40 W` (`0.1619`) |
+| **`Atlas-Ingine` (`PR #127`, `403c5dbe` / `main@419f888`)** | Native FP8/TF32 prefill + GPU-direct Thermal Q4 rehydration & CRC32C (`48 GiB` VRAM park) + B=4 CUDA-graphed decode + dynamic chunk cadence | `true` (`100.0%` / `100.0%`) | `64` (`+44` warmup in **`410.15 s`**) | `23.41` | `4,884.93` | `24,487.4` / `4,442.2` / `411,366.8` | `56.13` / `98.79` | `17.82` (`mean 19.2`) | **`87.15 GiB`** (`87.03` scored) | **`3.52 GiB` / `11.52 GiB`** | **`390.31 W`** (`0.0600`) |
 | **`vLLM 0.34.0`** | BF16 KV (`FLASH_ATTN` v2, `--no-enable-flashinfer-autotune`) | `true` | `62` | `19.04` | `4,411.58` | `9,262.6` / `454.8` / `181,604.4` | `26.90` / `266.34` | `37.17` | `89.49 GiB` | `5.65 GiB` / `16.00 GiB` | `473.78 W` (`0.0402`) |
-| **`Atlas-Ingine` (`PR #124`, `6daeea3c` / `main@e6f1d02`)** | TC FlashAttn-2 + GPU-direct Thermal Q4 (`48 GiB` VRAM park) + SRPT chunked prefill (`--max-batch 4 --prefill-chunk 2048`) | `true` (`98.3%` / `98.9%`) | `60` (`+44` warmup in `572.2 s`) | `13.72` | `3,974.88` | `25,586.5` / `8,592.1` / `346,797.6` | `83.98` / `266.23` | `11.91` (`mean 13.4`) | **`86.72 GiB`** (`86.52` scored) | **`3.60 GiB` / `8.25 GiB`** | **`329.30 W`** (`0.0417`) |
 | *Historical ref: `SGLang 0.5.9`* | Online FP8 from BF16 + FP8 KV (`837K` tok), 160 Mamba radix slots, `589K` ctx (Triton) | `false` (`83.9%` cov.) | `54` | `12.35` | `3,480.83` | `24,142.3` / `1,735.9` / `404,378.7` | `58.66` / `376.94` | `17.05` | `84.98 GiB` | `5.25 GiB` / `16.00 GiB` | `421.72 W` (`0.0293`) |
 
 *All three valid engines recorded `0.00%` error rate and `0` OSL mismatches across profiling turns. `SGLang 0.5.23` multi-process RSS (`20.03 GiB` startup peak, `8.51 GiB` scored window) double-counts shared memory across workers; systemd cgroup peak (`16.00 GiB`) counts unique physical pages.*
 
-### `Atlas-Ingine` `Qwen3.8-27B` Progression (`Phase 2 -> Phase 4`)
+### `Atlas-Ingine` `Qwen3.8-27B` Progression (`Phase 2 -> Phase 5`)
 
 | Build | Commit | Result on Official AgentX `c=4 900 s` | Peak VRAM | Primary Bottleneck Resolved / Exposed |
 |---|---|---|---:|---|
 | Phase 2 | `37620b64` | Failed in warmup (req 5 host OOM; `0%` prefix reuse `>24K`) | `25.85 GiB` | Verified `O(N)` Thermal KV to `434K` tok (`906–951 tok/s`); exposed host RSS leak, `gridDim.y > 65,535`, and missing `>24K` parking. |
 | Phase 2.5 (`PR #119`) | `cf3313b3` | Stopped in warmup (`10` turns, `0` OOM, `0%` cache hit) | `31.63 GiB` | Eliminated host OOM and `gridDim.y` aborts; exposed 4-way host-RAM LRU thrashing and single-tip checkpointing (`S - 24`). |
 | Phase 3 (`PR #123`) | `506e3d01` | `submission_valid=false` (`31` reqs, `8.87` out tok/s, `78.6%/82.5%` cov., `415.46 W`, `ITL p50/p99 24.24/25.62 ms`) | `80.20 GiB` | Tier-0 VRAM park + `4K` intermediate GDN checkpoints achieved `85.91%` overall reuse, but `--max-batch 1` head-of-line blocking broke `>=95%` window coverage. |
-| **Phase 4 (`PR #124`)** | `6daeea3c` (`e6f1d02`) | **`submission_valid=true`** (`60` reqs, `13.72` out / `3,974.88` total tok/s, `71.98%` prof / `84.67%` overall cache read, `329.30 W`) | `86.72 GiB` | Flat `O(N)` cold prefill (`2,518–2,805 tok/s` through `465,646` tok), `-47.0%` warmup (`572.2 s` vs. `vLLM` `684.7 s`), and chunked SRPT interleaving cleared `>=95%` coverage. |
+| Phase 4 (`PR #124`) | `6daeea3c` (`e6f1d02`) | `submission_valid=true` (`60` reqs, `13.72` out / `3,974.88` total tok/s, `71.98%` prof / `84.67%` overall cache read, `329.30 W`) | `86.72 GiB` | Flat `O(N)` cold prefill (`2,518–2,805 tok/s` through `465,646` tok), `-47.0%` warmup (`572.2 s` vs. `vLLM` `684.7 s`), and chunked SRPT interleaving cleared `>=95%` coverage. |
+| **Phase 5 (`PR #127`)** | `403c5dbe` (`419f888`) | **`submission_valid=true`** (`100%/100%`, `64` reqs, **`23.41`** out / **`4,884.93`** total tok/s, `76.81%` prof / `85.42%` overall cache read, `390.31 W`) | `87.15 GiB` | `+70.6%` output throughput (`+22.9%` faster than `vLLM 0.34.0`), fastest warmup of all 3 engines (`410.15 s` vs. `SGLang` `464.93 s`), `2.70×` tighter ITL p99 (`98.79` vs. `266.34 ms`), and `2.05×` faster parked restore (`2.055 s` median). |
 
 ### Where `Atlas-Ingine` Leads and Trails on `Qwen3.8-27B`
 
-- **Leads `vLLM 0.34.0` on four axes (same weights, same card):**
-  1. Scored-window power & efficiency: `329.30 W` (`0.0417 tok/s/W`) vs. `vLLM` `473.78 W` (`0.0402 tok/s/W`) and `SGLang 0.5.23` `431.40 W` (`0.1619 tok/s/W`).
-  2. Host memory: `3.60 GiB` peak RSS / `8.25 GiB` cgroup vs. `vLLM` (`5.65` / `16.00 GiB`) and `SGLang` (`20.03` / `16.00 GiB`).
-  3. Peak VRAM: `86.52 GiB` scored (`86.72 GiB` peak) vs. `vLLM` `89.49 GiB` and `SGLang` `89.95 GiB`.
-  4. Warmup wall time: `572.20 s` vs. `vLLM` `684.72 s` (`1.20×` faster).
-- **Trails `vLLM 0.34.0` (`19.04`) and `SGLang 0.5.23` (`69.83`) on output throughput (`13.72 tok/s`) and latency:**
-  1. Cold prefill (`2,518–2,805 tok/s`) remains `~3×` slower than `SGLang`'s fused FP4/FP8 chunked prefill (`8,000–10,000 tok/s`).
-  2. Tier-0 VRAM parked restore + delta prefill (`4.21 s` median, `12.06 s` max) puts median TTFT at `8,592 ms` vs. `455 ms` (`vLLM`) and `618 ms` (`SGLang`).
-  3. Interleaving `--prefill-chunk 2048` every `4` decode steps adds `~750 ms` chunk stalls, lifting `ITL p50` to `83.98 ms` (`11.91 tok/s/user` p50 vs. `24.24 ms` / `41.25 tok/s/user` under `--max-batch 1`).
+- **Leads `vLLM 0.34.0` on eight axes (same weights, same card) and posts fastest warmup of all three engines:**
+  1. Output & total throughput: `23.41` output / `4,884.93` total tok/s vs. `vLLM` `19.04` (`+22.9%`) / `4,411.58` (`+10.7%`).
+  2. Tail decode latency (`ITL p99`): `98.79 ms` vs. `vLLM` `266.34 ms` (`2.70×` tighter).
+  3. Warmup wall time: `410.15 s` — fastest of all three engines (`1.13×` faster than `SGLang 0.5.23` `464.93 s`, `1.67×` faster than `vLLM` `684.72 s`).
+  4. Scored-window power & efficiency: `390.31 W` (`0.0600 tok/s/W`, `1.49×` `vLLM` `0.0402 tok/s/W` at `-83.47 W`; `-41.09 W` below `SGLang` `431.40 W`).
+  5. Host memory & VRAM: `3.52 GiB` peak RSS / `11.52 GiB` cgroup (`-4.48 GiB` vs. `vLLM`/`SGLang` `16.00 GiB`) and `87.03 GiB` scored / `87.15 GiB` peak VRAM (`-2.34 GiB` vs. `vLLM`, `-2.80 GiB` vs. `SGLang`).
+  6. Dec 2026 owned-card break-even (`BE50`): `$16.02/1M` vs. `vLLM` `$20.01/1M` (`-$3.99/1M`).
+- **Remaining gaps (Phase 6 targets vs. `SGLang 0.5.23` and `vLLM` median latencies):**
+  1. Cold long-context prefill (`2,634–3,446 tok/s`) remains `~2.5–3.0×` slower than `SGLang 0.5.23` (`~8,000–10,000 tok/s`), leaving `TTFT p99` at `411.4 s` when `335K–465K` cold prompts arrive concurrently.
+  2. Tier-0 VRAM GPU-direct Thermal restore + delta prefill (`2.055 s` median, down `2.05×` from `4.21 s`) keeps median TTFT at `4,442 ms` vs. `455 ms` (`vLLM`) and `618 ms` (`SGLang`).
+  3. Batched `B=4` CUDA-graphed decode (`56.13 ms` ITL p50 / `17.82 tok/s/user`) still trails `vLLM` (`26.90 ms` / `37.17 tok/s/user`) and `SGLang 0.5.23` (`19.36 ms` / `51.65 tok/s/user`, `69.83` aggregate output tok/s).
 
 ---
 
