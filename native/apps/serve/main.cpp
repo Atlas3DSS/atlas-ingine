@@ -766,8 +766,20 @@ int main(int argc, char** argv) {
       if (spec) {
         throw std::invalid_argument("glm5-flash Phase 2 host/serve bridge does not support --spec");
       }
-      if (max_batch > 1) {
-        throw std::invalid_argument("glm5-flash requires --max-batch 1");
+      if (max_batch < 1 || max_batch > 32) {
+        throw std::invalid_argument("glm5-flash requires --max-batch in [1, 32]");
+      }
+      if (park_mb < -1 || park_host_mb < 0) {
+        throw std::invalid_argument("glm5-flash requires --park-mb >= -1 and --park-host-mb >= 0");
+      }
+      if (strict_dense && (kv_q4 || vram_max_tokens > 0 || vram_target_tokens > 0 || ram_q4_cap_gib > 0)) {
+        throw std::invalid_argument("glm5-flash --strict-dense cannot be combined with --kv-q4 / Thermal KV options");
+      }
+      if (vram_max_tokens > 0 && vram_target_tokens >= vram_max_tokens) {
+        throw std::invalid_argument("glm5-flash requires --vram-target-tokens < --vram-max-tokens");
+      }
+      if (!nvme_spill_file.empty()) {
+        throw std::invalid_argument("glm5-flash does not yet support --nvme-spill-file");
       }
       if (!ablation.empty() || personas != nullptr || persona_probe_mode || !refusal_map.empty()) {
         throw std::invalid_argument("glm5-flash does not support Inkling ablation/persona hooks");
@@ -901,6 +913,10 @@ int main(int argc, char** argv) {
         dfake->set_supports_audio(false);
         generator = std::move(dfake);
       } else if (is_glm5) {
+        const bool fake_thermal =
+            !strict_dense && (kv_q4 || vram_max_tokens > 0 || vram_target_tokens > 0 || ram_q4_cap_gib > 0);
+        const int fake_dense_ctx =
+            fake_thermal ? std::min(max_ctx, (vram_max_tokens > 0 ? vram_max_tokens : 65536)) : max_ctx;
         auto gfake = std::make_unique<ingine::engine::FakeGenerator>(
             fmt.tokenizer(), "GLM-5.3-Flash-fake", max_ctx,
             ingine::engine::FakeGenerator::Responder{}, fake_delay, /*loop_passes=*/1,
@@ -909,6 +925,9 @@ int main(int argc, char** argv) {
         gfake->set_supports_logit_masker(false);
         gfake->set_supports_images(false);
         gfake->set_supports_audio(false);
+        if (fake_thermal) {
+          gfake->configure_elastic_kv(true, fake_dense_ctx, max_ctx);
+        }
         generator = std::move(gfake);
       } else if (is_qwen4exp) {
         const int eff_passes = loop_passes_explicit ? loop_passes : 1;

@@ -31,6 +31,7 @@ Glm5KvFormat kv_format_for_mode(std::string_view kv_cache_mode) {
   if (kv_cache_mode == "kda_f32_dsa_bf16") return Glm5KvFormat::BF16;
   if (kv_cache_mode == "kda_f32_dsa_fp16") return Glm5KvFormat::FP16;
   if (kv_cache_mode == "kda_f32_dsa_fp8_e4m3") return Glm5KvFormat::FP8_E4M3;
+  if (kv_cache_mode == "kda_f32_dsa_thermal_q4") return Glm5KvFormat::Q4_0;
   throw std::invalid_argument("glm5-flash unsupported kv_cache_mode: '" + std::string(kv_cache_mode) + "'");
 }
 
@@ -47,6 +48,7 @@ void validate_kv_mode_consistency(Glm5KvFormat kv_format, std::string_view kv_ca
   if (kv_cache_mode == "kda_f32_dsa_bf16" && kv_format == Glm5KvFormat::BF16) return;
   if (kv_cache_mode == "kda_f32_dsa_fp16" && kv_format == Glm5KvFormat::FP16) return;
   if (kv_cache_mode == "kda_f32_dsa_fp8_e4m3" && kv_format == Glm5KvFormat::FP8_E4M3) return;
+  if (kv_cache_mode == "kda_f32_dsa_thermal_q4" && kv_format == Glm5KvFormat::Q4_0) return;
   throw std::invalid_argument("glm5-flash: kv_cache_mode '" + std::string(kv_cache_mode) +
                               "' disagrees with kv_format '" + to_string(kv_format) + "'");
 }
@@ -69,7 +71,20 @@ void validate_profile_selection(const ingine::model::BackendCapabilities& caps, 
   validate_kv_mode_consistency(kv_format, kv_cache_mode);
 }
 
-void validate_runtime_options_kv_mode(std::string_view kv_cache_mode, const ingine::model::RuntimeOptions& options) {
+void validate_runtime_options_kv_mode(std::string_view kv_cache_mode, const ingine::model::RuntimeOptions& options,
+                                      bool enable_phase2_tier_and_park) {
+  if (kv_cache_mode == "kda_f32_dsa_thermal_q4") {
+    if (!enable_phase2_tier_and_park) {
+      throw std::invalid_argument("glm5-flash Phase 1 does not support kda_f32_dsa_thermal_q4");
+    }
+    const bool thermal_req = options.kv_q4 || options.elastic_vram_max_tokens > 0 ||
+                             options.elastic_vram_target_tokens > 0 || options.elastic_ram_q4_cap_gib > 0;
+    if (!thermal_req || options.strict_dense) {
+      throw std::invalid_argument(
+          "glm5-flash: profile kv_cache_mode 'kda_f32_dsa_thermal_q4' requires Thermal KV options and strict_dense=false");
+    }
+    return;
+  }
   if (kv_cache_mode == "kda_f32_dsa_fp8_e4m3") {
     if (!options.kv_fp8 || options.kv_q4) {
       throw std::invalid_argument(
@@ -118,12 +133,33 @@ void validate_capabilities_match(const ingine::model::BackendCapabilities& actua
 
 }  // namespace
 
+bool glm5_should_enable_thermal(const Glm5Config& /*cfg*/, const ingine::model::RuntimeOptions& options) noexcept {
+  if (options.strict_dense) return false;
+  return options.kv_q4 || options.elastic_vram_max_tokens > 0 || options.elastic_vram_target_tokens > 0 ||
+         options.elastic_ram_q4_cap_gib > 0;
+}
+
+std::string glm5_resolve_kv_cache_mode(const Glm5Config& cfg, const ingine::model::RuntimeOptions& options,
+                                       bool enable_phase2_tier_and_park) {
+  if (enable_phase2_tier_and_park && glm5_should_enable_thermal(cfg, options)) {
+    return "kda_f32_dsa_thermal_q4";
+  }
+  if (options.kv_fp8) {
+    return "kda_f32_dsa_fp8_e4m3";
+  }
+  return "kda_f32_dsa_bf16";
+}
+
 ingine::model::BackendCapabilities glm5_flash_capabilities(const Glm5Config& cfg, int max_supported_batch,
                                                            bool enable_phase2_tier_and_park) {
   cfg.validate();
-  if (max_supported_batch != 1) {
+  if (!enable_phase2_tier_and_park && max_supported_batch != 1) {
     throw std::invalid_argument(
         "glm5_flash_capabilities: glm5-flash Phase 1 supports max_supported_batch == 1 only");
+  }
+  if (max_supported_batch < 1 || max_supported_batch > kGlm5MaxSupportedBatch) {
+    throw std::invalid_argument(
+        "glm5_flash_capabilities: max_supported_batch must be in [1, 32]");
   }
   ingine::model::BackendCapabilities caps;
   caps.family = ingine::model::ModelFamily::GlmFlash;
@@ -132,8 +168,8 @@ ingine::model::BackendCapabilities glm5_flash_capabilities(const Glm5Config& cfg
   caps.supports_text = true;
   caps.supports_images = false;
   caps.supports_speculation = false;
-  caps.supports_continuous_batching = false;
-  caps.max_supported_batch = 1;
+  caps.supports_continuous_batching = enable_phase2_tier_and_park && (max_supported_batch > 1);
+  caps.max_supported_batch = max_supported_batch;
   caps.supports_prefix_cache = true;
   caps.supports_host_park = enable_phase2_tier_and_park;
   caps.supports_weight_parking = enable_phase2_tier_and_park;
@@ -145,6 +181,10 @@ ingine::model::BackendCapabilities glm5_flash_capabilities(const Glm5Config& cfg
   caps.supports_mtp = false;
   caps.supported_gears = {"dense"};
   caps.supported_kv_cache_modes = {"kda_f32_dsa_bf16", "kda_f32_dsa_fp16", "kda_f32_dsa_fp8_e4m3"};
+  if (enable_phase2_tier_and_park) {
+    caps.supported_gears.push_back("elastic");
+    caps.supported_kv_cache_modes.push_back("kda_f32_dsa_thermal_q4");
+  }
   if (cfg.source_format == "gguf") {
     caps.supported_quant_layouts = {"gguf_iq_q"};
   } else {
@@ -157,11 +197,26 @@ ingine::model::BackendCapabilities glm5_flash_capabilities(const Glm5Config& cfg
 
 void validate_glm5_runtime_options(const Glm5Config& cfg, const ingine::model::RuntimeOptions& options,
                                    bool enable_phase2_tier_and_park) {
-  const auto caps = glm5_flash_capabilities(cfg, 1, enable_phase2_tier_and_park);
+  const int cap_batch = enable_phase2_tier_and_park ? kGlm5MaxSupportedBatch : 1;
+  const auto caps = glm5_flash_capabilities(cfg, cap_batch, enable_phase2_tier_and_park);
   ingine::model::validate_runtime_options_against_capabilities(caps, options);
 
-  if (options.kv_q4) {
+  if (!enable_phase2_tier_and_park && options.kv_q4) {
     throw std::invalid_argument("glm5-flash Phase 1 does not support kv_q4");
+  }
+  if (options.strict_dense && (options.kv_q4 || options.elastic_vram_max_tokens > 0 ||
+                               options.elastic_vram_target_tokens > 0 || options.elastic_ram_q4_cap_gib > 0)) {
+    throw std::invalid_argument("glm5-flash: --strict-dense cannot be combined with --kv-q4 / Thermal KV options");
+  }
+  if (options.elastic_vram_max_tokens < 0 || options.elastic_vram_target_tokens < 0 ||
+      options.elastic_ram_q4_cap_gib < 0) {
+    throw std::invalid_argument("glm5-flash: Thermal KV token/RAM budgets must be non-negative");
+  }
+  if (options.elastic_vram_max_tokens > 0 && options.elastic_vram_target_tokens >= options.elastic_vram_max_tokens) {
+    throw std::invalid_argument("glm5-flash: --vram-target-tokens must be < --vram-max-tokens");
+  }
+  if (!options.elastic_nvme_spill_file.empty()) {
+    throw std::invalid_argument("glm5-flash does not yet support --nvme-spill-file");
   }
   if (options.kv_paged || options.kv_vram_mb != 0 || !options.kv_swap_dir.empty()) {
     throw std::invalid_argument("glm5-flash Phase 1 does not support paged/tiered KV swap options");
@@ -174,6 +229,9 @@ void validate_glm5_runtime_options(const Glm5Config& cfg, const ingine::model::R
   }
   if (!enable_phase2_tier_and_park && options.park_mb > 0) {
     throw std::invalid_argument("glm5-flash Phase 1 does not support host/VRAM conversation parking");
+  }
+  if (enable_phase2_tier_and_park && (options.park_mb < -1 || options.park_host_mb < 0)) {
+    throw std::invalid_argument("glm5-flash requires --park-mb >= -1 and --park-host-mb >= 0");
   }
   if (options.max_kv_tokens != 0) {
     throw std::invalid_argument("glm5-flash Phase 1 does not support max_kv_tokens");
@@ -190,10 +248,13 @@ void validate_glm5_runtime_options(const Glm5Config& cfg, const ingine::model::W
                                    const ingine::model::RuntimeOptions& options,
                                    bool enable_phase2_tier_and_park) {
   validate_glm5_runtime_options(cfg, options, enable_phase2_tier_and_park);
-  const auto expected_caps = glm5_flash_capabilities(cfg, 1, enable_phase2_tier_and_park);
+  const int expected_batch = enable_phase2_tier_and_park ? profile.max_batch : 1;
+  const auto expected_caps = glm5_flash_capabilities(cfg, expected_batch, enable_phase2_tier_and_park);
   if (profile.family != ingine::model::ModelFamily::GlmFlash ||
-      profile.capabilities.family != ingine::model::ModelFamily::GlmFlash || profile.max_batch != 1) {
-    throw std::invalid_argument("glm5-flash: WorkerProfile must declare GlmFlash and max_batch == 1");
+      profile.capabilities.family != ingine::model::ModelFamily::GlmFlash ||
+      (!enable_phase2_tier_and_park && profile.max_batch != 1) ||
+      profile.max_batch < 1 || profile.max_batch > kGlm5MaxSupportedBatch) {
+    throw std::invalid_argument("glm5-flash: WorkerProfile must declare GlmFlash and valid max_batch");
   }
   if (profile.tokenizer_format != kGlm5TokenizerFormat ||
       profile.chat_template_family != kGlm5ChatTemplateFamily) {
@@ -221,7 +282,9 @@ void validate_glm5_runtime_options(const Glm5Config& cfg, const ingine::model::W
   if (sid.persona_key != 0 || !sid.persona_fingerprint.empty()) {
     throw std::invalid_argument("glm5-flash: WorkerProfile state_identity enables unsupported persona hooks");
   }
-  if (sid.state_layout_id != "glm5_kda_f32_dsa_mla_v1" || sid.rendering_fingerprint != "glm5_chat_v1") {
+  const std::string expected_layout =
+      (profile.kv_cache_mode == "kda_f32_dsa_thermal_q4") ? "glm5_kda_f32_dsa_thermal_q4_v2" : "glm5_kda_f32_dsa_mla_v1";
+  if (sid.state_layout_id != expected_layout || sid.rendering_fingerprint != "glm5_chat_v1") {
     throw std::invalid_argument("glm5-flash: WorkerProfile state_identity layout or rendering fingerprint mismatch");
   }
   if (!is_lower_hex_64(sid.family_state_fingerprint)) {
@@ -262,7 +325,7 @@ void validate_glm5_runtime_options(const Glm5Config& cfg, const ingine::model::W
     throw std::invalid_argument(
         "glm5-flash: options.prefill_chunk disagrees with frozen state_identity.prefill_chunk");
   }
-  validate_runtime_options_kv_mode(profile.kv_cache_mode, options);
+  validate_runtime_options_kv_mode(profile.kv_cache_mode, options, enable_phase2_tier_and_park);
 }
 
 ingine::model::BackendStateIdentity make_glm5_backend_state_identity(
@@ -289,7 +352,8 @@ ingine::model::BackendStateIdentity make_glm5_backend_state_identity(
   id.checkpoint.weight_manifest_verified = true;
   id.checkpoint.shard_digests_verified = true;
 
-  id.state_layout_id = "glm5_kda_f32_dsa_mla_v1";
+  id.state_layout_id =
+      (kv_cache_mode == "kda_f32_dsa_thermal_q4") ? "glm5_kda_f32_dsa_thermal_q4_v2" : "glm5_kda_f32_dsa_mla_v1";
   id.act_dtype = map_act_dtype(profile.act_dtype);
   id.numeric_abi = std::string("act=") + to_string(profile.act_dtype) + ";kv=" + to_string(profile.kv_format) +
                    ";idx=" + to_string(profile.indexer_format) + ";kda=" + to_string(profile.kda_state_dtype) +
@@ -315,9 +379,13 @@ ingine::model::WorkerProfile make_glm5_worker_profile(
     const Glm5Config& cfg, const Glm5VerifiedCheckpoint& checkpoint, const Glm5CacheProfile& profile,
     std::string_view kv_cache_mode, std::string_view gear, int max_batch,
     bool enable_phase2_tier_and_park) {
-  if (max_batch != 1) {
+  if (!enable_phase2_tier_and_park && max_batch != 1) {
     throw std::invalid_argument(
         "make_glm5_worker_profile: glm5-flash Phase 1 supports max_batch == 1 only");
+  }
+  if (max_batch < 1 || max_batch > kGlm5MaxSupportedBatch) {
+    throw std::invalid_argument(
+        "make_glm5_worker_profile: max_batch must be in [1, 32]");
   }
   auto caps = glm5_flash_capabilities(cfg, max_batch, enable_phase2_tier_and_park);
   validate_profile_selection(caps, profile.kv_format, kv_cache_mode, gear, profile.mtp_enabled, profile.persona_key,
@@ -345,7 +413,7 @@ ingine::model::WorkerProfile make_glm5_worker_profile_for_runtime(
     std::string_view runtime_profile, std::string_view kv_cache_mode, std::string_view gear,
     std::string_view cache_namespace, bool enable_phase2_tier_and_park) {
   validate_glm5_runtime_options(cfg, options, enable_phase2_tier_and_park);
-  validate_runtime_options_kv_mode(kv_cache_mode, options);
+  validate_runtime_options_kv_mode(kv_cache_mode, options, enable_phase2_tier_and_park);
 
   Glm5CacheProfile prof;
   prof.max_ctx = options.max_ctx;

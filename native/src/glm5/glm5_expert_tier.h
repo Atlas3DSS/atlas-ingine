@@ -9,6 +9,7 @@
 #include "glm5/glm5_expert_profile.h"
 #include "glm5/glm5_gguf.h"
 #include "glm5/glm5_mmap.h"
+#include "glm5/glm5_safetensors.h"
 
 #include <cuda_runtime.h>
 
@@ -16,6 +17,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -60,6 +63,7 @@ struct Glm5ExpertTierStats {
 class Glm5ExpertTierManager {
  public:
   Glm5ExpertTierManager(const Glm5Config& cfg, const Glm5GgufSet& gguf, Glm5ExpertTierConfig tier_cfg);
+  Glm5ExpertTierManager(const Glm5Config& cfg, const Glm5SafetensorsSet& safetensors, Glm5ExpertTierConfig tier_cfg);
   ~Glm5ExpertTierManager();
 
   Glm5ExpertTierManager(const Glm5ExpertTierManager&) = delete;
@@ -94,6 +98,7 @@ class Glm5ExpertTierManager {
     std::uint64_t up_rel_off = 0;
     std::uint64_t down_rel_off = 0;
     std::uint64_t bundle_bytes = 0;
+    std::string st_layer_prefix;  // non-empty when backed by Glm5SafetensorsSet
     bool all_hot = false;
     ingine::DeviceBuffer d_all_hot_gate_ptrs;
     ingine::DeviceBuffer d_all_hot_up_ptrs;
@@ -111,6 +116,7 @@ class Glm5ExpertTierManager {
            static_cast<std::uint64_t>(static_cast<std::uint32_t>(e));
   }
 
+  void init_placements_and_tiers();
   void copy_expert_bundle_to_host(int il, int e, std::byte* dst_bundle) const;
   void populate_hot_vram();
   void rebuild_all_hot_pointer_tables();
@@ -124,7 +130,8 @@ class Glm5ExpertTierManager {
 
   Glm5Config cfg_;
   Glm5ExpertTierConfig tier_cfg_;
-  Glm5GgufMmapSet mmap_;
+  std::optional<Glm5GgufMmapSet> mmap_;
+  const Glm5SafetensorsSet* safetensors_ = nullptr;
   std::vector<LayerLayout> layers_;
   std::vector<Placement> placements_;  // [il * n_expert + e]
   std::vector<std::pair<int, int>> priority_order_;

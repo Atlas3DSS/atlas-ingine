@@ -88,6 +88,10 @@ struct ThermalKvGeometry {
   static ThermalKvGeometry qwen38_27b();
   static ThermalKvGeometry qwen4exp_flash_next();
   static ThermalKvGeometry deepseek_v41_flash();
+  static ThermalKvGeometry glm53_flash();
+  static ThermalKvGeometry from_glm5_params(int n_dsa_layers, int n_kda_layers, int n_head, int kv_lora_rank,
+                                            int idx_key_dim, int kda_num_heads, int kda_head_dim, int ssm_d_conv,
+                                            int native_max_ctx = 1048576);
 };
 
 // ---- Pure-Stdlib IEEE FP16, CRC32C, and Arbitrary-Dim Q4_0 Quantization ----

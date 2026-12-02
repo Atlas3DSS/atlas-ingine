@@ -138,6 +138,40 @@ ThermalKvGeometry ThermalKvGeometry::deepseek_v41_flash() {
   return g;
 }
 
+ThermalKvGeometry ThermalKvGeometry::from_glm5_params(int n_dsa_layers, int n_kda_layers, int n_head, int kv_lora_rank,
+                                                      int idx_key_dim, int kda_num_heads, int kda_head_dim,
+                                                      int ssm_d_conv, int native_max_ctx) {
+  ThermalKvGeometry g;
+  g.model_family = "glm_flash";
+  g.num_full_layers = n_dsa_layers;
+  g.num_q_heads = n_head;
+  g.num_kv_heads = 1;
+  g.head_dim = kv_lora_rank;
+  g.rotary_dim = 0;  // GLM-5.3-Flash uses NoPE-MLA (mla_use_nope=true, qk_rope_head_dim=0)
+  g.rope_theta = 0.0;
+  g.native_max_ctx = native_max_ctx;
+  // Pack DSA indexer (ik || ig) into aux_idx_dim when aligned to Q4_0 block size 32.
+  const int aux_dim = idx_key_dim > 0 ? (2 * idx_key_dim) : 0;
+  g.aux_idx_dim = (aux_dim > 0 && (aux_dim % 32) == 0) ? aux_dim : 0;
+  g.mla_shared_kv = true;
+  g.hadamard_h256_kv = (kv_lora_rank > 0 && (kv_lora_rank % 256) == 0);
+  const std::uint64_t kda_nh = static_cast<std::uint64_t>(std::max(0, kda_num_heads));
+  const std::uint64_t kda_dk = static_cast<std::uint64_t>(std::max(0, kda_head_dim));
+  const std::uint64_t hist = static_cast<std::uint64_t>(std::max(0, ssm_d_conv - 1));
+  const std::uint64_t kda_per_layer = (kda_nh * kda_dk * kda_dk + 3ull * hist * kda_nh * kda_dk) * sizeof(float);
+  g.o1_recurrent_state_bytes = static_cast<std::uint64_t>(std::max(0, n_kda_layers)) * kda_per_layer;
+  g.validate();
+  return g;
+}
+
+ThermalKvGeometry ThermalKvGeometry::glm53_flash() {
+  // 34 KDA linear layers (64h x 128d, conv=4 -> 145.6 MiB fixed FP32) + 11 DSA NoPE-MLA layers
+  // (kv_lora=512 with H256 FWHT Q4_0 -> 288 B/layer; aux ik||ig=256 -> 144 B/layer; 4,752 B/tok total).
+  return from_glm5_params(/*n_dsa_layers=*/11, /*n_kda_layers=*/34, /*n_head=*/64, /*kv_lora_rank=*/512,
+                          /*idx_key_dim=*/128, /*kda_num_heads=*/64, /*kda_head_dim=*/128, /*ssm_d_conv=*/4,
+                          /*native_max_ctx=*/1048576);
+}
+
 std::uint32_t crc32c(const void* data, std::size_t len) noexcept {
   const auto& tbl = crc32c_table();
   const auto* p = static_cast<const std::uint8_t*>(data);

@@ -1,7 +1,9 @@
 #include "glm5/glm5_cuda_quant.h"
 
 #include "glm5/glm5_cuda_ops.h"
+#include "glm5/glm5_cuda_tc.h"
 #include "glm5/glm5_quant_tables.h"
+#include "glm5/glm5_safetensors.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -1993,6 +1995,10 @@ void glm5_cuda_linear_quant(std::uint32_t ggml_type_id, const void* w_out_in_qua
     glm5_cuda_linear_f32(static_cast<const float*>(w_out_in_quant), x_t_in, y_t_out, T, out_dim, in_dim, stream);
     return;
   }
+  if (ggml_type_id == kGlm5TypeModelOptNvfp4) {
+    glm5_cuda_linear_nvfp4_direct(w_out_in_quant, x_t_in, y_t_out, T, out_dim, in_dim, stream);
+    return;
+  }
   require_positive("glm5_cuda_linear_quant", "T", T);
   require_positive("glm5_cuda_linear_quant", "out_dim", out_dim);
   const std::size_t row_bytes = require_row_bytes("glm5_cuda_linear_quant", ggml_type_id, in_dim);
@@ -2100,6 +2106,10 @@ void glm5_cuda_moe_gate_up_swiglu_ptrs(const float* x, const void* const* gate_p
   require_positive("glm5_cuda_moe_gate_up_swiglu_ptrs", "T", T);
   require_positive("glm5_cuda_moe_gate_up_swiglu_ptrs", "k_used", k_used);
   require_positive("glm5_cuda_moe_gate_up_swiglu_ptrs", "ff_exp", ff_exp);
+  if (gate_type == kGlm5TypeModelOptNvfp4 && up_type == kGlm5TypeModelOptNvfp4) {
+    glm5_cuda_moe_gate_up_swiglu_nvfp4_ptrs(x, gate_ptrs, up_ptrs, expert_hidden, T, H, k_used, ff_exp, limit, stream);
+    return;
+  }
   const std::size_t gate_row_bytes = require_row_bytes("glm5_cuda_moe_gate_up_swiglu_ptrs", gate_type, H);
   const std::size_t up_row_bytes = require_row_bytes("glm5_cuda_moe_gate_up_swiglu_ptrs", up_type, H);
   const std::uint32_t g_be = glm5_ggml_block_elems(gate_type), g_bb = glm5_ggml_block_bytes(gate_type);
@@ -2127,6 +2137,10 @@ void glm5_cuda_moe_down_accum_ptrs(const float* expert_hidden, const float* topk
   require_positive("glm5_cuda_moe_down_accum_ptrs", "T", T);
   require_positive("glm5_cuda_moe_down_accum_ptrs", "H", H);
   require_positive("glm5_cuda_moe_down_accum_ptrs", "k_used", k_used);
+  if (down_type == kGlm5TypeModelOptNvfp4) {
+    glm5_cuda_moe_down_accum_nvfp4_ptrs(expert_hidden, topk_weights, down_ptrs, moe_out, T, H, k_used, ff_exp, stream);
+    return;
+  }
   const std::size_t down_row_bytes = require_row_bytes("glm5_cuda_moe_down_accum_ptrs", down_type, ff_exp);
   const std::uint32_t d_be = glm5_ggml_block_elems(down_type), d_bb = glm5_ggml_block_bytes(down_type);
   const int total_warps = T * H;
@@ -2147,6 +2161,11 @@ void glm5_cuda_moe_gate_up_swiglu_indexed(const float* x, const std::int32_t* to
   require_positive("glm5_cuda_moe_gate_up_swiglu_indexed", "T", T);
   require_positive("glm5_cuda_moe_gate_up_swiglu_indexed", "k_used", k_used);
   require_positive("glm5_cuda_moe_gate_up_swiglu_indexed", "ff_exp", ff_exp);
+  if (gate_type == kGlm5TypeModelOptNvfp4 && up_type == kGlm5TypeModelOptNvfp4) {
+    glm5_cuda_moe_gate_up_swiglu_nvfp4_indexed(x, topk_ids, layer_gate_ptrs, layer_up_ptrs, expert_hidden, T, H, k_used,
+                                               ff_exp, limit, stream);
+    return;
+  }
   const std::size_t gate_row_bytes = require_row_bytes("glm5_cuda_moe_gate_up_swiglu_indexed", gate_type, H);
   const std::size_t up_row_bytes = require_row_bytes("glm5_cuda_moe_gate_up_swiglu_indexed", up_type, H);
   const std::uint32_t g_be = glm5_ggml_block_elems(gate_type), g_bb = glm5_ggml_block_bytes(gate_type);
@@ -2175,6 +2194,11 @@ void glm5_cuda_moe_down_accum_indexed(const float* expert_hidden, const std::int
   require_positive("glm5_cuda_moe_down_accum_indexed", "T", T);
   require_positive("glm5_cuda_moe_down_accum_indexed", "H", H);
   require_positive("glm5_cuda_moe_down_accum_indexed", "k_used", k_used);
+  if (down_type == kGlm5TypeModelOptNvfp4) {
+    glm5_cuda_moe_down_accum_nvfp4_indexed(expert_hidden, topk_ids, topk_weights, layer_down_ptrs, moe_out, T, H,
+                                           k_used, ff_exp, stream);
+    return;
+  }
   const std::size_t down_row_bytes = require_row_bytes("glm5_cuda_moe_down_accum_indexed", down_type, ff_exp);
   const std::uint32_t d_be = glm5_ggml_block_elems(down_type), d_bb = glm5_ggml_block_bytes(down_type);
   const int total_warps = T * H;
@@ -2226,6 +2250,12 @@ void glm5_cuda_moe_gate_up_swiglu_grouped(const float* x, const void* const* lay
     throw std::invalid_argument(
         "glm5_cuda_moe_gate_up_swiglu_grouped: gate_type != up_type (caller must fall back to indexed)");
   }
+  if (gate_type == kGlm5TypeModelOptNvfp4) {
+    glm5_cuda_moe_gate_up_swiglu_nvfp4_grouped(x, layer_gate_ptrs, layer_up_ptrs, d_tiles, d_total_tiles, max_tiles,
+                                               d_sorted_tok, d_sorted_ti, expert_hidden, H, k_used, ff_exp, limit,
+                                               stream);
+    return;
+  }
   const std::size_t row_bytes = require_row_bytes("glm5_cuda_moe_gate_up_swiglu_grouped", gate_type, H);
   const std::uint32_t be = glm5_ggml_block_elems(gate_type);
   const std::uint32_t bb = glm5_ggml_block_bytes(gate_type);
@@ -2249,6 +2279,11 @@ void glm5_cuda_moe_down_grouped(const float* expert_hidden, const float* topk_we
   require_positive("glm5_cuda_moe_down_grouped", "H", H);
   require_positive("glm5_cuda_moe_down_grouped", "k_used", k_used);
   require_positive("glm5_cuda_moe_down_grouped", "max_tiles", max_tiles);
+  if (down_type == kGlm5TypeModelOptNvfp4) {
+    glm5_cuda_moe_down_nvfp4_grouped(expert_hidden, topk_weights, layer_down_ptrs, d_tiles, d_total_tiles, max_tiles,
+                                     d_sorted_ti, d_down_slots, moe_out, T, H, k_used, ff_exp, stream);
+    return;
+  }
   const std::size_t row_bytes = require_row_bytes("glm5_cuda_moe_down_grouped", down_type, ff_exp);
   const std::uint32_t be = glm5_ggml_block_elems(down_type);
   const std::uint32_t bb = glm5_ggml_block_bytes(down_type);

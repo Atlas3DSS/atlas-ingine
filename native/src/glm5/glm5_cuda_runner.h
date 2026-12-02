@@ -1,14 +1,20 @@
-// Stateful native CUDA runner for GLM-5.3-Flash supporting both Phase 1 FP32 parity
-// and Phase 2 raw quantized non-experts + compressed DSA caches + 3-tier MoE + #827 checkpoints.
+// Stateful native CUDA runner for GLM-5.3-Flash supporting Phase 1 FP32 parity,
+// Phase 2 raw quantized GGUF + compressed DSA caches + 3-tier MoE + #827 checkpoints,
+// and Phase 3 ModelOpt NVFP4 Safetensors + Blackwell TC + multi-slot continuous batching + Thermal KV Q4_0 compaction.
 #pragma once
 
 #include "core/arena.h"
+#include "glm5/glm5_backend.h"
 #include "glm5/glm5_config.h"
 #include "glm5/glm5_cuda_quant.h"
+#include "glm5/glm5_cuda_tc.h"
 #include "glm5/glm5_expert_tier.h"
 #include "glm5/glm5_gguf.h"
+#include "glm5/glm5_parked_cache.h"
 #include "glm5/glm5_ref_cpu.h"
+#include "glm5/glm5_safetensors.h"
 #include "ingine/model_backend.h"
+#include "ingine/thermal_kv_multi.h"
 
 #include <cuda_runtime.h>
 
@@ -16,6 +22,8 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace ingine::glm5 {
@@ -23,12 +31,17 @@ namespace ingine::glm5 {
 struct Glm5RunnerConfig {
   int device_id = 0;
   int max_ctx = 0;
+  int max_batch = 1;
   Glm5DsaStorageFormat kv_storage = Glm5DsaStorageFormat::BF16;
   Glm5DsaStorageFormat indexer_storage = Glm5DsaStorageFormat::BF16;
   bool use_quantized_weights = true;
   bool vram_budget_is_total = false;
   std::uint64_t kv_workspace_reserve_bytes = 2ULL << 30;
   Glm5ExpertTierConfig tier_config{};
+  bool thermal_enabled = false;
+  int thermal_vram_max_tokens = 0;
+  int thermal_vram_target_tokens = 0;
+  std::uint64_t thermal_host_ram_cap_bytes = kGlm5DefaultThermalHostRamCapBytes;
 };
 
 class Glm5ScopedCudaDeviceGuard {
@@ -48,6 +61,11 @@ Glm5DsaStorageFormat dsa_storage_from_indexer_format(Glm5IndexerFormat fmt);
 
 struct Glm5StateCheckpoint {
   std::vector<std::int32_t> tokens;
+  std::vector<std::int64_t> active_logical_positions;
+  int active_len = 0;
+  bool thermal_active = false;
+  int thermal_compactions = 0;
+  std::shared_ptr<ingine::thermal_multi::DeepMetalMultiStore> thermal_store;
   Glm5DsaStorageFormat kv_storage = Glm5DsaStorageFormat::FP32;
   Glm5DsaStorageFormat indexer_storage = Glm5DsaStorageFormat::FP32;
   std::vector<std::vector<std::byte>> kda_S;
@@ -66,33 +84,71 @@ class Glm5CudaRunner final {
  public:
   // Preserved Phase 1 FP32 parity constructor.
   Glm5CudaRunner(const Glm5Config& cfg, const Glm5GgufSet& set, int max_ctx);
-  // Phase 2 quantized + tiered constructor.
+  // Phase 2 quantized + tiered GGUF constructor.
   Glm5CudaRunner(const Glm5Config& cfg, const Glm5GgufSet& set, Glm5RunnerConfig runner_cfg);
+  // Phase 3 Hugging Face Safetensors (ModelOpt NVFP4 + BF16) constructor.
+  Glm5CudaRunner(const Glm5Config& cfg, const Glm5SafetensorsSet& set, Glm5RunnerConfig runner_cfg);
   ~Glm5CudaRunner();
 
   Glm5CudaRunner(const Glm5CudaRunner&) = delete;
   Glm5CudaRunner& operator=(const Glm5CudaRunner&) = delete;
 
+  // Single-slot (slot 0) compatibility API.
   void reset();
   std::vector<float> forward_chunk(std::span<const std::int32_t> tokens, Glm5ForwardTrace* trace = nullptr,
                                    const Glm5RouteOverrideSpec* route_overrides = nullptr);
   std::vector<float> forward_chunk_last_logits(std::span<const std::int32_t> tokens);
   void forward_chunk_no_logits(std::span<const std::int32_t> tokens);
 
+  // Multi-slot continuous-batching API (slots 0..max_batch()-1).
+  void reset_slot(int slot);
+  std::vector<float> forward_chunk_slot(int slot, std::span<const std::int32_t> tokens, bool last_token_only,
+                                        bool compute_logits, Glm5ForwardTrace* trace = nullptr,
+                                        const Glm5RouteOverrideSpec* route_overrides = nullptr);
+  // Runs a single batched M=B decode step across distinct active slots; returns [B * vocab_size] FP32 logits.
+  std::vector<float> forward_batched_decode_slots(std::span<const int> slot_ids,
+                                                  std::span<const std::int32_t> tokens);
+
   // Diagnostic shared-router-input replay using production CUDA router weights/kernels across all MoE layers.
   Glm5SharedRouterResult eval_router_on_shared_ffn_norm(std::span<const float> shared_ffn_norm, int probes);
 
+  // Per-slot checkpoint & flat parked-blob capture/restore (D2D / D2H / H2D).
   Glm5StateCheckpoint capture_checkpoint() const;
   void restore_checkpoint(const Glm5StateCheckpoint& ckpt);
+  Glm5StateCheckpoint capture_checkpoint_slot(int slot) const;
+  void restore_checkpoint_slot(int slot, const Glm5StateCheckpoint& ckpt);
+
+  Glm5ParkedBlobLayout pack_slot_to_blob(int slot, void* dst_ptr, bool dst_is_vram) const;
+  void unpack_slot_from_blob(int slot, const void* src_ptr, bool src_is_vram, const Glm5ParkedBlobLayout& layout,
+                             std::span<const std::int32_t> tokens,
+                             std::span<const std::int64_t> active_logical_positions, bool thermal_active,
+                             std::shared_ptr<ingine::thermal_multi::DeepMetalMultiStore> thermal_store);
 
   std::uint64_t park_weights(std::uint64_t target_free_bytes = 0);
   std::uint64_t evict_caches(std::uint64_t target_free_bytes = 0);
 
   int device_id() const noexcept { return device_id_; }
   int max_ctx() const noexcept { return max_ctx_; }
+  int max_batch() const noexcept { return max_batch_; }
+  int slot_dsa_cap() const noexcept { return slot_dsa_cap_; }
+  bool thermal_enabled() const noexcept { return thermal_enabled_; }
+  int thermal_vram_max_tokens() const noexcept { return thermal_vram_max_tokens_; }
+  int thermal_vram_target_tokens() const noexcept { return thermal_vram_target_tokens_; }
+  std::uint64_t thermal_host_ram_cap_bytes() const noexcept { return thermal_host_ram_cap_bytes_; }
   Glm5DsaStorageFormat kv_storage_format() const noexcept { return kv_storage_; }
   Glm5DsaStorageFormat indexer_storage_format() const noexcept { return indexer_storage_; }
-  std::span<const std::int32_t> committed_tokens() const noexcept { return committed_tokens_; }
+  std::span<const std::int32_t> committed_tokens() const noexcept { return slots_[0].committed_tokens; }
+  std::span<const std::int32_t> committed_tokens_slot(int slot) const;
+  std::span<const std::int64_t> active_logical_positions_slot(int slot) const;
+  int active_len_slot(int slot) const;
+  bool slot_thermal_active(int slot) const;
+  int slot_thermal_compactions(int slot) const;
+  std::uint64_t slot_thermal_ram_bytes(int slot) const;
+  std::shared_ptr<ingine::thermal_multi::DeepMetalMultiStore> slot_thermal_store_clone(int slot) const;
+  int tc_device_arch() const noexcept { return tc_ctx_ ? tc_ctx_->device_arch() : 0; }
+  bool tc_bf16_active() const noexcept { return tc_ctx_ && tc_ctx_->tc_bf16_supported(); }
+  bool blackwell_fp4_active() const noexcept { return tc_ctx_ && tc_ctx_->blackwell_fp4_supported(); }
+
   ingine::model::ResidencyReport residency_report() const;
   Glm5ExpertTierStats tier_stats() const noexcept;
   std::uint64_t peak_device_bytes() const noexcept { return peak_device_bytes_; }
@@ -184,13 +240,37 @@ class Glm5CudaRunner final {
     ingine::DeviceBuffer pooled_k;
   };
 
+  struct SlotState {
+    std::vector<LayerState> layers;
+    std::vector<std::int32_t> committed_tokens;
+    std::vector<std::int64_t> active_logical_positions;
+    int active_len = 0;
+    bool thermal_active = false;
+    int thermal_compactions = 0;
+    std::shared_ptr<ingine::thermal_multi::DeepMetalMultiStore> thermal_store;
+  };
+
+  void validate_common_and_alloc_slots();
   void init_from_gguf(const Glm5GgufSet& set);
+  void init_from_safetensors(const Glm5SafetensorsSet& set);
   void ensure_scratch(int T, int total_pools, int logits_rows_needed);
   void release_scratch();
   void update_peak_device_bytes() noexcept;
+  void check_slot_id(int slot) const;
+  void run_linear_dev(const QuantDeviceTensor& w, const float* x, float* y, int rows, int out_dim, int in_dim);
+  void compact_slot_thermal_if_needed(int slot, int incoming_T);
+
   ingine::DeviceBuffer upload_f32_tensor(const Glm5GgufSet& set, const std::string& name);
   QuantDeviceTensor upload_weight_matrix(const Glm5GgufSet& set, const std::string& name);
-  std::vector<float> forward_chunk_impl(std::span<const std::int32_t> tokens, bool last_token_only,
+
+  ingine::DeviceBuffer upload_st_f32_vec(std::span<const float> host);
+  ingine::DeviceBuffer upload_st_f32_tensor(const Glm5SafetensorsSet& set, std::string_view name);
+  QuantDeviceTensor upload_st_bf16_vec(std::span<const std::uint16_t> host);
+  QuantDeviceTensor upload_st_matrix_exact(const Glm5SafetensorsSet& set, std::string_view tensor_name);
+  QuantDeviceTensor upload_st_proj(const Glm5SafetensorsSet& set, std::string_view proj_prefix, int expected_out_dim,
+                                   int expected_in_dim);
+
+  std::vector<float> forward_chunk_impl(int slot, std::span<const std::int32_t> tokens, bool last_token_only,
                                         bool compute_logits, Glm5ForwardTrace* trace,
                                         const Glm5RouteOverrideSpec* route_overrides);
 
@@ -198,18 +278,25 @@ class Glm5CudaRunner final {
   Glm5RunnerConfig rcfg_;
   int device_id_ = 0;
   int max_ctx_ = 0;
+  int max_batch_ = 1;
+  int slot_dsa_cap_ = 0;
+  bool thermal_enabled_ = false;
+  int thermal_vram_max_tokens_ = 0;
+  int thermal_vram_target_tokens_ = 0;
+  std::uint64_t thermal_host_ram_cap_bytes_ = kGlm5DefaultThermalHostRamCapBytes;
   Glm5DsaStorageFormat kv_storage_ = Glm5DsaStorageFormat::FP32;
   Glm5DsaStorageFormat indexer_storage_ = Glm5DsaStorageFormat::FP32;
   bool quantized_weights_ = false;
   int max_cells_ = 0;
   int max_ff_exp_ = 0;
   cudaStream_t stream_ = nullptr;
+  std::unique_ptr<Glm5TcContext> tc_ctx_;
 
   QuantDeviceTensor token_embd_;
   ingine::DeviceBuffer output_norm_;
   QuantDeviceTensor output_weight_;
   std::vector<LayerWeights> layers_;
-  std::vector<LayerState> states_;
+  std::vector<SlotState> slots_;
   std::unique_ptr<Glm5ExpertTierManager> expert_tier_;
 
   // Reusable scratch buffers
@@ -275,7 +362,6 @@ class Glm5CudaRunner final {
   std::uint64_t scratch_device_bytes_ = 0;
   std::uint64_t mmap_backed_bytes_ = 0;
   std::uint64_t peak_device_bytes_ = 0;
-  std::vector<std::int32_t> committed_tokens_;
 };
 
 }  // namespace ingine::glm5

@@ -38,7 +38,7 @@ std::uint64_t expert_slice_bytes(const Glm5GgufTensor& t, int n_expert, const st
 
 Glm5ExpertTierManager::Glm5ExpertTierManager(const Glm5Config& cfg, const Glm5GgufSet& gguf,
                                              Glm5ExpertTierConfig tier_cfg)
-    : cfg_(cfg), tier_cfg_(std::move(tier_cfg)), mmap_(gguf) {
+    : cfg_(cfg), tier_cfg_(std::move(tier_cfg)), mmap_(std::in_place, gguf) {
   cfg_.validate();
   if (tier_cfg_.bounce_slots <= 0) {
     throw std::invalid_argument("Glm5ExpertTierManager: bounce_slots must be positive");
@@ -70,7 +70,55 @@ Glm5ExpertTierManager::Glm5ExpertTierManager(const Glm5Config& cfg, const Glm5Gg
     max_bundle_bytes_ = std::max(max_bundle_bytes_, lay.bundle_bytes);
     total_routed_experts_ += static_cast<std::uint64_t>(cfg_.n_expert);
   }
+  init_placements_and_tiers();
+}
 
+Glm5ExpertTierManager::Glm5ExpertTierManager(const Glm5Config& cfg, const Glm5SafetensorsSet& safetensors,
+                                             Glm5ExpertTierConfig tier_cfg)
+    : cfg_(cfg), tier_cfg_(std::move(tier_cfg)), safetensors_(&safetensors) {
+  cfg_.validate();
+  if (tier_cfg_.bounce_slots <= 0) {
+    throw std::invalid_argument("Glm5ExpertTierManager: bounce_slots must be positive");
+  }
+
+  const int H = cfg_.n_embd;
+  layers_.resize(static_cast<std::size_t>(cfg_.n_layers));
+  for (int il = 0; il < cfg_.n_layers; ++il) {
+    if (cfg_.is_dense_ffn_layer(il)) continue;
+    auto& lay = layers_[static_cast<std::size_t>(il)];
+    lay.is_moe = true;
+    lay.ff_exp = cfg_.n_ff_exp_of(il);
+    lay.st_layer_prefix = safetensors.resolve_text_name("layers." + std::to_string(il) + ".mlp.experts.");
+
+    const std::string ep0 = lay.st_layer_prefix + "0.";
+    const bool g_fp4 = safetensors.is_nvfp4_proj(ep0 + "gate_proj");
+    const bool u_fp4 = safetensors.is_nvfp4_proj(ep0 + "up_proj");
+    const bool d_fp4 = safetensors.is_nvfp4_proj(ep0 + "down_proj");
+
+    lay.gate_type = g_fp4 ? kGlm5TypeModelOptNvfp4 : 30u;  // BF16 = 30
+    lay.up_type = u_fp4 ? kGlm5TypeModelOptNvfp4 : 30u;
+    lay.down_type = d_fp4 ? kGlm5TypeModelOptNvfp4 : 30u;
+
+    lay.gate_exp_bytes =
+        g_fp4 ? glm5_nvfp4_bundle_bytes(lay.ff_exp, H)
+              : (static_cast<std::uint64_t>(lay.ff_exp) * static_cast<std::uint64_t>(H) * sizeof(std::uint16_t));
+    lay.up_exp_bytes =
+        u_fp4 ? glm5_nvfp4_bundle_bytes(lay.ff_exp, H)
+              : (static_cast<std::uint64_t>(lay.ff_exp) * static_cast<std::uint64_t>(H) * sizeof(std::uint16_t));
+    lay.down_exp_bytes =
+        d_fp4 ? glm5_nvfp4_bundle_bytes(H, lay.ff_exp)
+              : (static_cast<std::uint64_t>(H) * static_cast<std::uint64_t>(lay.ff_exp) * sizeof(std::uint16_t));
+
+    lay.up_rel_off = align_up_u64(lay.gate_exp_bytes, kAlignBytes);
+    lay.down_rel_off = lay.up_rel_off + align_up_u64(lay.up_exp_bytes, kAlignBytes);
+    lay.bundle_bytes = lay.down_rel_off + align_up_u64(lay.down_exp_bytes, kAlignBytes);
+    max_bundle_bytes_ = std::max(max_bundle_bytes_, lay.bundle_bytes);
+    total_routed_experts_ += static_cast<std::uint64_t>(cfg_.n_expert);
+  }
+  init_placements_and_tiers();
+}
+
+void Glm5ExpertTierManager::init_placements_and_tiers() {
   if (total_routed_experts_ == 0) {
     return;
   }
@@ -141,39 +189,45 @@ Glm5ExpertTierManager::Glm5ExpertTierManager(const Glm5Config& cfg, const Glm5Gg
     layers_[static_cast<std::size_t>(il)].all_hot = all_hot;
   }
 
-  struct TensorSliceLoadTask {
-    int il = 0;
-    Glm5GgufTensorSpan span{};
-    std::uint64_t exp_bytes = 0;
-    std::uint64_t dst_rel_off = 0;
-  };
-  auto build_file_ordered_slice_tasks = [&]() {
-    std::vector<TensorSliceLoadTask> tasks;
-    tasks.reserve(static_cast<std::size_t>(cfg_.num_moe_layers()) * 3u);
-    for (int il = 0; il < cfg_.n_layers; ++il) {
-      const auto& lay = layers_[static_cast<std::size_t>(il)];
-      if (!lay.is_moe) continue;
-      tasks.push_back(TensorSliceLoadTask{il, lay.span_gate, lay.gate_exp_bytes, 0});
-      tasks.push_back(TensorSliceLoadTask{il, lay.span_up, lay.up_exp_bytes, lay.up_rel_off});
-      tasks.push_back(TensorSliceLoadTask{il, lay.span_down, lay.down_exp_bytes, lay.down_rel_off});
-    }
-    std::sort(tasks.begin(), tasks.end(), [](const TensorSliceLoadTask& a, const TensorSliceLoadTask& b) {
-      if (a.span.shard_index != b.span.shard_index) return a.span.shard_index < b.span.shard_index;
-      return a.span.abs_offset < b.span.abs_offset;
-    });
-    return tasks;
-  };
-
-  // Populate WARM HostRegion in ascending (shard_index, abs_offset) file order so HDD/NVMe loads
-  // stream sequentially while preserving the exact priority-ordered warm_region_ byte layout.
+  // Populate WARM HostRegion.
   if (total_warm_bytes_ > 0) {
     warm_region_ = ingine::HostRegion(static_cast<std::size_t>(total_warm_bytes_));
-    for (const auto& task : build_file_ordered_slice_tasks()) {
-      for (int e = 0; e < cfg_.n_expert; ++e) {
-        const auto& pl = placements_[static_cast<std::size_t>(task.il) * cfg_.n_expert + e];
-        if (pl.tier != Tier::Warm) continue;
-        mmap_.copy_span(task.span, static_cast<std::uint64_t>(e) * task.exp_bytes,
-                        static_cast<std::size_t>(task.exp_bytes), warm_region_.data() + pl.offset + task.dst_rel_off);
+    if (safetensors_ != nullptr) {
+      for (int il = 0; il < cfg_.n_layers; ++il) {
+        if (!layers_[static_cast<std::size_t>(il)].is_moe) continue;
+        for (int e = 0; e < cfg_.n_expert; ++e) {
+          const auto& pl = placements_[static_cast<std::size_t>(il) * cfg_.n_expert + e];
+          if (pl.tier != Tier::Warm) continue;
+          copy_expert_bundle_to_host(il, e, reinterpret_cast<std::byte*>(warm_region_.data() + pl.offset));
+        }
+      }
+    } else {
+      struct TensorSliceLoadTask {
+        int il = 0;
+        Glm5GgufTensorSpan span{};
+        std::uint64_t exp_bytes = 0;
+        std::uint64_t dst_rel_off = 0;
+      };
+      std::vector<TensorSliceLoadTask> tasks;
+      tasks.reserve(static_cast<std::size_t>(cfg_.num_moe_layers()) * 3u);
+      for (int il = 0; il < cfg_.n_layers; ++il) {
+        const auto& lay = layers_[static_cast<std::size_t>(il)];
+        if (!lay.is_moe) continue;
+        tasks.push_back(TensorSliceLoadTask{il, lay.span_gate, lay.gate_exp_bytes, 0});
+        tasks.push_back(TensorSliceLoadTask{il, lay.span_up, lay.up_exp_bytes, lay.up_rel_off});
+        tasks.push_back(TensorSliceLoadTask{il, lay.span_down, lay.down_exp_bytes, lay.down_rel_off});
+      }
+      std::sort(tasks.begin(), tasks.end(), [](const TensorSliceLoadTask& a, const TensorSliceLoadTask& b) {
+        if (a.span.shard_index != b.span.shard_index) return a.span.shard_index < b.span.shard_index;
+        return a.span.abs_offset < b.span.abs_offset;
+      });
+      for (const auto& task : tasks) {
+        for (int e = 0; e < cfg_.n_expert; ++e) {
+          const auto& pl = placements_[static_cast<std::size_t>(task.il) * cfg_.n_expert + e];
+          if (pl.tier != Tier::Warm) continue;
+          mmap_->copy_span(task.span, static_cast<std::uint64_t>(e) * task.exp_bytes,
+                           static_cast<std::size_t>(task.exp_bytes), warm_region_.data() + pl.offset + task.dst_rel_off);
+        }
       }
     }
     if (tier_cfg_.pin_warm_host_memory) {
@@ -197,16 +251,48 @@ Glm5ExpertTierManager::Glm5ExpertTierManager(const Glm5Config& cfg, const Glm5Gg
 
 void Glm5ExpertTierManager::copy_expert_bundle_to_host(int il, int e, std::byte* dst_bundle) const {
   const auto& lay = layers_[static_cast<std::size_t>(il)];
-  mmap_.copy_span(lay.span_gate, static_cast<std::uint64_t>(e) * lay.gate_exp_bytes, lay.gate_exp_bytes, dst_bundle);
-  mmap_.copy_span(lay.span_up, static_cast<std::uint64_t>(e) * lay.up_exp_bytes, lay.up_exp_bytes,
-                  dst_bundle + lay.up_rel_off);
-  mmap_.copy_span(lay.span_down, static_cast<std::uint64_t>(e) * lay.down_exp_bytes, lay.down_exp_bytes,
-                  dst_bundle + lay.down_rel_off);
+  if (safetensors_ != nullptr) {
+    const int H = cfg_.n_embd;
+    const std::string ep = lay.st_layer_prefix + std::to_string(e) + ".";
+    auto copy_proj = [&](const std::string& pfx, std::uint32_t tid, int out_d, int in_d, std::byte* dst) {
+      if (tid == kGlm5TypeModelOptNvfp4) {
+        safetensors_->read_nvfp4_bundle_into(pfx, out_d, in_d, dst);
+      } else {
+        const auto bf16 = safetensors_->read_bf16_u16(pfx + ".weight");
+        std::memcpy(dst, bf16.data(), bf16.size() * sizeof(std::uint16_t));
+      }
+    };
+    copy_proj(ep + "gate_proj", lay.gate_type, lay.ff_exp, H, dst_bundle);
+    copy_proj(ep + "up_proj", lay.up_type, lay.ff_exp, H, dst_bundle + lay.up_rel_off);
+    copy_proj(ep + "down_proj", lay.down_type, H, lay.ff_exp, dst_bundle + lay.down_rel_off);
+    return;
+  }
+  mmap_->copy_span(lay.span_gate, static_cast<std::uint64_t>(e) * lay.gate_exp_bytes, lay.gate_exp_bytes, dst_bundle);
+  mmap_->copy_span(lay.span_up, static_cast<std::uint64_t>(e) * lay.up_exp_bytes, lay.up_exp_bytes,
+                   dst_bundle + lay.up_rel_off);
+  mmap_->copy_span(lay.span_down, static_cast<std::uint64_t>(e) * lay.down_exp_bytes, lay.down_exp_bytes,
+                   dst_bundle + lay.down_rel_off);
 }
 
 void Glm5ExpertTierManager::populate_hot_vram() {
   if (total_hot_bytes_ == 0 || hot_vram_.p != nullptr) return;
   hot_vram_ = ingine::DeviceBuffer(static_cast<std::size_t>(total_hot_bytes_));
+  if (safetensors_ != nullptr) {
+    std::vector<std::byte> stage(static_cast<std::size_t>(max_bundle_bytes_));
+    for (int il = 0; il < cfg_.n_layers; ++il) {
+      const auto& lay = layers_[static_cast<std::size_t>(il)];
+      if (!lay.is_moe) continue;
+      for (int e = 0; e < cfg_.n_expert; ++e) {
+        const auto& pl = placements_[static_cast<std::size_t>(il) * cfg_.n_expert + e];
+        if (pl.tier != Tier::Hot) continue;
+        copy_expert_bundle_to_host(il, e, stage.data());
+        hot_vram_.copy_from_host(stage.data(), static_cast<std::size_t>(lay.bundle_bytes),
+                                 static_cast<std::size_t>(pl.offset));
+      }
+    }
+    rebuild_all_hot_pointer_tables();
+    return;
+  }
   struct TensorSliceLoadTask {
     int il = 0;
     Glm5GgufTensorSpan span{};
@@ -235,8 +321,8 @@ void Glm5ExpertTierManager::populate_hot_vram() {
     for (int e = 0; e < cfg_.n_expert; ++e) {
       const auto& pl = placements_[static_cast<std::size_t>(task.il) * cfg_.n_expert + e];
       if (pl.tier != Tier::Hot) continue;
-      mmap_.copy_span(task.span, static_cast<std::uint64_t>(e) * task.exp_bytes,
-                      static_cast<std::size_t>(task.exp_bytes), stage.data());
+      mmap_->copy_span(task.span, static_cast<std::uint64_t>(e) * task.exp_bytes,
+                       static_cast<std::size_t>(task.exp_bytes), stage.data());
       hot_vram_.copy_from_host(stage.data(), static_cast<std::size_t>(task.exp_bytes),
                                static_cast<std::size_t>(pl.offset + task.dst_rel_off));
     }
@@ -484,7 +570,7 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
              "Glm5ExpertTierManager cudaMemcpyAsync topk_ids D2H");
   check_cuda(cudaStreamSynchronize(compute_stream), "Glm5ExpertTierManager sync topk_ids");
 
-  if (tier_cfg_.enable_willneed && cold_count_ > 0) {
+  if (tier_cfg_.enable_willneed && cold_count_ > 0 && mmap_.has_value()) {
     std::unordered_set<int> advised;
     for (std::int32_t e : h_topk) {
       if (e < 0 || e >= cfg_.n_expert) {
@@ -492,12 +578,12 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
       }
       const auto& pl = placements_[static_cast<std::size_t>(layer_idx) * cfg_.n_expert + e];
       if (pl.tier == Tier::Cold && advised.insert(e).second) {
-        mmap_.advise_span_willneed(lay.span_gate, static_cast<std::uint64_t>(e) * lay.gate_exp_bytes,
-                                   static_cast<std::size_t>(lay.gate_exp_bytes));
-        mmap_.advise_span_willneed(lay.span_up, static_cast<std::uint64_t>(e) * lay.up_exp_bytes,
-                                   static_cast<std::size_t>(lay.up_exp_bytes));
-        mmap_.advise_span_willneed(lay.span_down, static_cast<std::uint64_t>(e) * lay.down_exp_bytes,
-                                   static_cast<std::size_t>(lay.down_exp_bytes));
+        mmap_->advise_span_willneed(lay.span_gate, static_cast<std::uint64_t>(e) * lay.gate_exp_bytes,
+                                    static_cast<std::size_t>(lay.gate_exp_bytes));
+        mmap_->advise_span_willneed(lay.span_up, static_cast<std::uint64_t>(e) * lay.up_exp_bytes,
+                                    static_cast<std::size_t>(lay.up_exp_bytes));
+        mmap_->advise_span_willneed(lay.span_down, static_cast<std::uint64_t>(e) * lay.down_exp_bytes,
+                                    static_cast<std::size_t>(lay.down_exp_bytes));
       }
     }
   }
@@ -671,8 +757,8 @@ Glm5ExpertTierStats Glm5ExpertTierManager::stats() const noexcept {
   s.cold_hits = cold_hits_;
   s.evictions = evictions_;
   s.h2d_bytes = h2d_bytes_;
-  s.willneed_calls = mmap_.total_willneed_calls();
-  s.willneed_bytes = mmap_.total_willneed_bytes();
+  s.willneed_calls = mmap_.has_value() ? mmap_->total_willneed_calls() : 0;
+  s.willneed_bytes = mmap_.has_value() ? mmap_->total_willneed_bytes() : 0;
   s.hot_vram_bytes = hot_vram_.bytes;
   s.lru_vram_bytes = lru_slab_.total_bytes();
   std::uint64_t ptr_bytes = d_slice_gate_ptrs_.bytes + d_slice_up_ptrs_.bytes + d_slice_down_ptrs_.bytes;
