@@ -8,16 +8,16 @@ Exact economic assumptions, telemetry alignment rules, software/weight pins, and
 
 | Published Chart | SHA-256 |
 |---|---|
-| [docs/media/atlas_ingine_v4_spec_sheet.png](../../media/atlas_ingine_v4_spec_sheet.png) | `1ba905d669dbd012cb900177f1de961ae72fa28a018794ba696e3b30246553c3` |
-| [docs/media/atlas_ingine_v4_card_hour_economics.png](../../media/atlas_ingine_v4_card_hour_economics.png) | `7a66e0b862f65a36e7d77d1ad032822efc0be3341f5950996fbd4ee2cd0d6c2d` |
+| [docs/media/atlas_ingine_v4_spec_sheet.png](../../media/atlas_ingine_v4_spec_sheet.png) | `c9eeeef1bb9baf29e9a365a85048a433bada6199cce7db618f81b73403aae569` |
+| [docs/media/atlas_ingine_v4_card_hour_economics.png](../../media/atlas_ingine_v4_card_hour_economics.png) | `cca68d8b90e98022100e3ec66e635df49e78e65594f68a55f751961deb3e7c31` |
 
 ---
 
 ## 2. Card-Hour Economics & Break-Even (`BE50`) Formula
 
-### Owned-Card TCO Parameters
+### Owned-Card TCO Parameters (Dec 2026 Market Update)
 
-- **Hardware CapEx:** `$11,500` (`1× RTX PRO 6000 Blackwell 96 GB`) or `$3,500` (`1× RTX 4090 24 GB`).
+- **Hardware CapEx (Dec 2026 supply-shock market pricing; updated from earlier `$11,500` / `$3,500` pre-shock cost-bundle baseline):** **`$16,000`** (`1× RTX PRO 6000 Blackwell 96 GB`, NVIDIA Dec 2026 direct list; third-party retail street `$16,399–$19,999`, full turnkey 1-GPU EPYC workstation `~$25,000`) or **`$4,000`** (`1× RTX 4090 24 GB`, Dec 2026 NIB street; used `$3,000–$3,400`, turnkey host `~$5,500`).
 - **Amortization lifetime:** `4` years (`35,040` hours/4 yr, `8,760` hours/year).
 - **Annual upkeep (O&M):** `8%` of hardware CapEx per year.
 - **System power:** measured scored-window GPU mean watts + `150 W` host chassis overhead, multiplied by `PUE = 1.25`.
@@ -29,23 +29,35 @@ Exact economic assumptions, telemetry alignment rules, software/weight pins, and
 
 - **Hourly revenue (`earns/hr`):** `output_tok_s × 3,600 × utilization × price_per_1M ÷ 1,000,000`.
   - Baseline API price: `$5.00 / 1M` output tokens; 1-year tick: `$1.75 / 1M` (`65%/yr` price decline, `price × (1 - 0.65)^1`).
-- **Hourly cost (`costs/hr`):** `annual_owned_tco ÷ 8,760` for owned cards (`$0.50–$0.52/hr` on `RTX PRO 6000`, `$0.18/hr` on `RTX 4090`), or `$10.98/hr` for the rented `B300`.
+- **Hourly cost (`costs/hr`):** `annual_owned_tco ÷ 8,760` for owned cards (`$0.67–$0.69/hr` on `RTX PRO 6000` at `$16,000`, `$0.20/hr` on `RTX 4090` at `$4,000`), or `$10.98/hr` for the rented `B300`.
 - **Break-even price (`BE50`):** `costs/hr ÷ (output_tok_s × 3,600 × 0.50 ÷ 1,000,000)`.
 
-### Card-Hour Table (`$5.00 / 1M` Output, `50%` Duty)
+### Card-Hour Table (`$5.00 / 1M` Output, `50%` Duty, Dec 2026 `$16,000` / `$4,000` Pricing)
 
 | Bar | Model | Output tok/s | Earns/hr | Costs/hr | Margin/hr | Earns/hr @ `$1.75/1M` | Break-Even (`/1M`) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `Atlas-Ingine`, `RTX PRO 6000` | `Inkling-2-Mini` (`96 GB`) | `166.10` | `$1.49` | `$0.50` | `+$0.99` | `$0.52` | `$1.68` |
-| `Atlas-Ingine`, `RTX 4090` | `Inkling-2-Mini` (`24 GB`) | `87.11` | `$0.78` | `$0.18` | `+$0.60` | `$0.27` | `$1.17` |
-| `llama.cpp` port, `RTX PRO 6000` *(not valid)* | `Inkling-2-Mini` (`Q8_0`) | `9.74` | `$0.09` | `$0.50` | `−$0.41` | `$0.03` | `$28.62` |
-| `SGLang 0.5.23`, `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `69.83` | `$0.63` | `$0.51` | `+$0.12` | `$0.22` | `$4.06` |
-| `vLLM 0.34.0`, `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `19.04` | `$0.17` | `$0.52` | `−$0.35` | `$0.06` | `$15.07` |
-| `Atlas-Ingine` (`PR #124`), `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `13.72` | `$0.12` | `$0.50` | `−$0.37` | `$0.04` | `$20.14` |
-| `SGLang 0.5.9`, `RTX PRO 6000` *(not valid)* | `Qwen3.8-27B` (`FP8`) | `12.35` | `$0.11` | `$0.51` | `−$0.40` | `$0.04` | `$22.91` |
+| `Atlas-Ingine`, `RTX PRO 6000` | `Inkling-2-Mini` (`96 GB`) | `166.10` | `$1.49` | `$0.67` | `+$0.82` | `$0.52` | `$2.24` |
+| `Atlas-Ingine`, `RTX 4090` | `Inkling-2-Mini` (`24 GB`) | `87.11` | `$0.78` | `$0.20` | `+$0.58` | `$0.27` | `$1.29` |
+| `llama.cpp` port, `RTX PRO 6000` *(not valid)* | `Inkling-2-Mini` (`Q8_0`) | `9.74` | `$0.09` | `$0.67` | `−$0.58` | `$0.03` | `$38.29` |
+| `SGLang 0.5.23`, `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `69.83` | `$0.63` | `$0.68` | `−$0.05` | `$0.22` | `$5.41` |
+| `vLLM 0.34.0`, `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `19.04` | `$0.17` | `$0.69` | `−$0.51` | `$0.06` | `$20.01` |
+| `Atlas-Ingine` (`PR #124`), `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `13.72` | `$0.12` | `$0.67` | `−$0.54` | `$0.04` | `$27.00` |
+| `SGLang 0.5.9`, `RTX PRO 6000` *(not valid)* | `Qwen3.8-27B` (`FP8`) | `12.35` | `$0.11` | `$0.68` | `−$0.57` | `$0.04` | `$30.54` |
 | `Atlas-Ingine`, rented `B300 SXM6 AC` | `Inkling-2-Mini` (`268.6 GiB`) | `140.23` | `$1.26` | `$10.98` | `−$9.72` | `$0.44` | `$43.52` |
 
-*Rounding note: `SGLang 0.5.9` computes to `$22.91` from full precision (`12.3537 tok/s`) and `$22.92` from `12.35 tok/s`; all other cells agree to the cent.*
+### Dec 2026 Supply-Shock & Turnkey CapEx Sensitivity Band (`Atlas-Ingine`, `Inkling-2-Mini`)
+
+| Card & Scenario | CapEx | Annual Full Cost | Costs/hr | BE50 (`/1M` out) | BE100 (`/1M` out) | Margin/hr @ `$5/1M` | Ratio vs. B300 Rent |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `RTX PRO 6000` — Pre-shock cost-bundle baseline | `$11,500` | `$4,394.54` | `$0.50` | `$1.68` | `$0.84` | `+$0.99` | `21.9×` cheaper |
+| **`RTX PRO 6000` — Dec 2026 NVIDIA direct list (headline)** | **`$16,000`** | **`$5,879.54`** | **`$0.67`** | **`$2.24`** | **`$1.12`** | **`+$0.82`** | **`16.4×` cheaper** |
+| `RTX PRO 6000` — Dec 2026 third-party retail street high | `$19,999` | `$7,199.21` | `$0.82` | `$2.75` | `$1.37` | `+$0.67` | `13.4×` cheaper |
+| `RTX PRO 6000` — Full turnkey 1-GPU EPYC workstation | `$25,000` | `$8,849.54` | `$1.01` | `$3.38` | `$1.69` | `+$0.48` | `10.9×` cheaper |
+| `RTX 4090` — Used street baseline | `$3,500` | `$1,600.84` | `$0.18` | `$1.17` | `$0.58` | `+$0.60` | `60.1×` cheaper |
+| **`RTX 4090` — Dec 2026 NIB retail street (headline)** | **`$4,000`** | **`$1,765.84`** | **`$0.20`** | **`$1.29`** | **`$0.64`** | **`+$0.58`** | **`54.5×` cheaper** |
+| `RTX 4090` — Full turnkey 4090 host | `$5,500` | `$2,260.84` | `$0.26` | `$1.65` | `$0.82` | `+$0.53` | `42.6×` cheaper |
+
+*Historical provenance note: `sovereign_dc_econ_results.json` (`25da36d0`) retains the original `$11,500` / `$3,500` pre-shock inputs verbatim; the Dec 2026 `$16,000` / `$4,000` headline numbers and sensitivity band above apply the exact same `yearly()` and `breakeven()` formula from `sovereign_dc_econ_model.py` to live Dec 2026 hardware prices.*
 
 ---
 
