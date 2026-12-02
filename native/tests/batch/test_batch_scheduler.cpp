@@ -1232,6 +1232,154 @@ void test_thermal_options_and_env_override() {
   restore_env("INGINE_DF2_THERMAL_ROPE", prev_rope);
 }
 
+class FakeChunkedPrefillGenerator final : public ingine::model::Generator {
+ public:
+  explicit FakeChunkedPrefillGenerator(int max_batch, int chunk_size = 4)
+      : max_batch_(max_batch), chunk_size_(chunk_size), slots_(static_cast<std::size_t>(max_batch)) {}
+
+  std::string model_id() const override { return "fake-chunked-qwen38"; }
+  int max_model_len() const override { return 4096; }
+  int max_batch_size() const override { return max_batch_; }
+  bool supports_chunked_prefill() const override { return true; }
+
+  GenerateStats generate(std::span<const int32_t>, int, const Sampling&, std::span<const int32_t>,
+                         const std::function<bool(std::span<const int32_t>)>&) override {
+    throw std::logic_error("expected loop_batched");
+  }
+
+  bool can_admit_slot(int prompt_tokens, int max_new_tokens) const override {
+    if (prompt_tokens <= 0 || max_new_tokens <= 0) return false;
+    for (const auto& s : slots_) {
+      if (!s.in_use) return true;
+    }
+    return false;
+  }
+
+  int begin_slot_prefill(const Prompt& prompt, int max_new_tokens, const Sampling&) override {
+    for (int i = 0; i < max_batch_; ++i) {
+      auto& s = slots_[static_cast<std::size_t>(i)];
+      if (!s.in_use) {
+        s.in_use = true;
+        s.prefill_done = false;
+        s.prompt_len = int(prompt.ids.size());
+        s.cursor = 0;
+        s.max_new = max_new_tokens;
+        s.seed_tok = prompt.ids.empty() ? 1 : prompt.ids[0];
+        s.decode_step = 0;
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  int slot_prefill_remaining_tokens(int slot) const override {
+    const auto& s = slots_.at(static_cast<std::size_t>(slot));
+    return std::max(0, s.prompt_len - s.cursor);
+  }
+
+  bool step_slot_prefill(int slot, int32_t& first_token, GenerateStats& stats) override {
+    auto& s = slots_.at(static_cast<std::size_t>(slot));
+    const int step = std::min(chunk_size_, s.prompt_len - s.cursor);
+    s.cursor += step;
+    prefill_chunks_executed.fetch_add(1, std::memory_order_relaxed);
+    event_log.push_back("P" + std::to_string(s.seed_tok) + ":" + std::to_string(s.cursor) + "/" +
+                        std::to_string(s.prompt_len));
+    if (s.cursor >= s.prompt_len) {
+      s.prefill_done = true;
+      first_token = s.seed_tok * 100 + 1;
+      stats.prompt_tokens = s.prompt_len;
+      stats.prefill_seconds = 0.001;
+      return true;
+    }
+    return false;
+  }
+
+  void step_slots(std::span<const BatchSlotStep> inputs, std::span<int32_t> out_tokens) override {
+    decode_steps_executed.fetch_add(1, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      auto& s = slots_.at(static_cast<std::size_t>(inputs[i].slot));
+      ++s.decode_step;
+      out_tokens[i] = s.seed_tok * 100 + 1 + s.decode_step;
+    }
+    event_log.push_back("D:" + std::to_string(inputs.size()));
+  }
+
+  void release_slot(int slot) override {
+    if (slot >= 0 && slot < max_batch_) {
+      slots_[static_cast<std::size_t>(slot)] = Slot{};
+      released_slots.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  std::atomic<int> prefill_chunks_executed{0};
+  std::atomic<int> decode_steps_executed{0};
+  std::atomic<int> released_slots{0};
+  std::vector<std::string> event_log;
+
+ private:
+  struct Slot {
+    bool in_use = false;
+    bool prefill_done = false;
+    int prompt_len = 0;
+    int cursor = 0;
+    int max_new = 0;
+    int seed_tok = 0;
+    int decode_step = 0;
+  };
+  int max_batch_ = 1;
+  int chunk_size_ = 4;
+  std::vector<Slot> slots_;
+};
+
+void test_chunked_prefill_srpt_interleave_and_cancel() {
+  FakeChunkedPrefillGenerator gen(4, /*chunk_size=*/4);
+  Scheduler sched(gen, /*stop_ids=*/{9999}, /*max_queue=*/8);
+
+  // Submit a long 32-tok cold prompt (seed=1, 8 chunks) AND a short 4-tok prompt (seed=2, 1 chunk)
+  // AND a cancelled 32-tok prompt (seed=3) concurrently.
+  auto long_job = std::make_shared<Job>(std::vector<int32_t>(32, 1), 4, Sampling{});
+  auto short_job = std::make_shared<Job>(std::vector<int32_t>(4, 2), 6, Sampling{});
+  auto cancel_job = std::make_shared<Job>(std::vector<int32_t>(32, 3), 4, Sampling{});
+  CHECK(sched.submit(long_job));
+  CHECK(sched.submit(short_job));
+  CHECK(sched.submit(cancel_job));
+  cancel_job->cancel();
+
+  auto collect_all = [](const std::shared_ptr<Job>& j) {
+    std::vector<int32_t> out;
+    for (;;) {
+      auto b = j->take(std::chrono::seconds(5));
+      CHECK(!b.failure.has_value());
+      out.insert(out.end(), b.tokens.begin(), b.tokens.end());
+      if (b.end) break;
+    }
+    return out;
+  };
+
+  const auto short_out = collect_all(short_job);
+  const auto long_out = collect_all(long_job);
+  sched.close();
+
+  CHECK(short_out == (std::vector<int32_t>{201, 202, 203, 204, 205, 206}));
+  CHECK(long_out == (std::vector<int32_t>{101, 102, 103, 104}));
+
+  // Verify SRPT + interleaving: short_job (P2:4/4) and its decode steps ("D:") MUST occur BEFORE
+  // long_job finishes its 8th chunk ("P1:32/32")!
+  std::size_t idx_short_done = std::string::npos;
+  std::size_t idx_first_decode = std::string::npos;
+  std::size_t idx_long_done = std::string::npos;
+  for (std::size_t i = 0; i < gen.event_log.size(); ++i) {
+    if (gen.event_log[i] == "P2:4/4" && idx_short_done == std::string::npos) idx_short_done = i;
+    if (gen.event_log[i].rfind("D:", 0) == 0 && idx_first_decode == std::string::npos) idx_first_decode = i;
+    if (gen.event_log[i] == "P1:32/32" && idx_long_done == std::string::npos) idx_long_done = i;
+  }
+  CHECK(idx_short_done != std::string::npos);
+  CHECK(idx_first_decode != std::string::npos);
+  CHECK(idx_long_done != std::string::npos);
+  CHECK(idx_short_done < idx_long_done);
+  CHECK(idx_first_decode < idx_long_done);
+}
+
 }  // namespace
 
 int main() {
@@ -1247,6 +1395,7 @@ int main() {
   test_philox_sampled_and_cross_gear_controls();
   test_batch_vram_sizing_and_verify_width();
   test_thermal_options_and_env_override();
+  test_chunked_prefill_srpt_interleave_and_cancel();
   std::printf(g_failures ? "FAILED (%d checks)\n" : "batch_scheduler ok\n", g_failures);
   return g_failures ? 1 : 0;
 }

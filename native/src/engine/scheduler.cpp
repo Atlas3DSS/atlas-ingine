@@ -278,8 +278,16 @@ void Scheduler::loop_batched() {
     int generated = 0;
     int max_new_tokens = 0;
   };
+  struct PrefillEntry {
+    std::shared_ptr<Job> job;
+    int slot = -1;
+    int max_new_tokens = 0;
+  };
+  const bool chunked_prefill = generator_.supports_chunked_prefill();
   std::vector<SlotEntry> live;
+  std::vector<PrefillEntry> prefilling;
   live.reserve(std::size_t(max_batch_));
+  prefilling.reserve(std::size_t(max_batch_));
   {
     std::lock_guard lock(mutex_);
     active_.reserve(std::size_t(max_batch_));
@@ -300,8 +308,28 @@ void Scheduler::loop_batched() {
     remove_active_job(e.job);
   };
 
+  auto retire_prefill = [&](PrefillEntry& p) {
+    if (p.slot >= 0) {
+      generator_.release_slot(p.slot);
+      p.slot = -1;
+    }
+    p.job->finish();
+    remove_active_job(p.job);
+  };
+
+  auto log_prefill_done = [&](const Job& job, int slot, const model::GenerateStats& st) {
+    const int recomputed = std::max(0, st.prompt_tokens - std::clamp(st.reused_tokens, 0, st.prompt_tokens));
+    const std::string restored_str = st.restored_bytes ? std::to_string(*st.restored_bytes) : std::string("n/a");
+    server_log().info("{}: slot={} reuse={} reused={} recomputed={} restored_bytes={} prefill={:.3f}s", job.id, slot,
+                      model::to_string(st.reuse), st.reused_tokens, recomputed, restored_str, st.prefill_seconds);
+    if (!job.images.empty()) {
+      server_log().info("{}: images={} image_tokens={} encoded={} vit={:.3f}s", job.id, job.images.size(),
+                        st.image_tokens, st.images_encoded, st.vision_seconds);
+    }
+  };
+
   for (;;) {
-    // 1. Check shutdown & retire any cancelled active slots immediately.
+    // 1. Check shutdown & retire any cancelled active/prefilling slots immediately.
     bool shutting_down = false;
     {
       std::lock_guard lock(mutex_);
@@ -310,6 +338,8 @@ void Scheduler::loop_batched() {
     if (shutting_down) {
       for (auto& e : live) retire(e);
       live.clear();
+      for (auto& p : prefilling) retire_prefill(p);
+      prefilling.clear();
       return;
     }
     for (auto it = live.begin(); it != live.end();) {
@@ -320,9 +350,17 @@ void Scheduler::loop_batched() {
         ++it;
       }
     }
+    for (auto it = prefilling.begin(); it != prefilling.end();) {
+      if (it->job->cancelled()) {
+        retire_prefill(*it);
+        it = prefilling.erase(it);
+      } else {
+        ++it;
+      }
+    }
 
-    // 2. Admit newly arrived waiting jobs into free slots (new requests join mid-generation).
-    while (int(live.size()) < max_batch_) {
+    // 2. Admit newly arrived waiting jobs into free slots (new requests join mid-generation or mid-prefill).
+    while (int(live.size() + prefilling.size()) < max_batch_) {
       std::shared_ptr<Job> candidate;
       bool need_admit_check = false;
       {
@@ -332,7 +370,7 @@ void Scheduler::loop_batched() {
         if (front->cancelled()) {
           candidate = front;
           waiting_.pop_front();
-        } else if (!live.empty()) {
+        } else if (!live.empty() || !prefilling.empty()) {
           candidate = front;
           need_admit_check = true;
         } else {
@@ -377,8 +415,6 @@ void Scheduler::loop_batched() {
               owned = true;
             }
           }
-          // Only fail/finish `candidate` if we still owned it in waiting_; close() or withdraw()
-          // may already have finalized it while can_admit_slot() was running.
           if (owned) {
             candidate->fail(*admit_err);
             candidate->finish();
@@ -410,18 +446,33 @@ void Scheduler::loop_batched() {
           throw std::invalid_argument("prompt of " + std::to_string(n) + " tokens does not fit max_ctx " +
                                       std::to_string(max_len));
         }
+        model::Prompt prompt{job->prompt_ids, job->images, job->root_prefix_tokens, job->cache_namespace,
+                             job->bypass_prefix_cache};
+        if (chunked_prefill) {
+          const int slot = generator_.begin_slot_prefill(prompt, eff_max, job->sampling);
+          if (slot < 0) {
+            std::lock_guard lock(mutex_);
+            auto it = std::find(active_.begin(), active_.end(), job);
+            if (it != active_.end()) active_.erase(it);
+            if (!closed_) waiting_.push_front(std::move(job));
+            else {
+              job->fail("server shutting down");
+              job->finish();
+            }
+            break;
+          }
+          prefilling.push_back(PrefillEntry{std::move(job), slot, eff_max});
+          continue;
+        }
         int32_t first_tok = 0;
         model::GenerateStats st;
-        const int slot = generator_.start_slot(
-            model::Prompt{job->prompt_ids, job->images, job->root_prefix_tokens, job->cache_namespace,
-                          job->bypass_prefix_cache},
-            eff_max, job->sampling, first_tok, st);
+        const int slot = generator_.start_slot(prompt, eff_max, job->sampling, first_tok, st);
         if (slot < 0) {
           // Put back at front of queue; retry after next step frees resources.
           std::lock_guard lock(mutex_);
           auto it = std::find(active_.begin(), active_.end(), job);
           if (it != active_.end()) active_.erase(it);
-          if (!closed_) waiting_.push_front(job);
+          if (!closed_) waiting_.push_front(std::move(job));
           else {
             job->fail("server shutting down");
             job->finish();
@@ -429,25 +480,15 @@ void Scheduler::loop_batched() {
           break;
         }
         struct SlotGuard {
-          model::Generator& gen;
-          int slot;
-          void release() { slot = -1; }
+          model::Generator* gen = nullptr;
+          int slot = -1;
+          void release() noexcept { slot = -1; }
           ~SlotGuard() {
-            if (slot >= 0) gen.release_slot(slot);
+            if (gen && slot >= 0) gen->release_slot(slot);
           }
-        } slot_guard{generator_, slot};
-
+        } slot_guard{&generator_, slot};
         job->set_prefill_stats(st);
-        const int recomputed = std::max(0, st.prompt_tokens - std::clamp(st.reused_tokens, 0, st.prompt_tokens));
-        const std::string restored_str =
-            st.restored_bytes ? std::to_string(*st.restored_bytes) : std::string("n/a");
-        server_log().info("{}: slot={} reuse={} reused={} recomputed={} restored_bytes={} prefill={:.3f}s", job->id,
-                          slot, model::to_string(st.reuse), st.reused_tokens, recomputed, restored_str,
-                          st.prefill_seconds);
-        if (!job->images.empty()) {
-          server_log().info("{}: images={} image_tokens={} encoded={} vit={:.3f}s", job->id, job->images.size(),
-                            st.image_tokens, st.images_encoded, st.vision_seconds);
-        }
+        log_prefill_done(*job, slot, st);
         if (job->cancelled()) {
           job->finish();
           remove_active_job(job);
@@ -474,6 +515,54 @@ void Scheduler::loop_batched() {
       }
     }
 
+    // 2b. Advance ONE prefill chunk on the shortest-remaining prefill slot (SRPT) so cached/short
+    // prompts achieve immediate TTFT without head-of-line blocking behind a long cold prefill.
+    if (chunked_prefill && !prefilling.empty()) {
+      std::size_t best_idx = 0;
+      int best_rem = generator_.slot_prefill_remaining_tokens(prefilling[0].slot);
+      for (std::size_t i = 1; i < prefilling.size(); ++i) {
+        const int rem = generator_.slot_prefill_remaining_tokens(prefilling[i].slot);
+        if (rem < best_rem) {
+          best_rem = rem;
+          best_idx = i;
+        }
+      }
+      PrefillEntry& p = prefilling[best_idx];
+      try {
+        int32_t first_tok = 0;
+        model::GenerateStats st;
+        const bool ready = generator_.step_slot_prefill(p.slot, first_tok, st);
+        if (ready) {
+          PrefillEntry done_entry = std::move(p);
+          prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
+          done_entry.job->set_prefill_stats(st);
+          log_prefill_done(*done_entry.job, done_entry.slot, st);
+          if (done_entry.job->cancelled()) {
+            retire_prefill(done_entry);
+          } else {
+            done_entry.job->push({first_tok});
+            if (stop_ids_.contains(first_tok) || done_entry.max_new_tokens <= 1 || done_entry.job->cancelled()) {
+              retire_prefill(done_entry);
+            } else {
+              live.push_back(
+                  SlotEntry{std::move(done_entry.job), done_entry.slot, first_tok, 1, done_entry.max_new_tokens});
+              done_entry.slot = -1;
+            }
+          }
+        }
+      } catch (const std::exception& e) {
+        server_log().error("chunked prefill failed: {}: {}", type_name(e), e.what());
+        p.job->fail("generation failed: " + type_name(e) + ": " + e.what());
+        retire_prefill(p);
+        prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
+      } catch (...) {
+        server_log().error("chunked prefill failed: unknown exception");
+        p.job->fail("generation failed: unknown exception");
+        retire_prefill(p);
+        prefilling.erase(prefilling.begin() + std::ptrdiff_t(best_idx));
+      }
+    }
+
     // 3. Interleave at most ONE queued zero-KV embedding batch per iteration so active chat slots stay
     // parked untouched in paged KV and always advance at least one batched decode step before another
     // embedding batch runs (prevents starving either chat or embedding traffic).
@@ -494,99 +583,113 @@ void Scheduler::loop_batched() {
       }
     }
 
-    // 4. Sleep if no active sequences and nothing waiting in either queue.
-    if (live.empty()) {
+    // 4. Sleep if no active/prefilling sequences and nothing waiting in either queue.
+    if (live.empty() && prefilling.empty()) {
       std::unique_lock lock(mutex_);
       cv_.wait(lock, [&] { return !waiting_.empty() || !embed_waiting_.empty() || closed_; });
       continue;
     }
 
-    // 5. Execute ONE batched decode (or batched speculative verify) step across all live slots and stream immediately.
-    std::vector<model::BatchSlotStep> inputs(live.size());
-    for (std::size_t i = 0; i < live.size(); ++i) inputs[i] = {live[i].slot, live[i].last_token};
-    const bool use_multi = generator_.supports_batched_spec();
-    std::vector<model::BatchSlotResult> multi_out;
-    std::vector<int32_t> next_tokens;
+    if (live.empty()) continue;
 
-    try {
-      if (use_multi) {
-        multi_out.resize(live.size());
-        generator_.step_slots_multi(inputs, multi_out);
-      } else {
-        next_tokens.assign(live.size(), 0);
-        generator_.step_slots(inputs, next_tokens);
+    // 5. Execute batched decode step(s) across all live slots and stream immediately.
+    // When chunked prefill is running concurrently, interleave up to 4 decode steps per prefill chunk
+    // so live decoding lanes maintain tight ITL without starving long-context prefill progress.
+    const int decode_rounds = prefilling.empty() ? 1 : 4;
+    for (int round = 0; round < decode_rounds && !live.empty(); ++round) {
+      if (round > 0) {
+        bool stop_early = false;
+        {
+          std::lock_guard lock(mutex_);
+          stop_early = closed_ || (!waiting_.empty() && int(live.size() + prefilling.size()) < max_batch_);
+        }
+        if (stop_early) break;
       }
-    } catch (const std::exception& e) {
-      server_log().error("batched step failed: {}: {}", type_name(e), e.what());
-      const std::string msg = "generation failed: " + type_name(e) + ": " + e.what();
-      for (auto& entry : live) {
-        entry.job->fail(msg);
-        retire(entry);
-      }
-      live.clear();
-      continue;
-    } catch (...) {
-      server_log().error("batched step failed: unknown exception");
-      for (auto& entry : live) {
-        entry.job->fail("generation failed: unknown exception");
-        retire(entry);
-      }
-      live.clear();
-      continue;
-    }
+      std::vector<model::BatchSlotStep> inputs(live.size());
+      for (std::size_t i = 0; i < live.size(); ++i) inputs[i] = {live[i].slot, live[i].last_token};
+      const bool use_multi = generator_.supports_batched_spec();
+      std::vector<model::BatchSlotResult> multi_out;
+      std::vector<int32_t> next_tokens;
 
-    std::vector<SlotEntry> kept;
-    kept.reserve(live.size());
-    std::vector<int32_t> emit_buf;
-    emit_buf.reserve(model::BatchSlotResult::kMaxTokens);
-    for (std::size_t i = 0; i < live.size(); ++i) {
-      SlotEntry& e = live[i];
-      if (e.job->cancelled()) {
-        retire(e);
-        continue;
+      try {
+        if (use_multi) {
+          multi_out.resize(live.size());
+          generator_.step_slots_multi(inputs, multi_out);
+        } else {
+          next_tokens.assign(live.size(), 0);
+          generator_.step_slots(inputs, next_tokens);
+        }
+      } catch (const std::exception& e) {
+        server_log().error("batched step failed: {}: {}", type_name(e), e.what());
+        const std::string msg = "generation failed: " + type_name(e) + ": " + e.what();
+        for (auto& entry : live) {
+          entry.job->fail(msg);
+          retire(entry);
+        }
+        live.clear();
+        break;
+      } catch (...) {
+        server_log().error("batched step failed: unknown exception");
+        for (auto& entry : live) {
+          entry.job->fail("generation failed: unknown exception");
+          retire(entry);
+        }
+        live.clear();
+        break;
       }
-      if (use_multi) {
-        const model::BatchSlotResult& res = multi_out[i];
-        emit_buf.clear();
-        bool done = false;
-        for (int k = 0; k < res.count; ++k) {
-          if (e.job->cancelled()) {
-            done = true;
-            break;
+
+      std::vector<SlotEntry> kept;
+      kept.reserve(live.size());
+      std::vector<int32_t> emit_buf;
+      emit_buf.reserve(model::BatchSlotResult::kMaxTokens);
+      for (std::size_t i = 0; i < live.size(); ++i) {
+        SlotEntry& e = live[i];
+        if (e.job->cancelled()) {
+          retire(e);
+          continue;
+        }
+        if (use_multi) {
+          const model::BatchSlotResult& res = multi_out[i];
+          emit_buf.clear();
+          bool done = false;
+          for (int k = 0; k < res.count; ++k) {
+            if (e.job->cancelled()) {
+              done = true;
+              break;
+            }
+            const int32_t tok = res.tokens[k];
+            emit_buf.push_back(tok);
+            ++e.generated;
+            if (stop_ids_.contains(tok) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
+              done = true;
+              break;
+            }
           }
-          const int32_t tok = res.tokens[k];
-          emit_buf.push_back(tok);
+          if (!emit_buf.empty()) {
+            e.job->push(emit_buf);
+            e.last_token = emit_buf.back();
+          }
+          if (done || emit_buf.empty() || e.job->cancelled()) {
+            retire(e);
+          } else {
+            kept.push_back(std::move(e));
+          }
+        } else {
+          const int32_t tok = next_tokens[i];
+          e.job->push({tok});
+          e.last_token = tok;
           ++e.generated;
           if (stop_ids_.contains(tok) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
-            done = true;
-            break;
+            retire(e);
+          } else {
+            kept.push_back(std::move(e));
           }
         }
-        if (!emit_buf.empty()) {
-          e.job->push(emit_buf);
-          e.last_token = emit_buf.back();
-        }
-        if (done || emit_buf.empty() || e.job->cancelled()) {
-          retire(e);
-        } else {
-          kept.push_back(std::move(e));
-        }
-      } else {
-        const int32_t tok = next_tokens[i];
-        e.job->push({tok});
-        e.last_token = tok;
-        ++e.generated;
-        if (stop_ids_.contains(tok) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
-          retire(e);
-        } else {
-          kept.push_back(std::move(e));
-        }
       }
+      live = std::move(kept);
     }
-    live = std::move(kept);
   }
 }
-
 void Scheduler::run(Job& job) {
   if (job.cancelled()) return;
   job.started();

@@ -188,6 +188,22 @@ void test_resolve_qwen38_runtime_options() {
     CHECK(!plan.normalized_options.prefix_cache);
   }
 
+  // Phase 4: max_batch in [1, 32] resolves cleanly with continuous batching enabled.
+  {
+    RuntimeOptions mb_opt;
+    mb_opt.model_dir = nvfp4_dir;
+    mb_opt.max_ctx = 32768;
+    mb_opt.prefill_chunk = 1024;
+    mb_opt.max_batch = 4;
+    const auto mb_plan = resolve_qwen38_runtime_options(mb_opt);
+    CHECK(mb_plan.max_batch == 4);
+    CHECK(mb_plan.normalized_options.max_batch == 4);
+    const auto nvfp4_cfg = ingine::backends::qwen38::Qwen38Config::load(nvfp4_dir / "config.json");
+    const auto mb_caps = ingine::backends::qwen38::qwen38_dense_capabilities(nvfp4_cfg, mb_plan.max_batch);
+    CHECK(mb_caps.supports_continuous_batching);
+    CHECK(mb_caps.max_supported_batch == 4);
+  }
+
   // Every unsupported Inkling flag must fail closed with std::invalid_argument.
   const std::vector<std::function<void(RuntimeOptions&)>> invalid_mutators = {
       [](auto& o) { o.kv_cache_mode = KvCacheMode::LastFull; },
@@ -198,7 +214,8 @@ void test_resolve_qwen38_runtime_options() {
       [](auto& o) { o.park_mb = -2; },
       [](auto& o) { o.vision = true; },
       [](auto& o) { o.spec = true; },
-      [](auto& o) { o.max_batch = 2; },
+      [](auto& o) { o.max_batch = 0; },
+      [](auto& o) { o.max_batch = 33; },
       [](auto& o) { o.kv_fp8 = true; },
       [](auto& o) {
         o.strict_dense = true;

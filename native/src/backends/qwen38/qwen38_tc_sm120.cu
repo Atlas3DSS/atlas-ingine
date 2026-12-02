@@ -283,88 +283,116 @@ __device__ __forceinline__ float decode_e2m1_f32(std::uint8_t nibble) {
 }
 
 __global__ void dequant_fp8_m16n8k32_to_bf16_kernel(const uint4* __restrict__ w_repacked, int n, int k,
-                                                    std::uint16_t* __restrict__ out_bf16, bool aligned8) {
+                                                    std::uint16_t* __restrict__ out_bf16, bool aligned4) {
+  // Stage each warp's [8 rows x 64 K] tile in SMEM so global stores issue coalesced 128-byte rows.
+  __shared__ std::uint16_t smem[8][8][64];
   const int kb_count = k / 64;
-  const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * kb_count * 32;
-  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= total_lanes) return;
-  const int lane = static_cast<int>(i & 31);
-  const std::int64_t blk = i >> 5;
+  const std::int64_t total_blks = static_cast<std::int64_t>(n / 8) * kb_count;
+  const int warp_id = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const std::int64_t blk = static_cast<std::int64_t>(blockIdx.x) * 8 + warp_id;
+  if (blk >= total_blks) return;
+
   const int kb = static_cast<int>(blk % kb_count);
   const int nw = static_cast<int>(blk / kb_count);
   const int g = lane >> 2;
   const int t = lane & 3;
-  const int row = nw * 8 + g;
-  const uint4 w = w_repacked[i];
-  std::uint16_t* drow = out_bf16 + static_cast<std::size_t>(row) * static_cast<std::size_t>(k) +
-                        static_cast<std::size_t>(kb) * 64;
+  const uint4 w = w_repacked[blk * 32 + lane];
 
-  auto store4 = [&](std::uint16_t* dst, std::uint32_t p) {
-    const std::uint16_t h0 = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>(p & 0xffu)));
-    const std::uint16_t h1 = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 8) & 0xffu)));
-    const std::uint16_t h2 = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 16) & 0xffu)));
-    const std::uint16_t h3 = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 24) & 0xffu)));
+  std::uint16_t* srow = smem[warp_id][g];
+  auto put4 = [&](int off, std::uint32_t p) {
+    srow[off + 0] = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>(p & 0xffu)));
+    srow[off + 1] = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 8) & 0xffu)));
+    srow[off + 2] = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 16) & 0xffu)));
+    srow[off + 3] = f32_to_bf16_rn_bits(decode_e4m3fn_f32(static_cast<std::uint8_t>((p >> 24) & 0xffu)));
+  };
+  put4(4 * t, w.x);
+  put4(16 + 4 * t, w.y);
+  put4(32 + 4 * t, w.z);
+  put4(48 + 4 * t, w.w);
+  __syncwarp();
+
+  const std::size_t col_base = static_cast<std::size_t>(kb) * 64u;
+  const int c2 = 2 * lane;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    std::uint16_t* dst =
+        out_bf16 + static_cast<std::size_t>(nw * 8 + r) * static_cast<std::size_t>(k) + col_base + c2;
+    const std::uint16_t h0 = smem[warp_id][r][c2 + 0];
+    const std::uint16_t h1 = smem[warp_id][r][c2 + 1];
+    if (aligned4) {
+      *reinterpret_cast<std::uint32_t*>(dst) =
+          static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16);
+    } else {
+      dst[0] = h0;
+      dst[1] = h1;
+    }
+  }
+}
+
+__global__ void dequant_nvfp4_m16n8k16_to_bf16_kernel(const uint4* __restrict__ w_repacked,
+                                                      const uint2* __restrict__ s_repacked, int n, int k,
+                                                      std::uint16_t* __restrict__ out_bf16, bool aligned8) {
+  // Stage each warp's [8 rows x 128 K] tile in SMEM so global stores issue coalesced 256-byte rows.
+  __shared__ std::uint16_t smem[8][8][128];
+  const int kb_count = k / 128;
+  const std::int64_t total_blks = static_cast<std::int64_t>(n / 8) * kb_count;
+  const int warp_id = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const std::int64_t blk = static_cast<std::int64_t>(blockIdx.x) * 8 + warp_id;
+  if (blk >= total_blks) return;
+
+  const int kb = static_cast<int>(blk % kb_count);
+  const int nw = static_cast<int>(blk / kb_count);
+  const int g = lane >> 2;
+  const int t = lane & 3;
+  const uint4 w = w_repacked[blk * 32 + lane];
+  const uint2 sc = s_repacked[blk * 8 + g];
+
+  std::uint16_t* srow = smem[warp_id][g];
+  auto put_pair = [&](int off, std::uint8_t byte, float scale) {
+    srow[off + 0] = f32_to_bf16_rn_bits(decode_e2m1_f32(byte & 0x0fu) * scale);
+    srow[off + 1] = f32_to_bf16_rn_bits(decode_e2m1_f32((byte >> 4) & 0x0fu) * scale);
+  };
+  auto put_two_steps = [&](int s0, std::uint32_t word, std::uint8_t sc_b0, std::uint8_t sc_b1) {
+    const float fsc0 = decode_e4m3fn_f32(sc_b0);
+    const float fsc1 = decode_e4m3fn_f32(sc_b1);
+    const int o0 = 16 * s0;
+    const int o1 = 16 * (s0 + 1);
+    put_pair(o0 + 2 * t, static_cast<std::uint8_t>(word & 0xffu), fsc0);
+    put_pair(o0 + 8 + 2 * t, static_cast<std::uint8_t>((word >> 8) & 0xffu), fsc0);
+    put_pair(o1 + 2 * t, static_cast<std::uint8_t>((word >> 16) & 0xffu), fsc1);
+    put_pair(o1 + 8 + 2 * t, static_cast<std::uint8_t>((word >> 24) & 0xffu), fsc1);
+  };
+  put_two_steps(0, w.x, static_cast<std::uint8_t>(sc.x & 0xffu), static_cast<std::uint8_t>((sc.x >> 8) & 0xffu));
+  put_two_steps(2, w.y, static_cast<std::uint8_t>((sc.x >> 16) & 0xffu),
+                static_cast<std::uint8_t>((sc.x >> 24) & 0xffu));
+  put_two_steps(4, w.z, static_cast<std::uint8_t>(sc.y & 0xffu), static_cast<std::uint8_t>((sc.y >> 8) & 0xffu));
+  put_two_steps(6, w.w, static_cast<std::uint8_t>((sc.y >> 16) & 0xffu),
+                static_cast<std::uint8_t>((sc.y >> 24) & 0xffu));
+  __syncwarp();
+
+  const std::size_t col_base = static_cast<std::size_t>(kb) * 128u;
+  const int c4 = 4 * lane;
+#pragma unroll
+  for (int r = 0; r < 8; ++r) {
+    std::uint16_t* dst =
+        out_bf16 + static_cast<std::size_t>(nw * 8 + r) * static_cast<std::size_t>(k) + col_base + c4;
+    const std::uint16_t h0 = smem[warp_id][r][c4 + 0];
+    const std::uint16_t h1 = smem[warp_id][r][c4 + 1];
+    const std::uint16_t h2 = smem[warp_id][r][c4 + 2];
+    const std::uint16_t h3 = smem[warp_id][r][c4 + 3];
     if (aligned8) {
-      *reinterpret_cast<uint2*>(dst) = make_uint2(static_cast<unsigned int>(h0) | (static_cast<unsigned int>(h1) << 16),
-                                                  static_cast<unsigned int>(h2) | (static_cast<unsigned int>(h3) << 16));
+      *reinterpret_cast<uint2*>(dst) =
+          make_uint2(static_cast<unsigned int>(h0) | (static_cast<unsigned int>(h1) << 16),
+                     static_cast<unsigned int>(h2) | (static_cast<unsigned int>(h3) << 16));
     } else {
       dst[0] = h0;
       dst[1] = h1;
       dst[2] = h2;
       dst[3] = h3;
     }
-  };
-  store4(drow + 4 * t, w.x);
-  store4(drow + 16 + 4 * t, w.y);
-  store4(drow + 32 + 4 * t, w.z);
-  store4(drow + 48 + 4 * t, w.w);
-}
-
-__global__ void dequant_nvfp4_m16n8k16_to_bf16_kernel(const uint4* __restrict__ w_repacked,
-                                                      const uint2* __restrict__ s_repacked, int n, int k,
-                                                      std::uint16_t* __restrict__ out_bf16, bool aligned4) {
-  const int kb_count = k / 128;
-  const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * kb_count * 32;
-  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= total_lanes) return;
-  const int lane = static_cast<int>(i & 31);
-  const std::int64_t blk = i >> 5;
-  const int kb = static_cast<int>(blk % kb_count);
-  const int nw = static_cast<int>(blk / kb_count);
-  const int g = lane >> 2;
-  const int t = lane & 3;
-  const int row = nw * 8 + g;
-  const uint4 w = w_repacked[i];
-  const uint2 sc = s_repacked[blk * 8 + g];
-  std::uint16_t* drow = out_bf16 + static_cast<std::size_t>(row) * static_cast<std::size_t>(k) +
-                        static_cast<std::size_t>(kb) * 128;
-
-  auto store_pair = [&](std::uint16_t* dst, std::uint8_t byte, float scale) {
-    const std::uint16_t h0 = f32_to_bf16_rn_bits(decode_e2m1_f32(byte & 0x0fu) * scale);
-    const std::uint16_t h1 = f32_to_bf16_rn_bits(decode_e2m1_f32((byte >> 4) & 0x0fu) * scale);
-    if (aligned4) {
-      *reinterpret_cast<std::uint32_t*>(dst) = static_cast<std::uint32_t>(h0) | (static_cast<std::uint32_t>(h1) << 16);
-    } else {
-      dst[0] = h0;
-      dst[1] = h1;
-    }
-  };
-  auto store_two_steps = [&](int s0, std::uint32_t word, std::uint8_t sc_b0, std::uint8_t sc_b1) {
-    const float fsc0 = decode_e4m3fn_f32(sc_b0);
-    const float fsc1 = decode_e4m3fn_f32(sc_b1);
-    std::uint16_t* d0 = drow + 16 * s0;
-    std::uint16_t* d1 = drow + 16 * (s0 + 1);
-    store_pair(d0 + 2 * t, static_cast<std::uint8_t>(word & 0xffu), fsc0);
-    store_pair(d0 + 8 + 2 * t, static_cast<std::uint8_t>((word >> 8) & 0xffu), fsc0);
-    store_pair(d1 + 2 * t, static_cast<std::uint8_t>((word >> 16) & 0xffu), fsc1);
-    store_pair(d1 + 8 + 2 * t, static_cast<std::uint8_t>((word >> 24) & 0xffu), fsc1);
-  };
-  store_two_steps(0, w.x, static_cast<std::uint8_t>(sc.x & 0xffu), static_cast<std::uint8_t>((sc.x >> 8) & 0xffu));
-  store_two_steps(2, w.y, static_cast<std::uint8_t>((sc.x >> 16) & 0xffu),
-                  static_cast<std::uint8_t>((sc.x >> 24) & 0xffu));
-  store_two_steps(4, w.z, static_cast<std::uint8_t>(sc.y & 0xffu), static_cast<std::uint8_t>((sc.y >> 8) & 0xffu));
-  store_two_steps(6, w.w, static_cast<std::uint8_t>((sc.y >> 16) & 0xffu),
-                  static_cast<std::uint8_t>((sc.y >> 24) & 0xffu));
+  }
 }
 
 // ---- Fixed-order __fadd_rn split-K epilogue kernel ---------------------------------------------------------
@@ -909,10 +937,10 @@ void qwen38_tc_sm120_dequant_fp8_to_bf16(const std::uint8_t* w_repacked, int n, 
   if (!w_repacked || !out_bf16 || n <= 0 || k <= 0 || (n % 8) != 0 || (k % 64) != 0) {
     throw std::invalid_argument("qwen38_tc_sm120_dequant_fp8_to_bf16 invalid args");
   }
-  const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * (k / 64) * 32;
-  const bool aligned8 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 7u) == 0u);
-  tc_sm120_detail::dequant_fp8_m16n8k32_to_bf16_kernel<<<static_cast<int>((total_lanes + 255) / 256), 256, 0, stream>>>(
-      reinterpret_cast<const uint4*>(w_repacked), n, k, reinterpret_cast<std::uint16_t*>(out_bf16), aligned8);
+  const std::int64_t total_blks = static_cast<std::int64_t>(n / 8) * (k / 64);
+  const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 3u) == 0u);
+  tc_sm120_detail::dequant_fp8_m16n8k32_to_bf16_kernel<<<static_cast<int>((total_blks + 7) / 8), 256, 0, stream>>>(
+      reinterpret_cast<const uint4*>(w_repacked), n, k, reinterpret_cast<std::uint16_t*>(out_bf16), aligned4);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -921,12 +949,11 @@ void qwen38_tc_sm120_dequant_nvfp4_to_bf16(const std::uint8_t* w_repacked, const
   if (!w_repacked || !s_repacked || !out_bf16 || n <= 0 || k <= 0 || (n % 8) != 0 || (k % 128) != 0) {
     throw std::invalid_argument("qwen38_tc_sm120_dequant_nvfp4_to_bf16 invalid args");
   }
-  const std::int64_t total_lanes = static_cast<std::int64_t>(n / 8) * (k / 128) * 32;
-  const bool aligned4 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 3u) == 0u);
-  tc_sm120_detail::dequant_nvfp4_m16n8k16_to_bf16_kernel<<<static_cast<int>((total_lanes + 255) / 256), 256, 0,
-                                                           stream>>>(
+  const std::int64_t total_blks = static_cast<std::int64_t>(n / 8) * (k / 128);
+  const bool aligned8 = ((reinterpret_cast<std::uintptr_t>(out_bf16) & 7u) == 0u);
+  tc_sm120_detail::dequant_nvfp4_m16n8k16_to_bf16_kernel<<<static_cast<int>((total_blks + 7) / 8), 256, 0, stream>>>(
       reinterpret_cast<const uint4*>(w_repacked), reinterpret_cast<const uint2*>(s_repacked), n, k,
-      reinterpret_cast<std::uint16_t*>(out_bf16), aligned4);
+      reinterpret_cast<std::uint16_t*>(out_bf16), aligned8);
   CUDA_CHECK(cudaGetLastError());
 }
 

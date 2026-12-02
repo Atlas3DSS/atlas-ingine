@@ -18,12 +18,14 @@ inline constexpr int kQwen38ThermalMaxCtx = 5242880;
 inline constexpr int kQwen38DefaultThermalVramMax = 24576;
 inline constexpr int kQwen38DefaultThermalVramTarget = 16384;
 inline constexpr int kQwen38DefaultThermalQTail = 24;
+inline constexpr int kQwen38MaxSupportedBatch = 32;
 
 struct Qwen38RuntimeDispatchPlan {
   ingine::model::RuntimeOptions normalized_options;
   int max_ctx = 32768;             // logical max context (up to 5,242,880 in Thermal KV mode)
   int phys_max_ctx = 32768;        // physical VRAM KV slot allocation
   int prefill_chunk = 1024;
+  int max_batch = 1;
   bool verify_pins = true;
   bool use_calibrated_fp8 = true;
   bool prefix_cache = true;
@@ -44,7 +46,8 @@ struct Qwen38RuntimeDispatchPlan {
 bool qwen38_should_enable_thermal(const Qwen38Config& config, const ingine::model::RuntimeOptions& options) noexcept;
 
 // Returns Phase 2 capabilities for the Qwen3.8 text worker.
-ingine::model::BackendCapabilities qwen38_dense_capabilities(const Qwen38Config& config, int max_supported_batch = 1);
+ingine::model::BackendCapabilities qwen38_dense_capabilities(const Qwen38Config& config,
+                                                             int max_supported_batch = kQwen38MaxSupportedBatch);
 
 // Builds an exact BackendStateIdentity for Qwen3.8 state (GDN recurrent+conv + partial-RoPE full-attn KV).
 ingine::model::BackendStateIdentity make_qwen38_state_identity(const Qwen38Manifest& manifest,
