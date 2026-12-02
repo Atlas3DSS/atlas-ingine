@@ -157,6 +157,8 @@ std::string infer_deepseek_weight_precision(const GgufPack& pack) {
   bool has_iq3_or_iq2s = false;
   bool has_iq4_nl = false;
   bool has_mxfp4 = false;
+  bool has_nvfp4 = false;
+  bool has_hf_fp8 = false;
   bool has_q8_0 = false;
   for (const auto& t : pack.tensors) {
     if (t.name.find("_exps.") != std::string::npos) {
@@ -165,15 +167,20 @@ std::string infer_deepseek_weight_precision(const GgufPack& pack) {
         has_iq3_or_iq2s = true;
       } else if (t.type == GgmlType::MXFP4) {
         has_mxfp4 = true;
+      } else if (t.type == GgmlType::HF_NVFP4_G16) {
+        has_nvfp4 = true;
       }
     }
     if (t.type == GgmlType::IQ4_NL) has_iq4_nl = true;
     if (t.type == GgmlType::Q8_0) has_q8_0 = true;
+    if (t.type == GgmlType::HF_FP8_E4M3_UE8M0) has_hf_fp8 = true;
   }
 
   if (pack.config.schema_kind == GgufSchemaKind::SchemaB_Ple || has_iq3_or_iq2s || has_iq4_nl) {
     return "mix_iq4nl_ple_mxfp4_iq3_iq2s";
   }
+  if (has_nvfp4 && has_hf_fp8) return "hf_fp8_nvfp4_mxfp4_engram";
+  if (has_mxfp4 && has_hf_fp8) return "hf_fp8_mxfp4_fp8_engram";
   if (has_iq2_xxs) return "iq2_xxs_experts_q8_engram_q8_dense";
   if (has_mxfp4 && has_q8_0) return "mxfp4_experts_q8_engram_q8_dense";
   if (has_mxfp4) return "mxfp4_experts";
@@ -234,11 +241,16 @@ ingine::model::BackendCapabilities deepseek_capabilities(const DeepSeekV41Config
   caps.supports_logit_capture = true;
   caps.supports_mtp = false;
   caps.supported_gears = {"moe_tiered_v1"};
-  caps.supported_kv_cache_modes = {"csa_window128_bf16"};
+  caps.supported_kv_cache_modes = {"csa_window128_bf16", "csa_window128_thermal_q4"};
   if (config.schema_kind == GgufSchemaKind::SchemaB_Ple) {
     caps.supported_quant_layouts = {"mix_iq4nl_ple_mxfp4_iq3_iq2s"};
   } else {
-    caps.supported_quant_layouts = {"mxfp4_experts_q8_engram_q8_dense", "iq2_xxs_experts_q8_engram_q8_dense"};
+    caps.supported_quant_layouts = {
+        "mxfp4_experts_q8_engram_q8_dense",
+        "iq2_xxs_experts_q8_engram_q8_dense",
+        "hf_fp8_nvfp4_mxfp4_engram",
+        "hf_fp8_mxfp4_fp8_engram",
+    };
   }
   if (config.image_token_id >= 0) {
     caps.media_token_ids = {config.image_token_id};
@@ -249,14 +261,15 @@ ingine::model::BackendCapabilities deepseek_capabilities(const DeepSeekV41Config
 }
 
 void validate_deepseek_runtime_options(const DeepSeekV41Config& config,
-                                       const ingine::model::RuntimeOptions& options) {
-  const auto caps = deepseek_capabilities(config);
+                                       const ingine::model::RuntimeOptions& options,
+                                       int max_supported_batch) {
+  const auto caps = deepseek_capabilities(config, max_supported_batch);
   ingine::model::validate_runtime_options_against_capabilities(caps, options);
 
   if (options.kv_fp8) {
     throw std::invalid_argument("deepseek-v41-flash does not support kv_fp8");
   }
-  if (options.kv_q4) {
+  if (options.kv_q4 && max_supported_batch <= 1) {
     throw std::invalid_argument("deepseek-v41-flash does not support kv_q4");
   }
   if (options.kv_paged) {
@@ -265,8 +278,19 @@ void validate_deepseek_runtime_options(const DeepSeekV41Config& config,
   if (options.kv_vram_mb != 0 || !options.kv_swap_dir.empty()) {
     throw std::invalid_argument("deepseek-v41-flash does not support generic kv_vram_mb or kv_swap_dir options");
   }
-  if (options.park_mb > 0) {
+  if (options.park_mb > 0 && max_supported_batch <= 1) {
     throw std::invalid_argument("deepseek-v41-flash does not support conversation parking yet");
+  }
+  if (options.elastic_vram_max_tokens < 0 || options.elastic_vram_target_tokens < 0) {
+    throw std::invalid_argument("deepseek-v41-flash elastic_vram_max_tokens/target_tokens must be >= 0");
+  }
+  if (options.elastic_vram_max_tokens > 0 && options.elastic_vram_target_tokens > 0 &&
+      options.elastic_vram_target_tokens >= options.elastic_vram_max_tokens) {
+    throw std::invalid_argument("deepseek-v41-flash elastic_vram_target_tokens must be < elastic_vram_max_tokens");
+  }
+  if (options.strict_dense && (options.elastic_vram_max_tokens > 0 || options.elastic_vram_target_tokens > 0 ||
+                               options.elastic_ram_q4_cap_gib > 0 || !options.elastic_nvme_spill_file.empty())) {
+    throw std::invalid_argument("deepseek-v41-flash --strict-dense cannot be combined with Thermal KV window/spill options");
   }
   if (options.max_kv_tokens != 0) {
     throw std::invalid_argument("deepseek-v41-flash does not support max_kv_tokens shared pool");
@@ -286,8 +310,11 @@ ingine::model::CheckpointIdentity make_deepseek_checkpoint_identity(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile) {
   ingine::model::CheckpointIdentity cid;
-  cid.format = pack.shards.empty() ? ingine::model::CheckpointFormat::Unknown
-                                   : ingine::model::CheckpointFormat::Gguf;
+  cid.format = pack.shards.empty()
+                   ? ingine::model::CheckpointFormat::Unknown
+                   : ((pack.source_format == PackSourceFormat::Safetensors)
+                          ? ingine::model::CheckpointFormat::Safetensors
+                          : ingine::model::CheckpointFormat::Gguf);
   cid.schema_variant = deepseek_schema_variant_name(pack.config.schema_kind);
   cid.model_id = profile.model_id;
   if (cid.model_id.empty()) {
@@ -354,9 +381,10 @@ ingine::model::CheckpointIdentity make_deepseek_checkpoint_identity(
 ingine::model::BackendStateIdentity make_deepseek_state_identity(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile,
-    const ingine::model::RuntimeOptions& options) {
-  validate_deepseek_runtime_options(pack.config, options);
-  const auto caps = deepseek_capabilities(pack.config);
+    const ingine::model::RuntimeOptions& options,
+    int max_supported_batch) {
+  validate_deepseek_runtime_options(pack.config, options, max_supported_batch);
+  const auto caps = deepseek_capabilities(pack.config, max_supported_batch);
   if (!contains_string(caps.supported_gears, profile.gear)) {
     throw std::invalid_argument("deepseek-v41-flash unsupported gear: '" + profile.gear + "'");
   }
@@ -411,8 +439,9 @@ ingine::model::BackendStateIdentity make_deepseek_state_identity(
 ingine::model::WorkerProfile make_deepseek_worker_profile(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile,
-    const ingine::model::RuntimeOptions& options) {
-  const auto id = make_deepseek_state_identity(pack, profile, options);
+    const ingine::model::RuntimeOptions& options,
+    int max_supported_batch) {
+  const auto id = make_deepseek_state_identity(pack, profile, options, max_supported_batch);
   ingine::model::WorkerProfile wp;
   wp.family = ingine::model::ModelFamily::DeepSeekV4;
   wp.model_id = id.checkpoint.model_id;
@@ -422,7 +451,7 @@ ingine::model::WorkerProfile make_deepseek_worker_profile(
   wp.chat_template_family = "deepseek_v41_dsml";
   wp.max_ctx = options.max_ctx;
   wp.max_batch = std::max(1, options.max_batch);
-  wp.capabilities = deepseek_capabilities(pack.config, options.max_batch);
+  wp.capabilities = deepseek_capabilities(pack.config, std::max(max_supported_batch, options.max_batch));
   wp.state_identity = id;
   return wp;
 }
@@ -431,14 +460,15 @@ ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile,
     int max_ctx,
-    int max_batch) {
+    int max_batch,
+    int max_supported_batch) {
   ingine::model::AdmissionEstimate est;
   if (max_ctx <= 0 || max_batch <= 0) {
     est.fits_current_budget = false;
     est.reason = "max_ctx and max_batch must be positive";
     return est;
   }
-  const auto caps = deepseek_capabilities(pack.config);
+  const auto caps = deepseek_capabilities(pack.config, max_supported_batch);
   const DeepSeekResidencyReport drep =
       estimate_residency(pack, profile.vram_budget_bytes, profile.kv_workspace_reserve_bytes);
   est.required_device_bytes = drep.vram_fixed_dense.bytes + drep.vram_hot_routed_experts.bytes +

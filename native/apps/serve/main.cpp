@@ -734,8 +734,8 @@ int main(int argc, char** argv) {
       if (spec) {
         throw std::invalid_argument("deepseek-v41 Phase 2 host/serve bridge does not support --spec");
       }
-      if (max_batch > 1) {
-        throw std::invalid_argument("deepseek-v41 requires --max-batch 1");
+      if (max_batch > 16) {
+        throw std::invalid_argument("deepseek-v41 supports --max-batch 1..16");
       }
       if (!ablation.empty() || personas != nullptr || persona_probe_mode || !refusal_map.empty()) {
         throw std::invalid_argument("deepseek-v41 does not support Inkling ablation/persona hooks");

@@ -104,6 +104,37 @@ void dequant_iq2_s_block(const uint8_t* block82, float out256[256]);
 void dequant_iq3_xxs_block(const uint8_t* block98, float out256[256]);
 void dequant_iq3_s_block(const uint8_t* block110, float out256[256]);
 
+// Exact HF Safetensors FP8 E4M3FN / UE8M0 / FP4 E2M1 / NVFP4 (group=16) helpers (#2106).
+float decode_fp8_e4m3fn(uint8_t b);
+uint8_t encode_fp8_e4m3fn(float x);
+float decode_fp4_e2m1(uint8_t nib);
+float e8m0_to_fp32_host(uint8_t x);
+
+// Packs one HF MXFP4 row (consecutive nibbles in `hf_qs[n_elems/2]`, E8M0 in `hf_scales[n_elems/32]`)
+// into GGML MXFP4 split-half blocks (`17 * (n_elems / 32)` bytes).
+bool pack_hf_mxfp4_row_to_ggml(const uint8_t* hf_qs,
+                               const uint8_t* hf_scales,
+                               int64_t n_elems,
+                               uint8_t* dst_ggml_row);
+
+// Packs one HF FP8 E4M3FN row (`n_elems` bytes) + E8M0 scales (`n_elems / 32` bytes)
+// into GgmlType::HF_FP8_E4M3_UE8M0 (`33 * (n_elems / 32)` bytes).
+bool pack_hf_fp8_row_to_ggml(const uint8_t* hf_fp8_row,
+                             const uint8_t* hf_e8m0_scales,
+                             int64_t n_elems,
+                             uint8_t* dst_row);
+
+// Packs one HF NVFP4 row (consecutive nibbles `hf_qs[n_elems/2]`, E4M3FN scales `hf_e4m3_scales[n_elems/16]`,
+// tensor F32 `weight_scale_2`) into GgmlType::HF_NVFP4_G16 (`4 + 9 * (n_elems / 16)` bytes).
+bool pack_hf_nvfp4_g16_row_to_ggml(const uint8_t* hf_qs,
+                                   const uint8_t* hf_e4m3_scales,
+                                   float weight_scale_2,
+                                   int64_t n_elems,
+                                   uint8_t* dst_row);
+
+void dequant_hf_fp8_e4m3_ue8m0_block(const uint8_t* block33, float out32[32]);
+bool dequant_hf_nvfp4_g16_row(const uint8_t* raw_row, int64_t n_elems, float* out);
+
 // Decodes `n_elems` elements of a single contiguous GGML row (`ggml_type` matches GgmlType).
 // Returns false on unsupported type or non-divisible block size or negative element count.
 bool dequant_ggml_row(uint32_t ggml_type,

@@ -1375,6 +1375,8 @@ const GgmlTypeTraits* ggml_type_traits(GgmlType t) {
       {GgmlType::TQ2_0, "TQ2_0", 256, 66},  {GgmlType::MXFP4, "MXFP4", 32, 17},
       {GgmlType::NVFP4, "NVFP4", 64, 36},   {GgmlType::Q1_0, "Q1_0", 128, 18},
       {GgmlType::Q2_0, "Q2_0", 64, 18},
+      {GgmlType::HF_FP8_E4M3_UE8M0, "HF_FP8_E4M3_UE8M0", 32, 33},
+      {GgmlType::HF_NVFP4_G16, "HF_NVFP4_G16", 16, 9},
   };
   for (const auto& entry : kTable) {
     if (entry.type == t) return &entry;
@@ -1390,7 +1392,11 @@ uint64_t compute_tensor_bytes(GgmlType t, const std::vector<uint64_t>& dims, boo
   }
   __uint128_t rows = 1;
   for (size_t i = 1; i < dims.size(); ++i) rows *= dims[i];
-  __uint128_t bytes = (static_cast<__uint128_t>(dims[0]) / tr->block_size) * tr->type_size * rows;
+  __uint128_t row_bytes = (static_cast<__uint128_t>(dims[0]) / tr->block_size) * tr->type_size;
+  if (t == GgmlType::HF_NVFP4_G16) {
+    row_bytes += 4U;  // 4-byte little-endian F32 weight_scale_2 prefix per row
+  }
+  __uint128_t bytes = row_bytes * rows;
   if (bytes > std::numeric_limits<uint64_t>::max()) {
     if (ok) *ok = false;
     return 0;
@@ -1735,6 +1741,10 @@ std::string compute_weight_manifest_sha256(const GgufPack& pack) {
   });
 
   Sha256Ctx ctx;
+  if (pack.source_format != PackSourceFormat::Gguf) {
+    const uint32_t sf = static_cast<uint32_t>(pack.source_format);
+    sha_mix_pod(&ctx, sf);
+  }
   sha_mix_str(&ctx, pack.config.architecture);
   const uint32_t sk = static_cast<uint32_t>(pack.config.schema_kind);
   const uint32_t vr = static_cast<uint32_t>(pack.config.variant);
