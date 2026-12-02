@@ -30,7 +30,7 @@
 #include "model/runtime.h"
 #include "model/thermal_kv_1021.h"
 
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <cmath>
 #include <cstdint>

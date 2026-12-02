@@ -21,8 +21,8 @@
 #include "model/weights_gguf.h"
 #include "text/chat.h"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "core/act.h"
+#include "core/gpu_compat.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -67,29 +67,11 @@ void check(bool cond, const char* msg) {
   }
 }
 
-float round_act_f32(float v) {
-#if INGINE_ACT_FP16
-  return __half2float(__float2half_rn(v));
-#else
-  return __bfloat162float(__float2bfloat16_rn(v));
-#endif
-}
+float round_act_f32(float v) { return ingine::act::host_round(v); }
 
-ActT from_f32(float v) {
-#if INGINE_ACT_FP16
-  return __float2half_rn(v);
-#else
-  return __float2bfloat16_rn(v);
-#endif
-}
+ActT from_f32(float v) { return ingine::act::host_from_float(v); }
 
-float to_f32(ActT v) {
-#if INGINE_ACT_FP16
-  return __half2float(v);
-#else
-  return __bfloat162float(v);
-#endif
-}
+float to_f32(ActT v) { return ingine::act::host_to_float(v); }
 
 float e4m3_to_f32(uint8_t b) {
   const int e = (b >> 3) & 15;

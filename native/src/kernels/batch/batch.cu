@@ -4,10 +4,8 @@
 
 #include "core/act.h"
 #include "core/device.h"
+#include "core/gpu_compat.h"
 #include "kernels/common/l2.cuh"
-
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -108,7 +106,7 @@ __device__ __forceinline__ float clip_factor(float ss, float t) {
 }
 
 __device__ __forceinline__ float2 e4m3x2_f2(uint32_t pair) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 890
   return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3)));
 #else
   auto dec = [](uint32_t b) -> float {
@@ -167,20 +165,25 @@ __device__ __forceinline__ uint32_t fp4x4_to_fp8x4(uint32_t h) {
          (pack_e4m3x2(e2m1_val((h >> 8) & 15u), e2m1_val((h >> 12) & 15u)) << 16);
 }
 __device__ __forceinline__ uint32_t ld_kv4(const void* ptr) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
   uint32_t v;
   asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
   return v;
+#else
+  return *static_cast<const uint32_t*>(ptr);
+#endif
 }
 
 __device__ __forceinline__ float e4m3r(float x) {
-  return __half2float(__half(__nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
+  return ingine::gpu::e4m3fn_to_float(ingine::gpu::float_to_e4m3fn_sat(x));
 }
 
 __device__ __forceinline__ uint32_t pack_e4m3x2(float a, float b) {
-  return __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
+  return ingine::gpu::float2_to_e4m3fnx2_sat(a, b);
 }
 
 __device__ __forceinline__ uint4 ld_kv(const void* ptr, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
   uint4 v;
   if constexpr (l2::hinted<KV_L2>)
     asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
@@ -193,9 +196,14 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, std::uint64_t pol) {
                  : "l"(ptr)
                  : "memory");
   return v;
+#else
+  static_cast<void>(pol);
+  return *static_cast<const uint4*>(ptr);
+#endif
 }
 
 __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
   uint2 v;
   if constexpr (l2::hinted<KV_L2>)
     asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
@@ -205,6 +213,10 @@ __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
   else
     asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
   return v;
+#else
+  static_cast<void>(pol);
+  return *static_cast<const uint2*>(ptr);
+#endif
 }
 
 template <bool PROJ_FP32>
@@ -291,7 +303,7 @@ template <bool FULL, int KVF, bool PROJ_FP32, bool SPLIT>
 __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKernelParams p) {
   constexpr bool F8 = KVF != 0, V4 = KVF == 2;  // KVF: 0 act, 1 FP8 K + V, 2 FP8 K + FP4 V (v_pool: E2M1 nibbles)
   static_assert(FULL || !F8, "FP8 caches are full-layer only");
-  using CT = std::conditional_t<F8, __nv_fp8_storage_t, ActT>;
+  using CT = std::conditional_t<F8, uint8_t, ActT>;
   using KV = std::conditional_t<F8, uint2, uint4>;
 
   const int rank = blockIdx.x;
@@ -745,7 +757,7 @@ template <bool FULL, int KVF, bool PROJ_FP32>
 __global__ void __launch_bounds__(NT) batched_attn_reduce_kernel(const BatchedAttnKernelParams p) {
   constexpr bool F8 = KVF != 0, V4 = KVF == 2;
   static_assert(FULL || !F8, "FP8 caches are full-layer only");
-  using CT = std::conditional_t<F8, __nv_fp8_storage_t, ActT>;
+  using CT = std::conditional_t<F8, uint8_t, ActT>;
 
   const int g = blockIdx.y;
   const int b = blockIdx.z;
@@ -1038,7 +1050,7 @@ __global__ void batched_head_softcap_kernel(const ActT* __restrict__ in, int B, 
   out[std::size_t(b) * total_V + v_offset + v] = 30.f * tanhf(x * (1.f / 30.f));
 }
 
-__global__ void dequant_e4m3_unscaled_kernel(const __nv_fp8_storage_t* __restrict__ q, long long total16,
+__global__ void dequant_e4m3_unscaled_kernel(const std::uint8_t* __restrict__ q, long long total16,
                                              ActT* __restrict__ out) {
   const long long i = blockIdx.x * static_cast<long long>(blockDim.x) + threadIdx.x;
   if (i >= total16) return;
@@ -1380,8 +1392,15 @@ __global__ void __launch_bounds__(128) p2p_allreduce2_kernel(float4* __restrict_
   if (threadIdx.x == 0) {
     const unsigned seq = my_seq[b] + 1u;
     my_seq[b] = seq;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __hip_atomic_store(peer_flag + b, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    while (int(__hip_atomic_load(my_flag + b, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - seq) < 0) {
+      __builtin_amdgcn_s_sleep(1);
+    }
+#else
     *reinterpret_cast<volatile unsigned*>(peer_flag + b) = seq;
     while (int(*reinterpret_cast<volatile unsigned*>(my_flag + b) - seq) < 0) __nanosleep(32);
+#endif
     __threadfence();
   }
   __syncthreads();
@@ -1660,7 +1679,7 @@ void dequant_e4m3_unscaled(const void* q, int rows, int K, ActT* out, cudaStream
   const long long total16 = static_cast<long long>(rows) * K / 16;
   if (total16 > 0) {
     dequant_e4m3_unscaled_kernel<<<static_cast<unsigned>((total16 + 255) / 256), 256, 0, stream>>>(
-        static_cast<const __nv_fp8_storage_t*>(q), total16, out);
+        static_cast<const std::uint8_t*>(q), total16, out);
     CUDA_CHECK(cudaGetLastError());
   }
 }
@@ -1812,7 +1831,7 @@ template <int W, bool FULL, bool F8, bool PROJ_FP32, bool SPLIT>
 __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const BatchedVerifyAttnKernelParams p) {
   static_assert(W == 1 || W == 2 || W == 4 || W == 8, "W must be 1, 2, 4, or 8");
   static_assert(FULL || !F8, "FP8 caches are full-layer only");
-  using CT = std::conditional_t<F8, __nv_fp8_storage_t, ActT>;
+  using CT = std::conditional_t<F8, std::uint8_t, ActT>;
   using KV = std::conditional_t<F8, uint2, uint4>;
 
   const int rank = blockIdx.x;
@@ -2343,7 +2362,7 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
 template <int W, bool FULL, bool F8, bool PROJ_FP32>
 __global__ void __launch_bounds__(NT) batched_attn_verify_reduce_kernel(const BatchedVerifyAttnKernelParams p) {
   static_assert(FULL || !F8, "FP8 caches are full-layer only");
-  using CT = std::conditional_t<F8, __nv_fp8_storage_t, ActT>;
+  using CT = std::conditional_t<F8, std::uint8_t, ActT>;
 
   const int g = blockIdx.y;
   const int b = blockIdx.z;

@@ -17,7 +17,8 @@
 #include "model/runtime.h"
 #include "text/chat.h"
 
-#include <cuda_runtime.h>
+#include "core/act.h"
+#include "core/gpu_compat.h"
 #include <nlohmann/json.hpp>
 #include <unistd.h>
 
@@ -64,11 +65,7 @@ std::size_t weights_storage_bytes(const Weights& w) {
 std::vector<ingine::ActT> to_act(const std::vector<float>& v) {
   std::vector<ingine::ActT> out(v.size());
   for (std::size_t i = 0; i < v.size(); ++i) {
-#if INGINE_ACT_FP16
-    out[i] = __float2half(v[i]);
-#else
-    out[i] = __float2bfloat16(v[i]);
-#endif
+    out[i] = ingine::act::host_from_float(v[i]);
   }
   return out;
 }

@@ -19,7 +19,9 @@
 // * pdl=True: weights and bias are loaded before griddepcontrol.wait (pdl_wait_fenced: ptxas would sink
 //   them below a plain wait), the activations after it.
 // Ported from engine/csrc/dense/router.cu (torch launchers -> raw pointers; mbarrier exchange).
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include <cooperative_groups.h>
+#endif
 
 #include "kernels/common/l2.cuh"
 #include "kernels/dense/cluster.cuh"
@@ -33,7 +35,9 @@
 #include <cstdlib>
 #include <type_traits>
 
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 namespace cg = cooperative_groups;
+#endif
 
 namespace ingine::kernels::dense {
 namespace {
@@ -60,7 +64,7 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const ActT* _
   __shared__ float sel_s[TOPK];
   __shared__ int sel_e[TOPK];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = cluster.block_rank();
 #else
@@ -363,7 +367,7 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_sm8x_fused_kernel(
   if (t == 0) s_last = (atomicAdd(done_counter, 1) == CL - 1) ? 1 : 0;
   __syncthreads();
   if (!s_last) return;
-  if (t == 0) *done_counter = 0;
+  if (t == 0) __stcg(done_counter, 0);
 
   const float b = t < EXPERTS ? __ldg(bias + t) : 0.f;
   for (int m = 0; m < M; ++m) {
@@ -420,6 +424,7 @@ void launch_router_sm8x(int M, const ActT* x, const void* w, const float* bias, 
                                                                                   sc.done);
       CUDA_CHECK(cudaGetLastError());
     } else {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
       static std::atomic<uint32_t> dot_attr{0};
       int dev = 0;
       if (cudaGetDevice(&dev) == cudaSuccess) {
@@ -430,6 +435,7 @@ void launch_router_sm8x(int M, const ActT* x, const void* w, const float* bias, 
           dot_attr.fetch_or(bit, std::memory_order_release);
         }
       }
+#endif
       router_sm8x_dot_kernel<16, WF32, MM><<<16, 32 * EXPERTS / 16, 0, stream>>>(x, w, sc.scratch);
       CUDA_CHECK(cudaGetLastError());
       router_sm8x_select_kernel<256><<<MM, 256, 0, stream>>>(sc.scratch, bias, idx, wts);
@@ -459,6 +465,7 @@ bool force_no_cluster_router() {
 
 template <class K16, class K8>
 int probe_router_cluster_size(K16 k16, K8 k8, std::atomic<int> (&cl_by_dev)[32]) {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
   const int cap = current_test_max_cluster_size();
   if (current_sm_major() < 9 || force_no_cluster_router() || (cap > 0 && cap < 8)) return 1;
   int dev = 0;
@@ -497,6 +504,12 @@ int probe_router_cluster_size(K16 k16, K8 k8, std::atomic<int> (&cl_by_dev)[32])
   else if (probe(k8, 8)) chosen = 8;
   cl_by_dev[slot].store(chosen, std::memory_order_release);
   return chosen;
+#else
+  (void)k16;
+  (void)k8;
+  (void)cl_by_dev;
+  return 1;
+#endif
 }
 
 // Per-device, per-specialization cluster capability probe: 16-CTA clusters need non-portable opt-in and a GPC
@@ -648,7 +661,7 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_hooked_kernel(
   __shared__ float all_s[EXPERTS];
   __shared__ float all_sel[EXPERTS];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = cluster.block_rank();
 #else
