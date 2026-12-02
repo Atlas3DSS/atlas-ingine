@@ -8,8 +8,8 @@ Exact economic assumptions, telemetry alignment rules, software/weight pins, and
 
 | Published Chart | SHA-256 |
 |---|---|
-| [docs/media/atlas_ingine_v4_spec_sheet.png](../../media/atlas_ingine_v4_spec_sheet.png) | `c9eeeef1bb9baf29e9a365a85048a433bada6199cce7db618f81b73403aae569` |
-| [docs/media/atlas_ingine_v4_card_hour_economics.png](../../media/atlas_ingine_v4_card_hour_economics.png) | `cca68d8b90e98022100e3ec66e635df49e78e65594f68a55f751961deb3e7c31` |
+| [docs/media/atlas_ingine_v4_spec_sheet.png](../../media/atlas_ingine_v4_spec_sheet.png) | `88d34ef3fced6496a59af329c6f5f3cf5c0983f1529313e3be6f53aa24fbc62b` |
+| [docs/media/atlas_ingine_v4_card_hour_economics.png](../../media/atlas_ingine_v4_card_hour_economics.png) | `1f2edcf1af9eb0ea9c062aaf890566a6db51ea75bb7f6076388166fdb3b07a04` |
 
 ---
 
@@ -40,8 +40,8 @@ Exact economic assumptions, telemetry alignment rules, software/weight pins, and
 | `Atlas-Ingine`, `RTX 4090` | `Inkling-2-Mini` (`24 GB`) | `87.11` | `$0.78` | `$0.20` | `+$0.58` | `$0.27` | `$1.29` |
 | `llama.cpp` port, `RTX PRO 6000` *(not valid)* | `Inkling-2-Mini` (`Q8_0`) | `9.74` | `$0.09` | `$0.67` | `−$0.58` | `$0.03` | `$38.29` |
 | `SGLang 0.5.23`, `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `69.83` | `$0.63` | `$0.68` | `−$0.05` | `$0.22` | `$5.41` |
+| `Atlas-Ingine` (`PR #127`), `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `23.41` | `$0.21` | `$0.67` | `−$0.46` | `$0.07` | `$16.02` |
 | `vLLM 0.34.0`, `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `19.04` | `$0.17` | `$0.69` | `−$0.51` | `$0.06` | `$20.01` |
-| `Atlas-Ingine` (`PR #124`), `RTX PRO 6000` | `Qwen3.8-27B` (`NVFP4`) | `13.72` | `$0.12` | `$0.67` | `−$0.54` | `$0.04` | `$27.00` |
 | `SGLang 0.5.9`, `RTX PRO 6000` *(not valid)* | `Qwen3.8-27B` (`FP8`) | `12.35` | `$0.11` | `$0.68` | `−$0.57` | `$0.04` | `$30.54` |
 | `Atlas-Ingine`, rented `B300 SXM6 AC` | `Inkling-2-Mini` (`268.6 GiB`) | `140.23` | `$1.26` | `$10.98` | `−$9.72` | `$0.44` | `$43.52` |
 
@@ -69,7 +69,7 @@ Every power figure on both v4 charts is the mean GPU power (`power_w`) filtered 
 
 ## 4. Software & Weight Pins
 
-- **`Atlas-Ingine` `Qwen3.8-27B` valid AgentX (`PR #124`):** commit `6daeea3c15ad0acd321c2d9afda384751f5d16eb` (merged to `main` as `e6f1d029902216f696405365fd853ebd331fc0bc`), compiled for `sm_120a` / CUDA `13.4` (`ingine-serve` binary SHA-256 `193af2df488425fe688e6659247529798ddf118b905026a3c7e87717d2d02367`).
+- **`Atlas-Ingine` `Qwen3.8-27B` valid AgentX (`PR #127`):** benchmarked at `403c5dbe133a89cb51f81087ce8c3703c81caf58` (Pass-2 hardened `00f6ff0a1f6b513dc85de61437897fe7500f540e`, merged to `main` as `419f88843396d179b5f9719656ec72542b528715`), compiled for `sm_120a` / CUDA `13.4` (`ingine-serve` binary SHA-256 `2466d56161e33705928bc6285e8cfa5a3efd6161564c8ce72632ef27d7a98f6f`; prior `PR #124` commit `6daeea3c` / `e6f1d029` preserved in `SCOREBOARD_27B_3WAY_SUMMARY.md`).
 - **`Atlas-Ingine` `B300` calibration:** commit `cf3313b3183e36a5753fc7d19d9d5bbfc1b6e515`, compiled for `sm_103a` / CUDA `13.0` (`ingine-serve` binary SHA-256 `1010353494a572a0d58640f813656d3b3a07b403def1c4d0f957907cc76a887b`).
 - **`Atlas-Ingine` `100M` `RTX 5090` run:** `main` commit `965944cd`.
 - **`llama.cpp` third-party port:** `pcuenca/llama.cpp` branch `inkling2-loop`, commit `d7cb78c913ca76062302e8ffb5996ba3a946e41b`.
@@ -95,13 +95,13 @@ Every power figure on both v4 charts is the mean GPU power (`power_w`) filtered 
 
 | Key | Logical Artifact | SHA-256 |
 |---|---|---|
-| `27b` | `SCOREBOARD_27B_3WAY.json` (`Qwen3.8-27B` 3-engine aggregate) | `ea740c264bc79edfd6b660a4cd4b0ee950fb522d31484cc640cb3c17bfc8c706` |
+| `27b` | `SCOREBOARD_27B_3WAY.json` (`Qwen3.8-27B` 3-engine aggregate) | `5430aea6d46dd24acb6eec0e5920a3fee18b78a5c3cb61054ba70ac5808f6fec` |
 | `27b_sglang` | `SGLang 0.5.23` `Qwen3.8-27B` `profile_export_aiperf.json` | `dc6cfe94265e0c3dc972c9bc34d6a07a81d3836c97c834fafd661e47db944d98` |
 | `27b_vllm` | `vLLM 0.34.0` `Qwen3.8-27B` `profile_export_aiperf.json` | `959a38484dc807159d617955597c4af048f3200d3ecd107ef6ea675af4b08be2` |
-| `27b_ours27` | `Atlas-Ingine` (`PR #124`, `6daeea3c`) `Qwen3.8-27B` `profile_export_aiperf.json` | `78595d08e4884119d3b1ba507dfbf3f33353517532a17c500a1bce268e1e1198` |
+| `27b_ours27` | `Atlas-Ingine` (`PR #127`, `403c5dbe`) `Qwen3.8-27B` `profile_export_aiperf.json` | `b183770219ad869a942c2c35869346a02e9e13e23d5bee5b36cfd7c532ad322b` |
 | `power_sg0523` | `SGLang 0.5.23` `Qwen3.8-27B` `gpu_telemetry.csv` | `2ad5c61949dc115bc4bc6a3af154f2ffcab5133c4a2addb45732615f170d14c1` |
 | `power_vllm` | `vLLM 0.34.0` `Qwen3.8-27B` `gpu_telemetry.csv` | `7168c521e0b7bfc4e12488354d20b693999a01fbdf7832e94d296ac9ab28b9c9` |
-| `power_ours27` | `Atlas-Ingine` (`PR #124`, `6daeea3c`) `Qwen3.8-27B` `gpu_telemetry.csv` | `f8ad99b4109fa555514588917c0d6fa0a90dd9b6128212fcaa623787123be441` |
+| `power_ours27` | `Atlas-Ingine` (`PR #127`, `403c5dbe`) `Qwen3.8-27B` `gpu_telemetry.csv` | `847f787e9f26837519e54a2ca82a0a5577a6e5e9e7fcb80c517168fa8c716842` |
 | `power_llama` | `llama.cpp` branch `Inkling-2-Mini` `Q8_0` `gpu_telemetry.csv` | `bb616d777ffbf6925a98938ee5af7471f32ce538f67aebf72754ac9dafe7ab28` |
 | `power_sg059` | `SGLang 0.5.9` `Qwen3.8-27B` `FP8` `gpu_telemetry.csv` | `243eafa244a00615ba847fc71f88aabce5f75494d9652bcf0411f6ccb7f427e0` |
 | `b300` | Rented `1× B300` `Atlas-Ingine` `profile_export_aiperf.json` | `fc11ec43d4fbcab0390cc6e4429458fdaee5b3dc2c41b3c6111a4251bd20aa43` |
