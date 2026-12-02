@@ -253,7 +253,7 @@ std::vector<Qwen4ExpVisitStep> Qwen4ExpConfig::visit_schedule() const {
 }
 
 std::uint64_t qwen4exp_visit_kv_state_bytes(const Qwen4ExpConfig& c, const Qwen4ExpVisitStep& vs, int max_ctx,
-                                            bool kv_bf16) noexcept {
+                                            bool kv_bf16, bool kv_q4, bool use_qsa_pooled_cache) noexcept {
   const int il = vs.layer;
   std::uint64_t bytes = 0;
   if (vs.pass == 0 && c.is_ple(il)) {
@@ -267,37 +267,31 @@ std::uint64_t qwen4exp_visit_kv_state_bytes(const Qwen4ExpConfig& c, const Qwen4
              static_cast<std::uint64_t>(c.ssm_state_size) * sizeof(float);
   } else {
     const std::uint64_t elem_b = kv_bf16 ? 2ull : 4ull;
-    const std::uint64_t kvb =
-        static_cast<std::uint64_t>(max_ctx) * static_cast<std::uint64_t>(c.full_kv_out_dim()) * elem_b;
+    const bool kv_q4_eff = kv_q4 && (c.head_dim == 256);
+    const std::uint64_t kv_row_b =
+        kv_q4_eff ? (static_cast<std::uint64_t>(c.num_key_value_heads) *
+                     (static_cast<std::uint64_t>(c.head_dim) / 32ull) * 18ull)
+                  : (static_cast<std::uint64_t>(c.full_kv_out_dim()) * elem_b);
+    const std::uint64_t kvb = static_cast<std::uint64_t>(max_ctx) * kv_row_b;
     bytes += 2ull * kvb;
     if (c.has_qsa(il)) {
       bytes += static_cast<std::uint64_t>(max_ctx) * static_cast<std::uint64_t>(c.indexer_key_length) * elem_b;
+      if (use_qsa_pooled_cache && static_cast<std::size_t>(il) < c.compress_ratios.size()) {
+        const int cr = c.compress_ratios[static_cast<std::size_t>(il)];
+        if (cr > 0) {
+          const std::uint64_t max_blks = static_cast<std::uint64_t>(std::max(1, max_ctx / cr));
+          bytes += max_blks * static_cast<std::uint64_t>(c.indexer_key_length) * sizeof(float);
+        }
+      }
     }
   }
   return bytes;
 }
 
-std::uint64_t qwen4exp_layer_kv_state_bytes(const Qwen4ExpConfig& c, int il, int max_ctx, bool kv_bf16) noexcept {
-  std::uint64_t bytes = 0;
-  if (c.is_ple(il)) {
-    bytes += static_cast<std::uint64_t>(c.ple_conv_history_cols()) * static_cast<std::uint64_t>(c.hc_dim()) *
-             sizeof(float);
-  }
-  if (c.is_linear(il)) {
-    bytes += static_cast<std::uint64_t>(c.ssm_conv_kernel) * static_cast<std::uint64_t>(c.gdn_conv_dim()) *
-             sizeof(float);
-    bytes += static_cast<std::uint64_t>(c.ssm_time_step_rank) * static_cast<std::uint64_t>(c.ssm_state_size) *
-             static_cast<std::uint64_t>(c.ssm_state_size) * sizeof(float);
-  } else {
-    const std::uint64_t elem_b = kv_bf16 ? 2ull : 4ull;
-    const std::uint64_t kvb =
-        static_cast<std::uint64_t>(max_ctx) * static_cast<std::uint64_t>(c.full_kv_out_dim()) * elem_b;
-    bytes += 2ull * kvb;
-    if (c.has_qsa(il)) {
-      bytes += static_cast<std::uint64_t>(max_ctx) * static_cast<std::uint64_t>(c.indexer_key_length) * elem_b;
-    }
-  }
-  return bytes;
+std::uint64_t qwen4exp_layer_kv_state_bytes(const Qwen4ExpConfig& c, int il, int max_ctx, bool kv_bf16, bool kv_q4,
+                                            bool use_qsa_pooled_cache) noexcept {
+  return qwen4exp_visit_kv_state_bytes(c, Qwen4ExpVisitStep{il, il, 0, Qwen4ExpLoopZone::Prologue}, max_ctx, kv_bf16,
+                                       kv_q4, use_qsa_pooled_cache);
 }
 
 Qwen4ExpPpStagePlan plan_qwen4exp_pp_stages(std::span<const std::uint64_t> layer_cost, std::uint64_t embed_cost,

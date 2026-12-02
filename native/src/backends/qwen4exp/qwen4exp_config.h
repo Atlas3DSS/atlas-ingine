@@ -161,12 +161,14 @@ struct Qwen4ExpConfig {
   void finalize_and_validate();
 };
 
-// Per-layer recurrent + KV/QSA state byte footprint (FP32 or 16-bit BF16 KV/idx_k).
+// Per-layer recurrent + KV/QSA state byte footprint (FP32, BF16, or Q4_0 KV + optional pooled QSA cache).
 [[nodiscard]] std::uint64_t qwen4exp_layer_kv_state_bytes(const Qwen4ExpConfig& c, int il, int max_ctx,
-                                                          bool kv_bf16) noexcept;
+                                                          bool kv_bf16, bool kv_q4 = false,
+                                                          bool use_qsa_pooled_cache = false) noexcept;
 // Per-visit state byte footprint under PerPass recurrent/KV ownership (counts PLE conv state only on pass == 0).
 [[nodiscard]] std::uint64_t qwen4exp_visit_kv_state_bytes(const Qwen4ExpConfig& c, const Qwen4ExpVisitStep& vs,
-                                                          int max_ctx, bool kv_bf16) noexcept;
+                                                          int max_ctx, bool kv_bf16, bool kv_q4 = false,
+                                                          bool use_qsa_pooled_cache = false) noexcept;
 
 struct Qwen4ExpPpStagePlan {
   std::vector<int> layer_stage;              // size == n_layers; stage index in [0, n_stages)

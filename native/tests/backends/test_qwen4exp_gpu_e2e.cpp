@@ -473,7 +473,7 @@ void write_tiny_safetensors_gpu(const std::filesystem::path& path,
 }
 
 int write_synth_elastic_pack_gpu(const std::filesystem::path& dir, bool interleaved_ple,
-                                 const std::string& ple_format_name) {
+                                 const std::string& ple_format_name, int full_head_dim = 16) {
   std::mt19937 rng(20261127u);
   using EntryTuple = std::tuple<std::string, std::string, std::vector<std::int64_t>, std::vector<std::uint8_t>>;
   std::vector<EntryTuple> m_entries;
@@ -564,7 +564,7 @@ int write_synth_elastic_pack_gpu(const std::filesystem::path& dir, bool interlea
 
   const int V = 24, H = 32, hc = 2, hc_dim = 64, hc_lr = 8, E = 6, ff_e = 32, ff_s = 32;
   const int conv_dim = 64, val_dim = 32, v_heads = 4, ssm_k = 4, ssm_state = 8;
-  const int q_dim = 128, kv_dim = 32, attn_in = 64, hd = 16, idx_h = 2, idx_d = 16;
+  const int hd = full_head_dim, q_dim = 8 * hd, kv_dim = 2 * hd, attn_in = 4 * hd, idx_h = 2, idx_d = 16;
 
   add_packed_2d("token_embd", "NVFP4", V, H);
   add_packed_2d("output", "NVFP4", V, H);
@@ -674,8 +674,10 @@ int write_synth_elastic_pack_gpu(const std::filesystem::path& dir, bool interlea
         "qwen4exp.full_attention_interval": 2,
         "qwen4exp.attention.head_count": 4,
         "qwen4exp.attention.head_count_kv": 2,
-        "qwen4exp.attention.key_length": 16,
-        "qwen4exp.attention.value_length": 16,
+        "qwen4exp.attention.key_length": )";
+    cfg << hd << R"(,
+        "qwen4exp.attention.value_length": )";
+    cfg << hd << R"(,
         "qwen4exp.rope.dimension_count": 8,
         "qwen4exp.rope.freq_base": 10000000.0,
         "qwen4exp.rope.dimension_sections": [2, 2, 0, 0],
@@ -1732,6 +1734,197 @@ void test_ple_interleaved_prefetch_and_cache_budget_gpu() {
               static_cast<unsigned long long>(big_slots));
 }
 
+void test_qwen4exp_fused_rings_and_pooled_qsa_e2e_parity() {
+  TempDir td("q4_fused_rings_e2e");
+  const int V = write_synth_elastic_pack_gpu(td.path, /*interleaved_ple=*/true, "nvfp4");
+  const std::vector<std::int32_t> prefill_seq = {3, 7, 11, 2, 19, 5, 13, 17, 23, 1, 4, 8, 12,
+                                                 15, 6, 9, 21, 0, 14, 18, 22, 10, 16, 20, 3};
+  const std::vector<std::int32_t> decode_seq = {19, 2, 17, 5, 11, 4};
+
+  auto run_mode = [&](bool enable_all) {
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = 64;
+    opts.prefill_chunk = 7;
+    opts.kv_bf16 = true;
+    opts.use_qsa_k_only_below_2k = enable_all;
+    opts.use_qsa_pooled_cache = enable_all;
+    opts.use_qsa_splitk = enable_all;
+    opts.use_fused_ple_kv = enable_all;
+    opts.use_ple_conv_ring = enable_all;
+    opts.use_fused_in_proj_ba = enable_all;
+    opts.use_gdn_conv_ring = enable_all;
+    Qwen4ExpGpuBackend gpu(opts);
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    CHECK(gs != nullptr);
+    std::vector<float> logits;
+    gpu.forward_chunk_gpu(*gs, prefill_seq, /*compute_last_logits=*/false, &logits);
+    for (std::size_t i = 0; i < decode_seq.size(); ++i) {
+      logits = gpu.forward_token_logits_gpu(*gs, decode_seq[i], /*compute_logits=*/i + 1 == decode_seq.size());
+    }
+    CHECK(logits.size() == static_cast<std::size_t>(V));
+    for (float v : logits) CHECK(std::isfinite(v));
+    return logits;
+  };
+
+  const auto ref_logits = run_mode(false);
+  const auto fast_logits = run_mode(true);
+  CHECK(std::memcmp(ref_logits.data(), fast_logits.data(), ref_logits.size() * sizeof(float)) == 0);
+  std::printf("PASS test_qwen4exp_fused_rings_and_pooled_qsa_e2e_parity (0-byte exact logits diff)\n");
+}
+
+void test_qwen4exp_kv_q4_and_state_accounting_e2e() {
+  TempDir td("q4_kv_q4_hd256_e2e");
+  const int V = write_synth_elastic_pack_gpu(td.path, /*interleaved_ple=*/true, "nvfp4", /*full_head_dim=*/256);
+  const std::vector<std::int32_t> prefill_seq = {3, 7, 11, 2, 19, 5, 13, 17, 23, 1, 4, 8, 12,
+                                                 15, 6, 9, 21, 0, 14, 18, 22, 10, 16, 20, 3};
+  const std::vector<std::int32_t> decode_seq = {19, 2, 17, 5};
+  constexpr int kMaxCtx = 64;
+  constexpr std::uint64_t kAdmMargin = 256ull * 1024ull * 1024ull;
+
+  // [B1] Exact parity between qwen4exp_visit_kv_state_bytes, Qwen4ExpGpuSession::state_bytes(), and admission_estimate().
+  struct ModeCfg {
+    bool kv_bf16;
+    bool kv_q4;
+    bool pooled;
+    const char* expect_kv_fmt;
+    const char* expect_layout;
+  };
+  const ModeCfg modes[] = {
+      {true, false, true, "gdn_f32_kv_bf16_qsa_bf16", "qwen4exp_ple_gdn_qsa_bf16_v2"},
+      {true, false, false, "gdn_f32_kv_bf16_qsa_bf16", "qwen4exp_ple_gdn_qsa_bf16_v2"},
+      {true, true, true, "gdn_f32_kv_q4_0_qsa_bf16", "qwen4exp_ple_gdn_qsa_q4_bf16_v3"},
+      {false, true, true, "gdn_f32_kv_q4_0_qsa_f32", "qwen4exp_ple_gdn_qsa_q4_f32_v3"},
+  };
+
+  std::uint64_t bf16_pool_bytes = 0, bf16_nopool_bytes = 0, q4_bf16_bytes = 0;
+  for (const auto& mc : modes) {
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = kMaxCtx;
+    opts.prefill_chunk = 8;
+    opts.kv_bf16 = mc.kv_bf16;
+    opts.kv_q4 = mc.kv_q4;
+    opts.use_qsa_pooled_cache = mc.pooled;
+    Qwen4ExpGpuBackend gpu(opts);
+    const auto& sid = gpu.state_identity();
+    CHECK(sid.kv_format == mc.expect_kv_fmt);
+    CHECK(sid.state_layout_id == mc.expect_layout);
+
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    CHECK(gs != nullptr);
+    const auto& c = gpu.config();
+    std::uint64_t expected_state = 0;
+    for (const auto& vs : c.visit_schedule()) {
+      expected_state += qwen4exp_visit_kv_state_bytes(c, vs, kMaxCtx, mc.kv_bf16, mc.kv_q4, mc.pooled);
+    }
+    CHECK(gs->state_bytes() == expected_state);
+    const auto est = gpu.admission_estimate(kMaxCtx, 1);
+    CHECK(est.required_device_bytes == gpu.load_stats().dense_device_bytes + expected_state + kAdmMargin);
+
+    std::vector<float> logits;
+    gpu.forward_chunk_gpu(*gs, prefill_seq, /*compute_last_logits=*/false, &logits);
+    for (std::size_t i = 0; i < decode_seq.size(); ++i) {
+      logits = gpu.forward_token_logits_gpu(*gs, decode_seq[i], /*compute_logits=*/i + 1 == decode_seq.size());
+    }
+    CHECK(logits.size() == static_cast<std::size_t>(V));
+    for (float v : logits) CHECK(std::isfinite(v));
+
+    if (mc.kv_bf16 && !mc.kv_q4 && mc.pooled) bf16_pool_bytes = expected_state;
+    if (mc.kv_bf16 && !mc.kv_q4 && !mc.pooled) bf16_nopool_bytes = expected_state;
+    if (mc.kv_bf16 && mc.kv_q4 && mc.pooled) q4_bf16_bytes = expected_state;
+  }
+  CHECK(bf16_pool_bytes > bf16_nopool_bytes);
+  CHECK(q4_bf16_bytes < bf16_pool_bytes);
+
+  // [A1] Multi-session VRAM/host park & restore + fail-closed Thermal KV throw under kv_q4=true.
+  {
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = kMaxCtx;
+    opts.prefill_chunk = 8;
+    opts.kv_bf16 = true;
+    opts.kv_q4 = true;
+    opts.park_vram_bytes = 32ull << 20;
+    opts.park_host_bytes = 32ull << 20;
+    Qwen4ExpGpuBackend gpu(opts);
+
+    ingine::model::Sampling greedy{};
+    greedy.temperature = 0.0f;
+    const std::vector<std::int32_t> stops = {};
+    auto run_req = [&](const std::vector<std::int32_t>& prompt, const std::string& key, int max_new,
+                       ingine::model::GenerateStats* st_out = nullptr) {
+      ingine::model::BackendRequest req{};
+      req.prompt.ids = prompt;
+      req.cache_namespace = key;
+      std::vector<std::int32_t> out;
+      const auto st = gpu.generate_request(req, max_new, greedy, stops, [&](std::span<const std::int32_t> t) {
+        out.insert(out.end(), t.begin(), t.end());
+        return true;
+      });
+      if (st_out) *st_out = st;
+      return out;
+    };
+
+    const std::vector<std::int32_t> pA = {3, 7, 11, 2, 19, 5, 13, 17, 23, 1, 4, 8};
+    const std::vector<std::int32_t> pB = {14, 18, 22, 10, 16, 20, 6, 9};
+    gpu.evict_caches(0);
+    gpu.reset_session();
+    const auto base_A = run_req(pA, "q4-base", 4);
+    gpu.evict_caches(0);
+    gpu.reset_session();
+    auto pA_turn2 = pA;
+    pA_turn2.insert(pA_turn2.end(), base_A.begin(), base_A.end());
+    pA_turn2.push_back(21);
+    const auto base_A2 = run_req(pA_turn2, "q4-base2", 4);
+
+    // Interleave A -> B (parks A) -> A turn 2 (restores A from Q4_0 VRAM park).
+    gpu.evict_caches(0);
+    gpu.reset_session();
+    const auto got_A = run_req(pA, "q4-sess-A", 4);
+    CHECK(got_A == base_A);
+    ingine::model::GenerateStats st_b{}, st_restore{};
+    (void)run_req(pB, "q4-sess-B", 3, &st_b);
+    CHECK(st_b.reuse == ingine::model::Reuse::None);
+    const auto got_A2 = run_req(pA_turn2, "q4-sess-A", 4, &st_restore);
+    CHECK(st_restore.reuse == ingine::model::Reuse::Parked);
+    CHECK(st_restore.restored_bytes.value_or(0) > 0);
+    CHECK(got_A2 == base_A2);
+
+    // Thermal KV must fail closed under kv_q4=true.
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    CHECK(gs != nullptr);
+    Qwen4ExpThermalConfig tcfg{};
+    tcfg.vram_max_tokens = 32;
+    tcfg.vram_target_tokens = 16;
+    ingine::thermal_multi::ThermalKvGeometry geom;
+    geom.model_family = "qwen4exp_synth_q4";
+    geom.num_full_layers = gpu.config().num_full_layers;
+    geom.num_q_heads = gpu.config().num_attention_heads;
+    geom.num_kv_heads = gpu.config().num_key_value_heads;
+    geom.head_dim = gpu.config().head_dim;
+    geom.rotary_dim = gpu.config().rotary_dim;
+    geom.rope_theta = static_cast<double>(gpu.config().rope_theta);
+    geom.native_max_ctx = 128;
+    geom.aux_idx_dim = 0;
+    geom.micro_page_tokens = 8;
+    geom.sub_block_tokens = 4;
+    ingine::thermal_multi::DeepMetalMultiStore store(geom);
+    Qwen4ExpThermalStats tstats{};
+    bool threw_thermal = false;
+    try {
+      gpu.stream_prefill_thermal(*gs, pA, tcfg, store, tstats, true);
+    } catch (const std::invalid_argument&) {
+      threw_thermal = true;
+    }
+    CHECK(threw_thermal);
+  }
+  std::printf("PASS test_qwen4exp_kv_q4_and_state_accounting_e2e (B1 exact accounting + A1 Q4_0 park/restore/thermal fail-closed)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1749,6 +1942,8 @@ int main() {
     test_pp4_mixed_vram_and_selective_p2p_guard();
     test_qwen4exp_loop_ready_taps_and_parking();
     test_ple_interleaved_prefetch_and_cache_budget_gpu();
+    test_qwen4exp_fused_rings_and_pooled_qsa_e2e_parity();
+    test_qwen4exp_kv_q4_and_state_accounting_e2e();
   }
   test_real_gguf_if_configured();
   std::printf("qwen4exp_gpu_e2e: PASS\n");

@@ -153,9 +153,7 @@ struct DevBuf {
   std::uint8_t* u8() noexcept { return static_cast<std::uint8_t*>(p); }
   const std::uint8_t* u8() const noexcept { return static_cast<const std::uint8_t*>(p); }
   std::int32_t* i32() noexcept { return static_cast<std::int32_t*>(p); }
-  const std::int32_t* i32() const noexcept { return static_cast<const std::int32_t*>(p); }
   std::int64_t* i64() noexcept { return static_cast<std::int64_t*>(p); }
-  const std::int64_t* i64() const noexcept { return static_cast<const std::int64_t*>(p); }
 };
 
 void ensure_dev_buf(DevBuf& buf, std::size_t need_bytes, cudaStream_t stream) {
@@ -469,6 +467,7 @@ struct StageCtx {
 
   // Lazily allocated fully batched QSA indexer prefill scratch.
   DevBuf d_qsa_prefill_work;
+  DevBuf d_qsa_split_scratch;
 
   // Pinned PLE H2D ring bound to this stage's device (only allocated when `has_ple == true`).
   float* h_ple_ring[kHostRing] = {};
@@ -722,11 +721,14 @@ struct Qwen4ExpGpuSession::StateImpl {
   std::vector<std::int32_t> ple_token_history;
 
   std::vector<DevBuf> ple_conv_states;
+  std::vector<std::int64_t> ple_conv_ring_pos;
   std::vector<DevBuf> gdn_conv_states;
   std::vector<DevBuf> gdn_recurrent_states;
   std::vector<DevBuf> k_caches;
   std::vector<DevBuf> v_caches;
   std::vector<DevBuf> idx_k_caches;
+  std::vector<DevBuf> idx_k_pooled_caches;
+  std::vector<int> idx_k_pooled_valid_blocks;
   std::vector<float> last_logits;
   bool has_last_logits = false;
   std::size_t total_state_bytes = 0;
@@ -757,6 +759,7 @@ struct Qwen4ExpGpuBackend::Impl {
     BackendStateIdentity identity;
     std::vector<std::int32_t> committed_tokens;
     std::vector<std::int32_t> ple_token_history;
+    std::vector<std::int64_t> ple_conv_ring_pos;
     std::vector<float> last_logits;
     bool has_last_logits = false;
     std::size_t byte_size = 0;
@@ -910,16 +913,23 @@ Qwen4ExpGpuSession::Qwen4ExpGpuSession(Qwen4ExpGpuBackend& owner) : owner_(owner
   const auto& c = owner_.config();
   const int max_ctx = owner_.impl_->opts.max_ctx;
   const bool kv_bf16 = owner_.impl_->opts.kv_bf16;
+  const bool kv_q4 = owner_.impl_->opts.kv_q4 && (c.head_dim == 256);
   const std::size_t kv_elem_bytes = kv_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+  const std::size_t kv_row_bytes =
+      kv_q4 ? qwen4exp_kv_q4_row_bytes(c.num_key_value_heads, c.head_dim)
+            : (static_cast<std::size_t>(c.full_kv_out_dim()) * kv_elem_bytes);
   const std::size_t n_stages = owner_.impl_->stages.size();
   const std::size_t n_visits = static_cast<std::size_t>(c.total_visits());
   state_->identity = owner_.state_identity();
   state_->ple_conv_states.resize(static_cast<std::size_t>(c.num_hidden_layers));
+  state_->ple_conv_ring_pos.assign(static_cast<std::size_t>(c.num_hidden_layers), 0);
   state_->gdn_conv_states.resize(n_visits);
   state_->gdn_recurrent_states.resize(n_visits);
   state_->k_caches.resize(n_visits);
   state_->v_caches.resize(n_visits);
   state_->idx_k_caches.resize(n_visits);
+  state_->idx_k_pooled_caches.resize(n_visits);
+  state_->idx_k_pooled_valid_blocks.assign(n_visits, 0);
   state_->stage_state_bytes.assign(n_stages, 0ull);
 
   ScopedCudaDevice dev_guard(owner_.impl_->stages[0]->device_id);
@@ -947,7 +957,7 @@ Qwen4ExpGpuSession::Qwen4ExpGpuSession(Qwen4ExpGpuBackend& owner) : owner_(owner
       state_->gdn_recurrent_states[sv] = DevBuf(rb);
       visit_b += cb + rb;
     } else {
-      const std::size_t kvb = static_cast<std::size_t>(max_ctx) * c.full_kv_out_dim() * kv_elem_bytes;
+      const std::size_t kvb = static_cast<std::size_t>(max_ctx) * kv_row_bytes;
       state_->k_caches[sv] = DevBuf(kvb);
       state_->v_caches[sv] = DevBuf(kvb);
       visit_b += 2 * kvb;
@@ -955,6 +965,13 @@ Qwen4ExpGpuSession::Qwen4ExpGpuSession(Qwen4ExpGpuBackend& owner) : owner_(owner
         const std::size_t ib = static_cast<std::size_t>(max_ctx) * c.indexer_key_length * kv_elem_bytes;
         state_->idx_k_caches[sv] = DevBuf(ib);
         visit_b += ib;
+        const int cr = c.compress_ratios[static_cast<std::size_t>(il)];
+        if (owner_.impl_->opts.use_qsa_pooled_cache && cr > 0) {
+          const int max_blks = std::max(1, max_ctx / cr);
+          const std::size_t pb = static_cast<std::size_t>(max_blks) * c.indexer_key_length * sizeof(float);
+          state_->idx_k_pooled_caches[sv] = DevBuf(pb);
+          visit_b += pb;
+        }
       }
     }
     bytes += visit_b;
@@ -988,6 +1005,7 @@ void Qwen4ExpGpuSession::reset() {
     auto& sctx = *owner_.impl_->stages[static_cast<std::size_t>(st)];
     CUDA_CHECK(cudaSetDevice(sctx.device_id));
     state_->ple_conv_states[il].zero(sctx.stream);
+    state_->ple_conv_ring_pos[il] = 0;
   }
   for (const auto& vs : owner_.impl_->visit_schedule) {
     const int st = owner_.impl_->layer_stage[static_cast<std::size_t>(vs.layer)];
@@ -999,6 +1017,8 @@ void Qwen4ExpGpuSession::reset() {
     state_->k_caches[sv].zero(sctx.stream);
     state_->v_caches[sv].zero(sctx.stream);
     state_->idx_k_caches[sv].zero(sctx.stream);
+    state_->idx_k_pooled_caches[sv].zero(sctx.stream);
+    state_->idx_k_pooled_valid_blocks[sv] = 0;
   }
   owner_.impl_->sync_all_stages();
 }
@@ -1043,6 +1063,22 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
   ScopedCudaDevice dev_guard(devices[0]);
   impl_ = std::make_unique<Impl>(options);
   impl_->opts.prefill_chunk = std::max(1, options.prefill_chunk);
+  auto env_off = [](const char* k) -> bool {
+    const char* v = std::getenv(k);
+    return v && v[0] == '0';
+  };
+  auto env_on = [](const char* k) -> bool {
+    const char* v = std::getenv(k);
+    return v && v[0] == '1';
+  };
+  if (env_on("INGINE_QWEN4EXP_KV_Q4")) impl_->opts.kv_q4 = true;
+  if (env_off("INGINE_QWEN4EXP_QSA_K_ONLY_BELOW_2K")) impl_->opts.use_qsa_k_only_below_2k = false;
+  if (env_off("INGINE_QWEN4EXP_QSA_POOLED_CACHE")) impl_->opts.use_qsa_pooled_cache = false;
+  if (env_off("INGINE_QWEN4EXP_QSA_SPLITK")) impl_->opts.use_qsa_splitk = false;
+  if (env_off("INGINE_QWEN4EXP_FUSED_PLE_KV")) impl_->opts.use_fused_ple_kv = false;
+  if (env_off("INGINE_QWEN4EXP_PLE_CONV_RING")) impl_->opts.use_ple_conv_ring = false;
+  if (env_off("INGINE_QWEN4EXP_FUSED_IN_PROJ_BA")) impl_->opts.use_fused_in_proj_ba = false;
+  if (env_off("INGINE_QWEN4EXP_GDN_CONV_RING")) impl_->opts.use_gdn_conv_ring = false;
   impl_->devices = devices;
 
   impl_->resolved_cfg = impl_->cfg();
@@ -1140,7 +1176,8 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
       for (const auto& [name, entry] : impl_->gguf->tensors()) add_tensor_cost(name, entry.byte_size);
     }
     for (const auto& vs : impl_->visit_schedule) {
-      const std::uint64_t kv_b = qwen4exp_visit_kv_state_bytes(c, vs, options.max_ctx, options.kv_bf16);
+      const std::uint64_t kv_b = qwen4exp_visit_kv_state_bytes(
+          c, vs, options.max_ctx, impl_->opts.kv_bf16, impl_->opts.kv_q4, impl_->opts.use_qsa_pooled_cache);
       full_layer_cost[static_cast<std::size_t>(vs.layer)] += kv_b;
       resident_layer_cost[static_cast<std::size_t>(vs.layer)] += kv_b;
     }
@@ -1620,6 +1657,9 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
       sctx.d_q_sc = alloc_f32(P * c.num_attention_heads * c.head_dim);
       sctx.d_g_sc = alloc_f32(P * c.num_attention_heads * c.head_dim);
       sctx.d_attn_out = alloc_f32(P * c.num_attention_heads * c.head_dim);
+      if (impl_->opts.use_qsa_splitk && c.head_dim == 256) {
+        sctx.d_qsa_split_scratch = alloc_f32(qsa_decode_splitk_scratch_floats(c.num_attention_heads));
+      }
     }
     sctx.d_r_logits = alloc_f32(P * c.expert_count);
     sctx.d_r_exp = DevBuf(P * static_cast<std::size_t>(c.expert_used_count) * sizeof(std::int32_t));
@@ -1679,15 +1719,21 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
   sid.family = ModelFamily::Qwen4Exp;
   sid.backend_name = "qwen4exp-cuda";
   sid.checkpoint = impl_->ckpt_id();
-  sid.state_layout_id = options.kv_bf16 ? "qwen4exp_ple_gdn_qsa_bf16_v2" : "qwen4exp_ple_gdn_qsa_f32_v1";
+  const bool kv_q4_eff = impl_->opts.kv_q4 && (c.head_dim == 256);
+  sid.state_layout_id =
+      kv_q4_eff ? (options.kv_bf16 ? "qwen4exp_ple_gdn_qsa_q4_bf16_v3" : "qwen4exp_ple_gdn_qsa_q4_f32_v3")
+                : (options.kv_bf16 ? "qwen4exp_ple_gdn_qsa_bf16_v2" : "qwen4exp_ple_gdn_qsa_f32_v1");
   sid.act_dtype = ActivationDtype::Fp32;
-  const std::string kv_abi = options.kv_bf16 ? ";kv=bf16" : ";kv=f32";
+  const std::string kv_abi =
+      kv_q4_eff ? (options.kv_bf16 ? ";kv=q4_0;qsa=bf16" : ";kv=q4_0;qsa=f32")
+                : (options.kv_bf16 ? ";kv=bf16" : ";kv=f32");
   const std::string tc_abi = options.use_tc_prefill ? (cc_major < 8 ? ";prefill=tc_fp16" : ";prefill=tc_bf16") : "";
   sid.numeric_abi =
       is_elastic ? ("act=f32;weights=atlas_elastic_" + impl_->elastic->profile() + ";gdn=sigmoid_f32" + kv_abi + tc_abi)
                  : ("act=f32;weights=ggml_direct;gdn=sigmoid_f32" + kv_abi + tc_abi);
   sid.weight_precision = is_elastic ? ("atlas_elastic_" + impl_->elastic->profile()) : "gguf_mixed";
-  sid.kv_format = options.kv_bf16 ? "gdn_f32_kv_bf16_qsa_bf16" : "gdn_f32_kv_f32_qsa_f32";
+  sid.kv_format = kv_q4_eff ? (options.kv_bf16 ? "gdn_f32_kv_q4_0_qsa_bf16" : "gdn_f32_kv_q4_0_qsa_f32")
+                            : (options.kv_bf16 ? "gdn_f32_kv_bf16_qsa_bf16" : "gdn_f32_kv_f32_qsa_f32");
   sid.kv_cache_mode = "per_pass";
   sid.gear = is_elastic ? "elastic_tiered_moe" : "gguf_tiered_moe";
   profile_.gear = sid.gear;
@@ -1885,7 +1931,8 @@ AdmissionEstimate Qwen4ExpGpuBackend::admission_estimate(int max_ctx, int max_ba
   const auto& c = config();
   std::uint64_t state_bytes = 0;
   for (const auto& vs : impl_->visit_schedule) {
-    state_bytes += qwen4exp_visit_kv_state_bytes(c, vs, max_ctx, impl_->opts.kv_bf16);
+    state_bytes += qwen4exp_visit_kv_state_bytes(c, vs, max_ctx, impl_->opts.kv_bf16, impl_->opts.kv_q4,
+                                                 impl_->opts.use_qsa_pooled_cache);
   }
   est.required_device_bytes = load_stats_.dense_device_bytes + state_bytes * std::max(1, max_batch) +
                               256ull * 1024ull * 1024ull;
@@ -2103,6 +2150,29 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
       elastic_linear_f32_cuda(ef, w.buf.u8(), w.scales.u8(), nullptr, w.scale, x, y, batch_m, w.out_features,
                               w.in_features, s);
     }
+  };
+  auto run_linear_pair = [&](const DevQuantWeight& wa, float* ya, const DevQuantWeight& wb, float* yb, const float* x,
+                             int batch_m, bool allow_fuse) {
+    if (allow_fuse && !(impl_->opts.use_tc_prefill && batch_m >= 16) && wa.kind == wb.kind &&
+        wa.in_features == wb.in_features) {
+      if (wa.kind == DevQuantWeight::Kind::Fp8) {
+        fp8_linear_pair_f32_cuda(wa.buf.u8(), wa.scale, wa.out_features, wb.buf.u8(), wb.scale, wb.out_features, x, ya,
+                                 yb, batch_m, wa.in_features, s);
+        return;
+      }
+      if (wa.kind == DevQuantWeight::Kind::Nvfp4 || wa.kind == DevQuantWeight::Kind::Atlas3 ||
+          wa.kind == DevQuantWeight::Kind::Atlas2) {
+        const auto ef = (wa.kind == DevQuantWeight::Kind::Nvfp4)
+                            ? ElasticWeightFormat::Nvfp4
+                            : (wa.kind == DevQuantWeight::Kind::Atlas3 ? ElasticWeightFormat::Atlas3
+                                                                       : ElasticWeightFormat::Atlas2);
+        elastic_linear_pair_f32_cuda(ef, wa.buf.u8(), wa.scales.u8(), wa.scale, wa.out_features, wb.buf.u8(),
+                                     wb.scales.u8(), wb.scale, wb.out_features, x, ya, yb, batch_m, wa.in_features, s);
+        return;
+      }
+    }
+    run_linear(wa, x, ya, batch_m);
+    run_linear(wb, x, yb, batch_m);
   };
   auto run_hc_mix = [&](const float* x, const DevBuf& wn, const DevQuantWeight& wd, const DevQuantWeight& wu,
                         const DevQuantWeight* wi, int batch_m) {
@@ -2333,8 +2403,8 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
                                  cudaMemcpyHostToDevice, s));
       CUDA_CHECK(cudaEventRecord(sctx->h_ple_done[pslot], s));
       sctx->h_ple_inflight[pslot] = true;
-      run_linear(L.ple_key, sctx->d_ple_emb.f32(), sctx->d_ple_key_raw.f32(), m);
-      run_linear(L.ple_value, sctx->d_ple_emb.f32(), sctx->d_ple_val.f32(), m);
+      run_linear_pair(L.ple_key, sctx->d_ple_key_raw.f32(), L.ple_value, sctx->d_ple_val.f32(), sctx->d_ple_emb.f32(),
+                      m, impl_->opts.use_fused_ple_kv);
       grouped_rmsnorm_batched_f32_cuda(sctx->d_ple_key_raw.f32(), L.ple_norm_key.f32(), sctx->d_ple_key.f32(), m, hc, H,
                                        c.rms_norm_eps, s);
       grouped_rmsnorm_batched_f32_cuda(res_in, L.ple_norm_query.f32(), sctx->d_ple_q.f32(), m, hc, H, c.rms_norm_eps,
@@ -2343,9 +2413,16 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
                                       sctx->d_ple_gated.f32(), m, hc, H, s);
       grouped_rmsnorm_batched_f32_cuda(sctx->d_ple_gated.f32(), L.ple_norm_conv.f32(), sctx->d_ple_norm.f32(), m, hc, H,
                                        c.rms_norm_eps, s);
-      ple_conv_residual_prefill_f32_cuda(res_in, sctx->d_ple_gated.f32(), sctx->d_ple_norm.f32(), L.ple_conv1d.f32(),
-                                         st.ple_conv_states[il].f32(), res_out, m, hc_dim, c.ple_conv_kernel,
-                                         c.ple_ngram_size, s);
+      if (impl_->opts.use_ple_conv_ring && c.ple_conv_kernel >= 2 && c.ple_ngram_size >= 1) {
+        ple_conv_residual_ring_prefill_f32_cuda(res_in, sctx->d_ple_gated.f32(), sctx->d_ple_norm.f32(),
+                                                L.ple_conv1d.f32(), st.ple_conv_states[il].f32(), res_out, m, hc_dim,
+                                                c.ple_conv_kernel, c.ple_ngram_size, st.ple_conv_ring_pos[il], s);
+        st.ple_conv_ring_pos[il] += m;
+      } else {
+        ple_conv_residual_prefill_f32_cuda(res_in, sctx->d_ple_gated.f32(), sctx->d_ple_norm.f32(), L.ple_conv1d.f32(),
+                                           st.ple_conv_states[il].f32(), res_out, m, hc_dim, c.ple_conv_kernel,
+                                           c.ple_ngram_size, s);
+      }
       std::swap(res_in, res_out);
     }
 
@@ -2354,13 +2431,13 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
     if (L.is_linear) {
       run_linear(L.attn_qkv, sctx->d_cur.f32(), sctx->d_qkv.f32(), m);
       run_linear(L.attn_gate, sctx->d_cur.f32(), sctx->d_z.f32(), m);
-      run_linear(L.ssm_alpha, sctx->d_cur.f32(), sctx->d_alpha.f32(), m);
-      run_linear(L.ssm_beta, sctx->d_cur.f32(), sctx->d_beta.f32(), m);
+      run_linear_pair(L.ssm_alpha, sctx->d_alpha.f32(), L.ssm_beta, sctx->d_beta.f32(), sctx->d_cur.f32(), m,
+                      impl_->opts.use_fused_in_proj_ba);
       gdn_prefill_sigmoid_f32_cuda(sctx->d_qkv.f32(), sctx->d_z.f32(), sctx->d_alpha.f32(), sctx->d_beta.f32(),
                                    L.ssm_conv1d.f32(), L.ssm_dt_bias.f32(), L.ssm_a.f32(), L.ssm_norm.f32(),
                                    c.rms_norm_eps, m, c.ssm_conv_kernel, c.ssm_group_count, c.ssm_time_step_rank,
                                    c.ssm_state_size, st.gdn_conv_states[sv].f32(), st.gdn_recurrent_states[sv].f32(),
-                                   sctx->d_conv_tmp.f32(), sctx->d_gdn_out.f32(), s);
+                                   sctx->d_conv_tmp.f32(), sctx->d_gdn_out.f32(), s, impl_->opts.use_gdn_conv_ring);
       run_linear(L.ssm_out, sctx->d_gdn_out.f32(), sctx->d_block_out.f32(), m);
     } else {
       const std::int32_t* sel_table = nullptr;
@@ -2368,9 +2445,11 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
       if (L.has_qsa) {
         const int cr = c.compress_ratios[static_cast<std::size_t>(il)];
         sparse_width = c.indexer_top_k + cr - 1;
-        run_linear(L.idx_q_proj, sctx->d_cur.f32(), sctx->d_iq.f32(), m);
+        const bool need_qsa_q = (!impl_->opts.use_qsa_k_only_below_2k) || (phys_pos + m > sparse_width);
+        if (need_qsa_q) {
+          run_linear(L.idx_q_proj, sctx->d_cur.f32(), sctx->d_iq.f32(), m);
+        }
         run_linear(L.idx_k_proj, sctx->d_cur.f32(), sctx->d_ik.f32(), m);
-        // Zero-sync fully batched 4-launch on-GPU QSA block scoring + exact top-K block selection.
         float* qsa_work_ptr = nullptr;
         std::size_t qsa_work_floats = 0;
         if (phys_pos + m > sparse_width) {
@@ -2388,28 +2467,43 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
           qsa_work_ptr = sctx->d_qsa_prefill_work.f32();
           qsa_work_floats = sctx->d_qsa_prefill_work.bytes / sizeof(float);
         }
+        const float* iq_ptr = need_qsa_q ? sctx->d_iq.f32() : nullptr;
+        float* pooled_ptr = (impl_->opts.use_qsa_pooled_cache && st.idx_k_pooled_caches[sv].p != nullptr)
+                                ? st.idx_k_pooled_caches[sv].f32()
+                                : nullptr;
+        int* pooled_valid_ptr = pooled_ptr ? &st.idx_k_pooled_valid_blocks[sv] : nullptr;
         if (kv_bf16) {
           const std::int64_t* slot_rpos_dev = use_slot_rope_pos_for_qsa ? sctx->d_slot_rope_pos.i64() : nullptr;
-          qsa_indexer_prefill_select_bf16_cuda(sctx->d_iq.f32(), sctx->d_ik.f32(), L.idx_q_norm.f32(),
-                                               L.idx_k_norm.f32(), c.rms_norm_eps, c.rope_theta, c.rotary_dim,
-                                               c.indexer_head_count, c.indexer_key_length, cr, c.indexer_top_k, m,
-                                               phys_pos, st.idx_k_caches[sv].bf16(), sctx->d_block_scores.f32(),
-                                               sctx->d_sel_pos.i32(), sctx->qsa_sel_stride, s, rope_pos, slot_rpos_dev,
-                                               qsa_work_ptr, qsa_work_floats);
+          qsa_indexer_pooled_prefill_select_bf16_cuda(
+              iq_ptr, sctx->d_ik.f32(), L.idx_q_norm.f32(), L.idx_k_norm.f32(), c.rms_norm_eps, c.rope_theta,
+              c.rotary_dim, c.indexer_head_count, c.indexer_key_length, cr, c.indexer_top_k, m, phys_pos,
+              st.idx_k_caches[sv].bf16(), pooled_ptr, pooled_valid_ptr, sctx->d_block_scores.f32(),
+              sctx->d_sel_pos.i32(), sctx->qsa_sel_stride, s, rope_pos, slot_rpos_dev, qsa_work_ptr, qsa_work_floats);
         } else {
-          qsa_indexer_prefill_select_f32_cuda(sctx->d_iq.f32(), sctx->d_ik.f32(), L.idx_q_norm.f32(),
-                                              L.idx_k_norm.f32(), c.rms_norm_eps, c.rope_theta, c.rotary_dim,
-                                              c.indexer_head_count, c.indexer_key_length, cr, c.indexer_top_k, m,
-                                              phys_pos, st.idx_k_caches[sv].f32(), sctx->d_block_scores.f32(),
-                                              sctx->d_sel_pos.i32(), sctx->qsa_sel_stride, s, rope_pos, qsa_work_ptr,
-                                              qsa_work_floats);
+          qsa_indexer_pooled_prefill_select_f32_cuda(
+              iq_ptr, sctx->d_ik.f32(), L.idx_q_norm.f32(), L.idx_k_norm.f32(), c.rms_norm_eps, c.rope_theta,
+              c.rotary_dim, c.indexer_head_count, c.indexer_key_length, cr, c.indexer_top_k, m, phys_pos,
+              st.idx_k_caches[sv].f32(), pooled_ptr, pooled_valid_ptr, sctx->d_block_scores.f32(),
+              sctx->d_sel_pos.i32(), sctx->qsa_sel_stride, s, rope_pos, qsa_work_ptr, qsa_work_floats);
         }
         sel_table = sctx->d_sel_pos.i32();
       }
       run_linear(L.attn_q, sctx->d_cur.f32(), sctx->d_qg.f32(), m);
       run_linear(L.attn_k, sctx->d_cur.f32(), sctx->d_kr.f32(), m);
       run_linear(L.attn_v, sctx->d_cur.f32(), sctx->d_vr.f32(), m);
-      if (kv_bf16) {
+      float* split_ptr = (impl_->opts.use_qsa_splitk && sctx->d_qsa_split_scratch.p != nullptr)
+                             ? sctx->d_qsa_split_scratch.f32()
+                             : nullptr;
+      const std::size_t split_floats = split_ptr ? (sctx->d_qsa_split_scratch.bytes / sizeof(float)) : 0u;
+      const bool kv_q4 = impl_->opts.kv_q4 && (c.head_dim == 256);
+      if (kv_q4) {
+        full_attn_qsa_prefill_q4_cuda(sctx->d_qg.f32(), sctx->d_kr.f32(), sctx->d_vr.f32(), L.attn_q_norm.f32(),
+                                      L.attn_k_norm.f32(), c.rms_norm_eps, c.rope_theta, c.num_attention_heads,
+                                      c.num_key_value_heads, c.head_dim, c.rotary_dim, m, phys_pos, sel_table,
+                                      sctx->qsa_sel_stride, sparse_width, st.k_caches[sv].u8(), st.v_caches[sv].u8(),
+                                      sctx->d_q_sc.f32(), sctx->d_g_sc.f32(), sctx->d_attn_out.f32(), s, rope_pos,
+                                      split_ptr, split_floats);
+      } else if (kv_bf16) {
         float* q_tap_ptr = nullptr;
         if (q_pre_rope_tap_out != nullptr) {
           const std::size_t attn_dim =
@@ -2422,7 +2516,7 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
                                         c.num_key_value_heads, c.head_dim, c.rotary_dim, m, phys_pos, sel_table,
                                         sctx->qsa_sel_stride, sparse_width, st.k_caches[sv].bf16(),
                                         st.v_caches[sv].bf16(), sctx->d_q_sc.f32(), sctx->d_g_sc.f32(),
-                                        sctx->d_attn_out.f32(), s, rope_pos, q_tap_ptr);
+                                        sctx->d_attn_out.f32(), s, rope_pos, q_tap_ptr, split_ptr, split_floats);
         if (q_pre_rope_tap_out != nullptr && full_visit_to_store_idx != nullptr) {
           const int store_l = (*full_visit_to_store_idx)[static_cast<std::size_t>(sv)];
           if (store_l >= 0) {
@@ -2440,7 +2534,7 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
                                        c.num_key_value_heads, c.head_dim, c.rotary_dim, m, phys_pos, sel_table,
                                        sctx->qsa_sel_stride, sparse_width, st.k_caches[sv].f32(),
                                        st.v_caches[sv].f32(), sctx->d_q_sc.f32(), sctx->d_g_sc.f32(),
-                                       sctx->d_attn_out.f32(), s, rope_pos);
+                                       sctx->d_attn_out.f32(), s, rope_pos, split_ptr, split_floats);
       }
       run_linear(L.attn_output, sctx->d_attn_out.f32(), sctx->d_block_out.f32(), m);
     }
@@ -2879,8 +2973,8 @@ void Qwen4ExpGpuBackend::stream_prefill_thermal(Qwen4ExpGpuSession& session, std
                                                 const Qwen4ExpThermalConfig& cfg,
                                                 ingine::thermal_multi::DeepMetalMultiStore& store,
                                                 Qwen4ExpThermalStats& stats, bool reset_first) {
-  if (!impl_->opts.kv_bf16) {
-    throw std::invalid_argument("stream_prefill_thermal: qwen4exp thermal KV requires opts.kv_bf16 == true");
+  if (!impl_->opts.kv_bf16 || (impl_->opts.kv_q4 && config().head_dim == 256)) {
+    throw std::invalid_argument("stream_prefill_thermal: qwen4exp thermal KV requires kv_bf16 == true and kv_q4 == false");
   }
   const auto& c = config();
   const int V = c.vocab_size;
@@ -3341,6 +3435,7 @@ void Qwen4ExpGpuBackend::stream_prefill_thermal(Qwen4ExpGpuSession& session, std
                 static_cast<std::size_t>(keep_count) * static_cast<std::size_t>(idx_dim) * sizeof(__nv_bfloat16);
             CUDA_CHECK(
                 cudaMemcpyAsync(idxc, sctx.d_thermal_idx_tmp.p, idx_bytes, cudaMemcpyDeviceToDevice, sctx.stream));
+            st.idx_k_pooled_valid_blocks[static_cast<std::size_t>(sv)] = 0;
           }
         }
         impl_->sync_all_stages();
@@ -3425,6 +3520,7 @@ void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& sess
 
   if (store.page_count() > 0) {
     std::vector<std::int32_t> saved_ple_history = st.ple_token_history;
+    std::vector<std::int64_t> saved_ple_ring_pos = st.ple_conv_ring_pos;
     std::vector<std::vector<std::uint8_t>> saved_ple_conv(static_cast<std::size_t>(n_layers));
     std::vector<std::vector<std::uint8_t>> saved_gdn_conv(static_cast<std::size_t>(n_visits));
     std::vector<std::vector<std::uint8_t>> saved_gdn_rec(static_cast<std::size_t>(n_visits));
@@ -3716,6 +3812,8 @@ void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& sess
     }
 
     st.ple_token_history = std::move(saved_ple_history);
+    st.ple_conv_ring_pos = std::move(saved_ple_ring_pos);
+    std::fill(st.idx_k_pooled_valid_blocks.begin(), st.idx_k_pooled_valid_blocks.end(), 0);
     for (int il = 0; il < n_layers; ++il) {
       auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(il)])];
       CUDA_CHECK(cudaSetDevice(sctx.device_id));
@@ -3898,7 +3996,9 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
 
   const auto& cfg_ref = config();
   const std::size_t kv_elem_bytes = impl_->opts.kv_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
-  const std::size_t kv_row_bytes = static_cast<std::size_t>(cfg_ref.full_kv_out_dim()) * kv_elem_bytes;
+  const bool kv_q4_park = impl_->opts.kv_q4 && (cfg_ref.head_dim == 256);
+  const std::size_t kv_row_bytes = kv_q4_park ? qwen4exp_kv_q4_row_bytes(cfg_ref.num_key_value_heads, cfg_ref.head_dim)
+                                              : (static_cast<std::size_t>(cfg_ref.full_kv_out_dim()) * kv_elem_bytes);
   const std::size_t idx_row_bytes = static_cast<std::size_t>(cfg_ref.indexer_key_length) * kv_elem_bytes;
 
   auto capture_session_to_park = [&](bool on_device) -> Impl::ParkedSessionData {
@@ -3906,6 +4006,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     entry.identity = st.identity;
     entry.committed_tokens = st.committed_tokens;
     entry.ple_token_history = st.ple_token_history;
+    entry.ple_conv_ring_pos = st.ple_conv_ring_pos;
     entry.last_logits = st.last_logits;
     entry.has_last_logits = st.has_last_logits;
     entry.on_device = on_device;
@@ -4050,6 +4151,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
           h_victim.identity = std::move(victim.identity);
           h_victim.committed_tokens = std::move(victim.committed_tokens);
           h_victim.ple_token_history = std::move(victim.ple_token_history);
+          h_victim.ple_conv_ring_pos = std::move(victim.ple_conv_ring_pos);
           h_victim.last_logits = std::move(victim.last_logits);
           h_victim.has_last_logits = victim.has_last_logits;
           h_victim.byte_size = victim.byte_size;
@@ -4106,6 +4208,11 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     st.identity = entry.identity;
     st.committed_tokens = entry.committed_tokens;
     st.ple_token_history = entry.ple_token_history;
+    st.ple_conv_ring_pos = entry.ple_conv_ring_pos;
+    if (st.ple_conv_ring_pos.size() != static_cast<std::size_t>(cfg_ref.num_hidden_layers)) {
+      st.ple_conv_ring_pos.assign(static_cast<std::size_t>(cfg_ref.num_hidden_layers), 0);
+    }
+    std::fill(st.idx_k_pooled_valid_blocks.begin(), st.idx_k_pooled_valid_blocks.end(), 0);
     st.last_logits = entry.last_logits;
     st.has_last_logits = entry.has_last_logits;
     ScopedCudaDevice dev_guard(impl_->stages[0]->device_id);

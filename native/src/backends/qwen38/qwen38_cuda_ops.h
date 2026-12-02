@@ -146,6 +146,11 @@ void qwen38_cuda_fp8_linear_f32_batched(const float* x, const std::uint8_t* w_e4
 void qwen38_cuda_bf16_linear_f32_batched(const float* x, const __nv_bfloat16* w_bf16, int m, int out_features,
                                          int in_features, float* out, cudaStream_t stream = nullptr);
 
+// Fused BF16 linear pair sharing input x [m, in_features] -> out_a [m, out_a_f] + out_b [m, out_b_f] (0-ULP, graph-safe).
+void qwen38_cuda_bf16_linear_pair_f32_batched(const float* x, const __nv_bfloat16* w_a, const __nv_bfloat16* w_b, int m,
+                                              int out_a_features, int out_b_features, int in_features, float* out_a,
+                                              float* out_b, cudaStream_t stream = nullptr);
+
 void qwen38_cuda_embed_lookup_f32(const __nv_bfloat16* embed_table, const std::int32_t* token_ids, int seq_len,
                                   int hidden_size, int vocab_size, float* out_hidden,
                                   cudaStream_t stream = nullptr);
@@ -297,6 +302,17 @@ void qwen38_cuda_causal_conv1d_silu_decode_batch_f32(const float* x_batch, const
                                                      int conv_dim, int kernel_size,
                                                      float* const* conv_state_ptrs_dev, float* out_batch,
                                                      cudaStream_t stream = nullptr);
+
+// Zero-copy coalesced (kernel_size-1)-tap GDN conv1d ring buffer inside existing [kernel_size, conv_dim] state buffer
+// (rows [0..kernel_size-2] hold coalesced taps; row kernel_size-1 holds per-channel device-resident ring_head; graph-safe).
+void qwen38_cuda_causal_conv1d_silu_ring_prefill_f32(const float* x_seq, const float* conv_weight, int seq_len,
+                                                     int conv_dim, int kernel_size, float* conv_state_ring,
+                                                     float* out_seq, cudaStream_t stream = nullptr);
+
+void qwen38_cuda_causal_conv1d_silu_ring_decode_batch_f32(const float* x_batch, const float* conv_weight, int batch,
+                                                          int conv_dim, int kernel_size,
+                                                          float* const* conv_state_ring_ptrs_dev, float* out_batch,
+                                                          cudaStream_t stream = nullptr);
 
 // Batched single-token exact GDN recurrent step across B active slots (graph-capture-safe; 0-ULP identical to seq_len=1).
 // qk_norm_scratch must hold at least 2 * batch * num_k_heads * k_dim floats.

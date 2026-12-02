@@ -1322,6 +1322,38 @@ struct Qwen38DenseBackend::Impl {
     }
   }
 
+  void proj_forward_pair_f32(const DevProj& pa, const DevProj& pb, const float* x, int m, float* out_a, float* out_b,
+                             bool reuse_cached_x_bf16 = false) {
+    if (m <= 0) throw std::invalid_argument("proj_forward_pair_f32 m <= 0");
+    if (opts.use_fused_in_proj_ba && !(opts.use_tc_prefill && cublas_bf16_supported && m >= 16) && !pa.tc_sm120 &&
+        !pb.tc_sm120 && pa.quant == Qwen38LinearQuantKind::Bf16 && pb.quant == Qwen38LinearQuantKind::Bf16 &&
+        pa.in_features == pb.in_features
+#if defined(INGINE_HAS_SHIFTER_QUANT)
+        && pa.shq_plan == nullptr && pb.shq_plan == nullptr
+#endif
+    ) {
+      tc_x_cached_src = nullptr;
+      tc_x_fp8_cached_src = nullptr;
+      tc_sm120_x_cached_src = nullptr;
+      qwen38_cuda_bf16_linear_pair_f32_batched(x, pa.w_bf16, pb.w_bf16, m, pa.out_features, pb.out_features,
+                                               pa.in_features, out_a, out_b, ctx.stream);
+      return;
+    }
+    proj_forward_f32(pa, x, m, out_a, reuse_cached_x_bf16);
+    proj_forward_f32(pb, x, m, out_b, true);
+  }
+
+  void run_gdn_conv_prefill(const float* x_seq, const float* conv_weight, int seq_len, int conv_dim, int kernel_size,
+                            float* conv_state, float* out_seq) {
+    if (opts.use_gdn_conv_ring && kernel_size >= 2 && kernel_size <= 8) {
+      qwen38_cuda_causal_conv1d_silu_ring_prefill_f32(x_seq, conv_weight, seq_len, conv_dim, kernel_size, conv_state,
+                                                      out_seq, ctx.stream);
+    } else {
+      qwen38_cuda_causal_conv1d_silu_prefill_f32(x_seq, conv_weight, seq_len, conv_dim, kernel_size, conv_state,
+                                                 out_seq, ctx.stream);
+    }
+  }
+
   void proj_forward_f32(const DevProj& p, const float* x, int m, float* out, bool reuse_cached_x_bf16 = false) {
     if (m <= 0) throw std::invalid_argument("proj_forward_f32 m <= 0");
     if (!reuse_cached_x_bf16) {
@@ -1568,13 +1600,11 @@ struct Qwen38DenseBackend::Impl {
         if (l.kind == Qwen38LayerKind::LinearAttention) {
           proj_forward_f32(l.in_proj_qkv, normed.ptr, M, qkv.ptr, false);
           proj_forward_f32(l.in_proj_z, normed.ptr, M, z_buf.ptr, true);
-          proj_forward_f32(l.in_proj_a, normed.ptr, M, a_buf.ptr, true);
-          proj_forward_f32(l.in_proj_b, normed.ptr, M, b_buf.ptr, true);
+          proj_forward_pair_f32(l.in_proj_a, l.in_proj_b, normed.ptr, M, a_buf.ptr, b_buf.ptr, true);
 
           float* conv_st = sess.state_->conv_states[lin_idx].ptr;
           float* rec_st = sess.state_->rec_states[lin_idx].ptr;
-          qwen38_cuda_causal_conv1d_silu_prefill_f32(qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim,
-                                                     conv_st, conv_out.ptr, ctx.stream);
+          run_gdn_conv_prefill(qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim, conv_st, conv_out.ptr);
           gdn_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight,
                           c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st, core_out.ptr);
           proj_forward_f32(l.out_proj, core_out.ptr, M, residual.ptr);
@@ -1737,13 +1767,11 @@ struct Qwen38DenseBackend::Impl {
       if (l.kind == Qwen38LayerKind::LinearAttention) {
         proj_forward_f32(l.in_proj_qkv, normed.ptr, M, qkv.ptr, false);
         proj_forward_f32(l.in_proj_z, normed.ptr, M, z_buf.ptr, true);
-        proj_forward_f32(l.in_proj_a, normed.ptr, M, a_buf.ptr, true);
-        proj_forward_f32(l.in_proj_b, normed.ptr, M, b_buf.ptr, true);
+        proj_forward_pair_f32(l.in_proj_a, l.in_proj_b, normed.ptr, M, a_buf.ptr, b_buf.ptr, true);
 
         float* conv_st = sess.state_->conv_states[lin_idx].ptr;
         float* rec_st = sess.state_->rec_states[lin_idx].ptr;
-        qwen38_cuda_causal_conv1d_silu_prefill_f32(qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim, conv_st,
-                                                   conv_out.ptr, ctx.stream);
+        run_gdn_conv_prefill(qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim, conv_st, conv_out.ptr);
         gdn_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight,
                         c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st, core_out.ptr);
         proj_forward_f32(l.out_proj, core_out.ptr, M, residual.ptr);
@@ -1954,12 +1982,17 @@ struct Qwen38DenseBackend::Impl {
         if (l.kind == Qwen38LayerKind::LinearAttention) {
           proj_forward_f32(l.in_proj_qkv, normed.ptr, B, qkv.ptr, false);
           proj_forward_f32(l.in_proj_z, normed.ptr, B, z_buf.ptr, true);
-          proj_forward_f32(l.in_proj_a, normed.ptr, B, a_buf.ptr, true);
-          proj_forward_f32(l.in_proj_b, normed.ptr, B, b_buf.ptr, true);
+          proj_forward_pair_f32(l.in_proj_a, l.in_proj_b, normed.ptr, B, a_buf.ptr, b_buf.ptr, true);
 
-          qwen38_cuda_causal_conv1d_silu_decode_batch_f32(
-              qkv.ptr, l.conv1d_weight, B, cd, c.linear_conv_kernel_dim,
-              decode_conv_ptrs_dev.ptr + lin_idx * static_cast<std::size_t>(B), conv_out.ptr, ctx.stream);
+          if (opts.use_gdn_conv_ring && c.linear_conv_kernel_dim >= 2 && c.linear_conv_kernel_dim <= 8) {
+            qwen38_cuda_causal_conv1d_silu_ring_decode_batch_f32(
+                qkv.ptr, l.conv1d_weight, B, cd, c.linear_conv_kernel_dim,
+                decode_conv_ptrs_dev.ptr + lin_idx * static_cast<std::size_t>(B), conv_out.ptr, ctx.stream);
+          } else {
+            qwen38_cuda_causal_conv1d_silu_decode_batch_f32(
+                qkv.ptr, l.conv1d_weight, B, cd, c.linear_conv_kernel_dim,
+                decode_conv_ptrs_dev.ptr + lin_idx * static_cast<std::size_t>(B), conv_out.ptr, ctx.stream);
+          }
           qwen38_cuda_gdn_decode_step_batch_f32(
               conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight, c.rms_norm_eps,
               B, nkh, nhv, k_dim, v_dim, decode_rec_ptrs_dev.ptr + lin_idx * static_cast<std::size_t>(B),
@@ -3524,6 +3557,12 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
                                 std::to_string(kQwen38MaxSupportedBatch) + "]");
   }
   impl_->opts = options;
+  if (const char* env_ba = std::getenv("INGINE_QWEN38_FUSED_IN_PROJ_BA"); env_ba && env_ba[0] == '0') {
+    impl_->opts.use_fused_in_proj_ba = false;
+  }
+  if (const char* env_cr = std::getenv("INGINE_QWEN38_GDN_CONV_RING"); env_cr && env_cr[0] == '0') {
+    impl_->opts.use_gdn_conv_ring = false;
+  }
 
   const auto t_sha0 = std::chrono::steady_clock::now();
   if (options.verify_pins) {
@@ -6061,17 +6100,17 @@ ingine::model::EmbeddingResult Qwen38DenseBackend::embed(const ingine::model::Em
           // Packed compute-bound GEMMs across all packed_T tokens, then sequence-isolated zero-state conv+GDN.
           impl_->proj_forward_f32(l.in_proj_qkv, impl_->normed.ptr, packed_T, impl_->qkv.ptr);
           impl_->proj_forward_f32(l.in_proj_z, impl_->normed.ptr, packed_T, impl_->z_buf.ptr);
-          impl_->proj_forward_f32(l.in_proj_a, impl_->normed.ptr, packed_T, impl_->a_buf.ptr);
-          impl_->proj_forward_f32(l.in_proj_b, impl_->normed.ptr, packed_T, impl_->b_buf.ptr);
+          impl_->proj_forward_pair_f32(l.in_proj_a, l.in_proj_b, impl_->normed.ptr, packed_T, impl_->a_buf.ptr,
+                                       impl_->b_buf.ptr, true);
 
           int off = 0;
           for (int b = 0; b < pack_b; ++b) {
             const int L = packed_lens[static_cast<std::size_t>(b)];
             CUDA_CHECK(cudaMemsetAsync(impl_->embed_conv_tmp.ptr, 0, conv_elems * sizeof(float), impl_->ctx.stream));
             CUDA_CHECK(cudaMemsetAsync(impl_->embed_rec_tmp.ptr, 0, rec_elems * sizeof(float), impl_->ctx.stream));
-            qwen38_cuda_causal_conv1d_silu_prefill_f32(
-                impl_->qkv.ptr + static_cast<std::size_t>(off) * cd, l.conv1d_weight, L, cd, c.linear_conv_kernel_dim,
-                impl_->embed_conv_tmp.ptr, impl_->conv_out.ptr + static_cast<std::size_t>(off) * cd, impl_->ctx.stream);
+            impl_->run_gdn_conv_prefill(impl_->qkv.ptr + static_cast<std::size_t>(off) * cd, l.conv1d_weight, L, cd,
+                                        c.linear_conv_kernel_dim, impl_->embed_conv_tmp.ptr,
+                                        impl_->conv_out.ptr + static_cast<std::size_t>(off) * cd);
             impl_->gdn_prefill_f32(impl_->conv_out.ptr + static_cast<std::size_t>(off) * cd,
                                    impl_->z_buf.ptr + static_cast<std::size_t>(off) * vd,
                                    impl_->a_buf.ptr + static_cast<std::size_t>(off) * nhv,
@@ -6163,12 +6202,10 @@ ingine::model::EmbeddingResult Qwen38DenseBackend::embed(const ingine::model::Em
           if (l.kind == Qwen38LayerKind::LinearAttention) {
             impl_->proj_forward_f32(l.in_proj_qkv, impl_->normed.ptr, M, impl_->qkv.ptr);
             impl_->proj_forward_f32(l.in_proj_z, impl_->normed.ptr, M, impl_->z_buf.ptr);
-            impl_->proj_forward_f32(l.in_proj_a, impl_->normed.ptr, M, impl_->a_buf.ptr);
-            impl_->proj_forward_f32(l.in_proj_b, impl_->normed.ptr, M, impl_->b_buf.ptr);
-            qwen38_cuda_causal_conv1d_silu_prefill_f32(impl_->qkv.ptr, l.conv1d_weight, M, cd,
-                                                       c.linear_conv_kernel_dim,
-                                                       tmp_sess.state_->conv_states[lin_idx].ptr, impl_->conv_out.ptr,
-                                                       impl_->ctx.stream);
+            impl_->proj_forward_pair_f32(l.in_proj_a, l.in_proj_b, impl_->normed.ptr, M, impl_->a_buf.ptr,
+                                         impl_->b_buf.ptr, true);
+            impl_->run_gdn_conv_prefill(impl_->qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim,
+                                        tmp_sess.state_->conv_states[lin_idx].ptr, impl_->conv_out.ptr);
             impl_->gdn_prefill_f32(impl_->conv_out.ptr, impl_->z_buf.ptr, impl_->a_buf.ptr, impl_->b_buf.ptr, l.a_log,
                                    l.dt_bias, l.linear_norm_weight, c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim,
                                    tmp_sess.state_->rec_states[lin_idx].ptr, impl_->core_out.ptr);
@@ -6783,6 +6820,12 @@ void register_qwen38_cuda_backend() {
           }
           if (const char* env_dg = std::getenv("INGINE_QWEN38_DECODE_GRAPH"); env_dg && env_dg[0] == '0') {
             load_opts.use_decode_graph = false;
+          }
+          if (const char* env_ba = std::getenv("INGINE_QWEN38_FUSED_IN_PROJ_BA"); env_ba && env_ba[0] == '0') {
+            load_opts.use_fused_in_proj_ba = false;
+          }
+          if (const char* env_cr = std::getenv("INGINE_QWEN38_GDN_CONV_RING"); env_cr && env_cr[0] == '0') {
+            load_opts.use_gdn_conv_ring = false;
           }
           if (const char* env_stride = std::getenv("INGINE_QWEN38_THERMAL_CKPT_STRIDE"); env_stride && env_stride[0]) {
             load_opts.thermal_checkpoint_stride = std::max(0, std::atoi(env_stride));

@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import struct
@@ -503,8 +504,228 @@ def quantize_fp8_2d(w_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q.contiguous(), scale.reshape(())
 
 
+def compute_swiglu_fiber_perm(w_down: torch.Tensor) -> torch.Tensor:
+    """Compute S_I descending column-L2 permutation for SwiGLU down_proj ([E, H, I] or [H, I]).
+
+    Permuting down_proj columns by descending L2 norm clusters outlier channels into the same
+    16-element quantization microblocks while leaving SwiGLU output mathematically invariant when
+    the identical permutation is applied to gate_proj and up_proj rows (0 runtime FLOPs / VRAM).
+    """
+    if w_down.ndim == 3:
+        col_l2 = w_down.float().norm(dim=1)  # [E, I]
+        return torch.argsort(col_l2, dim=-1, descending=True, stable=True)
+    if w_down.ndim == 2:
+        col_l2 = w_down.float().norm(dim=0)  # [I]
+        return torch.argsort(col_l2, dim=-1, descending=True, stable=True)
+    raise ValueError(f"Expected 2D or 3D down_proj weight, got shape {tuple(w_down.shape)}")
+
+
+def apply_swiglu_fiber_perm(w: torch.Tensor, perm: torch.Tensor, is_down: bool) -> torch.Tensor:
+    """Apply SwiGLU intermediate-channel permutation to down_proj columns or gate/up rows."""
+    perm_dev = perm.to(device=w.device, dtype=torch.int64)
+    if w.ndim == 3:
+        E, R, K = w.shape
+        if is_down:
+            if perm_dev.shape != (E, K):
+                raise ValueError(f"perm shape {tuple(perm_dev.shape)} != ({E}, {K})")
+            idx = perm_dev.unsqueeze(1).expand(E, R, K)
+            return torch.gather(w, dim=2, index=idx).contiguous()
+        if perm_dev.shape != (E, R):
+            raise ValueError(f"perm shape {tuple(perm_dev.shape)} != ({E}, {R})")
+        idx = perm_dev.unsqueeze(2).expand(E, R, K)
+        return torch.gather(w, dim=1, index=idx).contiguous()
+    if w.ndim == 2:
+        R, K = w.shape
+        if is_down:
+            if perm_dev.shape != (K,):
+                raise ValueError(f"perm shape {tuple(perm_dev.shape)} != ({K},)")
+            return w.index_select(1, perm_dev).contiguous()
+        if perm_dev.shape != (R,):
+            raise ValueError(f"perm shape {tuple(perm_dev.shape)} != ({R},)")
+        return w.index_select(0, perm_dev).contiguous()
+    raise ValueError(f"Expected 2D or 3D SwiGLU weight, got shape {tuple(w.shape)}")
+
+
+def dequantize_codebook_nd(
+    codes: torch.Tensor, scales_fp8: torch.Tensor, scale2: torch.Tensor, fmt: str, K: int, per_expert: bool = False
+) -> torch.Tensor:
+    """Exact inverse of quantize_codebook_nd -> float32 [R, K] or [E, R, K]."""
+    dev = codes.device
+    if per_expert:
+        E, R = int(codes.shape[0]), int(codes.shape[1])
+        c_in = codes
+        s_in = scales_fp8
+        s2_in = scale2.to(device=dev, dtype=torch.float32).view(E, 1, 1, 1)
+    else:
+        E, R = 1, int(codes.shape[0])
+        c_in = codes.unsqueeze(0)
+        s_in = scales_fp8.unsqueeze(0)
+        s2_in = scale2.to(device=dev, dtype=torch.float32).view(1, 1, 1, 1)
+
+    if fmt == "nvfp4":
+        cb = K_E2M1.to(dev)
+        lo = (c_in & 0x0F).to(torch.int64)
+        hi = (c_in >> 4).to(torch.int64)
+        idx = torch.stack([lo, hi], dim=-1).reshape(E, R, K)
+    elif fmt == "atlas2":
+        cb = K_ATLAS2.to(dev)
+        i0 = (c_in & 0x03).to(torch.int64)
+        i1 = ((c_in >> 2) & 0x03).to(torch.int64)
+        i2 = ((c_in >> 4) & 0x03).to(torch.int64)
+        i3 = ((c_in >> 6) & 0x03).to(torch.int64)
+        idx = torch.stack([i0, i1, i2, i3], dim=-1).reshape(E, R, K)
+    elif fmt == "atlas3":
+        cb = K_ATLAS3.to(dev)
+        b32 = c_in.view(E, R, K // 32, 12)
+        lo_bytes = b32[..., :8]
+        hi_bytes = b32[..., 8:]
+        lo = torch.stack(
+            [lo_bytes & 3, (lo_bytes >> 2) & 3, (lo_bytes >> 4) & 3, (lo_bytes >> 6) & 3], dim=-1
+        ).reshape(E, R, K // 32, 32)
+        shifts = torch.arange(8, dtype=torch.uint8, device=dev)
+        hi = ((hi_bytes.unsqueeze(-1) >> shifts) & 1).reshape(E, R, K // 32, 32)
+        idx = (lo | (hi << 2)).to(torch.int64).reshape(E, R, K)
+    else:
+        raise ValueError(f"Unsupported elastic format: {fmt}")
+
+    vals = cb[idx].view(E, R, K // 16, 16)
+    sb = fp8_to_f32(s_in).to(dev).unsqueeze(-1)
+    out = (vals * sb * s2_in).reshape(E, R, K)
+    return out if per_expert else out.squeeze(0)
+
+
+def compute_wiener_beta(
+    y_ref: torch.Tensor,
+    y_approx: torch.Tensor,
+    eps: float = 1e-12,
+    clip_min: float = 0.25,
+    clip_max: float = 4.0,
+) -> float:
+    """Closed-form scalar Wiener optimal rescaling beta* = <y_ref, y_approx> / (||y_approx||^2 + eps)."""
+    yr = y_ref.detach().to(dtype=torch.float64)
+    ya = y_approx.detach().to(dtype=torch.float64)
+    denom = float((ya * ya).sum().item())
+    if denom <= eps:
+        return 1.0
+    num = float((yr * ya).sum().item())
+    beta = num / (denom + eps)
+    if not math.isfinite(beta):
+        return 1.0
+    return float(max(clip_min, min(clip_max, beta)))
+
+
+def load_wiener_beta_json(path: Path) -> dict[int, float]:
+    """Load per-layer Wiener beta_l map from JSON ({'0': 1.04} or {'layers': {'0': 1.04}})."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and isinstance(raw.get("layers"), dict):
+        src_map = raw["layers"]
+    elif isinstance(raw, dict):
+        src_map = raw
+    else:
+        raise ValueError(f"Wiener beta JSON must be an object mapping layer indices to positive floats: {path}")
+    out: dict[int, float] = {}
+    for k, v in src_map.items():
+        il = int(k)
+        b = float(v)
+        if il < 0 or not math.isfinite(b) or b <= 0.0:
+            raise ValueError(f"Invalid Wiener beta for layer {k!r}: {v!r}")
+        out[il] = b
+    return out
+
+
+def fold_wiener_beta_into_pack(
+    pack_dir: Path,
+    layer_betas: dict[int, float],
+    include_shared: bool = False,
+    force_refold: bool = False,
+) -> dict[str, Any]:
+    """Fold per-layer Wiener beta_l into down_proj outer scale tensors in-place (0 extra FLOPs/VRAM).
+
+    Fails closed with ValueError if any target layer was already folded into this pack unless
+    force_refold=True (in which case cumulative beta products are recorded in pack metadata).
+    """
+    from safetensors.torch import load_file
+
+    idx_path = pack_dir / "model.safetensors.index.json"
+    if not idx_path.is_file():
+        raise FileNotFoundError(f"Missing index file in Elastic pack: {idx_path}")
+
+    man_path = pack_dir / "atlas_elastic_manifest.json"
+    qcfg_path = pack_dir / "hf_quant_config.json"
+    man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.is_file() else None
+    qcfg = json.loads(qcfg_path.read_text(encoding="utf-8")) if qcfg_path.is_file() else None
+
+    existing_folded: dict[str, float] = {}
+    if isinstance(man, dict) and isinstance(man.get("wiener_beta_folded"), dict):
+        for k, v in man["wiener_beta_folded"].items():
+            existing_folded[str(k)] = float(v)
+    elif isinstance(qcfg, dict) and isinstance(qcfg.get("atlas_elastic", {}).get("wiener_beta_folded"), dict):
+        for k, v in qcfg["atlas_elastic"]["wiener_beta_folded"].items():
+            existing_folded[str(k)] = float(v)
+
+    already = sorted(il for il in layer_betas if str(il) in existing_folded)
+    if already and not force_refold:
+        raise ValueError(
+            f"Refusing to double-fold Wiener beta on layer(s) {already}; "
+            "already recorded in wiener_beta_folded (pass --force-refold to apply cumulative scaling)"
+        )
+
+    idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+    wm: dict[str, str] = idx_data["weight_map"]
+
+    shard_updates: dict[str, list[tuple[str, float]]] = {}
+    folded_keys: dict[str, float] = {}
+    for il, beta in sorted(layer_betas.items()):
+        key_routed = f"blk.{il}.ffn_down_exps.weight_scale_2"
+        if key_routed in wm:
+            shard_updates.setdefault(wm[key_routed], []).append((key_routed, beta))
+            folded_keys[key_routed] = beta
+        if include_shared:
+            for sk in (f"blk.{il}.ffn_down_shexp.weight_scale_2", f"blk.{il}.ffn_down_shexp.weight_scale"):
+                if sk in wm:
+                    shard_updates.setdefault(wm[sk], []).append((sk, beta))
+                    folded_keys[sk] = beta
+                    break
+
+    updated_shards: dict[str, tuple[int, str]] = {}
+    for fname, entries in shard_updates.items():
+        fpath = pack_dir / fname
+        sd = load_file(str(fpath))
+        for k, beta in entries:
+            sd[k] = (sd[k].to(torch.float32) * float(beta)).contiguous()
+        save_safetensors_atomic(sd, fpath)
+        sidecar = fpath.with_suffix(fpath.suffix + ".sha256")
+        if sidecar.exists():
+            sidecar.unlink()
+        updated_shards[fname] = (fpath.stat().st_size, sha256_file(fpath))
+
+    merged_folded: dict[str, float] = dict(existing_folded)
+    for il, beta in sorted(layer_betas.items()):
+        sk = str(il)
+        merged_folded[sk] = float(merged_folded[sk]) * float(beta) if sk in merged_folded else float(beta)
+    ordered_folded = {str(k): merged_folded[str(k)] for k in sorted(int(x) for x in merged_folded)}
+
+    if isinstance(man, dict):
+        for sh in man.get("shards", []):
+            fn = sh.get("filename")
+            if fn in updated_shards:
+                sh["byte_size"], sh["sha256"] = updated_shards[fn]
+        man["wiener_beta_folded"] = ordered_folded
+        man_path.write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
+
+    if isinstance(qcfg, dict):
+        qcfg.setdefault("atlas_elastic", {})["wiener_beta_folded"] = ordered_folded
+        qcfg_path.write_text(json.dumps(qcfg, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "folded_keys": folded_keys,
+        "updated_shards": list(updated_shards.keys()),
+        "wiener_beta_folded": ordered_folded,
+    }
+
+
 def quantize_codebook_nd(
-    w_f32: torch.Tensor, fmt: str, per_expert: bool = False
+    w_f32: torch.Tensor, fmt: str, per_expert: bool = False, wiener_fit: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Quantize [R, K] or [E, R, K] -> (codes_u8, scales_fp8_e4m3, scale2_f32)."""
     dev = w_f32.device
@@ -588,6 +809,18 @@ def quantize_codebook_nd(
                 hi_b = ((q32 >> 2) & 1).view(de, dr, K // 32, 4, 8).to(torch.int32)
                 hi_bytes = (hi_b << shifts).sum(dim=-1).to(torch.uint8)
                 codes[e0:e1, r0:r1] = torch.cat([lo_bytes, hi_bytes], dim=-1).reshape(de, dr, packed_k)
+
+    if wiener_fit:
+        # Closed-form per-expert Frobenius Wiener refinement folded into FP32 weight_scale_2 (0 runtime FLOPs).
+        for e0 in range(0, E, chunk_e):
+            e1 = min(E, e0 + chunk_e)
+            w_hat = dequantize_codebook_nd(codes[e0:e1], sc_all[e0:e1], scale2[e0:e1], fmt, K, per_expert=True)
+            w_ref = w_f32[e0:e1].to(torch.float32)
+            num = (w_ref.to(torch.float64) * w_hat.to(torch.float64)).sum(dim=(1, 2))
+            den = (w_hat.to(torch.float64) * w_hat.to(torch.float64)).sum(dim=(1, 2))
+            beta_e = torch.where(den > 1e-12, num / (den + 1e-12), torch.ones_like(den)).clamp(0.5, 2.0)
+            scale2[e0:e1] = (scale2[e0:e1] * beta_e.to(torch.float32))
+            del w_hat, w_ref
 
     if not per_expert:
         return codes.squeeze(0).contiguous(), sc_all.squeeze(0).contiguous(), scale2.squeeze(0).reshape(())
@@ -698,7 +931,7 @@ def save_safetensors_atomic(sd: dict[str, torch.Tensor], dst: Path) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Quantize Qwen3.8-Flash-Next GGUF into Elastic atlas-ingine safetensors pack(s)")
-    ap.add_argument("--src", required=True, help="Source Qwen3.8-Flash-Next GGUF directory or first shard")
+    ap.add_argument("--src", default="", help="Source Qwen3.8-Flash-Next GGUF directory or first shard")
     ap.add_argument("--dst", default="", help="Destination Elastic atlas-ingine directory (single-profile mode)")
     ap.add_argument("--profile", choices=sorted(PROFILES), default="atlas-56g")
     ap.add_argument("--profiles", default="",
@@ -718,11 +951,38 @@ def main() -> None:
     ap.add_argument("--ple-chunk-rows", type=int, default=10_000_000,
                     help="Rows per host-only PLE shard (default 10M -> ~0.9 GB NVFP4 shard for dim=160)")
     ap.add_argument("--layers-limit", type=int, default=0, help="Debug only: process only first N layers (0 = all)")
+    ap.add_argument("--fiber-sort", choices=("auto", "on", "off"), default="auto",
+                    help="Offline S_640 down_proj-L2 SwiGLU fiber-sort: auto (atlas2/atlas3 only), on (all), or off")
+    ap.add_argument("--wiener-weight-fit", choices=("on", "off"), default="on",
+                    help="Closed-form per-expert Frobenius Wiener scale2 refinement folded into down/gate/up scale2")
+    ap.add_argument("--wiener-beta-json", default="",
+                    help="Optional JSON mapping layer_idx -> post-cleaving closed-form Wiener beta_l folded into down_proj scale2")
+    ap.add_argument("--wiener-include-shared", action="store_true",
+                    help="Also fold per-layer Wiener beta_l into shared expert ffn_down_shexp scale")
+    ap.add_argument("--fold-wiener-only", action="store_true",
+                    help="Fold --wiener-beta-json directly into an existing Elastic pack at --dst without re-quantizing")
+    ap.add_argument("--force-refold", action="store_true",
+                    help="Allow --fold-wiener-only to apply cumulative Wiener beta scaling onto layers already folded")
     args = ap.parse_args()
 
     if args.threads > 0:
         torch.set_num_threads(args.threads)
 
+    wiener_betas: dict[int, float] = load_wiener_beta_json(Path(args.wiener_beta_json)) if args.wiener_beta_json else {}
+    if args.fold_wiener_only:
+        if not args.dst or not wiener_betas:
+            raise ValueError("--fold-wiener-only requires both --dst and --wiener-beta-json")
+        res = fold_wiener_beta_into_pack(
+            Path(args.dst).resolve(),
+            wiener_betas,
+            include_shared=args.wiener_include_shared,
+            force_refold=args.force_refold,
+        )
+        print(f"FOLDED WIENER BETA: {len(res['folded_keys'])} keys across {len(res['updated_shards'])} shard(s)", flush=True)
+        return
+
+    if not args.src:
+        raise ValueError("--src is required unless --fold-wiener-only is specified")
     src = Path(args.src).resolve()
     dev = torch.device(args.device if (args.device.startswith("cuda") and torch.cuda.is_available()) else "cpu")
     t0 = time.time()
@@ -848,13 +1108,20 @@ def main() -> None:
             else:
                 w_f32 = read_gguf_tensor_f32(t, dev=dev).to(dev)
                 prefix = name[:-len(".weight")]
+                shexp_beta = 1.0
+                if args.wiener_include_shared and name.startswith("blk.") and name.endswith(".ffn_down_shexp.weight"):
+                    shexp_beta = wiener_betas.get(int(name.split(".")[1]), 1.0)
                 if dense_fmt == "fp8":
                     q, sc = quantize_fp8_2d(w_f32)
+                    if shexp_beta != 1.0:
+                        sc = (sc.to(torch.float32) * float(shexp_beta)).reshape(())
                     dense_sd[prefix + ".weight"] = q.cpu()
                     dense_sd[prefix + ".weight_scale"] = sc.cpu()
                     dense_qlayers[prefix] = {"quant_algo": "FP8"}
                 else:
                     codes, sc, sc2 = quantize_codebook_nd(w_f32, dense_fmt, per_expert=False)
+                    if shexp_beta != 1.0:
+                        sc2 = (sc2.to(torch.float32) * float(shexp_beta)).reshape(())
                     dense_sd[prefix + ".weight"] = codes.cpu()
                     dense_sd[prefix + ".weight_scale"] = sc.cpu()
                     dense_sd[prefix + ".weight_scale_2"] = sc2.cpu()
@@ -908,19 +1175,44 @@ def main() -> None:
             print(f"  [L{il:02d}/{n_layers - 1:02d}] RESUMED ({len(fmt_to_profs)} fmts, {time.time() - tl:.1f}s)", flush=True)
             continue
 
-        # Dequantize gate/up/down ONCE onto dev (GPU) and quantize for every missing format needed here.
+        # Dequantize down FIRST (for offline S_640 down_proj-L2 SwiGLU fiber-sort), then gate/up,
+        # quantizing each tensor ONCE onto dev for every missing format needed at layer `il`.
+        # In `auto` mode, S_640 fiber-sort applies to atlas2/atlas3 (which lack a 0.0 centroid and gain
+        # ~3.5x lower MSE) while leaving nvfp4 (logarithmic E2M1 with 0.0) unsorted.
         fmt_sds: dict[str, dict[str, torch.Tensor]] = {f: {} for f in missing_fmts}
-        for suffix in ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"):
+        use_wiener_fit = (args.wiener_weight_fit == "on")
+        sorted_fmts = [f for f in missing_fmts if (args.fiber_sort == "on" or (args.fiber_sort == "auto" and f in ("atlas2", "atlas3")))]
+        unsorted_fmts = [f for f in missing_fmts if f not in sorted_fmts]
+        fiber_perm: torch.Tensor | None = None
+        for suffix in ("ffn_down_exps", "ffn_gate_exps", "ffn_up_exps"):
             tname = f"blk.{il}.{suffix}.weight"
             w_f32 = read_gguf_tensor_f32(tensors[tname], dev=dev).to(dev)
             prefix = f"blk.{il}.{suffix}"
-            for tfmt in missing_fmts:
-                codes, sc, sc2 = quantize_codebook_nd(w_f32, tfmt, per_expert=True)
+            layer_beta = wiener_betas.get(il, 1.0) if suffix == "ffn_down_exps" else 1.0
+            for tfmt in unsorted_fmts:
+                codes, sc, sc2 = quantize_codebook_nd(w_f32, tfmt, per_expert=True, wiener_fit=use_wiener_fit)
+                if layer_beta != 1.0:
+                    sc2 = (sc2.to(torch.float32) * float(layer_beta)).contiguous()
                 fmt_sds[tfmt][prefix + ".weight"] = codes.cpu()
                 fmt_sds[tfmt][prefix + ".weight_scale"] = sc.cpu()
                 fmt_sds[tfmt][prefix + ".weight_scale_2"] = sc2.cpu()
                 del codes, sc, sc2
+            if sorted_fmts:
+                if suffix == "ffn_down_exps":
+                    fiber_perm = compute_swiglu_fiber_perm(w_f32).cpu()
+                    w_f32 = apply_swiglu_fiber_perm(w_f32, fiber_perm, is_down=True)
+                elif fiber_perm is not None:
+                    w_f32 = apply_swiglu_fiber_perm(w_f32, fiber_perm, is_down=False)
+                for tfmt in sorted_fmts:
+                    codes, sc, sc2 = quantize_codebook_nd(w_f32, tfmt, per_expert=True, wiener_fit=use_wiener_fit)
+                    if layer_beta != 1.0:
+                        sc2 = (sc2.to(torch.float32) * float(layer_beta)).contiguous()
+                    fmt_sds[tfmt][prefix + ".weight"] = codes.cpu()
+                    fmt_sds[tfmt][prefix + ".weight_scale"] = sc.cpu()
+                    fmt_sds[tfmt][prefix + ".weight_scale_2"] = sc2.cpu()
+                    del codes, sc, sc2
             del w_f32
+        del fiber_perm
 
         for tfmt, plist in fmt_to_profs.items():
             first_p = plist[0]
@@ -1040,6 +1332,14 @@ def main() -> None:
                 "gpu_weight_bytes": st["gpu_bytes"],
                 "ple_host_bytes": st["ple_bytes"],
                 "ple": ple_info,
+                "fiber_sort": (
+                    "s640_down_l2"
+                    if (args.fiber_sort == "on" or (args.fiber_sort == "auto" and any(f in ("atlas2", "atlas3") for f in st["layer_formats"])))
+                    else "none"
+                ),
+                "fiber_sort_mode": args.fiber_sort,
+                "wiener_weight_fit": (args.wiener_weight_fit == "on"),
+                "wiener_beta_folded": {str(k): v for k, v in sorted(wiener_betas.items())},
                 "source": str(src),
             },
         }

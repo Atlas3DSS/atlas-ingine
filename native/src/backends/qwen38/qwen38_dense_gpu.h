@@ -72,6 +72,8 @@ struct Qwen38DenseLoadOptions {
   bool use_fp8_prefill = true;        // Phase 5 native cuBLASLt FP8 E4M3 prefill on SM >= 89 (auto-fallback to BF16)
   bool use_gdn_tf32 = true;           // Phase 5 TF32 TensorCore GDN WY batched GEMMs on SM >= 80 (SM70 stays FP32)
   bool use_decode_graph = true;       // Phase 5 CUDA Graph capture for batched decode (B < 16; INGINE_QWEN38_DECODE_GRAPH=0 off)
+  bool use_fused_in_proj_ba = true;   // Fused BF16 in_proj_a+in_proj_b GEMV across GDN layers (INGINE_QWEN38_FUSED_IN_PROJ_BA=0 off)
+  bool use_gdn_conv_ring = true;      // Coalesced zero-copy 3-tap GDN conv1d ring (INGINE_QWEN38_GDN_CONV_RING=0 off)
   int park_mb = 0;                // Tier-0 VRAM conversation parking + cold Q4 pool MiB (-1 auto, 0 off, >0 cap)
   int park_host_mb = 0;           // Tier-1 pinned host RAM conversation parking MiB (0 off, >0 cap)
   bool thermal_enabled = false;   // Phase 2 H256 rotated Q4_0 Thermal KV overflow (up to 5M logical context)
