@@ -399,17 +399,20 @@ void test_nvfp4_and_tc_kernels_gpu() {
 
     const bool uses_tc_bf16 = tc.tc_bf16_supported() && (T >= 8);
     std::vector<float> y_ref_bf16(static_cast<std::size_t>(T) * N, 0.0f);
+    std::vector<float> y_ref_bf16_fp32x(static_cast<std::size_t>(T) * N, 0.0f);
     for (int t = 0; t < T; ++t) {
       for (int o = 0; o < N; ++o) {
-        double acc = 0.0;
+        double acc_exact = 0.0;
+        double acc_fp32x = 0.0;
         for (int k = 0; k < K; ++k) {
-          const float x_val = uses_tc_bf16 ? glm5_bf16_bits_to_f32(glm5_f32_to_bf16_bits(
-                                                 x_h[static_cast<std::size_t>(t) * K + k]))
-                                           : x_h[static_cast<std::size_t>(t) * K + k];
-          acc += static_cast<double>(x_val) *
-                 static_cast<double>(glm5_bf16_bits_to_f32(w_bf16[static_cast<std::size_t>(o) * K + k]));
+          const float x_f32 = x_h[static_cast<std::size_t>(t) * K + k];
+          const float x_val = uses_tc_bf16 ? glm5_bf16_bits_to_f32(glm5_f32_to_bf16_bits(x_f32)) : x_f32;
+          const double w_val = static_cast<double>(glm5_bf16_bits_to_f32(w_bf16[static_cast<std::size_t>(o) * K + k]));
+          acc_exact += static_cast<double>(x_val) * w_val;
+          acc_fp32x += static_cast<double>(x_f32) * w_val;
         }
-        y_ref_bf16[static_cast<std::size_t>(t) * N + o] = static_cast<float>(acc);
+        y_ref_bf16[static_cast<std::size_t>(t) * N + o] = static_cast<float>(acc_exact);
+        y_ref_bf16_fp32x[static_cast<std::size_t>(t) * N + o] = static_cast<float>(acc_fp32x);
       }
     }
 
@@ -421,7 +424,7 @@ void test_nvfp4_and_tc_kernels_gpu() {
     float diff_bf16_vs_fp32x = 0.0f;
     for (std::size_t i = 0; i < y_ref_bf16.size(); ++i) {
       diff_bf16 = std::max(diff_bf16, std::fabs(y_ref_bf16[i] - y_bf16[i]));
-      diff_bf16_vs_fp32x = std::max(diff_bf16_vs_fp32x, std::fabs(y_ref[i] - y_bf16[i]));
+      diff_bf16_vs_fp32x = std::max(diff_bf16_vs_fp32x, std::fabs(y_ref_bf16_fp32x[i] - y_bf16[i]));
     }
     check(diff_bf16 < 1e-3f,
           "Glm5TcContext::linear_bf16 T=" + std::to_string(T) + " max_diff_exact=" + std::to_string(diff_bf16));
