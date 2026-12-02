@@ -262,6 +262,7 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   int begin_slot_prefill(const ingine::model::Prompt& prompt, int max_new_tokens,
                          const ingine::model::Sampling& sampling) override;
   int slot_prefill_remaining_tokens(int slot) const override;
+  int slot_max_new_tokens(int slot, int requested_max_new) const override;
   bool step_slot_prefill(int slot, std::int32_t& first_token, ingine::model::GenerateStats& stats) override;
   int start_slot(const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
                  std::int32_t& first_token, ingine::model::GenerateStats& stats) override;

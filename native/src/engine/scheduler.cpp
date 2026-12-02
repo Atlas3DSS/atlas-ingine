@@ -461,7 +461,8 @@ void Scheduler::loop_batched() {
             }
             break;
           }
-          prefilling.push_back(PrefillEntry{std::move(job), slot, eff_max});
+          const int admitted_max = std::max(1, std::min(eff_max, generator_.slot_max_new_tokens(slot, eff_max)));
+          prefilling.push_back(PrefillEntry{std::move(job), slot, admitted_max});
           continue;
         }
         int32_t first_tok = 0;
@@ -494,12 +495,13 @@ void Scheduler::loop_batched() {
           remove_active_job(job);
           continue;
         }
+        const int admitted_max = std::max(1, std::min(eff_max, generator_.slot_max_new_tokens(slot, eff_max)));
         job->push({first_tok});
-        if (stop_ids_.contains(first_tok) || eff_max <= 1 || job->cancelled()) {
+        if (stop_ids_.contains(first_tok) || admitted_max <= 1 || job->cancelled()) {
           job->finish();
           remove_active_job(job);
         } else {
-          live.push_back(SlotEntry{std::move(job), slot, first_tok, 1, eff_max});
+          live.push_back(SlotEntry{std::move(job), slot, first_tok, 1, admitted_max});
           slot_guard.release();
         }
       } catch (const std::exception& e) {

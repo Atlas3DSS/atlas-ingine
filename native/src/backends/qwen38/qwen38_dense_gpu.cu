@@ -3889,8 +3889,12 @@ void Qwen38DenseBackend::evaluate_teacher_forced_on_session(Qwen38DenseSession& 
 
   const bool allow_reuse = impl_->opts.prefix_cache && req.use_prefix_cache;
   const auto tl0 = std::chrono::steady_clock::now();
-  ingine::model::SessionLookupResult lk = ingine::model::restore_session_prefix(
-      sess, ingine::model::SessionLookupQuery{req_id, req.prompt.ids, req.token_mask, req.prompt.images, allow_reuse});
+  ingine::model::SessionLookupResult lk =
+      sess.state_->thermal_active
+          ? ingine::model::SessionLookupResult{false, 0, ingine::model::Reuse::None, "session_in_thermal_mode"}
+          : ingine::model::restore_session_prefix(
+                sess,
+                ingine::model::SessionLookupQuery{req_id, req.prompt.ids, req.token_mask, req.prompt.images, allow_reuse});
   impl_->last_lookup_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tl0).count();
 
   const int V = manifest().config.vocab_size;
@@ -4116,7 +4120,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
 
   // Seamless Phase 2 Thermal KV overflow path (>=589K / 5M logical context in bounded physical VRAM)
   // with persistent multi-session prefix/parking reuse and bounded cgroup-safe Host RAM accounting.
-  const bool engage_thermal = impl_->opts.thermal_enabled &&
+  const bool engage_thermal = impl_->opts.thermal_enabled && (S > 1) &&
                               (static_cast<int>(S) + eff_max_new > impl_->opts.max_ctx ||
                                static_cast<int>(S) >= impl_->opts.thermal_vram_max_tokens);
   if (engage_thermal) {
@@ -4228,6 +4232,9 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
           lookup_reason = tlookup.from_vram ? "thermal_promote_vram_parked" : "thermal_promote_host_parked";
           impl_->restore_parked_checkpoint(sess, *tlookup.entry, tlookup.from_vram);
           auto& st = *sess.state_;
+          st.index.reset(req_id);
+          st.tip_logits.clear();
+          st.index.clear_tip_logits();
           st.thermal_active = true;
           st.thermal_active_len = static_cast<int>(reused_len);
           st.thermal_logical_len = static_cast<std::int64_t>(reused_len);
@@ -4315,6 +4322,16 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
                                            /*is_root_prefix=*/false, /*is_intermediate=*/false, &evictions);
       }
     } else {
+      if (reused_len == 0 && ctx_ids.empty()) {
+        sess.reset();
+        auto& st = *sess.state_;
+        st.thermal_active = true;
+        st.thermal_active_len = 0;
+        st.thermal_logical_len = 0;
+        st.thermal_slot_logical_pos.clear();
+        st.thermal_slot_rope_pos.clear();
+        st.thermal_slot_token_ids.clear();
+      }
       tstats.logical_tokens_streamed = sess.state_->thermal_logical_len;
       tstats.active_vram_tokens = sess.state_->thermal_active_len;
       tstats.parked_ram_tokens = active_store->total_parked_tokens();
@@ -4366,10 +4383,14 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     stats.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
     return stats;
   }
+  eff_max_new = std::max(1, std::min(eff_max_new, impl_->opts.max_ctx - static_cast<int>(S)));
   const auto tl0 = std::chrono::steady_clock::now();
   const ingine::model::SessionLookupQuery lquery{req_id, req.prompt.ids, req.token_mask, req.prompt.images,
                                                  allow_reuse};
-  ingine::model::SessionLookupResult live_lookup = ingine::model::lookup_session_prefix(sess, lquery);
+  ingine::model::SessionLookupResult live_lookup =
+      sess.state_->thermal_active
+          ? ingine::model::SessionLookupResult{false, 0, ingine::model::Reuse::None, "session_in_thermal_mode"}
+          : ingine::model::lookup_session_prefix(sess, lquery);
   Qwen38ParkedLookup parked_lookup{};
   if (allow_reuse && impl_->parked_cache && impl_->parked_cache->enabled()) {
     parked_lookup = impl_->parked_cache->find_longest_prefix(req_id, req.prompt.ids, req.token_mask);
@@ -4629,7 +4650,7 @@ int Qwen38DenseBackend::begin_slot_prefill(const ingine::model::Prompt& prompt, 
     bs.can_save_ckpt = bs.allow_reuse && bs.req_id.is_reusable_with(bs.req_id);
 
     const std::size_t S = bs.owned_ids.size();
-    const bool engage_thermal = impl_->opts.thermal_enabled &&
+    const bool engage_thermal = impl_->opts.thermal_enabled && (S > 1) &&
                                 (static_cast<int>(S) + eff_max_new > impl_->opts.max_ctx ||
                                  static_cast<int>(S) >= impl_->opts.thermal_vram_max_tokens);
     bs.is_thermal = engage_thermal;
@@ -4714,6 +4735,9 @@ int Qwen38DenseBackend::begin_slot_prefill(const ingine::model::Prompt& prompt, 
             lookup_reason = tlookup.from_vram ? "thermal_promote_vram_parked" : "thermal_promote_host_parked";
             impl_->restore_parked_checkpoint(sess, *tlookup.entry, tlookup.from_vram);
             auto& st = *sess.state_;
+            st.index.reset(bs.req_id);
+            st.tip_logits.clear();
+            st.index.clear_tip_logits();
             st.thermal_active = true;
             st.thermal_active_len = static_cast<int>(reused_len);
             st.thermal_logical_len = static_cast<std::int64_t>(reused_len);
@@ -4739,6 +4763,16 @@ int Qwen38DenseBackend::begin_slot_prefill(const ingine::model::Prompt& prompt, 
 
       bs.thermal_cursor = reused_len;
       bs.thermal_context_done = (reused_len >= bs.thermal_ctx_len);
+      if (reused_len == 0 && bs.thermal_context_done) {
+        sess.reset();
+        auto& st = *sess.state_;
+        st.thermal_active = true;
+        st.thermal_active_len = 0;
+        st.thermal_logical_len = 0;
+        st.thermal_slot_logical_pos.clear();
+        st.thermal_slot_rope_pos.clear();
+        st.thermal_slot_token_ids.clear();
+      }
       bs.stats.reuse = thermal_reuse;
       bs.stats.reused_tokens = static_cast<int>(reused_len);
       bs.stats.restored_bytes = (reused_len > 0) ? sess.last_restore_bytes() : 0ull;
@@ -4773,10 +4807,14 @@ int Qwen38DenseBackend::begin_slot_prefill(const ingine::model::Prompt& prompt, 
                   [](const auto& a, const auto& b) { return a.pos < b.pos; });
       }
     } else {
+      bs.max_new_tokens = std::max(1, std::min(eff_max_new, impl_->opts.max_ctx - static_cast<int>(S)));
       const auto tl0 = std::chrono::steady_clock::now();
       const std::span<const std::int32_t> id_span(bs.owned_ids);
       const ingine::model::SessionLookupQuery lquery{bs.req_id, id_span, {}, prompt.images, bs.allow_reuse};
-      const ingine::model::SessionLookupResult live_lookup = ingine::model::lookup_session_prefix(sess, lquery);
+      const ingine::model::SessionLookupResult live_lookup =
+          sess.state_->thermal_active
+              ? ingine::model::SessionLookupResult{false, 0, ingine::model::Reuse::None, "session_in_thermal_mode"}
+              : ingine::model::lookup_session_prefix(sess, lquery);
       Qwen38ParkedLookup parked_lookup{};
       if (bs.allow_reuse && impl_->parked_cache && impl_->parked_cache->enabled()) {
         parked_lookup = impl_->parked_cache->find_longest_prefix(bs.req_id, id_span, {});
@@ -4906,6 +4944,13 @@ int Qwen38DenseBackend::slot_prefill_remaining_tokens(int slot) const {
   return static_cast<int>(bs.owned_ids.size() - std::min(bs.dense_cursor, bs.owned_ids.size()));
 }
 
+int Qwen38DenseBackend::slot_max_new_tokens(int slot, int requested_max_new) const {
+  if (slot < 0 || slot >= impl_->opts.max_batch) return requested_max_new;
+  const auto& bs = impl_->batch_slots[static_cast<std::size_t>(slot)];
+  if (!bs.in_use || bs.max_new_tokens <= 0) return requested_max_new;
+  return std::min(requested_max_new, bs.max_new_tokens);
+}
+
 bool Qwen38DenseBackend::step_slot_prefill(int slot, std::int32_t& first_token, ingine::model::GenerateStats& stats) {
   impl_->ctx.bind_to_current_thread();
   if (slot < 0 || slot >= impl_->opts.max_batch) {
@@ -4938,6 +4983,7 @@ bool Qwen38DenseBackend::step_slot_prefill(int slot, std::int32_t& first_token, 
         next_end = bs.thermal_stops[bs.thermal_stop_idx].pos;
         hit_stop = true;
       }
+      const auto tc0 = std::chrono::steady_clock::now();
       if (next_end > bs.thermal_cursor) {
         stream_prefill_thermal(sess, ctx_ids.subspan(bs.thermal_cursor, next_end - bs.thermal_cursor), bs.tcfg,
                                *bs.thermal_store, bs.tstats, /*reset_first=*/(bs.thermal_cursor == 0));
@@ -4959,16 +5005,18 @@ bool Qwen38DenseBackend::step_slot_prefill(int slot, std::int32_t& first_token, 
         }
         bs.thermal_context_done = true;
       }
+      bs.prefill_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
       if (!bs.thermal_context_done || had_context_work) {
         return false;
       }
     }
 
+    const auto tr0 = std::chrono::steady_clock::now();
     std::vector<float> logits;
     impl_->thermal_rehydrate_and_prefill_query(sess, qry_ids, bs.max_new_tokens, bs.tcfg, *bs.thermal_store, logits,
                                                bs.tstats);
-    bs.stats.prefill_seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - bs.t_prefill_start).count();
+    bs.prefill_work_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+    bs.stats.prefill_seconds = bs.prefill_work_ms / 1000.0;
     bs.stats.cache_evictions = bs.cache_evictions;
     bs.stats.elastic_compactions = bs.tstats.compactions;
     bs.stats.elastic_parked_ram_bytes = bs.thermal_store->used_ram_bytes();

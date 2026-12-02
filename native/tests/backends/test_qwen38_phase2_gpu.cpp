@@ -1558,6 +1558,144 @@ void test_phase4_multislot_chunked_prefill_and_batched_decode(const std::filesys
   std::printf("  [OK] Phase 4 Multi-Slot (--max-batch 4) chunked-prefill SRPT + batched mixed Dense/Thermal decode (4/4 exact parity)\n");
 }
 
+void test_phase4_b1_b2_b3_regressions(const std::filesystem::path& dir, const CheckpointPinSpec& pins) {
+  Qwen38DenseLoadOptions opts;
+  opts.model_dir = dir;
+  opts.max_ctx = 256;
+  opts.logical_max_ctx = 4096;
+  opts.prefill_chunk = 64;
+  opts.max_batch = 2;
+  opts.verify_pins = true;
+  opts.expected_pins = pins;
+  opts.use_calibrated_fp8 = true;
+  opts.prefix_cache = true;
+  opts.thermal_enabled = true;
+  opts.thermal_vram_max_tokens = 160;
+  opts.thermal_vram_target_tokens = 96;
+  opts.thermal_q_tail_tokens = 16;
+  opts.thermal_checkpoint_stride = 128;
+  opts.thermal_max_intermediate_checkpoints = 2;
+  opts.park_mb = 32;
+  opts.park_host_mb = 16;
+
+  Sampling greedy;
+  greedy.temperature = 0.0f;
+  greedy.top_k = 1;
+  greedy.seed = 42;
+
+  auto make_seq = [](std::uint32_t seed, int len) {
+    std::mt19937 r(seed);
+    std::uniform_int_distribution<std::int32_t> d(0, 63);
+    std::vector<std::int32_t> v(static_cast<std::size_t>(len));
+    for (auto& x : v) x = d(r);
+    return v;
+  };
+  const auto p_prefix = make_seq(501, 80);
+  auto p_thermal = p_prefix;
+  {
+    const auto ext = make_seq(502, 240);
+    p_thermal.insert(p_thermal.end(), ext.begin(), ext.end());  // 320 > max_ctx=256
+  }
+  auto p_dense_c = p_prefix;
+  {
+    const auto ext = make_seq(503, 8);
+    p_dense_c.insert(p_dense_c.end(), ext.begin(), ext.end());  // 88 < 160
+  }
+  const std::vector<std::int32_t> p_single_tok = {7};
+
+  // Pure isolated baselines (use_cache=false on fresh backend).
+  std::vector<std::int32_t> ref_c12, ref_s1_16;
+  {
+    Qwen38DenseBackend ref_be(opts);
+    ref_c12 = run_generate(ref_be, p_dense_c, 12, greedy, {}, "b-ref", /*use_cache=*/false, 0, nullptr);
+    ref_be.reset_session();
+    ref_s1_16 = run_generate(ref_be, p_single_tok, 16, greedy, {}, "b-ref", /*use_cache=*/false, 0, nullptr);
+  }
+  CHECK(ref_c12.size() == 12);
+  CHECK(ref_s1_16.size() == 16);
+  const std::vector<std::int32_t> ref_c6(ref_c12.begin(), ref_c12.begin() + 6);
+
+  auto collect = [](const std::shared_ptr<ingine::engine::Job>& j) {
+    std::vector<std::int32_t> out;
+    for (;;) {
+      auto b = j->take(std::chrono::seconds(30));
+      CHECK(!b.failure.has_value());
+      out.insert(out.end(), b.tokens.begin(), b.tokens.end());
+      if (b.end) break;
+    }
+    return out;
+  };
+
+  Qwen38DenseBackend be(opts);
+  ingine::engine::Scheduler sched(be, /*stop_ids=*/{}, /*max_queue=*/8);
+
+  // [B1] Dense prefix park -> Thermal promotion on slot 0 -> subsequent Dense request sharing prefix on slot 0
+  //      with bypass_prefix_cache=false MUST NOT hit stale st.index with thermal_active==true.
+  {
+    auto j_a = std::make_shared<ingine::engine::Job>(p_prefix, 4, greedy, std::vector<PromptImage>{}, 0, "ns-b1", false);
+    CHECK(sched.submit(j_a));
+    (void)collect(j_a);
+    CHECK(j_a->prefill_stats().has_value() && j_a->prefill_stats()->kv_mode == "dense");
+
+    auto j_b = std::make_shared<ingine::engine::Job>(p_thermal, 4, greedy, std::vector<PromptImage>{}, 0, "ns-b1", false);
+    CHECK(sched.submit(j_b));
+    const auto out_b = collect(j_b);
+    CHECK(out_b.size() == 4);
+    CHECK(j_b->prefill_stats().has_value() && j_b->prefill_stats()->kv_mode == "thermal-q4");
+    CHECK(j_b->prefill_stats()->reused_tokens == 80);  // proves Dense->Thermal promotion fired
+
+    auto j_c = std::make_shared<ingine::engine::Job>(p_dense_c, 6, greedy, std::vector<PromptImage>{}, 0, "ns-b1", false);
+    CHECK(sched.submit(j_c));
+    const auto out_c = collect(j_c);
+    CHECK(j_c->prefill_stats().has_value() && j_c->prefill_stats()->kv_mode == "dense");
+    CHECK(out_c == ref_c6);
+  }
+
+  // [B2] Concurrent Thermal request with max_new_tokens=2000 (> max_ctx=256) + live Dense request (12 tokens):
+  //      Scheduler MUST clamp Thermal slot via slot_max_new_tokens() so BOTH succeed with zero batch-wide abort.
+  {
+    auto j_big = std::make_shared<ingine::engine::Job>(p_thermal, 2000, greedy, std::vector<PromptImage>{}, 0, "ns-b2", false);
+    auto j_peer = std::make_shared<ingine::engine::Job>(p_dense_c, 12, greedy, std::vector<PromptImage>{}, 0, "ns-b2", false);
+    CHECK(sched.submit(j_big));
+    CHECK(sched.submit(j_peer));
+    const auto out_peer = collect(j_peer);
+    const auto out_big = collect(j_big);
+    CHECK(j_big->prefill_stats().has_value() && j_big->prefill_stats()->kv_mode == "thermal-q4");
+    CHECK(j_big->prefill_stats()->prefill_seconds >= 0.0);
+    CHECK(!out_big.empty() && out_big.size() < static_cast<std::size_t>(opts.max_ctx));
+    CHECK(out_peer == ref_c12);
+  }
+
+  // [B3] S==1 prompt with max_new_tokens > max_ctx immediately after Thermal j_big released slot 0:
+  //      MUST stay Dense, reset cleanly with zero stale Thermal state, cap cleanly at max_ctx-1=255, and match ref_s1_16.
+  {
+    auto j_s1 = std::make_shared<ingine::engine::Job>(p_single_tok, 2000, greedy, std::vector<PromptImage>{}, 0, "ns-b3", false);
+    CHECK(sched.submit(j_s1));
+    const auto out_s1 = collect(j_s1);
+    CHECK(j_s1->prefill_stats().has_value() && j_s1->prefill_stats()->kv_mode == "dense");
+    CHECK(out_s1.size() == static_cast<std::size_t>(opts.max_ctx - 1));
+    CHECK(std::vector<std::int32_t>(out_s1.begin(), out_s1.begin() + 16) == ref_s1_16);
+  }
+
+  sched.close();
+
+  // Also verify single-slot generate_request [B1] (Dense -> Thermal-promote -> Dense) and [B3] (Thermal -> S==1).
+  {
+    Qwen38DenseBackend single_be(opts);
+    (void)run_generate(single_be, p_prefix, 4, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    (void)run_generate(single_be, p_thermal, 4, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    const auto out_c_single = run_generate(single_be, p_dense_c, 6, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    CHECK(out_c_single == ref_c6);
+
+    (void)run_generate(single_be, p_thermal, 4, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    const auto out_s1_single = run_generate(single_be, p_single_tok, 2000, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    CHECK(out_s1_single.size() == static_cast<std::size_t>(opts.max_ctx - 1));
+    CHECK(std::vector<std::int32_t>(out_s1_single.begin(), out_s1_single.begin() + 16) == ref_s1_16);
+  }
+
+  std::printf("  [OK] Phase 4 [B1]-[B3] regressions: Dense->Thermal-promote->Dense parity, clamped max_new_tokens concurrency, and S==1 large-max_new isolation\n");
+}
+
 int main() {
   {
     const auto gemm = Qwen38DenseBackend::self_check_gemm_parity(0);
@@ -1579,6 +1717,7 @@ int main() {
   test_phase4_attn_tc_flash_parity_and_speed();
   test_phase4_gpu_thermal_pack_parity_and_speed();
   test_phase4_multislot_chunked_prefill_and_batched_decode(td.path, pins);
+  test_phase4_b1_b2_b3_regressions(td.path, pins);
   std::printf("PASS test_qwen38_phase2_gpu\n");
   return 0;
 }

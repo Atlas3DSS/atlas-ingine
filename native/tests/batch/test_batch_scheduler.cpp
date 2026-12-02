@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -1277,6 +1278,13 @@ class FakeChunkedPrefillGenerator final : public ingine::model::Generator {
     return std::max(0, s.prompt_len - s.cursor);
   }
 
+  int slot_max_new_tokens(int slot, int requested_max_new) const override {
+    const auto& s = slots_.at(static_cast<std::size_t>(slot));
+    auto it = seed_max_new_cap.find(s.seed_tok);
+    if (it != seed_max_new_cap.end()) return std::min(requested_max_new, it->second);
+    return requested_max_new;
+  }
+
   bool step_slot_prefill(int slot, int32_t& first_token, GenerateStats& stats) override {
     auto& s = slots_.at(static_cast<std::size_t>(slot));
     const int step = std::min(chunk_size_, s.prompt_len - s.cursor);
@@ -1284,6 +1292,7 @@ class FakeChunkedPrefillGenerator final : public ingine::model::Generator {
     prefill_chunks_executed.fetch_add(1, std::memory_order_relaxed);
     event_log.push_back("P" + std::to_string(s.seed_tok) + ":" + std::to_string(s.cursor) + "/" +
                         std::to_string(s.prompt_len));
+    if (on_prefill_chunk) on_prefill_chunk(s.seed_tok, s.cursor, s.prompt_len);
     if (s.cursor >= s.prompt_len) {
       s.prefill_done = true;
       first_token = s.seed_tok * 100 + 1;
@@ -1315,6 +1324,8 @@ class FakeChunkedPrefillGenerator final : public ingine::model::Generator {
   std::atomic<int> decode_steps_executed{0};
   std::atomic<int> released_slots{0};
   std::vector<std::string> event_log;
+  std::function<void(int seed_tok, int cursor, int prompt_len)> on_prefill_chunk;
+  std::unordered_map<int, int> seed_max_new_cap;
 
  private:
   struct Slot {
@@ -1380,6 +1391,74 @@ void test_chunked_prefill_srpt_interleave_and_cancel() {
   CHECK(idx_first_decode < idx_long_done);
 }
 
+void test_chunked_prefill_midflight_cancel_and_slot_cap() {
+  auto collect_all = [](const std::shared_ptr<Job>& j) {
+    std::vector<int32_t> out;
+    for (;;) {
+      auto b = j->take(std::chrono::seconds(5));
+      CHECK(!b.failure.has_value());
+      out.insert(out.end(), b.tokens.begin(), b.tokens.end());
+      if (b.end) break;
+    }
+    return out;
+  };
+
+  // 1. Deterministic mid-prefill cancellation AFTER chunk 1 executes inside step_slot_prefill():
+  //    SRPT picks seed=3 (16 tok < 32 tok) first; chunk 1 completes (P3:4/16) and cancels cancel_mid
+  //    mid-flight; Scheduler MUST retire_prefill + release_slot before chunk 2 (P3:8/16 never runs).
+  {
+    FakeChunkedPrefillGenerator gen(4, /*chunk_size=*/4);
+    auto long_job = std::make_shared<Job>(std::vector<int32_t>(32, 1), 4, Sampling{});
+    auto cancel_mid = std::make_shared<Job>(std::vector<int32_t>(16, 3), 6, Sampling{});
+    std::atomic<bool> fired_cancel{false};
+    gen.on_prefill_chunk = [&](int seed_tok, int cursor, int /*prompt_len*/) {
+      if (seed_tok == 3 && cursor == 4) {
+        cancel_mid->cancel();
+        fired_cancel.store(true, std::memory_order_release);
+      }
+    };
+    Scheduler sched(gen, /*stop_ids=*/{9999}, /*max_queue=*/8);
+    CHECK(sched.submit(cancel_mid));
+    CHECK(sched.submit(long_job));
+
+    const auto cancel_out = collect_all(cancel_mid);
+    const auto long_out = collect_all(long_job);
+    sched.close();
+
+    CHECK(fired_cancel.load(std::memory_order_acquire));
+    CHECK(cancel_out.empty());
+    CHECK(long_out == (std::vector<int32_t>{101, 102, 103, 104}));
+    CHECK(gen.released_slots.load() == 2);
+    bool saw_chunk1 = false, saw_chunk2 = false;
+    for (const auto& ev : gen.event_log) {
+      if (ev == "P3:4/16") saw_chunk1 = true;
+      if (ev == "P3:8/16") saw_chunk2 = true;
+    }
+    CHECK(saw_chunk1);
+    CHECK(!saw_chunk2);
+  }
+
+  // 2. Per-slot admitted max_new_tokens clamping ([B2]): backend caps seed=5 at 3 tokens when client
+  //    requests 12, running concurrently with seed=6 requesting 8 tokens.
+  {
+    FakeChunkedPrefillGenerator gen(4, /*chunk_size=*/4);
+    gen.seed_max_new_cap[5] = 3;
+    Scheduler sched(gen, /*stop_ids=*/{9999}, /*max_queue=*/8);
+    auto capped_job = std::make_shared<Job>(std::vector<int32_t>(8, 5), 12, Sampling{});
+    auto full_job = std::make_shared<Job>(std::vector<int32_t>(8, 6), 8, Sampling{});
+    CHECK(sched.submit(capped_job));
+    CHECK(sched.submit(full_job));
+
+    const auto out5 = collect_all(capped_job);
+    const auto out6 = collect_all(full_job);
+    sched.close();
+
+    CHECK(out5 == (std::vector<int32_t>{501, 502, 503}));
+    CHECK(out6 == (std::vector<int32_t>{601, 602, 603, 604, 605, 606, 607, 608}));
+    CHECK(gen.released_slots.load() == 2);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1396,6 +1475,7 @@ int main() {
   test_batch_vram_sizing_and_verify_width();
   test_thermal_options_and_env_override();
   test_chunked_prefill_srpt_interleave_and_cancel();
+  test_chunked_prefill_midflight_cancel_and_slot_cap();
   std::printf(g_failures ? "FAILED (%d checks)\n" : "batch_scheduler ok\n", g_failures);
   return g_failures ? 1 : 0;
 }

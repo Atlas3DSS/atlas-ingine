@@ -579,6 +579,9 @@ class Generator {
   }
   // Remaining prompt tokens to prefill on `slot` (used by Scheduler SRPT selection).
   virtual int slot_prefill_remaining_tokens(int /*slot*/) const { return 0; }
+  // Effective decode token cap admitted for an active slot (backends whose physical KV window is
+  // smaller than logical max_model_len may clamp below requested_max_new).
+  virtual int slot_max_new_tokens(int /*slot*/, int requested_max_new) const { return requested_max_new; }
   // Advances `slot` by at most one prefill chunk. Returns true when prefill is complete and
   // `first_token` and `stats` are populated; returns false when more chunks remain.
   virtual bool step_slot_prefill(int /*slot*/, int32_t& /*first_token*/, GenerateStats& /*stats*/) {
