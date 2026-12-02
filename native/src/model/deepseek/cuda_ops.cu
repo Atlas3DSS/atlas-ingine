@@ -55,6 +55,21 @@ __device__ __forceinline__ float decode_elem_mxfp4(const uint8_t* blk17, int lan
   return static_cast<float>(k_kvalues_fp4[nib]) * d;
 }
 
+__device__ __forceinline__ float decode_elem_hf_fp8_ue8m0(const uint8_t* blk33, int lane) {
+  return fp8_e4m3fn_to_f32(blk33[1 + lane]) * e8m0_to_fp32(blk33[0]);
+}
+
+__device__ __forceinline__ float decode_elem_hf_nvfp4_g16(const uint8_t* row, int64_t col) {
+  const float s2 = u32_bits_to_f32(load_u32_le(row));
+  const int64_t g = col >> 4;
+  const int j = static_cast<int>(col & 15);
+  const uint8_t* blk9 = row + 4 + 9 * g;
+  const float sc = fp8_e4m3fn_to_f32(blk9[0]) * s2;
+  const uint8_t packed = blk9[1 + (j >> 1)];
+  const uint8_t nib = (j & 1) ? (packed >> 4U) : (packed & 0x0FU);
+  return fp4_e2m1_to_f32(nib) * sc;
+}
+
 __device__ __forceinline__ float decode_elem_iq4_nl(const uint8_t* blk18, int lane) {
   const float d = fp16_to_f32(load_u16_le(blk18));
   const uint8_t b = blk18[2 + (lane & 15)];
@@ -270,6 +285,29 @@ __global__ void ggml_linear_warp_kernel(GgmlType type,
       }
       break;
     }
+    case GgmlType::HF_FP8_E4M3_UE8M0: {
+      const int nb = in_f >> 5;
+      for (int b = 0; b < nb; ++b) {
+        acc += load_x((b << 5) + lane) * decode_elem_hf_fp8_ue8m0(row + 33 * b, lane);
+      }
+      break;
+    }
+    case GgmlType::HF_NVFP4_G16: {
+      const float s2 = u32_bits_to_f32(load_u32_le(row));
+      const int n_groups = in_f >> 4;
+      for (int g = 0; g < n_groups; g += 2) {
+        const int g_lane = g + (lane >> 4);
+        if (g_lane < n_groups) {
+          const int j = lane & 15;
+          const uint8_t* blk9 = row + 4 + 9 * g_lane;
+          const float sc = fp8_e4m3fn_to_f32(blk9[0]) * s2;
+          const uint8_t packed = blk9[1 + (j >> 1)];
+          const uint8_t nib = (j & 1) ? (packed >> 4U) : (packed & 0x0FU);
+          acc += load_x((g_lane << 4) + j) * (fp4_e2m1_to_f32(nib) * sc);
+        }
+      }
+      break;
+    }
     default:
       break;
   }
@@ -325,6 +363,8 @@ __global__ void dequant_ggml_rows_kernel(GgmlType type,
       case GgmlType::IQ2_S: val = decode_elem_iq2_s(row + 82 * sb256, pass, lane32); break;
       case GgmlType::IQ3_XXS: val = decode_elem_iq3_xxs(row + 98 * sb256, pass, lane32); break;
       case GgmlType::IQ3_S: val = decode_elem_iq3_s(row + 110 * sb256, pass, lane32); break;
+      case GgmlType::HF_FP8_E4M3_UE8M0: val = decode_elem_hf_fp8_ue8m0(row + 33 * b32, lane32); break;
+      case GgmlType::HF_NVFP4_G16: val = decode_elem_hf_nvfp4_g16(row, i); break;
       default: break;
     }
     dst[i] = val;
@@ -1051,6 +1091,8 @@ bool ggml_type_gpu_supported(GgmlType t) noexcept {
     case GgmlType::IQ2_S:
     case GgmlType::IQ3_XXS:
     case GgmlType::IQ3_S:
+    case GgmlType::HF_FP8_E4M3_UE8M0:
+    case GgmlType::HF_NVFP4_G16:
       return true;
     default:
       return false;

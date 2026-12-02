@@ -76,3 +76,20 @@ ingine_add_test(NAME deepseek_ultron_harness_test
   LIBS ingine_model_deepseek_host ingine_serve ingine_engine httplib::httplib nlohmann_json::nlohmann_json
   LABELS deepseek serve cpu
   TIMEOUT 180)
+
+ingine_add_test(NAME deepseek_2106_agentx_cpu
+  SOURCES test_deepseek_2106_agentx_cpu.cpp
+  LIBS ingine_model_deepseek_host ingine_engine nlohmann_json::nlohmann_json
+  LABELS deepseek cpu
+  ORACLE
+  TIMEOUT 300)
+
+if(INGINE_BACKEND STREQUAL "CUDA")
+  ingine_add_test(NAME deepseek_2106_agentx_gpu
+    SOURCES test_deepseek_2106_agentx_gpu.cpp
+    LIBS ingine_model_deepseek_cuda ingine_model_deepseek_host ingine_engine ingine_core CUDA::cudart nlohmann_json::nlohmann_json
+    LABELS deepseek
+    GPU
+    ORACLE
+    TIMEOUT 900)
+endif()

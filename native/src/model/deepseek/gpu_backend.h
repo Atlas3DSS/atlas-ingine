@@ -1,15 +1,19 @@
 #pragma once
 
-// Full-model GPU ModelBackend adapter for DeepSeek-V4.1-Flash-1017 (#833 Phase 2).
+// Full-model GPU ModelBackend adapter for DeepSeek-V4.1-Flash-1017.
 // Combines DeviceContext + VramLruSlab + registered HostRegion + TieredDmaStream + PinnedBounceRing
-// with DeepSeekTieredHostStore (POSIX mmap Engram) under the frozen #821 ModelBackend contract.
+// + DeepSeekTieredHostStore (POSIX mmap Engram, GGUF & HF Safetensors) + ThermalKvMulti (Tier-0 VRAM
+// Q4_0 + Host RAM + CRC32C NVMe spill) + B=1..16 multi-slot chunked-prefill SRPT pool + cuBLASLt
+// Tensor-Core dense/grouped-MoE GEMMs under the frozen #821 ModelBackend contract.
 
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/host_memory.h"
 #include "core/paged_tier.h"
 #include "ingine/model_backend.h"
+#include "ingine/thermal_kv_multi.h"
 #include "model/deepseek/backend.h"
+#include "model/deepseek/cuda_tc_gemm.h"
 #include "model/deepseek/elastic_parked_cache.h"
 #include "model/deepseek/engram.h"
 #include "model/deepseek/gguf_reader.h"
@@ -17,37 +21,80 @@
 #include "model/deepseek/tiered_weights.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <span>
 #include <string>
 #include <vector>
 
 namespace ingine::model::deepseek {
 
+struct DeepSeekThermalConfig {
+  bool enabled = false;
+  int vram_max_tokens = 0;         // 0 => derived from max_ctx
+  int vram_target_tokens = 0;      // 0 => derived (~75% of vram_max_tokens)
+  int elastic_max_ctx = 1048576;   // Native 1M YaRN logical ceiling
+  int n_sinks = 16;                // Always-hot initial compressed sink groups
+  int micro_page_tokens = 64;      // Compressed groups per parked Q4_0 micro-page
+  int sub_block_tokens = 16;       // Sub-block granularity inside parked page
+  int q_tail_tokens = 24;          // Query-tail probe tokens for causal retrieval & prefix park
+  int rehydrate_top_k = 4;         // Top-K cold pages rehydrated per kv_source layer
+  uint64_t vram_cold_budget_bytes = 0;           // Tier-0 VRAM Q4_0 cold backing cap (0 = skip VRAM tier)
+  uint64_t ram_q4_cap_bytes = 64ULL << 30;       // Tier-1 Host RAM Q4_0 cap before Tier-3 NVMe spill
+  std::filesystem::path nvme_spill_file;         // Optional Tier-3 CRC32C-checked NVMe spill scratch file
+  ingine::thermal_multi::MultiRetrievalOptions retrieval_opts;
+};
+
+struct DeepSeekThermalStats {
+  uint64_t compactions = 0;
+  uint64_t pages_parked = 0;
+  uint64_t pages_rehydrated = 0;
+  uint64_t vram_cold_bytes = 0;
+  uint64_t host_cold_bytes = 0;
+  uint64_t nvme_spill_bytes = 0;
+  uint64_t vram_uploads = 0;
+  uint64_t vram_downloads = 0;
+  uint64_t nvme_writes = 0;
+  uint64_t nvme_reads = 0;
+  uint64_t host_fallbacks = 0;
+  uint64_t active_compressed_slots_peak = 0;
+  uint64_t last_indexer_comp_vis = 0;
+  uint64_t last_indexer_comp_len = 0;
+  uint64_t live_rehydrated_groups = 0;
+  uint64_t nvme_spill_cursor_bytes = 0;
+};
+
 struct DeepSeekGpuRuntimeConfig {
   DeepSeekPlacementOptions placement;
+  DeepSeekThermalConfig thermal;
   int device_id = 0;
   int max_ctx = 4096;
   int prefill_chunk = 256;
   bool pin_host_region = true;
   bool require_verified_pack = true;
+  bool enable_tc_gemm = true;
   int bounce_ring_slots = 8;
   int prewarm_experts_per_layer = 0;
 };
 
 class DeepSeekGpuBackend;
+struct DeepSeekColdTierState;
 
 // GPU session holding live sliding-window / compressed / indexer KV state, Engram rolling
-// n-gram hash state, and exact D2H/H2D checkpoints for fail-closed #827 truncation.
+// n-gram hash state, per-kv_source DeepMetalMultiStore thermal backing, and exact D2H/H2D checkpoints.
 class DeepSeekGpuSession final : public ingine::model::BackendSession {
  public:
   DeepSeekGpuSession(ingine::model::BackendStateIdentity identity,
                      const DeepSeekV41Config& config,
                      int max_ctx,
-                     cudaStream_t compute_stream);
+                     cudaStream_t compute_stream,
+                     const DeepSeekThermalConfig& thermal_cfg = {},
+                     std::shared_ptr<ingine::thermal_multi::ColdPayloadTier> cold_tier = nullptr);
 
   void reset() override;
   std::size_t state_bytes() const noexcept override;
@@ -68,21 +115,31 @@ class DeepSeekGpuSession final : public ingine::model::BackendSession {
   bool restore_parked_snapshot(const DeepSeekParkedEntry& entry, std::size_t* out_h2d_bytes = nullptr);
   const EngramHashSession& engram_session() const noexcept { return engram_; }
   uint64_t latest_checkpoint_bytes() const noexcept;
+  uint64_t total_thermal_parked_pages() const noexcept;
 
  private:
   friend class DeepSeekGpuBackend;
 
   struct LayerGpuKvState {
-    ingine::DeviceBuffer window_kv_cache;      // [W, head_dim]
+    ingine::DeviceBuffer window_kv_cache;      // [W, head_dim] (ALWAYS untouched & exact in VRAM)
     ingine::DeviceBuffer compress_kv_cache;    // [max_comp, head_dim] (kv_source layers)
-    ingine::DeviceBuffer comp_partial_kv;      // [ratio, head_dim]
-    ingine::DeviceBuffer comp_partial_score;   // [ratio, head_dim]
-    ingine::DeviceBuffer indexer_k_cache;      // [max_comp, index_head_dim]
+    ingine::DeviceBuffer comp_partial_kv;      // [ratio, head_dim] (ALWAYS untouched & exact in VRAM)
+    ingine::DeviceBuffer comp_partial_score;   // [ratio, head_dim] (ALWAYS untouched & exact in VRAM)
+    ingine::DeviceBuffer indexer_k_cache;      // [max_comp, index_head_dim] (kv_source layers)
     int win_len_seen = 0;
-    int comp_len_seen = 0;
+    int comp_len_seen = 0;                     // Active physical compressed slots currently in VRAM
     int max_comp = 0;
     int compress_ratio = 0;
     bool is_kv_source = false;
+
+    // Thermal KV per-kv_source-layer state (empty/0 when uncompacted -> zero-overhead dense path).
+    int comp_evicted_groups = 0;               // Total cold compressed groups evicted to thermal_store
+    int comp_rehydrated_groups = 0;            // Cold compressed groups rehydrated into VRAM for query
+    std::vector<int32_t> comp_rope_pos;        // Exact original compressed RoPE pos for each active slot
+    std::vector<int32_t> comp_group_tokens;    // Representative token id per active compressed slot
+    std::vector<uint8_t> comp_is_rehydrated;   // 1 if slot was rehydrated from thermal_store (already parked)
+    std::unordered_map<int64_t, std::vector<int32_t>> parked_page_rope_pos;
+    std::shared_ptr<ingine::thermal_multi::DeepMetalMultiStore> thermal_store;
   };
 
   struct GpuCheckpointEntry {
@@ -97,10 +154,14 @@ class DeepSeekGpuSession final : public ingine::model::BackendSession {
   std::string compute_prefix_digest(std::size_t len) const;
   std::size_t compute_state_bytes_locked() const noexcept;
   void allocate_gpu_kv_locked();
+  void init_thermal_stores_locked();
   void reset_locked();
+  bool has_compacted_or_rehydrated_kv_locked() const noexcept;
 
   ingine::model::BackendStateIdentity identity_;
   DeepSeekV41Config config_;
+  DeepSeekThermalConfig thermal_cfg_;
+  std::shared_ptr<ingine::thermal_multi::ColdPayloadTier> cold_tier_;
   int max_ctx_ = 4096;
   cudaStream_t compute_stream_ = nullptr;
   int device_id_ = -1;
@@ -125,10 +186,35 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   std::string model_id() const override;
   std::string model_family() const override { return "deepseek_v4"; }
   int max_model_len() const override;
+  bool elastic_kv_enabled() const override;
+  int dense_max_model_len() const override;
+  ingine::model::ElasticKvAdmission check_kv_admission(int prompt_tokens, int max_new_tokens = 1) const override;
   bool supports_images() const override { return capabilities_.supports_images; }
   std::string offload_summary() const override;
-  int max_batch_size() const override { return capabilities_.max_supported_batch; }
+
+  // Multi-slot continuous batching + chunked-prefill SRPT scheduler interface.
+  int max_batch_size() const override { return static_cast<int>(sessions_.size()); }
+  bool supports_chunked_prefill() const override { return true; }
   bool can_admit_slot(int prompt_tokens, int max_new_tokens) const override;
+  bool can_admit_slot(const ingine::model::Prompt& prompt,
+                      int max_new_tokens,
+                      const ingine::model::Sampling& sampling) const override;
+  int begin_slot_prefill(const ingine::model::Prompt& prompt,
+                         int max_new_tokens,
+                         const ingine::model::Sampling& sampling) override;
+  int slot_prefill_remaining_tokens(int slot) const override;
+  int slot_max_new_tokens(int slot, int requested_max_new) const override;
+  bool step_slot_prefill(int slot,
+                         std::int32_t& first_token,
+                         ingine::model::GenerateStats& stats) override;
+  int start_slot(const ingine::model::Prompt& prompt,
+                 int max_new_tokens,
+                 const ingine::model::Sampling& sampling,
+                 std::int32_t& first_token,
+                 ingine::model::GenerateStats& stats) override;
+  void step_slots(std::span<const ingine::model::BatchSlotStep> inputs,
+                  std::span<std::int32_t> out_tokens) override;
+  void release_slot(int slot) override;
 
   ingine::model::GenerateStats generate(
       std::span<const std::int32_t> prompt,
@@ -183,12 +269,15 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   ingine::model::ResidencyReport residency_report() const override;
   ingine::model::AdmissionEstimate admission_estimate(int max_ctx, int max_batch) const override;
 
-  // Phase 2 explicit checkpoint & observability APIs.
+  // Observability and diagnostic APIs.
   std::size_t save_session_checkpoint(int slot = 0);
   bool last_eval_restored_checkpoint() const noexcept;
   std::size_t last_eval_reused_tokens() const noexcept;
   DeepSeekPhase2Telemetry telemetry() const;
   void reset_telemetry();
+  DeepSeekThermalStats thermal_stats() const;
+  DeepSeekTcGemmStats tc_gemm_stats() const;
+  void reset_tc_gemm_stats();
   const DeepSeekTierPlacementPlan& placement_plan() const noexcept { return host_store_.plan(); }
   bool host_region_registered() const noexcept { return host_region_.registered(); }
   const GgufPack& pack() const noexcept { return pack_; }
@@ -221,8 +310,8 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
     ingine::DeviceBuffer h_stream;           // [max_chunk, hc, H]
     ingine::DeviceBuffer pre_mix;            // [max_chunk, hc]
     ingine::DeviceBuffer collapsed;          // [max_chunk, H]
-    ingine::DeviceBuffer normed_out;         // [H]
-    ingine::DeviceBuffer logits_f32;         // [V]
+    ingine::DeviceBuffer normed_out;         // [max_batch, H]
+    ingine::DeviceBuffer logits_f32;         // [max_batch, V]
     ingine::DeviceBuffer argmax_i32;         // [1]
 
     // Layer step activations.
@@ -259,22 +348,92 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
     ingine::DeviceBuffer eg_kv_all, eg_k, eg_v, h_next;
   };
 
+  struct BatchSlotState {
+    bool in_use = false;
+    bool prefill_done = false;
+    std::vector<std::int32_t> prompt_ids;
+    std::vector<std::uint8_t> prompt_mask;
+    int pos = 0;
+    int admitted_max_new = 0;
+    int generated_steps = 0;
+    int root_target = 0;
+    int park_target = 0;
+    bool allow_park = false;
+    ingine::model::BackendStateIdentity req_identity;
+    ingine::model::Sampling sampling;
+    std::mt19937_64 rng;
+    ingine::model::GenerateStats stats;
+    std::chrono::steady_clock::time_point prefill_t0{};
+    void reset_meta() {
+      in_use = false;
+      prefill_done = false;
+      prompt_ids.clear();
+      prompt_mask.clear();
+      pos = 0;
+      admitted_max_new = 0;
+      generated_steps = 0;
+      root_target = 0;
+      park_target = 0;
+      allow_park = false;
+      sampling = {};
+      stats = {};
+    }
+  };
+
   void validate_prompt_or_throw(const ingine::model::Prompt& prompt,
                                 int max_new_tokens,
                                 const ingine::model::Sampling& sampling,
                                 std::span<const std::uint8_t> token_mask) const;
+  void init_cold_payload_tier();
+  void ensure_rope_table_len(int needed_pos);
   void upload_static_weights_and_alloc();
   void prewarm_lru_slab();
   void enqueue_expert_dma(int layer_idx, int expert_id, uint8_t* dst_vram, cudaEvent_t ready_ev);
   void harvest_dma_timers(bool wait_all) const;
   const uint8_t* acquire_routed_expert_device_ptr(int layer_idx, int expert_id);
+
+  // Thermal KV compaction + query-tail pre-RoPE retrieval/rehydration on kv_source layers
+  // (keeps CSA window_kv_cache + comp_partial_kv + comp_partial_score 100% untouched & exact).
+  void maybe_compact_kv_source_layer(DeepSeekGpuSession& sess, int layer_idx, int incoming_groups = 0);
+  void maybe_rehydrate_kv_source_layer(DeepSeekGpuSession& sess,
+                                       int layer_idx,
+                                       const float* d_q_pre_rope,
+                                       int n_q_tokens,
+                                       std::span<const std::int32_t> query_tokens,
+                                       int reserve_new_groups = 0);
+
+  // Linear dispatch: routes m >= 2 through cuBLASLt Tensor Cores when enabled, m == 1 to warp GEMV.
+  cudaError_t dispatch_linear_f32(GgmlType type,
+                                  const void* d_w_raw,
+                                  const float* d_x,
+                                  int m,
+                                  int out_f,
+                                  int in_f,
+                                  float* d_out);
+  cudaError_t dispatch_grouped_wo_a_f32(GgmlType type,
+                                        const void* d_w_raw,
+                                        const float* d_x,
+                                        int m,
+                                        int o_groups,
+                                        int o_lora_rank,
+                                        int group_in_dim,
+                                        float* d_out);
+
   bool run_chunk_forward(DeepSeekGpuSession& sess,
                          std::span<const std::int32_t> chunk_tokens,
                          std::span<const std::uint8_t> chunk_mask,
                          int start_pos,
                          bool compute_last_logits_only,
                          std::span<const int> local_capture_indices,
-                         const std::function<void(int, std::span<const float>)>& on_local_logits);
+                         const std::function<void(int, std::span<const float>)>& on_local_logits,
+                         bool allow_thermal_rehydrate = false);
+
+  // True batched B-token decode (B >= 1): single [B,K]x[N,K]^T dense TC GEMMs + expert-grouped MoE
+  // across all active batch slots + strictly isolated per-slot CSA/Thermal KV & Engram state.
+  void run_batched_decode_step(std::span<const int> slot_ids,
+                               std::span<const std::int32_t> tokens,
+                               std::vector<float>* out_logits_bv);
+
   void update_peak_vram_and_rss();
 
   GgufPack pack_;
@@ -293,6 +452,11 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   ingine::VramLruSlab lru_slab_;
   ingine::PinnedBounceRing bounce_ring_;
   ingine::TieredDmaStream dma_;
+  DeepSeekTcGemmContext tc_gemm_;
+
+  std::shared_ptr<DeepSeekColdTierState> cold_tier_state_;
+  std::shared_ptr<ingine::thermal_multi::ColdPayloadTier> cold_payload_tier_;
+
   cudaEvent_t compute_done_ev_ = nullptr;
   static constexpr int kDmaTimerSlots = 64;
   cudaEvent_t dma_t_start_[kDmaTimerSlots]{};
@@ -306,7 +470,9 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   GgmlType output_type_ = GgmlType::BF16;
   uint64_t tok_emb_row_bytes_ = 0;
   ingine::DeviceBuffer d_token_embd_, d_output_norm_, d_output_;
+  int rope_table_len_ = 0;
   ingine::DeviceBuffer d_cos_swa_, d_sin_swa_, d_cos_cmp_, d_sin_cmp_;
+  std::vector<float> h_cos_cmp_, h_sin_cmp_;
   std::vector<LayerDenseGpu> d_layers_;
   ScratchBuffers ws_;
   ingine::MappedHostBuffer h_exp_tok_rows_;
@@ -322,10 +488,17 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   uint64_t csa_kept_tokens_sum_ = 0;
   uint64_t csa_kept_tokens_samples_ = 0;
   mutable DeepSeekPhase2Telemetry telemetry_;
+  mutable uint64_t thermal_compactions_ = 0;
+  mutable uint64_t thermal_pages_parked_ = 0;
+  mutable uint64_t thermal_pages_rehydrated_ = 0;
+  mutable uint64_t active_comp_slots_peak_ = 0;
+  mutable uint64_t last_indexer_comp_vis_ = 0;
+  mutable uint64_t last_indexer_comp_len_ = 0;
 
-  std::unique_ptr<DeepSeekGpuSession> default_session_;
+  std::vector<std::unique_ptr<DeepSeekGpuSession>> sessions_;
+  std::vector<bool> session_in_use_;
+  std::vector<BatchSlotState> batch_slots_;
   DeepSeekParkedCache parked_cache_;
-  bool default_session_in_use_ = false;
   bool last_eval_restored_checkpoint_ = false;
   std::size_t last_eval_reused_tokens_ = 0;
 };

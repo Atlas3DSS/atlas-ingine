@@ -387,6 +387,37 @@ DS_HD float e8m0_to_fp32_half(uint8_t x) {
   return u32_bits_to_f32(bits);
 }
 
+// Exact OCP MX E8M0 shared scale -> FP32 (2^(x-127) for x in [0..254], qNaN for x=255).
+DS_HD float e8m0_to_fp32(uint8_t x) {
+  if (x == 255U) return u32_bits_to_f32(0x7FC00000U);
+  const uint32_t bits = (x == 0U) ? 0x00400000U : (static_cast<uint32_t>(x) << 23);
+  return u32_bits_to_f32(bits);
+}
+
+// Exact IEEE/OCP FP8 E4M3FN -> FP32 (bias=7, no inf, 0x7F/0xFF = NaN, max finite = 448.0f).
+DS_HD float fp8_e4m3fn_to_f32(uint8_t b) {
+  const uint32_t sign = (static_cast<uint32_t>(b) & 0x80U) << 24;
+  const uint32_t exp = (static_cast<uint32_t>(b) >> 3) & 0x0FU;
+  const uint32_t mant = static_cast<uint32_t>(b) & 0x07U;
+  if (exp == 15U && mant == 7U) {
+    return u32_bits_to_f32(sign | 0x7FC00000U);
+  }
+  if (exp == 0U) {
+    if (mant == 0U) return u32_bits_to_f32(sign);
+    // Subnormal: (-1)^s * mant * 2^(-9)
+    float v = static_cast<float>(mant) * (1.0f / 512.0f);
+    return (sign != 0U) ? -v : v;
+  }
+  const uint32_t f_exp = (exp + (127U - 7U)) << 23;
+  const uint32_t f_mant = mant << 20;
+  return u32_bits_to_f32(sign | f_exp | f_mant);
+}
+
+// Exact FP4 E2M1 nibble -> FP32 ({0, 0.5, 1, 1.5, 2, 3, 4, 6} with sign bit 3).
+DS_HD float fp4_e2m1_to_f32(uint8_t nib) {
+  return 0.5f * static_cast<float>(k_kvalues_fp4[nib & 0x0FU]);
+}
+
 DS_HD void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
   if (j < 4) {
     *d = static_cast<uint8_t>(q[j] & 63U);

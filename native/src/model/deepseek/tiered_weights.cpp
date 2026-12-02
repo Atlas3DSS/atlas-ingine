@@ -369,7 +369,8 @@ struct SyntheticTensorBlob {
   uint64_t rel_offset = 0;
 };
 
-bool read_tensor_slice_from_pack(const GgufPack& pack,
+bool read_tensor_slice_from_pack(const DeepSeekTieredHostStore& store,
+                                 const GgufPack& pack,
                                  const std::string& name,
                                  DeepSeekTensorSlice* out,
                                  std::string* err) {
@@ -380,8 +381,12 @@ bool read_tensor_slice_from_pack(const GgufPack& pack,
   out->dims.clear();
   for (uint64_t d : info->dims) out->dims.push_back(static_cast<int64_t>(d));
   out->raw_bytes.clear();
-  if (!read_gguf_tensor_slice_open_fd(pack, name, 0ULL, info->byte_size, &out->raw_bytes, err)) {
-    return false;
+  if (pack.source_format == PackSourceFormat::Safetensors) {
+    if (!store.read_tensor_raw(name, &out->raw_bytes, nullptr, err)) return false;
+  } else {
+    if (!read_gguf_tensor_slice_open_fd(pack, name, 0ULL, info->byte_size, &out->raw_bytes, err)) {
+      return false;
+    }
   }
   out->sha256 = sha256_bytes(out->raw_bytes.data(), out->raw_bytes.size());
   return true;
@@ -660,6 +665,9 @@ void DeepSeekTieredHostStore::close() noexcept {
     if (e.map_addr && e.map_addr != MAP_FAILED && e.map_len > 0) {
       ::munmap(e.map_addr, e.map_len);
     }
+    if (e.scale_map_addr && e.scale_map_addr != MAP_FAILED && e.scale_map_len > 0) {
+      ::munmap(e.scale_map_addr, e.scale_map_len);
+    }
   }
   engram_mmaps_.clear();
   for (int fd : shard_fds_) {
@@ -707,9 +715,11 @@ bool DeepSeekTieredHostStore::init(const GgufPack& pack,
     if (!ok || rb == 0 || rb * t.dims[1] != t.byte_size) {
       return fail_msg(err, "Invalid Engram tensor row size: " + t.name);
     }
+    const uint64_t disk_bytes =
+        (t.hf_encoding != HfTensorEncoding::RawNative && t.hf_raw_bytes > 0) ? t.hf_raw_bytes : t.byte_size;
     const uint64_t aligned_off = (t.file_data_offset / pg_sz) * pg_sz;
     const size_t head_delta = static_cast<size_t>(t.file_data_offset - aligned_off);
-    const size_t map_len = static_cast<size_t>(head_delta + t.byte_size);
+    const size_t map_len = static_cast<size_t>(head_delta + disk_bytes);
     void* addr = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, shard_fds_[t.shard_index], static_cast<off_t>(aligned_off));
     if (addr == MAP_FAILED) {
       return fail_msg(err, "mmap failed on Engram tensor " + t.name + ": " + std::strerror(errno));
@@ -725,9 +735,39 @@ bool DeepSeekTieredHostStore::init(const GgufPack& pack,
     sl.tensor_offset_in_map = head_delta;
     sl.tensor_bytes = t.byte_size;
     sl.row_bytes = rb;
+    sl.hf_raw_row_bytes = disk_bytes / t.dims[1];
     sl.num_rows = static_cast<int64_t>(t.dims[1]);
     sl.row_dim = static_cast<int64_t>(t.dims[0]);
     sl.ggml_type = t.type;
+    sl.hf_encoding = t.hf_encoding;
+
+    if (t.hf_encoding == HfTensorEncoding::HfFp8Row32 || t.hf_encoding == HfTensorEncoding::HfMxfp4) {
+      const uint64_t expected_raw_rb =
+          (t.hf_encoding == HfTensorEncoding::HfFp8Row32) ? t.dims[0] : (t.dims[0] / 2ULL);
+      const uint64_t expected_sc_rb = t.dims[0] / 32ULL;
+      if ((t.dims[0] % 32ULL) != 0 || t.dims[1] == 0 || sl.hf_raw_row_bytes != expected_raw_rb ||
+          t.scale_shard_index >= shard_fds_.size() || t.scale_byte_size != t.dims[1] * expected_sc_rb) {
+        ::munmap(addr, map_len);
+        return fail_msg(err, "Invalid HF Engram raw or scale byte_size for " + t.name);
+      }
+      const uint64_t s_aligned = (t.scale_file_offset / pg_sz) * pg_sz;
+      const size_t s_delta = static_cast<size_t>(t.scale_file_offset - s_aligned);
+      const size_t s_len = static_cast<size_t>(s_delta + t.scale_byte_size);
+      void* s_addr = ::mmap(nullptr, s_len, PROT_READ, MAP_SHARED,
+                            shard_fds_[t.scale_shard_index], static_cast<off_t>(s_aligned));
+      if (s_addr == MAP_FAILED) {
+        ::munmap(addr, map_len);
+        return fail_msg(err, "mmap failed on HF Engram scale tensor " + t.name + ": " + std::strerror(errno));
+      }
+      if (opts.advise_engram_random) {
+        (void)::posix_madvise(s_addr, s_len, POSIX_MADV_RANDOM);
+      }
+      sl.scale_shard_index = t.scale_shard_index;
+      sl.scale_map_addr = s_addr;
+      sl.scale_map_len = s_len;
+      sl.scale_offset_in_map = s_delta;
+      sl.scale_row_bytes = t.scale_byte_size / t.dims[1];
+    }
     engram_mmaps_.push_back(sl);
     return true;
   };
@@ -771,8 +811,105 @@ bool DeepSeekTieredHostStore::read_tensor_raw(const std::string& tensor_name,
   const GgufTensorInfo* t = pack_.find_tensor(tensor_name);
   if (!t) return fail_msg(err, "Missing tensor in pack: " + tensor_name);
   if (out_info) *out_info = *t;
+
+  if (t->hf_virtual_routed_stack) {
+    if (t->dims.size() != 3) {
+      return fail_msg(err, "Virtual HF routed stack expected 3D dims: " + tensor_name);
+    }
+    bool ok = false;
+    const uint64_t per_exp = compute_tensor_bytes(t->type, {t->dims[0], t->dims[1]}, &ok);
+    if (!ok || per_exp * t->dims[2] != t->byte_size) {
+      return fail_msg(err, "Invalid virtual HF routed stack size: " + tensor_name);
+    }
+    out_bytes->resize(static_cast<size_t>(t->byte_size));
+    for (uint64_t e = 0; e < t->dims[2]; ++e) {
+      if (!pread_routed_expert_matrix(tensor_name, static_cast<int32_t>(e), per_exp,
+                                      out_bytes->data() + e * per_exp, err)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (t->hf_encoding == HfTensorEncoding::RawNative) {
+    out_bytes->resize(static_cast<size_t>(t->byte_size));
+    return pread_exact(t->shard_index, t->file_data_offset, t->byte_size, out_bytes->data(), err);
+  }
+
+  if (t->dims.size() != 2) {
+    return fail_msg(err, "Encoded HF tensor expected 2D dims: " + tensor_name);
+  }
+  const uint64_t in_f = t->dims[0];
+  const uint64_t out_f = t->dims[1];
+  const uint64_t dst_rb = compute_tensor_bytes(t->type, {in_f});
+  if (dst_rb == 0 || dst_rb * out_f != t->byte_size) {
+    return fail_msg(err, "Packed byte_size mismatch on HF tensor: " + tensor_name);
+  }
+
+  std::vector<uint8_t> w_raw(static_cast<size_t>(t->hf_raw_bytes));
+  if (!pread_exact(t->shard_index, t->file_data_offset, t->hf_raw_bytes, w_raw.data(), err)) return false;
+  std::vector<uint8_t> s_raw(static_cast<size_t>(t->scale_byte_size));
+  if (t->scale_byte_size > 0) {
+    if (!pread_exact(t->scale_shard_index, t->scale_file_offset, t->scale_byte_size, s_raw.data(), err)) return false;
+  }
+
   out_bytes->resize(static_cast<size_t>(t->byte_size));
-  return pread_exact(t->shard_index, t->file_data_offset, t->byte_size, out_bytes->data(), err);
+  if (t->hf_encoding == HfTensorEncoding::HfFp8Block32x32 || t->hf_encoding == HfTensorEncoding::HfFp8Row32) {
+    const uint64_t col_blocks = in_f / 32ULL;
+    const bool block2d = (t->hf_encoding == HfTensorEncoding::HfFp8Block32x32);
+    const uint64_t sc_rows = block2d ? ((out_f + 31ULL) / 32ULL) : out_f;
+    if ((in_f % 32ULL) != 0 || w_raw.size() < out_f * in_f || s_raw.size() < sc_rows * col_blocks) {
+      return fail_msg(err, "HF FP8 raw/scale buffer too small on " + tensor_name);
+    }
+    for (uint64_t r = 0; r < out_f; ++r) {
+      const uint64_t sr = block2d ? (r / 32ULL) : r;
+      if (!pack_hf_fp8_row_to_ggml(w_raw.data() + r * in_f,
+                                   s_raw.data() + sr * col_blocks,
+                                   static_cast<int64_t>(in_f),
+                                   out_bytes->data() + r * dst_rb)) {
+        return fail_msg(err, "pack_hf_fp8_row_to_ggml failed on " + tensor_name);
+      }
+    }
+    return true;
+  }
+  if (t->hf_encoding == HfTensorEncoding::HfMxfp4) {
+    const uint64_t raw_rb = in_f / 2ULL;
+    const uint64_t sc_rb = in_f / 32ULL;
+    if ((in_f % 32ULL) != 0 || w_raw.size() < out_f * raw_rb || s_raw.size() < out_f * sc_rb) {
+      return fail_msg(err, "HF MXFP4 raw/scale buffer too small on " + tensor_name);
+    }
+    for (uint64_t r = 0; r < out_f; ++r) {
+      if (!pack_hf_mxfp4_row_to_ggml(w_raw.data() + r * raw_rb,
+                                     s_raw.data() + r * sc_rb,
+                                     static_cast<int64_t>(in_f),
+                                     out_bytes->data() + r * dst_rb)) {
+        return fail_msg(err, "pack_hf_mxfp4_row_to_ggml failed on " + tensor_name);
+      }
+    }
+    return true;
+  }
+  if (t->hf_encoding == HfTensorEncoding::HfNvfp4G16) {
+    float s2 = 1.0f;
+    if (t->has_scale2) {
+      if (!pread_exact(t->scale2_shard_index, t->scale2_file_offset, 4ULL, &s2, err)) return false;
+    }
+    const uint64_t raw_rb = in_f / 2ULL;
+    const uint64_t sc_rb = in_f / 16ULL;
+    if ((in_f % 16ULL) != 0 || w_raw.size() < out_f * raw_rb || s_raw.size() < out_f * sc_rb) {
+      return fail_msg(err, "HF NVFP4 raw/scale buffer too small on " + tensor_name);
+    }
+    for (uint64_t r = 0; r < out_f; ++r) {
+      if (!pack_hf_nvfp4_g16_row_to_ggml(w_raw.data() + r * raw_rb,
+                                         s_raw.data() + r * sc_rb,
+                                         s2,
+                                         static_cast<int64_t>(in_f),
+                                         out_bytes->data() + r * dst_rb)) {
+        return fail_msg(err, "pack_hf_nvfp4_g16_row_to_ggml failed on " + tensor_name);
+      }
+    }
+    return true;
+  }
+  return fail_msg(err, "Unsupported HF tensor encoding on " + tensor_name);
 }
 
 bool DeepSeekTieredHostStore::pread_routed_expert_matrix(const std::string& tensor_name,
@@ -785,8 +922,97 @@ bool DeepSeekTieredHostStore::pread_routed_expert_matrix(const std::string& tens
   if (expert_id < 0 || t->dims.size() != 3 || static_cast<uint64_t>(expert_id) >= t->dims[2]) {
     return fail_msg(err, "Routed expert_id out of bounds on " + tensor_name);
   }
-  const uint64_t slice_off = t->file_data_offset + static_cast<uint64_t>(expert_id) * expected_expert_bytes;
-  return pread_exact(t->shard_index, slice_off, expected_expert_bytes, dst, err);
+  if (!t->hf_virtual_routed_stack) {
+    const uint64_t slice_off = t->file_data_offset + static_cast<uint64_t>(expert_id) * expected_expert_bytes;
+    return pread_exact(t->shard_index, slice_off, expected_expert_bytes, dst, err);
+  }
+
+  auto it = pack_.hf_routed_experts.find(tensor_name);
+  if (it == pack_.hf_routed_experts.end() || static_cast<size_t>(expert_id) >= it->second.size()) {
+    return fail_msg(err, "Missing HF routed expert slice metadata for " + tensor_name);
+  }
+  const HfExpertSliceRef& ref = it->second[static_cast<size_t>(expert_id)];
+  const uint64_t in_f = t->dims[0];
+  const uint64_t out_f = t->dims[1];
+  const uint64_t dst_rb = compute_tensor_bytes(t->type, {in_f});
+  if (dst_rb == 0 || dst_rb * out_f != expected_expert_bytes) {
+    return fail_msg(err, "HF routed expert packed byte count mismatch on " + tensor_name);
+  }
+
+  if (ref.encoding == HfTensorEncoding::RawNative) {
+    if (ref.weight_byte_size != expected_expert_bytes) {
+      return fail_msg(err, "HF native expert byte count mismatch on " + tensor_name);
+    }
+    return pread_exact(ref.weight_shard_index, ref.weight_file_offset, expected_expert_bytes, dst, err);
+  }
+
+  std::vector<uint8_t> w_raw(static_cast<size_t>(ref.weight_byte_size));
+  if (!pread_exact(ref.weight_shard_index, ref.weight_file_offset, ref.weight_byte_size, w_raw.data(), err)) {
+    return false;
+  }
+  std::vector<uint8_t> s_raw(static_cast<size_t>(ref.scale_byte_size));
+  if (ref.scale_byte_size > 0) {
+    if (!pread_exact(ref.scale_shard_index, ref.scale_file_offset, ref.scale_byte_size, s_raw.data(), err)) {
+      return false;
+    }
+  }
+  auto* dst_u8 = static_cast<uint8_t*>(dst);
+  if (ref.encoding == HfTensorEncoding::HfMxfp4) {
+    const uint64_t raw_rb = in_f / 2ULL;
+    const uint64_t sc_rb = in_f / 32ULL;
+    if ((in_f % 32ULL) != 0 || w_raw.size() < out_f * raw_rb || s_raw.size() < out_f * sc_rb) {
+      return fail_msg(err, "HF MXFP4 routed expert raw/scale buffer too small on " + tensor_name);
+    }
+    for (uint64_t r = 0; r < out_f; ++r) {
+      if (!pack_hf_mxfp4_row_to_ggml(w_raw.data() + r * raw_rb,
+                                     s_raw.data() + r * sc_rb,
+                                     static_cast<int64_t>(in_f),
+                                     dst_u8 + r * dst_rb)) {
+        return fail_msg(err, "pack_hf_mxfp4_row_to_ggml failed on routed expert " + tensor_name);
+      }
+    }
+    return true;
+  }
+  if (ref.encoding == HfTensorEncoding::HfNvfp4G16) {
+    float s2 = 1.0f;
+    if (ref.has_scale2) {
+      if (!pread_exact(ref.scale2_shard_index, ref.scale2_file_offset, 4ULL, &s2, err)) return false;
+    }
+    const uint64_t raw_rb = in_f / 2ULL;
+    const uint64_t sc_rb = in_f / 16ULL;
+    if ((in_f % 16ULL) != 0 || w_raw.size() < out_f * raw_rb || s_raw.size() < out_f * sc_rb) {
+      return fail_msg(err, "HF NVFP4 routed expert raw/scale buffer too small on " + tensor_name);
+    }
+    for (uint64_t r = 0; r < out_f; ++r) {
+      if (!pack_hf_nvfp4_g16_row_to_ggml(w_raw.data() + r * raw_rb,
+                                         s_raw.data() + r * sc_rb,
+                                         s2,
+                                         static_cast<int64_t>(in_f),
+                                         dst_u8 + r * dst_rb)) {
+        return fail_msg(err, "pack_hf_nvfp4_g16_row_to_ggml failed on routed expert " + tensor_name);
+      }
+    }
+    return true;
+  }
+  if (ref.encoding == HfTensorEncoding::HfFp8Block32x32 || ref.encoding == HfTensorEncoding::HfFp8Row32) {
+    const uint64_t col_blocks = in_f / 32ULL;
+    const bool block2d = (ref.encoding == HfTensorEncoding::HfFp8Block32x32);
+    const uint64_t sc_rows = block2d ? ((out_f + 31ULL) / 32ULL) : out_f;
+    if ((in_f % 32ULL) != 0 || w_raw.size() < out_f * in_f || s_raw.size() < sc_rows * col_blocks) {
+      return fail_msg(err, "HF FP8 routed expert raw/scale buffer too small on " + tensor_name);
+    }
+    for (uint64_t r = 0; r < out_f; ++r) {
+      const uint64_t sr = block2d ? (r / 32ULL) : r;
+      if (!pack_hf_fp8_row_to_ggml(w_raw.data() + r * in_f,
+                                   s_raw.data() + sr * col_blocks,
+                                   static_cast<int64_t>(in_f),
+                                   dst_u8 + r * dst_rb)) {
+        return fail_msg(err, "pack_hf_fp8_row_to_ggml failed on routed expert " + tensor_name);
+      }
+    }
+    return true;
+  }
+  return fail_msg(err, "Unsupported HF routed expert encoding on " + tensor_name);
 }
 
 bool DeepSeekTieredHostStore::populate_routed_host_buffer(void* dst_host_buf,
@@ -819,9 +1045,12 @@ bool DeepSeekTieredHostStore::populate_routed_host_buffer(void* dst_host_buf,
       const size_t idx = next_task.fetch_add(1, std::memory_order_relaxed);
       if (idx >= n_tasks) break;
       const DeepSeekLayerExpertLayout& lay = *host_layers[idx];
-      const GgufTensorInfo* tg = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_gate_exps.weight"));
-      const GgufTensorInfo* tu = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_up_exps.weight"));
-      const GgufTensorInfo* td = pack_.find_tensor(blk_name(lay.layer_idx, "ffn_down_exps.weight"));
+      const std::string gate_name = blk_name(lay.layer_idx, "ffn_gate_exps.weight");
+      const std::string up_name = blk_name(lay.layer_idx, "ffn_up_exps.weight");
+      const std::string down_name = blk_name(lay.layer_idx, "ffn_down_exps.weight");
+      const GgufTensorInfo* tg = pack_.find_tensor(gate_name);
+      const GgufTensorInfo* tu = pack_.find_tensor(up_name);
+      const GgufTensorInfo* td = pack_.find_tensor(down_name);
       if (!tg || !tu || !td) {
         task_errs[idx] = "Missing routed expert tensors in populate";
         task_ok[idx] = 0U;
@@ -833,24 +1062,37 @@ bool DeepSeekTieredHostStore::populate_routed_host_buffer(void* dst_host_buf,
         uint8_t* slot_ptr =
             base + lay.host_region_base_offset + static_cast<uint64_t>(e) * lay.slot_bytes;
         zero_expert_slot_padding(lay, slot_ptr);
-        if (!pread_exact(tg->shard_index, tg->file_data_offset + static_cast<uint64_t>(e) * lay.gate_bytes,
-                         lay.gate_bytes, slot_ptr + lay.gate_off, &local_err) ||
-            !pread_exact(tu->shard_index, tu->file_data_offset + static_cast<uint64_t>(e) * lay.up_bytes,
-                         lay.up_bytes, slot_ptr + lay.up_off, &local_err) ||
-            !pread_exact(td->shard_index, td->file_data_offset + static_cast<uint64_t>(e) * lay.down_bytes,
-                         lay.down_bytes, slot_ptr + lay.down_off, &local_err)) {
+        if (!pread_routed_expert_matrix(gate_name, e, lay.gate_bytes, slot_ptr + lay.gate_off, &local_err) ||
+            !pread_routed_expert_matrix(up_name, e, lay.up_bytes, slot_ptr + lay.up_off, &local_err) ||
+            !pread_routed_expert_matrix(down_name, e, lay.down_bytes, slot_ptr + lay.down_off, &local_err)) {
           task_errs[idx] = std::move(local_err);
           task_ok[idx] = 0U;
           break;
         }
       }
       // Release clean kernel page cache from the multi-hundred-GB shard read so HostRegion doesn't double RAM.
-      (void)::posix_fadvise(shard_fds_[tg->shard_index], static_cast<off_t>(tg->file_data_offset),
-                            static_cast<off_t>(tg->byte_size), POSIX_FADV_DONTNEED);
-      (void)::posix_fadvise(shard_fds_[tu->shard_index], static_cast<off_t>(tu->file_data_offset),
-                            static_cast<off_t>(tu->byte_size), POSIX_FADV_DONTNEED);
-      (void)::posix_fadvise(shard_fds_[td->shard_index], static_cast<off_t>(td->file_data_offset),
-                            static_cast<off_t>(td->byte_size), POSIX_FADV_DONTNEED);
+      auto advise_tensor = [&](const std::string& tname, const GgufTensorInfo* tinfo) {
+        if (!tinfo->hf_virtual_routed_stack) {
+          (void)::posix_fadvise(shard_fds_[tinfo->shard_index], static_cast<off_t>(tinfo->file_data_offset),
+                                static_cast<off_t>(tinfo->byte_size), POSIX_FADV_DONTNEED);
+          return;
+        }
+        auto it = pack_.hf_routed_experts.find(tname);
+        if (it == pack_.hf_routed_experts.end()) return;
+        for (const auto& ref : it->second) {
+          if (ref.weight_shard_index < shard_fds_.size() && ref.weight_byte_size > 0) {
+            (void)::posix_fadvise(shard_fds_[ref.weight_shard_index], static_cast<off_t>(ref.weight_file_offset),
+                                  static_cast<off_t>(ref.weight_byte_size), POSIX_FADV_DONTNEED);
+          }
+          if (ref.scale_shard_index < shard_fds_.size() && ref.scale_byte_size > 0) {
+            (void)::posix_fadvise(shard_fds_[ref.scale_shard_index], static_cast<off_t>(ref.scale_file_offset),
+                                  static_cast<off_t>(ref.scale_byte_size), POSIX_FADV_DONTNEED);
+          }
+        }
+      };
+      advise_tensor(gate_name, tg);
+      advise_tensor(up_name, tu);
+      advise_tensor(down_name, td);
     }
   };
 
@@ -959,6 +1201,9 @@ bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
 
   out_raw->assign(global_row_ids.size() * static_cast<size_t>(slice->row_bytes), 0U);
   const auto* base = static_cast<const uint8_t*>(slice->map_addr) + slice->tensor_offset_in_map;
+  const auto* sbase = slice->scale_map_addr
+                          ? (static_cast<const uint8_t*>(slice->scale_map_addr) + slice->scale_offset_in_map)
+                          : nullptr;
   uint64_t touched_rows = 0ULL;
   for (size_t i = 0; i < global_row_ids.size(); ++i) {
     const int64_t rid = global_row_ids[i];
@@ -967,9 +1212,37 @@ bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
       return fail_msg(err, "gather_engram_rows_raw: row id " + std::to_string(rid) +
                                " >= num_rows " + std::to_string(slice->num_rows));
     }
-    std::memcpy(out_raw->data() + i * static_cast<size_t>(slice->row_bytes),
-                base + static_cast<uint64_t>(rid) * slice->row_bytes,
-                static_cast<size_t>(slice->row_bytes));
+    uint8_t* dst = out_raw->data() + i * static_cast<size_t>(slice->row_bytes);
+    const uint64_t avail_w = (slice->map_len > slice->tensor_offset_in_map)
+                                 ? (slice->map_len - slice->tensor_offset_in_map)
+                                 : 0ULL;
+    const uint64_t avail_s = (slice->scale_map_addr && slice->scale_map_len > slice->scale_offset_in_map)
+                                 ? (slice->scale_map_len - slice->scale_offset_in_map)
+                                 : 0ULL;
+    if (slice->hf_encoding == HfTensorEncoding::RawNative) {
+      if ((static_cast<uint64_t>(rid) + 1ULL) * slice->row_bytes > avail_w) {
+        return fail_msg(err, "gather_engram_rows_raw: Engram mmap row out of bounds");
+      }
+      std::memcpy(dst, base + static_cast<uint64_t>(rid) * slice->row_bytes, static_cast<size_t>(slice->row_bytes));
+    } else if (slice->hf_encoding == HfTensorEncoding::HfFp8Row32) {
+      if (!sbase || (static_cast<uint64_t>(rid) + 1ULL) * slice->hf_raw_row_bytes > avail_w ||
+          (static_cast<uint64_t>(rid) + 1ULL) * slice->scale_row_bytes > avail_s ||
+          !pack_hf_fp8_row_to_ggml(base + static_cast<uint64_t>(rid) * slice->hf_raw_row_bytes,
+                                   sbase + static_cast<uint64_t>(rid) * slice->scale_row_bytes,
+                                   slice->row_dim, dst)) {
+        return fail_msg(err, "gather_engram_rows_raw: HF FP8 Engram row pack failed");
+      }
+    } else if (slice->hf_encoding == HfTensorEncoding::HfMxfp4) {
+      if (!sbase || (static_cast<uint64_t>(rid) + 1ULL) * slice->hf_raw_row_bytes > avail_w ||
+          (static_cast<uint64_t>(rid) + 1ULL) * slice->scale_row_bytes > avail_s ||
+          !pack_hf_mxfp4_row_to_ggml(base + static_cast<uint64_t>(rid) * slice->hf_raw_row_bytes,
+                                     sbase + static_cast<uint64_t>(rid) * slice->scale_row_bytes,
+                                     slice->row_dim, dst)) {
+        return fail_msg(err, "gather_engram_rows_raw: HF MXFP4 Engram row pack failed");
+      }
+    } else {
+      return fail_msg(err, "gather_engram_rows_raw: unsupported HF Engram encoding");
+    }
     ++touched_rows;
   }
 
@@ -1009,6 +1282,9 @@ void DeepSeekTieredHostStore::advise_engram_dontneed() const noexcept {
     if (s.map_addr && s.map_addr != MAP_FAILED && s.map_len > 0) {
       (void)::posix_madvise(s.map_addr, s.map_len, POSIX_MADV_DONTNEED);
     }
+    if (s.scale_map_addr && s.scale_map_addr != MAP_FAILED && s.scale_map_len > 0) {
+      (void)::posix_madvise(s.scale_map_addr, s.scale_map_len, POSIX_MADV_DONTNEED);
+    }
   }
   engram_rss_upper_bound_bytes_ = 0ULL;
 }
@@ -1037,6 +1313,14 @@ uint64_t DeepSeekTieredHostStore::engram_mmap_rss_bytes() const noexcept {
         if (vma_end > m_start && vma_start < m_end) {
           in_engram_vma = true;
           break;
+        }
+        if (s.scale_map_addr && s.scale_map_addr != MAP_FAILED && s.scale_map_len > 0) {
+          const uintptr_t sc_start = reinterpret_cast<uintptr_t>(s.scale_map_addr);
+          const uintptr_t sc_end = sc_start + static_cast<uintptr_t>(s.scale_map_len);
+          if (vma_end > sc_start && vma_start < sc_end) {
+            in_engram_vma = true;
+            break;
+          }
         }
       }
       continue;
@@ -1564,11 +1848,14 @@ bool run_synthetic_full_model_cpu_oracle(const GgufPack& pack,
     }
   }
 
-  // Build sparse engram_embd slice using DeepSeekTieredHostStore mmap.
+  DeepSeekTieredHostStore store;
   {
-    DeepSeekTieredHostStore store;
     DeepSeekPlacementOptions opts;
     if (!store.init(pack, opts, /*require_verified_pack=*/false, err)) return false;
+  }
+
+  // Build sparse engram_embd slice using DeepSeekTieredHostStore mmap.
+  {
 
     std::vector<int64_t> uniq_eg;
     const int cols = ehs.cols_per_layer();
@@ -1607,61 +1894,61 @@ bool run_synthetic_full_model_cpu_oracle(const GgufPack& pack,
     lw.has_engram = cfg.is_engram_layer(l);
     lw.schema_kind = cfg.schema_kind;
 
-    if (!read_tensor_slice_from_pack(pack, blk_name(l, "attn_norm.weight"), &lw.attn_norm, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_q_a.weight"), &lw.attn_q_a, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_q_a_norm.weight"), &lw.attn_q_a_norm, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_q_b.weight"), &lw.attn_q_b, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_kv.weight"), &lw.attn_kv, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_kv_a_norm.weight"), &lw.attn_kv_a_norm, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_sinks.weight"), &lw.attn_sinks, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_output_a.weight"), &lw.attn_output_a, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "attn_output_b.weight"), &lw.attn_output_b, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_attn_fn.weight"), &lw.hc_attn_fn, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_attn_base.weight"), &lw.hc_attn_base, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_attn_scale.weight"), &lw.hc_attn_scale, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_ffn_fn.weight"), &lw.hc_ffn_fn, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_ffn_base.weight"), &lw.hc_ffn_base, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "hc_ffn_scale.weight"), &lw.hc_ffn_scale, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_norm.weight"), &lw.ffn_norm, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_gate_inp.weight"), &lw.ffn_gate_inp, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "exp_probs_b.bias"), &lw.ffn_exp_probs_b, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_gate_shexp.weight"), &lw.ffn_gate_shexp, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_up_shexp.weight"), &lw.ffn_up_shexp, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_down_shexp.weight"), &lw.ffn_down_shexp, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_gate_exps.weight"), &lw.ffn_gate_exps, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_up_exps.weight"), &lw.ffn_up_exps, err) ||
-        !read_tensor_slice_from_pack(pack, blk_name(l, "ffn_down_exps.weight"), &lw.ffn_down_exps, err)) {
+    if (!read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_norm.weight"), &lw.attn_norm, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_q_a.weight"), &lw.attn_q_a, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_q_a_norm.weight"), &lw.attn_q_a_norm, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_q_b.weight"), &lw.attn_q_b, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_kv.weight"), &lw.attn_kv, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_kv_a_norm.weight"), &lw.attn_kv_a_norm, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_sinks.weight"), &lw.attn_sinks, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_output_a.weight"), &lw.attn_output_a, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_output_b.weight"), &lw.attn_output_b, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "hc_attn_fn.weight"), &lw.hc_attn_fn, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "hc_attn_base.weight"), &lw.hc_attn_base, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "hc_attn_scale.weight"), &lw.hc_attn_scale, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "hc_ffn_fn.weight"), &lw.hc_ffn_fn, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "hc_ffn_base.weight"), &lw.hc_ffn_base, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "hc_ffn_scale.weight"), &lw.hc_ffn_scale, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "ffn_norm.weight"), &lw.ffn_norm, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "ffn_gate_inp.weight"), &lw.ffn_gate_inp, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "exp_probs_b.bias"), &lw.ffn_exp_probs_b, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "ffn_gate_shexp.weight"), &lw.ffn_gate_shexp, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "ffn_up_shexp.weight"), &lw.ffn_up_shexp, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "ffn_down_shexp.weight"), &lw.ffn_down_shexp, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "ffn_gate_exps.weight"), &lw.ffn_gate_exps, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "ffn_up_exps.weight"), &lw.ffn_up_exps, err) ||
+        !read_tensor_slice_from_pack(store, pack, blk_name(l, "ffn_down_exps.weight"), &lw.ffn_down_exps, err)) {
       return false;
     }
     if (lw.is_kv_source) {
-      if (!read_tensor_slice_from_pack(pack, blk_name(l, "attn_compressor_norm.weight"), &lw.attn_compressor_norm, err) ||
-          !read_tensor_slice_from_pack(pack, blk_name(l, "attn_compressor_kv.weight"), &lw.attn_compressor_kv, err) ||
-          !read_tensor_slice_from_pack(pack, blk_name(l, "indexer.k_norm.weight"), &lw.indexer_k_norm, err) ||
-          !read_tensor_slice_from_pack(pack, blk_name(l, "indexer.attn_k.weight"), &lw.indexer_attn_k, err)) {
+      if (!read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_compressor_norm.weight"), &lw.attn_compressor_norm, err) ||
+          !read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_compressor_kv.weight"), &lw.attn_compressor_kv, err) ||
+          !read_tensor_slice_from_pack(store, pack, blk_name(l, "indexer.k_norm.weight"), &lw.indexer_k_norm, err) ||
+          !read_tensor_slice_from_pack(store, pack, blk_name(l, "indexer.attn_k.weight"), &lw.indexer_attn_k, err)) {
         return false;
       }
       if (lw.compress_ratio > 1) {
-        if (!read_tensor_slice_from_pack(pack, blk_name(l, "attn_compressor_gate.weight"), &lw.attn_compressor_gate, err)) {
+        if (!read_tensor_slice_from_pack(store, pack, blk_name(l, "attn_compressor_gate.weight"), &lw.attn_compressor_gate, err)) {
           return false;
         }
       }
     }
     if (lw.is_index_source) {
-      if (!read_tensor_slice_from_pack(pack, blk_name(l, "indexer.attn_q_b.weight"), &lw.indexer_attn_q_b, err) ||
-          !read_tensor_slice_from_pack(pack, blk_name(l, "indexer.proj.weight"), &lw.indexer_proj, err)) {
+      if (!read_tensor_slice_from_pack(store, pack, blk_name(l, "indexer.attn_q_b.weight"), &lw.indexer_attn_q_b, err) ||
+          !read_tensor_slice_from_pack(store, pack, blk_name(l, "indexer.proj.weight"), &lw.indexer_proj, err)) {
         return false;
       }
     }
     if (lw.has_engram) {
       if (cfg.schema_kind == GgufSchemaKind::SchemaA_Engram) {
-        if (!read_tensor_slice_from_pack(pack, blk_name(l, "engram_wkv.weight"), &lw.engram_wkv, err) ||
-            !read_tensor_slice_from_pack(pack, blk_name(l, "engram_q.weight"), &lw.engram_q, err) ||
-            !read_tensor_slice_from_pack(pack, blk_name(l, "engram_k.weight"), &lw.engram_k, err)) {
+        if (!read_tensor_slice_from_pack(store, pack, blk_name(l, "engram_wkv.weight"), &lw.engram_wkv, err) ||
+            !read_tensor_slice_from_pack(store, pack, blk_name(l, "engram_q.weight"), &lw.engram_q, err) ||
+            !read_tensor_slice_from_pack(store, pack, blk_name(l, "engram_k.weight"), &lw.engram_k, err)) {
           return false;
         }
       } else {
-        if (!read_tensor_slice_from_pack(pack, blk_name(l, "engram_kv.weight"), &lw.engram_wkv, err) ||
-            !read_tensor_slice_from_pack(pack, blk_name(l, "engram_gate.weight"), &lw.engram_gate, err)) {
+        if (!read_tensor_slice_from_pack(store, pack, blk_name(l, "engram_kv.weight"), &lw.engram_wkv, err) ||
+            !read_tensor_slice_from_pack(store, pack, blk_name(l, "engram_gate.weight"), &lw.engram_gate, err)) {
           return false;
         }
       }
@@ -1675,8 +1962,8 @@ bool run_synthetic_full_model_cpu_oracle(const GgufPack& pack,
   if (out_final_collapsed) *out_final_collapsed = block_out.final_collapsed;
 
   DeepSeekTensorSlice out_norm_slice, out_w_slice;
-  if (!read_tensor_slice_from_pack(pack, "output_norm.weight", &out_norm_slice, err) ||
-      !read_tensor_slice_from_pack(pack, "output.weight", &out_w_slice, err)) {
+  if (!read_tensor_slice_from_pack(store, pack, "output_norm.weight", &out_norm_slice, err) ||
+      !read_tensor_slice_from_pack(store, pack, "output.weight", &out_w_slice, err)) {
     return false;
   }
   std::vector<float> out_norm_f32;

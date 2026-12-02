@@ -54,8 +54,11 @@ ExpectedGgufPackPin to_deepseek_pack_pin(const ingine::model::CheckpointPinSpec&
 ingine::model::BackendCapabilities deepseek_capabilities(const DeepSeekV41Config& config,
                                                          int max_supported_batch = 1);
 
+inline constexpr int kDeepSeekGpuMaxSupportedBatch = 16;
+
 void validate_deepseek_runtime_options(const DeepSeekV41Config& config,
-                                       const ingine::model::RuntimeOptions& options);
+                                       const ingine::model::RuntimeOptions& options,
+                                       int max_supported_batch = 1);
 
 ingine::model::CheckpointIdentity make_deepseek_checkpoint_identity(
     const GgufPack& pack,
@@ -64,18 +67,21 @@ ingine::model::CheckpointIdentity make_deepseek_checkpoint_identity(
 ingine::model::BackendStateIdentity make_deepseek_state_identity(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile,
-    const ingine::model::RuntimeOptions& options);
+    const ingine::model::RuntimeOptions& options,
+    int max_supported_batch = 1);
 
 ingine::model::WorkerProfile make_deepseek_worker_profile(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile,
-    const ingine::model::RuntimeOptions& options);
+    const ingine::model::RuntimeOptions& options,
+    int max_supported_batch = 1);
 
 ingine::model::AdmissionEstimate make_deepseek_admission_estimate(
     const GgufPack& pack,
     const DeepSeekBackendProfileOptions& profile,
     int max_ctx,
-    int max_batch);
+    int max_batch,
+    int max_supported_batch = 1);
 
 // Opaque CPU session tracking committed tokens, per-token Engram mask, rolling Engram
 // history, and explicit restorable prefix checkpoints for CSA/sliding-window safety.

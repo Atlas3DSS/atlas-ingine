@@ -183,10 +183,19 @@ class DeepSeekTieredHostStore {
     size_t map_len = 0;
     size_t tensor_offset_in_map = 0;
     uint64_t tensor_bytes = 0;
-    uint64_t row_bytes = 0;
+    uint64_t row_bytes = 0;         // Packed output row bytes (in ggml_type)
+    uint64_t hf_raw_row_bytes = 0;  // Disk row bytes when hf_encoding != RawNative
     int64_t num_rows = 0;
     int64_t row_dim = 0;
     GgmlType ggml_type = GgmlType::Q8_0;
+    HfTensorEncoding hf_encoding = HfTensorEncoding::RawNative;
+
+    // Optional companion scale VMA (true POSIX mmap on HF Safetensors Engram scale tensor).
+    uint32_t scale_shard_index = 0;
+    void* scale_map_addr = nullptr;
+    size_t scale_map_len = 0;
+    size_t scale_offset_in_map = 0;
+    uint64_t scale_row_bytes = 0;
   };
 
   bool pread_exact(uint32_t shard_index, uint64_t file_offset, uint64_t bytes, void* dst, std::string* err) const;

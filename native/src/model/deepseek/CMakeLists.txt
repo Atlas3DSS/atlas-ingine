@@ -2,6 +2,7 @@
 add_library(ingine_model_deepseek_host STATIC
   config.cpp
   gguf_reader.cpp
+  safetensors_reader.cpp
   engram.cpp
   scalar_ops.cpp
   block_cpu.cpp
@@ -25,6 +26,7 @@ target_compile_features(ingine_model_deepseek_host PUBLIC cxx_std_20)
 if(INGINE_BACKEND STREQUAL "CUDA")
   add_library(ingine_model_deepseek_cuda STATIC
     cuda_ops.cu
+    cuda_tc_gemm.cu
     gpu_backend.cu
   )
   ingine_internal_includes(ingine_model_deepseek_cuda)
@@ -34,6 +36,7 @@ if(INGINE_BACKEND STREQUAL "CUDA")
       ingine_model_deepseek_host
       ingine_core
       CUDA::cudart
+      CUDA::cublasLt
   )
   target_compile_features(ingine_model_deepseek_cuda PUBLIC cxx_std_20)
 endif()

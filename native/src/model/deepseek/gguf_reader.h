@@ -46,6 +46,37 @@ enum class GgmlType : uint32_t {
   NVFP4 = 40,
   Q1_0 = 41,
   Q2_0 = 42,
+  // Packed HuggingFace Safetensors runtime formats (per-row self-contained).
+  // HF_FP8_E4M3_UE8M0: 33 B per 32 elems = [1 B UE8M0 scale | 32 B FP8 E4M3FN].
+  // HF_NVFP4_G16: 4 B F32 weight_scale_2 per row + (in_f / 16) * 9 B [1 B FP8 E4M3FN scale | 8 B 16x E2M1 nibbles].
+  HF_FP8_E4M3_UE8M0 = 100,
+  HF_NVFP4_G16 = 101,
+};
+
+enum class PackSourceFormat : uint8_t {
+  Gguf = 0,
+  Safetensors = 1,
+};
+
+enum class HfTensorEncoding : uint8_t {
+  RawNative = 0,
+  HfFp8Block32x32 = 1,
+  HfFp8Row32 = 2,
+  HfMxfp4 = 3,
+  HfNvfp4G16 = 4,
+};
+
+struct HfExpertSliceRef {
+  HfTensorEncoding encoding = HfTensorEncoding::HfMxfp4;
+  uint32_t weight_shard_index = 0;
+  uint64_t weight_file_offset = 0;
+  uint64_t weight_byte_size = 0;
+  uint32_t scale_shard_index = 0;
+  uint64_t scale_file_offset = 0;
+  uint64_t scale_byte_size = 0;
+  uint32_t scale2_shard_index = 0;
+  uint64_t scale2_file_offset = 0;
+  bool has_scale2 = false;
 };
 
 struct GgmlTypeTraits {
@@ -66,6 +97,17 @@ struct GgufTensorInfo {
   uint64_t relative_offset = 0;
   uint64_t file_data_offset = 0;
   uint64_t byte_size = 0;
+
+  // Optional HuggingFace Safetensors provenance (defaults preserve 100% GGUF behavior).
+  HfTensorEncoding hf_encoding = HfTensorEncoding::RawNative;
+  uint64_t hf_raw_bytes = 0;
+  uint32_t scale_shard_index = 0;
+  uint64_t scale_file_offset = 0;
+  uint64_t scale_byte_size = 0;
+  uint32_t scale2_shard_index = 0;
+  uint64_t scale2_file_offset = 0;
+  bool has_scale2 = false;
+  bool hf_virtual_routed_stack = false;
 };
 
 struct GgufKvEntry {
@@ -97,10 +139,14 @@ struct GgufShardInfo {
 };
 
 struct GgufPack {
+  PackSourceFormat source_format = PackSourceFormat::Gguf;
+  std::string source_dir;
   std::vector<GgufShardInfo> shards;
   std::unordered_map<std::string, GgufKvEntry> kv;
   std::vector<GgufTensorInfo> tensors;
   std::unordered_map<std::string, size_t> tensor_index;
+  // For PackSourceFormat::Safetensors: canonical routed stack tensor name -> [n_routed_experts] slice refs.
+  std::unordered_map<std::string, std::vector<HfExpertSliceRef>> hf_routed_experts;
   DeepSeekV41Config config;
   std::string chat_template;
 

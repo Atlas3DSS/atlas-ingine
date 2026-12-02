@@ -583,6 +583,132 @@ void dequant_iq3_s_block(const uint8_t* block110, float out256[256]) {
   }
 }
 
+float decode_fp8_e4m3fn(uint8_t b) {
+  return ggml_tables::fp8_e4m3fn_to_f32(b);
+}
+
+uint8_t encode_fp8_e4m3fn(float x) {
+  uint32_t bits = 0;
+  std::memcpy(&bits, &x, sizeof(bits));
+  const uint32_t sign = (bits >> 24U) & 0x80U;
+  if ((bits & 0x7FFFFFFFU) > 0x7F800000U) {
+    return static_cast<uint8_t>(sign | 0x7FU);
+  }
+  const float v = std::min(std::fabs(x), 448.0f);
+  if (v == 0.0f) return static_cast<uint8_t>(sign);
+  int e = std::ilogb(v);
+  const int step = std::max(-9, e - 3);
+  const int q = static_cast<int>(std::nearbyint(std::scalbn(v, -step)));
+  const float rounded = std::scalbn(static_cast<float>(q), step);
+  if (rounded < 0x1p-6f) {
+    return static_cast<uint8_t>(sign | static_cast<uint32_t>(std::min(q, 7)));
+  }
+  e = std::ilogb(rounded);
+  const int m = static_cast<int>(std::nearbyint(std::scalbn(rounded, 3 - e))) - 8;
+  const uint32_t exp_bits = static_cast<uint32_t>(std::clamp(e + 7, 1, 15));
+  const uint32_t mant_bits = static_cast<uint32_t>(std::clamp(m, 0, (exp_bits == 15U) ? 6 : 7));
+  return static_cast<uint8_t>(sign | (exp_bits << 3U) | mant_bits);
+}
+
+float decode_fp4_e2m1(uint8_t nib) {
+  return ggml_tables::fp4_e2m1_to_f32(nib);
+}
+
+float e8m0_to_fp32_host(uint8_t x) {
+  return ggml_tables::e8m0_to_fp32(x);
+}
+
+bool pack_hf_mxfp4_row_to_ggml(const uint8_t* hf_qs,
+                               const uint8_t* hf_scales,
+                               int64_t n_elems,
+                               uint8_t* dst_ggml_row) {
+  if (!hf_qs || !hf_scales || !dst_ggml_row || n_elems < 0 || (n_elems % 32) != 0) {
+    return false;
+  }
+  const int64_t n_blocks = n_elems / 32;
+  for (int64_t b = 0; b < n_blocks; ++b) {
+    const uint8_t* in_qs = hf_qs + 16 * b;
+    uint8_t* out_blk = dst_ggml_row + 17 * b;
+    out_blk[0] = hf_scales[b];
+    // Permute HF consecutive pairs -> GGML split-half nibbles:
+    //   out[2*k]   = lo(e[2*k])   | hi(e[16+2*k])
+    //   out[2*k+1] = lo(e[2*k+1]) | hi(e[16+2*k+1])
+    for (int k = 0; k < 8; ++k) {
+      const uint8_t lo_pair = in_qs[k];
+      const uint8_t hi_pair = in_qs[8 + k];
+      out_blk[1 + 2 * k] = static_cast<uint8_t>((lo_pair & 0x0FU) | ((hi_pair & 0x0FU) << 4U));
+      out_blk[1 + 2 * k + 1] = static_cast<uint8_t>((lo_pair >> 4U) | (hi_pair & 0xF0U));
+    }
+  }
+  return true;
+}
+
+bool pack_hf_fp8_row_to_ggml(const uint8_t* hf_fp8_row,
+                             const uint8_t* hf_e8m0_scales,
+                             int64_t n_elems,
+                             uint8_t* dst_row) {
+  if (!hf_fp8_row || !hf_e8m0_scales || !dst_row || n_elems < 0 || (n_elems % 32) != 0) {
+    return false;
+  }
+  const int64_t n_blocks = n_elems / 32;
+  for (int64_t b = 0; b < n_blocks; ++b) {
+    uint8_t* out_blk = dst_row + 33 * b;
+    out_blk[0] = hf_e8m0_scales[b];
+    std::memcpy(out_blk + 1, hf_fp8_row + 32 * b, 32);
+  }
+  return true;
+}
+
+bool pack_hf_nvfp4_g16_row_to_ggml(const uint8_t* hf_qs,
+                                   const uint8_t* hf_e4m3_scales,
+                                   float weight_scale_2,
+                                   int64_t n_elems,
+                                   uint8_t* dst_row) {
+  if (!hf_qs || !hf_e4m3_scales || !dst_row || n_elems < 0 || (n_elems % 16) != 0) {
+    return false;
+  }
+  uint32_t s2_bits = 0;
+  std::memcpy(&s2_bits, &weight_scale_2, sizeof(s2_bits));
+  dst_row[0] = static_cast<uint8_t>(s2_bits & 0xFFU);
+  dst_row[1] = static_cast<uint8_t>((s2_bits >> 8U) & 0xFFU);
+  dst_row[2] = static_cast<uint8_t>((s2_bits >> 16U) & 0xFFU);
+  dst_row[3] = static_cast<uint8_t>((s2_bits >> 24U) & 0xFFU);
+  const int64_t n_groups = n_elems / 16;
+  for (int64_t g = 0; g < n_groups; ++g) {
+    uint8_t* out_blk = dst_row + 4 + 9 * g;
+    out_blk[0] = hf_e4m3_scales[g];
+    std::memcpy(out_blk + 1, hf_qs + 8 * g, 8);
+  }
+  return true;
+}
+
+void dequant_hf_fp8_e4m3_ue8m0_block(const uint8_t* block33, float out32[32]) {
+  const float scale = ggml_tables::e8m0_to_fp32(block33[0]);
+  for (int i = 0; i < 32; ++i) {
+    out32[i] = ggml_tables::fp8_e4m3fn_to_f32(block33[1 + i]) * scale;
+  }
+}
+
+bool dequant_hf_nvfp4_g16_row(const uint8_t* raw_row, int64_t n_elems, float* out) {
+  if (!raw_row || !out || n_elems < 0 || (n_elems % 16) != 0) {
+    return false;
+  }
+  const uint32_t s2_bits = ggml_tables::load_u32_le(raw_row);
+  float s2 = 0.0f;
+  std::memcpy(&s2, &s2_bits, sizeof(s2));
+  const int64_t n_groups = n_elems / 16;
+  for (int64_t g = 0; g < n_groups; ++g) {
+    const uint8_t* blk = raw_row + 4 + 9 * g;
+    const float sc = ggml_tables::fp8_e4m3fn_to_f32(blk[0]) * s2;
+    for (int k = 0; k < 8; ++k) {
+      const uint8_t packed = blk[1 + k];
+      out[16 * g + 2 * k] = ggml_tables::fp4_e2m1_to_f32(packed & 0x0FU) * sc;
+      out[16 * g + 2 * k + 1] = ggml_tables::fp4_e2m1_to_f32(packed >> 4U) * sc;
+    }
+  }
+  return true;
+}
+
 bool dequant_ggml_row(uint32_t ggml_type,
                       const uint8_t* raw_row,
                       int64_t n_elems,
@@ -641,6 +767,14 @@ bool dequant_ggml_row(uint32_t ggml_type,
       if (n_elems % 256 != 0) return false;
       for (int64_t b = 0; b < n_elems / 256; ++b) dequant_iq3_s_block(raw_row + 110 * b, out + 256 * b);
       return true;
+    case GgmlType::HF_FP8_E4M3_UE8M0:
+      if (n_elems % 32 != 0) return false;
+      for (int64_t b = 0; b < n_elems / 32; ++b) {
+        dequant_hf_fp8_e4m3_ue8m0_block(raw_row + 33 * b, out + 32 * b);
+      }
+      return true;
+    case GgmlType::HF_NVFP4_G16:
+      return dequant_hf_nvfp4_g16_row(raw_row, n_elems, out);
     default:
       return false;
   }
