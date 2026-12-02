@@ -1,0 +1,326 @@
+Test project /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151
+        Start   1: backend_model_contract
+  1/123 Test   #1: backend_model_contract .....................   Passed    0.09 sec
+        Start   2: qwen38_manifest
+  2/123 Test   #2: qwen38_manifest ............................   Passed    4.20 sec
+        Start   3: qwen38_parked_cache_cpu
+  3/123 Test   #3: qwen38_parked_cache_cpu ....................   Passed    0.03 sec
+        Start   4: qwen38_text
+  4/123 Test   #4: qwen38_text ................................***Skipped   0.03 sec
+        Start   5: qwen38_cpu_ops
+  5/123 Test   #5: qwen38_cpu_ops .............................   Passed    0.05 sec
+        Start   6: qwen4exp_phase0
+  6/123 Test   #6: qwen4exp_phase0 ............................   Passed    0.07 sec
+        Start   7: backend_multifamily_tokenizer
+  7/123 Test   #7: backend_multifamily_tokenizer ..............   Passed    0.00 sec
+        Start   8: qwen38_phase1a_cpu_prep
+  8/123 Test   #8: qwen38_phase1a_cpu_prep ....................   Passed    0.26 sec
+        Start   9: qwen38_phase1b_cpu_prep
+  9/123 Test   #9: qwen38_phase1b_cpu_prep ....................   Passed    0.03 sec
+        Start  10: qwen38_phase1c_cpu_prep
+ 10/123 Test  #10: qwen38_phase1c_cpu_prep ....................   Passed    0.09 sec
+        Start  11: qwen38_gate4_dispatch
+ 11/123 Test  #11: qwen38_gate4_dispatch ......................***Skipped   0.03 sec
+        Start  12: batch_scheduler
+ 12/123 Test  #12: batch_scheduler ............................   Passed    0.24 sec
+        Start  13: batch_prefix_cache
+ 13/123 Test  #13: batch_prefix_cache .........................   Passed    0.03 sec
+        Start  14: batch_server
+ 14/123 Test  #14: batch_server ...............................***Skipped   0.03 sec
+        Start  15: batch_kernels
+ 15/123 Test  #15: batch_kernels ..............................   Passed   36.67 sec
+        Start  16: batch_parity
+ 16/123 Test  #16: batch_parity ...............................***Skipped   0.20 sec
+        Start  17: batch_prefix_parity
+ 17/123 Test  #17: batch_prefix_parity ........................***Failed    0.04 sec
+        Start  18: batch_spec_parity
+ 18/123 Test  #18: batch_spec_parity ..........................***Skipped   0.06 sec
+        Start  19: batch_gguf_mixed
+ 19/123 Test  #19: batch_gguf_mixed ...........................***Failed    2.10 sec
+        Start  20: core_safetensors
+ 20/123 Test  #20: core_safetensors ...........................   Passed    0.03 sec
+        Start  21: core_gguf
+ 21/123 Test  #21: core_gguf ..................................   Passed    0.03 sec
+        Start  22: core_safetensors_model
+ 22/123 Test  #22: core_safetensors_model .....................***Skipped   0.03 sec
+        Start  23: core_oracle_precision_bf16
+ 23/123 Test  #23: core_oracle_precision_bf16 .................   Passed    0.00 sec
+        Start  24: core_oracle_precision_fp16
+ 24/123 Test  #24: core_oracle_precision_fp16 .................   Passed    0.00 sec
+        Start  25: core_small_card_888
+ 25/123 Test  #25: core_small_card_888 ........................   Passed    0.03 sec
+        Start  26: core_vendor_portability
+ 26/123 Test  #26: core_vendor_portability ....................   Passed    0.03 sec
+        Start  27: core_tinygrad_hcq_metal_host
+ 27/123 Test  #27: core_tinygrad_hcq_metal_host ...............   Passed    0.03 sec
+        Start  28: core_mlx_uploader_host
+ 28/123 Test  #28: core_mlx_uploader_host .....................   Passed    0.01 sec
+        Start  29: core_arch_ops_cuda
+ 29/123 Test  #29: core_arch_ops_cuda .........................   Passed    0.08 sec
+        Start  30: hal_embed_q4_parity
+ 30/123 Test  #30: hal_embed_q4_parity ........................   Passed    0.10 sec
+        Start  31: hal_dense_gemm_parity
+ 31/123 Test  #31: hal_dense_gemm_parity ......................   Passed    0.08 sec
+        Start  32: hal_exl3_moe_parity
+ 32/123 Test  #32: hal_exl3_moe_parity ........................Subprocess aborted***Exception:   4.19 sec
+        Start  33: hal_fp8_row_gemv_parity
+ 33/123 Test  #33: hal_fp8_row_gemv_parity ....................   Passed    1.26 sec
+        Start  34: hal_embed_q4_capture
+ 34/123 Test  #34: hal_embed_q4_capture .......................   Passed    0.08 sec
+        Start  35: core_arena
+ 35/123 Test  #35: core_arena .................................   Passed    0.09 sec
+        Start  36: core_paged_tier
+ 36/123 Test  #36: core_paged_tier ............................   Passed    0.09 sec
+        Start  37: core_upload
+ 37/123 Test  #37: core_upload ................................   Passed    0.10 sec
+        Start  38: core_baremetal_cpu
+ 38/123 Test  #38: core_baremetal_cpu .........................   Passed    0.12 sec
+        Start  39: core_baremetal_cuda
+ 39/123 Test  #39: core_baremetal_cuda ........................   Passed    0.23 sec
+        Start  40: core_weight_pack
+ 40/123 Test  #40: core_weight_pack ...........................   Passed    0.74 sec
+        Start  41: deepseek_config_test
+ 41/123 Test  #41: deepseek_config_test .......................   Passed    0.03 sec
+        Start  42: deepseek_gguf_test
+ 42/123 Test  #42: deepseek_gguf_test .........................   Passed    0.03 sec
+        Start  43: deepseek_text_test
+ 43/123 Test  #43: deepseek_text_test .........................***Skipped   0.04 sec
+        Start  44: deepseek_engram_ops_test
+ 44/123 Test  #44: deepseek_engram_ops_test ...................   Passed    0.04 sec
+        Start  45: deepseek_backend_test
+ 45/123 Test  #45: deepseek_backend_test ......................   Passed    0.04 sec
+        Start  46: deepseek_phase1_cpu_prep
+ 46/123 Test  #46: deepseek_phase1_cpu_prep ...................   Passed    0.49 sec
+        Start  47: deepseek_phase2_cpu_prep
+ 47/123 Test  #47: deepseek_phase2_cpu_prep ...................   Passed    0.38 sec
+        Start  48: deepseek_ultron_harness_test
+ 48/123 Test  #48: deepseek_ultron_harness_test ...............   Passed    0.04 sec
+        Start  49: deepseek_2106_agentx_cpu
+ 49/123 Test  #49: deepseek_2106_agentx_cpu ...................   Passed    0.08 sec
+        Start  50: eg2_cpu
+ 50/123 Test  #50: eg2_cpu ....................................   Passed    0.04 sec
+        Start  51: glm5_config
+ 51/123 Test  #51: glm5_config ................................   Passed    0.03 sec
+        Start  52: glm5_gguf
+ 52/123 Test  #52: glm5_gguf ..................................   Passed    0.10 sec
+        Start  53: glm5_tokenizer
+ 53/123 Test  #53: glm5_tokenizer .............................   Passed    0.00 sec
+        Start  54: glm5_chat
+ 54/123 Test  #54: glm5_chat ..................................   Passed    0.03 sec
+        Start  55: glm5_ref_cpu
+ 55/123 Test  #55: glm5_ref_cpu ...............................***Skipped   0.03 sec
+        Start  56: glm5_backend_contract
+ 56/123 Test  #56: glm5_backend_contract ......................***Skipped   0.03 sec
+        Start  57: glm5_phase1_cpu_prep
+ 57/123 Test  #57: glm5_phase1_cpu_prep .......................***Skipped   0.03 sec
+        Start  58: glm5_phase2_cpu_prep
+ 58/123 Test  #58: glm5_phase2_cpu_prep .......................***Skipped   0.04 sec
+        Start  59: glm5_anthropic_serve
+ 59/123 Test  #59: glm5_anthropic_serve .......................   Passed    0.04 sec
+        Start  60: glm5_serve_c4_nvfp4_cpu
+ 60/123 Test  #60: glm5_serve_c4_nvfp4_cpu ....................   Passed    0.03 sec
+        Start  61: image
+ 61/123 Test  #61: image ......................................   Passed    0.06 sec
+        Start  62: kernels_dense
+ 62/123 Test  #62: kernels_dense ..............................   Passed   13.16 sec
+        Start  63: kernels_moe
+ 63/123 Test  #63: kernels_moe ................................   Passed    8.35 sec
+        Start  64: kernels_attn
+ 64/123 Test  #64: kernels_attn ...............................   Passed   44.39 sec
+        Start  65: kernels_head
+ 65/123 Test  #65: kernels_head ...............................   Passed    2.70 sec
+        Start  66: kernels_dflash2
+ 66/123 Test  #66: kernels_dflash2 ............................   Passed    1.09 sec
+        Start  67: kernels_loopcd
+ 67/123 Test  #67: kernels_loopcd .............................***Failed    3.40 sec
+        Start  68: kernels_log_scale_tau
+ 68/123 Test  #68: kernels_log_scale_tau ......................   Passed    0.00 sec
+        Start  69: kernels_bitlock
+ 69/123 Test  #69: kernels_bitlock ............................   Passed    0.92 sec
+        Start  70: model_data
+ 70/123 Test  #70: model_data .................................   Passed    0.03 sec
+        Start  71: model_thermal_kv_1021_cpu
+ 71/123 Test  #71: model_thermal_kv_1021_cpu ..................   Passed    2.75 sec
+        Start  72: model_tp_p2p
+ 72/123 Test  #72: model_tp_p2p ...............................   Passed    0.07 sec
+        Start  73: model_layer
+ 73/123 Test  #73: model_layer ................................***Skipped   0.06 sec
+        Start  74: model_runtime
+ 74/123 Test  #74: model_runtime ..............................   Passed  501.71 sec
+        Start  75: model_reuse
+ 75/123 Test  #75: model_reuse ................................***Skipped   0.19 sec
+        Start  76: model_dflash2_e2e
+ 76/123 Test  #76: model_dflash2_e2e ..........................***Skipped   0.04 sec
+        Start  77: model_loopcd_e2e
+ 77/123 Test  #77: model_loopcd_e2e ...........................***Skipped   0.04 sec
+        Start  78: model_gpu_elastic_kv_2m
+ 78/123 Test  #78: model_gpu_elastic_kv_2m ....................***Skipped   0.07 sec
+        Start  79: model_gpu_elastic_kv_spill
+ 79/123 Test  #79: model_gpu_elastic_kv_spill .................***Skipped   0.06 sec
+        Start  80: model_gpu_tau_fp64
+ 80/123 Test  #80: model_gpu_tau_fp64 .........................***Skipped   0.06 sec
+        Start  81: model_cache_stage3
+ 81/123 Test  #81: model_cache_stage3 .........................***Skipped   0.06 sec
+        Start  82: model_small_card_888_gate1
+ 82/123 Test  #82: model_small_card_888_gate1 .................***Skipped   0.06 sec
+        Start  83: model_parity
+ 83/123 Test  #83: model_parity ...............................***Failed    0.09 sec
+        Start  84: model_parity_generate
+ 84/123 Test  #84: model_parity_generate ......................***Failed    0.08 sec
+        Start  85: model_parity_spec
+ 85/123 Test  #85: model_parity_spec ..........................***Failed    0.08 sec
+        Start  86: model_path
+ 86/123 Test  #86: model_path .................................***Failed    0.08 sec
+        Start  87: model_path_spec
+ 87/123 Test  #87: model_path_spec ............................***Failed    0.08 sec
+        Start  88: model_vision
+ 88/123 Test  #88: model_vision ...............................***Skipped   0.06 sec
+        Start  89: model_eval_thermal_kv_1021_retrieval_cpu
+ 89/123 Test  #89: model_eval_thermal_kv_1021_retrieval_cpu ...   Passed    7.12 sec
+        Start  90: model_thermal_kv_multi_cpu
+ 90/123 Test  #90: model_thermal_kv_multi_cpu .................   Passed    1.21 sec
+        Start  91: model_thermal_kv_100m_overflow_cpu
+ 91/123 Test  #91: model_thermal_kv_100m_overflow_cpu .........   Passed    1.23 sec
+        Start  92: model_validate_case_filter
+ 92/123 Test  #92: model_validate_case_filter .................   Passed    0.00 sec
+        Start  93: prefill_attention
+ 93/123 Test  #93: prefill_attention ..........................***Failed   18.80 sec
+        Start  94: prefill_moe
+ 94/123 Test  #94: prefill_moe ................................   Passed   22.27 sec
+        Start  95: prefill_rows
+ 95/123 Test  #95: prefill_rows ...............................   Passed    1.44 sec
+        Start  96: prefill_bench
+ 96/123 Test  #96: prefill_bench ..............................***Skipped   0.03 sec
+        Start  97: prefill_model_kvbf16
+ 97/123 Test  #97: prefill_model_kvbf16 .......................***Skipped   0.07 sec
+        Start  98: prefill_model_kvfp8
+ 98/123 Test  #98: prefill_model_kvfp8 ........................***Skipped   0.06 sec
+        Start  99: prefill_model_bench
+ 99/123 Test  #99: prefill_model_bench ........................***Skipped   0.03 sec
+        Start 100: prefill_synth_bench
+100/123 Test #100: prefill_synth_bench ........................***Skipped   0.03 sec
+        Start 101: prefill_profile
+101/123 Test #101: prefill_profile ............................***Skipped   0.03 sec
+        Start 102: serve_scheduler
+102/123 Test #102: serve_scheduler ............................   Passed    0.07 sec
+        Start 103: serve_elastic_kv_policy
+103/123 Test #103: serve_elastic_kv_policy ....................   Passed    0.03 sec
+        Start 104: serve_server
+104/123 Test #104: serve_server ...............................***Skipped   0.03 sec
+        Start 105: serve_embeddings
+105/123 Test #105: serve_embeddings ...........................***Skipped   0.03 sec
+        Start 106: serve_cache_baseline
+106/123 Test #106: serve_cache_baseline .......................***Skipped   0.03 sec
+        Start 107: serve_tandem_array
+107/123 Test #107: serve_tandem_array .........................   Passed    0.05 sec
+        Start 108: serve_auto_scale_router
+108/123 Test #108: serve_auto_scale_router ....................   Passed    0.74 sec
+        Start 109: spec_draft_kernels
+109/123 Test #109: spec_draft_kernels .........................   Passed   14.36 sec
+        Start 110: spec_accept
+110/123 Test #110: spec_accept ................................   Passed    0.50 sec
+        Start 111: spec_sampling_fidelity
+111/123 Test #111: spec_sampling_fidelity .....................   Passed  136.65 sec
+        Start 112: spec_drafter
+112/123 Test #112: spec_drafter ...............................***Skipped   0.20 sec
+        Start 113: spec_forced
+113/123 Test #113: spec_forced ................................***Skipped   0.06 sec
+        Start 114: spec_conditional_fallback
+114/123 Test #114: spec_conditional_fallback ..................***Skipped   0.06 sec
+        Start 115: text_tokenizer
+115/123 Test #115: text_tokenizer .............................***Skipped   0.00 sec
+        Start 116: text_chat
+116/123 Test #116: text_chat ..................................***Skipped   0.00 sec
+        Start 117: text_stream
+117/123 Test #117: text_stream ................................***Skipped   0.00 sec
+        Start 118: text_pyjson
+118/123 Test #118: text_pyjson ................................   Passed    0.00 sec
+        Start 119: text_json_fsm
+119/123 Test #119: text_json_fsm ..............................   Passed    0.01 sec
+        Start 120: text_render_cache
+120/123 Test #120: text_render_cache ..........................***Skipped   0.00 sec
+        Start 121: text_traces
+121/123 Test #121: text_traces ................................***Skipped   0.00 sec
+        Start 122: vision_kernels
+122/123 Test #122: vision_kernels .............................   Passed    0.44 sec
+        Start 123: vision_model
+123/123 Test #123: vision_model ...............................***Skipped   0.06 sec
+
+92% tests passed, 10 tests failed out of 123
+
+Label Time Summary:
+backend     =   4.92 sec*proc (12 tests)
+batch       =  39.37 sec*proc (8 tests)
+bench       =   0.14 sec*proc (4 tests)
+cpu         =   6.19 sec*proc (24 tests)
+deepseek    =   1.16 sec*proc (9 tests)
+eg2         =   0.04 sec*proc (1 test)
+glm5        =   0.14 sec*proc (4 tests)
+gpu         = 818.16 sec*proc (57 tests)
+model       =   4.10 sec*proc (28 tests)
+phase1      =   0.49 sec*proc (1 test)
+phase2      =   0.42 sec*proc (2 tests)
+phase3      =   0.03 sec*proc (1 test)
+qwen38      =   4.72 sec*proc (8 tests)
+qwen4exp    =   0.07 sec*proc (1 test)
+serve       =   1.37 sec*proc (12 tests)
+text        =   0.00 sec*proc (1 test)
+vision      =   0.56 sec*proc (3 tests)
+
+Total Test time (real) = 838.63 sec
+
+The following tests did not run:
+	  4 - qwen38_text (Skipped)
+	 11 - qwen38_gate4_dispatch (Skipped)
+	 14 - batch_server (Skipped)
+	 16 - batch_parity (Skipped)
+	 18 - batch_spec_parity (Skipped)
+	 22 - core_safetensors_model (Skipped)
+	 43 - deepseek_text_test (Skipped)
+	 55 - glm5_ref_cpu (Skipped)
+	 56 - glm5_backend_contract (Skipped)
+	 57 - glm5_phase1_cpu_prep (Skipped)
+	 58 - glm5_phase2_cpu_prep (Skipped)
+	 73 - model_layer (Skipped)
+	 75 - model_reuse (Skipped)
+	 76 - model_dflash2_e2e (Skipped)
+	 77 - model_loopcd_e2e (Skipped)
+	 78 - model_gpu_elastic_kv_2m (Skipped)
+	 79 - model_gpu_elastic_kv_spill (Skipped)
+	 80 - model_gpu_tau_fp64 (Skipped)
+	 81 - model_cache_stage3 (Skipped)
+	 82 - model_small_card_888_gate1 (Skipped)
+	 88 - model_vision (Skipped)
+	 96 - prefill_bench (Skipped)
+	 97 - prefill_model_kvbf16 (Skipped)
+	 98 - prefill_model_kvfp8 (Skipped)
+	 99 - prefill_model_bench (Skipped)
+	100 - prefill_synth_bench (Skipped)
+	101 - prefill_profile (Skipped)
+	104 - serve_server (Skipped)
+	105 - serve_embeddings (Skipped)
+	106 - serve_cache_baseline (Skipped)
+	112 - spec_drafter (Skipped)
+	113 - spec_forced (Skipped)
+	114 - spec_conditional_fallback (Skipped)
+	115 - text_tokenizer (Skipped)
+	116 - text_chat (Skipped)
+	117 - text_stream (Skipped)
+	120 - text_render_cache (Skipped)
+	121 - text_traces (Skipped)
+	123 - vision_model (Skipped)
+
+The following tests FAILED:
+	 17 - batch_prefix_parity (Failed)                      batch gpu model
+	 19 - batch_gguf_mixed (Failed)                         batch gpu model
+	 32 - hal_exl3_moe_parity (Subprocess aborted)          gpu
+	 67 - kernels_loopcd (Failed)                           gpu
+	 83 - model_parity (Failed)                             gpu model
+	 84 - model_parity_generate (Failed)                    gpu model
+	 85 - model_parity_spec (Failed)                        gpu model
+	 86 - model_path (Failed)                               gpu model
+	 87 - model_path_spec (Failed)                          gpu model
+	 93 - prefill_attention (Failed)                        gpu
+Errors while running CTest
+Output from these tests are in: /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/Testing/Temporary/LastTest.log
+Use "--rerun-failed --output-on-failure" to re-run the failed cases verbosely.
