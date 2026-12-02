@@ -1,6 +1,7 @@
 #include "backends/qwen38/qwen38_backend.h"
 #include "backends/qwen38/qwen38_cuda_ops.h"
 #include "backends/qwen38/qwen38_dense_gpu.h"
+#include "engine/scheduler.h"
 #include "backends/qwen38/qwen38_manifest.h"
 #include "backends/qwen38/qwen38_tc_sm120.h"
 
@@ -1149,6 +1150,552 @@ void test_phase3_tier0_cold_vram_and_intermediate_checkpoints(const std::filesys
   std::printf("  [OK] Phase 3 Tier-0 VRAM cold Q4 + intermediate checkpoints (768/896 hits + c=4 4/4 zero-thrash)\n");
 }
 
+void test_phase4_attn_tc_flash_parity_and_speed() {
+  using namespace ingine::backends::qwen38;
+  Qwen38AttnTcContext attn_tc_ctx;
+  CHECK(attn_tc_ctx.device_bytes() == 0);
+
+  // 1. Parity across non-aligned seq_len and non-zero pos_offset (including multi-tile KV > 1024).
+  constexpr int kNh = 12;
+  constexpr int kNkvh = 2;  // group = 6 (matches 27B GQA ratio)
+  constexpr int kHd = 256;
+  constexpr int kRd = 64;
+  constexpr int kMaxLen = 1600;
+
+  std::mt19937 rng(20261201u);
+  std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
+  std::vector<float> h_qg(static_cast<std::size_t>(kMaxLen) * kNh * 2 * kHd);
+  std::vector<float> h_k(static_cast<std::size_t>(kMaxLen) * kNkvh * kHd);
+  std::vector<float> h_v(static_cast<std::size_t>(kMaxLen) * kNkvh * kHd);
+  std::vector<std::uint16_t> h_nw(kHd, 0x3c00u);  // BF16 ~0.0078 -> small weight
+  for (float& x : h_qg) x = dist(rng);
+  for (float& x : h_k) x = dist(rng);
+  for (float& x : h_v) x = dist(rng);
+  for (int i = 0; i < kHd; ++i) h_nw[static_cast<std::size_t>(i)] = 0x3d80u;
+
+  float *d_qg = nullptr, *d_k = nullptr, *d_v = nullptr, *d_qt = nullptr, *d_gt = nullptr;
+  float *d_out_ref = nullptr, *d_out_tc = nullptr;
+  __nv_bfloat16 *d_kc = nullptr, *d_vc = nullptr, *d_nw = nullptr;
+  const std::size_t qg_sz = h_qg.size() * sizeof(float);
+  const std::size_t kv_sz = h_k.size() * sizeof(float);
+  const std::size_t out_sz = static_cast<std::size_t>(kMaxLen) * kNh * kHd * sizeof(float);
+  CHECK(cudaMalloc(&d_qg, qg_sz) == cudaSuccess);
+  CHECK(cudaMalloc(&d_k, kv_sz) == cudaSuccess);
+  CHECK(cudaMalloc(&d_v, kv_sz) == cudaSuccess);
+  CHECK(cudaMalloc(&d_qt, out_sz) == cudaSuccess);
+  CHECK(cudaMalloc(&d_gt, out_sz) == cudaSuccess);
+  CHECK(cudaMalloc(&d_out_ref, out_sz) == cudaSuccess);
+  CHECK(cudaMalloc(&d_out_tc, out_sz) == cudaSuccess);
+  CHECK(cudaMalloc(&d_kc, static_cast<std::size_t>(kMaxLen) * kNkvh * kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_vc, static_cast<std::size_t>(kMaxLen) * kNkvh * kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_nw, kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMemcpy(d_qg, h_qg.data(), qg_sz, cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_v, h_v.data(), kv_sz, cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_nw, h_nw.data(), kHd * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice) == cudaSuccess);
+
+  // Pre-populate KV cache prefix [0..1080) cleanly via ref call
+  CHECK(cudaMemcpy(d_k, h_k.data(), kv_sz, cudaMemcpyHostToDevice) == cudaSuccess);
+  qwen38_cuda_full_attn_gated_f32_kvbf16(d_qg, d_k, d_v, d_nw, d_nw, 1e-6f, 10000000.0f, 1080, 0, kNh, kNkvh, kHd, kRd,
+                                         d_kc, d_vc, kMaxLen, d_qt, d_gt, d_out_ref, nullptr, nullptr, 0, true, -1,
+                                         nullptr, nullptr, nullptr);
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+  float worst_max_abs = 0.0f;
+  const std::vector<std::pair<int, int>> cases = {{17, 0}, {63, 37}, {129, 1029}, {257, 1080}};
+  for (const auto& [slen, pos_off] : cases) {
+    const std::size_t qg_off = static_cast<std::size_t>(pos_off) * kNh * 2 * kHd;
+    const std::size_t kv_off = static_cast<std::size_t>(pos_off) * kNkvh * kHd;
+    const std::size_t out_elems = static_cast<std::size_t>(slen) * kNh * kHd;
+
+    CHECK(cudaMemcpy(d_k, h_k.data(), kv_sz, cudaMemcpyHostToDevice) == cudaSuccess);
+    qwen38_cuda_full_attn_gated_f32_kvbf16(d_qg + qg_off, d_k + kv_off, d_v + kv_off, d_nw, d_nw, 1e-6f, 10000000.0f,
+                                           slen, pos_off, kNh, kNkvh, kHd, kRd, d_kc, d_vc, kMaxLen, d_qt, d_gt,
+                                           d_out_ref, nullptr, nullptr, 0, true, -1, nullptr, nullptr, nullptr);
+
+    CHECK(cudaMemcpy(d_k, h_k.data(), kv_sz, cudaMemcpyHostToDevice) == cudaSuccess);
+    qwen38_cuda_full_attn_gated_f32_kvbf16(d_qg + qg_off, d_k + kv_off, d_v + kv_off, d_nw, d_nw, 1e-6f, 10000000.0f,
+                                           slen, pos_off, kNh, kNkvh, kHd, kRd, d_kc, d_vc, kMaxLen, d_qt, d_gt,
+                                           d_out_tc, nullptr, nullptr, 0, true, -1, nullptr, nullptr, &attn_tc_ctx);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    std::vector<float> hr(out_elems), ht(out_elems);
+    CHECK(cudaMemcpy(hr.data(), d_out_ref, out_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(ht.data(), d_out_tc, out_elems * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    float ma = 0.0f;
+    for (std::size_t i = 0; i < out_elems; ++i) {
+      CHECK(std::isfinite(ht[i]));
+      ma = std::max(ma, std::fabs(hr[i] - ht[i]));
+    }
+    worst_max_abs = std::max(worst_max_abs, ma);
+  }
+  CHECK(worst_max_abs <= 5e-3f);
+  CHECK(attn_tc_ctx.device_bytes() > 0);
+
+  cudaFree(d_qg);
+  cudaFree(d_k);
+  cudaFree(d_v);
+  cudaFree(d_qt);
+  cudaFree(d_gt);
+  cudaFree(d_out_ref);
+  cudaFree(d_out_tc);
+  cudaFree(d_kc);
+  cudaFree(d_vc);
+  cudaFree(d_nw);
+
+  // 2. Exact 27B geometry speed benchmark: M=2048 at pos_offset=20480, 24Q/4KV, hd=256.
+  constexpr int kM = 2048;
+  constexpr int kPos = 20480;
+  constexpr int kCap = kPos + kM;
+  constexpr int kNh27 = 24;
+  constexpr int kNkvh27 = 4;
+  float *b_qg = nullptr, *b_k = nullptr, *b_v = nullptr, *b_qt = nullptr, *b_gt = nullptr, *b_out = nullptr;
+  __nv_bfloat16 *b_kc = nullptr, *b_vc = nullptr, *b_nw = nullptr;
+  CHECK(cudaMalloc(&b_qg, static_cast<std::size_t>(kM) * kNh27 * 2 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&b_k, static_cast<std::size_t>(kM) * kNkvh27 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&b_v, static_cast<std::size_t>(kM) * kNkvh27 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&b_qt, static_cast<std::size_t>(kM) * kNh27 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&b_gt, static_cast<std::size_t>(kM) * kNh27 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&b_out, static_cast<std::size_t>(kM) * kNh27 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&b_kc, static_cast<std::size_t>(kCap) * kNkvh27 * kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMalloc(&b_vc, static_cast<std::size_t>(kCap) * kNkvh27 * kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMalloc(&b_nw, kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMemset(b_qg, 0, static_cast<std::size_t>(kM) * kNh27 * 2 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMemset(b_k, 0, static_cast<std::size_t>(kM) * kNkvh27 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMemset(b_v, 0, static_cast<std::size_t>(kM) * kNkvh27 * kHd * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMemset(b_kc, 0, static_cast<std::size_t>(kCap) * kNkvh27 * kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMemset(b_vc, 0, static_cast<std::size_t>(kCap) * kNkvh27 * kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+  CHECK(cudaMemset(b_nw, 0, kHd * sizeof(__nv_bfloat16)) == cudaSuccess);
+
+  // Warmup TC path
+  qwen38_cuda_full_attn_gated_f32_kvbf16(b_qg, b_k, b_v, b_nw, b_nw, 1e-6f, 10000000.0f, kM, kPos, kNh27, kNkvh27, kHd,
+                                         kRd, b_kc, b_vc, kCap, b_qt, b_gt, b_out, nullptr, nullptr, 0, true, -1,
+                                         nullptr, nullptr, &attn_tc_ctx);
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+  cudaEvent_t e0{}, e1{};
+  CHECK(cudaEventCreate(&e0) == cudaSuccess);
+  CHECK(cudaEventCreate(&e1) == cudaSuccess);
+
+  CHECK(cudaEventRecord(e0) == cudaSuccess);
+  qwen38_cuda_full_attn_gated_f32_kvbf16(b_qg, b_k, b_v, b_nw, b_nw, 1e-6f, 10000000.0f, kM, kPos, kNh27, kNkvh27, kHd,
+                                         kRd, b_kc, b_vc, kCap, b_qt, b_gt, b_out, nullptr, nullptr, 0, true, -1,
+                                         nullptr, nullptr, nullptr);
+  CHECK(cudaEventRecord(e1) == cudaSuccess);
+  CHECK(cudaEventSynchronize(e1) == cudaSuccess);
+  float ms_scalar = 0.0f;
+  CHECK(cudaEventElapsedTime(&ms_scalar, e0, e1) == cudaSuccess);
+
+  CHECK(cudaEventRecord(e0) == cudaSuccess);
+  qwen38_cuda_full_attn_gated_f32_kvbf16(b_qg, b_k, b_v, b_nw, b_nw, 1e-6f, 10000000.0f, kM, kPos, kNh27, kNkvh27, kHd,
+                                         kRd, b_kc, b_vc, kCap, b_qt, b_gt, b_out, nullptr, nullptr, 0, true, -1,
+                                         nullptr, nullptr, &attn_tc_ctx);
+  CHECK(cudaEventRecord(e1) == cudaSuccess);
+  CHECK(cudaEventSynchronize(e1) == cudaSuccess);
+  float ms_tc = 0.0f;
+  CHECK(cudaEventElapsedTime(&ms_tc, e0, e1) == cudaSuccess);
+  const float speedup = (ms_tc > 0.0f) ? (ms_scalar / ms_tc) : 0.0f;
+  CHECK(ms_tc > 0.0f && ms_scalar > 0.0f);
+  if (std::getenv("INGINE_UNDER_SANITIZER") == nullptr) CHECK(speedup > 3.0f);
+
+  const std::uint64_t scratch_b = attn_tc_ctx.device_bytes();
+  attn_tc_ctx.release();
+  CHECK(attn_tc_ctx.device_bytes() == 0);
+
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  cudaFree(b_qg);
+  cudaFree(b_k);
+  cudaFree(b_v);
+  cudaFree(b_qt);
+  cudaFree(b_gt);
+  cudaFree(b_out);
+  cudaFree(b_kc);
+  cudaFree(b_vc);
+  cudaFree(b_nw);
+  std::printf("  [OK] Phase 4 Tiled TC FlashAttention-2 (worst_max_abs=%.2e, 27B M=2048@20K: scalar=%.2f ms vs tc=%.2f ms => %.2fx faster, scratch=%.1f MiB)\n",
+              worst_max_abs, ms_scalar, ms_tc, speedup, double(scratch_b) / (1024.0 * 1024.0));
+}
+
+void test_phase4_gpu_thermal_pack_parity_and_speed() {
+  using namespace ingine::backends::qwen38;
+  using namespace ingine::thermal_multi;
+
+  ThermalKvGeometry geom;
+  geom.model_family = "qwen38_dense";
+  geom.num_full_layers = 16;
+  geom.num_q_heads = 24;
+  geom.num_kv_heads = 4;
+  geom.head_dim = 256;
+  geom.rotary_dim = 64;
+  geom.rope_theta = 10000000.0f;
+  geom.micro_page_tokens = 256;
+  geom.sub_block_tokens = 32;
+  geom.hadamard_h256_kv = true;
+
+  const int L = geom.num_full_layers;
+  const int T = geom.micro_page_tokens;
+  const int kv_dim = geom.kv_dim();
+  const int n_sub = (T + geom.sub_block_tokens - 1) / geom.sub_block_tokens;
+  const std::size_t q4_row = geom.q4_row_bytes();
+  const std::size_t page_bytes = 2u * static_cast<std::size_t>(L) * static_cast<std::size_t>(T) * q4_row;
+  const std::size_t cent_elems = static_cast<std::size_t>(n_sub) * static_cast<std::size_t>(L) * kv_dim;
+
+  std::mt19937 rng(20261202u);
+  std::uniform_real_distribution<float> dist(-1.2f, 1.2f);
+  std::vector<__nv_bfloat16*> d_ks(static_cast<std::size_t>(L), nullptr), d_vs(static_cast<std::size_t>(L), nullptr);
+  std::vector<std::vector<float>> cpu_k_unrot(static_cast<std::size_t>(L), std::vector<float>(static_cast<std::size_t>(T) * kv_dim));
+  std::vector<std::vector<float>> cpu_v_f32(static_cast<std::size_t>(L), std::vector<float>(static_cast<std::size_t>(T) * kv_dim));
+  std::vector<std::int64_t> h_pos(static_cast<std::size_t>(T));
+  for (int t = 0; t < T; ++t) h_pos[static_cast<std::size_t>(t)] = 1024 + t;
+
+  std::int64_t* d_pos = nullptr;
+  float* d_k_tmp = nullptr;
+  CHECK(cudaMalloc(&d_pos, static_cast<std::size_t>(T) * sizeof(std::int64_t)) == cudaSuccess);
+  CHECK(cudaMemcpy(d_pos, h_pos.data(), static_cast<std::size_t>(T) * sizeof(std::int64_t), cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMalloc(&d_k_tmp, static_cast<std::size_t>(T) * kv_dim * sizeof(float)) == cudaSuccess);
+
+  for (int l = 0; l < L; ++l) {
+    std::vector<std::uint16_t> hk(static_cast<std::size_t>(T) * kv_dim), hv(static_cast<std::size_t>(T) * kv_dim);
+    for (std::size_t i = 0; i < hk.size(); ++i) {
+      const float fk = dist(rng), fv = dist(rng);
+      std::uint32_t uk = 0, uv = 0;
+      std::memcpy(&uk, &fk, 4);
+      std::memcpy(&uv, &fv, 4);
+      hk[i] = static_cast<std::uint16_t>(uk >> 16);
+      hv[i] = static_cast<std::uint16_t>(uv >> 16);
+      const std::uint32_t rv_u = static_cast<std::uint32_t>(hv[i]) << 16;
+      std::memcpy(&cpu_v_f32[static_cast<std::size_t>(l)][i], &rv_u, 4);
+    }
+    CHECK(cudaMalloc(&d_ks[static_cast<std::size_t>(l)], hk.size() * sizeof(__nv_bfloat16)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_vs[static_cast<std::size_t>(l)], hv.size() * sizeof(__nv_bfloat16)) == cudaSuccess);
+    CHECK(cudaMemcpy(d_ks[static_cast<std::size_t>(l)], hk.data(), hk.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_vs[static_cast<std::size_t>(l)], hv.data(), hv.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    qwen38_cuda_unrotate_k_bf16_to_f32(d_ks[static_cast<std::size_t>(l)], d_pos, 0, T, geom.num_kv_heads,
+                                       geom.head_dim, geom.rotary_dim, geom.rope_theta, d_k_tmp, nullptr);
+    CHECK(cudaMemcpy(cpu_k_unrot[static_cast<std::size_t>(l)].data(), d_k_tmp,
+                     static_cast<std::size_t>(T) * kv_dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+  }
+
+  std::vector<const float*> kp(static_cast<std::size_t>(L)), vp(static_cast<std::size_t>(L));
+  for (int l = 0; l < L; ++l) {
+    kp[static_cast<std::size_t>(l)] = cpu_k_unrot[static_cast<std::size_t>(l)].data();
+    vp[static_cast<std::size_t>(l)] = cpu_v_f32[static_cast<std::size_t>(l)].data();
+  }
+  DeepMetalMultiStore cpu_store(geom);
+  const auto tc0 = std::chrono::steady_clock::now();
+  const int cpu_pid = cpu_store.park_page_pre_rope_f32(1024, T, kp, vp, nullptr, 1.0, nullptr);
+  const double cpu_1page_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+  CHECK(cpu_pid == 0);
+
+  const __nv_bfloat16 **d_k_ptrs = nullptr, **d_v_ptrs = nullptr;
+  std::uint8_t* d_packed = nullptr;
+  std::uint16_t* d_cent = nullptr;
+  std::uint32_t* d_crc = nullptr;
+  float* d_rope_cs = nullptr;
+  CHECK(cudaMalloc(&d_rope_cs, static_cast<std::size_t>(T) * static_cast<std::size_t>(geom.rotary_dim) * sizeof(float)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_k_ptrs, static_cast<std::size_t>(L) * sizeof(const __nv_bfloat16*)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_v_ptrs, static_cast<std::size_t>(L) * sizeof(const __nv_bfloat16*)) == cudaSuccess);
+  CHECK(cudaMemcpy(d_k_ptrs, d_ks.data(), static_cast<std::size_t>(L) * sizeof(const __nv_bfloat16*), cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMemcpy(d_v_ptrs, d_vs.data(), static_cast<std::size_t>(L) * sizeof(const __nv_bfloat16*), cudaMemcpyHostToDevice) == cudaSuccess);
+  CHECK(cudaMalloc(&d_packed, page_bytes) == cudaSuccess);
+  CHECK(cudaMalloc(&d_cent, cent_elems * sizeof(std::uint16_t)) == cudaSuccess);
+  CHECK(cudaMalloc(&d_crc, kQwen38Crc32cScratchU32 * sizeof(std::uint32_t)) == cudaSuccess);
+
+  // Warmup + parity check
+  qwen38_cuda_pack_thermal_page_q4_0(d_k_ptrs, d_v_ptrs, d_pos, 0, T, L, geom.num_kv_heads, geom.head_dim,
+                                     geom.rotary_dim, geom.rope_theta, geom.sub_block_tokens, geom.hadamard_h256_kv,
+                                     d_packed, d_cent, d_crc, nullptr, d_rope_cs);
+  CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+  std::vector<std::uint8_t> h_gpu_packed(page_bytes);
+  std::vector<std::uint16_t> h_gpu_cent(cent_elems);
+  std::uint32_t h_gpu_crc = 0;
+  CHECK(cudaMemcpy(h_gpu_packed.data(), d_packed, page_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(h_gpu_cent.data(), d_cent, cent_elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+  CHECK(cudaMemcpy(&h_gpu_crc, d_crc + kQwen38Crc32cChunks, sizeof(std::uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess);
+
+  // Exact CRC32C match on GPU bytes, AND exact byte/centroid match with CPU reference!
+  CHECK(h_gpu_crc == crc32c(h_gpu_packed.data(), h_gpu_packed.size()));
+  CHECK(h_gpu_cent == cpu_store.page(0).k_centroid_fp16);
+  CHECK(h_gpu_packed == cpu_store.page(0).q4_payload);
+  CHECK(h_gpu_crc == cpu_store.page(0).payload_crc32c);
+
+  // Benchmark 32 pages (8,192 tokens x 16 layers = 144 MiB Q4_0 packed) on GPU!
+  cudaEvent_t e0{}, e1{};
+  CHECK(cudaEventCreate(&e0) == cudaSuccess);
+  CHECK(cudaEventCreate(&e1) == cudaSuccess);
+  CHECK(cudaEventRecord(e0) == cudaSuccess);
+  for (int p = 0; p < 32; ++p) {
+    qwen38_cuda_pack_thermal_page_q4_0(d_k_ptrs, d_v_ptrs, d_pos, 0, T, L, geom.num_kv_heads, geom.head_dim,
+                                       geom.rotary_dim, geom.rope_theta, geom.sub_block_tokens, geom.hadamard_h256_kv,
+                                       d_packed, d_cent, d_crc, nullptr, d_rope_cs);
+  }
+  CHECK(cudaEventRecord(e1) == cudaSuccess);
+  CHECK(cudaEventSynchronize(e1) == cudaSuccess);
+  float gpu_32pages_ms = 0.0f;
+  CHECK(cudaEventElapsedTime(&gpu_32pages_ms, e0, e1) == cudaSuccess);
+  const double cpu_32pages_est_ms = cpu_1page_ms * 32.0;
+  CHECK(gpu_32pages_ms > 0.0f);
+  if (std::getenv("INGINE_UNDER_SANITIZER") == nullptr) CHECK(gpu_32pages_ms < cpu_32pages_est_ms);
+
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  cudaFree(d_rope_cs);
+  cudaFree(d_crc);
+  cudaFree(d_cent);
+  cudaFree(d_packed);
+  cudaFree(d_v_ptrs);
+  cudaFree(d_k_ptrs);
+  cudaFree(d_k_tmp);
+  cudaFree(d_pos);
+  for (int l = 0; l < L; ++l) {
+    cudaFree(d_ks[static_cast<std::size_t>(l)]);
+    cudaFree(d_vs[static_cast<std::size_t>(l)]);
+  }
+  std::printf("  [OK] Phase 4 GPU-direct Thermal Q4_0+H256+CRC32C (0-byte diff vs CPU, 8192-tok 16L: GPU=%.2f ms vs CPU~=%.1f ms => %.1fx faster)\n",
+              gpu_32pages_ms, cpu_32pages_est_ms, cpu_32pages_est_ms / std::max(0.01, double(gpu_32pages_ms)));
+}
+
+void test_phase4_multislot_chunked_prefill_and_batched_decode(const std::filesystem::path& dir,
+                                                              const CheckpointPinSpec& pins) {
+  Qwen38DenseLoadOptions opts;
+  opts.model_dir = dir;
+  opts.max_ctx = 384;
+  opts.logical_max_ctx = 4096;
+  opts.prefill_chunk = 64;
+  opts.max_batch = 4;
+  opts.verify_pins = true;
+  opts.expected_pins = pins;
+  opts.use_calibrated_fp8 = true;
+  opts.prefix_cache = true;
+  opts.thermal_enabled = true;
+  opts.thermal_vram_max_tokens = 256;
+  opts.thermal_vram_target_tokens = 128;
+  opts.thermal_q_tail_tokens = 16;
+  opts.thermal_checkpoint_stride = 256;
+  opts.thermal_max_intermediate_checkpoints = 2;
+  opts.park_mb = 32;
+  opts.park_host_mb = 16;
+
+  Qwen38DenseBackend be(opts);
+  CHECK(be.max_batch_size() == 4);
+  CHECK(be.supports_chunked_prefill());
+  CHECK(be.state_identity().numeric_abi.find(";attn_prefill=tc_flash") != std::string::npos);
+  CHECK(be.admission_estimate(1024, 4).fits_current_budget);
+  CHECK(!be.admission_estimate(1024, 33).fits_current_budget);
+
+  Sampling greedy;
+  greedy.temperature = 0.0f;
+  greedy.top_k = 1;
+  greedy.seed = 42;
+
+  auto make_seq = [](std::uint32_t seed, int len) {
+    std::mt19937 r(seed);
+    std::uniform_int_distribution<std::int32_t> d(0, 63);
+    std::vector<std::int32_t> v(static_cast<std::size_t>(len));
+    for (auto& x : v) x = d(r);
+    return v;
+  };
+  const auto p_dense_short = make_seq(401, 48);
+  const auto p_dense_mid = make_seq(402, 96);
+  const auto p_thermal_a = make_seq(403, 420);
+  const auto p_thermal_b = make_seq(404, 520);
+
+  // Single-stream greedy baselines on isolated default session (bypass prefix cache for pure determinism).
+  const auto ref_short = run_generate(be, p_dense_short, 6, greedy, {}, "p4-ref", false, 0, nullptr);
+  const auto ref_mid = run_generate(be, p_dense_mid, 6, greedy, {}, "p4-ref", false, 0, nullptr);
+  const auto ref_th_a = run_generate(be, p_thermal_a, 4, greedy, {}, "p4-ref", false, 0, nullptr);
+  const auto ref_th_b = run_generate(be, p_thermal_b, 4, greedy, {}, "p4-ref", false, 0, nullptr);
+  CHECK(ref_short.size() == 6);
+  CHECK(ref_mid.size() == 6);
+  CHECK(ref_th_a.size() == 4);
+  CHECK(ref_th_b.size() == 4);
+  be.reset_session();
+
+  // Run all 4 concurrently through production Scheduler::loop_batched() (chunked prefill + SRPT + batched decode)!
+  ingine::engine::Scheduler sched(be, /*stop_ids=*/{}, /*max_queue=*/8);
+  auto j_th_b = std::make_shared<ingine::engine::Job>(p_thermal_b, 4, greedy, std::vector<PromptImage>{}, 0, "p4-live", true);
+  auto j_th_a = std::make_shared<ingine::engine::Job>(p_thermal_a, 4, greedy, std::vector<PromptImage>{}, 0, "p4-live", true);
+  auto j_mid = std::make_shared<ingine::engine::Job>(p_dense_mid, 6, greedy, std::vector<PromptImage>{}, 0, "p4-live", true);
+  auto j_short = std::make_shared<ingine::engine::Job>(p_dense_short, 6, greedy, std::vector<PromptImage>{}, 0, "p4-live", true);
+
+  CHECK(sched.submit(j_th_b));
+  CHECK(sched.submit(j_th_a));
+  CHECK(sched.submit(j_mid));
+  CHECK(sched.submit(j_short));
+
+  auto collect = [](const std::shared_ptr<ingine::engine::Job>& j) {
+    std::vector<std::int32_t> out;
+    for (;;) {
+      auto b = j->take(std::chrono::seconds(30));
+      CHECK(!b.failure.has_value());
+      out.insert(out.end(), b.tokens.begin(), b.tokens.end());
+      if (b.end) break;
+    }
+    return out;
+  };
+
+  const auto got_short = collect(j_short);
+  const auto got_mid = collect(j_mid);
+  const auto got_th_a = collect(j_th_a);
+  const auto got_th_b = collect(j_th_b);
+  sched.close();
+
+  CHECK(got_short == ref_short);
+  CHECK(got_mid == ref_mid);
+  CHECK(got_th_a == ref_th_a);
+  CHECK(got_th_b == ref_th_b);
+  CHECK(j_th_b->prefill_stats().has_value() && j_th_b->prefill_stats()->kv_mode == "thermal-q4");
+  CHECK(j_short->prefill_stats().has_value() && j_short->prefill_stats()->kv_mode == "dense");
+
+  const std::uint64_t freed = be.evict_caches(0);
+  (void)freed;
+  CHECK(be.residency_report().cache_device_bytes == 0);
+  CHECK(be.cache_stats().vram_used_bytes == 0);
+  CHECK(be.cache_stats().host_used_bytes == 0);
+  std::printf("  [OK] Phase 4 Multi-Slot (--max-batch 4) chunked-prefill SRPT + batched mixed Dense/Thermal decode (4/4 exact parity)\n");
+}
+
+void test_phase4_b1_b2_b3_regressions(const std::filesystem::path& dir, const CheckpointPinSpec& pins) {
+  Qwen38DenseLoadOptions opts;
+  opts.model_dir = dir;
+  opts.max_ctx = 256;
+  opts.logical_max_ctx = 4096;
+  opts.prefill_chunk = 64;
+  opts.max_batch = 2;
+  opts.verify_pins = true;
+  opts.expected_pins = pins;
+  opts.use_calibrated_fp8 = true;
+  opts.prefix_cache = true;
+  opts.thermal_enabled = true;
+  opts.thermal_vram_max_tokens = 160;
+  opts.thermal_vram_target_tokens = 96;
+  opts.thermal_q_tail_tokens = 16;
+  opts.thermal_checkpoint_stride = 128;
+  opts.thermal_max_intermediate_checkpoints = 2;
+  opts.park_mb = 32;
+  opts.park_host_mb = 16;
+
+  Sampling greedy;
+  greedy.temperature = 0.0f;
+  greedy.top_k = 1;
+  greedy.seed = 42;
+
+  auto make_seq = [](std::uint32_t seed, int len) {
+    std::mt19937 r(seed);
+    std::uniform_int_distribution<std::int32_t> d(0, 63);
+    std::vector<std::int32_t> v(static_cast<std::size_t>(len));
+    for (auto& x : v) x = d(r);
+    return v;
+  };
+  const auto p_prefix = make_seq(501, 80);
+  auto p_thermal = p_prefix;
+  {
+    const auto ext = make_seq(502, 240);
+    p_thermal.insert(p_thermal.end(), ext.begin(), ext.end());  // 320 > max_ctx=256
+  }
+  auto p_dense_c = p_prefix;
+  {
+    const auto ext = make_seq(503, 8);
+    p_dense_c.insert(p_dense_c.end(), ext.begin(), ext.end());  // 88 < 160
+  }
+  const std::vector<std::int32_t> p_single_tok = {7};
+
+  // Pure isolated baselines (use_cache=false on fresh backend).
+  std::vector<std::int32_t> ref_c12, ref_s1_16;
+  {
+    Qwen38DenseBackend ref_be(opts);
+    ref_c12 = run_generate(ref_be, p_dense_c, 12, greedy, {}, "b-ref", /*use_cache=*/false, 0, nullptr);
+    ref_be.reset_session();
+    ref_s1_16 = run_generate(ref_be, p_single_tok, 16, greedy, {}, "b-ref", /*use_cache=*/false, 0, nullptr);
+  }
+  CHECK(ref_c12.size() == 12);
+  CHECK(ref_s1_16.size() == 16);
+  const std::vector<std::int32_t> ref_c6(ref_c12.begin(), ref_c12.begin() + 6);
+
+  auto collect = [](const std::shared_ptr<ingine::engine::Job>& j) {
+    std::vector<std::int32_t> out;
+    for (;;) {
+      auto b = j->take(std::chrono::seconds(30));
+      CHECK(!b.failure.has_value());
+      out.insert(out.end(), b.tokens.begin(), b.tokens.end());
+      if (b.end) break;
+    }
+    return out;
+  };
+
+  Qwen38DenseBackend be(opts);
+  ingine::engine::Scheduler sched(be, /*stop_ids=*/{}, /*max_queue=*/8);
+
+  // [B1] Dense prefix park -> Thermal promotion on slot 0 -> subsequent Dense request sharing prefix on slot 0
+  //      with bypass_prefix_cache=false MUST NOT hit stale st.index with thermal_active==true.
+  {
+    auto j_a = std::make_shared<ingine::engine::Job>(p_prefix, 4, greedy, std::vector<PromptImage>{}, 0, "ns-b1", false);
+    CHECK(sched.submit(j_a));
+    (void)collect(j_a);
+    CHECK(j_a->prefill_stats().has_value() && j_a->prefill_stats()->kv_mode == "dense");
+
+    auto j_b = std::make_shared<ingine::engine::Job>(p_thermal, 4, greedy, std::vector<PromptImage>{}, 0, "ns-b1", false);
+    CHECK(sched.submit(j_b));
+    const auto out_b = collect(j_b);
+    CHECK(out_b.size() == 4);
+    CHECK(j_b->prefill_stats().has_value() && j_b->prefill_stats()->kv_mode == "thermal-q4");
+    CHECK(j_b->prefill_stats()->reused_tokens == 80);  // proves Dense->Thermal promotion fired
+
+    auto j_c = std::make_shared<ingine::engine::Job>(p_dense_c, 6, greedy, std::vector<PromptImage>{}, 0, "ns-b1", false);
+    CHECK(sched.submit(j_c));
+    const auto out_c = collect(j_c);
+    CHECK(j_c->prefill_stats().has_value() && j_c->prefill_stats()->kv_mode == "dense");
+    CHECK(out_c == ref_c6);
+  }
+
+  // [B2] Concurrent Thermal request with max_new_tokens=2000 (> max_ctx=256) + live Dense request (12 tokens):
+  //      Scheduler MUST clamp Thermal slot via slot_max_new_tokens() so BOTH succeed with zero batch-wide abort.
+  {
+    auto j_big = std::make_shared<ingine::engine::Job>(p_thermal, 2000, greedy, std::vector<PromptImage>{}, 0, "ns-b2", false);
+    auto j_peer = std::make_shared<ingine::engine::Job>(p_dense_c, 12, greedy, std::vector<PromptImage>{}, 0, "ns-b2", false);
+    CHECK(sched.submit(j_big));
+    CHECK(sched.submit(j_peer));
+    const auto out_peer = collect(j_peer);
+    const auto out_big = collect(j_big);
+    CHECK(j_big->prefill_stats().has_value() && j_big->prefill_stats()->kv_mode == "thermal-q4");
+    CHECK(j_big->prefill_stats()->prefill_seconds >= 0.0);
+    CHECK(!out_big.empty() && out_big.size() < static_cast<std::size_t>(opts.max_ctx));
+    CHECK(out_peer == ref_c12);
+  }
+
+  // [B3] S==1 prompt with max_new_tokens > max_ctx immediately after Thermal j_big released slot 0:
+  //      MUST stay Dense, reset cleanly with zero stale Thermal state, cap cleanly at max_ctx-1=255, and match ref_s1_16.
+  {
+    auto j_s1 = std::make_shared<ingine::engine::Job>(p_single_tok, 2000, greedy, std::vector<PromptImage>{}, 0, "ns-b3", false);
+    CHECK(sched.submit(j_s1));
+    const auto out_s1 = collect(j_s1);
+    CHECK(j_s1->prefill_stats().has_value() && j_s1->prefill_stats()->kv_mode == "dense");
+    CHECK(out_s1.size() == static_cast<std::size_t>(opts.max_ctx - 1));
+    CHECK(std::vector<std::int32_t>(out_s1.begin(), out_s1.begin() + 16) == ref_s1_16);
+  }
+
+  sched.close();
+
+  // Also verify single-slot generate_request [B1] (Dense -> Thermal-promote -> Dense) and [B3] (Thermal -> S==1).
+  {
+    Qwen38DenseBackend single_be(opts);
+    (void)run_generate(single_be, p_prefix, 4, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    (void)run_generate(single_be, p_thermal, 4, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    const auto out_c_single = run_generate(single_be, p_dense_c, 6, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    CHECK(out_c_single == ref_c6);
+
+    (void)run_generate(single_be, p_thermal, 4, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    const auto out_s1_single = run_generate(single_be, p_single_tok, 2000, greedy, {}, "ns-single", /*use_cache=*/true, 0, nullptr);
+    CHECK(out_s1_single.size() == static_cast<std::size_t>(opts.max_ctx - 1));
+    CHECK(std::vector<std::int32_t>(out_s1_single.begin(), out_s1_single.begin() + 16) == ref_s1_16);
+  }
+
+  std::printf("  [OK] Phase 4 [B1]-[B3] regressions: Dense->Thermal-promote->Dense parity, clamped max_new_tokens concurrency, and S==1 large-max_new isolation\n");
+}
+
 int main() {
   {
     const auto gemm = Qwen38DenseBackend::self_check_gemm_parity(0);
@@ -1167,6 +1714,10 @@ int main() {
   test_thermal_kv_overflow_and_ignore_eos(td.path, pins);
   test_phase25_thermal_reuse_admission_and_rss(td.path, pins);
   test_phase3_tier0_cold_vram_and_intermediate_checkpoints(td.path, pins);
+  test_phase4_attn_tc_flash_parity_and_speed();
+  test_phase4_gpu_thermal_pack_parity_and_speed();
+  test_phase4_multislot_chunked_prefill_and_batched_decode(td.path, pins);
+  test_phase4_b1_b2_b3_regressions(td.path, pins);
   std::printf("PASS test_qwen38_phase2_gpu\n");
   return 0;
 }

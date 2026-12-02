@@ -65,6 +65,9 @@ struct Qwen38DenseLoadOptions {
   bool use_tc_prefill = true;     // cuBLASLt BF16-dequant TensorCore prefill for m >= 16 (SM >= 80, auto-guarded)
   bool allow_tc_sm120 = true;     // native Blackwell sm_120a TensorCore MMA (FP8 m16n8k32 + NVFP4 m16n8k16)
   bool use_chunkwise_gdn = true;  // Phase 3 WY + cuBLASLt batched FP32 GDN prefill for m >= 16 (exact CUBLAS_COMPUTE_32F)
+  int max_batch = 1;              // Phase 4 continuous batching + chunked-prefill interleaving slots (1..32)
+  bool use_attn_tc = true;        // Phase 4 tiled cuBLASLt FlashAttention-2 prefill (SM>=80 BF16, SM70 FP16)
+  bool use_gpu_thermal_pack = true;  // Phase 4 GPU-direct Tier-0 VRAM Thermal Q4_0 + H256 + CRC32C compaction
   int park_mb = 0;                // Tier-0 VRAM conversation parking + cold Q4 pool MiB (-1 auto, 0 off, >0 cap)
   int park_host_mb = 0;           // Tier-1 pinned host RAM conversation parking MiB (0 off, >0 cap)
   bool thermal_enabled = false;   // Phase 2 H256 rotated Q4_0 Thermal KV overflow (up to 5M logical context)
@@ -249,6 +252,23 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   std::unique_ptr<ingine::model::BackendSession> create_session() override;
   ingine::model::BackendSession* acquire_session(int slot = 0) override;
   void release_session(int slot = 0) override;
+
+  // ingine::model::Generator continuous batching & chunked-prefill interleaving (Phase 4)
+  int max_batch_size() const override;
+  bool supports_chunked_prefill() const override;
+  bool can_admit_slot(int prompt_tokens, int max_new_tokens) const override;
+  bool can_admit_slot(const ingine::model::Prompt& prompt, int max_new_tokens,
+                      const ingine::model::Sampling& sampling) const override;
+  int begin_slot_prefill(const ingine::model::Prompt& prompt, int max_new_tokens,
+                         const ingine::model::Sampling& sampling) override;
+  int slot_prefill_remaining_tokens(int slot) const override;
+  int slot_max_new_tokens(int slot, int requested_max_new) const override;
+  bool step_slot_prefill(int slot, std::int32_t& first_token, ingine::model::GenerateStats& stats) override;
+  int start_slot(const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
+                 std::int32_t& first_token, ingine::model::GenerateStats& stats) override;
+  void step_slots(std::span<const ingine::model::BatchSlotStep> inputs,
+                  std::span<std::int32_t> out_tokens) override;
+  void release_slot(int slot) override;
 
   ingine::model::GenerateStats generate_request(const ingine::model::BackendRequest& req, int max_new_tokens,
                                                 const ingine::model::Sampling& sampling,

@@ -144,7 +144,7 @@ ingine::model::WorkerProfile make_qwen38_worker_profile(const Qwen38Manifest& ma
 }
 
 void validate_qwen38_runtime_options(const Qwen38Config& config, const ingine::model::RuntimeOptions& options) {
-  auto caps = qwen38_dense_capabilities(config);
+  auto caps = qwen38_dense_capabilities(config, kQwen38MaxSupportedBatch);
   const bool thermal = qwen38_should_enable_thermal(config, options);
   if (thermal) {
     if (options.max_ctx > kQwen38ThermalMaxCtx) {
@@ -250,6 +250,7 @@ Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::Ru
   plan.normalized_options = normalized;
   plan.max_ctx = normalized.max_ctx;
   plan.prefill_chunk = normalized.prefill_chunk;
+  plan.max_batch = normalized.max_batch;
   plan.verify_pins = !allow_unpinned;
   plan.use_calibrated_fp8 = (config.weight_precision == Qwen38WeightPrecision::MixedFp8Nvfp4);
   plan.prefix_cache = normalized.prefix_cache;

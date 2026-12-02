@@ -160,6 +160,27 @@ void qwen38_cuda_split_qkv_sep_f32(const float* mixed, float* q_sep, float* k_se
 // Required scratch floats for fast split-KV decode in qwen38_cuda_full_attn_gated_f32_kvbf16.
 std::size_t qwen38_cuda_full_attn_split_scratch_floats(int num_heads, int max_cache_len, int head_dim) noexcept;
 
+// Owns lazy device scratch buffers and cached cuBLASLt strided-batched GEMM plans for tiled
+// FlashAttention-2 full-attention prefill (BF16 Tensor Cores on SM >= 80, FP16 Tensor Cores on SM 70,
+// strict CUBLAS_COMPUTE_32F accumulation). Non-copyable; create/use/destroy on the same CUDA device.
+class Qwen38AttnTcContext {
+ public:
+  Qwen38AttnTcContext();
+  ~Qwen38AttnTcContext();
+  Qwen38AttnTcContext(const Qwen38AttnTcContext&) = delete;
+  Qwen38AttnTcContext& operator=(const Qwen38AttnTcContext&) = delete;
+
+  void release() noexcept;
+  [[nodiscard]] std::uint64_t device_bytes() const noexcept;
+  [[nodiscard]] bool uses_bf16() const noexcept;
+
+  struct Impl;
+  Impl* impl() noexcept { return impl_.get(); }
+
+ private:
+  std::unique_ptr<Impl> impl_;
+};
+
 void qwen38_cuda_full_attn_gated_f32_kvbf16(const float* q_with_gate, float* k_raw_inout, const float* v_in,
                                             const __nv_bfloat16* q_norm_w, const __nv_bfloat16* k_norm_w,
                                             float rms_eps, float rope_theta, int seq_len, int pos_offset,
@@ -169,7 +190,8 @@ void qwen38_cuda_full_attn_gated_f32_kvbf16(const float* q_with_gate, float* k_r
                                             cudaStream_t stream = nullptr, float* split_scratch = nullptr,
                                             std::size_t split_scratch_floats = 0, bool use_fast_attn = true,
                                             std::int64_t rope_pos_offset = -1, float* q_pre_rope_out = nullptr,
-                                            float* k_pre_rope_out = nullptr);
+                                            float* k_pre_rope_out = nullptr,
+                                            Qwen38AttnTcContext* attn_tc_ctx = nullptr);
 
 // Thermal KV / DeepMetal v3 BF16 cache kernels (#880 pre-RoPE unrotate + CompactSlotPos delta-RoPE):
 void qwen38_cuda_unrotate_k_bf16_to_f32(const __nv_bfloat16* k_cache, const std::int64_t* old_rope_pos_dev,
@@ -185,6 +207,25 @@ void qwen38_cuda_rotate_f32_to_kv_bf16(const float* k_pre_rope_f32, const float*
                                        const std::int64_t* target_rope_pos_dev, int count, int num_kv_heads,
                                        int head_dim, int rotary_dim, float rope_theta, __nv_bfloat16* k_cache_dst,
                                        __nv_bfloat16* v_cache_dst, cudaStream_t stream = nullptr);
+
+inline constexpr int kQwen38Crc32cChunks = 4096;
+inline constexpr int kQwen38Crc32cGroups = 32;
+inline constexpr std::size_t kQwen38Crc32cScratchU32 =
+    static_cast<std::size_t>(kQwen38Crc32cChunks) + 1u + static_cast<std::size_t>(kQwen38Crc32cGroups);
+
+// GPU-direct Thermal KV micro-page compaction: precomputes exact FP64 mod-2pi inverse NeoX RoPE
+// (cos, sin) once per unique (token, pair) when rope_cos_sin_dev is provided (2 * n_tokens * (rotary_dim/2) floats),
+// unrotates K from BF16 cache, optionally applies FWHT-256 in shared memory, packs Q4_0 directly into
+// dst_packed_dev (Tier-0 VRAM), computes FP64-accumulated pre-RoPE K FP16 sub-block centroids into
+// dst_centroids_dev, and writes exact Castagnoli CRC32C into crc_scratch_dev[kQwen38Crc32cChunks].
+void qwen38_cuda_pack_thermal_page_q4_0(const __nv_bfloat16* const* k_caches_dev,
+                                        const __nv_bfloat16* const* v_caches_dev,
+                                        const std::int64_t* old_rope_pos_dev, int slot_begin, int n_tokens,
+                                        int num_layers, int num_kv_heads, int head_dim, int rotary_dim,
+                                        float rope_theta, int sub_block_tokens, bool use_h256,
+                                        std::uint8_t* dst_packed_dev, std::uint16_t* dst_centroids_dev,
+                                        std::uint32_t* crc_scratch_dev, cudaStream_t stream = nullptr,
+                                        float* rope_cos_sin_dev = nullptr);
 
 // Batch-size-invariant exact recurrent GDN prefill over packed conv_out [seq_len, 2*kd + vd].
 // Executes identical FP32 recurrence order for seq_len == 1 and seq_len > 1 (0 ULP diff).

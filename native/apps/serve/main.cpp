@@ -843,7 +843,7 @@ int main(int argc, char** argv) {
                                       " (only per_pass is supported)");
         }
         if (spec) throw std::invalid_argument("qwen38-dense does not support --spec");
-        if (max_batch > 1) throw std::invalid_argument("qwen38-dense requires --max-batch 1");
+        if (max_batch < 1 || max_batch > 32) throw std::invalid_argument("qwen38-dense requires --max-batch in [1, 32]");
         if (kv_fp8 || (kv_paged && kv_vram_mb <= 0)) {
           throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp8/--kv-paged options");
         }

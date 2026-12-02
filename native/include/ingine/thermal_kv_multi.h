@@ -233,6 +233,16 @@ class DeepMetalMultiStore {
                              double thermal_score,
                              const std::vector<std::int32_t>* page_token_ids = nullptr);
 
+  // Parks a micro-page whose Q4_0 payload was quantized directly into an externally-backed buffer
+  // (e.g. GPU Tier-0 VRAM) with precomputed pre-RoPE FP16 centroids and Castagnoli CRC32C.
+  // Returns page_id >= 0, or -1 fail-closed on size/cap mismatch.
+  int park_page_prepacked_external(std::int64_t logical_start, int n_tokens,
+                                   std::shared_ptr<void> external_payload, std::size_t external_payload_bytes,
+                                   std::uint32_t payload_crc32c,
+                                   std::vector<std::uint16_t> k_centroid_fp16,
+                                   double thermal_score,
+                                   const std::vector<std::int32_t>* page_token_ids = nullptr);
+
   // CRC32C-verified fail-closed rehydration back to pre-RoPE FP32 arrays.
   bool rehydrate_page_f32(int page_id,
                           std::vector<std::vector<float>>& out_k_pre_rope,

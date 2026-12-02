@@ -618,6 +618,112 @@ void test_cold_payload_tier_and_clone_shared() {
   std::printf("  [OK] Phase 3 ColdPayloadTier (external upload/download/fallback/CRC32C) + zero-copy clone_shared()\n");
 }
 
+void test_park_page_prepacked_external() {
+  ThermalKvGeometry geom;
+  geom.model_family = "qwen38_dense";
+  geom.num_full_layers = 2;
+  geom.num_q_heads = 4;
+  geom.num_kv_heads = 2;
+  geom.head_dim = 256;
+  geom.rotary_dim = 32;
+  geom.rope_theta = 10000000.0f;
+  geom.micro_page_tokens = 32;
+  geom.sub_block_tokens = 16;
+  geom.hadamard_h256_kv = true;
+
+  const int L = geom.num_full_layers;
+  const int T = geom.micro_page_tokens;
+  const int D = geom.kv_dim();
+  const std::size_t q4_row = geom.q4_row_bytes();
+  const std::size_t expected_payload = 2u * static_cast<std::size_t>(L) * static_cast<std::size_t>(T) * q4_row;
+
+  std::vector<std::vector<float>> ks(static_cast<std::size_t>(L), std::vector<float>(static_cast<std::size_t>(T * D)));
+  std::vector<std::vector<float>> vs(static_cast<std::size_t>(L), std::vector<float>(static_cast<std::size_t>(T * D)));
+  std::vector<const float*> kp(static_cast<std::size_t>(L)), vp(static_cast<std::size_t>(L));
+  for (int l = 0; l < L; ++l) {
+    for (int i = 0; i < T * D; ++i) {
+      ks[static_cast<std::size_t>(l)][static_cast<std::size_t>(i)] = std::sin(0.031f * float(i + l * 97));
+      vs[static_cast<std::size_t>(l)][static_cast<std::size_t>(i)] = std::cos(0.019f * float(i + l * 53));
+    }
+    kp[static_cast<std::size_t>(l)] = ks[static_cast<std::size_t>(l)].data();
+    vp[static_cast<std::size_t>(l)] = vs[static_cast<std::size_t>(l)].data();
+  }
+  std::vector<std::int32_t> tids(static_cast<std::size_t>(T));
+  for (int t = 0; t < T; ++t) tids[static_cast<std::size_t>(t)] = 100 + t;
+
+  DeepMetalMultiStore ref_store(geom);
+  const int ref_pid = ref_store.park_page_pre_rope_f32(64, T, kp, vp, nullptr, 1.0, &tids);
+  CHECK(ref_pid == 0);
+  const auto& ref_pg = ref_store.page(0);
+  CHECK(ref_pg.q4_payload.size() == expected_payload);
+  std::vector<std::vector<float>> ref_rk, ref_rv;
+  CHECK(ref_store.rehydrate_page_f32(0, ref_rk, ref_rv));
+
+  std::atomic<std::uint64_t> live_ext{0};
+  std::atomic<std::uint64_t> live_host{0};
+  auto tier = std::make_shared<ColdPayloadTier>();
+  tier->alloc_payload = [&](std::size_t bytes) -> void* {
+    live_ext.fetch_add(bytes, std::memory_order_relaxed);
+    return new std::uint8_t[bytes];
+  };
+  tier->free_payload = [&](void* ptr, std::size_t bytes) noexcept {
+    delete[] static_cast<std::uint8_t*>(ptr);
+    live_ext.fetch_sub(bytes, std::memory_order_relaxed);
+  };
+  tier->upload_payload = [](void* dst, const void* src, std::size_t bytes) -> bool {
+    std::memcpy(dst, src, bytes);
+    return true;
+  };
+  tier->download_payload = [](void* dst, const void* src, std::size_t bytes) -> bool {
+    std::memcpy(dst, src, bytes);
+    return true;
+  };
+  tier->on_page_host_alloc = [&](std::uint64_t hb) noexcept {
+    live_host.fetch_add(hb, std::memory_order_relaxed);
+  };
+  tier->on_page_host_free = [&](std::uint64_t hb) noexcept {
+    live_host.fetch_sub(hb, std::memory_order_relaxed);
+  };
+
+  {
+    DeepMetalMultiStore ext_store(geom);
+    ext_store.set_cold_payload_tier(tier);
+
+    void* raw = tier->alloc_payload(expected_payload);
+    std::memcpy(raw, ref_pg.q4_payload.data(), expected_payload);
+    std::shared_ptr<void> handle(raw, [tier, expected_payload](void* p) noexcept {
+      tier->free_payload(p, expected_payload);
+    });
+
+    // Wrong size or wrong centroid length must fail closed (-1).
+    CHECK(ext_store.park_page_prepacked_external(64, T, handle, expected_payload - 1, ref_pg.payload_crc32c,
+                                                 ref_pg.k_centroid_fp16, 1.0, &tids) == -1);
+    CHECK(ext_store.park_page_prepacked_external(64, T, handle, expected_payload, ref_pg.payload_crc32c, {}, 1.0,
+                                                 &tids) == -1);
+
+    const int pid = ext_store.park_page_prepacked_external(64, T, std::move(handle), expected_payload,
+                                                           ref_pg.payload_crc32c, ref_pg.k_centroid_fp16, 1.0, &tids);
+    CHECK(pid == 0);
+    CHECK(ext_store.used_external_bytes() == expected_payload);
+    CHECK(live_ext.load() == expected_payload);
+    CHECK(live_host.load() > 0);
+    CHECK(ext_store.page(0).coarse_k_fp16 == ref_pg.coarse_k_fp16);
+
+    std::vector<std::vector<float>> rk, rv;
+    CHECK(ext_store.rehydrate_page_f32(0, rk, rv));
+    CHECK(rk == ref_rk);
+    CHECK(rv == ref_rv);
+
+    // Tamper fail-closed CRC32C check
+    CHECK(ext_store.corrupt_byte_for_test(0, 17));
+    CHECK(!ext_store.rehydrate_page_f32(0, rk, rv));
+    CHECK(rk.empty());
+  }
+  CHECK(live_ext.load() == 0);
+  CHECK(live_host.load() == 0);
+  std::printf("  [OK] Phase 4 DeepMetalMultiStore::park_page_prepacked_external (zero-copy, CRC32C fail-closed, exact accounting)\n");
+}
+
 int main() {
   test_geometries_and_5m_footprints();
   test_q4_0_bit_exact_with_inkling_and_multi_dim();
@@ -626,6 +732,7 @@ int main() {
   test_series_c_build3_ab6a10c0_parity();
   test_h256_rotated_q4_0_thermal_kv();
   test_cold_payload_tier_and_clone_shared();
+  test_park_page_prepacked_external();
   std::printf(g_fail ? "FAILED (%d checks)\n"
                      : "PASS thermal_kv_multi_cpu (all geometries, FP64 RoPE, Q4_0, v3 Build 3 ab6a10c0, H256 KV)\n",
               g_fail);
