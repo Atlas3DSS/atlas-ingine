@@ -13,8 +13,20 @@
 
 namespace ingine::glm5 {
 
+inline constexpr int kGlm5MaxSupportedBatch = 32;
+inline constexpr int kGlm5DefaultThermalVramMax = 65536;
+inline constexpr int kGlm5DefaultThermalVramTarget = 49152;
+inline constexpr std::uint64_t kGlm5DefaultThermalHostRamCapBytes = 64ull << 30;
+
+// True when RuntimeOptions request Thermal KV Q4_0 cold DSA compaction for GLM-5.3-Flash.
+bool glm5_should_enable_thermal(const Glm5Config& cfg, const ingine::model::RuntimeOptions& options) noexcept;
+
+// Resolves canonical kv_cache_mode string and Glm5KvFormat from validated RuntimeOptions.
+std::string glm5_resolve_kv_cache_mode(const Glm5Config& cfg, const ingine::model::RuntimeOptions& options,
+                                       bool enable_phase2_tier_and_park);
+
 // Conservative Phase 0/Phase 1 capabilities for native GLM-5.3-Flash text workers,
-// with optional Phase 2 tiered-residency & weight-parking opt-in flag.
+// with optional Phase 2+ tiered-residency, multi-conversation parking, Thermal KV, and continuous batching.
 ingine::model::BackendCapabilities glm5_flash_capabilities(const Glm5Config& cfg, int max_supported_batch = 1,
                                                            bool enable_phase2_tier_and_park = false);
 
