@@ -180,13 +180,7 @@ void elastic_upload_kv_rows_f32(State& st, bool is_v, int fi, int row_start, int
     CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), raw.size(), cudaMemcpyHostToDevice, stream));
   } else {
     std::vector<ActT> raw(std::size_t(n_rows) * KV_DIM);
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-#if INGINE_ACT_FP16
-      raw[i] = __float2half_rn(src_f32[i]);
-#else
-      raw[i] = __float2bfloat16_rn(src_f32[i]);
-#endif
-    }
+    for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = act::host_from_float(src_f32[i]);
     CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), raw.size() * sizeof(ActT), cudaMemcpyHostToDevice, stream));
   }
 }

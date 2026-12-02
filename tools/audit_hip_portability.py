@@ -4,8 +4,9 @@
 Scans every source/header/CMake file compiled when INGINE_BACKEND=HIP to verify:
   1. Zero unguarded raw CUDA-only headers (<cuda_runtime.h>, <cuda_fp8.h>, <cuda_fp16.h>,
      <cuda_bf16.h>, <cublasLt.h>, <cooperative_groups.h>, <nccl.h>, <nvtx3/...>).
-  2. Zero unguarded NVIDIA-only device intrinsics / PTX / CUDA-12.8 conditional-graph APIs
-     (__nv_cvt_*, __nv_fp8*, __cvta_generic_to_shared, cudaLaunchKernelEx,
+  2. Zero unguarded NVIDIA-only device/host intrinsics, PTX, or CUDA-12.8 conditional-graph APIs
+     (__nv_cvt_*, __nv_fp8*, __float2bfloat16*, __floats2bfloat162*, __bfloat162*,
+     __bfloat16_as_*, __nv_bfloat16*, __cvta_generic_to_shared, cudaLaunchKernelEx,
      cudaOccupancyMaxActiveClusters, cudaGraphConditionalHandleCreate, cudaGraphSetConditional,
      inline `asm` / `asm volatile` PTX) outside CUDA-only preprocessor guards.
   3. Zero hardcoded `CUDA::cudart` / `CUDA::cublasLt` links in shared CMakeLists paths
@@ -80,6 +81,11 @@ RAW_CUDA_HEADER_RE = re.compile(
 
 CUDA_ONLY_SYMBOL_RES: list[tuple[str, re.Pattern[str]]] = [
     ("nv_fp8_intrinsic", re.compile(r"\b__nv_(?:cvt_float|cvt_fp8|fp8)\w*")),
+    ("cuda_bf16_float2bf16", re.compile(r"\b__float2bfloat16\w*")),
+    ("cuda_bf16_floats2bf162", re.compile(r"\b__floats2bfloat162\w*")),
+    ("cuda_bf16_conv", re.compile(r"\b__bfloat162\w*")),
+    ("cuda_bf16_as", re.compile(r"\b__bfloat16_as_\w*")),
+    ("cuda_nv_bf16_type", re.compile(r"\b__nv_bfloat16\w*")),
     ("cvta_generic_to_shared", re.compile(r"\b__cvta_generic_to_shared\b")),
     ("cudaLaunchKernelEx", re.compile(r"\bcudaLaunchKernelEx\b")),
     ("cudaOccupancyMaxActiveClusters", re.compile(r"\bcudaOccupancyMaxActiveClusters\b")),

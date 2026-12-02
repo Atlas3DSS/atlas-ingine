@@ -1078,7 +1078,7 @@ void test_unified_weight_pack_pin(const std::filesystem::path& dir) {
         INGINE_TEST_CUDA(cudaMemcpy(got_a.data(), dev_a, ta.bytes, cudaMemcpyDeviceToHost));
         INGINE_CHECK(got_a == pat_a);
     }
-#else
+#elif defined(INGINE_BACKEND_CPU) && INGINE_BACKEND_CPU
     INGINE_CHECK(ok);
     INGINE_CHECK(pin.registered());
     INGINE_CHECK(pin.readonly());
@@ -1093,6 +1093,12 @@ void test_unified_weight_pack_pin(const std::filesystem::path& dir) {
     INGINE_CHECK(pin.tensor_device_ptr(UINT64_MAX - 8, 16) == nullptr);
     INGINE_CHECK(std::memcmp(dev_a, pat_a.data(), ta.bytes) == 0);
     INGINE_CHECK(std::memcmp(dev_b, pat_b.data(), tb.bytes) == 0);
+#else
+    // Backends without zero-copy UnifiedWeightPackPin support (MLX, SYCL, Vulkan) return false.
+    INGINE_CHECK(!ok);
+    INGINE_CHECK(!pin.registered());
+    INGINE_CHECK(pin.device_base() == nullptr);
+    INGINE_CHECK(pin.tensor_device_ptr(ta.offset, ta.bytes) == nullptr);
 #endif
 
     // Unpin clears device pointers cleanly and is idempotent.
