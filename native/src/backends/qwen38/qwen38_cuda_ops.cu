@@ -2200,6 +2200,125 @@ __global__ void gdn_wy_stage5_rmsnorm_scatter_kernel(const float* __restrict__ O
 
 // ---- Phase 5 Batched Graph-Capture-Safe Single-Token Decode Kernels ----
 
+__global__ void causal_conv1d_silu_ring_step_kernel(const float* __restrict__ x_in,
+                                                    const float* __restrict__ conv_weight, int conv_dim,
+                                                    int kernel_size, float* __restrict__ conv_ring,
+                                                    float* __restrict__ out) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_dim) return;
+  const int ring_len = kernel_size - 1;
+  const float* w = conv_weight + static_cast<std::size_t>(c) * kernel_size;
+  const float x_cur = x_in[c];
+  float acc = 0.0f;
+  if (ring_len > 0) {
+    int* hp = reinterpret_cast<int*>(conv_ring + static_cast<std::size_t>(ring_len) * conv_dim) + c;
+    const int head = *hp;
+    for (int k = 0; k < ring_len; ++k) {
+      int slot = head + k;
+      if (slot >= ring_len) slot -= ring_len;
+      acc += conv_ring[static_cast<std::size_t>(slot) * conv_dim + c] * w[k];
+    }
+    acc += x_cur * w[ring_len];
+    conv_ring[static_cast<std::size_t>(head) * conv_dim + c] = x_cur;
+    int nh = head + 1;
+    if (nh >= ring_len) nh -= ring_len;
+    *hp = nh;
+  } else {
+    acc = x_cur * w[0];
+  }
+  out[c] = dev_silu(acc);
+}
+
+__global__ void causal_conv1d_silu_ring_prefill_2d_kernel(const float* __restrict__ x_seq,
+                                                          const float* __restrict__ conv_weight,
+                                                          const float* __restrict__ conv_ring_in, int seq_len,
+                                                          int conv_dim, int kernel_size,
+                                                          float* __restrict__ out_seq) {
+  constexpr int kTileT = 16;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_dim || seq_len <= 0) return;
+  const int ring_len = kernel_size - 1;
+  const int head =
+      (ring_len > 0)
+          ? reinterpret_cast<const int*>(conv_ring_in + static_cast<std::size_t>(ring_len) * conv_dim)[c]
+          : 0;
+  float wreg[8]{};
+  const float* w = conv_weight + static_cast<std::size_t>(c) * kernel_size;
+  for (int k = 0; k < kernel_size; ++k) wreg[k] = w[k];
+  const int stride_t = static_cast<int>(gridDim.y) * kTileT;
+  for (int t0 = static_cast<int>(blockIdx.y) * kTileT; t0 < seq_len; t0 += stride_t) {
+    const int t_end = min(seq_len, t0 + kTileT);
+    float st[8]{};
+    for (int k = 1; k < kernel_size; ++k) {
+      const int src_t = t0 - kernel_size + k;
+      if (src_t < 0) {
+        int slot = head + ring_len + src_t;
+        while (slot < 0) slot += ring_len;
+        while (slot >= ring_len) slot -= ring_len;
+        st[k] = conv_ring_in[static_cast<std::size_t>(slot) * conv_dim + c];
+      } else {
+        st[k] = x_seq[static_cast<std::size_t>(src_t) * conv_dim + c];
+      }
+    }
+    for (int t = t0; t < t_end; ++t) {
+      for (int k = 0; k < kernel_size - 1; ++k) st[k] = st[k + 1];
+      st[kernel_size - 1] = x_seq[static_cast<std::size_t>(t) * conv_dim + c];
+      float acc = 0.0f;
+      for (int k = 0; k < kernel_size; ++k) acc += st[k] * wreg[k];
+      out_seq[static_cast<std::size_t>(t) * conv_dim + c] = dev_silu(acc);
+    }
+  }
+}
+
+__global__ void causal_conv1d_silu_ring_update_kernel(const float* __restrict__ x_seq, int seq_len, int conv_dim,
+                                                      int kernel_size, float* __restrict__ conv_ring) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int ring_len = kernel_size - 1;
+  if (c >= conv_dim || seq_len <= 0 || ring_len <= 0) return;
+  int* hp = reinterpret_cast<int*>(conv_ring + static_cast<std::size_t>(ring_len) * conv_dim) + c;
+  const int head = *hp;
+  const int n_up = min(seq_len, ring_len);
+  const int t_start = seq_len - n_up;
+  for (int t = t_start; t < seq_len; ++t) {
+    const int slot = (head + t) % ring_len;
+    conv_ring[static_cast<std::size_t>(slot) * conv_dim + c] = x_seq[static_cast<std::size_t>(t) * conv_dim + c];
+  }
+  *hp = (head + seq_len) % ring_len;
+}
+
+__global__ void causal_conv1d_silu_ring_decode_batch_kernel(const float* __restrict__ x_batch,
+                                                            const float* __restrict__ conv_weight, int batch,
+                                                            int conv_dim, int kernel_size,
+                                                            float* const* __restrict__ conv_ring_ptrs,
+                                                            float* __restrict__ out_batch) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int b = blockIdx.y;
+  if (c >= conv_dim || b >= batch) return;
+  float* ring = conv_ring_ptrs[b];
+  const int ring_len = kernel_size - 1;
+  const float* w = conv_weight + static_cast<std::size_t>(c) * kernel_size;
+  const std::size_t off = static_cast<std::size_t>(b) * conv_dim + c;
+  const float x_cur = x_batch[off];
+  float acc = 0.0f;
+  if (ring_len > 0) {
+    int* hp = reinterpret_cast<int*>(ring + static_cast<std::size_t>(ring_len) * conv_dim) + c;
+    const int head = *hp;
+    for (int k = 0; k < ring_len; ++k) {
+      int slot = head + k;
+      if (slot >= ring_len) slot -= ring_len;
+      acc += ring[static_cast<std::size_t>(slot) * conv_dim + c] * w[k];
+    }
+    acc += x_cur * w[ring_len];
+    ring[static_cast<std::size_t>(head) * conv_dim + c] = x_cur;
+    int nh = head + 1;
+    if (nh >= ring_len) nh -= ring_len;
+    *hp = nh;
+  } else {
+    acc = x_cur * w[0];
+  }
+  out_batch[off] = dev_silu(acc);
+}
+
 __global__ void causal_conv1d_silu_decode_batch_f32_kernel(const float* __restrict__ x_batch,
                                                            const float* __restrict__ conv_weight, int batch,
                                                            int conv_dim, int kernel_size,
@@ -3023,6 +3142,120 @@ void qwen38_cuda_fp8_linear_f32_batched(const float* x, const std::uint8_t* w_e4
     } else {
       fp8_linear_f32_batched_kernel<16, false, false><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_e4m3, weight_scale, input_scale, m, out_features, in_features, out);
+    }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+template <int TM, bool kVec4, bool kAligned16>
+__global__ void bf16_linear_pair_f32_batched_kernel(const float* __restrict__ x, const std::uint16_t* __restrict__ w_a,
+                                                    const std::uint16_t* __restrict__ w_b, int m, int out_a_f,
+                                                    int out_b_f, int in_features, float* __restrict__ out_a,
+                                                    float* __restrict__ out_b) {
+  const int warp_in_block = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int m0 = blockIdx.y * TM;
+  const int g_n = blockIdx.x * 4 + warp_in_block;
+  if (m0 >= m || g_n >= out_a_f + out_b_f) return;
+  const bool is_b = (g_n >= out_a_f);
+  const int n = is_b ? (g_n - out_a_f) : g_n;
+  const std::uint16_t* w_bf16 = is_b ? w_b : w_a;
+  float* out = is_b ? out_b : out_a;
+  const int out_features = is_b ? out_b_f : out_a_f;
+  const int tm = min(TM, m - m0);
+
+  const std::size_t w_base = static_cast<std::size_t>(n) * static_cast<std::size_t>(in_features);
+  float acc[TM]{};
+  if constexpr (kVec4) {
+    const int k4s = in_features >> 2;
+    for (int k4 = lane; k4 < k4s; k4 += 32) {
+      std::uint16_t wb[4]{};
+      std::memcpy(wb, w_bf16 + w_base + static_cast<std::size_t>(k4 << 2), 8);
+      const float w0 = dev_bf16_to_f32(wb[0]);
+      const float w1 = dev_bf16_to_f32(wb[1]);
+      const float w2 = dev_bf16_to_f32(wb[2]);
+      const float w3 = dev_bf16_to_f32(wb[3]);
+      const int k_off = k4 << 2;
+      if (tm == TM) {
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+          const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
+          float4 xv;
+          if constexpr (kAligned16) {
+            xv = *reinterpret_cast<const float4*>(x + x_off);
+          } else {
+            xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+          }
+          acc[r] = fmaf(xv.x, w0, acc[r]);
+          acc[r] = fmaf(xv.y, w1, acc[r]);
+          acc[r] = fmaf(xv.z, w2, acc[r]);
+          acc[r] = fmaf(xv.w, w3, acc[r]);
+        }
+      } else {
+        for (int r = 0; r < tm; ++r) {
+          const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
+          float4 xv;
+          if constexpr (kAligned16) {
+            xv = *reinterpret_cast<const float4*>(x + x_off);
+          } else {
+            xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+          }
+          acc[r] = fmaf(xv.x, w0, acc[r]);
+          acc[r] = fmaf(xv.y, w1, acc[r]);
+          acc[r] = fmaf(xv.z, w2, acc[r]);
+          acc[r] = fmaf(xv.w, w3, acc[r]);
+        }
+      }
+    }
+  } else {
+    for (int k = lane; k < in_features; k += 32) {
+      const float w = dev_bf16_to_f32(w_bf16[w_base + k]);
+      for (int r = 0; r < tm; ++r) {
+        acc[r] = fmaf(x[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k], w, acc[r]);
+      }
+    }
+  }
+  for (int r = 0; r < tm; ++r) {
+    const float sum = warp_sum(acc[r]);
+    if (lane == 0) {
+      out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = sum;
+    }
+  }
+}
+
+void qwen38_cuda_bf16_linear_pair_f32_batched(const float* x, const __nv_bfloat16* w_a, const __nv_bfloat16* w_b, int m,
+                                              int out_a_features, int out_b_features, int in_features, float* out_a,
+                                              float* out_b, cudaStream_t stream) {
+  if (m <= 0 || out_a_features <= 0 || out_b_features <= 0 || in_features <= 0) {
+    throw std::invalid_argument("bf16_linear_pair_f32_batched bad shape");
+  }
+  const auto* wa_u16 = reinterpret_cast<const std::uint16_t*>(w_a);
+  const auto* wb_u16 = reinterpret_cast<const std::uint16_t*>(w_b);
+  const bool vec4 = ((in_features & 3) == 0);
+  const bool aligned16 = vec4 && ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u);
+  const int gx = (out_a_features + out_b_features + 3) / 4;
+  if (m == 1) {
+    if (vec4 && aligned16) {
+      bf16_linear_pair_f32_batched_kernel<1, true, true><<<dim3(gx, 1), 128, 0, stream>>>(
+          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
+    } else if (vec4) {
+      bf16_linear_pair_f32_batched_kernel<1, true, false><<<dim3(gx, 1), 128, 0, stream>>>(
+          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
+    } else {
+      bf16_linear_pair_f32_batched_kernel<1, false, false><<<dim3(gx, 1), 128, 0, stream>>>(
+          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
+    }
+  } else {
+    const int gy = (m + 15) / 16;
+    if (vec4 && aligned16) {
+      bf16_linear_pair_f32_batched_kernel<16, true, true><<<dim3(gx, gy), 128, 0, stream>>>(
+          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
+    } else if (vec4) {
+      bf16_linear_pair_f32_batched_kernel<16, true, false><<<dim3(gx, gy), 128, 0, stream>>>(
+          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
+    } else {
+      bf16_linear_pair_f32_batched_kernel<16, false, false><<<dim3(gx, gy), 128, 0, stream>>>(
+          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
     }
   }
   CUDA_CHECK(cudaGetLastError());
@@ -4761,6 +4994,41 @@ void qwen38_cuda_gdn_chunkwise_wy_prefill_f32(const float* conv_out_packed, cons
   const int block = ((std::max(32, std::min(256, v_dim)) + 31) / 32) * 32;
   gdn_wy_stage5_rmsnorm_scatter_kernel<<<seq_len * num_v_heads, block, 0, stream>>>(
       O_chk, z_seq, norm_weight, rms_eps, seq_len, num_v_heads, v_dim, out_seq);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_cuda_causal_conv1d_silu_ring_prefill_f32(const float* x_seq, const float* conv_weight, int seq_len,
+                                                     int conv_dim, int kernel_size, float* conv_state_ring,
+                                                     float* out_seq, cudaStream_t stream) {
+  if (seq_len <= 0 || conv_dim <= 0) return;
+  if (kernel_size < 1 || kernel_size > 8) {
+    throw std::invalid_argument("causal_conv1d_silu_ring unsupported kernel_size");
+  }
+  const unsigned int gx = static_cast<unsigned int>((conv_dim + 255) / 256);
+  if (seq_len == 1) {
+    causal_conv1d_silu_ring_step_kernel<<<gx, 256, 0, stream>>>(x_seq, conv_weight, conv_dim, kernel_size,
+                                                                conv_state_ring, out_seq);
+  } else {
+    const unsigned int gy = std::min<unsigned int>(65535u, static_cast<unsigned int>((seq_len + 15) / 16));
+    causal_conv1d_silu_ring_prefill_2d_kernel<<<dim3(gx, gy), 256, 0, stream>>>(
+        x_seq, conv_weight, conv_state_ring, seq_len, conv_dim, kernel_size, out_seq);
+    causal_conv1d_silu_ring_update_kernel<<<gx, 256, 0, stream>>>(x_seq, seq_len, conv_dim, kernel_size,
+                                                                  conv_state_ring);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen38_cuda_causal_conv1d_silu_ring_decode_batch_f32(const float* x_batch, const float* conv_weight, int batch,
+                                                          int conv_dim, int kernel_size,
+                                                          float* const* conv_state_ring_ptrs_dev, float* out_batch,
+                                                          cudaStream_t stream) {
+  if (batch <= 0 || conv_dim <= 0) return;
+  if (kernel_size < 1 || kernel_size > 8) {
+    throw std::invalid_argument("causal_conv1d_silu_ring_decode_batch unsupported kernel_size");
+  }
+  const dim3 grid(static_cast<unsigned int>((conv_dim + 255) / 256), static_cast<unsigned int>(batch));
+  causal_conv1d_silu_ring_decode_batch_kernel<<<grid, 256, 0, stream>>>(
+      x_batch, conv_weight, batch, conv_dim, kernel_size, conv_state_ring_ptrs_dev, out_batch);
   CUDA_CHECK(cudaGetLastError());
 }
 

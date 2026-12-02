@@ -1732,6 +1732,46 @@ void test_ple_interleaved_prefetch_and_cache_budget_gpu() {
               static_cast<unsigned long long>(big_slots));
 }
 
+void test_qwen4exp_fused_rings_and_pooled_qsa_e2e_parity() {
+  TempDir td("q4_fused_rings_e2e");
+  const int V = write_synth_elastic_pack_gpu(td.path, /*interleaved_ple=*/true, "nvfp4");
+  const std::vector<std::int32_t> prefill_seq = {3, 7, 11, 2, 19, 5, 13, 17, 23, 1, 4, 8, 12,
+                                                 15, 6, 9, 21, 0, 14, 18, 22, 10, 16, 20, 3};
+  const std::vector<std::int32_t> decode_seq = {19, 2, 17, 5, 11, 4};
+
+  auto run_mode = [&](bool enable_all) {
+    Qwen4ExpGpuLoadOptions opts;
+    opts.model_dir = td.path;
+    opts.max_ctx = 64;
+    opts.prefill_chunk = 7;
+    opts.kv_bf16 = true;
+    opts.use_qsa_k_only_below_2k = enable_all;
+    opts.use_qsa_pooled_cache = enable_all;
+    opts.use_qsa_splitk = enable_all;
+    opts.use_fused_ple_kv = enable_all;
+    opts.use_ple_conv_ring = enable_all;
+    opts.use_fused_in_proj_ba = enable_all;
+    opts.use_gdn_conv_ring = enable_all;
+    Qwen4ExpGpuBackend gpu(opts);
+    auto sess = gpu.create_session();
+    auto* gs = dynamic_cast<Qwen4ExpGpuSession*>(sess.get());
+    CHECK(gs != nullptr);
+    std::vector<float> logits;
+    gpu.forward_chunk_gpu(*gs, prefill_seq, /*compute_last_logits=*/false, &logits);
+    for (std::size_t i = 0; i < decode_seq.size(); ++i) {
+      logits = gpu.forward_token_logits_gpu(*gs, decode_seq[i], /*compute_logits=*/i + 1 == decode_seq.size());
+    }
+    CHECK(logits.size() == static_cast<std::size_t>(V));
+    for (float v : logits) CHECK(std::isfinite(v));
+    return logits;
+  };
+
+  const auto ref_logits = run_mode(false);
+  const auto fast_logits = run_mode(true);
+  CHECK(std::memcmp(ref_logits.data(), fast_logits.data(), ref_logits.size() * sizeof(float)) == 0);
+  std::printf("PASS test_qwen4exp_fused_rings_and_pooled_qsa_e2e_parity (0-byte exact logits diff)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1749,6 +1789,7 @@ int main() {
     test_pp4_mixed_vram_and_selective_p2p_guard();
     test_qwen4exp_loop_ready_taps_and_parking();
     test_ple_interleaved_prefetch_and_cache_budget_gpu();
+    test_qwen4exp_fused_rings_and_pooled_qsa_e2e_parity();
   }
   test_real_gguf_if_configured();
   std::printf("qwen4exp_gpu_e2e: PASS\n");

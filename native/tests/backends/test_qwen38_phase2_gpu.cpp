@@ -2112,6 +2112,255 @@ void test_phase5_batched_decode_kernels_and_cuda_graph_parity(
   std::printf("  [OK] Phase 5 Batched FlashDecoding (B=4 27B head_dim=256 <1e-5) + CUDA Graph decode + GPU-direct Thermal rehydration end-to-end exact parity\n");
 }
 
+void test_phase6_conv_ring_and_fused_in_proj_ba_parity(const std::filesystem::path& model_dir,
+                                                       const CheckpointPinSpec& pins) {
+  const bool under_san = (std::getenv("INGINE_UNDER_SANITIZER") != nullptr);
+  std::mt19937 rng(20261201u);
+  std::normal_distribution<float> dist(0.0f, 0.25f);
+  cudaStream_t stream = nullptr;
+  CHECK(cudaStreamCreate(&stream) == cudaSuccess);
+
+  // 1. Fused BF16 linear pair (in_proj_ba): 0-ULP bit-exact vs 2 separate calls for B in {1, 4, 17}.
+  {
+    constexpr int kIn = 5120;
+    constexpr int kOutA = 48;
+    constexpr int kOutB = 48;
+    std::vector<__nv_bfloat16> hwa(static_cast<std::size_t>(kOutA) * kIn);
+    std::vector<__nv_bfloat16> hwb(static_cast<std::size_t>(kOutB) * kIn);
+    for (auto& v : hwa) v = __float2bfloat16(dist(rng));
+    for (auto& v : hwb) v = __float2bfloat16(dist(rng));
+    __nv_bfloat16 *dwa = nullptr, *dwb = nullptr;
+    CHECK(cudaMalloc(&dwa, hwa.size() * 2u) == cudaSuccess);
+    CHECK(cudaMalloc(&dwb, hwb.size() * 2u) == cudaSuccess);
+    CHECK(cudaMemcpy(dwa, hwa.data(), hwa.size() * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(dwb, hwb.data(), hwb.size() * 2u, cudaMemcpyHostToDevice) == cudaSuccess);
+
+    for (int bm : {1, 4, 17}) {
+      std::vector<float> hx(static_cast<std::size_t>(bm) * kIn);
+      for (float& v : hx) v = dist(rng);
+      float *dx = nullptr, *da0 = nullptr, *db0 = nullptr, *da1 = nullptr, *db1 = nullptr;
+      CHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&da0, static_cast<std::size_t>(bm) * kOutA * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&db0, static_cast<std::size_t>(bm) * kOutB * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&da1, static_cast<std::size_t>(bm) * kOutA * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&db1, static_cast<std::size_t>(bm) * kOutB * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+      qwen38_cuda_bf16_linear_f32_batched(dx, dwa, bm, kOutA, kIn, da0, stream);
+      qwen38_cuda_bf16_linear_f32_batched(dx, dwb, bm, kOutB, kIn, db0, stream);
+      qwen38_cuda_bf16_linear_pair_f32_batched(dx, dwa, dwb, bm, kOutA, kOutB, kIn, da1, db1, stream);
+      CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+      std::vector<float> ha0(static_cast<std::size_t>(bm) * kOutA), ha1(static_cast<std::size_t>(bm) * kOutA);
+      std::vector<float> hb0(static_cast<std::size_t>(bm) * kOutB), hb1(static_cast<std::size_t>(bm) * kOutB);
+      CHECK(cudaMemcpy(ha0.data(), da0, ha0.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(ha1.data(), da1, ha1.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(hb0.data(), db0, hb0.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(hb1.data(), db1, hb1.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(std::memcmp(ha0.data(), ha1.data(), ha0.size() * sizeof(float)) == 0);
+      CHECK(std::memcmp(hb0.data(), hb1.data(), hb0.size() * sizeof(float)) == 0);
+      cudaFree(dx); cudaFree(da0); cudaFree(db0); cudaFree(da1); cudaFree(db1);
+    }
+
+    if (!under_san) {
+      constexpr int kB = 4;
+      float *dx = nullptr, *da = nullptr, *db = nullptr;
+      CHECK(cudaMalloc(&dx, static_cast<std::size_t>(kB) * kIn * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&da, static_cast<std::size_t>(kB) * kOutA * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&db, static_cast<std::size_t>(kB) * kOutB * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMemset(dx, 0, static_cast<std::size_t>(kB) * kIn * sizeof(float)) == cudaSuccess);
+      cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+      CHECK(cudaEventCreate(&ev0) == cudaSuccess);
+      CHECK(cudaEventCreate(&ev1) == cudaSuccess);
+      auto b_us = [&](auto&& fn) {
+        fn();
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+        CHECK(cudaEventRecord(ev0, stream) == cudaSuccess);
+        for (int i = 0; i < 60; ++i) fn();
+        CHECK(cudaEventRecord(ev1, stream) == cudaSuccess);
+        CHECK(cudaEventSynchronize(ev1) == cudaSuccess);
+        float ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess);
+        return (ms * 1000.0f) / 60.0f;
+      };
+      const float two_us = b_us([&]() {
+        qwen38_cuda_bf16_linear_f32_batched(dx, dwa, kB, kOutA, kIn, da, stream);
+        qwen38_cuda_bf16_linear_f32_batched(dx, dwb, kB, kOutB, kIn, db, stream);
+      });
+      const float fused_us = b_us([&]() {
+        qwen38_cuda_bf16_linear_pair_f32_batched(dx, dwa, dwb, kB, kOutA, kOutB, kIn, da, db, stream);
+      });
+      std::printf("  [bench qwen38 27B in_proj_ba BF16 B=4 5120->2x48] 2calls=%.1f us  fused=%.1f us (%.2fx)\n",
+                  two_us, fused_us, two_us / std::max(fused_us, 1e-3f));
+      cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+      cudaFree(dx); cudaFree(da); cudaFree(db);
+    }
+    cudaFree(dwa); cudaFree(dwb);
+  }
+
+  // 2. Coalesced 3-tap GDN conv1d ring (prefill + batched decode B=4): 0-ULP bit-exact vs strided shift.
+  {
+    constexpr int kB = 4;
+    constexpr int kCd = 10240;
+    constexpr int kK = 4;
+    const int pre_lens[kB] = {1, 3, 7, 19};
+    std::vector<float> hw(static_cast<std::size_t>(kCd) * kK);
+    for (float& v : hw) v = dist(rng);
+    float* dw = nullptr;
+    CHECK(cudaMalloc(&dw, hw.size() * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMemcpy(dw, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    std::vector<float*> st_ref(kB, nullptr), st_ring(kB, nullptr);
+    for (int b = 0; b < kB; ++b) {
+      CHECK(cudaMalloc(&st_ref[b], static_cast<std::size_t>(kK) * kCd * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&st_ring[b], static_cast<std::size_t>(kK) * kCd * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMemset(st_ref[b], 0, static_cast<std::size_t>(kK) * kCd * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMemset(st_ring[b], 0, static_cast<std::size_t>(kK) * kCd * sizeof(float)) == cudaSuccess);
+
+      const int L = pre_lens[b];
+      std::vector<float> hx(static_cast<std::size_t>(L) * kCd);
+      for (float& v : hx) v = dist(rng);
+      float *dx = nullptr, *do0 = nullptr, *do1 = nullptr;
+      CHECK(cudaMalloc(&dx, hx.size() * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&do0, hx.size() * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&do1, hx.size() * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+      qwen38_cuda_causal_conv1d_silu_prefill_f32(dx, dw, L, kCd, kK, st_ref[b], do0, stream);
+      qwen38_cuda_causal_conv1d_silu_ring_prefill_f32(dx, dw, L, kCd, kK, st_ring[b], do1, stream);
+      CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+      std::vector<float> ho0(hx.size()), ho1(hx.size());
+      CHECK(cudaMemcpy(ho0.data(), do0, ho0.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(ho1.data(), do1, ho1.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(std::memcmp(ho0.data(), ho1.data(), ho0.size() * sizeof(float)) == 0);
+      cudaFree(dx); cudaFree(do0); cudaFree(do1);
+    }
+
+    float **d_ptrs_ref = nullptr, **d_ptrs_ring = nullptr;
+    CHECK(cudaMalloc(&d_ptrs_ref, kB * sizeof(float*)) == cudaSuccess);
+    CHECK(cudaMalloc(&d_ptrs_ring, kB * sizeof(float*)) == cudaSuccess);
+    CHECK(cudaMemcpy(d_ptrs_ref, st_ref.data(), kB * sizeof(float*), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_ptrs_ring, st_ring.data(), kB * sizeof(float*), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    float *dx = nullptr, *do0 = nullptr, *do1 = nullptr;
+    CHECK(cudaMalloc(&dx, static_cast<std::size_t>(kB) * kCd * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&do0, static_cast<std::size_t>(kB) * kCd * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMalloc(&do1, static_cast<std::size_t>(kB) * kCd * sizeof(float)) == cudaSuccess);
+    for (int step = 0; step < 6; ++step) {
+      std::vector<float> hx(static_cast<std::size_t>(kB) * kCd);
+      for (float& v : hx) v = dist(rng);
+      CHECK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+      qwen38_cuda_causal_conv1d_silu_decode_batch_f32(dx, dw, kB, kCd, kK, d_ptrs_ref, do0, stream);
+      qwen38_cuda_causal_conv1d_silu_ring_decode_batch_f32(dx, dw, kB, kCd, kK, d_ptrs_ring, do1, stream);
+      CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+      std::vector<float> ho0(hx.size()), ho1(hx.size());
+      CHECK(cudaMemcpy(ho0.data(), do0, ho0.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(cudaMemcpy(ho1.data(), do1, ho1.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+      CHECK(std::memcmp(ho0.data(), ho1.data(), ho0.size() * sizeof(float)) == 0);
+    }
+
+    if (!under_san) {
+      cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+      CHECK(cudaEventCreate(&ev0) == cudaSuccess);
+      CHECK(cudaEventCreate(&ev1) == cudaSuccess);
+      auto b_us = [&](auto&& fn) {
+        fn();
+        CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
+        CHECK(cudaEventRecord(ev0, stream) == cudaSuccess);
+        for (int i = 0; i < 80; ++i) fn();
+        CHECK(cudaEventRecord(ev1, stream) == cudaSuccess);
+        CHECK(cudaEventSynchronize(ev1) == cudaSuccess);
+        float ms = 0.0f;
+        CHECK(cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess);
+        return (ms * 1000.0f) / 80.0f;
+      };
+      const float dec_sh = b_us([&]() {
+        qwen38_cuda_causal_conv1d_silu_decode_batch_f32(dx, dw, kB, kCd, kK, d_ptrs_ref, do0, stream);
+      });
+      const float dec_rg = b_us([&]() {
+        qwen38_cuda_causal_conv1d_silu_ring_decode_batch_f32(dx, dw, kB, kCd, kK, d_ptrs_ring, do1, stream);
+      });
+      std::printf("  [bench qwen38 27B conv1d decode B=4 cd=10240] shift=%.1f us  ring=%.1f us (%.2fx)\n",
+                  dec_sh, dec_rg, dec_sh / std::max(dec_rg, 1e-3f));
+
+      constexpr int kPreM = 512;
+      float *dpx = nullptr, *dpo = nullptr;
+      CHECK(cudaMalloc(&dpx, static_cast<std::size_t>(kPreM) * kCd * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMalloc(&dpo, static_cast<std::size_t>(kPreM) * kCd * sizeof(float)) == cudaSuccess);
+      CHECK(cudaMemset(dpx, 0, static_cast<std::size_t>(kPreM) * kCd * sizeof(float)) == cudaSuccess);
+      const float pre_sh = b_us([&]() {
+        qwen38_cuda_causal_conv1d_silu_prefill_f32(dpx, dw, kPreM, kCd, kK, st_ref[0], dpo, stream);
+      });
+      const float pre_rg = b_us([&]() {
+        qwen38_cuda_causal_conv1d_silu_ring_prefill_f32(dpx, dw, kPreM, kCd, kK, st_ring[0], dpo, stream);
+      });
+      std::printf("  [bench qwen38 27B conv1d prefill m=512 cd=10240] shift=%.1f us  ring=%.1f us (%.2fx)\n",
+                  pre_sh, pre_rg, pre_sh / std::max(pre_rg, 1e-3f));
+      cudaFree(dpx); cudaFree(dpo);
+      cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+    }
+
+    for (int b = 0; b < kB; ++b) { cudaFree(st_ref[b]); cudaFree(st_ring[b]); }
+    cudaFree(d_ptrs_ref); cudaFree(d_ptrs_ring);
+    cudaFree(dx); cudaFree(do0); cudaFree(do1); cudaFree(dw);
+  }
+
+  // 3. Full E2E CUDA Graph batched decode + Thermal parking parity with Phase 6 flags ON vs OFF.
+  {
+    auto run_e2e = [&](bool enable_p6) {
+      Qwen38DenseLoadOptions o;
+      o.model_dir = model_dir;
+      o.max_ctx = 320;
+      o.logical_max_ctx = 2048;
+      o.prefill_chunk = 64;
+      o.max_batch = 4;
+      o.verify_pins = true;
+      o.expected_pins = pins;
+      o.thermal_enabled = true;
+      o.thermal_vram_max_tokens = 256;
+      o.thermal_vram_target_tokens = 160;
+      o.thermal_q_tail_tokens = 24;
+      o.park_mb = 32;
+      o.park_host_mb = 64;
+      o.use_decode_graph = true;
+      o.use_fused_in_proj_ba = enable_p6;
+      o.use_gdn_conv_ring = enable_p6;
+      Qwen38DenseBackend be(o);
+      ingine::engine::Scheduler sched(be, {}, 8);
+      ingine::model::Sampling greedy{};
+      greedy.temperature = 0.0f;
+      std::vector<std::int32_t> p0(360), p1(96);
+      for (std::size_t i = 0; i < p0.size(); ++i) p0[i] = static_cast<std::int32_t>(1 + (i * 7) % 60);
+      for (std::size_t i = 0; i < p1.size(); ++i) p1[i] = static_cast<std::int32_t>(1 + (i * 11) % 60);
+      auto collect = [](const std::shared_ptr<ingine::engine::Job>& j) {
+        std::vector<std::int32_t> out;
+        for (;;) {
+          auto b = j->take(std::chrono::seconds(30));
+          CHECK(!b.failure.has_value());
+          out.insert(out.end(), b.tokens.begin(), b.tokens.end());
+          if (b.end) break;
+        }
+        return out;
+      };
+      auto j0 = std::make_shared<ingine::engine::Job>(p0, 10, greedy, std::vector<PromptImage>{}, 0, "p6-a", false);
+      auto j1 = std::make_shared<ingine::engine::Job>(p1, 10, greedy, std::vector<PromptImage>{}, 0, "p6-b", false);
+      CHECK(sched.submit(j0));
+      CHECK(sched.submit(j1));
+      std::vector<std::vector<std::int32_t>> res = {collect(j0), collect(j1)};
+      std::vector<std::int32_t> p0b = p0;
+      p0b.push_back(13);
+      auto j0b = std::make_shared<ingine::engine::Job>(p0b, 8, greedy, std::vector<PromptImage>{}, 0, "p6-a", false);
+      CHECK(sched.submit(j0b));
+      res.push_back(collect(j0b));
+      sched.close();
+      return res;
+    };
+    const auto r_off = run_e2e(false);
+    const auto r_on = run_e2e(true);
+    CHECK(r_off == r_on);
+  }
+
+  CHECK(cudaStreamDestroy(stream) == cudaSuccess);
+  std::printf("  [OK] Phase 6 fused BF16 in_proj_ba + coalesced 3-tap GDN conv1d ring (0-ULP + CUDA Graph E2E parity)\n");
+}
+
 int main() {
   {
     const auto gemm = Qwen38DenseBackend::self_check_gemm_parity(0);
@@ -2139,6 +2388,7 @@ int main() {
   test_phase5_gpu_thermal_rehydration_parity_and_speed();
   test_phase5_conv1d_2d_swiglu_and_fp8_unpack_parity();
   test_phase5_batched_decode_kernels_and_cuda_graph_parity(td.path, pins);
+  test_phase6_conv_ring_and_fused_in_proj_ba_parity(td.path, pins);
   std::printf("PASS test_qwen38_phase2_gpu\n");
   return 0;
 }

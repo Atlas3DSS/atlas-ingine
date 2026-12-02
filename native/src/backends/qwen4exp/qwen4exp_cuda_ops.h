@@ -50,6 +50,16 @@ void elastic_linear_f32_cuda(ElasticWeightFormat fmt, const std::uint8_t* codes,
 void fp8_linear_f32_cuda(const std::uint8_t* w_e4m3, float weight_scale, const float* x, float* y, int m,
                          int out_features, int in_features, cudaStream_t stream);
 
+// Fused pair linear projections sharing input x [m, in_features] with independent outputs/scales (0-ULP vs 2 calls).
+void fp8_linear_pair_f32_cuda(const std::uint8_t* w_a, float scale_a, int out_a, const std::uint8_t* w_b, float scale_b,
+                              int out_b, const float* x, float* y_a, float* y_b, int m, int in_features,
+                              cudaStream_t stream);
+
+void elastic_linear_pair_f32_cuda(ElasticWeightFormat fmt, const std::uint8_t* codes_a, const std::uint8_t* scales_a,
+                                  float factor_a, int out_a, const std::uint8_t* codes_b, const std::uint8_t* scales_b,
+                                  float factor_b, int out_b, const float* x, float* y_a, float* y_b, int m,
+                                  int in_features, cudaStream_t stream);
+
 // BF16 / FP16 conversion & dense weight dequant helpers for TensorCore cuBLASLt prefill:
 // (BF16 on sm_80+ Ampere/Ada/Blackwell; FP16 with FP32 accumulation on sm_70 Volta / sm_75 Turing.)
 void qwen4exp_f32_to_bf16_cuda(const float* src, __nv_bfloat16* dst, std::size_t n, cudaStream_t stream);
@@ -166,6 +176,13 @@ void ple_conv_residual_prefill_f32_cuda(const float* hidden_in, const float* gat
                                         const float* w_conv1d, float* ple_conv_state, float* hidden_out, int m,
                                         int hc_dim, int kern, int dil, cudaStream_t stream);
 
+// Zero-copy dil-stream dilated PLE conv1d ring buffer (same [hist, hc_dim] buffer size; zero history shifts).
+// `ring_pos` is the cumulative token count prior to this call (0 after reset; advances by `m` per call).
+void ple_conv_residual_ring_prefill_f32_cuda(const float* hidden_in, const float* gated, const float* normed,
+                                             const float* w_conv1d, float* ple_conv_ring, float* hidden_out, int m,
+                                             int hc_dim, int kern, int dil, std::int64_t ring_pos,
+                                             cudaStream_t stream);
+
 // Gated DeltaNet single-token step with SIGMOID output gate:
 //   1. Causal conv1d + SiLU over `qkv_mixed [conv_dim]` updating `conv_state [conv_kernel, conv_dim]`.
 //   2. L2-norm on q/k, exact FP32 delta-rule update of `recurrent_state [num_v_heads, head_dim, head_dim]`,
@@ -178,11 +195,17 @@ void gdn_step_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, cons
 
 // Batched Gated DeltaNet prefill over `m` tokens (exact recurrent equivalence to `m` single-token steps):
 //   qkv_mixed/conv_tmp [m, conv_dim], z_vdim/out_vdim [m, v_dim], alpha/beta_raw [m, num_v_heads].
+// Zero-copy coalesced (kern-1)-tap GDN conv1d ring buffer inside the existing [kern, conv_dim] state buffer
+// (rows [0..kern-2] hold coalesced taps; row kern-1 holds per-channel device-resident ring_head).
+void gdn_conv1d_silu_ring_prefill_f32_cuda(const float* qkv_mixed, const float* ssm_conv_weight, float* conv_state_ring,
+                                           float* out_seq, int m, int conv_dim, int conv_kernel, cudaStream_t stream);
+
 void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, const float* alpha_vheads,
                                   const float* beta_raw_vheads, const float* ssm_conv_weight, const float* ssm_dt_bias,
                                   const float* ssm_a_neg, const float* ssm_norm_weight, float rms_eps, int m,
                                   int conv_kernel, int num_k_heads, int num_v_heads, int head_dim, float* conv_state,
-                                  float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream);
+                                  float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream,
+                                  bool use_conv_ring = false);
 
 // On-GPU exact QSA top-K block selection (zero host syncs, bit-exact match to CPU stable_sort):
 //   All incomplete tail positions [n_blocks * compress_ratio .. pos] are always selected first,
@@ -234,6 +257,45 @@ void qsa_indexer_prefill_select_bf16_cuda(const float* q_idx_raw, const float* k
                                           const std::int64_t* slot_rope_pos_dev = nullptr,
                                           float* qsa_work_scratch = nullptr, std::size_t qsa_work_floats = 0);
 
+// Immediate 4-token pooled QSA indexer: incrementally pools/RMSNorms/RoPEs only newly completed blocks into
+// `idx_k_pooled_cache [max_blocks, idx_dim]` (even below sparse_width, allowing q_idx_raw == nullptr below 2K),
+// and scores directly against `idx_k_pooled_cache` above sparse_width with 0-ULP parity vs full recompute.
+void qsa_indexer_pooled_prefill_select_f32_cuda(const float* q_idx_raw, const float* k_idx_raw, const float* idx_q_norm,
+                                                const float* idx_k_norm, float rms_eps, float rope_theta,
+                                                int rotary_dim, int idx_heads, int idx_dim, int compress_ratio,
+                                                int top_k_budget, int m, int pos_offset, float* idx_k_cache,
+                                                float* idx_k_pooled_cache, int* pooled_valid_blocks_inout,
+                                                float* block_scores_scratch, std::int32_t* selected_positions_out,
+                                                int sel_stride, cudaStream_t stream, std::int64_t rope_pos_offset = -1,
+                                                float* qsa_work_scratch = nullptr, std::size_t qsa_work_floats = 0);
+
+void qsa_indexer_pooled_prefill_select_bf16_cuda(const float* q_idx_raw, const float* k_idx_raw,
+                                                 const float* idx_q_norm, const float* idx_k_norm, float rms_eps,
+                                                 float rope_theta, int rotary_dim, int idx_heads, int idx_dim,
+                                                 int compress_ratio, int top_k_budget, int m, int pos_offset,
+                                                 __nv_bfloat16* idx_k_cache, float* idx_k_pooled_cache,
+                                                 int* pooled_valid_blocks_inout, float* block_scores_scratch,
+                                                 std::int32_t* selected_positions_out, int sel_stride,
+                                                 cudaStream_t stream, std::int64_t rope_pos_offset = -1,
+                                                 const std::int64_t* slot_rope_pos_dev = nullptr,
+                                                 float* qsa_work_scratch = nullptr, std::size_t qsa_work_floats = 0);
+
+constexpr int kQsaDecodeSplits = 16;
+constexpr int kQsaDecodePartStride = 260;
+
+inline std::size_t qsa_decode_splitk_scratch_floats(int num_heads) noexcept {
+  return static_cast<std::size_t>(num_heads > 0 ? num_heads : 1) * static_cast<std::size_t>(kQsaDecodeSplits) *
+         static_cast<std::size_t>(kQsaDecodePartStride);
+}
+
+inline std::size_t qwen4exp_kv_q4_head_bytes(int head_dim) noexcept {
+  return (static_cast<std::size_t>(head_dim) / 32u) * 18u;
+}
+
+inline std::size_t qwen4exp_kv_q4_row_bytes(int num_kv_heads, int head_dim) noexcept {
+  return static_cast<std::size_t>(num_kv_heads) * qwen4exp_kv_q4_head_bytes(head_dim);
+}
+
 // Full gated GQA single-token step restricted to `selected_positions` (`num_selected` ints on device,
 // or dense `[0..pos]` when `selected_positions == nullptr`). Appends K/V into FP32 caches.
 void full_attn_qsa_step_f32_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
@@ -261,7 +323,8 @@ void full_attn_qsa_prefill_f32_cuda(const float* q_with_gate, const float* k_raw
                                     int pos_offset, const std::int32_t* selected_positions_table, int sel_stride,
                                     int sparse_width, float* k_cache, float* v_cache, float* q_scratch,
                                     float* gate_scratch, float* out_attn, cudaStream_t stream,
-                                    std::int64_t rope_pos_offset = -1);
+                                    std::int64_t rope_pos_offset = -1, float* split_scratch = nullptr,
+                                    std::size_t split_scratch_floats = 0);
 
 void full_attn_qsa_prefill_bf16_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
                                      const float* q_norm_w, const float* k_norm_w, float rms_eps, float rope_theta,
@@ -269,7 +332,18 @@ void full_attn_qsa_prefill_bf16_cuda(const float* q_with_gate, const float* k_ra
                                      int pos_offset, const std::int32_t* selected_positions_table, int sel_stride,
                                      int sparse_width, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, float* q_scratch,
                                      float* gate_scratch, float* out_attn, cudaStream_t stream,
-                                     std::int64_t rope_pos_offset = -1, float* q_pre_rope_out = nullptr);
+                                     std::int64_t rope_pos_offset = -1, float* q_pre_rope_out = nullptr,
+                                     float* split_scratch = nullptr, std::size_t split_scratch_floats = 0);
+
+// 4-bit symmetric Q4_0 K/V cache + sparse top-512 block (2048-tok) gather gated GQA (3.56x smaller KV vs BF16).
+void full_attn_qsa_prefill_q4_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
+                                   const float* q_norm_w, const float* k_norm_w, float rms_eps, float rope_theta,
+                                   int num_heads, int num_kv_heads, int head_dim, int rotary_dim, int m, int pos_offset,
+                                   const std::int32_t* selected_positions_table, int sel_stride, int sparse_width,
+                                   std::uint8_t* k_cache_q4, std::uint8_t* v_cache_q4, float* q_scratch,
+                                   float* gate_scratch, float* out_attn, cudaStream_t stream,
+                                   std::int64_t rope_pos_offset = -1, float* split_scratch = nullptr,
+                                   std::size_t split_scratch_floats = 0);
 
 // Thermal KV / DeepMetal v3 BF16 cache kernels (#880 pre-RoPE unrotate + CompactSlotPos delta-RoPE + gather):
 void qwen4exp_unrotate_k_bf16_to_f32_cuda(const __nv_bfloat16* k_cache, const std::int64_t* old_rope_pos_dev,

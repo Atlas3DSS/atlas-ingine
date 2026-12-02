@@ -70,6 +70,16 @@ struct Qwen4ExpGpuLoadOptions {
   // 6.75 GiB vs 13.50 GiB at 262K; storage-only bit cast works across sm_70 Volta through sm_120a Blackwell).
   // Set false for exact FP32 KV parity against the FP32 CPU reference.
   bool kv_bf16 = true;
+  // Opt-in 4-bit symmetric Q4_0 K/V cache (3.56x smaller than BF16; requires head_dim == 256; also INGINE_QWEN4EXP_KV_Q4=1).
+  bool kv_q4 = false;
+  // Zero-FLOP & fused CUDA runtime paths (all 0-ULP or <1e-5 vs fallback, with explicit env kill switches):
+  bool use_qsa_k_only_below_2k = true;  // INGINE_QWEN4EXP_QSA_K_ONLY_BELOW_2K=0
+  bool use_qsa_pooled_cache = true;     // INGINE_QWEN4EXP_QSA_POOLED_CACHE=0
+  bool use_qsa_splitk = true;           // INGINE_QWEN4EXP_QSA_SPLITK=0
+  bool use_fused_ple_kv = true;         // INGINE_QWEN4EXP_FUSED_PLE_KV=0
+  bool use_ple_conv_ring = true;        // INGINE_QWEN4EXP_PLE_CONV_RING=0
+  bool use_fused_in_proj_ba = true;     // INGINE_QWEN4EXP_FUSED_IN_PROJ_BA=0
+  bool use_gdn_conv_ring = true;        // INGINE_QWEN4EXP_GDN_CONV_RING=0
   // Maximum tokens processed per batched prefill chunk (1 falls back to single-token sequential prefill).
   int prefill_chunk = 128;
   // Enable 16-bit TensorCore prefill (FP16->FP32 cuBLASLt + WMMA on sm_70/75; BF16->FP32 on sm_80+) when m >= 16.

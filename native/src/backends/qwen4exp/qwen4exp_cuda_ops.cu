@@ -737,6 +737,69 @@ __global__ void fp8_e4m3_linear_kernel(const std::uint8_t* __restrict__ w, float
   if (lane == 0) y[static_cast<std::size_t>(row) * out_f + n] = acc * weight_scale;
 }
 
+__global__ void fp8_e4m3_linear_pair_kernel(const std::uint8_t* __restrict__ w_a, float scale_a, int out_a,
+                                            const std::uint8_t* __restrict__ w_b, float scale_b, int out_b,
+                                            const float* __restrict__ x, float* __restrict__ y_a,
+                                            float* __restrict__ y_b, int m, int in_f) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.y;
+  const int g_n = blockIdx.x * 4 + warp;
+  if (row >= m || g_n >= out_a + out_b) return;
+  const bool is_b = (g_n >= out_a);
+  const int n = is_b ? (g_n - out_a) : g_n;
+  const std::uint8_t* wp = (is_b ? w_b : w_a) + static_cast<std::size_t>(n) * in_f;
+  const float* xp = x + static_cast<std::size_t>(row) * in_f;
+  float acc = 0.0f;
+  const bool vec4_ok = ((in_f & 3) == 0) && ((reinterpret_cast<std::uintptr_t>(wp) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(xp) & 15u) == 0u);
+  if (vec4_ok) {
+    const int n4 = in_f >> 2;
+    const auto* w4 = reinterpret_cast<const std::uint32_t*>(wp);
+    const auto* x4 = reinterpret_cast<const float4*>(xp);
+    for (int i = lane; i < n4; i += 32) {
+      const std::uint32_t packed = w4[i];
+      const float4 xv = x4[i];
+      acc += dev_decode_e4m3fn(static_cast<std::uint8_t>(packed & 0xffu)) * xv.x;
+      acc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 8) & 0xffu)) * xv.y;
+      acc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 16) & 0xffu)) * xv.z;
+      acc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 24) & 0xffu)) * xv.w;
+    }
+  } else {
+    for (int i = lane; i < in_f; i += 32) {
+      acc += dev_decode_e4m3fn(wp[i]) * xp[i];
+    }
+  }
+  acc = warp_sum(acc);
+  if (lane == 0) {
+    if (is_b) y_b[static_cast<std::size_t>(row) * out_b + n] = acc * scale_b;
+    else y_a[static_cast<std::size_t>(row) * out_a + n] = acc * scale_a;
+  }
+}
+
+template <int FMT>
+__global__ void elastic_linear_pair_kernel(const std::uint8_t* __restrict__ codes_a,
+                                           const std::uint8_t* __restrict__ scales_a, float factor_a, int out_a,
+                                           const std::uint8_t* __restrict__ codes_b,
+                                           const std::uint8_t* __restrict__ scales_b, float factor_b, int out_b,
+                                           const float* __restrict__ x, float* __restrict__ y_a,
+                                           float* __restrict__ y_b, int m, int in_f) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.y;
+  const int g_n = blockIdx.x * 4 + warp;
+  if (row >= m || g_n >= out_a + out_b) return;
+  const bool is_b = (g_n >= out_a);
+  const int n = is_b ? (g_n - out_a) : g_n;
+  const float* xp = x + static_cast<std::size_t>(row) * in_f;
+  const float acc = warp_sum(elastic_row_partial_dot<FMT>(
+      is_b ? codes_b : codes_a, is_b ? scales_b : scales_a, is_b ? factor_b : factor_a, xp, n, in_f, lane));
+  if (lane == 0) {
+    if (is_b) y_b[static_cast<std::size_t>(row) * out_b + n] = acc;
+    else y_a[static_cast<std::size_t>(row) * out_a + n] = acc;
+  }
+}
+
 // ============================================================================
 // BF16 Conversion, Dequant-to-BF16, and Grouped-Expert Tiled Elastic MoE
 // ============================================================================
@@ -1951,6 +2014,177 @@ __global__ void gdn_conv1d_silu_prefill_kernel(const float* __restrict__ x_seq, 
   }
 }
 
+// Zero-copy dil-stream dilated PLE conv1d ring kernels (decode m==1 touches ONLY 1 stream & writes 1 row instead of 9).
+__global__ void ple_conv_residual_ring_step_kernel(const float* __restrict__ hidden_in,
+                                                   const float* __restrict__ gated, const float* __restrict__ normed,
+                                                   const float* __restrict__ w_conv1d,
+                                                   float* __restrict__ conv_ring, float* __restrict__ hidden_out,
+                                                   int hc_dim, int kern, int dil, std::int64_t ring_pos) {
+  const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ch >= hc_dim) return;
+  const int ring_len = kern - 1;
+  const float* wc = w_conv1d + static_cast<std::size_t>(ch) * kern;
+  const float cur_x = normed[ch];
+  float acc = 0.0f;
+  if (ring_len > 0 && dil > 0) {
+    const int s = static_cast<int>(ring_pos % dil);
+    const std::int64_t u = ring_pos / dil;
+    const int base_slot = static_cast<int>(u % ring_len);
+    const int stream_base = s * ring_len;
+    for (int k = 0; k < ring_len; ++k) {
+      int slot = base_slot + k;
+      if (slot >= ring_len) slot -= ring_len;
+      acc += wc[k] * conv_ring[static_cast<std::size_t>(stream_base + slot) * hc_dim + ch];
+    }
+    acc += wc[ring_len] * cur_x;
+    conv_ring[static_cast<std::size_t>(stream_base + base_slot) * hc_dim + ch] = cur_x;
+  } else {
+    acc = wc[0] * cur_x;
+  }
+  hidden_out[ch] = hidden_in[ch] + gated[ch] + dev_silu(acc);
+}
+
+__global__ void ple_conv_residual_ring_prefill_2d_kernel(const float* __restrict__ hidden_in,
+                                                         const float* __restrict__ gated,
+                                                         const float* __restrict__ normed,
+                                                         const float* __restrict__ w_conv1d,
+                                                         const float* __restrict__ conv_ring_in,
+                                                         float* __restrict__ hidden_out, int m, int hc_dim, int kern,
+                                                         int dil, std::int64_t ring_pos) {
+  constexpr int kTileT = 16;
+  const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+  if (ch >= hc_dim || m <= 0) return;
+  const int ring_len = kern - 1;
+  const float* wc = w_conv1d + static_cast<std::size_t>(ch) * kern;
+  const int stride_t = static_cast<int>(gridDim.y) * kTileT;
+  for (int t0 = static_cast<int>(blockIdx.y) * kTileT; t0 < m; t0 += stride_t) {
+    const int t_end = min(m, t0 + kTileT);
+    for (int t = t0; t < t_end; ++t) {
+      const std::int64_t T = ring_pos + t;
+      float acc = 0.0f;
+      for (int k = 0; k < kern; ++k) {
+        const std::int64_t T_k = T - static_cast<std::int64_t>(kern - 1 - k) * dil;
+        float xval = 0.0f;
+        if (T_k >= ring_pos) {
+          xval = normed[static_cast<std::size_t>(T_k - ring_pos) * hc_dim + ch];
+        } else if (T_k >= 0 && ring_len > 0 && dil > 0) {
+          const int s = static_cast<int>(T_k % dil);
+          const int slot = static_cast<int>((T_k / dil) % ring_len);
+          xval = conv_ring_in[static_cast<std::size_t>(s * ring_len + slot) * hc_dim + ch];
+        }
+        acc += wc[k] * xval;
+      }
+      const std::size_t off = static_cast<std::size_t>(t) * hc_dim + ch;
+      hidden_out[off] = hidden_in[off] + gated[off] + dev_silu(acc);
+    }
+  }
+}
+
+__global__ void ple_conv_residual_ring_update_kernel(const float* __restrict__ normed, float* __restrict__ conv_ring,
+                                                     int m, int hc_dim, int kern, int dil, std::int64_t ring_pos) {
+  const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+  const int ring_len = kern - 1;
+  const int hist = ring_len * dil;
+  if (ch >= hc_dim || m <= 0 || hist <= 0) return;
+  const int n_up = min(m, hist);
+  const int t_start = m - n_up;
+  for (int t = t_start; t < m; ++t) {
+    const std::int64_t T = ring_pos + t;
+    const int s = static_cast<int>(T % dil);
+    const int slot = static_cast<int>((T / dil) % ring_len);
+    conv_ring[static_cast<std::size_t>(s * ring_len + slot) * hc_dim + ch] =
+        normed[static_cast<std::size_t>(t) * hc_dim + ch];
+  }
+}
+
+// Coalesced channel-major (kern-1)-tap zero-copy GDN conv1d ring kernels.
+// Layout inside existing [kern, conv_dim] buffer:
+//   rows [0 .. kern-2] = coalesced tap rows [ring_len, conv_dim];
+//   word 0 of row (kern-1) = device-resident int ring_head in [0, ring_len).
+__global__ void gdn_conv1d_silu_ring_step_kernel(const float* __restrict__ x_in, const float* __restrict__ w_conv,
+                                                 float* __restrict__ conv_ring, float* __restrict__ out, int conv_dim,
+                                                 int kern) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_dim) return;
+  const int ring_len = kern - 1;
+  const float* w = w_conv + static_cast<std::size_t>(c) * kern;
+  const float x_cur = x_in[c];
+  float acc = 0.0f;
+  if (ring_len > 0) {
+    int* hp = reinterpret_cast<int*>(conv_ring + static_cast<std::size_t>(ring_len) * conv_dim) + c;
+    const int head = *hp;
+    for (int k = 0; k < ring_len; ++k) {
+      int slot = head + k;
+      if (slot >= ring_len) slot -= ring_len;
+      acc += conv_ring[static_cast<std::size_t>(slot) * conv_dim + c] * w[k];
+    }
+    acc += x_cur * w[ring_len];
+    conv_ring[static_cast<std::size_t>(head) * conv_dim + c] = x_cur;
+    int nh = head + 1;
+    if (nh >= ring_len) nh -= ring_len;
+    *hp = nh;
+  } else {
+    acc = x_cur * w[0];
+  }
+  out[c] = dev_silu(acc);
+}
+
+__global__ void gdn_conv1d_silu_ring_prefill_2d_kernel(const float* __restrict__ x_seq,
+                                                       const float* __restrict__ w_conv,
+                                                       const float* __restrict__ conv_ring_in,
+                                                       float* __restrict__ out_seq, int m, int conv_dim, int kern) {
+  constexpr int kTileT = 16;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= conv_dim || m <= 0) return;
+  const int ring_len = kern - 1;
+  const int head =
+      (ring_len > 0)
+          ? reinterpret_cast<const int*>(conv_ring_in + static_cast<std::size_t>(ring_len) * conv_dim)[c]
+          : 0;
+  float wreg[8]{};
+  const float* w = w_conv + static_cast<std::size_t>(c) * kern;
+  for (int k = 0; k < kern; ++k) wreg[k] = w[k];
+  const int stride_t = static_cast<int>(gridDim.y) * kTileT;
+  for (int t0 = static_cast<int>(blockIdx.y) * kTileT; t0 < m; t0 += stride_t) {
+    const int t_end = min(m, t0 + kTileT);
+    float st[8]{};
+    for (int k = 1; k < kern; ++k) {
+      const int src_t = t0 - kern + k;
+      if (src_t < 0) {
+        int slot = head + ring_len + src_t;
+        while (slot < 0) slot += ring_len;
+        while (slot >= ring_len) slot -= ring_len;
+        st[k] = conv_ring_in[static_cast<std::size_t>(slot) * conv_dim + c];
+      } else {
+        st[k] = x_seq[static_cast<std::size_t>(src_t) * conv_dim + c];
+      }
+    }
+    for (int t = t0; t < t_end; ++t) {
+      for (int k = 0; k < kern - 1; ++k) st[k] = st[k + 1];
+      st[kern - 1] = x_seq[static_cast<std::size_t>(t) * conv_dim + c];
+      float acc = 0.0f;
+      for (int k = 0; k < kern; ++k) acc += st[k] * wreg[k];
+      out_seq[static_cast<std::size_t>(t) * conv_dim + c] = dev_silu(acc);
+    }
+  }
+}
+
+__global__ void gdn_conv1d_silu_ring_update_kernel(const float* __restrict__ x_seq, float* __restrict__ conv_ring,
+                                                   int m, int conv_dim, int kern) {
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int ring_len = kern - 1;
+  if (c >= conv_dim || m <= 0 || ring_len <= 0) return;
+  int* hp = reinterpret_cast<int*>(conv_ring + static_cast<std::size_t>(ring_len) * conv_dim) + c;
+  const int head = *hp;
+  const int n_up = min(m, ring_len);
+  const int t_start = m - n_up;
+  for (int t = t_start; t < m; ++t) {
+    const int slot = (head + t) % ring_len;
+    conv_ring[static_cast<std::size_t>(slot) * conv_dim + c] = x_seq[static_cast<std::size_t>(t) * conv_dim + c];
+  }
+  *hp = (head + m) % ring_len;
+}
+
 __global__ void gdn_l2_norm_heads_prefill_kernel(float* __restrict__ conv_tmp, int m, int conv_dim, int num_qk_heads,
                                                  int head_dim, float eps) {
   const int h = blockIdx.x;
@@ -2384,6 +2618,44 @@ __global__ void qsa_prep_k_blocks_kernel(const CacheT* __restrict__ idx_k_cache,
                                       ? slot_rope_pos[static_cast<std::size_t>(b) * compress_ratio]
                                       : (base_rope_delta + static_cast<std::int64_t>(b) * compress_ratio);
 
+  float kss_local = 0.0f;
+  for (int d = threadIdx.x; d < idx_dim; d += blockDim.x) {
+    float kp = 0.0f;
+    for (int off = 0; off < compress_ratio; ++off) {
+      kp += load_cache_f32(idx_k_cache[static_cast<std::size_t>(b * compress_ratio + off) * idx_dim + d]);
+    }
+    kp /= static_cast<float>(compress_ratio);
+    k_rot[d] = kp;
+    kss_local += kp * kp;
+  }
+  const float kss = block_sum_256(kss_local);
+  const float kinv = rsqrtf(kss / static_cast<float>(idx_dim) + rms_eps);
+  for (int d = threadIdx.x; d < idx_dim; d += blockDim.x) {
+    k_rot[d] = k_rot[d] * kinv * idx_k_norm[d];
+  }
+  __syncthreads();
+  for (int j = threadIdx.x; j < (rotary_dim >> 1); j += blockDim.x) {
+    apply_rope_neox_elem(k_rot, rotary_dim, k_rope_pos, rope_theta, j);
+  }
+  __syncthreads();
+  float* dst = k_blocks_rot + static_cast<std::size_t>(b) * idx_dim;
+  for (int d = threadIdx.x; d < idx_dim; d += blockDim.x) {
+    dst[d] = k_rot[d];
+  }
+}
+
+template <typename CacheT>
+__global__ void qsa_prep_k_blocks_range_kernel(const CacheT* __restrict__ idx_k_cache,
+                                               const float* __restrict__ idx_k_norm, float rms_eps, float rope_theta,
+                                               int rotary_dim, int idx_dim, int compress_ratio,
+                                               std::int64_t base_rope_delta, int start_block, int n_new_blocks,
+                                               float* __restrict__ k_blocks_rot) {
+  const int bi = blockIdx.x;
+  if (bi >= n_new_blocks) return;
+  const int b = start_block + bi;
+  extern __shared__ float k_rot[];  // [idx_dim]
+
+  const std::int64_t k_rope_pos = base_rope_delta + static_cast<std::int64_t>(b) * compress_ratio;
   float kss_local = 0.0f;
   for (int d = threadIdx.x; d < idx_dim; d += blockDim.x) {
     float kp = 0.0f;
@@ -2879,6 +3151,348 @@ inline void lt_check(cublasStatus_t s, const char* what) {
   }
 }
 
+static_assert(kQsaDecodePartStride >= 258 && (kQsaDecodePartStride % 4) == 0,
+              "kQsaDecodePartStride must fit 256 dims + (m, l) with 16-byte alignment");
+
+template <typename CacheT>
+__global__ void full_attn_gqa_decode_splitk_hd256_kernel(const float* __restrict__ q_all,
+                                                         const CacheT* __restrict__ k_cache,
+                                                         const CacheT* __restrict__ v_cache,
+                                                         const std::int32_t* __restrict__ sel_pos, int n_sel,
+                                                         int num_heads, int num_kv_heads,
+                                                         float* __restrict__ split_scratch) {
+  const int h = blockIdx.x;
+  const int sp = blockIdx.y;
+  const int lane = threadIdx.x & 31;
+  if (h >= num_heads || sp >= kQsaDecodeSplits) return;
+
+  constexpr int kHd = 256;
+  float* part = split_scratch +
+                (static_cast<std::size_t>(h) * kQsaDecodeSplits + sp) * static_cast<std::size_t>(kQsaDecodePartStride);
+  const int chunk = (n_sel + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
+  const int i0 = sp * chunk;
+  const int i1 = min(n_sel, i0 + chunk);
+  if (i0 >= i1) {
+    if (lane == 0) {
+      part[256] = -1e38f;
+      part[257] = 0.0f;
+    }
+    return;
+  }
+
+  const int kvh = h / (num_heads / num_kv_heads);
+  const std::size_t kv_stride = static_cast<std::size_t>(num_kv_heads) * kHd;
+  const std::size_t kv_head_off = static_cast<std::size_t>(kvh) * kHd + static_cast<std::size_t>(lane * 8);
+  const float* qh = q_all + static_cast<std::size_t>(h) * kHd + static_cast<std::size_t>(lane * 8);
+  const auto* qh4 = reinterpret_cast<const float4*>(qh);
+  const float4 q0 = qh4[0];
+  const float4 q1 = qh4[1];
+  const float scale = 0.0625f;
+
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
+  float o[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+  for (int idx = i0; idx < i1; ++idx) {
+    const int p = sel_pos ? sel_pos[idx] : idx;
+    const std::size_t base = static_cast<std::size_t>(p) * kv_stride + kv_head_off;
+    float kv[8], vv[8];
+    if constexpr (std::is_same_v<CacheT, __nv_bfloat16>) {
+      const uint4 kp = *reinterpret_cast<const uint4*>(k_cache + base);
+      const uint4 vp = *reinterpret_cast<const uint4*>(v_cache + base);
+      kv[0] = dev_bf16_to_f32(static_cast<std::uint16_t>(kp.x & 0xffffu));
+      kv[1] = dev_bf16_to_f32(static_cast<std::uint16_t>(kp.x >> 16));
+      kv[2] = dev_bf16_to_f32(static_cast<std::uint16_t>(kp.y & 0xffffu));
+      kv[3] = dev_bf16_to_f32(static_cast<std::uint16_t>(kp.y >> 16));
+      kv[4] = dev_bf16_to_f32(static_cast<std::uint16_t>(kp.z & 0xffffu));
+      kv[5] = dev_bf16_to_f32(static_cast<std::uint16_t>(kp.z >> 16));
+      kv[6] = dev_bf16_to_f32(static_cast<std::uint16_t>(kp.w & 0xffffu));
+      kv[7] = dev_bf16_to_f32(static_cast<std::uint16_t>(kp.w >> 16));
+      vv[0] = dev_bf16_to_f32(static_cast<std::uint16_t>(vp.x & 0xffffu));
+      vv[1] = dev_bf16_to_f32(static_cast<std::uint16_t>(vp.x >> 16));
+      vv[2] = dev_bf16_to_f32(static_cast<std::uint16_t>(vp.y & 0xffffu));
+      vv[3] = dev_bf16_to_f32(static_cast<std::uint16_t>(vp.y >> 16));
+      vv[4] = dev_bf16_to_f32(static_cast<std::uint16_t>(vp.z & 0xffffu));
+      vv[5] = dev_bf16_to_f32(static_cast<std::uint16_t>(vp.z >> 16));
+      vv[6] = dev_bf16_to_f32(static_cast<std::uint16_t>(vp.w & 0xffffu));
+      vv[7] = dev_bf16_to_f32(static_cast<std::uint16_t>(vp.w >> 16));
+    } else {
+      const auto* kp4 = reinterpret_cast<const float4*>(k_cache + base);
+      const auto* vp4 = reinterpret_cast<const float4*>(v_cache + base);
+      const float4 k0 = kp4[0], k1 = kp4[1];
+      const float4 v0 = vp4[0], v1 = vp4[1];
+      kv[0] = k0.x; kv[1] = k0.y; kv[2] = k0.z; kv[3] = k0.w;
+      kv[4] = k1.x; kv[5] = k1.y; kv[6] = k1.z; kv[7] = k1.w;
+      vv[0] = v0.x; vv[1] = v0.y; vv[2] = v0.z; vv[3] = v0.w;
+      vv[4] = v1.x; vv[5] = v1.y; vv[6] = v1.z; vv[7] = v1.w;
+    }
+    const float local_dot = q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] + q1.x * kv[4] + q1.y * kv[5] +
+                            q1.z * kv[6] + q1.w * kv[7];
+    const float dot = __shfl_sync(0xffffffffu, warp_sum(local_dot), 0) * scale;
+    const float new_m = fmaxf(m_max, dot);
+    const float exp_old = expf(m_max - new_m);
+    const float exp_cur = expf(dot - new_m);
+    l_sum = l_sum * exp_old + exp_cur;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = o[i] * exp_old + exp_cur * vv[i];
+    m_max = new_m;
+  }
+
+  auto* p4 = reinterpret_cast<float4*>(part + lane * 8);
+  p4[0] = make_float4(o[0], o[1], o[2], o[3]);
+  p4[1] = make_float4(o[4], o[5], o[6], o[7]);
+  if (lane == 0) {
+    part[256] = m_max;
+    part[257] = l_sum;
+  }
+}
+
+__global__ void full_attn_gqa_splitk_combine_hd256_kernel(const float* __restrict__ split_scratch,
+                                                          const float* __restrict__ gate_all, int num_heads,
+                                                          float* __restrict__ out_attn) {
+  const int h = blockIdx.x;
+  const int d = threadIdx.x;
+  if (h >= num_heads || d >= 256) return;
+  const float* h_base =
+      split_scratch + static_cast<std::size_t>(h) * kQsaDecodeSplits * static_cast<std::size_t>(kQsaDecodePartStride);
+  float m_global = -1e38f;
+  for (int sp = 0; sp < kQsaDecodeSplits; ++sp) {
+    const float l_s = h_base[sp * kQsaDecodePartStride + 257];
+    if (l_s > 0.0f) m_global = fmaxf(m_global, h_base[sp * kQsaDecodePartStride + 256]);
+  }
+  float l_tot = 0.0f;
+  float o_tot = 0.0f;
+  for (int sp = 0; sp < kQsaDecodeSplits; ++sp) {
+    const float l_s = h_base[sp * kQsaDecodePartStride + 257];
+    if (l_s > 0.0f) {
+      const float w = expf(h_base[sp * kQsaDecodePartStride + 256] - m_global);
+      l_tot += l_s * w;
+      o_tot += h_base[sp * kQsaDecodePartStride + d] * w;
+    }
+  }
+  const float g = gate_all[static_cast<std::size_t>(h) * 256u + d];
+  out_attn[static_cast<std::size_t>(h) * 256u + d] = (o_tot / fmaxf(l_tot, 1e-12f)) * dev_sigmoid(g);
+}
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+  return v;
+}
+
+__device__ __forceinline__ void pack_q4_0_warp(float val, std::uint8_t* dst_blk, int lane) {
+  const float amax = warp_max_f32(fabsf(val));
+  const float d = amax * (1.0f / 7.0f);
+  const std::uint16_t d_u16 = dev_f32_to_fp16_u16(d);
+  const float d_q = __half2float(__ushort_as_half(d_u16));
+  const float inv_d = (d_q > 0.0f) ? (1.0f / d_q) : 0.0f;
+  int q = __float2int_rn(val * inv_d);
+  if (q < -8) q = -8;
+  if (q > 7) q = 7;
+  const unsigned int q_u = static_cast<unsigned int>(q + 8);
+  const unsigned int q_hi = __shfl_down_sync(0xffffffffu, q_u, 1);
+  if (lane == 0) {
+    dst_blk[0] = static_cast<std::uint8_t>(d_u16 & 0xffu);
+    dst_blk[1] = static_cast<std::uint8_t>(d_u16 >> 8);
+  }
+  if ((lane & 1) == 0) {
+    dst_blk[2 + (lane >> 1)] = static_cast<std::uint8_t>(q_u | (q_hi << 4));
+  }
+}
+
+__global__ void full_attn_prep_kv_q4_batched_kernel(const float* __restrict__ k_raw, const float* __restrict__ v_raw,
+                                                    const float* __restrict__ k_norm_w, float rms_eps, float rope_theta,
+                                                    int num_kv_heads, int head_dim, int rotary_dim, int m,
+                                                    int pos_offset, std::int64_t rope_pos_offset,
+                                                    std::uint8_t* __restrict__ k_cache_q4,
+                                                    std::uint8_t* __restrict__ v_cache_q4) {
+  const int kvh = blockIdx.x;
+  const int t = blockIdx.y;
+  if (kvh >= num_kv_heads || t >= m) return;
+  extern __shared__ float smem[];  // [2 * head_dim]
+  float* sk = smem;
+  float* sv = smem + head_dim;
+
+  const std::size_t kv_stride = static_cast<std::size_t>(num_kv_heads) * head_dim;
+  const float* ksrc = k_raw + static_cast<std::size_t>(t) * kv_stride + static_cast<std::size_t>(kvh) * head_dim;
+  const float* vsrc = v_raw + static_cast<std::size_t>(t) * kv_stride + static_cast<std::size_t>(kvh) * head_dim;
+
+  float ss_local = 0.0f;
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    const float kv = ksrc[d];
+    sk[d] = kv;
+    sv[d] = vsrc[d];
+    ss_local += kv * kv;
+  }
+  const float ss = block_sum_256(ss_local);
+  const float inv = rsqrtf(ss / static_cast<float>(head_dim) + rms_eps);
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    sk[d] = sk[d] * inv * k_norm_w[d];
+  }
+  __syncthreads();
+  const std::int64_t eff_rope_pos =
+      (rope_pos_offset >= 0 ? rope_pos_offset : static_cast<std::int64_t>(pos_offset)) + t;
+  for (int j = threadIdx.x; j < (rotary_dim >> 1); j += blockDim.x) {
+    apply_rope_neox_elem(sk, rotary_dim, eff_rope_pos, rope_theta, j);
+  }
+  __syncthreads();
+
+  const std::size_t head_bytes = (static_cast<std::size_t>(head_dim) / 32u) * 18u;
+  const std::size_t row_bytes = static_cast<std::size_t>(num_kv_heads) * head_bytes;
+  const std::size_t slot = static_cast<std::size_t>(pos_offset + t);
+  std::uint8_t* kdst = k_cache_q4 + slot * row_bytes + static_cast<std::size_t>(kvh) * head_bytes;
+  std::uint8_t* vdst = v_cache_q4 + slot * row_bytes + static_cast<std::size_t>(kvh) * head_bytes;
+
+  const int n_blks = head_dim >> 5;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int warps = blockDim.x >> 5;
+  for (int b = warp; b < n_blks; b += warps) {
+    pack_q4_0_warp(sk[b * 32 + lane], kdst + static_cast<std::size_t>(b) * 18u, lane);
+    pack_q4_0_warp(sv[b * 32 + lane], vdst + static_cast<std::size_t>(b) * 18u, lane);
+  }
+}
+
+__device__ __forceinline__ void unpack_q4_8_lane(const std::uint8_t* __restrict__ head_q4, int lane, float out[8]) {
+  const int blk = lane >> 2;
+  const int sub = lane & 3;
+  const std::uint8_t* bp = head_q4 + static_cast<std::size_t>(blk) * 18u;
+  const float d = __half2float(__ushort_as_half(dev_le16(bp)));
+  const std::uint32_t packed = dev_le32(bp + 2 + sub * 4);
+  out[0] = (static_cast<float>(static_cast<int>(packed & 0x0fu) - 8)) * d;
+  out[1] = (static_cast<float>(static_cast<int>((packed >> 4) & 0x0fu) - 8)) * d;
+  out[2] = (static_cast<float>(static_cast<int>((packed >> 8) & 0x0fu) - 8)) * d;
+  out[3] = (static_cast<float>(static_cast<int>((packed >> 12) & 0x0fu) - 8)) * d;
+  out[4] = (static_cast<float>(static_cast<int>((packed >> 16) & 0x0fu) - 8)) * d;
+  out[5] = (static_cast<float>(static_cast<int>((packed >> 20) & 0x0fu) - 8)) * d;
+  out[6] = (static_cast<float>(static_cast<int>((packed >> 24) & 0x0fu) - 8)) * d;
+  out[7] = (static_cast<float>(static_cast<int>((packed >> 28) & 0x0fu) - 8)) * d;
+}
+
+__global__ void full_attn_gqa_q4_decode_splitk_hd256_kernel(const float* __restrict__ q_all,
+                                                            const std::uint8_t* __restrict__ k_cache_q4,
+                                                            const std::uint8_t* __restrict__ v_cache_q4,
+                                                            const std::int32_t* __restrict__ sel_pos, int n_sel,
+                                                            int num_heads, int num_kv_heads,
+                                                            float* __restrict__ split_scratch) {
+  const int h = blockIdx.x;
+  const int sp = blockIdx.y;
+  const int lane = threadIdx.x & 31;
+  if (h >= num_heads || sp >= kQsaDecodeSplits) return;
+
+  constexpr int kHd = 256;
+  constexpr std::size_t kHeadBytes = (kHd / 32) * 18u;
+  float* part = split_scratch +
+                (static_cast<std::size_t>(h) * kQsaDecodeSplits + sp) * static_cast<std::size_t>(kQsaDecodePartStride);
+  const int chunk = (n_sel + kQsaDecodeSplits - 1) / kQsaDecodeSplits;
+  const int i0 = sp * chunk;
+  const int i1 = min(n_sel, i0 + chunk);
+  if (i0 >= i1) {
+    if (lane == 0) {
+      part[256] = -1e38f;
+      part[257] = 0.0f;
+    }
+    return;
+  }
+
+  const int kvh = h / (num_heads / num_kv_heads);
+  const std::size_t row_bytes = static_cast<std::size_t>(num_kv_heads) * kHeadBytes;
+  const std::size_t head_off = static_cast<std::size_t>(kvh) * kHeadBytes;
+  const auto* qh4 = reinterpret_cast<const float4*>(q_all + static_cast<std::size_t>(h) * kHd + lane * 8);
+  const float4 q0 = qh4[0];
+  const float4 q1 = qh4[1];
+  const float scale = 0.0625f;
+
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
+  float o[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+  for (int idx = i0; idx < i1; ++idx) {
+    const int p = sel_pos ? sel_pos[idx] : idx;
+    const std::size_t off = static_cast<std::size_t>(p) * row_bytes + head_off;
+    float kv[8], vv[8];
+    unpack_q4_8_lane(k_cache_q4 + off, lane, kv);
+    unpack_q4_8_lane(v_cache_q4 + off, lane, vv);
+    const float local_dot = q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] + q1.x * kv[4] + q1.y * kv[5] +
+                            q1.z * kv[6] + q1.w * kv[7];
+    const float dot = __shfl_sync(0xffffffffu, warp_sum(local_dot), 0) * scale;
+    const float new_m = fmaxf(m_max, dot);
+    const float exp_old = expf(m_max - new_m);
+    const float exp_cur = expf(dot - new_m);
+    l_sum = l_sum * exp_old + exp_cur;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = o[i] * exp_old + exp_cur * vv[i];
+    m_max = new_m;
+  }
+
+  auto* p4 = reinterpret_cast<float4*>(part + lane * 8);
+  p4[0] = make_float4(o[0], o[1], o[2], o[3]);
+  p4[1] = make_float4(o[4], o[5], o[6], o[7]);
+  if (lane == 0) {
+    part[256] = m_max;
+    part[257] = l_sum;
+  }
+}
+
+__global__ void full_attn_gqa_q4_prefill_hd256_kernel(const float* __restrict__ q_all,
+                                                      const float* __restrict__ gate_all,
+                                                      const std::uint8_t* __restrict__ k_cache_q4,
+                                                      const std::uint8_t* __restrict__ v_cache_q4,
+                                                      const std::int32_t* __restrict__ sel_pos_table, int sel_stride,
+                                                      int sparse_width, int m, int pos_offset, int num_heads,
+                                                      int num_kv_heads, float* __restrict__ out_attn) {
+  const int warps_per_block = blockDim.x >> 5;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int h = blockIdx.x * warps_per_block + warp;
+  const int t = blockIdx.y;
+  if (h >= num_heads || t >= m) return;
+
+  constexpr int kHd = 256;
+  constexpr std::size_t kHeadBytes = (kHd / 32) * 18u;
+  const int kvh = h / (num_heads / num_kv_heads);
+  const std::size_t row_bytes = static_cast<std::size_t>(num_kv_heads) * kHeadBytes;
+  const std::size_t head_off = static_cast<std::size_t>(kvh) * kHeadBytes;
+  const std::size_t q_head_idx = static_cast<std::size_t>(t) * num_heads + h;
+  const auto* qh4 = reinterpret_cast<const float4*>(q_all + q_head_idx * kHd + lane * 8);
+  const auto* gh4 = reinterpret_cast<const float4*>(gate_all + q_head_idx * kHd + lane * 8);
+  const float4 q0 = qh4[0], q1 = qh4[1];
+  const float scale = 0.0625f;
+
+  const int pos_t = pos_offset + t;
+  const bool is_sparse = (sel_pos_table != nullptr && sparse_width > 0 && (pos_t + 1) > sparse_width);
+  const int n_sel = is_sparse ? sparse_width : (pos_t + 1);
+  const std::int32_t* sel_pos = is_sparse ? (sel_pos_table + static_cast<std::size_t>(t) * sel_stride) : nullptr;
+
+  float m_max = -1e30f;
+  float l_sum = 0.0f;
+  float o[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (int idx = 0; idx < n_sel; ++idx) {
+    const int p = sel_pos ? sel_pos[idx] : idx;
+    const std::size_t off = static_cast<std::size_t>(p) * row_bytes + head_off;
+    float kv[8], vv[8];
+    unpack_q4_8_lane(k_cache_q4 + off, lane, kv);
+    unpack_q4_8_lane(v_cache_q4 + off, lane, vv);
+    const float local_dot = q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] + q1.x * kv[4] + q1.y * kv[5] +
+                            q1.z * kv[6] + q1.w * kv[7];
+    const float dot = __shfl_sync(0xffffffffu, warp_sum(local_dot), 0) * scale;
+    const float new_m = fmaxf(m_max, dot);
+    const float exp_old = expf(m_max - new_m);
+    const float exp_cur = expf(dot - new_m);
+    l_sum = l_sum * exp_old + exp_cur;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) o[i] = o[i] * exp_old + exp_cur * vv[i];
+    m_max = new_m;
+  }
+  const float inv_l = 1.0f / fmaxf(l_sum, 1e-12f);
+  const float4 g0 = gh4[0], g1 = gh4[1];
+  auto* out4 = reinterpret_cast<float4*>(out_attn + q_head_idx * kHd + lane * 8);
+  out4[0] = make_float4(o[0] * inv_l * dev_sigmoid(g0.x), o[1] * inv_l * dev_sigmoid(g0.y),
+                        o[2] * inv_l * dev_sigmoid(g0.z), o[3] * inv_l * dev_sigmoid(g0.w));
+  out4[1] = make_float4(o[4] * inv_l * dev_sigmoid(g1.x), o[5] * inv_l * dev_sigmoid(g1.y),
+                        o[6] * inv_l * dev_sigmoid(g1.z), o[7] * inv_l * dev_sigmoid(g1.w));
+}
+
 template <typename CacheT>
 void qsa_indexer_append_and_score_impl(const float* q_idx_raw, const float* k_idx_raw, const float* idx_q_norm,
                                        const float* idx_k_norm, float rms_eps, float rope_theta, int rotary_dim,
@@ -2974,6 +3588,91 @@ void qsa_indexer_prefill_select_impl(const float* q_idx_raw, const float* k_idx_
 }
 
 template <typename CacheT>
+void qsa_indexer_pooled_prefill_select_impl(const float* q_idx_raw, const float* k_idx_raw, const float* idx_q_norm,
+                                            const float* idx_k_norm, float rms_eps, float rope_theta, int rotary_dim,
+                                            int idx_heads, int idx_dim, int compress_ratio, int top_k_budget, int m,
+                                            int pos_offset, CacheT* idx_k_cache, float* idx_k_pooled_cache,
+                                            int* pooled_valid_blocks_inout, float* block_scores_scratch,
+                                            std::int32_t* selected_positions_out, int sel_stride, cudaStream_t stream,
+                                            std::int64_t rope_pos_offset, const std::int64_t* slot_rope_pos_dev,
+                                            float* qsa_work_scratch, std::size_t qsa_work_floats) {
+  if (m <= 0) return;
+  const std::int64_t eff_rope_pos_0 =
+      (rope_pos_offset >= 0 ? rope_pos_offset : static_cast<std::int64_t>(pos_offset));
+  const std::int64_t base_rope_delta = eff_rope_pos_0 - static_cast<std::int64_t>(pos_offset);
+  const bool can_pool = (idx_k_pooled_cache != nullptr && pooled_valid_blocks_inout != nullptr &&
+                         slot_rope_pos_dev == nullptr && base_rope_delta == 0 && compress_ratio > 0);
+  if (!can_pool) {
+    if (pooled_valid_blocks_inout != nullptr) *pooled_valid_blocks_inout = 0;
+    qsa_indexer_prefill_select_impl<CacheT>(q_idx_raw, k_idx_raw, idx_q_norm, idx_k_norm, rms_eps, rope_theta,
+                                            rotary_dim, idx_heads, idx_dim, compress_ratio, top_k_budget, m, pos_offset,
+                                            idx_k_cache, block_scores_scratch, selected_positions_out, sel_stride,
+                                            stream, rope_pos_offset, slot_rope_pos_dev, qsa_work_scratch,
+                                            qsa_work_floats);
+    return;
+  }
+
+  const dim3 app_grid((idx_dim + 255) / 256, m);
+  qsa_append_k_batched_kernel<CacheT><<<app_grid, 256, 0, stream>>>(k_idx_raw, idx_k_cache, m, idx_dim, pos_offset);
+
+  const int n_blocks_max = (pos_offset + m) / compress_ratio;
+  int valid = *pooled_valid_blocks_inout;
+  const int max_reusable = pos_offset / compress_ratio;
+  if (valid < 0) valid = 0;
+  if (valid > max_reusable) valid = max_reusable;
+  *pooled_valid_blocks_inout = valid;
+  const std::size_t prep_smem = static_cast<std::size_t>(idx_dim) * sizeof(float);
+  if (n_blocks_max > valid) {
+    qsa_prep_k_blocks_range_kernel<CacheT><<<n_blocks_max - valid, 128, prep_smem, stream>>>(
+        idx_k_cache, idx_k_norm, rms_eps, rope_theta, rotary_dim, idx_dim, compress_ratio, base_rope_delta, valid,
+        n_blocks_max - valid, idx_k_pooled_cache);
+    *pooled_valid_blocks_inout = n_blocks_max;
+  }
+
+  if (top_k_budget > 0 && selected_positions_out != nullptr && sel_stride > 0) {
+    const int sparse_width = top_k_budget + compress_ratio - 1;
+    if (pos_offset + m > sparse_width && n_blocks_max > 0) {
+      if (q_idx_raw == nullptr) {
+        throw std::invalid_argument("qsa_indexer_pooled_prefill_select: q_idx_raw required above sparse_width");
+      }
+      const std::size_t q_elems = align4_floats(static_cast<std::size_t>(m) * static_cast<std::size_t>(idx_heads) *
+                                                static_cast<std::size_t>(idx_dim));
+      const std::size_t scores_elems =
+          align4_floats(static_cast<std::size_t>(m) * static_cast<std::size_t>(n_blocks_max));
+      if (qsa_work_scratch != nullptr && qsa_work_floats >= q_elems + scores_elems) {
+        float* q_rot = qsa_work_scratch;
+        float* scores_2d = q_rot + q_elems;
+        qsa_prep_q_batched_kernel<<<dim3(idx_heads, m), 128, prep_smem, stream>>>(
+            q_idx_raw, idx_q_norm, rms_eps, rope_theta, rotary_dim, idx_heads, idx_dim, m, pos_offset, sparse_width,
+            eff_rope_pos_0, q_rot);
+        qsa_score_blocks_batched_kernel<<<dim3((n_blocks_max + 3) / 4, m), 128, 0, stream>>>(
+            q_rot, idx_k_pooled_cache, idx_heads, idx_dim, compress_ratio, m, pos_offset, sparse_width, n_blocks_max,
+            scores_2d);
+        qsa_select_top_k_batched_kernel<<<m, 256, 0, stream>>>(scores_2d, n_blocks_max, compress_ratio, m, pos_offset,
+                                                               sparse_width, selected_positions_out, sel_stride);
+      } else if (block_scores_scratch != nullptr) {
+        const std::size_t q_tok_stride = static_cast<std::size_t>(idx_heads) * idx_dim;
+        const std::size_t smem = static_cast<std::size_t>(2 * idx_dim) * sizeof(float);
+        for (int t = 0; t < m; ++t) {
+          const int pos_t = pos_offset + t;
+          if (pos_t + 1 <= sparse_width) continue;
+          const int n_blocks = (pos_t + 1) / compress_ratio;
+          if (n_blocks <= 0) continue;
+          qsa_score_blocks_kernel<CacheT><<<n_blocks, 256, smem, stream>>>(
+              q_idx_raw + static_cast<std::size_t>(t) * q_tok_stride, idx_q_norm, idx_k_norm, idx_k_cache, rms_eps,
+              rope_theta, rotary_dim, idx_heads, idx_dim, compress_ratio, pos_t, eff_rope_pos_0 + t, nullptr, n_blocks,
+              block_scores_scratch);
+          qsa_select_top_k_kernel<<<1, 256, 0, stream>>>(
+              block_scores_scratch, n_blocks, compress_ratio, pos_t, sparse_width,
+              selected_positions_out + static_cast<std::size_t>(t) * sel_stride);
+        }
+      }
+    }
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+template <typename CacheT>
 void full_attn_qsa_step_impl(const float* q_with_gate, const float* k_raw, const float* v_raw, const float* q_norm_w,
                              const float* k_norm_w, float rms_eps, float rope_theta, int num_heads, int num_kv_heads,
                              int head_dim, int rotary_dim, int pos, const int32_t* selected_positions, int num_selected,
@@ -3001,7 +3700,7 @@ void full_attn_qsa_prefill_impl(const float* q_with_gate, const float* k_raw, co
                                 const std::int32_t* selected_positions_table, int sel_stride, int sparse_width,
                                 CacheT* k_cache, CacheT* v_cache, float* q_scratch, float* gate_scratch,
                                 float* out_attn, cudaStream_t stream, std::int64_t rope_pos_offset,
-                                float* q_pre_rope_out) {
+                                float* q_pre_rope_out, float* split_scratch, std::size_t split_scratch_floats) {
   if (m <= 0) return;
   const int threads = select_block_threads(head_dim);
   const std::size_t kv_smem = static_cast<std::size_t>(head_dim) * sizeof(float);
@@ -3018,7 +3717,19 @@ void full_attn_qsa_prefill_impl(const float* q_with_gate, const float* k_raw, co
                         ((reinterpret_cast<std::uintptr_t>(v_cache) & 15u) == 0u) &&
                         ((reinterpret_cast<std::uintptr_t>(out_attn) & 15u) == 0u);
   if (hd256_ok) {
-    if (m >= 4) {
+    const bool is_sparse_m1 = (m == 1 && selected_positions_table != nullptr && sparse_width > 0 &&
+                               (pos_offset + 1) > sparse_width);
+    const int n_sel_m1 = is_sparse_m1 ? sparse_width : (pos_offset + 1);
+    const bool use_splitk = (m == 1 && n_sel_m1 >= 128 && split_scratch != nullptr &&
+                             split_scratch_floats >= qsa_decode_splitk_scratch_floats(num_heads) &&
+                             ((reinterpret_cast<std::uintptr_t>(split_scratch) & 15u) == 0u));
+    if (use_splitk) {
+      const std::int32_t* sel_ptr = is_sparse_m1 ? selected_positions_table : nullptr;
+      full_attn_gqa_decode_splitk_hd256_kernel<CacheT><<<dim3(num_heads, kQsaDecodeSplits), 32, 0, stream>>>(
+          q_scratch, k_cache, v_cache, sel_ptr, n_sel_m1, num_heads, num_kv_heads, split_scratch);
+      full_attn_gqa_splitk_combine_hd256_kernel<<<num_heads, 256, 0, stream>>>(split_scratch, gate_scratch, num_heads,
+                                                                               out_attn);
+    } else if (m >= 4) {
       full_attn_gqa_prefill_hd256_kernel<CacheT><<<dim3((num_heads + 3) / 4, m), 128, 0, stream>>>(
           q_scratch, gate_scratch, k_cache, v_cache, selected_positions_table, sel_stride, sparse_width, m, pos_offset,
           num_heads, num_kv_heads, out_attn);
@@ -3110,6 +3821,43 @@ void fp8_linear_f32_cuda(const std::uint8_t* w_e4m3, float weight_scale, const f
   if (m <= 0 || out_features <= 0 || in_features <= 0) return;
   const dim3 grid((out_features + 3) / 4, m);
   fp8_e4m3_linear_kernel<<<grid, 128, 0, stream>>>(w_e4m3, weight_scale, x, y, m, out_features, in_features);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_linear_pair_f32_cuda(const std::uint8_t* w_a, float scale_a, int out_a, const std::uint8_t* w_b, float scale_b,
+                              int out_b, const float* x, float* y_a, float* y_b, int m, int in_features,
+                              cudaStream_t stream) {
+  if (m <= 0 || in_features <= 0 || out_a + out_b <= 0) return;
+  const dim3 grid((out_a + out_b + 3) / 4, m);
+  fp8_e4m3_linear_pair_kernel<<<grid, 128, 0, stream>>>(w_a, scale_a, out_a, w_b, scale_b, out_b, x, y_a, y_b, m,
+                                                        in_features);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void elastic_linear_pair_f32_cuda(ElasticWeightFormat fmt, const std::uint8_t* codes_a, const std::uint8_t* scales_a,
+                                  float factor_a, int out_a, const std::uint8_t* codes_b, const std::uint8_t* scales_b,
+                                  float factor_b, int out_b, const float* x, float* y_a, float* y_b, int m,
+                                  int in_features, cudaStream_t stream) {
+  if (m <= 0 || in_features <= 0 || out_a + out_b <= 0) return;
+  const dim3 grid((out_a + out_b + 3) / 4, m);
+  constexpr int kThreads = 128;
+  switch (fmt) {
+    case ElasticWeightFormat::Nvfp4:
+      elastic_linear_pair_kernel<0><<<grid, kThreads, 0, stream>>>(codes_a, scales_a, factor_a, out_a, codes_b,
+                                                                   scales_b, factor_b, out_b, x, y_a, y_b, m,
+                                                                   in_features);
+      break;
+    case ElasticWeightFormat::Atlas3:
+      elastic_linear_pair_kernel<1><<<grid, kThreads, 0, stream>>>(codes_a, scales_a, factor_a, out_a, codes_b,
+                                                                   scales_b, factor_b, out_b, x, y_a, y_b, m,
+                                                                   in_features);
+      break;
+    case ElasticWeightFormat::Atlas2:
+      elastic_linear_pair_kernel<2><<<grid, kThreads, 0, stream>>>(codes_a, scales_a, factor_a, out_a, codes_b,
+                                                                   scales_b, factor_b, out_b, x, y_a, y_b, m,
+                                                                   in_features);
+      break;
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3437,18 +4185,61 @@ void ple_conv_residual_step_f32_cuda(const float* hidden_in, const float* gated,
                                      dil, stream);
 }
 
+void ple_conv_residual_ring_prefill_f32_cuda(const float* hidden_in, const float* gated, const float* normed,
+                                             const float* w_conv1d, float* ple_conv_ring, float* hidden_out, int m,
+                                             int hc_dim, int kern, int dil, std::int64_t ring_pos,
+                                             cudaStream_t stream) {
+  if (m <= 0 || hc_dim <= 0) return;
+  const unsigned int gx = static_cast<unsigned int>((hc_dim + 255) / 256);
+  if (m == 1) {
+    ple_conv_residual_ring_step_kernel<<<gx, 256, 0, stream>>>(hidden_in, gated, normed, w_conv1d, ple_conv_ring,
+                                                               hidden_out, hc_dim, kern, dil, ring_pos);
+  } else {
+    const unsigned int gy = std::min<unsigned int>(65535u, static_cast<unsigned int>((m + 15) / 16));
+    ple_conv_residual_ring_prefill_2d_kernel<<<dim3(gx, gy), 256, 0, stream>>>(
+        hidden_in, gated, normed, w_conv1d, ple_conv_ring, hidden_out, m, hc_dim, kern, dil, ring_pos);
+    ple_conv_residual_ring_update_kernel<<<gx, 256, 0, stream>>>(normed, ple_conv_ring, m, hc_dim, kern, dil, ring_pos);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void gdn_conv1d_silu_ring_prefill_f32_cuda(const float* qkv_mixed, const float* ssm_conv_weight, float* conv_state_ring,
+                                           float* out_seq, int m, int conv_dim, int conv_kernel, cudaStream_t stream) {
+  if (m <= 0 || conv_dim <= 0) return;
+  if (conv_kernel < 1 || conv_kernel > 8) {
+    throw std::invalid_argument("gdn_conv1d_silu_ring_prefill_f32_cuda: unsupported conv_kernel");
+  }
+  const unsigned int gx = static_cast<unsigned int>((conv_dim + 255) / 256);
+  if (m == 1) {
+    gdn_conv1d_silu_ring_step_kernel<<<gx, 256, 0, stream>>>(qkv_mixed, ssm_conv_weight, conv_state_ring, out_seq,
+                                                             conv_dim, conv_kernel);
+  } else {
+    const unsigned int gy = std::min<unsigned int>(65535u, static_cast<unsigned int>((m + 15) / 16));
+    gdn_conv1d_silu_ring_prefill_2d_kernel<<<dim3(gx, gy), 256, 0, stream>>>(qkv_mixed, ssm_conv_weight, conv_state_ring,
+                                                                            out_seq, m, conv_dim, conv_kernel);
+    gdn_conv1d_silu_ring_update_kernel<<<gx, 256, 0, stream>>>(qkv_mixed, conv_state_ring, m, conv_dim, conv_kernel);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, const float* alpha_vheads,
                                   const float* beta_raw_vheads, const float* ssm_conv_weight, const float* ssm_dt_bias,
                                   const float* ssm_a_neg, const float* ssm_norm_weight, float rms_eps, int m,
                                   int conv_kernel, int num_k_heads, int num_v_heads, int head_dim, float* conv_state,
-                                  float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream) {
+                                  float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream,
+                                  bool use_conv_ring) {
   if (m <= 0) return;
   const int k_dim_total = num_k_heads * head_dim;
   const int v_dim_total = num_v_heads * head_dim;
   const int conv_dim = 2 * k_dim_total + v_dim_total;
 
-  gdn_conv1d_silu_prefill_kernel<<<(conv_dim + 255) / 256, 256, 0, stream>>>(qkv_mixed, ssm_conv_weight, conv_state,
-                                                                             conv_tmp, m, conv_dim, conv_kernel);
+  if (use_conv_ring && conv_kernel >= 2 && conv_kernel <= 8) {
+    gdn_conv1d_silu_ring_prefill_f32_cuda(qkv_mixed, ssm_conv_weight, conv_state, conv_tmp, m, conv_dim, conv_kernel,
+                                          stream);
+  } else {
+    gdn_conv1d_silu_prefill_kernel<<<(conv_dim + 255) / 256, 256, 0, stream>>>(qkv_mixed, ssm_conv_weight, conv_state,
+                                                                               conv_tmp, m, conv_dim, conv_kernel);
+  }
   gdn_l2_norm_heads_prefill_kernel<<<dim3(2 * num_k_heads, m), 256, 0, stream>>>(conv_tmp, m, conv_dim, 2 * num_k_heads,
                                                                                  head_dim, rms_eps);
 
@@ -3606,17 +4397,50 @@ void full_attn_qsa_step_bf16_cuda(const float* q_with_gate, const float* k_raw, 
                                          k_cache, v_cache, q_scratch, gate_scratch, out_attn, stream, rope_pos);
 }
 
+void qsa_indexer_pooled_prefill_select_f32_cuda(const float* q_idx_raw, const float* k_idx_raw, const float* idx_q_norm,
+                                                const float* idx_k_norm, float rms_eps, float rope_theta,
+                                                int rotary_dim, int idx_heads, int idx_dim, int compress_ratio,
+                                                int top_k_budget, int m, int pos_offset, float* idx_k_cache,
+                                                float* idx_k_pooled_cache, int* pooled_valid_blocks_inout,
+                                                float* block_scores_scratch, std::int32_t* selected_positions_out,
+                                                int sel_stride, cudaStream_t stream, std::int64_t rope_pos_offset,
+                                                float* qsa_work_scratch, std::size_t qsa_work_floats) {
+  qsa_indexer_pooled_prefill_select_impl<float>(q_idx_raw, k_idx_raw, idx_q_norm, idx_k_norm, rms_eps, rope_theta,
+                                                rotary_dim, idx_heads, idx_dim, compress_ratio, top_k_budget, m,
+                                                pos_offset, idx_k_cache, idx_k_pooled_cache, pooled_valid_blocks_inout,
+                                                block_scores_scratch, selected_positions_out, sel_stride, stream,
+                                                rope_pos_offset, nullptr, qsa_work_scratch, qsa_work_floats);
+}
+
+void qsa_indexer_pooled_prefill_select_bf16_cuda(const float* q_idx_raw, const float* k_idx_raw,
+                                                 const float* idx_q_norm, const float* idx_k_norm, float rms_eps,
+                                                 float rope_theta, int rotary_dim, int idx_heads, int idx_dim,
+                                                 int compress_ratio, int top_k_budget, int m, int pos_offset,
+                                                 __nv_bfloat16* idx_k_cache, float* idx_k_pooled_cache,
+                                                 int* pooled_valid_blocks_inout, float* block_scores_scratch,
+                                                 std::int32_t* selected_positions_out, int sel_stride,
+                                                 cudaStream_t stream, std::int64_t rope_pos_offset,
+                                                 const std::int64_t* slot_rope_pos_dev, float* qsa_work_scratch,
+                                                 std::size_t qsa_work_floats) {
+  qsa_indexer_pooled_prefill_select_impl<__nv_bfloat16>(
+      q_idx_raw, k_idx_raw, idx_q_norm, idx_k_norm, rms_eps, rope_theta, rotary_dim, idx_heads, idx_dim, compress_ratio,
+      top_k_budget, m, pos_offset, idx_k_cache, idx_k_pooled_cache, pooled_valid_blocks_inout, block_scores_scratch,
+      selected_positions_out, sel_stride, stream, rope_pos_offset, slot_rope_pos_dev, qsa_work_scratch,
+      qsa_work_floats);
+}
+
 void full_attn_qsa_prefill_f32_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
                                     const float* q_norm_w, const float* k_norm_w, float rms_eps, float rope_theta,
                                     int num_heads, int num_kv_heads, int head_dim, int rotary_dim, int m,
                                     int pos_offset, const std::int32_t* selected_positions_table, int sel_stride,
                                     int sparse_width, float* k_cache, float* v_cache, float* q_scratch,
                                     float* gate_scratch, float* out_attn, cudaStream_t stream,
-                                    std::int64_t rope_pos_offset) {
+                                    std::int64_t rope_pos_offset, float* split_scratch,
+                                    std::size_t split_scratch_floats) {
   full_attn_qsa_prefill_impl<float>(q_with_gate, k_raw, v_raw, q_norm_w, k_norm_w, rms_eps, rope_theta, num_heads,
                                     num_kv_heads, head_dim, rotary_dim, m, pos_offset, selected_positions_table,
                                     sel_stride, sparse_width, k_cache, v_cache, q_scratch, gate_scratch, out_attn,
-                                    stream, rope_pos_offset, nullptr);
+                                    stream, rope_pos_offset, nullptr, split_scratch, split_scratch_floats);
 }
 
 void full_attn_qsa_prefill_bf16_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
@@ -3625,11 +4449,64 @@ void full_attn_qsa_prefill_bf16_cuda(const float* q_with_gate, const float* k_ra
                                      int pos_offset, const std::int32_t* selected_positions_table, int sel_stride,
                                      int sparse_width, __nv_bfloat16* k_cache, __nv_bfloat16* v_cache, float* q_scratch,
                                      float* gate_scratch, float* out_attn, cudaStream_t stream,
-                                     std::int64_t rope_pos_offset, float* q_pre_rope_out) {
+                                     std::int64_t rope_pos_offset, float* q_pre_rope_out, float* split_scratch,
+                                     std::size_t split_scratch_floats) {
   full_attn_qsa_prefill_impl<__nv_bfloat16>(q_with_gate, k_raw, v_raw, q_norm_w, k_norm_w, rms_eps, rope_theta,
                                             num_heads, num_kv_heads, head_dim, rotary_dim, m, pos_offset,
                                             selected_positions_table, sel_stride, sparse_width, k_cache, v_cache,
-                                            q_scratch, gate_scratch, out_attn, stream, rope_pos_offset, q_pre_rope_out);
+                                            q_scratch, gate_scratch, out_attn, stream, rope_pos_offset, q_pre_rope_out,
+                                            split_scratch, split_scratch_floats);
+}
+
+void full_attn_qsa_prefill_q4_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
+                                   const float* q_norm_w, const float* k_norm_w, float rms_eps, float rope_theta,
+                                   int num_heads, int num_kv_heads, int head_dim, int rotary_dim, int m, int pos_offset,
+                                   const std::int32_t* selected_positions_table, int sel_stride, int sparse_width,
+                                   std::uint8_t* k_cache_q4, std::uint8_t* v_cache_q4, float* q_scratch,
+                                   float* gate_scratch, float* out_attn, cudaStream_t stream,
+                                   std::int64_t rope_pos_offset, float* split_scratch,
+                                   std::size_t split_scratch_floats) {
+  if (m <= 0) return;
+  if (head_dim != 256 || (rotary_dim & 1) != 0 || num_kv_heads <= 0 || num_heads <= 0 ||
+      (num_heads % num_kv_heads) != 0) {
+    throw std::invalid_argument("full_attn_qsa_prefill_q4_cuda requires head_dim == 256 and valid GQA heads");
+  }
+  if (((reinterpret_cast<std::uintptr_t>(q_scratch) & 15u) != 0u) ||
+      ((reinterpret_cast<std::uintptr_t>(gate_scratch) & 15u) != 0u) ||
+      ((reinterpret_cast<std::uintptr_t>(out_attn) & 15u) != 0u)) {
+    throw std::invalid_argument("full_attn_qsa_prefill_q4_cuda requires 16-byte aligned q/gate/out buffers");
+  }
+  const int threads = 256;
+  const std::size_t kv_smem = static_cast<std::size_t>(2 * head_dim) * sizeof(float);
+  full_attn_prep_q_batched_kernel<<<dim3(num_heads, m), threads, 0, stream>>>(
+      q_with_gate, q_norm_w, rms_eps, rope_theta, num_heads, head_dim, rotary_dim, m, pos_offset, rope_pos_offset,
+      q_scratch, gate_scratch, nullptr);
+  full_attn_prep_kv_q4_batched_kernel<<<dim3(num_kv_heads, m), threads, kv_smem, stream>>>(
+      k_raw, v_raw, k_norm_w, rms_eps, rope_theta, num_kv_heads, head_dim, rotary_dim, m, pos_offset, rope_pos_offset,
+      k_cache_q4, v_cache_q4);
+
+  const bool is_sparse_m1 =
+      (m == 1 && selected_positions_table != nullptr && sparse_width > 0 && (pos_offset + 1) > sparse_width);
+  const int n_sel_m1 = is_sparse_m1 ? sparse_width : (pos_offset + 1);
+  const bool use_splitk = (m == 1 && n_sel_m1 >= 128 && split_scratch != nullptr &&
+                           split_scratch_floats >= qsa_decode_splitk_scratch_floats(num_heads) &&
+                           ((reinterpret_cast<std::uintptr_t>(split_scratch) & 15u) == 0u));
+  if (use_splitk) {
+    const std::int32_t* sel_ptr = is_sparse_m1 ? selected_positions_table : nullptr;
+    full_attn_gqa_q4_decode_splitk_hd256_kernel<<<dim3(num_heads, kQsaDecodeSplits), 32, 0, stream>>>(
+        q_scratch, k_cache_q4, v_cache_q4, sel_ptr, n_sel_m1, num_heads, num_kv_heads, split_scratch);
+    full_attn_gqa_splitk_combine_hd256_kernel<<<num_heads, 256, 0, stream>>>(split_scratch, gate_scratch, num_heads,
+                                                                             out_attn);
+  } else if (m >= 4) {
+    full_attn_gqa_q4_prefill_hd256_kernel<<<dim3((num_heads + 3) / 4, m), 128, 0, stream>>>(
+        q_scratch, gate_scratch, k_cache_q4, v_cache_q4, selected_positions_table, sel_stride, sparse_width, m,
+        pos_offset, num_heads, num_kv_heads, out_attn);
+  } else {
+    full_attn_gqa_q4_prefill_hd256_kernel<<<dim3(num_heads, m), 32, 0, stream>>>(
+        q_scratch, gate_scratch, k_cache_q4, v_cache_q4, selected_positions_table, sel_stride, sparse_width, m,
+        pos_offset, num_heads, num_kv_heads, out_attn);
+  }
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void qwen4exp_unrotate_k_bf16_to_f32_cuda(const __nv_bfloat16* k_cache, const std::int64_t* old_rope_pos_dev,
