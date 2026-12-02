@@ -56,6 +56,14 @@ std::size_t vram_used_bytes() {
   return total_b > free_b ? (total_b - free_b) : 0;
 }
 
+bool is_unified_memory_gpu() {
+  int dev = 0;
+  INGINE_TEST_CUDA(cudaGetDevice(&dev));
+  cudaDeviceProp prop{};
+  INGINE_TEST_CUDA(cudaGetDeviceProperties(&prop, dev));
+  return prop.integrated != 0;
+}
+
 std::size_t weights_storage_bytes(const Weights& w) {
   std::size_t tot = 0;
   for (const auto& b : w.storage) tot += b.bytes;
@@ -232,10 +240,13 @@ Json run_suite2_checkpoint_and_loop_bf16(const std::filesystem::path& model_dir)
   }
   const double wt_loop_delta_mib = wt_loop_mib - wt_off_mib;
   const double wt_q5k_delta_mib = wt_q5k_mib - wt_off_mib;
+  const bool unified_gpu = is_unified_memory_gpu();
   std::printf("  Exact Weights::storage tensor bytes: control=%.2f MiB, --loop-bf16=%.2f MiB (delta=%.2f MiB), --attn-requant q5_k=%.2f MiB (delta=%.2f MiB)\n",
               wt_off_mib, wt_loop_mib, wt_loop_delta_mib, wt_q5k_mib, wt_q5k_delta_mib);
   check(wt_loop_delta_mib <= -79.0 && wt_loop_delta_mib >= -83.0,
         "Suite 2a-bytes: --loop-bf16 exact Weights::storage delta within RFC v3 -81.0 +/- 2.0 MiB");
+  check(wt_q5k_delta_mib <= -190.0 && wt_q5k_delta_mib >= -197.0,
+        "Suite 2a-bytes: --attn-requant q5_k exact Weights::storage delta within RFC v3 -193.5 +/- 3.5 MiB");
 
   {
     RuntimeOptions opt = base;
@@ -261,8 +272,13 @@ Json run_suite2_checkpoint_and_loop_bf16(const std::filesystem::path& model_dir)
     std::printf("  VRAM: control=%.1f MiB, --loop-bf16=%.1f MiB (delta=%.2f MiB)\n", vram_off_mib,
                 vram_loop_bf16_mib, delta_mib);
     check(ref_loop_bf16 == ref_off, "Suite 2b: --loop-bf16 matches Control 16/16 tokens exactly");
-    check(delta_mib <= -75.0 && delta_mib >= -120.0,
-          "Suite 2b: --loop-bf16 reclaims >= 75 MiB persistent VRAM (81 MiB exact + CUDA page rounding)");
+    if (!unified_gpu) {
+      check(delta_mib <= -75.0 && delta_mib >= -120.0,
+            "Suite 2b: --loop-bf16 reclaims >= 75 MiB persistent VRAM (81 MiB exact + CUDA page rounding)");
+    } else {
+      std::printf("  INFO: unified-memory APU (MemGetInfo delta=%.2f MiB reflects shared HSA/OS pool; exact Weights::storage delta verified above)\n",
+                  delta_mib);
+    }
   }
 
   // 2c. Same-mode off -> off resume succeeds
@@ -315,8 +331,13 @@ Json run_suite2_checkpoint_and_loop_bf16(const std::filesystem::path& model_dir)
                 vram_q5k_mib, delta_mib);
     check(std::filesystem::exists(ckpt_q5k) && toks.size() == 16,
           "Suite 2e: saved real disk checkpoint under attn_requant=q5_k");
-    check(delta_mib <= -180.0 && delta_mib >= -240.0,
-          "Suite 2e: --attn-requant q5_k reclaims >= 180 MiB persistent VRAM (193.5 MiB exact + CUDA page rounding)");
+    if (!unified_gpu) {
+      check(delta_mib <= -180.0 && delta_mib >= -240.0,
+            "Suite 2e: --attn-requant q5_k reclaims >= 180 MiB persistent VRAM (193.5 MiB exact + CUDA page rounding)");
+    } else {
+      std::printf("  INFO: unified-memory APU (MemGetInfo delta=%.2f MiB reflects shared HSA/OS pool; exact Weights::storage delta verified above)\n",
+                  delta_mib);
+    }
   }
 
   // 2f. Same-mode q5_k -> q5_k resume succeeds

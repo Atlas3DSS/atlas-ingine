@@ -67,13 +67,10 @@ Bf16Gemm::Bf16Gemm(std::size_t workspace_bytes) : impl_(new Impl) {
     hipblas_check(hipblasCreate(&impl_->blas_handle), "create");
     (void)hipblasSetAtomicsMode(impl_->blas_handle, HIPBLAS_ATOMICS_NOT_ALLOWED);
 #if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-    impl_->workspace_bytes = workspace_bytes;
-    if (hipblasLtCreate(&impl_->lt_handle) == HIPBLAS_STATUS_SUCCESS) {
-      if (hipMalloc(&impl_->workspace, impl_->workspace_bytes) != hipSuccess) {
-        hipblasLtDestroy(impl_->lt_handle);
-        impl_->lt_handle = nullptr;
-        impl_->workspace = nullptr;
-      }
+    (void)workspace_bytes;
+    impl_->workspace_bytes = 0;
+    if (hipblasLtCreate(&impl_->lt_handle) != HIPBLAS_STATUS_SUCCESS) {
+      impl_->lt_handle = nullptr;
     }
 #else
     (void)workspace_bytes;
@@ -109,7 +106,7 @@ void Bf16Gemm::run(const ActT* a, int n, const ActT* w, int N, int K, ActT* c, c
   const float alpha = 1.f, beta = 0.f;
 
 #if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-  if (impl_->lt_handle != nullptr && impl_->workspace != nullptr) {
+  if (impl_->lt_handle != nullptr) {
     const auto key = std::make_tuple(n, N, K);
     auto it = impl_->plans.find(key);
     if (it == impl_->plans.end()) {
@@ -133,9 +130,10 @@ void Bf16Gemm::run(const ActT* a, int n, const ActT* w, int N, int K, ActT* c, c
       hipblasLtMatmulHeuristicResult_t result{};
       int found = 0;
       if (s == HIPBLAS_STATUS_SUCCESS) s = hipblasLtMatmulPreferenceCreate(&pref);
+      // Force zero-workspace heuristics on HIP so Tensile/hipBLASLt avoids workspace-backed Stream-K / Split-K.
+      const std::size_t ws = 0;
       if (s == HIPBLAS_STATUS_SUCCESS)
-        s = hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                  &impl_->workspace_bytes, sizeof(impl_->workspace_bytes));
+        s = hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
       if (s == HIPBLAS_STATUS_SUCCESS)
         s = hipblasLtMatmulAlgoGetHeuristic(impl_->lt_handle, p.op, p.a, p.b, p.c, p.c, pref, 1, &result, &found);
       if (pref) hipblasLtMatmulPreferenceDestroy(pref);
@@ -151,7 +149,7 @@ void Bf16Gemm::run(const ActT* a, int n, const ActT* w, int N, int K, ActT* c, c
     if (!it->second.fallback_hipblas) {
       const Impl::Plan& p = it->second;
       hipblas_check(hipblasLtMatmul(impl_->lt_handle, p.op, &alpha, w, p.a, a, p.b, &beta, c, p.c, c, p.c, &p.algo,
-                                    impl_->workspace, impl_->workspace_bytes, stream),
+                                    nullptr, 0, stream),
                     "LtMatmul");
       return;
     }

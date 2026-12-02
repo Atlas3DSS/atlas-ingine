@@ -560,7 +560,30 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
     }
   }
 
-  // ---- epilogue (or save online-softmax partials for next paged KV batch)
+  // ---- epilogue (or save online-softmax partials for Split-K / paged KV batch)
+  if constexpr (SPLIT_K) {
+    const int sp = blockIdx.z;
+    const size_t sp_base = size_t(sp) * p.T * kHeads;
+#pragma unroll
+    for (int r_i = 0; r_i < 8; ++r_i) {
+      float lr = l_g11[r_i];
+      lr += __shfl_xor_sync(0xffffffffu, lr, 1);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 2);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 4);
+      lr += __shfl_xor_sync(0xffffffffu, lr, 8);
+      const int R = R0 + warp * 16 + 2 * r_i + (lane >> 4);
+      if (R >= rows) continue;
+      const int t = R / GQA, h = g * GQA + R % GQA;
+      const size_t rh = sp_base + size_t(t) * kHeads + h;
+      if ((lane & 15) == 0) {
+        p.split_ml[rh * 2 + 0] = m_g11[r_i];
+        p.split_ml[rh * 2 + 1] = lr;
+      }
+#pragma unroll
+      for (int dt = 0; dt < D / 16; ++dt) p.split_o[rh * D + dt * 16 + (lane & 15)] = o_g11[dt][r_i];
+    }
+    return;
+  }
   if (p.partial_o && !p.partial_final) {
 #pragma unroll
     for (int r_i = 0; r_i < 8; ++r_i) {

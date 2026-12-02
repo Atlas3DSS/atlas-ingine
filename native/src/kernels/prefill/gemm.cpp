@@ -24,7 +24,7 @@ namespace ingine::kernels::prefill {
 
 namespace {
 
-constexpr std::size_t kWorkspaceBytes = 32u << 20;
+[[maybe_unused]] constexpr std::size_t kWorkspaceBytes = 32u << 20;
 
 #if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
 
@@ -84,12 +84,8 @@ Gemm::Gemm() : impl_(new Impl) {
     hipblas_check(hipblasCreate(&impl_->blas_handle), "create");
     (void)hipblasSetAtomicsMode(impl_->blas_handle, HIPBLAS_ATOMICS_NOT_ALLOWED);
 #if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-    if (hipblasLtCreate(&impl_->lt_handle) == HIPBLAS_STATUS_SUCCESS) {
-      if (hipMalloc(&impl_->workspace, kWorkspaceBytes) != hipSuccess) {
-        hipblasLtDestroy(impl_->lt_handle);
-        impl_->lt_handle = nullptr;
-        impl_->workspace = nullptr;
-      }
+    if (hipblasLtCreate(&impl_->lt_handle) != HIPBLAS_STATUS_SUCCESS) {
+      impl_->lt_handle = nullptr;
     }
 #endif
   } catch (...) {
@@ -120,7 +116,7 @@ void Gemm::run(const ActT* A, int lda, const ActT* B, int ldb, void* C, int ldc,
   const hipDataType c_type = c_fp32 ? HIP_R_32F : kHipActType;
 
 #if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-  if (impl_->lt_handle != nullptr && impl_->workspace != nullptr) {
+  if (impl_->lt_handle != nullptr) {
     const auto key = std::make_tuple(M, N, K, lda, ldb, ldc, c_fp32);
     auto it = impl_->plans.find(key);
     if (it == impl_->plans.end()) {
@@ -148,7 +144,9 @@ void Gemm::run(const ActT* A, int lda, const ActT* B, int ldb, void* C, int ldc,
       hipblasLtMatmulHeuristicResult_t result{};
       int found = 0;
       if (st == HIPBLAS_STATUS_SUCCESS) st = hipblasLtMatmulPreferenceCreate(&pref);
-      const std::size_t ws = kWorkspaceBytes;
+      // Force zero-workspace heuristics on HIP so Tensile/hipBLASLt does not pick workspace-backed
+      // Stream-K / Split-K reductions that break batch-replicate row invariance and cross-call parity.
+      const std::size_t ws = 0;
       if (st == HIPBLAS_STATUS_SUCCESS)
         st = hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
       if (st == HIPBLAS_STATUS_SUCCESS)
@@ -167,7 +165,7 @@ void Gemm::run(const ActT* A, int lda, const ActT* B, int ldb, void* C, int ldc,
     if (!it->second.fallback_hipblas) {
       const Impl::Plan& plan = it->second;
       hipblas_check(hipblasLtMatmul(impl_->lt_handle, plan.op, &alpha, B, plan.la, A, plan.lb, &beta, C, plan.lc, C,
-                                    plan.lc, &plan.algo, impl_->workspace, kWorkspaceBytes, stream),
+                                    plan.lc, &plan.algo, nullptr, 0, stream),
                     "LtMatmul");
       return;
     }

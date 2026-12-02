@@ -31,6 +31,7 @@ target_link_libraries(ingine_model PUBLIC
   ingine_persona
   ingine_model_deepseek_host
   ingine_glm5_cpu
+  ingine_qwen38_cpu
   ingine_kernels_dense
   ingine_kernels_moe
   ingine_kernels_attn

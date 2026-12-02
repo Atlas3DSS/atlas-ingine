@@ -23,6 +23,7 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace ingine::kernels::prefill {
 namespace {
@@ -66,7 +67,7 @@ struct Cfg {
   static constexpr bool VOLTA_DIRECT = VOLTA_NATIVE && (FMT == FMT_NVFP4 || FMT == FMT_MXFP8 || is_gguf_fmt(FMT));
   static constexpr bool VOLTA_COMPACT = VOLTA_NATIVE;
 #if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
-  static constexpr bool HIP_DIRECT = (FMT == FMT_NVFP4 || FMT == FMT_MXFP8);
+  static constexpr bool HIP_DIRECT = (FMT == FMT_NVFP4 || FMT == FMT_MXFP8 || is_gguf_fmt(FMT));
 #else
   static constexpr bool HIP_DIRECT = false;
 #endif
@@ -305,7 +306,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   for (int j = 0; j < C::AS_STG - 1; ++j) issue(j);
 
   const int c = lane & 3;
-  const float factor = FMT != FMT_MXFP8 ? __ldg(g.factors + e) : 1.f;
+  const float factor = (FMT != FMT_MXFP8 && !is_gguf_fmt(FMT)) ? __ldg(g.factors + e) : 1.f;
   const int mact = min((n + 15) / 16, TM / 16);  // active m16 row blocks (same for every warp)
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
   // Native RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA path: each lane owns weight row warp*16 + (lane & 15)
@@ -401,6 +402,75 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         default: mma_step_gfx11<TM / 16, TM>(acc_g11, A, lane, decode_g11); break;
       }
     }
+  } else if constexpr (!C::STAGE_W && is_gguf_fmt(FMT)) {
+    constexpr int SB = FMT == FMT_GQ5 ? 24 : 8;  // scale bytes per 64-element step (two 32-value groups)
+    const uint8_t* wrow = code_tile + int64_t(row_w) * C::CODE_ROW;
+    const uint8_t* srow = scale_tile + int64_t(row_w) * C::SCALE_ROW;
+    uint4 w0_cur, w1_cur;
+    uint2 s_cur[3];
+    auto load_step_g11 = [&](int ks, uint4& w0, uint4& w1, uint2 (&sv)[3]) {
+      w0 = __ldg(reinterpret_cast<const uint4*>(wrow + ks * 32));
+      w1 = __ldg(reinterpret_cast<const uint4*>(wrow + ks * 32 + 16));
+      const uint2* sp = reinterpret_cast<const uint2*>(srow + ks * SB);
+      sv[0] = __ldg(sp);
+      if constexpr (FMT == FMT_GQ5) sv[1] = __ldg(sp + 1), sv[2] = __ldg(sp + 2);
+    };
+    load_step_g11(0, w0_cur, w1_cur, s_cur);
+#pragma unroll 1
+    for (int ks = 0; ks < KS; ++ks) {
+      __syncthreads();
+      issue(ks + C::AS_STG - 1);
+      const uint16_t* A = reinterpret_cast<const uint16_t*>(a_smem + (ks % C::AS_STG) * C::A_BYTES);
+      uint4 w0_nxt, w1_nxt;
+      uint2 s_nxt[3];
+      if (ks + 1 < KS) load_step_g11(ks + 1, w0_nxt, w1_nxt, s_nxt);
+      auto decode_g11 = [&](int kk, std::uint32_t (&bf)[8]) {
+        const int grp = kk >> 1, base = (kk & 1) * 16;
+        const uint32_t wx = (kk == 0) ? w0_cur.x : (kk == 1) ? w0_cur.z : (kk == 2) ? w1_cur.x : w1_cur.z;
+        const uint32_t wy = (kk == 0) ? w0_cur.y : (kk == 1) ? w0_cur.w : (kk == 2) ? w1_cur.y : w1_cur.w;
+        float sc, mn = 0.f;
+        uint32_t hb = 0;
+        if constexpr (FMT == FMT_GQ5) {
+          sc = __uint_as_float(grp ? s_cur[1].y : s_cur[0].x);
+          mn = __uint_as_float(grp ? s_cur[2].x : s_cur[0].y);
+          hb = grp ? s_cur[2].y : s_cur[1].x;
+        } else {
+          sc = __uint_as_float(grp ? s_cur[0].y : s_cur[0].x);
+        }
+#pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+          const uint32_t b0 = (wx >> (8 * bi)) & 0xffu;
+          const uint32_t b1 = (wy >> (8 * bi)) & 0xffu;
+          if constexpr (FMT == FMT_GQ5) {
+            const uint32_t a0 = (b0 & 15u) | (((hb >> (base + 2 * bi)) & 1u) << 4);
+            const uint32_t a1 = (b0 >> 4) | (((hb >> (base + 2 * bi + 1)) & 1u) << 4);
+            const uint32_t a2 = (b1 & 15u) | (((hb >> (base + 8 + 2 * bi)) & 1u) << 4);
+            const uint32_t a3 = (b1 >> 4) | (((hb >> (base + 8 + 2 * bi + 1)) & 1u) << 4);
+            bf[bi] = pack_bf16x2(__fadd_rn(__fmul_rn(sc, float(a0)), mn), __fadd_rn(__fmul_rn(sc, float(a1)), mn));
+            bf[4 + bi] = pack_bf16x2(__fadd_rn(__fmul_rn(sc, float(a2)), mn), __fadd_rn(__fmul_rn(sc, float(a3)), mn));
+          } else {
+            bf[bi] = pack_bf16x2(__fmul_rn(sc, lut[b0 & 15u]), __fmul_rn(sc, lut[b0 >> 4]));
+            bf[4 + bi] = pack_bf16x2(__fmul_rn(sc, lut[b1 & 15u]), __fmul_rn(sc, lut[b1 >> 4]));
+          }
+        }
+      };
+      switch (mact) {
+        case 1: if constexpr (1 <= TM / 16) mma_step_gfx11<1, TM>(acc_g11, A, lane, decode_g11); break;
+        case 2: if constexpr (2 <= TM / 16) mma_step_gfx11<2, TM>(acc_g11, A, lane, decode_g11); break;
+        case 3: if constexpr (3 <= TM / 16) mma_step_gfx11<3, TM>(acc_g11, A, lane, decode_g11); break;
+        case 4: if constexpr (4 <= TM / 16) mma_step_gfx11<4, TM>(acc_g11, A, lane, decode_g11); break;
+        case 5: if constexpr (5 <= TM / 16) mma_step_gfx11<5, TM>(acc_g11, A, lane, decode_g11); break;
+        case 6: if constexpr (6 <= TM / 16) mma_step_gfx11<6, TM>(acc_g11, A, lane, decode_g11); break;
+        case 7: if constexpr (7 <= TM / 16) mma_step_gfx11<7, TM>(acc_g11, A, lane, decode_g11); break;
+        default: mma_step_gfx11<TM / 16, TM>(acc_g11, A, lane, decode_g11); break;
+      }
+      if (ks + 1 < KS) {
+        w0_cur = w0_nxt;
+        w1_cur = w1_nxt;
+        s_cur[0] = s_nxt[0];
+        if constexpr (FMT == FMT_GQ5) s_cur[1] = s_nxt[1], s_cur[2] = s_nxt[2];
+      }
+    }
   } else {
 #pragma unroll 1
     for (int ks = 0; ks < KS; ++ks) {
@@ -494,6 +564,14 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 
   // B fragments of step ks (k16 group kk) decoded from the staged codes of its weight chunk
   auto scales_of = [&](int ks, float (&sc)[2][4]) {
+    if constexpr (is_gguf_fmt(FMT)) {
+      (void)ks;
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) sc[nt][k] = 0.f;
+      return;
+    }
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       const int row = warp * 16 + nt * 8 + (lane >> 2);
@@ -534,6 +612,32 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
         b[kk][nt][0] = pack_bf16x2(__fmul_rn(__fmul_rn(f0.x, s), factor), __fmul_rn(__fmul_rn(f0.y, s), factor));
         b[kk][nt][1] = pack_bf16x2(__fmul_rn(__fmul_rn(f1.x, s), factor), __fmul_rn(__fmul_rn(f1.y, s), factor));
+      } else if constexpr (is_gguf_fmt(FMT)) {
+        (void)s;
+        constexpr int SB = FMT == FMT_GQ5 ? 24 : 8;
+        const int grp = kk >> 1, base = (kk & 1) * 16;
+        const uint2 wd = C::STAGE_W
+            ? *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2)
+            : __ldg(reinterpret_cast<const uint2*>(code_tile + int64_t(row) * C::CODE_ROW + k_abs / 2));
+        const uint32_t b0 = (wd.x >> (8 * c)) & 0xffu, b1 = (wd.y >> (8 * c)) & 0xffu;
+        const uint2* sp = reinterpret_cast<const uint2*>(scale_tile + int64_t(row) * C::SCALE_ROW + ks * SB);
+        const uint2 s0 = __ldg(sp);
+        if constexpr (FMT == FMT_GQ5) {
+          const uint2 s1 = __ldg(sp + 1), s2 = __ldg(sp + 2);
+          const float gsc = __uint_as_float(grp ? s1.y : s0.x);
+          const float gmn = __uint_as_float(grp ? s2.x : s0.y);
+          const uint32_t hb = grp ? s2.y : s1.x;
+          const uint32_t a0 = (b0 & 15u) | (((hb >> (base + 2 * c)) & 1u) << 4);
+          const uint32_t a1 = (b0 >> 4) | (((hb >> (base + 2 * c + 1)) & 1u) << 4);
+          const uint32_t a2 = (b1 & 15u) | (((hb >> (base + 8 + 2 * c)) & 1u) << 4);
+          const uint32_t a3 = (b1 >> 4) | (((hb >> (base + 8 + 2 * c + 1)) & 1u) << 4);
+          b[kk][nt][0] = pack_bf16x2(__fadd_rn(__fmul_rn(gsc, float(a0)), gmn), __fadd_rn(__fmul_rn(gsc, float(a1)), gmn));
+          b[kk][nt][1] = pack_bf16x2(__fadd_rn(__fmul_rn(gsc, float(a2)), gmn), __fadd_rn(__fmul_rn(gsc, float(a3)), gmn));
+        } else {
+          const float gsc = __uint_as_float(grp ? s0.y : s0.x);
+          b[kk][nt][0] = pack_bf16x2(__fmul_rn(gsc, lut[b0 & 15u]), __fmul_rn(gsc, lut[b0 >> 4]));
+          b[kk][nt][1] = pack_bf16x2(__fmul_rn(gsc, lut[b1 & 15u]), __fmul_rn(gsc, lut[b1 >> 4]));
+        }
       } else if constexpr (FMT == FMT_MXFP8) {
         const uint4 q = C::STAGE_W
             ? *reinterpret_cast<const uint4*>(ws + row * C::WSTRIDE + kc)
@@ -1620,11 +1724,10 @@ void moe_gate_up(const MoeExperts& e, const ActT* x, int T, const MoeWork& w, Ac
   if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
-#if INGINE_ACT_FP16
+  else if (e.fmt == FMT_ATLAS3) launch_rows<FMT_ATLAS3, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
-#endif
-  else launch_rows<FMT_ATLAS3, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
+  else throw std::invalid_argument("prefill moe_gate_up: unsupported expert format " + std::to_string(e.fmt));
 }
 
 void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, ActT* down,
@@ -1660,11 +1763,10 @@ void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, Act
   if (w2_fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
-#if INGINE_ACT_FP16
+  else if (w2_fmt == FMT_ATLAS3) launch_rows<FMT_ATLAS3, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
-#endif
-  else launch_rows<FMT_ATLAS3, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
+  else throw std::invalid_argument("prefill moe_down: unsupported expert format " + std::to_string(w2_fmt));
 }
 
 }  // namespace ingine::kernels::prefill

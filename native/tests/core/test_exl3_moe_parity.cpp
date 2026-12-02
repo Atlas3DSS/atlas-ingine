@@ -560,9 +560,19 @@ int main() {
 
       ops::Exl3DequantArgs args{d_codes.p, d_rin.p, d_rout.p,
                                 static_cast<const std::int32_t*>(d_exp.p), d_out.p};
+      const ops::OpResolution expected_res = ops::resolve_exl3_dequant(desc, true);
       const ops::DispatchPath path = ops::run_exl3_dequant(desc, args, stream.handle(), true, false);
       stream.synchronize();
-      bool dt_ok = (path == ops::DispatchPath::Native);
+      bool dt_ok = expected_res.supported && (path == expected_res.path);
+      if (caps.backend == hal::BackendKind::Vulkan || caps.backend == hal::BackendKind::Cpu) {
+        dt_ok &= (path == ops::DispatchPath::Native);
+      }
+      if (!dt_ok) {
+        std::printf("FAIL exl3_dequant_top8 dispatch path mismatch (backend=%s got=%s expected=%s)\n",
+                    hal::backend_name(caps.backend),
+                    path == ops::DispatchPath::Native ? "Native" : "PortableFallback",
+                    expected_res.path == ops::DispatchPath::Native ? "Native" : "PortableFallback");
+      }
 
       std::vector<std::uint8_t> raw_all(total_bytes);
       d_out.copy_to_host(raw_all.data(), raw_all.size());
@@ -692,22 +702,26 @@ int main() {
       const std::size_t o_r2o = a256(o_r2i + r2i_s);
       const std::size_t slot_sz = a256(o_r2o + r2o_s);
       // Put 4 experts in slab A and 4 experts in slab B (exact production multi-slab layout!)
+      std::vector<std::uint8_t> h_slab_a(slot_sz * 4, 0), h_slab_b(slot_sz * 4, 0);
       DeviceBuffer slab_a(slot_sz * 4), slab_b(slot_sz * 4);
       std::vector<ops::Exl3ExpertSlice> up8(top_k8), dn8(top_k8);
       for (int k = 0; k < top_k8; ++k) {
+        std::vector<std::uint8_t>& hsl = (k < 4) ? h_slab_a : h_slab_b;
         DeviceBuffer& sl = (k < 4) ? slab_a : slab_b;
         const std::size_t boff = static_cast<std::size_t>(k & 3) * slot_sz;
-        auto* base = static_cast<std::uint8_t*>(sl.p) + boff;
-        std::memcpy(base, w13_8.codes.data() + k * c13_s8, c13_s8);
-        std::memcpy(base + o_r13i, w13_8.rin.data() + static_cast<std::size_t>(k) * H, r13i_s);
-        std::memcpy(base + o_r13o, w13_8.rout.data() + static_cast<std::size_t>(k) * (2 * I), r13o_s);
-        std::memcpy(base + o_c2, w2_8.codes.data() + k * c2_s8, c2_s8);
-        std::memcpy(base + o_r2i, w2_8.rin.data() + static_cast<std::size_t>(k) * I, r2i_s);
-        std::memcpy(base + o_r2o, w2_8.rout.data() + static_cast<std::size_t>(k) * H, r2o_s);
-        sl.flush_host_writes(slot_sz, boff);
-        up8[k] = {base, base + o_r13i, base + o_r13o};
-        dn8[k] = {base + o_c2, base + o_r2i, base + o_r2o};
+        std::uint8_t* hbase = hsl.data() + boff;
+        std::memcpy(hbase, w13_8.codes.data() + k * c13_s8, c13_s8);
+        std::memcpy(hbase + o_r13i, w13_8.rin.data() + static_cast<std::size_t>(k) * H, r13i_s);
+        std::memcpy(hbase + o_r13o, w13_8.rout.data() + static_cast<std::size_t>(k) * (2 * I), r13o_s);
+        std::memcpy(hbase + o_c2, w2_8.codes.data() + k * c2_s8, c2_s8);
+        std::memcpy(hbase + o_r2i, w2_8.rin.data() + static_cast<std::size_t>(k) * I, r2i_s);
+        std::memcpy(hbase + o_r2o, w2_8.rout.data() + static_cast<std::size_t>(k) * H, r2o_s);
+        auto* dbase = static_cast<std::uint8_t*>(sl.p) + boff;
+        up8[k] = {dbase, dbase + o_r13i, dbase + o_r13o};
+        dn8[k] = {dbase + o_c2, dbase + o_r2i, dbase + o_r2o};
       }
+      slab_a.copy_from_host(h_slab_a.data(), h_slab_a.size());
+      slab_b.copy_from_host(h_slab_b.data(), h_slab_b.size());
       DeviceBuffer d_idx8(idx8.size() * 4), d_rw8(rw8.size() * 4),
           d_cs8_ref(cs.size() * 4), d_cs8_dir(cs.size() * 4),
           d_act8_ref(static_cast<std::size_t>(top_k8) * I * 2), d_act8_dir(static_cast<std::size_t>(top_k8) * I * 2),

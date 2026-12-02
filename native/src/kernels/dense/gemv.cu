@@ -841,7 +841,11 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_blk_v70_kernel(const uint8_t
 #else
   (void) w, (void) rows, (void) blk_off, (void) blk_soff, (void) q8s, (void) zero, (void) epi, (void) cs, (void) warp,
       (void) lane, (void) g, (void) t, (void) r0;
+#ifdef __HIP__
+  __builtin_trap();  // (block-table matrices are built for sm_70 only: weights_gguf)
+#else
   __trap();  // (block-table matrices are built for sm_70 only: weights_gguf)
+#endif
 #endif
 }
 
@@ -937,8 +941,13 @@ __global__ void __launch_bounds__(128) gemv_q5_k_kernel(const uint8_t* __restric
 #pragma unroll
       for (int m = 0; m < M; ++m) {
         const ActT* xm = x + size_t(m) * K;
+#ifdef __HIP__
+        const float x0 = act::to_float(xm[col0]);
+        const float x1 = act::to_float(xm[col1]);
+#else
         const float x0 = act::to_float(__ldg(xm + col0));
         const float x1 = act::to_float(__ldg(xm + col1));
+#endif
         acc[m] = fmaf(w0, x0, acc[m]);
         acc[m] = fmaf(w1, x1, acc[m]);
       }
@@ -1269,6 +1278,93 @@ __global__ void __launch_bounds__(32 * SPLITK) head_dual_mma_kernel(const uint8_
       }
     }
   }
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+  // Native AMD RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA path matching gemv_mma_kernel bit-for-bit.
+  static_assert(KS % 32 == 0, "gfx11 WMMA head_dual requires KS multiple of 32");
+  (void)ra;
+  (void)rb;
+  (void)c0;
+  const int row_l = lane & 15;
+  const int rv = r0 + row_l;
+  const bool lv = rv < rows, lx = row_l < M;
+  const uint8_t* wv = w + size_t(lv ? rv : 0) * ROW_BYTES;
+  const ActT* xs_g = x_strong + size_t(lx ? row_l : 0) * K;
+  const ActT* xw_g = x_weak + size_t(lx ? row_l : 0) * K;
+  mma::Gfx11Acc8 c_g11_s = mma::gfx11_acc_zero();
+  mma::Gfx11Acc8 c_g11_w = mma::gfx11_acc_zero();
+  const int k_base = warp * KS;
+#pragma unroll 1
+  for (int ok = 0; ok < KS; ok += 32) {
+    const int col0 = k_base + ok;
+    if constexpr (FP8) {
+      const uint4 w0 = lv ? l2::ld_stream<WEIGHT_L2>(wv + size_t(col0), wpol) : make_uint4(0, 0, 0, 0);
+      const uint4 w1 = lv ? l2::ld_stream<WEIGHT_L2>(wv + size_t(col0 + 16), wpol) : make_uint4(0, 0, 0, 0);
+      if (!waited) {
+        pdl_wait_fenced(zero);
+        pdl_trigger();
+        waited = true;
+      }
+      const uint32_t dep = (w0.x ^ w1.w) & zero;
+      const uint4 xs0 = lx ? ld_act(xs_g + col0) : make_uint4(0, 0, 0, 0);
+      const uint4 xs1 = lx ? ld_act(xs_g + col0 + 8) : make_uint4(0, 0, 0, 0);
+      const uint4 xs2 = lx ? ld_act(xs_g + col0 + 16) : make_uint4(0, 0, 0, 0);
+      const uint4 xs3 = lx ? ld_act(xs_g + col0 + 24) : make_uint4(0, 0, 0, 0);
+      const uint4 xw0 = lx ? ld_act(xw_g + col0) : make_uint4(0, 0, 0, 0);
+      const uint4 xw1 = lx ? ld_act(xw_g + col0 + 8) : make_uint4(0, 0, 0, 0);
+      const uint4 xw2 = lx ? ld_act(xw_g + col0 + 16) : make_uint4(0, 0, 0, 0);
+      const uint4 xw3 = lx ? ld_act(xw_g + col0 + 24) : make_uint4(0, 0, 0, 0);
+      const std::uint32_t af0[8] = {
+          e4m3x2_to_mma_act2(w0.x), e4m3x2_to_mma_act2(w0.x >> 16),
+          e4m3x2_to_mma_act2(w0.y), e4m3x2_to_mma_act2(w0.y >> 16),
+          e4m3x2_to_mma_act2(w0.z), e4m3x2_to_mma_act2(w0.z >> 16),
+          e4m3x2_to_mma_act2(w0.w), e4m3x2_to_mma_act2(w0.w >> 16),
+      };
+      const std::uint32_t af1[8] = {
+          e4m3x2_to_mma_act2(w1.x), e4m3x2_to_mma_act2(w1.x >> 16),
+          e4m3x2_to_mma_act2(w1.y), e4m3x2_to_mma_act2(w1.y >> 16),
+          e4m3x2_to_mma_act2(w1.z), e4m3x2_to_mma_act2(w1.z >> 16),
+          e4m3x2_to_mma_act2(w1.w), e4m3x2_to_mma_act2(w1.w >> 16),
+      };
+      const std::uint32_t bfs0[8] = {xs0.x ^ dep, xs0.y, xs0.z, xs0.w, xs1.x, xs1.y, xs1.z, xs1.w};
+      const std::uint32_t bfs1[8] = {xs2.x, xs2.y, xs2.z, xs2.w, xs3.x, xs3.y, xs3.z, xs3.w};
+      const std::uint32_t bfw0[8] = {xw0.x ^ dep, xw0.y, xw0.z, xw0.w, xw1.x, xw1.y, xw1.z, xw1.w};
+      const std::uint32_t bfw1[8] = {xw2.x, xw2.y, xw2.z, xw2.w, xw3.x, xw3.y, xw3.z, xw3.w};
+      mma::gfx11_wmma_act(c_g11_s, af0, bfs0);
+      mma::gfx11_wmma_act(c_g11_s, af1, bfs1);
+      mma::gfx11_wmma_act(c_g11_w, af0, bfw0);
+      mma::gfx11_wmma_act(c_g11_w, af1, bfw1);
+    } else {
+      const size_t boff = size_t(col0) * 2;
+      const uint4 w0 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff, wpol) : make_uint4(0, 0, 0, 0);
+      const uint4 w1 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 16, wpol) : make_uint4(0, 0, 0, 0);
+      const uint4 w2 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 32, wpol) : make_uint4(0, 0, 0, 0);
+      const uint4 w3 = lv ? l2::ld_stream<WEIGHT_L2>(wv + boff + 48, wpol) : make_uint4(0, 0, 0, 0);
+      if (!waited) {
+        pdl_wait_fenced(zero);
+        pdl_trigger();
+        waited = true;
+      }
+      const uint32_t dep = (w0.x ^ w3.w) & zero;
+      const uint4 xs0 = lx ? ld_act(xs_g + col0) : make_uint4(0, 0, 0, 0);
+      const uint4 xs1 = lx ? ld_act(xs_g + col0 + 8) : make_uint4(0, 0, 0, 0);
+      const uint4 xs2 = lx ? ld_act(xs_g + col0 + 16) : make_uint4(0, 0, 0, 0);
+      const uint4 xs3 = lx ? ld_act(xs_g + col0 + 24) : make_uint4(0, 0, 0, 0);
+      const uint4 xw0 = lx ? ld_act(xw_g + col0) : make_uint4(0, 0, 0, 0);
+      const uint4 xw1 = lx ? ld_act(xw_g + col0 + 8) : make_uint4(0, 0, 0, 0);
+      const uint4 xw2 = lx ? ld_act(xw_g + col0 + 16) : make_uint4(0, 0, 0, 0);
+      const uint4 xw3 = lx ? ld_act(xw_g + col0 + 24) : make_uint4(0, 0, 0, 0);
+      const std::uint32_t af0[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+      const std::uint32_t af1[8] = {w2.x, w2.y, w2.z, w2.w, w3.x, w3.y, w3.z, w3.w};
+      const std::uint32_t bfs0[8] = {xs0.x ^ dep, xs0.y, xs0.z, xs0.w, xs1.x, xs1.y, xs1.z, xs1.w};
+      const std::uint32_t bfs1[8] = {xs2.x, xs2.y, xs2.z, xs2.w, xs3.x, xs3.y, xs3.z, xs3.w};
+      const std::uint32_t bfw0[8] = {xw0.x ^ dep, xw0.y, xw0.z, xw0.w, xw1.x, xw1.y, xw1.z, xw1.w};
+      const std::uint32_t bfw1[8] = {xw2.x, xw2.y, xw2.z, xw2.w, xw3.x, xw3.y, xw3.z, xw3.w};
+      mma::gfx11_wmma_act(c_g11_s, af0, bfs0);
+      mma::gfx11_wmma_act(c_g11_s, af1, bfs1);
+      mma::gfx11_wmma_act(c_g11_w, af0, bfw0);
+      mma::gfx11_wmma_act(c_g11_w, af1, bfw1);
+    }
+  }
 #elif defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
   const bool la = ra < rows, lb = rb < rows, lx = g < M;
   const uint8_t* wa = w + size_t(la ? ra : 0) * ROW_BYTES;
@@ -1427,6 +1523,12 @@ __global__ void __launch_bounds__(32 * SPLITK) head_dual_mma_kernel(const uint8_
     cs[warp][g][2 * t + 1] = c[1];
     cs[warp][g + 8][2 * t] = c[2];
     cs[warp][g + 8][2 * t + 1] = c[3];
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+    const mma::Gfx11Acc8& c_g11 = is_weak ? c_g11_w : c_g11_s;
+    if (row_l < 8) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) cs[warp][2 * i + (lane >> 4)][row_l] = c_g11[i];
+    }
 #elif defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
     float* aa = is_weak ? acc_aw : acc_as;
     float* ab = is_weak ? acc_bw : acc_bs;

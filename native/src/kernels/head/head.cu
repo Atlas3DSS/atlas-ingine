@@ -450,18 +450,21 @@ __global__ void __launch_bounds__(kFast) select_kernel(const float* __restrict__
     if (better(s, v, bv, bi)) bv = s, bi = v;
   }
   fast_argmax(bv, bi, red);
-  if (threadIdx.x == 0) part->v[r][b] = bv, part->i[r][b] = bi;
+  if (threadIdx.x == 0) {
+    __stcg(&part->v[r][b], bv);
+    __stcg(&part->i[r][b], bi);
+  }
   if (!finish_part(&part->done[r], red)) return;
   bv = -CUDART_INF_F;
   bi = INT_MAX;
   if (threadIdx.x < kParts) {
-    bv = const_cast<volatile float&>(part->v[r][threadIdx.x]);
-    bi = const_cast<volatile int&>(part->i[r][threadIdx.x]);
+    bv = __ldcg(&part->v[r][threadIdx.x]);
+    bi = __ldcg(&part->i[r][threadIdx.x]);
   }
   fast_argmax(bv, bi, red);
   if (threadIdx.x == 0) {
     out[r] = bi == INT_MAX ? 0 : bi;
-    part->done[r] = 0;
+    __stcg(&part->done[r], 0u);
   }
 }
 
@@ -498,19 +501,19 @@ __global__ void __launch_bounds__(kFast) softmax_stats_kernel(const float* __res
   if (threadIdx.x == 0) {
     float x = 0.f;
     for (int w = 0; w < kFastWarps; ++w) x += red.f[w];
-    part->m[r][b] = m;
-    part->s[r][b] = x;
+    __stcg(&part->m[r][b], m);
+    __stcg(&part->s[r][b], x);
   }
   if (!finish_part(&part->done[r], red)) return;
   // one part per thread (kParts == kFast), combined by block reductions
-  const float mk = const_cast<volatile float&>(part->m[r][threadIdx.x]);
-  const float sk = const_cast<volatile float&>(part->s[r][threadIdx.x]);
+  const float mk = __ldcg(&part->m[r][threadIdx.x]);
+  const float sk = __ldcg(&part->s[r][threadIdx.x]);
   const float zmax = fast_max(mk, red);
   const float sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.f, red);
   if (threadIdx.x == 0) {
-    part->zmax[r] = zmax;
-    part->sum[r] = sum;
-    part->done[r] = 0;
+    __stcg(&part->zmax[r], zmax);
+    __stcg(&part->sum[r], sum);
+    __stcg(&part->done[r], 0u);
   }
 }
 
@@ -591,8 +594,8 @@ __global__ void __launch_bounds__(kFast) kth_pass_kernel(const float* __restrict
   if (!finish_part(&st->done[r], red)) return;
   // the row's histogram into shared memory in parallel (and cleared for the next pass), then the descent
   for (int i = threadIdx.x; i < 256; i += kFast) {
-    h[i] = const_cast<volatile std::uint32_t&>(st->hist[r][i]);
-    st->hist[r][i] = 0;
+    h[i] = __ldcg(&st->hist[r][i]);
+    __stcg(&st->hist[r][i], std::uint32_t(0));
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -607,7 +610,7 @@ __global__ void __launch_bounds__(kFast) kth_pass_kernel(const float* __restrict
     st->remaining[r] = rem;
     st->prefix[r] = p;
     if (shift == 0) st->kth[r] = st->thr[r] = p;
-    st->done[r] = 0;
+    __stcg(&st->done[r], 0u);
   }
 }
 
@@ -648,19 +651,19 @@ __global__ void __launch_bounds__(kFast) trunc_stats_kernel(const float* __restr
   if (threadIdx.x == 0) {
     float x = 0.f;
     for (int w = 0; w < kFastWarps; ++w) x += red.f[w];
-    st->m[r][b] = m;
-    st->s[r][b] = x;
+    __stcg(&st->m[r][b], m);
+    __stcg(&st->s[r][b], x);
   }
   if (!finish_part(&st->done[r], red)) return;
-  const float mk = const_cast<volatile float&>(st->m[r][threadIdx.x]);
-  const float sk = const_cast<volatile float&>(st->s[r][threadIdx.x]);
+  const float mk = __ldcg(&st->m[r][threadIdx.x]);
+  const float sk = __ldcg(&st->s[r][threadIdx.x]);
   const float zmax = fast_max(mk, red);
   const float sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.f, red);
   if (threadIdx.x == 0) {
     st->zmax[r] = zmax;
     st->sum[r] = sum;
     st->prefix[r] = 0;
-    st->done[r] = 0;
+    __stcg(&st->done[r], 0u);
   }
 }
 
@@ -701,8 +704,8 @@ __global__ void __launch_bounds__(kFast) mass_pass_kernel(const float* __restric
     if (h[i]) atomicAdd(&st->mass[r][i], h[i]);
   if (!finish_part(&st->done[r], red)) return;
   for (int i = threadIdx.x; i < 256; i += kFast) {
-    h[i] = const_cast<volatile unsigned long long&>(st->mass[r][i]);
-    st->mass[r][i] = 0;
+    h[i] = __ldcg(&st->mass[r][i]);
+    __stcg(&st->mass[r][i], 0ull);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -725,7 +728,7 @@ __global__ void __launch_bounds__(kFast) mass_pass_kernel(const float* __restric
       st->prefix[r] = p;
       if (shift == 0) st->thr[r] = p;
     }
-    st->done[r] = 0;
+    __stcg(&st->done[r], 0u);
   }
 }
 
@@ -753,13 +756,13 @@ __global__ void __launch_bounds__(kFast) trunc_kept_kernel(const float* __restri
   if (threadIdx.x == 0) {
     float x = 0.f;
     for (int w = 0; w < kFastWarps; ++w) x += red.f[w];
-    st->s[r][b] = x;
+    __stcg(&st->s[r][b], x);
   }
   if (!finish_part(&st->done[r], red)) return;
-  const float kept = fast_sum(const_cast<volatile float&>(st->s[r][threadIdx.x]), red);
+  const float kept = fast_sum(__ldcg(&st->s[r][threadIdx.x]), red);
   if (threadIdx.x == 0) {
     st->kept[r] = kept;
-    st->done[r] = 0;
+    __stcg(&st->done[r], 0u);
   }
 }
 

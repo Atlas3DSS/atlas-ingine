@@ -6,12 +6,15 @@ Scans every source/header/CMake file compiled when INGINE_BACKEND=HIP to verify:
      <cuda_bf16.h>, <cublasLt.h>, <cooperative_groups.h>, <nccl.h>, <nvtx3/...>).
   2. Zero unguarded NVIDIA-only device/host intrinsics, PTX, or CUDA-12.8 conditional-graph APIs
      (__nv_cvt_*, __nv_fp8*, __float2bfloat16*, __floats2bfloat162*, __bfloat162*,
-     __bfloat16_as_*, __nv_bfloat16*, __cvta_generic_to_shared, cudaLaunchKernelEx,
-     cudaOccupancyMaxActiveClusters, cudaGraphConditionalHandleCreate, cudaGraphSetConditional,
-     inline `asm` / `asm volatile` PTX) outside CUDA-only preprocessor guards.
-  3. Zero hardcoded `CUDA::cudart` / `CUDA::cublasLt` links in shared CMakeLists paths
-     that execute when INGINE_BACKEND=HIP.
-  4. Zero definitions of `__CUDA_ARCH__` under HIP headers/build scripts.
+     __bfloat16_as_*, __nv_bfloat16*, __cvta_generic_to_shared, __trap(), __ldg on ActT/BF16,
+     cudaLaunchKernelEx, cudaOccupancyMaxActiveClusters, cudaGraphConditionalHandleCreate,
+     cudaGraphSetConditional, inline `asm` / `asm volatile` PTX) outside CUDA-only preprocessor guards.
+  3. Zero single-compiler `#ifdef __CUDACC__` guards around `__host__`/`__device__` macro definitions
+     that drop HIP (`__HIPCC__`).
+  4. Zero hardcoded `CUDA::cudart` / `CUDA::cublasLt` links in shared CMakeLists paths
+     that execute when INGINE_BACKEND=HIP, and required host link parity (e.g., `ingine_qwen38_cpu`
+     into `ingine_model` under HIP).
+  5. Zero definitions of `__CUDA_ARCH__` under HIP headers/build scripts.
 
 Uses Python 3 standard library only; exits 0 iff 0 violations.
 """
@@ -87,6 +90,12 @@ CUDA_ONLY_SYMBOL_RES: list[tuple[str, re.Pattern[str]]] = [
     ("cuda_bf16_as", re.compile(r"\b__bfloat16_as_\w*")),
     ("cuda_nv_bf16_type", re.compile(r"\b__nv_bfloat16\w*")),
     ("cvta_generic_to_shared", re.compile(r"\b__cvta_generic_to_shared\b")),
+    ("cuda_trap", re.compile(r"\b__trap\s*\(")),
+    ("hip_ldg_bf16_act", re.compile(r"\bact::to_float\s*\(\s*__ldg\s*\(")),
+    (
+        "hip_ldg_bf16_cast",
+        re.compile(r"\b__ldg\s*\(\s*(?:reinterpret_cast|static_cast)\s*<\s*const\s+(?:ActT|__nv_bfloat16|hip_bfloat16|__hip_bfloat16)\b"),
+    ),
     ("cudaLaunchKernelEx", re.compile(r"\bcudaLaunchKernelEx\b")),
     ("cudaOccupancyMaxActiveClusters", re.compile(r"\bcudaOccupancyMaxActiveClusters\b")),
     ("cudaGraphConditionalHandleCreate", re.compile(r"\bcudaGraphConditionalHandleCreate\b")),
@@ -94,13 +103,30 @@ CUDA_ONLY_SYMBOL_RES: list[tuple[str, re.Pattern[str]]] = [
     ("inline_ptx_asm", re.compile(r"\b(?:__asm__|asm)\s*(?:volatile\s*)?\(")),
 ]
 
+ACT_PTR_DECL_RE = re.compile(
+    r"\b(?:ActT|__nv_bfloat16|hip_bfloat16|__hip_bfloat16)\s*\*\s*(?:__restrict__\s*)?(?:const\s+)?([A-Za-z_]\w*)\b"
+)
+LDG_ARG_IDENT_RE = re.compile(r"\b__ldg\s*\(\s*([A-Za-z_]\w*)(?:\s*[\+\-])")
+
+CUDACC_ONLY_IF_RE = re.compile(
+    r"^\s*#\s*(?:ifdef\s+__CUDACC__\s*$|if\s+defined\s*\(\s*__CUDACC__\s*\)\s*$)"
+)
+HD_MACRO_DEFINE_RE = re.compile(r"^\s*#\s*define\s+\w+.*\b(?:__host__|__device__)\b")
+
+HIP_ONLY_GUARD_RE = re.compile(
+    r"^\s*#\s*(?:ifdef\s+(?:__HIP__|__HIPCC__|__HIP_DEVICE_COMPILE__)\s*$|"
+    r"(?:if|elif)\b.*(?:defined\s*\(\s*(?:__HIP__|__HIPCC__|__HIP_DEVICE_COMPILE__)\s*\)|INGINE_BACKEND_HIP))"
+)
+
 CUDA_ONLY_GUARD_RE = re.compile(
-    r"^\s*#\s*(?:if|elif)\b.*("
+    r"^\s*#\s*(?:ifndef\s+(?:__HIP__|__HIPCC__|__HIP_DEVICE_COMPILE__)\s*$|"
+    r"(?:if|elif)\b.*("
     r"INGINE_BACKEND_CUDA"
     r"|__CUDA_ARCH__"
     r"|INGINE_TP_SIZE\s*>\s*1"
     r"|CUDART_VERSION\s*>=\s*12080"
-    r")",
+    r"|!\s*defined\s*\(\s*(?:__HIP__|__HIPCC__|__HIP_DEVICE_COMPILE__)\s*\)"
+    r"))",
 )
 
 NEGATED_CUDA_GUARD_RE = re.compile(
@@ -136,6 +162,18 @@ def _strip_comments_line(line: str, in_block_comment: bool) -> tuple[str, bool]:
     return "".join(out), in_block_comment
 
 
+def _is_hip_only_guard(cond_line: str) -> bool:
+    if not HIP_ONLY_GUARD_RE.search(cond_line):
+        return False
+    if "!" in cond_line:
+        return False
+    if "||" in cond_line and ("__CUDACC__" in cond_line or "INGINE_BACKEND_CUDA" in cond_line or "__CUDA_ARCH__" in cond_line):
+        return False
+    if "INGINE_BACKEND_HIP == 0" in cond_line or "INGINE_BACKEND_HIP==0" in cond_line:
+        return False
+    return True
+
+
 def _is_cuda_only_guard(cond_line: str) -> bool:
     if not CUDA_ONLY_GUARD_RE.search(cond_line):
         return False
@@ -166,8 +204,10 @@ def audit_cpp_file(path: Path, rel: str) -> list[str]:
     if rel in CUDA_ONLY_FILES or rel in NON_HIP_BACKEND_FILES or rel.startswith(CUDA_ONLY_TEST_PREFIXES):
         return violations
 
-    # Track nested #if stack: each frame is True iff this active branch is CUDA-only (skipped on HIP).
-    guard_stack: list[bool] = []
+    # Track nested #if stack: (is_hip_excluded, is_hip_only_branch, is_cudacc_only_if).
+    # `#else` flips a pure `#ifdef __HIP__` frame to hip_excluded=True (CUDA/non-HIP only).
+    guard_stack: list[tuple[bool, bool, bool]] = []
+    act_ptr_names: set[str] = set()
     in_bc = False
     for lineno, raw in enumerate(lines, 1):
         code, in_bc = _strip_comments_line(raw, in_bc)
@@ -175,31 +215,55 @@ def audit_cpp_file(path: Path, rel: str) -> list[str]:
 
         if re.match(r"^#\s*if(?:def|ndef)?\b", stripped):
             is_cuda_branch = _is_cuda_only_guard(stripped)
-            guard_stack.append(is_cuda_branch)
+            is_hip_branch = _is_hip_only_guard(stripped)
+            is_cudacc_only = bool(CUDACC_ONLY_IF_RE.match(stripped))
+            guard_stack.append((is_cuda_branch, is_hip_branch, is_cudacc_only))
             continue
         if re.match(r"^#\s*elif\b", stripped):
             if guard_stack:
-                guard_stack[-1] = _is_cuda_only_guard(stripped)
+                _, prev_hip_only, _ = guard_stack[-1]
+                is_cuda_branch = _is_cuda_only_guard(stripped) or prev_hip_only
+                is_hip_branch = _is_hip_only_guard(stripped)
+                guard_stack[-1] = (is_cuda_branch, is_hip_branch, False)
             continue
         if re.match(r"^#\s*else\b", stripped):
             if guard_stack:
-                guard_stack[-1] = False
+                _, prev_hip_only, _ = guard_stack[-1]
+                guard_stack[-1] = (prev_hip_only, False, False)
             continue
         if re.match(r"^#\s*endif\b", stripped):
             if guard_stack:
                 guard_stack.pop()
             continue
 
-        if any(guard_stack):
+        if guard_stack and guard_stack[-1][2] and HD_MACRO_DEFINE_RE.search(code):
+            violations.append(
+                f"{rel}:{lineno}: __host__/__device__ macro guarded by __CUDACC__ without __HIPCC__: {stripped}"
+            )
+
+        if any(frame[0] for frame in guard_stack):
             continue
+
+        for m in ACT_PTR_DECL_RE.finditer(code):
+            act_ptr_names.add(m.group(1))
 
         if RAW_CUDA_HEADER_RE.search(code):
             violations.append(f"{rel}:{lineno}: unguarded CUDA-only header include: {stripped}")
+        matched_ldg_bf16 = False
         for label, pat in CUDA_ONLY_SYMBOL_RES:
             if pat.search(code):
                 if label == "inline_ptx_asm" and GCC_SYMBOL_ALIAS_ASM_RE.search(code):
                     continue
+                if label in ("hip_ldg_bf16_act", "hip_ldg_bf16_cast"):
+                    matched_ldg_bf16 = True
                 violations.append(f"{rel}:{lineno}: unguarded {label} in HIP-compiled path: {stripped}")
+        if not matched_ldg_bf16:
+            for m in LDG_ARG_IDENT_RE.finditer(code):
+                if m.group(1) in act_ptr_names:
+                    violations.append(
+                        f"{rel}:{lineno}: unguarded hip_ldg_bf16_ptr on '{m.group(1)}' in HIP-compiled path: {stripped}"
+                    )
+                    break
 
     return violations
 
@@ -217,6 +281,8 @@ def audit_cmake_files(repo_root: Path) -> list[str]:
         for cm in sorted(base.rglob("CMakeLists.txt")):
             rel = cm.relative_to(repo_root).as_posix()
             in_cuda_only_if = 0
+            saw_qwen38_cuda = False
+            saw_qwen38_cpu_in_hip = False
             for lineno, raw in enumerate(cm.read_text(encoding="utf-8").splitlines(), 1):
                 line = raw.split("#", 1)[0].strip()
                 if re.match(r"^if\s*\(\s*INGINE_BACKEND\s+STREQUAL\s+\"CUDA\"\s*\)", line):
@@ -225,8 +291,16 @@ def audit_cmake_files(repo_root: Path) -> list[str]:
                 if in_cuda_only_if > 0 and re.match(r"^(?:else|elseif|endif)\s*\(", line):
                     in_cuda_only_if -= 1
                     continue
+                if "ingine_qwen38_cuda" in line:
+                    saw_qwen38_cuda = True
+                if in_cuda_only_if == 0 and "ingine_qwen38_cpu" in line:
+                    saw_qwen38_cpu_in_hip = True
                 if in_cuda_only_if == 0 and ("CUDA::cudart" in line or "CUDA::cublasLt" in line):
                     violations.append(f"{rel}:{lineno}: hardcoded CUDA target in HIP-shared CMakeLists: {line}")
+            if rel == "native/src/model/CMakeLists.txt" and saw_qwen38_cuda and not saw_qwen38_cpu_in_hip:
+                violations.append(
+                    f"{rel}: ingine_model links ingine_qwen38_cuda under CUDA without linking ingine_qwen38_cpu under HIP"
+                )
     return violations
 
 
