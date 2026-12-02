@@ -742,10 +742,13 @@ bool DeepSeekTieredHostStore::init(const GgufPack& pack,
     sl.hf_encoding = t.hf_encoding;
 
     if (t.hf_encoding == HfTensorEncoding::HfFp8Row32 || t.hf_encoding == HfTensorEncoding::HfMxfp4) {
-      if (t.scale_shard_index >= shard_fds_.size() || t.scale_byte_size == 0 ||
-          (t.scale_byte_size % t.dims[1]) != 0) {
+      const uint64_t expected_raw_rb =
+          (t.hf_encoding == HfTensorEncoding::HfFp8Row32) ? t.dims[0] : (t.dims[0] / 2ULL);
+      const uint64_t expected_sc_rb = t.dims[0] / 32ULL;
+      if ((t.dims[0] % 32ULL) != 0 || t.dims[1] == 0 || sl.hf_raw_row_bytes != expected_raw_rb ||
+          t.scale_shard_index >= shard_fds_.size() || t.scale_byte_size != t.dims[1] * expected_sc_rb) {
         ::munmap(addr, map_len);
-        return fail_msg(err, "Invalid HF Engram companion scale tensor for " + t.name);
+        return fail_msg(err, "Invalid HF Engram raw or scale byte_size for " + t.name);
       }
       const uint64_t s_aligned = (t.scale_file_offset / pg_sz) * pg_sz;
       const size_t s_delta = static_cast<size_t>(t.scale_file_offset - s_aligned);
@@ -854,6 +857,10 @@ bool DeepSeekTieredHostStore::read_tensor_raw(const std::string& tensor_name,
   if (t->hf_encoding == HfTensorEncoding::HfFp8Block32x32 || t->hf_encoding == HfTensorEncoding::HfFp8Row32) {
     const uint64_t col_blocks = in_f / 32ULL;
     const bool block2d = (t->hf_encoding == HfTensorEncoding::HfFp8Block32x32);
+    const uint64_t sc_rows = block2d ? ((out_f + 31ULL) / 32ULL) : out_f;
+    if ((in_f % 32ULL) != 0 || w_raw.size() < out_f * in_f || s_raw.size() < sc_rows * col_blocks) {
+      return fail_msg(err, "HF FP8 raw/scale buffer too small on " + tensor_name);
+    }
     for (uint64_t r = 0; r < out_f; ++r) {
       const uint64_t sr = block2d ? (r / 32ULL) : r;
       if (!pack_hf_fp8_row_to_ggml(w_raw.data() + r * in_f,
@@ -868,6 +875,9 @@ bool DeepSeekTieredHostStore::read_tensor_raw(const std::string& tensor_name,
   if (t->hf_encoding == HfTensorEncoding::HfMxfp4) {
     const uint64_t raw_rb = in_f / 2ULL;
     const uint64_t sc_rb = in_f / 32ULL;
+    if ((in_f % 32ULL) != 0 || w_raw.size() < out_f * raw_rb || s_raw.size() < out_f * sc_rb) {
+      return fail_msg(err, "HF MXFP4 raw/scale buffer too small on " + tensor_name);
+    }
     for (uint64_t r = 0; r < out_f; ++r) {
       if (!pack_hf_mxfp4_row_to_ggml(w_raw.data() + r * raw_rb,
                                      s_raw.data() + r * sc_rb,
@@ -885,6 +895,9 @@ bool DeepSeekTieredHostStore::read_tensor_raw(const std::string& tensor_name,
     }
     const uint64_t raw_rb = in_f / 2ULL;
     const uint64_t sc_rb = in_f / 16ULL;
+    if ((in_f % 16ULL) != 0 || w_raw.size() < out_f * raw_rb || s_raw.size() < out_f * sc_rb) {
+      return fail_msg(err, "HF NVFP4 raw/scale buffer too small on " + tensor_name);
+    }
     for (uint64_t r = 0; r < out_f; ++r) {
       if (!pack_hf_nvfp4_g16_row_to_ggml(w_raw.data() + r * raw_rb,
                                          s_raw.data() + r * sc_rb,
@@ -947,6 +960,9 @@ bool DeepSeekTieredHostStore::pread_routed_expert_matrix(const std::string& tens
   if (ref.encoding == HfTensorEncoding::HfMxfp4) {
     const uint64_t raw_rb = in_f / 2ULL;
     const uint64_t sc_rb = in_f / 32ULL;
+    if ((in_f % 32ULL) != 0 || w_raw.size() < out_f * raw_rb || s_raw.size() < out_f * sc_rb) {
+      return fail_msg(err, "HF MXFP4 routed expert raw/scale buffer too small on " + tensor_name);
+    }
     for (uint64_t r = 0; r < out_f; ++r) {
       if (!pack_hf_mxfp4_row_to_ggml(w_raw.data() + r * raw_rb,
                                      s_raw.data() + r * sc_rb,
@@ -964,6 +980,9 @@ bool DeepSeekTieredHostStore::pread_routed_expert_matrix(const std::string& tens
     }
     const uint64_t raw_rb = in_f / 2ULL;
     const uint64_t sc_rb = in_f / 16ULL;
+    if ((in_f % 16ULL) != 0 || w_raw.size() < out_f * raw_rb || s_raw.size() < out_f * sc_rb) {
+      return fail_msg(err, "HF NVFP4 routed expert raw/scale buffer too small on " + tensor_name);
+    }
     for (uint64_t r = 0; r < out_f; ++r) {
       if (!pack_hf_nvfp4_g16_row_to_ggml(w_raw.data() + r * raw_rb,
                                          s_raw.data() + r * sc_rb,
@@ -978,6 +997,10 @@ bool DeepSeekTieredHostStore::pread_routed_expert_matrix(const std::string& tens
   if (ref.encoding == HfTensorEncoding::HfFp8Block32x32 || ref.encoding == HfTensorEncoding::HfFp8Row32) {
     const uint64_t col_blocks = in_f / 32ULL;
     const bool block2d = (ref.encoding == HfTensorEncoding::HfFp8Block32x32);
+    const uint64_t sc_rows = block2d ? ((out_f + 31ULL) / 32ULL) : out_f;
+    if ((in_f % 32ULL) != 0 || w_raw.size() < out_f * in_f || s_raw.size() < sc_rows * col_blocks) {
+      return fail_msg(err, "HF FP8 routed expert raw/scale buffer too small on " + tensor_name);
+    }
     for (uint64_t r = 0; r < out_f; ++r) {
       const uint64_t sr = block2d ? (r / 32ULL) : r;
       if (!pack_hf_fp8_row_to_ggml(w_raw.data() + r * in_f,
@@ -1190,18 +1213,31 @@ bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
                                " >= num_rows " + std::to_string(slice->num_rows));
     }
     uint8_t* dst = out_raw->data() + i * static_cast<size_t>(slice->row_bytes);
+    const uint64_t avail_w = (slice->map_len > slice->tensor_offset_in_map)
+                                 ? (slice->map_len - slice->tensor_offset_in_map)
+                                 : 0ULL;
+    const uint64_t avail_s = (slice->scale_map_addr && slice->scale_map_len > slice->scale_offset_in_map)
+                                 ? (slice->scale_map_len - slice->scale_offset_in_map)
+                                 : 0ULL;
     if (slice->hf_encoding == HfTensorEncoding::RawNative) {
+      if ((static_cast<uint64_t>(rid) + 1ULL) * slice->row_bytes > avail_w) {
+        return fail_msg(err, "gather_engram_rows_raw: Engram mmap row out of bounds");
+      }
       std::memcpy(dst, base + static_cast<uint64_t>(rid) * slice->row_bytes, static_cast<size_t>(slice->row_bytes));
     } else if (slice->hf_encoding == HfTensorEncoding::HfFp8Row32) {
-      if (!sbase || !pack_hf_fp8_row_to_ggml(base + static_cast<uint64_t>(rid) * slice->hf_raw_row_bytes,
-                                             sbase + static_cast<uint64_t>(rid) * slice->scale_row_bytes,
-                                             slice->row_dim, dst)) {
+      if (!sbase || (static_cast<uint64_t>(rid) + 1ULL) * slice->hf_raw_row_bytes > avail_w ||
+          (static_cast<uint64_t>(rid) + 1ULL) * slice->scale_row_bytes > avail_s ||
+          !pack_hf_fp8_row_to_ggml(base + static_cast<uint64_t>(rid) * slice->hf_raw_row_bytes,
+                                   sbase + static_cast<uint64_t>(rid) * slice->scale_row_bytes,
+                                   slice->row_dim, dst)) {
         return fail_msg(err, "gather_engram_rows_raw: HF FP8 Engram row pack failed");
       }
     } else if (slice->hf_encoding == HfTensorEncoding::HfMxfp4) {
-      if (!sbase || !pack_hf_mxfp4_row_to_ggml(base + static_cast<uint64_t>(rid) * slice->hf_raw_row_bytes,
-                                               sbase + static_cast<uint64_t>(rid) * slice->scale_row_bytes,
-                                               slice->row_dim, dst)) {
+      if (!sbase || (static_cast<uint64_t>(rid) + 1ULL) * slice->hf_raw_row_bytes > avail_w ||
+          (static_cast<uint64_t>(rid) + 1ULL) * slice->scale_row_bytes > avail_s ||
+          !pack_hf_mxfp4_row_to_ggml(base + static_cast<uint64_t>(rid) * slice->hf_raw_row_bytes,
+                                     sbase + static_cast<uint64_t>(rid) * slice->scale_row_bytes,
+                                     slice->row_dim, dst)) {
         return fail_msg(err, "gather_engram_rows_raw: HF MXFP4 Engram row pack failed");
       }
     } else {

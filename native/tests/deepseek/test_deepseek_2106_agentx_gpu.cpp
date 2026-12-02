@@ -1,4 +1,4 @@
-// End-to-end CUDA GPU tests for #2106 DeepSeek-V4.1-Flash AgentX ([G1]-[G4]):
+// End-to-end CUDA GPU tests for DeepSeek-V4.1-Flash ([G1]-[G4]):
 //   - [G1] Sharded HF Safetensors (both NvidiaNvfp4Mxfp4Engram and BaseFp8Mxfp4) GPU forward pass
 //          vs independent CPU FP64 oracle (exact argmax + cos >= 0.9999 + max_abs <= 0.05).
 //   - [G2] ThermalKvMulti Tier-0 VRAM Q4_0 + Host RAM + Tier-3 CRC32C NVMe spill compaction &
@@ -175,17 +175,22 @@ void test_g2_gpu_thermal_kv_vram_host_nvme(Checker& ck,
   gpu_cfg.thermal.sub_block_tokens = 2;
   gpu_cfg.thermal.q_tail_tokens = 6;
   gpu_cfg.thermal.rehydrate_top_k = 2;
-  // Tight Tier-0 VRAM cap (fits first 1-2 Q4_0 pages) + 0 Host RAM cap -> forces Tier-0 VRAM AND Tier-3 NVMe spill!
+  // Exercise RuntimeOptions --ram-q4-cap-gib 0 + --nvme-spill-file ([A1]) and host prefix cache guard ([B4]).
+  rt.prefix_cache = true;
+  rt.park_host_mb = 16;
+  rt.elastic_ram_q4_cap_gib = 0;
+  rt.elastic_nvme_spill_file = spill_path;
+  // Tight Tier-0 VRAM cap (fits first 1-2 Q4_0 pages) + 0 Host RAM cap -> forces Tier-0 VRAM AND Tier-3 NVMe spill.
   gpu_cfg.thermal.vram_cold_budget_bytes = 2048ULL;
-  gpu_cfg.thermal.ram_q4_cap_bytes = 0ULL;
-  gpu_cfg.thermal.nvme_spill_file = spill_path;
+  gpu_cfg.thermal.ram_q4_cap_bytes = 64ULL << 30;  // Must be overridden to 0 by rt.elastic_ram_q4_cap_gib == 0!
 
   ds::DeepSeekGpuBackend backend(pack, rt, {}, gpu_cfg);
   ck.expect(backend.elastic_kv_enabled(), "[G2] elastic_kv_enabled() == true");
   ck.expect(backend.dense_max_model_len() == 24, "[G2] dense_max_model_len() == 24");
   ck.expect(backend.max_model_len() >= 256, "[G2] max_model_len() extended to elastic ceiling >= 256");
 
-  // 48-token prompt exceeds both vram_max_tokens (24) and physical max_ctx (32)!
+  // 48-token prompt exceeds both vram_max_tokens (24) and physical max_ctx (32).
+  // Generating 12 decode tokens also triggers post-rehydration re-compaction.
   std::vector<int32_t> long_prompt(48);
   for (int i = 0; i < 48; ++i) long_prompt[static_cast<size_t>(i)] = (i * 7 + 3) % 120 + 1;
 
@@ -193,28 +198,63 @@ void test_g2_gpu_thermal_kv_vram_host_nvme(Checker& ck,
   samp.temperature = 0.0f;
   std::vector<int32_t> out_toks;
   const auto st = backend.generate(
-      long_prompt, /*max_new_tokens=*/6, samp, {},
+      long_prompt, /*max_new_tokens=*/12, samp, {},
       [&](std::span<const int32_t> toks) {
         out_toks.insert(out_toks.end(), toks.begin(), toks.end());
         return true;
       });
-  ck.expect(st.generated_tokens == 6 && out_toks.size() == 6U,
-            "[G2] generated 6 tokens past physical max_ctx=32 via ThermalKvMulti (got " +
+  ck.expect(st.generated_tokens == 12 && out_toks.size() == 12U,
+            "[G2] generated 12 tokens past physical max_ctx=32 via ThermalKvMulti (got " +
                 std::to_string(out_toks.size()) + ")");
   for (int32_t tid : out_toks) {
     ck.expect(tid >= 0 && tid < pack.config.vocab_size, "[G2] generated token in vocab range");
   }
 
   const auto ts = backend.thermal_stats();
-  ck.expect(ts.compactions >= 2, "[G2] Thermal KV compactions fired (" + std::to_string(ts.compactions) + ")");
+  ck.expect(ts.compactions >= 3, "[G2] Thermal KV compactions + re-compaction fired (" + std::to_string(ts.compactions) + ")");
   ck.expect(ts.pages_parked >= 2, "[G2] Thermal KV pages parked (" + std::to_string(ts.pages_parked) + ")");
   ck.expect(ts.pages_rehydrated >= 1,
             "[G2] Thermal KV query-tail CRC32C rehydration fired (" + std::to_string(ts.pages_rehydrated) + ")");
+  ck.expect(ts.last_indexer_comp_len > 0 && ts.last_indexer_comp_vis == ts.last_indexer_comp_len,
+            "[G2] Lightning Indexer causal visibility covers all active + rehydrated + newly appended slots (" +
+                std::to_string(ts.last_indexer_comp_vis) + "/" + std::to_string(ts.last_indexer_comp_len) + ")");
   ck.expect(ts.vram_uploads >= 1,
             "[G2] Tier-0 VRAM Q4_0 cold backing used (uploads=" + std::to_string(ts.vram_uploads) + ")");
   ck.expect(ts.nvme_writes >= 1,
-            "[G2] Tier-3 NVMe spill file used (writes=" + std::to_string(ts.nvme_writes) +
+            "[G2] Tier-3 NVMe spill file honored --ram-q4-cap-gib 0 (writes=" + std::to_string(ts.nvme_writes) +
                 ", reads=" + std::to_string(ts.nvme_reads) + ")");
+
+  // [B4] Fail-closed checkpoint / prefix-restore / truncate on compacted Thermal KV session.
+  ck.expect(backend.save_session_checkpoint(0) == 0U,
+            "[G2] save_session_checkpoint fails closed (returns 0) when Thermal KV is compacted");
+  auto* sess0 = dynamic_cast<ds::DeepSeekGpuSession*>(backend.acquire_session(0));
+  ck.expect(sess0 != nullptr && sess0->restorable_prefix_len(24) == 0U,
+            "[G2] restorable_prefix_len returns 0 when Thermal KV is compacted");
+  bool trunc_threw = false;
+  try {
+    if (sess0) sess0->truncate(16);
+  } catch (const std::logic_error&) {
+    trunc_threw = true;
+  }
+  ck.expect(trunc_threw, "[G2] truncate() throws std::logic_error when Thermal KV is compacted");
+  if (sess0) backend.release_session(0);
+
+  // [B4] Second turn with prefix_cache=true must reset cleanly and not restore corrupt parked Thermal KV.
+  std::vector<int32_t> out2;
+  const auto st2 = backend.generate(
+      long_prompt, /*max_new_tokens=*/4, samp, {},
+      [&](std::span<const int32_t> toks) {
+        out2.insert(out2.end(), toks.begin(), toks.end());
+        return true;
+      });
+  ck.expect(st2.generated_tokens == 4 && out2.size() == 4U,
+            "[G2] follow-up generate() with prefix_cache=true succeeds cleanly without corrupting Thermal KV");
+
+  // [A2] Resetting session frees NVMe spill pages and reclaims nvme_cursor to 0.
+  backend.reset_session();
+  const auto ts_after_reset = backend.thermal_stats();
+  ck.expect(ts_after_reset.nvme_spill_bytes == 0ULL && ts_after_reset.nvme_spill_cursor_bytes == 0ULL,
+            "[G2] NVMe spill cursor reclaimed to 0 after reset_session()");
 }
 
 void test_g3_gpu_multislot_b4_srpt_and_scheduler(Checker& ck, const ds::GgufPack& pack) {
@@ -433,6 +473,45 @@ void test_g4_tc_gemm_direct_parity(Checker& ck) {
   const auto st = tc.stats();
   ck.expect(st.dense_tc_calls >= 9 && st.dense_gemv_fallbacks >= 3,
             "[G4] verified TC dispatch for m>=2 and GEMV dispatch for m=1");
+
+  // [B7] Multi-tile alignment regression: odd raw quotient (13000 / (128 * 4) = 25) must align down to 16
+  // so every tile output pointer d_out + r0 stays 16-element aligned with zero cuBLASLt GEMV fallbacks.
+  ds::DeepSeekTcGemmContext tc_tiled;
+  std::string tiled_err;
+  ck.expect(tc_tiled.init(0, 1ULL << 20, /*w_tile_bytes=*/13000ULL, &tiled_err),
+            "[G4] DeepSeekTcGemmContext small odd-quotient tile init: " + tiled_err);
+  {
+    const int m_t = 4;
+    std::vector<float> h_x(static_cast<size_t>(m_t) * K);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = static_cast<float>(static_cast<int>(i % 13) - 6) * 0.05f;
+    ingine::DeviceBuffer d_w(nv_raw.size());
+    d_w.copy_from_host(nv_raw.data(), nv_raw.size());
+    ingine::DeviceBuffer d_x(h_x.size() * sizeof(float));
+    d_x.copy_from_host(h_x.data(), d_x.bytes);
+    ingine::DeviceBuffer d_y_tc(static_cast<size_t>(m_t) * N * sizeof(float));
+    ingine::DeviceBuffer d_y_ref(static_cast<size_t>(m_t) * N * sizeof(float));
+    ck.expect(tc_tiled.launch_tc_linear_f32(ds::GgmlType::HF_NVFP4_G16, d_w.p,
+                                            static_cast<const float*>(d_x.p), m_t, N, K,
+                                            static_cast<float*>(d_y_tc.p), nullptr) == cudaSuccess,
+              "[G4] multi-tile aligned launch_tc_linear_f32 succeeds");
+    ck.expect(ds::launch_ggml_linear_f32(ds::GgmlType::HF_NVFP4_G16, d_w.p,
+                                         static_cast<const float*>(d_x.p), m_t, N, K,
+                                         static_cast<float*>(d_y_ref.p), nullptr) == cudaSuccess,
+              "[G4] multi-tile reference GEMV succeeds");
+    cudaDeviceSynchronize();
+    std::vector<float> y_tc(static_cast<size_t>(m_t) * N), y_ref(static_cast<size_t>(m_t) * N);
+    d_y_tc.copy_to_host(y_tc.data(), d_y_tc.bytes);
+    d_y_ref.copy_to_host(y_ref.data(), d_y_ref.bytes);
+    float max_abs = 0.0f, max_ref = 0.0f;
+    for (size_t i = 0; i < y_tc.size(); ++i) {
+      max_abs = std::max(max_abs, std::fabs(y_tc[i] - y_ref[i]));
+      max_ref = std::max(max_ref, std::fabs(y_ref[i]));
+    }
+    const float tol = tc_tiled.uses_bf16_tc() ? (2e-2f + 1e-2f * max_ref) : (1e-4f + 5e-6f * max_ref);
+    const auto tst = tc_tiled.stats();
+    ck.expect(tst.dense_tc_calls == 1 && tst.dense_gemv_fallbacks == 0 && max_abs <= tol,
+              "[G4] multi-tile aligned cuBLASLt ran without GEMV fallback (max_abs=" + std::to_string(max_abs) + ")");
+  }
 }
 
 }  // namespace

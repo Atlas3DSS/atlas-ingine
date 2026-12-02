@@ -343,20 +343,20 @@ bool parse_safetensors_shard_header(const std::string& path,
     if (it.key() == "__metadata__") continue;
     if (!it.value().is_object()) {
       ::close(fd);
-      return fail(err, "Invalid safetensors tensor entry  + it.key() +  in " + path);
+      return fail(err, "Invalid safetensors tensor entry " + it.key() + " in " + path);
     }
     const auto& obj = it.value();
     if (!obj.contains("dtype") || !obj.contains("shape") || !obj.contains("data_offsets") ||
         !obj["dtype"].is_string() || !obj["shape"].is_array() || !obj["data_offsets"].is_array() ||
         obj["data_offsets"].size() != 2) {
       ::close(fd);
-      return fail(err, "Malformed safetensors entry  + it.key() +  in " + path);
+      return fail(err, "Malformed safetensors entry " + it.key() + " in " + path);
     }
     const uint64_t begin = obj["data_offsets"][0].get<uint64_t>();
     const uint64_t end = obj["data_offsets"][1].get<uint64_t>();
     if (begin > end || end > fsize - data_base) {
       ::close(fd);
-      return fail(err, "Safetensors data_offsets out of bounds for  + it.key() +  in " + path);
+      return fail(err, "Safetensors data_offsets out of bounds for " + it.key() + " in " + path);
     }
     RawStEntry e;
     e.name = it.key();
@@ -367,7 +367,7 @@ bool parse_safetensors_shard_header(const std::string& path,
     e.byte_size = end - begin;
     if (out_entries->count(e.name) != 0) {
       ::close(fd);
-      return fail(err, "Duplicate safetensors tensor  + e.name +  across shards");
+      return fail(err, "Duplicate safetensors tensor " + e.name + " across shards");
     }
     out_entries->emplace(e.name, std::move(e));
     ++tensor_count;
@@ -551,6 +551,21 @@ bool parse_hf_routed_expert_name(const std::string& raw_name,
   return true;
 }
 
+bool checked_mul_u64(uint64_t a, uint64_t b, uint64_t* out) noexcept {
+  if (a != 0 && b > (std::numeric_limits<uint64_t>::max() / a)) return false;
+  *out = a * b;
+  return true;
+}
+
+uint64_t native_ggml_elem_bytes(GgmlType gt) noexcept {
+  switch (gt) {
+    case GgmlType::F32: return 4ULL;
+    case GgmlType::F16:
+    case GgmlType::BF16: return 2ULL;
+    default: return 0ULL;
+  }
+}
+
 bool classify_hf_tensor_encoding(const RawStEntry& wt,
                                  const RawStEntry* sc,
                                  const RawStEntry* sc2,
@@ -566,7 +581,13 @@ bool classify_hf_tensor_encoding(const RawStEntry& wt,
   if (wt.shape.size() == 1) {
     GgmlType gt = GgmlType::F32;
     if (!native_dtype_to_ggml(wt.dtype, &gt)) {
-      return fail(err, "Unsupported 1D dtype  + wt.dtype +  for HF tensor " + wt.name);
+      return fail(err, "Unsupported 1D dtype " + wt.dtype + " for HF tensor " + wt.name);
+    }
+    uint64_t expected_bytes = 0;
+    const uint64_t eb = native_ggml_elem_bytes(gt);
+    if (eb == 0 || !checked_mul_u64(wt.shape[0], eb, &expected_bytes) || wt.byte_size != expected_bytes) {
+      return fail(err, "1D HF tensor byte_size mismatch on " + wt.name + " (got " + std::to_string(wt.byte_size) +
+                           ", expected " + std::to_string(expected_bytes) + ")");
     }
     *out_ggml_type = gt;
     *out_enc = HfTensorEncoding::RawNative;
@@ -579,6 +600,13 @@ bool classify_hf_tensor_encoding(const RawStEntry& wt,
 
   GgmlType native_t = GgmlType::F32;
   if (native_dtype_to_ggml(wt.dtype, &native_t)) {
+    uint64_t elems = 0, expected_bytes = 0;
+    const uint64_t eb = native_ggml_elem_bytes(native_t);
+    if (eb == 0 || !checked_mul_u64(rows, cols, &elems) || !checked_mul_u64(elems, eb, &expected_bytes) ||
+        wt.byte_size != expected_bytes) {
+      return fail(err, "2D native HF tensor byte_size mismatch on " + wt.name + " (got " +
+                           std::to_string(wt.byte_size) + ", expected " + std::to_string(expected_bytes) + ")");
+    }
     *out_ggml_type = native_t;
     *out_enc = HfTensorEncoding::RawNative;
     *out_gguf_dims = {cols, rows};
@@ -587,14 +615,14 @@ bool classify_hf_tensor_encoding(const RawStEntry& wt,
 
   if (wt.dtype == "F8_E4M3") {
     if (!sc || sc->dtype != "F8_E8M0") {
-      return fail(err, "FP8 tensor  + wt.name +  missing companion F8_E8M0 scale tensor");
+      return fail(err, "FP8 tensor " + wt.name + " missing companion F8_E8M0 scale tensor");
     }
     if ((cols % 32ULL) != 0) {
-      return fail(err, "FP8 tensor  + wt.name +  in_features (" + std::to_string(cols) + ") not multiple of 32");
+      return fail(err, "FP8 tensor " + wt.name + " in_features (" + std::to_string(cols) + ") not multiple of 32");
     }
     const uint64_t col_blocks = cols / 32ULL;
     if (sc->shape.size() != 2 || sc->shape[1] != col_blocks) {
-      return fail(err, "FP8 scale shape mismatch on  + wt.name + ");
+      return fail(err, "FP8 scale shape mismatch on " + wt.name);
     }
     if (sc->shape[0] == rows) {
       *out_enc = HfTensorEncoding::HfFp8Row32;
@@ -602,7 +630,16 @@ bool classify_hf_tensor_encoding(const RawStEntry& wt,
       *out_enc = HfTensorEncoding::HfFp8Block32x32;
     } else {
       return fail(err, "FP8 scale rows (" + std::to_string(sc->shape[0]) + ") mismatch weight rows (" +
-                           std::to_string(rows) + ") on  + wt.name + ");
+                           std::to_string(rows) + ") on " + wt.name);
+    }
+    uint64_t expected_w_bytes = 0, expected_s_bytes = 0;
+    if (!checked_mul_u64(rows, cols, &expected_w_bytes) || wt.byte_size != expected_w_bytes) {
+      return fail(err, "FP8 weight byte_size mismatch on " + wt.name + " (got " + std::to_string(wt.byte_size) +
+                           ", expected " + std::to_string(expected_w_bytes) + ")");
+    }
+    if (!checked_mul_u64(sc->shape[0], sc->shape[1], &expected_s_bytes) || sc->byte_size != expected_s_bytes) {
+      return fail(err, "FP8 scale byte_size mismatch on " + wt.name + " (got " + std::to_string(sc->byte_size) +
+                           ", expected " + std::to_string(expected_s_bytes) + ")");
     }
     *out_ggml_type = GgmlType::HF_FP8_E4M3_UE8M0;
     *out_gguf_dims = {cols, rows};
@@ -610,17 +647,30 @@ bool classify_hf_tensor_encoding(const RawStEntry& wt,
   }
 
   if (wt.dtype == "U8" || wt.dtype == "I8") {
-    const uint64_t in_f = cols * 2ULL;
+    uint64_t in_f = 0;
+    if (!checked_mul_u64(cols, 2ULL, &in_f)) {
+      return fail(err, "Packed FP4 tensor shape overflow on " + wt.name);
+    }
     if (!sc) {
-      return fail(err, "Packed FP4 tensor  + wt.name +  missing companion scale tensor");
+      return fail(err, "Packed FP4 tensor " + wt.name + " missing companion scale tensor");
+    }
+    uint64_t expected_w_bytes = 0;
+    if (!checked_mul_u64(rows, cols, &expected_w_bytes) || wt.byte_size != expected_w_bytes) {
+      return fail(err, "Packed FP4 weight byte_size mismatch on " + wt.name + " (got " +
+                           std::to_string(wt.byte_size) + ", expected " + std::to_string(expected_w_bytes) + ")");
     }
     if (sc->dtype == "F8_E4M3") {
       // NVIDIA NVFP4: U8 [rows, in/2] + F8_E4M3 weight_scale [rows, in/16] + F32 weight_scale_2 scalar.
       if (!sc2 || sc2->dtype != "F32" || sc2->byte_size != 4ULL) {
-        return fail(err, "NVFP4 tensor  + wt.name +  missing F32 scalar weight_scale_2");
+        return fail(err, "NVFP4 tensor " + wt.name + " missing F32 scalar weight_scale_2");
       }
       if ((in_f % 16ULL) != 0 || sc->shape.size() != 2 || sc->shape[0] != rows || sc->shape[1] != in_f / 16ULL) {
-        return fail(err, "NVFP4 weight_scale shape mismatch on  + wt.name + ");
+        return fail(err, "NVFP4 weight_scale shape mismatch on " + wt.name);
+      }
+      uint64_t expected_s_bytes = 0;
+      if (!checked_mul_u64(sc->shape[0], sc->shape[1], &expected_s_bytes) || sc->byte_size != expected_s_bytes) {
+        return fail(err, "NVFP4 weight_scale byte_size mismatch on " + wt.name + " (got " +
+                             std::to_string(sc->byte_size) + ", expected " + std::to_string(expected_s_bytes) + ")");
       }
       *out_ggml_type = GgmlType::HF_NVFP4_G16;
       *out_enc = HfTensorEncoding::HfNvfp4G16;
@@ -630,17 +680,22 @@ bool classify_hf_tensor_encoding(const RawStEntry& wt,
     if (sc->dtype == "F8_E8M0") {
       // HF MXFP4: I8/U8 [rows, in/2] + F8_E8M0 scale [rows, in/32].
       if ((in_f % 32ULL) != 0 || sc->shape.size() != 2 || sc->shape[0] != rows || sc->shape[1] != in_f / 32ULL) {
-        return fail(err, "MXFP4 scale shape mismatch on  + wt.name + ");
+        return fail(err, "MXFP4 scale shape mismatch on " + wt.name);
+      }
+      uint64_t expected_s_bytes = 0;
+      if (!checked_mul_u64(sc->shape[0], sc->shape[1], &expected_s_bytes) || sc->byte_size != expected_s_bytes) {
+        return fail(err, "MXFP4 scale byte_size mismatch on " + wt.name + " (got " +
+                             std::to_string(sc->byte_size) + ", expected " + std::to_string(expected_s_bytes) + ")");
       }
       *out_ggml_type = GgmlType::MXFP4;
       *out_enc = HfTensorEncoding::HfMxfp4;
       *out_gguf_dims = {in_f, rows};
       return true;
     }
-    return fail(err, "Unsupported scale dtype  + sc->dtype +  for FP4 tensor  + wt.name + ");
+    return fail(err, "Unsupported scale dtype " + sc->dtype + " for FP4 tensor " + wt.name);
   }
 
-  return fail(err, "Unsupported HF safetensors dtype  + wt.dtype +  on  + wt.name + ");
+  return fail(err, "Unsupported HF safetensors dtype " + wt.dtype + " on " + wt.name);
 }
 
 uint64_t splitmix64_st(uint64_t& x) noexcept {
@@ -887,13 +942,46 @@ bool load_deepseek_safetensors_pack(const std::string& path_or_dir,
     return fail(err, "No .safetensors shards found in: " + path_or_dir);
   }
 
-  // 1. Load architecture config (prefer inference/config.json overlay on config.json when present).
+  // 1. Load architecture config (overlay inference/config.json onto root config.json when both exist).
   DeepSeekV41Config cfg = DeepSeekV41Config::default_base();
   const fs::path root_cfg = dir / "config.json";
   const fs::path inf_cfg = dir / "inference" / "config.json";
-  if (fs::exists(inf_cfg, ec)) {
+  const bool has_root_cfg = fs::exists(root_cfg, ec);
+  const bool has_inf_cfg = fs::exists(inf_cfg, ec);
+  if (has_root_cfg && has_inf_cfg) {
+    try {
+      nlohmann::json merged = nlohmann::json::object();
+      {
+        std::ifstream f_root(root_cfg, std::ios::binary);
+        if (!f_root) return fail(err, "Cannot open root config.json: " + root_cfg.string());
+        f_root >> merged;
+      }
+      nlohmann::json overlay = nlohmann::json::object();
+      {
+        std::ifstream f_inf(inf_cfg, std::ios::binary);
+        if (!f_inf) return fail(err, "Cannot open inference/config.json: " + inf_cfg.string());
+        f_inf >> overlay;
+      }
+      if (!merged.is_object() || !overlay.is_object()) {
+        return fail(err, "Safetensors config.json / inference/config.json must be JSON objects");
+      }
+      nlohmann::json& target =
+          (merged.contains("text_config") && merged["text_config"].is_object()) ? merged["text_config"] : merged;
+      for (auto it = overlay.begin(); it != overlay.end(); ++it) {
+        if (it.key() == "bos_token_id" || it.key() == "eos_token_id" ||
+            it.key() == "pad_token_id" || it.key() == "image_token_id") {
+          merged[it.key()] = it.value();
+        } else {
+          target[it.key()] = it.value();
+        }
+      }
+      if (!DeepSeekV41Config::parse_hf_config_json(merged.dump(), &cfg, err)) return false;
+    } catch (const std::exception& e) {
+      return fail(err, std::string("Failed merging config.json + inference/config.json: ") + e.what());
+    }
+  } else if (has_inf_cfg) {
     if (!DeepSeekV41Config::load_hf_config_file(inf_cfg.string(), &cfg, err)) return false;
-  } else if (fs::exists(root_cfg, ec)) {
+  } else if (has_root_cfg) {
     if (!DeepSeekV41Config::load_hf_config_file(root_cfg.string(), &cfg, err)) return false;
   } else {
     return fail(err, "Safetensors directory missing config.json: " + dir.string());
@@ -1186,7 +1274,43 @@ bool load_deepseek_pack_auto(const std::string& path_or_dir,
                              GgufPack* out_pack,
                              std::string* err) {
   if (is_deepseek_safetensors_dir(path_or_dir)) {
-    return load_deepseek_safetensors_pack(path_or_dir, /*verify_shard_sha256=*/!allow_unverified, out_pack, err);
+    const bool need_sha = (opt_pin != nullptr) || !allow_unverified;
+    if (!load_deepseek_safetensors_pack(path_or_dir, /*verify_shard_sha256=*/need_sha, out_pack, err)) {
+      return false;
+    }
+    if (opt_pin != nullptr) {
+      if (opt_pin->expected_schema != GgufSchemaKind::Unknown &&
+          out_pack->config.schema_kind != opt_pin->expected_schema) {
+        return fail(err, "Safetensors pack schema mismatch against ExpectedGgufPackPin " + opt_pin->pack_id);
+      }
+      if (opt_pin->expected_tensor_count > 0 && out_pack->tensors.size() != opt_pin->expected_tensor_count) {
+        return fail(err, "Safetensors pack tensor_count mismatch against pin " + opt_pin->pack_id + " (got " +
+                             std::to_string(out_pack->tensors.size()) + ", expected " +
+                             std::to_string(opt_pin->expected_tensor_count) + ")");
+      }
+      if (!opt_pin->shards.empty()) {
+        if (out_pack->shards.size() != opt_pin->shards.size()) {
+          return fail(err, "Safetensors shard count mismatch against pin " + opt_pin->pack_id);
+        }
+        std::unordered_map<std::string, const GgufShardInfo*> by_name;
+        for (const auto& sh : out_pack->shards) {
+          by_name[fs::path(sh.path).filename().string()] = &sh;
+        }
+        for (const auto& ep : opt_pin->shards) {
+          auto it = by_name.find(ep.filename);
+          if (it == by_name.end()) {
+            return fail(err, "Safetensors shard missing for pin " + opt_pin->pack_id + ": " + ep.filename);
+          }
+          if (ep.bytes > 0 && it->second->file_bytes != ep.bytes) {
+            return fail(err, "Safetensors shard size mismatch for " + ep.filename);
+          }
+          if (!ep.sha256.empty() && it->second->verified_sha256 != ep.sha256) {
+            return fail(err, "Safetensors shard sha256 mismatch for " + ep.filename);
+          }
+        }
+      }
+    }
+    return true;
   }
   if (opt_pin != nullptr) {
     return load_verified_gguf_pack(path_or_dir, *opt_pin, out_pack, err);

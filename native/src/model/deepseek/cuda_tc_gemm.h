@@ -1,6 +1,6 @@
 #pragma once
 
-// Tensor-Core cuBLASLt dense + grouped MXFP4/NVFP4 MoE GEMM context for DeepSeek-V4.1-Flash (#2106).
+// Tensor-Core cuBLASLt dense + grouped MXFP4/NVFP4 MoE GEMM context for DeepSeek-V4.1-Flash.
 // Dispatches:
 //   - sm_90a / sm_100a / sm_103a / sm_80+: BF16 Tensor Core cuBLASLt (CUBLAS_COMPUTE_32F) +
 //     Blackwell native e2m1x2 / Hopper e4m3x2 PTX dequant tiles & grouped MoE GEMM.

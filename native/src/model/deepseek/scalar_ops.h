@@ -104,7 +104,7 @@ void dequant_iq2_s_block(const uint8_t* block82, float out256[256]);
 void dequant_iq3_xxs_block(const uint8_t* block98, float out256[256]);
 void dequant_iq3_s_block(const uint8_t* block110, float out256[256]);
 
-// Exact HF Safetensors FP8 E4M3FN / UE8M0 / FP4 E2M1 / NVFP4 (group=16) helpers (#2106).
+// Exact HF Safetensors FP8 E4M3FN / UE8M0 / FP4 E2M1 / NVFP4 (group=16) helpers.
 float decode_fp8_e4m3fn(uint8_t b);
 uint8_t encode_fp8_e4m3fn(float x);
 float decode_fp4_e2m1(uint8_t nib);

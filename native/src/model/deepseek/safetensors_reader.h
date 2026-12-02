@@ -1,6 +1,6 @@
 #pragma once
 
-// Sharded HuggingFace Safetensors loader & NVFP4/MXFP4/FP8 mapper for DeepSeek-V4.1-Flash (#2106).
+// Sharded HuggingFace Safetensors loader & NVFP4/MXFP4/FP8 mapper for DeepSeek-V4.1-Flash.
 // Supports exact same-weights loading of both:
 //   - deepseek-ai/DeepSeek-V4.1-Flash-1017 (FP8 E4M3 [32,32] UE8M0 dense, MXFP4 routed, FP8 Engram)
 //   - nvidia/DeepSeek-V4.1-Flash-1017-NVFP4 (FP8 E4M3 [32,32] UE8M0 dense, NVFP4 g=16 routed, MXFP4 Engram)

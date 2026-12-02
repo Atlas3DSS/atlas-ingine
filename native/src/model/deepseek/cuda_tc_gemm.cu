@@ -360,13 +360,11 @@ cudaError_t DeepSeekTcGemmContext::launch_tc_linear_f32(GgmlType type,
   const int ldb_in = (x_row_stride > 0) ? x_row_stride : in_f;
   const int ldc = (y_row_stride > 0) ? y_row_stride : out_f;
 
-  // Single-token decode (m == 1) or legacy K-quant/IQ types: use fast warp-cooperative GEMV.
-  if (!lt_ || m < 2 || !tc_type_supported(type) || (in_f & 1) != 0) {
+  auto fallback_gemv = [&]() -> cudaError_t {
     ++stats_.dense_gemv_fallbacks;
     if (ldb_in == in_f && ldc == out_f) {
       return launch_ggml_linear_f32(type, d_w_raw, d_x, m, out_f, in_f, d_out, stream);
     }
-    // Strided fallback: step row by row.
     for (int t = 0; t < m; ++t) {
       const cudaError_t st = launch_ggml_linear_f32(
           type, d_w_raw, d_x + static_cast<size_t>(t) * ldb_in, 1, out_f, in_f,
@@ -374,6 +372,11 @@ cudaError_t DeepSeekTcGemmContext::launch_tc_linear_f32(GgmlType type,
       if (st != cudaSuccess) return st;
     }
     return cudaSuccess;
+  };
+
+  // Single-token decode (m == 1) or legacy K-quant/IQ types: use fast warp-cooperative GEMV.
+  if (!lt_ || m < 2 || !tc_type_supported(type) || (in_f & 1) != 0) {
+    return fallback_gemv();
   }
 
   const uint64_t rb = compute_tensor_bytes(type, {static_cast<uint64_t>(in_f)});
@@ -386,8 +389,7 @@ cudaError_t DeepSeekTcGemmContext::launch_tc_linear_f32(GgmlType type,
   if (use_bf16) {
     const size_t x_need = static_cast<size_t>(m) * static_cast<size_t>(in_f) * sizeof(uint16_t);
     if (!ensure_x_buf(x_need)) {
-      ++stats_.dense_gemv_fallbacks;
-      return launch_ggml_linear_f32(type, d_w_raw, d_x, m, out_f, in_f, d_out, stream);
+      return fallback_gemv();
     }
     dim3 blk(256);
     dim3 grd((in_f + 255) / 256, m);
@@ -400,9 +402,14 @@ cudaError_t DeepSeekTcGemmContext::launch_tc_linear_f32(GgmlType type,
   }
 
   const bool zero_copy_weight = (use_bf16 && type == GgmlType::BF16) || (!use_bf16 && type == GgmlType::F32);
-  const int max_tile_rows = zero_copy_weight
-                                ? out_f
-                                : std::max(1, static_cast<int>(w_tile_bytes_ / (static_cast<size_t>(in_f) * elem_bytes)));
+  int max_tile_rows = zero_copy_weight
+                          ? out_f
+                          : std::max(1, static_cast<int>(w_tile_bytes_ / (static_cast<size_t>(in_f) * elem_bytes)));
+  // Keep every tile base pointer (d_out + r0) and tile row count 16-element (64B) aligned so
+  // cuBLASLt Tensor-Core heuristics never reject Tile 1+ on 16-byte alignment checks.
+  if (!zero_copy_weight && max_tile_rows >= 16) {
+    max_tile_rows &= ~15;
+  }
 
   const auto* w_u8 = static_cast<const uint8_t*>(d_w_raw);
   for (int r0 = 0; r0 < out_f; r0 += max_tile_rows) {
@@ -429,17 +436,7 @@ cudaError_t DeepSeekTcGemmContext::launch_tc_linear_f32(GgmlType type,
                                         ldb_eff, ldc, use_bf16, stream);
     if (gst != cudaSuccess) {
       // Fail-safe fallback to exact warp GEMV if cuBLASLt heuristic declines a degenerate tile shape.
-      ++stats_.dense_gemv_fallbacks;
-      if (ldb_in == in_f && ldc == out_f) {
-        return launch_ggml_linear_f32(type, d_w_raw, d_x, m, out_f, in_f, d_out, stream);
-      }
-      for (int t = 0; t < m; ++t) {
-        const cudaError_t st = launch_ggml_linear_f32(
-            type, d_w_raw, d_x + static_cast<size_t>(t) * ldb_in, 1, out_f, in_f,
-            d_out + static_cast<size_t>(t) * ldc, stream);
-        if (st != cudaSuccess) return st;
-      }
-      return cudaSuccess;
+      return fallback_gemv();
     }
   }
   ++stats_.dense_tc_calls;

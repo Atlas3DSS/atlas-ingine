@@ -1,4 +1,4 @@
-// Pure-CPU unit tests for #2106 DeepSeek-V4.1-Flash AgentX prep ([G1]-[G3] CPU invariants):
+// Pure-CPU unit tests for DeepSeek-V4.1-Flash Safetensors, Thermal KV, and batch invariants:
 //   1. Exact bit-for-bit HF MXFP4 nibble permutation, HF FP8 E4M3 UE8M0, and HF NVFP4 g=16 dequantization.
 //   2. Exact upstream Engram multiplier (PCG64) + consecutive-prime layout + optional tokenizer token_map parity.
 //   3. Sharded HF Safetensors loader (both NVIDIA NVFP4 + MXFP4-Engram and Base FP8 + MXFP4 + FP8-Engram),
@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -157,12 +158,11 @@ void test_g1_engram_hash_upstream_parity(Checker& ck) {
   ck.expect(sum0 == 384006168ULL && sum1 == 384016682ULL,
             "Engram prime bucket sums match config.json [384006168, 384016682] exactly");
 
-  // Optional check against real DeepSeek tokenizer.json + golden_deepseek_text.json when available.
+  // Optional check against a real DeepSeek tokenizer.json when DEEPSEEK_TOKENIZER_JSON is provided.
   const char* tok_env = std::getenv("DEEPSEEK_TOKENIZER_JSON");
-  std::filesystem::path tok_path =
-      tok_env ? std::filesystem::path(tok_env) : std::filesystem::path("/mnt/nvme2/ds833_quincy_v100/tokenizer.json");
   std::error_code ec;
-  if (std::filesystem::exists(tok_path, ec)) {
+  if (tok_env != nullptr && tok_env[0] != '\0' && std::filesystem::exists(tok_env, ec)) {
+    const std::filesystem::path tok_path(tok_env);
     std::vector<int32_t> tmap;
     int32_t comp_vocab = 0;
     std::string err;
@@ -240,6 +240,80 @@ void test_g1_safetensors_packs_and_mmap_oracle(Checker& ck) {
       if (!std::isfinite(v)) all_finite = false;
     }
     ck.expect(all_finite, "CPU FP64 oracle produced all-finite logits on safetensors profile " + std::to_string(pi));
+  }
+
+  // [B5]/[B6] Malformed Safetensors byte_size mismatch must fail closed with formatted tensor name.
+  {
+    const auto bad_dir = base_tmp / "profile_0";
+    const auto shard0 = bad_dir / "model-00001-of-00003.safetensors";
+    std::ifstream ifs(shard0, std::ios::binary);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    ifs.close();
+    uint64_t hlen = 0;
+    std::memcpy(&hlen, bytes.data(), 8);
+    std::string hdr_s(reinterpret_cast<const char*>(bytes.data() + 8), static_cast<size_t>(hlen));
+    // Shrink the first tensor's end offset by 1 byte inside JSON while preserving header length via spaces.
+    const size_t pos = hdr_s.find("\"data_offsets\":[0,");
+    if (pos != std::string::npos) {
+      const size_t num_start = pos + 18;
+      const size_t num_end = hdr_s.find(']', num_start);
+      const uint64_t orig_end = std::stoull(hdr_s.substr(num_start, num_end - num_start));
+      std::string repl = std::to_string(orig_end > 1 ? orig_end - 1 : 0);
+      while (repl.size() < (num_end - num_start)) repl.push_back(' ');
+      if (repl.size() == (num_end - num_start)) {
+        hdr_s.replace(num_start, num_end - num_start, repl);
+        const auto bad_copy = base_tmp / "bad_byte_size";
+        std::filesystem::copy(bad_dir, bad_copy, std::filesystem::copy_options::recursive, ec);
+        std::vector<uint8_t> bad_bytes = bytes;
+        std::memcpy(bad_bytes.data() + 8, hdr_s.data(), static_cast<size_t>(hlen));
+        std::ofstream ofs(bad_copy / "model-00001-of-00003.safetensors", std::ios::binary | std::ios::trunc);
+        ofs.write(reinterpret_cast<const char*>(bad_bytes.data()), static_cast<std::streamsize>(bad_bytes.size()));
+        ofs.close();
+        ds::GgufPack bad_pack;
+        std::string bad_err;
+        const bool bad_ok = ds::load_deepseek_safetensors_pack(bad_copy.string(), false, &bad_pack, &bad_err);
+        ck.expect(!bad_ok, "malformed safetensors byte_size fails closed");
+        ck.expect(bad_err.find("byte_size mismatch") != std::string::npos &&
+                      bad_err.find("+ wt.name +") == std::string::npos,
+                  "malformed safetensors error message formats tensor name cleanly: " + bad_err);
+      }
+    }
+  }
+
+  // [A4] load_deepseek_pack_auto honors opt_pin on Safetensors directories & overlays inference/config.json.
+  {
+    const auto ov_dir = base_tmp / "overlay_pin_test";
+    std::filesystem::copy(base_tmp / "profile_0", ov_dir, std::filesystem::copy_options::recursive, ec);
+    std::filesystem::create_directories(ov_dir / "inference", ec);
+    {
+      std::ofstream ofs(ov_dir / "inference" / "config.json", std::ios::binary | std::ios::trunc);
+      ofs << "{\"rms_norm_eps\": 1e-5}";
+    }
+    ds::GgufPack ov_pack;
+    std::string ov_err;
+    ck.expect(ds::load_deepseek_pack_auto(ov_dir.string(), nullptr, /*allow_unverified=*/false, &ov_pack, &ov_err),
+              "load_deepseek_pack_auto succeeds with inference/config.json overlay: " + ov_err);
+    ck.expect(ov_pack.config.hidden_size == cfg.hidden_size &&
+                  std::fabs(ov_pack.config.rms_norm_eps - 1e-5) < 1e-12,
+              "inference/config.json overlays rms_norm_eps while preserving root config.json hidden_size");
+
+    ds::ExpectedGgufPackPin bad_pin;
+    bad_pin.pack_id = "test_bad_pin";
+    bad_pin.expected_tensor_count = ov_pack.tensors.size() + 1;
+    ds::GgufPack pin_pack;
+    std::string pin_err;
+    ck.expect(!ds::load_deepseek_pack_auto(ov_dir.string(), &bad_pin, /*allow_unverified=*/true, &pin_pack, &pin_err),
+              "load_deepseek_pack_auto rejects mismatched ExpectedGgufPackPin on Safetensors dir");
+
+    ds::ExpectedGgufPackPin good_pin;
+    good_pin.pack_id = "test_good_pin";
+    good_pin.expected_schema = ov_pack.config.schema_kind;
+    good_pin.expected_tensor_count = ov_pack.tensors.size();
+    for (const auto& sh : ov_pack.shards) {
+      good_pin.shards.push_back({std::filesystem::path(sh.path).filename().string(), sh.file_bytes, sh.verified_sha256});
+    }
+    ck.expect(ds::load_deepseek_pack_auto(ov_dir.string(), &good_pin, /*allow_unverified=*/false, &pin_pack, &pin_err),
+              "load_deepseek_pack_auto accepts matching ExpectedGgufPackPin on Safetensors dir: " + pin_err);
   }
 
   std::filesystem::remove_all(base_tmp, ec);

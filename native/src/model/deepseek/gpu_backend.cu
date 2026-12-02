@@ -210,6 +210,7 @@ struct DeepSeekColdTierState {
   std::atomic<uint64_t> nvme_writes{0};
   std::atomic<uint64_t> nvme_reads{0};
   std::atomic<uint64_t> host_fallbacks{0};
+  std::mutex nvme_alloc_mu;
   std::atomic<uint64_t> nvme_cursor{0};
   int nvme_fd = -1;
   std::filesystem::path nvme_path;
@@ -363,6 +364,7 @@ void DeepSeekGpuSession::reset_locked() {
     lk.comp_rehydrated_groups = 0;
     lk.comp_rope_pos.clear();
     lk.comp_group_tokens.clear();
+    lk.comp_is_rehydrated.clear();
     lk.parked_page_rope_pos.clear();
     if (lk.thermal_store) lk.thermal_store->clear();
     if (lk.window_kv_cache.p) {
@@ -391,11 +393,18 @@ void DeepSeekGpuSession::reset() {
   reset_locked();
 }
 
+bool DeepSeekGpuSession::has_compacted_or_rehydrated_kv_locked() const noexcept {
+  for (const auto& lk : layer_kv_) {
+    if (lk.comp_evicted_groups > 0 || lk.comp_rehydrated_groups > 0) return true;
+  }
+  return false;
+}
+
 std::size_t DeepSeekGpuSession::save_checkpoint() {
   std::lock_guard<std::mutex> lock(session_mu_);
   ScopedCudaDeviceGuard dev_guard(device_id_);
   const std::size_t len = committed_tokens_.size();
-  if (len == 0) return 0;
+  if (len == 0 || has_compacted_or_rehydrated_kv_locked()) return 0;
 
   if (compute_stream_) CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
 
@@ -466,6 +475,7 @@ DeepSeekParkedEntry DeepSeekGpuSession::capture_parked_snapshot(
     const ingine::model::BackendStateIdentity& req_identity,
     bool is_root_prefix) const {
   std::lock_guard<std::mutex> lock(session_mu_);
+  if (has_compacted_or_rehydrated_kv_locked()) return DeepSeekParkedEntry{};
   ScopedCudaDeviceGuard dev_guard(device_id_);
   if (compute_stream_) CUDA_CHECK(cudaStreamSynchronize(compute_stream_));
 
@@ -600,6 +610,7 @@ bool DeepSeekGpuSession::restore_parked_snapshot(const DeepSeekParkedEntry& entr
 
 std::size_t DeepSeekGpuSession::restorable_prefix_len(std::size_t max_prefix_len) const noexcept {
   std::lock_guard<std::mutex> lock(session_mu_);
+  if (has_compacted_or_rehydrated_kv_locked()) return 0;
   const std::size_t tip = committed_tokens_.size();
   if (tip > 0 && max_prefix_len >= tip) return tip;
   std::size_t best = 0;
@@ -620,6 +631,10 @@ void DeepSeekGpuSession::truncate(std::size_t new_token_count) {
     throw std::invalid_argument("DeepSeekGpuSession::truncate: new_token_count exceeds committed tokens");
   }
   if (new_token_count == tip) return;
+  if (has_compacted_or_rehydrated_kv_locked()) {
+    throw std::logic_error(
+        "DeepSeekGpuSession::truncate: cannot truncate compacted or rehydrated Thermal KV session");
+  }
 
   const GpuCheckpointEntry* matched = nullptr;
   const std::string want_digest = compute_prefix_digest(new_token_count);
@@ -729,7 +744,8 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
     if (gpu_cfg_.thermal.nvme_spill_file.empty() && !options_.elastic_nvme_spill_file.empty()) {
       gpu_cfg_.thermal.nvme_spill_file = options_.elastic_nvme_spill_file;
     }
-    if (options_.elastic_ram_q4_cap_gib > 0) {
+    if (options_.elastic_ram_q4_cap_gib > 0 ||
+        (options_.elastic_ram_q4_cap_gib == 0 && !options_.elastic_nvme_spill_file.empty())) {
       gpu_cfg_.thermal.ram_q4_cap_bytes = static_cast<uint64_t>(options_.elastic_ram_q4_cap_gib) << 30;
     }
     if (options_.elastic_q_tail_tokens > 0) {
@@ -870,6 +886,7 @@ void DeepSeekGpuBackend::init_cold_payload_tier() {
       const uint64_t rcap = st->ram_cap_bytes.load(std::memory_order_relaxed);
       const uint64_t cur_host = st->live_host_bytes.load(std::memory_order_relaxed);
       if (rcap == 0 || cur_host + bytes > rcap) {
+        std::lock_guard<std::mutex> nlk(st->nvme_alloc_mu);
         const uint64_t off = st->nvme_cursor.fetch_add(bytes, std::memory_order_relaxed);
         st->live_nvme_bytes.fetch_add(bytes, std::memory_order_relaxed);
         return new ColdExtHandle{ColdExtHandle::Kind::Nvme, nullptr, off, bytes};
@@ -891,9 +908,14 @@ void DeepSeekGpuBackend::init_cold_payload_tier() {
       while (!st->live_vram_bytes.compare_exchange_weak(cur, (cur >= bytes) ? (cur - bytes) : 0ULL,
                                                         std::memory_order_relaxed)) {}
     } else {
-      uint64_t cur = st->live_nvme_bytes.load(std::memory_order_relaxed);
-      while (!st->live_nvme_bytes.compare_exchange_weak(cur, (cur >= bytes) ? (cur - bytes) : 0ULL,
-                                                        std::memory_order_relaxed)) {}
+      std::lock_guard<std::mutex> nlk(st->nvme_alloc_mu);
+      const uint64_t cur = st->live_nvme_bytes.load(std::memory_order_relaxed);
+      const uint64_t next = (cur >= bytes) ? (cur - bytes) : 0ULL;
+      st->live_nvme_bytes.store(next, std::memory_order_relaxed);
+      if (next == 0ULL && st->nvme_fd >= 0) {
+        st->nvme_cursor.store(0ULL, std::memory_order_relaxed);
+        if (::ftruncate(st->nvme_fd, 0) != 0) {}
+      }
     }
     delete h;
   };
@@ -1369,25 +1391,35 @@ cudaError_t DeepSeekGpuBackend::dispatch_grouped_wo_a_f32(GgmlType type,
                                       group_in_dim, d_out, ctx_.stream);
 }
 
-void DeepSeekGpuBackend::maybe_compact_kv_source_layer(DeepSeekGpuSession& sess, int layer_idx) {
+void DeepSeekGpuBackend::maybe_compact_kv_source_layer(DeepSeekGpuSession& sess,
+                                                       int layer_idx,
+                                                       int incoming_groups) {
   if (!gpu_cfg_.thermal.enabled) return;
   auto& lk = sess.layer_kv_[static_cast<size_t>(layer_idx)];
   if (!lk.is_kv_source || !lk.thermal_store || lk.compress_ratio <= 0) return;
 
   const int ratio = lk.compress_ratio;
+  const int inc = std::max(0, incoming_groups);
   const int comp_vram_max = std::min(lk.max_comp, std::max(4, gpu_cfg_.thermal.vram_max_tokens / ratio));
-  if (lk.comp_len_seen <= comp_vram_max) return;
+  if (lk.comp_len_seen + inc <= comp_vram_max && lk.comp_len_seen + inc <= lk.max_comp) return;
 
   const int comp_vram_target = std::min(comp_vram_max - 1, std::max(2, gpu_cfg_.thermal.vram_target_tokens / ratio));
   const int n_sinks = std::max(1, std::min(gpu_cfg_.thermal.n_sinks / std::max(1, ratio), comp_vram_target / 4));
   const int max_evictable = lk.comp_len_seen - n_sinks - 1;
   if (max_evictable <= 0) return;
-  const int n_evict = std::min(max_evictable, std::max(1, lk.comp_len_seen - comp_vram_target));
+  const int need_for_target = lk.comp_len_seen + inc - comp_vram_target;
+  const int need_for_cap = lk.comp_len_seen + inc - lk.max_comp;
+  const int n_evict = std::min(max_evictable, std::max({1, need_for_target, need_for_cap}));
 
   const auto& cfg = pack_.config;
   const int hd = cfg.head_dim;
   const int idx_d = cfg.index_head_dim;
   const int rope_dim = cfg.qk_rope_head_dim;
+
+  // Ensure sidecar metadata vectors cover all active physical slots.
+  if (lk.comp_is_rehydrated.size() < static_cast<size_t>(lk.comp_len_seen)) {
+    lk.comp_is_rehydrated.resize(static_cast<size_t>(lk.comp_len_seen), 0U);
+  }
 
   // Copy evicted region [n_sinks, n_sinks + n_evict) and surviving tail to host.
   const int tail_len = lk.comp_len_seen - (n_sinks + n_evict);
@@ -1410,42 +1442,56 @@ void DeepSeekGpuBackend::maybe_compact_kv_source_layer(DeepSeekGpuSession& sess,
   }
   CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
 
-  // #880 compliance: exact inverse YaRN RoPE back to PRE-ROPE keys before Q4_0 parking.
+  // Partition evicted slots into un-parked live slots (to inverse-RoPE & park) vs already-parked
+  // rehydrated slots (drop from VRAM cleanly without duplicate parking and decrement comp_rehydrated_groups).
+  std::vector<float> h_live_kv;
+  std::vector<float> h_live_ik;
+  std::vector<int32_t> live_toks;
+  std::vector<int32_t> live_rpos;
+  h_live_kv.reserve(h_evict_kv.size());
+  h_live_ik.reserve(h_evict_ik.size());
+  live_toks.reserve(static_cast<size_t>(n_evict));
+  live_rpos.reserve(static_cast<size_t>(n_evict));
+  int dropped_rehydrated = 0;
+
   for (int g = 0; g < n_evict; ++g) {
-    const int slot = n_sinks + g;
-    const int rpos = (static_cast<size_t>(slot) < lk.comp_rope_pos.size()) ? lk.comp_rope_pos[static_cast<size_t>(slot)]
-                                                                           : (slot * ratio);
+    const size_t sidx = static_cast<size_t>(n_sinks + g);
+    if (sidx < lk.comp_is_rehydrated.size() && lk.comp_is_rehydrated[sidx] != 0U) {
+      ++dropped_rehydrated;
+      continue;
+    }
+    const int rpos = (sidx < lk.comp_rope_pos.size())
+                         ? lk.comp_rope_pos[sidx]
+                         : static_cast<int>((lk.comp_evicted_groups + static_cast<int>(live_rpos.size())) * ratio);
     ensure_rope_table_len(rpos + 2);
+    const size_t kv_off = h_live_kv.size();
+    const size_t ik_off = h_live_ik.size();
+    h_live_kv.resize(kv_off + static_cast<size_t>(hd));
+    h_live_ik.resize(ik_off + static_cast<size_t>(idx_d));
     apply_rope_norm_ref(h_evict_kv.data() + static_cast<size_t>(g) * hd,
                         h_cos_cmp_.data(), h_sin_cmp_.data(),
                         1, 1, hd, rope_dim, rpos, 1, /*inverse=*/true,
-                        h_evict_kv.data() + static_cast<size_t>(g) * hd);
+                        h_live_kv.data() + kv_off);
     apply_rope_norm_ref(h_evict_ik.data() + static_cast<size_t>(g) * idx_d,
                         h_cos_cmp_.data(), h_sin_cmp_.data(),
                         1, 1, idx_d, rope_dim, rpos, 1, /*inverse=*/true,
-                        h_evict_ik.data() + static_cast<size_t>(g) * idx_d);
+                        h_live_ik.data() + ik_off);
+    live_toks.push_back(sidx < lk.comp_group_tokens.size() ? lk.comp_group_tokens[sidx] : 0);
+    live_rpos.push_back(rpos);
   }
 
-  // Park in micro-pages into DeepMetalMultiStore (Tier-0 VRAM -> Tier-1 Host RAM -> Tier-3 NVMe spill).
+  // Park only newly evicted live slots into DeepMetalMultiStore (Tier-0 VRAM -> Tier-1 Host RAM -> Tier-3 NVMe).
+  const int n_live = static_cast<int>(live_rpos.size());
   const int mp = std::max(1, lk.thermal_store->geometry().micro_page_tokens);
   int parked_now = 0;
-  for (int off = 0; off < n_evict; off += mp) {
-    const int plen = std::min(mp, n_evict - off);
-    const int64_t logical_start =
-        static_cast<int64_t>(lk.comp_evicted_groups + off);
-    std::vector<const float*> k_ptrs = {h_evict_kv.data() + static_cast<size_t>(off) * hd};
+  for (int off = 0; off < n_live; off += mp) {
+    const int plen = std::min(mp, n_live - off);
+    const int64_t logical_start = static_cast<int64_t>(lk.comp_evicted_groups + off);
+    std::vector<const float*> k_ptrs = {h_live_kv.data() + static_cast<size_t>(off) * hd};
     std::vector<const float*> v_ptrs;
-    std::vector<const float*> aux_ptrs = {h_evict_ik.data() + static_cast<size_t>(off) * idx_d};
-    std::vector<int32_t> page_toks;
-    std::vector<int32_t> page_rpos;
-    page_toks.reserve(static_cast<size_t>(plen));
-    page_rpos.reserve(static_cast<size_t>(plen));
-    for (int g = 0; g < plen; ++g) {
-      const size_t sidx = static_cast<size_t>(n_sinks + off + g);
-      page_toks.push_back(sidx < lk.comp_group_tokens.size() ? lk.comp_group_tokens[sidx] : 0);
-      page_rpos.push_back(sidx < lk.comp_rope_pos.size() ? lk.comp_rope_pos[sidx]
-                                                         : static_cast<int32_t>((lk.comp_evicted_groups + off + g) * ratio));
-    }
+    std::vector<const float*> aux_ptrs = {h_live_ik.data() + static_cast<size_t>(off) * idx_d};
+    std::vector<int32_t> page_toks(live_toks.begin() + off, live_toks.begin() + off + plen);
+    std::vector<int32_t> page_rpos(live_rpos.begin() + off, live_rpos.begin() + off + plen);
     const int pid = lk.thermal_store->park_page_pre_rope_f32(
         logical_start, plen, k_ptrs, v_ptrs, &aux_ptrs, /*thermal_score=*/1.0, &page_toks);
     if (pid >= 0) {
@@ -1455,7 +1501,7 @@ void DeepSeekGpuBackend::maybe_compact_kv_source_layer(DeepSeekGpuSession& sess,
   }
 
   // Compact surviving hot tail down to [n_sinks .. n_sinks + tail_len).
-  // CSA window_kv_cache, comp_partial_kv, and comp_partial_score remain 100% untouched!
+  // CSA window_kv_cache, comp_partial_kv, and comp_partial_score remain 100% untouched.
   if (tail_len > 0) {
     float* d_kv_mut = static_cast<float*>(lk.compress_kv_cache.p);
     float* d_ik_mut = static_cast<float*>(lk.indexer_k_cache.p);
@@ -1466,12 +1512,16 @@ void DeepSeekGpuBackend::maybe_compact_kv_source_layer(DeepSeekGpuSession& sess,
     CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
   }
   lk.comp_len_seen = n_sinks + tail_len;
-  lk.comp_evicted_groups += n_evict;
+  lk.comp_evicted_groups += n_live;
+  lk.comp_rehydrated_groups = std::max(0, lk.comp_rehydrated_groups - dropped_rehydrated);
   if (static_cast<size_t>(n_sinks + n_evict) <= lk.comp_rope_pos.size()) {
     lk.comp_rope_pos.erase(lk.comp_rope_pos.begin() + n_sinks, lk.comp_rope_pos.begin() + n_sinks + n_evict);
   }
   if (static_cast<size_t>(n_sinks + n_evict) <= lk.comp_group_tokens.size()) {
     lk.comp_group_tokens.erase(lk.comp_group_tokens.begin() + n_sinks, lk.comp_group_tokens.begin() + n_sinks + n_evict);
+  }
+  if (static_cast<size_t>(n_sinks + n_evict) <= lk.comp_is_rehydrated.size()) {
+    lk.comp_is_rehydrated.erase(lk.comp_is_rehydrated.begin() + n_sinks, lk.comp_is_rehydrated.begin() + n_sinks + n_evict);
   }
   ++thermal_compactions_;
   thermal_pages_parked_ += static_cast<uint64_t>(parked_now);
@@ -1481,14 +1531,15 @@ void DeepSeekGpuBackend::maybe_rehydrate_kv_source_layer(DeepSeekGpuSession& ses
                                                          int layer_idx,
                                                          const float* d_q_pre_rope,
                                                          int n_q_tokens,
-                                                         std::span<const std::int32_t> query_tokens) {
+                                                         std::span<const std::int32_t> query_tokens,
+                                                         int reserve_new_groups) {
   if (!gpu_cfg_.thermal.enabled || n_q_tokens <= 0 || !d_q_pre_rope) return;
   auto& lk = sess.layer_kv_[static_cast<size_t>(layer_idx)];
   if (!lk.is_kv_source || !lk.thermal_store || lk.thermal_store->page_count() == 0 ||
       lk.comp_rehydrated_groups > 0) {
     return;
   }
-  const int avail = lk.max_comp - lk.comp_len_seen;
+  const int avail = lk.max_comp - lk.comp_len_seen - std::max(0, reserve_new_groups);
   if (avail <= 0) return;
 
   const auto& cfg = pack_.config;
@@ -1562,10 +1613,15 @@ void DeepSeekGpuBackend::maybe_rehydrate_kv_source_layer(DeepSeekGpuSession& ses
                                cudaMemcpyHostToDevice, ctx_.stream));
     CUDA_CHECK(cudaMemcpyAsync(d_ik, rehy_ik.data(), rehy_ik.size() * sizeof(float),
                                cudaMemcpyHostToDevice, ctx_.stream));
+    const size_t old_len = static_cast<size_t>(lk.comp_len_seen);
+    if (lk.comp_rope_pos.size() < old_len) lk.comp_rope_pos.resize(old_len, 0);
+    if (lk.comp_group_tokens.size() < old_len) lk.comp_group_tokens.resize(old_len, 0);
+    if (lk.comp_is_rehydrated.size() < old_len) lk.comp_is_rehydrated.resize(old_len, 0U);
     lk.comp_len_seen += added_groups;
     lk.comp_rehydrated_groups += added_groups;
     lk.comp_rope_pos.insert(lk.comp_rope_pos.end(), rehy_rpos.begin(), rehy_rpos.end());
     lk.comp_group_tokens.resize(static_cast<size_t>(lk.comp_len_seen), 0);
+    lk.comp_is_rehydrated.resize(static_cast<size_t>(lk.comp_len_seen), 1U);
     thermal_pages_rehydrated_ += static_cast<uint64_t>(pages_ok);
     active_comp_slots_peak_ = std::max<uint64_t>(active_comp_slots_peak_, static_cast<uint64_t>(lk.comp_len_seen));
   }
@@ -1670,6 +1726,7 @@ bool DeepSeekGpuBackend::run_chunk_forward(
   int shared_topk_width = 0;
   int shared_comp_len = 0;
   int shared_evicted_groups = 0;
+  int shared_rehydrated_groups = 0;
 
   for (int li = 0; li < L; ++li) {
     const auto& dl = d_layers_[static_cast<size_t>(li)];
@@ -1697,11 +1754,11 @@ bool DeepSeekGpuBackend::run_chunk_forward(
           nullptr, static_cast<const uint8_t*>(ws_.eg_mask.p),
           eg_cols, seq_len * eg_cols, cfg.engram_head_dim,
           static_cast<float*>(ws_.eg_emb.p), ctx_.stream));
-      CUDA_CHECK(launch_ggml_linear_f32(
+      CUDA_CHECK(dispatch_linear_f32(
           dl.engram_wkv_type, dl.engram_wkv.p,
           static_cast<const float*>(ws_.eg_emb.p), seq_len, (hc + 1) * dim,
           eg_cols * cfg.engram_head_dim,
-          static_cast<float*>(ws_.eg_kv_all.p), ctx_.stream));
+          static_cast<float*>(ws_.eg_kv_all.p)));
       CUDA_CHECK(launch_split_engram_kv_f32(
           static_cast<const float*>(ws_.eg_kv_all.p), seq_len, hc, dim,
           static_cast<float*>(ws_.eg_k.p), static_cast<float*>(ws_.eg_v.p), ctx_.stream));
@@ -1755,7 +1812,8 @@ bool DeepSeekGpuBackend::run_chunk_forward(
                                    static_cast<const float*>(ws_.qr.p), seq_len, nh * hd, ql,
                                    static_cast<float*>(ws_.q.p)));
     if (allow_thermal_rehydrate && is_kv_src && lk.thermal_store && lk.thermal_store->page_count() > 0) {
-      maybe_rehydrate_kv_source_layer(sess, li, static_cast<const float*>(ws_.q.p), seq_len, chunk_tokens);
+      const int reserve_new = (ratio > 0) ? (((start_pos + seq_len) / ratio) - (start_pos / ratio)) : 0;
+      maybe_rehydrate_kv_source_layer(sess, li, static_cast<const float*>(ws_.q.p), seq_len, chunk_tokens, reserve_new);
     }
     CUDA_CHECK(launch_apply_rope_norm_f32(static_cast<float*>(ws_.q.p), d_cos, d_sin,
                                            seq_len, nh, hd, rope_dim, start_pos, 1, false, ctx_.stream));
@@ -1813,7 +1871,7 @@ bool DeepSeekGpuBackend::run_chunk_forward(
             static_cast<float*>(ws_.latent.p), &new_groups, ctx_.stream));
         if (new_groups > 0) {
           if (gpu_cfg_.thermal.enabled && lk.comp_len_seen + new_groups > lk.max_comp) {
-            maybe_compact_kv_source_layer(sess, li);
+            maybe_compact_kv_source_layer(sess, li, new_groups);
           }
           const int phys_write_off = (lk.comp_evicted_groups == 0 && lk.comp_rehydrated_groups == 0)
                                          ? logical_write_off
@@ -1849,12 +1907,14 @@ bool DeepSeekGpuBackend::run_chunk_forward(
             if (static_cast<size_t>(new_len) > lk.comp_rope_pos.size()) {
               lk.comp_rope_pos.resize(static_cast<size_t>(new_len), 0);
               lk.comp_group_tokens.resize(static_cast<size_t>(new_len), 0);
+              lk.comp_is_rehydrated.resize(static_cast<size_t>(new_len), 0U);
             }
             for (int g = 0; g < new_groups; ++g) {
               const size_t sidx = static_cast<size_t>(phys_write_off + g);
               lk.comp_rope_pos[sidx] = rope_pos0 + g * ratio;
               const int tok_rel = std::min(seq_len - 1, std::max(0, (rope_pos0 + g * ratio) - start_pos));
               lk.comp_group_tokens[sidx] = chunk_tokens[static_cast<size_t>(tok_rel)];
+              lk.comp_is_rehydrated[sidx] = 0U;
             }
           }
           lk.comp_len_seen = new_len;
@@ -1864,11 +1924,13 @@ bool DeepSeekGpuBackend::run_chunk_forward(
         shared_index_k = static_cast<const float*>(lk.indexer_k_cache.p);
         shared_comp_len = lk.comp_len_seen;
         shared_evicted_groups = lk.comp_evicted_groups;
+        shared_rehydrated_groups = lk.comp_rehydrated_groups;
         shared_topk_width = 0;
       }
 
       const int compress_len = (shared_compress_kv != nullptr) ? shared_comp_len : (end_pos / ratio);
-      const int eff_start_pos = std::max(0, start_pos - shared_evicted_groups * ratio);
+      const int eff_start_pos =
+          std::max(0, start_pos + (shared_rehydrated_groups - shared_evicted_groups) * ratio);
 
       if (compress_len > 0 && is_idx_src && shared_index_k != nullptr) {
         CUDA_CHECK(dispatch_linear_f32(dl.idx_qb_type, dl.indexer_attn_q_b.p,
@@ -1908,6 +1970,8 @@ bool DeepSeekGpuBackend::run_chunk_forward(
             static_cast<float*>(ws_.scores_ws.p), static_cast<float*>(ws_.bmax_ws.p),
             cfg.candidate_topk_blocks, cfg.candidate_block_size, out_cmask,
             static_cast<int32_t*>(ws_.topk_idxs.p), &shared_topk_width, ctx_.stream));
+        last_indexer_comp_vis_ = static_cast<uint64_t>((eff_start_pos + seq_len) / ratio);
+        last_indexer_comp_len_ = static_cast<uint64_t>(compress_len);
         if (out_cmask != nullptr) {
           shared_cand_mask = out_cmask;
           shared_cand_width = compress_len;
@@ -2095,18 +2159,18 @@ bool DeepSeekGpuBackend::run_chunk_forward(
             1, dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
       }
     } else {
-      CUDA_CHECK(launch_ggml_linear_f32(
+      CUDA_CHECK(dispatch_linear_f32(
           dl.sh_g_type, dl.ffn_gate_shexp.p, static_cast<const float*>(ws_.x_norm.p),
-          seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_g.p), ctx_.stream));
-      CUDA_CHECK(launch_ggml_linear_f32(
+          seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_g.p)));
+      CUDA_CHECK(dispatch_linear_f32(
           dl.sh_u_type, dl.ffn_up_shexp.p, static_cast<const float*>(ws_.x_norm.p),
-          seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_u.p), ctx_.stream));
+          seq_len, inter_dim, dim, static_cast<float*>(ws_.sh_u.p)));
       CUDA_CHECK(launch_clamp_swiglu_f32(
           static_cast<const float*>(ws_.sh_g.p), static_cast<const float*>(ws_.sh_u.p),
           seq_len * inter_dim, cfg.swiglu_limit, static_cast<float*>(ws_.sh_h.p), ctx_.stream));
-      CUDA_CHECK(launch_ggml_linear_f32(
+      CUDA_CHECK(dispatch_linear_f32(
           dl.sh_d_type, dl.ffn_down_shexp.p, static_cast<const float*>(ws_.sh_h.p),
-          seq_len, dim, inter_dim, static_cast<float*>(ws_.moe_out.p), ctx_.stream));
+          seq_len, dim, inter_dim, static_cast<float*>(ws_.moe_out.p)));
 
       std::unordered_map<int32_t, std::vector<std::pair<int32_t, float>>> grouped;
       std::vector<int32_t> order;
@@ -2444,6 +2508,7 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
   std::vector<const float*> slot_shared_ik(static_cast<size_t>(B), nullptr);
   std::vector<int> slot_shared_clen(static_cast<size_t>(B), 0);
   std::vector<int> slot_shared_evict(static_cast<size_t>(B), 0);
+  std::vector<int> slot_shared_rehy(static_cast<size_t>(B), 0);
   std::vector<int> slot_shared_topkw(static_cast<size_t>(B), 0);
   std::vector<std::vector<uint8_t>> slot_cand_host(static_cast<size_t>(B));
   std::vector<int> slot_cand_width(static_cast<size_t>(B), 0);
@@ -2585,7 +2650,7 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
               static_cast<float*>(ws_.latent.p), &new_groups, ctx_.stream));
           if (new_groups > 0) {
             if (gpu_cfg_.thermal.enabled && lk.comp_len_seen + new_groups > lk.max_comp) {
-              maybe_compact_kv_source_layer(sess, li);
+              maybe_compact_kv_source_layer(sess, li, new_groups);
             }
             const int phys_write_off = (lk.comp_evicted_groups == 0 && lk.comp_rehydrated_groups == 0)
                                            ? logical_write_off
@@ -2619,9 +2684,11 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
               if (static_cast<size_t>(new_len) > lk.comp_rope_pos.size()) {
                 lk.comp_rope_pos.resize(static_cast<size_t>(new_len), 0);
                 lk.comp_group_tokens.resize(static_cast<size_t>(new_len), 0);
+                lk.comp_is_rehydrated.resize(static_cast<size_t>(new_len), 0U);
               }
               lk.comp_rope_pos[static_cast<size_t>(phys_write_off)] = rope_pos0;
               lk.comp_group_tokens[static_cast<size_t>(phys_write_off)] = tokens[static_cast<size_t>(b)];
+              lk.comp_is_rehydrated[static_cast<size_t>(phys_write_off)] = 0U;
             }
             lk.comp_len_seen = new_len;
           }
@@ -2629,11 +2696,13 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
           slot_shared_ik[static_cast<size_t>(b)] = static_cast<const float*>(lk.indexer_k_cache.p);
           slot_shared_clen[static_cast<size_t>(b)] = lk.comp_len_seen;
           slot_shared_evict[static_cast<size_t>(b)] = lk.comp_evicted_groups;
+          slot_shared_rehy[static_cast<size_t>(b)] = lk.comp_rehydrated_groups;
           slot_shared_topkw[static_cast<size_t>(b)] = 0;
         }
 
         const int clen = slot_shared_clen[static_cast<size_t>(b)];
-        const int eff_sp = std::max(0, sp - slot_shared_evict[static_cast<size_t>(b)] * ratio);
+        const int eff_sp = std::max(0, sp + (slot_shared_rehy[static_cast<size_t>(b)] -
+                                             slot_shared_evict[static_cast<size_t>(b)]) * ratio);
 
         if (clen > 0 && is_idx_src && slot_shared_ik[static_cast<size_t>(b)] != nullptr) {
           float* d_iq_b = static_cast<float*>(ws_.idx_q.p) +
@@ -2661,6 +2730,8 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
               static_cast<float*>(ws_.scores_ws.p), static_cast<float*>(ws_.bmax_ws.p),
               cfg.candidate_topk_blocks, cfg.candidate_block_size, out_cmask,
               static_cast<int32_t*>(ws_.topk_idxs.p), &topkw, ctx_.stream));
+          last_indexer_comp_vis_ = static_cast<uint64_t>((eff_sp + 1) / ratio);
+          last_indexer_comp_len_ = static_cast<uint64_t>(clen);
           slot_shared_topkw[static_cast<size_t>(b)] = topkw;
           if (B > 1 && topkw > 0) {
             slot_topk_host[static_cast<size_t>(b)].resize(static_cast<size_t>(topkw));
@@ -3250,10 +3321,20 @@ DeepSeekThermalStats DeepSeekGpuBackend::thermal_stats() const {
   s.pages_parked = thermal_pages_parked_;
   s.pages_rehydrated = thermal_pages_rehydrated_;
   s.active_compressed_slots_peak = active_comp_slots_peak_;
+  s.last_indexer_comp_vis = last_indexer_comp_vis_;
+  s.last_indexer_comp_len = last_indexer_comp_len_;
+  for (const auto& sess : sessions_) {
+    if (!sess) continue;
+    for (const auto& lk : sess->layer_kv_) {
+      s.live_rehydrated_groups =
+          std::max<uint64_t>(s.live_rehydrated_groups, static_cast<uint64_t>(std::max(0, lk.comp_rehydrated_groups)));
+    }
+  }
   if (cold_tier_state_) {
     s.vram_cold_bytes = cold_tier_state_->live_vram_bytes.load(std::memory_order_relaxed);
     s.host_cold_bytes = cold_tier_state_->live_host_bytes.load(std::memory_order_relaxed);
     s.nvme_spill_bytes = cold_tier_state_->live_nvme_bytes.load(std::memory_order_relaxed);
+    s.nvme_spill_cursor_bytes = cold_tier_state_->nvme_cursor.load(std::memory_order_relaxed);
     s.vram_uploads = cold_tier_state_->vram_uploads.load(std::memory_order_relaxed);
     s.vram_downloads = cold_tier_state_->vram_downloads.load(std::memory_order_relaxed);
     s.nvme_writes = cold_tier_state_->nvme_writes.load(std::memory_order_relaxed);
@@ -3507,7 +3588,8 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   int pos = static_cast<int>(reused);
 
   // Persistent multi-session host-RAM parking (bounded by park_host_mb, q_tail=24 pre-tail boundary).
-  const bool allow_park = effective_prefix_cache && parked_cache_.budget_bytes() > 0 &&
+  const bool allow_park = effective_prefix_cache && !gpu_cfg_.thermal.enabled &&
+                          parked_cache_.budget_bytes() > 0 &&
                           req.prompt.images.empty() && req_identity.is_reusable_with(req_identity);
   const int root_target =
       (allow_park && req.prompt.root_prefix_tokens > static_cast<int>(reused) &&
@@ -3710,12 +3792,13 @@ void register_deepseek_cuda_backend() {
           gpu_cfg.placement.allow_engram_nvme_mmap = true;
           gpu_cfg.require_verified_pack = !rt.deep_allow_unverified;
 
-          // Wire ThermalKvMulti configuration from RuntimeOptions (#2106 G2).
+          // Wire ThermalKvMulti configuration from RuntimeOptions.
           gpu_cfg.thermal.enabled = !rt.strict_dense;
           gpu_cfg.thermal.vram_max_tokens = rt.elastic_vram_max_tokens;
           gpu_cfg.thermal.vram_target_tokens = rt.elastic_vram_target_tokens;
           gpu_cfg.thermal.nvme_spill_file = rt.elastic_nvme_spill_file;
-          if (rt.elastic_ram_q4_cap_gib > 0) {
+          if (rt.elastic_ram_q4_cap_gib > 0 ||
+              (rt.elastic_ram_q4_cap_gib == 0 && !rt.elastic_nvme_spill_file.empty())) {
             gpu_cfg.thermal.ram_q4_cap_bytes = static_cast<uint64_t>(rt.elastic_ram_q4_cap_gib) << 30;
           }
           if (rt.elastic_q_tail_tokens > 0) {

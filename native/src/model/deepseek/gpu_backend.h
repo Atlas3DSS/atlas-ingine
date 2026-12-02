@@ -1,6 +1,6 @@
 #pragma once
 
-// Full-model GPU ModelBackend adapter for DeepSeek-V4.1-Flash-1017 (#833 Phase 2 + #2106 AgentX).
+// Full-model GPU ModelBackend adapter for DeepSeek-V4.1-Flash-1017.
 // Combines DeviceContext + VramLruSlab + registered HostRegion + TieredDmaStream + PinnedBounceRing
 // + DeepSeekTieredHostStore (POSIX mmap Engram, GGUF & HF Safetensors) + ThermalKvMulti (Tier-0 VRAM
 // Q4_0 + Host RAM + CRC32C NVMe spill) + B=1..16 multi-slot chunked-prefill SRPT pool + cuBLASLt
@@ -63,6 +63,10 @@ struct DeepSeekThermalStats {
   uint64_t nvme_reads = 0;
   uint64_t host_fallbacks = 0;
   uint64_t active_compressed_slots_peak = 0;
+  uint64_t last_indexer_comp_vis = 0;
+  uint64_t last_indexer_comp_len = 0;
+  uint64_t live_rehydrated_groups = 0;
+  uint64_t nvme_spill_cursor_bytes = 0;
 };
 
 struct DeepSeekGpuRuntimeConfig {
@@ -133,6 +137,7 @@ class DeepSeekGpuSession final : public ingine::model::BackendSession {
     int comp_rehydrated_groups = 0;            // Cold compressed groups rehydrated into VRAM for query
     std::vector<int32_t> comp_rope_pos;        // Exact original compressed RoPE pos for each active slot
     std::vector<int32_t> comp_group_tokens;    // Representative token id per active compressed slot
+    std::vector<uint8_t> comp_is_rehydrated;   // 1 if slot was rehydrated from thermal_store (already parked)
     std::unordered_map<int64_t, std::vector<int32_t>> parked_page_rope_pos;
     std::shared_ptr<ingine::thermal_multi::DeepMetalMultiStore> thermal_store;
   };
@@ -151,6 +156,7 @@ class DeepSeekGpuSession final : public ingine::model::BackendSession {
   void allocate_gpu_kv_locked();
   void init_thermal_stores_locked();
   void reset_locked();
+  bool has_compacted_or_rehydrated_kv_locked() const noexcept;
 
   ingine::model::BackendStateIdentity identity_;
   DeepSeekV41Config config_;
@@ -186,7 +192,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   bool supports_images() const override { return capabilities_.supports_images; }
   std::string offload_summary() const override;
 
-  // Multi-slot continuous batching + chunked-prefill SRPT scheduler interface (#2106 G3).
+  // Multi-slot continuous batching + chunked-prefill SRPT scheduler interface.
   int max_batch_size() const override { return static_cast<int>(sessions_.size()); }
   bool supports_chunked_prefill() const override { return true; }
   bool can_admit_slot(int prompt_tokens, int max_new_tokens) const override;
@@ -263,7 +269,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   ingine::model::ResidencyReport residency_report() const override;
   ingine::model::AdmissionEstimate admission_estimate(int max_ctx, int max_batch) const override;
 
-  // Phase 2 + #2106 observability APIs.
+  // Observability and diagnostic APIs.
   std::size_t save_session_checkpoint(int slot = 0);
   bool last_eval_restored_checkpoint() const noexcept;
   std::size_t last_eval_reused_tokens() const noexcept;
@@ -388,12 +394,13 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
 
   // Thermal KV compaction + query-tail pre-RoPE retrieval/rehydration on kv_source layers
   // (keeps CSA window_kv_cache + comp_partial_kv + comp_partial_score 100% untouched & exact).
-  void maybe_compact_kv_source_layer(DeepSeekGpuSession& sess, int layer_idx);
+  void maybe_compact_kv_source_layer(DeepSeekGpuSession& sess, int layer_idx, int incoming_groups = 0);
   void maybe_rehydrate_kv_source_layer(DeepSeekGpuSession& sess,
                                        int layer_idx,
                                        const float* d_q_pre_rope,
                                        int n_q_tokens,
-                                       std::span<const std::int32_t> query_tokens);
+                                       std::span<const std::int32_t> query_tokens,
+                                       int reserve_new_groups = 0);
 
   // Linear dispatch: routes m >= 2 through cuBLASLt Tensor Cores when enabled, m == 1 to warp GEMV.
   cudaError_t dispatch_linear_f32(GgmlType type,
@@ -485,6 +492,8 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   mutable uint64_t thermal_pages_parked_ = 0;
   mutable uint64_t thermal_pages_rehydrated_ = 0;
   mutable uint64_t active_comp_slots_peak_ = 0;
+  mutable uint64_t last_indexer_comp_vis_ = 0;
+  mutable uint64_t last_indexer_comp_len_ = 0;
 
   std::vector<std::unique_ptr<DeepSeekGpuSession>> sessions_;
   std::vector<bool> session_in_use_;
