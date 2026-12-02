@@ -1631,6 +1631,31 @@ void test_mixed_vram_pp_stage_planner_262k() {
   CHECK(total_kv_bf16 == 7247757312ull);
   CHECK(total_kv_f32 == total_kv_bf16 * 2ull);
 
+  // [B1] Verify kv_q4 (144 B/head for hd=256) and idx_k_pooled_caches accounting in visit/layer bytes.
+  {
+    std::uint64_t total_kv_q4 = 0, total_kv_bf16_pool = 0, total_kv_q4_pool = 0;
+    for (int il = 0; il < 48; ++il) {
+      if (!c.is_linear(il)) {
+        total_kv_q4 += qwen4exp_layer_kv_state_bytes(c, il, 262144, true, /*kv_q4=*/true, /*pooled=*/false);
+        total_kv_bf16_pool += qwen4exp_layer_kv_state_bytes(c, il, 262144, true, /*kv_q4=*/false, /*pooled=*/true);
+        total_kv_q4_pool += qwen4exp_layer_kv_state_bytes(c, il, 262144, true, /*kv_q4=*/true, /*pooled=*/true);
+      }
+    }
+    // 12 full layers * 262144: Q4_0 KV = 2 * 288 B/tok vs BF16 2 * 1024 B/tok (saves 1472 B/tok/layer = 4630511616 B).
+    CHECK(total_kv_bf16 - total_kv_q4 == 12ull * 262144ull * 1472ull);
+    // Pooled cache delta across all QSA layers: (262144 / 4) * idx_dim * 4 bytes per QSA layer.
+    std::uint64_t expected_pool_delta = 0;
+    for (int il = 0; il < 48; ++il) {
+      if (!c.is_linear(il) && c.has_qsa(il) && c.compress_ratios[static_cast<std::size_t>(il)] > 0) {
+        expected_pool_delta += static_cast<std::uint64_t>(262144 / c.compress_ratios[static_cast<std::size_t>(il)]) *
+                               static_cast<std::uint64_t>(c.indexer_key_length) * sizeof(float);
+      }
+    }
+    CHECK(expected_pool_delta > 0);
+    CHECK(total_kv_bf16_pool - total_kv_bf16 == expected_pool_delta);
+    CHECK(total_kv_q4_pool - total_kv_q4 == expected_pool_delta);
+  }
+
   // Build realistic 48-layer per-layer costs for both Elastic-56g (Mode A fit) and tight GGUF-72g @ 262K.
   const std::uint64_t embed_cost = 640ull * 1024ull * 1024ull;   // ~0.63 GiB
   const std::uint64_t head_cost = 1280ull * 1024ull * 1024ull;   // ~1.25 GiB (output_weight + output_hc)

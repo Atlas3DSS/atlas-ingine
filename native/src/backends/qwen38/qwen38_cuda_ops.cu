@@ -5004,6 +5004,9 @@ void qwen38_cuda_causal_conv1d_silu_ring_prefill_f32(const float* x_seq, const f
   if (kernel_size < 1 || kernel_size > 8) {
     throw std::invalid_argument("causal_conv1d_silu_ring unsupported kernel_size");
   }
+  if (seq_len > 1 && out_seq == x_seq) {
+    throw std::invalid_argument("causal_conv1d_silu_ring_prefill_f32 does not support in-place out_seq == x_seq for seq_len > 1");
+  }
   const unsigned int gx = static_cast<unsigned int>((conv_dim + 255) / 256);
   if (seq_len == 1) {
     causal_conv1d_silu_ring_step_kernel<<<gx, 256, 0, stream>>>(x_seq, conv_weight, conv_dim, kernel_size,

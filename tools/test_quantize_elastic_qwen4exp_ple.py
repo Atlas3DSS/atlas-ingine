@@ -301,7 +301,32 @@ class QuantizeElasticPleTest(unittest.TestCase):
             self.assertTrue(torch.equal(s_folded, s_inline))
             man = json.loads((base_dir / "atlas_elastic_manifest.json").read_text())
             sh_row = next(s for s in man["shards"] if s["filename"] == "model-00002-of-00002.safetensors")
-            self.assertEqual(sh_row["sha256"], qe.sha256_file(base_dir / "model-00002-of-00002.safetensors"))
+            sha_after_first = qe.sha256_file(base_dir / "model-00002-of-00002.safetensors")
+            self.assertEqual(sh_row["sha256"], sha_after_first)
+            self.assertAlmostEqual(float(man["wiener_beta_folded"]["0"]), beta_l, places=6)
+
+            # [B2] Duplicate fold without --force-refold must fail closed and leave shards untouched.
+            with self.assertRaises(ValueError):
+                qe.fold_wiener_beta_into_pack(base_dir, {0: 1.05})
+            with self.assertRaises(ValueError):
+                qe.fold_wiener_beta_into_pack(inline_dir, {0: 1.05})
+            self.assertEqual(qe.sha256_file(base_dir / "model-00002-of-00002.safetensors"), sha_after_first)
+            s_still = load_file(str(base_dir / "model-00002-of-00002.safetensors"))["blk.0.ffn_down_exps.weight_scale_2"]
+            self.assertTrue(torch.equal(s_still, s_folded))
+
+            # Explicit --force-refold applies cumulative scaling and stamps the cumulative product.
+            beta_2 = 1.05
+            beta2_json = root / "betas2.json"
+            beta2_json.write_text(json.dumps({"layers": {"0": beta_2}}) + "\n")
+            _run_quant([
+                "--fold-wiener-only", "--force-refold", "--dst", str(base_dir), "--wiener-beta-json", str(beta2_json),
+            ])
+            s_refold = load_file(str(base_dir / "model-00002-of-00002.safetensors"))["blk.0.ffn_down_exps.weight_scale_2"]
+            self.assertTrue(torch.allclose(s_refold, s_base * (beta_l * beta_2), atol=1e-6, rtol=1e-6))
+            man2 = json.loads((base_dir / "atlas_elastic_manifest.json").read_text())
+            qcfg2 = json.loads((base_dir / "hf_quant_config.json").read_text())
+            self.assertAlmostEqual(float(man2["wiener_beta_folded"]["0"]), beta_l * beta_2, places=6)
+            self.assertAlmostEqual(float(qcfg2["atlas_elastic"]["wiener_beta_folded"]["0"]), beta_l * beta_2, places=6)
 
 
 if __name__ == "__main__":

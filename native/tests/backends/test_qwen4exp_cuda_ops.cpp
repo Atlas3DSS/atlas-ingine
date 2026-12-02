@@ -2816,6 +2816,38 @@ void test_pooled_qsa_rings_fused_pairs_and_kv_q4(std::mt19937& rng, cudaStream_t
       CUDA_CHECK(cudaEventDestroy(ev1));
     }
   }
+  // [B3] Public ring conv1d input guards (in-place aliasing for m > 1, negative ring_pos, bad kern/dil).
+  {
+    DevVec<float> dummy(128);
+    auto expect_invalid = [](auto&& fn) {
+      bool threw = false;
+      try {
+        fn();
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      }
+      CHECK(threw);
+    };
+    expect_invalid([&]() {
+      ple_conv_residual_ring_prefill_f32_cuda(dummy.p, dummy.p, dummy.p, dummy.p, dummy.p, dummy.p, 2, 16, 4, 3, 0,
+                                              stream);
+    });
+    expect_invalid([&]() {
+      ple_conv_residual_ring_prefill_f32_cuda(dummy.p, dummy.p, dummy.p, dummy.p, dummy.p, dummy.p + 32, 1, 16, 4, 3,
+                                              -1, stream);
+    });
+    expect_invalid([&]() {
+      ple_conv_residual_ring_prefill_f32_cuda(dummy.p, dummy.p, dummy.p, dummy.p, dummy.p, dummy.p + 32, 1, 16, 0, 3,
+                                              0, stream);
+    });
+    expect_invalid([&]() {
+      ple_conv_residual_ring_prefill_f32_cuda(dummy.p, dummy.p, dummy.p, dummy.p, dummy.p, dummy.p + 32, 1, 16, 4, 0,
+                                              0, stream);
+    });
+    expect_invalid([&]() {
+      gdn_conv1d_silu_ring_prefill_f32_cuda(dummy.p, dummy.p, dummy.p, dummy.p, 2, 16, 4, stream);
+    });
+  }
   std::printf("PASS test_pooled_qsa_rings_fused_pairs_and_kv_q4\n");
 }
 

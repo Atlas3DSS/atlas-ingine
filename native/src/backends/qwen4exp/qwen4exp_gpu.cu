@@ -153,9 +153,7 @@ struct DevBuf {
   std::uint8_t* u8() noexcept { return static_cast<std::uint8_t*>(p); }
   const std::uint8_t* u8() const noexcept { return static_cast<const std::uint8_t*>(p); }
   std::int32_t* i32() noexcept { return static_cast<std::int32_t*>(p); }
-  const std::int32_t* i32() const noexcept { return static_cast<const std::int32_t*>(p); }
   std::int64_t* i64() noexcept { return static_cast<std::int64_t*>(p); }
-  const std::int64_t* i64() const noexcept { return static_cast<const std::int64_t*>(p); }
 };
 
 void ensure_dev_buf(DevBuf& buf, std::size_t need_bytes, cudaStream_t stream) {
@@ -1178,7 +1176,8 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
       for (const auto& [name, entry] : impl_->gguf->tensors()) add_tensor_cost(name, entry.byte_size);
     }
     for (const auto& vs : impl_->visit_schedule) {
-      const std::uint64_t kv_b = qwen4exp_visit_kv_state_bytes(c, vs, options.max_ctx, options.kv_bf16);
+      const std::uint64_t kv_b = qwen4exp_visit_kv_state_bytes(
+          c, vs, options.max_ctx, impl_->opts.kv_bf16, impl_->opts.kv_q4, impl_->opts.use_qsa_pooled_cache);
       full_layer_cost[static_cast<std::size_t>(vs.layer)] += kv_b;
       resident_layer_cost[static_cast<std::size_t>(vs.layer)] += kv_b;
     }
@@ -1932,7 +1931,8 @@ AdmissionEstimate Qwen4ExpGpuBackend::admission_estimate(int max_ctx, int max_ba
   const auto& c = config();
   std::uint64_t state_bytes = 0;
   for (const auto& vs : impl_->visit_schedule) {
-    state_bytes += qwen4exp_visit_kv_state_bytes(c, vs, max_ctx, impl_->opts.kv_bf16);
+    state_bytes += qwen4exp_visit_kv_state_bytes(c, vs, max_ctx, impl_->opts.kv_bf16, impl_->opts.kv_q4,
+                                                 impl_->opts.use_qsa_pooled_cache);
   }
   est.required_device_bytes = load_stats_.dense_device_bytes + state_bytes * std::max(1, max_batch) +
                               256ull * 1024ull * 1024ull;

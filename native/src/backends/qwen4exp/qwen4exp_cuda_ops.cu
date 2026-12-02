@@ -4190,6 +4190,12 @@ void ple_conv_residual_ring_prefill_f32_cuda(const float* hidden_in, const float
                                              int hc_dim, int kern, int dil, std::int64_t ring_pos,
                                              cudaStream_t stream) {
   if (m <= 0 || hc_dim <= 0) return;
+  if (ring_pos < 0 || kern < 1 || dil < 1) {
+    throw std::invalid_argument("ple_conv_residual_ring_prefill_f32_cuda requires ring_pos >= 0, kern >= 1, dil >= 1");
+  }
+  if (m > 1 && hidden_out == normed) {
+    throw std::invalid_argument("ple_conv_residual_ring_prefill_f32_cuda does not support in-place hidden_out == normed for m > 1");
+  }
   const unsigned int gx = static_cast<unsigned int>((hc_dim + 255) / 256);
   if (m == 1) {
     ple_conv_residual_ring_step_kernel<<<gx, 256, 0, stream>>>(hidden_in, gated, normed, w_conv1d, ple_conv_ring,
@@ -4208,6 +4214,9 @@ void gdn_conv1d_silu_ring_prefill_f32_cuda(const float* qkv_mixed, const float* 
   if (m <= 0 || conv_dim <= 0) return;
   if (conv_kernel < 1 || conv_kernel > 8) {
     throw std::invalid_argument("gdn_conv1d_silu_ring_prefill_f32_cuda: unsupported conv_kernel");
+  }
+  if (m > 1 && out_seq == qkv_mixed) {
+    throw std::invalid_argument("gdn_conv1d_silu_ring_prefill_f32_cuda does not support in-place out_seq == qkv_mixed for m > 1");
   }
   const unsigned int gx = static_cast<unsigned int>((conv_dim + 255) / 256);
   if (m == 1) {

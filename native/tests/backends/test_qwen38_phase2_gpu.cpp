@@ -2357,6 +2357,19 @@ void test_phase6_conv_ring_and_fused_in_proj_ba_parity(const std::filesystem::pa
     CHECK(r_off == r_on);
   }
 
+  // [B3] Public qwen38 ring conv1d prefill must reject in-place out_seq == x_seq when seq_len > 1.
+  {
+    float* dummy = nullptr;
+    CHECK(cudaMalloc(&dummy, 64 * sizeof(float)) == cudaSuccess);
+    bool threw = false;
+    try {
+      qwen38_cuda_causal_conv1d_silu_ring_prefill_f32(dummy, dummy, 2, 16, 4, dummy, dummy, stream);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    cudaFree(dummy);
+    CHECK(threw);
+  }
   CHECK(cudaStreamDestroy(stream) == cudaSuccess);
   std::printf("  [OK] Phase 6 fused BF16 in_proj_ba + coalesced 3-tap GDN conv1d ring (0-ULP + CUDA Graph E2E parity)\n");
 }

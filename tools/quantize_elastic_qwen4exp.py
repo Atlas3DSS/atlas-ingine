@@ -634,14 +634,42 @@ def load_wiener_beta_json(path: Path) -> dict[int, float]:
 
 
 def fold_wiener_beta_into_pack(
-    pack_dir: Path, layer_betas: dict[int, float], include_shared: bool = False
+    pack_dir: Path,
+    layer_betas: dict[int, float],
+    include_shared: bool = False,
+    force_refold: bool = False,
 ) -> dict[str, Any]:
-    """Fold per-layer Wiener beta_l into down_proj outer scale tensors in-place (0 extra FLOPs/VRAM)."""
+    """Fold per-layer Wiener beta_l into down_proj outer scale tensors in-place (0 extra FLOPs/VRAM).
+
+    Fails closed with ValueError if any target layer was already folded into this pack unless
+    force_refold=True (in which case cumulative beta products are recorded in pack metadata).
+    """
     from safetensors.torch import load_file
 
     idx_path = pack_dir / "model.safetensors.index.json"
     if not idx_path.is_file():
         raise FileNotFoundError(f"Missing index file in Elastic pack: {idx_path}")
+
+    man_path = pack_dir / "atlas_elastic_manifest.json"
+    qcfg_path = pack_dir / "hf_quant_config.json"
+    man = json.loads(man_path.read_text(encoding="utf-8")) if man_path.is_file() else None
+    qcfg = json.loads(qcfg_path.read_text(encoding="utf-8")) if qcfg_path.is_file() else None
+
+    existing_folded: dict[str, float] = {}
+    if isinstance(man, dict) and isinstance(man.get("wiener_beta_folded"), dict):
+        for k, v in man["wiener_beta_folded"].items():
+            existing_folded[str(k)] = float(v)
+    elif isinstance(qcfg, dict) and isinstance(qcfg.get("atlas_elastic", {}).get("wiener_beta_folded"), dict):
+        for k, v in qcfg["atlas_elastic"]["wiener_beta_folded"].items():
+            existing_folded[str(k)] = float(v)
+
+    already = sorted(il for il in layer_betas if str(il) in existing_folded)
+    if already and not force_refold:
+        raise ValueError(
+            f"Refusing to double-fold Wiener beta on layer(s) {already}; "
+            "already recorded in wiener_beta_folded (pass --force-refold to apply cumulative scaling)"
+        )
+
     idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
     wm: dict[str, str] = idx_data["weight_map"]
 
@@ -671,25 +699,29 @@ def fold_wiener_beta_into_pack(
             sidecar.unlink()
         updated_shards[fname] = (fpath.stat().st_size, sha256_file(fpath))
 
-    man_path = pack_dir / "atlas_elastic_manifest.json"
-    if man_path.is_file():
-        man = json.loads(man_path.read_text(encoding="utf-8"))
+    merged_folded: dict[str, float] = dict(existing_folded)
+    for il, beta in sorted(layer_betas.items()):
+        sk = str(il)
+        merged_folded[sk] = float(merged_folded[sk]) * float(beta) if sk in merged_folded else float(beta)
+    ordered_folded = {str(k): merged_folded[str(k)] for k in sorted(int(x) for x in merged_folded)}
+
+    if isinstance(man, dict):
         for sh in man.get("shards", []):
             fn = sh.get("filename")
             if fn in updated_shards:
                 sh["byte_size"], sh["sha256"] = updated_shards[fn]
-        man["wiener_beta_folded"] = {str(k): v for k, v in sorted(layer_betas.items())}
+        man["wiener_beta_folded"] = ordered_folded
         man_path.write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
 
-    qcfg_path = pack_dir / "hf_quant_config.json"
-    if qcfg_path.is_file():
-        qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
-        qcfg.setdefault("atlas_elastic", {})["wiener_beta_folded"] = {
-            str(k): v for k, v in sorted(layer_betas.items())
-        }
+    if isinstance(qcfg, dict):
+        qcfg.setdefault("atlas_elastic", {})["wiener_beta_folded"] = ordered_folded
         qcfg_path.write_text(json.dumps(qcfg, indent=2) + "\n", encoding="utf-8")
 
-    return {"folded_keys": folded_keys, "updated_shards": list(updated_shards.keys())}
+    return {
+        "folded_keys": folded_keys,
+        "updated_shards": list(updated_shards.keys()),
+        "wiener_beta_folded": ordered_folded,
+    }
 
 
 def quantize_codebook_nd(
@@ -929,6 +961,8 @@ def main() -> None:
                     help="Also fold per-layer Wiener beta_l into shared expert ffn_down_shexp scale")
     ap.add_argument("--fold-wiener-only", action="store_true",
                     help="Fold --wiener-beta-json directly into an existing Elastic pack at --dst without re-quantizing")
+    ap.add_argument("--force-refold", action="store_true",
+                    help="Allow --fold-wiener-only to apply cumulative Wiener beta scaling onto layers already folded")
     args = ap.parse_args()
 
     if args.threads > 0:
@@ -938,7 +972,12 @@ def main() -> None:
     if args.fold_wiener_only:
         if not args.dst or not wiener_betas:
             raise ValueError("--fold-wiener-only requires both --dst and --wiener-beta-json")
-        res = fold_wiener_beta_into_pack(Path(args.dst).resolve(), wiener_betas, include_shared=args.wiener_include_shared)
+        res = fold_wiener_beta_into_pack(
+            Path(args.dst).resolve(),
+            wiener_betas,
+            include_shared=args.wiener_include_shared,
+            force_refold=args.force_refold,
+        )
         print(f"FOLDED WIENER BETA: {len(res['folded_keys'])} keys across {len(res['updated_shards'])} shard(s)", flush=True)
         return
 
