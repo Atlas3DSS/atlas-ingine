@@ -1,4 +1,4 @@
-# Multi-Vendor Backend Blueprint (#835): Apple MLX/Metal, AMD ROCm/HIP, Intel SYCL/XPU
+# Multi-Vendor Backend Blueprint: Apple MLX/Metal, AMD ROCm/HIP, Intel SYCL/XPU
 
 Status: Phase 2 First Slice signed off (`feat/multi-vendor-backends @ 15309801d308aced3c1b347a556e9b8f99b3ec8a`) + Phase 3 Native Target Backend Slices (`feat/multi-vendor-phase3`, compile/host-testable slices pending target vendor hardware qualification)  
 Scope: Hardware-backend abstraction, Project Maya / StrataEngine cheap-compute & bandwidth study, pure native C++ vendor backend slices (`HIP`, `MLX`, `SYCL`), and qualification gates for `Atlas3DSS/atlas-ingine`.
@@ -136,7 +136,7 @@ Every candidate is Apache-2.0 or MIT (compatible with `atlas-ingine`'s Apache-2.
 | **`llama.cpp` / `atlas-engine`** | Local `atlas-engine` (`ggml-cuda/vendors/hip.h`, `ggml-hip`, `ggml-sycl`, `ggml-metal`, `src/models/inkling2{,-loop}.cpp`) | MIT | CMake/HIP/SYCL compat headers, DPCT wrappers, independent GGUF Inkling-2 graph reference |
 | **Intel SYCLomatic / DPCT** | Vendored in `ggml-sycl/dpct` | Apache-2.0 w/ LLVM Exception | Sub-group, math, and atomic compatibility wrappers for initial SYCL port |
 | **`ml-explore/mlx`** | Upstream `libmlx` C++20 API | MIT | `mlx/mlx.h` arrays, unified memory, `mx::matmul`, `mx::fast::metal_kernel` JIT MSL dispatch |
-| **`ml-explore/mlx-lm`** | Open PR `#2086` pinned at `e2b5bbd` (`inkling2_loop`) | MIT | Reference Inkling-2-Mini op decomposition (`loop`, `message_gates`, dynamic K/V conv, `rel_bias`) |
+| **`ml-explore/mlx-lm`** | Open pull request 2086 pinned at `e2b5bbd` (`inkling2_loop`) | MIT | Reference Inkling-2-Mini op decomposition (`loop`, `message_gates`, dynamic K/V conv, `rel_bias`) |
 | **`EschaLabs/escha-mlx`** | Upstream repo (already cited in `NOTICE`) | Apache-2.0 | Metal shaders for EXL3 MCG (`0xCBAC1FED`) + 128-pt Sylvester Hadamard W2 |
 | **`vLLM` / `hiutaky-vllm`** | Local `atlas-v6-refs/hiutaky-vllm` (`vllm/models/inkling/amd/`, `vllm/platforms/{rocm,xpu}.py`, `mxfp8`/`mxfp4`) | Apache-2.0 (`rel_attention_decode.py` LightSeek Foundation: MIT) | ROCm split-KV decode & sconv layout references; MXFP8/MXFP4 ROCm & XPU tiling patterns (Python/Triton reference only) |
 | **`Neroued/ninfer` / `iamwavecut/ninfer-all`** | Upstream repos | Apache-2.0 | Audited: pure NVIDIA CUDA (`sm_70..120a`); zero HIP/SYCL/Metal code to lift |
@@ -160,7 +160,7 @@ Every candidate is Apache-2.0 or MIT (compatible with `atlas-ingine`'s Apache-2.
 ### 3.3 Target-Specific Notes & Op Gaps
 
 1. **AMD ROCm / HIP:** Shared CUDA/HIP kernel tree via `arch_ops.cuh` + `warp.cuh` (`hipBLASLt`/`rocBLAS`). **Critical trap:** do **not** define `#define __CUDA_ARCH__ 1300` as in `ggml-cuda/vendors/hip.h:184`, because `__CUDA_ARCH__` activates NVIDIA inline PTX (`mma.sync`, `griddepcontrol`, `lop3`). Gate NVIDIA PTX behind `defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)`. Land SIMT-MMA parity first, then RDNA WMMA / CDNA MFMA fast paths.
-2. **Apple Silicon MLX / Metal:** Link C++20 `libmlx` (`INGINE_BACKEND=MLX`) directly into `ingine-serve`/`ingine-bench`/`ingine-validate` so the entire OpenAI HTTP server, `ChatFormat`, `StreamParser`, `Image`, `Persona`, `Scheduler`, and `VerifiedLedger` run unchanged without Python. Implement custom 32-lane MSL kernels via `mx::fast::metal_kernel` for on-the-fly `rel_logits` attention (avoiding `atlas-engine`'s materialized `kq_b` buffer), `NVFP4`/`MXFP8`/`ATLAS2`/`ATLAS3`/`EXL3` MoE (lifting `escha-mlx`), `mix`, `message_gates`, `proj_conv`, `router`, and `head`; cross-check against `mlx-lm` PR `#2086 @ e2b5bbd`.
+2. **Apple Silicon MLX / Metal:** Link C++20 `libmlx` (`INGINE_BACKEND=MLX`) directly into `ingine-serve`/`ingine-bench`/`ingine-validate` so the entire OpenAI HTTP server, `ChatFormat`, `StreamParser`, `Image`, `Persona`, `Scheduler`, and `VerifiedLedger` run unchanged without Python. Implement custom 32-lane MSL kernels via `mx::fast::metal_kernel` for on-the-fly `rel_logits` attention (avoiding `atlas-engine`'s materialized `kq_b` buffer), `NVFP4`/`MXFP8`/`ATLAS2`/`ATLAS3`/`EXL3` MoE (lifting `escha-mlx`), `mix`, `message_gates`, `proj_conv`, `router`, and `head`; cross-check against `mlx-lm` pull request 2086 (`e2b5bbd`).
 3. **Intel oneAPI / SYCL / XPU:** Lift `atlas-engine/ggml-sycl/CMakeLists.txt` (`IntelSYCL`, Level Zero `ze_api.h`/`ze_loader`, `-ze-intel-greater-than-4GB-buffer-required`, `DNNL_GPU_VENDOR=INTEL` check rejecting CPU-only `libdnnl-dev`, `MKL::MKL_SYCL::BLAS`, `spir64_gen` AOT with `sg=8` for `dg2`/`acm` and `sg=16` for `pvc`/`bmg`/`xe2`) + `ggml-sycl/dpct` headers. Port SIMT kernels with explicit subgroup capabilities (`reqd_sub_group_size(16)`/`(8)`) and SLM pairing, eager `sycl::queue` -> `command_graph`, then `joint_matrix` (DPAS) acceleration.
 
 ---
@@ -211,12 +211,12 @@ Every candidate is Apache-2.0 or MIT (compatible with `atlas-ingine`'s Apache-2.
 
 ### 5.3 Local Verification vs. Target Hardware Qualification Matrix
 
-Current local hosts (`workstation` RTX 3090 / RTX PRO 6000, `local_4090` RTX 4090, `client-host` 7× V100) and Vast.ai RTX PRO 6000 Blackwell hosts are NVIDIA-only without `hipcc`, Apple Metal/macOS, or `icpx`/oneAPI installed:
+Current local hosts (RTX 3090 / RTX PRO 6000, RTX 4090, 7× V100) and Vast.ai RTX PRO 6000 Blackwell hosts are NVIDIA-only without `hipcc`, Apple Metal/macOS, or `icpx`/oneAPI installed:
 
-| Gate | Runs Locally / NVIDIA (`workstation` / `client-host` / Blackwell) | Requires Target Hardware (AMD / Apple / Intel) |
+| Gate | Runs Locally / NVIDIA (Local NVIDIA / Blackwell) | Requires Target Hardware (AMD / Apple / Intel) |
 |---|---|---|
 | Zero-CUDA CPU build (`BF16` & `FP16`), `core_vendor_portability`, `hal_embed_q4_parity`, host CTests, `ingine-serve --fake` | **Yes** | — |
-| CUDA `multiarch-dev` zero-regression (`kernels_bitlock`, `hal_embed_q4_parity`, `hal_embed_q4_capture`, `spec_conditional_fallback`, `core_vendor_portability`, FP64 oracles, `ingine-validate`, 64K `ingine-bench`) | **Yes (`sb run` / Blackwell)** | — |
+| CUDA `multiarch-dev` zero-regression (`kernels_bitlock`, `hal_embed_q4_parity`, `hal_embed_q4_capture`, `spec_conditional_fallback`, `core_vendor_portability`, FP64 oracles, `ingine-validate`, 64K `ingine-bench`) | **Yes (NVIDIA CUDA / Blackwell)** | — |
 | HIP / SYCL / MLX target compilation, `hal_embed_q4_parity`, kernel FP64 oracles, `ingine-validate`, `model_reuse`, `vision_model`, `batch_parity`, `ingine-bench` | — | **Yes (Target hardware qualification pending)** |
 
 ---
@@ -243,7 +243,7 @@ Consistent with `core/ops.h`, whenever a caller runs `TokenBoundsMode::DeferredF
 
 | Engine / Baseline | Hardware & Context | Status & Measured / Target Role |
 |---|---|---|
-| **`atlas-ingine` (`feat/multi-vendor-backends @ 15309801`)** | RTX PRO 6000 Blackwell WS (`sm_120`), `NVFP4+MXFP8`, `--dense-fp8 --kv-fp8 --spec`, 64K ctx | **HAL signed off (`att-20afe6df`, container `att-91d3b0b1`)**: **`506.8 tok/s`** chat, **`622.7 tok/s`** code, **`14,137 tok/s`** 64K prefill; 48/48 bitlock deterministic; 3/3 model-goldens PASS. *Baseline note:* reported standalone — the `README.md` `fa4ecb9` native row (`460.6 / 586.1`, `[job-id]`) used `--max-ctx 4096 --runs 3` without long prefill and the 64K README rows use Elastic weights (`atlas-12g`/`atlas-10g`), so a matched back-to-back pre-HAL (`b823de5`) vs `15309801` native 64K PRO 6000 comparison remains staged for one post-queue local PRO 6000 lease. |
+| **`atlas-ingine` (`feat/multi-vendor-backends @ 15309801`)** | RTX PRO 6000 Blackwell WS (`sm_120`), `NVFP4+MXFP8`, `--dense-fp8 --kv-fp8 --spec`, 64K ctx | **HAL signed off**: **`506.8 tok/s`** chat, **`622.7 tok/s`** code, **`14,137 tok/s`** 64K prefill; 48/48 bitlock deterministic; 3/3 model-goldens PASS. *Baseline note:* reported standalone — the `README.md` `fa4ecb9` native row (`460.6 / 586.1`) used `--max-ctx 4096 --runs 3` without long prefill and the 64K README rows use Elastic weights (`atlas-12g`/`atlas-10g`), so a matched back-to-back pre-HAL (`b823de5`) vs `15309801` native 64K PRO 6000 comparison remains staged for one local PRO 6000 run. |
 | **`atlas-ingine` Native (`feat/multi-vendor-phase3`)** | AMD HIP (`INGINE_BACKEND=HIP`), Apple MLX/Metal (`INGINE_BACKEND=MLX`), Intel SYCL (`INGINE_BACKEND=SYCL`) | **Compile/host-testable pure C++20 slices**: locally verified via `core_vendor_portability`, `core_arch_ops_cuda` (NVCC `--Werror cross-execution-space-call` device execution of shared `arch_ops.cuh`/`warp.cuh`), `core_mlx_uploader_host` (real `safetensors_upload_mlx.cpp` TU), plus CPU/CUDA zero-regression suites; target HIP/Metal/SYCL device TUs (`hal_{hip,mlx,sycl}.cpp`, `ops_{hip,mlx,sycl}.cpp`, `embed_q4_hip.hip`, `safetensors_upload_{hip,sycl}.cpp`) are source-reviewed only and await target GPU hardware/SDK qualification |
 | **Project Maya (`v1.1.73`/`v1.1.75` MIT)** | RTX 3090 24 GB bare multi-turn Blender (6 seqs / 24 shots; different engine/workload) + AMD ROCm/HIP / Apple Metal ref | External baseline (`README.md` RTX 3090 bare showdown: `atlas-ingine` Native `220.15 tok/s` = `1.86×` Project Maya `118.26 tok/s`, different kernel stack) |
 | **StrataEngine** | Tesla P100 16 GB (thinking off, prompt length unstated; different hardware/workload) | External baseline (`README.md`: `35.0 tok/s`, not directly comparable to `--effort medium` thinking-on runs) |
@@ -251,11 +251,11 @@ Consistent with `core/ops.h`, whenever a caller runs `TokenBoundsMode::DeferredF
 
 ---
 
-## 7. AMD Strix Halo (`gfx1151`) + `Qwen3.8-Flash-Next` Performance Floor & `#835`×`#849` Plan (Owner Directive)
+## 7. AMD Strix Halo (`gfx1151`) + `Qwen3.8-Flash-Next` Performance Floor & Clean-Room HIP Plan
 
-### 7.1 Owner-Pinned Minimum Target Floor (`peonist-ai/halogen-flash-server 0.20.7`)
+### 7.1 Pinned Minimum Target Floor (`peonist-ai/halogen-flash-server 0.20.7`)
 
-> **Clean-room license boundary:** `peonist-ai/halogen-flash-server` (`0.20.7`) is proprietary under the Peonist EULA. Only the benchmark floor numbers below are recorded as our minimum target to beat; **zero code, binaries, shaders, or implementation artifacts may be inspected or reused**. All `#835` / `#849` Strix Halo work is authored clean-room in native `atlas-ingine` C++20 / HIP.
+> **Clean-room license boundary:** `peonist-ai/halogen-flash-server` (`0.20.7`) is proprietary under the Peonist EULA. Only the benchmark floor numbers below are recorded as our minimum target to beat; **zero code, binaries, shaders, or implementation artifacts may be inspected or reused**. All Strix Halo backend and model-family work is authored clean-room in native `atlas-ingine` C++20 / HIP.
 
 | Metric | Target Platform / Model | Minimum Floor to Beat (Strict) | Notes / Operating Regime |
 |---|---|---|---|
@@ -268,26 +268,26 @@ Consistent with `core/ops.h`, whenever a caller runs `TokenBoundsMode::DeferredF
 | **Agent Turn Latency (30K–96K ctx)** | Same | `< 2.1 s` total turn (`< 1.2 s` TTFT) | Warm prefix-cached agentic loop |
 | **Cold Load + 34K Run** | Same | `< 19 s` | Cold process/model load through 34K completion |
 
-### 7.2 First-Principles Clean-Room HIP Architecture Pillars (`#835` × `#849`)
+### 7.2 First-Principles Clean-Room HIP Architecture Pillars
 
 1. **Zero-Copy Unified-Memory Residency (`INGPACK1` + `host_memory_hip.cpp`) for Cold 34K `< 19 s`:**
    - RDNA 3.5 APUs (`gfx1151`, `HipArchInfo::is_unified_apu == true`) share physical LPDDR5X with the host CPU (`caps.primary_space == MemorySpace::Unified`).
    - Pair Phase B's 2 MiB-aligned `WeightPack` (`INGPACK1`, `O_DIRECT`-friendly page alignment) with `mmap` + `madvise(MADV_HUGEPAGE)` + `hipHostRegisterMapped` (`host_memory_hip.cpp`) and `hipHostGetDevicePointer` so weights execute zero-copy directly out of page-locked unified host memory without a multi-second H2D duplicate copy.
 2. **Bandwidth-Roofline Decode (`>100` code / `>70` prose / `>121` edit / `>88` tool / `>67` 6-lang):**
-   - Use compact 4-bit / sub-4-bit MoE weights (`#849` Elastic / pack formats) to minimize LPDDR5X byte traffic per routed expert token.
+   - Use compact 4-bit / sub-4-bit MoE weights (Elastic / pack formats) to minimize LPDDR5X byte traffic per routed expert token.
    - Stream compressed MoE blocks directly into wave32 LDS (`64 KiB`) in `moe` HIP kernels using single-instruction `v_perm_b32` (`__builtin_amdgcn_perm` in `arch_ops.cuh`) and `v_dot4_i32_iu8` (`sudot4`), avoiding scratch spills or intermediate FP16 buffers.
    - Wire `Qwen3.8-Flash-Next` native MTP speculative drafting over `hal::GraphDefinition` / linear `hipGraph` capture (`decode_graph_hip.cpp`) to amplify tokens per memory read.
 3. **Compute-Bound Long-Context Prefill (`>1983` @ 8K / `>1876` @ 32K / `>1796` @ 131K):**
    - Use RDNA 3.5 `16x16x16` wave32 WMMA (`hipBLASLt` / `rocBLAS` fallback + fused compressed-to-LDS WMMA) for dense & GDN projections, linear-time chunked Gated DeltaNet (`GDN`) state updates, and tiled FlashAttention-style QSA v2 so throughput stays flat from 8K through 131K.
 4. **Warm 30K–96K Agent Turn Latency (`< 2.1 s` turn, `< 1.2 s` TTFT):**
-   - Reuse `#827` host/device prefix caching with exact hybrid GDN recurrent/conv + partial-RoPE full-attention `BackendStateIdentity` (`qwen38_backend`) so 30K–96K multi-turn agent histories only prefill new delta tokens.
+   - Reuse host/device prefix caching with exact hybrid GDN recurrent/conv + partial-RoPE full-attention `BackendStateIdentity` (`qwen38_backend`) so 30K–96K multi-turn agent histories only prefill new delta tokens.
 
-### 7.3 Architectural Boundary (`#835` Hardware Backend vs `#849` Model Family)
+### 7.3 Architectural Boundary (Hardware Backend vs Model Family)
 
 | Layer | Scope & Deliverables |
 |---|---|
-| **ROCm/HIP Hardware Backend (`#835`)** | `INGINE_BACKEND=HIP` CMake/HAL/Ops runtime, `gfx1151` unified-APU residency (`INGPACK1` + `hipHostRegisterMapped`), `hipGraph` capture (`decode_graph_hip.cpp`), shared wave32 `arch_ops.cuh`/`warp.cuh` + HIP primitive/fused GEMM/GEMV/GDN/QSA ops, `StrixHaloTargetFloor` policy & clean-room benchmark harness |
-| **`Qwen3.8-Flash-Next` Model Family (`#849`)** | `Qwen3.8-Flash-Next` model-family config/manifest & weight layout, Elastic/4-bit pack export & HF verification, native MTP drafting head wiring, GDN + QSA v2 `BackendStateIdentity` prefix-cache semantics, FP64/CPU oracle parity gates |
+| **ROCm/HIP Hardware Backend** | `INGINE_BACKEND=HIP` CMake/HAL/Ops runtime, `gfx1151` unified-APU residency (`INGPACK1` + `hipHostRegisterMapped`), `hipGraph` capture (`decode_graph_hip.cpp`), shared wave32 `arch_ops.cuh`/`warp.cuh` + HIP primitive/fused GEMM/GEMV/GDN/QSA ops, `StrixHaloTargetFloor` policy & clean-room benchmark harness |
+| **`Qwen3.8-Flash-Next` Model Family** | `Qwen3.8-Flash-Next` model-family config/manifest & weight layout, Elastic/4-bit pack export & HF verification, native MTP drafting head wiring, GDN + QSA v2 `BackendStateIdentity` prefix-cache semantics, FP64/CPU oracle parity gates |
 
 ### 7.4 Self-Contained External-Tester Verification Harness (`tools/strix_halo_verify.py`)
 
@@ -302,4 +302,4 @@ python3 tools/strix_halo_verify.py all \
 ```
 
 - Writes `strix_halo_report.json` (hardware/ROCm provenance, CTest results, per-request timings/token counts/cache-hit ratios, cold process-spawn 34K timing) and `strix_halo_scorecard.md`.
-- Enforces honest labeling: `--fake-smoke` dry runs (used on non-AMD CI hosts to validate the harness against `ingine-serve --fake`) are strictly tagged `UNMEASURED_FAKE_MODE` (`hardware_verified=false`) and cannot pass the real Strix Halo floor gate. Physical `gfx1151` hardware numbers remain **unmeasured** until executed on target Strix Halo silicon with the `#835`+`#849` build.
+- Enforces honest labeling: `--fake-smoke` dry runs (used on non-AMD CI hosts to validate the harness against `ingine-serve --fake`) are strictly tagged `UNMEASURED_FAKE_MODE` (`hardware_verified=false`) and cannot pass the real Strix Halo floor gate. Physical `gfx1151` hardware numbers remain **unmeasured** until executed on target Strix Halo silicon with the HIP + `Qwen3.8-Flash-Next` build.

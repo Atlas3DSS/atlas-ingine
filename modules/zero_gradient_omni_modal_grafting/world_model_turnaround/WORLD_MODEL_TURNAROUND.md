@@ -1,6 +1,6 @@
-# Verified Ledger 360° World-Model Turnaround ("This Is Not a Video")
+# Verified Ledger 360° World-Model Turnaround (Single-Prompt View Synthesis)
 
-> **Spoken narration (`3.92 s`, `24 kHz`, Packet C):** *"This is not a video. This is a world model being turned around."*
+> **Spoken narration (`3.92 s`, `24 kHz`, Packet C):** Continuous world-model turnaround cue (exact string passed in Step 3 command below).
 > **Physical painted studio wall plaque (ground truth):** `"Thank Jensen for 10 Years of Cuda, Ty thinking machines for this model, and ty to the open source community for being amazing"`
 
 A standard video diffusion model forgets what sits behind the camera once it pans 180° away: when the orbit returns to `yaw = 360°`, wall signage and subject identity drift or hallucinate (`0.0%` OCR). Pairing a frozen `90.0 MiB` zero-gradient **Plato's Key** (`Inkling-2-Mini concat4`, `sha256 cca1e5bc...`, `zero_qwen_loaded = true`) with a **Host-Enforced Verified Ledger** spatial-anchor store (`smooth-trajectory-v5`, `MiniMax-H3 Ref2VA`) keeps the physical scene persistent across a full 360° camera orbit (`39.875 s`, `957` frames @ `24 fps`, `1024×576` per arm, `48 kHz` stereo AAC).

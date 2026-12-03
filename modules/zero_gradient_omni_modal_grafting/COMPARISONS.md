@@ -92,7 +92,7 @@ Top row (`LEDGER-OFF`) suffers catastrophic forgetting (`"LAWCHTE SKOROAFAIT GIE
 
 ---
 
-## 6. Flagship Showcase 1 — Omni-Inkling Musical Savant Anthem v5 (`88.75 s`, Zero `Qwen3-VL-32B`, Verified Ledger Music Gate PASS)
+## 6. Flagship Showcase 1 — Inkling-2-Mini Musical Savant Anthem v5 (`88.75 s`, Zero `Qwen3-VL-32B`, Verified Ledger Music Gate PASS)
 
 Rendered end-to-end on Colab `G4-4` Blackwell (`2188.56 s`, `2,130` frames @ `24 fps`, `1024×576`, `48 kHz` stereo AAC, `zero_qwen_loaded = true`, `7/7` trace-audit stages `errors = []`) driven purely by the frozen `90.0 MiB` `Inkling-2-Mini` `concat4` Plato's Key (`cca1e5bc...`). Delivered MP4 passed the Host-Enforced Verified Ledger Music Gate (`K:Bb 3/4 74 BPM`, `72/72` bars exact, `96.83%` diatonic, delivered audio `Bb_major r = 0.78267`, `Bb - Dm = +0.02547`, `duration_ratio_err = 0.0137`, `rms = 0.1660`, `all_finite = true`; `1:1` climax crop audit `4/4 [OK]`, `score = 0.8611`; honest note: the intentional black theater stage backdrop pushes `crushed_black_frac` to `0.197–0.556` above the default `0.20` daylight threshold).
 
@@ -102,8 +102,12 @@ Rendered end-to-end on Colab `G4-4` Blackwell (`2188.56 s`, `2,130` frames @ `24
 
 ---
 
-## 7. Flagship Showcase 2 — Verified Ledger 360° World-Model Turnaround ("This Is Not a Video")
+## 7. Flagship Showcase 2 — Verified Ledger 360° World-Model Turnaround (Single-Prompt View Synthesis)
 
-Controlled `360°` camera orbit (`39.875 s`, `957` frames @ `24 fps`, `1024×576` per arm, `48 kHz` stereo AAC, Packet C narration *"This is not a video. This is a world model being turned around."*, `zero_qwen_loaded = true`, `1,728.52 s` on Blackwell). Both arms share identical frames `0–651` (`0° → 240°`) and branch at `240° → 360°`: **`LEDGER-OFF`** forgets the starting wall plaque (`0.0%` OCR, `0.4147` anchor cos, `-2.08` wardrobe margin), whereas **`LEDGER-ON`** (`smooth-trajectory-v5`) recovers the painted plaque at `61.87%` mean non-pinned OCR (`81.6%` at `345°`, `92.0%` at `355°`, `93.6%` at `360°`, `0.0%` phantom leak at `180°`), `0.8877` anchor cos, `0.7394` founder cos, and `+11.88` wardrobe margin (`3/4` strict Anti-Goodhart gates PASS; official verdict remains `FAIL` on unshifted pixel-SSIM continuity, while pan-compensated continuity shows a `6.78×` reduction to `0.02083` max L1 / `3 px` max `dx`). Full standalone reproduction scripts & manifests: [WORLD_MODEL_TURNAROUND.md](world_model_turnaround/WORLD_MODEL_TURNAROUND.md).
+Controlled `360°` camera orbit (`39.875 s`, `957` frames @ `24 fps`, `1024×576` per arm, `48 kHz` stereo AAC, Packet C spoken narration, `zero_qwen_loaded = true`, `1,728.52 s` on Blackwell). Both arms share identical frames `0–651` (`0° → 240°`) and branch at `240° → 360°`:
+
+- **`LEDGER-OFF`:** Forgets the starting wall plaque (`0.0%` OCR, `0.4147` anchor cos, `-2.08` wardrobe margin).
+- **`LEDGER-ON` (`smooth-trajectory-v5`):** Recovers the painted plaque at `61.87%` mean non-pinned OCR (`81.6%` at `345°`, `92.0%` at `355°`, `93.6%` at `360°`, `0.0%` phantom leak at `180°`), `0.8877` anchor cos, `0.7394` founder cos, and `+11.88` wardrobe margin.
+- **Strict gate status:** `3/4` strict Anti-Goodhart gates PASS; official verdict remains `FAIL` on unshifted pixel-SSIM continuity, while pan-compensated continuity shows a `6.78×` reduction to `0.02083` max L1 / `3 px` max `dx`. Full standalone reproduction scripts & manifests: [WORLD_MODEL_TURNAROUND.md](world_model_turnaround/WORLD_MODEL_TURNAROUND.md).
 
 ![Showcase 2 360° World-Model Turnaround v5 QA Contact Sheet](figures/comparisons/qa_contact_sheet_360_turnaround.png)

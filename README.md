@@ -128,23 +128,19 @@ A *Plato's Key* is a small closed-form linear matrix (`22.5` to `271 MiB`, zero 
 
 ![Seven tasks on one RTX PRO 6000 with the models already loaded, from a text answer to a 10-second video with sound, with the stock MiniMax-H3 picture and video pipelines and peak VRAM beside them](docs/media/best_seven_tasks_one_card.png)
 
-*Scope: one RTX PRO 6000 (`96 GB`) per column, models pre-loaded. Peak VRAM is the primary difference. Video is one run per side with no warm-up; picture quality was not scored. [Details](README_AGENTS.md#seven-tasks-on-one-rtx-pro-6000-from-a-text-answer-to-a-10-second-video-with-sound) · [stack tiles](docs/media/why_choose_omni.png) ([notes](README_AGENTS.md#why-choose-omni-by-atlas)).*
+*Scope: one RTX PRO 6000 (`96 GB`) per column, models pre-loaded. Peak VRAM is the primary difference. Video is one run per side with no warm-up; picture quality was not scored. [Details](README_AGENTS.md#seven-tasks-on-one-rtx-pro-6000-from-a-text-answer-to-a-10-second-video-with-sound) · [stack tiles](docs/media/why_choose_omni.png) ([notes](README_AGENTS.md#local-stack-summary-twelve-measured-components)).*
 
 ---
 
-## Zero Chrome applications: Omni, Switchboard, Forge
+## Client Integration
 
-A Zero Chrome application shows no panels or menus at rest: the prompt or microphone is the interface ([design contract](docs/ZERO_CHROME_AGENTIC_UX.md)):
-
-- **Atlas Omni:** one input bar answering with text, speech, and pictures (`ingine-serve` + local media service; repository not yet published).
-- **[Switchboard](https://github.com/Atlas3DSS/switchboard):** local multi-agent coding hub routing unlabeled Prompt Mode (`Ctrl+F10`) prompts to local `ingine-serve` with Verified Ledger state in the system message.
-- **Atlas Forge:** fork of Blender 5.2.5 LTS opening to the scene and one input bar (`Ctrl+F10` toggles full Blender UI; repository not yet published).
+- **[Switchboard](https://github.com/Atlas3DSS/switchboard):** local multi-agent coding hub that routes unlabeled Prompt Mode (`Ctrl+F10`) requests to local `ingine-serve` with Verified Ledger state in the system message ([minimal-UI design note](docs/ZERO_CHROME_AGENTIC_UX.md)).
 
 ---
 
 ## Companion research & open weights
 
-- **[`Atlas3DSS/monkey-musings`](https://github.com/Atlas3DSS/monkey-musings):** Pre-release manuscripts and SHA-256 verification manifests covering cross-architecture representation geometry (`0.6B–1.1T`), orthogonal MoE cleaving, rank-1 activation-sink deflation (including the pre-registered `Amazon-FMR/Ergo 1.1T` blind test: `21/29` PASS, `8/29` FALSIFIED), single-card/ERCOT compute economics, BN254 Groth16 circuits, and `284` pure Lean `4.36.0` theorems.
+- **[`Atlas3DSS/monkey-musings`](https://github.com/Atlas3DSS/monkey-musings):** Empirical ML notes and open artifacts on `50%` MoE expert pruning (`Qwen3.5-35B-A3B`, `Kimi-Linear-48B`, `Ergo 1.1T`), cross-model activation alignment, finite-precision residual isolation, and verification prototypes.
 - **[`Atlas3D/ergo-1t-cleave-atlas`](https://huggingface.co/Atlas3D/ergo-1t-cleave-atlas)** (`Apache-2.0`): Open cleave atlas, rank-1 Woodbury sink basis, `platos_keys/`, audited JSONs, and streaming MXFP4 repacker for `Amazon-FMR/Ergo 1.1T`.
 - **[`Atlas3D/Ergo-1.1T-Cleaved-50pct-MXFP4`](https://huggingface.co/Atlas3D/Ergo-1.1T-Cleaved-50pct-MXFP4)** (`Amazon Ergo Open-Weights License`): `50%`-cleaved `Ergo 1.1T` checkpoint (`314.88 GiB` / `65` shards, `−268.12 GiB` / `541.2B` params removed, `num_experts: 256 -> 128`, verified `0.0` bit-exact real-shard `L31` parity, drop-in vLLM/SGLang).
 
@@ -160,6 +156,4 @@ A Zero Chrome application shows no panels or menus at rest: the prompt or microp
 
 Full engineering reference, build instructions, benchmark tables, negative results, caveats, and SHA-256 provenance: [**README_AGENTS.md**](README_AGENTS.md). License: Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
 
-## Cryptography & Wallet Formal Proofs
-
-Separate formal-verification and wallet-custody papers (standalone from the LLM inference engine): [docs/crypto](docs/crypto/README.md) · [PAPER_MAIN.pdf](docs/crypto/omni_wallet/PAPER_MAIN.pdf) ([Markdown](docs/crypto/omni_wallet/PAPER_MAIN.md), [Errata](docs/crypto/omni_wallet/ERRATA.md), [Torture Results](docs/crypto/omni_wallet/torture/RESULTS.md)) · [COMPANION_DESIGN_AND_CTA.pdf](docs/crypto/omni_wallet/COMPANION_DESIGN_AND_CTA.pdf) ([Markdown](docs/crypto/omni_wallet/COMPANION_DESIGN_AND_CTA.md), [Architecture](docs/crypto/omni_wallet/ux/ARCHITECTURE.md), [Capability Matrix](docs/crypto/omni_wallet/ux/CAPABILITY_MATRIX.md)) · Lean 4 proofs ([OmniWalletFormal.lean](docs/crypto/omni_wallet/lean/OmniWalletFormal.lean), [OmniWalletFormal_v2.lean](docs/crypto/omni_wallet/lean/OmniWalletFormal_v2.lean), [ConcurrentCounterAddendum.lean](docs/crypto/omni_wallet/lean/ConcurrentCounterAddendum.lean)).
+Separate standalone repository for hardware-wallet custody proofs: [`Atlas3DSS/atlas-omni-wallet`](https://github.com/Atlas3DSS/atlas-omni-wallet).

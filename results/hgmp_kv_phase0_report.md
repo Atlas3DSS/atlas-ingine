@@ -1,6 +1,6 @@
 # Phase 0 Empirical Report: Loop-Pass Homology Falsification, Hopper Q4, and Cold-Sketch Rehydration in Inkling-2-Mini KV Compression
 
-**Study ID:** Switchboard `#880` (Publication `#892`, Website Handoff `#893`)
+**Study:** HGMP-KV Phase 0 Empirical Report
 **Date:** 2026-11-26
 **Model:** `Inkling-2-Mini` (`atlas-ingine`, 64 attention layers, 40 full-attention visits across 8 KV heads, `D = 128`, 24 sliding-window layers kept uncompressed)
 **Worktree Branch:** `feat/hgmp-kv-880`
@@ -12,7 +12,12 @@
 
 We tested whether loop-pass representational stability inside `Inkling-2-Mini` can rank KV-cache tokens for aggressive mixed-precision compression better than attention-history eviction (`H2O/MiKV`). On 18 development prompts (16K to 32K), we froze the homology direction as stability (`B1_HGMP_Stab`) before inspecting any held-out pack. Across 23 held-out FP16 prompts (32K to 64K) and 36 confirmatory BF16 prompts (32K to 256K), loop-pass homology falsified both primary hypotheses. At 3.25 bytes per element (`b/e`), `B1_HGMP_Stab` trailed `B4_H2O_MiKV` by 9.92 percentage points in FP16 (`n = 20` primary prompts) and by 5.34 percentage points in BF16 (`n = 32` primary prompts; 95% CI `[-14.75, +1.48]`), failing the pre-registered `+5.0` point win bar. Strict all-4 binary scoring on multi-value needles widened the deficit to 7.69 points (`[-18.75, +1.08]`).
 
-Two positive mechanisms survived Phase 0. First, Hadamard-rotated and centered 4-bit quantization (`A2_Q4_Hopper`, 4.5010 b/e including sidecar bytes) recovered `+7.38` points over standard 4-bit quantization (`A1_Q4`, 4.5000 b/e) across all 36 confirmatory prompts (`[-0.88, +17.60]`) and lowered teacher-forced KL from `0.005471` to `0.004871`. Follow-on dev-only calibration (`Gate 1`, `n = 18` BF16) showed that strictly prefix-causal `W = 512` centering with 4 full-precision prefix sink tokens (`M1_CausalW512_s4`, zero external calibration) cuts primary teacher-forced KL by 18.6% relative to `A1_Q4` (`0.002851` vs `0.003502`). Second, query-conditioned cold-page rehydration (`B7_Rehydrated_Top25pct`) lifted task accuracy by `+54.16` points at 32K to 256K (`0.0349` to `0.5765`, page AUROC `0.7809`, Recall@25% `0.6556`) and reached page AUROC `0.9961` with `1.00` Recall@4 across three separate 1M-token needle prompts (rank 2 on every depth), under reference-conditioned question queries and an expanded active working set (`2.60` to `5.77 b/e`). We drop loop-pass homology tiering, ship causal Hopper Q4 with Verified-Ledger pinning in Phase 1, and defer live unconditioned block-sparse Top-K decode to Phase 2.
+Two positive mechanisms survived Phase 0:
+
+1. **Hadamard-rotated, centered 4-bit quantization (`A2_Q4_Hopper`):** At `4.5010 b/e` (including sidecar bytes), `A2_Q4_Hopper` recovered `+7.38` points over standard 4-bit quantization (`A1_Q4`, `4.5000 b/e`) across all 36 confirmatory prompts (`[-0.88, +17.60]`) and lowered teacher-forced KL from `0.005471` to `0.004871`. Follow-on dev-only calibration (`Gate 1`, `n = 18` BF16) showed that strictly prefix-causal `W = 512` centering with 4 full-precision prefix sink tokens (`M1_CausalW512_s4`, zero external calibration) cuts primary teacher-forced KL by `18.6%` relative to `A1_Q4` (`0.002851` vs `0.003502`).
+2. **Query-conditioned cold-page rehydration (`B7_Rehydrated_Top25pct`):** Lifted task accuracy by `+54.16` points at 32K to 256K (`0.0349` to `0.5765`, page AUROC `0.7809`, Recall@25% `0.6556`) and reached page AUROC `0.9961` with `1.00` Recall@4 across three separate 1M-token needle prompts (rank 2 on every depth), under reference-conditioned question queries and an expanded active working set (`2.60` to `5.77 b/e`).
+
+We drop loop-pass homology tiering, ship causal Hopper Q4 with Verified-Ledger pinning in Phase 1, and defer live unconditioned block-sparse Top-K decode to Phase 2.
 
 ---
 
@@ -69,7 +74,7 @@ All four packs passed restore identity with `C0_ActT` self-KL equal to `0.0` at 
 
 ### 3.1 Pre-Registered Direction Freeze on Dev Pack (FP16, V100)
 
-On `phase0a_dev_16k_32k` (`n = 16` primary non-ledger prompts, `385,016` input tokens, V100-PCIE-32GB FP16, `att-048619a3`):
+On `phase0a_dev_16k_32k` (`n = 16` primary non-ledger prompts, `385,016` input tokens, V100-PCIE-32GB FP16):
 
 - Stability (`B1_HGMP_Stab`): needle AUROC `0.6744 [0.5810, 0.7599]`, primary score `0.5735` (all-18 `0.6209`), paired vs Random `+0.1434 [+0.0177, +0.2862]`, paired vs `B4_H2O_MiKV` `-0.0299 [-0.2006, +0.1257]`.
 - Drift (`B2_HGMP_Drift`): needle AUROC `0.3256 [0.2401, 0.4190]`, primary score `0.2783` (all-18 `0.3584`), paired vs Random `-0.1518 [-0.3147, -0.0123]`.
@@ -89,7 +94,7 @@ We froze `hgmp_direction = "stability"` (`phase0_frozen_direction.json`, SHA-256
 | Needle token AUROC (95% CI) | `0.6744 [0.5818, 0.7593]` | `0.6810 [0.6173, 0.7424]` | `>= 0.7500` |
 | Verdict on H1/H2 | **FALSIFIED** | **FALSIFIED** | Pass both bars |
 
-**Strict All-4 Binary MV-NIAH Sensitivity (`att-82a19df1`, Confirm BF16 `n = 32`):** Canonical scoring awards fractional credit (`k / 4`) on 4-value `ruler_mv_niah` prompts. Replacing fractional credit with strict binary exact match (`1.0` only when all 4 values match) preserves falsification: `B1 - B4_H2O_MiKV = -0.0769 [-0.1875, +0.0108]`, and `B1 - B5_Random = +0.1131 [-0.0069, +0.2477]`.
+**Strict All-4 Binary MV-NIAH Sensitivity (Confirm BF16 `n = 32`):** Canonical scoring awards fractional credit (`k / 4`) on 4-value `ruler_mv_niah` prompts. Replacing fractional credit with strict binary exact match (`1.0` only when all 4 values match) preserves falsification: `B1 - B4_H2O_MiKV = -0.0769 [-0.1875, +0.0108]`, and `B1 - B5_Random = +0.1131 [-0.0069, +0.2477]`.
 
 ### 3.3 Full Arm Comparison Across Held-Out Packs
 
@@ -121,7 +126,7 @@ In Phase 0, `A2_Q4_Hopper` improved over `A1_Q4` on both held-out packs (note th
 - **Prelim FP16:** all-23 paired `A2 - A1 = +0.0740 [-0.0013, +0.1922]`; primary-20 `+0.0851 [-0.0015, +0.2203]`; TF KL `0.005148` vs `0.005911` (`-12.9%`).
 - **Confirm BF16:** all-36 paired `A2 - A1 = +0.0738 [-0.0088, +0.1760]`; primary-32 `+0.0830 [-0.0098, +0.1883]`; TF KL `0.004871` vs `0.005471` (`-11.0%`), with `A2` matching `C0_ActT` on `ruler_mk_niah` (`1.0000` vs `A1` `0.7500`) and `ruler_vt` (`0.2500` vs `A1` `0.0000`).
 
-Phase 0 `A2_Q4_Hopper` computed the key mean across the entire prefix (non-causal). To select a strictly prefix-causal production policy without inspecting held-out data, we ran Phase 1 Gate 1 on `phase0a_dev_16k_32k` in BF16 on workstation RTX PRO 6000 (`[job-id]`, `att-c4003b4e`, `C0_ActT` self-KL `0.0` across all 576 positions):
+Phase 0 `A2_Q4_Hopper` computed the key mean across the entire prefix (non-causal). To select a strictly prefix-causal production policy without inspecting held-out data, we ran Phase 1 Gate 1 on `phase0a_dev_16k_32k` in BF16 on workstation RTX PRO 6000 (`C0_ActT` self-KL `0.0` across all 576 positions):
 
 | Gate 1 Candidate (Dev BF16, `n = 16` primary / `n = 18` all) | Primary TF KL | All-18 TF KL | Primary Top-1 (`512` pos) | Effective b/e | External Calibration |
 | :--- | ---: | ---: | ---: | ---: | :--- |
@@ -142,7 +147,7 @@ Phase 0 `A2_Q4_Hopper` computed the key mean across the entire prefix (non-causa
 - **Prelim FP16 (`n = 3`, 32K):** `C_Ledger_Pinned = 1.0000` (`3/3`), compared with `B5_Random` mean `0.7778` (`1.0, 0.3333, 1.0`) and `B0_Q2_g64 = 1.0000`.
 - **Confirm BF16 (`n = 4`, 64K to 128K):** `C_Ledger_Pinned = 1.0000` (`4/4`), tying unpinned `B0_Q2_g64` (`4/4`) and all three `B5_Random` seeds (`4/4`).
 
-The Phase 0 Verified-Ledger prompts were too easy to separate pinned from unpinned compression at 64K to 128K. For Phase 1 Gate 3, we built and froze an independent 24-prompt stress pack (`phase1_ledger_stress_64k_256k.json`, SHA-256 `0f55124ca93dc1b5e7a1b76eb7468be0e55ee4f5e7c37fa8c592d8d9508ea08a`, `att-e354e62c`) spanning 64K to 256K with equal-count `DisplacedPin` controls separated by at least 256 tokens.
+The Phase 0 Verified-Ledger prompts were too easy to separate pinned from unpinned compression at 64K to 128K. For Phase 1 Gate 3, we built and froze an independent 24-prompt stress pack (`phase1_ledger_stress_64k_256k.json`, SHA-256 `0f55124ca93dc1b5e7a1b76eb7468be0e55ee4f5e7c37fa8c592d8d9508ea08a`) spanning 64K to 256K with equal-count `DisplacedPin` controls separated by at least 256 tokens.
 
 ### 3.6 H4 Deployed Cold-Sketch Rehydration (`B7`) and Separate 1M Pack
 
@@ -160,7 +165,7 @@ The Phase 0 Verified-Ledger prompts were too easy to separate pinned from unpinn
 | Paired TF KL delta (`B7_Reh - B7_Cold`) | `-0.5585 [-0.7525, -0.3706]` | `-0.5585 [-0.7371, -0.3847]` | `-0.5697 [-1.0181, -0.1230]` |
 | Active working set (`b/e`) | `2.60 -> 5.68` (`+7,646` tok / `+238.9 MiB`) | `2.60 -> 5.72` (`+20,982` tok / `+655.7 MiB`) | `2.60 -> 5.77` (`+209,707` tok / `+6.40 GiB`) |
 
-**Per-Item 1M Breakdown (`phase0b_needle_1m`, `att-ae276a49`):**
+**Per-Item 1M Breakdown (`phase0b_needle_1m`):**
 
 | Item | Input Tokens (Prefix + Q) | Host / Scratch | `C0_ActT` Output | `A1_Q4` / `A2_Hopper` Score (KL) | `B7_Cold` -> `B7_Reh` Score (KL) | Needle Page Rank / Eligible Cold Pages |
 | :--- | ---: | :--- | :--- | :--- | :--- | :--- |
@@ -178,17 +183,17 @@ Because `arms_total_seconds` in raw logs includes `h4_deployed_b7_seconds`, ever
 | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Dev FP16 | V100-PCIE-32GB, `16t`, NVMe | `18` / `385,016` | `21.16` | `575.56` | `15.10` | `8.66` | `160.06` | `93.68` | `4,302.21*` | incl.* | `5,155.75` |
 | Prelim FP16 | V100-PCIE-32GB, `16t`, NVMe | `23` / `915,174` | `20.24` | `1,571.65` | `32.74` | `15.28` | `381.25` | `167.69` | `2,649.58` | `239.93` | `5,058.84` |
-| Confirm BF16 | Vast RTX PRO 6000 Max-Q (`[rental-id]`), `32t` on `20` eff vCPU, NVMe | `36` / `3,849,935` | `14.63` | `504.91` | `54.93` | `2.61` | `1,310.09` | `533.76` | `2,937.62` | `434.70` | `5,780.28` |
-| 1M `d15` | Vast RTX PRO 6000 Max-Q (`[rental-id]`), `32t` on `20` eff vCPU, NVMe | `1` / `1,049,034` | `14.75` | `427.39` | `11.20` | `0.44` | `435.73` | `185.22` | `549.68` | `122.85` | `1,733.02` |
-| 1M `d50` | Vast RTX PRO 6000 Max-Q (`[rental-id]`), `32t` on `20` eff vCPU, NVMe | `1` / `1,049,322` | (shared) | `426.79` | `10.79` | `0.43` | `435.51` | `183.21` | `555.42` | `123.30` | `1,735.96` |
-| 1M `d85` | Colab G4 RTX PRO 6000 Server (`fleet-colab-g4`), `32t` on `48` AMD EPYC 9B45 vCPU, `87G /dev/shm` | `1` / `1,079,121` | `11.03` | `383.90` | `7.86` | `0.44` | `186.53` | `89.39` | `320.97` | `62.63` | `1,052.20` |
-| Gate 1 Dev BF16 | workstation RTX PRO 6000 Workstation (`sm_120a`), `8t`, `8.0G` peak RAM, `0B` swap | `18` / `384,399` | `132.41` | `cal: 38.72` | n/a | n/a | n/a | n/a | `eval: 545.03` | n/a | `716.16` |
+| Confirm BF16 | Vast RTX PRO 6000 Max-Q, `32t` on `20` eff vCPU, NVMe | `36` / `3,849,935` | `14.63` | `504.91` | `54.93` | `2.61` | `1,310.09` | `533.76` | `2,937.62` | `434.70` | `5,780.28` |
+| 1M `d15` | Vast RTX PRO 6000 Max-Q, `32t` on `20` eff vCPU, NVMe | `1` / `1,049,034` | `14.75` | `427.39` | `11.20` | `0.44` | `435.73` | `185.22` | `549.68` | `122.85` | `1,733.02` |
+| 1M `d50` | Vast RTX PRO 6000 Max-Q, `32t` on `20` eff vCPU, NVMe | `1` / `1,049,322` | (shared) | `426.79` | `10.79` | `0.43` | `435.51` | `183.21` | `555.42` | `123.30` | `1,735.96` |
+| 1M `d85` | Colab G4 RTX PRO 6000 Server, `32t` on `48` AMD EPYC 9B45 vCPU, `87G /dev/shm` | `1` / `1,079,121` | `11.03` | `383.90` | `7.86` | `0.44` | `186.53` | `89.39` | `320.97` | `62.63` | `1,052.20` |
+| Gate 1 Dev BF16 | Local RTX PRO 6000 Workstation (`sm_120a`), `8t`, `8.0G` peak RAM, `0B` swap | `18` / `384,399` | `132.41` | `cal: 38.72` | n/a | n/a | n/a | n/a | `eval: 545.03` | n/a | `716.16` |
 
 `*` The Dev FP16 run predated `B7_Rehydrated_Top25pct` timing separation (`eval_seconds = 5,157.07s`). Vast `d15`/`d50` timings are kept strictly separate from Colab G4 `d85` because host CPU count (`20` vs `48` vCPU), storage (`NVMe` vs `/dev/shm`), and GPU TDP differ.
 
 **Failed and Stopped Runs Recorded Separately:**
-1. `[job-id]` (workstation local 1M `d85` attempt, `4t`, `[local-disk]` HDD): stopped early at `1h36m` after `/proc/io` confirmed `126.6 MB/s` sustained HDD read on `35.36 GiB` snapshots (`~91m` left vs `24m` wall cap). Scratch directory cleaned (`33 GiB` removed); replaced by `fleet-colab-g4` (`17.5m`).
-2. `[job-id]` (workstation Gate 1 initial attempt, `16t`, `MemoryMax 12288 MiB`): killed by OOM (`exit 9`, `12.0G` peak RAM, `0B` swap, `0` output files written) while holding 18 snapshots (`12.32 GiB`) simultaneously. Resolved by 1-item streaming in commit `177294fa` (`[job-id]`, `8.0G` peak, `exit 0`).
+1. Local 1M `d85` attempt (`4t`, HDD): stopped early at `1h36m` after `/proc/io` confirmed `126.6 MB/s` sustained HDD read on `35.36 GiB` snapshots (`~91m` left vs `24m` wall cap). Scratch directory cleaned (`33 GiB` removed); replaced by Colab G4 (`17.5m`).
+2. Local Gate 1 initial attempt (`16t`, `MemoryMax 12288 MiB`): killed by OOM (`exit 9`, `12.0G` peak RAM, `0B` swap, `0` output files written) while holding 18 snapshots (`12.32 GiB`) simultaneously. Resolved by 1-item streaming in commit `177294fa` (`8.0G` peak, `exit 0`).
 
 ---
 
@@ -206,7 +211,7 @@ Because `arms_total_seconds` in raw logs includes `h4_deployed_b7_seconds`, ever
 
 ---
 
-## 5. Artifact Ledger, Compute Spend, and Attestation Receipts
+## 5. Artifact Ledger and External Compute Spend
 
 ### 5.1 Authoritative Artifacts
 
@@ -228,8 +233,8 @@ Because `arms_total_seconds` in raw logs includes `h4_deployed_b7_seconds`, ever
 | Gate 1 Frozen Policy | `[local-disk]/hgmp_kv_880_results/phase1_gate1_frozen_policy.json` | `fac3d4757431dd5b5789cbda612ce16d18c5b6390f477778bc8ad8d5da5ad15c` |
 | Gate 3 Ledger Stress Pack (`24` IDs) | `[local-disk]/hgmp_kv_880_packs/phase1_ledger_stress_64k_256k.json` | `0f55124ca93dc1b5e7a1b76eb7468be0e55ee4f5e7c37fa8c592d8d9508ea08a` |
 
-### 5.2 External Compute Spend and Attestation Receipts
+### 5.2 External Compute Spend
 
-- **Vast.ai (`#885`):** `$4.541` (`contract [rental-id]`) + `$0.004` (`contract [rental-id]`) = **`$4.545` total** (`att-f4d0e87c`, confirmed `att-94a24102`, zero remaining instances).
-- **Google Colab G4 (`fleet-colab-g4`):** Pre-paid CU balance logged at `2,470.36 CU` (11:27:41 PST) and `2,460.80 CU` after `d85` completion across two live G4 sessions (`~5.6 CU` attributable to `d85` 17.5m run plus staging; session warm-handed back to `agent-24`).
-- **Attestation Receipts:** `att-048619a3` (dev direction freeze), `att-01d0b3c9` (prelim FP16), `att-21045c83` (independent prelim verification), `att-baf4e8ec` (confirm BF16), `att-82a19df1` (independent confirm verification + strict MV sensitivity), `att-f4d0e87c` (Vast 2-row 1M + billing), `att-94a24102` (independent Vast verification), `att-ae276a49` (3/3 1M merge + score), `att-1036e665` (Phase 1 Gate 0 CPU oracle), `att-e354e62c` (Gate 3 frozen 24-ID ledger stress pack), `att-c4003b4e` (Phase 1 Gate 1 dev calibration).
+- **Vast.ai:** `$4.541` + `$0.004` = **`$4.545` total** (zero remaining instances after teardown).
+- **Google Colab G4:** Two live G4 sessions (`~5.6 CU` attributable to the `d85` `17.5m` run plus staging).
+- **Verification Coverage:** All Phase 0 dev direction freeze, prelim FP16, confirm BF16 (with strict MV sensitivity), 3/3 1M merge/score, Phase 1 Gate 0 CPU oracle, Gate 1 dev calibration, and Gate 3 frozen 24-ID ledger stress pack artifacts are SHA-256 pinned in Section 5.1 above.

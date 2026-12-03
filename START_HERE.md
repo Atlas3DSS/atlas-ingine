@@ -4,7 +4,7 @@ New to this repo? You do **not** need a PhD, a 96 GB GPU, or a giant training cl
 
 ---
 
-## What is a "Plato's Key" (Explain Like I'm 5)?
+## How a Plato's Key Works
 
 Imagine your local LLM (`Inkling-2-Mini`, `Qwen`, `DeepSeek`, `GLM`, `Ling`) is a smart brain that already understands words, stories, and scenes.
 
@@ -35,7 +35,7 @@ You will see it:
 2. Solve **one** closed-form equation (`R = (X_c^T X_c + lam I)^-1 X_c^T Y_c`) with zero training loops.
 3. Test on 160 brand-new unseen prompts (`cos ~ 0.99` vs a shuffled control `B0` that fails).
 
-Open [examples/make_my_first_key.py](examples/make_my_first_key.py) and read it. That single 10-line function `fit_platos_key()` is literally the exact mathematical engine behind the whole paper!
+Open [examples/make_my_first_key.py](examples/make_my_first_key.py) and read it. That 10-line function `fit_platos_key()` implements the exact closed-form ridge regression used across the paper.
 
 ---
 
@@ -87,24 +87,24 @@ python3 -m unittest discover -s modules/zero_gradient_omni_modal_grafting/loader
 
 Want to connect your favorite LLM (**Model A**) to your favorite image/video/audio generator (**Model B**)? Here is the entire recipe:
 
-1. **Collect 640 diverse prompts** (keep 160 extra prompts completely sealed in a separate folder to test honestly at the end!).
+1. **Collect 640 diverse prompts** (keep 160 extra prompts completely sealed in a separate folder to test honestly at the end).
 2. **Extract aligned word vectors:**
    - Run the 640 prompts through Model A and grab 4 hidden layers concatenated together (`concat4`), mean-pooled per word.
    - Run the same 640 prompts through Model B's original text encoder and grab its conditioning embeddings, mean-pooled per word.
    - *(If using `Inkling-2-Mini`, zero-mask sink channel `d_2027 = 0`.)*
 3. **Solve ONE FP64 ridge regression on CPU** (exact same math as `fit_platos_key()` in `examples/make_my_first_key.py`, picking `lambda` via inner cross-validation). Takes ~5–6 minutes on CPU and **0 GPU hours**.
-4. **Save `R`, `mu_X`, and `mu_Y` to FP16 `.safetensors`**, unload Model B's giant text encoder forever, and feed `mu_Y + (x - mu_X) @ R` directly into Model B's cross-attention!
+4. **Save `R`, `mu_X`, and `mu_Y` to FP16 `.safetensors`**, unload Model B's giant text encoder, and feed `mu_Y + (x - mu_X) @ R` directly into Model B's cross-attention.
 
-**Honest rule of thumb on what works vs what does not:**
-- **Works great:** Image diffusion (`MiniMax-H3`, `FLUX.2-dev`, `Z-Image`, `Qwen-Image`, `FLUX.2/3-Klein`, `Krea2`), native Video+Audio (`MiniMax-H3 FL2VA/Ref2VA`, zero extra bytes!), music conditioning (`YuE2-3B`), and speech prosody/emotion (`Qwen3-TTS`).
-- **Does NOT work linearly (we show the exact failures in the paper):** Reading tiny dense text/OCR (`Vision -> LLM`), raw continuous word spelling in TTS (supply discrete text tokens for exact words + Plato's Key for emotion/style), and unmasked 77-token `CLIP-L` (`SDXL`).
+**Empirical boundaries on what works vs what does not:**
+- **Works linearly:** Image diffusion (`MiniMax-H3`, `FLUX.2-dev`, `Z-Image`, `Qwen-Image`, `FLUX.2/3-Klein`, `Krea2`), native Video+Audio (`MiniMax-H3 FL2VA/Ref2VA`, zero extra bytes), music conditioning (`YuE2-3B`), and speech prosody/emotion (`Qwen3-TTS`).
+- **Does NOT work linearly (exact failures documented in the paper):** Reading tiny dense text/OCR (`Vision -> LLM`), raw continuous word spelling in TTS (supply discrete text tokens for exact words + Plato's Key for emotion/style), and unmasked 77-token `CLIP-L` (`SDXL`).
 
 ---
 
-## Step 5: Cool Things to Explore Next
+## Step 5: Further Reading and Benchmarks
 
-- **See the side-by-side pictures first (23 verified sheets):** [COMPARISONS.md](modules/zero_gradient_omni_modal_grafting/COMPARISONS.md)
-- **Reproduce the 360° World-Model Turnaround ("This Is Not a Video"):** [WORLD_MODEL_TURNAROUND.md](modules/zero_gradient_omni_modal_grafting/world_model_turnaround/WORLD_MODEL_TURNAROUND.md)
+- **Side-by-side comparisons (23 verified sheets):** [COMPARISONS.md](modules/zero_gradient_omni_modal_grafting/COMPARISONS.md)
+- **360° World-Model Turnaround (single-prompt view synthesis):** [WORLD_MODEL_TURNAROUND.md](modules/zero_gradient_omni_modal_grafting/world_model_turnaround/WORLD_MODEL_TURNAROUND.md)
 - **Read the illustrated walkthrough:** [TUTORIAL.md](modules/zero_gradient_omni_modal_grafting/TUTORIAL.md)
 - **Read the full paper (`v0.9.3`):** [PAPER.md](modules/zero_gradient_omni_modal_grafting/PAPER.md) or [PAPER.pdf](modules/zero_gradient_omni_modal_grafting/PAPER.pdf)
 - **See Host-Enforced Verified Ledger Alignment (`0/40` breaches vs `22/40` prompt-only):** [HOST_ENFORCED_ALIGNMENT.md](modules/zero_gradient_omni_modal_grafting/HOST_ENFORCED_ALIGNMENT.md)
