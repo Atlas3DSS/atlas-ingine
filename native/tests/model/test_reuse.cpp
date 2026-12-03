@@ -86,6 +86,19 @@ int main() {
                     to_string(z.stats.reuse), z.stats.reused_tokens, first, x.tokens.size(), z.tokens.size(),
                     first < x.tokens.size() ? x.tokens[first] : -1, first < z.tokens.size() ? z.tokens[first] : -1,
                     x.stats.spec_rounds, z.stats.spec_rounds, x.stats.spec_accepted, z.stats.spec_accepted);
+        run(other, 4, sp);
+        run(prompt, 0, sp);
+        const Out z2 = run(follow, 64, follow_sp);
+        std::size_t d_z2z = 0, d_z2x = 0;
+        const std::size_t n2z = std::min(z2.tokens.size(), z.tokens.size());
+        while (d_z2z < n2z && z2.tokens[d_z2z] == z.tokens[d_z2z]) ++d_z2z;
+        const std::size_t n2x = std::min(z2.tokens.size(), x.tokens.size());
+        while (d_z2x < n2x && z2.tokens[d_z2x] == x.tokens[d_z2x]) ++d_z2x;
+        std::printf("  DIAG %s G=%d repeat: z2_eq_z=%d z2_eq_x=%d diff(z2,z)=%zu diff(z2,x)=%zu "
+                    "z2_reuse=%s/%d z2_rounds=%d z2_acc=%d\n",
+                    name, g_len, z2.tokens == z.tokens ? 1 : 0, z2.tokens == x.tokens ? 1 : 0,
+                    d_z2z, d_z2x, to_string(z2.stats.reuse), z2.stats.reused_tokens,
+                    z2.stats.spec_rounds, z2.stats.spec_accepted);
       }
       ok &= good;
     }

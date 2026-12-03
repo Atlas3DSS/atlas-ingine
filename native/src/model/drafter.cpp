@@ -148,7 +148,6 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
     short_map_ = i32s(rows);
     short_ids_ = i32s(rows);
     short_ids_host_ = PinnedHostBuffer(std::size_t(CONTEXT_ROWS) * sizeof(std::int32_t));
-    seg_short_host_ = PinnedHostBuffer(3 * sizeof(int));
     CUDA_CHECK(cudaEventCreateWithFlags(&short_xfer_done_, cudaEventDisableTiming));
     CUDA_CHECK(cudaMemsetAsync(short_map_, 0, std::size_t(rows) * 4, stream_));
     CUDA_CHECK(cudaMemcpyAsync(short_ids_, list.data(), list.size() * 4, cudaMemcpyHostToDevice, stream_));
@@ -592,17 +591,7 @@ std::size_t Drafter::set_context_rows(int rows) {
   for (std::size_t i = std::size_t(rows); i < short_extra_.size(); ++i) short_in_[short_extra_[i]] = 0;
   short_extra_.resize(std::size_t(rows));
   short_E_ = rows;
-  if (short_xfer_pending_) {
-    CUDA_CHECK(cudaEventSynchronize(short_xfer_done_));
-    short_xfer_pending_ = false;
-  }
-  auto* seg = static_cast<int*>(seg_short_host_.data());
-  seg[0] = 0;
-  seg[1] = short_K_ + rows;
-  seg[2] = 0;
-  CUDA_CHECK(cudaMemcpyAsync(seg_short_, seg, 3 * sizeof(int), cudaMemcpyHostToDevice, stream_));
-  CUDA_CHECK(cudaEventRecord(short_xfer_done_, stream_));
-  short_xfer_pending_ = true;
+  kd::set_segment_rows(seg_short_, short_K_ + rows, stream_);
   // the dropped rows' base logits back to -inf (the GEMV only writes the rows in use)
   for (int i = 0; i < GAMMA; ++i)
     kd::fill(base_ + std::size_t(i) * short_head_.rows + short_K_ + rows, std::size_t(CONTEXT_ROWS - rows), -INFINITY,
@@ -630,15 +619,11 @@ std::size_t Drafter::note_tokens(std::span<const std::int32_t> ids) {
   kd::gather_head_rows(head_.w, head_.scale, row_bytes, short_ids_, int(add.size()),
                        static_cast<std::uint8_t*>(const_cast<void*>(short_head_.w)) + row * row_bytes,
                        head_.scale ? const_cast<float*>(short_head_.scale) + row : nullptr, short_map_ + row, stream_);
-  short_extra_.insert(short_extra_.end(), add.begin(), add.end());
-  short_E_ += int(add.size());
-  auto* seg = static_cast<int*>(seg_short_host_.data());
-  seg[0] = 0;
-  seg[1] = short_K_ + short_E_;
-  seg[2] = 0;
-  CUDA_CHECK(cudaMemcpyAsync(seg_short_, seg, 3 * sizeof(int), cudaMemcpyHostToDevice, stream_));
   CUDA_CHECK(cudaEventRecord(short_xfer_done_, stream_));
   short_xfer_pending_ = true;
+  short_extra_.insert(short_extra_.end(), add.begin(), add.end());
+  short_E_ += int(add.size());
+  kd::set_segment_rows(seg_short_, short_K_ + short_E_, stream_);
   return ids_bytes + 3 * sizeof(int);
 }
 

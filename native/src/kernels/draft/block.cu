@@ -336,6 +336,12 @@ __global__ void fill_kernel(float* x, size_t n, float value) {
     x[i] = value;
 }
 
+__global__ void set_segment_rows_kernel(int* seg, int rows) {
+  seg[0] = 0;
+  seg[1] = rows;
+  seg[2] = 0;
+}
+
 void check_launch() { CUDA_CHECK(cudaGetLastError()); }
 
 // rows are read and written 16 bytes at a time
@@ -442,6 +448,11 @@ void fill(float* x, std::size_t n, float value, cudaStream_t stream) {
   if (n == 0) return;
   const unsigned blocks = unsigned(std::min<std::size_t>((n + 255) / 256, 4096));
   fill_kernel<<<blocks, 256, 0, stream>>>(x, n, value);
+  check_launch();
+}
+
+void set_segment_rows(int* seg, int rows, cudaStream_t stream) {
+  set_segment_rows_kernel<<<1, 1, 0, stream>>>(seg, rows);
   check_launch();
 }
 

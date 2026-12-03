@@ -67,7 +67,7 @@ struct KvRegs {
 // element offset of key row j: contiguous rows, or the TP batch pool's 64-token pages
 __device__ __forceinline__ size_t kv_row_off(const AttnParams& p, int j) {
   if (p.kv_page_row)
-    return ((size_t(__ldg(p.kv_page_row + (j >> 6))) * p.kv_page_visits + p.kv_page_visit) * 64 + (j & 63)) * kKvDim;
+    return ((size_t(ingine::gpu::ld_mut(p.kv_page_row + (j >> 6))) * p.kv_page_visits + p.kv_page_visit) * 64 + (j & 63)) * kKvDim;
   return size_t(j) * kKvDim;
 }
 
@@ -105,10 +105,10 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
         Krow = static_cast<const uint8_t*>(p.k) + size_t(j) * kKvQ4RowBytes;
         Vrow = static_cast<const uint8_t*>(p.v) + size_t(j) * kKvQ4RowBytes;
       }
-      r.k[0] = __ldg(reinterpret_cast<const uint4*>(Krow + g * 64 + blk * 16));
-      r.v[0] = __ldg(reinterpret_cast<const uint4*>(Vrow + g * 64 + blk * 16));
-      r.ks = __ldg(reinterpret_cast<const uint16_t*>(Krow + kKvQ4NibbleBytes + g * 8 + blk * 2));
-      r.vs = __ldg(reinterpret_cast<const uint16_t*>(Vrow + kKvQ4NibbleBytes + g * 8 + blk * 2));
+      r.k[0] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(Krow + g * 64 + blk * 16));
+      r.v[0] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(Vrow + g * 64 + blk * 16));
+      r.ks = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Krow + kKvQ4NibbleBytes + g * 8 + blk * 2));
+      r.vs = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Vrow + kKvQ4NibbleBytes + g * 8 + blk * 2));
     } else {
       r.k[0] = r.v[0] = make_uint4(0, 0, 0, 0);
       r.ks = r.vs = 0;
@@ -122,12 +122,12 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
       const int j = j0 + row;
       if (j < p.L) {
         const size_t off = kv_row_off(p, j) + g * D + c * 16;
-        r.k[i] = __ldg(reinterpret_cast<const uint4*>(K + off));
+        r.k[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(K + off));
         if constexpr (KV_FMT == 3) {
-          const uint2 v4 = __ldg(reinterpret_cast<const uint2*>(V + off / 2));
+          const uint2 v4 = ingine::gpu::ld_mut(reinterpret_cast<const uint2*>(V + off / 2));
           r.v[i] = make_uint4(v4.x, v4.y, 0u, 0u);
         } else {
-          r.v[i] = __ldg(reinterpret_cast<const uint4*>(V + off));
+          r.v[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(V + off));
         }
       } else {
         r.k[i] = r.v[i] = make_uint4(0, 0, 0, 0);
@@ -142,15 +142,15 @@ __device__ __forceinline__ void load_tile(const AttnParams& p, int g, int j0, Kv
       const int j = j0 + row;
       if (j < p.L) {
         const size_t off = kv_row_off(p, j) + g * D + c * 8;
-        r.k[i] = __ldg(reinterpret_cast<const uint4*>(K + off));
-        r.v[i] = __ldg(reinterpret_cast<const uint4*>(V + off));
+        r.k[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(K + off));
+        r.v[i] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(V + off));
       } else {
         r.k[i] = r.v[i] = make_uint4(0, 0, 0, 0);
       }
     }
   }
   if constexpr (EXPLICIT) {
-    if (tid < BK) r.kp = __ldg(p.kpos + j0 + tid);
+    if (tid < BK) r.kp = ingine::gpu::ld_mut(p.kpos + j0 + tid);
   }
 }
 
@@ -497,7 +497,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
           const int kp = EXPLICIT ? s.kpos[buf][jl] : (p.k_pos_base + j_local);
           const int d = qpos_i - kp;
           const bool ok = kp >= 0 && d >= 0 && (p.window == 0 || d < p.window) && (EXPLICIT || j_local < p.L);
-          if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp_i + d));
+          if (need_bias && ok && d < kRelExtent) x += bf2f(ingine::gpu::ld_mut(relp_i + d));
           x = ok ? x * kLog2e : -INFINITY;
         } else {
           x *= kLog2e;
@@ -523,7 +523,8 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
         pw[r_local * BK + (ch << 3) + (lane & 7)] = __half_as_ushort(__float2half_rn(pv * kPScale));
       }
     }
-    __syncwarp();
+    // Full workgroup LDS barrier between 16-bit pw[] writes and 128-bit uint4 reads across wave halves.
+    __syncthreads();
 
     // ---- O += P V
     const uint16_t* Vs = s.v[buf];
@@ -818,7 +819,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
           const int kp = EXPLICIT ? s.kpos[buf][jl] : (p.k_pos_base + j_local);
           const int d = qpos[r] - kp;
           const bool ok = kp >= 0 && d >= 0 && (p.window == 0 || d < p.window) && (EXPLICIT || j_local < p.L);
-          if (need_bias && ok && d < kRelExtent) x += bf2f(__ldg(relp[r] + d));
+          if (need_bias && ok && d < kRelExtent) x += bf2f(ingine::gpu::ld_mut(relp[r] + d));
           x = ok ? x * kLog2e : -INFINITY;
         } else {
           x *= kLog2e;
@@ -1236,10 +1237,10 @@ __global__ void __launch_bounds__(NT, 1) decode_q4_split_kernel(const AttnParams
       Krow = static_cast<const uint8_t*>(p.k) + size_t(j) * kKvQ4RowBytes;
       Vrow = static_cast<const uint8_t*>(p.v) + size_t(j) * kKvQ4RowBytes;
     }
-    const uint16_t knib = __ldg(reinterpret_cast<const uint16_t*>(Krow + g * 64 + lane * 2));
-    const uint16_t ks_u = __ldg(reinterpret_cast<const uint16_t*>(Krow + kKvQ4NibbleBytes + g * 8 + blk * 2));
-    const uint16_t vnib = __ldg(reinterpret_cast<const uint16_t*>(Vrow + g * 64 + lane * 2));
-    const uint16_t vs_u = __ldg(reinterpret_cast<const uint16_t*>(Vrow + kKvQ4NibbleBytes + g * 8 + blk * 2));
+    const uint16_t knib = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Krow + g * 64 + lane * 2));
+    const uint16_t ks_u = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Krow + kKvQ4NibbleBytes + g * 8 + blk * 2));
+    const uint16_t vnib = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Vrow + g * 64 + lane * 2));
+    const uint16_t vs_u = ingine::gpu::ld_mut(reinterpret_cast<const uint16_t*>(Vrow + kKvQ4NibbleBytes + g * 8 + blk * 2));
     const float kd_raw = __half2float(__ushort_as_half(ks_u));
     const float vd_raw = __half2float(__ushort_as_half(vs_u));
     const float kd = isfinite(kd_raw) ? kd_raw : 0.f;
@@ -1265,7 +1266,7 @@ __global__ void __launch_bounds__(NT, 1) decode_q4_split_kernel(const AttnParams
 #pragma unroll
       for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
       float score = dot * kScale;
-      if (dist < kRelExtent) score += bf2f(__ldg(relp[r] + dist));
+      if (dist < kRelExtent) score += bf2f(ingine::gpu::ld_mut(relp[r] + dist));
       score *= kLog2e;
       const float m_new = fmaxf(mw[r], score);
       const float alpha = (mw[r] == -INFINITY) ? 0.f : exp2f(mw[r] - m_new);

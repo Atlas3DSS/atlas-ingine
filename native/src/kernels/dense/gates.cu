@@ -531,6 +531,9 @@ __global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_fg_norm_ke
   if (t == 0) s_last = (atomicAdd(done_counter + g, 1) == CL - 1) ? 1 : 0;
   __syncthreads();
   if (!s_last) return;
+#if defined(__HIP_DEVICE_COMPILE__)
+  __threadfence();
+#endif
   if (t == 0) __stcg(done_counter + g, 0);
 
   // Last block of gate g normalizes all H channels in exact d=0..CL-1 order (-48 launches/step at M = 1).

@@ -197,7 +197,7 @@ __global__ void __launch_bounds__(256) rel_logits_kernel(const uint16_t* __restr
       float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
       for (int j = 0; j < kRel; ++j) {
-        const float x = bf2f(__ldg(r + j));
+        const float x = bf2f(ingine::gpu::ld_mut(r + j));
 #pragma unroll
         for (int q = 0; q < 4; ++q) acc[q] = fmaf(x, rp[j][q], acc[q]);
       }

@@ -766,7 +766,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                 const float r = *ra * sm[L::RS + i * DREL + c];
                 float y = bf16r(r * clip_factor(hsum16(r * r), CLIP_REL));
                 if (p.log_scaling) y = bf16r(y * tau);
-                __syncwarp();
+                ingine::gpu::wave_lds_sync();
                 if (half == 0) *ra = y;
             }
         }
@@ -1654,6 +1654,9 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
             }
             __syncthreads();
             if (!s_head_last) return;
+#if defined(__HIP_DEVICE_COMPILE__)
+            __threadfence();
+#endif
             if (tid == 0) __stcg(p.counter + 1 + g, 0);
 
             for (int idx = tid; idx < ROWS * D; idx += NT) {

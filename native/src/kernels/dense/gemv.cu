@@ -74,8 +74,8 @@ struct ProjEpi {
   float* out;                // [M, R]
   __device__ int input_of(int row) const {
     for (int s = 0; s < nseg; ++s) {
-      const int b = __ldg(segments + 3 * s), e = __ldg(segments + 3 * s + 1);
-      if (row >= b && row < e) return __ldg(segments + 3 * s + 2);
+      const int b = ingine::gpu::ld_mut(segments + 3 * s), e = ingine::gpu::ld_mut(segments + 3 * s + 1);
+      if (row >= b && row < e) return ingine::gpu::ld_mut(segments + 3 * s + 2);
     }
     return -1;
   }
@@ -93,8 +93,8 @@ struct ProjRawEpi {
   float* out;
   __device__ int input_of(int row) const {
     for (int s = 0; s < nseg; ++s) {
-      const int b = __ldg(segments + 3 * s), e = __ldg(segments + 3 * s + 1);
-      if (row >= b && row < e) return __ldg(segments + 3 * s + 2);
+      const int b = ingine::gpu::ld_mut(segments + 3 * s), e = ingine::gpu::ld_mut(segments + 3 * s + 1);
+      if (row >= b && row < e) return ingine::gpu::ld_mut(segments + 3 * s + 2);
     }
     return -1;
   }
@@ -251,7 +251,7 @@ __global__ void __launch_bounds__(BLOCK) gemv_kernel(const uint8_t* __restrict__
     for (int j = 0; j < EPC; ++j) acc = fmaf(wf[j], xf[j], acc);
   }
 
-  float v[1] = {group_sum<LANES>(acc) * (FP8 ? __ldg(w_scale + row) : 1.f)};
+  float v[1] = {group_sum<LANES>(acc) * (FP8 ? ingine::gpu::ld_mut(w_scale + row) : 1.f)};
   if constexpr (Epi::kScatter) {
     if (gl == 0) epi.store1(row, 0, v[0]);
   } else {
@@ -668,12 +668,12 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_mma_kernel(const uint8_t* __
     for (int k = threadIdx.x; k < 16 * M; k += 32 * SPLITK) {
       const int r = k / M, m = k % M, row = r0 + r;
       if (row < rows && epi.input_of(row) >= 0)
-        epi.store1(row, m, total(r, m) * (FP8 ? (__ldg(w_scale + row) * kFp8ScaleMul) : 1.f));
+        epi.store1(row, m, total(r, m) * (FP8 ? (ingine::gpu::ld_mut(w_scale + row) * kFp8ScaleMul) : 1.f));
     }
   } else {
     const int r = threadIdx.x, row = r0 + r;
     if (r < 16 && row < rows) {
-      const float scale = FP8 ? (__ldg(w_scale + row) * kFp8ScaleMul) : 1.f;
+      const float scale = FP8 ? (ingine::gpu::ld_mut(w_scale + row) * kFp8ScaleMul) : 1.f;
       float y[M];
 #pragma unroll
       for (int m = 0; m < M; ++m) y[m] = total(r, m) * scale;
@@ -1659,7 +1659,7 @@ __global__ void loopcd_stats_final_kernel(float* __restrict__ ws_reduce, float o
 __global__ void loopcd_combine_logits_kernel(float* __restrict__ out_strong, const float* __restrict__ z_weak,
                                              const float* __restrict__ ws_reduce, int V) {
   const int m = blockIdx.y;
-  const float omega = __ldg(ws_reduce + size_t(m) * kLoopCdReduceFloatsPerRow);
+  const float omega = ingine::gpu::ld_mut(ws_reduce + size_t(m) * kLoopCdReduceFloatsPerRow);
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   const int v4 = idx * 4;
   float* s_row = out_strong + size_t(m) * V;

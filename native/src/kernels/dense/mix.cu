@@ -152,7 +152,7 @@ __device__ __forceinline__ void mix_token(const MixArgs& a, int m, float* red1, 
   }
   if constexpr (ABL) {
     if (a.abl_r) {
-      const float4 ap = __ldg(reinterpret_cast<const float4*>(a.abl_w));
+      const float4 ap = ingine::gpu::ld_mut(reinterpret_cast<const float4*>(a.abl_w));
       aw = ap.x, ac = ap.y, alo = ap.z, atau = ap.w;
     }
   }
@@ -790,7 +790,7 @@ __device__ __forceinline__ void mix_token_hooked(const MixArgs& a, const persona
     }
   }
   if (a.abl_r) {
-    const float4 ap = __ldg(reinterpret_cast<const float4*>(a.abl_w));
+    const float4 ap = ingine::gpu::ld_mut(reinterpret_cast<const float4*>(a.abl_w));
     aw = ap.x, ac = ap.y, alo = ap.z, atau = ap.w;
   }
 

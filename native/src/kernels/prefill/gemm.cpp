@@ -1,6 +1,7 @@
 // Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
 // Dense BF16/FP16 GEMM for prefill projections: FP32 compute and FP32 split-K reductions.
-// Uses cuBLASLt on CUDA; uses hipBLASLt (when available) with automatic hipblasGemmEx fallback on HIP.
+// Uses cuBLASLt on CUDA; uses hipblasGemmEx with HIPBLAS_ATOMICS_NOT_ALLOWED on HIP for deterministic
+// cross-call reductions (hipBLASLt does not honor atomics-not-allowed and allows 0-workspace atomic GSU).
 #include "kernels/prefill/prefill.h"
 
 #if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
@@ -8,9 +9,6 @@
 #define HIPBLAS_V2
 #endif
 #include <hipblas/hipblas.h>
-#if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-#include <hipblaslt/hipblaslt.h>
-#endif
 #elif defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include <cublasLt.h>
 #endif
@@ -53,46 +51,15 @@ void cublas_check(cublasStatus_t status, const char* what) {
 #if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
 
 struct Gemm::Impl {
-#if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-  struct Plan {
-    hipblasLtMatmulDesc_t op = nullptr;
-    hipblasLtMatrixLayout_t la = nullptr;
-    hipblasLtMatrixLayout_t lb = nullptr;
-    hipblasLtMatrixLayout_t lc = nullptr;
-    hipblasLtMatmulAlgo_t algo{};
-    bool fallback_hipblas = false;
-  };
-  hipblasLtHandle_t lt_handle = nullptr;
-  void* workspace = nullptr;
-  std::map<std::tuple<int, int, int, int, int, int, bool>, Plan> plans;
-
-  void destroy_plans() {
-    for (auto& [k, p] : plans) {
-      if (p.la) hipblasLtMatrixLayoutDestroy(p.la);
-      if (p.lb) hipblasLtMatrixLayoutDestroy(p.lb);
-      if (p.lc) hipblasLtMatrixLayoutDestroy(p.lc);
-      if (p.op) hipblasLtMatmulDescDestroy(p.op);
-    }
-    plans.clear();
-  }
-#endif
   hipblasHandle_t blas_handle = nullptr;
 };
 
 Gemm::Gemm() : impl_(new Impl) {
   try {
     hipblas_check(hipblasCreate(&impl_->blas_handle), "create");
+    // Enforce deterministic non-atomic GEMM reductions on HIP across repeated prefills.
     (void)hipblasSetAtomicsMode(impl_->blas_handle, HIPBLAS_ATOMICS_NOT_ALLOWED);
-#if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-    if (hipblasLtCreate(&impl_->lt_handle) != HIPBLAS_STATUS_SUCCESS) {
-      impl_->lt_handle = nullptr;
-    }
-#endif
   } catch (...) {
-#if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-    if (impl_->workspace) hipFree(impl_->workspace);
-    if (impl_->lt_handle) hipblasLtDestroy(impl_->lt_handle);
-#endif
     if (impl_->blas_handle) hipblasDestroy(impl_->blas_handle);
     delete impl_;
     throw;
@@ -100,11 +67,6 @@ Gemm::Gemm() : impl_(new Impl) {
 }
 
 Gemm::~Gemm() {
-#if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-  impl_->destroy_plans();
-  if (impl_->workspace) hipFree(impl_->workspace);
-  if (impl_->lt_handle) hipblasLtDestroy(impl_->lt_handle);
-#endif
   if (impl_->blas_handle) hipblasDestroy(impl_->blas_handle);
   delete impl_;
 }
@@ -114,63 +76,6 @@ void Gemm::run(const ActT* A, int lda, const ActT* B, int ldb, void* C, int ldc,
   if (M <= 0 || N <= 0 || K <= 0) throw std::invalid_argument("prefill Gemm: empty shape");
   const float alpha = 1.f, beta = 0.f;
   const hipDataType c_type = c_fp32 ? HIP_R_32F : kHipActType;
-
-#if defined(INGINE_HIPBLASLT_AVAILABLE) && INGINE_HIPBLASLT_AVAILABLE
-  if (impl_->lt_handle != nullptr) {
-    const auto key = std::make_tuple(M, N, K, lda, ldb, ldc, c_fp32);
-    auto it = impl_->plans.find(key);
-    if (it == impl_->plans.end()) {
-      Impl::Plan plan;
-      auto cleanup = [&] {
-        if (plan.la) { hipblasLtMatrixLayoutDestroy(plan.la); plan.la = nullptr; }
-        if (plan.lb) { hipblasLtMatrixLayoutDestroy(plan.lb); plan.lb = nullptr; }
-        if (plan.lc) { hipblasLtMatrixLayoutDestroy(plan.lc); plan.lc = nullptr; }
-        if (plan.op) { hipblasLtMatmulDescDestroy(plan.op); plan.op = nullptr; }
-      };
-      hipblasStatus_t st = hipblasLtMatmulDescCreate(&plan.op, HIPBLAS_COMPUTE_32F, HIP_R_32F);
-      const hipblasOperation_t ta = HIPBLAS_OP_T, tb = HIPBLAS_OP_N;
-      if (st == HIPBLAS_STATUS_SUCCESS)
-        st = hipblasLtMatmulDescSetAttribute(plan.op, HIPBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta));
-      if (st == HIPBLAS_STATUS_SUCCESS)
-        st = hipblasLtMatmulDescSetAttribute(plan.op, HIPBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb));
-      if (st == HIPBLAS_STATUS_SUCCESS)
-        st = hipblasLtMatrixLayoutCreate(&plan.la, kHipActType, K, N, ldb);
-      if (st == HIPBLAS_STATUS_SUCCESS)
-        st = hipblasLtMatrixLayoutCreate(&plan.lb, kHipActType, K, M, lda);
-      if (st == HIPBLAS_STATUS_SUCCESS)
-        st = hipblasLtMatrixLayoutCreate(&plan.lc, c_type, N, M, ldc);
-
-      hipblasLtMatmulPreference_t pref = nullptr;
-      hipblasLtMatmulHeuristicResult_t result{};
-      int found = 0;
-      if (st == HIPBLAS_STATUS_SUCCESS) st = hipblasLtMatmulPreferenceCreate(&pref);
-      // Force zero-workspace heuristics on HIP so Tensile/hipBLASLt does not pick workspace-backed
-      // Stream-K / Split-K reductions that break batch-replicate row invariance and cross-call parity.
-      const std::size_t ws = 0;
-      if (st == HIPBLAS_STATUS_SUCCESS)
-        st = hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
-      if (st == HIPBLAS_STATUS_SUCCESS)
-        st = hipblasLtMatmulAlgoGetHeuristic(impl_->lt_handle, plan.op, plan.la, plan.lb, plan.lc, plan.lc, pref, 1,
-                                             &result, &found);
-      if (pref) hipblasLtMatmulPreferenceDestroy(pref);
-      if (st == HIPBLAS_STATUS_SUCCESS && found > 0) {
-        plan.algo = result.algo;
-        plan.fallback_hipblas = false;
-      } else {
-        cleanup();
-        plan.fallback_hipblas = true;
-      }
-      it = impl_->plans.emplace(key, plan).first;
-    }
-    if (!it->second.fallback_hipblas) {
-      const Impl::Plan& plan = it->second;
-      hipblas_check(hipblasLtMatmul(impl_->lt_handle, plan.op, &alpha, B, plan.la, A, plan.lb, &beta, C, plan.lc, C,
-                                    plan.lc, &plan.algo, nullptr, 0, stream),
-                    "LtMatmul");
-      return;
-    }
-  }
-#endif
 
   hipblas_check(hipblasSetStream(impl_->blas_handle, stream), "setStream");
   hipblas_check(hipblasGemmEx(impl_->blas_handle, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, &alpha, B, kHipActType, ldb, A,

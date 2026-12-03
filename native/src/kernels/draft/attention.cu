@@ -281,7 +281,7 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q
     ps += __shfl_xor_sync(0xffffffffu, ps, 16);
     l_run = l_run * al + ps;
     m_run = m_new;
-    __syncwarp();
+    ingine::gpu::wave_lds_sync();
 
     // O^T = O^T * al + V^T P^T via 8 hardware RDNA 3 WMMAs
     const bool rescale = __any_sync(0xffffffffu, q_lane < BLOCK && al != 1.f);
@@ -384,7 +384,7 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q
     for (int e = 0; e < 2; ++e)
 #pragma unroll
       for (int kk = 0; kk < 2; ++kk) pt[w][2 * t + e][gl + 8 * kk] = pb16[e][kk];
-    __syncwarp();
+    ingine::gpu::wave_lds_sync();
     // O^T = O^T alpha + V^T P^T: the tile's 16 keys are the k of the mma
     const bool rescale = __any_sync(0xffffffffu, al[0] != 1.f || al[1] != 1.f);
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)

@@ -367,6 +367,9 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_sm8x_fused_kernel(
   if (t == 0) s_last = (atomicAdd(done_counter, 1) == CL - 1) ? 1 : 0;
   __syncthreads();
   if (!s_last) return;
+#if defined(__HIP_DEVICE_COMPILE__)
+  __threadfence();
+#endif
   if (t == 0) __stcg(done_counter, 0);
 
   const float b = t < EXPERTS ? __ldg(bias + t) : 0.f;

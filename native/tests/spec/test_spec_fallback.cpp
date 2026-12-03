@@ -158,6 +158,36 @@ RunCapture run_suite(const std::filesystem::path& dir, bool disable_conditional_
   cap.hooked_stats = collect(*gen, kPrompt, 64, hooked_s, cap.hooked_out, cap.hooked_exec);
   cap.unhooked_after_stats = collect(*gen, kPrompt, 64, greedy, cap.unhooked_after_out, cap.unhooked_after_exec);
 
+  // Failure-only diagnostic probe: distinguish cross-call non-determinism vs post-hook state drift vs prefill/decode.
+  const std::vector<std::int32_t> t1_pre(
+      cap.turn1_out.begin(), cap.turn1_out.begin() + std::min<std::size_t>(64, cap.turn1_out.size()));
+  if (cap.unhooked_after_out != t1_pre) {
+    std::vector<std::int32_t> cold_out, ckpt_out;
+    model::SpecExecutionCounters ckpt_exec;
+    model::Prompt cold_p;
+    cold_p.ids = kPrompt;
+    cold_p.bypass_prefix_cache = true;
+    const model::GenerateStats cold_st = gen->generate(cold_p, 64, greedy, {}, [&](std::span<const std::int32_t> t) {
+      cold_out.insert(cold_out.end(), t.begin(), t.end());
+      return true;
+    });
+    const model::GenerateStats ckpt_st = collect(*gen, kPrompt, 64, greedy, ckpt_out, ckpt_exec);
+    auto first_diff_of = [](const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) {
+      std::size_t i = 0, n = std::min(a.size(), b.size());
+      while (i < n && a[i] == b[i]) ++i;
+      return i;
+    };
+    std::printf("  DIAG post-hook probe: cold_eq_t1=%d cold_eq_u=%d ckpt_eq_cold=%d ckpt_eq_t1=%d "
+                "diff(cold,t1)=%zu diff(cold,u)=%zu diff(ckpt,cold)=%zu "
+                "cold_reuse=%s/%d ckpt_reuse=%s/%d\n",
+                cold_out == t1_pre ? 1 : 0, cold_out == cap.unhooked_after_out ? 1 : 0,
+                ckpt_out == cold_out ? 1 : 0, ckpt_out == t1_pre ? 1 : 0,
+                first_diff_of(cold_out, t1_pre), first_diff_of(cold_out, cap.unhooked_after_out),
+                first_diff_of(ckpt_out, cold_out),
+                model::to_string(cold_st.reuse), cold_st.reused_tokens,
+                model::to_string(ckpt_st.reuse), ckpt_st.reused_tokens);
+  }
+
   // 5) Induced unsupported SWITCH error after HAL probe succeeded (uses banned_tokens to trigger prepare_accept):
   //    exercises controlled transition from SWITCH -> eager fallback, rollback, and continuation.
   model::Sampling induced_s = forced_s;

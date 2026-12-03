@@ -234,6 +234,9 @@ void fold_head(const void* u, const float* u_scale, int rows, const ActT* hw, co
 // Fills n floats with `value`.
 void fill(float* x, std::size_t n, float value, cudaStream_t stream);
 
+// Updates a single-segment dense::proj table on device ({0, rows, 0}) in the compute stream.
+void set_segment_rows(int* seg, int rows, cudaStream_t stream);
+
 // ---- acceptance (engine.Engine._accept) ----------------------------------------------------------------
 
 struct AcceptResult {

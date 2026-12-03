@@ -267,10 +267,20 @@ __device__ __forceinline__ int __all_sync(unsigned mask, int pred) {
 }
 #if defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR >= 7)
 // ROCm 7 provides 0-arg __syncwarp() and 64-bit-only template __syncwarp(MaskT); add a 32-bit
-// overload for shared CUDA/HIP kernels passing 32-bit logical warp masks.
+// overload for shared CUDA/HIP kernels passing 32-bit logical warp masks, with explicit LDS
+// release/acquire fences so mixed-width wave-shared LDS transfers cannot be reordered on gfx11.
 __device__ __forceinline__ void __syncwarp(unsigned /*mask*/) {
 #if defined(__HIP_DEVICE_COMPILE__)
-  ::__syncwarp();
+#if defined(__clang_major__) && (__clang_major__ >= 19)
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+#endif
+  asm volatile("" ::: "memory");
 #endif
 }
 #else
@@ -504,6 +514,40 @@ __device__ __forceinline__ SmemAddr make_smem_addr(const void* ptr) noexcept {
   return static_cast<unsigned>(__cvta_generic_to_shared(ptr));
 }
 #endif
+#endif
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+// Wavefront-local shared-memory (LDS) barrier with explicit release/acquire fences on HIP.
+// ROCm 7's built-in 0-arg __syncwarp() lacks a workgroup-local LDS fence for mixed-width
+// wave-shared transfers (e.g. 16-bit stores followed by 128-bit uint4 loads across wave halves).
+__device__ __forceinline__ void wave_lds_sync() noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__clang_major__) && (__clang_major__ >= 19)
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+#else
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+#endif
+  asm volatile("" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+  __syncwarp();
+#endif
+}
+
+// Coherent load for mutable device buffers (KV cache, segment tables, dynamic scales, persona params).
+// On CUDA keeps __ldg(); on HIP uses a plain global load so LLVM never marks mutable buffers
+// invariant/scalar-cached across kernel launches or graph replays.
+template <typename T>
+__device__ __forceinline__ T ld_mut(const T* ptr) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return *ptr;
+#else
+  return __ldg(ptr);
+#endif
+}
 #endif
 
 #undef INGINE_GPU_HD
