@@ -130,12 +130,77 @@ void log_done(const Exchange& x, model::KvCacheMode kv_cache_mode) {
       x.t_first && n > 1 ? fmt::format("{:.1f} tok/s", (n - 1) / std::max(seconds(now - *x.t_first), 1e-9)) : "-";
   const std::string ttft = x.t_first ? fmt::format("{:.3f}s", seconds(*x.t_first - job.t_submit)) : "-";
   const auto& finish = x.parser.finish_reason();
+  std::string elastic_suffix;
+  if (pst && pst->kv_mode == "elastic-arm3") {
+    elastic_suffix = fmt::format(
+        " kv_mode=elastic-arm3 compactions={} rehydrated_pages={} tier2_ram_q4_bytes={} tier2_ram_total_bytes={} "
+        "tier3_spilled_pages={} tier3_spilled_bytes={} tier3_rehydrated_pages={}",
+        pst->elastic_compactions, pst->elastic_rehydrated_pages, pst->elastic_ram_q4_bytes,
+        pst->elastic_parked_ram_bytes, pst->elastic_spilled_pages, pst->elastic_spilled_disk_bytes,
+        pst->elastic_spill_rehydrated_pages);
+  }
   engine::server_log().info(
       "{}: kv_cache_mode={} prompt={} cached={} recomputed={} reuse={} restored_bytes={} render_reused={} "
-      "render_ms={:.2f} completion={} finish={} queued={:.3f}s ttft={} decode={}{}",
+      "render_ms={:.2f} completion={} finish={} queued={:.3f}s ttft={} decode={}{}{}",
       job.id, model::to_string(kv_cache_mode), prompt, cached, recomputed, reuse, restored_bytes,
       x.req.render_stats.reused_text_tokens, x.req.render_stats.render_ms, n, finish ? *finish : std::string("None"),
-      queued, ttft, rate, x.failure ? " error=" + *x.failure : std::string());
+      queued, ttft, rate, elastic_suffix, x.failure ? " error=" + *x.failure : std::string());
+}
+
+Json elastic_kv_tier_counters_json(const model::ElasticKvTierCounters& c) {
+  return Json{{"prompt_tokens", c.prompt_tokens},
+              {"tier1_active_tokens", c.tier1_active_tokens},
+              {"tier1_active_kv_bytes", c.tier1_active_kv_bytes},
+              {"tier2_ram_q4_pages", c.tier2_ram_q4_pages},
+              {"tier2_ram_q4_bytes", c.tier2_ram_q4_bytes},
+              {"tier2_ram_index_bytes", c.tier2_ram_index_bytes},
+              {"tier2_ram_total_bytes", c.tier2_ram_total_bytes},
+              {"tier3_nvme_spilled_pages", c.tier3_nvme_spilled_pages},
+              {"tier3_nvme_spilled_bytes", c.tier3_nvme_spilled_bytes},
+              {"tier3_nvme_rehydrated_pages", c.tier3_nvme_rehydrated_pages},
+              {"tier3_nvme_crc_errors", c.tier3_nvme_crc_errors},
+              {"tier3_nvme_io_errors", c.tier3_nvme_io_errors},
+              {"compactions", c.compactions},
+              {"rehydrated_pages", c.rehydrated_pages}};
+}
+
+Json elastic_kv_telemetry_json(const model::ElasticKvTelemetry& t) {
+  Json tier2{{"q4_cap_bytes", t.tier2_ram_q4_cap_bytes ? Json(*t.tier2_ram_q4_cap_bytes) : Json(nullptr)},
+             {"live_q4_pages", t.live.tier2_ram_q4_pages},
+             {"live_q4_bytes", t.live.tier2_ram_q4_bytes},
+             {"live_index_bytes", t.live.tier2_ram_index_bytes},
+             {"live_total_bytes", t.live.tier2_ram_total_bytes}};
+  Json tier3{{"enabled", t.tier3_nvme_enabled},
+             {"spill_file_path", t.tier3_nvme_enabled ? Json(t.tier3_nvme_spill_path) : Json(nullptr)},
+             {"unlink_on_close", t.tier3_nvme_unlink_on_close},
+             {"live_spilled_pages", t.live.tier3_nvme_spilled_pages},
+             {"live_spilled_bytes", t.live.tier3_nvme_spilled_bytes},
+             {"live_rehydrated_pages", t.live.tier3_nvme_rehydrated_pages},
+             {"live_crc_errors", t.live.tier3_nvme_crc_errors},
+             {"live_io_errors", t.live.tier3_nvme_io_errors}};
+  Json tier1{{"max_ctx_tokens", t.tier1_max_ctx_tokens},
+             {"vram_max_tokens", t.tier1_vram_max_tokens},
+             {"vram_target_tokens", t.tier1_vram_target_tokens},
+             {"kv_format", t.tier1_kv_format},
+             {"allocated_kv_bytes", t.tier1_allocated_kv_bytes},
+             {"live_active_tokens", t.live.tier1_active_tokens},
+             {"live_active_kv_bytes", t.live.tier1_active_kv_bytes}};
+  return Json{{"enabled", t.enabled},
+              {"mode", t.mode},
+              {"request_active", t.request_active},
+              {"retrieval_v3_preset", t.retrieval_v3_preset},
+              {"tier1_gpu", std::move(tier1)},
+              {"tier2_ram", std::move(tier2)},
+              {"tier3_nvme", std::move(tier3)},
+              {"last_request", t.has_last_request ? elastic_kv_tier_counters_json(t.last_request) : Json(nullptr)},
+              {"cumulative",
+               Json{{"requests", t.cumulative_requests},
+                    {"compactions", t.cumulative_compactions},
+                    {"spilled_pages", t.cumulative_spilled_pages},
+                    {"spilled_bytes", t.cumulative_spilled_bytes},
+                    {"spill_rehydrated_pages", t.cumulative_spill_rehydrated_pages},
+                    {"crc_errors", t.cumulative_crc_errors},
+                    {"io_errors", t.cumulative_io_errors}}}};
 }
 
 void log_disconnected(const Exchange& x) {
@@ -514,6 +579,9 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                                 {"local_tier", to_string(auto_scale_.local_tier)},
                                 {"allow_paid_dc", auto_scale_.allow_paid_dc},
                                 {"configured_tiers", std::move(auto_scale_tiers)}};
+    if (const auto tel = generator_.elastic_kv_telemetry(); tel.has_value()) {
+      health["elastic_kv"] = elastic_kv_telemetry_json(*tel);
+    }
     send_json(res, 200, health);
   } else if (path == "/stats") {
     send_json(res, 200, live_stats());

@@ -83,6 +83,14 @@ class FakeGenerator final : public model::Generator {
     mock_available_host_ram_bytes_ = mock_available_host_ram_bytes;
     if (!enabled) max_model_len_ = dense_max_ctx;
   }
+  std::optional<model::ElasticKvTelemetry> elastic_kv_telemetry() const override {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return elastic_kv_telemetry_;
+  }
+  void set_elastic_kv_telemetry(std::optional<model::ElasticKvTelemetry> telemetry) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    elastic_kv_telemetry_ = std::move(telemetry);
+  }
   int loop_passes() const override { return loop_passes_; }
   model::LoopCdMode loopcd_mode() const override { return loopcd_mode_; }
   void set_loopcd_mode(model::LoopCdMode mode) { loopcd_mode_ = mode; }
@@ -167,6 +175,7 @@ class FakeGenerator final : public model::Generator {
   int dense_max_model_len_ = 0;
   int elastic_max_model_len_ = model::kElasticKvDefaultMaxCtx;
   std::optional<std::uint64_t> mock_available_host_ram_bytes_;
+  std::optional<model::ElasticKvTelemetry> elastic_kv_telemetry_;
   int loop_passes_;
   model::LoopCdMode loopcd_mode_ = model::LoopCdMode::Off;
   std::string backend_name_;

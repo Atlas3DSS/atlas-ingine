@@ -334,8 +334,10 @@ const RuntimeOptions& checked_elastic_tuning(const RuntimeOptions& o) {
     throw std::invalid_argument(
         "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--elastic-q-tail/--elastic-v3-preset/--v3-* "
         "need the Arm3 elastic KV path, which this configuration disables (--strict-dense, --kv-paged, --kv-q4, "
-        "batching, multi-GPU, a non-default KV cache mode or loop passes, or --max-ctx < " +
-        std::to_string(kElasticKvMinDenseCtx) + ")");
+        "batching, multi-GPU, a non-default KV cache mode or loop passes, --max-ctx < " +
+        std::to_string(kElasticKvMinDenseCtx) + ", or --max-ctx >= " + std::to_string(o.elastic_max_ctx) +
+        "; --max-ctx sizes the Tier-1 dense GPU window, so pass e.g. --max-ctx 65536 to enable Thermal KV spill "
+        "up to " + std::to_string(o.elastic_max_ctx) + " tokens)");
   }
   if (std::string e = validate_elastic_q_tail_tokens(q_tail_given, o.elastic_q_tail_tokens); !e.empty()) {
     throw std::invalid_argument(e);
@@ -392,6 +394,11 @@ class EngineGenerator final : public Generator {
   }
 
   ElasticKvTuning elastic_tuning() const { return elastic_tuning_of(options_); }
+
+  std::optional<ElasticKvTelemetry> elastic_kv_telemetry() const override {
+    std::lock_guard<std::mutex> lk(elastic_telemetry_mu_);
+    return elastic_telemetry_;
+  }
 
   bool supports_images() const override { return vision_ != nullptr; }
   bool supports_embeddings() const override { return true; }
@@ -571,6 +578,29 @@ class EngineGenerator final : public Generator {
     elastic_enabled_ = elastic_kv_configured(options_);
     // Re-checked against the runtime's final options (the constructors already checked the caller's).
     checked_elastic_tuning(options_);
+    {
+      const ElasticKvTuning tuning = elastic_tuning_of(options_);
+      const ElasticKvWindow win = resolve_elastic_window(options_.max_ctx, options_.prefill_chunk, tuning);
+      std::lock_guard<std::mutex> tlk(elastic_telemetry_mu_);
+      elastic_telemetry_ = ElasticKvTelemetry{};
+      elastic_telemetry_.enabled = elastic_enabled_;
+      elastic_telemetry_.mode = elastic_enabled_ ? "elastic-arm3" : "dense";
+      elastic_telemetry_.tier1_max_ctx_tokens = options_.max_ctx;
+      elastic_telemetry_.tier1_vram_max_tokens = elastic_enabled_ ? win.vram_max_tokens : options_.max_ctx;
+      elastic_telemetry_.tier1_vram_target_tokens = elastic_enabled_ ? win.vram_target_tokens : options_.max_ctx;
+      elastic_telemetry_.tier1_kv_format =
+          rt_.state().kv_q4 ? "q4_0" : (rt_.state().kv_fp8 ? "fp8_e4m3" : "bf16");
+      elastic_telemetry_.tier1_allocated_kv_bytes =
+          std::uint64_t(std::max(0, options_.max_ctx)) * 2ULL * std::uint64_t(NUM_FULL_VISITS) *
+          std::uint64_t(rt_.state().full_row_bytes());
+      elastic_telemetry_.tier3_nvme_enabled = elastic_enabled_ && tuning.nvme_spill;
+      if (elastic_telemetry_.tier3_nvme_enabled) {
+        elastic_telemetry_.tier2_ram_q4_cap_bytes = tuning.ram_q4_cap_bytes;
+        elastic_telemetry_.tier3_nvme_spill_path = options_.elastic_nvme_spill_file.string();
+      }
+      elastic_telemetry_.tier3_nvme_unlink_on_close = true;
+      elastic_telemetry_.retrieval_v3_preset = options_.elastic_retrieval.v3_preset;
+    }
 
     // parked VRAM conversations are best-effort: a device allocation that fails releases them and retries.
     // HookControl prevents a copied ReleaseHook invoked outside arena.cu's registry lock from touching a
@@ -2021,9 +2051,18 @@ class EngineGenerator final : public Generator {
 
     // Split off the trailing query window [body_end .. n) so Top-K rehydrated pages from DeepMetal Host-RAM
     // are injected BEFORE the final query/turn-close tokens are prefilled and produce token 0 logits.
-    // Default q_tail=24 (overrideable via --elastic-q-tail or INGINE_ELASTIC_Q_TAIL) avoids trailing distractor dilution.
-    const int base_q_tail = resolve_elastic_q_tail_tokens(options_.elastic_q_tail_tokens, n, options_.prefill_chunk,
-                                                          std::getenv("INGINE_ELASTIC_Q_TAIL"));
+    // Explicit --elastic-q-tail or INGINE_ELASTIC_Q_TAIL always takes precedence; otherwise adaptive boundary
+    // detection keeps short 1-sentence queries at 24 tokens while expanding up to 256 tokens for multi-record
+    // question blocks or final user turns.
+    const char* env_q_tail = std::getenv("INGINE_ELASTIC_Q_TAIL");
+    const bool q_tail_explicit =
+        (options_.elastic_q_tail_tokens > 0) ||
+        (env_q_tail && env_q_tail[0] != '\0' &&
+         resolve_elastic_q_tail_tokens(0, n, options_.prefill_chunk, env_q_tail) !=
+             resolve_elastic_q_tail_tokens(0, n, options_.prefill_chunk, nullptr));
+    const int base_q_tail =
+        resolve_adaptive_elastic_q_tail_tokens(prompt, options_.elastic_q_tail_tokens, options_.prefill_chunk,
+                                               env_q_tail);
     int q_tail = base_q_tail;
     int body_end = n - q_tail;
     for (const PromptImage& img : full_prompt.images) {
@@ -2041,6 +2080,7 @@ class EngineGenerator final : public Generator {
     int logical_pos = 0;
     int active_len = 0;
     int compactions_done = 0;
+    int rehydrated_pages_done = 0;
     std::vector<std::int64_t> active_lpos;
     active_lpos.reserve(std::size_t(options_.max_ctx));
     std::array<std::vector<ActT>, NUM_FULL_VISITS> last_obs_q;
@@ -2097,11 +2137,61 @@ class EngineGenerator final : public Generator {
       }
     }
     thermal1021::DeepMetalRamStore& ram_store = *ram_store_ptr;
+    const std::uint64_t kv_bytes_per_active_tok =
+        2ULL * std::uint64_t(NUM_FULL_VISITS) * std::uint64_t(st.full_row_bytes());
+    auto snapshot_tier_counters = [&]() -> ElasticKvTierCounters {
+      ElasticKvTierCounters c;
+      c.prompt_tokens = n;
+      c.tier1_active_tokens = active_len;
+      c.tier1_active_kv_bytes = std::uint64_t(std::max(0, active_len)) * kv_bytes_per_active_tok;
+      c.tier2_ram_q4_pages = std::uint64_t(ram_store.ram_q4_page_count());
+      c.tier2_ram_q4_bytes = ram_store.ram_q4_bytes();
+      c.tier2_ram_index_bytes = ram_store.index_ram_bytes();
+      c.tier2_ram_total_bytes = ram_store.used_ram_bytes();
+      c.tier3_nvme_spilled_pages = std::uint64_t(ram_store.spilled_page_count());
+      c.tier3_nvme_spilled_bytes = ram_store.spilled_disk_bytes();
+      c.tier3_nvme_rehydrated_pages = ram_store.spill_rehydrated_pages();
+      c.tier3_nvme_crc_errors = ram_store.spill_crc_errors();
+      c.tier3_nvme_io_errors = ram_store.spill_io_errors();
+      c.compactions = compactions_done;
+      c.rehydrated_pages = rehydrated_pages_done;
+      return c;
+    };
+    struct ElasticTelemetryGuard {
+      EngineGenerator* self;
+      ElasticKvTierCounters last_published;
+      ~ElasticTelemetryGuard() {
+        std::lock_guard<std::mutex> tlk(self->elastic_telemetry_mu_);
+        self->elastic_telemetry_.request_active = false;
+        self->elastic_telemetry_.live = ElasticKvTierCounters{};
+        self->elastic_telemetry_.has_last_request = true;
+        self->elastic_telemetry_.last_request = last_published;
+        ++self->elastic_telemetry_.cumulative_requests;
+        self->elastic_telemetry_.cumulative_compactions += std::uint64_t(std::max(0, last_published.compactions));
+        self->elastic_telemetry_.cumulative_spilled_pages += last_published.tier3_nvme_spilled_pages;
+        self->elastic_telemetry_.cumulative_spilled_bytes += last_published.tier3_nvme_spilled_bytes;
+        self->elastic_telemetry_.cumulative_spill_rehydrated_pages += last_published.tier3_nvme_rehydrated_pages;
+        self->elastic_telemetry_.cumulative_crc_errors += last_published.tier3_nvme_crc_errors;
+        self->elastic_telemetry_.cumulative_io_errors += last_published.tier3_nvme_io_errors;
+      }
+    } telemetry_guard{this, ElasticKvTierCounters{}};
+    auto publish_live_telemetry = [&] {
+      const ElasticKvTierCounters snap = snapshot_tier_counters();
+      telemetry_guard.last_published = snap;
+      std::lock_guard<std::mutex> tlk(elastic_telemetry_mu_);
+      elastic_telemetry_.request_active = true;
+      elastic_telemetry_.live = snap;
+    };
+    publish_live_telemetry();
+
     auto record_store_stats = [&] {
       stats.elastic_parked_ram_bytes = ram_store.used_ram_bytes();
+      stats.elastic_ram_q4_bytes = ram_store.ram_q4_bytes();
+      stats.elastic_rehydrated_pages = rehydrated_pages_done;
       stats.elastic_spilled_pages = ram_store.spilled_page_count();
       stats.elastic_spilled_disk_bytes = ram_store.spilled_disk_bytes();
       stats.elastic_spill_rehydrated_pages = ram_store.spill_rehydrated_pages();
+      publish_live_telemetry();
     };
 
     struct EncodedImg {
@@ -2155,6 +2245,7 @@ class EngineGenerator final : public Generator {
         if (compact_active_state_arm3(st, active_len, active_lpos, prompt, last_obs_q, cfg, ram_store, logical_pos,
                                       req_sha, model_sha)) {
           ++compactions_done;
+          publish_live_telemetry();
         }
       }
       const std::size_t ckpt_b = rt_.checkpoint_bytes();
@@ -2201,6 +2292,7 @@ class EngineGenerator final : public Generator {
         if (compact_active_state_arm3(st, active_len, active_lpos, prompt, last_obs_q, cfg, ram_store, logical_pos,
                                       req_sha, model_sha)) {
           ++compactions_done;
+          publish_live_telemetry();
         }
       }
       if (!have_body_snap && logical_pos >= park_target) try_take_body_snap();
@@ -2250,6 +2342,11 @@ class EngineGenerator final : public Generator {
       ret_opts.two_hop_pass1_k = ret_cfg.two_hop_pass1_k;
       ret_opts.continuation_halo_pages = ret_cfg.continuation_halo_pages;
       ret_opts.max_rehydrate_pages = ret_cfg.max_rehydrate_pages;
+      // Enable causal exact contiguous n-gram disambiguation and submodular multi-target coverage on
+      // live Arm3 serving (neutral defaults remain off for evaluator parity tests).
+      ret_opts.exact_ngram_matching = true;
+      ret_opts.exact_ngram_weight = 1.2;
+      ret_opts.multi_target_coverage = true;
 
       int configured_top_k = (ret_cfg.rehydrate_top_k > 0) ? ret_cfg.rehydrate_top_k : cfg.rehydrate_top_k_pages;
       if (ret_opts.max_rehydrate_pages > 0 && configured_top_k > ret_opts.max_rehydrate_pages) {
@@ -2267,6 +2364,7 @@ class EngineGenerator final : public Generator {
         if (compact_active_state_arm3(st, active_len, active_lpos, prompt, last_obs_q, cfg, ram_store, logical_pos,
                                       req_sha, model_sha)) {
           ++compactions_done;
+          publish_live_telemetry();
         }
       }
       const int avail_rehyd_pages =
@@ -2306,6 +2404,57 @@ class EngineGenerator final : public Generator {
         for (int i = 0; i < q_tail; ++i) {
           const std::int32_t tid = prompt[std::size_t(body_end + i)];
           if (tid >= 0) q_ret_ids.push_back(tid);
+        }
+        // Empty-footer fallback (auto q_tail only): if the trailing paragraph (e.g. "\n\nFormat: one per line.")
+        // contains neither a rare unigram nor a rare exact bigram in the parked store, check one preceding
+        // paragraph within 256 tokens and include it in lexical retrieval iff it matches rare exact bigrams.
+        auto has_rare_unigram = [&](const std::vector<std::int32_t>& ids) -> bool {
+          const std::uint32_t rare_uni_df =
+              std::max<std::uint32_t>(8u, std::uint32_t(ram_store.page_count() / 20u));
+          for (std::int32_t tid : ids) {
+            const std::uint32_t df = ram_store.token_doc_freq(tid);
+            if (df >= 1u && df <= rare_uni_df) return true;
+          }
+          return false;
+        };
+        if (!q_tail_explicit && q_tail < kElasticKvMaxQueryTailTokens && !has_rare_unigram(q_ret_ids) &&
+            !ram_store.has_rare_exact_bigram_match(q_ret_ids)) {
+          const int ext_lo = std::max(0, n - kElasticKvMaxQueryTailTokens);
+          int prev_start = ext_lo;
+          // Walk back past the separator right before body_end, then find the preceding paragraph/turn start.
+          int cur = body_end - 1;
+          while (cur > ext_lo &&
+                 (prompt[std::size_t(cur)] == kInklingNewlineTokenId ||
+                  prompt[std::size_t(cur)] == kInklingDoubleNewlineTokenId)) {
+            --cur;
+          }
+          for (int i = cur; i >= ext_lo; --i) {
+            const std::int32_t tid = prompt[std::size_t(i)];
+            if (tid == kInklingMessageUserTokenId) {
+              prev_start = i;
+              break;
+            }
+            if (tid == kInklingDoubleNewlineTokenId) {
+              prev_start = i + 1;
+              break;
+            }
+            if (tid == kInklingNewlineTokenId && i > ext_lo &&
+                prompt[std::size_t(i - 1)] == kInklingNewlineTokenId) {
+              prev_start = i + 1;
+              break;
+            }
+          }
+          if (prev_start < body_end) {
+            std::vector<std::int32_t> prev_ids;
+            prev_ids.reserve(std::size_t(body_end - prev_start));
+            for (int i = prev_start; i < body_end; ++i) {
+              if (prompt[std::size_t(i)] >= 0) prev_ids.push_back(prompt[std::size_t(i)]);
+            }
+            if (ram_store.has_rare_exact_bigram_match(prev_ids)) {
+              prev_ids.insert(prev_ids.end(), q_ret_ids.begin(), q_ret_ids.end());
+              q_ret_ids = std::move(prev_ids);
+            }
+          }
         }
 
         // Optional active-gap continuation seeds when continuation_halo_pages > 0: if a page still held in VRAM
@@ -2379,6 +2528,8 @@ class EngineGenerator final : public Generator {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             active_lpos.insert(active_lpos.begin() + insert_at, rehyd_lpos.begin(), rehyd_lpos.end());
             active_len += add_toks;
+            rehydrated_pages_done = int(hits.size());
+            publish_live_telemetry();
           }
         }
       }
@@ -2521,6 +2672,8 @@ class EngineGenerator final : public Generator {
 
   RuntimeOptions options_;
   bool elastic_enabled_ = false;
+  mutable std::mutex elastic_telemetry_mu_;
+  ElasticKvTelemetry elastic_telemetry_;
   std::unique_ptr<Runtime> runtime_;
   Runtime& rt_;
   Prefiller prefiller_;
