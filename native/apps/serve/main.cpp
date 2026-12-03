@@ -168,7 +168,11 @@ int main(int argc, char** argv) {
   ap.option("--prompt-renderer", "",
             "canonical prompt renderer contract checked against persona model_binding.prompt_renderer",
             &prompt_renderer);
-  ap.option("--max-ctx", "", "positions held by the full-attention caches (dense VRAM cap; Arm3 elastic KV extends to 2M by default unless --strict-dense)", &max_ctx);
+  ap.option("--max-ctx", "",
+            "Tier-1 dense GPU full-KV window (tokens). Values < 2097152 (e.g. 65536) enable Arm3 Thermal KV up to "
+            "2097152 tokens unless --strict-dense; setting --max-ctx 2097152 preallocates all 2M positions in dense "
+            "VRAM with Thermal KV spill disabled",
+            &max_ctx);
   ap.flag("--strict-dense", "disable default Arm3 2M elastic KV and enforce dense-only --max-ctx", &strict_dense);
   ap.option("--vram-max-tokens", "",
             "Arm3 elastic KV: compact whenever active full-KV rows exceed this (default: derived from --max-ctx; "
@@ -179,16 +183,17 @@ int main(int argc, char** argv) {
             "least 256 below the window maximum)",
             &vram_target_tokens);
   ap.option("--nvme-spill-file", "",
-            "Arm3 elastic KV: scratch file for Tier-3 spill of cold Q4_0 pages (CRC32C-checked on read; off by "
-            "default; requires --ram-q4-cap-gib; one path per server process)",
+            "Arm3 elastic KV: per-request Tier-3 NVMe scratch file for cold Q4_0 pages (CRC32C-checked on read, "
+            "unlinked on request close; inspect /health elastic_kv for live and persisted counts; requires "
+            "--ram-q4-cap-gib and --max-ctx < 2097152)",
             &nvme_spill_file);
   ap.option("--ram-q4-cap-gib", "",
-            "Arm3 elastic KV: GiB of parked Q4_0 pages kept in host RAM before further pages go to "
-            "--nvme-spill-file (0 spills every page)",
+            "Arm3 elastic KV: GiB of parked Q4_0 pages (~116K parked tokens per GiB) kept in Tier-2 host RAM before "
+            "further pages spill to --nvme-spill-file (0 spills every page)",
             &ram_q4_cap_gib);
   ap.option("--elastic-q-tail", "",
-            "Arm3 elastic KV: trailing query-tail probe tokens for cold-page retrieval (default 24; 1..256; "
-            "also overrideable via INGINE_ELASTIC_Q_TAIL)",
+            "Arm3 elastic KV: explicit trailing query-tail probe tokens for cold-page retrieval (auto adapts from 24 "
+            "up to 256 across final user turn / paragraph break when unset; 1..256; also via INGINE_ELASTIC_Q_TAIL)",
             &elastic_q_tail);
   ap.flag("--elastic-v3-preset",
           "Arm3 elastic KV: enable the 10M 24/24 Phase-B v3 retrieval bundle (rehydrate-top-k=4, "
@@ -1313,7 +1318,11 @@ int main(int argc, char** argv) {
     if ((elastic_window_given || elastic_spill_given) && !generator->elastic_kv_enabled()) {
       throw std::invalid_argument(
           "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib need the Arm3 elastic KV "
-          "path, which this model or configuration does not enable");
+          "path, which this model or configuration does not enable (note: --max-ctx sizes the Tier-1 dense GPU "
+          "window; pass --max-ctx < " +
+          std::to_string(ingine::model::kElasticKvDefaultMaxCtx) +
+          ", e.g. --max-ctx 65536, without --strict-dense to enable Thermal KV spill up to " +
+          std::to_string(ingine::model::kElasticKvDefaultMaxCtx) + " tokens)");
     }
     ingine::serve::ChatServer server(*generator, fmt, server_options);
     if (!server.bind(host, port)) {
@@ -1339,6 +1348,43 @@ int main(int argc, char** argv) {
                                               : std::string("off"),
              generator->has_platos_key() ? fmt::format("on(out_dim={})", generator->platos_key_out_dim())
                                          : std::string("off"));
+    if (const auto tel = generator->elastic_kv_telemetry(); tel.has_value()) {
+      const double tier1_gib = double(tel->tier1_allocated_kv_bytes) / double(1ULL << 30);
+      if (tel->enabled) {
+        std::string tier2_desc = "q4_cap=unlimited_within_host_ram_budget";
+        if (tel->tier2_ram_q4_cap_bytes.has_value()) {
+          const std::uint64_t cap_b = *tel->tier2_ram_q4_cap_bytes;
+          const std::uint64_t approx_parked_toks = cap_b / ingine::model::kElasticKvQ4PayloadBytesPerToken;
+          tier2_desc = fmt::format("q4_cap={:.2f} GiB (~{} parked tokens before NVMe spill)",
+                                   double(cap_b) / double(1ULL << 30), approx_parked_toks);
+        }
+        std::string tier3_desc = "enabled=false";
+        if (tel->tier3_nvme_enabled) {
+          tier3_desc = fmt::format(
+              "enabled=true, path={}, unlink_on_close={} (per-request scratch file deleted on close; check /health "
+              "elastic_kv for live and persisted byte/page counts)",
+              tel->tier3_nvme_spill_path, tel->tier3_nvme_unlink_on_close ? "true" : "false");
+        }
+        log.info(
+            "kv_tiering: kv_mode=elastic-arm3 tier1_gpu(max_ctx={}, vram_max={}, vram_target={}, format={}, "
+            "allocated={:.2f} GiB) tier2_ram({}) tier3_nvme({}) retrieval_preset={}",
+            tel->tier1_max_ctx_tokens, tel->tier1_vram_max_tokens, tel->tier1_vram_target_tokens,
+            tel->tier1_kv_format, tier1_gib, tier2_desc, tier3_desc, tel->retrieval_v3_preset ? "v3" : "default");
+      } else {
+        log.info(
+            "kv_tiering: kv_mode=dense tier1_gpu(max_ctx={}, format={}, allocated={:.2f} GiB) "
+            "tier2_ram(inactive) tier3_nvme(inactive) — Thermal KV spill is off because {}. To enable 3-tier "
+            "Thermal KV spill up to {} tokens, size the Tier-1 GPU window below {} (e.g. --max-ctx 65536 "
+            "--ram-q4-cap-gib 8 --nvme-spill-file /path/to/spill.bin).",
+            tel->tier1_max_ctx_tokens, tel->tier1_kv_format, tier1_gib,
+            strict_dense ? "--strict-dense was passed"
+                         : (tel->tier1_max_ctx_tokens >= ingine::model::kElasticKvDefaultMaxCtx
+                                ? fmt::format("--max-ctx {} preallocates the full 2M window in dense GPU VRAM",
+                                              tel->tier1_max_ctx_tokens)
+                                : std::string("this runtime configuration uses dense KV only")),
+            ingine::model::kElasticKvDefaultMaxCtx, ingine::model::kElasticKvDefaultMaxCtx);
+      }
+    }
     {
       std::string id_line;
       if (!generator->backend_name().empty()) id_line += "backend=" + generator->backend_name();

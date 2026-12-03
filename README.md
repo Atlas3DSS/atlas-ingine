@@ -90,7 +90,7 @@ Other engines lead on specific axes: on a DGX Spark, public recipes lead on sing
 
 ## Long context (`5M` ladder & `100M` on one RTX 5090)
 
-A bounded window keeps at most `65,536` tokens of KV on the card and parks older pages in host RAM or NVMe. The first row (`100M`) ran on `main` (`965944c`) in the evaluation program; the last three rows were measured on development builds (`ab6a10c0` and an earlier grid, not merged to `main`). The HTTP server on `main` accepts up to `2,097,152` tokens, with a multi-session host-RAM cache (`3ca8041`), 24-token query default (`c622c6d`), and NVMe spill hardening (`561c81b`).
+A bounded window keeps at most `65,536` tokens of KV on the card and parks older pages in host RAM or NVMe. The first row (`100M`) ran on `main` (`965944c`) in the evaluation program; the last three rows were measured on development builds (`ab6a10c0` and an earlier grid, not merged to `main`). The HTTP server on `main` accepts up to `2,097,152` tokens: passing `--max-ctx 2097152` preallocates all 2M positions in dense GPU VRAM (`kv_mode: dense`, spill off), while passing a smaller Tier-1 GPU window such as `--max-ctx 65536` enables Thermal KV (`kv_mode: elastic-arm3`) with optional `--ram-q4-cap-gib <G> --nvme-spill-file <path>` Tier-3 spill (live and post-request Tier-1/2/3 byte and page counts are exposed under `/health` `elastic_kv`).
 
 | Run | Cards | Answers | Limits |
 |---|---|---|---|

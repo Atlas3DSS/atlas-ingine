@@ -223,11 +223,60 @@ struct GenerateStats {
   std::string kv_mode = "dense";
   std::string kv_warning;
   std::uint64_t elastic_parked_ram_bytes = 0;
+  std::uint64_t elastic_ram_q4_bytes = 0;
   int elastic_compactions = 0;
+  int elastic_rehydrated_pages = 0;
   // Tier-3 NVMe spill of this request (all zero unless --nvme-spill-file is configured).
   std::uint64_t elastic_spilled_pages = 0;
   std::uint64_t elastic_spilled_disk_bytes = 0;
   std::uint64_t elastic_spill_rehydrated_pages = 0;
+};
+
+// Snapshot of 3-tier KV residency (Tier-1 GPU, Tier-2 Host RAM Q4_0, Tier-3 NVMe spill).
+struct ElasticKvTierCounters {
+  int prompt_tokens = 0;
+  int tier1_active_tokens = 0;
+  std::uint64_t tier1_active_kv_bytes = 0;
+  std::uint64_t tier2_ram_q4_pages = 0;
+  std::uint64_t tier2_ram_q4_bytes = 0;
+  std::uint64_t tier2_ram_index_bytes = 0;
+  std::uint64_t tier2_ram_total_bytes = 0;
+  std::uint64_t tier3_nvme_spilled_pages = 0;
+  std::uint64_t tier3_nvme_spilled_bytes = 0;
+  std::uint64_t tier3_nvme_rehydrated_pages = 0;
+  std::uint64_t tier3_nvme_crc_errors = 0;
+  std::uint64_t tier3_nvme_io_errors = 0;
+  int compactions = 0;
+  int rehydrated_pages = 0;
+};
+
+// Thread-safe Elastic KV telemetry reported by GET /health and startup logs.
+// Live counters update during compaction/rehydration; last_request and cumulative persist after
+// each request completes (even after an unlink-on-close NVMe scratch file is removed).
+struct ElasticKvTelemetry {
+  bool enabled = false;
+  std::string mode = "dense";  // "dense" or "elastic-arm3"
+  int tier1_max_ctx_tokens = 0;
+  int tier1_vram_max_tokens = 0;
+  int tier1_vram_target_tokens = 0;
+  std::string tier1_kv_format;
+  std::uint64_t tier1_allocated_kv_bytes = 0;
+  std::optional<std::uint64_t> tier2_ram_q4_cap_bytes;
+  bool tier3_nvme_enabled = false;
+  std::string tier3_nvme_spill_path;
+  bool tier3_nvme_unlink_on_close = true;
+  bool retrieval_v3_preset = false;
+  bool request_active = false;
+  ElasticKvTierCounters live;
+  bool has_last_request = false;
+  ElasticKvTierCounters last_request;
+  std::uint64_t cumulative_requests = 0;
+  std::uint64_t cumulative_compactions = 0;
+  std::uint64_t cumulative_spilled_pages = 0;
+  std::uint64_t cumulative_spilled_bytes = 0;
+  std::uint64_t cumulative_spill_rehydrated_pages = 0;
+  std::uint64_t cumulative_crc_errors = 0;
+  std::uint64_t cumulative_io_errors = 0;
 };
 
 using PrefillCallback = std::function<void(const GenerateStats&)>;
@@ -502,6 +551,8 @@ class Generator {
                                          /*strict_dense=*/!elastic_kv_enabled(), elastic_kv_enabled(),
                                          /*available_host_ram_bytes=*/0, /*reserve_tokens=*/0);
   }
+  // Thread-safe 3-tier KV telemetry snapshot for GET /health and startup diagnostics.
+  virtual std::optional<ElasticKvTelemetry> elastic_kv_telemetry() const { return std::nullopt; }
   // One request at a time. Emits sampled tokens in order through on_tokens (a speculative round emits several);
   // stops after a token in stop_ids, after max_new_tokens, or when on_tokens returns false (cancel).
   // Throws std::invalid_argument when the prompt does not fit max_ctx (reserve as engine.py does).

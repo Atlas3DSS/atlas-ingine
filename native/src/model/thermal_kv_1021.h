@@ -304,6 +304,9 @@ struct ParkedPageRecord {
   // Sorted unique token IDs belonging to this parked page (~600 B/page -> ~11 MiB at 5M) for strictly
   // causal generic token-IDF hybrid retrieval alongside KV sub-block cosine (zero keywords/regex!).
   std::vector<std::int32_t> unique_token_ids;
+  // Ordered non-negative token IDs belonging to this parked page (<= 1 KiB/page = 4 B/tok) for strictly
+  // causal exact contiguous token n-gram (bigram/trigram) disambiguation of multi-token identifiers.
+  std::vector<std::int32_t> ordered_token_ids;
   // Optional (token_id, term_freq) sorted pairs populated only for BM25 text-chunk RAG arm (B2).
   std::vector<std::pair<std::int32_t, std::uint16_t>> token_tf;
   // Exact Q4_0 K/V bytes across all 8 visits: [8 * n_tokens * 576] for K followed by [8 * n_tokens * 576] for V.
@@ -337,6 +340,11 @@ struct RetrievalOptions {
   double min_idf_ratio = 0.0;                // 0 => off; > 0 => drop primary/bridge hits below ratio * peak_idf
   int continuation_halo_pages = 0;           // 0 => off; n => append up to n contiguous successor pages (hop_pass=3)
   int max_rehydrate_pages = 0;               // 0 => top_k * (1 + continuation_halo_pages); > 0 => hard cap on returned pages
+  // Exact contiguous token n-gram (bigram/trigram) disambiguation & submodular multi-target coverage
+  // (neutral defaults keep v2/v3 evaluator retrieval bit-identical).
+  bool exact_ngram_matching = false;         // score exact adjacent query bigrams/trigrams by causal DF
+  double exact_ngram_weight = 0.0;           // additive weight on exact n-gram score (e.g. 1.2)
+  bool multi_target_coverage = false;        // greedy max-marginal-gain selection over distinct uncovered rare targets
 };
 
 struct RetrievalStats {
@@ -451,11 +459,21 @@ class DeepMetalRamStore {
            spill_extents_[std::size_t(page_id)].offset >= 0;
   }
   std::size_t spilled_page_count() const noexcept { return spilled_pages_; }
+  std::size_t ram_q4_page_count() const noexcept {
+    return (pages_.size() >= spilled_pages_) ? (pages_.size() - spilled_pages_) : 0u;
+  }
   std::uint64_t spilled_disk_bytes() const noexcept { return spilled_disk_bytes_; }
   std::uint64_t ram_q4_bytes() const noexcept { return ram_q4_used_bytes_; }
+  std::uint64_t index_ram_bytes() const noexcept {
+    return (used_bytes_ >= ram_q4_used_bytes_) ? (used_bytes_ - ram_q4_used_bytes_) : 0ULL;
+  }
   std::uint64_t spill_rehydrated_pages() const noexcept { return spill_rehydrated_pages_; }
   std::uint64_t spill_crc_errors() const noexcept { return spill_crc_errors_; }
   std::uint64_t spill_io_errors() const noexcept { return spill_io_errors_; }
+  // Returns true iff at least one adjacent token pair in `query_token_ids` matches an exact ordered
+  // bigram in 1..max_df parked pages (strictly causal check used to avoid empty-footer query probes).
+  bool has_rare_exact_bigram_match(std::span<const std::int32_t> query_token_ids,
+                                   std::uint32_t max_df = 8u) const;
   // Read-only views of the causal index for retrieval code that lives outside this class.
   std::uint32_t token_doc_freq(std::int32_t tid) const noexcept {
     const auto it = token_df_.find(tid);

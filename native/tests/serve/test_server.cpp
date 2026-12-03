@@ -2561,6 +2561,59 @@ void test_elastic_kv_http() {
     CHECK(j_lo["error"]["message"].get<std::string>().find("before OOM") != std::string::npos);
     CHECK(s->gen->calls().size() == calls_before);  // refused upfront before generation!
   }
+
+  // 6. Explicit Tier-1 GPU / Tier-2 RAM / Tier-3 NVMe telemetry exposed in /health under elastic_kv.
+  {
+    auto s = make_elastic_srv(true, est * 4);
+    ingine::model::ElasticKvTelemetry tel;
+    tel.enabled = true;
+    tel.mode = "elastic-arm3";
+    tel.tier1_max_ctx_tokens = 65536;
+    tel.tier1_vram_max_tokens = 59392;
+    tel.tier1_vram_target_tokens = 29696;
+    tel.tier1_kv_format = "fp8_e4m3";
+    tel.tier1_allocated_kv_bytes = 1ULL << 30;
+    tel.tier2_ram_q4_cap_bytes = 1ULL << 30;
+    tel.tier3_nvme_enabled = true;
+    tel.tier3_nvme_spill_path = "/tmp/test_spill.bin";
+    tel.tier3_nvme_unlink_on_close = true;
+    tel.has_last_request = true;
+    tel.last_request.prompt_tokens = 200000;
+    tel.last_request.tier1_active_tokens = 32768;
+    tel.last_request.tier2_ram_q4_pages = 455;
+    tel.last_request.tier2_ram_q4_bytes = 1073479680ULL;
+    tel.last_request.tier2_ram_index_bytes = 50000000ULL;
+    tel.last_request.tier2_ram_total_bytes = 1123479680ULL;
+    tel.last_request.tier3_nvme_spilled_pages = 149;
+    tel.last_request.tier3_nvme_spilled_bytes = 351535104ULL;
+    tel.last_request.tier3_nvme_rehydrated_pages = 6;
+    tel.last_request.compactions = 5;
+    tel.last_request.rehydrated_pages = 8;
+    tel.cumulative_requests = 1;
+    tel.cumulative_compactions = 5;
+    tel.cumulative_spilled_pages = 149;
+    tel.cumulative_spilled_bytes = 351535104ULL;
+    tel.cumulative_spill_rehydrated_pages = 6;
+    s->gen->set_elastic_kv_telemetry(tel);
+
+    const Response hr = request(s->port(), "GET", "/health");
+    CHECK(hr.status == 200);
+    const Json hj = Json::parse(hr.body);
+    CHECK(hj.contains("elastic_kv"));
+    const Json& ek = hj["elastic_kv"];
+    CHECK(ek["enabled"] == true && ek["mode"] == "elastic-arm3" && ek["request_active"] == false);
+    CHECK(ek["tier1_gpu"]["max_ctx_tokens"] == 65536);
+    CHECK(ek["tier1_gpu"]["kv_format"] == "fp8_e4m3");
+    CHECK(ek["tier2_ram"]["q4_cap_bytes"] == (1ULL << 30));
+    CHECK(ek["tier3_nvme"]["enabled"] == true);
+    CHECK(ek["tier3_nvme"]["spill_file_path"] == "/tmp/test_spill.bin");
+    CHECK(ek["tier3_nvme"]["unlink_on_close"] == true);
+    CHECK(ek["last_request"]["tier2_ram_q4_pages"] == 455);
+    CHECK(ek["last_request"]["tier3_nvme_spilled_pages"] == 149);
+    CHECK(ek["last_request"]["tier3_nvme_spilled_bytes"] == 351535104ULL);
+    CHECK(ek["last_request"]["tier3_nvme_rehydrated_pages"] == 6);
+    CHECK(ek["cumulative"]["spilled_bytes"] == 351535104ULL);
+  }
 }
 
 int main() {
