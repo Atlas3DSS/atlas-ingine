@@ -22,6 +22,7 @@
 namespace ingine::model {
 
 class ExpertCache;
+class PagedExpertCache;
 
 // ------------------------------------------------------------------------------------ weights.py constants
 
@@ -333,7 +334,8 @@ struct Weights {
   bool loop_bf16 = false;     // unused FP32 controller & router duplicates elided (--loop-bf16)
   bool embed_q4() const { return embed.dtype == DType::U8; }
   bool embed_q8() const { return embed.dtype == DType::I8; }  // GGUF Q8_0 rows [VOCAB, 2448] (weights_gguf.cpp)
-  std::shared_ptr<ExpertCache> expert_cache;  // non-null when tiered MoE offloading is enabled
+  std::shared_ptr<ExpertCache> expert_cache;          // non-null when legacy tiered MoE offloading is enabled
+  std::shared_ptr<PagedExpertCache> paged_experts;    // non-null when --enable-paged-experts is enabled (#815)
   // Verified cryptographic digest over model metadata + 100% of weight tensor contents, populated only by
   // load_weights(model_dir, ...). Absent (std::nullopt) for caller-supplied/synthetic Weights with no identity.
   std::optional<std::array<std::uint8_t, 32>> content_sha256;

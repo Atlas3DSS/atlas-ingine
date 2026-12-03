@@ -28,6 +28,7 @@
 #include "ingine/model_backend.h"
 #include "kernels/head/head.h"
 #include "model/batch_engine.h"
+#include "model/paged_expert_policy.h"
 #include "model/tp_engine.h"
 #include "model/drafter.h"
 #include "model/kv_checkpoint.h"
@@ -433,7 +434,8 @@ class EngineGenerator final : public Generator {
 
   std::string offload_summary() const override {
     std::string out;
-    if (rt_.weights().expert_cache) out = rt_.weights().expert_cache->summary();
+    if (rt_.weights().paged_experts) out = rt_.weights().paged_experts->summary(rt_.stream());
+    else if (rt_.weights().expert_cache) out = rt_.weights().expert_cache->summary();
     if (rt_.state().paged_kv) {
       if (!out.empty()) out += "\n";
       out += rt_.state().paged_kv->summary();
@@ -499,7 +501,7 @@ class EngineGenerator final : public Generator {
     // with consumed-byte weight SHA-256, non-tiered resident experts, and no active ablation (file OR supplied).
     const bool ablation_active = rt_.ablation().active || !options_.ablation.empty();
     has_verified_producer_ = file_backed_runtime && rt_.weights().content_sha256.has_value() && !ablation_active &&
-                             !rt_.weights().expert_cache;
+                             !rt_.weights().expert_cache && !rt_.weights().paged_experts;
     base_identity_.model_sha256 = compute_model_identity_sha(options_, rt_.weights());
     base_identity_.act_dtype = (kActDType == DType::FP16) ? 1u : 0u;
     base_identity_.dense_fp8 = options_.dense_fp8;
@@ -550,8 +552,8 @@ class EngineGenerator final : public Generator {
       park_budget_ = 0;
       host_park_budget_ = 0;
     } else {
-      if (options_.offload_vram_mb > 0 && options_.park_mb < 0) {
-        park_budget_ = 0;  // keep strict VRAM cap in offload mode unless user explicitly requests VRAM parking
+      if ((options_.offload_vram_mb > 0 || options_.enable_paged_experts) && options_.park_mb < 0) {
+        park_budget_ = 0;  // keep strict VRAM cap in offload/paged mode unless user explicitly requests VRAM parking
       } else if (options_.park_mb < 0) {  // leave room for the workspaces a long prefill adds later
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
@@ -2627,6 +2629,29 @@ void validate_small_card_options(const RuntimeOptions& options) {
       throw std::invalid_argument("--expert-swaps > 0 currently requires --max-batch 1");
     }
   }
+  if (options.enable_paged_experts) {
+    if (options.paged_experts_slots != 0 &&
+        (options.paged_experts_slots < TOP_K || options.paged_experts_slots > EXPERTS)) {
+      throw std::invalid_argument("--paged-experts-slots must be 0 (auto) or in [" + std::to_string(TOP_K) + ", " +
+                                  std::to_string(EXPERTS) + "]");
+    }
+    if (options.paged_experts_max_precopy < 0 || options.paged_experts_max_precopy > EXPERTS) {
+      throw std::invalid_argument("--paged-experts-max-precopy must be in [0, " + std::to_string(EXPERTS) + "]");
+    }
+    if (!std::isfinite(options.paged_experts_precopy_margin) || options.paged_experts_precopy_margin < 0.0f) {
+      throw std::invalid_argument("--paged-experts-precopy-margin must be finite and >= 0.0");
+    }
+    (void)parse_warm_atlas_domain(options.expert_warm_domain);
+    if (options.spec || !options.dflash2_dir.empty()) {
+      throw std::invalid_argument("--enable-paged-experts is not supported with --spec / --dflash2-dir yet");
+    }
+    if (options.max_batch > 1) {
+      throw std::invalid_argument("--enable-paged-experts currently requires --max-batch 1");
+    }
+#if INGINE_TP_SIZE > 1
+    throw std::invalid_argument("--enable-paged-experts currently requires TP=1");
+#endif
+  }
   if (options.attn_requant != AttnRequantMode::Off) {
     if (options.max_batch > 1) {
       throw std::invalid_argument("--attn-requant q5_k currently requires --max-batch 1");
@@ -2642,6 +2667,11 @@ void validate_small_card_options(const RuntimeOptions& options) {
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
   if (has_detectable_model_metadata(options.model_dir)) {
     const ModelFamily family = detect_model_family(options.model_dir);
+    if (options.enable_paged_experts && family != ModelFamily::Inkling2) {
+      throw std::invalid_argument(
+          std::string("--enable-paged-experts is currently only supported on Inkling-2-Mini (got model family '") +
+          to_string(family) + "')");
+    }
     if (family == ModelFamily::Qwen3_5) {
 #if INGINE_TP_SIZE > 1
       throw std::invalid_argument("qwen38-dense does not support INGINE_TP_SIZE > 1");

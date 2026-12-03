@@ -1,5 +1,7 @@
 if(TARGET ingine_model)
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_model)
+  ingine_add_test(NAME model_paged_experts_cpu SOURCES test_paged_experts_cpu.cpp LIBS nlohmann_json::nlohmann_json)
+  ingine_add_test(NAME model_paged_experts_gpu SOURCES test_paged_experts_gpu.cpp LIBS ingine_model CUDA::cudart GPU TIMEOUT 600)
   ingine_add_test(NAME model_thermal_kv_1021_cpu SOURCES test_thermal_kv_1021_cpu.cpp LIBS ingine_model)
   ingine_add_test(NAME model_tp_p2p SOURCES test_tp_p2p.cpp LIBS ingine_model)
   # one real layer at a time (~1.1 GB of GPU memory)
@@ -77,8 +79,12 @@ if(TARGET ingine_model)
   # Standalone #1034 Thermal-Sparse Speculative Drafting unit + CUDA parity & speed gate
   add_executable(eval_thermal_spec_1034 eval_thermal_spec_1034.cpp)
   target_link_libraries(eval_thermal_spec_1034 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
+  # Standalone #815 Paged Experts + Next-Layer Pre-Copy + Paper 2 Domain-Warm LMSYS Section 6 benchmark & parity suite
+  add_executable(eval_paged_experts_815 eval_paged_experts_815.cpp)
+  target_link_libraries(eval_paged_experts_815 PRIVATE ingine_model ingine_text ingine_serve CUDA::cudart nlohmann_json::nlohmann_json)
 else()
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)
+  ingine_add_test(NAME model_paged_experts_cpu SOURCES test_paged_experts_cpu.cpp LIBS nlohmann_json::nlohmann_json)
 endif()
 
 ingine_add_test(NAME model_validate_case_filter

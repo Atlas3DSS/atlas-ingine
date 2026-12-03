@@ -122,6 +122,10 @@ int main(int argc, char** argv) {
       park_host_mb = 0;
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
   int offload_vram_mb = 0, offload_ram_mb = 12288, ple_cache_mb = 0, expert_swaps = 0;
+  bool enable_paged_experts = false, no_paged_experts_precopy = false;
+  int paged_experts_slots = 0, paged_experts_max_precopy = 1;
+  double paged_experts_precopy_margin = 0.05;
+  std::string expert_warm_atlas, expert_warm_domain = "cm";
   int vram_max_tokens = 0, vram_target_tokens = 0, ram_q4_cap_gib = 0, elastic_q_tail = 0;
   bool elastic_v3_preset = false, v3_rare_idf_selectivity = false, v3_two_hop_bridge = false;
   double v3_idf_df_power = 0.0, v3_min_idf_ratio = 0.0;
@@ -268,6 +272,27 @@ int main(int argc, char** argv) {
   ap.option("--expert-swaps", "",
             "opt-in bounded async GPU<->RAM HOT-promotion swap queue capacity (default 0 = static HOT + LRU; >0 requires offload and non-uva; NO expert dropping)",
             &expert_swaps);
+  ap.flag("--enable-paged-experts",
+          "opt-in GPU-side Paged Experts + next-layer predicted pre-copy (#815; 100% CUDA-graph capturable, default off)",
+          &enable_paged_experts);
+  ap.option("--paged-experts-slots", "",
+            "resident GPU expert slots K per layer when --enable-paged-experts is set (0 = auto from VRAM cap or 64; 8..128)",
+            &paged_experts_slots);
+  ap.flag("--no-paged-experts-precopy",
+          "disable next-layer predicted expert pre-copy when --enable-paged-experts is set",
+          &no_paged_experts_precopy);
+  ap.option("--paged-experts-max-precopy", "",
+            "max predicted next-layer missing experts pre-copied per layer (default 1)",
+            &paged_experts_max_precopy);
+  ap.option("--paged-experts-precopy-margin", "",
+            "minimum score margin above top-(k+1) required for next-layer pre-copy (default 0.05)",
+            &paged_experts_precopy_margin);
+  ap.option("--expert-warm-atlas", "",
+            "Paper 2 expert_cleave_atlas.json (or [24][128] scores) to warm-seed initial K paged expert slots",
+            &expert_warm_atlas);
+  ap.option("--expert-warm-domain", "{cm,prose,all,orth_cm,orth_prose}",
+            "domain energy key selected from --expert-warm-atlas (default cm)",
+            &expert_warm_domain, {"cm", "prose", "all", "orth_cm", "orth_prose"});
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
   ap.option("--park-mb", "",
@@ -503,6 +528,17 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: --platos-key-metadata requires --platos-key\n";
     return 2;
   }
+#if !defined(INGINE_WITH_MODEL)
+  if (enable_paged_experts) {
+    std::cerr
+        << "ingine-serve: error: --enable-paged-experts requires the CUDA Inkling engine (not supported in portable/CPU builds)\n";
+    return 2;
+  }
+#endif
+  if (enable_paged_experts && (spec || !dflash2_dir.empty())) {
+    std::cerr << "ingine-serve: error: --enable-paged-experts is not supported with --spec / --dflash2-dir yet\n";
+    return 2;
+  }
   const bool tandem_mode = (mode == "tandem-array");
   const auto parsed_tandem_policy = ingine::serve::parse_tandem_policy(tandem_policy);
   std::vector<int> primary_devices;
@@ -676,8 +712,8 @@ int main(int argc, char** argv) {
       if (parsed_attn_requant != ingine::model::AttnRequantMode::Off) {
         throw std::invalid_argument("embedding_gemma2 does not support --attn-requant");
       }
-      if (expert_swaps != 0 || offload_vram_mb != 0) {
-        throw std::invalid_argument("embedding_gemma2 has no MoE experts and does not support MoE offload options");
+      if (expert_swaps != 0 || offload_vram_mb != 0 || enable_paged_experts) {
+        throw std::invalid_argument("embedding_gemma2 has no MoE experts and does not support MoE offload/paged-experts options");
       }
       if (spec) {
         throw std::invalid_argument("embedding_gemma2 is an encoder-only model and does not support --spec");
@@ -707,8 +743,8 @@ int main(int argc, char** argv) {
       if (parsed_attn_requant != ingine::model::AttnRequantMode::Off) {
         throw std::invalid_argument("qwen38-dense does not support --attn-requant");
       }
-      if (expert_swaps != 0) {
-        throw std::invalid_argument("qwen38-dense has no MoE experts and does not support --expert-swaps");
+      if (expert_swaps != 0 || enable_paged_experts) {
+        throw std::invalid_argument("qwen38-dense has no MoE experts and does not support --expert-swaps/--enable-paged-experts");
       }
       if (!ap.given("--max-ctx")) max_ctx = 32768;
       if (!ap.given("--prefill-chunk")) prefill_chunk = 1024;
@@ -728,8 +764,8 @@ int main(int argc, char** argv) {
       if (parsed_attn_requant != ingine::model::AttnRequantMode::Off) {
         throw std::invalid_argument("deepseek-v41 does not support --attn-requant");
       }
-      if (expert_swaps != 0) {
-        throw std::invalid_argument("deepseek-v41 does not support --expert-swaps");
+      if (expert_swaps != 0 || enable_paged_experts) {
+        throw std::invalid_argument("deepseek-v41 does not support --expert-swaps/--enable-paged-experts");
       }
       if (spec) {
         throw std::invalid_argument("deepseek-v41 Phase 2 host/serve bridge does not support --spec");
@@ -760,8 +796,8 @@ int main(int argc, char** argv) {
       if (parsed_attn_requant != ingine::model::AttnRequantMode::Off) {
         throw std::invalid_argument("glm5-flash does not support --attn-requant");
       }
-      if (expert_swaps != 0) {
-        throw std::invalid_argument("glm5-flash does not support --expert-swaps");
+      if (expert_swaps != 0 || enable_paged_experts) {
+        throw std::invalid_argument("glm5-flash does not support --expert-swaps/--enable-paged-experts");
       }
       if (spec) {
         throw std::invalid_argument("glm5-flash Phase 2 host/serve bridge does not support --spec");
@@ -804,8 +840,8 @@ int main(int argc, char** argv) {
       if (parsed_attn_requant != ingine::model::AttnRequantMode::Off) {
         throw std::invalid_argument("qwen4exp does not support --attn-requant");
       }
-      if (expert_swaps != 0) {
-        throw std::invalid_argument("qwen4exp manages MoE tiers automatically and does not use --expert-swaps");
+      if (expert_swaps != 0 || enable_paged_experts) {
+        throw std::invalid_argument("qwen4exp manages MoE tiers automatically and does not use --expert-swaps/--enable-paged-experts");
       }
       if (spec) {
         throw std::invalid_argument("qwen4exp does not support --spec");
@@ -1071,6 +1107,13 @@ int main(int argc, char** argv) {
       options.loop_bf16 = loop_bf16;
       options.attn_requant = parsed_attn_requant;
       options.expert_swaps = expert_swaps;
+      options.enable_paged_experts = enable_paged_experts;
+      options.paged_experts_slots = paged_experts_slots;
+      options.paged_experts_precopy = !no_paged_experts_precopy;
+      options.paged_experts_max_precopy = paged_experts_max_precopy;
+      options.paged_experts_precopy_margin = float(paged_experts_precopy_margin);
+      options.expert_warm_atlas = expert_warm_atlas;
+      options.expert_warm_domain = expert_warm_domain;
       options.enable_persona_hooks = (personas != nullptr) || persona_probe_mode;
       options.refusal_map = refusal_map;
       options.platos_key = platos_key;
@@ -1098,6 +1141,10 @@ int main(int argc, char** argv) {
       maybe_log_gpu_unlock_notice(log);
 #endif
 #elif defined(INGINE_WITH_PORTABLE)
+      if (enable_paged_experts) {
+        log.critical("--enable-paged-experts requires the CUDA Inkling engine (not supported in portable/CPU builds)");
+        return 2;
+      }
       if (is_eg2) {
         ingine::model::RuntimeOptions options;
         options.model_dir = model_dir;
@@ -1125,6 +1172,10 @@ int main(int argc, char** argv) {
         generator = std::make_unique<ingine::portable::PortableGenerator>(std::move(peng), pid, !no_prefix_cache);
       }
 #else
+      if (enable_paged_experts) {
+        log.critical("--enable-paged-experts requires the CUDA Inkling engine (not supported without ingine_model)");
+        return 2;
+      }
       if (is_eg2) {
         ingine::model::RuntimeOptions options;
         options.model_dir = model_dir;

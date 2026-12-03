@@ -108,7 +108,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   // (~30% of Prefiller scratch, allowing prefill_chunk=1024 inside 6 GB VRAM caps).
   bool any_exl3_w13 = false;
   for (int l = 0; l < LAYERS; ++l) any_exl3_w13 |= is_exl3(w.expert_formats[l]);
-  const bool need_exl3_scratch = (w.expert_cache && any_exl3_w13);
+  const bool need_exl3_scratch = ((w.expert_cache || w.paged_experts) && any_exl3_w13);
 
   std::size_t off_a = 0;
   auto take_a = [&](std::size_t bytes) {
@@ -149,7 +149,7 @@ Prefiller::Prefiller(const Weights& w, const Ablation& abl, int max_chunk, cudaS
   const std::size_t off_krows = take_a(std::size_t(kpos_rows_) * KV_DIM * 2);
   const std::size_t off_vrows = take_a(std::size_t(kpos_rows_) * KV_DIM * 2);
   // Opt-in Split-K FlashDecoding scratch inside Phase A (matches batch_spec_plan.h preflight exactly).
-  attn_split_max_ = prefill_attn_split_max_for_env(w.expert_cache != nullptr, max_chunk);
+  attn_split_max_ = prefill_attn_split_max_for_env((w.expert_cache != nullptr || w.paged_experts != nullptr), max_chunk);
   const std::size_t off_split_o =
       attn_split_max_ > 0 ? take_a(std::size_t(attn_split_max_) * C * HEADS * HEAD_DIM * 4) : 0;
   const std::size_t off_split_ml = attn_split_max_ > 0 ? take_a(std::size_t(attn_split_max_) * C * HEADS * 2 * 4) : 0;
@@ -627,7 +627,25 @@ void Prefiller::run(State& st, const std::int32_t* tokens, int T, int pos0, floa
                       exl3_scratch_,
                       use_exl3_prerot ? exl3_a_rot_ : nullptr};
     me.tile_rows = moe_tr;
-    if (w.expert_cache) {
+    if (w.paged_experts) {
+      const auto eptrs = w.paged_experts->prefill_layer_ptrs(l);
+      me.w13_ptrs = eptrs.w13;
+      me.w13_scale_ptrs = eptrs.w13_scale;
+      me.w13_rout_ptrs = eptrs.w13_rout;
+      me.w2_ptrs = eptrs.w2;
+      me.w2_scale_ptrs = eptrs.w2_scale;
+      me.w2_rout_ptrs = eptrs.w2_rout;
+      w.paged_experts->run_prefill_layer(l, counts_, s, [&](const std::uint8_t* mask) {
+        me.active_mask = mask;
+        prof_begin();
+        pk::moe_gate_up(me, xm_, T, work, act_, s);
+        if (hooks) pk::apply_expert_hooks_prefill(act_, work, T, pos0, &hooks->expert[v], s, mask);
+        prof_end(PS_MOE_UP);
+        prof_begin();
+        pk::moe_down(me, act_, T, work, down_, s);
+        prof_end(PS_MOE_DOWN);
+      });
+    } else if (w.expert_cache) {
       const auto eptrs = w.expert_cache->layer_ptrs(l);
       me.w13_ptrs = eptrs.w13;
       me.w13_scale_ptrs = eptrs.w13_scale;
@@ -998,7 +1016,20 @@ void Prefiller::run_embed_packed(const std::int32_t* d_tokens, std::span<const i
                       ex.w2_rout.data,
                       exl3_scratch_};
     me.tile_rows = moe_tr;
-    if (w.expert_cache) {
+    if (w.paged_experts) {
+      const auto eptrs = w.paged_experts->prefill_layer_ptrs(l);
+      me.w13_ptrs = eptrs.w13;
+      me.w13_scale_ptrs = eptrs.w13_scale;
+      me.w13_rout_ptrs = eptrs.w13_rout;
+      me.w2_ptrs = eptrs.w2;
+      me.w2_scale_ptrs = eptrs.w2_scale;
+      me.w2_rout_ptrs = eptrs.w2_rout;
+      w.paged_experts->run_prefill_layer(l, counts_, s, [&](const std::uint8_t* mask) {
+        me.active_mask = mask;
+        pk::moe_gate_up(me, xm_, T, work, act_, s);
+        pk::moe_down(me, act_, T, work, down_, s);
+      });
+    } else if (w.expert_cache) {
       const auto eptrs = w.expert_cache->layer_ptrs(l);
       me.w13_ptrs = eptrs.w13;
       me.w13_scale_ptrs = eptrs.w13_scale;
@@ -1267,7 +1298,20 @@ void Prefiller::run_embed_chunk(State& st, const std::int32_t* d_tokens, int T, 
                       ex.w2_rout.data,
                       exl3_scratch_};
     me.tile_rows = moe_tr;
-    if (w.expert_cache) {
+    if (w.paged_experts) {
+      const auto eptrs = w.paged_experts->prefill_layer_ptrs(l);
+      me.w13_ptrs = eptrs.w13;
+      me.w13_scale_ptrs = eptrs.w13_scale;
+      me.w13_rout_ptrs = eptrs.w13_rout;
+      me.w2_ptrs = eptrs.w2;
+      me.w2_scale_ptrs = eptrs.w2_scale;
+      me.w2_rout_ptrs = eptrs.w2_rout;
+      w.paged_experts->run_prefill_layer(l, counts_, s, [&](const std::uint8_t* mask) {
+        me.active_mask = mask;
+        pk::moe_gate_up(me, xm_, T, work, act_, s);
+        pk::moe_down(me, act_, T, work, down_, s);
+      });
+    } else if (w.expert_cache) {
       const auto eptrs = w.expert_cache->layer_ptrs(l);
       me.w13_ptrs = eptrs.w13;
       me.w13_scale_ptrs = eptrs.w13_scale;

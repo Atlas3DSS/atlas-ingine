@@ -18,6 +18,7 @@
 
 #include "kernels/common/persona_abi.h"
 #include "model/expert_cache.h"
+#include "model/paged_expert_cache.h"
 #include "model/model_data.h"
 #include "model/model_kernels.h"
 #include "model/paged_kv.h"
