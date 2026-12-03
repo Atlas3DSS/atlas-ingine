@@ -1,5 +1,6 @@
 #include "model/deepseek/tiered_weights.h"
 
+#include "engine/log.h"
 #include "model/deepseek/engram.h"
 #include "model/deepseek/ggml_tables.h"
 #include "model/deepseek/scalar_ops.h"
@@ -14,12 +15,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <unordered_map>
@@ -1036,9 +1039,20 @@ bool DeepSeekTieredHostStore::populate_routed_host_buffer(void* dst_host_buf,
   std::vector<std::string> task_errs(n_tasks);
   std::vector<uint8_t> task_ok(n_tasks, 1U);
   std::atomic<size_t> next_task{0};
+  std::atomic<size_t> completed_layers{0};
+  std::atomic<uint64_t> loaded_bytes{0};
 
   const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
   const size_t n_workers = std::min<size_t>({n_tasks, size_t(8), static_cast<size_t>(hw)});
+  const bool log_host_progress = (plan_.host_routed_bytes >= (64ULL << 20));
+  const auto t_host0 = std::chrono::steady_clock::now();
+  std::mutex log_mu;
+  auto t_host_last = t_host0;
+  if (log_host_progress) {
+    ingine::engine::server_log().info(
+        "deepseek-v41-cuda: loading routed experts into host RAM ({} layer(s), {:.2f} GiB across {} thread(s))...",
+        n_tasks, double(plan_.host_routed_bytes) / double(1ULL << 30), n_workers);
+  }
 
   auto worker = [&]() {
     while (true) {
@@ -1093,6 +1107,25 @@ bool DeepSeekTieredHostStore::populate_routed_host_buffer(void* dst_host_buf,
       advise_tensor(gate_name, tg);
       advise_tensor(up_name, tu);
       advise_tensor(down_name, td);
+      if (task_ok[idx] != 0U) {
+        const size_t done_l = completed_layers.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t layer_bytes = static_cast<uint64_t>(lay.n_experts) * lay.slot_bytes;
+        const uint64_t done_b = loaded_bytes.fetch_add(layer_bytes, std::memory_order_relaxed) + layer_bytes;
+        if (log_host_progress) {
+          std::lock_guard<std::mutex> lk(log_mu);
+          const auto now = std::chrono::steady_clock::now();
+          if (done_l == n_tasks || std::chrono::duration<double>(now - t_host_last).count() >= 10.0) {
+            t_host_last = now;
+            const double elapsed_s = std::chrono::duration<double>(now - t_host0).count();
+            const double pct =
+                plan_.host_routed_bytes > 0 ? (100.0 * double(done_b) / double(plan_.host_routed_bytes)) : 100.0;
+            ingine::engine::server_log().info(
+                "deepseek-v41-cuda: loaded host routed experts {}/{} layers ({:.2f}/{:.2f} GiB, {:.0f}%, {:.1f}s)",
+                done_l, n_tasks, double(done_b) / double(1ULL << 30),
+                double(plan_.host_routed_bytes) / double(1ULL << 30), pct, elapsed_s);
+          }
+        }
+      }
     }
   };
 

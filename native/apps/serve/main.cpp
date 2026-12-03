@@ -380,7 +380,8 @@ int main(int argc, char** argv) {
   ap.option("--deep-max-ctx", "", "context limit for --mode tandem-array deep model (default 8192)", &deep_max_ctx);
   ap.option("--deep-tokenizer", "", "optional tokenizer.json override for deep/GGUF-only model dir", &deep_tokenizer);
   ap.option("--deep-host-ram-gb", "",
-            "host RAM budget in GiB for 3-tier cold experts (0 = auto MemAvailable minus 32 GiB safety reserve)",
+            "host RAM budget in GiB for 3-tier cold experts (0 = auto MemAvailable minus 32 GiB safety reserve; "
+            "400 GB DeepSeek-V4.1 NVFP4 checkpoints use ~287 GiB host RSS + ~141 GiB VRAM at full host residency)",
             &deep_host_ram_gb);
   ap.option("--deep-vram-gb", "", "VRAM budget in GiB for 3-tier dense + LRU expert pool (0 = auto free VRAM)",
             &deep_vram_gb);
@@ -390,11 +391,14 @@ int main(int argc, char** argv) {
             &deep_lru_min_slots);
   ap.option("--deep-prefill-chunk", "", "prefill chunk size for deep backend (0 = backend default 256)",
             &deep_prefill_chunk);
-  ap.option("--deep-pins-json", "", "JSON pin manifest for SHA-256 verified DeepSeek/GLM-5 3-tier GGUF pack loading",
+  ap.option("--deep-pins-json", "",
+            "JSON pin manifest for SHA-256 verified DeepSeek/GLM-5 3-tier Safetensors/GGUF pack loading "
+            "(required unless --deep-allow-unverified is passed)",
             &deep_pins_json);
   ap.option("--deep-pin-key", "", "checkpoint key inside --deep-pins-json (default: primary)", &deep_pin_key);
   ap.flag("--deep-allow-unverified",
-          "allow loading unpinned DeepSeek/GLM-5 3-tier GGUF pack without SHA-256 verification (cache reuse stays disabled)",
+          "allow loading unpinned DeepSeek/GLM-5 3-tier Safetensors/GGUF pack without SHA-256 verification "
+          "(skips shard hashing; cache reuse stays disabled)",
           &deep_allow_unverified);
   ap.option("--tandem-policy", "{auto,prefix-handoff,fast-only,deep-only,verify-escalate}",
             "routing policy for --mode tandem-array (default: auto)", &tandem_policy,
@@ -459,6 +463,44 @@ int main(int argc, char** argv) {
             &auto_scale_home_ctx);
   ap.option("--auto-scale-dc-ctx", "", "prompt token threshold to escalate to dc (default 32768)",
             &auto_scale_dc_ctx);
+  ap.epilogue(
+      "per-backend flag support (model family auto-detected from --model-dir):\n"
+      "  inkling2 (Inkling-2-Mini):\n"
+      "    supported:   --dense-fp8 --kv-fp8 --kv-q4 --kv-paged --kv-cache-mode {per_pass,last_full}\n"
+      "                 --spec --dflash2-dir --max-batch --offload-vram-mb --atlas-6g --enable-paged-experts\n"
+      "                 --loop-passes 1..8 --loopcd --park-mb --park-host-mb --ablation --persona-spec\n"
+      "                 --platos-key --no-vision (elastic KV on up to 2M unless --strict-dense)\n"
+      "  qwen38-dense (Qwen3.8-27B NVFP4 / BF16):\n"
+      "    supported:   --max-ctx (up to 262144 dense BF16; up to 5242880 Thermal Q4 via --kv-q4 or\n"
+      "                 --vram-max-tokens/--vram-target-tokens/--ram-q4-cap-gib unless --strict-dense)\n"
+      "                 --dense-fp8 (auto-enabled on NVFP4; rejected on BF16) --prefill-chunk\n"
+      "                 --max-batch 1..32 --park-mb --park-host-mb --no-prefix-cache --platos-key\n"
+      "    unsupported: --spec --dflash2-dir --kv-fp8 --kv-paged (without --kv-vram-mb) --nvme-spill-file\n"
+      "                 --kv-cache-mode last_full --offload-vram-mb --atlas-6g --max-kv-tokens\n"
+      "                 --loop-passes --loopcd --loop-bf16 --attn-requant --expert-swaps\n"
+      "                 --enable-paged-experts --ablation --persona-spec --refusal-map\n"
+      "    example:     ingine-serve --engine --model-dir /path/to/Qwen3.8-27B-NVFP4 \\\n"
+      "                   --max-ctx 65536 --dense-fp8 --park-mb 0\n"
+      "  deepseek-v41-cuda (DeepSeek-V4.1-Flash Safetensors / GGUF):\n"
+      "    required:    --deep-pins-json <manifest> OR explicit --deep-allow-unverified (fails fast if neither)\n"
+      "    supported:   --max-ctx (default 8192; Thermal KV up to 1048576 unless --strict-dense)\n"
+      "                 --prefill-chunk --max-batch 1..16 --deep-host-ram-gb --deep-vram-gb\n"
+      "                 --deep-kv-reserve-gb --deep-lru-min-slots --deep-tokenizer --kv-q4\n"
+      "                 --vram-max-tokens --vram-target-tokens --ram-q4-cap-gib --nvme-spill-file\n"
+      "    unsupported: --spec --dflash2-dir --kv-cache-mode last_full --loop-passes --loopcd\n"
+      "                 --ablation --persona-spec\n"
+      "    host RAM:    400 GB NVFP4 checkpoints use ~287 GiB host RSS + ~141 GiB VRAM at full host\n"
+      "                 residency (exceeds 256 GiB RAM hosts; set --deep-host-ram-gb to bound RSS).\n"
+      "  glm5-cuda (GLM-5.3-Flash Safetensors / GGUF):\n"
+      "    required:    --deep-pins-json <manifest> OR explicit --deep-allow-unverified (fails fast if neither)\n"
+      "    supported:   --max-ctx (default 8192) --max-batch 1..32 --kv-fp8 --kv-q4 --strict-dense\n"
+      "                 --park-mb --park-host-mb --deep-host-ram-gb --deep-vram-gb --deep-kv-reserve-gb\n"
+      "    unsupported: --spec --nvme-spill-file --ablation --persona-spec\n"
+      "  qwen4exp (Qwen3.8-Flash-Next 177B):\n"
+      "    supported:   --max-ctx (default 8192) --prefill-chunk --ple-cache-mb --devices --split-layer\n"
+      "                 --no-p2p --pp-vram-cap-mb\n"
+      "    unsupported: --spec --max-batch > 1 --kv-cache-mode last_full --loopcd --platos-key\n"
+      "                 --ablation --persona-spec\n");
   ap.parse(argc, argv);
   if (!dflash2_dir.empty()) spec = true;
   if (!dflash2_dir.empty() && max_batch > 1) {
