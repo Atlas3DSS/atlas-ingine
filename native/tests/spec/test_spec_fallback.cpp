@@ -8,6 +8,7 @@
 #include "ingine/persona.h"
 #include "model/runtime.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -240,7 +241,22 @@ int main() {
     const std::vector<std::int32_t> t1_prefix(
         eager.turn1_out.begin(), eager.turn1_out.begin() + std::min<std::size_t>(64, eager.turn1_out.size()));
     expect(eager.hooked_out != t1_prefix, "hooked persona profile alters output vs unhooked baseline on eager path");
-    expect(eager.unhooked_after_out == t1_prefix, "unhooked decode after hooked request restores baseline on eager path");
+    const bool restored = (eager.unhooked_after_out == t1_prefix);
+    expect(restored, "unhooked decode after hooked request restores baseline on eager path");
+    if (!restored) {
+      std::size_t first = 0;
+      const std::size_t nmin = std::min(eager.unhooked_after_out.size(), t1_prefix.size());
+      while (first < nmin && eager.unhooked_after_out[first] == t1_prefix[first]) ++first;
+      std::printf("  DIAG unhooked_after vs turn1: first_diff=%zu len=(%zu vs %zu) tok=(%d vs %d) "
+                  "reuse=(%s/%d vs %s/%d) rounds=(%d vs %d) acc=(%d vs %d)\n",
+                  first, eager.unhooked_after_out.size(), t1_prefix.size(),
+                  first < eager.unhooked_after_out.size() ? eager.unhooked_after_out[first] : -1,
+                  first < t1_prefix.size() ? t1_prefix[first] : -1,
+                  model::to_string(eager.unhooked_after_stats.reuse), eager.unhooked_after_stats.reused_tokens,
+                  model::to_string(eager.turn1_stats.reuse), eager.turn1_stats.reused_tokens,
+                  eager.unhooked_after_stats.spec_rounds, eager.turn1_stats.spec_rounds,
+                  eager.unhooked_after_stats.spec_accepted, eager.turn1_stats.spec_accepted);
+    }
     std::printf("\n%s (%d failures)\n", g_failures == 0 ? "ALL PASSED" : "FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
   }

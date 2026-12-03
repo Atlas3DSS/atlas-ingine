@@ -141,8 +141,12 @@ MappedHostBuffer::MappedHostBuffer(std::size_t bytes) {
       free_hugepage_anon(m);
     }
   }
-  void* ptr      = nullptr;
-  hipError_t err = hipHostMalloc(&ptr, bytes, hipHostMallocPortable | hipHostMallocMapped);
+  void* ptr = nullptr;
+  hipError_t err = hipHostMalloc(&ptr, bytes, hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent);
+  if (err != hipSuccess) {
+    (void)hipGetLastError();
+    err = hipHostMalloc(&ptr, bytes, hipHostMallocPortable | hipHostMallocMapped);
+  }
   if (err != hipSuccess) {
     throw std::runtime_error(std::string("hipHostMalloc(mapped) failed: ") + hipGetErrorString(err));
   }

@@ -269,6 +269,10 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
 }
 
 Drafter::~Drafter() {
+  if (short_xfer_pending_ && short_xfer_done_) {
+    (void)cudaEventSynchronize(short_xfer_done_);
+    short_xfer_pending_ = false;
+  }
   if (short_xfer_done_) cudaEventDestroy(short_xfer_done_);
   for (auto& [b, g] : draft_graphs_) cudaGraphExecDestroy(g);
   if (commit_graph_) cudaGraphExecDestroy(commit_graph_);

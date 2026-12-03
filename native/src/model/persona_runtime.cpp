@@ -188,6 +188,7 @@ void PersonaRuntime::configure(const persona::PersonaProfile* profile, const Per
     active_fingerprint_.clear();
     active_has_taps_ = false;
     CUDA_CHECK(cudaMemcpyAsync(table_dev_.p, &host_table_, sizeof(host_table_), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
     return;
   }
 
@@ -527,6 +528,7 @@ void PersonaRuntime::configure(const persona::PersonaProfile* profile, const Per
   active_fingerprint_ = want_fp;
   active_has_taps_ = want_taps;
   CUDA_CHECK(cudaMemcpyAsync(table_dev_.p, &host_table_, sizeof(host_table_), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 std::vector<NeuronStatReadout> PersonaRuntime::read_neuron_stats(cudaStream_t stream) const {

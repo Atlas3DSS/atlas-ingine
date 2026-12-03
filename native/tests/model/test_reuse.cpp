@@ -8,6 +8,7 @@
 
 #include "ingine/generator.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -75,6 +76,17 @@ int main() {
                         z.stats.reused_tokens == int(prompt.size()) && x.tokens == z.tokens;
       std::printf("%s checkpoint restore equals the strict-prefix path with spec (%s, G %d tokens): %zu tokens\n",
                   good ? "PASS" : "FAIL", name, g_len, x.tokens.size());
+      if (!good) {
+        std::size_t first = 0;
+        const std::size_t nmin = std::min(x.tokens.size(), z.tokens.size());
+        while (first < nmin && x.tokens[first] == z.tokens[first]) ++first;
+        std::printf("  DIAG %s G=%d: g_len=%zu x_reuse=%s/%d z_reuse=%s/%d first_diff=%zu len=(%zu vs %zu) "
+                    "tok=(%d vs %d) rounds=(%d vs %d) acc=(%d vs %d)\n",
+                    name, g_len, g.tokens.size(), to_string(x.stats.reuse), x.stats.reused_tokens,
+                    to_string(z.stats.reuse), z.stats.reused_tokens, first, x.tokens.size(), z.tokens.size(),
+                    first < x.tokens.size() ? x.tokens[first] : -1, first < z.tokens.size() ? z.tokens[first] : -1,
+                    x.stats.spec_rounds, z.stats.spec_rounds, x.stats.spec_accepted, z.stats.spec_accepted);
+      }
       ok &= good;
     }
   }

@@ -62,11 +62,13 @@ class SpecLoop {
 
   Runtime& rt_;
   Drafter& drafter_;
-  Drafter::Draft draft_{};             // the drafter's fixed output buffers
-  DeviceBuffer width_;                 // int32: the verify width chosen on the device
-  MappedHostBuffer width_host_;        // int32: mapped copy for eager low-VRAM / streamed-KV / fallback verify
-  MappedHostBuffer record_;            // VerifyRecord of the last round
-  MappedHostBuffer forced_window_;     // forced replay: int32 [8], the forced tokens after the round's anchor
+  Drafter::Draft draft_{};               // the drafter's fixed output buffers
+  DeviceBuffer width_;                   // int32: the verify width chosen on the device
+  PinnedHostBuffer width_host_;          // int32: host staging for stream-ordered eager verify width readback
+  DeviceBuffer record_dev_;              // VerifyRecord of the last round (device VRAM)
+  PinnedHostBuffer record_host_;         // VerifyRecord host staging for stream-ordered D2H copy
+  DeviceBuffer forced_window_dev_;       // forced replay: int32 [8] on device (fixed address for accept graph)
+  PinnedHostBuffer forced_window_host_;  // forced replay: int32 [8] host staging for stream-ordered H2D copy
   GraphExec verify_, verify_hooked_, accept_;
   struct AcceptKey {
     bool greedy, forced;

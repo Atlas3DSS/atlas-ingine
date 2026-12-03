@@ -211,11 +211,21 @@ BatchDrafter::BatchDrafter(const std::filesystem::path& model_dir, const Weights
   act_ = bf16s(max_rows * std::size_t(inter_));
   h_gamma_ = bf16s(max_gamma * H);
 
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  // Use per-slot WMMA GEMV on HIP so batched draft/commit logits are invariant across batch replicates
+  // (avoids hipBLASLt macro-tile variance) and skip unused GEMM activation/dequant scratch.
+  const bool need_gemm = false;
+  qkv_f32_ = f32s(max_rows * kd::QKV_ROWS);
+  delta_f32_ = f32s(max_rows * H);
+  gu_f32_ = f32s(max_rows * 2 * std::size_t(inter_));
+  base_tmp_f32_ = f32s(std::size_t(GAMMA) * std::size_t(short_K_));
+#else
   const bool need_gemm = (max_rows > 32);
   qkv_f32_ = f32s(std::min<std::size_t>(max_rows, 32) * kd::QKV_ROWS);
   delta_f32_ = f32s(std::min<std::size_t>(max_rows, 32) * H);
   gu_f32_ = f32s(std::min<std::size_t>(max_rows, 32) * 2 * std::size_t(inter_));
   base_tmp_f32_ = f32s(std::min<std::size_t>(max_gamma, 32) * std::size_t(short_K_));
+#endif
   if (need_gemm) {
     qkv_act_ = bf16s(max_rows * kd::QKV_ROWS);
     delta_act_ = bf16s(max_rows * H);
@@ -250,8 +260,12 @@ BatchDrafter::BatchDrafter(const std::filesystem::path& model_dir, const Weights
   ctx_c_ = bf16s(std::size_t(COMMIT_PIECE) * H);
   ctx_kv_ = bf16s(std::size_t(COMMIT_PIECE) * 2 * kd::KV_DIM);
   commit_xin_ = bf16s(3 * max_commit_rows * H);
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  commit_kv_f32_ = f32s(max_commit_rows * 2 * kd::KV_DIM);
+#else
   commit_kv_f32_ = f32s(std::min<std::size_t>(max_commit_rows, 32) * 3 * 2 * kd::KV_DIM);
   if (max_commit_rows > 32) commit_kv_act_ = bf16s(max_commit_rows * 2 * kd::KV_DIM);
+#endif
 
   // Acceptance scratch (single reusable [8, V] probs + [7, V] draft_logits for sampled slots!)
   accept_.target_argmax = i32s(std::size_t(max_batch_) * std::size_t(max_verify_width_));
@@ -509,12 +523,28 @@ void BatchDrafter::commit_batch(std::span<const kd::BatchSlotCommitMeta> commits
   const std::size_t slab = std::size_t(M) * H;
   // Always use resident full-precision layers_[l].wkv_ctx (matching commit_slot_prefill) so drafter KV
   // precision is consistent across all batch sizes M (eliminates FP8-vs-ActT drift between B=1 and B>1).
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  for (int l = 0; l < 3; ++l) {
+    const kdense::Matrix wkv_mat{layers_[l].wkv_ctx, nullptr, 2 * kd::KV_DIM};
+    const ActT* xin_l = commit_xin_ + std::size_t(l) * slab;
+    for (int b = 0; b < B; ++b) {
+      for (int o = 0; o < W; o += 8) {
+        const int r0 = b * W + o;
+        const int cr = std::min(8, W - o);
+        kdense::proj(xin_l + std::size_t(r0) * H, cr, wkv_mat, seg_kv_, 1,
+                     commit_kv_f32_ + std::size_t(r0) * 2 * kd::KV_DIM, false, stream_);
+      }
+    }
+    kd::batch_commit_store(commit_kv_f32_, true, 2 * kd::KV_DIM, 0, l, commit_meta_dev_, B, W, ctx_layers_, stream_);
+  }
+#else
   ActT* dst_kv = (M <= COMMIT_PIECE) ? ctx_kv_ : commit_kv_act_;
   for (int l = 0; l < 3; ++l) {
     gemm_->run(commit_xin_ + std::size_t(l) * slab, H, layers_[l].wkv_ctx, H, dst_kv, 2 * kd::KV_DIM, false, M,
                2 * kd::KV_DIM, H, stream_);
     kd::batch_commit_store(dst_kv, false, 2 * kd::KV_DIM, 0, l, commit_meta_dev_, B, W, ctx_layers_, stream_);
   }
+#endif
 }
 
 BatchDrafter::BatchDraftOutput BatchDrafter::draft_batch(std::span<const DraftRequest> reqs) {
@@ -546,8 +576,12 @@ BatchDrafter::BatchDraftOutput BatchDrafter::draft_batch(std::span<const DraftRe
                              cudaMemcpyHostToDevice, stream_));
 
   const int N = B * BLOCK;
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  const bool use_gemv = true;
+#else
   const int G = B * GAMMA;
   const bool use_gemv = (N <= 32);
+#endif
   const int global_nkeys = std::min(ctx_, std::max(1024, ((max_P + BLOCK + 1023) / 1024) * 1024));
 
   kd::batch_embed_block(static_cast<const ActT*>(w_.embed.data), static_cast<const float*>(w_.embed_norm.data),
@@ -627,6 +661,14 @@ BatchDrafter::BatchDraftOutput BatchDrafter::draft_batch(std::span<const DraftRe
 
   // Extract rows 1..7 of each slot into h_gamma [B * 7, H], score immutable ranked shortlist, then slot-local extras!
   kd::batch_extract_gamma_rows(xn_, B, h_gamma_, stream_);
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  for (int b = 0; b < B; ++b) {
+    const int r0 = b * GAMMA;
+    kdense::proj(h_gamma_ + std::size_t(r0) * H, GAMMA, short_head_, seg_short_, 1, base_tmp_f32_, false, stream_);
+    kd::batch_copy_base_rows(base_tmp_f32_, GAMMA, short_K_, base_stride_,
+                             base_ + std::size_t(r0) * std::size_t(base_stride_), stream_);
+  }
+#else
   if (G <= 32) {
     for (int r0 = 0; r0 < G; r0 += 8) {
       const int cr = std::min(8, G - r0);
@@ -649,6 +691,7 @@ BatchDrafter::BatchDraftOutput BatchDrafter::draft_batch(std::span<const DraftRe
       kd::batch_cast_base_chunk(base_act_, G, cv, v0, base_stride_, base_, stream_);
     }
   }
+#endif
   if (max_extra > 0) {
     kd::batch_score_slot_extra(h_gamma_, B, head_.w, head_.scale, slot_extra_ids_dev_, MAX_SLOT_EXTRA, draft_meta_dev_,
                                short_K_, base_stride_, base_, stream_);

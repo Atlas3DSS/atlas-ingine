@@ -74,6 +74,9 @@ __global__ void chain_advance_kernel(const int* __restrict__ sampled, long long*
     *token = t;
     *pos = position;
     *host_token = t;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __threadfence_system();
+#endif
   }
   const int conv_vecs = st.num_visits * kRowVec;
   const int num_sliding = st.num_sliding_visits;
@@ -236,7 +239,7 @@ __global__ void verify_select_eager_kernel(const float* __restrict__ conf, const
     for (int k = widths.n - 1; k >= 0; --k)
       if (widths.w[k] >= lead + 1) m = widths.w[k];
     *m_out = m;
-    *m_host = m;
+    if (m_host) *m_host = m;
   }
 }
 
