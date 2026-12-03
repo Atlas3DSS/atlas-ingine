@@ -51,6 +51,14 @@ struct OffloadConfig {
   bool loop_bf16 = false;
   AttnRequantMode attn_requant = AttnRequantMode::Off;
   int expert_swaps = 0;  // bounded async HOT-promotion queue capacity (0 = disabled/default, >0 = opt-in)
+  // Opt-in GPU-side Paged Experts + Next-Layer Pre-Copy + Paper 2 Domain-Warm Residency (#815, default OFF):
+  bool enable_paged_experts = false;
+  int paged_experts_slots = 0;
+  bool paged_experts_precopy = true;
+  int paged_experts_max_precopy = 1;
+  float paged_experts_precopy_margin = 0.05f;
+  std::filesystem::path expert_warm_atlas;
+  std::string expert_warm_domain = "cm";
 };
 
 struct OffloadStats {

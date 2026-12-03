@@ -97,6 +97,9 @@ void validate_loop_passes_options(const RuntimeOptions& options, bool ablation_a
     throw std::invalid_argument("--expert-swaps must be >= 0");
   }
   if (options.expert_swaps > 0) {
+    if (options.enable_paged_experts) {
+      throw std::invalid_argument("--expert-swaps cannot be combined with --enable-paged-experts");
+    }
     if (options.offload_vram_mb <= 0) {
       throw std::invalid_argument("--expert-swaps > 0 requires --offload-vram-mb > 0 or --atlas-6g");
     }
@@ -104,6 +107,29 @@ void validate_loop_passes_options(const RuntimeOptions& options, bool ablation_a
       throw std::invalid_argument(
           "--expert-swaps > 0 is not supported with --offload-mode uva (use auto or dma-lru)");
     }
+  }
+  if (options.enable_paged_experts) {
+    if (options.paged_experts_slots != 0 &&
+        (options.paged_experts_slots < TOP_K || options.paged_experts_slots > EXPERTS)) {
+      throw std::invalid_argument("--paged-experts-slots must be 0 (auto) or in [" + std::to_string(TOP_K) + ", " +
+                                  std::to_string(EXPERTS) + "]");
+    }
+    if (options.paged_experts_max_precopy < 0 || options.paged_experts_max_precopy > EXPERTS) {
+      throw std::invalid_argument("--paged-experts-max-precopy must be in [0, " + std::to_string(EXPERTS) + "]");
+    }
+    if (!std::isfinite(options.paged_experts_precopy_margin) || options.paged_experts_precopy_margin < 0.0f) {
+      throw std::invalid_argument("--paged-experts-precopy-margin must be finite and >= 0.0");
+    }
+    (void)parse_warm_atlas_domain(options.expert_warm_domain);
+    if (options.spec || !options.dflash2_dir.empty()) {
+      throw std::invalid_argument("--enable-paged-experts is not supported with --spec / --dflash2-dir yet");
+    }
+    if (options.max_batch > 1) {
+      throw std::invalid_argument("--enable-paged-experts currently requires --max-batch 1");
+    }
+#if INGINE_TP_SIZE > 1
+    throw std::invalid_argument("--enable-paged-experts currently requires TP=1");
+#endif
   }
   if (options.attn_requant != AttnRequantMode::Off) {
     if (options.max_batch > 1) {
@@ -172,6 +198,13 @@ Runtime::Runtime(const RuntimeOptions& options) : options_(options) {
   offload.loop_bf16 = options_.loop_bf16;
   offload.attn_requant = options_.attn_requant;
   offload.expert_swaps = options_.expert_swaps;
+  offload.enable_paged_experts = options_.enable_paged_experts;
+  offload.paged_experts_slots = options_.paged_experts_slots;
+  offload.paged_experts_precopy = options_.paged_experts_precopy;
+  offload.paged_experts_max_precopy = options_.paged_experts_max_precopy;
+  offload.paged_experts_precopy_margin = options_.paged_experts_precopy_margin;
+  offload.expert_warm_atlas = options_.expert_warm_atlas;
+  offload.expert_warm_domain = options_.expert_warm_domain;
   weights_ = load_weights(options_.model_dir, options_.dense_fp8, stream_, offload);
   ablation_ = load_ablation(options_.ablation);
   init();
@@ -342,6 +375,7 @@ void Runtime::capture(int m, bool history) {
   CUDA_CHECK(cudaGraphUpload(exec, stream_));
   graphs_[m] = exec;
   restore(saved);
+  if (weights_.paged_experts) weights_.paged_experts->reset_to_initial_residency(stream_);
   CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
@@ -368,6 +402,7 @@ void Runtime::capture_hooked(int m, bool history) {
   CUDA_CHECK(cudaGraphUpload(exec, stream_));
   hooked_graphs_[m] = exec;
   restore(saved);
+  if (weights_.paged_experts) weights_.paged_experts->reset_to_initial_residency(stream_);
   CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 

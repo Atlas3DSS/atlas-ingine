@@ -189,6 +189,10 @@ int main(int argc, char** argv) {
   int max_batch = 0, max_kv_tokens = 0, vram_limit_mb = 0, stagger_join_tokens = 0, park_mb = -1, park_host_mb = 0,
       loop_passes = 3;
   int offload_vram_mb = 0, offload_ram_mb = 12288, expert_swaps = 0;
+  bool enable_paged_experts = false, no_paged_experts_precopy = false;
+  int paged_experts_slots = 0, paged_experts_max_precopy = 1;
+  double paged_experts_precopy_margin = 0.05;
+  std::string expert_warm_atlas, expert_warm_domain = "cm";
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
   bool dense_fp8 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false, vision = false, atlas_6g = false,
        loop_bf16 = false, ignore_eos = false, staggered = false, no_prefix_cache = false, strict_dense = false;
@@ -252,6 +256,27 @@ int main(int argc, char** argv) {
   ap.option("--expert-swaps", "",
             "opt-in bounded async GPU<->RAM HOT-promotion swap queue capacity (default 0 = static HOT + LRU; >0 requires offload and non-uva; NO expert dropping)",
             &expert_swaps);
+  ap.flag("--enable-paged-experts",
+          "opt-in GPU-side Paged Experts + next-layer predicted pre-copy (#815; 100% CUDA-graph capturable, default off)",
+          &enable_paged_experts);
+  ap.option("--paged-experts-slots", "",
+            "resident GPU expert slots K per layer when --enable-paged-experts is set (0 = auto from VRAM cap or 64; 8..128)",
+            &paged_experts_slots);
+  ap.flag("--no-paged-experts-precopy",
+          "disable next-layer predicted expert pre-copy when --enable-paged-experts is set",
+          &no_paged_experts_precopy);
+  ap.option("--paged-experts-max-precopy", "",
+            "max predicted next-layer missing experts pre-copied per layer (default 1)",
+            &paged_experts_max_precopy);
+  ap.option("--paged-experts-precopy-margin", "",
+            "minimum score margin above top-(k+1) required for next-layer pre-copy (default 0.05)",
+            &paged_experts_precopy_margin);
+  ap.option("--expert-warm-atlas", "",
+            "Paper 2 expert_cleave_atlas.json (or [24][128] scores) to warm-seed initial K paged expert slots",
+            &expert_warm_atlas);
+  ap.option("--expert-warm-domain", "{cm,prose,all,orth_cm,orth_prose}",
+            "domain energy key selected from --expert-warm-atlas (default cm)",
+            &expert_warm_domain, {"cm", "prose", "all", "orth_cm", "orth_prose"});
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
   ap.option("--park-mb", "", "VRAM cap (MiB) for Tier-0 parked checkpoints (-1 = auto, 0 = off)", &park_mb);
@@ -423,6 +448,13 @@ int main(int argc, char** argv) {
     options.loop_bf16 = loop_bf16;
     options.attn_requant = parsed_attn_requant;
     options.expert_swaps = expert_swaps;
+    options.enable_paged_experts = enable_paged_experts;
+    options.paged_experts_slots = paged_experts_slots;
+    options.paged_experts_precopy = !no_paged_experts_precopy;
+    options.paged_experts_max_precopy = paged_experts_max_precopy;
+    options.paged_experts_precopy_margin = float(paged_experts_precopy_margin);
+    options.expert_warm_atlas = expert_warm_atlas;
+    options.expert_warm_domain = expert_warm_domain;
     options.strict_dense = strict_dense;
     auto gen = ingine::model::make_generator(options);
     const double load_s = std::chrono::duration<double>(Clock::now() - t0).count();

@@ -332,37 +332,68 @@ void Decoder::decode(Buffers& b, const std::int64_t* pos, bool history, cudaStre
     const moe::Format fmt13 = static_cast<moe::Format>(static_cast<int>(ex.w13_fmt));
     const moe::Format fmt2 = static_cast<moe::Format>(static_cast<int>(ex.w2_fmt));
     const bool exl13 = is_exl3(ex.w13_fmt), exl2 = is_exl3(ex.w2_fmt);
-    moe::ExpertPtrs eptrs{};
-    const moe::ExpertPtrs* eptrs_p = nullptr;
-    const bool moe_pdl = pdl && !(w.expert_cache && w.expert_cache->needs_host_dispatch());
-    auto launch_moe = [&](int tok_off, int tok_m) {
-      const int* idx_p = static_cast<const int*>(b.idx.data) + std::size_t(tok_off) * TOP_K;
-      const ActT* xm_p = bf16m(b.xm) + std::size_t(tok_off) * H;
-      ActT* act_p = bf16m(b.act) + std::size_t(tok_off) * TOP_K * INTER;
-      const float* wts_p = f32p(b.wts) + std::size_t(tok_off) * TOP_K;
-      float* y2_p = f32m(b.y2) + std::size_t(tok_off) * H;
-      float* hist_p = history ? f32m(b.hist_mlp) + (std::size_t(v) * m + std::size_t(tok_off)) * H : nullptr;
-      moe::moe_up(xm_p, tok_m, idx_p, ex.w13.data, exl13 ? ex.w13_rin.data : ex.w13_scale.data,
-                  exl13 ? nullptr : f32p(ex.w13_factor), fmt13, act_p, moe_pdl, stream, ex.w13_rout.data, eptrs_p,
-                  moe_down_ws_.p);
-      if (hooks) {
-        moe::apply_expert_hooks_decode(act_p, idx_p, tok_m, &hooks->expert[v], pos, stream, tok_off);
-        moe::moe_down(act_p, tok_m, idx_p, wts_p, ex.w2.data, exl2 ? ex.w2_rin.data : ex.w2_scale.data,
-                      exl2 ? nullptr : f32p(ex.w2_factor), fmt2, f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_p, hist_p,
-                      false, stream, ex.w2_rout.data, static_cast<ActT*>(moe_down_ws_.p), eptrs_p);
-      } else {
-        // with PDL, moe_down prefetches weights before waiting: valid because moe_up always precedes it
-        moe::moe_down(act_p, tok_m, idx_p, wts_p, ex.w2.data, exl2 ? ex.w2_rin.data : ex.w2_scale.data,
-                      exl2 ? nullptr : f32p(ex.w2_factor), fmt2, f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_p, hist_p,
-                      moe_pdl, stream, ex.w2_rout.data, static_cast<ActT*>(moe_down_ws_.p), eptrs_p);
+    if (w.paged_experts) {
+      if (v > 0) w.paged_experts->join_precopy(v - 1, stream);
+      const PagedExpertCache::LayerSlotView sv = w.paged_experts->decode_slot_view(l);
+      const int slice_max = w.paged_experts->max_decode_slice_tokens();
+      const int next_l = (v + 1 < plan.num_visits) ? plan.visits[std::size_t(v + 1)].layer : -1;
+      for (int tok_off = 0; tok_off < m; tok_off += slice_max) {
+        const int tok_m = std::min(slice_max, m - tok_off);
+        const int* orig_idx_p = static_cast<const int*>(b.idx.data) + std::size_t(tok_off) * TOP_K;
+        const int* slot_idx_p = w.paged_experts->prepare_decode_slice(l, orig_idx_p, tok_m, stream);
+        if (tok_off + tok_m >= m && next_l >= 0 && next_l != l) {
+          const Layer& next_layer = w.layers[std::size_t(next_l)];
+          w.paged_experts->launch_next_precopy(v, next_l, bf16m(b.xm),
+                                               static_cast<const ActT*>(next_layer.router_bf16.data),
+                                               f32p(next_layer.router_bias), stream);
+        }
+        const ActT* xm_p = bf16m(b.xm) + std::size_t(tok_off) * H;
+        ActT* act_p = bf16m(b.act) + std::size_t(tok_off) * TOP_K * INTER;
+        const float* wts_p = f32p(b.wts) + std::size_t(tok_off) * TOP_K;
+        float* y2_p = f32m(b.y2) + std::size_t(tok_off) * H;
+        float* hist_p = history ? f32m(b.hist_mlp) + (std::size_t(v) * m + std::size_t(tok_off)) * H : nullptr;
+        moe::moe_up(xm_p, tok_m, slot_idx_p, sv.w13, sv.w13_scale, exl13 ? nullptr : sv.w13_factor, fmt13, act_p,
+                    false, stream, sv.w13_rout, nullptr, moe_down_ws_.p);
+        if (hooks) {
+          moe::apply_expert_hooks_decode(act_p, orig_idx_p, tok_m, &hooks->expert[v], pos, stream, tok_off);
+        }
+        moe::moe_down(act_p, tok_m, slot_idx_p, wts_p, sv.w2, sv.w2_scale, exl2 ? nullptr : sv.w2_factor, fmt2,
+                      f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_p, hist_p, false, stream, sv.w2_rout,
+                      static_cast<ActT*>(moe_down_ws_.p), nullptr);
       }
-    };
-    if (w.expert_cache) {
-      eptrs = w.expert_cache->layer_ptrs(l);
-      eptrs_p = &eptrs;
-      w.expert_cache->run_decode_layer(l, static_cast<const int*>(b.idx.data), m, stream, launch_moe);
     } else {
-      launch_moe(0, m);
+      moe::ExpertPtrs eptrs{};
+      const moe::ExpertPtrs* eptrs_p = nullptr;
+      const bool moe_pdl = pdl && !(w.expert_cache && w.expert_cache->needs_host_dispatch());
+      auto launch_moe = [&](int tok_off, int tok_m) {
+        const int* idx_p = static_cast<const int*>(b.idx.data) + std::size_t(tok_off) * TOP_K;
+        const ActT* xm_p = bf16m(b.xm) + std::size_t(tok_off) * H;
+        ActT* act_p = bf16m(b.act) + std::size_t(tok_off) * TOP_K * INTER;
+        const float* wts_p = f32p(b.wts) + std::size_t(tok_off) * TOP_K;
+        float* y2_p = f32m(b.y2) + std::size_t(tok_off) * H;
+        float* hist_p = history ? f32m(b.hist_mlp) + (std::size_t(v) * m + std::size_t(tok_off)) * H : nullptr;
+        moe::moe_up(xm_p, tok_m, idx_p, ex.w13.data, exl13 ? ex.w13_rin.data : ex.w13_scale.data,
+                    exl13 ? nullptr : f32p(ex.w13_factor), fmt13, act_p, moe_pdl, stream, ex.w13_rout.data, eptrs_p,
+                    moe_down_ws_.p);
+        if (hooks) {
+          moe::apply_expert_hooks_decode(act_p, idx_p, tok_m, &hooks->expert[v], pos, stream, tok_off);
+          moe::moe_down(act_p, tok_m, idx_p, wts_p, ex.w2.data, exl2 ? ex.w2_rin.data : ex.w2_scale.data,
+                        exl2 ? nullptr : f32p(ex.w2_factor), fmt2, f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_p, hist_p,
+                        false, stream, ex.w2_rout.data, static_cast<ActT*>(moe_down_ws_.p), eptrs_p);
+        } else {
+          // with PDL, moe_down prefetches weights before waiting: valid because moe_up always precedes it
+          moe::moe_down(act_p, tok_m, idx_p, wts_p, ex.w2.data, exl2 ? ex.w2_rin.data : ex.w2_scale.data,
+                        exl2 ? nullptr : f32p(ex.w2_factor), fmt2, f32p(layer.mlp_conv), st.conv_mlp_at(v), y2_p, hist_p,
+                        moe_pdl, stream, ex.w2_rout.data, static_cast<ActT*>(moe_down_ws_.p), eptrs_p);
+        }
+      };
+      if (w.expert_cache) {
+        eptrs = w.expert_cache->layer_ptrs(l);
+        eptrs_p = &eptrs;
+        w.expert_cache->run_decode_layer(l, static_cast<const int*>(b.idx.data), m, stream, launch_moe);
+      } else {
+        launch_moe(0, m);
+      }
     }
     if (hooks) dense::residual_steer(f32m(b.y2), m, &hooks->steer_mlp[v], stream);
     prev_v = v;

@@ -284,6 +284,21 @@ struct RuntimeOptions {
   std::string offload_mode = "auto";
   std::filesystem::path expert_ranking;     // optional JSON per-layer [24][128] homology/frequency scores
   std::filesystem::path dump_router_stats;  // optional JSON output path for observed [24][128] router hits
+  // GPU-side Paged Experts + Next-Layer Predicted Pre-Copy + Paper 2 Domain-Warm Residency (#815; default OFF):
+  //   enable_paged_experts:       K GPU resident slots/layer + pinned UVA host store; 100% CUDA-graph capturable.
+  //   paged_experts_slots:        resident GPU slots K per layer (0 = auto from VRAM cap or 64; valid 8..128).
+  //   paged_experts_precopy:      overlap next-layer predicted experts on side stream (default true when paged).
+  //   paged_experts_max_precopy:  max predicted misses pre-copied per layer (default 1: fits 1-layer compute window).
+  //   paged_experts_precopy_margin: minimum score margin above top-(k+1) for pre-copy (default 0.05).
+  //   expert_warm_atlas:          optional Paper 2 expert_cleave_atlas.json (or [24][128] scores) for warm slot seed.
+  //   expert_warm_domain:         domain energy ranking key in warm atlas (cm|prose|all|orth_cm|orth_prose).
+  bool enable_paged_experts = false;
+  int paged_experts_slots = 0;
+  bool paged_experts_precopy = true;
+  int paged_experts_max_precopy = 1;
+  float paged_experts_precopy_margin = 0.05f;
+  std::filesystem::path expert_warm_atlas;
+  std::string expert_warm_domain = "cm";
   // 3-tier paged Q4_0 full-attention KV cache (for 1M context on <= 12 GB and <= 6 GB GPUs):
   //   kv_paged / kv_vram_mb > 0: keeps hot 4096-token KV pages in VRAM, overflows warm pages to lazy
   //   pinned UVA HostRegion slabs (<= kv_ram_mb), and spills cold pages to a crash-safe NVMe SwapFile.

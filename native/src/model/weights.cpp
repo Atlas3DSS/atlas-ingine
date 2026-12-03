@@ -557,6 +557,9 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
     if (offload.expert_swaps > 0) {
       throw std::invalid_argument("--expert-swaps is not supported with GGUF models (offload unavailable)");
     }
+    if (offload.enable_paged_experts) {
+      throw std::invalid_argument("--enable-paged-experts is not supported with GGUF models");
+    }
     return load_weights_gguf(model_dir, stream, 0, 1);
   }
   const auto cfg_sha = sha256_file_or_zero(model_dir / "config.json");
@@ -575,10 +578,11 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
   w.storage.reserve(4096);
   Loader ld(m, up, stream, w.storage);
   const int H = HIDDEN;
-  const bool tiered = offload.vram_mb > 0;
+  const bool paged = offload.enable_paged_experts;
+  const bool tiered = !paged && (offload.vram_mb > 0);
   std::array<std::vector<float>, LAYERS> router_biases;
   for (int l = 0; l < LAYERS; ++l) {
-    w.layers.push_back(load_layer_into(ld, l, efs[l], dense_fp8, !tiered, &router_biases[l], offload.loop_bf16,
+    w.layers.push_back(load_layer_into(ld, l, efs[l], dense_fp8, !(tiered || paged), &router_biases[l], offload.loop_bf16,
                                        offload.attn_requant));
     w.dense_fp8 = w.dense_fp8 || w.layers.back().wproj.fp8() || w.layers.back().wo.fp8();
   }
@@ -648,7 +652,7 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
     }
   }
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  if (tiered) {
+  if (tiered || paged) {
     std::size_t non_expert_bytes = 0;
     for (const auto& b : w.storage) non_expert_bytes += b.bytes;
     // Estimate post-load fixed VRAM (KV cache + prefiller scratch + checkpoint + runtime/cuBLAS headroom)
@@ -692,17 +696,44 @@ Weights load_weights(const fs::path& model_dir, bool dense_fp8, cudaStream_t str
     const std::size_t runtime_headroom = std::size_t(384) << 20;
     const std::size_t fixed_bytes =
         non_expert_bytes + kv_ring_bytes + kv_full_bytes + checkpoint_bytes + prefill_bytes + spec_bytes + runtime_headroom;
-    const std::size_t total_budget = std::size_t(offload.vram_mb) << 20;
+    const std::size_t total_budget = offload.vram_mb > 0 ? (std::size_t(offload.vram_mb) << 20) : std::size_t(0);
     const std::size_t expert_vram_budget =
-        total_budget > fixed_bytes ? (total_budget - fixed_bytes) : (std::size_t(256) << 20);
-    const std::size_t warm_ram_budget =
-        offload.ram_mb > 512 ? (std::size_t(offload.ram_mb - 256) << 20) : std::size_t(0);
-    w.expert_cache = ExpertCache::create(model_dir, w.expert_formats, w.w2_expert_formats, router_biases,
-                                         expert_vram_budget, warm_ram_budget, offload, stream);
+        (total_budget > 0) ? (total_budget > fixed_bytes ? (total_budget - fixed_bytes) : (std::size_t(256) << 20))
+                           : std::size_t(0);
+    if (paged) {
+      PagedExpertsConfig pcfg;
+      pcfg.enabled = true;
+      pcfg.slots_per_layer = offload.paged_experts_slots;
+      pcfg.precopy = offload.paged_experts_precopy;
+      pcfg.precopy_max_copies = offload.paged_experts_max_precopy;
+      pcfg.precopy_margin = offload.paged_experts_precopy_margin;
+      pcfg.warm_atlas = offload.expert_warm_atlas;
+      pcfg.warm_domain = offload.expert_warm_domain;
+      pcfg.vram_mb = offload.vram_mb;
+      pcfg.max_ctx = offload.max_ctx;
+      pcfg.prefill_chunk = offload.prefill_chunk;
+      pcfg.loop_passes = offload.loop_passes;
+      pcfg.kv_fp8 = offload.kv_fp8;
+      pcfg.kv_q4 = offload.kv_q4;
+      pcfg.kv_last_full = offload.kv_last_full;
+      pcfg.spec = offload.spec;
+      std::array<const float*, LAYERS> d_w13_fac{}, d_w2_fac{};
+      for (int l = 0; l < LAYERS; ++l) {
+        d_w13_fac[std::size_t(l)] = static_cast<const float*>(w.layers[std::size_t(l)].experts.w13_factor.data);
+        d_w2_fac[std::size_t(l)] = static_cast<const float*>(w.layers[std::size_t(l)].experts.w2_factor.data);
+      }
+      w.paged_experts = PagedExpertCache::create(model_dir, w.expert_formats, w.w2_expert_formats, router_biases,
+                                                 d_w13_fac, d_w2_fac, expert_vram_budget, pcfg, stream);
+    } else {
+      const std::size_t warm_ram_budget =
+          offload.ram_mb > 512 ? (std::size_t(offload.ram_mb - 256) << 20) : std::size_t(0);
+      w.expert_cache = ExpertCache::create(model_dir, w.expert_formats, w.w2_expert_formats, router_biases,
+                                           expert_vram_budget, warm_ram_budget, offload, stream);
+    }
   }
   // Bind verified producer identity strictly to the exact bytes consumed into GPU memory (zero post-load file re-reads).
-  // Tiered offload streams cold experts from disk on demand, so leave its upfront content identity unverified.
-  if (!tiered && !ld.content_changed() && !ld.tensor_shas().empty()) {
+  // Tiered offload / paged experts stream experts from host/disk on demand, so leave upfront content identity unverified.
+  if (!tiered && !paged && !ld.content_changed() && !ld.tensor_shas().empty()) {
     w.content_sha256 = compute_consumed_weights_sha256(cfg_sha, quant_sha, ld.tensor_shas());
   }
   return w;

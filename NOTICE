@@ -173,3 +173,11 @@ Modifications by Atlas3DSS:
   * Khronos Vulkan Headers and Shader Compiler (`glslc` / shaderc,
     Apache License 2.0): build-time SPIR-V shader compilation and Vulkan
     dynamic loader definitions (`VK_NO_PROTOTYPES`).
+- GPU-side Paged Experts and Next-Layer Predicted Pre-Copy
+  (`src/kernels/moe/paged_experts.{h,cu}`, `src/model/paged_expert_policy.h`,
+  `src/model/paged_expert_cache.{h,cpp}`):
+  * GPU-side LRU residency decision, direct-read UVA multi-tensor gather, and
+    narrow-grid overlapped next-layer predicted pre-copy design inspired by and
+    attributed to SGLang Paged Experts (Jan Schalkamp, Xiaoyu Zhang & SGLang
+    Team, Dec 2, 2026; https://www.lmsys.org/blog/2026-12-02-paged-experts/ and
+    https://github.com/sgl-project/sglang/pull/51279, Apache License 2.0).

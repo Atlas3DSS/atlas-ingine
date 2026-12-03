@@ -1239,8 +1239,8 @@ class BatchGenerator final : public Generator {
       throw std::invalid_argument("--loop-passes != 3 currently requires --max-batch 1");
     if (options.kv_q4 || options.kv_paged || options.kv_vram_mb > 0)
       throw std::invalid_argument("continuous batching (--max-batch > 1) supports BF16 or --kv-fp8 KV cache (not --kv-q4/--kv-paged)");
-    if (options.offload_vram_mb > 0)
-      throw std::invalid_argument("continuous batching (--max-batch > 1) requires resident weights (not --offload-vram-mb/--atlas-6g)");
+    if (options.offload_vram_mb > 0 || options.enable_paged_experts)
+      throw std::invalid_argument("continuous batching (--max-batch > 1) requires resident weights (not --offload-vram-mb/--atlas-6g/--enable-paged-experts)");
     if (options.vram_limit_mb > 0 && is_gguf_model(options.model_dir))
       throw std::invalid_argument(
           "BatchGenerator: --vram-limit-mb is not supported for GGUF models (leave --vram-limit-mb 0)");
@@ -1286,8 +1286,8 @@ class BatchGenerator final : public Generator {
       throw std::invalid_argument("--loop-passes != 3 currently requires --max-batch 1");
     if (options.kv_q4 || options.kv_paged || options.kv_vram_mb > 0)
       throw std::invalid_argument("continuous batching (--max-batch > 1) supports BF16 or --kv-fp8 KV cache (not --kv-q4/--kv-paged)");
-    if (options.offload_vram_mb > 0)
-      throw std::invalid_argument("continuous batching (--max-batch > 1) requires resident weights (not --offload-vram-mb/--atlas-6g)");
+    if (options.offload_vram_mb > 0 || options.enable_paged_experts)
+      throw std::invalid_argument("continuous batching (--max-batch > 1) requires resident weights (not --offload-vram-mb/--atlas-6g/--enable-paged-experts)");
     if (options.vram_limit_mb > 0) {
       bool is_gguf = is_gguf_model(options.model_dir);
       for (const Layer& layer : weights_.layers) {
@@ -2515,7 +2515,7 @@ class BatchGenerator final : public Generator {
       bool any_exl3_w13 = false;
       for (int l = 0; l < LAYERS; ++l) any_exl3_w13 |= is_exl3(weights_.expert_formats[l]);
       const bool dense_wscratch = weights_.dense_fp8 || weights_.attn_q5_k || weights_.dense_q8;
-      const bool expert_cache = weights_.expert_cache != nullptr;
+      const bool expert_cache = (weights_.expert_cache != nullptr) || (weights_.paged_experts != nullptr);
       const int split_max = prefill_attn_split_max_for_env(expert_cache, prefill_chunk_);
       const std::size_t est_prefill = estimate_prefiller_peak_bytes(
           prefill_chunk_, UNPADDED_VOCAB, options_.max_batch, dense_wscratch, any_exl3_w13, expert_cache, split_max);
