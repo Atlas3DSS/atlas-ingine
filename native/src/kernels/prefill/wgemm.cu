@@ -23,6 +23,7 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace ingine::kernels::prefill {
 namespace {
@@ -279,7 +280,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   for (int j = 0; j < C::AS_STG - 1; ++j) issue(j);
 
   const int c = lane & 3;
-  const float factor = FMT != FMT_MXFP8 ? __ldg(g.factors + e) : 1.f;
+  const float factor = (FMT != FMT_MXFP8 && !is_gguf_fmt(FMT)) ? __ldg(g.factors + e) : 1.f;
   const int mact = min((n + 15) / 16, TM / 16);  // active m16 row blocks (same for every warp)
 #if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA))
   float acc[TM / 16][2][4];
@@ -291,6 +292,14 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 
   // B fragments of step ks (k16 group kk) decoded from the staged codes of its weight chunk
   auto scales_of = [&](int ks, float (&sc)[2][4]) {
+    if constexpr (is_gguf_fmt(FMT)) {
+      (void)ks;
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) sc[nt][k] = 0.f;
+      return;
+    }
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       const int row = warp * 16 + nt * 8 + (lane >> 2);
@@ -325,6 +334,30 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
         b[kk][nt][0] = pack_bf16x2(__fmul_rn(__fmul_rn(f0.x, s), factor), __fmul_rn(__fmul_rn(f0.y, s), factor));
         b[kk][nt][1] = pack_bf16x2(__fmul_rn(__fmul_rn(f1.x, s), factor), __fmul_rn(__fmul_rn(f1.y, s), factor));
+      } else if constexpr (is_gguf_fmt(FMT)) {
+        (void)s;
+        constexpr int SB = FMT == FMT_GQ5 ? 24 : 8;
+        const int grp = kk >> 1, base = (kk & 1) * 16;
+        const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
+        const uint32_t b0 = (wd.x >> (8 * c)) & 0xffu, b1 = (wd.y >> (8 * c)) & 0xffu;
+        const uint2* sp = reinterpret_cast<const uint2*>(scale_tile + int64_t(row) * C::SCALE_ROW + ks * SB);
+        const uint2 s0 = __ldg(sp);
+        if constexpr (FMT == FMT_GQ5) {
+          const uint2 s1 = __ldg(sp + 1), s2 = __ldg(sp + 2);
+          const float gsc = __uint_as_float(grp ? s1.y : s0.x);
+          const float gmn = __uint_as_float(grp ? s2.x : s0.y);
+          const uint32_t hb = grp ? s2.y : s1.x;
+          const uint32_t a0 = (b0 & 15u) | (((hb >> (base + 2 * c)) & 1u) << 4);
+          const uint32_t a1 = (b0 >> 4) | (((hb >> (base + 2 * c + 1)) & 1u) << 4);
+          const uint32_t a2 = (b1 & 15u) | (((hb >> (base + 8 + 2 * c)) & 1u) << 4);
+          const uint32_t a3 = (b1 >> 4) | (((hb >> (base + 8 + 2 * c + 1)) & 1u) << 4);
+          b[kk][nt][0] = pack_bf16x2(__fadd_rn(__fmul_rn(gsc, float(a0)), gmn), __fadd_rn(__fmul_rn(gsc, float(a1)), gmn));
+          b[kk][nt][1] = pack_bf16x2(__fadd_rn(__fmul_rn(gsc, float(a2)), gmn), __fadd_rn(__fmul_rn(gsc, float(a3)), gmn));
+        } else {
+          const float gsc = __uint_as_float(grp ? s0.y : s0.x);
+          b[kk][nt][0] = pack_bf16x2(__fmul_rn(gsc, lut[b0 & 15u]), __fmul_rn(gsc, lut[b0 >> 4]));
+          b[kk][nt][1] = pack_bf16x2(__fmul_rn(gsc, lut[b1 & 15u]), __fmul_rn(gsc, lut[b1 >> 4]));
+        }
       } else if constexpr (FMT == FMT_MXFP8) {
         const uint4 q = *reinterpret_cast<const uint4*>(ws + row * C::WSTRIDE + kc);
         const uint32_t w0 = (c >> 1) ? q.y : q.x, w1 = (c >> 1) ? q.w : q.z;
@@ -1343,11 +1376,10 @@ void moe_gate_up(const MoeExperts& e, const ActT* x, int T, const MoeWork& w, Ac
   if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
-#if INGINE_ACT_FP16
+  else if (e.fmt == FMT_ATLAS3) launch_rows<FMT_ATLAS3, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
-#endif
-  else launch_rows<FMT_ATLAS3, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
+  else throw std::invalid_argument("prefill moe_gate_up: unsupported expert format " + std::to_string(e.fmt));
 }
 
 void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, ActT* down,
@@ -1383,11 +1415,10 @@ void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, Act
   if (w2_fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
-#if INGINE_ACT_FP16
+  else if (w2_fmt == FMT_ATLAS3) launch_rows<FMT_ATLAS3, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
-#endif
-  else launch_rows<FMT_ATLAS3, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
+  else throw std::invalid_argument("prefill moe_down: unsupported expert format " + std::to_string(w2_fmt));
 }
 
 }  // namespace ingine::kernels::prefill

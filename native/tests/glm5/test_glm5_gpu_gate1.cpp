@@ -724,7 +724,7 @@ nlohmann::ordered_json run_suite1_units(Glm5SuiteRunState* state = nullptr) {
 }
 
 nlohmann::ordered_json run_suite2_synth(const std::filesystem::path& maya_dir, const Glm5Gate1Thresholds& thr,
-                                        Glm5SuiteRunState* state = nullptr) {
+                                        bool require_synth, Glm5SuiteRunState* state = nullptr) {
   const int failures_before = g_failures;
   const std::filesystem::path gguf_path = maya_dir / "data" / "glm5-synth.gguf";
   const std::filesystem::path dumps8_dir = maya_dir / "data" / "glm5-synth-dumps";
@@ -750,7 +750,12 @@ nlohmann::ordered_json run_suite2_synth(const std::filesystem::path& maya_dir, c
     }
   }
   if (!missing.empty()) {
-    check(false, "required glm5-synth fixture or oracle dump missing: " + missing.string());
+    if (require_synth) {
+      check(false, "required glm5-synth fixture or oracle dump missing: " + missing.string());
+    } else {
+      std::printf("glm5_gpu_gate1: skip suite2_synth (missing fixture: %s; set INGINE_GLM5_MAYA_DIR or GLM5_MAYA_DIR)\n",
+                  missing.c_str());
+    }
     if (state != nullptr) {
       state->ran = false;
       state->skipped = true;
@@ -758,7 +763,7 @@ nlohmann::ordered_json run_suite2_synth(const std::filesystem::path& maya_dir, c
     }
     return nlohmann::ordered_json{
         {"skipped", true},
-        {"required", true},
+        {"required", require_synth},
         {"passed", false},
         {"failures", g_failures - failures_before},
         {"reason", "missing required glm5-synth.gguf or oracle dumps: " + missing.string()},
@@ -1120,18 +1125,25 @@ int main(int argc, char** argv) {
   install_signal_handlers();
 
   std::filesystem::path maya_dir = ingine::test::home_path("dev_genius/engines/atlas-v6-refs/project-maya");
-  if (const char* env = std::getenv("GLM5_MAYA_DIR"); env != nullptr && *env) maya_dir = env;
+  if (const char* env = std::getenv("INGINE_GLM5_MAYA_DIR"); env != nullptr && *env) {
+    maya_dir = env;
+  } else if (const char* env2 = std::getenv("GLM5_MAYA_DIR"); env2 != nullptr && *env2) {
+    maya_dir = env2;
+  }
   std::filesystem::path big_gguf;
+  if (const char* env = std::getenv("INGINE_GLM5_BIG_GGUF"); env != nullptr && *env) big_gguf = env;
   std::filesystem::path oracle_route_trace_manifest;
   std::string expected_oracle_trace_sha256;
   std::filesystem::path json_out;
   bool require_gpu = false;
   bool require_big = false;
+  bool explicit_maya_dir = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--maya-dir" && i + 1 < argc) {
       maya_dir = argv[++i];
+      explicit_maya_dir = true;
     } else if (arg == "--big-gguf" && i + 1 < argc) {
       big_gguf = argv[++i];
     } else if (arg == "--oracle-route-trace" && i + 1 < argc) {
@@ -1181,7 +1193,7 @@ int main(int argc, char** argv) {
   try {
     suite1 = run_suite1_units(&s1_state);
     if (g_stop_signal != 0) throw std::runtime_error("interrupted by signal");
-    suite2 = run_suite2_synth(maya_dir, thr, &s2_state);
+    suite2 = run_suite2_synth(maya_dir, thr, qualification_mode || explicit_maya_dir, &s2_state);
     if (g_stop_signal != 0) throw std::runtime_error("interrupted by signal");
     suite3 = run_suite3_big(maya_dir, big_gguf, oracle_route_trace_manifest, expected_oracle_trace_sha256,
                             qualification_mode, thr, &s3_state);
@@ -1192,7 +1204,9 @@ int main(int argc, char** argv) {
 
   const Glm5Gate1QualificationSummary qual =
       evaluate_gate1_qualification(s1_state, s2_state, s3_state, g_failures, static_cast<int>(g_stop_signal));
-  const bool partial_ok = !qualification_mode && g_failures == 0 && g_stop_signal == 0 && s3_state.skipped;
+  const bool partial_ok =
+      !qualification_mode && !explicit_maya_dir && g_failures == 0 && g_stop_signal == 0 &&
+      (s2_state.skipped || s3_state.skipped);
   const std::string status = qual.qualified ? "passed" : (partial_ok ? "incomplete_missing_suite3_big" : "failed");
 
   if (!json_out.empty()) {

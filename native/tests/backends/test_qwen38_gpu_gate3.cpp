@@ -291,12 +291,19 @@ int main_impl(int argc, char** argv) {
   std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
   std::string q27_dir = ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
+  if (const char* env = std::getenv("INGINE_QWEN38_MODEL_DIR"); env != nullptr && *env != '\0') {
+    q27_dir = env;
+  } else if (const char* env2 = std::getenv("INGINE_QWEN38_27B_DIR"); env2 != nullptr && *env2 != '\0') {
+    q27_dir = env2;
+  }
   std::string ref_dir = "/mnt/storage/flare/release-references";
+  if (const char* env = std::getenv("INGINE_QWEN38_REF_DIR"); env != nullptr && *env != '\0') ref_dir = env;
   std::string json_out;
   int prefill_chunk = 256;
   int max_ctx = 2048;
   bool verify_pins = true;
   bool diagnostic_mode = false;
+  bool explicit_cli = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -306,12 +313,14 @@ int main_impl(int argc, char** argv) {
         return 2;
       }
       q27_dir = argv[++i];
+      explicit_cli = true;
     } else if (a == "--ref-dir") {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "missing argument for --ref-dir\n");
         return 2;
       }
       ref_dir = argv[++i];
+      explicit_cli = true;
     } else if (a == "--prefill-chunk") {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "missing argument for --prefill-chunk\n");
@@ -336,14 +345,17 @@ int main_impl(int argc, char** argv) {
       verify_pins = true;
     } else if (a == "--no-verify-pins") {
       verify_pins = false;
+      explicit_cli = true;
     } else if (a == "--diagnostic") {
       diagnostic_mode = true;
+      explicit_cli = true;
     } else if (a == "--json-out") {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "missing argument for --json-out\n");
         return 2;
       }
       json_out = argv[++i];
+      explicit_cli = true;
     } else {
       std::fprintf(stderr, "unknown option: %s\n", a.c_str());
       return 2;
@@ -366,6 +378,20 @@ int main_impl(int argc, char** argv) {
   if (dev_err != cudaSuccess || dev_count <= 0) {
     std::fprintf(stderr, "qwen38_gpu_gate3: no CUDA device found, skipping (rc=77)\n");
     return 77;
+  }
+
+  if (!explicit_cli) {
+    if (!std::filesystem::is_directory(q27_dir)) {
+      std::printf("skip: Qwen3.8-27B-NVFP4 checkpoint absent at %s (set INGINE_QWEN38_MODEL_DIR)\n", q27_dir.c_str());
+      return 77;
+    }
+    const std::filesystem::path ref_root(ref_dir);
+    if (!std::filesystem::is_regular_file(ref_root / "reference.json") ||
+        !std::filesystem::is_regular_file(ref_root / "long-code-reference.json")) {
+      std::printf("skip: Qwen3.8 Gate 3 reference fixtures absent under %s (set INGINE_QWEN38_REF_DIR)\n",
+                  ref_dir.c_str());
+      return 77;
+    }
   }
 
   install_stop_signal_handlers();
