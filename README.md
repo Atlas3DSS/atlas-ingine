@@ -2,6 +2,36 @@
 
 `atlas-ingine` is a local C++/CUDA inference server (`ingine-serve`) with OpenAI-compatible (`/v1/chat/completions`) and Anthropic Messages-compatible (`/v1/messages`) endpoints, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0. It runs on your own NVIDIA GPU (`6 GB` to `268.6 GiB`, Pascal through Blackwell) with no cloud service or per-token fees.
 
+---
+
+## Qwen4-35B-A3B: Zero-Cleaved Consumer Quants, Verified Ledger & Information-Theoretic Verification
+
+> Only add a check when the mistakes it prevents cost more than the check itself, the good answers it throws away, and the energy spent running it. Shared blind spots cap out fast—pair cheap independent filters with real external ground truth, then stop before burnout.
+
+- **Zero-cleaved consumer GGUFs ([`Atlas3D/Qwen4-35B-A3B-GGUF`](https://huggingface.co/Atlas3D/Qwen4-35B-A3B-GGUF), Apache-2.0).** Four trunks with `256/256` experts alive, `0` `INT2` tensors, `Q8_0`/`F32` sensitive-layer guardrails, split host-resident `PLE` (`0 B` VRAM), and live `MTP-Q8_0`: `Atlas-Q4_K_M` (`21.58 GiB`, PPL `4.143`, `22.64 GiB` VRAM @ `49K`, live `MTP` @ `23.53 GiB`), `Atlas-IQ4_XS` (`19.27 GiB`, PPL `4.133`), `Atlas-Q3_K_M` (`17.57 GiB`, `<= 12 GB` fit `9.43 GiB`), and `Atlas-IQ3_M` (`16.31 GiB`, `10/10` facts, `1,963.6 pp / 30.4 tg` @ `16K`, `<= 12 GB` fit `9.61 GiB`), shipped with a zero-trust `verification/` bundle (`SHA256SUMS.txt`, raw GPU logs, cross-platform `verify_local_gguf.py`).
+- **Full unquantized FP8 on consumer GPUs ([`docs/QWEN4_QUICKSTART.md`](docs/QWEN4_QUICKSTART.md)).** Serves the full `56.03 GiB` FP8 checkpoint (`256/256` experts via Mode B LRU + host `mmap` `PLE`) in flat `1.80 GiB` host RSS: `12/12` needles through `119K`, `11.47 GiB` process VRAM on a capped `24 GB` `RTX 3090` (`sm_86`), and an honest `90 tok/s` PCIe FP8 prefill vs. `1,964 tok/s` resident GGUF.
+- **Closed-book invariance vs. external Verified Ledger.** On `AA-Omniscience` (`N=300` closed-book, stock `-72.67` Net Score / `98.5%` hallucination), uniform cached-KV invariance (`B1`, `p > 0.5`) stays positive across `20/20` fold seeds (`+1.00`, mean `+0.62`), while verbal Devil's-Advocate self-critique fails via sycophancy (`71–100%` false-flips). Attaching an external SQLite `Verified Ledger` (`N=60` non-conflated tool arm) lifts Net Score to `+68.33` (`60/60` empty abstain, `6/6` tamper fail-closed; `91.7%` live grounded readout `+66.7 pp`; `32/32` silent `INT4` caught).
+- **Lossless Paged-`PLE`, online energy & zero-axiom Lean 4.** A `256 MiB` NVMe LRU reclaims `18.82 GiB` host RAM at `0` `uint16` drift (the `"443"`/`"8443"` digit-trigram boundary routes canonical mutable numbers to SQLite `Verified Ledger`); online `B <= 32` probing cuts live NVML energy `-38%` to `-52%`; `13,801` raw (`9,049` complete) MoleculeNet wet-lab rows confirm free Stage-0 cuts cost `-25%..-65%` vs. Direct (`4/4`) while paid multi-stage wins only with low cross-modality correlation (`FreeSolv -64.8%`) and Stage-2 cost `<= 12%` (`12/16` red cells at `>= 40%`); formalized in zero-axiom, zero-`Classical.choice` Lean 4.36.0 (`leanchecker` verified).
+
+![Master four-rung information-theoretic Pareto summary across Qwen4-35B-A3B consumer quants, closed-book invariance vs. external Verified Ledger, MoleculeNet multi-stage proofreading economics, and zero-axiom Lean 4 formalization](docs/media/master_four_rung_info_pareto.png)
+
+![Qwen4-35B-A3B zero-cleaved consumer GGUF live GPU verification across Atlas-Q4_K_M, Atlas-IQ4_XS, Atlas-Q3_K_M, and Atlas-IQ3_M with split PLE, live MTP, VRAM budgets, and throughput](docs/media/qwen4_gguf_live_verification.png)
+
+*Scope: figures aggregate distinct cohorts—`AA-Omniscience` closed-book (`N=300`) vs. non-conflated external `Verified Ledger` tool arm (`N=60`), `9,049` complete (`13,801` raw) MoleculeNet wet-lab rows, and `12 GB` FP8 cap verification on a capped `24 GB` `RTX 3090` (`sm_86` ISA, wider bus than physical `RTX 3060`). Verification is strictly fail-closed on attested claims (`certifies_zero_unknowns = false`).*
+
+**Quick download & launch** ([all 4 GGUFs + verification bundle on Hugging Face](https://huggingface.co/Atlas3D/Qwen4-35B-A3B-GGUF) · [FP8 `ingine-serve` recipes & agent specs](docs/QWEN4_QUICKSTART.md)):
+
+```sh
+# 24 GB GPU flagship (swap "Atlas-Q4_K_M/*" -> "Atlas-IQ3_M/*" for 12 GB cards)
+hf download Atlas3D/Qwen4-35B-A3B-GGUF \
+  --include "Atlas-Q4_K_M/*" \
+  --include "PLE/Qwen4-35B-A3B-PLE-IQ4_NL.gguf" \
+  --include "verification/**" \
+  --local-dir ~/models/Atlas-Qwen4-GGUF
+```
+
+---
+
 - **Measured single-card serving & economics (`SemiAnalysis AgentX`, `4` sessions, Dec 2026 pricing).** On `Inkling-2-Mini` (`NVFP4`), `atlas-ingine` serves `166.10` output tok/s (`350.7` tok/s per session, `20,015` total tok/s, `0.458 tok/s/W`, `$2.24/1M` 50%-use break-even at Dec 2026 `$16,000` NVIDIA direct list) on `1× RTX PRO 6000` (`96 GB`) and `87.11` output tok/s (`$1.29/1M` break-even at `$4,000` NIB street) over a 1-hour valid run on `1× RTX 4090` (`24 GB`). On `Qwen3.8-27B` (`NVFP4`, PR `#124` on `main`), `atlas-ingine` completes a valid 60-request AgentX run at `329.3 W` (`0.042` vs. `vLLM 0.34.0` `0.040 tok/s/W`, `3.60 GiB` RSS / `8.25 GiB` cgroup), while trailing `vLLM 0.34.0` (`19.04`) and `SGLang 0.5.23` (`69.83`) on output tok/s (`13.72`).
 - **Ten years of NVIDIA silicon (`2016–2025`).** Measured from `Tesla P100` to `RTX PRO 6000` and rented `NVIDIA B300 SXM6 AC`, `6 GB` to `268.6 GiB`: `460.6 tok/s` single-request chat on `RTX PRO 6000`, `484.63` chat / `618.00` code on `RTX 5090` (`9 GB` pack), and `10.7–28.4 tok/s` on three `6 GB` cards (settings differ by row).
 - **Long context verified to `100M` tokens on one card.** On `main` (`965944c`), the evaluation harness read `104,857,600` tokens on `1× RTX 5090` (`32 GB`) with flat `19.44 GiB` VRAM and `899.13 GiB` of KV pages on NVMe (`704/704` CRC32C checksums intact, `0` failed), answering `24/24` planted-record questions at `100M` (`94/96` across `1M`, `10M`, `50M`, and `100M`; synthetic stream, `4 h 32 min` end to end). The HTTP server on `main` accepts up to `2,097,152` tokens.
