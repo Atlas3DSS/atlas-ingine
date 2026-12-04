@@ -38,6 +38,18 @@
 
 [Checkpoints (direct Hugging Face links)](README_AGENTS.md#checkpoints-direct-hugging-face-links). Unmerged development figures are labeled explicitly where quoted.
 
+### Per-backend `ingine-serve` flags and memory requirements
+
+`ingine-serve --engine --model-dir <dir>` auto-detects the model family from `--model-dir` and reports `backend` (e.g. `cuda`) and `selected_device_arch` (e.g. `sm_120`, `sm_90`, `sm_70`) on `/health` and `/v1/models`. Run `ingine-serve --help` for the full option list.
+
+| Backend | Supported key flags | Unsupported (rejected at startup) | Notes & memory requirements |
+|---|---|---|---|
+| **Inkling-2-Mini** (`inkling2`) | `--dense-fp8`, `--kv-fp8`, `--kv-q4`, `--kv-paged`, `--kv-cache-mode {per_pass,last_full}`, `--spec`, `--dflash2-dir`, `--max-batch`, `--offload-vram-mb`, `--atlas-6g`, `--enable-paged-experts`, `--loop-passes 1..8`, `--loopcd`, `--park-mb`, `--park-host-mb`, `--ablation`, `--persona-spec`, `--platos-key`, `--no-vision` | — | Elastic KV enabled up to `2M` tokens by default unless `--strict-dense`. |
+| **Qwen3.8-27B** (`qwen38-dense`) | `--max-ctx` (up to `262,144` dense BF16; up to `5,242,880` Thermal Q4 via `--kv-q4` or `--vram-max-tokens` / `--vram-target-tokens` / `--ram-q4-cap-gib` unless `--strict-dense`), `--dense-fp8` (auto-enabled on NVFP4; rejected on BF16), `--prefill-chunk`, `--max-batch 1..32`, `--park-mb`, `--park-host-mb`, `--no-prefix-cache`, `--platos-key` | `--spec`, `--dflash2-dir`, `--kv-fp8`, `--kv-paged` (without `--kv-vram-mb`), `--nvme-spill-file`, `--kv-cache-mode last_full`, `--offload-vram-mb`, `--atlas-6g`, `--max-kv-tokens`, `--loop-passes`, `--loopcd`, `--loop-bf16`, `--attn-requant`, `--expert-swaps`, `--enable-paged-experts`, `--ablation`, `--persona-spec`, `--refusal-map` | Start example: `--engine --model-dir <dir> --max-ctx 65536 --dense-fp8 --park-mb 0`. Pinned checkpoints verify SHA-256 manifests and log shard verification/upload progress during startup. |
+| **DeepSeek-V4.1-Flash** (`deepseek-v41-cuda`) | `--deep-pins-json` or `--deep-allow-unverified` (required), `--max-ctx` (default `8192`; Thermal KV up to `1,048,576` unless `--strict-dense`), `--prefill-chunk`, `--max-batch 1..16`, `--deep-host-ram-gb`, `--deep-vram-gb`, `--deep-kv-reserve-gb`, `--deep-lru-min-slots`, `--deep-tokenizer`, `--kv-q4`, `--vram-max-tokens`, `--vram-target-tokens`, `--ram-q4-cap-gib`, `--nvme-spill-file`, `--park-mb`, `--park-host-mb` | `--spec`, `--dflash2-dir`, `--kv-cache-mode last_full`, `--loop-passes`, `--loopcd`, `--ablation`, `--persona-spec` | Fails fast if neither `--deep-pins-json` nor `--deep-allow-unverified` is passed. `400 GB` NVFP4 checkpoints (`DeepSeek-V4.1-Flash-NVFP4`) use ~`287 GiB` host RSS + ~`141 GiB` VRAM at full host residency (`286.6 GiB` RSS measured on H200 — exceeds `256 GiB` RAM hosts); set `--deep-host-ram-gb` to cap host-resident experts. |
+| **GLM-5.3-Flash** (`glm5-cuda`) | `--deep-pins-json` or `--deep-allow-unverified` (required), `--max-ctx` (default `8192`), `--max-batch 1..32`, `--kv-fp8`, `--kv-q4`, `--strict-dense`, `--park-mb`, `--park-host-mb`, `--deep-host-ram-gb`, `--deep-vram-gb`, `--deep-kv-reserve-gb` | `--spec`, `--nvme-spill-file`, `--ablation`, `--persona-spec` | Fails fast if neither `--deep-pins-json` nor `--deep-allow-unverified` is passed. |
+| **Qwen3.8-Flash-Next 177B** (`qwen4exp`) | `--max-ctx` (default `8192`), `--prefill-chunk`, `--ple-cache-mb`, `--devices`, `--split-layer`, `--no-p2p`, `--pp-vram-cap-mb` | `--spec`, `--max-batch > 1`, `--kv-cache-mode last_full`, `--loopcd`, `--platos-key`, `--ablation`, `--persona-spec` | Host-only PLE shards stay in host RAM/mmap (`0 GB` VRAM). |
+
 ---
 
 ## External benchmarks, AgentX & single-card economics

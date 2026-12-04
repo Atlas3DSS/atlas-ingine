@@ -185,6 +185,8 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
 
   std::string model_id() const override;
   std::string model_family() const override { return "deepseek_v4"; }
+  std::string backend_name() const override { return backend_name_; }
+  std::string device_arch() const override { return device_arch_; }
   int max_model_len() const override;
   bool elastic_kv_enabled() const override;
   int dense_max_model_len() const override;
@@ -444,6 +446,8 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   ingine::model::BackendCapabilities capabilities_;
   ingine::model::BackendStateIdentity state_identity_;
   ingine::model::WorkerProfile worker_profile_;
+  std::string backend_name_;
+  std::string device_arch_;
 
   ingine::DeviceContext ctx_;
   DeepSeekTieredHostStore host_store_;
