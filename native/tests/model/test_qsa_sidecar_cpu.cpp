@@ -69,6 +69,24 @@ RawTensorSpec make_f32_tensor(const std::string& name, std::vector<std::int64_t>
   return t;
 }
 
+RawTensorSpec make_bf16_tensor(const std::string& name, std::vector<std::int64_t> shape,
+                               const std::vector<float>& vals) {
+  RawTensorSpec t;
+  t.name = name;
+  t.dtype = "BF16";
+  t.shape = std::move(shape);
+  t.bytes.resize(vals.size() * 2u);
+  for (std::size_t i = 0; i < vals.size(); ++i) {
+    std::uint32_t u = 0;
+    std::memcpy(&u, &vals[i], sizeof(u));
+    const std::uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    const std::uint16_t b = static_cast<std::uint16_t>(u >> 16);
+    std::memcpy(t.bytes.data() + i * 2u, &b, 2u);
+  }
+  return t;
+}
+
 void write_safetensors(const fs::path& path, const std::vector<RawTensorSpec>& tensors,
                        const std::map<std::string, std::string>& meta = {}) {
   nlohmann::json hdr = nlohmann::json::object();
@@ -630,6 +648,173 @@ void test_cut4_adversarial_lookalike_and_positive_control() {
   CHECK(std::binary_search(sel_ctrl.block_ids.begin(), sel_ctrl.block_ids.end(), decoy_blks.front()));
 }
 
+void test_qwen4_native_3deltas_cpu(const fs::path& tmp_dir) {
+  std::mt19937 rng(20261204u);
+  std::normal_distribution<float> dist(0.0f, 0.2f);
+  auto rand_vec = [&](int n) {
+    std::vector<float> v(static_cast<std::size_t>(n));
+    for (float& x : v) x = dist(rng);
+    return v;
+  };
+
+  constexpr int kHidden = 32;
+  constexpr int kHeads = 4;
+  constexpr int kHeadDim = 16;
+  constexpr int kRopeDim = 8;
+  constexpr int kBlockSize = 4;
+
+  // Delta 1: Fused index_qk_proj [5*D, H] + q_layernorm/k_layernorm in sharded HF checkpoint dir (BF16).
+  {
+    const fs::path ckpt_dir = tmp_dir / "qwen4_native_dir";
+    fs::create_directories(ckpt_dir);
+    {
+      std::ofstream cf(ckpt_dir / "config.json");
+      cf << R"({"model_type":"qwen4_moe","text_config":{"hidden_size":32,"head_dim":32,"indexer_n_heads":4,"indexer_head_dim":16,"indexer_compress_ratio":4,"partial_rotary_factor":0.25,"rms_norm_eps":1e-6}})";
+    }
+    const std::string p3 = "model.language_model.layers.3.self_attn.indexer.";
+    const std::string p7 = "model.language_model.layers.7.self_attn.indexer.";
+    const auto qk3 = rand_vec((kHeads + 1) * kHeadDim * kHidden);
+    const auto qn3 = rand_vec(kHeadDim);
+    const auto kn3 = rand_vec(kHeadDim);
+    const auto qk7 = rand_vec((kHeads + 1) * kHeadDim * kHidden);
+    const auto qn7 = rand_vec(kHeadDim);
+    const auto kn7 = rand_vec(kHeadDim);
+
+    write_safetensors(ckpt_dir / "model-00001-of-00002.safetensors",
+                      {
+                          make_bf16_tensor(p3 + "index_qk_proj.weight", {(kHeads + 1) * kHeadDim, kHidden}, qk3),
+                          make_bf16_tensor(p3 + "q_layernorm.weight", {kHeadDim}, qn3),
+                          make_bf16_tensor(p3 + "k_layernorm.weight", {kHeadDim}, kn3),
+                      });
+    write_safetensors(ckpt_dir / "model-00002-of-00002.safetensors",
+                      {
+                          make_bf16_tensor(p7 + "index_qk_proj.weight", {(kHeads + 1) * kHeadDim, kHidden}, qk7),
+                          make_bf16_tensor(p7 + "q_layernorm.weight", {kHeadDim}, qn7),
+                          make_bf16_tensor(p7 + "k_layernorm.weight", {kHeadDim}, kn7),
+                      });
+    {
+      nlohmann::json wm = {
+          {p3 + "index_qk_proj.weight", "model-00001-of-00002.safetensors"},
+          {p3 + "q_layernorm.weight", "model-00001-of-00002.safetensors"},
+          {p3 + "k_layernorm.weight", "model-00001-of-00002.safetensors"},
+          {p7 + "index_qk_proj.weight", "model-00002-of-00002.safetensors"},
+          {p7 + "q_layernorm.weight", "model-00002-of-00002.safetensors"},
+          {p7 + "k_layernorm.weight", "model-00002-of-00002.safetensors"},
+          {"model.language_model.embed_tokens.weight", "model-00001-of-00002.safetensors"},
+      };
+      std::ofstream idxf(ckpt_dir / "model.safetensors.index.json");
+      idxf << nlohmann::json{{"weight_map", wm}}.dump(2);
+    }
+
+    auto sc = ingine::QsaSidecar::load_from_checkpoint_dir(ckpt_dir, kHidden);
+    CHECK(sc->metadata().schema_variant == "qwen4_native_vlm_indexer");
+    CHECK(sc->metadata().num_heads == kHeads);
+    CHECK(sc->metadata().head_dim == kHeadDim);
+    CHECK(sc->metadata().rope_dim == kRopeDim);
+    CHECK(sc->metadata().block_size == kBlockSize);
+    CHECK(sc->metadata().skip_pre_pool_k_norm == true);
+    CHECK(sc->layer_indices() == (std::vector<int>{3, 7}));
+    const auto* l3 = sc->find_layer(3);
+    CHECK(l3 != nullptr && l3->skip_pre_pool_k_norm == true && l3->has_k_block_norm == true);
+    CHECK(l3->q_proj.size() == static_cast<std::size_t>(kHeads * kHeadDim * kHidden));
+    CHECK(l3->k_proj.size() == static_cast<std::size_t>(kHeadDim * kHidden));
+
+    // Verify BF16 slice accuracy against original qk3 (q=[0:4D], k=[4D:5D]).
+    for (std::size_t i = 0; i < l3->q_proj.size(); ++i) {
+      CHECK(std::fabs(l3->q_proj[i] - qk3[i]) < 2e-2f);
+    }
+    for (std::size_t i = 0; i < l3->k_proj.size(); ++i) {
+      CHECK(std::fabs(l3->k_proj[i] - qk3[l3->q_proj.size() + i]) < 2e-2f);
+    }
+
+    // Delta 2: Prove non-commutativity of skip_pre_pool_k_norm (raw average -> single k_layernorm vs double norm).
+    constexpr int kSeqLen = 64;
+    const int n_blks = kSeqLen / kBlockSize;
+    std::vector<float> hidden = rand_vec(kSeqLen * kHidden);
+    // Give token 0 of block 0 much larger magnitude than tokens 1..3 so pre-pool norm != post-pool norm!
+    for (int d = 0; d < kHidden; ++d) hidden[static_cast<std::size_t>(d)] *= 8.0f;
+
+    ingine::QsaLayerWeights l3_double = *l3;
+    l3_double.skip_pre_pool_k_norm = false;
+    l3_double.k_norm = l3->k_block_norm;
+
+    auto compute_scores = [&](const ingine::QsaLayerWeights& lw) {
+      std::vector<float> k_blks(static_cast<std::size_t>(n_blks * kHeadDim));
+      std::vector<float> k_tmp(static_cast<std::size_t>(kBlockSize * kHeadDim));
+      for (int b = 0; b < n_blks; ++b) {
+        for (int o = 0; o < kBlockSize; ++o) {
+          lw.project_k_cpu(hidden.data() + static_cast<std::size_t>(b * kBlockSize + o) * kHidden,
+                           k_tmp.data() + static_cast<std::size_t>(o * kHeadDim));
+        }
+        lw.pool_k_block_cpu(k_tmp.data(), kBlockSize, static_cast<std::int64_t>(b) * kBlockSize, 10000000.0f,
+                            k_blks.data() + static_cast<std::size_t>(b * kHeadDim));
+      }
+      std::vector<float> q_rot(static_cast<std::size_t>(kHeads * kHeadDim));
+      lw.project_q_cpu(hidden.data() + static_cast<std::size_t>(kSeqLen - 1) * kHidden, kSeqLen - 1, 10000000.0f,
+                       q_rot.data());
+      std::vector<float> sc_out(static_cast<std::size_t>(n_blks));
+      lw.score_blocks_cpu(q_rot.data(), k_blks.data(), n_blks, sc_out.data());
+      return sc_out;
+    };
+    const auto sc_native = compute_scores(*l3);
+    const auto sc_double = compute_scores(l3_double);
+    float max_diff = 0.0f;
+    for (int b = 0; b < n_blks; ++b) {
+      max_diff = std::max(max_diff, std::fabs(sc_native[static_cast<std::size_t>(b)] -
+                                              sc_double[static_cast<std::size_t>(b)]));
+    }
+    CHECK(max_diff > 1e-2f);  // Non-commuting norm order produces a real measurable divergence!
+  }
+
+  // Delta 1 fail-closed checks: mixing fused+split or k_layernorm+k_norm rejected.
+  {
+    const std::string p = "model.layers.0.self_attn.indexer.";
+    std::vector<RawTensorSpec> bad = {
+        make_f32_tensor(p + "index_qk_proj.weight", {(kHeads + 1) * kHeadDim, kHidden},
+                        rand_vec((kHeads + 1) * kHeadDim * kHidden)),
+        make_f32_tensor(p + "q_proj.weight", {kHeads * kHeadDim, kHidden}, rand_vec(kHeads * kHeadDim * kHidden)),
+        make_f32_tensor(p + "q_layernorm.weight", {kHeadDim}, rand_vec(kHeadDim)),
+        make_f32_tensor(p + "k_layernorm.weight", {kHeadDim}, rand_vec(kHeadDim)),
+    };
+    const fs::path bp = tmp_dir / "bad_mixed_fused.safetensors";
+    write_safetensors(bp, bad);
+    CHECK_THROWS(ingine::QsaSidecar::load(bp, kHidden));
+  }
+
+  // Delta 3: sink=0, local=0 pure causal top-(budget/4) + tail ONLY (matching select_compression_indices).
+  {
+    std::vector<float> scores(128);
+    for (int b = 0; b < 128; ++b) scores[static_cast<std::size_t>(b)] = static_cast<float>(b % 37) * 0.1f;
+    scores[7] = 99.0f;   // early block must be selected without any sink pinning
+    scores[0] = -10.0f;  // block 0 must NOT be forced when sink=0
+    scores[127] = -10.0f;  // last complete block must NOT be forced when local=0
+
+    // Divisible by 4 (kv_len=512, budget=128 -> exact 32 blocks = 128 tokens, NO trailing block).
+    const auto sel_div = ingine::select_qsa_pages_cpu(scores.data(), 128, 4, 512, 128,
+                                                      ingine::kQsaNativeSinkTokens, ingine::kQsaNativeLocalTokens);
+    CHECK(!sel_div.dense_fallback);
+    CHECK(sel_div.block_ids.size() == 32u);
+    CHECK(sel_div.attended_tokens == 128);
+    CHECK(std::binary_search(sel_div.block_ids.begin(), sel_div.block_ids.end(), 7));
+    CHECK(!std::binary_search(sel_div.block_ids.begin(), sel_div.block_ids.end(), 0));
+    CHECK(!std::binary_search(sel_div.block_ids.begin(), sel_div.block_ids.end(), 127));
+
+    // Non-divisible by 4 (kv_len=515, tail=3 -> 32 complete blocks + partial block 128 = 131 tokens).
+    const auto sel_tail = ingine::select_qsa_pages_cpu(scores.data(), 128, 4, 515, 128,
+                                                       ingine::kQsaNativeSinkTokens, ingine::kQsaNativeLocalTokens);
+    CHECK(!sel_tail.dense_fallback);
+    CHECK(sel_tail.block_ids.size() == 33u);
+    CHECK(sel_tail.block_ids.back() == 128);
+    CHECK(sel_tail.attended_tokens == 131);
+    CHECK(!std::binary_search(sel_tail.block_ids.begin(), sel_tail.block_ids.end(), 0));
+    CHECK(!std::binary_search(sel_tail.block_ids.begin(), sel_tail.block_ids.end(), 127));
+
+    // Default native ladder: 128 -> 512 -> 2048 -> dense.
+    const auto sched = ingine::QsaWidenSchedule::parse(ingine::kQsaDefaultWidenLadder);
+    CHECK(sched.rungs() == (std::vector<int>{128, 512, 2048, 0}));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -643,8 +828,9 @@ int main() {
   test_page_selection_and_toggle_off_parity();
   test_widen_on_fail_and_unverifiable_control();
   test_cut4_adversarial_lookalike_and_positive_control();
+  test_qwen4_native_3deltas_cpu(tmp_dir);
 
   fs::remove_all(tmp_dir, ec);
-  std::cout << "test_qsa_sidecar_cpu: ALL 5 SUITES PASS\n";
+  std::cout << "test_qsa_sidecar_cpu: ALL 6 SUITES PASS\n";
   return 0;
 }

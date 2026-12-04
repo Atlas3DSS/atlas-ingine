@@ -83,7 +83,9 @@ __device__ __forceinline__ float qsa_block_sum_128(float v) {
     if (lane == 0) sm[0] = out;
   }
   __syncthreads();
-  return sm[0];
+  const float res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ int qsa_block_sum_i32_256(int v) {
@@ -101,7 +103,9 @@ __device__ __forceinline__ int qsa_block_sum_i32_256(int v) {
     if (lane == 0) sm[0] = s;
   }
   __syncthreads();
-  return sm[0];
+  const int res = sm[0];
+  __syncthreads();
+  return res;
 }
 
 __device__ __forceinline__ int qsa_block_inclusive_scan_256(int v, int* total_out) {
@@ -126,13 +130,16 @@ __device__ __forceinline__ int qsa_block_inclusive_scan_256(int v, int* total_ou
     if (lane < 8) warp_totals[lane] = wt;
   }
   __syncthreads();
-  if (total_out) *total_out = warp_totals[7];
+  const int tot = warp_totals[7];
   const int warp_prefix = (warp > 0) ? warp_totals[warp - 1] : 0;
+  __syncthreads();
+  if (total_out) *total_out = tot;
   return warp_prefix + x;
 }
 
 __device__ __forceinline__ std::uint32_t qsa_float_to_ordered_u32(float x) {
   if (isnan(x)) return 0u;
+  if (x == 0.0f) x = 0.0f;
   const std::uint32_t u = __float_as_uint(x);
   return (u & 0x80000000u) ? (~u) : (u ^ 0x80000000u);
 }
@@ -325,14 +332,16 @@ __global__ void qsa_update_tail_prefill_kernel(const float* __restrict__ k_chunk
   }
 }
 
-// M=1 fused Q norm + RoPE (blocks 0..num_heads-1) and K norm + tail store + optional block completion (block num_heads).
+// M=1 fused Q norm + RoPE (blocks 0..num_heads-1) and K norm (optional when !skip_pre_pool_k_norm)
+// + tail store + optional block completion (block num_heads).
 // Grid: num_heads + 1, block: 128.
 __global__ void qsa_norm_rope_update_m1_kernel(float* __restrict__ q_idx, const float* __restrict__ q_norm,
                                                float* __restrict__ k_tmp, const float* __restrict__ k_norm,
                                                const float* __restrict__ k_block_norm,
                                                float* __restrict__ k_tail_normed, float* __restrict__ k_blocks_rot,
                                                int num_heads, int head_dim, int rope_dim, int block_size, int pos,
-                                               float rms_eps, bool zero_centered, float rope_theta) {
+                                               float rms_eps, bool zero_centered, bool skip_pre_pool_k_norm,
+                                               float rope_theta) {
   extern __shared__ float sm[];  // [head_dim]
   const int bidx = static_cast<int>(blockIdx.x);
   if (bidx < num_heads) {
@@ -366,21 +375,28 @@ __global__ void qsa_norm_rope_update_m1_kernel(float* __restrict__ q_idx, const 
     return;
   }
 
-  // Block num_heads: K_idx RMSNorm -> append into k_tail_normed[pos % block_size], pool if block completed.
-  float ss = 0.0f;
-  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-    const float v = k_tmp[d];
-    sm[d] = v;
-    ss += v * v;
-  }
-  const float total_ss = qsa_block_sum_128(ss);
-  const float inv = rsqrtf(total_ss / static_cast<float>(head_dim) + rms_eps);
+  // Block num_heads: K_idx (raw when skip_pre_pool_k_norm, else RMSNorm) -> append into k_tail_normed[pos % block_size],
+  // then pool + k_block_norm + RoPE if block completed.
   const int tail_slot = pos % block_size;
   float* tail_dst = k_tail_normed + static_cast<std::size_t>(tail_slot) * static_cast<std::size_t>(head_dim);
-  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-    const float sc = zero_centered ? (1.0f + k_norm[d]) : k_norm[d];
-    const float kn = (sm[d] * inv) * sc;
-    tail_dst[d] = kn;
+  if (skip_pre_pool_k_norm) {
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+      tail_dst[d] = k_tmp[d];
+    }
+  } else {
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+      const float v = k_tmp[d];
+      sm[d] = v;
+      ss += v * v;
+    }
+    const float total_ss = qsa_block_sum_128(ss);
+    const float inv = rsqrtf(total_ss / static_cast<float>(head_dim) + rms_eps);
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+      const float sc = zero_centered ? (1.0f + k_norm[d]) : k_norm[d];
+      const float kn = (sm[d] * inv) * sc;
+      tail_dst[d] = kn;
+    }
   }
   __syncthreads();
 
@@ -489,9 +505,10 @@ __global__ void qsa_select_pages_gpu_kernel(const float* __restrict__ block_scor
                                             std::int32_t* __restrict__ selected_count_out) {
   const int tid = threadIdx.x;
   const int total_blocks = (kv_len + block_size - 1) / block_size;
-  const int budget_blocks = (top_k_tokens > 0) ? max(1, (top_k_tokens + block_size - 1) / block_size) : total_blocks;
+  const int max_complete = kv_len / block_size;
+  const int eff_complete = max(0, min(n_complete_blocks, max_complete));
 
-  if (top_k_tokens <= 0 || kv_len <= top_k_tokens || budget_blocks >= total_blocks) {
+  if (top_k_tokens <= 0) {
     for (int b = tid; b < total_blocks; b += blockDim.x) {
       selected_blocks_out[b] = b;
     }
@@ -499,23 +516,61 @@ __global__ void qsa_select_pages_gpu_kernel(const float* __restrict__ block_scor
     return;
   }
 
-  const int req_sink = (sink_tokens > 0) ? ((sink_tokens + block_size - 1) / block_size) : 0;
-  const int sink_blocks = min(req_sink, max(0, budget_blocks - 1));
+  int sink_blocks = 0;
+  int local_start_block = total_blocks;
+  int local_blocks = 0;
+  int elig_begin = 0;
+  int elig_end = 0;
+  int elig_count = 0;
+  int kb_fovea = 0;
 
-  const int req_local_toks = max(1, local_tokens);
-  const int local_first_tok = max(0, kv_len - req_local_toks);
-  int local_start_block = max(sink_blocks, local_first_tok / block_size);
-  int local_blocks = total_blocks - local_start_block;
-  if (sink_blocks + local_blocks > budget_blocks) {
-    const int allowed_local = max(1, budget_blocks - sink_blocks);
-    local_start_block = max(sink_blocks, total_blocks - allowed_local);
+  if (local_tokens == 0) {
+    // Native Qwen4 select_compression_indices(..., include_tail=True) policy:
+    // pure causal top-(top_k_tokens / block_size) complete blocks (+ optional sink_tokens),
+    // plus ONLY the trailing incomplete block (kv_len % block_size tokens) outside budget.
+    const int budget_blocks = max(1, top_k_tokens / block_size);
+    if (eff_complete <= budget_blocks) {
+      for (int b = tid; b < total_blocks; b += blockDim.x) {
+        selected_blocks_out[b] = b;
+      }
+      if (tid == 0) *selected_count_out = total_blocks;
+      return;
+    }
+    const int req_sink = (sink_tokens > 0) ? ((sink_tokens + block_size - 1) / block_size) : 0;
+    sink_blocks = min(req_sink, max(0, budget_blocks));
+    local_start_block = eff_complete;
+    local_blocks = total_blocks - eff_complete;
+    elig_begin = sink_blocks;
+    elig_end = eff_complete;
+    elig_count = max(0, elig_end - elig_begin);
+    kb_fovea = min(elig_count, max(0, budget_blocks - sink_blocks));
+  } else {
+    const int budget_blocks = max(1, (top_k_tokens + block_size - 1) / block_size);
+    if (kv_len <= top_k_tokens || budget_blocks >= total_blocks) {
+      for (int b = tid; b < total_blocks; b += blockDim.x) {
+        selected_blocks_out[b] = b;
+      }
+      if (tid == 0) *selected_count_out = total_blocks;
+      return;
+    }
+
+    const int req_sink = (sink_tokens > 0) ? ((sink_tokens + block_size - 1) / block_size) : 0;
+    sink_blocks = min(req_sink, max(0, budget_blocks - 1));
+
+    const int local_first_tok = max(0, kv_len - local_tokens);
+    local_start_block = max(sink_blocks, local_first_tok / block_size);
     local_blocks = total_blocks - local_start_block;
-  }
+    if (sink_blocks + local_blocks > budget_blocks) {
+      const int allowed_local = max(1, budget_blocks - sink_blocks);
+      local_start_block = max(sink_blocks, total_blocks - allowed_local);
+      local_blocks = total_blocks - local_start_block;
+    }
 
-  const int elig_begin = sink_blocks;
-  const int elig_end = min(n_complete_blocks, local_start_block);
-  const int elig_count = max(0, elig_end - elig_begin);
-  const int kb_fovea = min(elig_count, max(0, budget_blocks - sink_blocks - local_blocks));
+    elig_begin = sink_blocks;
+    elig_end = min(eff_complete, local_start_block);
+    elig_count = max(0, elig_end - elig_begin);
+    kb_fovea = min(elig_count, max(0, budget_blocks - sink_blocks - local_blocks));
+  }
 
   // 1. Emit sink blocks [0, sink_blocks).
   for (int b = tid; b < sink_blocks; b += blockDim.x) {
@@ -1146,6 +1201,7 @@ std::unique_ptr<QsaSidecarGpu> QsaSidecarGpu::create(std::shared_ptr<const QsaSi
     dp.block_size = lw.block_size;
     dp.norm_eps = lw.norm_eps;
     dp.zero_centered_norm = lw.zero_centered_norm;
+    dp.skip_pre_pool_k_norm = lw.skip_pre_pool_k_norm;
     dp.logit_scale = lw.logit_scale;
 
     auto copy_in = [&](const std::vector<float>& vec) -> const float* {
@@ -1281,9 +1337,11 @@ void qsa_cuda_ingest_prefill_chunk(const QsaSidecarGpu::LayerDevicePtrs& layer, 
                                                                    layer.hidden_size, k_chunk);
   QSA_CUDA_CHECK(cudaGetLastError());
 
-  qsa_rmsnorm_f32_inplace_kernel<<<m, 128, 0, stream>>>(k_chunk, layer.k_norm, m, hd, layer.norm_eps,
-                                                        layer.zero_centered_norm);
-  QSA_CUDA_CHECK(cudaGetLastError());
+  if (!layer.skip_pre_pool_k_norm) {
+    qsa_rmsnorm_f32_inplace_kernel<<<m, 128, 0, stream>>>(k_chunk, layer.k_norm, m, hd, layer.norm_eps,
+                                                          layer.zero_centered_norm);
+    QSA_CUDA_CHECK(cudaGetLastError());
+  }
 
   const int first_blk = pos_offset / r;
   const int end_blk = (pos_offset + m) / r;
@@ -1307,6 +1365,9 @@ void qsa_cuda_decode_step_select(const QsaSidecarGpu::LayerDevicePtrs& layer, Qs
   if (pos < 0 || pos >= state.max_ctx()) {
     throw std::invalid_argument("qsa_cuda_decode_step_select pos out of range");
   }
+  if (sink_tokens < 0 || local_tokens < 0) {
+    throw std::invalid_argument("qsa_cuda_decode_step_select requires sink_tokens >= 0 and local_tokens >= 0");
+  }
   const int nh = layer.num_heads;
   const int hd = layer.head_dim;
   const int r = state.block_size();
@@ -1323,27 +1384,57 @@ void qsa_cuda_decode_step_select(const QsaSidecarGpu::LayerDevicePtrs& layer, Qs
   const std::size_t norm_smem = static_cast<std::size_t>(hd) * sizeof(float);
   qsa_norm_rope_update_m1_kernel<<<nh + 1, 128, norm_smem, stream>>>(
       state.q_idx_dev(), layer.q_norm, state.k_tmp_dev(), layer.k_norm, layer.k_block_norm, state.k_tail_normed_dev(),
-      state.k_blocks_rot_dev(), nh, hd, layer.rope_dim, r, pos, layer.norm_eps, layer.zero_centered_norm, rope_theta);
+      state.k_blocks_rot_dev(), nh, hd, layer.rope_dim, r, pos, layer.norm_eps, layer.zero_centered_norm,
+      layer.skip_pre_pool_k_norm, rope_theta);
   QSA_CUDA_CHECK(cudaGetLastError());
 
   state.set_valid_tokens(kv_len);
 
   // Only score eligible interior blocks when sparse selection is active.
-  const int budget_blocks = (top_k_tokens > 0) ? std::max(1, (top_k_tokens + r - 1) / r) : total_blocks;
-  bool used_fast_radix = false;
-  if (top_k_tokens > 0 && kv_len > top_k_tokens && budget_blocks < total_blocks) {
-    const int req_sink = (sink_tokens > 0) ? ((sink_tokens + r - 1) / r) : 0;
-    const int sink_blocks = std::min(req_sink, std::max(0, budget_blocks - 1));
-    const int local_first_tok = std::max(0, kv_len - std::max(1, local_tokens));
-    int local_start_block = std::max(sink_blocks, local_first_tok / r);
-    if (sink_blocks + (total_blocks - local_start_block) > budget_blocks) {
-      local_start_block = std::max(sink_blocks, total_blocks - std::max(1, budget_blocks - sink_blocks));
+  bool sparse_active = false;
+  int sink_blocks = 0;
+  int local_start_block = total_blocks;
+  int local_blocks = 0;
+  int elig_begin = 0;
+  int elig_end = 0;
+  int elig_count = 0;
+  int kb_fovea = 0;
+  if (top_k_tokens > 0) {
+    if (local_tokens == 0) {
+      const int budget_blocks = std::max(1, top_k_tokens / r);
+      if (n_complete > budget_blocks) {
+        sparse_active = true;
+        const int req_sink = (sink_tokens > 0) ? ((sink_tokens + r - 1) / r) : 0;
+        sink_blocks = std::min(req_sink, std::max(0, budget_blocks));
+        local_start_block = n_complete;
+        local_blocks = total_blocks - n_complete;
+        elig_begin = sink_blocks;
+        elig_end = n_complete;
+        elig_count = std::max(0, elig_end - elig_begin);
+        kb_fovea = std::min(elig_count, std::max(0, budget_blocks - sink_blocks));
+      }
+    } else {
+      const int budget_blocks = std::max(1, (top_k_tokens + r - 1) / r);
+      if (kv_len > top_k_tokens && budget_blocks < total_blocks) {
+        sparse_active = true;
+        const int req_sink = (sink_tokens > 0) ? ((sink_tokens + r - 1) / r) : 0;
+        sink_blocks = std::min(req_sink, std::max(0, budget_blocks - 1));
+        const int local_first_tok = std::max(0, kv_len - local_tokens);
+        local_start_block = std::max(sink_blocks, local_first_tok / r);
+        if (sink_blocks + (total_blocks - local_start_block) > budget_blocks) {
+          local_start_block = std::max(sink_blocks, total_blocks - std::max(1, budget_blocks - sink_blocks));
+        }
+        local_blocks = total_blocks - local_start_block;
+        elig_begin = sink_blocks;
+        elig_end = std::min(n_complete, local_start_block);
+        elig_count = std::max(0, elig_end - elig_begin);
+        kb_fovea = std::min(elig_count, std::max(0, budget_blocks - sink_blocks - local_blocks));
+      }
     }
-    const int local_blocks = total_blocks - local_start_block;
-    const int elig_begin = sink_blocks;
-    const int elig_end = std::min(n_complete, local_start_block);
-    const int elig_count = std::max(0, elig_end - elig_begin);
-    const int kb_fovea = std::min(elig_count, std::max(0, budget_blocks - sink_blocks - local_blocks));
+  }
+
+  bool used_fast_radix = false;
+  if (sparse_active) {
     if (elig_count > 0) {
       if (hd == 128 && nh <= 8) {
         const std::size_t q_smem = static_cast<std::size_t>(nh) * 128u * sizeof(float);

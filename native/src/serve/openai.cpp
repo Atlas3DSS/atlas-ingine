@@ -636,7 +636,78 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   req.prompt_ids = std::move(prompt.ids);
   req.prefill_ids = std::move(prompt.prefill_ids);
   req.render_stats = prompt.stats;
+  req.qsa_widen = parse_qsa_widen_request(body);
   return req;
+}
+
+std::optional<QsaWidenRequestConfig> parse_qsa_widen_request(const Json& body) {
+  const auto it = body.find("qsa_widen");
+  if (it == body.end() || it->is_null()) return std::nullopt;
+  if (!it->is_object()) {
+    throw BadRequest("'qsa_widen' must be a JSON object", "qsa_widen");
+  }
+  QsaWidenRequestConfig cfg;
+  if (const auto vit = it->find("verifiable"); vit != it->end() && !vit->is_null()) {
+    if (!vit->is_boolean()) {
+      throw BadRequest("'qsa_widen.verifiable' must be a boolean", "qsa_widen.verifiable");
+    }
+    cfg.verifiable = vit->get<bool>();
+  }
+  if (const auto sit = it->find("schedule"); sit != it->end() && !sit->is_null()) {
+    if (!sit->is_string()) {
+      throw BadRequest("'qsa_widen.schedule' must be a comma-separated string (e.g. '128,512,2048,dense')",
+                       "qsa_widen.schedule");
+    }
+    const std::string& raw_sched = sit->get_ref<const std::string&>();
+    if (raw_sched.empty()) {
+      throw BadRequest("'qsa_widen.schedule' cannot be empty", "qsa_widen.schedule");
+    }
+    try {
+      cfg.schedule_override = QsaWidenSchedule::parse(raw_sched);
+    } catch (const std::invalid_argument& e) {
+      throw BadRequest(e.what(), "qsa_widen.schedule");
+    }
+  }
+  if (const auto ver_it = it->find("verifier"); ver_it != it->end() && !ver_it->is_null()) {
+    if (!ver_it->is_object()) {
+      throw BadRequest("'qsa_widen.verifier' must be a JSON object", "qsa_widen.verifier");
+    }
+    const auto mit = ver_it->find("mode");
+    if (mit == ver_it->end() || !mit->is_string()) {
+      throw BadRequest("'qsa_widen.verifier.mode' must be one of 'non_empty', 'json_object', 'contains', 'exact_match'",
+                       "qsa_widen.verifier.mode");
+    }
+    const std::string& mode = mit->get_ref<const std::string&>();
+    if (mode == "non_empty") {
+      cfg.verifier_mode = QsaWidenVerifierMode::NonEmpty;
+    } else if (mode == "json_object") {
+      cfg.verifier_mode = QsaWidenVerifierMode::JsonObject;
+    } else if (mode == "contains") {
+      cfg.verifier_mode = QsaWidenVerifierMode::Contains;
+      const auto eit = ver_it->find("expected");
+      if (eit == ver_it->end() || !eit->is_string() || eit->get_ref<const std::string&>().empty()) {
+        throw BadRequest("'qsa_widen.verifier.expected' must be a non-empty string for mode 'contains'",
+                         "qsa_widen.verifier.expected");
+      }
+      cfg.expected = eit->get<std::string>();
+    } else if (mode == "exact_match") {
+      cfg.verifier_mode = QsaWidenVerifierMode::ExactMatch;
+      const auto eit = ver_it->find("expected");
+      if (eit == ver_it->end() || !eit->is_string()) {
+        throw BadRequest("'qsa_widen.verifier.expected' must be a string for mode 'exact_match'",
+                         "qsa_widen.verifier.expected");
+      }
+      cfg.expected = eit->get<std::string>();
+    } else {
+      throw BadRequest("unknown qsa_widen.verifier.mode '" + mode +
+                           "' (expected 'non_empty', 'json_object', 'contains', or 'exact_match')",
+                       "qsa_widen.verifier.mode");
+    }
+  }
+  if (cfg.verifiable && cfg.verifier_mode == QsaWidenVerifierMode::None) {
+    throw BadRequest("'qsa_widen.verifier' is required when 'qsa_widen.verifiable' is true", "qsa_widen.verifier");
+  }
+  return cfg;
 }
 
 Json error_body(int status, std::string_view message, const std::optional<std::string>& param) {

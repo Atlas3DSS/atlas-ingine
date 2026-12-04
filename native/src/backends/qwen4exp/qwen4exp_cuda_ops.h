@@ -50,6 +50,11 @@ void elastic_linear_f32_cuda(ElasticWeightFormat fmt, const std::uint8_t* codes,
 void fp8_linear_f32_cuda(const std::uint8_t* w_e4m3, float weight_scale, const float* x, float* y, int m,
                          int out_features, int in_features, cudaStream_t stream);
 
+// 2D block-quantized FP8 E4M3FN linear multiply (HF Qwen4-35B-A3B-FP8 128x128 block scales):
+//   y[t, r] = sum_c (decode_e4m3fn(w[r, c]) * scale_inv[(r / block_n) * scale_cols + (c / block_k)]) * x[t, c].
+void fp8_block_linear_f32_cuda(const std::uint8_t* w_e4m3, const float* scale_inv, const float* x, float* y, int m,
+                               int out_features, int in_features, int block_n, int block_k, cudaStream_t stream);
+
 // Fused pair linear projections sharing input x [m, in_features] with independent outputs/scales (0-ULP vs 2 calls).
 void fp8_linear_pair_f32_cuda(const std::uint8_t* w_a, float scale_a, int out_a, const std::uint8_t* w_b, float scale_b,
                               int out_b, const float* x, float* y_a, float* y_b, int m, int in_features,
@@ -191,7 +196,8 @@ void gdn_step_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, cons
                                const float* beta_raw_vheads, const float* ssm_conv_weight, const float* ssm_dt_bias,
                                const float* ssm_a_neg, const float* ssm_norm_weight, float rms_eps, int conv_kernel,
                                int num_k_heads, int num_v_heads, int head_dim, float* conv_state,
-                               float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream);
+                               float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream,
+                               bool repeat_interleave = false);
 
 // Batched Gated DeltaNet prefill over `m` tokens (exact recurrent equivalence to `m` single-token steps):
 //   qkv_mixed/conv_tmp [m, conv_dim], z_vdim/out_vdim [m, v_dim], alpha/beta_raw [m, num_v_heads].
@@ -205,7 +211,7 @@ void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, c
                                   const float* ssm_a_neg, const float* ssm_norm_weight, float rms_eps, int m,
                                   int conv_kernel, int num_k_heads, int num_v_heads, int head_dim, float* conv_state,
                                   float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream,
-                                  bool use_conv_ring = false);
+                                  bool use_conv_ring = false, bool repeat_interleave = false);
 
 // On-GPU exact QSA top-K block selection (zero host syncs, bit-exact match to CPU stable_sort):
 //   All incomplete tail positions [n_blocks * compress_ratio .. pos] are always selected first,
@@ -267,7 +273,9 @@ void qsa_indexer_pooled_prefill_select_f32_cuda(const float* q_idx_raw, const fl
                                                 float* idx_k_pooled_cache, int* pooled_valid_blocks_inout,
                                                 float* block_scores_scratch, std::int32_t* selected_positions_out,
                                                 int sel_stride, cudaStream_t stream, std::int64_t rope_pos_offset = -1,
-                                                float* qsa_work_scratch = nullptr, std::size_t qsa_work_floats = 0);
+                                                float* qsa_work_scratch = nullptr, std::size_t qsa_work_floats = 0,
+                                                bool exact_tail_only = false, int sink_tokens = 0,
+                                                int local_tokens = 0);
 
 void qsa_indexer_pooled_prefill_select_bf16_cuda(const float* q_idx_raw, const float* k_idx_raw,
                                                  const float* idx_q_norm, const float* idx_k_norm, float rms_eps,
@@ -278,7 +286,9 @@ void qsa_indexer_pooled_prefill_select_bf16_cuda(const float* q_idx_raw, const f
                                                  std::int32_t* selected_positions_out, int sel_stride,
                                                  cudaStream_t stream, std::int64_t rope_pos_offset = -1,
                                                  const std::int64_t* slot_rope_pos_dev = nullptr,
-                                                 float* qsa_work_scratch = nullptr, std::size_t qsa_work_floats = 0);
+                                                 float* qsa_work_scratch = nullptr, std::size_t qsa_work_floats = 0,
+                                                 bool exact_tail_only = false, int sink_tokens = 0,
+                                                 int local_tokens = 0);
 
 constexpr int kQsaDecodeSplits = 16;
 constexpr int kQsaDecodePartStride = 260;
@@ -475,5 +485,28 @@ void elastic_moe_down_grouped_tc_f32_cuda(
 void moe_weighted_reduce_topk_f32_cuda(const std::int32_t* expert_ids, const float* expert_weights,
                                        const float* down_out, float* out, int m, int top_k, int expert_count,
                                        int hidden, cudaStream_t stream);
+
+// Native HF Qwen4-35B-A3B 128x128 block-FP8 MoE kernels (AllResident zero-sync Top-K and Grouped paths):
+void fp8_block_moe_gate_up_swiglu_topk_batched_f32_cuda(
+    const std::uint8_t* gate_w, const float* gate_scales, std::size_t gate_w_stride, std::size_t gate_scale_elems,
+    const std::uint8_t* up_w, const float* up_scales, std::size_t up_w_stride, std::size_t up_scale_elems,
+    const std::int32_t* expert_ids, const float* x, float* act_out, int m, int top_k, int expert_count, int ff_e,
+    int hidden, int block_n, int block_k, cudaStream_t stream);
+
+void fp8_block_moe_down_reduce_topk_batched_f32_cuda(
+    const std::uint8_t* down_w, const float* down_scales, std::size_t down_w_stride, std::size_t down_scale_elems,
+    const std::int32_t* expert_ids, const float* expert_weights, const float* act_in, float* out, int m, int top_k,
+    int expert_count, int hidden, int ff_e, int block_n, int block_k, cudaStream_t stream);
+
+void fp8_block_moe_gate_up_swiglu_grouped_f32_cuda(
+    const std::uint8_t* gate_w, const float* gate_scales, std::size_t gate_w_stride, std::size_t gate_scale_elems,
+    const std::uint8_t* up_w, const float* up_scales, std::size_t up_w_stride, std::size_t up_scale_elems,
+    const std::int32_t* expert_offsets, const std::int32_t* sorted_tk, const float* x, float* act_out, int top_k,
+    int expert_count, int ff_e, int hidden, int block_n, int block_k, cudaStream_t stream);
+
+void fp8_block_moe_down_grouped_f32_cuda(
+    const std::uint8_t* down_w, const float* down_scales, std::size_t down_w_stride, std::size_t down_scale_elems,
+    const std::int32_t* expert_offsets, const std::int32_t* sorted_tk, const float* act_in, float* down_out,
+    int expert_count, int hidden, int ff_e, int block_n, int block_k, cudaStream_t stream);
 
 }  // namespace ingine::backends::qwen4exp

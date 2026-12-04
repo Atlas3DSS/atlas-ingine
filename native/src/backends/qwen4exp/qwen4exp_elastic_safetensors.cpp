@@ -3,12 +3,19 @@
 
 #include <nlohmann/json.hpp>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -166,7 +173,82 @@ void validate_scalar_entry(const SafetensorsEntry& e, const std::string& ctx) {
   }
 }
 
+bool is_hf_qwen4_moe_tag(const std::string& tag) {
+  std::string lower = tag;
+  for (char& ch : lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return lower == "qwen4_moe" || lower == "qwen4_moe_text" ||
+         lower == "qwen4moeforconditionalgeneration" || lower == "qwen4moeforcausallm";
+}
+
+bool parse_nonneg_int(std::string_view s, int& out) noexcept {
+  if (s.empty()) return false;
+  std::int64_t val = 0;
+  for (char ch : s) {
+    if (ch < '0' || ch > '9') return false;
+    val = val * 10 + (ch - '0');
+    if (val > std::numeric_limits<int>::max()) return false;
+  }
+  out = static_cast<int>(val);
+  return true;
+}
+
+std::vector<std::uint64_t> read_i64_entry_as_u64(const ingine::SafetensorsFile& sf, const ingine::SafetensorsTensor& t) {
+  if (t.dtype != "I64" && t.dtype != "I32") {
+    throw std::invalid_argument("HF Qwen4 PLE buffer '" + t.name + "' expected I64 or I32, got '" + t.dtype + "'");
+  }
+  std::vector<std::uint8_t> raw(static_cast<std::size_t>(t.bytes));
+  if (!raw.empty()) sf.read_range(t.offset, raw.size(), raw.data());
+  std::vector<std::uint64_t> out;
+  if (t.dtype == "I64") {
+    const std::size_t n = raw.size() / sizeof(std::int64_t);
+    out.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      std::int64_t v = 0;
+      std::memcpy(&v, raw.data() + i * sizeof(std::int64_t), sizeof(std::int64_t));
+      if (v < 0) throw std::invalid_argument("HF Qwen4 PLE buffer '" + t.name + "' contains negative integer");
+      out[i] = static_cast<std::uint64_t>(v);
+    }
+  } else {
+    const std::size_t n = raw.size() / sizeof(std::int32_t);
+    out.resize(n);
+    for (std::size_t i = 0; i < n; ++i) {
+      std::int32_t v = 0;
+      std::memcpy(&v, raw.data() + i * sizeof(std::int32_t), sizeof(std::int32_t));
+      if (v < 0) throw std::invalid_argument("HF Qwen4 PLE buffer '" + t.name + "' contains negative integer");
+      out[i] = static_cast<std::uint64_t>(v);
+    }
+  }
+  return out;
+}
+
 }  // namespace
+
+MappedShardRegion::MappedShardRegion(int fd, std::uint64_t file_size) noexcept {
+#if defined(__linux__)
+  if (fd < 0 || file_size == 0 || file_size > static_cast<std::uint64_t>(std::numeric_limits<std::size_t>::max())) {
+    return;
+  }
+  void* p = ::mmap(nullptr, static_cast<std::size_t>(file_size), PROT_READ, MAP_SHARED, fd, 0);
+  if (p != MAP_FAILED) {
+    base = static_cast<const std::uint8_t*>(p);
+    size = static_cast<std::size_t>(file_size);
+    (void)::madvise(p, size, MADV_RANDOM);
+  }
+#else
+  (void)fd;
+  (void)file_size;
+#endif
+}
+
+MappedShardRegion::~MappedShardRegion() {
+#if defined(__linux__)
+  if (base != nullptr && size > 0) {
+    (void)::munmap(const_cast<std::uint8_t*>(base), size);
+    base = nullptr;
+    size = 0;
+  }
+#endif
+}
 
 bool Qwen4ExpElasticSet::is_elastic_dir(const std::filesystem::path& path) {
   return std::filesystem::is_directory(path) && std::filesystem::is_regular_file(path / "hf_quant_config.json") &&
@@ -174,9 +256,49 @@ bool Qwen4ExpElasticSet::is_elastic_dir(const std::filesystem::path& path) {
          std::filesystem::is_regular_file(path / "config.json");
 }
 
+bool Qwen4ExpElasticSet::is_hf_qwen4_moe_dir(const std::filesystem::path& path) {
+  if (!std::filesystem::is_directory(path) || is_elastic_dir(path)) return false;
+  const auto cfg_path = path / "config.json";
+  if (!std::filesystem::is_regular_file(cfg_path)) return false;
+  const bool has_index = std::filesystem::is_regular_file(path / "model.safetensors.index.json");
+  const bool has_single = std::filesystem::is_regular_file(path / "model.safetensors");
+  if (!has_index && !has_single) return false;
+  try {
+    std::ifstream in(cfg_path);
+    if (!in) return false;
+    const auto cfg_j = nlohmann::json::parse(in);
+    if (!cfg_j.is_object()) return false;
+    if (cfg_j.contains("model_type") && cfg_j["model_type"].is_string() &&
+        is_hf_qwen4_moe_tag(cfg_j["model_type"].get<std::string>())) {
+      return true;
+    }
+    if (cfg_j.contains("text_config") && cfg_j["text_config"].is_object() &&
+        cfg_j["text_config"].contains("model_type") && cfg_j["text_config"]["model_type"].is_string() &&
+        is_hf_qwen4_moe_tag(cfg_j["text_config"]["model_type"].get<std::string>())) {
+      return true;
+    }
+    if (cfg_j.contains("architectures") && cfg_j["architectures"].is_array()) {
+      for (const auto& a : cfg_j["architectures"]) {
+        if (a.is_string() && is_hf_qwen4_moe_tag(a.get<std::string>())) return true;
+      }
+    }
+  } catch (...) {
+    return false;
+  }
+  return false;
+}
+
+bool Qwen4ExpElasticSet::is_safetensors_dir(const std::filesystem::path& path) {
+  return is_elastic_dir(path) || is_hf_qwen4_moe_dir(path);
+}
+
 Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_headers(const std::filesystem::path& dir) {
+  if (is_hf_qwen4_moe_dir(dir)) {
+    return inspect_hf_qwen4_moe_headers(dir);
+  }
   if (!is_elastic_dir(dir)) {
-    throw std::invalid_argument("not a Qwen4Exp Elastic safetensors directory: " + dir.string());
+    throw std::invalid_argument("not a Qwen4Exp Elastic or HuggingFace qwen4_moe safetensors directory: " +
+                                dir.string());
   }
   auto read_json = [](const std::filesystem::path& p) {
     std::ifstream in(p);
@@ -544,6 +666,553 @@ Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_headers(const std::filesystem::pa
   set.identity_.weight_manifest_verified = true;
   set.identity_.verification_level = ingine::model::VerificationLevel::HeadersOnly;
   set.resolve_cached_entries();
+  set.map_ple_shards();
+  return set;
+}
+
+Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_hf_qwen4_moe_headers(const std::filesystem::path& dir) {
+  auto read_json = [](const std::filesystem::path& p) {
+    std::ifstream in(p);
+    if (!in) throw std::invalid_argument("cannot open " + p.string());
+    return nlohmann::json::parse(in);
+  };
+
+  const auto cfg_j = read_json(dir / "config.json");
+  if (!cfg_j.is_object()) {
+    throw std::invalid_argument("HF qwen4_moe config.json is not a JSON object");
+  }
+  const auto& tc = (cfg_j.contains("text_config") && cfg_j["text_config"].is_object()) ? cfg_j["text_config"] : cfg_j;
+
+  Qwen4ExpElasticSet set;
+  set.is_hf_qwen4_moe_ = true;
+  set.profile_ = "hf_qwen4_moe_fp8";
+
+  if (cfg_j.contains("quantization_config") && cfg_j["quantization_config"].is_object()) {
+    const auto& qc = cfg_j["quantization_config"];
+    if (qc.contains("weight_block_size") && qc["weight_block_size"].is_array() &&
+        qc["weight_block_size"].size() == 2) {
+      set.fp8_block_n_ = qc["weight_block_size"][0].get<int>();
+      set.fp8_block_k_ = qc["weight_block_size"][1].get<int>();
+      if (set.fp8_block_n_ <= 0 || set.fp8_block_k_ <= 0) {
+        throw std::invalid_argument("HF qwen4_moe quantization_config.weight_block_size must be positive");
+      }
+    }
+  }
+
+  auto& c = set.config_;
+  c.architecture = "qwen4exp";
+  c.model_name = dir.filename().empty() ? std::string("Qwen4-35B-A3B-FP8") : dir.filename().string();
+  c.vocab_size = tc.at("vocab_size").get<int>();
+  c.hidden_size = tc.at("hidden_size").get<int>();
+  c.num_hidden_layers = tc.at("num_hidden_layers").get<int>();
+  c.max_position_embeddings = tc.value("max_position_embeddings", 1048576);
+  c.rms_norm_eps = tc.value("rms_norm_eps", 1e-6f);
+  c.hc_mult = tc.at("hc_count").get<int>();
+  c.hc_low_rank = tc.at("hc_lowrank").get<int>();
+  c.full_attention_interval = tc.value("full_attention_interval", 4);
+  c.num_attention_heads = tc.at("num_attention_heads").get<int>();
+  c.num_key_value_heads = tc.at("num_key_value_heads").get<int>();
+  c.head_dim = tc.at("head_dim").get<int>();
+
+  double partial_rotary_factor = tc.value("partial_rotary_factor", 0.25);
+  c.rope_theta = tc.value("rope_theta", 10000000.0f);
+  if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
+    const auto& rp = tc["rope_parameters"];
+    if (rp.contains("rope_theta") && rp["rope_theta"].is_number()) c.rope_theta = rp["rope_theta"].get<float>();
+    if (rp.contains("partial_rotary_factor") && rp["partial_rotary_factor"].is_number()) {
+      partial_rotary_factor = rp["partial_rotary_factor"].get<double>();
+    }
+    if (rp.contains("mrope_section") && rp["mrope_section"].is_array()) {
+      const auto& rs = rp["mrope_section"];
+      for (std::size_t i = 0; i < std::min<std::size_t>(4, rs.size()); ++i) c.rope_sections[i] = rs[i].get<int>();
+    }
+  }
+  c.rotary_dim = static_cast<int>(std::lround(static_cast<double>(c.head_dim) * partial_rotary_factor));
+
+  if (tc.contains("layer_types") && tc["layer_types"].is_array()) {
+    c.layer_types.clear();
+    c.layer_types.reserve(tc["layer_types"].size());
+    for (const auto& lt : tc["layer_types"]) {
+      const std::string s = lt.get<std::string>();
+      if (s == "linear_attention") {
+        c.layer_types.push_back(Qwen4ExpLayerKind::LinearAttention);
+      } else if (s == "full_attention" || s == "indexed_attention") {
+        c.layer_types.push_back(Qwen4ExpLayerKind::FullAttention);
+      } else {
+        throw std::invalid_argument("HF qwen4_moe unsupported layer_type '" + s + "'");
+      }
+    }
+  } else {
+    c.layer_types.resize(static_cast<std::size_t>(c.num_hidden_layers));
+    for (int i = 0; i < c.num_hidden_layers; ++i) {
+      c.layer_types[static_cast<std::size_t>(i)] =
+          ((i + 1) % c.full_attention_interval == 0) ? Qwen4ExpLayerKind::FullAttention
+                                                     : Qwen4ExpLayerKind::LinearAttention;
+    }
+  }
+
+  c.indexer_head_count = tc.value("indexer_n_heads", 0);
+  c.indexer_key_length = tc.value("indexer_head_dim", 0);
+  c.indexer_top_k = tc.value("indexer_budget", 0);
+  const int idx_cr = tc.value("indexer_compress_ratio", 4);
+  c.compress_ratios.assign(static_cast<std::size_t>(c.num_hidden_layers), 0);
+  if (c.indexer_head_count > 0 && c.indexer_key_length > 0 && c.indexer_top_k > 0) {
+    for (int i = 0; i < c.num_hidden_layers; ++i) {
+      if (c.layer_types[static_cast<std::size_t>(i)] == Qwen4ExpLayerKind::FullAttention) {
+        c.compress_ratios[static_cast<std::size_t>(i)] = idx_cr;
+      }
+    }
+  }
+
+  c.ssm_conv_kernel = tc.value("linear_conv_kernel_dim", 4);
+  c.ssm_state_size = tc.value("linear_key_head_dim", 128);
+  c.ssm_group_count = tc.value("linear_num_key_heads", 16);
+  c.ssm_time_step_rank = tc.value("linear_num_value_heads", 32);
+  const int val_head_dim = tc.value("linear_value_head_dim", c.ssm_state_size);
+  if (val_head_dim != c.ssm_state_size) {
+    throw std::invalid_argument("HF qwen4_moe linear_value_head_dim must equal linear_key_head_dim");
+  }
+  c.ssm_inner_size = c.ssm_time_step_rank * val_head_dim;
+  c.gdn_repeat_interleave = true;
+  c.qsa_exact_tail_only = true;
+
+  c.expert_count = tc.at("num_experts").get<int>();
+  c.expert_used_count = tc.at("num_experts_per_tok").get<int>();
+  c.expert_ffn_length = tc.at("moe_intermediate_size").get<int>();
+  c.shared_expert_ffn_length = tc.value("shared_expert_intermediate_size", 0);
+  c.expert_weights_scale = 1.0f;
+
+  if (tc.contains("ple_layer_ids") && tc["ple_layer_ids"].is_array() && !tc["ple_layer_ids"].empty()) {
+    for (const auto& lid : tc["ple_layer_ids"]) {
+      const int one_based = lid.get<int>();
+      if (one_based < 1 || one_based > c.num_hidden_layers) {
+        throw std::invalid_argument("HF qwen4_moe ple_layer_ids entry out of 1-based range: " +
+                                    std::to_string(one_based));
+      }
+      c.ple_layers.push_back(one_based - 1);
+    }
+    c.ple_ngram_size = tc.value("ngram_size", 3);
+    c.ple_heads_per_ngram = tc.value("heads_per_ngram", 8);
+    c.ple_conv_kernel = tc.value("ple_conv_kernel_size", 4);
+    const int n_ple_heads = (c.ple_ngram_size - 1) * c.ple_heads_per_ngram;
+    const int ple_embed_dim = tc.value("ple_embed_dim", c.hidden_size);
+    if (n_ple_heads <= 0 || (ple_embed_dim % n_ple_heads) != 0) {
+      throw std::invalid_argument("HF qwen4_moe invalid ple_embed_dim / ngram_size / heads_per_ngram");
+    }
+    c.ple_head_dim = ple_embed_dim / n_ple_heads;
+    if (tc.contains("eos_token_id")) {
+      if (tc["eos_token_id"].is_number_integer()) {
+        c.ple_eos_token_id = tc["eos_token_id"].get<std::int32_t>();
+      } else if (tc["eos_token_id"].is_array() && !tc["eos_token_id"].empty()) {
+        c.ple_eos_token_id = tc["eos_token_id"][0].get<std::int32_t>();
+      }
+    }
+    c.ple_image_token_id = cfg_j.value("image_token_id", 0);
+  }
+
+  std::error_code ec;
+  const std::filesystem::path canonical_dir = std::filesystem::canonical(dir, ec);
+  if (ec) {
+    throw std::invalid_argument("cannot canonicalize HF qwen4_moe directory: " + dir.string());
+  }
+
+  std::set<std::string> shard_names;
+  if (std::filesystem::is_regular_file(dir / "model.safetensors.index.json")) {
+    const auto idx_j = read_json(dir / "model.safetensors.index.json");
+    if (!idx_j.is_object() || !idx_j.contains("weight_map") || !idx_j["weight_map"].is_object() ||
+        idx_j["weight_map"].empty()) {
+      throw std::invalid_argument("HF qwen4_moe model.safetensors.index.json missing weight_map");
+    }
+    for (const auto& [tname, sname_val] : idx_j.at("weight_map").items()) {
+      if (tname.empty() || !sname_val.is_string()) {
+        throw std::invalid_argument("HF qwen4_moe invalid weight_map entry: '" + tname + "'");
+      }
+      const std::string sname = sname_val.get<std::string>();
+      (void)validate_shard_path(dir, canonical_dir, sname);
+      shard_names.insert(sname);
+    }
+  } else {
+    shard_names.insert("model.safetensors");
+  }
+
+  auto insert_canon = [&](const std::string& cname, SafetensorsEntry e) {
+    e.name = cname;
+    set.total_tensor_bytes_ = checked_add_u64(set.total_tensor_bytes_, e.byte_size, "hf total_tensor_bytes");
+    if (!set.tensors_.emplace(cname, std::move(e)).second) {
+      throw std::invalid_argument("HF qwen4_moe duplicate canonical tensor '" + cname + "'");
+    }
+  };
+
+  std::map<int, SafetensorsEntry> ple_shards_map;
+  std::optional<float> ple_scale_opt;
+  std::string ple_shard_dtype;
+  bool any_fp8_block_experts = false;
+
+  for (const std::string& sname : shard_names) {
+    const std::filesystem::path sp = validate_shard_path(dir, canonical_dir, sname);
+    auto sf = std::make_shared<ingine::SafetensorsFile>(sp);
+    if (!sf->open_stat().valid || sf->is_weight_pack()) {
+      throw std::invalid_argument("HF qwen4_moe invalid safetensors shard: " + sp.string());
+    }
+    ElasticShardInfo si;
+    si.filename = sname;
+    si.full_path = sp;
+    si.file_size = sf->file_size();
+    si.data_start = sf->data_offset();
+    si.file = sf;
+    const std::size_t sidx = set.shards_.size();
+
+    for (const ingine::SafetensorsTensor& t : sf->tensors()) {
+      const std::string_view tn(t.name);
+      if (tn.starts_with("visual.") || tn.starts_with("model.visual.") || tn.starts_with("mtp.")) {
+        continue;
+      }
+
+      // Validate byte span & shape integrity against dtype.
+      const std::size_t elem_bytes = ingine::safetensors_dtype_size(t.dtype);
+      std::uint64_t expected_bytes = static_cast<std::uint64_t>(elem_bytes);
+      for (const std::int64_t dim : t.shape) {
+        if (dim < 0) throw std::invalid_argument("HF qwen4_moe negative dim in tensor '" + t.name + "'");
+        expected_bytes = checked_mul_u64(expected_bytes, static_cast<std::uint64_t>(dim), "hf tensor shape bytes");
+      }
+      if (t.bytes != expected_bytes || t.offset < si.data_start || t.offset > si.file_size ||
+          t.bytes > si.file_size - t.offset) {
+        throw std::invalid_argument("HF qwen4_moe tensor span/size mismatch on '" + t.name + "'");
+      }
+
+      SafetensorsEntry base_e;
+      base_e.name = t.name;
+      base_e.dtype = t.dtype;
+      base_e.shape = t.shape;
+      base_e.shard_index = sidx;
+      base_e.data_offset = t.offset;
+      base_e.byte_size = t.bytes;
+
+      // Global tensors.
+      if (tn == "model.language_model.embed_tokens.weight" || tn == "model.embed_tokens.weight") {
+        insert_canon("token_embd.weight", std::move(base_e));
+        continue;
+      }
+      if (tn == "lm_head.weight") {
+        insert_canon("output.weight", std::move(base_e));
+        continue;
+      }
+      if (tn == "model.language_model.hyper_connection_mixer.hc_norm.weight" ||
+          tn == "model.hyper_connection_mixer.hc_norm.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon("output_hc_norm.weight", std::move(base_e));
+        continue;
+      }
+      if (tn == "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight" ||
+          tn == "model.hyper_connection_mixer.input_mix_weight_down.weight") {
+        insert_canon("output_hc_down.weight", std::move(base_e));
+        continue;
+      }
+      if (tn == "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight" ||
+          tn == "model.hyper_connection_mixer.input_mix_weight_up.weight") {
+        insert_canon("output_hc_up.weight", std::move(base_e));
+        continue;
+      }
+
+      // Layer-scoped tensors: model.language_model.layers.<il>.<rest> or model.layers.<il>.<rest>.
+      std::string_view rest;
+      if (tn.starts_with("model.language_model.layers.")) {
+        rest = tn.substr(std::strlen("model.language_model.layers."));
+      } else if (tn.starts_with("model.layers.")) {
+        rest = tn.substr(std::strlen("model.layers."));
+      } else {
+        continue;
+      }
+      const std::size_t dot = rest.find('.');
+      int il = -1;
+      if (dot == std::string_view::npos || !parse_nonneg_int(rest.substr(0, dot), il) || il < 0 ||
+          il >= c.num_hidden_layers) {
+        continue;
+      }
+      const std::string_view sub = rest.substr(dot + 1);
+      const std::string p = "blk." + std::to_string(il) + ".";
+
+      // Hyper-Connections.
+      if (sub == "attn_hyper_connection.hc_norm.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "hc_attn_norm.weight", std::move(base_e));
+      } else if (sub == "attn_hyper_connection.input_mix_weight_down.weight") {
+        insert_canon(p + "hc_attn_down.weight", std::move(base_e));
+      } else if (sub == "attn_hyper_connection.input_mix_weight_up.weight") {
+        insert_canon(p + "hc_attn_up.weight", std::move(base_e));
+      } else if (sub == "attn_hyper_connection.block_inject_weight.weight") {
+        insert_canon(p + "hc_attn_inject.weight", std::move(base_e));
+      } else if (sub == "mlp_hyper_connection.hc_norm.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "hc_ffn_norm.weight", std::move(base_e));
+      } else if (sub == "mlp_hyper_connection.input_mix_weight_down.weight") {
+        insert_canon(p + "hc_ffn_down.weight", std::move(base_e));
+      } else if (sub == "mlp_hyper_connection.input_mix_weight_up.weight") {
+        insert_canon(p + "hc_ffn_up.weight", std::move(base_e));
+      } else if (sub == "mlp_hyper_connection.block_inject_weight.weight") {
+        insert_canon(p + "hc_ffn_inject.weight", std::move(base_e));
+      }
+      // PLE layer & n-gram embedding shards.
+      else if (sub == "ple.key_proj.weight") {
+        insert_canon(p + "ple_key.weight", std::move(base_e));
+      } else if (sub == "ple.value_proj.weight") {
+        insert_canon(p + "ple_value.weight", std::move(base_e));
+      } else if (sub == "ple.norm_key.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "ple_norm_key.weight", std::move(base_e));
+      } else if (sub == "ple.norm_query.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "ple_norm_query.weight", std::move(base_e));
+      } else if (sub == "ple.norm_conv.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "ple_norm_conv.weight", std::move(base_e));
+      } else if (sub == "ple.conv1d.weight") {
+        if (base_e.shape.size() == 3 && base_e.shape[1] == 1) {
+          base_e.shape = {base_e.shape[0], base_e.shape[2]};
+        }
+        insert_canon(p + "ple_conv1d.weight", std::move(base_e));
+      } else if (sub == "ple.ple_embedding.layer_multipliers") {
+        c.ple_layer_multipliers = read_i64_entry_as_u64(*sf, t);
+      } else if (sub == "ple.ple_embedding.ngram_heads_offsets") {
+        c.ple_head_offsets = read_i64_entry_as_u64(*sf, t);
+      } else if (sub == "ple.ple_embedding.ngram_heads_vocab_sizes") {
+        c.ple_head_vocab_sizes = read_i64_entry_as_u64(*sf, t);
+      } else if (sub == "ple.ple_embedding.ngram_embedding.weight_scale") {
+        validate_scalar_entry(base_e, "ple.weight_scale");
+        std::vector<std::uint8_t> raw(static_cast<std::size_t>(t.bytes));
+        sf->read_range(t.offset, raw.size(), raw.data());
+        if (t.dtype == "F32") {
+          float sc = 1.0f;
+          std::memcpy(&sc, raw.data(), sizeof(float));
+          ple_scale_opt = sc;
+        } else {
+          std::uint16_t b = 0;
+          std::memcpy(&b, raw.data(), 2);
+          ple_scale_opt = bf16_to_f32_host(b);
+        }
+      } else if (sub == "ple.ple_embedding.ngram_embedding.weight") {
+        ple_shard_dtype = t.dtype;
+        ple_shards_map[0] = std::move(base_e);
+      } else if (sub.starts_with("ple.ple_embedding.ngram_embedding.shard_") && sub.ends_with(".weight")) {
+        const std::string_view mid = sub.substr(
+            std::strlen("ple.ple_embedding.ngram_embedding.shard_"),
+            sub.size() - std::strlen("ple.ple_embedding.ngram_embedding.shard_") - std::strlen(".weight"));
+        int shard_idx = -1;
+        if (!parse_nonneg_int(mid, shard_idx)) {
+          throw std::invalid_argument("HF qwen4_moe invalid PLE shard index in '" + t.name + "'");
+        }
+        if (ple_shard_dtype.empty()) {
+          ple_shard_dtype = t.dtype;
+        } else if (ple_shard_dtype != t.dtype) {
+          throw std::invalid_argument("HF qwen4_moe inconsistent PLE shard dtypes");
+        }
+        ple_shards_map[shard_idx] = std::move(base_e);
+      }
+      // GDN linear attention.
+      else if (sub == "linear_attn.in_proj_qkv.weight") {
+        insert_canon(p + "attn_qkv.weight", std::move(base_e));
+      } else if (sub == "linear_attn.in_proj_z.weight") {
+        insert_canon(p + "attn_gate.weight", std::move(base_e));
+      } else if (sub == "linear_attn.in_proj_a.weight") {
+        insert_canon(p + "ssm_alpha.weight", std::move(base_e));
+      } else if (sub == "linear_attn.in_proj_b.weight") {
+        insert_canon(p + "ssm_beta.weight", std::move(base_e));
+      } else if (sub == "linear_attn.out_proj.weight") {
+        insert_canon(p + "ssm_out.weight", std::move(base_e));
+      } else if (sub == "linear_attn.conv1d.weight") {
+        if (base_e.shape.size() == 3 && base_e.shape[1] == 1) {
+          base_e.shape = {base_e.shape[0], base_e.shape[2]};
+        }
+        insert_canon(p + "ssm_conv1d.weight", std::move(base_e));
+      } else if (sub == "linear_attn.dt_bias") {
+        insert_canon(p + "ssm_dt.bias", std::move(base_e));
+      } else if (sub == "linear_attn.A_log") {
+        base_e.transform = TensorReadTransform::NegExp;
+        insert_canon(p + "ssm_a", std::move(base_e));
+      } else if (sub == "linear_attn.norm.weight") {
+        // Qwen4MoeTextRMSNormGated uses raw weight (NO +1 fold!).
+        insert_canon(p + "ssm_norm.weight", std::move(base_e));
+      }
+      // Full attention + fused QSA indexer (Delta 1 zero-copy slice).
+      else if (sub == "self_attn.q_proj.weight") {
+        insert_canon(p + "attn_q.weight", std::move(base_e));
+      } else if (sub == "self_attn.k_proj.weight") {
+        insert_canon(p + "attn_k.weight", std::move(base_e));
+      } else if (sub == "self_attn.v_proj.weight") {
+        insert_canon(p + "attn_v.weight", std::move(base_e));
+      } else if (sub == "self_attn.o_proj.weight") {
+        insert_canon(p + "attn_output.weight", std::move(base_e));
+      } else if (sub == "self_attn.q_norm.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "attn_q_norm.weight", std::move(base_e));
+      } else if (sub == "self_attn.k_norm.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "attn_k_norm.weight", std::move(base_e));
+      } else if (sub == "self_attn.indexer.index_qk_proj.weight") {
+        if (base_e.dtype != "BF16" && base_e.dtype != "F32") {
+          throw std::invalid_argument("HF qwen4_moe index_qk_proj must be BF16 or F32, got '" + base_e.dtype + "'");
+        }
+        const std::int64_t q_rows =
+            static_cast<std::int64_t>(c.indexer_head_count) * static_cast<std::int64_t>(c.indexer_key_length);
+        const std::int64_t k_rows = static_cast<std::int64_t>(c.indexer_key_length);
+        if (base_e.shape.size() != 2 || base_e.shape[0] != (q_rows + k_rows) || base_e.shape[1] != c.hidden_size) {
+          throw std::invalid_argument("HF qwen4_moe index_qk_proj shape mismatch at layer " + std::to_string(il));
+        }
+        const std::uint64_t eb = (base_e.dtype == "BF16") ? 2u : 4u;
+        const std::uint64_t q_bytes =
+            checked_mul_u64(checked_mul_u64(static_cast<std::uint64_t>(q_rows),
+                                            static_cast<std::uint64_t>(c.hidden_size), "qsa q_proj numel"),
+                            eb, "qsa q_proj bytes");
+        const std::uint64_t k_bytes =
+            checked_mul_u64(checked_mul_u64(static_cast<std::uint64_t>(k_rows),
+                                            static_cast<std::uint64_t>(c.hidden_size), "qsa k_proj numel"),
+                            eb, "qsa k_proj bytes");
+        SafetensorsEntry qe = base_e;
+        qe.shape = {q_rows, c.hidden_size};
+        qe.byte_size = q_bytes;
+        SafetensorsEntry ke = base_e;
+        ke.shape = {k_rows, c.hidden_size};
+        ke.data_offset = checked_add_u64(base_e.data_offset, q_bytes, "qsa k_proj offset");
+        ke.byte_size = k_bytes;
+        insert_canon(p + "indexer.q_proj.weight", std::move(qe));
+        insert_canon(p + "indexer.k_proj.weight", std::move(ke));
+      } else if (sub == "self_attn.indexer.q_layernorm.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "indexer.q_norm.weight", std::move(base_e));
+      } else if (sub == "self_attn.indexer.k_layernorm.weight") {
+        base_e.transform = TensorReadTransform::AddOne;
+        insert_canon(p + "indexer.k_norm.weight", std::move(base_e));
+      }
+      // MoE router + shared expert + per-expert 128x128 block-FP8 weights.
+      else if (sub == "mlp.gate.weight") {
+        insert_canon(p + "ffn_gate_inp.weight", std::move(base_e));
+      } else if (sub == "mlp.shared_expert_gate.weight") {
+        if (base_e.shape.size() == 2 && base_e.shape[0] == 1) {
+          base_e.shape = {base_e.shape[1]};
+        }
+        insert_canon(p + "ffn_gate_inp_shexp.weight", std::move(base_e));
+      } else if (sub == "mlp.shared_expert.gate_proj.weight") {
+        insert_canon(p + "ffn_gate_shexp.weight", std::move(base_e));
+      } else if (sub == "mlp.shared_expert.up_proj.weight") {
+        insert_canon(p + "ffn_up_shexp.weight", std::move(base_e));
+      } else if (sub == "mlp.shared_expert.down_proj.weight") {
+        insert_canon(p + "ffn_down_shexp.weight", std::move(base_e));
+      } else if (sub.starts_with("mlp.experts.")) {
+        const std::string_view erest = sub.substr(std::strlen("mlp.experts."));
+        const std::size_t edot = erest.find('.');
+        int e_idx = -1;
+        if (edot != std::string_view::npos && parse_nonneg_int(erest.substr(0, edot), e_idx) && e_idx >= 0 &&
+            e_idx < c.expert_count) {
+          const std::string_view esub = erest.substr(edot + 1);
+          const std::string es = std::to_string(e_idx);
+          if (esub == "gate_proj.weight") {
+            if (base_e.dtype == "F8_E4M3") {
+              set.layer_kinds_[p + "ffn_gate_exps"] = ElasticTensorKind::Fp8Block128;
+              any_fp8_block_experts = true;
+            }
+            insert_canon(p + "ffn_gate_exps." + es + ".weight", std::move(base_e));
+          } else if (esub == "gate_proj.weight_scale_inv") {
+            insert_canon(p + "ffn_gate_exps." + es + ".weight_scale_inv", std::move(base_e));
+          } else if (esub == "up_proj.weight") {
+            if (base_e.dtype == "F8_E4M3") {
+              set.layer_kinds_[p + "ffn_up_exps"] = ElasticTensorKind::Fp8Block128;
+              any_fp8_block_experts = true;
+            }
+            insert_canon(p + "ffn_up_exps." + es + ".weight", std::move(base_e));
+          } else if (esub == "up_proj.weight_scale_inv") {
+            insert_canon(p + "ffn_up_exps." + es + ".weight_scale_inv", std::move(base_e));
+          } else if (esub == "down_proj.weight") {
+            if (base_e.dtype == "F8_E4M3") {
+              set.layer_kinds_[p + "ffn_down_exps"] = ElasticTensorKind::Fp8Block128;
+              any_fp8_block_experts = true;
+            }
+            insert_canon(p + "ffn_down_exps." + es + ".weight", std::move(base_e));
+          } else if (esub == "down_proj.weight_scale_inv") {
+            insert_canon(p + "ffn_down_exps." + es + ".weight_scale_inv", std::move(base_e));
+          }
+        }
+      }
+    }
+    set.shards_.push_back(std::move(si));
+  }
+
+  // Register PLE shards (FP8/BF16/F32) under canonical ple.chunk_{i}.{fp8|bf16|f32} names.
+  if (!ple_shards_map.empty()) {
+    set.ple_num_shards_ = static_cast<int>(ple_shards_map.size());
+    std::string ext;
+    if (ple_shard_dtype == "F8_E4M3") {
+      set.ple_format_ = "fp8";
+      ext = ".fp8";
+      if (!ple_scale_opt.has_value()) {
+        throw std::invalid_argument("HF qwen4_moe FP8 PLE shards missing ngram_embedding.weight_scale");
+      }
+    } else if (ple_shard_dtype == "BF16") {
+      set.ple_format_ = "bf16";
+      ext = ".bf16";
+    } else if (ple_shard_dtype == "F32") {
+      set.ple_format_ = "f32";
+      ext = ".f32";
+    } else {
+      throw std::invalid_argument("HF qwen4_moe unsupported PLE shard dtype '" + ple_shard_dtype + "'");
+    }
+    const float ple_scale = ple_scale_opt.value_or(1.0f);
+    set.ple_chunk_scale2_.assign(static_cast<std::size_t>(set.ple_num_shards_), ple_scale);
+    std::uint64_t total_ple_rows = 0;
+    for (int i = 0; i < set.ple_num_shards_; ++i) {
+      auto it = ple_shards_map.find(i);
+      if (it == ple_shards_map.end()) {
+        throw std::invalid_argument("HF qwen4_moe non-contiguous PLE shard index missing shard_" + std::to_string(i));
+      }
+      auto& e = it->second;
+      if (e.shape.size() != 2 || e.shape[0] <= 0 || e.shape[1] != c.ple_head_dim) {
+        throw std::invalid_argument("HF qwen4_moe PLE shard_" + std::to_string(i) + " shape mismatch");
+      }
+      const std::uint64_t rows = static_cast<std::uint64_t>(e.shape[0]);
+      if (i == 0) {
+        set.ple_chunk_rows_ = rows;
+      } else if (i + 1 < set.ple_num_shards_ && rows != set.ple_chunk_rows_) {
+        throw std::invalid_argument("HF qwen4_moe non-final PLE shard_" + std::to_string(i) + " row count mismatch");
+      } else if (rows > set.ple_chunk_rows_) {
+        throw std::invalid_argument("HF qwen4_moe final PLE shard_" + std::to_string(i) + " exceeds chunk_rows");
+      }
+      total_ple_rows = checked_add_u64(total_ple_rows, rows, "hf total_ple_rows");
+      insert_canon("ple.chunk_" + std::to_string(i) + ext, std::move(e));
+    }
+    // Check PLE head ranges fit inside total_ple_rows.
+    const std::size_t n_ple_heads = static_cast<std::size_t>(std::max(0, c.ple_n_heads()));
+    if (c.ple_head_offsets.size() == n_ple_heads && c.ple_head_vocab_sizes.size() == n_ple_heads) {
+      for (std::size_t h = 0; h < n_ple_heads; ++h) {
+        if (checked_add_u64(c.ple_head_offsets[h], c.ple_head_vocab_sizes[h], "hf ple end_row") > total_ple_rows) {
+          throw std::invalid_argument("HF qwen4_moe PLE head vocab exceeds PLE shard row count");
+        }
+      }
+    }
+  } else {
+    set.ple_format_ = "external";
+    set.ple_num_shards_ = 0;
+  }
+
+  const auto& te = set.require_tensor("token_embd.weight");
+  if (te.shape.size() != 2 || te.shape[0] <= 0 || te.shape[1] != c.hidden_size) {
+    throw std::invalid_argument("HF qwen4_moe embed_tokens.weight shape mismatch");
+  }
+  c.vocab_size = static_cast<int>(te.shape[0]);
+  c.finalize_and_validate();
+
+  set.validate_qwen4exp_tensor_schema();
+  const ElasticLinearLayout emb_lay = set.validate_dense_linear("token_embd.weight", c.vocab_size, c.hidden_size);
+  set.embed_kind_ = emb_lay.kind;
+  set.embed_scale_ = 1.0f;
+
+  set.profile_ = any_fp8_block_experts ? "hf_qwen4_moe_fp8" : "hf_qwen4_moe_bf16";
+  set.identity_.format = ingine::model::CheckpointFormat::Safetensors;
+  set.identity_.schema_variant = any_fp8_block_experts ? "qwen4_moe_hf_fp8_block128" : "qwen4_moe_hf_bf16";
+  set.identity_.model_id = c.model_name;
+  set.identity_.shard_count = static_cast<std::uint32_t>(set.shards_.size());
+  set.identity_.weight_manifest_verified = true;
+  set.identity_.verification_level = ingine::model::VerificationLevel::HeadersOnly;
+  set.resolve_cached_entries();
+  set.map_ple_shards();
   return set;
 }
 
@@ -552,6 +1221,11 @@ Qwen4ExpElasticSet::Qwen4ExpElasticSet(const Qwen4ExpElasticSet& other)
       identity_(other.identity_),
       profile_(other.profile_),
       ple_format_(other.ple_format_),
+      is_hf_qwen4_moe_(other.is_hf_qwen4_moe_),
+      fp8_block_n_(other.fp8_block_n_),
+      fp8_block_k_(other.fp8_block_k_),
+      ple_mmap_active_(other.ple_mmap_active_),
+      ple_mmap_bytes_(other.ple_mmap_bytes_),
       ple_num_shards_(other.ple_num_shards_),
       ple_chunk_rows_(other.ple_chunk_rows_),
       total_tensor_bytes_(other.total_tensor_bytes_),
@@ -570,6 +1244,11 @@ Qwen4ExpElasticSet& Qwen4ExpElasticSet::operator=(const Qwen4ExpElasticSet& othe
   identity_ = other.identity_;
   profile_ = other.profile_;
   ple_format_ = other.ple_format_;
+  is_hf_qwen4_moe_ = other.is_hf_qwen4_moe_;
+  fp8_block_n_ = other.fp8_block_n_;
+  fp8_block_k_ = other.fp8_block_k_;
+  ple_mmap_active_ = other.ple_mmap_active_;
+  ple_mmap_bytes_ = other.ple_mmap_bytes_;
   ple_num_shards_ = other.ple_num_shards_;
   ple_chunk_rows_ = other.ple_chunk_rows_;
   total_tensor_bytes_ = other.total_tensor_bytes_;
@@ -594,6 +1273,13 @@ void Qwen4ExpElasticSet::resolve_cached_entries() {
     auto& dst = ple_chunk_entries_[static_cast<std::size_t>(i)];
     if (ple_format_ == "f32") {
       dst.f32 = find_tensor(pref + ".f32");
+    } else if (ple_format_ == "bf16") {
+      dst.bf16 = find_tensor(pref + ".bf16");
+    } else if (ple_format_ == "fp8") {
+      dst.fp8 = find_tensor(pref + ".fp8");
+      dst.scale2 = (static_cast<std::size_t>(i) < ple_chunk_scale2_.size())
+                       ? ple_chunk_scale2_[static_cast<std::size_t>(i)]
+                       : 1.0f;
     } else if (ple_format_ == "q8_0") {
       dst.q8_0_raw = find_tensor(pref + ".q8_0_raw");
     } else if (ple_format_ == "nvfp4" || ple_format_ == "nvfp4_interleaved") {
@@ -607,6 +1293,51 @@ void Qwen4ExpElasticSet::resolve_cached_entries() {
                        : 1.0f;
     }
   }
+}
+
+void Qwen4ExpElasticSet::map_ple_shards() noexcept {
+  ple_mmap_active_ = false;
+  ple_mmap_bytes_ = 0;
+  if (ple_chunk_entries_.empty()) return;
+  std::set<std::size_t> ple_shard_ids;
+  auto collect = [&](const SafetensorsEntry* e) {
+    if (e != nullptr && e->shard_index < shards_.size()) ple_shard_ids.insert(e->shard_index);
+  };
+  for (const auto& ch : ple_chunk_entries_) {
+    collect(ch.f32);
+    collect(ch.bf16);
+    collect(ch.fp8);
+    collect(ch.q8_0_raw);
+    collect(ch.nvfp4_interleaved);
+    collect(ch.codes);
+    collect(ch.scales);
+  }
+  for (std::size_t sidx : ple_shard_ids) {
+    auto& si = shards_[sidx];
+    if (!si.file || si.file->is_weight_pack() || si.file->fd() < 0 || si.file_size == 0) continue;
+    if (!si.mmap) {
+      auto region = std::make_shared<MappedShardRegion>(si.file->fd(), si.file_size);
+      if (region->base != nullptr) {
+        si.mmap = std::move(region);
+      }
+    }
+    if (si.mmap && si.mmap->base != nullptr) {
+      ple_mmap_active_ = true;
+      ple_mmap_bytes_ += static_cast<std::uint64_t>(si.mmap->size);
+    }
+  }
+}
+
+const std::uint8_t* Qwen4ExpElasticSet::try_mmap_ptr(const SafetensorsEntry& entry, std::uint64_t rel_offset,
+                                                     std::size_t len) const noexcept {
+  if (entry.shard_index >= shards_.size()) return nullptr;
+  const auto& si = shards_[entry.shard_index];
+  if (!si.mmap || si.mmap->base == nullptr) return nullptr;
+  if (rel_offset > entry.byte_size || len > entry.byte_size - rel_offset) return nullptr;
+  if (entry.data_offset > std::numeric_limits<std::uint64_t>::max() - rel_offset) return nullptr;
+  const std::uint64_t abs_off = entry.data_offset + rel_offset;
+  if (abs_off > si.mmap->size || len > si.mmap->size - abs_off) return nullptr;
+  return si.mmap->base + abs_off;
 }
 
 const SafetensorsEntry* Qwen4ExpElasticSet::find_tensor(const std::string& name) const noexcept {
@@ -690,6 +1421,38 @@ ElasticLinearLayout Qwen4ExpElasticSet::validate_dense_linear(const std::string&
   lay.weight = &ew;
   lay.out_features = expected_out_features;
   lay.in_features = expected_in_features;
+
+  if (declared.has_value() && *declared == ElasticTensorKind::Fp8Block128) {
+    if (ew.dtype != "F8_E4M3") {
+      throw std::invalid_argument("dense block-FP8 weight '" + weight_name + "' must have dtype F8_E4M3, got '" +
+                                  ew.dtype + "'");
+    }
+    if (ew.shape.size() != 2 || ew.shape[0] != expected_out_features || ew.shape[1] != expected_in_features) {
+      throw std::invalid_argument("dense block-FP8 weight '" + weight_name + "' shape mismatch");
+    }
+    const std::uint64_t expected_w_bytes = checked_mul_u64(out_u, in_u, "dense block fp8 bytes");
+    if (ew.byte_size != expected_w_bytes) {
+      throw std::invalid_argument("dense block-FP8 weight '" + weight_name + "' byte size mismatch");
+    }
+    const int s_rows = (expected_out_features + fp8_block_n_ - 1) / fp8_block_n_;
+    const int s_cols = (expected_in_features + fp8_block_k_ - 1) / fp8_block_k_;
+    const auto& esc = require_tensor(prefix + ".weight_scale_inv");
+    if ((esc.dtype != "F32" && esc.dtype != "BF16") || esc.shape.size() != 2 || esc.shape[0] != s_rows ||
+        esc.shape[1] != s_cols) {
+      throw std::invalid_argument("dense block-FP8 scale '" + esc.name + "' shape/dtype mismatch");
+    }
+    const std::uint64_t scale_elems = checked_mul_u64(static_cast<std::uint64_t>(s_rows),
+                                                      static_cast<std::uint64_t>(s_cols), "dense block fp8 scale elems");
+    const std::uint64_t eb = (esc.dtype == "F32") ? 4u : 2u;
+    if (esc.byte_size != checked_mul_u64(scale_elems, eb, "dense block fp8 scale bytes")) {
+      throw std::invalid_argument("dense block-FP8 scale '" + esc.name + "' byte size mismatch");
+    }
+    lay.kind = ElasticTensorKind::Fp8Block128;
+    lay.scale = &esc;
+    lay.expected_weight_bytes = expected_w_bytes;
+    lay.expected_scale_bytes = checked_mul_u64(scale_elems, sizeof(float), "dense block fp8 f32 scale bytes");
+    return lay;
+  }
 
   if (declared.has_value() && *declared == ElasticTensorKind::Fp8) {
     if (ew.dtype != "F8_E4M3") {
@@ -794,9 +1557,77 @@ ElasticExpertLayout Qwen4ExpElasticSet::validate_moe_experts(const std::string& 
     throw std::invalid_argument("validate_moe_experts invalid expected dimensions on '" + prefix + "'");
   }
   const auto declared = find_layer_kind(prefix);
+  if (declared.has_value() && *declared == ElasticTensorKind::Fp8Block128) {
+    const std::uint64_t out_u = static_cast<std::uint64_t>(expected_out_features);
+    const std::uint64_t in_u = static_cast<std::uint64_t>(expected_in_features);
+    const int bn = fp8_block_n_;
+    const int bk = fp8_block_k_;
+    const int s_rows = (expected_out_features + bn - 1) / bn;
+    const int s_cols = (expected_in_features + bk - 1) / bk;
+    const std::uint64_t per_exp_code_bytes = checked_mul_u64(out_u, in_u, "moe fp8 block code bytes");
+    const std::uint64_t per_exp_scale_elems =
+        checked_mul_u64(static_cast<std::uint64_t>(s_rows), static_cast<std::uint64_t>(s_cols),
+                        "moe fp8 block scale elems");
+    const std::uint64_t per_exp_scale_f32_bytes =
+        checked_mul_u64(per_exp_scale_elems, sizeof(float), "moe fp8 block scale bytes");
+
+    ElasticExpertLayout lay;
+    lay.kind = ElasticTensorKind::Fp8Block128;
+    lay.expert_count = expected_expert_count;
+    lay.out_features = expected_out_features;
+    lay.in_features = expected_in_features;
+    lay.block_n = bn;
+    lay.block_k = bk;
+    lay.per_expert_code_bytes = per_exp_code_bytes;
+    lay.per_expert_scale_bytes = per_exp_scale_f32_bytes;
+
+    if (find_tensor(prefix + ".0.weight") != nullptr) {
+      lay.per_expert_weights.reserve(static_cast<std::size_t>(expected_expert_count));
+      lay.per_expert_scales.reserve(static_cast<std::size_t>(expected_expert_count));
+      for (int e = 0; e < expected_expert_count; ++e) {
+        const std::string ep = prefix + "." + std::to_string(e);
+        const auto& ew = require_tensor(ep + ".weight");
+        if (ew.dtype != "F8_E4M3" || ew.shape.size() != 2 || ew.shape[0] != expected_out_features ||
+            ew.shape[1] != expected_in_features || ew.byte_size != per_exp_code_bytes) {
+          throw std::invalid_argument("MoE FP8 block weight mismatch on '" + ew.name + "'");
+        }
+        const auto& esc = require_tensor(ep + ".weight_scale_inv");
+        if ((esc.dtype != "F32" && esc.dtype != "BF16") || esc.shape.size() != 2 || esc.shape[0] != s_rows ||
+            esc.shape[1] != s_cols) {
+          throw std::invalid_argument("MoE FP8 block weight_scale_inv mismatch on '" + esc.name + "'");
+        }
+        const std::uint64_t eb = (esc.dtype == "F32") ? 4u : 2u;
+        if (esc.byte_size != checked_mul_u64(per_exp_scale_elems, eb, "moe fp8 scale bytes")) {
+          throw std::invalid_argument("MoE FP8 block weight_scale_inv byte size mismatch on '" + esc.name + "'");
+        }
+        lay.per_expert_weights.push_back(&ew);
+        lay.per_expert_scales.push_back(&esc);
+      }
+      lay.weight = lay.per_expert_weights.front();
+      lay.scale = lay.per_expert_scales.front();
+      return lay;
+    }
+
+    const std::uint64_t e_u = static_cast<std::uint64_t>(expected_expert_count);
+    const auto& ew = require_tensor(prefix + ".weight");
+    if (ew.dtype != "F8_E4M3" || ew.shape.size() != 3 || ew.shape[0] != expected_expert_count ||
+        ew.shape[1] != expected_out_features || ew.shape[2] != expected_in_features ||
+        ew.byte_size != checked_mul_u64(e_u, per_exp_code_bytes, "moe fp8 3d weight bytes")) {
+      throw std::invalid_argument("MoE stacked FP8 block weight mismatch on '" + ew.name + "'");
+    }
+    const auto& esc = require_tensor(prefix + ".weight_scale_inv");
+    if ((esc.dtype != "F32" && esc.dtype != "BF16") || esc.shape.size() != 3 ||
+        esc.shape[0] != expected_expert_count || esc.shape[1] != s_rows || esc.shape[2] != s_cols) {
+      throw std::invalid_argument("MoE stacked FP8 block scale mismatch on '" + esc.name + "'");
+    }
+    lay.weight = &ew;
+    lay.scale = &esc;
+    return lay;
+  }
+
   if (!declared.has_value() || !is_packed_codebook_kind(*declared)) {
     throw std::invalid_argument("MoE expert tensor '" + prefix +
-                                "' must declare quant_algo in {NVFP4, ATLAS3, ATLAS2}");
+                                "' must declare quant_algo in {NVFP4, ATLAS3, ATLAS2, Fp8Block128}");
   }
 
   const std::uint64_t e_u = static_cast<std::uint64_t>(expected_expert_count);
@@ -987,34 +1818,39 @@ std::vector<std::uint8_t> Qwen4ExpElasticSet::read_tensor_raw(const SafetensorsE
 }
 
 std::vector<float> Qwen4ExpElasticSet::read_tensor_f32(const SafetensorsEntry& entry) const {
+  std::vector<float> out;
   if (entry.dtype == "F32") {
     if ((entry.byte_size % sizeof(float)) != 0) {
       throw std::invalid_argument("read_tensor_f32 misaligned F32 byte size (" + std::to_string(entry.byte_size) +
                                   ") on " + entry.name);
     }
     const auto raw = read_tensor_raw(entry);
-    std::vector<float> out(raw.size() / sizeof(float));
+    out.resize(raw.size() / sizeof(float));
     if (!raw.empty()) {
       std::memcpy(out.data(), raw.data(), raw.size());
     }
-    return out;
-  }
-  if (entry.dtype == "BF16") {
+  } else if (entry.dtype == "BF16") {
     if ((entry.byte_size % 2u) != 0) {
       throw std::invalid_argument("read_tensor_f32 misaligned BF16 byte size (" + std::to_string(entry.byte_size) +
                                   ") on " + entry.name);
     }
     const auto raw = read_tensor_raw(entry);
     const std::size_t n = raw.size() / 2u;
-    std::vector<float> out(n);
+    out.resize(n);
     for (std::size_t i = 0; i < n; ++i) {
       std::uint16_t b = 0;
       std::memcpy(&b, raw.data() + 2 * i, 2);
       out[i] = bf16_to_f32_host(b);
     }
-    return out;
+  } else {
+    throw std::invalid_argument("read_tensor_f32 unsupported dtype '" + entry.dtype + "' on " + entry.name);
   }
-  throw std::invalid_argument("read_tensor_f32 unsupported dtype '" + entry.dtype + "' on " + entry.name);
+  if (entry.transform == TensorReadTransform::AddOne) {
+    for (float& v : out) v += 1.0f;
+  } else if (entry.transform == TensorReadTransform::NegExp) {
+    for (float& v : out) v = -std::exp(v);
+  }
+  return out;
 }
 
 float Qwen4ExpElasticSet::read_scalar_f32(const SafetensorsEntry& entry) const {
@@ -1113,6 +1949,65 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
     throw std::out_of_range("read_ple_row_f32 row_idx exceeds embedded PLE shard range");
   }
   const auto& chunk = ple_chunk_entries_[static_cast<std::size_t>(si_u64)];
+  if (chunk.fp8 != nullptr) {
+    const auto& e = *chunk.fp8;
+    if (local_row >= static_cast<std::uint64_t>(e.shape.at(0)) ||
+        static_cast<std::int64_t>(D) != e.shape.at(1)) {
+      throw std::out_of_range("read_ple_row_f32 fp8 row/dim mismatch");
+    }
+    const std::uint64_t rel_off = checked_mul_u64(local_row, D, "ple fp8 offset");
+    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
+    if (const std::uint8_t* mp = try_mmap_ptr(e, rel_off, D)) {
+      for (std::size_t i = 0; i < D; ++i) out[i] = decode_e4m3fn_host(mp[i]) * chunk.scale2;
+      return;
+    }
+    std::array<std::uint8_t, 512> raw_stack{};
+    std::vector<std::uint8_t> raw_heap;
+    std::span<std::uint8_t> raw;
+    if (D <= raw_stack.size()) {
+      raw = std::span<std::uint8_t>(raw_stack.data(), D);
+    } else {
+      raw_heap.resize(D);
+      raw = raw_heap;
+    }
+    read_tensor_bytes(e, rel_off, raw);
+    for (std::size_t i = 0; i < D; ++i) out[i] = decode_e4m3fn_host(raw[i]) * chunk.scale2;
+    return;
+  }
+  if (chunk.bf16 != nullptr) {
+    const auto& e = *chunk.bf16;
+    if (local_row >= static_cast<std::uint64_t>(e.shape.at(0)) ||
+        static_cast<std::int64_t>(D) != e.shape.at(1)) {
+      throw std::out_of_range("read_ple_row_f32 bf16 row/dim mismatch");
+    }
+    const std::uint64_t row_bytes = checked_mul_u64(D, 2u, "ple bf16 row bytes");
+    const std::uint64_t rel_off = checked_mul_u64(local_row, row_bytes, "ple bf16 offset");
+    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
+    if (const std::uint8_t* mp = try_mmap_ptr(e, rel_off, static_cast<std::size_t>(row_bytes))) {
+      for (std::size_t i = 0; i < D; ++i) {
+        std::uint16_t b = 0;
+        std::memcpy(&b, mp + 2 * i, 2);
+        out[i] = bf16_to_f32_host(b);
+      }
+      return;
+    }
+    std::array<std::uint8_t, 1024> raw_stack{};
+    std::vector<std::uint8_t> raw_heap;
+    std::span<std::uint8_t> raw;
+    if (row_bytes <= raw_stack.size()) {
+      raw = std::span<std::uint8_t>(raw_stack.data(), static_cast<std::size_t>(row_bytes));
+    } else {
+      raw_heap.resize(static_cast<std::size_t>(row_bytes));
+      raw = raw_heap;
+    }
+    read_tensor_bytes(e, rel_off, raw);
+    for (std::size_t i = 0; i < D; ++i) {
+      std::uint16_t b = 0;
+      std::memcpy(&b, raw.data() + 2 * i, 2);
+      out[i] = bf16_to_f32_host(b);
+    }
+    return;
+  }
   if (chunk.f32 != nullptr) {
     const auto& e = *chunk.f32;
     if (local_row >= static_cast<std::uint64_t>(e.shape.at(0)) ||
@@ -1120,9 +2015,14 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
       throw std::out_of_range("read_ple_row_f32 f32 row/dim mismatch");
     }
     const std::uint64_t row_bytes = checked_mul_u64(D, sizeof(float), "ple f32 row bytes");
+    const std::uint64_t rel_off = checked_mul_u64(local_row, row_bytes, "ple f32 offset");
     ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
+    if (const std::uint8_t* mp = try_mmap_ptr(e, rel_off, static_cast<std::size_t>(row_bytes))) {
+      std::memcpy(out.data(), mp, static_cast<std::size_t>(row_bytes));
+      return;
+    }
     read_tensor_bytes(
-        e, checked_mul_u64(local_row, row_bytes, "ple f32 offset"),
+        e, rel_off,
         std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(out.data()), static_cast<std::size_t>(row_bytes)));
     return;
   }
@@ -1135,6 +2035,12 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
     if (rb != (D / 32) * 34) {
       throw std::invalid_argument("read_ple_row_f32 q8_0 row byte width mismatch");
     }
+    const std::uint64_t rel_off = checked_mul_u64(local_row, rb, "ple q8_0 offset");
+    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
+    if (const std::uint8_t* mp = try_mmap_ptr(e, rel_off, rb)) {
+      dequantize_row_to_f32(8u, std::span<const std::uint8_t>(mp, rb), out);
+      return;
+    }
     std::array<std::uint8_t, 1024> raw_stack{};
     std::vector<std::uint8_t> raw_heap;
     std::span<std::uint8_t> raw;
@@ -1144,8 +2050,7 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
       raw_heap.resize(rb);
       raw = raw_heap;
     }
-    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
-    read_tensor_bytes(e, checked_mul_u64(local_row, rb, "ple q8_0 offset"), raw);
+    read_tensor_bytes(e, rel_off, raw);
     dequantize_row_to_f32(8u, raw, out);
     return;
   }
@@ -1158,6 +2063,13 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
         static_cast<std::int64_t>(row_bytes) != e.shape.at(1)) {
       throw std::out_of_range("read_ple_row_f32 nvfp4_interleaved row/dim mismatch");
     }
+    const std::uint64_t rel_off = checked_mul_u64(local_row, row_bytes, "ple nvfp4_interleaved offset");
+    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
+    if (const std::uint8_t* mp = try_mmap_ptr(e, rel_off, row_bytes)) {
+      dequant_nvfp4_row_host(std::span<const std::uint8_t>(mp, code_bytes),
+                             std::span<const std::uint8_t>(mp + code_bytes, scale_bytes), chunk.scale2, out);
+      return;
+    }
     std::array<std::uint8_t, 576> raw_stack{};
     std::vector<std::uint8_t> raw_heap;
     std::span<std::uint8_t> raw;
@@ -1167,8 +2079,7 @@ void Qwen4ExpElasticSet::read_ple_row_f32(std::uint64_t row_idx, std::span<float
       raw_heap.resize(row_bytes);
       raw = raw_heap;
     }
-    ple_read_calls_.calls.fetch_add(1u, std::memory_order_relaxed);
-    read_tensor_bytes(e, checked_mul_u64(local_row, row_bytes, "ple nvfp4_interleaved offset"), raw);
+    read_tensor_bytes(e, rel_off, raw);
     dequant_nvfp4_row_host(raw.first(code_bytes), raw.subspan(code_bytes, scale_bytes), chunk.scale2, out);
     return;
   }
@@ -1214,13 +2125,25 @@ std::size_t Qwen4ExpElasticSet::prefetch_ple_rows(std::span<const std::uint64_t>
   const std::uint64_t D = static_cast<std::uint64_t>(config_.ple_head_dim);
   std::vector<Qwen4ExpPrefetchExtent> extents;
   extents.reserve(row_indices.size() * 2u);
+  struct MmapExtent {
+    std::size_t shard_index = 0;
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+  };
+  std::vector<MmapExtent> mmap_extents;
+  mmap_extents.reserve(row_indices.size() * 2u);
 
   auto push_entry_extent = [&](const SafetensorsEntry& e, std::uint64_t rel_off, std::uint64_t len) noexcept {
     if (e.shard_index >= shards_.size() || !shards_[e.shard_index].file) return;
-    const auto& sf = *shards_[e.shard_index].file;
-    if (sf.is_weight_pack() || sf.fd() < 0) return;
     if (rel_off > e.byte_size || len == 0 || len > e.byte_size - rel_off) return;
     if (e.data_offset > std::numeric_limits<std::uint64_t>::max() - rel_off) return;
+    const auto& si = shards_[e.shard_index];
+    if (si.mmap && si.mmap->base != nullptr) {
+      mmap_extents.push_back(MmapExtent{e.shard_index, e.data_offset + rel_off, len});
+      return;
+    }
+    const auto& sf = *si.file;
+    if (sf.is_weight_pack() || sf.fd() < 0) return;
     extents.push_back(Qwen4ExpPrefetchExtent{sf.fd(), e.data_offset + rel_off, len});
   };
 
@@ -1232,7 +2155,16 @@ std::size_t Qwen4ExpElasticSet::prefetch_ple_rows(std::span<const std::uint64_t>
       continue;
     }
     const auto& chunk = ple_chunk_entries_[static_cast<std::size_t>(si_u64)];
-    if (chunk.f32 != nullptr) {
+    if (chunk.fp8 != nullptr) {
+      if (local_row <= std::numeric_limits<std::uint64_t>::max() / D) {
+        push_entry_extent(*chunk.fp8, local_row * D, D);
+      }
+    } else if (chunk.bf16 != nullptr) {
+      const std::uint64_t rb = D * 2u;
+      if (local_row <= std::numeric_limits<std::uint64_t>::max() / rb) {
+        push_entry_extent(*chunk.bf16, local_row * rb, rb);
+      }
+    } else if (chunk.f32 != nullptr) {
       const std::uint64_t rb = D * sizeof(float);
       if (local_row <= std::numeric_limits<std::uint64_t>::max() / rb) {
         push_entry_extent(*chunk.f32, local_row * rb, rb);
@@ -1260,7 +2192,51 @@ std::size_t Qwen4ExpElasticSet::prefetch_ple_rows(std::span<const std::uint64_t>
       }
     }
   }
-  return qwen4exp_prefetch_extents(extents);
+  std::size_t issued = qwen4exp_prefetch_extents(extents);
+#if defined(__linux__)
+  if (!mmap_extents.empty()) {
+    std::sort(mmap_extents.begin(), mmap_extents.end(), [](const MmapExtent& a, const MmapExtent& b) {
+      if (a.shard_index != b.shard_index) return a.shard_index < b.shard_index;
+      return a.offset < b.offset;
+    });
+    const long ps_raw = ::sysconf(_SC_PAGESIZE);
+    const std::uint64_t page_sz = (ps_raw > 0) ? static_cast<std::uint64_t>(ps_raw) : 4096ull;
+    const std::uint64_t page_mask = page_sz - 1ull;
+    std::size_t cur_s = std::numeric_limits<std::size_t>::max();
+    std::uint64_t cur_b = 0;
+    std::uint64_t cur_e = 0;
+    auto flush_mm = [&]() noexcept {
+      if (cur_s < shards_.size() && cur_e > cur_b) {
+        const auto& mm = shards_[cur_s].mmap;
+        if (mm && mm->base != nullptr && cur_b < mm->size) {
+          const std::uint64_t clamped_e = std::min<std::uint64_t>(cur_e, mm->size);
+          if (clamped_e > cur_b) {
+            (void)::madvise(const_cast<std::uint8_t*>(mm->base) + cur_b, static_cast<std::size_t>(clamped_e - cur_b),
+                            MADV_WILLNEED);
+            ++issued;
+          }
+        }
+      }
+      cur_s = std::numeric_limits<std::size_t>::max();
+      cur_b = 0;
+      cur_e = 0;
+    };
+    for (const auto& me : mmap_extents) {
+      const std::uint64_t pb = me.offset & ~page_mask;
+      const std::uint64_t pe = (me.offset + me.length + page_mask) & ~page_mask;
+      if (me.shard_index == cur_s && pb <= cur_e) {
+        cur_e = std::max(cur_e, pe);
+      } else {
+        flush_mm();
+        cur_s = me.shard_index;
+        cur_b = pb;
+        cur_e = pe;
+      }
+    }
+    flush_mm();
+  }
+#endif
+  return issued;
   } catch (...) {
     return 0;
   }

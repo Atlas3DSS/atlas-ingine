@@ -43,6 +43,8 @@ struct Qwen38RuntimeDispatchPlan {
   std::filesystem::path qsa_sidecar;
   int qsa_top_k = ingine::kQsaDefaultTopKTokens;
   int qsa_block_size = 0;
+  int qsa_sink_tokens = ingine::kQsaDefaultSinkTokens;
+  int qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
   std::string qsa_widen_schedule;
 };
 

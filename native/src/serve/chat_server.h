@@ -121,6 +121,7 @@ class ChatServer {
   const bool supports_audio_;
   const bool is_encoder_only_;
   const bool supports_embeddings_;
+  const bool supports_qsa_widen_;
   const int embedding_dim_;
   const int tap_embedding_dim_;
   const int num_tap_layers_;

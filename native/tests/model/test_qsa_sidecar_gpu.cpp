@@ -897,12 +897,333 @@ nlohmann::json run_live_model_e2e(const fs::path& model_dir, const fs::path& sid
   return out;
 }
 
+// Native Qwen4 3-Delta GPU parity: fused BF16 index_qk_proj + skip_pre_pool_k_norm + sink=0,local=0 (1-CTA & 64-CTA 32K).
+nlohmann::json test_qwen4_native_3deltas_gpu_parity(const fs::path& tmp_dir) {
+  constexpr int kHidden = 256;
+  constexpr int kIdxHeads = 4;
+  constexpr int kIdxDim = 128;
+  constexpr int kRopeDim = 32;  // 0.25 * 128 matching Qwen4-35B-A3B partial_rotary_factor=0.25
+  constexpr int kBlockSize = 4;
+  constexpr float kRopeTheta = 10000000.0f;
+
+  std::mt19937 rng(20261204u);
+  std::normal_distribution<float> dist(0.0f, 0.08f);
+  auto mk_bf16 = [&](int n) {
+    std::vector<std::uint16_t> b(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) b[static_cast<std::size_t>(i)] = host_f32_to_bf16(dist(rng));
+    return b;
+  };
+
+  const fs::path p = tmp_dir / "qwen4_native_gpu.safetensors";
+  const std::string pfx = "model.language_model.layers.3.self_attn.indexer.";
+  const auto qk = mk_bf16((kIdxHeads + 1) * kIdxDim * kHidden);
+  const auto qn = mk_bf16(kIdxDim);
+  const auto kn = mk_bf16(kIdxDim);
+  {
+    nlohmann::json hdr = nlohmann::json::object();
+    hdr["__metadata__"] = {
+        {"qsa_block_size", std::to_string(kBlockSize)},
+        {"qsa_rope_dim", std::to_string(kRopeDim)},
+    };
+    std::uint64_t off = 0;
+    auto add = [&](const std::string& name, std::vector<std::int64_t> sh, const std::vector<std::uint16_t>& v) {
+      const std::uint64_t nb = v.size() * 2u;
+      hdr[name] = {{"dtype", "BF16"}, {"shape", sh}, {"data_offsets", {off, off + nb}}};
+      off += nb;
+    };
+    add(pfx + "index_qk_proj.weight", {(kIdxHeads + 1) * kIdxDim, kHidden}, qk);
+    add(pfx + "q_layernorm.weight", {kIdxDim}, qn);
+    add(pfx + "k_layernorm.weight", {kIdxDim}, kn);
+    const std::string hs = hdr.dump();
+    const std::uint64_t hl = hs.size();
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    CHECK(out.good());
+    out.write(reinterpret_cast<const char*>(&hl), sizeof(hl));
+    out.write(hs.data(), static_cast<std::streamsize>(hs.size()));
+    out.write(reinterpret_cast<const char*>(qk.data()), static_cast<std::streamsize>(qk.size() * 2u));
+    out.write(reinterpret_cast<const char*>(qn.data()), static_cast<std::streamsize>(qn.size() * 2u));
+    out.write(reinterpret_cast<const char*>(kn.data()), static_cast<std::streamsize>(kn.size() * 2u));
+    CHECK(out.good());
+  }
+
+  auto sidecar = ingine::QsaSidecar::load(p, kHidden);
+  CHECK(sidecar->metadata().skip_pre_pool_k_norm == true);
+  auto gpu_sc = ingine::QsaSidecarGpu::create(sidecar);
+  const auto& lw = sidecar->layers().front();
+  const auto& dp = gpu_sc->layer_at_slot(0);
+  CHECK(dp.skip_pre_pool_k_norm == true);
+
+  auto check_seq = [&](int seq_len, int top_k) -> std::pair<float, float> {
+    std::normal_distribution<float> hdist(0.0f, 1.0f);
+    std::vector<float> hidden(static_cast<std::size_t>(seq_len) * kHidden);
+    for (float& x : hidden) x = hdist(rng);
+    // Amplify token 0 of block 0 so Delta-2 pre-pool vs post-pool norm difference is strongly exercised!
+    for (int d = 0; d < kHidden; ++d) hidden[static_cast<std::size_t>(d)] *= 6.0f;
+
+    float* d_hidden = nullptr;
+    CUDA_OK(cudaMalloc(&d_hidden, hidden.size() * sizeof(float)));
+    CUDA_OK(cudaMemcpy(d_hidden, hidden.data(), hidden.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    ingine::QsaLayerStateGpu state(seq_len + 16, kIdxHeads, kIdxDim, kBlockSize);
+    int pos = 0;
+    const int prefill_n = seq_len - 1;
+    while (pos < prefill_n) {
+      const int m = std::min(67, prefill_n - pos);
+      ingine::qsa_cuda_ingest_prefill_chunk(dp, state, d_hidden + static_cast<std::size_t>(pos) * kHidden, m, pos,
+                                            kRopeTheta);
+      pos += m;
+    }
+    ingine::qsa_cuda_decode_step_select(dp, state, d_hidden + static_cast<std::size_t>(seq_len - 1) * kHidden,
+                                        seq_len - 1, kRopeTheta, top_k, 0, 0);
+    CUDA_OK(cudaDeviceSynchronize());
+
+    const int n_complete = seq_len / kBlockSize;
+    std::vector<float> cpu_k_blocks(static_cast<std::size_t>(n_complete) * kIdxDim);
+    std::vector<float> blk_tmp(static_cast<std::size_t>(kBlockSize) * kIdxDim);
+    for (int b = 0; b < n_complete; ++b) {
+      for (int o = 0; o < kBlockSize; ++o) {
+        lw.project_k_cpu(hidden.data() + static_cast<std::size_t>(b * kBlockSize + o) * kHidden,
+                         blk_tmp.data() + static_cast<std::size_t>(o) * kIdxDim);
+      }
+      lw.pool_k_block_cpu(blk_tmp.data(), kBlockSize, static_cast<std::int64_t>(b) * kBlockSize, kRopeTheta,
+                          cpu_k_blocks.data() + static_cast<std::size_t>(b) * kIdxDim);
+    }
+    std::vector<float> cpu_q(static_cast<std::size_t>(kIdxHeads) * kIdxDim);
+    lw.project_q_cpu(hidden.data() + static_cast<std::size_t>(seq_len - 1) * kHidden, seq_len - 1, kRopeTheta,
+                     cpu_q.data());
+    std::vector<float> cpu_scores(static_cast<std::size_t>(n_complete));
+    lw.score_blocks_cpu(cpu_q.data(), cpu_k_blocks.data(), n_complete, cpu_scores.data());
+    const auto cpu_sel = ingine::select_qsa_pages_cpu(cpu_scores.data(), n_complete, kBlockSize, seq_len, top_k, 0, 0);
+
+    std::vector<float> gpu_k_blocks(cpu_k_blocks.size());
+    CUDA_OK(cudaMemcpy(gpu_k_blocks.data(), state.k_blocks_rot_dev(), gpu_k_blocks.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost));
+    float max_k_err = 0.0f;
+    for (std::size_t i = 0; i < cpu_k_blocks.size(); ++i) {
+      max_k_err = std::max(max_k_err, std::fabs(cpu_k_blocks[i] - gpu_k_blocks[i]));
+    }
+    CHECK(max_k_err < 1e-4f);
+
+    std::vector<float> gpu_scores(static_cast<std::size_t>(n_complete));
+    CUDA_OK(cudaMemcpy(gpu_scores.data(), state.block_scores_dev(), gpu_scores.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost));
+    float max_s_err = 0.0f;
+    for (int b = 0; b < n_complete; ++b) {
+      max_s_err = std::max(max_s_err, std::fabs(cpu_scores[static_cast<std::size_t>(b)] -
+                                                gpu_scores[static_cast<std::size_t>(b)]));
+    }
+    CHECK(max_s_err < 1e-4f);
+
+    std::int32_t gpu_cnt = 0;
+    CUDA_OK(cudaMemcpy(&gpu_cnt, state.selected_count_dev(), sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+    CHECK(gpu_cnt == static_cast<std::int32_t>(cpu_sel.block_ids.size()));
+    std::vector<std::int32_t> gpu_sel(static_cast<std::size_t>(gpu_cnt));
+    CUDA_OK(cudaMemcpy(gpu_sel.data(), state.selected_blocks_dev(), gpu_sel.size() * sizeof(std::int32_t),
+                       cudaMemcpyDeviceToHost));
+    CHECK(gpu_sel == cpu_sel.block_ids);
+
+    // Confirm non-commutativity on GPU too: toggling skip_pre_pool_k_norm=false changes block 0 score!
+    auto dp_double = dp;
+    dp_double.skip_pre_pool_k_norm = false;
+    dp_double.k_norm = dp.k_block_norm;
+    ingine::QsaLayerStateGpu st_dbl(seq_len + 16, kIdxHeads, kIdxDim, kBlockSize);
+    ingine::qsa_cuda_ingest_prefill_chunk(dp_double, st_dbl, d_hidden, prefill_n, 0, kRopeTheta);
+    ingine::qsa_cuda_decode_step_select(dp_double, st_dbl, d_hidden + static_cast<std::size_t>(seq_len - 1) * kHidden,
+                                        seq_len - 1, kRopeTheta, top_k, 0, 0);
+    CUDA_OK(cudaDeviceSynchronize());
+    float sc0_dbl = 0.0f;
+    CUDA_OK(cudaMemcpy(&sc0_dbl, st_dbl.block_scores_dev(), sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK(std::fabs(sc0_dbl - gpu_scores[0]) > 1e-3f);
+
+    CUDA_OK(cudaFree(d_hidden));
+    return {max_k_err, max_s_err};
+  };
+
+  const auto [k_err_div, s_err_div] = check_seq(512, 128);   // divisible by 4 -> exact 32 blocks (128 tokens)
+  const auto [k_err_tail, s_err_tail] = check_seq(515, 128); // tail=3 -> 32 complete + partial block 128 (131 tokens)
+
+  // 64-CTA radix selector with sink=0, local=0 at 32,771 tokens (8,192 complete blocks + tail=3).
+  {
+    constexpr int kBigCtx = 32771;
+    constexpr int kBigBlocks = kBigCtx / kBlockSize;
+    std::normal_distribution<float> hdist(0.0f, 1.0f);
+    std::vector<float> h_q(kHidden);
+    for (float& x : h_q) x = hdist(rng);
+    std::vector<float> h_kb(static_cast<std::size_t>(kBigBlocks) * kIdxDim);
+    for (int b = 0; b < kBigBlocks; ++b) {
+      const int src = (b % 11 == 0) ? 0 : (b % 64);
+      for (int d = 0; d < kIdxDim; ++d) {
+        h_kb[static_cast<std::size_t>(b) * kIdxDim + d] = std::sin(static_cast<float>(src * 13 + d) * 0.07f);
+      }
+    }
+    float* d_q = nullptr;
+    CUDA_OK(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    CUDA_OK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    ingine::QsaLayerStateGpu big_st(kBigCtx + 16, kIdxHeads, kIdxDim, kBlockSize);
+    CUDA_OK(cudaMemcpy(big_st.k_blocks_rot_dev(), h_kb.data(), h_kb.size() * sizeof(float), cudaMemcpyHostToDevice));
+    big_st.set_valid_tokens(kBigCtx - 1);
+    ingine::qsa_cuda_decode_step_select(dp, big_st, d_q, kBigCtx - 1, kRopeTheta, 2048, 0, 0);
+    CUDA_OK(cudaDeviceSynchronize());
+
+    std::vector<float> big_scores(static_cast<std::size_t>(kBigBlocks));
+    CUDA_OK(cudaMemcpy(big_scores.data(), big_st.block_scores_dev(), big_scores.size() * sizeof(float),
+                       cudaMemcpyDeviceToHost));
+    const auto big_cpu = ingine::select_qsa_pages_cpu(big_scores.data(), kBigBlocks, kBlockSize, kBigCtx, 2048, 0, 0);
+    std::int32_t big_cnt = 0;
+    CUDA_OK(cudaMemcpy(&big_cnt, big_st.selected_count_dev(), sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+    CHECK(big_cnt == static_cast<std::int32_t>(big_cpu.block_ids.size()));
+    std::vector<std::int32_t> big_gpu(static_cast<std::size_t>(big_cnt));
+    CUDA_OK(cudaMemcpy(big_gpu.data(), big_st.selected_blocks_dev(), big_gpu.size() * sizeof(std::int32_t),
+                       cudaMemcpyDeviceToHost));
+    CHECK(big_gpu == big_cpu.block_ids);
+    CUDA_OK(cudaFree(d_q));
+  }
+
+  return {
+      {"div4_k_blocks_max_abs_err", k_err_div},
+      {"div4_scores_max_abs_err", s_err_div},
+      {"tail3_k_blocks_max_abs_err", k_err_tail},
+      {"tail3_scores_max_abs_err", s_err_tail},
+      {"sink0_local0_32k_radix_bit_exact", true},
+      {"delta2_non_commutativity_gpu_proven", true},
+  };
+}
+
+// Standalone cross-parity oracle dump for comparing C++/CUDA QsaSidecar against PyTorch qwen4_qsa_hook_1200.py
+// on synthetic or real Qwen4-35B-A3B-FP8 checkpoints.
+nlohmann::json run_qwen4_parity_dump(const fs::path& req_json_path) {
+  std::ifstream in(req_json_path);
+  CHECK(in.good());
+  const nlohmann::json req = nlohmann::json::parse(in);
+
+  const fs::path src_path = req.at("checkpoint_path").get<std::string>();
+  const int layer_index = req.at("layer_index").get<int>();
+  const fs::path hidden_bin = req.at("hidden_f32_bin").get<std::string>();
+  const int seq_len = req.at("seq_len").get<int>();
+  const int hidden_size = req.at("hidden_size").get<int>();
+  const float rope_theta = req.value("rope_theta", 10000000.0f);
+  const int sink_tokens = req.value("sink_tokens", 0);
+  const int local_tokens = req.value("local_tokens", 0);
+  const std::vector<int> budgets = req.at("budgets").get<std::vector<int>>();
+
+  std::vector<float> hidden(static_cast<std::size_t>(seq_len) * static_cast<std::size_t>(hidden_size));
+  {
+    std::ifstream bf(hidden_bin, std::ios::binary);
+    CHECK(bf.good());
+    bf.read(reinterpret_cast<char*>(hidden.data()), static_cast<std::streamsize>(hidden.size() * sizeof(float)));
+    CHECK(bf.gcount() == static_cast<std::streamsize>(hidden.size() * sizeof(float)));
+  }
+
+  auto sidecar = fs::is_directory(src_path) ? ingine::QsaSidecar::load_from_checkpoint_dir(src_path, hidden_size)
+                                            : ingine::QsaSidecar::load(src_path, hidden_size);
+  const auto* lw = sidecar->find_layer(layer_index);
+  CHECK(lw != nullptr);
+
+  auto gpu_sc = ingine::QsaSidecarGpu::create(sidecar);
+  const auto* dp = gpu_sc->find_layer(layer_index);
+  CHECK(dp != nullptr);
+
+  const int bs = lw->block_size;
+  const int n_complete = seq_len / bs;
+
+  // CPU path.
+  std::vector<float> cpu_k_blocks(static_cast<std::size_t>(n_complete) * static_cast<std::size_t>(lw->head_dim));
+  std::vector<float> blk_tmp(static_cast<std::size_t>(bs) * static_cast<std::size_t>(lw->head_dim));
+  for (int b = 0; b < n_complete; ++b) {
+    for (int o = 0; o < bs; ++o) {
+      lw->project_k_cpu(hidden.data() + static_cast<std::size_t>(b * bs + o) * static_cast<std::size_t>(hidden_size),
+                        blk_tmp.data() + static_cast<std::size_t>(o) * static_cast<std::size_t>(lw->head_dim));
+    }
+    lw->pool_k_block_cpu(blk_tmp.data(), bs, static_cast<std::int64_t>(b) * bs, rope_theta,
+                         cpu_k_blocks.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(lw->head_dim));
+  }
+  std::vector<float> cpu_q(static_cast<std::size_t>(lw->num_heads) * static_cast<std::size_t>(lw->head_dim));
+  lw->project_q_cpu(hidden.data() + static_cast<std::size_t>(seq_len - 1) * static_cast<std::size_t>(hidden_size),
+                    seq_len - 1, rope_theta, cpu_q.data());
+  std::vector<float> cpu_scores(static_cast<std::size_t>(n_complete));
+  lw->score_blocks_cpu(cpu_q.data(), cpu_k_blocks.data(), n_complete, cpu_scores.data());
+
+  // GPU path: ingest [0 .. seq_len - 2] once, then evaluate each requested budget on seq_len - 1.
+  float* d_hidden = nullptr;
+  CUDA_OK(cudaMalloc(&d_hidden, hidden.size() * sizeof(float)));
+  CUDA_OK(cudaMemcpy(d_hidden, hidden.data(), hidden.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+  ingine::QsaLayerStateGpu state(seq_len + 16, lw->num_heads, lw->head_dim, bs);
+  const int prefill_n = seq_len - 1;
+  for (int pos = 0; pos < prefill_n; pos += 128) {
+    const int m = std::min(128, prefill_n - pos);
+    ingine::qsa_cuda_ingest_prefill_chunk(*dp, state, d_hidden + static_cast<std::size_t>(pos) * hidden_size, m, pos,
+                                          rope_theta);
+  }
+  CUDA_OK(cudaDeviceSynchronize());
+  const std::vector<float> saved_tail = state.save_tail_to_host();
+
+  std::vector<float> gpu_scores(static_cast<std::size_t>(n_complete));
+  float max_cpu_gpu_err = 0.0f;
+  nlohmann::json per_budget = nlohmann::json::object();
+  for (std::size_t bi = 0; bi < budgets.size(); ++bi) {
+    const int k = budgets[bi];
+    if (bi > 0) state.truncate(prefill_n, saved_tail);
+    ingine::qsa_cuda_decode_step_select(*dp, state, d_hidden + static_cast<std::size_t>(seq_len - 1) * hidden_size,
+                                        seq_len - 1, rope_theta, k, sink_tokens, local_tokens);
+    CUDA_OK(cudaDeviceSynchronize());
+    if (bi == 0) {
+      CUDA_OK(cudaMemcpy(gpu_scores.data(), state.block_scores_dev(), gpu_scores.size() * sizeof(float),
+                         cudaMemcpyDeviceToHost));
+      for (int b = 0; b < n_complete; ++b) {
+        max_cpu_gpu_err = std::max(max_cpu_gpu_err, std::fabs(cpu_scores[static_cast<std::size_t>(b)] -
+                                                              gpu_scores[static_cast<std::size_t>(b)]));
+      }
+    }
+    const auto cpu_sel = ingine::select_qsa_pages_cpu(cpu_scores.data(), n_complete, bs, seq_len, k, sink_tokens,
+                                                      local_tokens);
+    const auto cpu_on_gpu_sel = ingine::select_qsa_pages_cpu(gpu_scores.data(), n_complete, bs, seq_len, k, sink_tokens,
+                                                             local_tokens);
+    std::int32_t gpu_cnt = 0;
+    CUDA_OK(cudaMemcpy(&gpu_cnt, state.selected_count_dev(), sizeof(std::int32_t), cudaMemcpyDeviceToHost));
+    std::vector<std::int32_t> gpu_sel(static_cast<std::size_t>(gpu_cnt));
+    CUDA_OK(cudaMemcpy(gpu_sel.data(), state.selected_blocks_dev(), gpu_sel.size() * sizeof(std::int32_t),
+                       cudaMemcpyDeviceToHost));
+    per_budget[std::to_string(k)] = {
+        {"cpu_selected_blocks", cpu_sel.block_ids},
+        {"gpu_selected_blocks", gpu_sel},
+        {"cpu_gpu_bit_exact", gpu_sel == cpu_sel.block_ids},
+        {"gpu_selector_exact_on_gpu_scores", gpu_sel == cpu_on_gpu_sel.block_ids},
+        {"attended_tokens", cpu_sel.attended_tokens},
+        {"dense_fallback", cpu_sel.dense_fallback},
+        {"kv_read_fraction", cpu_sel.kv_read_fraction()},
+    };
+  }
+  CUDA_OK(cudaFree(d_hidden));
+
+  return {
+      {"schema_variant", sidecar->metadata().schema_variant},
+      {"layer_index", layer_index},
+      {"layer_indices", sidecar->layer_indices()},
+      {"hidden_size", sidecar->metadata().hidden_size},
+      {"num_heads", lw->num_heads},
+      {"head_dim", lw->head_dim},
+      {"rope_dim", lw->rope_dim},
+      {"block_size", bs},
+      {"skip_pre_pool_k_norm", lw->skip_pre_pool_k_norm},
+      {"seq_len", seq_len},
+      {"n_complete_blocks", n_complete},
+      {"sink_tokens", sink_tokens},
+      {"local_tokens", local_tokens},
+      {"cpu_scores", cpu_scores},
+      {"gpu_scores", gpu_scores},
+      {"cpu_gpu_max_abs_err", max_cpu_gpu_err},
+      {"per_budget", per_budget},
+  };
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   std::string e2e_model;
   std::string e2e_sidecar;
   std::string json_out;
+  std::string qwen4_parity_req;
   std::vector<int> e2e_ctxs = {32768};
   int e2e_decode_tokens = 32;
   std::vector<int> e2e_top_ks = {2048};
@@ -914,6 +1235,9 @@ int main(int argc, char** argv) {
       e2e_model = argv[++i];
     } else if (a == "--e2e-sidecar" && i + 1 < argc) {
       e2e_sidecar = argv[++i];
+    } else if (a == "--qwen4-parity-dump" && i + 1 < argc) {
+      qwen4_parity_req = argv[++i];
+      skip_unit = true;
     } else if (a == "--e2e-ctxs" && i + 1 < argc) {
       e2e_ctxs.clear();
       std::stringstream ss(argv[++i]);
@@ -957,8 +1281,12 @@ int main(int argc, char** argv) {
   };
   if (!skip_unit) {
     result["indexer_parity"] = test_indexer_and_selection_gpu_parity(tmp_dir);
+    result["qwen4_native_3deltas_parity"] = test_qwen4_native_3deltas_gpu_parity(tmp_dir);
     result["indexed_decode_attn_parity"] = test_indexed_decode_attn_parity_and_nan_skip();
     result["single_layer_decode_microbench"] = bench_single_layer_decode_32k_128k(tmp_dir);
+  }
+  if (!qwen4_parity_req.empty()) {
+    result["qwen4_parity_dump"] = run_qwen4_parity_dump(qwen4_parity_req);
   }
 
   if (!e2e_model.empty() && !e2e_sidecar.empty()) {

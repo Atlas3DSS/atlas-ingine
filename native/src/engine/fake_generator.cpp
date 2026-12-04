@@ -551,4 +551,99 @@ model::EmbeddingResult FakeGenerator::embed(const model::EmbeddingRequest& req) 
   return res;
 }
 
+QsaDecodeStats FakeGenerator::qsa_decode_stats() const {
+  std::lock_guard lock(mutex_);
+  return qsa_stats_;
+}
+
+void FakeGenerator::set_qsa_widen_responder(WidenResponder responder, std::string default_schedule) {
+  std::lock_guard lock(mutex_);
+  qsa_widen_responder_ = std::move(responder);
+  supports_qsa_widen_ = static_cast<bool>(qsa_widen_responder_);
+  qsa_widen_default_schedule_ =
+      default_schedule.empty() ? QsaWidenSchedule{} : QsaWidenSchedule::parse(default_schedule);
+  qsa_stats_ = QsaDecodeStats{};
+  qsa_stats_.enabled = supports_qsa_widen_;
+  if (!qsa_widen_default_schedule_.empty()) {
+    qsa_stats_.top_k_tokens = qsa_widen_default_schedule_.initial_budget();
+  }
+}
+
+QsaWidenAuditTrace FakeGenerator::generate_with_qsa_widen(
+    const model::Prompt& full_prompt, int max_new_tokens, const model::Sampling& sampling,
+    std::span<const std::int32_t> stop_ids, bool is_verifiable,
+    const std::function<std::string(std::span<const std::int32_t>)>& detokenize_fn,
+    const std::function<QsaVerifyOutcome(const std::string&)>& verifier_fn,
+    const QsaWidenSchedule* schedule_override, std::vector<std::int32_t>* out_generated_tokens,
+    model::GenerateStats* out_stats) {
+  if (!supports_qsa_widen_ || !qsa_widen_responder_) {
+    throw std::invalid_argument("qsa_widen is not supported by this generator backend");
+  }
+  if (full_prompt.ids.empty() || max_new_tokens <= 0) {
+    throw std::invalid_argument("FakeGenerator::generate_with_qsa_widen requires non-empty prompt and max_new_tokens > 0");
+  }
+  if (!detokenize_fn) {
+    throw std::invalid_argument("FakeGenerator::generate_with_qsa_widen requires detokenize_fn");
+  }
+  QsaWidenSchedule eff_sched;
+  if (schedule_override != nullptr && !schedule_override->empty()) {
+    eff_sched = *schedule_override;
+  } else if (!qsa_widen_default_schedule_.empty()) {
+    eff_sched = qsa_widen_default_schedule_;
+  } else {
+    eff_sched = QsaWidenSchedule::parse(kQsaDefaultWidenLadder);
+  }
+
+  std::vector<std::int32_t> last_tokens;
+  const auto t0 = std::chrono::steady_clock::now();
+  auto run_attempt = [&](int budget_tokens) -> QsaWidenAttemptResult {
+    Output reply = qsa_widen_responder_(full_prompt.ids, budget_tokens);
+    std::vector<std::int32_t> raw = std::holds_alternative<std::string>(reply)
+                                        ? tokenizer_.encode(std::get<std::string>(reply), /*special=*/true)
+                                        : std::get<std::vector<std::int32_t>>(std::move(reply));
+    std::vector<std::int32_t> emitted;
+    const int limit = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));
+    emitted.reserve(std::size_t(limit));
+    for (int i = 0; i < limit; ++i) {
+      if (sampling.forced.empty() && std::size_t(i) >= raw.size()) break;
+      const std::int32_t tok =
+          sampling.forced.empty() ? raw[std::size_t(i)] : sampling.forced[std::size_t(i)];
+      emitted.push_back(tok);
+      if (std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end()) break;
+    }
+    last_tokens = emitted;
+    QsaWidenAttemptResult out;
+    out.output_text = detokenize_fn(emitted);
+    out.dense_kv_tokens = static_cast<std::uint64_t>(full_prompt.ids.size() + emitted.size());
+    out.attended_kv_tokens =
+        (budget_tokens == kQsaBudgetDense) ? out.dense_kv_tokens
+                                           : std::min<std::uint64_t>(out.dense_kv_tokens, std::uint64_t(budget_tokens));
+    return out;
+  };
+
+  QsaWidenAuditTrace trace = run_qsa_widen_on_fail(eff_sched, is_verifiable, run_attempt, verifier_fn);
+  const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  const int final_gen = static_cast<int>(last_tokens.size());
+  if (out_generated_tokens != nullptr) *out_generated_tokens = std::move(last_tokens);
+  if (out_stats != nullptr) {
+    model::GenerateStats gs{};
+    gs.prompt_tokens = static_cast<int>(full_prompt.ids.size());
+    gs.generated_tokens = final_gen;
+    gs.decode_seconds = elapsed;
+    *out_stats = std::move(gs);
+  }
+  {
+    std::lock_guard lock(mutex_);
+    qsa_stats_.widen_queries += 1;
+    qsa_stats_.widen_fires += static_cast<std::uint64_t>(trace.widen_fires);
+    if (trace.committed) qsa_stats_.widen_commits += 1;
+    for (const auto& e : trace.entries) {
+      if (!e.verifier_passed) qsa_stats_.widen_tombstones += 1;
+    }
+    if (trace.used_dense_fallback) qsa_stats_.widen_dense_fallbacks += 1;
+    qsa_stats_.top_k_tokens = trace.final_budget_tokens;
+  }
+  return trace;
+}
+
 }  // namespace ingine::engine

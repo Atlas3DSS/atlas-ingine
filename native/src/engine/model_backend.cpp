@@ -180,7 +180,9 @@ ModelFamily classify_safetensors_tag(std::string_view tag) {
     return ModelFamily::Qwen3_5;
   }
   if (lower == "qwen4exp" || lower == "qwen4_exp" || lower == "qwen4expforconditionalgeneration" ||
-      lower == "qwen4expforcausallm" || lower == "qwen3_8_flash_next") {
+      lower == "qwen4expforcausallm" || lower == "qwen3_8_flash_next" || lower == "qwen4_moe" ||
+      lower == "qwen4_moe_text" || lower == "qwen4moeforconditionalgeneration" ||
+      lower == "qwen4moeforcausallm") {
     return ModelFamily::Qwen4Exp;
   }
   if (lower == "deepseek_v41" || lower == "deepseek_v41_text" || lower == "deepseekv41forcausallm" ||
@@ -418,7 +420,8 @@ ModelFamily parse_model_family(std::string_view s) {
     return ModelFamily::Qwen3_5;
   }
   if (lower == "qwen4exp" || lower == "qwen4_exp" || lower == "qwen3.8-flash-next" ||
-      lower == "qwen38-flash-next" || lower == "qwen3_8_flash_next") {
+      lower == "qwen38-flash-next" || lower == "qwen3_8_flash_next" || lower == "qwen4_moe" ||
+      lower == "qwen4_moe_text" || lower == "qwen4-35b-a3b") {
     return ModelFamily::Qwen4Exp;
   }
   if (lower == "deepseek_v4" || lower == "deepseek_v41" || lower == "deepseek41") {

@@ -37,6 +37,22 @@ struct ImageOptions {
   int max_total_tokens = 32768;  // image tokens per request
 };
 
+// Built-in deterministic fail-closed HTTP verifier modes for per-request `qsa_widen`.
+enum class QsaWidenVerifierMode : std::uint8_t {
+  None = 0,
+  NonEmpty = 1,
+  JsonObject = 2,
+  Contains = 3,
+  ExactMatch = 4,
+};
+
+struct QsaWidenRequestConfig {
+  bool verifiable = false;
+  std::optional<QsaWidenSchedule> schedule_override;
+  QsaWidenVerifierMode verifier_mode = QsaWidenVerifierMode::None;
+  std::string expected;
+};
+
 struct ChatRequest {
   std::vector<int32_t> prompt_ids;   // full prompt, prefill included; images expanded to their tokens
   std::vector<int32_t> prefill_ids;  // tail of prompt_ids the model would otherwise have generated
@@ -53,7 +69,11 @@ struct ChatRequest {
   bool include_usage = false;
   bool has_user_or_cache_key = false;  // true if JSON body specifies non-empty `user` or `prompt_cache_key`
   std::string user_id;                 // optional non-empty string `user` (or Anthropic `metadata.user_id`)
+  std::optional<QsaWidenRequestConfig> qsa_widen;  // optional per-request Verified-Ledger QSA widen config
 };
+
+// Parses and validates optional top-level JSON `"qsa_widen"` object (throws BadRequest on invalid schema).
+std::optional<QsaWidenRequestConfig> parse_qsa_widen_request(const Json& body);
 
 // Validates `body` (a JSON object) and renders the prompt. Throws BadRequest or text::ChatError. Sampling fields
 // the request omits (temperature, top_p, top_k) take their values from `defaults`.

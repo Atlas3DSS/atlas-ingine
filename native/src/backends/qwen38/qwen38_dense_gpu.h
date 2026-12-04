@@ -92,6 +92,8 @@ struct Qwen38DenseLoadOptions {
   std::filesystem::path qsa_sidecar;
   int qsa_top_k = ingine::kQsaDefaultTopKTokens;
   int qsa_block_size = 0;  // 0 => sidecar metadata / default 4
+  int qsa_sink_tokens = ingine::kQsaDefaultSinkTokens;
+  int qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
   std::string qsa_widen_schedule;
 };
 
@@ -349,7 +351,7 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
 
   // Model-agnostic QSA FP32 sidecar sparse-page decode & optional Verified-Ledger widen-on-fail hooks.
   [[nodiscard]] bool has_qsa_sidecar() const noexcept;
-  [[nodiscard]] ingine::QsaDecodeStats qsa_decode_stats() const noexcept;
+  [[nodiscard]] ingine::QsaDecodeStats qsa_decode_stats() const noexcept override;
   void reset_qsa_decode_stats() noexcept;
   // Temporarily overrides the active QSA token budget (0 => dense fallback, nullopt => configured default).
   void set_qsa_top_k_override(std::optional<int> budget_tokens);
@@ -357,6 +359,7 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   [[nodiscard]] std::string core_weights_sha256() const;
   // Runs generation with optional Verified-Ledger widen-on-fail escalation (zero re-prefill on widen retries;
   // strictly 0 widen fires and 0 verifier overhead when `is_verifiable == false`).
+  using ingine::model::Generator::generate_with_qsa_widen;
   ingine::QsaWidenAuditTrace generate_with_qsa_widen(
       std::span<const std::int32_t> prompt_ids, int max_new_tokens, const ingine::model::Sampling& sampling,
       std::span<const std::int32_t> stop_ids, bool is_verifiable,

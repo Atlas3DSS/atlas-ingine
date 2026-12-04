@@ -34,10 +34,13 @@ inline constexpr int kQsaDefaultTopKTokens = 2048;
 inline constexpr int kQsaDefaultBlockSize = 4;
 inline constexpr int kQsaDefaultSinkTokens = 16;
 inline constexpr int kQsaDefaultLocalTokens = 64;
+inline constexpr int kQsaNativeSinkTokens = 0;
+inline constexpr int kQsaNativeLocalTokens = 0;
+inline constexpr const char* kQsaDefaultWidenLadder = "128,512,2048,dense";
 
 struct QsaSidecarMetadata {
-  std::string file_sha256;          // lowercase 64-hex SHA-256 of raw safetensors bytes
-  std::string schema_variant;       // detected tensor naming convention (e.g. "vlm_qsa_indexer", "causallm_qsa_indexer", "compact_qsa", "custom_layer_map")
+  std::string file_sha256;          // lowercase 64-hex SHA-256 of raw safetensors bytes (or index.json for dirs)
+  std::string schema_variant;       // detected tensor naming convention (e.g. "vlm_qsa_indexer", "qwen4_native_vlm_indexer", "causallm_qsa_indexer", "compact_qsa", "custom_layer_map")
   std::string architecture;         // optional __metadata__["qsa_architecture"]
   std::string schema_version;       // optional __metadata__["qsa_schema_version"]
   int hidden_size = 0;
@@ -47,6 +50,7 @@ struct QsaSidecarMetadata {
   int block_size = kQsaDefaultBlockSize;
   float norm_eps = 1e-6f;
   bool zero_centered_norm = true;   // true => scale is (1 + weight), false => scale is weight
+  bool skip_pre_pool_k_norm = false;  // true => native Qwen4 order: mean(raw_k) -> k_layernorm -> RoPE
   float logit_scale = 0.0f;         // default: 1 / sqrt(head_dim)
   std::uint64_t total_params = 0;
   std::uint64_t total_bytes = 0;
@@ -64,6 +68,7 @@ struct QsaLayerWeights {
   int block_size = kQsaDefaultBlockSize;
   float norm_eps = 1e-6f;
   bool zero_centered_norm = true;
+  bool skip_pre_pool_k_norm = false;  // true => project_k_cpu skips k_norm; pool_k_block_cpu applies k_block_norm once
   float logit_scale = 0.0f;
   bool has_k_block_norm = false;
 
@@ -89,10 +94,16 @@ struct QsaLayerWeights {
 // Immutable CPU-resident FP32 QSA sidecar pack. Leaves base model weights completely untouched.
 class QsaSidecar {
  public:
-  // Loads and fail-closed validates an external FP32 `.safetensors` QSA sidecar pack.
+  // Loads and fail-closed validates an external FP32 `.safetensors` QSA sidecar pack
+  // (or native Qwen4 fused `self_attn.indexer.index_qk_proj` + `q_layernorm` / `k_layernorm` pack).
   // If `expected_hidden_size > 0`, fails closed on hidden-dimension mismatch.
   static std::shared_ptr<const QsaSidecar> load(const std::filesystem::path& safetensors_path,
                                                 int expected_hidden_size = 0);
+
+  // Extracts and validates native Qwen4 QSA indexer weights directly from a sharded or single-file
+  // HuggingFace checkpoint directory (reads only shards containing `self_attn.indexer.*` tensors).
+  static std::shared_ptr<const QsaSidecar> load_from_checkpoint_dir(const std::filesystem::path& checkpoint_dir,
+                                                                    int expected_hidden_size = 0);
 
   // Fail-closed binding check against any target model architecture (Qwen3.8-27B, Qwen3.5-4B,
   // Inkling-2-Mini, Qwen4-Dense, or custom full/hybrid transformer).
@@ -135,6 +146,9 @@ struct QsaPageSelection {
 };
 
 // Deterministic CPU reference top-K page selector (sink + recent local + mutually disjoint top-K foveal).
+// When `sink_tokens == 0 && local_tokens == 0`, matches native Qwen4 `select_compression_indices(..., include_tail=True)`:
+// selects pure causal top-(top_k_tokens / block_size) complete blocks plus ONLY the trailing incomplete block
+// (`kv_len % block_size` tokens, if non-zero) outside the token budget.
 // Tie-breaks equal scores by ascending block index so CPU and GPU radix selection match bit-for-bit.
 QsaPageSelection select_qsa_pages_cpu(const float* block_scores, int n_complete_blocks, int block_size, int kv_len,
                                       int top_k_tokens, int sink_tokens = kQsaDefaultSinkTokens,

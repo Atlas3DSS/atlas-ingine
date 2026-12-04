@@ -114,6 +114,7 @@ int main(int argc, char** argv) {
   std::string platos_key, platos_key_metadata;
   std::string qsa_sidecar, qsa_widen_schedule;
   int qsa_top_k = ingine::kQsaDefaultTopKTokens, qsa_block_size = 0;
+  int qsa_sink_tokens = ingine::kQsaDefaultSinkTokens, qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
   std::string mode = "single", devices_csv, pp_vram_caps_csv, deep_model_dir, deep_devices_csv, tandem_policy = "auto";
   std::string deep_tokenizer, deep_pins_json, deep_pin_key = "primary";
   int split_layer = 0, deep_split_layer = 0, deep_max_ctx = 8192, deep_prefill_chunk = 0, deep_lru_min_slots = 0;
@@ -259,7 +260,8 @@ int main(int argc, char** argv) {
             &offload_vram_mb);
   ap.option("--offload-ram-mb", "", "pinned host RAM cap in MiB for WARM experts (default 12288)", &offload_ram_mb);
   ap.option("--ple-cache-mb", "",
-            "qwen4exp: host RAM cap in MiB for decoded-F32 PLE row cache (0 = default 524,288 rows / ~320 MiB)",
+            "qwen4exp: host RAM cap in MiB for decoded-F32 PLE row cache (0 = default 524,288 rows / ~320 MiB; "
+            "<= 512 MiB uses pinned cudaHostAlloc, > 512 MiB falls back to pageable RAM staged via pinned ring)",
             &ple_cache_mb);
   ap.option("--offload-mode", "{auto,dma-lru,uva}", "tiered offload transport mode", &offload_mode,
             {"auto", "dma-lru", "uva"});
@@ -334,8 +336,14 @@ int main(int argc, char** argv) {
   ap.option("--qsa-block-size", "",
             "QSA key-block compression ratio B (default 0 = read from sidecar metadata or 4)",
             &qsa_block_size);
+  ap.option("--qsa-sink", "",
+            "QSA pinned initial sink token count (default 16 for external sidecars, 0 for native Qwen4; >= 0)",
+            &qsa_sink_tokens);
+  ap.option("--qsa-local", "",
+            "QSA pinned recent local window token count (default 64 for external sidecars, 0 for native Qwen4 pure top-K + tail; >= 0)",
+            &qsa_local_tokens);
   ap.option("--qsa-widen-schedule", "",
-            "optional Verified-Ledger widen-on-fail budget ladder for verifiable queries (e.g. 128,256,512,dense; 0 overhead on unverifiable chat)",
+            "optional Verified-Ledger widen-on-fail budget ladder for verifiable queries (e.g. 128,512,2048,dense; 0 overhead on unverifiable chat)",
             &qsa_widen_schedule);
   ap.flag("--no-vision", "text only: do not load the vision tower (saves 0.6 GB) and reject requests with images",
           &no_vision);
@@ -636,6 +644,22 @@ int main(int argc, char** argv) {
   if (ple_cache_mb < 0) {
     std::cerr << "ingine-serve: error: --ple-cache-mb must be >= 0\n";
     return 2;
+  }
+  if (qsa_top_k < 0 || qsa_block_size < 0 || qsa_sink_tokens < 0 || qsa_local_tokens < 0) {
+    std::cerr << "ingine-serve: error: --qsa-top-k, --qsa-block-size, --qsa-sink, and --qsa-local must be >= 0\n";
+    return 2;
+  }
+  if (ap.given("--qsa-widen-schedule")) {
+    if (qsa_widen_schedule.empty()) {
+      std::cerr << "ingine-serve: error: --qsa-widen-schedule cannot be empty (e.g. 128,512,2048,dense)\n";
+      return 2;
+    }
+    try {
+      (void)ingine::QsaWidenSchedule::parse(qsa_widen_schedule);
+    } catch (const std::invalid_argument& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    }
   }
   if (!std::isfinite(deep_host_ram_gb) || deep_host_ram_gb < 0.0 ||
       !std::isfinite(deep_vram_gb) || deep_vram_gb < 0.0 ||
@@ -1132,18 +1156,14 @@ int main(int argc, char** argv) {
       options.refusal_map = refusal_map;
       options.platos_key = platos_key;
       options.platos_key_metadata = platos_key_metadata;
-      if (qsa_top_k < 0) {
-        throw std::invalid_argument("--qsa-top-k must be >= 0");
-      }
-      if (qsa_block_size < 0) {
-        throw std::invalid_argument("--qsa-block-size must be >= 0");
-      }
-      if (!qsa_widen_schedule.empty()) {
-        (void)ingine::QsaWidenSchedule::parse(qsa_widen_schedule);
-      }
       options.qsa_sidecar = qsa_sidecar;
       options.qsa_top_k = qsa_top_k;
+      options.qsa_top_k_explicit = ap.given("--qsa-top-k");
       options.qsa_block_size = qsa_block_size;
+      options.qsa_sink_tokens = qsa_sink_tokens;
+      options.qsa_local_tokens = qsa_local_tokens;
+      options.qsa_sink_explicit = ap.given("--qsa-sink");
+      options.qsa_local_explicit = ap.given("--qsa-local");
       options.qsa_widen_schedule = qsa_widen_schedule;
       options.device_ids = primary_devices;
       options.split_layer = split_layer;

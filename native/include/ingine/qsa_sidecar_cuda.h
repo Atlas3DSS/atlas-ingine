@@ -35,6 +35,7 @@ class QsaSidecarGpu {
     int block_size = kQsaDefaultBlockSize;
     float norm_eps = 1e-6f;
     bool zero_centered_norm = true;
+    bool skip_pre_pool_k_norm = false;  // true => native Qwen4 order: mean(raw_k) -> k_layernorm -> RoPE
     float logit_scale = 0.0f;
   };
 

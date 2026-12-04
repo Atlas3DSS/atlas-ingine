@@ -148,15 +148,26 @@ enum class QsaTensorSlot : std::uint8_t {
   QNorm = 2,
   KNorm = 3,
   KBlockNorm = 4,
+  FusedQKProj = 5,
+  KLayerNorm = 6,
 };
 
 std::optional<QsaTensorSlot> parse_slot_name(std::string_view suffix) {
   if (suffix == "q_proj.weight" || suffix == "q_proj") return QsaTensorSlot::QProj;
   if (suffix == "k_proj.weight" || suffix == "k_proj") return QsaTensorSlot::KProj;
-  if (suffix == "q_norm" || suffix == "q_norm.weight") return QsaTensorSlot::QNorm;
+  if (suffix == "index_qk_proj.weight" || suffix == "index_qk_proj") return QsaTensorSlot::FusedQKProj;
+  if (suffix == "q_norm" || suffix == "q_norm.weight" || suffix == "q_layernorm" || suffix == "q_layernorm.weight") {
+    return QsaTensorSlot::QNorm;
+  }
   if (suffix == "k_norm" || suffix == "k_norm.weight") return QsaTensorSlot::KNorm;
   if (suffix == "k_block_norm" || suffix == "k_block_norm.weight") return QsaTensorSlot::KBlockNorm;
+  if (suffix == "k_layernorm" || suffix == "k_layernorm.weight") return QsaTensorSlot::KLayerNorm;
   return std::nullopt;
+}
+
+bool is_native_qwen4_variant(std::string_view variant) noexcept {
+  return variant == "qwen4_native_vlm_indexer" || variant == "qwen4_native_causallm_indexer" ||
+         variant == "qwen4_native_prefixless_indexer";
 }
 
 bool parse_nonneg_int(std::string_view s, int& out) {
@@ -194,17 +205,23 @@ std::optional<ParsedTensorName> parse_qsa_tensor_name(
   //    (a) model.language_model.layers.{L}.self_attn._qsa_indexer.<slot>  (VLM / Qwen3.8-27B / Qwen3.5-4B)
   //    (b) model.layers.{L}.self_attn._qsa_indexer.<slot>                 (CausalLM / Qwen4-Dense)
   //    (c) layers.{L}.self_attn._qsa_indexer.<slot>                       (prefixless CausalLM)
-  //    (d) layers.{L}.qsa.<slot>                                          (compact sidecar)
-  //    (e) qsa.layers.{L}.<slot>                                          (compact sidecar alt)
+  //    (d) model.language_model.layers.{L}.self_attn.indexer.<slot>       (native Qwen4-35B-A3B VLM)
+  //    (e) model.layers.{L}.self_attn.indexer.<slot>                      (native Qwen4 CausalLM)
+  //    (f) layers.{L}.self_attn.indexer.<slot>                            (native Qwen4 prefixless)
+  //    (g) layers.{L}.qsa.<slot>                                          (compact sidecar)
+  //    (h) qsa.layers.{L}.<slot>                                          (compact sidecar alt)
   struct Pattern {
     std::string_view prefix;
     std::string_view mid;
     const char* variant;
   };
-  static constexpr std::array<Pattern, 5> kPatterns = {{
+  static constexpr std::array<Pattern, 8> kPatterns = {{
       {"model.language_model.layers.", ".self_attn._qsa_indexer.", "vlm_qsa_indexer"},
       {"model.layers.", ".self_attn._qsa_indexer.", "causallm_qsa_indexer"},
       {"layers.", ".self_attn._qsa_indexer.", "prefixless_qsa_indexer"},
+      {"model.language_model.layers.", ".self_attn.indexer.", "qwen4_native_vlm_indexer"},
+      {"model.layers.", ".self_attn.indexer.", "qwen4_native_causallm_indexer"},
+      {"layers.", ".self_attn.indexer.", "qwen4_native_prefixless_indexer"},
       {"layers.", ".qsa.", "compact_qsa"},
       {"qsa.layers.", ".", "compact_qsa"},
   }};
@@ -267,19 +284,32 @@ float parse_float_meta(const std::string& val, const char* key) {
   return static_cast<float>(v);
 }
 
-std::vector<float> read_f32_tensor_checked(const SafetensorsFile& file, const SafetensorsTensor& t) {
-  if (t.dtype != "F32") {
-    throw std::invalid_argument("qsa_sidecar tensor '" + t.name + "' must be FP32 (F32), got '" + t.dtype + "'");
-  }
+std::vector<float> read_f32_tensor_checked(const SafetensorsFile& file, const SafetensorsTensor& t,
+                                           bool allow_bf16 = false) {
   const std::int64_t n = t.numel();
   if (n <= 0) {
     throw std::invalid_argument("qsa_sidecar tensor '" + t.name + "' has non-positive element count");
   }
-  if (static_cast<std::uint64_t>(n) * sizeof(float) != t.bytes) {
-    throw std::invalid_argument("qsa_sidecar tensor '" + t.name + "' byte size mismatch");
-  }
   std::vector<float> out(static_cast<std::size_t>(n));
-  file.read(t, out.data());
+  if (t.dtype == "F32") {
+    if (static_cast<std::uint64_t>(n) * sizeof(float) != t.bytes) {
+      throw std::invalid_argument("qsa_sidecar tensor '" + t.name + "' byte size mismatch");
+    }
+    file.read(t, out.data());
+  } else if (allow_bf16 && t.dtype == "BF16") {
+    if (static_cast<std::uint64_t>(n) * sizeof(std::uint16_t) != t.bytes) {
+      throw std::invalid_argument("qsa_sidecar tensor '" + t.name + "' BF16 byte size mismatch");
+    }
+    std::vector<std::uint16_t> raw(static_cast<std::size_t>(n));
+    file.read(t, raw.data());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+      const std::uint32_t bits = static_cast<std::uint32_t>(raw[i]) << 16;
+      std::memcpy(&out[i], &bits, sizeof(float));
+    }
+  } else {
+    throw std::invalid_argument("qsa_sidecar tensor '" + t.name + "' must be FP32 (F32)" +
+                                (allow_bf16 ? " or BF16" : "") + ", got '" + t.dtype + "'");
+  }
   for (std::size_t i = 0; i < out.size(); ++i) {
     if (!std::isfinite(out[i])) {
       throw std::invalid_argument("qsa_sidecar tensor '" + t.name + "' contains non-finite value at index " +
@@ -376,7 +406,9 @@ void QsaLayerWeights::project_k_cpu(const float* hidden_row, float* k_normed_out
     }
     k_normed_out[d] = static_cast<float>(acc);
   }
-  rms_norm_cpu(k_normed_out, head_dim, k_norm.data(), norm_eps, zero_centered_norm);
+  if (!skip_pre_pool_k_norm) {
+    rms_norm_cpu(k_normed_out, head_dim, k_norm.data(), norm_eps, zero_centered_norm);
+  }
 }
 
 void QsaLayerWeights::pool_k_block_cpu(const float* k_normed_block, int eff_block_size, std::int64_t block_start_pos,
@@ -463,21 +495,32 @@ std::shared_ptr<const QsaSidecar> QsaSidecar::load(const std::filesystem::path& 
   }
 
   struct RawLayerRefs {
+    const SafetensorsFile* q_proj_file = nullptr;
     const SafetensorsTensor* q_proj = nullptr;
+    const SafetensorsFile* k_proj_file = nullptr;
     const SafetensorsTensor* k_proj = nullptr;
+    const SafetensorsFile* fused_qk_proj_file = nullptr;
+    const SafetensorsTensor* fused_qk_proj = nullptr;
+    const SafetensorsFile* q_norm_file = nullptr;
     const SafetensorsTensor* q_norm = nullptr;
+    const SafetensorsFile* k_norm_file = nullptr;
     const SafetensorsTensor* k_norm = nullptr;
+    const SafetensorsFile* k_block_norm_file = nullptr;
     const SafetensorsTensor* k_block_norm = nullptr;
+    const SafetensorsFile* k_layernorm_file = nullptr;
+    const SafetensorsTensor* k_layernorm = nullptr;
   };
   std::map<int, RawLayerRefs> grouped;
   std::string detected_variant;
+  bool any_native_qwen4 = false;
 
   for (const SafetensorsTensor& t : file.tensors()) {
     const auto parsed = parse_qsa_tensor_name(t.name, custom_prefix_map);
     if (!parsed.has_value()) {
       throw std::invalid_argument("qsa_sidecar unrecognized tensor name '" + t.name +
-                                  "' (expected *_qsa_indexer.*, layers.{L}.qsa.*, or __metadata__.qsa_layer_map)");
+                                  "' (expected *_qsa_indexer.*, *.self_attn.indexer.*, layers.{L}.qsa.*, or __metadata__.qsa_layer_map)");
     }
+    if (is_native_qwen4_variant(parsed->variant)) any_native_qwen4 = true;
     if (detected_variant.empty()) {
       detected_variant = parsed->variant;
     } else if (detected_variant != parsed->variant) {
@@ -485,30 +528,36 @@ std::shared_ptr<const QsaSidecar> QsaSidecar::load(const std::filesystem::path& 
     }
     auto& ref = grouped[parsed->layer_index];
     const SafetensorsTensor** dst = nullptr;
+    const SafetensorsFile** dst_f = nullptr;
     switch (parsed->slot) {
-      case QsaTensorSlot::QProj: dst = &ref.q_proj; break;
-      case QsaTensorSlot::KProj: dst = &ref.k_proj; break;
-      case QsaTensorSlot::QNorm: dst = &ref.q_norm; break;
-      case QsaTensorSlot::KNorm: dst = &ref.k_norm; break;
-      case QsaTensorSlot::KBlockNorm: dst = &ref.k_block_norm; break;
+      case QsaTensorSlot::QProj: dst = &ref.q_proj; dst_f = &ref.q_proj_file; break;
+      case QsaTensorSlot::KProj: dst = &ref.k_proj; dst_f = &ref.k_proj_file; break;
+      case QsaTensorSlot::FusedQKProj: dst = &ref.fused_qk_proj; dst_f = &ref.fused_qk_proj_file; break;
+      case QsaTensorSlot::QNorm: dst = &ref.q_norm; dst_f = &ref.q_norm_file; break;
+      case QsaTensorSlot::KNorm: dst = &ref.k_norm; dst_f = &ref.k_norm_file; break;
+      case QsaTensorSlot::KBlockNorm: dst = &ref.k_block_norm; dst_f = &ref.k_block_norm_file; break;
+      case QsaTensorSlot::KLayerNorm: dst = &ref.k_layernorm; dst_f = &ref.k_layernorm_file; break;
     }
     if (*dst != nullptr) {
       throw std::invalid_argument("qsa_sidecar duplicate tensor for layer " + std::to_string(parsed->layer_index) +
                                   ": '" + t.name + "' conflicts with '" + (*dst)->name + "'");
     }
     *dst = &t;
+    *dst_f = &file;
   }
 
   if (grouped.empty()) {
     throw std::invalid_argument("qsa_sidecar found zero QSA layers in " + safetensors_path.string());
   }
 
-  // Parse optional metadata hyperparameters (defaults match higa2515 QSA v2).
+  // Parse optional metadata hyperparameters (defaults match higa2515 QSA v2, or native Qwen4 when fused/k_layernorm).
   int meta_block_size = kQsaDefaultBlockSize;
   int meta_rope_dim = -1;
   float meta_norm_eps = 1e-6f;
   bool meta_zero_centered = true;
   float meta_logit_scale = 0.0f;
+  std::optional<bool> meta_skip_pre_pool_k_norm;
+  std::optional<bool> meta_allow_bf16;
 
   if (auto it = raw_meta.find("qsa_block_size"); it != raw_meta.end()) {
     meta_block_size = parse_int_meta(it->second, "qsa_block_size");
@@ -528,6 +577,12 @@ std::shared_ptr<const QsaSidecar> QsaSidecar::load(const std::filesystem::path& 
   if (auto it = raw_meta.find("qsa_zero_centered_norm"); it != raw_meta.end()) {
     meta_zero_centered = parse_bool_meta(it->second, "qsa_zero_centered_norm");
   }
+  if (auto it = raw_meta.find("qsa_skip_pre_pool_k_norm"); it != raw_meta.end()) {
+    meta_skip_pre_pool_k_norm = parse_bool_meta(it->second, "qsa_skip_pre_pool_k_norm");
+  }
+  if (auto it = raw_meta.find("qsa_allow_bf16"); it != raw_meta.end()) {
+    meta_allow_bf16 = parse_bool_meta(it->second, "qsa_allow_bf16");
+  }
   if (auto it = raw_meta.find("qsa_logit_scale"); it != raw_meta.end()) {
     meta_logit_scale = parse_float_meta(it->second, "qsa_logit_scale");
     if (!(meta_logit_scale > 0.0f)) {
@@ -546,39 +601,91 @@ std::shared_ptr<const QsaSidecar> QsaSidecar::load(const std::filesystem::path& 
   int common_hidden = 0;
   int common_heads = 0;
   int common_head_dim = 0;
+  bool common_skip_pre_pool = false;
+  bool skip_set = false;
   std::uint64_t total_params = 0;
   std::uint64_t total_bytes = 0;
 
   sidecar->layers_.reserve(grouped.size());
   for (const auto& [layer_idx, ref] : grouped) {
-    if (!ref.q_proj || !ref.k_proj || !ref.q_norm || !ref.k_norm) {
+    const bool has_fused = (ref.fused_qk_proj != nullptr);
+    const bool has_split = (ref.q_proj != nullptr || ref.k_proj != nullptr);
+    if (has_fused && has_split) {
       throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
-                                  " missing required tensor (requires q_proj.weight, k_proj.weight, q_norm, k_norm)");
+                                  " mixes fused index_qk_proj with split q_proj/k_proj");
     }
-    if (ref.q_proj->shape.size() != 2 || ref.k_proj->shape.size() != 2) {
+    if (ref.k_layernorm != nullptr && (ref.k_norm != nullptr || ref.k_block_norm != nullptr)) {
       throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
-                                  " q_proj and k_proj must be rank-2 matrices");
+                                  " mixes k_layernorm with k_norm/k_block_norm");
     }
-    if (ref.q_norm->shape.size() != 1 || ref.k_norm->shape.size() != 1) {
+    const bool layer_is_native = any_native_qwen4 || has_fused || (ref.k_layernorm != nullptr);
+    const bool allow_bf16 = meta_allow_bf16.value_or(layer_is_native);
+    const bool layer_skip_pre_pool = meta_skip_pre_pool_k_norm.value_or(has_fused || (ref.k_layernorm != nullptr));
+
+    if (!ref.q_norm || ref.q_norm->shape.size() != 1 || ref.q_norm->shape[0] <= 0) {
       throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
-                                  " q_norm and k_norm must be rank-1 vectors");
+                                  " missing valid rank-1 q_norm / q_layernorm");
     }
-    const std::int64_t hd = ref.k_proj->shape[0];
-    const std::int64_t hs = ref.k_proj->shape[1];
-    const std::int64_t q_out = ref.q_proj->shape[0];
-    const std::int64_t q_in = ref.q_proj->shape[1];
-    if (hd <= 0 || hs <= 0 || q_out <= 0 || q_in != hs || (q_out % hd) != 0) {
+    if (ref.k_layernorm == nullptr && ref.k_norm == nullptr && !(layer_skip_pre_pool && ref.k_block_norm != nullptr)) {
       throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
-                                  " incompatible q_proj/k_proj shapes");
+                                  " missing required key norm (k_norm, k_block_norm, or k_layernorm)");
     }
-    const std::int64_t nh = q_out / hd;
-    if (ref.q_norm->shape[0] != hd || ref.k_norm->shape[0] != hd) {
+
+    std::int64_t hd = 0;
+    std::int64_t hs = 0;
+    std::int64_t nh = 0;
+    if (has_fused) {
+      if (ref.fused_qk_proj->shape.size() != 2) {
+        throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                    " index_qk_proj must be a rank-2 matrix");
+      }
+      hd = ref.q_norm->shape[0];
+      const std::int64_t qk_out = ref.fused_qk_proj->shape[0];
+      hs = ref.fused_qk_proj->shape[1];
+      if (hd <= 0 || hs <= 0 || qk_out <= hd || (qk_out % hd) != 0) {
+        throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                    " incompatible index_qk_proj shape against head_dim=" + std::to_string(hd));
+      }
+      nh = (qk_out / hd) - 1;  // (H_idx + 1) * D_idx -> H_idx query heads + 1 shared key head
+      if (nh <= 0) {
+        throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                    " index_qk_proj must have at least 1 query head and 1 key head");
+      }
+    } else {
+      if (!ref.q_proj || !ref.k_proj) {
+        throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                    " missing required tensor (requires q_proj.weight and k_proj.weight or index_qk_proj.weight)");
+      }
+      if (ref.q_proj->shape.size() != 2 || ref.k_proj->shape.size() != 2) {
+        throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                    " q_proj and k_proj must be rank-2 matrices");
+      }
+      hd = ref.k_proj->shape[0];
+      hs = ref.k_proj->shape[1];
+      const std::int64_t q_out = ref.q_proj->shape[0];
+      const std::int64_t q_in = ref.q_proj->shape[1];
+      if (hd <= 0 || hs <= 0 || q_out <= 0 || q_in != hs || (q_out % hd) != 0) {
+        throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                    " incompatible q_proj/k_proj shapes");
+      }
+      nh = q_out / hd;
+    }
+
+    if (ref.q_norm->shape[0] != hd) {
       throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
-                                  " q_norm/k_norm shape must equal head_dim=" + std::to_string(hd));
+                                  " q_norm/q_layernorm shape must equal head_dim=" + std::to_string(hd));
+    }
+    if (ref.k_norm && (ref.k_norm->shape.size() != 1 || ref.k_norm->shape[0] != hd)) {
+      throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                  " k_norm shape must equal [head_dim]");
     }
     if (ref.k_block_norm && (ref.k_block_norm->shape.size() != 1 || ref.k_block_norm->shape[0] != hd)) {
       throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
                                   " k_block_norm shape must equal [head_dim]");
+    }
+    if (ref.k_layernorm && (ref.k_layernorm->shape.size() != 1 || ref.k_layernorm->shape[0] != hd)) {
+      throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                  " k_layernorm shape must equal [head_dim]");
     }
     if (common_hidden == 0) {
       common_hidden = static_cast<int>(hs);
@@ -588,6 +695,13 @@ std::shared_ptr<const QsaSidecar> QsaSidecar::load(const std::filesystem::path& 
                common_head_dim != static_cast<int>(hd)) {
       throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
                                   " shape mismatch across layers");
+    }
+    if (!skip_set) {
+      common_skip_pre_pool = layer_skip_pre_pool;
+      skip_set = true;
+    } else if (common_skip_pre_pool != layer_skip_pre_pool) {
+      throw std::invalid_argument("qsa_sidecar layer " + std::to_string(layer_idx) +
+                                  " skip_pre_pool_k_norm mismatch across layers");
     }
 
     const int eff_rope_dim = (meta_rope_dim >= 0) ? meta_rope_dim : std::min(64, common_head_dim);
@@ -606,22 +720,50 @@ std::shared_ptr<const QsaSidecar> QsaSidecar::load(const std::filesystem::path& 
     lw.block_size = meta_block_size;
     lw.norm_eps = meta_norm_eps;
     lw.zero_centered_norm = meta_zero_centered;
+    lw.skip_pre_pool_k_norm = layer_skip_pre_pool;
     lw.logit_scale = eff_logit_scale;
 
-    lw.q_proj = read_f32_tensor_checked(file, *ref.q_proj);
-    lw.k_proj = read_f32_tensor_checked(file, *ref.k_proj);
-    lw.q_norm = read_f32_tensor_checked(file, *ref.q_norm);
-    lw.k_norm = read_f32_tensor_checked(file, *ref.k_norm);
-    if (ref.k_block_norm) {
-      lw.k_block_norm = read_f32_tensor_checked(file, *ref.k_block_norm);
-      lw.has_k_block_norm = true;
+    if (has_fused) {
+      std::vector<float> fused = read_f32_tensor_checked(*ref.fused_qk_proj_file, *ref.fused_qk_proj, allow_bf16);
+      const std::size_t q_elems = static_cast<std::size_t>(nh) * static_cast<std::size_t>(hd) *
+                                  static_cast<std::size_t>(hs);
+      lw.q_proj.assign(fused.begin(), fused.begin() + static_cast<std::ptrdiff_t>(q_elems));
+      lw.k_proj.assign(fused.begin() + static_cast<std::ptrdiff_t>(q_elems), fused.end());
     } else {
-      lw.k_block_norm.assign(static_cast<std::size_t>(common_head_dim), meta_zero_centered ? 0.0f : 1.0f);
-      lw.has_k_block_norm = false;
+      lw.q_proj = read_f32_tensor_checked(*ref.q_proj_file, *ref.q_proj, allow_bf16);
+      lw.k_proj = read_f32_tensor_checked(*ref.k_proj_file, *ref.k_proj, allow_bf16);
+    }
+    lw.q_norm = read_f32_tensor_checked(*ref.q_norm_file, *ref.q_norm, allow_bf16);
+
+    const float neutral_norm = meta_zero_centered ? 0.0f : 1.0f;
+    if (ref.k_layernorm) {
+      // Native Qwen4 single post-pool k_layernorm: maps directly to k_block_norm (k_norm unused/neutral).
+      lw.k_block_norm = read_f32_tensor_checked(*ref.k_layernorm_file, *ref.k_layernorm, allow_bf16);
+      lw.has_k_block_norm = true;
+      lw.k_norm.assign(static_cast<std::size_t>(common_head_dim), neutral_norm);
+    } else if (layer_skip_pre_pool && !ref.k_block_norm && ref.k_norm) {
+      // Explicit skip_pre_pool_k_norm=true with single k_norm tensor: promote it to post-pool k_block_norm.
+      lw.k_block_norm = read_f32_tensor_checked(*ref.k_norm_file, *ref.k_norm, allow_bf16);
+      lw.has_k_block_norm = true;
+      lw.k_norm.assign(static_cast<std::size_t>(common_head_dim), neutral_norm);
+    } else {
+      if (ref.k_norm) {
+        lw.k_norm = read_f32_tensor_checked(*ref.k_norm_file, *ref.k_norm, allow_bf16);
+      } else {
+        lw.k_norm.assign(static_cast<std::size_t>(common_head_dim), neutral_norm);
+      }
+      if (ref.k_block_norm) {
+        lw.k_block_norm = read_f32_tensor_checked(*ref.k_block_norm_file, *ref.k_block_norm, allow_bf16);
+        lw.has_k_block_norm = true;
+      } else {
+        lw.k_block_norm.assign(static_cast<std::size_t>(common_head_dim), neutral_norm);
+        lw.has_k_block_norm = false;
+      }
     }
 
     const std::uint64_t layer_params =
-        static_cast<std::uint64_t>(lw.q_proj.size() + lw.k_proj.size() + lw.q_norm.size() + lw.k_norm.size() +
+        static_cast<std::uint64_t>(lw.q_proj.size() + lw.k_proj.size() + lw.q_norm.size() +
+                                   (ref.k_norm ? lw.k_norm.size() : 0u) +
                                    (lw.has_k_block_norm ? lw.k_block_norm.size() : 0u));
     total_params += layer_params;
     total_bytes += layer_params * sizeof(float);
@@ -644,10 +786,257 @@ std::shared_ptr<const QsaSidecar> QsaSidecar::load(const std::filesystem::path& 
   sidecar->meta_.block_size = meta_block_size;
   sidecar->meta_.norm_eps = meta_norm_eps;
   sidecar->meta_.zero_centered_norm = meta_zero_centered;
+  sidecar->meta_.skip_pre_pool_k_norm = common_skip_pre_pool;
   sidecar->meta_.logit_scale = sidecar->layers_.front().logit_scale;
   sidecar->meta_.total_params = total_params;
   sidecar->meta_.total_bytes = total_bytes;
 
+  return sidecar;
+}
+
+std::shared_ptr<const QsaSidecar> QsaSidecar::load_from_checkpoint_dir(const std::filesystem::path& checkpoint_dir,
+                                                                       int expected_hidden_size) {
+  if (checkpoint_dir.empty() || !std::filesystem::is_directory(checkpoint_dir)) {
+    throw std::invalid_argument("qsa_sidecar checkpoint_dir is not a directory: " + checkpoint_dir.string());
+  }
+
+  int cfg_block_size = kQsaDefaultBlockSize;
+  int cfg_rope_dim = -1;
+  float cfg_norm_eps = 1e-6f;
+  std::string cfg_arch = "qwen4_moe";
+  const auto cfg_path = checkpoint_dir / "config.json";
+  if (std::filesystem::is_regular_file(cfg_path)) {
+    std::ifstream in(cfg_path);
+    if (!in) throw std::runtime_error("qsa_sidecar cannot open " + cfg_path.string());
+    const nlohmann::json cfg_j = nlohmann::json::parse(in);
+    const auto& tc = (cfg_j.contains("text_config") && cfg_j["text_config"].is_object()) ? cfg_j["text_config"] : cfg_j;
+    cfg_block_size = tc.value("indexer_compress_ratio", kQsaDefaultBlockSize);
+    cfg_norm_eps = tc.value("rms_norm_eps", 1e-6f);
+    const int base_hd = tc.contains("head_dim") && tc["head_dim"].is_number_integer()
+                            ? tc["head_dim"].get<int>()
+                            : (tc.contains("indexer_head_dim") && tc["indexer_head_dim"].is_number_integer()
+                                   ? tc["indexer_head_dim"].get<int>()
+                                   : 0);
+    if (base_hd > 0) {
+      double prf = tc.value("partial_rotary_factor", 1.0);
+      if (tc.contains("rope_parameters") && tc["rope_parameters"].is_object()) {
+        prf = tc["rope_parameters"].value("partial_rotary_factor", prf);
+      }
+      const int rd = static_cast<int>(std::llround(static_cast<double>(base_hd) * prf));
+      if (rd > 0 && (rd % 2) == 0) cfg_rope_dim = rd;
+    }
+    if (cfg_j.contains("model_type") && cfg_j["model_type"].is_string()) {
+      cfg_arch = cfg_j["model_type"].get<std::string>();
+    }
+  }
+
+  std::vector<std::filesystem::path> shard_paths;
+  std::string digest_sha;
+  const auto idx_path = checkpoint_dir / "model.safetensors.index.json";
+  const auto single_path = checkpoint_dir / "model.safetensors";
+  if (std::filesystem::is_regular_file(idx_path)) {
+    digest_sha = qsa_sha256_file_hex(idx_path);
+    std::ifstream in(idx_path);
+    if (!in) throw std::runtime_error("qsa_sidecar cannot open " + idx_path.string());
+    const nlohmann::json idx_j = nlohmann::json::parse(in);
+    if (!idx_j.is_object() || !idx_j.contains("weight_map") || !idx_j["weight_map"].is_object()) {
+      throw std::invalid_argument("qsa_sidecar invalid model.safetensors.index.json in " + checkpoint_dir.string());
+    }
+    std::set<std::string> needed_shards;
+    const std::vector<std::pair<std::string, int>> no_custom;
+    for (const auto& [tname, sname_v] : idx_j["weight_map"].items()) {
+      if (!sname_v.is_string()) continue;
+      if (parse_qsa_tensor_name(tname, no_custom).has_value()) {
+        needed_shards.insert(sname_v.get<std::string>());
+      }
+    }
+    for (const std::string& sname : needed_shards) {
+      shard_paths.push_back(checkpoint_dir / sname);
+    }
+  } else if (std::filesystem::is_regular_file(single_path)) {
+    digest_sha = qsa_sha256_file_hex(single_path);
+    shard_paths.push_back(single_path);
+  } else {
+    throw std::invalid_argument("qsa_sidecar checkpoint_dir lacks model.safetensors[.index.json]: " +
+                                checkpoint_dir.string());
+  }
+
+  if (shard_paths.empty()) {
+    throw std::invalid_argument("qsa_sidecar found zero QSA indexer shards in " + checkpoint_dir.string());
+  }
+
+  std::vector<std::unique_ptr<SafetensorsFile>> open_files;
+  open_files.reserve(shard_paths.size());
+  struct RawLayerRefs {
+    const SafetensorsFile* q_proj_file = nullptr;
+    const SafetensorsTensor* q_proj = nullptr;
+    const SafetensorsFile* k_proj_file = nullptr;
+    const SafetensorsTensor* k_proj = nullptr;
+    const SafetensorsFile* fused_qk_proj_file = nullptr;
+    const SafetensorsTensor* fused_qk_proj = nullptr;
+    const SafetensorsFile* q_norm_file = nullptr;
+    const SafetensorsTensor* q_norm = nullptr;
+    const SafetensorsFile* k_norm_file = nullptr;
+    const SafetensorsTensor* k_norm = nullptr;
+    const SafetensorsFile* k_block_norm_file = nullptr;
+    const SafetensorsTensor* k_block_norm = nullptr;
+    const SafetensorsFile* k_layernorm_file = nullptr;
+    const SafetensorsTensor* k_layernorm = nullptr;
+  };
+  std::map<int, RawLayerRefs> grouped;
+  std::string detected_variant;
+  const std::vector<std::pair<std::string, int>> no_custom;
+
+  for (const auto& sp : shard_paths) {
+    open_files.push_back(std::make_unique<SafetensorsFile>(sp));
+    const SafetensorsFile& sf = *open_files.back();
+    for (const SafetensorsTensor& t : sf.tensors()) {
+      const auto parsed = parse_qsa_tensor_name(t.name, no_custom);
+      if (!parsed.has_value()) continue;  // ignore non-indexer tensors in full model checkpoint shards
+      if (detected_variant.empty()) {
+        detected_variant = parsed->variant;
+      } else if (detected_variant != parsed->variant) {
+        detected_variant = "mixed";
+      }
+      auto& ref = grouped[parsed->layer_index];
+      const SafetensorsTensor** dst = nullptr;
+      const SafetensorsFile** dst_f = nullptr;
+      switch (parsed->slot) {
+        case QsaTensorSlot::QProj: dst = &ref.q_proj; dst_f = &ref.q_proj_file; break;
+        case QsaTensorSlot::KProj: dst = &ref.k_proj; dst_f = &ref.k_proj_file; break;
+        case QsaTensorSlot::FusedQKProj: dst = &ref.fused_qk_proj; dst_f = &ref.fused_qk_proj_file; break;
+        case QsaTensorSlot::QNorm: dst = &ref.q_norm; dst_f = &ref.q_norm_file; break;
+        case QsaTensorSlot::KNorm: dst = &ref.k_norm; dst_f = &ref.k_norm_file; break;
+        case QsaTensorSlot::KBlockNorm: dst = &ref.k_block_norm; dst_f = &ref.k_block_norm_file; break;
+        case QsaTensorSlot::KLayerNorm: dst = &ref.k_layernorm; dst_f = &ref.k_layernorm_file; break;
+      }
+      if (*dst != nullptr) {
+        throw std::invalid_argument("qsa_sidecar duplicate checkpoint indexer tensor at layer " +
+                                    std::to_string(parsed->layer_index) + ": '" + t.name + "'");
+      }
+      *dst = &t;
+      *dst_f = &sf;
+    }
+  }
+
+  if (grouped.empty()) {
+    throw std::invalid_argument("qsa_sidecar found zero QSA indexer layers in " + checkpoint_dir.string());
+  }
+
+  auto sidecar = std::shared_ptr<QsaSidecar>(new QsaSidecar());
+  sidecar->source_path_ = checkpoint_dir;
+  sidecar->meta_.file_sha256 = digest_sha;
+  sidecar->meta_.schema_variant = detected_variant;
+  sidecar->meta_.architecture = cfg_arch;
+
+  int common_hidden = 0, common_heads = 0, common_head_dim = 0;
+  bool common_skip_pre_pool = true;
+  std::uint64_t total_params = 0, total_bytes = 0;
+
+  sidecar->layers_.reserve(grouped.size());
+  for (const auto& [layer_idx, ref] : grouped) {
+    const bool has_fused = (ref.fused_qk_proj != nullptr);
+    if (!ref.q_norm || ref.q_norm->shape.size() != 1 || ref.q_norm->shape[0] <= 0) {
+      throw std::invalid_argument("qsa_sidecar checkpoint layer " + std::to_string(layer_idx) +
+                                  " missing q_layernorm/q_norm");
+    }
+    const std::int64_t hd = ref.q_norm->shape[0];
+    std::int64_t hs = 0, nh = 0;
+    if (has_fused) {
+      if (ref.fused_qk_proj->shape.size() != 2 || ref.fused_qk_proj->shape[0] <= hd ||
+          (ref.fused_qk_proj->shape[0] % hd) != 0) {
+        throw std::invalid_argument("qsa_sidecar checkpoint layer " + std::to_string(layer_idx) +
+                                    " invalid index_qk_proj shape");
+      }
+      hs = ref.fused_qk_proj->shape[1];
+      nh = (ref.fused_qk_proj->shape[0] / hd) - 1;
+    } else {
+      if (!ref.q_proj || !ref.k_proj || ref.q_proj->shape.size() != 2 || ref.k_proj->shape.size() != 2 ||
+          ref.k_proj->shape[0] != hd || ref.q_proj->shape[1] != ref.k_proj->shape[1] ||
+          (ref.q_proj->shape[0] % hd) != 0) {
+        throw std::invalid_argument("qsa_sidecar checkpoint layer " + std::to_string(layer_idx) +
+                                    " invalid split q_proj/k_proj shapes");
+      }
+      hs = ref.k_proj->shape[1];
+      nh = ref.q_proj->shape[0] / hd;
+    }
+    if (common_hidden == 0) {
+      common_hidden = static_cast<int>(hs);
+      common_heads = static_cast<int>(nh);
+      common_head_dim = static_cast<int>(hd);
+    } else if (common_hidden != static_cast<int>(hs) || common_heads != static_cast<int>(nh) ||
+               common_head_dim != static_cast<int>(hd)) {
+      throw std::invalid_argument("qsa_sidecar checkpoint layer " + std::to_string(layer_idx) + " shape mismatch");
+    }
+    const int eff_rope_dim = (cfg_rope_dim >= 0) ? std::min(cfg_rope_dim, common_head_dim)
+                                                 : std::min(64, common_head_dim);
+    const bool skip_pre = has_fused || (ref.k_layernorm != nullptr);
+    common_skip_pre_pool = skip_pre;
+
+    QsaLayerWeights lw;
+    lw.layer_index = layer_idx;
+    lw.hidden_size = common_hidden;
+    lw.num_heads = common_heads;
+    lw.head_dim = common_head_dim;
+    lw.rope_dim = eff_rope_dim;
+    lw.block_size = cfg_block_size;
+    lw.norm_eps = cfg_norm_eps;
+    lw.zero_centered_norm = true;
+    lw.skip_pre_pool_k_norm = skip_pre;
+    lw.logit_scale = 1.0f / std::sqrt(static_cast<float>(common_head_dim));
+
+    if (has_fused) {
+      std::vector<float> fused = read_f32_tensor_checked(*ref.fused_qk_proj_file, *ref.fused_qk_proj, true);
+      const std::size_t q_elems = static_cast<std::size_t>(nh) * static_cast<std::size_t>(hd) *
+                                  static_cast<std::size_t>(hs);
+      lw.q_proj.assign(fused.begin(), fused.begin() + static_cast<std::ptrdiff_t>(q_elems));
+      lw.k_proj.assign(fused.begin() + static_cast<std::ptrdiff_t>(q_elems), fused.end());
+    } else {
+      lw.q_proj = read_f32_tensor_checked(*ref.q_proj_file, *ref.q_proj, true);
+      lw.k_proj = read_f32_tensor_checked(*ref.k_proj_file, *ref.k_proj, true);
+    }
+    lw.q_norm = read_f32_tensor_checked(*ref.q_norm_file, *ref.q_norm, true);
+    if (ref.k_layernorm) {
+      lw.k_block_norm = read_f32_tensor_checked(*ref.k_layernorm_file, *ref.k_layernorm, true);
+      lw.has_k_block_norm = true;
+      lw.k_norm.assign(static_cast<std::size_t>(common_head_dim), 0.0f);
+    } else if (ref.k_block_norm) {
+      lw.k_block_norm = read_f32_tensor_checked(*ref.k_block_norm_file, *ref.k_block_norm, true);
+      lw.has_k_block_norm = true;
+      lw.k_norm = ref.k_norm ? read_f32_tensor_checked(*ref.k_norm_file, *ref.k_norm, true)
+                             : std::vector<float>(static_cast<std::size_t>(common_head_dim), 0.0f);
+    } else if (ref.k_norm) {
+      lw.k_block_norm = read_f32_tensor_checked(*ref.k_norm_file, *ref.k_norm, true);
+      lw.has_k_block_norm = true;
+      lw.k_norm.assign(static_cast<std::size_t>(common_head_dim), 0.0f);
+    } else {
+      throw std::invalid_argument("qsa_sidecar checkpoint layer " + std::to_string(layer_idx) +
+                                  " missing k_layernorm/k_norm");
+    }
+    const std::uint64_t lp =
+        static_cast<std::uint64_t>(lw.q_proj.size() + lw.k_proj.size() + lw.q_norm.size() + lw.k_block_norm.size());
+    total_params += lp;
+    total_bytes += lp * sizeof(float);
+    const int slot = static_cast<int>(sidecar->layers_.size());
+    sidecar->layer_to_slot_[layer_idx] = slot;
+    sidecar->meta_.layer_indices.push_back(layer_idx);
+    sidecar->layers_.push_back(std::move(lw));
+  }
+
+  if (expected_hidden_size > 0 && common_hidden != expected_hidden_size) {
+    throw std::invalid_argument("qsa_sidecar checkpoint hidden_size mismatch");
+  }
+  sidecar->meta_.hidden_size = common_hidden;
+  sidecar->meta_.num_heads = common_heads;
+  sidecar->meta_.head_dim = common_head_dim;
+  sidecar->meta_.rope_dim = sidecar->layers_.front().rope_dim;
+  sidecar->meta_.block_size = cfg_block_size;
+  sidecar->meta_.norm_eps = cfg_norm_eps;
+  sidecar->meta_.zero_centered_norm = true;
+  sidecar->meta_.skip_pre_pool_k_norm = common_skip_pre_pool;
+  sidecar->meta_.logit_scale = sidecar->layers_.front().logit_scale;
+  sidecar->meta_.total_params = total_params;
+  sidecar->meta_.total_bytes = total_bytes;
   return sidecar;
 }
 
@@ -693,6 +1082,9 @@ QsaPageSelection select_qsa_pages_cpu(const float* block_scores, int n_complete_
   if (block_size <= 0 || kv_len <= 0) {
     throw std::invalid_argument("select_qsa_pages_cpu requires block_size > 0 and kv_len > 0");
   }
+  if (sink_tokens < 0 || local_tokens < 0) {
+    throw std::invalid_argument("select_qsa_pages_cpu requires sink_tokens >= 0 and local_tokens >= 0");
+  }
   const int total_blocks = (kv_len + block_size - 1) / block_size;
   const int max_complete = kv_len / block_size;
   const int eff_complete = std::clamp(n_complete_blocks, 0, max_complete);
@@ -701,8 +1093,8 @@ QsaPageSelection select_qsa_pages_cpu(const float* block_scores, int n_complete_
   sel.kv_len = kv_len;
   sel.block_size = block_size;
 
-  // Dense fallback when sparse budget is disabled (<= 0) or sequence fits within top_k_tokens.
-  if (top_k_tokens <= 0 || kv_len <= top_k_tokens) {
+  // Dense fallback when sparse budget is disabled (<= 0).
+  if (top_k_tokens <= 0) {
     sel.dense_fallback = true;
     sel.block_ids.resize(static_cast<std::size_t>(total_blocks));
     std::iota(sel.block_ids.begin(), sel.block_ids.end(), 0);
@@ -710,32 +1102,62 @@ QsaPageSelection select_qsa_pages_cpu(const float* block_scores, int n_complete_
     return sel;
   }
 
-  const int budget_blocks = std::max(1, (top_k_tokens + block_size - 1) / block_size);
-  if (budget_blocks >= total_blocks) {
-    sel.dense_fallback = true;
-    sel.block_ids.resize(static_cast<std::size_t>(total_blocks));
-    std::iota(sel.block_ids.begin(), sel.block_ids.end(), 0);
-    sel.attended_tokens = kv_len;
-    return sel;
-  }
+  int sink_blocks = 0;
+  int local_start_block = total_blocks;
+  int local_blocks = 0;
+  int elig_begin = 0;
+  int elig_end = 0;
+  int elig_count = 0;
+  int kb_fovea = 0;
 
-  const int req_sink_blocks = (sink_tokens > 0) ? ((sink_tokens + block_size - 1) / block_size) : 0;
-  const int sink_blocks = std::min(req_sink_blocks, std::max(0, budget_blocks - 1));
+  if (local_tokens == 0) {
+    // Native Qwen4 select_compression_indices(..., include_tail=True) policy:
+    // pure causal top-(top_k_tokens / block_size) complete blocks (+ optional sink_tokens),
+    // with ONLY the incomplete trailing block (kv_len % block_size tokens) appended outside budget.
+    const int budget_blocks = std::max(1, top_k_tokens / block_size);
+    if (eff_complete <= budget_blocks) {
+      sel.dense_fallback = true;
+      sel.block_ids.resize(static_cast<std::size_t>(total_blocks));
+      std::iota(sel.block_ids.begin(), sel.block_ids.end(), 0);
+      sel.attended_tokens = kv_len;
+      return sel;
+    }
+    const int req_sink_blocks = (sink_tokens > 0) ? ((sink_tokens + block_size - 1) / block_size) : 0;
+    sink_blocks = std::min(req_sink_blocks, std::max(0, budget_blocks));
+    local_start_block = eff_complete;
+    local_blocks = total_blocks - eff_complete;  // 0 if kv_len % block_size == 0, else 1 (incomplete tail block)
+    elig_begin = sink_blocks;
+    elig_end = eff_complete;
+    elig_count = std::max(0, elig_end - elig_begin);
+    kb_fovea = std::min(elig_count, std::max(0, budget_blocks - sink_blocks));
+  } else {
+    // Foveated sidecar policy (higa2515 default: sink + recent local window + mutually disjoint top-K interior).
+    const int budget_blocks = std::max(1, (top_k_tokens + block_size - 1) / block_size);
+    if (kv_len <= top_k_tokens || budget_blocks >= total_blocks) {
+      sel.dense_fallback = true;
+      sel.block_ids.resize(static_cast<std::size_t>(total_blocks));
+      std::iota(sel.block_ids.begin(), sel.block_ids.end(), 0);
+      sel.attended_tokens = kv_len;
+      return sel;
+    }
 
-  const int req_local_toks = std::max(1, local_tokens);
-  const int local_first_tok = std::max(0, kv_len - req_local_toks);
-  int local_start_block = std::max(sink_blocks, local_first_tok / block_size);
-  int local_blocks = total_blocks - local_start_block;
-  if (sink_blocks + local_blocks > budget_blocks) {
-    const int allowed_local = std::max(1, budget_blocks - sink_blocks);
-    local_start_block = std::max(sink_blocks, total_blocks - allowed_local);
+    const int req_sink_blocks = (sink_tokens > 0) ? ((sink_tokens + block_size - 1) / block_size) : 0;
+    sink_blocks = std::min(req_sink_blocks, std::max(0, budget_blocks - 1));
+
+    const int local_first_tok = std::max(0, kv_len - local_tokens);
+    local_start_block = std::max(sink_blocks, local_first_tok / block_size);
     local_blocks = total_blocks - local_start_block;
-  }
+    if (sink_blocks + local_blocks > budget_blocks) {
+      const int allowed_local = std::max(1, budget_blocks - sink_blocks);
+      local_start_block = std::max(sink_blocks, total_blocks - allowed_local);
+      local_blocks = total_blocks - local_start_block;
+    }
 
-  const int elig_begin = sink_blocks;
-  const int elig_end = std::min(eff_complete, local_start_block);
-  const int elig_count = std::max(0, elig_end - elig_begin);
-  const int kb_fovea = std::min(elig_count, std::max(0, budget_blocks - sink_blocks - local_blocks));
+    elig_begin = sink_blocks;
+    elig_end = std::min(eff_complete, local_start_block);
+    elig_count = std::max(0, elig_end - elig_begin);
+    kb_fovea = std::min(elig_count, std::max(0, budget_blocks - sink_blocks - local_blocks));
+  }
 
   std::vector<std::int32_t> foveal_ids;
   if (kb_fovea > 0) {

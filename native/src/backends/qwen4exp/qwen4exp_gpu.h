@@ -14,11 +14,13 @@
 #include "backends/qwen4exp/qwen4exp_config.h"
 #include "backends/qwen4exp/qwen4exp_gguf.h"
 #include "ingine/model_backend.h"
+#include "ingine/qsa_sidecar.h"
 #include "ingine/thermal_kv_multi.h"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -95,11 +97,18 @@ struct Qwen4ExpGpuLoadOptions {
   std::uint64_t expert_cache_bytes = 0;
   // Optional cap in bytes for the host RAM decoded-F32 PLE row cache
   // (0 = default 524,288 rows / ~320 MiB at ple_head_dim=160).
+  // Allocations <= 512 MiB use pinned cudaHostAlloc; larger caps fall back to pageable
+  // host RAM and stage hits through the pinned PLE H2D ring before async GPU copies.
   std::uint64_t ple_cache_bytes = 0;
   // Optional Qwen 4 loop overrides (-1 / 0 = preserve model checkpoint config, which defaults 0, 0, 1 on QNF).
   int loop_start_layer = -1;
   int loop_end_layer = -1;
   int loop_passes = 0;
+  // Optional QSA sparse-decode budget and policy overrides (-1 = preserve checkpoint config; 0 = Full Dense override).
+  int qsa_top_k = -1;
+  int qsa_sink_tokens = 0;
+  int qsa_local_tokens = 0;
+  std::string qsa_widen_schedule;
   // Multi-session conversation parking budgets (bytes; 0 = disabled).
   std::uint64_t park_vram_bytes = 0;
   std::uint64_t park_host_bytes = 0;
@@ -113,6 +122,9 @@ struct Qwen4ExpGpuLoadStats {
   std::uint64_t expert_cache_slots = 0;
   std::uint64_t ple_cache_slots = 0;
   std::uint64_t ple_cache_bytes = 0;
+  bool ple_mmap_active = false;
+  std::uint64_t ple_mmap_bytes = 0;
+  bool ple_cache_pinned = false;
   std::uint64_t kv_state_device_bytes = 0;
   std::uint64_t scratch_device_bytes = 0;
   bool all_experts_resident = false;
@@ -209,6 +221,36 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   [[nodiscard]] Qwen4ExpExpertCacheStats expert_cache_stats() const noexcept;
   [[nodiscard]] std::size_t ple_cache_slots() const noexcept;
   [[nodiscard]] std::uint64_t ple_cache_bytes() const noexcept;
+  [[nodiscard]] ingine::QsaDecodeStats qsa_decode_stats() const override;
+  [[nodiscard]] bool supports_qsa_widen() const override { return true; }
+  [[nodiscard]] std::uint64_t last_widen_snapshot_device_bytes() const noexcept;
+  [[nodiscard]] std::uint64_t session_kv_cache_device_bytes(const Qwen4ExpGpuSession* session = nullptr) const noexcept;
+  void reset_qsa_decode_stats() noexcept;
+  void set_qsa_top_k_override(std::optional<int> budget_tokens);
+
+  // Deterministic Widen-on-Fail QSA decode ladder (e.g. 128 -> 512 -> 2048 -> dense):
+  //   Prefills prompt[0..S-2] once, snapshots ONLY compact recurrent/conv states (ple_conv, gdn_conv, gdn_rec;
+  //   zero GPU KV prefix duplication — decode retries truncate committed_tokens & idx_k_pooled_valid_blocks in place),
+  //   and escalates ONLY when `is_verifiable == true` and `verifier_fn` returns Fail. On unverifiable prompts,
+  //   executes only the initial rung with `widen_fires == 0` and never invokes `verifier_fn`.
+  ingine::QsaWidenAuditTrace generate_with_qsa_widen(
+      std::span<const std::int32_t> prompt_ids, int max_new_tokens, const ingine::model::Sampling& sampling,
+      std::span<const std::int32_t> stop_ids, bool is_verifiable,
+      const std::function<std::string(std::span<const std::int32_t>)>& detokenize_fn,
+      const std::function<ingine::QsaVerifyOutcome(const std::string&)>& verifier_fn,
+      const ingine::QsaWidenSchedule* schedule_override = nullptr, Qwen4ExpGpuSession* session = nullptr,
+      std::vector<std::int32_t>* out_generated_tokens = nullptr,
+      ingine::model::GenerateStats* out_stats = nullptr);
+
+  // ingine::model::Generator QSA Widen-on-Fail virtual hook (used by ChatServer HTTP serving).
+  ingine::QsaWidenAuditTrace generate_with_qsa_widen(
+      const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
+      std::span<const std::int32_t> stop_ids, bool is_verifiable,
+      const std::function<std::string(std::span<const std::int32_t>)>& detokenize_fn,
+      const std::function<ingine::QsaVerifyOutcome(const std::string&)>& verifier_fn,
+      const ingine::QsaWidenSchedule* schedule_override,
+      std::vector<std::int32_t>* out_generated_tokens,
+      ingine::model::GenerateStats* out_stats) override;
 
   // ingine::model::Generator
   std::string model_id() const override;

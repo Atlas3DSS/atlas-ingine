@@ -1982,6 +1982,318 @@ void test_ple_interleaved_prefetch_and_cache_budget() {
   }
   std::printf("PASS test_ple_interleaved_prefetch_and_cache_budget\n");
 }
+
+void test_qwen4_35b_a3b_profile_and_hf_loader() {
+  // 1. Exact Qwen4-35B-A3B profile geometry & deterministic splitmix64/prime PLE buffers.
+  const Qwen4ExpConfig prof = Qwen4ExpConfig::qwen4_35b_a3b_profile();
+  CHECK(prof.hidden_size == 2048);
+  CHECK(prof.num_hidden_layers == 40);
+  CHECK(prof.num_linear_layers == 30);
+  CHECK(prof.num_full_layers == 10);
+  CHECK(prof.expert_count == 256);
+  CHECK(prof.expert_used_count == 8);
+  CHECK(prof.num_attention_heads == 16);
+  CHECK(prof.num_key_value_heads == 2);
+  CHECK(prof.head_dim == 256);
+  CHECK(prof.ssm_group_count == 16);
+  CHECK(prof.ssm_time_step_rank == 32);
+  CHECK(prof.ssm_state_size == 128);
+  CHECK(prof.expert_ffn_length == 512);
+  CHECK(prof.shared_expert_ffn_length == 512);
+  CHECK(prof.hc_mult == 4);
+  CHECK(prof.hc_low_rank == 256);
+  CHECK(prof.ple_layers == (std::vector<int>{1}));
+  CHECK(prof.ple_head_dim == 128);
+  CHECK(prof.ple_n_heads() == 16);
+  CHECK(prof.max_position_embeddings == 1048576);
+  CHECK(prof.indexer_head_count == 4);
+  CHECK(prof.indexer_key_length == 128);
+  CHECK(prof.indexer_top_k == 2048);
+  CHECK(prof.gdn_repeat_interleave == true);
+  CHECK(prof.qsa_exact_tail_only == true);
+  CHECK(prof.ple_layer_multipliers == (std::vector<std::uint64_t>{23703573157769ull, 20109073645365ull, 8052911324071ull}));
+  CHECK(prof.ple_head_vocab_sizes.front() == 10000019ull);
+  CHECK(prof.ple_head_offsets.back() + prof.ple_head_vocab_sizes.back() == 160003086ull);
+
+  // 2. CPU ops: 128x128 block-FP8 matvec, GDN repeat_interleave divergence, QSA exact_tail_only.
+  {
+    std::vector<std::uint8_t> w(2 * 4, 0x38u);  // 0x38 = +1.0 in E4M3FN
+    std::vector<float> sc = {0.5f, 2.0f, -1.0f, 0.25f};
+    std::vector<float> x = {1.0f, 1.0f, 1.0f, 1.0f};
+    std::vector<float> y(2, 0.0f);
+    fp8_block_matvec_f32(w, sc, x, 2, 4, 1, 2, y);
+    CHECK(std::fabs(y[0] - (2.0f * 0.5f + 2.0f * 2.0f)) < 1e-6f);
+    CHECK(std::fabs(y[1] - (2.0f * -1.0f + 2.0f * 0.25f)) < 1e-6f);
+
+    // GDN repeat_interleave=true (kh = vh/2) vs false (kh = vh%2) must differ when num_v_heads=4, num_k_heads=2.
+    const int k_h = 2, v_h = 4, hd = 4, kern = 2;
+    const int conv_dim = 2 * k_h * hd + v_h * hd;
+    std::vector<float> qkv(static_cast<std::size_t>(conv_dim));
+    for (int i = 0; i < conv_dim; ++i) qkv[static_cast<std::size_t>(i)] = 0.1f * static_cast<float>((i % 7) - 3);
+    std::vector<float> z(static_cast<std::size_t>(v_h * hd), 0.3f);
+    std::vector<float> alpha(static_cast<std::size_t>(v_h), 0.1f);
+    std::vector<float> beta(static_cast<std::size_t>(v_h), 0.2f);
+    std::vector<float> cw(static_cast<std::size_t>(conv_dim * kern), 0.5f);
+    std::vector<float> dtb(static_cast<std::size_t>(v_h), 0.05f);
+    std::vector<float> aneg(static_cast<std::size_t>(v_h), -0.5f);
+    std::vector<float> snorm(static_cast<std::size_t>(hd), 1.0f);
+    std::vector<float> cs1, rs1, cs2, rs2;
+    std::vector<float> out_mod(static_cast<std::size_t>(v_h * hd)), out_ri(static_cast<std::size_t>(v_h * hd));
+    gdn_step_sigmoid_f32(qkv, z, alpha, beta, cw, dtb, aneg, snorm, 1e-6f, kern, k_h, v_h, hd, cs1, rs1, out_mod, false);
+    gdn_step_sigmoid_f32(qkv, z, alpha, beta, cw, dtb, aneg, snorm, 1e-6f, kern, k_h, v_h, hd, cs2, rs2, out_ri, true);
+    float gdn_diff = 0.0f;
+    for (std::size_t i = 0; i < out_mod.size(); ++i) gdn_diff = std::max(gdn_diff, std::fabs(out_mod[i] - out_ri[i]));
+    CHECK(gdn_diff > 1e-3f);
+
+    // QSA exact_tail_only at n_kv = 20 (divisible by 4), budget = 8 -> exact 8 positions (not 11!).
+    std::vector<float> idx_cache;
+    std::vector<float> qn(4, 1.0f), kn(4, 1.0f);
+    std::vector<float> q_raw(8, 0.2f), k_raw(4, 0.1f);
+    for (int p = 0; p < 19; ++p) {
+      k_raw[0] = 0.1f * static_cast<float>(p + 1);
+      (void)qsa_select_positions_f32(q_raw, k_raw, qn, kn, 1e-6f, 10000.0f, 4, 2, 4, 4, 8, p, idx_cache, true);
+    }
+    const auto pos_exact =
+        qsa_select_positions_f32(q_raw, k_raw, qn, kn, 1e-6f, 10000.0f, 4, 2, 4, 4, 8, 19, idx_cache, true);
+    CHECK(pos_exact.size() == 8u);
+    std::vector<float> idx_cache_leg = idx_cache;
+    const auto pos_leg =
+        qsa_select_positions_f32(q_raw, k_raw, qn, kn, 1e-6f, 10000.0f, 4, 2, 4, 4, 8, 19, idx_cache_leg, false);
+    CHECK(pos_leg.size() == 11u);
+  }
+
+  // 3. Synthetic HF Qwen4MoeForConditionalGeneration directory: inspect_headers, +1 norm fold, -exp(A_log),
+  //    zero-copy fused index_qk_proj split, per-expert block-FP8 validation, and mmap FP8 PLE read!
+  {
+    TempDir td("hf_qwen4_moe_cpu");
+    auto bf16_bytes = [](const std::vector<float>& v) {
+      std::vector<std::uint8_t> b(v.size() * 2u);
+      for (std::size_t i = 0; i < v.size(); ++i) {
+        std::uint32_t u = 0;
+        std::memcpy(&u, &v[i], 4);
+        const std::uint16_t h = static_cast<std::uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        std::memcpy(b.data() + i * 2u, &h, 2u);
+      }
+      return b;
+    };
+    auto f32_bytes = [](const std::vector<float>& v) {
+      std::vector<std::uint8_t> b(v.size() * 4u);
+      if (!v.empty()) std::memcpy(b.data(), v.data(), b.size());
+      return b;
+    };
+    auto i64_bytes = [](const std::vector<std::int64_t>& v) {
+      std::vector<std::uint8_t> b(v.size() * 8u);
+      if (!v.empty()) std::memcpy(b.data(), v.data(), b.size());
+      return b;
+    };
+
+    using EntryTuple = std::tuple<std::string, std::string, std::vector<std::int64_t>, std::vector<std::uint8_t>>;
+    std::vector<EntryTuple> s0, s1;
+    std::map<std::string, std::string> wm;
+    auto put = [&](std::vector<EntryTuple>& dst, const std::string& shard, const std::string& name,
+                   const std::string& dt, std::vector<std::int64_t> sh, std::vector<std::uint8_t> bytes) {
+      wm[name] = shard;
+      dst.emplace_back(name, dt, std::move(sh), std::move(bytes));
+    };
+
+    const int V = 16, H = 32, hc = 4, hc_dim = 128, hc_lr = 16, E = 4, ff_e = 16;
+    const int k_h = 2, v_h = 4, hd = 16, conv_dim = 2 * k_h * hd + v_h * hd;
+    put(s0, "model-00001-of-00002.safetensors", "model.language_model.embed_tokens.weight", "BF16", {V, H},
+        bf16_bytes(std::vector<float>(V * H, 0.125f)));
+    put(s0, "model-00001-of-00002.safetensors", "lm_head.weight", "BF16", {V, H},
+        bf16_bytes(std::vector<float>(V * H, 0.0625f)));
+    put(s0, "model-00001-of-00002.safetensors", "model.language_model.hyper_connection_mixer.hc_norm.weight", "BF16",
+        {hc_dim}, bf16_bytes(std::vector<float>(hc_dim, 0.25f)));
+    put(s0, "model-00001-of-00002.safetensors", "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+        "BF16", {hc_lr, hc_dim}, bf16_bytes(std::vector<float>(hc_lr * hc_dim, 0.01f)));
+    put(s0, "model-00001-of-00002.safetensors", "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight",
+        "BF16", {hc_dim, hc_lr}, bf16_bytes(std::vector<float>(hc_dim * hc_lr, 0.01f)));
+
+    for (int il = 0; il < 2; ++il) {
+      const std::string lp = "model.language_model.layers." + std::to_string(il) + ".";
+      auto& sh = (il == 0) ? s0 : s1;
+      const std::string sn = (il == 0) ? "model-00001-of-00002.safetensors" : "model-00002-of-00002.safetensors";
+      put(sh, sn, lp + "attn_hyper_connection.hc_norm.weight", "BF16", {hc_dim},
+          bf16_bytes(std::vector<float>(hc_dim, 0.5f)));  // +1 -> 1.5
+      put(sh, sn, lp + "attn_hyper_connection.input_mix_weight_down.weight", "BF16", {hc_lr, hc_dim},
+          bf16_bytes(std::vector<float>(hc_lr * hc_dim, 0.01f)));
+      put(sh, sn, lp + "attn_hyper_connection.input_mix_weight_up.weight", "BF16", {hc_dim, hc_lr},
+          bf16_bytes(std::vector<float>(hc_dim * hc_lr, 0.01f)));
+      put(sh, sn, lp + "attn_hyper_connection.block_inject_weight.weight", "BF16", {hc, hc_dim},
+          bf16_bytes(std::vector<float>(hc * hc_dim, 0.01f)));
+      put(sh, sn, lp + "mlp_hyper_connection.hc_norm.weight", "BF16", {hc_dim},
+          bf16_bytes(std::vector<float>(hc_dim, 0.0f)));
+      put(sh, sn, lp + "mlp_hyper_connection.input_mix_weight_down.weight", "BF16", {hc_lr, hc_dim},
+          bf16_bytes(std::vector<float>(hc_lr * hc_dim, 0.01f)));
+      put(sh, sn, lp + "mlp_hyper_connection.input_mix_weight_up.weight", "BF16", {hc_dim, hc_lr},
+          bf16_bytes(std::vector<float>(hc_dim * hc_lr, 0.01f)));
+      put(sh, sn, lp + "mlp_hyper_connection.block_inject_weight.weight", "BF16", {hc, hc_dim},
+          bf16_bytes(std::vector<float>(hc * hc_dim, 0.01f)));
+      if (il == 0) {
+        put(sh, sn, lp + "linear_attn.in_proj_qkv.weight", "BF16", {conv_dim, H},
+            bf16_bytes(std::vector<float>(conv_dim * H, 0.01f)));
+        put(sh, sn, lp + "linear_attn.in_proj_z.weight", "BF16", {v_h * hd, H},
+            bf16_bytes(std::vector<float>(v_h * hd * H, 0.01f)));
+        put(sh, sn, lp + "linear_attn.in_proj_a.weight", "BF16", {v_h, H},
+            bf16_bytes(std::vector<float>(v_h * H, 0.01f)));
+        put(sh, sn, lp + "linear_attn.in_proj_b.weight", "BF16", {v_h, H},
+            bf16_bytes(std::vector<float>(v_h * H, 0.01f)));
+        put(sh, sn, lp + "linear_attn.out_proj.weight", "BF16", {H, v_h * hd},
+            bf16_bytes(std::vector<float>(H * v_h * hd, 0.01f)));
+        put(sh, sn, lp + "linear_attn.conv1d.weight", "BF16", {conv_dim, 1, 4},
+            bf16_bytes(std::vector<float>(conv_dim * 4, 0.25f)));
+        put(sh, sn, lp + "linear_attn.dt_bias", "BF16", {v_h}, bf16_bytes(std::vector<float>(v_h, 0.5f)));
+        put(sh, sn, lp + "linear_attn.A_log", "F32", {v_h}, f32_bytes(std::vector<float>(v_h, 0.0f)));  // -exp(0) = -1
+        put(sh, sn, lp + "linear_attn.norm.weight", "BF16", {hd},
+            bf16_bytes(std::vector<float>(hd, 0.75f)));  // NO +1 fold!
+      } else {
+        put(sh, sn, lp + "ple.key_proj.weight", "BF16", {hc_dim, H}, bf16_bytes(std::vector<float>(hc_dim * H, 0.01f)));
+        put(sh, sn, lp + "ple.value_proj.weight", "BF16", {H, H}, bf16_bytes(std::vector<float>(H * H, 0.01f)));
+        put(sh, sn, lp + "ple.norm_key.weight", "BF16", {hc_dim}, bf16_bytes(std::vector<float>(hc_dim, 0.0f)));
+        put(sh, sn, lp + "ple.norm_query.weight", "BF16", {hc_dim}, bf16_bytes(std::vector<float>(hc_dim, 0.0f)));
+        put(sh, sn, lp + "ple.norm_conv.weight", "BF16", {hc_dim}, bf16_bytes(std::vector<float>(hc_dim, 0.0f)));
+        put(sh, sn, lp + "ple.conv1d.weight", "BF16", {hc_dim, 1, 4}, bf16_bytes(std::vector<float>(hc_dim * 4, 0.25f)));
+        put(sh, sn, lp + "ple.ple_embedding.layer_multipliers", "I64", {3}, i64_bytes({101, 103, 107}));
+        put(sh, sn, lp + "ple.ple_embedding.ngram_heads_vocab_sizes", "I64", {4}, i64_bytes({11, 13, 17, 19}));
+        put(sh, sn, lp + "ple.ple_embedding.ngram_heads_offsets", "I64", {4}, i64_bytes({0, 11, 24, 41}));
+        put(sh, sn, lp + "ple.ple_embedding.ngram_embedding.weight_scale", "BF16", {1}, bf16_bytes({0.5f}));
+        put(sh, sn, lp + "ple.ple_embedding.ngram_embedding.shard_0.weight", "F8_E4M3", {32, 8},
+            std::vector<std::uint8_t>(32 * 8, 0x38u));  // +1.0 * 0.5 = 0.5
+        put(sh, sn, lp + "ple.ple_embedding.ngram_embedding.shard_1.weight", "F8_E4M3", {32, 8},
+            std::vector<std::uint8_t>(32 * 8, 0x40u));  // +2.0 * 0.5 = 1.0
+
+        put(sh, sn, lp + "self_attn.q_proj.weight", "BF16", {4 * hd * 2, H},
+            bf16_bytes(std::vector<float>(4 * hd * 2 * H, 0.01f)));
+        put(sh, sn, lp + "self_attn.k_proj.weight", "BF16", {2 * hd, H},
+            bf16_bytes(std::vector<float>(2 * hd * H, 0.01f)));
+        put(sh, sn, lp + "self_attn.v_proj.weight", "BF16", {2 * hd, H},
+            bf16_bytes(std::vector<float>(2 * hd * H, 0.01f)));
+        put(sh, sn, lp + "self_attn.o_proj.weight", "BF16", {H, 4 * hd},
+            bf16_bytes(std::vector<float>(H * 4 * hd, 0.01f)));
+        put(sh, sn, lp + "self_attn.q_norm.weight", "BF16", {hd}, bf16_bytes(std::vector<float>(hd, 0.125f)));
+        put(sh, sn, lp + "self_attn.k_norm.weight", "BF16", {hd}, bf16_bytes(std::vector<float>(hd, 0.125f)));
+        std::vector<float> qk_vals((4 + 1) * 16 * H, 0.25f);
+        for (int i = 4 * 16 * H; i < 5 * 16 * H; ++i) qk_vals[static_cast<std::size_t>(i)] = -0.5f;
+        put(sh, sn, lp + "self_attn.indexer.index_qk_proj.weight", "BF16", {80, H}, bf16_bytes(qk_vals));
+        put(sh, sn, lp + "self_attn.indexer.q_layernorm.weight", "BF16", {16},
+            bf16_bytes(std::vector<float>(16, 0.25f)));  // +1 -> 1.25
+        put(sh, sn, lp + "self_attn.indexer.k_layernorm.weight", "BF16", {16},
+            bf16_bytes(std::vector<float>(16, 0.5f)));   // +1 -> 1.5
+      }
+      put(sh, sn, lp + "mlp.gate.weight", "BF16", {E, H}, bf16_bytes(std::vector<float>(E * H, 0.01f)));
+      put(sh, sn, lp + "mlp.shared_expert_gate.weight", "BF16", {1, H}, bf16_bytes(std::vector<float>(H, 0.01f)));
+      put(sh, sn, lp + "mlp.shared_expert.gate_proj.weight", "BF16", {ff_e, H},
+          bf16_bytes(std::vector<float>(ff_e * H, 0.01f)));
+      put(sh, sn, lp + "mlp.shared_expert.up_proj.weight", "BF16", {ff_e, H},
+          bf16_bytes(std::vector<float>(ff_e * H, 0.01f)));
+      put(sh, sn, lp + "mlp.shared_expert.down_proj.weight", "BF16", {H, ff_e},
+          bf16_bytes(std::vector<float>(H * ff_e, 0.01f)));
+      for (int e = 0; e < E; ++e) {
+        const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+        put(sh, sn, ep + "gate_proj.weight", "F8_E4M3", {ff_e, H}, std::vector<std::uint8_t>(ff_e * H, 0x38u));
+        put(sh, sn, ep + "gate_proj.weight_scale_inv", "F32", {1, 1}, f32_bytes({0.5f}));
+        put(sh, sn, ep + "up_proj.weight", "F8_E4M3", {ff_e, H}, std::vector<std::uint8_t>(ff_e * H, 0x38u));
+        put(sh, sn, ep + "up_proj.weight_scale_inv", "F32", {1, 1}, f32_bytes({0.5f}));
+        put(sh, sn, ep + "down_proj.weight", "F8_E4M3", {H, ff_e}, std::vector<std::uint8_t>(H * ff_e, 0x38u));
+        put(sh, sn, ep + "down_proj.weight_scale_inv", "F32", {1, 1}, f32_bytes({0.5f}));
+      }
+    }
+
+    write_tiny_safetensors(td.path / "model-00001-of-00002.safetensors", s0);
+    write_tiny_safetensors(td.path / "model-00002-of-00002.safetensors", s1);
+    {
+      std::ofstream cf(td.path / "config.json");
+      cf << R"({
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "quantization_config": {"quant_method": "fp8", "weight_block_size": [128, 128]},
+        "text_config": {
+          "model_type": "qwen4_moe_text",
+          "vocab_size": 16, "hidden_size": 32, "num_hidden_layers": 2,
+          "hc_count": 4, "hc_lowrank": 16, "full_attention_interval": 2,
+          "layer_types": ["linear_attention", "full_attention"],
+          "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+          "partial_rotary_factor": 0.5, "rope_theta": 10000000.0,
+          "indexer_n_heads": 4, "indexer_head_dim": 16, "indexer_budget": 16, "indexer_compress_ratio": 4,
+          "linear_conv_kernel_dim": 4, "linear_key_head_dim": 16, "linear_num_key_heads": 2,
+          "linear_num_value_heads": 4, "linear_value_head_dim": 16,
+          "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 16,
+          "shared_expert_intermediate_size": 16,
+          "ple_layer_ids": [2], "ngram_size": 3, "heads_per_ngram": 2, "ple_conv_kernel_size": 4,
+          "ple_embed_dim": 32, "eos_token_id": 1
+        }
+      })";
+    }
+    {
+      std::ofstream idx(td.path / "model.safetensors.index.json");
+      idx << "{\"weight_map\":{";
+      bool first = true;
+      for (const auto& [k, v] : wm) {
+        if (!first) idx << ",";
+        first = false;
+        idx << "\"" << k << "\":\"" << v << "\"";
+      }
+      idx << "}}";
+    }
+
+    CHECK(Qwen4ExpElasticSet::is_hf_qwen4_moe_dir(td.path));
+    CHECK(Qwen4ExpElasticSet::is_safetensors_dir(td.path));
+    const auto es = Qwen4ExpElasticSet::inspect_headers(td.path);
+    CHECK(es.is_hf_qwen4_moe());
+    CHECK(es.ple_mmap_active());
+    CHECK(es.ple_mmap_bytes() > 0);
+    CHECK(es.config().ple_layers == (std::vector<int>{1}));
+    CHECK(es.config().gdn_repeat_interleave == true);
+    CHECK(es.config().qsa_exact_tail_only == true);
+
+    // Check +1.0f fold on zero-centered RMSNorms, NO +1 on linear_attn.norm, and -exp(A_log) on ssm_a!
+    const auto hc_n0 = es.read_tensor_f32(es.require_tensor("blk.0.hc_attn_norm.weight"));
+    CHECK(std::fabs(hc_n0[0] - 1.5f) < 1e-5f);
+    const auto ssm_n0 = es.read_tensor_f32(es.require_tensor("blk.0.ssm_norm.weight"));
+    CHECK(std::fabs(ssm_n0[0] - 0.75f) < 1e-5f);
+    const auto ssm_a0 = es.read_tensor_f32(es.require_tensor("blk.0.ssm_a"));
+    CHECK(std::fabs(ssm_a0[0] - (-1.0f)) < 1e-5f);
+    const auto idx_qn = es.read_tensor_f32(es.require_tensor("blk.1.indexer.q_norm.weight"));
+    const auto idx_kn = es.read_tensor_f32(es.require_tensor("blk.1.indexer.k_norm.weight"));
+    CHECK(std::fabs(idx_qn[0] - 1.25f) < 1e-5f);
+    CHECK(std::fabs(idx_kn[0] - 1.5f) < 1e-5f);
+
+    // Verify zero-copy index_qk_proj slice split.
+    const auto q_w = es.read_tensor_f32(es.require_tensor("blk.1.indexer.q_proj.weight"));
+    const auto k_w = es.read_tensor_f32(es.require_tensor("blk.1.indexer.k_proj.weight"));
+    CHECK(q_w.size() == 4u * 16u * 32u && std::fabs(q_w[0] - 0.25f) < 1e-5f);
+    CHECK(k_w.size() == 16u * 32u && std::fabs(k_w[0] - (-0.5f)) < 1e-5f);
+
+    // Verify mmap FP8 PLE shard decoding across shard 0 and shard 1.
+    std::vector<float> ple_r0(8, 0.0f), ple_r32(8, 0.0f);
+    es.read_ple_row_f32(0, ple_r0);
+    es.read_ple_row_f32(32, ple_r32);
+    CHECK(std::fabs(ple_r0[0] - 0.5f) < 1e-5f);
+    CHECK(std::fabs(ple_r32[0] - 1.0f) < 1e-5f);
+  }
+
+  // 4. Optional live real Qwen4-35B-A3B-FP8 33-shard header + mmap PLE verification when INGINE_REAL_QWEN4_DIR is set.
+  if (const char* real_dir = std::getenv("INGINE_REAL_QWEN4_DIR"); real_dir && *real_dir) {
+    const std::filesystem::path rd(real_dir);
+    CHECK(Qwen4ExpElasticSet::is_hf_qwen4_moe_dir(rd));
+    const auto es = Qwen4ExpElasticSet::inspect_headers(rd);
+    CHECK(es.is_hf_qwen4_moe());
+    CHECK(es.ple_mmap_active());
+    CHECK(es.ple_mmap_bytes() > 0);
+    CHECK(es.config().canonical_fingerprint() == prof.canonical_fingerprint());
+    CHECK(es.config().ple_layer_multipliers == prof.ple_layer_multipliers);
+    CHECK(es.config().ple_head_offsets == prof.ple_head_offsets);
+    CHECK(es.config().ple_head_vocab_sizes == prof.ple_head_vocab_sizes);
+    std::vector<float> row(static_cast<std::size_t>(es.config().ple_head_dim), 0.0f);
+    es.read_ple_row_f32(0, row);
+    for (float v : row) CHECK(std::isfinite(v));
+    es.read_ple_row_f32(150002747ull, row);
+    for (float v : row) CHECK(std::isfinite(v));
+    std::printf("PASS real Qwen4-35B-A3B-FP8 header+mmap check (%llu MiB mapped PLE)\n",
+                static_cast<unsigned long long>(es.ple_mmap_bytes() >> 20));
+  }
+  std::printf("PASS test_qwen4_35b_a3b_profile_and_hf_loader\n");
+}
 }  // namespace
 
 int main() {
@@ -1996,6 +2308,7 @@ int main() {
   test_mixed_vram_pp_stage_planner_262k();
   test_qwen4_loop_ready_cpu_schedule_and_taps();
   test_ple_interleaved_prefetch_and_cache_budget();
+  test_qwen4_35b_a3b_profile_and_hf_loader();
   test_real_client_host_ud_q6_k_xl();
   test_real_client_host_elastic_packs();
   std::printf("qwen4exp_phase0: PASS\n");
