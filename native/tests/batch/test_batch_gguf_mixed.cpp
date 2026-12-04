@@ -47,7 +47,7 @@ using ingine::test::Rng;
 namespace pk = ingine::kernels::prefill;
 
 constexpr int kH = HIDDEN;
-constexpr int kI = INTER;
+constexpr int kI = INTER_LOCAL;  // the rank-local width the prefill kernels are built for (INTER / TP with ETP)
 constexpr int kE = EXPERTS;
 constexpr int kTopK = TOP_K;
 constexpr int kAlloc = 10;
