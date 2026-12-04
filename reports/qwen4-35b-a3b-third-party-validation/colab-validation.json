@@ -1,0 +1,111 @@
+{
+ "client": {
+  "host": "37ba56b08293",
+  "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "public_ip": "136.86.253.30",
+  "time_utc": "2026-12-04T07:16:19Z"
+ },
+ "endpoint": "https://sviniak.tailb4228d.ts.net/v1/chat/completions",
+ "results": [
+  {
+   "name": "code",
+   "request": {
+    "model": "qwen4-35b-a3b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Write a Python function fib(n) that returns the nth Fibonacci number iteratively, with a docstring and a short example. Output only the code."
+     }
+    ],
+    "stream": false,
+    "max_tokens": 400,
+    "temperature": 0,
+    "top_p": 1,
+    "top_k": 1,
+    "reasoning_effort": "off"
+   },
+   "wall_s": 1.994,
+   "status": 200,
+   "prompt_tokens": 53,
+   "completion_tokens": 196,
+   "reasoning_tokens": 0,
+   "finish_reason": "stop",
+   "content": "```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (0-indexed).\n\n    Args:\n        n: The index in the Fibonacci sequence (n >= 0).\n\n    Returns:\n        The nth Fibonacci number.\n\n    Raises:\n        ValueError: If n is negative.\n\n    Example:\n        >>> fib(0)\n        0\n        >>> fib(1)\n        1\n        >>> fib(10)\n        55\n    \"\"\"\n    if n < 0:\n        raise ValueError(\"n must be a non-negative integer\")\n    if n == 0:\n        return 0\n    if n == 1:\n        return 1\n    a, b = 0, 1\n    for _ in range(2, n + 1):\n        a, b = b, a + b\n    return b\n```",
+   "reasoning_content": null,
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 53,
+    "prompt_ms": 400.5,
+    "prompt_per_token_ms": 7.557,
+    "prompt_per_second": 132.3,
+    "predicted_n": 196,
+    "predicted_ms": 1156.7,
+    "predicted_per_token_ms": 5.902,
+    "predicted_per_second": 169.4,
+    "draft_n": 191,
+    "draft_n_accepted": 134
+   },
+   "usage": {
+    "prompt_tokens": 53,
+    "completion_tokens": 196,
+    "total_tokens": 249,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 0
+    }
+   }
+  },
+  {
+   "name": "reasoning",
+   "request": {
+    "model": "qwen4-35b-a3b",
+    "messages": [
+     {
+      "role": "user",
+      "content": "A farmer has 17 sheep. All but 9 run away. How many are left? Explain your reasoning step by step."
+     }
+    ],
+    "stream": false,
+    "max_tokens": 600,
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 20,
+    "reasoning_effort": "high"
+   },
+   "wall_s": 3.0,
+   "status": 200,
+   "prompt_tokens": 50,
+   "completion_tokens": 326,
+   "reasoning_tokens": 31,
+   "finish_reason": "stop",
+   "content": "## Answer: 9 sheep\n\n### Step-by-step reasoning\n\n**Step 1: Identify what the question is really asking.**\nWe start with 17 sheep and want to know how many remain after some run away.\n\n**Step 2: Parse the phrase \"all but 9 run away.\"**\nThis is the tricky part. The phrase \"all but X\" means \"everything except X.\" So the sentence says:\n\n> All of the sheep run away, **except** 9 of them.\n\n**Step 3: Determine which group is which.**\n- Sheep that ran away: 17 \u2212 9 = 8\n- Sheep that stayed: 9\n\n**Step 4: Answer the question.**\nThe question asks how many are *left* \u2014 that is, the ones that did **not** run away. That's the 9.\n\n### Why people get this wrong\n\nThe most common mistake is to see \"17\" and \"9\" and immediately compute 17 \u2212 9 = 8, assuming the 9 is the number that ran away. But the sentence structure makes \"9\" the exception \u2014 the group that *stayed*.\n\nAnother way to see it: if 8 were left, the sentence would have to read \"all but 8 run away,\" or more plainly, \"8 ran away.\" The wording deliberately hides the answer inside the question itself.",
+   "reasoning_content": "The classic riddle: \"All but 9 run away\" means 9 remain. Answer: 9.\n\nExplain step by step.",
+   "timings": {
+    "cache_n": 0,
+    "prompt_n": 50,
+    "prompt_ms": 181.2,
+    "prompt_per_token_ms": 3.624,
+    "prompt_per_second": 275.9,
+    "predicted_n": 326,
+    "predicted_ms": 2471.6,
+    "predicted_per_token_ms": 7.582,
+    "predicted_per_second": 131.9,
+    "draft_n": 407,
+    "draft_n_accepted": 194
+   },
+   "usage": {
+    "prompt_tokens": 50,
+    "completion_tokens": 326,
+    "total_tokens": 376,
+    "prompt_tokens_details": {
+     "cached_tokens": 0
+    },
+    "completion_tokens_details": {
+     "reasoning_tokens": 31
+    }
+   }
+  }
+ ]
+}
