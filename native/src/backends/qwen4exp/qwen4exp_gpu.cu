@@ -276,6 +276,8 @@ struct DevLayerWeights {
 // Direct-mapped / LRU GPU cache for quantized routed MoE experts (key = (layer << 16) | expert_id).
 class GpuExpertLruCache {
  public:
+  static constexpr int kStagingRing = 8;
+
   void init(std::size_t max_slots, std::size_t max_gate_bytes, std::size_t max_up_bytes, std::size_t max_down_bytes) {
     slot_stride_ = max_gate_bytes + max_up_bytes + max_down_bytes;
     gate_off_ = 0;
@@ -284,11 +286,23 @@ class GpuExpertLruCache {
     capacity_ = max_slots;
     if (capacity_ > 0 && slot_stride_ > 0) {
       pool_ = DevBuf(capacity_ * slot_stride_);
-      CUDA_CHECK(cudaMallocHost(&pinned_staging_, slot_stride_));
+      CUDA_CHECK(cudaMallocHost(&pinned_staging_, static_cast<std::size_t>(kStagingRing) * slot_stride_));
+      for (int i = 0; i < kStagingRing; ++i) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&stage_done_[i], cudaEventDisableTiming));
+        stage_inflight_[i] = false;
+      }
+      stage_cursor_ = 0;
     }
   }
 
   ~GpuExpertLruCache() {
+    for (int i = 0; i < kStagingRing; ++i) {
+      if (stage_done_[i]) {
+        (void)cudaEventDestroy(stage_done_[i]);
+        stage_done_[i] = nullptr;
+      }
+      stage_inflight_[i] = false;
+    }
     if (pinned_staging_) {
       cudaFreeHost(pinned_staging_);
       pinned_staging_ = nullptr;
@@ -401,15 +415,20 @@ class GpuExpertLruCache {
     const std::uint64_t key = (static_cast<std::uint64_t>(layer_idx) << 16) | static_cast<std::uint64_t>(expert_id);
     if (const auto it = map_.find(key); it != map_.end()) {
       ++hits_;
-      lru_.splice(lru_.begin(), lru_, it->second.lru_it);
+      if (it->second.in_lru) lru_.splice(lru_.begin(), lru_, it->second.lru_it);
       return slot_ptrs(it->second.slot);
     }
     ++misses_;
 
+    // Belady-safe pinned prefix: when cache holds >512 experts, permanently pin the first
+    // (capacity_ - 256) slots so cyclic 40-layer sweeps retain ~80% VRAM residency instead of 0%.
+    const std::size_t pin_slots = (capacity_ > 512u) ? (capacity_ - 256u) : 0u;
     std::size_t slot = 0;
+    bool put_in_lru = true;
     if (used_ < capacity_) {
       slot = used_++;
-      lru_.push_front(key);
+      put_in_lru = (slot >= pin_slots);
+      if (put_in_lru) lru_.push_front(key);
     } else {
       const std::uint64_t evict_key = lru_.back();
       lru_.pop_back();
@@ -417,7 +436,15 @@ class GpuExpertLruCache {
       map_.erase(evict_key);
       lru_.push_front(key);
     }
-    map_.emplace(key, Entry{slot, lru_.begin()});
+    map_.emplace(key, Entry{slot, put_in_lru ? lru_.begin() : lru_.end(), put_in_lru});
+
+    const int r = stage_cursor_;
+    stage_cursor_ = (stage_cursor_ + 1) % kStagingRing;
+    if (stage_inflight_[r]) {
+      CUDA_CHECK(cudaEventSynchronize(stage_done_[r]));
+      stage_inflight_[r] = false;
+    }
+    std::uint8_t* stg = pinned_staging_ + static_cast<std::size_t>(r) * slot_stride_;
 
     const auto eu = static_cast<std::size_t>(expert_id);
     auto load_fp8_part = [&](const std::vector<const SafetensorsEntry*>& w_vec,
@@ -425,22 +452,22 @@ class GpuExpertLruCache {
                              const SafetensorsEntry* s_3d, std::size_t off, std::size_t code_b, std::size_t scale_off,
                              std::size_t scale_b, std::size_t scale_elems) {
       if (!w_vec.empty()) {
-        eset.read_tensor_bytes(*w_vec[eu], 0, std::span<std::uint8_t>(pinned_staging_ + off, code_b));
+        eset.read_tensor_bytes(*w_vec[eu], 0, std::span<std::uint8_t>(stg + off, code_b));
         const auto sc = eset.read_tensor_f32(*s_vec[eu]);
         if (sc.size() != scale_elems) {
           throw std::runtime_error("GpuExpertLruCache::fetch_fp8_block: per-expert scale count mismatch");
         }
-        std::memcpy(pinned_staging_ + off + scale_off, sc.data(), scale_b);
+        std::memcpy(stg + off + scale_off, sc.data(), scale_b);
       } else {
         eset.read_tensor_bytes(*w_3d, static_cast<std::uint64_t>(eu) * code_b,
-                               std::span<std::uint8_t>(pinned_staging_ + off, code_b));
+                               std::span<std::uint8_t>(stg + off, code_b));
         if (s_3d->dtype == "F32") {
           eset.read_tensor_bytes(*s_3d, static_cast<std::uint64_t>(eu) * scale_b,
-                                 std::span<std::uint8_t>(pinned_staging_ + off + scale_off, scale_b));
+                                 std::span<std::uint8_t>(stg + off + scale_off, scale_b));
         } else {
           std::vector<std::uint8_t> raw_bf16(scale_elems * 2u);
           eset.read_tensor_bytes(*s_3d, static_cast<std::uint64_t>(eu) * raw_bf16.size(), raw_bf16);
-          auto* dst_f = reinterpret_cast<float*>(pinned_staging_ + off + scale_off);
+          auto* dst_f = reinterpret_cast<float*>(stg + off + scale_off);
           for (std::size_t i = 0; i < scale_elems; ++i) {
             std::uint16_t b = 0;
             std::memcpy(&b, raw_bf16.data() + i * 2u, 2u);
@@ -459,13 +486,9 @@ class GpuExpertLruCache {
                   L.down_scale_off, L.down_scale_bytes, L.down_scale_elems);
 
     std::uint8_t* dst = pool_.u8() + slot * slot_stride_;
-    CUDA_CHECK(cudaMemcpyAsync(dst + gate_off_, pinned_staging_ + gate_off_, L.gate_exp_bytes, cudaMemcpyHostToDevice,
-                               stream));
-    CUDA_CHECK(cudaMemcpyAsync(dst + up_off_, pinned_staging_ + up_off_, L.up_exp_bytes, cudaMemcpyHostToDevice,
-                               stream));
-    CUDA_CHECK(cudaMemcpyAsync(dst + down_off_, pinned_staging_ + down_off_, L.down_exp_bytes, cudaMemcpyHostToDevice,
-                               stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaMemcpyAsync(dst, stg, slot_stride_, cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaEventRecord(stage_done_[r], stream));
+    stage_inflight_[r] = true;
     return slot_ptrs(slot);
   }
 
@@ -484,6 +507,7 @@ class GpuExpertLruCache {
   struct Entry {
     std::size_t slot = 0;
     std::list<std::uint64_t>::iterator lru_it;
+    bool in_lru = true;
   };
 
   ExpertPtrs slot_ptrs(std::size_t slot) const noexcept {
@@ -493,6 +517,9 @@ class GpuExpertLruCache {
 
   DevBuf pool_;
   std::uint8_t* pinned_staging_ = nullptr;
+  cudaEvent_t stage_done_[kStagingRing] = {};
+  bool stage_inflight_[kStagingRing] = {};
+  int stage_cursor_ = 0;
   std::size_t slot_stride_ = 0;
   std::size_t gate_off_ = 0;
   std::size_t up_off_ = 0;
@@ -2386,15 +2413,16 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
   float* res_out = sctx->d_res_b.f32();
 
   auto run_linear = [&](const DevQuantWeight& w, const float* x, float* y, int batch_m) {
-    if (impl_->opts.use_tc_prefill && batch_m >= 16) {
+    if (impl_->opts.use_tc_prefill && batch_m >= 8) {
       const bool use_fp16 = sctx->lt_gemm.prefers_fp16();
       const bool is_f16_w = (w.kind == DevQuantWeight::Kind::Ggml && w.type_id == 1u);
       const bool is_bf16_w = (w.kind == DevQuantWeight::Kind::Ggml && w.type_id == 30u);
       const bool is_fp8_w = (w.kind == DevQuantWeight::Kind::Fp8);
+      const bool is_fp8_block_w = (w.kind == DevQuantWeight::Kind::Fp8Block128);
       const bool is_elastic_w = (w.kind == DevQuantWeight::Kind::Nvfp4 || w.kind == DevQuantWeight::Kind::Atlas3 ||
                                  w.kind == DevQuantWeight::Kind::Atlas2);
       if (use_fp16) {
-        if (is_f16_w || is_fp8_w || is_elastic_w) {
+        if (is_f16_w || is_bf16_w || is_fp8_w || is_fp8_block_w || is_elastic_w) {
           const std::size_t x_elems = static_cast<std::size_t>(batch_m) * static_cast<std::size_t>(w.in_features);
           ensure_dev_buf(sctx->d_x_16_scratch, x_elems * sizeof(__half), s);
           qwen4exp_f32_to_fp16_cuda(x, sctx->d_x_16_scratch.f16(), x_elems, s);
@@ -2408,10 +2436,17 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
             const std::size_t w_elems =
                 static_cast<std::size_t>(w.out_features) * static_cast<std::size_t>(w.in_features);
             ensure_dev_buf(sctx->d_w_16_scratch, w_elems * sizeof(__half), s);
-            if (is_fp8_w) {
+            if (is_bf16_w) {
+              qwen4exp_bf16_to_fp16_cuda(w.buf.bf16(), sctx->d_w_16_scratch.f16(), w_elems, s);
+              alpha = 1.0f;
+            } else if (is_fp8_w) {
               qwen4exp_dequant_fp8_to_fp16_cuda(w.buf.u8(), w.out_features, w.in_features, sctx->d_w_16_scratch.f16(),
                                                 s);
               alpha = w.scale;
+            } else if (is_fp8_block_w) {
+              qwen4exp_dequant_fp8_block_to_fp16_cuda(w.buf.u8(), w.scales.f32(), w.out_features, w.in_features,
+                                                      w.block_n, w.block_k, sctx->d_w_16_scratch.f16(), s);
+              alpha = 1.0f;
             } else {
               const auto ef = (w.kind == DevQuantWeight::Kind::Nvfp4)
                                   ? ElasticWeightFormat::Nvfp4
@@ -2428,7 +2463,7 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
             return;
           }
         }
-      } else if (is_bf16_w || is_fp8_w || is_elastic_w) {
+      } else if (is_bf16_w || is_fp8_w || is_fp8_block_w || is_elastic_w) {
         const std::size_t x_elems = static_cast<std::size_t>(batch_m) * static_cast<std::size_t>(w.in_features);
         ensure_dev_buf(sctx->d_x_16_scratch, x_elems * sizeof(__nv_bfloat16), s);
         qwen4exp_f32_to_bf16_cuda(x, sctx->d_x_16_scratch.bf16(), x_elems, s);
@@ -2446,6 +2481,10 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
             qwen4exp_dequant_fp8_to_bf16_cuda(w.buf.u8(), w.out_features, w.in_features, sctx->d_w_16_scratch.bf16(),
                                               s);
             alpha = w.scale;
+          } else if (is_fp8_block_w) {
+            qwen4exp_dequant_fp8_block_to_bf16_cuda(w.buf.u8(), w.scales.f32(), w.out_features, w.in_features,
+                                                    w.block_n, w.block_k, sctx->d_w_16_scratch.bf16(), s);
+            alpha = 1.0f;
           } else {
             const auto ef = (w.kind == DevQuantWeight::Kind::Nvfp4)
                                 ? ElasticWeightFormat::Nvfp4
@@ -3081,14 +3120,40 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
           const auto* u_s = reinterpret_cast<const float*>(u_w + L.up_scale_off);
           const auto* d_w = static_cast<const std::uint8_t*>(ptrs.down);
           const auto* d_s = reinterpret_cast<const float*>(d_w + L.down_scale_off);
-          fp8_block_linear_f32_cuda(g_w, g_s, sctx->d_moe_x_grouped.f32(), sctx->d_ff_g.f32(), cnt, c.expert_ffn_length,
-                                    H, L.fp8_block_n, L.fp8_block_k, s);
-          fp8_block_linear_f32_cuda(u_w, u_s, sctx->d_moe_x_grouped.f32(), sctx->d_ff_u.f32(), cnt, c.expert_ffn_length,
-                                    H, L.fp8_block_n, L.fp8_block_k, s);
+          auto run_exp_fp8 = [&](const std::uint8_t* ew, const float* es, const float* ex, float* ey, int out_f,
+                                 int in_f) {
+            if (impl_->opts.use_tc_prefill && cnt >= 4) {
+              const std::size_t xe = static_cast<std::size_t>(cnt) * static_cast<std::size_t>(in_f);
+              const std::size_t we = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f);
+              if (sctx->lt_gemm.prefers_fp16()) {
+                ensure_dev_buf(sctx->d_x_16_scratch, xe * sizeof(__half), s);
+                ensure_dev_buf(sctx->d_w_16_scratch, we * sizeof(__half), s);
+                qwen4exp_f32_to_fp16_cuda(ex, sctx->d_x_16_scratch.f16(), xe, s);
+                qwen4exp_dequant_fp8_block_to_fp16_cuda(ew, es, out_f, in_f, L.fp8_block_n, L.fp8_block_k,
+                                                        sctx->d_w_16_scratch.f16(), s);
+                if (sctx->lt_gemm.try_run_fp16(sctx->d_w_16_scratch.f16(), sctx->d_x_16_scratch.f16(), ey, cnt, out_f,
+                                               in_f, 1.0f, s)) {
+                  return;
+                }
+              } else {
+                ensure_dev_buf(sctx->d_x_16_scratch, xe * sizeof(__nv_bfloat16), s);
+                ensure_dev_buf(sctx->d_w_16_scratch, we * sizeof(__nv_bfloat16), s);
+                qwen4exp_f32_to_bf16_cuda(ex, sctx->d_x_16_scratch.bf16(), xe, s);
+                qwen4exp_dequant_fp8_block_to_bf16_cuda(ew, es, out_f, in_f, L.fp8_block_n, L.fp8_block_k,
+                                                        sctx->d_w_16_scratch.bf16(), s);
+                if (sctx->lt_gemm.try_run(sctx->d_w_16_scratch.bf16(), sctx->d_x_16_scratch.bf16(), ey, cnt, out_f,
+                                          in_f, 1.0f, s)) {
+                  return;
+                }
+              }
+            }
+            fp8_block_linear_f32_cuda(ew, es, ex, ey, cnt, out_f, in_f, L.fp8_block_n, L.fp8_block_k, s);
+          };
+          run_exp_fp8(g_w, g_s, sctx->d_moe_x_grouped.f32(), sctx->d_ff_g.f32(), c.expert_ffn_length, H);
+          run_exp_fp8(u_w, u_s, sctx->d_moe_x_grouped.f32(), sctx->d_ff_u.f32(), c.expert_ffn_length, H);
           swiglu_mul_f32_cuda(sctx->d_ff_g.f32(), sctx->d_ff_u.f32(), sctx->d_ff_act.f32(), cnt * c.expert_ffn_length,
                               s);
-          fp8_block_linear_f32_cuda(d_w, d_s, sctx->d_ff_act.f32(), sctx->d_e_out.f32(), cnt, H, c.expert_ffn_length,
-                                    L.fp8_block_n, L.fp8_block_k, s);
+          run_exp_fp8(d_w, d_s, sctx->d_ff_act.f32(), sctx->d_e_out.f32(), H, c.expert_ffn_length);
         } else {
           const auto ptrs = sctx->expert_cache.fetch_elastic(*impl_->elastic, il, e, L, s);
           const auto* g_c = static_cast<const std::uint8_t*>(ptrs.gate);
@@ -5155,6 +5220,154 @@ void register_qwen4exp_cuda_backend() {
         },
     });
   });
+}
+
+
+Qwen4ExpGpuBackend::ThermalSessionSnapshot Qwen4ExpGpuBackend::snapshot_thermal_session(
+    const Qwen4ExpGpuSession& session) const {
+  ThermalSessionSnapshot snap;
+  const auto& st = *session.state_;
+  const auto& c = config();
+  const int n_layers = c.num_hidden_layers;
+  const int n_visits = c.total_visits();
+  const int kv_dim = c.full_kv_out_dim();
+  const int idx_dim = c.indexer_key_length;
+  const std::size_t kv_elem = impl_->opts.kv_bf16 ? sizeof(__nv_bfloat16) : sizeof(float);
+
+  impl_->sync_all_stages();
+  snap.thermal_active = st.thermal_active;
+  snap.thermal_logical_len = st.thermal_logical_len;
+  snap.thermal_active_len = st.thermal_active_len;
+  snap.thermal_slot_logical_pos = st.thermal_slot_logical_pos;
+  snap.thermal_slot_rope_pos = st.thermal_slot_rope_pos;
+  snap.thermal_slot_token_ids = st.thermal_slot_token_ids;
+  snap.ple_token_history = st.ple_token_history;
+  snap.ple_conv_ring_pos = st.ple_conv_ring_pos;
+
+  snap.k_active_bytes.resize(static_cast<std::size_t>(n_visits));
+  snap.v_active_bytes.resize(static_cast<std::size_t>(n_visits));
+  snap.idx_active_bytes.resize(static_cast<std::size_t>(n_visits));
+  snap.ple_conv_bytes.resize(static_cast<std::size_t>(n_layers));
+  snap.gdn_conv_bytes.resize(static_cast<std::size_t>(n_visits));
+  snap.gdn_rec_bytes.resize(static_cast<std::size_t>(n_visits));
+
+  std::uint32_t acc_crc = 0u;
+  auto mix_crc = [&](const std::vector<std::uint8_t>& buf) {
+    if (buf.empty()) return;
+    const std::uint32_t c_part = ingine::thermal_multi::crc32c(buf.data(), buf.size());
+    acc_crc = ingine::thermal_multi::crc32c(&c_part, sizeof(c_part)) ^ (acc_crc * 16777619u);
+    snap.total_bytes += buf.size();
+  };
+
+  for (int il = 0; il < n_layers; ++il) {
+    const auto& buf = st.ple_conv_states[static_cast<std::size_t>(il)];
+    if (buf.p && buf.bytes > 0) {
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(il)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      snap.ple_conv_bytes[static_cast<std::size_t>(il)].resize(buf.bytes);
+      CUDA_CHECK(cudaMemcpy(snap.ple_conv_bytes[static_cast<std::size_t>(il)].data(), buf.p, buf.bytes,
+                            cudaMemcpyDeviceToHost));
+      mix_crc(snap.ple_conv_bytes[static_cast<std::size_t>(il)]);
+    }
+  }
+  const std::size_t active_kv_b = static_cast<std::size_t>(std::max(0, st.thermal_active_len)) *
+                                  static_cast<std::size_t>(kv_dim) * kv_elem;
+  const std::size_t active_idx_b = static_cast<std::size_t>(std::max(0, st.thermal_active_len)) *
+                                   static_cast<std::size_t>(idx_dim) * kv_elem;
+  for (const auto& vs : impl_->visit_schedule) {
+    const int sv = vs.visit;
+    auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+    CUDA_CHECK(cudaSetDevice(sctx.device_id));
+    if (st.k_caches[static_cast<std::size_t>(sv)].p && active_kv_b > 0) {
+      snap.k_active_bytes[static_cast<std::size_t>(sv)].resize(active_kv_b);
+      snap.v_active_bytes[static_cast<std::size_t>(sv)].resize(active_kv_b);
+      CUDA_CHECK(cudaMemcpy(snap.k_active_bytes[static_cast<std::size_t>(sv)].data(),
+                            st.k_caches[static_cast<std::size_t>(sv)].p, active_kv_b, cudaMemcpyDeviceToHost));
+      CUDA_CHECK(cudaMemcpy(snap.v_active_bytes[static_cast<std::size_t>(sv)].data(),
+                            st.v_caches[static_cast<std::size_t>(sv)].p, active_kv_b, cudaMemcpyDeviceToHost));
+      mix_crc(snap.k_active_bytes[static_cast<std::size_t>(sv)]);
+      mix_crc(snap.v_active_bytes[static_cast<std::size_t>(sv)]);
+    }
+    if (st.idx_k_caches[static_cast<std::size_t>(sv)].p && active_idx_b > 0) {
+      snap.idx_active_bytes[static_cast<std::size_t>(sv)].resize(active_idx_b);
+      CUDA_CHECK(cudaMemcpy(snap.idx_active_bytes[static_cast<std::size_t>(sv)].data(),
+                            st.idx_k_caches[static_cast<std::size_t>(sv)].p, active_idx_b, cudaMemcpyDeviceToHost));
+      mix_crc(snap.idx_active_bytes[static_cast<std::size_t>(sv)]);
+    }
+    if (st.gdn_conv_states[static_cast<std::size_t>(sv)].p && st.gdn_conv_states[static_cast<std::size_t>(sv)].bytes > 0) {
+      const std::size_t b = st.gdn_conv_states[static_cast<std::size_t>(sv)].bytes;
+      snap.gdn_conv_bytes[static_cast<std::size_t>(sv)].resize(b);
+      CUDA_CHECK(cudaMemcpy(snap.gdn_conv_bytes[static_cast<std::size_t>(sv)].data(),
+                            st.gdn_conv_states[static_cast<std::size_t>(sv)].p, b, cudaMemcpyDeviceToHost));
+      mix_crc(snap.gdn_conv_bytes[static_cast<std::size_t>(sv)]);
+    }
+    if (st.gdn_recurrent_states[static_cast<std::size_t>(sv)].p &&
+        st.gdn_recurrent_states[static_cast<std::size_t>(sv)].bytes > 0) {
+      const std::size_t b = st.gdn_recurrent_states[static_cast<std::size_t>(sv)].bytes;
+      snap.gdn_rec_bytes[static_cast<std::size_t>(sv)].resize(b);
+      CUDA_CHECK(cudaMemcpy(snap.gdn_rec_bytes[static_cast<std::size_t>(sv)].data(),
+                            st.gdn_recurrent_states[static_cast<std::size_t>(sv)].p, b, cudaMemcpyDeviceToHost));
+      mix_crc(snap.gdn_rec_bytes[static_cast<std::size_t>(sv)]);
+    }
+  }
+  snap.state_crc32c = acc_crc;
+  return snap;
+}
+
+void Qwen4ExpGpuBackend::restore_thermal_session(Qwen4ExpGpuSession& session,
+                                                 const ThermalSessionSnapshot& snap) const {
+  auto& st = *session.state_;
+  const auto& c = config();
+  const int n_layers = c.num_hidden_layers;
+  impl_->sync_all_stages();
+  st.thermal_active = snap.thermal_active;
+  st.thermal_logical_len = snap.thermal_logical_len;
+  st.thermal_active_len = snap.thermal_active_len;
+  st.thermal_slot_logical_pos = snap.thermal_slot_logical_pos;
+  st.thermal_slot_rope_pos = snap.thermal_slot_rope_pos;
+  st.thermal_slot_token_ids = snap.thermal_slot_token_ids;
+  st.ple_token_history = snap.ple_token_history;
+  st.ple_conv_ring_pos = snap.ple_conv_ring_pos;
+  std::fill(st.idx_k_pooled_valid_blocks.begin(), st.idx_k_pooled_valid_blocks.end(), 0);
+
+  for (int il = 0; il < n_layers; ++il) {
+    const auto& src = snap.ple_conv_bytes[static_cast<std::size_t>(il)];
+    if (!src.empty()) {
+      auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(il)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      CUDA_CHECK(cudaMemcpyAsync(st.ple_conv_states[static_cast<std::size_t>(il)].p, src.data(), src.size(),
+                                 cudaMemcpyHostToDevice, sctx.stream));
+    }
+  }
+  for (const auto& vs : impl_->visit_schedule) {
+    const int sv = vs.visit;
+    auto& sctx = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+    CUDA_CHECK(cudaSetDevice(sctx.device_id));
+    if (!snap.k_active_bytes[static_cast<std::size_t>(sv)].empty()) {
+      const auto& kb = snap.k_active_bytes[static_cast<std::size_t>(sv)];
+      const auto& vb = snap.v_active_bytes[static_cast<std::size_t>(sv)];
+      CUDA_CHECK(cudaMemcpyAsync(st.k_caches[static_cast<std::size_t>(sv)].p, kb.data(), kb.size(),
+                                 cudaMemcpyHostToDevice, sctx.stream));
+      CUDA_CHECK(cudaMemcpyAsync(st.v_caches[static_cast<std::size_t>(sv)].p, vb.data(), vb.size(),
+                                 cudaMemcpyHostToDevice, sctx.stream));
+    }
+    if (!snap.idx_active_bytes[static_cast<std::size_t>(sv)].empty()) {
+      const auto& ib = snap.idx_active_bytes[static_cast<std::size_t>(sv)];
+      CUDA_CHECK(cudaMemcpyAsync(st.idx_k_caches[static_cast<std::size_t>(sv)].p, ib.data(), ib.size(),
+                                 cudaMemcpyHostToDevice, sctx.stream));
+    }
+    if (!snap.gdn_conv_bytes[static_cast<std::size_t>(sv)].empty()) {
+      const auto& gb = snap.gdn_conv_bytes[static_cast<std::size_t>(sv)];
+      CUDA_CHECK(cudaMemcpyAsync(st.gdn_conv_states[static_cast<std::size_t>(sv)].p, gb.data(), gb.size(),
+                                 cudaMemcpyHostToDevice, sctx.stream));
+    }
+    if (!snap.gdn_rec_bytes[static_cast<std::size_t>(sv)].empty()) {
+      const auto& rb = snap.gdn_rec_bytes[static_cast<std::size_t>(sv)];
+      CUDA_CHECK(cudaMemcpyAsync(st.gdn_recurrent_states[static_cast<std::size_t>(sv)].p, rb.data(), rb.size(),
+                                 cudaMemcpyHostToDevice, sctx.stream));
+    }
+  }
+  impl_->sync_all_stages();
 }
 
 }  // namespace ingine::backends::qwen4exp

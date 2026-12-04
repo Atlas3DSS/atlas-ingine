@@ -76,8 +76,13 @@ void qwen4exp_dequant_elastic_to_bf16_cuda(ElasticWeightFormat fmt, const std::u
                                            __nv_bfloat16* out_bf16, cudaStream_t stream);
 
 void qwen4exp_f32_to_fp16_cuda(const float* src, __half* dst, std::size_t n, cudaStream_t stream);
+void qwen4exp_bf16_to_fp16_cuda(const __nv_bfloat16* src, __half* dst, std::size_t n, cudaStream_t stream);
 void qwen4exp_dequant_fp8_to_fp16_cuda(const std::uint8_t* w_e4m3, int out_f, int in_f, __half* out_fp16,
                                        cudaStream_t stream);
+void qwen4exp_dequant_fp8_block_to_fp16_cuda(const std::uint8_t* w_e4m3, const float* scale_inv, int out_f, int in_f,
+                                             int block_n, int block_k, __half* out_fp16, cudaStream_t stream);
+void qwen4exp_dequant_fp8_block_to_bf16_cuda(const std::uint8_t* w_e4m3, const float* scale_inv, int out_f, int in_f,
+                                             int block_n, int block_k, __nv_bfloat16* out_bf16, cudaStream_t stream);
 void qwen4exp_dequant_elastic_to_fp16_cuda(ElasticWeightFormat fmt, const std::uint8_t* codes,
                                            const std::uint8_t* scales_e4m3, int out_f, int in_f,
                                            __half* out_fp16, cudaStream_t stream);

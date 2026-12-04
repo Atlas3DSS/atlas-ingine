@@ -337,6 +337,27 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
                                       const ingine::thermal_multi::DeepMetalMultiStore& store,
                                       std::vector<std::int32_t>& out_tokens, Qwen4ExpThermalStats& stats);
 
+  struct ThermalSessionSnapshot {
+    bool thermal_active = false;
+    std::int64_t thermal_logical_len = 0;
+    int thermal_active_len = 0;
+    std::vector<std::int64_t> thermal_slot_logical_pos;
+    std::vector<std::int64_t> thermal_slot_rope_pos;
+    std::vector<std::int32_t> thermal_slot_token_ids;
+    std::vector<std::int32_t> ple_token_history;
+    std::vector<std::int64_t> ple_conv_ring_pos;
+    std::vector<std::vector<std::uint8_t>> k_active_bytes;
+    std::vector<std::vector<std::uint8_t>> v_active_bytes;
+    std::vector<std::vector<std::uint8_t>> idx_active_bytes;
+    std::vector<std::vector<std::uint8_t>> ple_conv_bytes;
+    std::vector<std::vector<std::uint8_t>> gdn_conv_bytes;
+    std::vector<std::vector<std::uint8_t>> gdn_rec_bytes;
+    std::uint64_t total_bytes = 0;
+    std::uint32_t state_crc32c = 0;
+  };
+  [[nodiscard]] ThermalSessionSnapshot snapshot_thermal_session(const Qwen4ExpGpuSession& session) const;
+  void restore_thermal_session(Qwen4ExpGpuSession& session, const ThermalSessionSnapshot& snap) const;
+
  private:
   void forward_chunk_step_gpu(Qwen4ExpGpuSession& session, std::span<const std::int32_t> token_ids,
                               bool compute_last_logits, std::vector<float>* last_logits_out);

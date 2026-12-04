@@ -4494,6 +4494,128 @@ void qwen4exp_f32_to_fp16_cuda(const float* src, __half* dst, std::size_t n, cud
   CUDA_CHECK(cudaGetLastError());
 }
 
+template <bool kToFp16>
+__global__ void dequant_fp8_block_to_16_vec4_kernel(
+    const std::uint32_t* __restrict__ w4, const float* __restrict__ scale_inv,
+    int out_f, int in_f4, int block_n, int block_k4, int scale_cols, uint2* __restrict__ out4) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f4);
+  if (idx >= total) return;
+  const int row = static_cast<int>(idx / static_cast<std::size_t>(in_f4));
+  const int col4 = static_cast<int>(idx - static_cast<std::size_t>(row) * static_cast<std::size_t>(in_f4));
+  const float s = scale_inv[static_cast<std::size_t>(row / block_n) * static_cast<std::size_t>(scale_cols) +
+                            static_cast<std::size_t>(col4 / block_k4)];
+  const std::uint32_t p = w4[idx];
+  const float f0 = dev_decode_e4m3fn(static_cast<std::uint8_t>(p & 0xffu)) * s;
+  const float f1 = dev_decode_e4m3fn(static_cast<std::uint8_t>((p >> 8) & 0xffu)) * s;
+  const float f2 = dev_decode_e4m3fn(static_cast<std::uint8_t>((p >> 16) & 0xffu)) * s;
+  const float f3 = dev_decode_e4m3fn(static_cast<std::uint8_t>((p >> 24) & 0xffu)) * s;
+  uint2 q;
+  if constexpr (kToFp16) {
+    const __half2 h01 = __floats2half2_rn(f0, f1);
+    const __half2 h23 = __floats2half2_rn(f2, f3);
+    q.x = *reinterpret_cast<const std::uint32_t*>(&h01);
+    q.y = *reinterpret_cast<const std::uint32_t*>(&h23);
+  } else {
+    const __nv_bfloat16 b0 = __float2bfloat16_rn(f0);
+    const __nv_bfloat16 b1 = __float2bfloat16_rn(f1);
+    const __nv_bfloat16 b2 = __float2bfloat16_rn(f2);
+    const __nv_bfloat16 b3 = __float2bfloat16_rn(f3);
+    const std::uint16_t u0 = *reinterpret_cast<const std::uint16_t*>(&b0);
+    const std::uint16_t u1 = *reinterpret_cast<const std::uint16_t*>(&b1);
+    const std::uint16_t u2 = *reinterpret_cast<const std::uint16_t*>(&b2);
+    const std::uint16_t u3 = *reinterpret_cast<const std::uint16_t*>(&b3);
+    q.x = static_cast<std::uint32_t>(u0) | (static_cast<std::uint32_t>(u1) << 16);
+    q.y = static_cast<std::uint32_t>(u2) | (static_cast<std::uint32_t>(u3) << 16);
+  }
+  out4[idx] = q;
+}
+
+template <bool kToFp16>
+__global__ void dequant_fp8_block_to_16_scalar_kernel(
+    const std::uint8_t* __restrict__ w, const float* __restrict__ scale_inv,
+    int out_f, int in_f, int block_n, int block_k, int scale_cols, std::uint16_t* __restrict__ out16) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f);
+  if (idx >= total) return;
+  const int row = static_cast<int>(idx / static_cast<std::size_t>(in_f));
+  const int col = static_cast<int>(idx - static_cast<std::size_t>(row) * static_cast<std::size_t>(in_f));
+  const float s = scale_inv[static_cast<std::size_t>(row / block_n) * static_cast<std::size_t>(scale_cols) +
+                            static_cast<std::size_t>(col / block_k)];
+  const float v = dev_decode_e4m3fn(w[idx]) * s;
+  if constexpr (kToFp16) {
+    const __half h = __float2half_rn(v);
+    out16[idx] = *reinterpret_cast<const std::uint16_t*>(&h);
+  } else {
+    const __nv_bfloat16 b = __float2bfloat16_rn(v);
+    out16[idx] = *reinterpret_cast<const std::uint16_t*>(&b);
+  }
+}
+
+void qwen4exp_dequant_fp8_block_to_fp16_cuda(const std::uint8_t* w_e4m3, const float* scale_inv, int out_f, int in_f,
+                                             int block_n, int block_k, __half* out_fp16, cudaStream_t stream) {
+  if (out_f <= 0 || in_f <= 0) return;
+  const int scale_cols = (in_f + block_k - 1) / block_k;
+  const bool vec4_ok = ((in_f & 3) == 0) && ((block_k & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(w_e4m3) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(out_fp16) & 7u) == 0u);
+  if (vec4_ok) {
+    const int in_f4 = in_f >> 2;
+    const std::size_t n4 = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f4);
+    const unsigned int blocks = static_cast<unsigned int>((n4 + 255u) / 256u);
+    dequant_fp8_block_to_16_vec4_kernel<true><<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const std::uint32_t*>(w_e4m3), scale_inv, out_f, in_f4, block_n, block_k >> 2, scale_cols,
+        reinterpret_cast<uint2*>(out_fp16));
+  } else {
+    const std::size_t n = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f);
+    const unsigned int blocks = static_cast<unsigned int>((n + 255u) / 256u);
+    dequant_fp8_block_to_16_scalar_kernel<true><<<blocks, 256, 0, stream>>>(
+        w_e4m3, scale_inv, out_f, in_f, block_n, block_k, scale_cols, reinterpret_cast<std::uint16_t*>(out_fp16));
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen4exp_dequant_fp8_block_to_bf16_cuda(const std::uint8_t* w_e4m3, const float* scale_inv, int out_f, int in_f,
+                                             int block_n, int block_k, __nv_bfloat16* out_bf16, cudaStream_t stream) {
+  if (out_f <= 0 || in_f <= 0) return;
+  const int scale_cols = (in_f + block_k - 1) / block_k;
+  const bool vec4_ok = ((in_f & 3) == 0) && ((block_k & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(w_e4m3) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(out_bf16) & 7u) == 0u);
+  if (vec4_ok) {
+    const int in_f4 = in_f >> 2;
+    const std::size_t n4 = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f4);
+    const unsigned int blocks = static_cast<unsigned int>((n4 + 255u) / 256u);
+    dequant_fp8_block_to_16_vec4_kernel<false><<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const std::uint32_t*>(w_e4m3), scale_inv, out_f, in_f4, block_n, block_k >> 2, scale_cols,
+        reinterpret_cast<uint2*>(out_bf16));
+  } else {
+    const std::size_t n = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f);
+    const unsigned int blocks = static_cast<unsigned int>((n + 255u) / 256u);
+    dequant_fp8_block_to_16_scalar_kernel<false><<<blocks, 256, 0, stream>>>(
+        w_e4m3, scale_inv, out_f, in_f, block_n, block_k, scale_cols, reinterpret_cast<std::uint16_t*>(out_bf16));
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void bf16_to_fp16_kernel(const std::uint16_t* __restrict__ src, std::uint16_t* __restrict__ dst,
+                                    std::size_t n) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  const std::uint32_t bits = static_cast<std::uint32_t>(src[idx]) << 16;
+  const float f = __uint_as_float(bits);
+  const __half h = __float2half_rn(f);
+  dst[idx] = *reinterpret_cast<const std::uint16_t*>(&h);
+}
+
+void qwen4exp_bf16_to_fp16_cuda(const __nv_bfloat16* src, __half* dst, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  const unsigned int blocks = static_cast<unsigned int>((n + 255u) / 256u);
+  bf16_to_fp16_kernel<<<blocks, 256, 0, stream>>>(
+      reinterpret_cast<const std::uint16_t*>(src), reinterpret_cast<std::uint16_t*>(dst), n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void qwen4exp_dequant_fp8_to_fp16_cuda(const std::uint8_t* w_e4m3, int out_f, int in_f, __half* out_fp16,
                                        cudaStream_t stream) {
   if (out_f <= 0 || in_f <= 0) return;
