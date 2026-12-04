@@ -4,7 +4,7 @@ Projects native Inkling-2-Mini hidden states `[L, 4, 2304]` directly through a f
 `platos_key_v2` `.safetensors` key into ready-to-pass `diffusers` pipeline kwargs for
 every Wave A and Wave B target (`QwenImage21Pipeline`, `Flux3DistilledModularPipeline`,
 `ZImagePipeline`, `Flux2KleinPipeline`, `Flux2Pipeline`, `MOSSImagePipeline`,
-`FluxPipeline`, `StableDiffusionXLPipeline`), PLUS Voltron Android #914 `<2 MiB` LAN
+`FluxPipeline`, `StableDiffusionXLPipeline`), PLUS Voltron Android `<2 MiB` LAN
 wire packet export for `Tongyi-MAI/Z-Image-Turbo`.
 """
 
@@ -184,7 +184,7 @@ class PlatosKeyConditioning:
         *,
         max_packet_bytes: int = VOLTRON_PACKET_MAX_BYTES,
     ) -> Tuple[bytes, Dict[str, Any]]:
-        """Export a verified `VPKE` v1 FP16 packet (`<= 2 MiB`) for Voltron Android #914 `/v1/voltron/media`."""
+        """Export a verified `VPKE` v1 FP16 packet (`<= 2 MiB`) for Voltron Android `/v1/voltron/media`."""
         proj = self.project_numpy(donor_taps_l4h, apply_padding=False, out_dtype=np.float32)
         src_layer = int(self.spec.tap_layers[0]) if (self.spec and self.spec.tap_layers) else -2
         if self.target_id == "z_image_turbo":

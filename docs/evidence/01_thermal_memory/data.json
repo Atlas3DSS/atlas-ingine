@@ -303,7 +303,7 @@
       "id": "S38",
       "path": "<results>/v100_dense_decode_967/tddt/run1_T_thermal.json",
       "sha256": "a836bf0bb41b2ad487748c087b6da55af1d5daf16d7088ada3b6a26670d5ae94",
-      "attestation": "att-400ed505",
+      "attestation": "[receipt-id]",
       "what": "one-V100 bounded run 1 result",
       "commit": "ab6a10c0"
     },
@@ -311,7 +311,7 @@
       "id": "S39",
       "path": "<results>/v100_dense_decode_967/tddt/run2_D_dense.json",
       "sha256": "82469329a3d9ba3430d8d9b6acca7c03207b53105057f3341305612f73617f26",
-      "attestation": "att-400ed505",
+      "attestation": "[receipt-id]",
       "what": "one-V100 dense run 1 result",
       "commit": "ab6a10c0"
     },
@@ -319,7 +319,7 @@
       "id": "S40",
       "path": "<results>/v100_dense_decode_967/tddt/run3_D_dense.json",
       "sha256": "3462d7f597bdeaee042ba3c3d611db52e2395552cb189fc19be90b12310a40e0",
-      "attestation": "att-400ed505",
+      "attestation": "[receipt-id]",
       "what": "one-V100 dense run 2 result",
       "commit": "ab6a10c0"
     },
@@ -327,7 +327,7 @@
       "id": "S41",
       "path": "<results>/v100_dense_decode_967/tddt/run4_T_thermal.json",
       "sha256": "5857630d95b6082b69105e0df32011e50e3e91724b25ccf3a37b6e46e11eab90",
-      "attestation": "att-400ed505",
+      "attestation": "[receipt-id]",
       "what": "one-V100 bounded run 2 result",
       "commit": "ab6a10c0"
     },
@@ -335,7 +335,7 @@
       "id": "S42",
       "path": "<results>/v100_dense_decode_967/tddt/tddt_summary.json",
       "sha256": "3bd39ff0734f4fb3573e9802f78f07f4763f71882f9db6e753454cc3b0656114",
-      "attestation": "att-400ed505",
+      "attestation": "[receipt-id]",
       "what": "one-V100 series summary, four runs",
       "commit": "ab6a10c0"
     },
@@ -1192,7 +1192,7 @@
     },
     {
       "id": "M45",
-      "label": "First four-length run (#1021 v2): pass rule at 5,000,000 tokens",
+      "label": "First four-length run (thermal-kv v2): pass rule at 5,000,000 tokens",
       "value": "not met on both cards",
       "unit": "rule outcome",
       "source": "S1",
@@ -1792,7 +1792,7 @@
         "ledger is a live file; read at build time",
         "pinned build ab6a10c0",
         "rc 134",
-        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911, probe_cluster16_supported) on main."
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe, probe_cluster16_supported) on main."
       ],
       "status": "VERIFIED"
     },
@@ -1811,7 +1811,7 @@
         "ledger is a live file; read at build time",
         "pinned build ab6a10c0",
         "rc 134",
-        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911, probe_cluster16_supported) on main."
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe, probe_cluster16_supported) on main."
       ],
       "status": "VERIFIED"
     },
@@ -1965,7 +1965,7 @@
         "status text copied from the ledger",
         "ledger is a live file; read at build time",
         "pinned build ab6a10c0",
-        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / [internal-ref]) on main."
       ],
       "status": "VERIFIED"
     },
@@ -1983,7 +1983,7 @@
         "status text copied from the ledger",
         "ledger is a live file; read at build time",
         "pinned build ab6a10c0",
-        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / [internal-ref]) on main."
       ],
       "status": "VERIFIED"
     },
@@ -2001,7 +2001,7 @@
         "status text copied from the ledger",
         "ledger is a live file; read at build time",
         "pinned build ab6a10c0",
-        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / [internal-ref]) on main."
       ],
       "status": "VERIFIED"
     },
@@ -2019,7 +2019,7 @@
         "status text copied from the ledger",
         "ledger is a live file; read at build time",
         "pinned build ab6a10c0",
-        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / [internal-ref]) on main."
       ],
       "status": "VERIFIED"
     },
@@ -2037,7 +2037,7 @@
         "status text copied from the ledger",
         "ledger is a live file; read at build time",
         "pinned build ab6a10c0",
-        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / #911) on main."
+        "ledger note: Pinned Series C build ab6a10c0 predates the cluster fallback (commit 74a3efe / [internal-ref]) on main."
       ],
       "status": "VERIFIED"
     },
@@ -2181,7 +2181,7 @@
       "locator": "lines ending [PASS]; lines containing [FAIL]",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2199,7 +2199,7 @@
       "locator": "line 'Extra metadata bytes per 256-dim Q4_0 vector'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2218,7 +2218,7 @@
       "locator": "PART 2, D=256, row 'Gaussian N(0,1)'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2237,7 +2237,7 @@
       "locator": "PART 2, D=256, row 'LLM 15x Outliers (4 ch, mixed sign)'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2256,7 +2256,7 @@
       "locator": "PART 2, D=256, row 'LLM 25x Outliers (4 ch, same sign)'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2275,7 +2275,7 @@
       "locator": "PART 2, D=256, row 'LLM 30x Outliers (4 ch) + Heavy-Tail'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2294,7 +2294,7 @@
       "locator": "PART 2, D=512, row 'Gaussian N(0,1)'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2313,7 +2313,7 @@
       "locator": "PART 2, D=512, row 'LLM 15x Outliers (4 ch, mixed sign)'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2332,7 +2332,7 @@
       "locator": "PART 2, D=512, row 'LLM 25x Outliers (4 ch, same sign)'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2351,7 +2351,7 @@
       "locator": "PART 2, D=512, row 'LLM 30x Outliers (4 ch) + Heavy-Tail'",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2370,7 +2370,7 @@
       "locator": "PART 3, 'D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=20x (mixed-sign)', column SoftmaxKL",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2389,7 +2389,7 @@
       "locator": "PART 3, 'D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=20x (mixed-sign)', FP32 baseline line and column Top1Recall",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2408,7 +2408,7 @@
       "locator": "PART 3, 'D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=25x (same-sign)', column SoftmaxKL",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2427,7 +2427,7 @@
       "locator": "PART 3, 'D=256 (rotary=64, NoPE=192), L=2048 keys, Q=64, outliers=25x (same-sign)', FP32 baseline line and column Top1Recall",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2446,7 +2446,7 @@
       "locator": "PART 3, 'D=512 (rotary=64, NoPE=448), L=2048 keys, Q=64, outliers=25x (mixed-sign)', column SoftmaxKL",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2465,7 +2465,7 @@
       "locator": "PART 3, 'D=512 (rotary=64, NoPE=448), L=2048 keys, Q=64, outliers=25x (mixed-sign)', FP32 baseline line and column Top1Recall",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2484,7 +2484,7 @@
       "locator": "PART 2, outlier rows, D=256 and D=512",
       "kind": "derived",
       "derivation": "raw MSE / D*H256 MSE per row",
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2504,7 +2504,7 @@
       "locator": "PART 2, outlier rows, D=256 and D=512",
       "kind": "derived",
       "derivation": "raw MSE / H256 MSE per row",
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2524,7 +2524,7 @@
       "locator": "PART 3, column SoftmaxKL",
       "kind": "derived",
       "derivation": "raw KL / H256 KL per case",
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2543,7 +2543,7 @@
       "locator": "PART 4, line D=256",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -2563,7 +2563,7 @@
       "locator": "PART 4, line D=512",
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "SYNTHETIC TEST · PENDING #984",
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)",
       "caveats": [
         "inputs are generated random vectors with planted outlier channels; no model weights or activations are read",
         "CPU program, single thread",
@@ -4202,42 +4202,42 @@
   "pending": [
     {
       "item": "Series C attempt in progress: l40s_sm89, attempt 3, instance [rental-id]",
-      "work_item": "#1033",
+      "work_item": "[internal-ref]",
       "why": "ledger status: running"
     },
     {
       "item": "Series C attempt in progress: rtx_4080_sm89_exl3, attempt 3, instance [rental-id]",
-      "work_item": "#1033",
+      "work_item": "[internal-ref]",
       "why": "ledger status: running"
     },
     {
       "item": "Series C attempt in progress: rtx_3080_sm86_exl3_10g, attempt 1, instance [rental-id]",
-      "work_item": "#1033",
+      "work_item": "[internal-ref]",
       "why": "ledger status: running"
     },
     {
       "item": "Series C attempt in progress: rtx_3060_ti_sm86_exl3_8g, attempt 1, instance [rental-id]",
-      "work_item": "#1033",
+      "work_item": "[internal-ref]",
       "why": "ledger status: running"
     },
     {
       "item": "H256 rotation measured on a real model's parked pages and answer scores",
-      "work_item": "#984",
+      "work_item": "[internal-ref]",
       "why": "only generated vectors tested so far"
     },
     {
       "item": "Series C rows for cards not yet re-graded (L40S, EXL3 cards, H100)",
-      "work_item": "#1033",
+      "work_item": "[internal-ref]",
       "why": "runs not closed out"
     },
     {
       "item": "Series C in README_AGENTS.md",
-      "work_item": "#1033",
+      "work_item": "[internal-ref]",
       "why": "not published yet"
     },
     {
       "item": "Dense decode on one card, same program, at 1M, 2M and 5M",
-      "work_item": "#967",
+      "work_item": "[internal-ref]",
       "why": "dense arm on one card ran to 655K"
     }
   ],
@@ -4406,7 +4406,7 @@
         "M111",
         "M113"
       ],
-      "scope_tag": "SYNTHETIC TEST · PENDING #984"
+      "scope_tag": "SYNTHETIC TEST · PENDING (follow-up)"
     },
     {
       "file": "charts/e_one_v100_bounded_against_dense.png",

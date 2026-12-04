@@ -15,9 +15,9 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import numpy as np
 
-PROSODY_JSON = Path("/mnt/storage/omni_prosody_benchmark_942/results/unified/report_942_unified.json")
-OUT_1 = Path("/mnt/storage/atlas-ingine-omni-paper-912/docs/media/prosody_proof_card.png")
-OUT_2 = Path("/mnt/storage/atlas-ingine-omni-paper-912/modules/zero_gradient_omni_modal_grafting/figures/prosody_proof_card.png")
+PROSODY_JSON = Path("<storage>/omni_prosody_benchmark_942/results/unified/report_942_unified.json")
+OUT_1 = Path("<storage>/atlas-ingine-omni-paper-912/docs/media/prosody_proof_card.png")
+OUT_2 = Path("<storage>/atlas-ingine-omni-paper-912/modules/zero_gradient_omni_modal_grafting/figures/prosody_proof_card.png")
 
 BG = "#0b0f17"
 CARD = "#131924"

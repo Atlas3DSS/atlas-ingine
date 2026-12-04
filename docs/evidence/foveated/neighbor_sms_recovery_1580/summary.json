@@ -1,5 +1,5 @@
 {
-  "experiment": "Switchboard #1580: Ambiguity-Triggered Short-SMS 2-Hop Neighbor Consensus + Recall-vs-Quantization Ablation on BABILong 64k / 128k Elastic Cliff",
+  "experiment": "Ambiguity-Triggered Short-SMS 2-Hop Neighbor Consensus + Recall-vs-Quantization Ablation on BABILong 64k / 128k Elastic Cliff",
   "generated_utc": "2026-12-01T01:46:14.626892+00:00",
   "switchboard_queue_id": 1580,
   "switchboard_job_id": "[job-id]",
@@ -705,7 +705,7 @@
         "avg_standalone_latency_s": 16.04,
         "avg_cascaded_latency_s": 33.98
       },
-      "description": "#1580 Ambiguity-Triggered Short-SMS 2-Hop Neighbor Consensus + Monotonic Commit-or-Keep (unmodified b7a31d3)"
+      "description": "Ambiguity-Triggered Short-SMS 2-Hop Neighbor Consensus + Monotonic Commit-or-Keep (unmodified b7a31d3)"
     }
   },
   "results_128k_subset_25": {
@@ -912,7 +912,7 @@
         "avg_standalone_latency_s": 31.99,
         "avg_cascaded_latency_s": 75.34
       },
-      "description": "#1580 Ambiguity-Triggered Short-SMS 2-Hop Neighbor Consensus + Monotonic Commit-or-Keep (unmodified b7a31d3)"
+      "description": "Ambiguity-Triggered Short-SMS 2-Hop Neighbor Consensus + Monotonic Commit-or-Keep (unmodified b7a31d3)"
     }
   }
 }

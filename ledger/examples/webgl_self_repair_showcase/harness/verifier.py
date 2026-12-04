@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Playwright Chromium-1248 WebGL2 + Canvas + Playtest Verifier for Switchboard #848.
+"""Headless Playwright Chromium-1248 WebGL2 + Canvas + Playtest Verifier for the WebGL2 self-repair showcase.
 
 Provides non-invasive runtime telemetry for:
   1. gaussian_splats       : WebGL2 3D Gaussian Splatting (instanced quads, covariance/conic math,

@@ -7,7 +7,7 @@
       "id": "S1",
       "path": "<job-logs>/[job-id].log",
       "sha256": "eed8c221267b7f209301561b168b97dd8da5e5607d2691c060662cdbc2467b8d",
-      "attestation": "att-18df6f44",
+      "attestation": "[receipt-id]",
       "what": "Parity and unit suite job log",
       "commit": null
     },
@@ -15,7 +15,7 @@
       "id": "S2",
       "path": "<engines>/atlas-ingine-qwen-5m/native/build-qwen5m/dev_eval_qwen4exp_56g_wmma_b3_64k_512k.json",
       "sha256": "01e19704845e93644ebd860dca2e7b580f9bce2412b5ee04c6656ea0ecdfdc57",
-      "attestation": "att-56b9bee0",
+      "attestation": "[receipt-id]",
       "what": "Sync compaction eval, 64K to 512K",
       "commit": null
     },
@@ -79,7 +79,7 @@
       "id": "S10",
       "path": "<engines>/atlas-ingine-qwen-5m/native/build-qwen5m/dev_eval_qwen4exp_56g_async_4way_1m_2m.json",
       "sha256": "5eb271d35f63ebe4086f26e8c1e41b1d1854011ec51c609bb7c3dc3938fe0f07",
-      "attestation": "att-192b29ed",
+      "attestation": "[receipt-id]",
       "what": "Async retry eval, 64K, 1M, 2M arms",
       "commit": null
     },
@@ -103,7 +103,7 @@
       "id": "S13",
       "path": "<engines>/atlas-ingine-qwen-5m/native/build-qwen5m/dev_eval_qwen38_984_integration_pro6000.json",
       "sha256": "26e9bb82615134f9a9fbd12b01bc5e515ba5e5d182d31e41e1236748241ac75c",
-      "attestation": "att-d9b9dd9d",
+      "attestation": "[receipt-id]",
       "what": "Paired sync and async eval, 64K-512K",
       "commit": null
     },
@@ -140,7 +140,7 @@
         "COMPARES PARKED PAGE PAYLOADS AND GENERATED TOKEN IDS (S8 lines 842, 847)",
         "IN SUITE qwen4exp_gpu_e2e: DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -160,7 +160,7 @@
         "COMPARES PARKED PAGE PAYLOADS AND GENERATED TOKEN IDS (S8 lines 842, 847)",
         "IN SUITE qwen4exp_gpu_e2e: DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -180,7 +180,7 @@
         "COMPARES PARKED PAGE PAYLOADS AND GENERATED TOKEN IDS (S8 lines 842, 847)",
         "IN SUITE qwen4exp_gpu_e2e: DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -200,7 +200,7 @@
         "COMPARES PARKED PAGE PAYLOADS AND GENERATED TOKEN IDS (S8 lines 842, 847)",
         "IN SUITE qwen4exp_gpu_e2e: DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -220,7 +220,7 @@
         "COMPARES PARKED PAGE PAYLOADS AND GENERATED TOKEN IDS (S8 lines 842, 847)",
         "IN SUITE qwen4exp_gpu_e2e: DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -238,7 +238,7 @@
       "caveats": [
         "CPU BY BINARY NAME",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -256,7 +256,7 @@
       "caveats": [
         "CPU BY BINARY NAME",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -274,7 +274,7 @@
       "caveats": [
         "CPU BY BINARY NAME",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -292,7 +292,7 @@
       "caveats": [
         "CPU BY BINARY NAME",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -310,7 +310,7 @@
       "caveats": [
         "GPU LINE IN LOG (line 20): NVIDIA GeForce RTX 3090 sm_86",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -328,7 +328,7 @@
       "caveats": [
         "GPU LINE IN LOG (line 20): NVIDIA GeForce RTX 3090 sm_86",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -346,7 +346,7 @@
       "caveats": [
         "DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -364,7 +364,7 @@
       "caveats": [
         "DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -382,7 +382,7 @@
       "caveats": [
         "DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -400,7 +400,7 @@
       "caveats": [
         "DEVICE NOT PRINTED IN LOG",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -418,7 +418,7 @@
       "caveats": [
         "GPU LINE IN LOG (line 100): NVIDIA GeForce RTX 3090 sm_86",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -436,7 +436,7 @@
       "caveats": [
         "GPU LINE IN LOG (line 100): NVIDIA GeForce RTX 3090 sm_86",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -455,7 +455,7 @@
         "NO LITERAL 6/6 LINE IN LOG",
         "2 CPU BINARIES, 2 WITH A GPU LINE, 2 WITH NO DEVICE LINE",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -472,7 +472,7 @@
       "scope_tag": "MECHANISM TEST",
       "caveats": [
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -489,7 +489,7 @@
       "scope_tag": "MECHANISM TEST",
       "caveats": [
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -507,7 +507,7 @@
       "caveats": [
         "PRINTED BY 2 OF 6 SUITES; NOT BY qwen4exp_cuda_ops, qwen4exp_gpu_e2e",
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -524,7 +524,7 @@
       "scope_tag": "MECHANISM TEST",
       "caveats": [
         "COMMIT 8652c35 PER BRIEF, NOT IN LOG",
-        "ATTESTATION att-18df6f44 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN"
       ],
       "status": "VERIFIED"
@@ -591,7 +591,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -634,7 +634,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -701,7 +701,7 @@
         "NO FOREGROUND-WAIT FIELD IN SYNC FILE; THOSE FIELDS DO NOT EXIST AT 3a842d8 (S7)",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -721,7 +721,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -742,7 +742,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -765,7 +765,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -786,7 +786,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -809,7 +809,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -834,7 +834,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -855,7 +855,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -876,7 +876,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -899,7 +899,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -920,7 +920,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -943,7 +943,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -967,7 +967,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -988,7 +988,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1008,7 +1008,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1030,7 +1030,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1050,7 +1050,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1072,7 +1072,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1095,7 +1095,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1115,7 +1115,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1135,7 +1135,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1157,7 +1157,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1177,7 +1177,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1199,7 +1199,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1222,7 +1222,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1242,7 +1242,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1262,7 +1262,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1284,7 +1284,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1304,7 +1304,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1326,7 +1326,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1349,7 +1349,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1369,7 +1369,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1389,7 +1389,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1411,7 +1411,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1431,7 +1431,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1453,7 +1453,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1476,7 +1476,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -1496,7 +1496,7 @@
       "caveats": [
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -2362,7 +2362,7 @@
       "locator": null,
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "PENDING #1060",
+      "scope_tag": "PENDING (follow-up)",
       "caveats": [],
       "status": "PENDING"
     },
@@ -2375,7 +2375,7 @@
       "locator": null,
       "kind": "measured",
       "derivation": null,
-      "scope_tag": "PENDING #1060",
+      "scope_tag": "PENDING (follow-up)",
       "caveats": [],
       "status": "PENDING"
     },
@@ -2395,7 +2395,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -2419,7 +2419,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED",
@@ -2443,7 +2443,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -2466,7 +2466,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -2489,7 +2489,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -2512,7 +2512,7 @@
         "BINARY-TO-COMMIT LINK NOT RECORDED",
         "SYNC FILE: LENGTHS TO 512K, COMMIT 3a842d8 PER BRIEF, NOT IN FILE",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
-        "ATTESTATION att-56b9bee0 PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "ONE RUN",
         "DEVELOPMENT QUESTION SET",
         "DEVELOPMENT BUILD, NOT MERGED"
@@ -2638,7 +2638,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2659,7 +2659,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2680,7 +2680,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2701,7 +2701,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2725,7 +2725,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2752,7 +2752,7 @@
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S12 lines 2515-2713)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2776,7 +2776,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2800,7 +2800,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2827,7 +2827,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME, HOST PARKING HANDED OFF AT submit (S12 lines 2523-2687, submit 2597)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2856,7 +2856,7 @@
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S12 lines 2515-2713)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2883,7 +2883,7 @@
         "async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S12 lines 2465, 2710)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2911,7 +2911,7 @@
         "NOT THE WHOLE FOREGROUND COMPACTION COST: SEE compact_ms",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2941,7 +2941,7 @@
         "NOT A SPEED-UP; NO SYNC ARM IN THIS FILE",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2966,7 +2966,7 @@
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
         "PARKED-PAGE STORE ONLY, NOT PROCESS MEMORY",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -2991,7 +2991,7 @@
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
         "PARKED-PAGE STORE ONLY, NOT PROCESS MEMORY",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3015,7 +3015,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3043,7 +3043,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME, HOST PARKING HANDED OFF AT submit (S12 lines 2523-2687, submit 2597)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3071,7 +3071,7 @@
         "async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S12 lines 2465, 2710)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3095,7 +3095,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3117,7 +3117,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3142,7 +3142,7 @@
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S12 lines 2515-2713)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3164,7 +3164,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3186,7 +3186,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3211,7 +3211,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME, HOST PARKING HANDED OFF AT submit (S12 lines 2523-2687, submit 2597)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3237,7 +3237,7 @@
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S12 lines 2515-2713)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3262,7 +3262,7 @@
         "async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S12 lines 2465, 2710)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3288,7 +3288,7 @@
         "NOT THE WHOLE FOREGROUND COMPACTION COST: SEE compact_ms",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3316,7 +3316,7 @@
         "NOT A SPEED-UP; NO SYNC ARM IN THIS FILE",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3339,7 +3339,7 @@
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
         "PARKED-PAGE STORE ONLY, NOT PROCESS MEMORY",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3362,7 +3362,7 @@
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
         "PARKED-PAGE STORE ONLY, NOT PROCESS MEMORY",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3384,7 +3384,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3410,7 +3410,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME, HOST PARKING HANDED OFF AT submit (S12 lines 2523-2687, submit 2597)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3436,7 +3436,7 @@
         "async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S12 lines 2465, 2710)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3458,7 +3458,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3480,7 +3480,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3505,7 +3505,7 @@
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S12 lines 2515-2713)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3527,7 +3527,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3549,7 +3549,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3574,7 +3574,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME, HOST PARKING HANDED OFF AT submit (S12 lines 2523-2687, submit 2597)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3600,7 +3600,7 @@
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S12 lines 2515-2713)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3625,7 +3625,7 @@
         "async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S12 lines 2465, 2710)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3651,7 +3651,7 @@
         "NOT THE WHOLE FOREGROUND COMPACTION COST: SEE compact_ms",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3679,7 +3679,7 @@
         "NOT A SPEED-UP; NO SYNC ARM IN THIS FILE",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3702,7 +3702,7 @@
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
         "PARKED-PAGE STORE ONLY, NOT PROCESS MEMORY",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3725,7 +3725,7 @@
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
         "PARKED-PAGE STORE ONLY, NOT PROCESS MEMORY",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3747,7 +3747,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3773,7 +3773,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME, HOST PARKING HANDED OFF AT submit (S12 lines 2523-2687, submit 2597)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3799,7 +3799,7 @@
         "async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S12 lines 2465, 2710)",
         "stream_prefill_thermal() TEXT IDENTICAL AT 9ffe0b9 AND 8652c35 (S12 lines 2203-2713, S6)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3821,7 +3821,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3843,7 +3843,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -3865,7 +3865,7 @@
       "derivation": "count over /runs",
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-192b29ed PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "RETRY FILE: LENGTHS TO 2M, COMMIT 9ffe0b9 PER BRIEF, NOT IN FILE",
         "DIFFERENT COMMIT FROM THE SYNC FILE (and from the earlier async file)",
         "NOT A SAME-COMMIT SYNC/ASYNC PAIR; THE PAIR IS S13",
@@ -4019,7 +4019,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4040,7 +4040,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4061,7 +4061,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4082,7 +4082,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4105,7 +4105,7 @@
       "caveats": [
         "USED: arm = baseline_sync_rawkv OR baseline_async_rawkv",
         "THE OTHER ARMS TURN ON H256 KV OR SHIFTER AND ARE NOT PART OF THE PAIR",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4126,7 +4126,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4149,7 +4149,7 @@
       "caveats": [
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4170,7 +4170,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4193,7 +4193,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4216,7 +4216,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4239,7 +4239,7 @@
       "caveats": [
         "compact_gpu_ms = CUDA EVENT TIME OF THE DEVICE-TO-HOST COPY AND THE ROW SHIFT, INSIDE compact_ms (S15 lines 3043, 3117)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4262,7 +4262,7 @@
       "caveats": [
         "IN A SYNC ARM async_park_ms = FOREGROUND TIME IN run_park_batch(), INSIDE compact_ms (S15 lines 3059-3061)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4285,7 +4285,7 @@
       "caveats": [
         "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle(), INSIDE compact_ms (S15 lines 3013, 3145)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4309,7 +4309,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4330,7 +4330,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4351,7 +4351,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4374,7 +4374,7 @@
       "caveats": [
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4395,7 +4395,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4418,7 +4418,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4441,7 +4441,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4464,7 +4464,7 @@
       "caveats": [
         "compact_gpu_ms = CUDA EVENT TIME OF THE DEVICE-TO-HOST COPY AND THE ROW SHIFT, INSIDE compact_ms (S15 lines 3043, 3117)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4487,7 +4487,7 @@
       "caveats": [
         "IN A SYNC ARM async_park_ms = FOREGROUND TIME IN run_park_batch(), INSIDE compact_ms (S15 lines 3059-3061)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4510,7 +4510,7 @@
       "caveats": [
         "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle(), INSIDE compact_ms (S15 lines 3013, 3145)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4534,7 +4534,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4555,7 +4555,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4576,7 +4576,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4599,7 +4599,7 @@
       "caveats": [
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4620,7 +4620,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4643,7 +4643,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4666,7 +4666,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4689,7 +4689,7 @@
       "caveats": [
         "compact_gpu_ms = CUDA EVENT TIME OF THE DEVICE-TO-HOST COPY AND THE ROW SHIFT, INSIDE compact_ms (S15 lines 3043, 3117)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4712,7 +4712,7 @@
       "caveats": [
         "IN A SYNC ARM async_park_ms = FOREGROUND TIME IN run_park_batch(), INSIDE compact_ms (S15 lines 3059-3061)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4735,7 +4735,7 @@
       "caveats": [
         "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle(), INSIDE compact_ms (S15 lines 3013, 3145)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4759,7 +4759,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; A SYNC ARM PARKS PAGES INSIDE IT (S15 lines 3002-3124, park call 3059)",
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4780,7 +4780,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4801,7 +4801,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4824,7 +4824,7 @@
       "caveats": [
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4845,7 +4845,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4868,7 +4868,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4891,7 +4891,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4914,7 +4914,7 @@
       "caveats": [
         "compact_gpu_ms = CUDA EVENT TIME OF THE DEVICE-TO-HOST COPY AND THE ROW SHIFT, INSIDE compact_ms (S15 lines 3043, 3117)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4937,7 +4937,7 @@
       "caveats": [
         "IN AN ASYNC ARM async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S15 lines 2936, 3146)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4960,7 +4960,7 @@
       "caveats": [
         "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle(), INSIDE compact_ms (S15 lines 3013, 3145)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -4984,7 +4984,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5005,7 +5005,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5026,7 +5026,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5049,7 +5049,7 @@
       "caveats": [
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5070,7 +5070,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5093,7 +5093,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5116,7 +5116,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5139,7 +5139,7 @@
       "caveats": [
         "compact_gpu_ms = CUDA EVENT TIME OF THE DEVICE-TO-HOST COPY AND THE ROW SHIFT, INSIDE compact_ms (S15 lines 3043, 3117)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5162,7 +5162,7 @@
       "caveats": [
         "IN AN ASYNC ARM async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S15 lines 2936, 3146)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5185,7 +5185,7 @@
       "caveats": [
         "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle(), INSIDE compact_ms (S15 lines 3013, 3145)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5209,7 +5209,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5230,7 +5230,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5251,7 +5251,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5274,7 +5274,7 @@
       "caveats": [
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5295,7 +5295,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5318,7 +5318,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5341,7 +5341,7 @@
       "caveats": [
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5364,7 +5364,7 @@
       "caveats": [
         "compact_gpu_ms = CUDA EVENT TIME OF THE DEVICE-TO-HOST COPY AND THE ROW SHIFT, INSIDE compact_ms (S15 lines 3043, 3117)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5387,7 +5387,7 @@
       "caveats": [
         "IN AN ASYNC ARM async_park_ms = HOST-THREAD TIME IN THE PARK JOB (S15 lines 2936, 3146)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5410,7 +5410,7 @@
       "caveats": [
         "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle(), INSIDE compact_ms (S15 lines 3013, 3145)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5434,7 +5434,7 @@
         "compact_ms = FOREGROUND COMPACTION-LOOP TIME; AN ASYNC ARM HANDS PARKING OFF AT submit (S15 lines 3002-3124, submit 3056)",
         "stream_prefill_ms SPANS THE COMPACTION LOOP AND THE FINAL wait_idle() (S15 lines 2994-3149)",
         "BINARY-TO-COMMIT LINK NOT RECORDED",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5455,7 +5455,7 @@
       "derivation": null,
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5776,7 +5776,7 @@
       "derivation": "count over the arms used",
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5797,7 +5797,7 @@
       "derivation": "count over the arms used",
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5819,7 +5819,7 @@
       "scope_tag": "WHOLE MODEL, MEASURED",
       "caveats": [
         "20 GENERATED TOKENS PER ARM",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5842,7 +5842,7 @@
       "caveats": [
         "PARKED-PAGE STORE ONLY, NOT PROCESS MEMORY",
         "SAME VALUE IN THE SYNC ARM",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5865,7 +5865,7 @@
       "caveats": [
         "PARKED-PAGE STORE ONLY, NOT PROCESS MEMORY",
         "SAME VALUE IN THE SYNC ARM",
-        "ATTESTATION att-d9b9dd9d PER BRIEF",
+        "ATTESTATION [receipt-id] PER BRIEF",
         "COMMIT e3f0446 PER BRIEF, NOT IN FILE",
         "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED",
         "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)",
@@ -5946,12 +5946,12 @@
   "pending": [
     {
       "item": "sustained whole-model benefit",
-      "work_item": "#1060",
+      "work_item": "[internal-ref]",
       "why": "pair is one run per arm"
     },
     {
       "item": "sync foreground compaction time at 1M",
-      "work_item": "#1060",
+      "work_item": "[internal-ref]",
       "why": "sync file and pair stop at 512K"
     }
   ],
@@ -5987,9 +5987,9 @@
       "used": null
     },
     {
-      "brief": "attestations att-18df6f44, att-56b9bee0",
-      "source": "ids appear in the brief (S9), not in S1 or S2; hub attests table: att-18df6f44 ok=1 checks=1 failed=0; att-56b9bee0 ok=1 checks=1 failed=0",
-      "used": "att-18df6f44, att-56b9bee0 as given"
+      "brief": "attestations [receipt-id], [receipt-id]",
+      "source": "ids appear in the brief (S9), not in S1 or S2; hub attests table: [receipt-id] ok=1 checks=1 failed=0; [receipt-id] ok=1 checks=1 failed=0",
+      "used": "[receipt-id], [receipt-id] as given"
     },
     {
       "brief": "177B MoE",
@@ -6067,9 +6067,9 @@
       "used": null
     },
     {
-      "brief": "retry attestation att-192b29ed",
-      "source": "id is not in S10 or S11; hub attests table: att-192b29ed ok=1 checks=1 failed=0",
-      "used": "att-192b29ed as given"
+      "brief": "retry attestation [receipt-id]",
+      "source": "id is not in S10 or S11; hub attests table: [receipt-id] ok=1 checks=1 failed=0",
+      "used": "[receipt-id] as given"
     },
     {
       "brief": "retry job: exit and memory peak to be read from the job log",
@@ -6107,9 +6107,9 @@
       "used": "M183"
     },
     {
-      "brief": "pair attestation att-d9b9dd9d",
-      "source": "id is not in S13 or S14; hub attests table: att-d9b9dd9d ok=1 checks=2 failed=0",
-      "used": "att-d9b9dd9d as given"
+      "brief": "pair attestation [receipt-id]",
+      "source": "id is not in S13 or S14; hub attests table: [receipt-id] ok=1 checks=2 failed=0",
+      "used": "[receipt-id] as given"
     },
     {
       "brief": "pair job [job-id]: exit 0",

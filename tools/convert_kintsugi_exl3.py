@@ -220,9 +220,9 @@ def write_safetensors(out_path: Path, specs: list, write_fn):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--native-dir", type=Path, default=Path("/mnt/storage/models/Inkling-2-Mini-ingine"))
-    ap.add_argument("--kintsugi-gguf", type=Path, default=Path("/mnt/storage/models/Kintsugi-Inkling-2-Mini/Kintsugi-Inkling-2-Mini-12G.gguf"))
-    ap.add_argument("--out-dir", type=Path, default=Path("/mnt/storage/models/Inkling-2-Mini-atlas-exl3-9g"))
+    ap.add_argument("--native-dir", type=Path, default=Path("./models/Inkling-2-Mini-ingine"))
+    ap.add_argument("--kintsugi-gguf", type=Path, default=Path("./models/Kintsugi-Inkling-2-Mini/Kintsugi-Inkling-2-Mini-12G.gguf"))
+    ap.add_argument("--out-dir", type=Path, default=Path("./models/Inkling-2-Mini-atlas-exl3-9g"))
     ap.add_argument("--embed-bf16", action="store_true", help="Keep embed.weight in BF16 (default: Q4_0 saves 665 MB)")
     ap.add_argument("--dense-bf16", action="store_true", help="Keep dense attn projections & unembed in BF16 on disk (default: pre-pack FP8 E4M3 + F32 scales on disk, saves ~1.18 GB, bit-identical to --dense-fp8)")
     ap.add_argument("--no-vision", action="store_true", help="Omit vision encoder tensors (model.visual.*, saves ~0.64 GB on disk; run with --no-vision)")

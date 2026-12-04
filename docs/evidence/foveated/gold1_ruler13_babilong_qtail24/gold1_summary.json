@@ -1,5 +1,5 @@
 {
-  "experiment": "Gold Proof #1 (Switchboard #1720): External Public Leaderboard Proof of q_tail=24 Arm3 Elastic KV on 1x RTX 4090",
+  "experiment": "Gold Proof #1: External Public Leaderboard Proof of q_tail=24 Arm3 Elastic KV on 1x RTX 4090",
   "generated_utc": "2026-12-01T12:14:18.211968+00:00",
   "switchboard_queue_id": 1720,
   "switchboard_local_4090_job_id": "[job-id]",
@@ -25,7 +25,7 @@
   },
   "shards": {
     "local_4090": {
-      "host": "local_4090 (local WSL2 Linux, Switchboard [job-id], gpu-workboard [lease-id])",
+      "host": "local_4090 (local WSL2 Linux, [job-id], [lease-id])",
       "gpu_name": "NVIDIA GeForce RTX 4090",
       "gpu_mem_mib": 24564,
       "gpu_driver": "616.92",
