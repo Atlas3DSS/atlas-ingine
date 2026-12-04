@@ -480,20 +480,53 @@ void Glm5CudaRunner::init_from_gguf(const Glm5GgufSet& set) {
       if (rcfg_.vram_budget_is_total) {
         const std::uint64_t kv_ws_guard =
             rcfg_.kv_workspace_reserve_bytes > 0 ? rcfg_.kv_workspace_reserve_bytes : (2ULL << 30);
-        const std::uint64_t reserved = fixed_weights_device_bytes_ + state_device_bytes_ +
-                                       effective_tier_cfg.lru_vram_budget_bytes + kv_ws_guard;
+        // Estimate total routed expert bytes so LRU slab can size above the single-token
+        // non-HOT working-set cliff when default 256 MiB LRU would thrash on large VRAM GPUs.
+        std::uint64_t total_routed_bytes = 0;
+        std::uint64_t max_exp_bundle = 0;
+        const int n_moe = cfg_.num_moe_layers();
+        for (int il = 0; il < cfg_.n_layers; ++il) {
+          if (cfg_.is_dense_ffn_layer(il)) continue;
+          const std::string p = "blk." + std::to_string(il) + ".";
+          const auto g_bytes = set.tensor_span(p + "ffn_gate_exps.weight").tensor->byte_size / cfg_.n_expert;
+          const auto u_bytes = set.tensor_span(p + "ffn_up_exps.weight").tensor->byte_size / cfg_.n_expert;
+          const auto d_bytes = set.tensor_span(p + "ffn_down_exps.weight").tensor->byte_size / cfg_.n_expert;
+          const std::uint64_t b =
+              ((g_bytes + 255ull) & ~255ull) + ((u_bytes + 255ull) & ~255ull) + ((d_bytes + 255ull) & ~255ull);
+          max_exp_bundle = std::max(max_exp_bundle, b);
+          total_routed_bytes += b * static_cast<std::uint64_t>(cfg_.n_expert);
+        }
+        std::uint64_t avail_for_experts = 0;
         if (effective_tier_cfg.hot_vram_budget_bytes == std::numeric_limits<std::uint64_t>::max()) {
           std::size_t free_b = 0, total_b = 0;
           if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const std::uint64_t guard = effective_tier_cfg.lru_vram_budget_bytes + kv_ws_guard;
-            effective_tier_cfg.hot_vram_budget_bytes = (free_b > guard) ? (free_b - guard) : 0ULL;
+            avail_for_experts = (free_b > kv_ws_guard) ? (free_b - kv_ws_guard) : 0ULL;
           }
         } else {
-          effective_tier_cfg.hot_vram_budget_bytes =
-              (effective_tier_cfg.hot_vram_budget_bytes > reserved)
-                  ? (effective_tier_cfg.hot_vram_budget_bytes - reserved)
-                  : 0ULL;
+          const std::uint64_t base_res = fixed_weights_device_bytes_ + state_device_bytes_ + kv_ws_guard;
+          avail_for_experts = (effective_tier_cfg.hot_vram_budget_bytes > base_res)
+                                  ? (effective_tier_cfg.hot_vram_budget_bytes - base_res)
+                                  : 0ULL;
         }
+        constexpr std::uint64_t kDefaultLruBytes = 256ULL << 20;
+        if (effective_tier_cfg.lru_vram_budget_bytes == kDefaultLruBytes && n_moe > 0 && max_exp_bundle > 0 &&
+            total_routed_bytes > avail_for_experts) {
+          const std::uint64_t overflow_bytes = total_routed_bytes - avail_for_experts;
+          const std::uint64_t layer_bytes = std::max<std::uint64_t>(1ull, total_routed_bytes / static_cast<std::uint64_t>(n_moe));
+          const std::uint64_t non_hot_layers = std::min<std::uint64_t>(
+              static_cast<std::uint64_t>(n_moe), (overflow_bytes + layer_bytes - 1ull) / layer_bytes);
+          const std::uint64_t working_set_bytes =
+              non_hot_layers * static_cast<std::uint64_t>(cfg_.n_expert_used) * max_exp_bundle;
+          const std::uint64_t max_lru_cap = std::min<std::uint64_t>(4ULL << 30, avail_for_experts / 8ULL);
+          const std::uint64_t desired_lru = working_set_bytes + (working_set_bytes / 2ULL);
+          if (max_lru_cap > kDefaultLruBytes) {
+            effective_tier_cfg.lru_vram_budget_bytes = std::min(max_lru_cap, std::max(kDefaultLruBytes, desired_lru));
+          }
+        }
+        effective_tier_cfg.hot_vram_budget_bytes =
+            (avail_for_experts > effective_tier_cfg.lru_vram_budget_bytes)
+                ? (avail_for_experts - effective_tier_cfg.lru_vram_budget_bytes)
+                : 0ULL;
       }
       expert_tier_ = std::make_unique<Glm5ExpertTierManager>(cfg_, set, effective_tier_cfg);
     }
@@ -641,20 +674,57 @@ void Glm5CudaRunner::init_from_safetensors(const Glm5SafetensorsSet& set) {
       if (rcfg_.vram_budget_is_total) {
         const std::uint64_t kv_ws_guard =
             rcfg_.kv_workspace_reserve_bytes > 0 ? rcfg_.kv_workspace_reserve_bytes : (2ULL << 30);
-        const std::uint64_t reserved = fixed_weights_device_bytes_ + state_device_bytes_ +
-                                       effective_tier_cfg.lru_vram_budget_bytes + kv_ws_guard;
+        std::uint64_t total_routed_bytes = 0;
+        std::uint64_t max_exp_bundle = 0;
+        const int n_moe = cfg_.num_moe_layers();
+        for (int il = 0; il < cfg_.n_layers; ++il) {
+          if (cfg_.is_dense_ffn_layer(il)) continue;
+          const int ff_exp = cfg_.n_ff_exp_of(il);
+          const std::string ep0 = set.resolve_text_name("layers." + std::to_string(il) + ".mlp.experts.0.");
+          const bool g_fp4 = set.is_nvfp4_proj(ep0 + "gate_proj");
+          const bool u_fp4 = set.is_nvfp4_proj(ep0 + "up_proj");
+          const bool d_fp4 = set.is_nvfp4_proj(ep0 + "down_proj");
+          const std::uint64_t g_b = g_fp4 ? glm5_nvfp4_bundle_bytes(ff_exp, H)
+                                          : (static_cast<std::uint64_t>(ff_exp) * H * sizeof(std::uint16_t));
+          const std::uint64_t u_b = u_fp4 ? glm5_nvfp4_bundle_bytes(ff_exp, H)
+                                          : (static_cast<std::uint64_t>(ff_exp) * H * sizeof(std::uint16_t));
+          const std::uint64_t d_b = d_fp4 ? glm5_nvfp4_bundle_bytes(H, ff_exp)
+                                          : (static_cast<std::uint64_t>(H) * ff_exp * sizeof(std::uint16_t));
+          const std::uint64_t b = ((g_b + 255ull) & ~255ull) + ((u_b + 255ull) & ~255ull) + ((d_b + 255ull) & ~255ull);
+          max_exp_bundle = std::max(max_exp_bundle, b);
+          total_routed_bytes += b * static_cast<std::uint64_t>(cfg_.n_expert);
+        }
+        std::uint64_t avail_for_experts = 0;
         if (effective_tier_cfg.hot_vram_budget_bytes == std::numeric_limits<std::uint64_t>::max()) {
           std::size_t free_b = 0, total_b = 0;
           if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const std::uint64_t guard = effective_tier_cfg.lru_vram_budget_bytes + kv_ws_guard;
-            effective_tier_cfg.hot_vram_budget_bytes = (free_b > guard) ? (free_b - guard) : 0ULL;
+            avail_for_experts = (free_b > kv_ws_guard) ? (free_b - kv_ws_guard) : 0ULL;
           }
         } else {
-          effective_tier_cfg.hot_vram_budget_bytes =
-              (effective_tier_cfg.hot_vram_budget_bytes > reserved)
-                  ? (effective_tier_cfg.hot_vram_budget_bytes - reserved)
-                  : 0ULL;
+          const std::uint64_t base_res = fixed_weights_device_bytes_ + state_device_bytes_ + kv_ws_guard;
+          avail_for_experts = (effective_tier_cfg.hot_vram_budget_bytes > base_res)
+                                  ? (effective_tier_cfg.hot_vram_budget_bytes - base_res)
+                                  : 0ULL;
         }
+        constexpr std::uint64_t kDefaultLruBytes = 256ULL << 20;
+        if (effective_tier_cfg.lru_vram_budget_bytes == kDefaultLruBytes && n_moe > 0 && max_exp_bundle > 0 &&
+            total_routed_bytes > avail_for_experts) {
+          const std::uint64_t overflow_bytes = total_routed_bytes - avail_for_experts;
+          const std::uint64_t layer_bytes = std::max<std::uint64_t>(1ull, total_routed_bytes / static_cast<std::uint64_t>(n_moe));
+          const std::uint64_t non_hot_layers = std::min<std::uint64_t>(
+              static_cast<std::uint64_t>(n_moe), (overflow_bytes + layer_bytes - 1ull) / layer_bytes);
+          const std::uint64_t working_set_bytes =
+              non_hot_layers * static_cast<std::uint64_t>(cfg_.n_expert_used) * max_exp_bundle;
+          const std::uint64_t max_lru_cap = std::min<std::uint64_t>(4ULL << 30, avail_for_experts / 8ULL);
+          const std::uint64_t desired_lru = working_set_bytes + (working_set_bytes / 2ULL);
+          if (max_lru_cap > kDefaultLruBytes) {
+            effective_tier_cfg.lru_vram_budget_bytes = std::min(max_lru_cap, std::max(kDefaultLruBytes, desired_lru));
+          }
+        }
+        effective_tier_cfg.hot_vram_budget_bytes =
+            (avail_for_experts > effective_tier_cfg.lru_vram_budget_bytes)
+                ? (avail_for_experts - effective_tier_cfg.lru_vram_budget_bytes)
+                : 0ULL;
       }
       expert_tier_ = std::make_unique<Glm5ExpertTierManager>(cfg_, set, effective_tier_cfg);
     }
@@ -687,6 +757,10 @@ Glm5CudaRunner::~Glm5CudaRunner() {
     cudaStreamDestroy(stream_);
     stream_ = nullptr;
   }
+  h_tokens_pinned_ = ingine::MappedHostBuffer{};
+  h_logits_pinned_ = ingine::MappedHostBuffer{};
+  h_tokens_cap_ = 0;
+  h_logits_cap_ = 0;
   if (restore_dev) {
     (void)cudaSetDevice(prev_dev);
   }
@@ -1216,6 +1290,32 @@ Glm5SharedRouterResult Glm5CudaRunner::eval_router_on_shared_ffn_norm(std::span<
   return out;
 }
 
+void Glm5CudaRunner::upload_tokens_pinned_async(std::span<const std::int32_t> tokens) {
+  if (tokens.empty()) return;
+  if (tokens.size() > h_tokens_cap_) {
+    h_tokens_cap_ = std::max<std::size_t>(tokens.size(), 64u);
+    h_tokens_pinned_ = ingine::MappedHostBuffer(h_tokens_cap_ * sizeof(std::int32_t));
+  }
+  const std::size_t bytes = tokens.size() * sizeof(std::int32_t);
+  std::memcpy(h_tokens_pinned_.data(), tokens.data(), bytes);
+  check_cuda_call(cudaMemcpyAsync(d_tokens_.p, h_tokens_pinned_.data(), bytes, cudaMemcpyHostToDevice, stream_),
+                  "cudaMemcpyAsync d_tokens pinned");
+}
+
+std::vector<float> Glm5CudaRunner::download_logits_pinned(std::size_t count) {
+  if (count == 0) return {};
+  if (count > h_logits_cap_) {
+    h_logits_cap_ = count;
+    h_logits_pinned_ = ingine::MappedHostBuffer(h_logits_cap_ * sizeof(float));
+  }
+  const std::size_t bytes = count * sizeof(float);
+  check_cuda_call(cudaMemcpyAsync(h_logits_pinned_.data(), d_logits_.p, bytes, cudaMemcpyDeviceToHost, stream_),
+                  "cudaMemcpyAsync d_logits pinned");
+  check_cuda_call(cudaStreamSynchronize(stream_), "cudaStreamSynchronize d_logits pinned");
+  const auto* src = static_cast<const float*>(h_logits_pinned_.data());
+  return std::vector<float>(src, src + count);
+}
+
 std::vector<float> Glm5CudaRunner::forward_chunk_impl(int slot, std::span<const std::int32_t> tokens,
                                                       bool last_token_only, bool compute_logits,
                                                       Glm5ForwardTrace* trace,
@@ -1265,9 +1365,13 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(int slot, std::span<const 
     if (trace != nullptr) trace->int_seams[key] = download_i32(buf, count, stream_);
   };
 
-  check_cuda_call(cudaMemcpyAsync(d_tokens_.p, tokens.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice, stream_),
-                  "cudaMemcpyAsync d_tokens");
+  if (compute_logits) {
+    upload_tokens_pinned_async(tokens);
+  } else {
+    check_cuda_call(cudaMemcpyAsync(d_tokens_.p, tokens.data(), static_cast<std::size_t>(T) * sizeof(std::int32_t),
+                                    cudaMemcpyHostToDevice, stream_),
+                    "cudaMemcpyAsync d_tokens");
+  }
   if (!quantized_weights_ || token_embd_.type_id == 0u) {
     glm5_cuda_embed_hc_init(static_cast<const float*>(token_embd_.buf.p),
                             static_cast<const std::int32_t*>(d_tokens_.p), static_cast<float*>(d_R_a_.p), T, hc, H,
@@ -1627,28 +1731,13 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(int slot, std::span<const 
       maybe_record("ffn_moe_weights-" + std::to_string(il), d_topk_weights_,
                    static_cast<std::size_t>(T) * cfg_.n_expert_used);
 
-      if (expert_tier_ != nullptr) {
-        expert_tier_->execute_moe_layer(
-            il, static_cast<const float*>(d_normed_.p), static_cast<const std::int32_t*>(d_topk_ids_.p),
-            static_cast<const float*>(d_topk_weights_.p), static_cast<float*>(d_exp_hidden_.p),
-            static_cast<float*>(d_moe_out_.p), T, stream_);
-        update_peak_device_bytes();
-      } else {
-        glm5_cuda_moe_gate_up_swiglu(static_cast<const float*>(d_normed_.p),
-                                     static_cast<const std::int32_t*>(d_topk_ids_.p),
-                                     static_cast<const float*>(lw.ffn_gate_exps.p),
-                                     static_cast<const float*>(lw.ffn_up_exps.p), static_cast<float*>(d_exp_hidden_.p),
-                                     T, H, cfg_.n_expert_used, lw.ff_exp, cfg_.swiglu_limit_exp, stream_);
-        glm5_cuda_moe_down_accum(static_cast<const float*>(d_exp_hidden_.p),
-                                 static_cast<const std::int32_t*>(d_topk_ids_.p),
-                                 static_cast<const float*>(d_topk_weights_.p),
-                                 static_cast<const float*>(lw.ffn_down_exps.p), static_cast<float*>(d_moe_out_.p), T,
-                                 H, cfg_.n_expert_used, lw.ff_exp, stream_);
-      }
-      maybe_record("ffn_moe_out-" + std::to_string(il), d_moe_out_, static_cast<std::size_t>(T) * H);
-
       const int ff_sh = lw.ff_exp * cfg_.n_expert_shared;
-      if (ff_sh > 0) {
+      const bool overlap_shexp = (expert_tier_ != nullptr && ff_sh > 0 && !expert_tier_->layer_all_hot(il));
+      if (overlap_shexp) {
+        // Kick off async pinned D2H of top-k routing IDs on dma_ stream, then immediately
+        // execute the independent shared expert on compute stream to overlap GPU compute
+        // with routing D2H + warm/cold expert staging.
+        expert_tier_->prefetch_topk_async(il, static_cast<const std::int32_t*>(d_topk_ids_.p), T, stream_);
         run_linear(lw.ffn_gate_shexp, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_ffn_gate_.p), T,
                    ff_sh, H);
         run_linear(lw.ffn_up_shexp, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_ffn_up_.p), T, ff_sh,
@@ -1657,9 +1746,47 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(int slot, std::span<const 
                                static_cast<float*>(d_ffn_act_.p), T * ff_sh, cfg_.swiglu_limit_shexp, stream_);
         run_linear(lw.ffn_down_shexp, static_cast<const float*>(d_ffn_act_.p), static_cast<float*>(d_shexp_out_.p), T,
                    H, ff_sh);
+        expert_tier_->execute_moe_layer(
+            il, static_cast<const float*>(d_normed_.p), static_cast<const std::int32_t*>(d_topk_ids_.p),
+            static_cast<const float*>(d_topk_weights_.p), static_cast<float*>(d_exp_hidden_.p),
+            static_cast<float*>(d_moe_out_.p), T, stream_, /*topk_already_prefetched=*/true);
+        maybe_record("ffn_moe_out-" + std::to_string(il), d_moe_out_, static_cast<std::size_t>(T) * H);
         maybe_record("ffn_shexp-" + std::to_string(il), d_shexp_out_, static_cast<std::size_t>(T) * H);
         glm5_cuda_add_inplace(static_cast<float*>(d_moe_out_.p), static_cast<const float*>(d_shexp_out_.p), T * H,
                               stream_);
+      } else {
+        if (expert_tier_ != nullptr) {
+          expert_tier_->execute_moe_layer(
+              il, static_cast<const float*>(d_normed_.p), static_cast<const std::int32_t*>(d_topk_ids_.p),
+              static_cast<const float*>(d_topk_weights_.p), static_cast<float*>(d_exp_hidden_.p),
+              static_cast<float*>(d_moe_out_.p), T, stream_);
+        } else {
+          glm5_cuda_moe_gate_up_swiglu(static_cast<const float*>(d_normed_.p),
+                                       static_cast<const std::int32_t*>(d_topk_ids_.p),
+                                       static_cast<const float*>(lw.ffn_gate_exps.p),
+                                       static_cast<const float*>(lw.ffn_up_exps.p), static_cast<float*>(d_exp_hidden_.p),
+                                       T, H, cfg_.n_expert_used, lw.ff_exp, cfg_.swiglu_limit_exp, stream_);
+          glm5_cuda_moe_down_accum(static_cast<const float*>(d_exp_hidden_.p),
+                                   static_cast<const std::int32_t*>(d_topk_ids_.p),
+                                   static_cast<const float*>(d_topk_weights_.p),
+                                   static_cast<const float*>(lw.ffn_down_exps.p), static_cast<float*>(d_moe_out_.p), T,
+                                   H, cfg_.n_expert_used, lw.ff_exp, stream_);
+        }
+        maybe_record("ffn_moe_out-" + std::to_string(il), d_moe_out_, static_cast<std::size_t>(T) * H);
+
+        if (ff_sh > 0) {
+          run_linear(lw.ffn_gate_shexp, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_ffn_gate_.p), T,
+                     ff_sh, H);
+          run_linear(lw.ffn_up_shexp, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_ffn_up_.p), T, ff_sh,
+                     H);
+          glm5_cuda_swiglu_clamp(static_cast<const float*>(d_ffn_gate_.p), static_cast<const float*>(d_ffn_up_.p),
+                                 static_cast<float*>(d_ffn_act_.p), T * ff_sh, cfg_.swiglu_limit_shexp, stream_);
+          run_linear(lw.ffn_down_shexp, static_cast<const float*>(d_ffn_act_.p), static_cast<float*>(d_shexp_out_.p), T,
+                     H, ff_sh);
+          maybe_record("ffn_shexp-" + std::to_string(il), d_shexp_out_, static_cast<std::size_t>(T) * H);
+          glm5_cuda_add_inplace(static_cast<float*>(d_moe_out_.p), static_cast<const float*>(d_shexp_out_.p), T * H,
+                                stream_);
+        }
       }
       maybe_record("ffn_out-" + std::to_string(il), d_moe_out_, static_cast<std::size_t>(T) * H);
     }
@@ -1698,8 +1825,9 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(int slot, std::span<const 
                                  : static_cast<const float*>(d_normed_.p);
   run_linear(output_weight_, logit_input, static_cast<float*>(d_logits_.p), out_rows, cfg_.vocab_size, H);
 
-  std::vector<float> logits = download_f32(d_logits_, static_cast<std::size_t>(out_rows) * cfg_.vocab_size, stream_);
+  std::vector<float> logits = download_logits_pinned(static_cast<std::size_t>(out_rows) * cfg_.vocab_size);
   if (trace != nullptr && !last_token_only) trace->seams["result_output"] = logits;
+  if (expert_tier_ != nullptr) update_peak_device_bytes();
   commit_slot_meta();
   return logits;
 }
@@ -1754,9 +1882,7 @@ std::vector<float> Glm5CudaRunner::forward_batched_decode_slots(std::span<const 
     run_linear_dev(w, x, y, rows, out_dim, in_dim);
   };
 
-  check_cuda_call(cudaMemcpyAsync(d_tokens_.p, tokens.data(), static_cast<std::size_t>(B) * sizeof(std::int32_t),
-                                  cudaMemcpyHostToDevice, stream_),
-                  "batched decode d_tokens H2D");
+  upload_tokens_pinned_async(tokens);
   if (!quantized_weights_ || token_embd_.type_id == 0u) {
     glm5_cuda_embed_hc_init(static_cast<const float*>(token_embd_.buf.p),
                             static_cast<const std::int32_t*>(d_tokens_.p), static_cast<float*>(d_R_a_.p), B, hc, H,
@@ -1990,26 +2116,10 @@ std::vector<float> Glm5CudaRunner::forward_batched_decode_slots(std::span<const 
                           static_cast<std::int32_t*>(d_topk_ids_.p), static_cast<float*>(d_topk_weights_.p), B,
                           cfg_.n_expert, cfg_.n_expert_used, cfg_.expert_weights_norm, cfg_.expert_weights_scale,
                           stream_);
-      if (expert_tier_ != nullptr) {
-        expert_tier_->execute_moe_layer(
-            il, static_cast<const float*>(d_normed_.p), static_cast<const std::int32_t*>(d_topk_ids_.p),
-            static_cast<const float*>(d_topk_weights_.p), static_cast<float*>(d_exp_hidden_.p),
-            static_cast<float*>(d_moe_out_.p), B, stream_);
-        update_peak_device_bytes();
-      } else {
-        glm5_cuda_moe_gate_up_swiglu(static_cast<const float*>(d_normed_.p),
-                                     static_cast<const std::int32_t*>(d_topk_ids_.p),
-                                     static_cast<const float*>(lw.ffn_gate_exps.p),
-                                     static_cast<const float*>(lw.ffn_up_exps.p), static_cast<float*>(d_exp_hidden_.p),
-                                     B, H, cfg_.n_expert_used, lw.ff_exp, cfg_.swiglu_limit_exp, stream_);
-        glm5_cuda_moe_down_accum(static_cast<const float*>(d_exp_hidden_.p),
-                                 static_cast<const std::int32_t*>(d_topk_ids_.p),
-                                 static_cast<const float*>(d_topk_weights_.p),
-                                 static_cast<const float*>(lw.ffn_down_exps.p), static_cast<float*>(d_moe_out_.p), B,
-                                 H, cfg_.n_expert_used, lw.ff_exp, stream_);
-      }
       const int ff_sh = lw.ff_exp * cfg_.n_expert_shared;
-      if (ff_sh > 0) {
+      const bool overlap_shexp = (expert_tier_ != nullptr && ff_sh > 0 && !expert_tier_->layer_all_hot(il));
+      if (overlap_shexp) {
+        expert_tier_->prefetch_topk_async(il, static_cast<const std::int32_t*>(d_topk_ids_.p), B, stream_);
         run_linear(lw.ffn_gate_shexp, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_ffn_gate_.p), B,
                    ff_sh, H);
         run_linear(lw.ffn_up_shexp, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_ffn_up_.p), B, ff_sh,
@@ -2018,8 +2128,42 @@ std::vector<float> Glm5CudaRunner::forward_batched_decode_slots(std::span<const 
                                static_cast<float*>(d_ffn_act_.p), B * ff_sh, cfg_.swiglu_limit_shexp, stream_);
         run_linear(lw.ffn_down_shexp, static_cast<const float*>(d_ffn_act_.p), static_cast<float*>(d_shexp_out_.p), B,
                    H, ff_sh);
+        expert_tier_->execute_moe_layer(
+            il, static_cast<const float*>(d_normed_.p), static_cast<const std::int32_t*>(d_topk_ids_.p),
+            static_cast<const float*>(d_topk_weights_.p), static_cast<float*>(d_exp_hidden_.p),
+            static_cast<float*>(d_moe_out_.p), B, stream_, /*topk_already_prefetched=*/true);
         glm5_cuda_add_inplace(static_cast<float*>(d_moe_out_.p), static_cast<const float*>(d_shexp_out_.p), B * H,
                               stream_);
+      } else {
+        if (expert_tier_ != nullptr) {
+          expert_tier_->execute_moe_layer(
+              il, static_cast<const float*>(d_normed_.p), static_cast<const std::int32_t*>(d_topk_ids_.p),
+              static_cast<const float*>(d_topk_weights_.p), static_cast<float*>(d_exp_hidden_.p),
+              static_cast<float*>(d_moe_out_.p), B, stream_);
+        } else {
+          glm5_cuda_moe_gate_up_swiglu(static_cast<const float*>(d_normed_.p),
+                                       static_cast<const std::int32_t*>(d_topk_ids_.p),
+                                       static_cast<const float*>(lw.ffn_gate_exps.p),
+                                       static_cast<const float*>(lw.ffn_up_exps.p), static_cast<float*>(d_exp_hidden_.p),
+                                       B, H, cfg_.n_expert_used, lw.ff_exp, cfg_.swiglu_limit_exp, stream_);
+          glm5_cuda_moe_down_accum(static_cast<const float*>(d_exp_hidden_.p),
+                                   static_cast<const std::int32_t*>(d_topk_ids_.p),
+                                   static_cast<const float*>(d_topk_weights_.p),
+                                   static_cast<const float*>(lw.ffn_down_exps.p), static_cast<float*>(d_moe_out_.p), B,
+                                   H, cfg_.n_expert_used, lw.ff_exp, stream_);
+        }
+        if (ff_sh > 0) {
+          run_linear(lw.ffn_gate_shexp, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_ffn_gate_.p), B,
+                     ff_sh, H);
+          run_linear(lw.ffn_up_shexp, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_ffn_up_.p), B, ff_sh,
+                     H);
+          glm5_cuda_swiglu_clamp(static_cast<const float*>(d_ffn_gate_.p), static_cast<const float*>(d_ffn_up_.p),
+                                 static_cast<float*>(d_ffn_act_.p), B * ff_sh, cfg_.swiglu_limit_shexp, stream_);
+          run_linear(lw.ffn_down_shexp, static_cast<const float*>(d_ffn_act_.p), static_cast<float*>(d_shexp_out_.p), B,
+                     H, ff_sh);
+          glm5_cuda_add_inplace(static_cast<float*>(d_moe_out_.p), static_cast<const float*>(d_shexp_out_.p), B * H,
+                                stream_);
+        }
       }
     }
 
@@ -2037,7 +2181,8 @@ std::vector<float> Glm5CudaRunner::forward_batched_decode_slots(std::span<const 
   run_linear(output_weight_, static_cast<const float*>(d_normed_.p), static_cast<float*>(d_logits_.p), B,
              cfg_.vocab_size, H);
 
-  std::vector<float> logits = download_f32(d_logits_, static_cast<std::size_t>(B) * cfg_.vocab_size, stream_);
+  std::vector<float> logits = download_logits_pinned(static_cast<std::size_t>(B) * cfg_.vocab_size);
+  if (expert_tier_ != nullptr) update_peak_device_bytes();
   for (int b = 0; b < B; ++b) {
     auto& sl = slots_[static_cast<std::size_t>(slot_ids[static_cast<std::size_t>(b)])];
     sl.active_logical_positions.push_back(static_cast<std::int64_t>(sl.committed_tokens.size()));

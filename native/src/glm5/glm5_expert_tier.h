@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -73,15 +74,30 @@ class Glm5ExpertTierManager {
   std::uint64_t park_weights(std::uint64_t target_free_bytes = 0);
   std::uint64_t evict_caches(std::uint64_t target_free_bytes = 0);
 
+  bool layer_all_hot(int layer_idx) const noexcept;
+  void prefetch_topk_async(int layer_idx, const std::int32_t* d_topk_ids, int T, cudaStream_t compute_stream);
+
   void execute_moe_layer(int layer_idx, const float* d_normed, const std::int32_t* d_topk_ids,
                          const float* d_topk_weights, float* d_exp_hidden, float* d_moe_out,
-                         int T, cudaStream_t compute_stream);
+                         int T, cudaStream_t compute_stream, bool topk_already_prefetched = false);
 
   Glm5ExpertTierStats stats() const noexcept;
   bool all_experts_hot() const noexcept;
 
  private:
   enum class Tier : std::uint8_t { Hot = 0, Warm = 1, Cold = 2 };
+
+  struct StExpertBundleDesc {
+    Glm5StNvfp4Desc gate_fp4;
+    Glm5StNvfp4Desc up_fp4;
+    Glm5StNvfp4Desc down_fp4;
+    Glm5StBf16Desc gate_bf16;
+    Glm5StBf16Desc up_bf16;
+    Glm5StBf16Desc down_bf16;
+    bool valid = false;
+  };
+
+  struct ColdIoPool;
 
   struct LayerLayout {
     bool is_moe = false;
@@ -118,10 +134,12 @@ class Glm5ExpertTierManager {
 
   void init_placements_and_tiers();
   void copy_expert_bundle_to_host(int il, int e, std::byte* dst_bundle) const;
+  void advise_cold_expert_willneed(int il, int e) const noexcept;
   void populate_hot_vram();
   void rebuild_all_hot_pointer_tables();
   void ensure_lru_slab();
   void ensure_slot_events();
+  void ensure_topk_pinned(std::size_t count);
   void sync_all_slot_readers() noexcept;
   void destroy_slot_events() noexcept;
   void ensure_slice_ptr_buffers(std::size_t count);
@@ -134,7 +152,9 @@ class Glm5ExpertTierManager {
   const Glm5SafetensorsSet* safetensors_ = nullptr;
   std::vector<LayerLayout> layers_;
   std::vector<Placement> placements_;  // [il * n_expert + e]
+  std::vector<StExpertBundleDesc> st_expert_descs_;  // [il * n_expert + e], Safetensors only
   std::vector<std::pair<int, int>> priority_order_;
+  std::unique_ptr<ColdIoPool> cold_io_pool_;
 
   std::uint64_t max_bundle_bytes_ = 0;
   std::uint64_t total_hot_bytes_ = 0;
@@ -150,11 +170,27 @@ class Glm5ExpertTierManager {
   ingine::VramLruSlab lru_slab_;
   ingine::PinnedBounceRing bounce_;
   ingine::TieredDmaStream dma_;
+  cudaEvent_t ev_route_ready_ = nullptr;
+  cudaEvent_t ev_topk_d2h_done_ = nullptr;
+
+  std::size_t topk_pinned_cap_ = 0;
+  ingine::MappedHostBuffer h_topk_pinned_;
 
   std::size_t slice_ptr_cap_ = 0;
-  ingine::DeviceBuffer d_slice_gate_ptrs_;
-  ingine::DeviceBuffer d_slice_up_ptrs_;
-  ingine::DeviceBuffer d_slice_down_ptrs_;
+  ingine::MappedHostBuffer h_slice_ptrs_pinned_;
+  ingine::DeviceBuffer d_slice_ptrs_;
+
+  // Reusable per-layer scratch buffers (zero heap allocations during decode).
+  std::vector<int> scratch_non_hot_;
+  std::vector<int> scratch_misses_;
+  std::vector<int> scratch_used_slots_;
+  std::vector<std::uint8_t*> scratch_vram_ptrs_;
+  std::vector<std::uint32_t> scratch_seen_gen_;
+  std::vector<std::uint32_t> scratch_miss_gen_;
+  std::vector<std::uint32_t> scratch_advised_gen_;
+  std::uint32_t seen_gen_counter_ = 0;
+  std::uint32_t miss_gen_counter_ = 0;
+  std::uint32_t advised_gen_counter_ = 0;
 
   int group_T_cap_ = 0;
   int group_max_tiles_cap_ = 0;
