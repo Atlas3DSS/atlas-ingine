@@ -6,6 +6,7 @@
 #include "ingine/persona.h"
 #include "ingine/platos_key.h"
 #include "ingine/prefix_cache.h"
+#include "ingine/qsa_sidecar.h"
 #include "ingine/token_masker.h"
 
 #include <algorithm>
@@ -372,6 +373,12 @@ struct RuntimeOptions {
   std::filesystem::path deep_pins_json;
   std::string deep_pin_key = "primary";
   bool deep_allow_unverified = false;
+  // Optional model-agnostic QSA FP32 sidecar indexer (.safetensors) for fused sparse-page decode
+  // and opt-in Verified-Ledger widen-on-fail escalation (empty => off, 0-ULP identical to dense).
+  std::filesystem::path qsa_sidecar;
+  int qsa_top_k = kQsaDefaultTopKTokens;
+  int qsa_block_size = 0;  // 0 => use sidecar metadata / default 4
+  std::string qsa_widen_schedule;
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {

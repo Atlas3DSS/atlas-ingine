@@ -229,6 +229,15 @@ void validate_qwen38_runtime_options(const Qwen38Config& config, const ingine::m
   if (options.expert_swaps != 0) {
     throw std::invalid_argument("qwen38-dense has no MoE experts and does not support --expert-swaps");
   }
+  if (options.qsa_top_k < 0) {
+    throw std::invalid_argument("qwen38-dense --qsa-top-k must be >= 0");
+  }
+  if (options.qsa_block_size < 0) {
+    throw std::invalid_argument("qwen38-dense --qsa-block-size must be >= 0");
+  }
+  if (!options.qsa_widen_schedule.empty()) {
+    (void)ingine::QsaWidenSchedule::parse(options.qsa_widen_schedule);
+  }
 }
 
 Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::RuntimeOptions& options,
@@ -258,6 +267,10 @@ Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::Ru
   plan.park_host_mb = normalized.park_host_mb;
   plan.thermal_enabled = qwen38_should_enable_thermal(config, normalized);
   plan.kv_cache_mode = plan.thermal_enabled ? "thermal_q4" : "dense_bf16";
+  plan.qsa_sidecar = normalized.qsa_sidecar;
+  plan.qsa_top_k = normalized.qsa_top_k;
+  plan.qsa_block_size = normalized.qsa_block_size;
+  plan.qsa_widen_schedule = normalized.qsa_widen_schedule;
 
   if (const char* env_tc = std::getenv("INGINE_QWEN38_TC_PREFILL"); env_tc && env_tc[0] == '0') {
     plan.use_tc_prefill = false;

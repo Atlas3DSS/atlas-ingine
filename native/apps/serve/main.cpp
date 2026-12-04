@@ -112,6 +112,8 @@ int main(int argc, char** argv) {
   std::string persona_spec, refusal_map, prompt_renderer = "ingine_chat_format_v1", cache_namespace_header;
   std::string warm_start_prompt, warm_start_file, warm_start_namespace;
   std::string platos_key, platos_key_metadata;
+  std::string qsa_sidecar, qsa_widen_schedule;
+  int qsa_top_k = ingine::kQsaDefaultTopKTokens, qsa_block_size = 0;
   std::string mode = "single", devices_csv, pp_vram_caps_csv, deep_model_dir, deep_devices_csv, tandem_policy = "auto";
   std::string deep_tokenizer, deep_pins_json, deep_pin_key = "primary";
   int split_layer = 0, deep_split_layer = 0, deep_max_ctx = 8192, deep_prefill_chunk = 0, deep_lru_min_slots = 0;
@@ -323,6 +325,18 @@ int main(int argc, char** argv) {
   ap.option("--platos-key-metadata", "",
             "optional sidecar JSON metadata file validated against --platos-key tensor dimensions",
             &platos_key_metadata);
+  ap.option("--qsa-sidecar", "",
+            "optional model-agnostic FP32 QSA indexer .safetensors sidecar for fused sparse-page decode (leaves base weights untouched)",
+            &qsa_sidecar);
+  ap.option("--qsa-top-k", "",
+            "QSA sparse-page decode token budget K (sink + local + top-K foveal blocks; default 2048; 0 = dense)",
+            &qsa_top_k);
+  ap.option("--qsa-block-size", "",
+            "QSA key-block compression ratio B (default 0 = read from sidecar metadata or 4)",
+            &qsa_block_size);
+  ap.option("--qsa-widen-schedule", "",
+            "optional Verified-Ledger widen-on-fail budget ladder for verifiable queries (e.g. 128,256,512,dense; 0 overhead on unverifiable chat)",
+            &qsa_widen_schedule);
   ap.flag("--no-vision", "text only: do not load the vision tower (saves 0.6 GB) and reject requests with images",
           &no_vision);
   ap.flag("--no-audio", "do not load the audio tower (saves 583 MiB on EmbeddingGemma 2) and reject audio inputs",
@@ -1118,6 +1132,19 @@ int main(int argc, char** argv) {
       options.refusal_map = refusal_map;
       options.platos_key = platos_key;
       options.platos_key_metadata = platos_key_metadata;
+      if (qsa_top_k < 0) {
+        throw std::invalid_argument("--qsa-top-k must be >= 0");
+      }
+      if (qsa_block_size < 0) {
+        throw std::invalid_argument("--qsa-block-size must be >= 0");
+      }
+      if (!qsa_widen_schedule.empty()) {
+        (void)ingine::QsaWidenSchedule::parse(qsa_widen_schedule);
+      }
+      options.qsa_sidecar = qsa_sidecar;
+      options.qsa_top_k = qsa_top_k;
+      options.qsa_block_size = qsa_block_size;
+      options.qsa_widen_schedule = qsa_widen_schedule;
       options.device_ids = primary_devices;
       options.split_layer = split_layer;
       options.disable_p2p = no_p2p;
