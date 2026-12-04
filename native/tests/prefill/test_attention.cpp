@@ -248,9 +248,15 @@ bool sliding_case(Rng& rng, int pos0, int T, bool stale, int stride) {
   std::vector<int> kpos(L);
   for (int i = 0; i < W; ++i) {
     const int slot = (pos0 + i) % W;
-    std::copy_n(&ringK[size_t(slot) * HK * D], HK * D, &K[size_t(i) * HK * D]);
-    std::copy_n(&ringV[size_t(slot) * HK * D], HK * D, &V[size_t(i) * HK * D]);
     kpos[i] = int(ring_pos[slot]);
+    if (ring_pos[slot] >= 0) {
+      std::copy_n(&ringK[size_t(slot) * HK * D], HK * D, &K[size_t(i) * HK * D]);
+      std::copy_n(&ringV[size_t(slot) * HK * D], HK * D, &V[size_t(i) * HK * D]);
+    } else {
+      // ring_gather_kernel zeroes unpopulated ring slots (ring_pos < 0) to prevent stale/NaN reads.
+      std::fill_n(&K[size_t(i) * HK * D], HK * D, 0.0f);
+      std::fill_n(&V[size_t(i) * HK * D], HK * D, 0.0f);
+    }
   }
   std::vector<uint16_t> rows_k(size_t(L) * HK * D, 0), rows_v(rows_k.size(), 0);
   for (int t = 0; t < T; ++t) {

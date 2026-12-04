@@ -61,6 +61,7 @@ struct Args {
   fs::path ablation;  // --ablation; default: the file the goldens were made with, <golden>/ablation.safetensors
   fs::path golden = fs::path(INGINE_REPO_DIR) / "native" / "tests" / "golden" / "model";
   std::string filter;
+  bool skip_missing_model = false;
   bool skip_missing_orig = false;
   bool include_orig = false;
   bool generate = false;
@@ -84,7 +85,7 @@ struct Args {
 void usage() {
   std::printf(
       "usage: ingine-validate [--model-dir DIR] [--default-model-dir DIR] [--orig-model-dir DIR] [--ablation FILE]\n"
-      "                       [--golden DIR] [--cases SUBSTR] [--skip-missing-orig] [--include-orig]\n"
+      "                       [--golden DIR] [--cases SUBSTR] [--skip-missing-model] [--skip-missing-orig] [--include-orig]\n"
       "                       [--generate [--spec]] [--path N [--spec] [--tie-margin X] [--max-gap-rate R]]\n"
       "                       [--max-kl X] [--max-mean-kl X] [--min-top1 F] [--loop-bf16]\n"
       "                       [--attn-requant off|q5_k] [--offload-vram-mb N] [--offload-ram-mb N]\n"
@@ -366,6 +367,7 @@ int main(int argc, char** argv) {
     else if (k == "--ablation") a.ablation = val();
     else if (k == "--golden") a.golden = val();
     else if (k == "--cases") a.filter = val();
+    else if (k == "--skip-missing-model") a.skip_missing_model = true;
     else if (k == "--skip-missing-orig") a.skip_missing_orig = true;
     else if (k == "--include-orig") a.include_orig = true;
     else if (k == "--generate") a.generate = true;
@@ -389,6 +391,7 @@ int main(int argc, char** argv) {
       return k == "--help" || k == "-h" ? 0 : 2;
     }
   }
+  const bool explicit_model_dir = !a.model_dir.empty();
   if (a.model_dir.empty()) {
     if (const char* env = std::getenv("INGINE_MODEL_DIR"); env != nullptr && *env != '\0') {
       a.model_dir = env;
@@ -396,6 +399,19 @@ int main(int argc, char** argv) {
       a.model_dir = a.default_model_dir_arg;
     } else {
       a.model_dir = default_model_dir();
+    }
+  }
+  if (a.skip_missing_model && !explicit_model_dir) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+      std::printf("SKIP: no CUDA device visible\n");
+      return 77;
+    }
+    const bool has_model = fs::exists(a.model_dir / "model.safetensors.index.json") ||
+                           fs::exists(a.model_dir / "model.gguf");
+    if (!has_model) {
+      std::printf("SKIP: no model at %s (set INGINE_MODEL_DIR or pass --model-dir)\n", a.model_dir.c_str());
+      return 77;
     }
   }
   if (a.orig_model_dir.empty()) {
