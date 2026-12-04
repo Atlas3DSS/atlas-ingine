@@ -26,6 +26,13 @@ enum class ElasticTensorKind : std::uint8_t {
   Nvfp4 = 3,
   Atlas3 = 4,
   Atlas2 = 5,
+  Fp8Block128 = 6,
+};
+
+enum class TensorReadTransform : std::uint8_t {
+  None = 0,
+  AddOne = 1,  // Native HF zero-centered RMSNorm: fold (1 + w) on read_tensor_f32
+  NegExp = 2,  // Native HF GDN A_log: fold -exp(A_log) on read_tensor_f32
 };
 
 struct SafetensorsEntry {
@@ -35,6 +42,17 @@ struct SafetensorsEntry {
   std::size_t shard_index = 0;
   std::uint64_t data_offset = 0;
   std::uint64_t byte_size = 0;
+  TensorReadTransform transform = TensorReadTransform::None;
+};
+
+struct MappedShardRegion {
+  const std::uint8_t* base = nullptr;
+  std::size_t size = 0;
+  MappedShardRegion() = default;
+  MappedShardRegion(int fd, std::uint64_t file_size) noexcept;
+  ~MappedShardRegion();
+  MappedShardRegion(const MappedShardRegion&) = delete;
+  MappedShardRegion& operator=(const MappedShardRegion&) = delete;
 };
 
 struct ElasticShardInfo {
@@ -43,6 +61,7 @@ struct ElasticShardInfo {
   std::uint64_t file_size = 0;
   std::uint64_t data_start = 0;
   std::shared_ptr<ingine::SafetensorsFile> file;
+  std::shared_ptr<const MappedShardRegion> mmap;
 };
 
 struct ElasticLinearLayout {
@@ -64,8 +83,12 @@ struct ElasticExpertLayout {
   int expert_count = 0;
   int out_features = 0;
   int in_features = 0;
+  int block_n = 128;
+  int block_k = 128;
   std::uint64_t per_expert_code_bytes = 0;
   std::uint64_t per_expert_scale_bytes = 0;
+  std::vector<const SafetensorsEntry*> per_expert_weights;
+  std::vector<const SafetensorsEntry*> per_expert_scales;
 };
 
 class Qwen4ExpElasticSet {
@@ -78,7 +101,15 @@ class Qwen4ExpElasticSet {
   ~Qwen4ExpElasticSet() = default;
 
   static bool is_elastic_dir(const std::filesystem::path& path);
+  static bool is_hf_qwen4_moe_dir(const std::filesystem::path& path);
+  static bool is_safetensors_dir(const std::filesystem::path& path);
   static Qwen4ExpElasticSet inspect_headers(const std::filesystem::path& dir);
+
+  [[nodiscard]] bool is_hf_qwen4_moe() const noexcept { return is_hf_qwen4_moe_; }
+  [[nodiscard]] int fp8_block_n() const noexcept { return fp8_block_n_; }
+  [[nodiscard]] int fp8_block_k() const noexcept { return fp8_block_k_; }
+  [[nodiscard]] bool ple_mmap_active() const noexcept { return ple_mmap_active_; }
+  [[nodiscard]] std::uint64_t ple_mmap_bytes() const noexcept { return ple_mmap_bytes_; }
 
   [[nodiscard]] const Qwen4ExpConfig& config() const noexcept { return config_; }
   [[nodiscard]] const ingine::model::CheckpointIdentity& identity() const noexcept { return identity_; }
@@ -135,6 +166,7 @@ class Qwen4ExpElasticSet {
   struct PleChunkPtrs {
     const SafetensorsEntry* f32 = nullptr;
     const SafetensorsEntry* bf16 = nullptr;
+    const SafetensorsEntry* fp8 = nullptr;
     const SafetensorsEntry* q8_0_raw = nullptr;
     const SafetensorsEntry* nvfp4_interleaved = nullptr;
     const SafetensorsEntry* codes = nullptr;
@@ -142,12 +174,21 @@ class Qwen4ExpElasticSet {
     float scale2 = 1.0f;
   };
 
+  static Qwen4ExpElasticSet inspect_hf_qwen4_moe_headers(const std::filesystem::path& dir);
   void resolve_cached_entries();
+  void map_ple_shards() noexcept;
+  [[nodiscard]] const std::uint8_t* try_mmap_ptr(const SafetensorsEntry& entry, std::uint64_t rel_offset,
+                                                 std::size_t len) const noexcept;
 
   Qwen4ExpConfig config_;
   ingine::model::CheckpointIdentity identity_;
   std::string profile_;
   std::string ple_format_;
+  bool is_hf_qwen4_moe_ = false;
+  int fp8_block_n_ = 128;
+  int fp8_block_k_ = 128;
+  bool ple_mmap_active_ = false;
+  std::uint64_t ple_mmap_bytes_ = 0;
   int ple_num_shards_ = 0;
   std::uint64_t ple_chunk_rows_ = 2000000ull;
   std::uint64_t total_tensor_bytes_ = 0;

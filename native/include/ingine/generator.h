@@ -6,6 +6,7 @@
 #include "ingine/persona.h"
 #include "ingine/platos_key.h"
 #include "ingine/prefix_cache.h"
+#include "ingine/qsa_sidecar.h"
 #include "ingine/token_masker.h"
 
 #include <algorithm>
@@ -372,6 +373,17 @@ struct RuntimeOptions {
   std::filesystem::path deep_pins_json;
   std::string deep_pin_key = "primary";
   bool deep_allow_unverified = false;
+  // Optional model-agnostic QSA FP32 sidecar indexer (.safetensors) for fused sparse-page decode
+  // and opt-in Verified-Ledger widen-on-fail escalation (empty => off, 0-ULP identical to dense).
+  std::filesystem::path qsa_sidecar;
+  int qsa_top_k = kQsaDefaultTopKTokens;
+  bool qsa_top_k_explicit = false;
+  int qsa_block_size = 0;  // 0 => use sidecar metadata / default 4
+  int qsa_sink_tokens = kQsaDefaultSinkTokens;
+  int qsa_local_tokens = kQsaDefaultLocalTokens;
+  bool qsa_sink_explicit = false;
+  bool qsa_local_explicit = false;
+  std::string qsa_widen_schedule;
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {
@@ -549,6 +561,20 @@ class Generator {
   virtual std::optional<std::string> content_sha256() const { return std::nullopt; }
   virtual std::string offload_summary() const { return {}; }
   virtual PrefixCacheStats cache_stats() const { return {}; }
+
+  // ---- Optional QSA Widen-on-Fail interface (used by ChatServer when per-request qsa_widen is requested)
+  virtual bool supports_qsa_widen() const { return false; }
+  virtual QsaDecodeStats qsa_decode_stats() const { return {}; }
+  virtual QsaWidenAuditTrace generate_with_qsa_widen(
+      const Prompt& /*prompt*/, int /*max_new_tokens*/, const Sampling& /*sampling*/,
+      std::span<const std::int32_t> /*stop_ids*/, bool /*is_verifiable*/,
+      const std::function<std::string(std::span<const std::int32_t>)>& /*detokenize_fn*/,
+      const std::function<QsaVerifyOutcome(const std::string&)>& /*verifier_fn*/,
+      const QsaWidenSchedule* /*schedule_override*/,
+      std::vector<std::int32_t>* /*out_generated_tokens*/,
+      GenerateStats* /*out_stats*/) {
+    throw std::invalid_argument("qsa_widen is not supported by this generator backend");
+  }
 
   // ---- Zero-KV, no-lm_head batched embedding interface (POST /v1/embeddings)
   virtual bool supports_embeddings() const { return false; }

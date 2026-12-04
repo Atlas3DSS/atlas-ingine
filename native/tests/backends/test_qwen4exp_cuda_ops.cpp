@@ -9,6 +9,7 @@
 #include "backends/qwen4exp/qwen4exp_cuda_ops.h"
 #include "backends/qwen4exp/qwen4exp_gguf.h"
 #include "core/device.h"
+#include "ingine/qsa_sidecar.h"
 #include "ingine/thermal_kv_multi.h"
 
 #include <cuda_runtime.h>
@@ -2851,6 +2852,250 @@ void test_pooled_qsa_rings_fused_pairs_and_kv_q4(std::mt19937& rng, cudaStream_t
   std::printf("PASS test_pooled_qsa_rings_fused_pairs_and_kv_q4\n");
 }
 
+void test_qwen4_35b_stage2a_cuda_ops(std::mt19937& rng, cudaStream_t stream) {
+  auto rand_e4m3 = [&](std::size_t n) {
+    std::uniform_int_distribution<int> d_s(0, 1), d_e(2, 9), d_m(0, 7);
+    std::vector<std::uint8_t> v(n);
+    for (std::size_t i = 0; i < n; ++i) v[i] = static_cast<std::uint8_t>((d_s(rng) << 7) | (d_e(rng) << 3) | d_m(rng));
+    return v;
+  };
+
+  // 1. 128x128 block-FP8 linear parity (aligned 256x512 AND non-multiple 192x320).
+  for (auto [out_f, in_f, m] : std::vector<std::tuple<int, int, int>>{{256, 512, 3}, {192, 320, 2}}) {
+    const int sr = (out_f + 127) / 128;
+    const int sc = (in_f + 127) / 128;
+    const auto w = rand_e4m3(static_cast<std::size_t>(out_f * in_f));
+    const auto s = rand_f32(rng, static_cast<std::size_t>(sr * sc), 0.1f);
+    const auto x = rand_f32(rng, static_cast<std::size_t>(m * in_f), 0.5f);
+    std::vector<float> y_cpu(static_cast<std::size_t>(m * out_f), 0.0f);
+    for (int t = 0; t < m; ++t) {
+      fp8_block_matvec_f32(w, s, std::span<const float>(x.data() + t * in_f, in_f), out_f, in_f, 128, 128,
+                           std::span<float>(y_cpu.data() + t * out_f, out_f));
+    }
+    DevVec<std::uint8_t> d_w(w);
+    DevVec<float> d_s(s), d_x(x), d_y(static_cast<std::size_t>(m * out_f));
+    fp8_block_linear_f32_cuda(d_w.p, d_s.p, d_x.p, d_y.p, m, out_f, in_f, 128, 128, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CHECK(max_abs_diff(y_cpu, d_y.to_host()) < 2e-5f);
+  }
+
+  // 2. 128x128 block-FP8 MoE Top-K batched AND Grouped parity vs CPU reference!
+  {
+    const int m = 10, E = 8, top_k = 2, ff_e = 128, H = 256, bn = 128, bk = 128;
+    const std::size_t g_w_stride = static_cast<std::size_t>(ff_e * H);
+    const std::size_t g_s_elems = static_cast<std::size_t>(((ff_e + bn - 1) / bn) * ((H + bk - 1) / bk));
+    const std::size_t d_w_stride = static_cast<std::size_t>(H * ff_e);
+    const std::size_t d_s_elems = static_cast<std::size_t>(((H + bn - 1) / bn) * ((ff_e + bk - 1) / bk));
+    const auto gw = rand_e4m3(E * g_w_stride), uw = rand_e4m3(E * g_w_stride), dw = rand_e4m3(E * d_w_stride);
+    const auto gs = rand_f32(rng, E * g_s_elems, 0.05f), us = rand_f32(rng, E * g_s_elems, 0.05f),
+               ds = rand_f32(rng, E * d_s_elems, 0.05f);
+    const auto x = rand_f32(rng, static_cast<std::size_t>(m * H), 0.3f);
+    std::vector<std::int32_t> eids(static_cast<std::size_t>(m * top_k));
+    std::vector<float> ews(static_cast<std::size_t>(m * top_k));
+    for (int t = 0; t < m; ++t) {
+      eids[t * top_k + 0] = t % E;
+      eids[t * top_k + 1] = (t * 3 + 1) % E;
+      ews[t * top_k + 0] = 0.65f;
+      ews[t * top_k + 1] = 0.35f;
+    }
+
+    std::vector<float> cpu_out(static_cast<std::size_t>(m * H), 0.0f);
+    std::vector<float> tmp_g(ff_e), tmp_u(ff_e), tmp_a(ff_e), tmp_d(H);
+    for (int t = 0; t < m; ++t) {
+      const std::span<const float> xt(x.data() + t * H, H);
+      for (int k = 0; k < top_k; ++k) {
+        const int e = eids[t * top_k + k];
+        fp8_block_matvec_f32(std::span<const std::uint8_t>(gw.data() + e * g_w_stride, g_w_stride),
+                             std::span<const float>(gs.data() + e * g_s_elems, g_s_elems), xt, ff_e, H, bn, bk, tmp_g);
+        fp8_block_matvec_f32(std::span<const std::uint8_t>(uw.data() + e * g_w_stride, g_w_stride),
+                             std::span<const float>(us.data() + e * g_s_elems, g_s_elems), xt, ff_e, H, bn, bk, tmp_u);
+        for (int i = 0; i < ff_e; ++i) tmp_a[i] = (tmp_g[i] / (1.0f + std::exp(-tmp_g[i]))) * tmp_u[i];
+        fp8_block_matvec_f32(std::span<const std::uint8_t>(dw.data() + e * d_w_stride, d_w_stride),
+                             std::span<const float>(ds.data() + e * d_s_elems, d_s_elems), tmp_a, H, ff_e, bn, bk,
+                             tmp_d);
+        for (int i = 0; i < H; ++i) cpu_out[t * H + i] += ews[t * top_k + k] * tmp_d[i];
+      }
+    }
+
+    DevVec<std::uint8_t> d_gw(gw), d_uw(uw), d_dw(dw);
+    DevVec<float> d_gs(gs), d_us(us), d_ds(ds), d_x(x), d_ew(ews);
+    DevVec<std::int32_t> d_eid(eids), d_off(E + 1), d_stk(m * top_k);
+    DevVec<float> d_act(m * top_k * ff_e), d_out_topk(m * H), d_down_grp(m * top_k * H), d_out_grp(m * H);
+
+    fp8_block_moe_gate_up_swiglu_topk_batched_f32_cuda(d_gw.p, d_gs.p, g_w_stride, g_s_elems, d_uw.p, d_us.p,
+                                                       g_w_stride, g_s_elems, d_eid.p, d_x.p, d_act.p, m, top_k, E,
+                                                       ff_e, H, bn, bk, stream);
+    fp8_block_moe_down_reduce_topk_batched_f32_cuda(d_dw.p, d_ds.p, d_w_stride, d_s_elems, d_eid.p, d_ew.p, d_act.p,
+                                                    d_out_topk.p, m, top_k, E, H, ff_e, bn, bk, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CHECK(max_abs_diff(cpu_out, d_out_topk.to_host()) < 1e-4f);
+
+    moe_group_tokens_by_expert_cuda(d_eid.p, m, top_k, E, d_off.p, d_stk.p, stream);
+    fp8_block_moe_gate_up_swiglu_grouped_f32_cuda(d_gw.p, d_gs.p, g_w_stride, g_s_elems, d_uw.p, d_us.p, g_w_stride,
+                                                  g_s_elems, d_off.p, d_stk.p, d_x.p, d_act.p, top_k, E, ff_e, H, bn,
+                                                  bk, stream);
+    fp8_block_moe_down_grouped_f32_cuda(d_dw.p, d_ds.p, d_w_stride, d_s_elems, d_off.p, d_stk.p, d_act.p, d_down_grp.p,
+                                        E, H, ff_e, bn, bk, stream);
+    moe_weighted_reduce_topk_f32_cuda(d_eid.p, d_ew.p, d_down_grp.p, d_out_grp.p, m, top_k, E, H, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CHECK(max_abs_diff(d_out_topk.to_host(), d_out_grp.to_host()) < 2e-5f);
+  }
+
+  // 3. GDN repeat_interleave=true GPU vs CPU parity + divergence vs legacy repeat_interleave=false.
+  {
+    const int m = 4, k_h = 4, v_h = 8, hd = 16, kern = 4;
+    const int conv_dim = 2 * k_h * hd + v_h * hd;
+    const auto qkv = rand_f32(rng, m * conv_dim, 0.3f);
+    const auto z = rand_f32(rng, m * v_h * hd, 0.3f);
+    const auto alpha = rand_f32(rng, m * v_h, 0.2f);
+    const auto beta = rand_f32(rng, m * v_h, 0.2f);
+    const auto cw = rand_f32(rng, conv_dim * kern, 0.2f);
+    const auto dtb = rand_f32(rng, v_h, 0.1f);
+    std::vector<float> aneg(v_h, -0.4f);
+    const auto snorm = rand_f32(rng, hd, 0.5f);
+
+    std::vector<float> cs_cpu, rs_cpu, out_cpu(m * v_h * hd);
+    for (int t = 0; t < m; ++t) {
+      gdn_step_sigmoid_f32(std::span<const float>(qkv.data() + t * conv_dim, conv_dim),
+                           std::span<const float>(z.data() + t * v_h * hd, v_h * hd),
+                           std::span<const float>(alpha.data() + t * v_h, v_h),
+                           std::span<const float>(beta.data() + t * v_h, v_h), cw, dtb, aneg, snorm, 1e-6f, kern, k_h,
+                           v_h, hd, cs_cpu, rs_cpu, std::span<float>(out_cpu.data() + t * v_h * hd, v_h * hd), true);
+    }
+
+    DevVec<float> d_qkv(qkv), d_z(z), d_a(alpha), d_b(beta), d_cw(cw), d_dtb(dtb), d_an(aneg), d_sn(snorm);
+    DevVec<float> d_cs(kern * conv_dim), d_rs(v_h * hd * hd), d_tmp(m * conv_dim), d_out_ri(m * v_h * hd),
+        d_out_mod(m * v_h * hd);
+    CUDA_CHECK(cudaMemsetAsync(d_cs.p, 0, d_cs.n * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(d_rs.p, 0, d_rs.n * sizeof(float), stream));
+    gdn_prefill_sigmoid_f32_cuda(d_qkv.p, d_z.p, d_a.p, d_b.p, d_cw.p, d_dtb.p, d_an.p, d_sn.p, 1e-6f, m, kern, k_h,
+                                 v_h, hd, d_cs.p, d_rs.p, d_tmp.p, d_out_ri.p, stream, false, true);
+    CUDA_CHECK(cudaMemsetAsync(d_cs.p, 0, d_cs.n * sizeof(float), stream));
+    CUDA_CHECK(cudaMemsetAsync(d_rs.p, 0, d_rs.n * sizeof(float), stream));
+    gdn_prefill_sigmoid_f32_cuda(d_qkv.p, d_z.p, d_a.p, d_b.p, d_cw.p, d_dtb.p, d_an.p, d_sn.p, 1e-6f, m, kern, k_h,
+                                 v_h, hd, d_cs.p, d_rs.p, d_tmp.p, d_out_mod.p, stream, false, false);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CHECK(max_abs_diff(out_cpu, d_out_ri.to_host()) < 1e-4f);
+    CHECK(max_abs_diff(d_out_ri.to_host(), d_out_mod.to_host()) > 1e-3f);
+  }
+
+  // 4. QSA exact_tail_only (-1 padding) in pooled prefill selector + full_attn_qsa_prefill_f32_cuda!
+  {
+    const int S = 20, idx_h = 2, idx_d = 16, cr = 4, budget = 8, sparse_w = budget + cr - 1;
+    const auto q_all = rand_f32(rng, S * idx_h * idx_d, 0.4f);
+    const auto k_all = rand_f32(rng, S * idx_d, 0.4f);
+    const auto qn = rand_f32(rng, idx_d, 0.5f), kn = rand_f32(rng, idx_d, 0.5f);
+
+    std::vector<float> cpu_k_cache;
+    std::vector<int> cpu_pos_19;
+    for (int p = 0; p < S; ++p) {
+      auto sel = qsa_select_positions_f32(std::span<const float>(q_all.data() + p * idx_h * idx_d, idx_h * idx_d),
+                                          std::span<const float>(k_all.data() + p * idx_d, idx_d), qn, kn, 1e-6f,
+                                          10000000.0f, 8, idx_h, idx_d, cr, budget, p, cpu_k_cache, true);
+      if (p == S - 1) cpu_pos_19 = std::move(sel);
+    }
+    CHECK(cpu_pos_19.size() == 8u);
+
+    DevVec<float> d_q(q_all), d_k(k_all), d_qn(qn), d_kn(kn), d_kc(S * idx_d), d_kp((S / cr) * idx_d),
+        d_bs(S), d_work(qsa_indexer_prefill_work_floats(S, S / cr, idx_h, idx_d));
+    DevVec<std::int32_t> d_sel(S * sparse_w);
+    int valid_blks = 0;
+    qsa_indexer_pooled_prefill_select_f32_cuda(d_q.p, d_k.p, d_qn.p, d_kn.p, 1e-6f, 10000000.0f, 8, idx_h, idx_d, cr,
+                                               budget, S, 0, d_kc.p, d_kp.p, &valid_blks, d_bs.p, d_sel.p, sparse_w,
+                                               stream, -1, d_work.p, d_work.n, true, 0, 0);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto h_sel = d_sel.to_host();
+    const std::int32_t* row19 = h_sel.data() + (S - 1) * sparse_w;
+    for (int i = 0; i < 8; ++i) CHECK(row19[i] == cpu_pos_19[static_cast<std::size_t>(i)]);
+    for (int i = 8; i < sparse_w; ++i) CHECK(row19[i] == -1);
+  }
+  // 5. [A2] Unified bounded sink+local clamping when sink + local > top_k (zero dropped tail tokens + sidecar parity).
+  {
+    const int idx_h = 2, idx_d = 16, cr = 4;
+    struct ClampCase {
+      int S;
+      int budget;
+      int sink;
+      int local;
+      int expect_sink_blks;
+      int expect_local_blks;
+    };
+    const std::vector<ClampCase> cases = {
+        {40, 16, 24, 24, 3, 1},  // divisible S=40: sink+local=48 > top_k=16 -> clamped to 3+1=4 blocks
+        {43, 16, 24, 24, 3, 1},  // non-divisible S=43 (tail=3): all 3 tail tokens {40,41,42} must survive
+        {23, 4, 8, 8, 0, 1},     // budget=1 block with local>0 -> sink=0, local=1 + all 3 tail tokens {20,21,22}
+        {43, 16, 24, 0, 4, 0},   // sink-only > budget -> sink=4, local=0 + all 3 tail tokens {40,41,42}
+        {43, 16, 0, 0, 0, 0},    // native Qwen4 (sink=0, local=0) -> 4 top-K blocks + 3 tail tokens
+    };
+    for (const auto& cc : cases) {
+      const int S = cc.S;
+      const int n_blks = S / cr;
+      const int tail_start = n_blks * cr;
+      const int tail_len = S - tail_start;
+      const int k_blks = std::max(1, cc.budget / cr);
+      const int sparse_w = cc.budget + cr - 1;
+
+      const auto q_all = rand_f32(rng, S * idx_h * idx_d, 0.4f);
+      const auto k_all = rand_f32(rng, S * idx_d, 0.4f);
+      const auto qn = rand_f32(rng, idx_d, 0.5f), kn = rand_f32(rng, idx_d, 0.5f);
+
+      DevVec<float> d_q(q_all), d_k(k_all), d_qn(qn), d_kn(kn), d_kc(S * idx_d), d_kp(n_blks * idx_d),
+          d_bs(n_blks), d_work(qsa_indexer_prefill_work_floats(S, n_blks, idx_h, idx_d));
+      DevVec<std::int32_t> d_sel(S * sparse_w);
+      int valid_blks = 0;
+      qsa_indexer_pooled_prefill_select_f32_cuda(d_q.p, d_k.p, d_qn.p, d_kn.p, 1e-6f, 10000000.0f, 8, idx_h, idx_d, cr,
+                                                 cc.budget, S, 0, d_kc.p, d_kp.p, &valid_blks, d_bs.p, d_sel.p,
+                                                 sparse_w, stream, -1, d_work.p, d_work.n, true, cc.sink, cc.local);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto h_sel = d_sel.to_host();
+      const std::int32_t* row = h_sel.data() + (S - 1) * sparse_w;
+
+      std::vector<int> valid_pos;
+      for (int i = 0; i < sparse_w; ++i) {
+        if (row[i] < 0) {
+          for (int j = i; j < sparse_w; ++j) CHECK(row[j] == -1);
+          break;
+        }
+        valid_pos.push_back(row[i]);
+      }
+      // Strictly ascending, bounded within [0, S), exact total count = k_blks * cr + tail_len <= sparse_w.
+      CHECK(static_cast<int>(valid_pos.size()) == k_blks * cr + tail_len);
+      for (std::size_t i = 0; i < valid_pos.size(); ++i) {
+        CHECK(valid_pos[i] >= 0 && valid_pos[i] < S);
+        if (i > 0) CHECK(valid_pos[i] > valid_pos[i - 1]);
+      }
+      // Every leading sink block, trailing local block, and incomplete tail token must be present.
+      for (int b = 0; b < cc.expect_sink_blks; ++b) {
+        for (int off = 0; off < cr; ++off) {
+          CHECK(std::binary_search(valid_pos.begin(), valid_pos.end(), b * cr + off));
+        }
+      }
+      for (int b = n_blks - cc.expect_local_blks; b < n_blks; ++b) {
+        for (int off = 0; off < cr; ++off) {
+          CHECK(std::binary_search(valid_pos.begin(), valid_pos.end(), b * cr + off));
+        }
+      }
+      for (int t = 0; t < tail_len; ++t) {
+        CHECK(std::binary_search(valid_pos.begin(), valid_pos.end(), tail_start + t));
+      }
+      // When tail_len == 0, block set matches qsa_sidecar CPU selector 100% identically.
+      if (tail_len == 0) {
+        const std::vector<float> dummy_scores(static_cast<std::size_t>(n_blks), 0.0f);
+        const auto cpu_sidecar =
+            ingine::select_qsa_pages_cpu(dummy_scores.data(), n_blks, cr, S, cc.budget, cc.sink, cc.local);
+        CHECK(cpu_sidecar.sink_blocks == cc.expect_sink_blks);
+        CHECK(cpu_sidecar.local_blocks == cc.expect_local_blks);
+        std::vector<int> gpu_blks;
+        for (std::size_t i = 0; i < valid_pos.size(); i += static_cast<std::size_t>(cr)) {
+          gpu_blks.push_back(valid_pos[i] / cr);
+        }
+        CHECK(gpu_blks == cpu_sidecar.block_ids);
+      }
+    }
+  }
+  std::printf("PASS test_qwen4_35b_stage2a_cuda_ops\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2872,6 +3117,7 @@ int main() {
   test_thermal_bf16_kernels_parity(rng, stream);
   test_prefill_optimizations_parity_and_bench(rng, stream);
   test_pooled_qsa_rings_fused_pairs_and_kv_q4(rng, stream);
+  test_qwen4_35b_stage2a_cuda_ops(rng, stream);
   CUDA_CHECK(cudaStreamDestroy(stream));
   std::printf("qwen4exp_cuda_ops: PASS\n");
   return 0;

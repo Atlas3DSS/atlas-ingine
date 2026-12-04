@@ -11,4 +11,5 @@ ingine_add_test(NAME serve_auto_scale_router SOURCES test_auto_scale_router.cpp 
 if(INGINE_BACKEND STREQUAL "CUDA")
   ingine_add_test(NAME serve_gpu_warm_start SOURCES test_gpu_warm_start.cpp LIBS ingine_serve ingine_model CUDA::cudart LABELS serve GPU MODEL TIMEOUT 600)
   ingine_add_test(NAME serve_gpu_embeddings SOURCES test_gpu_embeddings.cpp LIBS ingine_serve ingine_model CUDA::cudart LABELS serve GPU MODEL TIMEOUT 600)
+  ingine_add_test(NAME serve_qwen4exp_qsa_widen SOURCES test_qwen4exp_http_widen.cpp LIBS ingine_serve ingine_model ingine_qwen4exp_cuda ingine_qwen4exp_cpu ingine_core CUDA::cudart LABELS serve qwen4exp gpu TIMEOUT 300)
 endif()

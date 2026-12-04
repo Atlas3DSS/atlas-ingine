@@ -12,6 +12,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "ingine/qsa_sidecar_cuda.h"
 #if defined(INGINE_HAS_SHIFTER_QUANT)
 #include <shifter_quant/cuda.h>
 #endif
@@ -275,6 +276,7 @@ struct SavedCheckpoint {
   std::vector<float> last_logits;
   bool has_last_logits = false;
   int last_logits_pos = -1;
+  std::vector<std::vector<float>> qsa_tails;
 };
 
 }  // namespace
@@ -303,6 +305,9 @@ struct Qwen38DenseSession::StateImpl {
   std::vector<std::int64_t> thermal_slot_logical_pos;
   std::vector<std::int64_t> thermal_slot_rope_pos;
   std::vector<std::int32_t> thermal_slot_token_ids;
+
+  // Per-full-attention-layer QSA sidecar GPU state (empty when --qsa-sidecar is unset).
+  std::vector<std::unique_ptr<ingine::QsaLayerStateGpu>> qsa_states;
 };
 
 namespace {
@@ -427,6 +432,54 @@ struct Qwen38DenseBackend::Impl {
 
   std::unique_ptr<Qwen38DenseSession> default_session;
   std::shared_ptr<const ingine::PlatosKeyGpu> platos_key_gpu;
+  // Optional model-agnostic QSA FP32 sidecar indexer & sparse-page decode state (null/empty when off).
+  std::shared_ptr<const ingine::QsaSidecar> qsa_sidecar;
+  std::unique_ptr<ingine::QsaSidecarGpu> qsa_gpu;
+  std::vector<int> qsa_full_layer_ids;
+  int qsa_eff_block_size = ingine::kQsaDefaultBlockSize;
+  int qsa_sink_tokens = ingine::kQsaDefaultSinkTokens;
+  int qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
+  std::optional<int> qsa_top_k_override;
+  ingine::QsaWidenSchedule qsa_widen_schedule;
+  ingine::QsaDecodeStats qsa_stats;
+  DevBuf<float> qsa_split_scratch;
+
+  int effective_qsa_top_k() const noexcept {
+    return qsa_top_k_override.value_or(opts.qsa_top_k);
+  }
+
+  void init_qsa_sidecar(const Qwen38DenseLoadOptions& load_opts) {
+    const auto& c = manifest.config;
+    qsa_full_layer_ids.clear();
+    qsa_full_layer_ids.reserve(static_cast<std::size_t>(c.num_full_layers));
+    for (int li = 0; li < c.num_hidden_layers; ++li) {
+      if (c.layer_types[static_cast<std::size_t>(li)] == Qwen38LayerKind::FullAttention) {
+        qsa_full_layer_ids.push_back(li);
+      }
+    }
+    qsa_sidecar = ingine::QsaSidecar::load(load_opts.qsa_sidecar, c.hidden_size);
+    qsa_sidecar->validate_binding(c.num_hidden_layers, c.hidden_size, qsa_full_layer_ids);
+    qsa_eff_block_size =
+        (load_opts.qsa_block_size > 0) ? load_opts.qsa_block_size : qsa_sidecar->metadata().block_size;
+    qsa_sink_tokens = std::max(0, load_opts.qsa_sink_tokens);
+    qsa_local_tokens = std::max(0, load_opts.qsa_local_tokens);
+    if (!load_opts.qsa_widen_schedule.empty()) {
+      qsa_widen_schedule = ingine::QsaWidenSchedule::parse(load_opts.qsa_widen_schedule);
+    }
+    qsa_gpu = ingine::QsaSidecarGpu::create(qsa_sidecar, ctx.stream);
+    qsa_split_scratch.allocate(ingine::qsa_cuda_decode_split_scratch_floats(c.num_attention_heads, c.head_dim));
+
+    qsa_stats = ingine::QsaDecodeStats{};
+    qsa_stats.enabled = true;
+    qsa_stats.sidecar_sha256 = qsa_sidecar->metadata().file_sha256;
+    qsa_stats.schema_variant = qsa_sidecar->metadata().schema_variant;
+    qsa_stats.num_sidecar_layers = static_cast<int>(qsa_sidecar->layers().size());
+    qsa_stats.top_k_tokens = effective_qsa_top_k();
+    qsa_stats.block_size = qsa_eff_block_size;
+    qsa_stats.sink_tokens = qsa_sink_tokens;
+    qsa_stats.local_tokens = qsa_local_tokens;
+    qsa_stats.sidecar_device_bytes = qsa_gpu->device_bytes();
+  }
   // Lazily allocated single-layer ephemeral scratch for zero-KV batched /v1/embeddings (never touches default_session).
   DevBuf<float> embed_conv_tmp;
   DevBuf<float> embed_rec_tmp;
@@ -1615,12 +1668,63 @@ struct Qwen38DenseBackend::Impl {
           proj_forward_f32(l.q_proj, normed.ptr, M, q_gate.ptr, false);
           proj_forward_f32(l.k_proj, normed.ptr, M, k_raw.ptr, true);
           proj_forward_f32(l.v_proj, normed.ptr, M, v_raw.ptr, true);
-          qwen38_cuda_full_attn_gated_f32_kvbf16(
-              q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, M, global_pos,
-              c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rotary_dim,
-              sess.state_->k_caches[full_idx].ptr, sess.state_->v_caches[full_idx].ptr, opts.max_ctx, q_tmp.ptr,
-              gate_tmp.ptr, attn_out.ptr, ctx.stream, attn_split_scratch.ptr, attn_split_scratch.count,
-              opts.use_fast_attn, -1, nullptr, nullptr, opts.use_attn_tc ? &attn_tc_ctx : nullptr);
+          const bool qsa_layer_ready = (qsa_gpu != nullptr && full_idx < sess.state_->qsa_states.size() &&
+                                        full_idx < qsa_full_layer_ids.size());
+          const int eff_qsa_k = qsa_layer_ready ? effective_qsa_top_k() : 0;
+          const bool run_qsa_sparse_decode =
+              qsa_layer_ready && (M == 1) && (global_pos > 0) && (eff_qsa_k > 0) && ((global_pos + 1) > eff_qsa_k);
+          if (run_qsa_sparse_decode) {
+            const auto* lp = qsa_gpu->find_layer(qsa_full_layer_ids[full_idx]);
+            auto& qst = *sess.state_->qsa_states[full_idx];
+            ingine::qsa_cuda_decode_step_select(*lp, qst, normed.ptr, global_pos, c.rope_theta, eff_qsa_k,
+                                                qsa_sink_tokens, qsa_local_tokens, ctx.stream);
+            const int kv_len_cur = global_pos + 1;
+            const int max_sel_blocks =
+                (qsa_local_tokens == 0)
+                    ? (std::max(1, eff_qsa_k / qsa_eff_block_size) + 1)
+                    : std::max(1, (eff_qsa_k + qsa_eff_block_size - 1) / qsa_eff_block_size);
+            ingine::qsa_cuda_full_attn_gated_sparse_decode_f32_kvbf16(
+                q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, global_pos,
+                c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rotary_dim,
+                sess.state_->k_caches[full_idx].ptr, sess.state_->v_caches[full_idx].ptr, opts.max_ctx,
+                qst.selected_blocks_dev(), qst.selected_count_dev(), max_sel_blocks, qsa_eff_block_size, q_tmp.ptr,
+                gate_tmp.ptr, qsa_split_scratch.ptr, qsa_split_scratch.count, attn_out.ptr, c.attn_output_gate,
+                ctx.stream);
+            if (full_idx == 0) {
+              qsa_stats.decode_steps += 1;
+              qsa_stats.sparse_decode_steps += 1;
+              qsa_stats.top_k_tokens = eff_qsa_k;
+            }
+            const int att_toks =
+                (qsa_local_tokens == 0)
+                    ? std::min(kv_len_cur, std::max(1, eff_qsa_k / qsa_eff_block_size) * qsa_eff_block_size +
+                                               (kv_len_cur % qsa_eff_block_size))
+                    : std::min(kv_len_cur, max_sel_blocks * qsa_eff_block_size);
+            qsa_stats.attended_kv_tokens += static_cast<std::uint64_t>(att_toks);
+            qsa_stats.dense_kv_tokens += static_cast<std::uint64_t>(kv_len_cur);
+          } else {
+            qwen38_cuda_full_attn_gated_f32_kvbf16(
+                q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, M, global_pos,
+                c.num_attention_heads, c.num_key_value_heads, c.head_dim, c.rotary_dim,
+                sess.state_->k_caches[full_idx].ptr, sess.state_->v_caches[full_idx].ptr, opts.max_ctx, q_tmp.ptr,
+                gate_tmp.ptr, attn_out.ptr, ctx.stream, attn_split_scratch.ptr, attn_split_scratch.count,
+                opts.use_fast_attn, -1, nullptr, nullptr, opts.use_attn_tc ? &attn_tc_ctx : nullptr);
+            if (qsa_layer_ready) {
+              if (M > 1 || global_pos == 0 || eff_qsa_k > 0) {
+                const auto* lp = qsa_gpu->find_layer(qsa_full_layer_ids[full_idx]);
+                auto& qst = *sess.state_->qsa_states[full_idx];
+                ingine::qsa_cuda_ingest_prefill_chunk(*lp, qst, normed.ptr, M, global_pos, c.rope_theta, ctx.stream);
+              }
+              if (M == 1 && global_pos > 0) {
+                if (full_idx == 0) {
+                  qsa_stats.decode_steps += 1;
+                  qsa_stats.dense_fallback_steps += 1;
+                }
+                qsa_stats.attended_kv_tokens += static_cast<std::uint64_t>(global_pos + 1);
+                qsa_stats.dense_kv_tokens += static_cast<std::uint64_t>(global_pos + 1);
+              }
+            }
+          }
           proj_forward_f32(l.o_proj, attn_out.ptr, M, residual.ptr);
           ++full_idx;
         }
@@ -2005,13 +2109,74 @@ struct Qwen38DenseBackend::Impl {
           proj_forward_f32(l.q_proj, normed.ptr, B, q_gate.ptr, false);
           proj_forward_f32(l.k_proj, normed.ptr, B, k_raw.ptr, true);
           proj_forward_f32(l.v_proj, normed.ptr, B, v_raw.ptr, true);
-          qwen38_cuda_full_attn_decode_batch_f32_kvbf16(
-              q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, B,
-              decode_phys_pos_dev.ptr, decode_rope_pos_dev.ptr, c.num_attention_heads, c.num_key_value_heads,
-              c.head_dim, c.rotary_dim, decode_k_ptrs_dev.ptr + full_idx * static_cast<std::size_t>(B),
-              decode_v_ptrs_dev.ptr + full_idx * static_cast<std::size_t>(B), q_tmp.ptr, gate_tmp.ptr,
-              decode_split_scratch_dev.ptr, decode_split_scratch_dev.count, attn_out.ptr, opts.use_fast_attn,
-              ctx.stream);
+          if (qsa_gpu != nullptr && full_idx < qsa_full_layer_ids.size()) {
+            const auto* lp = qsa_gpu->find_layer(qsa_full_layer_ids[full_idx]);
+            const int eff_qsa_k = effective_qsa_top_k();
+            const int qg_dim_cur = c.full_q_proj_out_dim();
+            const int kv_dim_cur = c.full_kv_proj_out_dim();
+            const int attn_dim_cur = c.num_attention_heads * c.head_dim;
+            for (int b = 0; b < B; ++b) {
+              auto& b_sess = session_for_slot(slots[static_cast<std::size_t>(b)]);
+              auto& qst = *b_sess.state_->qsa_states[full_idx];
+              const int p_pos = phys_pos[static_cast<std::size_t>(b)];
+              const float* x_b = normed.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(H);
+              const float* qg_b = q_gate.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(qg_dim_cur);
+              float* kr_b = k_raw.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(kv_dim_cur);
+              const float* vr_b = v_raw.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(kv_dim_cur);
+              float* ao_b = attn_out.ptr + static_cast<std::size_t>(b) * static_cast<std::size_t>(attn_dim_cur);
+              if (eff_qsa_k > 0 && (p_pos + 1) > eff_qsa_k) {
+                ingine::qsa_cuda_decode_step_select(*lp, qst, x_b, p_pos, c.rope_theta, eff_qsa_k, qsa_sink_tokens,
+                                                    qsa_local_tokens, ctx.stream);
+                const int kv_len_cur = p_pos + 1;
+                const int max_sel_blocks =
+                    (qsa_local_tokens == 0)
+                        ? (std::max(1, eff_qsa_k / qsa_eff_block_size) + 1)
+                        : std::max(1, (eff_qsa_k + qsa_eff_block_size - 1) / qsa_eff_block_size);
+                ingine::qsa_cuda_full_attn_gated_sparse_decode_f32_kvbf16(
+                    qg_b, kr_b, vr_b, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, p_pos, c.num_attention_heads,
+                    c.num_key_value_heads, c.head_dim, c.rotary_dim, b_sess.state_->k_caches[full_idx].ptr,
+                    b_sess.state_->v_caches[full_idx].ptr, opts.max_ctx, qst.selected_blocks_dev(),
+                    qst.selected_count_dev(), max_sel_blocks, qsa_eff_block_size, q_tmp.ptr, gate_tmp.ptr,
+                    qsa_split_scratch.ptr, qsa_split_scratch.count, ao_b, c.attn_output_gate, ctx.stream);
+                if (full_idx == 0) {
+                  qsa_stats.decode_steps += 1;
+                  qsa_stats.sparse_decode_steps += 1;
+                  qsa_stats.top_k_tokens = eff_qsa_k;
+                }
+                const int att_toks =
+                    (qsa_local_tokens == 0)
+                        ? std::min(kv_len_cur, std::max(1, eff_qsa_k / qsa_eff_block_size) * qsa_eff_block_size +
+                                                   (kv_len_cur % qsa_eff_block_size))
+                        : std::min(kv_len_cur, max_sel_blocks * qsa_eff_block_size);
+                qsa_stats.attended_kv_tokens += static_cast<std::uint64_t>(att_toks);
+                qsa_stats.dense_kv_tokens += static_cast<std::uint64_t>(kv_len_cur);
+              } else {
+                qwen38_cuda_full_attn_gated_f32_kvbf16(
+                    qg_b, kr_b, vr_b, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, 1, p_pos, c.num_attention_heads,
+                    c.num_key_value_heads, c.head_dim, c.rotary_dim, b_sess.state_->k_caches[full_idx].ptr,
+                    b_sess.state_->v_caches[full_idx].ptr, opts.max_ctx, q_tmp.ptr, gate_tmp.ptr, ao_b, ctx.stream,
+                    attn_split_scratch.ptr, attn_split_scratch.count, opts.use_fast_attn,
+                    rope_pos[static_cast<std::size_t>(b)], nullptr, nullptr, nullptr);
+                if (eff_qsa_k > 0) {
+                  ingine::qsa_cuda_ingest_prefill_chunk(*lp, qst, x_b, 1, p_pos, c.rope_theta, ctx.stream);
+                }
+                if (full_idx == 0) {
+                  qsa_stats.decode_steps += 1;
+                  qsa_stats.dense_fallback_steps += 1;
+                }
+                qsa_stats.attended_kv_tokens += static_cast<std::uint64_t>(p_pos + 1);
+                qsa_stats.dense_kv_tokens += static_cast<std::uint64_t>(p_pos + 1);
+              }
+            }
+          } else {
+            qwen38_cuda_full_attn_decode_batch_f32_kvbf16(
+                q_gate.ptr, k_raw.ptr, v_raw.ptr, l.q_norm, l.k_norm, c.rms_norm_eps, c.rope_theta, B,
+                decode_phys_pos_dev.ptr, decode_rope_pos_dev.ptr, c.num_attention_heads, c.num_key_value_heads,
+                c.head_dim, c.rotary_dim, decode_k_ptrs_dev.ptr + full_idx * static_cast<std::size_t>(B),
+                decode_v_ptrs_dev.ptr + full_idx * static_cast<std::size_t>(B), q_tmp.ptr, gate_tmp.ptr,
+                decode_split_scratch_dev.ptr, decode_split_scratch_dev.count, attn_out.ptr, opts.use_fast_attn,
+                ctx.stream);
+          }
           proj_forward_f32(l.o_proj, attn_out.ptr, B, residual.ptr, false);
           ++full_idx;
         }
@@ -2036,7 +2201,7 @@ struct Qwen38DenseBackend::Impl {
     };
 
     const bool can_graph = opts.use_decode_graph && !decode_graph_disabled && (B < 16) && (B <= kLogitBatchMax) &&
-                           (shifter_stats.mode == Qwen38ShifterMode::Off);
+                           (shifter_stats.mode == Qwen38ShifterMode::Off) && (qsa_gpu == nullptr);
     out_logits_bv.resize(static_cast<std::size_t>(B) * static_cast<std::size_t>(V));
     bool launched_via_graph = false;
     if (can_graph) {
@@ -2933,6 +3098,16 @@ Qwen38DenseSession::Qwen38DenseSession(Qwen38DenseBackend& owner, std::size_t ma
     state_->v_caches[static_cast<std::size_t>(i)].allocate(kv_elems);
     state_->total_state_bytes += kv_elems * sizeof(__nv_bfloat16) * 2ull;
   }
+  if (owner_.impl_->qsa_gpu != nullptr) {
+    const auto& qmeta = owner_.impl_->qsa_sidecar->metadata();
+    state_->qsa_states.reserve(static_cast<std::size_t>(c.num_full_layers));
+    for (int i = 0; i < c.num_full_layers; ++i) {
+      auto st = std::make_unique<ingine::QsaLayerStateGpu>(max_ctx, qmeta.num_heads, qmeta.head_dim,
+                                                           owner_.impl_->qsa_eff_block_size);
+      state_->total_state_bytes += st->device_bytes();
+      state_->qsa_states.push_back(std::move(st));
+    }
+  }
   reset();
 }
 
@@ -2952,6 +3127,9 @@ void Qwen38DenseSession::reset() {
   }
   for (auto& b : state_->v_caches) {
     if (b.count > 0) CUDA_CHECK(cudaMemsetAsync(b.ptr, 0, b.count * sizeof(__nv_bfloat16), owner_.impl_->ctx.stream));
+  }
+  for (auto& qs : state_->qsa_states) {
+    if (qs) qs->reset(owner_.impl_->ctx.stream);
   }
   owner_.impl_->ctx.synchronize();
   state_->last_reset_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -3037,6 +3215,11 @@ void Qwen38DenseSession::truncate(std::size_t new_token_count) {
     }
     for (auto& b : state_->v_caches) {
       CUDA_CHECK(cudaMemsetAsync(b.ptr + kv_off_elems, 0, kv_clr_bytes, owner_.impl_->ctx.stream));
+    }
+  }
+  if (!state_->qsa_states.empty() && it->qsa_tails.size() == state_->qsa_states.size()) {
+    for (std::size_t fi = 0; fi < state_->qsa_states.size(); ++fi) {
+      state_->qsa_states[fi]->truncate(static_cast<int>(new_token_count), it->qsa_tails[fi], owner_.impl_->ctx.stream);
     }
   }
   owner_.impl_->ctx.synchronize();
@@ -3127,6 +3310,12 @@ int Qwen38DenseSession::save_checkpoint() {
     }
   }
   owner_.impl_->ctx.synchronize();
+  if (!state_->qsa_states.empty()) {
+    ck.qsa_tails.reserve(state_->qsa_states.size());
+    for (const auto& qs : state_->qsa_states) {
+      ck.qsa_tails.push_back(qs->save_tail_to_host(owner_.impl_->ctx.stream));
+    }
+  }
 
   if (state_->index.has_tip_logits() && state_->index.tip_logits_pos() == static_cast<int>(tc) - 1 &&
       !state_->tip_logits.empty()) {
@@ -4025,6 +4214,10 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
       (impl_->token_ids_dev.count + impl_->gather_rows_dev.count) * sizeof(std::int32_t);
   impl_->tc_x_e4m3_init_count = impl_->tc_x_e4m3.count;
   impl_->tc_inv_f32_init_count = impl_->tc_inv_f32.count;
+
+  if (!options.qsa_sidecar.empty()) {
+    impl_->init_qsa_sidecar(options);
+  }
 
   impl_->default_session.reset(new Qwen38DenseSession(*this));
   impl_->max_state_bytes = impl_->default_session->state_bytes();
@@ -6777,6 +6970,163 @@ void Qwen38DenseBackend::rehydrate_and_generate_thermal(Qwen38DenseSession& sess
   stats.active_vram_tokens = st.thermal_active_len;
 }
 
+bool Qwen38DenseBackend::has_qsa_sidecar() const noexcept { return impl_->qsa_gpu != nullptr; }
+
+ingine::QsaDecodeStats Qwen38DenseBackend::qsa_decode_stats() const noexcept { return impl_->qsa_stats; }
+
+void Qwen38DenseBackend::reset_qsa_decode_stats() noexcept {
+  impl_->qsa_stats.decode_steps = 0;
+  impl_->qsa_stats.sparse_decode_steps = 0;
+  impl_->qsa_stats.dense_fallback_steps = 0;
+  impl_->qsa_stats.attended_kv_tokens = 0;
+  impl_->qsa_stats.dense_kv_tokens = 0;
+  impl_->qsa_stats.widen_queries = 0;
+  impl_->qsa_stats.widen_fires = 0;
+  impl_->qsa_stats.widen_commits = 0;
+  impl_->qsa_stats.widen_tombstones = 0;
+  impl_->qsa_stats.widen_dense_fallbacks = 0;
+}
+
+void Qwen38DenseBackend::set_qsa_top_k_override(std::optional<int> budget_tokens) {
+  if (budget_tokens.has_value() && *budget_tokens < 0) {
+    throw std::invalid_argument("set_qsa_top_k_override requires budget_tokens >= 0");
+  }
+  impl_->qsa_top_k_override = budget_tokens;
+  if (impl_->qsa_stats.enabled) {
+    impl_->qsa_stats.top_k_tokens = impl_->effective_qsa_top_k();
+  }
+}
+
+std::string Qwen38DenseBackend::core_weights_sha256() const {
+  impl_->ctx.bind_to_current_thread();
+  constexpr std::size_t kChunkBytes = 16ull << 20;
+  std::vector<std::uint8_t> buf(kChunkBytes);
+  std::string combined;
+  auto hash_dev_range = [&](const void* dev_ptr, std::size_t total_bytes) {
+    const auto* base = static_cast<const std::uint8_t*>(dev_ptr);
+    for (std::size_t off = 0; off < total_bytes; off += kChunkBytes) {
+      const std::size_t n = std::min(kChunkBytes, total_bytes - off);
+      CUDA_CHECK(cudaMemcpy(buf.data(), base + off, n, cudaMemcpyDeviceToHost));
+      combined += ingine::qsa_sha256_hex(buf.data(), n);
+    }
+  };
+  if (impl_->weights_arena.count > 0) {
+    hash_dev_range(impl_->weights_arena.ptr, impl_->weights_arena.count * sizeof(std::uint8_t));
+  }
+  if (impl_->f32_arena.count > 0) {
+    hash_dev_range(impl_->f32_arena.ptr, impl_->f32_arena.count * sizeof(float));
+  }
+  return ingine::qsa_sha256_hex(combined.data(), combined.size());
+}
+
+ingine::QsaWidenAuditTrace Qwen38DenseBackend::generate_with_qsa_widen(
+    std::span<const std::int32_t> prompt_ids, int max_new_tokens, const ingine::model::Sampling& sampling,
+    std::span<const std::int32_t> stop_ids, bool is_verifiable,
+    const std::function<std::string(std::span<const std::int32_t>)>& detokenize_fn,
+    const std::function<ingine::QsaVerifyOutcome(const std::string&)>& verifier_fn,
+    const ingine::QsaWidenSchedule* schedule_override, Qwen38DenseSession* session) {
+  if (prompt_ids.empty() || max_new_tokens <= 0) {
+    throw std::invalid_argument("generate_with_qsa_widen requires non-empty prompt and max_new_tokens > 0");
+  }
+  if (!detokenize_fn) {
+    throw std::invalid_argument("generate_with_qsa_widen requires detokenize_fn");
+  }
+
+  Qwen38DenseSession& sess = (session != nullptr) ? *session : *impl_->default_session;
+  const int V = manifest().config.vocab_size;
+
+  ingine::QsaWidenSchedule eff_sched;
+  if (schedule_override != nullptr && !schedule_override->empty()) {
+    eff_sched = *schedule_override;
+  } else if (!impl_->qsa_widen_schedule.empty()) {
+    eff_sched = impl_->qsa_widen_schedule;
+  } else {
+    const int base_k = impl_->effective_qsa_top_k();
+    eff_sched = ingine::QsaWidenSchedule::parse(base_k > 0 ? std::to_string(base_k) : "dense");
+  }
+
+  const auto prev_override = impl_->qsa_top_k_override;
+  struct OverrideGuard {
+    std::optional<int>& slot;
+    std::optional<int> saved;
+    ~OverrideGuard() { slot = saved; }
+  } guard{impl_->qsa_top_k_override, prev_override};
+
+  // Prefill prompt prefix [0..S-1) ONCE; checkpoint at S-1 so every widen rung evaluates the final
+  // query token AND all generated tokens at the rung's exact QSA budget with zero re-prefill.
+  const std::size_t S = prompt_ids.size();
+  const std::size_t prefix_len = (S > 1) ? (S - 1) : 0;
+  sess.reset();
+  if (prefix_len > 0) {
+    impl_->forward_range(sess, prompt_ids.subspan(0, prefix_len), {}, true, {}, nullptr, {}, false);
+    if (is_verifiable) {
+      (void)sess.save_checkpoint();
+    }
+  }
+
+  std::size_t attempt_no = 0;
+  auto run_attempt = [&](int budget_tokens) -> ingine::QsaWidenAttemptResult {
+    if (attempt_no > 0) {
+      if (prefix_len > 0) {
+        sess.truncate(prefix_len);
+      } else {
+        sess.reset();
+      }
+    }
+    ++attempt_no;
+
+    impl_->qsa_top_k_override = budget_tokens;
+    const std::uint64_t att_before = impl_->qsa_stats.attended_kv_tokens;
+    const std::uint64_t den_before = impl_->qsa_stats.dense_kv_tokens;
+
+    std::mt19937_64 rng(sampling.seed.value_or(0x9e3779b97f4a7c15ull));
+    std::int32_t next_tok = 0;
+    const std::array<std::int32_t, 1> last_prompt_tok = {prompt_ids.back()};
+    const std::array<int, 1> last_cap = {static_cast<int>(S - 1)};
+    impl_->forward_range(
+        sess, last_prompt_tok, last_cap, false,
+        [&](const ingine::model::LogitStep& st) {
+          next_tok = sample_token_from_logits(st.logits, V, sampling, rng);
+        },
+        nullptr, {}, true);
+
+    std::vector<std::int32_t> generated;
+    generated.reserve(static_cast<std::size_t>(max_new_tokens));
+    for (int i = 0; i < max_new_tokens; ++i) {
+      const std::int32_t emit = sampling.forced.empty() ? next_tok : sampling.forced[static_cast<std::size_t>(i)];
+      generated.push_back(emit);
+      const bool stopped = std::find(stop_ids.begin(), stop_ids.end(), emit) != stop_ids.end();
+      if (i + 1 == max_new_tokens || stopped) break;
+      impl_->decode_single_tok[0] = emit;
+      const std::array<int, 1> cur_cap = {static_cast<int>(sess.committed_tokens().size())};
+      impl_->forward_range(
+          sess, impl_->decode_single_tok, cur_cap, false,
+          [&](const ingine::model::LogitStep& st) {
+            next_tok = sample_token_from_logits(st.logits, V, sampling, rng);
+          },
+          nullptr, {}, false);
+    }
+
+    ingine::QsaWidenAttemptResult out;
+    out.output_text = detokenize_fn(generated);
+    out.attended_kv_tokens = impl_->qsa_stats.attended_kv_tokens - att_before;
+    out.dense_kv_tokens = impl_->qsa_stats.dense_kv_tokens - den_before;
+    return out;
+  };
+
+  ingine::QsaWidenAuditTrace trace = ingine::run_qsa_widen_on_fail(eff_sched, is_verifiable, run_attempt, verifier_fn);
+  if (impl_->qsa_stats.enabled) {
+    impl_->qsa_stats.widen_queries += 1;
+    impl_->qsa_stats.widen_fires += static_cast<std::uint64_t>(trace.widen_fires);
+    if (trace.committed) impl_->qsa_stats.widen_commits += 1;
+    for (const auto& e : trace.entries) {
+      if (!e.verifier_passed) impl_->qsa_stats.widen_tombstones += 1;
+    }
+    if (trace.used_dense_fallback) impl_->qsa_stats.widen_dense_fallbacks += 1;
+  }
+  return trace;
+}
+
 void register_qwen38_cuda_backend() {
   static std::once_flag once;
   std::call_once(once, []() {
@@ -6807,6 +7157,12 @@ void register_qwen38_cuda_backend() {
           load_opts.thermal_host_ram_cap_bytes = plan.thermal_host_ram_cap_bytes;
           load_opts.platos_key = plan.normalized_options.platos_key;
           load_opts.platos_key_metadata = plan.normalized_options.platos_key_metadata;
+          load_opts.qsa_sidecar = plan.qsa_sidecar;
+          load_opts.qsa_top_k = plan.qsa_top_k;
+          load_opts.qsa_block_size = plan.qsa_block_size;
+          load_opts.qsa_sink_tokens = plan.qsa_sink_tokens;
+          load_opts.qsa_local_tokens = plan.qsa_local_tokens;
+          load_opts.qsa_widen_schedule = plan.qsa_widen_schedule;
           if (const char* env_ps = std::getenv("INGINE_QWEN38_PRE_SUFFIX_CKPT"); env_ps && env_ps[0] == '0') {
             load_opts.pre_suffix_checkpoint = false;
           }

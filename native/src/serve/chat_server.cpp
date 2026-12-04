@@ -149,6 +149,104 @@ Json persona_meta_json(const persona::PersonaProfile& p) {
               {"spec_sha256", p.spec_sha256}};
 }
 
+Json qsa_widen_trace_json(const QsaWidenAuditTrace& tr) {
+  Json entries = Json::array();
+  for (const auto& e : tr.entries) {
+    entries.push_back(Json{{"attempt_index", e.attempt_index},
+                           {"budget_tokens", e.budget_tokens},
+                           {"verifier_passed", e.verifier_passed},
+                           {"output_sha256", e.output_sha256},
+                           {"reason", e.reason},
+                           {"parent_root", e.parent_root},
+                           {"entry_root", e.entry_root}});
+  }
+  return Json{{"verifiable_query", tr.verifiable_query},
+              {"committed", tr.committed},
+              {"used_dense_fallback", tr.used_dense_fallback},
+              {"attempts", tr.attempts},
+              {"widen_fires", tr.widen_fires},
+              {"final_budget_tokens", tr.final_budget_tokens},
+              {"genesis_root", tr.genesis_root},
+              {"head_root", tr.head_root},
+              {"entries", std::move(entries)}};
+}
+
+Json qsa_decode_stats_json(const QsaDecodeStats& qs) {
+  return Json{{"enabled", qs.enabled},
+              {"schema_variant", qs.schema_variant},
+              {"num_sidecar_layers", qs.num_sidecar_layers},
+              {"top_k_tokens", qs.top_k_tokens},
+              {"block_size", qs.block_size},
+              {"sink_tokens", qs.sink_tokens},
+              {"local_tokens", qs.local_tokens},
+              {"decode_steps", qs.decode_steps},
+              {"sparse_decode_steps", qs.sparse_decode_steps},
+              {"dense_fallback_steps", qs.dense_fallback_steps},
+              {"attended_kv_tokens", qs.attended_kv_tokens},
+              {"dense_kv_tokens", qs.dense_kv_tokens},
+              {"kv_read_fraction", qs.decode_kv_read_fraction()},
+              {"widen_queries", qs.widen_queries},
+              {"widen_fires", qs.widen_fires},
+              {"widen_commits", qs.widen_commits},
+              {"widen_tombstones", qs.widen_tombstones},
+              {"widen_dense_fallbacks", qs.widen_dense_fallbacks}};
+}
+
+void set_qsa_widen_headers(httplib::Response& res, const QsaWidenAuditTrace& tr) {
+  res.set_header("X-Ingine-Qsa-Widen-Attempts", std::to_string(tr.attempts));
+  res.set_header("X-Ingine-Qsa-Widen-Fires", std::to_string(tr.widen_fires));
+  res.set_header("X-Ingine-Qsa-Widen-Committed", tr.committed ? "true" : "false");
+  res.set_header("X-Ingine-Qsa-Widen-Final-Budget",
+                 tr.final_budget_tokens == kQsaBudgetDense ? "dense" : std::to_string(tr.final_budget_tokens));
+}
+
+engine::QsaWidenJobConfig make_qsa_widen_job_config(const QsaWidenRequestConfig& cfg, const text::ChatFormat& fmt,
+                                                    std::vector<int32_t> prefill_ids, std::vector<std::string> stop) {
+  engine::QsaWidenJobConfig jcfg;
+  jcfg.is_verifiable = cfg.verifiable;
+  jcfg.schedule_override = cfg.schedule_override;
+  jcfg.detokenize_fn = [&fmt, p_ids = std::move(prefill_ids), stops = std::move(stop)](
+                           std::span<const std::int32_t> tokens) -> std::string {
+    text::StreamParser sp = fmt.parser(p_ids, stops);
+    for (std::int32_t tok : tokens) {
+      if (sp.finished()) break;
+      (void)sp.feed(tok);
+    }
+    (void)sp.finish();
+    return sp.result().content;
+  };
+  const QsaWidenVerifierMode mode = cfg.verifier_mode;
+  const std::string expected = cfg.expected;
+  jcfg.verifier_fn = [mode, expected](const std::string& cand) -> QsaVerifyOutcome {
+    switch (mode) {
+      case QsaWidenVerifierMode::NonEmpty: {
+        const bool ok = cand.find_first_not_of(" \t\r\n") != std::string::npos;
+        return {ok, ok ? "pass_non_empty" : "fail_empty"};
+      }
+      case QsaWidenVerifierMode::JsonObject: {
+        try {
+          const Json parsed = Json::parse(cand);
+          const bool ok = parsed.is_object();
+          return {ok, ok ? "pass_json_object" : "fail_not_json_object"};
+        } catch (const Json::parse_error&) {
+          return {false, "fail_invalid_json"};
+        }
+      }
+      case QsaWidenVerifierMode::Contains: {
+        const bool ok = cand.find(expected) != std::string::npos;
+        return {ok, ok ? "pass_contains" : "fail_missing_expected"};
+      }
+      case QsaWidenVerifierMode::ExactMatch: {
+        const bool ok = (cand == expected);
+        return {ok, ok ? "pass_exact_match" : "fail_exact_mismatch"};
+      }
+      default:
+        return {false, "fail_no_verifier"};
+    }
+  };
+  return jcfg;
+}
+
 Json chunk(const Exchange& x, const std::string& model_id, Json delta, const std::optional<std::string>& finish) {
   Json c{{"id", x.job->id},
          {"object", "chat.completion.chunk"},
@@ -194,6 +292,7 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       supports_audio_(generator.supports_audio()),
       is_encoder_only_(generator.is_encoder_only()),
       supports_embeddings_(generator.supports_embeddings()),
+      supports_qsa_widen_(generator.supports_qsa_widen()),
       embedding_dim_(generator.embedding_dim()),
       tap_embedding_dim_(generator.tap_embedding_dim()),
       num_tap_layers_(generator.num_tap_layers()),
@@ -313,6 +412,7 @@ Json ChatServer::model_card() const {
             {"loopcd", model::to_string(loopcd_mode_)},
             {"supports_structured_output", supports_logit_masker_},
             {"supports_embeddings", supports_embeddings_},
+            {"supports_qsa_widen", supports_qsa_widen_},
             {"embedding_dim", embedding_dim_},
             {"num_tap_layers", num_tap_layers_},
             {"platos_key_loaded", has_platos_key_},
@@ -424,11 +524,14 @@ Json ChatServer::live_stats() {
                         {"started", started},
                         {"elapsed_s", elapsed}});
   }
-  return Json{{"now", now},
-              {"requests", std::move(reqs)},
-              {"totals", Json{{"requests", live_requests_},
-                              {"prompt_tokens", live_prompt_tokens_},
-                              {"output_tokens", live_output_tokens_}}}};
+  Json out{{"now", now},
+           {"requests", std::move(reqs)},
+           {"totals", Json{{"requests", live_requests_},
+                           {"prompt_tokens", live_prompt_tokens_},
+                           {"output_tokens", live_output_tokens_}}}};
+  const QsaDecodeStats qs = generator_.qsa_decode_stats();
+  if (qs.enabled) out["qsa_stats"] = qsa_decode_stats_json(qs);
+  return out;
 }
 
 void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res) {
@@ -455,6 +558,7 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                 {"loopcd", model::to_string(loopcd_mode_)},
                 {"supports_structured_output", supports_logit_masker_},
                 {"supports_embeddings", supports_embeddings_},
+                {"supports_qsa_widen", supports_qsa_widen_},
                 {"embedding_dim", embedding_dim_},
                 {"num_tap_layers", num_tap_layers_},
                 {"platos_key_loaded", has_platos_key_},
@@ -514,6 +618,8 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                                 {"local_tier", to_string(auto_scale_.local_tier)},
                                 {"allow_paid_dc", auto_scale_.allow_paid_dc},
                                 {"configured_tiers", std::move(auto_scale_tiers)}};
+    const QsaDecodeStats qs = generator_.qsa_decode_stats();
+    if (qs.enabled) health["qsa_stats"] = qsa_decode_stats_json(qs);
     send_json(res, 200, health);
   } else if (path == "/stats") {
     send_json(res, 200, live_stats());
@@ -751,6 +857,9 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     } else {
       request = parse_anthropic_request(parsed_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
                                         /*require_max_tokens=*/is_anthropic);
+      if (is_anthropic) {
+        request.qsa_widen = parse_qsa_widen_request(parsed_body);
+      }
     }
     if (is_anthropic_count) {
       res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
@@ -758,6 +867,14 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
       send_json(res, 200, Json{{"input_tokens", int(request.prompt_ids.size())}});
       return;
+    }
+    if (request.qsa_widen.has_value()) {
+      if (!supports_qsa_widen_) {
+        throw BadRequest("qsa_widen is not supported by this model backend", "qsa_widen");
+      }
+      if (request.stream) {
+        throw BadRequest("qsa_widen requires stream=false so unverified candidate tokens are never streamed", "stream");
+      }
     }
     if (personas_) {
       try {
@@ -810,10 +927,14 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
                           (req.has_header("x-api-key") && !req.get_header_value("x-api-key").empty());
     if (request.has_isolation_hint || request.has_user_or_cache_key || has_auth) bypass_prefix_cache = true;
   }
+  std::optional<engine::QsaWidenJobConfig> widen_job_cfg;
+  if (request.qsa_widen.has_value()) {
+    widen_job_cfg = make_qsa_widen_job_config(*request.qsa_widen, fmt_, request.prefill_ids, request.stop);
+  }
   auto job = std::make_shared<engine::Job>(request.prompt_ids, request.max_new_tokens, request.sampling,
                                            std::move(request.images), request.root_prefix_tokens,
                                            std::move(cache_namespace), bypass_prefix_cache,
-                                           request.pre_think_prefix_tokens);
+                                           request.pre_think_prefix_tokens, std::move(widen_job_cfg));
   if (!scheduler_.submit(job)) {
     res.set_header("Retry-After", "1");
     send_error(res, 503, "server busy: request queue is full");
@@ -875,6 +996,10 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
               {"usage", usage(*x)}};
     if (!kv_adm.warning.empty()) resp["kv_warning"] = kv_adm.warning;
     if (x->req.sampling.persona) resp["persona_metadata"] = persona_meta_json(*x->req.sampling.persona);
+    if (const auto wtr = x->job->qsa_widen_trace(); wtr.has_value()) {
+      resp["qsa_widen_trace"] = qsa_widen_trace_json(*wtr);
+      set_qsa_widen_headers(res, *wtr);
+    }
     res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
     if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
@@ -1492,10 +1617,14 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
       bypass_prefix_cache = true;
     }
   }
+  std::optional<engine::QsaWidenJobConfig> widen_job_cfg;
+  if (request.qsa_widen.has_value()) {
+    widen_job_cfg = make_qsa_widen_job_config(*request.qsa_widen, fmt_, request.prefill_ids, request.stop);
+  }
   auto job = std::make_shared<engine::Job>(request.prompt_ids, request.max_new_tokens, request.sampling,
                                            std::move(request.images), request.root_prefix_tokens,
                                            std::move(cache_namespace), bypass_prefix_cache,
-                                           request.pre_think_prefix_tokens);
+                                           request.pre_think_prefix_tokens, std::move(widen_job_cfg));
   if (!scheduler_.submit(job)) {
     res.set_header("Retry-After", "1");
     send_anthropic_error(res, 503, "server busy: request queue is full");
@@ -1523,8 +1652,12 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     }
     const int prompt_tokens = int(x->job->prompt_ids.size());
     const int cached = x->prefill_stats ? std::clamp(x->prefill_stats->reused_tokens, 0, prompt_tokens) : 0;
-    const Json resp = anthropic_message_response(msg_id, model_id_, x->parser.result(), prompt_tokens,
-                                                 x->parser.num_tokens(), cached);
+    Json resp = anthropic_message_response(msg_id, model_id_, x->parser.result(), prompt_tokens,
+                                           x->parser.num_tokens(), cached);
+    if (const auto wtr = x->job->qsa_widen_trace(); wtr.has_value()) {
+      resp["qsa_widen_trace"] = qsa_widen_trace_json(*wtr);
+      set_qsa_widen_headers(res, *wtr);
+    }
     res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
     if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));

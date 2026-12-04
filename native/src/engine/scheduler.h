@@ -32,11 +32,20 @@ struct JobBatch {
   bool empty() const { return tokens.empty() && !failure && !end; }
 };
 
+// Optional Verified-Ledger QSA widen-on-fail configuration attached to a single Job.
+struct QsaWidenJobConfig {
+  bool is_verifiable = false;
+  std::optional<QsaWidenSchedule> schedule_override;
+  std::function<std::string(std::span<const std::int32_t>)> detokenize_fn;
+  std::function<QsaVerifyOutcome(const std::string&)> verifier_fn;
+};
+
 class Job {
  public:
   Job(std::vector<int32_t> prompt_ids, int max_new_tokens, model::Sampling sampling,
       std::vector<model::PromptImage> images = {}, int root_prefix_tokens = 0, std::string cache_namespace = {},
-      bool bypass_prefix_cache = false, int pre_think_prefix_tokens = 0);
+      bool bypass_prefix_cache = false, int pre_think_prefix_tokens = 0,
+      std::optional<QsaWidenJobConfig> qsa_widen = std::nullopt);
 
   const std::string id;  // "chatcmpl-" + 32 hex digits
   const std::vector<int32_t> prompt_ids;
@@ -47,6 +56,7 @@ class Job {
   const bool bypass_prefix_cache;
   const int max_new_tokens;
   const model::Sampling sampling;
+  const std::optional<QsaWidenJobConfig> qsa_widen;
   const Clock::time_point t_submit;
 
   void cancel() { cancel_.store(true, std::memory_order_release); }
@@ -59,6 +69,9 @@ class Job {
   // job finishes/fails (synchronized compatibility path for legacy 5-arg generators on early stop-string cancel).
   std::optional<model::GenerateStats> wait_prefill_stats() const;
 
+  // Completed QSA widen-on-fail audit trace (populated when qsa_widen is active).
+  std::optional<QsaWidenAuditTrace> qsa_widen_trace() const;
+
   // Waits up to `timeout` for output, then returns everything available (empty on timeout).
   JobBatch take(Clock::duration timeout);
 
@@ -66,6 +79,7 @@ class Job {
   friend class Scheduler;
   void started();
   void set_prefill_stats(model::GenerateStats stats);
+  void set_qsa_widen_trace(QsaWidenAuditTrace trace);
   void push(const std::vector<int32_t>& tokens);
   void fail(std::string message);
   void finish();
@@ -79,6 +93,7 @@ class Job {
   bool finished_ = false;  // monotonic: remains true even after take() consumes end_
   std::optional<Clock::time_point> t_start_;
   std::optional<model::GenerateStats> prefill_stats_;
+  std::optional<QsaWidenAuditTrace> qsa_widen_trace_;
 };
 
 // One queued embedding batch request (zero-KV, no-lm_head prefill path).

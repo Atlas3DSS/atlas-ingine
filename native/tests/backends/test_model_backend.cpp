@@ -409,7 +409,18 @@ void test_family_enum_and_detection() {
   CHECK(parse_model_family("deepseek41") == ModelFamily::DeepSeekV4);
   CHECK(parse_model_family("glm53") == ModelFamily::GlmFlash);
   CHECK(parse_model_family("glm5-next") == ModelFamily::GlmFlash);
-  for (ModelFamily fam : {ModelFamily::Inkling2, ModelFamily::Qwen3_5, ModelFamily::DeepSeekV4, ModelFamily::GlmFlash}) {
+  CHECK(parse_model_family("qwen4_moe") == ModelFamily::Qwen4Exp);
+  CHECK(parse_model_family("qwen4_moe_text") == ModelFamily::Qwen4Exp);
+  CHECK(parse_model_family("qwen4-35b-a3b") == ModelFamily::Qwen4Exp);
+  {
+    TempDir td("hf_qwen4_moe_detect");
+    write_text_file(td.path / "config.json",
+                    R"({"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"model_type":"qwen4_moe_text"}})");
+    write_text_file(td.path / "model.safetensors", "");
+    CHECK(detect_checkpoint_format(td.path) == CheckpointFormat::Safetensors);
+    CHECK(detect_model_family(td.path) == ModelFamily::Qwen4Exp);
+  }
+  for (ModelFamily fam : {ModelFamily::Inkling2, ModelFamily::Qwen3_5, ModelFamily::DeepSeekV4, ModelFamily::GlmFlash, ModelFamily::Qwen4Exp}) {
     CHECK(parse_model_family(to_string(fam)) == fam);
   }
   CHECK_THROWS(parse_model_family(to_string(ModelFamily::Unknown)), std::invalid_argument);

@@ -28,6 +28,7 @@ class FakeGenerator final : public model::Generator {
  public:
   using Output = std::variant<std::vector<int32_t>, std::string>;
   using Responder = std::function<Output(std::span<const int32_t>)>;
+  using WidenResponder = std::function<Output(std::span<const int32_t>, int budget_tokens)>;
   // Optional test hook invoked after prompt prefill (before emitting token 0) to populate reuse stats.
   using PrefillStatsFn = std::function<void(std::span<const int32_t>, model::GenerateStats&)>;
 
@@ -153,6 +154,17 @@ class FakeGenerator final : public model::Generator {
                        const std::filesystem::path& metadata_json_path = {});
   std::vector<EmbeddingCall> embedding_calls() const;
 
+  bool supports_qsa_widen() const override { return supports_qsa_widen_; }
+  QsaDecodeStats qsa_decode_stats() const override;
+  void set_qsa_widen_responder(WidenResponder responder, std::string default_schedule = {});
+  QsaWidenAuditTrace generate_with_qsa_widen(
+      const model::Prompt& prompt, int max_new_tokens, const model::Sampling& sampling,
+      std::span<const std::int32_t> stop_ids, bool is_verifiable,
+      const std::function<std::string(std::span<const std::int32_t>)>& detokenize_fn,
+      const std::function<QsaVerifyOutcome(const std::string&)>& verifier_fn,
+      const QsaWidenSchedule* schedule_override, std::vector<std::int32_t>* out_generated_tokens,
+      model::GenerateStats* out_stats) override;
+
   void set_prefill_stats_hook(PrefillStatsFn hook);
   std::string echo(std::span<const int32_t> prompt_ids) const;
   std::vector<Call> calls() const;
@@ -196,6 +208,10 @@ class FakeGenerator final : public model::Generator {
   std::vector<int32_t> warmed_ids_;
   std::string warmed_namespace_;
   std::string warmed_persona_fp_;
+  bool supports_qsa_widen_ = false;
+  WidenResponder qsa_widen_responder_;
+  QsaWidenSchedule qsa_widen_default_schedule_;
+  QsaDecodeStats qsa_stats_{};
 };
 
 }  // namespace ingine::engine

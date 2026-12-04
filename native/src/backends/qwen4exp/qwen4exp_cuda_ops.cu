@@ -801,6 +801,388 @@ __global__ void elastic_linear_pair_kernel(const std::uint8_t* __restrict__ code
 }
 
 // ============================================================================
+// Native HF 128x128 Block-Quantized FP8 E4M3FN Linear & MoE kernels
+// ============================================================================
+
+__device__ __forceinline__ float fp8_block_row_partial_dot(const std::uint8_t* __restrict__ w,
+                                                           const float* __restrict__ scale_inv,
+                                                           const float* __restrict__ xp, int n, int in_f, int block_n,
+                                                           int block_k, int lane) {
+  const int scale_cols = (in_f + block_k - 1) / block_k;
+  const float* s_row = scale_inv + static_cast<std::size_t>(n / block_n) * static_cast<std::size_t>(scale_cols);
+  const std::uint8_t* wp = w + static_cast<std::size_t>(n) * static_cast<std::size_t>(in_f);
+  const bool vec4_ok = ((in_f & 3) == 0) && ((block_k & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(wp) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(xp) & 15u) == 0u);
+  float acc = 0.0f;
+  if (vec4_ok) {
+    const auto* w4 = reinterpret_cast<const std::uint32_t*>(wp);
+    const auto* x4 = reinterpret_cast<const float4*>(xp);
+    for (int bk = 0; bk < scale_cols; ++bk) {
+      const int c0 = bk * block_k;
+      const int c1 = min(in_f, c0 + block_k);
+      const int i0 = c0 >> 2;
+      const int i1 = c1 >> 2;
+      float bacc = 0.0f;
+      for (int i = i0 + lane; i < i1; i += 32) {
+        const std::uint32_t packed = w4[i];
+        const float4 xv = x4[i];
+        bacc += dev_decode_e4m3fn(static_cast<std::uint8_t>(packed & 0xffu)) * xv.x;
+        bacc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 8) & 0xffu)) * xv.y;
+        bacc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 16) & 0xffu)) * xv.z;
+        bacc += dev_decode_e4m3fn(static_cast<std::uint8_t>((packed >> 24) & 0xffu)) * xv.w;
+      }
+      acc += bacc * s_row[bk];
+    }
+  } else {
+    for (int bk = 0; bk < scale_cols; ++bk) {
+      const int c0 = bk * block_k;
+      const int c1 = min(in_f, c0 + block_k);
+      float bacc = 0.0f;
+      for (int c = c0 + lane; c < c1; c += 32) {
+        bacc += dev_decode_e4m3fn(wp[c]) * xp[c];
+      }
+      acc += bacc * s_row[bk];
+    }
+  }
+  return acc;
+}
+
+__global__ void fp8_block_linear_kernel(const std::uint8_t* __restrict__ w, const float* __restrict__ scale_inv,
+                                        const float* __restrict__ x, float* __restrict__ y, int m, int out_f, int in_f,
+                                        int block_n, int block_k) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int row = blockIdx.y;
+  const int n = blockIdx.x * 4 + warp;
+  if (row >= m || n >= out_f) return;
+  const float* xp = x + static_cast<std::size_t>(row) * static_cast<std::size_t>(in_f);
+  const float acc = warp_sum(fp8_block_row_partial_dot(w, scale_inv, xp, n, in_f, block_n, block_k, lane));
+  if (lane == 0) y[static_cast<std::size_t>(row) * static_cast<std::size_t>(out_f) + n] = acc;
+}
+
+__global__ void fp8_block_moe_gate_up_swiglu_topk_kernel(
+    const std::uint8_t* __restrict__ gate_w, const float* __restrict__ gate_scales, std::size_t gate_w_stride,
+    std::size_t gate_scale_elems, const std::uint8_t* __restrict__ up_w, const float* __restrict__ up_scales,
+    std::size_t up_w_stride, std::size_t up_scale_elems, const std::int32_t* __restrict__ expert_ids,
+    const float* __restrict__ x, float* __restrict__ act_out, int m, int top_k, int expert_count, int ff_e, int hidden,
+    int block_n, int block_k) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int t = blockIdx.z;
+  const int k = blockIdx.y;
+  const int n = blockIdx.x * 4 + warp;
+  if (t >= m || k >= top_k || n >= ff_e) return;
+
+  const std::size_t tk = static_cast<std::size_t>(t) * static_cast<std::size_t>(top_k) + k;
+  const int e = expert_ids[tk];
+  if (e < 0 || e >= expert_count) {
+    if (lane == 0) act_out[tk * static_cast<std::size_t>(ff_e) + n] = 0.0f;
+    return;
+  }
+
+  const float* xp = x + static_cast<std::size_t>(t) * static_cast<std::size_t>(hidden);
+  const std::uint8_t* gw = gate_w + static_cast<std::size_t>(e) * gate_w_stride +
+                           static_cast<std::size_t>(n) * static_cast<std::size_t>(hidden);
+  const std::uint8_t* uw = up_w + static_cast<std::size_t>(e) * up_w_stride +
+                           static_cast<std::size_t>(n) * static_cast<std::size_t>(hidden);
+  const int scale_cols = (hidden + block_k - 1) / block_k;
+  const std::size_t s_row_off = static_cast<std::size_t>(n / block_n) * static_cast<std::size_t>(scale_cols);
+  const float* gs = gate_scales + static_cast<std::size_t>(e) * gate_scale_elems + s_row_off;
+  const float* us = up_scales + static_cast<std::size_t>(e) * up_scale_elems + s_row_off;
+
+  const bool vec4_ok = ((hidden & 3) == 0) && ((block_k & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(gw) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(uw) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(xp) & 15u) == 0u);
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  if (vec4_ok) {
+    const auto* gw4 = reinterpret_cast<const std::uint32_t*>(gw);
+    const auto* uw4 = reinterpret_cast<const std::uint32_t*>(uw);
+    const auto* x4 = reinterpret_cast<const float4*>(xp);
+    for (int bk = 0; bk < scale_cols; ++bk) {
+      const int c0 = bk * block_k;
+      const int c1 = min(hidden, c0 + block_k);
+      const int i0 = c0 >> 2;
+      const int i1 = c1 >> 2;
+      float bg = 0.0f;
+      float bu = 0.0f;
+      for (int i = i0 + lane; i < i1; i += 32) {
+        const std::uint32_t gp = gw4[i];
+        const std::uint32_t up = uw4[i];
+        const float4 xv = x4[i];
+        bg += dev_decode_e4m3fn(static_cast<std::uint8_t>(gp & 0xffu)) * xv.x;
+        bg += dev_decode_e4m3fn(static_cast<std::uint8_t>((gp >> 8) & 0xffu)) * xv.y;
+        bg += dev_decode_e4m3fn(static_cast<std::uint8_t>((gp >> 16) & 0xffu)) * xv.z;
+        bg += dev_decode_e4m3fn(static_cast<std::uint8_t>((gp >> 24) & 0xffu)) * xv.w;
+        bu += dev_decode_e4m3fn(static_cast<std::uint8_t>(up & 0xffu)) * xv.x;
+        bu += dev_decode_e4m3fn(static_cast<std::uint8_t>((up >> 8) & 0xffu)) * xv.y;
+        bu += dev_decode_e4m3fn(static_cast<std::uint8_t>((up >> 16) & 0xffu)) * xv.z;
+        bu += dev_decode_e4m3fn(static_cast<std::uint8_t>((up >> 24) & 0xffu)) * xv.w;
+      }
+      acc_g += bg * gs[bk];
+      acc_u += bu * us[bk];
+    }
+  } else {
+    for (int bk = 0; bk < scale_cols; ++bk) {
+      const int c0 = bk * block_k;
+      const int c1 = min(hidden, c0 + block_k);
+      float bg = 0.0f;
+      float bu = 0.0f;
+      for (int c = c0 + lane; c < c1; c += 32) {
+        const float xv = xp[c];
+        bg += dev_decode_e4m3fn(gw[c]) * xv;
+        bu += dev_decode_e4m3fn(uw[c]) * xv;
+      }
+      acc_g += bg * gs[bk];
+      acc_u += bu * us[bk];
+    }
+  }
+  const float sg = warp_sum(acc_g);
+  const float su = warp_sum(acc_u);
+  if (lane == 0) act_out[tk * static_cast<std::size_t>(ff_e) + n] = dev_silu(sg) * su;
+}
+
+__global__ void fp8_block_moe_down_reduce_topk_kernel(
+    const std::uint8_t* __restrict__ down_w, const float* __restrict__ down_scales, std::size_t down_w_stride,
+    std::size_t down_scale_elems, const std::int32_t* __restrict__ expert_ids,
+    const float* __restrict__ expert_weights, const float* __restrict__ act_in, float* __restrict__ out, int m,
+    int top_k, int expert_count, int hidden, int ff_e, int block_n, int block_k) {
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int t = blockIdx.y;
+  const int n = blockIdx.x * 4 + warp;
+  if (t >= m || n >= hidden) return;
+
+  const std::int32_t* e_t = expert_ids + static_cast<std::size_t>(t) * static_cast<std::size_t>(top_k);
+  const float* w_t = expert_weights + static_cast<std::size_t>(t) * static_cast<std::size_t>(top_k);
+  const float* act_t =
+      act_in + static_cast<std::size_t>(t) * static_cast<std::size_t>(top_k) * static_cast<std::size_t>(ff_e);
+
+  float total = 0.0f;
+  for (int k = 0; k < top_k; ++k) {
+    const int e = e_t[k];
+    if (e < 0 || e >= expert_count) continue;
+    const std::uint8_t* dw = down_w + static_cast<std::size_t>(e) * down_w_stride;
+    const float* ds = down_scales + static_cast<std::size_t>(e) * down_scale_elems;
+    const float* ak = act_t + static_cast<std::size_t>(k) * static_cast<std::size_t>(ff_e);
+    const float dot_k = warp_sum(fp8_block_row_partial_dot(dw, ds, ak, n, ff_e, block_n, block_k, lane));
+    if (lane == 0) total += w_t[k] * dot_k;
+  }
+  if (lane == 0) out[static_cast<std::size_t>(t) * static_cast<std::size_t>(hidden) + n] = total;
+}
+
+__global__ void fp8_block_moe_gate_up_swiglu_grouped_kernel(
+    const std::uint8_t* __restrict__ gate_w, const float* __restrict__ gate_scales, std::size_t gate_w_stride,
+    std::size_t gate_scale_elems, const std::uint8_t* __restrict__ up_w, const float* __restrict__ up_scales,
+    std::size_t up_w_stride, std::size_t up_scale_elems, const std::int32_t* __restrict__ expert_offsets,
+    const std::int32_t* __restrict__ sorted_tk, const float* __restrict__ x, float* __restrict__ act_out, int top_k,
+    int expert_count, int ff_e, int hidden, int block_n, int block_k) {
+  const int e = blockIdx.y;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int n = blockIdx.x * 4 + warp;
+  if (e >= expert_count || n >= ff_e) return;
+
+  const int begin = expert_offsets[e];
+  const int end = expert_offsets[e + 1];
+  if (begin >= end) return;
+
+  const std::uint8_t* gw = gate_w + static_cast<std::size_t>(e) * gate_w_stride +
+                           static_cast<std::size_t>(n) * static_cast<std::size_t>(hidden);
+  const std::uint8_t* uw = up_w + static_cast<std::size_t>(e) * up_w_stride +
+                           static_cast<std::size_t>(n) * static_cast<std::size_t>(hidden);
+  const int scale_cols = (hidden + block_k - 1) / block_k;
+  const std::size_t s_row_off = static_cast<std::size_t>(n / block_n) * static_cast<std::size_t>(scale_cols);
+  const float* gs = gate_scales + static_cast<std::size_t>(e) * gate_scale_elems + s_row_off;
+  const float* us = up_scales + static_cast<std::size_t>(e) * up_scale_elems + s_row_off;
+  const bool vec4_ok = ((hidden & 3) == 0) && ((block_k & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(gw) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(uw) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u);
+
+  constexpr int kTM = 16;
+  for (int off = begin; off < end; off += kTM) {
+    const int tile_n = min(kTM, end - off);
+    int tok_arr[kTM];
+    float acc_g[kTM];
+    float acc_u[kTM];
+#pragma unroll
+    for (int r = 0; r < kTM; ++r) {
+      acc_g[r] = 0.0f;
+      acc_u[r] = 0.0f;
+      tok_arr[r] = (r < tile_n) ? (sorted_tk[off + r] / top_k) : 0;
+    }
+
+    if (vec4_ok) {
+      const auto* gw4 = reinterpret_cast<const std::uint32_t*>(gw);
+      const auto* uw4 = reinterpret_cast<const std::uint32_t*>(uw);
+      for (int bk = 0; bk < scale_cols; ++bk) {
+        const float gsc = gs[bk];
+        const float usc = us[bk];
+        const int c0 = bk * block_k;
+        const int c1 = min(hidden, c0 + block_k);
+        const int i0 = c0 >> 2;
+        const int i1 = c1 >> 2;
+        float bg[kTM];
+        float bu[kTM];
+#pragma unroll
+        for (int r = 0; r < kTM; ++r) {
+          bg[r] = 0.0f;
+          bu[r] = 0.0f;
+        }
+        for (int i = i0 + lane; i < i1; i += 32) {
+          const std::uint32_t gp = gw4[i];
+          const std::uint32_t up = uw4[i];
+          const float g0 = dev_decode_e4m3fn(static_cast<std::uint8_t>(gp & 0xffu));
+          const float g1 = dev_decode_e4m3fn(static_cast<std::uint8_t>((gp >> 8) & 0xffu));
+          const float g2 = dev_decode_e4m3fn(static_cast<std::uint8_t>((gp >> 16) & 0xffu));
+          const float g3 = dev_decode_e4m3fn(static_cast<std::uint8_t>((gp >> 24) & 0xffu));
+          const float u0 = dev_decode_e4m3fn(static_cast<std::uint8_t>(up & 0xffu));
+          const float u1 = dev_decode_e4m3fn(static_cast<std::uint8_t>((up >> 8) & 0xffu));
+          const float u2 = dev_decode_e4m3fn(static_cast<std::uint8_t>((up >> 16) & 0xffu));
+          const float u3 = dev_decode_e4m3fn(static_cast<std::uint8_t>((up >> 24) & 0xffu));
+          for (int r = 0; r < tile_n; ++r) {
+            const auto* x4 = reinterpret_cast<const float4*>(x + static_cast<std::size_t>(tok_arr[r]) * hidden);
+            const float4 xv = x4[i];
+            bg[r] += g0 * xv.x + g1 * xv.y + g2 * xv.z + g3 * xv.w;
+            bu[r] += u0 * xv.x + u1 * xv.y + u2 * xv.z + u3 * xv.w;
+          }
+        }
+        for (int r = 0; r < tile_n; ++r) {
+          acc_g[r] += bg[r] * gsc;
+          acc_u[r] += bu[r] * usc;
+        }
+      }
+    } else {
+      for (int bk = 0; bk < scale_cols; ++bk) {
+        const float gsc = gs[bk];
+        const float usc = us[bk];
+        const int c0 = bk * block_k;
+        const int c1 = min(hidden, c0 + block_k);
+        float bg[kTM];
+        float bu[kTM];
+#pragma unroll
+        for (int r = 0; r < kTM; ++r) {
+          bg[r] = 0.0f;
+          bu[r] = 0.0f;
+        }
+        for (int c = c0 + lane; c < c1; c += 32) {
+          const float gv = dev_decode_e4m3fn(gw[c]);
+          const float uv = dev_decode_e4m3fn(uw[c]);
+          for (int r = 0; r < tile_n; ++r) {
+            const float xv = x[static_cast<std::size_t>(tok_arr[r]) * hidden + c];
+            bg[r] += gv * xv;
+            bu[r] += uv * xv;
+          }
+        }
+        for (int r = 0; r < tile_n; ++r) {
+          acc_g[r] += bg[r] * gsc;
+          acc_u[r] += bu[r] * usc;
+        }
+      }
+    }
+
+    for (int r = 0; r < tile_n; ++r) {
+      const float sg = warp_sum(acc_g[r]);
+      const float su = warp_sum(acc_u[r]);
+      if (lane == 0) {
+        const int tk = sorted_tk[off + r];
+        act_out[static_cast<std::size_t>(tk) * static_cast<std::size_t>(ff_e) + n] = dev_silu(sg) * su;
+      }
+    }
+  }
+}
+
+__global__ void fp8_block_moe_down_grouped_kernel(
+    const std::uint8_t* __restrict__ down_w, const float* __restrict__ down_scales, std::size_t down_w_stride,
+    std::size_t down_scale_elems, const std::int32_t* __restrict__ expert_offsets,
+    const std::int32_t* __restrict__ sorted_tk, const float* __restrict__ act_in, float* __restrict__ down_out,
+    int expert_count, int hidden, int ff_e, int block_n, int block_k) {
+  const int e = blockIdx.y;
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int n = blockIdx.x * 4 + warp;
+  if (e >= expert_count || n >= hidden) return;
+
+  const int begin = expert_offsets[e];
+  const int end = expert_offsets[e + 1];
+  if (begin >= end) return;
+
+  const std::uint8_t* dw = down_w + static_cast<std::size_t>(e) * down_w_stride +
+                           static_cast<std::size_t>(n) * static_cast<std::size_t>(ff_e);
+  const int scale_cols = (ff_e + block_k - 1) / block_k;
+  const std::size_t s_row_off = static_cast<std::size_t>(n / block_n) * static_cast<std::size_t>(scale_cols);
+  const float* ds = down_scales + static_cast<std::size_t>(e) * down_scale_elems + s_row_off;
+  const bool vec4_ok = ((ff_e & 3) == 0) && ((block_k & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(dw) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(act_in) & 15u) == 0u);
+
+  constexpr int kTM = 16;
+  for (int off = begin; off < end; off += kTM) {
+    const int tile_n = min(kTM, end - off);
+    int tk_arr[kTM];
+    float acc[kTM];
+#pragma unroll
+    for (int r = 0; r < kTM; ++r) {
+      acc[r] = 0.0f;
+      tk_arr[r] = (r < tile_n) ? sorted_tk[off + r] : 0;
+    }
+
+    if (vec4_ok) {
+      const auto* dw4 = reinterpret_cast<const std::uint32_t*>(dw);
+      for (int bk = 0; bk < scale_cols; ++bk) {
+        const float dsc = ds[bk];
+        const int c0 = bk * block_k;
+        const int c1 = min(ff_e, c0 + block_k);
+        const int i0 = c0 >> 2;
+        const int i1 = c1 >> 2;
+        float bd[kTM];
+#pragma unroll
+        for (int r = 0; r < kTM; ++r) bd[r] = 0.0f;
+        for (int i = i0 + lane; i < i1; i += 32) {
+          const std::uint32_t dp = dw4[i];
+          const float d0 = dev_decode_e4m3fn(static_cast<std::uint8_t>(dp & 0xffu));
+          const float d1 = dev_decode_e4m3fn(static_cast<std::uint8_t>((dp >> 8) & 0xffu));
+          const float d2 = dev_decode_e4m3fn(static_cast<std::uint8_t>((dp >> 16) & 0xffu));
+          const float d3 = dev_decode_e4m3fn(static_cast<std::uint8_t>((dp >> 24) & 0xffu));
+          for (int r = 0; r < tile_n; ++r) {
+            const auto* a4 = reinterpret_cast<const float4*>(act_in + static_cast<std::size_t>(tk_arr[r]) * ff_e);
+            const float4 av = a4[i];
+            bd[r] += d0 * av.x + d1 * av.y + d2 * av.z + d3 * av.w;
+          }
+        }
+        for (int r = 0; r < tile_n; ++r) acc[r] += bd[r] * dsc;
+      }
+    } else {
+      for (int bk = 0; bk < scale_cols; ++bk) {
+        const float dsc = ds[bk];
+        const int c0 = bk * block_k;
+        const int c1 = min(ff_e, c0 + block_k);
+        float bd[kTM];
+#pragma unroll
+        for (int r = 0; r < kTM; ++r) bd[r] = 0.0f;
+        for (int c = c0 + lane; c < c1; c += 32) {
+          const float dv = dev_decode_e4m3fn(dw[c]);
+          for (int r = 0; r < tile_n; ++r) {
+            bd[r] += dv * act_in[static_cast<std::size_t>(tk_arr[r]) * ff_e + c];
+          }
+        }
+        for (int r = 0; r < tile_n; ++r) acc[r] += bd[r] * dsc;
+      }
+    }
+
+    for (int r = 0; r < tile_n; ++r) {
+      const float sd = warp_sum(acc[r]);
+      if (lane == 0) {
+        down_out[static_cast<std::size_t>(tk_arr[r]) * static_cast<std::size_t>(hidden) + n] = sd;
+      }
+    }
+  }
+}
+
+// ============================================================================
 // BF16 Conversion, Dequant-to-BF16, and Grouped-Expert Tiled Elastic MoE
 // ============================================================================
 
@@ -2186,14 +2568,15 @@ __global__ void gdn_conv1d_silu_ring_update_kernel(const float* __restrict__ x_s
 }
 
 __global__ void gdn_l2_norm_heads_prefill_kernel(float* __restrict__ conv_tmp, int m, int conv_dim, int num_qk_heads,
-                                                 int head_dim, float eps) {
+                                                 int head_dim, float eps, bool rsqrt_add_eps) {
   const int h = blockIdx.x;
   const int t = blockIdx.y;
   if (t >= m || h >= num_qk_heads) return;
   float* hp = conv_tmp + static_cast<std::size_t>(t) * conv_dim + static_cast<std::size_t>(h) * head_dim;
   float ss = 0.0f;
   for (int d = threadIdx.x; d < head_dim; d += blockDim.x) ss += hp[d] * hp[d];
-  const float inv = 1.0f / fmaxf(sqrtf(block_sum_256(ss)), eps);
+  const float sum_sq = block_sum_256(ss);
+  const float inv = rsqrt_add_eps ? rsqrtf(sum_sq + eps) : (1.0f / fmaxf(sqrtf(sum_sq), eps));
   for (int d = threadIdx.x; d < head_dim; d += blockDim.x) hp[d] *= inv;
 }
 
@@ -2206,14 +2589,17 @@ __global__ void gdn_delta_sigmoid_prefill_kernel(const float* __restrict__ conv_
                                                  const float* __restrict__ dt_bias, const float* __restrict__ ssm_a_neg,
                                                  const float* __restrict__ ssm_norm_w, float rms_eps, int m,
                                                  int num_k_heads, int num_v_heads, int head_dim,
-                                                 float* __restrict__ recurrent_state, float* __restrict__ out_vdim) {
+                                                 float* __restrict__ recurrent_state, float* __restrict__ out_vdim,
+                                                 bool repeat_interleave) {
   const int vh = blockIdx.x;
   const int j = threadIdx.x;
   const int k_dim_total = num_k_heads * head_dim;
   const int v_dim_total = num_v_heads * head_dim;
   const int conv_dim = 2 * k_dim_total + v_dim_total;
-  // GGUF qwen4exp tiles Q/K heads across V heads via ggml_repeat_4d (iq1 = iv1 % num_k_heads).
-  const int kh = vh % num_k_heads;
+  // HF Qwen4-MoE tiles Q/K heads via repeat_interleave (vh / (num_v_heads / num_k_heads));
+  // legacy GGUF qwen4exp uses ggml_repeat_4d modulo tiling (vh % num_k_heads).
+  const int group_size = max(1, num_v_heads / num_k_heads);
+  const int kh = repeat_interleave ? (vh / group_size) : (vh % num_k_heads);
   const std::size_t state_elems = static_cast<std::size_t>(head_dim) * static_cast<std::size_t>(head_dim);
   float* g_state = recurrent_state + static_cast<std::size_t>(vh) * state_elems;
   const float dt_b = dt_bias[vh];
@@ -2602,6 +2988,137 @@ __global__ void qsa_select_top_k_kernel(const float* __restrict__ block_scores, 
   qsa_select_top_k_device_body(block_scores, n_blocks, compress_ratio, pos, width, selected_positions_out);
 }
 
+// Policy-aware QSA selector supporting exact_tail_only (native Qwen4 select_compression_indices(..., include_tail=True)
+// with sink=0, local=0) and explicit sink/local pinning; unused slots in [out_pos .. pad_width) are filled with -1.
+__device__ __forceinline__ void qsa_select_policy_device_body(const float* __restrict__ block_scores, int n_blocks,
+                                                              int compress_ratio, int pos, int top_k_budget,
+                                                              int pad_width, int sink_tokens, int local_tokens,
+                                                              std::int32_t* __restrict__ selected_positions_out) {
+  const int tid = threadIdx.x;
+  const int n_kv = pos + 1;
+  if (pad_width <= 0 || n_kv <= 0 || compress_ratio <= 0 || top_k_budget <= 0) return;
+
+  const int tail_start = n_blocks * compress_ratio;
+  const int tail_len = n_kv - tail_start;
+  // Unify sink+local clamping with qsa_sidecar.cpp / qsa_sidecar_cuda.cu:
+  // sink_blks + local_blks never exceeds k_budget_blks so trailing tail tokens never overflow pad_width.
+  const int k_budget_blks = max(1, top_k_budget / compress_ratio);
+  const int req_sink = (sink_tokens > 0) ? ((sink_tokens + compress_ratio - 1) / compress_ratio) : 0;
+  const int req_local = (local_tokens > 0) ? ((local_tokens + compress_ratio - 1) / compress_ratio) : 0;
+  const int max_sink = (req_local > 0) ? max(0, k_budget_blks - 1) : k_budget_blks;
+  const int sink_blks = min(n_blocks, min(req_sink, max_sink));
+  const int allowed_local = max(0, min(k_budget_blks, n_blocks) - sink_blks);
+  const int local_blks = min(req_local, allowed_local);
+  const int eff_blks = k_budget_blks;
+
+  if (n_blocks <= eff_blks) {
+    const int emit = min(n_kv, pad_width);
+    for (int i = tid; i < emit; i += blockDim.x) selected_positions_out[i] = i;
+    for (int i = emit + tid; i < pad_width; i += blockDim.x) selected_positions_out[i] = -1;
+    return;
+  }
+
+  const int cand_begin = sink_blks;
+  const int cand_end = n_blocks - local_blks;
+  const int n_cand = max(0, cand_end - cand_begin);
+  const int k_need = min(n_cand, max(0, eff_blks - sink_blks - local_blks));
+
+  std::uint32_t thresh = 0u;
+  int eq_need = 0;
+  if (k_need > 0 && k_need < n_cand) {
+    for (int bit = 31; bit >= 0; --bit) {
+      const std::uint32_t cand = thresh | (1u << bit);
+      int local_ge = 0;
+      for (int c = tid; c < n_cand; c += blockDim.x) {
+        if (float_to_ordered_u32(block_scores[cand_begin + c]) >= cand) ++local_ge;
+      }
+      if (block_sum_i32_256(local_ge) >= k_need) thresh = cand;
+    }
+    int local_gt = 0;
+    for (int c = tid; c < n_cand; c += blockDim.x) {
+      if (float_to_ordered_u32(block_scores[cand_begin + c]) > thresh) ++local_gt;
+    }
+    eq_need = k_need - block_sum_i32_256(local_gt);
+  }
+
+  int eq_seen = 0;
+  int out_pos = 0;
+  for (int base = 0; base < n_blocks; base += 256) {
+    const int b = base + tid;
+    const bool valid = (b < n_blocks);
+    const bool pinned = valid && (b < cand_begin || b >= cand_end);
+    const bool in_cand = valid && !pinned;
+    int is_gt = 0;
+    int is_eq = 0;
+    if (in_cand) {
+      if (k_need >= n_cand) {
+        is_gt = 1;
+      } else if (k_need > 0) {
+        const std::uint32_t key = float_to_ordered_u32(block_scores[b]);
+        is_gt = (key > thresh) ? 1 : 0;
+        is_eq = (key == thresh) ? 1 : 0;
+      }
+    }
+
+    int chunk_eq_total = 0;
+    const int eq_inc = block_inclusive_scan_256(is_eq, &chunk_eq_total);
+    int emit_n = 0;
+    if (pinned || is_gt) {
+      emit_n = compress_ratio;
+    } else if (is_eq) {
+      const int eq_rank = eq_seen + eq_inc;
+      if (eq_rank <= eq_need) emit_n = compress_ratio;
+    }
+
+    int chunk_emit_total = 0;
+    const int emit_inc = block_inclusive_scan_256(emit_n, &chunk_emit_total);
+    const int emit_exc = emit_inc - emit_n;
+
+    if (emit_n > 0) {
+      const int dst = out_pos + emit_exc;
+      const int p0 = b * compress_ratio;
+      for (int off = 0; off < emit_n; ++off) {
+        if (dst + off < pad_width) selected_positions_out[dst + off] = p0 + off;
+      }
+    }
+    eq_seen += chunk_eq_total;
+    out_pos += chunk_emit_total;
+  }
+
+  for (int i = tid; i < tail_len; i += blockDim.x) {
+    if (out_pos + i < pad_width) selected_positions_out[out_pos + i] = tail_start + i;
+  }
+  const int total_emitted = min(pad_width, out_pos + tail_len);
+  for (int i = total_emitted + tid; i < pad_width; i += blockDim.x) {
+    selected_positions_out[i] = -1;
+  }
+}
+
+__global__ void qsa_select_policy_kernel(const float* __restrict__ block_scores, int n_blocks, int compress_ratio,
+                                         int pos, int top_k_budget, int pad_width, int sink_tokens, int local_tokens,
+                                         std::int32_t* __restrict__ selected_positions_out) {
+  qsa_select_policy_device_body(block_scores, n_blocks, compress_ratio, pos, top_k_budget, pad_width, sink_tokens,
+                                local_tokens, selected_positions_out);
+}
+
+__global__ void qsa_select_policy_batched_kernel(const float* __restrict__ scores_2d, int n_blocks_max,
+                                                 int compress_ratio, int m, int pos_offset, int top_k_budget,
+                                                 int sparse_width, int sink_tokens, int local_tokens,
+                                                 std::int32_t* __restrict__ selected_positions_out, int sel_stride) {
+  const int t = blockIdx.x;
+  if (t >= m) return;
+  const int pos_t = pos_offset + t;
+  const int n_kv = pos_t + 1;
+  if (n_kv <= sparse_width || sparse_width <= 0 || compress_ratio <= 0 || top_k_budget <= 0) return;
+  const int n_blocks = n_kv / compress_ratio;
+  if (n_blocks <= 0) return;
+
+  const float* block_scores = scores_2d + static_cast<std::size_t>(t) * static_cast<std::size_t>(n_blocks_max);
+  std::int32_t* out_t = selected_positions_out + static_cast<std::size_t>(t) * static_cast<std::size_t>(sel_stride);
+  qsa_select_policy_device_body(block_scores, n_blocks, compress_ratio, pos_t, top_k_budget, sparse_width, sink_tokens,
+                                local_tokens, out_t);
+}
+
 // Fully batched QSA indexer prefill kernels (compute K block norm+RoPE ONCE per block, Q norm+RoPE ONCE per (t,h),
 // vectorized warp-per-block scoring, and parallel per-token top-K selection with zero host launch loop).
 template <typename CacheT>
@@ -2892,6 +3409,7 @@ __global__ void full_attn_gqa_decode_kernel(const float* __restrict__ q_all, con
 
   for (int idx = 0; idx < n_sel; ++idx) {
     const int p = sel_pos ? sel_pos[idx] : idx;
+    if (p < 0) break;
     const CacheT* kp = k_cache + static_cast<std::size_t>(p) * kv_stride + static_cast<std::size_t>(kvh) * head_dim;
     const CacheT* vp = v_cache + static_cast<std::size_t>(p) * kv_stride + static_cast<std::size_t>(kvh) * head_dim;
     const float dot = block_sum_256((d < head_dim) ? qd * load_cache_f32(kp[d]) : 0.0f) * scale;
@@ -2950,6 +3468,7 @@ __global__ void full_attn_gqa_prefill_hd256_kernel(const float* __restrict__ q_a
 
   for (int idx = 0; idx < n_sel; ++idx) {
     const int p = sel_pos ? sel_pos[idx] : idx;
+    if (p < 0) break;
     const std::size_t off = static_cast<std::size_t>(p) * kv_stride + kv_head_off;
     float dot_local = 0.0f;
     if constexpr (std::is_same_v<CacheT, __nv_bfloat16>) {
@@ -3049,6 +3568,7 @@ __global__ void full_attn_gqa_prefill_kernel(const float* __restrict__ q_all, co
 
   for (int idx = 0; idx < n_sel; ++idx) {
     const int p = sel_pos ? sel_pos[idx] : idx;
+    if (p < 0) break;
     const CacheT* kp = k_cache + static_cast<std::size_t>(p) * kv_stride + static_cast<std::size_t>(kvh) * head_dim;
     const CacheT* vp = v_cache + static_cast<std::size_t>(p) * kv_stride + static_cast<std::size_t>(kvh) * head_dim;
     const float dot = block_sum_256((d < head_dim) ? qd * load_cache_f32(kp[d]) : 0.0f) * scale;
@@ -3195,6 +3715,7 @@ __global__ void full_attn_gqa_decode_splitk_hd256_kernel(const float* __restrict
 
   for (int idx = i0; idx < i1; ++idx) {
     const int p = sel_pos ? sel_pos[idx] : idx;
+    if (p < 0) break;
     const std::size_t base = static_cast<std::size_t>(p) * kv_stride + kv_head_off;
     float kv[8], vv[8];
     if constexpr (std::is_same_v<CacheT, __nv_bfloat16>) {
@@ -3409,6 +3930,7 @@ __global__ void full_attn_gqa_q4_decode_splitk_hd256_kernel(const float* __restr
 
   for (int idx = i0; idx < i1; ++idx) {
     const int p = sel_pos ? sel_pos[idx] : idx;
+    if (p < 0) break;
     const std::size_t off = static_cast<std::size_t>(p) * row_bytes + head_off;
     float kv[8], vv[8];
     unpack_q4_8_lane(k_cache_q4 + off, lane, kv);
@@ -3469,6 +3991,7 @@ __global__ void full_attn_gqa_q4_prefill_hd256_kernel(const float* __restrict__ 
   float o[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   for (int idx = 0; idx < n_sel; ++idx) {
     const int p = sel_pos ? sel_pos[idx] : idx;
+    if (p < 0) break;
     const std::size_t off = static_cast<std::size_t>(p) * row_bytes + head_off;
     float kv[8], vv[8];
     unpack_q4_8_lane(k_cache_q4 + off, lane, kv);
@@ -3528,12 +4051,14 @@ void qsa_indexer_prefill_select_impl(const float* q_idx_raw, const float* k_idx_
                                      int pos_offset, CacheT* idx_k_cache, float* block_scores_scratch,
                                      std::int32_t* selected_positions_out, int sel_stride, cudaStream_t stream,
                                      std::int64_t rope_pos_offset, const std::int64_t* slot_rope_pos_dev,
-                                     float* qsa_work_scratch, std::size_t qsa_work_floats) {
+                                     float* qsa_work_scratch, std::size_t qsa_work_floats,
+                                     bool exact_tail_only = false, int sink_tokens = 0, int local_tokens = 0) {
   if (m <= 0) return;
   const dim3 app_grid((idx_dim + 255) / 256, m);
   qsa_append_k_batched_kernel<CacheT><<<app_grid, 256, 0, stream>>>(k_idx_raw, idx_k_cache, m, idx_dim, pos_offset);
 
   if (compress_ratio > 0 && top_k_budget > 0 && selected_positions_out != nullptr && sel_stride > 0) {
+    const bool use_policy = exact_tail_only || sink_tokens > 0 || local_tokens > 0;
     const int sparse_width = top_k_budget + compress_ratio - 1;
     if (pos_offset + m > sparse_width) {
       const int n_blocks_max = (pos_offset + m) / compress_ratio;
@@ -3561,8 +4086,14 @@ void qsa_indexer_prefill_select_impl(const float* q_idx_raw, const float* k_idx_
         qsa_score_blocks_batched_kernel<<<dim3((n_blocks_max + 3) / 4, m), 128, 0, stream>>>(
             q_rot, k_blocks_rot, idx_heads, idx_dim, compress_ratio, m, pos_offset, sparse_width, n_blocks_max,
             scores_2d);
-        qsa_select_top_k_batched_kernel<<<m, 256, 0, stream>>>(scores_2d, n_blocks_max, compress_ratio, m, pos_offset,
-                                                               sparse_width, selected_positions_out, sel_stride);
+        if (use_policy) {
+          qsa_select_policy_batched_kernel<<<m, 256, 0, stream>>>(scores_2d, n_blocks_max, compress_ratio, m,
+                                                                  pos_offset, top_k_budget, sparse_width, sink_tokens,
+                                                                  local_tokens, selected_positions_out, sel_stride);
+        } else {
+          qsa_select_top_k_batched_kernel<<<m, 256, 0, stream>>>(scores_2d, n_blocks_max, compress_ratio, m, pos_offset,
+                                                                 sparse_width, selected_positions_out, sel_stride);
+        }
       } else if (block_scores_scratch != nullptr) {
         const std::size_t q_tok_stride = static_cast<std::size_t>(idx_heads) * idx_dim;
         const std::size_t smem = static_cast<std::size_t>(2 * idx_dim) * sizeof(float);
@@ -3577,9 +4108,15 @@ void qsa_indexer_prefill_select_impl(const float* q_idx_raw, const float* k_idx_
               q_idx_raw + static_cast<std::size_t>(t) * q_tok_stride, idx_q_norm, idx_k_norm, idx_k_cache, rms_eps,
               rope_theta, rotary_dim, idx_heads, idx_dim, compress_ratio, pos_t, eff_rope_pos, slot_rope_pos_dev,
               n_blocks, block_scores_scratch);
-          qsa_select_top_k_kernel<<<1, 256, 0, stream>>>(
-              block_scores_scratch, n_blocks, compress_ratio, pos_t, sparse_width,
-              selected_positions_out + static_cast<std::size_t>(t) * sel_stride);
+          if (use_policy) {
+            qsa_select_policy_kernel<<<1, 256, 0, stream>>>(
+                block_scores_scratch, n_blocks, compress_ratio, pos_t, top_k_budget, sparse_width, sink_tokens,
+                local_tokens, selected_positions_out + static_cast<std::size_t>(t) * sel_stride);
+          } else {
+            qsa_select_top_k_kernel<<<1, 256, 0, stream>>>(
+                block_scores_scratch, n_blocks, compress_ratio, pos_t, sparse_width,
+                selected_positions_out + static_cast<std::size_t>(t) * sel_stride);
+          }
         }
       }
     }
@@ -3595,7 +4132,8 @@ void qsa_indexer_pooled_prefill_select_impl(const float* q_idx_raw, const float*
                                             int* pooled_valid_blocks_inout, float* block_scores_scratch,
                                             std::int32_t* selected_positions_out, int sel_stride, cudaStream_t stream,
                                             std::int64_t rope_pos_offset, const std::int64_t* slot_rope_pos_dev,
-                                            float* qsa_work_scratch, std::size_t qsa_work_floats) {
+                                            float* qsa_work_scratch, std::size_t qsa_work_floats,
+                                            bool exact_tail_only, int sink_tokens, int local_tokens) {
   if (m <= 0) return;
   const std::int64_t eff_rope_pos_0 =
       (rope_pos_offset >= 0 ? rope_pos_offset : static_cast<std::int64_t>(pos_offset));
@@ -3608,7 +4146,7 @@ void qsa_indexer_pooled_prefill_select_impl(const float* q_idx_raw, const float*
                                             rotary_dim, idx_heads, idx_dim, compress_ratio, top_k_budget, m, pos_offset,
                                             idx_k_cache, block_scores_scratch, selected_positions_out, sel_stride,
                                             stream, rope_pos_offset, slot_rope_pos_dev, qsa_work_scratch,
-                                            qsa_work_floats);
+                                            qsa_work_floats, exact_tail_only, sink_tokens, local_tokens);
     return;
   }
 
@@ -3630,6 +4168,7 @@ void qsa_indexer_pooled_prefill_select_impl(const float* q_idx_raw, const float*
   }
 
   if (top_k_budget > 0 && selected_positions_out != nullptr && sel_stride > 0) {
+    const bool use_policy = exact_tail_only || sink_tokens > 0 || local_tokens > 0;
     const int sparse_width = top_k_budget + compress_ratio - 1;
     if (pos_offset + m > sparse_width && n_blocks_max > 0) {
       if (q_idx_raw == nullptr) {
@@ -3648,8 +4187,14 @@ void qsa_indexer_pooled_prefill_select_impl(const float* q_idx_raw, const float*
         qsa_score_blocks_batched_kernel<<<dim3((n_blocks_max + 3) / 4, m), 128, 0, stream>>>(
             q_rot, idx_k_pooled_cache, idx_heads, idx_dim, compress_ratio, m, pos_offset, sparse_width, n_blocks_max,
             scores_2d);
-        qsa_select_top_k_batched_kernel<<<m, 256, 0, stream>>>(scores_2d, n_blocks_max, compress_ratio, m, pos_offset,
-                                                               sparse_width, selected_positions_out, sel_stride);
+        if (use_policy) {
+          qsa_select_policy_batched_kernel<<<m, 256, 0, stream>>>(scores_2d, n_blocks_max, compress_ratio, m,
+                                                                  pos_offset, top_k_budget, sparse_width, sink_tokens,
+                                                                  local_tokens, selected_positions_out, sel_stride);
+        } else {
+          qsa_select_top_k_batched_kernel<<<m, 256, 0, stream>>>(scores_2d, n_blocks_max, compress_ratio, m, pos_offset,
+                                                                 sparse_width, selected_positions_out, sel_stride);
+        }
       } else if (block_scores_scratch != nullptr) {
         const std::size_t q_tok_stride = static_cast<std::size_t>(idx_heads) * idx_dim;
         const std::size_t smem = static_cast<std::size_t>(2 * idx_dim) * sizeof(float);
@@ -3662,9 +4207,15 @@ void qsa_indexer_pooled_prefill_select_impl(const float* q_idx_raw, const float*
               q_idx_raw + static_cast<std::size_t>(t) * q_tok_stride, idx_q_norm, idx_k_norm, idx_k_cache, rms_eps,
               rope_theta, rotary_dim, idx_heads, idx_dim, compress_ratio, pos_t, eff_rope_pos_0 + t, nullptr, n_blocks,
               block_scores_scratch);
-          qsa_select_top_k_kernel<<<1, 256, 0, stream>>>(
-              block_scores_scratch, n_blocks, compress_ratio, pos_t, sparse_width,
-              selected_positions_out + static_cast<std::size_t>(t) * sel_stride);
+          if (use_policy) {
+            qsa_select_policy_kernel<<<1, 256, 0, stream>>>(
+                block_scores_scratch, n_blocks, compress_ratio, pos_t, top_k_budget, sparse_width, sink_tokens,
+                local_tokens, selected_positions_out + static_cast<std::size_t>(t) * sel_stride);
+          } else {
+            qsa_select_top_k_kernel<<<1, 256, 0, stream>>>(
+                block_scores_scratch, n_blocks, compress_ratio, pos_t, sparse_width,
+                selected_positions_out + static_cast<std::size_t>(t) * sel_stride);
+          }
         }
       }
     }
@@ -3824,6 +4375,18 @@ void fp8_linear_f32_cuda(const std::uint8_t* w_e4m3, float weight_scale, const f
   CUDA_CHECK(cudaGetLastError());
 }
 
+void fp8_block_linear_f32_cuda(const std::uint8_t* w_e4m3, const float* scale_inv, const float* x, float* y, int m,
+                               int out_features, int in_features, int block_n, int block_k, cudaStream_t stream) {
+  if (m <= 0 || out_features <= 0 || in_features <= 0) return;
+  if (block_n <= 0 || block_k <= 0) {
+    throw std::invalid_argument("fp8_block_linear_f32_cuda: block_n and block_k must be positive");
+  }
+  const dim3 grid((out_features + 3) / 4, m);
+  fp8_block_linear_kernel<<<grid, 128, 0, stream>>>(w_e4m3, scale_inv, x, y, m, out_features, in_features, block_n,
+                                                    block_k);
+  CUDA_CHECK(cudaGetLastError());
+}
+
 void fp8_linear_pair_f32_cuda(const std::uint8_t* w_a, float scale_a, int out_a, const std::uint8_t* w_b, float scale_b,
                               int out_b, const float* x, float* y_a, float* y_b, int m, int in_features,
                               cudaStream_t stream) {
@@ -3928,6 +4491,128 @@ void qwen4exp_f32_to_fp16_cuda(const float* src, __half* dst, std::size_t n, cud
   if (n == 0) return;
   const unsigned int blocks = static_cast<unsigned int>((n + 255u) / 256u);
   f32_to_16_kernel<true><<<blocks, 256, 0, stream>>>(src, reinterpret_cast<std::uint16_t*>(dst), n);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+template <bool kToFp16>
+__global__ void dequant_fp8_block_to_16_vec4_kernel(
+    const std::uint32_t* __restrict__ w4, const float* __restrict__ scale_inv,
+    int out_f, int in_f4, int block_n, int block_k4, int scale_cols, uint2* __restrict__ out4) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f4);
+  if (idx >= total) return;
+  const int row = static_cast<int>(idx / static_cast<std::size_t>(in_f4));
+  const int col4 = static_cast<int>(idx - static_cast<std::size_t>(row) * static_cast<std::size_t>(in_f4));
+  const float s = scale_inv[static_cast<std::size_t>(row / block_n) * static_cast<std::size_t>(scale_cols) +
+                            static_cast<std::size_t>(col4 / block_k4)];
+  const std::uint32_t p = w4[idx];
+  const float f0 = dev_decode_e4m3fn(static_cast<std::uint8_t>(p & 0xffu)) * s;
+  const float f1 = dev_decode_e4m3fn(static_cast<std::uint8_t>((p >> 8) & 0xffu)) * s;
+  const float f2 = dev_decode_e4m3fn(static_cast<std::uint8_t>((p >> 16) & 0xffu)) * s;
+  const float f3 = dev_decode_e4m3fn(static_cast<std::uint8_t>((p >> 24) & 0xffu)) * s;
+  uint2 q;
+  if constexpr (kToFp16) {
+    const __half2 h01 = __floats2half2_rn(f0, f1);
+    const __half2 h23 = __floats2half2_rn(f2, f3);
+    q.x = *reinterpret_cast<const std::uint32_t*>(&h01);
+    q.y = *reinterpret_cast<const std::uint32_t*>(&h23);
+  } else {
+    const __nv_bfloat16 b0 = __float2bfloat16_rn(f0);
+    const __nv_bfloat16 b1 = __float2bfloat16_rn(f1);
+    const __nv_bfloat16 b2 = __float2bfloat16_rn(f2);
+    const __nv_bfloat16 b3 = __float2bfloat16_rn(f3);
+    const std::uint16_t u0 = *reinterpret_cast<const std::uint16_t*>(&b0);
+    const std::uint16_t u1 = *reinterpret_cast<const std::uint16_t*>(&b1);
+    const std::uint16_t u2 = *reinterpret_cast<const std::uint16_t*>(&b2);
+    const std::uint16_t u3 = *reinterpret_cast<const std::uint16_t*>(&b3);
+    q.x = static_cast<std::uint32_t>(u0) | (static_cast<std::uint32_t>(u1) << 16);
+    q.y = static_cast<std::uint32_t>(u2) | (static_cast<std::uint32_t>(u3) << 16);
+  }
+  out4[idx] = q;
+}
+
+template <bool kToFp16>
+__global__ void dequant_fp8_block_to_16_scalar_kernel(
+    const std::uint8_t* __restrict__ w, const float* __restrict__ scale_inv,
+    int out_f, int in_f, int block_n, int block_k, int scale_cols, std::uint16_t* __restrict__ out16) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t total = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f);
+  if (idx >= total) return;
+  const int row = static_cast<int>(idx / static_cast<std::size_t>(in_f));
+  const int col = static_cast<int>(idx - static_cast<std::size_t>(row) * static_cast<std::size_t>(in_f));
+  const float s = scale_inv[static_cast<std::size_t>(row / block_n) * static_cast<std::size_t>(scale_cols) +
+                            static_cast<std::size_t>(col / block_k)];
+  const float v = dev_decode_e4m3fn(w[idx]) * s;
+  if constexpr (kToFp16) {
+    const __half h = __float2half_rn(v);
+    out16[idx] = *reinterpret_cast<const std::uint16_t*>(&h);
+  } else {
+    const __nv_bfloat16 b = __float2bfloat16_rn(v);
+    out16[idx] = *reinterpret_cast<const std::uint16_t*>(&b);
+  }
+}
+
+void qwen4exp_dequant_fp8_block_to_fp16_cuda(const std::uint8_t* w_e4m3, const float* scale_inv, int out_f, int in_f,
+                                             int block_n, int block_k, __half* out_fp16, cudaStream_t stream) {
+  if (out_f <= 0 || in_f <= 0) return;
+  const int scale_cols = (in_f + block_k - 1) / block_k;
+  const bool vec4_ok = ((in_f & 3) == 0) && ((block_k & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(w_e4m3) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(out_fp16) & 7u) == 0u);
+  if (vec4_ok) {
+    const int in_f4 = in_f >> 2;
+    const std::size_t n4 = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f4);
+    const unsigned int blocks = static_cast<unsigned int>((n4 + 255u) / 256u);
+    dequant_fp8_block_to_16_vec4_kernel<true><<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const std::uint32_t*>(w_e4m3), scale_inv, out_f, in_f4, block_n, block_k >> 2, scale_cols,
+        reinterpret_cast<uint2*>(out_fp16));
+  } else {
+    const std::size_t n = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f);
+    const unsigned int blocks = static_cast<unsigned int>((n + 255u) / 256u);
+    dequant_fp8_block_to_16_scalar_kernel<true><<<blocks, 256, 0, stream>>>(
+        w_e4m3, scale_inv, out_f, in_f, block_n, block_k, scale_cols, reinterpret_cast<std::uint16_t*>(out_fp16));
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void qwen4exp_dequant_fp8_block_to_bf16_cuda(const std::uint8_t* w_e4m3, const float* scale_inv, int out_f, int in_f,
+                                             int block_n, int block_k, __nv_bfloat16* out_bf16, cudaStream_t stream) {
+  if (out_f <= 0 || in_f <= 0) return;
+  const int scale_cols = (in_f + block_k - 1) / block_k;
+  const bool vec4_ok = ((in_f & 3) == 0) && ((block_k & 3) == 0) &&
+                       ((reinterpret_cast<std::uintptr_t>(w_e4m3) & 3u) == 0u) &&
+                       ((reinterpret_cast<std::uintptr_t>(out_bf16) & 7u) == 0u);
+  if (vec4_ok) {
+    const int in_f4 = in_f >> 2;
+    const std::size_t n4 = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f4);
+    const unsigned int blocks = static_cast<unsigned int>((n4 + 255u) / 256u);
+    dequant_fp8_block_to_16_vec4_kernel<false><<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const std::uint32_t*>(w_e4m3), scale_inv, out_f, in_f4, block_n, block_k >> 2, scale_cols,
+        reinterpret_cast<uint2*>(out_bf16));
+  } else {
+    const std::size_t n = static_cast<std::size_t>(out_f) * static_cast<std::size_t>(in_f);
+    const unsigned int blocks = static_cast<unsigned int>((n + 255u) / 256u);
+    dequant_fp8_block_to_16_scalar_kernel<false><<<blocks, 256, 0, stream>>>(
+        w_e4m3, scale_inv, out_f, in_f, block_n, block_k, scale_cols, reinterpret_cast<std::uint16_t*>(out_bf16));
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void bf16_to_fp16_kernel(const std::uint16_t* __restrict__ src, std::uint16_t* __restrict__ dst,
+                                    std::size_t n) {
+  const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= n) return;
+  const std::uint32_t bits = static_cast<std::uint32_t>(src[idx]) << 16;
+  const float f = __uint_as_float(bits);
+  const __half h = __float2half_rn(f);
+  dst[idx] = *reinterpret_cast<const std::uint16_t*>(&h);
+}
+
+void qwen4exp_bf16_to_fp16_cuda(const __nv_bfloat16* src, __half* dst, std::size_t n, cudaStream_t stream) {
+  if (n == 0) return;
+  const unsigned int blocks = static_cast<unsigned int>((n + 255u) / 256u);
+  bf16_to_fp16_kernel<<<blocks, 256, 0, stream>>>(
+      reinterpret_cast<const std::uint16_t*>(src), reinterpret_cast<std::uint16_t*>(dst), n);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -4236,7 +4921,7 @@ void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, c
                                   const float* ssm_a_neg, const float* ssm_norm_weight, float rms_eps, int m,
                                   int conv_kernel, int num_k_heads, int num_v_heads, int head_dim, float* conv_state,
                                   float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream,
-                                  bool use_conv_ring) {
+                                  bool use_conv_ring, bool repeat_interleave) {
   if (m <= 0) return;
   const int k_dim_total = num_k_heads * head_dim;
   const int v_dim_total = num_v_heads * head_dim;
@@ -4249,8 +4934,8 @@ void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, c
     gdn_conv1d_silu_prefill_kernel<<<(conv_dim + 255) / 256, 256, 0, stream>>>(qkv_mixed, ssm_conv_weight, conv_state,
                                                                                conv_tmp, m, conv_dim, conv_kernel);
   }
-  gdn_l2_norm_heads_prefill_kernel<<<dim3(2 * num_k_heads, m), 256, 0, stream>>>(conv_tmp, m, conv_dim, 2 * num_k_heads,
-                                                                                 head_dim, rms_eps);
+  gdn_l2_norm_heads_prefill_kernel<<<dim3(2 * num_k_heads, m), 256, 0, stream>>>(
+      conv_tmp, m, conv_dim, 2 * num_k_heads, head_dim, rms_eps, repeat_interleave);
 
   const int threads = (head_dim <= 128) ? 128 : select_block_threads(head_dim);
   const std::size_t vec_smem = static_cast<std::size_t>(3 * head_dim) * sizeof(float);
@@ -4302,11 +4987,11 @@ void gdn_prefill_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, c
   if (use_smem) {
     gdn_delta_sigmoid_prefill_kernel<true><<<num_v_heads, threads, total_dyn_smem, stream>>>(
         conv_tmp, z_vdim, alpha_vheads, beta_raw_vheads, ssm_dt_bias, ssm_a_neg, ssm_norm_weight, rms_eps, m,
-        num_k_heads, num_v_heads, head_dim, recurrent_state, out_vdim);
+        num_k_heads, num_v_heads, head_dim, recurrent_state, out_vdim, repeat_interleave);
   } else {
     gdn_delta_sigmoid_prefill_kernel<false><<<num_v_heads, threads, vec_smem, stream>>>(
         conv_tmp, z_vdim, alpha_vheads, beta_raw_vheads, ssm_dt_bias, ssm_a_neg, ssm_norm_weight, rms_eps, m,
-        num_k_heads, num_v_heads, head_dim, recurrent_state, out_vdim);
+        num_k_heads, num_v_heads, head_dim, recurrent_state, out_vdim, repeat_interleave);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -4315,10 +5000,11 @@ void gdn_step_sigmoid_f32_cuda(const float* qkv_mixed, const float* z_vdim, cons
                                const float* beta_raw_vheads, const float* ssm_conv_weight, const float* ssm_dt_bias,
                                const float* ssm_a_neg, const float* ssm_norm_weight, float rms_eps, int conv_kernel,
                                int num_k_heads, int num_v_heads, int head_dim, float* conv_state,
-                               float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream) {
+                               float* recurrent_state, float* conv_tmp, float* out_vdim, cudaStream_t stream,
+                               bool repeat_interleave) {
   gdn_prefill_sigmoid_f32_cuda(qkv_mixed, z_vdim, alpha_vheads, beta_raw_vheads, ssm_conv_weight, ssm_dt_bias,
                                ssm_a_neg, ssm_norm_weight, rms_eps, 1, conv_kernel, num_k_heads, num_v_heads, head_dim,
-                               conv_state, recurrent_state, conv_tmp, out_vdim, stream);
+                               conv_state, recurrent_state, conv_tmp, out_vdim, stream, false, repeat_interleave);
 }
 
 void qsa_select_top_k_positions_cuda(const float* block_scores, int n_blocks, int compress_ratio, int pos, int width,
@@ -4413,12 +5099,14 @@ void qsa_indexer_pooled_prefill_select_f32_cuda(const float* q_idx_raw, const fl
                                                 float* idx_k_pooled_cache, int* pooled_valid_blocks_inout,
                                                 float* block_scores_scratch, std::int32_t* selected_positions_out,
                                                 int sel_stride, cudaStream_t stream, std::int64_t rope_pos_offset,
-                                                float* qsa_work_scratch, std::size_t qsa_work_floats) {
+                                                float* qsa_work_scratch, std::size_t qsa_work_floats,
+                                                bool exact_tail_only, int sink_tokens, int local_tokens) {
   qsa_indexer_pooled_prefill_select_impl<float>(q_idx_raw, k_idx_raw, idx_q_norm, idx_k_norm, rms_eps, rope_theta,
                                                 rotary_dim, idx_heads, idx_dim, compress_ratio, top_k_budget, m,
                                                 pos_offset, idx_k_cache, idx_k_pooled_cache, pooled_valid_blocks_inout,
                                                 block_scores_scratch, selected_positions_out, sel_stride, stream,
-                                                rope_pos_offset, nullptr, qsa_work_scratch, qsa_work_floats);
+                                                rope_pos_offset, nullptr, qsa_work_scratch, qsa_work_floats,
+                                                exact_tail_only, sink_tokens, local_tokens);
 }
 
 void qsa_indexer_pooled_prefill_select_bf16_cuda(const float* q_idx_raw, const float* k_idx_raw,
@@ -4430,12 +5118,13 @@ void qsa_indexer_pooled_prefill_select_bf16_cuda(const float* q_idx_raw, const f
                                                  std::int32_t* selected_positions_out, int sel_stride,
                                                  cudaStream_t stream, std::int64_t rope_pos_offset,
                                                  const std::int64_t* slot_rope_pos_dev, float* qsa_work_scratch,
-                                                 std::size_t qsa_work_floats) {
+                                                 std::size_t qsa_work_floats, bool exact_tail_only, int sink_tokens,
+                                                 int local_tokens) {
   qsa_indexer_pooled_prefill_select_impl<__nv_bfloat16>(
       q_idx_raw, k_idx_raw, idx_q_norm, idx_k_norm, rms_eps, rope_theta, rotary_dim, idx_heads, idx_dim, compress_ratio,
       top_k_budget, m, pos_offset, idx_k_cache, idx_k_pooled_cache, pooled_valid_blocks_inout, block_scores_scratch,
       selected_positions_out, sel_stride, stream, rope_pos_offset, slot_rope_pos_dev, qsa_work_scratch,
-      qsa_work_floats);
+      qsa_work_floats, exact_tail_only, sink_tokens, local_tokens);
 }
 
 void full_attn_qsa_prefill_f32_cuda(const float* q_with_gate, const float* k_raw, const float* v_raw,
@@ -4976,6 +5665,68 @@ void moe_weighted_reduce_topk_f32_cuda(const std::int32_t* expert_ids, const flo
   if (m <= 0 || top_k <= 0 || hidden <= 0) return;
   moe_weighted_reduce_topk_kernel<<<dim3((hidden + 255) / 256, m), 256, 0, stream>>>(
       expert_ids, expert_weights, down_out, out, m, top_k, expert_count, hidden);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_block_moe_gate_up_swiglu_topk_batched_f32_cuda(
+    const std::uint8_t* gate_w, const float* gate_scales, std::size_t gate_w_stride, std::size_t gate_scale_elems,
+    const std::uint8_t* up_w, const float* up_scales, std::size_t up_w_stride, std::size_t up_scale_elems,
+    const std::int32_t* expert_ids, const float* x, float* act_out, int m, int top_k, int expert_count, int ff_e,
+    int hidden, int block_n, int block_k, cudaStream_t stream) {
+  if (m <= 0 || top_k <= 0 || ff_e <= 0 || hidden <= 0) return;
+  if (block_n <= 0 || block_k <= 0) {
+    throw std::invalid_argument("fp8_block_moe_gate_up_swiglu_topk_batched_f32_cuda: invalid block size");
+  }
+  const dim3 grid((ff_e + 3) / 4, top_k, m);
+  fp8_block_moe_gate_up_swiglu_topk_kernel<<<grid, 128, 0, stream>>>(
+      gate_w, gate_scales, gate_w_stride, gate_scale_elems, up_w, up_scales, up_w_stride, up_scale_elems, expert_ids, x,
+      act_out, m, top_k, expert_count, ff_e, hidden, block_n, block_k);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_block_moe_down_reduce_topk_batched_f32_cuda(
+    const std::uint8_t* down_w, const float* down_scales, std::size_t down_w_stride, std::size_t down_scale_elems,
+    const std::int32_t* expert_ids, const float* expert_weights, const float* act_in, float* out, int m, int top_k,
+    int expert_count, int hidden, int ff_e, int block_n, int block_k, cudaStream_t stream) {
+  if (m <= 0 || top_k <= 0 || hidden <= 0 || ff_e <= 0) return;
+  if (block_n <= 0 || block_k <= 0) {
+    throw std::invalid_argument("fp8_block_moe_down_reduce_topk_batched_f32_cuda: invalid block size");
+  }
+  const dim3 grid((hidden + 3) / 4, m);
+  fp8_block_moe_down_reduce_topk_kernel<<<grid, 128, 0, stream>>>(
+      down_w, down_scales, down_w_stride, down_scale_elems, expert_ids, expert_weights, act_in, out, m, top_k,
+      expert_count, hidden, ff_e, block_n, block_k);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_block_moe_gate_up_swiglu_grouped_f32_cuda(
+    const std::uint8_t* gate_w, const float* gate_scales, std::size_t gate_w_stride, std::size_t gate_scale_elems,
+    const std::uint8_t* up_w, const float* up_scales, std::size_t up_w_stride, std::size_t up_scale_elems,
+    const std::int32_t* expert_offsets, const std::int32_t* sorted_tk, const float* x, float* act_out, int top_k,
+    int expert_count, int ff_e, int hidden, int block_n, int block_k, cudaStream_t stream) {
+  if (top_k <= 0 || expert_count <= 0 || ff_e <= 0 || hidden <= 0) return;
+  if (block_n <= 0 || block_k <= 0) {
+    throw std::invalid_argument("fp8_block_moe_gate_up_swiglu_grouped_f32_cuda: invalid block size");
+  }
+  const dim3 grid((ff_e + 3) / 4, expert_count);
+  fp8_block_moe_gate_up_swiglu_grouped_kernel<<<grid, 128, 0, stream>>>(
+      gate_w, gate_scales, gate_w_stride, gate_scale_elems, up_w, up_scales, up_w_stride, up_scale_elems,
+      expert_offsets, sorted_tk, x, act_out, top_k, expert_count, ff_e, hidden, block_n, block_k);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void fp8_block_moe_down_grouped_f32_cuda(
+    const std::uint8_t* down_w, const float* down_scales, std::size_t down_w_stride, std::size_t down_scale_elems,
+    const std::int32_t* expert_offsets, const std::int32_t* sorted_tk, const float* act_in, float* down_out,
+    int expert_count, int hidden, int ff_e, int block_n, int block_k, cudaStream_t stream) {
+  if (expert_count <= 0 || hidden <= 0 || ff_e <= 0) return;
+  if (block_n <= 0 || block_k <= 0) {
+    throw std::invalid_argument("fp8_block_moe_down_grouped_f32_cuda: invalid block size");
+  }
+  const dim3 grid((hidden + 3) / 4, expert_count);
+  fp8_block_moe_down_grouped_kernel<<<grid, 128, 0, stream>>>(
+      down_w, down_scales, down_w_stride, down_scale_elems, expert_offsets, sorted_tk, act_in, down_out, expert_count,
+      hidden, ff_e, block_n, block_k);
   CUDA_CHECK(cudaGetLastError());
 }
 

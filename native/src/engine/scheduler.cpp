@@ -40,7 +40,7 @@ std::string type_name(const std::exception& e) {
 
 Job::Job(std::vector<int32_t> prompt_ids_, int max_new_tokens_, model::Sampling sampling_,
          std::vector<model::PromptImage> images_, int root_prefix_tokens_, std::string cache_namespace_,
-         bool bypass_prefix_cache_, int pre_think_prefix_tokens_)
+         bool bypass_prefix_cache_, int pre_think_prefix_tokens_, std::optional<QsaWidenJobConfig> qsa_widen_)
     : id("chatcmpl-" + random_hex32()),
       prompt_ids(std::move(prompt_ids_)),
       images(std::move(images_)),
@@ -50,6 +50,7 @@ Job::Job(std::vector<int32_t> prompt_ids_, int max_new_tokens_, model::Sampling 
       bypass_prefix_cache(bypass_prefix_cache_),
       max_new_tokens(max_new_tokens_),
       sampling(sampling_),
+      qsa_widen(std::move(qsa_widen_)),
       t_submit(Clock::now()) {}
 
 std::optional<Clock::time_point> Job::t_start() const {
@@ -66,6 +67,16 @@ std::optional<model::GenerateStats> Job::wait_prefill_stats() const {
   std::unique_lock lock(mutex_);
   cv_.wait(lock, [&] { return prefill_stats_.has_value() || finished_ || failure_.has_value(); });
   return prefill_stats_;
+}
+
+std::optional<QsaWidenAuditTrace> Job::qsa_widen_trace() const {
+  std::lock_guard lock(mutex_);
+  return qsa_widen_trace_;
+}
+
+void Job::set_qsa_widen_trace(QsaWidenAuditTrace trace) {
+  std::lock_guard lock(mutex_);
+  qsa_widen_trace_ = std::move(trace);
 }
 
 JobBatch Job::take(Clock::duration timeout) {
@@ -734,12 +745,26 @@ void Scheduler::run(Job& job) {
     return more;
   };
   try {
-    const auto on_prefill = [&](const model::GenerateStats& pst) { job.set_prefill_stats(pst); };
-    const model::GenerateStats st = generator_.generate(
-        model::Prompt{job.prompt_ids, job.images, job.root_prefix_tokens, job.cache_namespace,
-                      job.bypass_prefix_cache, job.pre_think_prefix_tokens},
-        job.max_new_tokens, job.sampling, stop_list_, on_tokens, on_prefill);
-    job.set_prefill_stats(st);
+    const model::Prompt prompt{job.prompt_ids, job.images, job.root_prefix_tokens, job.cache_namespace,
+                               job.bypass_prefix_cache, job.pre_think_prefix_tokens};
+    model::GenerateStats st;
+    if (job.qsa_widen.has_value()) {
+      std::vector<int32_t> final_tokens;
+      QsaWidenAuditTrace trace = generator_.generate_with_qsa_widen(
+          prompt, job.max_new_tokens, job.sampling, stop_list_, job.qsa_widen->is_verifiable,
+          job.qsa_widen->detokenize_fn, job.qsa_widen->verifier_fn,
+          job.qsa_widen->schedule_override ? &*job.qsa_widen->schedule_override : nullptr,
+          &final_tokens, &st);
+      job.set_qsa_widen_trace(std::move(trace));
+      job.set_prefill_stats(st);
+      if (!final_tokens.empty()) {
+        (void)on_tokens(final_tokens);
+      }
+    } else {
+      const auto on_prefill = [&](const model::GenerateStats& pst) { job.set_prefill_stats(pst); };
+      st = generator_.generate(prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, on_prefill);
+      job.set_prefill_stats(st);
+    }
     // prefix reuse of the prompt: the path, the tokens reused and recomputed, restored bytes, prefill time
     const int recomputed = std::max(0, st.prompt_tokens - std::clamp(st.reused_tokens, 0, st.prompt_tokens));
     const std::string restored_str =

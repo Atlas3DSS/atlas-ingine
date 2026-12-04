@@ -221,10 +221,113 @@ std::string Qwen4ExpConfig::canonical_fingerprint() const {
      << ";moe=" << expert_count << "x" << expert_used_count << ":" << expert_ffn_length << "+"
      << shared_expert_ffn_length << ";ple=" << ple_layers.size() << ":" << ple_ngram_size << "x" << ple_heads_per_ngram
      << "x" << ple_head_dim;
+  if (gdn_repeat_interleave) {
+    os << ";gdn_ri=1";
+  }
+  if (qsa_exact_tail_only) {
+    os << ";qsa_tail=1";
+  }
   if (has_loop_window() || loop_passes != 1) {
     os << ";loop=" << loop_start_layer << ".." << loop_end_layer << "x" << loop_passes;
   }
   return os.str();
+}
+
+Qwen4ExpConfig Qwen4ExpConfig::qwen4_35b_a3b_profile() {
+  Qwen4ExpConfig c;
+  c.architecture = "qwen4exp";
+  c.model_name = "Qwen4-35B-A3B-FP8";
+  c.vocab_size = 248320;
+  c.hidden_size = 2048;
+  c.num_hidden_layers = 40;
+  c.max_position_embeddings = 1048576;
+  c.rms_norm_eps = 1e-6f;
+
+  c.hc_mult = 4;
+  c.hc_low_rank = 256;
+
+  c.full_attention_interval = 4;
+  c.num_attention_heads = 16;
+  c.num_key_value_heads = 2;
+  c.head_dim = 256;
+  c.rope_theta = 10000000.0f;
+  c.rotary_dim = 64;
+  c.rope_sections = {11, 11, 10, 0};
+
+  c.indexer_head_count = 4;
+  c.indexer_key_length = 128;
+  c.indexer_top_k = 2048;
+  c.compress_ratios.assign(40, 0);
+  c.layer_types.resize(40, Qwen4ExpLayerKind::LinearAttention);
+  for (int i = 0; i < 40; ++i) {
+    if ((i + 1) % 4 == 0) {
+      c.layer_types[static_cast<std::size_t>(i)] = Qwen4ExpLayerKind::FullAttention;
+      c.compress_ratios[static_cast<std::size_t>(i)] = 4;
+    }
+  }
+
+  c.ssm_conv_kernel = 4;
+  c.ssm_state_size = 128;
+  c.ssm_group_count = 16;
+  c.ssm_time_step_rank = 32;
+  c.ssm_inner_size = 4096;
+  c.gdn_repeat_interleave = true;
+  c.qsa_exact_tail_only = true;
+
+  c.expert_count = 256;
+  c.expert_used_count = 8;
+  c.expert_ffn_length = 512;
+  c.shared_expert_ffn_length = 512;
+  c.expert_weights_scale = 1.0f;
+
+  // HF ple_layer_ids=[2] is 1-indexed -> 0-indexed layer 1.
+  c.ple_layers = {1};
+  c.ple_ngram_size = 3;
+  c.ple_heads_per_ngram = 8;
+  c.ple_conv_kernel = 4;
+  c.ple_head_dim = 128;
+  c.ple_eos_token_id = 248044;
+  c.ple_image_token_id = 248056;
+
+  // Deterministic splitmix64 multipliers and prime head vocabularies matching Qwen4MoeTextNGramEmbedding.
+  auto splitmix64 = [](std::uint64_t v) noexcept -> std::uint64_t {
+    v += 0x9E3779B97F4A7C15ull;
+    v = (v ^ (v >> 30)) * 0xBF58476D1CE4E5B9ull;
+    v = (v ^ (v >> 27)) * 0x94D049BB133111EBull;
+    return v ^ (v >> 31);
+  };
+  constexpr std::uint64_t kMaxLong = (1ull << 63) - 1ull;
+  const std::uint64_t mult_max = kMaxLong / static_cast<std::uint64_t>(c.vocab_size);
+  const std::uint64_t half_bound = std::max<std::uint64_t>(1ull, mult_max / 2ull);
+  constexpr std::uint64_t kDefaultSeed = 1234ull;
+  c.ple_layer_multipliers.resize(static_cast<std::size_t>(c.ple_ngram_size));
+  for (int idx = 0; idx < c.ple_ngram_size; ++idx) {
+    const std::uint64_t val = kDefaultSeed + 0x9E3779B97F4A7C15ull * static_cast<std::uint64_t>(idx + 1);
+    c.ple_layer_multipliers[static_cast<std::size_t>(idx)] = 2ull * (splitmix64(val) % half_bound) + 1ull;
+  }
+  auto is_prime = [](std::uint64_t n) noexcept -> bool {
+    if (n < 2ull) return false;
+    if ((n & 1ull) == 0ull) return n == 2ull;
+    for (std::uint64_t d = 3ull; d * d <= n; d += 2ull) {
+      if ((n % d) == 0ull) return false;
+    }
+    return true;
+  };
+  const int n_ple_heads = c.ple_n_heads();
+  c.ple_head_vocab_sizes.reserve(static_cast<std::size_t>(n_ple_heads));
+  c.ple_head_offsets.reserve(static_cast<std::size_t>(n_ple_heads));
+  std::uint64_t cur_prime = 10000000ull - 1ull;
+  std::uint64_t cur_offset = 0ull;
+  for (int h = 0; h < n_ple_heads; ++h) {
+    ++cur_prime;
+    while (!is_prime(cur_prime)) ++cur_prime;
+    c.ple_head_vocab_sizes.push_back(cur_prime);
+    c.ple_head_offsets.push_back(cur_offset);
+    cur_offset += cur_prime;
+  }
+
+  c.finalize_and_validate();
+  return c;
 }
 
 std::vector<Qwen4ExpVisitStep> Qwen4ExpConfig::visit_schedule() const {
@@ -545,8 +648,8 @@ std::size_t qwen4exp_ple_cache_set(std::uint64_t row_idx, std::size_t num_sets) 
   }
   x *= 0xc4ceb9fe1a85ec53ULL;
   x ^= x >> 33;
-  return static_cast<std::size_t>(
-      (static_cast<unsigned __int128>(x) * static_cast<unsigned __int128>(num_sets)) >> 64);
+  __extension__ using u128 = unsigned __int128;
+  return static_cast<std::size_t>((static_cast<u128>(x) * static_cast<u128>(num_sets)) >> 64);
 }
 
 }  // namespace ingine::backends::qwen4exp

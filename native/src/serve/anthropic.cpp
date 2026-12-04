@@ -358,7 +358,7 @@ ChatRequest parse_anthropic_request(const Json& body, const text::ChatFormat& fm
     openai["stop"] = *stops;
   }
 
-  for (const char* key : {"temperature", "top_p", "top_k", "stream", "persona", "seed"}) {
+  for (const char* key : {"temperature", "top_p", "top_k", "stream", "persona", "seed", "qsa_widen"}) {
     if (auto it = body.find(key); it != body.end() && !it->is_null()) openai[key] = *it;
   }
 

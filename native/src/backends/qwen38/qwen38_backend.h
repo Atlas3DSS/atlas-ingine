@@ -40,6 +40,12 @@ struct Qwen38RuntimeDispatchPlan {
   std::uint64_t thermal_host_ram_cap_bytes = 64ull << 30;
   std::string kv_cache_mode = "dense_bf16";
   std::string revision = "482ca0f";
+  std::filesystem::path qsa_sidecar;
+  int qsa_top_k = ingine::kQsaDefaultTopKTokens;
+  int qsa_block_size = 0;
+  int qsa_sink_tokens = ingine::kQsaDefaultSinkTokens;
+  int qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
+  std::string qsa_widen_schedule;
 };
 
 // Returns true iff Phase 2 Thermal KV streaming mode should be active for (config, options).
