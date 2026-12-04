@@ -4,7 +4,7 @@
 
 ---
 
-## Qwen4-35B-A3B: Zero-Cleaved Consumer Quants, Verified Ledger & Information-Theoretic Verification
+## Qwen4-35B-A3B: Zero-Cleaved Consumer Quants, Verified Ledger & IT Verification
 
 > Only add a check when the mistakes it prevents cost more than the check itself, the good answers it throws away, and the energy spent running it. Shared blind spots cap out fast—pair cheap independent filters with real external ground truth, then stop before burnout.
 
