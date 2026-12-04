@@ -99,6 +99,20 @@ int main() {
                     name, g_len, z2.tokens == z.tokens ? 1 : 0, z2.tokens == x.tokens ? 1 : 0,
                     d_z2z, d_z2x, to_string(z2.stats.reuse), z2.stats.reused_tokens,
                     z2.stats.spec_rounds, z2.stats.spec_accepted);
+        auto dump_window = [](const char* label, const std::vector<std::int32_t>& v, std::size_t at) {
+          const std::size_t lo = at > 0 ? at - 1 : 0;
+          const std::size_t hi = std::min(v.size(), at + 3);
+          std::printf("    %s[%zu..%zu):", label, lo, hi);
+          for (std::size_t i = lo; i < hi; ++i) std::printf(" %d", v[i]);
+          std::printf("\n");
+        };
+        dump_window("x", x.tokens, first);
+        dump_window("z", z.tokens, first);
+        dump_window("z2", z2.tokens, first);
+        if (d_z2z < n2z && d_z2z != first) {
+          dump_window("z@z2", z.tokens, d_z2z);
+          dump_window("z2@z2", z2.tokens, d_z2z);
+        }
       }
       ok &= good;
     }

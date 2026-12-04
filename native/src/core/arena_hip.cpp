@@ -287,8 +287,16 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
       free_hugepage_anon(m);
     }
   }
+  // Request coherent fine-grain pinned memory (sets CL_MEM_SVM_ATOMICS in ROCm/clr ihipHostMalloc).
+  // Plain hipHostMallocPortable omits CL_MEM_SVM_ATOMICS on ROCm 7.2, making small staging buffers
+  // (e.g. Drafter::short_ids_host_, SpecLoop::record_host_/width_host_) coarse-grain GPU-L2-cacheable
+  // and vulnerable to stale shaderCopyBuffer H2D/D2H reads across HIP graph replays and events.
   void* ptr = nullptr;
-  const hipError_t err = hipHostMalloc(&ptr, size_bytes, hipHostMallocPortable);
+  hipError_t err = hipHostMalloc(&ptr, size_bytes, hipHostMallocPortable | hipHostMallocCoherent);
+  if (err != hipSuccess) {
+    (void)hipGetLastError();
+    err = hipHostMalloc(&ptr, size_bytes, hipHostMallocPortable);
+  }
   if (err != hipSuccess) throw std::runtime_error(hip_error_message("hipHostMalloc failed", err));
   data_ = ptr;
   size_ = size_bytes;
