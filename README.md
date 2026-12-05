@@ -1,34 +1,67 @@
 # Atlas-Ingine
 
-`atlas-ingine` is a local C++/CUDA inference server (`ingine-serve`) with OpenAI-compatible (`/v1/chat/completions`) and Anthropic Messages-compatible (`/v1/messages`) endpoints, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0. It runs on your own NVIDIA GPU (`6 GB` to `268.6 GiB`, Pascal through Blackwell) with no cloud service or per-token fees.
+`atlas-ingine` is a free Apache-2.0 local C++/CUDA AI inference server (`ingine-serve`) with OpenAI-compatible (`/v1/chat/completions`) and Anthropic Messages-compatible (`/v1/messages`) endpoints, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine). It serves repaired consumer `Qwen4-35B` GGUFs ([`Atlas3D/Qwen4-35B-A3B-GGUF`](https://huggingface.co/Atlas3D/Qwen4-35B-A3B-GGUF)) and other local models directly on `12–24 GB` NVIDIA GPUs (as well as cards from `6 GB` to `268.6 GiB`, Pascal through Blackwell) with zero cloud fees and zero wrappers.
+
+> Only add a check when the mistakes it prevents cost more than the check itself, the good answers it throws away, and the energy spent running it. Shared blind spots cap out fast—pair cheap independent filters with real external ground truth, then stop before burnout.
 
 ---
 
-## Qwen4-35B-A3B: Zero-Cleaved Consumer Quants, Verified Ledger & IT Verification
+## Why it matters
 
-> Only add a check when the mistakes it prevents cost more than the check itself, the good answers it throws away, and the energy spent running it. Shared blind spots cap out fast—pair cheap independent filters with real external ground truth, then stop before burnout.
+1. **Fits normal `12–24 GB` consumer GPUs:** Repaired `Qwen4-35B` GGUFs cut peak VRAM from `55.2 GiB` (`Stock FP8`) to `22.6 GiB` (`Atlas-Q4_K_M`, `24 GB` GPU, `-59%`) and `9.4–9.6 GiB` (`Atlas-Q3_K_M` / `Atlas-IQ3_M` with split host `PLE` and CPU expert offload, `-83%`, `12 GB` fit verified on `32 GB` V100 and capped `24 GB` GPU), keeping `256/256` experts intact and `0` `INT2` tensors.
+2. **Stops hallucinating even without search or tools:** On closed-book `AA-Omniscience` (`N=300`, no tools), stock `Qwen4-35B` hallucinates `98.5%` (Net `-72.7`), and asking it to double-check flips `87.5%` of right answers (Net `0.0`). `atlas-ingine` alone drops closed-book hallucination to `0.0%` (Net `+1.00`, `3/300` answered, `20/20` splits positive, mean `+0.62`). Attaching an external SQLite `Verified Ledger` (separate `N=60` tool arm) reaches `78.3%` exact accuracy (Net `+68.3`, `60/60` empty abstain).
+3. **Cuts live GPU electricity `37%–52%` while making answers more accurate:** Measured live on an `RTX 4090` (`19.8–36.3 Hz` NVML, `5.27 W` cold-idle subtracted, `0` lookahead), online early-stop (`B <= 32`) cuts total GPU Joules `37%–52%` across `Qwen3.5-4B` (`-38.1%`, Net `-14 -> +9` closed-book / `+27` with ledger), `DeepHermes-3-8B` (`-41.2%` closed-book / `-41.6%` with ledger, Net `-22 -> -8 / -2`, `-28%` raw wrong / `-91%` net deficit), and `Lyra-326M` (`-52.2%`, Net `-40 -> +3`).
+4. **Static n-gram tables become runtime-patchable without retraining (`Paged-PLE`):** Normally `Qwen4`'s `19.1 GiB` Per-Layer Embedding (`PLE`) word-lookup table is frozen at training time and sits in host RAM. Decoupling it onto a `256 MiB` disk LRU (measured on spinning HDD: `91 ms` p50 cold read, `0.04 ms` cached) reclaims `18.82 GiB` host RAM with `0` `uint16` diffs across `4/4` test probes and cached decode. Base weights stay locked (`0` mutations), while a `23 KB` live overlay patch (`Room-B`) shifts matching prompts (`0.027–0.050 nats`) with `0.0` KLD spillover on unrelated prompts and restores the original bit-exact when removed; swapping `"443" -> "8443"` inside the n-gram table had `0` effect due to the shared digit-trigram tail, so exact mutable facts route to the external SQLite `Verified Ledger` (`24/24` exact readback, `6/6` tamper attempts refused).
+
+![Stopping Hallucination on Qwen4-35B (AA-Omniscience Benchmark): closed-book N=300 cuts hallucination from 98.5% to 0.0% without tools, and separate N=60 external Verified Ledger tool arm reaches 78.3% exact accuracy](docs/media/hallucination_aa_omniscience.png)
+
+![Cutting GPU Electricity 37% to 52% While Making Answers More Accurate: live RTX 4090 19.8 to 36.3 Hz NVML cold-idle-subtracted GPU Joules and Net Correct across Qwen3.5-4B, DeepHermes-3-8B, and Lyra-326M](docs/media/gpu_energy_joules_repro.png)
+
+![What It Costs to Run: Qwen4-35B GPU VRAM 55.2 GiB to 9.4 GiB (-83%), RTX 4090 total net GPU energy savings 37% to 52%, and real MoleculeNet plus RadonPy wet-lab screening cost reductions 25% to 65%](docs/media/cost_efficiency_atlas_stack.png)
+
+*Scope: figures plot strictly separate cohorts—`AA-Omniscience` closed-book (`N=300`) vs. external `Verified Ledger` tool arm (`N=60`), live `RTX 4090` `19.8–36.3 Hz` NVML (`N=72` held-out), `10,107` retained (`14,878` raw) MoleculeNet and RadonPy wet-lab rows, and `12 GB` VRAM fits verified on `32 GB` V100 and capped `24 GB` GPUs. Verification is fail-closed on attested claims (`certifies_zero_unknowns = false`).*
+
+---
+
+## How to run and verify
+
+Download a repaired consumer `Qwen4-35B` pack (`Atlas-Q4_K_M` for `24 GB` GPUs; swap `"Atlas-Q4_K_M/*"` to `"Atlas-IQ3_M/*"` for `12 GB` cards) with `SHA256SUMS.txt` and the local verifier (`--include` repeated on every pattern):
+
+```sh
+# 1. Download trunk, split PLE, checksum manifest, and verification bundle
+hf download Atlas3D/Qwen4-35B-A3B-GGUF \
+  --include "SHA256SUMS.txt" \
+  --include "Atlas-Q4_K_M/*" \
+  --include "PLE/Qwen4-35B-A3B-PLE-IQ4_NL.gguf" \
+  --include "verification/**" \
+  --local-dir ~/models/Atlas-Qwen4-GGUF
+
+# 2. Verify SHA-256 checksums and zero-cleaved expert integrity locally
+cd ~/models/Atlas-Qwen4-GGUF && python3 verification/verify_local_gguf.py
+
+# 3. Serve GGUF or FP8 with Paged-PLE and Verified Ledger
+# Full launch flags and hardware recipes: docs/QWEN4_QUICKSTART.md
+```
+
+- **Launch recipes & hardware specs:** [`docs/QWEN4_QUICKSTART.md`](docs/QWEN4_QUICKSTART.md) · [`Atlas3D/Qwen4-35B-A3B-GGUF`](https://huggingface.co/Atlas3D/Qwen4-35B-A3B-GGUF)
+- **Pre-registered public falsification scoreboard:** [`Atlas3DSS/atlas-falsification-ledger`](https://github.com/Atlas3DSS/atlas-falsification-ledger)
+
+---
+
+### Technical & Agent Reference
+
+#### Qwen4-35B-A3B: Zero-Cleaved Consumer Quants, Verified Ledger & IT Verification
 
 - **Zero-cleaved consumer GGUFs ([`Atlas3D/Qwen4-35B-A3B-GGUF`](https://huggingface.co/Atlas3D/Qwen4-35B-A3B-GGUF), Apache-2.0).** Four trunks with `256/256` experts alive, `0` `INT2` tensors, `Q8_0`/`F32` sensitive-layer guardrails, split host-resident `PLE` (`0 B` VRAM), and live `MTP-Q8_0`: `Atlas-Q4_K_M` (`21.58 GiB`, PPL `4.143`, `22.64 GiB` VRAM @ `49K`, live `MTP` @ `23.53 GiB`), `Atlas-IQ4_XS` (`19.27 GiB`, PPL `4.133`), `Atlas-Q3_K_M` (`17.57 GiB`, `<= 12 GB` fit `9.43 GiB`), and `Atlas-IQ3_M` (`16.31 GiB`, `10/10` facts, `1,963.6 pp / 30.4 tg` @ `16K`, `<= 12 GB` fit `9.61 GiB`), shipped with a zero-trust `verification/` bundle (`SHA256SUMS.txt`, raw GPU logs, cross-platform `verify_local_gguf.py`).
 - **Full unquantized FP8 on consumer GPUs ([`docs/QWEN4_QUICKSTART.md`](docs/QWEN4_QUICKSTART.md)).** Serves the full `56.03 GiB` FP8 checkpoint (`256/256` experts via Mode B LRU + host `mmap` `PLE`) in flat `1.80 GiB` host RSS: `12/12` needles through `119K`, `11.47 GiB` process VRAM on a capped `24 GB` `RTX 3090` (`sm_86`), and an honest `90 tok/s` PCIe FP8 prefill vs. `1,964 tok/s` resident GGUF.
 - **Closed-book invariance vs. external Verified Ledger.** On `AA-Omniscience` (`N=300` closed-book, stock `-72.67` Net Score / `98.5%` hallucination), uniform cached-KV invariance (`B1`, `p > 0.5`) stays positive across `20/20` fold seeds (`+1.00`, mean `+0.62`), while verbal Devil's-Advocate self-critique fails via sycophancy (`71–100%` false-flips). Attaching an external SQLite `Verified Ledger` (`N=60` non-conflated tool arm) lifts Net Score to `+68.33` (`60/60` empty abstain, `6/6` tamper fail-closed; `91.7%` live grounded readout `+66.7 pp`; `32/32` silent `INT4` caught).
-- **Lossless Paged-`PLE`, online energy & zero-axiom Lean 4.** A `256 MiB` NVMe LRU reclaims `18.82 GiB` host RAM at `0` `uint16` drift (the `"443"`/`"8443"` digit-trigram boundary routes canonical mutable numbers to SQLite `Verified Ledger`); online `B <= 32` probing cuts live NVML energy `-38%` to `-52%`; `13,801` raw (`9,049` complete) MoleculeNet wet-lab rows confirm free Stage-0 cuts cost `-25%..-65%` vs. Direct (`4/4`) while paid multi-stage wins only with low cross-modality correlation (`FreeSolv -64.8%`) and Stage-2 cost `<= 12%` (`12/16` red cells at `>= 40%`); formalized in zero-axiom, zero-`Classical.choice` Lean 4.36.0 (`leanchecker` verified).
+- **Lossless Paged-`PLE`, online energy & zero-axiom Lean 4.** A `256 MiB` disk LRU (measured on spinning HDD: `91 ms` p50 cold read, `0.04 ms` cached) reclaims `18.82 GiB` host RAM at `0` `uint16` drift (the `"443"`/`"8443"` digit-trigram boundary routes canonical mutable numbers to SQLite `Verified Ledger`); online `B <= 32` probing cuts live NVML energy `-38%` to `-52%`; `13,801` raw (`9,049` complete) MoleculeNet wet-lab rows confirm free Stage-0 cuts cost `-25%..-65%` vs. Direct (`4/4`) while paid multi-stage wins only with low cross-modality correlation (`FreeSolv -64.8%`) and Stage-2 cost `<= 12%` (`12/16` red cells at `>= 40%`); formalized in zero-axiom, zero-`Classical.choice` Lean 4.36.0 (`leanchecker` verified).
 
 ![Master four-rung information-theoretic Pareto summary across Qwen4-35B-A3B consumer quants, closed-book invariance vs. external Verified Ledger, MoleculeNet multi-stage proofreading economics, and zero-axiom Lean 4 formalization](docs/media/master_four_rung_info_pareto.png)
 
 ![Qwen4-35B-A3B zero-cleaved consumer GGUF live GPU verification across Atlas-Q4_K_M, Atlas-IQ4_XS, Atlas-Q3_K_M, and Atlas-IQ3_M with split PLE, live MTP, VRAM budgets, and throughput](docs/media/qwen4_gguf_live_verification.png)
 
 *Scope: figures aggregate distinct cohorts—`AA-Omniscience` closed-book (`N=300`) vs. non-conflated external `Verified Ledger` tool arm (`N=60`), `9,049` complete (`13,801` raw) MoleculeNet wet-lab rows, and `12 GB` FP8 cap verification on a capped `24 GB` `RTX 3090` (`sm_86` ISA, wider bus than physical `RTX 3060`). Verification is strictly fail-closed on attested claims (`certifies_zero_unknowns = false`).*
-
-**Quick download & launch** ([all 4 GGUFs + verification bundle on Hugging Face](https://huggingface.co/Atlas3D/Qwen4-35B-A3B-GGUF) · [FP8 `ingine-serve` recipes & agent specs](docs/QWEN4_QUICKSTART.md)):
-
-```sh
-# 24 GB GPU flagship (swap "Atlas-Q4_K_M/*" -> "Atlas-IQ3_M/*" for 12 GB cards)
-hf download Atlas3D/Qwen4-35B-A3B-GGUF \
-  --include "Atlas-Q4_K_M/*" \
-  --include "PLE/Qwen4-35B-A3B-PLE-IQ4_NL.gguf" \
-  --include "verification/**" \
-  --local-dir ~/models/Atlas-Qwen4-GGUF
-```
 
 ---
 
