@@ -433,6 +433,12 @@ void test_live_ple_overlay_http_and_eviction(const std::filesystem::path& model_
     CHECK(st.at("ple_table_rows").get<std::uint64_t>() == 8214);
   }
 
+  // 1b. GET /v1/ple-overlay/export when inactive MUST return 404
+  {
+    auto r = cli.Get("/v1/ple-overlay/export");
+    CHECK(r && r->status == 404);
+  }
+
   // 2. Baseline logits for matching prompt & strictly disjoint untouched prompt
   const std::string p_match = "prefix XYZ target";
   const std::string p_heldout = "completely unrelated alpha beta";
@@ -441,14 +447,14 @@ void test_live_ple_overlay_http_and_eviction(const std::filesystem::path& model_
   const std::string base_match_sha = base_match.at("first_step_logits_sha256").get<std::string>();
   const std::string base_heldout_sha = base_heldout.at("first_step_logits_sha256").get<std::string>();
 
-  // 3. Install live Room-B donor overlay (trigram heads only for "XYZ" -> "QWK", scaled 4.0) + save to disk
+  // 3. Install live Room-B donor overlay (trigram heads only for "XYZ" -> "QWK", scaled 4.0) inline, then export binary
   const std::filesystem::path ovl_file = scratch_dir / "test_overlay.pleovl";
+  std::string exported_bin;
   std::string patched_match_sha;
   {
     const Json post_body = {
         {"edits",
          Json::array({Json{{"target_text", "XYZ"}, {"donor_text", "QWK"}, {"scale", 4.0}, {"heads", "trigram"}}})},
-        {"save_path", ovl_file.string()},
     };
     auto r = cli.Post("/v1/ple-overlay", post_body.dump(), "application/json");
     CHECK(r && r->status == 200);
@@ -456,10 +462,19 @@ void test_live_ple_overlay_http_and_eviction(const std::filesystem::path& model_
     CHECK(st.at("active").get<bool>() == true);
     CHECK(st.at("entry_count").get<std::uint64_t>() == 4);
     CHECK(st.at("base_ple_edits").get<std::uint64_t>() == 0);
+    const std::uint64_t expected_bytes = 24ull + 4ull * (8ull + 8ull * 4ull);
+    CHECK(st.at("serialized_bytes").get<std::uint64_t>() == expected_bytes);
+
+    auto rx = cli.Get("/v1/ple-overlay/export");
+    CHECK(rx && rx->status == 200);
+    CHECK(rx->get_header_value("Content-Type") == "application/octet-stream");
+    CHECK(rx->body.size() == expected_bytes);
+    exported_bin = rx->body;
+    std::ofstream out(ovl_file, std::ios::binary | std::ios::trunc);
+    out.write(exported_bin.data(), static_cast<std::streamsize>(exported_bin.size()));
+    out.close();
     CHECK(std::filesystem::is_regular_file(ovl_file));
-    const std::uint64_t disk_bytes = std::filesystem::file_size(ovl_file);
-    CHECK(disk_bytes == st.at("serialized_bytes").get<std::uint64_t>());
-    CHECK(disk_bytes == 24ull + 4ull * (8ull + 8ull * 4ull));
+    CHECK(std::filesystem::file_size(ovl_file) == expected_bytes);
   }
 
   // Matching prompt MUST shift; untouched prompt MUST remain bit-exact!
@@ -493,7 +508,7 @@ void test_live_ple_overlay_http_and_eviction(const std::filesystem::path& model_
     CHECK(rest_heldout.at("first_step_logits_sha256").get<std::string>() == base_heldout_sha);
   }
 
-  // 5. Fail-closed HTTP 400 validation suite
+  // 5. Fail-closed HTTP 400/403/415/404 validation & CSRF hardening suite
   {
     auto bad_post = [&](const std::string& body) {
       auto r = cli.Post("/v1/ple-overlay", body, "application/json");
@@ -506,11 +521,64 @@ void test_live_ple_overlay_http_and_eviction(const std::filesystem::path& model_
     bad_post(R"({"rows":[{"row_idx":999999,"values":[0,0,0,0,0,0,0,0]}]})");  // OOB row_idx
     bad_post(R"({"rows":[{"row_idx":0,"bf16":[32704,0,0,0,0,0,0,0]}]})");     // NaN bf16 (0x7FC0)
     bad_post(R"({"rows":[{"row_idx":0,"bf16":[32640,0,0,0,0,0,0,0]}]})");     // +Inf bf16 (0x7F80)
-    bad_post(R"({"path":"/tmp/../etc/passwd"})");                             // path traversal
-    bad_post(R"({"path":"/nonexistent_ple_overlay_file_1283.pleovl"})");      // missing file
-    const std::filesystem::path sym = scratch_dir / "sym_overlay.pleovl";
-    std::filesystem::create_symlink(ovl_file, sym);
-    bad_post(Json{{"path", sym.string()}}.dump());  // symlink rejected
+    bad_post(R"({"rows":[{"row_idx":0,"values":[0,0,0,0,0,0,0,0]},{"row_idx":0,"values":[1,0,0,0,0,0,0,0]}]})");  // dup row_idx
+    // Removed filesystem fields MUST fail closed with HTTP 400!
+    bad_post(R"({"path":"/tmp/../etc/passwd"})");
+    bad_post(Json{{"path", ovl_file.string()}}.dump());
+    bad_post(Json{{"rows", Json::array({Json{{"row_idx", 0}, {"values", Json::array({0, 0, 0, 0, 0, 0, 0, 0})}}})},
+                  {"save_path", (scratch_dir / "forbidden_write.pleovl").string()}}
+                 .dump());
+    CHECK(!std::filesystem::exists(scratch_dir / "forbidden_write.pleovl"));
+
+    // Cross-origin Origin header MUST be refused with HTTP 403 on POST, DELETE, and GET /export!
+    const httplib::Headers evil_origin = {{"Origin", "https://evil.example"}};
+    {
+      auto r = cli.Post("/v1/ple-overlay", evil_origin, R"({"rows":[{"row_idx":0,"values":[0,0,0,0,0,0,0,0]}]})",
+                        "application/json");
+      CHECK(r && r->status == 403);
+    }
+    {
+      auto r = cli.Delete("/v1/ple-overlay", evil_origin);
+      CHECK(r && r->status == 403);
+    }
+    {
+      auto r = cli.Get("/v1/ple-overlay/export", evil_origin);
+      CHECK(r && r->status == 403);
+    }
+
+    // Wrong Content-Type MUST be refused with HTTP 415!
+    {
+      auto r = cli.Post("/v1/ple-overlay", R"({"rows":[{"row_idx":0,"values":[0,0,0,0,0,0,0,0]}]})", "text/plain");
+      CHECK(r && r->status == 415);
+    }
+
+    // Oversized body (> 64 MiB) MUST be refused with HTTP 413 BEFORE JSON parsing!
+    {
+      std::string huge((64ull << 20) + 16ull, ' ');
+      auto r = cli.Post("/v1/ple-overlay", huge, "application/json");
+      CHECK(r && r->status == 413);
+    }
+
+    // Duplicate row_idx in binary .pleovl MUST be refused with HTTP 400!
+    {
+      std::string dup_bin = exported_bin;
+      // Copy first record's 8-byte row_idx over second record's row_idx (header=24, rec_stride=8+32=40)
+      std::memcpy(dup_bin.data() + 24 + 40, dup_bin.data() + 24, 8);
+      auto r = cli.Post("/v1/ple-overlay", dup_bin, "application/octet-stream");
+      CHECK(r && r->status == 400);
+    }
+
+    // Valid application/octet-stream binary POST matches inline POST bit-for-bit!
+    {
+      auto r = cli.Post("/v1/ple-overlay", exported_bin, "application/octet-stream");
+      CHECK(r && r->status == 200);
+      const Json bm = post_chat_logits(cli, p_match);
+      const Json bh = post_chat_logits(cli, p_heldout);
+      CHECK(bm.at("first_step_logits_sha256").get<std::string>() == patched_match_sha);
+      CHECK(bh.at("first_step_logits_sha256").get<std::string>() == base_heldout_sha);
+      auto rd = cli.Delete("/v1/ple-overlay");
+      CHECK(rd && rd->status == 200);
+    }
 
     // stream=true with ingine_return_first_logits_b64=true rejected
     const Json bad_stream = {
@@ -524,8 +592,35 @@ void test_live_ple_overlay_http_and_eviction(const std::filesystem::path& model_
   }
   srv.stop();
 
-  // 6. Startup --ple-overlay file loading matches live POST bit-for-bit
+  // 6. Startup --ple-overlay file loading: symlink & nested save_path/path refused; valid .pleovl matches live POST bit-for-bit
   {
+    const std::filesystem::path sym = scratch_dir / "sym_overlay.pleovl";
+    std::filesystem::create_symlink(ovl_file, sym);
+    bool sym_threw = false;
+    try {
+      Qwen4ExpGpuLoadOptions bad_opts = opts;
+      bad_opts.ple_overlay_path = sym;
+      Qwen4ExpGpuBackend bad_gpu(bad_opts);
+    } catch (const std::invalid_argument&) {
+      sym_threw = true;
+    }
+    CHECK(sym_threw);
+
+    const std::filesystem::path nested_json = scratch_dir / "nested_save.json";
+    {
+      std::ofstream out(nested_json, std::ios::binary | std::ios::trunc);
+      out << R"({"rows":[{"row_idx":0,"values":[0,0,0,0,0,0,0,0]}],"save_path":"/tmp/should_never_write.pleovl"})";
+    }
+    bool nested_threw = false;
+    try {
+      Qwen4ExpGpuLoadOptions bad_opts = opts;
+      bad_opts.ple_overlay_path = nested_json;
+      Qwen4ExpGpuBackend bad_gpu(bad_opts);
+    } catch (const std::invalid_argument&) {
+      nested_threw = true;
+    }
+    CHECK(nested_threw);
+
     Qwen4ExpGpuLoadOptions boot_opts = opts;
     boot_opts.ple_overlay_path = ovl_file;
     Qwen4ExpGpuBackend gpu_boot(boot_opts);
@@ -570,9 +665,9 @@ void test_live_ple_overlay_http_and_eviction(const std::filesystem::path& model_
       CHECK(st.at("ple_cache_evictions").get<std::uint64_t>() > 50);
     }
 
-    // Patched parity under active evictions (loads saved .pleovl via POST path)
+    // Patched parity under active evictions (loads exported .pleovl via application/octet-stream POST)
     {
-      auto r = cli_tight.Post("/v1/ple-overlay", Json{{"path", ovl_file.string()}}.dump(), "application/json");
+      auto r = cli_tight.Post("/v1/ple-overlay", exported_bin, "application/octet-stream");
       CHECK(r && r->status == 200);
     }
     const Json tm_pat = post_chat_logits(cli_tight, p_match);
@@ -605,6 +700,8 @@ void test_unsupported_backend_rejects_ple_overlay(const ChatFormat& fmt) {
   httplib::Client cli("127.0.0.1", srv.port());
   auto rg = cli.Get("/v1/ple-overlay");
   CHECK(rg && rg->status == 400);
+  auto re = cli.Get("/v1/ple-overlay/export");
+  CHECK(re && re->status == 400);
   auto rp = cli.Post("/v1/ple-overlay", R"({"rows":[{"row_idx":0,"values":[0]}]})", "application/json");
   CHECK(rp && rp->status == 400);
   auto rd = cli.Delete("/v1/ple-overlay");

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -17,7 +18,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fcntl.h>
 #include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <initializer_list>
 #include <limits>
 #include <list>
@@ -2251,50 +2255,63 @@ float ple_bf16_u16_to_f32(std::uint16_t b) noexcept {
   return f;
 }
 
-std::filesystem::path validate_ple_overlay_path(std::string_view raw, bool must_exist) {
+std::vector<std::uint8_t> read_ple_overlay_file_readonly(const std::filesystem::path& path) {
+  const std::string raw = path.string();
   if (raw.empty() || raw.size() > 4096u) {
     throw std::invalid_argument("ple_overlay: path must be non-empty and <= 4096 bytes");
   }
-  if (raw.find('\0') != std::string_view::npos) {
+  if (raw.find('\0') != std::string::npos) {
     throw std::invalid_argument("ple_overlay: path contains NUL byte");
   }
-  const std::filesystem::path p(raw);
-  for (const auto& part : p) {
+  for (const auto& part : path) {
     if (part == "..") {
       throw std::invalid_argument("ple_overlay: path traversal ('..') is forbidden");
     }
   }
-  std::error_code ec;
-  const auto st = std::filesystem::symlink_status(p, ec);
-  if (must_exist) {
-    if (ec || !std::filesystem::exists(st)) {
-      throw std::invalid_argument("ple_overlay: file does not exist: " + std::string(raw));
+  const int fd = ::open(raw.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ELOOP) {
+      throw std::invalid_argument("ple_overlay: symlinks are forbidden: " + raw);
     }
-    if (std::filesystem::is_symlink(st)) {
-      throw std::invalid_argument("ple_overlay: symlinks are forbidden: " + std::string(raw));
-    }
-    if (!std::filesystem::is_regular_file(st)) {
-      throw std::invalid_argument("ple_overlay: path is not a regular file: " + std::string(raw));
-    }
-    const std::uint64_t sz = std::filesystem::file_size(p, ec);
-    if (ec || sz == 0 || sz > kMaxPleOverlayBytes) {
-      throw std::invalid_argument("ple_overlay: file size must be in [1, 67108864] bytes");
-    }
-  } else {
-    if (!ec && std::filesystem::exists(st)) {
-      if (std::filesystem::is_symlink(st) || std::filesystem::is_directory(st)) {
-        throw std::invalid_argument("ple_overlay: save_path cannot be a symlink or directory");
-      }
-    }
-    const auto parent = p.parent_path();
-    if (!parent.empty()) {
-      const auto pst = std::filesystem::status(parent, ec);
-      if (ec || !std::filesystem::is_directory(pst)) {
-        throw std::invalid_argument("ple_overlay: save_path parent directory does not exist");
-      }
-    }
+    throw std::invalid_argument("ple_overlay: failed to open file: " + raw + " (" + std::strerror(errno) + ")");
   }
-  return p;
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+      if (fd >= 0) (void)::close(fd);
+    }
+  } guard{fd};
+
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    throw std::invalid_argument("ple_overlay: fstat failed: " + raw);
+  }
+  if (!S_ISREG(st.st_mode)) {
+    throw std::invalid_argument("ple_overlay: path is not a regular file: " + raw);
+  }
+  if (st.st_size <= 0 || static_cast<std::uint64_t>(st.st_size) > kMaxPleOverlayBytes) {
+    throw std::invalid_argument("ple_overlay: file size must be in [1, 67108864] bytes");
+  }
+  std::vector<std::uint8_t> out(static_cast<std::size_t>(st.st_size));
+  std::size_t total = 0;
+  while (total < out.size()) {
+    const ssize_t n = ::read(fd, out.data() + total, out.size() - total);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      throw std::invalid_argument("ple_overlay: read failed: " + raw);
+    }
+    if (n == 0) break;
+    total += static_cast<std::size_t>(n);
+  }
+  if (total != out.size()) {
+    throw std::invalid_argument("ple_overlay: short read from file: " + raw);
+  }
+  std::uint8_t extra = 0;
+  const ssize_t tail = ::read(fd, &extra, 1);
+  if (tail > 0) {
+    throw std::invalid_argument("ple_overlay: file grew during read: " + raw);
+  }
+  return out;
 }
 
 std::uint64_t canonical_ple_overlay_binary_bytes(std::size_t row_count, std::size_t ple_d) noexcept {
@@ -2302,47 +2319,105 @@ std::uint64_t canonical_ple_overlay_binary_bytes(std::size_t row_count, std::siz
          static_cast<std::uint64_t>(row_count) * (8ull + static_cast<std::uint64_t>(ple_d) * sizeof(float));
 }
 
-std::uint64_t write_ple_overlay_binary(const std::filesystem::path& path,
-                                       const std::unordered_map<std::uint64_t, std::vector<float>>& rows,
-                                       std::size_t ple_d) {
+std::vector<std::uint8_t> serialize_ple_overlay_binary(
+    const std::unordered_map<std::uint64_t, std::vector<float>>& rows, std::size_t ple_d) {
   std::vector<std::uint64_t> sorted_keys;
   sorted_keys.reserve(rows.size());
   for (const auto& [k, _] : rows) sorted_keys.push_back(k);
   std::sort(sorted_keys.begin(), sorted_keys.end());
 
-  const std::filesystem::path tmp =
-      path.parent_path() / (path.filename().string() + ".tmp." + std::to_string(static_cast<unsigned long long>(std::hash<std::thread::id>{}(std::this_thread::get_id()))));
-  {
-    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-    if (!out) {
-      throw std::invalid_argument("ple_overlay: failed to open save_path for writing: " + path.string());
+  const std::uint64_t total_bytes = canonical_ple_overlay_binary_bytes(sorted_keys.size(), ple_d);
+  std::vector<std::uint8_t> out(static_cast<std::size_t>(total_bytes));
+  const std::uint32_t dim_u32 = static_cast<std::uint32_t>(ple_d);
+  const std::uint32_t dtype_u32 = kPleOverlayDtypeF32;
+  const std::uint64_t count_u64 = static_cast<std::uint64_t>(sorted_keys.size());
+  std::size_t off = 0;
+  std::memcpy(out.data() + off, kPleOverlayMagic, 8);
+  off += 8;
+  std::memcpy(out.data() + off, &dim_u32, 4);
+  off += 4;
+  std::memcpy(out.data() + off, &dtype_u32, 4);
+  off += 4;
+  std::memcpy(out.data() + off, &count_u64, 8);
+  off += 8;
+  for (std::uint64_t rk : sorted_keys) {
+    const auto& vec = rows.at(rk);
+    std::memcpy(out.data() + off, &rk, 8);
+    off += 8;
+    std::memcpy(out.data() + off, vec.data(), ple_d * sizeof(float));
+    off += ple_d * sizeof(float);
+  }
+  return out;
+}
+
+void parse_ple_overlay_binary_bytes(std::span<const std::uint8_t> raw_bytes, std::size_t ple_d,
+                                    std::uint64_t total_rows,
+                                    std::unordered_map<std::uint64_t, std::vector<float>>& out_rows) {
+  if (raw_bytes.size() < kPleOverlayHeaderBytes) {
+    throw std::invalid_argument("ple_overlay: binary payload truncated (< 24-byte header)");
+  }
+  if (raw_bytes.size() > kMaxPleOverlayBytes) {
+    throw std::invalid_argument("ple_overlay: binary payload exceeds 64 MiB safety cap");
+  }
+  if (std::memcmp(raw_bytes.data(), kPleOverlayMagic, 8) != 0) {
+    throw std::invalid_argument("ple_overlay: invalid binary magic (expected PLOVL01)");
+  }
+  std::uint32_t dim_u32 = 0;
+  std::uint32_t dtype_u32 = 0;
+  std::uint64_t count_u64 = 0;
+  std::memcpy(&dim_u32, raw_bytes.data() + 8, 4);
+  std::memcpy(&dtype_u32, raw_bytes.data() + 12, 4);
+  std::memcpy(&count_u64, raw_bytes.data() + 16, 8);
+  if (dim_u32 != ple_d) {
+    throw std::invalid_argument("ple_overlay: binary ple_head_dim mismatch (got " + std::to_string(dim_u32) +
+                                ", expected " + std::to_string(ple_d) + ")");
+  }
+  if (dtype_u32 != kPleOverlayDtypeF32 && dtype_u32 != kPleOverlayDtypeBf16) {
+    throw std::invalid_argument("ple_overlay: unsupported binary dtype code " + std::to_string(dtype_u32));
+  }
+  if (count_u64 == 0) {
+    throw std::invalid_argument("ple_overlay: binary overlay must contain at least 1 row");
+  }
+  const std::uint64_t elem_b = (dtype_u32 == kPleOverlayDtypeF32) ? 4ull : 2ull;
+  const std::uint64_t rec_b = 8ull + static_cast<std::uint64_t>(ple_d) * elem_b;
+  if (count_u64 > (kMaxPleOverlayBytes - kPleOverlayHeaderBytes) / rec_b) {
+    throw std::invalid_argument("ple_overlay: binary row_count exceeds 64 MiB safety cap");
+  }
+  const std::uint64_t expected_sz = kPleOverlayHeaderBytes + count_u64 * rec_b;
+  if (raw_bytes.size() != expected_sz) {
+    throw std::invalid_argument("ple_overlay: binary payload size mismatch (got " + std::to_string(raw_bytes.size()) +
+                                ", expected " + std::to_string(expected_sz) + ")");
+  }
+  std::size_t off = kPleOverlayHeaderBytes;
+  for (std::uint64_t i = 0; i < count_u64; ++i) {
+    std::uint64_t row_idx = 0;
+    std::memcpy(&row_idx, raw_bytes.data() + off, 8);
+    off += 8;
+    if (row_idx >= total_rows) {
+      throw std::out_of_range("ple_overlay: row_idx " + std::to_string(row_idx) + " >= ple_table_rows " +
+                              std::to_string(total_rows));
     }
-    const std::uint32_t dim_u32 = static_cast<std::uint32_t>(ple_d);
-    const std::uint32_t dtype_u32 = kPleOverlayDtypeF32;
-    const std::uint64_t count_u64 = static_cast<std::uint64_t>(sorted_keys.size());
-    out.write(kPleOverlayMagic, 8);
-    out.write(reinterpret_cast<const char*>(&dim_u32), 4);
-    out.write(reinterpret_cast<const char*>(&dtype_u32), 4);
-    out.write(reinterpret_cast<const char*>(&count_u64), 8);
-    for (std::uint64_t rk : sorted_keys) {
-      const auto& vec = rows.at(rk);
-      out.write(reinterpret_cast<const char*>(&rk), 8);
-      out.write(reinterpret_cast<const char*>(vec.data()), static_cast<std::streamsize>(ple_d * sizeof(float)));
+    std::vector<float> vals(ple_d);
+    if (dtype_u32 == kPleOverlayDtypeF32) {
+      std::memcpy(vals.data(), raw_bytes.data() + off, ple_d * sizeof(float));
+      off += ple_d * sizeof(float);
+    } else {
+      for (std::size_t j = 0; j < ple_d; ++j) {
+        std::uint16_t b = 0;
+        std::memcpy(&b, raw_bytes.data() + off, 2);
+        off += 2;
+        vals[j] = ple_bf16_u16_to_f32(b);
+      }
     }
-    out.flush();
-    if (!out.good()) {
-      std::error_code ec;
-      std::filesystem::remove(tmp, ec);
-      throw std::invalid_argument("ple_overlay: write failed for save_path: " + path.string());
+    for (float v : vals) {
+      if (!std::isfinite(v)) {
+        throw std::invalid_argument("ple_overlay: non-finite value (NaN/Inf) in binary overlay");
+      }
+    }
+    if (!out_rows.emplace(row_idx, std::move(vals)).second) {
+      throw std::invalid_argument("ple_overlay: duplicate row_idx " + std::to_string(row_idx) + " in binary overlay");
     }
   }
-  std::error_code ec;
-  std::filesystem::rename(tmp, path, ec);
-  if (ec) {
-    std::filesystem::remove(tmp, ec);
-    throw std::invalid_argument("ple_overlay: atomic rename failed for save_path: " + path.string());
-  }
-  return canonical_ple_overlay_binary_bytes(sorted_keys.size(), ple_d);
 }
 
 }  // namespace
@@ -2377,8 +2452,65 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::ple_overlay_status() const {
 }
 
 void Qwen4ExpGpuBackend::load_ple_overlay_file(const std::filesystem::path& path) {
-  nlohmann::json j = {{"path", path.string()}};
-  (void)install_ple_overlay_json(j.dump());
+  const std::vector<std::uint8_t> bytes = read_ple_overlay_file_readonly(path);
+  if (bytes.size() >= 8u && std::memcmp(bytes.data(), kPleOverlayMagic, 8) == 0) {
+    (void)install_ple_overlay_binary(bytes);
+  } else {
+    const std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    (void)install_ple_overlay_json(sv);
+  }
+}
+
+ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_binary(std::span<const std::uint8_t> bytes) {
+  if (!impl_->has_ple_table_backing()) {
+    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no embedded/GGUF PLE table");
+  }
+  if (bytes.empty() || bytes.size() > kMaxPleOverlayBytes) {
+    throw std::invalid_argument("ple_overlay: binary body must be non-empty and <= 64 MiB");
+  }
+  const auto& c = impl_->resolved_cfg;
+  const std::size_t ple_d = static_cast<std::size_t>(c.ple_head_dim);
+  const std::uint64_t total_rows = impl_->ple_table_row_count();
+  if (ple_d == 0 || total_rows == 0) {
+    throw std::invalid_argument("ple_overlay: invalid PLE table metadata");
+  }
+
+  auto snap = std::make_shared<Impl::PleOverlaySnapshot>();
+  parse_ple_overlay_binary_bytes(bytes, ple_d, total_rows, snap->rows);
+  if (snap->rows.empty()) {
+    throw std::invalid_argument("ple_overlay: binary overlay produced 0 rows (use DELETE /v1/ple-overlay to clear)");
+  }
+  snap->overlay_bytes = static_cast<std::uint64_t>(snap->rows.size()) * static_cast<std::uint64_t>(ple_d) * sizeof(float);
+  if (snap->overlay_bytes > kMaxPleOverlayBytes) {
+    throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
+  }
+  snap->serialized_bytes = canonical_ple_overlay_binary_bytes(snap->rows.size(), ple_d);
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    {
+      std::lock_guard<std::mutex> ov_lk(impl_->ple_overlay_mu);
+      impl_->ple_overlay = std::move(snap);
+    }
+    impl_->invalidate_prefix_caches_locked();
+  }
+  return ple_overlay_status();
+}
+
+std::optional<std::vector<std::uint8_t>> Qwen4ExpGpuBackend::export_ple_overlay_binary() const {
+  if (!impl_->has_ple_table_backing()) {
+    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no embedded/GGUF PLE table");
+  }
+  const std::size_t ple_d = static_cast<std::size_t>(impl_->resolved_cfg.ple_head_dim);
+  std::shared_ptr<const Impl::PleOverlaySnapshot> snap;
+  {
+    std::lock_guard<std::mutex> lk(impl_->ple_overlay_mu);
+    snap = impl_->ple_overlay;
+  }
+  if (!snap || snap->rows.empty()) {
+    return std::nullopt;
+  }
+  return serialize_ple_overlay_binary(snap->rows, ple_d);
 }
 
 ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_json(std::string_view json_body) {
@@ -2398,311 +2530,207 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_json(std
   }
 
   auto snap = std::make_shared<Impl::PleOverlaySnapshot>();
-  std::optional<std::filesystem::path> save_path_opt;
-  bool from_file = false;
-  std::uint64_t loaded_file_bytes = 0;
+  const nlohmann::json j = nlohmann::json::parse(json_body);
+  if (!j.is_object()) {
+    throw std::invalid_argument("ple_overlay: request body must be a JSON object");
+  }
+  if (j.contains("path")) {
+    throw std::invalid_argument(
+        "ple_overlay: 'path' is forbidden; use startup --ple-overlay or POST application/octet-stream");
+  }
+  if (j.contains("save_path")) {
+    throw std::invalid_argument("ple_overlay: 'save_path' is forbidden; use GET /v1/ple-overlay/export");
+  }
+  const bool has_rows = j.contains("rows") && !j["rows"].is_null();
+  const bool has_edits = j.contains("edits") && !j["edits"].is_null();
+  if (!has_rows && !has_edits) {
+    throw std::invalid_argument("ple_overlay: specify at least one of 'rows' or 'edits'");
+  }
 
-  auto parse_binary_bytes = [&](const std::string& raw_bytes) {
-    if (raw_bytes.size() < kPleOverlayHeaderBytes) {
-      throw std::invalid_argument("ple_overlay: binary file truncated (< 24-byte header)");
+  if (has_rows) {
+    if (!j["rows"].is_array()) {
+      throw std::invalid_argument("ple_overlay: 'rows' must be a JSON array");
     }
-    std::uint32_t dim_u32 = 0;
-    std::uint32_t dtype_u32 = 0;
-    std::uint64_t count_u64 = 0;
-    std::memcpy(&dim_u32, raw_bytes.data() + 8, 4);
-    std::memcpy(&dtype_u32, raw_bytes.data() + 12, 4);
-    std::memcpy(&count_u64, raw_bytes.data() + 16, 8);
-    if (dim_u32 != ple_d) {
-      throw std::invalid_argument("ple_overlay: binary ple_head_dim mismatch (got " + std::to_string(dim_u32) +
-                                  ", expected " + std::to_string(ple_d) + ")");
-    }
-    if (dtype_u32 != kPleOverlayDtypeF32 && dtype_u32 != kPleOverlayDtypeBf16) {
-      throw std::invalid_argument("ple_overlay: unsupported binary dtype code " + std::to_string(dtype_u32));
-    }
-    if (count_u64 == 0) {
-      throw std::invalid_argument("ple_overlay: binary overlay must contain at least 1 row");
-    }
-    const std::uint64_t elem_b = (dtype_u32 == kPleOverlayDtypeF32) ? 4ull : 2ull;
-    const std::uint64_t rec_b = 8ull + static_cast<std::uint64_t>(ple_d) * elem_b;
-    if (count_u64 > (kMaxPleOverlayBytes - kPleOverlayHeaderBytes) / rec_b) {
-      throw std::invalid_argument("ple_overlay: binary row_count exceeds 64 MiB safety cap");
-    }
-    const std::uint64_t expected_sz = kPleOverlayHeaderBytes + count_u64 * rec_b;
-    if (raw_bytes.size() != expected_sz) {
-      throw std::invalid_argument("ple_overlay: binary file size mismatch (got " + std::to_string(raw_bytes.size()) +
-                                  ", expected " + std::to_string(expected_sz) + ")");
-    }
-    std::size_t off = kPleOverlayHeaderBytes;
-    for (std::uint64_t i = 0; i < count_u64; ++i) {
-      std::uint64_t row_idx = 0;
-      std::memcpy(&row_idx, raw_bytes.data() + off, 8);
-      off += 8;
-      if (row_idx >= total_rows) {
-        throw std::out_of_range("ple_overlay: row_idx " + std::to_string(row_idx) + " >= ple_table_rows " +
-                                std::to_string(total_rows));
+    for (const auto& item : j["rows"]) {
+      if (!item.is_object()) {
+        throw std::invalid_argument("ple_overlay: each entry in 'rows' must be a JSON object");
       }
-      std::vector<float> vals(ple_d);
-      if (dtype_u32 == kPleOverlayDtypeF32) {
-        std::memcpy(vals.data(), raw_bytes.data() + off, ple_d * sizeof(float));
-        off += ple_d * sizeof(float);
+      if (!item.contains("row_idx") || !item["row_idx"].is_number_integer()) {
+        throw std::invalid_argument("ple_overlay: row entry missing integer 'row_idx'");
+      }
+      const std::int64_t r_signed = item["row_idx"].get<std::int64_t>();
+      if (r_signed < 0 || static_cast<std::uint64_t>(r_signed) >= total_rows) {
+        throw std::out_of_range("ple_overlay: row_idx out of range [0, " + std::to_string(total_rows) + ")");
+      }
+      const std::uint64_t row_idx = static_cast<std::uint64_t>(r_signed);
+      const bool has_vals = item.contains("values") && !item["values"].is_null();
+      const bool has_bf16 = item.contains("bf16") && !item["bf16"].is_null();
+      if (has_vals == has_bf16) {
+        throw std::invalid_argument("ple_overlay: row entry must specify exactly one of 'values' or 'bf16'");
+      }
+      std::vector<float> vec(ple_d);
+      if (has_vals) {
+        const auto& arr = item["values"];
+        if (!arr.is_array() || arr.size() != ple_d) {
+          throw std::invalid_argument("ple_overlay: 'values' length must equal ple_head_dim (" +
+                                      std::to_string(ple_d) + ")");
+        }
+        for (std::size_t k = 0; k < ple_d; ++k) {
+          if (!arr[k].is_number()) {
+            throw std::invalid_argument("ple_overlay: 'values' elements must be finite numbers");
+          }
+          const double d = arr[k].get<double>();
+          const float f = static_cast<float>(d);
+          if (!std::isfinite(d) || !std::isfinite(f)) {
+            throw std::invalid_argument("ple_overlay: non-finite float (NaN/Inf) in 'values'");
+          }
+          vec[k] = f;
+        }
       } else {
-        for (std::size_t j = 0; j < ple_d; ++j) {
-          std::uint16_t b = 0;
-          std::memcpy(&b, raw_bytes.data() + off, 2);
-          off += 2;
-          vals[j] = ple_bf16_u16_to_f32(b);
+        const auto& arr = item["bf16"];
+        if (!arr.is_array() || arr.size() != ple_d) {
+          throw std::invalid_argument("ple_overlay: 'bf16' length must equal ple_head_dim (" +
+                                      std::to_string(ple_d) + ")");
+        }
+        for (std::size_t k = 0; k < ple_d; ++k) {
+          if (!arr[k].is_number_integer()) {
+            throw std::invalid_argument("ple_overlay: 'bf16' elements must be uint16 integers");
+          }
+          const std::int64_t b = arr[k].get<std::int64_t>();
+          if (b < 0 || b > 65535) {
+            throw std::invalid_argument("ple_overlay: 'bf16' element out of uint16 range");
+          }
+          const float f = ple_bf16_u16_to_f32(static_cast<std::uint16_t>(b));
+          if (!std::isfinite(f)) {
+            throw std::invalid_argument("ple_overlay: non-finite bf16 value (NaN/Inf)");
+          }
+          vec[k] = f;
         }
       }
-      for (float v : vals) {
-        if (!std::isfinite(v)) {
-          throw std::invalid_argument("ple_overlay: non-finite value (NaN/Inf) in binary overlay");
-        }
+      if (!snap->rows.emplace(row_idx, std::move(vec)).second) {
+        throw std::invalid_argument("ple_overlay: duplicate row_idx " + std::to_string(row_idx) + " in 'rows'");
       }
-      snap->rows[row_idx] = std::move(vals);
+      if (snap->rows.size() * ple_d * sizeof(float) > kMaxPleOverlayBytes) {
+        throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
+      }
     }
-  };
+  }
 
-  std::function<void(const nlohmann::json&, bool)> parse_json_obj = [&](const nlohmann::json& j, bool allow_path) {
-    if (!j.is_object()) {
-      throw std::invalid_argument("ple_overlay: request body must be a JSON object");
+  if (has_edits) {
+    if (!j["edits"].is_array()) {
+      throw std::invalid_argument("ple_overlay: 'edits' must be a JSON array");
     }
-    const bool has_path = j.contains("path") && !j["path"].is_null();
-    const bool has_rows = j.contains("rows") && !j["rows"].is_null();
-    const bool has_edits = j.contains("edits") && !j["edits"].is_null();
-    if (!has_path && !has_rows && !has_edits) {
-      throw std::invalid_argument("ple_overlay: specify at least one of 'rows', 'edits', or 'path'");
-    }
-    if (has_path && (has_rows || has_edits)) {
-      throw std::invalid_argument("ple_overlay: 'path' cannot be combined with 'rows' or 'edits'");
-    }
-    if (j.contains("save_path") && !j["save_path"].is_null()) {
-      if (!j["save_path"].is_string()) {
-        throw std::invalid_argument("ple_overlay: 'save_path' must be a string");
+    auto parse_tok_vec = [&](const nlohmann::json& obj, const char* key) -> std::vector<std::int32_t> {
+      if (!obj.contains(key) || !obj[key].is_array()) {
+        throw std::invalid_argument(std::string("ple_overlay: edit missing integer array '") + key + "'");
       }
-      const std::string& sp = j["save_path"].get_ref<const std::string&>();
-      if (!sp.empty()) {
-        save_path_opt = validate_ple_overlay_path(sp, /*must_exist=*/false);
+      const auto& arr = obj[key];
+      if (arr.size() < 2u || arr.size() > 256u) {
+        throw std::invalid_argument(std::string("ple_overlay: '") + key + "' length must be in [2, 256]");
       }
-    }
-    if (has_path) {
-      if (!allow_path) {
-        throw std::invalid_argument("ple_overlay: nested 'path' inside overlay JSON file is forbidden");
+      std::vector<std::int32_t> toks;
+      toks.reserve(arr.size());
+      for (const auto& el : arr) {
+        if (!el.is_number_integer()) {
+          throw std::invalid_argument(std::string("ple_overlay: '") + key + "' elements must be integers");
+        }
+        const std::int64_t tid = el.get<std::int64_t>();
+        if (tid < 0 || tid >= static_cast<std::int64_t>(c.vocab_size)) {
+          throw std::out_of_range(std::string("ple_overlay: token id out of vocab range in '") + key + "'");
+        }
+        toks.push_back(static_cast<std::int32_t>(tid));
       }
-      if (!j["path"].is_string()) {
-        throw std::invalid_argument("ple_overlay: 'path' must be a string");
+      return toks;
+    };
+    auto hash_final_token = [&](const std::vector<std::int32_t>& toks) -> std::vector<std::int32_t> {
+      std::vector<std::int32_t> hist(static_cast<std::size_t>(std::max(0, c.ple_ngram_size - 1)),
+                                     c.ple_eos_token_id);
+      std::vector<std::int32_t> out_rows(static_cast<std::size_t>(n_ple_heads), 0);
+      for (std::int32_t tok : toks) {
+        ple_hash_step(c, tok, hist, out_rows);
       }
-      const std::filesystem::path fpath =
-          validate_ple_overlay_path(j["path"].get_ref<const std::string&>(), /*must_exist=*/true);
-      std::ifstream in(fpath, std::ios::binary);
-      if (!in) {
-        throw std::invalid_argument("ple_overlay: failed to open file: " + fpath.string());
+      return out_rows;
+    };
+
+    for (const auto& ed : j["edits"]) {
+      if (!ed.is_object()) {
+        throw std::invalid_argument("ple_overlay: each entry in 'edits' must be a JSON object");
       }
-      std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      if (bytes.empty() || bytes.size() > kMaxPleOverlayBytes) {
-        throw std::invalid_argument("ple_overlay: file size out of allowed range");
+      const std::vector<std::int32_t> tgt_toks = parse_tok_vec(ed, "target_tokens");
+      const std::vector<std::int32_t> dnr_toks = parse_tok_vec(ed, "donor_tokens");
+      double scale = 1.0;
+      if (ed.contains("scale") && !ed["scale"].is_null()) {
+        if (!ed["scale"].is_number()) {
+          throw std::invalid_argument("ple_overlay: edit 'scale' must be a finite number");
+        }
+        scale = ed["scale"].get<double>();
+        if (!std::isfinite(scale) || std::abs(scale) > 100.0) {
+          throw std::invalid_argument("ple_overlay: edit 'scale' must be finite with |scale| <= 100");
+        }
       }
-      from_file = true;
-      loaded_file_bytes = static_cast<std::uint64_t>(bytes.size());
-      if (bytes.size() >= 8u && std::memcmp(bytes.data(), kPleOverlayMagic, 8) == 0) {
-        parse_binary_bytes(bytes);
+      const std::size_t min_len = std::min(tgt_toks.size(), dnr_toks.size());
+      std::string heads_mode = (min_len >= 3u && c.ple_ngram_size >= 3) ? "all" : "bigram";
+      if (ed.contains("heads") && !ed["heads"].is_null()) {
+        if (!ed["heads"].is_string()) {
+          throw std::invalid_argument("ple_overlay: edit 'heads' must be 'all', 'bigram', or 'trigram'");
+        }
+        heads_mode = ed["heads"].get<std::string>();
+      }
+      int h_begin = 0;
+      int h_end = n_ple_heads;
+      if (heads_mode == "bigram") {
+        h_begin = 0;
+        h_end = std::min(per_gram, n_ple_heads);
+      } else if (heads_mode == "trigram") {
+        if (c.ple_ngram_size < 3 || min_len < 3u) {
+          throw std::invalid_argument(
+              "ple_overlay: heads='trigram' requires ple_ngram_size >= 3 and >= 3 tokens in target/donor");
+        }
+        h_begin = per_gram;
+        h_end = std::min(2 * per_gram, n_ple_heads);
+      } else if (heads_mode == "all") {
+        if (c.ple_ngram_size >= 3 && min_len < 3u) {
+          throw std::invalid_argument(
+              "ple_overlay: heads='all' on trigram PLE requires >= 3 tokens in target/donor (or set heads='bigram')");
+        }
+        h_begin = 0;
+        h_end = n_ple_heads;
       } else {
-        const nlohmann::json fj = nlohmann::json::parse(bytes);
-        parse_json_obj(fj, /*allow_path=*/false);
+        throw std::invalid_argument("ple_overlay: unknown heads mode '" + heads_mode +
+                                    "' (expected 'all', 'bigram', or 'trigram')");
       }
-      return;
-    }
 
-    if (has_rows) {
-      if (!j["rows"].is_array()) {
-        throw std::invalid_argument("ple_overlay: 'rows' must be a JSON array");
-      }
-      for (const auto& item : j["rows"]) {
-        if (!item.is_object()) {
-          throw std::invalid_argument("ple_overlay: each entry in 'rows' must be a JSON object");
+      const std::vector<std::int32_t> tgt_rows = hash_final_token(tgt_toks);
+      const std::vector<std::int32_t> dnr_rows = hash_final_token(dnr_toks);
+      for (int h = h_begin; h < h_end; ++h) {
+        const std::int32_t tr = tgt_rows[static_cast<std::size_t>(h)];
+        const std::int32_t dr = dnr_rows[static_cast<std::size_t>(h)];
+        if (tr < 0 || static_cast<std::uint64_t>(tr) >= total_rows || dr < 0 ||
+            static_cast<std::uint64_t>(dr) >= total_rows) {
+          throw std::out_of_range("ple_overlay: hashed PLE row index out of base table range");
         }
-        if (!item.contains("row_idx") || !item["row_idx"].is_number_integer()) {
-          throw std::invalid_argument("ple_overlay: row entry missing integer 'row_idx'");
-        }
-        const std::int64_t r_signed = item["row_idx"].get<std::int64_t>();
-        if (r_signed < 0 || static_cast<std::uint64_t>(r_signed) >= total_rows) {
-          throw std::out_of_range("ple_overlay: row_idx out of range [0, " + std::to_string(total_rows) + ")");
-        }
-        const std::uint64_t row_idx = static_cast<std::uint64_t>(r_signed);
-        const bool has_vals = item.contains("values") && !item["values"].is_null();
-        const bool has_bf16 = item.contains("bf16") && !item["bf16"].is_null();
-        if (has_vals == has_bf16) {
-          throw std::invalid_argument("ple_overlay: row entry must specify exactly one of 'values' or 'bf16'");
-        }
-        std::vector<float> vec(ple_d);
-        if (has_vals) {
-          const auto& arr = item["values"];
-          if (!arr.is_array() || arr.size() != ple_d) {
-            throw std::invalid_argument("ple_overlay: 'values' length must equal ple_head_dim (" +
-                                        std::to_string(ple_d) + ")");
-          }
-          for (std::size_t k = 0; k < ple_d; ++k) {
-            if (!arr[k].is_number()) {
-              throw std::invalid_argument("ple_overlay: 'values' elements must be finite numbers");
-            }
-            const double d = arr[k].get<double>();
-            const float f = static_cast<float>(d);
-            if (!std::isfinite(d) || !std::isfinite(f)) {
-              throw std::invalid_argument("ple_overlay: non-finite float (NaN/Inf) in 'values'");
-            }
-            vec[k] = f;
-          }
-        } else {
-          const auto& arr = item["bf16"];
-          if (!arr.is_array() || arr.size() != ple_d) {
-            throw std::invalid_argument("ple_overlay: 'bf16' length must equal ple_head_dim (" +
-                                        std::to_string(ple_d) + ")");
-          }
-          for (std::size_t k = 0; k < ple_d; ++k) {
-            if (!arr[k].is_number_integer()) {
-              throw std::invalid_argument("ple_overlay: 'bf16' elements must be uint16 integers");
-            }
-            const std::int64_t b = arr[k].get<std::int64_t>();
-            if (b < 0 || b > 65535) {
-              throw std::invalid_argument("ple_overlay: 'bf16' element out of uint16 range");
-            }
-            const float f = ple_bf16_u16_to_f32(static_cast<std::uint16_t>(b));
-            if (!std::isfinite(f)) {
-              throw std::invalid_argument("ple_overlay: non-finite bf16 value (NaN/Inf)");
-            }
-            vec[k] = f;
+        std::vector<float> vec(ple_d, 0.0f);
+        impl_->read_base_ple_row_f32_readonly(static_cast<std::uint64_t>(dr), vec);
+        const float sf = static_cast<float>(scale);
+        for (float& v : vec) {
+          v *= sf;
+          if (!std::isfinite(v)) {
+            throw std::invalid_argument("ple_overlay: scaled donor row produced non-finite float");
           }
         }
-        snap->rows[row_idx] = std::move(vec);
+        snap->rows[static_cast<std::uint64_t>(tr)] = std::move(vec);
         if (snap->rows.size() * ple_d * sizeof(float) > kMaxPleOverlayBytes) {
           throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
         }
       }
     }
+  }
 
-    if (has_edits) {
-      if (!j["edits"].is_array()) {
-        throw std::invalid_argument("ple_overlay: 'edits' must be a JSON array");
-      }
-      auto parse_tok_vec = [&](const nlohmann::json& obj, const char* key) -> std::vector<std::int32_t> {
-        if (!obj.contains(key) || !obj[key].is_array()) {
-          throw std::invalid_argument(std::string("ple_overlay: edit missing integer array '") + key + "'");
-        }
-        const auto& arr = obj[key];
-        if (arr.size() < 2u || arr.size() > 256u) {
-          throw std::invalid_argument(std::string("ple_overlay: '") + key + "' length must be in [2, 256]");
-        }
-        std::vector<std::int32_t> toks;
-        toks.reserve(arr.size());
-        for (const auto& el : arr) {
-          if (!el.is_number_integer()) {
-            throw std::invalid_argument(std::string("ple_overlay: '") + key + "' elements must be integers");
-          }
-          const std::int64_t tid = el.get<std::int64_t>();
-          if (tid < 0 || tid >= static_cast<std::int64_t>(c.vocab_size)) {
-            throw std::out_of_range(std::string("ple_overlay: token id out of vocab range in '") + key + "'");
-          }
-          toks.push_back(static_cast<std::int32_t>(tid));
-        }
-        return toks;
-      };
-      auto hash_final_token = [&](const std::vector<std::int32_t>& toks) -> std::vector<std::int32_t> {
-        std::vector<std::int32_t> hist(static_cast<std::size_t>(std::max(0, c.ple_ngram_size - 1)),
-                                       c.ple_eos_token_id);
-        std::vector<std::int32_t> out_rows(static_cast<std::size_t>(n_ple_heads), 0);
-        for (std::int32_t tok : toks) {
-          ple_hash_step(c, tok, hist, out_rows);
-        }
-        return out_rows;
-      };
-
-      for (const auto& ed : j["edits"]) {
-        if (!ed.is_object()) {
-          throw std::invalid_argument("ple_overlay: each entry in 'edits' must be a JSON object");
-        }
-        const std::vector<std::int32_t> tgt_toks = parse_tok_vec(ed, "target_tokens");
-        const std::vector<std::int32_t> dnr_toks = parse_tok_vec(ed, "donor_tokens");
-        double scale = 1.0;
-        if (ed.contains("scale") && !ed["scale"].is_null()) {
-          if (!ed["scale"].is_number()) {
-            throw std::invalid_argument("ple_overlay: edit 'scale' must be a finite number");
-          }
-          scale = ed["scale"].get<double>();
-          if (!std::isfinite(scale) || std::abs(scale) > 100.0) {
-            throw std::invalid_argument("ple_overlay: edit 'scale' must be finite with |scale| <= 100");
-          }
-        }
-        const std::size_t min_len = std::min(tgt_toks.size(), dnr_toks.size());
-        std::string heads_mode = (min_len >= 3u && c.ple_ngram_size >= 3) ? "all" : "bigram";
-        if (ed.contains("heads") && !ed["heads"].is_null()) {
-          if (!ed["heads"].is_string()) {
-            throw std::invalid_argument("ple_overlay: edit 'heads' must be 'all', 'bigram', or 'trigram'");
-          }
-          heads_mode = ed["heads"].get<std::string>();
-        }
-        int h_begin = 0;
-        int h_end = n_ple_heads;
-        if (heads_mode == "bigram") {
-          h_begin = 0;
-          h_end = std::min(per_gram, n_ple_heads);
-        } else if (heads_mode == "trigram") {
-          if (c.ple_ngram_size < 3 || min_len < 3u) {
-            throw std::invalid_argument(
-                "ple_overlay: heads='trigram' requires ple_ngram_size >= 3 and >= 3 tokens in target/donor");
-          }
-          h_begin = per_gram;
-          h_end = std::min(2 * per_gram, n_ple_heads);
-        } else if (heads_mode == "all") {
-          if (c.ple_ngram_size >= 3 && min_len < 3u) {
-            throw std::invalid_argument(
-                "ple_overlay: heads='all' on trigram PLE requires >= 3 tokens in target/donor (or set heads='bigram')");
-          }
-          h_begin = 0;
-          h_end = n_ple_heads;
-        } else {
-          throw std::invalid_argument("ple_overlay: unknown heads mode '" + heads_mode +
-                                      "' (expected 'all', 'bigram', or 'trigram')");
-        }
-
-        const std::vector<std::int32_t> tgt_rows = hash_final_token(tgt_toks);
-        const std::vector<std::int32_t> dnr_rows = hash_final_token(dnr_toks);
-        for (int h = h_begin; h < h_end; ++h) {
-          const std::int32_t tr = tgt_rows[static_cast<std::size_t>(h)];
-          const std::int32_t dr = dnr_rows[static_cast<std::size_t>(h)];
-          if (tr < 0 || static_cast<std::uint64_t>(tr) >= total_rows || dr < 0 ||
-              static_cast<std::uint64_t>(dr) >= total_rows) {
-            throw std::out_of_range("ple_overlay: hashed PLE row index out of base table range");
-          }
-          std::vector<float> vec(ple_d, 0.0f);
-          impl_->read_base_ple_row_f32_readonly(static_cast<std::uint64_t>(dr), vec);
-          const float sf = static_cast<float>(scale);
-          for (float& v : vec) {
-            v *= sf;
-            if (!std::isfinite(v)) {
-              throw std::invalid_argument("ple_overlay: scaled donor row produced non-finite float");
-            }
-          }
-          snap->rows[static_cast<std::uint64_t>(tr)] = std::move(vec);
-          if (snap->rows.size() * ple_d * sizeof(float) > kMaxPleOverlayBytes) {
-            throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
-          }
-        }
-      }
-    }
-  };
-
-  const nlohmann::json root = nlohmann::json::parse(json_body);
-  parse_json_obj(root, /*allow_path=*/true);
   if (snap->rows.empty()) {
     throw std::invalid_argument("ple_overlay: overlay produced 0 rows (use DELETE /v1/ple-overlay to clear)");
   }
   snap->overlay_bytes = static_cast<std::uint64_t>(snap->rows.size()) * static_cast<std::uint64_t>(ple_d) * sizeof(float);
-  if (save_path_opt.has_value()) {
-    snap->serialized_bytes = write_ple_overlay_binary(*save_path_opt, snap->rows, ple_d);
-  } else if (from_file) {
-    snap->serialized_bytes = loaded_file_bytes;
-  } else {
-    snap->serialized_bytes = canonical_ple_overlay_binary_bytes(snap->rows.size(), ple_d);
-  }
+  snap->serialized_bytes = canonical_ple_overlay_binary_bytes(snap->rows.size(), ple_d);
 
   {
     std::lock_guard<std::mutex> lock(impl_->mu);

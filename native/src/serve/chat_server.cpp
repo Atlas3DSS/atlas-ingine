@@ -8,12 +8,15 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <ctime>
 #include <functional>
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +27,25 @@ namespace {
 using engine::Clock;
 
 constexpr auto kPollInterval = std::chrono::milliseconds(50);  // between client-disconnect checks
+constexpr std::size_t kMaxPleOverlayHttpBodyBytes = 64ull << 20;
+
+std::string normalized_media_type(const httplib::Request& req) {
+  if (!req.has_header("Content-Type")) return {};
+  std::string raw = req.get_header_value("Content-Type");
+  if (const std::size_t semi = raw.find(';'); semi != std::string::npos) {
+    raw.resize(semi);
+  }
+  std::size_t b = 0;
+  while (b < raw.size() && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+  std::size_t e = raw.size();
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+  std::string out;
+  out.reserve(e - b);
+  for (std::size_t i = b; i < e; ++i) {
+    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(raw[i]))));
+  }
+  return out;
+}
 
 // self.path.split("?", 1)[0].rstrip("/")
 std::string route_path(const httplib::Request& req) {
@@ -671,6 +693,28 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
       return;
     }
     send_json(res, 200, ple_overlay_status_json(generator_.ple_overlay_status()));
+  } else if (path == "/v1/ple-overlay/export") {
+    if (req.has_header("Origin")) {
+      send_error(res, 403, "cross-origin requests are forbidden for /v1/ple-overlay/export");
+      return;
+    }
+    if (!supports_ple_overlay_) {
+      send_error(res, 400, "ple_overlay is not supported by this model backend");
+      return;
+    }
+    try {
+      const auto bin = generator_.export_ple_overlay_binary();
+      if (!bin.has_value()) {
+        send_error(res, 404, "no active ple_overlay to export");
+        return;
+      }
+      res.status = 200;
+      res.set_content(reinterpret_cast<const char*>(bin->data()), bin->size(), "application/octet-stream");
+    } catch (const std::invalid_argument& e) {
+      send_error(res, 400, e.what());
+    } catch (const std::exception& e) {
+      send_error(res, 500, e.what());
+    }
   } else {
     send_error(res, 404, "no route for GET " + path);
   }
@@ -680,6 +724,10 @@ void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& r
   const std::string path = route_path(req);
   if (path != "/v1/ple-overlay") {
     send_error(res, 404, "no route for DELETE " + path);
+    return;
+  }
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/ple-overlay");
     return;
   }
   if (!supports_ple_overlay_) {
@@ -717,16 +765,48 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     return;
   }
   if (is_ple_overlay) {
+    if (req.has_header("Origin")) {
+      send_error(res, 403, "cross-origin requests are forbidden for /v1/ple-overlay");
+      return;
+    }
     if (!supports_ple_overlay_) {
       send_error(res, 400, "ple_overlay is not supported by this model backend");
       return;
     }
+    const std::string media_type = normalized_media_type(req);
+    const bool is_json_ct = (media_type == "application/json");
+    const bool is_bin_ct = (media_type == "application/octet-stream");
+    if (!is_json_ct && !is_bin_ct) {
+      send_error(res, 415, "POST /v1/ple-overlay requires Content-Type: application/json or application/octet-stream");
+      return;
+    }
+    if (req.body.size() > kMaxPleOverlayHttpBodyBytes) {
+      send_error(res, 413, "ple_overlay request body exceeds 64 MiB limit");
+      return;
+    }
     try {
+      if (is_bin_ct) {
+        const auto bytes = std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(req.body.data()),
+                                                         req.body.size());
+        const model::PleOverlayStatus st = generator_.install_ple_overlay_binary(bytes);
+        send_json(res, 200, ple_overlay_status_json(st));
+        return;
+      }
       Json body = Json::parse(req.body);
       if (!body.is_object()) {
         send_error(res, 400, "request body must be a JSON object");
         return;
       }
+      if (body.contains("path")) {
+        send_error(res, 400,
+                   "ple_overlay: 'path' is forbidden over HTTP; use startup --ple-overlay or POST application/octet-stream");
+        return;
+      }
+      if (body.contains("save_path")) {
+        send_error(res, 400, "ple_overlay: 'save_path' is forbidden over HTTP; use GET /v1/ple-overlay/export");
+        return;
+      }
+      bool modified_body = false;
       if (auto eit = body.find("edits"); eit != body.end() && eit->is_array()) {
         for (Json& ed : *eit) {
           if (!ed.is_object()) continue;
@@ -747,12 +827,15 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
             }
             ed[tok_key] = ids;
             ed.erase(text_key);
+            modified_body = true;
           };
           resolve_text("target_text", "target_tokens");
           resolve_text("donor_text", "donor_tokens");
         }
       }
-      const model::PleOverlayStatus st = generator_.install_ple_overlay_json(body.dump());
+      const model::PleOverlayStatus st =
+          modified_body ? generator_.install_ple_overlay_json(body.dump())
+                        : generator_.install_ple_overlay_json(req.body);
       send_json(res, 200, ple_overlay_status_json(st));
     } catch (const Json::exception& e) {
       send_error(res, 400, std::string("invalid JSON body: ") + e.what());
@@ -1765,12 +1848,6 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     if (const auto wtr = x->job->qsa_widen_trace(); wtr.has_value()) {
       resp["qsa_widen_trace"] = qsa_widen_trace_json(*wtr);
       set_qsa_widen_headers(res, *wtr);
-    }
-    if (x->req.return_first_logits_b64 && x->prefill_stats && !x->prefill_stats->first_step_logits.empty()) {
-      const auto& fl = x->prefill_stats->first_step_logits;
-      resp["first_step_logits_dim"] = fl.size();
-      resp["first_step_logits_f32_b64"] = encode_embedding_base64(fl);
-      resp["first_step_logits_sha256"] = persona::sha256_hex(fl.data(), fl.size() * sizeof(float));
     }
     res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
     if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);

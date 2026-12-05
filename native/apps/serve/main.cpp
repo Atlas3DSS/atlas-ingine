@@ -872,8 +872,15 @@ int main(int argc, char** argv) {
     if (!is_qwen4exp && ap.given("--ple-cache-mb")) {
       throw std::invalid_argument("--ple-cache-mb is only supported for qwen4exp");
     }
-    if (!is_qwen4exp && ap.given("--ple-overlay")) {
-      throw std::invalid_argument("--ple-overlay is only supported for qwen4exp");
+    if (ap.given("--ple-overlay")) {
+      if (!is_qwen4exp) {
+        std::cerr << "ingine-serve: error: --ple-overlay is only supported for qwen4exp\n";
+        return 2;
+      }
+      if (fake) {
+        std::cerr << "ingine-serve: error: --ple-overlay cannot be combined with --fake\n";
+        return 2;
+      }
     }
     if (is_qwen4exp) {
       if (parsed_loopcd_mode != ingine::model::LoopCdMode::Off) {

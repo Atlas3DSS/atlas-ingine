@@ -226,6 +226,8 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   [[nodiscard]] bool supports_ple_overlay() const override;
   [[nodiscard]] ingine::model::PleOverlayStatus ple_overlay_status() const override;
   ingine::model::PleOverlayStatus install_ple_overlay_json(std::string_view json_body) override;
+  ingine::model::PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> bytes) override;
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> export_ple_overlay_binary() const override;
   ingine::model::PleOverlayStatus clear_ple_overlay() override;
   void load_ple_overlay_file(const std::filesystem::path& path);
   [[nodiscard]] ingine::QsaDecodeStats qsa_decode_stats() const override;

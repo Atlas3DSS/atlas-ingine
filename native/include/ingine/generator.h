@@ -603,10 +603,16 @@ class Generator {
     throw std::invalid_argument("qsa_widen is not supported by this generator backend");
   }
 
-  // ---- Optional live Room-B PLE n-gram overlay interface (GET/POST/DELETE /v1/ple-overlay)
+  // ---- Optional live Room-B PLE n-gram overlay interface (GET/POST/DELETE /v1/ple-overlay, GET /v1/ple-overlay/export)
   virtual bool supports_ple_overlay() const { return false; }
   virtual PleOverlayStatus ple_overlay_status() const { return {}; }
   virtual PleOverlayStatus install_ple_overlay_json(std::string_view /*json_body*/) {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  virtual PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> /*bytes*/) {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  virtual std::optional<std::vector<std::uint8_t>> export_ple_overlay_binary() const {
     throw std::invalid_argument("ple_overlay is not supported by this generator backend");
   }
   virtual PleOverlayStatus clear_ple_overlay() {
