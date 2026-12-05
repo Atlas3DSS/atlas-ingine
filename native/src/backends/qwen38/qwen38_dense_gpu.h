@@ -228,6 +228,8 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   // ingine::model::Generator
   std::string model_id() const override;
   std::string model_family() const override { return "qwen3_5"; }
+  std::string backend_name() const override;
+  std::string device_arch() const override;
   int max_model_len() const override;
   bool elastic_kv_enabled() const override;
   int dense_max_model_len() const override;

@@ -20,6 +20,8 @@ class ArgParser {
   void option(const std::string& name, std::string metavar, std::string help, double* out);
   // Exactly one (required) or at most one of these previously declared arguments may be given.
   void exclusive(std::vector<std::string> names, bool required);
+  // Optional trailing text printed after the options list in --help.
+  void epilogue(std::string text);
 
   // Exits the process on --help (status 0) and on errors (status 2).
   void parse(int argc, char** argv);
@@ -48,7 +50,7 @@ class ArgParser {
   const Arg* lookup(const std::string& name) const;
   void store(Arg& arg, const std::string& value);
 
-  std::string prog_, description_;
+  std::string prog_, description_, epilogue_;
   std::vector<Arg> args_;
   std::vector<Group> groups_;
 };

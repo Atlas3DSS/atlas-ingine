@@ -69,6 +69,8 @@ void ArgParser::exclusive(std::vector<std::string> names, bool required) {
   groups_.push_back(Group{std::move(names), required});
 }
 
+void ArgParser::epilogue(std::string text) { epilogue_ = std::move(text); }
+
 const ArgParser::Arg* ArgParser::lookup(const std::string& name) const {
   for (const Arg& a : args_) {
     if (a.name == name) return &a;
@@ -214,6 +216,10 @@ std::string ArgParser::help() const {
       left += "\n" + std::string(24, ' ');
     }
     out += left + a.help + "\n";
+  }
+  if (!epilogue_.empty()) {
+    out += "\n" + epilogue_;
+    if (epilogue_.back() != '\n') out += "\n";
   }
   return out;
 }

@@ -309,6 +309,60 @@ class AutoTunerTests(unittest.TestCase):
         for p_name in ("cpu-dev", "sm70", "legacy-fp16", "install"):
             self.assertIn(p_name, valid_presets)
 
+    def test_mixed_arch_3x_pro6000_plus_1x_h200_prefers_blackwell_and_warns_excluded(self) -> None:
+        # Synthetic 3x RTX PRO 6000 (96 GB, sm_120a) + 1x H200 NVL (141 GB, sm_90) at index 1.
+        gpus = [
+            _gpu(0, "NVIDIA RTX PRO 6000 Blackwell", 97887, "12.0", free_mib=97000),
+            _gpu(1, "NVIDIA H200 NVL", 143771, "9.0", free_mib=143000),
+            _gpu(2, "NVIDIA RTX PRO 6000 Blackwell", 97887, "12.0", free_mib=97000),
+            _gpu(3, "NVIDIA RTX PRO 6000 Blackwell", 97887, "12.0", free_mib=97000),
+        ]
+        hw = _make_hw(gpus, binaries={})
+
+        # Default single-worker plan must pick a faster Blackwell card (sm_120a), NOT the slower H200 (sm_90),
+        # and must explicitly list every excluded GPU with a --array 4 --layout dp hint.
+        plan = mod.build_plan(hw)
+        self.assertEqual(plan["layout"], "single")
+        self.assertEqual(plan["workers"][0]["cuda_visible_devices"], "0")
+        self.assertEqual(plan["workers"][0]["arch"], "sm_120a")
+        self.assertNotIn("build-sm90", plan["binary_path"])
+        self.assertEqual({eg["index"] for eg in plan["excluded_gpus"]}, {1, 2, 3})
+        self.assertTrue(any("Mixed-architecture" in w and "sm_120a" in w for w in plan["warnings"]))
+        self.assertTrue(
+            any("Excluded 3 GPU(s)" in w and "NVIDIA H200 NVL" in w and "--array 4 --layout dp" in w for w in plan["warnings"])
+        )
+
+        # 3-worker DP must populate the 3 Blackwell cards first and explicitly warn that H200 was left out.
+        plan_dp3 = mod.build_plan(hw, array_count=3, layout="dp", port=8100)
+        self.assertEqual(plan_dp3["layout"], "dp")
+        self.assertEqual([w["cuda_visible_devices"] for w in plan_dp3["workers"]], ["0", "2", "3"])
+        self.assertTrue(all(w["arch"] == "sm_120a" for w in plan_dp3["workers"]))
+        self.assertEqual([eg["index"] for eg in plan_dp3["excluded_gpus"]], [1])
+        self.assertTrue(any("Excluded 1 GPU(s)" in w and "GPU 1 NVIDIA H200 NVL" in w for w in plan_dp3["warnings"]))
+
+        # 4-worker DP spans all 4 cards with per-architecture binaries and deduplicated build commands.
+        plan_dp4 = mod.build_plan(hw, array_count=4, layout="dp", port=8100)
+        self.assertEqual(plan_dp4["layout"], "dp")
+        self.assertEqual(len(plan_dp4["workers"]), 4)
+        self.assertEqual([w["cuda_visible_devices"] for w in plan_dp4["workers"]], ["0", "2", "3", "1"])
+        self.assertEqual([w["arch"] for w in plan_dp4["workers"]], ["sm_120a", "sm_120a", "sm_120a", "sm_90"])
+        self.assertEqual(plan_dp4["excluded_gpus"], [])
+        self.assertEqual(plan_dp4["build_command"].count("bash scripts/install.sh --build-only"), 1)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=90", plan_dp4["build_command"])
+
+    def test_mixed_arch_undersized_newer_gpu_does_not_override_fitting_older_gpu(self) -> None:
+        # 8 GB Blackwell card cannot fit Large (20.2 GB); 24 GB RTX 3090 must still be selected.
+        gpus = [
+            _gpu(0, "NVIDIA GeForce RTX 5060", 8192, "12.0", free_mib=7800),
+            _gpu(1, "NVIDIA GeForce RTX 3090", 24576, "8.6", free_mib=24000),
+        ]
+        hw = _make_hw(gpus, binaries={})
+        plan = mod.build_plan(hw, tier_id="large", ctx=65536)
+        self.assertEqual(plan["workers"][0]["cuda_visible_devices"], "1")
+        self.assertEqual(plan["workers"][0]["arch"], "sm_86")
+        self.assertEqual([eg["index"] for eg in plan["excluded_gpus"]], [0])
+        self.assertIn("insufficient free VRAM", plan["excluded_gpus"][0]["reason"])
+
 
 class SetupProcessTests(unittest.TestCase):
     def test_approved_cpu_download_requests_only_displayed_files(self) -> None:

@@ -1,11 +1,14 @@
 #include "backends/qwen38/qwen38_manifest.h"
 
+#include "engine/log.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -318,7 +321,8 @@ struct ParsedSafetensorHeader {
 };
 
 ParsedSafetensorHeader inspect_safetensors_shard_fd(const std::filesystem::path& path, const std::string& shard_name,
-                                                    bool hash_payload) {
+                                                    bool hash_payload, std::size_t shard_idx = 0,
+                                                    std::size_t shard_count = 0) {
   ScopedFd fd(open_readonly_fd(path, "safetensors shard"));
   const struct stat st = fstat_regular(fd.get(), path);
   const std::uint64_t file_size = static_cast<std::uint64_t>(st.st_size);
@@ -390,6 +394,21 @@ ParsedSafetensorHeader inspect_safetensors_shard_fd(const std::filesystem::path&
   parsed.file_info.payload_hashed = hash_payload;
 
   if (hash_payload) {
+    constexpr std::uint64_t kProgressMinShardBytes = 64ull << 20;
+    constexpr std::uint64_t kClockCheckStrideBytes = 64ull << 20;
+    const bool track_progress = (file_size >= kProgressMinShardBytes);
+    const auto t_hash0 = std::chrono::steady_clock::now();
+    auto t_last_log = t_hash0;
+    std::uint64_t next_check_at = parsed.data_base_offset + kClockCheckStrideBytes;
+    if (track_progress) {
+      if (shard_count > 0) {
+        ingine::engine::server_log().info("qwen38-dense: verifying shard {}/{} ({}, {:.2f} GiB)...", shard_idx + 1,
+                                          shard_count, shard_name, double(file_size) / double(1ull << 30));
+      } else {
+        ingine::engine::server_log().info("qwen38-dense: verifying shard {} ({:.2f} GiB)...", shard_name,
+                                          double(file_size) / double(1ull << 30));
+      }
+    }
     std::uint64_t total_read = parsed.data_base_offset;
     std::array<char, 65536> buf{};
     while (true) {
@@ -405,11 +424,41 @@ ParsedSafetensorHeader inspect_safetensors_shard_fd(const std::filesystem::path&
       }
       hasher.update(buf.data(), static_cast<std::size_t>(chunk));
       total_read += chunk;
+      if (track_progress && total_read >= next_check_at) {
+        next_check_at = total_read + kClockCheckStrideBytes;
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - t_last_log).count() >= 10.0) {
+          t_last_log = now;
+          const double pct = 100.0 * double(total_read) / double(file_size);
+          const double elapsed_s = std::chrono::duration<double>(now - t_hash0).count();
+          if (shard_count > 0) {
+            ingine::engine::server_log().info("qwen38-dense: verifying shard {}/{} ({}) {:.2f}/{:.2f} GiB ({:.0f}%, {:.1f}s)",
+                                              shard_idx + 1, shard_count, shard_name,
+                                              double(total_read) / double(1ull << 30),
+                                              double(file_size) / double(1ull << 30), pct, elapsed_s);
+          } else {
+            ingine::engine::server_log().info("qwen38-dense: verifying shard {} {:.2f}/{:.2f} GiB ({:.0f}%, {:.1f}s)",
+                                              shard_name, double(total_read) / double(1ull << 30),
+                                              double(file_size) / double(1ull << 30), pct, elapsed_s);
+          }
+        }
+      }
     }
     if (total_read != file_size) {
       throw std::invalid_argument("concurrent shard truncation detected while hashing " + path.string());
     }
     parsed.file_info.sha256 = hasher.finalize();
+    if (track_progress) {
+      const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_hash0).count();
+      if (shard_count > 0) {
+        ingine::engine::server_log().info("qwen38-dense: verified shard {}/{} ({}, {:.2f} GiB) in {:.1f}s",
+                                          shard_idx + 1, shard_count, shard_name,
+                                          double(file_size) / double(1ull << 30), elapsed_s);
+      } else {
+        ingine::engine::server_log().info("qwen38-dense: verified shard {} ({:.2f} GiB) in {:.1f}s", shard_name,
+                                          double(file_size) / double(1ull << 30), elapsed_s);
+      }
+    }
   }
   return parsed;
 }
@@ -643,6 +692,12 @@ Qwen38StreamResult Qwen38Manifest::stream_verified_open_fd(
     std::vector<std::uint8_t> buf(chunk_bytes);
     Sha256 h;
     std::uint64_t offset = 0;
+    constexpr std::uint64_t kStreamProgressMinBytes = 64ull << 20;
+    constexpr std::uint64_t kStreamClockStrideBytes = 64ull << 20;
+    const bool track_stream_progress = (v.byte_size >= kStreamProgressMinBytes);
+    const auto t_stream0 = std::chrono::steady_clock::now();
+    auto t_stream_log = t_stream0;
+    std::uint64_t next_stream_check = kStreamClockStrideBytes;
     while (true) {
       const ssize_t got = ::pread(fd, buf.data(), buf.size(), static_cast<off_t>(offset));
       if (got < 0) {
@@ -660,6 +715,18 @@ Qwen38StreamResult Qwen38Manifest::stream_verified_open_fd(
         on_chunk(offset, std::span<const std::uint8_t>(buf.data(), static_cast<std::size_t>(chunk)));
       }
       offset += chunk;
+      if (track_stream_progress && offset >= next_stream_check && offset < v.byte_size) {
+        next_stream_check = offset + kStreamClockStrideBytes;
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - t_stream_log).count() >= 10.0) {
+          t_stream_log = now;
+          const double pct = 100.0 * double(offset) / double(v.byte_size);
+          const double elapsed_s = std::chrono::duration<double>(now - t_stream0).count();
+          ingine::engine::server_log().info("qwen38-dense: streaming verified {} {:.2f}/{:.2f} GiB ({:.0f}%, {:.1f}s)",
+                                            filename, double(offset) / double(1ull << 30),
+                                            double(v.byte_size) / double(1ull << 30), pct, elapsed_s);
+        }
+      }
     }
 
     const struct stat st_post = fstat_regular(fd, filename);
@@ -854,9 +921,10 @@ Qwen38Manifest Qwen38Manifest::inspect(const std::filesystem::path& model_dir, b
 
   std::unordered_map<std::string, ParsedSafetensorHeader> parsed_shards;
   Sha256 shard_set_hash;
-  for (const std::string& shard : manifest.shard_files) {
+  for (std::size_t si = 0; si < manifest.shard_files.size(); ++si) {
+    const std::string& shard = manifest.shard_files[si];
     const std::filesystem::path sp = model_dir / shard;
-    auto hdr = inspect_safetensors_shard_fd(sp, shard, hash_shards);
+    auto hdr = inspect_safetensors_shard_fd(sp, shard, hash_shards, si, manifest.shard_files.size());
     manifest.shard_sizes.emplace(shard, hdr.file_size);
     std::string digest_note = "header_verified";
     if (hash_shards) {

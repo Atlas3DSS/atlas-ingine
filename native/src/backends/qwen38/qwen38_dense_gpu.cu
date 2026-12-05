@@ -6,6 +6,8 @@
 #include "backends/qwen38/qwen38_parked_cache.h"
 #include "backends/qwen38/qwen38_tc_sm120.h"
 #include "core/device.h"
+#include "core/hal.h"
+#include "engine/log.h"
 #include "ingine/elastic_kv_policy.h"
 
 #include <cublasLt.h>
@@ -382,6 +384,8 @@ std::int32_t sample_token_from_logits(std::span<const float> logits, int vocab_s
 
 struct Qwen38DenseBackend::Impl {
   DeviceContext ctx;
+  std::string backend_name;
+  std::string device_arch;
   Qwen38Manifest manifest;
   Qwen38DenseLoadOptions opts;
 
@@ -3759,6 +3763,11 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
                                 std::to_string(kQwen38MaxSupportedBatch) + "]");
   }
   impl_->opts = options;
+  const ingine::hal::DeviceCaps dev_caps = ingine::hal::query_device_caps(options.device_id);
+  impl_->backend_name = ingine::hal::backend_name(dev_caps.backend);
+  impl_->device_arch = dev_caps.arch_name;
+  auto& log = ingine::engine::server_log();
+  const auto t_total0 = std::chrono::steady_clock::now();
   if (const char* env_ba = std::getenv("INGINE_QWEN38_FUSED_IN_PROJ_BA"); env_ba && env_ba[0] == '0') {
     impl_->opts.use_fused_in_proj_ba = false;
   }
@@ -3766,6 +3775,9 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
     impl_->opts.use_gdn_conv_ring = false;
   }
 
+  log.info("qwen38-dense: loading {} on device {} ({}, backend={}, arch={}, verify_pins={})",
+           options.model_dir.string(), options.device_id, dev_caps.name, impl_->backend_name, impl_->device_arch,
+           options.verify_pins ? "on" : "off");
   const auto t_sha0 = std::chrono::steady_clock::now();
   if (options.verify_pins) {
     if (options.expected_pins.has_value()) {
@@ -3781,6 +3793,18 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   const double sha_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sha0).count();
 
   const auto& m = impl_->manifest;
+  std::uint64_t total_shard_bytes = 0;
+  for (const auto& [sname, sbytes] : m.shard_sizes) total_shard_bytes += sbytes;
+  const bool log_shard_progress = (total_shard_bytes >= (64ull << 20));
+  if (log_shard_progress) {
+    log.info("qwen38-dense: manifest verified in {:.1f}s ({} shard(s), {:.2f} GiB on disk, {:.2f} GiB active text weights, pins_verified={}); uploading weights...",
+             sha_ms / 1000.0, m.shard_files.size(), double(total_shard_bytes) / double(1ull << 30),
+             double(m.memory_budget.text_weight_bytes) / double(1ull << 30),
+             (options.verify_pins && m.checkpoint.verification_level == ingine::model::VerificationLevel::PinnedVerified &&
+              m.checkpoint.shard_digests_verified)
+                 ? "true"
+                 : "false");
+  }
   const auto& c = m.config;
   c.validate();
   const int eff_logical_max_ctx = (options.logical_max_ctx > 0) ? options.logical_max_ctx : options.max_ctx;
@@ -3964,11 +3988,26 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   }
 
   const bool is_pinned = load_stats_.pins_verified;
-  for (const std::string& shard : m.shard_files) {
+  std::uint64_t uploaded_shard_bytes = 0;
+  for (std::size_t si = 0; si < m.shard_files.size(); ++si) {
+    const std::string& shard = m.shard_files[si];
+    const auto sz_it = m.shard_sizes.find(shard);
+    const std::uint64_t shard_bytes = (sz_it != m.shard_sizes.end()) ? sz_it->second : 0ull;
+    if (log_shard_progress) {
+      log.info("qwen38-dense: loading shard {}/{} ({}, {:.2f} GiB, verified_stream={})", si + 1,
+               m.shard_files.size(), shard, double(shard_bytes) / double(1ull << 30), is_pinned ? "on" : "off");
+    }
     const auto shard_it = by_shard.find(shard);
     if (shard_it == by_shard.end() || shard_it->second.empty()) {
       if (is_pinned) {
         (void)m.stream_verified_file(options.model_dir, shard, {}, {}, {}, 4ull << 20);
+      }
+      uploaded_shard_bytes += shard_bytes;
+      if (log_shard_progress) {
+        const double up_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ld0).count();
+        log.info("qwen38-dense: shard {}/{} complete ({:.2f}/{:.2f} GiB, {:.1f}s elapsed)", si + 1,
+                 m.shard_files.size(), double(uploaded_shard_bytes) / double(1ull << 30),
+                 double(total_shard_bytes) / double(1ull << 30), up_s);
       }
       continue;
     }
@@ -4028,6 +4067,13 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
       (void)m.stream_verified_file(options.model_dir, shard, on_chunk, {}, on_abort, 4ull << 20);
     } else {
       stream_unpinned_shard(m, options.model_dir, shard, on_chunk, on_abort);
+    }
+    uploaded_shard_bytes += shard_bytes;
+    if (log_shard_progress) {
+      const double up_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ld0).count();
+      log.info("qwen38-dense: shard {}/{} complete ({:.2f}/{:.2f} GiB, {:.1f}s elapsed)", si + 1,
+               m.shard_files.size(), double(uploaded_shard_bytes) / double(1ull << 30),
+               double(total_shard_bytes) / double(1ull << 30), up_s);
     }
   }
 
@@ -4136,6 +4182,10 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   impl_->decode_single_tok.resize(1);
 
   if (impl_->use_tc_sm120) {
+    const auto t_repack0 = std::chrono::steady_clock::now();
+    if (log_shard_progress) {
+      log.info("qwen38-dense: repacking projections for sm_120a Tensor Cores...");
+    }
     CUDA_CHECK(cudaDeviceSynchronize());
     std::size_t max_w_bytes = 0;
     std::size_t max_s_bytes = 0;
@@ -4211,6 +4261,11 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
     load_stats_.tc_sm120_enabled = true;
     load_stats_.tc_sm120_repacked_nvfp4 = repacked_nvfp4;
     load_stats_.tc_sm120_repacked_fp8 = repacked_fp8;
+    if (log_shard_progress) {
+      const double repack_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_repack0).count();
+      log.info("qwen38-dense: repacked {} NVFP4 + {} FP8 projections for sm_120a in {:.1f}s", repacked_nvfp4,
+               repacked_fp8, repack_s);
+    }
   }
 
   impl_->scratch_bytes =
@@ -4440,6 +4495,11 @@ Qwen38DenseBackend::Qwen38DenseBackend(const Qwen38DenseLoadOptions& options)
   load_stats_.scratch_device_bytes = impl_->scratch_bytes;
   const std::uint64_t post_load_used = vram_free_before > vram_free_after ? (vram_free_before - vram_free_after) : 0ull;
   load_stats_.peak_vram_bytes = std::max(post_load_used, load_stats_.tc_sm120_repack_peak_vram_bytes);
+  const double total_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_total0).count();
+  log.info("qwen38-dense: ready in {:.1f}s (backend={}, arch={}, weights={:.2f} GiB, vram_used={:.2f} GiB, max_ctx={}, kv_mode={})",
+           total_s, impl_->backend_name, impl_->device_arch,
+           double(load_stats_.weights_device_bytes) / double(1ull << 30),
+           double(load_stats_.peak_vram_bytes) / double(1ull << 30), eff_logical_max_ctx, kv_mode_str);
 }
 
 Qwen38DenseBackend::~Qwen38DenseBackend() = default;
@@ -4447,6 +4507,10 @@ Qwen38DenseBackend::~Qwen38DenseBackend() = default;
 const Qwen38Manifest& Qwen38DenseBackend::manifest() const noexcept { return impl_->manifest; }
 
 std::string Qwen38DenseBackend::model_id() const { return profile_.model_id; }
+
+std::string Qwen38DenseBackend::backend_name() const { return impl_->backend_name; }
+
+std::string Qwen38DenseBackend::device_arch() const { return impl_->device_arch; }
 
 int Qwen38DenseBackend::max_model_len() const { return profile_.max_ctx; }
 

@@ -1,5 +1,7 @@
 #include "model/deepseek/gpu_backend.h"
 
+#include "core/hal.h"
+#include "engine/log.h"
 #include "model/deepseek/cuda_ops.h"
 #include "model/deepseek/ggml_tables.h"
 #include "model/deepseek/safetensors_reader.h"
@@ -705,6 +707,10 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
         return gpu_cfg_.device_id;
       }()) {
   ctx_.bind_to_current_thread();
+  const auto t_init0 = std::chrono::steady_clock::now();
+  const ingine::hal::DeviceCaps dev_caps = ingine::hal::query_device_caps(ctx_.device);
+  backend_name_ = ingine::hal::backend_name(dev_caps.backend);
+  device_arch_ = dev_caps.arch_name;
 
   if (gpu_cfg_.max_ctx > 0) {
     options_.max_ctx = gpu_cfg_.max_ctx;
@@ -795,6 +801,22 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
   if (!host_store_.init(pack_, gpu_cfg_.placement, gpu_cfg_.require_verified_pack, &err)) {
     throw std::runtime_error("DeepSeekGpuBackend: host store init failed: " + err);
   }
+  {
+    const auto& pl = host_store_.plan();
+    const uint64_t total_model_bytes = pl.vram_dense_bytes + pl.vram_static_routed_bytes + pl.host_routed_bytes;
+    if (total_model_bytes >= (64ULL << 20)) {
+      ingine::engine::server_log().info(
+          "deepseek-v41-cuda: placement on device {} ({}, arch={}): dense_vram={:.2f} GiB, static_routed_vram={:.2f} GiB, "
+          "vram_lru_slots={}, host_routed_ram={:.2f} GiB, engram_mmap={:.2f} GiB (verified_pack={})",
+          ctx_.device, dev_caps.name, device_arch_,
+          double(pl.vram_dense_bytes) / double(1ULL << 30),
+          double(pl.vram_static_routed_bytes) / double(1ULL << 30),
+          pl.vram_lru_num_slots,
+          double(pl.host_routed_bytes) / double(1ULL << 30),
+          double(pl.nvme_engram_bytes) / double(1ULL << 30),
+          pack_.verified_pack ? "true" : "false");
+    }
+  }
 
   CUDA_CHECK(cudaEventCreateWithFlags(&compute_done_ev_, cudaEventDisableTiming));
   for (int i = 0; i < kDmaTimerSlots; ++i) {
@@ -836,6 +858,19 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
   session_in_use_.assign(static_cast<size_t>(n_slots), false);
   batch_slots_.resize(static_cast<size_t>(n_slots));
   update_peak_vram_and_rss();
+  {
+    const auto& pl = host_store_.plan();
+    const uint64_t total_model_bytes = pl.vram_dense_bytes + pl.vram_static_routed_bytes + pl.host_routed_bytes;
+    if (total_model_bytes >= (64ULL << 20)) {
+      const double init_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_init0).count();
+      ingine::engine::server_log().info(
+          "deepseek-v41-cuda: ready in {:.1f}s (backend={}, arch={}, dense_vram={:.2f} GiB, host_routed={:.2f} GiB, max_ctx={})",
+          init_s, backend_name_, device_arch_,
+          double(dense_vram_bytes_) / double(1ULL << 30),
+          double(pl.host_routed_bytes) / double(1ULL << 30),
+          gpu_cfg_.max_ctx);
+    }
+  }
 }
 
 void DeepSeekGpuBackend::init_cold_payload_tier() {
@@ -3814,31 +3849,30 @@ void register_deepseek_cuda_backend() {
             gpu_cfg.thermal.rehydrate_top_k = *rt.elastic_retrieval.rehydrate_top_k;
           }
 
+          if (rt.deep_pins_json.empty() && !rt.deep_allow_unverified) {
+            throw std::invalid_argument(
+                "deepseek-v41-cuda requires --deep-pins-json (pinned verification) or explicit --deep-allow-unverified");
+          }
+
+          const bool is_st = is_deepseek_safetensors_dir(rt.model_dir.string());
           GgufPack pack;
           std::string err;
-          if (is_deepseek_safetensors_dir(rt.model_dir.string())) {
-            if (!load_deepseek_safetensors_pack(rt.model_dir.string(),
-                                                /*verify_shard_sha256=*/!rt.deep_allow_unverified,
-                                                &pack, &err)) {
-              throw std::runtime_error("deepseek-v41-cuda: Safetensors pack load failed: " + err);
-            }
-          } else if (!rt.deep_pins_json.empty()) {
+          if (!rt.deep_pins_json.empty()) {
             ExpectedGgufPackPin pin;
             const std::string key = rt.deep_pin_key.empty() ? "primary" : rt.deep_pin_key;
             if (!load_expected_pack_pin_from_json(rt.deep_pins_json.string(), key, &pin, &err)) {
               throw std::runtime_error("deepseek-v41-cuda: failed to load pin JSON '" +
                                        rt.deep_pins_json.string() + "': " + err);
             }
-            if (!load_verified_gguf_pack(rt.model_dir.string(), pin, &pack, &err)) {
-              throw std::runtime_error("deepseek-v41-cuda: GGUF pack verification failed: " + err);
-            }
-          } else if (rt.deep_allow_unverified) {
-            if (!load_gguf_pack(rt.model_dir.string(), &pack, &err)) {
-              throw std::runtime_error("deepseek-v41-cuda: load_gguf_pack failed: " + err);
+            if (!load_deepseek_pack_auto(rt.model_dir.string(), &pin, /*allow_unverified=*/false, &pack, &err)) {
+              throw std::runtime_error(std::string("deepseek-v41-cuda: ") +
+                                       (is_st ? "Safetensors" : "GGUF") + " pack verification failed: " + err);
             }
           } else {
-            throw std::invalid_argument(
-                "deepseek-v41-cuda requires Safetensors directory, --deep-pins-json, or explicit --deep-allow-unverified");
+            if (!load_deepseek_pack_auto(rt.model_dir.string(), nullptr, /*allow_unverified=*/true, &pack, &err)) {
+              throw std::runtime_error(std::string("deepseek-v41-cuda: ") +
+                                       (is_st ? "Safetensors" : "GGUF") + " pack load failed: " + err);
+            }
           }
 
           DeepSeekBackendProfileOptions profile;
