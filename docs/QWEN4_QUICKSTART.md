@@ -254,7 +254,7 @@ When `qsa_widen` is active, the JSON response includes `"qsa_widen_trace"` and f
 
 ### Live Room-B PLE Overlay HTTP Contract (`/v1/ple-overlay`)
 
-HTTP overlay routes never read or write server filesystem paths; startup file loading is strictly CLI-only (`--ple-overlay`). Any request carrying a browser `Origin` header on `POST /v1/ple-overlay`, `DELETE /v1/ple-overlay`, or `GET /v1/ple-overlay/export` is rejected with HTTP **`403`**.
+HTTP overlay routes never read or write server filesystem paths; startup file loading is strictly CLI-only (`--ple-overlay`). Any request carrying a browser `Origin` header on `POST /v1/ple-overlay`, `DELETE /v1/ple-overlay`, or `GET /v1/ple-overlay/export` is rejected with HTTP **`403`**. Like other `ingine-serve` routes, `/v1/ple-overlay` has no authentication (any local process that can reach the port can install or remove a patch, and the `64 MiB` limit is enforced after receipt of the HTTP body); keep the server bound to `127.0.0.1` on trusted hosts.
 
 - `GET /v1/ple-overlay`: returns HTTP `200` status JSON (or HTTP `400` on backends without a PLE table).
 - `GET /v1/ple-overlay/export`: returns HTTP `200` (`Content-Type: application/octet-stream`) with canonical `.pleovl` binary bytes (`24 + N * (8 + ple_head_dim * 4)` bytes, equal to `serialized_bytes`), HTTP `404` when inactive, HTTP `400` on unsupported backends, or HTTP `403` if an `Origin` header is present.
