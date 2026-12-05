@@ -1,0 +1,22 @@
+{
+  "ok": true,
+  "skipped": true,
+  "preset": "hip-strix-dev",
+  "serve_bin": "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+  "ctest_summary": {
+    "passed": 0,
+    "failed": 0,
+    "skipped": 0,
+    "total_observed": 0
+  },
+  "zero_cuda_audit": {
+    "zero_cuda_clean": true,
+    "checked": [
+      {
+        "binary": "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+        "returncode": 0,
+        "cuda_libs": []
+      }
+    ]
+  }
+}

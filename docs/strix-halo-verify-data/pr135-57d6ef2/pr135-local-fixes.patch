@@ -1,0 +1,67 @@
+diff --git a/native/models/Inkling-2-Mini b/native/models/Inkling-2-Mini
+new file mode 120000
+index 0000000..1115794
+--- /dev/null
++++ b/native/models/Inkling-2-Mini
+@@ -0,0 +1 @@
++/home/gpayton/models/Inkling-2-Mini-ingine
+\ No newline at end of file
+diff --git a/native/src/kernels/common/log_scale_tau.h b/native/src/kernels/common/log_scale_tau.h
+index 3ff4cd7..cd4ccc1 100644
+--- a/native/src/kernels/common/log_scale_tau.h
++++ b/native/src/kernels/common/log_scale_tau.h
+@@ -17,7 +17,7 @@
+ 
+ #include <cmath>
+ 
+-#ifdef __CUDACC__
++#if defined(__CUDACC__) || defined(__HIPCC__)
+ #define INGINE_TAU_HD __host__ __device__
+ #else
+ #define INGINE_TAU_HD
+diff --git a/native/src/kernels/dense/gemv.cu b/native/src/kernels/dense/gemv.cu
+index 9489cb2..ff5ad40 100644
+--- a/native/src/kernels/dense/gemv.cu
++++ b/native/src/kernels/dense/gemv.cu
+@@ -841,8 +841,12 @@ __global__ void __launch_bounds__(32 * SPLITK) gemv_blk_v70_kernel(const uint8_t
+ #else
+   (void) w, (void) rows, (void) blk_off, (void) blk_soff, (void) q8s, (void) zero, (void) epi, (void) cs, (void) warp,
+       (void) lane, (void) g, (void) t, (void) r0;
++#ifdef __HIP__
++  __builtin_trap();  // (block-table matrices are built for sm_70 only: weights_gguf)
++#else
+   __trap();  // (block-table matrices are built for sm_70 only: weights_gguf)
+ #endif
++#endif
+ }
+ 
+ __global__ void dequant_blocked_kernel(const uint8_t* __restrict__ w, const std::int64_t* __restrict__ blk_off,
+@@ -937,8 +941,13 @@ __global__ void __launch_bounds__(128) gemv_q5_k_kernel(const uint8_t* __restric
+ #pragma unroll
+       for (int m = 0; m < M; ++m) {
+         const ActT* xm = x + size_t(m) * K;
++#ifdef __HIP__
++        const float x0 = act::to_float(xm[col0]);
++        const float x1 = act::to_float(xm[col1]);
++#else
+         const float x0 = act::to_float(__ldg(xm + col0));
+         const float x1 = act::to_float(__ldg(xm + col1));
++#endif
+         acc[m] = fmaf(w0, x0, acc[m]);
+         acc[m] = fmaf(w1, x1, acc[m]);
+       }
+diff --git a/native/src/model/CMakeLists.txt b/native/src/model/CMakeLists.txt
+index 0104ead..a3cc0aa 100644
+--- a/native/src/model/CMakeLists.txt
++++ b/native/src/model/CMakeLists.txt
+@@ -36,6 +36,10 @@ target_link_libraries(ingine_model PUBLIC
+   ingine_kernels_head
+   nlohmann_json::nlohmann_json
+   ${INGINE_GPU_RUNTIME_TARGET})
++if(INGINE_BACKEND STREQUAL "HIP")
++  # local: qwen38 host validation ops live in qwen38_cpu, transitively linked only via qwen38_cuda on CUDA
++  target_link_libraries(ingine_model PUBLIC ingine_qwen38_cpu)
++endif()
+ if(INGINE_BACKEND STREQUAL "CUDA")
+   target_link_libraries(ingine_model PUBLIC
+     ingine_qwen38_cuda

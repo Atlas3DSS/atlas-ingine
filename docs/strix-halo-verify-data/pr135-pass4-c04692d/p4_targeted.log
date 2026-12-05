@@ -1,0 +1,48 @@
+Test project /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151
+    Start  18: batch_spec_parity
+1/3 Test  #18: batch_spec_parity ................   Passed  166.65 sec
+    Start  77: model_reuse
+2/3 Test  #77: model_reuse ......................***Failed  454.06 sec
+device memory low: released 2 VRAM parked conversation(s)
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 200 tokens): 64 tokens
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 1300 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 200 tokens): 64 tokens
+  DIAG sampled G=200: g_len=200 x_reuse=checkpoint/900 z_reuse=extend/900 first_diff=13 len=(64 vs 64) tok=(4542 vs 14798) rounds=(59 vs 59) acc=(4 vs 4)
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 1300 tokens): 64 tokens
+  DIAG sampled G=1300: g_len=1300 x_reuse=checkpoint/900 z_reuse=extend/900 first_diff=14 len=(64 vs 64) tok=(89 vs 4542) rounds=(56 vs 59) acc=(7 vs 4)
+PASS interleaved conversations, 2048 MiB parking without spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking without spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking without spec: follow-ups reuse none 0 / none 0, outputs equal
+PASS a failed allocation releases the parked conversations and the request completes (reuse checkpoint, then none)
+PASS interleaved conversations, 2048 MiB parking with spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking with spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking with spec: follow-ups reuse none 0 / none 0, outputs equal
+SOME FAILED
+
+    Start 116: spec_conditional_fallback
+3/3 Test #116: spec_conditional_fallback ........***Failed   26.51 sec
+INFO paired SWITCH-vs-eager comparison unavailable on this device (conditional SWITCH unsupported); eager path qualified
+PASS device reports conditional SWITCH unavailable
+PASS eager run executed speculative rounds
+PASS all phases executed on the eager speculative path without SWITCH
+PASS eager forced replay exercised draft rejection / rollback
+PASS hooked persona profile alters output vs unhooked baseline on eager path
+FAIL unhooked decode after hooked request restores baseline on eager path
+  DIAG unhooked_after vs turn1: first_diff=42 len=(64 vs 64) tok=(151004 vs 151501) reuse=(none/0 vs none/0) rounds=(33 vs 65) acc=(31 vs 65)
+
+FAILED (1 failures)
+
+
+33% tests passed, 2 tests failed out of 3
+
+Label Time Summary:
+batch    = 166.65 sec*proc (1 test)
+gpu      = 647.22 sec*proc (3 tests)
+model    = 647.22 sec*proc (3 tests)
+
+Total Test time (real) = 647.23 sec
+
+The following tests FAILED:
+	 77 - model_reuse (Failed)                              gpu model
+	116 - spec_conditional_fallback (Failed)                gpu model
+Errors while running CTest

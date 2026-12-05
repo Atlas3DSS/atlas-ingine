@@ -1,0 +1,1462 @@
+{
+  "schema_version": "atlas-strix-full-parity/v1",
+  "timestamp_utc": "2026-12-05T03:37:45Z",
+  "node_label": "solomon",
+  "fake_smoke": false,
+  "gates": {
+    "preflight": true,
+    "build_ctest_zero_cuda": true,
+    "floor_model_refusal_guard": true,
+    "plain_and_spec_bench": true,
+    "runtime_identity": true,
+    "ignore_eos": true,
+    "anthropic_messages": true,
+    "elastic_qtail24_and_parked": true
+  },
+  "preflight": {
+    "timestamp_utc": "2026-12-05T03:37:45Z",
+    "hostname": "solomon",
+    "platform": "Linux-7.3.1-1-cachyos-x86_64-with-glibc2.44",
+    "kernel": "7.3.1-1-cachyos",
+    "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "cpu_count": 32,
+    "memory_bytes": {
+      "MemTotal": 133622710272,
+      "MemAvailable": 130901278720,
+      "SwapTotal": 133622132736,
+      "SwapFree": 133189529600
+    },
+    "gpu_memory_sysfs": [
+      {
+        "card": "card0",
+        "mem_info_vram_total": 1073741824,
+        "mem_info_vram_used": 154959872,
+        "mem_info_gtt_total": 128849018880,
+        "mem_info_gtt_used": 17268736
+      }
+    ],
+    "warnings": [],
+    "rocm": {
+      "rocminfo_rc": 0,
+      "gfx_targets": [
+        "gfx1151"
+      ],
+      "gfx1151_detected": true,
+      "hipcc_version": "HIP version: 7.16.0-0000000",
+      "rocm_smi_rc": null
+    },
+    "tools": {
+      "cmake": "cmake version 4.5.1",
+      "ninja": "1.13.2"
+    },
+    "git": {
+      "repo_root": "/home/gpayton/atlas-ingine-135",
+      "head": "cb3114553ead2bfd77ff96a376da64bdb0cf0321",
+      "dirty": true
+    },
+    "model": {
+      "present": true,
+      "path": "/home/gpayton/models/Inkling-2-Mini-ingine",
+      "file_count": 16,
+      "has_ingpack": false,
+      "pack_content_sha256": null,
+      "pack_header_sha256": null,
+      "files": [
+        {
+          "name": "LICENSE",
+          "size_bytes": 11357,
+          "mtime_ns": 1795704322011890793
+        },
+        {
+          "name": "NOTICE",
+          "size_bytes": 5637,
+          "mtime_ns": 1795704322133547830
+        },
+        {
+          "name": "README.md",
+          "size_bytes": 8921,
+          "mtime_ns": 1795704322249109082
+        },
+        {
+          "name": "SHA256SUMS",
+          "size_bytes": 3065,
+          "mtime_ns": 1795704322356718729
+        },
+        {
+          "name": "chat_template.jinja",
+          "size_bytes": 6868,
+          "mtime_ns": 1795704322521396693,
+          "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"
+        },
+        {
+          "name": "config.json",
+          "size_bytes": 2699,
+          "mtime_ns": 1795704322642948614,
+          "sha256": "8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e"
+        },
+        {
+          "name": "generation_config.json",
+          "size_bytes": 98,
+          "mtime_ns": 1795704322760982402,
+          "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"
+        },
+        {
+          "name": "hf_quant_config.json",
+          "size_bytes": 67924,
+          "mtime_ns": 1795704322894120328
+        },
+        {
+          "name": "inkling-2-mini-abliterated.safetensors",
+          "size_bytes": 1771852,
+          "mtime_ns": 1795704323403143471
+        },
+        {
+          "name": "model-00001-of-00001.safetensors",
+          "size_bytes": 19526019168,
+          "mtime_ns": 1795704500329191043
+        },
+        {
+          "name": "model.safetensors.index.json",
+          "size_bytes": 109300,
+          "mtime_ns": 1795704500495198598,
+          "sha256": "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838"
+        },
+        {
+          "name": "mtp.safetensors",
+          "size_bytes": 635801416,
+          "mtime_ns": 1795704507442514728
+        },
+        {
+          "name": "processor_config.json",
+          "size_bytes": 461,
+          "mtime_ns": 1795704507594170167
+        },
+        {
+          "name": "special_tokens_map.json",
+          "size_bytes": 529,
+          "mtime_ns": 1795704507720405269
+        },
+        {
+          "name": "tokenizer.json",
+          "size_bytes": 26178678,
+          "mtime_ns": 1795704509294599005
+        },
+        {
+          "name": "tokenizer_config.json",
+          "size_bytes": 13235,
+          "mtime_ns": 1795704509425604968,
+          "sha256": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"
+        }
+      ]
+    },
+    "ok": true
+  },
+  "build_test": {
+    "ok": true,
+    "skipped": true,
+    "preset": "hip-strix-dev",
+    "serve_bin": "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+    "ctest_summary": {
+      "passed": 0,
+      "failed": 0,
+      "skipped": 0,
+      "total_observed": 0
+    },
+    "zero_cuda_audit": {
+      "zero_cuda_clean": true,
+      "checked": [
+        {
+          "binary": "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+          "returncode": 0,
+          "cuda_libs": []
+        }
+      ]
+    }
+  },
+  "bench_plain": {
+    "mode": "live_engine",
+    "fake_smoke": false,
+    "server_origin": "managed_local",
+    "model_id": "inkling-2-mini",
+    "serve_config": {
+      "serve_bin": "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+      "main_cmd": [
+        "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+        "--model-dir",
+        "/home/gpayton/models/Inkling-2-Mini-ingine",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "43907",
+        "--engine",
+        "--max-ctx",
+        "143360"
+      ],
+      "cold_cmd": [
+        "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+        "--model-dir",
+        "/home/gpayton/models/Inkling-2-Mini-ingine",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "36433",
+        "--engine"
+      ],
+      "extra_serve_args": [],
+      "effective_main_args": [
+        "--max-ctx",
+        "143360"
+      ],
+      "effective_cold_args": [],
+      "flags": {
+        "spec": false,
+        "dense_fp8": false,
+        "kv_fp8": false,
+        "kv_q4": false,
+        "max_ctx": 143360,
+        "effective_max_ctx": 143360,
+        "park_host_mb": null,
+        "elastic_q_tail": null,
+        "strict_dense": false,
+        "max_batch": null,
+        "dflash2_dir": null,
+        "ablation": null
+      },
+      "cold_flags": {
+        "spec": false,
+        "dense_fp8": false,
+        "kv_fp8": false,
+        "kv_q4": false,
+        "max_ctx": null,
+        "effective_max_ctx": 65536,
+        "park_host_mb": null,
+        "elastic_q_tail": null,
+        "strict_dense": false,
+        "max_batch": null,
+        "dflash2_dir": null,
+        "ablation": null
+      }
+    },
+    "accelerator": {
+      "backend": "hip",
+      "selected_device_arch": "gfx1151",
+      "source": "managed_process_telemetry+runtime_http",
+      "conflict": false,
+      "expected_backend": null,
+      "expected_device_arch": null
+    },
+    "model_identity": {
+      "model_id": "inkling-2-mini",
+      "models_listed": 1,
+      "model_entry_matched": true,
+      "content_sha256": "445d9804ea996c163108b32a8e8beabfbcdbfdcf10a6003ed854c725732c5aff",
+      "source": "managed_process_telemetry+runtime_http",
+      "conflict": false,
+      "local_model_dir_pack_sha256": null,
+      "pack_header_sha256": null,
+      "expected_model_sha256": null
+    },
+    "startup_ready_s": 10.2148,
+    "words_per_token_calibrated": 0.7232,
+    "decode_runs": {
+      "code": {
+        "prompt_tokens": 112,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 112,
+        "completion_tokens": 256,
+        "chunks_seen": 257,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.3421280961483717,
+        "decode_s": 8.979593764059246,
+        "total_s": 9.321721860207617,
+        "decode_tok_s": 28.39772117761446,
+        "prefill_tok_s": 327.36276634652256,
+        "output_preview": "The user wants a thread-safe LRU cache with TTL expiration in Python using only the standard library. Requirements:\n- O(1) get/put\n- Size eviction\n- Monotonic-clock TTL checks\n- Type annotations\n- Unittest test suite covering expiry, promot"
+      },
+      "prose": {
+        "prompt_tokens": 98,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 98,
+        "completion_tokens": 256,
+        "chunks_seen": 257,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.3249608026817441,
+        "decode_s": 8.976702549960464,
+        "total_s": 9.301663352642208,
+        "decode_tok_s": 28.406867508506572,
+        "prefill_tok_s": 301.5748336145574,
+        "output_preview": "The user asks for a detailed technical explanation of how unified-memory APU architectures change tradeoffs between memory bandwidth, KV cache quantization, page-locked weight residency, and speculative drafting during long-context autoregr"
+      },
+      "edit": {
+        "prompt_tokens": 219,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 219,
+        "completion_tokens": 256,
+        "chunks_seen": 257,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.41051666578277946,
+        "decode_s": 8.979868607129902,
+        "total_s": 9.390385272912681,
+        "decode_tok_s": 28.39685202047759,
+        "prefill_tok_s": 533.4740785307887,
+        "output_preview": "The user wants a refactor of a Python ring buffer. Need output unified diff followed by complete revised module. Need be careful: system says \"You are a precise code editor. Return clean unified diffs and updated functions.\" Also there's a "
+      },
+      "tool": {
+        "prompt_tokens": 152,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 152,
+        "completion_tokens": 67,
+        "chunks_seen": 63,
+        "finish_reason": "stop",
+        "kv_mode": "dense",
+        "ttft_s": 0.5186878233216703,
+        "decode_s": 2.265886591747403,
+        "total_s": 2.7845744150690734,
+        "decode_tok_s": 29.127671367304494,
+        "prefill_tok_s": 293.04717243330276,
+        "output_preview": "Let me inspect the repo first.[{\"tool\":\"run_tests\",\"args\":{\"command\":\"ls && grep -rn \\\"test_weight_pack\\\" --include=*.cpp --include=*.h -l\"}]"
+      },
+      "multilang": {
+        "prompt_tokens": 114,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 114,
+        "completion_tokens": 256,
+        "chunks_seen": 257,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.37482553627341986,
+        "decode_s": 8.976675708778203,
+        "total_s": 9.351501245051622,
+        "decode_tok_s": 28.406952447957767,
+        "prefill_tok_s": 304.14149775761723,
+        "output_preview": "The user asks to implement deterministic FNV-1a 64-bit hash for UTF-8 byte slices in six languages: Python, Rust, C++20, Go, TypeScript, PostgreSQL SQL. Include short verification example for input \"atlas-ingine\" in each language.\n\nNeed be "
+      }
+    },
+    "prefill_runs": {
+      "8192": {
+        "prompt_tokens": 8318,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 8318,
+        "completion_tokens": 1,
+        "chunks_seen": 3,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 7.5237376359291375,
+        "decode_s": 0.0,
+        "total_s": 7.5237376359291375,
+        "decode_tok_s": 0.0,
+        "prefill_tok_s": 1105.5675254115604,
+        "output_preview": "",
+        "target_tokens": 8192,
+        "nonce": "c300bb9b2468"
+      },
+      "32768": {
+        "prompt_tokens": 33231,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 33231,
+        "completion_tokens": 1,
+        "chunks_seen": 3,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 32.926492100115865,
+        "decode_s": 0.0,
+        "total_s": 32.926492100115865,
+        "decode_tok_s": 0.0,
+        "prefill_tok_s": 1009.2481124001382,
+        "output_preview": "",
+        "target_tokens": 32768,
+        "nonce": "37ce60b44c29"
+      },
+      "131072": {
+        "prompt_tokens": 133006,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 133006,
+        "completion_tokens": 1,
+        "chunks_seen": 3,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 191.0809866678901,
+        "decode_s": 0.0,
+        "total_s": 191.0809866678901,
+        "decode_tok_s": 0.0,
+        "prefill_tok_s": 696.0713481722396,
+        "output_preview": "",
+        "target_tokens": 131072,
+        "nonce": "c2715e012253"
+      }
+    },
+    "agent_runs": [
+      {
+        "target_ctx_tokens": 32768,
+        "session_nonce": "45539c7bd411",
+        "turn1_prime": {
+          "prompt_tokens": 33363,
+          "cached_tokens": 0,
+          "uncached_prompt_tokens": 33363,
+          "completion_tokens": 8,
+          "chunks_seen": 9,
+          "finish_reason": "length",
+          "kv_mode": "dense",
+          "ttft_s": 34.34221130190417,
+          "decode_s": 0.22317455615848303,
+          "total_s": 34.565385858062655,
+          "decode_tok_s": 31.365582710195188,
+          "prefill_tok_s": 971.4866554953065,
+          "output_preview": "The user has pasted a"
+        },
+        "turn2_warm": {
+          "prompt_tokens": 33414,
+          "cached_tokens": 33363,
+          "uncached_prompt_tokens": 51,
+          "completion_tokens": 64,
+          "chunks_seen": 65,
+          "finish_reason": "length",
+          "kv_mode": "dense",
+          "ttft_s": 0.35462508676573634,
+          "decode_s": 2.7307667420245707,
+          "total_s": 3.085391828790307,
+          "decode_tok_s": 23.070443560951038,
+          "prefill_tok_s": 143.81385272297547,
+          "output_preview": "The user is asking me to summarize the next action in two short bullet points, given a tool result that `ctest -R core_weight_pack` exited 0 (4/4 assertions passed).\n\nThis appears to be a continuation of a coding task. The previous context ",
+          "cache_hit_ratio": 0.9985
+        }
+      },
+      {
+        "target_ctx_tokens": 65536,
+        "session_nonce": "d4d1f24f9b09",
+        "turn1_prime": {
+          "prompt_tokens": 66468,
+          "cached_tokens": 0,
+          "uncached_prompt_tokens": 66468,
+          "completion_tokens": 8,
+          "chunks_seen": 9,
+          "finish_reason": "length",
+          "kv_mode": "dense",
+          "ttft_s": 75.36980839585885,
+          "decode_s": 0.26829959033057094,
+          "total_s": 75.63810798618942,
+          "decode_tok_s": 26.090237377460493,
+          "prefill_tok_s": 881.8915878211526,
+          "output_preview": "The user has pasted a"
+        },
+        "turn2_warm": {
+          "prompt_tokens": 66519,
+          "cached_tokens": 66468,
+          "uncached_prompt_tokens": 51,
+          "completion_tokens": 64,
+          "chunks_seen": 65,
+          "finish_reason": "length",
+          "kv_mode": "dense",
+          "ttft_s": 0.41847660206258297,
+          "decode_s": 3.282124811783433,
+          "total_s": 3.700601413846016,
+          "decode_tok_s": 19.19488246571806,
+          "prefill_tok_s": 121.87061295334495,
+          "output_preview": "The user is asking me to summarize the next action in two short bullet points, given a tool result that `ctest -R core_weight_pack` exited 0 (4/4 assertions passed).\n\nThis appears to be a continuation of a coding task. The previous context ",
+          "cache_hit_ratio": 0.9992
+        }
+      },
+      {
+        "target_ctx_tokens": 96000,
+        "session_nonce": "34c64d13105a",
+        "turn1_prime": {
+          "prompt_tokens": 97345,
+          "cached_tokens": 0,
+          "uncached_prompt_tokens": 97345,
+          "completion_tokens": 8,
+          "chunks_seen": 9,
+          "finish_reason": "length",
+          "kv_mode": "dense",
+          "ttft_s": 121.77902552578598,
+          "decode_s": 0.3101256540976465,
+          "total_s": 122.08915117988363,
+          "decode_tok_s": 22.571496125876685,
+          "prefill_tok_s": 799.3576856089046,
+          "output_preview": "The user has pasted a"
+        },
+        "turn2_warm": {
+          "prompt_tokens": 97396,
+          "cached_tokens": 97345,
+          "uncached_prompt_tokens": 51,
+          "completion_tokens": 64,
+          "chunks_seen": 65,
+          "finish_reason": "length",
+          "kv_mode": "dense",
+          "ttft_s": 0.4792296979576349,
+          "decode_s": 3.795040933880955,
+          "total_s": 4.27427063183859,
+          "decode_tok_s": 16.600611455216576,
+          "prefill_tok_s": 106.42078363955758,
+          "output_preview": "The user is asking me to summarize the next action in two short bullet points, given a tool result that `ctest -R core_weight_pack` exited 0 (4/4 assertions passed).\n\nThis appears to be a continuation of a coding task. The context block at ",
+          "cache_hit_ratio": 0.9995
+        }
+      }
+    ],
+    "cold_run": {
+      "measured": true,
+      "target_tokens": 34816,
+      "server_ready_s": 10.2384,
+      "cold_total_s": 46.5934,
+      "request": {
+        "prompt_tokens": 35414,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 35414,
+        "completion_tokens": 16,
+        "chunks_seen": 17,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 35.763776589185,
+        "decode_s": 0.5885664667002857,
+        "total_s": 36.352343055885285,
+        "decode_tok_s": 25.485651746514492,
+        "prefill_tok_s": 990.219808349581,
+        "output_preview": "The user has pasted a huge block of pseudo-random technical-"
+      }
+    },
+    "diagnostic_metrics": {
+      "decode_tok_s": {
+        "code": 28.398,
+        "prose": 28.407,
+        "edit": 28.397,
+        "tool": 29.128,
+        "multilang": 28.407
+      },
+      "prefill_tok_s_by_requested_len": {
+        "8192": {
+          "observed_prompt_tokens": 8318,
+          "cached_tokens": 0,
+          "prefill_tok_s": 1105.568
+        },
+        "32768": {
+          "observed_prompt_tokens": 33231,
+          "cached_tokens": 0,
+          "prefill_tok_s": 1009.248
+        },
+        "131072": {
+          "observed_prompt_tokens": 133006,
+          "cached_tokens": 0,
+          "prefill_tok_s": 696.071
+        }
+      },
+      "agent_warm_turns": [
+        {
+          "requested_ctx_tokens": 32768,
+          "observed_turn1_prompt_tokens": 33363,
+          "observed_turn2_prompt_tokens": 33414,
+          "cached_tokens": 33363,
+          "cache_hit_ratio": 0.9985,
+          "ttft_s": 0.3546,
+          "total_s": 3.0854
+        },
+        {
+          "requested_ctx_tokens": 65536,
+          "observed_turn1_prompt_tokens": 66468,
+          "observed_turn2_prompt_tokens": 66519,
+          "cached_tokens": 66468,
+          "cache_hit_ratio": 0.9992,
+          "ttft_s": 0.4185,
+          "total_s": 3.7006
+        },
+        {
+          "requested_ctx_tokens": 96000,
+          "observed_turn1_prompt_tokens": 97345,
+          "observed_turn2_prompt_tokens": 97396,
+          "cached_tokens": 97345,
+          "cache_hit_ratio": 0.9995,
+          "ttft_s": 0.4792,
+          "total_s": 4.2743
+        }
+      ],
+      "cold_run": {
+        "measured": true,
+        "requested_tokens": 34816,
+        "observed_prompt_tokens": 35414,
+        "cached_tokens": 0,
+        "cold_total_s": 46.5934
+      }
+    },
+    "summary_metrics": {
+      "decode_code_tok_s": 28.398,
+      "decode_prose_tok_s": 28.407,
+      "decode_edit_tok_s": 28.397,
+      "decode_tool_tok_s": 29.128,
+      "decode_multilang_tok_s": 28.407,
+      "prefill_8k_tok_s": 1105.568,
+      "prefill_32k_tok_s": 1009.248,
+      "prefill_131k_tok_s": 696.071,
+      "agent_turn_30k_96k_s": 4.2743,
+      "agent_ttft_30k_96k_s": 0.4792,
+      "cold_34k_s": 46.5934
+    },
+    "eligibility_notes": {}
+  },
+  "score_plain": {
+    "verdict": "UNSCORED_NO_PINNED_FLOOR",
+    "hardware_verified": false,
+    "all_metrics_pass": false,
+    "floor_model": "inkling-2-mini",
+    "floor_model_display": "Inkling-2-Mini",
+    "floor_pinned": false,
+    "floor_source_note": "No Strix Halo performance floor is pinned for Inkling-2-Mini (separate from the pinned Qwen3.8-Flash-Next floor); measured metrics are recorded without PASS/FAIL floor grading.",
+    "served_model_id": "inkling-2-mini",
+    "served_model_family": "inkling-2-mini",
+    "floor_model_matched": true,
+    "floor_refusal_reason": null,
+    "gfx1151_detected": true,
+    "selected_backend": "hip",
+    "selected_device_arch": "gfx1151",
+    "expected_backend": null,
+    "expected_device_arch": null,
+    "accelerator_source": "managed_process_telemetry+runtime_http",
+    "accelerator_conflict": false,
+    "accelerator_assertion_mismatch": false,
+    "selected_accelerator_verified": true,
+    "observed_model_sha256": "445d9804ea996c163108b32a8e8beabfbcdbfdcf10a6003ed854c725732c5aff",
+    "expected_model_sha256": null,
+    "model_identity_source": "managed_process_telemetry+runtime_http",
+    "model_identity_conflict": false,
+    "model_entry_matched": true,
+    "model_identity_verified": false,
+    "mode": "live_engine",
+    "passed": 0,
+    "failed": 0,
+    "recorded": 11,
+    "refused": 0,
+    "unmeasured": 0,
+    "total": 11,
+    "rows": [
+      {
+        "key": "decode_code_tok_s",
+        "label": "Decode \u2014 Code",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 28.398,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "decode_prose_tok_s",
+        "label": "Decode \u2014 Prose",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 28.407,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "decode_edit_tok_s",
+        "label": "Decode \u2014 Edit",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 28.397,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "decode_tool_tok_s",
+        "label": "Decode \u2014 Tool",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 29.128,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "decode_multilang_tok_s",
+        "label": "Decode \u2014 6 Languages",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 28.407,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "prefill_8k_tok_s",
+        "label": "Prefill \u2014 8K",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 1105.568,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "prefill_32k_tok_s",
+        "label": "Prefill \u2014 32K",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 1009.248,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "prefill_131k_tok_s",
+        "label": "Prefill \u2014 131K",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 696.071,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "agent_turn_30k_96k_s",
+        "label": "Agent Turn (30K-96K ctx, max)",
+        "unit": "s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 4.2743,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "agent_ttft_30k_96k_s",
+        "label": "Agent TTFT (30K-96K ctx, max)",
+        "unit": "s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 0.4792,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "cold_34k_s",
+        "label": "Cold Load + 34K Run",
+        "unit": "s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 46.5934,
+        "status": "RECORDED",
+        "note": ""
+      }
+    ]
+  },
+  "qwen_floor_refusal_check": {
+    "verdict": "REFUSED_MODEL_FLOOR_MISMATCH",
+    "hardware_verified": false,
+    "all_metrics_pass": false,
+    "floor_model": "qwen3.8-flash-next",
+    "floor_model_display": "Qwen3.8-Flash-Next",
+    "floor_pinned": true,
+    "floor_source_note": "Owner-pinned minimum target floor for Qwen3.8-Flash-Next on AMD Strix Halo gfx1151 (peonist-ai/halogen-flash-server 0.20.7 numbers only; proprietary Peonist EULA \u2014 strict zero code reuse).",
+    "served_model_id": "inkling-2-mini",
+    "served_model_family": "inkling-2-mini",
+    "floor_model_matched": false,
+    "floor_refusal_reason": "Refused to score served model 'inkling-2-mini' (family='inkling-2-mini') against floor pinned for 'Qwen3.8-Flash-Next'. Pass --floor-model inkling-2-mini to emit an ungraded Inkling-2-Mini baseline scorecard.",
+    "gfx1151_detected": true,
+    "selected_backend": "hip",
+    "selected_device_arch": "gfx1151",
+    "expected_backend": null,
+    "expected_device_arch": null,
+    "accelerator_source": "managed_process_telemetry+runtime_http",
+    "accelerator_conflict": false,
+    "accelerator_assertion_mismatch": false,
+    "selected_accelerator_verified": true,
+    "observed_model_sha256": "445d9804ea996c163108b32a8e8beabfbcdbfdcf10a6003ed854c725732c5aff",
+    "expected_model_sha256": null,
+    "model_identity_source": "managed_process_telemetry+runtime_http",
+    "model_identity_conflict": false,
+    "model_entry_matched": true,
+    "model_identity_verified": false,
+    "mode": "live_engine",
+    "passed": 0,
+    "failed": 0,
+    "recorded": 0,
+    "refused": 11,
+    "unmeasured": 11,
+    "total": 11,
+    "rows": [
+      {
+        "key": "decode_code_tok_s",
+        "label": "Decode \u2014 Code",
+        "unit": "tok/s",
+        "target": "> 100.0",
+        "measured": 28.398,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "decode_prose_tok_s",
+        "label": "Decode \u2014 Prose",
+        "unit": "tok/s",
+        "target": "> 70.0",
+        "measured": 28.407,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "decode_edit_tok_s",
+        "label": "Decode \u2014 Edit",
+        "unit": "tok/s",
+        "target": "> 121.0",
+        "measured": 28.397,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "decode_tool_tok_s",
+        "label": "Decode \u2014 Tool",
+        "unit": "tok/s",
+        "target": "> 88.0",
+        "measured": 29.128,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "decode_multilang_tok_s",
+        "label": "Decode \u2014 6 Languages",
+        "unit": "tok/s",
+        "target": "> 67.0",
+        "measured": 28.407,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "prefill_8k_tok_s",
+        "label": "Prefill \u2014 8K",
+        "unit": "tok/s",
+        "target": "> 1983.0",
+        "measured": 1105.568,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "prefill_32k_tok_s",
+        "label": "Prefill \u2014 32K",
+        "unit": "tok/s",
+        "target": "> 1876.0",
+        "measured": 1009.248,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "prefill_131k_tok_s",
+        "label": "Prefill \u2014 131K",
+        "unit": "tok/s",
+        "target": "> 1796.0",
+        "measured": 696.071,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "agent_turn_30k_96k_s",
+        "label": "Agent Turn (30K-96K ctx, max)",
+        "unit": "s",
+        "target": "< 2.1",
+        "measured": 4.2743,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "agent_ttft_30k_96k_s",
+        "label": "Agent TTFT (30K-96K ctx, max)",
+        "unit": "s",
+        "target": "< 1.2",
+        "measured": 0.4792,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      },
+      {
+        "key": "cold_34k_s",
+        "label": "Cold Load + 34K Run",
+        "unit": "s",
+        "target": "< 19.0",
+        "measured": 46.5934,
+        "status": "REFUSED_MODEL_MISMATCH",
+        "note": "floor pinned for Qwen3.8-Flash-Next, served inkling-2-mini"
+      }
+    ]
+  },
+  "bench_spec": {
+    "mode": "live_engine",
+    "fake_smoke": false,
+    "server_origin": "managed_local",
+    "model_id": "inkling-2-mini",
+    "serve_config": {
+      "serve_bin": "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+      "main_cmd": [
+        "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+        "--model-dir",
+        "/home/gpayton/models/Inkling-2-Mini-ingine",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "48449",
+        "--engine",
+        "--spec"
+      ],
+      "cold_cmd": null,
+      "extra_serve_args": [
+        "--spec"
+      ],
+      "effective_main_args": [
+        "--spec"
+      ],
+      "effective_cold_args": [],
+      "flags": {
+        "spec": true,
+        "dense_fp8": false,
+        "kv_fp8": false,
+        "kv_q4": false,
+        "max_ctx": null,
+        "effective_max_ctx": 65536,
+        "park_host_mb": null,
+        "elastic_q_tail": null,
+        "strict_dense": false,
+        "max_batch": null,
+        "dflash2_dir": null,
+        "ablation": null
+      },
+      "cold_flags": null
+    },
+    "accelerator": {
+      "backend": "hip",
+      "selected_device_arch": "gfx1151",
+      "source": "managed_process_telemetry+runtime_http",
+      "conflict": false,
+      "expected_backend": null,
+      "expected_device_arch": null
+    },
+    "model_identity": {
+      "model_id": "inkling-2-mini",
+      "models_listed": 1,
+      "model_entry_matched": true,
+      "content_sha256": "445d9804ea996c163108b32a8e8beabfbcdbfdcf10a6003ed854c725732c5aff",
+      "source": "managed_process_telemetry+runtime_http",
+      "conflict": false,
+      "local_model_dir_pack_sha256": null,
+      "pack_header_sha256": null,
+      "expected_model_sha256": null
+    },
+    "startup_ready_s": 11.2428,
+    "words_per_token_calibrated": 0.7252,
+    "decode_runs": {
+      "code": {
+        "prompt_tokens": 113,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 113,
+        "completion_tokens": 256,
+        "chunks_seen": 99,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.33191799512133,
+        "decode_s": 6.703405715990812,
+        "total_s": 7.035323711112142,
+        "decode_tok_s": 38.04036497324094,
+        "prefill_tok_s": 340.44553673172715,
+        "output_preview": "The user wants a thread-safe LRU cache with TTL expiration in Python using only the standard library. Requirements:\n- O(1) get/put\n- Size eviction\n- Monotonic-clock TTL checks\n- Type annotations\n- Unittest test suite covering expiry, promot"
+      },
+      "prose": {
+        "prompt_tokens": 99,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 99,
+        "completion_tokens": 256,
+        "chunks_seen": 124,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.3554831906221807,
+        "decode_s": 7.8518331330269575,
+        "total_s": 8.207316323649138,
+        "decode_tok_s": 32.47649251833948,
+        "prefill_tok_s": 278.49418091113193,
+        "output_preview": "The user asks for a detailed technical explanation of how unified-memory APU architectures change tradeoffs between memory bandwidth, KV cache quantization, page-locked weight residency, and speculative drafting during long-context autoregr"
+      },
+      "edit": {
+        "prompt_tokens": 218,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 218,
+        "completion_tokens": 256,
+        "chunks_seen": 110,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.39873940125107765,
+        "decode_s": 7.049938200972974,
+        "total_s": 7.448677602224052,
+        "decode_tok_s": 36.17052983029085,
+        "prefill_tok_s": 546.7229958113171,
+        "output_preview": "The user wants a refactor of a Python ring buffer. Need output unified diff followed by complete revised module. Need be careful: system says \"You are a precise code editor. Return clean unified diffs and updated functions.\" Also there's a "
+      },
+      "tool": {
+        "prompt_tokens": 152,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 152,
+        "completion_tokens": 74,
+        "chunks_seen": 25,
+        "finish_reason": "stop",
+        "kv_mode": "dense",
+        "ttft_s": 0.5228113387711346,
+        "decode_s": 1.7139057121239603,
+        "total_s": 2.236717050895095,
+        "decode_tok_s": 42.59277478545459,
+        "prefill_tok_s": 290.73585197535164,
+        "output_preview": "Let me start by exploring the repository.{\"tool\":\"run_tests\",\"args\":{\"command\":\"ls && grep -rn \\\"test_weight_pack\\\" --include=*.cpp --include=*.h --include=*.py -l .\"}}"
+      },
+      "multilang": {
+        "prompt_tokens": 116,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 116,
+        "completion_tokens": 256,
+        "chunks_seen": 111,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.37678572395816445,
+        "decode_s": 7.359057317022234,
+        "total_s": 7.735843040980399,
+        "decode_tok_s": 34.65117731997542,
+        "prefill_tok_s": 307.8672906749508,
+        "output_preview": "The user asks to implement deterministic FNV-1a 64-bit hash for UTF-8 byte slices in six languages: Python, Rust, C++20, Go, TypeScript, PostgreSQL SQL. Include short verification example for input \"atlas-ingine\" in each language.\n\nNeed be "
+      }
+    },
+    "prefill_runs": {
+      "8192": {
+        "prompt_tokens": 8344,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 8344,
+        "completion_tokens": 1,
+        "chunks_seen": 3,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 7.676453853957355,
+        "decode_s": 0.0,
+        "total_s": 7.676453853957355,
+        "decode_tok_s": 0.0,
+        "prefill_tok_s": 1086.9602239188232,
+        "output_preview": "",
+        "target_tokens": 8192,
+        "nonce": "eb685ca52988"
+      },
+      "32768": {
+        "prompt_tokens": 33378,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 33378,
+        "completion_tokens": 1,
+        "chunks_seen": 3,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 33.74256072891876,
+        "decode_s": 0.0,
+        "total_s": 33.74256072891876,
+        "decode_tok_s": 0.0,
+        "prefill_tok_s": 989.1958191363254,
+        "output_preview": "",
+        "target_tokens": 32768,
+        "nonce": "dbc568581295"
+      }
+    },
+    "agent_runs": [],
+    "cold_run": {
+      "measured": false,
+      "reason": "SKIPPED_BY_CONFIG",
+      "cold_total_s": null
+    },
+    "diagnostic_metrics": {
+      "decode_tok_s": {
+        "code": 38.04,
+        "prose": 32.476,
+        "edit": 36.171,
+        "tool": 42.593,
+        "multilang": 34.651
+      },
+      "prefill_tok_s_by_requested_len": {
+        "8192": {
+          "observed_prompt_tokens": 8344,
+          "cached_tokens": 0,
+          "prefill_tok_s": 1086.96
+        },
+        "32768": {
+          "observed_prompt_tokens": 33378,
+          "cached_tokens": 0,
+          "prefill_tok_s": 989.196
+        }
+      },
+      "agent_warm_turns": [],
+      "cold_run": {
+        "measured": false,
+        "requested_tokens": null,
+        "observed_prompt_tokens": null,
+        "cached_tokens": null,
+        "cold_total_s": null
+      }
+    },
+    "summary_metrics": {
+      "decode_code_tok_s": 38.04,
+      "decode_prose_tok_s": 32.476,
+      "decode_edit_tok_s": 36.171,
+      "decode_tool_tok_s": 42.593,
+      "decode_multilang_tok_s": 34.651,
+      "prefill_8k_tok_s": 1086.96,
+      "prefill_32k_tok_s": 989.196,
+      "prefill_131k_tok_s": null,
+      "agent_turn_30k_96k_s": null,
+      "agent_ttft_30k_96k_s": null,
+      "cold_34k_s": null
+    },
+    "eligibility_notes": {
+      "prefill_131k_tok_s": "no uncached prefill run observed in >= 130000 tokens (max uncached=33378)",
+      "agent_turn_30k_96k_s": "no warm agent runs >= 30000 observed prompt tokens (max=0)",
+      "agent_ttft_30k_96k_s": "no warm agent runs >= 30000 observed prompt tokens (max=0)",
+      "cold_34k_s": "SKIPPED_BY_CONFIG"
+    }
+  },
+  "score_spec": {
+    "verdict": "UNSCORED_NO_PINNED_FLOOR",
+    "hardware_verified": false,
+    "all_metrics_pass": false,
+    "floor_model": "inkling-2-mini",
+    "floor_model_display": "Inkling-2-Mini",
+    "floor_pinned": false,
+    "floor_source_note": "No Strix Halo performance floor is pinned for Inkling-2-Mini (separate from the pinned Qwen3.8-Flash-Next floor); measured metrics are recorded without PASS/FAIL floor grading.",
+    "served_model_id": "inkling-2-mini",
+    "served_model_family": "inkling-2-mini",
+    "floor_model_matched": true,
+    "floor_refusal_reason": null,
+    "gfx1151_detected": true,
+    "selected_backend": "hip",
+    "selected_device_arch": "gfx1151",
+    "expected_backend": null,
+    "expected_device_arch": null,
+    "accelerator_source": "managed_process_telemetry+runtime_http",
+    "accelerator_conflict": false,
+    "accelerator_assertion_mismatch": false,
+    "selected_accelerator_verified": true,
+    "observed_model_sha256": "445d9804ea996c163108b32a8e8beabfbcdbfdcf10a6003ed854c725732c5aff",
+    "expected_model_sha256": null,
+    "model_identity_source": "managed_process_telemetry+runtime_http",
+    "model_identity_conflict": false,
+    "model_entry_matched": true,
+    "model_identity_verified": false,
+    "mode": "live_engine",
+    "passed": 0,
+    "failed": 0,
+    "recorded": 7,
+    "refused": 0,
+    "unmeasured": 4,
+    "total": 11,
+    "rows": [
+      {
+        "key": "decode_code_tok_s",
+        "label": "Decode \u2014 Code",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 38.04,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "decode_prose_tok_s",
+        "label": "Decode \u2014 Prose",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 32.476,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "decode_edit_tok_s",
+        "label": "Decode \u2014 Edit",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 36.171,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "decode_tool_tok_s",
+        "label": "Decode \u2014 Tool",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 42.593,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "decode_multilang_tok_s",
+        "label": "Decode \u2014 6 Languages",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 34.651,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "prefill_8k_tok_s",
+        "label": "Prefill \u2014 8K",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 1086.96,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "prefill_32k_tok_s",
+        "label": "Prefill \u2014 32K",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": 989.196,
+        "status": "RECORDED",
+        "note": ""
+      },
+      {
+        "key": "prefill_131k_tok_s",
+        "label": "Prefill \u2014 131K",
+        "unit": "tok/s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": null,
+        "status": "UNMEASURED",
+        "note": "no uncached prefill run observed in >= 130000 tokens (max uncached=33378)"
+      },
+      {
+        "key": "agent_turn_30k_96k_s",
+        "label": "Agent Turn (30K-96K ctx, max)",
+        "unit": "s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": null,
+        "status": "UNMEASURED",
+        "note": "no warm agent runs >= 30000 observed prompt tokens (max=0)"
+      },
+      {
+        "key": "agent_ttft_30k_96k_s",
+        "label": "Agent TTFT (30K-96K ctx, max)",
+        "unit": "s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": null,
+        "status": "UNMEASURED",
+        "note": "no warm agent runs >= 30000 observed prompt tokens (max=0)"
+      },
+      {
+        "key": "cold_34k_s",
+        "label": "Cold Load + 34K Run",
+        "unit": "s",
+        "target": "unpinned (Inkling-2-Mini)",
+        "measured": null,
+        "status": "UNMEASURED",
+        "note": "SKIPPED_BY_CONFIG"
+      }
+    ]
+  },
+  "feature_parity": {
+    "runtime_identity": {
+      "ok": true,
+      "require_fields": true,
+      "health_status": 200,
+      "models_status": 200,
+      "model_id": "inkling-2-mini",
+      "backend": "hip",
+      "selected_device_arch": "gfx1151",
+      "content_sha256": "445d9804ea996c163108b32a8e8beabfbcdbfdcf10a6003ed854c725732c5aff",
+      "accelerator_conflict": false,
+      "model_identity_conflict": false,
+      "health_elastic_kv_enabled": true,
+      "health_elastic_kv_mode": "elastic-arm3",
+      "health_dense_max_model_len": 65536,
+      "health_max_model_len": 2097152
+    },
+    "ignore_eos": {
+      "ok": true,
+      "max_tokens": 48,
+      "control_ignore_eos_false": {
+        "prompt_tokens": 48,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 48,
+        "completion_tokens": 48,
+        "chunks_seen": 49,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.3014963287860155,
+        "decode_s": 1.5844244421459734,
+        "total_s": 1.885920770931989,
+        "decode_tok_s": 29.66376858990028,
+        "prefill_tok_s": 159.20591866996693,
+        "output_preview": "The user asks: \"Reply with only the single word OK and stop immediately.\" There's also a system-ish line in the user message: \"[ignore-eos-check nonce=25df439ffa]"
+      },
+      "test_ignore_eos_true": {
+        "prompt_tokens": 48,
+        "cached_tokens": 48,
+        "uncached_prompt_tokens": 0,
+        "completion_tokens": 48,
+        "chunks_seen": 49,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.07276564091444016,
+        "decode_s": 1.584471378941089,
+        "total_s": 1.657237019855529,
+        "decode_tok_s": 29.662889860093504,
+        "prefill_tok_s": 0.0,
+        "output_preview": "The user asks: \"Reply with only the single word OK and stop immediately.\" There's also a system-ish line in the user message: \"[ignore-eos-check nonce=25df439ffa]"
+      },
+      "forced_hit_exact_budget": true,
+      "control_stopped_earlier": false
+    },
+    "anthropic_messages": {
+      "ok": true,
+      "count_tokens": {
+        "ok": true,
+        "http_status": 200,
+        "input_tokens": 1343
+      },
+      "turn1_nonstream": {
+        "ok": true,
+        "http_status": 200,
+        "kv_mode": "dense",
+        "total_s": 2.495,
+        "type": "message",
+        "stop_reason": "max_tokens",
+        "usage": {
+          "input_tokens": 1345,
+          "output_tokens": 32,
+          "cache_creation_input_tokens": 0,
+          "cache_read_input_tokens": 0
+        }
+      },
+      "turn2_stream_prefix_cache": {
+        "ok": true,
+        "message_id": "msg_chatcmpl-7228b5fd9ce1e21aea3af042a4eb2010",
+        "events_seen": [
+          "message_start",
+          "content_block_start",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_delta",
+          "content_block_stop",
+          "message_delta",
+          "message_stop"
+        ],
+        "input_tokens": 1344,
+        "output_tokens": 32,
+        "cache_read_input_tokens": 1330,
+        "stop_reason": "max_tokens",
+        "kv_mode": "dense",
+        "total_s": 1.2622,
+        "output_preview": "The user asks: \"Now confirm the workspace verification status with one short sentence.\" There is a large block of lines that look like synthetic token/"
+      }
+    },
+    "elastic_qtail24_and_parked": {
+      "ok": true,
+      "qtail24_elastic_ok": true,
+      "elastic_parked_cache_ok": true,
+      "config": {
+        "target_tokens": 64000,
+        "dense_ctx": 32768,
+        "park_host_mb": 8192,
+        "q_tail_default": 24,
+        "serve_cmd": [
+          "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+          "--model-dir",
+          "/home/gpayton/models/Inkling-2-Mini-ingine",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "40859",
+          "--engine",
+          "--max-ctx",
+          "32768",
+          "--park-host-mb",
+          "8192"
+        ],
+        "effective_args": [
+          "--max-ctx",
+          "32768",
+          "--park-host-mb",
+          "8192"
+        ],
+        "flags": {
+          "spec": false,
+          "dense_fp8": false,
+          "kv_fp8": false,
+          "kv_q4": false,
+          "max_ctx": 32768,
+          "effective_max_ctx": 32768,
+          "park_host_mb": 8192,
+          "elastic_q_tail": null,
+          "strict_dense": false,
+          "max_batch": null,
+          "dflash2_dir": null,
+          "ablation": null
+        }
+      },
+      "health_elastic_kv_enabled": true,
+      "health_elastic_kv_mode": "elastic-arm3",
+      "needle_token": "STRIX-PARITY-C514784374A5",
+      "turn1_cold_64k": {
+        "prompt_tokens": 64415,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 64415,
+        "completion_tokens": 128,
+        "chunks_seen": 129,
+        "finish_reason": "length",
+        "kv_mode": "elastic-arm3",
+        "ttft_s": 69.44971597893164,
+        "decode_s": 5.115200364030898,
+        "total_s": 74.56491634296253,
+        "decode_tok_s": 24.8279619490645,
+        "prefill_tok_s": 927.5055929608269,
+        "output_preview": "The user asks for exact vault verification token for Project Helios-Strix. There is a verified record in the prompt: [VERIFIED RECORD 0419] The exact vault verification token for Project Helios-Strix is STRIX-PARITY-C514784374A5. Always rep",
+        "needle_found": true
+      },
+      "interleaved_displace_session": {
+        "prompt_tokens": 39,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 39,
+        "completion_tokens": 8,
+        "chunks_seen": 9,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.25239111203700304,
+        "decode_s": 0.17627904005348682,
+        "total_s": 0.42867015209048986,
+        "decode_tok_s": 39.70976922654021,
+        "prefill_tok_s": 154.52208156316618,
+        "output_preview": "The user asks: \"Reply"
+      },
+      "turn2_warm_parked_64k": {
+        "prompt_tokens": 64418,
+        "cached_tokens": 62343,
+        "uncached_prompt_tokens": 2075,
+        "completion_tokens": 128,
+        "chunks_seen": 129,
+        "finish_reason": "length",
+        "kv_mode": "elastic-arm3",
+        "ttft_s": 2.7425808887928724,
+        "decode_s": 5.112738274969161,
+        "total_s": 7.855319163762033,
+        "decode_tok_s": 24.83991809668099,
+        "prefill_tok_s": 756.5866182759322,
+        "output_preview": "The user asks: \"Follow-up check: Confirm the exact vault verification token for Project Helios-Strix. Reply with only the token.\"\n\nThere is a verified record in the prompt: [VERIFIED RECORD 0419] The exact vault verification token for Proje",
+        "cache_hit_ratio": 0.9678,
+        "needle_found": true,
+        "ttft_speedup_vs_turn1": 25.323
+      }
+    }
+  },
+  "all_gates_pass": true,
+  "sha256sums": {
+    "ok": true,
+    "checked": 9,
+    "mismatches": []
+  }
+}

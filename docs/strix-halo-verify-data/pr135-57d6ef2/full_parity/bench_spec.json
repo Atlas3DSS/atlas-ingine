@@ -1,0 +1,231 @@
+{
+  "mode": "live_engine",
+  "fake_smoke": false,
+  "server_origin": "managed_local",
+  "model_id": "inkling-2-mini",
+  "serve_config": {
+    "serve_bin": "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+    "main_cmd": [
+      "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+      "--model-dir",
+      "/home/gpayton/models/Inkling-2-Mini-ingine",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "40741",
+      "--engine",
+      "--spec"
+    ],
+    "cold_cmd": null,
+    "extra_serve_args": [
+      "--spec"
+    ],
+    "effective_main_args": [
+      "--spec"
+    ],
+    "effective_cold_args": [],
+    "flags": {
+      "spec": true,
+      "dense_fp8": false,
+      "kv_fp8": false,
+      "kv_q4": false,
+      "max_ctx": null,
+      "effective_max_ctx": 65536,
+      "park_host_mb": null,
+      "elastic_q_tail": null,
+      "strict_dense": false,
+      "max_batch": null,
+      "dflash2_dir": null,
+      "ablation": null
+    },
+    "cold_flags": null
+  },
+  "accelerator": {
+    "backend": "hip",
+    "selected_device_arch": "gfx1151",
+    "source": "managed_process_telemetry+runtime_http",
+    "conflict": false,
+    "expected_backend": null,
+    "expected_device_arch": null
+  },
+  "model_identity": {
+    "model_id": "inkling-2-mini",
+    "models_listed": 1,
+    "model_entry_matched": true,
+    "content_sha256": "445d9804ea996c163108b32a8e8beabfbcdbfdcf10a6003ed854c725732c5aff",
+    "source": "managed_process_telemetry+runtime_http",
+    "conflict": false,
+    "local_model_dir_pack_sha256": null,
+    "pack_header_sha256": null,
+    "expected_model_sha256": null
+  },
+  "startup_ready_s": 11.3438,
+  "words_per_token_calibrated": 0.7151,
+  "decode_runs": {
+    "code": {
+      "prompt_tokens": 113,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 113,
+      "completion_tokens": 256,
+      "chunks_seen": 100,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 0.31565622985363007,
+      "decode_s": 6.721947724930942,
+      "total_s": 7.037603954784572,
+      "decode_tok_s": 37.935433364682964,
+      "prefill_tok_s": 357.9843808322685,
+      "output_preview": "The user wants a thread-safe LRU cache with TTL expiration in Python using only the standard library. Requirements:\n- O(1) get/put\n- Size eviction\n- Monotonic-clock TTL checks\n- Type annotations\n- Unittest test suite covering expiry, promot"
+    },
+    "prose": {
+      "prompt_tokens": 99,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 99,
+      "completion_tokens": 256,
+      "chunks_seen": 129,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 0.34212991083040833,
+      "decode_s": 7.984347118996084,
+      "total_s": 8.326477029826492,
+      "decode_tok_s": 31.937489214780353,
+      "prefill_tok_s": 289.3637675808874,
+      "output_preview": "The user asks for a detailed technical explanation of how unified-memory APU architectures change tradeoffs between memory bandwidth, KV cache quantization, page-locked weight residency, and speculative drafting during long-context autoregr"
+    },
+    "edit": {
+      "prompt_tokens": 218,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 218,
+      "completion_tokens": 256,
+      "chunks_seen": 121,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 0.3993611689656973,
+      "decode_s": 7.58801370440051,
+      "total_s": 7.987374873366207,
+      "decode_tok_s": 33.60563250592419,
+      "prefill_tok_s": 545.8717996158632,
+      "output_preview": "The user wants a refactor of a Python ring buffer. Need output unified diff followed by complete revised module. Need be careful: system says \"You are a precise code editor. Return clean unified diffs and updated functions.\" Also there's a "
+    },
+    "tool": {
+      "prompt_tokens": 152,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 152,
+      "completion_tokens": 146,
+      "chunks_seen": 37,
+      "finish_reason": "stop",
+      "kv_mode": "dense",
+      "ttft_s": 0.4939373191446066,
+      "decode_s": 2.8730461187660694,
+      "total_s": 3.366983437910676,
+      "decode_tok_s": 50.46908194508042,
+      "prefill_tok_s": 307.73135397671786,
+      "output_preview": "Let me inspect the repo first.{\n  \"steps\": [\n    {\n      \"action\": \"run_tests\",\n      \"args\": {\n        \"command\": \"grep -rn \\\"test_weight_pack\\\" --include=*.cpp --include=*.h --include=*.py -l .\"\n      }\n    },\n    {\n      \"action\": \"read_"
+    },
+    "multilang": {
+      "prompt_tokens": 115,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 115,
+      "completion_tokens": 256,
+      "chunks_seen": 102,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 0.35341251408681273,
+      "decode_s": 6.714531667996198,
+      "total_s": 7.067944182083011,
+      "decode_tok_s": 37.97733224126696,
+      "prefill_tok_s": 325.3987773951639,
+      "output_preview": "The user asks to implement deterministic FNV-1a 64-bit hash for UTF-8 byte slices in six languages: Python, Rust, C++20, Go, TypeScript, PostgreSQL SQL. Include short verification example for input \"atlas-ingine\" in each language.\n\nNeed be "
+    }
+  },
+  "prefill_runs": {
+    "8192": {
+      "prompt_tokens": 8223,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 8223,
+      "completion_tokens": 1,
+      "chunks_seen": 3,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 7.478898819070309,
+      "decode_s": 0.0,
+      "total_s": 7.478898819070309,
+      "decode_tok_s": 0.0,
+      "prefill_tok_s": 1099.49341459632,
+      "output_preview": "",
+      "target_tokens": 8192,
+      "nonce": "179ea746defe"
+    },
+    "32768": {
+      "prompt_tokens": 32906,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 32906,
+      "completion_tokens": 1,
+      "chunks_seen": 3,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 32.937931264285,
+      "decode_s": 0.0,
+      "total_s": 32.937931264285,
+      "decode_tok_s": 0.0,
+      "prefill_tok_s": 999.0305625441747,
+      "output_preview": "",
+      "target_tokens": 32768,
+      "nonce": "95231680bafa"
+    }
+  },
+  "agent_runs": [],
+  "cold_run": {
+    "measured": false,
+    "reason": "SKIPPED_BY_CONFIG",
+    "cold_total_s": null
+  },
+  "diagnostic_metrics": {
+    "decode_tok_s": {
+      "code": 37.935,
+      "prose": 31.937,
+      "edit": 33.606,
+      "tool": 50.469,
+      "multilang": 37.977
+    },
+    "prefill_tok_s_by_requested_len": {
+      "8192": {
+        "observed_prompt_tokens": 8223,
+        "cached_tokens": 0,
+        "prefill_tok_s": 1099.493
+      },
+      "32768": {
+        "observed_prompt_tokens": 32906,
+        "cached_tokens": 0,
+        "prefill_tok_s": 999.031
+      }
+    },
+    "agent_warm_turns": [],
+    "cold_run": {
+      "measured": false,
+      "requested_tokens": null,
+      "observed_prompt_tokens": null,
+      "cached_tokens": null,
+      "cold_total_s": null
+    }
+  },
+  "summary_metrics": {
+    "decode_code_tok_s": 37.935,
+    "decode_prose_tok_s": 31.937,
+    "decode_edit_tok_s": 33.606,
+    "decode_tool_tok_s": 50.469,
+    "decode_multilang_tok_s": 37.977,
+    "prefill_8k_tok_s": 1099.493,
+    "prefill_32k_tok_s": 999.031,
+    "prefill_131k_tok_s": null,
+    "agent_turn_30k_96k_s": null,
+    "agent_ttft_30k_96k_s": null,
+    "cold_34k_s": null
+  },
+  "eligibility_notes": {
+    "prefill_131k_tok_s": "no uncached prefill run observed in >= 130000 tokens (max uncached=32906)",
+    "agent_turn_30k_96k_s": "no warm agent runs >= 30000 observed prompt tokens (max=0)",
+    "agent_ttft_30k_96k_s": "no warm agent runs >= 30000 observed prompt tokens (max=0)",
+    "cold_34k_s": "SKIPPED_BY_CONFIG"
+  }
+}

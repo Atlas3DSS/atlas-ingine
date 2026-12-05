@@ -1,0 +1,118 @@
+Start testing: Dec 03 14:33 CST
+----------------------------------------------------------
+18/125 Testing: batch_spec_parity
+18/125 Test: batch_spec_parity
+Command: "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/batch/batch_spec_parity"
+Directory: /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/batch
+"batch_spec_parity" start time: Dec 03 14:33 CST
+Output:
+----------------------------------------------------------
+preflight VRAM near-cap rejection (limit=2048 MiB): rejected=1 peak_delta=187.8 MiB
+Phase A plain reference B=1 : 1 seqs x 48 tokens ok
+Phase A plain reference B=4 : 4 seqs x 48 tokens ok
+Phase A plain reference B=8 : 8 seqs x 48 tokens ok
+Phase A plain reference B=12: 12 seqs x 48 tokens ok
+equal-arith W=1 spec vs plain B=1 : exact=24/24 (100.00%)
+equal-arith W=1 spec vs plain B=4 : exact=96/96 (100.00%)
+equal-arith W=1 spec vs plain B=8 : exact=192/192 (100.00%)
+equal-arith W=1 spec vs plain B=12: exact=288/288 (100.00%)
+equal-arith B=12 spec replicate invariance: EXACT (rounds=105 accepted=264)
+post-partial-rollback & W=1->W=8 vs serial W=1 (prefix=6): tok=161043/161043 logit_max_diff=0.000000 tap_max_diff=0.000000 (act=BF16 idx=0 tap=0 col=0 got=5.406250 ref=5.406250 bits=0x40ad/0x40ad step_at_ref=0.031250 native_ulps=0 taps_gt_005=0 max_ulps_gt_005=0 | strict_0.05=PASS cal_1ulp_0.07=PASS)
+cross-gear B=1 : agree=48/48 (100.00%, div_seqs=0) rounds=20 accepted=27 (2.35 tok/round)
+cross-gear B=4 : agree=192/192 (100.00%, div_seqs=0) rounds=68 accepted=118 (2.74 tok/round)
+cross-gear B=8 : agree=384/384 (100.00%, div_seqs=0) rounds=142 accepted=232 (2.63 tok/round)
+cross-gear B=12: agree=576/576 (100.00%, div_seqs=0) rounds=220 accepted=340 (2.55 tok/round)
+sampled Philox+splitmix fixed-draw parity: solo_verified=4 hetero_verified=9 deterministic=EXACT
+tenant shortlist isolation (cold, lockstep B=2 rounds=12): neighbor_extra=313 tenantA_extra=0 proposals=EXACT tokens=EXACT
+mid-block stop truncation: len=11 exact=YES
+confidence-width enforcement (thr=0.8): traced_slots=86 non_pow2_wcap_seen=27 bound=EXACT
+prefix-cache+spec (cold/warm greedy+sampled Philox+isolation): exact_reused=421 partial_reused=409 warm_sampled_verified=5 ns_miss=0 parity=EXACT
+2026-12-03 14:35:56,095 INFO ingine.server: chatcmpl-747a1276b39a0d8d271b32340a8fb5bb: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-03 14:35:56,096 INFO ingine.server: chatcmpl-784f41c3fcaa3fbe1b718b6c4a943373: slot=1 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.001s
+2026-12-03 14:35:57,362 INFO ingine.server: chatcmpl-cb0d02b7102bd3a5dedbe03b58b497d4: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-03 14:35:57,363 INFO ingine.server: chatcmpl-6e5702c2adc019a31ccf5d0f4db72bb3: slot=1 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-03 14:36:00,005 INFO ingine.server: chatcmpl-8d021fe6210e48809aa976994ad2620a: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-03 14:36:02,350 INFO ingine.server: chatcmpl-609a3590c5cc800dc0616dad97dd62ef: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+  [phase-f diag tight_solo96_vs_roomy_solo96] EXACT (96/96)
+  [phase-f diag tight_24a_vs_roomy_24a] EXACT (24/24)
+  [phase-f diag tight_24b_vs_roomy_24b] EXACT (24/24)
+  [phase-f diag tight_m65_vs_roomy_m65] EXACT (65/65)
+  [phase-f diag tight_m96_vs_roomy_m96] EXACT (96/96)
+  [phase-f diag tight_24a_vs_tight_solo96] EXACT_PREFIX (24/24 vs 96)
+  [phase-f diag roomy_24a_vs_roomy_solo96] EXACT_PREFIX (24/24 vs 96)
+  [phase-f diag tight_m65_vs_tight_solo96] EXACT_PREFIX (65/65 vs 96)
+  [phase-f diag tight_m96_vs_tight_solo96] EXACT (96/96)
+tight 6-page + spec: 24/24=PASS(peer=EXACT) 65/96=PASS(peer65=EXACT) 96/96=PASS(peer=EXACT) sched_steps=(24:11 m:24)
+parity VRAM summary: peak_delta=187.8 MiB (0.18 GB), peak_device_used=118.70 GB, limit=0 MiB [OK]
+batch_spec_parity ok
+<end of output>
+Test time = 166.65 sec
+----------------------------------------------------------
+Test Passed.
+"batch_spec_parity" end time: Dec 03 14:36 CST
+"batch_spec_parity" time elapsed: 00:02:46
+----------------------------------------------------------
+
+77/125 Testing: model_reuse
+77/125 Test: model_reuse
+Command: "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/model/model_reuse"
+Directory: /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/model
+"model_reuse" start time: Dec 03 14:36 CST
+Output:
+----------------------------------------------------------
+device memory low: released 2 VRAM parked conversation(s)
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 200 tokens): 64 tokens
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 1300 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 200 tokens): 64 tokens
+  DIAG sampled G=200: g_len=200 x_reuse=checkpoint/900 z_reuse=extend/900 first_diff=13 len=(64 vs 64) tok=(4542 vs 14798) rounds=(59 vs 59) acc=(4 vs 4)
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 1300 tokens): 64 tokens
+  DIAG sampled G=1300: g_len=1300 x_reuse=checkpoint/900 z_reuse=extend/900 first_diff=14 len=(64 vs 64) tok=(89 vs 4542) rounds=(56 vs 59) acc=(7 vs 4)
+PASS interleaved conversations, 2048 MiB parking without spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking without spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking without spec: follow-ups reuse none 0 / none 0, outputs equal
+PASS a failed allocation releases the parked conversations and the request completes (reuse checkpoint, then none)
+PASS interleaved conversations, 2048 MiB parking with spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking with spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking with spec: follow-ups reuse none 0 / none 0, outputs equal
+SOME FAILED
+<end of output>
+Test time = 454.06 sec
+----------------------------------------------------------
+Test Failed.
+"model_reuse" end time: Dec 03 14:43 CST
+"model_reuse" time elapsed: 00:07:34
+----------------------------------------------------------
+
+116/125 Testing: spec_conditional_fallback
+116/125 Test: spec_conditional_fallback
+Command: "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/spec/spec_conditional_fallback"
+Directory: /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/spec
+"spec_conditional_fallback" start time: Dec 03 14:43 CST
+Output:
+----------------------------------------------------------
+INFO paired SWITCH-vs-eager comparison unavailable on this device (conditional SWITCH unsupported); eager path qualified
+PASS device reports conditional SWITCH unavailable
+PASS eager run executed speculative rounds
+PASS all phases executed on the eager speculative path without SWITCH
+PASS eager forced replay exercised draft rejection / rollback
+PASS hooked persona profile alters output vs unhooked baseline on eager path
+FAIL unhooked decode after hooked request restores baseline on eager path
+  DIAG unhooked_after vs turn1: first_diff=42 len=(64 vs 64) tok=(151004 vs 151501) reuse=(none/0 vs none/0) rounds=(33 vs 65) acc=(31 vs 65)
+
+FAILED (1 failures)
+<end of output>
+Test time =  26.51 sec
+----------------------------------------------------------
+Test Failed.
+"spec_conditional_fallback" end time: Dec 03 14:44 CST
+"spec_conditional_fallback" time elapsed: 00:00:26
+----------------------------------------------------------
+
+End testing: Dec 03 14:44 CST
+
+batch = 166.65 sec*proc
+
+gpu = 647.22 sec*proc
+
+model = 647.22 sec*proc
+

@@ -1,0 +1,138 @@
+{
+  "timestamp_utc": "2026-12-03T20:44:22Z",
+  "hostname": "solomon",
+  "platform": "Linux-7.3.1-1-cachyos-x86_64-with-glibc2.44",
+  "kernel": "7.3.1-1-cachyos",
+  "cpu_model": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+  "cpu_count": 32,
+  "memory_bytes": {
+    "MemTotal": 133622710272,
+    "MemAvailable": 131047206912,
+    "SwapTotal": 133622132736,
+    "SwapFree": 133193674752
+  },
+  "gpu_memory_sysfs": [
+    {
+      "card": "card0",
+      "mem_info_vram_total": 1073741824,
+      "mem_info_vram_used": 154959872,
+      "mem_info_gtt_total": 128849018880,
+      "mem_info_gtt_used": 17268736
+    }
+  ],
+  "warnings": [],
+  "rocm": {
+    "rocminfo_rc": 0,
+    "gfx_targets": [
+      "gfx1151"
+    ],
+    "gfx1151_detected": true,
+    "hipcc_version": "HIP version: 7.16.0-0000000",
+    "rocm_smi_rc": null
+  },
+  "tools": {
+    "cmake": "cmake version 4.5.1",
+    "ninja": "1.13.2"
+  },
+  "git": {
+    "repo_root": "/home/gpayton/atlas-ingine-135",
+    "head": "c04692dffdf98a24f9029e3bac12070cb2d88772",
+    "dirty": true
+  },
+  "model": {
+    "present": true,
+    "path": "/home/gpayton/models/Inkling-2-Mini-ingine",
+    "file_count": 16,
+    "has_ingpack": false,
+    "pack_content_sha256": null,
+    "pack_header_sha256": null,
+    "files": [
+      {
+        "name": "LICENSE",
+        "size_bytes": 11357,
+        "mtime_ns": 1795704322011890793
+      },
+      {
+        "name": "NOTICE",
+        "size_bytes": 5637,
+        "mtime_ns": 1795704322133547830
+      },
+      {
+        "name": "README.md",
+        "size_bytes": 8921,
+        "mtime_ns": 1795704322249109082
+      },
+      {
+        "name": "SHA256SUMS",
+        "size_bytes": 3065,
+        "mtime_ns": 1795704322356718729
+      },
+      {
+        "name": "chat_template.jinja",
+        "size_bytes": 6868,
+        "mtime_ns": 1795704322521396693,
+        "sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"
+      },
+      {
+        "name": "config.json",
+        "size_bytes": 2699,
+        "mtime_ns": 1795704322642948614,
+        "sha256": "8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e"
+      },
+      {
+        "name": "generation_config.json",
+        "size_bytes": 98,
+        "mtime_ns": 1795704322760982402,
+        "sha256": "a08737c07a65a8fdf69f7cf086576210e5aad4b241437090b26d7b0c4f7905f7"
+      },
+      {
+        "name": "hf_quant_config.json",
+        "size_bytes": 67924,
+        "mtime_ns": 1795704322894120328
+      },
+      {
+        "name": "inkling-2-mini-abliterated.safetensors",
+        "size_bytes": 1771852,
+        "mtime_ns": 1795704323403143471
+      },
+      {
+        "name": "model-00001-of-00001.safetensors",
+        "size_bytes": 19526019168,
+        "mtime_ns": 1795704500329191043
+      },
+      {
+        "name": "model.safetensors.index.json",
+        "size_bytes": 109300,
+        "mtime_ns": 1795704500495198598,
+        "sha256": "c1631065b7b00787993522dddc66a68b3abee869192977fb3dcb796e63bc5838"
+      },
+      {
+        "name": "mtp.safetensors",
+        "size_bytes": 635801416,
+        "mtime_ns": 1795704507442514728
+      },
+      {
+        "name": "processor_config.json",
+        "size_bytes": 461,
+        "mtime_ns": 1795704507594170167
+      },
+      {
+        "name": "special_tokens_map.json",
+        "size_bytes": 529,
+        "mtime_ns": 1795704507720405269
+      },
+      {
+        "name": "tokenizer.json",
+        "size_bytes": 26178678,
+        "mtime_ns": 1795704509294599005
+      },
+      {
+        "name": "tokenizer_config.json",
+        "size_bytes": 13235,
+        "mtime_ns": 1795704509425604968,
+        "sha256": "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"
+      }
+    ]
+  },
+  "ok": true
+}

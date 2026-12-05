@@ -1,0 +1,420 @@
+{
+  "mode": "live_engine",
+  "fake_smoke": false,
+  "server_origin": "managed_local",
+  "model_id": "inkling-2-mini",
+  "serve_config": {
+    "serve_bin": "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+    "main_cmd": [
+      "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+      "--model-dir",
+      "/home/gpayton/models/Inkling-2-Mini-ingine",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "56391",
+      "--engine",
+      "--max-ctx",
+      "143360"
+    ],
+    "cold_cmd": [
+      "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/apps/serve/ingine-serve",
+      "--model-dir",
+      "/home/gpayton/models/Inkling-2-Mini-ingine",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "35831",
+      "--engine"
+    ],
+    "extra_serve_args": [],
+    "effective_main_args": [
+      "--max-ctx",
+      "143360"
+    ],
+    "effective_cold_args": [],
+    "flags": {
+      "spec": false,
+      "dense_fp8": false,
+      "kv_fp8": false,
+      "kv_q4": false,
+      "max_ctx": 143360,
+      "effective_max_ctx": 143360,
+      "park_host_mb": null,
+      "elastic_q_tail": null,
+      "strict_dense": false,
+      "max_batch": null,
+      "dflash2_dir": null,
+      "ablation": null
+    },
+    "cold_flags": {
+      "spec": false,
+      "dense_fp8": false,
+      "kv_fp8": false,
+      "kv_q4": false,
+      "max_ctx": null,
+      "effective_max_ctx": 65536,
+      "park_host_mb": null,
+      "elastic_q_tail": null,
+      "strict_dense": false,
+      "max_batch": null,
+      "dflash2_dir": null,
+      "ablation": null
+    }
+  },
+  "accelerator": {
+    "backend": "hip",
+    "selected_device_arch": "gfx1151",
+    "source": "managed_process_telemetry+runtime_http",
+    "conflict": false,
+    "expected_backend": null,
+    "expected_device_arch": null
+  },
+  "model_identity": {
+    "model_id": "inkling-2-mini",
+    "models_listed": 1,
+    "model_entry_matched": true,
+    "content_sha256": "445d9804ea996c163108b32a8e8beabfbcdbfdcf10a6003ed854c725732c5aff",
+    "source": "managed_process_telemetry+runtime_http",
+    "conflict": false,
+    "local_model_dir_pack_sha256": null,
+    "pack_header_sha256": null,
+    "expected_model_sha256": null
+  },
+  "startup_ready_s": 10.0352,
+  "words_per_token_calibrated": 0.7356,
+  "decode_runs": {
+    "code": {
+      "prompt_tokens": 114,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 114,
+      "completion_tokens": 256,
+      "chunks_seen": 257,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 0.3201325540430844,
+      "decode_s": 8.976889020763338,
+      "total_s": 9.297021574806422,
+      "decode_tok_s": 28.406277431991292,
+      "prefill_tok_s": 356.1024911720085,
+      "output_preview": "The user wants a thread-safe LRU cache with TTL expiration in Python using only the standard library. Requirements:\n- O(1) get/put\n- Size eviction\n- Monotonic-clock TTL checks\n- Type annotations\n- Unittest test suite covering expiry, promot"
+    },
+    "prose": {
+      "prompt_tokens": 99,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 99,
+      "completion_tokens": 256,
+      "chunks_seen": 257,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 0.3028354849666357,
+      "decode_s": 8.979127523954958,
+      "total_s": 9.281963008921593,
+      "decode_tok_s": 28.399195725831767,
+      "prefill_tok_s": 326.9101704211022,
+      "output_preview": "The user asks for a detailed technical explanation of how unified-memory APU architectures change tradeoffs between memory bandwidth, KV cache quantization, page-locked weight residency, and speculative drafting during long-context autoregr"
+    },
+    "edit": {
+      "prompt_tokens": 220,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 220,
+      "completion_tokens": 256,
+      "chunks_seen": 257,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 0.3965215948410332,
+      "decode_s": 8.984768263064325,
+      "total_s": 9.381289857905358,
+      "decode_tok_s": 28.381366389635772,
+      "prefill_tok_s": 554.8247632974409,
+      "output_preview": "The user wants a refactor of a Python ring buffer. Need output unified diff followed by complete revised module. Need be careful: system says \"[decode-suite=edit nonce=fa8b2ee42f] You are a precise code editor. Return clean unified diffs an"
+    },
+    "tool": {
+      "prompt_tokens": 151,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 151,
+      "completion_tokens": 74,
+      "chunks_seen": 70,
+      "finish_reason": "stop",
+      "kv_mode": "dense",
+      "ttft_s": 0.48663158901035786,
+      "decode_s": 2.514495402108878,
+      "total_s": 3.0011269911192358,
+      "decode_tok_s": 29.031669709467653,
+      "prefill_tok_s": 310.2963379485543,
+      "output_preview": "Let me start by exploring the repository.{\"tool\":\"run_tests\",\"args\":{\"command\":\"ls && grep -rn \\\"test_weight_pack\\\" --include=*.cpp --include=*.h --include=*.py -l .\"}}"
+    },
+    "multilang": {
+      "prompt_tokens": 113,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 113,
+      "completion_tokens": 256,
+      "chunks_seen": 257,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 0.3513617683202028,
+      "decode_s": 8.97408290579915,
+      "total_s": 9.325444674119353,
+      "decode_tok_s": 28.41515981930769,
+      "prefill_tok_s": 321.6058495499741,
+      "output_preview": "The user asks to implement deterministic FNV-1a 64-bit hash for UTF-8 byte slices in six languages: Python, Rust, C++20, Go, TypeScript, PostgreSQL SQL. Include short verification example for input \"atlas-ingine\" in each language.\n\nNeed be "
+    }
+  },
+  "prefill_runs": {
+    "8192": {
+      "prompt_tokens": 8501,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 8501,
+      "completion_tokens": 1,
+      "chunks_seen": 3,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 7.563405417371541,
+      "decode_s": 0.0,
+      "total_s": 7.563405417371541,
+      "decode_tok_s": 0.0,
+      "prefill_tok_s": 1123.964607328202,
+      "output_preview": "",
+      "target_tokens": 8192,
+      "nonce": "cdde9509a538"
+    },
+    "32768": {
+      "prompt_tokens": 33882,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 33882,
+      "completion_tokens": 1,
+      "chunks_seen": 3,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 33.33636918803677,
+      "decode_s": 0.0,
+      "total_s": 33.33636918803677,
+      "decode_tok_s": 0.0,
+      "prefill_tok_s": 1016.3674336843809,
+      "output_preview": "",
+      "target_tokens": 32768,
+      "nonce": "72676049ca4d"
+    },
+    "131072": {
+      "prompt_tokens": 135385,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 135385,
+      "completion_tokens": 1,
+      "chunks_seen": 3,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 218.03210595436394,
+      "decode_s": 0.0,
+      "total_s": 218.03210595436394,
+      "decode_tok_s": 0.0,
+      "prefill_tok_s": 620.9406610434579,
+      "output_preview": "",
+      "target_tokens": 131072,
+      "nonce": "5f9381674c86"
+    }
+  },
+  "agent_runs": [
+    {
+      "target_ctx_tokens": 32768,
+      "session_nonce": "f1671f2fc6a5",
+      "turn1_prime": {
+        "prompt_tokens": 33955,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 33955,
+        "completion_tokens": 8,
+        "chunks_seen": 9,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 34.34234311757609,
+        "decode_s": 0.22407719399780035,
+        "total_s": 34.56642031157389,
+        "decode_tok_s": 31.239234458053396,
+        "prefill_tok_s": 988.7211214374638,
+        "output_preview": "The user has pasted a"
+      },
+      "turn2_warm": {
+        "prompt_tokens": 34006,
+        "cached_tokens": 33955,
+        "uncached_prompt_tokens": 51,
+        "completion_tokens": 64,
+        "chunks_seen": 65,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.33817745512351394,
+        "decode_s": 2.739025210030377,
+        "total_s": 3.077202665153891,
+        "decode_tok_s": 23.00088358781528,
+        "prefill_tok_s": 150.80839726992758,
+        "output_preview": "The user is asking me to summarize the next action in two short bullet points, given a tool result that `ctest -R core_weight_pack` exited 0 (4/4 assertions passed).\n\nThis appears to be a continuation of a coding task. The previous context ",
+        "cache_hit_ratio": 0.9985
+      }
+    },
+    {
+      "target_ctx_tokens": 65536,
+      "session_nonce": "2a419ec949c4",
+      "turn1_prime": {
+        "prompt_tokens": 67761,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 67761,
+        "completion_tokens": 8,
+        "chunks_seen": 9,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 79.33104377985,
+        "decode_s": 0.27006055833771825,
+        "total_s": 79.60110433818772,
+        "decode_tok_s": 25.920112300317122,
+        "prefill_tok_s": 854.1549029411764,
+        "output_preview": "The user has pasted a"
+      },
+      "turn2_warm": {
+        "prompt_tokens": 67812,
+        "cached_tokens": 67761,
+        "uncached_prompt_tokens": 51,
+        "completion_tokens": 64,
+        "chunks_seen": 65,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.40492441691458225,
+        "decode_s": 3.301383163779974,
+        "total_s": 3.7063075806945562,
+        "decode_tok_s": 19.082910669438046,
+        "prefill_tok_s": 125.94943122621898,
+        "output_preview": "The user is asking me to summarize the next action in two short bullet points, given a tool result that `ctest -R core_weight_pack` exited 0 (4/4 assertions passed).\n\nThis appears to be a continuation of a coding task. The previous turn was",
+        "cache_hit_ratio": 0.9992
+      }
+    },
+    {
+      "target_ctx_tokens": 96000,
+      "session_nonce": "5ced04a4766e",
+      "turn1_prime": {
+        "prompt_tokens": 99087,
+        "cached_tokens": 0,
+        "uncached_prompt_tokens": 99087,
+        "completion_tokens": 8,
+        "chunks_seen": 9,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 135.6429500808008,
+        "decode_s": 0.31255712918937206,
+        "total_s": 135.95550720999017,
+        "decode_tok_s": 22.395905728193586,
+        "prefill_tok_s": 730.4987095973297,
+        "output_preview": "The user has pasted a"
+      },
+      "turn2_warm": {
+        "prompt_tokens": 99138,
+        "cached_tokens": 99087,
+        "uncached_prompt_tokens": 51,
+        "completion_tokens": 64,
+        "chunks_seen": 65,
+        "finish_reason": "length",
+        "kv_mode": "dense",
+        "ttft_s": 0.46445591282099485,
+        "decode_s": 3.820077014155686,
+        "total_s": 4.284532926976681,
+        "decode_tok_s": 16.491814109125826,
+        "prefill_tok_s": 109.80590103856815,
+        "output_preview": "The user is asking me to summarize the next action in two short bullet points, given a tool result that `ctest -R core_weight_pack` exited 0 (4/4 assertions passed).\n\nThis is a continuation of a prior task. The prior context was a huge past",
+        "cache_hit_ratio": 0.9995
+      }
+    }
+  ],
+  "cold_run": {
+    "measured": true,
+    "target_tokens": 34816,
+    "server_ready_s": 10.2125,
+    "cold_total_s": 46.8613,
+    "request": {
+      "prompt_tokens": 35951,
+      "cached_tokens": 0,
+      "uncached_prompt_tokens": 35951,
+      "completion_tokens": 16,
+      "chunks_seen": 17,
+      "finish_reason": "length",
+      "kv_mode": "dense",
+      "ttft_s": 36.05659735808149,
+      "decode_s": 0.5904196738265455,
+      "total_s": 36.647017031908035,
+      "decode_tok_s": 25.40565747544301,
+      "prefill_tok_s": 997.0713443358842,
+      "output_preview": "The user has pasted a huge block of pseudo-random tokens with"
+    }
+  },
+  "diagnostic_metrics": {
+    "decode_tok_s": {
+      "code": 28.406,
+      "prose": 28.399,
+      "edit": 28.381,
+      "tool": 29.032,
+      "multilang": 28.415
+    },
+    "prefill_tok_s_by_requested_len": {
+      "8192": {
+        "observed_prompt_tokens": 8501,
+        "cached_tokens": 0,
+        "prefill_tok_s": 1123.965
+      },
+      "32768": {
+        "observed_prompt_tokens": 33882,
+        "cached_tokens": 0,
+        "prefill_tok_s": 1016.367
+      },
+      "131072": {
+        "observed_prompt_tokens": 135385,
+        "cached_tokens": 0,
+        "prefill_tok_s": 620.941
+      }
+    },
+    "agent_warm_turns": [
+      {
+        "requested_ctx_tokens": 32768,
+        "observed_turn1_prompt_tokens": 33955,
+        "observed_turn2_prompt_tokens": 34006,
+        "cached_tokens": 33955,
+        "cache_hit_ratio": 0.9985,
+        "ttft_s": 0.3382,
+        "total_s": 3.0772
+      },
+      {
+        "requested_ctx_tokens": 65536,
+        "observed_turn1_prompt_tokens": 67761,
+        "observed_turn2_prompt_tokens": 67812,
+        "cached_tokens": 67761,
+        "cache_hit_ratio": 0.9992,
+        "ttft_s": 0.4049,
+        "total_s": 3.7063
+      },
+      {
+        "requested_ctx_tokens": 96000,
+        "observed_turn1_prompt_tokens": 99087,
+        "observed_turn2_prompt_tokens": 99138,
+        "cached_tokens": 99087,
+        "cache_hit_ratio": 0.9995,
+        "ttft_s": 0.4645,
+        "total_s": 4.2845
+      }
+    ],
+    "cold_run": {
+      "measured": true,
+      "requested_tokens": 34816,
+      "observed_prompt_tokens": 35951,
+      "cached_tokens": 0,
+      "cold_total_s": 46.8613
+    }
+  },
+  "summary_metrics": {
+    "decode_code_tok_s": 28.406,
+    "decode_prose_tok_s": 28.399,
+    "decode_edit_tok_s": 28.381,
+    "decode_tool_tok_s": 29.032,
+    "decode_multilang_tok_s": 28.415,
+    "prefill_8k_tok_s": 1123.965,
+    "prefill_32k_tok_s": 1016.367,
+    "prefill_131k_tok_s": 620.941,
+    "agent_turn_30k_96k_s": 4.2845,
+    "agent_ttft_30k_96k_s": 0.4645,
+    "cold_34k_s": 46.8613
+  },
+  "eligibility_notes": {}
+}

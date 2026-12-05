@@ -1,0 +1,236 @@
+Test project /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151
+      Start  17: batch_prefix_parity
+ 1/10 Test  #17: batch_prefix_parity ..............   Passed  148.44 sec
+      Start  18: batch_spec_parity
+ 2/10 Test  #18: batch_spec_parity ................***Failed  165.22 sec
+preflight VRAM near-cap rejection (limit=2048 MiB): rejected=1 peak_delta=142.1 MiB
+Phase A plain reference B=1 : 1 seqs x 48 tokens ok
+Phase A plain reference B=4 : 4 seqs x 48 tokens ok
+Phase A plain reference B=8 : 8 seqs x 48 tokens ok
+Phase A plain reference B=12: 12 seqs x 48 tokens ok
+equal-arith W=1 spec vs plain B=1 : exact=24/24 (100.00%)
+equal-arith W=1 spec vs plain B=4 : exact=96/96 (100.00%)
+equal-arith W=1 spec vs plain B=8 : exact=192/192 (100.00%)
+equal-arith W=1 spec vs plain B=12: exact=288/288 (100.00%)
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+/home/gpayton/atlas-ingine-135/native/tests/batch/test_batch_spec_parity.cpp:756: check failed: step_trs[std::size_t(i)].draft_conf[g] == step_trs[std::size_t(i % 4)].draft_conf[g]
+equal-arith B=12 spec replicate invariance: EXACT (rounds=105 accepted=264)
+post-partial-rollback & W=1->W=8 vs serial W=1 (prefix=6): tok=161043/161043 logit_max_diff=0.000000 tap_max_diff=0.000000 (act=BF16 idx=0 tap=0 col=0 got=5.406250 ref=5.406250 bits=0x40ad/0x40ad step_at_ref=0.031250 native_ulps=0 taps_gt_005=0 max_ulps_gt_005=0 | strict_0.05=PASS cal_1ulp_0.07=PASS)
+cross-gear B=1 : agree=48/48 (100.00%, div_seqs=0) rounds=20 accepted=27 (2.35 tok/round)
+cross-gear B=4 : agree=192/192 (100.00%, div_seqs=0) rounds=68 accepted=118 (2.74 tok/round)
+cross-gear B=8 : agree=384/384 (100.00%, div_seqs=0) rounds=143 accepted=231 (2.62 tok/round)
+cross-gear B=12: agree=576/576 (100.00%, div_seqs=0) rounds=220 accepted=340 (2.55 tok/round)
+sampled Philox+splitmix fixed-draw parity: solo_verified=4 hetero_verified=10 deterministic=EXACT
+tenant shortlist isolation (cold, lockstep B=2 rounds=12): neighbor_extra=313 tenantA_extra=0 proposals=EXACT tokens=EXACT
+mid-block stop truncation: len=11 exact=YES
+confidence-width enforcement (thr=0.8): traced_slots=86 non_pow2_wcap_seen=27 bound=EXACT
+prefix-cache+spec (cold/warm greedy+sampled Philox+isolation): exact_reused=421 partial_reused=409 warm_sampled_verified=4 ns_miss=0 parity=EXACT
+2026-12-03 09:22:55,175 INFO ingine.server: chatcmpl-d91a11e3b65326ee7edb36967b2c6a56: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-03 09:22:55,176 INFO ingine.server: chatcmpl-2d20b36d9cb9a8102953e699b2f43ef9: slot=1 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.001s
+2026-12-03 09:22:56,440 INFO ingine.server: chatcmpl-4805a886e633af7ce5b903d9efa07598: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-03 09:22:56,441 INFO ingine.server: chatcmpl-13b77059d3e441f011d9cd39841e200d: slot=1 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-03 09:22:59,081 INFO ingine.server: chatcmpl-902074f2af2f15895cf87654e8c8d554: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-03 09:23:01,425 INFO ingine.server: chatcmpl-b917b1e83864b45752cf78ed819a986f: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+  [phase-f diag tight_solo96_vs_roomy_solo96] EXACT (96/96)
+  [phase-f diag tight_24a_vs_roomy_24a] EXACT (24/24)
+  [phase-f diag tight_24b_vs_roomy_24b] EXACT (24/24)
+  [phase-f diag tight_m65_vs_roomy_m65] EXACT (65/65)
+  [phase-f diag tight_m96_vs_roomy_m96] EXACT (96/96)
+  [phase-f diag tight_24a_vs_tight_solo96] EXACT_PREFIX (24/24 vs 96)
+  [phase-f diag roomy_24a_vs_roomy_solo96] EXACT_PREFIX (24/24 vs 96)
+  [phase-f diag tight_m65_vs_tight_solo96] EXACT_PREFIX (65/65 vs 96)
+  [phase-f diag tight_m96_vs_tight_solo96] EXACT (96/96)
+tight 6-page + spec: 24/24=PASS(peer=EXACT) 65/96=PASS(peer65=EXACT) 96/96=PASS(peer=EXACT) sched_steps=(24:11 m:24)
+parity VRAM summary: peak_delta=21204.3 MiB (20.71 GB), peak_device_used=22.24 GB, limit=0 MiB [OK]
+FAILED (137 checks)
+
+      Start  19: batch_gguf_mixed
+ 3/10 Test  #19: batch_gguf_mixed .................   Passed    2.24 sec
+      Start  32: hal_exl3_moe_parity
+ 4/10 Test  #32: hal_exl3_moe_parity ..............   Passed    4.96 sec
+      Start  67: kernels_loopcd
+ 5/10 Test  #67: kernels_loopcd ...................   Passed    3.41 sec
+      Start  75: model_reuse
+ 6/10 Test  #75: model_reuse ......................***Failed  453.75 sec
+device memory low: released 2 VRAM parked conversation(s)
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 200 tokens): 64 tokens
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 1300 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 200 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 1300 tokens): 64 tokens
+PASS interleaved conversations, 2048 MiB parking without spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking without spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking without spec: follow-ups reuse none 0 / none 0, outputs equal
+PASS a failed allocation releases the parked conversations and the request completes (reuse checkpoint, then none)
+PASS interleaved conversations, 2048 MiB parking with spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking with spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking with spec: follow-ups reuse none 0 / none 0, outputs equal
+SOME FAILED
+
+      Start  80: model_gpu_tau_fp64
+ 7/10 Test  #80: model_gpu_tau_fp64 ...............   Passed  320.55 sec
+      Start  82: model_small_card_888_gate1
+ 8/10 Test  #82: model_small_card_888_gate1 .......   Passed  130.26 sec
+      Start  93: prefill_attention
+ 9/10 Test  #93: prefill_attention ................   Passed   18.62 sec
+      Start 114: spec_conditional_fallback
+10/10 Test #114: spec_conditional_fallback ........***Failed   26.24 sec
+INFO paired SWITCH-vs-eager comparison unavailable on this device (conditional SWITCH unsupported); eager path qualified
+PASS device reports conditional SWITCH unavailable
+PASS eager run executed speculative rounds
+PASS all phases executed on the eager speculative path without SWITCH
+PASS eager forced replay exercised draft rejection / rollback
+PASS hooked persona profile alters output vs unhooked baseline on eager path
+FAIL unhooked decode after hooked request restores baseline on eager path
+
+FAILED (1 failures)
+
+
+70% tests passed, 3 tests failed out of 10
+
+Label Time Summary:
+batch    = 315.90 sec*proc (3 tests)
+gpu      = 1273.68 sec*proc (10 tests)
+model    = 1246.69 sec*proc (7 tests)
+
+Total Test time (real) = 1273.69 sec
+
+The following tests FAILED:
+	 18 - batch_spec_parity (Failed)                        batch gpu model
+	 75 - model_reuse (Failed)                              gpu model
+	114 - spec_conditional_fallback (Failed)                gpu model
+Errors while running CTest

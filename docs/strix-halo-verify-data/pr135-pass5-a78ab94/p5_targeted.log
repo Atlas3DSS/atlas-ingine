@@ -1,0 +1,38 @@
+Test project /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151
+    Start  18: batch_spec_parity
+1/3 Test  #18: batch_spec_parity ................   Passed  178.00 sec
+    Start  77: model_reuse
+2/3 Test  #77: model_reuse ......................***Failed  453.79 sec
+device memory low: released 2 VRAM parked conversation(s)
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 200 tokens): 64 tokens
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 1300 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 200 tokens): 64 tokens
+  DIAG sampled G=200: g_len=200 x_reuse=checkpoint/900 z_reuse=extend/900 first_diff=31 len=(64 vs 64) tok=(21343 vs 11070) rounds=(60 vs 60) acc=(3 vs 3)
+  DIAG sampled G=200 repeat: z2_eq_z=0 z2_eq_x=0 diff(z2,z)=60 diff(z2,x)=31 z2_reuse=extend/900 z2_rounds=59 z2_acc=4
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 1300 tokens): 64 tokens
+  DIAG sampled G=1300: g_len=1300 x_reuse=checkpoint/900 z_reuse=extend/900 first_diff=46 len=(64 vs 64) tok=(220 vs 14798) rounds=(57 vs 57) acc=(6 vs 6)
+  DIAG sampled G=1300 repeat: z2_eq_z=0 z2_eq_x=0 diff(z2,z)=57 diff(z2,x)=46 z2_reuse=extend/900 z2_rounds=57 z2_acc=6
+PASS interleaved conversations, 2048 MiB parking without spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking without spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking without spec: follow-ups reuse none 0 / none 0, outputs equal
+PASS a failed allocation releases the parked conversations and the request completes (reuse checkpoint, then none)
+PASS interleaved conversations, 2048 MiB parking with spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking with spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking with spec: follow-ups reuse none 0 / none 0, outputs equal
+SOME FAILED
+
+    Start 116: spec_conditional_fallback
+3/3 Test #116: spec_conditional_fallback ........   Passed   25.63 sec
+
+67% tests passed, 1 tests failed out of 3
+
+Label Time Summary:
+batch    = 178.00 sec*proc (1 test)
+gpu      = 657.43 sec*proc (3 tests)
+model    = 657.43 sec*proc (3 tests)
+
+Total Test time (real) = 657.43 sec
+
+The following tests FAILED:
+	 77 - model_reuse (Failed)                              gpu model
+Errors while running CTest

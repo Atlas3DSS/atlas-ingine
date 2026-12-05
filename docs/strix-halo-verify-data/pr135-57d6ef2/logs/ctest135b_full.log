@@ -1,0 +1,203 @@
+Test project /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151
+      Start  17: batch_prefix_parity
+ 1/12 Test  #17: batch_prefix_parity ..............***Failed    0.12 sec
+batch_prefix_parity: pass model_dir or set INGINE_MODEL_DIR
+
+      Start  19: batch_gguf_mixed
+ 2/12 Test  #19: batch_gguf_mixed .................***Failed    2.25 sec
+=== Suite 1: Mixed (w13_fmt != w2_fmt) Kernel Oracle (moe_decode_v70 + wgemm) ===
+  mixed(6 -> 7) T= 1: max_up_err=108.3750 (rel=7.60526) max_down_err=0.0000 (rel=0.00000) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(6 -> 7) T= 2: max_up_err=115.9375 (rel=4.80570) max_down_err=0.0000 (rel=0.00000) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(6 -> 7) T= 4: max_up_err=115.2500 (rel=5.55422) max_down_err=0.0000 (rel=0.00000) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(6 -> 7) T=16: max_up_err=116.7500 (rel=6.10458) max_down_err=0.0000 (rel=0.00000) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(7 -> 6) T= 1: max_up_err=123.0000 (rel=5.34783) max_down_err=0.0000 (rel=0.00000) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(7 -> 6) T= 2: max_up_err=110.5000 (rel=4.09259) max_down_err=0.0000 (rel=0.00000) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(7 -> 6) T= 4: max_up_err=114.6875 (rel=4.98641) max_down_err=0.0000 (rel=0.00000) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(7 -> 6) T=16: max_up_err=115.4375 (rel=4.25576) max_down_err=0.0000 (rel=0.00000) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(0 -> 6) T= 1: max_up_err=0.0005 (rel=0.00002) max_down_err=85511.4375 (rel=799.17231) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(0 -> 6) T= 2: max_up_err=0.0078 (rel=0.00023) max_down_err=104444.4375 (rel=928.39500) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(0 -> 6) T= 4: max_up_err=0.0010 (rel=0.00002) max_down_err=132083.3750 (rel=1133.76288) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+  mixed(0 -> 6) T=16: max_up_err=0.0625 (rel=0.00170) max_down_err=120292.6250 (rel=1156.65986) -> FAIL
+FAIL: Suite 1: mixed (w13_fmt, w2_fmt) kernel oracle
+skip: Suites 2-4 require INGINE_GGUF_MODEL_DIR with model.gguf
+
+      Start  32: hal_exl3_moe_parity
+ 3/12 Test  #32: hal_exl3_moe_parity ..............Subprocess aborted***Exception:   4.17 sec
+PASS exl3_dequant[PortableFallback bits=2 128x256 sel=2 fp32 slice=134217728]: n=65536 worst err/tol=0.000 at 48614 (got -0.0634979 ref -0.0634979) out-of-tol=0 off-rounding=0.0000
+PASS exl3_dequant[PortableFallback bits=2 128x256 sel=2 bf16 slice=134217728]: n=65536 worst err/tol=0.203 at 1683 (got 0.03125 ref 0.0313697) out-of-tol=0 off-rounding=0.0001
+PASS exl3_dequant[PortableFallback bits=2 128x256 sel=2 fp16 slice=134217728]: n=65536 worst err/tol=0.074 at 37539 (got 0.0718994 ref 0.0719277) out-of-tol=0 off-rounding=0.0003
+PASS exl3_dequant[PortableFallback bits=2 128x256 sel=2 bf16 slice=8192]: n=65536 worst err/tol=0.203 at 1683 (got 0.03125 ref 0.0313697) out-of-tol=0 off-rounding=0.0001
+PASS exl3_dequant[PortableFallback bits=2 128x256 sel=2 bf16 slice=134217728]: n=65536 worst err/tol=0.203 at 1683 (got 0.03125 ref 0.0313697) out-of-tol=0 off-rounding=0.0001
+PASS exl3_dequant[PortableFallback bits=3 256x128 sel=2 fp32 slice=134217728]: n=65536 worst err/tol=0.000 at 45319 (got -0.0733189 ref -0.0733189) out-of-tol=0 off-rounding=0.0000
+PASS exl3_dequant[PortableFallback bits=3 256x128 sel=2 bf16 slice=134217728]: n=65536 worst err/tol=0.206 at 45487 (got -0.0314941 ref -0.0313723) out-of-tol=0 off-rounding=0.0002
+PASS exl3_dequant[PortableFallback bits=3 256x128 sel=2 fp16 slice=134217728]: n=65536 worst err/tol=0.068 at 27692 (got 0.0733643 ref 0.0733379) out-of-tol=0 off-rounding=0.0004
+PASS exl3_dequant[PortableFallback bits=3 256x128 sel=2 fp16 slice=134217728]: n=65536 worst err/tol=0.068 at 27692 (got 0.0733643 ref 0.0733379) out-of-tol=0 off-rounding=0.0004
+PASS exl3_moe_up[PortableFallback bits=2 M=1 H=256 I=128 bf16]: n=256 worst err/tol=0.149 at 48 (got -0.0185547 ref -0.0186128) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_up[PortableFallback bits=2 M=3 H=256 I=128 fp16]: n=768 worst err/tol=0.057 at 411 (got -0.0398254 ref -0.0398399) out-of-tol=0 off-rounding=0.0052
+PASS exl3_moe_up[PortableFallback bits=3 M=2 H=256 I=128 fp32]: n=512 worst err/tol=0.000 at 431 (got 0.0523438 ref 0.0523438) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_up[PortableFallback bits=3 M=2 H=256 I=128 bf16]: n=512 worst err/tol=0.195 at 138 (got 0.0327148 ref 0.0325963) out-of-tol=0 off-rounding=0.0020
+PASS exl3_moe_up[PortableFallback bits=2 M=1 H=2304 I=1152 bf16]: n=2304 worst err/tol=0.598 at 174 (got -0.130859 ref -0.132155) out-of-tol=0 off-rounding=0.0026
+PASS exl3_moe_down[PortableFallback bits=3 M=1 H=256 I=128 bf16 conv=1]: n=256 worst err/tol=0.029 at 192 (got 0.0113982 ref 0.011395) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down_out: n=256 worst err/tol=0.014 at 192 (got 0.038895 ref 0.0388931) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down_state: n=768 worst err/tol=0.032 at 704 (got 0.0113982 ref 0.011395) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down[PortableFallback bits=3 M=3 H=256 I=128 fp16 conv=1]: n=768 worst err/tol=0.003 at 725 (got 0.0046681 ref 0.00466777) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down_out: n=768 worst err/tol=0.001 at 725 (got 0.00916199 ref 0.00916184) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down_state: n=768 worst err/tol=0.003 at 725 (got 0.0046681 ref 0.00466777) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down[PortableFallback bits=2 M=2 H=256 I=128 bf16 conv=0]: n=512 worst err/tol=0.000 at 16 (got -0.0373906 ref -0.0373906) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down_out: n=512 worst err/tol=0.000 at 16 (got -0.0373906 ref -0.0373906) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down_state: n=768 worst err/tol=0.000 at 0 (got -0.21731 ref -0.21731) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down[PortableFallback bits=3 M=2 H=256 I=128 bf16 conv=1]: n=512 worst err/tol=0.000 at 489 (got -0.110912 ref -0.110912) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down_out: n=512 worst err/tol=0.000 at 101 (got -0.277439 ref -0.27744) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down_state: n=768 worst err/tol=0.000 at 745 (got -0.110912 ref -0.110912) out-of-tol=0 off-rounding=0.0000
+PASS exl3_moe_down[PortableFallback bits=3 M=terminate called after throwing an instance of 'std::runtime_error'
+  what():  exl3_moe_up_direct: unsupported on HIP backend
+
+      Start  67: kernels_loopcd
+ 4/12 Test  #67: kernels_loopcd ...................***Failed    3.40 sec
+PASS loopcd_hidden_kernels M=4 omega=0.35: blend_max_abs=2.158e-07 res_max_abs=2.239e-07
+PASS prefill_head_dual fp8_rounding_edge: ref_s=0.300771177 got_s=0.300771177 bit_eq=1
+PASS prefill_head_dual fp8 V=200058 omega_max=0.00: weak_diffs=0 zero_diffs=0 max_abs=0.000e+00 (omega=0.0000)
+PASS prefill_head_dual fp8 V=200058 omega_max=0.50: weak_diffs=0 zero_diffs=0 max_abs=9.537e-07 (omega=0.4996)
+PASS head_loopcd fp8 V=200058 M=1 omega_max=0.00 graph=0: weak_bit_diffs=0 non_finite=0 max_abs=0.000e+00 (omega0=0.0000, max|zs|=8.05, uniq=3069)
+PASS head_loopcd fp8 V=200058 M=1 omega_max=0.50 graph=0: weak_bit_diffs=0 non_finite=0 max_abs=9.537e-07 (omega0=0.4983, max|zs|=8.74, uniq=3058)
+PASS head_loopcd fp8 V=200058 M=1 omega_max=1.00 graph=1: weak_bit_diffs=0 non_finite=0 max_abs=1.907e-06 (omega0=0.9963, max|zs|=8.39, uniq=3063)
+FAIL head_loopcd fp8 V=200058 M=2 omega_max=0.50 graph=0: weak_bit_diffs=33 non_finite=0 max_abs=2.329e-02 (omega0=0.4983, max|zs|=8.39, uniq=3067)
+FAIL head_loopcd fp8 V=200058 M=4 omega_max=0.30 graph=1: weak_bit_diffs=106 non_finite=0 max_abs=2.019e-02 (omega0=0.2993, max|zs|=10.31, uniq=3114)
+FAIL head_loopcd fp8 V=200058 M=8 omega_max=0.50 graph=0: weak_bit_diffs=192 non_finite=0 max_abs=2.331e-02 (omega0=0.4977, max|zs|=11.40, uniq=3102)
+BENCH head_fp8 V=200058 M=1: plain=1930.3 us | naive_2pass=3860.9 us (2.00x) | fused_loopcd=1944.7 us (+0.75% vs plain, 1.99x faster than 2-pass)
+PASS prefill_head_dual bf16 V=200058 omega_max=0.00: weak_diffs=0 zero_diffs=0 max_abs=0.000e+00 (omega=0.0000)
+PASS prefill_head_dual bf16 V=200058 omega_max=0.50: weak_diffs=0 zero_diffs=0 max_abs=9.537e-07 (omega=0.5000)
+PASS head_loopcd bf16 V=200058 M=1 omega_max=0.00 graph=0: weak_bit_diffs=0 non_finite=0 max_abs=0.000e+00 (omega0=0.0000, max|zs|=6.70, uniq=2987)
+PASS head_loopcd bf16 V=200058 M=1 omega_max=0.50 graph=0: weak_bit_diffs=0 non_finite=0 max_abs=9.537e-07 (omega0=0.5000, max|zs|=6.07, uniq=2952)
+PASS head_loopcd bf16 V=200058 M=1 omega_max=1.00 graph=1: weak_bit_diffs=0 non_finite=0 max_abs=9.537e-07 (omega0=1.0000, max|zs|=6.70, uniq=2968)
+FAIL head_loopcd bf16 V=200058 M=2 omega_max=0.50 graph=0: weak_bit_diffs=118 non_finite=0 max_abs=2.324e-02 (omega0=0.5000, max|zs|=6.37, uniq=2978)
+FAIL head_loopcd bf16 V=200058 M=4 omega_max=0.30 graph=1: weak_bit_diffs=224 non_finite=0 max_abs=2.020e-02 (omega0=0.2999, max|zs|=6.22, uniq=2957)
+FAIL head_loopcd bf16 V=200058 M=8 omega_max=0.50 graph=0: weak_bit_diffs=480 non_finite=0 max_abs=4.601e-02 (omega0=0.5000, max|zs|=6.43, uniq=2954)
+BENCH head_bf16 V=200058 M=1: plain=3925.0 us | naive_2pass=7849.5 us (2.00x) | fused_loopcd=3933.9 us (+0.23% vs plain, 2.00x faster than 2-pass)
+SOME FAILED
+
+      Start  75: model_reuse
+ 5/12 Test  #75: model_reuse ......................***Failed  454.13 sec
+device memory low: released 2 VRAM parked conversation(s)
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 200 tokens): 64 tokens
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 1300 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 200 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 1300 tokens): 64 tokens
+PASS interleaved conversations, 2048 MiB parking without spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking without spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking without spec: follow-ups reuse none 0 / none 0, outputs equal
+PASS a failed allocation releases the parked conversations and the request completes (reuse checkpoint, then none)
+PASS interleaved conversations, 2048 MiB parking with spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking with spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking with spec: follow-ups reuse none 0 / none 0, outputs equal
+SOME FAILED
+
+      Start  83: model_parity
+ 6/12 Test  #83: model_parity .....................   Passed   41.79 sec
+      Start  84: model_parity_generate
+ 7/12 Test  #84: model_parity_generate ............   Passed   21.98 sec
+      Start  85: model_parity_spec
+ 8/12 Test  #85: model_parity_spec ................   Passed   23.66 sec
+      Start  86: model_path
+ 9/12 Test  #86: model_path .......................   Passed  107.20 sec
+      Start  87: model_path_spec
+10/12 Test  #87: model_path_spec ..................   Passed  644.47 sec
+      Start  93: prefill_attention
+11/12 Test  #93: prefill_attention ................***Failed   19.38 sec
+PASS full bf16 pos0=0 T=45: 0 / 138240 outside tolerance, worst err/limit 0.825 at 15593
+PASS full bf16 pos0=1200 T=77: 0 / 236544 outside tolerance, worst err/limit 0.777 at 85628
+PASS full fp8 pos0=1200 T=77: 0 / 236544 outside tolerance, worst err/limit 0.804 at 182162
+PASS full fp8 pos0=3 T=130: 0 / 399360 outside tolerance, worst err/limit 0.905 at 33273
+PASS paged fp8k+fp8v pos0=1200 T=77: 0 / 236544 outside tolerance, worst err/limit 0.795 at 48019
+PASS paged fp8k+fp4v pos0=1200 T=77: 0 / 236544 outside tolerance, worst err/limit 0.844 at 65081
+PASS paged fp8k+fp4v pos0=3 T=130: 0 / 399360 outside tolerance, worst err/limit 0.877 at 83170
+PASS full q4 pos0=0 T=45: 0 / 138240 outside tolerance, worst err/limit 0.823 at 137223
+PASS full q4 pos0=1200 T=77: 0 / 236544 outside tolerance, worst err/limit 0.804 at 4021
+PASS full q4 pos0=3 T=130: 0 / 399360 outside tolerance, worst err/limit 0.844 at 68251
+PASS decode_q4_split pos0=2500 T=1 batches=1: 0 / 3072 outside tolerance, worst err/limit 0.296 at 2164
+PASS decode_q4_split pos0=2500 T=2 batches=1: 0 / 6144 outside tolerance, worst err/limit 0.288 at 3977
+PASS decode_q4_split pos0=2500 T=4 batches=3: 0 / 12288 outside tolerance, worst err/limit 0.520 at 2443
+PASS decode_q4_split pos0=2500 T=8 batches=3: 0 / 24576 outside tolerance, worst err/limit 0.309 at 2964
+  split_k(bf16 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[0]: got -nan ref -0.00408549 (allowed 0.000249)
+  split_k(bf16 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[1]: got -nan ref -0.0565345 (allowed 0.000878)
+  split_k(bf16 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[2]: got -nan ref -0.0413365 (allowed 0.000696)
+  split_k(bf16 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[3]: got -nan ref -0.0136193 (allowed 0.000363)
+  split_k(bf16 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[4]: got -nan ref -0.026209 (allowed 0.000515)
+FAIL split_k(bf16 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216): 393216 / 393216 outside tolerance, worst err/limit 0.000 at 0
+  split_k(fp8 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[0]: got -nan ref 0.00581301 (allowed 0.00027)
+  split_k(fp8 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[1]: got -nan ref 0.0113449 (allowed 0.000336)
+  split_k(fp8 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[2]: got -nan ref -0.0115374 (allowed 0.000338)
+  split_k(fp8 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[3]: got -nan ref -0.0906684 (allowed 0.00129)
+  split_k(fp8 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[4]: got -nan ref -0.0333395 (allowed 0.0006)
+FAIL split_k(fp8 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216): 393216 / 393216 outside tolerance, worst err/limit 0.000 at 0
+  split_k(q4 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[0]: got -nan ref 0.0521911 (allowed 0.000826)
+  split_k(q4 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[1]: got -nan ref 0.0442764 (allowed 0.000731)
+  split_k(q4 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[2]: got -nan ref 0.00553535 (allowed 0.000266)
+  split_k(q4 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[3]: got -nan ref 0.00688176 (allowed 0.000283)
+  split_k(q4 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216)[4]: got -nan ref -0.0236107 (allowed 0.000483)
+FAIL split_k(q4 pos0=4096 T=128 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=393216/393216): 393216 / 393216 outside tolerance, worst err/limit 0.000 at 0
+  split_k(bf16 pos0=14336 T=2048 s=2 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[0]: got -nan ref -0.00809874 (allowed 0.000297)
+  split_k(bf16 pos0=14336 T=2048 s=2 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[1]: got -nan ref 0.0146085 (allowed 0.000375)
+  split_k(bf16 pos0=14336 T=2048 s=2 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[2]: got -nan ref -0.00214965 (allowed 0.000226)
+  split_k(bf16 pos0=14336 T=2048 s=2 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[3]: got -nan ref 0.0242561 (allowed 0.000491)
+  split_k(bf16 pos0=14336 T=2048 s=2 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[4]: got -nan ref -0.022368 (allowed 0.000468)
+FAIL split_k(bf16 pos0=14336 T=2048 s=2 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456): 98304 / 98304 outside tolerance, worst err/limit 0.000 at 0
+  split_k(bf16 pos0=14336 T=2048 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[0]: got -nan ref 0.00585994 (allowed 0.00027)
+  split_k(bf16 pos0=14336 T=2048 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[1]: got -nan ref -0.00726502 (allowed 0.000287)
+  split_k(bf16 pos0=14336 T=2048 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[2]: got -nan ref -0.000650516 (allowed 0.000208)
+  split_k(bf16 pos0=14336 T=2048 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[3]: got -nan ref -0.00138952 (allowed 0.000217)
+  split_k(bf16 pos0=14336 T=2048 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456)[4]: got -nan ref -0.00786071 (allowed 0.000294)
+FAIL split_k(bf16 pos0=14336 T=2048 s=4 dispatches=1 vs_s1 max=0.000e+00 rms=-nan diffs=6291456/6291456): 98304 / 98304 outside tolerance, worst err/limit 0.000 at 0
+FAIL ring_gather rows/positions: 1048576 mismatches
+PASS sliding pos0=0 T=50: 0 / 153600 outside tolerance, worst err/limit 0.855 at 115714
+PASS ring_update: 0 mismatches
+FAIL ring_gather rows/positions: 331776 mismatches
+PASS sliding pos0=700 T=300: 0 / 307200 outside tolerance, worst err/limit 0.815 at 251461
+PASS ring_update: 0 mismatches
+PASS ring_gather rows/positions: 0 mismatches
+PASS sliding pos0=5000 T=1100 stale: 0 / 485376 outside tolerance, worst err/limit 0.774 at 383758
+PASS ring_update: 0 mismatches
+SOME FAILED
+
+      Start 114: spec_conditional_fallback
+12/12 Test #114: spec_conditional_fallback ........***Failed   26.38 sec
+INFO paired SWITCH-vs-eager comparison unavailable on this device (conditional SWITCH unsupported); eager path qualified
+PASS device reports conditional SWITCH unavailable
+PASS eager run executed speculative rounds
+PASS all phases executed on the eager speculative path without SWITCH
+PASS eager forced replay exercised draft rejection / rollback
+PASS hooked persona profile alters output vs unhooked baseline on eager path
+FAIL unhooked decode after hooked request restores baseline on eager path
+
+FAILED (1 failures)
+
+
+42% tests passed, 7 tests failed out of 12
+
+Label Time Summary:
+batch    =   2.37 sec*proc (2 tests)
+gpu      = 1348.93 sec*proc (12 tests)
+model    = 1321.98 sec*proc (9 tests)
+
+Total Test time (real) = 1348.94 sec
+
+The following tests FAILED:
+	 17 - batch_prefix_parity (Failed)                      batch gpu model
+	 19 - batch_gguf_mixed (Failed)                         batch gpu model
+	 32 - hal_exl3_moe_parity (Subprocess aborted)          gpu
+	 67 - kernels_loopcd (Failed)                           gpu
+	 75 - model_reuse (Failed)                              gpu model
+	 93 - prefill_attention (Failed)                        gpu
+	114 - spec_conditional_fallback (Failed)                gpu model
+Errors while running CTest
