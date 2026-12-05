@@ -85,12 +85,52 @@ __device__ __forceinline__ void glm5_f16x2_from_e2m1x4(std::uint32_t w, std::uin
 }
 
 __device__ __forceinline__ float decode_e4m3fn_dev(std::uint8_t bits) {
-  const int sign = (bits & 0x80u) ? -1 : 1;
-  const int exp = (bits >> 3) & 0x0Fu;
-  const int mant = bits & 0x07u;
-  if (exp == 0x0F && mant == 0x07) return nanf("");
-  if (exp == 0) return static_cast<float>(sign) * ldexpf(static_cast<float>(mant), -9);
-  return static_cast<float>(sign) * ldexpf(static_cast<float>(8 + mant), exp - 10);
+  // Exact IEEE-754 FP8 E4M3FN -> FP32 bit conversion (bitwise identical to glm5_decode_e4m3fn_byte, zero ldexpf).
+  const std::uint32_t sign = (static_cast<std::uint32_t>(bits) & 0x80u) << 24;
+  const std::uint32_t abs_b = static_cast<std::uint32_t>(bits) & 0x7Fu;
+  if (abs_b == 0x7Fu) return __uint_as_float(0x7FC00000u | sign);
+  if (abs_b < 8u) {
+    return __uint_as_float(__float_as_uint(static_cast<float>(abs_b) * 0.001953125f) | sign);
+  }
+  return __uint_as_float(sign | ((abs_b + (120u << 3)) << 20));
+}
+
+__device__ __forceinline__ float nvfp4_block16_dot(std::uint32_t w0, std::uint32_t w1,
+                                                   const float4& x0, const float4& x1,
+                                                   const float4& x2, const float4& x3) {
+  std::uint32_t h0[4], h1[4];
+  glm5_f16x2_from_e2m1x4(w0, h0);
+  glm5_f16x2_from_e2m1x4(w1, h1);
+  float bsum = 0.0f;
+  {
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0[0]));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h0[1]));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h0[2]));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h0[3]));
+    bsum = fmaf(f0.x, x0.x, bsum);
+    bsum = fmaf(f0.y, x0.y, bsum);
+    bsum = fmaf(f1.x, x0.z, bsum);
+    bsum = fmaf(f1.y, x0.w, bsum);
+    bsum = fmaf(f2.x, x1.x, bsum);
+    bsum = fmaf(f2.y, x1.y, bsum);
+    bsum = fmaf(f3.x, x1.z, bsum);
+    bsum = fmaf(f3.y, x1.w, bsum);
+  }
+  {
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h1[0]));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1[1]));
+    const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&h1[2]));
+    const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&h1[3]));
+    bsum = fmaf(f0.x, x2.x, bsum);
+    bsum = fmaf(f0.y, x2.y, bsum);
+    bsum = fmaf(f1.x, x2.z, bsum);
+    bsum = fmaf(f1.y, x2.w, bsum);
+    bsum = fmaf(f2.x, x3.x, bsum);
+    bsum = fmaf(f2.y, x3.y, bsum);
+    bsum = fmaf(f3.x, x3.z, bsum);
+    bsum = fmaf(f3.y, x3.w, bsum);
+  }
+  return bsum;
 }
 
 // Dot product of one ModelOpt NVFP4 row (in_dim % 16 == 0) with x_row[0..in_dim) across a 32-lane warp.
@@ -98,33 +138,52 @@ __device__ __forceinline__ float nvfp4_row_dot_warp(const std::uint8_t* __restri
                                                     const std::uint8_t* __restrict__ scale_row, float scale2,
                                                     const float* __restrict__ x_row, int in_dim, int lane) {
   const int n_blocks = in_dim >> 4;  // 16 elements per scale block
+  const auto* packed_u2 = reinterpret_cast<const uint2*>(packed_row);
+  const auto* x_f4 = reinterpret_cast<const float4*>(x_row);
   float acc = 0.0f;
   for (int b = lane; b < n_blocks; b += 32) {
-    const float eff_scale = decode_e4m3fn_dev(scale_row[b]) * scale2;
-    const int base_k = b << 4;
-    const std::uint32_t w0 = *reinterpret_cast<const std::uint32_t*>(packed_row + (b << 3));
-    const std::uint32_t w1 = *reinterpret_cast<const std::uint32_t*>(packed_row + (b << 3) + 4);
-    std::uint32_t h0[4], h1[4];
-    glm5_f16x2_from_e2m1x4(w0, h0);
-    glm5_f16x2_from_e2m1x4(w1, h1);
-    float bsum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const __half2 hh = *reinterpret_cast<const __half2*>(&h0[i]);
-      const float2 fv = __half22float2(hh);
-      bsum = fmaf(fv.x, x_row[base_k + 2 * i], bsum);
-      bsum = fmaf(fv.y, x_row[base_k + 2 * i + 1], bsum);
-    }
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const __half2 hh = *reinterpret_cast<const __half2*>(&h1[i]);
-      const float2 fv = __half22float2(hh);
-      bsum = fmaf(fv.x, x_row[base_k + 8 + 2 * i], bsum);
-      bsum = fmaf(fv.y, x_row[base_k + 8 + 2 * i + 1], bsum);
-    }
+    const float eff_scale = decode_e4m3fn_dev(__ldg(scale_row + b)) * scale2;
+    const uint2 wp = __ldg(packed_u2 + b);
+    const int x4 = b << 2;
+    const float4 x0 = __ldg(x_f4 + x4);
+    const float4 x1 = __ldg(x_f4 + x4 + 1);
+    const float4 x2 = __ldg(x_f4 + x4 + 2);
+    const float4 x3 = __ldg(x_f4 + x4 + 3);
+    const float bsum = nvfp4_block16_dot(wp.x, wp.y, x0, x1, x2, x3);
     acc = fmaf(bsum, eff_scale, acc);
   }
   return warp_reduce_sum_tc(acc);
+}
+
+// Fused single-pass gate+up NVFP4 warp dot product: loads x_row once across both projections.
+__device__ __forceinline__ void nvfp4_gate_up_dot_warp(const std::uint8_t* __restrict__ gate_packed_row,
+                                                       const std::uint8_t* __restrict__ gate_scale_row,
+                                                       float gate_scale2,
+                                                       const std::uint8_t* __restrict__ up_packed_row,
+                                                       const std::uint8_t* __restrict__ up_scale_row,
+                                                       float up_scale2, const float* __restrict__ x_row, int in_dim,
+                                                       int lane, float& out_gate, float& out_up) {
+  const int n_blocks = in_dim >> 4;
+  const auto* gp_u2 = reinterpret_cast<const uint2*>(gate_packed_row);
+  const auto* up_u2 = reinterpret_cast<const uint2*>(up_packed_row);
+  const auto* x_f4 = reinterpret_cast<const float4*>(x_row);
+  float acc_g = 0.0f;
+  float acc_u = 0.0f;
+  for (int b = lane; b < n_blocks; b += 32) {
+    const float geff = decode_e4m3fn_dev(__ldg(gate_scale_row + b)) * gate_scale2;
+    const float ueff = decode_e4m3fn_dev(__ldg(up_scale_row + b)) * up_scale2;
+    const uint2 gw = __ldg(gp_u2 + b);
+    const uint2 uw = __ldg(up_u2 + b);
+    const int x4 = b << 2;
+    const float4 x0 = __ldg(x_f4 + x4);
+    const float4 x1 = __ldg(x_f4 + x4 + 1);
+    const float4 x2 = __ldg(x_f4 + x4 + 2);
+    const float4 x3 = __ldg(x_f4 + x4 + 3);
+    acc_g = fmaf(nvfp4_block16_dot(gw.x, gw.y, x0, x1, x2, x3), geff, acc_g);
+    acc_u = fmaf(nvfp4_block16_dot(uw.x, uw.y, x0, x1, x2, x3), ueff, acc_u);
+  }
+  out_gate = warp_reduce_sum_tc(acc_g);
+  out_up = warp_reduce_sum_tc(acc_u);
 }
 
 __global__ void cast_f32_to_bf16_kernel(const float* __restrict__ src, std::uint16_t* __restrict__ dst,
@@ -205,6 +264,25 @@ __global__ void dequant_nvfp4_bundle_to_f32_kernel(const std::uint8_t* __restric
   }
 }
 
+// Dedicated low-register T=1 NVFP4 decode linear kernel (128 threads = 4 warps/block for smoother SM wave balance).
+__global__ void linear_nvfp4_t1_kernel(const std::uint8_t* __restrict__ bundle, const float* __restrict__ x,
+                                       float* __restrict__ y, int out_dim, int in_dim) {
+  const int warp_in_blk = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const int out_row = static_cast<int>(blockIdx.x) * 4 + warp_in_blk;
+  if (out_row >= out_dim) return;
+
+  const auto* hdr = reinterpret_cast<const Glm5Nvfp4BundleHeader*>(bundle);
+  const std::uint8_t* packed_row =
+      bundle + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(out_row) * static_cast<std::size_t>(in_dim >> 1);
+  const std::uint8_t* scale_row =
+      bundle + hdr->scales_offset + static_cast<std::size_t>(out_row) * static_cast<std::size_t>(in_dim >> 4);
+  const float s = nvfp4_row_dot_warp(packed_row, scale_row, hdr->weight_scale_2, x, in_dim, lane);
+  if (lane == 0) {
+    y[out_row] = s;
+  }
+}
+
 // Warp-tiled NVFP4 linear kernel: each warp computes one output column across up to 8 tokens simultaneously,
 // amortizing weight loads across batched decode tokens (B=4) and small prefill chunks.
 template <int kTileT>
@@ -217,8 +295,8 @@ __global__ void linear_nvfp4_tiled_kernel(const std::uint8_t* __restrict__ bundl
   if (out_row >= out_dim || t0 >= T) return;
 
   const auto* hdr = reinterpret_cast<const Glm5Nvfp4BundleHeader*>(bundle);
-  const std::uint8_t* packed_row =
-      bundle + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(out_row) * static_cast<std::size_t>(in_dim >> 1);
+  const auto* packed_u2 = reinterpret_cast<const uint2*>(
+      bundle + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(out_row) * static_cast<std::size_t>(in_dim >> 1));
   const std::uint8_t* scale_row =
       bundle + hdr->scales_offset + static_cast<std::size_t>(out_row) * static_cast<std::size_t>(in_dim >> 4);
   const float scale2 = hdr->weight_scale_2;
@@ -230,13 +308,12 @@ __global__ void linear_nvfp4_tiled_kernel(const std::uint8_t* __restrict__ bundl
   for (int ti = 0; ti < kTileT; ++ti) acc[ti] = 0.0f;
 
   for (int b = lane; b < n_blocks; b += 32) {
-    const float eff_scale = decode_e4m3fn_dev(scale_row[b]) * scale2;
+    const float eff_scale = decode_e4m3fn_dev(__ldg(scale_row + b)) * scale2;
     const int base_k = b << 4;
-    const std::uint32_t w0 = *reinterpret_cast<const std::uint32_t*>(packed_row + (b << 3));
-    const std::uint32_t w1 = *reinterpret_cast<const std::uint32_t*>(packed_row + (b << 3) + 4);
+    const uint2 wp = __ldg(packed_u2 + b);
     std::uint32_t h0[4], h1[4];
-    glm5_f16x2_from_e2m1x4(w0, h0);
-    glm5_f16x2_from_e2m1x4(w1, h1);
+    glm5_f16x2_from_e2m1x4(wp.x, h0);
+    glm5_f16x2_from_e2m1x4(wp.y, h1);
     float wf[16];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -251,10 +328,29 @@ __global__ void linear_nvfp4_tiled_kernel(const std::uint8_t* __restrict__ bundl
       wf[8 + 2 * i + 1] = fv.y;
     }
     for (int ti = 0; ti < tc; ++ti) {
-      const float* xr = x + static_cast<std::size_t>(t0 + ti) * static_cast<std::size_t>(in_dim) + base_k;
+      const auto* x_f4 =
+          reinterpret_cast<const float4*>(x + static_cast<std::size_t>(t0 + ti) * static_cast<std::size_t>(in_dim) + base_k);
+      const float4 x0 = __ldg(x_f4);
+      const float4 x1 = __ldg(x_f4 + 1);
+      const float4 x2 = __ldg(x_f4 + 2);
+      const float4 x3 = __ldg(x_f4 + 3);
       float bsum = 0.0f;
-#pragma unroll
-      for (int i = 0; i < 16; ++i) bsum = fmaf(wf[i], xr[i], bsum);
+      bsum = fmaf(wf[0], x0.x, bsum);
+      bsum = fmaf(wf[1], x0.y, bsum);
+      bsum = fmaf(wf[2], x0.z, bsum);
+      bsum = fmaf(wf[3], x0.w, bsum);
+      bsum = fmaf(wf[4], x1.x, bsum);
+      bsum = fmaf(wf[5], x1.y, bsum);
+      bsum = fmaf(wf[6], x1.z, bsum);
+      bsum = fmaf(wf[7], x1.w, bsum);
+      bsum = fmaf(wf[8], x2.x, bsum);
+      bsum = fmaf(wf[9], x2.y, bsum);
+      bsum = fmaf(wf[10], x2.z, bsum);
+      bsum = fmaf(wf[11], x2.w, bsum);
+      bsum = fmaf(wf[12], x3.x, bsum);
+      bsum = fmaf(wf[13], x3.y, bsum);
+      bsum = fmaf(wf[14], x3.z, bsum);
+      bsum = fmaf(wf[15], x3.w, bsum);
       acc[ti] = fmaf(bsum, eff_scale, acc[ti]);
     }
   }
@@ -271,7 +367,7 @@ __global__ void moe_gate_up_swiglu_nvfp4_ptrs_kernel(const float* __restrict__ x
                                                      const void* const* __restrict__ up_ptrs,
                                                      float* __restrict__ expert_hidden, int T, int H, int k_used,
                                                      int ff_exp, float limit) {
-  const int warp_id = static_cast<int>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+  const int warp_id = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int total = T * k_used * ff_exp;
   if (warp_id >= total) return;
@@ -288,12 +384,13 @@ __global__ void moe_gate_up_swiglu_nvfp4_ptrs_kernel(const float* __restrict__ x
   const auto* uh = reinterpret_cast<const Glm5Nvfp4BundleHeader*>(ub);
   const float* xr = x + static_cast<std::size_t>(t) * static_cast<std::size_t>(H);
 
-  const float gv = nvfp4_row_dot_warp(gb + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(row) * (H >> 1),
-                                      gb + gh->scales_offset + static_cast<std::size_t>(row) * (H >> 4),
-                                      gh->weight_scale_2, xr, H, lane);
-  const float uv = nvfp4_row_dot_warp(ub + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(row) * (H >> 1),
-                                      ub + uh->scales_offset + static_cast<std::size_t>(row) * (H >> 4),
-                                      uh->weight_scale_2, xr, H, lane);
+  float gv = 0.0f;
+  float uv = 0.0f;
+  nvfp4_gate_up_dot_warp(gb + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(row) * (H >> 1),
+                         gb + gh->scales_offset + static_cast<std::size_t>(row) * (H >> 4), gh->weight_scale_2,
+                         ub + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(row) * (H >> 1),
+                         ub + uh->scales_offset + static_cast<std::size_t>(row) * (H >> 4), uh->weight_scale_2,
+                         xr, H, lane, gv, uv);
   if (lane == 0) {
     expert_hidden[static_cast<std::size_t>(slot) * static_cast<std::size_t>(ff_exp) + row] =
         clamp_sym_tc(silu_tc(gv) * uv, limit);
@@ -304,7 +401,7 @@ __global__ void moe_down_accum_nvfp4_ptrs_kernel(const float* __restrict__ exper
                                                  const float* __restrict__ topk_weights,
                                                  const void* const* __restrict__ down_ptrs,
                                                  float* __restrict__ moe_out, int T, int H, int k_used, int ff_exp) {
-  const int warp_id = static_cast<int>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+  const int warp_id = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int total = T * H;
   if (warp_id >= total) return;
@@ -331,7 +428,7 @@ __global__ void moe_gate_up_swiglu_nvfp4_indexed_kernel(const float* __restrict_
                                                         const void* const* __restrict__ layer_up_ptrs,
                                                         float* __restrict__ expert_hidden, int T, int H, int k_used,
                                                         int ff_exp, float limit) {
-  const int warp_id = static_cast<int>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+  const int warp_id = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int total = T * k_used * ff_exp;
   if (warp_id >= total) return;
@@ -349,12 +446,13 @@ __global__ void moe_gate_up_swiglu_nvfp4_indexed_kernel(const float* __restrict_
   const auto* uh = reinterpret_cast<const Glm5Nvfp4BundleHeader*>(ub);
   const float* xr = x + static_cast<std::size_t>(t) * static_cast<std::size_t>(H);
 
-  const float gv = nvfp4_row_dot_warp(gb + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(row) * (H >> 1),
-                                      gb + gh->scales_offset + static_cast<std::size_t>(row) * (H >> 4),
-                                      gh->weight_scale_2, xr, H, lane);
-  const float uv = nvfp4_row_dot_warp(ub + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(row) * (H >> 1),
-                                      ub + uh->scales_offset + static_cast<std::size_t>(row) * (H >> 4),
-                                      uh->weight_scale_2, xr, H, lane);
+  float gv = 0.0f;
+  float uv = 0.0f;
+  nvfp4_gate_up_dot_warp(gb + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(row) * (H >> 1),
+                         gb + gh->scales_offset + static_cast<std::size_t>(row) * (H >> 4), gh->weight_scale_2,
+                         ub + sizeof(Glm5Nvfp4BundleHeader) + static_cast<std::size_t>(row) * (H >> 1),
+                         ub + uh->scales_offset + static_cast<std::size_t>(row) * (H >> 4), uh->weight_scale_2,
+                         xr, H, lane, gv, uv);
   if (lane == 0) {
     expert_hidden[static_cast<std::size_t>(slot) * static_cast<std::size_t>(ff_exp) + row] =
         clamp_sym_tc(silu_tc(gv) * uv, limit);
@@ -366,7 +464,7 @@ __global__ void moe_down_accum_nvfp4_indexed_kernel(const float* __restrict__ ex
                                                     const float* __restrict__ topk_weights,
                                                     const void* const* __restrict__ layer_down_ptrs,
                                                     float* __restrict__ moe_out, int T, int H, int k_used, int ff_exp) {
-  const int warp_id = static_cast<int>(blockIdx.x) * kWarpsPerBlock + (threadIdx.x >> 5);
+  const int warp_id = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) >> 5) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int total = T * H;
   if (warp_id >= total) return;
@@ -670,14 +768,16 @@ void glm5_cuda_linear_nvfp4_direct(const void* bundle_dev, const float* x_f32, f
   if (T <= 0 || out_dim <= 0 || in_dim <= 0 || (in_dim % 16) != 0) {
     throw std::invalid_argument("glm5_cuda_linear_nvfp4_direct: invalid dimensions");
   }
-  const unsigned gx = static_cast<unsigned>((out_dim + kWarpsPerBlock - 1) / kWarpsPerBlock);
   if (T == 1) {
-    linear_nvfp4_tiled_kernel<1><<<dim3(gx, 1), kBlockSize, 0, stream>>>(
-        static_cast<const std::uint8_t*>(bundle_dev), x_f32, y_f32, T, out_dim, in_dim);
+    const unsigned gx = static_cast<unsigned>((out_dim + 3) / 4);
+    linear_nvfp4_t1_kernel<<<gx, 128, 0, stream>>>(
+        static_cast<const std::uint8_t*>(bundle_dev), x_f32, y_f32, out_dim, in_dim);
   } else if (T <= 4) {
+    const unsigned gx = static_cast<unsigned>((out_dim + kWarpsPerBlock - 1) / kWarpsPerBlock);
     linear_nvfp4_tiled_kernel<4><<<dim3(gx, 1), kBlockSize, 0, stream>>>(
         static_cast<const std::uint8_t*>(bundle_dev), x_f32, y_f32, T, out_dim, in_dim);
   } else {
+    const unsigned gx = static_cast<unsigned>((out_dim + kWarpsPerBlock - 1) / kWarpsPerBlock);
     const unsigned gy = static_cast<unsigned>((T + 7) / 8);
     linear_nvfp4_tiled_kernel<8><<<dim3(gx, gy), kBlockSize, 0, stream>>>(
         static_cast<const std::uint8_t*>(bundle_dev), x_f32, y_f32, T, out_dim, in_dim);
@@ -689,9 +789,11 @@ void glm5_cuda_moe_gate_up_swiglu_nvfp4_ptrs(const float* x, const void* const* 
                                              float* expert_hidden, int T, int H, int k_used, int ff_exp, float limit,
                                              cudaStream_t stream) {
   const int total_warps = T * k_used * ff_exp;
-  const unsigned grid = static_cast<unsigned>((total_warps + kWarpsPerBlock - 1) / kWarpsPerBlock);
-  moe_gate_up_swiglu_nvfp4_ptrs_kernel<<<grid, kBlockSize, 0, stream>>>(x, gate_ptrs, up_ptrs, expert_hidden, T, H,
-                                                                        k_used, ff_exp, limit);
+  const int blk = (T == 1) ? 128 : kBlockSize;
+  const int wpb = blk >> 5;
+  const unsigned grid = static_cast<unsigned>((total_warps + wpb - 1) / wpb);
+  moe_gate_up_swiglu_nvfp4_ptrs_kernel<<<grid, blk, 0, stream>>>(x, gate_ptrs, up_ptrs, expert_hidden, T, H,
+                                                                 k_used, ff_exp, limit);
   check_launch_tc("glm5_cuda_moe_gate_up_swiglu_nvfp4_ptrs");
 }
 
@@ -699,9 +801,11 @@ void glm5_cuda_moe_down_accum_nvfp4_ptrs(const float* expert_hidden, const float
                                          const void* const* down_ptrs, float* moe_out, int T, int H, int k_used,
                                          int ff_exp, cudaStream_t stream) {
   const int total_warps = T * H;
-  const unsigned grid = static_cast<unsigned>((total_warps + kWarpsPerBlock - 1) / kWarpsPerBlock);
-  moe_down_accum_nvfp4_ptrs_kernel<<<grid, kBlockSize, 0, stream>>>(expert_hidden, topk_weights, down_ptrs, moe_out, T,
-                                                                    H, k_used, ff_exp);
+  const int blk = (T == 1) ? 128 : kBlockSize;
+  const int wpb = blk >> 5;
+  const unsigned grid = static_cast<unsigned>((total_warps + wpb - 1) / wpb);
+  moe_down_accum_nvfp4_ptrs_kernel<<<grid, blk, 0, stream>>>(expert_hidden, topk_weights, down_ptrs, moe_out, T,
+                                                             H, k_used, ff_exp);
   check_launch_tc("glm5_cuda_moe_down_accum_nvfp4_ptrs");
 }
 
@@ -710,8 +814,10 @@ void glm5_cuda_moe_gate_up_swiglu_nvfp4_indexed(const float* x, const std::int32
                                                 float* expert_hidden, int T, int H, int k_used, int ff_exp, float limit,
                                                 cudaStream_t stream) {
   const int total_warps = T * k_used * ff_exp;
-  const unsigned grid = static_cast<unsigned>((total_warps + kWarpsPerBlock - 1) / kWarpsPerBlock);
-  moe_gate_up_swiglu_nvfp4_indexed_kernel<<<grid, kBlockSize, 0, stream>>>(
+  const int blk = (T == 1) ? 128 : kBlockSize;
+  const int wpb = blk >> 5;
+  const unsigned grid = static_cast<unsigned>((total_warps + wpb - 1) / wpb);
+  moe_gate_up_swiglu_nvfp4_indexed_kernel<<<grid, blk, 0, stream>>>(
       x, topk_ids, layer_gate_ptrs, layer_up_ptrs, expert_hidden, T, H, k_used, ff_exp, limit);
   check_launch_tc("glm5_cuda_moe_gate_up_swiglu_nvfp4_indexed");
 }
@@ -720,8 +826,10 @@ void glm5_cuda_moe_down_accum_nvfp4_indexed(const float* expert_hidden, const st
                                             const float* topk_weights, const void* const* layer_down_ptrs,
                                             float* moe_out, int T, int H, int k_used, int ff_exp, cudaStream_t stream) {
   const int total_warps = T * H;
-  const unsigned grid = static_cast<unsigned>((total_warps + kWarpsPerBlock - 1) / kWarpsPerBlock);
-  moe_down_accum_nvfp4_indexed_kernel<<<grid, kBlockSize, 0, stream>>>(
+  const int blk = (T == 1) ? 128 : kBlockSize;
+  const int wpb = blk >> 5;
+  const unsigned grid = static_cast<unsigned>((total_warps + wpb - 1) / wpb);
+  moe_down_accum_nvfp4_indexed_kernel<<<grid, blk, 0, stream>>>(
       expert_hidden, topk_ids, topk_weights, layer_down_ptrs, moe_out, T, H, k_used, ff_exp);
   check_launch_tc("glm5_cuda_moe_down_accum_nvfp4_indexed");
 }
