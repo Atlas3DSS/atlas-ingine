@@ -20,7 +20,9 @@ namespace pk = ingine::kernels::prefill;
 
 namespace {
 
-constexpr int H = 2304, I = 1152, E = 128, TOPK = 8;
+// I is the expert intermediate width the kernels are compiled for (1152, or 1152 / TP with INGINE_TP_ETP); the
+// weights, activations and oracles here have to use the same width.
+constexpr int H = 2304, I = pk::kInter, E = 128, TOPK = 8;
 constexpr int kAlloc = 10;
 constexpr float kE2M1[16] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f, -0.f, -.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
 constexpr float kAtlas2[4] = {-1.5f, -0.453125f, 0.453125f, 1.5f};
@@ -211,12 +213,24 @@ Mat make_mat(Rng& rng, int fmt, int rows, int cols) {
   return m;
 }
 
+// The ATLAS3 and EXL3 GEMMs need the expert width to be a multiple of 128: an ATLAS3 code row is 3K/8 bytes and
+// is read in 16-byte loads, and EXL3 rotates and steps K in 128-wide blocks. INGINE_TP_ETP compiles the kernels
+// for 1152 / TP, which is not such a width, and an INGINE_TP_ETP build loads GGUF experts only
+// (load_weights_sharded), so it never runs these formats. Their cases are skipped and counted for the report.
+int g_etp_skipped = 0;
+bool etp_skip(int fmt) {
+  const bool skip = INGINE_TP_ETP && fmt >= 3;  // ATLAS3, EXL3_2, EXL3_3
+  g_etp_skipped += skip;
+  return skip;
+}
+
 double act_ref(double g, double u) {
   g = rbf(g), u = rbf(u);
   return std::tanh(g / 4) * 4 * (1 / (1 + std::exp(-g))) * std::tanh(u / 25) * 25;
 }
 
 bool run(Rng& rng, int fmt, int T) {
+  if (etp_skip(fmt)) return true;
   static constexpr const char* kFmtName[6] = {"NVFP4", "MXFP8", "ATLAS2", "ATLAS3", "EXL3_2", "EXL3_3"};
   const bool is_exl3 = fmt == 4 || fmt == 5;
   const bool has_factor = fmt != 1 && !is_exl3;
@@ -403,6 +417,7 @@ std::vector<T> tile_experts_to_E(const std::vector<T>& src) {
 // When prod_tr == true, uses production pk::moe_tile_rows_for_layer(T, true) + EXL3 pre-rotate buffer to verify
 // boundary T=511/512 in both mixed directions on both high-SMEM (>=90 KiB -> TM=32/64) and low-SMEM (<90 KiB -> TM=32).
 bool run_mixed_exl3(Rng& rng, int fmt13, int fmt2, int T, bool prod_tr = false) {
+  if (etp_skip(fmt13) || etp_skip(fmt2)) return true;
   static constexpr const char* kFmtName[6] = {"NVFP4", "MXFP8", "ATLAS2", "ATLAS3", "EXL3_2", "EXL3_3"};
   const bool exl13 = fmt13 == 4 || fmt13 == 5;
   const bool exl2 = fmt2 == 4 || fmt2 == 5;
@@ -683,6 +698,9 @@ int main() {
   ok &= run_mixed_exl3(rng, 0, 5, 511, true);   // NVFP4 -> EXL3_3 at T=511 (prod TM=32)
   ok &= run_mixed_exl3(rng, 5, 0, 512, true);   // EXL3_3 -> NVFP4 at T=512 (prod TM=64 on >=90K, TM=32 on <90K)
   ok &= run_mixed_exl3(rng, 0, 5, 512, true);   // NVFP4 -> EXL3_3 at T=512 (prod TM=64 on >=90K, TM=32 on <90K)
+  if (g_etp_skipped)
+    std::printf("SKIP %d ATLAS3 and EXL3 cases: INGINE_TP_ETP expert width %d is not a multiple of 128, and this "
+                "build loads GGUF experts only\n", g_etp_skipped, I);
   std::printf("%s\n", ok ? "ALL PASS" : "SOME FAILED");
   return ok ? 0 : 1;
 }

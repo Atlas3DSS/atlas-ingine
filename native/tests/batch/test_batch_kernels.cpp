@@ -31,9 +31,17 @@ namespace bk = ingine::kernels::batch;
 using ingine::ActT;
 using ingine::DeviceBuffer;
 
-constexpr int HQ = 24, HKV = 8, D = 128, DREL = 16, EXT = 1024, WIN = 1024, KV_DIM = HKV * D, H = 2304;
+// A tensor-parallel build gives each rank 1/INGINE_TP_SIZE of the heads, and the projection row shrinks
+// with them; these mirror kernels/batch/batch.cu and kernels/attn/attn.cu.
+#ifndef INGINE_TP_SIZE
+#define INGINE_TP_SIZE 1
+#endif
+constexpr int HQ = 24 / INGINE_TP_SIZE, HKV = 8 / INGINE_TP_SIZE, D = 128, DREL = 16, EXT = 1024, WIN = 1024,
+              KV_DIM = HKV * D, H = 2304;
 constexpr int NUM_FULL_VISITS = 8;
-constexpr int R_SLIDING = 8600, R_FULL = 8664;
+constexpr int SINK_PAD = (HQ + 7) & ~7;
+constexpr int R_SLIDING = 2 * HQ * D + HQ * DREL + SINK_PAD + 2 * KV_DIM, R_FULL = R_SLIDING + 2 * HKV * 4;
+static_assert(INGINE_TP_SIZE != 1 || (R_SLIDING == 8600 && R_FULL == 8664), "single-card projection row layout");
 
 int g_failures = 0;
 #define CHECK(cond)                                                                   \
@@ -43,6 +51,10 @@ int g_failures = 0;
       ++g_failures;                                                                   \
     }                                                                                 \
   } while (0)
+
+bool all_zero(const std::vector<std::uint8_t>& buf, std::size_t begin, std::size_t end) {
+  return std::all_of(buf.begin() + begin, buf.begin() + end, [](std::uint8_t b) { return b == 0; });
+}
 
 std::vector<float> rand_floats(std::mt19937& rng, std::size_t n, float scale = 0.5f) {
   std::normal_distribution<float> dist(0.f, scale);
@@ -211,8 +223,10 @@ void test_attn_workspace_layouts() {
   }
   // Explicit B=12 pin (the exact failure case from full-model parity a6667e7):
   const bk::AttnWorkspaceLayout l12 = bk::attn_workspace_layout(12);
-  CHECK(l12.splits == 2);
-  CHECK(l12.part_bytes == std::size_t(24) * 8 * 3 * (128 + 4) * sizeof(float));
+  const int splits12 = (128 + 12 * HKV - 1) / (12 * HKV);  // 2 on a single-card build: 24 slabs
+  static_assert(INGINE_TP_SIZE != 1 || splits12 == 2, "single-card B=12 workspace split count");
+  CHECK(l12.splits == splits12);
+  CHECK(l12.part_bytes == std::size_t(12) * splits12 * HKV * 3 * (128 + 4) * sizeof(float));
   CHECK(l12.saved_nkv_offset >= l12.part_bytes);
 }
 
@@ -666,6 +680,9 @@ void test_head_softcap_and_scatter_gather() {
     d_tv.copy_to_host(tv_ref.data(), tail_bytes);
     d_tk2.copy_to_host(tk_got.data(), tail_bytes);
     d_tv2.copy_to_host(tv_got.data(), tail_bytes);
+    std::vector<std::uint8_t> pool_k(pool_bytes), pool_v(pool_bytes);
+    d_pk.copy_to_host(pool_k.data(), pool_bytes);
+    d_pv.copy_to_host(pool_v.data(), pool_bytes);
     CHECK(std::memcmp(tk_ref.data(), tk_got.data(), tail_bytes) == 0);
     CHECK(std::memcmp(tv_ref.data(), tv_got.data(), tail_bytes) == 0);
     for (int fi = 0; fi < NUM_FULL_VISITS; ++fi) {
@@ -675,6 +692,17 @@ void test_head_softcap_and_scatter_gather() {
       CHECK(std::memcmp(src_v.data() + off, got_v.data() + off, len) == 0);
       CHECK(std::memcmp(src_k.data() + off, got_k2.data() + off, len) == 0);
       CHECK(std::memcmp(src_v.data() + off, got_v2.data() + off, len) == 0);
+      // A tail copy writes tail_len rows per visit and nothing else. The scratch and the pool were zero-filled
+      // before the copies, so every other row of the visit must still be zero; a launch wider than one KV_DIM
+      // row also writes the row after the last tail row.
+      const std::size_t visit0 = std::size_t(fi) * scratch_ctx * KV_DIM * es;
+      const std::size_t visit1 = visit0 + std::size_t(scratch_ctx) * KV_DIM * es;
+      CHECK(all_zero(got_k, visit0, off) && all_zero(got_k, off + len, visit1));
+      CHECK(all_zero(got_v, visit0, off) && all_zero(got_v, off + len, visit1));
+      const std::size_t page0 = (std::size_t(pt[2]) * NUM_FULL_VISITS + fi) * bk::kPageSize * KV_DIM * es;
+      const std::size_t page1 = page0 + std::size_t(bk::kPageSize) * KV_DIM * es;
+      CHECK(all_zero(pool_k, page0 + len, page1));
+      CHECK(all_zero(pool_v, page0 + len, page1));
     }
   }
 }
