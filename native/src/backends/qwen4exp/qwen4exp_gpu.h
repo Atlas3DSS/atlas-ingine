@@ -100,6 +100,8 @@ struct Qwen4ExpGpuLoadOptions {
   // Allocations <= 512 MiB use pinned cudaHostAlloc; larger caps fall back to pageable
   // host RAM and stage hits through the pinned PLE H2D ring before async GPU copies.
   std::uint64_t ple_cache_bytes = 0;
+  // Optional startup Room-B PLE overlay file (.pleovl binary or .json).
+  std::filesystem::path ple_overlay_path;
   // Optional Qwen 4 loop overrides (-1 / 0 = preserve model checkpoint config, which defaults 0, 0, 1 on QNF).
   int loop_start_layer = -1;
   int loop_end_layer = -1;
@@ -221,6 +223,13 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   [[nodiscard]] Qwen4ExpExpertCacheStats expert_cache_stats() const noexcept;
   [[nodiscard]] std::size_t ple_cache_slots() const noexcept;
   [[nodiscard]] std::uint64_t ple_cache_bytes() const noexcept;
+  [[nodiscard]] bool supports_ple_overlay() const override;
+  [[nodiscard]] ingine::model::PleOverlayStatus ple_overlay_status() const override;
+  ingine::model::PleOverlayStatus install_ple_overlay_json(std::string_view json_body) override;
+  ingine::model::PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> bytes) override;
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> export_ple_overlay_binary() const override;
+  ingine::model::PleOverlayStatus clear_ple_overlay() override;
+  void load_ple_overlay_file(const std::filesystem::path& path);
   [[nodiscard]] ingine::QsaDecodeStats qsa_decode_stats() const override;
   [[nodiscard]] bool supports_qsa_widen() const override { return true; }
   [[nodiscard]] std::uint64_t last_widen_snapshot_device_bytes() const noexcept;

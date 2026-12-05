@@ -16,7 +16,7 @@ Every figure below comes from a single measured run on its stated model, precisi
 | **Consumer `8/12/24 GB` Accuracy (`Qwen4-35B-A3B-FP8`, `40` layers, `256/256` experts alive)** | `1× RTX 4090` (`sm_89`, `24 GB`): `12/12` needles (`4K–128K`), `16.60 tok/s @ 49K` (`24 GB`), `10.24 tok/s @ 49K` (`12 GB` cap), `6.27 tok/s @ 49K` (`8 GB` cap), `1.80–1.82 GiB` host RSS, `98.3%` steady-state decode KV read reduction at `128K` (`k/L = 0.0172`).<br>`1× RTX 3090` (`sm_86`, capped via `--pp-vram-cap-mb 12288`): `<= 11.47 GiB` process (`<= 11.49 GiB` card), `3/3` needles, bit-exact cross-arch Verified Ledger chain parity (`0078c449f36e79bf -> 3ea221290f77d217`). | At `128K` under an `8 GB` cap, net VRAM reached `8.186 GiB` (`8.974 GiB` card total); use `--kv-q4` and `--max-ctx 65536` on physical `8 GB` cards. The `sm_86` `12 GB` check ran on a capped `RTX 3090` (same `sm_86` ISA as `RTX 3060 12 GB`, wider PCIe/memory bus — expect lower tok/s on a physical `RTX 3060`). |
 | **Hallucination Control & Verified Ledger (`AA-Omniscience-Public-v1.1`)** | Closed-book `N=300` stock baseline: `-71.00` Net Score (`13.33%` acc, `97.31%` hallucination). External Verified Ledger track (`N=60`, `closed_book_conflation = false`): `+68.33` Net Score (`47/60 = 78.33%` acc), `60/60` (`100%`) fail-closed empty-ledger abstention (`0.0%` hallucination), `6/6` poisoned frames rejected with `0` leaked receipts, `0.0` `Cut-4b` toggle-OFF KLD (`0/1,986,560` uint16 diffs). | Single-pass internal confidence/logit probes on closed-book questions (`A3` AUROC `0.6414`, `A4` AUROC `0.6020`) failed to beat chance at scale. External ledger presence still showed `46.15%` hallucination on the `13/60` non-correct answers; verification is strictly fail-closed on attested claims (`certifies_zero_unknowns = false`). |
 | **`10M -> 100M` `ThermalKV`** | `Inkling-2-Mini` on `main` (`965944c`, `1× RTX 5090` `32 GB`): `104,857,600` tokens (`899.13 GiB` NVMe spill, `704/704` CRC32C intact, `24/24` at `100M`, `94/96` across `1M–100M`).<br>`Qwen4-35B-A3B-FP8` on `1× Tesla V100` (`sm_70`, `32 GB`): `128K -> 10M` parked in `64.77 GiB` host RAM (`40,904` pages, `0 B` swap), `851.1–862.3` peak prefill tok/s (`9.9×` via `sm_70` TensorCore + Belady-safe pinned-prefix residency), `8.90×` `O(1)` `ThermalSessionSnapshot` compression, bit-exact cross-GPU `CRC32C` (`1b65e1f1`), `15/15` Verified Ledger, `15/15` abstention. | On `Qwen4` at `5M` and `10M`, multi-hop retrieval recall dropped to `66.7%` (correlated with `pages_rehydrated`, `rho = -0.682`, `p = 0.0005`), traced to linear scaling of `max_bridge_df = max(8u, n_pages / 1000u)` in `native/src/core/thermal_kv_multi.cpp:1335`. Tier-3 NVMe CLI wiring for `qwen4exp` and the `max_bridge_df` cap fix await separate `5M -> 25M` validation before merging. |
-| **Mutable / Expandable Paged-`PLE`** | Physical eviction of the `19.0739 GiB` Layer-2 `F8_E4M3` PLE table (`128` shards, scale `0x3ba8`) reclaims `18.8870 GiB` live RSS (`48.96 -> 30.08 GiB`; `18.8239 GiB` net with `0.25 GiB` LRU) at `0` uint16 diffs and `0.0 nats` KLD including `use_cache=True`. Room-B mutable overlay expands `2 -> 4 -> 6` with `0` Room-A mutations, `0` uint16 diff instant unlearn (`delete_ngram_row`), `0.1895 nats` zero-KV persona separation, and `33.1×` `Cut-4a` off-manifold noise contrast. | **Digit-trigram collision boundary:** `Qwen4Tokenizer` splits ASCII digits individually, so `"443"` (`[19, 19, 18]`) and `"8443"` (`[23, 19, 19, 18]`) share the identical trailing trigram `[19, 19, 18]`. Route canonical mutable numeric facts (ports, prices, IDs, balances) to SQLite Verified Ledger; use Paged-PLE + Room-B for lexical and stylistic overlay memory. |
+| **Mutable / Expandable Paged-`PLE` (live C++ `ingine-serve`)** | Native C++ `--ple-cache-mb` + startup `--ple-overlay` + `GET/POST/DELETE /v1/ple-overlay` + `GET /v1/ple-overlay/export` on `Qwen4-35B-A3B-FP8` (`1x Tesla V100-PCIE-32GB`, `--max-ctx 4096`, `~35–36`-token prompts): keeps the `19.07 GiB` (`19.60 GiB` mmap span) Layer-2 PLE table out of VRAM in `1.13–1.20 GiB` RSS (`11.57 GiB` peak process VRAM under `--pp-vram-cap-mb 12288 --kv-q4`, `7.6 tok/s` median decode; `23.57 GiB` under `--pp-vram-cap-mb 24576`, `19.0 tok/s` median decode; `~442 MiB` margin on a `12 GB` or `24 GB` card), `0 / 3,973,120` differing first-step FP32 logits (`16/16` short greedy text) under `39,277` real active evictions (`--ple-cache-mb 1`), exact exported `.pleovl` payloads (`16,664 B` / `33,304 B` / `66,584 B` for `2` / `4` / `8` n-gram edits), `0 / 1,986,560` diffs across `8/8` fixed held-out prompts at every step, `0 / 3,973,120` diffs on `DELETE /v1/ple-overlay` peel-off, and `0` mutations across all `33/33` base `.safetensors` files. Blind live model-in-the-loop SQLite Verified Ledger: `24/24` exact on both structured JSON and plain text (`0` hallucinations; initial `qsa_widen` plain-text run `22/24` with `2` conservative `UNKNOWN` abstentions), `6/6` tamper attempts rejected. | **Measured boundaries:** (1) Unrelated-donor rows shift raw KLD comparably to intended donors (`0.95` vs. `1.03 nats` mean, directional next-token `delta log P = +0.01` vs. `-0.25`), confirming raw KLD measures routing activation and isolation, not semantic steering. (2) **Digit-trigram collision:** `"443"` (`[19, 19, 18]`) and `"8443"` (`[23, 19, 19, 18]`) share all `16/16` hashed PLE rows (`0 / 248,320` first-step logit diffs in `ingine-serve`). Route canonical mutable numeric facts to the external SQLite Verified Ledger. (3) The `11.57 GiB` / `23.57 GiB` FP8 fits above ran under VRAM caps on a `32 GB` V100 at `--max-ctx 4096` (`~35–36`-token prompts, `~442 MiB` card margin, `7.6` / `19.0 tok/s` median decode, `r3` cold first requests `5.1` / `7.5 tok/s`) and are distinct from separate `llama.cpp` GGUF pack fits (`Atlas-Q4_K_M` `22.64 GiB`, `Atlas-IQ3_M` `9.61 GiB`). |
 
 ---
 
@@ -118,14 +118,44 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   ```
 - **`Qwen4` (`qwen4exp`) `DeepMetalMultiStore` + `ThermalSessionSnapshot`:** the `qwen4exp` C++ backend exposes `DeepMetalMultiStore` (pre-RoPE Q4_0 page parking, `ColdPayloadTier` external backing hook, FP64 mod-2*pi RoPE compaction) and `snapshot_thermal_session()` / `restore_thermal_session()` with `CRC32C` integrity digests. Direct `--nvme-spill-file` CLI wiring on `qwen4exp` is not yet exposed on `main`.
 
-### Tuning Paged-`PLE`
+### Tuning Paged-`PLE` & Live Room-B Overlays
 
 `qwen4exp` keeps the full PLE n-gram table out of VRAM in host `mmap`/`pread` storage and caches decoded FP32 rows in host RAM via `--ple-cache-mb`:
 - `--ple-cache-mb 0` (default): `524,288` rows (`~320 MiB` at `ple_head_dim=160`) in pinned `cudaHostAlloc` memory.
 - `1..512`: pinned `cudaHostAlloc` host cache for lowest H2D transfer latency.
 - `> 512`: pageable host RAM staged through a pinned H2D ring so large caches do not lock excessive OS memory.
 
-Keep canonical numeric state (account balances, TCP ports, IDs, dates) in the external SQLite Verified Ledger rather than mutable trigram PLE overlays to avoid suffix-trigram collisions (`"443"` vs. `"8443"`).
+Live Room-B overlays patch specific PLE rows in an immutable in-memory snapshot checked ahead of the base `ple_cache` without ever writing to the base cache or disk weights. Load an overlay at startup with `--ple-overlay <path>` (canonical binary `.pleovl` or `.json`), or manage it live over HTTP:
+
+```sh
+# 1. Inspect current overlay status and real PLE cache hit/miss/eviction counters
+curl -fsS http://127.0.0.1:8080/v1/ple-overlay | python3 -m json.tool
+
+# 2. Install or replace a live Room-B donor overlay inline (zero server-side file I/O)
+curl -fsS -X POST http://127.0.0.1:8080/v1/ple-overlay \
+  -H "Content-Type: application/json" \
+  -d '{
+    "edits": [
+      {"target_text": " silver otter", "donor_text": " a white seal", "scale": 1.0, "heads": "all"}
+    ]
+  }' | python3 -m json.tool
+
+# 3. Export the active overlay as canonical .pleovl bytes client-side (read-only)
+curl -fsS http://127.0.0.1:8080/v1/ple-overlay/export -o /tmp/my_room_b.pleovl
+
+# 4. Peel off the overlay atomically (bit-exact restore to base weights, 0 base file edits)
+curl -fsS -X DELETE http://127.0.0.1:8080/v1/ple-overlay | python3 -m json.tool
+
+# 5. Re-upload the .pleovl binary over HTTP or load it at startup (bit-for-bit identical)
+curl -fsS -X POST http://127.0.0.1:8080/v1/ple-overlay \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @/tmp/my_room_b.pleovl | python3 -m json.tool
+
+./build/apps/serve/ingine-serve --engine --model-dir /path/to/Qwen4-35B-A3B-FP8 \
+  --pp-vram-cap-mb 24576 --ple-cache-mb 256 --ple-overlay /tmp/my_room_b.pleovl
+```
+
+Keep canonical numeric state (account balances, TCP ports, IDs, dates) in the external SQLite Verified Ledger rather than mutable trigram PLE overlays to avoid suffix-trigram collisions (`"443"` vs. `"8443"`) and zero-gradient donor semantic drift.
 
 ---
 
@@ -141,6 +171,7 @@ All CLI validation failures print a diagnostic to `stderr` and exit with status 
 | `--engine` / `--fake` | mutually exclusive flags | required (one) | `--engine` loads CUDA backend; `--fake` starts deterministic `FakeGenerator` for protocol tests. |
 | `--pp-vram-cap-mb <csv>` | positive int CSV | unset (auto) | Per-stage VRAM cap in MiB. Entry count must equal `--devices` count (`1` if `--devices` omitted); invalid/empty/non-positive entries exit `2`. |
 | `--ple-cache-mb <int>` | int `>= 0` | `0` (`~320 MiB`) | `qwen4exp` only (`--ple-cache-mb` on other families fails closed). `<= 512` pinned `cudaHostAlloc`; `> 512` pageable + pinned staging ring. `< 0` exits `2`. |
+| `--ple-overlay <path>` | `.pleovl` or `.json` file | unset | `qwen4exp` `--engine` startup only (`--ple-overlay` on non-`qwen4exp` or with `--fake` exits **`2`**). Read-only `O_NOFOLLOW` open; rejects `..` traversal, symlinks, non-regular files, `> 64 MiB`, nested `path`/`save_path`, duplicate `row_idx`, wrong `ple_head_dim`, OOB `row_idx`, and `NaN`/`Inf`. |
 | `--max-ctx <int>` | int `> 0` | `8192` (`qwen4exp`) | Dense full-attention KV positions allocated in VRAM. |
 | `--kv-q4` | flag | off (`BF16`) | Symmetric Q4_0 full-attention KV cache (`3.56×` smaller than BF16; requires `head_dim == 256`; also `INGINE_QWEN4EXP_KV_Q4=1`). |
 | `--qsa-sidecar <path>` | `.safetensors` path | unset | Optional model-agnostic FP32 QSA indexer sidecar for non-native models (leaves base weights untouched). |
@@ -216,9 +247,22 @@ When `qsa_widen` is active, the JSON response includes `"qsa_widen_trace"` and f
 | `X-Ingine-Qsa-Widen-Committed` | `"true"` if a rung passed the verifier and committed, else `"false"`. |
 | `X-Ingine-Qsa-Widen-Final-Budget` | Integer token budget of the terminal rung or `"dense"`. |
 
-**Health & Model Telemetry (`GET /health`, `GET /v1/models`):**
-- `/v1/models` exposes `"supports_qsa_widen": true|false`.
-- Both endpoints expose `"qsa_stats"` (protected by internal `qsa_stats_mu` leaf mutex) when QSA is enabled: `enabled`, `schema_variant`, `num_sidecar_layers`, `top_k_tokens`, `block_size`, `sink_tokens`, `local_tokens`, `decode_steps`, `sparse_decode_steps`, `dense_fallback_steps`, `attended_kv_tokens`, `dense_kv_tokens`, `kv_read_fraction`, `widen_queries`, `widen_fires`, `widen_commits`, `widen_tombstones`, `widen_dense_fallbacks`.
+**Health & Model Telemetry (`GET /health`, `GET /v1/models`, `GET /stats`):**
+- `/v1/models` and `/health` expose `"supports_qsa_widen": true|false` and `"supports_ple_overlay": true|false`.
+- When QSA is enabled, `/health` and `/stats` expose `"qsa_stats"` (protected by internal `qsa_stats_mu` leaf mutex): `enabled`, `schema_variant`, `num_sidecar_layers`, `top_k_tokens`, `block_size`, `sink_tokens`, `local_tokens`, `decode_steps`, `sparse_decode_steps`, `dense_fallback_steps`, `attended_kv_tokens`, `dense_kv_tokens`, `kv_read_fraction`, `widen_queries`, `widen_fires`, `widen_commits`, `widen_tombstones`, `widen_dense_fallbacks`.
+- When PLE overlay is supported (`qwen4exp`), `GET /v1/ple-overlay`, `/health`, and `/stats` expose `ple_overlay`: `{supported, active, entry_count, overlay_bytes, serialized_bytes, overlay_hits, base_ple_edits, ple_cache_hits, ple_cache_misses, ple_cache_evictions, ple_cache_bytes, ple_cache_slots, ple_mmap_bytes, ple_table_rows, ple_head_dim, ple_n_heads, prefix_cache_invalidations}`.
+
+### Live Room-B PLE Overlay HTTP Contract (`/v1/ple-overlay`)
+
+HTTP overlay routes never read or write server filesystem paths; startup file loading is strictly CLI-only (`--ple-overlay`). Any request carrying a browser `Origin` header on `POST /v1/ple-overlay`, `DELETE /v1/ple-overlay`, or `GET /v1/ple-overlay/export` is rejected with HTTP **`403`**. Like other `ingine-serve` routes, `/v1/ple-overlay` has no authentication (any local process that can reach the port can install or remove a patch, and the `64 MiB` limit is enforced after receipt of the HTTP body); keep the server bound to `127.0.0.1` on trusted hosts.
+
+- `GET /v1/ple-overlay`: returns HTTP `200` status JSON (or HTTP `400` on backends without a PLE table).
+- `GET /v1/ple-overlay/export`: returns HTTP `200` (`Content-Type: application/octet-stream`) with canonical `.pleovl` binary bytes (`24 + N * (8 + ple_head_dim * 4)` bytes, equal to `serialized_bytes`), HTTP `404` when inactive, HTTP `400` on unsupported backends, or HTTP `403` if an `Origin` header is present.
+- `POST /v1/ple-overlay`: atomically installs or replaces the active immutable overlay snapshot, invalidates stale KV prefix caches without mutating `ple_cache` or base weights, and returns HTTP `200` status JSON. Accepts only:
+  - `Content-Type: application/json`: inline `"rows"` (`[{"row_idx": <u64>, "values": [float * ple_head_dim]}]` or `"bf16": [uint16 * ple_head_dim]`) and/or `"edits"` (`[{"target_tokens": [int,...] | "target_text": "...", "donor_tokens": [int,...] | "donor_text": "...", "scale": 1.0, "heads": "all|bigram|trigram"}]`, reading donor rows read-only from the base PLE table). Any JSON containing `"path"` or `"save_path"` fails closed with HTTP **`400`**.
+  - `Content-Type: application/octet-stream`: raw canonical `.pleovl` binary bytes (`1` to `67,108,864` bytes).
+  - Fails closed with HTTP **`415`** on missing or unsupported `Content-Type`, HTTP **`413`** on bodies `> 64 MiB` prior to JSON parsing, HTTP **`403`** on any `Origin` header, and HTTP **`400`** on malformed JSON/binary, empty overlay, duplicate `row_idx`, dimension mismatch, out-of-range `row_idx`, `NaN`/`Inf`, forbidden `"path"`/`"save_path"`, or unsupported backend.
+- `DELETE /v1/ple-overlay`: atomically clears the active overlay and invalidates stale KV prefix caches, returning HTTP `200` status JSON (`active: false`, `entry_count: 0`, `overlay_bytes: 0`, `base_ple_edits: 0`), or HTTP `403` if an `Origin` header is present.
 
 **External Verified Ledger Contract:**
 - Every host-side action or factual lookup is hash-chained in SQLite CAS (`vl-*` committed receipts, `rej-*` rejected tombstones).

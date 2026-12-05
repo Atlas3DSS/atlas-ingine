@@ -146,6 +146,7 @@ class Qwen4ExpElasticSet {
     return ple_read_calls_.calls.load(std::memory_order_relaxed);
   }
   [[nodiscard]] bool has_embedded_ple() const noexcept { return ple_num_shards_ > 0 && ple_format_ != "external"; }
+  [[nodiscard]] std::uint64_t ple_total_rows() const noexcept { return ple_total_rows_; }
 
  private:
   struct PleReadCounter {
@@ -191,6 +192,7 @@ class Qwen4ExpElasticSet {
   std::uint64_t ple_mmap_bytes_ = 0;
   int ple_num_shards_ = 0;
   std::uint64_t ple_chunk_rows_ = 2000000ull;
+  std::uint64_t ple_total_rows_ = 0;
   std::uint64_t total_tensor_bytes_ = 0;
   std::vector<ElasticShardInfo> shards_;
   std::unordered_map<std::string, SafetensorsEntry> tensors_;

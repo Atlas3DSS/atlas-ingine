@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
       park_host_mb = 0;
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
   int offload_vram_mb = 0, offload_ram_mb = 12288, ple_cache_mb = 0, expert_swaps = 0;
+  std::string ple_overlay;
   bool enable_paged_experts = false, no_paged_experts_precopy = false;
   int paged_experts_slots = 0, paged_experts_max_precopy = 1;
   double paged_experts_precopy_margin = 0.05;
@@ -263,6 +264,9 @@ int main(int argc, char** argv) {
             "qwen4exp: host RAM cap in MiB for decoded-F32 PLE row cache (0 = default 524,288 rows / ~320 MiB; "
             "<= 512 MiB uses pinned cudaHostAlloc, > 512 MiB falls back to pageable RAM staged via pinned ring)",
             &ple_cache_mb);
+  ap.option("--ple-overlay", "",
+            "qwen4exp: optional startup Room-B PLE n-gram overlay file (.pleovl binary or .json; read-only base weights)",
+            &ple_overlay);
   ap.option("--offload-mode", "{auto,dma-lru,uva}", "tiered offload transport mode", &offload_mode,
             {"auto", "dma-lru", "uva"});
   ap.option("--expert-ranking", "", "optional JSON with per-layer [24][128] homology/frequency scores", &expert_ranking);
@@ -868,6 +872,16 @@ int main(int argc, char** argv) {
     if (!is_qwen4exp && ap.given("--ple-cache-mb")) {
       throw std::invalid_argument("--ple-cache-mb is only supported for qwen4exp");
     }
+    if (ap.given("--ple-overlay")) {
+      if (!is_qwen4exp) {
+        std::cerr << "ingine-serve: error: --ple-overlay is only supported for qwen4exp\n";
+        return 2;
+      }
+      if (fake) {
+        std::cerr << "ingine-serve: error: --ple-overlay cannot be combined with --fake\n";
+        return 2;
+      }
+    }
     if (is_qwen4exp) {
       if (parsed_loopcd_mode != ingine::model::LoopCdMode::Off) {
         throw std::invalid_argument("qwen4exp does not support --loopcd");
@@ -1133,6 +1147,7 @@ int main(int argc, char** argv) {
       options.offload_vram_mb = offload_vram_mb;
       options.offload_ram_mb = offload_ram_mb;
       options.ple_cache_mb = ple_cache_mb;
+      options.ple_overlay_path = ple_overlay;
       options.offload_mode = offload_mode;
       options.expert_ranking = expert_ranking;
       options.dump_router_stats = dump_router_stats;

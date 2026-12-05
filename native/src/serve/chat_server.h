@@ -77,6 +77,7 @@ class ChatServer {
   void register_routes();
   void handle_get(const httplib::Request& req, httplib::Response& res);
   void handle_post(const httplib::Request& req, httplib::Response& res);
+  void handle_delete(const httplib::Request& req, httplib::Response& res);
   void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
                 const model::ElasticKvAdmission& kv_adm);
   void complete_tandem(const httplib::Request& req, httplib::Response& res, Json body, ChatRequest fast_request,
@@ -122,6 +123,7 @@ class ChatServer {
   const bool is_encoder_only_;
   const bool supports_embeddings_;
   const bool supports_qsa_widen_;
+  const bool supports_ple_overlay_;
   const int embedding_dim_;
   const int tap_embedding_dim_;
   const int num_tap_layers_;

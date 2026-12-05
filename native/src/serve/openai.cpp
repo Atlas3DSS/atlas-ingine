@@ -632,6 +632,18 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
     if (!it->is_object()) throw BadRequest("'stream_options' must be an object", "stream_options");
     if (auto u = it->find("include_usage"); u != it->end()) req.include_usage = truthy(*u);
   }
+  if (auto it = body.find("ingine_return_first_logits_b64"); it != body.end() && !it->is_null()) {
+    if (!it->is_boolean()) {
+      throw BadRequest("'ingine_return_first_logits_b64' must be a boolean", "ingine_return_first_logits_b64");
+    }
+    req.return_first_logits_b64 = it->get<bool>();
+    if (req.return_first_logits_b64) {
+      if (req.stream) {
+        throw BadRequest("'ingine_return_first_logits_b64' requires stream=false", "stream");
+      }
+      req.sampling.capture_first_logits = true;
+    }
+  }
   req.max_new_tokens = int(std::min(max_tokens.value_or(room), room));
   req.prompt_ids = std::move(prompt.ids);
   req.prefill_ids = std::move(prompt.prefill_ids);

@@ -577,6 +577,7 @@ Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_headers(const std::filesystem::pa
                                     ") exceeds chunk_rows (" + std::to_string(set.ple_chunk_rows_) + ")");
       }
       total_ple_rows = checked_add_u64(total_ple_rows, rows_u, "total_ple_rows");
+      set.ple_total_rows_ = total_ple_rows;
     };
 
     if (set.ple_format_ == "nvfp4" || set.ple_format_ == "nvfp4_interleaved") {
@@ -1178,6 +1179,7 @@ Qwen4ExpElasticSet Qwen4ExpElasticSet::inspect_hf_qwen4_moe_headers(const std::f
       total_ple_rows = checked_add_u64(total_ple_rows, rows, "hf total_ple_rows");
       insert_canon("ple.chunk_" + std::to_string(i) + ext, std::move(e));
     }
+    set.ple_total_rows_ = total_ple_rows;
     // Check PLE head ranges fit inside total_ple_rows.
     const std::size_t n_ple_heads = static_cast<std::size_t>(std::max(0, c.ple_n_heads()));
     if (c.ple_head_offsets.size() == n_ple_heads && c.ple_head_vocab_sizes.size() == n_ple_heads) {

@@ -124,6 +124,8 @@ struct Sampling {
   std::shared_ptr<const persona::PersonaProfile> persona;
   // Optional token-level constrained decoding masker (e.g. JSON / JSON-Schema FSM; nullptr => zero overhead).
   std::shared_ptr<TokenMasker> logit_masker;
+  // Opt-in first-step FP32 logits capture in GenerateStats::first_step_logits (default false => zero overhead).
+  bool capture_first_logits = false;
 };
 
 // The token whose embedding an image token replaces (<|unused_200054|>, the chat template's image placeholder).
@@ -229,6 +231,29 @@ struct GenerateStats {
   std::uint64_t elastic_spilled_pages = 0;
   std::uint64_t elastic_spilled_disk_bytes = 0;
   std::uint64_t elastic_spill_rehydrated_pages = 0;
+  // Populated only when Sampling::capture_first_logits is true (empty by default).
+  std::vector<float> first_step_logits;
+};
+
+// Runtime status & counters for live Room-B PLE n-gram overlay patching (qwen4exp).
+struct PleOverlayStatus {
+  bool supported = false;
+  bool active = false;
+  std::uint64_t entry_count = 0;
+  std::uint64_t overlay_bytes = 0;
+  std::uint64_t serialized_bytes = 0;
+  std::uint64_t overlay_hits = 0;
+  std::uint64_t base_ple_edits = 0;
+  std::uint64_t ple_cache_hits = 0;
+  std::uint64_t ple_cache_misses = 0;
+  std::uint64_t ple_cache_evictions = 0;
+  std::uint64_t ple_cache_bytes = 0;
+  std::uint64_t ple_cache_slots = 0;
+  std::uint64_t ple_mmap_bytes = 0;
+  std::uint64_t ple_table_rows = 0;
+  int ple_head_dim = 0;
+  int ple_n_heads = 0;
+  std::uint64_t prefix_cache_invalidations = 0;
 };
 
 using PrefillCallback = std::function<void(const GenerateStats&)>;
@@ -282,6 +307,8 @@ struct RuntimeOptions {
   // qwen4exp: host RAM cap in MiB for the decoded-F32 PLE row cache
   // (0 = default 524,288 rows / ~320 MiB at ple_head_dim=160).
   int ple_cache_mb = 0;
+  // qwen4exp: optional startup Room-B PLE overlay file (.pleovl binary or .json).
+  std::filesystem::path ple_overlay_path;
   std::string offload_mode = "auto";
   std::filesystem::path expert_ranking;     // optional JSON per-layer [24][128] homology/frequency scores
   std::filesystem::path dump_router_stats;  // optional JSON output path for observed [24][128] router hits
@@ -574,6 +601,22 @@ class Generator {
       std::vector<std::int32_t>* /*out_generated_tokens*/,
       GenerateStats* /*out_stats*/) {
     throw std::invalid_argument("qsa_widen is not supported by this generator backend");
+  }
+
+  // ---- Optional live Room-B PLE n-gram overlay interface (GET/POST/DELETE /v1/ple-overlay, GET /v1/ple-overlay/export)
+  virtual bool supports_ple_overlay() const { return false; }
+  virtual PleOverlayStatus ple_overlay_status() const { return {}; }
+  virtual PleOverlayStatus install_ple_overlay_json(std::string_view /*json_body*/) {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  virtual PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> /*bytes*/) {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  virtual std::optional<std::vector<std::uint8_t>> export_ple_overlay_binary() const {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  virtual PleOverlayStatus clear_ple_overlay() {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
   }
 
   // ---- Zero-KV, no-lm_head batched embedding interface (POST /v1/embeddings)
