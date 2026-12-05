@@ -626,7 +626,18 @@ struct Qwen38DenseBackend::Impl {
     const void* tc_inv_p = nullptr;
     const void* tc_partial_p = nullptr;
     const void* act_quant_p = nullptr;
+#if __cplusplus >= 202002L
     bool operator==(const DecodeGraphPtrFingerprint&) const = default;
+#else
+    bool operator==(const DecodeGraphPtrFingerprint& o) const noexcept {
+      return token_ids == o.token_ids && phys_pos == o.phys_pos && rope_pos == o.rope_pos &&
+             conv_ptrs == o.conv_ptrs && rec_ptrs == o.rec_ptrs && k_ptrs == o.k_ptrs &&
+             v_ptrs == o.v_ptrs && split_scratch == o.split_scratch && tc_x_e4m3_p == o.tc_x_e4m3_p &&
+             tc_x_f16_p == o.tc_x_f16_p && tc_inv_p == o.tc_inv_p && tc_partial_p == o.tc_partial_p &&
+             act_quant_p == o.act_quant_p;
+    }
+    bool operator!=(const DecodeGraphPtrFingerprint& o) const noexcept { return !(*this == o); }
+#endif
   };
   struct DecodeGraphEntry {
     cudaGraphExec_t exec = nullptr;

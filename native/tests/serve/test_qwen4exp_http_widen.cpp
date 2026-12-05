@@ -657,7 +657,7 @@ void test_fake_generator_http_widen_and_unsupported_400(const ChatFormat& fmt) {
 }  // namespace
 
 int main() {
-  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
   int dev_count = 0;
   if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
     std::printf("skip: no CUDA device available\n");

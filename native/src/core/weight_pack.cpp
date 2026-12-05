@@ -1140,11 +1140,14 @@ WeightPackBuildStats WeightPackBuilder::write_impl(const std::filesystem::path& 
 
         if (pre_publish_check) { pre_publish_check(); }
 
-        if (::rename(tmp_path.c_str(), output_path.c_str()) != 0) {
-            const int e = errno;
-            std::error_code ec;
-            std::filesystem::remove(tmp_path, ec);
-            throw std::runtime_error(std::string("weight_pack rename failed: ") + std::strerror(e));
+        {
+            std::error_code rec;
+            std::filesystem::rename(tmp_path, output_path, rec);
+            if (rec) {
+                std::error_code ec;
+                std::filesystem::remove(tmp_path, ec);
+                throw std::runtime_error(std::string("weight_pack rename failed: ") + rec.message());
+            }
         }
         sync_parent_dir(output_path);
 

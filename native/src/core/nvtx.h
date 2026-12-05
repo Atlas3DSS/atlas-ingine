@@ -110,7 +110,7 @@ enum class Name : std::size_t {
 }
 
 [[nodiscard]] inline nvtxStringHandle_t registered_message(Name name) noexcept {
-    static constexpr auto names = std::to_array<const char*>({
+    static constexpr std::array<const char*, static_cast<std::size_t>(Name::Count)> names = {{
         "generate",
         "request",
         "prefill",
@@ -132,7 +132,7 @@ enum class Name : std::size_t {
         "cuda_graph.update",
         "cuda_graph.upload",
         "cuda_graph.launch",
-    });
+    }};
     static_assert(names.size() == static_cast<std::size_t>(Name::Count));
     static const auto handles = [] {
         std::array<nvtxStringHandle_t, names.size()> out{};

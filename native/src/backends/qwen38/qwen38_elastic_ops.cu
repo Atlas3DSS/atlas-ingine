@@ -182,28 +182,32 @@ __global__ void qwen38_elastic_linear_tiled_kernel(const float* __restrict__ x, 
   }
 }
 
+template <int BITS, int TM>
+void launch_qwen38_elastic_linear_tm(const float* x, const std::uint8_t* codes, const std::uint8_t* block_scales,
+                                     float weight_scale_2, int m, int n, int k, float* out, bool aligned16,
+                                     cudaStream_t stream) {
+  const dim3 grid(static_cast<unsigned>((n + 3) / 4), static_cast<unsigned>((m + TM - 1) / TM));
+  if (aligned16) {
+    qwen38_elastic_linear_tiled_kernel<BITS, TM, true><<<grid, 128, 0, stream>>>(
+        x, codes, block_scales, weight_scale_2, m, n, k, out);
+  } else {
+    qwen38_elastic_linear_tiled_kernel<BITS, TM, false><<<grid, 128, 0, stream>>>(
+        x, codes, block_scales, weight_scale_2, m, n, k, out);
+  }
+}
+
 template <int BITS>
 void launch_qwen38_elastic_linear(const float* x, const std::uint8_t* codes, const std::uint8_t* block_scales,
                                   float weight_scale_2, int m, int n, int k, float* out, cudaStream_t stream) {
   const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u) && ((k & 3) == 0);
-  auto run_tm = [&]<int TM>() {
-    const dim3 grid(static_cast<unsigned>((n + 3) / 4), static_cast<unsigned>((m + TM - 1) / TM));
-    if (aligned16) {
-      qwen38_elastic_linear_tiled_kernel<BITS, TM, true><<<grid, 128, 0, stream>>>(
-          x, codes, block_scales, weight_scale_2, m, n, k, out);
-    } else {
-      qwen38_elastic_linear_tiled_kernel<BITS, TM, false><<<grid, 128, 0, stream>>>(
-          x, codes, block_scales, weight_scale_2, m, n, k, out);
-    }
-  };
   if (m == 1) {
-    run_tm.template operator()<1>();
+    launch_qwen38_elastic_linear_tm<BITS, 1>(x, codes, block_scales, weight_scale_2, m, n, k, out, aligned16, stream);
   } else if (m <= 4) {
-    run_tm.template operator()<4>();
+    launch_qwen38_elastic_linear_tm<BITS, 4>(x, codes, block_scales, weight_scale_2, m, n, k, out, aligned16, stream);
   } else if (m <= 8) {
-    run_tm.template operator()<8>();
+    launch_qwen38_elastic_linear_tm<BITS, 8>(x, codes, block_scales, weight_scale_2, m, n, k, out, aligned16, stream);
   } else {
-    run_tm.template operator()<16>();
+    launch_qwen38_elastic_linear_tm<BITS, 16>(x, codes, block_scales, weight_scale_2, m, n, k, out, aligned16, stream);
   }
   CUDA_CHECK(cudaGetLastError());
 }

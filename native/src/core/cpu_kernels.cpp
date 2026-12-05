@@ -10,6 +10,17 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define INGINE_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
+#define INGINE_TARGET_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+#else
+#define INGINE_TARGET_AVX2
+#define INGINE_TARGET_AVX512
 #endif
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -277,7 +288,7 @@ void gemv_exl3_superblock_scalar(const std::uint8_t* codes, const std::uint16_t*
 
 #if defined(__x86_64__) || defined(_M_X64)
 
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 inline float hsum256_ps(__m256 v) noexcept {
   const __m128 hi = _mm256_extractf128_ps(v, 1);
   const __m128 lo = _mm256_castps256_ps128(v);
@@ -287,7 +298,7 @@ inline float hsum256_ps(__m256 v) noexcept {
   return _mm_cvtss_f32(s);
 }
 
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 inline std::int32_t hsum256_epi32(__m256i v) noexcept {
   const __m128i hi = _mm256_extracti128_si256(v, 1);
   const __m128i lo = _mm256_castsi256_si128(v);
@@ -297,7 +308,7 @@ inline std::int32_t hsum256_epi32(__m256i v) noexcept {
   return _mm_cvtsi128_si32(s);
 }
 
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 void fwht_128_avx2(float* v) noexcept {
   const __m256 sign1 = _mm256_set_ps(-1.f, 1.f, -1.f, 1.f, -1.f, 1.f, -1.f, 1.f);
   const __m256 sign2 = _mm256_set_ps(-1.f, -1.f, 1.f, 1.f, -1.f, -1.f, 1.f, 1.f);
@@ -329,7 +340,7 @@ void fwht_128_avx2(float* v) noexcept {
   }
 }
 
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 void decode_q4_0_row_avx2(const std::uint8_t* row_bytes, int hidden_size, float* out_f32) noexcept {
   const int nib_bytes = hidden_size / 2;
   const int blocks = hidden_size / 32;
@@ -359,7 +370,7 @@ void decode_q4_0_row_avx2(const std::uint8_t* row_bytes, int hidden_size, float*
   }
 }
 
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 void gemv_q4_0_f32_avx2_range(const std::uint8_t* w_q4, const float* x, float* y, int r0, int r1, int K) noexcept {
   const int nib_bytes = K / 2;
   const int blocks = K / 32;
@@ -411,7 +422,7 @@ void gemv_q4_0_f32_avx2_range(const std::uint8_t* w_q4, const float* x, float* y
   }
 }
 
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 void gemv_q8_0_f32_avx2_range(const BlockQ8_0* w_q8, const float* x, float* y, int r0, int r1, int K) noexcept {
   const int blocks = K / 32;
   for (int r = r0; r < r1; ++r) {
@@ -441,7 +452,7 @@ void gemv_q8_0_f32_avx2_range(const BlockQ8_0* w_q8, const float* x, float* y, i
   }
 }
 
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 void gemv_q8_0_q8_0_avx2_range(const BlockQ8_0* w_q8, const BlockQ8_0* x_q8, float* y,
                                int r0, int r1, int K) noexcept {
   const int blocks = K / 32;
@@ -493,7 +504,7 @@ void gemv_q8_0_q8_0_avx2_range(const BlockQ8_0* w_q8, const BlockQ8_0* x_q8, flo
   }
 }
 
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 inline __m256 mcg_decode_8_avx2(__m256i vs, __m256i mul_c, __m256i mask_c, __m256i xor_c,
                                 __m256i pack_shuf) noexcept {
   const __m256i p = _mm256_mullo_epi32(vs, mul_c);
@@ -508,7 +519,7 @@ inline __m256 mcg_decode_8_avx2(__m256i vs, __m256i mul_c, __m256i mask_c, __m25
 }
 
 template <int BITS>
-__attribute__((target("avx2,fma,f16c")))
+INGINE_TARGET_AVX2
 void gemv_exl3_superblock_avx2(const std::uint8_t* codes, const std::uint16_t* rout_fp16,
                                const float* x_packed, float* y, int rb, int cols) noexcept {
   const int kt = cols / 16;
@@ -583,17 +594,17 @@ void gemv_exl3_superblock_avx2(const std::uint8_t* codes, const std::uint16_t* r
 }
 
 // ----------------------------------------------------------------------------------------------- AVX-512 path
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+INGINE_TARGET_AVX512
 inline float hsum512_ps(__m512 v) noexcept {
   return _mm512_reduce_add_ps(v);
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+INGINE_TARGET_AVX512
 void fwht_128_avx512(float* v) noexcept {
   fwht_128_avx2(v);
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+INGINE_TARGET_AVX512
 void decode_q4_0_row_avx512(const std::uint8_t* row_bytes, int hidden_size, float* out_f32) noexcept {
   const int nib_bytes = hidden_size / 2;
   const int blocks = hidden_size / 32;
@@ -616,7 +627,7 @@ void decode_q4_0_row_avx512(const std::uint8_t* row_bytes, int hidden_size, floa
   }
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+INGINE_TARGET_AVX512
 void gemv_q4_0_f32_avx512_range(const std::uint8_t* w_q4, const float* x, float* y, int r0, int r1, int K) noexcept {
   const int nib_bytes = K / 2;
   const int blocks = K / 32;
@@ -653,7 +664,7 @@ void gemv_q4_0_f32_avx512_range(const std::uint8_t* w_q4, const float* x, float*
   }
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+INGINE_TARGET_AVX512
 void gemv_q8_0_f32_avx512_range(const BlockQ8_0* w_q8, const float* x, float* y, int r0, int r1, int K) noexcept {
   const int blocks = K / 32;
   for (int r = r0; r < r1; ++r) {
@@ -676,7 +687,7 @@ void gemv_q8_0_f32_avx512_range(const BlockQ8_0* w_q8, const float* x, float* y,
   }
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+INGINE_TARGET_AVX512
 void gemv_q8_0_q8_0_avx512_range(const BlockQ8_0* w_q8, const BlockQ8_0* x_q8, float* y,
                                  int r0, int r1, int K) noexcept {
   // Reuse AVX2 vpmaddubsw across block-32 (or pair 2 blocks into 512-bit when blocks is even).
@@ -699,7 +710,7 @@ void gemv_q8_0_q8_0_avx512_range(const BlockQ8_0* w_q8, const BlockQ8_0* x_q8, f
   }
 }
 
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+INGINE_TARGET_AVX512
 inline __m512 mcg_decode_16_avx512(__m512i vs, __m512i mul_c, __m512i mask_c, __m512i xor_c,
                                    __m512i lo_mask) noexcept {
   const __m512i p = _mm512_mullo_epi32(vs, mul_c);
@@ -711,7 +722,7 @@ inline __m512 mcg_decode_16_avx512(__m512i vs, __m512i mul_c, __m512i mask_c, __
 }
 
 template <int BITS>
-__attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,f16c")))
+INGINE_TARGET_AVX512
 void gemv_exl3_superblock_avx512(const std::uint8_t* codes, const std::uint16_t* rout_fp16,
                                  const float* x_packed, float* y, int rb, int cols) noexcept {
   const int kt = cols / 16;
@@ -971,6 +982,37 @@ void prepare_exl3_input_packed(const std::uint16_t* rin_fp16, const float* x, in
 CpuIsa detect_cpu_isa() noexcept {
   static const CpuIsa kDetected = []() noexcept -> CpuIsa {
 #if defined(__x86_64__) || defined(_M_X64)
+#if defined(_MSC_VER) && !defined(__clang__)
+    int cpu_info[4] = {0, 0, 0, 0};
+    __cpuid(cpu_info, 0);
+    const int max_leaf = cpu_info[0];
+    if (max_leaf >= 7) {
+      int leaf1[4] = {0, 0, 0, 0};
+      int leaf7[4] = {0, 0, 0, 0};
+      __cpuid(leaf1, 1);
+      __cpuidex(leaf7, 7, 0);
+      const bool osxsave = (leaf1[2] & (1 << 27)) != 0;
+      const bool fma = (leaf1[2] & (1 << 12)) != 0;
+      const bool f16c = (leaf1[2] & (1 << 29)) != 0;
+      if (osxsave) {
+        const unsigned long long xcr0 = _xgetbv(0);
+        const bool avx_os = (xcr0 & 0x6ull) == 0x6ull;
+        const bool avx512_os = (xcr0 & 0xe6ull) == 0xe6ull;
+        const bool avx2 = (leaf7[1] & (1 << 5)) != 0;
+        const bool avx512f = (leaf7[1] & (1 << 16)) != 0;
+        const bool avx512dq = (leaf7[1] & (1 << 17)) != 0;
+        const bool avx512bw = (leaf7[1] & (1 << 30)) != 0;
+        const bool avx512vl = (leaf7[1] & (1 << 31)) != 0;
+        if (avx512_os && avx512f && avx512bw && avx512vl && avx512dq && f16c) {
+          return CpuIsa::Avx512;
+        }
+        if (avx_os && avx2 && fma && f16c) {
+          return CpuIsa::Avx2;
+        }
+      }
+    }
+    return CpuIsa::Scalar;
+#else
     if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
         __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512dq") &&
         __builtin_cpu_supports("f16c")) {
@@ -981,6 +1023,7 @@ CpuIsa detect_cpu_isa() noexcept {
       return CpuIsa::Avx2;
     }
     return CpuIsa::Scalar;
+#endif
 #elif defined(__aarch64__) || defined(__ARM_NEON)
     return CpuIsa::Neon;
 #else

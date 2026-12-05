@@ -1108,7 +1108,7 @@ class EngineGenerator final : public Generator {
         stats.restored_bytes = std::nullopt;  // disk payload transfer bytes not counted inside load_kv_checkpoint
         stats.restore_seconds = seconds_since(tr);
         std::fprintf(stderr, "[kv-ckpt] resumed %d / %zu tokens from %s (has_logits=%s, verified_producer=%s)\n",
-                     res.info.pos, n, options_.kv_ckpt_resume.c_str(), res.info.has_logits ? "true" : "false",
+                     res.info.pos, n, options_.kv_ckpt_resume.string().c_str(), res.info.has_logits ? "true" : "false",
                      verified_producer ? "true" : "false");
       } else if (has_verified_producer_ && baseline_disk_ok && !drafter_ && !options_.kv_ckpt_path.empty() &&
                  std::filesystem::exists(options_.kv_ckpt_path)) {
@@ -1121,7 +1121,7 @@ class EngineGenerator final : public Generator {
                                                         has_media_before(info.pos))) {
                   if (info.kv_cache_mode != options_.kv_cache_mode) {
                     std::fprintf(stderr, "[kv-ckpt] skipping auto-resume %s: kv_cache_mode mismatch (ckpt=%s, engine=%s)\n",
-                                 options_.kv_ckpt_path.c_str(), to_string(info.kv_cache_mode),
+                                 options_.kv_ckpt_path.string().c_str(), to_string(info.kv_cache_mode),
                                  to_string(options_.kv_cache_mode));
                   }
                   return false;
@@ -1140,7 +1140,7 @@ class EngineGenerator final : public Generator {
             stats.restored_bytes = std::nullopt;
             stats.restore_seconds = seconds_since(tr);
             std::fprintf(stderr, "[kv-ckpt] auto-resumed %d / %zu tokens from %s (has_logits=%s)\n", res.info.pos, n,
-                         options_.kv_ckpt_path.c_str(), res.info.has_logits ? "true" : "false");
+                         options_.kv_ckpt_path.string().c_str(), res.info.has_logits ? "true" : "false");
           }
         } catch (const std::exception& e) {
           // Always reset live/paged/recurrent state before cold fallback in case copying started before failure.
@@ -1153,7 +1153,7 @@ class EngineGenerator final : public Generator {
           stats.restored_bytes = 0u;
           stats.restore_seconds = 0.0;
           std::fprintf(stderr, "[kv-ckpt] ignoring incompatible existing checkpoint %s: %s\n",
-                       options_.kv_ckpt_path.c_str(), e.what());
+                       options_.kv_ckpt_path.string().c_str(), e.what());
         }
       }
     }
@@ -1283,7 +1283,7 @@ class EngineGenerator final : public Generator {
           save_kv_checkpoint(st, options_.model_dir, ids.subspan(0, done), static_cast<const float*>(logits_.p),
                              options_.kv_ckpt_path, stream, stamp_verified_producer ? &producer : nullptr);
           std::fprintf(stderr, "[kv-ckpt] %s saved atomic checkpoint at pos=%zu / %zu -> %s (verified_producer=%s)\n",
-                       sigterm ? "SIGTERM" : "periodic", done, n, options_.kv_ckpt_path.c_str(),
+                       sigterm ? "SIGTERM" : "periodic", done, n, options_.kv_ckpt_path.string().c_str(),
                        stamp_verified_producer ? "true" : "false");
           if (options_.kv_ckpt_every > 0) {
             while (next_ckpt <= done) next_ckpt += std::size_t(options_.kv_ckpt_every);

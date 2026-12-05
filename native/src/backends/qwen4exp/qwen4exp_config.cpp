@@ -648,8 +648,21 @@ std::size_t qwen4exp_ple_cache_set(std::uint64_t row_idx, std::size_t num_sets) 
   }
   x *= 0xc4ceb9fe1a85ec53ULL;
   x ^= x >> 33;
+#if defined(__SIZEOF_INT128__)
   __extension__ using u128 = unsigned __int128;
   return static_cast<std::size_t>((static_cast<u128>(x) * static_cast<u128>(num_sets)) >> 64);
+#else
+  const std::uint64_t a_lo = x & 0xffffffffull;
+  const std::uint64_t a_hi = x >> 32;
+  const std::uint64_t b_lo = static_cast<std::uint64_t>(num_sets) & 0xffffffffull;
+  const std::uint64_t b_hi = static_cast<std::uint64_t>(num_sets) >> 32;
+  const std::uint64_t p0 = a_lo * b_lo;
+  const std::uint64_t p1 = a_lo * b_hi;
+  const std::uint64_t p2 = a_hi * b_lo;
+  const std::uint64_t p3 = a_hi * b_hi;
+  const std::uint64_t carry = ((p0 >> 32) + (p1 & 0xffffffffull) + (p2 & 0xffffffffull)) >> 32;
+  return static_cast<std::size_t>(p3 + (p1 >> 32) + (p2 >> 32) + carry);
+#endif
 }
 
 }  // namespace ingine::backends::qwen4exp

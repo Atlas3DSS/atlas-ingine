@@ -1,4 +1,7 @@
 ingine_add_test(NAME core_safetensors SOURCES test_safetensors.cpp LIBS ingine_core)
+if(WIN32)
+  ingine_add_test(NAME core_win_compat SOURCES test_win_compat.cpp)
+endif()
 ingine_add_test(NAME core_gguf SOURCES test_gguf.cpp LIBS ingine_core)
 ingine_add_test(NAME core_safetensors_model SOURCES test_safetensors_model.cpp LIBS ingine_core
   LABELS model)

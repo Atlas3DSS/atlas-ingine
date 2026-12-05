@@ -108,7 +108,21 @@ struct CheckpointIdentity {
   bool weight_manifest_verified = false;
   bool shard_digests_verified = false;
 
+#if __cplusplus >= 202002L
   bool operator==(const CheckpointIdentity&) const = default;
+#else
+  bool operator==(const CheckpointIdentity& o) const noexcept {
+    return format == o.format && verification_level == o.verification_level &&
+           schema_variant == o.schema_variant && model_id == o.model_id && revision == o.revision &&
+           shard_count == o.shard_count && shard_set_sha256 == o.shard_set_sha256 &&
+           config_sha256 == o.config_sha256 && tokenizer_sha256 == o.tokenizer_sha256 &&
+           chat_template_sha256 == o.chat_template_sha256 &&
+           weight_manifest_sha256 == o.weight_manifest_sha256 &&
+           weight_manifest_verified == o.weight_manifest_verified &&
+           shard_digests_verified == o.shard_digests_verified;
+  }
+  bool operator!=(const CheckpointIdentity& o) const noexcept { return !(*this == o); }
+#endif
 };
 
 // Advertised backend capabilities checked fail-closed before mutating live model state.
@@ -164,7 +178,23 @@ struct BackendStateIdentity {
   std::string rendering_fingerprint;
   std::string family_state_fingerprint;
 
+#if __cplusplus >= 202002L
   bool operator==(const BackendStateIdentity&) const = default;
+#else
+  bool operator==(const BackendStateIdentity& o) const noexcept {
+    return family == o.family && backend_name == o.backend_name && checkpoint == o.checkpoint &&
+           state_layout_id == o.state_layout_id && act_dtype == o.act_dtype &&
+           numeric_abi == o.numeric_abi && weight_precision == o.weight_precision &&
+           kv_format == o.kv_format && kv_cache_mode == o.kv_cache_mode && gear == o.gear &&
+           max_ctx == o.max_ctx && prefill_chunk == o.prefill_chunk && spec_enabled == o.spec_enabled &&
+           mtp_enabled == o.mtp_enabled && media_enabled == o.media_enabled &&
+           media_sha256 == o.media_sha256 && persona_key == o.persona_key &&
+           persona_fingerprint == o.persona_fingerprint && cache_namespace == o.cache_namespace &&
+           rendering_fingerprint == o.rendering_fingerprint &&
+           family_state_fingerprint == o.family_state_fingerprint;
+  }
+  bool operator!=(const BackendStateIdentity& o) const noexcept { return !(*this == o); }
+#endif
 
   // True iff both identities carry non-empty required metadata, VerificationLevel::PinnedVerified,
   // non-zero manifest & shard_set digests, and exact equality across every execution/profile field.

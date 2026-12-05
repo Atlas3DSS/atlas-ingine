@@ -453,7 +453,7 @@ bool check_real_checkpoint_if_present(const hal::DeviceCaps& caps) {
   const std::filesystem::path ckpt_dir = env_dir;
   if (!std::filesystem::is_directory(ckpt_dir)) {
     std::printf("INFO real EXL3 9G checkpoint not on filesystem (%s) - skipped directory check\n",
-                ckpt_dir.c_str());
+                ckpt_dir.string().c_str());
     return true;
   }
   const auto summary = ingine::model::inspect_exl3_checkpoint_dir(ckpt_dir);
@@ -470,7 +470,7 @@ bool check_real_checkpoint_if_present(const hal::DeviceCaps& caps) {
   ok &= !ingine::model::fits_mobile_streaming_budget(
       summary, 1500ull << 20, 512ull << 20, 900ull << 20, &reason);
   std::printf("%s inspect_exl3_checkpoint_dir(%s): tensors=%zu exl3_2=%d exl3_3=%d fp8=%d dense=%.1fMiB moe=%.1fMiB vision=%.1fMiB max_expert=%.2fMiB\n",
-              ok ? "PASS" : "FAIL", ckpt_dir.c_str(), summary.tensor_count,
+              ok ? "PASS" : "FAIL", ckpt_dir.string().c_str(), summary.tensor_count,
               summary.exl3_2_count, summary.exl3_3_count, summary.fp8_row_count,
               double(summary.dense_core_bytes) / (1024.0 * 1024.0),
               double(summary.moe_experts_bytes) / (1024.0 * 1024.0),

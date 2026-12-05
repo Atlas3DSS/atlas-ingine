@@ -32,4 +32,8 @@ function(ingine_cuda_target target)
 endfunction()
 
 # Test oracles: no reassociation or contraction.
-set(INGINE_ORACLE_FLAGS -fno-fast-math -ffp-contract=off)
+if(MSVC)
+  set(INGINE_ORACLE_FLAGS /fp:precise)
+else()
+  set(INGINE_ORACLE_FLAGS -fno-fast-math -ffp-contract=off)
+endif()

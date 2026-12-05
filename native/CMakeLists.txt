@@ -113,8 +113,34 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(INGINE_BACKEND STREQUAL "CUDA")
-  set(CMAKE_CUDA_STANDARD 20)
+  if(WIN32 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
+    set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
+  endif()
+  if(MSVC AND MSVC_VERSION LESS 1930)
+    # CUDA 12.x nvcc ignores -std=c++20 with VS 2019 (MSVC < 19.30) and falls back to C++14;
+    # C++17 is the highest CUDA standard supported by nvcc with MSVC 19.29.
+    set(CMAKE_CUDA_STANDARD 17)
+  else()
+    set(CMAKE_CUDA_STANDARD 20)
+  endif()
   set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+endif()
+if(MSVC)
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS _CRT_DECLARE_NONSTDC_NAMES=0)
+  add_compile_options(
+    $<$<COMPILE_LANGUAGE:C>:/utf-8>
+    $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
+    $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:__cplusplus>
+  )
+endif()
+if(WIN32)
+  include_directories(SYSTEM ${PROJECT_SOURCE_DIR}/third_party/win_compat)
+  link_libraries(bcrypt advapi32)
+  if(INGINE_BACKEND STREQUAL "CUDA" AND MSVC AND MSVC_VERSION LESS 1930)
+    add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-I${PROJECT_SOURCE_DIR}/third_party/win_compat_cuda17>)
+  endif()
 endif()
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF) # no C++20 modules; skip the dependency scan
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)

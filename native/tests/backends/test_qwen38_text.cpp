@@ -280,7 +280,7 @@ void test_release_reference_prompts(const Tokenizer& tok, const ChatFormat& fmt)
 int main() {
   const std::filesystem::path model_dir(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
   if (!std::filesystem::is_directory(model_dir)) {
-    std::printf("skip: Qwen3.8 checkpoint not present at %s\n", model_dir.c_str());
+    std::printf("skip: Qwen3.8 checkpoint not present at %s\n", model_dir.string().c_str());
     return 77;
   }
   const auto tok = Tokenizer::load(model_dir);

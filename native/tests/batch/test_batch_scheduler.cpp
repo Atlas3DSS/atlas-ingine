@@ -11,6 +11,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+#include <unistd.h>
+#endif
 #include <future>
 #include <mutex>
 #include <optional>

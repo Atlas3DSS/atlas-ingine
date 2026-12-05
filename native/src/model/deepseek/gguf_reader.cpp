@@ -1390,19 +1390,34 @@ uint64_t compute_tensor_bytes(GgmlType t, const std::vector<uint64_t>& dims, boo
     if (ok) *ok = false;
     return 0;
   }
-  __uint128_t rows = 1;
-  for (size_t i = 1; i < dims.size(); ++i) rows *= dims[i];
-  __uint128_t row_bytes = (static_cast<__uint128_t>(dims[0]) / tr->block_size) * tr->type_size;
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  uint64_t rows = 1;
+  for (size_t i = 1; i < dims.size(); ++i) {
+    if (dims[i] != 0 && rows > kMax / dims[i]) {
+      if (ok) *ok = false;
+      return 0;
+    }
+    rows *= dims[i];
+  }
+  const uint64_t blocks = dims[0] / tr->block_size;
+  if (tr->type_size != 0 && blocks > kMax / tr->type_size) {
+    if (ok) *ok = false;
+    return 0;
+  }
+  uint64_t row_bytes = blocks * tr->type_size;
   if (t == GgmlType::HF_NVFP4_G16) {
+    if (row_bytes > kMax - 4U) {
+      if (ok) *ok = false;
+      return 0;
+    }
     row_bytes += 4U;  // 4-byte little-endian F32 weight_scale_2 prefix per row
   }
-  __uint128_t bytes = row_bytes * rows;
-  if (bytes > std::numeric_limits<uint64_t>::max()) {
+  if (rows != 0 && row_bytes > kMax / rows) {
     if (ok) *ok = false;
     return 0;
   }
   if (ok) *ok = true;
-  return static_cast<uint64_t>(bytes);
+  return row_bytes * rows;
 }
 
 const GgufTensorInfo* GgufPack::find_tensor(const std::string& name) const {

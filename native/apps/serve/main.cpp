@@ -25,7 +25,12 @@
 #include <cuda_runtime.h>
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#include <atomic>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -43,12 +48,26 @@
 
 namespace {
 
+#ifdef _WIN32
+std::atomic<HANDLE> g_stop_event{nullptr};
+
+void handle_signal(int) {
+  HANDLE ev = g_stop_event.load(std::memory_order_acquire);
+  if (ev) ::SetEvent(ev);
+}
+
+BOOL WINAPI handle_console_ctrl(DWORD) {
+  handle_signal(0);
+  return TRUE;
+}
+#else
 int g_stop_pipe[2] = {-1, -1};
 
 void handle_signal(int) {
   const char c = 's';
   (void)!::write(g_stop_pipe[1], &c, 1);
 }
+#endif
 
 // tokenizer_config.json "model_max_length" (the Python server's fallback context limit), else 1 << 20.
 int tokenizer_max_length(const std::filesystem::path& model_dir) {
@@ -708,7 +727,9 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: unknown level: '" << log_level << "'\n";
     return 2;
   }
+#ifndef _WIN32
   std::signal(SIGPIPE, SIG_IGN);
+#endif
 
   try {
     const ingine::persona::RefusalMap rmap = refusal_map.empty() ? ingine::persona::RefusalMap::default_map()
@@ -1396,9 +1417,18 @@ int main(int argc, char** argv) {
       return 1;
     }
 
+#ifdef _WIN32
+    HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) throw std::runtime_error("CreateEventA() failed");
+    g_stop_event.store(ev, std::memory_order_release);
+    ::SetConsoleCtrlHandler(handle_console_ctrl, TRUE);
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+#else
     if (::pipe(g_stop_pipe) != 0) throw std::runtime_error("pipe() failed");
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+#endif
     log.info("image input: {}", !no_vision && generator->supports_images()
                                     ? fmt::format("on (at most {} tokens per image, {} images and {} image tokens per request)",
                                                   image_max_tokens, max_images, max_image_tokens)
@@ -1432,11 +1462,23 @@ int main(int argc, char** argv) {
       listened = server.listen();
       handle_signal(0);  // the accept loop ended on its own: wake the main thread
     });
+#ifdef _WIN32
+    ::WaitForSingleObject(g_stop_event.load(std::memory_order_acquire), INFINITE);
+    server.stop();
+    listener.join();
+    ::SetConsoleCtrlHandler(handle_console_ctrl, FALSE);
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+    if (HANDLE h = g_stop_event.exchange(nullptr, std::memory_order_acq_rel)) {
+      ::CloseHandle(h);
+    }
+#else
     char c;
     while (::read(g_stop_pipe[0], &c, 1) < 0 && errno == EINTR) {
     }
     server.stop();
     listener.join();
+#endif
     if (!listened) {
       log.critical("listen failed on {}:{}", host, server.port());
       return 1;

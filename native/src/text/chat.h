@@ -96,19 +96,40 @@ struct ToolCallDelta {
   int index = 0;
   std::optional<std::string> id, name;  // set on the first delta of each call
   std::string arguments;
+#if __cplusplus >= 202002L
   bool operator==(const ToolCallDelta&) const = default;
+#else
+  bool operator==(const ToolCallDelta& o) const noexcept {
+    return index == o.index && id == o.id && name == o.name && arguments == o.arguments;
+  }
+  bool operator!=(const ToolCallDelta& o) const noexcept { return !(*this == o); }
+#endif
 };
 
 // One output event; exactly one of the fields is non-empty.
 struct Delta {
   std::string reasoning_content, content;
   std::optional<ToolCallDelta> tool_call;
+#if __cplusplus >= 202002L
   bool operator==(const Delta&) const = default;
+#else
+  bool operator==(const Delta& o) const noexcept {
+    return reasoning_content == o.reasoning_content && content == o.content && tool_call == o.tool_call;
+  }
+  bool operator!=(const Delta& o) const noexcept { return !(*this == o); }
+#endif
 };
 
 struct ToolCall {
   std::string id, name, arguments;  // arguments: JSON object text
+#if __cplusplus >= 202002L
   bool operator==(const ToolCall&) const = default;
+#else
+  bool operator==(const ToolCall& o) const noexcept {
+    return id == o.id && name == o.name && arguments == o.arguments;
+  }
+  bool operator!=(const ToolCall& o) const noexcept { return !(*this == o); }
+#endif
 };
 
 struct Completion {
