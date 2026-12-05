@@ -850,6 +850,7 @@ struct Qwen4ExpGpuSession::StateImpl {
   std::vector<int> idx_k_pooled_valid_blocks;
   std::vector<float> last_logits;
   bool has_last_logits = false;
+  bool bypass_prefix_cache = false;
   std::size_t total_state_bytes = 0;
   std::vector<std::uint64_t> stage_state_bytes;
 
@@ -881,6 +882,7 @@ struct Qwen4ExpGpuBackend::Impl {
     std::vector<std::int64_t> ple_conv_ring_pos;
     std::vector<float> last_logits;
     bool has_last_logits = false;
+    bool is_root_prefix = false;
     std::size_t byte_size = 0;
 
     // Host buffers (when parked on host) OR device buffers (when parked in VRAM):
@@ -1202,6 +1204,7 @@ void Qwen4ExpGpuSession::reset() {
   ScopedCudaDevice dev_guard(owner_.impl_->stages[0]->device_id);
   state_->committed_tokens.clear();
   state_->has_last_logits = false;
+  state_->bypass_prefix_cache = false;
   state_->last_logits.clear();
   state_->thermal_active = false;
   state_->thermal_logical_len = 0;
@@ -5074,6 +5077,12 @@ GenerateStats Qwen4ExpGpuBackend::generate(std::span<const std::int32_t> prompt,
 
 GenerateStats Qwen4ExpGpuBackend::generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
                                            std::span<const std::int32_t> stop_ids,
+                                           const std::function<bool(std::span<const std::int32_t>)>& on_tokens) {
+  return generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, PrefillCallback{});
+}
+
+GenerateStats Qwen4ExpGpuBackend::generate(const Prompt& prompt, int max_new_tokens, const Sampling& sampling,
+                                           std::span<const std::int32_t> stop_ids,
                                            const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
                                            const PrefillCallback& on_prefill) {
   BackendRequest req;
@@ -5105,7 +5114,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
                                               : (static_cast<std::size_t>(cfg_ref.full_kv_out_dim()) * kv_elem_bytes);
   const std::size_t idx_row_bytes = static_cast<std::size_t>(cfg_ref.indexer_key_length) * kv_elem_bytes;
 
-  auto capture_session_to_park = [&](bool on_device) -> Impl::ParkedSessionData {
+  auto capture_session_to_park = [&](bool on_device, bool is_root_prefix) -> Impl::ParkedSessionData {
     Impl::ParkedSessionData entry;
     entry.identity = st.identity;
     entry.committed_tokens = st.committed_tokens;
@@ -5113,6 +5122,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     entry.ple_conv_ring_pos = st.ple_conv_ring_pos;
     entry.last_logits = st.last_logits;
     entry.has_last_logits = st.has_last_logits;
+    entry.is_root_prefix = is_root_prefix;
     entry.on_device = on_device;
     const std::size_t tip = st.committed_tokens.size();
     const std::size_t n_layers_cfg = static_cast<std::size_t>(cfg_ref.num_hidden_layers);
@@ -5187,15 +5197,31 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     return entry;
   };
 
-  auto insert_into_host_park = [&](Impl::ParkedSessionData&& entry) {
+  // Pick LRU eviction victim while protecting `protected_entry` and preferring non-root entries over root prefixes.
+  auto pick_evict_victim = [&](std::list<Impl::ParkedSessionData>& lru,
+                               const Impl::ParkedSessionData* protected_entry) {
+    auto fallback = lru.end();
+    for (auto rit = lru.rbegin(); rit != lru.rend(); ++rit) {
+      auto fwd = std::prev(rit.base());
+      if (&(*fwd) == protected_entry) continue;
+      if (!fwd->is_root_prefix) return fwd;
+      if (fallback == lru.end()) fallback = fwd;
+    }
+    return fallback;
+  };
+
+  auto insert_into_host_park = [&](Impl::ParkedSessionData&& entry, const Impl::ParkedSessionData* protected_entry) {
     if (impl_->park_host_budget == 0 || entry.byte_size > impl_->park_host_budget) return;
     entry.on_device = false;
     while (!impl_->host_park_lru.empty() &&
            impl_->cache_stats.host_used_bytes + entry.byte_size > impl_->park_host_budget) {
-      impl_->cache_stats.host_used_bytes -= impl_->host_park_lru.back().byte_size;
-      impl_->host_park_lru.pop_back();
+      auto vic_it = pick_evict_victim(impl_->host_park_lru, protected_entry);
+      if (vic_it == impl_->host_park_lru.end()) return;
+      impl_->cache_stats.host_used_bytes -= vic_it->byte_size;
+      impl_->host_park_lru.erase(vic_it);
       ++impl_->cache_stats.host_evictions;
     }
+    if (impl_->cache_stats.host_used_bytes + entry.byte_size > impl_->park_host_budget) return;
     impl_->cache_stats.host_used_bytes += entry.byte_size;
     impl_->cache_stats.host_peak_bytes =
         std::max(impl_->cache_stats.host_peak_bytes, impl_->cache_stats.host_used_bytes);
@@ -5204,53 +5230,106 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     impl_->cache_stats.host_entries = impl_->host_park_lru.size();
   };
 
-  auto park_active_session = [&]() {
-    if (!req.use_prefix_cache || st.committed_tokens.empty() || st.thermal_active) return;
+  auto has_vram_headroom = [&](const std::vector<std::size_t>& stage_need) -> bool {
+    std::unordered_map<int, std::size_t> dev_need;
+    for (std::size_t si = 0; si < impl_->stages.size() && si < stage_need.size(); ++si) {
+      if (stage_need[si] > 0) {
+        dev_need[impl_->stages[si]->device_id] += stage_need[si];
+      }
+    }
+    ScopedCudaDevice dev_guard(impl_->stages[0]->device_id);
+    for (const auto& [dev_id, need_bytes] : dev_need) {
+      if (cudaSetDevice(dev_id) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      std::size_t free_v = 0, total_v = 0;
+      if (cudaMemGetInfo(&free_v, &total_v) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      const std::size_t safety_margin = (total_v > (4ull << 30)) ? (256ull << 20) : (64ull << 20);
+      if (free_v <= safety_margin || (free_v - safety_margin) < need_bytes) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto park_active_session = [&](bool is_root_prefix, const Impl::ParkedSessionData* protected_entry) {
+    // Decide parkability from the active session's own bypass flag (never park a bypass_prefix_cache session,
+    // while still preserving an existing cacheable session when a bypassed request arrives).
+    if (!impl_->opts.prefix_cache || st.bypass_prefix_cache || st.committed_tokens.empty() || st.thermal_active) return;
     if (impl_->park_vram_budget == 0 && impl_->park_host_budget == 0) return;
 
     auto same_key = [&](const Impl::ParkedSessionData& e) {
       return e.identity.cache_namespace == st.identity.cache_namespace &&
+             e.identity.family_state_fingerprint == st.identity.family_state_fingerprint &&
+             e.identity.max_ctx == st.identity.max_ctx && e.identity.kv_format == st.identity.kv_format &&
              e.committed_tokens == st.committed_tokens;
     };
-    for (auto it = impl_->vram_park_lru.begin(); it != impl_->vram_park_lru.end();) {
+    // In-place metadata merge + MRU promotion when an identical key is already parked (avoids erasing a valid
+    // cached entry before budget/headroom checks and eliminates redundant D2D/D2H re-copies).
+    for (auto it = impl_->vram_park_lru.begin(); it != impl_->vram_park_lru.end(); ++it) {
       if (same_key(*it)) {
-        impl_->cache_stats.vram_used_bytes -= it->byte_size;
-        it = impl_->vram_park_lru.erase(it);
-      } else {
-        ++it;
+        it->is_root_prefix = it->is_root_prefix || is_root_prefix;
+        if (!it->has_last_logits && st.has_last_logits) {
+          it->last_logits = st.last_logits;
+          it->has_last_logits = true;
+        }
+        impl_->vram_park_lru.splice(impl_->vram_park_lru.begin(), impl_->vram_park_lru, it);
+        return;
       }
     }
-    impl_->cache_stats.vram_entries = impl_->vram_park_lru.size();
-    for (auto it = impl_->host_park_lru.begin(); it != impl_->host_park_lru.end();) {
+    for (auto it = impl_->host_park_lru.begin(); it != impl_->host_park_lru.end(); ++it) {
       if (same_key(*it)) {
-        impl_->cache_stats.host_used_bytes -= it->byte_size;
-        it = impl_->host_park_lru.erase(it);
-      } else {
-        ++it;
+        it->is_root_prefix = it->is_root_prefix || is_root_prefix;
+        if (!it->has_last_logits && st.has_last_logits) {
+          it->last_logits = st.last_logits;
+          it->has_last_logits = true;
+        }
+        impl_->host_park_lru.splice(impl_->host_park_lru.begin(), impl_->host_park_lru, it);
+        return;
       }
     }
-    impl_->cache_stats.host_entries = impl_->host_park_lru.size();
 
     const std::size_t tip = st.committed_tokens.size();
+    std::vector<std::size_t> stage_est(impl_->stages.size(), 0u);
     std::size_t est_bytes = 0;
-    for (int il = 0; il < cfg_ref.num_hidden_layers; ++il) est_bytes += st.ple_conv_states[il].bytes;
+    for (int il = 0; il < cfg_ref.num_hidden_layers; ++il) {
+      const std::size_t b = st.ple_conv_states[static_cast<std::size_t>(il)].bytes;
+      const std::size_t si = static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(il)]);
+      stage_est[si] += b;
+      est_bytes += b;
+    }
     for (const auto& vs : impl_->visit_schedule) {
+      const std::size_t si = static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)]);
+      std::size_t b = 0;
       if (cfg_ref.is_linear(vs.layer)) {
-        est_bytes += st.gdn_conv_states[vs.visit].bytes + st.gdn_recurrent_states[vs.visit].bytes;
+        b = st.gdn_conv_states[static_cast<std::size_t>(vs.visit)].bytes +
+            st.gdn_recurrent_states[static_cast<std::size_t>(vs.visit)].bytes;
       } else {
-        est_bytes += 2 * tip * kv_row_bytes + (cfg_ref.has_qsa(vs.layer) ? tip * idx_row_bytes : 0);
+        b = 2 * tip * kv_row_bytes + (cfg_ref.has_qsa(vs.layer) ? tip * idx_row_bytes : 0);
       }
+      stage_est[si] += b;
+      est_bytes += b;
     }
     if (impl_->park_vram_budget > 0 && est_bytes <= impl_->park_vram_budget) {
-      auto entry = capture_session_to_park(/*on_device=*/true);
+      bool can_fit_vram = true;
       while (!impl_->vram_park_lru.empty() &&
-             impl_->cache_stats.vram_used_bytes + entry.byte_size > impl_->park_vram_budget) {
-        auto victim = std::move(impl_->vram_park_lru.back());
-        impl_->vram_park_lru.pop_back();
+             (impl_->cache_stats.vram_used_bytes + est_bytes > impl_->park_vram_budget ||
+              !has_vram_headroom(stage_est))) {
+        auto vic_it = pick_evict_victim(impl_->vram_park_lru, protected_entry);
+        if (vic_it == impl_->vram_park_lru.end()) {
+          can_fit_vram = false;
+          break;
+        }
+        auto victim = std::move(*vic_it);
+        impl_->vram_park_lru.erase(vic_it);
         impl_->cache_stats.vram_used_bytes -= victim.byte_size;
+        impl_->cache_stats.vram_entries = impl_->vram_park_lru.size();
         ++impl_->cache_stats.vram_evictions;
         if (impl_->park_host_budget > 0 && victim.byte_size <= impl_->park_host_budget) {
-          // Demote evicted VRAM slot cleanly into host-RAM parking.
           Impl::ParkedSessionData h_victim;
           h_victim.identity = std::move(victim.identity);
           h_victim.committed_tokens = std::move(victim.committed_tokens);
@@ -5258,6 +5337,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
           h_victim.ple_conv_ring_pos = std::move(victim.ple_conv_ring_pos);
           h_victim.last_logits = std::move(victim.last_logits);
           h_victim.has_last_logits = victim.has_last_logits;
+          h_victim.is_root_prefix = victim.is_root_prefix;
           h_victim.byte_size = victim.byte_size;
           h_victim.on_device = false;
           h_victim.host_ple_conv.resize(victim.dev_ple_conv.size());
@@ -5292,18 +5372,24 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
           }
           impl_->sync_all_stages();
           ++impl_->cache_stats.host_demotions;
-          insert_into_host_park(std::move(h_victim));
+          insert_into_host_park(std::move(h_victim), protected_entry);
         }
       }
-      impl_->cache_stats.vram_used_bytes += entry.byte_size;
-      impl_->cache_stats.vram_peak_bytes =
-          std::max(impl_->cache_stats.vram_peak_bytes, impl_->cache_stats.vram_used_bytes);
-      impl_->cache_stats.d2d_park_bytes += entry.byte_size;
-      impl_->vram_park_lru.push_front(std::move(entry));
-      impl_->cache_stats.vram_entries = impl_->vram_park_lru.size();
-    } else if (impl_->park_host_budget > 0 && est_bytes <= impl_->park_host_budget) {
-      auto entry = capture_session_to_park(/*on_device=*/false);
-      insert_into_host_park(std::move(entry));
+      if (can_fit_vram && impl_->cache_stats.vram_used_bytes + est_bytes <= impl_->park_vram_budget &&
+          has_vram_headroom(stage_est)) {
+        auto entry = capture_session_to_park(/*on_device=*/true, is_root_prefix);
+        impl_->cache_stats.vram_used_bytes += entry.byte_size;
+        impl_->cache_stats.vram_peak_bytes =
+            std::max(impl_->cache_stats.vram_peak_bytes, impl_->cache_stats.vram_used_bytes);
+        impl_->cache_stats.d2d_park_bytes += entry.byte_size;
+        impl_->vram_park_lru.push_front(std::move(entry));
+        impl_->cache_stats.vram_entries = impl_->vram_park_lru.size();
+        return;
+      }
+    }
+    if (impl_->park_host_budget > 0 && est_bytes <= impl_->park_host_budget) {
+      auto entry = capture_session_to_park(/*on_device=*/false, is_root_prefix);
+      insert_into_host_park(std::move(entry), protected_entry);
     }
   };
 
@@ -5375,82 +5461,144 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     return std::equal(e.committed_tokens.begin(), e.committed_tokens.end(), ids.begin());
   };
 
-  std::size_t start = 0;
-  if (req.use_prefix_cache && st.identity.cache_namespace == req_id.cache_namespace &&
-      st.identity.family_state_fingerprint == req_id.family_state_fingerprint && !st.committed_tokens.empty() &&
-      st.committed_tokens.size() <= ids.size() &&
+  const bool active_matches =
+      req.use_prefix_cache && !st.bypass_prefix_cache && !st.thermal_active &&
+      st.identity.cache_namespace == req_id.cache_namespace &&
+      st.identity.family_state_fingerprint == req_id.family_state_fingerprint &&
+      st.identity.max_ctx == req_id.max_ctx && st.identity.kv_format == req_id.kv_format &&
+      !st.committed_tokens.empty() && st.committed_tokens.size() <= ids.size() &&
       (st.committed_tokens.size() < ids.size() || st.has_last_logits) &&
-      std::equal(st.committed_tokens.begin(), st.committed_tokens.end(), ids.begin())) {
-    const std::size_t tip = st.committed_tokens.size();
-    start = tip;
-    stats.reused_tokens = static_cast<int>(tip);
+      std::equal(st.committed_tokens.begin(), st.committed_tokens.end(), ids.begin());
+  const std::size_t len_active = active_matches ? st.committed_tokens.size() : 0;
+
+  auto best_v = impl_->vram_park_lru.end();
+  auto best_h = impl_->host_park_lru.end();
+  if (req.use_prefix_cache) {
+    for (auto it = impl_->vram_park_lru.begin(); it != impl_->vram_park_lru.end(); ++it) {
+      if (is_reusable_park(*it) &&
+          (best_v == impl_->vram_park_lru.end() || it->committed_tokens.size() > best_v->committed_tokens.size())) {
+        best_v = it;
+      }
+    }
+    for (auto it = impl_->host_park_lru.begin(); it != impl_->host_park_lru.end(); ++it) {
+      if (is_reusable_park(*it) &&
+          (best_h == impl_->host_park_lru.end() || it->committed_tokens.size() > best_h->committed_tokens.size())) {
+        best_h = it;
+      }
+    }
+  }
+  const std::size_t len_v = (best_v != impl_->vram_park_lru.end()) ? best_v->committed_tokens.size() : 0;
+  const std::size_t len_h = (best_h != impl_->host_park_lru.end()) ? best_h->committed_tokens.size() : 0;
+  const std::size_t len_park = std::max(len_v, len_h);
+
+  // RAII guard ensures a bypass_prefix_cache session is ALWAYS reset on exit (even on exception or early cancel)
+  // so private KV/GDN/PLE tensors are never left live for subsequent extend or park writes.
+  struct BypassResetGuard {
+    Qwen4ExpGpuSession* session = nullptr;
+    ~BypassResetGuard() {
+      if (session != nullptr) {
+        session->reset();
+      }
+    }
+  };
+  BypassResetGuard bypass_guard;
+
+  std::size_t start = 0;
+  if (len_active > 0 && len_active >= len_park) {
+    start = len_active;
+    stats.reused_tokens = static_cast<int>(start);
     stats.reuse = Reuse::Extend;
     stats.restored_bytes = 0;
     stats.restore_seconds = 0.0;
-  } else {
-    auto best_v = impl_->vram_park_lru.end();
-    auto best_h = impl_->host_park_lru.end();
-    if (req.use_prefix_cache) {
-      for (auto it = impl_->vram_park_lru.begin(); it != impl_->vram_park_lru.end(); ++it) {
-        if (is_reusable_park(*it) &&
-            (best_v == impl_->vram_park_lru.end() || it->committed_tokens.size() > best_v->committed_tokens.size())) {
-          best_v = it;
-        }
-      }
-      for (auto it = impl_->host_park_lru.begin(); it != impl_->host_park_lru.end(); ++it) {
-        if (is_reusable_park(*it) &&
-            (best_h == impl_->host_park_lru.end() || it->committed_tokens.size() > best_h->committed_tokens.size())) {
-          best_h = it;
-        }
-      }
-    }
-    const std::size_t len_v = (best_v != impl_->vram_park_lru.end()) ? best_v->committed_tokens.size() : 0;
-    const std::size_t len_h = (best_h != impl_->host_park_lru.end()) ? best_h->committed_tokens.size() : 0;
-    if (len_v > 0 || len_h > 0) {
-      const auto tr0 = std::chrono::steady_clock::now();
-      const bool take_v = (len_v >= len_h);
-      Impl::ParkedSessionData chosen;
-      if (take_v) {
-        chosen = std::move(*best_v);
-        impl_->vram_park_lru.erase(best_v);
-        impl_->cache_stats.vram_used_bytes -= chosen.byte_size;
-        impl_->cache_stats.vram_entries = impl_->vram_park_lru.size();
-      } else {
-        chosen = std::move(*best_h);
-        impl_->host_park_lru.erase(best_h);
-        impl_->cache_stats.host_used_bytes -= chosen.byte_size;
-        impl_->cache_stats.host_entries = impl_->host_park_lru.size();
-      }
-      park_active_session();
-      restore_session_from_park(chosen);
-      start = chosen.committed_tokens.size();
-      stats.reused_tokens = static_cast<int>(start);
-      stats.reuse = take_v ? Reuse::Parked : Reuse::HostParked;
-      stats.restored_bytes = chosen.byte_size;
-      stats.restore_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
+  } else if (len_park > 0) {
+    // Non-destructive parked restore: promote matched entry to MRU front and protect it while parking active session.
+    const auto tr0 = std::chrono::steady_clock::now();
+    const bool take_v = (len_v >= len_h);
+    const Impl::ParkedSessionData* matched = nullptr;
+    if (take_v) {
+      impl_->vram_park_lru.splice(impl_->vram_park_lru.begin(), impl_->vram_park_lru, best_v);
+      matched = &impl_->vram_park_lru.front();
     } else {
-      park_active_session();
-      sess.reset();
-      st.identity = req_id;
+      impl_->host_park_lru.splice(impl_->host_park_lru.begin(), impl_->host_park_lru, best_h);
+      matched = &impl_->host_park_lru.front();
+    }
+    park_active_session(/*is_root_prefix=*/false, /*protected_entry=*/matched);
+    restore_session_from_park(*matched);
+    start = matched->committed_tokens.size();
+    stats.reused_tokens = static_cast<int>(start);
+    stats.reuse = take_v ? Reuse::Parked : Reuse::HostParked;
+    stats.restored_bytes = matched->byte_size;
+    stats.restore_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
+  } else {
+    park_active_session(/*is_root_prefix=*/false, /*protected_entry=*/nullptr);
+    sess.reset();
+    st.identity = req_id;
+    st.bypass_prefix_cache = !req.use_prefix_cache;
+    if (!req.use_prefix_cache) {
+      bypass_guard.session = &sess;
     }
   }
 
   const auto tp0 = std::chrono::steady_clock::now();
   std::vector<float> logits;
+  const bool can_park_checkpoints = req.use_prefix_cache && !st.bypass_prefix_cache && !st.thermal_active &&
+                                    (impl_->park_vram_budget > 0 || impl_->park_host_budget > 0);
+  const int valid_root =
+      can_park_checkpoints ? ingine::model::validate_root_prefix_tokens(ids, {}, req.prompt.root_prefix_tokens) : 0;
+  const bool is_exact_root = (valid_root > 0 && static_cast<std::size_t>(valid_root) == ids.size());
   if (start == ids.size() && st.has_last_logits) {
     logits = st.last_logits;
+    if (can_park_checkpoints && is_exact_root) {
+      park_active_session(/*is_root_prefix=*/true, /*protected_entry=*/nullptr);
+    }
   } else {
     if (start == ids.size()) {
       sess.reset();
       st.identity = req_id;
+      st.bypass_prefix_cache = !req.use_prefix_cache;
       start = 0;
       stats.reused_tokens = 0;
       stats.reuse = Reuse::None;
     }
+
+    // Split prefill at validated interior boundaries so hybrid GDN+PLE+KV checkpoints exist for:
+    //   1) root_prefix_tokens (shared system+tools block, protected as is_root_prefix=true)
+    //   2) pre_think_prefix_tokens (pre-<think> dual-snapshot boundary for drop_thinking multi-turn reuse)
+    std::vector<std::pair<std::size_t, bool>> interior_stops;
+    if (can_park_checkpoints) {
+      if (valid_root > 0 && static_cast<std::size_t>(valid_root) > start &&
+          static_cast<std::size_t>(valid_root) < ids.size()) {
+        interior_stops.emplace_back(static_cast<std::size_t>(valid_root), true);
+      }
+      const int valid_pre_think =
+          ingine::model::validate_pre_think_prefix_tokens(ids, {}, req.prompt.pre_think_prefix_tokens);
+      if (valid_pre_think > 0 && static_cast<std::size_t>(valid_pre_think) > start &&
+          static_cast<std::size_t>(valid_pre_think) < ids.size()) {
+        if (interior_stops.empty() || interior_stops.front().first != static_cast<std::size_t>(valid_pre_think)) {
+          interior_stops.emplace_back(static_cast<std::size_t>(valid_pre_think), false);
+        }
+      }
+      std::sort(interior_stops.begin(), interior_stops.end(),
+                [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
+
+    std::size_t cursor = start;
+    for (const auto& [stop_pos, is_root] : interior_stops) {
+      if (stop_pos <= cursor) continue;
+      forward_chunk_gpu(sess, ids.subspan(cursor, stop_pos - cursor), /*compute_last_logits=*/false, nullptr);
+      park_active_session(is_root, /*protected_entry=*/nullptr);
+      cursor = stop_pos;
+    }
+
     const bool need_logits = (max_new_tokens > 0) || sampling.capture_first_logits;
-    forward_chunk_gpu(sess, ids.subspan(start), need_logits, need_logits ? &logits : nullptr);
+    forward_chunk_gpu(sess, ids.subspan(cursor), need_logits, need_logits ? &logits : nullptr);
     if (max_new_tokens <= 0) {
       impl_->sync_all_stages();
+    }
+    // Park end-of-prefill checkpoint before decode mutates committed_tokens, or when a max_new_tokens == 0
+    // warm-start prefills an exact root prefix (root_prefix_tokens == ids.size()).
+    if (can_park_checkpoints && (max_new_tokens > 0 || is_exact_root)) {
+      park_active_session(/*is_root_prefix=*/is_exact_root, /*protected_entry=*/nullptr);
     }
   }
   if (sampling.capture_first_logits) {
@@ -5777,6 +5925,7 @@ void register_qwen4exp_cuda_backend() {
           opts.prefill_chunk = rt.prefill_chunk > 0 ? std::min(rt.prefill_chunk, 512) : 128;
           opts.use_tc_prefill = true;
           opts.kv_bf16 = true;
+          opts.kv_q4 = rt.kv_q4;
           opts.disable_p2p = rt.disable_p2p;
           if (rt.loop_passes_explicit) {
             opts.loop_passes = rt.loop_passes;

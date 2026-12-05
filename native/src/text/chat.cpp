@@ -693,6 +693,27 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         break;
       }
     }
+  } else if (data_->kind == ChatFormatKind::Qwen3_5 && data_->im_start >= 0 && data_->im_end >= 0) {
+    // Scan all consecutive leading <|im_start|>system\n...<|im_end|>\n blocks strictly before the first
+    // non-system turn. Qwen4 emits an effort/tools system block followed by the caller system block;
+    // Qwen3.5/3.8 emit a single leading system block. Stopping before the first non-system <|im_start|>
+    // covers both while never absorbing user turns or mid-conversation system messages.
+    std::size_t pos = 0;
+    while (pos < prompt.ids.size() && prompt.ids[pos] == data_->im_start) {
+      std::size_t end = pos + 1;
+      while (end < prompt.ids.size() && prompt.ids[end] != data_->im_end && prompt.ids[end] != data_->im_start) {
+        ++end;
+      }
+      if (end >= prompt.ids.size() || prompt.ids[end] != data_->im_end) break;
+      const std::size_t hdr_n = std::min<std::size_t>(7, end - (pos + 1));
+      const std::string hdr =
+          data_->tokenizer.decode_lossy(std::span<const int32_t>(prompt.ids.data() + pos + 1, hdr_n));
+      const bool is_sys = (hdr == "system") || (hdr.rfind("system\n", 0) == 0) || (hdr.rfind("system\r", 0) == 0);
+      if (!is_sys) break;
+      pos = end + 1;
+      while (pos < prompt.ids.size() && prompt.ids[pos] != data_->im_start) ++pos;
+      root_end = pos;
+    }
   } else if (data_->kind == ChatFormatKind::DeepSeekV4 && data_->ds_system >= 0) {
     std::size_t pos = 0;
     if (pos < prompt.ids.size() && prompt.ids[pos] == data_->ds_bos) ++pos;
@@ -743,17 +764,9 @@ RenderedPrompt ChatFormat::render_system_prefix(std::string_view system_prompt, 
       }
     }
   } else if (data_->kind == ChatFormatKind::Qwen3_5) {
-    // Capture the leading <|im_start|>system\n...<|im_end|>\n block strictly before the user turn's <|im_start|>.
-    if (!full.ids.empty() && full.ids[0] == data_->im_start) {
-      std::size_t pos = 1;
-      while (pos < full.ids.size() && full.ids[pos] != data_->im_end) ++pos;
-      if (pos < full.ids.size() && full.ids[pos] == data_->im_end) {
-        ++pos;
-        while (pos < full.ids.size() && full.ids[pos] != data_->im_start) ++pos;
-        if (pos < full.ids.size() && full.ids[pos] == data_->im_start) {
-          prefix_end = pos;
-        }
-      }
+    // Capture all leading <|im_start|>system\n...<|im_end|>\n blocks strictly before the user turn's <|im_start|>.
+    if (full.root_prefix_tokens > 0 && static_cast<std::size_t>(full.root_prefix_tokens) < full.ids.size()) {
+      prefix_end = static_cast<std::size_t>(full.root_prefix_tokens);
     }
   } else if (data_->kind == ChatFormatKind::DeepSeekV4 && data_->ds_system >= 0) {
     std::size_t pos = 0;
