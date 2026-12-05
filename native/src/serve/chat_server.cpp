@@ -192,6 +192,26 @@ Json qsa_decode_stats_json(const QsaDecodeStats& qs) {
               {"widen_dense_fallbacks", qs.widen_dense_fallbacks}};
 }
 
+Json ple_overlay_status_json(const model::PleOverlayStatus& st) {
+  return Json{{"supported", st.supported},
+              {"active", st.active},
+              {"entry_count", st.entry_count},
+              {"overlay_bytes", st.overlay_bytes},
+              {"serialized_bytes", st.serialized_bytes},
+              {"overlay_hits", st.overlay_hits},
+              {"base_ple_edits", st.base_ple_edits},
+              {"ple_cache_hits", st.ple_cache_hits},
+              {"ple_cache_misses", st.ple_cache_misses},
+              {"ple_cache_evictions", st.ple_cache_evictions},
+              {"ple_cache_bytes", st.ple_cache_bytes},
+              {"ple_cache_slots", st.ple_cache_slots},
+              {"ple_mmap_bytes", st.ple_mmap_bytes},
+              {"ple_table_rows", st.ple_table_rows},
+              {"ple_head_dim", st.ple_head_dim},
+              {"ple_n_heads", st.ple_n_heads},
+              {"prefix_cache_invalidations", st.prefix_cache_invalidations}};
+}
+
 void set_qsa_widen_headers(httplib::Response& res, const QsaWidenAuditTrace& tr) {
   res.set_header("X-Ingine-Qsa-Widen-Attempts", std::to_string(tr.attempts));
   res.set_header("X-Ingine-Qsa-Widen-Fires", std::to_string(tr.widen_fires));
@@ -293,6 +313,7 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       is_encoder_only_(generator.is_encoder_only()),
       supports_embeddings_(generator.supports_embeddings()),
       supports_qsa_widen_(generator.supports_qsa_widen()),
+      supports_ple_overlay_(generator.supports_ple_overlay()),
       embedding_dim_(generator.embedding_dim()),
       tap_embedding_dim_(generator.tap_embedding_dim()),
       num_tap_layers_(generator.num_tap_layers()),
@@ -378,6 +399,7 @@ void ChatServer::register_routes() {
   });
   server_.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_get(req, res); });
   server_.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_post(req, res); });
+  server_.Delete(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) { handle_delete(req, res); });
 }
 
 Json ChatServer::supported_kv_cache_modes_json() const {
@@ -413,6 +435,7 @@ Json ChatServer::model_card() const {
             {"supports_structured_output", supports_logit_masker_},
             {"supports_embeddings", supports_embeddings_},
             {"supports_qsa_widen", supports_qsa_widen_},
+            {"supports_ple_overlay", supports_ple_overlay_},
             {"embedding_dim", embedding_dim_},
             {"num_tap_layers", num_tap_layers_},
             {"platos_key_loaded", has_platos_key_},
@@ -531,6 +554,7 @@ Json ChatServer::live_stats() {
                            {"output_tokens", live_output_tokens_}}}};
   const QsaDecodeStats qs = generator_.qsa_decode_stats();
   if (qs.enabled) out["qsa_stats"] = qsa_decode_stats_json(qs);
+  if (supports_ple_overlay_) out["ple_overlay"] = ple_overlay_status_json(generator_.ple_overlay_status());
   return out;
 }
 
@@ -559,6 +583,7 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                 {"supports_structured_output", supports_logit_masker_},
                 {"supports_embeddings", supports_embeddings_},
                 {"supports_qsa_widen", supports_qsa_widen_},
+                {"supports_ple_overlay", supports_ple_overlay_},
                 {"embedding_dim", embedding_dim_},
                 {"num_tap_layers", num_tap_layers_},
                 {"platos_key_loaded", has_platos_key_},
@@ -620,6 +645,7 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                                 {"configured_tiers", std::move(auto_scale_tiers)}};
     const QsaDecodeStats qs = generator_.qsa_decode_stats();
     if (qs.enabled) health["qsa_stats"] = qsa_decode_stats_json(qs);
+    if (supports_ple_overlay_) health["ple_overlay"] = ple_overlay_status_json(generator_.ple_overlay_status());
     send_json(res, 200, health);
   } else if (path == "/stats") {
     send_json(res, 200, live_stats());
@@ -639,8 +665,34 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     send_json(res, 200, model_card());
   } else if (path == "/v1/personas") {
     send_json(res, 200, personas_list());
+  } else if (path == "/v1/ple-overlay") {
+    if (!supports_ple_overlay_) {
+      send_error(res, 400, "ple_overlay is not supported by this model backend");
+      return;
+    }
+    send_json(res, 200, ple_overlay_status_json(generator_.ple_overlay_status()));
   } else {
     send_error(res, 404, "no route for GET " + path);
+  }
+}
+
+void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& res) {
+  const std::string path = route_path(req);
+  if (path != "/v1/ple-overlay") {
+    send_error(res, 404, "no route for DELETE " + path);
+    return;
+  }
+  if (!supports_ple_overlay_) {
+    send_error(res, 400, "ple_overlay is not supported by this model backend");
+    return;
+  }
+  try {
+    const model::PleOverlayStatus st = generator_.clear_ple_overlay();
+    send_json(res, 200, ple_overlay_status_json(st));
+  } catch (const std::invalid_argument& e) {
+    send_error(res, 400, e.what());
+  } catch (const std::exception& e) {
+    send_error(res, 500, e.what());
   }
 }
 
@@ -650,7 +702,8 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   const bool is_embeddings = (path == "/v1/embeddings");
   const bool is_anthropic = (path == "/v1/messages");
   const bool is_anthropic_count = (path == "/v1/messages/count_tokens");
-  if (!is_openai && !is_embeddings && !is_anthropic && !is_anthropic_count) {
+  const bool is_ple_overlay = (path == "/v1/ple-overlay");
+  if (!is_openai && !is_embeddings && !is_anthropic && !is_anthropic_count && !is_ple_overlay) {
     send_error(res, 404, "no route for POST " + path);
     return;
   }
@@ -661,6 +714,55 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   if (!req.has_header("Content-Length")) {
     res.set_header("Connection", "close");
     fail_post(411, "Content-Length required");
+    return;
+  }
+  if (is_ple_overlay) {
+    if (!supports_ple_overlay_) {
+      send_error(res, 400, "ple_overlay is not supported by this model backend");
+      return;
+    }
+    try {
+      Json body = Json::parse(req.body);
+      if (!body.is_object()) {
+        send_error(res, 400, "request body must be a JSON object");
+        return;
+      }
+      if (auto eit = body.find("edits"); eit != body.end() && eit->is_array()) {
+        for (Json& ed : *eit) {
+          if (!ed.is_object()) continue;
+          auto resolve_text = [&](const char* text_key, const char* tok_key) {
+            auto tit = ed.find(text_key);
+            if (tit == ed.end()) return;
+            if (ed.contains(tok_key)) {
+              throw std::invalid_argument(std::string("edit cannot specify both '") + text_key + "' and '" + tok_key +
+                                          "'");
+            }
+            if (!tit->is_string() || tit->get_ref<const std::string&>().empty()) {
+              throw std::invalid_argument(std::string("'") + text_key + "' must be a non-empty string");
+            }
+            const std::vector<int32_t> ids = fmt_.tokenizer().encode(tit->get_ref<const std::string&>(), false);
+            if (ids.size() < 2u) {
+              throw std::invalid_argument(std::string("'") + text_key +
+                                          "' must tokenize to at least 2 tokens for n-gram PLE patching");
+            }
+            ed[tok_key] = ids;
+            ed.erase(text_key);
+          };
+          resolve_text("target_text", "target_tokens");
+          resolve_text("donor_text", "donor_tokens");
+        }
+      }
+      const model::PleOverlayStatus st = generator_.install_ple_overlay_json(body.dump());
+      send_json(res, 200, ple_overlay_status_json(st));
+    } catch (const Json::exception& e) {
+      send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+    } catch (const std::invalid_argument& e) {
+      send_error(res, 400, e.what());
+    } catch (const std::out_of_range& e) {
+      send_error(res, 400, e.what());
+    } catch (const std::exception& e) {
+      send_error(res, 500, e.what());
+    }
     return;
   }
   if (is_embeddings) {
@@ -999,6 +1101,12 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
     if (const auto wtr = x->job->qsa_widen_trace(); wtr.has_value()) {
       resp["qsa_widen_trace"] = qsa_widen_trace_json(*wtr);
       set_qsa_widen_headers(res, *wtr);
+    }
+    if (x->req.return_first_logits_b64 && x->prefill_stats && !x->prefill_stats->first_step_logits.empty()) {
+      const auto& fl = x->prefill_stats->first_step_logits;
+      resp["first_step_logits_dim"] = fl.size();
+      resp["first_step_logits_f32_b64"] = encode_embedding_base64(fl);
+      resp["first_step_logits_sha256"] = persona::sha256_hex(fl.data(), fl.size() * sizeof(float));
     }
     res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
     if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
@@ -1657,6 +1765,12 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     if (const auto wtr = x->job->qsa_widen_trace(); wtr.has_value()) {
       resp["qsa_widen_trace"] = qsa_widen_trace_json(*wtr);
       set_qsa_widen_headers(res, *wtr);
+    }
+    if (x->req.return_first_logits_b64 && x->prefill_stats && !x->prefill_stats->first_step_logits.empty()) {
+      const auto& fl = x->prefill_stats->first_step_logits;
+      resp["first_step_logits_dim"] = fl.size();
+      resp["first_step_logits_f32_b64"] = encode_embedding_base64(fl);
+      resp["first_step_logits_sha256"] = persona::sha256_hex(fl.data(), fl.size() * sizeof(float));
     }
     res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
     if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
