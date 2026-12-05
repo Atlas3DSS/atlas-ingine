@@ -181,3 +181,15 @@ Modifications by Atlas3DSS:
     attributed to SGLang Paged Experts (Jan Schalkamp, Xiaoyu Zhang & SGLang
     Team, Dec 2, 2026; https://www.lmsys.org/blog/2026-12-02-paged-experts/ and
     https://github.com/sgl-project/sglang/pull/51279, Apache License 2.0).
+- Channel-scoped reasoning stop-token handling and fail-closed `forbid_thinking`
+  (`native/include/ingine/stop_channel.h`, `native/src/text/chat.{h,cpp}`,
+  `native/src/glm5/glm5_chat.{h,cpp}`, `native/src/serve/{openai,chat_server}.*`,
+  `native/src/engine/scheduler.{h,cpp}`, `qwen38_dense_gpu.cu`, `qwen4exp_gpu.cu`):
+  * Channel-scoped stop-token filtering inside open `<think>...</think>` traces
+    adapted from satellitedown/cinference (commit 01603a61,
+    https://github.com/satellitedown/cinference, Apache License 2.0,
+    Copyright 2026 satellitedown).
+  * Request-local fail-closed `forbid_thinking` guard adapted from
+    satellitedown/inkling-2-mini-abliterated-ingine (commit 88ef6959,
+    https://github.com/satellitedown/inkling-2-mini-abliterated-ingine,
+    Apache License 2.0, Copyright 2026 satellitedown).

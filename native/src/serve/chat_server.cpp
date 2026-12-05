@@ -112,12 +112,13 @@ void pump(Exchange& x, const std::function<bool()>& gone, const std::function<vo
       if (x.parser.finished()) x.job->cancel();  // stop string / stop token: nothing more to generate
     }
     if (batch.failure) x.failure = std::move(batch.failure);
+    if (x.parser.error() && !x.failure) x.failure = x.parser.error();
     if (x.parser.finished() || batch.end) {
       std::vector<text::Delta> d = x.parser.finish();
       deltas.insert(deltas.end(), std::make_move_iterator(d.begin()), std::make_move_iterator(d.end()));
     }
     if (!deltas.empty()) emit(deltas);
-    if (x.parser.finish_reason()) break;
+    if (x.parser.finish_reason() || x.parser.error()) break;
   }
 }
 
@@ -243,19 +244,20 @@ void set_qsa_widen_headers(httplib::Response& res, const QsaWidenAuditTrace& tr)
 }
 
 engine::QsaWidenJobConfig make_qsa_widen_job_config(const QsaWidenRequestConfig& cfg, const text::ChatFormat& fmt,
-                                                    std::vector<int32_t> prefill_ids, std::vector<std::string> stop) {
+                                                    std::vector<int32_t> prefill_ids, std::vector<std::string> stop,
+                                                    bool forbid_thinking = false) {
   engine::QsaWidenJobConfig jcfg;
   jcfg.is_verifiable = cfg.verifiable;
   jcfg.schedule_override = cfg.schedule_override;
-  jcfg.detokenize_fn = [&fmt, p_ids = std::move(prefill_ids), stops = std::move(stop)](
+  jcfg.detokenize_fn = [&fmt, p_ids = std::move(prefill_ids), stops = std::move(stop), forbid_thinking](
                            std::span<const std::int32_t> tokens) -> std::string {
-    text::StreamParser sp = fmt.parser(p_ids, stops);
+    text::StreamParser sp = fmt.parser(p_ids, stops, {}, forbid_thinking);
     for (std::int32_t tok : tokens) {
       if (sp.finished()) break;
       (void)sp.feed(tok);
     }
     (void)sp.finish();
-    return sp.result().content;
+    return sp.error().has_value() ? std::string{} : sp.result().content;
   };
   const QsaWidenVerifierMode mode = cfg.verifier_mode;
   const std::string expected = cfg.expected;
@@ -354,7 +356,7 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       personas_(std::move(options.personas)),
       cache_namespace_header_(std::move(options.cache_namespace_header)),
       created_(std::time(nullptr)),
-      scheduler_(generator, fmt.stop_ids(), options.max_queue),
+      scheduler_(generator, fmt.stop_ids(), options.max_queue, fmt.stop_channel_config()),
       tandem_(std::move(options.tandem)),
       auto_scale_(std::move(options.auto_scale)) {
   validate_auto_scale_options(auto_scale_);
@@ -371,8 +373,9 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
         tandem_.deep_max_model_len > 0 ? tandem_.deep_max_model_len : tandem_.deep_generator->max_model_len();
     deep_supports_images_ = tandem_.deep_generator->supports_images();
     deep_supports_logit_masker_ = tandem_.deep_generator->supports_logit_masker();
-    deep_scheduler_ =
-        std::make_unique<engine::Scheduler>(*tandem_.deep_generator, tandem_.deep_fmt->stop_ids(), options.max_queue);
+    deep_scheduler_ = std::make_unique<engine::Scheduler>(
+        *tandem_.deep_generator, tandem_.deep_fmt->stop_ids(), options.max_queue,
+        tandem_.deep_fmt->stop_channel_config());
   }
   if (platos_key_) {
     platos_key_->validate_binding(model_id_, model_family_, embedding_dim_, num_tap_layers_, tap_embedding_dim_);
@@ -1126,7 +1129,8 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
   }
   std::optional<engine::QsaWidenJobConfig> widen_job_cfg;
   if (request.qsa_widen.has_value()) {
-    widen_job_cfg = make_qsa_widen_job_config(*request.qsa_widen, fmt_, request.prefill_ids, request.stop);
+    widen_job_cfg = make_qsa_widen_job_config(*request.qsa_widen, fmt_, request.prefill_ids, request.stop,
+                                              request.forbid_thinking);
   }
   auto job = std::make_shared<engine::Job>(request.prompt_ids, request.max_new_tokens, request.sampling,
                                            std::move(request.images), request.root_prefix_tokens,
@@ -1137,7 +1141,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
     send_error(res, 503, "server busy: request queue is full");
     return;
   }
-  text::StreamParser parser = fmt_.parser(request.prefill_ids, request.stop);
+  text::StreamParser parser = fmt_.parser(request.prefill_ids, request.stop, {}, request.forbid_thinking);
   auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), std::move(request));
   live_begin(x->job->id, int(x->job->prompt_ids.size()), x->req.max_new_tokens);
 
@@ -1429,12 +1433,13 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
           if (parser.finished()) job->cancel();
         }
         if (batch.failure) failure = std::move(batch.failure);
+        if (parser.error() && !failure) failure = parser.error();
         if (parser.finished() || batch.end || stopped_early) {
           std::vector<text::Delta> tail = parser.finish();
           deltas.insert(deltas.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
         }
         if (!deltas.empty() && on_batch) on_batch(deltas);
-        if (stopped_early || parser.finish_reason()) break;
+        if (stopped_early || parser.finish_reason() || parser.error()) break;
       }
       return stopped_early;
     };
@@ -1461,7 +1466,7 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
           st.deep_job = djob;
         }
       }
-      text::StreamParser dparser = tandem_.deep_fmt->parser(dreq.prefill_ids, dreq.stop);
+      text::StreamParser dparser = tandem_.deep_fmt->parser(dreq.prefill_ids, dreq.stop, {}, dreq.forbid_thinking);
       std::optional<Clock::time_point> t_first_deep;
       std::optional<std::string> deep_fail;
       const auto t_deep0 = Clock::now();
@@ -1505,7 +1510,8 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
 
     try {
       if (st.plan.action == TandemAction::FastDirect) {
-        text::StreamParser fparser = fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop);
+        text::StreamParser fparser =
+            fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop, {}, st.fast_req.forbid_thinking);
         std::optional<Clock::time_point> t_first;
         pump_job_full(st.fast_job, fparser, t_first, out.failure, emit_deltas);
         const auto fpst = st.fast_job->wait_prefill_stats();
@@ -1525,7 +1531,8 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
       } else if (st.plan.action == TandemAction::DeepDirect) {
         run_deep_phase("", st.plan.thinking_requested, st.fast_req.max_new_tokens, std::nullopt);
       } else if (st.plan.action == TandemAction::PrefixHandoff) {
-        text::StreamParser fparser = fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop);
+        text::StreamParser fparser =
+            fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop, {}, st.fast_req.forbid_thinking);
         std::optional<Clock::time_point> t_first;
         std::optional<std::string> fast_fail;
         std::string fast_content, fast_reasoning;
@@ -1566,8 +1573,8 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
         out.content = fres.content;
         out.tool_calls = fres.tool_calls;
 
-        if (fast_fail && out.content.empty() && out.reasoning_content.empty()) {
-          // Fast errored before emitting anything: fall back cleanly to Deep.
+        if (fast_fail && !fparser.error() && out.content.empty() && out.reasoning_content.empty()) {
+          // Fast errored before emitting anything (non-protocol failure): fall back cleanly to Deep.
           out.telemetry.route = "deep_fallback";
           run_deep_phase("", st.plan.thinking_requested, st.fast_req.max_new_tokens, Clock::now());
         } else if (fast_fail) {
@@ -1594,7 +1601,8 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
         }
       } else {
         // TandemAction::VerifyEscalate: buffer Fast completion -> deterministic verifier -> commit OR escalate to Deep.
-        text::StreamParser fparser = fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop);
+        text::StreamParser fparser =
+            fmt_.parser(st.fast_req.prefill_ids, st.fast_req.stop, {}, st.fast_req.forbid_thinking);
         std::optional<Clock::time_point> t_first;
         std::optional<std::string> fast_fail;
         pump_job_full(st.fast_job, fparser, t_first, fast_fail, {});
@@ -1604,6 +1612,9 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
         if (t_first) out.telemetry.fast_ttft_ms = seconds(*t_first - st.fast_job->t_submit) * 1e3;
 
         const text::Completion fres = fparser.result();
+        if (fparser.error()) {
+          out.failure = std::move(fast_fail);
+        } else {
         const std::string fail_reason =
             fast_fail ? ("fast_error:" + *fast_fail) : verify_fast_completion_for_escalation(st.body, fres);
         if (fail_reason.empty()) {
@@ -1629,6 +1640,7 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
           out.telemetry.escalated = true;
           out.telemetry.escalation_reason = fail_reason;
           run_deep_phase("", st.plan.thinking_requested, st.fast_req.max_new_tokens, Clock::now());
+        }
         }
       }
     } catch (const ClientDisconnected&) {
@@ -1822,7 +1834,8 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
   }
   std::optional<engine::QsaWidenJobConfig> widen_job_cfg;
   if (request.qsa_widen.has_value()) {
-    widen_job_cfg = make_qsa_widen_job_config(*request.qsa_widen, fmt_, request.prefill_ids, request.stop);
+    widen_job_cfg = make_qsa_widen_job_config(*request.qsa_widen, fmt_, request.prefill_ids, request.stop,
+                                              request.forbid_thinking);
   }
   auto job = std::make_shared<engine::Job>(request.prompt_ids, request.max_new_tokens, request.sampling,
                                            std::move(request.images), request.root_prefix_tokens,
@@ -1833,7 +1846,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     send_anthropic_error(res, 503, "server busy: request queue is full");
     return;
   }
-  text::StreamParser parser = fmt_.parser(request.prefill_ids, request.stop);
+  text::StreamParser parser = fmt_.parser(request.prefill_ids, request.stop, {}, request.forbid_thinking);
   auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), std::move(request));
   const std::string msg_id = "msg_" + x->job->id;
 

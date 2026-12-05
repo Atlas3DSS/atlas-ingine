@@ -82,8 +82,49 @@ int main() {
     counter = 0;
     const Completion np = fmt.parse(tokens, prefill, stop, [&counter] { return "call_" + std::to_string(counter++); });
     c.expect(np.content == r.content && np.reasoning_content == r.reasoning_content && np.tool_calls == r.tool_calls &&
-                 np.finish_reason == r.finish_reason,
+                 np.finish_reason == r.finish_reason && !np.error.has_value(),
              note + ": parse() agrees with the stream");
+  }
+
+  // Request-local forbidden thinking channel (adapted from satellitedown/inkling-2-mini-abliterated-ingine @ 88ef6959):
+  // entering <|content_thinking|> under forbid_thinking=true must fail closed immediately without emitting
+  // reasoning_content or subsequent text blocks.
+  {
+    const auto prefill = fmt.no_thinking_prefill();
+    const auto tokens = fmt.tokenizer().encode(
+        "{\"a\":1}<|end_message|><|message_model|><|content_thinking|>second thoughts<|end_message|>"
+        "<|message_model|><|content_text|>{\"a\":2}<|end_message|><|content_model_end_sampling|>",
+        true);
+    StreamParser p = fmt.parser(prefill, {}, {}, true);
+    std::string streamed_content, streamed_reasoning;
+    int fed = 0;
+    for (int32_t tok : tokens) {
+      if (p.finished()) break;
+      ++fed;
+      for (const Delta& d : p.feed(tok)) {
+        streamed_content += d.content;
+        streamed_reasoning += d.reasoning_content;
+      }
+    }
+    const auto fin = p.finish();
+    c.expect(fin.empty(), "forbid_thinking: finish() emits no trailing deltas");
+    c.expect(p.finished(), "forbid_thinking: finished immediately on thinking token");
+    c.expect(p.error().has_value(), "forbid_thinking: error() is populated");
+    c.expect(!p.finish_reason().has_value(), "forbid_thinking: finish_reason is unset on error");
+    c.expect(fed < static_cast<int>(tokens.size()), "forbid_thinking: stopped before second text block");
+    c.expect(streamed_content == "{\"a\":1}", "forbid_thinking: only pre-violation text streamed");
+    c.expect(streamed_reasoning.empty(), "forbid_thinking: zero reasoning deltas streamed");
+    const Completion r = p.result();
+    const Completion np = fmt.parse(tokens, prefill, {}, {}, true);
+    c.expect(np.content == r.content && np.reasoning_content.empty() && !np.finish_reason.has_value() &&
+                 np.error == r.error,
+             "forbid_thinking: parse() agrees with streaming");
+
+    // Counter-test: with forbid_thinking=false, the same token stream parses normally.
+    const Completion allowed = fmt.parse(tokens, prefill, {}, {}, false);
+    c.expect(!allowed.error.has_value() && allowed.finish_reason == "stop", "forbid_thinking=false: normal stop");
+    c.expect(allowed.reasoning_content == "second thoughts", "forbid_thinking=false: reasoning preserved");
+    c.expect(allowed.content == "{\"a\":1}{\"a\":2}", "forbid_thinking=false: existing concatenation preserved");
   }
   return c.finish("text_stream");
 }

@@ -142,7 +142,8 @@ struct SchedulerStats {
 
 class Scheduler {
  public:
-  Scheduler(model::Generator& generator, std::vector<int32_t> stop_ids, int max_queue);
+  Scheduler(model::Generator& generator, std::vector<int32_t> stop_ids, int max_queue,
+            model::StopChannelConfig stop_channel = {});
   ~Scheduler();
   Scheduler(const Scheduler&) = delete;
   Scheduler& operator=(const Scheduler&) = delete;
@@ -168,6 +169,7 @@ class Scheduler {
   model::Generator& generator_;
   const std::vector<int32_t> stop_list_;
   const std::unordered_set<int32_t> stop_ids_;
+  const model::StopChannelConfig stop_channel_;
   const int max_queue_;
   const int max_batch_;
   mutable std::mutex mutex_;

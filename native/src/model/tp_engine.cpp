@@ -2511,10 +2511,12 @@ class TpSpecGenerator final : public Generator {
   void generate_plain(std::int32_t tok, int max_new_tokens, const Sampling& sampling, head::SamplerRng& rng,
                       std::span<const std::int32_t> stop_ids,
                       const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats) {
+    StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(tokens_in_state_);
     int P = int(tokens_in_state_.size());
     for (int emitted = 1; emitted <= max_new_tokens; ++emitted) {
       stats.generated_tokens = emitted;
-      const bool stop = std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+      const bool stop = stop_tracker.should_stop(tok, stop_ids);
       const bool go = on_tokens(std::span<const std::int32_t>(&tok, 1));
       if (stop || emitted == max_new_tokens || !go) break;
       run_decode_step(&tok, 1, P, false);
@@ -2535,6 +2537,9 @@ class TpSpecGenerator final : public Generator {
     const Drafter::AcceptScratch& scratch = drafter_->accept_scratch();
     const Widths widths{3, {2, 4, 8}};
 
+    StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(tokens_in_state_);
+
     int P = int(tokens_in_state_.size());
     int emitted = 0, rounds = 0, accepted_tot = 0;
     std::vector<std::int32_t> out{token};
@@ -2550,7 +2555,7 @@ class TpSpecGenerator final : public Generator {
       while (k < out.size()) {
         const std::int32_t t = out[k++];
         ++emitted;
-        if (std::find(stop_ids.begin(), stop_ids.end(), t) != stop_ids.end() || emitted == max_new_tokens) {
+        if (stop_tracker.should_stop(t, stop_ids) || emitted == max_new_tokens) {
           done = true;
           break;
         }

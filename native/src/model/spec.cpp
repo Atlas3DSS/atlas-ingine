@@ -198,6 +198,9 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
     CUDA_CHECK(cudaEventCreate(&events.back().e[i]));
     CUDA_CHECK(cudaEventRecord(events.back().e[i], stream));
   };
+  StopChannelTracker stop_tracker(sampling.stop_channel);
+  stop_tracker.prime(tokens_in_state);
+
   // the first draft; later ones are enqueued by the previous round (they leave the target state alone, so
   // the last one is wasted when the generation ends) and run while the host emits
   drafter_.draft(token, P, sampling.temperature);
@@ -210,7 +213,7 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
     while (k < out.size()) {
       const std::int32_t tok = out[k++];
       ++emitted;
-      if (std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end() || emitted == max_new_tokens) {
+      if (stop_tracker.should_stop(tok, stop_ids) || emitted == max_new_tokens) {
         done = true;
         break;
       }

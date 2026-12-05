@@ -280,7 +280,8 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   }
   if (on_prefill) on_prefill(stats);
 
-  const std::unordered_set<int32_t> stops(stop_ids.begin(), stop_ids.end());
+  model::StopChannelTracker stop_tracker(sampling.stop_channel);
+  stop_tracker.prime(prompt);
   const size_t limit = size_t(std::max(max_new_tokens, 0));
   bool cancelled = false;
   int yielded = 0;
@@ -357,7 +358,7 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
         calls_[index].yielded = ++yielded;
       }
       const bool more = on_tokens(std::span<const int32_t>(&chosen, 1));
-      if (stops.contains(chosen)) break;
+      if (stop_tracker.should_stop(chosen, stop_ids)) break;
       if (!more) {
         cancelled = int(step) + 1 < max_new_tokens;
         break;
@@ -372,7 +373,7 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
         calls_[index].yielded = ++yielded;
       }
       const bool more = on_tokens(std::span<const int32_t>(&out[i], 1));
-      if (stops.contains(out[i])) break;
+      if (stop_tracker.should_stop(out[i], stop_ids)) break;
       if (!more) {
         // Stop ids and max_new_tokens are handled here as well, so a refusal otherwise means cancellation.
         cancelled = int(i) + 1 < max_new_tokens;
@@ -602,6 +603,8 @@ QsaWidenAuditTrace FakeGenerator::generate_with_qsa_widen(
                                         ? tokenizer_.encode(std::get<std::string>(reply), /*special=*/true)
                                         : std::get<std::vector<std::int32_t>>(std::move(reply));
     std::vector<std::int32_t> emitted;
+    model::StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(full_prompt.ids);
     const int limit = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));
     emitted.reserve(std::size_t(limit));
     for (int i = 0; i < limit; ++i) {
@@ -609,7 +612,7 @@ QsaWidenAuditTrace FakeGenerator::generate_with_qsa_widen(
       const std::int32_t tok =
           sampling.forced.empty() ? raw[std::size_t(i)] : sampling.forced[std::size_t(i)];
       emitted.push_back(tok);
-      if (std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end()) break;
+      if (stop_tracker.should_stop(tok, stop_ids)) break;
     }
     last_tokens = emitted;
     QsaWidenAttemptResult out;

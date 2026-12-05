@@ -102,10 +102,12 @@ bool is_valid_json_token(std::string_view raw, Json& parsed_out) {
 }  // namespace
 
 Glm5StreamParser::Glm5StreamParser(std::shared_ptr<const Glm5FormatData> fmt, std::vector<std::string> stop,
-                                   std::function<std::string()> id_factory, bool initially_thinking)
+                                   std::function<std::string()> id_factory, bool initially_thinking,
+                                   bool forbid_thinking)
     : fmt_(std::move(fmt)),
       new_id_(id_factory ? std::move(id_factory) : std::function<std::string()>(random_call_id)),
-      mode_(initially_thinking ? Mode::Thinking : Mode::Outside) {
+      mode_(initially_thinking ? Mode::Thinking : Mode::Outside),
+      forbid_thinking_(forbid_thinking) {
   std::size_t longest = 0;
   for (auto& s : stop) {
     if (s.empty()) continue;
@@ -198,6 +200,11 @@ void Glm5StreamParser::process_pending(bool eof, std::vector<text::Delta>& out) 
         }
       } else {
         if (starts_with(pending_, "<think>")) {
+          if (forbid_thinking_) {
+            pending_.clear();
+            error_ = "model entered forbidden thinking channel while enable_thinking is false";
+            return;
+          }
           pending_.erase(0, 7);
           mode_ = Mode::Thinking;
           continue;
@@ -352,9 +359,11 @@ std::vector<text::Delta> Glm5StreamParser::feed(std::int32_t token) {
   std::vector<text::Delta> out;
   if (finished()) return out;
   ++num_tokens_;
-  if (fmt_->stop_ids.contains(token)) {
+  const bool is_hard_eos = fmt_->endoftext_id.has_value() && token == *fmt_->endoftext_id;
+  if (fmt_->stop_ids.contains(token) && (mode_ != Mode::Thinking || is_hard_eos)) {
     pending_ += detok_flush();
     process_pending(/*eof=*/true, out);
+    if (error_) return out;
     saw_stop_token_ = true;
     if (!finish_reason_) finish_reason_ = tool_calls_.empty() ? "stop" : "tool_calls";
     return out;
@@ -371,9 +380,10 @@ std::vector<text::Delta> Glm5StreamParser::feed(std::int32_t token) {
 
 std::vector<text::Delta> Glm5StreamParser::finish() {
   std::vector<text::Delta> out;
-  if (finish_reason_) return out;
+  if (finish_reason_ || error_) return out;
   pending_ += detok_flush();
   process_pending(/*eof=*/true, out);
+  if (error_) return out;
   if (!finish_reason_) {
     if (saw_stop_token_ || stopped_by_string_) {
       finish_reason_ = tool_calls_.empty() ? "stop" : "tool_calls";
@@ -385,7 +395,7 @@ std::vector<text::Delta> Glm5StreamParser::finish() {
 }
 
 text::Completion Glm5StreamParser::result() const {
-  return text::Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_};
+  return text::Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_, error_};
 }
 
 std::string_view Glm5ChatFormat::default_template_source() noexcept {
@@ -690,6 +700,7 @@ Glm5ChatFormat Glm5ChatFormat::from_tokenizer(text::Tokenizer tok, std::string_v
   data->think_open_id = data->tokenizer.token_id("<think>");
   data->think_close_id = data->tokenizer.token_id("</think>");
   data->user_id = data->tokenizer.token_id("<|user|>");
+  data->endoftext_id = data->tokenizer.token_id("<|endoftext|>");
   for (std::string_view stop_tok : {"<|endoftext|>", "<|user|>", "<|observation|>"}) {
     if (const auto id = data->tokenizer.token_id(stop_tok)) {
       data->stop_ids.insert(*id);
@@ -777,17 +788,18 @@ text::RenderedPrompt Glm5ChatFormat::render(const Json& messages, const Json& to
 }
 
 Glm5StreamParser Glm5ChatFormat::parser(std::span<const std::int32_t> prefill_ids, std::vector<std::string> stop,
-                                        std::function<std::string()> id_factory) const {
+                                        std::function<std::string()> id_factory, bool forbid_thinking) const {
   bool initially_thinking = false;
   if (!prefill_ids.empty() && data_->think_open_id && prefill_ids.back() == *data_->think_open_id) {
     initially_thinking = true;
   }
-  return Glm5StreamParser(data_, std::move(stop), std::move(id_factory), initially_thinking);
+  return Glm5StreamParser(data_, std::move(stop), std::move(id_factory), initially_thinking, forbid_thinking);
 }
 
 text::Completion Glm5ChatFormat::parse(std::span<const std::int32_t> ids, std::span<const std::int32_t> prefill_ids,
-                                       std::vector<std::string> stop, std::function<std::string()> id_factory) const {
-  Glm5StreamParser p = parser(prefill_ids, std::move(stop), std::move(id_factory));
+                                       std::vector<std::string> stop, std::function<std::string()> id_factory,
+                                       bool forbid_thinking) const {
+  Glm5StreamParser p = parser(prefill_ids, std::move(stop), std::move(id_factory), forbid_thinking);
   for (const std::int32_t t : ids) {
     if (p.finished()) break;
     p.feed(t);

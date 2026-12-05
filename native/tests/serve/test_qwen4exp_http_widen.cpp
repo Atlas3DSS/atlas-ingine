@@ -567,6 +567,59 @@ void test_live_gpu_qwen4exp_http_widen(const std::filesystem::path& model_dir, c
     CHECK(st.at("qsa_stats").at("widen_fires").get<std::uint64_t>() >= 2u);
     CHECK(st.at("qsa_stats").at("widen_commits").get<std::uint64_t>() >= 2u);
   }
+
+  // 8. Live GPU Qwen4ExpGpuBackend channel-scoped stop tokens inside <think>...</think>
+  //    (verifies both generate_request and generate_with_qsa_widen on real CUDA execution).
+  srv.stop();
+  {
+    const auto sc = fmt.stop_channel_config();
+    CHECK(sc.enabled());
+    const auto stops = fmt.stop_ids();
+    const auto prompt_ids = fmt.tokenizer().encode("<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n", true);
+    const auto forced_quoted =
+        fmt.tokenizer().encode("check <|im_end|> ok</think>done<|im_end|>trailing", true);
+    const auto forced_want = fmt.tokenizer().encode("check <|im_end|> ok</think>done<|im_end|>", true);
+
+    ingine::model::Sampling s_gen;
+    s_gen.temperature = 0.0f;
+    s_gen.forced = forced_quoted;
+    s_gen.stop_channel = sc;
+
+    std::vector<std::int32_t> emitted;
+    gpu.generate(prompt_ids, static_cast<int>(forced_quoted.size()), s_gen, stops,
+                 [&](std::span<const std::int32_t> toks) {
+                   emitted.insert(emitted.end(), toks.begin(), toks.end());
+                   return true;
+                 });
+    CHECK(emitted == forced_want);
+
+    // Hard <|endoftext|> inside unclosed <think> must stop immediately on live GPU.
+    const auto forced_eos = fmt.tokenizer().encode("stuck<|endoftext|>more", true);
+    const auto forced_eos_want = fmt.tokenizer().encode("stuck<|endoftext|>", true);
+    s_gen.forced = forced_eos;
+    emitted.clear();
+    gpu.generate(prompt_ids, static_cast<int>(forced_eos.size()), s_gen, stops,
+                 [&](std::span<const std::int32_t> toks) {
+                   emitted.insert(emitted.end(), toks.begin(), toks.end());
+                   return true;
+                 });
+    CHECK(emitted == forced_eos_want);
+
+    // Same check through generate_with_qsa_widen on live GPU.
+    s_gen.forced = forced_quoted;
+    std::vector<std::int32_t> widen_out;
+    const auto wtr = gpu.generate_with_qsa_widen(
+        prompt_ids, static_cast<int>(forced_quoted.size()), s_gen, stops, /*is_verifiable=*/true,
+        [&](std::span<const std::int32_t> toks) {
+          return fmt.parse(toks, std::vector<std::int32_t>{sc.think_open_id}).content;
+        },
+        [](const std::string& txt) -> ingine::QsaVerifyOutcome {
+          return {txt == "done", txt == "done" ? "pass_done" : "fail"};
+        },
+        nullptr, nullptr, &widen_out, nullptr);
+    CHECK(wtr.committed);
+    CHECK(widen_out == forced_want);
+  }
   std::printf("PASS test_live_gpu_qwen4exp_http_widen\n");
 }
 

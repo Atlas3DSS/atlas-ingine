@@ -183,10 +183,12 @@ void EmbeddingJob::fail(std::string message) {
   cv_.notify_all();
 }
 
-Scheduler::Scheduler(model::Generator& generator, std::vector<int32_t> stop_ids, int max_queue)
+Scheduler::Scheduler(model::Generator& generator, std::vector<int32_t> stop_ids, int max_queue,
+                     model::StopChannelConfig stop_channel)
     : generator_(generator),
       stop_list_(std::move(stop_ids)),
       stop_ids_(stop_list_.begin(), stop_list_.end()),
+      stop_channel_(stop_channel),
       max_queue_(max_queue),
       max_batch_(std::max(1, generator.max_batch_size())),
       thread_([this] {
@@ -303,6 +305,7 @@ void Scheduler::loop_batched() {
     int32_t last_token = 0;
     int generated = 0;
     int max_new_tokens = 0;
+    model::StopChannelTracker stop_tracker{};
   };
   struct PrefillEntry {
     std::shared_ptr<Job> job;
@@ -523,12 +526,15 @@ void Scheduler::loop_batched() {
           continue;
         }
         const int admitted_max = std::max(1, std::min(eff_max, generator_.slot_max_new_tokens(slot, eff_max)));
+        model::StopChannelTracker tracker(job->sampling.stop_channel.enabled() ? job->sampling.stop_channel
+                                                                             : stop_channel_);
+        tracker.prime(job->prompt_ids);
         job->push({first_tok});
-        if (stop_ids_.contains(first_tok) || admitted_max <= 1 || job->cancelled()) {
+        if (tracker.should_stop(first_tok, stop_list_) || admitted_max <= 1 || job->cancelled()) {
           job->finish();
           remove_active_job(job);
         } else {
-          live.push_back(SlotEntry{std::move(job), slot, first_tok, 1, admitted_max});
+          live.push_back(SlotEntry{std::move(job), slot, first_tok, 1, admitted_max, tracker});
           slot_guard.release();
         }
       } catch (const std::exception& e) {
@@ -583,12 +589,17 @@ void Scheduler::loop_batched() {
           if (done_entry.job->cancelled()) {
             retire_prefill(done_entry);
           } else {
+            model::StopChannelTracker tracker(done_entry.job->sampling.stop_channel.enabled()
+                                                  ? done_entry.job->sampling.stop_channel
+                                                  : stop_channel_);
+            tracker.prime(done_entry.job->prompt_ids);
             done_entry.job->push({first_tok});
-            if (stop_ids_.contains(first_tok) || done_entry.max_new_tokens <= 1 || done_entry.job->cancelled()) {
+            if (tracker.should_stop(first_tok, stop_list_) || done_entry.max_new_tokens <= 1 ||
+                done_entry.job->cancelled()) {
               retire_prefill(done_entry);
             } else {
-              live.push_back(
-                  SlotEntry{std::move(done_entry.job), done_entry.slot, first_tok, 1, done_entry.max_new_tokens});
+              live.push_back(SlotEntry{std::move(done_entry.job), done_entry.slot, first_tok, 1,
+                                       done_entry.max_new_tokens, tracker});
               done_entry.slot = -1;
             }
           }
@@ -703,7 +714,7 @@ void Scheduler::loop_batched() {
             const int32_t tok = res.tokens[k];
             emit_buf.push_back(tok);
             ++e.generated;
-            if (stop_ids_.contains(tok) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
+            if (e.stop_tracker.should_stop(tok, stop_list_) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
               done = true;
               break;
             }
@@ -722,7 +733,7 @@ void Scheduler::loop_batched() {
           e.job->push({tok});
           e.last_token = tok;
           ++e.generated;
-          if (stop_ids_.contains(tok) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
+          if (e.stop_tracker.should_stop(tok, stop_list_) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
             retire(e);
           } else {
             kept.push_back(std::move(e));
@@ -738,6 +749,9 @@ void Scheduler::run(Job& job) {
   job.started();
   int n = 0;
   std::vector<int32_t> out;
+  model::StopChannelTracker stop_tracker(job.sampling.stop_channel.enabled() ? job.sampling.stop_channel
+                                                                           : stop_channel_);
+  stop_tracker.prime(job.prompt_ids);
   const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
     out.clear();
     bool more = true;
@@ -748,7 +762,7 @@ void Scheduler::run(Job& job) {
       }
       out.push_back(tok);
       ++n;
-      if (stop_ids_.contains(tok) || n >= job.max_new_tokens || job.cancelled()) {
+      if (stop_tracker.should_stop(tok, stop_list_) || n >= job.max_new_tokens || job.cancelled()) {
         more = false;
         break;
       }

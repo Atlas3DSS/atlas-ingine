@@ -7,6 +7,7 @@
 #include "ingine/platos_key.h"
 #include "ingine/prefix_cache.h"
 #include "ingine/qsa_sidecar.h"
+#include "ingine/stop_channel.h"
 #include "ingine/token_masker.h"
 
 #include <algorithm>
@@ -126,6 +127,8 @@ struct Sampling {
   std::shared_ptr<TokenMasker> logit_masker;
   // Opt-in first-step FP32 logits capture in GenerateStats::first_step_logits (default false => zero overhead).
   bool capture_first_logits = false;
+  // Optional channel-scoped stop-token filter (suppresses non-EOS turn stops inside <think>...</think>).
+  StopChannelConfig stop_channel{};
 };
 
 // The token whose embedding an image token replaces (<|unused_200054|>, the chat template's image placeholder).
@@ -729,9 +732,8 @@ class Generator {
     }
     const int s = start_slot(full_prompt, max_new_tokens, sampling, token, stats);
     if (s < 0) throw std::runtime_error("BatchGenerator::generate: no free batch slot");
-    auto is_stop = [&](std::int32_t tok) {
-      return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
-    };
+    StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(full_prompt.ids);
     const auto t0 = std::chrono::steady_clock::now();
     try {
       if (on_prefill) on_prefill(stats);
@@ -739,8 +741,9 @@ class Generator {
       stats.generated_tokens = 1;
       const std::int32_t first_out[1] = {token};
       bool go_on = on_tokens(first_out);
+      bool stopped = stop_tracker.should_stop(token, stop_ids);
       const bool use_multi = supports_batched_spec();
-      while (go_on && emitted < max_new_tokens && !is_stop(token)) {
+      while (go_on && emitted < max_new_tokens && !stopped) {
         const BatchSlotStep step[1] = {{s, token}};
         if (use_multi) {
           BatchSlotResult res[1] = {};
@@ -748,12 +751,11 @@ class Generator {
           stats.spec_rounds += res[0].spec_rounds;
           stats.spec_accepted += res[0].spec_accepted;
           int take = 0;
-          bool hit_stop = false;
           for (int k = 0; k < res[0].count && emitted < max_new_tokens; ++k) {
             ++emitted;
             ++take;
-            if (is_stop(res[0].tokens[k])) {
-              hit_stop = true;
+            if (stop_tracker.should_stop(res[0].tokens[k], stop_ids)) {
+              stopped = true;
               break;
             }
           }
@@ -762,7 +764,7 @@ class Generator {
             go_on = on_tokens(std::span<const std::int32_t>(res[0].tokens, std::size_t(take)));
             token = res[0].tokens[take - 1];
           }
-          if (hit_stop || take == 0) break;
+          if (stopped || take == 0) break;
         } else {
           std::int32_t next[1] = {0};
           step_slots(step, next);
@@ -771,6 +773,7 @@ class Generator {
           stats.generated_tokens = emitted;
           const std::int32_t out[1] = {token};
           go_on = on_tokens(out);
+          stopped = stop_tracker.should_stop(token, stop_ids);
         }
       }
     } catch (...) {

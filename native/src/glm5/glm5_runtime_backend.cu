@@ -1190,8 +1190,10 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
 
   if (on_prefill) on_prefill(stats);
 
+  ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
+  stop_tracker.prime(req.prompt.ids);
   auto is_stop = [&](std::int32_t tok) {
-    return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+    return stop_tracker.should_stop(tok, stop_ids);
   };
   std::mt19937_64 rng(sampling.seed.value_or(bcfg_.default_rng_seed));
 

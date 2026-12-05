@@ -6,6 +6,7 @@
 //   or ops::run_fp8_row_gemv, and compact_512 virtual-RoPE attention over an E4M3FN FP8 KV archive.
 #pragma once
 
+#include "ingine/stop_channel.h"
 #include "portable/portable_model.h"
 
 #include <array>
@@ -214,6 +215,7 @@ SpecGenerateResult generate_speculative_greedy(
     std::span<const std::int32_t> prompt_tokens,
     int max_new_tokens,
     std::span<const std::int32_t> stop_ids = {},
-    const SpecPrefillCache* prefill_cache = nullptr);
+    const SpecPrefillCache* prefill_cache = nullptr,
+    const model::StopChannelConfig& stop_channel = {});
 
 }  // namespace ingine::portable

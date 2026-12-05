@@ -628,6 +628,39 @@ void test_thinking_controls() {
   CHECK(chat(s->port(), {{"reasoning", {{"enabled", "no"}}}}).status == 400);
 }
 
+// Fail-closed forbidden thinking channel (adapted from satellitedown/inkling-2-mini-abliterated-ingine @ 88ef6959).
+void test_forbidden_thinking_channel() {
+  const std::string reply =
+      "{\"a\":1}<|end_message|><|message_model|><|content_thinking|>second thoughts<|end_message|>"
+      "<|message_model|><|content_text|>{\"a\":2}<|end_message|><|content_model_end_sampling|>";
+  auto s = serve(reply, 0.002);
+
+  // OpenAI non-streaming: HTTP 500 error body, never 200 OK with partial or concatenated JSON.
+  Chat r = chat(s->port(), {{"chat_template_kwargs", {{"enable_thinking", false}}}});
+  CHECK(r.status == 500);
+  CHECK(r.body["error"]["type"] == "server_error" && r.body["error"]["code"] == 500);
+  CHECK(r.body["error"]["message"].get<std::string>().find("forbidden thinking channel") != std::string::npos);
+
+  // OpenAI streaming: zero reasoning_content, zero second block, no finish_reason:"stop", SSE error before [DONE].
+  Chat sr = chat(s->port(), {{"chat_template_kwargs", {{"enable_thinking", false}}}, {"stream", true}});
+  CHECK(sr.status == 200 && sr.body.size() >= 2 && sr.body.back() == "[DONE]");
+  const Json& err_ev = sr.body[sr.body.size() - 2];
+  CHECK(err_ev.contains("error") &&
+        err_ev["error"]["message"].get<std::string>().find("forbidden thinking channel") != std::string::npos);
+  std::string content;
+  for (size_t i = 0; i + 2 < sr.body.size(); ++i) {
+    const Json& ev = sr.body[i];
+    if (!ev.contains("choices") || ev["choices"].empty()) continue;
+    const Json& ch = ev["choices"][0];
+    CHECK(ch["finish_reason"].is_null());
+    const Json& delta = ch["delta"];
+    CHECK(!delta.contains("reasoning_content"));
+    if (delta.contains("content") && delta["content"].is_string()) content += delta["content"].get<std::string>();
+  }
+  CHECK(content == "{\"a\":1}");
+  wait_for([&] { return !health(s->port())["running"].get<bool>(); });
+}
+
 void test_sampling_and_max_tokens() {
   auto s = serve();
   Chat r = chat(s->port(), {{"temperature", 0.6}, {"top_p", 0.95}, {"top_k", 20}, {"seed", 7}, {"max_tokens", 5}});
@@ -1111,11 +1144,14 @@ void test_response_format_and_tool_ban() {
   CHECK(decoded_bounded.find("city: maxLength 40") != std::string::npos);
 
   // Issue #2: enable_thinking=false without reasoning_effort clamps template effort to 0 and bans <|content_thinking|>.
+  // A compliant non-thinking reply succeeds (HTTP 200); a generator that ignores the ban and emits <|content_thinking|>
+  // fails closed (HTTP 500).
   const int32_t think_tok = g_fmt->content_thinking_id();
-  r = chat(s->port(), {{"enable_thinking", false}});
-  CHECK(r.status == 200);
   {
-    const auto calls = s->gen->calls();
+    auto s_plain = serve("Plain answer.<|end_message|><|content_model_end_sampling|>");
+    Chat rp = chat(s_plain->port(), {{"enable_thinking", false}});
+    CHECK(rp.status == 200);
+    const auto calls = s_plain->gen->calls();
     const auto& call = calls.back();
     const std::string decoded_nt = g_fmt->decode(call.prompt_ids);
     CHECK(decoded_nt.find("Thinking effort level: 0<|end_message|>") != std::string::npos);
@@ -1123,6 +1159,8 @@ void test_response_format_and_tool_ban() {
     CHECK(std::find(call.sampling.banned_tokens.begin(), call.sampling.banned_tokens.end(), think_tok) !=
           call.sampling.banned_tokens.end());
   }
+  r = chat(s->port(), {{"enable_thinking", false}});
+  CHECK(r.status == 500);
   // When enable_thinking=true (default), <|content_thinking|> is NOT banned.
   r = chat(s->port(), Json::object());
   CHECK(r.status == 200);
@@ -1991,11 +2029,17 @@ void test_anthropic_messages_api() {
         {"thinking", {{"type", "disabled"}}},
         {"messages", MSGS},
     };
-    Response tr = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(no_think));
-    CHECK(tr.status == 200);
-    const auto calls_tr = s->gen->calls();
-    const auto& banned = calls_tr.back().sampling.banned_tokens;
-    CHECK(std::find(banned.begin(), banned.end(), g_fmt->content_thinking_id()) != banned.end());
+    // Generator emitting <|content_thinking|> while thinking is disabled fails closed (HTTP 500).
+    Response tr_bad = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(no_think));
+    CHECK(tr_bad.status == 500);
+    {
+      auto s_plain = serve("Plain answer.<|end_message|><|content_model_end_sampling|>");
+      Response tr = request(s_plain->port(), "POST", "/v1/messages", ingine::serve::dump(no_think));
+      CHECK(tr.status == 200);
+      const auto calls_tr = s_plain->gen->calls();
+      const auto& banned = calls_tr.back().sampling.banned_tokens;
+      CHECK(std::find(banned.begin(), banned.end(), g_fmt->content_thinking_id()) != banned.end());
+    }
 
     // x-api-key and metadata.user_id route into distinct SHA-256 tenant namespaces with prefix caching enabled
     // (never leaking raw credentials into cache_namespace, never sharing across tenants/unscoped callers).
@@ -2616,6 +2660,7 @@ int main() {
       {"tool_call_streaming", test_tool_call_streaming},
       {"tool_round_trip_prompt", test_tool_round_trip_prompt},
       {"thinking_controls", test_thinking_controls},
+      {"forbidden_thinking_channel", test_forbidden_thinking_channel},
       {"sampling_and_max_tokens", test_sampling_and_max_tokens},
       {"sampling_defaults", test_sampling_defaults},
       {"context_limit", test_context_limit},

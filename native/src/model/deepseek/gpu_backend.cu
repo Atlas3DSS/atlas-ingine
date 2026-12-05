@@ -3655,6 +3655,9 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   int limit = max_new_tokens;
   if (!sampling.forced.empty()) limit = std::min(limit, static_cast<int>(sampling.forced.size()));
 
+  ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
+  stop_tracker.prime(req.prompt.ids);
+
   const auto dec_t0 = std::chrono::steady_clock::now();
   if (on_prefill) on_prefill(stats);
 
@@ -3667,7 +3670,7 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
     }
     const int32_t one[1] = {emit_tok};
     const bool keep_going = on_tokens ? on_tokens(one) : true;
-    const bool is_stop = std::find(stop_ids.begin(), stop_ids.end(), emit_tok) != stop_ids.end();
+    const bool is_stop = stop_tracker.should_stop(emit_tok, stop_ids);
     if (step + 1 >= limit || is_stop || !keep_going) break;
     if (pos >= max_model_len()) break;
 

@@ -897,8 +897,10 @@ class EngineGenerator final : public Generator {
         if (std::size_t(step_idx) < sampling.forced.size()) tok = sampling.forced[std::size_t(step_idx)];
         return tok;
       };
+      StopChannelTracker stop_tracker(sampling.stop_channel);
+      stop_tracker.prime(tokens_in_state_);
       auto is_stop = [&](std::int32_t tok) {
-        return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+        return stop_tracker.should_stop(tok, stop_ids);
       };
 
       const float* cur_logits = static_cast<const float*>(logits_.p);
@@ -941,7 +943,9 @@ class EngineGenerator final : public Generator {
     };
     // the step at `position` (its input token is on the device), then the next token
     auto launch = [&](int position) { sample_for(rt_.run_step(1), position + 1); };
-    auto is_stop = [&](std::int32_t tok) { return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end(); };
+    StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(tokens_in_state_);
+    auto is_stop = [&](std::int32_t tok) { return stop_tracker.should_stop(tok, stop_ids); };
 
     sample_for(static_cast<const float*>(logits_.p), n);
     if (max_new_tokens > 1) launch(n);
@@ -2455,8 +2459,10 @@ class EngineGenerator final : public Generator {
       if (std::size_t(step_idx) < sampling.forced.size()) tok = sampling.forced[std::size_t(step_idx)];
       return tok;
     };
+    StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(prompt);
     auto is_stop = [&](std::int32_t tok) {
-      return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+      return stop_tracker.should_stop(tok, stop_ids);
     };
 
     const float* cur_logits = static_cast<const float*>(logits_.p);
