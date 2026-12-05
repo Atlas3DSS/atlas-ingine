@@ -4679,7 +4679,14 @@ struct Qwen38GdnWyContext::Impl {
     int k = 0;
     int batch = 0;
     int tf32 = 0;
+#if __cplusplus >= 202002L
     bool operator==(const LtPlanKey&) const = default;
+#else
+    bool operator==(const LtPlanKey& o) const noexcept {
+      return op_mode == o.op_mode && m == o.m && n == o.n && k == o.k && batch == o.batch && tf32 == o.tf32;
+    }
+    bool operator!=(const LtPlanKey& o) const noexcept { return !(*this == o); }
+#endif
   };
   struct LtPlanKeyHash {
     std::size_t operator()(const LtPlanKey& x) const noexcept {

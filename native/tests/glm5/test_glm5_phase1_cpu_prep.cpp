@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
   if (!std::filesystem::is_regular_file(synth) || !std::filesystem::is_regular_file(dump8) ||
       !std::filesystem::is_regular_file(dump12)) {
     missing_synth_fixtures = true;
-    std::fprintf(stderr, "SKIP/MISSING: glm5-synth fixture or dumps missing under %s\n", maya_dir.c_str());
+    std::fprintf(stderr, "SKIP/MISSING: glm5-synth fixture or dumps missing under %s\n", maya_dir.string().c_str());
     if (require_fixtures) {
       check(false, "required glm5-synth fixture or dumps missing under " + maya_dir.string());
     }
@@ -486,7 +486,7 @@ int main(int argc, char** argv) {
 
     if (!std::filesystem::is_regular_file(big_dump)) {
       missing_big_fixtures = true;
-      std::fprintf(stderr, "SKIP/MISSING: glm5-big golden dump missing at %s\n", big_dump.c_str());
+      std::fprintf(stderr, "SKIP/MISSING: glm5-big golden dump missing at %s\n", big_dump.string().c_str());
       if (require_fixtures) {
         check(false, "required glm5-big golden dump missing at " + big_dump.string());
       }

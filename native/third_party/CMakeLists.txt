@@ -10,6 +10,10 @@ add_library(nlohmann_json::nlohmann_json ALIAS ingine_nlohmann_json)
 add_library(ingine_httplib INTERFACE)
 target_include_directories(ingine_httplib SYSTEM INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/cpp-httplib)
 target_link_libraries(ingine_httplib INTERFACE Threads::Threads)
+if(WIN32)
+  target_link_libraries(ingine_httplib INTERFACE ws2_32)
+  target_compile_definitions(ingine_httplib INTERFACE S_IFREG=_S_IFREG S_IFDIR=_S_IFDIR)
+endif()
 add_library(httplib::httplib ALIAS ingine_httplib)
 
 # utf8proc (compiled, static): #include <utf8proc/utf8proc.h>
@@ -77,7 +81,11 @@ add_library(ingine_webp STATIC
 )
 target_include_directories(ingine_webp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libwebp)
 target_include_directories(ingine_webp SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/libwebp/src)
-target_compile_options(ingine_webp PRIVATE -w)
+if(MSVC)
+  target_compile_options(ingine_webp PRIVATE /w)
+else()
+  target_compile_options(ingine_webp PRIVATE -w)
+endif()
 set_target_properties(ingine_webp PROPERTIES C_VISIBILITY_PRESET hidden)
 # Trimmed vendored libwebp omits *_neon.c sources; on non-x86 targets (e.g. Android arm64-v8a),
 # provide a minimal config.h so cpu.h does not enable WEBP_USE_NEON without NEON definitions.

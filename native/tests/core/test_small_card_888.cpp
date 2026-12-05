@@ -141,6 +141,26 @@ constexpr int key_expert(std::uint64_t k) noexcept { return static_cast<int>(k &
 
 }  // namespace
 
+namespace {
+enum class Gate2SimTier { Hot, Warm, Cold };
+struct Gate2SimMeta {
+  Gate2SimTier tier = Gate2SimTier::Warm;
+  bool has_warm = false;
+  bool has_cold = false;
+  int hot_slot = -1;
+  int inflight_slot = -1;
+  ExpertWeights warm_buf{};
+  ExpertWeights cold_buf{};
+};
+struct Gate2SimInflight {
+  bool active = false;
+  int hot_slot = -1;
+  int nl = -1;
+  int ne = -1;
+  ExpertWeights* dst = nullptr;
+};
+}  // namespace
+
 int main() {
   bool ok = true;
   auto expect = [&](bool cond, const char* msg) {
@@ -388,23 +408,9 @@ int main() {
     BoundedSwapQueue swap_q(kSwapCap, /*promote_threshold=*/2, /*hysteresis=*/2, /*decay_interval=*/100000);
     ingine::LruSlotIndex lru(kLruCap);
 
-    enum class Tier { Hot, Warm, Cold };
-    struct Meta {
-      Tier tier = Tier::Warm;
-      bool has_warm = false;
-      bool has_cold = false;
-      int hot_slot = -1;
-      int inflight_slot = -1;
-      ExpertWeights warm_buf{};
-      ExpertWeights cold_buf{};
-    };
-    struct Inflight {
-      bool active = false;
-      int hot_slot = -1;
-      int nl = -1;
-      int ne = -1;
-      ExpertWeights* dst = nullptr;
-    };
+    using Tier = Gate2SimTier;
+    using Meta = Gate2SimMeta;
+    using Inflight = Gate2SimInflight;
 
     std::vector<std::array<Meta, 128>> meta(24);
     std::vector<ExpertWeights> hot_vram(kHotCap);

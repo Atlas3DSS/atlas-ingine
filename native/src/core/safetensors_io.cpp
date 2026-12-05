@@ -390,12 +390,24 @@ void SafetensorsFile::read_range_direct(std::uint64_t offset, std::uint64_t byte
             struct AlignedScratch {
                 void* ptr = nullptr;
                 std::size_t cap = 0;
-                ~AlignedScratch() { std::free(ptr); }
+                ~AlignedScratch() {
+#if defined(_WIN32)
+                    ::_aligned_free(ptr);
+#else
+                    std::free(ptr);
+#endif
+                }
                 bool ensure(std::size_t n) noexcept {
                     if (n <= cap) { return true; }
+#if defined(_WIN32)
+                    void* p = ::_aligned_malloc(n, 4096);
+                    if (p == nullptr) { return false; }
+                    ::_aligned_free(ptr);
+#else
                     void* p = nullptr;
                     if (::posix_memalign(&p, 4096, n) != 0 || p == nullptr) { return false; }
                     std::free(ptr);
+#endif
                     ptr = p;
                     cap = n;
                     return true;

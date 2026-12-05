@@ -18,8 +18,125 @@ namespace ingine::text {
 namespace {
 
 using Json = nlohmann::ordered_json;
+#if defined(__SIZEOF_INT128__)
 using Int128 = __int128;
 using UInt128 = unsigned __int128;
+#else
+struct UInt128 {
+  std::uint64_t hi = 0;
+  std::uint64_t lo = 0;
+
+  constexpr UInt128() noexcept = default;
+  constexpr UInt128(std::uint64_t v) noexcept : hi(0), lo(v) {}
+  constexpr UInt128(std::uint64_t h, std::uint64_t l) noexcept : hi(h), lo(l) {}
+
+  constexpr bool operator==(const UInt128& o) const noexcept { return hi == o.hi && lo == o.lo; }
+  constexpr bool operator!=(const UInt128& o) const noexcept { return !(*this == o); }
+  constexpr bool operator<(const UInt128& o) const noexcept { return hi < o.hi || (hi == o.hi && lo < o.lo); }
+  constexpr bool operator>(const UInt128& o) const noexcept { return o < *this; }
+  constexpr bool operator<=(const UInt128& o) const noexcept { return !(o < *this); }
+  constexpr bool operator>=(const UInt128& o) const noexcept { return !(*this < o); }
+
+  constexpr UInt128 operator+(const UInt128& o) const noexcept {
+    const std::uint64_t l = lo + o.lo;
+    return UInt128(hi + o.hi + (l < lo ? 1ull : 0ull), l);
+  }
+  constexpr UInt128 operator-(const UInt128& o) const noexcept {
+    const std::uint64_t l = lo - o.lo;
+    return UInt128(hi - o.hi - (lo < o.lo ? 1ull : 0ull), l);
+  }
+  constexpr UInt128 operator<<(unsigned s) const noexcept {
+    if (s == 0) return *this;
+    if (s >= 128) return UInt128(0, 0);
+    if (s >= 64) return UInt128(lo << (s - 64), 0);
+    return UInt128((hi << s) | (lo >> (64 - s)), lo << s);
+  }
+  constexpr UInt128 operator*(unsigned int m) const noexcept {
+    UInt128 res(0, 0);
+    UInt128 add = *this;
+    unsigned int k = m;
+    while (k != 0) {
+      if (k & 1u) res = res + add;
+      add = add << 1u;
+      k >>= 1u;
+    }
+    return res;
+  }
+  constexpr UInt128 operator/(unsigned int d) const noexcept {
+    const std::uint32_t limbs[4] = {
+        static_cast<std::uint32_t>(hi >> 32),
+        static_cast<std::uint32_t>(hi & 0xffffffffull),
+        static_cast<std::uint32_t>(lo >> 32),
+        static_cast<std::uint32_t>(lo & 0xffffffffull),
+    };
+    std::uint32_t q[4] = {0, 0, 0, 0};
+    std::uint64_t rem = 0;
+    for (int i = 0; i < 4; ++i) {
+      const std::uint64_t cur = (rem << 32) | limbs[i];
+      q[i] = static_cast<std::uint32_t>(cur / d);
+      rem = cur % d;
+    }
+    return UInt128((std::uint64_t(q[0]) << 32) | q[1], (std::uint64_t(q[2]) << 32) | q[3]);
+  }
+};
+
+struct Int128 {
+  std::uint64_t hi = 0;
+  std::uint64_t lo = 0;
+
+  constexpr Int128() noexcept = default;
+  constexpr Int128(int v) noexcept : hi(v < 0 ? ~0ull : 0ull), lo(static_cast<std::uint64_t>(std::int64_t(v))) {}
+  constexpr Int128(std::int64_t v) noexcept : hi(v < 0 ? ~0ull : 0ull), lo(static_cast<std::uint64_t>(v)) {}
+  constexpr explicit Int128(const UInt128& u) noexcept : hi(u.hi), lo(u.lo) {}
+  constexpr Int128(std::uint64_t h, std::uint64_t l) noexcept : hi(h), lo(l) {}
+
+  constexpr bool is_neg() const noexcept { return (hi >> 63) != 0; }
+  constexpr Int128 operator-() const noexcept {
+    const std::uint64_t l = ~lo + 1ull;
+    return Int128(~hi + (l == 0 ? 1ull : 0ull), l);
+  }
+  constexpr bool operator==(const Int128& o) const noexcept { return hi == o.hi && lo == o.lo; }
+  constexpr bool operator!=(const Int128& o) const noexcept { return !(*this == o); }
+  constexpr bool operator<(const Int128& o) const noexcept {
+    const std::int64_t sh = static_cast<std::int64_t>(hi);
+    const std::int64_t oh = static_cast<std::int64_t>(o.hi);
+    return sh < oh || (sh == oh && lo < o.lo);
+  }
+  constexpr bool operator>(const Int128& o) const noexcept { return o < *this; }
+  constexpr bool operator<=(const Int128& o) const noexcept { return !(o < *this); }
+  constexpr bool operator>=(const Int128& o) const noexcept { return !(*this < o); }
+
+  constexpr Int128 operator+(const Int128& o) const noexcept {
+    const std::uint64_t l = lo + o.lo;
+    return Int128(hi + o.hi + (l < lo ? 1ull : 0ull), l);
+  }
+  constexpr Int128 operator-(const Int128& o) const noexcept {
+    const std::uint64_t l = lo - o.lo;
+    return Int128(hi - o.hi - (lo < o.lo ? 1ull : 0ull), l);
+  }
+  constexpr explicit operator int() const noexcept { return static_cast<int>(lo); }
+  friend constexpr bool operator<(int lhs, const Int128& rhs) noexcept { return Int128(lhs) < rhs; }
+  friend constexpr bool operator>(int lhs, const Int128& rhs) noexcept { return Int128(lhs) > rhs; }
+  friend constexpr bool operator<=(int lhs, const Int128& rhs) noexcept { return Int128(lhs) <= rhs; }
+  friend constexpr bool operator>=(int lhs, const Int128& rhs) noexcept { return Int128(lhs) >= rhs; }
+  friend constexpr bool operator==(int lhs, const Int128& rhs) noexcept { return Int128(lhs) == rhs; }
+  friend constexpr bool operator!=(int lhs, const Int128& rhs) noexcept { return Int128(lhs) != rhs; }
+  constexpr Int128& operator+=(const Int128& o) noexcept { *this = *this + o; return *this; }
+  constexpr Int128& operator-=(const Int128& o) noexcept { *this = *this - o; return *this; }
+  constexpr Int128 operator<<(unsigned s) const noexcept {
+    const UInt128 u = UInt128(hi, lo) << s;
+    return Int128(u.hi, u.lo);
+  }
+  constexpr Int128 operator*(int m) const noexcept {
+    const bool neg = is_neg() ^ (m < 0);
+    const Int128 a = is_neg() ? -(*this) : *this;
+    const unsigned int um = (m < 0) ? (0u - static_cast<unsigned int>(m)) : static_cast<unsigned int>(m);
+    const UInt128 p = UInt128(a.hi, a.lo) * um;
+    const Int128 r(p.hi, p.lo);
+    return neg ? -r : r;
+  }
+};
+#endif
 
 constexpr int kMaxStackDepth = 64;
 constexpr std::size_t kMaxUnionBranches = 16;

@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#ifdef _WIN32
+#include <unistd.h>
+#endif
 #include <cstring>
 #include <optional>
 #include <stdexcept>

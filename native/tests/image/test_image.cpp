@@ -44,7 +44,7 @@ const fs::path kGolden = fs::path(INGINE_GOLDEN_DIR) / "vision";
 std::vector<std::uint8_t> read_file(const fs::path& path) {
   std::ifstream in(path, std::ios::binary);
   if (!in) {
-    std::fprintf(stderr, "cannot read %s\n", path.c_str());
+    std::fprintf(stderr, "cannot read %s\n", path.string().c_str());
     std::exit(1);
   }
   return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -202,7 +202,7 @@ void test_reference_pixels() {
     }
     // stb_image and libjpeg-turbo (the reference's decoder) round the inverse DCT differently
     const int allowed = file.extension() == ".jpg" ? 3 : 0;
-    std::printf("%-28s %4dx%-4d %2dx%-2d tokens, max pixel difference %d (allowed %d)\n", file.filename().c_str(),
+    std::printf("%-28s %4dx%-4d %2dx%-2d tokens, max pixel difference %d (allowed %d)\n", file.filename().string().c_str(),
                 img.width, img.height, img.rows(), img.cols(), worst, allowed);
     CHECK(worst <= allowed);
     ++checked;

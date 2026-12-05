@@ -553,7 +553,7 @@ void test_synthetic_48visit_engine_and_ckpt() {
 
     const std::filesystem::path bad_ckpt = tmp_dir / "corrupt.ingckpt";
     {
-      std::FILE* f = std::fopen(bad_ckpt.c_str(), "wb");
+      std::FILE* f = std::fopen(bad_ckpt.string().c_str(), "wb");
       const char garbage[] = "BADMAGIC1234";
       std::fwrite(garbage, 1, sizeof(garbage), f);
       std::fclose(f);

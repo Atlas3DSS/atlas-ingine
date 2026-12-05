@@ -78,7 +78,15 @@ class SpecLoop {
       a.fill(-1);
       return a;
     }();
+#if __cplusplus >= 202002L
     bool operator==(const AcceptKey&) const = default;
+#else
+    bool operator==(const AcceptKey& o) const noexcept {
+      return greedy == o.greedy && forced == o.forced && temperature == o.temperature && top_p == o.top_p &&
+             top_k == o.top_k && num_banned == o.num_banned && banned == o.banned;
+    }
+    bool operator!=(const AcceptKey& o) const noexcept { return !(*this == o); }
+#endif
   };
   AcceptKey accept_key_{};
   kernels::head::SamplingParams accept_params_{};

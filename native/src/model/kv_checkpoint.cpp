@@ -749,8 +749,12 @@ void save_kv_checkpoint(State& st, const std::filesystem::path& model_dir,
     if (::close(fd) != 0) {
       throw std::runtime_error("kv_checkpoint: close failed: " + std::string(std::strerror(errno)));
     }
-    if (::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
-      throw std::runtime_error("kv_checkpoint: atomic rename failed: " + std::string(std::strerror(errno)));
+    {
+      std::error_code rec;
+      std::filesystem::rename(tmp_path, out_path, rec);
+      if (rec) {
+        throw std::runtime_error("kv_checkpoint: atomic rename failed: " + rec.message());
+      }
     }
     fsync_parent_dir(out_path);
   } catch (...) {

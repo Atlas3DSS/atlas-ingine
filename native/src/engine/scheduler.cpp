@@ -2,7 +2,9 @@
 
 #include "engine/log.h"
 
+#if !defined(_WIN32)
 #include <cxxabi.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -29,11 +31,21 @@ std::string random_hex32() {
 }
 
 std::string type_name(const std::exception& e) {
+#if !defined(_WIN32)
   int status = 0;
   char* name = abi::__cxa_demangle(typeid(e).name(), nullptr, nullptr, &status);
   std::string out = status == 0 && name ? name : typeid(e).name();
   std::free(name);
   return out;
+#else
+  std::string out = typeid(e).name();
+  if (out.rfind("class ", 0) == 0) {
+    out.erase(0, 6);
+  } else if (out.rfind("struct ", 0) == 0) {
+    out.erase(0, 7);
+  }
+  return out;
+#endif
 }
 
 }  // namespace

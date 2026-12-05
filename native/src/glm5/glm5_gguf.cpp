@@ -166,7 +166,9 @@ struct Sha256 {
     for (int i = 0; i < 16; ++i) {
       std::uint32_t v = 0;
       std::memcpy(&v, b + 4 * i, 4);
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#if defined(_MSC_VER)
+      v = _byteswap_ulong(v);
+#elif __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
       v = __builtin_bswap32(v);
 #endif
       w[i] = v;

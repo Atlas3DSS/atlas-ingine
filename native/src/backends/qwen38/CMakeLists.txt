@@ -19,7 +19,11 @@ target_link_libraries(ingine_qwen38_cpu PUBLIC
 )
 
 ingine_internal_includes(ingine_qwen38_cpu)
-target_compile_options(ingine_qwen38_cpu PRIVATE -Wall -Wextra -Wpedantic)
+if(MSVC)
+  target_compile_options(ingine_qwen38_cpu PRIVATE /W3)
+else()
+  target_compile_options(ingine_qwen38_cpu PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 if(INGINE_BACKEND STREQUAL "CUDA")
   add_library(ingine_qwen38_cuda STATIC

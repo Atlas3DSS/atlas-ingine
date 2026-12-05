@@ -1,0 +1,168 @@
+// ABI-compatible std::span shim for CUDA C++17 translation units under VS 2019 (MSVC < 19.30),
+// where nvcc ignores -std=c++20 and MSVC's <span> header disables itself when !_HAS_CXX20.
+// Scope: Release-only (_ITERATOR_DEBUG_LEVEL == 0); matches MSVC 19.29 std::span<_Ty, _Extent>
+// 16-byte {_Mydata, _Mysize} / 8-byte {_Mydata} layout. Do not pass span::iterator across
+// .cpp/.cu ABI boundaries. VS 2022+ (MSVC >= 19.30) uses native C++20 <span> directly.
+#pragma once
+
+#if !defined(_MSC_VER) || !defined(__CUDACC__) || _MSC_VER >= 1930 || (defined(_HAS_CXX20) && _HAS_CXX20)
+#error "win_compat_cuda17/span must only be included by nvcc under MSVC < 19.30 without C++20"
+#endif
+
+#if defined(_ITERATOR_DEBUG_LEVEL) && _ITERATOR_DEBUG_LEVEL > 0
+#error "win_compat_cuda17/span is Release-only (_ITERATOR_DEBUG_LEVEL == 0): MSVC Debug _Span_iterator ABI differs"
+#endif
+
+#include <array>
+#include <cstddef>
+#include <iterator>
+#include <type_traits>
+
+namespace std {
+
+inline constexpr size_t dynamic_extent = static_cast<size_t>(-1);
+
+template <class _Ty, size_t _Extent = dynamic_extent>
+class span;
+
+template <class _T>
+struct _Ingine_is_std_array : false_type {};
+template <class _T, size_t _N>
+struct _Ingine_is_std_array<array<_T, _N>> : true_type {};
+
+template <class _T>
+struct _Ingine_is_std_span : false_type {};
+template <class _T, size_t _E>
+struct _Ingine_is_std_span<span<_T, _E>> : true_type {};
+
+template <class _Ty, size_t _Extent>
+class span {
+ public:
+  using element_type = _Ty;
+  using value_type = remove_cv_t<_Ty>;
+  using size_type = size_t;
+  using difference_type = ptrdiff_t;
+  using pointer = _Ty*;
+  using const_pointer = const _Ty*;
+  using reference = _Ty&;
+  using const_reference = const _Ty&;
+  using iterator = _Ty*;
+  using reverse_iterator = std::reverse_iterator<iterator>;
+
+  static constexpr size_t extent = _Extent;
+
+  constexpr span() noexcept = default;
+  constexpr span(pointer ptr, size_type) noexcept : _Mydata(ptr) {}
+  constexpr span(pointer first, pointer) noexcept : _Mydata(first) {}
+  constexpr span(_Ty (&arr)[_Extent]) noexcept : _Mydata(arr) {}
+  constexpr span(array<value_type, _Extent>& arr) noexcept : _Mydata(arr.data()) {}
+  constexpr span(const array<value_type, _Extent>& arr) noexcept : _Mydata(arr.data()) {}
+
+  constexpr pointer data() const noexcept { return _Mydata; }
+  constexpr size_type size() const noexcept { return _Extent; }
+  constexpr size_type size_bytes() const noexcept { return _Extent * sizeof(_Ty); }
+  constexpr bool empty() const noexcept { return _Extent == 0; }
+  constexpr reference operator[](size_type idx) const noexcept { return _Mydata[idx]; }
+  constexpr reference front() const noexcept { return _Mydata[0]; }
+  constexpr reference back() const noexcept { return _Mydata[_Extent - 1]; }
+  constexpr iterator begin() const noexcept { return _Mydata; }
+  constexpr iterator end() const noexcept { return _Mydata + _Extent; }
+  constexpr reverse_iterator rbegin() const noexcept { return reverse_iterator(end()); }
+  constexpr reverse_iterator rend() const noexcept { return reverse_iterator(begin()); }
+
+  constexpr span<_Ty, dynamic_extent> subspan(size_type offset, size_type count = dynamic_extent) const noexcept {
+    return span<_Ty, dynamic_extent>(_Mydata + offset, count == dynamic_extent ? _Extent - offset : count);
+  }
+  constexpr span<_Ty, dynamic_extent> first(size_type count) const noexcept {
+    return span<_Ty, dynamic_extent>(_Mydata, count);
+  }
+  constexpr span<_Ty, dynamic_extent> last(size_type count) const noexcept {
+    return span<_Ty, dynamic_extent>(_Mydata + (_Extent - count), count);
+  }
+
+ private:
+  pointer _Mydata{nullptr};
+};
+
+template <class _Ty>
+class span<_Ty, dynamic_extent> {
+ public:
+  using element_type = _Ty;
+  using value_type = remove_cv_t<_Ty>;
+  using size_type = size_t;
+  using difference_type = ptrdiff_t;
+  using pointer = _Ty*;
+  using const_pointer = const _Ty*;
+  using reference = _Ty&;
+  using const_reference = const _Ty&;
+  using iterator = _Ty*;
+  using reverse_iterator = std::reverse_iterator<iterator>;
+
+  static constexpr size_t extent = dynamic_extent;
+
+  constexpr span() noexcept = default;
+  constexpr span(const span&) noexcept = default;
+  constexpr span& operator=(const span&) noexcept = default;
+
+  constexpr span(pointer ptr, size_type count) noexcept : _Mydata(ptr), _Mysize(count) {}
+  constexpr span(pointer first, pointer last) noexcept
+      : _Mydata(first), _Mysize(static_cast<size_type>(last - first)) {}
+
+  template <size_t _N>
+  constexpr span(element_type (&arr)[_N]) noexcept : _Mydata(arr), _Mysize(_N) {}
+
+  template <class _U, size_t _N, enable_if_t<is_convertible_v<_U (*)[], _Ty (*)[]>, int> = 0>
+  constexpr span(array<_U, _N>& arr) noexcept : _Mydata(arr.data()), _Mysize(_N) {}
+
+  template <class _U, size_t _N, enable_if_t<is_convertible_v<const _U (*)[], _Ty (*)[]>, int> = 0>
+  constexpr span(const array<_U, _N>& arr) noexcept : _Mydata(arr.data()), _Mysize(_N) {}
+
+  template <class _U, size_t _OtherExtent,
+            enable_if_t<is_convertible_v<_U (*)[], _Ty (*)[]>, int> = 0>
+  constexpr span(const span<_U, _OtherExtent>& other) noexcept
+      : _Mydata(other.data()), _Mysize(other.size()) {}
+
+  // Reject rvalue containers for non-const element types (matching C++20 [span.cons] dangling-span rule).
+  template <class _Cont,
+            class _Raw = remove_cv_t<remove_reference_t<_Cont>>,
+            class _Ptr = decltype(std::data(declval<_Cont&>())),
+            class _Sz = decltype(std::size(declval<_Cont&>())),
+            enable_if_t<(is_lvalue_reference_v<_Cont> || is_const_v<_Ty>) &&
+                            !_Ingine_is_std_span<_Raw>::value &&
+                            !_Ingine_is_std_array<_Raw>::value &&
+                            !is_array_v<_Raw> &&
+                            is_convertible_v<remove_pointer_t<_Ptr> (*)[], _Ty (*)[]>,
+                        int> = 0>
+  constexpr span(_Cont&& cont) noexcept : _Mydata(std::data(cont)), _Mysize(std::size(cont)) {}
+
+  constexpr pointer data() const noexcept { return _Mydata; }
+  constexpr size_type size() const noexcept { return _Mysize; }
+  constexpr size_type size_bytes() const noexcept { return _Mysize * sizeof(_Ty); }
+  constexpr bool empty() const noexcept { return _Mysize == 0; }
+  constexpr reference operator[](size_type idx) const noexcept { return _Mydata[idx]; }
+  constexpr reference front() const noexcept { return _Mydata[0]; }
+  constexpr reference back() const noexcept { return _Mydata[_Mysize - 1]; }
+  constexpr iterator begin() const noexcept { return _Mydata; }
+  constexpr iterator end() const noexcept { return _Mydata + _Mysize; }
+  constexpr reverse_iterator rbegin() const noexcept { return reverse_iterator(end()); }
+  constexpr reverse_iterator rend() const noexcept { return reverse_iterator(begin()); }
+
+  constexpr span<_Ty, dynamic_extent> subspan(size_type offset, size_type count = dynamic_extent) const noexcept {
+    return span<_Ty, dynamic_extent>(_Mydata + offset, count == dynamic_extent ? _Mysize - offset : count);
+  }
+  constexpr span<_Ty, dynamic_extent> first(size_type count) const noexcept {
+    return span<_Ty, dynamic_extent>(_Mydata, count);
+  }
+  constexpr span<_Ty, dynamic_extent> last(size_type count) const noexcept {
+    return span<_Ty, dynamic_extent>(_Mydata + (_Mysize - count), count);
+  }
+
+ private:
+  pointer _Mydata{nullptr};
+  size_type _Mysize{0};
+};
+
+static_assert(sizeof(span<int>) == 2 * sizeof(void*), "dynamic span must match MSVC 19.29 16-byte Release layout");
+static_assert(sizeof(span<int, 4>) == sizeof(void*), "fixed span must match MSVC 19.29 8-byte Release layout");
+
+}  // namespace std

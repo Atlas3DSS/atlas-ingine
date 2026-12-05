@@ -168,7 +168,15 @@ struct Glm5VerifiedCheckpoint {
 
   bool is_valid() const noexcept;
   void validate() const;
+#if __cplusplus >= 202002L
   bool operator==(const Glm5VerifiedCheckpoint&) const = default;
+#else
+  bool operator==(const Glm5VerifiedCheckpoint& o) const noexcept {
+    return manifest_sha256 == o.manifest_sha256 && shard_count == o.shard_count &&
+           source_format == o.source_format && weight_backing == o.weight_backing && verified == o.verified;
+  }
+  bool operator!=(const Glm5VerifiedCheckpoint& o) const noexcept { return !(*this == o); }
+#endif
 
   static Glm5VerifiedCheckpoint from_gguf_set(
       const Glm5GgufSet& set,
@@ -258,7 +266,39 @@ struct Glm5CacheIdentity {
   std::string persona_fingerprint;
   std::string cache_namespace;
 
+#if __cplusplus >= 202002L
   bool operator==(const Glm5CacheIdentity&) const = default;
+#else
+  bool operator==(const Glm5CacheIdentity& o) const noexcept {
+    return manifest_sha256 == o.manifest_sha256 && shard_count == o.shard_count &&
+           source_format == o.source_format && checkpoint_verified == o.checkpoint_verified &&
+           layer_schedule_sha256 == o.layer_schedule_sha256 &&
+           effective_config_sha256 == o.effective_config_sha256 && n_layers == o.n_layers &&
+           n_embd == o.n_embd && n_head == o.n_head && vocab_size == o.vocab_size &&
+           max_position_embeddings == o.max_position_embeddings && norm_rms_eps == o.norm_rms_eps &&
+           norm_eps == o.norm_eps && n_ff == o.n_ff && n_layer_dense_lead == o.n_layer_dense_lead &&
+           n_expert == o.n_expert && n_expert_used == o.n_expert_used && n_expert_shared == o.n_expert_shared &&
+           expert_weights_scale == o.expert_weights_scale && expert_weights_norm == o.expert_weights_norm &&
+           scoring_func == o.scoring_func && topk_method == o.topk_method &&
+           swiglu_limit_exp == o.swiglu_limit_exp && swiglu_limit_shexp == o.swiglu_limit_shexp &&
+           hc_mult == o.hc_mult && hc_sinkhorn_iters == o.hc_sinkhorn_iters && hc_eps == o.hc_eps &&
+           ssm_d_conv == o.ssm_d_conv && kda_num_heads == o.kda_num_heads && kda_head_dim == o.kda_head_dim &&
+           kda_gate_lower_bound == o.kda_gate_lower_bound && q_lora_rank == o.q_lora_rank &&
+           kv_lora_rank == o.kv_lora_rank && qk_nope_head_dim == o.qk_nope_head_dim &&
+           qk_rope_head_dim == o.qk_rope_head_dim && v_head_dim == o.v_head_dim &&
+           mla_use_nope == o.mla_use_nope && idx_n_head == o.idx_n_head && idx_key_dim == o.idx_key_dim &&
+           idx_kpool == o.idx_kpool && idx_top_k == o.idx_top_k &&
+           idx_kpool_select_tail == o.idx_kpool_select_tail &&
+           num_nextn_predict_layers == o.num_nextn_predict_layers &&
+           state_abi_version == o.state_abi_version && runtime_profile == o.runtime_profile &&
+           max_ctx == o.max_ctx && prefill_chunk == o.prefill_chunk && act_dtype == o.act_dtype &&
+           kv_format == o.kv_format && indexer_format == o.indexer_format &&
+           kda_state_dtype == o.kda_state_dtype && weight_backing == o.weight_backing &&
+           mtp_enabled == o.mtp_enabled && persona_key == o.persona_key &&
+           persona_fingerprint == o.persona_fingerprint && cache_namespace == o.cache_namespace;
+  }
+  bool operator!=(const Glm5CacheIdentity& o) const noexcept { return !(*this == o); }
+#endif
   void validate() const;
   bool is_valid() const noexcept;
   // Index hash ONLY (never used without validate()/is_valid() + operator== + exact token prefix).

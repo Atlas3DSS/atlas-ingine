@@ -9,6 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#ifdef _WIN32
+#include <unistd.h>
+#endif
 #include <fstream>
 #include <map>
 #include <stdexcept>
