@@ -186,6 +186,8 @@ __device__ __forceinline__ uint4 ld_dep(const void* p) {
                  : "l"(p)
                  : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(static_cast<const uint4*>(p));
 #else
     return *static_cast<const uint4*>(p);
 #endif
@@ -195,6 +197,8 @@ __device__ __forceinline__ int ld_dep(const int* p) {
     int v;
     asm volatile("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(p);
 #else
     return *p;
 #endif
@@ -204,6 +208,8 @@ __device__ __forceinline__ float ld_dep(const float* p) {
     float v;
     asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(p);
 #else
     return *p;
 #endif
@@ -213,6 +219,8 @@ __device__ __forceinline__ uint16_t ld_dep_u16(const void* p) {
     uint16_t v;
     asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(p) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(static_cast<const uint16_t*>(p));
 #else
     return *static_cast<const uint16_t*>(p);
 #endif
@@ -889,7 +897,7 @@ moe_up_kernel(const ActT* __restrict__ x, const int* __restrict__ idx, const uin
             while (kmask) {
                 const int k = __ffs(kmask) - 1;
                 kmask &= kmask - 1;
-                out[(static_cast<size_t>(n) * TOPK + k) * I + tile * (TILE / 2) + p] = ab;
+                ingine::gpu::st_mut(out + (static_cast<size_t>(n) * TOPK + k) * I + tile * (TILE / 2) + p, ab);
             }
         }
     }
@@ -1069,15 +1077,15 @@ moe_down_kernel(const ActT* __restrict__ act, const int* __restrict__ idx, const
                 acc = __fadd_rn(acc, __fmul_rn(cw.y, ext[m + 1]));
                 acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[m + 2]));
                 acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[m + 3]));
-                out[static_cast<size_t>(m) * H + ch] = __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5);
-                if (conv_hist) conv_hist[static_cast<size_t>(m) * H + ch] = ext[m + 3];  // for rollback
+                ingine::gpu::st_mut(out + static_cast<size_t>(m) * H + ch, __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5));
+                if (conv_hist) ingine::gpu::st_mut(conv_hist + static_cast<size_t>(m) * H + ch, ext[m + 3]);  // for rollback
             }
         }
 #pragma unroll
         for (int j = 0; j < 3; ++j)
 #pragma unroll
             for (int m = 1; m <= MAXM; ++m)  // constant indices keep ext[] in registers
-                if (m == M) conv_state[j * H + ch] = ext[m + j];
+                if (m == M) ingine::gpu::st_mut(conv_state + j * H + ch, ext[m + j]);
     }
 }
 
@@ -3052,15 +3060,15 @@ moe_down_combine_conv_kernel(const ActT* __restrict__ ws, const float* __restric
             acc = __fadd_rn(acc, __fmul_rn(cw.y, ext[m + 1]));
             acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[m + 2]));
             acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[m + 3]));
-            out[size_t(m) * H + ch] = __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5);
-            if (conv_hist) conv_hist[size_t(m) * H + ch] = ext[m + 3];
+            ingine::gpu::st_mut(out + size_t(m) * H + ch, __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5));
+            if (conv_hist) ingine::gpu::st_mut(conv_hist + size_t(m) * H + ch, ext[m + 3]);
         }
     }
 #pragma unroll
     for (int j = 0; j < 3; ++j)
 #pragma unroll
         for (int m = 1; m <= MAXM; ++m)
-            if (m == M) conv_state[j * H + ch] = ext[m + j];
+            if (m == M) ingine::gpu::st_mut(conv_state + j * H + ch, ext[m + j]);
 }
 
 void require(bool ok, const char* what) {

@@ -140,6 +140,8 @@ bool run(Rng& rng, const Case& cs) {
   const std::vector<float> kconv = randn_bf16(rng, 4 * C, 0.3), vconv = randn_bf16(rng, 4 * C, 0.3);  // [C,4] | [4,C]
   const std::vector<float> ck0 = randn_bf16(rng, 3 * C, 1.0), cv0 = randn_bf16(rng, 3 * C, 1.0);
   Cache cache = make_cache(rng, rows, fp8, q4);
+  const std::vector<uint8_t> kb_init = full ? std::vector<uint8_t>{} : cache.dk->download();
+  const std::vector<uint8_t> vb_init = full ? std::vector<uint8_t>{} : cache.dv->download();
   DeviceArray<float> dproj(proj), dqs(q_scale), drs(r_scale), drp(rel_proj), dkc(kconv), dvc(vconv), dck(ck0),
       dcv(cv0);
   std::vector<int64_t> kpos = cs.kpos;
@@ -383,6 +385,38 @@ bool run(Rng& rng, const Case& cs) {
       for (size_t i = 0; i < again.size(); ++i) diff += std::memcmp(&again[i], &out_first[i], 2) != 0;
     }
     std::printf("%s %s stale rows after p0 + M: %zu output values differ\n", diff ? "FAIL" : "PASS", n.c_str(), diff);
+    ok &= diff == 0;
+  } else {
+    // Masked/unused/rejected sliding-ring slots (kpos < 0, kpos >= p0, or outside WIN) must never leak into
+    // outputs even when poisoned with NaN/Inf/random bytes. Keep a local RNG so downstream case seeds stay unchanged.
+    const size_t rb = size_t(C) * 2;
+    const uint16_t pos_inf = ingine::kActIsFP16 ? uint16_t(0x7c00u) : uint16_t(0x7f80u);
+    Rng poison_rng(0x51a1e000ULL ^ (uint64_t(p0) << 16) ^ uint64_t(M));
+    size_t diff = 0;
+    for (int rep = 0; rep < 2; ++rep) {
+      std::vector<uint8_t> kb = kb_init, vb = vb_init;
+      for (int r = 0; r < rows; ++r) {
+        const int64_t kp = kpos[r];
+        if (kp >= 0 && kp < p0 && p0 - kp < WIN) continue;
+        for (size_t i = 0; i < rb; i += 2) {
+          const uint16_t pat = (rep == 0) ? ((i & 2) ? uint16_t(0x7fc0u) : pos_inf)
+                                          : uint16_t(poison_rng.next() & 0xffffu);
+          std::memcpy(kb.data() + size_t(r) * rb + i, &pat, 2);
+          std::memcpy(vb.data() + size_t(r) * rb + i, &pat, 2);
+        }
+      }
+      cache.dk->upload(kb);
+      cache.dv->upload(vb);
+      dck.upload(ck0);
+      dcv.upload(cv0);
+      dkpos.upload(kpos);
+      attn::attn_decode(a, g_stream);
+      INGINE_TEST_CUDA(cudaStreamSynchronize(g_stream));
+      const std::vector<ingine::ActT> again = out.download();
+      for (size_t i = 0; i < again.size(); ++i) diff += std::memcmp(&again[i], &out_first[i], 2) != 0;
+    }
+    std::printf("%s %s masked sliding-ring slots poisoned: %zu output values differ\n", diff ? "FAIL" : "PASS",
+                n.c_str(), diff);
     ok &= diff == 0;
   }
   return ok;

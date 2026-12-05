@@ -17,8 +17,8 @@ __device__ __forceinline__ float bf(const ActT& x) { return act::to_float(x); }
 
 // One element of a key/value cache: BF16, or E4M3 without a scale (nearest even, saturating at +-448).
 __device__ __forceinline__ void store_cache(void* cache, size_t at, float x, bool fp8) {
-  if (fp8) static_cast<uint8_t*>(cache)[at] = ingine::gpu::float_to_e4m3fn_sat(x);
-  else static_cast<ActT*>(cache)[at] = act::from_float(x);
+  if (fp8) ingine::gpu::st_mut(static_cast<uint8_t*>(cache) + at, ingine::gpu::float_to_e4m3fn_sat(x));
+  else ingine::gpu::st_mut(static_cast<ActT*>(cache) + at, act::from_float(x));
 }
 // 2 E4M3 (low 16 bits of u) -> Act2T, exact across CUDA (sm_70..sm_120a) and HIP.
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {

@@ -80,7 +80,9 @@ struct ProjEpi {
     return -1;
   }
   __device__ const ActT* x_of(int i) const { return xin + size_t(i) * M * H; }
-  __device__ void store1(int row, int m, float v) const { out[size_t(m) * R + row] = round_bf16(v); }
+  __device__ void store1(int row, int m, float v) const {
+    ingine::gpu::st_mut(out + size_t(m) * R + row, round_bf16(v));
+  }
 };
 
 template <int M, int KStride>
@@ -99,7 +101,7 @@ struct ProjRawEpi {
     return -1;
   }
   __device__ const ActT* x_of(int i) const { return xin + size_t(i) * M * KStride; }
-  __device__ void store1(int row, int m, float v) const { out[size_t(m) * R + row] = v; }
+  __device__ void store1(int row, int m, float v) const { ingine::gpu::st_mut(out + size_t(m) * R + row, v); }
 };
 
 template <int M>
@@ -112,7 +114,7 @@ struct HeadEpi {
   __device__ int input_of(int) const { return 0; }
   __device__ const ActT* x_of(int) const { return x; }
   __device__ void store1(int row, int m, float v) const {
-    out[size_t(m) * V + row] = tanhf(round_bf16(v) / 30.f) * 30.f;
+    ingine::gpu::st_mut(out + size_t(m) * V + row, tanhf(round_bf16(v) / 30.f) * 30.f);
   }
 };
 
@@ -126,7 +128,9 @@ struct GemvEpi {
   float* out;  // [M, R]
   __device__ int input_of(int) const { return 0; }
   __device__ const ActT* x_of(int) const { return x; }
-  __device__ void store1(int row, int m, float v) const { out[size_t(m) * R + row] = round_bf16(v); }
+  __device__ void store1(int row, int m, float v) const {
+    ingine::gpu::st_mut(out + size_t(m) * R + row, round_bf16(v));
+  }
 };
 
 template <int M>

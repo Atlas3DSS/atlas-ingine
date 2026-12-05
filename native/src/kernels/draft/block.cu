@@ -51,7 +51,12 @@ __device__ __forceinline__ uint4 mix_row(const ActT* f, int c, const float (&a)[
                                          float* scratch) {
   uint4 fv[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) fv[j] = *reinterpret_cast<const uint4*>(f + j * H + c);
+  for (int j = 0; j < 4; ++j)
+#if defined(__HIP_DEVICE_COMPILE__)
+    fv[j] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(f + j * H + c));
+#else
+    fv[j] = *reinterpret_cast<const uint4*>(f + j * H + c);
+#endif
   float m[8];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
@@ -236,22 +241,22 @@ __global__ void __launch_bounds__(ROW_THREADS) round_rows_kernel(DraftParams* p,
     } else {
       unpack8(aux[0], x);
     }
-    *reinterpret_cast<uint4*>(O.res + size_t(r) * H + c) = pack8(x);
-    *reinterpret_cast<uint4*>(O.xn + size_t(r) * H + c) = rms_norm(x, wv, scratch);
-    if (r == 0 && threadIdx.x < GAMMA) O.picks[threadIdx.x] = 0ull;
+    ingine::gpu::st_mut(reinterpret_cast<uint4*>(O.res + size_t(r) * H + c), pack8(x));
+    ingine::gpu::st_mut(reinterpret_cast<uint4*>(O.xn + size_t(r) * H + c), rms_norm(x, wv, scratch));
+    if (r == 0 && threadIdx.x < GAMMA) ingine::gpu::st_mut(O.picks + threadIdx.x, 0ull);
     return;
   }
   const ActT* f = feats + size_t(r) * 4 * H;
   if (part == 3) {
-    if (r == n - 1) *reinterpret_cast<uint4*>(O.f_rnn + c) = mix_row(f, c, a, wv, scratch);
+    if (r == n - 1) ingine::gpu::st_mut(reinterpret_cast<uint4*>(O.f_rnn + c), mix_row(f, c, a, wv, scratch));
     return;
   }
   uint4* out = reinterpret_cast<uint4*>(O.xin + (size_t(part) * BLOCK + r) * H + c);
   if (r >= n) {
-    *out = make_uint4(0, 0, 0, 0);
+    ingine::gpu::st_mut(out, make_uint4(0, 0, 0, 0));
     return;
   }
-  *out = mix_row(f, c, a, wv, scratch);
+  ingine::gpu::st_mut(out, mix_row(f, c, a, wv, scratch));
 }
 
 // grid (BLOCK rows, KV_HEADS, 3 layers), block 128
@@ -317,8 +322,8 @@ __global__ void __launch_bounds__(ROW_THREADS) add_rmsnorm_kernel(ActT* res, con
   const float d[8] = {d0.x, d0.y, d0.z, d0.w, d1.x, d1.y, d1.z, d1.w};
 #pragma unroll
   for (int j = 0; j < 8; ++j) x[j] = bf_round(__fadd_rn(x[j], d[j]));
-  *reinterpret_cast<uint4*>(res + at) = pack8(x);
-  *reinterpret_cast<uint4*>(xn + at) = rms_norm(x, wv, scratch);
+  ingine::gpu::st_mut(reinterpret_cast<uint4*>(res + at), pack8(x));
+  ingine::gpu::st_mut(reinterpret_cast<uint4*>(xn + at), rms_norm(x, wv, scratch));
 }
 
 __global__ void silu_mul_kernel(const float* gu, int rows, int inter, ActT* out) {
@@ -334,7 +339,7 @@ __global__ void silu_mul_kernel(const float* gu, int rows, int inter, ActT* out)
 
 __global__ void fill_kernel(float* x, size_t n, float value) {
   for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-    x[i] = value;
+    ingine::gpu::st_mut(x + i, value);
 }
 
 __global__ void set_segment_rows_kernel(int* seg, int rows) {

@@ -37,14 +37,6 @@ CUDA_ONLY_FILES: set[str] = {
     "native/src/core/platos_key_cuda.cu",
     "native/src/core/cuda_compat.h",
     "native/src/core/nvtx.h",
-    "native/src/core/decode_graph.h",
-    "native/src/core/gpu_compat.h",
-    "native/src/core/hal.h",
-    "native/src/core/device.h",
-    "native/src/core/act.h",
-    "native/src/core/pdl.cuh",
-    "native/src/kernels/common/arch_ops.cuh",
-    "native/src/kernels/common/warp.cuh",
     "native/src/model/deepseek/cuda_ops.cu",
     "native/src/model/deepseek/cuda_ops.h",
     "native/src/model/deepseek/cuda_tc_gemm.cu",
@@ -76,6 +68,7 @@ CUDA_ONLY_TEST_PREFIXES: tuple[str, ...] = (
 )
 
 GCC_SYMBOL_ALIAS_ASM_RE = re.compile(r'\basm\s*\(\s*"__(?:real|wrap)_')
+COMPILER_BARRIER_ASM_RE = re.compile(r'\b(?:__asm__|asm)\s*(?:volatile\s*)?\(\s*""\s*:::\s*"memory"\s*\)')
 
 RAW_CUDA_HEADER_RE = re.compile(
     r"^\s*#\s*include\s*<(cuda_runtime(?:_api)?\.h|cuda\.h|cuda_fp8\.h|cuda_fp16\.h|"
@@ -106,26 +99,30 @@ CUDA_ONLY_SYMBOL_RES: list[tuple[str, re.Pattern[str]]] = [
 ACT_PTR_DECL_RE = re.compile(
     r"\b(?:ActT|__nv_bfloat16|hip_bfloat16|__hip_bfloat16)\s*\*\s*(?:__restrict__\s*)?(?:const\s+)?([A-Za-z_]\w*)\b"
 )
-LDG_ARG_IDENT_RE = re.compile(r"\b__ldg\s*\(\s*([A-Za-z_]\w*)(?:\s*[\+\-])")
+TEMPLATE_TYPE_PARAM_RE = re.compile(r"\b(?:typename|class)\s+([A-Za-z_]\w*)\b")
+LDG_ARG_IDENT_RE = re.compile(r"\b__ldg\s*\(\s*([A-Za-z_]\w*)(?:\s*(?:[\+\-\)]|,))")
 
 CUDACC_ONLY_IF_RE = re.compile(
     r"^\s*#\s*(?:ifdef\s+__CUDACC__\s*$|if\s+defined\s*\(\s*__CUDACC__\s*\)\s*$)"
 )
 HD_MACRO_DEFINE_RE = re.compile(r"^\s*#\s*define\s+\w+.*\b(?:__host__|__device__)\b")
 
+# Only guards true across BOTH HIP host and device passes exclude their `#else` branch from HIP compilation.
+# `__HIP_DEVICE_COMPILE__` is undefined during the HIP host pass, so `#if defined(__HIP_DEVICE_COMPILE__) ... #else ...`
+# compiles its `#else` branch under HIP and MUST NOT mark `#else` as CUDA-only.
 HIP_ONLY_GUARD_RE = re.compile(
-    r"^\s*#\s*(?:ifdef\s+(?:__HIP__|__HIPCC__|__HIP_DEVICE_COMPILE__)\s*$|"
-    r"(?:if|elif)\b.*(?:defined\s*\(\s*(?:__HIP__|__HIPCC__|__HIP_DEVICE_COMPILE__)\s*\)|INGINE_BACKEND_HIP))"
+    r"^\s*#\s*(?:ifdef\s+(?:__HIP__|__HIPCC__)\s*$|"
+    r"(?:if|elif)\b.*(?:defined\s*\(\s*(?:__HIP__|__HIPCC__)\s*\)|INGINE_BACKEND_HIP))"
 )
 
 CUDA_ONLY_GUARD_RE = re.compile(
-    r"^\s*#\s*(?:ifndef\s+(?:__HIP__|__HIPCC__|__HIP_DEVICE_COMPILE__)\s*$|"
+    r"^\s*#\s*(?:ifndef\s+(?:__HIP__|__HIPCC__)\s*$|"
     r"(?:if|elif)\b.*("
     r"INGINE_BACKEND_CUDA"
     r"|__CUDA_ARCH__"
     r"|INGINE_TP_SIZE\s*>\s*1"
     r"|CUDART_VERSION\s*>=\s*12080"
-    r"|!\s*defined\s*\(\s*(?:__HIP__|__HIPCC__|__HIP_DEVICE_COMPILE__)\s*\)"
+    r"|!\s*defined\s*\(\s*(?:__HIP__|__HIPCC__)\s*\)"
     r"))",
 )
 
@@ -205,9 +202,13 @@ def audit_cpp_file(path: Path, rel: str) -> list[str]:
         return violations
 
     # Track nested #if stack: (is_hip_excluded, is_hip_only_branch, is_cudacc_only_if).
-    # `#else` flips a pure `#ifdef __HIP__` frame to hip_excluded=True (CUDA/non-HIP only).
+    # `#else` flips a pure `#ifdef __HIP__` / `INGINE_BACKEND_HIP` frame to hip_excluded=True (CUDA/non-HIP only).
     guard_stack: list[tuple[bool, bool, bool]] = []
     act_ptr_names: set[str] = set()
+    template_type_names: set[str] = set()
+    template_ptr_names: set[str] = set()
+    brace_depth = 0
+    template_scope_depth: int | None = None
     in_bc = False
     for lineno, raw in enumerate(lines, 1):
         code, in_bc = _strip_comments_line(raw, in_bc)
@@ -241,29 +242,57 @@ def audit_cpp_file(path: Path, rel: str) -> list[str]:
                 f"{rel}:{lineno}: __host__/__device__ macro guarded by __CUDACC__ without __HIPCC__: {stripped}"
             )
 
-        if any(frame[0] for frame in guard_stack):
-            continue
+        open_b = code.count("{")
+        close_b = code.count("}")
+        if not any(frame[0] for frame in guard_stack):
+            tmpl_m = re.search(r"\btemplate\s*<([^>]*)>", code)
+            if tmpl_m:
+                params = set(TEMPLATE_TYPE_PARAM_RE.findall(tmpl_m.group(1)))
+                if params:
+                    template_type_names = params
+                    template_ptr_names = set()
+                    template_scope_depth = brace_depth
+            if template_type_names:
+                t_alt = "|".join(re.escape(t) for t in sorted(template_type_names))
+                for pm in re.finditer(
+                    rf"\b(?:{t_alt})\s*\*\s*(?:__restrict__\s*)?(?:const\s+)?([A-Za-z_]\w*)\b", code
+                ):
+                    template_ptr_names.add(pm.group(1))
+            for m in ACT_PTR_DECL_RE.finditer(code):
+                act_ptr_names.add(m.group(1))
 
-        for m in ACT_PTR_DECL_RE.finditer(code):
-            act_ptr_names.add(m.group(1))
+            if RAW_CUDA_HEADER_RE.search(code):
+                violations.append(f"{rel}:{lineno}: unguarded CUDA-only header include: {stripped}")
+            matched_ldg_bf16 = False
+            for label, pat in CUDA_ONLY_SYMBOL_RES:
+                if pat.search(code):
+                    if label == "inline_ptx_asm" and (
+                        GCC_SYMBOL_ALIAS_ASM_RE.search(code) or COMPILER_BARRIER_ASM_RE.search(code)
+                    ):
+                        continue
+                    if label in ("hip_ldg_bf16_act", "hip_ldg_bf16_cast"):
+                        matched_ldg_bf16 = True
+                    violations.append(f"{rel}:{lineno}: unguarded {label} in HIP-compiled path: {stripped}")
+            if not matched_ldg_bf16:
+                for m in LDG_ARG_IDENT_RE.finditer(code):
+                    ident = m.group(1)
+                    if ident in act_ptr_names:
+                        violations.append(
+                            f"{rel}:{lineno}: unguarded hip_ldg_bf16_ptr on '{ident}' in HIP-compiled path: {stripped}"
+                        )
+                        break
+                    if ident in template_ptr_names:
+                        violations.append(
+                            f"{rel}:{lineno}: unguarded hip_ldg_template_ptr on '{ident}' in HIP-compiled path "
+                            f"(missing hip_bfloat16 overload on HIP host/device pass): {stripped}"
+                        )
+                        break
 
-        if RAW_CUDA_HEADER_RE.search(code):
-            violations.append(f"{rel}:{lineno}: unguarded CUDA-only header include: {stripped}")
-        matched_ldg_bf16 = False
-        for label, pat in CUDA_ONLY_SYMBOL_RES:
-            if pat.search(code):
-                if label == "inline_ptx_asm" and GCC_SYMBOL_ALIAS_ASM_RE.search(code):
-                    continue
-                if label in ("hip_ldg_bf16_act", "hip_ldg_bf16_cast"):
-                    matched_ldg_bf16 = True
-                violations.append(f"{rel}:{lineno}: unguarded {label} in HIP-compiled path: {stripped}")
-        if not matched_ldg_bf16:
-            for m in LDG_ARG_IDENT_RE.finditer(code):
-                if m.group(1) in act_ptr_names:
-                    violations.append(
-                        f"{rel}:{lineno}: unguarded hip_ldg_bf16_ptr on '{m.group(1)}' in HIP-compiled path: {stripped}"
-                    )
-                    break
+        brace_depth = max(0, brace_depth + open_b - close_b)
+        if template_scope_depth is not None and close_b > 0 and brace_depth <= template_scope_depth:
+            template_type_names = set()
+            template_ptr_names = set()
+            template_scope_depth = None
 
     return violations
 

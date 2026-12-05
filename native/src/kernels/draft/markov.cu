@@ -103,7 +103,14 @@ __global__ void __launch_bounds__(TOPK_THREADS) topk_hist_hi_kernel(const float*
   const float* x = base + size_t(row) * V;
   int b, e;
   slice_range(V, s, b, e);
-  for (int i = b + threadIdx.x; i < e; i += TOPK_THREADS) atomicAdd(&hist[key16(x[i]) >> 8], 1u);
+  for (int i = b + threadIdx.x; i < e; i += TOPK_THREADS) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float xv = ingine::gpu::ld_mut(x + i);
+#else
+    const float xv = x[i];
+#endif
+    atomicAdd(&hist[key16(xv) >> 8], 1u);
+  }
   __syncthreads();
   if (hist[threadIdx.x] != 0) atomicAdd(&ws[row].total_hi[threadIdx.x], hist[threadIdx.x]);
 }
@@ -122,7 +129,11 @@ __global__ void __launch_bounds__(TOPK_THREADS) topk_hist_lo_kernel(const float*
   int b, e;
   slice_range(V, s, b, e);
   for (int i = b + threadIdx.x; i < e; i += TOPK_THREADS) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t k = key16(ingine::gpu::ld_mut(x + i));
+#else
     const uint32_t k = key16(x[i]);
+#endif
     if ((k >> 8) == b1) atomicAdd(&hist[k & 255], 1u);
   }
   __syncthreads();
@@ -160,7 +171,11 @@ __global__ void __launch_bounds__(TOPK_THREADS) topk_collect_kernel(const float*
     float v = 0.f;
     uint32_t k = 0;
     if (i < e) {
+#if defined(__HIP_DEVICE_COMPILE__)
+      v = ingine::gpu::ld_mut(x + i);
+#else
       v = x[i];
+#endif
       k = key16(v);
     }
     const bool gt = i < e && k > T, tie = i < e && k == T;
@@ -268,13 +283,21 @@ __global__ void __launch_bounds__(PRE_THREADS) markov_pre_kernel(const ActT* __r
 #pragma unroll
       for (int i = 0; i < GAMMA; ++i) {
         float z[8];
+#if defined(__HIP_DEVICE_COMPILE__)
+        unpack8(ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(h + size_t(i) * H + col)), z);
+#else
         unpack8(*reinterpret_cast<const uint4*>(h + size_t(i) * H + col), z);
+#endif
 #pragma unroll
         for (int e = 0; e < 8; ++e) acc[i] = fmaf(w[e], z[e], acc[i]);
       }
     } else {
       float z[8];
+#if defined(__HIP_DEVICE_COMPILE__)
+      unpack8(ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(f_rnn + (col - H))), z);
+#else
       unpack8(*reinterpret_cast<const uint4*>(f_rnn + (col - H)), z);
+#endif
       float s = 0.f;
 #pragma unroll
       for (int e = 0; e < 8; ++e) s = fmaf(w[e], z[e], s);
@@ -285,7 +308,7 @@ __global__ void __launch_bounds__(PRE_THREADS) markov_pre_kernel(const ActT* __r
 #pragma unroll
   for (int i = 0; i < GAMMA; ++i) {
     const float t = warp_sum(acc[i]);
-    if (lane == 0) part[i * RNN_OUT + row] = t;
+    if (lane == 0) ingine::gpu::st_mut(part + i * RNN_OUT + row, t);
   }
 }
 
@@ -314,7 +337,11 @@ __global__ void __launch_bounds__(256) markov_step_kernel(int i, const ActT* __r
   pdl_wait();
   const int prev = step_prev(i, picks, cand_idx, p);
   float z0[8], z1[8];
+#if defined(__HIP_DEVICE_COMPILE__)
+  unpack8(ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(state + size_t(i) * RANK + 8 * lane)), z0);
+#else
   unpack8(*reinterpret_cast<const uint4*>(state + size_t(i) * RANK + 8 * lane), z0);
+#endif
   unpack8(*reinterpret_cast<const uint4*>(w1 + size_t(prev) * RANK + 8 * lane), z1);
   float raw[3];
 #pragma unroll
@@ -328,17 +355,26 @@ __global__ void __launch_bounds__(256) markov_step_kernel(int i, const ActT* __r
     for (int e = 0; e < 8; ++e) acc = fmaf(w0[e], z0[e], fmaf(wv1[e], z1[e], acc));
     acc = warp_sum(acc);
     // raw = bf16(bf16(z . w) + b)
-    raw[g] = bf_round(__fadd_rn(bf_round(acc + part[i * RNN_OUT + row]), bf(rnn_b[row])));
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float pv = ingine::gpu::ld_mut(part + i * RNN_OUT + row);
+#else
+    const float pv = part[i * RNN_OUT + row];
+#endif
+    raw[g] = bf_round(__fadd_rn(bf_round(acc + pv), bf(rnn_b[row])));
   }
   if (lane == 0) {
     const float gate = bf_round(__fdiv_rn(1.f, __fadd_rn(1.f, expf(-raw[0]))));
     const float cell = bf_round(tanhf(raw[1]));
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float s = bf(ingine::gpu::ld_mut(state + size_t(i) * RANK + j));
+#else
     const float s = bf(state[size_t(i) * RANK + j]);
+#endif
     const float gs = bf_round(__fmul_rn(gate, s));
     const float om = bf_round(__fsub_rn(1.f, gate));
     const float oc = bf_round(__fmul_rn(om, cell));
-    state[size_t(i + 1) * RANK + j] = act::from_float(__fadd_rn(gs, oc));
-    latent[j] = act::from_float(tanhf(raw[2]));
+    ingine::gpu::st_mut(state + size_t(i + 1) * RANK + j, act::from_float(__fadd_rn(gs, oc)));
+    ingine::gpu::st_mut(latent + j, act::from_float(tanhf(raw[2])));
   }
 }
 
@@ -355,7 +391,11 @@ __global__ void __launch_bounds__(256) markov_logits_kernel(int i, const ActT* _
   const int c = ingine::gpu::ld_mut(cand_idx + at);
   float w[8], l[8];
   unpack8(*reinterpret_cast<const uint4*>(fold_w + size_t(c) * RANK + 8 * lane), w);
+#if defined(__HIP_DEVICE_COMPILE__)
+  unpack8(ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(latent + 8 * lane)), l);
+#else
   unpack8(*reinterpret_cast<const uint4*>(latent + 8 * lane), l);
+#endif
   float acc = 0.f;
 #pragma unroll
   for (int e = 0; e < 8; ++e) acc = fmaf(w[e], l[e], acc);

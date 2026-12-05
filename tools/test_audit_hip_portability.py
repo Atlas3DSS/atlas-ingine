@@ -95,6 +95,49 @@ class TestAuditHipPortability(unittest.TestCase):
         )
         self.assertEqual(self._audit_snippet(good, "native/src/kernels/common/foo.h"), [])
 
+    def test_catches_hip_host_pass_ldg_in_gpu_compat_template(self) -> None:
+        # Exact Pass-7 regression: `#if defined(__HIP_DEVICE_COMPILE__) ... #else return __ldg(ptr); #endif`
+        # compiles the `#else` branch during the HIP host pass, where hip_ldg.h lacks a hip_bfloat16 overload.
+        bad_compat = (
+            "template <typename T>\n"
+            "__device__ __forceinline__ T ld_mut(const T* ptr) noexcept {\n"
+            "#if defined(__HIP_DEVICE_COMPILE__)\n"
+            "  return *ptr;\n"
+            "#else\n"
+            "  return __ldg(ptr);\n"
+            "#endif\n"
+            "}\n"
+        )
+        vs = self._audit_snippet(bad_compat, "native/src/core/gpu_compat.h")
+        self.assertTrue(any("hip_ldg_template_ptr" in v for v in vs), f"expected template __ldg catch, got {vs}")
+
+        bad_host_else_trap = (
+            "__device__ void f() {\n"
+            "#if defined(__HIP_DEVICE_COMPILE__)\n"
+            "  __builtin_trap();\n"
+            "#else\n"
+            "  __trap();\n"
+            "#endif\n"
+            "}\n"
+        )
+        vs_trap = self._audit_snippet(bad_host_else_trap, "native/src/core/gpu_compat.h")
+        self.assertTrue(any("cuda_trap" in v for v in vs_trap), f"expected host-pass __trap catch, got {vs_trap}")
+
+        good_compat = (
+            "template <typename T>\n"
+            "__device__ __forceinline__ T ld_mut(const T* ptr) noexcept {\n"
+            "#if defined(__HIP_DEVICE_COMPILE__)\n"
+            "  return *ptr;\n"
+            "#elif defined(__CUDA_ARCH__)\n"
+            "  return __ldg(ptr);\n"
+            "#else\n"
+            "  return *ptr;\n"
+            "#endif\n"
+            "}\n"
+        )
+        self.assertEqual(self._audit_snippet(good_compat, "native/src/core/gpu_compat.h"), [])
+        self.assertNotIn("native/src/core/gpu_compat.h", audit.CUDA_ONLY_FILES)
+
     def test_cmake_qwen38_cpu_hip_link_check(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

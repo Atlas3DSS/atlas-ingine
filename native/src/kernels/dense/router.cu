@@ -174,8 +174,8 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const ActT* _
     float sum = my_s;
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffu, sum, o);
-    idx[m * TOPK + t] = sel_e[t];
-    wts[m * TOPK + t] = my_s / (sum + 1e-20f) * 8.f;
+    ingine::gpu::st_mut(idx + m * TOPK + t, sel_e[t]);
+    ingine::gpu::st_mut(wts + m * TOPK + t, my_s / (sum + 1e-20f) * 8.f);
   }
 }
 
@@ -277,8 +277,8 @@ __global__ void __launch_bounds__(NT) router_sm8x_select_kernel(const float* __r
     float sum = my_s;
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffu, sum, o);
-    idx[m * TOPK + t] = sel_e[t];
-    wts[m * TOPK + t] = my_s / (sum + 1e-20f) * 8.f;
+    ingine::gpu::st_mut(idx + m * TOPK + t, sel_e[t]);
+    ingine::gpu::st_mut(wts + m * TOPK + t, my_s / (sum + 1e-20f) * 8.f);
   }
 }
 
@@ -636,8 +636,8 @@ __device__ __forceinline__ void router_select_hooked_device(
       my_w = my_s / (sum + 1e-20f) * 8.f;
     }
     const int dst_k = ((flags & persona::kRouterSlotPermute) != 0u) ? int(hook->slot_perm[t]) : t;
-    idx[m * TOPK + dst_k] = my_e;
-    wts[m * TOPK + dst_k] = my_w;
+    ingine::gpu::st_mut(idx + m * TOPK + dst_k, my_e);
+    ingine::gpu::st_mut(wts + m * TOPK + dst_k, my_w);
     if ((flags & persona::kRouterTap) != 0u && tok_pos >= 0 && tok_pos < hook->tap_max_pos) {
       if (hook->tap_idx) hook->tap_idx[std::size_t(tok_pos) * TOPK + dst_k] = my_e;
       if (hook->tap_wts) hook->tap_wts[std::size_t(tok_pos) * TOPK + dst_k] = my_w;

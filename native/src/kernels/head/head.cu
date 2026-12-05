@@ -142,7 +142,11 @@ __device__ __forceinline__ bool is_banned(int v, BannedTokens b) {
 }
 
 __device__ __forceinline__ float load_logit(const float* row, int v, BannedTokens b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return is_banned(v, b) ? -CUDART_INF_F : ingine::gpu::ld_mut(row + v);
+#else
   return is_banned(v, b) ? -CUDART_INF_F : row[v];
+#endif
 }
 
 __global__ void __launch_bounds__(kBlock) argmax_kernel(const float* __restrict__ logits, int V, long long stride,
@@ -445,8 +449,8 @@ __global__ void __launch_bounds__(kFast) select_stage1_kernel(const float* __res
       s = load_logit(row, v, banned);
     } else if constexpr (S == Score::GumbelLogit) {
       if (is_banned(v, banned)) continue;
-      const float z = __fmul_rn(row[v], inv_t);
-      if (thr && fkey(z) < thr[r]) continue;
+      const float z = __fmul_rn(ingine::gpu::ld_mut(row + v), inv_t);
+      if (thr && fkey(z) < ingine::gpu::ld_mut(thr + r)) continue;
       s = __fadd_rn(z, gumbel(seed, counter, static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(v)));
     } else {
       const float p = ingine::gpu::ld_mut(row + v);
@@ -500,7 +504,7 @@ __global__ void __launch_bounds__(kFast) softmax_stage1_kernel(const float* __re
   float s = 0.f;
   if (m > -CUDART_INF_F)
     for (int v = v0 + threadIdx.x; v < v1; v += kFast)
-      if (!is_banned(v, banned)) s += expf(__fmul_rn(row[v], inv_t) - m);
+      if (!is_banned(v, banned)) s += expf(__fmul_rn(ingine::gpu::ld_mut(row + v), inv_t) - m);
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   __syncthreads();
   if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = s;
@@ -546,8 +550,8 @@ __global__ void __launch_bounds__(kFast) select_kernel(const float* __restrict__
       s = load_logit(row, v, banned);
     } else if constexpr (S == Score::GumbelLogit) {
       if (is_banned(v, banned)) continue;
-      const float z = __fmul_rn(row[v], inv_t);
-      if (thr && fkey(z) < thr[r]) continue;
+      const float z = __fmul_rn(ingine::gpu::ld_mut(row + v), inv_t);
+      if (thr && fkey(z) < ingine::gpu::ld_mut(thr + r)) continue;
       s = __fadd_rn(z, gumbel(seed, counter, static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(v)));
     } else {
       const float p = ingine::gpu::ld_mut(row + v);
@@ -600,7 +604,7 @@ __global__ void __launch_bounds__(kFast) softmax_stats_kernel(const float* __res
   float s = 0.f;
   if (m > -CUDART_INF_F)
     for (int v = v0 + threadIdx.x; v < v1; v += kFast)
-      if (!is_banned(v, banned)) s += expf(__fmul_rn(row[v], inv_t) - m);
+      if (!is_banned(v, banned)) s += expf(__fmul_rn(ingine::gpu::ld_mut(row + v), inv_t) - m);
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   __syncthreads();
   if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = s;
@@ -635,8 +639,14 @@ __global__ void __launch_bounds__(kFast) softmax_write_kernel(const float* __res
   const float zmax = ingine::gpu::ld_mut(&part->zmax[r]), sum = ingine::gpu::ld_mut(&part->sum[r]);
   const int chunk = (V + kParts - 1) / kParts;
   const int v1 = min(V, (b + 1) * chunk);
-  for (int v = b * chunk + threadIdx.x; v < v1; v += kFast)
-    ingine::gpu::st_mut(pr + v, is_banned(v, banned) ? 0.f : expf(__fmul_rn(row[v], inv_t) - zmax) / sum);
+  for (int v = b * chunk + threadIdx.x; v < v1; v += kFast) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float rv = ingine::gpu::ld_mut(row + v);
+#else
+    const float rv = row[v];
+#endif
+    ingine::gpu::st_mut(pr + v, is_banned(v, banned) ? 0.f : expf(__fmul_rn(rv, inv_t) - zmax) / sum);
+  }
 }
 
 #if !(defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP)

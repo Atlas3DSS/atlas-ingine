@@ -342,6 +342,9 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, std::uint64_t pol) {
                      : "l"(ptr)
                      : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    static_cast<void>(pol);
+    return ingine::gpu::ld_mut(static_cast<const uint4*>(ptr));
 #else
     static_cast<void>(pol);
     return *static_cast<const uint4*>(ptr);
@@ -359,6 +362,9 @@ __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
     else
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    static_cast<void>(pol);
+    return ingine::gpu::ld_mut(static_cast<const uint2*>(ptr));
 #else
     static_cast<void>(pol);
     return *static_cast<const uint2*>(ptr);
@@ -393,6 +399,9 @@ __device__ __forceinline__ uint16_t ld_kv2(const void* ptr, std::uint64_t pol) {
     else
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".u16 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    static_cast<void>(pol);
+    return ingine::gpu::ld_mut(static_cast<const uint16_t*>(ptr));
 #else
     static_cast<void>(pol);
     return *static_cast<const uint16_t*>(ptr);
@@ -542,30 +551,33 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
             b.k[u] = b.v[u] = KV{};
             b.kp[u] = -1;
             if (j < old_end) {
-                if constexpr (Q4) {
-                    const uint8_t* krow = p.k_pages
-                        ? (static_cast<const uint8_t*>(p.k_pages[j >> p.page_shift]) +
-                           size_t(j & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
-                        : (reinterpret_cast<const uint8_t*>(p.k_cache) + size_t(j) * Q4_ROW_B);
-                    const uint8_t* vrow = p.v_pages
-                        ? (static_cast<const uint8_t*>(p.v_pages[j >> p.page_shift]) +
-                           size_t(j & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
-                        : (reinterpret_cast<const uint8_t*>(p.v_cache) + size_t(j) * Q4_ROW_B);
-                    b.k[u] = Q4Chunk{ld_kv4(krow + g * 64 + c * 4, kvpol),
-                                     ld_kv2(krow + Q4_NIB_B + g * 8 + (c >> 2) * 2, kvpol)};
-                    b.v[u] = Q4Chunk{ld_kv4(vrow + g * 64 + c * 4, kvpol),
-                                     ld_kv2(vrow + Q4_NIB_B + g * 8 + (c >> 2) * 2, kvpol)};
-                } else {
-                    const size_t off = (size_t(j) * HKV + g) * D + c * 8;
-                    if constexpr (F8) {
-                        b.k[u] = ld_kv8(kc + off, kvpol);
-                        b.v[u] = ld_kv8(vc + off, kvpol);
+                const int kp = FULL ? j : int(ld_s64(p.kpos + j));
+                b.kp[u] = kp;
+                if (FULL || (kp >= 0 && kp < p0 && (p0 - kp) < WIN)) {
+                    if constexpr (Q4) {
+                        const uint8_t* krow = p.k_pages
+                            ? (static_cast<const uint8_t*>(p.k_pages[j >> p.page_shift]) +
+                               size_t(j & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
+                            : (reinterpret_cast<const uint8_t*>(p.k_cache) + size_t(j) * Q4_ROW_B);
+                        const uint8_t* vrow = p.v_pages
+                            ? (static_cast<const uint8_t*>(p.v_pages[j >> p.page_shift]) +
+                               size_t(j & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
+                            : (reinterpret_cast<const uint8_t*>(p.v_cache) + size_t(j) * Q4_ROW_B);
+                        b.k[u] = Q4Chunk{ld_kv4(krow + g * 64 + c * 4, kvpol),
+                                         ld_kv2(krow + Q4_NIB_B + g * 8 + (c >> 2) * 2, kvpol)};
+                        b.v[u] = Q4Chunk{ld_kv4(vrow + g * 64 + c * 4, kvpol),
+                                         ld_kv2(vrow + Q4_NIB_B + g * 8 + (c >> 2) * 2, kvpol)};
                     } else {
-                        b.k[u] = ld_kv(kc + off, kvpol);
-                        b.v[u] = ld_kv(vc + off, kvpol);
+                        const size_t off = (size_t(j) * HKV + g) * D + c * 8;
+                        if constexpr (F8) {
+                            b.k[u] = ld_kv8(kc + off, kvpol);
+                            b.v[u] = ld_kv8(vc + off, kvpol);
+                        } else {
+                            b.k[u] = ld_kv(kc + off, kvpol);
+                            b.v[u] = ld_kv(vc + off, kvpol);
+                        }
                     }
                 }
-                b.kp[u] = FULL ? j : int(ld_s64(p.kpos + j));
             }
         }
     };
@@ -598,17 +610,24 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
         return FULL ? p0 - (base + KT - 1) : 1 + ((p0 - 1 - (base + KT - 1)) & (WIN - 1));
     };
     auto issue = [&](const int st, const int base) {  // BF16 caches (the E4M3 path streams raw tiles below)
-        for (int i = tid; i < KT * 2 * (D / 8); i += NT) {
-            const int key = i / (2 * (D / 8)), kv = (i / (D / 8)) % 2, ch = i % (D / 8), j = base + key;
-            const bool ok = j < L_old;
-            cp16z(reinterpret_cast<float*>(kvs + kv_off(st, key, kv, ch)),
-                  reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 8), ok,
-                  kvpol);
-        }
         if constexpr (!FULL) {
             for (int i = tid; i < KT; i += NT)  // low word of the int64 position
                 cp4z(reinterpret_cast<float*>(kps + st * KT + i),
                      reinterpret_cast<const float*>(p.kpos + (base + i < L_old ? base + i : 0)), base + i < L_old);
+        }
+        for (int i = tid; i < KT * 2 * (D / 8); i += NT) {
+            const int key = i / (2 * (D / 8)), kv = (i / (D / 8)) % 2, ch = i % (D / 8), j = base + key;
+            bool ok = j < L_old;
+            if constexpr (!FULL) {
+                // Zero masked/unwritten sliding-ring slots before staging so stale ring entries never enter WMMA.
+                if (ok) {
+                    const int kp = int(ld_s64(p.kpos + j));
+                    ok = kp >= 0 && kp < p0 && (p0 - kp) < WIN;
+                }
+            }
+            cp16z(reinterpret_cast<float*>(kvs + kv_off(st, key, kv, ch)),
+                  reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 8), ok,
+                  kvpol);
         }
         const int dbase = dbase_of(base);
         if (dbase < EXT) {
@@ -777,7 +796,12 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
             const int rq = warp + 8 * k, row = min(rq, ROWS - 1), i = row % GQA;
             const float tau = tau_of(row / GQA);
             const float4 a = LOW_SMEM
-                ? reinterpret_cast<const float4*>(p.proj + size_t(row / GQA) * R + (g * GQA + i) * D)[lane]
+                ?
+#if defined(__HIP_DEVICE_COMPILE__)
+                ingine::gpu::ld_mut(reinterpret_cast<const float4*>(p.proj + size_t(row / GQA) * R + (g * GQA + i) * D) + lane)
+#else
+                reinterpret_cast<const float4*>(p.proj + size_t(row / GQA) * R + (g * GQA + i) * D)[lane]
+#endif
                 : reinterpret_cast<const float4*>(sm + L::Q + row * D)[lane];
             const float4 s = reinterpret_cast<const float4*>(sm + L::QS + i * D)[lane];
             float x[4] = {a.x * s.x, a.y * s.y, a.z * s.z, a.w * s.w};
@@ -1670,7 +1694,12 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                     ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
                     o[q] = __ldcg(src + q * ROWS * PSTR + dim);
                 }
-                const float sink = p.proj[size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA] * LOG2E;
+                const float sink =
+#if defined(__HIP_DEVICE_COMPILE__)
+                    ingine::gpu::ld_mut(p.proj + size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA) * LOG2E;
+#else
+                    p.proj[size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA] * LOG2E;
+#endif
                 float mx = sink;
 #pragma unroll
                 for (int q = 0; q < CS; ++q) mx = fmaxf(mx, ml[q].x);
@@ -1681,9 +1710,15 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                     l += ml[q].y * f;
                     a += o[q] * f;
                 }
-                const float gate_raw = p.proj[size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim];
+                const float gate_raw =
+#if defined(__HIP_DEVICE_COMPILE__)
+                    ingine::gpu::ld_mut(p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim);
+#else
+                    p.proj[size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim];
+#endif
                 const float gate = 1.f / (1.f + expf(-gate_raw));
-                p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = act::from_float(bf16r(a / l) * gate);
+                ingine::gpu::st_mut(p.out + size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim,
+                                    act::from_float(bf16r(a / l) * gate));
             }
 
             if constexpr (Q4) {
@@ -1857,9 +1892,15 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
             l += ml[q].y * f;
             a += o[q] * f;
         }
-        const float gate_raw = p.proj[size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim];
+        const float gate_raw =
+#if defined(__HIP_DEVICE_COMPILE__)
+            ingine::gpu::ld_mut(p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim);
+#else
+            p.proj[size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim];
+#endif
         const float gate = 1.f / (1.f + expf(-gate_raw));
-        p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = act::from_float(bf16r(a / l) * gate);
+        ingine::gpu::st_mut(p.out + size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim,
+                            act::from_float(bf16r(a / l) * gate));
     }
 
     if (owner) {

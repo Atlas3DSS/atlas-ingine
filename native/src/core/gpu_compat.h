@@ -566,12 +566,14 @@ __device__ __forceinline__ T ld_mut(const T* ptr) noexcept {
   } else {
     return *static_cast<const volatile T*>(ptr);
   }
-#else
+#elif defined(__CUDA_ARCH__)
   if constexpr (std::is_pointer_v<T>) {
     return *ptr;
   } else {
     return __ldg(ptr);
   }
+#else
+  return *ptr;
 #endif
 }
 
