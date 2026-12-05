@@ -442,6 +442,262 @@ void test_synthetic_gpu_vs_cpu_and_tiered_cache() {
     CHECK(out_warm == out_cold);
   }
 
+  // Mode D: Interior root_prefix + pre_think checkpointing, non-destructive repeated parked hits,
+  // end-of-prefill reuse after decode, host-RAM parking, LRU root protection, and cross-namespace isolation.
+  {
+    RuntimeOptions rt;
+    rt.model_dir = td.path;
+    rt.max_ctx = 64;
+    rt.prefix_cache = true;
+    rt.park_mb = 64;
+    rt.park_host_mb = 64;
+    auto gen = ingine::model::make_generator(rt);
+
+    RuntimeOptions rt_nocache = rt;
+    rt_nocache.prefix_cache = false;
+    rt_nocache.park_mb = 0;
+    rt_nocache.park_host_mb = 0;
+    auto gen_cold = ingine::model::make_generator(rt_nocache);
+
+    Sampling greedy;
+    greedy.temperature = 0.0f;
+    greedy.top_k = 1;
+    greedy.seed = 7;
+
+    auto run_greedy = [&](ingine::model::Generator& g, const Prompt& p, int n_tok, std::vector<std::int32_t>& out) {
+      out.clear();
+      return g.generate(p, n_tok, greedy, {}, [&](std::span<const std::int32_t> t) {
+        out.insert(out.end(), t.begin(), t.end());
+        return true;
+      });
+    };
+
+    // Shared 6-token root prefix + 3 distinct suffixes (proves non-destructive repeated root hits!).
+    const std::vector<std::int32_t> req_a_ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const std::vector<std::int32_t> req_b_ids = {1, 2, 3, 4, 5, 6, 11, 12, 13, 14};
+    const std::vector<std::int32_t> req_c_ids = {1, 2, 3, 4, 5, 6, 15, 16, 17, 18};
+    // Multi-turn drop-thinking continuation sharing pre_think_prefix_tokens=8 of req_a_ids (drops last 2 opener tokens).
+    const std::vector<std::int32_t> req_a_turn2_ids = {1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21};
+
+    Prompt pa;
+    pa.ids = req_a_ids;
+    pa.root_prefix_tokens = 6;
+    pa.pre_think_prefix_tokens = 8;
+    pa.cache_namespace = "tenant-alpha";
+
+    std::vector<std::int32_t> out_a, out_a_cold;
+    const auto st_a = run_greedy(*gen, pa, 4, out_a);
+    (void)run_greedy(*gen_cold, pa, 4, out_a_cold);
+    CHECK(st_a.reused_tokens == 0);
+    CHECK(out_a == out_a_cold);
+
+    // Request B shares root_prefix_tokens=6 with different suffix -> hits parked root!
+    Prompt pb;
+    pb.ids = req_b_ids;
+    pb.root_prefix_tokens = 6;
+    pb.cache_namespace = "tenant-alpha";
+    std::vector<std::int32_t> out_b, out_b_cold;
+    const auto st_b = run_greedy(*gen, pb, 4, out_b);
+    (void)run_greedy(*gen_cold, pb, 4, out_b_cold);
+    CHECK(st_b.reused_tokens == 6);
+    CHECK(st_b.reuse == Reuse::Parked);
+    CHECK(out_b == out_b_cold);
+
+    // Request C ALSO shares root_prefix_tokens=6 -> MUST STILL HIT (proves Req B did NOT erase root!).
+    Prompt pc;
+    pc.ids = req_c_ids;
+    pc.root_prefix_tokens = 6;
+    pc.cache_namespace = "tenant-alpha";
+    std::vector<std::int32_t> out_c, out_c_cold;
+    const auto st_c = run_greedy(*gen, pc, 4, out_c);
+    (void)run_greedy(*gen_cold, pc, 4, out_c_cold);
+    CHECK(st_c.reused_tokens == 6);
+    CHECK(st_c.reuse == Reuse::Parked);
+    CHECK(out_c == out_c_cold);
+
+    // Turn 2 of Request A diverges at pre_think_prefix_tokens=8 -> hits parked pre_think checkpoint!
+    Prompt pa2;
+    pa2.ids = req_a_turn2_ids;
+    pa2.root_prefix_tokens = 6;
+    pa2.cache_namespace = "tenant-alpha";
+    std::vector<std::int32_t> out_a2, out_a2_cold;
+    const auto st_a2 = run_greedy(*gen, pa2, 4, out_a2);
+    (void)run_greedy(*gen_cold, pa2, 4, out_a2_cold);
+    CHECK(st_a2.reused_tokens == 8);
+    CHECK(st_a2.reuse == Reuse::Parked);
+    CHECK(out_a2 == out_a2_cold);
+
+    // Exact replay of req_a_ids after decode -> hits end-of-prefill checkpoint (10/10 reused, bit-exact parity)!
+    std::vector<std::int32_t> out_a_replay;
+    const auto st_a_rep = run_greedy(*gen, pa, 4, out_a_replay);
+    CHECK(st_a_rep.reused_tokens == static_cast<int>(req_a_ids.size()));
+    CHECK(st_a_rep.reuse == Reuse::Parked);
+    CHECK(out_a_replay == out_a_cold);
+
+    // Cross-namespace isolation: identical tokens under tenant-beta MUST MISS (0 state bleed)!
+    Prompt pa_beta = pa;
+    pa_beta.cache_namespace = "tenant-beta";
+    std::vector<std::int32_t> out_beta;
+    const auto st_beta = run_greedy(*gen, pa_beta, 4, out_beta);
+    CHECK(st_beta.reused_tokens == 0);
+    CHECK(st_beta.reuse == Reuse::None);
+    CHECK(out_beta == out_a_cold);
+
+    // Host-RAM-only parking (park_mb=0, park_host_mb=64) -> Reuse::HostParked with bit-exact parity!
+    RuntimeOptions rt_host = rt;
+    rt_host.park_mb = 0;
+    rt_host.park_host_mb = 64;
+    auto gen_host = ingine::model::make_generator(rt_host);
+    std::vector<std::int32_t> out_ha, out_hb;
+    const auto st_ha = run_greedy(*gen_host, pa, 4, out_ha);
+    const auto st_hb = run_greedy(*gen_host, pb, 4, out_hb);
+    CHECK(st_ha.reused_tokens == 0);
+    CHECK(st_hb.reused_tokens == 6);
+    CHECK(st_hb.reuse == Reuse::HostParked);
+    CHECK(out_ha == out_a_cold);
+    CHECK(out_hb == out_b_cold);
+
+    // [C1] Post-bypass read (Reuse::Extend) and persistent park write (Reuse::Parked) isolation!
+    {
+      RuntimeOptions rt_byp = rt;
+      rt_byp.park_mb = 64;
+      rt_byp.park_host_mb = 64;
+      auto gen_byp = ingine::model::make_generator(rt_byp);
+
+      // Exploit A1 -> A2: bypass request followed immediately by identical non-bypass request MUST MISS (0 Extend leak).
+      const std::vector<std::int32_t> secret_a_ids = {2, 4, 6, 8, 10, 12, 14, 16, 18, 20};
+      Prompt p_sec_a_byp;
+      p_sec_a_byp.ids = secret_a_ids;
+      p_sec_a_byp.bypass_prefix_cache = true;
+      std::vector<std::int32_t> out_sa_byp, out_sa_cold;
+      const auto st_sa_byp = run_greedy(*gen_byp, p_sec_a_byp, 4, out_sa_byp);
+      (void)run_greedy(*gen_cold, p_sec_a_byp, 4, out_sa_cold);
+      CHECK(st_sa_byp.reused_tokens == 0);
+      CHECK(st_sa_byp.reuse == Reuse::None);
+      CHECK(out_sa_byp == out_sa_cold);
+
+      Prompt p_sec_a_anon;
+      p_sec_a_anon.ids = secret_a_ids;
+      std::vector<std::int32_t> out_sa_anon;
+      const auto st_sa_anon = run_greedy(*gen_byp, p_sec_a_anon, 4, out_sa_anon);
+      CHECK(st_sa_anon.reused_tokens == 0);
+      CHECK(st_sa_anon.reuse == Reuse::None);
+      CHECK(out_sa_anon == out_sa_cold);
+
+      // Exploit B1 -> B2 -> B3: bypass request -> unrelated non-bypass -> replay of bypassed prompt MUST MISS (0 park write leak).
+      const std::vector<std::int32_t> secret_b_ids = {3, 5, 7, 9, 11, 13, 15, 17, 19, 21};
+      const std::vector<std::int32_t> unrel_ids = {22, 21, 20, 19, 18, 17};
+      Prompt p_sec_b_byp;
+      p_sec_b_byp.ids = secret_b_ids;
+      p_sec_b_byp.bypass_prefix_cache = true;
+      std::vector<std::int32_t> out_sb_byp, out_sb_cold;
+      const auto st_sb_byp = run_greedy(*gen_byp, p_sec_b_byp, 4, out_sb_byp);
+      (void)run_greedy(*gen_cold, p_sec_b_byp, 4, out_sb_cold);
+      CHECK(st_sb_byp.reused_tokens == 0);
+      CHECK(out_sb_byp == out_sb_cold);
+
+      Prompt p_unrel;
+      p_unrel.ids = unrel_ids;
+      std::vector<std::int32_t> out_unrel;
+      (void)run_greedy(*gen_byp, p_unrel, 2, out_unrel);
+
+      Prompt p_sec_b_anon;
+      p_sec_b_anon.ids = secret_b_ids;
+      std::vector<std::int32_t> out_sb_anon;
+      const auto st_sb_anon = run_greedy(*gen_byp, p_sec_b_anon, 4, out_sb_anon);
+      CHECK(st_sb_anon.reused_tokens == 0);
+      CHECK(st_sb_anon.reuse == Reuse::None);
+      CHECK(out_sb_anon == out_sb_cold);
+
+      // Prior legitimate cacheable session is preserved (parked) when a bypassed request arrives!
+      std::vector<std::int32_t> out_unrel_rep;
+      const auto st_unrel_rep = run_greedy(*gen_byp, p_unrel, 2, out_unrel_rep);
+      CHECK(st_unrel_rep.reused_tokens == static_cast<int>(unrel_ids.size()));
+      CHECK(st_unrel_rep.reuse == Reuse::Parked);
+      CHECK(out_unrel_rep == out_unrel);
+    }
+
+    // [C4] Tight host LRU eviction + is_root_prefix eviction preference: size park_host_bytes to hold ~3 entries,
+    // park pa's protected root + 5 distinct non-root prompts; verify host_evictions > 0, oldest non-root evicted, root survives!
+    {
+      const auto cs_ref = gen_host->cache_stats();
+      CHECK(cs_ref.host_entries >= 3);
+      const std::size_t one_entry_b = std::max<std::size_t>(1, cs_ref.host_used_bytes / cs_ref.host_entries);
+
+      Qwen4ExpGpuLoadOptions tight_opts;
+      tight_opts.model_dir = td.path;
+      tight_opts.max_ctx = 64;
+      tight_opts.prefix_cache = true;
+      tight_opts.kv_bf16 = true;
+      tight_opts.park_vram_bytes = 0;
+      tight_opts.park_host_bytes = one_entry_b * 3u + one_entry_b / 2u;
+      Qwen4ExpGpuBackend gen_tight(tight_opts);
+
+      std::vector<std::int32_t> out_t0;
+      const auto st_t0 = run_greedy(gen_tight, pa, 4, out_t0);
+      CHECK(st_t0.reused_tokens == 0);
+      CHECK(out_t0 == out_a_cold);
+
+      std::vector<std::vector<std::int32_t>> fill_prompts;
+      for (int i = 0; i < 6; ++i) {
+        fill_prompts.push_back({7 + i, 8 + i, 9 + i, 10 + i, 11 + i, 12 + i, 13, 14, 15, 16});
+        Prompt pf;
+        pf.ids = fill_prompts.back();
+        pf.cache_namespace = "tenant-alpha";
+        std::vector<std::int32_t> out_f;
+        (void)run_greedy(gen_tight, pf, 2, out_f);
+      }
+
+      const auto cs_after = gen_tight.cache_stats();
+      CHECK(cs_after.host_evictions > 0);
+
+      // Oldest non-root prompt must have been evicted -> clean miss + bit-exact parity!
+      Prompt pf0;
+      pf0.ids = fill_prompts.front();
+      pf0.cache_namespace = "tenant-alpha";
+      std::vector<std::int32_t> out_pf0, out_pf0_cold;
+      const auto st_pf0 = run_greedy(gen_tight, pf0, 2, out_pf0);
+      (void)run_greedy(*gen_cold, pf0, 2, out_pf0_cold);
+      CHECK(st_pf0.reused_tokens == 0);
+      CHECK(st_pf0.reuse == Reuse::None);
+      CHECK(out_pf0 == out_pf0_cold);
+
+      // Protected root prefix from pa MUST have survived eviction -> Reuse::HostParked with exact parity!
+      std::vector<std::int32_t> out_tb;
+      const auto st_tb = run_greedy(gen_tight, pb, 4, out_tb);
+      CHECK(st_tb.reused_tokens == 6);
+      CHECK(st_tb.reuse == Reuse::HostParked);
+      CHECK(out_tb == out_b_cold);
+    }
+
+    // [C5] max_new_tokens == 0 exact-root warm-start parks with is_root_prefix=true so Request 1 extends and Request 2 hits!
+    {
+      RuntimeOptions rt_ws = rt;
+      rt_ws.park_mb = 64;
+      rt_ws.park_host_mb = 64;
+      auto gen_ws = ingine::model::make_generator(rt_ws);
+
+      const std::vector<std::int32_t> root_only_ids = {1, 2, 3, 4, 5, 6};
+      Prompt p_root;
+      p_root.ids = root_only_ids;
+      p_root.root_prefix_tokens = 6;
+      p_root.cache_namespace = "tenant-alpha";
+      const auto st_ws = gen_ws->generate(p_root, 0, greedy, {}, [](std::span<const std::int32_t>) { return true; });
+      CHECK(st_ws.prompt_tokens == 6 && st_ws.reused_tokens == 0);
+
+      std::vector<std::int32_t> out_ws_a, out_ws_b;
+      const auto st_ws_a = run_greedy(*gen_ws, pa, 4, out_ws_a);
+      CHECK(st_ws_a.reused_tokens == 6);
+      CHECK(st_ws_a.reuse == Reuse::Extend);
+      CHECK(out_ws_a == out_a_cold);
+
+      const auto st_ws_b = run_greedy(*gen_ws, pb, 4, out_ws_b);
+      CHECK(st_ws_b.reused_tokens == 6);
+      CHECK(st_ws_b.reuse == Reuse::Parked);
+      CHECK(out_ws_b == out_b_cold);
+    }
+  }
+
   std::printf("PASS test_synthetic_gpu_vs_cpu_and_tiered_cache\n");
 }
 

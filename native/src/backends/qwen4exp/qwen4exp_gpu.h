@@ -287,8 +287,12 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   ingine::model::GenerateStats generate(const ingine::model::Prompt& prompt, int max_new_tokens,
                                         const ingine::model::Sampling& sampling,
                                         std::span<const std::int32_t> stop_ids,
+                                        const std::function<bool(std::span<const std::int32_t>)>& on_tokens) override;
+  ingine::model::GenerateStats generate(const ingine::model::Prompt& prompt, int max_new_tokens,
+                                        const ingine::model::Sampling& sampling,
+                                        std::span<const std::int32_t> stop_ids,
                                         const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
-                                        const ingine::model::PrefillCallback& on_prefill = {}) override;
+                                        const ingine::model::PrefillCallback& on_prefill) override;
 
   // ingine::model::ModelBackend
   const ingine::model::BackendCapabilities& capabilities() const override { return profile_.capabilities; }
