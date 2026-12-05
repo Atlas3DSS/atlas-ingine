@@ -1,0 +1,286 @@
+Start testing: Dec 04 21:26 CST
+----------------------------------------------------------
+18/125 Testing: batch_spec_parity
+18/125 Test: batch_spec_parity
+Command: "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/batch/batch_spec_parity"
+Directory: /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/batch
+"batch_spec_parity" start time: Dec 04 21:26 CST
+Output:
+----------------------------------------------------------
+preflight VRAM near-cap rejection (limit=2048 MiB): rejected=1 peak_delta=142.1 MiB
+Phase A plain reference B=1 : 1 seqs x 48 tokens ok
+Phase A plain reference B=4 : 4 seqs x 48 tokens ok
+Phase A plain reference B=8 : 8 seqs x 48 tokens ok
+Phase A plain reference B=12: 12 seqs x 48 tokens ok
+equal-arith W=1 spec vs plain B=1 : exact=24/24 (100.00%)
+equal-arith W=1 spec vs plain B=4 : exact=96/96 (100.00%)
+equal-arith W=1 spec vs plain B=8 : exact=192/192 (100.00%)
+equal-arith W=1 spec vs plain B=12: exact=288/288 (100.00%)
+equal-arith B=12 spec replicate invariance: EXACT (rounds=105 accepted=264)
+post-partial-rollback & W=1->W=8 vs serial W=1 (prefix=6): tok=161043/161043 logit_max_diff=0.000000 tap_max_diff=0.000000 (act=BF16 idx=0 tap=0 col=0 got=5.406250 ref=5.406250 bits=0x40ad/0x40ad step_at_ref=0.031250 native_ulps=0 taps_gt_005=0 max_ulps_gt_005=0 | strict_0.05=PASS cal_1ulp_0.07=PASS)
+cross-gear B=1 : agree=48/48 (100.00%, div_seqs=0) rounds=20 accepted=27 (2.35 tok/round)
+cross-gear B=4 : agree=192/192 (100.00%, div_seqs=0) rounds=68 accepted=118 (2.74 tok/round)
+cross-gear B=8 : agree=384/384 (100.00%, div_seqs=0) rounds=143 accepted=229 (2.60 tok/round)
+cross-gear B=12: agree=576/576 (100.00%, div_seqs=0) rounds=215 accepted=343 (2.60 tok/round)
+sampled Philox+splitmix fixed-draw parity: solo_verified=4 hetero_verified=9 deterministic=EXACT
+tenant shortlist isolation (cold, lockstep B=2 rounds=12): neighbor_extra=313 tenantA_extra=0 proposals=EXACT tokens=EXACT
+mid-block stop truncation: len=11 exact=YES
+confidence-width enforcement (thr=0.8): traced_slots=84 non_pow2_wcap_seen=27 bound=EXACT
+prefix-cache+spec (cold/warm greedy+sampled Philox+isolation): exact_reused=421 partial_reused=409 warm_sampled_verified=8 ns_miss=0 parity=EXACT
+2026-12-04 21:28:55,801 INFO ingine.server: chatcmpl-102d15696da0a96548c474f28f51480e: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-04 21:28:55,802 INFO ingine.server: chatcmpl-9e8557ecc869dd656001d1f9f4d31d14: slot=1 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-04 21:28:57,897 INFO ingine.server: chatcmpl-8e6ba27b55c6f392be59f4463fef9d05: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-04 21:28:57,897 INFO ingine.server: chatcmpl-0736deeeb5743e0cf4fc11e22fb3ac57: slot=1 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-04 21:29:01,901 INFO ingine.server: chatcmpl-3bd84a7c9d1c389f196380fff850fc37: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+2026-12-04 21:29:05,446 INFO ingine.server: chatcmpl-850db7de6a3e75a1386ba3e367468ab3: slot=0 reuse=paged_prefix reused=192 recomputed=0 restored_bytes=38125032 prefill=0.000s
+  [phase-f diag tight_solo96_vs_roomy_solo96] EXACT (96/96)
+  [phase-f diag tight_24a_vs_roomy_24a] EXACT (24/24)
+  [phase-f diag tight_24b_vs_roomy_24b] EXACT (24/24)
+  [phase-f diag tight_m65_vs_roomy_m65] EXACT (65/65)
+  [phase-f diag tight_m96_vs_roomy_m96] EXACT (96/96)
+  [phase-f diag tight_24a_vs_tight_solo96] EXACT_PREFIX (24/24 vs 96)
+  [phase-f diag roomy_24a_vs_roomy_solo96] EXACT_PREFIX (24/24 vs 96)
+  [phase-f diag tight_m65_vs_tight_solo96] EXACT_PREFIX (65/65 vs 96)
+  [phase-f diag tight_m96_vs_tight_solo96] EXACT (96/96)
+tight 6-page + spec: 24/24=PASS(peer=EXACT) 65/96=PASS(peer65=EXACT) 96/96=PASS(peer=EXACT) sched_steps=(24:19 m:38)
+parity VRAM summary: peak_delta=20972.9 MiB (20.48 GB), peak_device_used=22.00 GB, limit=0 MiB [OK]
+batch_spec_parity ok
+<end of output>
+Test time = 178.59 sec
+----------------------------------------------------------
+Test Passed.
+"batch_spec_parity" end time: Dec 04 21:29 CST
+"batch_spec_parity" time elapsed: 00:02:58
+----------------------------------------------------------
+
+77/125 Testing: model_reuse
+77/125 Test: model_reuse
+Command: "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/model/model_reuse"
+Directory: /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/model
+"model_reuse" start time: Dec 04 21:29 CST
+Output:
+----------------------------------------------------------
+device memory low: released 2 VRAM parked conversation(s)
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 200 tokens): 64 tokens
+PASS checkpoint restore equals the strict-prefix path with spec (greedy, G 1300 tokens): 64 tokens
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 200 tokens): 64 tokens
+  DIAG sampled G=200: g_len=200 x_reuse=checkpoint/900 z_reuse=extend/900 first_diff=31 len=(64 vs 64) tok=(21343 vs 11070) rounds=(60 vs 60) acc=(3 vs 3)
+  DIAG sampled G=200 repeat: z2_eq_z=0 z2_eq_x=0 diff(z2,z)=60 diff(z2,x)=31 z2_reuse=extend/900 z2_rounds=59 z2_acc=4
+  DIAG sampled G=200 repeat3: other_eq=1 z3_eq_z2=1 z3_eq_z=0 z3_eq_x=0 diff(z3,z2)=64 diff(z3,z)=60 z3_reuse=extend/900 z3_rounds=59 z3_acc=4 tok0=(94911,94911,94911,94911)
+    x[30..34): 22005 21343 2488 807
+    z[30..34): 22005 11070 22866 8009
+    z2[30..34): 22005 11070 22866 8009
+    z@z2[59..63): 54129 23551 25423 328
+    z2@z2[59..63): 54129 69334 98 25423
+FAIL checkpoint restore equals the strict-prefix path with spec (sampled, G 1300 tokens): 64 tokens
+  DIAG sampled G=1300: g_len=1300 x_reuse=checkpoint/900 z_reuse=extend/900 first_diff=46 len=(64 vs 64) tok=(220 vs 14798) rounds=(57 vs 57) acc=(6 vs 6)
+  DIAG sampled G=1300 repeat: z2_eq_z=0 z2_eq_x=0 diff(z2,z)=57 diff(z2,x)=46 z2_reuse=extend/900 z2_rounds=57 z2_acc=6
+  DIAG sampled G=1300 repeat3: other_eq=1 z3_eq_z2=0 z3_eq_z=0 z3_eq_x=0 diff(z3,z2)=63 diff(z3,z)=57 z3_reuse=extend/900 z3_rounds=57 z3_acc=7 tok0=(94911,94911,94911,94911)
+    x[45..49): 21092 220 26698 60581
+    z[45..49): 21092 14798 26698 60581
+    z2[45..49): 21092 14798 26698 60581
+    z@z2[56..60): 33925 34805 11658 75
+    z2@z2[56..60): 33925 220 57807 11658
+    z2@z3[62..64): 74718 23551
+    z3@z3[62..64): 74718 220
+PASS interleaved conversations, 2048 MiB parking without spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking without spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking without spec: follow-ups reuse none 0 / none 0, outputs equal
+PASS a failed allocation releases the parked conversations and the request completes (reuse checkpoint, then none)
+PASS interleaved conversations, 2048 MiB parking with spec: follow-ups reuse parked 1500 / parked 700, outputs equal
+PASS interleaved conversations, 300 MiB parking with spec: follow-ups reuse none 0 / parked 700, outputs equal
+PASS interleaved conversations, 40 MiB parking with spec: follow-ups reuse none 0 / none 0, outputs equal
+SOME FAILED
+<end of output>
+Test time = 455.32 sec
+----------------------------------------------------------
+Test Failed.
+"model_reuse" end time: Dec 04 21:37 CST
+"model_reuse" time elapsed: 00:07:35
+----------------------------------------------------------
+
+111/125 Testing: spec_draft_kernels
+111/125 Test: spec_draft_kernels
+Command: "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/spec/spec_draft_kernels"
+Directory: /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/spec
+"spec_draft_kernels" start time: Dec 04 21:37 CST
+Output:
+----------------------------------------------------------
+PASS mix_rmsnorm: worst 0.00 ulp at 0 (got -0.0358887 ref -0.0358887)
+PASS ctx_kv_store k: worst 1.29 ulp at 14468 (got -0.00299072 ref -0.00302124)
+PASS ctx_kv_store v: worst 0.00 ulp at 0 (got -1.82031 ref -1.82031)
+PASS ctx_kv_store k (E4M3): 0 of 16384 values are not the E4M3 rounding (first at 0: got -0.25 ref -0.249023)
+PASS ctx_kv_store v (E4M3): 0 of 16384 values are not the E4M3 rounding (first at 0: got -1.875 ref -1.82031)
+PASS ctx_kv_store k (wrapped): worst 1.95 ulp at 14918 (got 0.000675201 ref 0.000659943)
+PASS ctx_kv_store v: worst 0.00 ulp at 0 (got -0.155273 ref -0.155273)
+PASS ctx_kv_store k (E4M3): 0 of 16384 values are not the E4M3 rounding (first at 0: got 0.34375 ref 0.349609)
+PASS ctx_kv_store v (E4M3): 0 of 16384 values are not the E4M3 rounding (first at 0: got -0.15625 ref -0.155273)
+PASS commit_mix xin (n=1): worst 0.00 ulp at 0 (got -0.480469 ref -0.480469)
+PASS commit_mix f_rnn (row 0): worst 0.00 ulp at 0 (got 0.369141 ref 0.369141)
+PASS commit_store layer 0 k (n=1): worst 0.00 ulp at 0 (got -0.0361328 ref -0.0361328)
+PASS commit_store layer 0 v: worst 0.00 ulp at 0 (got 0.855469 ref 0.855469)
+PASS commit_store layer 1 k (n=1): 0 of 1024 values are not the E4M3 rounding (first at 0: got -0.5625 ref -0.558594)
+PASS commit_store layer 1 v: 0 of 1024 values are not the E4M3 rounding (first at 0: got 2.25 ref 2.1875)
+PASS commit_store layer 2 k (n=1): worst 0.00 ulp at 0 (got 0.691406 ref 0.691406)
+PASS commit_store layer 2 v: worst 0.00 ulp at 0 (got 2.1875 ref 2.1875)
+PASS commit_mix xin (n=3): worst 0.00 ulp at 0 (got -0.527344 ref -0.527344)
+PASS commit_mix f_rnn (row 2): worst 0.00 ulp at 0 (got -0.304688 ref -0.304688)
+PASS commit_store layer 0 k (n=3): worst 0.10 ulp at 2822 (got -0.00221252 ref -0.00219727)
+PASS commit_store layer 0 v: worst 0.00 ulp at 0 (got 0.46875 ref 0.46875)
+PASS commit_store layer 1 k (n=3): 0 of 3072 values are not the E4M3 rounding (first at 0: got -0.75 ref -0.75)
+PASS commit_store layer 1 v: 0 of 3072 values are not the E4M3 rounding (first at 0: got -1 ref -1.03125)
+PASS commit_store layer 2 k (n=3): worst 0.00 ulp at 0 (got 0.447266 ref 0.447266)
+PASS commit_store layer 2 v: worst 0.00 ulp at 0 (got 0.0927734 ref 0.0927734)
+PASS commit_mix xin (n=8): worst 0.00 ulp at 0 (got -0.193359 ref -0.193359)
+PASS commit_mix f_rnn (row 7): worst 0.00 ulp at 0 (got 0.683594 ref 0.683594)
+PASS commit_store layer 0 k (n=8): worst 0.78 ulp at 3878 (got -0.015625 ref -0.0157471)
+PASS commit_store layer 0 v: worst 0.00 ulp at 0 (got -2.09375 ref -2.09375)
+PASS commit_store layer 1 k (n=8): 0 of 8192 values are not the E4M3 rounding (first at 0: got -0.171875 ref -0.176758)
+PASS commit_store layer 1 v: 0 of 8192 values are not the E4M3 rounding (first at 0: got 0.375 ref 0.378906)
+PASS commit_store layer 2 k (n=8): worst 0.72 ulp at 7238 (got 0.349609 ref 0.347656)
+PASS commit_store layer 2 v: worst 0.00 ulp at 0 (got -0.621094 ref -0.621094)
+PASS commit_mix xin (n=4): worst 0.00 ulp at 0 (got -0.193359 ref -0.193359)
+PASS commit_mix f_rnn (row 3): worst 0.00 ulp at 0 (got -0.828125 ref -0.828125)
+PASS commit_store layer 0 k (n=4): worst 0.00 ulp at 0 (got 0.263672 ref 0.263672)
+PASS commit_store layer 0 v: worst 0.00 ulp at 0 (got -1.42969 ref -1.42969)
+PASS commit_store layer 1 k (n=4): 0 of 4096 values are not the E4M3 rounding (first at 0: got 0.1875 ref 0.193359)
+PASS commit_store layer 1 v: 0 of 4096 values are not the E4M3 rounding (first at 0: got 0.234375 ref 0.228516)
+PASS commit_store layer 2 k (n=4): worst 0.00 ulp at 0 (got 0.0913086 ref 0.0913086)
+PASS commit_store layer 2 v: worst 0.00 ulp at 0 (got -0.527344 ref -0.527344)
+PASS embed_block res: worst 0.00 ulp at 0 (got 0.75 ref 0.75)
+PASS embed_block xn: worst 0.00 ulp at 0 (got -0.304688 ref -0.304688)
+PASS qkv_rope q (local): worst 0.54 ulp at 9734 (got -0.0145264 ref -0.0145874)
+PASS qkv_rope k (local): worst 0.24 ulp at 1056196 (got 0.000318527 ref 0.00031662)
+PASS qkv_rope v (local): worst 0.00 ulp at 0 (got 0 ref 0)
+PASS qkv_rope q (global): worst 0.54 ulp at 9734 (got -0.0145264 ref -0.0145874)
+PASS qkv_rope k (global): worst 0.24 ulp at 45508 (got 0.000318527 ref 0.00031662)
+PASS qkv_rope v (global): worst 0.00 ulp at 0 (got 0 ref 0)
+PASS qkv_rope q (global E4M3): worst 0.54 ulp at 9734 (got -0.0145264 ref -0.0145874)
+PASS qkv_rope k (global E4M3): 0 of 65536 values are not the E4M3 rounding (first at 0: got 0 ref 0)
+PASS qkv_rope v (global E4M3): 0 of 65536 values are not the E4M3 rounding (first at 0: got 0 ref 0)
+PASS attention local (wrapped ring): worst error 0.25 of the BF16-probability bound
+PASS attention local (wrapped ring, empty runs): worst error 0.25 of the BF16-probability bound
+PASS attention local (partial ring): worst error 0.38 of the BF16-probability bound
+PASS attention local (empty ring): worst error 0.65 of the BF16-probability bound
+PASS attention local (partial ring, NaN/Inf masked slots): worst error 0.25 of the BF16-probability bound
+PASS attention local (wrapped ring, NaN/Inf masked holes): worst error 0.25 of the BF16-probability bound
+PASS attention global (masked tail): worst error 0.23 of the BF16-probability bound
+PASS attention global (full ring): worst error 0.25 of the BF16-probability bound
+PASS attention global (short context): worst error 0.63 of the BF16-probability bound
+PASS attention global (ring not a multiple of a tile): worst error 0.24 of the BF16-probability bound
+PASS attention global 8K (masked tail): worst error 0.14 of the BF16-probability bound
+PASS attention global 16K: worst error 0.07 of the BF16-probability bound
+PASS attention global 64K (masked tail): worst error 0.04 of the BF16-probability bound
+PASS attention global E4M3 (masked tail): worst error 0.24 of the BF16-probability bound
+PASS attention global E4M3 (short context): worst error 0.63 of the BF16-probability bound
+PASS attention global E4M3 (ring not a multiple of a tile): worst error 0.24 of the BF16-probability bound
+PASS attention global E4M3 64K (masked tail): worst error 0.04 of the BF16-probability bound
+PASS add_rmsnorm res: worst 0.00 ulp at 0 (got 1.54688 ref 1.54688)
+PASS add_rmsnorm xn: worst 0.00 ulp at 0 (got -0.365234 ref -0.365234)
+PASS silu_mul: worst 0.00 ulp at 0 (got -0.808594 ref -0.808594)
+PASS topk_candidates V=5003 normal (index order, ties by index, mapped)
+PASS topk_candidates V=5003 heavy ties (index order, ties by index, mapped)
+PASS topk_candidates V=5003 negative (index order, ties by index, mapped)
+PASS topk_candidates V=5003 3000 equal maxima across slices (index order, ties by index, mapped)
+PASS topk_candidates V=5003 all equal (index order, ties by index, mapped)
+PASS topk_candidates V=5003 1024 equal at the threshold (index order, ties by index, mapped)
+PASS topk_candidates V=200058 normal (index order, ties by index, mapped)
+PASS topk_candidates V=200058 heavy ties (index order, ties by index, mapped)
+PASS topk_candidates V=200058 negative (index order, ties by index, mapped)
+PASS topk_candidates V=200058 3000 equal maxima across slices (index order, ties by index, mapped)
+PASS topk_candidates V=200058 all equal (index order, ties by index, mapped)
+PASS topk_candidates V=200058 1024 equal at the threshold (index order, ties by index, mapped)
+PASS markov_pre: max_abs=5.282e-07 rms(ref)=1.352e+00 ratio=3.907e-07 (tol 1.0e-05) worst=678
+PASS markov_step 0 state (T=0.0): worst 0.00 ulp at 0 (got 0.527344 ref 0.527344)
+PASS markov_step 0 latent (T=0.0): worst 0.00 ulp at 0 (got -0.75 ref -0.75)
+PASS markov_logits 0 (T=0.0): worst 0.00 ulp at 0 (got 4.4375 ref 4.4375)
+PASS markov_step 1 state (T=0.0): worst 0.00 ulp at 0 (got 0.800781 ref 0.800781)
+PASS markov_step 1 latent (T=0.0): worst 0.00 ulp at 0 (got -0.964844 ref -0.964844)
+PASS markov_logits 1 (T=0.0): worst 0.00 ulp at 0 (got 13.125 ref 13.125)
+PASS markov_step 2 state (T=0.0): worst 0.00 ulp at 0 (got 0.859375 ref 0.859375)
+PASS markov_step 2 latent (T=0.0): worst 0.00 ulp at 0 (got -0.980469 ref -0.980469)
+PASS markov_logits 2 (T=0.0): worst 0.00 ulp at 0 (got 8.3125 ref 8.3125)
+PASS markov_step 3 state (T=0.0): worst 0.00 ulp at 0 (got 0.945312 ref 0.945312)
+PASS markov_step 3 latent (T=0.0): worst 0.00 ulp at 0 (got -0.609375 ref -0.609375)
+PASS markov_logits 3 (T=0.0): worst 0.00 ulp at 0 (got 3.125 ref 3.125)
+PASS markov_step 4 state (T=0.0): worst 0.00 ulp at 0 (got 0.921875 ref 0.921875)
+PASS markov_step 4 latent (T=0.0): worst 0.00 ulp at 0 (got -0.820312 ref -0.820312)
+PASS markov_logits 4 (T=0.0): worst 0.00 ulp at 0 (got 5.53125 ref 5.53125)
+PASS markov_step 5 state (T=0.0): worst 0.00 ulp at 0 (got 0.960938 ref 0.960938)
+PASS markov_step 5 latent (T=0.0): worst 0.00 ulp at 0 (got -0.980469 ref -0.980469)
+PASS markov_logits 5 (T=0.0): worst 0.00 ulp at 0 (got 7.65625 ref 7.65625)
+PASS markov_step 6 state (T=0.0): worst 0.00 ulp at 0 (got -0.0727539 ref -0.0727539)
+PASS markov_step 6 latent (T=0.0): worst 0.00 ulp at 0 (got -0.824219 ref -0.824219)
+PASS markov_logits 6 (T=0.0): worst 0.00 ulp at 0 (got 6.5 ref 6.5)
+PASS markov picks (T=0.0)
+PASS markov_finish (T=0.0)
+PASS markov_step 0 state (T=0.7): worst 0.00 ulp at 0 (got 0.527344 ref 0.527344)
+PASS markov_step 0 latent (T=0.7): worst 0.00 ulp at 0 (got -0.75 ref -0.75)
+PASS markov_logits 0 (T=0.7): worst 0.00 ulp at 0 (got 4.4375 ref 4.4375)
+PASS markov_step 1 state (T=0.7): worst 0.00 ulp at 0 (got 0.800781 ref 0.800781)
+PASS markov_step 1 latent (T=0.7): worst 0.00 ulp at 0 (got -0.964844 ref -0.964844)
+PASS markov_logits 1 (T=0.7): worst 0.00 ulp at 0 (got 13.125 ref 13.125)
+PASS markov_step 2 state (T=0.7): worst 0.00 ulp at 0 (got 0.890625 ref 0.890625)
+PASS markov_step 2 latent (T=0.7): worst 0.00 ulp at 0 (got -0.957031 ref -0.957031)
+PASS markov_logits 2 (T=0.7): worst 0.00 ulp at 0 (got 10.125 ref 10.125)
+PASS markov_step 3 state (T=0.7): worst 0.00 ulp at 0 (got 0.921875 ref 0.921875)
+PASS markov_step 3 latent (T=0.7): worst 0.00 ulp at 0 (got -0.792969 ref -0.792969)
+PASS markov_logits 3 (T=0.7): worst 0.00 ulp at 0 (got 2.53125 ref 2.53125)
+PASS markov_step 4 state (T=0.7): worst 0.00 ulp at 0 (got 0.90625 ref 0.90625)
+PASS markov_step 4 latent (T=0.7): worst 0.00 ulp at 0 (got -0.835938 ref -0.835938)
+PASS markov_logits 4 (T=0.7): worst 0.00 ulp at 0 (got 5.46875 ref 5.46875)
+PASS markov_step 5 state (T=0.7): worst 0.00 ulp at 0 (got 0.957031 ref 0.957031)
+PASS markov_step 5 latent (T=0.7): worst 0.00 ulp at 0 (got -0.980469 ref -0.980469)
+PASS markov_logits 5 (T=0.7): worst 0.00 ulp at 0 (got 7.625 ref 7.625)
+PASS markov_step 6 state (T=0.7): worst 0.00 ulp at 0 (got 0.472656 ref 0.472656)
+PASS markov_step 6 latent (T=0.7): worst 0.00 ulp at 0 (got -0.816406 ref -0.816406)
+PASS markov_logits 6 (T=0.7): worst 0.00 ulp at 0 (got 4.65625 ref 4.65625)
+PASS markov picks (T=0.7)
+PASS markov_finish (T=0.7)
+PASS draft gumbel noise exact to the tail (worst |diff| 1.82e-06, 24 above 12 of 25.8)
+PASS fold_w (bf16 rows): worst 0.00 ulp at 0 (got 0.22168 ref 0.22168)
+PASS fold_b (bf16 rows): worst 0.00 ulp at 0 (got 0.46875 ref 0.46875)
+PASS fold_w (fp8 rows): worst 0.00 ulp at 0 (got -0.667969 ref -0.667969)
+PASS fold_b (fp8 rows): worst 0.00 ulp at 0 (got 0.186523 ref 0.186523)
+PASS greedy_accept (longest prefix equal to the target argmax)
+OK: 0 failure(s)
+<end of output>
+Test time =  14.99 sec
+----------------------------------------------------------
+Test Passed.
+"spec_draft_kernels" end time: Dec 04 21:37 CST
+"spec_draft_kernels" time elapsed: 00:00:14
+----------------------------------------------------------
+
+116/125 Testing: spec_conditional_fallback
+116/125 Test: spec_conditional_fallback
+Command: "/home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/spec/spec_conditional_fallback"
+Directory: /home/gpayton/atlas-ingine-135/native/build-hip-gfx1151/tests/spec
+"spec_conditional_fallback" start time: Dec 04 21:37 CST
+Output:
+----------------------------------------------------------
+INFO paired SWITCH-vs-eager comparison unavailable on this device (conditional SWITCH unsupported); eager path qualified
+PASS device reports conditional SWITCH unavailable
+PASS eager run executed speculative rounds
+PASS all phases executed on the eager speculative path without SWITCH
+PASS eager forced replay exercised draft rejection / rollback
+PASS hooked persona profile alters output vs unhooked baseline on eager path
+PASS unhooked decode after hooked request restores baseline on eager path
+
+ALL PASSED (0 failures)
+<end of output>
+Test time =  25.46 sec
+----------------------------------------------------------
+Test Passed.
+"spec_conditional_fallback" end time: Dec 04 21:37 CST
+"spec_conditional_fallback" time elapsed: 00:00:25
+----------------------------------------------------------
+
+End testing: Dec 04 21:37 CST
+
+batch = 178.59 sec*proc
+
+gpu = 674.36 sec*proc
+
+model = 659.37 sec*proc
+

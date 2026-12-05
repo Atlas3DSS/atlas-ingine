@@ -1,0 +1,17 @@
+  428 |     DeviceArray<MutControl> d_ctrl(1);
+      |                             ^
+13 warnings generated when compiling for gfx1151.
+In file included from /home/gpayton/atlas-ingine-135/native/tests/core/test_arch_ops_device.cu:3:
+In file included from /home/gpayton/atlas-ingine-135/native/tests/common/test_util.h:7:
+In file included from /home/gpayton/atlas-ingine-135/native/src/core/act.h:38:
+/home/gpayton/atlas-ingine-135/native/src/core/gpu_compat.h:573:12: error: no matching function for call to '__ldg'
+  573 |     return __ldg(ptr);
+      |            ^~~~~
+/home/gpayton/atlas-ingine-135/native/tests/core/test_arch_ops_device.cu:153:52: note: in instantiation of function template specialization 'ingine::gpu::ld_mut<hip_bfloat16>' requested here
+  153 |     ok = ok && (ingine::act::to_float(ingine::gpu::ld_mut(a16 + i)) == static_cast<float>(i - 3) * 0.5f);
+      |                                                    ^
+/opt/rocm/include/hip/amd_detail/hip_ldg.h:14:31: note: candidate function not viable: no known conversion from 'const hip_bfloat16 *' to 'const char *' for 1st argument
+   14 | __device__ inline static char __ldg(const char* ptr) { return *ptr; }
+      |                               ^     ~~~~~~~~~~~~~~~
+/opt/rocm/include/hip/amd_detail/hip_ldg.h:16:32: note: candidate function not viable: no known conversion from 'const hip_bfloat16 *' to 'const char2 *' (aka 'const HIP_vector_type<char, 2> *') for 1st argument
+   16 | __device__ inline static char2 __ldg(const char2* ptr) { return *ptr; }
