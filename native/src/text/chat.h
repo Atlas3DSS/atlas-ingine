@@ -1,5 +1,8 @@
 // Inkling-2 chat format (port of engine/ingine/chat.py): prompt rendering through the checkpoint's
 // chat_template.jinja and an incremental parser of the model's output into OpenAI-style deltas.
+// Channel-scoped reasoning stop tokens adapted from satellitedown/cinference @ 01603a61 (Apache-2.0)
+// and fail-closed forbid_thinking adapted from satellitedown/inkling-2-mini-abliterated-ingine @ 88ef6959 (Apache-2.0).
+// See NOTICE.
 //
 // Output grammar (tokenizer_config.json response_template)::
 //
@@ -11,6 +14,7 @@
 //     ...<|content_model_end_sampling|>                                         -> end of turn
 #pragma once
 
+#include "ingine/stop_channel.h"
 #include "text/json_fsm.h"
 #include "text/tokenizer.h"
 
@@ -135,8 +139,9 @@ struct ToolCall {
 struct Completion {
   std::string reasoning_content, content;
   std::vector<ToolCall> tool_calls;
-  std::optional<std::string> finish_reason;  // "stop" | "length" | "tool_calls"; nullopt while unfinished
+  std::optional<std::string> finish_reason;  // "stop" | "length" | "tool_calls"; nullopt while unfinished or errored
   std::optional<std::string> stop_sequence;  // matched user stop string when stopped by stop_sequences, else nullopt
+  std::optional<std::string> error;          // non-nullopt on protocol violation (e.g. forbidden thinking channel)
 };
 
 // Coalesce adjacent events of the same kind (same tool call for argument deltas): chat.merge_deltas.
@@ -156,12 +161,15 @@ class StreamParser {
  public:
   std::vector<Delta> feed(int32_t token);
   std::vector<Delta> finish();  // end of generation: flush pending text/tool calls and fix finish_reason
-  // True once no further tokens can change the output (stop token, stop string, or finish()).
-  bool finished() const noexcept { return saw_stop_token_ || stopped_by_string_ || finish_reason_.has_value(); }
+  // True once no further tokens can change the output (stop token, stop string, protocol error, or finish()).
+  bool finished() const noexcept {
+    return saw_stop_token_ || stopped_by_string_ || error_.has_value() || finish_reason_.has_value();
+  }
   Completion result() const;
   int num_tokens() const noexcept { return num_tokens_; }  // generated tokens (prefill excluded)
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
   const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_sequence_; }
+  const std::optional<std::string>& error() const noexcept { return error_; }
 
  private:
   friend class ChatFormat;
@@ -180,7 +188,7 @@ class StreamParser {
   };
 
   StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::vector<std::string> stop,
-               std::function<std::string()> id_factory);
+               std::function<std::string()> id_factory, bool forbid_thinking = false);
   std::string decode(std::span<const int32_t> ids) const;
   std::string detok_push(int32_t token);
   std::string detok_flush();
@@ -214,10 +222,12 @@ class StreamParser {
   std::string reasoning_, content_;
   std::vector<ToolCall> tool_calls_;
   int num_tokens_ = 0;
+  bool forbid_thinking_ = false;
   bool saw_stop_token_ = false;  // an end-of-turn / foreign-role token was generated
   bool stopped_by_string_ = false;
   std::optional<std::string> matched_stop_sequence_;
   std::optional<std::string> finish_reason_;
+  std::optional<std::string> error_;
   std::shared_ptr<ingine::glm5::Glm5StreamParser> glm5_parser_;
 };
 
@@ -243,13 +253,17 @@ class ChatFormat {
   // Snapshot of the CPU RenderCache occupancy and approximate heap bytes (for profiling).
   RenderCacheStats render_cache_stats() const;
   // Parser primed with the prompt's prefill ids. id_factory makes tool-call ids (default "call_" + 24 hex).
+  // When forbid_thinking is true, entering the thinking channel on generated tokens sets error() and finishes.
   StreamParser parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop = {},
-                      std::function<std::string()> id_factory = {}) const;
+                      std::function<std::string()> id_factory = {}, bool forbid_thinking = false) const;
   // Non-streaming parse of a whole (possibly truncated) generation (ChatFormat.parse).
   Completion parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids = {},
-                   std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {}) const;
+                   std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {},
+                   bool forbid_thinking = false) const;
   // End-of-turn ids the generator stops at (end sampling, endoftext, user/system/tool message), ascending.
   std::vector<int32_t> stop_ids() const;
+  // Channel-scoped stop configuration for generator/scheduler decode loops (suppresses non-EOS turn stops in <think>).
+  model::StopChannelConfig stop_channel_config() const noexcept;
   // <|message_model|><|content_text|>: appended to the prompt when thinking is disabled.
   std::vector<int32_t> no_thinking_prefill() const;
   // <|content_invoke_tool_json|>: banned when a request declares no tools.

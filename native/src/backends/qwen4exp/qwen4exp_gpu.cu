@@ -5003,6 +5003,8 @@ void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& sess
 
   stats.finite_decode_steps = 0;
   stats.nonfinite_decode_steps = 0;
+  ingine::model::StopChannelTracker stop_tracker(cfg.stop_channel);
+  stop_tracker.prime(query_tokens);
   for (int step = 0; step < max_new_tokens; ++step) {
     std::int32_t next_tok = 0;
     if (!pick_greedy_checked(logits, next_tok)) {
@@ -5011,7 +5013,7 @@ void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& sess
     }
     ++stats.finite_decode_steps;
     out_tokens.push_back(next_tok);
-    if (std::find(stop_ids.begin(), stop_ids.end(), next_tok) != stop_ids.end()) break;
+    if (stop_tracker.should_stop(next_tok, stop_ids)) break;
     if (step + 1 == max_new_tokens) break;
 
     const std::int32_t tok_arr[1] = {next_tok};
@@ -5610,6 +5612,8 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
   if (max_new_tokens <= 0) return stats;
 
   std::mt19937_64 rng(sampling.seed.value_or(0x9e3779b97f4a7c15ull));
+  ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
+  stop_tracker.prime(ids);
   const auto td0 = std::chrono::steady_clock::now();
   const int limit = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));
   for (int step = 0; step < limit; ++step) {
@@ -5618,7 +5622,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     ++stats.generated_tokens;
     const std::int32_t emit[1] = {next_tok};
     const bool keep_going = on_tokens(std::span<const std::int32_t>(emit, 1));
-    const bool is_stop = std::find(stop_ids.begin(), stop_ids.end(), next_tok) != stop_ids.end();
+    const bool is_stop = stop_tracker.should_stop(next_tok, stop_ids);
     if (!keep_going || is_stop || step + 1 == limit) break;
     logits = forward_token_logits_gpu(sess, next_tok, /*compute_logits=*/true);
   }
@@ -5857,11 +5861,13 @@ ingine::QsaWidenAuditTrace Qwen4ExpGpuBackend::generate_with_qsa_widen(
     std::vector<std::int32_t> generated;
     const int limit = sampling.forced.empty() ? eff_max_new : std::min(eff_max_new, int(sampling.forced.size()));
     generated.reserve(static_cast<std::size_t>(limit));
+    ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(prompt_ids);
     for (int i = 0; i < limit; ++i) {
       const std::int32_t emit = sampling.forced.empty() ? sample_logits_cpu(logits, sampling, rng)
                                                         : sampling.forced[static_cast<std::size_t>(i)];
       generated.push_back(emit);
-      const bool stopped = std::find(stop_ids.begin(), stop_ids.end(), emit) != stop_ids.end();
+      const bool stopped = stop_tracker.should_stop(emit, stop_ids);
       if (i + 1 == limit || stopped) break;
       logits = forward_token_logits_gpu(sess, emit, /*compute_logits=*/true);
     }

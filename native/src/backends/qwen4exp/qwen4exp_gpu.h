@@ -15,6 +15,7 @@
 #include "backends/qwen4exp/qwen4exp_gguf.h"
 #include "ingine/model_backend.h"
 #include "ingine/qsa_sidecar.h"
+#include "ingine/stop_channel.h"
 #include "ingine/thermal_kv_multi.h"
 
 #include <cstddef>
@@ -159,6 +160,7 @@ struct Qwen4ExpThermalConfig {
   bool async_compaction = true;     // overlap Q4_0 host packing with subsequent GPU prefill chunks (0-ULP bit-exact)
   ingine::thermal_multi::MultiRetrievalOptions retrieval{};
   std::uint64_t host_ram_cap_bytes = ingine::thermal_multi::kDefaultHostRamCapBytes;
+  ingine::model::StopChannelConfig stop_channel{};
 };
 
 struct Qwen4ExpThermalStats {

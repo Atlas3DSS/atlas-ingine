@@ -25,6 +25,7 @@ struct Glm5FormatData {
   std::optional<std::int32_t> think_open_id;
   std::optional<std::int32_t> think_close_id;
   std::optional<std::int32_t> user_id;
+  std::optional<std::int32_t> endoftext_id;
   std::unordered_set<std::int32_t> stop_ids;
   bool template_has_unique = false;
   bool supports_ordered_tool_responses = false;
@@ -37,16 +38,20 @@ struct Glm5FormatData {
 class Glm5StreamParser {
  public:
   Glm5StreamParser(std::shared_ptr<const Glm5FormatData> fmt, std::vector<std::string> stop = {},
-                   std::function<std::string()> id_factory = {}, bool initially_thinking = false);
+                   std::function<std::string()> id_factory = {}, bool initially_thinking = false,
+                   bool forbid_thinking = false);
 
   std::vector<text::Delta> feed(std::int32_t token);
   std::vector<text::Delta> finish();
 
-  bool finished() const noexcept { return saw_stop_token_ || stopped_by_string_ || finish_reason_.has_value(); }
+  bool finished() const noexcept {
+    return saw_stop_token_ || stopped_by_string_ || error_.has_value() || finish_reason_.has_value();
+  }
   text::Completion result() const;
   int num_tokens() const noexcept { return num_tokens_; }
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
   const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_sequence_; }
+  const std::optional<std::string>& error() const noexcept { return error_; }
   bool stopped_by_string() const noexcept { return stopped_by_string_; }
 
  private:
@@ -85,10 +90,12 @@ class Glm5StreamParser {
   std::string content_;
   std::vector<text::ToolCall> tool_calls_;
   int num_tokens_ = 0;
+  bool forbid_thinking_ = false;
   bool saw_stop_token_ = false;
   bool stopped_by_string_ = false;
   std::optional<std::string> matched_stop_sequence_;
   std::optional<std::string> finish_reason_;
+  std::optional<std::string> error_;
 };
 
 class Glm5ChatFormat {
@@ -105,10 +112,11 @@ class Glm5ChatFormat {
                               const text::ChatOptions& options) const;
 
   Glm5StreamParser parser(std::span<const std::int32_t> prefill_ids = {}, std::vector<std::string> stop = {},
-                          std::function<std::string()> id_factory = {}) const;
+                          std::function<std::string()> id_factory = {}, bool forbid_thinking = false) const;
 
   text::Completion parse(std::span<const std::int32_t> ids, std::span<const std::int32_t> prefill_ids = {},
-                         std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {}) const;
+                         std::vector<std::string> stop = {}, std::function<std::string()> id_factory = {},
+                         bool forbid_thinking = false) const;
 
   std::vector<std::int32_t> stop_ids() const;
   const text::Tokenizer& tokenizer() const noexcept { return data_->tokenizer; }

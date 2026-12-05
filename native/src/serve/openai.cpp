@@ -648,6 +648,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   req.prompt_ids = std::move(prompt.ids);
   req.prefill_ids = std::move(prompt.prefill_ids);
   req.render_stats = prompt.stats;
+  req.forbid_thinking = !thinking_enabled;
+  req.sampling.stop_channel = fmt.stop_channel_config();
   req.qsa_widen = parse_qsa_widen_request(body);
   return req;
 }

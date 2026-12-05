@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -217,6 +218,185 @@ void test_embedding_fair_interleaving_and_close() {
   CHECK(!s.submit_embedding(e3));
 }
 
+// Single-lane & batched channel-scoped stop test: non-EOS stop token (200 = <|im_end|>) is suppressed
+// inside open <think> (300) .. </think> (301), stops outside <think>, while hard EOS (201) always stops.
+class ScriptedBatchedGenerator final : public ingine::model::Generator {
+ public:
+  explicit ScriptedBatchedGenerator(std::vector<int32_t> seq, int batch_cap)
+      : seq_(std::move(seq)), batch_cap_(batch_cap) {}
+  std::string model_id() const override { return "scripted-batch"; }
+  int max_model_len() const override { return 1 << 20; }
+  int max_batch_size() const override { return batch_cap_; }
+  GenerateStats generate(std::span<const int32_t>, int max_new, const Sampling&, std::span<const int32_t>,
+                         const std::function<bool(std::span<const int32_t>)>& on_tokens) override {
+    int n = 0;
+    for (int32_t tok : seq_) {
+      if (n >= max_new) break;
+      ++n;
+      if (!on_tokens(std::span<const int32_t>(&tok, 1))) break;
+    }
+    return {};
+  }
+  int start_slot(const ingine::model::Prompt&, int, const Sampling&, int32_t& first_tok, GenerateStats&) override {
+    if (seq_.empty()) return -1;
+    const int id = next_slot_++;
+    slot_pos_[id] = 1;
+    first_tok = seq_[0];
+    return id;
+  }
+  void step_slots(std::span<const ingine::model::BatchSlotStep> inputs, std::span<int32_t> out) override {
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      std::size_t& pos = slot_pos_[inputs[i].slot];
+      out[i] = pos < seq_.size() ? seq_[pos++] : 201;
+    }
+  }
+  void release_slot(int slot) override { slot_pos_.erase(slot); }
+
+ private:
+  std::vector<int32_t> seq_;
+  int batch_cap_ = 1;
+  int next_slot_ = 0;
+  std::unordered_map<int, std::size_t> slot_pos_;
+};
+
+void test_channel_scoped_stops() {
+  constexpr int32_t kImEnd = 200;
+  constexpr int32_t kHardEos = 201;
+  constexpr int32_t kThink = 300;
+  constexpr int32_t kEndThink = 301;
+  constexpr int32_t kImStart = 302;
+  const ingine::model::StopChannelConfig sc{kThink, kEndThink, kHardEos, kImStart};
+
+  // Sequence emitted after prompt ending in <think>: "x", <|im_end|> (quoted inside think), "y", </think>, "ans", <|im_end|>, "trailing"
+  const std::vector<int32_t> seq = {10, kImEnd, 11, kEndThink, 12, kImEnd, 99};
+  const std::vector<int32_t> want = {10, kImEnd, 11, kEndThink, 12, kImEnd};
+  for (int cap : {1, 4}) {
+    ScriptedBatchedGenerator gen(seq, cap);
+    Scheduler s(gen, {kImEnd, kHardEos}, 4, sc);
+    auto j = std::make_shared<Job>(std::vector<int32_t>{kImStart, 5, kThink}, 32, Sampling{});
+    CHECK(s.submit(j));
+    CHECK(drain(*j) == want);
+  }
+
+  // Hard EOS inside unclosed <think> must stop immediately (no infinite loop).
+  const std::vector<int32_t> hard_seq = {10, kHardEos, 11, 12};
+  const std::vector<int32_t> hard_want = {10, kHardEos};
+  for (int cap : {1, 4}) {
+    ScriptedBatchedGenerator gen(hard_seq, cap);
+    Scheduler s(gen, {kImEnd, kHardEos}, 4, sc);
+    auto j = std::make_shared<Job>(std::vector<int32_t>{kImStart, 5, kThink}, 32, Sampling{});
+    CHECK(s.submit(j));
+    CHECK(drain(*j) == hard_want);
+  }
+}
+
+// Exercises Generator::generate_from_slots() directly (used by BatchGenerator::generate and
+// TpBatchGenerator::generate) in both single-step and multi-token speculative (use_multi) modes.
+class ScriptedSlotLifecycleGenerator final : public ingine::model::Generator {
+ public:
+  ScriptedSlotLifecycleGenerator(std::vector<int32_t> seq, int chunk_size)
+      : seq_(std::move(seq)), chunk_size_(chunk_size) {}
+
+  std::string model_id() const override { return "slot-lifecycle"; }
+  int max_model_len() const override { return 1024; }
+  int max_batch_size() const override { return 2; }
+  bool supports_batched_spec() const override { return chunk_size_ > 1; }
+
+  GenerateStats generate(std::span<const int32_t> prompt, int max_new_tokens, const Sampling& sampling,
+                         std::span<const int32_t> stop_ids,
+                         const std::function<bool(std::span<const int32_t>)>& on_tokens) override {
+    return generate_from_slots(ingine::model::Prompt{prompt, {}}, max_new_tokens, sampling, stop_ids, on_tokens, {});
+  }
+
+  int start_slot(const ingine::model::Prompt&, int, const Sampling&, int32_t& first_tok, GenerateStats&) override {
+    if (seq_.empty()) return -1;
+    pos_ = 1;
+    first_tok = seq_[0];
+    return 0;
+  }
+
+  void step_slots(std::span<const ingine::model::BatchSlotStep> inputs, std::span<int32_t> out) override {
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      out[i] = pos_ < seq_.size() ? seq_[pos_++] : 201;
+    }
+  }
+
+  void step_slots_multi(std::span<const ingine::model::BatchSlotStep> inputs,
+                        std::span<ingine::model::BatchSlotResult> out) override {
+    for (std::size_t i = 0; i < inputs.size(); ++i) {
+      out[i].count = 0;
+      out[i].spec_rounds = 1;
+      for (int k = 0; k < chunk_size_ && pos_ < seq_.size() && k < ingine::model::BatchSlotResult::kMaxTokens; ++k) {
+        out[i].tokens[out[i].count++] = seq_[pos_++];
+      }
+      out[i].spec_accepted = std::max(0, out[i].count - 1);
+    }
+  }
+
+  void release_slot(int) override { ++releases_; }
+  int releases() const { return releases_; }
+
+ private:
+  std::vector<int32_t> seq_;
+  int chunk_size_ = 1;
+  std::size_t pos_ = 0;
+  int releases_ = 0;
+};
+
+void test_generate_from_slots_channel_stops() {
+  constexpr int32_t kImEnd = 200;
+  constexpr int32_t kHardEos = 201;
+  constexpr int32_t kThink = 300;
+  constexpr int32_t kEndThink = 301;
+  constexpr int32_t kImStart = 302;
+  const std::vector<int32_t> stops = {kImEnd, kHardEos};
+  const std::vector<int32_t> prompt_open = {kImStart, 5, kThink};
+  Sampling sampling{};
+  sampling.stop_channel = ingine::model::StopChannelConfig{kThink, kEndThink, kHardEos, kImStart};
+
+  // Single-step (chunk=1) and multi-token speculative (chunk=3, crossing <|im_end|> inside <think> and </think>).
+  const std::vector<int32_t> seq = {10, kImEnd, 11, kEndThink, 12, kImEnd, 99};
+  const std::vector<int32_t> want = {10, kImEnd, 11, kEndThink, 12, kImEnd};
+  for (int chunk : {1, 3}) {
+    ScriptedSlotLifecycleGenerator gen(seq, chunk);
+    std::vector<int32_t> emitted;
+    gen.generate(prompt_open, 32, sampling, stops, [&](std::span<const int32_t> toks) {
+      emitted.insert(emitted.end(), toks.begin(), toks.end());
+      return true;
+    });
+    CHECK(emitted == want);
+    CHECK(gen.releases() == 1);
+  }
+
+  // First token itself is quoted <|im_end|> inside <think> -> must NOT stop on step 0 in either mode.
+  const std::vector<int32_t> first_quoted = {kImEnd, 11, kEndThink, 12, kImEnd, 99};
+  const std::vector<int32_t> first_want = {kImEnd, 11, kEndThink, 12, kImEnd};
+  for (int chunk : {1, 3}) {
+    ScriptedSlotLifecycleGenerator gen(first_quoted, chunk);
+    std::vector<int32_t> emitted;
+    gen.generate(prompt_open, 32, sampling, stops, [&](std::span<const int32_t> toks) {
+      emitted.insert(emitted.end(), toks.begin(), toks.end());
+      return true;
+    });
+    CHECK(emitted == first_want);
+    CHECK(gen.releases() == 1);
+  }
+
+  // Hard EOS inside unclosed <think> must stop mid-chunk in both modes.
+  const std::vector<int32_t> hard_seq = {10, kHardEos, 11, 12};
+  const std::vector<int32_t> hard_want = {10, kHardEos};
+  for (int chunk : {1, 3}) {
+    ScriptedSlotLifecycleGenerator gen(hard_seq, chunk);
+    std::vector<int32_t> emitted;
+    gen.generate(prompt_open, 32, sampling, stops, [&](std::span<const int32_t> toks) {
+      emitted.insert(emitted.end(), toks.begin(), toks.end());
+      return true;
+    });
+    CHECK(emitted == hard_want);
+    CHECK(gen.releases() == 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -225,6 +405,8 @@ int main() {
   test_failure_and_close();
   test_prefill_stats_before_first_token();
   test_embedding_fair_interleaving_and_close();
+  test_channel_scoped_stops();
+  test_generate_from_slots_channel_stops();
   std::printf(g_failures ? "FAILED (%d checks)\n" : "ok\n", g_failures);
   return g_failures ? 1 : 0;
 }

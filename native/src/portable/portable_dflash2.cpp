@@ -1193,15 +1193,15 @@ SpecGenerateResult generate_speculative_greedy(
     std::span<const std::int32_t> prompt_tokens,
     int max_new_tokens,
     std::span<const std::int32_t> stop_ids,
-    const SpecPrefillCache* prefill_cache) {
+    const SpecPrefillCache* prefill_cache,
+    const model::StopChannelConfig& stop_channel) {
   if (prompt_tokens.empty()) throw std::invalid_argument("generate_speculative_greedy: empty prompt");
   if (max_new_tokens < 1) throw std::invalid_argument("generate_speculative_greedy: max_new_tokens < 1");
   auto elapsed_ms = [](std::chrono::steady_clock::time_point t0) -> double {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   };
-  auto is_stop = [&](std::int32_t tok) {
-    return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
-  };
+  model::StopChannelTracker stop_tracker(stop_channel);
+  stop_tracker.prime(prompt_tokens);
 
   SpecGenerateResult res;
   res.prompt_tokens = static_cast<int>(prompt_tokens.size());
@@ -1263,7 +1263,7 @@ SpecGenerateResult generate_speculative_greedy(
   const std::int32_t tok0 = greedy_argmax(logits.data(), V);
   res.tokens.push_back(tok0);
   drafter.note_tokens(std::span<const std::int32_t>{&tok0, 1});
-  if (static_cast<int>(res.tokens.size()) >= max_new_tokens || is_stop(tok0)) {
+  if (stop_tracker.should_stop(tok0, stop_ids) || static_cast<int>(res.tokens.size()) >= max_new_tokens) {
     res.generated_tokens = static_cast<int>(res.tokens.size());
     return res;
   }
@@ -1297,11 +1297,13 @@ SpecGenerateResult generate_speculative_greedy(
 
     int acc = 0;
     std::int32_t next_tok = greedy_argmax(all_logits.data(), V);
+    bool next_is_stop = stop_tracker.should_stop(next_tok, stop_ids);
     // Stop advancing the accepted prefix as soon as a stop token is predicted so tokens
     // after the stop are rolled back cleanly and never remain committed in target state.
-    while (acc < M - 1 && !is_stop(next_tok) && next_tok == block[static_cast<std::size_t>(acc + 1)]) {
+    while (acc < M - 1 && !next_is_stop && next_tok == block[static_cast<std::size_t>(acc + 1)]) {
       ++acc;
       next_tok = greedy_argmax(all_logits.data() + static_cast<std::size_t>(acc) * V, V);
+      next_is_stop = stop_tracker.should_stop(next_tok, stop_ids);
     }
 
     const int n_keep = acc + 1;
@@ -1324,9 +1326,8 @@ SpecGenerateResult generate_speculative_greedy(
     }
     res.tokens.push_back(next_tok);
     newly_emitted.push_back(next_tok);
-    const bool hit_stop = is_stop(next_tok);
 
-    if (hit_stop || static_cast<int>(res.tokens.size()) >= max_new_tokens) {
+    if (next_is_stop || static_cast<int>(res.tokens.size()) >= max_new_tokens) {
       break;
     }
 

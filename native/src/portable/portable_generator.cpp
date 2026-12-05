@@ -119,8 +119,10 @@ model::GenerateStats PortableGenerator::generate(
   ps.banned_tokens = sampling.banned_tokens;
   std::uint64_t rng_ctr = 0;
 
+  model::StopChannelTracker stop_tracker(sampling.stop_channel);
+  stop_tracker.prime(ids);
   auto is_stop = [&](std::int32_t tok) {
-    return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+    return stop_tracker.should_stop(tok, stop_ids);
   };
 
   const auto td0 = std::chrono::steady_clock::now();

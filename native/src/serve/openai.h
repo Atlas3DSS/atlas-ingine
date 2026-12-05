@@ -67,6 +67,7 @@ struct ChatRequest {
   bool has_isolation_hint = false;  // true if request carries "user" or "prompt_cache_key" (signals tenant isolation)
   bool stream = false;
   bool include_usage = false;
+  bool forbid_thinking = false;  // true when enable_thinking=false; parser fails closed on thinking channel entry
   bool has_user_or_cache_key = false;  // true if JSON body specifies non-empty `user` or `prompt_cache_key`
   std::string user_id;                 // optional non-empty string `user` (or Anthropic `metadata.user_id`)
   bool return_first_logits_b64 = false;  // opt-in first-step FP32 logits payload (stream=false only)

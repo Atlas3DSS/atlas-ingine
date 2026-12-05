@@ -4,6 +4,7 @@
 ingine_add_test(NAME serve_scheduler SOURCES test_scheduler.cpp LIBS ingine_engine LABELS serve TIMEOUT 60)
 ingine_add_test(NAME serve_elastic_kv_policy SOURCES test_elastic_kv_policy.cpp LIBS ingine_engine LABELS serve TIMEOUT 60)
 ingine_add_test(NAME serve_server SOURCES test_server.cpp LIBS ingine_serve LABELS serve TIMEOUT 300)
+ingine_add_test(NAME serve_channel_stops_forbid_thinking SOURCES test_channel_stops_forbid_thinking.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_embeddings SOURCES test_embeddings.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_cache_baseline SOURCES test_cache_baseline.cpp LIBS ingine_serve LABELS serve TIMEOUT 300)
 ingine_add_test(NAME serve_tandem_array SOURCES test_tandem_array.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)

@@ -223,6 +223,36 @@ void test_chat_render_and_stream_parser(const ChatFormat& fmt) {
     CHECK(args.at("days") == 3);
     CHECK(comp.finish_reason == "tool_calls");
   }
+
+  // 7. Channel-scoped stop tokens inside <think>...</think> (adapted from satellitedown/cinference @ 01603a61)
+  {
+    const auto think_id = fmt.tokenizer().token_id("<think>");
+    CHECK(think_id.has_value());
+    const std::vector<std::int32_t> prefill = {*think_id};
+    const auto gen = fmt.tokenizer().encode(
+        "quoting <|im_end|> inside reasoning\n</think>\n\nFinal answer.<|im_end|>", true);
+    const auto comp = fmt.parse(gen, prefill);
+    CHECK(!comp.error.has_value());
+    CHECK(comp.reasoning_content == "quoting  inside reasoning\n");
+    CHECK(comp.content == "Final answer.");
+    CHECK(comp.finish_reason == "stop");
+
+    // Hard <|endoftext|> remains unconditional inside unclosed <think> to prevent runaway loops.
+    const auto hard_eos_gen = fmt.tokenizer().encode("unclosed thought<|endoftext|>trailing", true);
+    const auto hard_comp = fmt.parse(hard_eos_gen, prefill);
+    CHECK(!hard_comp.error.has_value());
+    CHECK(hard_comp.reasoning_content == "unclosed thought");
+    CHECK(hard_comp.content.empty());
+    CHECK(hard_comp.finish_reason == "stop");
+
+    // Fail-closed forbid_thinking on Qwen3.5/3.8/4 when model emits <think> with enable_thinking=false.
+    const auto forbidden_gen = fmt.tokenizer().encode("ok<think>leaked</think>more<|im_end|>", true);
+    const auto forbidden = fmt.parse(forbidden_gen, {}, {}, {}, true);
+    CHECK(forbidden.error.has_value());
+    CHECK(!forbidden.finish_reason.has_value());
+    CHECK(forbidden.reasoning_content.empty());
+    CHECK(forbidden.content == "ok");
+  }
 }
 
 void test_release_reference_prompts(const Tokenizer& tok, const ChatFormat& fmt) {
@@ -278,7 +308,11 @@ void test_release_reference_prompts(const Tokenizer& tok, const ChatFormat& fmt)
 }  // namespace
 
 int main() {
-  const std::filesystem::path model_dir(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
+  const char* env_dir = std::getenv("INGINE_QWEN38_MODEL_DIR");
+  const std::filesystem::path model_dir =
+      (env_dir != nullptr && *env_dir != '\0')
+          ? std::filesystem::path(env_dir)
+          : std::filesystem::path(ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f"));
   if (!std::filesystem::is_directory(model_dir)) {
     std::printf("skip: Qwen3.8 checkpoint not present at %s\n", model_dir.string().c_str());
     return 77;

@@ -5048,6 +5048,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     Qwen38ThermalConfig tcfg;
     tcfg.host_ram_cap_bytes = impl_->thermal_ram_budget_bytes;
     tcfg.max_query_probe_tokens = std::max(tcfg.max_query_probe_tokens, q_tail);
+    tcfg.stop_channel = sampling.stop_channel;
 
     // Scale micro-page / sink / recent-tail cleanly if running in a small synthetic physical window while keeping
     // exact production defaults (64 sinks, 256 micro-page, 4096 tail, 24576/16384 window) at 27B scale.
@@ -5273,13 +5274,15 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     }
 
     auto& st = *sess.state_;
+    ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(req.prompt.ids);
     const auto td0 = std::chrono::steady_clock::now();
     for (int i = 0; i < thermal_max_new; ++i) {
       const std::int32_t emit = sampling.forced.empty() ? next_tok : sampling.forced[static_cast<std::size_t>(i)];
       stats.generated_tokens = i + 1;
       const std::array<std::int32_t, 1> one = {emit};
       const bool cont = on_tokens ? on_tokens(one) : true;
-      const bool stopped = std::find(stop_ids.begin(), stop_ids.end(), emit) != stop_ids.end();
+      const bool stopped = stop_tracker.should_stop(emit, stop_ids);
       if (i + 1 == thermal_max_new || stopped || !cont) break;
       impl_->decode_single_tok[0] = emit;
       const int phys_pos = st.thermal_active_len;
@@ -5469,13 +5472,15 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     on_step_logits(ingine::model::LogitStep{static_cast<int>(S) - 1, sess.state_->tip_logits});
   }
 
+  ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
+  stop_tracker.prime(req.prompt.ids);
   const auto td0 = std::chrono::steady_clock::now();
   for (int i = 0; i < eff_max_new; ++i) {
     const std::int32_t emit = sampling.forced.empty() ? next_tok : sampling.forced[static_cast<std::size_t>(i)];
     stats.generated_tokens = i + 1;
     const std::array<std::int32_t, 1> one = {emit};
     const bool cont = on_tokens ? on_tokens(one) : true;
-    const bool stopped = std::find(stop_ids.begin(), stop_ids.end(), emit) != stop_ids.end();
+    const bool stopped = stop_tracker.should_stop(emit, stop_ids);
     if (i + 1 == eff_max_new || stopped || !cont) break;
     impl_->decode_single_tok[0] = emit;
     const std::array<std::uint8_t, 1> decode_mask_arr = {1u};
@@ -5589,6 +5594,7 @@ int Qwen38DenseBackend::begin_slot_prefill(const ingine::model::Prompt& prompt, 
       Qwen38ThermalConfig tcfg;
       tcfg.host_ram_cap_bytes = impl_->thermal_ram_budget_bytes;
       tcfg.max_query_probe_tokens = std::max(tcfg.max_query_probe_tokens, q_tail);
+      tcfg.stop_channel = sampling.stop_channel;
 
       const int phys_cap = impl_->opts.max_ctx;
       int avail_for_stream = phys_cap - q_tail - thermal_max_new;
@@ -6953,6 +6959,8 @@ void Qwen38DenseBackend::rehydrate_and_generate_thermal(Qwen38DenseSession& sess
 
   stats.finite_decode_steps = 0;
   stats.nonfinite_decode_steps = 0;
+  ingine::model::StopChannelTracker stop_tracker(cfg.stop_channel);
+  stop_tracker.prime(query_tokens);
   for (int step = 0; step < max_new_tokens; ++step) {
     std::int32_t next_tok = 0;
     if (!pick_greedy_checked(logits, next_tok)) {
@@ -6961,7 +6969,7 @@ void Qwen38DenseBackend::rehydrate_and_generate_thermal(Qwen38DenseSession& sess
     }
     ++stats.finite_decode_steps;
     out_tokens.push_back(next_tok);
-    if (std::find(stop_ids.begin(), stop_ids.end(), next_tok) != stop_ids.end()) break;
+    if (stop_tracker.should_stop(next_tok, stop_ids)) break;
     if (step + 1 == max_new_tokens) break;
 
     impl_->decode_single_tok[0] = next_tok;
@@ -7103,10 +7111,12 @@ ingine::QsaWidenAuditTrace Qwen38DenseBackend::generate_with_qsa_widen(
 
     std::vector<std::int32_t> generated;
     generated.reserve(static_cast<std::size_t>(max_new_tokens));
+    ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(prompt_ids);
     for (int i = 0; i < max_new_tokens; ++i) {
       const std::int32_t emit = sampling.forced.empty() ? next_tok : sampling.forced[static_cast<std::size_t>(i)];
       generated.push_back(emit);
-      const bool stopped = std::find(stop_ids.begin(), stop_ids.end(), emit) != stop_ids.end();
+      const bool stopped = stop_tracker.should_stop(emit, stop_ids);
       if (i + 1 == max_new_tokens || stopped) break;
       impl_->decode_single_tok[0] = emit;
       const std::array<int, 1> cur_cap = {static_cast<int>(sess.committed_tokens().size())};
