@@ -1,6 +1,6 @@
 {
   "benchmark": "NVIDIA RULER (official synthetic, full 13/13 tasks)",
-  "experiment": "Gold Proof #1 (Switchboard #1720): Inkling-2-Mini q_tail=24 Single-RTX-4090 Public Leaderboard Proof",
+  "experiment": "Gold Proof #1: Inkling-2-Mini q_tail=24 Single-RTX-4090 Public Leaderboard Proof",
   "generated_utc": "2026-12-01T12:14:18.203600+00:00",
   "model": "inkling-2-mini-abliterated (NVFP4 MoE + --dense-fp8 + --kv-fp8 + --spec --spec-threshold 0.8 + --max-ctx 65536 + q_tail=24, cfg_topk=8, park_host_mb=0)",
   "ruler_commit": "db43f92ff634bbce1c33d1fb15858aec4bba509a",
@@ -25,7 +25,7 @@
   },
   "shards": {
     "local_4090": {
-      "host": "local_4090 (local WSL2 Linux, Switchboard [job-id], gpu-workboard [lease-id])",
+      "host": "local_4090 (local WSL2 Linux, [job-id], [lease-id])",
       "gpu_name": "NVIDIA GeForce RTX 4090",
       "gpu_mem_mib": 24564,
       "gpu_driver": "616.92",

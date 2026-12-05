@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Universal Arbitrary-LoRA Ridge & Basin Extractor CLI (Zero-AI FP64 Math Core).
 
-Generalizes the Monkey-Lace LoRA spectral framework (#973, 8/8 video parity) to
+Generalizes the Monkey-Lace LoRA spectral framework (8/8 video parity) to
 extract exact spectral ridges, pruneable basins, cross-LoRA subspace interference,
 ultra-tiny FP16/INT4/shared-basis exports, matched orthogonal random controls,
-and optional AtlasCartridge v1 (#964/#965) manifests from ANY arbitrary LoRA:
+and optional AtlasCartridge v1 manifests from ANY arbitrary LoRA:
 
   - Input sources:
       * Single `.safetensors` file
@@ -29,7 +29,7 @@ and optional AtlasCartridge v1 (#964/#965) manifests from ANY arbitrary LoRA:
     cross-LoRA Frobenius cosine & Grassmannian principal-angle overlap.
   - Optional `--label-local`: calls ONLY local `atlas-ingine` on loopback
     (`127.0.0.1` / `localhost` / `::1`) via OpenAI-compatible JSON-Schema FSM
-    for semantic capability & conflict tagging into AtlasCartridge schema (#964).
+    for semantic capability & conflict tagging into AtlasCartridge schema.
     Non-loopback endpoints are rejected fail-closed.
 """
 from __future__ import annotations
@@ -4557,7 +4557,7 @@ def summarize_lora_ridges_and_basins(loaded: LoadedLoRA) -> Dict[str, Any]:
             "magnitude_max": round(max(maxs), 5) if maxs else 0.0,
         }
 
-    # Deterministic #1009 / #983-aligned spectral routing tag (ZERO AI, pure FP64 thresholds)
+    # Deterministic spectral routing tag (ZERO AI, pure FP64 thresholds)
     mean_eff_r = float(np.mean(eff_ranks)) if eff_ranks else 0.0
     med_orig_r = float(np.median([m.orig_rank for m in mats])) if mats else 0.0
     r1_pct = 100.0 * share_at_r.get(1, 0.0) if has_energy else 0.0
@@ -4576,7 +4576,7 @@ def summarize_lora_ridges_and_basins(loaded: LoadedLoRA) -> Dict[str, Any]:
         lora_routing_tag = "BASIN_REPULSION"
         routing_reason = f"moderate_rank_subspace(r2={r2_pct:.1f}%,effR/r={eff_over_orig:.2f})->subspace_projector_candidate"
 
-    # Standardized per-block energy & routing manifest (#1009 contract)
+    # Standardized per-block energy & routing manifest (unified bridge contract)
     mats_by_blk: Dict[str, List[LoraMatrixSVD]] = defaultdict(list)
     for m in mats:
         mats_by_blk[m.block_key].append(m)
@@ -5589,7 +5589,7 @@ def measure_activation_perturbation_parity(
 
 
 # ---------------------------------------------------------------------------
-# 4) AtlasCartridge v1 (#964 / #965) Subspace Projector + Descriptor Export
+# 4) AtlasCartridge v1 Subspace Projector + Descriptor Export
 # ---------------------------------------------------------------------------
 def export_ridge_anti_cart_v1(
     loaded: LoadedLoRA,
@@ -5604,7 +5604,7 @@ def export_ridge_anti_cart_v1(
     semantic_tags: Optional[Mapping[str, Any]] = None,
     control_seed: int = 20261128,
 ) -> Optional[Dict[str, Any]]:
-    """Export treatment ridge basis AND matched orthogonal random control in `#964/#965` `atlas_anti_cart_v1` format."""
+    """Export treatment ridge basis AND matched orthogonal random control in `atlas_anti_cart_v1` format."""
     if not loaded.matrices:
         return None
     by_grp: Dict[Tuple[str, int, int], List[LoraMatrixSVD]] = defaultdict(list)
@@ -5645,7 +5645,7 @@ def export_ridge_anti_cart_v1(
     Q64, _ = np.linalg.qr(U_b[:, :r_eff], mode="reduced")
     u_bad_f32 = np.ascontiguousarray(Q64.astype(np.float32))
 
-    # Build matched random orthonormal subspace strictly orthogonal to Q64 (#1009 Arm 4 / #965 control!)
+    # Build matched random orthonormal subspace strictly orthogonal to Q64 (Arm 4 orthogonal control)
     rng = np.random.default_rng(control_seed)
     raw_ctrl = rng.normal(size=(hidden_dim, r_eff))
     raw_ctrl = raw_ctrl - Q64 @ (Q64.T @ raw_ctrl)
@@ -5757,7 +5757,7 @@ def export_ridge_anti_cart_v1(
             "task_domain": task_domain,
             "supported_domains": sorted(set([task_domain] + [str(t) for t in cap_tags if isinstance(t, str)])),
             "description": desc_text,
-            "work_item": "#1007",
+            "work_item": "lora-ridge-basin",
             "vram_mib": round(size_mib, 4),
             "disk_mib": round(size_mib, 4),
             "primary_metric_key": "ridge_basis_energy_explained",
@@ -6281,7 +6281,7 @@ def run_analysis(
     report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     report_sha = sha256_file(report_path)
 
-    # Optional #964/#965 AtlasCartridge v1 anti_cart ridge-basis export (pinned to report SHA-256!)
+    # Optional AtlasCartridge v1 anti_cart ridge-basis export (pinned to report SHA-256!)
     if export_anti_cart:
         cart_dir = out_dir / "atlas_cartridges_v1"
         cart_dir.mkdir(parents=True, exist_ok=True)
@@ -6389,7 +6389,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_an.add_argument("--export-target", default=None, help="Specific LoRA label to export (default: all targets)")
     p_an.add_argument("--export-convention", choices=("auto", "peft", "kohya"), default="auto")
-    p_an.add_argument("--export-anti-cart", action="store_true", help="Export #964/#965 AtlasCartridge v1 ridge-basis anti_cart")
+    p_an.add_argument("--export-anti-cart", action="store_true", help="Export AtlasCartridge v1 ridge-basis anti_cart")
     p_an.add_argument("--anti-cart-rank", type=int, default=8)
     p_an.add_argument("--anti-cart-space", choices=("output", "input"), default="output")
     p_an.add_argument(

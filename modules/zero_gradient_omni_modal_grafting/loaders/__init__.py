@@ -1,4 +1,4 @@
-"""Shared #943 Plato's Key v2 schema, FP64 Cholesky Ridge solver, registry, and drop-in loaders."""
+"""Shared Plato's Key v2 schema, FP64 Cholesky Ridge solver, registry, and drop-in loaders."""
 
 from platos_key_schema import (
     DEFAULT_RIDGE_LAMBDAS,

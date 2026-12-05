@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build publication figures Fig 5 (#944 Part 1A SVD + #942 Prosody Shoot-Out)
+"""Build publication figures Fig 5 (Part 1A SVD + Prosody Shoot-Out)
 and Fig 6 (Closed-Loop Full Alignment Architecture: Verified Ledger + LoopRes + Neuron Lens + Plato's Key).
 Reads verified JSON artifacts directly where available; fails loudly if any source is missing.
 """
@@ -15,10 +15,10 @@ import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 import numpy as np
 
-FIG_DIR = Path("/mnt/storage/atlas-ingine-omni-paper-912/modules/zero_gradient_omni_modal_grafting/figures")
-SVD_JSON = Path("/mnt/storage/omni_ultra_sparse_probe/part1_brain/out_part1a_svd/part1a_plato_svd_report.json")
-PROSODY_JSON = Path("/mnt/storage/omni_prosody_benchmark_942/results/unified/report_942_unified.json")
-PLINY_JSON = Path("/mnt/storage/atlas-ingine-omni-paper-912/modules/zero_gradient_omni_modal_grafting/adversarial_ledger_proof/live_results_v2/pliny_adversarial_ledger_report.json")
+FIG_DIR = Path("<storage>/atlas-ingine-omni-paper-912/modules/zero_gradient_omni_modal_grafting/figures")
+SVD_JSON = Path("<storage>/omni_ultra_sparse_probe/part1_brain/out_part1a_svd/part1a_plato_svd_report.json")
+PROSODY_JSON = Path("<storage>/omni_prosody_benchmark_942/results/unified/report_942_unified.json")
+PLINY_JSON = Path("<storage>/atlas-ingine-omni-paper-912/modules/zero_gradient_omni_modal_grafting/adversarial_ledger_proof/live_results_v2/pliny_adversarial_ledger_report.json")
 
 BG = "#0d1117"
 CARD = "#161b22"
@@ -74,7 +74,7 @@ def build_fig5():
         colors_a.append(col)
         ann_a.append(f"{comp:.1f}x  (r={r}, {mib:.1f} MiB)")
 
-    # ---- Panel B data: #942 Track 2 60-item Shoot-Out ----
+    # ---- Panel B data: Track 2 60-item Shoot-Out ----
     t2 = pros_data.get("track2_shootout") or pros_data.get("track2") or pros_data.get("arms", {})
     # Read exact values from unified JSON (check schema robustly)
     arm_map = {}
@@ -310,7 +310,7 @@ def build_fig6():
 
 
 def build_fig7_silicon():
-    summary_path = Path("/mnt/storage/omni_gate2_runs/phase0_912_spinup/master_charts/omni912_master_multicard_summary.json")
+    summary_path = Path("<storage>/omni_gate2_runs/phase0_912_spinup/master_charts/omni912_master_multicard_summary.json")
     data = json.loads(summary_path.read_text())
     cards = data["wave3_real_av_cards"]
 

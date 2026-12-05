@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Switchboard #854: 3-GPU Multi-Agent Inkling-2-Mini Array + Shared SQLite VerifiedLedger Tournament.
+"""3-GPU Multi-Agent Inkling-2-Mini Array + Shared SQLite VerifiedLedger Tournament.
 
 100% Scientific Integrity: ZERO human-written target game code.
 Every single line of all 4 Bijan Bowen 3D WebGL2 games is authored & self-repaired by Inkling-2-Mini:
   - Attempt 0 (Stock One-Shot): Bare prompt on GPU 4, NO Verified Ledger, NO vision critique.
-  - Rounds 1..3 (3-Archetype Parallel Tournament across client-host V100 GPUs 4, 5, 6 = ~300 tok/s):
+  - Rounds 1..3 (3-Archetype Parallel Tournament across 3x Tesla V100 GPUs = ~300 tok/s):
       * Agent A (GPU 4, port 18604) — Graphics & WebGL2 Shader Architect
       * Agent B (GPU 5, port 18605) — 3D Physics & Gameplay Systems Engineer
       * Agent C (GPU 6, port 18606) — Visual Polish, Atmosphere, HUD & Audio Director
@@ -33,7 +33,7 @@ from typing import Any, Optional
 if "/usr/lib/python3/dist-packages" not in sys.path:
     sys.path.append("/usr/lib/python3/dist-packages")
 
-ATLAS_INGINE_ROOT = Path(os.path.expanduser("~/dev_genius/engines/atlas-ingine"))
+ATLAS_INGINE_ROOT = Path(__file__).resolve().parents[4]
 if str(ATLAS_INGINE_ROOT) not in sys.path:
     sys.path.insert(0, str(ATLAS_INGINE_ROOT))
 
@@ -668,7 +668,7 @@ def run_game_tournament(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--games", nargs="+", default=["stock_offroad_4x4", "bowling_horror_3d", "skate_to_gta_city", "multiplayer_3d_racing"])
-    ap.add_argument("--out-root", default=os.path.expanduser("~/dev_genius/experiments/kernals/results/bijanbowen_showcase_854"))
+    ap.add_argument("--out-root", default="./results/bijanbowen_showcase")
     ap.add_argument("--max-rounds", type=int, default=3)
     args = ap.parse_args()
 

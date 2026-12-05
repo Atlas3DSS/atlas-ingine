@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Stage 4 (#827) Independent Joint Acceptance Gate on workstation RTX PRO 6000 Blackwell (sm_120a)
-# Runs on the combined #825 + #826 SHA:
+# Stage 4 Independent Joint Acceptance Gate on workstation RTX PRO 6000 Blackwell (sm_120a)
+# Runs on the combined Stage 2 + Stage 3 SHA:
 #   1. GPU Stage 2 batched prefix parity & full edge-case matrix (batch_prefix_parity)
 #   2. GPU Stage 3 root-prefix + host-RAM parking + disk provenance (model_cache_stage3 FP8 + Q4)
 #   3. GPU B=1 core reuse regression (model_reuse)
-#   4. 4-arm matched HTTP server replay acceptance on frozen #824 traces:
+#   4. 4-arm matched HTTP server replay acceptance on frozen Stage 1 traces:
 #        b1-cold (--no-prefix-cache) vs b1-warm (--park-mb -1 --park-host-mb 2048)
 #        batch-cold (--max-batch 4 --no-prefix-cache) vs batch-warm (--max-batch 4)
 #      plus automated turn-by-turn output parity & latency/ceiling summary!
 set -euo pipefail
 
-REPO="$HOME/dev_genius/engines/atlas-ingine-cache-827"
+REPO="${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 BUILD="$REPO/native/build-sm120a"
 SERVE_BIN="$BUILD/apps/serve/ingine-serve"
-MODEL_DIR="/mnt/storage/models/Inkling-2-Mini-ingine"
-MODEL_10G_DIR="/mnt/storage/models/Inkling-2-Mini-atlas-10g"
+MODEL_DIR="./models/Inkling-2-Mini-ingine"
+MODEL_10G_DIR="./models/Inkling-2-Mini-atlas-10g"
 TRACES_DIR="$REPO/results/cache_stage1_traces"
 OUT_DIR="$REPO/results/stage4_accept"
 PORT=18497
@@ -23,7 +23,7 @@ FULL_SHA="$(git -C "$REPO" rev-parse HEAD)"
 
 mkdir -p "$OUT_DIR"
 
-echo "=== #827 STAGE 4 JOINT ACCEPTANCE GATE ==="
+echo "=== STAGE 4 JOINT ACCEPTANCE GATE ==="
 echo "REPO=$REPO"
 echo "COMBINED_SHA=$FULL_SHA ($GIT_REV)"
 
@@ -46,7 +46,7 @@ echo "GPU=$GPU_NAME ($GPU_UUID)"
 
 OVERALL_RC=0
 
-echo "=== [1/6] GPU STAGE 2: batch_prefix_parity on Inkling-2-Mini-atlas-10g (#825 regression) ==="
+echo "=== [1/6] GPU STAGE 2: batch_prefix_parity on Inkling-2-Mini-atlas-10g (Stage 2 regression) ==="
 if INGINE_MODEL_DIR="$MODEL_10G_DIR" "$BUILD/tests/batch/batch_prefix_parity" "$MODEL_10G_DIR"; then
   echo "GATE_1_BATCH_PREFIX_PARITY_10G=PASS"
 else

@@ -1,6 +1,0 @@
-Process killed 60 times | release, then reserve (control): duplicate_indices=29, released=3581  [leaf_index_tests.result.json]
-Process killed 60 times | reserve in ledger, then release: duplicate_indices=0, released=3452  [leaf_index_tests.result.json]
-Ledger files rolled back | ledger alone: duplicate_indices=50, released=200  [leaf_index_tests.result.json]
-Ledger files rolled back | ledger + counter outside the snapshot: duplicate_indices=0, released=150  [leaf_index_tests.result.json]
-Two clones of the ledger | ledger alone: duplicate_indices=50, released=120  [leaf_index_tests.result.json]
-Two clones of the ledger | ledger + shared outside counter: duplicate_indices=0, released=70  [leaf_index_tests.result.json]
