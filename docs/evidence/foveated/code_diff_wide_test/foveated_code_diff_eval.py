@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#1564 Foveated Multi-Eye Code-Diff & Wide Adversarial Testing Benchmark.
+"""Foveated Multi-Eye Code-Diff & Wide Adversarial Testing Benchmark.
 
 Matched 3-arm comparison on 12 production-class multi-file bugs embedded in a
 ~24K-token real codebase snapshot (frozen commit t*), judged strictly by a
@@ -1444,7 +1444,7 @@ def run_arm_b_foveated_and_c_adaptive(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="#1564 Foveated Code-Diff & Wide Adversarial Testing Eval")
+    ap = argparse.ArgumentParser(description="Foveated Code-Diff & Wide Adversarial Testing Eval")
     ap.add_argument("--verify-oracles-only", action="store_true", help="Run CPU oracle self-check only")
     ap.add_argument("--url", default="http://127.0.0.1:8014", help="ingine-serve base URL")
     ap.add_argument("--model", default="inkling-2-mini-abliterated", help="Model ID")

@@ -22,8 +22,8 @@
     },
     {
       "path": "raw_logs/ingine_serve_client-host.log",
-      "size_bytes": 56667,
-      "sha256": "76e29bcd2a11151158a8dcad45b32ac92b8a51ff6c733d919eb9051563af5c86"
+      "size_bytes": 58112,
+      "sha256": "f0f023305a73f0445600c1b579ee796c8323832d8e9760489a269b92a2185f12"
     },
     {
       "path": "raw_logs/probes_and_compat.json",
@@ -217,8 +217,8 @@
     },
     {
       "path": "raw_logs/runs/kitchen-sink__release-notes__baseline__run_46e7f584-66d3-4f74-b327-9029c2ef832f/transcript.ndjson",
-      "size_bytes": 162392,
-      "sha256": "5b51ec99548ec6d8d0072d5868193aab840ba47e0143fc0a328b66ba295d4d21"
+      "size_bytes": 161812,
+      "sha256": "0f91f005cd9a080341b642e01de57abe642fabeb696bc62c1cd40171e829947e"
     },
     {
       "path": "raw_logs/runs/kitchen-sink__release-notes__with-skill__run_46ae6692-b4b7-4582-b247-410b9330fa15/artifact__RELEASE_NOTES.md",
@@ -307,8 +307,8 @@
     },
     {
       "path": "report.md",
-      "size_bytes": 12867,
-      "sha256": "2dc23a0da79290b92740c88575e210d7bcdea093f8e9ba403abd712c60db615c"
+      "size_bytes": 12785,
+      "sha256": "e28f2749502d46f9471f3bb9734e9b018a0e86ecd4d3d86b40a3b62ceaf2715a"
     },
     {
       "path": "summary.json",

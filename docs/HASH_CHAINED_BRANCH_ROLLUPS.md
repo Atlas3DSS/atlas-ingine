@@ -38,7 +38,7 @@ flowchart LR
 
 | Layer | Primitive | Zero-Knowledge? | Measured Check Cost | Failure Modes Addressed | Supporting Proof Scripts | Artifact Pointer |
 |---|---|---|---|---|---|---|
-| **Layer 1A: Hash-Chained Branch Rollup** | Merkle KV root + SHA-256 chain + CRC32C page check | **No** (local host integrity and compactness only) | `4.18–5.27 µs` verify; `0.591 µs` replay reject *(3-receipt test)* | Context bloat, silent parent mutation, cross-root replay, 1-bit parked KV corruption | [`formal_lean4/monkeysnarks_rollup/`](https://github.com/Atlas3DSS/monkey-musings/blob/main/formal_lean4/monkeysnarks_rollup/) | [`atlas-ingine/docs/evidence/05_monkeysnarks/`](evidence/05_monkeysnarks/) |
+| **Layer 1A: Hash-Chained Branch Rollup** | Merkle KV root + SHA-256 chain + CRC32C page check | **No** (local host integrity and compactness only) | `4.18–5.27 µs` verify; `0.591 µs` replay reject *(3-receipt test)* | Context bloat, silent parent mutation, cross-root replay, 1-bit parked KV corruption | [`formal_lean4/`](https://github.com/Atlas3DSS/monkey-musings/tree/main/formal_lean4) | [`atlas-ingine/docs/evidence/05_branch_receipts/`](evidence/05_branch_receipts/) |
 | **Layer 1B: Blind-Eye Evaluation & Monotonic Rollback** | Frozen checkpoint `t*` + isolated slices + `killedProofIds` tombstone + `<= B`-token escalation | **No** (state noninterference and monotonic commit-or-keep) | Host state-machine transition + deterministic checker | Sibling contamination, stale proof resurrection, retry regression, unbounded retries | [`formal_lean4/verified_ledger_zk/`](https://github.com/Atlas3DSS/monkey-musings/blob/main/formal_lean4/verified_ledger_zk/) (`BlindEyes.lean`, `SnarkKill.lean`) | [`formal_lean4/verified_ledger_zk/VerifiedLedgerZK/SnarkKill.lean`](https://github.com/Atlas3DSS/monkey-musings/blob/main/formal_lean4/verified_ledger_zk/VerifiedLedgerZK/SnarkKill.lean) |
 | **Layer 2: External Groth16 Audit Bridge** | BN254 Groth16 over Circom `2.1.6` R1CS (`VerifiedLedgerPolicyV2(64)`) + Solidity `0.8.24` | **Yes** (hides raw ledger rows, prompts, traces, and `bits 32..63`) | Constant-size Groth16 proof (`zk_compliance_proof.json`) | Third-party compliance checks without exposing proprietary inputs or local rules | [`formal_lean4/ledger_constitution/`](https://github.com/Atlas3DSS/monkey-musings/blob/main/formal_lean4/ledger_constitution/) | [`papers/ledger_constitution/`](https://github.com/Atlas3DSS/monkey-musings/tree/main/papers/ledger_constitution/), [`zk_identity_and_voting/v2/`](https://github.com/Atlas3DSS/monkey-musings/tree/main/zk_identity_and_voting/v2/) |
 
@@ -50,9 +50,9 @@ flowchart LR
 
 Supporting Lean `4.36.0` scripts under `formal_lean4/` check the abstract state-machine invariants below with standard core axioms and can be replayed via `./formal_lean4/verify_all_lean4.sh`.
 
-### A. Hash-Chained Branch Rollup (`MonkeysnarksRollup`)
+### A. Hash-Chained Branch Rollup (`BranchRollup`)
 
-Source: [`Model.lean`](https://github.com/Atlas3DSS/monkey-musings/blob/main/formal_lean4/monkeysnarks_rollup/MonkeysnarksRollup/Model.lean), [`Invariants.lean`](https://github.com/Atlas3DSS/monkey-musings/blob/main/formal_lean4/monkeysnarks_rollup/MonkeysnarksRollup/Invariants.lean), [`TraceReplay.lean`](https://github.com/Atlas3DSS/monkey-musings/blob/main/formal_lean4/monkeysnarks_rollup/TraceReplay.lean).
+Source: `Model.lean`, `Invariants.lean`, and `TraceReplay.lean` in [`Atlas3DSS/monkey-musings/formal_lean4/`](https://github.com/Atlas3DSS/monkey-musings/tree/main/formal_lean4).
 
 - **State structures:** `StepSpec { stepId, dependsOn, requiredInvariants, maxRetries, maxBranches }` inside `PlanDAG`; `VerificationReceipt { stepId, branchId, parentRoot, codeHash, receiptHash, diagnosticsHash, passed, passedInvariants, scoreMicro }`; `CommittedArtifact`; `BranchOverlay`; and `LedgerState { plan, head, merkleRoot, budgets, activeBranches, coldStore }`.
 - **Transitions:**
@@ -90,9 +90,9 @@ Source: [`papers/ledger_constitution/zk_prover_bridge.js`](https://github.com/At
 
 ## 5. Measured Mechanism Test and Boundaries
 
-### Runtime Mechanism Check (`atlas-ingine` `05_monkeysnarks`, `RTX 3090`, `Inkling-2-Mini`)
+### Runtime Mechanism Check (`atlas-ingine` `05_branch_receipts`, `RTX 3090`, `Inkling-2-Mini`)
 
-Source: [`evidence_table.md`](https://github.com/Atlas3DSS/atlas-ingine/blob/main/docs/evidence/05_monkeysnarks/evidence_table.md). Scope: single synthetic 95-section archive (`5,451` tokens, `22` copy-on-write pages, `89.31 MB`, `1` coordinator and `3` subagents).
+Source: [`evidence_table.md`](https://github.com/Atlas3DSS/atlas-ingine/blob/main/docs/evidence/05_branch_receipts/evidence_table.md). Scope: single synthetic 95-section archive (`5,451` tokens, `22` copy-on-write pages, `89.31 MB`, `1` coordinator and `3` subagents).
 
 - **Observed (Launch 3 of 3 after binary rebuild; Launches 1–2 exited `1` / `FAIL`):**
   - `14/14` exit checks passed on Launch 3 (`exit 0`).

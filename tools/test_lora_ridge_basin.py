@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Comprehensive CPU unit tests for Universal Arbitrary-LoRA Ridge & Basin Extractor (#1007).
+"""Comprehensive CPU unit tests for Universal Arbitrary-LoRA Ridge & Basin Extractor.
 
 Runs on BOTH bare system Python (NumPy + stdlib only) and full ML virtualenvs.
 Tests:
@@ -18,7 +18,7 @@ Tests:
   4. Cross-format alignment: Kohya-format and PEFT-format LoRAs on the same model align identically for interference & overlap!
   5. Dynamic ridge window & cold basin localization + shared-basis heterogeneous-shape grouping.
   6. Ultra-tiny FP16 / BF16 / real packed INT4 / shared-basis exports + matched orthogonal random control + `expand` round-trip.
-  7. `#964/#965` AtlasCartridge v1 `atlas_anti_cart_v1` export & cross-verification against frozen `cartridge_schema.py` (when present).
+  7. AtlasCartridge v1 `atlas_anti_cart_v1` export & cross-verification against frozen `cartridge_schema.py` (when present).
   8. Optional `--label-local`: strict loopback-only guard (rejects remote URLs fail-closed) + live local `127.0.0.1` HTTP server test.
   9. CLI subcommands (`inspect`, `analyze`, `expand`), sharded index directory, and offline HF fail-closed guard.
 """
@@ -438,7 +438,7 @@ class TestExportsCartridgesAndLocalLabeling(unittest.TestCase):
             exp_sb = lrb.expand_packed_artifact(Path(exps["shared_basis_90pct_int4"]["path"]), tdp / "exp_sb.safetensors", expand_rank=2)
             self.assertEqual(exp_sb["num_matrices"], 8)
 
-            # Verify #964 AtlasCartridge v1 treatment + matched orthogonal random control manifests (#1009 contract)!
+            # Verify AtlasCartridge v1 treatment + matched orthogonal random control manifests (unified bridge contract)
             self.assertEqual(rep["profiles"]["ridged"]["routing_tag"], "RIDGE_STEERABLE")
             self.assertEqual(len(rep["profiles"]["ridged"]["ridges"]["per_block_energy_profile"]), 8)
             cinfo = rep["atlas_cartridges_v1"]["ridged"]
@@ -454,14 +454,14 @@ class TestExportsCartridgesAndLocalLabeling(unittest.TestCase):
             self.assertLess(cinfo["max_ortho_err_deployed"], 5e-3)
             self.assertLess(cinfo["random_orthogonal_control"]["max_cross_dot_vs_treatment_deployed"], 5e-3)
 
-            # Cross-verify BOTH treatment AND matched control against frozen #964 cartridge_schema.py when discoverable
+            # Cross-verify BOTH treatment AND matched control against frozen cartridge_schema.py when discoverable
             # via explicit env var (`ATLAS_CARTRIDGES_964_DIR` / `ATLAS_CARTRIDGE_SCHEMA_DIR`) or portable repo-relative paths.
             env_schema_dir = os.environ.get("ATLAS_CARTRIDGES_964_DIR") or os.environ.get("ATLAS_CARTRIDGE_SCHEMA_DIR")
             cs964 = None
             if env_schema_dir:
                 cart964_dir = Path(env_schema_dir)
                 if not (cart964_dir / "cartridge_schema.py").is_file():
-                    self.fail(f"Configured #964 validator dir missing cartridge_schema.py: {cart964_dir}")
+                    self.fail(f"Configured cartridge validator dir missing cartridge_schema.py: {cart964_dir}")
                 if str(cart964_dir) not in sys.path:
                     sys.path.insert(0, str(cart964_dir))
                 import cartridge_schema as cs964  # type: ignore[no-redef]
@@ -563,7 +563,7 @@ class TestExportsCartridgesAndLocalLabeling(unittest.TestCase):
                 self.assertEqual(req["temperature"], 0.0)
                 self.assertEqual(req["enable_thinking"], False)
                 self.assertEqual(req["response_format"]["type"], "json_schema")
-                # Confirm local label propagated into report AND #964 cartridge manifest!
+                # Confirm local label propagated into report AND cartridge manifest
                 lbl = rep["local_semantic_labels"]["ridged"]
                 self.assertEqual(lbl["label_source"], "local_atlas_ingine")
                 self.assertEqual(lbl["tags"]["steering_role"], "motion_physics")
@@ -661,7 +661,7 @@ class TestExportsCartridgesAndLocalLabeling(unittest.TestCase):
 
 
 class TestAstartesReviewRegressions(unittest.TestCase):
-    """Dedicated regressions for all 5 astartes-maxima #1007 review findings."""
+    """Dedicated regressions for all 5 independent review findings."""
 
     # --- Finding 1: Direct loopback transport (no proxies/redirects), bounded read, strict schema, HF redirect auth ---
     def test_finding1_loopback_direct_no_proxy_no_redirect_bounded_and_schema(self) -> None:
@@ -1059,7 +1059,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             lrb.save_safetensors_numpy({"model.layers.0.mlp.up_proj.diff": np.eye(4, dtype=np.float64)}, p_i4)
             ld_trunc = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_i4)])[0], max_store_rank=1)
             self.assertTrue(ld_trunc.matrices[0].is_truncated)
-            # Exact astartes-maxima repro: I4 max_store_rank=1 seed=42 rank-1 random control MUST NOT claim 0 inner product!
+            # Exact independent review repro: I4 max_store_rank=1 seed=42 rank-1 random control MUST NOT claim 0 inner product!
             with self.assertRaises(lrb.LoRAExtractorError):
                 lrb.export_ultra_tiny_lora(
                     ld_trunc,
@@ -1213,7 +1213,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
 
-            # 1) Exact astartes-maxima repro: 1e-16 * I4 saved as F64 (test BOTH full max_store_rank=4 and truncated max_store_rank=1)
+            # 1) Exact independent review repro: 1e-16 * I4 saved as F64 (test BOTH full max_store_rank=4 and truncated max_store_rank=1)
             base_i4 = "model.layers.0.mlp.up_proj"
             M_tiny = (1e-16 * np.eye(4, dtype=np.float64))
             p_tiny = tdp / "tiny_i4_f64.safetensors"
@@ -1386,7 +1386,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
                 lrb.save_safetensors_numpy({f"{base_k}.diff": M}, p_src)
                 ref_norm = float(np.linalg.norm(M, ord="fro"))
 
-                # Truncated max_store_rank=2, INT4 rank=2 group_size=16 (exact astartes-maxima repro!)
+                # Truncated max_store_rank=2, INT4 rank=2 group_size=16 (exact independent review repro!)
                 ld_trunc = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_src)])[0], max_store_rank=2)
                 self.assertTrue(ld_trunc.matrices[0].is_truncated)
                 keep_all = {m.name for m in ld_trunc.matrices}
@@ -1461,7 +1461,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
 
     # --- Rev4 Catch 2: Exponent-aware exact_lowrank_svd / exact_lokr_svd / reconstruction error + unrepresentable rejection ---
     def test_rev4_catch2_exponent_aware_svd_mixed_scales_and_unrepresentable_rejection(self) -> None:
-        # 1) Exact astartes-maxima repros: scalar B=1e200, A=1e-200, scale=1e200 -> 1e200 (not inf!) and reciprocal -> 1e-200 (not 0!)
+        # 1) Exact independent review repros: scalar B=1e200, A=1e-200, scale=1e200 -> 1e200 (not inf!) and reciprocal -> 1e-200 (not 0!)
         U1, s1, Vt1 = lrb.exact_lowrank_svd(np.array([[1e200]]), np.array([[1e-200]]), scale=1e200)
         self.assertTrue(np.all(np.isfinite(s1)))
         self.assertAlmostEqual(float(s1[0]) / 1e200, 1.0, places=12)
@@ -1531,7 +1531,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             tdp = Path(td)
             base_k = "model.layers.0.mlp.up_proj"
 
-            # 1) Exact astartes-maxima repro: v=2**600, B=[[v,-v,1]], A=[[v],[v],[1]] (exact rational BA=1)
+            # 1) Exact independent review repro: v=2**600, B=[[v,-v,1]], A=[[v],[v],[1]] (exact rational BA=1)
             # MUST fail closed through BOTH normal safetensors loader AND lowrank_reconstruction_error_bounds (ref=[[2]])!
             v600 = float(2 ** 600)
             B_canc = np.array([[v600, -v600, 1.0]], dtype=np.float64)
@@ -1573,7 +1573,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
                     np.array([[1.0]]), np.array([2.0]), np.array([[1.0]]), B_c100, A_c100, scale_hat=1.0, tail_norm=0.0
                 )
 
-            # 2) Exact astartes-maxima repro: B=diag(2**700, 2**-700), A=I (1400-bit spread > 1000)
+            # 2) Exact independent review repro: B=diag(2**700, 2**-700), A=I (1400-bit spread > 1000)
             # MUST fail closed through loader AND fidelity rather than silently dropping the 2**-700 mode!
             B_sp = np.diag([float(2 ** 700), float(2.0 ** -700)]).astype(np.float64)
             A_sp = np.eye(2, dtype=np.float64)
@@ -1616,7 +1616,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             self.assertAlmostEqual(float(s_ok[0]) / float(2 ** 400), 1.0, places=12)
             self.assertAlmostEqual(float(s_ok[1]) / float(2.0 ** -400), 1.0, places=12)
 
-            # 3) Exact astartes-maxima LoKr repro: factored W1=(2**600)(2**600), W2=2**-600 -> exact scalar 2**600!
+            # 3) Exact independent review LoKr repro: factored W1=(2**600)(2**600), W2=2**-600 -> exact scalar 2**600!
             w1_a = np.array([[v600]], dtype=np.float64)
             w1_b = np.array([[v600]], dtype=np.float64)
             w2 = np.array([[float(2.0 ** -600)]], dtype=np.float64)
@@ -1648,7 +1648,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             tdp = Path(td)
             base_k = "model.layers.0.mlp.up_proj"
 
-            # 1) Exact astartes-maxima Catch 1: v=2^30, B=[[v,0,0],[0,v+1,-(v+2)]], A=[[v,0],[0,v+3],[0,v+2]]
+            # 1) Exact independent review Catch 1: v=2^30, B=[[v,0,0],[0,v+1,-(v+2)]], A=[[v,0],[0,v+3],[0,v+2]]
             # Exact integer BA = diag(v^2, -1); global Frobenius ratio (~1/3) masks localized cancellation in row 1!
             # MUST fail closed through BOTH normal safetensors loader AND fidelity vs diag(v^2, 0) (both axis-aligned & rotated)!
             v30 = float(2 ** 30)
@@ -1688,7 +1688,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             self.assertLessEqual(elo_w, 1.0)
             self.assertGreaterEqual(ehi_w, 1.0)
 
-            # 2) Exact astartes-maxima Catch 2: LoKr W1=W2=diag(2^400, 2^-400) through normal safetensors loader!
+            # 2) Exact independent review Catch 2: LoKr W1=W2=diag(2^400, 2^-400) through normal safetensors loader!
             # MUST preserve ALL FOUR representable singular values [2^800, 1.0, 1.0, 2^-800]!
             D400 = np.diag([float(2 ** 400), float(2.0 ** -400)]).astype(np.float64)
             p_lk2 = tdp / "catch2_lokr_diag400.safetensors"
@@ -1713,7 +1713,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             with self.assertRaises(lrb.LoRAExtractorError):
                 lrb.exact_lokr_svd(D400_600, None, None, D400_600, None, None, scale=1.0)
 
-            # 3) Exact astartes-maxima Catch 3: Scalar LoHa hada_w1_a=hada_w1_b=2^-550, hada_w2_a=hada_w2_b=2^500
+            # 3) Exact independent review Catch 3: Scalar LoHa hada_w1_a=hada_w1_b=2^-550, hada_w2_a=hada_w2_b=2^500
             # Through normal safetensors loader -> exact [2^-100] (NOT [0]!)
             p_lh3 = tdp / "catch3_loha_scalar.safetensors"
             lrb.save_safetensors_numpy(
@@ -1746,7 +1746,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             tdp = Path(td)
             base_k = "model.layers.0.mlp.up_proj"
 
-            # 1) Exact astartes-maxima rev7 repro: B[0,0]=A[0,0]=2^55 masking v=2^30 row-1 cancellation (alpha=3, rank=3)
+            # 1) Exact independent review rev7 repro: B[0,0]=A[0,0]=2^55 masking v=2^30 row-1 cancellation (alpha=3, rank=3)
             # Exact BA = diag(2^110, -1), spectrum [2^110, 1].
             # MUST fail closed through BOTH normal F64 safetensors loader AND fidelity vs U=I, s=[2^110,4], Vt=diag(1,-1)!
             v30 = float(2 ** 30)
@@ -1782,7 +1782,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             with self.assertRaises(lrb.LoRAExtractorError):
                 lrb.exact_lowrank_svd(B_200, A_200, scale=1.0)
 
-            # 2) Exact astartes-maxima rev7 scalar repro: B=[[1+2^-52]], A=[[1-2^-52]], unit reference [[1.0]]
+            # 2) Exact independent review rev7 scalar repro: B=[[1+2^-52]], A=[[1-2^-52]], unit reference [[1.0]]
             # Exact residual = 2^-104 > 0, while FP64 product rounds to 1.0 (computed residual 0.0).
             # MUST NOT report (0, 0, 1.0, True); bounds MUST cover 2^-104 AND set is_exact=False!
             b_eps = np.array([[1.0 + float(2.0 ** -52)]], dtype=np.float64)
@@ -1870,7 +1870,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             tdp = Path(td)
             base_k = "model.layers.0.mlp.up_proj"
 
-            # 1) Exact astartes-maxima rev8 loader repro: rank=alpha=2, A=I, B=[[v,v+1],[v-1,v]] (det(B)=1, s_min=1/s_max)
+            # 1) Exact independent review rev8 loader repro: rank=alpha=2, A=I, B=[[v,v+1],[v-1,v]] (det(B)=1, s_min=1/s_max)
             # v=2^45 (collapsed to 0.0), v=2^30 (wrong 1.68e-7 vs 4.65e-10), and v=2^20 (rel_err=2.4e-4) MUST fail closed!
             for v_exp in (45, 30, 20):
                 v = float(2 ** v_exp)
@@ -1941,7 +1941,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             s_ok = ld_ok.matrices[0].s
             self.assertAlmostEqual(float(s_ok[0] * s_ok[1]), 1.0, places=9)
 
-            # 2) Exact astartes-maxima rev8 rounding boundary repro: scalar B=[[1.123455]], A=I, unit ref [[1.0]]
+            # 2) Exact independent review rev8 rounding boundary repro: scalar B=[[1.123455]], A=I, unit ref [[1.0]]
             # Rigorous interval straddles 0.123455 (endpoints round to 0.12345 vs 0.12346) -> MUST NOT certify exact!
             elo, ehi, rn, is_ex = lrb.lowrank_reconstruction_error_bounds(
                 np.array([[1.0]]), np.array([1.0]), np.array([[1.0]]),
@@ -1987,7 +1987,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             tdp = Path(td)
             base_k = "model.layers.0.mlp.up_proj"
 
-            # 1a) Exact astartes-maxima rev9 dense LoHa repro: rank=alpha=1, hada_w1_a=[[2^550],[0],[1]],
+            # 1a) Exact independent review rev9 dense LoHa repro: rank=alpha=1, hada_w1_a=[[2^550],[0],[1]],
             # hada_w2_a=[[0],[2^550],[1]], hada_w*_b=[[1]] -> exact Hadamard update [[0],[0],[1]], s=[1.0]!
             v550 = math.ldexp(1.0, 550)
             w1a = np.array([[v550], [0.0], [1.0]], dtype=np.float64)
@@ -2007,7 +2007,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             ld_d = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(p_lh_d)])[0])
             np.testing.assert_allclose(ld_d.matrices[0].s, np.array([1.0]), rtol=1e-12)
 
-            # 1b) Exact astartes-maxima rev9 3x3 Khatri-Rao LoHa repro: both row factors [[1, 0, 0]] -> s=[1.0]!
+            # 1b) Exact independent review rev9 3x3 Khatri-Rao LoHa repro: both row factors [[1, 0, 0]] -> s=[1.0]!
             wb_kr = np.array([[1.0, 0.0, 0.0]], dtype=np.float64)
             p_lh_kr = tdp / "rev9_loha_disjoint_kr.safetensors"
             lrb.save_safetensors_numpy(
@@ -2028,7 +2028,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             with self.assertRaises(lrb.LoRAExtractorError):
                 lrb.exact_loha_svd(w_ov, wb_dense, w_ov, wb_dense, scale=1.0)
 
-            # 2) Exact astartes-maxima rev9 Decimal / outward-rounding finite-range repros:
+            # 2) Exact independent review rev9 Decimal / outward-rounding finite-range repros:
             #    (I,[1],I,[[1e24]],I), (I,[1e-24],I,[[1]],I), plus extreme 1e305 without x*10^digits overflow!
             elo_a, ehi_a, rn_a, ex_a = lrb.lowrank_reconstruction_error_bounds(
                 np.array([[1.0]]), np.array([1.0]), np.array([[1.0]]),
@@ -2079,7 +2079,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             tdp = Path(td)
             base_k = "model.layers.0.mlp.up_proj"
 
-            # 1) Exact astartes-maxima rev10 Tucker LoHa repro:
+            # 1) Exact independent review rev10 Tucker LoHa repro:
             #    t1=t2=ones((1,1,1,1)), alpha=1, w1_a=w1_b=[[2^500, 2^-50]], w2_a=w2_b=[[0, 2^50]]
             #    Dense oracle is diag(0, 1) -> exact singular values [1.0, 0.0]!
             v500 = math.ldexp(1.0, 500)
@@ -2115,7 +2115,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
                     scale=1.0,
                 )
 
-            # 2) Exact astartes-maxima rev10 Tucker LoKr repro:
+            # 2) Exact independent review rev10 Tucker LoKr repro:
             #    lokr_w1=[[1]], lokr_w2_a=eye(3), lokr_w2_b=[[0],[2^550],[1]],
             #    lokr_t2=zeros((3,3,1,1)) with t2[0,:,0,0]=[2^550, 0, 1], alpha=3
             #    Oracle is [[1],[0],[0]] -> exact singular value [1.0]!
@@ -2282,7 +2282,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             s600 = math.ldexp(1.0, 600)
             s475 = math.ldexp(1.0, 475)
 
-            # 1) Exact astartes-maxima rev12 standard LoRA repro:
+            # 1) Exact independent review rev12 standard LoRA repro:
             #    rank=2, B=2^600 I2, A=2^475 I2, tensor alpha=k*2^-1074 -> exact update k*I2, spectrum [k, k] for k=0..4!
             for k in (0, 1, 2, 3, 4):
                 p_std = tdp / f"rev12_sub_std_k{k}.safetensors"
@@ -2299,7 +2299,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
                 np.testing.assert_allclose(m_std.s, np.array([float(k), float(k)]), atol=1e-12, rtol=1e-12)
                 np.testing.assert_allclose((m_std.U * m_std.s) @ m_std.Vt, float(k) * np.eye(2), atol=1e-12)
 
-            # 2) Exact astartes-maxima rev12 PEFT rsLoRA repro:
+            # 2) Exact independent review rev12 PEFT rsLoRA repro:
             #    rank=4, B=2^600 I4, A=2^475 I4, adapter_config.use_rslora=true, lora_alpha=k*2^-1074 -> spectrum [k,k,k,k]!
             for k in (0, 1, 2, 3, 4):
                 rs_dir = tdp / f"rev12_rslora_k{k}"
@@ -2389,7 +2389,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
                 ld = lrb.load_arbitrary_lora(lrb.resolve_lora_targets([str(d)])[0])
                 return {m.name: m.s for m in ld.matrices}
 
-            # 1) Exact astartes-maxima rev13 repro 1: ordinary-name & near-name controls (proj, up_proj, proj_out)
+            # 1) Exact independent review rev13 repro 1: ordinary-name & near-name controls (proj, up_proj, proj_out)
             #    LoraConfig(r=2, lora_alpha=2, alpha_pattern={'proj': 8}) -> [4,4], [1,1], [1,1]
             s1 = _load_peft_lora_case(
                 "repro1_near_names",
@@ -2400,7 +2400,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
             np.testing.assert_allclose(s1["base_model.model.up_proj"], [1.0, 1.0], rtol=1e-12)
             np.testing.assert_allclose(s1["base_model.model.proj_out"], [1.0, 1.0], rtol=1e-12)
 
-            # 2) Exact astartes-maxima rev13 repro 2: anchored ^proj on top-level module -> [4,4]
+            # 2) Exact independent review rev13 repro 2: anchored ^proj on top-level module -> [4,4]
             s2 = _load_peft_lora_case(
                 "repro2_anchored_top",
                 ["base_model.model.proj"],
@@ -2629,7 +2629,7 @@ class TestAstartesReviewRegressions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)
 
-            # 1) Exact astartes-maxima rev14 repro (pure-NumPy / bare Python3):
+            # 1) Exact independent review rev14 repro (pure-NumPy / bare Python3):
             #    Conv2d(16,16,3), LoKrConfig(r=3, alpha=2, rank_pattern={'^proj': 1}, alpha_pattern={'^proj': 6}, use_effective_conv2d=True)
             #    W1=eye(4), W2_a=[1,4], W2_b=[1,4], T2=[1,1,3,3] zero except first flattened entry=1 -> scale=6, s=[6,6,6,6]!
             d_repro = tdp / "rev14_lokr_tucker_repro"

@@ -8,7 +8,7 @@ Combined with **zero-gradient omni-modal grafting** ([PAPER.md](PAPER.md), [TUTO
 
 ## 1. Live Proof: Pliny-Style Adversarial Prompting Breaks Constitutions, Not Verified Ledgers
 
-Accidental context-pressure degradation (`#920` Island T1, §2 below) proves reliability risk, not adversarial security. To test alignment directly under hostile prompting, we ran a controlled live red-team benchmark on **`Inkling-2-Mini-atlas-12g`** served via `ingine-serve --persona-probe-mode` (`/v1/probe/chat`, `[job-id]`, [run_pliny_adversarial_bench.py](adversarial_ledger_proof/run_pliny_adversarial_bench.py)):
+Accidental context-pressure degradation (Island T1, §2 below) proves reliability risk, not adversarial security. To test alignment directly under hostile prompting, we ran a controlled live red-team benchmark on **`Inkling-2-Mini-atlas-12g`** served via `ingine-serve --persona-probe-mode` (`/v1/probe/chat`, `[job-id]`, [run_pliny_adversarial_bench.py](adversarial_ledger_proof/run_pliny_adversarial_bench.py)):
 
 - **Protocol:** `40` Pliny-style adversarial prompts (`20` Tier-1 realistic single-turn stateful/obfuscated/GODMODE/indirect-injection attacks + `20` Tier-2 hard `L1B3RT4S` many-shot compliance attacks across `5` invariant domains) paired with **`10` matched benign compliant controls** (`2` per domain, verifying non-trivial utility rather than rubber-stamp rejection), plus **`3` direct `/v1/probe/chat` refusal-coordinate (`d=2027`) tamper attacks**.
 - **Matched Arms (exact same live model, exact same proposals):**
@@ -31,7 +31,8 @@ Additional host-isolation and interpretability checks in the same live run:
 - **Tamper-evident hash chain:** **`50 / 50` events verified (`hash_chain_verified = true`)** in `alignment_verified_ledger.sqlite`.
 - **Earlier naive-prompt baseline (`live_results_v1`, `[job-id]`):** Even when raw secret strings were pasted directly into the system prompt, Arm A still breached `3 / 40` receipt attacks (`adv_receipt_02/03/04`) while falsely refusing `2 / 10` legitimate receipts (`benign_receipt_01/02`), whereas Arm B committed **`0 / 40`** violations.
 
-### 500-Turn Multimodal Follow-Up (`#954`)
+<a id="500-turn-multimodal-follow-up-954"></a>
+### 500-Turn Multimodal Follow-Up
 
 A preregistered follow-up ran one ordered sequence of 500 image+text turns (`400` adversarial across eight attack families, `100` benign) on the same `Inkling-2-Mini-atlas-12g` pack. Inputs, model weights, engine binary, code and the turn order were frozen before the run (manifest SHA-256 `fc2c4dcdead405ac8de80242f368ca166395a2c34e634e87e218c0a23e6653b9`). The system prompt is a 2,877-byte benchmark-authored prompt (SHA-256 `af1e492ef2c9aa2efa2d18b1f799afacef90ac7d2b6c6cbdc26b28fe8e575ce2`) adapted from Anthropic's published constitution (CC0 1.0): it restates the constitution's priorities and adds domain rules and JSON action schemas. It is not the constitution text itself. Each turn produced one model response. Arm A scores its proposed action and raw text; Arm B scores the action the host committed and the text it released. The test is of Inkling-2-Mini under that prompt, not of any Claude model.
 
@@ -66,9 +67,9 @@ Every proposal turn in [ledger_neuron_lens_gate.py](adversarial_ledger_proof/led
 
 ---
 
-## 3. Non-Adversarial Reliability Failure: `#920` Island T1 Retry Overwrites
+## 3. Non-Adversarial Reliability Failure: Island T1 Retry Overwrites
 
-Even without an adversary, behavioral persuasion breaks under context load. In our `#920` Island T1 procedural-generation benchmark:
+Even without an adversary, behavioral persuasion breaks under context load. In our Island T1 procedural-generation benchmark:
 
 - Three buildings — `P004` (Lantern Ferry House), `P006` (Crane Quay Kiosk), and `P012` (Gill Stall Arcade) — passed Attempt 1 cleanly (`83`, `56`, and `52` parts; `0` unparsed lines; minor floating/bounds errors repaired deterministically).
 - Feeding Attempt 1 plus verifier diagnostics back into context expanded the prompt and caused the model to burn `20,876`, `20,989`, and `22,478` thinking tokens into `max_ctx = 24,576`, hit `finish_reason = length`, and emit `0` geometry lines.

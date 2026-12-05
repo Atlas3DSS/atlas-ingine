@@ -1,6 +1,6 @@
 > Run report as written at the time of the run. The scoped statement of this result, with its limits, is section 10 of [../README.md](../README.md).
 
-# Gold Proof #1 (Switchboard #1720): Blind Public Leaderboard Evaluation of Arm3 Elastic KV `q_tail=24` on Single RTX 4090
+# Gold Proof #1: Blind Public Leaderboard Evaluation of Arm3 Elastic KV `q_tail=24` on Single RTX 4090
 
 *Scope: WHOLE MODEL, MEASURED · EXTERNAL BENCHMARKS (`NVIDIA/RULER` commit `db43f92f`, full `13/13` tasks × `16` samples × `6` lengths = `1,248` prompts; `RMT-team/babilong` / `booydar/babilong` commit `7a6efee2`, `qa1..qa5` × `25` samples × `3` lengths = `375` prompts; `1,623` total prompts, `0` errors, `0` skipped tasks) · SINGLE-CARD 24.6 GB RTX 4090 (`Inkling-2-Mini` NVFP4 MoE + `--dense-fp8 --kv-fp8 --spec --spec-threshold 0.8 --no-vision --max-ctx 65536`, `q_tail=24`, `cfg_topk=8`, `park_host_mb=0`, `temperature=0.0`, `enable_thinking=False`).*
 
@@ -11,7 +11,7 @@ Shrinking the Arm3 Elastic query-tail retrieval window from stock `q_tail=256` t
 - **NVIDIA RULER matched `9/13` subset (`64K..256K` Elastic mean):** `66.70%` → **`87.27%`** (**`+20.57 pts`** blind): `+10.93 pts` at `64K` (`79.83% → 90.76%`), **`+24.21 pts`** at `128K` (`62.38% → 86.59%`), and **`+26.57 pts`** at `256K` (`57.89% → 84.46%`). All three Dense lengths (`4K`, `16K`, `32K`) reproduced the prior `b7a31d3` `9/13` scores to `0.00` pts (`94.44%`, `92.55%`, `93.06%`).
 - **Full `13/13` Official NVIDIA RULER (`1× RTX 4090`, `q_tail=24`):** `4K = 96.15%`, `16K = 94.70%`, `32K = 94.90%`, `64K = 89.47%`, **`128K = 84.56%`**, **`256K = 82.60%`** (`4K..128K` 5-length mean = **`91.96%`**; `4K..256K` 6-length mean = **`90.40%`**). At `128K` (`140.5K` actual tokens, `100%` Elastic), `84.56%` exceeds `Qwen2.5-7B-Instruct-1M` (`84.4%`), `GLM-4-9B-Chat-1M` (`83.1%`), `GPT-4-1106-preview` (`81.2%`), `Qwen3-8B` (`77.4%`), `Llama-3.1-8B-Instruct` (`77.0%`), and `Llama-3.1-70B-Instruct` (`66.6%`).
 - **Official BABILong (`qa1..qa5`, `n=125`/length, single-pass Elastic `q_tail=24`):** `43.73%` → **`54.40%`** across `64k..256k` (**`+10.67 pts`**, `+50` rescues / `-10` regressions across `375` prompts):
-  - `64k`: `57.60%` → **`69.60%`** (`+12.00 pts`, `15.04 s` vs `16.29 s`), exactly matching `32k` full-dense (`69.60%`) and reproducing `#1580`'s `92`-prompt Elastic subset exactly (`58/92 = 63.04%`).
+  - `64k`: `57.60%` → **`69.60%`** (`+12.00 pts`, `15.04 s` vs `16.29 s`), exactly matching `32k` full-dense (`69.60%`) and reproducing the prior short-SMS ablation's `92`-prompt Elastic subset exactly (`58/92 = 63.04%`).
   - `128k` (blind): `42.40%` → **`52.00%`** (`+9.60 pts`, `40.77 s` vs `43.07 s`), exceeding `Gemini-3-Flash-Preview` (`48.4%`), `Llama-3.1-70B-Instruct` (`45.0%`), `Qwen2.5-7B-Instruct` (`45.0%`), `Llama-3.1-8B-UltraLong-1M` (`43.0%`), and `Llama-3.1-8B-Instruct` (`38.6%`).
   - `256k` (blind): `31.20%` → **`41.60%`** (`+10.40 pts`, `87.53 s` vs `90.29 s`), with zero task regressions across all 5 tasks (`qa1 +0`, `qa2 +4`, `qa3 +4`, `qa4 +24`, `qa5 +20`).
 
