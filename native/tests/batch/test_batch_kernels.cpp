@@ -8,11 +8,9 @@
 #include "core/act.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/gpu_compat.h"
 #include "kernels/attn/attn.h"
 #include "kernels/batch/batch.h"
-
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -61,7 +59,7 @@ std::vector<std::uint8_t> to_e4m3(const std::vector<float>& f) {
   std::vector<std::uint8_t> out(f.size());
   for (std::size_t i = 0; i < f.size(); ++i) {
     const float c = std::clamp(ingine::act::host_round(f[i]), -448.f, 448.f);
-    out[i] = static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(c, __NV_SATFINITE, __NV_E4M3));
+    out[i] = ingine::gpu::float_to_e4m3fn_sat_portable(c);
   }
   return out;
 }
@@ -1854,8 +1852,8 @@ void test_attn_bw_bit_invariance(bool full, bool cache_fp8, int p0) {
       kf_init.resize(kf.size());
       vf_init.resize(vf.size());
       for (std::size_t i = 0; i < kf.size(); ++i) {
-        kf_init[i] = __nv_cvt_float_to_fp8(kf[i], __NV_SATFINITE, __NV_E4M3);
-        vf_init[i] = __nv_cvt_float_to_fp8(vf[i], __NV_SATFINITE, __NV_E4M3);
+        kf_init[i] = ingine::gpu::float_to_e4m3fn_sat_portable(kf[i]);
+        vf_init[i] = ingine::gpu::float_to_e4m3fn_sat_portable(vf[i]);
       }
     } else {
       const auto ka = to_act(kf), va = to_act(vf);

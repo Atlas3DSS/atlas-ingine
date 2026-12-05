@@ -15,13 +15,16 @@
 #include "ingine/generator.h"
 #include "ingine/platos_key.h"
 
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include "backends/embedding_gemma2/eg2_cuda.h"
 #include "backends/qwen38/qwen38_dense_gpu.h"
 #include "backends/qwen4exp/qwen4exp_gpu.h"
 #include "model/deepseek/gpu_backend.h"
 #include "glm5/glm5_runtime_backend.h"
+#endif
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/gpu_compat.h"
 #include "core/hal.h"
 #include "core/host_memory.h"
 #include "core/ops.h"
@@ -38,8 +41,6 @@
 #include "model/thermal_kv_1021.h"
 #include "model/vision.h"
 #include "model/weights_gguf.h"
-
-#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <array>
@@ -139,25 +140,11 @@ bool images_match_prefix(const std::vector<VerifiedImageSpan>& cached, const std
   return ci == cached.size();
 }
 
-inline float elastic_act_to_f32(ActT x) {
-#if INGINE_ACT_FP16
-  return __half2float(x);
-#else
-  return __bfloat162float(x);
-#endif
-}
+inline float elastic_act_to_f32(ActT x) { return act::host_to_float(x); }
 
-inline float elastic_fp8_to_f32(std::uint8_t b) {
-  __nv_fp8_e4m3 v;
-  v.__x = b;
-  return float(v);
-}
+inline float elastic_fp8_to_f32(std::uint8_t b) { return ingine::gpu::e4m3fn_to_float_portable(b); }
 
-inline std::uint8_t elastic_f32_to_fp8(float x) {
-  const float clamped = std::max(-448.0f, std::min(448.0f, x));
-  __nv_fp8_e4m3 v(clamped);
-  return v.__x;
-}
+inline std::uint8_t elastic_f32_to_fp8(float x) { return ingine::gpu::float_to_e4m3fn_sat_portable(x); }
 
 void elastic_download_kv_rows_raw(const State& st, bool is_v, int fi, int row_start, int n_rows,
                                   std::vector<std::uint8_t>& raw_out) {
@@ -193,13 +180,7 @@ void elastic_upload_kv_rows_f32(State& st, bool is_v, int fi, int row_start, int
     CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), raw.size(), cudaMemcpyHostToDevice, stream));
   } else {
     std::vector<ActT> raw(std::size_t(n_rows) * KV_DIM);
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-#if INGINE_ACT_FP16
-      raw[i] = __float2half_rn(src_f32[i]);
-#else
-      raw[i] = __float2bfloat16_rn(src_f32[i]);
-#endif
-    }
+    for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = act::host_from_float(src_f32[i]);
     CUDA_CHECK(cudaMemcpyAsync(dst, raw.data(), raw.size() * sizeof(ActT), cudaMemcpyHostToDevice, stream));
   }
 }
@@ -2672,6 +2653,7 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
           std::string("--enable-paged-experts is currently only supported on Inkling-2-Mini (got model family '") +
           to_string(family) + "')");
     }
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
     if (family == ModelFamily::Qwen3_5) {
 #if INGINE_TP_SIZE > 1
       throw std::invalid_argument("qwen38-dense does not support INGINE_TP_SIZE > 1");
@@ -2712,9 +2694,10 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
       return BackendRegistry::instance().create(ModelFamily::GlmFlash, options);
 #endif
     }
+#endif
     if (family != ModelFamily::Inkling2) {
       throw std::invalid_argument(std::string("make_generator: model family '") + to_string(family) +
-                                  "' has no enabled CUDA generator backend");
+                                  "' has no enabled GPU generator backend in this build");
     }
   }
   if (options.loop_passes < 1 || options.loop_passes > MAX_PASSES) {

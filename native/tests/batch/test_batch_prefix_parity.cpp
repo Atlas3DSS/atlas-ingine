@@ -21,7 +21,7 @@
 #include "ingine/generator.h"
 #include "text/chat.h"
 
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <algorithm>
 #include <chrono>
@@ -236,7 +236,8 @@ void verify_matched_batch_bypass(const char* label, const LockedBatchRun& warm, 
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   const char* env_dir = std::getenv("INGINE_MODEL_DIR");
-  const std::string model_dir = argc > 1 ? argv[1] : (env_dir ? env_dir : "");
+  const std::string model_dir =
+      argc > 1 ? argv[1] : ((env_dir && *env_dir) ? std::string(env_dir) : std::string(INGINE_MODEL_DIR));
   if (model_dir.empty()) {
     std::fprintf(stderr, "batch_prefix_parity: pass model_dir or set INGINE_MODEL_DIR\n");
     return 2;

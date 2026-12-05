@@ -18,7 +18,7 @@
 #endif
 
 #if INGINE_BACKEND_HIP
-#include <hip/hip_runtime.h>
+#include "core/gpu_compat.h"
 #elif INGINE_BACKEND_CUDA
 #include <cuda_runtime.h>
 #endif
@@ -38,6 +38,7 @@ using BackendEventT = hipEvent_t;
 using BackendDevicePropT = hipDeviceProp_t;
 void hip_check(hipError_t err, const char* expr, const char* file, int line);
 #define HIP_CHECK(expr) ::ingine::hip_check((expr), #expr, __FILE__, __LINE__)
+#define CUDA_CHECK(expr) HIP_CHECK(expr)
 #elif INGINE_BACKEND_CUDA
 using BackendStreamT = cudaStream_t;
 using BackendEventT = cudaEvent_t;
@@ -46,24 +47,10 @@ void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
 #define CUDA_CHECK(expr) ::ingine::cuda_check((expr), #expr, __FILE__, __LINE__)
 #endif
 
-// Cached compute capability major version for the active device (thread-safe, safe inside graph capture).
+// Cached NVIDIA CUDA SM compute capability major version for the active device (thread-safe, safe inside graph capture).
+// Returns 0 on non-CUDA backends (including HIP) so NVIDIA SM90+ cluster/PDL guards never trigger on AMD GPUs.
 inline int current_sm_major() {
-#if INGINE_BACKEND_HIP
-    static std::array<std::atomic<int>, 16> cached{};
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return 11;
-    int v = cached[dev].load(std::memory_order_acquire);
-    if (v == 0) {
-        int maj = 0;
-        if (hipDeviceGetAttribute(&maj, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess && maj > 0) {
-            v = maj;
-            cached[dev].store(v, std::memory_order_release);
-        } else {
-            return 11;
-        }
-    }
-    return v;
-#elif INGINE_BACKEND_CUDA
+#if INGINE_BACKEND_CUDA
     static std::array<std::atomic<int>, 16> cached{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 8;
@@ -83,25 +70,10 @@ inline int current_sm_major() {
 #endif
 }
 
-// Cached compute capability version as major * 10 + minor (e.g. 60, 61, 70, 75, 86, 90, 120).
+// Cached NVIDIA CUDA compute capability version as major * 10 + minor (e.g. 60, 61, 70, 75, 86, 90, 120).
+// Returns 0 on non-CUDA backends (including HIP) so NVIDIA-specific SM/PTX thresholds (e.g. dp4a >= 61) stay CUDA-only.
 inline int current_sm_version() {
-#if INGINE_BACKEND_HIP
-    static std::array<std::atomic<int>, 16> cached{};
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 16) return 110;
-    int v = cached[dev].load(std::memory_order_acquire);
-    if (v == 0) {
-        int maj = 0, min = 0;
-        if (hipDeviceGetAttribute(&maj, hipDeviceAttributeComputeCapabilityMajor, dev) == hipSuccess &&
-            hipDeviceGetAttribute(&min, hipDeviceAttributeComputeCapabilityMinor, dev) == hipSuccess && maj > 0) {
-            v = maj * 10 + min;
-            cached[dev].store(v, std::memory_order_release);
-        } else {
-            return 110;
-        }
-    }
-    return v;
-#elif INGINE_BACKEND_CUDA
+#if INGINE_BACKEND_CUDA
     static std::array<std::atomic<int>, 16> cached{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 80;
@@ -119,6 +91,14 @@ inline int current_sm_version() {
     return v;
 #else
     return 0;
+#endif
+}
+
+inline bool has_cuda_sm90() {
+#if INGINE_BACKEND_CUDA
+    return current_sm_major() >= 9;
+#else
+    return false;
 #endif
 }
 

@@ -9,7 +9,7 @@
 #include "kernels/draft/draft.h"
 #include "kernels/draft/draft_device.cuh"
 
-#include <cuda_fp16.h>
+#include "core/gpu_compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -369,21 +369,25 @@ __device__ __forceinline__ void df2_mma_act(float (&c)[4], const uint32_t (&a)[4
   mma::mma_act(c, a[0], a[1], a[2], a[3], b[0], b[1]);
 }
 __device__ __forceinline__ void df2_ldmatrix_x4(uint32_t (&r)[4], const void* row) {
-  mma::ldmatrix_x4(r[0], r[1], r[2], r[3], static_cast<unsigned>(__cvta_generic_to_shared(row)));
+  mma::ldmatrix_x4(r[0], r[1], r[2], r[3], ingine::gpu::make_smem_addr(row));
 }
 __device__ __forceinline__ void df2_ldmatrix_x4_trans(uint32_t (&r)[4], const void* row) {
-  mma::ldmatrix_x4_trans(r[0], r[1], r[2], r[3], static_cast<unsigned>(__cvta_generic_to_shared(row)));
+  mma::ldmatrix_x4_trans(r[0], r[1], r[2], r[3], ingine::gpu::make_smem_addr(row));
 }
 __device__ __forceinline__ void df2_ldmatrix_x2(uint32_t (&r)[2], const void* row) {
-  mma::ldmatrix_x2(r[0], r[1], static_cast<unsigned>(__cvta_generic_to_shared(row)));
+  mma::ldmatrix_x2(r[0], r[1], ingine::gpu::make_smem_addr(row));
 }
 __device__ __forceinline__ uint4 df2_ld_cache(const void* p) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
   uint4 r;
   asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
                : "l"(p)
                : "memory");
   return r;
+#else
+  return *static_cast<const uint4*>(p);
+#endif
 }
 
 struct Df2TileRegs {
@@ -413,12 +417,16 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel(
       const int idx = tid + DF2_ATT_THREADS * j;
       const int key = t0 + (idx >> 4), piece = idx & 15;
       const size_t at = (size_t(key) * KV_HEADS + g) * HEAD_DIM + 8 * piece;
-      const bool live = key < kend;
+      bool live = key < kend;
+      if (live && key < DF2_WINDOW) {
+        const int cp = ingine::gpu::ld_mut(ctx_pos + key);
+        live = (cp >= 0 && cp < P && cp + DF2_WINDOW > P);
+      }
       x.k[j] = live ? df2_ld_cache(k_cache + at) : make_uint4(0, 0, 0, 0);
       x.v[j] = live ? df2_ld_cache(v_cache + at) : make_uint4(0, 0, 0, 0);
     }
     x.cp = -1;
-    if (tid < DF2_ATT_TILE && t0 + tid < DF2_WINDOW) x.cp = ctx_pos[t0 + tid];
+    if (tid < DF2_ATT_TILE && t0 + tid < DF2_WINDOW) x.cp = ingine::gpu::ld_mut(ctx_pos + t0 + tid);
   };
   Df2TileRegs ra, rb;
   if (k0 < kend) load(ra, k0);
@@ -440,7 +448,7 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel(
   }
   __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
   const int v_qp = (lane >> 2) & 3;
   const int v_idx = (lane & 3) | ((lane & 16) >> 2);
   const int v_row_a = (v_qp >= 2 ? 8 : 0) + v_idx;
@@ -448,11 +456,11 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel(
   uint32_t qb_v[HEAD_DIM / 16][4];
 #pragma unroll
   for (int s = 0; s < HEAD_DIM / 16; ++s) {
-    const uint2 q0 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&qs[w][v_idx][16 * s + v_kh])));
-    const uint2 q1 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&qs[w][v_idx][16 * s + 8 + v_kh])));
+    const uint2 q0 = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&qs[w][v_idx][16 * s + v_kh]));
+    const uint2 q1 = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&qs[w][v_idx][16 * s + 8 + v_kh]));
     qb_v[s][0] = q0.x, qb_v[s][1] = q0.y, qb_v[s][2] = q1.x, qb_v[s][3] = q1.y;
   }
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
   // Pascal / SIMT path reads qs directly from shared memory.
 #else
   uint32_t qb[HEAD_DIM / 16][2];
@@ -492,16 +500,16 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel(
     if (t0 + 2 * DF2_ATT_TILE < kend) load(x, t0 + 2 * DF2_ATT_TILE);
 
     float sc[4] = {0.f, 0.f, 0.f, 0.f};
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
     float sc8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int s = 0; s < HEAD_DIM / 16; ++s) {
-      const uint2 k0s = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&kt[buf][v_row_a][16 * s + v_kh])));
-      const uint2 k1s = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&kt[buf][v_row_a][16 * s + 8 + v_kh])));
+      const uint2 k0s = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&kt[buf][v_row_a][16 * s + v_kh]));
+      const uint2 k1s = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&kt[buf][v_row_a][16 * s + 8 + v_kh]));
       mma::sm70_mma_f16_direct(sc8, k0s.x, k0s.y, k1s.x, k1s.y, qb_v[s][0], qb_v[s][1], qb_v[s][2], qb_v[s][3]);
     }
     mma::sm70_reduce_acc8_to_d4(sc8, sc);
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
 #pragma unroll
     for (int s = 0; s < HEAD_DIM / 16; ++s) {
 #pragma unroll
@@ -566,9 +574,9 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel(
       for (int kk = 0; kk < 2; ++kk) pt[w][2 * t + e][gl + 8 * kk] = pb16[e][kk];
     __syncwarp();
     const bool rescale = __any_sync(0xffffffffu, al[0] != 1.f || al[1] != 1.f);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
-    const uint2 p0 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&pt[w][v_idx][v_kh])));
-    const uint2 p1 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&pt[w][v_idx][8 + v_kh])));
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+    const uint2 p0 = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&pt[w][v_idx][v_kh]));
+    const uint2 p1 = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&pt[w][v_idx][8 + v_kh]));
 #pragma unroll
     for (int d = 0; d < HEAD_DIM / 16; ++d) {
       if (rescale) {
@@ -578,20 +586,20 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel(
         oacc[d][3] *= al[1];
       }
       const int dc = 16 * d + v_row_a;
-      const unsigned v0 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 0][dc])));
-      const unsigned v1 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 1][dc])));
-      const unsigned v2 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 2][dc])));
-      const unsigned v3 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 3][dc])));
-      const unsigned v8 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 8][dc])));
-      const unsigned v9 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 9][dc])));
-      const unsigned v10 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 10][dc])));
-      const unsigned v11 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 11][dc])));
+      const unsigned v0 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 0][dc]));
+      const unsigned v1 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 1][dc]));
+      const unsigned v2 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 2][dc]));
+      const unsigned v3 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 3][dc]));
+      const unsigned v8 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 8][dc]));
+      const unsigned v9 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 9][dc]));
+      const unsigned v10 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 10][dc]));
+      const unsigned v11 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 11][dc]));
       float ov[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       mma::sm70_mma_f16_direct(ov, v0 | (v1 << 16), v2 | (v3 << 16), v8 | (v9 << 16), v10 | (v11 << 16), p0.x, p0.y,
                                p1.x, p1.y);
       mma::sm70_reduce_acc8_to_d4(ov, oacc[d]);
     }
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
     const uint4 pq0a = *reinterpret_cast<const uint4*>(&pt[w][2 * t][0]);
     const uint4 pq0b = *reinterpret_cast<const uint4*>(&pt[w][2 * t][8]);
     const uint4 pq1a = *reinterpret_cast<const uint4*>(&pt[w][2 * t + 1][0]);
@@ -615,10 +623,10 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel(
       const int da = 16 * d + gl, db = da + 8;
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
-        const float va0 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k][da]))));
-        const float va1 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k + 1][da]))));
-        const float vb0 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k][db]))));
-        const float vb1 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k + 1][db]))));
+        const float va0 = act::bits_to_float(mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][2 * k][da])));
+        const float va1 = act::bits_to_float(mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][2 * k + 1][da])));
+        const float vb0 = act::bits_to_float(mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][2 * k][db])));
+        const float vb1 = act::bits_to_float(mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][2 * k + 1][db])));
         oacc[d][0] = fmaf(va1, fp0[k].y, fmaf(va0, fp0[k].x, oacc[d][0]));
         oacc[d][1] = fmaf(va1, fp1[k].y, fmaf(va0, fp1[k].x, oacc[d][1]));
         oacc[d][2] = fmaf(vb1, fp0[k].y, fmaf(vb0, fp0[k].x, oacc[d][2]));
@@ -773,7 +781,7 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel_therm
   }
   __syncthreads();
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
   const int v_qp = (lane >> 2) & 3;
   const int v_idx = (lane & 3) | ((lane & 16) >> 2);
   const int v_row_a = (v_qp >= 2 ? 8 : 0) + v_idx;
@@ -781,11 +789,11 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel_therm
   uint32_t qb_v[HEAD_DIM / 16][4];
 #pragma unroll
   for (int s = 0; s < HEAD_DIM / 16; ++s) {
-    const uint2 q0 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&qs[w][v_idx][16 * s + v_kh])));
-    const uint2 q1 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&qs[w][v_idx][16 * s + 8 + v_kh])));
+    const uint2 q0 = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&qs[w][v_idx][16 * s + v_kh]));
+    const uint2 q1 = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&qs[w][v_idx][16 * s + 8 + v_kh]));
     qb_v[s][0] = q0.x, qb_v[s][1] = q0.y, qb_v[s][2] = q1.x, qb_v[s][3] = q1.y;
   }
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
 #else
   uint32_t qb[HEAD_DIM / 16][2];
 #pragma unroll
@@ -860,16 +868,16 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel_therm
     if (t0 + 2 * DF2_ATT_TILE < kend) load(x, t0 + 2 * DF2_ATT_TILE);
 
     float sc[4] = {0.f, 0.f, 0.f, 0.f};
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
     float sc8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int s = 0; s < HEAD_DIM / 16; ++s) {
-      const uint2 k0s = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&kt[buf][v_row_a][16 * s + v_kh])));
-      const uint2 k1s = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&kt[buf][v_row_a][16 * s + 8 + v_kh])));
+      const uint2 k0s = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&kt[buf][v_row_a][16 * s + v_kh]));
+      const uint2 k1s = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&kt[buf][v_row_a][16 * s + 8 + v_kh]));
       mma::sm70_mma_f16_direct(sc8, k0s.x, k0s.y, k1s.x, k1s.y, qb_v[s][0], qb_v[s][1], qb_v[s][2], qb_v[s][3]);
     }
     mma::sm70_reduce_acc8_to_d4(sc8, sc);
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
 #pragma unroll
     for (int s = 0; s < HEAD_DIM / 16; ++s) {
 #pragma unroll
@@ -934,9 +942,9 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel_therm
       for (int kk = 0; kk < 2; ++kk) pt[w][2 * t + e][gl + 8 * kk] = pb16[e][kk];
     __syncwarp();
     const bool rescale = __any_sync(0xffffffffu, al[0] != 1.f || al[1] != 1.f);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
-    const uint2 p0 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&pt[w][v_idx][v_kh])));
-    const uint2 p1 = mma::ld_smem_u64(static_cast<unsigned>(__cvta_generic_to_shared(&pt[w][v_idx][8 + v_kh])));
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+    const uint2 p0 = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&pt[w][v_idx][v_kh]));
+    const uint2 p1 = mma::ld_smem_u64(ingine::gpu::make_smem_addr(&pt[w][v_idx][8 + v_kh]));
 #pragma unroll
     for (int d = 0; d < HEAD_DIM / 16; ++d) {
       if (rescale) {
@@ -946,20 +954,20 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel_therm
         oacc[d][3] *= al[1];
       }
       const int dc = 16 * d + v_row_a;
-      const unsigned v0 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 0][dc])));
-      const unsigned v1 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 1][dc])));
-      const unsigned v2 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 2][dc])));
-      const unsigned v3 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 3][dc])));
-      const unsigned v8 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 8][dc])));
-      const unsigned v9 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 9][dc])));
-      const unsigned v10 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 10][dc])));
-      const unsigned v11 = mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][v_kh + 11][dc])));
+      const unsigned v0 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 0][dc]));
+      const unsigned v1 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 1][dc]));
+      const unsigned v2 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 2][dc]));
+      const unsigned v3 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 3][dc]));
+      const unsigned v8 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 8][dc]));
+      const unsigned v9 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 9][dc]));
+      const unsigned v10 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 10][dc]));
+      const unsigned v11 = mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][v_kh + 11][dc]));
       float ov[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
       mma::sm70_mma_f16_direct(ov, v0 | (v1 << 16), v2 | (v3 << 16), v8 | (v9 << 16), v10 | (v11 << 16), p0.x, p0.y,
                                p1.x, p1.y);
       mma::sm70_reduce_acc8_to_d4(ov, oacc[d]);
     }
-#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#elif defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
     const uint4 pq0a = *reinterpret_cast<const uint4*>(&pt[w][2 * t][0]);
     const uint4 pq0b = *reinterpret_cast<const uint4*>(&pt[w][2 * t][8]);
     const uint4 pq1a = *reinterpret_cast<const uint4*>(&pt[w][2 * t + 1][0]);
@@ -983,10 +991,10 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel_therm
       const int da = 16 * d + gl, db = da + 8;
 #pragma unroll
       for (int k = 0; k < 8; ++k) {
-        const float va0 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k][da]))));
-        const float va1 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k + 1][da]))));
-        const float vb0 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k][db]))));
-        const float vb1 = act::bits_to_float(mma::ld_smem_u16(static_cast<unsigned>(__cvta_generic_to_shared(&vt[buf][2 * k + 1][db]))));
+        const float va0 = act::bits_to_float(mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][2 * k][da])));
+        const float va1 = act::bits_to_float(mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][2 * k + 1][da])));
+        const float vb0 = act::bits_to_float(mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][2 * k][db])));
+        const float vb1 = act::bits_to_float(mma::ld_smem_u16(ingine::gpu::make_smem_addr(&vt[buf][2 * k + 1][db])));
         oacc[d][0] = fmaf(va1, fp0[k].y, fmaf(va0, fp0[k].x, oacc[d][0]));
         oacc[d][1] = fmaf(va1, fp1[k].y, fmaf(va0, fp1[k].x, oacc[d][1]));
         oacc[d][2] = fmaf(vb1, fp0[k].y, fmaf(vb0, fp0[k].x, oacc[d][2]));

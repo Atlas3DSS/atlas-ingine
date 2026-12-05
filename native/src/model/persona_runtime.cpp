@@ -116,8 +116,7 @@ PersonaRuntime::PersonaRuntime() : table_dev_(sizeof(kp::PersonaDeviceTable)) {
 }
 
 void PersonaRuntime::upload_zero_table(cudaStream_t stream) {
-  kp::PersonaDeviceTable zero{};
-  CUDA_CHECK(cudaMemcpyAsync(table_dev_.p, &zero, sizeof(zero), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemsetAsync(table_dev_.p, 0, sizeof(kp::PersonaDeviceTable), stream));
 }
 
 void PersonaRuntime::reset_stats(cudaStream_t stream) {
@@ -128,6 +127,7 @@ void PersonaRuntime::reset_stats(cudaStream_t stream) {
       for (auto& st : init) st.last_pos = -1;
       CUDA_CHECK(cudaMemcpyAsync(ev.neuron_stats, init.data(), init.size() * sizeof(kp::NeuronAffineStat),
                                  cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
     }
   }
   const std::size_t nt = expert_tap_meta_.size();
@@ -136,6 +136,7 @@ void PersonaRuntime::reset_stats(cudaStream_t stream) {
     std::vector<std::int32_t> neg1(nt, -1);
     CUDA_CHECK(cudaMemcpyAsync(tap_last_pos_dev_, neg1.data(), nt * sizeof(std::int32_t), cudaMemcpyHostToDevice,
                                stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaMemsetAsync(tap_sum_dev_, 0, nt * INTER * sizeof(float), stream));
     CUDA_CHECK(cudaMemsetAsync(tap_last_dev_, 0, nt * INTER * sizeof(float), stream));
     if (tap_tok_count_dev_) CUDA_CHECK(cudaMemsetAsync(tap_tok_count_dev_, 0, sizeof(std::int32_t), stream));
@@ -187,6 +188,7 @@ void PersonaRuntime::configure(const persona::PersonaProfile* profile, const Per
     active_fingerprint_.clear();
     active_has_taps_ = false;
     CUDA_CHECK(cudaMemcpyAsync(table_dev_.p, &host_table_, sizeof(host_table_), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
     return;
   }
 
@@ -199,6 +201,7 @@ void PersonaRuntime::configure(const persona::PersonaProfile* profile, const Per
     void* p = alloc_raw(vec.size() * sizeof(T));
     if (!vec.empty()) {
       CUDA_CHECK(cudaMemcpyAsync(p, vec.data(), vec.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     return static_cast<T*>(p);
   };
@@ -525,6 +528,7 @@ void PersonaRuntime::configure(const persona::PersonaProfile* profile, const Per
   active_fingerprint_ = want_fp;
   active_has_taps_ = want_taps;
   CUDA_CHECK(cudaMemcpyAsync(table_dev_.p, &host_table_, sizeof(host_table_), cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 std::vector<NeuronStatReadout> PersonaRuntime::read_neuron_stats(cudaStream_t stream) const {

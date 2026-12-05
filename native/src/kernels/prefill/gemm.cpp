@@ -1,10 +1,17 @@
 // Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
-// cuBLASLt BF16 GEMM for the prefill projections (from fngine src/kernels/linear/linear_bf16.cu): FP32
-// compute, split-K partial sums reduced in FP32 only (torch's allow_bf16_reduced_precision_reduction = False),
-// one heuristic algorithm cached per shape.
+// Dense BF16/FP16 GEMM for prefill projections: FP32 compute and FP32 split-K reductions.
+// Uses cuBLASLt on CUDA; uses hipblasGemmEx with HIPBLAS_ATOMICS_NOT_ALLOWED on HIP for deterministic
+// cross-call reductions (hipBLASLt does not honor atomics-not-allowed and allows 0-workspace atomic GSU).
 #include "kernels/prefill/prefill.h"
 
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+#ifndef HIPBLAS_V2
+#define HIPBLAS_V2
+#endif
+#include <hipblas/hipblas.h>
+#elif defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include <cublasLt.h>
+#endif
 
 #include <map>
 #include <stdexcept>
@@ -15,15 +22,68 @@ namespace ingine::kernels::prefill {
 
 namespace {
 
-void cublas_check(cublasStatus_t status, const char* what) {
-  if (status != CUBLAS_STATUS_SUCCESS)
-    throw std::runtime_error(std::string("cuBLASLt ") + what + " failed: status " +
+[[maybe_unused]] constexpr std::size_t kWorkspaceBytes = 32u << 20;
+
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+
+void hipblas_check(hipblasStatus_t status, const char* what) {
+  if (status != HIPBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error(std::string("hipBLAS ") + what + " failed: status " +
                              std::to_string(static_cast<int>(status)));
+  }
 }
 
-constexpr std::size_t kWorkspaceBytes = 32u << 20;
+inline constexpr hipDataType kHipActType = kActIsFP16 ? HIP_R_16F : HIP_R_16BF;
+
+#else
+
+void cublas_check(cublasStatus_t status, const char* what) {
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error(std::string("cuBLASLt ") + what + " failed: status " +
+                             std::to_string(static_cast<int>(status)));
+  }
+}
+
+#endif
 
 }  // namespace
+
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+
+struct Gemm::Impl {
+  hipblasHandle_t blas_handle = nullptr;
+};
+
+Gemm::Gemm() : impl_(new Impl) {
+  try {
+    hipblas_check(hipblasCreate(&impl_->blas_handle), "create");
+    // Enforce deterministic non-atomic GEMM reductions on HIP across repeated prefills.
+    (void)hipblasSetAtomicsMode(impl_->blas_handle, HIPBLAS_ATOMICS_NOT_ALLOWED);
+  } catch (...) {
+    if (impl_->blas_handle) hipblasDestroy(impl_->blas_handle);
+    delete impl_;
+    throw;
+  }
+}
+
+Gemm::~Gemm() {
+  if (impl_->blas_handle) hipblasDestroy(impl_->blas_handle);
+  delete impl_;
+}
+
+void Gemm::run(const ActT* A, int lda, const ActT* B, int ldb, void* C, int ldc, bool c_fp32,
+               int M, int N, int K, cudaStream_t stream) {
+  if (M <= 0 || N <= 0 || K <= 0) throw std::invalid_argument("prefill Gemm: empty shape");
+  const float alpha = 1.f, beta = 0.f;
+  const hipDataType c_type = c_fp32 ? HIP_R_32F : kHipActType;
+
+  hipblas_check(hipblasSetStream(impl_->blas_handle, stream), "setStream");
+  hipblas_check(hipblasGemmEx(impl_->blas_handle, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, &alpha, B, kHipActType, ldb, A,
+                              kHipActType, lda, &beta, C, c_type, ldc, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT),
+                "GemmEx");
+}
+
+#else
 
 struct Gemm::Impl {
   struct Plan {
@@ -132,5 +192,7 @@ void Gemm::run(const ActT* A, int lda, const ActT* B, int ldb, void* C, int ldc,
                               &plan.algo, impl_->workspace, kWorkspaceBytes, stream),
                "matmul");
 }
+
+#endif
 
 }  // namespace ingine::kernels::prefill

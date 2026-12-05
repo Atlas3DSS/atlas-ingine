@@ -23,7 +23,7 @@
 #include "kernels/dense/dense.cuh"
 #include "kernels/dense/dense.h"
 
-#include <cuda_fp16.h>
+#include "core/gpu_compat.h"
 
 namespace ingine::kernels::dense {
 namespace {
@@ -70,7 +70,7 @@ __device__ __forceinline__ float sumsq4(float4 a) {
 __device__ __forceinline__ float4 scale4(float4 a, float s) { return make_float4(a.x * s, a.y * s, a.z * s, a.w * s); }
 
 __device__ __forceinline__ void store_bf16x4(ActT* p, float4 v) {
-  *reinterpret_cast<uint2*>(p) = make_uint2(act::pack2(v.x, v.y), act::pack2(v.z, v.w));
+  ingine::gpu::st_mut(reinterpret_cast<uint2*>(p), make_uint2(act::pack2(v.x, v.y), act::pack2(v.z, v.w)));
 }
 
 // Block sum of N per-quad values in two steps. sum_part: the warp stage for this thread's quad `u`, i.e.
@@ -152,7 +152,7 @@ __device__ __forceinline__ void mix_token(const MixArgs& a, int m, float* red1, 
   }
   if constexpr (ABL) {
     if (a.abl_r) {
-      const float4 ap = __ldg(reinterpret_cast<const float4*>(a.abl_w));
+      const float4 ap = ingine::gpu::ld_mut(reinterpret_cast<const float4*>(a.abl_w));
       aw = ap.x, ac = ap.y, alo = ap.z, atau = ap.w;
     }
   }
@@ -173,7 +173,12 @@ __device__ __forceinline__ void mix_token(const MixArgs& a, int m, float* red1, 
       const float* src = cp.src + m * cp.src_stride;
 #pragma unroll
       for (int j = 0; j < CPT; ++j)
+#if defined(__HIP_DEVICE_COMPILE__)
+        if (t + j * MIX_T < cp.cols / 4)
+          cv[c][j] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(src + 4 * (t + j * MIX_T)));
+#else
         if (t + j * MIX_T < cp.cols / 4) cv[c][j] = ld_act(src + 4 * (t + j * MIX_T));
+#endif
     }
   }
   float4 nw[MIX_V], y[MIX_V];
@@ -193,8 +198,15 @@ __device__ __forceinline__ void mix_token(const MixArgs& a, int m, float* red1, 
       float4* dst = reinterpret_cast<float4*>(cp.dst + m * cp.dst_stride);
 #pragma unroll
       for (int j = 0; j < CPT; ++j)
-        if (t + j * MIX_T < cp.cols / 4) *reinterpret_cast<uint4*>(dst + t + j * MIX_T) = cv[c][j];
-      for (int k = t + CPT * MIX_T; k < cp.cols / 4; k += MIX_T) dst[k] = src[k];
+        if (t + j * MIX_T < cp.cols / 4)
+          ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst + t + j * MIX_T), cv[c][j]);
+      for (int k = t + CPT * MIX_T; k < cp.cols / 4; k += MIX_T) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        ingine::gpu::st_mut(dst + k, ingine::gpu::ld_mut(src + k));
+#else
+        dst[k] = src[k];
+#endif
+      }
     }
   }
 
@@ -407,7 +419,7 @@ __global__ void __launch_bounds__(BW) embed_kernel(const int64_t* __restrict__ t
     if (t + k * BW < NV) g[k] = *reinterpret_cast<const float4*>(norm_w + 4 * (t + k * BW));
   pdl_wait();  // the token id comes from an earlier kernel
   pdl_trigger();
-  const ActT* row = table + size_t(token[m]) * H;
+  const ActT* row = table + size_t(ingine::gpu::ld_mut(token + m)) * H;
   float4 v[PER];
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -469,7 +481,7 @@ __global__ void __launch_bounds__(BW) embed_q8_kernel(const int64_t* __restrict_
   pdl_wait();  // the token id comes from an earlier kernel
   pdl_trigger();
   // GGUF Q8_0 row: 72 blocks of [FP16 d | 32 int8]; a value is act(q * d), what an expanded table would hold
-  const uint8_t* row = table + size_t(token[m]) * (size_t(H / 32) * 34);
+  const uint8_t* row = table + size_t(ingine::gpu::ld_mut(token + m)) * (size_t(H / 32) * 34);
   float4 v[PER];
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -569,7 +581,7 @@ __global__ void __launch_bounds__(BW) embed_q4_kernel(const int64_t* __restrict_
     if (t + k * BW < NV) g[k] = *reinterpret_cast<const float4*>(norm_w + 4 * (t + k * BW));
   pdl_wait();
   pdl_trigger();
-  const int64_t tok = token[m];
+  const int64_t tok = ingine::gpu::ld_mut(token + m);
   if (tok < 0 || tok >= vocab_size) {
     if (t == 0 && oob_flag != nullptr) atomicExch(oob_flag, 1u);
     return;
@@ -790,7 +802,7 @@ __device__ __forceinline__ void mix_token_hooked(const MixArgs& a, const persona
     }
   }
   if (a.abl_r) {
-    const float4 ap = __ldg(reinterpret_cast<const float4*>(a.abl_w));
+    const float4 ap = ingine::gpu::ld_mut(reinterpret_cast<const float4*>(a.abl_w));
     aw = ap.x, ac = ap.y, alo = ap.z, atau = ap.w;
   }
 
@@ -806,7 +818,12 @@ __device__ __forceinline__ void mix_token_hooked(const MixArgs& a, const persona
       const float* src = cp.src + m * cp.src_stride;
 #pragma unroll
       for (int j = 0; j < CPT; ++j)
+#if defined(__HIP_DEVICE_COMPILE__)
+        if (t + j * MIX_T < cp.cols / 4)
+          cv[c][j] = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(src + 4 * (t + j * MIX_T)));
+#else
         if (t + j * MIX_T < cp.cols / 4) cv[c][j] = ld_act(src + 4 * (t + j * MIX_T));
+#endif
     }
   }
   float4 nw[MIX_V], y[MIX_V];
@@ -826,8 +843,15 @@ __device__ __forceinline__ void mix_token_hooked(const MixArgs& a, const persona
       float4* dst = reinterpret_cast<float4*>(cp.dst + m * cp.dst_stride);
 #pragma unroll
       for (int j = 0; j < CPT; ++j)
-        if (t + j * MIX_T < cp.cols / 4) *reinterpret_cast<uint4*>(dst + t + j * MIX_T) = cv[c][j];
-      for (int k = t + CPT * MIX_T; k < cp.cols / 4; k += MIX_T) dst[k] = src[k];
+        if (t + j * MIX_T < cp.cols / 4)
+          ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst + t + j * MIX_T), cv[c][j]);
+      for (int k = t + CPT * MIX_T; k < cp.cols / 4; k += MIX_T) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        ingine::gpu::st_mut(dst + k, ingine::gpu::ld_mut(src + k));
+#else
+        dst[k] = src[k];
+#endif
+      }
     }
   }
 

@@ -55,8 +55,10 @@ __device__ __forceinline__ void sync_32() noexcept {
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
   __builtin_amdgcn_wave_barrier();
   __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
-#elif defined(HIP_VERSION_MAJOR) && (HIP_VERSION_MAJOR >= 7)
-  __syncwarp(kFullWave32Mask);
+#elif defined(__clang_major__) && (__clang_major__ >= 19)
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_wave_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 #else
   __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
   __builtin_amdgcn_wave_barrier();

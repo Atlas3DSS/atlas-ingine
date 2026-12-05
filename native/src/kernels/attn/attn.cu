@@ -83,11 +83,9 @@
 
 #include "kernels/common/l2.cuh"
 
-#include "core/device.h"
-
 #include "core/act.h"
-#include <cuda_fp16.h>
-#include <cuda_fp8.h>
+#include "core/device.h"
+#include "core/gpu_compat.h"
 
 #include <atomic>
 #include <cstdint>
@@ -193,17 +191,19 @@ static_assert(Smem<8, false, false, true>::BYTES <= 49152, "LOW_SMEM M=8 BF16 mu
 static_assert(Smem<8, true, false, true>::BYTES <= 49152, "LOW_SMEM M=8 FP8 must fit 48 KiB SMEM");
 static_assert(Smem<8, false, true, true>::BYTES <= 49152, "LOW_SMEM M=8 Q4 must fit 48 KiB SMEM");
 
-__device__ __forceinline__ uint32_t smem_u32(const void* p) { return unsigned(__cvta_generic_to_shared(p)); }
+__device__ __forceinline__ ingine::gpu::SmemAddr smem_u32(const void* p) {
+  return ingine::gpu::make_smem_addr(p);
+}
 
-__device__ __forceinline__ void ldsm_x4(uint32_t addr, uint32_t (&r)[4]) {
+__device__ __forceinline__ void ldsm_x4(ingine::gpu::SmemAddr addr, uint32_t (&r)[4]) {
   mma::ldmatrix_x4(r[0], r[1], r[2], r[3], addr);
 }
 
-__device__ __forceinline__ void ldsm_x4_t(uint32_t addr, uint32_t (&r)[4]) {
+__device__ __forceinline__ void ldsm_x4_t(ingine::gpu::SmemAddr addr, uint32_t (&r)[4]) {
   mma::ldmatrix_x4_trans(r[0], r[1], r[2], r[3], addr);
 }
 
-__device__ __forceinline__ void ldsm_x2(uint32_t addr, uint32_t (&r)[2]) {
+__device__ __forceinline__ void ldsm_x2(ingine::gpu::SmemAddr addr, uint32_t (&r)[2]) {
   mma::ldmatrix_x2(r[0], r[1], addr);
 }
 
@@ -267,9 +267,9 @@ __device__ __forceinline__ void unpack8(const uint4 u, float f[8]) {
     act::unpack8(u, f);
 }
 
-// E4M3 pair (low byte = lower dim) to floats, exact (hw cvt.f16x2.e4m3x2 on SM89+, branchless ALU on SM86)
+// E4M3 pair (low byte = lower dim) to floats, exact (hw cvt.f16x2.e4m3x2 on SM89+, branchless ALU on SM86 / HIP)
 __device__ __forceinline__ float2 e4m3x2_f2(uint32_t pair) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 890
     return __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(pair), __NV_E4M3)));
 #else
     auto dec = [](uint32_t b) -> float {
@@ -314,12 +314,12 @@ __device__ __forceinline__ void unpack8(const Q4Chunk u, float f[8]) {
 
 // x rounded to E4M3: nearest even, saturated to +-448 (torch: x.clamp(-448, 448).to(float8_e4m3fn))
 __device__ __forceinline__ float e4m3r(float x) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3), __NV_E4M3)));
+    return ingine::gpu::e4m3fn_to_float(ingine::gpu::float_to_e4m3fn_sat(x));
 }
 
 // two floats holding E4M3 values to their bytes (a in the low byte)
 __device__ __forceinline__ uint32_t pack_e4m3x2(float a, float b) {
-    return __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
+    return ingine::gpu::float2_to_e4m3fnx2_sat(a, b);
 }
 
 // Loads of anything an earlier kernel writes (caches, kpos, pos) are coherent `asm volatile` with a memory
@@ -329,6 +329,7 @@ __device__ __forceinline__ uint32_t pack_e4m3x2(float a, float b) {
 constexpr l2::Evict KV_L2 = l2::Evict::first;
 
 __device__ __forceinline__ uint4 ld_kv(const void* ptr, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint4 v;
     if constexpr (l2::hinted<KV_L2>)
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
@@ -341,9 +342,17 @@ __device__ __forceinline__ uint4 ld_kv(const void* ptr, std::uint64_t pol) {
                      : "l"(ptr)
                      : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    static_cast<void>(pol);
+    return ingine::gpu::ld_mut(static_cast<const uint4*>(ptr));
+#else
+    static_cast<void>(pol);
+    return *static_cast<const uint4*>(ptr);
+#endif
 }
 
 __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint2 v;
     if constexpr (l2::hinted<KV_L2>)
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
@@ -353,9 +362,17 @@ __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
     else
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".v2.u32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(ptr) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    static_cast<void>(pol);
+    return ingine::gpu::ld_mut(static_cast<const uint2*>(ptr));
+#else
+    static_cast<void>(pol);
+    return *static_cast<const uint2*>(ptr);
+#endif
 }
 
 __device__ __forceinline__ uint32_t ld_kv4(const void* ptr, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint32_t v;
     if constexpr (l2::hinted<KV_L2>)
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".L2::cache_hint.u32 %0, [%1], %2;"
@@ -365,9 +382,14 @@ __device__ __forceinline__ uint32_t ld_kv4(const void* ptr, std::uint64_t pol) {
     else
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
     return v;
+#else
+    static_cast<void>(pol);
+    return ingine::gpu::ld_mut(static_cast<const uint32_t*>(ptr));
+#endif
 }
 
 __device__ __forceinline__ uint16_t ld_kv2(const void* ptr, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     uint16_t v;
     if constexpr (l2::hinted<KV_L2>)
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".L2::cache_hint.u16 %0, [%1], %2;"
@@ -377,38 +399,47 @@ __device__ __forceinline__ uint16_t ld_kv2(const void* ptr, std::uint64_t pol) {
     else
         asm volatile("ld.global" INGINE_L1_NO_ALLOCATE ".u16 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    static_cast<void>(pol);
+    return ingine::gpu::ld_mut(static_cast<const uint16_t*>(ptr));
+#else
+    static_cast<void>(pol);
+    return *static_cast<const uint16_t*>(ptr);
+#endif
 }
 
 __device__ __forceinline__ long long ld_s64(const long long* ptr) {
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
     long long v;
     asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
     return v;
+#else
+    return ingine::gpu::ld_mut(ptr);
+#endif
 }
 
 __device__ __forceinline__ void cp16(float* dst, const float* src) {
-#if __CUDA_ARCH__ < 800
-    copy::sync<16>(dst, src);
-#else
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(unsigned(__cvta_generic_to_shared(dst))),
                  "l"(src)
                  : "memory");
+#else
+    *reinterpret_cast<uint4*>(dst) = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(src));
 #endif
 }
 
 __device__ __forceinline__ void cp4(float* dst, const float* src) {
-#if __CUDA_ARCH__ < 800
-    copy::sync<4>(dst, src);
-#else
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src)
                  : "memory");
+#else
+    *reinterpret_cast<uint32_t*>(dst) = ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(src));
 #endif
 }
 
 // zero-filling variants: nothing is read when !ok (cp16z: cached K/V rows, KV_L2 lines)
 __device__ __forceinline__ void cp16z(float* dst, const float* src, bool ok, std::uint64_t pol) {
-#if __CUDA_ARCH__ < 800
-    copy::sync<16>(dst, src, ok ? 16 : 0);
-#else
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 800
     if constexpr (l2::hinted<KV_L2>)
         asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(
                          unsigned(__cvta_generic_to_shared(dst))),
@@ -418,26 +449,30 @@ __device__ __forceinline__ void cp16z(float* dst, const float* src, bool ok, std
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(unsigned(__cvta_generic_to_shared(dst))),
                      "l"(src), "r"(ok ? 16 : 0)
                      : "memory");
+#else
+    static_cast<void>(pol);
+    *reinterpret_cast<uint4*>(dst) =
+        ok ? ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(src)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
 
 __device__ __forceinline__ void cp4z(float* dst, const float* src, bool ok) {
-#if __CUDA_ARCH__ < 800
-    copy::sync<4>(dst, src, ok ? 4 : 0);
-#else
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src),
                  "r"(ok ? 4 : 0)
                  : "memory");
+#else
+    *reinterpret_cast<unsigned*>(dst) = ok ? ingine::gpu::ld_mut(reinterpret_cast<const unsigned*>(src)) : 0u;
 #endif
 }
 
 __device__ __forceinline__ void cp8z(void* dst, const void* src, bool ok) {
-#if __CUDA_ARCH__ < 800
-    *static_cast<uint2*>(dst) = ok ? *static_cast<const uint2*>(src) : make_uint2(0u, 0u);
-#else
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src),
                  "r"(ok ? 8 : 0)
                  : "memory");
+#else
+    *static_cast<uint2*>(dst) = ok ? ingine::gpu::ld_mut(static_cast<const uint2*>(src)) : make_uint2(0u, 0u);
 #endif
 }
 
@@ -466,7 +501,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
     static_assert(!(F8 && Q4), "F8 and Q4 are mutually exclusive");
     static_assert(!LOW_SMEM || M > 1, "LOW_SMEM is only for M > 1");
     constexpr bool RAW_TILE = F8 || Q4;
-    using CT = std::conditional_t<Q4, uint8_t, std::conditional_t<F8, __nv_fp8_storage_t, ActT>>;
+    using CT = std::conditional_t<Q4, uint8_t, std::conditional_t<F8, uint8_t, ActT>>;
     using KV = std::conditional_t<Q4, Q4Chunk, std::conditional_t<F8, uint2, uint4>>;
     constexpr int KW = 8, ROWS = GQA * M;  // KW: key-slice warps of the M = 1 path
     using L = Smem<M, F8, Q4, LOW_SMEM>;
@@ -516,30 +551,33 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
             b.k[u] = b.v[u] = KV{};
             b.kp[u] = -1;
             if (j < old_end) {
-                if constexpr (Q4) {
-                    const uint8_t* krow = p.k_pages
-                        ? (static_cast<const uint8_t*>(p.k_pages[j >> p.page_shift]) +
-                           size_t(j & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
-                        : (reinterpret_cast<const uint8_t*>(p.k_cache) + size_t(j) * Q4_ROW_B);
-                    const uint8_t* vrow = p.v_pages
-                        ? (static_cast<const uint8_t*>(p.v_pages[j >> p.page_shift]) +
-                           size_t(j & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
-                        : (reinterpret_cast<const uint8_t*>(p.v_cache) + size_t(j) * Q4_ROW_B);
-                    b.k[u] = Q4Chunk{ld_kv4(krow + g * 64 + c * 4, kvpol),
-                                     ld_kv2(krow + Q4_NIB_B + g * 8 + (c >> 2) * 2, kvpol)};
-                    b.v[u] = Q4Chunk{ld_kv4(vrow + g * 64 + c * 4, kvpol),
-                                     ld_kv2(vrow + Q4_NIB_B + g * 8 + (c >> 2) * 2, kvpol)};
-                } else {
-                    const size_t off = (size_t(j) * HKV + g) * D + c * 8;
-                    if constexpr (F8) {
-                        b.k[u] = ld_kv8(kc + off, kvpol);
-                        b.v[u] = ld_kv8(vc + off, kvpol);
+                const int kp = FULL ? j : int(ld_s64(p.kpos + j));
+                b.kp[u] = kp;
+                if (FULL || (kp >= 0 && kp < p0 && (p0 - kp) < WIN)) {
+                    if constexpr (Q4) {
+                        const uint8_t* krow = p.k_pages
+                            ? (static_cast<const uint8_t*>(p.k_pages[j >> p.page_shift]) +
+                               size_t(j & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
+                            : (reinterpret_cast<const uint8_t*>(p.k_cache) + size_t(j) * Q4_ROW_B);
+                        const uint8_t* vrow = p.v_pages
+                            ? (static_cast<const uint8_t*>(p.v_pages[j >> p.page_shift]) +
+                               size_t(j & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
+                            : (reinterpret_cast<const uint8_t*>(p.v_cache) + size_t(j) * Q4_ROW_B);
+                        b.k[u] = Q4Chunk{ld_kv4(krow + g * 64 + c * 4, kvpol),
+                                         ld_kv2(krow + Q4_NIB_B + g * 8 + (c >> 2) * 2, kvpol)};
+                        b.v[u] = Q4Chunk{ld_kv4(vrow + g * 64 + c * 4, kvpol),
+                                         ld_kv2(vrow + Q4_NIB_B + g * 8 + (c >> 2) * 2, kvpol)};
                     } else {
-                        b.k[u] = ld_kv(kc + off, kvpol);
-                        b.v[u] = ld_kv(vc + off, kvpol);
+                        const size_t off = (size_t(j) * HKV + g) * D + c * 8;
+                        if constexpr (F8) {
+                            b.k[u] = ld_kv8(kc + off, kvpol);
+                            b.v[u] = ld_kv8(vc + off, kvpol);
+                        } else {
+                            b.k[u] = ld_kv(kc + off, kvpol);
+                            b.v[u] = ld_kv(vc + off, kvpol);
+                        }
                     }
                 }
-                b.kp[u] = FULL ? j : int(ld_s64(p.kpos + j));
             }
         }
     };
@@ -572,17 +610,24 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
         return FULL ? p0 - (base + KT - 1) : 1 + ((p0 - 1 - (base + KT - 1)) & (WIN - 1));
     };
     auto issue = [&](const int st, const int base) {  // BF16 caches (the E4M3 path streams raw tiles below)
-        for (int i = tid; i < KT * 2 * (D / 8); i += NT) {
-            const int key = i / (2 * (D / 8)), kv = (i / (D / 8)) % 2, ch = i % (D / 8), j = base + key;
-            const bool ok = j < L_old;
-            cp16z(reinterpret_cast<float*>(kvs + kv_off(st, key, kv, ch)),
-                  reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 8), ok,
-                  kvpol);
-        }
         if constexpr (!FULL) {
             for (int i = tid; i < KT; i += NT)  // low word of the int64 position
                 cp4z(reinterpret_cast<float*>(kps + st * KT + i),
                      reinterpret_cast<const float*>(p.kpos + (base + i < L_old ? base + i : 0)), base + i < L_old);
+        }
+        for (int i = tid; i < KT * 2 * (D / 8); i += NT) {
+            const int key = i / (2 * (D / 8)), kv = (i / (D / 8)) % 2, ch = i % (D / 8), j = base + key;
+            bool ok = j < L_old;
+            if constexpr (!FULL) {
+                // Zero masked/unwritten sliding-ring slots before staging so stale ring entries never enter WMMA.
+                if (ok) {
+                    const int kp = int(ld_s64(p.kpos + j));
+                    ok = kp >= 0 && kp < p0 && (p0 - kp) < WIN;
+                }
+            }
+            cp16z(reinterpret_cast<float*>(kvs + kv_off(st, key, kv, ch)),
+                  reinterpret_cast<const float*>((kv ? vc : kc) + (size_t(ok ? j : 0) * HKV + g) * D + ch * 8), ok,
+                  kvpol);
         }
         const int dbase = dbase_of(base);
         if (dbase < EXT) {
@@ -660,7 +705,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
         if (c0 < old_end) load_rp(A, c0);
         if (c0 + STEP < old_end) load_rp(B, c0 + STEP);
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
     // a loop ptxas cannot see through: it would sink the loads above below a plain wait
 #pragma unroll 1
     for (int i = 0; i <= p.zero; ++i) asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -706,7 +751,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
             if (rank * KT < L_old) issue(0, rank * KT);  // in flight during q / rel and the owner's work
         }
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
     // dependents (proj_conv) may launch now: their weight stream queues behind this block's K/V requests.
     // For split M > 1, stage2 is the immediate consumer on the stream (without PDL), so skip early trigger.
     if constexpr (!SPLIT || M == 1) {
@@ -741,7 +786,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                 const float r = *ra * sm[L::RS + i * DREL + c];
                 float y = bf16r(r * clip_factor(hsum16(r * r), CLIP_REL));
                 if (p.log_scaling) y = bf16r(y * tau);
-                __syncwarp();
+                ingine::gpu::wave_lds_sync();
                 if (half == 0) *ra = y;
             }
         }
@@ -751,7 +796,12 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
             const int rq = warp + 8 * k, row = min(rq, ROWS - 1), i = row % GQA;
             const float tau = tau_of(row / GQA);
             const float4 a = LOW_SMEM
-                ? reinterpret_cast<const float4*>(p.proj + size_t(row / GQA) * R + (g * GQA + i) * D)[lane]
+                ?
+#if defined(__HIP_DEVICE_COMPILE__)
+                ingine::gpu::ld_mut(reinterpret_cast<const float4*>(p.proj + size_t(row / GQA) * R + (g * GQA + i) * D) + lane)
+#else
+                reinterpret_cast<const float4*>(p.proj + size_t(row / GQA) * R + (g * GQA + i) * D)[lane]
+#endif
                 : reinterpret_cast<const float4*>(sm + L::Q + row * D)[lane];
             const float4 s = reinterpret_cast<const float4*>(sm + L::QS + i * D)[lane];
             float x[4] = {a.x * s.x, a.y * s.y, a.z * s.z, a.w * s.w};
@@ -1208,6 +1258,69 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                 for (int j = 0; j < NPW; ++j)
                     if (nn0 + j * nstep < NTN) mma::sm70_reduce_acc8_to_d4(a4_v[j], a4[j]);
             }
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+            // Native AMD RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA S^T = K Q^T: direct SMEM K/Q loads
+            // and hoisted Gfx11Acc8 across ks=0..7 -> ZERO input shuffles, 8x fewer reductions, ZERO spills!
+            if (nn0 < NTN) {
+                mma::Gfx11Acc8 a4_g11[NPW];
+#pragma unroll
+                for (int j = 0; j < NPW; ++j) a4_g11[j] = mma::gfx11_acc_zero();
+                const int key_l = km * 16 + (lane & 15);
+                const int row_in = lane & 7;
+#pragma unroll 1
+                for (int ks = 0; ks < D / 16; ++ks) {
+                    std::uint32_t af[8];
+                    if constexpr (KRAW) {
+                        if constexpr (Q4) {
+                            const int blk = ks >> 1, sub = ks & 1, swz_ch = blk ^ (key_l & 3);
+                            const char* kr = kraw + key_l * 64 + swz_ch * 16 + sub * 8;
+                            const uint2 u = *reinterpret_cast<const uint2*>(kr);
+                            const char* ksc = kraw + 2 * KT * 64 + key_l * 8 + blk * 2;
+                            const float dr = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(ksc)));
+                            const float d0 = isfinite(dr) ? dr : 0.f, neg0 = -8.f * d0;
+                            const uint32_t uw[2] = {u.x, u.y};
+#pragma unroll
+                            for (int p_i = 0; p_i < 2; ++p_i) {
+                                const uint32_t w = uw[p_i];
+                                af[4 * p_i + 0] = pack2(fmaf(float(w & 0xfu), d0, neg0), fmaf(float((w >> 4) & 0xfu), d0, neg0));
+                                af[4 * p_i + 1] = pack2(fmaf(float((w >> 8) & 0xfu), d0, neg0), fmaf(float((w >> 12) & 0xfu), d0, neg0));
+                                af[4 * p_i + 2] = pack2(fmaf(float((w >> 16) & 0xfu), d0, neg0), fmaf(float((w >> 20) & 0xfu), d0, neg0));
+                                af[4 * p_i + 3] = pack2(fmaf(float((w >> 24) & 0xfu), d0, neg0), fmaf(float((w >> 28) & 0xfu), d0, neg0));
+                            }
+                        } else {
+                            const char* kr = kraw + key_l * D + ((ks ^ (key_l & 7)) * 16);
+                            const uint4 u = *reinterpret_cast<const uint4*>(kr);
+                            const uint32_t uw[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+                            for (int p_i = 0; p_i < 4; ++p_i) {
+                                const float2 f0 = e4m3x2_f2(uw[p_i] & 0xffffu);
+                                const float2 f1 = e4m3x2_f2(uw[p_i] >> 16);
+                                af[2 * p_i] = pack2(f0.x, f0.y);
+                                af[2 * p_i + 1] = pack2(f1.x, f1.y);
+                            }
+                        }
+                    } else {
+                        const uint4 k0 = *reinterpret_cast<const uint4*>(kaddr(key_l, 2 * ks));
+                        const uint4 k1 = *reinterpret_cast<const uint4*>(kaddr(key_l, 2 * ks + 1));
+                        af[0] = k0.x; af[1] = k0.y; af[2] = k0.z; af[3] = k0.w;
+                        af[4] = k1.x; af[5] = k1.y; af[6] = k1.z; af[7] = k1.w;
+                    }
+#pragma unroll
+                    for (int j = 0; j < NPW; ++j) {
+                        const int nn = nn0 + j * nstep;
+                        if (nn < NTN) {
+                            const int row = nn * 8 + row_in;
+                            const uint4 q0 = *reinterpret_cast<const uint4*>(qb + row * D + (((2 * ks) ^ (row & 7)) * 8));
+                            const uint4 q1 = *reinterpret_cast<const uint4*>(qb + row * D + (((2 * ks + 1) ^ (row & 7)) * 8));
+                            const std::uint32_t bf[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+                            mma::gfx11_wmma_act(a4_g11[j], af, bf);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NPW; ++j)
+                    if (nn0 + j * nstep < NTN) mma::gfx11_reduce_acc8_to_d4(a4_g11[j], a4[j]);
+            }
 #else
             if (nn0 < NTN) {
 #pragma unroll
@@ -1390,6 +1503,35 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
 #pragma unroll
                     for (int v = 0; v < 4; ++v) oacc[n][v] = fmaf(f[ks][n][v & 1], t[v], oacc[n][v]);
                 }
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+                // Native AMD RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA O^T += V^T (P_hi + P_lo)^T
+                const int d_l = lane & 15;
+                const int d_ch = warp * 2 + (d_l >> 3), d_in = d_l & 7;
+                const int k0 = ks * 16;
+                std::uint32_t af[8];
+#pragma unroll
+                for (int p_i = 0; p_i < 8; ++p_i) {
+                    const unsigned v0 = mma::ld_smem_u16(smem_u32(vaddr(k0 + 2 * p_i, d_ch) + d_in));
+                    const unsigned v1 = mma::ld_smem_u16(smem_u32(vaddr(k0 + 2 * p_i + 1, d_ch) + d_in));
+                    af[p_i] = v0 | (v1 << 16);
+                }
+#pragma unroll
+                for (int n = 0; n < NTN; ++n) {
+                    mma::Gfx11Acc8 t8 = mma::gfx11_acc_zero();
+                    const __half* pr = ps + (n * 8 + (lane & 7)) * PSTRIDE + ks * 16;
+                    const uint4 p0 = *reinterpret_cast<const uint4*>(pr);
+                    const uint4 p1 = *reinterpret_cast<const uint4*>(pr + 8);
+                    const std::uint32_t pf[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+                    mma::gfx11_wmma_f16(t8, af, pf);
+                    const uint4 q0 = *reinterpret_cast<const uint4*>(pr + NRP * PSTRIDE);
+                    const uint4 q1 = *reinterpret_cast<const uint4*>(pr + NRP * PSTRIDE + 8);
+                    const std::uint32_t qf[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
+                    mma::gfx11_wmma_f16(t8, af, qf);
+                    float t[4] = {0.f, 0.f, 0.f, 0.f};
+                    mma::gfx11_reduce_acc8_to_d4(t8, t);
+#pragma unroll
+                    for (int v = 0; v < 4; ++v) oacc[n][v] = fmaf(f[ks][n][v & 1], t[v], oacc[n][v]);
+                }
 #else
                 uint32_t af[4];
                 {
@@ -1537,7 +1679,10 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
             }
             __syncthreads();
             if (!s_head_last) return;
-            if (tid == 0) p.counter[1 + g] = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+            __threadfence();
+#endif
+            if (tid == 0) __stcg(p.counter + 1 + g, 0);
 
             for (int idx = tid; idx < ROWS * D; idx += NT) {
                 const int row = idx / D, dim = idx % D;
@@ -1549,7 +1694,12 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                     ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
                     o[q] = __ldcg(src + q * ROWS * PSTR + dim);
                 }
-                const float sink = p.proj[size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA] * LOG2E;
+                const float sink =
+#if defined(__HIP_DEVICE_COMPILE__)
+                    ingine::gpu::ld_mut(p.proj + size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA) * LOG2E;
+#else
+                    p.proj[size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA] * LOG2E;
+#endif
                 float mx = sink;
 #pragma unroll
                 for (int q = 0; q < CS; ++q) mx = fmaxf(mx, ml[q].x);
@@ -1560,9 +1710,15 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                     l += ml[q].y * f;
                     a += o[q] * f;
                 }
-                const float gate_raw = p.proj[size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim];
+                const float gate_raw =
+#if defined(__HIP_DEVICE_COMPILE__)
+                    ingine::gpu::ld_mut(p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim);
+#else
+                    p.proj[size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim];
+#endif
                 const float gate = 1.f / (1.f + expf(-gate_raw));
-                p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = act::from_float(bf16r(a / l) * gate);
+                ingine::gpu::st_mut(p.out + size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim,
+                                    act::from_float(bf16r(a / l) * gate));
             }
 
             if constexpr (Q4) {
@@ -1592,32 +1748,34 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                     if constexpr (F8) {
                         float f[8];
                         unpack8(u, f);
-                        reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
-                                                                       pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+                        ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                                            make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                       pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16));
                     } else {
-                        reinterpret_cast<uint4*>(dst)[c8] = u;
+                        ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
                     }
                 }
             }
             const float* src_nst = p.saved_nst + size_t(g) * 3 * 2 * D;
             for (int idx = tid; idx < 3 * 2 * D; idx += NT) {
                 const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
-                (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = __ldcg(src_nst + idx);
+                ingine::gpu::st_mut((kv ? p.conv_v : p.conv_k) + i * CONV_C + g * D + ch, __ldcg(src_nst + idx));
             }
             if constexpr (!FULL) {
                 // kpos is shared by all HKV heads: update only once all HKV heads have finished reading kpos.
                 __threadfence();
                 __syncthreads();
                 if (tid == 0 && atomicAdd(p.counter, 1) == HKV - 1) {
-                    for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
-                    *p.counter = 0;
+                    for (int m = 0; m < M; ++m)
+                        ingine::gpu::st_mut(p.kpos + ((p0 + m) & (WIN - 1)), static_cast<long long>(p0 + m));
+                    __stcg(p.counter, 0);
                 }
             }
         }
         return;
     }
     // every partial of the head is written, and every block of the head is done reading the ring
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
     asm volatile("barrier.cluster.arrive.release.aligned;\n\tbarrier.cluster.wait.acquire.aligned;" ::: "memory");
 #endif
     if (!FULL && M > 1 && owner && tid == NT - 1) {  // kpos is read by every head: the last head writes it
@@ -1625,7 +1783,7 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
         if (atomicAdd(p.counter, 1) == HKV - 1) {
             __threadfence();
             for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
-            *p.counter = 0;
+            __stcg(p.counter, 0);
         }
     }
 
@@ -1682,24 +1840,26 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                 if constexpr (F8) {  // exact: the values are E4M3 already
                     float f[8];
                     unpack8(u, f);
-                    reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
-                                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+                    ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                                        make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16));
                 } else {
-                    reinterpret_cast<uint4*>(dst)[c8] = u;
+                    ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
                 }
             }
         }
         for (int idx = tid; idx < 3 * 2 * D; idx += NT) {  // conv states of this head's channels
             const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
-            (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = sm[L::NST + idx];
+            ingine::gpu::st_mut((kv ? p.conv_v : p.conv_k) + i * CONV_C + g * D + ch, sm[L::NST + idx]);
         }
-        if (!FULL && M == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
+        if (!FULL && M == 1 && g == 0 && tid == 0)
+            ingine::gpu::st_mut(p.kpos + (p0 & (WIN - 1)), static_cast<long long>(p0));
     }
 }
 
 template <int M, bool FULL, bool F8, bool Q4 = false>
 __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) {
-    using CT = std::conditional_t<Q4, uint8_t, std::conditional_t<F8, __nv_fp8_storage_t, ActT>>;
+    using CT = std::conditional_t<Q4, uint8_t, std::conditional_t<F8, uint8_t, ActT>>;
     constexpr int ROWS = GQA * M;
     const int g = blockIdx.y, rank = blockIdx.x, tid = threadIdx.x;
     const bool owner = rank == 0;
@@ -1721,7 +1881,7 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
             ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
             o[q] = __ldcg(src + q * ROWS * PSTR + dim);
         }
-        const float sink = p.proj[size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA] * LOG2E;
+        const float sink = ingine::gpu::ld_mut(p.proj + size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA) * LOG2E;
         float mx = sink;
 #pragma unroll
         for (int q = 0; q < CS; ++q) mx = fmaxf(mx, ml[q].x);
@@ -1732,14 +1892,21 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
             l += ml[q].y * f;
             a += o[q] * f;
         }
-        const float gate_raw = p.proj[size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim];
+        const float gate_raw =
+#if defined(__HIP_DEVICE_COMPILE__)
+            ingine::gpu::ld_mut(p.proj + size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim);
+#else
+            p.proj[size_t(row / GQA) * R + OFF_GATE + (g * GQA + row % GQA) * D + dim];
+#endif
         const float gate = 1.f / (1.f + expf(-gate_raw));
-        p.out[size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim] = act::from_float(bf16r(a / l) * gate);
+        ingine::gpu::st_mut(p.out + size_t(row / GQA) * HQ * D + (g * GQA + row % GQA) * D + dim,
+                            act::from_float(bf16r(a / l) * gate));
     }
 
     if (owner) {
         if constexpr (Q4) {
-            const uint8_t* src_q4 = reinterpret_cast<const uint8_t*>(p.saved_nkv) + size_t(g) * 2 * M * Q4_HEAD_B;
+            const uint32_t* src_q4 = reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const uint8_t*>(p.saved_nkv) + size_t(g) * 2 * M * Q4_HEAD_B);
             for (int idx = tid; idx < 2 * M * 18; idx += NT) {
                 const int kv = idx / (M * 18), m = (idx / 18) % M, w = idx % 18;
                 const int row = p0 + m;
@@ -1747,7 +1914,7 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
                     ? (static_cast<uint8_t*>((kv ? p.v_pages : p.k_pages)[row >> p.page_shift]) +
                        size_t(row & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
                     : (static_cast<uint8_t*>(kv ? p.v_cache : p.k_cache) + size_t(row) * Q4_ROW_B);
-                const uint32_t val = reinterpret_cast<const uint32_t*>(src_q4 + (kv * M + m) * Q4_HEAD_B)[w];
+                const uint32_t val = __ldcg(src_q4 + (kv * M + m) * 18 + w);
                 if (w < 16)
                     reinterpret_cast<uint32_t*>(row_dst + g * 64)[w] = val;
                 else
@@ -1756,29 +1923,32 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
         } else {
             CT* const kc = static_cast<CT*>(p.k_cache);
             CT* const vc = static_cast<CT*>(p.v_cache);
-            const ActT* src_nkv = p.saved_nkv + size_t(g) * 2 * M * D;
+            const uint32_t* src_nkv = reinterpret_cast<const uint32_t*>(p.saved_nkv + size_t(g) * 2 * M * D);
             for (int idx = tid; idx < 2 * M * 16; idx += NT) {
                 const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
                 const int row = FULL ? p0 + m : (p0 + m) & (WIN - 1);
-                const uint4 u = reinterpret_cast<const uint4*>(src_nkv + (kv * M + m) * D)[c8];
+                const uint32_t* s4 = src_nkv + ((kv * M + m) * D / 2) + 4 * c8;
+                const uint4 u = make_uint4(__ldcg(s4 + 0), __ldcg(s4 + 1), __ldcg(s4 + 2), __ldcg(s4 + 3));
                 CT* const dst = (kv ? vc : kc) + (size_t(row) * HKV + g) * D;
                 if constexpr (F8) {
                     float f[8];
                     unpack8(u, f);
-                    reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
-                                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+                    ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                                        make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16));
                 } else {
-                    reinterpret_cast<uint4*>(dst)[c8] = u;
+                    ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
                 }
             }
         }
         const float* src_nst = p.saved_nst + size_t(g) * 3 * 2 * D;
         for (int idx = tid; idx < 3 * 2 * D; idx += NT) {
             const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
-            (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = src_nst[idx];
+            ingine::gpu::st_mut((kv ? p.conv_v : p.conv_k) + i * CONV_C + g * D + ch, __ldcg(src_nst + idx));
         }
         if (!FULL && g == 0 && tid == 0) {
-            for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
+            for (int m = 0; m < M; ++m)
+                ingine::gpu::st_mut(p.kpos + ((p0 + m) & (WIN - 1)), static_cast<long long>(p0 + m));
         }
     }
 }
@@ -1807,6 +1977,7 @@ bool force_no_cluster_attn() {
 }
 
 bool probe_cluster16_supported(KernelFn fn_cluster, size_t smem_bytes) {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
     if (current_sm_major() < 9 || force_no_cluster_attn()) return false;
     if (cudaFuncSetAttribute(fn_cluster, cudaFuncAttributeNonPortableClusterSizeAllowed, 1) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -1833,6 +2004,11 @@ bool probe_cluster16_supported(KernelFn fn_cluster, size_t smem_bytes) {
         return false;
     }
     return max_clusters > 0;
+#else
+    (void)fn_cluster;
+    (void)smem_bytes;
+    return false;
+#endif
 }
 
 template <int M, bool FULL, bool F8, bool Q4 = false>
@@ -1844,6 +2020,7 @@ Kernel kernel_of() {
     CUDA_CHECK(cudaGetDevice(&dev));
     const uint32_t bit = 1u << (dev & 31);
 
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
     const KernelFn f_cluster = attn_decode_kernel<M, FULL, F8, false, Q4>;
     if (!(probed_mask.load(std::memory_order_acquire) & bit)) {
         if (probe_cluster16_supported(f_cluster, Smem<M, F8, Q4>::BYTES)) {
@@ -1855,6 +2032,10 @@ Kernel kernel_of() {
     if (cluster_mask.load(std::memory_order_acquire) & bit) {
         return Kernel{f_cluster, nullptr, M, Smem<M, F8, Q4>::BYTES, true};
     }
+#else
+    (void)probed_mask;
+    (void)cluster_mask;
+#endif
 
     const KernelFn f1 = attn_decode_kernel<M, FULL, F8, true, Q4>;
     const KernelFn f2 = (M == 1) ? nullptr : attn_decode_stage2_kernel<M, FULL, F8, Q4>;
@@ -1918,6 +2099,7 @@ Kernel select(int M) {
     }
 }
 
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 // attrs: optional cluster of CS blocks (when k.use_cluster) + programmatic dependent launch (SM90+ only)
 cudaLaunchConfig_t launch_config(const Kernel& k, cudaStream_t stream, cudaLaunchAttribute* attrs) {
     cudaLaunchConfig_t cfg{};
@@ -1944,6 +2126,7 @@ cudaLaunchConfig_t launch_config(const Kernel& k, cudaStream_t stream, cudaLaunc
     }
     return cfg;
 }
+#endif
 
 }  // namespace
 
@@ -1954,6 +2137,7 @@ std::size_t workspace_bytes(int max_m) {
 
 int max_active_clusters(int M, int window) {
     require(M >= 1 && M <= MAXM, "M must be in 1..8");
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
     if (current_sm_major() < 9) return HKV;
     // the FP8/Q4 variants have the same launch shape, shared memory and register cap (launch bounds)
     const Kernel k = window == 0 ? select<true>(M) : select<false>(M);
@@ -1967,6 +2151,10 @@ int max_active_clusters(int M, int window) {
         return 0;
     }
     return n;
+#else
+    static_cast<void>(window);
+    return HKV;
+#endif
 }
 
 void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
@@ -2031,6 +2219,7 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
                                             : (a.cache_fp8 ? select_low_smem<true, true, false>(M)
                                                            : select_low_smem<true, false, false>(M)))
                               : select_low_smem<false, false, false>(M);
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
         cudaLaunchConfig_t cfg1{};
         cfg1.gridDim = dim3(CS, HKV);
         cfg1.blockDim = dim3(NT);
@@ -2044,11 +2233,20 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
             cfg2.stream = stream;
             CUDA_CHECK(cudaLaunchKernelEx(&cfg2, k.fn_stage2, p));
         }
+#else
+        k.fn<<<dim3(CS, HKV), dim3(NT), k.smem, stream>>>(p);
+        CUDA_CHECK(cudaGetLastError());
+        if (k.fn_stage2) {
+            k.fn_stage2<<<dim3(CS, HKV), dim3(NT), 0, stream>>>(p);
+            CUDA_CHECK(cudaGetLastError());
+        }
+#endif
         return;
     }
     const Kernel k = full ? (a.cache_q4 ? select<true, false, true>(M)
                                         : (a.cache_fp8 ? select<true, true, false>(M) : select<true, false, false>(M)))
                           : select<false, false, false>(M);
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
     cudaLaunchAttribute attrs[2];
     const cudaLaunchConfig_t cfg = launch_config(k, stream, attrs);
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, k.fn, p));
@@ -2059,6 +2257,14 @@ void attn_decode(const DecodeArgs& a, cudaStream_t stream) {
         cfg2.stream = stream;
         CUDA_CHECK(cudaLaunchKernelEx(&cfg2, k.fn_stage2, p));
     }
+#else
+    k.fn<<<dim3(CS, HKV), dim3(NT), k.smem, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+    if (k.fn_stage2) {
+        k.fn_stage2<<<dim3(CS, HKV), dim3(NT), 0, stream>>>(p);
+        CUDA_CHECK(cudaGetLastError());
+    }
+#endif
 }
 
 }  // namespace ingine::kernels::attn

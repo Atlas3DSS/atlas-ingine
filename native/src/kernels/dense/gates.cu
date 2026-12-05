@@ -30,7 +30,9 @@
 // kernel: same thread layout, expressions and order of every FP32 sum; changed are the barriers (norms of
 // several tokens in one reduction, tokens staged in groups, single-barrier block sums, mbarrier exchanges),
 // the single read of the inputs and the prefetch.
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include <cooperative_groups.h>
+#endif
 
 #include "kernels/common/l2.cuh"
 #include "kernels/dense/cluster.cuh"
@@ -45,7 +47,9 @@
 #include <cstdlib>
 #include <type_traits>
 
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 namespace cg = cooperative_groups;
+#endif
 
 namespace ingine::kernels::dense {
 namespace {
@@ -86,7 +90,7 @@ struct GateCfg {
 };
 
 template <int CL, bool FG32, int M>
-__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a) {
+__global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_kernel(GateArgs a) {
   using C = GateCfg<CL, FG32>;
   constexpr int DCH = H / (8 * 32);  // 9 chunks of 8 down weights per lane
   constexpr int XPT = H / C::NT;     // inputs per thread per half when staging x
@@ -103,7 +107,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
   __shared__ float red[C::NW * 32], red2[C::NW * 32];
   __shared__ __align__(8) uint64_t mbar[2];  // g, sums of squares
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = cluster.block_rank();
 #else
@@ -331,7 +335,7 @@ GatesSm8xScratch gates_sm8x_scratch(void* workspace) {
 }
 
 template <int CL, bool FG32, int M>
-__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_sm8x_down_kernel(GateArgs a, float* __restrict__ gall_out) {
+__global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_down_kernel(GateArgs a, float* __restrict__ gall_out) {
   using C = GateCfg<CL, FG32>;
   constexpr int DCH = H / (8 * 32);
   constexpr int XPT = H / C::NT;
@@ -425,15 +429,15 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_sm8x_down_kernel(
     const float4 p0 = *reinterpret_cast<const float4*>(&part[t][0][0]);
     const float4 p1 = *reinterpret_cast<const float4*>(&part[t][1][0]);
     float* dst = gall_out + (size_t(g) * M + t) * RANK + rank * C::RPC;
-    dst[0] = round_bf16(p0.x + p1.x);
-    dst[1] = round_bf16(p0.y + p1.y);
-    dst[2] = round_bf16(p0.z + p1.z);
-    dst[3] = round_bf16(p0.w + p1.w);
+    __stcg(dst + 0, round_bf16(p0.x + p1.x));
+    __stcg(dst + 1, round_bf16(p0.y + p1.y));
+    __stcg(dst + 2, round_bf16(p0.z + p1.z));
+    __stcg(dst + 3, round_bf16(p0.w + p1.w));
   }
 }
 
 template <int CL, bool FG32, int M, bool STAGE_FG = true, bool FUSE_NORM = (M == 1)>
-__global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_sm8x_fg_norm_kernel(
+__global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_fg_norm_kernel(
     GateArgs a, const float* __restrict__ gall_in, float* __restrict__ gated_buf, float* __restrict__ ssall_buf,
     int* __restrict__ done_counter) {
   using C = GateCfg<CL, FG32>;
@@ -460,7 +464,7 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_sm8x_fg_norm_kern
     }
     copy::commit();
   }
-  for (int i = t; i < M * RANK; i += C::NT) gall[i / RANK][i % RANK] = gall_in[size_t(g) * M * RANK + i];
+  for (int i = t; i < M * RANK; i += C::NT) gall[i / RANK][i % RANK] = __ldcg(&gall_in[size_t(g) * M * RANK + i]);
   const int c = rank * C::CPC + t;
   const bool own = t < C::CPC;
   float hv[M], mv[M];
@@ -527,7 +531,10 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_sm8x_fg_norm_kern
   if (t == 0) s_last = (atomicAdd(done_counter + g, 1) == CL - 1) ? 1 : 0;
   __syncthreads();
   if (!s_last) return;
-  if (t == 0) done_counter[g] = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+  __threadfence();
+#endif
+  if (t == 0) __stcg(done_counter + g, 0);
 
   // Last block of gate g normalizes all H channels in exact d=0..CL-1 order (-48 launches/step at M = 1).
   float rinv[M];
@@ -564,9 +571,9 @@ __global__ void __launch_bounds__(256) gates_sm8x_norm_kernel(const float* __res
   for (int m = 0; m < M; ++m) {
     float ss = 0.f;
 #pragma unroll
-    for (int d = 0; d < CL; ++d) ss += ssall_in[(size_t(g) * CL + d) * M + m];
+    for (int d = 0; d < CL; ++d) ss += __ldcg(&ssall_in[(size_t(g) * CL + d) * M + m]);
     const size_t idx_out = (size_t(g) * M + m) * H + c;
-    out_bf16[idx_out] = act::from_float(gated_in[idx_out] * rsqrtf(ss / H + EPS) * nw);
+    out_bf16[idx_out] = act::from_float(__ldcg(&gated_in[idx_out]) * rsqrtf(ss / H + EPS) * nw);
   }
 }
 
@@ -580,6 +587,7 @@ void launch_gates_sm8x(int G, int M, const GateArgs& a, void* workspace, cudaStr
     constexpr int MM = decltype(mc)::value;
     constexpr bool kFuse = (MM == 1);
     if constexpr (MM > 1) {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
       static std::atomic<uint32_t> down_attr{0};
       int dev = 0;
       if (cudaGetDevice(&dev) == cudaSuccess) {
@@ -590,6 +598,7 @@ void launch_gates_sm8x(int G, int M, const GateArgs& a, void* workspace, cudaStr
           down_attr.fetch_or(bit, std::memory_order_release);
         }
       }
+#endif
     }
     gates_sm8x_down_kernel<CL, FG32, MM><<<G * CL, C::NT, 0, stream>>>(a, sc.gall);
     CUDA_CHECK(cudaGetLastError());
@@ -603,8 +612,10 @@ void launch_gates_sm8x(int G, int M, const GateArgs& a, void* workspace, cudaStr
             CUDA_CHECK(cudaFuncSetAttribute(gates_sm8x_fg_norm_kernel<CL, FG32, MM, true, kFuse>,
                                             cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM));
           }
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
           (void)cudaFuncSetAttribute(gates_sm8x_fg_norm_kernel<CL, FG32, MM, true, kFuse>,
                                      cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+#endif
           fg_attr.fetch_or(bit, std::memory_order_release);
         }
       }
@@ -644,6 +655,7 @@ bool force_no_cluster_gates(int cl) {
 
 template <int CL, bool FG32, int MM>
 bool gates_cluster_supported() {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
   if (current_sm_major() < 9 || force_no_cluster_gates(CL)) return false;
   static std::atomic<uint32_t> probed_mask{0};
   static std::atomic<uint32_t> ok_mask{0};
@@ -688,10 +700,18 @@ bool gates_cluster_supported() {
     probed_mask.fetch_or(bit, std::memory_order_release);
   }
   return (ok_mask.load(std::memory_order_acquire) & bit) != 0u;
+#else
+  return false;
+#endif
 }
 
 template <int CL, bool FG32>
 void launch_gates(int G, int M, const GateArgs& a, bool pdl, void* workspace, cudaStream_t stream) {
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  static_cast<void>(pdl);
+  launch_gates_sm8x<CL, FG32>(G, M, a, workspace, stream);
+  return;
+#else
   if (current_sm_major() < 9 || force_no_cluster_gates(CL)) {
     launch_gates_sm8x<CL, FG32>(G, M, a, workspace, stream);
     return;
@@ -716,6 +736,7 @@ void launch_gates(int G, int M, const GateArgs& a, bool pdl, void* workspace, cu
     case 8: go(std::integral_constant<int, 8>{}); break;
     default: require(false, "message_gates: M must be in 1..8");
   }
+#endif
 }
 
 }  // namespace
