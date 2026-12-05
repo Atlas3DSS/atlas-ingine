@@ -151,12 +151,12 @@ DispatchPath run_exl3_moe_up(const Exl3MoeUpDesc& desc, const Exl3MoeUpArgs& arg
   return run_exl3_moe_up_fallback(desc, args, stream);
 }
 
-DispatchPath run_exl3_moe_up_direct(const Exl3MoeUpDesc& /*desc*/,
-                                    const void* /*x*/,
-                                    std::span<const Exl3ExpertSlice> /*slot_experts*/,
-                                    void* /*out*/,
-                                    hal::StreamHandle /*stream*/) {
-  throw std::runtime_error("exl3_moe_up_direct: unsupported on CUDA backend");
+DispatchPath run_exl3_moe_up_direct(const Exl3MoeUpDesc& desc,
+                                    const void* x,
+                                    std::span<const Exl3ExpertSlice> slot_experts,
+                                    void* out,
+                                    hal::StreamHandle stream) {
+  return run_exl3_moe_up_direct_fallback(desc, x, slot_experts, out, stream);
 }
 
 OpResolution resolve_exl3_moe_down(const Exl3MoeDownDesc& desc, bool allow_fallback) {
@@ -177,16 +177,17 @@ DispatchPath run_exl3_moe_down(const Exl3MoeDownDesc& desc, const Exl3MoeDownArg
   return run_exl3_moe_down_fallback(desc, args, stream);
 }
 
-DispatchPath run_exl3_moe_down_direct(const Exl3MoeDownDesc& /*desc*/,
-                                      const void* /*act*/,
-                                      const float* /*router_weights*/,
-                                      std::span<const Exl3ExpertSlice> /*slot_experts*/,
-                                      const float* /*conv_w*/,
-                                      float* /*conv_state*/,
-                                      float* /*out*/,
-                                      float* /*hist_out*/,
-                                      hal::StreamHandle /*stream*/) {
-  throw std::runtime_error("exl3_moe_down_direct: unsupported on CUDA backend");
+DispatchPath run_exl3_moe_down_direct(const Exl3MoeDownDesc& desc,
+                                      const void* act,
+                                      const float* router_weights,
+                                      std::span<const Exl3ExpertSlice> slot_experts,
+                                      const float* conv_w,
+                                      float* conv_state,
+                                      float* out,
+                                      float* hist_out,
+                                      hal::StreamHandle stream) {
+  return run_exl3_moe_down_direct_fallback(desc, act, router_weights, slot_experts, conv_w, conv_state, out, hist_out,
+                                           stream);
 }
 
 OpResolution resolve_fp8_row_gemv(const Fp8RowGemvDesc& desc, bool allow_fallback) {

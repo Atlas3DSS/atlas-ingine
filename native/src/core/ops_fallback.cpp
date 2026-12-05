@@ -1245,6 +1245,58 @@ DispatchPath run_exl3_moe_up_fallback(const Exl3MoeUpDesc& desc, const Exl3MoeUp
   return DispatchPath::PortableFallback;
 }
 
+DispatchPath run_exl3_moe_up_direct_fallback(const Exl3MoeUpDesc& desc,
+                                             const void* x,
+                                             std::span<const Exl3ExpertSlice> slot_experts,
+                                             void* out,
+                                             hal::StreamHandle stream) {
+  validate_exl3_moe_up_desc(desc);
+  if (!x || !out) {
+    throw std::invalid_argument("exl3_moe_up_direct: null buffer argument");
+  }
+  const int nslots = desc.M * desc.top_k;
+  if (static_cast<int>(slot_experts.size()) != nslots) {
+    throw std::invalid_argument("exl3_moe_up_direct: slot_experts.size() must equal M * top_k");
+  }
+  if (hal::is_stream_capturing(stream)) {
+    throw std::runtime_error("exl3_moe_up_direct portable fallback cannot run inside graph capture");
+  }
+
+  const std::size_t io_elem_sz = (desc.io_dtype == DType::FP32) ? 4u : 2u;
+  const std::size_t code_stride =
+      static_cast<std::size_t>((2 * desc.inter_size) / 16) * (desc.hidden_size / 16) * (32 * desc.bits);
+  const std::size_t rin_stride = static_cast<std::size_t>(desc.hidden_size) * sizeof(std::uint16_t);
+  const std::size_t rout_stride = static_cast<std::size_t>(2 * desc.inter_size) * sizeof(std::uint16_t);
+
+  std::vector<std::uint8_t> h_x(static_cast<std::size_t>(desc.M) * desc.hidden_size * io_elem_sz);
+  std::vector<std::uint8_t> h_codes(static_cast<std::size_t>(nslots) * code_stride);
+  std::vector<std::uint16_t> h_rin(static_cast<std::size_t>(nslots) * desc.hidden_size);
+  std::vector<std::uint16_t> h_rout(static_cast<std::size_t>(nslots) * (2 * desc.inter_size));
+  std::vector<Exl3ExpertSlice> h_slices(static_cast<std::size_t>(nslots));
+
+  hal::memcpy_d2h_async(h_x.data(), x, h_x.size(), stream);
+  for (int s = 0; s < nslots; ++s) {
+    const Exl3ExpertSlice& sl = slot_experts[static_cast<std::size_t>(s)];
+    if (!sl.codes || !sl.rin || !sl.rout) {
+      throw std::invalid_argument("exl3_moe_up_direct: null expert slice pointer");
+    }
+    std::uint8_t* dst_c = h_codes.data() + static_cast<std::size_t>(s) * code_stride;
+    std::uint16_t* dst_ri = h_rin.data() + static_cast<std::size_t>(s) * desc.hidden_size;
+    std::uint16_t* dst_ro = h_rout.data() + static_cast<std::size_t>(s) * (2 * desc.inter_size);
+    hal::memcpy_d2h_async(dst_c, sl.codes, code_stride, stream);
+    hal::memcpy_d2h_async(dst_ri, sl.rin, rin_stride, stream);
+    hal::memcpy_d2h_async(dst_ro, sl.rout, rout_stride, stream);
+    h_slices[static_cast<std::size_t>(s)] = {dst_c, dst_ri, dst_ro};
+  }
+  hal::stream_synchronize(stream);
+
+  std::vector<std::uint8_t> h_out(static_cast<std::size_t>(nslots) * desc.inter_size * io_elem_sz);
+  detail::exl3_moe_up_direct_host(desc, h_x.data(), h_slices, h_out.data());
+  hal::memcpy_h2d_async(out, h_out.data(), h_out.size(), stream);
+  hal::stream_synchronize(stream);
+  return DispatchPath::PortableFallback;
+}
+
 DispatchPath run_exl3_moe_down_fallback(const Exl3MoeDownDesc& desc, const Exl3MoeDownArgs& args,
                                         hal::StreamHandle stream) {
   validate_exl3_moe_down_desc(desc);
@@ -1314,6 +1366,90 @@ DispatchPath run_exl3_moe_down_fallback(const Exl3MoeDownDesc& desc, const Exl3M
   }
   if (desc.apply_short_conv) {
     hal::memcpy_h2d_async(args.conv_state, h_conv_state.data(), h_conv_state.size() * sizeof(float), stream);
+  }
+  hal::stream_synchronize(stream);
+  return DispatchPath::PortableFallback;
+}
+
+DispatchPath run_exl3_moe_down_direct_fallback(const Exl3MoeDownDesc& desc,
+                                               const void* act,
+                                               const float* router_weights,
+                                               std::span<const Exl3ExpertSlice> slot_experts,
+                                               const float* conv_w,
+                                               float* conv_state,
+                                               float* out,
+                                               float* hist_out,
+                                               hal::StreamHandle stream) {
+  validate_exl3_moe_down_desc(desc);
+  if (!act || !router_weights || !out) {
+    throw std::invalid_argument("exl3_moe_down_direct: null buffer argument");
+  }
+  if (desc.apply_short_conv && (!conv_w || !conv_state)) {
+    throw std::invalid_argument("exl3_moe_down_direct: apply_short_conv requires conv_w and conv_state");
+  }
+  const int nslots = desc.M * desc.top_k;
+  if (static_cast<int>(slot_experts.size()) != nslots) {
+    throw std::invalid_argument("exl3_moe_down_direct: slot_experts.size() must equal M * top_k");
+  }
+  if (hal::is_stream_capturing(stream)) {
+    throw std::runtime_error("exl3_moe_down_direct portable fallback cannot run inside graph capture");
+  }
+
+  const std::size_t act_elem_sz = (desc.act_dtype == DType::FP32) ? 4u : 2u;
+  const std::size_t code_stride =
+      static_cast<std::size_t>(desc.hidden_size / 16) * (desc.inter_size / 16) * (32 * desc.bits);
+  const std::size_t rin_stride = static_cast<std::size_t>(desc.inter_size) * sizeof(std::uint16_t);
+  const std::size_t rout_stride = static_cast<std::size_t>(desc.hidden_size) * sizeof(std::uint16_t);
+
+  std::vector<std::uint8_t> h_act(static_cast<std::size_t>(nslots) * desc.inter_size * act_elem_sz);
+  std::vector<float> h_rw(static_cast<std::size_t>(nslots));
+  std::vector<std::uint8_t> h_codes(static_cast<std::size_t>(nslots) * code_stride);
+  std::vector<std::uint16_t> h_rin(static_cast<std::size_t>(nslots) * desc.inter_size);
+  std::vector<std::uint16_t> h_rout(static_cast<std::size_t>(nslots) * desc.hidden_size);
+  std::vector<Exl3ExpertSlice> h_slices(static_cast<std::size_t>(nslots));
+
+  hal::memcpy_d2h_async(h_act.data(), act, h_act.size(), stream);
+  hal::memcpy_d2h_async(h_rw.data(), router_weights, h_rw.size() * sizeof(float), stream);
+
+  std::vector<float> h_conv_w;
+  std::vector<float> h_conv_state;
+  if (desc.apply_short_conv) {
+    h_conv_w.resize(static_cast<std::size_t>(desc.hidden_size) * 4);
+    h_conv_state.resize(static_cast<std::size_t>(3) * desc.hidden_size);
+    hal::memcpy_d2h_async(h_conv_w.data(), conv_w, h_conv_w.size() * sizeof(float), stream);
+    hal::memcpy_d2h_async(h_conv_state.data(), conv_state, h_conv_state.size() * sizeof(float), stream);
+  }
+
+  for (int s = 0; s < nslots; ++s) {
+    const Exl3ExpertSlice& sl = slot_experts[static_cast<std::size_t>(s)];
+    if (!sl.codes || !sl.rin || !sl.rout) {
+      throw std::invalid_argument("exl3_moe_down_direct: null expert slice pointer");
+    }
+    std::uint8_t* dst_c = h_codes.data() + static_cast<std::size_t>(s) * code_stride;
+    std::uint16_t* dst_ri = h_rin.data() + static_cast<std::size_t>(s) * desc.inter_size;
+    std::uint16_t* dst_ro = h_rout.data() + static_cast<std::size_t>(s) * desc.hidden_size;
+    hal::memcpy_d2h_async(dst_c, sl.codes, code_stride, stream);
+    hal::memcpy_d2h_async(dst_ri, sl.rin, rin_stride, stream);
+    hal::memcpy_d2h_async(dst_ro, sl.rout, rout_stride, stream);
+    h_slices[static_cast<std::size_t>(s)] = {dst_c, dst_ri, dst_ro};
+  }
+  hal::stream_synchronize(stream);
+
+  std::vector<float> h_out(static_cast<std::size_t>(desc.M) * desc.hidden_size);
+  std::vector<float> h_hist;
+  if (hist_out != nullptr) h_hist.resize(h_out.size());
+  detail::exl3_moe_down_direct_host(desc, h_act.data(), h_rw.data(), h_slices,
+                                    desc.apply_short_conv ? h_conv_w.data() : nullptr,
+                                    desc.apply_short_conv ? h_conv_state.data() : nullptr,
+                                    h_out.data(),
+                                    hist_out ? h_hist.data() : nullptr);
+
+  hal::memcpy_h2d_async(out, h_out.data(), h_out.size() * sizeof(float), stream);
+  if (hist_out != nullptr) {
+    hal::memcpy_h2d_async(hist_out, h_hist.data(), h_hist.size() * sizeof(float), stream);
+  }
+  if (desc.apply_short_conv) {
+    hal::memcpy_h2d_async(conv_state, h_conv_state.data(), h_conv_state.size() * sizeof(float), stream);
   }
   hal::stream_synchronize(stream);
   return DispatchPath::PortableFallback;

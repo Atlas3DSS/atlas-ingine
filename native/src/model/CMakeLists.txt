@@ -29,19 +29,23 @@ target_link_libraries(ingine_model PUBLIC
   ingine_ops
   ingine_engine
   ingine_persona
-  ingine_qwen38_cuda
-  ingine_qwen4exp_cuda
-  ingine_eg2_cuda
-  ingine_model_deepseek_cuda
   ingine_model_deepseek_host
-  ingine_glm5_cuda
   ingine_glm5_cpu
+  ingine_qwen38_cpu
   ingine_kernels_dense
   ingine_kernels_moe
   ingine_kernels_attn
   ingine_kernels_head
   nlohmann_json::nlohmann_json
-  CUDA::cudart)
+  ${INGINE_GPU_RUNTIME_TARGET})
+if(INGINE_BACKEND STREQUAL "CUDA")
+  target_link_libraries(ingine_model PUBLIC
+    ingine_qwen38_cuda
+    ingine_qwen4exp_cuda
+    ingine_eg2_cuda
+    ingine_model_deepseek_cuda
+    ingine_glm5_cuda)
+endif()
 if(INGINE_TP_SIZE GREATER 1)
   find_library(NCCL_LIB nccl REQUIRED)
   target_link_libraries(ingine_model PUBLIC ${NCCL_LIB})

@@ -25,8 +25,8 @@ namespace ingine::model {
 void set_batch_prefill_splits_for_test(std::vector<int> splits);
 }  // namespace ingine::model
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include "core/act.h"
+#include "core/gpu_compat.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -200,12 +200,7 @@ void run_validator_negative_controls() {
   CHECK(!sv::validate_cross_gear_divergence({}, {}, 0, 1, 3, 0.6f).ok);
 }
 
-uint16_t float_to_fp16_bits_host(float f) {
-  const __half h = __float2half_rn(f);
-  uint16_t bits = 0;
-  std::memcpy(&bits, &h, sizeof(bits));
-  return bits;
-}
+uint16_t float_to_fp16_bits_host(float f) { return ingine::act::host_float_to_fp16_bits(f); }
 
 int fp16_ulp_distance(float a, float b, uint16_t& bits_a, uint16_t& bits_b, float& step_at_b) {
   bits_a = float_to_fp16_bits_host(a);
@@ -215,10 +210,7 @@ int fp16_ulp_distance(float a, float b, uint16_t& bits_a, uint16_t& bits_b, floa
   };
   const uint16_t mag_b = uint16_t(bits_b & 0x7fffu);
   const uint16_t next_b = (mag_b < 0x7bffu) ? uint16_t((bits_b & 0x8000u) | (mag_b + 1u)) : bits_b;
-  __half hb{}, hnb{};
-  std::memcpy(&hb, &bits_b, sizeof(hb));
-  std::memcpy(&hnb, &next_b, sizeof(hnb));
-  step_at_b = std::fabs(__half2float(hnb) - __half2float(hb));
+  step_at_b = std::fabs(ingine::act::host_fp16_bits_to_float(next_b) - ingine::act::host_fp16_bits_to_float(bits_b));
   return std::abs(to_ordered(bits_a) - to_ordered(bits_b));
 }
 

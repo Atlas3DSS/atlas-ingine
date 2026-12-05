@@ -21,7 +21,7 @@
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
-#if defined(__linux__) && defined(INGINE_WITH_MODEL)
+#if defined(__linux__) && defined(INGINE_WITH_MODEL) && defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include <cuda_runtime.h>
 #endif
 
@@ -99,7 +99,7 @@ ingine::model::Sampling generation_defaults(const std::filesystem::path& model_d
   return s;
 }
 
-#if defined(__linux__) && defined(INGINE_WITH_MODEL)
+#if defined(__linux__) && defined(INGINE_WITH_MODEL) && defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 bool is_geforce_rtx_20_30_40(std::string_view name) {
   return name.find("GeForce RTX 20") != std::string_view::npos ||
          name.find("GeForce RTX 30") != std::string_view::npos ||
@@ -1233,7 +1233,7 @@ int main(int argc, char** argv) {
       options.deep_pin_key = deep_pin_key;
       options.deep_allow_unverified = deep_allow_unverified;
       generator = ingine::model::make_generator(options);
-#if defined(__linux__)
+#if defined(__linux__) && defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
       maybe_log_gpu_unlock_notice(log);
 #endif
 #elif defined(INGINE_WITH_PORTABLE)

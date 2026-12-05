@@ -6,7 +6,7 @@
 #include "core/act.h"
 #include "model/model_data.h"
 
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -97,7 +97,7 @@ struct Widths {
                                         cudaGraphConditionalHandle handle, cudaStream_t stream);
 
 // Eager counterpart of verify_select for host-dispatched low-VRAM / streamed-KV verify steps: writes *m_out
-// (device) and *m_host (mapped host memory) without setting a CUDA graph conditional handle.
+// (device) and optionally *m_host (mapped host memory, if non-null) without setting a CUDA graph conditional handle.
 void verify_select_eager(const float* conf, const std::int32_t* drafts, float threshold, const Widths& widths,
                          std::int64_t* token, std::int32_t* m_out, std::int32_t* m_host, cudaStream_t stream);
 
@@ -106,7 +106,7 @@ void verify_select_eager(const float* conf, const std::int32_t* drafts, float th
 [[nodiscard]] cudaError_t width_select(const std::int32_t* m, const Widths& widths,
                                        cudaGraphConditionalHandle handle, cudaStream_t stream);
 
-// The host's view of a speculative round: written to mapped host memory by verify_publish.
+// Summary of a speculative round: written to device (or mapped) memory by verify_publish.
 struct VerifyRecord {
   std::int32_t m;          // verify width
   std::int32_t accepted;   // accepted drafts
@@ -114,8 +114,7 @@ struct VerifyRecord {
   std::int32_t drafts[7];  // the drafted tokens (the verify rows 1..7)
 };
 
-// rec->m = *m, rec->accepted = *accepted, rec->next = *next (if next != nullptr), rec->drafts = token[1..7]
-// (rec: mapped host memory).
+// rec->m = *m, rec->accepted = *accepted, rec->next = *next (if next != nullptr), rec->drafts = token[1..7].
 void verify_publish(const std::int32_t* m, const std::int32_t* accepted, const std::int32_t* next,
                     const std::int64_t* token, VerifyRecord* rec, cudaStream_t stream);
 

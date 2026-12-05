@@ -460,34 +460,37 @@ void test_block_attention(Rng& r) {
   struct Case {
     bool local;
     int nkeys, P;
-    bool holes;  // local: whole runs of slots empty
-    bool fp8;    // global: E4M3 cache rows
+    bool holes;          // local: whole runs of slots empty
+    bool fp8;            // global: E4M3 cache rows
+    bool poison_masked;  // local: fill masked ring slots with qNaN/+Inf
     const char* name;
   };
   // every chunking class: local (2 tiles of 16 keys per CTA), global with 2 tiles per CTA (<= 4096 keys) and
   // 4 / 8 / 32 tiles per CTA (8K, 16K, 64K keys)
-  const Case cases[] = {{true, kd::WINDOW + 8, 1500, false, false, "attention local (wrapped ring)"},
-                        {true, kd::WINDOW + 8, 1500, true, false, "attention local (wrapped ring, empty runs)"},
-                        {true, kd::WINDOW + 8, 300, false, false, "attention local (partial ring)"},
-                        {true, kd::WINDOW + 8, 0, false, false, "attention local (empty ring)"},
-                        {false, 1536, 1300, false, false, "attention global (masked tail)"},
-                        {false, 1024, 2000, false, false, "attention global (full ring)"},
-                        {false, 2048, 5, false, false, "attention global (short context)"},
-                        {false, 1000, 990, false, false, "attention global (ring not a multiple of a tile)"},
-                        {false, 8192, 7000, false, false, "attention global 8K (masked tail)"},
-                        {false, 16384, 20000, false, false, "attention global 16K"},
-                        {false, 65536, 40000, false, false, "attention global 64K (masked tail)"},
-                        {false, 1536, 1300, false, true, "attention global E4M3 (masked tail)"},
-                        {false, 2048, 5, false, true, "attention global E4M3 (short context)"},
-                        {false, 1000, 2000, false, true, "attention global E4M3 (ring not a multiple of a tile)"},
-                        {false, 65536, 40003, false, true, "attention global E4M3 64K (masked tail)"}};
+  const Case cases[] = {{true, kd::WINDOW + 8, 1500, false, false, false, "attention local (wrapped ring)"},
+                        {true, kd::WINDOW + 8, 1500, true, false, false, "attention local (wrapped ring, empty runs)"},
+                        {true, kd::WINDOW + 8, 300, false, false, false, "attention local (partial ring)"},
+                        {true, kd::WINDOW + 8, 0, false, false, false, "attention local (empty ring)"},
+                        {true, kd::WINDOW + 8, 942, false, false, true, "attention local (partial ring, NaN/Inf masked slots)"},
+                        {true, kd::WINDOW + 8, 1500, true, false, true, "attention local (wrapped ring, NaN/Inf masked holes)"},
+                        {false, 1536, 1300, false, false, false, "attention global (masked tail)"},
+                        {false, 1024, 2000, false, false, false, "attention global (full ring)"},
+                        {false, 2048, 5, false, false, false, "attention global (short context)"},
+                        {false, 1000, 990, false, false, false, "attention global (ring not a multiple of a tile)"},
+                        {false, 8192, 7000, false, false, false, "attention global 8K (masked tail)"},
+                        {false, 16384, 20000, false, false, false, "attention global 16K"},
+                        {false, 65536, 40000, false, false, false, "attention global 64K (masked tail)"},
+                        {false, 1536, 1300, false, true, false, "attention global E4M3 (masked tail)"},
+                        {false, 2048, 5, false, true, false, "attention global E4M3 (short context)"},
+                        {false, 1000, 2000, false, true, false, "attention global E4M3 (ring not a multiple of a tile)"},
+                        {false, 65536, 40003, false, true, false, "attention global E4M3 64K (masked tail)"}};
   DeviceArray<kd::DraftParams> p(1);
   for (const Case& c : cases) {
     set_params(p.get(), 0, c.P, 0.f, 0, 1);
     auto q = rand_bf16(r, size_t(8) * kd::Q_DIM);
     auto kf = to_float(rand_bf16(r, size_t(c.nkeys) * kd::KV_DIM));
     auto vf = to_float(rand_bf16(r, size_t(c.nkeys) * kd::KV_DIM));
-    const std::vector<uint8_t> kb = cache_bytes(kf, c.fp8), vb = cache_bytes(vf, c.fp8);
+    std::vector<uint8_t> kb = cache_bytes(kf, c.fp8), vb = cache_bytes(vf, c.fp8);
     if (c.fp8) {  // the stored values
       for (size_t i = 0; i < kb.size(); ++i) kf[i] = e4m3_to_float(kb[i]);
       for (size_t i = 0; i < vb.size(); ++i) vf[i] = e4m3_to_float(vb[i]);
@@ -498,6 +501,26 @@ void test_block_attention(Rng& r) {
       int pos = (c.P - 1) - ((c.P - 1 - j) % kd::WINDOW + kd::WINDOW) % kd::WINDOW;
       cpos[j] = pos >= 0 && r.uniform() > 0.05 ? pos : -1;
       if (c.holes && ((j >= 128 && j < 320) || j >= 960)) cpos[j] = -1;
+    }
+    if (c.poison_masked) {
+      // Also exercise stale out-of-window and future positions alongside empty (-1) ring slots.
+      if (c.P < kd::WINDOW) cpos[c.P] = c.P + 5;
+      if (c.P > kd::WINDOW) cpos[128] = c.P - kd::WINDOW - 10;
+#if INGINE_ACT_FP16
+      const uint16_t k_poison[2] = {0x7e00u, 0x7c00u};
+#else
+      const uint16_t k_poison[2] = {0x7fc0u, 0x7f80u};
+#endif
+      for (int j = 0; j < kd::WINDOW; ++j) {
+        const bool valid = cpos[j] >= 0 && cpos[j] < c.P && cpos[j] >= c.P - kd::WINDOW;
+        if (valid) continue;
+        for (int e = 0; e < kd::KV_DIM; ++e) {
+          const uint16_t bits = k_poison[(j + e) & 1];
+          const size_t off = (size_t(j) * kd::KV_DIM + e) * 2;
+          std::memcpy(&kb[off], &bits, 2);
+          std::memcpy(&vb[off], &bits, 2);
+        }
+      }
     }
     DeviceArray<bf16> d_q(q), d_o(size_t(8) * kd::Q_DIM);
     DeviceArray<uint8_t> d_k(kb), d_v(vb);
@@ -547,12 +570,19 @@ void test_block_attention(Rng& r) {
     }
     const auto got = download_bf16(d_o);
     double worst = 0;
+    bool all_finite = true;
     for (size_t i = 0; i < ref.size(); ++i) {
+      if (!std::isfinite(got[i])) {
+        all_finite = false;
+        continue;
+      }
       const double tol = std::ldexp(double(bound[i]), -8) + std::ldexp(std::fabs(double(ref[i])), -7);
       worst = std::max(worst, std::fabs(double(got[i]) - double(ref[i])) / tol);
     }
-    std::printf("%s %s: worst error %.2f of the BF16-probability bound\n", worst <= 1.0 ? "PASS" : "FAIL", c.name, worst);
-    expect(worst <= 1.0, c.name);
+    const bool pass = all_finite && worst <= 1.0;
+    std::printf("%s %s: worst error %.2f of the BF16-probability bound%s\n", pass ? "PASS" : "FAIL", c.name, worst,
+                all_finite ? "" : " (non-finite output)");
+    expect(pass, c.name);
   }
 }
 

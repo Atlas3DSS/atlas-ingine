@@ -8,6 +8,7 @@
 
 #include "ingine/generator.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -51,6 +52,17 @@ int main() {
     return o;
   };
   bool ok = true;
+  struct FailSampled200 {
+    bool captured = false;
+    std::vector<std::int32_t> follow, x, z, z2, z3;
+    Sampling follow_sp;
+  } fail200;
+  auto first_diff_idx = [](const std::vector<std::int32_t>& a, const std::vector<std::int32_t>& b) {
+    std::size_t i = 0;
+    const std::size_t n = std::min(a.size(), b.size());
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+  };
   Sampling greedy;
   greedy.temperature = 0.f;
   Sampling sampled;
@@ -75,10 +87,146 @@ int main() {
                         z.stats.reused_tokens == int(prompt.size()) && x.tokens == z.tokens;
       std::printf("%s checkpoint restore equals the strict-prefix path with spec (%s, G %d tokens): %zu tokens\n",
                   good ? "PASS" : "FAIL", name, g_len, x.tokens.size());
+      if (!good) {
+        std::size_t first = 0;
+        const std::size_t nmin = std::min(x.tokens.size(), z.tokens.size());
+        while (first < nmin && x.tokens[first] == z.tokens[first]) ++first;
+        std::printf("  DIAG %s G=%d: g_len=%zu x_reuse=%s/%d z_reuse=%s/%d first_diff=%zu len=(%zu vs %zu) "
+                    "tok=(%d vs %d) rounds=(%d vs %d) acc=(%d vs %d)\n",
+                    name, g_len, g.tokens.size(), to_string(x.stats.reuse), x.stats.reused_tokens,
+                    to_string(z.stats.reuse), z.stats.reused_tokens, first, x.tokens.size(), z.tokens.size(),
+                    first < x.tokens.size() ? x.tokens[first] : -1, first < z.tokens.size() ? z.tokens[first] : -1,
+                    x.stats.spec_rounds, z.stats.spec_rounds, x.stats.spec_accepted, z.stats.spec_accepted);
+        const Out oz2 = run(other, 4, sp);
+        run(prompt, 0, sp);
+        const Out z2 = run(follow, 64, follow_sp);
+        std::size_t d_z2z = 0, d_z2x = 0;
+        const std::size_t n2z = std::min(z2.tokens.size(), z.tokens.size());
+        while (d_z2z < n2z && z2.tokens[d_z2z] == z.tokens[d_z2z]) ++d_z2z;
+        const std::size_t n2x = std::min(z2.tokens.size(), x.tokens.size());
+        while (d_z2x < n2x && z2.tokens[d_z2x] == x.tokens[d_z2x]) ++d_z2x;
+        std::printf("  DIAG %s G=%d repeat: z2_eq_z=%d z2_eq_x=%d diff(z2,z)=%zu diff(z2,x)=%zu "
+                    "z2_reuse=%s/%d z2_rounds=%d z2_acc=%d\n",
+                    name, g_len, z2.tokens == z.tokens ? 1 : 0, z2.tokens == x.tokens ? 1 : 0,
+                    d_z2z, d_z2x, to_string(z2.stats.reuse), z2.stats.reused_tokens,
+                    z2.stats.spec_rounds, z2.stats.spec_accepted);
+        const Out oz3 = run(other, 4, sp);
+        run(prompt, 0, sp);
+        const Out z3 = run(follow, 64, follow_sp);
+        std::size_t d_z3z2 = 0, d_z3z = 0;
+        const std::size_t n32 = std::min(z3.tokens.size(), z2.tokens.size());
+        while (d_z3z2 < n32 && z3.tokens[d_z3z2] == z2.tokens[d_z3z2]) ++d_z3z2;
+        const std::size_t n3z = std::min(z3.tokens.size(), z.tokens.size());
+        while (d_z3z < n3z && z3.tokens[d_z3z] == z.tokens[d_z3z]) ++d_z3z;
+        std::printf("  DIAG %s G=%d repeat3: other_eq=%d z3_eq_z2=%d z3_eq_z=%d z3_eq_x=%d "
+                    "diff(z3,z2)=%zu diff(z3,z)=%zu z3_reuse=%s/%d z3_rounds=%d z3_acc=%d tok0=(%d,%d,%d,%d)\n",
+                    name, g_len, oz3.tokens == oz2.tokens ? 1 : 0, z3.tokens == z2.tokens ? 1 : 0,
+                    z3.tokens == z.tokens ? 1 : 0, z3.tokens == x.tokens ? 1 : 0, d_z3z2, d_z3z,
+                    to_string(z3.stats.reuse), z3.stats.reused_tokens, z3.stats.spec_rounds, z3.stats.spec_accepted,
+                    x.tokens.empty() ? -1 : x.tokens[0], z.tokens.empty() ? -1 : z.tokens[0],
+                    z2.tokens.empty() ? -1 : z2.tokens[0], z3.tokens.empty() ? -1 : z3.tokens[0]);
+        auto dump_window = [](const char* label, const std::vector<std::int32_t>& v, std::size_t at) {
+          const std::size_t lo = at > 0 ? at - 1 : 0;
+          const std::size_t hi = std::min(v.size(), at + 3);
+          std::printf("    %s[%zu..%zu):", label, lo, hi);
+          for (std::size_t i = lo; i < hi; ++i) std::printf(" %d", v[i]);
+          std::printf("\n");
+        };
+        dump_window("x", x.tokens, first);
+        dump_window("z", z.tokens, first);
+        dump_window("z2", z2.tokens, first);
+        if (d_z2z < n2z && d_z2z != first) {
+          dump_window("z@z2", z.tokens, d_z2z);
+          dump_window("z2@z2", z2.tokens, d_z2z);
+        }
+        if (d_z3z2 < n32 && d_z3z2 != first && d_z3z2 != d_z2z) {
+          dump_window("z2@z3", z2.tokens, d_z3z2);
+          dump_window("z3@z3", z3.tokens, d_z3z2);
+        }
+        if (std::string(name) == "sampled" && g_len == 200 && !fail200.captured) {
+          fail200 = {true, follow, x.tokens, z.tokens, z2.tokens, z3.tokens, follow_sp};
+        }
+      }
       ok &= good;
     }
   }
   gen.reset();
+
+  // Fail-only isolation probes for sampled G=200 (zero runtime cost when the checkpoint test passes).
+  if (fail200.captured) {
+    auto run_on = [](Generator& g_inst, const std::vector<std::int32_t>& ids, int max_new, const Sampling& sp) {
+      Out o;
+      o.stats = g_inst.generate(ids, max_new, sp, {}, [&](std::span<const std::int32_t> t) {
+        o.tokens.insert(o.tokens.end(), t.begin(), t.end());
+        return true;
+      });
+      return o;
+    };
+    {
+      auto gf = make_generator(opt);
+      run_on(*gf, prompt, 0, sampled);
+      const Out c1 = run_on(*gf, fail200.follow, 64, fail200.follow_sp);
+      run_on(*gf, other, 4, sampled);
+      run_on(*gf, prompt, 0, sampled);
+      const Out c2 = run_on(*gf, fail200.follow, 64, fail200.follow_sp);
+      run_on(*gf, other, 4, sampled);
+      run_on(*gf, prompt, 0, sampled);
+      const Out c3 = run_on(*gf, fail200.follow, 64, fail200.follow_sp);
+      std::printf("  DIAG iso fresh_spec: c1_eq_c2=%d c2_eq_c3=%d d(c1,c2)=%zu d(c2,c3)=%zu "
+                  "d(c1,x)=%zu d(c1,z)=%zu d(c1,z2)=%zu rounds=(%d,%d,%d) acc=(%d,%d,%d) tok0=(%d,%d,%d)\n",
+                  c1.tokens == c2.tokens ? 1 : 0, c2.tokens == c3.tokens ? 1 : 0,
+                  first_diff_idx(c1.tokens, c2.tokens), first_diff_idx(c2.tokens, c3.tokens),
+                  first_diff_idx(c1.tokens, fail200.x), first_diff_idx(c1.tokens, fail200.z),
+                  first_diff_idx(c1.tokens, fail200.z2),
+                  c1.stats.spec_rounds, c2.stats.spec_rounds, c3.stats.spec_rounds,
+                  c1.stats.spec_accepted, c2.stats.spec_accepted, c3.stats.spec_accepted,
+                  c1.tokens.empty() ? -1 : c1.tokens[0], c2.tokens.empty() ? -1 : c2.tokens[0],
+                  c3.tokens.empty() ? -1 : c3.tokens[0]);
+    }
+    {
+      RuntimeOptions opt_ns = opt;
+      opt_ns.spec = false;
+      auto gn = make_generator(opt_ns);
+      run_on(*gn, other, 4, sampled);
+      run_on(*gn, prompt, 200, sampled);
+      const Out x_ns = run_on(*gn, fail200.follow, 64, fail200.follow_sp);
+      run_on(*gn, other, 4, sampled);
+      run_on(*gn, prompt, 0, sampled);
+      const Out z_ns = run_on(*gn, fail200.follow, 64, fail200.follow_sp);
+      run_on(*gn, other, 4, sampled);
+      run_on(*gn, prompt, 0, sampled);
+      const Out z2_ns = run_on(*gn, fail200.follow, 64, fail200.follow_sp);
+      std::printf("  DIAG iso nospec: x_eq_z=%d z2_eq_z=%d d(x,z)=%zu d(z2,z)=%zu "
+                  "x_reuse=%s/%d z_reuse=%s/%d tok0=(%d,%d,%d)\n",
+                  x_ns.tokens == z_ns.tokens ? 1 : 0, z2_ns.tokens == z_ns.tokens ? 1 : 0,
+                  first_diff_idx(x_ns.tokens, z_ns.tokens), first_diff_idx(z2_ns.tokens, z_ns.tokens),
+                  to_string(x_ns.stats.reuse), x_ns.stats.reused_tokens,
+                  to_string(z_ns.stats.reuse), z_ns.stats.reused_tokens,
+                  x_ns.tokens.empty() ? -1 : x_ns.tokens[0], z_ns.tokens.empty() ? -1 : z_ns.tokens[0],
+                  z2_ns.tokens.empty() ? -1 : z2_ns.tokens[0]);
+    }
+    {
+      RuntimeOptions opt_bf = opt;
+      opt_bf.kv_fp8 = false;
+      auto gb = make_generator(opt_bf);
+      run_on(*gb, prompt, 0, sampled);
+      const Out c1 = run_on(*gb, fail200.follow, 64, fail200.follow_sp);
+      run_on(*gb, other, 4, sampled);
+      run_on(*gb, prompt, 0, sampled);
+      const Out c2 = run_on(*gb, fail200.follow, 64, fail200.follow_sp);
+      run_on(*gb, other, 4, sampled);
+      run_on(*gb, prompt, 0, sampled);
+      const Out c3 = run_on(*gb, fail200.follow, 64, fail200.follow_sp);
+      std::printf("  DIAG iso bf16kv: c1_eq_c2=%d c2_eq_c3=%d d(c1,c2)=%zu d(c2,c3)=%zu "
+                  "rounds=(%d,%d,%d) acc=(%d,%d,%d) tok0=(%d,%d,%d)\n",
+                  c1.tokens == c2.tokens ? 1 : 0, c2.tokens == c3.tokens ? 1 : 0,
+                  first_diff_idx(c1.tokens, c2.tokens), first_diff_idx(c2.tokens, c3.tokens),
+                  c1.stats.spec_rounds, c2.stats.spec_rounds, c3.stats.spec_rounds,
+                  c1.stats.spec_accepted, c2.stats.spec_accepted, c3.stats.spec_accepted,
+                  c1.tokens.empty() ? -1 : c1.tokens[0], c2.tokens.empty() ? -1 : c2.tokens[0],
+                  c3.tokens.empty() ? -1 : c3.tokens[0]);
+    }
+  }
 
   // Conversation parking: A (prompt, generate), B (unrelated prompt), A's follow-up, B's follow-up. The
   // follow-ups restore their parked conversation (only the new tokens prefilled) and generate what they
