@@ -142,7 +142,7 @@ struct ConvEpi {
   __device__ const ActT* x_of(int) const { return x; }
   __device__ void load_ext(int c, const float (&acc)[M], float (&ext)[M + 3]) const {
 #pragma unroll
-    for (int j = 0; j < 3; ++j) ext[j] = state[j * H + c];
+    for (int j = 0; j < 3; ++j) ext[j] = ingine::gpu::ld_mut(state + j * H + c);
 #pragma unroll
     for (int m = 0; m < M; ++m) ext[3 + m] = round_bf16(acc[m]);
   }
@@ -150,7 +150,7 @@ struct ConvEpi {
     const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
     const float s = cw.x * ext[m] + cw.y * ext[m + 1] + cw.z * ext[m + 2] + cw.w * ext[m + 3];
     out[size_t(m) * H + c] = (s + ext[m + 3]) * (1.f / sqrtf(5.f));
-    if (hist) hist[size_t(m) * H + c] = ext[m + 3];
+    if (hist) ingine::gpu::st_mut(hist + size_t(m) * H + c, ext[m + 3]);
   }
   // lane-parallel (all lanes of the group hold every token's sum)
   __device__ void store(int c, const float (&acc)[M], int gl, unsigned mask) const {
@@ -162,7 +162,7 @@ struct ConvEpi {
     __syncwarp(mask);  // the group has read the old state before it is overwritten
 #pragma unroll
     for (int j = 0; j < 3; ++j)
-      if (gl == 8 + j) state[j * H + c] = ext[M + j];
+      if (gl == 8 + j) ingine::gpu::st_mut(state + j * H + c, ext[M + j]);
   }
   // one thread per channel
   __device__ void store_row(int c, const float (&acc)[M]) const {
@@ -171,7 +171,7 @@ struct ConvEpi {
 #pragma unroll
     for (int m = 0; m < M; ++m) token(c, m, ext);
 #pragma unroll
-    for (int j = 0; j < 3; ++j) state[j * H + c] = ext[M + j];
+    for (int j = 0; j < 3; ++j) ingine::gpu::st_mut(state + j * H + c, ext[M + j]);
   }
 };
 
@@ -1891,9 +1891,9 @@ __global__ void static_conv_decode_kernel(const float* __restrict__ x_f32, int M
   if (c >= H) return;
   const float4 cw = __ldg(reinterpret_cast<const float4*>(conv_w) + c);
   float ext[11];
-  ext[0] = state[c];
-  ext[1] = state[H + c];
-  ext[2] = state[2 * H + c];
+  ext[0] = ingine::gpu::ld_mut(state + c);
+  ext[1] = ingine::gpu::ld_mut(state + H + c);
+  ext[2] = ingine::gpu::ld_mut(state + 2 * H + c);
   for (int m = 0; m < M; ++m) ext[3 + m] = round_bf16(x_f32[size_t(m) * H + c]);
   constexpr float inv_sqrt5 = 1.f / 2.2360679774997896f;
   for (int m = 0; m < M; ++m) {
@@ -1902,11 +1902,11 @@ __global__ void static_conv_decode_kernel(const float* __restrict__ x_f32, int M
     acc = __fadd_rn(acc, __fmul_rn(cw.z, ext[m + 2]));
     acc = __fadd_rn(acc, __fmul_rn(cw.w, ext[m + 3]));
     out[size_t(m) * H + c] = __fmul_rn(__fadd_rn(acc, ext[m + 3]), inv_sqrt5);
-    if (hist) hist[size_t(m) * H + c] = ext[m + 3];
+    if (hist) ingine::gpu::st_mut(hist + size_t(m) * H + c, ext[m + 3]);
   }
-  state[c] = ext[M];
-  state[H + c] = ext[M + 1];
-  state[2 * H + c] = ext[M + 2];
+  ingine::gpu::st_mut(state + c, ext[M]);
+  ingine::gpu::st_mut(state + H + c, ext[M + 1]);
+  ingine::gpu::st_mut(state + 2 * H + c, ext[M + 2]);
 }
 
 void static_conv_decode(const float* x_f32, int M, const float* conv_w, float* conv_state, float* out,

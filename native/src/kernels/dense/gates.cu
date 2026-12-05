@@ -429,10 +429,10 @@ __global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_down_kerne
     const float4 p0 = *reinterpret_cast<const float4*>(&part[t][0][0]);
     const float4 p1 = *reinterpret_cast<const float4*>(&part[t][1][0]);
     float* dst = gall_out + (size_t(g) * M + t) * RANK + rank * C::RPC;
-    dst[0] = round_bf16(p0.x + p1.x);
-    dst[1] = round_bf16(p0.y + p1.y);
-    dst[2] = round_bf16(p0.z + p1.z);
-    dst[3] = round_bf16(p0.w + p1.w);
+    __stcg(dst + 0, round_bf16(p0.x + p1.x));
+    __stcg(dst + 1, round_bf16(p0.y + p1.y));
+    __stcg(dst + 2, round_bf16(p0.z + p1.z));
+    __stcg(dst + 3, round_bf16(p0.w + p1.w));
   }
 }
 
@@ -464,7 +464,7 @@ __global__ void __launch_bounds__((GateCfg<CL, FG32>::NT)) gates_sm8x_fg_norm_ke
     }
     copy::commit();
   }
-  for (int i = t; i < M * RANK; i += C::NT) gall[i / RANK][i % RANK] = gall_in[size_t(g) * M * RANK + i];
+  for (int i = t; i < M * RANK; i += C::NT) gall[i / RANK][i % RANK] = __ldcg(&gall_in[size_t(g) * M * RANK + i]);
   const int c = rank * C::CPC + t;
   const bool own = t < C::CPC;
   float hv[M], mv[M];
@@ -571,9 +571,9 @@ __global__ void __launch_bounds__(256) gates_sm8x_norm_kernel(const float* __res
   for (int m = 0; m < M; ++m) {
     float ss = 0.f;
 #pragma unroll
-    for (int d = 0; d < CL; ++d) ss += ssall_in[(size_t(g) * CL + d) * M + m];
+    for (int d = 0; d < CL; ++d) ss += __ldcg(&ssall_in[(size_t(g) * CL + d) * M + m]);
     const size_t idx_out = (size_t(g) * M + m) * H + c;
-    out_bf16[idx_out] = act::from_float(gated_in[idx_out] * rsqrtf(ss / H + EPS) * nw);
+    out_bf16[idx_out] = act::from_float(__ldcg(&gated_in[idx_out]) * rsqrtf(ss / H + EPS) * nw);
   }
 }
 

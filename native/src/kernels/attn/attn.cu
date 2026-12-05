@@ -378,7 +378,7 @@ __device__ __forceinline__ uint32_t ld_kv4(const void* ptr, std::uint64_t pol) {
     return v;
 #else
     static_cast<void>(pol);
-    return *static_cast<const uint32_t*>(ptr);
+    return ingine::gpu::ld_mut(static_cast<const uint32_t*>(ptr));
 #endif
 }
 
@@ -405,7 +405,7 @@ __device__ __forceinline__ long long ld_s64(const long long* ptr) {
     asm volatile("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(ptr) : "memory");
     return v;
 #else
-    return *ptr;
+    return ingine::gpu::ld_mut(ptr);
 #endif
 }
 
@@ -415,7 +415,7 @@ __device__ __forceinline__ void cp16(float* dst, const float* src) {
                  "l"(src)
                  : "memory");
 #else
-    copy::sync<16>(dst, src);
+    *reinterpret_cast<uint4*>(dst) = ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(src));
 #endif
 }
 
@@ -424,7 +424,7 @@ __device__ __forceinline__ void cp4(float* dst, const float* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(unsigned(__cvta_generic_to_shared(dst))), "l"(src)
                  : "memory");
 #else
-    copy::sync<4>(dst, src);
+    *reinterpret_cast<uint32_t*>(dst) = ingine::gpu::ld_mut(reinterpret_cast<const uint32_t*>(src));
 #endif
 }
 
@@ -442,7 +442,8 @@ __device__ __forceinline__ void cp16z(float* dst, const float* src, bool ok, std
                      : "memory");
 #else
     static_cast<void>(pol);
-    copy::sync<16>(dst, src, ok ? 16 : 0);
+    *reinterpret_cast<uint4*>(dst) =
+        ok ? ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(src)) : make_uint4(0u, 0u, 0u, 0u);
 #endif
 }
 
@@ -452,7 +453,7 @@ __device__ __forceinline__ void cp4z(float* dst, const float* src, bool ok) {
                  "r"(ok ? 4 : 0)
                  : "memory");
 #else
-    copy::sync<4>(dst, src, ok ? 4 : 0);
+    *reinterpret_cast<unsigned*>(dst) = ok ? ingine::gpu::ld_mut(reinterpret_cast<const unsigned*>(src)) : 0u;
 #endif
 }
 
@@ -462,7 +463,7 @@ __device__ __forceinline__ void cp8z(void* dst, const void* src, bool ok) {
                  "r"(ok ? 8 : 0)
                  : "memory");
 #else
-    *static_cast<uint2*>(dst) = ok ? *static_cast<const uint2*>(src) : make_uint2(0u, 0u);
+    *static_cast<uint2*>(dst) = ok ? ingine::gpu::ld_mut(static_cast<const uint2*>(src)) : make_uint2(0u, 0u);
 #endif
 }
 
@@ -1712,24 +1713,26 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                     if constexpr (F8) {
                         float f[8];
                         unpack8(u, f);
-                        reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
-                                                                       pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+                        ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                                            make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                       pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16));
                     } else {
-                        reinterpret_cast<uint4*>(dst)[c8] = u;
+                        ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
                     }
                 }
             }
             const float* src_nst = p.saved_nst + size_t(g) * 3 * 2 * D;
             for (int idx = tid; idx < 3 * 2 * D; idx += NT) {
                 const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
-                (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = __ldcg(src_nst + idx);
+                ingine::gpu::st_mut((kv ? p.conv_v : p.conv_k) + i * CONV_C + g * D + ch, __ldcg(src_nst + idx));
             }
             if constexpr (!FULL) {
                 // kpos is shared by all HKV heads: update only once all HKV heads have finished reading kpos.
                 __threadfence();
                 __syncthreads();
                 if (tid == 0 && atomicAdd(p.counter, 1) == HKV - 1) {
-                    for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
+                    for (int m = 0; m < M; ++m)
+                        ingine::gpu::st_mut(p.kpos + ((p0 + m) & (WIN - 1)), static_cast<long long>(p0 + m));
                     __stcg(p.counter, 0);
                 }
             }
@@ -1802,18 +1805,20 @@ __global__ void __launch_bounds__(MAXWARPS * 32, LOW_SMEM ? 1 : 2) attn_decode_k
                 if constexpr (F8) {  // exact: the values are E4M3 already
                     float f[8];
                     unpack8(u, f);
-                    reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
-                                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+                    ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                                        make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16));
                 } else {
-                    reinterpret_cast<uint4*>(dst)[c8] = u;
+                    ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
                 }
             }
         }
         for (int idx = tid; idx < 3 * 2 * D; idx += NT) {  // conv states of this head's channels
             const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
-            (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = sm[L::NST + idx];
+            ingine::gpu::st_mut((kv ? p.conv_v : p.conv_k) + i * CONV_C + g * D + ch, sm[L::NST + idx]);
         }
-        if (!FULL && M == 1 && g == 0 && tid == 0) p.kpos[p0 & (WIN - 1)] = p0;
+        if (!FULL && M == 1 && g == 0 && tid == 0)
+            ingine::gpu::st_mut(p.kpos + (p0 & (WIN - 1)), static_cast<long long>(p0));
     }
 }
 
@@ -1841,7 +1846,7 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
             ml[q] = __ldcg(reinterpret_cast<const float2*>(src + q * ROWS * PSTR + D));
             o[q] = __ldcg(src + q * ROWS * PSTR + dim);
         }
-        const float sink = p.proj[size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA] * LOG2E;
+        const float sink = ingine::gpu::ld_mut(p.proj + size_t(row / GQA) * R + OFF_SINK + g * GQA + row % GQA) * LOG2E;
         float mx = sink;
 #pragma unroll
         for (int q = 0; q < CS; ++q) mx = fmaxf(mx, ml[q].x);
@@ -1859,7 +1864,8 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
 
     if (owner) {
         if constexpr (Q4) {
-            const uint8_t* src_q4 = reinterpret_cast<const uint8_t*>(p.saved_nkv) + size_t(g) * 2 * M * Q4_HEAD_B;
+            const uint32_t* src_q4 = reinterpret_cast<const uint32_t*>(
+                reinterpret_cast<const uint8_t*>(p.saved_nkv) + size_t(g) * 2 * M * Q4_HEAD_B);
             for (int idx = tid; idx < 2 * M * 18; idx += NT) {
                 const int kv = idx / (M * 18), m = (idx / 18) % M, w = idx % 18;
                 const int row = p0 + m;
@@ -1867,7 +1873,7 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
                     ? (static_cast<uint8_t*>((kv ? p.v_pages : p.k_pages)[row >> p.page_shift]) +
                        size_t(row & ((1 << p.page_shift) - 1)) * Q4_ROW_B)
                     : (static_cast<uint8_t*>(kv ? p.v_cache : p.k_cache) + size_t(row) * Q4_ROW_B);
-                const uint32_t val = reinterpret_cast<const uint32_t*>(src_q4 + (kv * M + m) * Q4_HEAD_B)[w];
+                const uint32_t val = __ldcg(src_q4 + (kv * M + m) * 18 + w);
                 if (w < 16)
                     reinterpret_cast<uint32_t*>(row_dst + g * 64)[w] = val;
                 else
@@ -1876,29 +1882,32 @@ __global__ void __launch_bounds__(NT) attn_decode_stage2_kernel(const Params p) 
         } else {
             CT* const kc = static_cast<CT*>(p.k_cache);
             CT* const vc = static_cast<CT*>(p.v_cache);
-            const ActT* src_nkv = p.saved_nkv + size_t(g) * 2 * M * D;
+            const uint32_t* src_nkv = reinterpret_cast<const uint32_t*>(p.saved_nkv + size_t(g) * 2 * M * D);
             for (int idx = tid; idx < 2 * M * 16; idx += NT) {
                 const int kv = idx / (M * 16), m = (idx / 16) % M, c8 = idx % 16;
                 const int row = FULL ? p0 + m : (p0 + m) & (WIN - 1);
-                const uint4 u = reinterpret_cast<const uint4*>(src_nkv + (kv * M + m) * D)[c8];
+                const uint32_t* s4 = src_nkv + ((kv * M + m) * D / 2) + 4 * c8;
+                const uint4 u = make_uint4(__ldcg(s4 + 0), __ldcg(s4 + 1), __ldcg(s4 + 2), __ldcg(s4 + 3));
                 CT* const dst = (kv ? vc : kc) + (size_t(row) * HKV + g) * D;
                 if constexpr (F8) {
                     float f[8];
                     unpack8(u, f);
-                    reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
-                                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16);
+                    ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                                        make_uint2(pack_e4m3x2(f[0], f[1]) | pack_e4m3x2(f[2], f[3]) << 16,
+                                                   pack_e4m3x2(f[4], f[5]) | pack_e4m3x2(f[6], f[7]) << 16));
                 } else {
-                    reinterpret_cast<uint4*>(dst)[c8] = u;
+                    ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
                 }
             }
         }
         const float* src_nst = p.saved_nst + size_t(g) * 3 * 2 * D;
         for (int idx = tid; idx < 3 * 2 * D; idx += NT) {
             const int i = idx / (2 * D), kv = (idx / D) % 2, ch = idx % D;
-            (kv ? p.conv_v : p.conv_k)[i * CONV_C + g * D + ch] = src_nst[idx];
+            ingine::gpu::st_mut((kv ? p.conv_v : p.conv_k) + i * CONV_C + g * D + ch, __ldcg(src_nst + idx));
         }
         if (!FULL && g == 0 && tid == 0) {
-            for (int m = 0; m < M; ++m) p.kpos[(p0 + m) & (WIN - 1)] = p0 + m;
+            for (int m = 0; m < M; ++m)
+                ingine::gpu::st_mut(p.kpos + ((p0 + m) & (WIN - 1)), static_cast<long long>(p0 + m));
         }
     }
 }

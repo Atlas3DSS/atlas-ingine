@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 #ifndef INGINE_BACKEND_CUDA
 #if defined(INGINE_BACKEND_CPU) || defined(INGINE_BACKEND_HIP) || defined(INGINE_BACKEND_MLX) || defined(INGINE_BACKEND_SYCL)
@@ -537,15 +538,61 @@ __device__ __forceinline__ void wave_lds_sync() noexcept {
 #endif
 }
 
-// Coherent load for mutable device buffers (KV cache, segment tables, dynamic scales, persona params).
-// On CUDA keeps __ldg(); on HIP uses a plain global load so LLVM never marks mutable buffers
-// invariant/scalar-cached across kernel launches or graph replays.
+// Coherent load/store for mutable device buffers (KV cache, segment tables, dynamic scales, persona params,
+// graph-updated control structs). On CUDA keeps __ldg() (plain load for pointers); on HIP uses L2-coherent
+// agent-scope relaxed accesses so AMDGPU LLVM never scalar-caches (s_load / sL1D) or retains stale per-WGP
+// GL0/GL1 lines across kernel launches or hipGraph replays.
 template <typename T>
 __device__ __forceinline__ T ld_mut(const T* ptr) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
-  return *ptr;
+  if constexpr (sizeof(T) % 4 == 0) {
+    return __ldcg(ptr);
+  } else if constexpr (sizeof(T) == 2) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const auto* aligned = reinterpret_cast<const std::uint32_t*>(addr & ~std::uintptr_t(3));
+    const std::uint32_t word = __hip_atomic_load(aligned, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const std::uint16_t bits = static_cast<std::uint16_t>((word >> ((addr & 2u) * 8u)) & 0xffffu);
+    T out{};
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
+  } else if constexpr (sizeof(T) == 1) {
+    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const auto* aligned = reinterpret_cast<const std::uint32_t*>(addr & ~std::uintptr_t(3));
+    const std::uint32_t word = __hip_atomic_load(aligned, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    const std::uint8_t bits = static_cast<std::uint8_t>((word >> ((addr & 3u) * 8u)) & 0xffu);
+    T out{};
+    __builtin_memcpy(&out, &bits, sizeof(out));
+    return out;
+  } else {
+    return *static_cast<const volatile T*>(ptr);
+  }
 #else
-  return __ldg(ptr);
+  if constexpr (std::is_pointer_v<T>) {
+    return *ptr;
+  } else {
+    return __ldg(ptr);
+  }
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ void st_mut(T* ptr, const T& val) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+  if constexpr (sizeof(T) % 4 == 0) {
+    __stcg(ptr, val);
+  } else if constexpr (sizeof(T) == 2) {
+    std::uint16_t bits = 0;
+    __builtin_memcpy(&bits, &val, sizeof(bits));
+    *reinterpret_cast<volatile std::uint16_t*>(ptr) = bits;
+  } else if constexpr (sizeof(T) == 1) {
+    std::uint8_t bits = 0;
+    __builtin_memcpy(&bits, &val, sizeof(bits));
+    *reinterpret_cast<volatile std::uint8_t*>(ptr) = bits;
+  } else {
+    *static_cast<volatile T*>(ptr) = val;
+  }
+#else
+  *ptr = val;
 #endif
 }
 #endif

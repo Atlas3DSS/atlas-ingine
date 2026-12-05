@@ -417,12 +417,16 @@ __global__ void __launch_bounds__(DF2_ATT_THREADS) df2_attn_partial_kernel(
       const int idx = tid + DF2_ATT_THREADS * j;
       const int key = t0 + (idx >> 4), piece = idx & 15;
       const size_t at = (size_t(key) * KV_HEADS + g) * HEAD_DIM + 8 * piece;
-      const bool live = key < kend;
+      bool live = key < kend;
+      if (live && key < DF2_WINDOW) {
+        const int cp = ingine::gpu::ld_mut(ctx_pos + key);
+        live = (cp >= 0 && cp < P && cp + DF2_WINDOW > P);
+      }
       x.k[j] = live ? df2_ld_cache(k_cache + at) : make_uint4(0, 0, 0, 0);
       x.v[j] = live ? df2_ld_cache(v_cache + at) : make_uint4(0, 0, 0, 0);
     }
     x.cp = -1;
-    if (tid < DF2_ATT_TILE && t0 + tid < DF2_WINDOW) x.cp = ctx_pos[t0 + tid];
+    if (tid < DF2_ATT_TILE && t0 + tid < DF2_WINDOW) x.cp = ingine::gpu::ld_mut(ctx_pos + t0 + tid);
   };
   Df2TileRegs ra, rb;
   if (k0 < kend) load(ra, k0);

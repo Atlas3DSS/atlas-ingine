@@ -229,7 +229,7 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_sm8x_dot_kernel(cons
     }
   }
   const float logit = reduce_scatter<32, M>(acc);
-  if (lane < M) logits_out[lane * EXPERTS + row] = logit;
+  if (lane < M) __stcg(&logits_out[lane * EXPERTS + row], logit);
 }
 
 template <int NT>
@@ -244,7 +244,7 @@ __global__ void __launch_bounds__(NT) router_sm8x_select_kernel(const float* __r
   float s = 0.f;
   if (t < EXPERTS) {
     const float b = __ldg(bias + t);
-    s = 1.f / (1.f + expf(-logits_in[m * EXPERTS + t]));
+    s = 1.f / (1.f + expf(-__ldcg(&logits_in[m * EXPERTS + t])));
     const uint32_t u = __float_as_uint(s + b + 0.f);
     const uint32_t o = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
     keys[t] = (static_cast<unsigned long long>(o) << 7) | static_cast<unsigned>(EXPERTS - 1 - t);

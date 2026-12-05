@@ -86,7 +86,7 @@ int main() {
                     to_string(z.stats.reuse), z.stats.reused_tokens, first, x.tokens.size(), z.tokens.size(),
                     first < x.tokens.size() ? x.tokens[first] : -1, first < z.tokens.size() ? z.tokens[first] : -1,
                     x.stats.spec_rounds, z.stats.spec_rounds, x.stats.spec_accepted, z.stats.spec_accepted);
-        run(other, 4, sp);
+        const Out oz2 = run(other, 4, sp);
         run(prompt, 0, sp);
         const Out z2 = run(follow, 64, follow_sp);
         std::size_t d_z2z = 0, d_z2x = 0;
@@ -99,6 +99,21 @@ int main() {
                     name, g_len, z2.tokens == z.tokens ? 1 : 0, z2.tokens == x.tokens ? 1 : 0,
                     d_z2z, d_z2x, to_string(z2.stats.reuse), z2.stats.reused_tokens,
                     z2.stats.spec_rounds, z2.stats.spec_accepted);
+        const Out oz3 = run(other, 4, sp);
+        run(prompt, 0, sp);
+        const Out z3 = run(follow, 64, follow_sp);
+        std::size_t d_z3z2 = 0, d_z3z = 0;
+        const std::size_t n32 = std::min(z3.tokens.size(), z2.tokens.size());
+        while (d_z3z2 < n32 && z3.tokens[d_z3z2] == z2.tokens[d_z3z2]) ++d_z3z2;
+        const std::size_t n3z = std::min(z3.tokens.size(), z.tokens.size());
+        while (d_z3z < n3z && z3.tokens[d_z3z] == z.tokens[d_z3z]) ++d_z3z;
+        std::printf("  DIAG %s G=%d repeat3: other_eq=%d z3_eq_z2=%d z3_eq_z=%d z3_eq_x=%d "
+                    "diff(z3,z2)=%zu diff(z3,z)=%zu z3_reuse=%s/%d z3_rounds=%d z3_acc=%d tok0=(%d,%d,%d,%d)\n",
+                    name, g_len, oz3.tokens == oz2.tokens ? 1 : 0, z3.tokens == z2.tokens ? 1 : 0,
+                    z3.tokens == z.tokens ? 1 : 0, z3.tokens == x.tokens ? 1 : 0, d_z3z2, d_z3z,
+                    to_string(z3.stats.reuse), z3.stats.reused_tokens, z3.stats.spec_rounds, z3.stats.spec_accepted,
+                    x.tokens.empty() ? -1 : x.tokens[0], z.tokens.empty() ? -1 : z.tokens[0],
+                    z2.tokens.empty() ? -1 : z2.tokens[0], z3.tokens.empty() ? -1 : z3.tokens[0]);
         auto dump_window = [](const char* label, const std::vector<std::int32_t>& v, std::size_t at) {
           const std::size_t lo = at > 0 ? at - 1 : 0;
           const std::size_t hi = std::min(v.size(), at + 3);
@@ -112,6 +127,10 @@ int main() {
         if (d_z2z < n2z && d_z2z != first) {
           dump_window("z@z2", z.tokens, d_z2z);
           dump_window("z2@z2", z2.tokens, d_z2z);
+        }
+        if (d_z3z2 < n32 && d_z3z2 != first && d_z3z2 != d_z2z) {
+          dump_window("z2@z3", z2.tokens, d_z3z2);
+          dump_window("z3@z3", z3.tokens, d_z3z2);
         }
       }
       ok &= good;

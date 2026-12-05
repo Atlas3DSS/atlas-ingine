@@ -69,7 +69,7 @@ __device__ __forceinline__ uint4 ld_cache(const void* p) {
                : "memory");
   return r;
 #else
-  return *static_cast<const uint4*>(p);
+  return ingine::gpu::ld_mut(static_cast<const uint4*>(p));
 #endif
 }
 
@@ -103,20 +103,26 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q
   const int chunk = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
   const int gl = lane >> 2, t = lane & 3, lm = lane >> 3, lr = lane & 7;  // ldmatrix: matrix lm, row lr
   const int k0 = chunk * chunk_keys, k1 = min(k0 + chunk_keys, nkeys);
-  const int P = p->P;
+  const int P = ingine::gpu::ld_mut(&p->P);
   const int budget_keys = SPARSE ? (nkeys - BLOCK) : nkeys;
   const int kend = (LOCAL || SPARSE) ? k1 : min(k1, P + BLOCK);  // global: no valid key at or beyond P + 8
   constexpr float scale = 0.08838834764831845f;      // 1 / sqrt(128)
 
   auto load = [&](TileRegs<FP8>& x, int t0) {
-    const int phys_page = (SPARSE && t0 < budget_keys) ? active_pages[t0 >> 4] : -1;
+    const int phys_page = (SPARSE && t0 < budget_keys) ? ingine::gpu::ld_mut(active_pages + (t0 >> 4)) : -1;
 #pragma unroll
     for (int j = 0; j < NL; ++j) {
       const int idx = tid + ATT_THREADS * j;
       const int local_key = idx / (ROW_BYTES / 16), piece = idx % (ROW_BYTES / 16);
       int cache_row = t0 + local_key;
       bool live = cache_row < kend;
-      if constexpr (SPARSE) {
+      if constexpr (LOCAL) {
+        // Never load masked/unused ring slots into kt/vt: stale NaN/Inf in unused slots leaks via 0 * NaN.
+        if (live && cache_row < WINDOW) {
+          const int cp = ingine::gpu::ld_mut(ctx_pos + cache_row);
+          live = (cp >= 0 && cp < P && cp >= P - WINDOW);
+        }
+      } else if constexpr (SPARSE) {
         if (t0 < budget_keys) {
           const int phys_key = (phys_page >= 0) ? (phys_page * ATT_TILE + local_key) : -1;
           live = (phys_page >= 0 && phys_key < P);
@@ -133,7 +139,7 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q
     }
     x.cp = SPARSE ? phys_page : 0;
     if constexpr (LOCAL) {
-      if (tid < ATT_TILE && t0 + tid < WINDOW) x.cp = ctx_pos[t0 + tid];
+      if (tid < ATT_TILE && t0 + tid < WINDOW) x.cp = ingine::gpu::ld_mut(ctx_pos + t0 + tid);
     }
   };
   TileRegs<FP8> ra, rb;
@@ -479,10 +485,10 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q
     for (int d = 0; d < HEAD_DIM / 16; ++d) {
       float* at = ws_o + (base * NQ + qi) * HEAD_DIM + 16 * d;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) at[2 * i + (lane >> 4)] = oacc_g11[d][i];
+      for (int i = 0; i < 8; ++i) ingine::gpu::st_mut(at + 2 * i + (lane >> 4), oacc_g11[d][i]);
     }
     if (lane < BLOCK) {
-      *reinterpret_cast<float2*>(ws_ml + (base * NQ + qi) * 2) = make_float2(m_run, l_run);
+      ingine::gpu::st_mut(reinterpret_cast<float2*>(ws_ml + (base * NQ + qi) * 2), make_float2(m_run, l_run));
     }
   }
 #else
@@ -490,14 +496,14 @@ __global__ void __launch_bounds__(ATT_THREADS) attn_partial_kernel(const ActT* q
 #pragma unroll
   for (int d = 0; d < HEAD_DIM / 16; ++d) {
     float* at = ws_o + (base * NQ + qi) * HEAD_DIM + 16 * d + gl;  // query qi; the next query is 128 on
-    at[0] = oacc[d][0];
-    at[HEAD_DIM] = oacc[d][1];
-    at[8] = oacc[d][2];
-    at[HEAD_DIM + 8] = oacc[d][3];
+    ingine::gpu::st_mut(at + 0, oacc[d][0]);
+    ingine::gpu::st_mut(at + HEAD_DIM, oacc[d][1]);
+    ingine::gpu::st_mut(at + 8, oacc[d][2]);
+    ingine::gpu::st_mut(at + HEAD_DIM + 8, oacc[d][3]);
   }
   if (gl == 0) {
     float* at = ws_ml + (base * NQ + qi) * 2;
-    *reinterpret_cast<float4*>(at) = make_float4(m_run[0], l_run[0], m_run[1], l_run[1]);
+    ingine::gpu::st_mut(reinterpret_cast<float4*>(at), make_float4(m_run[0], l_run[0], m_run[1], l_run[1]));
   }
 #endif
 }
@@ -512,7 +518,7 @@ __global__ void __launch_bounds__(HEAD_DIM) attn_combine_kernel(const float* ws_
   const int g = blockIdx.x / NQ, qi = blockIdx.x % NQ, d = threadIdx.x;
   float mc = -INFINITY, lc = 0.f;
   if (d < chunks) {
-    const float2 ml = *reinterpret_cast<const float2*>(ws_ml + ((size_t(d) * KV_HEADS + g) * NQ + qi) * 2);
+    const float2 ml = ingine::gpu::ld_mut(reinterpret_cast<const float2*>(ws_ml + ((size_t(d) * KV_HEADS + g) * NQ + qi) * 2));
     mc = ml.x;
     lc = ml.y;
   }
@@ -522,7 +528,8 @@ __global__ void __launch_bounds__(HEAD_DIM) attn_combine_kernel(const float* ws_
   const float l = block_sum(lc * fc, scratch);  // its barriers publish f
   float o = 0.f;
 #pragma unroll 8
-  for (int c = 0; c < chunks; ++c) o += ws_o[((size_t(c) * KV_HEADS + g) * NQ + qi) * HEAD_DIM + d] * f[c];
+  for (int c = 0; c < chunks; ++c)
+    o += ingine::gpu::ld_mut(ws_o + ((size_t(c) * KV_HEADS + g) * NQ + qi) * HEAD_DIM + d) * f[c];
   const int hh = qi / BLOCK, r = qi % BLOCK, h = g * QH + hh;
   out[size_t(r) * Q_DIM + h * HEAD_DIM + d] = act::from_float(l > 0.f ? o / l : 0.f);
 }

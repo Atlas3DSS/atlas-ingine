@@ -60,8 +60,8 @@ struct StepInputs {
 
 __global__ void set_step_inputs_kernel(StepInputs in, long long* __restrict__ token, long long* __restrict__ pos) {
   const int i = threadIdx.x;
-  if (i < in.m) token[i] = in.tokens[i];
-  if (i == 0) *pos = in.pos;
+  if (i < in.m) ingine::gpu::st_mut(token + i, in.tokens[i]);
+  if (i == 0) ingine::gpu::st_mut(pos, in.pos);
 }
 
 // items: conv row 0 (conv_vecs float4), ring k and v slots (num_sliding * 2 * kRingVec uint4), ring positions (num_sliding)
@@ -70,9 +70,9 @@ __global__ void chain_advance_kernel(const int* __restrict__ sampled, long long*
                                      StatePtrs st, StepUndo undo) {
   const int i = blockIdx.x * kThreads + threadIdx.x;
   if (i == 0) {
-    const int t = *sampled;
-    *token = t;
-    *pos = position;
+    const int t = ingine::gpu::ld_mut(sampled);
+    ingine::gpu::st_mut(token, static_cast<long long>(t));
+    ingine::gpu::st_mut(pos, static_cast<long long>(position));
     *host_token = t;
 #if defined(__HIP_DEVICE_COMPILE__)
     __threadfence_system();
@@ -83,20 +83,22 @@ __global__ void chain_advance_kernel(const int* __restrict__ sampled, long long*
   const int slot = position % WINDOW;
   if (i < conv_vecs) {
     const ConvAt a = conv_at(i);
-    reinterpret_cast<float4*>(undo.conv)[i] = *conv_row(st.conv, a, 0);
+    ingine::gpu::st_mut(reinterpret_cast<float4*>(undo.conv) + i, ingine::gpu::ld_mut(conv_row(st.conv, a, 0)));
     return;
   }
   int j = i - conv_vecs;
   if (j < num_sliding * 2 * kRingVec) {
     const int r = j / (2 * kRingVec), k = j % (2 * kRingVec);
     if (k < kRingVec)
-      reinterpret_cast<uint4*>(undo.k)[r * kRingVec + k] = ring_row(st.k_ring, r, slot)[k];
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(undo.k) + r * kRingVec + k,
+                          ingine::gpu::ld_mut(ring_row(st.k_ring, r, slot) + k));
     else
-      reinterpret_cast<uint4*>(undo.v)[r * kRingVec + k - kRingVec] = ring_row(st.v_ring, r, slot)[k - kRingVec];
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(undo.v) + r * kRingVec + k - kRingVec,
+                          ingine::gpu::ld_mut(ring_row(st.v_ring, r, slot) + k - kRingVec));
     return;
   }
   j -= num_sliding * 2 * kRingVec;
-  if (j < num_sliding) undo.pos[j] = st.ring_pos[std::size_t(j) * WINDOW + slot];
+  if (j < num_sliding) ingine::gpu::st_mut(undo.pos + j, ingine::gpu::ld_mut(st.ring_pos + std::size_t(j) * WINDOW + slot));
 }
 
 __global__ void chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
@@ -109,23 +111,25 @@ __global__ void chain_undo_kernel(StatePtrs st, StepUndo undo, int position) {
     float4* r0 = conv_row(st.conv, a, 0);
     float4* r1 = conv_row(st.conv, a, 1);
     float4* r2 = conv_row(st.conv, a, 2);
-    const float4 x0 = *r0, x1 = *r1;
-    *r2 = x1;
-    *r1 = x0;
-    *r0 = reinterpret_cast<const float4*>(undo.conv)[i];
+    const float4 x0 = ingine::gpu::ld_mut(r0), x1 = ingine::gpu::ld_mut(r1);
+    ingine::gpu::st_mut(r2, x1);
+    ingine::gpu::st_mut(r1, x0);
+    ingine::gpu::st_mut(r0, ingine::gpu::ld_mut(reinterpret_cast<const float4*>(undo.conv) + i));
     return;
   }
   int j = i - conv_vecs;
   if (j < num_sliding * 2 * kRingVec) {
     const int r = j / (2 * kRingVec), k = j % (2 * kRingVec);
     if (k < kRingVec)
-      ring_row(st.k_ring, r, slot)[k] = reinterpret_cast<const uint4*>(undo.k)[r * kRingVec + k];
+      ingine::gpu::st_mut(ring_row(st.k_ring, r, slot) + k,
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(undo.k) + r * kRingVec + k));
     else
-      ring_row(st.v_ring, r, slot)[k - kRingVec] = reinterpret_cast<const uint4*>(undo.v)[r * kRingVec + k - kRingVec];
+      ingine::gpu::st_mut(ring_row(st.v_ring, r, slot) + k - kRingVec,
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(undo.v) + r * kRingVec + k - kRingVec));
     return;
   }
   j -= num_sliding * 2 * kRingVec;
-  if (j < num_sliding) st.ring_pos[std::size_t(j) * WINDOW + slot] = undo.pos[j];
+  if (j < num_sliding) ingine::gpu::st_mut(st.ring_pos + std::size_t(j) * WINDOW + slot, ingine::gpu::ld_mut(undo.pos + j));
 }
 
 // items: conv rows 1, 2 (2 * conv_vecs), ring k/v rows r < m (num_sliding * m * 2 * kRingVec), positions (num_sliding * m)
@@ -137,10 +141,10 @@ __global__ void verify_save_kernel(StatePtrs st, VerifyBackup bk, const long lon
   if (i < 2 * conv_vecs) {
     const int row = 1 + i / conv_vecs;
     const ConvAt a = conv_at(i % conv_vecs);
-    *conv_row(bk.conv, a, row) = *conv_row(st.conv, a, row);
+    ingine::gpu::st_mut(conv_row(bk.conv, a, row), ingine::gpu::ld_mut(conv_row(st.conv, a, row)));
     return;
   }
-  const int P = pos_dev ? int(*pos_dev) : pos_host;
+  const int P = pos_dev ? int(ingine::gpu::ld_mut(pos_dev)) : pos_host;
   int j = i - 2 * conv_vecs;
   const int per_ring = m * 2 * kRingVec;
   if (j < num_sliding * per_ring) {
@@ -149,15 +153,18 @@ __global__ void verify_save_kernel(StatePtrs st, VerifyBackup bk, const long lon
     const int slot = (P + row) % WINDOW;
     const std::size_t b = (std::size_t(r) * kMaxRows + row) * kRingVec;
     if (c < kRingVec)
-      reinterpret_cast<uint4*>(bk.k)[b + c] = ring_row(st.k_ring, r, slot)[c];
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(bk.k) + b + c,
+                          ingine::gpu::ld_mut(ring_row(st.k_ring, r, slot) + c));
     else
-      reinterpret_cast<uint4*>(bk.v)[b + c - kRingVec] = ring_row(st.v_ring, r, slot)[c - kRingVec];
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(bk.v) + b + c - kRingVec,
+                          ingine::gpu::ld_mut(ring_row(st.v_ring, r, slot) + c - kRingVec));
     return;
   }
   j -= num_sliding * per_ring;
   if (j < num_sliding * m) {
     const int r = j / m, row = j % m;
-    bk.pos[r * kMaxRows + row] = st.ring_pos[std::size_t(r) * WINDOW + (P + row) % WINDOW];
+    ingine::gpu::st_mut(bk.pos + r * kMaxRows + row,
+                        ingine::gpu::ld_mut(st.ring_pos + std::size_t(r) * WINDOW + (P + row) % WINDOW));
   }
 }
 
@@ -168,7 +175,7 @@ struct Hist {
 // items: conv rows 0..2 (3 * conv_vecs), ring k/v rows r < m (only r >= commit restored), positions (num_sliding * m)
 __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist, const long long* __restrict__ pos_dev,
                                        int pos_host, const int* __restrict__ accepted_dev, int commit_host, int m) {
-  const int commit = accepted_dev ? *accepted_dev + 1 : commit_host;
+  const int commit = accepted_dev ? ingine::gpu::ld_mut(accepted_dev) + 1 : commit_host;
   if (commit >= m) return;
   const int i = blockIdx.x * kThreads + threadIdx.x;
   const int conv_vecs = st.num_visits * kRowVec;
@@ -176,12 +183,14 @@ __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist,
   if (i < 3 * conv_vecs) {
     const int j = i / conv_vecs, src = commit + j;
     const ConvAt a = conv_at(i % conv_vecs);
-    const float4 x = src < 3 ? *conv_row(bk.conv, a, src)
-                             : reinterpret_cast<const float4*>(hist.p[a.t])[(std::size_t(a.v) * m + src - 3) * a.cols + a.c];
-    *conv_row(st.conv, a, j) = x;
+    const float4 x = src < 3
+                         ? ingine::gpu::ld_mut(conv_row(bk.conv, a, src))
+                         : ingine::gpu::ld_mut(reinterpret_cast<const float4*>(hist.p[a.t]) +
+                                               (std::size_t(a.v) * m + src - 3) * a.cols + a.c);
+    ingine::gpu::st_mut(conv_row(st.conv, a, j), x);
     return;
   }
-  const int P = pos_dev ? int(*pos_dev) : pos_host;
+  const int P = pos_dev ? int(ingine::gpu::ld_mut(pos_dev)) : pos_host;
   int j = i - 3 * conv_vecs;
   const int per_ring = m * 2 * kRingVec;
   if (j < num_sliding * per_ring) {
@@ -191,15 +200,19 @@ __global__ void verify_rollback_kernel(StatePtrs st, VerifyBackup bk, Hist hist,
     const int slot = (P + row) % WINDOW;
     const std::size_t b = (std::size_t(r) * kMaxRows + row) * kRingVec;
     if (c < kRingVec)
-      ring_row(st.k_ring, r, slot)[c] = reinterpret_cast<const uint4*>(bk.k)[b + c];
+      ingine::gpu::st_mut(ring_row(st.k_ring, r, slot) + c,
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(bk.k) + b + c));
     else
-      ring_row(st.v_ring, r, slot)[c - kRingVec] = reinterpret_cast<const uint4*>(bk.v)[b + c - kRingVec];
+      ingine::gpu::st_mut(ring_row(st.v_ring, r, slot) + c - kRingVec,
+                          ingine::gpu::ld_mut(reinterpret_cast<const uint4*>(bk.v) + b + c - kRingVec));
     return;
   }
   j -= num_sliding * per_ring;
   if (j < num_sliding * m) {
     const int r = j / m, row = j % m;
-    if (row >= commit) st.ring_pos[std::size_t(r) * WINDOW + (P + row) % WINDOW] = bk.pos[r * kMaxRows + row];
+    if (row >= commit)
+      ingine::gpu::st_mut(st.ring_pos + std::size_t(r) * WINDOW + (P + row) % WINDOW,
+                          ingine::gpu::ld_mut(bk.pos + r * kMaxRows + row));
   }
 }
 
@@ -231,14 +244,14 @@ __global__ void verify_select_eager_kernel(const float* __restrict__ conf, const
                                            float threshold, Widths widths, long long* __restrict__ token,
                                            int* __restrict__ m_out, volatile int* m_host) {
   const int i = threadIdx.x;
-  if (i < 7) token[1 + i] = drafts[i];
+  if (i < 7) ingine::gpu::st_mut(token + 1 + i, static_cast<long long>(ingine::gpu::ld_mut(drafts + i)));
   if (i == 0) {
     int lead = 0;
-    while (lead < 7 && conf[lead] > threshold) ++lead;
+    while (lead < 7 && ingine::gpu::ld_mut(conf + lead) > threshold) ++lead;
     int m = widths.w[widths.n - 1];
     for (int k = widths.n - 1; k >= 0; --k)
       if (widths.w[k] >= lead + 1) m = widths.w[k];
-    *m_out = m;
+    ingine::gpu::st_mut(m_out, m);
     if (m_host) *m_host = m;
   }
 }
@@ -253,11 +266,11 @@ __global__ void verify_publish_kernel(const int* __restrict__ m, const int* __re
                                       const int* __restrict__ next, const long long* __restrict__ token,
                                       volatile VerifyRecord* rec) {
   const int i = threadIdx.x;
-  if (i < 7) rec->drafts[i] = int(token[1 + i]);
+  if (i < 7) rec->drafts[i] = int(ingine::gpu::ld_mut(token + 1 + i));
   if (i == 0) {
-    rec->m = *m;
-    rec->accepted = *accepted;
-    if (next) rec->next = *next;
+    rec->m = ingine::gpu::ld_mut(m);
+    rec->accepted = ingine::gpu::ld_mut(accepted);
+    if (next) rec->next = ingine::gpu::ld_mut(next);
   }
 }
 

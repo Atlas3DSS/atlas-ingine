@@ -407,7 +407,7 @@ __global__ void __launch_bounds__(BW) embed_kernel(const int64_t* __restrict__ t
     if (t + k * BW < NV) g[k] = *reinterpret_cast<const float4*>(norm_w + 4 * (t + k * BW));
   pdl_wait();  // the token id comes from an earlier kernel
   pdl_trigger();
-  const ActT* row = table + size_t(token[m]) * H;
+  const ActT* row = table + size_t(ingine::gpu::ld_mut(token + m)) * H;
   float4 v[PER];
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -469,7 +469,7 @@ __global__ void __launch_bounds__(BW) embed_q8_kernel(const int64_t* __restrict_
   pdl_wait();  // the token id comes from an earlier kernel
   pdl_trigger();
   // GGUF Q8_0 row: 72 blocks of [FP16 d | 32 int8]; a value is act(q * d), what an expanded table would hold
-  const uint8_t* row = table + size_t(token[m]) * (size_t(H / 32) * 34);
+  const uint8_t* row = table + size_t(ingine::gpu::ld_mut(token + m)) * (size_t(H / 32) * 34);
   float4 v[PER];
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
@@ -569,7 +569,7 @@ __global__ void __launch_bounds__(BW) embed_q4_kernel(const int64_t* __restrict_
     if (t + k * BW < NV) g[k] = *reinterpret_cast<const float4*>(norm_w + 4 * (t + k * BW));
   pdl_wait();
   pdl_trigger();
-  const int64_t tok = token[m];
+  const int64_t tok = ingine::gpu::ld_mut(token + m);
   if (tok < 0 || tok >= vocab_size) {
     if (t == 0 && oob_flag != nullptr) atomicExch(oob_flag, 1u);
     return;

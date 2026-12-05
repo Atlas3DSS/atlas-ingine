@@ -322,7 +322,12 @@ __global__ void __launch_bounds__(ATT_THREADS) batch_attn_partial_kernel(const A
       const int logical = t0 + key_local;
       bool live = logical < kend;
       int phys_key = logical;
-      if constexpr (SPARSE) {
+      if constexpr (LOCAL) {
+        if (live && logical < WINDOW) {
+          const int cp = ingine::gpu::ld_mut(ctx_pos + logical);
+          live = (cp >= 0 && cp < P && cp >= P - WINDOW);
+        }
+      } else if constexpr (SPARSE) {
         if (t0 < budget_keys) {
           const int kp = page_id >= 0 ? (page_id * ATT_TILE + key_local) : -1;
           live = live && (page_id >= 0) && (kp < P);

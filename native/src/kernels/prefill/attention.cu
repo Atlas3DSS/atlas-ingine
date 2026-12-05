@@ -354,7 +354,7 @@ __global__ void __launch_bounds__(NT, 1) attn_kernel(const AttnParams p) {
   int first = 0, ntiles = 0;
   if constexpr (EXPLICIT) {
     const int total = (p.L + BK - 1) / BK;
-    if (tid < total) s.bounds[tid] = p.bounds[tid];
+    if (tid < total) s.bounds[tid] = ingine::gpu::ld_mut(p.bounds + tid);
     __syncthreads();
     if (tid == 0) {
       int n = 0;
@@ -1383,13 +1383,15 @@ __global__ void ring_gather_kernel(const uint4* __restrict__ k_ring, const uint4
                                    const int64_t* __restrict__ ring_pos, int pos0, int T, uint4* __restrict__ k_rows,
                                    uint4* __restrict__ v_rows, int* __restrict__ kpos, int kpos_rows) {
   const int i = blockIdx.x, slot = (pos0 + i) & (kRelExtent - 1);
-  const int64_t rp = ring_pos[slot];
+  const int64_t rp = ingine::gpu::ld_mut(ring_pos + slot);
   const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-  k_rows[size_t(i) * kRowVecs + threadIdx.x] = rp >= 0 ? k_ring[size_t(slot) * kRowVecs + threadIdx.x] : z;
-  v_rows[size_t(i) * kRowVecs + threadIdx.x] = rp >= 0 ? v_ring[size_t(slot) * kRowVecs + threadIdx.x] : z;
-  if (threadIdx.x == 0) kpos[i] = int(rp);
+  ingine::gpu::st_mut(k_rows + size_t(i) * kRowVecs + threadIdx.x,
+                      rp >= 0 ? ingine::gpu::ld_mut(k_ring + size_t(slot) * kRowVecs + threadIdx.x) : z);
+  ingine::gpu::st_mut(v_rows + size_t(i) * kRowVecs + threadIdx.x,
+                      rp >= 0 ? ingine::gpu::ld_mut(v_ring + size_t(slot) * kRowVecs + threadIdx.x) : z);
+  if (threadIdx.x == 0) ingine::gpu::st_mut(kpos + i, int(rp));
   for (int r = kRelExtent + i * kRowVecs + threadIdx.x; r < kpos_rows; r += gridDim.x * kRowVecs)
-    kpos[r] = r - kRelExtent < T ? pos0 + r - kRelExtent : -1;
+    ingine::gpu::st_mut(kpos + r, r - kRelExtent < T ? pos0 + r - kRelExtent : -1);
 }
 
 __global__ void ring_update_kernel(const uint4* __restrict__ k_rows, const uint4* __restrict__ v_rows, int pos0, int T,
@@ -1397,9 +1399,11 @@ __global__ void ring_update_kernel(const uint4* __restrict__ k_rows, const uint4
   const int n = min(T, kRelExtent);
   const int c = T - n + blockIdx.x;  // chunk row
   const int pos = pos0 + c, slot = pos & (kRelExtent - 1);
-  k_ring[size_t(slot) * kRowVecs + threadIdx.x] = k_rows[size_t(kRelExtent + c) * kRowVecs + threadIdx.x];
-  v_ring[size_t(slot) * kRowVecs + threadIdx.x] = v_rows[size_t(kRelExtent + c) * kRowVecs + threadIdx.x];
-  if (threadIdx.x == 0) ring_pos[slot] = pos;
+  ingine::gpu::st_mut(k_ring + size_t(slot) * kRowVecs + threadIdx.x,
+                      ingine::gpu::ld_mut(k_rows + size_t(kRelExtent + c) * kRowVecs + threadIdx.x));
+  ingine::gpu::st_mut(v_ring + size_t(slot) * kRowVecs + threadIdx.x,
+                      ingine::gpu::ld_mut(v_rows + size_t(kRelExtent + c) * kRowVecs + threadIdx.x));
+  if (threadIdx.x == 0) ingine::gpu::st_mut(ring_pos + slot, int64_t(pos));
 }
 
 __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restrict__ bounds) {
@@ -1408,7 +1412,7 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
 #pragma unroll
   for (int i = 0; i < BK / 32; ++i) {
     const int j = tile * BK + i * 32 + lane;
-    const int kp = j < L ? kpos[j] : -1;
+    const int kp = j < L ? ingine::gpu::ld_mut(kpos + j) : -1;
     if (kp >= 0) {
       lo = min(lo, kp);
       hi = max(hi, kp);
@@ -1421,7 +1425,7 @@ __global__ void bounds_kernel(const int* __restrict__ kpos, int L, int4* __restr
     hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, o));
     valid += __shfl_xor_sync(0xffffffffu, valid, o);
   }
-  if (lane == 0) bounds[tile] = make_int4(lo, hi, valid == BK ? 1 : 0, valid > 0 ? 1 : 0);
+  if (lane == 0) ingine::gpu::st_mut(bounds + tile, make_int4(lo, hi, valid == BK ? 1 : 0, valid > 0 ? 1 : 0));
 }
 
 }  // namespace

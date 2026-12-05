@@ -113,6 +113,91 @@ __global__ void test_e4m3_decode_256_kernel(std::uint16_t* out_f16_port, std::ui
 #endif
 }
 
+struct MutControl {
+  std::int32_t step;
+  float scale;
+  std::int64_t pos;
+  std::uint64_t draws;
+  const float* payload;
+};
+
+__global__ void test_mut_write_widths_kernel(std::uint8_t* u8, std::uint16_t* u16, ingine::ActT* a16,
+                                             std::int32_t* i32, float* f32, std::int64_t* i64, std::uint64_t* u64,
+                                             float2* f2, uint4* u4, const float** ptr_slot, const float* target_ptr) {
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < 8) {
+    ingine::gpu::st_mut(u8 + tid, static_cast<std::uint8_t>(0x21u + tid * 17u));
+    ingine::gpu::st_mut(u16 + tid, static_cast<std::uint16_t>(0x1357u + tid * 0x1111u));
+    ingine::gpu::st_mut(a16 + tid, ingine::act::from_float(static_cast<float>(tid - 3) * 0.5f));
+  }
+  if (tid == 0) {
+    ingine::gpu::st_mut(i32, std::int32_t{-1234567});
+    ingine::gpu::st_mut(f32, 3.25f);
+    ingine::gpu::st_mut(i64, std::int64_t{-0x123456789abcdefLL});
+    ingine::gpu::st_mut(u64, std::uint64_t{0xfedcba9876543210ULL});
+    ingine::gpu::st_mut(f2, make_float2(-1.5f, 7.75f));
+    ingine::gpu::st_mut(u4, make_uint4(0x11223344u, 0x55667788u, 0x99aabbcdu, 0xdeadbeefu));
+    ingine::gpu::st_mut(ptr_slot, target_ptr);
+  }
+}
+
+__global__ void test_mut_read_widths_kernel(const std::uint8_t* u8, const std::uint16_t* u16, const ingine::ActT* a16,
+                                            const std::int32_t* i32, const float* f32, const std::int64_t* i64,
+                                            const std::uint64_t* u64, const float2* f2, const uint4* u4,
+                                            const float* const* ptr_slot, std::uint32_t* out_pass) {
+  const int tid = static_cast<int>(threadIdx.x);
+  bool ok = true;
+  for (int i = 0; i < 8; ++i) {
+    ok = ok && (ingine::gpu::ld_mut(u8 + i) == static_cast<std::uint8_t>(0x21u + i * 17u));
+    ok = ok && (ingine::gpu::ld_mut(u16 + i) == static_cast<std::uint16_t>(0x1357u + i * 0x1111u));
+    ok = ok && (ingine::act::to_float(ingine::gpu::ld_mut(a16 + i)) == static_cast<float>(i - 3) * 0.5f);
+  }
+  ok = ok && (ingine::gpu::ld_mut(i32) == std::int32_t{-1234567});
+  ok = ok && (ingine::gpu::ld_mut(f32) == 3.25f);
+  ok = ok && (ingine::gpu::ld_mut(i64) == std::int64_t{-0x123456789abcdefLL});
+  ok = ok && (ingine::gpu::ld_mut(u64) == std::uint64_t{0xfedcba9876543210ULL});
+  const float2 vf2 = ingine::gpu::ld_mut(f2);
+  ok = ok && (vf2.x == -1.5f && vf2.y == 7.75f);
+  const uint4 vu4 = ingine::gpu::ld_mut(u4);
+  ok = ok && (vu4.x == 0x11223344u && vu4.y == 0x55667788u && vu4.z == 0x99aabbcdu && vu4.w == 0xdeadbeefu);
+  const float* p = ingine::gpu::ld_mut(ptr_slot);
+  ok = ok && (p != nullptr && ingine::gpu::ld_mut(p) == 3.25f);
+  out_pass[tid] = ok ? 1u : 0u;
+}
+
+__global__ void test_mut_graph_step_kernel(MutControl* ctrl, const float* payload_base) {
+  if (threadIdx.x != 0) return;
+  const std::int32_t s = ingine::gpu::ld_mut(&ctrl->step);
+  ingine::gpu::st_mut(&ctrl->pos, static_cast<std::int64_t>(1000 + s * 7));
+  ingine::gpu::st_mut(&ctrl->draws, static_cast<std::uint64_t>(s + 1));
+  ingine::gpu::st_mut(&ctrl->scale, 1.0f + 0.25f * static_cast<float>(s));
+  ingine::gpu::st_mut(&ctrl->payload, payload_base + s);
+  ingine::gpu::st_mut(&ctrl->step, s + 1);
+}
+
+__global__ void test_mut_graph_consume_kernel(const MutControl* ctrl, float* out_vals, std::uint32_t* out_agree) {
+  // All threads load the graph-updated control struct warp-uniformly via ld_mut.
+  const std::int32_t step = ingine::gpu::ld_mut(&ctrl->step);
+  const std::int64_t pos = ingine::gpu::ld_mut(&ctrl->pos);
+  const std::uint64_t draws = ingine::gpu::ld_mut(&ctrl->draws);
+  const float scale = ingine::gpu::ld_mut(&ctrl->scale);
+  const float* ptr = ingine::gpu::ld_mut(&ctrl->payload);
+  const float payload = ingine::gpu::ld_mut(ptr);
+  const std::int32_t idx = step - 1;
+  const bool match = (idx >= 0) && (pos == static_cast<std::int64_t>(1000 + idx * 7)) &&
+                     (draws == static_cast<std::uint64_t>(step));
+  const float val = scale * payload + static_cast<float>(idx);
+  __shared__ unsigned bad;
+  if (threadIdx.x == 0) bad = 0u;
+  __syncthreads();
+  if (!match) atomicAdd(&bad, 1u);
+  __syncthreads();
+  if (threadIdx.x == 0 && idx >= 0) {
+    ingine::gpu::st_mut(out_vals + idx, val);
+    ingine::gpu::st_mut(out_agree + idx, bad == 0u ? 1u : 0u);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -310,6 +395,67 @@ int main() {
     }
   }
 
-  std::printf("PASS core_arch_ops_cuda (device arch_ops + Q4 + warp + bit-exact E4M3FN sweep)\n");
+  // Coherent mutable-buffer ld_mut / st_mut coverage across 1/2/4/8/16-byte + pointer widths and
+  // 64 repeated graph replays updating a warp-uniformly read control struct.
+  {
+    DeviceArray<std::uint8_t> d_u8(8);
+    DeviceArray<std::uint16_t> d_u16(8);
+    DeviceArray<ingine::ActT> d_a16(8);
+    DeviceArray<std::int32_t> d_i32(1);
+    DeviceArray<float> d_f32(1);
+    DeviceArray<std::int64_t> d_i64(1);
+    DeviceArray<std::uint64_t> d_u64(1);
+    DeviceArray<float2> d_f2(1);
+    DeviceArray<uint4> d_u4(1);
+    DeviceArray<const float*> d_ptr(1);
+    DeviceArray<std::uint32_t> d_pass(64);
+    test_mut_write_widths_kernel<<<1, 32>>>(d_u8.get(), d_u16.get(), d_a16.get(), d_i32.get(), d_f32.get(),
+                                            d_i64.get(), d_u64.get(), d_f2.get(), d_u4.get(), d_ptr.get(),
+                                            d_f32.get());
+    test_mut_read_widths_kernel<<<1, 64>>>(d_u8.get(), d_u16.get(), d_a16.get(), d_i32.get(), d_f32.get(),
+                                           d_i64.get(), d_u64.get(), d_f2.get(), d_u4.get(), d_ptr.get(),
+                                           d_pass.get());
+    INGINE_TEST_CUDA(cudaGetLastError());
+    INGINE_TEST_CUDA(cudaDeviceSynchronize());
+    const auto h_pass = d_pass.download();
+    for (int i = 0; i < 64; ++i) INGINE_CHECK(h_pass[i] == 1u);
+
+    constexpr int kIters = 64;
+    std::vector<float> h_payload(kIters);
+    for (int i = 0; i < kIters; ++i) h_payload[i] = 0.5f * static_cast<float>(i + 1);
+    DeviceArray<float> d_payload(h_payload), d_gvals(kIters);
+    DeviceArray<std::uint32_t> d_gagree(kIters);
+    DeviceArray<MutControl> d_ctrl(1);
+    const std::vector<MutControl> init_ctrl = {MutControl{0, 0.f, 0, 0, d_payload.get()}};
+    INGINE_TEST_CUDA(cudaMemcpy(d_ctrl.get(), init_ctrl.data(), sizeof(MutControl), cudaMemcpyHostToDevice));
+
+    cudaStream_t stream = nullptr;
+    INGINE_TEST_CUDA(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    INGINE_TEST_CUDA(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    test_mut_graph_step_kernel<<<1, 1, 0, stream>>>(d_ctrl.get(), d_payload.get());
+    test_mut_graph_consume_kernel<<<1, 64, 0, stream>>>(d_ctrl.get(), d_gvals.get(), d_gagree.get());
+    INGINE_TEST_CUDA(cudaStreamEndCapture(stream, &graph));
+    INGINE_TEST_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+    for (int i = 0; i < kIters; ++i) INGINE_TEST_CUDA(cudaGraphLaunch(exec, stream));
+    INGINE_TEST_CUDA(cudaStreamSynchronize(stream));
+    INGINE_TEST_CUDA(cudaGraphExecDestroy(exec));
+    INGINE_TEST_CUDA(cudaGraphDestroy(graph));
+    INGINE_TEST_CUDA(cudaStreamDestroy(stream));
+
+    const auto h_gvals = d_gvals.download();
+    const auto h_gagree = d_gagree.download();
+    const auto h_ctrl = d_ctrl.download();
+    INGINE_CHECK(h_ctrl[0].step == kIters);
+    INGINE_CHECK(h_ctrl[0].draws == static_cast<std::uint64_t>(kIters));
+    for (int i = 0; i < kIters; ++i) {
+      const float expect = (1.0f + 0.25f * static_cast<float>(i)) * h_payload[i] + static_cast<float>(i);
+      INGINE_CHECK(h_gagree[i] == 1u);
+      INGINE_CHECK(h_gvals[i] == expect);
+    }
+  }
+
+  std::printf("PASS core_arch_ops_cuda (device arch_ops + Q4 + warp + bit-exact E4M3FN sweep + ld_mut/st_mut graph)\n");
   return 0;
 }
