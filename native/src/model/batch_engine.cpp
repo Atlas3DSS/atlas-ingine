@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1326,6 +1327,11 @@ class BatchGenerator final : public Generator {
   bool supports_images() const override { return vision_ != nullptr; }
   int max_batch_size() const override { return options_.max_batch; }
   bool supports_batched_spec() const override { return drafter_ != nullptr; }
+  MtpCutoffStats mtp_cutoff_stats() const override {
+    return MtpCutoffStats{drafter_ != nullptr, options_.mtp_max_concurrency,
+                          mtp_spec_steps_.load(std::memory_order_relaxed),
+                          mtp_cutoff_bypass_steps_.load(std::memory_order_relaxed)};
+  }
   std::string backend_name() const override { return backend_name_; }
   std::string device_arch() const override { return device_arch_; }
   std::optional<std::string> content_sha256() const override { return content_sha256_; }
@@ -1682,6 +1688,9 @@ class BatchGenerator final : public Generator {
     if (drafter_) {
       drafter_->set_slot_seed(s, splitmix64(meta.rng.seed ^ splitmix64(meta.rng.counter++)));
       drafter_->note_tokens_slot(s, std::span<const std::int32_t>(&first_token, 1));
+      meta.draft_synced = true;
+    } else {
+      meta.draft_synced = false;
     }
 
     stats.prompt_tokens = n;
@@ -1704,6 +1713,12 @@ class BatchGenerator final : public Generator {
     if (int(out_tokens.size()) < B) throw std::invalid_argument("step_slots: out_tokens too small");
 
     std::lock_guard<std::mutex> lock(mutex_);
+    step_slots_locked(inputs, out_tokens, /*sync_drafter=*/true);
+  }
+
+  void step_slots_locked(std::span<const BatchSlotStep> inputs, std::span<std::int32_t> out_tokens,
+                         bool sync_drafter) {
+    const int B = int(inputs.size());
     // Pass 1 (read-only): validate every slot, token id, and KV page capacity before mutating any state.
     std::vector<bool> seen(static_cast<std::size_t>(options_.max_batch), false);
     int total_add_pages = 0;
@@ -1740,8 +1755,17 @@ class BatchGenerator final : public Generator {
     int B_cap = B;
     std::vector<int> old_pos(static_cast<std::size_t>(B), 0);
     for (int i = 0; i < B; ++i) old_pos[std::size_t(i)] = pool_.slot_pos_host[inputs[i].slot];
-    if (drafter_) {
-      // Keep drafter taps & position synchronized even when legacy 1-token step_slots() is called!
+    bool do_sync_drafter = sync_drafter && (drafter_ != nullptr);
+    if (do_sync_drafter) {
+      for (int i = 0; i < B; ++i) {
+        if (!slot_meta_[inputs[i].slot].draft_synced) {
+          do_sync_drafter = false;
+          break;
+        }
+      }
+    }
+    if (do_sync_drafter) {
+      // Keep drafter taps & position synchronized when every slot is draft-synced and caller requests sync.
       std::vector<std::int64_t> toks(static_cast<std::size_t>(B), 0);
       std::vector<std::int32_t> sids(static_cast<std::size_t>(B), -1), wlims(static_cast<std::size_t>(B), 1);
       for (int i = 0; i < B; ++i) {
@@ -1757,6 +1781,7 @@ class BatchGenerator final : public Generator {
       decoder_->rollback_verify(B_cap, 1, drafter_->accept_scratch().commit, stream_);
     } else {
       logits = decoder_->run_step(inputs, stream_);
+      for (int i = 0; i < B; ++i) slot_meta_[inputs[i].slot].draft_synced = false;
     }
     last_step_batch_ = B;
     for (int i = 0; i < B; ++i) pool_.slot_pos_host[inputs[i].slot] += 1;
@@ -1784,7 +1809,7 @@ class BatchGenerator final : public Generator {
       }
     }
 
-    if (drafter_) {
+    if (do_sync_drafter) {
       std::vector<kd::BatchSlotCommitMeta> cmetas(static_cast<std::size_t>(B));
       for (int i = 0; i < B; ++i) {
         cmetas[std::size_t(i)] = {inputs[i].slot, old_pos[std::size_t(i)], 1, 0};
@@ -1808,7 +1833,7 @@ class BatchGenerator final : public Generator {
       if (meta.logit_masker) meta.logit_masker->advance(tok);
       if (meta.remaining_emissions > 0) --meta.remaining_emissions;
       out_tokens[i] = tok;
-      if (drafter_) drafter_->note_tokens_slot(inputs[i].slot, std::span<const std::int32_t>(&tok, 1));
+      if (do_sync_drafter) drafter_->note_tokens_slot(inputs[i].slot, std::span<const std::int32_t>(&tok, 1));
       if (trace_cfg.on_step) {
         auto& tr = traces[std::size_t(i)];
         tr.slot = inputs[i].slot;
@@ -1851,6 +1876,32 @@ class BatchGenerator final : public Generator {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    const bool cutoff_allows = should_use_mtp_for_concurrency(B, options_.mtp_max_concurrency);
+    bool any_synced = false;
+    if (cutoff_allows) {
+      for (int b = 0; b < B; ++b) {
+        const int s = inputs[b].slot;
+        if (s >= 0 && s < options_.max_batch && pool_.slot_in_use[s] && slot_meta_[s].draft_synced) {
+          any_synced = true;
+          break;
+        }
+      }
+    }
+    if (!cutoff_allows || !any_synced) {
+      // Zero-overhead plain CUDA-graph 1-token decode: skips drafter forward pass, tap capture, and verify rollback.
+      std::vector<std::int32_t> toks(static_cast<std::size_t>(B), 0);
+      step_slots_locked(inputs, toks, /*sync_drafter=*/false);
+      for (int b = 0; b < B; ++b) {
+        out[b] = BatchSlotResult{};
+        out[b].tokens[0] = toks[std::size_t(b)];
+        out[b].count = 1;
+        out[b].spec_rounds = 0;
+        out[b].spec_accepted = 0;
+      }
+      if (!cutoff_allows) mtp_cutoff_bypass_steps_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+
     const BatchSpecTraceConfig trace_cfg = snapshot_spec_trace_cfg();
 
     // 1. Validate slots, token ids, and guarantee mandatory 1-token progress page for EVERY active slot first.
@@ -1872,13 +1923,19 @@ class BatchGenerator final : public Generator {
         throw std::runtime_error("step_slots_multi: paged KV pool exhausted");
     }
 
-    // 2. Run batched drafter across all B active slots simultaneously.
+    // 2. Run batched drafter across all synced slots simultaneously (unsynced survivors pass slot=-1 no-op).
+    mtp_spec_steps_.fetch_add(1, std::memory_order_relaxed);
     std::vector<BatchDrafter::DraftRequest> dreqs(static_cast<std::size_t>(B));
+    std::vector<bool> slot_synced(static_cast<std::size_t>(B), false);
     std::vector<BatchSpecSlotTrace> traces;
     if (trace_cfg.on_step) traces.resize(static_cast<std::size_t>(B));
     for (int b = 0; b < B; ++b) {
       const int s = inputs[b].slot;
-      dreqs[std::size_t(b)] = {s, inputs[b].token, slot_meta_[s].params.temperature};
+      const bool synced = slot_meta_[s].draft_synced;
+      slot_synced[std::size_t(b)] = synced;
+      dreqs[std::size_t(b)] =
+          synced ? BatchDrafter::DraftRequest{s, inputs[b].token, slot_meta_[s].params.temperature}
+                 : BatchDrafter::DraftRequest{-1, 0, 0.0f};
       if (trace_cfg.on_step) {
         auto& tr = traces[std::size_t(b)];
         tr.slot = s;
@@ -1889,7 +1946,7 @@ class BatchGenerator final : public Generator {
         tr.top_p = slot_meta_[s].params.top_p;
         for (int bi = 0; bi < slot_meta_[s].params.banned.count; ++bi)
           tr.banned.push_back(slot_meta_[s].params.banned.ids[bi]);
-        tr.has_draft = true;
+        tr.has_draft = synced;
         tr.draft_seed = drafter_->slot_seed(s);
         tr.draft_draws = drafter_->slot_draws(s);
         tr.slot_extra_ids = drafter_->slot_extra_ids(s);
@@ -1941,8 +1998,8 @@ class BatchGenerator final : public Generator {
       const SlotMeta& meta = slot_meta_[s];
 
       int lead = 0;
-      if (meta.logit_masker != nullptr) {
-        lead = 0;  // Constrained decoding (#830 JSON/JSON-Schema FSM): 1-token-at-a-time masked sampling.
+      if (!slot_synced[std::size_t(b)] || meta.logit_masker != nullptr) {
+        lead = 0;  // Unsynced survivor from cutoff bypass or constrained decoding (#830): 1-token exact decode.
       } else if (meta.forced_idx < meta.forced.size() && options_.spec_threshold <= 0.f) {
         lead = kd::GAMMA;
       } else {
@@ -2142,7 +2199,10 @@ class BatchGenerator final : public Generator {
     // 8. Commit exact accepted tap rows (including W=1 single-row commits!) into BatchDrafter.
     std::vector<kd::BatchSlotCommitMeta> cmetas(static_cast<std::size_t>(B));
     for (int b = 0; b < B; ++b) {
-      cmetas[std::size_t(b)] = {slot_ids[std::size_t(b)], old_pos[std::size_t(b)], h_commit[std::size_t(b)], 0};
+      cmetas[std::size_t(b)] = slot_synced[std::size_t(b)]
+                                   ? kd::BatchSlotCommitMeta{slot_ids[std::size_t(b)], old_pos[std::size_t(b)],
+                                                             h_commit[std::size_t(b)], 0}
+                                   : kd::BatchSlotCommitMeta{-1, 0, 0, 0};
     }
     drafter_->commit_batch(cmetas, vout.taps, W_batch);
 
@@ -2196,7 +2256,9 @@ class BatchGenerator final : public Generator {
       if (meta.logit_masker) {
         for (int k = 0; k < res.count; ++k) meta.logit_masker->advance(res.tokens[k]);
       }
-      drafter_->note_tokens_slot(s, std::span<const std::int32_t>(res.tokens, std::size_t(res.count)));
+      if (slot_synced[std::size_t(b)]) {
+        drafter_->note_tokens_slot(s, std::span<const std::int32_t>(res.tokens, std::size_t(res.count)));
+      }
     }
     if (trace_cfg.on_step) trace_cfg.on_step(traces);
   }
@@ -2204,7 +2266,10 @@ class BatchGenerator final : public Generator {
   void release_slot(int slot) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (slot >= 0 && slot < int(slot_meta_.size())) slot_meta_[slot].logit_masker.reset();
+    if (slot >= 0 && slot < int(slot_meta_.size())) {
+      slot_meta_[slot].logit_masker.reset();
+      slot_meta_[slot].draft_synced = false;
+    }
     pool_.free_slot(slot);
     if (drafter_ && slot >= 0 && slot < options_.max_batch) drafter_->reset_slot(slot);
   }
@@ -2254,6 +2319,7 @@ class BatchGenerator final : public Generator {
     int max_pos = 0;
     std::shared_ptr<TokenMasker> logit_masker;
     int remaining_emissions = 0;
+    bool draft_synced = false;
   };
 
   const float* apply_slot_mask(const float* row_logits, const std::shared_ptr<TokenMasker>& masker) {
@@ -2477,6 +2543,7 @@ class BatchGenerator final : public Generator {
   }
 
   void init() {
+    if (options_.mtp_max_concurrency < 0) throw std::invalid_argument("--mtp-max-concurrency must be >= 0");
     prefill_chunk_ = std::min(options_.prefill_chunk, options_.max_ctx);
     if (prefill_chunk_ < 1) throw std::invalid_argument("prefill_chunk must be positive");
 
@@ -2749,6 +2816,8 @@ class BatchGenerator final : public Generator {
   std::vector<SlotMeta> slot_meta_;
   bool last_prefill_logits_valid_ = false;
   int last_step_batch_ = 0;
+  std::atomic<std::uint64_t> mtp_spec_steps_{0};
+  std::atomic<std::uint64_t> mtp_cutoff_bypass_steps_{0};
   mutable std::mutex mutex_;
 };
 

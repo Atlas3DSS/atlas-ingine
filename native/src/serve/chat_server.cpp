@@ -577,6 +577,12 @@ Json ChatServer::live_stats() {
   const QsaDecodeStats qs = generator_.qsa_decode_stats();
   if (qs.enabled) out["qsa_stats"] = qsa_decode_stats_json(qs);
   if (supports_ple_overlay_) out["ple_overlay"] = ple_overlay_status_json(generator_.ple_overlay_status());
+  const model::MtpCutoffStats mtp_st = generator_.mtp_cutoff_stats();
+  if (mtp_st.active) {
+    out["mtp_cutoff"] = Json{{"max_concurrency", mtp_st.max_concurrency},
+                             {"spec_steps", mtp_st.spec_steps},
+                             {"cutoff_bypass_steps", mtp_st.cutoff_bypass_steps}};
+  }
   return out;
 }
 
@@ -668,6 +674,12 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     const QsaDecodeStats qs = generator_.qsa_decode_stats();
     if (qs.enabled) health["qsa_stats"] = qsa_decode_stats_json(qs);
     if (supports_ple_overlay_) health["ple_overlay"] = ple_overlay_status_json(generator_.ple_overlay_status());
+    const model::MtpCutoffStats mtp_st = generator_.mtp_cutoff_stats();
+    if (mtp_st.active) {
+      health["mtp_cutoff"] = Json{{"max_concurrency", mtp_st.max_concurrency},
+                                  {"spec_steps", mtp_st.spec_steps},
+                                  {"cutoff_bypass_steps", mtp_st.cutoff_bypass_steps}};
+    }
     send_json(res, 200, health);
   } else if (path == "/stats") {
     send_json(res, 200, live_stats());

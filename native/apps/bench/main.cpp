@@ -196,6 +196,7 @@ int main(int argc, char** argv) {
   int kv_vram_mb = 0, kv_ram_mb = 12288, kv_ckpt_every = 0;
   bool dense_fp8 = false, kv_fp8 = false, kv_fp4v = false, kv_q4 = false, kv_paged = false, spec = false, vision = false, atlas_6g = false,
        loop_bf16 = false, ignore_eos = false, staggered = false, no_prefix_cache = false, strict_dense = false;
+  int mtp_max_concurrency = ingine::model::kDefaultMtpMaxConcurrency;
   double spec_threshold = 0.8, temperature = 0.0, loopcd_omega = -1.0;
 
   ingine::serve::ArgParser ap("ingine-bench",
@@ -279,6 +280,9 @@ int main(int argc, char** argv) {
             &expert_warm_domain, {"cm", "prose", "all", "orth_cm", "orth_prose"});
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
+  ap.option("--mtp-max-concurrency", "N",
+            "auto-disable batched speculative/MTP decoding when active concurrency exceeds N (default 3; 0 = always on)",
+            &mtp_max_concurrency);
   ap.option("--park-mb", "", "VRAM cap (MiB) for Tier-0 parked checkpoints (-1 = auto, 0 = off)", &park_mb);
   ap.option("--park-host-mb", "", "pinned host RAM cap (MiB) for Tier-1 parked checkpoints (default 0 = off)",
             &park_host_mb);
@@ -424,11 +428,15 @@ int main(int argc, char** argv) {
     if (ap.given("--draft-thermal-budget") && draft_thermal_budget < 0) {
       throw std::invalid_argument("--draft-thermal-budget must be >= 0");
     }
+    if (mtp_max_concurrency < 0) {
+      throw std::invalid_argument("--mtp-max-concurrency must be >= 0");
+    }
     options.spec = spec;
     options.dflash2_dir = dflash2_dir;
     options.draft_thermal_budget = ap.given("--draft-thermal-budget") ? draft_thermal_budget : -1;
     options.draft_thermal_rope = ap.given("--draft-thermal-rope") ? draft_thermal_rope : std::string{};
     options.spec_threshold = float(spec_threshold);
+    options.mtp_max_concurrency = mtp_max_concurrency;
     options.park_mb = park_mb;
     options.park_host_mb = park_host_mb;
     options.prefix_cache = !no_prefix_cache;
@@ -525,6 +533,7 @@ int main(int argc, char** argv) {
       report["max_batch"] = gen->max_batch_size();
       report["spec"] = spec;
       report["batched_spec"] = gen->supports_batched_spec();
+      report["mtp_max_concurrency"] = mtp_max_concurrency;
       report["prefix_cache"] = !no_prefix_cache;
       report["tokens_per_req"] = tokens;
       report["ignore_eos"] = ignore_eos;

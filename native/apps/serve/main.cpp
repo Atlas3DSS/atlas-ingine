@@ -4,6 +4,7 @@
 #include "engine/fake_generator.h"
 #include "engine/log.h"
 #include "image/image.h"
+#include "ingine/batch_spec_plan.h"
 #include "ingine/generator.h"
 #include "ingine/model_backend.h"
 #include "ingine/persona.h"
@@ -151,6 +152,7 @@ int main(int argc, char** argv) {
   int auto_scale_connect_timeout_ms = 2500, auto_scale_read_timeout_ms = 60000;
   int auto_scale_desktop_ctx = 2048, auto_scale_home_ctx = 8192, auto_scale_dc_ctx = 32768;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
+  int mtp_max_concurrency = ingine::model::kDefaultMtpMaxConcurrency;
   double spec_threshold = 0.8, fake_delay = 0.02, loopcd_omega = -1.0;
   // sampling defaults; negative: from generation_config.json
   double temperature = -1, top_p = -1;
@@ -303,6 +305,9 @@ int main(int argc, char** argv) {
             &expert_warm_domain, {"cm", "prose", "all", "orth_cm", "orth_prose"});
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
+  ap.option("--mtp-max-concurrency", "N",
+            "auto-disable batched speculative/MTP decoding when active concurrency exceeds N (default 3; 0 = always on)",
+            &mtp_max_concurrency);
   ap.option("--park-mb", "",
             "device memory (MiB) for conversations displaced by another one, released when memory runs short, "
             "0 = off (default: min(3072, free memory after start-up - 4096))",
@@ -486,6 +491,10 @@ int main(int argc, char** argv) {
   ap.option("--auto-scale-dc-ctx", "", "prompt token threshold to escalate to dc (default 32768)",
             &auto_scale_dc_ctx);
   ap.parse(argc, argv);
+  if (mtp_max_concurrency < 0) {
+    std::fprintf(stderr, "ingine-serve: error: --mtp-max-concurrency must be >= 0\n");
+    return 2;
+  }
   if (!dflash2_dir.empty()) spec = true;
   if (!dflash2_dir.empty() && max_batch > 1) {
     std::cerr << "ingine-serve: error: --dflash2-dir currently requires --max-batch 1 (batched speculation uses DSpark BatchDrafter)\n";
@@ -1134,11 +1143,15 @@ int main(int argc, char** argv) {
       if (ap.given("--draft-thermal-budget") && draft_thermal_budget < 0) {
         throw std::invalid_argument("--draft-thermal-budget must be >= 0");
       }
+      if (mtp_max_concurrency < 0) {
+        throw std::invalid_argument("--mtp-max-concurrency must be >= 0");
+      }
       options.spec = spec;
       options.dflash2_dir = dflash2_dir;
       options.draft_thermal_budget = ap.given("--draft-thermal-budget") ? draft_thermal_budget : -1;
       options.draft_thermal_rope = ap.given("--draft-thermal-rope") ? draft_thermal_rope : std::string{};
       options.spec_threshold = float(spec_threshold);
+      options.mtp_max_concurrency = mtp_max_concurrency;
       options.park_mb = park_mb;
       options.park_host_mb = park_host_mb;
       options.prefix_cache = !no_prefix_cache;

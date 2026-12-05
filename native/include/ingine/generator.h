@@ -281,6 +281,9 @@ struct RuntimeOptions {
   std::string draft_thermal_rope;
   KvCacheMode kv_cache_mode = KvCacheMode::PerPass;
   float spec_threshold = 0.8f;
+  // Auto-disable batched speculative/MTP decoding when live concurrency exceeds this threshold.
+  // Default 3; 0 disables the cutoff (legacy always-on behavior).
+  int mtp_max_concurrency = 3;
   // Conversation parking: device memory (MiB) for the checkpoints of conversations displaced by another
   // one, least recently used evicted, all released when a device allocation fails; 0 disables; negative:
   // min(3072, free memory after start-up - 4096), at least 0.
@@ -519,6 +522,14 @@ struct BatchSlotStep {
   int max_tokens = 0;
 };
 
+// Runtime telemetry for the --mtp-max-concurrency automatic batched speculation cutoff.
+struct MtpCutoffStats {
+  bool active = false;                    // true when batched speculative/MTP decoding is enabled
+  int max_concurrency = 0;                // configured cutoff (0 = always on / cutoff disabled)
+  std::uint64_t spec_steps = 0;           // batched decode steps executed with draft+verify
+  std::uint64_t cutoff_bypass_steps = 0;  // batched decode steps bypassed to plain 1-token decode (B > cutoff)
+};
+
 // Output of one batched speculative (or plain 1-token) decode step for one slot.
 struct BatchSlotResult {
   static constexpr int kMaxTokens = 8;
@@ -656,6 +667,8 @@ class Generator {
   }
   // True when batched multi-token speculative decoding (step_slots_multi) is active.
   virtual bool supports_batched_spec() const { return false; }
+  // Current --mtp-max-concurrency cutoff configuration and step counters (active=false when batched spec is off).
+  virtual MtpCutoffStats mtp_cutoff_stats() const { return {}; }
   // Runs one batched speculative (or plain 1-token) step across `inputs`, emitting 1..8 tokens per slot.
   // Default wraps step_slots() so non-spec generators and CPU fakes require zero changes.
   virtual void step_slots_multi(std::span<const BatchSlotStep> inputs, std::span<BatchSlotResult> out) {

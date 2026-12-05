@@ -988,7 +988,7 @@ Environment overrides (`~/.config/ingine/env` or shell environment):
 | `INGINE_ABLATION` | `$INGINE_MODEL_DIR/inkling-2-mini-abliterated.safetensors` | optional abliteration file; empty serves the original model (`inkling-2-mini`) |
 | `INGINE_CTX` | 262144 | context length (`65536` recommended on 24 GB GPUs with native weights) |
 | `HOST`, `PORT` | 127.0.0.1, 8003 | bind address and port |
-| `INGINE_EXTRA_ARGS` | empty | further server arguments (e.g. `--no-vision`, `--park-mb 0`, `--temperature`, `--top-p`, `--top-k`, `--spec-threshold 0.8`) |
+| `INGINE_EXTRA_ARGS` | empty | further server arguments (e.g. `--no-vision`, `--park-mb 0`, `--temperature`, `--top-p`, `--top-k`, `--spec-threshold 0.8`, `--mtp-max-concurrency 3` [default `3`; auto-disables batched MTP/spec above `N` active slots, `0` = always on]) |
 | `INGINE_START_TIMEOUT` | 300 | seconds `ingine start` waits for `/health` |
 
 ## OpenAI-compatible API

@@ -46,6 +46,19 @@ inline int pages_needed_for_tokens(int total_tokens, int page_size) {
   return (total_tokens + page_size - 1) / page_size;
 }
 
+// Default active-slot cutoff for --mtp-max-concurrency: batched speculative/MTP decoding
+// accelerates low-concurrency traffic (C=1..3) and flips to compute/bandwidth saturation at C>=4.
+inline constexpr int kDefaultMtpMaxConcurrency = 3;
+
+// Returns true when batched speculative/MTP decoding should run for a step of `active_concurrency`
+// live slots under the configured `--mtp-max-concurrency` cutoff.
+// Policy: cutoff == 0 disables the cutoff (always on); cutoff > 0 runs MTP iff 1 <= active_concurrency <= cutoff.
+inline bool should_use_mtp_for_concurrency(int active_concurrency, int mtp_max_concurrency) noexcept {
+  if (active_concurrency <= 0) return false;
+  if (mtp_max_concurrency <= 0) return true;
+  return active_concurrency <= mtp_max_concurrency;
+}
+
 // Fail-closed VRAM lease check: std::nullopt means unbounded; a present value (including 0!) is a hard ceiling.
 struct VramLeaseCheck {
   bool ok = true;
