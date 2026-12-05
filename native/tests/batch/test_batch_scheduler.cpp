@@ -1491,6 +1491,187 @@ void test_chunked_prefill_midflight_cancel_and_slot_cap() {
   }
 }
 
+void test_mtp_concurrency_cutoff_policy_and_scheduler() {
+  using ingine::model::kDefaultMtpMaxConcurrency;
+  using ingine::model::should_use_mtp_for_concurrency;
+
+  // 1. Pure policy checks: default cutoff = 3, 0 = always on (cutoff disabled), 1 = B=1 only.
+  CHECK(kDefaultMtpMaxConcurrency == 3);
+  CHECK(!should_use_mtp_for_concurrency(0, 3));
+  CHECK(should_use_mtp_for_concurrency(1, 3));
+  CHECK(should_use_mtp_for_concurrency(2, 3));
+  CHECK(should_use_mtp_for_concurrency(3, 3));
+  CHECK(!should_use_mtp_for_concurrency(4, 3));
+  CHECK(!should_use_mtp_for_concurrency(8, 3));
+  CHECK(!should_use_mtp_for_concurrency(64, 3));
+
+  CHECK(!should_use_mtp_for_concurrency(0, 0));
+  CHECK(should_use_mtp_for_concurrency(1, 0));
+  CHECK(should_use_mtp_for_concurrency(4, 0));
+  CHECK(should_use_mtp_for_concurrency(8, 0));
+  CHECK(should_use_mtp_for_concurrency(64, 0));
+
+  CHECK(should_use_mtp_for_concurrency(1, 1));
+  CHECK(!should_use_mtp_for_concurrency(2, 1));
+
+  // 2. End-to-end Scheduler test with cutoff-aware batched spec generator (default cutoff=3 vs disabled cutoff=0).
+  class CutoffAwareFakeSpecGenerator final : public ingine::model::Generator {
+   public:
+    CutoffAwareFakeSpecGenerator(int max_batch, int mtp_cutoff)
+        : max_batch_(max_batch), mtp_cutoff_(mtp_cutoff), slots_(std::size_t(max_batch)) {}
+
+    std::string model_id() const override { return "fake-mtp-cutoff"; }
+    int max_model_len() const override { return 4096; }
+    int max_batch_size() const override { return max_batch_; }
+    bool supports_batched_spec() const override { return true; }
+    ingine::model::MtpCutoffStats mtp_cutoff_stats() const override {
+      return {true, mtp_cutoff_, spec_steps_.load(std::memory_order_relaxed),
+              bypass_steps_.load(std::memory_order_relaxed)};
+    }
+    bool can_admit_slot(int, int) const override {
+      std::lock_guard lock(mu_);
+      return active_now_ < max_batch_;
+    }
+
+    int start_slot(const Prompt& prompt, int, const Sampling&, int32_t& first_token, GenerateStats& stats) override {
+      std::lock_guard lock(mu_);
+      for (int i = 0; i < max_batch_; ++i) {
+        if (!slots_[std::size_t(i)].used) {
+          slots_[std::size_t(i)] = {true, prompt.ids[0] * 1000, 1, true};
+          first_token = prompt.ids[0] * 1000;
+          stats.prompt_tokens = int(prompt.ids.size());
+          ++active_now_;
+          return i;
+        }
+      }
+      return -1;
+    }
+
+    void step_slots_multi(std::span<const BatchSlotStep> inputs,
+                          std::span<ingine::model::BatchSlotResult> out) override {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      std::lock_guard lock(mu_);
+      const int B = int(inputs.size());
+      const bool use_mtp = should_use_mtp_for_concurrency(B, mtp_cutoff_);
+      bool any_synced = false;
+      if (use_mtp) {
+        for (int i = 0; i < B; ++i) {
+          if (slots_[std::size_t(inputs[i].slot)].draft_synced) any_synced = true;
+        }
+      }
+      if (!use_mtp || !any_synced) {
+        if (!use_mtp) bypass_steps_.fetch_add(1, std::memory_order_relaxed);
+        for (int i = 0; i < B; ++i) {
+          auto& s = slots_[std::size_t(inputs[i].slot)];
+          s.draft_synced = false;
+          ingine::model::BatchSlotResult r{};
+          r.count = 1;
+          r.tokens[0] = s.base + s.step++;
+          out[i] = r;
+        }
+        return;
+      }
+      spec_steps_.fetch_add(1, std::memory_order_relaxed);
+      for (int i = 0; i < B; ++i) {
+        auto& s = slots_[std::size_t(inputs[i].slot)];
+        ingine::model::BatchSlotResult r{};
+        const int emit = s.draft_synced ? 3 : 1;
+        r.count = emit;
+        r.spec_rounds = s.draft_synced ? 1 : 0;
+        r.spec_accepted = emit - 1;
+        for (int k = 0; k < emit; ++k) r.tokens[k] = s.base + s.step++;
+        out[i] = r;
+      }
+    }
+
+    void release_slot(int slot) override {
+      std::lock_guard lock(mu_);
+      if (slots_[std::size_t(slot)].used) {
+        slots_[std::size_t(slot)] = Slot{};
+        --active_now_;
+      }
+    }
+
+    GenerateStats generate(std::span<const int32_t>, int, const Sampling&, std::span<const int32_t>,
+                           const std::function<bool(std::span<const int32_t>)>&) override {
+      throw std::logic_error("unexpected generate");
+    }
+
+   private:
+    struct Slot {
+      bool used = false;
+      int32_t base = 0;
+      int32_t step = 0;
+      bool draft_synced = false;
+    };
+    int max_batch_;
+    int mtp_cutoff_;
+    mutable std::mutex mu_;
+    std::vector<Slot> slots_;
+    int active_now_ = 0;
+    std::atomic<std::uint64_t> spec_steps_{0};
+    std::atomic<std::uint64_t> bypass_steps_{0};
+  };
+
+  auto collect_all = [](const std::shared_ptr<Job>& j) {
+    std::vector<int32_t> out;
+    for (;;) {
+      auto b = j->take(std::chrono::seconds(5));
+      CHECK(!b.failure.has_value());
+      out.insert(out.end(), b.tokens.begin(), b.tokens.end());
+      if (b.end) break;
+    }
+    return out;
+  };
+
+  // Case A: default cutoff=3 -> C=1 uses spec, C=4 auto-bypasses to plain 1-token decode, tokens stay identical.
+  {
+    CutoffAwareFakeSpecGenerator gen(/*max_batch=*/8, /*mtp_cutoff=*/3);
+    Scheduler sched(gen, /*stop_ids=*/{}, /*max_queue=*/16);
+    auto j1 = std::make_shared<Job>(std::vector<int32_t>{1}, 9, Sampling{});
+    CHECK(sched.submit(j1));
+    const auto out1 = collect_all(j1);
+    CHECK(out1 == (std::vector<int32_t>{1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008}));
+    const auto st1 = gen.mtp_cutoff_stats();
+    CHECK(st1.active && st1.max_concurrency == 3 && st1.spec_steps > 0 && st1.cutoff_bypass_steps == 0);
+
+    std::vector<std::shared_ptr<Job>> jobs;
+    for (int i = 0; i < 4; ++i) {
+      auto j = std::make_shared<Job>(std::vector<int32_t>{10 + i}, 12, Sampling{});
+      CHECK(sched.submit(j));
+      jobs.push_back(std::move(j));
+    }
+    for (int i = 0; i < 4; ++i) {
+      const auto out = collect_all(jobs[std::size_t(i)]);
+      CHECK(out.size() == 12);
+      for (int k = 0; k < 12; ++k) CHECK(out[std::size_t(k)] == (10 + i) * 1000 + k);
+    }
+    const auto st4 = gen.mtp_cutoff_stats();
+    CHECK(st4.cutoff_bypass_steps > 0);
+    sched.close();
+  }
+
+  // Case B: cutoff=0 -> legacy always-on behavior preserved at C=4 (zero cutoff bypasses).
+  {
+    CutoffAwareFakeSpecGenerator gen(/*max_batch=*/8, /*mtp_cutoff=*/0);
+    Scheduler sched(gen, /*stop_ids=*/{}, /*max_queue=*/16);
+    std::vector<std::shared_ptr<Job>> jobs;
+    for (int i = 0; i < 4; ++i) {
+      auto j = std::make_shared<Job>(std::vector<int32_t>{20 + i}, 12, Sampling{});
+      CHECK(sched.submit(j));
+      jobs.push_back(std::move(j));
+    }
+    for (int i = 0; i < 4; ++i) {
+      const auto out = collect_all(jobs[std::size_t(i)]);
+      CHECK(out.size() == 12);
+      for (int k = 0; k < 12; ++k) CHECK(out[std::size_t(k)] == (20 + i) * 1000 + k);
+    }
+    const auto st0 = gen.mtp_cutoff_stats();
+    CHECK(st0.active && st0.max_concurrency == 0 && st0.spec_steps > 0 && st0.cutoff_bypass_steps == 0);
+    sched.close();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1508,6 +1689,7 @@ int main() {
   test_thermal_options_and_env_override();
   test_chunked_prefill_srpt_interleave_and_cancel();
   test_chunked_prefill_midflight_cancel_and_slot_cap();
+  test_mtp_concurrency_cutoff_policy_and_scheduler();
   std::printf(g_failures ? "FAILED (%d checks)\n" : "batch_scheduler ok\n", g_failures);
   return g_failures ? 1 : 0;
 }
