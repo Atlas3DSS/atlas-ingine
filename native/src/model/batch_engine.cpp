@@ -480,7 +480,8 @@ class BatchDecoder {
     geom.num_visits = std::size_t(NUM_VISITS);
     geom.num_sliding_visits = std::size_t(NUM_SLIDING_VISITS);
     geom.act_bytes = sizeof(ActT);
-    return estimate_batch_decoder_bytes(max_batch, W, dense_fp8, spec_enabled, attn_ws, geom);
+    return estimate_batch_decoder_bytes(max_batch, W, dense_fp8, spec_enabled, attn_ws, geom) +
+           dense::message_gates_workspace_bytes();
   }
 
   BatchDecoder(const Weights& w, const Ablation& abl, BatchStatePool& pool, int max_batch, int max_verify_width = 1,
@@ -543,6 +544,8 @@ class BatchDecoder {
                                                      bk::attn_verify_workspace_bytes(max_batch_, max_verify_width_))
                                           : bk::attn_workspace_bytes(max_batch_));
     attn_ws_.fill(0);
+    gates_ws_ = DeviceBuffer(dense::message_gates_workspace_bytes());
+    gates_ws_.fill(0);
 
     if (spec_enabled_) {
       taps_ = bf16(M * NUM_TAPS * H);
@@ -628,7 +631,7 @@ class BatchDecoder {
       ht[i] = inputs[i].token;
       hs[i] = inputs[i].slot;
     }
-    const int tok_copy = (B_cap < 8 && max_rows_ >= 8) ? 8 : B_cap;
+    const int tok_copy = ((spec_enabled_ || B_cap > 1) && B_cap < 8 && max_rows_ >= 8) ? 8 : B_cap;
     for (int i = B_active; i < B_cap; ++i) {
       ht[i] = 0;
       hs[i] = -1;
@@ -793,6 +796,11 @@ class BatchDecoder {
     const std::size_t slab = std::size_t(M) * H;
     const bool use_gemv = (M <= 8);
     const bool save_hist = (verify_mode && W > 1);
+    // Non-speculative B=1 continuous batching uses the native single-stream fast path
+    // (unpadded M=1 GEMV/embed, fused cluster message_gates, and parallel 16-split attention);
+    // speculative batching preserves B/W-invariant kernels across B=1..max_batch and W=1..8.
+    const bool fast_m1 = (!spec_enabled_ && !verify_mode && M == 1);
+    const bool b1_fast_gates = (!spec_enabled_ && B == 1 && M <= 8);
 
     if (save_hist) {
       bk::batched_verify_save(state_ptrs(), bk_buf_, slot_ids_dev_, slot_w_limit_dev_, B, W, stream);
@@ -803,10 +811,10 @@ class BatchDecoder {
     const float* mlp_dirs = f32p(abl.mlp_dirs);
     const float* mlp_w = f32p(abl.mlp_w);
 
-    auto run_mix = [&](const std::vector<const float*>& blocks, const float* base, const float* write,
-                       const float* abl_r, const float* abl_w, float* partial_out, const float* queries, int Q,
-                       const float* norm_w, ActT* out_bf16, float* out_f32, ActT* tap_new_bf16 = nullptr,
-                       ActT* tap_out_copy = nullptr) {
+    auto make_mix = [&](const std::vector<const float*>& blocks, const float* base, const float* write,
+                        const float* abl_r, const float* abl_w, float* partial_out, const float* queries, int Q,
+                        const float* norm_w, ActT* out_bf16, float* out_f32, ActT* tap_new_bf16 = nullptr,
+                        ActT* tap_out_copy = nullptr) {
       dense::MixParams p;
       p.blocks = blocks.empty() ? nullptr : block_table(blocks);
       p.nblocks = int(blocks.size());
@@ -830,7 +838,16 @@ class BatchDecoder {
         p.out_copy_stride = std::int64_t(NUM_TAPS) * H;
       }
       p.M = M;
-      dense::mix(p, false, stream);
+      return p;
+    };
+
+    auto run_mix = [&](const std::vector<const float*>& blocks, const float* base, const float* write,
+                       const float* abl_r, const float* abl_w, float* partial_out, const float* queries, int Q,
+                       const float* norm_w, ActT* out_bf16, float* out_f32, ActT* tap_new_bf16 = nullptr,
+                       ActT* tap_out_copy = nullptr) {
+      dense::mix(make_mix(blocks, base, write, abl_r, abl_w, partial_out, queries, Q, norm_w, out_bf16, out_f32,
+                          tap_new_bf16, tap_out_copy),
+                 false, stream);
     };
 
     auto next_gemv_chunk = [](int rem) -> int {
@@ -839,8 +856,8 @@ class BatchDecoder {
       return 8;
     };
 
-    // Keep embed RMSNorm on fixed BW=64 (M >= 8) whenever buffer capacity permits so M=1..7 matches M>=8 bit-for-bit.
-    const int M_embed = (M < 8 && max_rows_ >= 8) ? 8 : M;
+    // Keep embed RMSNorm on fixed BW=64 (M >= 8) for batched/verify rows; plain M=1 avoids 8-row padding.
+    const int M_embed = (!fast_m1 && M < 8 && max_rows_ >= 8) ? 8 : M;
     if (w.embed_q8()) {
       dense::embed_q8(tokens_dev_, M_embed, w.embed.data, f32p(w.embed_norm), B0_, false, stream);
     } else if (w.embed_q4()) {
@@ -881,12 +898,13 @@ class BatchDecoder {
       const int pv = prev_v >= 0 ? prev_v : 0;
       const float* r_prev = mlp_dirs + std::size_t(pv) * H;
       const float* w_prev = mlp_w + 4 * std::size_t(pv);
+      dense::MixParams msg_mix;
       if (msgs) {
         const int i = l - LOOP_START;
         const float* src_base = i == 0 ? part_ : E_[p - 1];
         const float* src_write = i == 0 ? y2_ : nullptr;
-        run_mix({B2_[p - 1]}, src_base, src_write, r_prev, w_prev, i == 0 ? E_[p - 1] : nullptr,
-                f32p(w.message_queries) + std::size_t(i) * 4 * H, 4, nullptr, nullptr, msgs_);
+        msg_mix = make_mix({B2_[p - 1]}, src_base, src_write, r_prev, w_prev, i == 0 ? E_[p - 1] : nullptr,
+                           f32p(w.message_queries) + std::size_t(i) * 4 * H, 4, nullptr, nullptr, msgs_);
         if (i == 0) write = nullptr;
       }
 
@@ -900,22 +918,30 @@ class BatchDecoder {
       const int nq = layer.attn_query.data ? layer.attn_query.ne[1] : 1;
       float* partial_out = hid != base ? hid : nullptr;
       if (msgs) {
-        run_mix(blocks, base, write, r_prev, w_prev, partial_out, queries, nq, nullptr, nullptr, mixf_, tap_dst);
-        bk::batched_message_gates(mixf_, !layer.full, msgs_, 3, M, bf16p(layer.qkv_gate_down),
-                                  bf16p(layer.qkv_gate_forget16), bf16p(layer.qkv_gate_gain16), f32p(layer.attn_norm3),
-                                  gin_, g16_, gate_ss_, xin_, stream);
+        dense::MixParams ap = make_mix(blocks, base, write, r_prev, w_prev, partial_out, queries, nq, nullptr, nullptr,
+                                       mixf_, tap_dst);
+        dense::mix_pair(ap, msg_mix, false, stream);
+        if (b1_fast_gates) {
+          dense::message_gates(mixf_, !layer.full, msgs_, 3, M, bf16p(layer.qkv_gate_down),
+                               layer.qkv_gate_forget16.data, layer.qkv_gate_gain16.data, false, f32p(layer.attn_norm3),
+                               xin_, nullptr, false, stream, gates_ws_.p, gates_ws_.bytes);
+        } else {
+          bk::batched_message_gates(mixf_, !layer.full, msgs_, 3, M, bf16p(layer.qkv_gate_down),
+                                    bf16p(layer.qkv_gate_forget16), bf16p(layer.qkv_gate_gain16),
+                                    f32p(layer.attn_norm3), gin_, g16_, gate_ss_, xin_, stream);
+        }
       } else {
         run_mix(blocks, base, write, r_prev, w_prev, partial_out, l > 0 ? queries : nullptr, l > 0 ? nq : 1,
                 f32p(layer.attn_norm_mix), xin_, nullptr, tap_dst);
       }
 
       // ---- Attention projections over M = B * W rows
-      // Always use chunked dense::proj on gemv_mma_kernel (chunks in {2..8}, padding M=1 -> 2 when max_rows_ >= 2)
-      // so wproj is 0-ULP M-invariant across all M = 1..96 and cannot trigger cuBLASLt or M=1/M>=2 MoE router flips.
+      // Plain M=1 decode calls the native M=1 GEMV kernel directly (avoiding M=1->2 padding memcpy/memset overhead);
+      // multi-row and verify paths stay on chunked gemv_mma_kernel (chunks in {2..8}) for M-invariance.
       const int R = proj_rows(layer.full);
       const bool single = !layer.full && !msgs;
       const DeviceBuffer& seg = layer.full ? full_segments_ : segments_[single ? 0 : 1];
-      if (M == 1 && max_rows_ >= 2) {
+      if (!fast_m1 && M == 1 && max_rows_ >= 2) {
         const ActT* xptr = xin_;
         if (!single) {
           for (int g = 0; g < 3; ++g) {
@@ -995,6 +1021,7 @@ class BatchDecoder {
           a.window = WINDOW;
           a.log_scaling = false;
         }
+        a.bw_invariant_single_split = (spec_enabled_ || B > 1);
         bk::batched_attn_decode(a, stream);
       } else {
         bk::BatchedVerifyAttnArgs va;
@@ -1048,10 +1075,9 @@ class BatchDecoder {
       }
 
       // ---- Output projection + per-slot post-attention 4-tap conv
-      // Always use chunked dense::gemv on gemv_mma_kernel (padding M=1 -> 2 when max_rows_ >= 2) so wo is 0-ULP M-invariant.
       float* conv_attn_v = static_cast<float*>(pool_.conv_attn.p) + std::size_t(v) * (CONV_K - 1) * H;
       float* hist_attn_v = save_hist ? (hist_attn_ + std::size_t(v) * hist_h_visit_stride_) : nullptr;
-      if (M == 1 && max_rows_ >= 2) {
+      if (!fast_m1 && M == 1 && max_rows_ >= 2) {
         CUDA_CHECK(cudaMemsetAsync(attn_out_ + HEADS * HEAD_DIM, 0, std::size_t(HEADS * HEAD_DIM) * sizeof(ActT), stream));
         dense::gemv(attn_out_, 2, HEADS * HEAD_DIM, matrix(layer.wo), wo_fp32_, false, stream);
       } else {
@@ -1078,9 +1104,15 @@ class BatchDecoder {
       if (msgs) {
         run_mix(mlp_blocks, mbase, y_, attn_dirs + std::size_t(v) * H, attn_w + 4 * std::size_t(v), part_,
                 f32p(layer.mlp_query), 1, nullptr, nullptr, mixm_);
-        bk::batched_message_gates(mixm_, false, msgs_ + 3 * slab, 1, M, bf16p(layer.mlp1_gate_down),
-                                  bf16p(layer.mlp1_gate_forget16), bf16p(layer.mlp1_gate_gain16), f32p(layer.mlp_norm1),
-                                  gin_, g16_, gate_ss_, xm_, stream);
+        if (b1_fast_gates) {
+          dense::message_gates(mixm_, false, msgs_ + 3 * slab, 1, M, bf16p(layer.mlp1_gate_down),
+                               layer.mlp1_gate_forget16.data, layer.mlp1_gate_gain16.data, false,
+                               f32p(layer.mlp_norm1), xm_, nullptr, false, stream, gates_ws_.p, gates_ws_.bytes);
+        } else {
+          bk::batched_message_gates(mixm_, false, msgs_ + 3 * slab, 1, M, bf16p(layer.mlp1_gate_down),
+                                    bf16p(layer.mlp1_gate_forget16), bf16p(layer.mlp1_gate_gain16),
+                                    f32p(layer.mlp_norm1), gin_, g16_, gate_ss_, xm_, stream);
+        }
       } else {
         run_mix(mlp_blocks, mbase, y_, attn_dirs + std::size_t(v) * H, attn_w + 4 * std::size_t(v), part_,
                 f32p(layer.mlp_query), 1, f32p(layer.mlp_norm1), xm_, nullptr);
@@ -1131,7 +1163,7 @@ class BatchDecoder {
             nullptr, final_tap);
     const bool head_gemv = use_gemv || (w.unembed.fp8() && M <= 32) || w.unembed.blocked();
     if (head_gemv) {
-      if (M == 1 && max_rows_ >= 2) {
+      if (!fast_m1 && M == 1 && max_rows_ >= 2) {
         CUDA_CHECK(cudaMemsetAsync(xf_ + H, 0, std::size_t(H) * sizeof(ActT), stream));
         dense::head(xf_, 2, matrix(w.unembed), logits_, false, stream);
       } else {
@@ -1184,6 +1216,7 @@ class BatchDecoder {
   std::array<DeviceBuffer, 2> segments_;
   DeviceBuffer full_segments_;
   DeviceBuffer attn_ws_;
+  DeviceBuffer gates_ws_;
   std::map<int, cudaGraphExec_t> graphs_;
   std::map<std::pair<int, int>, cudaGraphExec_t> verify_graphs_;
   PinnedHostBuffer tokens_host_, slots_host_, wlim_host_;

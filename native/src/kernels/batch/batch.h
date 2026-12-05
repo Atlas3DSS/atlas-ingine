@@ -64,6 +64,10 @@ struct BatchedAttnArgs {
   std::size_t ring_visit_offset = 0;  // ActT elements offset for sliding visit `ri` (ri * 1024 * 1024)
   float* thermal_heat = nullptr;
   int thermal_max_pages = 0;
+  // When true (default), keys <= kSingleSplitMaxKeys (1024) run on rank 0 only so split counts
+  // across varying B produce 0-ULP bit-identical reductions. Set false for non-speculative B=1
+  // single-stream decode so all 16 splits scan the sliding window in parallel.
+  bool bw_invariant_single_split = true;
 };
 
 struct AttnWorkspaceLayout {
