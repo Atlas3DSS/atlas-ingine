@@ -858,14 +858,13 @@ void test_padded_lm_head_vocab_tombstone_masking_in_verify() {
   // Padded LM-head regression (e.g. Qwen3.8-27B tokenizer=248077 < config.vocab_size=248320):
   // verify_ngram_drafts MUST enforce DualPolarityTokenMasker when masker.vocab_size() < flat_logits vocab_size
   // AND mask out-of-tokenizer padded slots [masker_vocab, padded_vocab).
-  auto ring = std::make_shared<ingine::model::NgramCorpusRing>(3, 5);
   const std::string tok_sha(64, '7');
+  auto ring = std::make_shared<ingine::model::NgramCorpusRing>(tok_sha, std::span<const std::int32_t>{}, 3, 5, 256);
   const std::uint64_t st_hash = ingine::model::hash_state_key("padded_vocab_guard");
   const std::vector<std::int32_t> suffix = {10, 11, 12};
   const std::int32_t banned_tok = 16;
   const std::int32_t safe_tok = 17;
-  auto tb = ring->record_tombstone("default", "padded_vocab_guard", 1, suffix, banned_tok, "revoked_padded");
-  CHECK(tb.ok);
+  CHECK(ring->add_tombstone("padded_vocab_guard", suffix, banned_tok, /*cas_epoch=*/1));
 
   constexpr int kTokenizerVocab = 64;
   constexpr int kPaddedVocab = 128;
