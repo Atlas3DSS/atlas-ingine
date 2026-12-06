@@ -31,8 +31,8 @@
 
 namespace ingine::model {
 
-// Exact loop witness emitted by a sequence loop detector or host verifier.
-struct LoopWitness {
+// Exact loop witness emitted by a sequence loop detector or host verifier for CoW KV snap-back.
+struct CowLoopWitness {
   std::string witness_id;
   int t_entry = 0;                       // token position where the cycle began (snap-back target)
   int cycle_period = 0;                  // cycle length in tokens (must be >= 1)
@@ -299,7 +299,7 @@ class CowContextTree {
   // Tombstones `witness.witness_sha256` (non-resurrectable), forks a clean recovery child at
   // `witness.t_entry` with 0 B parent KV copy + `banned_reentry_token`, and drops all post-`t_entry`
   // pages of the looping branch back to `PagedKvPagePool`.
-  SnapBackResult snap_back_on_loop_witness(std::uint64_t looping_branch_id, const LoopWitness& witness) {
+  SnapBackResult snap_back_on_loop_witness(std::uint64_t looping_branch_id, const CowLoopWitness& witness) {
     if (witness.witness_sha256.empty()) {
       throw std::invalid_argument("snap_back_on_loop_witness: witness_sha256 is required");
     }

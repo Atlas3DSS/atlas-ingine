@@ -18,7 +18,7 @@ namespace {
 
 using ingine::model::CowContextNode;
 using ingine::model::CowContextTree;
-using ingine::model::LoopWitness;
+using ingine::model::CowLoopWitness;
 using ingine::model::PagedKvPagePool;
 using ingine::model::SnapBackResult;
 using ingine::model::StateIdentity;
@@ -141,7 +141,7 @@ void test_exact_loop_witness_kv_snap_back_and_tombstone() {
   CHECK(tree.node(live).total_tokens == 320);
   CHECK(pool.free_count() == initial_free - 5);  // 2 shared root + 3 looping private pages
 
-  LoopWitness witness;
+  CowLoopWitness witness;
   witness.witness_id = "loop-w1";
   witness.t_entry = 128;
   witness.cycle_period = 32;
