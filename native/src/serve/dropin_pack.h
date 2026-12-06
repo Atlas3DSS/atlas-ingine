@@ -65,6 +65,7 @@ struct VoiIngressStats {
   std::uint64_t red_secrets = 0;
   std::uint64_t red_quarantine_injection = 0;
   std::uint64_t red_too_large_hard_cap = 0;
+  std::uint64_t red_invalid_utf8_filenames = 0;
 
   // Yellow breakdown (reversible Verified Ledger pointer + compact summary ONLY; 0 L1 N-gram tokens).
   std::uint64_t yellow_oversized = 0;
@@ -198,6 +199,15 @@ void validate_json_depth_iterative(std::string_view json_text, std::size_t max_d
 // or non-finite numbers (FS-0161). Throws std::invalid_argument on failure.
 void validate_strict_json_no_duplicates(std::string_view json_text);
 
+// Global HTTP JSON parser choke point: enforces iterative O(n) pre-parse depth<=max_depth,
+// rejects UTF-8 BOM / duplicate keys (optional) / JSON exceptions (incl. 1e400 out_of_range) /
+// non-finite floats, and throws std::invalid_argument (never nlohmann::json::exception or SIGSEGV).
+nlohmann::json parse_strict_http_json(std::string_view json_text, std::size_t max_depth = kMaxStrictJsonDepth,
+                                      bool reject_duplicate_keys = false);
+
+// Escapes any invalid UTF-8 bytes or ASCII control bytes into \xNN so JSON serialization never throws type_error.316.
+std::string escape_non_utf8_ascii(std::string_view raw);
+
 // Returns true if raw path is empty, contains NUL bytes, or contains a '..' traversal component.
 bool has_path_traversal(std::string_view raw_path) noexcept;
 
@@ -209,7 +219,7 @@ bool is_forbidden_http_pack_root(std::string_view canonical_path) noexcept;
 
 // Checks secret filename / content heuristics, prompt-injection ingress guard, and UTF-8 validity.
 bool is_secret_filename(std::string_view relpath) noexcept;
-bool contains_secret_content(std::string_view text) noexcept;
+bool contains_secret_content(std::string_view text);
 bool contains_pack_prompt_injection(std::string_view text);
 bool is_valid_utf8_text(std::string_view bytes) noexcept;
 

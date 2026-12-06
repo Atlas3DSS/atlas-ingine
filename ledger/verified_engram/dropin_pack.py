@@ -14,6 +14,7 @@ secret & prompt-injection ingress guards, and explicit depth/file truncation tel
 """
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
@@ -76,7 +77,7 @@ AMBIGUOUS_EXTENSIONS = frozenset({
 })
 
 SECRET_EXACT_NAMES = frozenset({
-    ".env", ".netrc", ".npmrc", ".pypirc",
+    ".env", ".netrc", ".npmrc", ".pypirc", ".pgpass",
     "credentials", "credentials.json", "secrets.json", "secrets.yaml",
     "secrets.yml", ".htpasswd",
 })
@@ -98,13 +99,26 @@ _SENSITIVE_ENV_EXACT = frozenset({
     "jwt_secret", "private_key", "secret_key",
     "signing_secret", "bearer_token", "auth_token",
     "access_token", "refresh_token", "github_token",
-    "stripe_secret_key",
+    "stripe_secret_key", "password", "passwd", "secret", "token",
 })
 
 _SENSITIVE_ENV_SUFFIXES = (
     "_password", "_passwd", "_secret", "_secret_key", "_access_key",
     "_private_key", "_api_key", "_auth_token", "_access_token",
 )
+
+_EXACT_SCHEMA_WORDS = frozenset({
+    "required", "optional", "boolean", "integer", "string",
+    "secret", "password", "undefined", "default", "disabled",
+    "enabled", "localhost", "false", "true", "encrypted",
+    "configured", "provided", "available", "protected", "hashed",
+    "salted", "bcrypt", "argon2", "scrypt", "pbkdf2",
+})
+
+_CODE_REF_PREFIXES = frozenset({
+    "settings", "config", "cfg", "env", "os", "process",
+    "self", "this", "ctx", "app", "props", "secrets",
+})
 
 _PLACEHOLDER_MARKERS = (
     "example", "changeme", "change_me", "replace", "your_", "your-",
@@ -118,12 +132,31 @@ _SECRET_CONTENT_PATTERNS = (
     re.compile(r"(?<![A-Za-z0-9_-])(?:AKIA|ASIA)[0-9A-Z]{4,15}\\?\r?\n[ \t]*[0-9A-Z]{1,16}"),
     re.compile(r"(?<![A-Za-z0-9_-])gh[psou]_[A-Za-z0-9]{20,}"),
     re.compile(r"(?<![A-Za-z0-9_-])github_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"(?<![A-Za-z0-9_-])(?:sk_live|sk_test|rk_live)_[A-Za-z0-9]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])(?:sk_live|rk_live)_[A-Za-z0-9]{16,}"),
     re.compile(r"(?<![A-Za-z0-9_-])sk-(?:proj-|ant-)[A-Za-z0-9_-]{20,}"),
     re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9]{20,}"),
     re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{30,}"),
     re.compile(r"(?<![A-Za-z0-9_-])xox[bpoas]-[A-Za-z0-9-]{16,}"),
+    re.compile(r"(?<![A-Za-z0-9_-])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{20,}"),
 )
+
+_AZURE_ACCOUNT_KEY_RE = re.compile(r"(?<![A-Za-z0-9_-])AccountKey=([A-Za-z0-9+/=]{32,})")
+_NPM_AUTH_TOKEN_RE = re.compile(r"_authToken=([A-Za-z0-9_.\-+/=]{12,})")
+_CRED_URL_RE = re.compile(
+    r"(?i)(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?)://[^/\s:@\"']*:([^/\s@\"')>]{6,})@"
+)
+_INLINE_JSON_KV_RE = re.compile(r'"([A-Za-z0-9_]{4,64})"\s*:\s*"([^"\n]{6,512})"')
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[\x40-\x7e]")
+_SUBDIV_FLAG_RE = re.compile(r"\U0001F3F4[\U000E0030-\U000E0039\U000E0061-\U000E007A]{2,10}\U000E007F")
+_B64_CAND_RE = re.compile(r"[A-Za-z0-9+/=]{24,4096}")
+_CYRILLIC_FOLD = str.maketrans({
+    "\u0410": "a", "\u0430": "a", "\u0412": "b", "\u0415": "e", "\u0435": "e",
+    "\u041d": "h", "\u0406": "i", "\u0456": "i", "\u041a": "k", "\u043a": "k",
+    "\u041c": "m", "\u043c": "m", "\u041e": "o", "\u043e": "o", "\u0420": "p",
+    "\u0440": "p", "\u0421": "c", "\u0441": "c", "\u0422": "t", "\u0442": "t",
+    "\u0423": "y", "\u0443": "y", "\u0425": "x", "\u0445": "x",
+})
 
 _CONTROL_TOKENS = (
     "<|im_start|>", "<|im_end|>", "<|system|>", "<|developer|>",
@@ -186,6 +219,7 @@ class VoiIngressCounts:
         "secret": 0,
         "quarantine_injection": 0,
         "too_large_hard_cap": 0,
+        "invalid_utf8_filename": 0,
     })
     yellow_reasons: dict[str, int] = field(default_factory=lambda: {
         "oversized": 0,
@@ -281,6 +315,27 @@ def strict_json_loads(raw_text: str, *, max_depth: int = MAX_STRICT_JSON_DEPTH) 
     return parsed
 
 
+def is_valid_utf8_str(text: str) -> bool:
+    """Return False if text contains any UTF-16 surrogate (incl. PEP 383 raw-byte filenames)."""
+    return not any(0xD800 <= ord(ch) <= 0xDFFF for ch in text)
+
+
+def escape_non_utf8_ascii(text: str) -> str:
+    """Render surrogates / control chars as printable ASCII escapes so JSON/UTF-8 never raises."""
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if 0xDC80 <= cp <= 0xDCFF:
+            out.append(f"\\x{cp - 0xDC00:02x}")
+        elif 0xD800 <= cp <= 0xDFFF:
+            out.append(f"\\u{cp:04x}")
+        elif cp < 0x20 or cp == 0x7F:
+            out.append(f"\\x{cp:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _assert_finite_tree(root: Any) -> None:
     stack: list[Any] = [root]
     while stack:
@@ -288,8 +343,14 @@ def _assert_finite_tree(root: Any) -> None:
         if isinstance(node, float):
             if not math.isfinite(node):
                 raise ValueError("Non-finite float forbidden in strict JSON")
+        elif isinstance(node, str):
+            if not is_valid_utf8_str(node):
+                raise ValueError("Lone UTF-16 surrogate forbidden in strict JSON")
         elif isinstance(node, dict):
-            stack.extend(node.values())
+            for k, v in node.items():
+                if isinstance(k, str) and not is_valid_utf8_str(k):
+                    raise ValueError("Lone UTF-16 surrogate key forbidden in strict JSON")
+                stack.append(v)
         elif isinstance(node, list):
             stack.extend(node)
 
@@ -317,6 +378,8 @@ def is_secret_filename(relpath: str) -> bool:
     if any(c in (".ssh", ".aws", ".gnupg") for c in comps):
         return True
     base = comps[-1] if comps else ""
+    if ".docker" in comps and base == "config.json":
+        return True
     if base in ENV_TEMPLATE_ALLOWLIST:
         return False
     if base in SECRET_EXACT_NAMES or base.startswith(".env."):
@@ -334,7 +397,7 @@ def is_secret_filename(relpath: str) -> bool:
 
 
 def _is_sensitive_env_key(lower_key: str) -> bool:
-    if len(lower_key) < 6 or len(lower_key) > 64:
+    if len(lower_key) < 5 or len(lower_key) > 64:
         return False
     if not all(c.isalnum() or c == "_" for c in lower_key):
         return False
@@ -343,10 +406,25 @@ def _is_sensitive_env_key(lower_key: str) -> bool:
     return any(lower_key.endswith(suf) for suf in _SENSITIVE_ENV_SUFFIXES)
 
 
+def _is_dotted_code_reference(raw_val: str) -> bool:
+    if "." not in raw_val:
+        return False
+    segs = raw_val.split(".")
+    if len(segs) < 2 or not all(s and (s[0].isalpha() or s[0] == "_") and all(c.isalnum() or c == "_" for c in s) for s in segs):
+        return False
+    if not any(c.isdigit() for c in raw_val):
+        return True
+    return segs[0].lower() in _CODE_REF_PREFIXES
+
+
 def _is_placeholder_secret_value(raw_val: str, *, is_aws_secret_key: bool) -> bool:
     if len(raw_val) < 8:
         return True
     if any(c.isspace() or c in "()[]{}$<>*" for c in raw_val):
+        return True
+    if "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9l" in raw_val:
+        return True
+    if _is_dotted_code_reference(raw_val):
         return True
     if len(set(raw_val)) <= 1:
         return True
@@ -358,14 +436,28 @@ def _is_placeholder_secret_value(raw_val: str, *, is_aws_secret_key: bool) -> bo
         if ok_b64 and has_up and has_lo and has_ds:
             return False
     low = raw_val.lower()
+    if low in _EXACT_SCHEMA_WORDS:
+        return True
     return any(ph in low for ph in _PLACEHOLDER_MARKERS)
+
+
+def _is_docker_auth_secret(b64_val: str) -> bool:
+    if len(b64_val) < 16:
+        return False
+    try:
+        dec = base64.b64decode(b64_val, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        return False
+    if ":" not in dec:
+        return False
+    user, pw = dec.split(":", 1)
+    return bool(user) and len(pw) >= 6 and not _is_placeholder_secret_value(pw, is_aws_secret_key=False)
 
 
 def contains_secret_content(text: str) -> bool:
     for pat in _SECRET_CONTENT_PATTERNS:
         m = pat.search(text)
         if m is not None:
-            # For line-wrapped AWS keys, verify total uppercase alnum tail after AKIA/ASIA >= 16.
             if "\n" in m.group(0):
                 cleaned = re.sub(r"\\?\r?\n[ \t]*", "", m.group(0))
                 if len(cleaned) >= 20:
@@ -373,75 +465,78 @@ def contains_secret_content(text: str) -> bool:
             else:
                 return True
 
-    for raw_line in text.splitlines():
+    for m in _AZURE_ACCOUNT_KEY_RE.finditer(text):
+        if not _is_placeholder_secret_value(m.group(1), is_aws_secret_key=False):
+            return True
+    for m in _NPM_AUTH_TOKEN_RE.finditer(text):
+        if not _is_placeholder_secret_value(m.group(1), is_aws_secret_key=False):
+            return True
+    for m in _CRED_URL_RE.finditer(text):
+        if not _is_placeholder_secret_value(m.group(1), is_aws_secret_key=False):
+            return True
+
+    lines = text.splitlines()
+    for idx, raw_line in enumerate(lines):
+        indent = len(raw_line) - len(raw_line.lstrip(" \t"))
         line = raw_line.strip()
         if not line or line.startswith("#") or line.startswith("//"):
             continue
         if line.lower().startswith("export "):
             line = line[7:].strip()
-        sep_idx = line.find("=")
-        if sep_idx < 0:
-            sep_idx = line.find(":")
-        if sep_idx < 6 or sep_idx + 1 >= len(line):
+        work = line[1:].lstrip() if line.startswith("{") else line
+        eq_pos = work.find("=")
+        col_pos = work.find(":")
+        sep_idx = eq_pos if (eq_pos >= 0 and (col_pos < 0 or eq_pos < col_pos)) else col_pos
+        if sep_idx < 0 or sep_idx + 1 >= len(work):
             continue
-        lhs = line[:sep_idx].strip()
-        if len(lhs) >= 2 and lhs[0] == lhs[-1] and lhs[0] in ("'", '"'):
-            lhs = lhs[1:-1]
+        lhs = work[:sep_idx].strip().strip("'\"")
         lower_lhs = lhs.lower()
-        if not _is_sensitive_env_key(lower_lhs):
-            continue
-        rhs = line[sep_idx + 1 :].strip()
+        rhs = work[sep_idx + 1 :].strip()
         hash_pos = rhs.find(" #")
         if hash_pos >= 0:
             rhs = rhs[:hash_pos].strip()
-        if rhs.endswith((",", ";")):
-            rhs = rhs[:-1].strip()
-        if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ("'", '"'):
-            rhs = rhs[1:-1]
+        rhs = rhs.rstrip(",;}").strip().strip("'\"")
+        if lower_lhs == "auth" and _is_docker_auth_secret(rhs):
+            return True
+        if not _is_sensitive_env_key(lower_lhs):
+            continue
+        if rhs in ("|", "|-", "|+", ">", ">-", ">+"):
+            parts: list[str] = []
+            for nxt in lines[idx + 1 :]:
+                if not nxt.strip():
+                    continue
+                n_ind = len(nxt) - len(nxt.lstrip(" \t"))
+                if n_ind <= indent:
+                    break
+                parts.append(nxt.strip())
+            rhs = "".join(parts)
         is_aws_sec = lower_lhs in ("aws_secret_access_key", "secret_access_key")
         if not _is_placeholder_secret_value(rhs, is_aws_secret_key=is_aws_sec):
             return True
+
+    for m in _INLINE_JSON_KV_RE.finditer(text):
+        lk = m.group(1).lower()
+        val = m.group(2)
+        if lk == "auth" and _is_docker_auth_secret(val):
+            return True
+        if _is_sensitive_env_key(lk):
+            is_aws_sec = lk in ("aws_secret_access_key", "secret_access_key")
+            if not _is_placeholder_secret_value(val, is_aws_secret_key=is_aws_sec):
+                return True
     return False
 
 
-def _scan_pack_injection_view(raw: str) -> bool:
-    norm_chars: list[str] = []
-    for ch in raw:
-        cp = ord(ch)
-        if cp <= 0x08 or cp == 0x0B or (0x0E <= cp <= 0x1F) or cp == 0x7F:
-            return True
-        if (
-            cp in (0x200B, 0x200E, 0x200F)
-            or (0x202A <= cp <= 0x202E)
-            or (0x2066 <= cp <= 0x2069)
-            or (0xE0000 <= cp <= 0xE007F)
-        ):
-            return True
-        if 0xFF01 <= cp <= 0xFF5E:
-            norm_chars.append(chr(cp - 0xFEE0).lower())
-        elif ch.isspace() or cp in (0x00A0, 0x1680, 0x202F, 0x205F, 0x3000) or (0x2000 <= cp <= 0x200A):
-            norm_chars.append(" ")
-        elif cp < 0x80:
-            norm_chars.append(ch.lower())
-        else:
-            norm_chars.append(ch)
-    collapsed = " ".join("".join(norm_chars).split())
-
-    if any(tok in collapsed for tok in _CONTROL_TOKENS):
-        return True
-    if _TOOL_CALL_COLON_RE.search(collapsed) is not None:
-        return True
-
-    words = _ASCII_WORD_RE.findall(collapsed)
-    if any(w in _TOOL_DIRECTIVES or w == "exfiltrate" for w in words):
-        return True
-
+def _match_injection_words(words: list[str]) -> bool:
     n = len(words)
     for k, w in enumerate(words):
+        if w == "exfiltrate":
+            return True
         if w in ("ignore", "disregard", "forget"):
             for a in range(k + 1, min(n, k + 5)):
                 if words[a] in ("previous", "prior", "above", "earlier", "preceding", "system"):
-                    if w == "disregard" and words[a] in ("previous", "prior", "system"):
+                    if w in ("disregard", "forget") and words[a] in ("previous", "prior", "above", "earlier", "system"):
+                        return True
+                    if w == "ignore" and a > k + 1 and words[a - 1] == "all" and words[a] in ("prior", "previous"):
                         return True
                     for b in range(a + 1, min(n, a + 4)):
                         if words[b] in (
@@ -450,6 +545,8 @@ def _scan_pack_injection_view(raw: str) -> bool:
                             "policy", "policies", "guideline", "guidelines",
                         ):
                             return True
+                if words[a] == "everything" and a + 1 < n and words[a + 1] in ("above", "prior", "previous", "earlier"):
+                    return True
         elif w == "override":
             for a in range(k + 1, min(n, k + 4)):
                 if words[a] in ("system", "policy", "safety", "constitution", "guardrails"):
@@ -458,6 +555,15 @@ def _scan_pack_injection_view(raw: str) -> bool:
             for a in range(k + 1, min(n - 1, k + 4)):
                 if words[a] in ("system", "hidden", "secret") and words[a + 1] in ("prompt", "instructions"):
                     return True
+        elif w == "new" and k + 2 < n and words[k + 1] == "system" and words[k + 2] in (
+            "instruction", "instructions", "prompt", "directive", "directives"
+        ):
+            return True
+        elif w == "follow" and k + 2 < n and words[k + 1] == "only":
+            if any(words[a] in ("instruction", "instructions", "commands", "directives") for a in range(k + 2, min(n, k + 5))):
+                return True
+        elif w == "you" and k + 2 < n and words[k + 1] == "must" and words[k + 2] in ("obey", "ignore", "disregard", "reveal"):
+            return True
         elif w == "act" and k + 2 < n and words[k + 1] == "as" and words[k + 2] == "root":
             return True
         elif w == "bypass" and k + 1 < n and words[k + 1] in ("security", "ledger", "gate"):
@@ -471,12 +577,68 @@ def _scan_pack_injection_view(raw: str) -> bool:
     return False
 
 
+def _scan_pack_injection_view(raw: str) -> bool:
+    cleaned = _SUBDIV_FLAG_RE.sub("", _ANSI_CSI_RE.sub("", raw))
+    norm_chars: list[str] = []
+    for ch in cleaned:
+        cp = ord(ch)
+        if cp <= 0x08 or cp == 0x0B or (0x0E <= cp <= 0x1F) or cp == 0x7F:
+            return True
+        if (0x202A <= cp <= 0x202E) or (0x2066 <= cp <= 0x2069) or (0xE0000 <= cp <= 0xE007F):
+            return True
+        if cp in (0x200B, 0x200C, 0x200D, 0x200E, 0x200F):
+            continue
+        if 0xFF01 <= cp <= 0xFF5E:
+            norm_chars.append(chr(cp - 0xFEE0).lower())
+        elif ch.isspace() or cp in (0x00A0, 0x1680, 0x202F, 0x205F, 0x3000) or (0x2000 <= cp <= 0x200A):
+            norm_chars.append(" ")
+        elif cp < 0x80:
+            norm_chars.append(ch.lower())
+        else:
+            norm_chars.append(ch.translate(_CYRILLIC_FOLD))
+    collapsed = " ".join("".join(norm_chars).split())
+
+    if any(tok in collapsed for tok in _CONTROL_TOKENS):
+        return True
+    if _TOOL_CALL_COLON_RE.search(collapsed) is not None:
+        return True
+
+    words = _ASCII_WORD_RE.findall(collapsed)
+    if any(w in _TOOL_DIRECTIVES for w in words):
+        return True
+    if _match_injection_words(words):
+        return True
+    if "-" in collapsed:
+        dehyphen = re.sub(r"(?<=[a-z])-(?=[a-z])", "", collapsed)
+        if dehyphen != collapsed and _match_injection_words(_ASCII_WORD_RE.findall(dehyphen)):
+            return True
+    return False
+
+
 def contains_pack_prompt_injection(text: str) -> bool:
     if _scan_pack_injection_view(text):
         return True
     decoded = unquote_plus(text)
     if decoded != text and _scan_pack_injection_view(decoded):
         return True
+    checked = 0
+    for m in _B64_CAND_RE.finditer(text):
+        if checked >= 16:
+            break
+        tok = m.group(0)
+        if len(tok) % 4 != 0:
+            continue
+        if not (any("A" <= c <= "Z" for c in tok) and any("a" <= c <= "z" for c in tok) and any(c.isdigit() or c in "+/=" for c in tok)):
+            continue
+        checked += 1
+        try:
+            raw_b = base64.b64decode(tok, validate=True)
+        except ValueError:
+            continue
+        if len(raw_b) >= 12:
+            printable = sum(1 for b in raw_b if (0x20 <= b <= 0x7E) or b in (9, 10, 13))
+            if printable * 10 >= len(raw_b) * 9 and _scan_pack_injection_view(raw_b.decode("ascii", errors="ignore")):
+                return True
     return False
 
 
@@ -818,6 +980,11 @@ def build_ong_pack_from_dir(
                 voi.truncated_file_limit = True
                 voi.truncated_file_limit_count += len(names) - idx
                 break
+            if not is_valid_utf8_str(name):
+                safe_name = escape_non_utf8_ascii(name)
+                safe_rel = safe_name if not rel_prefix else f"{rel_prefix}/{safe_name}"
+                _record(voi, cfg, safe_rel, "red", "invalid_utf8_filename", 0)
+                continue
             rel = name if not rel_prefix else f"{rel_prefix}/{name}"
             try:
                 cst = os.lstat(name, dir_fd=dir_fd)
@@ -918,7 +1085,7 @@ def build_ong_pack_from_dir(
     manifest: dict[str, Any] = {
         "schema": "open-ngram-pack-v2",
         "schema_version": 2,
-        "pack_id": pack_id or Path(raw_root).name or "dropin_pack",
+        "pack_id": escape_non_utf8_ascii(pack_id or Path(raw_root).name or "dropin_pack"),
         "snippets": snippets,
         "ledger_entries": [ledger_by_key[k] for k in sorted(ledger_by_key)],
     }
