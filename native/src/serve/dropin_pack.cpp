@@ -2844,21 +2844,50 @@ PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& pa
         }
         ban_rows.push_back(BanTokRow{&b, std::move(clean_toks)});
       }
+      std::map<std::pair<std::vector<std::int32_t>, std::int32_t>, std::size_t> pair_doc_freq;
+      for (const auto& row : ban_rows) {
+        std::set<std::pair<std::vector<std::int32_t>, std::int32_t>> row_pairs;
+        for (std::size_t pos = min_n; pos < row.toks.size(); ++pos) {
+          const std::size_t slen = std::min(max_n, pos);
+          std::vector<std::int32_t> suf(row.toks.begin() + static_cast<std::ptrdiff_t>(pos - slen),
+                                        row.toks.begin() + static_cast<std::ptrdiff_t>(pos));
+          row_pairs.insert({std::move(suf), row.toks[pos]});
+        }
+        for (const auto& pr : row_pairs) ++pair_doc_freq[pr];
+      }
       std::set<std::pair<std::vector<std::int32_t>, std::int32_t>> emitted_bans;
       for (const auto& row : ban_rows) {
         std::vector<std::int32_t> chosen_suf;
         std::int32_t chosen_tok = -1;
+        // Pass 0: earliest unique (suffix, 1-byte ban_token) — immune to multi-byte BPE fallback splits.
         for (std::size_t pos = min_n; pos < row.toks.size(); ++pos) {
           const std::size_t slen = std::min(max_n, pos);
           std::vector<std::int32_t> suf(row.toks.begin() + static_cast<std::ptrdiff_t>(pos - slen),
                                         row.toks.begin() + static_cast<std::ptrdiff_t>(pos));
           const std::int32_t btok = row.toks[pos];
-          if (suffix_doc_freq[suf] == 1u && !emitted_bans.count({suf, btok})) {
+          const std::pair<std::vector<std::int32_t>, std::int32_t> key{suf, btok};
+          const std::array<std::int32_t, 1> one_tok = {btok};
+          if (pair_doc_freq[key] == 1u && !emitted_bans.count(key) && tokenizer.decode(one_tok).size() == 1u) {
             chosen_suf = std::move(suf);
             chosen_tok = btok;
             break;
           }
         }
+        // Pass 1: earliest position with a ban-unique suffix not yet emitted.
+        if (chosen_tok < 0) {
+          for (std::size_t pos = min_n; pos < row.toks.size(); ++pos) {
+            const std::size_t slen = std::min(max_n, pos);
+            std::vector<std::int32_t> suf(row.toks.begin() + static_cast<std::ptrdiff_t>(pos - slen),
+                                          row.toks.begin() + static_cast<std::ptrdiff_t>(pos));
+            const std::int32_t btok = row.toks[pos];
+            if (suffix_doc_freq[suf] == 1u && !emitted_bans.count({suf, btok})) {
+              chosen_suf = std::move(suf);
+              chosen_tok = btok;
+              break;
+            }
+          }
+        }
+        // Pass 2: earliest un-emitted (suffix, ban_token) pair.
         if (chosen_tok < 0) {
           for (std::size_t pos = min_n; pos < row.toks.size(); ++pos) {
             const std::size_t slen = std::min(max_n, pos);
