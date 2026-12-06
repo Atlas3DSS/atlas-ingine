@@ -3,6 +3,7 @@
 // verification, auto-mode EWMA accept-rate cooloff, tokenizer-pinned corpus ring,
 // multi-family capability validation, and ChatServer HTTP header/policy wiring.
 #include "engine/fake_generator.h"
+#include "ingine/loop_detector.h"
 #include "ingine/model_backend.h"
 #include "ingine/ngram_drafter.h"
 #include "serve/chat_server.h"
@@ -725,6 +726,392 @@ void test_http_ngram_draft_headers_and_policy_override() {
   srv.stop();
 }
 
+void test_elastic_arm3_ngram_config_and_table_scaling() {
+  using ingine::model::kElasticNgramMaxTableSlots;
+  using ingine::model::resolve_elastic_ngram_config;
+
+  NgramDraftConfig base;
+  base.policy = NgramDraftPolicy::Auto;
+  base.min_n = 3;
+  base.max_n = 5;
+  base.gamma = 4;
+  base.min_accept_rate = 0.25f;
+  base.min_ewma_rounds = 6;
+  base.cooloff_steps = 48;
+  base.table_slots = 65536;
+
+  // >131K prompt scales table_slots to next power-of-two (262,144) and enforces Auto breakeven floor.
+  const NgramDraftConfig c150k = resolve_elastic_ngram_config(base, std::nullopt, 150000u, /*apply_auto_floor=*/true);
+  CHECK(c150k.policy == NgramDraftPolicy::Auto);
+  CHECK(c150k.table_slots == 262144u);
+  CHECK(c150k.min_accept_rate >= 0.50f);
+  CHECK(c150k.min_ewma_rounds <= 3);
+  CHECK(c150k.cooloff_steps >= 64);
+
+  // 360K & 600K prompts cap cleanly at kElasticNgramMaxTableSlots (524,288, power of two).
+  const NgramDraftConfig c360k = resolve_elastic_ngram_config(base, NgramDraftPolicy::ForceOn, 360000u, true);
+  CHECK(c360k.policy == NgramDraftPolicy::ForceOn);
+  CHECK(c360k.table_slots == kElasticNgramMaxTableSlots);
+
+  const NgramDraftConfig c600k = resolve_elastic_ngram_config(base, NgramDraftPolicy::Auto, 600000u, true);
+  CHECK(c600k.table_slots == kElasticNgramMaxTableSlots);
+
+  // ForceOff keeps table_slots untouched (zero memory wasted on disabled requests).
+  const NgramDraftConfig coff = resolve_elastic_ngram_config(base, NgramDraftPolicy::ForceOff, 400000u, true);
+  CHECK(coff.policy == NgramDraftPolicy::ForceOff);
+  CHECK(coff.table_slots == 65536u);
+
+  // Verify a 150,000-token >131K prompt retains an early-file 5-gram (at token 100) without eviction!
+  std::vector<std::int32_t> long_prompt(150000u);
+  for (std::size_t i = 0; i < long_prompt.size(); ++i) {
+    long_prompt[i] = 1000 + static_cast<std::int32_t>((i * 2654435761u) % 60000u);
+  }
+  const std::array<std::int32_t, 9> early_motif = {90001, 90002, 90003, 90004, 90005, 91001, 91002, 91003, 91004};
+  for (std::size_t j = 0; j < early_motif.size(); ++j) long_prompt[100u + j] = early_motif[j];
+  // Suffix of 150K prompt matches first 5 tokens of the early motif.
+  for (std::size_t j = 0; j < 5u; ++j) long_prompt[long_prompt.size() - 5u + j] = early_motif[j];
+
+  SuffixNgramDrafter drafter(c150k);
+  drafter.prime(long_prompt);
+  std::array<std::int32_t, 8> out{};
+  const int k = drafter.propose(4, out, 1);
+  CHECK(k == 4);
+  CHECK(out[0] == 91001 && out[1] == 91002 && out[2] == 91003 && out[3] == 91004);
+}
+
+void test_elastic_arm3_activation_guards() {
+  using ingine::model::elastic_ngram_draft_active;
+
+  NgramDraftConfig on_cfg;
+  on_cfg.policy = NgramDraftPolicy::ForceOn;
+  NgramDraftConfig auto_cfg;
+  auto_cfg.policy = NgramDraftPolicy::Auto;
+  NgramDraftConfig off_cfg;
+  off_cfg.policy = NgramDraftPolicy::ForceOff;
+
+  CHECK(elastic_ngram_draft_active(on_cfg, /*disable_ngram_draft=*/false, /*has_logit_masker=*/false, true));
+  CHECK(elastic_ngram_draft_active(auto_cfg, false, false, true));
+  // Cut-4b ForceOff bypass
+  CHECK(!elastic_ngram_draft_active(off_cfg, false, false, true));
+  // /v1/policy disable_ngram_draft kill-switch bypasses even ForceOn
+  CHECK(!elastic_ngram_draft_active(on_cfg, /*disable_ngram_draft=*/true, false, true));
+  // TokenMasker constrained decoding bypasses even ForceOn (preserves 100% bitmask grammar soundness)
+  CHECK(!elastic_ngram_draft_active(on_cfg, false, /*has_logit_masker=*/true, true));
+  // Empty verify widths bypasses cleanly
+  CHECK(!elastic_ngram_draft_active(on_cfg, false, false, /*has_verify_widths=*/false));
+}
+
+void test_elastic_arm3_verify_width_and_commit_math() {
+  using ingine::model::elastic_ngram_commit_count;
+  using ingine::model::select_elastic_ngram_verify_width;
+
+  const std::array<int, 4> widths = {2, 3, 4, 5};
+  // Logical pos = 350,000 (> 131K dense cap!), physical active_len = 90,000 -> phys_room = 41,072, logical_room = 1,747,152.
+  const auto p_full = select_elastic_ngram_verify_width(/*proposed_k=*/4, /*remaining=*/128, 41072, 1747152, widths);
+  CHECK(p_full.k == 4 && p_full.chosen_m == 5);
+
+  // Near physical compaction boundary: phys_room = 3 trims k=4 -> k=2, chosen_m=3 (never overflows max_ctx).
+  const auto p_trim = select_elastic_ngram_verify_width(4, 128, /*phys_room=*/3, 1747152, widths);
+  CHECK(p_trim.k == 2 && p_trim.chosen_m == 3);
+
+  // phys_room = 1 -> falls back cleanly to single width-1 decode step.
+  const auto p_one = select_elastic_ngram_verify_width(4, 128, /*phys_room=*/1, 1747152, widths);
+  CHECK(p_one.k == 0 && p_one.chosen_m == 1);
+
+  // Logical context boundary trims cleanly too.
+  const auto p_log = select_elastic_ngram_verify_width(4, 128, 41072, /*logical_room=*/2, widths);
+  CHECK(p_log.k == 1 && p_log.chosen_m == 2);
+
+  // Remaining token budget = 3 allows at most k=2 (chosen_m=3).
+  const auto p_rem = select_elastic_ngram_verify_width(4, /*remaining=*/3, 41072, 1747152, widths);
+  CHECK(p_rem.k == 2 && p_rem.chosen_m == 3);
+
+  // Commit count invariants (always strictly within [1, chosen_m] for Runtime::rollback safety).
+  CHECK(elastic_ngram_commit_count(/*accepted=*/0, /*emitted=*/1, /*ending=*/false, 5) == 1);
+  CHECK(elastic_ngram_commit_count(/*accepted=*/2, /*emitted=*/3, /*ending=*/false, 5) == 3);
+  CHECK(elastic_ngram_commit_count(/*accepted=*/4, /*emitted=*/5, /*ending=*/false, 5) == 5);
+  CHECK(elastic_ngram_commit_count(/*accepted=*/3, /*emitted=*/2, /*ending=*/true, 5) == 2);
+  CHECK(elastic_ngram_commit_count(/*accepted=*/0, /*emitted=*/0, /*ending=*/true, 5) == 1);
+}
+
+void test_elastic_arm3_end_to_end_decode_parity_loop_and_policy() {
+  using ingine::model::ExactTokenLoopDetector;
+  using ingine::model::LoopAction;
+  using ingine::model::LoopDetectorConfig;
+  using ingine::model::LoopTokenContext;
+  using ingine::model::elastic_ngram_commit_count;
+  using ingine::model::resolve_elastic_ngram_config;
+  using ingine::model::select_elastic_ngram_verify_width;
+
+  constexpr int V = 48;
+  // Build a >131K (135,000-token) synthetic prompt with an early code-edit motif at offset 500
+  // and a matching trigger suffix at the end of the 135K prompt.
+  std::vector<std::int32_t> prompt_135k(135000u);
+  for (std::size_t i = 0; i < prompt_135k.size(); ++i) {
+    prompt_135k[i] = static_cast<std::int32_t>((i * 1103515245u + 12345u) % 24u);
+  }
+  const std::array<std::int32_t, 12> code_motif = {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41};
+  for (std::size_t j = 0; j < code_motif.size(); ++j) prompt_135k[500u + j] = code_motif[j];
+  for (std::size_t j = 0; j < 4u; ++j) prompt_135k[prompt_135k.size() - 4u + j] = code_motif[j];
+
+  // Deterministic >131K oracle:
+  // - normal: replays code_motif with one intentional partial-accept divergence at step 7.
+  // - trigger_loop: enters an exact 5-token repeating cycle [40..44] at step 18.
+  // - low_hit: repeatedly emits the trigger 3-gram [30, 31, 32] (which matches prompt -> drafts 33,34,35,36)
+  //   followed by a novel token (20 + (gen_pos % 4)) so every verify round rejects 0/4 and triggers Auto cooloff!
+  auto oracle_row = [&](const std::vector<std::int32_t>& hist, bool trigger_loop, bool low_hit) {
+    std::vector<float> logits(V, -4.0f);
+    const std::size_t gen_pos = hist.size() - prompt_135k.size();
+    std::int32_t target = static_cast<std::int32_t>((hist.back() * 5 + static_cast<int>(gen_pos) * 3) % 24);
+    if (trigger_loop && gen_pos >= 18u) {
+      target = 40 + static_cast<std::int32_t>((gen_pos - 18u) % 5u);
+    } else if (low_hit) {
+      const std::size_t phase = gen_pos % 4u;
+      if (phase == 0u) target = 30;
+      else if (phase == 1u) target = 31;
+      else if (phase == 2u) target = 32;
+      else target = 20 + static_cast<std::int32_t>((gen_pos / 4u) % 4u);  // mismatches prompt's 33 -> 0 accepted!
+    } else if (hist.size() >= 4u) {
+      const std::int32_t last = hist.back();
+      if (last >= 30 && last <= 40 && gen_pos != 7u) {
+        target = last + 1;
+      } else if (last == 41) {
+        target = 30;
+      }
+    }
+    for (int v = 0; v < V; ++v) logits[static_cast<std::size_t>(v)] = -2.0f + 0.01f * static_cast<float>(v);
+    logits[static_cast<std::size_t>(target)] = 8.0f;
+    return logits;
+  };
+
+  struct RunRes {
+    std::vector<std::int32_t> tokens;
+    bool stopped_by_loop = false;
+    int compactions = 0;
+    ingine::model::NgramDraftTelemetry tel{};
+  };
+
+  auto simulate_elastic = [&](NgramDraftPolicy policy, bool trigger_loop, bool low_hit) -> RunRes {
+    constexpr int kMaxCtx = 131072;
+    constexpr int kMaxModelLen = 524288;
+    constexpr int kMaxNew = 64;
+    const std::array<int, 4> widths = {2, 3, 4, 5};
+
+    NgramDraftConfig base;
+    base.policy = policy;
+    base.min_n = 3;
+    base.max_n = 5;
+    base.gamma = 4;
+    base.cooloff_steps = 8;
+    const NgramDraftConfig eff = resolve_elastic_ngram_config(base, std::nullopt, prompt_135k.size(),
+                                                              /*apply_auto_floor=*/false);
+
+    LoopDetectorConfig lcfg;
+    lcfg.mode = trigger_loop ? ingine::model::PolicyMode::ForceOn : ingine::model::PolicyMode::ForceOff;
+    lcfg.action = LoopAction::StopClean;
+    lcfg.max_period = 16;
+    lcfg.strict_5gram = true;
+    lcfg.strict_5gram_repeats = 3;
+    ExactTokenLoopDetector loop_det(lcfg);
+
+    // Start near physical compaction boundary (active_len = 131060, logical_pos = 135000) to force mid-decode compaction!
+    int logical_pos = static_cast<int>(prompt_135k.size());
+    int active_len = kMaxCtx - 12;
+    std::vector<std::int32_t> state_hist = prompt_135k;
+    RunRes out;
+
+    auto argmax_tok = [](const std::vector<float>& row) {
+      return static_cast<std::int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+    };
+
+    if (!eff.enabled()) {
+      for (int i = 0; i < kMaxNew; ++i) {
+        const std::int32_t tok = argmax_tok(oracle_row(state_hist, trigger_loop, low_hit));
+        out.tokens.push_back(tok);
+        if (lcfg.enabled() && loop_det.push(tok, LoopTokenContext{false, false, false}).should_stop) {
+          out.stopped_by_loop = true;
+          break;
+        }
+        if (i + 1 == kMaxNew) break;
+        if (active_len + 1 >= kMaxCtx) {
+          active_len -= 64;
+          ++out.compactions;
+        }
+        state_hist.push_back(tok);
+        ++logical_pos;
+        ++active_len;
+      }
+      return out;
+    }
+
+    SuffixNgramDrafter drafter(eff);
+    drafter.prime(prompt_135k);
+    std::mt19937_64 host_rng(42);
+    std::int32_t anchor = argmax_tok(oracle_row(state_hist, trigger_loop, low_hit));
+    out.tokens.push_back(anchor);
+    if (lcfg.enabled() && loop_det.push(anchor, LoopTokenContext{false, false, false}).should_stop) {
+      out.stopped_by_loop = true;
+      out.tel = drafter.telemetry();
+      return out;
+    }
+    drafter.append(anchor);
+
+    std::array<std::int32_t, 8> dbuf{};
+    while (static_cast<int>(out.tokens.size()) < kMaxNew) {
+      if (active_len + 1 >= kMaxCtx) {
+        active_len -= 64;
+        ++out.compactions;
+      }
+      const int phys_room = kMaxCtx - active_len;
+      const int logical_room = kMaxModelLen - logical_pos;
+      const int remaining = kMaxNew - static_cast<int>(out.tokens.size());
+      const int max_k = std::min({remaining - 1, std::min(phys_room, logical_room) - 1, 4});
+      const int prop = (max_k >= 1) ? drafter.propose(max_k, dbuf, 1) : 0;
+      const auto plan = select_elastic_ngram_verify_width(prop, remaining, phys_room, logical_room, widths);
+
+      if (plan.k <= 0) {
+        state_hist.push_back(anchor);
+        ++logical_pos;
+        ++active_len;
+        const std::int32_t next_tok = argmax_tok(oracle_row(state_hist, trigger_loop, low_hit));
+        out.tokens.push_back(next_tok);
+        if (lcfg.enabled() && loop_det.push(next_tok, LoopTokenContext{false, false, false}).should_stop) {
+          out.stopped_by_loop = true;
+          break;
+        }
+        drafter.append(next_tok);
+        anchor = next_tok;
+        continue;
+      }
+
+      // Build batched verify logits over [anchor, d_0, ..., d_{k-1}] and roll back unaccepted rows.
+      const int W = 1 + plan.k;
+      std::vector<std::int32_t> probe_hist = state_hist;
+      std::vector<float> flat_logits;
+      flat_logits.reserve(static_cast<std::size_t>(W) * V);
+      probe_hist.push_back(anchor);
+      auto r0 = oracle_row(probe_hist, trigger_loop, low_hit);
+      flat_logits.insert(flat_logits.end(), r0.begin(), r0.end());
+      for (int j = 0; j < plan.k; ++j) {
+        probe_hist.push_back(dbuf[static_cast<std::size_t>(j)]);
+        auto rj = oracle_row(probe_hist, trigger_loop, low_hit);
+        flat_logits.insert(flat_logits.end(), rj.begin(), rj.end());
+      }
+      NgramVerifySampling vsamp;
+      vsamp.temperature = 0.0f;
+      const NgramVerifyResult vres =
+          verify_ngram_drafts(std::span<const std::int32_t>(dbuf.data(), static_cast<std::size_t>(plan.k)), flat_logits,
+                              V, vsamp, host_rng);
+      drafter.record_verification(plan.k, vres.accepted);
+
+      int take = 0;
+      bool stopped = false;
+      std::array<std::int32_t, 9> emit_buf{};
+      for (int j = 0; j < vres.count && static_cast<int>(out.tokens.size()) < kMaxNew; ++j) {
+        const std::int32_t tok = vres.emitted[static_cast<std::size_t>(j)];
+        emit_buf[static_cast<std::size_t>(take++)] = tok;
+        out.tokens.push_back(tok);
+        if (lcfg.enabled() && loop_det.push(tok, LoopTokenContext{false, false, false}).should_stop) {
+          out.stopped_by_loop = true;
+          stopped = true;
+          break;
+        }
+      }
+      const bool ending = stopped || (static_cast<int>(out.tokens.size()) >= kMaxNew);
+      const int commit = elastic_ngram_commit_count(vres.accepted, take, ending, plan.chosen_m);
+      CHECK(commit >= 1 && commit <= plan.chosen_m);
+      // Commit [anchor, d_0, ..., d_{commit-2}] into state_hist (uncommitted rows rolled back).
+      state_hist.push_back(anchor);
+      for (int c = 1; c < commit; ++c) state_hist.push_back(dbuf[static_cast<std::size_t>(c - 1)]);
+      logical_pos += commit;
+      active_len += commit;
+      CHECK(active_len <= kMaxCtx);
+      if (ending) break;
+      for (int j = 0; j < take; ++j) drafter.append(emit_buf[static_cast<std::size_t>(j)]);
+      anchor = emit_buf[static_cast<std::size_t>(take - 1)];
+    }
+    out.tel = drafter.telemetry();
+    return out;
+  };
+
+  // 1) Bit-exact greedy parity across >131K prompt + mid-decode compaction + partial-accept rollback!
+  const RunRes r_off = simulate_elastic(NgramDraftPolicy::ForceOff, /*trigger_loop=*/false, /*low_hit=*/false);
+  const RunRes r_auto = simulate_elastic(NgramDraftPolicy::Auto, false, false);
+  const RunRes r_on = simulate_elastic(NgramDraftPolicy::ForceOn, false, false);
+  CHECK(r_off.tokens.size() == 64u);
+  CHECK(r_auto.tokens == r_off.tokens);
+  CHECK(r_on.tokens == r_off.tokens);
+  CHECK(r_auto.tel.verify_rounds > 0 && r_auto.tel.accepted_tokens >= 20);
+  CHECK(r_auto.compactions >= 1);
+
+  // 2) ExactTokenLoopDetector halts on the EXACT same token index mid-burst under off, auto, and on!
+  const RunRes l_off = simulate_elastic(NgramDraftPolicy::ForceOff, /*trigger_loop=*/true, false);
+  const RunRes l_auto = simulate_elastic(NgramDraftPolicy::Auto, true, false);
+  const RunRes l_on = simulate_elastic(NgramDraftPolicy::ForceOn, true, false);
+  CHECK(l_off.stopped_by_loop && l_auto.stopped_by_loop && l_on.stopped_by_loop);
+  CHECK(l_auto.tokens == l_off.tokens);
+  CHECK(l_on.tokens == l_off.tokens);
+
+  // 3) Auto cooloff engages on low-hit adversarial >131K stream while ForceOn keeps drafting!
+  const RunRes c_off = simulate_elastic(NgramDraftPolicy::ForceOff, false, /*low_hit=*/true);
+  const RunRes c_auto = simulate_elastic(NgramDraftPolicy::Auto, false, /*low_hit=*/true);
+  const RunRes c_on = simulate_elastic(NgramDraftPolicy::ForceOn, false, /*low_hit=*/true);
+  CHECK(c_auto.tokens == c_off.tokens);
+  CHECK(c_on.tokens == c_off.tokens);
+  CHECK(c_auto.tel.auto_cooloff_triggers >= 1 && c_auto.tel.auto_cooloff_steps > 0);
+  CHECK(c_on.tel.auto_cooloff_triggers == 0);
+
+  // 4) Live HTTP /v1/policy disable_ngram_draft toggle on ChatServer cleanly suppresses drafting and re-enables.
+  TempDirGuard tmp("ingine_ong1_policy_test");
+  write_minimal_qwen_fixture(tmp.dir);
+  const ChatFormat fmt = ChatFormat::load(tmp.dir);
+  FakeGenerator gen(fmt.tokenizer(), "ong1-elastic-test", 4096,
+                    [](std::span<const std::int32_t>) -> FakeGenerator::Output {
+                      return std::string("alpha beta gamma alpha beta gamma alpha beta gamma<|im_end|>");
+                    },
+                    /*token_delay=*/0.0, /*loop_passes=*/1, ingine::model::KvCacheMode::PerPass,
+                    /*allow_last_full=*/false);
+  NgramDraftConfig hcfg;
+  hcfg.policy = NgramDraftPolicy::Auto;
+  hcfg.min_n = 3;
+  hcfg.max_n = 5;
+  hcfg.gamma = 4;
+  gen.set_ngram_draft_config(hcfg);
+
+  ingine::serve::ServerOptions sopts;
+  sopts.model_id = "ong1-elastic-test";
+  ChatServer srv(gen, fmt, sopts);
+  CHECK(srv.bind("127.0.0.1", 0));
+  srv.start();
+  httplib::Client cli("127.0.0.1", srv.port());
+
+  Json chat_body = {{"model", "ong1-elastic-test"},
+                    {"messages", Json::array({{{"role", "user"}, {"content", "alpha beta gamma alpha beta gamma"}}})},
+                    {"max_tokens", 128},
+                    {"temperature", 0.0},
+                    {"enable_thinking", false}};
+
+  // Disable via POST /v1/policy -> X-Ingine-Ngram-Active=false, 0 draft rounds!
+  httplib::Headers csrf = {{"X-Ingine-Policy-Mutation", "1"}};
+  auto p_off = cli.Post("/v1/policy", csrf, R"({"ngram_draft":"off"})", "application/json");
+  CHECK(p_off && p_off->status == 200);
+  auto r_dis = cli.Post("/v1/chat/completions", chat_body.dump(), "application/json");
+  CHECK(r_dis && r_dis->status == 200);
+  CHECK(r_dis->get_header_value("X-Ingine-Ngram-Active") == "false");
+  CHECK(!r_dis->has_header("X-Ingine-Ngram-Draft-Rounds"));
+
+  // Re-enable via POST /v1/policy -> X-Ingine-Ngram-Active=true, live rounds & accepted > 0!
+  auto p_auto = cli.Post("/v1/policy", csrf, R"({"ngram_draft":"auto"})", "application/json");
+  CHECK(p_auto && p_auto->status == 200);
+  auto r_ena = cli.Post("/v1/chat/completions", chat_body.dump(), "application/json");
+  CHECK(r_ena && r_ena->status == 200);
+  CHECK(r_ena->get_header_value("X-Ingine-Ngram-Active") == "true");
+  CHECK(r_ena->has_header("X-Ingine-Ngram-Draft-Rounds"));
+  CHECK(std::stoi(r_ena->get_header_value("X-Ingine-Ngram-Draft-Accepted")) > 0);
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -738,6 +1125,10 @@ int main() {
     test_lossless_sampled_rejection_zero_kl();
     test_capabilities_validation_all_five_families();
     test_http_ngram_draft_headers_and_policy_override();
+    test_elastic_arm3_ngram_config_and_table_scaling();
+    test_elastic_arm3_activation_guards();
+    test_elastic_arm3_verify_width_and_commit_math();
+    test_elastic_arm3_end_to_end_decode_parity_loop_and_policy();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "serve_ngram_drafter FAILED: %s\n", e.what());
     return 1;
@@ -746,6 +1137,6 @@ int main() {
     std::fprintf(stderr, "serve_ngram_drafter FAILED with %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("serve_ngram_drafter: ALL 9 TESTS PASSED\n");
+  std::printf("serve_ngram_drafter: ALL 13 TESTS PASSED\n");
   return 0;
 }

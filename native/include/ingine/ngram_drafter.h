@@ -24,6 +24,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -732,6 +733,88 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
   }
   ++res.count;
   return res;
+}
+
+// Cap scaled elastic-KV suffix tables at 524,288 slots/level (~24 MiB host RAM across 3 levels, zero VRAM)
+// so 131K..512K+ prompts retain early-file context without unbounded memory growth.
+inline constexpr std::size_t kElasticNgramMaxTableSlots = 524288u;
+
+struct ElasticNgramStepPlan {
+  int k = 0;         // number of draft tokens to verify (0 => single width-1 decode step)
+  int chosen_m = 1;  // Runtime verify width M >= 1 + k (1 on miss/fallback)
+};
+
+// Resolve effective NgramDraftConfig for >131K elastic-arm3 decode: applies per-request policy override,
+// Inkling Auto breakeven floor matching dense decode, and power-of-two table scaling up to 524,288 slots.
+[[nodiscard]] inline NgramDraftConfig resolve_elastic_ngram_config(
+    const NgramDraftConfig& base_cfg, std::optional<NgramDraftPolicy> req_policy, std::size_t prompt_len,
+    bool apply_auto_floor = true) {
+  NgramDraftConfig cfg = base_cfg;
+  if (req_policy.has_value()) {
+    cfg.policy = *req_policy;
+  }
+  if (cfg.policy == NgramDraftPolicy::Auto && apply_auto_floor) {
+    cfg.min_accept_rate = std::max(cfg.min_accept_rate, 0.50f);
+    cfg.min_ewma_rounds = std::min(cfg.min_ewma_rounds, 3);
+    cfg.cooloff_steps = std::max(cfg.cooloff_steps, 64);
+  }
+  if (cfg.enabled() && prompt_len > cfg.table_slots) {
+    std::size_t slots = cfg.table_slots;
+    while (slots < prompt_len && slots < kElasticNgramMaxTableSlots) {
+      slots <<= 1u;
+    }
+    cfg.table_slots = std::min(slots, kElasticNgramMaxTableSlots);
+  }
+  cfg.validate();
+  return cfg;
+}
+
+// Returns true iff elastic-arm3 speculative suffix drafting should engage for this request.
+// ForceOff, /v1/policy disable_ngram_draft, TokenMasker constrained decoding, or absent verify widths
+// all preserve the exact 1-token path.
+[[nodiscard]] inline bool elastic_ngram_draft_active(const NgramDraftConfig& eff_cfg, bool disable_ngram_draft,
+                                                     bool has_logit_masker, bool has_verify_widths) noexcept {
+  return eff_cfg.enabled() && !disable_ngram_draft && !has_logit_masker && has_verify_widths;
+}
+
+// Choose Runtime verify width M for an elastic-arm3 step bounded by both physical VRAM slots (`phys_room =
+// max_ctx - active_len`) and logical context headroom (`logical_room = max_model_len - logical_pos`).
+[[nodiscard]] inline ElasticNgramStepPlan select_elastic_ngram_verify_width(
+    int proposed_k, int remaining_tokens, int phys_room, int logical_room,
+    std::span<const int> verify_widths) noexcept {
+  const int step_room = std::min(phys_room, logical_room);
+  if (proposed_k <= 0 || remaining_tokens < 2 || step_room < 2 || verify_widths.empty()) {
+    return ElasticNgramStepPlan{0, 1};
+  }
+  int k = std::min({proposed_k, remaining_tokens - 1, step_room - 1, kNgramDraftMaxGamma});
+  if (k <= 0) return ElasticNgramStepPlan{0, 1};
+
+  int chosen_m = 0;
+  for (int w : verify_widths) {
+    if (w >= 1 + k && w <= step_room) {
+      if (chosen_m == 0 || w < chosen_m) chosen_m = w;
+    }
+  }
+  if (chosen_m >= 1 + k) {
+    return ElasticNgramStepPlan{k, chosen_m};
+  }
+
+  int best_w = 0;
+  for (int w : verify_widths) {
+    if (w >= 2 && w <= step_room && w > best_w) best_w = w;
+  }
+  if (best_w >= 2) {
+    return ElasticNgramStepPlan{std::min(k, best_w - 1), best_w};
+  }
+  return ElasticNgramStepPlan{0, 1};
+}
+
+// Compute the number of verified rows [anchor, d_0, ..., d_{accepted-1}] to commit before rollback.
+// Clamped to [1, chosen_m] so Runtime::rollback never receives an out-of-range commit count.
+[[nodiscard]] inline int elastic_ngram_commit_count(int accepted, int emitted_this_round, bool ending,
+                                                    int chosen_m) noexcept {
+  const int raw = ending ? emitted_this_round : (1 + accepted);
+  return std::clamp(raw, 1, std::max(1, chosen_m));
 }
 
 }  // namespace ingine::model
