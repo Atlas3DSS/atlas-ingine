@@ -23,6 +23,8 @@ namespace ingine::serve {
 
 using PackJson = nlohmann::ordered_json;
 
+inline constexpr std::size_t kMaxStrictJsonDepth = 64u;
+
 enum class VoiTier : std::uint8_t {
   Green = 0,
   Yellow = 1,
@@ -69,6 +71,12 @@ struct VoiIngressStats {
   std::uint64_t yellow_high_repetition = 0;
   std::uint64_t yellow_ambiguous = 0;
 
+  // Explicit truncation telemetry (never silently drops entries past max_depth or max_files_seen).
+  bool truncated_depth = false;
+  std::uint64_t truncated_depth_count = 0;
+  bool truncated_file_limit = false;
+  std::uint64_t truncated_file_limit_count = 0;
+
   // Bounded audit sample of per-file decisions (capped to keep status JSON compact).
   std::vector<VoiDecisionRecord> decisions;
 };
@@ -88,6 +96,11 @@ struct DropinPackOptions {
   std::size_t max_green_line_len = 4096u;
   std::size_t max_decision_audit_rows = 128u;
   std::string default_namespace = "default";
+  // Optional explicit allowlist of canonical root directories for HTTP POST /v1/pack path loads.
+  std::vector<std::filesystem::path> allowed_roots;
+  // When true (HTTP POST /v1/pack), refuses system/virtual roots (/etc, /proc, /sys, /dev, ...)
+  // and enforces allowed_roots if non-empty.
+  bool enforce_safe_http_roots = false;
 };
 
 // Prepared off-lock artifact ready for atomic swap into ChatServer under policy_mu_.
@@ -112,8 +125,9 @@ struct PreparedDropinPack {
   double l1_probe_lookup_ns = 0.0;
   bool l1_probe_hit = false;
 
-  // L2: Verified Ledger canonical JSON snapshot (GREEN extracted facts + YELLOW reversible pointers
+  // L2: Verified Ledger canonical entries & JSON snapshot (GREEN extracted facts + YELLOW reversible pointers
   //     + verified read-only SQLite WAL records if present).
+  std::vector<ledger::VerifiedLedgerEntry> l2_entries;
   std::string l2_snapshot_json;
   bool l2_has_entries = false;
   bool l2_sqlite_wal_loaded = false;
@@ -173,21 +187,39 @@ struct PackRuntimeStatus {
   std::uint64_t l3_overlay_bytes = 0;
 };
 
-// Rejects any JSON containing duplicate keys at any nesting depth or non-finite numbers (FS-0161).
-// Throws std::invalid_argument on syntax error, duplicate key, or non-finite value.
+// Truncates UTF-8 text to at most max_bytes without ever splitting a multibyte UTF-8 codepoint.
+std::string utf8_safe_prefix(std::string_view sv, std::size_t max_bytes);
+
+// Iterative O(n), O(1)-stack pre-parse guard rejecting UTF-8 BOM and JSON nesting depth > max_depth.
+// Must run before any recursive nlohmann::json parse or dump.
+void validate_json_depth_iterative(std::string_view json_text, std::size_t max_depth = kMaxStrictJsonDepth);
+
+// Rejects any JSON with UTF-8 BOM, nesting depth > kMaxStrictJsonDepth, duplicate keys at any depth,
+// or non-finite numbers (FS-0161). Throws std::invalid_argument on failure.
 void validate_strict_json_no_duplicates(std::string_view json_text);
 
 // Returns true if raw path is empty, contains NUL bytes, or contains a '..' traversal component.
 bool has_path_traversal(std::string_view raw_path) noexcept;
 
-// Checks secret filename / content heuristics and binary heuristics (exposed for deterministic unit tests).
+// Returns true if a snippet label is empty, contains NUL/'..', or is an absolute path (/etc/shadow, C:\...).
+bool has_unsafe_relative_label(std::string_view label) noexcept;
+
+// Returns true if canonical path is a sensitive system/virtual root (/, /etc, /proc, /sys, /dev, /boot, /root, ...).
+bool is_forbidden_http_pack_root(std::string_view canonical_path) noexcept;
+
+// Checks secret filename / content heuristics, prompt-injection ingress guard, and UTF-8 validity.
 bool is_secret_filename(std::string_view relpath) noexcept;
 bool contains_secret_content(std::string_view text) noexcept;
+bool contains_pack_prompt_injection(std::string_view text);
 bool is_valid_utf8_text(std::string_view bytes) noexcept;
 
+// Serializes a verified ledger entry list into a canonical hash-chained JSON snapshot string.
+std::string build_verified_ledger_snapshot_json(const std::vector<ledger::VerifiedLedgerEntry>& entries,
+                                                const std::string& default_ns, const std::string& seed_sha256);
+
 // Builds a prepared drop-in pack off-lock from a local directory or portable .ong file.
-// Strictly enforces FS-0075 (lstat S_ISREG, st_nlink == 1, O_NOFOLLOW + fstat) and the
-// Red/Yellow/Green VoI ingress gate. Throws std::invalid_argument on invalid/hostile root paths.
+// Strictly enforces FS-0075 (descriptor-anchored openat/fstatat/O_NOFOLLOW + S_ISREG + st_nlink == 1)
+// and the Red/Yellow/Green VoI ingress gate. Throws std::invalid_argument on invalid/hostile root paths.
 PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& path,
                                                  const text::Tokenizer& tokenizer,
                                                  const DropinPackOptions& options = {});

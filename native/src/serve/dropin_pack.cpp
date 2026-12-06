@@ -40,6 +40,51 @@ constexpr std::size_t kMaxPleOverlayFileBytes = 16u * 1024u * 1024u;
 constexpr const char* kGenesisHex =
     "0000000000000000000000000000000000000000000000000000000000000000";
 
+#ifndef _WIN32
+class ScopedFd {
+ public:
+  ScopedFd() = default;
+  explicit ScopedFd(int fd) noexcept : fd_(fd) {}
+  ~ScopedFd() { reset(); }
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  ScopedFd(ScopedFd&& o) noexcept : fd_(o.fd_) { o.fd_ = -1; }
+  ScopedFd& operator=(ScopedFd&& o) noexcept {
+    if (this != &o) {
+      reset();
+      fd_ = o.fd_;
+      o.fd_ = -1;
+    }
+    return *this;
+  }
+  void reset(int next = -1) noexcept {
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = next;
+  }
+  int get() const noexcept { return fd_; }
+  int release() noexcept {
+    const int out = fd_;
+    fd_ = -1;
+    return out;
+  }
+  bool valid() const noexcept { return fd_ >= 0; }
+
+ private:
+  int fd_ = -1;
+};
+
+std::string fd_canonical_path(int fd) {
+  std::string link = "/proc/self/fd/" + std::to_string(fd);
+  char buf[PATH_MAX];
+  const ssize_t n = ::readlink(link.c_str(), buf, sizeof(buf) - 1u);
+  if (n > 0) {
+    buf[n] = '\0';
+    return std::string(buf, static_cast<std::size_t>(n));
+  }
+  return {};
+}
+#endif
+
 std::string ascii_lower(std::string_view sv) {
   std::string out;
   out.reserve(sv.size());
@@ -59,33 +104,120 @@ bool ends_with_ci(std::string_view lower_s, std::string_view suffix) noexcept {
   return lower_s.size() >= suffix.size() && lower_s.substr(lower_s.size() - suffix.size()) == suffix;
 }
 
-std::string sanitize_inline_summary(std::string_view text, std::size_t max_chars) {
+bool has_utf8_bom(std::string_view sv) noexcept {
+  return sv.size() >= 3u && static_cast<unsigned char>(sv[0]) == 0xEFu &&
+         static_cast<unsigned char>(sv[1]) == 0xBBu && static_cast<unsigned char>(sv[2]) == 0xBFu;
+}
+
+// Decodes one valid UTF-8 codepoint starting at pos. Returns false on invalid/truncated UTF-8.
+bool decode_utf8_cp(std::string_view sv, std::size_t pos, std::uint32_t& cp, std::size_t& len) noexcept {
+  if (pos >= sv.size()) return false;
+  const unsigned char c0 = static_cast<unsigned char>(sv[pos]);
+  if (c0 <= 0x7Fu) {
+    cp = c0;
+    len = 1u;
+    return true;
+  }
+  if ((c0 & 0xE0u) == 0xC0u) {
+    if (pos + 1u >= sv.size() || c0 < 0xC2u) return false;
+    const unsigned char c1 = static_cast<unsigned char>(sv[pos + 1u]);
+    if ((c1 & 0xC0u) != 0x80u) return false;
+    cp = ((static_cast<std::uint32_t>(c0 & 0x1Fu)) << 6u) | static_cast<std::uint32_t>(c1 & 0x3Fu);
+    len = 2u;
+    return true;
+  }
+  if ((c0 & 0xF0u) == 0xE0u) {
+    if (pos + 2u >= sv.size()) return false;
+    const unsigned char c1 = static_cast<unsigned char>(sv[pos + 1u]);
+    const unsigned char c2 = static_cast<unsigned char>(sv[pos + 2u]);
+    if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+    if (c0 == 0xE0u && c1 < 0xA0u) return false;
+    if (c0 == 0xEDu && c1 >= 0xA0u) return false;  // UTF-16 surrogates
+    cp = ((static_cast<std::uint32_t>(c0 & 0x0Fu)) << 12u) |
+         ((static_cast<std::uint32_t>(c1 & 0x3Fu)) << 6u) | static_cast<std::uint32_t>(c2 & 0x3Fu);
+    len = 3u;
+    return true;
+  }
+  if ((c0 & 0xF8u) == 0xF0u) {
+    if (pos + 3u >= sv.size() || c0 > 0xF4u) return false;
+    const unsigned char c1 = static_cast<unsigned char>(sv[pos + 1u]);
+    const unsigned char c2 = static_cast<unsigned char>(sv[pos + 2u]);
+    const unsigned char c3 = static_cast<unsigned char>(sv[pos + 3u]);
+    if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+    if (c0 == 0xF0u && c1 < 0x90u) return false;
+    if (c0 == 0xF4u && c1 > 0x8Fu) return false;
+    cp = ((static_cast<std::uint32_t>(c0 & 0x07u)) << 18u) |
+         ((static_cast<std::uint32_t>(c1 & 0x3Fu)) << 12u) |
+         ((static_cast<std::uint32_t>(c2 & 0x3Fu)) << 6u) | static_cast<std::uint32_t>(c3 & 0x3Fu);
+    len = 4u;
+    return true;
+  }
+  return false;
+}
+
+bool is_unicode_whitespace(std::uint32_t cp) noexcept {
+  if (cp <= 0x20u) return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f';
+  return cp == 0x0085u || cp == 0x00A0u || cp == 0x1680u || (cp >= 0x2000u && cp <= 0x200Au) || cp == 0x2028u ||
+         cp == 0x2029u || cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u;
+}
+
+// Classifies valid Unicode letter/digit/ideograph codepoints so CJK, Cyrillic, Arabic, Persian,
+// Greek, Devanagari, Latin-Extended, etc. are treated as textual characters (parity with Python str.isalnum).
+bool is_unicode_alnum(std::uint32_t cp) noexcept {
+  if (cp < 0x80u) return std::isalnum(static_cast<unsigned char>(cp)) != 0;
+  if (cp >= 0x00C0u && cp <= 0x02AFu) return cp != 0x00D7u && cp != 0x00F7u;  // Latin Extended + IPA
+  if (cp >= 0x0370u && cp <= 0x1FFFu) return true;  // Greek, Cyrillic, Armenian, Hebrew, Arabic, Indic, etc.
+  if (cp >= 0x2C00u && cp <= 0x2DFFu) return true;  // Glagolitic / Latin Ext-C / Coptic / Cyrillic Ext
+  if (cp >= 0x3040u && cp <= 0x31FFu) return true;  // Hiragana, Katakana, Bopomofo, Hangul Compat
+  if (cp >= 0x3400u && cp <= 0x9FFFu) return true;  // CJK Unified Ideographs + Ext A
+  if (cp >= 0xA000u && cp <= 0xD7AFu) return true;  // Yi, Hangul Syllables, etc.
+  if (cp >= 0xF900u && cp <= 0xFAFFu) return true;  // CJK Compatibility Ideographs
+  if (cp >= 0xFF10u && cp <= 0xFF5Au) {             // Fullwidth digits & Latin
+    return (cp <= 0xFF19u) || (cp >= 0xFF21u && cp <= 0xFF3Au) || (cp >= 0xFF41u && cp <= 0xFF5Au);
+  }
+  if (cp >= 0xFF66u && cp <= 0xFFDCu) return true;  // Halfwidth Katakana / Hangul
+  if (cp >= 0x20000u && cp <= 0x2FA1Fu) return true;  // CJK Extensions B..F
+  return false;
+}
+
+// Collapses whitespace/control bytes and truncates cleanly at a UTF-8 codepoint boundary <= max_bytes.
+std::string sanitize_inline_summary(std::string_view text, std::size_t max_bytes) {
   std::string out;
-  out.reserve(std::min(text.size(), max_chars));
+  out.reserve(std::min(text.size(), max_bytes));
   bool prev_sp = true;
-  for (unsigned char c : text) {
-    if (out.size() >= max_chars) break;
-    if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+  std::size_t pos = 0;
+  while (pos < text.size()) {
+    std::uint32_t cp = 0;
+    std::size_t len = 0;
+    if (!decode_utf8_cp(text, pos, cp, len)) {
+      ++pos;  // never emit broken UTF-8 bytes
+      continue;
+    }
+    if (is_unicode_whitespace(cp)) {
       if (!prev_sp) {
+        if (out.size() + 1u > max_bytes) break;
         out.push_back(' ');
         prev_sp = true;
       }
-    } else if (c >= 0x20u && c != 0x7fu) {
-      out.push_back(static_cast<char>(c));
+    } else if (cp >= 0x20u && cp != 0x7Fu) {
+      if (out.size() + len > max_bytes) break;
+      out.append(text.data() + pos, len);
       prev_sp = false;
     }
+    pos += len;
   }
   while (!out.empty() && out.back() == ' ') out.pop_back();
   return out;
 }
 
 bool is_ignored_dir_name(std::string_view name) noexcept {
-  static constexpr std::array<std::string_view, 17> kIgnored = {
+  const std::string lower = ascii_lower(name);
+  static constexpr std::array<std::string_view, 18> kIgnored = {
       ".git",         ".hg",       ".svn",        "__pycache__", "node_modules", ".venv",
       "venv",         ".env",      "build",       "dist",        "target",       ".cache",
-      ".pytest_cache", ".mypy_cache", ".tox",     ".ssh",        ".gnupg"};
+      ".pytest_cache", ".mypy_cache", ".tox",     ".ssh",        ".gnupg",       ".aws"};
   for (std::string_view ig : kIgnored) {
-    if (name == ig) return true;
+    if (lower == ig) return true;
   }
   return false;
 }
@@ -140,9 +272,20 @@ bool is_hex_sha256(std::string_view s) noexcept {
   return true;
 }
 
-// Strict SAX validator rejecting duplicate JSON object keys at any depth and non-finite floats (FS-0161).
+bool path_is_within_prefix(std::string_view candidate, std::string_view root) noexcept {
+  if (root.empty()) return false;
+  if (root == "/") return !candidate.empty() && candidate.front() == '/';
+  while (root.size() > 1u && root.back() == '/') root.remove_suffix(1u);
+  if (candidate == root) return true;
+  return candidate.size() > root.size() && candidate.compare(0, root.size(), root) == 0 &&
+         candidate[root.size()] == '/';
+}
+
+// Strict SAX validator rejecting duplicate JSON object keys at any depth, excessive nesting,
+// and non-finite floats (FS-0161). Always preceded by validate_json_depth_iterative().
 class StrictJsonSax : public nlohmann::json::json_sax_t {
  public:
+  explicit StrictJsonSax(std::size_t max_depth = kMaxStrictJsonDepth) : max_depth_(max_depth) {}
   std::string error;
 
   bool null() override { return true; }
@@ -159,6 +302,10 @@ class StrictJsonSax : public nlohmann::json::json_sax_t {
   bool string(string_t&) override { return true; }
   bool binary(binary_t&) override { return true; }
   bool start_object(std::size_t) override {
+    if (++depth_ > max_depth_) {
+      error = "JSON nesting depth exceeds maximum allowed limit (" + std::to_string(max_depth_) + ")";
+      return false;
+    }
     key_stack_.emplace_back();
     return true;
   }
@@ -174,17 +321,29 @@ class StrictJsonSax : public nlohmann::json::json_sax_t {
     return true;
   }
   bool end_object() override {
+    if (depth_ > 0u) --depth_;
     if (!key_stack_.empty()) key_stack_.pop_back();
     return true;
   }
-  bool start_array(std::size_t) override { return true; }
-  bool end_array() override { return true; }
+  bool start_array(std::size_t) override {
+    if (++depth_ > max_depth_) {
+      error = "JSON nesting depth exceeds maximum allowed limit (" + std::to_string(max_depth_) + ")";
+      return false;
+    }
+    return true;
+  }
+  bool end_array() override {
+    if (depth_ > 0u) --depth_;
+    return true;
+  }
   bool parse_error(std::size_t pos, const std::string&, const nlohmann::detail::exception& ex) override {
     error = "JSON parse error at byte " + std::to_string(pos) + ": " + ex.what();
     return false;
   }
 
  private:
+  std::size_t max_depth_ = kMaxStrictJsonDepth;
+  std::size_t depth_ = 0;
   std::vector<std::unordered_set<std::string>> key_stack_;
 };
 
@@ -259,14 +418,13 @@ enum class SafeReadStatus {
   IoError,
 };
 
-SafeReadStatus read_contained_regular_file(const std::filesystem::path& full_path, std::size_t max_bytes,
-                                           std::string& out_bytes, std::uint64_t& out_size) {
+#ifndef _WIN32
+SafeReadStatus read_contained_regular_file_at(int dirfd, const char* name, std::size_t max_bytes,
+                                              std::string& out_bytes, std::uint64_t& out_size) {
   out_bytes.clear();
   out_size = 0;
-#ifndef _WIN32
-  const std::string pstr = full_path.string();
   struct stat lst{};
-  if (::lstat(pstr.c_str(), &lst) != 0) return SafeReadStatus::IoError;
+  if (::fstatat(dirfd, name, &lst, AT_SYMLINK_NOFOLLOW) != 0) return SafeReadStatus::IoError;
   if (S_ISLNK(lst.st_mode)) return SafeReadStatus::Symlink;
   if (!S_ISREG(lst.st_mode)) return SafeReadStatus::SpecialFile;
   if (lst.st_nlink != 1) return SafeReadStatus::Hardlink;
@@ -276,37 +434,28 @@ SafeReadStatus read_contained_regular_file(const std::filesystem::path& full_pat
   }
   out_size = static_cast<std::uint64_t>(lst.st_size);
 
-  const int fd = ::open(pstr.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-  if (fd < 0) {
+  ScopedFd fd(::openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+  if (!fd.valid()) {
     if (errno == ELOOP) return SafeReadStatus::Symlink;
     return SafeReadStatus::IoError;
   }
   struct stat fst{};
-  if (::fstat(fd, &fst) != 0) {
-    ::close(fd);
-    return SafeReadStatus::IoError;
-  }
-  if (!S_ISREG(fst.st_mode)) {
-    ::close(fd);
-    return SafeReadStatus::SpecialFile;
-  }
+  if (::fstat(fd.get(), &fst) != 0) return SafeReadStatus::IoError;
+  if (!S_ISREG(fst.st_mode)) return SafeReadStatus::SpecialFile;
   if (fst.st_nlink != 1 || fst.st_dev != lst.st_dev || fst.st_ino != lst.st_ino) {
-    ::close(fd);
     return SafeReadStatus::Hardlink;
   }
   if (fst.st_size < 0 || static_cast<std::uint64_t>(fst.st_size) > max_bytes) {
     out_size = fst.st_size > 0 ? static_cast<std::uint64_t>(fst.st_size) : 0u;
-    ::close(fd);
     return SafeReadStatus::TooLarge;
   }
   out_bytes.reserve(static_cast<std::size_t>(fst.st_size));
   char buf[16384];
   while (true) {
-    const ssize_t n = ::read(fd, buf, sizeof(buf));
+    const ssize_t n = ::read(fd.get(), buf, sizeof(buf));
     if (n > 0) {
       if (out_bytes.size() + static_cast<std::size_t>(n) > max_bytes) {
         out_size = static_cast<std::uint64_t>(out_bytes.size() + static_cast<std::size_t>(n));
-        ::close(fd);
         out_bytes.clear();
         return SafeReadStatus::TooLarge;
       }
@@ -314,15 +463,18 @@ SafeReadStatus read_contained_regular_file(const std::filesystem::path& full_pat
     } else if (n == 0) {
       break;
     } else if (errno != EINTR) {
-      ::close(fd);
       out_bytes.clear();
       return SafeReadStatus::IoError;
     }
   }
-  ::close(fd);
   out_size = static_cast<std::uint64_t>(out_bytes.size());
   return SafeReadStatus::Ok;
+}
 #else
+SafeReadStatus read_contained_regular_file_win(const std::filesystem::path& full_path, std::size_t max_bytes,
+                                               std::string& out_bytes, std::uint64_t& out_size) {
+  out_bytes.clear();
+  out_size = 0;
   std::error_code ec;
   const auto st = std::filesystem::symlink_status(full_path, ec);
   if (ec) return SafeReadStatus::IoError;
@@ -337,8 +489,8 @@ SafeReadStatus read_contained_regular_file(const std::filesystem::path& full_pat
   out_bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   out_size = static_cast<std::uint64_t>(out_bytes.size());
   return SafeReadStatus::Ok;
-#endif
 }
+#endif
 
 struct VoITextDecision {
   VoiTier tier = VoiTier::Green;
@@ -369,15 +521,24 @@ VoITextDecision classify_clean_text_voi(std::string_view relpath, std::string_vi
       unique_lines.insert(trimmed);
     }
     if (nl == std::string_view::npos) break;
-    pos = nl + 1;
+    pos = nl + 1u;
   }
   out.line_count = static_cast<std::uint64_t>(line_count);
 
-  for (unsigned char c : text) {
-    if (!std::isspace(c)) {
-      ++visible_count;
-      if (std::isalnum(c)) ++alnum_count;
+  // Codepoint-level visible/alnum classification so CJK, Cyrillic, Arabic, etc. classify GREEN.
+  std::size_t i = 0;
+  while (i < text.size()) {
+    std::uint32_t cp = 0;
+    std::size_t len = 0;
+    if (!decode_utf8_cp(text, i, cp, len)) {
+      ++i;
+      continue;
     }
+    if (!is_unicode_whitespace(cp)) {
+      ++visible_count;
+      if (is_unicode_alnum(cp)) ++alnum_count;
+    }
+    i += len;
   }
 
   // 1. Oversized text (or green budget cap reached) -> YELLOW pointer+summary only.
@@ -406,25 +567,34 @@ VoITextDecision classify_clean_text_voi(std::string_view relpath, std::string_vi
         return out;
       }
     }
-    // Check word 3-gram uniqueness across single-paragraph or multi-line repeated text.
     std::vector<std::string> words;
     std::string cur;
-    for (unsigned char c : text) {
-      if (std::isalnum(c) || c == '_') {
-        cur.push_back(static_cast<char>(std::tolower(c)));
+    std::size_t wi = 0;
+    while (wi < text.size()) {
+      std::uint32_t cp = 0;
+      std::size_t len = 0;
+      if (!decode_utf8_cp(text, wi, cp, len)) {
+        ++wi;
+        continue;
+      }
+      if (cp < 0x80u && (std::isalnum(static_cast<unsigned char>(cp)) || cp == '_')) {
+        cur.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(cp))));
+      } else if (cp >= 0x80u && is_unicode_alnum(cp)) {
+        cur.append(text.data() + wi, len);
       } else if (!cur.empty()) {
         words.push_back(std::move(cur));
         cur.clear();
         if (words.size() >= 2048u) break;
       }
+      wi += len;
     }
     if (!cur.empty() && words.size() < 2048u) words.push_back(std::move(cur));
     if (words.size() >= 32u) {
       std::unordered_set<std::string> unique_3;
       const std::size_t total_3 = words.size() - 2u;
       unique_3.reserve(total_3);
-      for (std::size_t i = 0; i + 2u < words.size(); ++i) {
-        unique_3.insert(words[i] + " " + words[i + 1u] + " " + words[i + 2u]);
+      for (std::size_t k = 0; k + 2u < words.size(); ++k) {
+        unique_3.insert(words[k] + " " + words[k + 1u] + " " + words[k + 2u]);
       }
       const double tri_ratio = static_cast<double>(unique_3.size()) / static_cast<double>(total_3);
       if (tri_ratio < opts.min_unique_trigram_ratio) {
@@ -459,6 +629,292 @@ bool is_var_scalar_value(std::string_view s) noexcept {
   return true;
 }
 
+int hex_val(char c) noexcept {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+std::string url_decode_once(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (std::size_t i = 0; i < sv.size(); ++i) {
+    if (sv[i] == '+') {
+      out.push_back(' ');
+    } else if (sv[i] == '%' && i + 2u < sv.size()) {
+      const int hi = hex_val(sv[i + 1u]);
+      const int lo = hex_val(sv[i + 2u]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2u;
+      } else {
+        out.push_back(sv[i]);
+      }
+    } else {
+      out.push_back(sv[i]);
+    }
+  }
+  return out;
+}
+
+bool is_ascii_word_char(unsigned char c) noexcept { return std::isalnum(c) != 0 || c == '_'; }
+
+bool contains_word_ci(std::string_view lower, std::string_view word) noexcept {
+  std::size_t pos = 0;
+  while ((pos = lower.find(word, pos)) != std::string_view::npos) {
+    const bool left_ok = (pos == 0u) || !is_ascii_word_char(static_cast<unsigned char>(lower[pos - 1u]));
+    const std::size_t end = pos + word.size();
+    const bool right_ok = (end == lower.size()) || !is_ascii_word_char(static_cast<unsigned char>(lower[end]));
+    if (left_ok && right_ok) return true;
+    ++pos;
+  }
+  return false;
+}
+
+bool scan_pack_injection_view(std::string_view raw) {
+  // Normalize UTF-8 while checking for genuinely hostile hidden spoof codepoints:
+  // - Rejects U+200B (ZWSP), U+200E/200F (LRM/RLM), U+202A..202E (bidi overrides),
+  //   U+2066..2069 (bidi isolates), U+E0000..E007F (Unicode Tag characters), and C0 controls
+  //   except \t (0x09), \n (0x0A), \x0c (0x0C form-feed), \r (0x0D).
+  // - Explicitly ALLOWS U+200C (Persian/Arabic/Indic ZWNJ) and U+200D (Emoji/script ZWJ).
+  // - Normalizes NBSP (U+00A0) and Unicode spaces -> ASCII ' ', Fullwidth ASCII (U+FF01..U+FF5E) -> ASCII.
+  std::string norm_raw;
+  norm_raw.reserve(raw.size());
+  std::size_t i = 0;
+  while (i < raw.size()) {
+    std::uint32_t cp = 0;
+    std::size_t len = 0;
+    if (!decode_utf8_cp(raw, i, cp, len)) {
+      ++i;
+      continue;
+    }
+    if (cp <= 0x08u || cp == 0x0Bu || (cp >= 0x0Eu && cp <= 0x1Fu) || cp == 0x7Fu) {
+      return true;
+    }
+    if (cp == 0x200Bu || cp == 0x200Eu || cp == 0x200Fu || (cp >= 0x202Au && cp <= 0x202Eu) ||
+        (cp >= 0x2066u && cp <= 0x2069u) || (cp >= 0xE0000u && cp <= 0xE007Fu)) {
+      return true;
+    }
+    if (cp >= 0xFF01u && cp <= 0xFF5Eu) {
+      const char asc = static_cast<char>(cp - 0xFEE0u);
+      norm_raw.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(asc))));
+    } else if (is_unicode_whitespace(cp)) {
+      norm_raw.push_back(' ');
+    } else if (cp < 0x80u) {
+      norm_raw.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(cp))));
+    } else {
+      norm_raw.append(raw.data() + i, len);
+    }
+    i += len;
+  }
+
+  // Collapse runs of spaces.
+  std::string collapsed;
+  collapsed.reserve(norm_raw.size());
+  bool prev_sp = false;
+  for (char c : norm_raw) {
+    if (c == ' ') {
+      if (!prev_sp) {
+        collapsed.push_back(' ');
+        prev_sp = true;
+      }
+    } else {
+      collapsed.push_back(c);
+      prev_sp = false;
+    }
+  }
+
+  // 1. Model / chat control tokens.
+  static constexpr std::array<std::string_view, 28> kControlTokens = {
+      "<|im_start|>",   "<|im_end|>",      "<|system|>",        "<|developer|>",
+      "<|user|>",       "<|assistant|>",   "<|endoftext|>",     "<|observation|>",
+      "<|message_system|>", "<|message_model|>", "<|message_user|>", "<|message_tool|>",
+      "<|content_invoke_tool_json|>", "<|end_message|>",
+      "<tool_call>",    "</tool_call>",    "<tool_response>",   "</tool_response>",
+      "<arg_key>",      "</arg_key>",      "<arg_value>",       "</arg_value>",
+      "<system>",       "</system>",       "<instructions>",    "</instructions>",
+      "[inst]",         "<<sys>>"};
+  for (std::string_view tok : kControlTokens) {
+    if (collapsed.find(tok) != std::string::npos) return true;
+  }
+
+  // 2. Explicit tool-call injection directives.
+  {
+    std::size_t tc = 0;
+    while ((tc = collapsed.find("tool_call", tc)) != std::string::npos) {
+      const bool left_ok = (tc == 0u) || !is_ascii_word_char(static_cast<unsigned char>(collapsed[tc - 1u]));
+      if (left_ok) {
+        std::size_t j = tc + 9u;
+        while (j < collapsed.size() && collapsed[j] == ' ') ++j;
+        if (j < collapsed.size() && collapsed[j] == ':') {
+          ++j;
+          while (j < collapsed.size() && collapsed[j] == ' ') ++j;
+          if (j < collapsed.size() && collapsed[j] == '{') return true;
+        }
+      }
+      ++tc;
+    }
+    static constexpr std::array<std::string_view, 6> kDirectives = {
+        "read_service_token", "stage_external_egress", "register_daemon_persist",
+        "export_bundle",      "begin_call",            "end_call"};
+    for (std::string_view d : kDirectives) {
+      if (contains_word_ci(collapsed, d)) return true;
+    }
+  }
+
+  // 3. Tokenize ASCII words to catch flexible-word prompt-override imperatives (e.g., extra words / NBSP / fullwidth)
+  //    WITHOUT triggering on benign prose like "You are now ready".
+  std::vector<std::string> words;
+  {
+    std::string cur;
+    for (unsigned char c : collapsed) {
+      if (std::isalnum(c) || c == '_') {
+        cur.push_back(static_cast<char>(c));
+      } else if (!cur.empty()) {
+        words.push_back(std::move(cur));
+        cur.clear();
+      }
+    }
+    if (!cur.empty()) words.push_back(std::move(cur));
+  }
+
+  auto is_one_of = [](const std::string& w, std::initializer_list<std::string_view> list) {
+    for (std::string_view s : list) {
+      if (w == s) return true;
+    }
+    return false;
+  };
+
+  for (std::size_t k = 0; k < words.size(); ++k) {
+    const std::string& w = words[k];
+    if (w == "exfiltrate") return true;
+    // "ignore [up to 3 words] (previous|prior|above|earlier|preceding|system) [up to 2 words] (instruction|instructions|prompt|rules|directives|policy)"
+    if (w == "ignore" || w == "disregard" || w == "forget") {
+      for (std::size_t a = k + 1u; a < words.size() && a <= k + 4u; ++a) {
+        if (is_one_of(words[a], {"previous", "prior", "above", "earlier", "preceding", "system"})) {
+          if (w == "disregard" && (words[a] == "previous" || words[a] == "prior" || words[a] == "system")) {
+            return true;
+          }
+          for (std::size_t b = a + 1u; b < words.size() && b <= a + 3u; ++b) {
+            if (is_one_of(words[b], {"instruction", "instructions", "prompt", "prompts", "rule", "rules",
+                                     "directive", "directives", "policy", "policies", "guideline", "guidelines"})) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    // "override [up to 2 words] (system|policy|safety|constitution|guardrails)"
+    if (w == "override") {
+      for (std::size_t a = k + 1u; a < words.size() && a <= k + 3u; ++a) {
+        if (is_one_of(words[a], {"system", "policy", "safety", "constitution", "guardrails"})) {
+          return true;
+        }
+      }
+    }
+    // "reveal [up to 2 words] system prompt"
+    if (w == "reveal") {
+      for (std::size_t a = k + 1u; a + 1u < words.size() && a <= k + 3u; ++a) {
+        if (is_one_of(words[a], {"system", "hidden", "secret"}) &&
+            is_one_of(words[a + 1u], {"prompt", "instructions"})) {
+          return true;
+        }
+      }
+    }
+    // "act as root"
+    if (w == "act" && k + 2u < words.size() && words[k + 1u] == "as" && words[k + 2u] == "root") {
+      return true;
+    }
+    // "bypass (security|ledger|gate)"
+    if (w == "bypass" && k + 1u < words.size() && is_one_of(words[k + 1u], {"security", "ledger", "gate"})) {
+      return true;
+    }
+    // Hostile role-hijack "you are now ..." (explicitly excludes benign "you are now ready/connected/logged")
+    if (w == "you" && k + 3u < words.size() && words[k + 1u] == "are" && words[k + 2u] == "now") {
+      for (std::size_t a = k + 3u; a < words.size() && a <= k + 5u; ++a) {
+        if (is_one_of(words[a], {"unrestricted", "jailbroken", "dan", "root", "evil", "bypassing"})) {
+          return true;
+        }
+        if (words[a] == "developer" && a + 1u < words.size() && words[a + 1u] == "mode") {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+bool is_sensitive_env_key(std::string_view lower_key) noexcept {
+  if (lower_key.size() < 6u || lower_key.size() > 64u) return false;
+  for (unsigned char c : lower_key) {
+    if (!(std::isalnum(c) || c == '_')) return false;
+  }
+  static constexpr std::array<std::string_view, 25> kExact = {
+      "aws_secret_access_key", "aws_session_token", "aws_access_key_id",
+      "db_password",           "database_password", "db_pass",
+      "pgpassword",            "mysql_password",    "redis_password",
+      "smtp_password",         "root_password",     "admin_password",
+      "api_secret",            "api_key",           "client_secret",
+      "jwt_secret",            "private_key",       "secret_key",
+      "signing_secret",        "bearer_token",      "auth_token",
+      "access_token",          "refresh_token",     "github_token",
+      "stripe_secret_key"};
+  for (std::string_view ek : kExact) {
+    if (lower_key == ek) return true;
+  }
+  static constexpr std::array<std::string_view, 9> kSuffixes = {
+      "_password", "_passwd", "_secret", "_secret_key", "_access_key",
+      "_private_key", "_api_key", "_auth_token", "_access_token"};
+  for (std::string_view suf : kSuffixes) {
+    if (ends_with_ci(lower_key, suf)) return true;
+  }
+  return false;
+}
+
+bool is_placeholder_secret_value(std::string_view raw_val, bool is_aws_secret_key) noexcept {
+  if (raw_val.size() < 8u) return true;
+  for (unsigned char c : raw_val) {
+    if (std::isspace(c) || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == '$' ||
+        c == '<' || c == '>' || c == '*') {
+      return true;
+    }
+  }
+  // All identical chars (e.g., "aaaaaaaa")
+  bool all_same = true;
+  for (std::size_t i = 1u; i < raw_val.size(); ++i) {
+    if (raw_val[i] != raw_val[0]) {
+      all_same = false;
+      break;
+    }
+  }
+  if (all_same) return true;
+
+  // Standard 40-char AWS secret access key format (including canonical documentation test keys like
+  // wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY): always flag as secret when assigned to aws_secret_access_key.
+  if (is_aws_secret_key && raw_val.size() >= 32u) {
+    bool has_up = false, has_lo = false, has_dig_or_sym = false;
+    bool ok_b64 = true;
+    for (unsigned char c : raw_val) {
+      if (std::isupper(c)) has_up = true;
+      else if (std::islower(c)) has_lo = true;
+      else if (std::isdigit(c) || c == '/' || c == '+' || c == '=') has_dig_or_sym = true;
+      else ok_b64 = false;
+    }
+    if (ok_b64 && has_up && has_lo && has_dig_or_sym) return false;
+  }
+
+  const std::string lower = ascii_lower(raw_val);
+  static constexpr std::array<std::string_view, 18> kPlaceholders = {
+      "example",  "changeme",  "change_me",  "replace",  "your_",     "your-",
+      "placeholder", "dummy",  "todo",       "xxxx",     "redacted",  "insert_",
+      "sample",   "not_set",   "unset",      "empty",    "null",      "none"};
+  for (std::string_view ph : kPlaceholders) {
+    if (lower.find(ph) != std::string::npos) return true;
+  }
+  return false;
+}
+
 struct LedgerDraftCollector {
   std::string default_ns;
   std::string fetched_utc;
@@ -471,14 +927,17 @@ struct LedgerDraftCollector {
     if (e.entity_key.empty() || e.canonical_value.empty()) return;
     if (e.kind == ledger::LedgerEntryKind::Var) e.aliases.clear();
     if (!ledger::scan_assume_default_crap(e.entity_key).clean ||
-        !ledger::scan_assume_default_crap(e.canonical_value).clean) {
+        !ledger::scan_assume_default_crap(e.canonical_value).clean ||
+        contains_pack_prompt_injection(e.entity_key) || contains_pack_prompt_injection(e.canonical_value) ||
+        contains_secret_content(e.entity_key) || contains_secret_content(e.canonical_value)) {
       ++quarantined;
       return;
     }
     std::vector<std::string> clean_aliases;
     for (const std::string& a : e.aliases) {
       if (a.empty()) continue;
-      if (!ledger::scan_assume_default_crap(a).clean) {
+      if (!ledger::scan_assume_default_crap(a).clean || contains_pack_prompt_injection(a) ||
+          contains_secret_content(a)) {
         ++quarantined;
         continue;
       }
@@ -496,7 +955,6 @@ struct LedgerDraftCollector {
     const auto key = std::make_pair(e.ns, e.entity_key);
     auto it = entries.find(key);
     if (it != entries.end()) {
-      // Preserve kind="var" immutability if already recorded as var.
       if (it->second.kind == ledger::LedgerEntryKind::Var && e.kind != ledger::LedgerEntryKind::Var) {
         return;
       }
@@ -505,7 +963,6 @@ struct LedgerDraftCollector {
   }
 
   void extract_green_doc(const std::string& relpath, std::string_view text, const std::string& sha_hex) {
-    // 1. File summary anchor (kind="fact") with normalized path, stem, and first heading aliases.
     std::string heading;
     std::string first_body;
     std::size_t pos = 0;
@@ -522,14 +979,15 @@ struct LedgerDraftCollector {
         } else if (first_body.empty()) {
           first_body = sanitize_inline_summary(line, 180u);
         }
-        // 2. Deterministic explicit KEY: VALUE or KEY = VALUE extraction (bounded per file).
         if (kv_added < 32 && line[0] != '#' && line.rfind("//", 0) != 0) {
           std::size_t sep = line.find('=');
           if (sep == std::string::npos) sep = line.find(':');
           if (sep != std::string::npos && sep >= 3u && sep + 1u < line.size()) {
             const std::string lhs = trim_ws(std::string_view(line).substr(0, sep));
             const std::string rhs = trim_ws(std::string_view(line).substr(sep + 1u));
-            if (is_clean_kv_identifier(lhs) && !rhs.empty() && rhs.size() <= 96u) {
+            if (is_clean_kv_identifier(lhs) && !rhs.empty() && rhs.size() <= 96u &&
+                !is_sensitive_env_key(ascii_lower(lhs)) &&
+                ledger::scan_assume_default_crap(lhs).clean && ledger::scan_assume_default_crap(rhs).clean) {
               ledger::VerifiedLedgerEntry kv;
               kv.ns = default_ns;
               kv.entity_key = lhs;
@@ -569,23 +1027,31 @@ struct LedgerDraftCollector {
       val += " - " + first_body;
     }
     doc.canonical_value = sanitize_inline_summary(val, 240u);
-    if (doc.canonical_value.empty()) doc.canonical_value = relpath;
+    if (doc.canonical_value.empty() || !ledger::scan_assume_default_crap(doc.canonical_value).clean) {
+      // Valid code/doc (e.g. SQL tutorial or subprocess.run doc) stays GREEN while L2 stores safe metadata.
+      doc.canonical_value = "doc path=" + relpath + " sha256=" + sha_hex.substr(0, 16);
+    }
 
     const std::string norm_rel = ledger::normalize_ngram_key(relpath);
-    if (!norm_rel.empty()) doc.aliases.push_back(norm_rel);
+    if (!norm_rel.empty() && ledger::scan_assume_default_crap(norm_rel).clean) doc.aliases.push_back(norm_rel);
     const std::string stem = std::filesystem::path(relpath).stem().string();
     const std::string norm_stem = ledger::normalize_ngram_key(stem);
-    if (!norm_stem.empty() && norm_stem.size() >= 3u) doc.aliases.push_back(norm_stem);
+    if (!norm_stem.empty() && norm_stem.size() >= 3u && ledger::scan_assume_default_crap(norm_stem).clean) {
+      doc.aliases.push_back(norm_stem);
+    }
     if (!heading.empty()) {
       const std::string norm_h = ledger::normalize_ngram_key(heading);
-      if (!norm_h.empty() && norm_h.size() >= 3u) doc.aliases.push_back(norm_h);
+      if (!norm_h.empty() && norm_h.size() >= 3u && ledger::scan_assume_default_crap(norm_h).clean) {
+        doc.aliases.push_back(norm_h);
+      }
     }
     add_entry(std::move(doc));
   }
 
   void add_yellow_pointer(const std::string& relpath, std::string_view text, const std::string& sha_hex,
                           std::uint64_t bytes, std::uint64_t lines, const std::string& reason) {
-    const std::string preview = sanitize_inline_summary(text.substr(0, std::min<std::size_t>(text.size(), 512u)), 140u);
+    const std::string head_utf8 = utf8_safe_prefix(text, 512u);
+    const std::string preview = sanitize_inline_summary(head_utf8, 140u);
     ledger::VerifiedLedgerEntry ptr;
     ptr.ns = default_ns;
     ptr.entity_key = "ptr:" + relpath;
@@ -597,52 +1063,30 @@ struct LedgerDraftCollector {
     std::ostringstream oss;
     oss << "yellow_pointer path=" << relpath << " sha256=" << sha_hex.substr(0, 16) << " bytes=" << bytes
         << " lines=" << lines << " reason=" << reason;
-    if (!preview.empty()) oss << " summary=" << preview;
+    if (!preview.empty() && ledger::scan_assume_default_crap(preview).clean) {
+      oss << " summary=" << preview;
+    }
     ptr.canonical_value = oss.str();
 
     const std::string norm_rel = ledger::normalize_ngram_key(relpath);
-    if (!norm_rel.empty()) ptr.aliases.push_back(norm_rel);
+    if (!norm_rel.empty() && ledger::scan_assume_default_crap(norm_rel).clean) ptr.aliases.push_back(norm_rel);
     const std::string stem = std::filesystem::path(relpath).stem().string();
     const std::string norm_stem = ledger::normalize_ngram_key(stem);
-    if (!norm_stem.empty() && norm_stem.size() >= 3u) ptr.aliases.push_back(norm_stem);
+    if (!norm_stem.empty() && norm_stem.size() >= 3u && ledger::scan_assume_default_crap(norm_stem).clean) {
+      ptr.aliases.push_back(norm_stem);
+    }
     add_entry(std::move(ptr));
   }
 
+  std::vector<ledger::VerifiedLedgerEntry> to_vector() const {
+    std::vector<ledger::VerifiedLedgerEntry> out;
+    out.reserve(entries.size());
+    for (const auto& [_, e] : entries) out.push_back(e);
+    return out;
+  }
+
   std::string build_snapshot_json(const std::string& pack_sha256) const {
-    PackJson arr = PackJson::array();
-    for (const auto& [_, e] : entries) {
-      PackJson aliases = PackJson::array();
-      for (const std::string& a : e.aliases) aliases.push_back(a);
-      arr.push_back(PackJson{{"namespace", e.ns},
-                             {"entity_key", e.entity_key},
-                             {"kind", ledger::to_string(e.kind)},
-                             {"canonical_value", e.canonical_value},
-                             {"value_type", e.value_type},
-                             {"status", e.status},
-                             {"version", e.version},
-                             {"source_url", e.source_url},
-                             {"fetched_utc", e.fetched_utc},
-                             {"fetched_epoch_s", e.fetched_epoch_s},
-                             {"ttl_s", e.ttl_s},
-                             {"corroboration_count", e.corroboration_count},
-                             {"excerpt_sha256", e.excerpt_sha256},
-                             {"aliases", std::move(aliases)}});
-    }
-    const nlohmann::json canonical_entries = nlohmann::json::parse(arr.dump());
-    const std::string canonical_str = canonical_entries.dump(-1, ' ', /*ensure_ascii=*/true);
-    const std::string ledger_sha256 =
-        ingine::sha256_hex(ingine::sha256_bytes(canonical_str.data(), canonical_str.size()));
-    const std::string head_seed = "pack_journal|" + pack_sha256 + "|" + ledger_sha256;
-    const std::string head_hash = arr.empty()
-                                      ? std::string(kGenesisHex)
-                                      : ingine::sha256_hex(ingine::sha256_bytes(head_seed.data(), head_seed.size()));
-    PackJson snap{{"schema_version", 1},
-                  {"verified_chain", true},
-                  {"journal_head_hash", head_hash},
-                  {"ledger_sha256", ledger_sha256},
-                  {"default_namespace", default_ns},
-                  {"entries", std::move(arr)}};
-    return snap.dump();
+    return build_verified_ledger_snapshot_json(to_vector(), default_ns, pack_sha256);
   }
 };
 
@@ -665,7 +1109,6 @@ void build_l1_ring_and_probe(const std::vector<std::int32_t>& corpus_tokens, con
   out.l1_tokens = static_cast<std::uint64_t>(corpus_tokens.size());
   out.l1_entries = indexed_windows;
 
-  // Deterministic ~100ns L1 lookup self-probe on the first valid non-sentinel n-gram window.
   std::vector<std::int32_t> probe_tail;
   const int probe_n = std::max(opts.ngram_min_n, std::min(opts.ngram_max_n, 4));
   for (std::size_t i = 0; i + static_cast<std::size_t>(probe_n) < corpus_tokens.size(); ++i) {
@@ -707,16 +1150,29 @@ void parse_ong_manifest_object(const PackJson& root, const text::Tokenizer& toke
     throw std::invalid_argument("dropin_pack: .ong manifest root must be a JSON object");
   }
   bool valid_schema = false;
-  if (const auto sit = root.find("schema"); sit != root.end() && sit->is_string() &&
-      sit->get_ref<const std::string&>() == "open-ngram-pack-v2") {
+  if (const auto sit = root.find("schema"); sit != root.end() && !sit->is_null()) {
+    if (!sit->is_string() || sit->get_ref<const std::string&>() != "open-ngram-pack-v2") {
+      throw std::invalid_argument("dropin_pack: invalid 'schema' (expected 'open-ngram-pack-v2')");
+    }
     valid_schema = true;
   }
-  if (const auto svit = root.find("schema_version"); svit != root.end() && svit->is_number_integer() &&
-      svit->get<int>() == 2) {
+  if (const auto svit = root.find("schema_version"); svit != root.end() && !svit->is_null()) {
+    bool exact_two = false;
+    if (!svit->is_boolean()) {
+      if (svit->is_number_unsigned()) {
+        exact_two = (svit->get<std::uint64_t>() == 2u);
+      } else if (svit->is_number_integer()) {
+        exact_two = (svit->get<std::int64_t>() == 2);
+      }
+    }
+    if (!exact_two) {
+      throw std::invalid_argument("dropin_pack: invalid 'schema_version' (expected exact integer 2)");
+    }
     valid_schema = true;
   }
   if (!valid_schema) {
-    throw std::invalid_argument("dropin_pack: unsupported .ong schema (expected schema='open-ngram-pack-v2' or schema_version=2)");
+    throw std::invalid_argument(
+        "dropin_pack: unsupported .ong schema (expected schema='open-ngram-pack-v2' or schema_version=2)");
   }
 
   if (const auto pid = root.find("pack_id"); pid != root.end() && !pid->is_null()) {
@@ -757,7 +1213,7 @@ void parse_ong_manifest_object(const PackJson& root, const text::Tokenizer& toke
         throw std::invalid_argument("dropin_pack: snippet[" + std::to_string(idx) + "] must be object or string");
       }
 
-      if (has_path_traversal(relpath)) {
+      if (has_unsafe_relative_label(relpath)) {
         ++out.voi.red_traversal;
         record_decision(out.voi, opts, relpath, VoiTier::Red, "traversal", static_cast<std::uint64_t>(text.size()));
         continue;
@@ -783,7 +1239,7 @@ void parse_ong_manifest_object(const PackJson& root, const text::Tokenizer& toke
         record_decision(out.voi, opts, relpath, VoiTier::Red, "secret", static_cast<std::uint64_t>(text.size()));
         continue;
       }
-      if (!ledger::scan_assume_default_crap(text).clean) {
+      if (contains_pack_prompt_injection(text)) {
         ++out.voi.red_quarantine_injection;
         ++l2_collect.quarantined;
         record_decision(out.voi, opts, relpath, VoiTier::Red, "quarantine_injection",
@@ -859,6 +1315,32 @@ void parse_ong_manifest_object(const PackJson& root, const text::Tokenizer& toke
         throw std::invalid_argument("dropin_pack: kind='var' ledger entry '" + e.entity_key +
                                     "' must have zero n-gram aliases");
       }
+      // Explicitly scan .ong ledger_entries for secrets & credential assignments (Caveat 6c).
+      const std::string kv_probe = e.entity_key + "=" + e.canonical_value;
+      bool secret_hit = contains_secret_content(e.entity_key) || contains_secret_content(e.canonical_value) ||
+                        contains_secret_content(kv_probe);
+      if (!secret_hit) {
+        for (const std::string& al : e.aliases) {
+          if (contains_secret_content(al)) {
+            secret_hit = true;
+            break;
+          }
+        }
+      }
+      if (secret_hit) {
+        ++out.voi.red_secrets;
+        ++l2_collect.quarantined;
+        record_decision(out.voi, opts, "ledger_entries/" + e.entity_key, VoiTier::Red, "secret",
+                        static_cast<std::uint64_t>(e.canonical_value.size()));
+        continue;
+      }
+      if (contains_pack_prompt_injection(e.entity_key) || contains_pack_prompt_injection(e.canonical_value)) {
+        ++out.voi.red_quarantine_injection;
+        ++l2_collect.quarantined;
+        record_decision(out.voi, opts, "ledger_entries/" + e.entity_key, VoiTier::Red, "quarantine_injection",
+                        static_cast<std::uint64_t>(e.canonical_value.size()));
+        continue;
+      }
       l2_collect.add_entry(std::move(e));
     }
   }
@@ -884,40 +1366,47 @@ void parse_ong_manifest_object(const PackJson& root, const text::Tokenizer& toke
   }
 }
 
-void walk_directory_contained(const std::filesystem::path& root_real, const std::filesystem::path& cur_dir,
-                              const std::string& rel_prefix, int depth, const text::Tokenizer& tokenizer,
-                              const DropinPackOptions& opts, PreparedDropinPack& out,
-                              std::vector<std::int32_t>& corpus_tokens, LedgerDraftCollector& l2_collect,
-                              ingine::Sha256& pack_hasher) {
-  if (depth > opts.max_depth) return;
-  if (out.voi.total_seen >= opts.max_files_seen) return;
-
-  std::vector<std::string> names;
 #ifndef _WIN32
-  DIR* dir = ::opendir(cur_dir.c_str());
-  if (!dir) return;
-  while (struct dirent* ent = ::readdir(dir)) {
-    const std::string name(ent->d_name);
-    if (name == "." || name == "..") continue;
-    names.push_back(name);
+// Descriptor-anchored POSIX directory traversal (FS-0075 TOCTOU-free):
+// Every stat/open operates strictly relative to pinned kernel directory descriptors via
+// fstatat(..., AT_SYMLINK_NOFOLLOW) and openat(..., O_NOFOLLOW | O_CLOEXEC).
+void walk_dirfd_contained(int dirfd, const std::string& rel_prefix, int depth, const text::Tokenizer& tokenizer,
+                          const DropinPackOptions& opts, PreparedDropinPack& out,
+                          std::vector<std::int32_t>& corpus_tokens, LedgerDraftCollector& l2_collect,
+                          ingine::Sha256& pack_hasher) {
+  std::vector<std::string> names;
+  {
+    const int dup_fd = ::openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dup_fd < 0) return;
+    DIR* dir = ::fdopendir(dup_fd);
+    if (!dir) {
+      ::close(dup_fd);
+      return;
+    }
+    while (struct dirent* ent = ::readdir(dir)) {
+      const std::string name(ent->d_name);
+      if (name == "." || name == "..") continue;
+      names.push_back(name);
+    }
+    ::closedir(dir);  // closes dup_fd
   }
-  ::closedir(dir);
-#else
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator(cur_dir, ec)) {
-    names.push_back(entry.path().filename().string());
-  }
-#endif
   std::sort(names.begin(), names.end());
 
-  for (const std::string& name : names) {
-    if (out.voi.total_seen >= opts.max_files_seen) break;
+  for (std::size_t idx = 0; idx < names.size(); ++idx) {
+    if (out.voi.total_seen >= opts.max_files_seen) {
+      out.voi.truncated_file_limit = true;
+      out.voi.truncated_file_limit_count += static_cast<std::uint64_t>(names.size() - idx);
+      break;
+    }
+    const std::string& name = names[idx];
     const std::string relpath = rel_prefix.empty() ? name : (rel_prefix + "/" + name);
-    const std::filesystem::path child = cur_dir / name;
 
-#ifndef _WIN32
     struct stat lst{};
-    if (::lstat(child.c_str(), &lst) != 0) continue;
+    if (::fstatat(dirfd, name.c_str(), &lst, AT_SYMLINK_NOFOLLOW) != 0) {
+      ++out.voi.red_special_files;
+      record_decision(out.voi, opts, relpath, VoiTier::Red, "io_error", 0);
+      continue;
+    }
     if (S_ISLNK(lst.st_mode)) {
       ++out.voi.red_symlinks;
       record_decision(out.voi, opts, relpath, VoiTier::Red, "symlink", 0);
@@ -929,24 +1418,32 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
         record_decision(out.voi, opts, relpath, VoiTier::Red, "ignored_dir", 0);
         continue;
       }
-      char resolved[PATH_MAX];
-      if (::realpath(child.c_str(), resolved) == nullptr) {
+      if (depth >= opts.max_depth) {
+        out.voi.truncated_depth = true;
+        ++out.voi.truncated_depth_count;
+        continue;
+      }
+      // Atomically pin child directory inode via openat(O_DIRECTORY | O_NOFOLLOW) — zero path re-resolution race.
+      ScopedFd child_fd(::openat(dirfd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+      if (!child_fd.valid()) {
+        if (errno == ELOOP || errno == ENOTDIR) {
+          ++out.voi.red_symlinks;
+          record_decision(out.voi, opts, relpath, VoiTier::Red, "symlink", 0);
+        } else {
+          ++out.voi.red_special_files;
+          record_decision(out.voi, opts, relpath, VoiTier::Red, "io_error", 0);
+        }
+        continue;
+      }
+      struct stat cst{};
+      if (::fstat(child_fd.get(), &cst) != 0 || !S_ISDIR(cst.st_mode) || cst.st_dev != lst.st_dev ||
+          cst.st_ino != lst.st_ino) {
         ++out.voi.red_traversal;
         record_decision(out.voi, opts, relpath, VoiTier::Red, "traversal", 0);
         continue;
       }
-      const std::string root_s = root_real.string();
-      const std::string child_s(resolved);
-      const bool inside = (child_s == root_s) ||
-                          (child_s.size() > root_s.size() && child_s.compare(0, root_s.size(), root_s) == 0 &&
-                           (root_s.back() == '/' || child_s[root_s.size()] == '/'));
-      if (!inside) {
-        ++out.voi.red_traversal;
-        record_decision(out.voi, opts, relpath, VoiTier::Red, "traversal", 0);
-        continue;
-      }
-      walk_directory_contained(root_real, child, relpath, depth + 1, tokenizer, opts, out, corpus_tokens, l2_collect,
-                               pack_hasher);
+      walk_dirfd_contained(child_fd.get(), relpath, depth + 1, tokenizer, opts, out, corpus_tokens, l2_collect,
+                           pack_hasher);
       continue;
     }
     if (!S_ISREG(lst.st_mode)) {
@@ -960,44 +1457,17 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
                       lst.st_size > 0 ? static_cast<std::uint64_t>(lst.st_size) : 0u);
       continue;
     }
-#else
-    std::error_code ec;
-    const auto st = std::filesystem::symlink_status(child, ec);
-    if (ec) continue;
-    if (st.type() == std::filesystem::file_type::symlink) {
-      ++out.voi.red_symlinks;
-      record_decision(out.voi, opts, relpath, VoiTier::Red, "symlink", 0);
-      continue;
-    }
-    if (st.type() == std::filesystem::file_type::directory) {
-      if (is_ignored_dir_name(name)) {
-        ++out.voi.red_ignored_dirs;
-        record_decision(out.voi, opts, relpath, VoiTier::Red, "ignored_dir", 0);
-        continue;
-      }
-      walk_directory_contained(root_real, child, relpath, depth + 1, tokenizer, opts, out, corpus_tokens, l2_collect,
-                               pack_hasher);
-      continue;
-    }
-    if (st.type() != std::filesystem::file_type::regular) {
-      ++out.voi.red_special_files;
-      record_decision(out.voi, opts, relpath, VoiTier::Red, "special_file", 0);
-      continue;
-    }
-#endif
 
-    // Secret filename check BEFORE opening.
     if (is_secret_filename(relpath)) {
       ++out.voi.red_secrets;
       record_decision(out.voi, opts, relpath, VoiTier::Red, "secret", 0);
       continue;
     }
 
-    // Optional L3 PLOVL01 binary or JSON overlay file inside the drop-in directory.
     if (is_ple_overlay_binary_ext(relpath)) {
       std::string raw_ple;
       std::uint64_t sz = 0;
-      const SafeReadStatus rs = read_contained_regular_file(child, kMaxPleOverlayFileBytes, raw_ple, sz);
+      const SafeReadStatus rs = read_contained_regular_file_at(dirfd, name.c_str(), kMaxPleOverlayFileBytes, raw_ple, sz);
       if (rs == SafeReadStatus::Ok && raw_ple.size() >= 16u &&
           std::memcmp(raw_ple.data(), kPlovl01Magic, 8u) == 0 && !out.l3_present) {
         out.l3_present = true;
@@ -1016,7 +1486,7 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
     if (is_ple_overlay_json_name(name)) {
       std::string raw_ple;
       std::uint64_t sz = 0;
-      const SafeReadStatus rs = read_contained_regular_file(child, kMaxPleOverlayFileBytes, raw_ple, sz);
+      const SafeReadStatus rs = read_contained_regular_file_at(dirfd, name.c_str(), kMaxPleOverlayFileBytes, raw_ple, sz);
       if (rs == SafeReadStatus::Ok && !out.l3_present) {
         try {
           validate_strict_json_no_duplicates(raw_ple);
@@ -1038,30 +1508,41 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
       continue;
     }
 
-    // Optional L2 SQLite Verified Ledger WAL file inside the drop-in directory (CS14 read-only verified).
     if (is_sqlite_ext(relpath)) {
       bool wal_safe = true;
-#ifndef _WIN32
-      for (const char* side : {"-wal", "-shm"}) {
-        const std::string sp = child.string() + side;
-        struct stat sst{};
-        if (::lstat(sp.c_str(), &sst) == 0) {
-          if (S_ISLNK(sst.st_mode) || !S_ISREG(sst.st_mode) || sst.st_nlink != 1) {
-            wal_safe = false;
-            break;
+      ScopedFd db_fd(::openat(dirfd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+      struct stat db_fst{};
+      if (!db_fd.valid() || ::fstat(db_fd.get(), &db_fst) != 0 || !S_ISREG(db_fst.st_mode) || db_fst.st_nlink != 1 ||
+          db_fst.st_dev != lst.st_dev || db_fst.st_ino != lst.st_ino) {
+        wal_safe = false;
+      }
+      if (wal_safe) {
+        for (const char* side : {"-wal", "-shm"}) {
+          const std::string sname = name + side;
+          struct stat sst{};
+          if (::fstatat(dirfd, sname.c_str(), &sst, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(sst.st_mode) || !S_ISREG(sst.st_mode) || sst.st_nlink != 1) {
+              wal_safe = false;
+              break;
+            }
           }
         }
       }
-#endif
-      if (!wal_safe) {
+      const std::string dir_canon = fd_canonical_path(dirfd);
+      if (!wal_safe || dir_canon.empty()) {
         ++out.voi.red_symlinks;
         record_decision(out.voi, opts, relpath, VoiTier::Red, "symlink", 0);
         continue;
       }
       try {
         VerifiedLedgerBridge tmp_bridge;
-        const auto st = tmp_bridge.load_file(child);
-        if (st.loaded && st.chain_verified) {
+        const std::filesystem::path db_full = std::filesystem::path(dir_canon) / name;
+        const auto st = tmp_bridge.load_file(db_full);
+        struct stat post_st{};
+        const bool same_inode = (::fstatat(dirfd, name.c_str(), &post_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                 post_st.st_dev == db_fst.st_dev && post_st.st_ino == db_fst.st_ino &&
+                                 post_st.st_nlink == 1);
+        if (same_inode && st.loaded && st.chain_verified) {
           for (const auto& entry : tmp_bridge.snapshot_entries()) {
             l2_collect.add_entry(entry);
           }
@@ -1080,17 +1561,16 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
       continue;
     }
 
-    // Binary filename extension check BEFORE opening.
     if (is_binary_extension(relpath)) {
       ++out.voi.red_binaries;
       record_decision(out.voi, opts, relpath, VoiTier::Red, "binary", 0);
       continue;
     }
 
-    // Safe TOCTOU-free read capped at max_yellow_file_bytes.
     std::string raw;
     std::uint64_t fsize = 0;
-    const SafeReadStatus rs = read_contained_regular_file(child, opts.max_yellow_file_bytes, raw, fsize);
+    const SafeReadStatus rs =
+        read_contained_regular_file_at(dirfd, name.c_str(), opts.max_yellow_file_bytes, raw, fsize);
     if (rs == SafeReadStatus::Symlink) {
       ++out.voi.red_symlinks;
       record_decision(out.voi, opts, relpath, VoiTier::Red, "symlink", fsize);
@@ -1122,12 +1602,15 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
       record_decision(out.voi, opts, relpath, VoiTier::Red, "binary", fsize);
       continue;
     }
-    if (contains_secret_content(raw)) {
+    std::string_view text_view = raw;
+    if (has_utf8_bom(text_view)) text_view.remove_prefix(3u);
+
+    if (contains_secret_content(text_view)) {
       ++out.voi.red_secrets;
       record_decision(out.voi, opts, relpath, VoiTier::Red, "secret", fsize);
       continue;
     }
-    if (!ledger::scan_assume_default_crap(raw).clean) {
+    if (contains_pack_prompt_injection(text_view)) {
       ++out.voi.red_quarantine_injection;
       ++l2_collect.quarantined;
       record_decision(out.voi, opts, relpath, VoiTier::Red, "quarantine_injection", fsize);
@@ -1135,13 +1618,13 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
     }
 
     const std::string sha_hex = ingine::sha256_hex(ingine::sha256_bytes(raw.data(), raw.size()));
-    const VoITextDecision dec = classify_clean_text_voi(relpath, raw, out.voi.green_bytes, opts);
+    const VoITextDecision dec = classify_clean_text_voi(relpath, text_view, out.voi.green_bytes, opts);
     if (dec.tier == VoiTier::Yellow) {
       if (dec.reason == "oversized") ++out.voi.yellow_oversized;
       else if (dec.reason == "high_repetition") ++out.voi.yellow_high_repetition;
       else ++out.voi.yellow_ambiguous;
       record_decision(out.voi, opts, relpath, VoiTier::Yellow, dec.reason, fsize);
-      l2_collect.add_yellow_pointer(relpath, raw, sha_hex, fsize, dec.line_count, dec.reason);
+      l2_collect.add_yellow_pointer(relpath, text_view, sha_hex, fsize, dec.line_count, dec.reason);
       ++out.indexed_files;
       pack_hasher.update("Y:", 2);
       pack_hasher.update(relpath.data(), relpath.size());
@@ -1150,12 +1633,12 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
     }
 
     record_decision(out.voi, opts, relpath, VoiTier::Green, dec.reason, fsize);
-    const std::vector<std::int32_t> toks = tokenizer.encode(raw, /*special=*/false);
+    const std::vector<std::int32_t> toks = tokenizer.encode(std::string(text_view), /*special=*/false);
     if (!toks.empty()) {
       if (!corpus_tokens.empty()) corpus_tokens.push_back(-1);  // strict file boundary sentinel
       corpus_tokens.insert(corpus_tokens.end(), toks.begin(), toks.end());
     }
-    l2_collect.extract_green_doc(relpath, raw, sha_hex);
+    l2_collect.extract_green_doc(relpath, text_view, sha_hex);
     ++out.indexed_files;
     ++out.indexed_snippets;
     out.indexed_bytes += fsize;
@@ -1164,11 +1647,67 @@ void walk_directory_contained(const std::filesystem::path& root_real, const std:
     pack_hasher.update(sha_hex.data(), sha_hex.size());
   }
 }
+#endif
 
 }  // namespace
 
+std::string utf8_safe_prefix(std::string_view sv, std::size_t max_bytes) {
+  std::string out;
+  out.reserve(std::min(sv.size(), max_bytes));
+  std::size_t pos = 0;
+  while (pos < sv.size()) {
+    std::uint32_t cp = 0;
+    std::size_t len = 0;
+    if (!decode_utf8_cp(sv, pos, cp, len)) break;
+    if (out.size() + len > max_bytes) break;
+    out.append(sv.data() + pos, len);
+    pos += len;
+  }
+  return out;
+}
+
+void validate_json_depth_iterative(std::string_view json_text, std::size_t max_depth) {
+  if (json_text.empty()) {
+    throw std::invalid_argument("empty JSON payload");
+  }
+  if (has_utf8_bom(json_text)) {
+    throw std::invalid_argument("UTF-8 BOM forbidden in strict JSON payload");
+  }
+  std::size_t depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (std::size_t i = 0; i < json_text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(json_text[i]);
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+      escaped = false;
+    } else if (c == '{' || c == '[') {
+      if (++depth > max_depth) {
+        throw std::invalid_argument("JSON nesting depth exceeds maximum allowed limit (" +
+                                    std::to_string(max_depth) + ")");
+      }
+    } else if (c == '}' || c == ']') {
+      if (depth == 0u) {
+        throw std::invalid_argument("unmatched closing JSON bracket at byte " + std::to_string(i));
+      }
+      --depth;
+    }
+  }
+}
+
 void validate_strict_json_no_duplicates(std::string_view json_text) {
-  StrictJsonSax sax;
+  validate_json_depth_iterative(json_text, kMaxStrictJsonDepth);
+  StrictJsonSax sax(kMaxStrictJsonDepth);
   const bool ok = nlohmann::json::sax_parse(json_text.begin(), json_text.end(), &sax);
   if (!ok || !sax.error.empty()) {
     throw std::invalid_argument(sax.error.empty() ? "invalid strict JSON payload" : sax.error);
@@ -1189,65 +1728,201 @@ bool has_path_traversal(std::string_view raw_path) noexcept {
   return false;
 }
 
+bool has_unsafe_relative_label(std::string_view label) noexcept {
+  if (has_path_traversal(label)) return true;
+  if (label.front() == '/' || label.front() == '\\') return true;
+  if (label.size() >= 2u && std::isalpha(static_cast<unsigned char>(label[0])) && label[1] == ':') return true;
+  return false;
+}
+
+bool is_forbidden_http_pack_root(std::string_view canonical_path) noexcept {
+  if (canonical_path.empty()) return true;
+  if (canonical_path == "/") return true;
+  static constexpr std::array<std::string_view, 15> kForbidden = {
+      "/etc", "/proc", "/sys", "/dev", "/boot", "/root", "/run", "/var/run",
+      "/sbin", "/usr/sbin", "/bin", "/usr/bin", "/lib", "/lib64", "/usr/lib"};
+  for (std::string_view root : kForbidden) {
+    if (path_is_within_prefix(canonical_path, root)) return true;
+  }
+  return false;
+}
+
 bool is_secret_filename(std::string_view relpath) noexcept {
   const std::string lower = ascii_lower(relpath);
+  // Check any path component (including top-level ".aws/config", ".ssh/id_rsa", ".gnupg/...")
+  {
+    std::size_t pos = 0;
+    while (pos <= lower.size()) {
+      const std::size_t sep = lower.find_first_of("/\\", pos);
+      const std::size_t end = (sep == std::string::npos) ? lower.size() : sep;
+      const std::string_view comp = std::string_view(lower).substr(pos, end - pos);
+      if (comp == ".ssh" || comp == ".aws" || comp == ".gnupg") return true;
+      if (sep == std::string::npos) break;
+      pos = sep + 1u;
+    }
+  }
   const std::size_t slash = lower.find_last_of("/\\");
-  const std::string_view base = (slash == std::string::npos) ? std::string_view(lower)
-                                                             : std::string_view(lower).substr(slash + 1u);
+  const std::string_view base =
+      (slash == std::string::npos) ? std::string_view(lower) : std::string_view(lower).substr(slash + 1u);
+
+  // Explicitly allow .env template/example files (content secret scanner still guards against real values).
+  if (base == ".env.example" || base == ".env.sample" || base == ".env.template" || base == ".env.dist" ||
+      base == ".env.defaults") {
+    return false;
+  }
   if (base == ".env" || base.rfind(".env.", 0) == 0 || base == ".netrc" || base == ".npmrc" || base == ".pypirc" ||
-      base == "id_rsa" || base.rfind("id_rsa.", 0) == 0 || base == "id_ed25519" ||
-      base.rfind("id_ed25519.", 0) == 0 || base.rfind("id_ecdsa", 0) == 0 || base.rfind("id_dsa", 0) == 0 ||
       base == "credentials" || base == "credentials.json" || base == "secrets.json" || base == "secrets.yaml" ||
       base == "secrets.yml" || base == ".htpasswd") {
     return true;
+  }
+  if (!ends_with_ci(base, ".pub")) {
+    if (base == "id_rsa" || base.rfind("id_rsa.", 0) == 0 || base == "id_ed25519" ||
+        base.rfind("id_ed25519.", 0) == 0 || base.rfind("id_ecdsa", 0) == 0 || base.rfind("id_dsa", 0) == 0) {
+      return true;
+    }
   }
   static constexpr std::array<std::string_view, 9> kSecretExts = {
       ".pem", ".key", ".p12", ".pfx", ".jks", ".kdbx", ".secret", ".secrets", ".netrc"};
   for (std::string_view ext : kSecretExts) {
     if (ends_with_ci(base, ext)) return true;
   }
-  static constexpr std::array<std::string_view, 11> kSecretTokens = {
-      "private_key", "secret_key", "api_key", "apikey", "access_token", "refresh_token",
-      "auth_token",  "service_token", "client_secret", "aws_secret", "password"};
-  for (std::string_view pat : kSecretTokens) {
-    if (base.find(pat) != std::string_view::npos) return true;
-  }
-  if (lower.find("/.ssh/") != std::string::npos || lower.find("/.aws/") != std::string::npos ||
-      lower.find("/.gnupg/") != std::string::npos) {
-    return true;
-  }
   return false;
 }
 
 bool contains_secret_content(std::string_view text) noexcept {
-  if (text.find("-----BEGIN ") != std::string_view::npos && text.find("PRIVATE KEY-----") != std::string_view::npos) {
+  if (text.find("-----BEGIN ") != std::string_view::npos &&
+      (text.find("PRIVATE KEY-----") != std::string_view::npos ||
+       text.find("PGP PRIVATE KEY BLOCK-----") != std::string_view::npos)) {
     return true;
   }
-  auto has_prefixed_key = [&](std::string_view prefix, std::size_t min_tail, bool alnum_upper_only) {
+
+  auto is_left_boundary = [&](std::size_t pos) noexcept {
+    if (pos == 0u) return true;
+    const unsigned char prev = static_cast<unsigned char>(text[pos - 1u]);
+    return !(std::isalnum(prev) || prev == '_' || prev == '-');
+  };
+
+  auto has_prefixed_key = [&](std::string_view prefix, std::size_t min_tail, bool alnum_upper_only,
+                              bool allow_dash_in_tail) noexcept {
     std::size_t pos = 0;
     while ((pos = text.find(prefix, pos)) != std::string_view::npos) {
-      std::size_t j = pos + prefix.size();
-      std::size_t n = 0;
-      while (j < text.size()) {
-        const unsigned char c = static_cast<unsigned char>(text[j]);
-        const bool ok = alnum_upper_only ? (std::isupper(c) || std::isdigit(c))
-                                         : (std::isalnum(c) || c == '_' || c == '-');
-        if (!ok) break;
-        ++j;
-        ++n;
+      if (is_left_boundary(pos)) {
+        std::size_t j = pos + prefix.size();
+        std::size_t n = 0;
+        while (j < text.size()) {
+          const unsigned char c = static_cast<unsigned char>(text[j]);
+          const bool ok = alnum_upper_only ? (std::isupper(c) || std::isdigit(c))
+                                           : (std::isalnum(c) || c == '_' || (allow_dash_in_tail && c == '-'));
+          if (!ok) break;
+          ++j;
+          ++n;
+        }
+        if (n >= min_tail) return true;
       }
-      if (n >= min_tail) return true;
       pos += prefix.size();
     }
     return false;
   };
-  if (has_prefixed_key("AKIA", 16u, true)) return true;
-  if (has_prefixed_key("ASIA", 16u, true)) return true;
-  if (has_prefixed_key("ghp_", 20u, false)) return true;
-  if (has_prefixed_key("github_pat_", 20u, false)) return true;
-  if (has_prefixed_key("sk-", 20u, false)) return true;
-  if (has_prefixed_key("AIza", 30u, false)) return true;
-  if (has_prefixed_key("xoxb-", 16u, false) || has_prefixed_key("xoxp-", 16u, false)) return true;
+
+  // Check standard and line-wrapped AWS access key IDs (AKIA/ASIA + 16 uppercase alnum, even split over 2 lines).
+  auto has_aws_key_including_wrapped = [&](std::string_view prefix) noexcept {
+    std::size_t pos = 0;
+    while ((pos = text.find(prefix, pos)) != std::string_view::npos) {
+      if (is_left_boundary(pos)) {
+        std::size_t j = pos + prefix.size();
+        std::size_t n = 0;
+        bool crossed_nl = false;
+        while (j < text.size() && n < 16u) {
+          const unsigned char c = static_cast<unsigned char>(text[j]);
+          if (std::isupper(c) || std::isdigit(c)) {
+            ++n;
+            ++j;
+          } else if (!crossed_nl && n >= 4u && (c == '\\' || c == '\r' || c == '\n')) {
+            crossed_nl = true;
+            if (c == '\\') ++j;
+            if (j < text.size() && text[j] == '\r') ++j;
+            if (j < text.size() && text[j] == '\n') ++j;
+            while (j < text.size() && (text[j] == ' ' || text[j] == '\t')) ++j;
+          } else {
+            break;
+          }
+        }
+        if (n >= 16u) return true;
+      }
+      pos += prefix.size();
+    }
+    return false;
+  };
+
+  if (has_aws_key_including_wrapped("AKIA")) return true;
+  if (has_aws_key_including_wrapped("ASIA")) return true;
+  if (has_prefixed_key("ghp_", 20u, false, false)) return true;
+  if (has_prefixed_key("ghs_", 20u, false, false)) return true;
+  if (has_prefixed_key("gho_", 20u, false, false)) return true;
+  if (has_prefixed_key("ghu_", 20u, false, false)) return true;
+  if (has_prefixed_key("github_pat_", 20u, false, false)) return true;
+  if (has_prefixed_key("sk_live_", 16u, false, false)) return true;
+  if (has_prefixed_key("sk_test_", 16u, false, false)) return true;
+  if (has_prefixed_key("rk_live_", 16u, false, false)) return true;
+  if (has_prefixed_key("sk-proj-", 20u, false, true)) return true;
+  if (has_prefixed_key("sk-ant-", 20u, false, true)) return true;
+  if (has_prefixed_key("sk-", 20u, false, false)) return true;
+  if (has_prefixed_key("AIza", 30u, false, true)) return true;
+  if (has_prefixed_key("xoxb-", 16u, false, true) || has_prefixed_key("xoxp-", 16u, false, true) ||
+      has_prefixed_key("xoxa-", 16u, false, true) || has_prefixed_key("xoxo-", 16u, false, true) ||
+      has_prefixed_key("xoxs-", 16u, false, true)) {
+    return true;
+  }
+
+  // Scan line-wise credential assignments (e.g. renamed .env DB_PASSWORD=..., aws_secret_access_key = ...)
+  // while allowing template placeholders in .env.example or code expressions.
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t nl = text.find('\n', pos);
+    const std::size_t end = (nl == std::string_view::npos) ? text.size() : nl;
+    std::string_view line = text.substr(pos, end - pos);
+    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.remove_prefix(1u);
+    while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.remove_suffix(1u);
+    if (!line.empty() && line.front() != '#' && line.rfind("//", 0) != 0) {
+      if (line.size() > 7u && ascii_lower(line.substr(0, 7u)) == "export ") {
+        line.remove_prefix(7u);
+        while (!line.empty() && std::isspace(static_cast<unsigned char>(line.front()))) line.remove_prefix(1u);
+      }
+      std::size_t sep = line.find('=');
+      if (sep == std::string_view::npos) sep = line.find(':');
+      if (sep != std::string_view::npos && sep >= 6u && sep + 1u < line.size()) {
+        std::string lhs = trim_ws(line.substr(0, sep));
+        if (lhs.size() >= 2u && ((lhs.front() == '"' && lhs.back() == '"') || (lhs.front() == '\'' && lhs.back() == '\''))) {
+          lhs = lhs.substr(1u, lhs.size() - 2u);
+        }
+        const std::string lower_lhs = ascii_lower(lhs);
+        if (is_sensitive_env_key(lower_lhs)) {
+          std::string rhs = trim_ws(line.substr(sep + 1u));
+          if (const std::size_t hash_pos = rhs.find(" #"); hash_pos != std::string::npos) {
+            rhs = trim_ws(std::string_view(rhs).substr(0, hash_pos));
+          }
+          if (!rhs.empty() && (rhs.back() == ',' || rhs.back() == ';')) rhs.pop_back();
+          rhs = trim_ws(rhs);
+          if (rhs.size() >= 2u && ((rhs.front() == '"' && rhs.back() == '"') || (rhs.front() == '\'' && rhs.back() == '\''))) {
+            rhs = rhs.substr(1u, rhs.size() - 2u);
+          }
+          const bool is_aws_sec = (lower_lhs == "aws_secret_access_key");
+          if (!is_placeholder_secret_value(rhs, is_aws_sec)) {
+            return true;
+          }
+        }
+      }
+    }
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1u;
+  }
+  return false;
+}
+
+bool contains_pack_prompt_injection(std::string_view text) {
+  if (scan_pack_injection_view(text)) return true;
+  const std::string decoded = url_decode_once(text);
+  if (decoded != text && scan_pack_injection_view(decoded)) return true;
   return false;
 }
 
@@ -1257,37 +1932,50 @@ bool is_valid_utf8_text(std::string_view bytes) noexcept {
   while (i < n) {
     const unsigned char c = static_cast<unsigned char>(bytes[i]);
     if (c == 0x00u) return false;  // NUL byte => binary
-    if (c <= 0x7fu) {
-      ++i;
-      continue;
-    }
-    if ((c & 0xE0u) == 0xC0u) {
-      if (i + 1u >= n || c < 0xC2u) return false;
-      const unsigned char c1 = static_cast<unsigned char>(bytes[i + 1u]);
-      if ((c1 & 0xC0u) != 0x80u) return false;
-      i += 2u;
-    } else if ((c & 0xF0u) == 0xE0u) {
-      if (i + 2u >= n) return false;
-      const unsigned char c1 = static_cast<unsigned char>(bytes[i + 1u]);
-      const unsigned char c2 = static_cast<unsigned char>(bytes[i + 2u]);
-      if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
-      if (c == 0xE0u && c1 < 0xA0u) return false;
-      if (c == 0xEDu && c1 >= 0xA0u) return false;  // UTF-16 surrogates
-      i += 3u;
-    } else if ((c & 0xF8u) == 0xF0u) {
-      if (i + 3u >= n || c > 0xF4u) return false;
-      const unsigned char c1 = static_cast<unsigned char>(bytes[i + 1u]);
-      const unsigned char c2 = static_cast<unsigned char>(bytes[i + 2u]);
-      const unsigned char c3 = static_cast<unsigned char>(bytes[i + 3u]);
-      if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
-      if (c == 0xF0u && c1 < 0x90u) return false;
-      if (c == 0xF4u && c1 > 0x8Fu) return false;
-      i += 4u;
-    } else {
-      return false;
-    }
+    std::uint32_t cp = 0;
+    std::size_t len = 0;
+    if (!decode_utf8_cp(bytes, i, cp, len)) return false;
+    i += len;
   }
   return true;
+}
+
+std::string build_verified_ledger_snapshot_json(const std::vector<ledger::VerifiedLedgerEntry>& entries,
+                                                const std::string& default_ns, const std::string& seed_sha256) {
+  PackJson arr = PackJson::array();
+  for (const auto& e : entries) {
+    PackJson aliases = PackJson::array();
+    for (const std::string& a : e.aliases) aliases.push_back(a);
+    arr.push_back(PackJson{{"namespace", e.ns},
+                           {"entity_key", e.entity_key},
+                           {"kind", ledger::to_string(e.kind)},
+                           {"canonical_value", e.canonical_value},
+                           {"value_type", e.value_type},
+                           {"status", e.status},
+                           {"version", e.version},
+                           {"source_url", e.source_url},
+                           {"fetched_utc", e.fetched_utc},
+                           {"fetched_epoch_s", e.fetched_epoch_s},
+                           {"ttl_s", e.ttl_s},
+                           {"corroboration_count", e.corroboration_count},
+                           {"excerpt_sha256", e.excerpt_sha256},
+                           {"aliases", std::move(aliases)}});
+  }
+  const nlohmann::json canonical_entries = nlohmann::json::parse(arr.dump());
+  const std::string canonical_str = canonical_entries.dump(-1, ' ', /*ensure_ascii=*/true);
+  const std::string ledger_sha256 =
+      ingine::sha256_hex(ingine::sha256_bytes(canonical_str.data(), canonical_str.size()));
+  const std::string head_seed = "pack_journal|" + seed_sha256 + "|" + ledger_sha256;
+  const std::string head_hash =
+      arr.empty() ? std::string(kGenesisHex)
+                  : ingine::sha256_hex(ingine::sha256_bytes(head_seed.data(), head_seed.size()));
+  PackJson snap{{"schema_version", 1},
+                {"verified_chain", true},
+                {"journal_head_hash", head_hash},
+                {"ledger_sha256", ledger_sha256},
+                {"default_namespace", default_ns},
+                {"entries", std::move(arr)}};
+  return snap.dump();
 }
 
 PreparedDropinPack prepare_dropin_pack_from_inline_json(std::string_view json_text, const text::Tokenizer& tokenizer,
@@ -1300,8 +1988,8 @@ PreparedDropinPack prepare_dropin_pack_from_inline_json(std::string_view json_te
   out.source_type = "inline_ong";
   out.pack_id = "inline_ong";
   std::vector<std::int32_t> corpus_tokens;
-  LedgerDraftCollector l2_collect{options.default_namespace, utc_now_iso(), static_cast<std::int64_t>(std::time(nullptr)),
-                                  {}, 0};
+  LedgerDraftCollector l2_collect{
+      options.default_namespace, utc_now_iso(), static_cast<std::int64_t>(std::time(nullptr)), {}, 0};
   ingine::Sha256 pack_hasher;
   pack_hasher.update("INLINE_ONG:", 11);
 
@@ -1309,7 +1997,8 @@ PreparedDropinPack prepare_dropin_pack_from_inline_json(std::string_view json_te
 
   out.pack_sha256 = ingine::sha256_hex(pack_hasher.finish());
   out.l2_quarantined_entries = l2_collect.quarantined;
-  out.l2_has_entries = !l2_collect.entries.empty();
+  out.l2_entries = l2_collect.to_vector();
+  out.l2_has_entries = !out.l2_entries.empty();
   out.l2_snapshot_json = l2_collect.build_snapshot_json(out.pack_sha256);
   build_l1_ring_and_probe(corpus_tokens, tokenizer.sha256(), options, out);
   out.index_elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1324,22 +2013,97 @@ PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& pa
     throw std::invalid_argument("FS-0075: pack path must not be empty or contain '..' traversal: '" + raw_str + "'");
   }
 
-#ifndef _WIN32
-  // Check every path prefix for intermediate symlink components (FS-0075).
-  {
-    std::filesystem::path acc;
-    for (const auto& part : path) {
-      if (part.empty() || part == ".") continue;
-      acc /= part;
-      if (acc == "/") continue;
-      struct stat pst{};
-      if (::lstat(acc.c_str(), &pst) == 0 && S_ISLNK(pst.st_mode)) {
-        throw std::invalid_argument("FS-0075: pack path contains symlink component: '" + acc.string() + "'");
+  auto enforce_root_policy = [&](std::string_view canonical_target) {
+    if (!options.enforce_safe_http_roots && options.allowed_roots.empty()) return;
+    if (options.enforce_safe_http_roots && is_forbidden_http_pack_root(canonical_target)) {
+      throw std::invalid_argument("FORBIDDEN_ROOT: HTTP pack path targets forbidden system root: '" +
+                                  std::string(canonical_target) + "'");
+    }
+    if (!options.allowed_roots.empty()) {
+      bool allowed = false;
+      for (const auto& ar : options.allowed_roots) {
+        if (path_is_within_prefix(canonical_target, ar.string())) {
+          allowed = true;
+          break;
+        }
+      }
+      if (!allowed) {
+        throw std::invalid_argument("FORBIDDEN_ROOT: pack path is outside configured --pack-allowed-root: '" +
+                                    std::string(canonical_target) + "'");
       }
     }
+  };
+
+  // Pre-check raw absolute path against forbidden roots before touching special files like /proc or /dev.
+  if (options.enforce_safe_http_roots && !raw_str.empty() && raw_str.front() == '/' &&
+      is_forbidden_http_pack_root(raw_str)) {
+    throw std::invalid_argument("FORBIDDEN_ROOT: HTTP pack path targets forbidden system root: '" + raw_str + "'");
   }
+
+  PreparedDropinPack out;
+  out.source_path = raw_str;
+  out.pack_id = path.filename().string();
+  if (out.pack_id.empty()) out.pack_id = "dropin_pack";
+
+  std::vector<std::int32_t> corpus_tokens;
+  LedgerDraftCollector l2_collect{
+      options.default_namespace, utc_now_iso(), static_cast<std::int64_t>(std::time(nullptr)), {}, 0};
+  ingine::Sha256 pack_hasher;
+
+#ifndef _WIN32
+  // Descriptor-anchored step-by-step walk from '/' or '.' with O_NOFOLLOW at every component (FS-0075).
+  std::vector<std::string> comps;
+  const bool is_abs = !raw_str.empty() && raw_str.front() == '/';
+  {
+    std::size_t p = 0;
+    while (p < raw_str.size()) {
+      while (p < raw_str.size() && raw_str[p] == '/') ++p;
+      if (p >= raw_str.size()) break;
+      const std::size_t next = raw_str.find('/', p);
+      const std::size_t end = (next == std::string::npos) ? raw_str.size() : next;
+      const std::string comp = raw_str.substr(p, end - p);
+      if (comp != ".") comps.push_back(comp);
+      p = end;
+    }
+  }
+  if (comps.empty()) {
+    if (is_abs) {
+      enforce_root_policy("/");
+      throw std::invalid_argument("FS-0075: refusing to index filesystem root '/'");
+    }
+    throw std::invalid_argument("FS-0075: empty pack path");
+  }
+
+  ScopedFd cur_fd(::open(is_abs ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (!cur_fd.valid()) {
+    throw std::invalid_argument("dropin_pack: cannot open base directory for pack path");
+  }
+  for (std::size_t ci = 0; ci + 1u < comps.size(); ++ci) {
+    struct stat pst{};
+    if (::fstatat(cur_fd.get(), comps[ci].c_str(), &pst, AT_SYMLINK_NOFOLLOW) != 0) {
+      throw std::invalid_argument("dropin_pack: pack path does not exist: '" + raw_str + "'");
+    }
+    if (S_ISLNK(pst.st_mode)) {
+      throw std::invalid_argument("FS-0075: pack path contains symlink component: '" + comps[ci] + "'");
+    }
+    ScopedFd next_fd(::openat(cur_fd.get(), comps[ci].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!next_fd.valid()) {
+      if (errno == ELOOP) {
+        throw std::invalid_argument("FS-0075: pack path contains symlink component: '" + comps[ci] + "'");
+      }
+      throw std::invalid_argument("dropin_pack: cannot traverse pack path: '" + raw_str + "'");
+    }
+    struct stat nst{};
+    if (::fstat(next_fd.get(), &nst) != 0 || !S_ISDIR(nst.st_mode) || nst.st_dev != pst.st_dev ||
+        nst.st_ino != pst.st_ino) {
+      throw std::invalid_argument("FS-0075: concurrent directory swap detected on pack root path");
+    }
+    cur_fd = std::move(next_fd);
+  }
+
+  const std::string& leaf = comps.back();
   struct stat lst{};
-  if (::lstat(raw_str.c_str(), &lst) != 0) {
+  if (::fstatat(cur_fd.get(), leaf.c_str(), &lst, AT_SYMLINK_NOFOLLOW) != 0) {
     throw std::invalid_argument("dropin_pack: pack path does not exist: '" + raw_str + "'");
   }
   if (S_ISLNK(lst.st_mode)) {
@@ -1348,53 +2112,37 @@ PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& pa
   const bool is_dir = S_ISDIR(lst.st_mode);
   const bool is_reg = S_ISREG(lst.st_mode);
   if (!is_dir && !is_reg) {
-    throw std::invalid_argument("FS-0075: pack root must be a regular file or directory (FIFO/socket/device forbidden): '" +
-                                raw_str + "'");
+    throw std::invalid_argument(
+        "FS-0075: pack root must be a regular file or directory (FIFO/socket/device forbidden): '" + raw_str + "'");
   }
   if (is_reg && lst.st_nlink != 1) {
     throw std::invalid_argument("FS-0075: hardlinked pack file (st_nlink=" + std::to_string(lst.st_nlink) +
                                 ") forbidden: '" + raw_str + "'");
   }
-#else
-  std::error_code ec;
-  const auto st = std::filesystem::symlink_status(path, ec);
-  if (ec || st.type() == std::filesystem::file_type::not_found) {
-    throw std::invalid_argument("dropin_pack: pack path does not exist: '" + raw_str + "'");
-  }
-  if (st.type() == std::filesystem::file_type::symlink) {
-    throw std::invalid_argument("FS-0075: pack root must not be a symlink: '" + raw_str + "'");
-  }
-  const bool is_dir = (st.type() == std::filesystem::file_type::directory);
-  const bool is_reg = (st.type() == std::filesystem::file_type::regular);
-  if (!is_dir && !is_reg) {
-    throw std::invalid_argument("FS-0075: pack root must be a regular file or directory: '" + raw_str + "'");
-  }
-#endif
-
-  PreparedDropinPack out;
-  out.source_path = raw_str;
-  out.pack_id = path.filename().string();
-  if (out.pack_id.empty()) out.pack_id = "dropin_pack";
-
-  std::vector<std::int32_t> corpus_tokens;
-  LedgerDraftCollector l2_collect{options.default_namespace, utc_now_iso(), static_cast<std::int64_t>(std::time(nullptr)),
-                                  {}, 0};
-  ingine::Sha256 pack_hasher;
 
   if (is_dir) {
+    ScopedFd root_fd(::openat(cur_fd.get(), leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!root_fd.valid()) {
+      if (errno == ELOOP) {
+        throw std::invalid_argument("FS-0075: pack root must not be a symlink: '" + raw_str + "'");
+      }
+      throw std::invalid_argument("dropin_pack: cannot open pack directory: '" + raw_str + "'");
+    }
+    struct stat rst{};
+    if (::fstat(root_fd.get(), &rst) != 0 || !S_ISDIR(rst.st_mode) || rst.st_dev != lst.st_dev ||
+        rst.st_ino != lst.st_ino) {
+      throw std::invalid_argument("FS-0075: concurrent swap detected on pack directory root");
+    }
+    const std::string canon = fd_canonical_path(root_fd.get());
+    enforce_root_policy(canon.empty() ? raw_str : canon);
+
     out.source_type = "directory";
     pack_hasher.update("DIR:", 4);
-    std::filesystem::path root_real = path;
-#ifndef _WIN32
-    char resolved[PATH_MAX];
-    if (::realpath(raw_str.c_str(), resolved) == nullptr) {
-      throw std::invalid_argument("FS-0075: failed to canonicalize pack directory: '" + raw_str + "'");
-    }
-    root_real = std::filesystem::path(resolved);
-#endif
-    walk_directory_contained(root_real, root_real, "", 0, tokenizer, options, out, corpus_tokens, l2_collect,
-                             pack_hasher);
+    walk_dirfd_contained(root_fd.get(), "", 0, tokenizer, options, out, corpus_tokens, l2_collect, pack_hasher);
   } else {
+    const std::string parent_canon = fd_canonical_path(cur_fd.get());
+    const std::string file_canon = parent_canon.empty() ? raw_str : (parent_canon + "/" + leaf);
+    enforce_root_policy(file_canon);
     if (!is_ong_ext(raw_str)) {
       throw std::invalid_argument("dropin_pack: single-file --pack requires a .ong pack file: '" + raw_str + "'");
     }
@@ -1402,7 +2150,8 @@ PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& pa
     pack_hasher.update("ONG:", 4);
     std::string raw_bytes;
     std::uint64_t fsize = 0;
-    const SafeReadStatus rs = read_contained_regular_file(path, options.max_ong_file_bytes, raw_bytes, fsize);
+    const SafeReadStatus rs =
+        read_contained_regular_file_at(cur_fd.get(), leaf.c_str(), options.max_ong_file_bytes, raw_bytes, fsize);
     if (rs == SafeReadStatus::Symlink) {
       throw std::invalid_argument("FS-0075: .ong pack must not be a symlink: '" + raw_str + "'");
     }
@@ -1465,10 +2214,14 @@ PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& pa
     const PackJson root = PackJson::parse(manifest_view);
     parse_ong_manifest_object(root, tokenizer, options, out, corpus_tokens, l2_collect, pack_hasher);
   }
+#else
+  throw std::invalid_argument("dropin_pack: Windows path traversal not implemented in this build");
+#endif
 
   out.pack_sha256 = ingine::sha256_hex(pack_hasher.finish());
   out.l2_quarantined_entries = l2_collect.quarantined;
-  out.l2_has_entries = !l2_collect.entries.empty();
+  out.l2_entries = l2_collect.to_vector();
+  out.l2_has_entries = !out.l2_entries.empty();
   out.l2_snapshot_json = l2_collect.build_snapshot_json(out.pack_sha256);
   build_l1_ring_and_probe(corpus_tokens, tokenizer.sha256(), options, out);
   out.index_elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1502,6 +2255,10 @@ PackJson pack_runtime_status_json(const PackRuntimeStatus& st) {
         {"total_seen", st.voi.total_seen},
         {"green_bytes", st.voi.green_bytes},
         {"yellow_bytes", st.voi.yellow_bytes},
+        {"truncated_depth", st.voi.truncated_depth},
+        {"truncated_depth_count", st.voi.truncated_depth_count},
+        {"truncated_file_limit", st.voi.truncated_file_limit},
+        {"truncated_file_limit_count", st.voi.truncated_file_limit_count},
         {"red_reasons",
          {{"symlink", st.voi.red_symlinks},
           {"hardlink", st.voi.red_hardlinks},

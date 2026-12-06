@@ -167,6 +167,10 @@ class ChatServer {
   mutable std::mutex pack_op_mu_;
   mutable std::mutex policy_mu_;
   PackRuntimeStatus pack_state_{};
+  // Independent user Verified Ledger entries (from --verified-ledger or POST /v1/ledger/sync),
+  // guarded by policy_mu_, so loading or deleting a pack never wipes user-owned ledger state.
+  std::vector<ledger::VerifiedLedgerEntry> user_ledger_backup_;
+  std::string bound_host_;
   model::PolicyLayer runtime_policy_overrides_;
   std::optional<model::LoopAction> runtime_loop_action_;
   std::optional<int> runtime_loop_max_period_;

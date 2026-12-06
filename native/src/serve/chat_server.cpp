@@ -392,6 +392,34 @@ bool is_loopback_peer(std::string_view addr) {
   return addr == "127.0.0.1" || addr == "::1" || addr == "::ffff:127.0.0.1" || addr == "localhost";
 }
 
+bool is_allowed_pack_host_header(const httplib::Request& req, const std::string& bound_host) {
+  if (!req.has_header("Host")) return true;
+  std::string raw = req.get_header_value("Host");
+  std::size_t b = 0;
+  while (b < raw.size() && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+  std::size_t e = raw.size();
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+  raw = raw.substr(b, e - b);
+  if (raw.empty()) return false;
+  std::string host;
+  if (raw.front() == '[') {
+    const std::size_t close = raw.find(']');
+    if (close == std::string::npos) return false;
+    host = raw.substr(1, close - 1);
+  } else {
+    const std::size_t colon = raw.find(':');
+    host = (colon == std::string::npos) ? raw : raw.substr(0, colon);
+  }
+  for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (host == "127.0.0.1" || host == "localhost" || host == "::1") return true;
+  if (!bound_host.empty() && bound_host != "0.0.0.0" && bound_host != "::") {
+    std::string bh = bound_host;
+    for (char& c : bh) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (host == bh) return true;
+  }
+  return false;
+}
+
 void set_recall_headers(httplib::Response& res, const ledger::RecallRequestOutcome& ro) {
   res.set_header("X-Ingine-Recall-Mode", ledger::to_string(ro.effective_mode));
   res.set_header("X-Ingine-Recall-Source", ro.mode_source);
@@ -531,6 +559,9 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
                            ? std::move(options.verified_ledger_bridge)
                            : std::make_shared<VerifiedLedgerBridge>(std::move(options.verified_ledger))) {
   validate_auto_scale_options(auto_scale_);
+  if (verified_ledger_ && verified_ledger_->is_loaded()) {
+    user_ledger_backup_ = verified_ledger_->snapshot_entries();
+  }
   if (!options.pack_path.empty()) {
     PreparedDropinPack prepared =
         prepare_dropin_pack_from_path(options.pack_path, fmt_.tokenizer(), pack_options_);
@@ -898,12 +929,33 @@ PackRuntimeStatus ChatServer::install_prepared_pack(PreparedDropinPack&& prepare
     (void)generator_.clear_ple_overlay();
   }
 
-  // Step 2: Install L2 Verified Ledger snapshot (or clear prior pack-owned L2 if new pack has 0 L2 entries).
+  // Step 2: Install L2 Verified Ledger snapshot while strictly preserving any independent user ledger entries
+  // (from --verified-ledger or POST /v1/ledger/sync).
   bool new_l2_owned = false;
   if (verified_ledger_) {
+    if (!prev_l2_owned && verified_ledger_->is_loaded() && user_ledger_backup_.empty()) {
+      user_ledger_backup_ = verified_ledger_->snapshot_entries();
+    }
     if (prepared.l2_has_entries) {
       try {
-        (void)verified_ledger_->load_snapshot_json(prepared.l2_snapshot_json, /*replace_all=*/true);
+        if (!user_ledger_backup_.empty()) {
+          std::map<std::pair<std::string, std::string>, ledger::VerifiedLedgerEntry> merged_map;
+          for (const auto& pe : prepared.l2_entries) {
+            merged_map[{pe.ns, pe.entity_key}] = pe;
+          }
+          // Independent user-owned entries take precedence and are never silently overwritten.
+          for (const auto& ue : user_ledger_backup_) {
+            merged_map[{ue.ns, ue.entity_key}] = ue;
+          }
+          std::vector<ledger::VerifiedLedgerEntry> merged;
+          merged.reserve(merged_map.size());
+          for (const auto& [_, entry] : merged_map) merged.push_back(entry);
+          const std::string merged_snap =
+              build_verified_ledger_snapshot_json(merged, pack_options_.default_namespace, prepared.pack_sha256);
+          (void)verified_ledger_->load_snapshot_json(merged_snap, /*replace_all=*/true);
+        } else {
+          (void)verified_ledger_->load_snapshot_json(prepared.l2_snapshot_json, /*replace_all=*/true);
+        }
         new_l2_owned = true;
       } catch (...) {
         if (new_l3_owned && supports_ple_overlay_) {
@@ -915,7 +967,13 @@ PackRuntimeStatus ChatServer::install_prepared_pack(PreparedDropinPack&& prepare
         throw;
       }
     } else if (prev_l2_owned) {
-      (void)verified_ledger_->clear();
+      if (!user_ledger_backup_.empty()) {
+        const std::string restored = build_verified_ledger_snapshot_json(
+            user_ledger_backup_, pack_options_.default_namespace, "user_ledger_restore");
+        (void)verified_ledger_->load_snapshot_json(restored, /*replace_all=*/true);
+      } else {
+        (void)verified_ledger_->clear();
+      }
     }
   }
 
@@ -987,8 +1045,15 @@ PackRuntimeStatus ChatServer::clear_pack_atomic() {
   std::lock_guard<std::mutex> pol_lk(policy_mu_);
 
   generator_.clear_ngram_corpus_ring();
-  if (verified_ledger_ && (pack_state_.l2_owned_by_pack || pack_state_.loaded)) {
-    (void)verified_ledger_->clear();
+  // Only remove pack-owned L2 entries; never wipe an independent user ledger loaded via /v1/ledger/sync.
+  if (verified_ledger_ && pack_state_.l2_owned_by_pack) {
+    if (!user_ledger_backup_.empty()) {
+      const std::string restored = build_verified_ledger_snapshot_json(
+          user_ledger_backup_, pack_options_.default_namespace, "user_ledger_restore");
+      (void)verified_ledger_->load_snapshot_json(restored, /*replace_all=*/true);
+    } else {
+      (void)verified_ledger_->clear();
+    }
   }
   if (pack_state_.l3_owned_by_pack && supports_ple_overlay_) {
     try {
@@ -1033,13 +1098,25 @@ PackRuntimeStatus ChatServer::clear_pack_atomic() {
   return pack_status_snapshot_locked();
 }
 
-void ChatServer::handle_get_pack(const httplib::Request& /*req*/, httplib::Response& res) {
+void ChatServer::handle_get_pack(const httplib::Request& req, httplib::Response& res) {
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for /v1/pack");
+    return;
+  }
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/pack");
+    return;
+  }
   send_json(res, 200, pack_runtime_status_json(pack_status_snapshot()));
 }
 
 void ChatServer::handle_post_pack(const httplib::Request& req, httplib::Response& res) {
   if (!is_loopback_peer(req.remote_addr)) {
     send_error(res, 403, "non-loopback requests are forbidden for POST /v1/pack");
+    return;
+  }
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for /v1/pack");
     return;
   }
   if (req.has_header("Origin")) {
@@ -1074,7 +1151,9 @@ void ChatServer::handle_post_pack(const httplib::Request& req, httplib::Response
         send_error(res, 400, "'path' must be a string", "path");
         return;
       }
-      prepared = prepare_dropin_pack_from_path(body["path"].get<std::string>(), fmt_.tokenizer(), pack_options_);
+      DropinPackOptions http_opts = pack_options_;
+      http_opts.enforce_safe_http_roots = true;
+      prepared = prepare_dropin_pack_from_path(body["path"].get<std::string>(), fmt_.tokenizer(), http_opts);
     } else if (has_inline_pack) {
       if (!body["pack"].is_object()) {
         send_error(res, 400, "'pack' must be a JSON object", "pack");
@@ -1092,7 +1171,12 @@ void ChatServer::handle_post_pack(const httplib::Request& req, httplib::Response
   } catch (const Json::exception& e) {
     send_error(res, 400, std::string("invalid JSON body: ") + e.what());
   } catch (const std::invalid_argument& e) {
-    send_error(res, 400, e.what());
+    const std::string msg = e.what();
+    if (msg.rfind("FORBIDDEN_ROOT:", 0) == 0) {
+      send_error(res, 403, msg);
+    } else {
+      send_error(res, 400, msg);
+    }
   } catch (const std::exception& e) {
     send_error(res, 500, e.what());
   }
@@ -1101,6 +1185,10 @@ void ChatServer::handle_post_pack(const httplib::Request& req, httplib::Response
 void ChatServer::handle_delete_pack(const httplib::Request& req, httplib::Response& res) {
   if (!is_loopback_peer(req.remote_addr)) {
     send_error(res, 403, "non-loopback requests are forbidden for DELETE /v1/pack");
+    return;
+  }
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for /v1/pack");
     return;
   }
   if (req.has_header("Origin")) {
@@ -1652,7 +1740,9 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     }
     health["loop_guard"] = loop_guard_stats_json();
     health["policy"] = policy_snapshot_json();
-    health["pack"] = pack_runtime_status_json(pack_status_snapshot());
+    PackRuntimeStatus hpack = pack_status_snapshot();
+    if (!is_allowed_pack_host_header(req, bound_host_)) hpack.source_path.clear();
+    health["pack"] = pack_runtime_status_json(hpack);
     send_json(res, 200, health);
   } else if (path == "/stats") {
     send_json(res, 200, live_stats());
@@ -1726,14 +1816,20 @@ void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& r
       send_error(res, 403, "cross-origin requests are forbidden for /v1/ledger");
       return;
     }
-    const auto cleared_st = verified_ledger_->clear();
-    if (!supports_qsa_widen_) {
-      std::lock_guard<std::mutex> lk(policy_mu_);
-      if (runtime_policy_overrides_.verified_ledger == model::PolicyMode::ForceOn) {
-        runtime_policy_overrides_.verified_ledger.reset();
-      }
-      if (cli_policy_defaults_.verified_ledger == model::PolicyMode::ForceOn) {
-        cli_policy_defaults_.verified_ledger.reset();
+    ledger::VerifiedLedgerStatus cleared_st;
+    {
+      std::lock_guard<std::mutex> op_lk(pack_op_mu_);
+      std::lock_guard<std::mutex> pol_lk(policy_mu_);
+      user_ledger_backup_.clear();
+      pack_state_.l2_owned_by_pack = false;
+      cleared_st = verified_ledger_->clear();
+      if (!supports_qsa_widen_) {
+        if (runtime_policy_overrides_.verified_ledger == model::PolicyMode::ForceOn) {
+          runtime_policy_overrides_.verified_ledger.reset();
+        }
+        if (cli_policy_defaults_.verified_ledger == model::PolicyMode::ForceOn) {
+          cli_policy_defaults_.verified_ledger.reset();
+        }
       }
     }
     send_json(res, 200, verified_ledger_status_json(cleared_st));
@@ -1821,7 +1917,12 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       return;
     }
     try {
+      validate_json_depth_iterative(req.body, kMaxStrictJsonDepth);
+      std::lock_guard<std::mutex> op_lk(pack_op_mu_);
+      std::lock_guard<std::mutex> pol_lk(policy_mu_);
       const ledger::VerifiedLedgerStatus st = verified_ledger_->load_snapshot_json(req.body, /*replace_all=*/true);
+      user_ledger_backup_ = verified_ledger_->snapshot_entries();
+      pack_state_.l2_owned_by_pack = false;
       send_json(res, 200, verified_ledger_status_json(st));
     } catch (const std::invalid_argument& e) {
       send_error(res, 400, e.what());
@@ -3383,6 +3484,7 @@ void ChatServer::complete_embedding(const httplib::Request& req, httplib::Respon
 }
 
 bool ChatServer::bind(const std::string& host, int port) {
+  bound_host_ = host;
   if (port == 0) {
     port_ = server_.bind_to_any_port(host);
     return port_ > 0;

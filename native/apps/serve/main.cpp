@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
   std::string persona_spec, refusal_map, prompt_renderer = "ingine_chat_format_v1", cache_namespace_header;
   std::string warm_start_prompt, warm_start_file, warm_start_namespace;
   std::string verified_ledger_path, verified_ledger_mode = "auto";
-  std::string pack_path;
+  std::string pack_path, pack_allowed_root;
   std::string platos_key, platos_key_metadata;
   std::string qsa_sidecar, qsa_widen_schedule;
   int qsa_top_k = ingine::kQsaDefaultTopKTokens, qsa_block_size = 0;
@@ -389,6 +389,9 @@ int main(int argc, char** argv) {
   ap.option("--pack", "",
             "zero-chrome drop-in repo/docs directory or portable .ong pack auto-indexed into L1 n-gram ring -> L2 Verified Ledger -> L3 optional PLOVL01 overlay",
             &pack_path);
+  ap.option("--pack-allowed-root", "",
+            "optional allowed root directory constraining HTTP POST /v1/pack path loads (always forbids /etc,/proc,/sys,/dev)",
+            &pack_allowed_root);
   ap.option("--platos-key", "",
             "optional Plato's Key .safetensors projection for POST /v1/embeddings (enabled per-request via platos_key=true)",
             &platos_key);
@@ -1450,6 +1453,25 @@ int main(int argc, char** argv) {
       server_options.cli_policy_defaults.ngram_draft = ingine::model::PolicyMode::ForceOff;
     }
     server_options.pack_path = pack_path;
+    if (!pack_allowed_root.empty()) {
+      if (ingine::serve::has_path_traversal(pack_allowed_root)) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root must not contain '..' traversal\n";
+        return 2;
+      }
+      std::error_code ec;
+      const auto canon_root = std::filesystem::canonical(pack_allowed_root, ec);
+      if (ec || !std::filesystem::is_directory(canon_root, ec)) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root is not a readable directory: '"
+                  << pack_allowed_root << "'\n";
+        return 2;
+      }
+      if (ingine::serve::is_forbidden_http_pack_root(canon_root.string())) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root cannot target forbidden system root: '"
+                  << canon_root.string() << "'\n";
+        return 2;
+      }
+      server_options.pack_options.allowed_roots.push_back(canon_root);
+    }
     if (ap.given("--verified-ledger-mode")) {
       server_options.cli_policy_defaults.verified_ledger = ingine::model::parse_policy_mode(verified_ledger_mode);
     }
@@ -1592,6 +1614,9 @@ int main(int argc, char** argv) {
     try {
       server_ptr = std::make_unique<ingine::serve::ChatServer>(*generator, fmt, server_options);
     } catch (const std::invalid_argument& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    } catch (const nlohmann::json::exception& e) {
       std::cerr << "ingine-serve: error: " << e.what() << "\n";
       return 2;
     }
