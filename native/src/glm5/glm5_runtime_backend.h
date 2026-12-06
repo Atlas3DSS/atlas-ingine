@@ -115,6 +115,8 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
   std::string model_id() const override { return worker_profile_.model_id; }
   std::string model_family() const override { return "glm_flash"; }
   int loop_passes() const override { return 1; }
+  bool supports_kv_rollback() const override { return true; }
+  bool handles_loop_guard_internally() const override { return true; }
   int max_model_len() const override { return bcfg_.max_ctx; }
   bool elastic_kv_enabled() const override { return runner_ && runner_->thermal_enabled(); }
   int dense_max_model_len() const override { return runner_ ? runner_->slot_dsa_cap() : bcfg_.max_ctx; }

@@ -3657,6 +3657,11 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
 
   ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(req.prompt.ids);
+  ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_rollback = true;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+  ingine::model::Sampling step_sampling = sampling;
+  std::optional<std::int32_t> pending_ban;
 
   const auto dec_t0 = std::chrono::steady_clock::now();
   if (on_prefill) on_prefill(stats);
@@ -3670,13 +3675,29 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
     }
     const int32_t one[1] = {emit_tok};
     const bool keep_going = on_tokens ? on_tokens(one) : true;
-    const bool is_stop = stop_tracker.should_stop(emit_tok, stop_ids);
+    bool loop_stop = false;
+    if (loop_cfg.enabled()) {
+      const auto dec = loop_det.push(emit_tok, {stop_tracker.in_thinking(), false, false});
+      if (dec.triggered) {
+        ++stats.loop_events;
+        stats.loop_witness = dec.witness;
+        stats.loop_bans_applied = loop_det.bans_applied();
+        stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+        if (dec.ban_token.has_value()) pending_ban = dec.ban_token;
+        if (dec.should_stop) {
+          stats.stopped_by_loop = true;
+          loop_stop = true;
+        }
+      }
+    }
+    const bool is_stop = stop_tracker.should_stop(emit_tok, stop_ids) || loop_stop;
     if (step + 1 >= limit || is_stop || !keep_going) break;
     if (pos >= max_model_len()) break;
 
     const std::array<int32_t, 1> in_arr = {emit_tok};
     const std::array<uint8_t, 1> m_arr = {1U};
-    const bool fast_greedy = sampling.temperature <= 0.0f && sampling.banned_tokens.empty() && sampling.forced.empty();
+    const bool fast_greedy = sampling.temperature <= 0.0f && sampling.banned_tokens.empty() &&
+                             sampling.forced.empty() && !pending_ban.has_value();
     if (fast_greedy) {
       run_chunk_forward(
           *sessions_[0], in_arr, m_arr, pos,
@@ -3692,7 +3713,14 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
           *sessions_[0], in_arr, m_arr, pos,
           /*compute_last_logits_only=*/true, {},
           [&](int /*local_t*/, std::span<const float> logits) {
-            next_tok = sample_token_id(logits, sampling, rng);
+            if (pending_ban.has_value()) {
+              step_sampling.banned_tokens.push_back(*pending_ban);
+              next_tok = sample_token_id(logits, step_sampling, rng);
+              step_sampling.banned_tokens.pop_back();
+              pending_ban.reset();
+            } else {
+              next_tok = sample_token_id(logits, sampling, rng);
+            }
           });
     }
     ++pos;

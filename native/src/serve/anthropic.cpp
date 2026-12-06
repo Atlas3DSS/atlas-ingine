@@ -358,7 +358,8 @@ ChatRequest parse_anthropic_request(const Json& body, const text::ChatFormat& fm
     openai["stop"] = *stops;
   }
 
-  for (const char* key : {"temperature", "top_p", "top_k", "stream", "persona", "seed", "qsa_widen"}) {
+  for (const char* key : {"temperature", "top_p", "top_k", "stream", "persona", "seed", "qsa_widen",
+                          "policy", "atlas_policy", "loop_guard", "atlas_loop_guard", "ngram_draft", "atlas_ngram"}) {
     if (auto it = body.find(key); it != body.end() && !it->is_null()) openai[key] = *it;
   }
 
@@ -387,6 +388,7 @@ Json anthropic_error_body(int status, std::string_view message) {
 std::optional<std::string> anthropic_stop_reason(const std::optional<std::string>& finish_reason,
                                                  const std::optional<std::string>& stop_sequence) {
   if (!finish_reason) return std::nullopt;
+  if (*finish_reason == "loop_detected" || *finish_reason == "tool_loop_detected") return *finish_reason;
   if (stop_sequence.has_value()) return std::string("stop_sequence");
   if (*finish_reason == "tool_calls") return std::string("tool_use");
   if (*finish_reason == "length") return std::string("max_tokens");

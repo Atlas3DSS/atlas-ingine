@@ -5005,6 +5005,7 @@ void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& sess
   stats.nonfinite_decode_steps = 0;
   ingine::model::StopChannelTracker stop_tracker(cfg.stop_channel);
   stop_tracker.prime(query_tokens);
+  ingine::model::ExactTokenLoopDetector loop_det(cfg.loop_guard);
   for (int step = 0; step < max_new_tokens; ++step) {
     std::int32_t next_tok = 0;
     if (!pick_greedy_checked(logits, next_tok)) {
@@ -5013,7 +5014,9 @@ void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& sess
     }
     ++stats.finite_decode_steps;
     out_tokens.push_back(next_tok);
-    if (stop_tracker.should_stop(next_tok, stop_ids)) break;
+    const bool loop_stop = cfg.loop_guard.enabled() &&
+                           loop_det.push(next_tok, {stop_tracker.in_thinking(), false, false}).should_stop;
+    if (stop_tracker.should_stop(next_tok, stop_ids) || loop_stop) break;
     if (step + 1 == max_new_tokens) break;
 
     const std::int32_t tok_arr[1] = {next_tok};
@@ -5614,15 +5617,44 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
   std::mt19937_64 rng(sampling.seed.value_or(0x9e3779b97f4a7c15ull));
   ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(ids);
+  ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+  ingine::model::Sampling step_sampling = sampling;
+  std::optional<std::int32_t> pending_ban;
   const auto td0 = std::chrono::steady_clock::now();
   const int limit = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));
   for (int step = 0; step < limit; ++step) {
-    const std::int32_t next_tok =
-        sampling.forced.empty() ? sample_logits_cpu(logits, sampling, rng) : sampling.forced[static_cast<std::size_t>(step)];
+    std::int32_t next_tok = 0;
+    if (!sampling.forced.empty()) {
+      next_tok = sampling.forced[static_cast<std::size_t>(step)];
+    } else if (pending_ban.has_value()) {
+      step_sampling.banned_tokens.push_back(*pending_ban);
+      next_tok = sample_logits_cpu(logits, step_sampling, rng);
+      step_sampling.banned_tokens.pop_back();
+      pending_ban.reset();
+    } else {
+      next_tok = sample_logits_cpu(logits, sampling, rng);
+    }
     ++stats.generated_tokens;
     const std::int32_t emit[1] = {next_tok};
     const bool keep_going = on_tokens(std::span<const std::int32_t>(emit, 1));
-    const bool is_stop = stop_tracker.should_stop(next_tok, stop_ids);
+    bool loop_stop = false;
+    if (loop_cfg.enabled()) {
+      const auto dec = loop_det.push(next_tok, {stop_tracker.in_thinking(), false, false});
+      if (dec.triggered) {
+        ++stats.loop_events;
+        stats.loop_witness = dec.witness;
+        stats.loop_bans_applied = loop_det.bans_applied();
+        stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+        if (dec.ban_token.has_value()) pending_ban = dec.ban_token;
+        if (dec.should_stop) {
+          stats.stopped_by_loop = true;
+          loop_stop = true;
+        }
+      }
+    }
+    const bool is_stop = stop_tracker.should_stop(next_tok, stop_ids) || loop_stop;
     if (!keep_going || is_stop || step + 1 == limit) break;
     logits = forward_token_logits_gpu(sess, next_tok, /*compute_logits=*/true);
   }
@@ -5863,11 +5895,14 @@ ingine::QsaWidenAuditTrace Qwen4ExpGpuBackend::generate_with_qsa_widen(
     generated.reserve(static_cast<std::size_t>(limit));
     ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(prompt_ids);
+    ingine::model::ExactTokenLoopDetector loop_det(sampling.loop_guard);
     for (int i = 0; i < limit; ++i) {
       const std::int32_t emit = sampling.forced.empty() ? sample_logits_cpu(logits, sampling, rng)
                                                         : sampling.forced[static_cast<std::size_t>(i)];
       generated.push_back(emit);
-      const bool stopped = stop_tracker.should_stop(emit, stop_ids);
+      const bool loop_stop = sampling.loop_guard.enabled() &&
+                             loop_det.push(emit, {stop_tracker.in_thinking(), false, false}).should_stop;
+      const bool stopped = stop_tracker.should_stop(emit, stop_ids) || loop_stop;
       if (i + 1 == limit || stopped) break;
       logits = forward_token_logits_gpu(sess, emit, /*compute_logits=*/true);
     }

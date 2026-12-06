@@ -395,6 +395,9 @@ class EngineGenerator final : public Generator {
 
   bool supports_images() const override { return vision_ != nullptr; }
   bool supports_embeddings() const override { return true; }
+  bool supports_kv_rollback() const override { return true; }
+  bool supports_ngram_draft() const override { return drafter_ != nullptr; }
+  bool handles_loop_guard_internally() const override { return true; }
   int embedding_dim() const override { return HIDDEN; }
   int num_tap_layers() const override { return prefiller_.num_visits(); }
   bool has_platos_key() const override { return platos_key_gpu_ != nullptr; }
@@ -902,6 +905,23 @@ class EngineGenerator final : public Generator {
       auto is_stop = [&](std::int32_t tok) {
         return stop_tracker.should_stop(tok, stop_ids);
       };
+      LoopDetectorConfig loop_cfg = sampling.loop_guard;
+      loop_cfg.backend_supports_rollback = true;
+      ExactTokenLoopDetector loop_det(loop_cfg);
+      auto check_loop = [&](std::int32_t tok) -> bool {
+        if (!loop_cfg.enabled()) return false;
+        const auto dec = loop_det.push(tok, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+        if (!dec.triggered) return false;
+        ++stats.loop_events;
+        stats.loop_witness = dec.witness;
+        stats.loop_bans_applied = loop_det.bans_applied();
+        stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+        if (dec.should_stop) {
+          stats.stopped_by_loop = true;
+          return true;
+        }
+        return false;
+      };
 
       const float* cur_logits = static_cast<const float*>(logits_.p);
       for (int i = 0; i < max_new_tokens; ++i) {
@@ -917,7 +937,7 @@ class EngineGenerator final : public Generator {
         stats.generated_tokens = i + 1;
         const std::int32_t out[1] = {token};
         const bool go_on = on_tokens(out);
-        if (last || is_stop(token) || !go_on) break;
+        if (last || is_stop(token) || check_loop(token) || !go_on) break;
         tokens_in_state_.push_back(token);
         CUDA_CHECK(cudaMemcpyAsync(sampled, &token, sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
         rt_.chain_advance(sampled, n + i);
@@ -946,6 +966,23 @@ class EngineGenerator final : public Generator {
     StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(tokens_in_state_);
     auto is_stop = [&](std::int32_t tok) { return stop_tracker.should_stop(tok, stop_ids); };
+    LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_rollback = true;
+    ExactTokenLoopDetector loop_det(loop_cfg);
+    auto check_loop = [&](std::int32_t tok) -> bool {
+      if (!loop_cfg.enabled()) return false;
+      const auto dec = loop_det.push(tok, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+      if (!dec.triggered) return false;
+      ++stats.loop_events;
+      stats.loop_witness = dec.witness;
+      stats.loop_bans_applied = loop_det.bans_applied();
+      stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+      if (dec.should_stop) {
+        stats.stopped_by_loop = true;
+        return true;
+      }
+      return false;
+    };
 
     sample_for(static_cast<const float*>(logits_.p), n);
     if (max_new_tokens > 1) launch(n);
@@ -960,7 +997,7 @@ class EngineGenerator final : public Generator {
       stats.generated_tokens = i + 1;
       const std::int32_t out[1] = {token};
       const bool go_on = on_tokens(out);
-      if (last || is_stop(token) || !go_on) {
+      if (last || is_stop(token) || check_loop(token) || !go_on) {
         if (!last) rt_.chain_undo(n + i);
         break;
       }
@@ -2464,6 +2501,23 @@ class EngineGenerator final : public Generator {
     auto is_stop = [&](std::int32_t tok) {
       return stop_tracker.should_stop(tok, stop_ids);
     };
+    LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_rollback = true;
+    ExactTokenLoopDetector loop_det(loop_cfg);
+    auto check_loop = [&](std::int32_t tok) -> bool {
+      if (!loop_cfg.enabled()) return false;
+      const auto dec = loop_det.push(tok, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+      if (!dec.triggered) return false;
+      ++stats.loop_events;
+      stats.loop_witness = dec.witness;
+      stats.loop_bans_applied = loop_det.bans_applied();
+      stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+      if (dec.should_stop) {
+        stats.stopped_by_loop = true;
+        return true;
+      }
+      return false;
+    };
 
     const float* cur_logits = static_cast<const float*>(logits_.p);
     std::array<std::vector<ActT>, NUM_FULL_VISITS> empty_obs_q;
@@ -2478,7 +2532,7 @@ class EngineGenerator final : public Generator {
       stats.generated_tokens = i + 1;
       const std::int32_t out[1] = {token};
       const bool go_on = on_tokens(out);
-      if (i + 1 == max_new_tokens || is_stop(token) || !go_on) break;
+      if (i + 1 == max_new_tokens || is_stop(token) || check_loop(token) || !go_on) break;
 
       if (active_len + 1 >= options_.max_ctx) {
         if (compact_active_state_arm3(st, active_len, active_lpos, prompt, empty_obs_q, cfg, ram_store, logical_pos,

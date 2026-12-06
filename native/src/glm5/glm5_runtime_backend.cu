@@ -1195,11 +1195,24 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
   auto is_stop = [&](std::int32_t tok) {
     return stop_tracker.should_stop(tok, stop_ids);
   };
+  ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_rollback = true;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+  ingine::model::Sampling step_sampling = sampling;
+  std::optional<std::int32_t> pending_ban;
   std::mt19937_64 rng(sampling.seed.value_or(bcfg_.default_rng_seed));
 
   const auto t_decode0 = std::chrono::steady_clock::now();
   for (int step = 0; step < eff_max_new; ++step) {
-    const std::int32_t sampled = sample_next_token(cur_logits, sampling, rng);
+    std::int32_t sampled = 0;
+    if (pending_ban.has_value()) {
+      step_sampling.banned_tokens.push_back(*pending_ban);
+      sampled = sample_next_token(cur_logits, step_sampling, rng);
+      step_sampling.banned_tokens.pop_back();
+      pending_ban.reset();
+    } else {
+      sampled = sample_next_token(cur_logits, sampling, rng);
+    }
     const std::int32_t next_tok = sampling.forced.empty() ? sampled : sampling.forced[static_cast<std::size_t>(step)];
     if (next_tok < 0 || next_tok >= cfg_.vocab_size) {
       throw std::out_of_range("Glm5RuntimeBackend: forced token id out of vocab");
@@ -1211,7 +1224,22 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     stats.generated_tokens = step + 1;
     const std::int32_t emitted[1] = {next_tok};
     const bool keep_going = on_tokens ? on_tokens(emitted) : true;
-    if (!keep_going || is_stop(next_tok) || step + 1 >= eff_max_new ||
+    bool loop_stop = false;
+    if (loop_cfg.enabled()) {
+      const auto dec = loop_det.push(next_tok, {stop_tracker.in_thinking(), false, false});
+      if (dec.triggered) {
+        ++stats.loop_events;
+        stats.loop_witness = dec.witness;
+        stats.loop_bans_applied = loop_det.bans_applied();
+        stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+        if (dec.ban_token.has_value()) pending_ban = dec.ban_token;
+        if (dec.should_stop) {
+          stats.stopped_by_loop = true;
+          loop_stop = true;
+        }
+      }
+    }
+    if (!keep_going || is_stop(next_tok) || loop_stop || step + 1 >= eff_max_new ||
         static_cast<int>(runner_->committed_tokens().size()) >= bcfg_.max_ctx) {
       break;
     }

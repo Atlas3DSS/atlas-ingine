@@ -19,6 +19,8 @@ class PortableGenerator final : public model::Generator {
   std::string model_id() const override { return model_id_; }
   int max_model_len() const override { return engine_->config().max_ctx; }
   bool supports_logit_masker() const override { return false; }
+  bool supports_kv_rollback() const override { return true; }
+  bool handles_loop_guard_internally() const override { return true; }
   model::KvCacheMode kv_cache_mode() const override;
 
   model::GenerateStats generate(

@@ -1325,6 +1325,9 @@ class BatchGenerator final : public Generator {
 
   int max_model_len() const override { return options_.max_ctx; }
   bool supports_images() const override { return vision_ != nullptr; }
+  bool supports_kv_rollback() const override { return true; }
+  bool supports_ngram_draft() const override { return drafter_ != nullptr; }
+  bool handles_loop_guard_internally() const override { return true; }
   int max_batch_size() const override { return options_.max_batch; }
   bool supports_batched_spec() const override { return drafter_ != nullptr; }
   MtpCutoffStats mtp_cutoff_stats() const override {

@@ -116,6 +116,11 @@ class FakeGenerator final : public model::Generator {
   bool supports_audio() const override { return supports_audio_; }
   bool is_encoder_only() const override { return is_encoder_only_; }
   bool supports_logit_masker() const override { return supports_logit_masker_; }
+  bool supports_kv_rollback() const override { return supports_kv_rollback_; }
+  bool supports_ngram_draft() const override { return supports_ngram_draft_; }
+  bool supports_ple_overlay() const override { return supports_ple_overlay_; }
+  model::PleOverlayStatus ple_overlay_status() const override { return ple_overlay_status_; }
+  bool handles_loop_guard_internally() const override { return true; }
   std::string model_family() const override { return model_family_; }
   model::KvCacheMode kv_cache_mode() const override { return kv_cache_mode_; }
   std::vector<model::KvCacheMode> supported_kv_cache_modes() const override { return supported_kv_cache_modes_; }
@@ -125,6 +130,14 @@ class FakeGenerator final : public model::Generator {
   }
   void set_model_family(std::string family) { model_family_ = std::move(family); }
   void set_supports_logit_masker(bool enabled) { supports_logit_masker_ = enabled; }
+  void set_supports_kv_rollback(bool enabled) { supports_kv_rollback_ = enabled; }
+  void set_supports_ngram_draft(bool enabled) { supports_ngram_draft_ = enabled; }
+  void set_supports_ple_overlay(bool enabled, bool active = false) {
+    supports_ple_overlay_ = enabled;
+    ple_overlay_status_.supported = enabled;
+    ple_overlay_status_.active = enabled && active;
+  }
+  void set_loop_ban_escape_token(std::optional<int32_t> tok) { loop_ban_escape_token_ = tok; }
   void set_supports_images(bool enabled) { supports_images_ = enabled; }
   void set_supports_audio(bool enabled) { supports_audio_ = enabled; }
   void set_is_encoder_only(bool enabled) { is_encoder_only_ = enabled; }
@@ -188,6 +201,11 @@ class FakeGenerator final : public model::Generator {
   bool supports_audio_ = false;
   bool is_encoder_only_ = false;
   bool supports_logit_masker_ = true;
+  bool supports_kv_rollback_ = true;
+  bool supports_ngram_draft_ = false;
+  bool supports_ple_overlay_ = false;
+  model::PleOverlayStatus ple_overlay_status_{};
+  std::optional<int32_t> loop_ban_escape_token_;
   bool supports_embeddings_ = true;
   int embedding_dim_ = 64;
   int tap_embedding_dim_ = 0;

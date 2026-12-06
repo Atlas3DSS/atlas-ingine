@@ -170,6 +170,11 @@ int main(int argc, char** argv) {
   std::string auto_scale_dc_url, auto_scale_dc_model, auto_scale_dc_key_env;
   int auto_scale_connect_timeout_ms = 2500, auto_scale_read_timeout_ms = 60000;
   int auto_scale_desktop_ctx = 2048, auto_scale_home_ctx = 8192, auto_scale_dc_ctx = 32768;
+  std::string cli_loop_guard = "auto", cli_loop_action = "ban";
+  int cli_loop_max_period = 512;
+  bool cli_loop_strict_5gram = false, cli_loop_simhash = false;
+  std::string cli_ngram_draft = "auto", cli_verified_ledger = "auto", cli_ple_overlay_mode = "auto",
+              cli_kv_fork_mode = "auto";
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   int mtp_max_concurrency = ingine::model::kDefaultMtpMaxConcurrency;
   double spec_threshold = 0.8, fake_delay = 0.02, loopcd_omega = -1.0;
@@ -509,7 +514,34 @@ int main(int argc, char** argv) {
             &auto_scale_home_ctx);
   ap.option("--auto-scale-dc-ctx", "", "prompt token threshold to escalate to dc (default 32768)",
             &auto_scale_dc_ctx);
+  ap.option("--loop-guard", "{auto,on,off,force_on,force_off}",
+            "exact deterministic loop detector policy (default: auto; off guarantees 0-diff bypass)",
+            &cli_loop_guard, {"auto", "on", "off", "force_on", "force_off"});
+  ap.option("--loop-action", "{telemetry,ban,rollback,stop,escalate}",
+            "loop detector action on exact cycle (default: ban, escalating to rollback/stop on re-entry)",
+            &cli_loop_action, {"telemetry", "ban", "rollback", "stop", "escalate"});
+  ap.option("--loop-max-period", "", "maximum exact cycle period P in tokens (1..2048, default 512)",
+            &cli_loop_max_period);
+  ap.flag("--loop-strict-5gram", "enable optional #1165 strict 5-gram ring loop detector", &cli_loop_strict_5gram);
+  ap.flag("--loop-simhash", "enable opt-in Layer-3 latent SimHash telemetry (observability-only, never hard-stops)",
+          &cli_loop_simhash);
+  ap.option("--ngram-draft", "{auto,on,off,force_on,force_off}",
+            "tri-state policy for n-gram/speculative draft path (default: auto; force_on fails loud if unsupported)",
+            &cli_ngram_draft, {"auto", "on", "off", "force_on", "force_off"});
+  ap.option("--verified-ledger-mode", "{auto,on,off,force_on,force_off}",
+            "tri-state policy for Verified-Ledger QSA widen path (default: auto; force_on fails loud if unsupported)",
+            &cli_verified_ledger, {"auto", "on", "off", "force_on", "force_off"});
+  ap.option("--ple-overlay-mode", "{auto,on,off,force_on,force_off}",
+            "tri-state policy for Room-B PLE n-gram overlay (default: auto; force_on fails loud if unsupported)",
+            &cli_ple_overlay_mode, {"auto", "on", "off", "force_on", "force_off"});
+  ap.option("--kv-fork-mode", "{auto,on,off,force_on,force_off}",
+            "tri-state policy for KV prefix rollback/fork (default: auto; force_on fails loud if unsupported)",
+            &cli_kv_fork_mode, {"auto", "on", "off", "force_on", "force_off"});
   ap.parse(argc, argv);
+  if (cli_loop_max_period < 1 || cli_loop_max_period > 2048) {
+    std::cerr << "ingine-serve: error: --loop-max-period must be in [1, 2048]\n";
+    return 2;
+  }
   if (mtp_max_concurrency < 0) {
     std::fprintf(stderr, "ingine-serve: error: --mtp-max-concurrency must be >= 0\n");
     return 2;
@@ -1304,6 +1336,25 @@ int main(int argc, char** argv) {
     server_options.cache_namespace_header = cache_namespace_header;
     server_options.warm_start_prompt = warm_start_prompt;
     server_options.warm_start_namespace = warm_start_namespace;
+    if (ap.given("--loop-guard")) {
+      server_options.cli_policy_defaults.loop_guard = ingine::model::parse_policy_mode(cli_loop_guard);
+    }
+    if (ap.given("--ngram-draft")) {
+      server_options.cli_policy_defaults.ngram_draft = ingine::model::parse_policy_mode(cli_ngram_draft);
+    }
+    if (ap.given("--verified-ledger-mode")) {
+      server_options.cli_policy_defaults.verified_ledger = ingine::model::parse_policy_mode(cli_verified_ledger);
+    }
+    if (ap.given("--ple-overlay-mode")) {
+      server_options.cli_policy_defaults.ple_overlay = ingine::model::parse_policy_mode(cli_ple_overlay_mode);
+    }
+    if (ap.given("--kv-fork-mode")) {
+      server_options.cli_policy_defaults.kv_fork = ingine::model::parse_policy_mode(cli_kv_fork_mode);
+    }
+    server_options.cli_loop_guard_defaults.action = ingine::model::parse_loop_action(cli_loop_action);
+    server_options.cli_loop_guard_defaults.max_period = cli_loop_max_period;
+    server_options.cli_loop_guard_defaults.strict_5gram = cli_loop_strict_5gram;
+    server_options.cli_loop_guard_defaults.enable_latent_simhash = cli_loop_simhash;
     {
       auto read_env_key = [](const std::string& env_name) -> std::string {
         if (env_name.empty()) return {};
@@ -1410,6 +1461,19 @@ int main(int argc, char** argv) {
       throw std::invalid_argument(
           "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib need the Arm3 elastic KV "
           "path, which this model or configuration does not enable");
+    }
+    try {
+      const auto caps = generator->policy_capabilities(/*verifiable_request=*/false);
+      const auto init_pol = ingine::model::resolve_all_policies(caps, server_options.cli_policy_defaults);
+      if (init_pol.enabled(ingine::model::PolicyFeature::LoopGuard) &&
+          server_options.cli_loop_guard_defaults.action == ingine::model::LoopAction::RollbackAndFork &&
+          !init_pol.enabled(ingine::model::PolicyFeature::KvFork)) {
+        throw std::invalid_argument(
+            "policy conflict: --loop-action rollback requires kv_fork/rollback capability, which is disabled or unsupported");
+      }
+    } catch (const std::invalid_argument& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
     }
     ingine::serve::ChatServer server(*generator, fmt, server_options);
     if (!server.bind(host, port)) {

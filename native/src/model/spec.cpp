@@ -200,6 +200,23 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   };
   StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(tokens_in_state);
+  LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_rollback = true;
+  ExactTokenLoopDetector loop_det(loop_cfg);
+  auto check_loop = [&](std::int32_t tok) -> bool {
+    if (!loop_cfg.enabled()) return false;
+    const auto dec = loop_det.push(tok, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+    if (!dec.triggered) return false;
+    ++stats.loop_events;
+    stats.loop_witness = dec.witness;
+    stats.loop_bans_applied = loop_det.bans_applied();
+    stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+    if (dec.should_stop) {
+      stats.stopped_by_loop = true;
+      return true;
+    }
+    return false;
+  };
 
   // the first draft; later ones are enqueued by the previous round (they leave the target state alone, so
   // the last one is wasted when the generation ends) and run while the host emits
@@ -207,13 +224,13 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   for (;;) {
     const std::int32_t anchor = out.back();
 
-    // emit this round's tokens up to a stop token or the budget
+    // emit this round's tokens up to a stop token, exact loop, or the budget
     std::size_t k = 0;
     bool done = false;
     while (k < out.size()) {
       const std::int32_t tok = out[k++];
       ++emitted;
-      if (stop_tracker.should_stop(tok, stop_ids) || emitted == max_new_tokens) {
+      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok) || emitted == max_new_tokens) {
         done = true;
         break;
       }

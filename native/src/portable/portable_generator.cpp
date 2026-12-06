@@ -124,6 +124,25 @@ model::GenerateStats PortableGenerator::generate(
   auto is_stop = [&](std::int32_t tok) {
     return stop_tracker.should_stop(tok, stop_ids);
   };
+  model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_rollback = true;
+  model::ExactTokenLoopDetector loop_det(loop_cfg);
+  std::optional<std::int32_t> pending_ban;
+  auto check_loop = [&](std::int32_t t) -> bool {
+    if (!loop_cfg.enabled()) return false;
+    const auto dec = loop_det.push(t, model::LoopTokenContext{stop_tracker.in_thinking(), false, false});
+    if (!dec.triggered) return false;
+    ++stats.loop_events;
+    stats.loop_witness = dec.witness;
+    stats.loop_bans_applied = loop_det.bans_applied();
+    stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+    if (dec.ban_token.has_value()) pending_ban = dec.ban_token;
+    if (dec.should_stop) {
+      stats.stopped_by_loop = true;
+      return true;
+    }
+    return false;
+  };
 
   const auto td0 = std::chrono::steady_clock::now();
   std::int32_t tok = engine_->sample_token(logits.data(), V, ps, rng_ctr);
@@ -131,13 +150,22 @@ model::GenerateStats PortableGenerator::generate(
   stats.generated_tokens = 1;
   const std::int32_t first[1] = {tok};
   bool go_on = on_tokens(first);
-  while (go_on && emitted < max_new_tokens && !is_stop(tok)) {
+  bool stopped = is_stop(tok) || check_loop(tok);
+  while (go_on && emitted < max_new_tokens && !stopped) {
     engine_->decode_step(st_, tok, st_.length, logits.data());
-    tok = engine_->sample_token(logits.data(), V, ps, rng_ctr);
+    if (pending_ban.has_value()) {
+      ps.banned_tokens.push_back(*pending_ban);
+      tok = engine_->sample_token(logits.data(), V, ps, rng_ctr);
+      ps.banned_tokens.pop_back();
+      pending_ban.reset();
+    } else {
+      tok = engine_->sample_token(logits.data(), V, ps, rng_ctr);
+    }
     ++emitted;
     stats.generated_tokens = emitted;
     const std::int32_t out[1] = {tok};
     go_on = on_tokens(out);
+    stopped = is_stop(tok) || check_loop(tok);
   }
   stats.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
   committed_ok = true;

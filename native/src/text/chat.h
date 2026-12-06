@@ -14,6 +14,7 @@
 //     ...<|content_model_end_sampling|>                                         -> end of turn
 #pragma once
 
+#include "ingine/loop_detector.h"
 #include "ingine/stop_channel.h"
 #include "text/json_fsm.h"
 #include "text/tokenizer.h"
@@ -139,9 +140,10 @@ struct ToolCall {
 struct Completion {
   std::string reasoning_content, content;
   std::vector<ToolCall> tool_calls;
-  std::optional<std::string> finish_reason;  // "stop" | "length" | "tool_calls"; nullopt while unfinished or errored
+  std::optional<std::string> finish_reason;  // "stop" | "length" | "tool_calls" | "loop_detected" | "tool_loop_detected"
   std::optional<std::string> stop_sequence;  // matched user stop string when stopped by stop_sequences, else nullopt
   std::optional<std::string> error;          // non-nullopt on protocol violation (e.g. forbidden thinking channel)
+  std::optional<model::LoopWitness> loop_witness;  // exact witness when loop guard triggered
 };
 
 // Coalesce adjacent events of the same kind (same tool call for argument deltas): chat.merge_deltas.
@@ -170,6 +172,11 @@ class StreamParser {
   const std::optional<std::string>& finish_reason() const noexcept { return finish_reason_; }
   const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_sequence_; }
   const std::optional<std::string>& error() const noexcept { return error_; }
+  void set_loop_detector(model::LoopDetectorConfig cfg);
+  void prime_tool_history(std::string_view tool_name, std::string_view args_json, std::string_view result_text);
+  void set_external_loop_witness(model::LoopWitness witness);
+  const std::optional<model::LoopWitness>& loop_witness() const noexcept { return loop_witness_; }
+  int tool_loop_hits() const noexcept;
 
  private:
   friend class ChatFormat;
@@ -204,6 +211,7 @@ class StreamParser {
   void close_qwen_tool(std::vector<Delta>& out, bool complete);
   void route_deepseek_text(std::string text, std::vector<Delta>& out);
   void close_deepseek_tool(std::vector<Delta>& out, bool complete);
+  bool check_tool_loop(const ToolCall& tc, std::size_t idx);
 
   std::shared_ptr<const detail::FormatData> fmt_;
   std::vector<std::string> stop_;
@@ -228,6 +236,8 @@ class StreamParser {
   std::optional<std::string> matched_stop_sequence_;
   std::optional<std::string> finish_reason_;
   std::optional<std::string> error_;
+  model::ExactToolLoopDetector tool_loop_det_;
+  std::optional<model::LoopWitness> loop_witness_;
   std::shared_ptr<ingine::glm5::Glm5StreamParser> glm5_parser_;
 };
 

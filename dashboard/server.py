@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -57,6 +58,40 @@ def http_json(path: str, timeout: float = 2.0) -> dict | None:
         return None
 
 
+def http_request_json(path: str, method: str = "GET", body: bytes | None = None,
+                      timeout: float = 3.0) -> tuple[int, dict | None]:
+    headers = {"Accept": "application/json"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(ENGINE + path, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+            return int(r.status), json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            payload = json.loads(raw) if raw else {"error": {"message": str(e)}}
+        except Exception:
+            payload = {"error": {"message": raw.decode("utf-8", errors="replace") or str(e)}}
+        return int(e.code), payload
+    except Exception as e:
+        return 502, {"error": {"message": f"upstream engine unreachable: {e}"}}
+
+
+def _engine_kind_from_family(family: str) -> str:
+    fam = (family or "").lower()
+    if fam in ("deepseek_v4", "deepseek"):
+        return "ds4"
+    if fam in ("glm_flash", "glm5"):
+        return "glm5"
+    if fam in ("qwen4exp", "qwen3_5"):
+        return fam
+    if fam in ("embedding_gemma2",):
+        return "eg2"
+    return "ik2"
+
+
 def stamp_epoch(line: str) -> float:
     m = STAMP_RE.match(line)
     if not m:
@@ -74,6 +109,7 @@ class Collector:
         self.health: dict = {}
         self.max_context = MAX_CONTEXT_ENV or 262144   # replaced by the engine's /health max_context
         self.stats: dict = {}
+        self.policy: dict = {}
         self.live_tok_s: float | None = None
         self._prev_gen: int | None = None
         self._prev_gen_t: float | None = None
@@ -166,36 +202,42 @@ class Collector:
                     self.totals["decode_ms"] += rec["duration_s"] * 1000.0
 
     # ---------------------------------------------------------------- hardware
+    def sample_once(self) -> None:
+        h = http_json("/health") or {}
+        st = http_json("/stats") or {}
+        pol = http_json("/v1/policy") or st.get("policy") or h.get("policy") or {}
+        gpus = self._gpus()
+        cpu = self._cpu()
+        ram_used, ram_total = self._ram()
+        disk_read, disk_write = self._disk()
+        reqs = st.get("requests") or []
+        now = time.time()
+        if reqs:
+            gen = sum(int(r.get("generated") or 0) for r in reqs)
+            if self._prev_gen is not None and self._prev_gen_t is not None:
+                dt = now - self._prev_gen_t
+                dg = gen - self._prev_gen
+                self.live_tok_s = (dg / dt) if dt > 0 and dg >= 0 else None
+            self._prev_gen, self._prev_gen_t = gen, now
+        else:
+            self.live_tok_s, self._prev_gen, self._prev_gen_t = None, None, None
+        if h.get("max_context"):
+            self.max_context = int(h["max_context"])
+        with self.lock:
+            self.health = h
+            self.stats = st
+            if pol:
+                self.policy = pol
+            self.gpus = gpus
+            self.cpu = cpu
+            self.ram_used, self.ram_total = ram_used, ram_total
+            self.disk_read_mb, self.disk_write_mb = disk_read, disk_write
+            self._history(gpus, cpu, ram_used, disk_read)
+
     def sample(self) -> None:
         while True:
             t0 = time.time()
-            h = http_json("/health") or {}
-            st = http_json("/stats") or {}
-            gpus = self._gpus()
-            cpu = self._cpu()
-            ram_used, ram_total = self._ram()
-            disk_read, disk_write = self._disk()
-            reqs = st.get("requests") or []
-            now = time.time()
-            if reqs:
-                gen = sum(int(r.get("generated") or 0) for r in reqs)
-                if self._prev_gen is not None and self._prev_gen_t is not None:
-                    dt = now - self._prev_gen_t
-                    dg = gen - self._prev_gen
-                    self.live_tok_s = (dg / dt) if dt > 0 and dg >= 0 else None
-                self._prev_gen, self._prev_gen_t = gen, now
-            else:
-                self.live_tok_s, self._prev_gen, self._prev_gen_t = None, None, None
-            if h.get("max_context"):
-                self.max_context = int(h["max_context"])
-            with self.lock:
-                self.health = h
-                self.stats = st
-                self.gpus = gpus
-                self.cpu = cpu
-                self.ram_used, self.ram_total = ram_used, ram_total
-                self.disk_read_mb, self.disk_write_mb = disk_read, disk_write
-                self._history(gpus, cpu, ram_used, disk_read)
+            self.sample_once()
             time.sleep(max(0.2, 1.0 - (time.time() - t0)))
 
     def _gpus(self) -> list[dict]:
@@ -305,6 +347,7 @@ class Collector:
         with self.lock:
             h, gpus = dict(self.health), [dict(g) for g in self.gpus]
             stats = dict(self.stats)
+            pol = dict(self.policy)
             reqs = list(self.requests)
             current = dict(self.current)
             totals = dict(self.totals)
@@ -334,9 +377,31 @@ class Collector:
                 "prefill_tok_s_mean": None,
                 "prompt_reused": (cur or {}).get("reused") if active and cur else (last or {}).get("reused"),
                 "tok_s_window_s": 1 if active else None}
-        engine = {"model": "inkling-2-mini", "model_label": "Inkling-2-Mini UD-IQ4_XS + DSpark",
-                  "max_context": self.max_context, "images": False, "version": "atlas-ingine",
-                  "engine_kind": "ik2", "speculation": ["DSpark"]}
+        model_name = h.get("model") or pol.get("model") or "atlas-ingine"
+        model_family = h.get("model_family") or pol.get("model_family") or "inkling2"
+        mods = h.get("input_modalities") or []
+        spec_modes = ["DSpark"] if (h.get("mtp_cutoff") or (pol.get("capabilities") or {}).get("ngram_draft")) else []
+        engine = {"model": model_name, "model_label": model_name,
+                  "model_family": model_family,
+                  "max_context": self.max_context, "images": "image" in mods,
+                  "version": "atlas-ingine",
+                  "engine_kind": _engine_kind_from_family(model_family),
+                  "speculation": spec_modes}
+        lg_raw = stats.get("loop_guard") or pol.get("loop_guard_stats") or h.get("loop_guard")
+        if isinstance(lg_raw, dict):
+            loop_guard = dict(lg_raw)
+        else:
+            lg_eff = (pol.get("effective") or {}).get("loop_guard") or {}
+            lg_cfg = pol.get("loop_guard_config") or {}
+            loop_guard = {
+                "on": bool(lg_eff.get("effective_enabled", False)),
+                "mode": lg_eff.get("requested_policy", lg_cfg.get("mode", "auto")),
+                "mode_short": lg_eff.get("requested_short", "auto"),
+                "effective_mode": lg_eff.get("effective_mode", "auto_idle"),
+                "action": lg_cfg.get("action", "ban"),
+                "max_period": lg_cfg.get("max_period", 512),
+                "detected": 0,
+            }
         gpu_util = [g["util"] for g in gpus if g.get("util") is not None]
         gpu_mem = [g["mem_used"] for g in gpus if g.get("mem_used") is not None]
         gpu_mem_total = [g["mem_total"] for g in gpus if g.get("mem_total") is not None]
@@ -357,22 +422,28 @@ class Collector:
                     "cpu": cpu, "ram_used": ram_used, "ram_total": ram_total,
                     "disk_read_mb": disk_read, "disk_write_mb": disk_write}
         totals["since"] = self.since
+        gpu_name = gpus[0]["name"] if gpus else (h.get("selected_device_arch") or h.get("backend") or "CPU")
         return {"engine": engine, "live": live, "tiers": None, "gpu_map": None,
                 "requests": reqs[::-1][:None if all_requests else 12],
                 "requests_kept": len(reqs), "totals": totals,
-                "loop_guard": {"on": False}, "hardware": hardware,
-                "hardware_static": {"gpu_name": "Tesla V100-PCIE-16GB", "cores": 28, "threads": 56,
-                                    "psutil": False},
+                "loop_guard": loop_guard, "policy": pol or None, "hardware": hardware,
+                "hardware_static": {"gpu_name": gpu_name, "cores": os.cpu_count() or 1,
+                                    "threads": os.cpu_count() or 1, "psutil": False},
                 "history": hist, "time": now, "reload": None, "storage": None, "savings": None}
 
     def health_json(self) -> dict:
         with self.lock:
             h = dict(self.health)
-        return {"status": "ok", "model": "inkling-2-mini",
-                "model_label": "Inkling-2-Mini UD-IQ4_XS + DSpark",
-                "max_context": self.max_context, "images": False, "version": "atlas-ingine",
+            pol = dict(self.policy)
+        model_name = h.get("model") or pol.get("model") or "atlas-ingine"
+        mods = h.get("input_modalities") or []
+        return {"status": h.get("status", "ok"), "model": model_name,
+                "model_label": model_name, "model_family": h.get("model_family", "inkling2"),
+                "max_context": self.max_context, "images": "image" in mods, "version": "atlas-ingine",
                 "api_key": False, "kv_cache_mode": h.get("kv_cache_mode", "per_pass"),
-                "max_batch": h.get("max_batch", 4), "max_queue": h.get("max_queue", 8),
+                "max_batch": h.get("max_batch", 1), "max_queue": h.get("max_queue", 4),
+                "loop_guard": h.get("loop_guard") or pol.get("loop_guard_stats"),
+                "policy": pol or h.get("policy"),
                 "defaults": {"temperature": 1.0, "top_p": 1.0, "top_k": 0}}
 
     def report(self) -> str:
@@ -504,8 +575,8 @@ class Handler(BaseHTTPRequestHandler):
         except BrokenPipeError:
             pass
 
-    def _json(self, obj) -> None:
-        self._send(200, json.dumps(obj).encode(), "application/json")
+    def _json(self, obj, status: int = 200) -> None:
+        self._send(status, json.dumps(obj).encode(), "application/json")
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
@@ -518,6 +589,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/metrics":
             self._json(COL.metrics(all_requests="requests=all" in self.path))
             return
+        if path == "/api/policy":
+            code, payload = http_request_json("/v1/policy", method="GET")
+            if code == 200 and isinstance(payload, dict):
+                with COL.lock:
+                    COL.policy = payload
+            self._json(payload, status=code)
+            return
         if path == "/mcp":
             self._json({"servers": [], "tools": 0})
             return
@@ -528,7 +606,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, COL.report().encode(), "text/plain; charset=utf-8")
             return
         if path == "/api/context":
-            self._json({"context": MAX_CONTEXT, "min": 4096, "max": MAX_CONTEXT,
+            ctx = COL.max_context
+            self._json({"context": ctx, "min": 4096, "max": ctx,
                         "stops": [4096, 8192, 16384, 32768, 65536, 131072, 262144]})
             return
         if path in ("/api/port", "/api/thinking-budget", "/api/update", "/settings"):
@@ -545,6 +624,36 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, f.read_bytes(), ctype)
             return
         self._send(404, b"not found", "text/plain")
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path != "/api/policy":
+            self._json({"error": {"message": f"no route for POST {path}"}}, status=404)
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._json({"error": {"message": "invalid Content-Length"}}, status=400)
+            return
+        if length < 0 or length > 65536:
+            self._json({"error": {"message": "request body too large"}}, status=413)
+            return
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            parsed = json.loads(raw)
+        except Exception as e:
+            self._json({"error": {"message": f"invalid JSON body: {e}"}}, status=400)
+            return
+        if not isinstance(parsed, dict):
+            self._json({"error": {"message": "request body must be a JSON object"}}, status=400)
+            return
+        code, payload = http_request_json("/v1/policy", method="POST", body=json.dumps(parsed).encode())
+        if code == 200 and isinstance(payload, dict):
+            with COL.lock:
+                COL.policy = payload
+                if isinstance(payload.get("loop_guard_stats"), dict):
+                    COL.stats["loop_guard"] = payload["loop_guard_stats"]
+        self._json(payload, status=code)
 
 
 def main() -> None:

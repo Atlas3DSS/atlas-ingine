@@ -50,6 +50,10 @@ struct ServerOptions {
   TandemOptions tandem;
   // Opt-in 4-Tier Invisible Auto-Scale Router (#1049 / #1051): strictly default-OFF (zero outbound calls).
   AutoScaleOptions auto_scale;
+  // Server CLI tri-state policy defaults (lower precedence than /v1/policy, headers, and request body).
+  model::PolicyLayer cli_policy_defaults;
+  // Server CLI loop-detector defaults (action, max_period, strict_5gram, enable_latent_simhash).
+  model::LoopDetectorConfig cli_loop_guard_defaults;
 };
 
 class ChatServer {
@@ -88,6 +92,14 @@ class ChatServer {
   Json model_card() const;
   Json supported_kv_cache_modes_json() const;
   Json personas_list() const;
+  Json policy_snapshot_json() const;
+  Json loop_guard_stats_json() const;
+  void handle_get_policy(const httplib::Request& req, httplib::Response& res);
+  void handle_post_policy(const httplib::Request& req, httplib::Response& res);
+  void resolve_request_policies(const httplib::Request& req, ChatRequest& request);
+  void record_loop_stats(const model::LoopDetectorConfig& cfg, int tokens_generated,
+                         const std::optional<model::LoopWitness>& witness, int job_events, int job_bans,
+                         int job_rollbacks, int tool_hits);
 
   model::Generator& generator_;
   // Live per-request counters behind GET /stats (the dashboard's live token counter).
@@ -124,6 +136,18 @@ class ChatServer {
   const bool supports_embeddings_;
   const bool supports_qsa_widen_;
   const bool supports_ple_overlay_;
+  const bool supports_kv_rollback_;
+  const bool supports_ngram_draft_;
+  const model::PolicyLayer cli_policy_defaults_;
+  const model::LoopDetectorConfig cli_loop_guard_defaults_;
+  mutable std::mutex policy_mu_;
+  model::PolicyLayer runtime_policy_overrides_;
+  std::optional<model::LoopAction> runtime_loop_action_;
+  std::optional<int> runtime_loop_max_period_;
+  std::optional<bool> runtime_loop_strict_5gram_;
+  std::optional<bool> runtime_loop_simhash_;
+  model::LoopGuardAggregateStats loop_guard_stats_{};
+  std::optional<model::LoopWitness> last_loop_witness_;
   const int embedding_dim_;
   const int tap_embedding_dim_;
   const int num_tap_layers_;

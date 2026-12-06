@@ -3,10 +3,12 @@
 #pragma once
 
 #include "ingine/elastic_kv_policy.h"
+#include "ingine/loop_detector.h"
 #include "ingine/persona.h"
 #include "ingine/platos_key.h"
 #include "ingine/prefix_cache.h"
 #include "ingine/qsa_sidecar.h"
+#include "ingine/runtime_policy.h"
 #include "ingine/stop_channel.h"
 #include "ingine/token_masker.h"
 
@@ -129,6 +131,8 @@ struct Sampling {
   bool capture_first_logits = false;
   // Optional channel-scoped stop-token filter (suppresses non-EOS turn stops inside <think>...</think>).
   StopChannelConfig stop_channel{};
+  // Exact deterministic loop detector configuration (ForceOff guarantees bit-exact 0-ULP bypass).
+  LoopDetectorConfig loop_guard{};
 };
 
 // The token whose embedding an image token replaces (<|unused_200054|>, the chat template's image placeholder).
@@ -236,6 +240,12 @@ struct GenerateStats {
   std::uint64_t elastic_spill_rehydrated_pages = 0;
   // Populated only when Sampling::capture_first_logits is true (empty by default).
   std::vector<float> first_step_logits;
+  // Exact deterministic loop detector telemetry (empty / zero when ForceOff or no loop detected).
+  std::optional<LoopWitness> loop_witness;
+  int loop_events = 0;
+  int loop_bans_applied = 0;
+  int loop_rollbacks_applied = 0;
+  bool stopped_by_loop = false;
 };
 
 // Runtime status & counters for live Room-B PLE n-gram overlay patching (qwen4exp).
@@ -588,6 +598,9 @@ class Generator {
   virtual bool supports_audio() const { return false; }
   virtual bool is_encoder_only() const { return false; }
   virtual bool supports_logit_masker() const { return true; }
+  virtual bool supports_kv_rollback() const { return false; }
+  virtual bool supports_ngram_draft() const { return false; }
+  virtual bool handles_loop_guard_internally() const { return false; }
   virtual std::string model_family() const { return "inkling2"; }
   virtual KvCacheMode kv_cache_mode() const { return KvCacheMode::PerPass; }
   // Modes supported by this worker's execution profile (e.g. {"per_pass", "last_full"} for B=1 non-spec TP=1 L=3,
@@ -631,6 +644,29 @@ class Generator {
   }
   virtual PleOverlayStatus clear_ple_overlay() {
     throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+
+  // Runtime capability snapshot consumed by runtime_policy.h (fail-loud ForceOn & Auto gating).
+  PolicyCapabilities policy_capabilities(bool verifiable_request = false) const {
+    PolicyCapabilities caps;
+    caps.supports_ngram_draft = supports_ngram_draft();
+    caps.supports_verified_ledger = supports_qsa_widen();
+    caps.supports_ple_overlay = supports_ple_overlay();
+    caps.ple_overlay_loaded = caps.supports_ple_overlay && ple_overlay_status().active;
+    caps.supports_loop_guard = !is_encoder_only();
+    caps.supports_kv_fork = supports_kv_rollback();
+    caps.verifiable_request = verifiable_request;
+    caps.model_family = model_family();
+    if (caps.supports_kv_fork) caps.kv_fork_metrics.tier1_zero_copy = true;
+    if (caps.supports_ngram_draft) {
+      caps.ngram_metrics.tier1_zero_copy = true;
+      caps.ngram_metrics.throwaway_cost_ms = 0.0;
+    }
+    if (verifiable_request && caps.supports_verified_ledger) {
+      caps.ledger_metrics.tier1_zero_copy = true;
+      caps.ledger_metrics.throwaway_cost_ms = 0.0;
+    }
+    return caps;
   }
 
   // ---- Zero-KV, no-lm_head batched embedding interface (POST /v1/embeddings)
@@ -734,6 +770,24 @@ class Generator {
     if (s < 0) throw std::runtime_error("BatchGenerator::generate: no free batch slot");
     StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(full_prompt.ids);
+    LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_rollback = supports_kv_rollback();
+    ExactTokenLoopDetector loop_det(loop_cfg);
+    auto record_loop = [&](std::int32_t tok) -> bool {
+      if (!loop_cfg.enabled()) return false;
+      const LoopStepDecision dec = loop_det.push(tok, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+      if (dec.triggered) {
+        ++stats.loop_events;
+        stats.loop_witness = dec.witness;
+        stats.loop_bans_applied = loop_det.bans_applied();
+        stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+        if (dec.should_stop) {
+          stats.stopped_by_loop = true;
+          return true;
+        }
+      }
+      return false;
+    };
     const auto t0 = std::chrono::steady_clock::now();
     try {
       if (on_prefill) on_prefill(stats);
@@ -741,7 +795,7 @@ class Generator {
       stats.generated_tokens = 1;
       const std::int32_t first_out[1] = {token};
       bool go_on = on_tokens(first_out);
-      bool stopped = stop_tracker.should_stop(token, stop_ids);
+      bool stopped = stop_tracker.should_stop(token, stop_ids) || record_loop(token);
       const bool use_multi = supports_batched_spec();
       while (go_on && emitted < max_new_tokens && !stopped) {
         const BatchSlotStep step[1] = {{s, token}};
@@ -754,7 +808,7 @@ class Generator {
           for (int k = 0; k < res[0].count && emitted < max_new_tokens; ++k) {
             ++emitted;
             ++take;
-            if (stop_tracker.should_stop(res[0].tokens[k], stop_ids)) {
+            if (stop_tracker.should_stop(res[0].tokens[k], stop_ids) || record_loop(res[0].tokens[k])) {
               stopped = true;
               break;
             }
@@ -773,7 +827,7 @@ class Generator {
           stats.generated_tokens = emitted;
           const std::int32_t out[1] = {token};
           go_on = on_tokens(out);
-          stopped = stop_tracker.should_stop(token, stop_ids);
+          stopped = stop_tracker.should_stop(token, stop_ids) || record_loop(token);
         }
       }
     } catch (...) {
