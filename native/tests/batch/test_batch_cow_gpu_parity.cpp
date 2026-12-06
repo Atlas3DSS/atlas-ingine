@@ -91,8 +91,8 @@ int main(int argc, char** argv) {
 
   const ingine::text::ChatFormat fmt = ingine::text::ChatFormat::load(model_dir);
   const auto base_ids = fmt.tokenizer().encode(
-      "System architecture review: paged key-value cache copy-on-write fork invariant check. ");
-  const auto filler_ids = fmt.tokenizer().encode("alpha beta gamma delta epsilon zeta eta theta ");
+      "System architecture review: paged key-value cache copy-on-write fork invariant check. ", /*special=*/false);
+  const auto filler_ids = fmt.tokenizer().encode("alpha beta gamma delta epsilon zeta eta theta ", /*special=*/false);
   CHECK(!base_ids.empty() && !filler_ids.empty());
 
   const std::vector<std::int32_t> prompt_128 = pad_prompt_to_len(base_ids, 128, filler_ids);
@@ -238,12 +238,12 @@ int main(int argc, char** argv) {
 
   const auto cow_st = gen->cow_fork_stats();
   CHECK(cow_st.cow_forks_total == 2u);
-  CHECK(cow_st.cow_parent_bytes_copied_on_fork == 0u);
-  CHECK(cow_st.cow_parent_pages_shared == 4u);
+  CHECK(cow_st.parent_kv_bytes_copied_on_fork == 0u);
+  CHECK(cow_st.parent_pages_shared == 4u);
   report["cow_fork_stats"] = {
       {"cow_forks_total", cow_st.cow_forks_total},
-      {"cow_parent_pages_shared", cow_st.cow_parent_pages_shared},
-      {"cow_parent_bytes_copied_on_fork", cow_st.cow_parent_bytes_copied_on_fork},
+      {"cow_parent_pages_shared", cow_st.parent_pages_shared},
+      {"cow_parent_bytes_copied_on_fork", cow_st.parent_kv_bytes_copied_on_fork},
   };
   report["failures"] = g_failures;
   report["passed"] = (g_failures == 0);
