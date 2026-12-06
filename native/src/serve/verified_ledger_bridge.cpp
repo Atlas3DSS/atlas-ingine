@@ -1463,6 +1463,18 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::status() const {
   return status_locked();
 }
 
+std::vector<ledger::VerifiedLedgerEntry> VerifiedLedgerBridge::snapshot_entries() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::vector<std::string> keys;
+  keys.reserve(entries_.size());
+  for (const auto& [k, _] : entries_) keys.push_back(k);
+  std::sort(keys.begin(), keys.end());
+  std::vector<ledger::VerifiedLedgerEntry> out;
+  out.reserve(keys.size());
+  for (const std::string& k : keys) out.push_back(entries_.at(k));
+  return out;
+}
+
 void VerifiedLedgerBridge::tamper_entry_value_for_test(const std::string& ns, const std::string& entity_key,
                                                        const std::string& corrupted_value) {
   std::lock_guard<std::mutex> lock(mu_);

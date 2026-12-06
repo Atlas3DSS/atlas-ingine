@@ -29,6 +29,7 @@ using engine::Clock;
 constexpr auto kPollInterval = std::chrono::milliseconds(50);  // between client-disconnect checks
 constexpr std::size_t kMaxPleOverlayHttpBodyBytes = 64ull << 20;
 constexpr std::size_t kMaxLedgerSyncHttpBodyBytes = 16ull << 20;
+constexpr std::size_t kMaxPackHttpBodyBytes = 32ull << 20;
 
 std::string normalized_media_type(const httplib::Request& req) {
   if (!req.has_header("Content-Type")) return {};
@@ -502,7 +503,9 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       supports_kv_rollback_(generator.supports_kv_rollback()),
       supports_ngram_draft_(generator.supports_ngram_draft()),
       cli_policy_defaults_(options.cli_policy_defaults),
+      cli_ngram_draft_explicit_(options.cli_ngram_draft_explicit),
       cli_loop_guard_defaults_(options.cli_loop_guard_defaults),
+      pack_options_(options.pack_options),
       embedding_dim_(generator.embedding_dim()),
       tap_embedding_dim_(generator.tap_embedding_dim()),
       num_tap_layers_(generator.num_tap_layers()),
@@ -528,8 +531,17 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
                            ? std::move(options.verified_ledger_bridge)
                            : std::make_shared<VerifiedLedgerBridge>(std::move(options.verified_ledger))) {
   validate_auto_scale_options(auto_scale_);
+  if (!options.pack_path.empty()) {
+    PreparedDropinPack prepared =
+        prepare_dropin_pack_from_path(options.pack_path, fmt_.tokenizer(), pack_options_);
+    const PackRuntimeStatus pst = install_prepared_pack(std::move(prepared));
+    engine::server_log().info(
+        "drop-in pack loaded at boot: source='{}' type={} green={} yellow={} red={} l1_tokens={} l2_entries={} l3={}",
+        pst.source_path, pst.source_type, pst.voi.green, pst.voi.yellow, pst.voi.red, pst.l1_tokens, pst.l2_entries,
+        pst.l3_status);
+  }
   {
-    // Fail-loud validation of CLI policy defaults against backend + ledger capabilities at server construction.
+    // Fail-loud validation of CLI policy defaults against backend + ledger + pack capabilities at server construction.
     const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
     const model::ResolvedRuntimePolicies init_pol = model::resolve_all_policies(caps, cli_policy_defaults_);
     if (init_pol.enabled(model::PolicyFeature::LoopGuard) &&
@@ -786,17 +798,323 @@ Json ChatServer::live_stats() {
   }
   out["loop_guard"] = loop_guard_stats_json();
   out["policy"] = policy_snapshot_json();
+  out["pack"] = pack_runtime_status_json(pack_status_snapshot());
   return out;
 }
 
 model::PolicyCapabilities ChatServer::effective_policy_capabilities(bool verifiable_request) const {
   model::PolicyCapabilities caps = generator_.policy_capabilities(verifiable_request);
+  if (generator_.ngram_corpus_ring() != nullptr) {
+    caps.supports_ngram_draft = true;
+    caps.ngram_metrics.tier1_zero_copy = true;
+    caps.ngram_metrics.throwaway_cost_ms = 0.0;
+  }
   if (verified_ledger_ && verified_ledger_->is_loaded()) {
     caps.supports_verified_ledger = true;
     caps.ledger_metrics.tier1_zero_copy = true;
     caps.ledger_metrics.throwaway_cost_ms = 0.0;
   }
   return caps;
+}
+
+PackRuntimeStatus ChatServer::pack_status_snapshot_locked() const {
+  PackRuntimeStatus st = pack_state_;
+  st.fs0075_enforced = true;
+  st.l1_min_n = pack_options_.ngram_min_n;
+  st.l1_max_n = pack_options_.ngram_max_n;
+  st.l1_tokenizer_sha256 = fmt_.tokenizer().sha256();
+  const auto ring = generator_.ngram_corpus_ring();
+  st.l1_active = (ring != nullptr && st.l1_entries > 0u);
+  if (!st.l1_active) {
+    st.l1_tokens = 0;
+    st.l1_entries = 0;
+  }
+  if (verified_ledger_) {
+    const ledger::VerifiedLedgerStatus lst = verified_ledger_->status();
+    st.l2_active = lst.loaded;
+    st.l2_entries = lst.total_entries;
+    st.l2_var_entries = lst.var_entries;
+    st.l2_fact_prose_entries = lst.fact_prose_entries;
+    st.l2_ngram_aliases = lst.ngram_aliases;
+    st.l2_chain_verified = lst.chain_verified;
+    st.l2_ledger_sha256 = lst.ledger_sha256;
+    st.l2_journal_head_hash = lst.journal_head_hash;
+    if (!lst.loaded) st.l2_owned_by_pack = false;
+  }
+  st.l3_supported_by_backend = supports_ple_overlay_;
+  if (supports_ple_overlay_) {
+    const model::PleOverlayStatus pst = generator_.ple_overlay_status();
+    st.l3_active = pst.active;
+    st.l3_entry_count = pst.entry_count;
+    st.l3_overlay_bytes = pst.overlay_bytes;
+    if (!pst.active && st.l3_owned_by_pack) {
+      st.l3_owned_by_pack = false;
+      st.l3_status = "not_present";
+    }
+  } else {
+    st.l3_active = false;
+    st.l3_entry_count = 0;
+    st.l3_overlay_bytes = 0;
+  }
+  return st;
+}
+
+PackRuntimeStatus ChatServer::pack_status_snapshot() const {
+  std::lock_guard<std::mutex> lk(policy_mu_);
+  return pack_status_snapshot_locked();
+}
+
+PackRuntimeStatus ChatServer::install_prepared_pack(PreparedDropinPack&& prepared) {
+  // Pre-validate L2 snapshot off-lock (ASSUME_DEFAULT_CRAP, duplicate keys, digest) before mutating live state.
+  if (prepared.l2_has_entries) {
+    VerifiedLedgerBridge validator;
+    (void)validator.load_snapshot_json(prepared.l2_snapshot_json, /*replace_all=*/true);
+  }
+  std::lock_guard<std::mutex> op_lk(pack_op_mu_);
+  std::lock_guard<std::mutex> pol_lk(policy_mu_);
+
+  const auto prev_ring = generator_.ngram_corpus_ring();
+  const std::string tok_sha = fmt_.tokenizer().sha256();
+  const bool prev_l2_owned = pack_state_.l2_owned_by_pack;
+  const bool prev_l3_owned = pack_state_.l3_owned_by_pack;
+
+  // Step 1: Install L3 first if present and supported (so any L3 schema failure leaves L1/L2 untouched).
+  std::string new_l3_status = "not_present";
+  bool new_l3_owned = false;
+  if (prepared.l3_present) {
+    if (supports_ple_overlay_) {
+      if (prepared.l3_is_binary) {
+        (void)generator_.install_ple_overlay_binary(prepared.l3_binary);
+      } else {
+        (void)generator_.install_ple_overlay_json(prepared.l3_json);
+      }
+      new_l3_status = "active";
+      new_l3_owned = true;
+    } else {
+      new_l3_status = "unsupported_backend_skipped";
+      new_l3_owned = false;
+    }
+  } else if (prev_l3_owned && supports_ple_overlay_) {
+    (void)generator_.clear_ple_overlay();
+  }
+
+  // Step 2: Install L2 Verified Ledger snapshot (or clear prior pack-owned L2 if new pack has 0 L2 entries).
+  bool new_l2_owned = false;
+  if (verified_ledger_) {
+    if (prepared.l2_has_entries) {
+      try {
+        (void)verified_ledger_->load_snapshot_json(prepared.l2_snapshot_json, /*replace_all=*/true);
+        new_l2_owned = true;
+      } catch (...) {
+        if (new_l3_owned && supports_ple_overlay_) {
+          try {
+            (void)generator_.clear_ple_overlay();
+          } catch (...) {
+          }
+        }
+        throw;
+      }
+    } else if (prev_l2_owned) {
+      (void)verified_ledger_->clear();
+    }
+  }
+
+  // Step 3: Install L1 Open N-Gram token corpus ring atomically.
+  if (prepared.l1_ring != nullptr && prepared.l1_entries > 0u) {
+    generator_.set_ngram_corpus_ring(prepared.l1_ring, tok_sha);
+    if (!cli_ngram_draft_explicit_ && cli_policy_defaults_.ngram_draft == model::PolicyMode::ForceOff) {
+      cli_policy_defaults_.ngram_draft.reset();
+    }
+  } else {
+    generator_.clear_ngram_corpus_ring();
+  }
+  (void)prev_ring;
+
+  // Step 4: Keep ForceOn policies consistent if a capability became inactive on swap (zero HTTP 500s).
+  if (!supports_qsa_widen_ && (!verified_ledger_ || !verified_ledger_->is_loaded())) {
+    if (runtime_policy_overrides_.verified_ledger == model::PolicyMode::ForceOn) {
+      runtime_policy_overrides_.verified_ledger.reset();
+    }
+    if (cli_policy_defaults_.verified_ledger == model::PolicyMode::ForceOn) {
+      cli_policy_defaults_.verified_ledger.reset();
+    }
+  }
+  if (!supports_ple_overlay_ || !generator_.ple_overlay_status().active) {
+    if (runtime_policy_overrides_.ple_overlay == model::PolicyMode::ForceOn) {
+      runtime_policy_overrides_.ple_overlay.reset();
+    }
+    if (cli_policy_defaults_.ple_overlay == model::PolicyMode::ForceOn) {
+      cli_policy_defaults_.ple_overlay.reset();
+    }
+  }
+  if (!generator_.supports_ngram_draft()) {
+    if (runtime_policy_overrides_.ngram_draft == model::PolicyMode::ForceOn) {
+      runtime_policy_overrides_.ngram_draft.reset();
+    }
+    if (cli_policy_defaults_.ngram_draft == model::PolicyMode::ForceOn) {
+      cli_policy_defaults_.ngram_draft.reset();
+    }
+  }
+
+  PackRuntimeStatus next{};
+  next.loaded = true;
+  next.generation = pack_state_.generation + 1u;
+  next.source_type = std::move(prepared.source_type);
+  next.source_path = std::move(prepared.source_path);
+  next.pack_id = std::move(prepared.pack_id);
+  next.pack_sha256 = std::move(prepared.pack_sha256);
+  next.fs0075_enforced = true;
+  next.indexed_files = prepared.indexed_files;
+  next.indexed_bytes = prepared.indexed_bytes;
+  next.indexed_snippets = prepared.indexed_snippets;
+  next.index_elapsed_ms = prepared.index_elapsed_ms;
+  next.voi = std::move(prepared.voi);
+  next.l1_tokens = prepared.l1_tokens;
+  next.l1_entries = prepared.l1_entries;
+  next.l1_probe_lookup_ns = prepared.l1_probe_lookup_ns;
+  next.l1_probe_hit = prepared.l1_probe_hit;
+  next.l2_owned_by_pack = new_l2_owned;
+  next.l2_quarantined = prepared.l2_quarantined_entries;
+  next.l2_sqlite_wal_loaded = prepared.l2_sqlite_wal_loaded;
+  next.l3_status = std::move(new_l3_status);
+  next.l3_owned_by_pack = new_l3_owned;
+  pack_state_ = std::move(next);
+  return pack_status_snapshot_locked();
+}
+
+PackRuntimeStatus ChatServer::clear_pack_atomic() {
+  std::lock_guard<std::mutex> op_lk(pack_op_mu_);
+  std::lock_guard<std::mutex> pol_lk(policy_mu_);
+
+  generator_.clear_ngram_corpus_ring();
+  if (verified_ledger_ && (pack_state_.l2_owned_by_pack || pack_state_.loaded)) {
+    (void)verified_ledger_->clear();
+  }
+  if (pack_state_.l3_owned_by_pack && supports_ple_overlay_) {
+    try {
+      (void)generator_.clear_ple_overlay();
+    } catch (const std::exception&) {
+    }
+  }
+
+  // Prevent #1374 B1 DELETE -> HTTP 500 bricks: drop any ForceOn policy whose capability was cleared.
+  if (!supports_qsa_widen_ && (!verified_ledger_ || !verified_ledger_->is_loaded())) {
+    if (runtime_policy_overrides_.verified_ledger == model::PolicyMode::ForceOn) {
+      runtime_policy_overrides_.verified_ledger.reset();
+    }
+    if (cli_policy_defaults_.verified_ledger == model::PolicyMode::ForceOn) {
+      cli_policy_defaults_.verified_ledger.reset();
+    }
+  }
+  if (!supports_ple_overlay_ || !generator_.ple_overlay_status().active) {
+    if (runtime_policy_overrides_.ple_overlay == model::PolicyMode::ForceOn) {
+      runtime_policy_overrides_.ple_overlay.reset();
+    }
+    if (cli_policy_defaults_.ple_overlay == model::PolicyMode::ForceOn) {
+      cli_policy_defaults_.ple_overlay.reset();
+    }
+  }
+  if (!generator_.supports_ngram_draft()) {
+    if (runtime_policy_overrides_.ngram_draft == model::PolicyMode::ForceOn) {
+      runtime_policy_overrides_.ngram_draft.reset();
+    }
+    if (cli_policy_defaults_.ngram_draft == model::PolicyMode::ForceOn) {
+      cli_policy_defaults_.ngram_draft.reset();
+    }
+  }
+
+  const std::uint64_t next_gen = pack_state_.generation + 1u;
+  pack_state_ = PackRuntimeStatus{};
+  pack_state_.loaded = false;
+  pack_state_.generation = next_gen;
+  pack_state_.source_type = "none";
+  pack_state_.fs0075_enforced = true;
+  pack_state_.l3_status = "not_present";
+  return pack_status_snapshot_locked();
+}
+
+void ChatServer::handle_get_pack(const httplib::Request& /*req*/, httplib::Response& res) {
+  send_json(res, 200, pack_runtime_status_json(pack_status_snapshot()));
+}
+
+void ChatServer::handle_post_pack(const httplib::Request& req, httplib::Response& res) {
+  if (!is_loopback_peer(req.remote_addr)) {
+    send_error(res, 403, "non-loopback requests are forbidden for POST /v1/pack");
+    return;
+  }
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/pack");
+    return;
+  }
+  if (normalized_media_type(req) != "application/json") {
+    send_error(res, 415, "POST /v1/pack requires Content-Type: application/json");
+    return;
+  }
+  if (req.body.size() > kMaxPackHttpBodyBytes) {
+    send_error(res, 413, "pack request body exceeds 32 MiB limit");
+    return;
+  }
+  try {
+    validate_strict_json_no_duplicates(req.body);
+    const Json body = Json::parse(req.body);
+    if (!body.is_object()) {
+      send_error(res, 400, "request body must be a JSON object");
+      return;
+    }
+    const bool has_path = body.contains("path") && !body["path"].is_null();
+    const bool has_inline_pack = body.contains("pack") && !body["pack"].is_null();
+    const bool has_inline_schema = body.contains("schema") || body.contains("schema_version");
+    if (has_path && (has_inline_pack || has_inline_schema || body.contains("snippets"))) {
+      send_error(res, 400, "POST /v1/pack cannot combine 'path' with inline pack fields");
+      return;
+    }
+    PreparedDropinPack prepared;
+    if (has_path) {
+      if (!body["path"].is_string()) {
+        send_error(res, 400, "'path' must be a string", "path");
+        return;
+      }
+      prepared = prepare_dropin_pack_from_path(body["path"].get<std::string>(), fmt_.tokenizer(), pack_options_);
+    } else if (has_inline_pack) {
+      if (!body["pack"].is_object()) {
+        send_error(res, 400, "'pack' must be a JSON object", "pack");
+        return;
+      }
+      prepared = prepare_dropin_pack_from_inline_json(body["pack"].dump(), fmt_.tokenizer(), pack_options_);
+    } else if (has_inline_schema) {
+      prepared = prepare_dropin_pack_from_inline_json(req.body, fmt_.tokenizer(), pack_options_);
+    } else {
+      send_error(res, 400, "POST /v1/pack requires either 'path' (<dir|file.ong>) or an inline open-ngram-pack-v2 object");
+      return;
+    }
+    const PackRuntimeStatus st = install_prepared_pack(std::move(prepared));
+    send_json(res, 200, pack_runtime_status_json(st));
+  } catch (const Json::exception& e) {
+    send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+  } catch (const std::invalid_argument& e) {
+    send_error(res, 400, e.what());
+  } catch (const std::exception& e) {
+    send_error(res, 500, e.what());
+  }
+}
+
+void ChatServer::handle_delete_pack(const httplib::Request& req, httplib::Response& res) {
+  if (!is_loopback_peer(req.remote_addr)) {
+    send_error(res, 403, "non-loopback requests are forbidden for DELETE /v1/pack");
+    return;
+  }
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/pack");
+    return;
+  }
+  try {
+    const PackRuntimeStatus st = clear_pack_atomic();
+    send_json(res, 200, pack_runtime_status_json(st));
+  } catch (const std::invalid_argument& e) {
+    send_error(res, 400, e.what());
+  } catch (const std::exception& e) {
+    send_error(res, 500, e.what());
+  }
 }
 
 Json ChatServer::loop_guard_stats_json() const {
@@ -808,6 +1126,7 @@ Json ChatServer::loop_guard_stats_json() const {
   std::optional<int> rt_max_period;
   std::optional<bool> rt_strict_5gram;
   std::optional<bool> rt_simhash;
+  model::PolicyCapabilities caps;
   {
     std::lock_guard<std::mutex> lk(policy_mu_);
     st = loop_guard_stats_;
@@ -818,8 +1137,8 @@ Json ChatServer::loop_guard_stats_json() const {
     rt_max_period = runtime_loop_max_period_;
     rt_strict_5gram = runtime_loop_strict_5gram_;
     rt_simhash = runtime_loop_simhash_;
+    caps = effective_policy_capabilities(/*verifiable_request=*/false);
   }
-  const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
   model::PolicyResolution lg_res;
   try {
     lg_res = model::resolve_feature_policy(model::PolicyFeature::LoopGuard, caps, cli_layer, rt_layer, {}, {});
@@ -866,6 +1185,7 @@ Json ChatServer::policy_snapshot_json() const {
   std::optional<int> rt_max_period;
   std::optional<bool> rt_strict_5gram;
   std::optional<bool> rt_simhash;
+  model::PolicyCapabilities caps;
   {
     std::lock_guard<std::mutex> lk(policy_mu_);
     cli_layer = cli_policy_defaults_;
@@ -874,8 +1194,8 @@ Json ChatServer::policy_snapshot_json() const {
     rt_max_period = runtime_loop_max_period_;
     rt_strict_5gram = runtime_loop_strict_5gram_;
     rt_simhash = runtime_loop_simhash_;
+    caps = effective_policy_capabilities(/*verifiable_request=*/false);
   }
-  const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
   model::ResolvedRuntimePolicies resolved;
   // Guard status endpoints (/health, /stats, /v1/policy) against throwing HTTP 500 on dynamic capability drops.
   for (model::PolicyFeature f : model::kAllPolicyFeatures) {
@@ -1122,6 +1442,8 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
   std::optional<int> rt_max_period;
   std::optional<bool> rt_strict;
   std::optional<bool> rt_simhash;
+  const bool verifiable = request.qsa_widen.has_value() && request.qsa_widen->verifiable;
+  model::PolicyCapabilities caps;
   {
     std::lock_guard<std::mutex> lk(policy_mu_);
     cli_layer = cli_policy_defaults_;
@@ -1130,10 +1452,9 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
     rt_max_period = runtime_loop_max_period_;
     rt_strict = runtime_loop_strict_5gram_;
     rt_simhash = runtime_loop_simhash_;
+    caps = effective_policy_capabilities(verifiable);
   }
 
-  const bool verifiable = request.qsa_widen.has_value() && request.qsa_widen->verifiable;
-  const model::PolicyCapabilities caps = effective_policy_capabilities(verifiable);
   model::ResolvedRuntimePolicies resolved;
   try {
     resolved = model::resolve_all_policies(caps, cli_layer, rt_layer, hdr_layer, request.policy_overrides);
@@ -1331,11 +1652,14 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     }
     health["loop_guard"] = loop_guard_stats_json();
     health["policy"] = policy_snapshot_json();
+    health["pack"] = pack_runtime_status_json(pack_status_snapshot());
     send_json(res, 200, health);
   } else if (path == "/stats") {
     send_json(res, 200, live_stats());
   } else if (path == "/v1/policy") {
     handle_get_policy(req, res);
+  } else if (path == "/v1/pack") {
+    handle_get_pack(req, res);
   } else if (path == "/v1/models") {
     res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
@@ -1389,6 +1713,10 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
 
 void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& res) {
   const std::string path = route_path(req);
+  if (path == "/v1/pack") {
+    handle_delete_pack(req, res);
+    return;
+  }
   if (path == "/v1/ledger") {
     if (!is_loopback_peer(req.remote_addr)) {
       send_error(res, 403, "non-loopback requests are forbidden for DELETE /v1/ledger");
@@ -1452,8 +1780,9 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   const bool is_ledger_query = (path == "/v1/ledger/query");
   const bool is_ledger_sync = (path == "/v1/ledger/sync");
   const bool is_policy = (path == "/v1/policy");
+  const bool is_pack = (path == "/v1/pack");
   if (!is_openai && !is_embeddings && !is_anthropic && !is_anthropic_count && !is_ple_overlay &&
-      !is_ledger_query && !is_ledger_sync && !is_policy) {
+      !is_ledger_query && !is_ledger_sync && !is_policy && !is_pack) {
     send_error(res, 404, "no route for POST " + path);
     return;
   }
@@ -1468,6 +1797,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   }
   if (is_policy) {
     handle_post_policy(req, res);
+    return;
+  }
+  if (is_pack) {
+    handle_post_pack(req, res);
     return;
   }
   if (is_ledger_sync) {

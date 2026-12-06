@@ -11,6 +11,7 @@
 #include "ingine/generator.h"
 #include "ingine/persona.h"
 #include "serve/auto_scale_router.h"
+#include "serve/dropin_pack.h"
 #include "serve/openai.h"
 #include "serve/tandem_array.h"
 #include "serve/verified_ledger_bridge.h"
@@ -57,8 +58,13 @@ struct ServerOptions {
   std::shared_ptr<VerifiedLedgerBridge> verified_ledger_bridge;
   // Server CLI tri-state policy defaults (lower precedence than /v1/policy, headers, and request body).
   model::PolicyLayer cli_policy_defaults;
+  // True when --ngram-draft was explicitly passed by the user (human override wins over implicit pack auto-enable).
+  bool cli_ngram_draft_explicit = false;
   // Server CLI loop-detector defaults (action, max_period, strict_5gram, enable_latent_simhash).
   model::LoopDetectorConfig cli_loop_guard_defaults;
+  // Optional Zero-Chrome drop-in repo/docs directory or portable .ong pack auto-indexed at boot (--pack).
+  std::filesystem::path pack_path;
+  DropinPackOptions pack_options;
 };
 
 class ChatServer {
@@ -103,6 +109,13 @@ class ChatServer {
   model::PolicyCapabilities effective_policy_capabilities(bool verifiable_request) const;
   void handle_get_policy(const httplib::Request& req, httplib::Response& res);
   void handle_post_policy(const httplib::Request& req, httplib::Response& res);
+  void handle_get_pack(const httplib::Request& req, httplib::Response& res);
+  void handle_post_pack(const httplib::Request& req, httplib::Response& res);
+  void handle_delete_pack(const httplib::Request& req, httplib::Response& res);
+  PackRuntimeStatus install_prepared_pack(PreparedDropinPack&& prepared);
+  PackRuntimeStatus clear_pack_atomic();
+  PackRuntimeStatus pack_status_snapshot() const;
+  PackRuntimeStatus pack_status_snapshot_locked() const;
   void resolve_request_policies(const httplib::Request& req, ChatRequest& request);
   void record_loop_stats(const model::LoopDetectorConfig& cfg, int tokens_generated,
                          const std::optional<model::LoopWitness>& witness, int job_events, int job_bans,
@@ -147,8 +160,13 @@ class ChatServer {
   const bool supports_kv_rollback_;
   const bool supports_ngram_draft_;
   model::PolicyLayer cli_policy_defaults_;  // guarded by policy_mu_ after construction
+  const bool cli_ngram_draft_explicit_ = false;
   const model::LoopDetectorConfig cli_loop_guard_defaults_;
+  DropinPackOptions pack_options_;
+  // Lock ordering: pack_op_mu_ -> policy_mu_ -> (generator_, verified_ledger_). Never invert.
+  mutable std::mutex pack_op_mu_;
   mutable std::mutex policy_mu_;
+  PackRuntimeStatus pack_state_{};
   model::PolicyLayer runtime_policy_overrides_;
   std::optional<model::LoopAction> runtime_loop_action_;
   std::optional<int> runtime_loop_max_period_;
