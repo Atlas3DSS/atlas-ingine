@@ -144,8 +144,8 @@ int main(int argc, char** argv) {
   int port = 8003, max_ctx = 65536, prefill_chunk = 3072, max_queue = 4, max_model_len = 0, park_mb = -1,
       park_host_mb = 0;
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
-  int offload_vram_mb = 0, offload_ram_mb = 12288, ple_cache_mb = 0, expert_swaps = 0;
-  std::string ple_overlay;
+  int offload_vram_mb = 0, offload_ram_mb = 12288, ple_cache_mb = 0, engram_cache_mb = 0, expert_swaps = 0;
+  std::string ple_overlay, ngram_mode = "auto", ngram_policy = "auto";
   bool enable_paged_experts = false, no_paged_experts_precopy = false;
   int paged_experts_slots = 0, paged_experts_max_precopy = 1;
   double paged_experts_precopy_margin = 0.05;
@@ -282,12 +282,21 @@ int main(int argc, char** argv) {
             &offload_vram_mb);
   ap.option("--offload-ram-mb", "", "pinned host RAM cap in MiB for WARM experts (default 12288)", &offload_ram_mb);
   ap.option("--ple-cache-mb", "",
-            "qwen4exp: host RAM cap in MiB for decoded-F32 PLE row cache (0 = default 524,288 rows / ~320 MiB; "
-            "<= 512 MiB uses pinned cudaHostAlloc, > 512 MiB falls back to pageable RAM staged via pinned ring)",
+            "qwen4exp / deepseek_v4: host RAM cap in MiB for decoded-F32 PLE/Engram row cache "
+            "(0 = default 524,288 rows / ~320 MiB at head_dim=160; alias: --engram-cache-mb)",
             &ple_cache_mb);
+  ap.option("--engram-cache-mb", "",
+            "qwen4exp / deepseek_v4: alias for --ple-cache-mb (host RAM cap in MiB for decoded-F32 Engram/PLE row cache)",
+            &engram_cache_mb);
   ap.option("--ple-overlay", "",
-            "qwen4exp: optional startup Room-B PLE n-gram overlay file (.pleovl binary or .json; read-only base weights)",
+            "qwen4exp / deepseek_v4: optional startup Room-B PLOVL01 n-gram overlay file (.pleovl binary or .json; read-only base weights)",
             &ple_overlay);
+  ap.option("--ngram-mode", "{auto,native,draft,ledger,hybrid,off}",
+            "n-gram acceleration/memory backend mode (default: auto; fails loud with exit 2 if unsupported)",
+            &ngram_mode, {"auto", "native", "draft", "ledger", "hybrid", "off"});
+  ap.option("--ngram-policy", "{auto,force_on,force_off,on,off}",
+            "tri-state n-gram policy override (default: auto; force_on fails loud with exit 2 if unsupported)",
+            &ngram_policy, {"auto", "force_on", "force_off", "on", "off"});
   ap.option("--offload-mode", "{auto,dma-lru,uva}", "tiered offload transport mode", &offload_mode,
             {"auto", "dma-lru", "uva"});
   ap.option("--expert-ranking", "", "optional JSON with per-layer [24][128] homology/frequency scores", &expert_ranking);
@@ -673,8 +682,24 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (ple_cache_mb < 0) {
-    std::cerr << "ingine-serve: error: --ple-cache-mb must be >= 0\n";
+  if (ple_cache_mb < 0 || engram_cache_mb < 0) {
+    std::cerr << "ingine-serve: error: --ple-cache-mb / --engram-cache-mb must be >= 0\n";
+    return 2;
+  }
+  if (ap.given("--ple-cache-mb") && ap.given("--engram-cache-mb") && ple_cache_mb != engram_cache_mb) {
+    std::cerr << "ingine-serve: error: --ple-cache-mb (" << ple_cache_mb << ") and --engram-cache-mb ("
+              << engram_cache_mb << ") conflict\n";
+    return 2;
+  }
+  const bool ple_cache_given = ap.given("--ple-cache-mb") || ap.given("--engram-cache-mb");
+  const int effective_ple_cache_mb = ap.given("--engram-cache-mb") ? engram_cache_mb : ple_cache_mb;
+  ingine::ngram::PolicyMode parsed_ngram_policy = ingine::ngram::PolicyMode::Auto;
+  std::optional<ingine::ngram::NGramBackendKind> parsed_ngram_kind;
+  try {
+    parsed_ngram_policy = ingine::ngram::parse_policy_mode(ngram_policy);
+    parsed_ngram_kind = ingine::ngram::parse_ngram_mode_option(ngram_mode);
+  } catch (const std::invalid_argument& e) {
+    std::cerr << "ingine-serve: error: " << e.what() << "\n";
     return 2;
   }
   if (qsa_top_k < 0 || qsa_block_size < 0 || qsa_sink_tokens < 0 || qsa_local_tokens < 0) {
@@ -899,16 +924,33 @@ int main(int argc, char** argv) {
       no_vision = true;
       no_audio = true;
     }
-    if (!is_qwen4exp && ap.given("--ple-cache-mb")) {
-      throw std::invalid_argument("--ple-cache-mb is only supported for qwen4exp");
+    const bool supports_native_ngram_family = (is_qwen4exp || is_deepseek);
+    if (!supports_native_ngram_family && ple_cache_given) {
+      std::cerr << "ingine-serve: error: --ple-cache-mb / --engram-cache-mb is only supported for qwen4exp and deepseek_v4\n";
+      return 2;
     }
     if (ap.given("--ple-overlay")) {
-      if (!is_qwen4exp) {
-        std::cerr << "ingine-serve: error: --ple-overlay is only supported for qwen4exp\n";
+      if (!supports_native_ngram_family) {
+        std::cerr << "ingine-serve: error: --ple-overlay is only supported for qwen4exp and deepseek_v4\n";
         return 2;
       }
       if (fake) {
         std::cerr << "ingine-serve: error: --ple-overlay cannot be combined with --fake\n";
+        return 2;
+      }
+    }
+    {
+      ingine::ngram::NGramCapabilities cli_ng_caps{};
+      cli_ng_caps.has_native_engram_table = !fake && supports_native_ngram_family;
+      cli_ng_caps.supports_plovl01_overlay = !fake && supports_native_ngram_family;
+      cli_ng_caps.supports_external_ngram_draft = false;
+      cli_ng_caps.supports_verified_ledger = true;
+      cli_ng_caps.supports_token_logprobs = true;
+      try {
+        (void)ingine::ngram::resolve_ngram_policy(parsed_ngram_policy, parsed_ngram_kind, cli_ng_caps,
+                                                  ap.given("--ple-overlay"));
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ingine-serve: error: " << e.what() << "\n";
         return 2;
       }
     }
@@ -1180,8 +1222,10 @@ int main(int argc, char** argv) {
       options.audio = !no_audio;
       options.offload_vram_mb = offload_vram_mb;
       options.offload_ram_mb = offload_ram_mb;
-      options.ple_cache_mb = ple_cache_mb;
+      options.ple_cache_mb = effective_ple_cache_mb;
       options.ple_overlay_path = ple_overlay;
+      options.ngram_policy = parsed_ngram_policy;
+      options.ngram_kind = parsed_ngram_kind;
       options.offload_mode = offload_mode;
       options.expert_ranking = expert_ranking;
       options.dump_router_stats = dump_router_stats;
@@ -1239,6 +1283,11 @@ int main(int argc, char** argv) {
 #elif defined(INGINE_WITH_PORTABLE)
       if (enable_paged_experts) {
         log.critical("--enable-paged-experts requires the CUDA Inkling engine (not supported in portable/CPU builds)");
+        return 2;
+      }
+      if (ap.given("--ple-overlay") || parsed_ngram_policy == ingine::ngram::PolicyMode::ForceOn ||
+          (parsed_ngram_kind.has_value() && *parsed_ngram_kind == ingine::ngram::NGramBackendKind::NativeEngram)) {
+        log.critical("native Engram/PLOVL01 overlay and force_on require a CUDA native Engram/PLE backend (not supported in portable/CPU builds)");
         return 2;
       }
       if (is_eg2) {

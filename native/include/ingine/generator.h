@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ingine/elastic_kv_policy.h"
+#include "ingine/ngram_backend.h"
 #include "ingine/persona.h"
 #include "ingine/platos_key.h"
 #include "ingine/prefix_cache.h"
@@ -238,7 +239,7 @@ struct GenerateStats {
   std::vector<float> first_step_logits;
 };
 
-// Runtime status & counters for live Room-B PLE n-gram overlay patching (qwen4exp).
+// Runtime status & counters for live Room-B PLE / DeepSeek Engram n-gram overlay patching (PLOVL01).
 struct PleOverlayStatus {
   bool supported = false;
   bool active = false;
@@ -310,11 +311,14 @@ struct RuntimeOptions {
   //                         "uva" (2-tier HOT VRAM + zero-copy UVA pinned RAM, CUDA-graph capturable).
   int offload_vram_mb = 0;
   int offload_ram_mb = 12288;
-  // qwen4exp: host RAM cap in MiB for the decoded-F32 PLE row cache
-  // (0 = default 524,288 rows / ~320 MiB at ple_head_dim=160).
+  // qwen4exp / deepseek_v4: host RAM cap in MiB for the decoded-F32 PLE/Engram row cache
+  // (0 = default 524,288 rows / ~320 MiB at head_dim=160).
   int ple_cache_mb = 0;
-  // qwen4exp: optional startup Room-B PLE overlay file (.pleovl binary or .json).
+  // qwen4exp / deepseek_v4: optional startup Room-B PLOVL01 n-gram overlay file (.pleovl binary or .json).
   std::filesystem::path ple_overlay_path;
+  // Unified N-Gram acceleration / memory policy (Auto | ForceOn | ForceOff) and explicit backend override.
+  ngram::PolicyMode ngram_policy = ngram::PolicyMode::Auto;
+  std::optional<ngram::NGramBackendKind> ngram_kind;
   std::string offload_mode = "auto";
   std::filesystem::path expert_ranking;     // optional JSON per-layer [24][128] homology/frequency scores
   std::filesystem::path dump_router_stats;  // optional JSON output path for observed [24][128] router hits
@@ -617,9 +621,11 @@ class Generator {
     throw std::invalid_argument("qsa_widen is not supported by this generator backend");
   }
 
-  // ---- Optional live Room-B PLE n-gram overlay interface (GET/POST/DELETE /v1/ple-overlay, GET /v1/ple-overlay/export)
+  // ---- Optional live Room-B PLE / Engram n-gram overlay & N-Gram telemetry interface
   virtual bool supports_ple_overlay() const { return false; }
   virtual PleOverlayStatus ple_overlay_status() const { return {}; }
+  virtual ngram::NGramCapabilities ngram_capabilities() const { return {}; }
+  virtual ngram::NGramTelemetry ngram_telemetry() const { return {}; }
   virtual PleOverlayStatus install_ple_overlay_json(std::string_view /*json_body*/) {
     throw std::invalid_argument("ple_overlay is not supported by this generator backend");
   }

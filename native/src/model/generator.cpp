@@ -2726,6 +2726,16 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
   if (options.loop_passes < 1 || options.loop_passes > MAX_PASSES) {
     throw std::invalid_argument("loop_passes must be in 1.." + std::to_string(MAX_PASSES));
   }
+  {
+    ngram::NGramCapabilities inkling_ng{};
+    inkling_ng.has_native_engram_table = false;
+    inkling_ng.supports_plovl01_overlay = false;
+    inkling_ng.supports_external_ngram_draft = false;
+    inkling_ng.supports_verified_ledger = true;
+    inkling_ng.supports_token_logprobs = true;
+    (void)ngram::resolve_ngram_policy(options.ngram_policy, options.ngram_kind, inkling_ng,
+                                      !options.ple_overlay_path.empty());
+  }
   validate_loopcd_options(options);
   validate_small_card_options(options);
   if (!options.dflash2_dir.empty()) {
@@ -2772,6 +2782,16 @@ std::unique_ptr<Generator> make_generator(const RuntimeOptions& options) {
 std::unique_ptr<Generator> make_generator(const RuntimeOptions& options, Weights weights, Ablation ablation) {
   if (options.loop_passes < 1 || options.loop_passes > MAX_PASSES) {
     throw std::invalid_argument("loop_passes must be in 1.." + std::to_string(MAX_PASSES));
+  }
+  {
+    ngram::NGramCapabilities inkling_ng{};
+    inkling_ng.has_native_engram_table = false;
+    inkling_ng.supports_plovl01_overlay = false;
+    inkling_ng.supports_external_ngram_draft = false;
+    inkling_ng.supports_verified_ledger = true;
+    inkling_ng.supports_token_logprobs = true;
+    (void)ngram::resolve_ngram_policy(options.ngram_policy, options.ngram_kind, inkling_ng,
+                                      !options.ple_overlay_path.empty());
   }
   validate_loopcd_options(options);
   validate_small_card_options(options);

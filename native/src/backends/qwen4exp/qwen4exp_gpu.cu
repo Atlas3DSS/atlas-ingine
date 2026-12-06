@@ -3,6 +3,7 @@
 #include "backends/qwen4exp/qwen4exp_cuda_ops.h"
 #include "backends/qwen4exp/qwen4exp_elastic_safetensors.h"
 #include "core/device.h"
+#include "core/plovl_store.h"
 
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
@@ -949,19 +950,18 @@ struct Qwen4ExpGpuBackend::Impl {
   float* ple_cache_pinned_ptr = nullptr;
   bool ple_cache_is_pinned = false;
 
-  // Immutable Room-B live PLE n-gram overlay snapshot (read-only lookup ahead of ple_cache; never mutates base).
-  struct PleOverlaySnapshot {
-    std::unordered_map<std::uint64_t, std::vector<float>> rows;
-    std::uint64_t overlay_bytes = 0;
-    std::uint64_t serialized_bytes = 0;
-  };
-  std::shared_ptr<const PleOverlaySnapshot> ple_overlay;
+  // Immutable Room-B live PLE n-gram overlay snapshot (shared PLOVL01 store; never mutates base).
+  std::shared_ptr<const ingine::core::PlovlSnapshot> ple_overlay;
   mutable std::mutex ple_overlay_mu;
+  std::atomic<std::uint64_t> ple_lookups{0};
   std::atomic<std::uint64_t> ple_overlay_hits{0};
   std::atomic<std::uint64_t> ple_cache_hits{0};
   std::atomic<std::uint64_t> ple_cache_misses{0};
   std::atomic<std::uint64_t> ple_cache_evictions{0};
+  std::atomic<std::uint64_t> ple_lookup_ns_total{0};
   std::atomic<std::uint64_t> prefix_cache_invalidations{0};
+  ingine::ngram::PolicyMode ngram_policy = ingine::ngram::PolicyMode::Auto;
+  bool ngram_human_override = false;
 
   [[nodiscard]] bool has_ple_table_backing() const noexcept {
     if (resolved_cfg.ple_head_dim <= 0 || resolved_cfg.ple_n_heads() <= 0) return false;
@@ -2029,6 +2029,7 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
   profile_.capabilities.supports_persona_hooks = false;
   profile_.capabilities.supports_tiered_residency = true;
   profile_.capabilities.supports_logit_capture = true;
+  profile_.capabilities.supports_ple_overlay = impl_->has_ple_table_backing();
   profile_.capabilities.max_supported_batch = 1;
   profile_.capabilities.vocab_size = c.vocab_size;
   profile_.capabilities.max_position_embeddings = c.max_position_embeddings;
@@ -2226,6 +2227,13 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
     load_stats_.per_device_bytes[static_cast<std::size_t>(st)] =
         impl_->stages[static_cast<std::size_t>(st)]->allocated_bytes;
   }
+  {
+    const auto ng_caps = ngram_capabilities();
+    const auto ng_res = ingine::ngram::resolve_ngram_policy(
+        options.ngram_policy, options.ngram_kind, ng_caps, !options.ple_overlay_path.empty());
+    impl_->ngram_policy = ng_res.effective_policy;
+    impl_->ngram_human_override = ng_res.human_override;
+  }
   if (!options.ple_overlay_path.empty()) {
     load_ple_overlay_file(options.ple_overlay_path);
   }
@@ -2243,195 +2251,13 @@ std::uint64_t Qwen4ExpGpuBackend::ple_cache_bytes() const noexcept {
   return impl_->ple_cache_alloc_bytes;
 }
 
-namespace {
-
-constexpr char kPleOverlayMagic[8] = {'P', 'L', 'O', 'V', 'L', '0', '1', '\0'};
-constexpr std::uint32_t kPleOverlayDtypeF32 = 1u;
-constexpr std::uint32_t kPleOverlayDtypeBf16 = 2u;
-constexpr std::uint64_t kPleOverlayHeaderBytes = 24ull;
-constexpr std::uint64_t kMaxPleOverlayBytes = 64ull << 20;
-
-float ple_bf16_u16_to_f32(std::uint16_t b) noexcept {
-  const std::uint32_t u = static_cast<std::uint32_t>(b) << 16u;
-  float f = 0.0f;
-  std::memcpy(&f, &u, sizeof(float));
-  return f;
-}
-
-std::vector<std::uint8_t> read_ple_overlay_file_readonly(const std::filesystem::path& path) {
-  const std::string raw = path.string();
-  if (raw.empty() || raw.size() > 4096u) {
-    throw std::invalid_argument("ple_overlay: path must be non-empty and <= 4096 bytes");
-  }
-  if (raw.find('\0') != std::string::npos) {
-    throw std::invalid_argument("ple_overlay: path contains NUL byte");
-  }
-  for (const auto& part : path) {
-    if (part == "..") {
-      throw std::invalid_argument("ple_overlay: path traversal ('..') is forbidden");
-    }
-  }
-  const int fd = ::open(raw.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) {
-    if (errno == ELOOP) {
-      throw std::invalid_argument("ple_overlay: symlinks are forbidden: " + raw);
-    }
-    throw std::invalid_argument("ple_overlay: failed to open file: " + raw + " (" + std::strerror(errno) + ")");
-  }
-  struct FdGuard {
-    int fd = -1;
-    ~FdGuard() {
-      if (fd >= 0) (void)::close(fd);
-    }
-  } guard{fd};
-
-  struct stat st {};
-  if (::fstat(fd, &st) != 0) {
-    throw std::invalid_argument("ple_overlay: fstat failed: " + raw);
-  }
-  if (!S_ISREG(st.st_mode)) {
-    throw std::invalid_argument("ple_overlay: path is not a regular file: " + raw);
-  }
-  if (st.st_size <= 0 || static_cast<std::uint64_t>(st.st_size) > kMaxPleOverlayBytes) {
-    throw std::invalid_argument("ple_overlay: file size must be in [1, 67108864] bytes");
-  }
-  std::vector<std::uint8_t> out(static_cast<std::size_t>(st.st_size));
-  std::size_t total = 0;
-  while (total < out.size()) {
-    const ssize_t n = ::read(fd, out.data() + total, out.size() - total);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      throw std::invalid_argument("ple_overlay: read failed: " + raw);
-    }
-    if (n == 0) break;
-    total += static_cast<std::size_t>(n);
-  }
-  if (total != out.size()) {
-    throw std::invalid_argument("ple_overlay: short read from file: " + raw);
-  }
-  std::uint8_t extra = 0;
-  const ssize_t tail = ::read(fd, &extra, 1);
-  if (tail > 0) {
-    throw std::invalid_argument("ple_overlay: file grew during read: " + raw);
-  }
-  return out;
-}
-
-std::uint64_t canonical_ple_overlay_binary_bytes(std::size_t row_count, std::size_t ple_d) noexcept {
-  return kPleOverlayHeaderBytes +
-         static_cast<std::uint64_t>(row_count) * (8ull + static_cast<std::uint64_t>(ple_d) * sizeof(float));
-}
-
-std::vector<std::uint8_t> serialize_ple_overlay_binary(
-    const std::unordered_map<std::uint64_t, std::vector<float>>& rows, std::size_t ple_d) {
-  std::vector<std::uint64_t> sorted_keys;
-  sorted_keys.reserve(rows.size());
-  for (const auto& [k, _] : rows) sorted_keys.push_back(k);
-  std::sort(sorted_keys.begin(), sorted_keys.end());
-
-  const std::uint64_t total_bytes = canonical_ple_overlay_binary_bytes(sorted_keys.size(), ple_d);
-  std::vector<std::uint8_t> out(static_cast<std::size_t>(total_bytes));
-  const std::uint32_t dim_u32 = static_cast<std::uint32_t>(ple_d);
-  const std::uint32_t dtype_u32 = kPleOverlayDtypeF32;
-  const std::uint64_t count_u64 = static_cast<std::uint64_t>(sorted_keys.size());
-  std::size_t off = 0;
-  std::memcpy(out.data() + off, kPleOverlayMagic, 8);
-  off += 8;
-  std::memcpy(out.data() + off, &dim_u32, 4);
-  off += 4;
-  std::memcpy(out.data() + off, &dtype_u32, 4);
-  off += 4;
-  std::memcpy(out.data() + off, &count_u64, 8);
-  off += 8;
-  for (std::uint64_t rk : sorted_keys) {
-    const auto& vec = rows.at(rk);
-    std::memcpy(out.data() + off, &rk, 8);
-    off += 8;
-    std::memcpy(out.data() + off, vec.data(), ple_d * sizeof(float));
-    off += ple_d * sizeof(float);
-  }
-  return out;
-}
-
-void parse_ple_overlay_binary_bytes(std::span<const std::uint8_t> raw_bytes, std::size_t ple_d,
-                                    std::uint64_t total_rows,
-                                    std::unordered_map<std::uint64_t, std::vector<float>>& out_rows) {
-  if (raw_bytes.size() < kPleOverlayHeaderBytes) {
-    throw std::invalid_argument("ple_overlay: binary payload truncated (< 24-byte header)");
-  }
-  if (raw_bytes.size() > kMaxPleOverlayBytes) {
-    throw std::invalid_argument("ple_overlay: binary payload exceeds 64 MiB safety cap");
-  }
-  if (std::memcmp(raw_bytes.data(), kPleOverlayMagic, 8) != 0) {
-    throw std::invalid_argument("ple_overlay: invalid binary magic (expected PLOVL01)");
-  }
-  std::uint32_t dim_u32 = 0;
-  std::uint32_t dtype_u32 = 0;
-  std::uint64_t count_u64 = 0;
-  std::memcpy(&dim_u32, raw_bytes.data() + 8, 4);
-  std::memcpy(&dtype_u32, raw_bytes.data() + 12, 4);
-  std::memcpy(&count_u64, raw_bytes.data() + 16, 8);
-  if (dim_u32 != ple_d) {
-    throw std::invalid_argument("ple_overlay: binary ple_head_dim mismatch (got " + std::to_string(dim_u32) +
-                                ", expected " + std::to_string(ple_d) + ")");
-  }
-  if (dtype_u32 != kPleOverlayDtypeF32 && dtype_u32 != kPleOverlayDtypeBf16) {
-    throw std::invalid_argument("ple_overlay: unsupported binary dtype code " + std::to_string(dtype_u32));
-  }
-  if (count_u64 == 0) {
-    throw std::invalid_argument("ple_overlay: binary overlay must contain at least 1 row");
-  }
-  const std::uint64_t elem_b = (dtype_u32 == kPleOverlayDtypeF32) ? 4ull : 2ull;
-  const std::uint64_t rec_b = 8ull + static_cast<std::uint64_t>(ple_d) * elem_b;
-  if (count_u64 > (kMaxPleOverlayBytes - kPleOverlayHeaderBytes) / rec_b) {
-    throw std::invalid_argument("ple_overlay: binary row_count exceeds 64 MiB safety cap");
-  }
-  const std::uint64_t expected_sz = kPleOverlayHeaderBytes + count_u64 * rec_b;
-  if (raw_bytes.size() != expected_sz) {
-    throw std::invalid_argument("ple_overlay: binary payload size mismatch (got " + std::to_string(raw_bytes.size()) +
-                                ", expected " + std::to_string(expected_sz) + ")");
-  }
-  std::size_t off = kPleOverlayHeaderBytes;
-  for (std::uint64_t i = 0; i < count_u64; ++i) {
-    std::uint64_t row_idx = 0;
-    std::memcpy(&row_idx, raw_bytes.data() + off, 8);
-    off += 8;
-    if (row_idx >= total_rows) {
-      throw std::out_of_range("ple_overlay: row_idx " + std::to_string(row_idx) + " >= ple_table_rows " +
-                              std::to_string(total_rows));
-    }
-    std::vector<float> vals(ple_d);
-    if (dtype_u32 == kPleOverlayDtypeF32) {
-      std::memcpy(vals.data(), raw_bytes.data() + off, ple_d * sizeof(float));
-      off += ple_d * sizeof(float);
-    } else {
-      for (std::size_t j = 0; j < ple_d; ++j) {
-        std::uint16_t b = 0;
-        std::memcpy(&b, raw_bytes.data() + off, 2);
-        off += 2;
-        vals[j] = ple_bf16_u16_to_f32(b);
-      }
-    }
-    for (float v : vals) {
-      if (!std::isfinite(v)) {
-        throw std::invalid_argument("ple_overlay: non-finite value (NaN/Inf) in binary overlay");
-      }
-    }
-    if (!out_rows.emplace(row_idx, std::move(vals)).second) {
-      throw std::invalid_argument("ple_overlay: duplicate row_idx " + std::to_string(row_idx) + " in binary overlay");
-    }
-  }
-}
-
-}  // namespace
-
 bool Qwen4ExpGpuBackend::supports_ple_overlay() const {
-  return impl_->has_ple_table_backing();
+  return impl_->ngram_policy != ingine::ngram::PolicyMode::ForceOff && impl_->has_ple_table_backing();
 }
 
 ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::ple_overlay_status() const {
   ingine::model::PleOverlayStatus st{};
-  st.supported = impl_->has_ple_table_backing();
+  st.supported = supports_ple_overlay();
   st.base_ple_edits = 0;
   st.overlay_hits = impl_->ple_overlay_hits.load(std::memory_order_relaxed);
   st.ple_cache_hits = impl_->ple_cache_hits.load(std::memory_order_relaxed);
@@ -2454,9 +2280,50 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::ple_overlay_status() const {
   return st;
 }
 
+ingine::ngram::NGramCapabilities Qwen4ExpGpuBackend::ngram_capabilities() const {
+  ingine::ngram::NGramCapabilities caps{};
+  const bool have_ple = impl_->has_ple_table_backing();
+  caps.has_native_engram_table = have_ple;
+  caps.supports_plovl01_overlay = have_ple;
+  caps.supports_external_ngram_draft = false;
+  caps.supports_verified_ledger = true;
+  caps.supports_token_logprobs = true;
+  if (have_ple) {
+    caps.native_max_ngram_size = impl_->resolved_cfg.ple_ngram_size;
+    caps.native_head_dim = impl_->resolved_cfg.ple_head_dim;
+    caps.native_table_layers = 1;
+    caps.native_table_rows = impl_->ple_table_row_count();
+  }
+  return caps;
+}
+
+ingine::ngram::NGramTelemetry Qwen4ExpGpuBackend::ngram_telemetry() const {
+  ingine::ngram::NGramTelemetry tel{};
+  tel.effective_policy = impl_->ngram_policy;
+  tel.human_override = impl_->ngram_human_override;
+  tel.base_table_edits = 0;
+  if (!impl_->has_ple_table_backing() || impl_->ngram_policy == ingine::ngram::PolicyMode::ForceOff) {
+    tel.active_kind = ingine::ngram::NGramBackendKind::Off;
+    return tel;
+  }
+  tel.active_kind = ingine::ngram::NGramBackendKind::NativeEngram;
+  tel.native_lookups = impl_->ple_lookups.load(std::memory_order_relaxed);
+  tel.native_cache_hits = impl_->ple_cache_hits.load(std::memory_order_relaxed);
+  tel.native_cache_misses = impl_->ple_cache_misses.load(std::memory_order_relaxed);
+  tel.native_cache_evictions = impl_->ple_cache_evictions.load(std::memory_order_relaxed);
+  tel.overlay_hits = impl_->ple_overlay_hits.load(std::memory_order_relaxed);
+  tel.native_lookup_ms_total =
+      static_cast<double>(impl_->ple_lookup_ns_total.load(std::memory_order_relaxed)) / 1e6;
+  std::lock_guard<std::mutex> lk(impl_->ple_overlay_mu);
+  if (impl_->ple_overlay) {
+    tel.overlay_entries = static_cast<std::uint64_t>(impl_->ple_overlay->rows.size());
+  }
+  return tel;
+}
+
 void Qwen4ExpGpuBackend::load_ple_overlay_file(const std::filesystem::path& path) {
-  const std::vector<std::uint8_t> bytes = read_ple_overlay_file_readonly(path);
-  if (bytes.size() >= 8u && std::memcmp(bytes.data(), kPleOverlayMagic, 8) == 0) {
+  const std::vector<std::uint8_t> bytes = ingine::core::plovl_read_file_readonly(path);
+  if (ingine::core::plovl_has_binary_magic(bytes)) {
     (void)install_ple_overlay_binary(bytes);
   } else {
     const std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -2465,29 +2332,13 @@ void Qwen4ExpGpuBackend::load_ple_overlay_file(const std::filesystem::path& path
 }
 
 ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_binary(std::span<const std::uint8_t> bytes) {
-  if (!impl_->has_ple_table_backing()) {
-    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no embedded/GGUF PLE table");
-  }
-  if (bytes.empty() || bytes.size() > kMaxPleOverlayBytes) {
-    throw std::invalid_argument("ple_overlay: binary body must be non-empty and <= 64 MiB");
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no enabled PLE table");
   }
   const auto& c = impl_->resolved_cfg;
   const std::size_t ple_d = static_cast<std::size_t>(c.ple_head_dim);
   const std::uint64_t total_rows = impl_->ple_table_row_count();
-  if (ple_d == 0 || total_rows == 0) {
-    throw std::invalid_argument("ple_overlay: invalid PLE table metadata");
-  }
-
-  auto snap = std::make_shared<Impl::PleOverlaySnapshot>();
-  parse_ple_overlay_binary_bytes(bytes, ple_d, total_rows, snap->rows);
-  if (snap->rows.empty()) {
-    throw std::invalid_argument("ple_overlay: binary overlay produced 0 rows (use DELETE /v1/ple-overlay to clear)");
-  }
-  snap->overlay_bytes = static_cast<std::uint64_t>(snap->rows.size()) * static_cast<std::uint64_t>(ple_d) * sizeof(float);
-  if (snap->overlay_bytes > kMaxPleOverlayBytes) {
-    throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
-  }
-  snap->serialized_bytes = canonical_ple_overlay_binary_bytes(snap->rows.size(), ple_d);
+  auto snap = ingine::core::plovl_parse_binary(bytes, ple_d, total_rows);
 
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
@@ -2501,11 +2352,11 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_binary(s
 }
 
 std::optional<std::vector<std::uint8_t>> Qwen4ExpGpuBackend::export_ple_overlay_binary() const {
-  if (!impl_->has_ple_table_backing()) {
-    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no embedded/GGUF PLE table");
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no enabled PLE table");
   }
   const std::size_t ple_d = static_cast<std::size_t>(impl_->resolved_cfg.ple_head_dim);
-  std::shared_ptr<const Impl::PleOverlaySnapshot> snap;
+  std::shared_ptr<const ingine::core::PlovlSnapshot> snap;
   {
     std::lock_guard<std::mutex> lk(impl_->ple_overlay_mu);
     snap = impl_->ple_overlay;
@@ -2513,14 +2364,14 @@ std::optional<std::vector<std::uint8_t>> Qwen4ExpGpuBackend::export_ple_overlay_
   if (!snap || snap->rows.empty()) {
     return std::nullopt;
   }
-  return serialize_ple_overlay_binary(snap->rows, ple_d);
+  return ingine::core::plovl_serialize_binary(snap->rows, ple_d);
 }
 
 ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_json(std::string_view json_body) {
-  if (!impl_->has_ple_table_backing()) {
-    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no embedded/GGUF PLE table");
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no enabled PLE table");
   }
-  if (json_body.empty() || json_body.size() > kMaxPleOverlayBytes) {
+  if (json_body.empty() || json_body.size() > ingine::core::kMaxPlovlBytes) {
     throw std::invalid_argument("ple_overlay: JSON body must be non-empty and <= 64 MiB");
   }
   const auto& c = impl_->resolved_cfg;
@@ -2532,7 +2383,7 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_json(std
     throw std::invalid_argument("ple_overlay: invalid PLE table metadata");
   }
 
-  auto snap = std::make_shared<Impl::PleOverlaySnapshot>();
+  auto snap = std::make_shared<ingine::core::PlovlSnapshot>();
   const nlohmann::json j = nlohmann::json::parse(json_body);
   if (!j.is_object()) {
     throw std::invalid_argument("ple_overlay: request body must be a JSON object");
@@ -2551,72 +2402,7 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_json(std
   }
 
   if (has_rows) {
-    if (!j["rows"].is_array()) {
-      throw std::invalid_argument("ple_overlay: 'rows' must be a JSON array");
-    }
-    for (const auto& item : j["rows"]) {
-      if (!item.is_object()) {
-        throw std::invalid_argument("ple_overlay: each entry in 'rows' must be a JSON object");
-      }
-      if (!item.contains("row_idx") || !item["row_idx"].is_number_integer()) {
-        throw std::invalid_argument("ple_overlay: row entry missing integer 'row_idx'");
-      }
-      const std::int64_t r_signed = item["row_idx"].get<std::int64_t>();
-      if (r_signed < 0 || static_cast<std::uint64_t>(r_signed) >= total_rows) {
-        throw std::out_of_range("ple_overlay: row_idx out of range [0, " + std::to_string(total_rows) + ")");
-      }
-      const std::uint64_t row_idx = static_cast<std::uint64_t>(r_signed);
-      const bool has_vals = item.contains("values") && !item["values"].is_null();
-      const bool has_bf16 = item.contains("bf16") && !item["bf16"].is_null();
-      if (has_vals == has_bf16) {
-        throw std::invalid_argument("ple_overlay: row entry must specify exactly one of 'values' or 'bf16'");
-      }
-      std::vector<float> vec(ple_d);
-      if (has_vals) {
-        const auto& arr = item["values"];
-        if (!arr.is_array() || arr.size() != ple_d) {
-          throw std::invalid_argument("ple_overlay: 'values' length must equal ple_head_dim (" +
-                                      std::to_string(ple_d) + ")");
-        }
-        for (std::size_t k = 0; k < ple_d; ++k) {
-          if (!arr[k].is_number()) {
-            throw std::invalid_argument("ple_overlay: 'values' elements must be finite numbers");
-          }
-          const double d = arr[k].get<double>();
-          const float f = static_cast<float>(d);
-          if (!std::isfinite(d) || !std::isfinite(f)) {
-            throw std::invalid_argument("ple_overlay: non-finite float (NaN/Inf) in 'values'");
-          }
-          vec[k] = f;
-        }
-      } else {
-        const auto& arr = item["bf16"];
-        if (!arr.is_array() || arr.size() != ple_d) {
-          throw std::invalid_argument("ple_overlay: 'bf16' length must equal ple_head_dim (" +
-                                      std::to_string(ple_d) + ")");
-        }
-        for (std::size_t k = 0; k < ple_d; ++k) {
-          if (!arr[k].is_number_integer()) {
-            throw std::invalid_argument("ple_overlay: 'bf16' elements must be uint16 integers");
-          }
-          const std::int64_t b = arr[k].get<std::int64_t>();
-          if (b < 0 || b > 65535) {
-            throw std::invalid_argument("ple_overlay: 'bf16' element out of uint16 range");
-          }
-          const float f = ple_bf16_u16_to_f32(static_cast<std::uint16_t>(b));
-          if (!std::isfinite(f)) {
-            throw std::invalid_argument("ple_overlay: non-finite bf16 value (NaN/Inf)");
-          }
-          vec[k] = f;
-        }
-      }
-      if (!snap->rows.emplace(row_idx, std::move(vec)).second) {
-        throw std::invalid_argument("ple_overlay: duplicate row_idx " + std::to_string(row_idx) + " in 'rows'");
-      }
-      if (snap->rows.size() * ple_d * sizeof(float) > kMaxPleOverlayBytes) {
-        throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
-      }
-    }
+    ingine::core::plovl_parse_json_rows(j["rows"], ple_d, total_rows, snap->rows);
   }
 
   if (has_edits) {
@@ -2722,7 +2508,7 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_json(std
           }
         }
         snap->rows[static_cast<std::uint64_t>(tr)] = std::move(vec);
-        if (snap->rows.size() * ple_d * sizeof(float) > kMaxPleOverlayBytes) {
+        if (snap->rows.size() * ple_d * sizeof(float) > ingine::core::kMaxPlovlBytes) {
           throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
         }
       }
@@ -2733,7 +2519,7 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_json(std
     throw std::invalid_argument("ple_overlay: overlay produced 0 rows (use DELETE /v1/ple-overlay to clear)");
   }
   snap->overlay_bytes = static_cast<std::uint64_t>(snap->rows.size()) * static_cast<std::uint64_t>(ple_d) * sizeof(float);
-  snap->serialized_bytes = canonical_ple_overlay_binary_bytes(snap->rows.size(), ple_d);
+  snap->serialized_bytes = ingine::core::plovl_canonical_binary_bytes(snap->rows.size(), ple_d);
 
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
@@ -2747,8 +2533,8 @@ ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::install_ple_overlay_json(std
 }
 
 ingine::model::PleOverlayStatus Qwen4ExpGpuBackend::clear_ple_overlay() {
-  if (!impl_->has_ple_table_backing()) {
-    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no embedded/GGUF PLE table");
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: this qwen4exp checkpoint has no enabled PLE table");
   }
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
@@ -3226,7 +3012,8 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
       std::vector<PleMissRef> misses;
       misses.reserve(total_ple_lookups);
 
-      std::shared_ptr<const Impl::PleOverlaySnapshot> active_overlay;
+      const auto ple_t0 = std::chrono::steady_clock::now();
+      std::shared_ptr<const ingine::core::PlovlSnapshot> active_overlay;
       {
         std::lock_guard<std::mutex> ov_lk(impl_->ple_overlay_mu);
         active_overlay = impl_->ple_overlay;
@@ -3366,6 +3153,11 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
                       ple_d * sizeof(float));
         }
       }
+      const auto ple_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ple_t0).count();
+      const std::uint64_t batch_total_lookups = batch_overlay_hits + batch_cache_hits + batch_cache_misses;
+      if (batch_total_lookups > 0) impl_->ple_lookups.fetch_add(batch_total_lookups, std::memory_order_relaxed);
+      if (ple_ns > 0) impl_->ple_lookup_ns_total.fetch_add(static_cast<std::uint64_t>(ple_ns), std::memory_order_relaxed);
       if (batch_overlay_hits > 0) impl_->ple_overlay_hits.fetch_add(batch_overlay_hits, std::memory_order_relaxed);
       if (batch_cache_hits > 0) impl_->ple_cache_hits.fetch_add(batch_cache_hits, std::memory_order_relaxed);
       if (batch_cache_misses > 0) impl_->ple_cache_misses.fetch_add(batch_cache_misses, std::memory_order_relaxed);
@@ -5970,6 +5762,8 @@ void register_qwen4exp_cuda_backend() {
           if (!rt.ple_overlay_path.empty()) {
             opts.ple_overlay_path = rt.ple_overlay_path;
           }
+          opts.ngram_policy = rt.ngram_policy;
+          opts.ngram_kind = rt.ngram_kind;
           if (rt.qsa_top_k_explicit) {
             opts.qsa_top_k = rt.qsa_top_k;
           }

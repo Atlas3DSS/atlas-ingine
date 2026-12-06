@@ -4,6 +4,8 @@
 // POSIX mmap Engram lookup store, and synthetic full-model CPU oracle (#833 Phase 2).
 // Never include CUDA headers from this translation unit.
 
+#include "ingine/generator.h"
+#include "ingine/ngram_backend.h"
 #include "model/deepseek/block_cpu.h"
 #include "model/deepseek/config.h"
 #include "model/deepseek/gguf_reader.h"
@@ -11,8 +13,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ingine::model::deepseek {
@@ -31,6 +36,9 @@ struct DeepSeekPlacementOptions {
   uint64_t kv_workspace_reserve_bytes = 12ULL * 1024ULL * 1024ULL * 1024ULL;
   uint64_t min_lru_slots = 16;
   uint64_t engram_rss_soft_cap_bytes = 1ULL * 1024ULL * 1024ULL * 1024ULL;
+  // Host RAM cap in bytes for decoded-F32 4-way set-associative Engram row LRU cache
+  // (0 = auto bounded up to default 524,288 slots / ~320 MiB at head_dim=160).
+  uint64_t engram_cache_bytes = 0ULL;
   bool keep_embeddings_in_vram = true;
   bool allow_routed_nvme_mmap = true;
   bool allow_engram_nvme_mmap = true;
@@ -106,7 +114,7 @@ bool build_deepseek_tier_placement_plan(const GgufPack& pack,
 // page-aligned read-only mmaps with bounded RSS tracking (/proc/self/smaps + getrusage).
 class DeepSeekTieredHostStore {
  public:
-  DeepSeekTieredHostStore() = default;
+  DeepSeekTieredHostStore();
   ~DeepSeekTieredHostStore();
 
   DeepSeekTieredHostStore(const DeepSeekTieredHostStore&) = delete;
@@ -166,6 +174,34 @@ class DeepSeekTieredHostStore {
                               uint64_t* out_minor_faults_delta,
                               std::string* err) const;
 
+  // Gathers decoded F32 Engram rows for `engram_slot`, consulting any active PLOVL01 live overlay
+  // first, then the bounded 4-way set-associative host LRU cache, then read-only base mmap with
+  // POSIX_FADV_WILLNEED prefetch on cache misses. Masked/negative IDs emit exact zero rows.
+  // Never mutates base mmap tables or shard files (invariant: base_ple_edits == 0).
+  bool gather_engram_rows_f32(int32_t engram_slot,
+                              std::span<const int64_t> global_row_ids,
+                              std::vector<float>* out_f32,
+                              uint64_t* out_major_faults_delta = nullptr,
+                              uint64_t* out_minor_faults_delta = nullptr,
+                              std::string* err = nullptr) const;
+
+  // Native Engram / PLOVL01 table geometry, live overlay lifecycle, and N-Gram telemetry.
+  bool has_engram_table() const noexcept;
+  uint64_t engram_total_rows() const noexcept;
+  int engram_head_dim() const noexcept;
+  int engram_table_layers() const noexcept;
+  uint64_t engram_slot_row_base(int32_t engram_slot) const noexcept;
+  ingine::model::PleOverlayStatus engram_overlay_status(uint64_t prefix_cache_invalidations = 0) const;
+  ingine::ngram::NGramCapabilities engram_ngram_capabilities() const;
+  ingine::ngram::NGramTelemetry engram_ngram_telemetry(
+      ingine::ngram::PolicyMode effective_policy = ingine::ngram::PolicyMode::Auto,
+      bool human_override = false) const;
+  ingine::model::PleOverlayStatus install_engram_overlay_binary(std::span<const std::uint8_t> bytes);
+  ingine::model::PleOverlayStatus install_engram_overlay_json(std::string_view json_body);
+  ingine::model::PleOverlayStatus load_engram_overlay_file(const std::filesystem::path& path);
+  std::optional<std::vector<std::uint8_t>> export_engram_overlay_binary() const;
+  ingine::model::PleOverlayStatus clear_engram_overlay();
+
   // Advises kernel to drop clean Engram mmap pages when RSS exceeds soft cap.
   void advise_engram_dontneed() const noexcept;
 
@@ -187,6 +223,8 @@ class DeepSeekTieredHostStore {
     uint64_t hf_raw_row_bytes = 0;  // Disk row bytes when hf_encoding != RawNative
     int64_t num_rows = 0;
     int64_t row_dim = 0;
+    uint64_t flat_row_base = 0;
+    uint64_t file_data_offset = 0;
     GgmlType ggml_type = GgmlType::Q8_0;
     HfTensorEncoding hf_encoding = HfTensorEncoding::RawNative;
 
@@ -195,8 +233,23 @@ class DeepSeekTieredHostStore {
     void* scale_map_addr = nullptr;
     size_t scale_map_len = 0;
     size_t scale_offset_in_map = 0;
+    uint64_t scale_file_offset = 0;
     uint64_t scale_row_bytes = 0;
   };
+
+  struct EngramRuntimeState;
+
+  const EngramMappedSlice* find_engram_slice(int32_t engram_slot) const noexcept;
+  bool read_engram_base_row_f32_readonly(const EngramMappedSlice& slice,
+                                         uint64_t local_row_idx,
+                                         float* out_f32,
+                                         std::string* err) const;
+  void prefetch_engram_rows_disk(const EngramMappedSlice& slice,
+                                 std::span<const uint64_t> sorted_local_rows) const noexcept;
+  void maybe_trim_engram_rss_after_touch(uint64_t touched_rows,
+                                         uint64_t row_bytes,
+                                         uint64_t maj_d,
+                                         uint64_t min_d) const noexcept;
 
   bool pread_exact(uint32_t shard_index, uint64_t file_offset, uint64_t bytes, void* dst, std::string* err) const;
   bool pread_routed_expert_matrix(const std::string& tensor_name,
@@ -213,6 +266,7 @@ class DeepSeekTieredHostStore {
   uint64_t page_size_bytes_ = 4096ULL;
   mutable uint64_t engram_rss_upper_bound_bytes_ = 0ULL;
   mutable uint64_t engram_smaps_scan_count_ = 0ULL;
+  std::unique_ptr<EngramRuntimeState> engram_rt_;
 };
 
 // Writes a complete multi-shard verified DeepSeek-V4.1 GGUF pack for CPU / single-GPU testing

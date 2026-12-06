@@ -240,6 +240,7 @@ ingine::model::BackendCapabilities deepseek_capabilities(const DeepSeekV41Config
   caps.supports_ablation = false;
   caps.supports_logit_capture = true;
   caps.supports_mtp = false;
+  caps.supports_ple_overlay = !config.engram_layer_ids.empty() && config.engram_head_dim > 0;
   caps.supported_gears = {"moe_tiered_v1"};
   caps.supported_kv_cache_modes = {"csa_window128_bf16", "csa_window128_thermal_q4"};
   if (config.schema_kind == GgufSchemaKind::SchemaB_Ple) {
@@ -304,6 +305,21 @@ void validate_deepseek_runtime_options(const DeepSeekV41Config& config,
   if (!options.refusal_map.empty()) {
     throw std::invalid_argument("deepseek-v41-flash does not support refusal_map hooks");
   }
+  if (options.ple_cache_mb < 0) {
+    throw std::invalid_argument("deepseek-v41-flash ple_cache_mb must be >= 0");
+  }
+  ingine::ngram::NGramCapabilities ng_caps{};
+  const bool has_engram = !config.engram_layer_ids.empty() && config.engram_head_dim > 0;
+  ng_caps.has_native_engram_table = has_engram;
+  ng_caps.supports_plovl01_overlay = has_engram;
+  ng_caps.supports_external_ngram_draft = false;
+  ng_caps.supports_verified_ledger = true;
+  ng_caps.supports_token_logprobs = true;
+  ng_caps.native_max_ngram_size = has_engram ? config.engram_max_ngram_size : 0;
+  ng_caps.native_head_dim = has_engram ? config.engram_head_dim : 0;
+  ng_caps.native_table_layers = has_engram ? static_cast<int>(config.engram_layer_ids.size()) : 0;
+  (void)ingine::ngram::resolve_ngram_policy(options.ngram_policy, options.ngram_kind, ng_caps,
+                                            !options.ple_overlay_path.empty());
 }
 
 ingine::model::CheckpointIdentity make_deepseek_checkpoint_identity(
@@ -994,6 +1010,40 @@ ingine::model::AdmissionEstimate DeepSeekHostBackend::admission_estimate(int max
                  std::to_string(capabilities_.max_supported_batch) + ")";
   }
   return est;
+}
+
+ingine::ngram::NGramCapabilities DeepSeekHostBackend::ngram_capabilities() const {
+  ingine::ngram::NGramCapabilities caps{};
+  const bool has_engram = !pack_.config.engram_layer_ids.empty() && pack_.config.engram_head_dim > 0;
+  caps.has_native_engram_table = has_engram;
+  caps.supports_plovl01_overlay = has_engram;
+  caps.supports_external_ngram_draft = false;
+  caps.supports_verified_ledger = true;
+  caps.supports_token_logprobs = true;
+  if (has_engram) {
+    caps.native_max_ngram_size = pack_.config.engram_max_ngram_size;
+    caps.native_head_dim = pack_.config.engram_head_dim;
+    caps.native_table_layers =
+        (pack_.config.schema_kind == GgufSchemaKind::SchemaB_Ple)
+            ? 1
+            : static_cast<int>(pack_.config.engram_layer_ids.size());
+    std::uint64_t total_rows = 0;
+    for (std::uint64_t n : pack_.config.engram_num_embeddings) total_rows += n;
+    caps.native_table_rows = total_rows;
+  }
+  return caps;
+}
+
+ingine::ngram::NGramTelemetry DeepSeekHostBackend::ngram_telemetry() const {
+  const auto caps = ngram_capabilities();
+  const auto res = ingine::ngram::resolve_ngram_policy(options_.ngram_policy, options_.ngram_kind, caps,
+                                                       !options_.ple_overlay_path.empty());
+  ingine::ngram::NGramTelemetry tel{};
+  tel.active_kind = res.active_kind;
+  tel.effective_policy = res.effective_policy;
+  tel.human_override = res.human_override;
+  tel.base_table_edits = 0;
+  return tel;
 }
 
 }  // namespace ingine::model::deepseek

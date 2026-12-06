@@ -194,7 +194,7 @@ if(INGINE_KLEIDIAI_TARGET)
   target_compile_definitions(ingine_core PRIVATE INGINE_HAVE_KLEIDIAI=1)
 endif()
 
-target_sources(ingine_core PRIVATE thermal_kv_multi.cpp ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar.cpp)
+target_sources(ingine_core PRIVATE plovl_store.cpp thermal_kv_multi.cpp ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar.cpp)
 if(INGINE_BACKEND STREQUAL "CUDA")
   target_sources(ingine_core PRIVATE ${PROJECT_SOURCE_DIR}/src/model/qsa_sidecar_cuda.cu)
 endif()

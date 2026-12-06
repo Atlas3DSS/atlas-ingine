@@ -1,8 +1,11 @@
 #include "model/deepseek/tiered_weights.h"
 
+#include "core/plovl_store.h"
 #include "model/deepseek/engram.h"
 #include "model/deepseek/ggml_tables.h"
 #include "model/deepseek/scalar_ops.h"
+
+#include <nlohmann/json.hpp>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -14,13 +17,16 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <unordered_map>
 
@@ -622,6 +628,41 @@ bool build_deepseek_tier_placement_plan(const GgufPack& pack,
   return true;
 }
 
+struct DeepSeekTieredHostStore::EngramRuntimeState {
+  static constexpr std::size_t kCacheWays = 4u;
+
+  std::size_t cache_sets = 0;
+  std::size_t cache_slots = 0;
+  std::uint64_t cache_alloc_bytes = 0;
+  int row_dim = 0;
+  std::uint64_t total_rows = 0;
+  std::uint64_t total_mmap_bytes = 0;
+
+  mutable std::mutex cache_mu;
+  mutable std::vector<std::uint64_t> cache_tags;
+  mutable std::vector<std::uint8_t> cache_rr;
+  mutable std::vector<float> cache_data;
+
+  mutable std::mutex overlay_mu;
+  std::shared_ptr<const ingine::core::PlovlSnapshot> overlay;
+
+  mutable std::atomic<std::uint64_t> lookups{0};
+  mutable std::atomic<std::uint64_t> overlay_hits{0};
+  mutable std::atomic<std::uint64_t> cache_hits{0};
+  mutable std::atomic<std::uint64_t> cache_misses{0};
+  mutable std::atomic<std::uint64_t> cache_evictions{0};
+  mutable std::atomic<std::uint64_t> lookup_ns_total{0};
+
+  void ensure_cache_allocated_locked() const {
+    if (!cache_tags.empty() || cache_slots == 0 || row_dim <= 0) return;
+    cache_tags.assign(cache_slots, ~0ULL);
+    cache_rr.assign(cache_sets, 0u);
+    cache_data.assign(cache_slots * static_cast<std::size_t>(row_dim), 0.0f);
+  }
+};
+
+DeepSeekTieredHostStore::DeepSeekTieredHostStore() = default;
+
 DeepSeekTieredHostStore::~DeepSeekTieredHostStore() { close(); }
 
 DeepSeekTieredHostStore::DeepSeekTieredHostStore(DeepSeekTieredHostStore&& other) noexcept
@@ -632,7 +673,8 @@ DeepSeekTieredHostStore::DeepSeekTieredHostStore(DeepSeekTieredHostStore&& other
       engram_mmaps_(std::move(other.engram_mmaps_)),
       page_size_bytes_(other.page_size_bytes_),
       engram_rss_upper_bound_bytes_(other.engram_rss_upper_bound_bytes_),
-      engram_smaps_scan_count_(other.engram_smaps_scan_count_) {
+      engram_smaps_scan_count_(other.engram_smaps_scan_count_),
+      engram_rt_(std::move(other.engram_rt_)) {
   other.initialized_ = false;
   other.shard_fds_.clear();
   other.engram_mmaps_.clear();
@@ -651,6 +693,7 @@ DeepSeekTieredHostStore& DeepSeekTieredHostStore::operator=(DeepSeekTieredHostSt
     page_size_bytes_ = other.page_size_bytes_;
     engram_rss_upper_bound_bytes_ = other.engram_rss_upper_bound_bytes_;
     engram_smaps_scan_count_ = other.engram_smaps_scan_count_;
+    engram_rt_ = std::move(other.engram_rt_);
     other.initialized_ = false;
     other.shard_fds_.clear();
     other.engram_mmaps_.clear();
@@ -661,6 +704,7 @@ DeepSeekTieredHostStore& DeepSeekTieredHostStore::operator=(DeepSeekTieredHostSt
 }
 
 void DeepSeekTieredHostStore::close() noexcept {
+  engram_rt_.reset();
   for (auto& e : engram_mmaps_) {
     if (e.map_addr && e.map_addr != MAP_FAILED && e.map_len > 0) {
       ::munmap(e.map_addr, e.map_len);
@@ -738,6 +782,7 @@ bool DeepSeekTieredHostStore::init(const GgufPack& pack,
     sl.hf_raw_row_bytes = disk_bytes / t.dims[1];
     sl.num_rows = static_cast<int64_t>(t.dims[1]);
     sl.row_dim = static_cast<int64_t>(t.dims[0]);
+    sl.file_data_offset = t.file_data_offset;
     sl.ggml_type = t.type;
     sl.hf_encoding = t.hf_encoding;
 
@@ -766,6 +811,7 @@ bool DeepSeekTieredHostStore::init(const GgufPack& pack,
       sl.scale_map_addr = s_addr;
       sl.scale_map_len = s_len;
       sl.scale_offset_in_map = s_delta;
+      sl.scale_file_offset = t.scale_file_offset;
       sl.scale_row_bytes = t.scale_byte_size / t.dims[1];
     }
     engram_mmaps_.push_back(sl);
@@ -787,6 +833,39 @@ bool DeepSeekTieredHostStore::init(const GgufPack& pack,
       return false;
     }
   }
+
+  auto rt = std::make_unique<EngramRuntimeState>();
+  uint64_t flat_cursor = 0ULL;
+  uint64_t mmap_bytes_total = 0ULL;
+  int head_dim = 0;
+  for (auto& sl : engram_mmaps_) {
+    if (sl.row_dim <= 0 || sl.num_rows <= 0) {
+      close();
+      return fail_msg(err, "DeepSeekTieredHostStore: invalid Engram slice dimensions");
+    }
+    if (head_dim == 0) {
+      head_dim = static_cast<int>(sl.row_dim);
+    } else if (head_dim != static_cast<int>(sl.row_dim)) {
+      close();
+      return fail_msg(err, "DeepSeekTieredHostStore: inconsistent Engram row_dim across slots");
+    }
+    sl.flat_row_base = flat_cursor;
+    flat_cursor += static_cast<uint64_t>(sl.num_rows);
+    mmap_bytes_total += sl.tensor_bytes;
+    if (sl.scale_map_addr != nullptr) {
+      mmap_bytes_total += static_cast<uint64_t>(sl.num_rows) * sl.scale_row_bytes;
+    }
+  }
+  rt->row_dim = head_dim;
+  rt->total_rows = flat_cursor;
+  rt->total_mmap_bytes = mmap_bytes_total;
+  if (head_dim > 0 && flat_cursor > 0) {
+    const auto geom = ingine::core::plovl_compute_cache_geometry(head_dim, opts.engram_cache_bytes, flat_cursor);
+    rt->cache_sets = geom.num_sets;
+    rt->cache_slots = geom.num_slots;
+    rt->cache_alloc_bytes = geom.alloc_bytes;
+  }
+  engram_rt_ = std::move(rt);
 
   initialized_ = true;
   return true;
@@ -1174,6 +1253,143 @@ bool DeepSeekTieredHostStore::fetch_routed_expert_packed(int32_t layer_idx,
   return true;
 }
 
+const DeepSeekTieredHostStore::EngramMappedSlice* DeepSeekTieredHostStore::find_engram_slice(
+    int32_t engram_slot) const noexcept {
+  for (const auto& s : engram_mmaps_) {
+    if (s.slot_index == -1 || s.slot_index == engram_slot) {
+      return &s;
+    }
+  }
+  return nullptr;
+}
+
+bool DeepSeekTieredHostStore::read_engram_base_row_f32_readonly(const EngramMappedSlice& slice,
+                                                                uint64_t local_row_idx,
+                                                                float* out_f32,
+                                                                std::string* err) const {
+  if (!out_f32 || local_row_idx >= static_cast<uint64_t>(slice.num_rows)) {
+    return fail_msg(err, "read_engram_base_row_f32_readonly: row index out of range");
+  }
+  const auto* base = static_cast<const uint8_t*>(slice.map_addr) + slice.tensor_offset_in_map;
+  const auto* sbase = slice.scale_map_addr
+                          ? (static_cast<const uint8_t*>(slice.scale_map_addr) + slice.scale_offset_in_map)
+                          : nullptr;
+  const uint64_t avail_w = (slice.map_len > slice.tensor_offset_in_map)
+                               ? (slice.map_len - slice.tensor_offset_in_map)
+                               : 0ULL;
+  const uint64_t avail_s = (slice.scale_map_addr && slice.scale_map_len > slice.scale_offset_in_map)
+                               ? (slice.scale_map_len - slice.scale_offset_in_map)
+                               : 0ULL;
+  if (slice.hf_encoding == HfTensorEncoding::RawNative) {
+    if ((local_row_idx + 1ULL) * slice.row_bytes > avail_w) {
+      return fail_msg(err, "read_engram_base_row_f32_readonly: Engram mmap row out of bounds");
+    }
+    const uint8_t* raw = base + local_row_idx * slice.row_bytes;
+    if (!dequant_ggml_row(static_cast<uint32_t>(slice.ggml_type), raw, slice.row_dim, out_f32)) {
+      return fail_msg(err, "read_engram_base_row_f32_readonly: dequant_ggml_row failed");
+    }
+    return true;
+  }
+
+  std::vector<uint8_t> packed(static_cast<size_t>(slice.row_bytes), 0U);
+  if (slice.hf_encoding == HfTensorEncoding::HfFp8Row32) {
+    if (!sbase || (local_row_idx + 1ULL) * slice.hf_raw_row_bytes > avail_w ||
+        (local_row_idx + 1ULL) * slice.scale_row_bytes > avail_s ||
+        !pack_hf_fp8_row_to_ggml(base + local_row_idx * slice.hf_raw_row_bytes,
+                                 sbase + local_row_idx * slice.scale_row_bytes,
+                                 slice.row_dim, packed.data())) {
+      return fail_msg(err, "read_engram_base_row_f32_readonly: HF FP8 row pack failed");
+    }
+  } else if (slice.hf_encoding == HfTensorEncoding::HfMxfp4) {
+    if (!sbase || (local_row_idx + 1ULL) * slice.hf_raw_row_bytes > avail_w ||
+        (local_row_idx + 1ULL) * slice.scale_row_bytes > avail_s ||
+        !pack_hf_mxfp4_row_to_ggml(base + local_row_idx * slice.hf_raw_row_bytes,
+                                   sbase + local_row_idx * slice.scale_row_bytes,
+                                   slice.row_dim, packed.data())) {
+      return fail_msg(err, "read_engram_base_row_f32_readonly: HF MXFP4 row pack failed");
+    }
+  } else {
+    return fail_msg(err, "read_engram_base_row_f32_readonly: unsupported HF Engram encoding");
+  }
+  if (!dequant_ggml_row(static_cast<uint32_t>(slice.ggml_type), packed.data(), slice.row_dim, out_f32)) {
+    return fail_msg(err, "read_engram_base_row_f32_readonly: HF dequant_ggml_row failed");
+  }
+  return true;
+}
+
+void DeepSeekTieredHostStore::prefetch_engram_rows_disk(
+    const EngramMappedSlice& slice,
+    std::span<const uint64_t> sorted_local_rows) const noexcept {
+#if defined(POSIX_FADV_WILLNEED)
+  if (sorted_local_rows.empty() || slice.shard_index >= shard_fds_.size()) return;
+  const int fd = shard_fds_[slice.shard_index];
+  if (fd < 0) return;
+  const uint64_t disk_rb =
+      (slice.hf_encoding == HfTensorEncoding::RawNative) ? slice.row_bytes : slice.hf_raw_row_bytes;
+  if (disk_rb == 0) return;
+  const uint64_t pg = (page_size_bytes_ > 0) ? page_size_bytes_ : 4096ULL;
+
+  auto issue_coalesced = [&](int target_fd, uint64_t base_off, uint64_t stride) {
+    uint64_t range_begin = 0;
+    uint64_t range_end = 0;
+    bool have_range = false;
+    for (uint64_t rid : sorted_local_rows) {
+      const uint64_t b = ((base_off + rid * stride) / pg) * pg;
+      const uint64_t e = align_up_u64(base_off + (rid + 1ULL) * stride, pg);
+      if (!have_range) {
+        range_begin = b;
+        range_end = e;
+        have_range = true;
+      } else if (b <= range_end + pg) {
+        if (e > range_end) range_end = e;
+      } else {
+        (void)::posix_fadvise(target_fd, static_cast<off_t>(range_begin),
+                              static_cast<off_t>(range_end - range_begin), POSIX_FADV_WILLNEED);
+        range_begin = b;
+        range_end = e;
+      }
+    }
+    if (have_range && range_end > range_begin) {
+      (void)::posix_fadvise(target_fd, static_cast<off_t>(range_begin),
+                            static_cast<off_t>(range_end - range_begin), POSIX_FADV_WILLNEED);
+    }
+  };
+
+  issue_coalesced(fd, slice.file_data_offset, disk_rb);
+  if (slice.scale_map_addr != nullptr && slice.scale_shard_index < shard_fds_.size() &&
+      shard_fds_[slice.scale_shard_index] >= 0 && slice.scale_row_bytes > 0) {
+    issue_coalesced(shard_fds_[slice.scale_shard_index], slice.scale_file_offset, slice.scale_row_bytes);
+  }
+#else
+  (void)slice;
+  (void)sorted_local_rows;
+#endif
+}
+
+void DeepSeekTieredHostStore::maybe_trim_engram_rss_after_touch(uint64_t touched_rows,
+                                                                uint64_t row_bytes,
+                                                                uint64_t maj_d,
+                                                                uint64_t min_d) const noexcept {
+  // Reading /proc/self/smaps walks all process PTEs (O(total resident pages)), which stalls
+  // decode when multi-hundred-GiB host weight regions are pinned. Bound RSS growth conservatively
+  // and only scan /proc/self/smaps when the upper bound crosses engram_rss_soft_cap_bytes.
+  if (plan_.options.engram_rss_soft_cap_bytes > 0 && touched_rows > 0) {
+    const uint64_t pg = (page_size_bytes_ > 0) ? page_size_bytes_ : 4096ULL;
+    const uint64_t pages_per_row = (row_bytes + pg - 1ULL) / pg + 1ULL;
+    const uint64_t row_bound = touched_rows * pages_per_row * pg;
+    const uint64_t fault_bound = (maj_d + min_d) * pg;
+    engram_rss_upper_bound_bytes_ += std::max(row_bound, fault_bound);
+    if (engram_rss_upper_bound_bytes_ > plan_.options.engram_rss_soft_cap_bytes) {
+      const uint64_t exact_rss = engram_mmap_rss_bytes();
+      if (exact_rss > plan_.options.engram_rss_soft_cap_bytes) {
+        advise_engram_dontneed();
+      } else {
+        engram_rss_upper_bound_bytes_ = exact_rss;
+      }
+    }
+  }
+}
+
 bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
                                                      std::span<const int64_t> global_row_ids,
                                                      std::vector<uint8_t>* out_raw,
@@ -1185,13 +1401,7 @@ bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
   if (!initialized_) return fail_msg(err, "gather_engram_rows_raw: not initialized");
   if (!out_raw) return fail_msg(err, "gather_engram_rows_raw: null output");
 
-  const EngramMappedSlice* slice = nullptr;
-  for (const auto& s : engram_mmaps_) {
-    if (s.slot_index == -1 || s.slot_index == engram_slot) {
-      slice = &s;
-      break;
-    }
-  }
+  const EngramMappedSlice* slice = find_engram_slice(engram_slot);
   if (!slice) {
     return fail_msg(err, "gather_engram_rows_raw: no mapped slice for slot " + std::to_string(engram_slot));
   }
@@ -1256,25 +1466,598 @@ bool DeepSeekTieredHostStore::gather_engram_rows_raw(int32_t engram_slot,
   if (out_major_faults_delta) *out_major_faults_delta = maj_d;
   if (out_minor_faults_delta) *out_minor_faults_delta = min_d;
 
-  // Reading /proc/self/smaps walks all process PTEs (O(total resident pages)), which stalls
-  // decode when multi-hundred-GiB host weight regions are pinned. Bound RSS growth conservatively
-  // and only scan /proc/self/smaps when the upper bound crosses engram_rss_soft_cap_bytes.
-  if (plan_.options.engram_rss_soft_cap_bytes > 0 && touched_rows > 0) {
-    const uint64_t pg = (page_size_bytes_ > 0) ? page_size_bytes_ : 4096ULL;
-    const uint64_t pages_per_row = (slice->row_bytes + pg - 1ULL) / pg + 1ULL;
-    const uint64_t row_bound = touched_rows * pages_per_row * pg;
-    const uint64_t fault_bound = (maj_d + min_d) * pg;
-    engram_rss_upper_bound_bytes_ += std::max(row_bound, fault_bound);
-    if (engram_rss_upper_bound_bytes_ > plan_.options.engram_rss_soft_cap_bytes) {
-      const uint64_t exact_rss = engram_mmap_rss_bytes();
-      if (exact_rss > plan_.options.engram_rss_soft_cap_bytes) {
-        advise_engram_dontneed();
-      } else {
-        engram_rss_upper_bound_bytes_ = exact_rss;
+  maybe_trim_engram_rss_after_touch(touched_rows, slice->row_bytes, maj_d, min_d);
+  return true;
+}
+
+bool DeepSeekTieredHostStore::gather_engram_rows_f32(int32_t engram_slot,
+                                                     std::span<const int64_t> global_row_ids,
+                                                     std::vector<float>* out_f32,
+                                                     uint64_t* out_major_faults_delta,
+                                                     uint64_t* out_minor_faults_delta,
+                                                     std::string* err) const {
+  if (!initialized_ || !engram_rt_) return fail_msg(err, "gather_engram_rows_f32: not initialized");
+  if (!out_f32) return fail_msg(err, "gather_engram_rows_f32: null output");
+
+  const EngramMappedSlice* slice = find_engram_slice(engram_slot);
+  if (!slice) {
+    return fail_msg(err, "gather_engram_rows_f32: no mapped slice for slot " + std::to_string(engram_slot));
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  struct rusage ru0 {}, ru1 {};
+  (void)::getrusage(RUSAGE_SELF, &ru0);
+
+  const size_t row_d = static_cast<size_t>(slice->row_dim);
+  out_f32->assign(global_row_ids.size() * row_d, 0.0f);
+
+  std::shared_ptr<const ingine::core::PlovlSnapshot> active_overlay;
+  {
+    std::lock_guard<std::mutex> ov_lk(engram_rt_->overlay_mu);
+    active_overlay = engram_rt_->overlay;
+  }
+
+  struct MissRef {
+    uint64_t local_row = 0;
+    uint64_t flat_row = 0;
+    size_t dst_float_off = 0;
+  };
+  std::vector<MissRef> misses;
+  misses.reserve(global_row_ids.size());
+
+  uint64_t batch_lookups = 0;
+  uint64_t batch_overlay_hits = 0;
+  uint64_t batch_cache_hits = 0;
+  uint64_t batch_cache_misses = 0;
+  uint64_t batch_cache_evictions = 0;
+
+  {
+    std::lock_guard<std::mutex> cache_lk(engram_rt_->cache_mu);
+    engram_rt_->ensure_cache_allocated_locked();
+    const bool have_cache = (!engram_rt_->cache_tags.empty() && engram_rt_->cache_sets > 0);
+    for (size_t i = 0; i < global_row_ids.size(); ++i) {
+      const int64_t rid = global_row_ids[i];
+      if (rid < 0) continue;
+      if (rid >= slice->num_rows) {
+        return fail_msg(err, "gather_engram_rows_f32: row id " + std::to_string(rid) +
+                                 " >= num_rows " + std::to_string(slice->num_rows));
+      }
+      ++batch_lookups;
+      const uint64_t local_row = static_cast<uint64_t>(rid);
+      const uint64_t flat_row = slice->flat_row_base + local_row;
+      const size_t dst_off = i * row_d;
+
+      // 1. Live PLOVL01 overlay always wins without touching or contaminating base LRU.
+      if (active_overlay) {
+        const auto ov_it = active_overlay->rows.find(flat_row);
+        if (ov_it != active_overlay->rows.end()) {
+          std::memcpy(out_f32->data() + dst_off, ov_it->second.data(), row_d * sizeof(float));
+          ++batch_overlay_hits;
+          continue;
+        }
+      }
+
+      // 2. 4-way set-associative decoded-F32 host LRU lookup.
+      if (have_cache) {
+        const size_t set_idx = ingine::core::plovl_cache_set_index(flat_row, engram_rt_->cache_sets);
+        const size_t base_slot = set_idx * EngramRuntimeState::kCacheWays;
+        size_t hit_slot = engram_rt_->cache_slots;
+        for (size_t w = 0; w < EngramRuntimeState::kCacheWays; ++w) {
+          if (engram_rt_->cache_tags[base_slot + w] == flat_row) {
+            hit_slot = base_slot + w;
+            break;
+          }
+        }
+        if (hit_slot < engram_rt_->cache_slots) {
+          std::memcpy(out_f32->data() + dst_off,
+                      engram_rt_->cache_data.data() + hit_slot * row_d,
+                      row_d * sizeof(float));
+          ++batch_cache_hits;
+          continue;
+        }
+      }
+
+      ++batch_cache_misses;
+      misses.push_back(MissRef{local_row, flat_row, dst_off});
+    }
+  }
+
+  uint64_t touched_base_rows = 0;
+  if (!misses.empty()) {
+    std::sort(misses.begin(), misses.end(), [](const MissRef& a, const MissRef& b) {
+      if (a.local_row != b.local_row) return a.local_row < b.local_row;
+      return a.dst_float_off < b.dst_float_off;
+    });
+
+    struct UniqueMiss {
+      uint64_t local_row = 0;
+      uint64_t flat_row = 0;
+      size_t first_idx = 0;
+      size_t count = 0;
+    };
+    std::vector<UniqueMiss> uniq;
+    uniq.reserve(misses.size());
+    for (size_t i = 0; i < misses.size();) {
+      size_t j = i + 1;
+      while (j < misses.size() && misses[j].local_row == misses[i].local_row) ++j;
+      uniq.push_back(UniqueMiss{misses[i].local_row, misses[i].flat_row, i, j - i});
+      i = j;
+    }
+    touched_base_rows = static_cast<uint64_t>(uniq.size());
+
+    if (uniq.size() >= 2u) {
+      std::vector<uint64_t> sorted_local;
+      sorted_local.reserve(uniq.size());
+      for (const auto& u : uniq) sorted_local.push_back(u.local_row);
+      prefetch_engram_rows_disk(*slice, sorted_local);
+    }
+
+    auto decode_range = [&](size_t u_begin, size_t u_end, std::string* local_err) -> bool {
+      for (size_t ui = u_begin; ui < u_end; ++ui) {
+        const auto& u = uniq[ui];
+        float* dst0 = out_f32->data() + misses[u.first_idx].dst_float_off;
+        if (!read_engram_base_row_f32_readonly(*slice, u.local_row, dst0, local_err)) {
+          return false;
+        }
+        for (size_t k = 1; k < u.count; ++k) {
+          std::memcpy(out_f32->data() + misses[u.first_idx + k].dst_float_off, dst0, row_d * sizeof(float));
+        }
+      }
+      return true;
+    };
+
+    if (uniq.size() >= 16u) {
+      const size_t n_threads = std::min<size_t>(8u, uniq.size());
+      std::vector<std::thread> workers;
+      workers.reserve(n_threads);
+      std::vector<std::string> errs(n_threads);
+      std::vector<uint8_t> oks(n_threads, 1U);
+      for (size_t ti = 0; ti < n_threads; ++ti) {
+        const size_t ub = (uniq.size() * ti) / n_threads;
+        const size_t ue = (uniq.size() * (ti + 1u)) / n_threads;
+        workers.emplace_back([&, ti, ub, ue]() {
+          if (!decode_range(ub, ue, &errs[ti])) {
+            oks[ti] = 0U;
+          }
+        });
+      }
+      for (auto& w : workers) w.join();
+      for (size_t ti = 0; ti < n_threads; ++ti) {
+        if (oks[ti] == 0U) {
+          return fail_msg(err, errs[ti].empty() ? "gather_engram_rows_f32: parallel decode failed" : errs[ti]);
+        }
+      }
+    } else {
+      if (!decode_range(0, uniq.size(), err)) return false;
+    }
+
+    // Insert unique base-decoded rows into the 4-way LRU cache (never caches overlay rows).
+    {
+      std::lock_guard<std::mutex> cache_lk(engram_rt_->cache_mu);
+      if (!engram_rt_->cache_tags.empty() && engram_rt_->cache_sets > 0) {
+        for (const auto& u : uniq) {
+          const size_t set_idx = ingine::core::plovl_cache_set_index(u.flat_row, engram_rt_->cache_sets);
+          const size_t base_slot = set_idx * EngramRuntimeState::kCacheWays;
+          size_t dst_slot = engram_rt_->cache_slots;
+          for (size_t w = 0; w < EngramRuntimeState::kCacheWays; ++w) {
+            const uint64_t tag = engram_rt_->cache_tags[base_slot + w];
+            if (tag == u.flat_row || tag == ~0ULL) {
+              dst_slot = base_slot + w;
+              break;
+            }
+          }
+          if (dst_slot == engram_rt_->cache_slots) {
+            const size_t way = static_cast<size_t>(engram_rt_->cache_rr[set_idx] & 3u);
+            engram_rt_->cache_rr[set_idx] = static_cast<uint8_t>((way + 1u) & 3u);
+            dst_slot = base_slot + way;
+            if (engram_rt_->cache_tags[dst_slot] != ~0ULL) {
+              ++batch_cache_evictions;
+            }
+          }
+          engram_rt_->cache_tags[dst_slot] = u.flat_row;
+          std::memcpy(engram_rt_->cache_data.data() + dst_slot * row_d,
+                      out_f32->data() + misses[u.first_idx].dst_float_off,
+                      row_d * sizeof(float));
+        }
       }
     }
   }
+
+  const auto elapsed_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+  if (batch_lookups > 0) engram_rt_->lookups.fetch_add(batch_lookups, std::memory_order_relaxed);
+  if (batch_overlay_hits > 0) engram_rt_->overlay_hits.fetch_add(batch_overlay_hits, std::memory_order_relaxed);
+  if (batch_cache_hits > 0) engram_rt_->cache_hits.fetch_add(batch_cache_hits, std::memory_order_relaxed);
+  if (batch_cache_misses > 0) engram_rt_->cache_misses.fetch_add(batch_cache_misses, std::memory_order_relaxed);
+  if (batch_cache_evictions > 0) {
+    engram_rt_->cache_evictions.fetch_add(batch_cache_evictions, std::memory_order_relaxed);
+  }
+  if (elapsed_ns > 0) {
+    engram_rt_->lookup_ns_total.fetch_add(static_cast<uint64_t>(elapsed_ns), std::memory_order_relaxed);
+  }
+
+  (void)::getrusage(RUSAGE_SELF, &ru1);
+  const uint64_t maj_d =
+      (ru1.ru_majflt >= ru0.ru_majflt) ? static_cast<uint64_t>(ru1.ru_majflt - ru0.ru_majflt) : 0ULL;
+  const uint64_t min_d =
+      (ru1.ru_minflt >= ru0.ru_minflt) ? static_cast<uint64_t>(ru1.ru_minflt - ru0.ru_minflt) : 0ULL;
+  if (out_major_faults_delta) *out_major_faults_delta = maj_d;
+  if (out_minor_faults_delta) *out_minor_faults_delta = min_d;
+
+  maybe_trim_engram_rss_after_touch(touched_base_rows, slice->row_bytes, maj_d, min_d);
   return true;
+}
+
+bool DeepSeekTieredHostStore::has_engram_table() const noexcept {
+  return initialized_ && engram_rt_ != nullptr && !engram_mmaps_.empty() && engram_rt_->row_dim > 0 &&
+         engram_rt_->total_rows > 0;
+}
+
+uint64_t DeepSeekTieredHostStore::engram_total_rows() const noexcept {
+  return (initialized_ && engram_rt_) ? engram_rt_->total_rows : 0ULL;
+}
+
+int DeepSeekTieredHostStore::engram_head_dim() const noexcept {
+  return (initialized_ && engram_rt_) ? engram_rt_->row_dim : 0;
+}
+
+int DeepSeekTieredHostStore::engram_table_layers() const noexcept {
+  return initialized_ ? static_cast<int>(engram_mmaps_.size()) : 0;
+}
+
+uint64_t DeepSeekTieredHostStore::engram_slot_row_base(int32_t engram_slot) const noexcept {
+  const EngramMappedSlice* sl = find_engram_slice(engram_slot);
+  return sl ? sl->flat_row_base : 0ULL;
+}
+
+ingine::model::PleOverlayStatus DeepSeekTieredHostStore::engram_overlay_status(
+    uint64_t prefix_cache_invalidations) const {
+  ingine::model::PleOverlayStatus st{};
+  if (!has_engram_table()) return st;
+  st.supported = true;
+  st.base_ple_edits = 0;
+  st.overlay_hits = engram_rt_->overlay_hits.load(std::memory_order_relaxed);
+  st.ple_cache_hits = engram_rt_->cache_hits.load(std::memory_order_relaxed);
+  st.ple_cache_misses = engram_rt_->cache_misses.load(std::memory_order_relaxed);
+  st.ple_cache_evictions = engram_rt_->cache_evictions.load(std::memory_order_relaxed);
+  st.ple_cache_bytes = engram_rt_->cache_alloc_bytes;
+  st.ple_cache_slots = static_cast<std::uint64_t>(engram_rt_->cache_slots);
+  st.ple_mmap_bytes = engram_rt_->total_mmap_bytes;
+  st.ple_table_rows = engram_rt_->total_rows;
+  st.ple_head_dim = engram_rt_->row_dim;
+  st.ple_n_heads =
+      std::max(0, pack_.config.engram_max_ngram_size - 1) * std::max(0, pack_.config.engram_n_heads);
+  st.prefix_cache_invalidations = prefix_cache_invalidations;
+
+  std::lock_guard<std::mutex> ov_lk(engram_rt_->overlay_mu);
+  if (engram_rt_->overlay && !engram_rt_->overlay->rows.empty()) {
+    st.active = true;
+    st.entry_count = static_cast<std::uint64_t>(engram_rt_->overlay->rows.size());
+    st.overlay_bytes = engram_rt_->overlay->overlay_bytes;
+    st.serialized_bytes = engram_rt_->overlay->serialized_bytes;
+  }
+  return st;
+}
+
+ingine::ngram::NGramCapabilities DeepSeekTieredHostStore::engram_ngram_capabilities() const {
+  ingine::ngram::NGramCapabilities caps{};
+  const bool have_tbl = has_engram_table();
+  caps.has_native_engram_table = have_tbl;
+  caps.supports_plovl01_overlay = have_tbl;
+  caps.supports_external_ngram_draft = false;
+  caps.supports_verified_ledger = true;
+  caps.supports_token_logprobs = true;
+  if (have_tbl) {
+    caps.native_max_ngram_size = pack_.config.engram_max_ngram_size;
+    caps.native_head_dim = engram_rt_->row_dim;
+    caps.native_table_layers = static_cast<int>(engram_mmaps_.size());
+    caps.native_table_rows = engram_rt_->total_rows;
+  }
+  return caps;
+}
+
+ingine::ngram::NGramTelemetry DeepSeekTieredHostStore::engram_ngram_telemetry(
+    ingine::ngram::PolicyMode effective_policy,
+    bool human_override) const {
+  ingine::ngram::NGramTelemetry tel{};
+  tel.effective_policy = effective_policy;
+  tel.human_override = human_override;
+  tel.base_table_edits = 0;
+  if (!has_engram_table()) {
+    tel.active_kind = ingine::ngram::NGramBackendKind::Off;
+    return tel;
+  }
+  tel.active_kind = (effective_policy == ingine::ngram::PolicyMode::ForceOff)
+                        ? ingine::ngram::NGramBackendKind::Off
+                        : ingine::ngram::NGramBackendKind::NativeEngram;
+  tel.native_lookups = engram_rt_->lookups.load(std::memory_order_relaxed);
+  tel.native_cache_hits = engram_rt_->cache_hits.load(std::memory_order_relaxed);
+  tel.native_cache_misses = engram_rt_->cache_misses.load(std::memory_order_relaxed);
+  tel.native_cache_evictions = engram_rt_->cache_evictions.load(std::memory_order_relaxed);
+  tel.overlay_hits = engram_rt_->overlay_hits.load(std::memory_order_relaxed);
+  tel.native_lookup_ms_total =
+      static_cast<double>(engram_rt_->lookup_ns_total.load(std::memory_order_relaxed)) / 1e6;
+  std::lock_guard<std::mutex> ov_lk(engram_rt_->overlay_mu);
+  if (engram_rt_->overlay) {
+    tel.overlay_entries = static_cast<std::uint64_t>(engram_rt_->overlay->rows.size());
+  }
+  return tel;
+}
+
+ingine::model::PleOverlayStatus DeepSeekTieredHostStore::install_engram_overlay_binary(
+    std::span<const std::uint8_t> bytes) {
+  if (!has_engram_table()) {
+    throw std::invalid_argument("ple_overlay: DeepSeek store has no mapped Engram table");
+  }
+  auto snap = ingine::core::plovl_parse_binary(bytes, static_cast<std::size_t>(engram_rt_->row_dim),
+                                               engram_rt_->total_rows);
+  {
+    std::lock_guard<std::mutex> ov_lk(engram_rt_->overlay_mu);
+    engram_rt_->overlay = std::move(snap);
+  }
+  return engram_overlay_status();
+}
+
+ingine::model::PleOverlayStatus DeepSeekTieredHostStore::install_engram_overlay_json(std::string_view json_body) {
+  if (!has_engram_table()) {
+    throw std::invalid_argument("ple_overlay: DeepSeek store has no mapped Engram table");
+  }
+  if (json_body.empty() || json_body.size() > ingine::core::kMaxPlovlBytes) {
+    throw std::invalid_argument("ple_overlay: JSON body must be non-empty and <= 64 MiB");
+  }
+  const std::size_t head_d = static_cast<std::size_t>(engram_rt_->row_dim);
+  const std::uint64_t total_rows = engram_rt_->total_rows;
+  const auto& cfg = pack_.config;
+
+  const nlohmann::json j = nlohmann::json::parse(json_body);
+  if (!j.is_object()) {
+    throw std::invalid_argument("ple_overlay: request body must be a JSON object");
+  }
+  if (j.contains("path")) {
+    throw std::invalid_argument(
+        "ple_overlay: 'path' is forbidden; use startup --ple-overlay or POST application/octet-stream");
+  }
+  if (j.contains("save_path")) {
+    throw std::invalid_argument("ple_overlay: 'save_path' is forbidden; use GET /v1/ple-overlay/export");
+  }
+  const bool has_rows = j.contains("rows") && !j["rows"].is_null();
+  const bool has_edits = j.contains("edits") && !j["edits"].is_null();
+  if (!has_rows && !has_edits) {
+    throw std::invalid_argument("ple_overlay: specify at least one of 'rows' or 'edits'");
+  }
+
+  auto snap = std::make_shared<ingine::core::PlovlSnapshot>();
+  if (has_rows) {
+    ingine::core::plovl_parse_json_rows(j["rows"], head_d, total_rows, snap->rows);
+  }
+
+  if (has_edits) {
+    if (!j["edits"].is_array()) {
+      throw std::invalid_argument("ple_overlay: 'edits' must be a JSON array");
+    }
+    EngramHashSession hash_proto;
+    std::string herr;
+    if (!hash_proto.init_from_config(cfg, &herr)) {
+      throw std::invalid_argument("ple_overlay: EngramHashSession init failed: " + herr);
+    }
+    const int n_slots = hash_proto.num_layers();
+    const int cols_per_layer = hash_proto.cols_per_layer();
+    const int per_gram = cfg.engram_n_heads;
+    const int max_n = cfg.engram_max_ngram_size;
+
+    auto parse_tok_vec = [&](const nlohmann::json& obj, const char* key) -> std::vector<std::int32_t> {
+      if (!obj.contains(key) || !obj[key].is_array()) {
+        throw std::invalid_argument(std::string("ple_overlay: edit missing integer array '") + key + "'");
+      }
+      const auto& arr = obj[key];
+      if (arr.size() < 2u || arr.size() > 256u) {
+        throw std::invalid_argument(std::string("ple_overlay: '") + key + "' length must be in [2, 256]");
+      }
+      std::vector<std::int32_t> toks;
+      toks.reserve(arr.size());
+      for (const auto& el : arr) {
+        if (!el.is_number_integer()) {
+          throw std::invalid_argument(std::string("ple_overlay: '") + key + "' elements must be integers");
+        }
+        const std::int64_t tid = el.get<std::int64_t>();
+        if (tid < 0 || tid >= static_cast<std::int64_t>(cfg.vocab_size)) {
+          throw std::out_of_range(std::string("ple_overlay: token id out of vocab range in '") + key + "'");
+        }
+        toks.push_back(static_cast<std::int32_t>(tid));
+      }
+      return toks;
+    };
+
+    auto hash_final_token = [&](const std::vector<std::int32_t>& toks) -> std::vector<int64_t> {
+      EngramHashSession sess = hash_proto;
+      sess.reset();
+      std::vector<int64_t> all_hashes;
+      std::string step_err;
+      if (!sess.step(toks.data(), nullptr, toks.size(), &all_hashes, &step_err)) {
+        throw std::invalid_argument("ple_overlay: Engram hash step failed: " + step_err);
+      }
+      const size_t stride = static_cast<size_t>(n_slots) * static_cast<size_t>(cols_per_layer);
+      const size_t last_off = (toks.size() - 1u) * stride;
+      return std::vector<int64_t>(all_hashes.begin() + static_cast<std::ptrdiff_t>(last_off),
+                                  all_hashes.begin() + static_cast<std::ptrdiff_t>(last_off + stride));
+    };
+
+    for (const auto& ed : j["edits"]) {
+      if (!ed.is_object()) {
+        throw std::invalid_argument("ple_overlay: each entry in 'edits' must be a JSON object");
+      }
+      const std::vector<std::int32_t> tgt_toks = parse_tok_vec(ed, "target_tokens");
+      const std::vector<std::int32_t> dnr_toks = parse_tok_vec(ed, "donor_tokens");
+      double scale = 1.0;
+      if (ed.contains("scale") && !ed["scale"].is_null()) {
+        if (!ed["scale"].is_number()) {
+          throw std::invalid_argument("ple_overlay: edit 'scale' must be a finite number");
+        }
+        scale = ed["scale"].get<double>();
+        if (!std::isfinite(scale) || std::abs(scale) > 100.0) {
+          throw std::invalid_argument("ple_overlay: edit 'scale' must be finite with |scale| <= 100");
+        }
+      }
+
+      const std::size_t min_len = std::min(tgt_toks.size(), dnr_toks.size());
+      int h_begin = 0;
+      int h_end = cols_per_layer;
+      if (ed.contains("heads") && !ed["heads"].is_null()) {
+        if (!ed["heads"].is_string()) {
+          throw std::invalid_argument("ple_overlay: edit 'heads' must be 'all', 'bigram', 'trigram', or '4gram'");
+        }
+        const std::string heads_mode = ed["heads"].get<std::string>();
+        if (heads_mode == "bigram") {
+          h_begin = 0;
+          h_end = std::min(per_gram, cols_per_layer);
+        } else if (heads_mode == "trigram") {
+          if (max_n < 3 || min_len < 3u) {
+            throw std::invalid_argument(
+                "ple_overlay: heads='trigram' requires engram_max_ngram_size >= 3 and >= 3 tokens");
+          }
+          h_begin = per_gram;
+          h_end = std::min(2 * per_gram, cols_per_layer);
+        } else if (heads_mode == "4gram") {
+          if (max_n < 4 || min_len < 4u) {
+            throw std::invalid_argument(
+                "ple_overlay: heads='4gram' requires engram_max_ngram_size >= 4 and >= 4 tokens");
+          }
+          h_begin = 2 * per_gram;
+          h_end = std::min(3 * per_gram, cols_per_layer);
+        } else if (heads_mode == "all") {
+          if (static_cast<int>(min_len) < max_n) {
+            throw std::invalid_argument("ple_overlay: heads='all' requires at least engram_max_ngram_size (" +
+                                        std::to_string(max_n) + ") tokens in target/donor");
+          }
+          h_begin = 0;
+          h_end = cols_per_layer;
+        } else {
+          throw std::invalid_argument("ple_overlay: unknown heads mode '" + heads_mode +
+                                      "' (expected 'all', 'bigram', 'trigram', or '4gram')");
+        }
+      } else {
+        const int active_orders = std::min(max_n - 1, static_cast<int>(min_len) - 1);
+        h_begin = 0;
+        h_end = std::min(active_orders * per_gram, cols_per_layer);
+      }
+
+      std::vector<int> target_slots;
+      if (ed.contains("layer_slot") && !ed["layer_slot"].is_null()) {
+        if (!ed["layer_slot"].is_number_integer()) {
+          throw std::invalid_argument("ple_overlay: edit 'layer_slot' must be an integer");
+        }
+        const int s = ed["layer_slot"].get<int>();
+        if (s < 0 || s >= n_slots) {
+          throw std::out_of_range("ple_overlay: edit 'layer_slot' out of range");
+        }
+        target_slots.push_back(s);
+      } else if (ed.contains("layer_slots") && !ed["layer_slots"].is_null()) {
+        if (!ed["layer_slots"].is_array() || ed["layer_slots"].empty()) {
+          throw std::invalid_argument("ple_overlay: edit 'layer_slots' must be a non-empty integer array");
+        }
+        for (const auto& el : ed["layer_slots"]) {
+          if (!el.is_number_integer()) {
+            throw std::invalid_argument("ple_overlay: edit 'layer_slots' entries must be integers");
+          }
+          const int s = el.get<int>();
+          if (s < 0 || s >= n_slots) {
+            throw std::out_of_range("ple_overlay: edit 'layer_slots' entry out of range");
+          }
+          target_slots.push_back(s);
+        }
+      } else {
+        target_slots.reserve(static_cast<size_t>(n_slots));
+        for (int s = 0; s < n_slots; ++s) target_slots.push_back(s);
+      }
+
+      const std::vector<int64_t> tgt_hashes = hash_final_token(tgt_toks);
+      const std::vector<int64_t> dnr_hashes = hash_final_token(dnr_toks);
+      const float sf = static_cast<float>(scale);
+
+      for (int slot : target_slots) {
+        const EngramMappedSlice* sl = find_engram_slice(slot);
+        if (!sl) {
+          throw std::invalid_argument("ple_overlay: missing Engram slice for slot " + std::to_string(slot));
+        }
+        for (int c = h_begin; c < h_end; ++c) {
+          const size_t idx = static_cast<size_t>(slot) * static_cast<size_t>(cols_per_layer) + static_cast<size_t>(c);
+          const int64_t tr = tgt_hashes[idx];
+          const int64_t dr = dnr_hashes[idx];
+          if (tr < 0 || tr >= sl->num_rows || dr < 0 || dr >= sl->num_rows) {
+            throw std::out_of_range("ple_overlay: hashed Engram row index out of base table range");
+          }
+          std::vector<float> vec(head_d, 0.0f);
+          std::string rerr;
+          if (!read_engram_base_row_f32_readonly(*sl, static_cast<uint64_t>(dr), vec.data(), &rerr)) {
+            throw std::runtime_error("ple_overlay: failed to read base donor Engram row: " + rerr);
+          }
+          for (float& v : vec) {
+            v *= sf;
+            if (!std::isfinite(v)) {
+              throw std::invalid_argument("ple_overlay: scaled donor row produced non-finite float");
+            }
+          }
+          const uint64_t target_flat_row = sl->flat_row_base + static_cast<uint64_t>(tr);
+          snap->rows[target_flat_row] = std::move(vec);
+          if (snap->rows.size() * head_d * sizeof(float) > ingine::core::kMaxPlovlBytes) {
+            throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
+          }
+        }
+      }
+    }
+  }
+
+  if (snap->rows.empty()) {
+    throw std::invalid_argument("ple_overlay: overlay produced 0 rows (use DELETE /v1/ple-overlay to clear)");
+  }
+  snap->overlay_bytes =
+      static_cast<std::uint64_t>(snap->rows.size()) * static_cast<std::uint64_t>(head_d) * sizeof(float);
+  if (snap->overlay_bytes > ingine::core::kMaxPlovlBytes) {
+    throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
+  }
+  snap->serialized_bytes = ingine::core::plovl_canonical_binary_bytes(snap->rows.size(), head_d);
+
+  {
+    std::lock_guard<std::mutex> ov_lk(engram_rt_->overlay_mu);
+    engram_rt_->overlay = std::move(snap);
+  }
+  return engram_overlay_status();
+}
+
+ingine::model::PleOverlayStatus DeepSeekTieredHostStore::load_engram_overlay_file(
+    const std::filesystem::path& path) {
+  const std::vector<std::uint8_t> bytes = ingine::core::plovl_read_file_readonly(path);
+  if (ingine::core::plovl_has_binary_magic(bytes)) {
+    return install_engram_overlay_binary(bytes);
+  }
+  const std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+  return install_engram_overlay_json(sv);
+}
+
+std::optional<std::vector<std::uint8_t>> DeepSeekTieredHostStore::export_engram_overlay_binary() const {
+  if (!has_engram_table()) {
+    throw std::invalid_argument("ple_overlay: DeepSeek store has no mapped Engram table");
+  }
+  std::shared_ptr<const ingine::core::PlovlSnapshot> snap;
+  {
+    std::lock_guard<std::mutex> ov_lk(engram_rt_->overlay_mu);
+    snap = engram_rt_->overlay;
+  }
+  if (!snap || snap->rows.empty()) {
+    return std::nullopt;
+  }
+  return ingine::core::plovl_serialize_binary(snap->rows, static_cast<std::size_t>(engram_rt_->row_dim));
+}
+
+ingine::model::PleOverlayStatus DeepSeekTieredHostStore::clear_engram_overlay() {
+  if (!has_engram_table()) {
+    throw std::invalid_argument("ple_overlay: DeepSeek store has no mapped Engram table");
+  }
+  {
+    std::lock_guard<std::mutex> ov_lk(engram_rt_->overlay_mu);
+    engram_rt_->overlay.reset();
+  }
+  return engram_overlay_status();
 }
 
 void DeepSeekTieredHostStore::advise_engram_dontneed() const noexcept {

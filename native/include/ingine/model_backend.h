@@ -145,6 +145,7 @@ struct BackendCapabilities {
   bool supports_ablation = false;
   bool supports_logit_capture = false;
   bool supports_mtp = false;
+  bool supports_ple_overlay = false;
   std::vector<std::string> supported_gears;
   std::vector<std::string> supported_kv_cache_modes;
   std::vector<std::string> supported_quant_layouts;

@@ -103,6 +103,9 @@ struct Qwen4ExpGpuLoadOptions {
   std::uint64_t ple_cache_bytes = 0;
   // Optional startup Room-B PLE overlay file (.pleovl binary or .json).
   std::filesystem::path ple_overlay_path;
+  // Unified N-Gram acceleration / memory policy (Auto | ForceOn | ForceOff) and explicit kind override.
+  ingine::ngram::PolicyMode ngram_policy = ingine::ngram::PolicyMode::Auto;
+  std::optional<ingine::ngram::NGramBackendKind> ngram_kind;
   // Optional Qwen 4 loop overrides (-1 / 0 = preserve model checkpoint config, which defaults 0, 0, 1 on QNF).
   int loop_start_layer = -1;
   int loop_end_layer = -1;
@@ -227,6 +230,8 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   [[nodiscard]] std::uint64_t ple_cache_bytes() const noexcept;
   [[nodiscard]] bool supports_ple_overlay() const override;
   [[nodiscard]] ingine::model::PleOverlayStatus ple_overlay_status() const override;
+  [[nodiscard]] ingine::ngram::NGramCapabilities ngram_capabilities() const override;
+  [[nodiscard]] ingine::ngram::NGramTelemetry ngram_telemetry() const override;
   ingine::model::PleOverlayStatus install_ple_overlay_json(std::string_view json_body) override;
   ingine::model::PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> bytes) override;
   [[nodiscard]] std::optional<std::vector<std::uint8_t>> export_ple_overlay_binary() const override;

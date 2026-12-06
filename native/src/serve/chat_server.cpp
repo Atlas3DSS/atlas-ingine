@@ -235,6 +235,44 @@ Json ple_overlay_status_json(const model::PleOverlayStatus& st) {
               {"prefix_cache_invalidations", st.prefix_cache_invalidations}};
 }
 
+Json ngram_capabilities_json(const ngram::NGramCapabilities& caps) {
+  return Json{{"has_native_engram_table", caps.has_native_engram_table},
+              {"supports_plovl01_overlay", caps.supports_plovl01_overlay},
+              {"supports_external_ngram_draft", caps.supports_external_ngram_draft},
+              {"supports_verified_ledger", caps.supports_verified_ledger},
+              {"supports_token_logprobs", caps.supports_token_logprobs},
+              {"native_max_ngram_size", caps.native_max_ngram_size},
+              {"native_head_dim", caps.native_head_dim},
+              {"native_table_layers", caps.native_table_layers},
+              {"native_table_rows", caps.native_table_rows}};
+}
+
+Json ngram_telemetry_json(const ngram::NGramTelemetry& tel) {
+  const double avg_lookup_ms =
+      tel.native_lookups > 0 ? (tel.native_lookup_ms_total / static_cast<double>(tel.native_lookups)) : 0.0;
+  return Json{{"active_kind", ngram::to_string(tel.active_kind)},
+              {"effective_policy", ngram::to_string(tel.effective_policy)},
+              {"human_override", tel.human_override},
+              {"native_lookups", tel.native_lookups},
+              {"native_cache_hits", tel.native_cache_hits},
+              {"native_cache_misses", tel.native_cache_misses},
+              {"native_cache_evictions", tel.native_cache_evictions},
+              {"overlay_hits", tel.overlay_hits},
+              {"overlay_entries", tel.overlay_entries},
+              {"base_table_edits", tel.base_table_edits},
+              {"native_lookup_ms_total", tel.native_lookup_ms_total},
+              {"engram_ms", avg_lookup_ms},
+              {"draft_queries", tel.draft_queries},
+              {"draft_hits", tel.draft_hits},
+              {"draft_proposed_tokens", tel.draft_proposed_tokens},
+              {"draft_accepted_tokens", tel.draft_accepted_tokens},
+              {"draft_auto_cooloff_steps", tel.draft_auto_cooloff_steps},
+              {"ledger_exact_hits", tel.ledger_exact_hits},
+              {"ledger_ngram_hits", tel.ledger_ngram_hits},
+              {"ledger_misses", tel.ledger_misses},
+              {"ledger_quarantine_blocks", tel.ledger_quarantine_blocks}};
+}
+
 void set_qsa_widen_headers(httplib::Response& res, const QsaWidenAuditTrace& tr) {
   res.set_header("X-Ingine-Qsa-Widen-Attempts", std::to_string(tr.attempts));
   res.set_header("X-Ingine-Qsa-Widen-Fires", std::to_string(tr.widen_fires));
@@ -461,6 +499,7 @@ Json ChatServer::model_card() const {
             {"supports_embeddings", supports_embeddings_},
             {"supports_qsa_widen", supports_qsa_widen_},
             {"supports_ple_overlay", supports_ple_overlay_},
+            {"ngram_capabilities", ngram_capabilities_json(generator_.ngram_capabilities())},
             {"embedding_dim", embedding_dim_},
             {"num_tap_layers", num_tap_layers_},
             {"platos_key_loaded", has_platos_key_},
@@ -580,6 +619,12 @@ Json ChatServer::live_stats() {
   const QsaDecodeStats qs = generator_.qsa_decode_stats();
   if (qs.enabled) out["qsa_stats"] = qsa_decode_stats_json(qs);
   if (supports_ple_overlay_) out["ple_overlay"] = ple_overlay_status_json(generator_.ple_overlay_status());
+  const ngram::NGramCapabilities ng_caps = generator_.ngram_capabilities();
+  const ngram::NGramTelemetry ng_tel = generator_.ngram_telemetry();
+  if (supports_ple_overlay_ || ng_caps.has_native_engram_table ||
+      ng_tel.active_kind != ngram::NGramBackendKind::Off || ng_tel.human_override) {
+    out["ngram"] = ngram_telemetry_json(ng_tel);
+  }
   const model::MtpCutoffStats mtp_st = generator_.mtp_cutoff_stats();
   if (mtp_st.active) {
     out["mtp_cutoff"] = Json{{"max_concurrency", mtp_st.max_concurrency},
@@ -615,6 +660,7 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                 {"supports_embeddings", supports_embeddings_},
                 {"supports_qsa_widen", supports_qsa_widen_},
                 {"supports_ple_overlay", supports_ple_overlay_},
+                {"ngram_capabilities", ngram_capabilities_json(generator_.ngram_capabilities())},
                 {"embedding_dim", embedding_dim_},
                 {"num_tap_layers", num_tap_layers_},
                 {"platos_key_loaded", has_platos_key_},
@@ -677,6 +723,12 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     const QsaDecodeStats qs = generator_.qsa_decode_stats();
     if (qs.enabled) health["qsa_stats"] = qsa_decode_stats_json(qs);
     if (supports_ple_overlay_) health["ple_overlay"] = ple_overlay_status_json(generator_.ple_overlay_status());
+    const ngram::NGramCapabilities ng_caps = generator_.ngram_capabilities();
+    const ngram::NGramTelemetry ng_tel = generator_.ngram_telemetry();
+    if (supports_ple_overlay_ || ng_caps.has_native_engram_table ||
+        ng_tel.active_kind != ngram::NGramBackendKind::Off || ng_tel.human_override) {
+      health["ngram"] = ngram_telemetry_json(ng_tel);
+    }
     const model::MtpCutoffStats mtp_st = generator_.mtp_cutoff_stats();
     if (mtp_st.active) {
       health["mtp_cutoff"] = Json{{"max_concurrency", mtp_st.max_concurrency},
@@ -702,13 +754,13 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     send_json(res, 200, model_card());
   } else if (path == "/v1/personas") {
     send_json(res, 200, personas_list());
-  } else if (path == "/v1/ple-overlay") {
+  } else if (path == "/v1/ple-overlay" || path == "/v1/ngram-overlay") {
     if (!supports_ple_overlay_) {
       send_error(res, 400, "ple_overlay is not supported by this model backend");
       return;
     }
     send_json(res, 200, ple_overlay_status_json(generator_.ple_overlay_status()));
-  } else if (path == "/v1/ple-overlay/export") {
+  } else if (path == "/v1/ple-overlay/export" || path == "/v1/ngram-overlay/export") {
     if (req.has_header("Origin")) {
       send_error(res, 403, "cross-origin requests are forbidden for /v1/ple-overlay/export");
       return;
@@ -737,7 +789,7 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
 
 void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& res) {
   const std::string path = route_path(req);
-  if (path != "/v1/ple-overlay") {
+  if (path != "/v1/ple-overlay" && path != "/v1/ngram-overlay") {
     send_error(res, 404, "no route for DELETE " + path);
     return;
   }
@@ -765,7 +817,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   const bool is_embeddings = (path == "/v1/embeddings");
   const bool is_anthropic = (path == "/v1/messages");
   const bool is_anthropic_count = (path == "/v1/messages/count_tokens");
-  const bool is_ple_overlay = (path == "/v1/ple-overlay");
+  const bool is_ple_overlay = (path == "/v1/ple-overlay" || path == "/v1/ngram-overlay");
   if (!is_openai && !is_embeddings && !is_anthropic && !is_anthropic_count && !is_ple_overlay) {
     send_error(res, 404, "no route for POST " + path);
     return;

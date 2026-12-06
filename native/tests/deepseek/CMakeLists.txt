@@ -77,6 +77,12 @@ ingine_add_test(NAME deepseek_ultron_harness_test
   LABELS deepseek serve cpu
   TIMEOUT 180)
 
+ingine_add_test(NAME deepseek_plovl01_test
+  SOURCES test_deepseek_plovl01.cpp
+  LIBS ingine_model_deepseek_host ingine_serve ingine_engine ingine_core httplib::httplib nlohmann_json::nlohmann_json
+  LABELS deepseek serve cpu
+  TIMEOUT 180)
+
 ingine_add_test(NAME deepseek_2106_agentx_cpu
   SOURCES test_deepseek_2106_agentx_cpu.cpp
   LIBS ingine_model_deepseek_host ingine_engine nlohmann_json::nlohmann_json

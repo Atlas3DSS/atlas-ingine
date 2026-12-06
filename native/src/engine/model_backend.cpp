@@ -848,6 +848,19 @@ void validate_runtime_options_against_capabilities(const BackendCapabilities& ca
       !caps.supports_disk_checkpoint) {
     throw std::invalid_argument(caps.backend_name + ": disk KV checkpoints are not supported");
   }
+  if (!options.ple_overlay_path.empty() && !caps.supports_ple_overlay) {
+    throw std::invalid_argument(caps.backend_name + ": PLOVL01 --ple-overlay is not supported");
+  }
+  {
+    ngram::NGramCapabilities ng_caps{};
+    ng_caps.has_native_engram_table = caps.supports_ple_overlay;
+    ng_caps.supports_plovl01_overlay = caps.supports_ple_overlay;
+    ng_caps.supports_external_ngram_draft = false;
+    ng_caps.supports_verified_ledger = true;
+    ng_caps.supports_token_logprobs = true;
+    (void)ngram::resolve_ngram_policy(options.ngram_policy, options.ngram_kind, ng_caps,
+                                      !options.ple_overlay_path.empty());
+  }
 }
 
 void validate_request_against_capabilities(const BackendCapabilities& caps, int max_model_len, const Prompt& prompt,

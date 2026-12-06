@@ -791,9 +791,23 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
         std::to_string(avail_ram >> 30) + " GiB)");
   }
 
+  if (gpu_cfg_.placement.engram_cache_bytes == 0 && options_.ple_cache_mb > 0) {
+    gpu_cfg_.placement.engram_cache_bytes = static_cast<uint64_t>(options_.ple_cache_mb) << 20;
+  }
+
   std::string err;
   if (!host_store_.init(pack_, gpu_cfg_.placement, gpu_cfg_.require_verified_pack, &err)) {
     throw std::runtime_error("DeepSeekGpuBackend: host store init failed: " + err);
+  }
+  {
+    const auto ng_caps = host_store_.engram_ngram_capabilities();
+    const auto ng_res = ingine::ngram::resolve_ngram_policy(
+        options_.ngram_policy, options_.ngram_kind, ng_caps, !options_.ple_overlay_path.empty());
+    ngram_policy_ = ng_res.effective_policy;
+    ngram_human_override_ = ng_res.human_override;
+  }
+  if (!options_.ple_overlay_path.empty()) {
+    (void)host_store_.load_engram_overlay_file(options_.ple_overlay_path);
   }
 
   CUDA_CHECK(cudaEventCreateWithFlags(&compute_done_ev_, cudaEventDisableTiming));
@@ -1673,12 +1687,10 @@ bool DeepSeekGpuBackend::run_chunk_forward(
     sess.committed_token_mask_.insert(sess.committed_token_mask_.end(), chunk_mask.begin(), chunk_mask.end());
   }
 
-  // Gather raw Engram rows from NVMe mmap upfront per Engram slot.
+  // Gather decoded F32 Engram rows (PLOVL01 overlay -> 4-way host LRU -> NVMe mmap + posix_fadvise prefetch).
   const int eg_cols = sess.engram_.cols_per_layer();
   const int n_eg_slots = sess.engram_.num_layers();
-  std::vector<std::vector<uint8_t>> slot_eg_raw(static_cast<size_t>(n_eg_slots));
-  std::vector<uint64_t> slot_eg_rb(static_cast<size_t>(n_eg_slots), 0);
-  std::vector<GgmlType> slot_eg_type(static_cast<size_t>(n_eg_slots), GgmlType::Q8_0);
+  std::vector<std::vector<float>> slot_eg_f32(static_cast<size_t>(n_eg_slots));
   for (int s = 0; s < n_eg_slots; ++s) {
     std::vector<int64_t> slot_ids(static_cast<size_t>(seq_len) * eg_cols, -1LL);
     for (int t = 0; t < seq_len; ++t) {
@@ -1690,9 +1702,8 @@ bool DeepSeekGpuBackend::run_chunk_forward(
       }
     }
     uint64_t maj_d = 0, min_d = 0;
-    if (!host_store_.gather_engram_rows_raw(s, slot_ids, &slot_eg_raw[s], &slot_eg_rb[s],
-                                            &slot_eg_type[s], &maj_d, &min_d, &err)) {
-      throw std::runtime_error("gather_engram_rows_raw failed: " + err);
+    if (!host_store_.gather_engram_rows_f32(s, slot_ids, &slot_eg_f32[s], &maj_d, &min_d, &err)) {
+      throw std::runtime_error("gather_engram_rows_f32 failed: " + err);
     }
     telemetry_.engram_page_faults += maj_d;
   }
@@ -1745,15 +1756,11 @@ bool DeepSeekGpuBackend::run_chunk_forward(
     const int32_t eg_slot = cfg.engram_slot_index(li);
     if (eg_slot >= 0) {
       const size_t s_idx = static_cast<size_t>(eg_slot);
-      if (!slot_eg_raw[s_idx].empty()) {
-        CUDA_CHECK(cudaMemcpyAsync(ws_.eg_raw.p, slot_eg_raw[s_idx].data(),
-                                   slot_eg_raw[s_idx].size(), cudaMemcpyHostToDevice, ctx_.stream));
+      if (!slot_eg_f32[s_idx].empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(ws_.eg_emb.p, slot_eg_f32[s_idx].data(),
+                                   slot_eg_f32[s_idx].size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, ctx_.stream));
       }
-      CUDA_CHECK(launch_dequant_ggml_rows_f32(
-          slot_eg_type[s_idx], ws_.eg_raw.p, slot_eg_rb[s_idx],
-          nullptr, static_cast<const uint8_t*>(ws_.eg_mask.p),
-          eg_cols, seq_len * eg_cols, cfg.engram_head_dim,
-          static_cast<float*>(ws_.eg_emb.p), ctx_.stream));
       CUDA_CHECK(dispatch_linear_f32(
           dl.engram_wkv_type, dl.engram_wkv.p,
           static_cast<const float*>(ws_.eg_emb.p), seq_len, (hc + 1) * dim,
@@ -2452,12 +2459,10 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
   }
   ensure_rope_table_len(max_pos + 2);
 
-  // 1. Update each slot's isolated Engram hash session and gather raw Engram rows for [B, eg_cols].
+  // 1. Update each slot's isolated Engram hash session and gather decoded F32 Engram rows for [B, eg_cols].
   const int eg_cols = sessions_[0]->engram_.cols_per_layer();
   const int n_eg_slots = sessions_[0]->engram_.num_layers();
-  std::vector<std::vector<uint8_t>> slot_eg_raw(static_cast<size_t>(n_eg_slots));
-  std::vector<uint64_t> slot_eg_rb(static_cast<size_t>(n_eg_slots), 0);
-  std::vector<GgmlType> slot_eg_type(static_cast<size_t>(n_eg_slots), GgmlType::Q8_0);
+  std::vector<std::vector<float>> slot_eg_f32(static_cast<size_t>(n_eg_slots));
   std::vector<std::vector<int64_t>> batch_slot_ids(
       static_cast<size_t>(n_eg_slots), std::vector<int64_t>(static_cast<size_t>(B) * eg_cols, -1LL));
   std::string err;
@@ -2480,12 +2485,10 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
   }
   for (int s = 0; s < n_eg_slots; ++s) {
     uint64_t maj_d = 0, min_d = 0;
-    if (!host_store_.gather_engram_rows_raw(s, batch_slot_ids[static_cast<size_t>(s)],
-                                            &slot_eg_raw[static_cast<size_t>(s)],
-                                            &slot_eg_rb[static_cast<size_t>(s)],
-                                            &slot_eg_type[static_cast<size_t>(s)],
+    if (!host_store_.gather_engram_rows_f32(s, batch_slot_ids[static_cast<size_t>(s)],
+                                            &slot_eg_f32[static_cast<size_t>(s)],
                                             &maj_d, &min_d, &err)) {
-      throw std::runtime_error("run_batched_decode_step gather_engram_rows_raw failed: " + err);
+      throw std::runtime_error("run_batched_decode_step gather_engram_rows_f32 failed: " + err);
     }
     telemetry_.engram_page_faults += maj_d;
   }
@@ -2527,12 +2530,11 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
 
     // Optional Engram residual injection (batched m = B).
     if (eg_slot >= 0) {
-      const auto& raw = slot_eg_raw[static_cast<size_t>(eg_slot)];
-      CUDA_CHECK(cudaMemcpyAsync(ws_.eg_raw.p, raw.data(), raw.size(), cudaMemcpyHostToDevice, ctx_.stream));
-      CUDA_CHECK(launch_dequant_ggml_rows_f32(
-          slot_eg_type[static_cast<size_t>(eg_slot)], ws_.eg_raw.p, slot_eg_rb[static_cast<size_t>(eg_slot)],
-          nullptr, static_cast<const uint8_t*>(ws_.eg_mask.p), eg_cols,
-          B * eg_cols, cfg.engram_head_dim, static_cast<float*>(ws_.eg_emb.p), ctx_.stream));
+      const auto& eg_f32 = slot_eg_f32[static_cast<size_t>(eg_slot)];
+      if (!eg_f32.empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(ws_.eg_emb.p, eg_f32.data(), eg_f32.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, ctx_.stream));
+      }
       CUDA_CHECK(dispatch_linear_f32(dl.engram_wkv_type, dl.engram_wkv.p,
                                      static_cast<const float*>(ws_.eg_emb.p), B, (hc + 1) * dim,
                                      eg_cols * cfg.engram_head_dim, static_cast<float*>(ws_.eg_kv_all.p)));
@@ -3169,6 +3171,9 @@ bool DeepSeekGpuBackend::step_slot_prefill(int slot,
       sess, tok_sp, mask_sp, bs.pos,
       /*compute_last_logits_only=*/is_last, {},
       [&](int /*local_t*/, std::span<const float> logits) {
+        if (is_last && bs.sampling.capture_first_logits) {
+          bs.stats.first_step_logits.assign(logits.begin(), logits.end());
+        }
         sampled = sample_token_id(logits, bs.sampling, bs.rng);
       },
       /*allow_thermal_rehydrate=*/is_last);
@@ -3616,7 +3621,8 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
                              ? std::span<const uint8_t>{}
                              : req.token_mask.subspan(static_cast<size_t>(pos), static_cast<size_t>(len));
     const bool fast_greedy = is_last_chunk && sampling.temperature <= 0.0f &&
-                             sampling.banned_tokens.empty() && sampling.forced.empty();
+                             sampling.banned_tokens.empty() && sampling.forced.empty() &&
+                             !sampling.capture_first_logits;
     if (fast_greedy) {
       run_chunk_forward(
           *sessions_[0], tok_sp, mask_sp, pos,
@@ -3633,6 +3639,9 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
           *sessions_[0], tok_sp, mask_sp, pos,
           /*compute_last_logits_only=*/is_last_chunk, {},
           [&](int /*local_t*/, std::span<const float> logits) {
+            if (is_last_chunk && sampling.capture_first_logits) {
+              stats.first_step_logits.assign(logits.begin(), logits.end());
+            }
             next_tok = sample_token_id(logits, sampling, rng);
           },
           /*allow_thermal_rehydrate=*/is_last_chunk);
@@ -3764,6 +3773,82 @@ ingine::model::AdmissionEstimate DeepSeekGpuBackend::admission_estimate(int max_
   return make_deepseek_admission_estimate(pack_, profile_, max_ctx, max_batch, kDeepSeekGpuMaxSupportedBatch);
 }
 
+void DeepSeekGpuBackend::invalidate_prefix_caches_locked() {
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
+  for (size_t s = 0; s < sessions_.size(); ++s) {
+    if (sessions_[s]) sessions_[s]->reset();
+    batch_slots_[s].reset_meta();
+  }
+  parked_cache_.clear();
+  prefix_cache_invalidations_.fetch_add(1u, std::memory_order_relaxed);
+}
+
+bool DeepSeekGpuBackend::supports_ple_overlay() const {
+  return ngram_policy_ != ingine::ngram::PolicyMode::ForceOff && host_store_.has_engram_table();
+}
+
+ingine::model::PleOverlayStatus DeepSeekGpuBackend::ple_overlay_status() const {
+  auto st = host_store_.engram_overlay_status(prefix_cache_invalidations_.load(std::memory_order_relaxed));
+  if (ngram_policy_ == ingine::ngram::PolicyMode::ForceOff) {
+    st.supported = false;
+  }
+  return st;
+}
+
+ingine::model::PleOverlayStatus DeepSeekGpuBackend::install_ple_overlay_json(std::string_view json_body) {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  (void)host_store_.install_engram_overlay_json(json_body);
+  invalidate_prefix_caches_locked();
+  return ple_overlay_status();
+}
+
+ingine::model::PleOverlayStatus DeepSeekGpuBackend::install_ple_overlay_binary(std::span<const std::uint8_t> bytes) {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  (void)host_store_.install_engram_overlay_binary(bytes);
+  invalidate_prefix_caches_locked();
+  return ple_overlay_status();
+}
+
+std::optional<std::vector<std::uint8_t>> DeepSeekGpuBackend::export_ple_overlay_binary() const {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  return host_store_.export_engram_overlay_binary();
+}
+
+ingine::model::PleOverlayStatus DeepSeekGpuBackend::clear_ple_overlay() {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  (void)host_store_.clear_engram_overlay();
+  invalidate_prefix_caches_locked();
+  return ple_overlay_status();
+}
+
+void DeepSeekGpuBackend::load_ple_overlay_file(const std::filesystem::path& path) {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  (void)host_store_.load_engram_overlay_file(path);
+  invalidate_prefix_caches_locked();
+}
+
+ingine::ngram::NGramCapabilities DeepSeekGpuBackend::ngram_capabilities() const {
+  return host_store_.engram_ngram_capabilities();
+}
+
+ingine::ngram::NGramTelemetry DeepSeekGpuBackend::ngram_telemetry() const {
+  return host_store_.engram_ngram_telemetry(ngram_policy_, ngram_human_override_);
+}
+
 void register_deepseek_cuda_backend() {
   static std::once_flag once;
   std::call_once(once, []() {
@@ -3790,6 +3875,9 @@ void register_deepseek_cuda_backend() {
           }
           if (rt.deep_lru_min_slots > 0) {
             gpu_cfg.placement.min_lru_slots = rt.deep_lru_min_slots;
+          }
+          if (rt.ple_cache_mb > 0) {
+            gpu_cfg.placement.engram_cache_bytes = static_cast<uint64_t>(rt.ple_cache_mb) << 20;
           }
           gpu_cfg.placement.allow_routed_nvme_mmap = true;
           gpu_cfg.placement.allow_engram_nvme_mmap = true;

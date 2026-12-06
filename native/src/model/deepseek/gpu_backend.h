@@ -269,6 +269,17 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   ingine::model::ResidencyReport residency_report() const override;
   ingine::model::AdmissionEstimate admission_estimate(int max_ctx, int max_batch) const override;
 
+  // Live Room-B PLOVL01 Engram n-gram overlay + N-Gram capabilities/telemetry (parity with Qwen4Exp).
+  bool supports_ple_overlay() const override;
+  ingine::model::PleOverlayStatus ple_overlay_status() const override;
+  ingine::model::PleOverlayStatus install_ple_overlay_json(std::string_view json_body) override;
+  ingine::model::PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> bytes) override;
+  std::optional<std::vector<std::uint8_t>> export_ple_overlay_binary() const override;
+  ingine::model::PleOverlayStatus clear_ple_overlay() override;
+  void load_ple_overlay_file(const std::filesystem::path& path);
+  ingine::ngram::NGramCapabilities ngram_capabilities() const override;
+  ingine::ngram::NGramTelemetry ngram_telemetry() const override;
+
   // Observability and diagnostic APIs.
   std::size_t save_session_checkpoint(int slot = 0);
   bool last_eval_restored_checkpoint() const noexcept;
@@ -435,6 +446,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
                                std::vector<float>* out_logits_bv);
 
   void update_peak_vram_and_rss();
+  void invalidate_prefix_caches_locked();
 
   GgufPack pack_;
   ingine::model::RuntimeOptions options_;
@@ -499,6 +511,9 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   std::vector<bool> session_in_use_;
   std::vector<BatchSlotState> batch_slots_;
   DeepSeekParkedCache parked_cache_;
+  std::atomic<std::uint64_t> prefix_cache_invalidations_{0};
+  ingine::ngram::PolicyMode ngram_policy_ = ingine::ngram::PolicyMode::Auto;
+  bool ngram_human_override_ = false;
   bool last_eval_restored_checkpoint_ = false;
   std::size_t last_eval_reused_tokens_ = 0;
 };
