@@ -28,12 +28,12 @@ _REPO_ROOT = _PKG_DIR.parent.parent
 if str(_PKG_DIR) not in sys.path:
     sys.path.insert(0, str(_PKG_DIR))
 
-import self_healing as sh  # noqa: E402
-import verify_ong4_1379 as ver  # noqa: E402
+import self_healing as sh
+import verify_ong4_1379 as ver
 
 
 def _build_complete_bundle(bundle_dir: Path, *, repo_root: Path) -> None:
-    """Assemble a complete valid Track 1379 bundle with verbatim code_snapshot/ and summary."""
+    """Assemble a complete valid Track 1379 R2 bundle with verbatim code_snapshot/, lock, ctest, and summary."""
     bundle_dir.mkdir(parents=True, exist_ok=True)
     snap_map = {
         "code_snapshot/native/include/ingine/ngram_self_healing.h": repo_root / "native/include/ingine/ngram_self_healing.h",
@@ -45,31 +45,59 @@ def _build_complete_bundle(bundle_dir: Path, *, repo_root: Path) -> None:
         "code_snapshot/ledger/open_ngram/test_self_healing.py": repo_root / "ledger/open_ngram/test_self_healing.py",
         "code_snapshot/ledger/open_ngram/verify_ong4_1379.py": repo_root / "ledger/open_ngram/verify_ong4_1379.py",
     }
+    prelock_lines: list[str] = []
     for rel, src in snap_map.items():
         dst = bundle_dir / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, dst)
+        snap_sha = ver.sha256_regular_file(dst)
+        prelock_lines.append(f"{snap_sha}  {rel.removeprefix('code_snapshot/')}")
     shutil.copyfile(repo_root / "ledger/open_ngram/verify_ong4_1379.py", bundle_dir / "verify_ong4_1379.py")
+    sh.atomic_write_bytes(bundle_dir / "PRE_EXECUTION_CODE_SHA256.txt", ("\n".join(prelock_lines) + "\n").encode("utf-8"))
+    sh.atomic_write_bytes(bundle_dir / "LOCK_TIME_1379.txt", b"2026-12-06T09:45:00Z\n")
 
     res = sh.run_ong4_benchmark()
     rep = sh.render_report_1379_markdown(res)
+    ctest_obj = {
+        "schema": "track-1379-ctest-results-v1",
+        "backend": "CPU",
+        "targets": [
+            "serve_ngram_self_healing",
+            "serve_ngram_drafter",
+            "serve_runtime_policy",
+            "serve_verified_ledger_bridge",
+            "serve_loop_detector",
+        ],
+        "passed": 5,
+        "failed": 0,
+        "skipped": 0,
+        "total": 5,
+        "output_sha256": "a" * 64,
+    }
     sh.atomic_write_bytes(bundle_dir / "results_1379.json", sh.canonical_json_bytes(res))
     sh.atomic_write_bytes(bundle_dir / "REPORT_1379.md", rep.encode("utf-8"))
+    sh.atomic_write_bytes(bundle_dir / "ctest_results_1379.json", sh.canonical_json_bytes(ctest_obj))
     summary = {
         "schema": "track-1379-verification-summary-v1",
         "status": sh.META_STATUS_PENDING,
         "certifies_zero_unknowns": False,
+        "base_commit_sha": sh.BASE_COMMIT_SHA,
         "results_payload_sha256": res["results_payload_sha256"],
         "coverage": {
+            "relocated": True,
+            "test_exit_code": 0,
+            "threshold_pct": 95.0,
             "passed": True,
+            "status": "COVERAGE_OK",
             "combined_coverage_pct": 97.5,
             "targets": [
                 {"file": "ledger/open_ngram/self_healing.py", "hits": 390, "total": 400, "coverage_pct": 97.5, "ok": True},
                 {"file": "ledger/open_ngram/verify_ong4_1379.py", "hits": 390, "total": 400, "coverage_pct": 97.5, "ok": True},
             ],
         },
-        "ctest": {"passed": 5, "failed": 0, "skipped": 0},
+        "ctest": ctest_obj,
         "static_gates": {"pure_stdlib_only": True, "pragma_exclusions": 0, "ast_mocks": 0},
+        "cs01_self_test_lies_expected": ver.EXPECTED_SELF_TEST_LIES,
     }
     sh.atomic_write_bytes(bundle_dir / "verification_summary_1379.json", sh.canonical_json_bytes(summary))
     ver.write_sha256sums(bundle_dir)
@@ -306,13 +334,13 @@ class TestVerifierReadOnlyIsolatedAndCS15(unittest.TestCase):
                     os.chmod(cur / dn, 0o555)
             os.chmod(bdir, 0o555)
 
-            # In-process verification + 10/10 lies from 0555/0444 source
+            # In-process verification + 14/14 lies from 0555/0444 source
             v = ver.verify_bundle(bdir)
             self.assertTrue(v["passed"], v["errors"])
             lies = ver.run_self_test_lies(bdir)
             self.assertTrue(lies["passed"], lies)
-            self.assertEqual(lies["caught"], 10)
-            self.assertEqual(lies["total"], 10)
+            self.assertEqual(lies["caught"], 14)
+            self.assertEqual(lies["total"], 14)
 
             # FS-0162: plant a shadowing self_healing.py in CWD and run verifier under bare python3 -I
             # (without -B and without PYTHONDONTWRITEBYTECODE) on BOTH writable AND 0555/0444 bundles.
@@ -334,7 +362,7 @@ class TestVerifierReadOnlyIsolatedAndCS15(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 parsed = json.loads(proc.stdout)
                 self.assertTrue(parsed["verification"]["passed"])
-                self.assertEqual(parsed["self_test_lies"]["caught"], 10)
+                self.assertEqual(parsed["self_test_lies"]["caught"], 14)
             self.assertEqual(list(bdir_rw.rglob("__pycache__")), [])
 
             # Direct CLI main() coverage for both self_healing.py and verify_ong4_1379.py
@@ -398,7 +426,7 @@ class TestVerifierReadOnlyIsolatedAndCS15(unittest.TestCase):
             os.mkfifo(d_mut / "ufifo")
             self.assertFalse(ver.verify_bundle_containment(d_mut)["passed"])
 
-            # Mutated metadata fields to exercise all FS-0093/0095/0089/CS15 verifier branches
+            # Mutated metadata fields to exercise all B1/B2/B3/FS-0093/0095/0089/CS15 verifier branches
             d_meta = ver.make_writable_scratch_copy(bdir, tmp / "m_meta")
             r = ver.load_strict_json(d_meta / "results_1379.json")
             r["schema"] = "wrong"
@@ -413,20 +441,36 @@ class TestVerifierReadOnlyIsolatedAndCS15(unittest.TestCase):
             r["pillar_2_hardware_aware_auto_cooloff"]["all_low_hit_regimes_le_0p5pct_overhead"] = False
             r["pillar_2_hardware_aware_auto_cooloff"]["honest_failure_boundary"]["exceeds_0p5pct_on_16tok_cold_start"] = False
             ver._atomic_write_bytes(d_meta / "results_1379.json", ver.canonical_json_bytes(r))
+            c = ver.load_strict_json(d_meta / "ctest_results_1379.json")
+            c["schema"] = "bad-ctest"
+            c["backend"] = "GPU"
+            c["output_sha256"] = "not-hex"
+            c["audit_passed"] = True
+            c["targets"] = ["proves live H100 tok/s speedup"]
+            ver._atomic_write_bytes(d_meta / "ctest_results_1379.json", ver.canonical_json_bytes(c))
             s = ver.load_strict_json(d_meta / "verification_summary_1379.json")
+            s["schema"] = "bad-sum"
             s["status"] = "CLEARED"
             s["certifies_zero_unknowns"] = True
             s["results_payload_sha256"] = "0" * 64
+            s["cs01_self_test_lies_expected"] = 3
+            s["coverage"]["test_exit_code"] = 1
             s["coverage"]["combined_coverage_pct"] = 80.0
             s["coverage"]["targets"][0]["coverage_pct"] = 80.0
             s["coverage"]["targets"][0]["ok"] = False
             s["static_gates"]["ast_mocks"] = 1
             ver._atomic_write_bytes(d_meta / "verification_summary_1379.json", ver.canonical_json_bytes(s))
+            ver._atomic_write_bytes(d_meta / "LOCK_TIME_1379.txt", f"not-a-timestamp {leak_p}\n".encode("utf-8"))
+            pl_bad = (d_meta / "PRE_EXECUTION_CODE_SHA256.txt").read_text(encoding="utf-8") + f"bad line {leak_p}\n"
+            pl_first = pl_bad.splitlines()[0]
+            ver._atomic_write_bytes(d_meta / "PRE_EXECUTION_CODE_SHA256.txt", (pl_bad + pl_first + "\n").encode("utf-8"))
             bad_rep = (d_meta / "REPORT_1379.md").read_text(encoding="utf-8") + f"\nRock-solid! {leak_p}\n"
             ver._atomic_write_bytes(d_meta / "REPORT_1379.md", bad_rep.encode("utf-8"))
             ver.write_sha256sums(d_meta)
             v_meta = ver.verify_bundle(d_meta)
             self.assertFalse(v_meta["passed"])
+            self.assertFalse(v_meta["checks"]["b1_ctest_binding"]["passed"])
+            self.assertFalse(v_meta["checks"]["fs0102_prelock_and_snapshot_parity"]["passed"])
             self.assertFalse(v_meta["checks"]["forbidden_keys"]["passed"])
             self.assertFalse(v_meta["checks"]["fs0093_boolean_threshold_recompute"]["passed"])
             self.assertFalse(v_meta["checks"]["fs0095_summary_binding"]["passed"])
@@ -434,13 +478,23 @@ class TestVerifierReadOnlyIsolatedAndCS15(unittest.TestCase):
             self.assertFalse(v_meta["checks"]["deslop_report"]["passed"])
             self.assertFalse(v_meta["checks"]["hygiene_report"]["passed"])
 
+            # Summary.ctest mismatch vs valid ctest_results_1379.json + non-dict ctest JSON root
+            d_cmis = ver.make_writable_scratch_copy(bdir, tmp / "m_cmis")
+            s_cm = ver.load_strict_json(d_cmis / "verification_summary_1379.json")
+            s_cm["ctest"]["output_sha256"] = "b" * 64
+            ver._atomic_write_bytes(d_cmis / "verification_summary_1379.json", ver.canonical_json_bytes(s_cm))
+            ver.write_sha256sums(d_cmis)
+            self.assertFalse(ver.verify_bundle(d_cmis)["checks"]["fs0095_summary_binding"]["passed"])
+
             # Non-dict JSON roots + missing snapshot + FIFO report non-blocking
             d_bad = ver.make_writable_scratch_copy(bdir, tmp / "m_badjson")
             (d_bad / "results_1379.json").write_text("[1,2]\n", encoding="utf-8")
             (d_bad / "verification_summary_1379.json").write_text("[1,2]\n", encoding="utf-8")
+            (d_bad / "ctest_results_1379.json").write_text("[1,2]\n", encoding="utf-8")
             (d_bad / "REPORT_1379.md").unlink()
             os.mkfifo(d_bad / "REPORT_1379.md")
             (d_bad / "code_snapshot/ledger/open_ngram/__init__.py").unlink()
+            (d_bad / "verify_ong4_1379.py").unlink()
             holder: dict[str, object] = {}
             th = threading.Thread(target=lambda: holder.setdefault("v", ver.verify_bundle(d_bad)), daemon=True)
             th.start()
@@ -469,10 +523,11 @@ class TestVerifierReadOnlyIsolatedAndCS15(unittest.TestCase):
         finally:
             ver.remove_tree_force_writable(tmp)
 
-        # AST pure-stdlib, zero-mock, zero-pragma, hygiene across all ONG-4 Python files
+        # AST pure-stdlib, zero-mock, zero-lint-suppression, and hygiene across all ONG-4 Python files
         stdlib_ok = set(sys.stdlib_module_names) | {"self_healing", "verify_ong4_1379"}
         mock_names = {"mock", "unittest.mock", "MagicMock", "AsyncMock", "patch"}
         pragma_tok = "pragma:" + " no cover"
+        noqa_tok = "no" + "qa"
         for p in (
             _PKG_DIR / "__init__.py",
             _PKG_DIR / "self_healing.py",
@@ -494,6 +549,7 @@ class TestVerifierReadOnlyIsolatedAndCS15(unittest.TestCase):
             for tok in tokenize.generate_tokens(io.StringIO(src).readline):
                 if tok.type == tokenize.COMMENT:
                     self.assertNotIn(pragma_tok, tok.string.lower())
+                    self.assertNotIn(noqa_tok, tok.string.lower())
             hyg = ver.scan_text_hygiene(src, label=p.name)
             self.assertTrue(hyg["passed"], f"Hygiene leak in {p.name}: {hyg['findings']}")
 

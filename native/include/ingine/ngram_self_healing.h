@@ -172,6 +172,19 @@ class HardwareVerifyCostGuard {
     return static_cast<int>(bounded);
   }
 
+  // Returns true when muted and cooloff_remaining has reached 0 (ready to open a single probe ONLY on draft hit).
+  [[nodiscard]] bool is_probe_ready() const noexcept {
+    return tel_.muted && tel_.current_cooloff_remaining == 0;
+  }
+
+  // Opens a single-probe PROBE_YELLOW window strictly when a concrete draft hit is about to be verified.
+  void begin_probe_round() noexcept {
+    tel_.probe_active = true;
+    tel_.voi_state = VoiState::ProbeYellow;
+    ++tel_.probe_rounds;
+    ++tel_.voi_probe_yellow_steps;
+  }
+
   // Decides whether drafting is allowed on this decode step and updates explicit VoI 3-state telemetry.
   // ForceOff -> MUTE_STFU (false); ForceOn -> ACT_FAST (true); Auto -> ACT_FAST | PROBE_YELLOW | MUTE_STFU.
   [[nodiscard]] bool should_allow_draft(bool force_on, bool force_off) noexcept {
@@ -379,6 +392,9 @@ class OracleGatedNgramRing {
     }
     if (tokens.size() < static_cast<std::size_t>(cfg_.min_n + 1)) {
       throw std::invalid_argument("OracleGatedNgramRing::stage_span requires at least min_n + 1 tokens");
+    }
+    if (tokens.size() + 1u > cfg_.max_ring_tokens) {
+      throw std::invalid_argument("OracleGatedNgramRing::stage_span span exceeds max_ring_tokens capacity");
     }
     for (std::int32_t tok : tokens) {
       if (tok < 0) {

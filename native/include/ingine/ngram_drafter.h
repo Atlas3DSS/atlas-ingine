@@ -441,6 +441,7 @@ class SuffixNgramDrafter {
 
     ++telemetry_.queries;
 
+    bool pending_cost_guard_probe = false;
     if (cfg_.policy == NgramDraftPolicy::Auto) {
       if (cfg_.max_concurrency > 0 && active_concurrency > cfg_.max_concurrency) {
         ++telemetry_.concurrency_bypass_steps;
@@ -453,13 +454,17 @@ class SuffixNgramDrafter {
         return 0;
       }
       if (cfg_.enable_hardware_cost_guard && cost_guard_.has_timing_baseline()) {
-        if (!cost_guard_.should_allow_draft(/*force_on=*/false, /*force_off=*/false)) {
+        if (cost_guard_.is_probe_ready()) {
+          // Defer opening probe_rounds until a real suffix/corpus/ring hit is found (C1).
+          pending_cost_guard_probe = true;
+        } else if (!cost_guard_.should_allow_draft(/*force_on=*/false, /*force_off=*/false)) {
           telemetry_.cost_guard_muted_steps = cost_guard_.telemetry().cooloff_muted_steps;
           telemetry_.voi_state = cost_guard_.voi_state();
           telemetry_.in_cooloff = true;
           return 0;
+        } else {
+          telemetry_.voi_state = cost_guard_.voi_state();
         }
-        telemetry_.voi_state = cost_guard_.voi_state();
       }
     }
     telemetry_.in_cooloff = false;
@@ -476,6 +481,10 @@ class SuffixNgramDrafter {
         for (int i = 0; i < take; ++i) {
           out_drafts[static_cast<std::size_t>(i)] = tokens_[match_end + 1u + static_cast<std::size_t>(i)];
         }
+        if (pending_cost_guard_probe) {
+          cost_guard_.begin_probe_round();
+          telemetry_.voi_state = cost_guard_.voi_state();
+        }
         ++telemetry_.hits;
         telemetry_.proposed_tokens += static_cast<std::uint64_t>(take);
         return take;
@@ -485,6 +494,10 @@ class SuffixNgramDrafter {
     if (corpus_) {
       const int k = corpus_->propose(tokens_, cfg_.min_n, cfg_.max_n, cap, out_drafts, tokenizer_sha256_);
       if (k > 0) {
+        if (pending_cost_guard_probe) {
+          cost_guard_.begin_probe_round();
+          telemetry_.voi_state = cost_guard_.voi_state();
+        }
         ++telemetry_.hits;
         telemetry_.proposed_tokens += static_cast<std::uint64_t>(k);
         return k;
@@ -494,6 +507,10 @@ class SuffixNgramDrafter {
     if (governed_ring_) {
       const int k = governed_ring_->propose(tokens_, cap, out_drafts, tokenizer_sha256_);
       if (k > 0) {
+        if (pending_cost_guard_probe) {
+          cost_guard_.begin_probe_round();
+          telemetry_.voi_state = cost_guard_.voi_state();
+        }
         ++telemetry_.hits;
         ++telemetry_.governed_ring_hits;
         telemetry_.proposed_tokens += static_cast<std::uint64_t>(k);
@@ -501,6 +518,10 @@ class SuffixNgramDrafter {
       }
     }
 
+    if (pending_cost_guard_probe) {
+      telemetry_.in_cooloff = true;
+      telemetry_.voi_state = cost_guard_.voi_state();
+    }
     ++telemetry_.misses;
     return 0;
   }
@@ -523,8 +544,13 @@ class SuffixNgramDrafter {
       telemetry_.cost_guard_probe_recoveries = ct.probe_recoveries;
       telemetry_.ewma_verify_to_1tok_ratio = ct.ewma_cost_ratio;
       telemetry_.voi_net_us = ct.voi_net_us;
-      telemetry_.voi_state = ct.voi_state;
-      telemetry_.in_cooloff = ct.muted;
+      if (cfg_.policy == NgramDraftPolicy::ForceOn) {
+        telemetry_.voi_state = ingine::ngram::VoiState::ActFast;
+        telemetry_.in_cooloff = false;
+      } else {
+        telemetry_.voi_state = ct.voi_state;
+        telemetry_.in_cooloff = ct.muted;
+      }
       // Record basic acceptance counters without double-triggering legacy fixed-step cooloff.
       const int clamped_acc = std::clamp(accepted, 0, proposed);
       ++telemetry_.verify_rounds;

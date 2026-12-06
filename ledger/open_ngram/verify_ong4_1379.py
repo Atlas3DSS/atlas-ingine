@@ -19,6 +19,7 @@ Zero third-party dependencies and zero CWD import shadowing (FS-0162):
 from __future__ import annotations
 
 import argparse
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -38,10 +39,16 @@ from typing import Any, Mapping, Sequence
 sys.dont_write_bytecode = True
 
 
-VERIFIER_SCHEMA = "open-ngram-v2-ong4-verifier-v1"
+VERIFIER_SCHEMA = "open-ngram-v2-ong4-verifier-v2"
 EXPECTED_SCHEMA = "open-ngram-v2-ong4-self-healing-v1"
+EXPECTED_SUMMARY_SCHEMA = "track-1379-verification-summary-v1"
+EXPECTED_CTEST_SCHEMA = "track-1379-ctest-results-v1"
 EXPECTED_STATUS = "PENDING_DISJOINT_AUDIT"
 EXPECTED_BASE_COMMIT = "5296c68415c5e2d76121dce2aa37cc764fc898e5"
+EXPECTED_SELF_TEST_LIES = 14
+
+_ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 EXPECTED_SEED = 20261206
 EXPECTED_STEPS_LOW_HIT = 4000
@@ -87,7 +94,9 @@ _CONCESSIVE_LEAD_RE = re.compile(
 _CS15_TOPIC_RE = re.compile(
     r"\b(?:"
     r"live\s+gpus?|gpu\s+kernels?|gpu\s+throughput|gpu\s+speedup|gpu\s+execution|"
-    r"live\s+sm70|sm70\s+silicon|h100\s+silicon|blackwell\s+silicon|silicon\s+(?:throughput|speedup|tok/s)|"
+    r"live\s+sm70|live\s+h100|live\s+blackwell|live\s+v100|"
+    r"sm70\s+(?:silicon|tok/s|throughput|speedup)|h100\s+(?:silicon|tok/s|throughput|speedup)|"
+    r"blackwell\s+(?:silicon|tok/s|throughput|speedup)|silicon\s+(?:throughput|speedup|tok/s)|"
     r"nvml\s+energy|real[- ]weights?|live\s+llms?|live\s+models?|real[- ]world\s+accuracy|"
     r"live\s+27b|27b\s+(?:accuracy|throughput|silicon|weights)|live\s+model\s+inference"
     r")\b",
@@ -150,6 +159,10 @@ _HYGIENE_LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("internal_ticket_id", re.compile(r"#(?:1[0-9]{3}|2[0-9]{3})\b")),
     ("receipt_handle", re.compile(r"\batt-[0-9a-f]{8}\b")),
     ("internal_sb_cmd", re.compile(r"\bsb\s+(?:send|run|work|attest|jobs|agents)\b")),
+    (
+        "gpu_uuid",
+        re.compile(r"\bGPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"),
+    ),
 )
 
 
@@ -580,19 +593,88 @@ def verify_bundle(bundle_dir: Path) -> dict[str, Any]:
     if not containment["passed"]:
         errors.extend([f"containment: {e}" for e in containment["errors"]])
 
-    # 2. FS-0102 code_snapshot completeness check
+    # 2. FS-0102 code_snapshot completeness, PRE_EXECUTION_CODE_SHA256 bijection, LOCK_TIME, and verifier parity (B2)
     missing_snap = [rel for rel in REQUIRED_CODE_SNAPSHOT_FILES if not (bundle_dir / rel).is_file()]
     checks["code_snapshot"] = {"passed": len(missing_snap) == 0, "missing": missing_snap}
     if missing_snap:
         errors.append(f"code_snapshot missing files: {missing_snap}")
 
-    # 3. Strict FIFO-safe / duplicate-key-safe / NaN-safe JSON and report loading
+    b2_errs: list[str] = []
+    expected_prelock_keys = {rel.removeprefix("code_snapshot/") for rel in REQUIRED_CODE_SNAPSHOT_FILES}
+    prelock_path = bundle_dir / "PRE_EXECUTION_CODE_SHA256.txt"
+    try:
+        prelock_text = _read_regular_text(prelock_path)
+        prelock_hyg = scan_text_hygiene(prelock_text, label="PRE_EXECUTION_CODE_SHA256.txt")
+        if not prelock_hyg["passed"]:
+            b2_errs.append(f"PRE_EXECUTION_CODE_SHA256.txt hygiene leak: {prelock_hyg['findings']}")
+        prelock_map: dict[str, str] = {}
+        for lno, raw in enumerate(prelock_text.splitlines(), start=1):
+            m = _MANIFEST_LINE_RE.match(raw)
+            if not m:
+                b2_errs.append(f"PRE_EXECUTION_CODE_SHA256.txt malformed line {lno}")
+                continue
+            h_hex, rel = m.group(1), m.group(2)
+            if rel in prelock_map:
+                b2_errs.append(f"PRE_EXECUTION_CODE_SHA256.txt duplicate entry {rel!r}")
+                continue
+            prelock_map[rel] = h_hex
+        if set(prelock_map.keys()) != expected_prelock_keys:
+            b2_errs.append(
+                f"PRE_EXECUTION_CODE_SHA256.txt key set mismatch: missing={sorted(expected_prelock_keys - set(prelock_map))}, extra={sorted(set(prelock_map) - expected_prelock_keys)}"
+            )
+        for rel, expected_sha in sorted(prelock_map.items()):
+            snap_file = bundle_dir / "code_snapshot" / rel
+            try:
+                actual_sha = sha256_regular_file(snap_file)
+                if actual_sha != expected_sha:
+                    b2_errs.append(f"code_snapshot/{rel} hash mismatch vs PRE_EXECUTION_CODE_SHA256.txt")
+            except (OSError, ValueError) as exc:
+                b2_errs.append(f"code_snapshot/{rel} unreadable: {exc}")
+    except (OSError, ValueError) as exc:
+        b2_errs.append(f"PRE_EXECUTION_CODE_SHA256.txt missing or invalid: {exc}")
+
+    lock_time_path = bundle_dir / "LOCK_TIME_1379.txt"
+    try:
+        lt_raw = _read_regular_text(lock_time_path)
+        lt_hyg = scan_text_hygiene(lt_raw, label="LOCK_TIME_1379.txt")
+        if not lt_hyg["passed"]:
+            b2_errs.append(f"LOCK_TIME_1379.txt hygiene leak: {lt_hyg['findings']}")
+        lt_val = lt_raw.strip()
+        if not _ISO_UTC_RE.match(lt_val):
+            b2_errs.append(f"LOCK_TIME_1379.txt not strict ISO-8601 UTC: {lt_val!r}")
+        else:
+            datetime.datetime.strptime(lt_val, "%Y-%m-%dT%H:%M:%SZ")
+    except (OSError, ValueError) as exc:
+        b2_errs.append(f"LOCK_TIME_1379.txt missing or invalid: {exc}")
+
+    try:
+        top_ver_sha = sha256_regular_file(bundle_dir / "verify_ong4_1379.py")
+        snap_ver_sha = sha256_regular_file(bundle_dir / "code_snapshot/ledger/open_ngram/verify_ong4_1379.py")
+        if top_ver_sha != snap_ver_sha:
+            b2_errs.append("Top-level verify_ong4_1379.py diverges from code_snapshot/ledger/open_ngram/verify_ong4_1379.py")
+    except (OSError, ValueError) as exc:
+        b2_errs.append(f"Verifier parity check failed: {exc}")
+
+    checks["fs0102_prelock_and_snapshot_parity"] = {"passed": len(b2_errs) == 0, "errors": b2_errs}
+    if b2_errs:
+        errors.extend([f"fs0102: {e}" for e in b2_errs])
+
+    # 3. Strict FIFO-safe / duplicate-key-safe / NaN-safe JSON and report loading (incl. ctest_results_1379.json B1)
     results_obj: dict[str, Any] | None = None
     summary_obj: dict[str, Any] | None = None
+    ctest_obj: dict[str, Any] | None = None
+    results_raw_text: str | None = None
+    summary_raw_text: str | None = None
+    ctest_raw_text: str | None = None
     report_text: str | None = None
 
     try:
-        loaded = load_strict_json(bundle_dir / "results_1379.json")
+        results_raw_text = _read_regular_text(bundle_dir / "results_1379.json")
+        loaded = json.loads(
+            results_raw_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
         if not isinstance(loaded, dict):
             raise ValueError("results_1379.json must be a JSON object")
         results_obj = loaded
@@ -600,12 +682,30 @@ def verify_bundle(bundle_dir: Path) -> dict[str, Any]:
         errors.append(f"results_json_load: {exc}")
 
     try:
-        loaded_s = load_strict_json(bundle_dir / "verification_summary_1379.json")
+        summary_raw_text = _read_regular_text(bundle_dir / "verification_summary_1379.json")
+        loaded_s = json.loads(
+            summary_raw_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
         if not isinstance(loaded_s, dict):
             raise ValueError("verification_summary_1379.json must be a JSON object")
         summary_obj = loaded_s
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         errors.append(f"summary_json_load: {exc}")
+
+    try:
+        ctest_raw_text = _read_regular_text(bundle_dir / "ctest_results_1379.json")
+        loaded_c = json.loads(
+            ctest_raw_text,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
+        if not isinstance(loaded_c, dict):
+            raise ValueError("ctest_results_1379.json must be a JSON object")
+        ctest_obj = loaded_c
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        errors.append(f"ctest_json_load: {exc}")
 
     try:
         report_text = _read_regular_text(bundle_dir / "REPORT_1379.md")
@@ -730,20 +830,94 @@ def verify_bundle(bundle_dir: Path) -> dict[str, Any]:
         if not cs15_json["passed"]:
             errors.append(f"cs15_json: {cs15_json['violations']}")
 
-    # 5. FS-0095 / FS-0161 bind verification_summary_1379.json side-file strictly
+    # 5. B1 + B3: Strictly validate ctest_results_1379.json and verification_summary_1379.json
+    c_errs: list[str] = []
+    if ctest_obj is None:
+        c_errs.append("ctest_results_1379.json missing or unreadable")
+    else:
+        forb_c = _scan_forbidden_keys(ctest_obj)
+        if forb_c:
+            c_errs.append(f"ctest forbidden keys: {forb_c}")
+        expected_ctest_keys = {"schema", "backend", "targets", "passed", "failed", "skipped", "total", "output_sha256"}
+        if set(ctest_obj.keys()) != expected_ctest_keys:
+            c_errs.append(f"ctest schema keys mismatch: {sorted(ctest_obj.keys())}")
+        if ctest_obj.get("schema") != EXPECTED_CTEST_SCHEMA:
+            c_errs.append(f"ctest schema mismatch: {ctest_obj.get('schema')!r}")
+        if ctest_obj.get("backend") != "CPU":
+            c_errs.append(f"ctest backend must be 'CPU', got {ctest_obj.get('backend')!r}")
+        targets_c = ctest_obj.get("targets")
+        c_passed = ctest_obj.get("passed")
+        c_failed = ctest_obj.get("failed")
+        c_skipped = ctest_obj.get("skipped")
+        c_total = ctest_obj.get("total")
+        if (
+            not isinstance(targets_c, list)
+            or isinstance(c_passed, bool)
+            or isinstance(c_failed, bool)
+            or isinstance(c_skipped, bool)
+            or isinstance(c_total, bool)
+            or not all(isinstance(v, int) for v in (c_passed, c_failed, c_skipped, c_total))
+            or c_failed != 0
+            or c_skipped != 0
+            or c_passed < 5
+            or c_total != c_passed
+            or len(targets_c) != c_total
+        ):
+            c_errs.append(f"ctest counts/targets invalid: {ctest_obj!r}")
+        if not isinstance(ctest_obj.get("output_sha256"), str) or not _HEX64_RE.match(str(ctest_obj.get("output_sha256"))):
+            c_errs.append("ctest output_sha256 must be 64 lowercase hex")
+        cs15_c = scan_cs15_cannot_answer("\n".join(_collect_strings(ctest_obj)))
+        if not cs15_c["passed"]:
+            c_errs.append(f"ctest cs15 violation: {cs15_c['violations']}")
+    checks["b1_ctest_binding"] = {"passed": len(c_errs) == 0, "errors": c_errs}
+    if c_errs:
+        errors.extend([f"b1_ctest: {e}" for e in c_errs])
+
     if summary_obj is not None:
         s_errs: list[str] = []
+        forb_s = _scan_forbidden_keys(summary_obj)
+        if forb_s:
+            s_errs.append(f"summary forbidden keys: {forb_s}")
+        expected_sum_keys = {
+            "schema",
+            "status",
+            "certifies_zero_unknowns",
+            "base_commit_sha",
+            "results_payload_sha256",
+            "coverage",
+            "ctest",
+            "static_gates",
+            "cs01_self_test_lies_expected",
+        }
+        if set(summary_obj.keys()) != expected_sum_keys:
+            s_errs.append(f"summary keys mismatch: {sorted(summary_obj.keys())}")
+        if summary_obj.get("schema") != EXPECTED_SUMMARY_SCHEMA:
+            s_errs.append(f"summary schema mismatch: {summary_obj.get('schema')!r}")
         if summary_obj.get("status") != EXPECTED_STATUS:
             s_errs.append("summary status must be PENDING_DISJOINT_AUDIT")
         if summary_obj.get("certifies_zero_unknowns") is not False:
             s_errs.append("summary certifies_zero_unknowns must be False")
+        if summary_obj.get("base_commit_sha") != EXPECTED_BASE_COMMIT:
+            s_errs.append(f"summary base_commit_sha mismatch: {summary_obj.get('base_commit_sha')!r}")
         if results_obj is not None and summary_obj.get("results_payload_sha256") != results_obj.get("results_payload_sha256"):
             s_errs.append("summary results_payload_sha256 does not match results_1379.json")
+        lies_exp = summary_obj.get("cs01_self_test_lies_expected")
+        if isinstance(lies_exp, bool) or not isinstance(lies_exp, int) or lies_exp < EXPECTED_SELF_TEST_LIES:
+            s_errs.append(f"summary cs01_self_test_lies_expected invalid: {lies_exp!r}")
         cov = summary_obj.get("coverage", {})
         targets = cov.get("targets", []) if isinstance(cov, dict) else []
-        if not isinstance(targets, list) or len(targets) < 2:
+        if not isinstance(cov, dict) or not isinstance(targets, list) or len(targets) < 2:
             s_errs.append("summary coverage targets missing")
         else:
+            if cov.get("relocated") is not True:
+                s_errs.append("summary coverage.relocated must be True")
+            if cov.get("status") != "COVERAGE_OK":
+                s_errs.append(f"summary coverage.status must be COVERAGE_OK, got {cov.get('status')!r}")
+            if cov.get("test_exit_code") != 0:
+                s_errs.append(f"summary coverage.test_exit_code must be 0, got {cov.get('test_exit_code')!r}")
+            thr_pct = cov.get("threshold_pct")
+            if isinstance(thr_pct, bool) or not isinstance(thr_pct, (int, float)) or not math.isfinite(thr_pct) or float(thr_pct) < 95.0:
+                s_errs.append(f"summary coverage.threshold_pct must be >= 95.0, got {thr_pct!r}")
             tot_h = 0
             tot_e = 0
             for t in targets:
@@ -762,11 +936,18 @@ def verify_bundle(bundle_dir: Path) -> dict[str, Any]:
         ctest = summary_obj.get("ctest", {})
         if (
             not isinstance(ctest, dict)
+            or isinstance(ctest.get("failed"), bool)
+            or isinstance(ctest.get("skipped"), bool)
+            or isinstance(ctest.get("passed"), bool)
+            or isinstance(ctest.get("total"), bool)
             or int(ctest.get("failed", 1)) != 0
             or int(ctest.get("skipped", 1)) != 0
             or int(ctest.get("passed", 0)) < 5
+            or int(ctest.get("total", -1)) != int(ctest.get("passed", 0))
         ):
             s_errs.append(f"summary ctest gate failed or skipped: {ctest}")
+        elif ctest_obj is not None and canonical_json_bytes(ctest) != canonical_json_bytes(ctest_obj):
+            s_errs.append("summary.ctest does not match ctest_results_1379.json byte-for-byte")
         sg = summary_obj.get("static_gates", {})
         if (
             not isinstance(sg, dict)
@@ -775,11 +956,34 @@ def verify_bundle(bundle_dir: Path) -> dict[str, Any]:
             or int(sg.get("ast_mocks", 1)) != 0
         ):
             s_errs.append(f"summary static_gates failed: {sg}")
+        cs15_s = scan_cs15_cannot_answer("\n".join(_collect_strings(summary_obj)))
+        checks["cs15_summary"] = cs15_s
+        if not cs15_s["passed"]:
+            s_errs.append(f"summary cs15 violation: {cs15_s['violations']}")
         checks["fs0095_summary_binding"] = {"passed": len(s_errs) == 0, "errors": s_errs}
         if s_errs:
             errors.extend([f"fs0095: {e}" for e in s_errs])
 
-    # 6. Report CS15 + Deslop + Hygiene
+    # 6. Hygiene across ALL JSON + Report artifacts (B3) + Report CS15 + Deslop
+    json_hyg_findings: list[dict[str, Any]] = []
+    for label, raw_txt in (
+        ("results_1379.json", results_raw_text),
+        ("verification_summary_1379.json", summary_raw_text),
+        ("ctest_results_1379.json", ctest_raw_text),
+    ):
+        if raw_txt is not None:
+            h_res = scan_text_hygiene(raw_txt, label=label)
+            if not h_res["passed"]:
+                json_hyg_findings.extend(h_res["findings"])
+    checks["hygiene_json_artifacts"] = {
+        "passed": len(json_hyg_findings) == 0,
+        "status": "HYGIENE_OK" if not json_hyg_findings else "HYGIENE_FAIL",
+        "n_findings": len(json_hyg_findings),
+        "findings": json_hyg_findings,
+    }
+    if json_hyg_findings:
+        errors.append(f"hygiene_json_artifacts: {json_hyg_findings}")
+
     if report_text is not None:
         cs15_rep = scan_cs15_cannot_answer(report_text)
         checks["cs15_report"] = cs15_rep
@@ -816,7 +1020,7 @@ def _restamp_results_and_manifest(scratch_dir: Path, res_obj: dict[str, Any]) ->
 
 
 def run_self_test_lies(bundle_dir: Path) -> dict[str, Any]:
-    """Run 10/10 re-stamped planted lies on FS-0080/0154 writable copies of bundle_dir (0555/0444 safe)."""
+    """Run 14/14 re-stamped planted lies on FS-0080/0154 writable copies of bundle_dir (0555/0444 safe)."""
     clean_v = verify_bundle(bundle_dir)
     if not clean_v["passed"]:
         return {
@@ -824,7 +1028,7 @@ def run_self_test_lies(bundle_dir: Path) -> dict[str, Any]:
             "passed": False,
             "status": "CLEAN_BUNDLE_FAILED",
             "caught": 0,
-            "total": 10,
+            "total": EXPECTED_SELF_TEST_LIES,
             "clean_errors": clean_v["errors"],
             "lies": [],
         }
@@ -991,6 +1195,93 @@ def run_self_test_lies(bundle_dir: Path) -> dict[str, Any]:
         lies.append({
             "id": "L10_FS0161_MISSING_AND_MALFORMED_SHA256SUMS_NONCRASH",
             "caught": (not v10a["passed"]) and (not v10b["passed"]),
+        })
+
+        # L11 (B1): Forged ctest_results_1379.json (failed=5, raw NaN, and deleted) + re-stamp
+        d11a = _scratch("l11a_ctest_fail")
+        c11 = load_strict_json(d11a / "ctest_results_1379.json")
+        c11["failed"] = 5
+        c11["passed"] = 0
+        _atomic_write_bytes(d11a / "ctest_results_1379.json", canonical_json_bytes(c11))
+        write_sha256sums(d11a)
+        v11a = verify_bundle(d11a)
+
+        d11b = _scratch("l11b_ctest_nan")
+        raw11 = (d11b / "ctest_results_1379.json").read_text(encoding="utf-8")
+        _atomic_write_bytes(d11b / "ctest_results_1379.json", raw11.replace('"failed":0', '"failed":NaN', 1).encode("utf-8"))
+        write_sha256sums(d11b)
+        v11b = verify_bundle(d11b)
+
+        d11c = _scratch("l11c_ctest_del")
+        (d11c / "ctest_results_1379.json").unlink()
+        write_sha256sums(d11c)
+        v11c = verify_bundle(d11c)
+        lies.append({
+            "id": "L11_B1_CTEST_SIDEFILE_TAMPER_NAN_DELETE",
+            "caught": (not v11a["passed"]) and (not v11b["passed"]) and (not v11c["passed"]),
+        })
+
+        # L12 (B2): Corrupted PRE_EXECUTION_CODE_SHA256, gutted C++ header, deleted LOCK_TIME, & diverged snapshot verifier
+        d12a = _scratch("l12a_prelock")
+        pl12 = (d12a / "PRE_EXECUTION_CODE_SHA256.txt").read_text(encoding="utf-8")
+        _atomic_write_bytes(
+            d12a / "PRE_EXECUTION_CODE_SHA256.txt",
+            re.sub(r"^[0-9a-f]{64}", "0" * 64, pl12, count=1, flags=re.MULTILINE).encode("utf-8"),
+        )
+        write_sha256sums(d12a)
+        v12a = verify_bundle(d12a)
+
+        d12b = _scratch("l12b_gutted_cpp")
+        _atomic_write_bytes(d12b / "code_snapshot/native/include/ingine/ngram_self_healing.h", b"// gutted\n")
+        write_sha256sums(d12b)
+        v12b = verify_bundle(d12b)
+
+        d12c = _scratch("l12c_del_locktime")
+        (d12c / "LOCK_TIME_1379.txt").unlink()
+        write_sha256sums(d12c)
+        v12c = verify_bundle(d12c)
+
+        d12d = _scratch("l12d_snap_verifier_diverge")
+        _atomic_write_bytes(d12d / "code_snapshot/ledger/open_ngram/verify_ong4_1379.py", b"print('FAKE')\n")
+        write_sha256sums(d12d)
+        v12d = verify_bundle(d12d)
+        lies.append({
+            "id": "L12_B2_PRELOCK_GUTTED_SNAPSHOT_AND_VERIFIER_DIVERGENCE",
+            "caught": (not v12a["passed"]) and (not v12b["passed"]) and (not v12c["passed"]) and (not v12d["passed"]),
+        })
+
+        # L13 (B3): Forbidden key + forged summary metadata (total=99, base_commit_sha, relocated=False, threshold=10.0)
+        d13 = _scratch("l13_summary_forged")
+        s13 = load_strict_json(d13 / "verification_summary_1379.json")
+        s13["audit_passed"] = True
+        s13["base_commit_sha"] = "deadbeef" * 5
+        s13["ctest"]["total"] = 99
+        s13["coverage"]["relocated"] = False
+        s13["coverage"]["threshold_pct"] = 10.0
+        _atomic_write_bytes(d13 / "verification_summary_1379.json", canonical_json_bytes(s13))
+        write_sha256sums(d13)
+        v13 = verify_bundle(d13)
+        lies.append({
+            "id": "L13_B3_SUMMARY_FORBIDDEN_AND_FORGED_FIELDS",
+            "caught": (not v13["passed"]) and (not v13["checks"]["fs0095_summary_binding"]["passed"]),
+        })
+
+        # L14 (B3): Private path + GPU UUID hygiene leak + live-H100 CS15 over-claim inside verification_summary_1379.json
+        d14 = _scratch("l14_summary_leak_cs15")
+        s14 = load_strict_json(d14 / "verification_summary_1379.json")
+        fake_path = "/" + "ho" + "me/u/secret"
+        fake_uuid = "GPU-" + "6f2541c5-80ed-71d7-5892-8fe9af1398eb"
+        s14["coverage"]["status"] = f"COVERAGE_OK {fake_path} {fake_uuid} proves live H100 tok/s speedup"
+        _atomic_write_bytes(d14 / "verification_summary_1379.json", canonical_json_bytes(s14))
+        write_sha256sums(d14)
+        v14 = verify_bundle(d14)
+        lies.append({
+            "id": "L14_B3_SUMMARY_LEAK_GPU_UUID_AND_CS15",
+            "caught": (
+                (not v14["passed"])
+                and (not v14["checks"]["hygiene_json_artifacts"]["passed"])
+                and (not v14["checks"]["cs15_summary"]["passed"])
+            ),
         })
     finally:
         remove_tree_force_writable(parent_tmp)

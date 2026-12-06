@@ -339,6 +339,66 @@ void test_suffix_drafter_integrated_governed_ring_and_cost_guard_parity() {
   CHECK(ntel.harvest_promoted_spans == 0);
   CHECK(ntel.harvest_rejected_spans == 0);
   CHECK(ntel.harvest_tombstone_blocks == 0);
+
+  // C1 regression: suffix misses during probe-ready state MUST NOT inflate probe_rounds,
+  // and ForceOn record_verification_timed keeps voi_state == ACT_FAST / in_cooloff == false.
+  {
+    NgramDraftConfig pcfg;
+    pcfg.policy = NgramDraftPolicy::Auto;
+    pcfg.min_n = 3;
+    pcfg.max_n = 3;
+    pcfg.gamma = 3;
+    pcfg.cost_guard_min_cooloff_steps = 2;
+    pcfg.cost_guard_max_cooloff_steps = 2;
+    SuffixNgramDrafter pd(pcfg);
+    pd.prime(std::vector<std::int32_t>{100, 101, 102, 103, 104, 100, 101, 102});
+    pd.record_one_token_time_us(10000.0);
+    pd.record_verification_timed(3, 0, 15000.0);
+    pd.record_verification_timed(3, 0, 15000.0);
+    CHECK(pd.telemetry().voi_state == VoiState::MuteStfu);
+    // Burn the 2 cooloff steps -> now probe-ready.
+    CHECK(pd.propose(3, draft_out, 1) == 0);
+    CHECK(pd.propose(3, draft_out, 1) == 0);
+    // Append unique non-matching suffix -> 5 suffix misses MUST NOT increment probe_rounds.
+    pd.append(900);
+    pd.append(901);
+    pd.append(902);
+    for (int m = 0; m < 5; ++m) {
+      CHECK(pd.propose(3, draft_out, 1) == 0);
+    }
+    CHECK(pd.cost_guard_telemetry().probe_rounds == 0);
+
+    // ForceOn keeps voi_state == ACT_FAST even after slow 0-accept verify rounds.
+    NgramDraftConfig fcfg = pcfg;
+    fcfg.policy = NgramDraftPolicy::ForceOn;
+    SuffixNgramDrafter fd(fcfg);
+    fd.prime(std::vector<std::int32_t>{100, 101, 102, 103, 104, 100, 101, 102});
+    fd.record_one_token_time_us(10000.0);
+    fd.record_verification_timed(3, 0, 15000.0);
+    fd.record_verification_timed(3, 0, 15000.0);
+    CHECK(fd.telemetry().voi_state == VoiState::ActFast);
+    CHECK(!fd.telemetry().in_cooloff);
+    CHECK(fd.propose(3, draft_out, 1) > 0);
+  }
+
+  // C2 regression: OracleGatedNgramRing rejects oversized single span exceeding max_ring_tokens.
+  {
+    OracleHarvestConfig small_cfg;
+    small_cfg.tokenizer_sha256 = tok_pin;
+    small_cfg.min_n = 3;
+    small_cfg.max_n = 4;
+    small_cfg.max_ring_tokens = 64;
+    OracleGatedNgramRing small_ring(small_cfg);
+    std::vector<std::int32_t> big_span(100, 7);
+    bool threw_big = false;
+    try {
+      (void)small_ring.stage_span(big_span, "oversized_100");
+    } catch (const std::invalid_argument&) {
+      threw_big = true;
+    }
+    CHECK(threw_big);
+    CHECK(small_ring.ring_token_count() <= 64);
+  }
 }
 
 }  // namespace
