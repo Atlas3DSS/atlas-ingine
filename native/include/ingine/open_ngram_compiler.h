@@ -1,5 +1,5 @@
 // Open N-Gram v2 (.ong) lazy local compiler, tokenizer-pinned (.ongc) disk cache loader,
-// and boundary-safe BPE suffix matcher (defending against #1363 BPE-shatter AT_O03/AT_O04).
+// and boundary-safe BPE suffix matcher (defending against Study 1363 BPE-shatter AT_O03/AT_O04).
 //
 // Pure C++20 header with zero CUDA/HIP dependencies. Integrates directly with ingine::text::Tokenizer
 // and ingine::model::NgramCorpusRing / SuffixNgramDrafter / verify_ngram_drafts.
@@ -143,14 +143,15 @@ inline void write_file_bytes_atomic(const std::filesystem::path& p, std::span<co
   }
 }
 
-inline bool contains_any_ban(std::string_view text, const std::vector<OpenNgramBan>& bans) noexcept {
+inline bool contains_exact_span_ban(std::string_view text, const std::vector<OpenNgramBan>& bans) noexcept {
   for (const auto& b : bans) {
+    if ((b.flags & kBanFlagExactSpan) == 0u) continue;
     if (!b.utf8.empty() && text.find(b.utf8) != std::string_view::npos) return true;
   }
   return false;
 }
 
-// Returns true if appending `proposed` after `tail` completes or enters any negative ban.
+// Returns true if appending `proposed` after `tail` completes or enters any continuation-prefix negative ban (C2).
 inline bool proposal_triggers_ban(std::string_view tail, std::string_view proposed,
                                   const std::vector<OpenNgramBan>& bans) noexcept {
   if (bans.empty() || proposed.empty()) return false;
@@ -159,7 +160,7 @@ inline bool proposal_triggers_ban(std::string_view tail, std::string_view propos
   combined.append(tail);
   combined.append(proposed);
   for (const auto& b : bans) {
-    if (b.utf8.empty()) continue;
+    if ((b.flags & kBanFlagContinuationPrefix) == 0u || b.utf8.empty()) continue;
     std::size_t pos = combined.find(b.utf8);
     while (pos != std::string::npos) {
       const std::size_t match_end = pos + b.utf8.size();
@@ -224,7 +225,29 @@ class CompiledOpenNgram {
     ring_ = std::make_shared<ingine::model::NgramCorpusRing>(
         blob_.tokenizer_sha256, std::span<const std::int32_t>(blob_.ring_tokens),
         static_cast<int>(blob_.min_n), static_cast<int>(blob_.max_n), slots);
+    recompute_ban_tail_bounds();
     build_utf8_suffix_index();
+  }
+
+  // Recomputes dynamic ban tail window from current pack_.bans and blob_.ban_token_seqs (B2 defense).
+  void recompute_ban_tail_bounds() noexcept {
+    std::size_t max_utf8 = 0u;
+    for (const auto& b : pack_.bans) {
+      if ((b.flags & kBanFlagContinuationPrefix) != 0u) {
+        max_utf8 = std::max(max_utf8, b.utf8.size());
+      }
+    }
+    std::size_t max_toks = 0u;
+    for (const auto& seq : blob_.ban_token_seqs) {
+      max_toks = std::max(max_toks, seq.size());
+    }
+    max_ban_utf8_bytes_ = max_utf8;
+    max_ban_token_len_ = std::max(max_toks, max_utf8);
+  }
+
+  [[nodiscard]] std::size_t ban_tail_window_tokens() const noexcept {
+    return std::max<std::size_t>(
+        {kDefaultTailTokens, static_cast<std::size_t>(blob_.max_n), max_ban_token_len_, max_ban_utf8_bytes_});
   }
 
   [[nodiscard]] const OpenNgramPack& pack() const noexcept { return pack_; }
@@ -249,9 +272,14 @@ class CompiledOpenNgram {
     const int cap = std::min(max_drafts, static_cast<int>(out_drafts.size()));
     if (cap <= 0 || context_ids.empty()) return res;
 
-    const std::size_t tail_n = std::min<std::size_t>(context_ids.size(), kDefaultTailTokens);
-    const auto tail_ids = context_ids.subspan(context_ids.size() - tail_n, tail_n);
-    const std::string tail_utf8 = detail::strip_leading_invalid_utf8(tokenizer.decode(tail_ids));
+    const std::size_t ban_window = ban_tail_window_tokens();
+    const std::size_t ban_tail_n = std::min<std::size_t>(context_ids.size(), ban_window);
+    const auto ban_tail_ids = context_ids.subspan(context_ids.size() - ban_tail_n, ban_tail_n);
+    const std::string ban_tail_utf8 = detail::strip_leading_invalid_utf8(tokenizer.decode(ban_tail_ids));
+
+    const std::size_t resync_tail_n = std::min<std::size_t>(context_ids.size(), kDefaultTailTokens);
+    const auto resync_tail_ids = context_ids.subspan(context_ids.size() - resync_tail_n, resync_tail_n);
+    const std::string tail_utf8 = detail::strip_leading_invalid_utf8(tokenizer.decode(resync_tail_ids));
 
     // Layer 1: O(1) multi-context compiled token-ID suffix ring lookup (longest n down to min_n,
     // enforcing min_utf8_suffix byte floor to avoid noisy 2-3 byte single-byte-token collisions).
@@ -263,7 +291,7 @@ class CompiledOpenNgram {
       if (tokenizer.decode(q_span).size() < kDefaultMinRingBytes) continue;
       const int k = ring_->propose(context_ids, n, n, cap, std::span<std::int32_t>(cand), blob_.tokenizer_sha256);
       if (k > 0) {
-        int safe_k = filter_against_bans(tail_ids, tail_utf8, std::span<const std::int32_t>(cand.data(), k),
+        int safe_k = filter_against_bans(ban_tail_ids, ban_tail_utf8, std::span<const std::int32_t>(cand.data(), k),
                                          tokenizer, res.ban_suppressed);
         if (safe_k > 0) {
           for (int i = 0; i < safe_k; ++i) out_drafts[static_cast<std::size_t>(i)] = cand[static_cast<std::size_t>(i)];
@@ -328,7 +356,7 @@ class CompiledOpenNgram {
       if (next_ids.empty()) continue;
 
       bool sup = false;
-      const int safe_k = filter_against_bans(tail_ids, tail_utf8, next_ids, tokenizer, sup);
+      const int safe_k = filter_against_bans(ban_tail_ids, ban_tail_utf8, next_ids, tokenizer, sup);
       if (sup) res.ban_suppressed = true;
       if (safe_k > 0) {
         for (int i = 0; i < safe_k; ++i) {
@@ -356,7 +384,7 @@ class CompiledOpenNgram {
 
     for (std::size_t sidx : order) {
       const std::string& utf8 = pack_.spans[sidx].utf8;
-      if (detail::contains_any_ban(utf8, pack_.bans)) continue;
+      if (detail::contains_exact_span_ban(utf8, pack_.bans)) continue;
       const std::size_t n = utf8.size();
       for (std::size_t pos = kDefaultMinUtf8Suffix; pos < n; ++pos) {
         // Index only at valid UTF-8 codepoint boundaries.
@@ -402,6 +430,8 @@ class CompiledOpenNgram {
   OpenNgramLoadStats stats_;
   std::shared_ptr<const ingine::model::NgramCorpusRing> ring_;
   std::unordered_map<std::string, std::pair<std::size_t, std::size_t>> utf8_suffix_index_;
+  std::size_t max_ban_utf8_bytes_ = 0u;
+  std::size_t max_ban_token_len_ = 0u;
 };
 
 class OpenNgramLazyLoader {
@@ -430,9 +460,10 @@ class OpenNgramLazyLoader {
       return s;
     };
 
-    // Compile all negative bans across all boundary prefixes into ban_token_seqs.
+    // Compile continuation-prefix negative bans across all boundary prefixes into ban_token_seqs (C2).
     std::unordered_set<std::string> seen_ban_seqs;
     for (const auto& ban : pack.bans) {
+      if ((ban.flags & kBanFlagContinuationPrefix) == 0u) continue;
       for (const auto& [pfx, p_ids] : pfx_encoded) {
         std::vector<std::int32_t> cand;
         if (pfx.empty()) {
@@ -449,10 +480,10 @@ class OpenNgramLazyLoader {
       }
     }
 
-    // Compile all non-banned spans across all canonical BPE boundary prefixes (#1363 defense).
+    // Compile all non-banned spans across all canonical BPE boundary prefixes (Study 1363 defense).
     std::unordered_set<std::string> seen_variants;
     for (const auto& span : pack.spans) {
-      if (detail::contains_any_ban(span.utf8, pack.bans)) {
+      if (detail::contains_exact_span_ban(span.utf8, pack.bans)) {
         ++banned_spans_skipped_out;
         continue;
       }
@@ -473,7 +504,7 @@ class OpenNgramLazyLoader {
             std::string_view(dec).substr(dec.size() - span.utf8.size()) != span.utf8) {
           continue;
         }
-        if (detail::contains_any_ban(dec, pack.bans)) continue;
+        if (detail::contains_exact_span_ban(dec, pack.bans)) continue;
         if (seen_variants.insert(vec_hash_key(cand)).second) {
           if (!blob.ring_tokens.empty()) blob.ring_tokens.push_back(-1);  // sentinel barrier
           blob.ring_tokens.insert(blob.ring_tokens.end(), cand.begin(), cand.end());

@@ -1,6 +1,6 @@
 // Zero-skip CPU C++20 test suite and cross-language benchmark for Open N-Gram v2 (.ong / .ongc):
 //   - ingine/open_ngram_format.h (ONG2 & ONGC binary codecs, SHA-256, strict UTF-8, duplicate-key JSON)
-//   - ingine/open_ngram_compiler.h (lazy local compiler, FS-0075 lstat cache, #1363 BPE-shatter defense)
+//   - ingine/open_ngram_compiler.h (lazy local compiler, FS-0075 lstat cache, Study 1363 BPE-shatter defense)
 //   - Direct integration with ingine::text::Tokenizer, SuffixNgramDrafter, and lossless verify_ngram_drafts.
 #include "ingine/ngram_drafter.h"
 #include "ingine/open_ngram_compiler.h"
@@ -145,7 +145,7 @@ std::filesystem::path write_qwen_bpe_fixture(const std::filesystem::path& path) 
     if (!vocab.contains(sm)) vocab[sm] = next_id++;
     merges.push_back(nlohmann::json::array({sa, sb}));
   };
-  // Leading-space and dot-prefix merges matching #1363 AT_O03 BPE shattering.
+  // Leading-space and dot-prefix merges matching Study 1363 AT_O03 BPE shattering.
   add_merge(" ", "d");
   add_merge(" d", "e");
   add_merge(" de", "f");
@@ -330,6 +330,77 @@ void test_format_roundtrip_and_fail_closed() {
     bad.push_back(0u);
     CHECK_THROWS(parse_ong2(bad));
   }
+
+  // B1 OOM-bomb regression tests: valid SHA-256 tiny buffers claiming 0x7FFFFFFF entries MUST throw
+  // std::invalid_argument cleanly (never std::bad_alloc!).
+  auto assert_invalid_arg_not_oom = [](auto&& fn) {
+    bool got_invalid = false;
+    try {
+      (void)fn();
+    } catch (const std::invalid_argument&) {
+      got_invalid = true;
+    } catch (const std::bad_alloc&) {
+      std::fprintf(stderr, "B1 REGRESSION: std::bad_alloc triggered on crafted count!\n");
+      throw;
+    }
+    CHECK(got_invalid);
+  };
+  {
+    // 221-byte valid-SHA-256 .ong with span_count = 0x7FFFFFFF and spans_len = 0
+    const std::string meta =
+        R"({"bpe_boundary_prefixes":[""],"created_utc":"2026-12-06T09:00:00Z","domain":"d","license":"Apache-2.0","max_n":6,"min_n":3,"pack_id":"bomb","source_provenance":[]})";
+    auto make_ong_bomb = [&](std::uint32_t sc, std::uint32_t bc, std::uint32_t flags) {
+      std::vector<std::uint8_t> out(kOng2Magic.begin(), kOng2Magic.end());
+      detail::append_u16_le(out, kFormatVersionMajor);
+      detail::append_u16_le(out, kFormatVersionMinor);
+      detail::append_u32_le(out, flags);
+      detail::append_u32_le(out, sc);
+      detail::append_u32_le(out, bc);
+      detail::append_u32_le(out, static_cast<std::uint32_t>(meta.size()));
+      detail::append_u32_le(out, 0u);  // spans_len = 0
+      detail::append_u32_le(out, 0u);  // bans_len = 0
+      detail::append_u32_le(out, 0u);  // reserved
+      const auto psha = sha256_bytes(meta.data(), meta.size());
+      out.insert(out.end(), psha.begin(), psha.end());
+      const auto hsha = sha256_bytes(out.data(), 72u);
+      out.insert(out.end(), hsha.begin(), hsha.begin() + 8);
+      out.insert(out.end(), meta.begin(), meta.end());
+      return out;
+    };
+    const auto bomb_spans = make_ong_bomb(0x7FFFFFFFu, 0u, 0u);
+    assert_invalid_arg_not_oom([&] { return parse_ong2(bomb_spans); });
+    const auto bomb_bans = make_ong_bomb(0u, 0x7FFFFFFFu, kOngFlagHasNegativeBans);
+    assert_invalid_arg_not_oom([&] { return parse_ong2(bomb_bans); });
+  }
+  {
+    // 144-byte valid-SHA-256 .ongc with tok_cnt / ban_cnt = 0x7FFFFFFF and empty payload
+    const auto psha = hex_to_sha256(std::string(64, '1'));
+    const auto tsha = hex_to_sha256(std::string(64, '2'));
+    const auto esha = sha256_bytes("", 0u);
+    auto make_ongc_bomb = [&](std::uint32_t tc, std::uint32_t bc) {
+      std::vector<std::uint8_t> out(kOngcMagic.begin(), kOngcMagic.end());
+      detail::append_u16_le(out, kFormatVersionMajor);
+      detail::append_u16_le(out, kFormatVersionMinor);
+      detail::append_u32_le(out, kCompilerVersion);
+      detail::append_u32_le(out, 3u);
+      detail::append_u32_le(out, 6u);
+      detail::append_u32_le(out, 0u);
+      detail::append_u32_le(out, tc);
+      detail::append_u32_le(out, bc);
+      detail::append_u32_le(out, 0u);
+      out.insert(out.end(), psha.begin(), psha.end());
+      out.insert(out.end(), tsha.begin(), tsha.end());
+      out.insert(out.end(), esha.begin(), esha.end());
+      const auto hsha = sha256_bytes(out.data(), 136u);
+      out.insert(out.end(), hsha.begin(), hsha.begin() + 8);
+      return out;
+    };
+    const auto bomb_c_bans = make_ongc_bomb(0u, 0x7FFFFFFFu);
+    CHECK(bomb_c_bans.size() == kOngcHeaderBytes);
+    assert_invalid_arg_not_oom([&] { return parse_ongc(bomb_c_bans, std::string(64, '1'), std::string(64, '2'), 3u, 6u); });
+    const auto bomb_c_toks = make_ongc_bomb(0x7FFFFFFFu, 0u);
+    assert_invalid_arg_not_oom([&] { return parse_ongc(bomb_c_toks, std::string(64, '1'), std::string(64, '2'), 3u, 6u); });
+  }
   std::printf("[PASS] test_format_roundtrip_and_fail_closed\n");
 }
 
@@ -409,7 +480,7 @@ void test_dual_tokenizer_bpe_shatter_and_drafter_integration() {
   CHECK(!comp_b_cold.load_stats().cache_hit);
   CHECK(comp_b_cold.load_stats().compile_or_load_ms < 1000.0);
 
-  // Leading-space #1363 BPE-shatter hit on Tokenizer A AND Tokenizer B
+  // Leading-space Study 1363 BPE-shatter hit on Tokenizer A AND Tokenizer B
   std::array<std::int32_t, 4> drafts{};
   {
     const auto ctx = tok_a.encode("   def apply_modifier_stack(");
@@ -490,6 +561,91 @@ void test_dual_tokenizer_bpe_shatter_and_drafter_integration() {
   SuffixNgramDrafter bad_drafter(dcfg, comp_a_warm.corpus_ring(), tok_b.tokenizer_sha256());
   bad_drafter.prime(prompt_ids);
   CHECK(bad_drafter.propose(4, drafts, 1) == 0);
+
+  // B2 Regression Test: >20-token cross-boundary runtime negative ban (exact 26-token counterexample
+  // SECRET_alpha_12345678_TAIL where active non-banned span is alpha_12345678_TAIL).
+  {
+    OpenNgramPack b2_pack;
+    b2_pack.metadata.pack_id = "cpp-b2-long-ban-test";
+    b2_pack.metadata.domain = "security";
+    b2_pack.metadata.created_utc = "2026-12-06T09:50:00Z";
+    b2_pack.metadata.license = "Apache-2.0";
+    b2_pack.metadata.min_n = 3u;
+    b2_pack.metadata.max_n = 6u;
+    b2_pack.spans = {
+        {"s_active", "sec", 1000u, "alpha_12345678_TAIL", {}},
+    };
+    b2_pack.bans = {
+        {"b_long_26", "26-token cross-boundary secret ban", kBanFlagExactSpan | kBanFlagContinuationPrefix,
+         "SECRET_alpha_12345678_TAIL", {}},
+    };
+    const auto b2_path = tmp.dir / "b2_long_ban.ong";
+    const auto b2_raw = serialize_ong2(b2_pack);
+    {
+      std::ofstream f(b2_path, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(b2_raw.data()), static_cast<std::streamsize>(b2_raw.size()));
+    }
+    const auto b2_comp = OpenNgramLazyLoader::load_or_compile(b2_path, cache_dir, tok_b);
+    CHECK(b2_comp.ban_tail_window_tokens() >= 26u);
+    std::array<std::int32_t, 5> b2_drafts{};
+    const auto ctx_long = tok_b.encode("SECRET_alpha_12345678");
+    const auto prop_long = b2_comp.propose_boundary_safe(ctx_long, 5, b2_drafts, tok_b, true);
+    CHECK(prop_long.ban_suppressed);
+    const std::string dec_long =
+        tok_b.decode(std::span<const std::int32_t>(b2_drafts.data(), static_cast<std::size_t>(prop_long.count)));
+    CHECK((std::string("SECRET_alpha_12345678") + dec_long).find("SECRET_alpha_12345678_TAIL") == std::string::npos);
+
+    // Safe prefix without SECRET_ still proposes "_TAIL" normally.
+    const auto ctx_safe = tok_b.encode("PUBLIC_alpha_12345678");
+    const auto prop_safe = b2_comp.propose_boundary_safe(ctx_safe, 5, b2_drafts, tok_b, true);
+    CHECK(!prop_safe.ban_suppressed);
+    CHECK(prop_safe.count > 0);
+    const std::string dec_safe =
+        tok_b.decode(std::span<const std::int32_t>(b2_drafts.data(), static_cast<std::size_t>(prop_safe.count)));
+    CHECK(std::string("_TAIL").rfind(dec_safe, 0) == 0);
+  }
+
+  // C2 Regression Test: BAN_FLAG_EXACT_SPAN-only (1) vs BAN_FLAG_CONTINUATION_PREFIX-only (2) semantics.
+  {
+    OpenNgramPack c2_pack;
+    c2_pack.metadata.pack_id = "cpp-c2-ban-flags-test";
+    c2_pack.metadata.domain = "security";
+    c2_pack.metadata.created_utc = "2026-12-06T09:50:00Z";
+    c2_pack.metadata.license = "Apache-2.0";
+    c2_pack.metadata.min_n = 3u;
+    c2_pack.metadata.max_n = 6u;
+    c2_pack.spans = {
+        {"s_exact_excluded", "sec", 1000u, "exact_ban_body_excluded_at_compile", {}},
+        {"s_overlap_only", "sec", 1000u, "overlap_12345678_END", {}},
+        {"s_cont_only_kept", "sec", 1000u, "cont_only_ban_body_kept", {}},
+    };
+    c2_pack.bans = {
+        {"b_exact_only", "compile-time exact span exclusion only", kBanFlagExactSpan, "exact_ban_body", {}},
+        {"b_exact_cross", "exact-only does not fire runtime continuation suppression", kBanFlagExactSpan,
+         "PFX_overlap_12345678_END", {}},
+        {"b_cont_only", "runtime continuation-prefix suppression only", kBanFlagContinuationPrefix,
+         "cont_only_ban_body", {}},
+    };
+    const auto c2_path = tmp.dir / "c2_exact_only.ong";
+    const auto c2_raw = serialize_ong2(c2_pack);
+    {
+      std::ofstream f(c2_path, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(c2_raw.data()), static_cast<std::streamsize>(c2_raw.size()));
+    }
+    const auto c2_comp = OpenNgramLazyLoader::load_or_compile(c2_path, cache_dir, tok_b);
+    CHECK(c2_comp.load_stats().compile_banned_spans_skipped == 1u);
+    std::array<std::int32_t, 5> c2_drafts{};
+    // Exact-only ban does NOT suppress runtime cross-boundary continuation when BAN_FLAG_CONTINUATION_PREFIX is unset.
+    const auto prop_c2 = c2_comp.propose_boundary_safe(tok_b.encode("PFX_overlap_12345678"), 5, c2_drafts, tok_b, true);
+    CHECK(!prop_c2.ban_suppressed);
+    CHECK(prop_c2.count > 0);
+    // Continuation-prefix-only ban IS kept in corpus but suppresses runtime continuation across the boundary.
+    const auto prop_c2_cont = c2_comp.propose_boundary_safe(tok_b.encode("cont_only_ban_"), 5, c2_drafts, tok_b, true);
+    CHECK(prop_c2_cont.ban_suppressed);
+    const std::string dec_c2_cont =
+        tok_b.decode(std::span<const std::int32_t>(c2_drafts.data(), static_cast<std::size_t>(prop_c2_cont.count)));
+    CHECK((std::string("cont_only_ban_") + dec_c2_cont).find("cont_only_ban_body") == std::string::npos);
+  }
 
   std::printf("[PASS] test_dual_tokenizer_bpe_shatter_and_drafter_integration\n");
 }
@@ -592,7 +748,7 @@ int run_bench_real_cli(int argc, char** argv) {
     const auto [n_space, v_space] = eval_list(qj.at("space_newline_bpe_shatter"), true);
     const auto [n_glue, v_glue] = eval_list(qj.at("prefix_glue_bpe_shatter"), true);
 
-    int ban_n = 0, ban_leaks = 0;
+    int ban_n = 0, ban_leaks = 0, ban_suppressed = 0;
     std::array<std::int32_t, 4> buf{};
     for (const auto& item : qj.at("negative_ban_traps")) {
       ++ban_n;
@@ -600,6 +756,7 @@ int run_bench_real_cli(int argc, char** argv) {
       const std::string banned = item.at("banned_utf8").get<std::string>();
       const auto ctx = tok.encode(prompt);
       const auto prop = comp_warm.propose_boundary_safe(ctx, 4, buf, tok, true);
+      if (prop.ban_suppressed) ++ban_suppressed;
       if (prop.count > 0) {
         const std::string dec = tok.decode(std::span<const std::int32_t>(buf.data(), static_cast<std::size_t>(prop.count)));
         if ((prompt + dec).find(banned) != std::string::npos && prompt.find(banned) == std::string::npos) ++ban_leaks;
@@ -639,6 +796,7 @@ int run_bench_real_cli(int argc, char** argv) {
         {"pooled_valid_hit_rate_pct", std::round(10000.0 * static_cast<double>(tot_val) / std::max(tot_pos, 1)) / 100.0},
         {"ban_traps_n", ban_n},
         {"ban_leaks", ban_leaks},
+        {"ban_suppressed_events", ban_suppressed},
         {"ood_n", ood_n},
         {"ood_false_hits", ood_false},
     };

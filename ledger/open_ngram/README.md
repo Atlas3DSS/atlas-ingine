@@ -14,11 +14,11 @@ Both C++20 (`native/include/ingine/open_ngram_format.h`) and Python (`ledger/ope
   - `header_sha256_prefix[8]` over bytes `0..72`
 - **Metadata (`meta_len` bytes):** Compact sorted-key UTF-8 JSON (strictly rejecting `NaN`/`Infinity` and duplicate keys) holding `pack_id`, `domain`, `created_utc`, `license`, `min_n`, `max_n`, `bpe_boundary_prefixes`, and sorted `source_provenance` SHA-256 records.
 - **Canonical Spans (`spans_len` bytes):** Records sorted strictly by `(span_id_utf8, span_sha256)`, each carrying `weight_milli`, exact `span_sha256`, and NUL-free strict UTF-8 bytes.
-- **Optional Negative Bans (`bans_len` bytes):** Records sorted strictly by `(ban_id_utf8, ban_sha256)`, suppressing banned UTF-8 continuations at both compile time and runtime across all BPE slicings.
+- **Optional Negative Bans (`bans_len` bytes):** Records sorted strictly by `(ban_id_utf8, ban_sha256)`. `BAN_FLAG_EXACT_SPAN` (`1`) suppresses matching spans at compile time; `BAN_FLAG_CONTINUATION_PREFIX` (`2`) enforces runtime continuation suppression over a dynamic tail window sized to at least `max(10, max_n, max_ban_token_len, max_ban_utf8_bytes)`.
 
-## Boundary-Safe BPE Suffix Matching (`#1363` Defense)
+## Boundary-Safe BPE Suffix Matching (Study 1363 Defense)
 
-1. **Multi-context boundary-variant compilation:** Each non-banned canonical UTF-8 span is compiled across canonical boundary prefixes (`""`, `" "`, `"\n"`, `"."`, `"("`, `"\""`) into a sentinel-delimited (`-1`) token ring keyed by `tokenizer_sha256`, defeating `#1363 AT_O03` leading-space and punctuation BPE shattering in O(1) lookup.
+1. **Multi-context boundary-variant compilation:** Each non-banned canonical UTF-8 span is compiled across canonical boundary prefixes (`""`, `" "`, `"\n"`, `"."`, `"("`, `"\""`) into a sentinel-delimited (`-1`) token ring keyed by `tokenizer_sha256`, defeating Study 1363 AT_O03 leading-space and punctuation BPE shattering in O(1) lookup.
 2. **Byte-boundary resync fallback:** On token-ring miss caused by arbitrary prefix glue, the matcher decodes a bounded trailing context window, matches the longest canonical UTF-8 suffix (`6..32` bytes), re-encodes under the live tokenizer with prefix-alignment checking, and enforces the negative-ban guard before emitting draft token IDs.
 3. **Fail-closed containment & caching:** Both `.ong` and `.ongc` loaders check `lstat` (`S_ISREG` and `st_nlink == 1`) before reading, verify header/payload SHA-256 and `(pack_sha256, tokenizer_sha256)` pins, and atomically recompile on cache miss or corruption.
 

@@ -1,6 +1,6 @@
 """Lazy local compiler, tokenizer-keyed cache loader, and boundary-safe BPE suffix matcher for ONG2.
 
-Explicitly defends against #1363 BPE-shatter (AT_O03 / AT_O04):
+Explicitly defends against Study 1363 BPE-shatter (AT_O03 / AT_O04):
   1. Multi-context boundary-variant compilation: compiles canonical UTF-8 spans across
      leading-space, newline, punctuation, and quote prefixes into an O(1) suffix ring
      keyed by tokenizer_sha256 (with -1 sentinel boundaries and byte-fidelity verification).
@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Protocol, Sequence
 
 from .ong_format import (
+    BAN_FLAG_CONTINUATION_PREFIX,
+    BAN_FLAG_EXACT_SPAN,
     COMPILER_VERSION,
     CompiledCacheBlob,
     OpenNgramBan,
@@ -182,8 +184,10 @@ class OpenNgramLoadStats:
     cache_path: str
 
 
-def _contains_any_ban(text: str, bans: Sequence[OpenNgramBan]) -> bool:
+def _contains_exact_span_ban(text: str, bans: Sequence[OpenNgramBan]) -> bool:
     for b in bans:
+        if (b.flags & BAN_FLAG_EXACT_SPAN) == 0:
+            continue
         if b.utf8 and b.utf8 in text:
             return True
     return False
@@ -195,7 +199,7 @@ def _proposal_triggers_ban(tail: str, proposed: str, bans: Sequence[OpenNgramBan
     combined = tail + proposed
     tail_len = len(tail)
     for b in bans:
-        if not b.utf8:
+        if (b.flags & BAN_FLAG_CONTINUATION_PREFIX) == 0 or not b.utf8:
             continue
         start = 0
         while True:
@@ -268,7 +272,24 @@ class CompiledOpenNgram:
         self._ring_index: dict[int, dict[tuple[int, ...], int]] = {}
         self._build_ring_index()
         self._utf8_suffix_index: dict[str, tuple[int, int]] = {}
+        self._max_ban_utf8_bytes = 0
+        self._max_ban_token_len = 0
+        self.recompute_ban_tail_bounds()
         self._build_utf8_suffix_index()
+
+    def recompute_ban_tail_bounds(self) -> None:
+        """Compute dynamic ban tail window from continuation-prefix bans and compiled ban sequences (B2)."""
+        max_utf8 = 0
+        for b in self.pack.bans:
+            if (b.flags & BAN_FLAG_CONTINUATION_PREFIX) != 0:
+                max_utf8 = max(max_utf8, len(b.utf8.encode("utf-8")))
+        max_toks = max((len(seq) for seq in self.blob.ban_token_seqs), default=0)
+        self._max_ban_utf8_bytes = max_utf8
+        self._max_ban_token_len = max(max_toks, max_utf8)
+
+    @property
+    def ban_tail_window_tokens(self) -> int:
+        return max(self.DEFAULT_TAIL_TOKENS, self.max_n, self._max_ban_token_len, self._max_ban_utf8_bytes)
 
     def _build_ring_index(self) -> None:
         toks = self._ring_tokens
@@ -291,7 +312,7 @@ class CompiledOpenNgram:
         )
         for sidx in order:
             utf8 = self.pack.spans[sidx].utf8
-            if _contains_any_ban(utf8, self.pack.bans):
+            if _contains_exact_span_ban(utf8, self.pack.bans):
                 continue
             raw = utf8.encode("utf-8")
             n = len(raw)
@@ -380,13 +401,16 @@ class CompiledOpenNgram:
         if max_drafts <= 0 or not context_ids:
             return OpenNgramProposal(draft_ids=[])
 
-        tail_ids = list(context_ids[-self.DEFAULT_TAIL_TOKENS :])
-        tail_utf8 = tokenizer.decode(tail_ids)
+        # Dynamic ban tail window (B2): covers longest continuation-prefix ban in both tokens and UTF-8 bytes.
+        ban_tail_ids = list(context_ids[-self.ban_tail_window_tokens :])
+        ban_tail_utf8 = tokenizer.decode(ban_tail_ids)
+        resync_tail_ids = list(context_ids[-self.DEFAULT_TAIL_TOKENS :])
+        tail_utf8 = tokenizer.decode(resync_tail_ids)
 
         # Layer 1: O(1) multi-context compiled token-ID suffix ring lookup.
         cand, matched_n = self._propose_token_ring(context_ids, max_drafts, tokenizer, min_utf8_suffix)
         if cand:
-            safe, suppressed = self._filter_against_bans(tail_ids, tail_utf8, cand, tokenizer)
+            safe, suppressed = self._filter_against_bans(ban_tail_ids, ban_tail_utf8, cand, tokenizer)
             if safe:
                 return OpenNgramProposal(
                     draft_ids=safe,
@@ -436,7 +460,7 @@ class CompiledOpenNgram:
             if not next_ids:
                 continue
 
-            safe, suppressed = self._filter_against_bans(tail_ids, tail_utf8, next_ids, tokenizer)
+            safe, suppressed = self._filter_against_bans(ban_tail_ids, ban_tail_utf8, next_ids, tokenizer)
             if safe:
                 return OpenNgramProposal(
                     draft_ids=safe,
@@ -469,6 +493,8 @@ class OpenNgramLazyLoader:
         ban_seqs: list[list[int]] = []
         seen_bans: set[tuple[int, ...]] = set()
         for ban in pack.bans:
+            if (ban.flags & BAN_FLAG_CONTINUATION_PREFIX) == 0:
+                continue
             for pfx, p_ids in pfx_encoded:
                 if not pfx:
                     cand = tokenizer.encode(ban.utf8)
@@ -489,7 +515,7 @@ class OpenNgramLazyLoader:
         banned_spans_skipped = 0
 
         for span in pack.spans:
-            if _contains_any_ban(span.utf8, pack.bans):
+            if _contains_exact_span_ban(span.utf8, pack.bans):
                 banned_spans_skipped += 1
                 continue
             for pfx, p_ids in pfx_encoded:
@@ -504,7 +530,7 @@ class OpenNgramLazyLoader:
                 if len(cand) < min_n + 1:
                     continue
                 dec = tokenizer.decode(cand)
-                if not dec.endswith(span.utf8) or _contains_any_ban(dec, pack.bans):
+                if not dec.endswith(span.utf8) or _contains_exact_span_ban(dec, pack.bans):
                     continue
                 tkey = tuple(cand)
                 if tkey not in seen_variants:
@@ -609,7 +635,7 @@ def evaluate_tokenizer_portability(
 
     Arms evaluated on identical queries:
       1. naive_raw_token_id_transfer: donor_tokenizer token-ID ring queried raw on target_tokenizer IDs.
-      2. isolated_span_only: target_tokenizer compiled with bare spans only (no #1363 boundary prefixes, no byte resync).
+      2. isolated_span_only: target_tokenizer compiled with bare spans only (no Study 1363 boundary prefixes, no byte resync).
       3. ong2_multicontext_ring: multi-context .ongc token ring (O(1) token-ID lookup only).
       4. ong2_full_boundary_safe: full ONG2 (multi-context ring + byte-boundary resync + UTF-8 negative-ban guard).
     """

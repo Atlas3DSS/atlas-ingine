@@ -97,7 +97,7 @@ def _make_sample_pack(*, with_bans: bool = True) -> FMT.OpenNgramPack:
 
 
 def _make_two_divergent_bpe_tokenizers() -> tuple[CMP.DeterministicByteBpeTokenizer, CMP.DeterministicByteBpeTokenizer]:
-    # Tokenizer A: strong leading-space merges (simulating Qwen/GPT ByteLevel BPE #1363 AT_O03).
+    # Tokenizer A: strong leading-space merges (simulating Qwen/GPT ByteLevel BPE Study 1363 AT_O03).
     merges_a = [
         (b" ", b"d"),
         (b" d", b"e"),
@@ -399,6 +399,39 @@ class TestOpenNgramFormat(unittest.TestCase):
         with self.assertRaises(ValueError):
             FMT.validate_and_canonicalize_pack(p)
 
+        # C3: JSON bool rejected for strict integer fields min_n/max_n/weight_milli/flags
+        p = _make_sample_pack()
+        p.metadata.min_n = True  # type: ignore[assignment]
+        with self.assertRaises(ValueError):
+            FMT.validate_and_canonicalize_pack(p)
+        p = _make_sample_pack()
+        p.metadata.max_n = False  # type: ignore[assignment]
+        with self.assertRaises(ValueError):
+            FMT.validate_and_canonicalize_pack(p)
+        with tempfile.TemporaryDirectory(prefix="ong2_boolspec_") as td:
+            for bad_field in (
+                {"min_n": True},
+                {"flags": True},
+                {"spans": [{"span_id": "s1", "utf8": "hello_world", "weight_milli": True}]},
+                {"bans": [{"ban_id": "b1", "utf8": "bad", "flags": True}]},
+            ):
+                sp_obj = {
+                    "pack_id": "bool-test",
+                    "domain": "d",
+                    "created_utc": "2026-12-06T09:50:00Z",
+                    "license": "Apache-2.0",
+                    "spans": [{"span_id": "s1", "utf8": "hello_world"}],
+                }
+                sp_obj.update(bad_field)
+                bp = Path(td) / "bool.json"
+                bp.write_text(json.dumps(sp_obj), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    FMT.load_pack_spec_json(bp)
+        # Crafted binary .ong metadata containing "min_n": true MUST fail closed in parse_ong2()
+        bool_meta = good_meta.replace(b'"min_n":2', b'"min_n":true')
+        with self.assertRaises(ValueError):
+            FMT.parse_ong2(_build_raw_ong2(bool_meta, sp_a, b"", 1, 0, flags=0))
+
         p = _make_sample_pack()
         p.metadata.bpe_boundary_prefixes = []
         with self.assertRaises(ValueError):
@@ -574,7 +607,7 @@ class TestOpenNgramCompilerAndCli(unittest.TestCase):
             self.assertEqual(wrong_prop.draft_ids, [])
             self.assertEqual(c_rec.propose_boundary_safe([], 4, tok_a).draft_ids, [])
 
-            # Leading-space #1363 BPE-shatter hit on Tokenizer A (hits Layer 1 token ring directly!)
+            # Leading-space Study 1363 BPE-shatter hit on Tokenizer A (hits Layer 1 token ring directly!)
             ctx_space = tok_a.encode("   def apply_modifier_stack(")
             prop_space = c_rec.propose_boundary_safe(ctx_space, 4, tok_a, allow_byte_resync=False)
             self.assertTrue(prop_space.draft_ids)
@@ -602,6 +635,7 @@ class TestOpenNgramCompilerAndCli(unittest.TestCase):
             noban_path.write_bytes(FMT.serialize_ong2(noban_pack))
             compiled_nb = CMP.OpenNgramLazyLoader.load_or_compile(noban_path, cache_dir, tok_a)
             compiled_nb.pack.bans = pack_rt_ban.bans
+            compiled_nb.recompute_ban_tail_bounds()
             # Case 1: full ban reached within draft window (truncates cleanly before ban completes)
             prop_ban = compiled_nb.propose_boundary_safe(tok_a.encode("alpha_beta_"), 14, tok_a)
             self.assertTrue(prop_ban.ban_suppressed)
@@ -610,6 +644,64 @@ class TestOpenNgramCompilerAndCli(unittest.TestCase):
             prop_straddle = compiled_nb.propose_boundary_safe(tok_a.encode("alpha_beta_gamma_delt"), 4, tok_a)
             self.assertTrue(prop_straddle.ban_suppressed)
             self.assertEqual(prop_straddle.draft_ids, [])
+
+            # B2 Regression Test: exact 26-token overlapping-span runtime ban (SECRET_alpha_12345678_TAIL)
+            b2_pack = FMT.OpenNgramPack(
+                metadata=FMT.OpenNgramMetadata(
+                    pack_id="py-b2-long-ban",
+                    domain="security",
+                    created_utc="2026-12-06T09:50:00Z",
+                    license="Apache-2.0",
+                    min_n=3,
+                    max_n=6,
+                ),
+                spans=[FMT.OpenNgramSpan(span_id="s_active", utf8="alpha_12345678_TAIL")],
+                bans=[
+                    FMT.OpenNgramBan(
+                        ban_id="b_long_26",
+                        utf8="SECRET_alpha_12345678_TAIL",
+                        reason="26-token cross-boundary secret ban",
+                    )
+                ],
+            )
+            b2_path = root / "b2_long.ong"
+            b2_path.write_bytes(FMT.serialize_ong2(b2_pack))
+            b2_cmp = CMP.OpenNgramLazyLoader.load_or_compile(b2_path, cache_dir, tok_b)
+            self.assertGreaterEqual(b2_cmp.ban_tail_window_tokens, 26)
+            prop_long = b2_cmp.propose_boundary_safe(tok_b.encode("SECRET_alpha_12345678"), 5, tok_b, allow_byte_resync=True)
+            self.assertTrue(prop_long.ban_suppressed)
+            self.assertNotIn("SECRET_alpha_12345678_TAIL", "SECRET_alpha_12345678" + tok_b.decode(prop_long.draft_ids))
+            # Safe prefix without SECRET_ still proposes "_TAIL"
+            prop_pub = b2_cmp.propose_boundary_safe(tok_b.encode("PUBLIC_alpha_12345678"), 5, tok_b, allow_byte_resync=True)
+            self.assertFalse(prop_pub.ban_suppressed)
+            self.assertTrue(prop_pub.draft_ids)
+
+            # C2 Regression Test: BAN_FLAG_EXACT_SPAN-only (1) vs BAN_FLAG_CONTINUATION_PREFIX-only (2)
+            c2_pack = FMT.OpenNgramPack(
+                metadata=b2_pack.metadata,
+                spans=[
+                    FMT.OpenNgramSpan(span_id="s_excl", utf8="exact_ban_body_excluded_at_compile"),
+                    FMT.OpenNgramSpan(span_id="s_ovl", utf8="overlap_12345678_END"),
+                    FMT.OpenNgramSpan(span_id="s_cont", utf8="cont_only_ban_body_kept"),
+                ],
+                bans=[
+                    FMT.OpenNgramBan(ban_id="b_ex1", utf8="exact_ban_body", flags=FMT.BAN_FLAG_EXACT_SPAN),
+                    FMT.OpenNgramBan(ban_id="b_ex2", utf8="PFX_overlap_12345678_END", flags=FMT.BAN_FLAG_EXACT_SPAN),
+                    FMT.OpenNgramBan(ban_id="b_cont", utf8="cont_only_ban_body", flags=FMT.BAN_FLAG_CONTINUATION_PREFIX),
+                ],
+            )
+            c2_path = root / "c2_flags.ong"
+            c2_path.write_bytes(FMT.serialize_ong2(c2_pack))
+            c2_cmp = CMP.OpenNgramLazyLoader.load_or_compile(c2_path, cache_dir, tok_b)
+            # Only s_excl is skipped at compile time; s_cont is NOT skipped because b_cont lacks BAN_FLAG_EXACT_SPAN.
+            self.assertEqual(c2_cmp.stats.compile_banned_spans_skipped, 1)
+            prop_c2 = c2_cmp.propose_boundary_safe(tok_b.encode("PFX_overlap_12345678"), 5, tok_b, allow_byte_resync=True)
+            self.assertFalse(prop_c2.ban_suppressed)
+            self.assertTrue(prop_c2.draft_ids)
+            # Conversely, b_cont DOES suppress runtime continuation across cont_only_ban_ -> body.
+            prop_c2_cont = c2_cmp.propose_boundary_safe(tok_b.encode("cont_only_ban_"), 5, tok_b, allow_byte_resync=True)
+            self.assertTrue(prop_c2_cont.ban_suppressed)
+            self.assertNotIn("cont_only_ban_body", "cont_only_ban_" + tok_b.decode(prop_c2_cont.draft_ids))
 
             # Direct multi-tokenizer portability benchmark (Tokenizer A -> Tokenizer B)
             clean_q = [
@@ -705,6 +797,7 @@ class TestOpenNgramCompilerAndCli(unittest.TestCase):
             self.assertEqual(wb_cmp.propose_boundary_safe(tok_a.encode("field expeditions."), 4, tok_a, allow_byte_resync=True).draft_ids, [])
             # Layer 2 ban suppression
             rs_cmp.pack.bans = [FMT.OpenNgramBan(ban_id="rb1", utf8="apply_")]
+            rs_cmp.recompute_ban_tail_bounds()
             prop_l2_ban = rs_cmp.propose_boundary_safe(tok_a.encode(" def apply"), 4, tok_a, allow_byte_resync=True)
             self.assertTrue(prop_l2_ban.ban_suppressed)
             self.assertEqual(prop_l2_ban.draft_ids, [])

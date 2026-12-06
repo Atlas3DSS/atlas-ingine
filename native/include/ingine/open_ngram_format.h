@@ -660,6 +660,10 @@ inline OpenNgramPack parse_ong2(std::span<const std::uint8_t> buf) {
   }
 
   const auto spans_span = buf.subspan(kOng2HeaderBytes + meta_len, spans_len);
+  // B1 OOM defense: every span wire record requires at least 44 header+sha256 bytes before variable fields.
+  if (static_cast<std::size_t>(span_count) > spans_span.size() / 44u) {
+    throw std::invalid_argument("ONG2 span_count exceeds maximum possible records in spans section");
+  }
   std::size_t soff = 0u;
   pack.spans.reserve(span_count);
   for (std::uint32_t i = 0u; i < span_count; ++i) {
@@ -695,6 +699,10 @@ inline OpenNgramPack parse_ong2(std::span<const std::uint8_t> buf) {
   }
 
   const auto bans_span = buf.subspan(kOng2HeaderBytes + meta_len + spans_len, bans_len);
+  // B1 OOM defense: every ban wire record requires at least 44 header+sha256 bytes before variable fields.
+  if (static_cast<std::size_t>(ban_count) > bans_span.size() / 44u) {
+    throw std::invalid_argument("ONG2 ban_count exceeds maximum possible records in bans section");
+  }
   std::size_t boff = 0u;
   pack.bans.reserve(ban_count);
   for (std::uint32_t i = 0u; i < ban_count; ++i) {
@@ -834,17 +842,21 @@ inline CompiledCacheBlob parse_ongc(std::span<const std::uint8_t> buf, std::stri
   blob.variant_count = var_cnt;
 
   std::size_t poff = kOngcHeaderBytes;
-  if (poff + static_cast<std::size_t>(tok_cnt) * 4u > buf.size()) {
+  // B1 OOM defense: division-based bounds check avoids overflow before resize/reserve.
+  if (static_cast<std::size_t>(tok_cnt) > (buf.size() - poff) / 4u) {
     throw std::invalid_argument("ONGC ring_tokens truncated");
   }
   blob.ring_tokens.resize(tok_cnt);
   for (std::uint32_t i = 0u; i < tok_cnt; ++i) {
     blob.ring_tokens[i] = detail::read_i32_le(buf, poff);
   }
+  if (static_cast<std::size_t>(ban_cnt) > (buf.size() - poff) / 4u) {
+    throw std::invalid_argument("ONGC ban_cnt exceeds maximum possible records in payload");
+  }
   blob.ban_token_seqs.reserve(ban_cnt);
   for (std::uint32_t i = 0u; i < ban_cnt; ++i) {
     const std::uint32_t slen = detail::read_u32_le(buf, poff);
-    if (poff + static_cast<std::size_t>(slen) * 4u > buf.size()) {
+    if (static_cast<std::size_t>(slen) > (buf.size() - poff) / 4u) {
       throw std::invalid_argument("ONGC ban sequence truncated");
     }
     std::vector<std::int32_t> seq(slen);

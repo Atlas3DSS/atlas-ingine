@@ -186,19 +186,23 @@ class OpenNgramPack:
     flags: int = 0
 
 
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
 def validate_and_canonicalize_pack(pack: OpenNgramPack) -> OpenNgramPack:
     if pack.version_major != FORMAT_VERSION_MAJOR or pack.version_minor != FORMAT_VERSION_MINOR:
         raise ValueError(f"Unsupported ONG2 version {pack.version_major}.{pack.version_minor}")
-    if pack.flags & ~ONG_KNOWN_FLAGS_MASK:
-        raise ValueError(f"Unknown ONG2 flags: 0x{pack.flags:x}")
+    if not _is_strict_int(pack.flags) or (pack.flags & ~ONG_KNOWN_FLAGS_MASK):
+        raise ValueError(f"Unknown ONG2 flags: {pack.flags!r}")
 
     meta = pack.metadata
     _validate_utf8_no_nul(meta.pack_id, "pack_id")
     _validate_utf8_no_nul(meta.domain, "domain")
     _validate_utf8_no_nul(meta.created_utc, "created_utc")
     _validate_utf8_no_nul(meta.license, "license")
-    if not (isinstance(meta.min_n, int) and isinstance(meta.max_n, int)):
-        raise ValueError("min_n and max_n must be integers")
+    if not (_is_strict_int(meta.min_n) and _is_strict_int(meta.max_n)):
+        raise ValueError("min_n and max_n must be strict integers (bool rejected)")
     if meta.min_n < 1 or meta.max_n < meta.min_n or meta.max_n > 8:
         raise ValueError(f"Invalid min_n/max_n bounds: {meta.min_n}..{meta.max_n}")
     if not meta.bpe_boundary_prefixes:
@@ -225,7 +229,7 @@ def validate_and_canonicalize_pack(pack: OpenNgramPack) -> OpenNgramPack:
         dom_b = _validate_utf8_no_nul(s.domain_tag, "domain_tag", allow_empty=True)
         if len(id_b) > 65535 or len(dom_b) > 65535:
             raise ValueError("span_id or domain_tag exceeds uint16 length limit")
-        if not isinstance(s.weight_milli, int) or s.weight_milli <= 0 or s.weight_milli > 0xFFFFFFFF:
+        if not _is_strict_int(s.weight_milli) or s.weight_milli <= 0 or s.weight_milli > 0xFFFFFFFF:
             raise ValueError(f"span weight_milli must be positive uint32: {s.weight_milli}")
         utf8_b = _validate_utf8_no_nul(s.utf8, "span.utf8")
         s.span_sha256 = sha256_bytes(utf8_b)
@@ -239,8 +243,8 @@ def validate_and_canonicalize_pack(pack: OpenNgramPack) -> OpenNgramPack:
         rsn_b = _validate_utf8_no_nul(b.reason, "ban.reason", allow_empty=True)
         if len(id_b) > 65535 or len(rsn_b) > 65535:
             raise ValueError("ban_id or reason exceeds uint16 length limit")
-        if not isinstance(b.flags, int) or b.flags == 0 or (b.flags & ~BAN_KNOWN_FLAGS_MASK):
-            raise ValueError(f"Invalid ban flags: 0x{b.flags:x}")
+        if not _is_strict_int(b.flags) or b.flags == 0 or (b.flags & ~BAN_KNOWN_FLAGS_MASK):
+            raise ValueError(f"Invalid ban flags: {b.flags!r}")
         utf8_b = _validate_utf8_no_nul(b.utf8, "ban.utf8")
         b.ban_sha256 = sha256_bytes(utf8_b)
     pack.bans.sort(key=lambda b: (b.ban_id.encode("utf-8"), b.ban_sha256))
@@ -604,33 +608,48 @@ def load_pack_spec_json(spec_path: Path) -> OpenNgramPack:
         )
         for p in obj.get("source_provenance", [])
     ]
+    min_n_raw = obj.get("min_n", 3)
+    max_n_raw = obj.get("max_n", 6)
+    if not (_is_strict_int(min_n_raw) and _is_strict_int(max_n_raw)):
+        raise ValueError("Pack spec min_n and max_n must be strict integers (bool rejected)")
     meta = OpenNgramMetadata(
         pack_id=obj["pack_id"],
         domain=obj["domain"],
         created_utc=obj["created_utc"],
         license=obj["license"],
-        min_n=int(obj.get("min_n", 3)),
-        max_n=int(obj.get("max_n", 6)),
+        min_n=min_n_raw,
+        max_n=max_n_raw,
         bpe_boundary_prefixes=list(obj.get("bpe_boundary_prefixes", list(DEFAULT_BPE_BOUNDARY_PREFIXES))),
         source_provenance=prov,
     )
-    spans = [
-        OpenNgramSpan(
-            span_id=s["span_id"],
-            utf8=s["utf8"],
-            domain_tag=s.get("domain_tag", ""),
-            weight_milli=int(s.get("weight_milli", 1000)),
+    spans = []
+    for s in obj["spans"]:
+        wm = s.get("weight_milli", 1000)
+        if not _is_strict_int(wm):
+            raise ValueError("Pack spec span weight_milli must be strict integer (bool rejected)")
+        spans.append(
+            OpenNgramSpan(
+                span_id=s["span_id"],
+                utf8=s["utf8"],
+                domain_tag=s.get("domain_tag", ""),
+                weight_milli=wm,
+            )
         )
-        for s in obj["spans"]
-    ]
-    bans = [
-        OpenNgramBan(
-            ban_id=b["ban_id"],
-            utf8=b["utf8"],
-            reason=b.get("reason", ""),
-            flags=int(b.get("flags", BAN_FLAG_EXACT_SPAN | BAN_FLAG_CONTINUATION_PREFIX)),
+    bans = []
+    for b in obj.get("bans", []):
+        bf = b.get("flags", BAN_FLAG_EXACT_SPAN | BAN_FLAG_CONTINUATION_PREFIX)
+        if not _is_strict_int(bf):
+            raise ValueError("Pack spec ban flags must be strict integer (bool rejected)")
+        bans.append(
+            OpenNgramBan(
+                ban_id=b["ban_id"],
+                utf8=b["utf8"],
+                reason=b.get("reason", ""),
+                flags=bf,
+            )
         )
-        for b in obj.get("bans", [])
-    ]
-    pack = OpenNgramPack(metadata=meta, spans=spans, bans=bans, flags=int(obj.get("flags", 0)))
+    pack_flags = obj.get("flags", 0)
+    if not _is_strict_int(pack_flags):
+        raise ValueError("Pack spec flags must be strict integer (bool rejected)")
+    pack = OpenNgramPack(metadata=meta, spans=spans, bans=bans, flags=pack_flags)
     return validate_and_canonicalize_pack(pack)
