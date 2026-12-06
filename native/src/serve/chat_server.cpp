@@ -28,6 +28,7 @@ using engine::Clock;
 
 constexpr auto kPollInterval = std::chrono::milliseconds(50);  // between client-disconnect checks
 constexpr std::size_t kMaxPleOverlayHttpBodyBytes = 64ull << 20;
+constexpr std::size_t kMaxLedgerSyncHttpBodyBytes = 16ull << 20;
 
 std::string normalized_media_type(const httplib::Request& req) {
   if (!req.has_header("Content-Type")) return {};
@@ -320,6 +321,18 @@ void set_qsa_widen_headers(httplib::Response& res, const QsaWidenAuditTrace& tr)
                  tr.final_budget_tokens == kQsaBudgetDense ? "dense" : std::to_string(tr.final_budget_tokens));
 }
 
+bool is_loopback_peer(std::string_view addr) {
+  return addr == "127.0.0.1" || addr == "::1" || addr == "::ffff:127.0.0.1" || addr == "localhost";
+}
+
+void set_recall_headers(httplib::Response& res, const ledger::RecallRequestOutcome& ro) {
+  res.set_header("X-Ingine-Recall-Mode", ledger::to_string(ro.effective_mode));
+  res.set_header("X-Ingine-Recall-Source", ro.mode_source);
+  res.set_header("X-Ingine-Recall-Hits", std::to_string(ro.hits));
+  res.set_header("X-Ingine-Recall-Quarantined", std::to_string(ro.quarantined));
+  res.set_header("X-Ingine-Recall-Root-Preserved", ro.root_prefix_preserved ? "true" : "false");
+}
+
 engine::QsaWidenJobConfig make_qsa_widen_job_config(const QsaWidenRequestConfig& cfg, const text::ChatFormat& fmt,
                                                     std::vector<int32_t> prefill_ids, std::vector<std::string> stop,
                                                     bool forbid_thinking = false) {
@@ -437,7 +450,10 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       created_(std::time(nullptr)),
       scheduler_(generator, fmt.stop_ids(), options.max_queue, fmt.stop_channel_config()),
       tandem_(std::move(options.tandem)),
-      auto_scale_(std::move(options.auto_scale)) {
+      auto_scale_(std::move(options.auto_scale)),
+      verified_ledger_(options.verified_ledger_bridge
+                           ? std::move(options.verified_ledger_bridge)
+                           : std::make_shared<VerifiedLedgerBridge>(std::move(options.verified_ledger))) {
   validate_auto_scale_options(auto_scale_);
   if (tandem_.enabled) {
     if (!tandem_.deep_generator || !tandem_.deep_fmt) {
@@ -667,6 +683,17 @@ Json ChatServer::live_stats() {
       ng_tel.active_kind != ngram::NGramBackendKind::Off || ng_tel.human_override) {
     out["ngram"] = ngram_telemetry_json(ng_tel);
   }
+  if (verified_ledger_) out["verified_ledger"] = verified_ledger_status_json(verified_ledger_->status());
+  if (generator_.supports_cow_fork()) {
+    const model::CowForkGeneratorStats cs = generator_.cow_fork_stats();
+    out["cow_fork"] = Json{{"supported", cs.supported},
+                           {"cow_forks_total", cs.cow_forks_total},
+                           {"parent_pages_shared", cs.parent_pages_shared},
+                           {"parent_kv_bytes_copied_on_fork", cs.parent_kv_bytes_copied_on_fork},
+                           {"private_pages_allocated", cs.private_pages_allocated},
+                           {"snapbacks_total", cs.snapbacks_total},
+                           {"pages_reclaimed_total", cs.pages_reclaimed_total}};
+  }
   const model::MtpCutoffStats mtp_st = generator_.mtp_cutoff_stats();
   if (mtp_st.active) {
     out["mtp_cutoff"] = Json{{"max_concurrency", mtp_st.max_concurrency},
@@ -773,6 +800,18 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
         ng_tel.active_kind != ngram::NGramBackendKind::Off || ng_tel.human_override) {
       health["ngram"] = ngram_telemetry_json(ng_tel);
     }
+    if (verified_ledger_) health["verified_ledger"] = verified_ledger_status_json(verified_ledger_->status());
+    health["supports_cow_fork"] = generator_.supports_cow_fork();
+    if (generator_.supports_cow_fork()) {
+      const model::CowForkGeneratorStats cs = generator_.cow_fork_stats();
+      health["cow_fork"] = Json{{"supported", cs.supported},
+                                {"cow_forks_total", cs.cow_forks_total},
+                                {"parent_pages_shared", cs.parent_pages_shared},
+                                {"parent_kv_bytes_copied_on_fork", cs.parent_kv_bytes_copied_on_fork},
+                                {"private_pages_allocated", cs.private_pages_allocated},
+                                {"snapbacks_total", cs.snapbacks_total},
+                                {"pages_reclaimed_total", cs.pages_reclaimed_total}};
+    }
     const model::MtpCutoffStats mtp_st = generator_.mtp_cutoff_stats();
     if (mtp_st.active) {
       health["mtp_cutoff"] = Json{{"max_concurrency", mtp_st.max_concurrency},
@@ -798,6 +837,8 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     send_json(res, 200, model_card());
   } else if (path == "/v1/personas") {
     send_json(res, 200, personas_list());
+  } else if (path == "/v1/ledger/status") {
+    send_json(res, 200, verified_ledger_status_json(verified_ledger_->status()));
   } else if (path == "/v1/ple-overlay" || path == "/v1/ngram-overlay") {
     if (!supports_ple_overlay_) {
       send_error(res, 400, "ple_overlay is not supported by this model backend");
@@ -833,6 +874,18 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
 
 void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& res) {
   const std::string path = route_path(req);
+  if (path == "/v1/ledger") {
+    if (!is_loopback_peer(req.remote_addr)) {
+      send_error(res, 403, "non-loopback requests are forbidden for DELETE /v1/ledger");
+      return;
+    }
+    if (req.has_header("Origin")) {
+      send_error(res, 403, "cross-origin requests are forbidden for /v1/ledger");
+      return;
+    }
+    send_json(res, 200, verified_ledger_status_json(verified_ledger_->clear()));
+    return;
+  }
   if (path != "/v1/ple-overlay" && path != "/v1/ngram-overlay") {
     send_error(res, 404, "no route for DELETE " + path);
     return;
@@ -862,7 +915,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   const bool is_anthropic = (path == "/v1/messages");
   const bool is_anthropic_count = (path == "/v1/messages/count_tokens");
   const bool is_ple_overlay = (path == "/v1/ple-overlay" || path == "/v1/ngram-overlay");
-  if (!is_openai && !is_embeddings && !is_anthropic && !is_anthropic_count && !is_ple_overlay) {
+  const bool is_ledger_query = (path == "/v1/ledger/query");
+  const bool is_ledger_sync = (path == "/v1/ledger/sync");
+  if (!is_openai && !is_embeddings && !is_anthropic && !is_anthropic_count && !is_ple_overlay &&
+      !is_ledger_query && !is_ledger_sync) {
     send_error(res, 404, "no route for POST " + path);
     return;
   }
@@ -873,6 +929,98 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   if (!req.has_header("Content-Length")) {
     res.set_header("Connection", "close");
     fail_post(411, "Content-Length required");
+    return;
+  }
+  if (is_ledger_sync) {
+    if (!is_loopback_peer(req.remote_addr)) {
+      send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ledger/sync");
+      return;
+    }
+    if (req.has_header("Origin")) {
+      send_error(res, 403, "cross-origin requests are forbidden for /v1/ledger/sync");
+      return;
+    }
+    if (normalized_media_type(req) != "application/json") {
+      send_error(res, 415, "POST /v1/ledger/sync requires Content-Type: application/json");
+      return;
+    }
+    if (req.body.size() > kMaxLedgerSyncHttpBodyBytes) {
+      send_error(res, 413, "ledger sync request body exceeds 16 MiB limit");
+      return;
+    }
+    try {
+      const ledger::VerifiedLedgerStatus st = verified_ledger_->load_snapshot_json(req.body, /*replace_all=*/true);
+      send_json(res, 200, verified_ledger_status_json(st));
+    } catch (const std::invalid_argument& e) {
+      send_error(res, 400, e.what());
+    } catch (const std::exception& e) {
+      send_error(res, 500, e.what());
+    }
+    return;
+  }
+  if (is_ledger_query) {
+    try {
+      const Json body = Json::parse(req.body);
+      if (!body.is_object()) {
+        send_error(res, 400, "request body must be a JSON object");
+        return;
+      }
+      const auto qit = body.find("query");
+      if (qit == body.end() || !qit->is_string()) {
+        send_error(res, 400, "'query' must be a string", "query");
+        return;
+      }
+      const std::string ns = body.contains("namespace") && body["namespace"].is_string()
+                                 ? body["namespace"].get<std::string>()
+                                 : std::string{};
+      const std::int64_t now_s =
+          body.contains("now_epoch_s") && body["now_epoch_s"].is_number_integer()
+              ? body["now_epoch_s"].get<std::int64_t>()
+              : std::int64_t{0};
+      const int max_hits =
+          body.contains("max_hits") && body["max_hits"].is_number_integer() ? body["max_hits"].get<int>() : 0;
+      const ledger::RecallQueryResult qres =
+          verified_ledger_->query(qit->get_ref<const std::string&>(), ns, now_s, max_hits);
+      Json resp = recall_query_result_json(qres);
+      if (const auto lpit = body.find("logprobs"); lpit != body.end() && !lpit->is_null()) {
+        if (!lpit->is_array()) {
+          send_error(res, 400, "'logprobs' must be an array", "logprobs");
+          return;
+        }
+        std::vector<ledger::LogprobTokenSample> samples;
+        samples.reserve(lpit->size());
+        for (const Json& item : *lpit) {
+          if (!item.is_object()) {
+            send_error(res, 400, "each item in 'logprobs' must be an object", "logprobs");
+            return;
+          }
+          ledger::LogprobTokenSample s;
+          s.logprob = item.value("logprob", -5.0);
+          if (const auto tit = item.find("top_logprobs"); tit != item.end() && tit->is_array()) {
+            for (const Json& t : *tit) {
+              if (t.is_object() && t.contains("logprob") && t["logprob"].is_number()) {
+                s.top_logprobs.push_back(t["logprob"].get<double>());
+              } else if (t.is_number()) {
+                s.top_logprobs.push_back(t.get<double>());
+              }
+            }
+          }
+          samples.push_back(std::move(s));
+        }
+        const double threshold =
+            body.contains("threshold") && body["threshold"].is_number() ? body["threshold"].get<double>() : 0.45;
+        const ledger::MissGateDecision gate = ledger::evaluate_miss_gate_1x(
+            samples, threshold, /*has_exact_key=*/!qres.hits.empty(), /*expired_ttl=*/qres.expired_skipped > 0);
+        resp["miss_gate_1x"] = miss_gate_decision_json(gate);
+      }
+      send_json(res, 200, resp);
+    } catch (const Json::exception& e) {
+      send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+    } catch (const std::invalid_argument& e) {
+      send_error(res, 400, e.what());
+    } catch (const std::exception& e) {
+      send_error(res, 500, e.what());
+    }
     return;
   }
   if (is_ple_overlay) {
@@ -1046,6 +1194,64 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       return;
     }
     if (!parsed_body.is_object()) throw BadRequest("request body must be a JSON object");
+
+    // Resolve tri-state X-Ingine-Recall policy (JSON "recall_mode" > header "X-Ingine-Recall" > CLI default > auto).
+    // "off" is a strict 0-diff bypass; "on" fails closed HTTP 400 when no Verified Ledger is loaded.
+    ledger::RecallRequestOutcome recall_outcome;
+    recall_outcome.effective_mode = verified_ledger_ ? verified_ledger_->default_mode() : ledger::RecallMode::Auto;
+    recall_outcome.mode_source = "auto";
+    if (req.has_header("X-Ingine-Recall")) {
+      const std::string raw_hdr = req.get_header_value("X-Ingine-Recall");
+      const auto parsed_mode = ledger::parse_recall_mode(raw_hdr);
+      if (!parsed_mode.has_value()) {
+        throw BadRequest("invalid X-Ingine-Recall header '" + raw_hdr + "' (expected 'auto', 'on', or 'off')",
+                         "X-Ingine-Recall");
+      }
+      recall_outcome.effective_mode = *parsed_mode;
+      recall_outcome.mode_source = "human_override";
+    }
+    if (const auto rmit = parsed_body.find("recall_mode"); rmit != parsed_body.end() && !rmit->is_null()) {
+      if (!rmit->is_string()) {
+        throw BadRequest("'recall_mode' must be a string ('auto', 'on', or 'off')", "recall_mode");
+      }
+      const auto parsed_mode = ledger::parse_recall_mode(rmit->get_ref<const std::string&>());
+      if (!parsed_mode.has_value()) {
+        throw BadRequest("invalid 'recall_mode' (expected 'auto', 'on', or 'off')", "recall_mode");
+      }
+      recall_outcome.effective_mode = *parsed_mode;
+      recall_outcome.mode_source = "human_override";
+    }
+
+    Json recall_augmented_body;
+    const Json* body_for_parse = &parsed_body;
+    if (recall_outcome.effective_mode == ledger::RecallMode::Off) {
+      if (verified_ledger_) verified_ledger_->record_bypass_off();
+    } else if (recall_outcome.effective_mode == ledger::RecallMode::On &&
+               (!verified_ledger_ || !verified_ledger_->is_loaded())) {
+      throw BadRequest("X-Ingine-Recall: on requires a loaded Verified Ledger (--verified-ledger or POST /v1/ledger/sync)",
+                       "X-Ingine-Recall");
+    } else if (verified_ledger_ && verified_ledger_->is_loaded() && parsed_body.contains("messages") &&
+               parsed_body["messages"].is_array()) {
+      const std::string user_text = extract_latest_user_message_text(parsed_body["messages"]);
+      if (!user_text.empty()) {
+        const std::string recall_ns =
+            (parsed_body.contains("recall_namespace") && parsed_body["recall_namespace"].is_string())
+                ? parsed_body["recall_namespace"].get<std::string>()
+                : (req.has_header("X-Ingine-Recall-Namespace") ? req.get_header_value("X-Ingine-Recall-Namespace")
+                                                               : std::string{});
+        const ledger::RecallQueryResult qres = verified_ledger_->query(user_text, recall_ns);
+        recall_outcome.hits = static_cast<int>(qres.hits.size());
+        recall_outcome.quarantined = qres.quarantined_candidates;
+        if (!qres.hits.empty() && !qres.formatted_block.empty()) {
+          recall_augmented_body = parsed_body;
+          recall_augmented_body["messages"] =
+              inject_recall_block_after_root_prefix(parsed_body["messages"], qres.formatted_block);
+          body_for_parse = &recall_augmented_body;
+          recall_outcome.injected = true;
+        }
+      }
+    }
+
     if (is_openai) {
       if (!auto_scale_.enabled) {
         // Strictly default-OFF privacy invariant: zero outbound HTTP calls ever.
@@ -1073,25 +1279,27 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         // max_model_len (even with low char count) escalate cleanly before local parse_request would 400.
         int actual_prompt_tokens = -1;
         try {
+          const std::string probe_raw = recall_outcome.injected ? recall_augmented_body.dump() : req.body;
           const ChatRequest probe =
-              parse_request(parsed_body, fmt_, std::numeric_limits<int>::max(), sampling_defaults_, image_options_,
-                            req.body, /*allow_logit_masker=*/true);
+              parse_request(*body_for_parse, fmt_, std::numeric_limits<int>::max(), sampling_defaults_, image_options_,
+                            probe_raw, /*allow_logit_masker=*/true);
           actual_prompt_tokens = static_cast<int>(probe.prompt_ids.size());
         } catch (const BadRequest&) {
         } catch (const text::ChatError&) {
         }
         const AutoScalePlan plan = classify_auto_scale_route(
-            parsed_body, hdr_tier, hdr_ledger, auto_scale_, max_model_len_, actual_prompt_tokens);
+            *body_for_parse, hdr_tier, hdr_ledger, auto_scale_, max_model_len_, actual_prompt_tokens);
         auto opt_hdr = [&](const char* name) -> std::optional<std::string> {
           if (req.has_header(name)) return req.get_header_value(name);
           return std::nullopt;
         };
         const AutoScaleBridgeContext bridge_ctx = resolve_auto_scale_bridge_context(
-            parsed_body, opt_hdr("X-Ingine-Bridge-Mode"), opt_hdr("X-Ingine-Ledger-Context"),
+            *body_for_parse, opt_hdr("X-Ingine-Bridge-Mode"), opt_hdr("X-Ingine-Ledger-Context"),
             opt_hdr("X-Ingine-Heatmap-Context"), opt_hdr("X-Ingine-Lace-Steering"), auto_scale_);
         const std::vector<AutoScaleTier> chain = build_auto_scale_fallback_chain(plan.target_tier, auto_scale_);
         const bool want_stream =
-            parsed_body.contains("stream") && parsed_body["stream"].is_boolean() && parsed_body["stream"].get<bool>();
+            body_for_parse->contains("stream") && (*body_for_parse)["stream"].is_boolean() &&
+            (*body_for_parse)["stream"].get<bool>();
         std::string failures;
         for (AutoScaleTier candidate : chain) {
           if (candidate == auto_scale_.local_tier) break;
@@ -1101,9 +1309,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
           if (!failures.empty()) eff_reason += ";fallback_after_" + failures;
           else if (candidate != plan.requested_tier) eff_reason += std::string(";routed_available_") + to_string(candidate);
           const AutoScaleForwardResult fwd = forward_chat_completion_to_tier(
-              candidate, *ep, parsed_body, want_stream, eff_reason, plan.requested_tier, &bridge_ctx, &auto_scale_,
+              candidate, *ep, *body_for_parse, want_stream, eff_reason, plan.requested_tier, &bridge_ctx, &auto_scale_,
               res);
           if (fwd.ok) {
+            set_recall_headers(res, recall_outcome);
             engine::server_log().info("auto-scale: routed turn to tier={} (requested={}, bridge={}, reason={})",
                                       to_string(candidate), to_string(plan.requested_tier), to_string(bridge_ctx.mode),
                                       eff_reason);
@@ -1115,11 +1324,12 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
                                     to_string(candidate), fwd.failure_reason);
         }
         if (auto_scale_.phone_uses_fast_talker && auto_scale_.fast_talker.configured() && failures.empty() &&
-            plan.target_tier == auto_scale_.local_tier && auto_scale_fast_talker_eligible(parsed_body)) {
+            plan.target_tier == auto_scale_.local_tier && auto_scale_fast_talker_eligible(*body_for_parse)) {
           const AutoScaleForwardResult ft = forward_chat_completion_to_fast_talker(
-              auto_scale_.fast_talker, parsed_body, want_stream, plan.reason + ";phone_fast_talker_0.8b",
+              auto_scale_.fast_talker, *body_for_parse, want_stream, plan.reason + ";phone_fast_talker_0.8b",
               plan.requested_tier, res);
           if (ft.ok) {
+            set_recall_headers(res, recall_outcome);
             engine::server_log().info("auto-scale: routed simple turn to phone_fast_talker (reason={})", plan.reason);
             return;
           }
@@ -1143,7 +1353,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         if (req.has_header("X-Ingine-Tandem-Policy")) hdr_policy = req.get_header_value("X-Ingine-Tandem-Policy");
         effective_tandem_policy = resolve_tandem_policy(parsed_body, hdr_policy, tandem_.policy);
       }
-      request = parse_request(parsed_body, fmt_, max_model_len_, sampling_defaults_, image_options_, req.body,
+      request = parse_request(*body_for_parse, fmt_, max_model_len_, sampling_defaults_, image_options_, req.body,
                               supports_logit_masker_);
       if (!request.sampling.ngram_draft_policy.has_value() && req.has_header("X-Ingine-Ngram-Draft")) {
         try {
@@ -1159,12 +1369,18 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
             "response_format");
       }
     } else {
-      request = parse_anthropic_request(parsed_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+      request = parse_anthropic_request(*body_for_parse, fmt_, max_model_len_, sampling_defaults_, image_options_,
                                         /*require_max_tokens=*/is_anthropic);
       if (is_anthropic) {
         request.qsa_widen = parse_qsa_widen_request(parsed_body);
       }
     }
+    if (recall_outcome.injected && verified_ledger_) {
+      // Recall block was strictly appended AFTER any leading system/tools turns; record root-prefix preservation.
+      recall_outcome.root_prefix_preserved = true;
+      verified_ledger_->record_root_prefix_preserved();
+    }
+    request.recall_outcome = std::move(recall_outcome);
     if (is_anthropic_count) {
       res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
       res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
@@ -1196,6 +1412,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   } catch (const text::ChatError& e) {
     res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     fail_post(400, e.what(), e.param);
+    return;
+  } catch (const std::runtime_error& e) {
+    res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
+    fail_post(500, e.what());
     return;
   }
   const model::ElasticKvAdmission kv_adm =
@@ -1326,6 +1546,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       res.set_header("X-Ingine-Ngram-Draft-Rounds", std::to_string(x->prefill_stats->ngram_draft.verify_rounds));
       res.set_header("X-Ingine-Ngram-Draft-Accepted", std::to_string(x->prefill_stats->ngram_draft.accepted_tokens));
     }
+    set_recall_headers(res, x->req.recall_outcome);
     send_json(res, 200, resp);
     return;
   }
@@ -1339,6 +1560,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
   res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
   res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
   res.set_header("X-Ingine-Ngram-Draft", model::to_string(eff_nd_stream));
+  set_recall_headers(res, state->x->req.recall_outcome);
   res.set_chunked_content_provider(
       "text/event-stream",
       [this, state](size_t, httplib::DataSink& sink) -> bool {
@@ -1798,6 +2020,7 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
     r.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     r.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     r.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+    set_recall_headers(r, tstate->fast_req.recall_outcome);
   };
 
   if (!stream) {
@@ -2007,6 +2230,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+    set_recall_headers(res, x->req.recall_outcome);
     send_json(res, 200, resp);
     return;
   }
@@ -2018,6 +2242,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
   res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
   res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
   res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+  set_recall_headers(res, state->x->req.recall_outcome);
   res.set_chunked_content_provider(
       "text/event-stream",
       [this, state, msg_id](size_t, httplib::DataSink& sink) -> bool {

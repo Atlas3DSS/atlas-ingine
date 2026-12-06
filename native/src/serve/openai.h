@@ -4,6 +4,7 @@
 
 #include "image/image.h"
 #include "ingine/generator.h"
+#include "ingine/verified_ledger_recall.h"
 #include "text/chat.h"
 
 #include <nlohmann/json.hpp>
@@ -72,6 +73,7 @@ struct ChatRequest {
   std::string user_id;                 // optional non-empty string `user` (or Anthropic `metadata.user_id`)
   bool return_first_logits_b64 = false;  // opt-in first-step FP32 logits payload (stream=false only)
   std::optional<QsaWidenRequestConfig> qsa_widen;  // optional per-request Verified-Ledger QSA widen config
+  ledger::RecallRequestOutcome recall_outcome;     // X-Ingine-Recall resolution & post-root injection telemetry
 };
 
 // Parses and validates optional top-level JSON `"qsa_widen"` object (throws BadRequest on invalid schema).

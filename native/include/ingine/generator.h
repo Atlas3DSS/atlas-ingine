@@ -271,6 +271,34 @@ struct PleOverlayStatus {
   std::uint64_t prefix_cache_invalidations = 0;
 };
 
+// Result of a zero-copy Copy-on-Write KV fork of an active batch slot (CowContextNode::cow_fork).
+struct CowForkSlotResult {
+  int child_slot = -1;
+  int shared_committed_pages = 0;
+  std::uint64_t parent_kv_bytes_copied = 0;  // strictly 0 B for shared committed parent KV pages
+  int forked_tokens = 0;
+};
+
+// Result of snapping an active slot's KV tape back to an earlier loop-entry checkpoint `t_entry`.
+struct CowSnapBackSlotResult {
+  int slot = -1;
+  int t_entry = 0;
+  int pages_reclaimed = 0;
+  std::uint64_t parent_kv_bytes_copied = 0;
+  std::int32_t banned_token = -1;
+};
+
+// Aggregate allocator-verified CoW KV fork / snap-back telemetry exposed via /health and /stats.
+struct CowForkGeneratorStats {
+  bool supported = false;
+  std::uint64_t cow_forks_total = 0;
+  std::uint64_t parent_pages_shared = 0;
+  std::uint64_t parent_kv_bytes_copied_on_fork = 0;
+  std::uint64_t private_pages_allocated = 0;
+  std::uint64_t snapbacks_total = 0;
+  std::uint64_t pages_reclaimed_total = 0;
+};
+
 using PrefillCallback = std::function<void(const GenerateStats&)>;
 
 struct RuntimeOptions {
@@ -733,6 +761,17 @@ class Generator {
 
   // Releases `slot` and returns its KV pages immediately. Safe to call on any active slot.
   virtual void release_slot(int /*slot*/) {}
+
+  // ---- Optional Copy-on-Write (CoW) KV fork & loop-witness snap-back hooks (generalized MonkeySNARK)
+  virtual bool supports_cow_fork() const { return false; }
+  virtual CowForkSlotResult cow_fork_slot(int /*parent_slot*/, int /*fork_at_tokens*/ = -1) {
+    throw std::logic_error("cow_fork_slot is not supported by this generator backend");
+  }
+  virtual CowSnapBackSlotResult cow_snap_back_slot(int /*slot*/, int /*t_entry*/,
+                                                   std::int32_t /*banned_reentry_token*/ = -1) {
+    throw std::logic_error("cow_snap_back_slot is not supported by this generator backend");
+  }
+  virtual CowForkGeneratorStats cow_fork_stats() const { return {}; }
 
   // Shared single-request lifecycle over the continuous-batching slot API (used by BatchGenerator::generate()
   // and unit tests so slot/KV-page exception cleanup is tested directly through the production path).

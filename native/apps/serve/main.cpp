@@ -131,6 +131,7 @@ int main(int argc, char** argv) {
   std::string attn_requant = "off";
   std::string persona_spec, refusal_map, prompt_renderer = "ingine_chat_format_v1", cache_namespace_header;
   std::string warm_start_prompt, warm_start_file, warm_start_namespace;
+  std::string verified_ledger_path, verified_ledger_mode = "auto";
   std::string platos_key, platos_key_metadata;
   std::string qsa_sidecar, qsa_widen_schedule;
   int qsa_top_k = ingine::kQsaDefaultTopKTokens, qsa_block_size = 0;
@@ -373,6 +374,12 @@ int main(int argc, char** argv) {
             "prefix-cache namespace for startup warm-start (required when combining warm-start with --cache-namespace-header)",
             &warm_start_namespace);
   ap.exclusive({"--warm-start-prompt", "--warm-start-file"}, false);
+  ap.option("--verified-ledger", "",
+            "optional Verified Ledger file (.json snapshot or live SQLite CAS .sqlite/.db) for external recall bridge",
+            &verified_ledger_path);
+  ap.option("--verified-ledger-mode", "{auto,on,off}",
+            "default X-Ingine-Recall mode: auto (default), on (require loaded ledger), or off (0-diff bypass)",
+            &verified_ledger_mode, {"auto", "on", "off"});
   ap.option("--platos-key", "",
             "optional Plato's Key .safetensors projection for POST /v1/embeddings (enabled per-request via platos_key=true)",
             &platos_key);
@@ -1393,6 +1400,9 @@ int main(int argc, char** argv) {
     server_options.cache_namespace_header = cache_namespace_header;
     server_options.warm_start_prompt = warm_start_prompt;
     server_options.warm_start_namespace = warm_start_namespace;
+    server_options.verified_ledger.ledger_path = verified_ledger_path;
+    server_options.verified_ledger.default_mode =
+        ingine::ledger::parse_recall_mode(verified_ledger_mode).value_or(ingine::ledger::RecallMode::Auto);
     {
       auto read_env_key = [](const std::string& env_name) -> std::string {
         if (env_name.empty()) return {};

@@ -11,6 +11,7 @@ ingine_add_test(NAME serve_tandem_array SOURCES test_tandem_array.cpp LIBS ingin
 ingine_add_test(NAME serve_auto_scale_router SOURCES test_auto_scale_router.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_ngram_drafter SOURCES test_ngram_drafter.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_logprobs SOURCES test_logprobs.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
+ingine_add_test(NAME serve_verified_ledger_bridge SOURCES test_verified_ledger_bridge.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 if(INGINE_BACKEND STREQUAL "CUDA")
   ingine_add_test(NAME serve_gpu_warm_start SOURCES test_gpu_warm_start.cpp LIBS ingine_serve ingine_model CUDA::cudart LABELS serve GPU MODEL TIMEOUT 600)
   ingine_add_test(NAME serve_gpu_embeddings SOURCES test_gpu_embeddings.cpp LIBS ingine_serve ingine_model CUDA::cudart LABELS serve GPU MODEL TIMEOUT 600)
