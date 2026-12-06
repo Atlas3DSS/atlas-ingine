@@ -146,7 +146,7 @@ class ChatServer {
   const bool supports_ple_overlay_;
   const bool supports_kv_rollback_;
   const bool supports_ngram_draft_;
-  const model::PolicyLayer cli_policy_defaults_;
+  model::PolicyLayer cli_policy_defaults_;  // guarded by policy_mu_ after construction
   const model::LoopDetectorConfig cli_loop_guard_defaults_;
   mutable std::mutex policy_mu_;
   model::PolicyLayer runtime_policy_overrides_;

@@ -2512,14 +2512,43 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
       }
     }
   }
+  bool all_same_bypass = true;
+  const bool first_bypass = batch_slots_[static_cast<size_t>(slot_ids[0])].sampling.disable_ple_overlay;
+  for (int b = 1; b < B; ++b) {
+    if (batch_slots_[static_cast<size_t>(slot_ids[static_cast<size_t>(b)])].sampling.disable_ple_overlay !=
+        first_bypass) {
+      all_same_bypass = false;
+      break;
+    }
+  }
   for (int s = 0; s < n_eg_slots; ++s) {
     uint64_t maj_d = 0, min_d = 0;
-    if (!host_store_.gather_engram_rows_f32(s, batch_slot_ids[static_cast<size_t>(s)],
-                                            &slot_eg_f32[static_cast<size_t>(s)],
-                                            &maj_d, &min_d, &err, bypass_ple_overlay_)) {
-      throw std::runtime_error("run_batched_decode_step gather_engram_rows_f32 failed: " + err);
+    if (all_same_bypass) {
+      if (!host_store_.gather_engram_rows_f32(s, batch_slot_ids[static_cast<size_t>(s)],
+                                              &slot_eg_f32[static_cast<size_t>(s)],
+                                              &maj_d, &min_d, &err, first_bypass)) {
+        throw std::runtime_error("run_batched_decode_step gather_engram_rows_f32 failed: " + err);
+      }
+      telemetry_.engram_page_faults += maj_d;
+    } else {
+      auto& dst = slot_eg_f32[static_cast<size_t>(s)];
+      dst.clear();
+      std::vector<float> row_buf;
+      for (int b = 0; b < B; ++b) {
+        const bool slot_bypass =
+            batch_slots_[static_cast<size_t>(slot_ids[static_cast<size_t>(b)])].sampling.disable_ple_overlay;
+        const auto sp = std::span<const int64_t>(batch_slot_ids[static_cast<size_t>(s)])
+                            .subspan(static_cast<size_t>(b) * static_cast<size_t>(eg_cols),
+                                     static_cast<size_t>(eg_cols));
+        uint64_t b_maj = 0, b_min = 0;
+        if (!host_store_.gather_engram_rows_f32(s, sp, &row_buf, &b_maj, &b_min, &err, slot_bypass)) {
+          throw std::runtime_error("run_batched_decode_step gather_engram_rows_f32 failed: " + err);
+        }
+        telemetry_.engram_page_faults += b_maj;
+        if (b == 0) dst.reserve(row_buf.size() * static_cast<size_t>(B));
+        dst.insert(dst.end(), row_buf.begin(), row_buf.end());
+      }
     }
-    telemetry_.engram_page_faults += maj_d;
   }
 
   // 2. Batched token embedding + HC stream init [B, hc, dim].
@@ -3118,7 +3147,9 @@ int DeepSeekGpuBackend::begin_slot_prefill(const ingine::model::Prompt& prompt,
   bs.req_identity = state_identity_;
   if (!prompt.cache_namespace.empty()) bs.req_identity.cache_namespace = prompt.cache_namespace;
 
-  const bool effective_prefix_cache = options_.prefix_cache && !prompt.bypass_prefix_cache;
+  const bool has_loaded_overlay = host_store_.has_engram_table() && host_store_.engram_overlay_status().active;
+  const bool effective_prefix_cache =
+      options_.prefix_cache && !prompt.bypass_prefix_cache && !(sampling.disable_ple_overlay && has_loaded_overlay);
   std::size_t reused = 0;
   if (effective_prefix_cache && n_prompt > 1) {
     const std::size_t max_reusable = static_cast<std::size_t>(n_prompt - 1);
@@ -3185,6 +3216,12 @@ bool DeepSeekGpuBackend::step_slot_prefill(int slot,
     throw std::logic_error("DeepSeekGpuBackend::step_slot_prefill: slot is not in prefill state");
   }
   ScopedCudaDeviceGuard dev_guard(ctx_.device);
+  struct PleBypassGuard {
+    bool& flag;
+    bool prev;
+    explicit PleBypassGuard(bool& f, bool next) : flag(f), prev(f) { flag = next; }
+    ~PleBypassGuard() { flag = prev; }
+  } ple_bypass_guard(bypass_ple_overlay_, bs.sampling.disable_ple_overlay);
   auto& sess = *sessions_[static_cast<size_t>(slot)];
   const int n_prompt = static_cast<int>(bs.prompt_ids.size());
   const int chunk_cap = gpu_cfg_.prefill_chunk;

@@ -702,6 +702,125 @@ void test_auto_scale_forwards_recall_augmented_body() {
   up_thread.join();
 }
 
+void test_cli_force_on_delete_ledger_no_500_and_recall_policy_unification() {
+  TempDir td("cli_force_on_del");
+  const auto model_dir = td.path / "model";
+  std::filesystem::create_directories(model_dir);
+  write_synthetic_inkling_dir(model_dir);
+
+  const Json entries = Json::array({
+      {{"namespace", "default"},
+       {"entity_key", "8443"},
+       {"kind", "var"},
+       {"canonical_value", "https_alt_staging"},
+       {"value_type", "str"},
+       {"status", "verified"},
+       {"version", 1},
+       {"source_url", "https://config.internal/staging"},
+       {"fetched_utc", "2026-12-06T00:00:00Z"},
+       {"fetched_epoch_s", 0},
+       {"ttl_s", 0},
+       {"aliases", Json::array()}},
+  });
+  const std::string canon = nlohmann::json::parse(entries.dump()).dump(-1, ' ', true);
+  const Json snap{
+      {"schema_version", 1},
+      {"verified_chain", true},
+      {"journal_head_hash", std::string(64, 'd')},
+      {"ledger_sha256", ingine::sha256_hex(ingine::sha256_bytes(canon.data(), canon.size()))},
+      {"default_namespace", "default"},
+      {"entries", entries},
+  };
+  const auto snap_path = td.path / "ledger.json";
+  {
+    std::ofstream out(snap_path, std::ios::binary);
+    out << snap.dump();
+  }
+
+  const ChatFormat fmt = ChatFormat::load(model_dir);
+  FakeGenerator gen(fmt.tokenizer(), "inkling-2-mini-test", /*max_ctx=*/4096);
+  ServerOptions opts;
+  opts.verified_ledger.ledger_path = snap_path;
+  opts.verified_ledger.default_mode = RecallMode::On;
+  opts.cli_policy_defaults.verified_ledger = ingine::model::PolicyMode::ForceOn;
+
+  ChatServer srv(gen, fmt, opts);
+  CHECK(srv.bind("127.0.0.1", 0));
+  srv.start();
+  httplib::Client cli("127.0.0.1", srv.port());
+  cli.set_read_timeout(15, 0);
+
+  // Pre-delete: /health, /stats, /v1/policy all return HTTP 200 with forced_on verified_ledger.
+  auto r_h0 = cli.Get("/health");
+  CHECK(r_h0 && r_h0->status == 200);
+  auto r_p0 = cli.Get("/v1/policy");
+  CHECK(r_p0 && r_p0->status == 200);
+  const Json p0 = Json::parse(r_p0->body);
+  CHECK(p0["capabilities"]["verified_ledger"] == true);
+  CHECK(p0["cli_defaults"]["verified_ledger"] == "force_on");
+  CHECK(p0["effective"]["verified_ledger"]["effective_mode"] == "forced_on");
+
+  // Unload ledger via DELETE /v1/ledger -> must clear stale CLI ForceOn cleanly (no HTTP 500 brick).
+  auto r_del = cli.Delete("/v1/ledger");
+  CHECK(r_del && r_del->status == 200);
+
+  auto r_h1 = cli.Get("/health");
+  CHECK(r_h1 && r_h1->status == 200);
+  auto r_s1 = cli.Get("/stats");
+  CHECK(r_s1 && r_s1->status == 200);
+  auto r_p1 = cli.Get("/v1/policy");
+  CHECK(r_p1 && r_p1->status == 200);
+  const Json p1 = Json::parse(r_p1->body);
+  CHECK(p1["capabilities"]["verified_ledger"] == false);
+  CHECK(p1["cli_defaults"]["verified_ledger"].is_null());
+  CHECK(p1["effective"]["verified_ledger"]["effective_mode"] == "auto_idle");
+
+  // POST /v1/policy {"reset": true} returns HTTP 200 after ledger unload; explicit force_on still fails loud 400.
+  auto r_rst = cli.Post("/v1/policy", R"({"reset":true})", "application/json");
+  CHECK(r_rst && r_rst->status == 200);
+  auto r_bad = cli.Post("/v1/policy", R"({"verified_ledger":"force_on"})", "application/json");
+  CHECK(r_bad && r_bad->status == 400);
+
+  // Unannotated chat completion succeeds post-delete (recall_mode=auto, 0 hits); explicit X-Ingine-Recall: on -> 400.
+  const Json chat_body{
+      {"model", "inkling-2-mini-test"},
+      {"messages", Json::array({{{"role", "user"}, {"content", "Check port 8443."}}})},
+      {"max_tokens", 16},
+  };
+  auto r_c_ok = cli.Post("/v1/chat/completions", chat_body.dump(), "application/json");
+  CHECK(r_c_ok && r_c_ok->status == 200);
+  CHECK(r_c_ok->get_header_value("X-Ingine-Recall-Mode") == "auto");
+  CHECK(r_c_ok->get_header_value("X-Ingine-Recall-Hits") == "0");
+  auto r_c_bad = cli.Post("/v1/chat/completions", httplib::Headers{{"X-Ingine-Recall", "on"}}, chat_body.dump(),
+                          "application/json");
+  CHECK(r_c_bad && r_c_bad->status == 400);
+
+  // Re-sync ledger, set /v1/policy verified_ledger=force_off, then verify X-Ingine-Recall: on unifies both layers.
+  auto r_sync = cli.Post("/v1/ledger/sync", snap.dump(), "application/json");
+  CHECK(r_sync && r_sync->status == 200);
+  auto r_foff = cli.Post("/v1/policy", R"({"verified_ledger":"force_off"})", "application/json");
+  CHECK(r_foff && r_foff->status == 200);
+  auto r_rec_on = cli.Post("/v1/chat/completions", httplib::Headers{{"X-Ingine-Recall", "on"}}, chat_body.dump(),
+                           "application/json");
+  CHECK(r_rec_on && r_rec_on->status == 200);
+  CHECK(r_rec_on->get_header_value("X-Ingine-Recall-Mode") == "on");
+  CHECK(r_rec_on->get_header_value("X-Ingine-Recall-Hits") == "1");
+  CHECK(r_rec_on->get_header_value("X-Ingine-Verified-Ledger-Policy") == "forced_on");
+  CHECK(r_rec_on->get_header_value("X-Ingine-Verified-Ledger-Active") == "true");
+
+  // JSON recall_mode=off also unifies with VerifiedLedger policy resolution.
+  Json chat_off = chat_body;
+  chat_off["recall_mode"] = "off";
+  auto r_rec_off = cli.Post("/v1/chat/completions", httplib::Headers{{"X-Ingine-Recall", "on"}}, chat_off.dump(),
+                            "application/json");
+  CHECK(r_rec_off && r_rec_off->status == 200);
+  CHECK(r_rec_off->get_header_value("X-Ingine-Recall-Mode") == "off");
+  CHECK(r_rec_off->get_header_value("X-Ingine-Verified-Ledger-Policy") == "forced_off");
+  CHECK(r_rec_off->get_header_value("X-Ingine-Verified-Ledger-Active") == "false");
+
+  srv.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -717,6 +836,8 @@ int main() {
   std::printf("PASS http_server_recall_tri_state_and_root_prefix_preservation\n");
   test_auto_scale_forwards_recall_augmented_body();
   std::printf("PASS auto_scale_forwards_recall_augmented_body\n");
-  std::printf("6/6 verified ledger bridge tests passed\n");
+  test_cli_force_on_delete_ledger_no_500_and_recall_policy_unification();
+  std::printf("PASS cli_force_on_delete_ledger_no_500_and_recall_policy_unification\n");
+  std::printf("7/7 verified ledger bridge tests passed\n");
   return 0;
 }

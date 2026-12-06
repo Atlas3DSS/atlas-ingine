@@ -528,6 +528,9 @@ void parse_request_policy_overrides(const Json& body, ChatRequest& req) {
   if (const Json* ng = get(body, "atlas_ngram")) {
     req.policy_overrides.ngram_draft = parse_policy_json_value(*ng, "atlas_ngram");
   }
+  if (const Json* rm = get(body, "recall_mode")) {
+    req.policy_overrides.verified_ledger = parse_policy_json_value(*rm, "recall_mode");
+  }
 }
 
 std::vector<HistoricalToolTurn> extract_tool_history(const Json& messages) {

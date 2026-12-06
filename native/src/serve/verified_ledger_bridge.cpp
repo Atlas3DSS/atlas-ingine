@@ -1329,6 +1329,9 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::clear() {
   std::lock_guard<std::mutex> lock(mu_);
   loaded_ = false;
   chain_verified_ = false;
+  if (options_.default_mode == ledger::RecallMode::On) {
+    options_.default_mode = ledger::RecallMode::Auto;
+  }
   source_path_.clear();
   journal_head_hash_ = kBridgeGenesisHash;
   source_journal_head_hash_.clear();

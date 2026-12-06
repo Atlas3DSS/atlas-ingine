@@ -636,6 +636,49 @@ void test_execution_bypass_ngram_and_ple_overlay() {
   std::printf("PASS test_execution_bypass_ngram_and_ple_overlay\n");
 }
 
+void test_delete_ple_overlay_clears_cli_force_on_without_500() {
+  TempDirGuard tmp("ingine_policy_del_ple");
+  write_minimal_qwen_fixture(tmp.dir);
+  ChatFormat fmt = ChatFormat::load(tmp.dir);
+
+  FakeGenerator gen(fmt.tokenizer(), "Qwen4Exp-Test-fake", 4096);
+  gen.set_model_family("qwen4exp");
+  gen.set_supports_ple_overlay(true, /*active=*/true);
+
+  ServerOptions opts;
+  opts.cli_policy_defaults.ple_overlay = PolicyMode::ForceOn;
+  ChatServer server(gen, fmt, opts);
+  CHECK(server.bind("127.0.0.1", 0));
+  server.start();
+  httplib::Client cli("127.0.0.1", server.port());
+
+  auto r_pre = cli.Get("/v1/policy");
+  CHECK(r_pre && r_pre->status == 200);
+  CHECK(Json::parse(r_pre->body)["effective"]["ple_overlay"]["effective_mode"] == "forced_on");
+
+  auto r_del = cli.Delete("/v1/ple-overlay");
+  CHECK(r_del && r_del->status == 200);
+
+  auto r_h = cli.Get("/health");
+  CHECK(r_h && r_h->status == 200);
+  auto r_s = cli.Get("/stats");
+  CHECK(r_s && r_s->status == 200);
+  auto r_p = cli.Get("/v1/policy");
+  CHECK(r_p && r_p->status == 200);
+  const Json pj = Json::parse(r_p->body);
+  CHECK(pj["capabilities"]["ple_overlay_loaded"] == false);
+  CHECK(pj["cli_defaults"]["ple_overlay"].is_null());
+  CHECK(pj["effective"]["ple_overlay"]["effective_mode"] == "auto_idle");
+
+  auto r_rst = cli.Post("/v1/policy", R"({"reset":true})", "application/json");
+  CHECK(r_rst && r_rst->status == 200);
+  auto r_bad = cli.Post("/v1/policy", R"({"ple_overlay":"force_on"})", "application/json");
+  CHECK(r_bad && r_bad->status == 400);
+
+  server.stop();
+  std::printf("PASS test_delete_ple_overlay_clears_cli_force_on_without_500\n");
+}
+
 }  // namespace
 
 int main() {
@@ -643,6 +686,7 @@ int main() {
     test_precedence_and_zero_throwaway_wall();
     test_http_policy_endpoint_and_live_loop_guard();
     test_execution_bypass_ngram_and_ple_overlay();
+    test_delete_ple_overlay_clears_cli_force_on_without_500();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAILED: %s\n", e.what());
     return 1;

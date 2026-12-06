@@ -1439,6 +1439,9 @@ int main(int argc, char** argv) {
     }
     if (ap.given("--ngram-draft")) {
       server_options.cli_policy_defaults.ngram_draft = ingine::model::parse_policy_mode(ngram_draft_mode);
+    } else if (!spec) {
+      // Default --ngram-draft is "off"; mirror it in CLI policy defaults unless neural --spec is active.
+      server_options.cli_policy_defaults.ngram_draft = ingine::model::PolicyMode::ForceOff;
     }
     if (ap.given("--verified-ledger-mode")) {
       server_options.cli_policy_defaults.verified_ledger = ingine::model::parse_policy_mode(verified_ledger_mode);

@@ -360,12 +360,15 @@ Json policy_resolution_json(const model::PolicyResolution& r) {
 void set_policy_headers(httplib::Response& res, const ChatRequest& req, int loop_events) {
   const auto& lg = req.resolved_policies.get(model::PolicyFeature::LoopGuard);
   const auto& ng = req.resolved_policies.get(model::PolicyFeature::NgramDraft);
+  const auto& vl = req.resolved_policies.get(model::PolicyFeature::VerifiedLedger);
   res.set_header("X-Ingine-Loop-Guard", lg.effective_mode);
   res.set_header("X-Ingine-Loop-Guard-Source", model::to_string(lg.source));
   res.set_header("X-Ingine-Loop-Action", model::to_string(req.sampling.loop_guard.action));
   res.set_header("X-Ingine-Loop-Events", std::to_string(std::max(0, loop_events)));
   res.set_header("X-Ingine-Ngram-Policy", ng.effective_mode);
   res.set_header("X-Ingine-Ngram-Active", ng.effective_enabled ? "true" : "false");
+  res.set_header("X-Ingine-Verified-Ledger-Policy", vl.effective_mode);
+  res.set_header("X-Ingine-Verified-Ledger-Active", vl.effective_enabled ? "true" : "false");
   res.set_header("X-Ingine-Policy-Override", req.resolved_policies.any_human_override() ? "true" : "false");
 }
 
@@ -799,6 +802,7 @@ model::PolicyCapabilities ChatServer::effective_policy_capabilities(bool verifia
 Json ChatServer::loop_guard_stats_json() const {
   model::LoopGuardAggregateStats st;
   std::optional<model::LoopWitness> last_w;
+  model::PolicyLayer cli_layer;
   model::PolicyLayer rt_layer;
   std::optional<model::LoopAction> rt_action;
   std::optional<int> rt_max_period;
@@ -808,6 +812,7 @@ Json ChatServer::loop_guard_stats_json() const {
     std::lock_guard<std::mutex> lk(policy_mu_);
     st = loop_guard_stats_;
     last_w = last_loop_witness_;
+    cli_layer = cli_policy_defaults_;
     rt_layer = runtime_policy_overrides_;
     rt_action = runtime_loop_action_;
     rt_max_period = runtime_loop_max_period_;
@@ -817,8 +822,7 @@ Json ChatServer::loop_guard_stats_json() const {
   const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
   model::PolicyResolution lg_res;
   try {
-    lg_res = model::resolve_feature_policy(model::PolicyFeature::LoopGuard, caps, cli_policy_defaults_, rt_layer, {},
-                                           {});
+    lg_res = model::resolve_feature_policy(model::PolicyFeature::LoopGuard, caps, cli_layer, rt_layer, {}, {});
   } catch (const std::invalid_argument&) {
     lg_res.effective_enabled = false;
     lg_res.effective_mode = "auto_idle";
@@ -856,6 +860,7 @@ Json ChatServer::loop_guard_stats_json() const {
 }
 
 Json ChatServer::policy_snapshot_json() const {
+  model::PolicyLayer cli_layer;
   model::PolicyLayer rt_layer;
   std::optional<model::LoopAction> rt_action;
   std::optional<int> rt_max_period;
@@ -863,6 +868,7 @@ Json ChatServer::policy_snapshot_json() const {
   std::optional<bool> rt_simhash;
   {
     std::lock_guard<std::mutex> lk(policy_mu_);
+    cli_layer = cli_policy_defaults_;
     rt_layer = runtime_policy_overrides_;
     rt_action = runtime_loop_action_;
     rt_max_period = runtime_loop_max_period_;
@@ -870,8 +876,24 @@ Json ChatServer::policy_snapshot_json() const {
     rt_simhash = runtime_loop_simhash_;
   }
   const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
-  const model::ResolvedRuntimePolicies resolved =
-      model::resolve_all_policies(caps, cli_policy_defaults_, rt_layer, {}, {});
+  model::ResolvedRuntimePolicies resolved;
+  // Guard status endpoints (/health, /stats, /v1/policy) against throwing HTTP 500 on dynamic capability drops.
+  for (model::PolicyFeature f : model::kAllPolicyFeatures) {
+    try {
+      resolved.get(f) = model::resolve_feature_policy(f, caps, cli_layer, rt_layer, {}, {});
+    } catch (const std::invalid_argument& e) {
+      model::PolicyResolution fallback;
+      fallback.feature = f;
+      fallback.requested_policy = model::PolicyMode::Auto;
+      fallback.source = model::PolicySource::BuiltInAuto;
+      fallback.human_override = false;
+      fallback.supported = caps.supports(f);
+      fallback.effective_enabled = false;
+      fallback.effective_mode = "auto_idle";
+      fallback.reason = e.what();
+      resolved.get(f) = std::move(fallback);
+    }
+  }
   Json eff = Json::object();
   for (model::PolicyFeature f : model::kAllPolicyFeatures) {
     eff[model::to_string(f)] = policy_resolution_json(resolved.get(f));
@@ -890,7 +912,7 @@ Json ChatServer::policy_snapshot_json() const {
         {"ple_overlay_loaded", caps.ple_overlay_loaded},
         {"loop_guard", caps.supports_loop_guard},
         {"kv_fork", caps.supports_kv_fork}}},
-      {"cli_defaults", policy_layer_json(cli_policy_defaults_)},
+      {"cli_defaults", policy_layer_json(cli_layer)},
       {"runtime_overrides", policy_layer_json(rt_layer)},
       {"effective", std::move(eff)},
       {"loop_guard_config",
@@ -1053,6 +1075,7 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
   parse_hdr_mode("X-Ingine-Ngram-Policy", model::PolicyFeature::NgramDraft);
   parse_hdr_mode("X-Ingine-Ngram-Draft", model::PolicyFeature::NgramDraft);
   parse_hdr_mode("X-Ingine-Verified-Ledger", model::PolicyFeature::VerifiedLedger);
+  parse_hdr_mode("X-Ingine-Recall", model::PolicyFeature::VerifiedLedger);
   parse_hdr_mode("X-Ingine-Ple-Overlay", model::PolicyFeature::PleOverlay);
   parse_hdr_mode("X-Ingine-Loop-Guard", model::PolicyFeature::LoopGuard);
   parse_hdr_mode("X-Ingine-Kv-Fork", model::PolicyFeature::KvFork);
@@ -1093,6 +1116,7 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
     }
   }
 
+  model::PolicyLayer cli_layer;
   model::PolicyLayer rt_layer;
   std::optional<model::LoopAction> rt_action;
   std::optional<int> rt_max_period;
@@ -1100,6 +1124,7 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
   std::optional<bool> rt_simhash;
   {
     std::lock_guard<std::mutex> lk(policy_mu_);
+    cli_layer = cli_policy_defaults_;
     rt_layer = runtime_policy_overrides_;
     rt_action = runtime_loop_action_;
     rt_max_period = runtime_loop_max_period_;
@@ -1111,7 +1136,7 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
   const model::PolicyCapabilities caps = effective_policy_capabilities(verifiable);
   model::ResolvedRuntimePolicies resolved;
   try {
-    resolved = model::resolve_all_policies(caps, cli_policy_defaults_, rt_layer, hdr_layer, request.policy_overrides);
+    resolved = model::resolve_all_policies(caps, cli_layer, rt_layer, hdr_layer, request.policy_overrides);
   } catch (const std::invalid_argument& e) {
     throw BadRequest(e.what(), "policy", 400);
   }
@@ -1379,6 +1404,9 @@ void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& r
       if (runtime_policy_overrides_.verified_ledger == model::PolicyMode::ForceOn) {
         runtime_policy_overrides_.verified_ledger.reset();
       }
+      if (cli_policy_defaults_.verified_ledger == model::PolicyMode::ForceOn) {
+        cli_policy_defaults_.verified_ledger.reset();
+      }
     }
     send_json(res, 200, verified_ledger_status_json(cleared_st));
     return;
@@ -1397,6 +1425,15 @@ void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& r
   }
   try {
     const model::PleOverlayStatus st = generator_.clear_ple_overlay();
+    {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      if (runtime_policy_overrides_.ple_overlay == model::PolicyMode::ForceOn) {
+        runtime_policy_overrides_.ple_overlay.reset();
+      }
+      if (cli_policy_defaults_.ple_overlay == model::PolicyMode::ForceOn) {
+        cli_policy_defaults_.ple_overlay.reset();
+      }
+    }
     send_json(res, 200, ple_overlay_status_json(st));
   } catch (const std::invalid_argument& e) {
     send_error(res, 400, e.what());
@@ -1744,18 +1781,20 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       recall_outcome.effective_mode = *parsed_mode;
       recall_outcome.mode_source = "human_override";
     }
-    if (const auto pit = parsed_body.find("policy"); pit != parsed_body.end() && pit->is_object()) {
-      if (const auto vlit = pit->find("verified_ledger"); vlit != pit->end() && !vlit->is_null()) {
-        if (vlit->is_boolean()) {
-          recall_outcome.effective_mode = vlit->get<bool>() ? ledger::RecallMode::On : ledger::RecallMode::Off;
-          recall_outcome.mode_source = "human_override";
-        } else if (vlit->is_string()) {
-          try {
-            recall_outcome.effective_mode =
-                policy_mode_to_recall(model::parse_policy_mode(vlit->get_ref<const std::string&>()));
+    for (const char* pk : {"policy", "atlas_policy"}) {
+      if (const auto pit = parsed_body.find(pk); pit != parsed_body.end() && pit->is_object()) {
+        if (const auto vlit = pit->find("verified_ledger"); vlit != pit->end() && !vlit->is_null()) {
+          if (vlit->is_boolean()) {
+            recall_outcome.effective_mode = vlit->get<bool>() ? ledger::RecallMode::On : ledger::RecallMode::Off;
             recall_outcome.mode_source = "human_override";
-          } catch (const std::invalid_argument& e) {
-            throw BadRequest(std::string("policy.verified_ledger: ") + e.what(), "policy");
+          } else if (vlit->is_string()) {
+            try {
+              recall_outcome.effective_mode =
+                  policy_mode_to_recall(model::parse_policy_mode(vlit->get_ref<const std::string&>()));
+              recall_outcome.mode_source = "human_override";
+            } catch (const std::invalid_argument& e) {
+              throw BadRequest(std::string(pk) + ".verified_ledger: " + e.what(), pk);
+            }
           }
         }
       }

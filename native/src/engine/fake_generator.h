@@ -132,6 +132,13 @@ class FakeGenerator final : public model::Generator {
   bool supports_ngram_draft() const override { return supports_ngram_draft_; }
   bool supports_ple_overlay() const override { return supports_ple_overlay_; }
   model::PleOverlayStatus ple_overlay_status() const override { return ple_overlay_status_; }
+  model::PleOverlayStatus clear_ple_overlay() override {
+    if (!supports_ple_overlay_) {
+      throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+    }
+    ple_overlay_status_.active = false;
+    return ple_overlay_status_;
+  }
   bool handles_loop_guard_internally() const override { return true; }
   std::string model_family() const override { return model_family_; }
   model::KvCacheMode kv_cache_mode() const override { return kv_cache_mode_; }
