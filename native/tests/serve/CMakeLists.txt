@@ -11,6 +11,7 @@ ingine_add_test(NAME serve_tandem_array SOURCES test_tandem_array.cpp LIBS ingin
 ingine_add_test(NAME serve_auto_scale_router SOURCES test_auto_scale_router.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_ngram_drafter SOURCES test_ngram_drafter.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_open_ngram_v2 SOURCES test_open_ngram_v2.cpp LIBS ingine_text LABELS serve ong2 TIMEOUT 120)
+ingine_add_test(NAME serve_dual_polarity_ngram SOURCES test_dual_polarity_ngram.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_logprobs SOURCES test_logprobs.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_verified_ledger_bridge SOURCES test_verified_ledger_bridge.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_loop_detector SOURCES test_loop_detector.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)

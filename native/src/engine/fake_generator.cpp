@@ -284,7 +284,8 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   }
   if (on_prefill) on_prefill(stats);
 
-  if (supports_ngram_draft_ && !sampling.disable_ngram_draft && !sampling.logit_masker) {
+  const bool masker_blocks_ngram = sampling.logit_masker && !sampling.logit_masker->allows_ngram_draft();
+  if (supports_ngram_draft_ && !sampling.disable_ngram_draft && !masker_blocks_ngram) {
     ngram_draft_calls_.fetch_add(1, std::memory_order_relaxed);
   }
   if (supports_ple_overlay_ && ple_overlay_status_.active && !sampling.disable_ple_overlay) {
@@ -401,16 +402,19 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   if (sampling.ngram_draft_policy.has_value()) {
     eff_nd_cfg.policy = *sampling.ngram_draft_policy;
   }
-  const bool track_ngram = eff_nd_cfg.enabled() && !sampling.disable_ngram_draft && !sampling.logit_masker;
-  model::SuffixNgramDrafter ngram_drafter(track_ngram ? eff_nd_cfg : model::NgramDraftConfig{});
+  const bool track_ngram = eff_nd_cfg.enabled() && !sampling.disable_ngram_draft && !masker_blocks_ngram;
+  model::SuffixNgramDrafter ngram_drafter(track_ngram ? eff_nd_cfg : model::NgramDraftConfig{},
+                                          sampling.ngram_corpus_ring, sampling.ngram_tokenizer_sha256,
+                                          sampling.dual_polarity_state_hash);
   if (track_ngram) {
     ngram_drafter.prime(prompt);
   }
-  std::vector<int32_t> emitted_all;
-  if (track_ngram) emitted_all.reserve(std::min(out.size(), limit));
 
-  if (sampling.logit_masker) {
-    // Honor token-level constrained decoding mask on FakeGenerator too (enables CPU E2E HTTP tests).
+  std::uint64_t masked_tokens_count = 0;
+  std::uint64_t steps_saved = 0;
+
+  if (masker_blocks_ngram) {
+    // Honor grammar/JSON-Schema token-level constrained decoding mask on FakeGenerator (exact existing path).
     model::TokenMasker& masker = *sampling.logit_masker;
     const int V = std::min(masker.vocab_size(), int(tokenizer_.vocab_size()));
     const size_t words = (size_t(V) + 31u) / 32u;
@@ -497,52 +501,154 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
       }
     }
   } else {
-    const size_t n_emit = std::min(out.size(), limit);
-    for (size_t i = 0; i < n_emit; ++i) {
-      if (token_delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(token_delay_));
-      int32_t tok = out[i];
-      if (pending_ban.has_value() && tok == *pending_ban && sampling.forced.empty()) {
-        tok = pick_escape_token(*pending_ban);
+    model::TokenMasker* dp_masker = sampling.logit_masker.get();
+    const int V = dp_masker ? std::min(dp_masker->vocab_size(), int(tokenizer_.vocab_size()))
+                            : int(tokenizer_.vocab_size());
+    const size_t words = (size_t(std::max(1, V)) + 31u) / 32u;
+    std::vector<std::uint32_t> mask(words, 0u);
+    auto bit_ok = [&](int32_t id) {
+      return id >= 0 && id < V && ((mask[size_t(id) >> 5u] >> (uint32_t(id) & 31u)) & 1u) != 0u;
+    };
+    auto pick_unmasked_escape = [&](int32_t banned) -> int32_t {
+      if (loop_ban_escape_token_.has_value() && *loop_ban_escape_token_ != banned && bit_ok(*loop_ban_escape_token_)) {
+        return *loop_ban_escape_token_;
+      }
+      for (const char* cand : {".", " ", "_", "!", "?", "ok"}) {
+        const auto enc = tokenizer_.encode(cand, false);
+        if (enc.size() == 1 && enc[0] != banned && bit_ok(enc[0]) &&
+            std::find(stop_ids.begin(), stop_ids.end(), enc[0]) == stop_ids.end()) {
+          return enc[0];
+        }
+      }
+      for (int32_t id = 0; id < V; ++id) {
+        if (id != banned && bit_ok(id) && !tokenizer_.is_special(id) &&
+            std::find(stop_ids.begin(), stop_ids.end(), id) == stop_ids.end()) {
+          return id;
+        }
+      }
+      return banned;
+    };
+
+    auto resolve_step_token = [&](int step_idx, int32_t raw_tok, bool& masked_now) -> int32_t {
+      masked_now = false;
+      int32_t chosen = raw_tok;
+      if (dp_masker && dp_masker->is_active()) {
+        std::fill(mask.begin(), mask.end(), 0u);
+        masked_now = dp_masker->fill_mask(mask.data(), words);
+        if (masked_now) {
+          if (logits_fn) {
+            // Exact -inf logit masking: select argmax strictly over unmasked, non-banned vocab tokens.
+            const std::vector<float> logits = logits_fn(prompt, step_idx, raw_tok);
+            const int lim_v = std::min(V, static_cast<int>(logits.size()));
+            int32_t best_id = -1;
+            float best_v = -std::numeric_limits<float>::infinity();
+            for (int32_t v = 0; v < lim_v; ++v) {
+              if (!bit_ok(v)) continue;
+              if (model::detail::is_token_banned_or_masked(v, sampling.banned_tokens, nullptr, 0)) continue;
+              const float lv = logits[static_cast<size_t>(v)];
+              if (!std::isfinite(lv)) continue;
+              if (best_id < 0 || lv > best_v) {
+                best_v = lv;
+                best_id = v;
+              }
+            }
+            if (best_id >= 0) {
+              if (!bit_ok(raw_tok) || best_id != raw_tok) ++masked_tokens_count;
+              chosen = best_id;
+            }
+          } else if (!bit_ok(raw_tok)) {
+            ++masked_tokens_count;
+            chosen = pick_unmasked_escape(raw_tok);
+          }
+        }
+      }
+      if (pending_ban.has_value() && chosen == *pending_ban && sampling.forced.empty()) {
+        const int32_t esc = masked_now ? pick_unmasked_escape(*pending_ban) : pick_escape_token(*pending_ban);
+        if (!masked_now || bit_ok(esc)) chosen = esc;
       }
       pending_ban.reset();
-      emit_fake_logprob(static_cast<int>(i), tok, {});
-      if (track_ngram) emitted_all.push_back(tok);
+      return chosen;
+    };
+
+    auto commit_one_token = [&](int step_idx, int32_t tok, bool masked_now) -> bool {
+      emit_fake_logprob(step_idx, tok,
+                        masked_now ? std::span<const std::uint32_t>(mask) : std::span<const std::uint32_t>{});
+      if (dp_masker) dp_masker->advance(tok);
+      if (track_ngram) ngram_drafter.append(tok);
       {
         std::lock_guard lock(mutex_);
         calls_[index].yielded = ++yielded;
       }
       const bool more = on_tokens(std::span<const int32_t>(&tok, 1));
-      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) break;
+      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) return false;
       if (!more) {
-        // Stop ids and max_new_tokens are handled here as well, so a refusal otherwise means cancellation.
-        cancelled = int(i) + 1 < max_new_tokens;
-        break;
+        cancelled = yielded < max_new_tokens;
+        return false;
       }
-    }
-  }
-  if (track_ngram && emitted_all.size() >= 2) {
+      return true;
+    };
+
     std::array<int32_t, model::kNgramDraftMaxGamma> dbuf{};
-    size_t pos = 0;
-    ngram_drafter.append(emitted_all[pos++]);
-    while (pos < emitted_all.size()) {
-      const int rem = static_cast<int>(emitted_all.size() - pos);
-      const int k = (rem >= 2) ? ngram_drafter.propose(std::min(rem - 1, model::kNgramDraftMaxGamma), dbuf, 1) : 0;
-      if (k <= 0) {
-        ngram_drafter.append(emitted_all[pos++]);
-        continue;
+    size_t src_i = 0;
+    while (size_t(yielded) < limit && src_i < out.size()) {
+      const size_t rem = std::min(limit - size_t(yielded), out.size() - src_i);
+      const int k = (track_ngram && rem >= 2)
+                        ? ngram_drafter.propose(std::min<int>(static_cast<int>(rem - 1), model::kNgramDraftMaxGamma),
+                                                dbuf, 1)
+                        : 0;
+      if (k > 0) {
+        // One single verification forward step covers all accepted drafts + bonus/correction token.
+        if (token_delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(token_delay_));
+        int acc = 0;
+        bool keep_going = true;
+        bool all_matched = true;
+        for (int j = 0; j < k && size_t(yielded) < limit && src_i < out.size(); ++j) {
+          bool masked_now = false;
+          const int32_t tgt = resolve_step_token(yielded, out[src_i++], masked_now);
+          const bool matched = (tgt == dbuf[static_cast<size_t>(j)]);
+          if (matched) ++acc;
+          keep_going = commit_one_token(yielded, tgt, masked_now);
+          if (!matched) {
+            all_matched = false;
+            break;
+          }
+          if (!keep_going) {
+            all_matched = false;
+            break;
+          }
+        }
+        if (all_matched && keep_going && size_t(yielded) < limit && src_i < out.size()) {
+          // Bonus token emitted in the same speculative verification pass (zero extra forward step).
+          bool masked_now = false;
+          const int32_t bonus = resolve_step_token(yielded, out[src_i++], masked_now);
+          keep_going = commit_one_token(yielded, bonus, masked_now);
+        }
+        ngram_drafter.record_verification(k, acc);
+        stats.spec_rounds += 1;
+        stats.spec_accepted += acc;
+        steps_saved += static_cast<std::uint64_t>(acc);
+        if (!keep_going) break;
+      } else {
+        if (token_delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(token_delay_));
+        bool masked_now = false;
+        const int32_t tok = resolve_step_token(yielded, out[src_i++], masked_now);
+        if (!commit_one_token(yielded, tok, masked_now)) break;
       }
-      int acc = 0;
-      while (acc < k && pos + static_cast<size_t>(acc) < emitted_all.size() &&
-             emitted_all[pos + static_cast<size_t>(acc)] == dbuf[static_cast<size_t>(acc)]) {
-        ++acc;
-      }
-      ngram_drafter.record_verification(k, acc);
-      stats.spec_rounds += 1;
-      stats.spec_accepted += acc;
-      const size_t advance = std::min(emitted_all.size() - pos, static_cast<size_t>(acc + 1));
-      for (size_t j = 0; j < advance; ++j) ngram_drafter.append(emitted_all[pos++]);
     }
+
     stats.ngram_draft = ngram_drafter.telemetry();
+    stats.ngram_draft.single_pass_verify_steps_saved = steps_saved;
+    stats.ngram_draft.tombstone_tokens_masked += masked_tokens_count;
+    if (dp_masker) {
+      if (const auto* dpm = dynamic_cast<const model::DualPolarityTokenMasker*>(dp_masker)) {
+        if (!track_ngram) {
+          stats.ngram_draft.dual_polarity_lookups = dpm->lookups();
+          stats.ngram_draft.tombstone_hits = dpm->tombstone_hits();
+        } else if (dpm->tombstone_hits() > stats.ngram_draft.tombstone_hits) {
+          stats.ngram_draft.tombstone_hits = dpm->tombstone_hits();
+        }
+      }
+    }
   }
   {
     std::lock_guard lock(mutex_);
