@@ -1196,7 +1196,8 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     return stop_tracker.should_stop(tok, stop_ids);
   };
   ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
-  loop_cfg.backend_supports_rollback = true;
+  loop_cfg.backend_supports_ban = true;
+  loop_cfg.backend_supports_rollback = false;
   ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
   ingine::model::Sampling step_sampling = sampling;
   std::optional<std::int32_t> pending_ban;

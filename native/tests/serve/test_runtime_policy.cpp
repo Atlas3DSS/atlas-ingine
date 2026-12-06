@@ -219,6 +219,33 @@ void test_precedence_and_zero_throwaway_wall() {
     threw = std::string(e.what()).find("kv_fork") != std::string::npos;
   }
   CHECK(threw);
+
+  // 4. Fail-loud ForceOn on ple_overlay when backend supports PLE overlays but NO overlay is loaded!
+  PolicyCapabilities unloaded_ple;
+  unloaded_ple.supports_ple_overlay = true;
+  unloaded_ple.ple_overlay_loaded = false;
+  unloaded_ple.model_family = "qwen4exp";
+  PolicyLayer force_ple;
+  force_ple.ple_overlay = PolicyMode::ForceOn;
+  bool threw_unloaded = false;
+  try {
+    (void)ingine::model::resolve_feature_policy(PolicyFeature::PleOverlay, unloaded_ple, {}, {}, {}, force_ple);
+  } catch (const std::invalid_argument& e) {
+    threw_unloaded = std::string(e.what()).find("ple_overlay") != std::string::npos;
+  }
+  CHECK(threw_unloaded);
+
+  // Once loaded, ForceOn succeeds cleanly and ForceOff guarantees 0-diff bypass.
+  unloaded_ple.ple_overlay_loaded = true;
+  const auto ple_on =
+      ingine::model::resolve_feature_policy(PolicyFeature::PleOverlay, unloaded_ple, {}, {}, {}, force_ple);
+  CHECK(ple_on.effective_enabled && ple_on.effective_mode == "forced_on");
+  PolicyLayer off_ple;
+  off_ple.ple_overlay = PolicyMode::ForceOff;
+  const auto ple_off =
+      ingine::model::resolve_feature_policy(PolicyFeature::PleOverlay, unloaded_ple, {}, {}, {}, off_ple);
+  CHECK(!ple_off.effective_enabled && ple_off.effective_mode == "forced_off");
+
   std::printf("PASS test_precedence_and_zero_throwaway_wall\n");
 }
 
@@ -508,12 +535,114 @@ void test_http_policy_endpoint_and_live_loop_guard() {
   std::printf("PASS test_http_policy_endpoint_and_live_loop_guard\n");
 }
 
+void test_execution_bypass_ngram_and_ple_overlay() {
+  TempDirGuard tmp("ingine_policy_exec_bypass");
+  write_minimal_qwen_fixture(tmp.dir);
+  ChatFormat fmt = ChatFormat::load(tmp.dir);
+
+  auto responder = [&](std::span<const std::int32_t>) -> FakeGenerator::Output {
+    return std::string("Execution policy check.<|im_end|>");
+  };
+
+  FakeGenerator gen(fmt.tokenizer(), "Qwen4Exp-Test-fake", 4096, responder);
+  gen.set_model_family("qwen4exp");
+  gen.set_supports_ngram_draft(true);
+  gen.set_supports_ple_overlay(true, /*active=*/false);  // supported, NOT loaded yet!
+  gen.set_supports_kv_rollback(false);
+
+  ServerOptions opts;
+  ChatServer server(gen, fmt, opts);
+  CHECK(server.bind("127.0.0.1", 0));
+  server.start();
+  httplib::Client cli("127.0.0.1", server.port());
+
+  // 1. ple_overlay=force_on while supports_ple_overlay=true && ple_overlay_loaded=false MUST fail loud (HTTP 400)!
+  {
+    auto r_pol = cli.Post("/v1/policy", R"({"ple_overlay":"force_on"})", "application/json");
+    CHECK(r_pol && r_pol->status == 400);
+    CHECK(r_pol->body.find("ple_overlay") != std::string::npos);
+
+    const std::string req_ple =
+        Json{{"model", "test"},
+             {"enable_thinking", false},
+             {"policy", {{"ple_overlay", "force_on"}}},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+             {"max_tokens", 16}}
+            .dump();
+    auto r_chat = cli.Post("/v1/chat/completions", req_ple, "application/json");
+    CHECK(r_chat && r_chat->status == 400);
+    CHECK(r_chat->body.find("ple_overlay") != std::string::npos);
+  }
+
+  // 2. ngram_draft=force_off actually disables drafter execution (0 calls), while force_on invokes it!
+  {
+    gen.reset_policy_call_counters();
+    const std::string req_off =
+        Json{{"model", "test"},
+             {"enable_thinking", false},
+             {"policy", {{"ngram_draft", "force_off"}}},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+             {"max_tokens", 16}}
+            .dump();
+    auto r_off = cli.Post("/v1/chat/completions", req_off, "application/json");
+    CHECK(r_off && r_off->status == 200);
+    CHECK(r_off->get_header_value("X-Ingine-Ngram-Policy") == "forced_off");
+    CHECK(r_off->get_header_value("X-Ingine-Ngram-Active") == "false");
+    CHECK(gen.ngram_draft_calls() == 0u);
+
+    const std::string req_on =
+        Json{{"model", "test"},
+             {"enable_thinking", false},
+             {"policy", {{"ngram_draft", "force_on"}}},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+             {"max_tokens", 16}}
+            .dump();
+    auto r_on = cli.Post("/v1/chat/completions", req_on, "application/json");
+    CHECK(r_on && r_on->status == 200);
+    CHECK(r_on->get_header_value("X-Ingine-Ngram-Policy") == "forced_on");
+    CHECK(r_on->get_header_value("X-Ingine-Ngram-Active") == "true");
+    CHECK(gen.ngram_draft_calls() == 1u);
+  }
+
+  // 3. Once PLE overlay is loaded, ple_overlay=force_off bypasses PLE execution (0 calls), while force_on invokes it!
+  {
+    gen.set_supports_ple_overlay(true, /*active=*/true);
+    gen.reset_policy_call_counters();
+
+    const std::string req_ple_off =
+        Json{{"model", "test"},
+             {"enable_thinking", false},
+             {"policy", {{"ple_overlay", "force_off"}}},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+             {"max_tokens", 16}}
+            .dump();
+    auto r_off = cli.Post("/v1/chat/completions", req_ple_off, "application/json");
+    CHECK(r_off && r_off->status == 200);
+    CHECK(gen.ple_overlay_calls() == 0u);
+
+    const std::string req_ple_on =
+        Json{{"model", "test"},
+             {"enable_thinking", false},
+             {"policy", {{"ple_overlay", "force_on"}}},
+             {"messages", Json::array({{{"role", "user"}, {"content", "hi"}}})},
+             {"max_tokens", 16}}
+            .dump();
+    auto r_on = cli.Post("/v1/chat/completions", req_ple_on, "application/json");
+    CHECK(r_on && r_on->status == 200);
+    CHECK(gen.ple_overlay_calls() == 1u);
+  }
+
+  server.stop();
+  std::printf("PASS test_execution_bypass_ngram_and_ple_overlay\n");
+}
+
 }  // namespace
 
 int main() {
   try {
     test_precedence_and_zero_throwaway_wall();
     test_http_policy_endpoint_and_live_loop_guard();
+    test_execution_bypass_ngram_and_ple_overlay();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAILED: %s\n", e.what());
     return 1;

@@ -1605,8 +1605,8 @@ class TpBatchGenerator final : public Generator {
     throw std::invalid_argument("warm_start is not supported by TP4 generators (no prefix cache)");
   }
   bool supports_images() const override { return false; }
-  bool supports_kv_rollback() const override { return true; }
-  bool handles_loop_guard_internally() const override { return true; }
+  bool supports_kv_rollback() const override { return false; }
+  bool handles_loop_guard_internally() const override { return false; }
   int max_batch_size() const override { return options_.max_batch; }
   std::string backend_name() const override { return backend_name_; }
   std::string device_arch() const override { return device_arch_; }
@@ -2266,7 +2266,7 @@ class TpSpecGenerator final : public Generator {
     throw std::invalid_argument("warm_start is not supported by TP4 generators (no prefix cache)");
   }
   bool supports_images() const override { return false; }
-  bool supports_kv_rollback() const override { return true; }
+  bool supports_kv_rollback() const override { return false; }
   bool supports_ngram_draft() const override { return drafter_ != nullptr; }
   bool handles_loop_guard_internally() const override { return true; }
   std::string backend_name() const override { return backend_name_; }
@@ -2320,11 +2320,12 @@ class TpSpecGenerator final : public Generator {
 
       t0 = std::chrono::steady_clock::now();
       if (max_new_tokens > 0) {
-        if (drafter_) {
+        if (drafter_ && !sampling.disable_ngram_draft) {
           drafter_->set_seed(rng.seed);
           generate_spec(first, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats);
         } else {
           generate_plain(first, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats);
+          if (drafter_ && sampling.disable_ngram_draft) drafter_->reset();
         }
       }
       pool_.run_all([&](int r) { CUDA_CHECK(cudaStreamSynchronize(pool_.stream(r))); });
@@ -2519,7 +2520,8 @@ class TpSpecGenerator final : public Generator {
     StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(tokens_in_state_);
     LoopDetectorConfig loop_cfg = sampling.loop_guard;
-    loop_cfg.backend_supports_rollback = true;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
     ExactTokenLoopDetector loop_det(loop_cfg);
     auto check_loop = [&](std::int32_t t) -> bool {
       if (!loop_cfg.enabled()) return false;
@@ -2562,7 +2564,8 @@ class TpSpecGenerator final : public Generator {
     StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(tokens_in_state_);
     LoopDetectorConfig loop_cfg = sampling.loop_guard;
-    loop_cfg.backend_supports_rollback = true;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
     ExactTokenLoopDetector loop_det(loop_cfg);
     auto check_loop = [&](std::int32_t t) -> bool {
       if (!loop_cfg.enabled()) return false;

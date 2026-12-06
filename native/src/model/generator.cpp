@@ -395,7 +395,7 @@ class EngineGenerator final : public Generator {
 
   bool supports_images() const override { return vision_ != nullptr; }
   bool supports_embeddings() const override { return true; }
-  bool supports_kv_rollback() const override { return true; }
+  bool supports_kv_rollback() const override { return false; }
   bool supports_ngram_draft() const override { return drafter_ != nullptr; }
   bool handles_loop_guard_internally() const override { return true; }
   int embedding_dim() const override { return HIDDEN; }
@@ -756,7 +756,7 @@ class EngineGenerator final : public Generator {
           restore_timed = false;
         }
       };
-      if (spec_ && !sampling.logit_masker) {
+      if (spec_ && !sampling.logit_masker && !sampling.disable_ngram_draft) {
         std::int32_t token = sample(static_cast<const float*>(logits_.p), sampling, rng);
         if (!sampling.forced.empty()) token = sampling.forced[0];
         finalize_restore_timing();
@@ -769,9 +769,9 @@ class EngineGenerator final : public Generator {
         }
       } else {
         decode(n, max_new_tokens, sampling, rng, stop_ids, on_tokens, on_prefill, finalize_restore_timing, stats, t);
-        // Constrained decode skips speculative drafter updates; reset drafter so the next unconstrained
-        // --spec request re-syncs cleanly without stale draft rows.
-        if (drafter_ && sampling.logit_masker) drafter_->reset();
+        // Constrained or policy-bypassed decode skips speculative drafter updates; reset drafter so the next
+        // unconstrained --spec request re-syncs cleanly without stale draft rows.
+        if (drafter_ && (sampling.logit_masker || sampling.disable_ngram_draft)) drafter_->reset();
       }
       CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
       finalize_restore_timing();
@@ -906,7 +906,8 @@ class EngineGenerator final : public Generator {
         return stop_tracker.should_stop(tok, stop_ids);
       };
       LoopDetectorConfig loop_cfg = sampling.loop_guard;
-      loop_cfg.backend_supports_rollback = true;
+      loop_cfg.backend_supports_ban = false;
+      loop_cfg.backend_supports_rollback = false;
       ExactTokenLoopDetector loop_det(loop_cfg);
       auto check_loop = [&](std::int32_t tok) -> bool {
         if (!loop_cfg.enabled()) return false;
@@ -967,7 +968,8 @@ class EngineGenerator final : public Generator {
     stop_tracker.prime(tokens_in_state_);
     auto is_stop = [&](std::int32_t tok) { return stop_tracker.should_stop(tok, stop_ids); };
     LoopDetectorConfig loop_cfg = sampling.loop_guard;
-    loop_cfg.backend_supports_rollback = true;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
     ExactTokenLoopDetector loop_det(loop_cfg);
     auto check_loop = [&](std::int32_t tok) -> bool {
       if (!loop_cfg.enabled()) return false;
@@ -2502,7 +2504,8 @@ class EngineGenerator final : public Generator {
       return stop_tracker.should_stop(tok, stop_ids);
     };
     LoopDetectorConfig loop_cfg = sampling.loop_guard;
-    loop_cfg.backend_supports_rollback = true;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
     ExactTokenLoopDetector loop_det(loop_cfg);
     auto check_loop = [&](std::int32_t tok) -> bool {
       if (!loop_cfg.enabled()) return false;

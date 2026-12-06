@@ -133,6 +133,10 @@ struct Sampling {
   StopChannelConfig stop_channel{};
   // Exact deterministic loop detector configuration (ForceOff guarantees bit-exact 0-ULP bypass).
   LoopDetectorConfig loop_guard{};
+  // Per-request execution bypass flags resolved by runtime_policy.h (true => 0-diff bypass).
+  bool disable_ngram_draft = false;
+  bool disable_ple_overlay = false;
+  bool disable_verified_ledger = false;
 };
 
 // The token whose embedding an image token replaces (<|unused_200054|>, the chat template's image placeholder).
@@ -771,7 +775,8 @@ class Generator {
     StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(full_prompt.ids);
     LoopDetectorConfig loop_cfg = sampling.loop_guard;
-    loop_cfg.backend_supports_rollback = supports_kv_rollback();
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
     ExactTokenLoopDetector loop_det(loop_cfg);
     auto record_loop = [&](std::int32_t tok) -> bool {
       if (!loop_cfg.enabled()) return false;
@@ -796,7 +801,7 @@ class Generator {
       const std::int32_t first_out[1] = {token};
       bool go_on = on_tokens(first_out);
       bool stopped = stop_tracker.should_stop(token, stop_ids) || record_loop(token);
-      const bool use_multi = supports_batched_spec();
+      const bool use_multi = supports_batched_spec() && !sampling.disable_ngram_draft;
       while (go_on && emitted < max_new_tokens && !stopped) {
         const BatchSlotStep step[1] = {{s, token}};
         if (use_multi) {

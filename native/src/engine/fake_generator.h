@@ -4,6 +4,7 @@
 #include "ingine/generator.h"
 #include "ingine/platos_key.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -138,6 +139,12 @@ class FakeGenerator final : public model::Generator {
     ple_overlay_status_.active = enabled && active;
   }
   void set_loop_ban_escape_token(std::optional<int32_t> tok) { loop_ban_escape_token_ = tok; }
+  std::uint64_t ngram_draft_calls() const { return ngram_draft_calls_.load(std::memory_order_relaxed); }
+  std::uint64_t ple_overlay_calls() const { return ple_overlay_calls_.load(std::memory_order_relaxed); }
+  void reset_policy_call_counters() {
+    ngram_draft_calls_.store(0, std::memory_order_relaxed);
+    ple_overlay_calls_.store(0, std::memory_order_relaxed);
+  }
   void set_supports_images(bool enabled) { supports_images_ = enabled; }
   void set_supports_audio(bool enabled) { supports_audio_ = enabled; }
   void set_is_encoder_only(bool enabled) { is_encoder_only_ = enabled; }
@@ -205,6 +212,8 @@ class FakeGenerator final : public model::Generator {
   bool supports_ngram_draft_ = false;
   bool supports_ple_overlay_ = false;
   model::PleOverlayStatus ple_overlay_status_{};
+  std::atomic<std::uint64_t> ngram_draft_calls_{0};
+  std::atomic<std::uint64_t> ple_overlay_calls_{0};
   std::optional<int32_t> loop_ban_escape_token_;
   bool supports_embeddings_ = true;
   int embedding_dim_ = 64;

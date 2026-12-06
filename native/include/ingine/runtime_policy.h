@@ -312,6 +312,11 @@ inline PolicyResolution resolve_feature_policy(PolicyFeature feature, const Poli
       if (!caps.model_family.empty()) msg += " (model_family=" + caps.model_family + ")";
       throw std::invalid_argument(msg);
     }
+    if (feature == PolicyFeature::PleOverlay && !caps.ple_overlay_loaded) {
+      std::string msg = "policy force_on rejected for 'ple_overlay': no PLE overlay is currently loaded";
+      if (!caps.model_family.empty()) msg += " (model_family=" + caps.model_family + ")";
+      throw std::invalid_argument(msg);
+    }
     out.effective_enabled = true;
     out.effective_mode = "forced_on";
     out.reason = "human_override_force_on";

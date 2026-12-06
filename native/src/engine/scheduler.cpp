@@ -567,7 +567,8 @@ void Scheduler::loop_batched() {
                                                                              : stop_channel_);
         tracker.prime(job->prompt_ids);
         model::LoopDetectorConfig lcfg = job->sampling.loop_guard;
-        lcfg.backend_supports_rollback = generator_.supports_kv_rollback();
+        lcfg.backend_supports_ban = false;
+        lcfg.backend_supports_rollback = false;
         model::ExactTokenLoopDetector loop_det(lcfg);
         int slot_loop_events = 0;
         bool loop_stopped = false;
@@ -647,7 +648,8 @@ void Scheduler::loop_batched() {
                                                   : stop_channel_);
             tracker.prime(done_entry.job->prompt_ids);
             model::LoopDetectorConfig lcfg = done_entry.job->sampling.loop_guard;
-            lcfg.backend_supports_rollback = generator_.supports_kv_rollback();
+            lcfg.backend_supports_ban = false;
+            lcfg.backend_supports_rollback = false;
             model::ExactTokenLoopDetector loop_det(lcfg);
             int slot_loop_events = 0;
             bool loop_stopped = false;
@@ -846,7 +848,8 @@ void Scheduler::run(Job& job) {
   stop_tracker.prime(job.prompt_ids);
   const bool run_scheduler_loop_guard = !generator_.handles_loop_guard_internally() && job.sampling.loop_guard.enabled();
   model::LoopDetectorConfig sched_lcfg = job.sampling.loop_guard;
-  sched_lcfg.backend_supports_rollback = generator_.supports_kv_rollback();
+  sched_lcfg.backend_supports_ban = false;
+  sched_lcfg.backend_supports_rollback = false;
   if (!run_scheduler_loop_guard) sched_lcfg.mode = model::PolicyMode::ForceOff;
   model::ExactTokenLoopDetector sched_loop_det(sched_lcfg);
   int sched_loop_events = 0;

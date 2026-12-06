@@ -418,6 +418,33 @@ void test_think_channel_awareness_and_strict_5gram() {
     }
   }
   CHECK(hit);
+
+  // Regression test (Blocker 1): strict_5gram + rollback() must prune/rebuild five_gram_ring_ so
+  // subsequent pushes never read pre-rollback indices out of bounds or false-trigger on discarded tokens.
+  {
+    LoopDetectorConfig rcfg;
+    rcfg.mode = PolicyMode::Auto;
+    rcfg.action = LoopAction::StopClean;
+    rcfg.strict_5gram = true;
+    ExactTokenLoopDetector rdet(rcfg);
+    for (int i = 0; i < 35; ++i) CHECK(!rdet.push(1000 + i).triggered);
+    for (std::int32_t t : std::array<std::int32_t, 5>{1, 2, 3, 4, 5}) CHECK(!rdet.push(t).triggered);
+    CHECK(rdet.generated_count() == 40u);
+    rdet.rollback(10u);
+    CHECK(rdet.generated_count() == 10u);
+    // Re-pushing the same 5-gram after rollback must be memory-safe (no OOB read) and must NOT count
+    // the discarded post-rollback occurrence.
+    for (std::int32_t t : std::array<std::int32_t, 5>{1, 2, 3, 4, 5}) CHECK(!rdet.push(t).triggered);
+    // Two more distinct-gap occurrences after rollback now total 3 post-rollback occurrences -> triggers cleanly!
+    bool post_rb_hit = false;
+    for (int rep = 0; rep < 2; ++rep) {
+      for (int f = 0; f < 3; ++f) rdet.push(5000 + rep * 10 + f);
+      for (std::int32_t t : std::array<std::int32_t, 5>{1, 2, 3, 4, 5}) {
+        if (rdet.push(t).triggered) post_rb_hit = true;
+      }
+    }
+    CHECK(post_rb_hit);
+  }
   std::printf("PASS test_think_channel_awareness_and_strict_5gram\n");
 }
 
@@ -475,6 +502,32 @@ void test_actions_and_escalation_ladder() {
     for (int i = 0; i < 8; ++i) d = det.push(99);
     CHECK(d.triggered && d.should_stop && d.action == LoopAction::EscalateSnark);
     CHECK(d.witness.action_taken == LoopAction::EscalateSnark);
+  }
+
+  // 3b. Backends without ban/rollback capability must never report phantom ban/rollback counts or actions.
+  {
+    LoopDetectorConfig cfg;
+    cfg.action = LoopAction::BanToken;
+    cfg.backend_supports_ban = false;
+    cfg.backend_supports_rollback = false;
+    ExactTokenLoopDetector det(cfg);
+    LoopStepDecision d;
+    for (int i = 0; i < 8; ++i) d = det.push(88);
+    CHECK(d.triggered && d.should_stop && !d.should_rollback && !d.ban_token.has_value());
+    CHECK(d.action == LoopAction::StopClean && d.witness.action_taken == LoopAction::StopClean);
+    CHECK(det.bans_applied() == 0 && det.rollbacks_applied() == 0);
+  }
+  {
+    LoopDetectorConfig cfg;
+    cfg.action = LoopAction::RollbackAndFork;
+    cfg.backend_supports_ban = true;
+    cfg.backend_supports_rollback = false;
+    ExactTokenLoopDetector det(cfg);
+    LoopStepDecision d;
+    for (int i = 0; i < 8; ++i) d = det.push(88);
+    CHECK(d.triggered && d.should_stop && !d.should_rollback && !d.ban_token.has_value());
+    CHECK(d.action == LoopAction::StopClean && d.witness.action_taken == LoopAction::StopClean);
+    CHECK(det.bans_applied() == 0 && det.rollbacks_applied() == 0);
   }
 
   // 4. ForceOff guarantees 0 triggers even on 10,000 identical tokens.

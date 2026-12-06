@@ -104,6 +104,7 @@ struct LoopDetectorConfig {
   int simhash_min_repeats = 4;
   int tool_consecutive_threshold = 2;
   int tool_turn_threshold = 3;
+  bool backend_supports_ban = true;
   bool backend_supports_rollback = false;
 
   constexpr bool enabled() const noexcept { return mode != PolicyMode::ForceOff; }
@@ -551,12 +552,18 @@ class ExactTokenLoopDetector {
     }
   }
 
-  // Rewinds internal token history and index cleanly after a KV RollbackAndFork action.
+  // Rewinds internal token history and indices cleanly after a KV RollbackAndFork action.
   void rollback(std::size_t new_generated_len) {
     if (new_generated_len >= tokens_.size()) return;
     tokens_.resize(new_generated_len);
     flags_.resize(new_generated_len);
-    if (cfg_.enabled()) rebuild_table_from_tail(/*include_last=*/true);
+    if (last_ban_offset_ != kNoOffset && last_ban_offset_ > new_generated_len) {
+      last_ban_offset_ = (new_generated_len > 0u) ? new_generated_len : kNoOffset;
+    }
+    if (cfg_.enabled()) {
+      rebuild_table_from_tail(/*include_last=*/true);
+      if (cfg_.strict_5gram) rebuild_five_gram_ring_from_tail();
+    }
   }
 
   const LoopDetectorConfig& config() const noexcept { return cfg_; }
@@ -838,9 +845,23 @@ class ExactTokenLoopDetector {
     return any_div;
   }
 
+  void rebuild_five_gram_ring_from_tail() {
+    five_gram_ring_.clear();
+    const std::size_t n = tokens_.size();
+    if (n < 5u) return;
+    const std::size_t win = static_cast<std::size_t>(cfg_.strict_5gram_window);
+    const std::size_t start_pos = (n > win + 4u) ? (n - win) : 4u;
+    const std::size_t first_end = std::max<std::size_t>(4u, start_pos);
+    for (std::size_t p = first_end; p < n; ++p) {
+      const std::uint64_t h =
+          loop_detail::hash_5gram(tokens_[p - 4u], tokens_[p - 3u], tokens_[p - 2u], tokens_[p - 1u], tokens_[p]);
+      five_gram_ring_[h].push_back(p);
+    }
+  }
+
   std::optional<LoopWitness> check_strict_5gram(std::size_t pos) {
     const std::size_t n = tokens_.size();
-    if (n < 5u) return std::nullopt;
+    if (n < 5u || pos < 4u || pos >= n) return std::nullopt;
     const std::int32_t g0 = tokens_[n - 5u];
     const std::int32_t g1 = tokens_[n - 4u];
     const std::int32_t g2 = tokens_[n - 3u];
@@ -848,7 +869,7 @@ class ExactTokenLoopDetector {
     const std::int32_t g4 = tokens_[n - 1u];
     const std::uint64_t h = loop_detail::hash_5gram(g0, g1, g2, g3, g4);
     auto& list = five_gram_ring_[h];
-    // Prune occurrences outside strict_5gram_window.
+    // Prune stale/out-of-bounds occurrences outside strict_5gram_window.
     const std::size_t win = static_cast<std::size_t>(cfg_.strict_5gram_window);
     std::size_t exact_matches = 0;
     std::size_t prev_exact = kNoOffset;
@@ -856,9 +877,10 @@ class ExactTokenLoopDetector {
     std::size_t write_idx = 0;
     for (std::size_t i = 0; i < list.size(); ++i) {
       const std::size_t prev = list[i];
+      if (prev < 4u || prev >= pos || prev >= n) continue;
       if (pos > win && prev < pos - win) continue;
       list[write_idx++] = prev;
-      if (prev >= 4u && tokens_[prev - 4u] == g0 && tokens_[prev - 3u] == g1 && tokens_[prev - 2u] == g2 &&
+      if (tokens_[prev - 4u] == g0 && tokens_[prev - 3u] == g1 && tokens_[prev - 2u] == g2 &&
           tokens_[prev - 1u] == g3 && tokens_[prev] == g4) {
         if (first_exact == kNoOffset) first_exact = prev;
         prev_exact = prev;
@@ -911,17 +933,27 @@ class ExactTokenLoopDetector {
 
     LoopAction eff = cfg_.action;
     if (eff == LoopAction::BanToken) {
-      const bool rapid_reentry =
-          (last_ban_offset_ != kNoOffset) && (n > last_ban_offset_) &&
-          ((n - last_ban_offset_) <= static_cast<std::size_t>(cfg_.reentry_window));
-      if (bans_applied_ >= cfg_.max_bans_before_escalate || rapid_reentry) {
+      if (!cfg_.backend_supports_ban) {
         eff = cfg_.backend_supports_rollback ? LoopAction::RollbackAndFork : LoopAction::StopClean;
-        w.reason += rapid_reentry ? ";escalated_reentry" : ";escalated_max_bans";
+        w.reason += ";escalated_ban_unsupported";
+      } else {
+        const bool rapid_reentry =
+            (last_ban_offset_ != kNoOffset) && (n > last_ban_offset_) &&
+            ((n - last_ban_offset_) <= static_cast<std::size_t>(cfg_.reentry_window));
+        if (bans_applied_ >= cfg_.max_bans_before_escalate || rapid_reentry) {
+          eff = cfg_.backend_supports_rollback ? LoopAction::RollbackAndFork : LoopAction::StopClean;
+          w.reason += rapid_reentry ? ";escalated_reentry" : ";escalated_max_bans";
+        }
       }
     }
-    if (eff == LoopAction::RollbackAndFork && rollbacks_applied_ >= cfg_.max_bans_before_escalate) {
-      eff = LoopAction::StopClean;
-      w.reason += ";escalated_max_rollbacks";
+    if (eff == LoopAction::RollbackAndFork) {
+      if (!cfg_.backend_supports_rollback) {
+        eff = LoopAction::StopClean;
+        w.reason += ";escalated_rollback_unsupported";
+      } else if (rollbacks_applied_ >= cfg_.max_bans_before_escalate) {
+        eff = LoopAction::StopClean;
+        w.reason += ";escalated_max_rollbacks";
+      }
     }
 
     w.action_taken = eff;
@@ -938,13 +970,15 @@ class ExactTokenLoopDetector {
         break;
       case LoopAction::RollbackAndFork:
         ++rollbacks_applied_;
-        ++bans_applied_;
-        last_ban_offset_ = n;
-        last_banned_token_ = w.next_predicted_token;
+        if (cfg_.backend_supports_ban) {
+          ++bans_applied_;
+          last_ban_offset_ = n;
+          last_banned_token_ = w.next_predicted_token;
+          d.ban_token = w.next_predicted_token;
+        }
         d.should_rollback = true;
         d.rollback_to_generated_len =
             std::min<std::size_t>(n, w.start_offset + static_cast<std::size_t>(std::max(1, w.period)));
-        d.ban_token = w.next_predicted_token;
         break;
       case LoopAction::StopClean:
         d.should_stop = true;

@@ -125,7 +125,8 @@ model::GenerateStats PortableGenerator::generate(
     return stop_tracker.should_stop(tok, stop_ids);
   };
   model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
-  loop_cfg.backend_supports_rollback = true;
+  loop_cfg.backend_supports_ban = true;
+  loop_cfg.backend_supports_rollback = false;
   model::ExactTokenLoopDetector loop_det(loop_cfg);
   std::optional<std::int32_t> pending_ban;
   auto check_loop = [&](std::int32_t t) -> bool {

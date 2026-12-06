@@ -1204,7 +1204,8 @@ SpecGenerateResult generate_speculative_greedy(
   model::StopChannelTracker stop_tracker(stop_channel);
   stop_tracker.prime(prompt_tokens);
   model::LoopDetectorConfig loop_cfg = loop_guard;
-  loop_cfg.backend_supports_rollback = true;
+  loop_cfg.backend_supports_ban = false;
+  loop_cfg.backend_supports_rollback = false;
   model::ExactTokenLoopDetector loop_det(loop_cfg);
 
   SpecGenerateResult res;

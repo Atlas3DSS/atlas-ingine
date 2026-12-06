@@ -201,7 +201,8 @@ void SpecLoop::generate(std::int32_t token, int max_new_tokens, const Sampling& 
   StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(tokens_in_state);
   LoopDetectorConfig loop_cfg = sampling.loop_guard;
-  loop_cfg.backend_supports_rollback = true;
+  loop_cfg.backend_supports_ban = false;
+  loop_cfg.backend_supports_rollback = false;
   ExactTokenLoopDetector loop_det(loop_cfg);
   auto check_loop = [&](std::int32_t tok) -> bool {
     if (!loop_cfg.enabled()) return false;

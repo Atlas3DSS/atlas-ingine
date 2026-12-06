@@ -803,104 +803,97 @@ void ChatServer::handle_post_policy(const httplib::Request& req, httplib::Respon
     return;
   }
   try {
-    model::PolicyLayer cand_layer;
-    std::optional<model::LoopAction> cand_action;
-    std::optional<int> cand_max_period;
-    std::optional<bool> cand_strict;
-    std::optional<bool> cand_simhash;
     {
       std::lock_guard<std::mutex> lk(policy_mu_);
-      cand_layer = runtime_policy_overrides_;
-      cand_action = runtime_loop_action_;
-      cand_max_period = runtime_loop_max_period_;
-      cand_strict = runtime_loop_strict_5gram_;
-      cand_simhash = runtime_loop_simhash_;
-    }
+      model::PolicyLayer cand_layer = runtime_policy_overrides_;
+      std::optional<model::LoopAction> cand_action = runtime_loop_action_;
+      std::optional<int> cand_max_period = runtime_loop_max_period_;
+      std::optional<bool> cand_strict = runtime_loop_strict_5gram_;
+      std::optional<bool> cand_simhash = runtime_loop_simhash_;
 
-    if (const auto rit = body.find("reset"); rit != body.end() && !rit->is_null()) {
-      if (!rit->is_boolean()) throw BadRequest("'reset' must be a boolean", "reset");
-      if (rit->get<bool>()) {
-        cand_layer.clear();
-        cand_action.reset();
-        cand_max_period.reset();
-        cand_strict.reset();
-        cand_simhash.reset();
-      }
-    }
-
-    auto apply_feature_map = [&](const Json& obj) {
-      for (const auto& [k, v] : obj.items()) {
-        if (k == "reset" || k == "features" || k == "overrides" || k == "loop_action" || k == "loop_max_period" ||
-            k == "loop_strict_5gram" || k == "loop_enable_latent_simhash") {
-          continue;
+      if (const auto rit = body.find("reset"); rit != body.end() && !rit->is_null()) {
+        if (!rit->is_boolean()) throw BadRequest("'reset' must be a boolean", "reset");
+        if (rit->get<bool>()) {
+          cand_layer.clear();
+          cand_action.reset();
+          cand_max_period.reset();
+          cand_strict.reset();
+          cand_simhash.reset();
         }
-        const model::PolicyFeature f = model::parse_policy_feature(k);
-        if (v.is_null()) {
-          cand_layer.slot(f).reset();
-        } else if (v.is_boolean()) {
-          cand_layer.slot(f) = v.get<bool>() ? model::PolicyMode::ForceOn : model::PolicyMode::ForceOff;
-        } else if (v.is_string()) {
-          cand_layer.slot(f) = model::parse_policy_mode(v.get_ref<const std::string&>());
+      }
+
+      auto apply_feature_map = [&](const Json& obj) {
+        for (const auto& [k, v] : obj.items()) {
+          if (k == "reset" || k == "features" || k == "overrides" || k == "loop_action" || k == "loop_max_period" ||
+              k == "loop_strict_5gram" || k == "loop_enable_latent_simhash") {
+            continue;
+          }
+          const model::PolicyFeature f = model::parse_policy_feature(k);
+          if (v.is_null()) {
+            cand_layer.slot(f).reset();
+          } else if (v.is_boolean()) {
+            cand_layer.slot(f) = v.get<bool>() ? model::PolicyMode::ForceOn : model::PolicyMode::ForceOff;
+          } else if (v.is_string()) {
+            cand_layer.slot(f) = model::parse_policy_mode(v.get_ref<const std::string&>());
+          } else {
+            throw BadRequest(
+                "policy value for '" + k + "' must be 'auto', 'on'/'force_on', 'off'/'force_off', boolean, or null",
+                k);
+          }
+        }
+      };
+
+      apply_feature_map(body);
+      for (const char* nested_key : {"features", "overrides"}) {
+        if (const auto it = body.find(nested_key); it != body.end() && !it->is_null()) {
+          if (!it->is_object()) throw BadRequest(std::string("'") + nested_key + "' must be a JSON object", nested_key);
+          apply_feature_map(*it);
+        }
+      }
+
+      if (const auto it = body.find("loop_action"); it != body.end()) {
+        if (it->is_null()) {
+          cand_action.reset();
+        } else if (it->is_string()) {
+          cand_action = model::parse_loop_action(it->get_ref<const std::string&>());
         } else {
-          throw BadRequest("policy value for '" + k + "' must be 'auto', 'on'/'force_on', 'off'/'force_off', boolean, or null",
-                           k);
+          throw BadRequest("'loop_action' must be a string or null", "loop_action");
         }
       }
-    };
-
-    apply_feature_map(body);
-    for (const char* nested_key : {"features", "overrides"}) {
-      if (const auto it = body.find(nested_key); it != body.end() && !it->is_null()) {
-        if (!it->is_object()) throw BadRequest(std::string("'") + nested_key + "' must be a JSON object", nested_key);
-        apply_feature_map(*it);
+      if (const auto it = body.find("loop_max_period"); it != body.end()) {
+        if (it->is_null()) {
+          cand_max_period.reset();
+        } else if (!it->is_boolean() && it->is_number_integer()) {
+          const int mp = it->get<int>();
+          if (mp < 1 || mp > 2048) throw BadRequest("'loop_max_period' must be in [1, 2048]", "loop_max_period");
+          cand_max_period = mp;
+        } else {
+          throw BadRequest("'loop_max_period' must be an integer in [1, 2048] or null", "loop_max_period");
+        }
       }
-    }
-
-    if (const auto it = body.find("loop_action"); it != body.end()) {
-      if (it->is_null()) {
-        cand_action.reset();
-      } else if (it->is_string()) {
-        cand_action = model::parse_loop_action(it->get_ref<const std::string&>());
-      } else {
-        throw BadRequest("'loop_action' must be a string or null", "loop_action");
+      if (const auto it = body.find("loop_strict_5gram"); it != body.end()) {
+        if (it->is_null()) cand_strict.reset();
+        else if (it->is_boolean()) cand_strict = it->get<bool>();
+        else throw BadRequest("'loop_strict_5gram' must be a boolean or null", "loop_strict_5gram");
       }
-    }
-    if (const auto it = body.find("loop_max_period"); it != body.end()) {
-      if (it->is_null()) {
-        cand_max_period.reset();
-      } else if (!it->is_boolean() && it->is_number_integer()) {
-        const int mp = it->get<int>();
-        if (mp < 1 || mp > 2048) throw BadRequest("'loop_max_period' must be in [1, 2048]", "loop_max_period");
-        cand_max_period = mp;
-      } else {
-        throw BadRequest("'loop_max_period' must be an integer in [1, 2048] or null", "loop_max_period");
+      if (const auto it = body.find("loop_enable_latent_simhash"); it != body.end()) {
+        if (it->is_null()) cand_simhash.reset();
+        else if (it->is_boolean()) cand_simhash = it->get<bool>();
+        else throw BadRequest("'loop_enable_latent_simhash' must be a boolean or null", "loop_enable_latent_simhash");
       }
-    }
-    if (const auto it = body.find("loop_strict_5gram"); it != body.end()) {
-      if (it->is_null()) cand_strict.reset();
-      else if (it->is_boolean()) cand_strict = it->get<bool>();
-      else throw BadRequest("'loop_strict_5gram' must be a boolean or null", "loop_strict_5gram");
-    }
-    if (const auto it = body.find("loop_enable_latent_simhash"); it != body.end()) {
-      if (it->is_null()) cand_simhash.reset();
-      else if (it->is_boolean()) cand_simhash = it->get<bool>();
-      else throw BadRequest("'loop_enable_latent_simhash' must be a boolean or null", "loop_enable_latent_simhash");
-    }
 
-    // Fail-loud validation BEFORE committing runtime overrides (zero silent fallback).
-    const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
-    const model::ResolvedRuntimePolicies resolved =
-        model::resolve_all_policies(caps, cli_policy_defaults_, cand_layer, {}, {});
-    const model::LoopAction eff_action = cand_action.value_or(cli_loop_guard_defaults_.action);
-    if (resolved.enabled(model::PolicyFeature::LoopGuard) && eff_action == model::LoopAction::RollbackAndFork &&
-        !resolved.enabled(model::PolicyFeature::KvFork)) {
-      throw BadRequest(
-          "policy force_on rejected for 'loop_action=rollback': backend lacks kv_fork/rollback capability or kv_fork is forced off",
-          "loop_action", 400);
-    }
+      // Fail-loud validation BEFORE committing runtime overrides (zero silent fallback), held under single lock.
+      const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+      const model::ResolvedRuntimePolicies resolved =
+          model::resolve_all_policies(caps, cli_policy_defaults_, cand_layer, {}, {});
+      const model::LoopAction eff_action = cand_action.value_or(cli_loop_guard_defaults_.action);
+      if (resolved.enabled(model::PolicyFeature::LoopGuard) && eff_action == model::LoopAction::RollbackAndFork &&
+          !resolved.enabled(model::PolicyFeature::KvFork)) {
+        throw BadRequest(
+            "policy force_on rejected for 'loop_action=rollback': backend lacks kv_fork/rollback capability or kv_fork is forced off",
+            "loop_action", 400);
+      }
 
-    {
-      std::lock_guard<std::mutex> lk(policy_mu_);
       runtime_policy_overrides_ = cand_layer;
       runtime_loop_action_ = cand_action;
       runtime_loop_max_period_ = cand_max_period;
@@ -1026,6 +1019,9 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
   lcfg.backend_supports_rollback = kv_res.effective_enabled && supports_kv_rollback_;
 
   request.sampling.loop_guard = lcfg;
+  request.sampling.disable_ngram_draft = !resolved.enabled(model::PolicyFeature::NgramDraft);
+  request.sampling.disable_ple_overlay = !resolved.enabled(model::PolicyFeature::PleOverlay);
+  request.sampling.disable_verified_ledger = !resolved.enabled(model::PolicyFeature::VerifiedLedger);
   request.resolved_policies = resolved;
 
   // ForceOff on verified_ledger guarantees bit-exact bypass (disables qsa_widen on this turn).

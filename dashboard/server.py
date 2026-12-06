@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -625,10 +626,42 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._send(404, b"not found", "text/plain")
 
-    def do_POST(self) -> None:  # noqa: N802
+    def _is_same_origin_post(self) -> tuple[bool, str]:
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch and sec_fetch not in ("same-origin", "none"):
+            return False, "cross-site requests are forbidden for /api/policy"
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            host_hdr = (self.headers.get("Host") or "").strip()
+            if not host_hdr:
+                return False, "missing Host header for Origin validation"
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                return False, "cross-origin requests are forbidden for /api/policy"
+            if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+                return False, "cross-origin requests are forbidden for /api/policy"
+            default_port = 443 if parsed.scheme == "https" else 80
+            host_parsed = urllib.parse.urlsplit(f"{parsed.scheme}://{host_hdr}")
+            if not host_parsed.hostname or not parsed.hostname:
+                return False, "cross-origin requests are forbidden for /api/policy"
+            origin_port = parsed.port if parsed.port is not None else default_port
+            host_port = host_parsed.port if host_parsed.port is not None else default_port
+            if parsed.hostname.lower() != host_parsed.hostname.lower() or origin_port != host_port:
+                return False, "cross-origin requests are forbidden for /api/policy"
+        return True, ""
+
+    def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
         if path != "/api/policy":
             self._json({"error": {"message": f"no route for POST {path}"}}, status=404)
+            return
+        ok_origin, origin_err = self._is_same_origin_post()
+        if not ok_origin:
+            self._json({"error": {"message": origin_err}}, status=403)
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._json({"error": {"message": "Content-Type must be application/json for /api/policy"}}, status=415)
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))

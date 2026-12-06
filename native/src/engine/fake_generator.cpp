@@ -280,9 +280,16 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   }
   if (on_prefill) on_prefill(stats);
 
+  if (supports_ngram_draft_ && !sampling.disable_ngram_draft && !sampling.logit_masker) {
+    ngram_draft_calls_.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (supports_ple_overlay_ && ple_overlay_status_.active && !sampling.disable_ple_overlay) {
+    ple_overlay_calls_.fetch_add(1, std::memory_order_relaxed);
+  }
   model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(prompt);
   model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_ban = true;
   loop_cfg.backend_supports_rollback = supports_kv_rollback_;
   model::ExactTokenLoopDetector loop_det(loop_cfg);
   model::TokenTextClassifier text_cls;
@@ -663,7 +670,8 @@ QsaWidenAuditTrace FakeGenerator::generate_with_qsa_widen(
     model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(full_prompt.ids);
     model::LoopDetectorConfig lcfg = sampling.loop_guard;
-    lcfg.backend_supports_rollback = supports_kv_rollback_;
+    lcfg.backend_supports_ban = false;
+    lcfg.backend_supports_rollback = false;
     model::ExactTokenLoopDetector loop_det(lcfg);
     model::TokenTextClassifier text_cls;
     const int limit = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));

@@ -2,8 +2,8 @@
 """Unit tests for dashboard/server.py live /v1/policy proxy, /metrics live loop_guard, and UI pills."""
 from __future__ import annotations
 
+import importlib.util
 import json
-import sys
 import threading
 import unittest
 import urllib.error
@@ -12,10 +12,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 DASH_DIR = Path(__file__).resolve().parent
-if str(DASH_DIR) not in sys.path:
-    sys.path.insert(0, str(DASH_DIR))
 
-import server as dash_server  # noqa: E402
+
+def _load_dash_server():
+    spec = importlib.util.spec_from_file_location("dash_server_under_test", DASH_DIR / "server.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+dash_server = _load_dash_server()
 
 
 class MockEngineState:
@@ -111,7 +118,7 @@ def make_mock_engine_handler(state: MockEngineState):
             self.end_headers()
             self.wfile.write(raw)
 
-        def do_GET(self):  # noqa: N802
+        def do_GET(self):
             with state.lock:
                 pol = state.policy_json()
             if self.path == "/health":
@@ -138,7 +145,7 @@ def make_mock_engine_handler(state: MockEngineState):
                 return
             self._send_json(404, {"error": {"message": "not found"}})
 
-        def do_POST(self):  # noqa: N802
+        def do_POST(self):
             if self.path != "/v1/policy":
                 self._send_json(404, {"error": {"message": "not found"}})
                 return
@@ -195,12 +202,13 @@ class DashboardPolicyTest(unittest.TestCase):
         dash_server.COL = self._orig_col
 
     def _req(self, path: str, method: str = "GET", body: dict | None = None,
-             headers: dict[str, str] | None = None) -> tuple[int, dict]:
+             headers: dict[str, str] | None = None, content_type: str | None = "application/json") -> tuple[int, dict]:
         hdrs = dict(headers or {})
         raw = None
         if body is not None:
             raw = json.dumps(body).encode()
-            hdrs["Content-Type"] = "application/json"
+            if content_type is not None and "Content-Type" not in hdrs:
+                hdrs["Content-Type"] = content_type
         req = urllib.request.Request(f"http://127.0.0.1:{self.dash_port}{path}", data=raw, headers=hdrs, method=method)
         try:
             with urllib.request.urlopen(req, timeout=3.0) as r:
@@ -226,9 +234,9 @@ class DashboardPolicyTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(pol["effective"]["loop_guard"]["effective_mode"], "auto_active")
 
-        # POST /api/policy with browser Origin header succeeds via server-to-server proxy (no Origin leaked to engine)
+        # POST /api/policy with same-origin browser Origin + Sec-Fetch-Site succeeds via proxy (no Origin leaked to engine)
         code, pol2 = self._req("/api/policy", method="POST", body={"loop_guard": "force_off"},
-                               headers={"Origin": f"http://127.0.0.1:{self.dash_port}"})
+                               headers={"Origin": f"http://127.0.0.1:{self.dash_port}", "Sec-Fetch-Site": "same-origin"})
         self.assertEqual(code, 200)
         self.assertFalse(self.state.seen_origin_on_policy)
         self.assertEqual(pol2["effective"]["loop_guard"]["effective_mode"], "forced_off")
@@ -253,6 +261,69 @@ class DashboardPolicyTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(pol4["effective"]["loop_guard"]["effective_mode"], "auto_active")
         self.assertEqual(pol4["loop_guard_config"]["action"], "ban")
+
+    def test_csrf_cross_origin_and_non_json_rejected(self) -> None:
+        # Cross-origin Origin + text/plain (classic CORS-simple no-cors CSRF attack) -> 403, state unchanged!
+        code, err = self._req(
+            "/api/policy",
+            method="POST",
+            body={"loop_guard": "force_off"},
+            headers={"Origin": "https://evil.example", "Content-Type": "text/plain"},
+        )
+        self.assertEqual(code, 403)
+        self.assertIn("cross-origin", err["error"]["message"].lower())
+        self.assertIsNone(self.state.overrides["loop_guard"])
+
+        # Cross-origin Origin even with application/json -> 403
+        code, _ = self._req(
+            "/api/policy",
+            method="POST",
+            body={"loop_guard": "force_off"},
+            headers={"Origin": "http://127.0.0.1:9999"},
+        )
+        self.assertEqual(code, 403)
+        self.assertIsNone(self.state.overrides["loop_guard"])
+
+        # Opaque "null" Origin (sandboxed iframe CSRF) -> 403
+        code, _ = self._req(
+            "/api/policy",
+            method="POST",
+            body={"loop_guard": "force_off"},
+            headers={"Origin": "null"},
+        )
+        self.assertEqual(code, 403)
+        self.assertIsNone(self.state.overrides["loop_guard"])
+
+        # Cross-site Sec-Fetch-Site -> 403
+        code, _ = self._req(
+            "/api/policy",
+            method="POST",
+            body={"loop_guard": "force_off"},
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        self.assertEqual(code, 403)
+        self.assertIsNone(self.state.overrides["loop_guard"])
+
+        # Non-JSON Content-Type (text/plain) even without Origin -> 415
+        code, err_ct = self._req(
+            "/api/policy",
+            method="POST",
+            body={"loop_guard": "force_off"},
+            content_type="text/plain",
+        )
+        self.assertEqual(code, 415)
+        self.assertIn("application/json", err_ct["error"]["message"])
+        self.assertIsNone(self.state.overrides["loop_guard"])
+
+        # Missing Content-Type -> 415
+        code, _ = self._req(
+            "/api/policy",
+            method="POST",
+            body={"loop_guard": "force_off"},
+            content_type=None,
+        )
+        self.assertEqual(code, 415)
+        self.assertIsNone(self.state.overrides["loop_guard"])
 
     def test_api_context_uses_live_collector_max_context(self) -> None:
         code, ctx = self._req("/api/context")

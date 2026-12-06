@@ -3658,7 +3658,8 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(req.prompt.ids);
   ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
-  loop_cfg.backend_supports_rollback = true;
+  loop_cfg.backend_supports_ban = true;
+  loop_cfg.backend_supports_rollback = false;
   ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
   ingine::model::Sampling step_sampling = sampling;
   std::optional<std::int32_t> pending_ban;

@@ -190,7 +190,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   int dense_max_model_len() const override;
   ingine::model::ElasticKvAdmission check_kv_admission(int prompt_tokens, int max_new_tokens = 1) const override;
   bool supports_images() const override { return capabilities_.supports_images; }
-  bool supports_kv_rollback() const override { return true; }
+  bool supports_kv_rollback() const override { return false; }
   bool handles_loop_guard_internally() const override { return true; }
   std::string offload_summary() const override;
 

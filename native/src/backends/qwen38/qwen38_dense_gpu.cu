@@ -5278,7 +5278,8 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(req.prompt.ids);
     ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
-    loop_cfg.backend_supports_rollback = true;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
     ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
     auto check_loop = [&](std::int32_t tok) -> bool {
       if (!loop_cfg.enabled()) return false;
@@ -5493,7 +5494,8 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
   ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(req.prompt.ids);
   ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
-  loop_cfg.backend_supports_rollback = true;
+  loop_cfg.backend_supports_ban = false;
+  loop_cfg.backend_supports_rollback = false;
   ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
   auto check_loop = [&](std::int32_t tok) -> bool {
     if (!loop_cfg.enabled()) return false;
@@ -6996,7 +6998,10 @@ void Qwen38DenseBackend::rehydrate_and_generate_thermal(Qwen38DenseSession& sess
   stats.nonfinite_decode_steps = 0;
   ingine::model::StopChannelTracker stop_tracker(cfg.stop_channel);
   stop_tracker.prime(query_tokens);
-  ingine::model::ExactTokenLoopDetector loop_det(cfg.loop_guard);
+  ingine::model::LoopDetectorConfig loop_cfg = cfg.loop_guard;
+  loop_cfg.backend_supports_ban = false;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
   for (int step = 0; step < max_new_tokens; ++step) {
     std::int32_t next_tok = 0;
     if (!pick_greedy_checked(logits, next_tok)) {
@@ -7151,7 +7156,10 @@ ingine::QsaWidenAuditTrace Qwen38DenseBackend::generate_with_qsa_widen(
     generated.reserve(static_cast<std::size_t>(max_new_tokens));
     ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(prompt_ids);
-    ingine::model::ExactTokenLoopDetector loop_det(sampling.loop_guard);
+    ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
+    ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
     for (int i = 0; i < max_new_tokens; ++i) {
       const std::int32_t emit = sampling.forced.empty() ? next_tok : sampling.forced[static_cast<std::size_t>(i)];
       generated.push_back(emit);
