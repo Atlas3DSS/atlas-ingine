@@ -413,6 +413,8 @@ struct BatchStatePool {
     std::int32_t* dev_row = static_cast<std::int32_t*>(page_table.p) + std::size_t(s) * max_pages_per_slot;
     CUDA_CHECK(cudaMemcpyAsync(dev_row + cur, sp.data() + cur, committed.size() * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
+    // Synchronize before returning so subsequent sp.push_back() cannot reallocate the pageable source buffer.
+    CUDA_CHECK(cudaStreamSynchronize(stream));
     return true;
   }
 
@@ -2327,9 +2329,12 @@ class BatchGenerator final : public Generator {
     if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
     const int parent_pos = pool_.slot_pos_host[parent_slot];
     const int target_tokens = (fork_at_tokens < 0) ? parent_pos : fork_at_tokens;
-    if (target_tokens < 0 || target_tokens > parent_pos) {
-      throw std::out_of_range("BatchGenerator::cow_fork_slot: fork_at_tokens out of range");
-    }
+    // Fail closed if caller requests historical fork_at_tokens < parent_pos while sliding-window/conv
+    // recurrent state is active (live frontier fork_at_tokens == parent_pos is exact).
+    require_recurrent_state_sound_for_cow(target_tokens, parent_pos,
+                                          /*has_active_recurrent_state=*/(NUM_SLIDING_VISITS > 0),
+                                          /*has_recurrent_checkpoint=*/false,
+                                          "BatchGenerator::cow_fork_slot");
     const int aligned_pages = target_tokens / bk::kPageSize;
     const int tail_tokens = target_tokens % bk::kPageSize;
     const auto& p_pages = pool_.slot_pages[parent_slot];
@@ -2399,6 +2404,8 @@ class BatchGenerator final : public Generator {
                               std::size_t(child_slot) * pool_.max_pages_per_slot;
       CUDA_CHECK(cudaMemcpyAsync(dev_row + aligned_pages, &dst_tail_i32, sizeof(std::int32_t),
                                  cudaMemcpyHostToDevice, stream_));
+      // Synchronize before stack local `dst_tail_i32` leaves scope.
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
       if (aligned_pages < int(p_pages.size())) {
         const int src_tail = p_pages[std::size_t(aligned_pages)];
         CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(pool_.k_full_pool.p) +
@@ -2438,51 +2445,64 @@ class BatchGenerator final : public Generator {
     }
     if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
     const int cur_pos = pool_.slot_pos_host[slot];
-    if (t_entry < 0 || t_entry > cur_pos) {
-      throw std::out_of_range("BatchGenerator::cow_snap_back_slot: t_entry out of range");
-    }
     auto& sp = pool_.slot_pages[slot];
-    const int keep_pages = (t_entry + bk::kPageSize - 1) / bk::kPageSize;
-    int reclaimed = 0;
-    if (keep_pages < int(sp.size())) {
-      std::vector<int> dropped(sp.begin() + keep_pages, sp.end());
-      reclaimed = pool_.pages.cow_release_pages(dropped, /*is_snapback=*/true);
-      sp.resize(std::size_t(keep_pages));
-      std::vector<std::int32_t> neg_ones(dropped.size(), -1);
-      std::int32_t* dev_row =
-          static_cast<std::int32_t*>(pool_.page_table.p) + std::size_t(slot) * pool_.max_pages_per_slot;
-      CUDA_CHECK(cudaMemcpyAsync(dev_row + keep_pages, neg_ones.data(), neg_ones.size() * sizeof(std::int32_t),
-                                 cudaMemcpyHostToDevice, stream_));
-    } else {
-      // Still count logical snap-back even when t_entry lies on the same final page.
-      (void)pool_.pages.cow_release_pages({}, /*is_snapback=*/true);
-    }
 
-    // If t_entry lands mid-page inside a committed shared page, privatize that single tail page
-    // before future writes so shared parent/sibling pages remain immutable.
-    if (t_entry % bk::kPageSize != 0 && keep_pages > 0 && pool_.pages.is_committed(sp[std::size_t(keep_pages - 1)])) {
-      if (pool_.pages.free_count() < 1) (void)prefix_cache_.ensure_free_pages(pool_.pages, 1, 0);
-      const int dst_tail = pool_.pages.cow_alloc_private_page();
-      if (dst_tail < 0) throw std::runtime_error("BatchGenerator::cow_snap_back_slot: out of pages for tail copy-on-write");
-      const int old_committed = sp[std::size_t(keep_pages - 1)];
+    // Phase 1 (atomic): verify recurrent-state soundness (fail closed when t_entry < cur_pos on active
+    // sliding-window/conv models without a saved recurrent checkpoint) and pre-allocate any mid-page
+    // private tail page BEFORE mutating `slot_pages`, releasing dropped pages, or writing device `page_table`.
+    const CowSnapBackPlan plan = prepare_atomic_slot_snap_back(
+        pool_.pages, sp, cur_pos, t_entry, bk::kPageSize,
+        /*has_active_recurrent_state=*/(NUM_SLIDING_VISITS > 0),
+        /*has_recurrent_checkpoint=*/false,
+        [&]() { (void)prefix_cache_.ensure_free_pages(pool_.pages, 1, 0); });
+
+    bool committed = false;
+    struct TailPageGuard {
+      PagedKvPagePool& pages;
+      cudaStream_t stream;
+      int page_idx;
+      bool& committed;
+      ~TailPageGuard() {
+        if (!committed && page_idx >= 0) {
+          if (stream) cudaStreamSynchronize(stream);
+          pages.release_active_page(page_idx);
+        }
+      }
+    } tail_guard{pool_.pages, stream_, plan.new_private_tail, committed};
+
+    std::int32_t* dev_row =
+        static_cast<std::int32_t*>(pool_.page_table.p) + std::size_t(slot) * pool_.max_pages_per_slot;
+
+    // Populate the newly allocated private tail page BEFORE modifying device `page_table`.
+    if (plan.needs_tail_priv) {
       CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(pool_.k_full_pool.p) +
-                                     std::size_t(dst_tail) * pool_.page_one_side_bytes,
+                                     std::size_t(plan.new_private_tail) * pool_.page_one_side_bytes,
                                  static_cast<const char*>(pool_.k_full_pool.p) +
-                                     std::size_t(old_committed) * pool_.page_one_side_bytes,
+                                     std::size_t(plan.old_committed_tail) * pool_.page_one_side_bytes,
                                  pool_.page_one_side_bytes, cudaMemcpyDeviceToDevice, stream_));
       CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(pool_.v_full_pool.p) +
-                                     std::size_t(dst_tail) * pool_.page_one_side_bytes,
+                                     std::size_t(plan.new_private_tail) * pool_.page_one_side_bytes,
                                  static_cast<const char*>(pool_.v_full_pool.p) +
-                                     std::size_t(old_committed) * pool_.page_one_side_bytes,
+                                     std::size_t(plan.old_committed_tail) * pool_.page_one_side_bytes,
                                  pool_.page_one_side_bytes, cudaMemcpyDeviceToDevice, stream_));
-      sp[std::size_t(keep_pages - 1)] = dst_tail;
-      const std::int32_t dst_i32 = dst_tail;
-      std::int32_t* dev_row =
-          static_cast<std::int32_t*>(pool_.page_table.p) + std::size_t(slot) * pool_.max_pages_per_slot;
-      CUDA_CHECK(cudaMemcpyAsync(dev_row + (keep_pages - 1), &dst_i32, sizeof(std::int32_t),
-                                 cudaMemcpyHostToDevice, stream_));
-      pool_.pages.release_active_page(old_committed);
     }
+
+    // Apply all page-table updates (optional private tail + dropped -1 entries) in one single
+    // contiguous host-to-device copy and synchronize before the pageable `patch` vector leaves scope.
+    if (plan.needs_tail_priv || !plan.dropped_pages.empty()) {
+      const int start_idx = plan.needs_tail_priv ? (plan.keep_pages - 1) : plan.keep_pages;
+      std::vector<std::int32_t> patch;
+      patch.reserve((plan.needs_tail_priv ? 1u : 0u) + plan.dropped_pages.size());
+      if (plan.needs_tail_priv) patch.push_back(plan.new_private_tail);
+      patch.insert(patch.end(), plan.dropped_pages.size(), -1);
+      CUDA_CHECK(cudaMemcpyAsync(dev_row + start_idx, patch.data(), patch.size() * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    // Phase 2 (no-throw commit): update host slot_pages and release dropped / old committed pages.
+    const int reclaimed = commit_atomic_slot_snap_back(pool_.pages, sp, plan);
+    committed = true;
 
     pool_.set_slot_pos(slot, t_entry, stream_);
     slot_meta_[slot].draft_synced = false;

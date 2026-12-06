@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -265,6 +266,155 @@ void test_generalized_monkeysnark_across_inkling_qwen_glm() {
   }
 }
 
+void test_tournament_dedup_nan_guard_and_atomic_recurrent_rollback() {
+  // 1. Duplicate candidate branch IDs in run_fractal_tournament_round must never prune the winning survivor.
+  {
+    PagedKvPagePool pool;
+    pool.init(/*num_pages=*/16);
+    const int initial_free = pool.free_count();
+    CowContextTree tree(pool, /*page_size=*/64);
+    const auto root = tree.create_root("inkling2", make_family_identity("inkling2", 0x51), make_seq(64, 1));
+    const auto b1 = tree.cow_fork(root);
+    const auto b2 = tree.cow_fork(root);
+    tree.append_tokens(b1, make_seq(16, 100));
+    tree.append_tokens(b2, make_seq(16, 200));
+
+    auto score_fn = [&](const CowContextNode& n) -> double { return (n.branch_id == b1) ? 10.0 : 1.0; };
+    const std::vector<std::uint64_t> dup_candidates = {b1, b1, b2};
+    const TournamentRoundResult res = tree.run_fractal_tournament_round(dup_candidates, 1, score_fn);
+    CHECK(res.survivors.size() == 1u && res.survivors[0] == b1);
+    CHECK(res.pruned.size() == 1u && res.pruned[0] == b2);
+    CHECK(tree.node(b1).alive && !tree.node(b1).tombstoned);
+    CHECK(!tree.node(b2).alive && tree.node(b2).tombstoned);
+    CHECK(pool.verify_invariants());
+
+    // Asking for target_survivors=2 when only 1 unique alive branch {b1, b1} is given must throw.
+    bool threw_dup_count = false;
+    try {
+      const std::vector<std::uint64_t> only_b1 = {b1, b1};
+      (void)tree.run_fractal_tournament_round(only_b1, 2, score_fn);
+    } catch (const std::invalid_argument&) {
+      threw_dup_count = true;
+    }
+    CHECK(threw_dup_count);
+
+    // 2. NaN and +/-Inf scores must fail closed without mutating any branch.
+    const auto b3 = tree.cow_fork(root);
+    for (double bad_score : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity()}) {
+      bool threw_nan = false;
+      try {
+        const std::vector<std::uint64_t> cands = {b1, b3};
+        (void)tree.run_fractal_tournament_round(
+            cands, 1, [&](const CowContextNode& n) -> double { return (n.branch_id == b3) ? bad_score : 5.0; });
+      } catch (const std::invalid_argument&) {
+        threw_nan = true;
+      }
+      CHECK(threw_nan);
+      CHECK(tree.node(b1).alive && tree.node(b3).alive);
+    }
+
+    tree.release_all();
+    CHECK(pool.free_count() == initial_free);
+    CHECK(pool.verify_invariants());
+  }
+
+  // 3. Recurrent-state soundness guard: historical fork/snap-back fails closed when active sliding/conv
+  //    state exists without a checkpoint; live-frontier fork and checkpointed rollback succeed.
+  {
+    bool threw_hist_fork = false;
+    try {
+      ingine::model::require_recurrent_state_sound_for_cow(/*target_tokens=*/64, /*current_tokens=*/128,
+                                                           /*has_active_recurrent_state=*/true,
+                                                           /*has_recurrent_checkpoint=*/false,
+                                                           "BatchGenerator::cow_fork_slot");
+    } catch (const std::invalid_argument&) {
+      threw_hist_fork = true;
+    }
+    CHECK(threw_hist_fork);
+
+    // Live-frontier fork (target == current) and checkpointed rollback succeed cleanly.
+    ingine::model::require_recurrent_state_sound_for_cow(128, 128, true, false, "BatchGenerator::cow_fork_slot");
+    ingine::model::require_recurrent_state_sound_for_cow(64, 128, true, true, "BatchGenerator::cow_snap_back_slot");
+    ingine::model::require_recurrent_state_sound_for_cow(64, 128, false, false, "BatchGenerator::cow_snap_back_slot");
+  }
+
+  // 4. OOM-atomic slot snap-back: mid-page tail privatization must allocate BEFORE dropping trailing pages
+  //    or mutating slot_pages, preserving all pages and pool invariants on OOM.
+  {
+    PagedKvPagePool pool;
+    pool.init(/*num_pages=*/3);
+    const int p0 = pool.cow_alloc_private_page();
+    const int p1 = pool.cow_alloc_private_page();
+    const int p2 = pool.cow_alloc_private_page();
+    CHECK(p0 >= 0 && p1 >= 0 && p2 >= 0);
+    pool.commit_active_page(p0);
+    pool.commit_active_page(p1);
+    CHECK(pool.free_count() == 0);
+
+    std::vector<int> slot_pages = {p0, p1, p2};
+    const std::vector<int> before_pages = slot_pages;
+
+    // Historical snap-back on active recurrent model fails closed before touching pool or slot_pages.
+    bool threw_recurrent = false;
+    try {
+      (void)ingine::model::prepare_atomic_slot_snap_back(pool, slot_pages, /*cur_pos=*/150, /*t_entry=*/100,
+                                                         /*page_size=*/64, /*has_active_recurrent_state=*/true);
+    } catch (const std::invalid_argument&) {
+      threw_recurrent = true;
+    }
+    CHECK(threw_recurrent);
+    CHECK(slot_pages == before_pages);
+    CHECK(pool.free_count() == 0);
+    CHECK(pool.verify_invariants());
+
+    // Mid-page tail OOM (0 free pages) on non-recurrent path fails atomically: ZERO pages dropped!
+    bool threw_oom = false;
+    try {
+      (void)ingine::model::prepare_atomic_slot_snap_back(pool, slot_pages, /*cur_pos=*/150, /*t_entry=*/100,
+                                                         /*page_size=*/64, /*has_active_recurrent_state=*/false);
+    } catch (const std::runtime_error&) {
+      threw_oom = true;
+    }
+    CHECK(threw_oom);
+    CHECK(slot_pages == before_pages);
+    CHECK(pool.free_count() == 0);
+    CHECK(pool.verify_invariants());
+
+    // Release all pages cleanly.
+    pool.cow_release_pages(slot_pages, /*is_snapback=*/false);
+    CHECK(pool.free_count() == 3);
+    CHECK(pool.verify_invariants());
+  }
+
+  // With 1 free page available, atomic prepare + commit succeeds, privatizes p1, and drops p2 cleanly.
+  {
+    PagedKvPagePool pool;
+    pool.init(/*num_pages=*/4);
+    const int p0 = pool.cow_alloc_private_page();
+    const int p1 = pool.cow_alloc_private_page();
+    const int p2 = pool.cow_alloc_private_page();
+    pool.commit_active_page(p0);
+    pool.commit_active_page(p1);
+    std::vector<int> slot_pages = {p0, p1, p2};
+
+    const auto plan = ingine::model::prepare_atomic_slot_snap_back(
+        pool, slot_pages, /*cur_pos=*/150, /*t_entry=*/100, /*page_size=*/64, /*has_active_recurrent_state=*/false);
+    CHECK(plan.needs_tail_priv && plan.old_committed_tail == p1 && plan.new_private_tail >= 0);
+    CHECK(plan.dropped_pages.size() == 1u && plan.dropped_pages[0] == p2);
+    const int reclaimed = ingine::model::commit_atomic_slot_snap_back(pool, slot_pages, plan);
+    CHECK(reclaimed == 1);
+    CHECK(slot_pages.size() == 2u);
+    CHECK(slot_pages[0] == p0 && slot_pages[1] == plan.new_private_tail);
+    CHECK(!pool.is_committed(slot_pages[1]));
+    CHECK(pool.verify_invariants());
+
+    pool.cow_release_pages(slot_pages, /*is_snapback=*/false);
+    CHECK(pool.free_count() == 4);
+    CHECK(pool.verify_invariants());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -276,6 +426,8 @@ int main() {
   std::printf("PASS exact_loop_witness_kv_snap_back_and_tombstone\n");
   test_generalized_monkeysnark_across_inkling_qwen_glm();
   std::printf("PASS generalized_monkeysnark_across_inkling_qwen_glm\n");
-  std::printf("4/4 cow context fork tests passed\n");
+  test_tournament_dedup_nan_guard_and_atomic_recurrent_rollback();
+  std::printf("PASS tournament_dedup_nan_guard_and_atomic_recurrent_rollback\n");
+  std::printf("5/5 cow context fork tests passed\n");
   return 0;
 }

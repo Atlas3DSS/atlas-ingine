@@ -18,10 +18,12 @@ from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import time
 from typing import Any
 from urllib import error as urllib_error
+from urllib import parse as urllib_parse
 from urllib import request as urllib_request
 
 _PKG_DIR = str(Path(__file__).resolve().parent)
@@ -35,14 +37,128 @@ from engram_router import (  # noqa: E402
     compute_logprob_uncertainty,
 )
 from engram_store import (  # noqa: E402
-    EngramStore,
     GENESIS_HASH,
     TamperDetectedError,
     canonical_json,
     parse_utc_iso,
+    sha256_text,
 )
 
 VALID_RECALL_MODES = frozenset({"auto", "on", "off"})
+
+
+def _verify_sqlite_readonly(conn: sqlite3.Connection) -> tuple[str, list[sqlite3.Row], list[sqlite3.Row]]:
+    """Verify journal SHA-256 chain + full-column live engrams + ngram_aliases over a read-only connection."""
+    jrows = conn.execute("SELECT * FROM journal ORDER BY seq ASC").fetchall()
+    live_rows = conn.execute("SELECT * FROM engrams ORDER BY namespace ASC, entity_key ASC").fetchall()
+    alias_rows = conn.execute(
+        "SELECT namespace, ngram_key, entity_key FROM ngram_aliases "
+        "ORDER BY namespace ASC, entity_key ASC, ngram_key ASC"
+    ).fetchall()
+
+    expected_prev = GENESIS_HASH
+    latest_live: dict[tuple[str, str], dict[str, Any] | None] = {}
+    expected_aliases: dict[tuple[str, str], str] = {}
+
+    for row in jrows:
+        if str(row["prev_entry_hash"]) != expected_prev:
+            raise TamperDetectedError(f"Broken prev_entry_hash at seq={row['seq']}")
+        body = {
+            "op": str(row["op"]),
+            "namespace": str(row["namespace"]),
+            "entity_key": str(row["entity_key"]),
+            "kind": str(row["kind"]),
+            "prev_version": int(row["prev_version"]),
+            "new_version": int(row["new_version"]),
+            "canonical_value": str(row["canonical_value"]),
+            "value_type": str(row["value_type"]),
+            "source_url": str(row["source_url"]),
+            "fetched_utc": str(row["fetched_utc"]),
+            "volatility_class": str(row["volatility_class"]),
+            "ttl_s": int(row["ttl_s"]),
+            "excerpt_sha256": str(row["excerpt_sha256"]),
+            "corroboration_count": int(row["corroboration_count"]),
+            "status": str(row["status"]),
+            "headline": str(row["headline"]),
+            "story_group": str(row["story_group"]),
+            "aliases_json": str(row["aliases_json"]),
+            "pinned": int(row["pinned"]),
+            "recorded_utc": str(row["recorded_utc"]),
+            "prev_entry_hash": str(row["prev_entry_hash"]),
+        }
+        recomputed = sha256_text(canonical_json(body))
+        if recomputed != str(row["entry_hash"]):
+            raise TamperDetectedError(f"Hash mismatch at seq={row['seq']}")
+        ns = str(row["namespace"])
+        ek = str(row["entity_key"])
+        key = (ns, ek)
+        for ak_pair in [p for p, owner in expected_aliases.items() if p[0] == ns and owner == ek]:
+            del expected_aliases[ak_pair]
+        if str(row["op"]) == "evict":
+            latest_live[key] = None
+        else:
+            latest_live[key] = {**body, "entry_hash": recomputed}
+            if str(row["kind"]) in ("fact", "prose"):
+                for ak in json.loads(str(row["aliases_json"])):
+                    expected_aliases[(ns, str(ak))] = ek
+        expected_prev = recomputed
+
+    expected_live = {k: v for k, v in latest_live.items() if v is not None}
+    live_map: dict[tuple[str, str], sqlite3.Row] = {
+        (str(lr["namespace"]), str(lr["entity_key"])): lr for lr in live_rows
+    }
+    for k in expected_live:
+        if k not in live_map:
+            raise TamperDetectedError(f"Silent live-row deletion detected for {k[0]}/{k[1]}")
+    for k, lr in live_map.items():
+        exp = expected_live.get(k)
+        if exp is None:
+            raise TamperDetectedError(f"Unjournaled live row detected for {k[0]}/{k[1]}")
+        for col_name, got_val, exp_val in (
+            ("kind", str(lr["kind"]), exp["kind"]),
+            ("canonical_value", str(lr["canonical_value"]), exp["canonical_value"]),
+            ("value_type", str(lr["value_type"]), exp["value_type"]),
+            ("source_url", str(lr["source_url"]), exp["source_url"]),
+            ("fetched_utc", str(lr["fetched_utc"]), exp["fetched_utc"]),
+            ("volatility_class", str(lr["volatility_class"]), exp["volatility_class"]),
+            ("ttl_s", int(lr["ttl_s"]), exp["ttl_s"]),
+            ("excerpt_sha256", str(lr["excerpt_sha256"]), exp["excerpt_sha256"]),
+            ("corroboration_count", int(lr["corroboration_count"]), exp["corroboration_count"]),
+            ("status", str(lr["status"]), exp["status"]),
+            ("version", int(lr["version"]), exp["new_version"]),
+            ("headline", str(lr["headline"]), exp["headline"]),
+            ("story_group", str(lr["story_group"]), exp["story_group"]),
+            ("aliases_json", str(lr["aliases_json"]), exp["aliases_json"]),
+            ("pinned", int(lr["pinned"]), exp["pinned"]),
+            ("entry_hash", str(lr["entry_hash"]), exp["entry_hash"]),
+        ):
+            if got_val != exp_val:
+                raise TamperDetectedError(f"Live-row tamper on {k[0]}/{k[1]} column {col_name}")
+
+    actual_aliases = {(str(ar["namespace"]), str(ar["ngram_key"])): str(ar["entity_key"]) for ar in alias_rows}
+    if actual_aliases != expected_aliases:
+        raise TamperDetectedError("Live ngram_aliases table diverges from journaled alias state")
+
+    return expected_prev, live_rows, alias_rows
+
+
+def _open_sqlite_readonly(db_path: str | Path) -> sqlite3.Connection:
+    """Open SQLite strictly read-only, supporting WAL DBs on chmod 555 read-only directories."""
+    resolved = str(Path(db_path).resolve())
+    quoted = urllib_parse.quote(resolved, safe="/:")
+    conn = sqlite3.connect(f"file:{quoted}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        return conn
+    except sqlite3.OperationalError:
+        conn.close()
+        wal_path = Path(resolved + "-wal")
+        if wal_path.exists() and wal_path.stat().st_size > 0:
+            raise
+        conn = sqlite3.connect(f"file:{quoted}?mode=ro&immutable=1", uri=True)
+        conn.row_factory = sqlite3.Row
+        return conn
 
 
 def export_verified_snapshot(
@@ -51,45 +167,22 @@ def export_verified_snapshot(
     include_provisional: bool = False,
     default_namespace: str = "default",
 ) -> dict[str, Any]:
-    """Verify the SQLite CAS journal + live rows fail-closed and export a snapshot dict.
+    """Verify the SQLite CAS journal + live rows strictly read-only (mode=ro) and export a snapshot dict.
 
-    Raises TamperDetectedError if journal/row verification fails, or ValueError if
-    any stored value violates ASSUME_DEFAULT_CRAP injection rules or kind="var"
-    zero-alias isolation.
+    Works on read-only databases (e.g. chmod 444 inside chmod 555 directories) and paths containing
+    URI-reserved characters ('?', '#', '%'). Raises TamperDetectedError if journal/row verification
+    fails, or ValueError if any stored value violates ASSUME_DEFAULT_CRAP injection rules or
+    kind="var" zero-alias isolation.
     """
-    store = EngramStore(db_path)
+    conn = _open_sqlite_readonly(db_path)
     try:
-        report = store.verify_chain()
-        if not report.get("valid"):
-            raise TamperDetectedError(
-                f"Refusing snapshot export from tampered ledger: {report.get('error')}"
-            )
-
-        rows = store._conn.execute(  # noqa: SLF001 - read-only canonical export after verify_chain()
-            """
-            SELECT namespace, entity_key, kind, canonical_value, value_type,
-                   status, version, source_url, fetched_utc, ttl_s,
-                   corroboration_count, excerpt_sha256
-            FROM engrams
-            ORDER BY namespace ASC, entity_key ASC
-            """
-        ).fetchall()
-
-        alias_rows = store._conn.execute(  # noqa: SLF001
-            """
-            SELECT namespace, entity_key, ngram_key
-            FROM ngram_aliases
-            ORDER BY namespace ASC, entity_key ASC, ngram_key ASC
-            """
-        ).fetchall()
+        journal_head_hash, rows, alias_rows = _verify_sqlite_readonly(conn)
 
         aliases_by_key: dict[tuple[str, str], list[str]] = {}
         for arow in alias_rows:
             aliases_by_key.setdefault((str(arow["namespace"]), str(arow["entity_key"])), []).append(
                 str(arow["ngram_key"])
             )
-
-        journal_head_hash = str(report.get("head_hash") or GENESIS_HASH)
 
         entries: list[dict[str, Any]] = []
         for row in rows:
@@ -139,7 +232,7 @@ def export_verified_snapshot(
             "entries": entries,
         }
     finally:
-        store.close()
+        conn.close()
 
 
 def write_verified_snapshot_file(

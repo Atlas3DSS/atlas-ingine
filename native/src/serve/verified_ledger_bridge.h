@@ -103,6 +103,7 @@ class VerifiedLedgerBridge {
   bool chain_verified_ = false;
   std::string source_path_;
   std::string journal_head_hash_;
+  std::string source_journal_head_hash_;
   std::string ledger_sha256_;
   std::unordered_map<std::string, ledger::VerifiedLedgerEntry> entries_;
   // Strict separation: var_keys_ ONLY stores kind="var" (exact lookup only, zero n-gram entries).

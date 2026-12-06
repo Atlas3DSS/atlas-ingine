@@ -119,6 +119,7 @@ struct VerifiedLedgerStatus {
   RecallMode default_mode = RecallMode::Auto;
   std::string source_path;
   std::string journal_head_hash;
+  std::string source_journal_head_hash;
   std::string ledger_sha256;
   std::uint64_t total_entries = 0;
   std::uint64_t var_entries = 0;

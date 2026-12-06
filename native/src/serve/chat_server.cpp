@@ -244,6 +244,10 @@ void set_qsa_widen_headers(httplib::Response& res, const QsaWidenAuditTrace& tr)
                  tr.final_budget_tokens == kQsaBudgetDense ? "dense" : std::to_string(tr.final_budget_tokens));
 }
 
+bool is_loopback_peer(std::string_view addr) {
+  return addr == "127.0.0.1" || addr == "::1" || addr == "::ffff:127.0.0.1" || addr == "localhost";
+}
+
 void set_recall_headers(httplib::Response& res, const ledger::RecallRequestOutcome& ro) {
   res.set_header("X-Ingine-Recall-Mode", ledger::to_string(ro.effective_mode));
   res.set_header("X-Ingine-Recall-Source", ro.mode_source);
@@ -775,6 +779,10 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
 void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& res) {
   const std::string path = route_path(req);
   if (path == "/v1/ledger") {
+    if (!is_loopback_peer(req.remote_addr)) {
+      send_error(res, 403, "non-loopback requests are forbidden for DELETE /v1/ledger");
+      return;
+    }
     if (req.has_header("Origin")) {
       send_error(res, 403, "cross-origin requests are forbidden for /v1/ledger");
       return;
@@ -828,6 +836,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     return;
   }
   if (is_ledger_sync) {
+    if (!is_loopback_peer(req.remote_addr)) {
+      send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ledger/sync");
+      return;
+    }
     if (req.has_header("Origin")) {
       send_error(res, 403, "cross-origin requests are forbidden for /v1/ledger/sync");
       return;
@@ -1171,25 +1183,27 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         // max_model_len (even with low char count) escalate cleanly before local parse_request would 400.
         int actual_prompt_tokens = -1;
         try {
+          const std::string probe_raw = recall_outcome.injected ? recall_augmented_body.dump() : req.body;
           const ChatRequest probe =
-              parse_request(parsed_body, fmt_, std::numeric_limits<int>::max(), sampling_defaults_, image_options_,
-                            req.body, /*allow_logit_masker=*/true);
+              parse_request(*body_for_parse, fmt_, std::numeric_limits<int>::max(), sampling_defaults_, image_options_,
+                            probe_raw, /*allow_logit_masker=*/true);
           actual_prompt_tokens = static_cast<int>(probe.prompt_ids.size());
         } catch (const BadRequest&) {
         } catch (const text::ChatError&) {
         }
         const AutoScalePlan plan = classify_auto_scale_route(
-            parsed_body, hdr_tier, hdr_ledger, auto_scale_, max_model_len_, actual_prompt_tokens);
+            *body_for_parse, hdr_tier, hdr_ledger, auto_scale_, max_model_len_, actual_prompt_tokens);
         auto opt_hdr = [&](const char* name) -> std::optional<std::string> {
           if (req.has_header(name)) return req.get_header_value(name);
           return std::nullopt;
         };
         const AutoScaleBridgeContext bridge_ctx = resolve_auto_scale_bridge_context(
-            parsed_body, opt_hdr("X-Ingine-Bridge-Mode"), opt_hdr("X-Ingine-Ledger-Context"),
+            *body_for_parse, opt_hdr("X-Ingine-Bridge-Mode"), opt_hdr("X-Ingine-Ledger-Context"),
             opt_hdr("X-Ingine-Heatmap-Context"), opt_hdr("X-Ingine-Lace-Steering"), auto_scale_);
         const std::vector<AutoScaleTier> chain = build_auto_scale_fallback_chain(plan.target_tier, auto_scale_);
         const bool want_stream =
-            parsed_body.contains("stream") && parsed_body["stream"].is_boolean() && parsed_body["stream"].get<bool>();
+            body_for_parse->contains("stream") && (*body_for_parse)["stream"].is_boolean() &&
+            (*body_for_parse)["stream"].get<bool>();
         std::string failures;
         for (AutoScaleTier candidate : chain) {
           if (candidate == auto_scale_.local_tier) break;
@@ -1199,9 +1213,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
           if (!failures.empty()) eff_reason += ";fallback_after_" + failures;
           else if (candidate != plan.requested_tier) eff_reason += std::string(";routed_available_") + to_string(candidate);
           const AutoScaleForwardResult fwd = forward_chat_completion_to_tier(
-              candidate, *ep, parsed_body, want_stream, eff_reason, plan.requested_tier, &bridge_ctx, &auto_scale_,
+              candidate, *ep, *body_for_parse, want_stream, eff_reason, plan.requested_tier, &bridge_ctx, &auto_scale_,
               res);
           if (fwd.ok) {
+            set_recall_headers(res, recall_outcome);
             engine::server_log().info("auto-scale: routed turn to tier={} (requested={}, bridge={}, reason={})",
                                       to_string(candidate), to_string(plan.requested_tier), to_string(bridge_ctx.mode),
                                       eff_reason);
@@ -1213,11 +1228,12 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
                                     to_string(candidate), fwd.failure_reason);
         }
         if (auto_scale_.phone_uses_fast_talker && auto_scale_.fast_talker.configured() && failures.empty() &&
-            plan.target_tier == auto_scale_.local_tier && auto_scale_fast_talker_eligible(parsed_body)) {
+            plan.target_tier == auto_scale_.local_tier && auto_scale_fast_talker_eligible(*body_for_parse)) {
           const AutoScaleForwardResult ft = forward_chat_completion_to_fast_talker(
-              auto_scale_.fast_talker, parsed_body, want_stream, plan.reason + ";phone_fast_talker_0.8b",
+              auto_scale_.fast_talker, *body_for_parse, want_stream, plan.reason + ";phone_fast_talker_0.8b",
               plan.requested_tier, res);
           if (ft.ok) {
+            set_recall_headers(res, recall_outcome);
             engine::server_log().info("auto-scale: routed simple turn to phone_fast_talker (reason={})", plan.reason);
             return;
           }

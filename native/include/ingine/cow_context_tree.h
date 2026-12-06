@@ -14,6 +14,7 @@
 #include "model/batch_prefix_cache.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -375,9 +376,11 @@ class CowContextTree {
       throw std::invalid_argument("admit_winner_and_prune_siblings: cannot resurrect tombstoned proof");
     }
     (void)require_alive(winner_branch_id);
+    std::unordered_set<std::uint64_t> seen;
     int total_reclaimed = 0;
     for (std::uint64_t bid : sibling_ids) {
       if (bid == winner_branch_id) continue;
+      if (!seen.insert(bid).second) continue;
       total_reclaimed += release_branch(bid, "pruned_loser");
     }
     return total_reclaimed;
@@ -385,10 +388,18 @@ class CowContextTree {
 
   // Hook 2c: Executes one generalized fractal tournament round (e.g. 5 -> 3 -> 2 -> 1), keeping the
   // top `target_survivors` by caller-supplied verifier score and immediately pruning & reclaiming losers.
+  // Deduplicates `candidate_ids` (first-seen order) so duplicate winner IDs can never be pruned, and
+  // rejects non-finite (NaN / Inf) scores fail-closed to preserve strict weak ordering.
   TournamentRoundResult run_fractal_tournament_round(
       std::span<const std::uint64_t> candidate_ids, int target_survivors,
       const std::function<double(const CowContextNode&)>& score_fn) {
-    if (target_survivors < 1 || target_survivors > static_cast<int>(candidate_ids.size())) {
+    std::vector<std::uint64_t> unique_ids;
+    unique_ids.reserve(candidate_ids.size());
+    std::unordered_set<std::uint64_t> seen;
+    for (std::uint64_t id : candidate_ids) {
+      if (seen.insert(id).second) unique_ids.push_back(id);
+    }
+    if (target_survivors < 1 || target_survivors > static_cast<int>(unique_ids.size())) {
       throw std::invalid_argument("run_fractal_tournament_round: invalid target_survivors");
     }
     struct Scored {
@@ -397,10 +408,14 @@ class CowContextTree {
       std::size_t order;
     };
     std::vector<Scored> scored;
-    scored.reserve(candidate_ids.size());
-    for (std::size_t i = 0; i < candidate_ids.size(); ++i) {
-      const CowContextNode& n = require_alive(candidate_ids[i]);
-      scored.push_back(Scored{n.branch_id, score_fn(n), i});
+    scored.reserve(unique_ids.size());
+    for (std::size_t i = 0; i < unique_ids.size(); ++i) {
+      const CowContextNode& n = require_alive(unique_ids[i]);
+      const double s = score_fn(n);
+      if (!std::isfinite(s)) {
+        throw std::invalid_argument("run_fractal_tournament_round: non-finite score (NaN/Inf)");
+      }
+      scored.push_back(Scored{n.branch_id, s, i});
     }
     std::stable_sort(scored.begin(), scored.end(), [](const Scored& a, const Scored& b) {
       if (a.score != b.score) return a.score > b.score;
@@ -503,5 +518,78 @@ class CowContextTree {
   std::unordered_map<std::uint64_t, CowContextNode> branches_;
   std::unordered_set<std::string> killed_proof_ids_;
 };
+
+// Fail-closed recurrent-state soundness guard shared by BatchGenerator::cow_fork_slot and
+// BatchGenerator::cow_snap_back_slot: rewinding full-attention KV to `target_tokens < current_tokens`
+// on a model with active sliding-window or 4-tap convolution recurrent state MUST fail closed unless
+// a matching recurrent-state checkpoint at `target_tokens` is available for restoration.
+inline void require_recurrent_state_sound_for_cow(int target_tokens, int current_tokens,
+                                                  bool has_active_recurrent_state,
+                                                  bool has_recurrent_checkpoint, const char* op_name) {
+  if (target_tokens < 0 || target_tokens > current_tokens) {
+    throw std::out_of_range(std::string(op_name) + ": target_tokens out of range");
+  }
+  if (target_tokens < current_tokens && has_active_recurrent_state && !has_recurrent_checkpoint) {
+    throw std::invalid_argument(
+        std::string(op_name) +
+        ": historical target_tokens < current_tokens requires recurrent-state checkpoint/replay "
+        "on models with active sliding-window or conv state (fail-closed)");
+  }
+}
+
+// Two-phase atomic slot snap-back plan for PagedKvPagePool-backed engines (BatchGenerator):
+// Phase 1 (`prepare_atomic_slot_snap_back`) validates recurrent-state soundness and pre-allocates
+// any required private mid-page tail copy BEFORE releasing trailing pages or mutating `slot_pages`
+// or device `page_table`. If OOM occurs, zero pages are dropped and slot state remains intact.
+struct CowSnapBackPlan {
+  int keep_pages = 0;
+  bool needs_tail_priv = false;
+  int old_committed_tail = -1;
+  int new_private_tail = -1;
+  std::vector<int> dropped_pages;
+};
+
+inline CowSnapBackPlan prepare_atomic_slot_snap_back(
+    PagedKvPagePool& pool, std::span<const int> current_slot_pages, int cur_pos, int t_entry, int page_size,
+    bool has_active_recurrent_state, bool has_recurrent_checkpoint = false,
+    const std::function<void()>& try_reclaim_one_page = {}) {
+  require_recurrent_state_sound_for_cow(t_entry, cur_pos, has_active_recurrent_state, has_recurrent_checkpoint,
+                                        "cow_snap_back_slot");
+  CowSnapBackPlan plan;
+  plan.keep_pages = (t_entry + page_size - 1) / page_size;
+  if (plan.keep_pages > static_cast<int>(current_slot_pages.size())) {
+    throw std::logic_error("cow_snap_back_slot: slot_pages shorter than keep_pages");
+  }
+  if (plan.keep_pages < static_cast<int>(current_slot_pages.size())) {
+    plan.dropped_pages.assign(current_slot_pages.begin() + plan.keep_pages, current_slot_pages.end());
+  }
+  if (t_entry % page_size != 0 && plan.keep_pages > 0 &&
+      pool.is_committed(current_slot_pages[static_cast<std::size_t>(plan.keep_pages - 1)])) {
+    plan.needs_tail_priv = true;
+    plan.old_committed_tail = current_slot_pages[static_cast<std::size_t>(plan.keep_pages - 1)];
+    if (pool.free_count() < 1 && try_reclaim_one_page) try_reclaim_one_page();
+    plan.new_private_tail = pool.cow_alloc_private_page();
+    if (plan.new_private_tail < 0) {
+      throw std::runtime_error("cow_snap_back_slot: out of pages for tail copy-on-write (slot state preserved)");
+    }
+  }
+  return plan;
+}
+
+inline int commit_atomic_slot_snap_back(PagedKvPagePool& pool, std::vector<int>& slot_pages,
+                                        const CowSnapBackPlan& plan) {
+  int reclaimed = 0;
+  if (!plan.dropped_pages.empty()) {
+    reclaimed = pool.cow_release_pages(plan.dropped_pages, /*is_snapback=*/true);
+    slot_pages.resize(static_cast<std::size_t>(plan.keep_pages));
+  } else {
+    (void)pool.cow_release_pages({}, /*is_snapback=*/true);
+  }
+  if (plan.needs_tail_priv) {
+    slot_pages[static_cast<std::size_t>(plan.keep_pages - 1)] = plan.new_private_tail;
+    pool.release_active_page(plan.old_committed_tail);
+  }
+  return reclaimed;
+}
 
 }  // namespace ingine::model

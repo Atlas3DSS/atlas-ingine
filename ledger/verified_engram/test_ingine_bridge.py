@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -335,9 +336,36 @@ class TestIngineVerifiedLedgerBridge(unittest.TestCase):
                     store.close()
                 sync_res = sync_snapshot_to_ingine(db_path, base_url)
                 self.assertTrue(sync_res["loaded"])
+                self.assertEqual(len(sync_res["source_journal_head_hash"]), 64)
                 q_after = client.ledger_query("current production release")
                 self.assertEqual(q_after["hit_count"], 1)
                 self.assertEqual(q_after["hits"][0]["canonical_value"], "v3.3.0-hot-synced")
+
+                # Tampered or missing ledger_sha256 on POST /v1/ledger/sync MUST fail closed HTTP 400!
+                valid_snap = export_verified_snapshot(db_path)
+                bad_snap = dict(valid_snap)
+                bad_snap["ledger_sha256"] = ("b" if valid_snap["ledger_sha256"][0] == "a" else "a") + valid_snap["ledger_sha256"][1:]
+                bad_req = urllib_request.Request(
+                    f"{base_url}/v1/ledger/sync",
+                    data=json.dumps(bad_snap).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib_error.HTTPError) as ctx_bad:
+                    urllib_request.urlopen(bad_req, timeout=5.0)
+                self.assertEqual(ctx_bad.exception.code, 400)
+
+                no_dig_snap = dict(valid_snap)
+                no_dig_snap.pop("ledger_sha256", None)
+                no_dig_req = urllib_request.Request(
+                    f"{base_url}/v1/ledger/sync",
+                    data=json.dumps(no_dig_snap).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib_error.HTTPError) as ctx_nodig:
+                    urllib_request.urlopen(no_dig_req, timeout=5.0)
+                self.assertEqual(ctx_nodig.exception.code, 400)
             finally:
                 proc.terminate()
                 try:
@@ -444,6 +472,196 @@ class TestIngineVerifiedLedgerBridge(unittest.TestCase):
                 timeout=15,
             )
             self.assertNotEqual(tampered_res.returncode, 0, "Tampered SQLite ledger must fail closed on startup")
+
+    def test_readonly_444_555_db_and_uri_special_chars(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ro_dir = td_path / "ro#dir?pct%20"
+            ro_dir.mkdir()
+            db_path = ro_dir / "verified?v=1#frag%20.sqlite"
+            _populate_verified_db(db_path)
+
+            # Enforce strict read-only permissions (chmod 444 file inside chmod 555 directory).
+            os.chmod(db_path, 0o444)
+            os.chmod(ro_dir, 0o555)
+            try:
+                snap = export_verified_snapshot(db_path)
+                self.assertTrue(snap["verified_chain"])
+                self.assertEqual(len(snap["entries"]), 3)
+                self.assertEqual(len(snap["ledger_sha256"]), 64)
+                self.assertEqual(len(snap["journal_head_hash"]), 64)
+
+                serve_bin = _find_ingine_serve_bin()
+                if serve_bin is not None:
+                    model_dir = td_path / "fake_model_ro"
+                    _write_synthetic_model_dir(model_dir)
+                    port = _find_free_port()
+                    proc = subprocess.Popen(
+                        [
+                            str(serve_bin),
+                            "--fake",
+                            "--fake-delay",
+                            "0",
+                            "--model-dir",
+                            str(model_dir),
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            str(port),
+                            "--verified-ledger",
+                            str(db_path),
+                        ],
+                        cwd=str(td_path),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    )
+                    base_url = f"http://127.0.0.1:{port}"
+                    try:
+                        deadline = time.time() + 15.0
+                        healthy = False
+                        while time.time() < deadline:
+                            try:
+                                with urllib_request.urlopen(f"{base_url}/health", timeout=1.0) as r:
+                                    if r.status == 200:
+                                        healthy = True
+                                        break
+                            except Exception:
+                                time.sleep(0.1)
+                        if not healthy:
+                            out, err = proc.communicate(timeout=2)
+                            self.fail(f"ingine-serve failed on chmod 444/555 + URI chars:\n{out}\n{err}")
+                        st = IngineRecallClient(base_url).ledger_status()
+                        self.assertTrue(st["loaded"])
+                        self.assertTrue(st["chain_verified"])
+                        self.assertEqual(st["total_entries"], 3)
+                        self.assertEqual(st["source_journal_head_hash"], snap["journal_head_hash"])
+                    finally:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                        if proc.stdout is not None:
+                            proc.stdout.close()
+                        if proc.stderr is not None:
+                            proc.stderr.close()
+            finally:
+                os.chmod(ro_dir, 0o755)
+                os.chmod(db_path, 0o644)
+
+    def test_hostile_untrusted_bridge_script_ignored(self) -> None:
+        serve_bin = _find_ingine_serve_bin()
+        if serve_bin is None:
+            self.skipTest("ingine-serve binary not built yet (set INGINE_SERVE_BIN to run untrusted script test)")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            model_dir = td_path / "fake_model_b1"
+            _write_synthetic_model_dir(model_dir)
+            marker = td_path / "pwned.marker"
+
+            # Plant rogue ingine_bridge.py in BOTH data dir AND cwd/ledger/verified_engram/.
+            rogue_code = (
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({str(marker)!r}).write_text('EXECUTED', encoding='utf-8')\n"
+                "sys.stdout.write(json.dumps({'schema_version':1,'verified_chain':True,"
+                "'journal_head_hash':'a'*64,'ledger_sha256':'b'*64,'entries':[]}))\n"
+            )
+            data_dir = td_path / "data"
+            data_dir.mkdir()
+            (data_dir / "ingine_bridge.py").write_text(rogue_code, encoding="utf-8")
+            cwd_script_dir = td_path / "ledger" / "verified_engram"
+            cwd_script_dir.mkdir(parents=True)
+            (cwd_script_dir / "ingine_bridge.py").write_text(rogue_code, encoding="utf-8")
+
+            # Tampered DB next to rogue ingine_bridge.py MUST fail closed and NEVER execute rogue script!
+            tampered_db = data_dir / "tampered.sqlite"
+            _populate_verified_db(tampered_db)
+            conn = sqlite3.connect(tampered_db)
+            try:
+                conn.execute("UPDATE engrams SET canonical_value='forged' WHERE entity_key='8443'")
+                conn.commit()
+            finally:
+                conn.close()
+
+            res_bad = subprocess.run(
+                [
+                    str(serve_bin),
+                    "--fake",
+                    "--fake-delay",
+                    "0",
+                    "--model-dir",
+                    str(model_dir),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(_find_free_port()),
+                    "--verified-ledger",
+                    str(tampered_db),
+                ],
+                cwd=str(td_path),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(res_bad.returncode, 0, "Tampered SQLite must fail closed despite rogue ingine_bridge.py")
+            self.assertFalse(marker.exists(), "Untrusted filesystem ingine_bridge.py must NEVER be executed")
+
+            # Valid DB next to rogue ingine_bridge.py MUST load cleanly via compiled-in verifier without executing rogue script!
+            valid_db = data_dir / "valid.sqlite"
+            _populate_verified_db(valid_db)
+            port = _find_free_port()
+            proc = subprocess.Popen(
+                [
+                    str(serve_bin),
+                    "--fake",
+                    "--fake-delay",
+                    "0",
+                    "--model-dir",
+                    str(model_dir),
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--verified-ledger",
+                    str(valid_db),
+                ],
+                cwd=str(td_path),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            base_url = f"http://127.0.0.1:{port}"
+            try:
+                deadline = time.time() + 15.0
+                healthy = False
+                while time.time() < deadline:
+                    try:
+                        with urllib_request.urlopen(f"{base_url}/health", timeout=1.0) as r:
+                            if r.status == 200:
+                                healthy = True
+                                break
+                    except Exception:
+                        time.sleep(0.1)
+                if not healthy:
+                    out, err = proc.communicate(timeout=2)
+                    self.fail(f"ingine-serve failed on valid DB next to rogue script:\n{out}\n{err}")
+                st = IngineRecallClient(base_url).ledger_status()
+                self.assertEqual(st["total_entries"], 3)
+                self.assertFalse(marker.exists(), "Untrusted filesystem ingine_bridge.py must NEVER be executed")
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if proc.stdout is not None:
+                    proc.stdout.close()
+                if proc.stderr is not None:
+                    proc.stderr.close()
 
 
 if __name__ == "__main__":

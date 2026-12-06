@@ -2,6 +2,7 @@
 // Self-contained CPU tests for the Verified Ledger external recall bridge,
 // ASSUME_DEFAULT_CRAP quarantine, free 1.0x 8-feature logprob miss-gate router,
 // post-root_prefix_tokens KV preservation, and tri-state X-Ingine-Recall: auto|on|off.
+#include "core/sha256.h"
 #include "engine/fake_generator.h"
 #include "ingine/verified_ledger_recall.h"
 #include "serve/chat_server.h"
@@ -11,7 +12,9 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <process.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -24,6 +27,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -55,11 +59,19 @@ using ingine::text::ChatFormat;
     }                                                                                 \
   } while (0)
 
+inline int current_pid() {
+#ifdef _WIN32
+  return _getpid();
+#else
+  return static_cast<int>(::getpid());
+#endif
+}
+
 struct TempDir {
   std::filesystem::path path;
   explicit TempDir(const char* tag) {
     path = std::filesystem::temp_directory_path() /
-           (std::string("ingine_test_vledger_") + tag + "_" + std::to_string(::getpid()));
+           (std::string("ingine_test_vledger_") + tag + "_" + std::to_string(current_pid()));
     std::filesystem::remove_all(path);
     std::filesystem::create_directories(path);
   }
@@ -403,51 +415,57 @@ void test_http_server_recall_tri_state_and_root_prefix_preservation() {
   CHECK(base_root_prefix > 0);
   const std::string base_content = Json::parse(r_base->body)["choices"][0]["message"]["content"].get<std::string>();
 
-  // 3. CSRF guard on POST /v1/ledger/sync (Origin header -> HTTP 403) and forbidden "path" field -> HTTP 400.
+  // 3. CSRF guard on POST /v1/ledger/sync (Origin header -> HTTP 403), forbidden "path" field -> HTTP 400,
+  //    and fail-closed ledger_sha256 / journal_head_hash digest enforcement.
+  const Json snap_entries = Json::array({
+      {{"namespace", "default"},
+       {"entity_key", "443"},
+       {"kind", "var"},
+       {"canonical_value", "https_tls_standard"},
+       {"value_type", "str"},
+       {"status", "verified"},
+       {"version", 1},
+       {"source_url", "https://config.internal/tls"},
+       {"fetched_utc", "2026-12-06T00:00:00Z"},
+       {"fetched_epoch_s", 0},
+       {"ttl_s", 0},
+       {"aliases", Json::array()}},
+      {{"namespace", "default"},
+       {"entity_key", "8443"},
+       {"kind", "var"},
+       {"canonical_value", "https_alt_staging"},
+       {"value_type", "str"},
+       {"status", "verified"},
+       {"version", 1},
+       {"source_url", "https://config.internal/staging"},
+       {"fetched_utc", "2026-12-06T00:00:00Z"},
+       {"fetched_epoch_s", 0},
+       {"ttl_s", 0},
+       {"aliases", Json::array()}},
+      {{"namespace", "default"},
+       {"entity_key", "prod_release"},
+       {"kind", "fact"},
+       {"canonical_value", "v2.14.4-stable"},
+       {"value_type", "str"},
+       {"status", "verified"},
+       {"version", 2},
+       {"source_url", "https://releases.example/v2.14.4"},
+       {"fetched_utc", "2026-12-06T00:00:00Z"},
+       {"fetched_epoch_s", 0},
+       {"ttl_s", 0},
+       {"aliases", Json::array({"current production release"})}},
+  });
+  const std::string canonical_entries_str = nlohmann::json::parse(snap_entries.dump()).dump(-1, ' ', true);
+  const std::string snap_digest =
+      ingine::sha256_hex(ingine::sha256_bytes(canonical_entries_str.data(), canonical_entries_str.size()));
+  const std::string source_head(64, 'a');
   const Json snap{
       {"schema_version", 1},
       {"verified_chain", true},
-      {"journal_head_hash", std::string(64, 'a')},
+      {"journal_head_hash", source_head},
+      {"ledger_sha256", snap_digest},
       {"default_namespace", "default"},
-      {"entries",
-       Json::array({
-           {{"namespace", "default"},
-            {"entity_key", "443"},
-            {"kind", "var"},
-            {"canonical_value", "https_tls_standard"},
-            {"value_type", "str"},
-            {"status", "verified"},
-            {"version", 1},
-            {"source_url", "https://config.internal/tls"},
-            {"fetched_utc", "2026-12-06T00:00:00Z"},
-            {"fetched_epoch_s", 0},
-            {"ttl_s", 0},
-            {"aliases", Json::array()}},
-           {{"namespace", "default"},
-            {"entity_key", "8443"},
-            {"kind", "var"},
-            {"canonical_value", "https_alt_staging"},
-            {"value_type", "str"},
-            {"status", "verified"},
-            {"version", 1},
-            {"source_url", "https://config.internal/staging"},
-            {"fetched_utc", "2026-12-06T00:00:00Z"},
-            {"fetched_epoch_s", 0},
-            {"ttl_s", 0},
-            {"aliases", Json::array()}},
-           {{"namespace", "default"},
-            {"entity_key", "prod_release"},
-            {"kind", "fact"},
-            {"canonical_value", "v2.14.4-stable"},
-            {"value_type", "str"},
-            {"status", "verified"},
-            {"version", 2},
-            {"source_url", "https://releases.example/v2.14.4"},
-            {"fetched_utc", "2026-12-06T00:00:00Z"},
-            {"fetched_epoch_s", 0},
-            {"ttl_s", 0},
-            {"aliases", Json::array({"current production release"})}},
-       })},
+      {"entries", snap_entries},
   };
   {
     auto r_csrf = cli.Post("/v1/ledger/sync", httplib::Headers{{"Origin", "https://untrusted.example"}}, snap.dump(),
@@ -457,6 +475,26 @@ void test_http_server_recall_tri_state_and_root_prefix_preservation() {
     bad_path["path"] = "/etc/passwd";
     auto r_path = cli.Post("/v1/ledger/sync", bad_path.dump(), "application/json");
     CHECK(r_path && r_path->status == 400);
+
+    // Missing ledger_sha256 -> HTTP 400 fail-closed.
+    Json no_digest = snap;
+    no_digest.erase("ledger_sha256");
+    auto r_nodig = cli.Post("/v1/ledger/sync", no_digest.dump(), "application/json");
+    CHECK(r_nodig && r_nodig->status == 400);
+
+    // Tampered ledger_sha256 -> HTTP 400 fail-closed.
+    Json bad_digest = snap;
+    std::string flipped = snap_digest;
+    flipped[0] = (flipped[0] == 'a') ? 'b' : 'a';
+    bad_digest["ledger_sha256"] = flipped;
+    auto r_baddig = cli.Post("/v1/ledger/sync", bad_digest.dump(), "application/json");
+    CHECK(r_baddig && r_baddig->status == 400);
+
+    // Non-empty snapshot with all-zero genesis journal_head_hash -> HTTP 400 fail-closed.
+    Json zero_head = snap;
+    zero_head["journal_head_hash"] = std::string(64, '0');
+    auto r_zhead = cli.Post("/v1/ledger/sync", zero_head.dump(), "application/json");
+    CHECK(r_zhead && r_zhead->status == 400);
   }
 
   // 4. Legitimate loopback POST /v1/ledger/sync -> HTTP 200, then verify GET /v1/ledger/status & /health.
@@ -466,6 +504,7 @@ void test_http_server_recall_tri_state_and_root_prefix_preservation() {
     const Json sj = Json::parse(r_sync->body);
     CHECK(sj["loaded"].get<bool>() == true);
     CHECK(sj["chain_verified"].get<bool>() == true);
+    CHECK(sj["source_journal_head_hash"].get<std::string>() == source_head);
     CHECK(sj["var_entries"].get<int>() == 2);
     CHECK(sj["fact_prose_entries"].get<int>() == 1);
 
@@ -546,6 +585,94 @@ void test_http_server_recall_tri_state_and_root_prefix_preservation() {
   srv.stop();
 }
 
+void test_auto_scale_forwards_recall_augmented_body() {
+  TempDir td("autoscale");
+  const auto model_dir = td.path / "model";
+  std::filesystem::create_directories(model_dir);
+  write_synthetic_inkling_dir(model_dir);
+
+  // Spin up a minimal upstream OpenAI mock server on loopback to capture the exact forwarded body.
+  httplib::Server upstream;
+  std::string captured_body;
+  upstream.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
+    captured_body = req.body;
+    const Json resp{
+        {"id", "chatcmpl-upstream"},
+        {"object", "chat.completion"},
+        {"created", 1},
+        {"model", "desktop-upstream"},
+        {"choices", Json::array({{{"index", 0},
+                                  {"message", {{"role", "assistant"}, {"content", "ok"}}},
+                                  {"finish_reason", "stop"}}})},
+    };
+    res.status = 200;
+    res.set_content(resp.dump(), "application/json");
+  });
+  const int up_port = upstream.bind_to_any_port("127.0.0.1");
+  CHECK(up_port > 0);
+  std::thread up_thread([&]() { upstream.listen_after_bind(); });
+
+  const ChatFormat fmt = ChatFormat::load(model_dir);
+  FakeGenerator gen(fmt.tokenizer(), "inkling-2-mini-test", /*max_ctx=*/4096);
+  ServerOptions opts;
+  opts.verified_ledger.default_mode = RecallMode::Auto;
+  opts.auto_scale.enabled = true;
+  opts.auto_scale.local_tier = ingine::serve::AutoScaleTier::Phone;
+  opts.auto_scale.desktop.base_url = "http://127.0.0.1:" + std::to_string(up_port);
+
+  ChatServer srv(gen, fmt, opts);
+  CHECK(srv.bind("127.0.0.1", 0));
+  srv.start();
+  httplib::Client cli("127.0.0.1", srv.port());
+  cli.set_read_timeout(15, 0);
+
+  const Json entries = Json::array({
+      {{"namespace", "default"},
+       {"entity_key", "8443"},
+       {"kind", "var"},
+       {"canonical_value", "https_alt_staging"},
+       {"value_type", "str"},
+       {"status", "verified"},
+       {"version", 1},
+       {"source_url", "https://config.internal/staging"},
+       {"fetched_utc", "2026-12-06T00:00:00Z"},
+       {"fetched_epoch_s", 0},
+       {"ttl_s", 0},
+       {"aliases", Json::array()}},
+  });
+  const std::string canon = nlohmann::json::parse(entries.dump()).dump(-1, ' ', true);
+  const Json snap{
+      {"schema_version", 1},
+      {"verified_chain", true},
+      {"journal_head_hash", std::string(64, 'c')},
+      {"ledger_sha256", ingine::sha256_hex(ingine::sha256_bytes(canon.data(), canon.size()))},
+      {"default_namespace", "default"},
+      {"entries", entries},
+  };
+  auto r_sync = cli.Post("/v1/ledger/sync", snap.dump(), "application/json");
+  CHECK(r_sync && r_sync->status == 200);
+
+  const Json body{
+      {"model", "inkling-2-mini-test"},
+      {"messages", Json::array({
+                       {{"role", "system"}, {"content", "Pinned root prompt."}},
+                       {{"role", "user"}, {"content", "Inspect port 8443 mapping."}},
+                   })},
+      {"max_tokens", 128},
+  };
+  auto r_fwd = cli.Post("/v1/chat/completions",
+                        httplib::Headers{{"X-Ingine-Target-Tier", "desktop"}, {"X-Ingine-Recall", "auto"}}, body.dump(),
+                        "application/json");
+  CHECK(r_fwd && r_fwd->status == 200);
+  CHECK(r_fwd->get_header_value("X-Ingine-Recall-Hits") == "1");
+  CHECK(captured_body.find("[VERIFIED_LEDGER read_only=true]") != std::string::npos);
+  CHECK(captured_body.find("https_alt_staging") != std::string::npos);
+
+  srv.stop();
+  upstream.stop();
+  up_thread.join();
+}
+
 }  // namespace
 
 int main() {
@@ -559,6 +686,8 @@ int main() {
   std::printf("PASS 1x_logprob_miss_gate_router\n");
   test_http_server_recall_tri_state_and_root_prefix_preservation();
   std::printf("PASS http_server_recall_tri_state_and_root_prefix_preservation\n");
-  std::printf("5/5 verified ledger bridge tests passed\n");
+  test_auto_scale_forwards_recall_augmented_body();
+  std::printf("PASS auto_scale_forwards_recall_augmented_body\n");
+  std::printf("6/6 verified ledger bridge tests passed\n");
   return 0;
 }

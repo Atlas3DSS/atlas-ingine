@@ -16,6 +16,8 @@
 #include <unordered_set>
 
 #ifndef _WIN32
+#include <cerrno>
+#include <poll.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -618,34 +620,32 @@ bool is_sqlite_path(const std::filesystem::path& p) {
 }
 
 #ifndef _WIN32
-// Read-only bounded Python sqlite3 exporter verifying the engram_journal SHA-256 hash chain
-// and ASSUME_DEFAULT_CRAP quarantine before writing canonical JSON to stdout.
-// Invoked strictly via fork/execvp (zero shell interpretation).
+// Read-only bounded Python sqlite3 exporter verifying the journal SHA-256 hash chain,
+// full-column live-row parity, and ngram_aliases parity before writing canonical JSON to stdout.
+// Always executes the compiled-in verifier under python3 -I via fork/execvp (never discovers or
+// executes filesystem scripts from cwd or data directories, and never invokes a shell).
 std::string export_sqlite_via_python_readonly(const std::filesystem::path& db_path) {
   if (!std::filesystem::exists(db_path)) {
     throw std::invalid_argument("Verified Ledger SQLite file does not exist: " + db_path.string());
   }
 
-  // Prefer the repository's audited ledger/verified_engram/ingine_bridge.py when locatable,
-  // falling back to an identical self-contained read-only Python verifier snippet.
-  std::filesystem::path bridge_script;
-  for (const auto& candidate :
-       {std::filesystem::current_path() / "ledger" / "verified_engram" / "ingine_bridge.py",
-        db_path.parent_path() / "ingine_bridge.py"}) {
-    std::error_code ec;
-    if (std::filesystem::is_regular_file(candidate, ec)) {
-      bridge_script = candidate;
-      break;
-    }
-  }
-
   static constexpr const char* kInlineVerifierPy = R"PY(
-import hashlib, json, sqlite3, sys
+import hashlib, json, os, sqlite3, sys, urllib.parse
 from datetime import datetime, timezone
 
-db_path = sys.argv[1]
-conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+db_path = os.path.abspath(sys.argv[1])
+quoted = urllib.parse.quote(db_path, safe="/:")
+conn = sqlite3.connect("file:" + quoted + "?mode=ro", uri=True)
 conn.row_factory = sqlite3.Row
+try:
+    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+except sqlite3.OperationalError:
+    conn.close()
+    wal_path = db_path + "-wal"
+    if os.path.exists(wal_path) and os.path.getsize(wal_path) > 0:
+        raise
+    conn = sqlite3.connect("file:" + quoted + "?mode=ro&immutable=1", uri=True)
+    conn.row_factory = sqlite3.Row
 try:
     jrows = conn.execute("SELECT * FROM journal ORDER BY seq ASC").fetchall()
     live_rows = conn.execute("SELECT * FROM engrams ORDER BY namespace ASC, entity_key ASC").fetchall()
@@ -803,44 +803,72 @@ finally:
     ::close(stderr_pipe[1]);
 
     const std::string db_str = db_path.string();
-    if (!bridge_script.empty()) {
-      const std::string script_str = bridge_script.string();
-      char* const argv[] = {const_cast<char*>("python3"), const_cast<char*>(script_str.c_str()),
-                            const_cast<char*>("export"),  const_cast<char*>("--db"),
-                            const_cast<char*>(db_str.c_str()), const_cast<char*>("--out"),
-                            const_cast<char*>("-"),       nullptr};
-      ::execvp("python3", argv);
-    } else {
-      char* const argv[] = {const_cast<char*>("python3"), const_cast<char*>("-c"),
-                            const_cast<char*>(kInlineVerifierPy), const_cast<char*>(db_str.c_str()), nullptr};
-      ::execvp("python3", argv);
-    }
+    char* const argv[] = {const_cast<char*>("python3"), const_cast<char*>("-I"),
+                          const_cast<char*>("-c"),      const_cast<char*>(kInlineVerifierPy),
+                          const_cast<char*>(db_str.c_str()), nullptr};
+    ::execvp("python3", argv);
     ::_exit(127);
   }
 
   ::close(stdout_pipe[1]);
   ::close(stderr_pipe[1]);
 
+  // Drain stdout and stderr concurrently via poll() to avoid OS pipe buffer deadlocks
+  // if the child emits >64 KiB on stderr before closing stdout.
+  constexpr std::size_t kMaxStdoutBytes = 16ull << 20;
+  constexpr std::size_t kMaxStderrBytes = 1ull << 20;
   std::string out_buf;
   std::string err_buf;
+  bool out_overflow = false;
+  struct pollfd fds[2];
+  fds[0].fd = stdout_pipe[0];
+  fds[0].events = POLLIN;
+  fds[1].fd = stderr_pipe[0];
+  fds[1].events = POLLIN;
+  int open_count = 2;
   char chunk[4096];
-  ssize_t n = 0;
-  while ((n = ::read(stdout_pipe[0], chunk, sizeof(chunk))) > 0) {
-    out_buf.append(chunk, static_cast<std::size_t>(n));
-    if (out_buf.size() > (16ull << 20)) break;
+
+  while (open_count > 0) {
+    const int prc = ::poll(fds, 2, -1);
+    if (prc < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    for (int i = 0; i < 2; ++i) {
+      if (fds[i].fd < 0) continue;
+      if ((fds[i].revents & (POLLIN | POLLHUP | POLLERR)) == 0) continue;
+      const ssize_t n = ::read(fds[i].fd, chunk, sizeof(chunk));
+      if (n > 0) {
+        if (i == 0) {
+          if (out_buf.size() + static_cast<std::size_t>(n) <= kMaxStdoutBytes) {
+            out_buf.append(chunk, static_cast<std::size_t>(n));
+          } else {
+            out_overflow = true;
+          }
+        } else {
+          if (err_buf.size() < kMaxStderrBytes) {
+            const std::size_t keep = std::min<std::size_t>(static_cast<std::size_t>(n), kMaxStderrBytes - err_buf.size());
+            err_buf.append(chunk, keep);
+          }
+        }
+      } else if (n == 0 || (n < 0 && errno != EINTR)) {
+        ::close(fds[i].fd);
+        fds[i].fd = -1;
+        --open_count;
+      }
+    }
   }
-  while ((n = ::read(stderr_pipe[0], chunk, sizeof(chunk))) > 0) {
-    err_buf.append(chunk, static_cast<std::size_t>(n));
-    if (err_buf.size() > (1ull << 20)) break;
-  }
-  ::close(stdout_pipe[0]);
-  ::close(stderr_pipe[0]);
+  if (fds[0].fd >= 0) ::close(fds[0].fd);
+  if (fds[1].fd >= 0) ::close(fds[1].fd);
 
   int status = 0;
   (void)::waitpid(pid, &status, 0);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     throw std::invalid_argument("VerifiedLedgerBridge: SQLite verification/export failed for " + db_path.string() +
                                 (err_buf.empty() ? std::string{} : (": " + err_buf)));
+  }
+  if (out_overflow) {
+    throw std::invalid_argument("VerifiedLedgerBridge: exported SQLite snapshot exceeds 16 MiB limit");
   }
   return out_buf;
 }
@@ -965,6 +993,7 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::status_locked() const {
   st.default_mode = options_.default_mode;
   st.source_path = source_path_;
   st.journal_head_hash = journal_head_hash_;
+  st.source_journal_head_hash = source_journal_head_hash_;
   st.ledger_sha256 = ledger_sha256_;
   st.total_entries = entries_.size();
   for (const auto& [_, e] : entries_) {
@@ -1005,6 +1034,51 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::strin
   const auto eit = root.find("entries");
   if (eit == root.end() || !eit->is_array()) {
     throw std::invalid_argument("VerifiedLedgerBridge: snapshot missing 'entries' array");
+  }
+
+  auto is_hex_sha256 = [](std::string_view s) {
+    if (s.size() != 64u) return false;
+    for (unsigned char c : s) {
+      if (!std::isxdigit(c)) return false;
+    }
+    return true;
+  };
+
+  // Require and validate canonical SHA-256 digest of 'entries' fail-closed.
+  const auto dit = root.find("ledger_sha256");
+  if (dit == root.end() || !dit->is_string()) {
+    throw std::invalid_argument("VerifiedLedgerBridge: snapshot missing required 64-hex 'ledger_sha256'");
+  }
+  const std::string claimed = dit->get<std::string>();
+  if (!is_hex_sha256(claimed)) {
+    throw std::invalid_argument("VerifiedLedgerBridge: invalid 'ledger_sha256' format (expected 64 hex chars)");
+  }
+  const nlohmann::json canonical_entries = nlohmann::json::parse(eit->dump());
+  const std::string canonical_str = canonical_entries.dump(-1, ' ', /*ensure_ascii=*/true);
+  const std::string computed =
+      ingine::sha256_hex(ingine::sha256_bytes(canonical_str.data(), canonical_str.size()));
+  std::string claimed_lower = claimed;
+  for (char& ch : claimed_lower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (computed != claimed_lower) {
+    throw std::invalid_argument("VerifiedLedgerBridge: snapshot 'ledger_sha256' mismatch (claimed=" +
+                                claimed_lower + ", computed=" + computed + ")");
+  }
+
+  // Require and validate upstream 'journal_head_hash' (must be non-genesis whenever entries is non-empty).
+  const auto hit = root.find("journal_head_hash");
+  if (hit == root.end() || !hit->is_string()) {
+    throw std::invalid_argument("VerifiedLedgerBridge: snapshot missing required 64-hex 'journal_head_hash'");
+  }
+  std::string incoming_source_journal_head = hit->get<std::string>();
+  if (!is_hex_sha256(incoming_source_journal_head)) {
+    throw std::invalid_argument("VerifiedLedgerBridge: invalid 'journal_head_hash' format (expected 64 hex chars)");
+  }
+  for (char& ch : incoming_source_journal_head) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  if (!eit->empty() && incoming_source_journal_head == kBridgeGenesisHash) {
+    throw std::invalid_argument(
+        "VerifiedLedgerBridge: non-empty snapshot cannot carry all-zero genesis 'journal_head_hash'");
   }
 
   std::vector<ledger::VerifiedLedgerEntry> parsed;
@@ -1123,6 +1197,11 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::strin
   if (root.contains("default_namespace") && root["default_namespace"].is_string() &&
       !root["default_namespace"].get_ref<const std::string&>().empty()) {
     options_.default_namespace = root["default_namespace"].get<std::string>();
+  }
+  if (!incoming_source_journal_head.empty()) {
+    source_journal_head_hash_ = incoming_source_journal_head;
+  } else if (replace_all) {
+    source_journal_head_hash_.clear();
   }
   loaded_ = true;
   chain_verified_ = true;
@@ -1245,6 +1324,7 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::clear() {
   chain_verified_ = false;
   source_path_.clear();
   journal_head_hash_ = kBridgeGenesisHash;
+  source_journal_head_hash_.clear();
   ledger_sha256_.clear();
   entries_.clear();
   var_exact_index_.clear();
@@ -1449,6 +1529,7 @@ Json verified_ledger_status_json(const ledger::VerifiedLedgerStatus& st) {
               {"default_mode", ledger::to_string(st.default_mode)},
               {"source_path", st.source_path},
               {"journal_head_hash", st.journal_head_hash},
+              {"source_journal_head_hash", st.source_journal_head_hash},
               {"ledger_sha256", st.ledger_sha256},
               {"total_entries", st.total_entries},
               {"var_entries", st.var_entries},
