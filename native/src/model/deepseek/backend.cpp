@@ -229,6 +229,7 @@ ingine::model::BackendCapabilities deepseek_capabilities(const DeepSeekV41Config
   caps.supports_text = true;
   caps.supports_images = false;
   caps.supports_speculation = false;
+  caps.supports_ngram_draft = true;
   caps.supports_continuous_batching = max_supported_batch > 1;
   caps.max_supported_batch = max_supported_batch > 0 ? max_supported_batch : 1;
   caps.supports_prefix_cache = true;

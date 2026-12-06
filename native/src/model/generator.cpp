@@ -379,7 +379,8 @@ class EngineGenerator final : public Generator {
   int dense_max_model_len() const override { return options_.max_ctx; }
 
   ElasticKvAdmission check_kv_admission(int prompt_tokens, int max_new_tokens = 1) const override {
-    const int reserve = drafter_ ? *std::max_element(rt_.verify_widths().begin(), rt_.verify_widths().end()) : 0;
+    const int reserve =
+        !rt_.verify_widths().empty() ? *std::max_element(rt_.verify_widths().begin(), rt_.verify_widths().end()) : 0;
     const std::uint64_t live_avail = detect_available_host_ram_bytes();
     const std::uint64_t cap_bytes =
         options_.elastic_host_ram_cap_gib > 0 ? (std::uint64_t(options_.elastic_host_ram_cap_gib) << 30) : 0ULL;
@@ -427,6 +428,7 @@ class EngineGenerator final : public Generator {
 
   int loop_passes() const override { return options_.loop_passes; }
   LoopCdMode loopcd_mode() const override { return options_.loopcd_mode; }
+  NgramDraftPolicy ngram_draft_policy() const override { return options_.ngram_draft.policy; }
   AttnRequantMode attn_requant_mode() const override { return options_.attn_requant; }
   std::string backend_name() const override { return backend_name_; }
   std::string device_arch() const override { return device_arch_; }
@@ -753,7 +755,7 @@ class EngineGenerator final : public Generator {
           restore_timed = false;
         }
       };
-      if (spec_ && !sampling.logit_masker) {
+      if (spec_ && !sampling.logit_masker && !sampling.logprobs) {
         std::int32_t token = sample(static_cast<const float*>(logits_.p), sampling, rng);
         if (!sampling.forced.empty()) token = sampling.forced[0];
         finalize_restore_timing();
@@ -766,9 +768,9 @@ class EngineGenerator final : public Generator {
         }
       } else {
         decode(n, max_new_tokens, sampling, rng, stop_ids, on_tokens, on_prefill, finalize_restore_timing, stats, t);
-        // Constrained decode skips speculative drafter updates; reset drafter so the next unconstrained
+        // Constrained/logprob decode skips neural drafter updates; reset drafter so the next unconstrained
         // --spec request re-syncs cleanly without stale draft rows.
-        if (drafter_ && sampling.logit_masker) drafter_->reset();
+        if (drafter_ && (sampling.logit_masker || sampling.logprobs)) drafter_->reset();
       }
       CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
       finalize_restore_timing();
@@ -849,6 +851,21 @@ class EngineGenerator final : public Generator {
     return p;
   }
 
+  void emit_dev_logprob(const float* dev_logits, std::int32_t chosen, const Sampling& sampling,
+                        std::span<const std::uint32_t> mask_words = {}) {
+    if (!sampling.logprobs || !sampling.on_logprob) return;
+    if (logprob_host_.size() < static_cast<std::size_t>(UNPADDED_VOCAB)) {
+      logprob_host_.resize(static_cast<std::size_t>(UNPADDED_VOCAB));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(logprob_host_.data(), dev_logits,
+                               static_cast<std::size_t>(UNPADDED_VOCAB) * sizeof(float), cudaMemcpyDeviceToHost,
+                               rt_.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(rt_.stream()));
+    sampling.on_logprob(compute_token_logprob(
+        std::span<const float>(logprob_host_.data(), static_cast<std::size_t>(UNPADDED_VOCAB)), chosen,
+        sampling.top_logprobs, sampling.banned_tokens, mask_words));
+  }
+
   void decode(int n, int max_new_tokens, const Sampling& sampling, head::SamplerRng& rng,
               std::span<const std::int32_t> stop_ids,
               const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
@@ -880,6 +897,7 @@ class EngineGenerator final : public Generator {
       }
       auto sample_masked = [&](const float* row_logits, int step_idx) -> std::int32_t {
         const float* use_logits = row_logits;
+        bool mask_applied = false;
         if (masker.is_active()) {
           std::fill(mask_host_.begin(), mask_host_.begin() + std::ptrdiff_t(words), 0u);
           if (masker.fill_mask(mask_host_.data(), words)) {
@@ -888,6 +906,7 @@ class EngineGenerator final : public Generator {
             head::apply_bitmask(row_logits, static_cast<const std::uint32_t*>(mask_dev_.p), UNPADDED_VOCAB,
                                 static_cast<float*>(masked_logits_.p), stream);
             use_logits = static_cast<const float*>(masked_logits_.p);
+            mask_applied = true;
           }
         }
         head::sample(use_logits, 1, UNPADDED_VOCAB, UNPADDED_VOCAB, params, rng, sampled, stream);
@@ -895,6 +914,9 @@ class EngineGenerator final : public Generator {
         CUDA_CHECK(cudaStreamSynchronize(stream));
         std::int32_t tok = *static_cast<const std::int32_t*>(host_token_.data());
         if (std::size_t(step_idx) < sampling.forced.size()) tok = sampling.forced[std::size_t(step_idx)];
+        emit_dev_logprob(row_logits, tok, sampling,
+                         mask_applied ? std::span<const std::uint32_t>(mask_host_.data(), words)
+                                      : std::span<const std::uint32_t>{});
         return tok;
       };
       StopChannelTracker stop_tracker(sampling.stop_channel);
@@ -922,6 +944,223 @@ class EngineGenerator final : public Generator {
         CUDA_CHECK(cudaMemcpyAsync(sampled, &token, sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
         rt_.chain_advance(sampled, n + i);
         cur_logits = rt_.run_step(1);
+      }
+      return;
+    }
+
+    NgramDraftConfig nd_cfg = options_.ngram_draft;
+    if (sampling.ngram_draft_policy.has_value()) {
+      nd_cfg.policy = *sampling.ngram_draft_policy;
+    }
+    // Fast CUDA-graphed Inkling decode (~95 tok/s) uses a stricter Auto breakeven floor so low-hit
+    // prose/math prompts pause drafting within 3 rounds (<= 1% overhead) while high-hit editing stays on.
+    // Note: M>1 Tensor Core MMA vs M=1 SIMT GEMV carries ~0.002-0.024-nat FP16 reduction non-associativity
+    // (identical to neural --spec); ForceOff preserves strict 0-ULP identity against base decode.
+    if (nd_cfg.policy == NgramDraftPolicy::Auto) {
+      nd_cfg.min_accept_rate = std::max(nd_cfg.min_accept_rate, 0.50f);
+      nd_cfg.min_ewma_rounds = std::min(nd_cfg.min_ewma_rounds, 3);
+      nd_cfg.cooloff_steps = std::max(nd_cfg.cooloff_steps, 64);
+    }
+    const bool use_ngram_draft = nd_cfg.enabled() && !rt_.verify_widths().empty();
+    if (use_ngram_draft || sampling.logprobs) {
+      const auto widths = rt_.verify_widths();
+      const int max_verify_w = widths.empty() ? 1 : *std::max_element(widths.begin(), widths.end());
+      SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : NgramDraftConfig{});
+      if (use_ngram_draft) {
+        drafter.prime(tokens_in_state_);
+      }
+      std::mt19937_64 host_rng(rng.seed ^ 0x6c62272e07bb0142ull);
+      StopChannelTracker stop_tracker(sampling.stop_channel);
+      stop_tracker.prime(tokens_in_state_);
+      auto is_stop = [&](std::int32_t tok) { return stop_tracker.should_stop(tok, stop_ids); };
+
+      auto sample_row = [&](const float* dev_row, int step_idx) -> std::int32_t {
+        head::sample(dev_row, 1, UNPADDED_VOCAB, UNPADDED_VOCAB, params, rng, sampled, stream);
+        CUDA_CHECK(cudaMemcpyAsync(host_token_.data(), sampled, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::int32_t tok = *static_cast<const std::int32_t*>(host_token_.data());
+        if (std::size_t(step_idx) < sampling.forced.size()) tok = sampling.forced[std::size_t(step_idx)];
+        emit_dev_logprob(dev_row, tok, sampling);
+        return tok;
+      };
+
+      std::int32_t anchor = sample_row(static_cast<const float*>(logits_.p), 0);
+      finalize_restore_timing();
+      stats.prefill_seconds = seconds_since(t);
+      if (on_prefill) on_prefill(stats);
+      t = std::chrono::steady_clock::now();
+
+      int emitted = 1;
+      stats.generated_tokens = 1;
+      const std::int32_t first_out[1] = {anchor};
+      const bool first_go = on_tokens(first_out);
+      if (!first_go || is_stop(anchor) || emitted >= max_new_tokens) {
+        if (use_ngram_draft) stats.ngram_draft = drafter.telemetry();
+        return;
+      }
+      if (use_ngram_draft) drafter.append(anchor);
+
+      std::array<std::int32_t, kNgramDraftMaxGamma> draft_buf{};
+      std::vector<std::int32_t> verify_in;
+      std::vector<float> verify_logits_host;
+      DeviceBuffer verify_toks_dev;
+      PinnedHostBuffer verify_toks_host;
+      const bool greedy_gpu_verify =
+          use_ngram_draft && (sampling.temperature <= 0.0f) && !sampling.logprobs && sampling.forced.empty();
+      if (greedy_gpu_verify) {
+        verify_toks_dev = DeviceBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
+        verify_toks_host = PinnedHostBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
+      }
+
+      while (emitted < max_new_tokens) {
+        const int P = static_cast<int>(tokens_in_state_.size());
+        const int remaining = max_new_tokens - emitted;
+        const int ctx_room = options_.max_ctx - P;
+        if (ctx_room < 1) break;
+
+        int k = 0;
+        int chosen_m = 1;
+        if (use_ngram_draft && remaining >= 2 && max_verify_w >= 2 && ctx_room >= 2) {
+          const int max_k = std::min({remaining - 1, ctx_room - 1, max_verify_w - 1, kNgramDraftMaxGamma});
+          k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
+          if (k > 0) {
+            chosen_m = 0;
+            for (int w : widths) {
+              if (w >= 1 + k && P + w <= options_.max_ctx) {
+                chosen_m = w;
+                break;
+              }
+            }
+            if (chosen_m < 1 + k) {
+              // Trim k to largest available verify width fitting max_ctx.
+              int best_w = 0;
+              for (int w : widths) {
+                if (w <= ctx_room && w > best_w) best_w = w;
+              }
+              if (best_w >= 2) {
+                chosen_m = best_w;
+                k = std::min(k, chosen_m - 1);
+              } else {
+                k = 0;
+                chosen_m = 1;
+              }
+            }
+          }
+        }
+
+        if (k <= 0) {
+          // Zero-throwaway miss bypass: single width-1 decode step.
+          const std::int32_t one_in[1] = {anchor};
+          if (rt_.state().paged_kv) {
+            rt_.state().paged_kv->ensure_decode_pages(P, 1, stream);
+          }
+          rt_.set_inputs(one_in, P);
+          const float* row = rt_.run_step(1);
+          tokens_in_state_.push_back(anchor);
+          const std::int32_t next_tok = sample_row(row, emitted);
+          ++emitted;
+          stats.generated_tokens = emitted;
+          const std::int32_t out_one[1] = {next_tok};
+          const bool go_on = on_tokens(out_one);
+          if (!go_on || is_stop(next_tok) || emitted >= max_new_tokens) break;
+          if (use_ngram_draft) drafter.append(next_tok);
+          anchor = next_tok;
+          continue;
+        }
+
+        // Lossless zero-copy, zero-replay Runtime::save_verify / run_step(m) / rollback(P, commit, m).
+        verify_in.assign(static_cast<std::size_t>(chosen_m), 0);
+        verify_in[0] = anchor;
+        for (int j = 0; j < k; ++j) verify_in[static_cast<std::size_t>(1 + j)] = draft_buf[static_cast<std::size_t>(j)];
+        if (rt_.state().paged_kv) {
+          rt_.state().paged_kv->ensure_decode_pages(P, chosen_m, stream);
+        }
+        rt_.set_inputs(verify_in, P);
+        rt_.save_verify(P, chosen_m);
+        const float* dev_logits = rt_.run_step(chosen_m);
+        const int W = 1 + k;
+        NgramVerifyResult vres;
+        if (greedy_gpu_verify) {
+          // GPU-side batched argmax copies only W*4 bytes (20 B for k=4) instead of W*V*4 bytes (~4-5 MB).
+          head::sample(dev_logits, W, UNPADDED_VOCAB, UNPADDED_VOCAB, params, rng,
+                       static_cast<std::int32_t*>(verify_toks_dev.p), stream);
+          CUDA_CHECK(cudaMemcpyAsync(verify_toks_host.data(), verify_toks_dev.p,
+                                     static_cast<std::size_t>(W) * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                     stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          const auto* sampled_ids = static_cast<const std::int32_t*>(verify_toks_host.data());
+          vres.all_accepted = true;
+          for (int j = 0; j < k; ++j) {
+            const std::int32_t target_tok = sampled_ids[j];
+            if (target_tok == draft_buf[static_cast<std::size_t>(j)]) {
+              vres.emitted[static_cast<std::size_t>(vres.count++)] = target_tok;
+              vres.accepted++;
+            } else {
+              vres.emitted[static_cast<std::size_t>(vres.count++)] = target_tok;
+              vres.all_accepted = false;
+              break;
+            }
+          }
+          if (vres.all_accepted) {
+            vres.emitted[static_cast<std::size_t>(vres.count++)] = sampled_ids[k];
+          }
+        } else {
+          verify_logits_host.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(UNPADDED_VOCAB));
+          CUDA_CHECK(cudaMemcpyAsync(verify_logits_host.data(), dev_logits,
+                                     verify_logits_host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+
+          NgramVerifySampling vsamp;
+          vsamp.temperature = sampling.temperature;
+          vsamp.top_p = sampling.top_p;
+          vsamp.top_k = sampling.top_k;
+          vsamp.banned_tokens = sampling.banned_tokens;
+          vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+          vsamp.top_logprobs = sampling.top_logprobs;
+          if (!sampling.forced.empty() && static_cast<std::size_t>(emitted) < sampling.forced.size()) {
+            vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(emitted));
+          }
+          vres = verify_ngram_drafts(std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)),
+                                     verify_logits_host, UNPADDED_VOCAB, vsamp, host_rng);
+        }
+
+        drafter.record_verification(k, vres.accepted);
+        stats.spec_rounds += 1;
+        stats.spec_accepted += vres.accepted;
+
+        const bool want_lp = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+        std::array<std::int32_t, kNgramDraftMaxGamma + 1> emit_buf{};
+        int take = 0;
+        bool stopped = false;
+        for (int j = 0; j < vres.count && emitted < max_new_tokens; ++j) {
+          const std::int32_t tok = vres.emitted[static_cast<std::size_t>(j)];
+          if (want_lp) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
+          emit_buf[static_cast<std::size_t>(take++)] = tok;
+          ++emitted;
+          if (is_stop(tok)) {
+            stopped = true;
+            break;
+          }
+        }
+        stats.generated_tokens = emitted;
+        const bool go_on =
+            (take > 0) ? on_tokens(std::span<const std::int32_t>(emit_buf.data(), static_cast<std::size_t>(take)))
+                       : true;
+        const bool ending = (!go_on || stopped || emitted >= max_new_tokens);
+        // Commit anchor + accepted drafts before the last emitted token (which stays unprocessed as next anchor).
+        const int commit = ending ? std::max(0, take) : (1 + vres.accepted);
+        if (commit < chosen_m) {
+          rt_.rollback(P, commit, chosen_m);
+        }
+        for (int c = 0; c < commit; ++c) {
+          tokens_in_state_.push_back(verify_in[static_cast<std::size_t>(c)]);
+        }
+        if (ending) break;
+        for (int j = 0; j < take; ++j) drafter.append(emit_buf[static_cast<std::size_t>(j)]);
+        anchor = emit_buf[static_cast<std::size_t>(take - 1)];
+      }
+      if (use_ngram_draft) {
+        stats.ngram_draft = drafter.telemetry();
       }
       return;
     }
@@ -2442,6 +2681,7 @@ class EngineGenerator final : public Generator {
     }
     auto sample_step = [&](const float* row_logits, int step_idx) -> std::int32_t {
       const float* use_logits = row_logits;
+      bool mask_applied = false;
       if (sampling.logit_masker && sampling.logit_masker->is_active()) {
         std::fill(mask_host_.begin(), mask_host_.begin() + std::ptrdiff_t(mask_words), 0u);
         if (sampling.logit_masker->fill_mask(mask_host_.data(), mask_words)) {
@@ -2450,6 +2690,7 @@ class EngineGenerator final : public Generator {
           head::apply_bitmask(row_logits, static_cast<const std::uint32_t*>(mask_dev_.p), UNPADDED_VOCAB,
                               static_cast<float*>(masked_logits_.p), stream);
           use_logits = static_cast<const float*>(masked_logits_.p);
+          mask_applied = true;
         }
       }
       head::sample(use_logits, 1, UNPADDED_VOCAB, UNPADDED_VOCAB, params, rng, sampled, stream);
@@ -2457,6 +2698,9 @@ class EngineGenerator final : public Generator {
       CUDA_CHECK(cudaStreamSynchronize(stream));
       std::int32_t tok = *static_cast<const std::int32_t*>(host_token_.data());
       if (std::size_t(step_idx) < sampling.forced.size()) tok = sampling.forced[std::size_t(step_idx)];
+      emit_dev_logprob(row_logits, tok, sampling,
+                       mask_applied ? std::span<const std::uint32_t>(mask_host_.data(), mask_words)
+                                    : std::span<const std::uint32_t>{});
       return tok;
     };
     StopChannelTracker stop_tracker(sampling.stop_channel);
@@ -2538,6 +2782,7 @@ class EngineGenerator final : public Generator {
   DeviceBuffer masked_logits_, mask_dev_;
   std::vector<std::uint32_t> mask_host_;
   PinnedHostBuffer host_token_;
+  std::vector<float> logprob_host_;
   // prompt checkpoint (save_checkpoint) — also serves as the fixed device staging buffer for parking
   DeviceBuffer checkpoint_;
   std::size_t checkpoint_drafter_ = 0, checkpoint_logits_ = 0;  // byte offsets in checkpoint_

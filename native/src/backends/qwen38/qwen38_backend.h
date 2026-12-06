@@ -46,6 +46,7 @@ struct Qwen38RuntimeDispatchPlan {
   int qsa_sink_tokens = ingine::kQsaDefaultSinkTokens;
   int qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
   std::string qsa_widen_schedule;
+  ingine::model::NgramDraftConfig ngram_draft;
 };
 
 // Returns true iff Phase 2 Thermal KV streaming mode should be active for (config, options).

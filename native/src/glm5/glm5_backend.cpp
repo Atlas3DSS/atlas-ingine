@@ -111,6 +111,7 @@ void validate_capabilities_match(const ingine::model::BackendCapabilities& actua
       actual.architecture != expected.architecture || actual.supports_text != expected.supports_text ||
       actual.supports_images != expected.supports_images ||
       actual.supports_speculation != expected.supports_speculation ||
+      actual.supports_ngram_draft != expected.supports_ngram_draft ||
       actual.supports_continuous_batching != expected.supports_continuous_batching ||
       actual.max_supported_batch != expected.max_supported_batch ||
       actual.supports_prefix_cache != expected.supports_prefix_cache ||
@@ -168,6 +169,7 @@ ingine::model::BackendCapabilities glm5_flash_capabilities(const Glm5Config& cfg
   caps.supports_text = true;
   caps.supports_images = false;
   caps.supports_speculation = false;
+  caps.supports_ngram_draft = true;
   caps.supports_continuous_batching = enable_phase2_tier_and_park && (max_supported_batch > 1);
   caps.max_supported_batch = max_supported_batch;
   caps.supports_prefix_cache = true;

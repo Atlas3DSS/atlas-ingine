@@ -115,6 +115,7 @@ class ChatServer {
   const std::vector<model::KvCacheMode> supported_kv_cache_modes_;
   const int loop_passes_;
   const model::LoopCdMode loopcd_mode_;
+  const model::NgramDraftPolicy ngram_draft_policy_;
   const std::string backend_name_;
   const std::string device_arch_;
   const std::optional<std::string> content_sha256_;

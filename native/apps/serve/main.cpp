@@ -172,6 +172,11 @@ int main(int argc, char** argv) {
   int auto_scale_desktop_ctx = 2048, auto_scale_home_ctx = 8192, auto_scale_dc_ctx = 32768;
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
   int mtp_max_concurrency = ingine::model::kDefaultMtpMaxConcurrency;
+  std::string ngram_draft_mode = "off";
+  int ngram_draft_min_n = 3;
+  int ngram_draft_max_n = 5;
+  int ngram_draft_gamma = 4;
+  int ngram_draft_max_concurrency = 4;
   double spec_threshold = 0.8, fake_delay = 0.02, loopcd_omega = -1.0;
   // sampling defaults; negative: from generation_config.json
   double temperature = -1, top_p = -1;
@@ -249,6 +254,16 @@ int main(int argc, char** argv) {
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
   ap.flag("--dense-fp8", "FP8 E4M3 dense projections and head (row scales)", &dense_fp8);
   ap.flag("--spec", "speculative decoding (DSpark mtp.safetensors, or DFlash2 with --dflash2-dir)", &spec);
+  ap.option("--ngram-draft", "{off,auto,on}",
+            "model-agnostic lossless suffix n-gram drafter: off (default, 0-ULP bypass), auto (EWMA accept cooloff), on (forced)",
+            &ngram_draft_mode, {"off", "auto", "on"});
+  ap.option("--ngram-draft-min-n", "", "minimum suffix n-gram match order (default 3; 1..8)", &ngram_draft_min_n);
+  ap.option("--ngram-draft-max-n", "", "maximum suffix n-gram match order (default 5; 1..8)", &ngram_draft_max_n);
+  ap.option("--ngram-draft-gamma", "", "maximum speculative draft tokens per round (default 4; 1..8)",
+            &ngram_draft_gamma);
+  ap.option("--ngram-draft-max-concurrency", "",
+            "auto-mode active concurrency ceiling for n-gram drafting (default 4; >= 1)",
+            &ngram_draft_max_concurrency);
   ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors; implies --spec)",
             &dflash2_dir);
   ap.option("--draft-thermal-budget", "",
@@ -539,6 +554,18 @@ int main(int argc, char** argv) {
   }
   const auto parsed_loopcd_mode = ingine::model::parse_loopcd_mode(loopcd_mode);
   const auto parsed_attn_requant = ingine::model::parse_attn_requant_mode(attn_requant);
+  ingine::model::NgramDraftConfig ngram_draft_cfg;
+  try {
+    ngram_draft_cfg.policy = ingine::model::parse_ngram_draft_policy(ngram_draft_mode);
+    ngram_draft_cfg.min_n = ngram_draft_min_n;
+    ngram_draft_cfg.max_n = ngram_draft_max_n;
+    ngram_draft_cfg.gamma = ngram_draft_gamma;
+    ngram_draft_cfg.max_concurrency = ngram_draft_max_concurrency;
+    ngram_draft_cfg.validate();
+  } catch (const std::invalid_argument& e) {
+    std::cerr << "ingine-serve: error: " << e.what() << "\n";
+    return 2;
+  }
   if (expert_swaps < 0) {
     std::cerr << "ingine-serve: error: --expert-swaps must be >= 0\n";
     return 2;
@@ -812,8 +839,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || offload_vram_mb != 0 || enable_paged_experts) {
         throw std::invalid_argument("embedding_gemma2 has no MoE experts and does not support MoE offload/paged-experts options");
       }
-      if (spec) {
-        throw std::invalid_argument("embedding_gemma2 is an encoder-only model and does not support --spec");
+      if (spec || ngram_draft_cfg.enabled()) {
+        throw std::invalid_argument(
+            "embedding_gemma2 is an encoder-only model and does not support --spec / --ngram-draft");
       }
       if (kv_fp8 || kv_q4 || kv_paged || kv_vram_mb != 0) {
         throw std::invalid_argument("embedding_gemma2 is stateless (zero KV cache) and does not support KV cache flags");
@@ -864,8 +892,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || enable_paged_experts) {
         throw std::invalid_argument("deepseek-v41 does not support --expert-swaps/--enable-paged-experts");
       }
-      if (spec) {
-        throw std::invalid_argument("deepseek-v41 Phase 2 host/serve bridge does not support --spec");
+      if (spec && !ngram_draft_cfg.enabled()) {
+        throw std::invalid_argument(
+            "deepseek-v41 does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
       }
       if (max_batch > 16) {
         throw std::invalid_argument("deepseek-v41 supports --max-batch 1..16");
@@ -896,8 +925,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || enable_paged_experts) {
         throw std::invalid_argument("glm5-flash does not support --expert-swaps/--enable-paged-experts");
       }
-      if (spec) {
-        throw std::invalid_argument("glm5-flash Phase 2 host/serve bridge does not support --spec");
+      if (spec && !ngram_draft_cfg.enabled()) {
+        throw std::invalid_argument(
+            "glm5-flash does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
       }
       if (max_batch < 1 || max_batch > 32) {
         throw std::invalid_argument("glm5-flash requires --max-batch in [1, 32]");
@@ -967,8 +997,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || enable_paged_experts) {
         throw std::invalid_argument("qwen4exp manages MoE tiers automatically and does not use --expert-swaps/--enable-paged-experts");
       }
-      if (spec) {
-        throw std::invalid_argument("qwen4exp does not support --spec");
+      if (spec && !ngram_draft_cfg.enabled()) {
+        throw std::invalid_argument(
+            "qwen4exp does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
       }
       if (max_batch > 1) {
         throw std::invalid_argument("qwen4exp requires --max-batch 1");
@@ -1014,7 +1045,10 @@ int main(int argc, char** argv) {
           throw std::invalid_argument("qwen38-dense does not support --kv-cache-mode " + kv_cache_mode +
                                       " (only per_pass is supported)");
         }
-        if (spec) throw std::invalid_argument("qwen38-dense does not support --spec");
+        if (spec && !ngram_draft_cfg.enabled()) {
+          throw std::invalid_argument(
+              "qwen38-dense does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
+        }
         if (max_batch < 1 || max_batch > 32) throw std::invalid_argument("qwen38-dense requires --max-batch in [1, 32]");
         if (kv_fp8 || (kv_paged && kv_vram_mb <= 0)) {
           throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp8/--kv-paged options");
@@ -1053,7 +1087,8 @@ int main(int argc, char** argv) {
             ingine::engine::FakeGenerator::Responder{}, fake_delay, /*loop_passes=*/1,
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         qfake->set_model_family("qwen3_5");
-        qfake->set_supports_logit_masker(false);
+        qfake->set_supports_logit_masker(true);
+        qfake->set_ngram_draft_config(ngram_draft_cfg);
         qfake->set_supports_images(false);
         qfake->set_embedding_dim(5120);
         qfake->set_num_tap_layers(64);
@@ -1069,6 +1104,7 @@ int main(int argc, char** argv) {
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         dfake->set_model_family("deepseek_v4");
         dfake->set_supports_logit_masker(false);
+        dfake->set_ngram_draft_config(ngram_draft_cfg);
         dfake->set_supports_images(false);
         dfake->set_supports_audio(false);
         generator = std::move(dfake);
@@ -1083,6 +1119,7 @@ int main(int argc, char** argv) {
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         gfake->set_model_family("glm_flash");
         gfake->set_supports_logit_masker(false);
+        gfake->set_ngram_draft_config(ngram_draft_cfg);
         gfake->set_supports_images(false);
         gfake->set_supports_audio(false);
         if (fake_thermal) {
@@ -1096,7 +1133,8 @@ int main(int argc, char** argv) {
             ingine::engine::FakeGenerator::Responder{}, fake_delay, eff_passes,
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         q4fake->set_model_family("qwen4exp");
-        q4fake->set_supports_logit_masker(false);
+        q4fake->set_supports_logit_masker(true);
+        q4fake->set_ngram_draft_config(ngram_draft_cfg);
         q4fake->set_supports_images(false);
         q4fake->set_supports_audio(false);
         q4fake->set_embedding_dim(2560);
@@ -1169,6 +1207,7 @@ int main(int argc, char** argv) {
                                       ingine::model::kElasticKvDefaultMaxCtx);
         }
         ifake->set_loopcd_mode(parsed_loopcd_mode);
+        ifake->set_ngram_draft_config(ngram_draft_cfg);
         ifake->set_embedding_dim(2304);
         ifake->set_num_tap_layers(6 + loop_passes * 12 + 6);
         if (!platos_key.empty()) ifake->load_platos_key(platos_key, platos_key_metadata);
@@ -1210,6 +1249,7 @@ int main(int argc, char** argv) {
         throw std::invalid_argument("--mtp-max-concurrency must be >= 0");
       }
       options.spec = spec;
+      options.ngram_draft = ngram_draft_cfg;
       options.dflash2_dir = dflash2_dir;
       options.draft_thermal_budget = ap.given("--draft-thermal-budget") ? draft_thermal_budget : -1;
       options.draft_thermal_rope = ap.given("--draft-thermal-rope") ? draft_thermal_rope : std::string{};

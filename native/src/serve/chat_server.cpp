@@ -89,7 +89,38 @@ struct Exchange {
   std::optional<std::string> failure;
   std::optional<Clock::time_point> t_first;
   std::optional<model::GenerateStats> prefill_stats;
+  std::vector<model::TokenLogprob> collected_logprobs;
+  std::vector<model::TokenLogprob> pending_stream_logprobs;
 };
+
+Json token_bytes_json(const std::string& raw) {
+  Json arr = Json::array();
+  for (unsigned char c : raw) arr.push_back(static_cast<int>(c));
+  return arr;
+}
+
+Json logprobs_json(std::span<const model::TokenLogprob> lps, const text::Tokenizer& tok) {
+  Json content = Json::array();
+  for (const model::TokenLogprob& lp : lps) {
+    const std::int32_t id = lp.token_id;
+    const std::string raw = tok.token_bytes(id);
+    const std::string piece = tok.decode_lossy(std::span<const int32_t>(&id, 1));
+    Json top = Json::array();
+    for (const model::TopLogprobEntry& e : lp.top_logprobs) {
+      const std::int32_t tid = e.token_id;
+      const std::string eraw = tok.token_bytes(tid);
+      const std::string epiece = tok.decode_lossy(std::span<const int32_t>(&tid, 1));
+      top.push_back(Json{{"token", epiece},
+                         {"logprob", static_cast<double>(e.logprob)},
+                         {"bytes", token_bytes_json(eraw)}});
+    }
+    content.push_back(Json{{"token", piece},
+                           {"logprob", static_cast<double>(lp.logprob)},
+                           {"bytes", token_bytes_json(raw)},
+                           {"top_logprobs", std::move(top)}});
+  }
+  return Json{{"content", std::move(content)}, {"refusal", nullptr}};
+}
 
 // Drains the job's output into the parser until it reports a finish reason; `gone()` is polled every
 // kPollInterval and ends the exchange with ClientDisconnected. `emit` receives every batch's deltas.
@@ -104,11 +135,19 @@ void pump(Exchange& x, const std::function<bool()>& gone, const std::function<vo
     }
     if (batch.empty()) continue;
     std::vector<text::Delta> deltas;
-    for (int32_t tok : batch.tokens) {
+    for (std::size_t idx = 0; idx < batch.tokens.size(); ++idx) {
+      const int32_t tok = batch.tokens[idx];
       if (x.parser.finished()) continue;
       if (!x.t_first) x.t_first = Clock::now();
       std::vector<text::Delta> d = x.parser.feed(tok);
       deltas.insert(deltas.end(), std::make_move_iterator(d.begin()), std::make_move_iterator(d.end()));
+      if (x.req.sampling.logprobs && idx < batch.logprobs.size()) {
+        if (x.req.stream) {
+          x.pending_stream_logprobs.push_back(batch.logprobs[idx]);
+        } else {
+          x.collected_logprobs.push_back(std::move(batch.logprobs[idx]));
+        }
+      }
       if (x.parser.finished()) x.job->cancel();  // stop string / stop token: nothing more to generate
     }
     if (batch.failure) x.failure = std::move(batch.failure);
@@ -329,7 +368,8 @@ engine::QsaWidenJobConfig make_qsa_widen_job_config(const QsaWidenRequestConfig&
   return jcfg;
 }
 
-Json chunk(const Exchange& x, const std::string& model_id, Json delta, const std::optional<std::string>& finish) {
+Json chunk(const Exchange& x, const std::string& model_id, Json delta, const std::optional<std::string>& finish,
+           Json logprobs = nullptr) {
   Json c{{"id", x.job->id},
          {"object", "chat.completion.chunk"},
          {"created", x.created},
@@ -337,7 +377,7 @@ Json chunk(const Exchange& x, const std::string& model_id, Json delta, const std
          {"system_fingerprint", nullptr},
          {"choices", Json::array({Json{{"index", 0},
                                        {"delta", std::move(delta)},
-                                       {"logprobs", nullptr},
+                                       {"logprobs", std::move(logprobs)},
                                        {"finish_reason", finish ? Json(*finish) : Json()}}})}};
   if (x.req.include_usage) c["usage"] = nullptr;
   if (finish && x.req.sampling.persona) c["persona_metadata"] = persona_meta_json(*x.req.sampling.persona);
@@ -367,6 +407,7 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       supported_kv_cache_modes_(generator.supported_kv_cache_modes()),
       loop_passes_(generator.loop_passes()),
       loopcd_mode_(generator.loopcd_mode()),
+      ngram_draft_policy_(generator.ngram_draft_policy()),
       backend_name_(generator.backend_name()),
       device_arch_(generator.device_arch()),
       content_sha256_(generator.content_sha256()),
@@ -495,6 +536,7 @@ Json ChatServer::model_card() const {
             {"kv_cache_mode_mutable", false},
             {"loop_passes", loop_passes_},
             {"loopcd", model::to_string(loopcd_mode_)},
+            {"ngram_draft", model::to_string(ngram_draft_policy_)},
             {"supports_structured_output", supports_logit_masker_},
             {"supports_embeddings", supports_embeddings_},
             {"supports_qsa_widen", supports_qsa_widen_},
@@ -642,6 +684,7 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+    res.set_header("X-Ingine-Ngram-Draft", model::to_string(ngram_draft_policy_));
     Json health{{"status", "ok"},
                 {"model", model_id_},
                 {"model_family", model_family_},
@@ -656,6 +699,7 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                 {"kv_cache_mode_mutable", false},
                 {"loop_passes", loop_passes_},
                 {"loopcd", model::to_string(loopcd_mode_)},
+                {"ngram_draft", model::to_string(ngram_draft_policy_)},
                 {"supports_structured_output", supports_logit_masker_},
                 {"supports_embeddings", supports_embeddings_},
                 {"supports_qsa_widen", supports_qsa_widen_},
@@ -1101,6 +1145,14 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       }
       request = parse_request(parsed_body, fmt_, max_model_len_, sampling_defaults_, image_options_, req.body,
                               supports_logit_masker_);
+      if (!request.sampling.ngram_draft_policy.has_value() && req.has_header("X-Ingine-Ngram-Draft")) {
+        try {
+          request.sampling.ngram_draft_policy =
+              model::parse_ngram_draft_policy(req.get_header_value("X-Ingine-Ngram-Draft"));
+        } catch (const std::invalid_argument& e) {
+          throw BadRequest(e.what(), "X-Ingine-Ngram-Draft");
+        }
+      }
       if (request.sampling.logit_masker && !supports_logit_masker_) {
         throw BadRequest(
             "structured JSON response_format ('json_object'/'json_schema') is not supported by this model backend",
@@ -1213,7 +1265,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       send_error(res, 500, "client disconnected");
       return;
     }
-    x->prefill_stats = x->job->wait_prefill_stats();
+    x->prefill_stats = x->job->wait_final_stats();
     log_done(*x, kv_cache_mode_);
     if (x->failure) {
       send_error(res, 500, *x->failure);
@@ -1233,6 +1285,10 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       }
       message["tool_calls"] = std::move(calls);
     }
+    Json choice_logprobs = nullptr;
+    if (x->req.sampling.logprobs) {
+      choice_logprobs = logprobs_json(x->collected_logprobs, fmt_.tokenizer());
+    }
     Json resp{{"id", x->job->id},
               {"object", "chat.completion"},
               {"created", x->created},
@@ -1243,7 +1299,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
               {"system_fingerprint", nullptr},
               {"choices", Json::array({Json{{"index", 0},
                                             {"message", std::move(message)},
-                                            {"logprobs", nullptr},
+                                            {"logprobs", std::move(choice_logprobs)},
                                             {"finish_reason", result.finish_reason ? Json(*result.finish_reason)
                                                                                    : Json()}}})},
               {"usage", usage(*x)}};
@@ -1259,15 +1315,22 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       resp["first_step_logits_f32_b64"] = encode_embedding_base64(fl);
       resp["first_step_logits_sha256"] = persona::sha256_hex(fl.data(), fl.size() * sizeof(float));
     }
+    const model::NgramDraftPolicy eff_nd = x->req.sampling.ngram_draft_policy.value_or(ngram_draft_policy_);
     res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
     if (!kv_adm.warning.empty()) res.set_header("X-Ingine-Kv-Warning", kv_adm.warning);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+    res.set_header("X-Ingine-Ngram-Draft", model::to_string(eff_nd));
+    if (x->prefill_stats && x->prefill_stats->ngram_draft.queries > 0) {
+      res.set_header("X-Ingine-Ngram-Draft-Rounds", std::to_string(x->prefill_stats->ngram_draft.verify_rounds));
+      res.set_header("X-Ingine-Ngram-Draft-Accepted", std::to_string(x->prefill_stats->ngram_draft.accepted_tokens));
+    }
     send_json(res, 200, resp);
     return;
   }
 
+  const model::NgramDraftPolicy eff_nd_stream = x->req.sampling.ngram_draft_policy.value_or(ngram_draft_policy_);
   auto state = std::make_shared<StreamState>(std::move(x));
   res.set_header("Cache-Control", "no-cache");
   res.set_header("X-Ingine-Kv-Mode", kv_adm.kv_mode);
@@ -1275,6 +1338,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
   res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
   res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
   res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
+  res.set_header("X-Ingine-Ngram-Draft", model::to_string(eff_nd_stream));
   res.set_chunked_content_provider(
       "text/event-stream",
       [this, state](size_t, httplib::DataSink& sink) -> bool {
@@ -1288,8 +1352,14 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
           transport.write(sse(dump(chunk(x, model_id_, Json{{"role", "assistant"}, {"content", ""}}, std::nullopt))));
           pump(x, [&] { return transport.poll(); },
                [&](std::vector<text::Delta>& deltas) {
-                 for (const text::Delta& d : text::merge_deltas(deltas)) {
-                   transport.write(sse(dump(chunk(x, model_id_, delta_json(d), std::nullopt))));
+                 const auto merged = text::merge_deltas(deltas);
+                 for (std::size_t mi = 0; mi < merged.size(); ++mi) {
+                   Json lp_chunk = nullptr;
+                   if (mi == 0 && x.req.sampling.logprobs && !x.pending_stream_logprobs.empty()) {
+                     lp_chunk = logprobs_json(x.pending_stream_logprobs, fmt_.tokenizer());
+                     x.pending_stream_logprobs.clear();
+                   }
+                   transport.write(sse(dump(chunk(x, model_id_, delta_json(merged[mi]), std::nullopt, std::move(lp_chunk)))));
                  }
                  live_update(x.job->id, x.parser.num_tokens(), x.t_first.has_value());
                });
@@ -1298,13 +1368,19 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
           log_disconnected(x);
           return false;
         }
-        x.prefill_stats = x.job->wait_prefill_stats();
+        x.prefill_stats = x.job->wait_final_stats();
         log_done(x, kv_cache_mode_);
         try {
           if (x.failure) {
             transport.write(sse(dump(error_body(500, *x.failure))));
           } else {
-            transport.write(sse(dump(chunk(x, model_id_, Json::object(), x.parser.finish_reason()))));
+            Json final_lp = nullptr;
+            if (x.req.sampling.logprobs && !x.pending_stream_logprobs.empty()) {
+              final_lp = logprobs_json(x.pending_stream_logprobs, fmt_.tokenizer());
+              x.pending_stream_logprobs.clear();
+            }
+            transport.write(
+                sse(dump(chunk(x, model_id_, Json::object(), x.parser.finish_reason(), std::move(final_lp)))));
             if (x.req.include_usage) {
               transport.write(sse(dump(Json{{"id", x.job->id},
                                             {"object", "chat.completion.chunk"},
@@ -1912,7 +1988,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
       send_anthropic_error(res, 500, "client disconnected");
       return;
     }
-    x->prefill_stats = x->job->wait_prefill_stats();
+    x->prefill_stats = x->job->wait_final_stats();
     log_done(*x, kv_cache_mode_);
     if (x->failure) {
       send_anthropic_error(res, 500, *x->failure);
@@ -2054,7 +2130,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
           log_disconnected(x);
           return false;
         }
-        x.prefill_stats = x.job->wait_prefill_stats();
+        x.prefill_stats = x.job->wait_final_stats();
         log_done(x, kv_cache_mode_);
         try {
           close_block();

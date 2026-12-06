@@ -96,6 +96,7 @@ struct Qwen38DenseLoadOptions {
   int qsa_sink_tokens = ingine::kQsaDefaultSinkTokens;
   int qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
   std::string qsa_widen_schedule;
+  ingine::model::NgramDraftConfig ngram_draft;
 };
 
 struct Qwen38DenseLoadStats {
@@ -232,7 +233,8 @@ class Qwen38DenseBackend final : public ingine::model::ModelBackend {
   bool elastic_kv_enabled() const override;
   int dense_max_model_len() const override;
   ingine::model::ElasticKvAdmission check_kv_admission(int prompt_tokens, int max_new_tokens = 1) const override;
-  bool supports_logit_masker() const override { return false; }
+  bool supports_logit_masker() const override { return true; }
+  ingine::model::NgramDraftPolicy ngram_draft_policy() const override;
   std::vector<ingine::model::KvCacheMode> supported_kv_cache_modes() const override {
     return {ingine::model::KvCacheMode::PerPass};
   }

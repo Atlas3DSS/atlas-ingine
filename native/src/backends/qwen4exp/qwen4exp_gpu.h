@@ -118,6 +118,8 @@ struct Qwen4ExpGpuLoadOptions {
   // Multi-session conversation parking budgets (bytes; 0 = disabled).
   std::uint64_t park_vram_bytes = 0;
   std::uint64_t park_host_bytes = 0;
+  // Model-agnostic lossless O(1) suffix n-gram speculative drafting (default ForceOff = 0-ULP baseline).
+  ingine::model::NgramDraftConfig ngram_draft{};
   std::optional<ingine::model::CheckpointPinSpec> expected_pins;
 };
 
@@ -205,6 +207,8 @@ class Qwen4ExpGpuSession final : public ingine::model::BackendSession {
   void truncate(std::size_t new_token_count) override;
   std::size_t restorable_prefix_len(std::size_t max_prefix_len) const noexcept override;
   bool try_restore_prefix(std::size_t token_count) override;
+  // Captures a compact recurrent/conv snapshot (0 B KV copy) at committed_tokens().size() for O(1) truncate().
+  void save_recurrent_snapshot();
 
  private:
   friend class Qwen4ExpGpuBackend;
@@ -272,7 +276,8 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   std::string model_id() const override;
   std::string model_family() const override { return "qwen4exp"; }
   int max_model_len() const override;
-  bool supports_logit_masker() const override { return false; }
+  bool supports_logit_masker() const override { return true; }
+  ingine::model::NgramDraftPolicy ngram_draft_policy() const override;
   std::vector<ingine::model::KvCacheMode> supported_kv_cache_modes() const override {
     return {ingine::model::KvCacheMode::PerPass};
   }
@@ -387,7 +392,8 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
                                std::vector<std::vector<float>>* q_pre_rope_tap_out, std::size_t tap_row_offset,
                                bool use_slot_rope_pos_for_qsa,
                                const Qwen4ExpVisitTapCallback* on_visit_tap = nullptr, int stop_visit = -1,
-                               std::vector<float>* final_hidden_out = nullptr);
+                               std::vector<float>* final_hidden_out = nullptr,
+                               std::vector<float>* all_logits_out = nullptr);
   friend class Qwen4ExpGpuSession;
   struct Impl;
   std::unique_ptr<Impl> impl_;

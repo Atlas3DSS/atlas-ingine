@@ -565,6 +565,26 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
       clamp_int(std::max<int64_t>(0, num_int(body, "top_k", Bound{-1, "-1"}).value_or(defaults.top_k)));
   if (auto seed = num_int(body, "seed")) req.sampling.seed = static_cast<uint64_t>(*seed);
   if (req.sampling.top_p <= 0.0f) throw BadRequest("'top_p' must be in (0, 1]", "top_p");
+  if (auto it = body.find("logprobs"); it != body.end() && !it->is_null()) {
+    if (!it->is_boolean()) throw BadRequest("'logprobs' must be a boolean", "logprobs");
+    req.sampling.logprobs = it->get<bool>();
+  }
+  if (auto top_lp = num_int(body, "top_logprobs", Bound{0, "0"}, Bound{double(model::kMaxTopLogprobs), "20"})) {
+    if (!req.sampling.logprobs) {
+      throw BadRequest("'top_logprobs' requires 'logprobs' to be true", "top_logprobs");
+    }
+    req.sampling.top_logprobs = static_cast<int>(*top_lp);
+  }
+  if (auto it = body.find("ngram_draft"); it != body.end() && !it->is_null()) {
+    if (!it->is_string()) {
+      throw BadRequest("'ngram_draft' must be one of 'off', 'auto', 'on'", "ngram_draft");
+    }
+    try {
+      req.sampling.ngram_draft_policy = model::parse_ngram_draft_policy(it->get_ref<const std::string&>());
+    } catch (const std::invalid_argument& e) {
+      throw BadRequest(e.what(), "ngram_draft");
+    }
+  }
   // When no tools are declared, ban the model's tool-invoke control token if the chat format defines one.
   const bool has_tools = effective_tools.is_array() && !effective_tools.empty();
   if (!has_tools) {

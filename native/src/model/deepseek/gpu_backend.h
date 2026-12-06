@@ -190,6 +190,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   int dense_max_model_len() const override;
   ingine::model::ElasticKvAdmission check_kv_admission(int prompt_tokens, int max_new_tokens = 1) const override;
   bool supports_images() const override { return capabilities_.supports_images; }
+  ingine::model::NgramDraftPolicy ngram_draft_policy() const override { return options_.ngram_draft.policy; }
   std::string offload_summary() const override;
 
   // Multi-slot continuous batching + chunked-prefill SRPT scheduler interface.

@@ -3,7 +3,9 @@
 #pragma once
 
 #include "ingine/elastic_kv_policy.h"
+#include "ingine/logprobs.h"
 #include "ingine/ngram_backend.h"
+#include "ingine/ngram_drafter.h"
 #include "ingine/persona.h"
 #include "ingine/platos_key.h"
 #include "ingine/prefix_cache.h"
@@ -128,6 +130,13 @@ struct Sampling {
   std::shared_ptr<TokenMasker> logit_masker;
   // Opt-in first-step FP32 logits capture in GenerateStats::first_step_logits (default false => zero overhead).
   bool capture_first_logits = false;
+  // Opt-in OpenAI-compatible token logprobs (default false => zero overhead).
+  bool logprobs = false;
+  int top_logprobs = 0;  // 0..20 when logprobs == true
+  // Per-token logprob sink attached by Scheduler when logprobs == true (empty => zero overhead).
+  std::function<void(TokenLogprob)> on_logprob;
+  // Optional per-request lossless suffix n-gram speculative drafting override (nullopt => server default).
+  std::optional<NgramDraftPolicy> ngram_draft_policy;
   // Optional channel-scoped stop-token filter (suppresses non-EOS turn stops inside <think>...</think>).
   StopChannelConfig stop_channel{};
 };
@@ -237,6 +246,8 @@ struct GenerateStats {
   std::uint64_t elastic_spill_rehydrated_pages = 0;
   // Populated only when Sampling::capture_first_logits is true (empty by default).
   std::vector<float> first_step_logits;
+  // Model-agnostic lossless suffix n-gram speculative drafting telemetry (all zero when disabled).
+  NgramDraftTelemetry ngram_draft{};
 };
 
 // Runtime status & counters for live Room-B PLE / DeepSeek Engram n-gram overlay patching (PLOVL01).
@@ -288,6 +299,9 @@ struct RuntimeOptions {
   // Auto-disable batched speculative/MTP decoding when live concurrency exceeds this threshold.
   // Default 3; 0 disables the cutoff (legacy always-on behavior).
   int mtp_max_concurrency = 3;
+  // Model-agnostic lossless O(1) suffix n-gram speculative drafting (works on any generative backend).
+  // Default ForceOff preserves 0-ULP baseline behavior unless --ngram-draft auto|on is passed.
+  NgramDraftConfig ngram_draft{};
   // Conversation parking: device memory (MiB) for the checkpoints of conversations displaced by another
   // one, least recently used evicted, all released when a device allocation fails; 0 disables; negative:
   // min(3072, free memory after start-up - 4096), at least 0.
@@ -600,6 +614,7 @@ class Generator {
   virtual std::vector<KvCacheMode> supported_kv_cache_modes() const { return {kv_cache_mode()}; }
   virtual int loop_passes() const { return 3; }
   virtual LoopCdMode loopcd_mode() const { return LoopCdMode::Off; }
+  virtual NgramDraftPolicy ngram_draft_policy() const { return NgramDraftPolicy::ForceOff; }
   virtual AttnRequantMode attn_requant_mode() const { return AttnRequantMode::Off; }
   virtual std::string backend_name() const { return {}; }
   virtual std::string device_arch() const { return {}; }

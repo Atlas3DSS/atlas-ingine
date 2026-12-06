@@ -634,58 +634,103 @@ struct StageCtx {
   ~StageCtx() { destroy(); }
 };
 
-std::int32_t sample_logits_cpu(std::span<float> logits, const Sampling& sampling, std::mt19937_64& rng) {
-  for (std::int32_t ban : sampling.banned_tokens) {
-    if (ban >= 0 && static_cast<std::size_t>(ban) < logits.size()) {
-      logits[static_cast<std::size_t>(ban)] = -std::numeric_limits<float>::infinity();
-    }
-  }
-  if (sampling.temperature <= 0.0f || sampling.top_k == 1) {
-    return static_cast<std::int32_t>(
-        std::distance(logits.begin(), std::max_element(logits.begin(), logits.end())));
-  }
+std::int32_t sample_logits_cpu(std::span<const float> logits, const Sampling& sampling, std::mt19937_64& rng,
+                               std::int32_t forced_override = -1) {
+  const int V = static_cast<int>(logits.size());
+  if (V <= 0) throw std::invalid_argument("Qwen4ExpGpuBackend: empty logits");
 
-  const float inv_t = 1.0f / sampling.temperature;
-  std::vector<int> idx(logits.size());
-  std::iota(idx.begin(), idx.end(), 0);
-  const std::size_t k = (sampling.top_k > 0 && static_cast<std::size_t>(sampling.top_k) < idx.size())
-                            ? static_cast<std::size_t>(sampling.top_k)
-                            : idx.size();
-  if (k < idx.size()) {
-    std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(k), idx.end(),
-                      [&](int a, int b) { return logits[a] > logits[b]; });
-    idx.resize(k);
-  } else {
-    std::sort(idx.begin(), idx.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+  std::vector<std::uint32_t> mask_words;
+  bool use_mask = false;
+  int mask_vocab = 0;
+  if (sampling.logit_masker && sampling.logit_masker->is_active()) {
+    mask_vocab = std::min(V, sampling.logit_masker->vocab_size());
+    mask_words.assign(sampling.logit_masker->mask_words(), 0u);
+    use_mask = sampling.logit_masker->fill_mask(mask_words.data(), mask_words.size());
   }
+  const std::uint32_t* mask_ptr = use_mask ? mask_words.data() : nullptr;
 
-  const float max_l = logits[static_cast<std::size_t>(idx[0])];
-  std::vector<double> probs(idx.size());
-  double sum = 0.0;
-  for (std::size_t i = 0; i < idx.size(); ++i) {
-    probs[i] = std::exp(static_cast<double>((logits[static_cast<std::size_t>(idx[i])] - max_l) * inv_t));
-    sum += probs[i];
-  }
-  double cum = 0.0;
-  std::size_t keep = idx.size();
-  if (sampling.top_p > 0.0f && sampling.top_p < 1.0f) {
-    for (std::size_t i = 0; i < probs.size(); ++i) {
-      cum += probs[i] / sum;
-      if (cum >= sampling.top_p) {
-        keep = i + 1;
-        break;
+  auto is_masked = [&](int id) noexcept -> bool {
+    return ingine::model::detail::is_token_banned_or_masked(id, sampling.banned_tokens, mask_ptr, mask_vocab);
+  };
+
+  std::int32_t chosen = forced_override;
+  if (chosen < 0) {
+    if (sampling.temperature <= 0.0f || sampling.top_k == 1) {
+      int best_id = -1;
+      float best_v = -std::numeric_limits<float>::infinity();
+      for (int i = 0; i < V; ++i) {
+        if (is_masked(i)) continue;
+        const float lv = logits[static_cast<std::size_t>(i)];
+        if (!std::isfinite(lv)) throw std::runtime_error("Qwen4ExpGpuBackend: non-finite logit");
+        if (best_id < 0 || lv > best_v) {
+          best_id = i;
+          best_v = lv;
+        }
+      }
+      if (best_id < 0) throw std::invalid_argument("Qwen4ExpGpuBackend: all vocabulary tokens banned or masked");
+      chosen = static_cast<std::int32_t>(best_id);
+    } else {
+      const float inv_t = 1.0f / sampling.temperature;
+      std::vector<std::pair<float, int>> cands;
+      cands.reserve(static_cast<std::size_t>(V));
+      for (int i = 0; i < V; ++i) {
+        if (is_masked(i)) continue;
+        const float lv = logits[static_cast<std::size_t>(i)];
+        if (!std::isfinite(lv)) throw std::runtime_error("Qwen4ExpGpuBackend: non-finite logit");
+        cands.emplace_back(lv * inv_t, i);
+      }
+      if (cands.empty()) throw std::invalid_argument("Qwen4ExpGpuBackend: all vocabulary tokens banned or masked");
+      const std::size_t k = (sampling.top_k > 0 && static_cast<std::size_t>(sampling.top_k) < cands.size())
+                                ? static_cast<std::size_t>(sampling.top_k)
+                                : cands.size();
+      auto cmp = [](const auto& a, const auto& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+      };
+      if (k < cands.size()) {
+        std::partial_sort(cands.begin(), cands.begin() + static_cast<std::ptrdiff_t>(k), cands.end(), cmp);
+        cands.resize(k);
+      } else {
+        std::sort(cands.begin(), cands.end(), cmp);
+      }
+
+      const double max_l = static_cast<double>(cands[0].first);
+      std::vector<double> probs(cands.size());
+      double sum = 0.0;
+      for (std::size_t i = 0; i < cands.size(); ++i) {
+        probs[i] = std::exp(static_cast<double>(cands[i].first) - max_l);
+        sum += probs[i];
+      }
+      double cum = 0.0;
+      std::size_t keep = cands.size();
+      if (sampling.top_p > 0.0f && sampling.top_p < 1.0f) {
+        for (std::size_t i = 0; i < probs.size(); ++i) {
+          cum += probs[i] / sum;
+          if (cum >= sampling.top_p) {
+            keep = i + 1;
+            break;
+          }
+        }
+      }
+      double keep_sum = 0.0;
+      for (std::size_t i = 0; i < keep; ++i) keep_sum += probs[i];
+      std::uniform_real_distribution<double> u(0.0, keep_sum);
+      double r = u(rng);
+      chosen = static_cast<std::int32_t>(cands[keep - 1].second);
+      for (std::size_t i = 0; i < keep; ++i) {
+        r -= probs[i];
+        if (r <= 0.0) {
+          chosen = static_cast<std::int32_t>(cands[i].second);
+          break;
+        }
       }
     }
   }
-  double keep_sum = 0.0;
-  for (std::size_t i = 0; i < keep; ++i) keep_sum += probs[i];
-  std::uniform_real_distribution<double> u(0.0, keep_sum);
-  double r = u(rng);
-  for (std::size_t i = 0; i < keep; ++i) {
-    r -= probs[i];
-    if (r <= 0.0) return static_cast<std::int32_t>(idx[i]);
+
+  if (sampling.logprobs && sampling.on_logprob) {
+    sampling.on_logprob(ingine::model::compute_token_logprob(
+        logits, chosen, sampling.top_logprobs, sampling.banned_tokens, mask_ptr, mask_vocab));
   }
-  return static_cast<std::int32_t>(idx[keep - 1]);
+  return chosen;
 }
 
 bool is_routed_moe_tensor_name(const std::string& tname) noexcept {
@@ -854,6 +899,22 @@ struct Qwen4ExpGpuSession::StateImpl {
   bool bypass_prefix_cache = false;
   std::size_t total_state_bytes = 0;
   std::vector<std::uint64_t> stage_state_bytes;
+
+  // Compact recurrent/conv snapshot (0 B KV duplication) enabling safe O(1) truncate() and
+  // zero-copy KV speculative verification rollback without requiring an external checkpoint.
+  struct RecurrentSnap {
+    bool valid = false;
+    std::size_t token_count = 0;
+    std::vector<std::int32_t> ple_token_history;
+    std::vector<std::int64_t> ple_conv_ring_pos;
+    std::vector<int> idx_k_pooled_valid_blocks;
+    std::vector<DevBuf> ple_conv;
+    std::vector<DevBuf> gdn_conv;
+    std::vector<DevBuf> gdn_rec;
+  };
+  static constexpr std::size_t kMaxRecurrentSnaps = 4;
+  std::vector<RecurrentSnap> recurrent_snaps;
+  RecurrentSnap verify_snap;
 
   // Phase 2b Thermal KV / DeepMetal v3 streaming slot tracking.
   bool thermal_active = false;
@@ -1206,6 +1267,9 @@ void Qwen4ExpGpuSession::reset() {
   state_->has_last_logits = false;
   state_->bypass_prefix_cache = false;
   state_->last_logits.clear();
+  state_->recurrent_snaps.clear();
+  state_->verify_snap.valid = false;
+  state_->verify_snap.token_count = 0;
   state_->thermal_active = false;
   state_->thermal_logical_len = 0;
   state_->thermal_active_len = 0;
@@ -1245,22 +1309,184 @@ std::span<const std::int32_t> Qwen4ExpGpuSession::committed_tokens() const noexc
 std::span<const std::uint8_t> Qwen4ExpGpuSession::committed_token_mask() const noexcept { return {}; }
 const BackendStateIdentity& Qwen4ExpGpuSession::identity() const noexcept { return state_->identity; }
 
+void Qwen4ExpGpuSession::save_recurrent_snapshot() {
+  if (state_->thermal_active) return;
+  auto& st = *state_;
+  const auto& c = owner_.config();
+  const std::size_t tc = st.committed_tokens.size();
+  // Replace existing snapshot at identical token_count, or evict oldest when ring is full.
+  StateImpl::RecurrentSnap* slot = nullptr;
+  for (auto& existing : st.recurrent_snaps) {
+    if (existing.valid && existing.token_count == tc) {
+      slot = &existing;
+      break;
+    }
+  }
+  if (slot == nullptr) {
+    if (st.recurrent_snaps.size() < StateImpl::kMaxRecurrentSnaps) {
+      st.recurrent_snaps.emplace_back();
+      slot = &st.recurrent_snaps.back();
+    } else {
+      st.recurrent_snaps.erase(st.recurrent_snaps.begin());
+      st.recurrent_snaps.emplace_back();
+      slot = &st.recurrent_snaps.back();
+    }
+  }
+  slot->valid = true;
+  slot->token_count = tc;
+  slot->ple_token_history = st.ple_token_history;
+  slot->ple_conv_ring_pos = st.ple_conv_ring_pos;
+  slot->idx_k_pooled_valid_blocks = st.idx_k_pooled_valid_blocks;
+  slot->ple_conv.resize(static_cast<std::size_t>(c.num_hidden_layers));
+  const std::size_t nv = owner_.impl_->visit_schedule.size();
+  slot->gdn_conv.resize(nv);
+  slot->gdn_rec.resize(nv);
+
+  ScopedCudaDevice dg(owner_.impl_->stages[0]->device_id);
+  for (int il = 0; il < c.num_hidden_layers; ++il) {
+    const std::size_t ilu = static_cast<std::size_t>(il);
+    const std::size_t nb = st.ple_conv_states[ilu].bytes;
+    if (nb == 0 || !st.ple_conv_states[ilu].p) continue;
+    auto& sctx = *owner_.impl_->stages[static_cast<std::size_t>(owner_.impl_->layer_stage[ilu])];
+    CUDA_CHECK(cudaSetDevice(sctx.device_id));
+    if (slot->ple_conv[ilu].bytes != nb) slot->ple_conv[ilu] = DevBuf(nb);
+    CUDA_CHECK(cudaMemcpyAsync(slot->ple_conv[ilu].p, st.ple_conv_states[ilu].p, nb, cudaMemcpyDeviceToDevice,
+                               sctx.stream));
+  }
+  for (const auto& vs : owner_.impl_->visit_schedule) {
+    if (!c.is_linear(vs.layer)) continue;
+    const std::size_t sv = static_cast<std::size_t>(vs.visit);
+    auto& sctx = *owner_.impl_->stages[static_cast<std::size_t>(owner_.impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+    CUDA_CHECK(cudaSetDevice(sctx.device_id));
+    auto copy_d2d = [&](const DevBuf& src, DevBuf& dst) {
+      if (src.bytes == 0 || !src.p) return;
+      if (dst.bytes != src.bytes) dst = DevBuf(src.bytes);
+      CUDA_CHECK(cudaMemcpyAsync(dst.p, src.p, src.bytes, cudaMemcpyDeviceToDevice, sctx.stream));
+    };
+    copy_d2d(st.gdn_conv_states[sv], slot->gdn_conv[sv]);
+    copy_d2d(st.gdn_recurrent_states[sv], slot->gdn_rec[sv]);
+  }
+  owner_.impl_->sync_all_stages();
+}
+
 void Qwen4ExpGpuSession::truncate(std::size_t new_token_count) {
+  auto& st = *state_;
+  const std::size_t cur_len = st.committed_tokens.size();
+  if (new_token_count > cur_len) {
+    throw std::out_of_range("Qwen4ExpGpuSession::truncate: new_token_count exceeds committed tokens");
+  }
+  if (st.thermal_active) {
+    throw std::logic_error("Qwen4ExpGpuSession::truncate: cannot truncate compacted Thermal KV session");
+  }
   if (new_token_count == 0) {
     reset();
     return;
   }
-  if (new_token_count == state_->committed_tokens.size()) return;
-  throw std::logic_error("Qwen4ExpGpuSession: arbitrary mid-sequence truncate not supported without checkpoint");
+  if (new_token_count == cur_len) return;
+
+  const auto& c = owner_.config();
+  auto restore_from_snap = [&](const StateImpl::RecurrentSnap& snap) {
+    st.committed_tokens.resize(snap.token_count);
+    st.ple_token_history = snap.ple_token_history;
+    st.ple_conv_ring_pos = snap.ple_conv_ring_pos;
+    st.idx_k_pooled_valid_blocks = snap.idx_k_pooled_valid_blocks;
+    st.has_last_logits = false;
+    st.last_logits.clear();
+
+    ScopedCudaDevice dg(owner_.impl_->stages[0]->device_id);
+    for (int il = 0; il < c.num_hidden_layers; ++il) {
+      const std::size_t ilu = static_cast<std::size_t>(il);
+      if (ilu >= snap.ple_conv.size() || snap.ple_conv[ilu].bytes == 0 || !snap.ple_conv[ilu].p) continue;
+      auto& sctx = *owner_.impl_->stages[static_cast<std::size_t>(owner_.impl_->layer_stage[ilu])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      CUDA_CHECK(cudaMemcpyAsync(st.ple_conv_states[ilu].p, snap.ple_conv[ilu].p, snap.ple_conv[ilu].bytes,
+                                 cudaMemcpyDeviceToDevice, sctx.stream));
+    }
+    for (const auto& vs : owner_.impl_->visit_schedule) {
+      if (!c.is_linear(vs.layer)) continue;
+      const std::size_t sv = static_cast<std::size_t>(vs.visit);
+      auto& sctx = *owner_.impl_->stages[static_cast<std::size_t>(owner_.impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+      CUDA_CHECK(cudaSetDevice(sctx.device_id));
+      if (sv < snap.gdn_conv.size() && snap.gdn_conv[sv].bytes > 0 && snap.gdn_conv[sv].p) {
+        CUDA_CHECK(cudaMemcpyAsync(st.gdn_conv_states[sv].p, snap.gdn_conv[sv].p, snap.gdn_conv[sv].bytes,
+                                   cudaMemcpyDeviceToDevice, sctx.stream));
+      }
+      if (sv < snap.gdn_rec.size() && snap.gdn_rec[sv].bytes > 0 && snap.gdn_rec[sv].p) {
+        CUDA_CHECK(cudaMemcpyAsync(st.gdn_recurrent_states[sv].p, snap.gdn_rec[sv].p, snap.gdn_rec[sv].bytes,
+                                   cudaMemcpyDeviceToDevice, sctx.stream));
+      }
+    }
+    owner_.impl_->sync_all_stages();
+  };
+
+  auto prune_above = [&](std::size_t keep_len) {
+    st.recurrent_snaps.erase(
+        std::remove_if(st.recurrent_snaps.begin(), st.recurrent_snaps.end(),
+                       [keep_len](const StateImpl::RecurrentSnap& s) { return !s.valid || s.token_count > keep_len; }),
+        st.recurrent_snaps.end());
+    if (st.verify_snap.valid && st.verify_snap.token_count > keep_len) {
+      st.verify_snap.valid = false;
+    }
+  };
+
+  // Path 1: Zero-copy KV + O(1) compact recurrent snapshot hit (exact match at new_token_count).
+  if (st.verify_snap.valid && st.verify_snap.token_count == new_token_count) {
+    restore_from_snap(st.verify_snap);
+    prune_above(new_token_count);
+    return;
+  }
+  const StateImpl::RecurrentSnap* best_snap = nullptr;
+  for (const auto& snap : st.recurrent_snaps) {
+    if (snap.valid && snap.token_count <= new_token_count) {
+      if (best_snap == nullptr || snap.token_count > best_snap->token_count) {
+        best_snap = &snap;
+      }
+    }
+  }
+  if (st.verify_snap.valid && st.verify_snap.token_count <= new_token_count) {
+    if (best_snap == nullptr || st.verify_snap.token_count > best_snap->token_count) {
+      best_snap = &st.verify_snap;
+    }
+  }
+  if (best_snap != nullptr && best_snap->token_count == new_token_count) {
+    restore_from_snap(*best_snap);
+    prune_above(new_token_count);
+    return;
+  }
+
+  // Path 2: Nearest earlier compact snapshot -> zero-copy KV for [0..snap_len), replay only tail delta.
+  if (best_snap != nullptr && best_snap->token_count > 0 && best_snap->token_count < new_token_count) {
+    const std::size_t snap_len = best_snap->token_count;
+    std::vector<std::int32_t> tail(st.committed_tokens.begin() + static_cast<std::ptrdiff_t>(snap_len),
+                                   st.committed_tokens.begin() + static_cast<std::ptrdiff_t>(new_token_count));
+    restore_from_snap(*best_snap);
+    prune_above(snap_len);
+    owner_.forward_chunk_gpu(*this, tail, /*compute_last_logits=*/false, nullptr);
+    return;
+  }
+
+  // Path 3: Safe checkpoint-free fallback -> preserve identity and replay exact prefix [0..new_token_count).
+  std::vector<std::int32_t> prefix(st.committed_tokens.begin(),
+                                   st.committed_tokens.begin() + static_cast<std::ptrdiff_t>(new_token_count));
+  const BackendStateIdentity saved_id = st.identity;
+  const bool saved_bypass = st.bypass_prefix_cache;
+  reset();
+  st.identity = saved_id;
+  st.bypass_prefix_cache = saved_bypass;
+  owner_.forward_chunk_gpu(*this, prefix, /*compute_last_logits=*/false, nullptr);
 }
 
 std::size_t Qwen4ExpGpuSession::restorable_prefix_len(std::size_t max_prefix_len) const noexcept {
+  if (state_->thermal_active) return 0;
   const std::size_t tip = state_->committed_tokens.size();
-  return (tip > 0 && max_prefix_len >= tip) ? tip : 0;
+  return (tip > 0 && max_prefix_len > 0) ? std::min(tip, max_prefix_len) : 0;
 }
 
 bool Qwen4ExpGpuSession::try_restore_prefix(std::size_t token_count) {
-  return token_count > 0 && token_count == state_->committed_tokens.size();
+  if (state_->thermal_active || token_count == 0 || token_count > state_->committed_tokens.size()) return false;
+  if (token_count == state_->committed_tokens.size()) return true;
+  truncate(token_count);
+  return state_->committed_tokens.size() == token_count;
 }
 
 Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
@@ -2026,6 +2252,7 @@ Qwen4ExpGpuBackend::Qwen4ExpGpuBackend(const Qwen4ExpGpuLoadOptions& options) {
   profile_.capabilities.supports_images = false;
   profile_.capabilities.supports_continuous_batching = false;
   profile_.capabilities.supports_speculation = false;
+  profile_.capabilities.supports_ngram_draft = true;
   profile_.capabilities.supports_persona_hooks = false;
   profile_.capabilities.supports_tiered_residency = true;
   profile_.capabilities.supports_logit_capture = true;
@@ -2609,6 +2836,7 @@ Qwen4ExpExpertCacheStats Qwen4ExpGpuBackend::expert_cache_stats() const noexcept
 }
 std::string Qwen4ExpGpuBackend::model_id() const { return profile_.model_id; }
 int Qwen4ExpGpuBackend::max_model_len() const { return impl_->opts.max_ctx; }
+ingine::model::NgramDraftPolicy Qwen4ExpGpuBackend::ngram_draft_policy() const { return impl_->opts.ngram_draft.policy; }
 PrefixCacheStats Qwen4ExpGpuBackend::cache_stats() const {
   std::lock_guard lock(impl_->mu);
   return impl_->cache_stats;
@@ -2703,7 +2931,7 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
     bool update_committed_tokens, bool compute_last_logits, std::vector<float>* last_logits_out,
     const std::vector<int>* full_visit_to_store_idx, std::vector<std::vector<float>>* q_pre_rope_tap_out,
     std::size_t tap_row_offset, bool use_slot_rope_pos_for_qsa, const Qwen4ExpVisitTapCallback* on_visit_tap,
-    int stop_visit, std::vector<float>* final_hidden_out) {
+    int stop_visit, std::vector<float>* final_hidden_out, std::vector<float>* all_logits_out) {
   const int m = static_cast<int>(token_ids.size());
   if (m <= 0) {
     if (last_logits_out) last_logits_out->clear();
@@ -3692,7 +3920,28 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
     st.committed_tokens.insert(st.committed_tokens.end(), token_ids.begin(), token_ids.end());
   }
 
-  if (compute_last_logits) {
+  if (all_logits_out != nullptr) {
+    if (cur_stage != n_stages - 1) handoff_to_stage(n_stages - 1);
+    const std::size_t vocab = static_cast<std::size_t>(c.vocab_size);
+    all_logits_out->resize(static_cast<std::size_t>(m) * vocab);
+    for (int row = 0; row < m; ++row) {
+      const float* row_res = res_in + static_cast<std::size_t>(row) * hc_dim;
+      run_hc_mix(row_res, impl_->output_hc_norm, impl_->output_hc_down, impl_->output_hc_up, nullptr, 1);
+      run_linear(impl_->output_weight, sctx->d_cur.f32(), sctx->d_logits.f32(), 1);
+      CUDA_CHECK(
+          cudaMemcpyAsync(impl_->h_logits_pinned, sctx->d_logits.p, vocab * sizeof(float), cudaMemcpyDeviceToHost, s));
+      CUDA_CHECK(cudaStreamSynchronize(s));
+      std::memcpy(all_logits_out->data() + static_cast<std::size_t>(row) * vocab, impl_->h_logits_pinned,
+                  vocab * sizeof(float));
+    }
+    if (update_committed_tokens) {
+      st.last_logits.assign(all_logits_out->end() - static_cast<std::ptrdiff_t>(vocab), all_logits_out->end());
+      st.has_last_logits = true;
+      if (last_logits_out) *last_logits_out = st.last_logits;
+    } else if (last_logits_out) {
+      last_logits_out->assign(all_logits_out->end() - static_cast<std::ptrdiff_t>(vocab), all_logits_out->end());
+    }
+  } else if (compute_last_logits) {
     if (cur_stage != n_stages - 1) handoff_to_stage(n_stages - 1);
     const float* last_res = res_in + static_cast<std::size_t>(m - 1) * hc_dim;
     run_hc_mix(last_res, impl_->output_hc_norm, impl_->output_hc_down, impl_->output_hc_up, nullptr, 1);
@@ -5408,15 +5657,171 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
   stop_tracker.prime(ids);
   const auto td0 = std::chrono::steady_clock::now();
   const int limit = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));
-  for (int step = 0; step < limit; ++step) {
-    const std::int32_t next_tok =
-        sampling.forced.empty() ? sample_logits_cpu(logits, sampling, rng) : sampling.forced[static_cast<std::size_t>(step)];
-    ++stats.generated_tokens;
-    const std::int32_t emit[1] = {next_tok};
-    const bool keep_going = on_tokens(std::span<const std::int32_t>(emit, 1));
-    const bool is_stop = stop_tracker.should_stop(next_tok, stop_ids);
-    if (!keep_going || is_stop || step + 1 == limit) break;
-    logits = forward_token_logits_gpu(sess, next_tok, /*compute_logits=*/true);
+
+  ingine::model::NgramDraftConfig nd_cfg = impl_->opts.ngram_draft;
+  if (sampling.ngram_draft_policy.has_value()) {
+    nd_cfg.policy = *sampling.ngram_draft_policy;
+  }
+  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.logit_masker && !st.thermal_active &&
+                               impl_->opts.prefill_chunk >= (1 + ingine::model::kNgramDraftMaxGamma);
+  ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{});
+  if (use_ngram_draft) {
+    drafter.prime(ids);
+    sess.save_recurrent_snapshot();
+  }
+
+  auto save_verify_snap = [&]() {
+    auto& vsnap = st.verify_snap;
+    const auto& cfg_r = config();
+    vsnap.valid = true;
+    vsnap.token_count = st.committed_tokens.size();
+    vsnap.ple_token_history = st.ple_token_history;
+    vsnap.ple_conv_ring_pos = st.ple_conv_ring_pos;
+    vsnap.idx_k_pooled_valid_blocks = st.idx_k_pooled_valid_blocks;
+    vsnap.ple_conv.resize(static_cast<std::size_t>(cfg_r.num_hidden_layers));
+    const std::size_t nv = impl_->visit_schedule.size();
+    vsnap.gdn_conv.resize(nv);
+    vsnap.gdn_rec.resize(nv);
+    ScopedCudaDevice dg(impl_->stages[0]->device_id);
+    for (int il = 0; il < cfg_r.num_hidden_layers; ++il) {
+      const std::size_t ilu = static_cast<std::size_t>(il);
+      const std::size_t nb = st.ple_conv_states[ilu].bytes;
+      if (nb == 0 || !st.ple_conv_states[ilu].p) continue;
+      auto& sctx_l = *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[ilu])];
+      CUDA_CHECK(cudaSetDevice(sctx_l.device_id));
+      if (vsnap.ple_conv[ilu].bytes != nb) vsnap.ple_conv[ilu] = DevBuf(nb);
+      CUDA_CHECK(cudaMemcpyAsync(vsnap.ple_conv[ilu].p, st.ple_conv_states[ilu].p, nb, cudaMemcpyDeviceToDevice,
+                                 sctx_l.stream));
+    }
+    for (const auto& vs : impl_->visit_schedule) {
+      if (!cfg_r.is_linear(vs.layer)) continue;
+      const std::size_t sv = static_cast<std::size_t>(vs.visit);
+      auto& sctx_l =
+          *impl_->stages[static_cast<std::size_t>(impl_->layer_stage[static_cast<std::size_t>(vs.layer)])];
+      CUDA_CHECK(cudaSetDevice(sctx_l.device_id));
+      auto copy_d2d = [&](const DevBuf& src, DevBuf& dst) {
+        if (src.bytes == 0 || !src.p) return;
+        if (dst.bytes != src.bytes) dst = DevBuf(src.bytes);
+        CUDA_CHECK(cudaMemcpyAsync(dst.p, src.p, src.bytes, cudaMemcpyDeviceToDevice, sctx_l.stream));
+      };
+      copy_d2d(st.gdn_conv_states[sv], vsnap.gdn_conv[sv]);
+      copy_d2d(st.gdn_recurrent_states[sv], vsnap.gdn_rec[sv]);
+    }
+    impl_->sync_all_stages();
+  };
+
+  std::array<std::int32_t, ingine::model::kNgramDraftMaxGamma> draft_buf{};
+  std::vector<std::int32_t> verify_in;
+  std::vector<float> verify_logits;
+
+  int step = 0;
+  bool have_anchor = false;
+  std::int32_t anchor_tok = 0;
+
+  while (step < limit) {
+    if (!have_anchor) {
+      const std::int32_t forced_t =
+          sampling.forced.empty() ? -1 : sampling.forced[static_cast<std::size_t>(step)];
+      anchor_tok = sample_logits_cpu(logits, sampling, rng, forced_t);
+      if (sampling.logit_masker) sampling.logit_masker->advance(anchor_tok);
+      ++step;
+      stats.generated_tokens = step;
+      const std::int32_t emit[1] = {anchor_tok};
+      const bool keep_going = on_tokens(std::span<const std::int32_t>(emit, 1));
+      const bool is_stop = stop_tracker.should_stop(anchor_tok, stop_ids);
+      if (!keep_going || is_stop || step >= limit) break;
+      if (use_ngram_draft) drafter.append(anchor_tok);
+      have_anchor = true;
+    }
+
+    const int remaining = limit - step;
+    const int ctx_room = impl_->opts.max_ctx - static_cast<int>(st.committed_tokens.size());
+    int k = 0;
+    if (use_ngram_draft && remaining >= 2 && ctx_room >= 2) {
+      const int max_k = std::min({remaining - 1, ctx_room - 1, ingine::model::kNgramDraftMaxGamma});
+      k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
+    }
+
+    if (k <= 0) {
+      // Zero-throwaway miss bypass: standard 1-token decode with zero snapshots or rollbacks.
+      logits = forward_token_logits_gpu(sess, anchor_tok, /*compute_logits=*/true);
+      have_anchor = false;
+      continue;
+    }
+
+    // Lossless W = 1 + k zero-copy KV verification with compact recurrent snapshot rollback.
+    const std::size_t pos_before = st.committed_tokens.size();
+    save_verify_snap();
+    verify_in.resize(static_cast<std::size_t>(1 + k));
+    verify_in[0] = anchor_tok;
+    for (int j = 0; j < k; ++j) verify_in[static_cast<std::size_t>(1 + j)] = draft_buf[static_cast<std::size_t>(j)];
+    forward_chunk_step_impl(sess, verify_in, static_cast<int>(pos_before), -1, /*update_committed_tokens=*/true,
+                            /*compute_last_logits=*/false, nullptr, nullptr, nullptr, 0, false, nullptr, -1, nullptr,
+                            &verify_logits);
+
+    ingine::model::NgramVerifySampling vsamp;
+    vsamp.temperature = sampling.temperature;
+    vsamp.top_p = sampling.top_p;
+    vsamp.top_k = sampling.top_k;
+    vsamp.banned_tokens = sampling.banned_tokens;
+    vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+    vsamp.top_logprobs = sampling.top_logprobs;
+    if (!sampling.forced.empty() && static_cast<std::size_t>(step) < sampling.forced.size()) {
+      vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(step));
+    }
+
+    const ingine::model::NgramVerifyResult vres = ingine::model::verify_ngram_drafts(
+        std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)), verify_logits,
+        config().vocab_size, vsamp, rng);
+
+    drafter.record_verification(k, vres.accepted);
+    stats.spec_rounds += 1;
+    stats.spec_accepted += vres.accepted;
+
+    std::array<std::int32_t, ingine::model::kNgramDraftMaxGamma + 1> emit_buf{};
+    int take = 0;
+    bool stopped = false;
+    for (int j = 0; j < vres.count && step < limit; ++j) {
+      const std::int32_t tok = vres.emitted[static_cast<std::size_t>(j)];
+      if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
+      emit_buf[static_cast<std::size_t>(take++)] = tok;
+      ++step;
+      if (stop_tracker.should_stop(tok, stop_ids)) {
+        stopped = true;
+        break;
+      }
+    }
+    stats.generated_tokens = step;
+    const bool keep_going =
+        (take > 0) ? on_tokens(std::span<const std::int32_t>(emit_buf.data(), static_cast<std::size_t>(take))) : true;
+    if (!keep_going || stopped || step >= limit) {
+      if (!vres.all_accepted || take < vres.count) {
+        sess.truncate(pos_before);
+      }
+      break;
+    }
+
+    for (int j = 0; j < take; ++j) drafter.append(emit_buf[static_cast<std::size_t>(j)]);
+
+    if (vres.all_accepted) {
+      // Zero rollback: state already sits at pos_before + k + 1 after [anchor, d_1..d_k]; bonus is next anchor.
+      anchor_tok = emit_buf[static_cast<std::size_t>(take - 1)];
+      have_anchor = true;
+    } else {
+      // Partial accept: zero-copy KV restore to pos_before, then commit [anchor, d_1..d_a, correction] in one chunk.
+      sess.truncate(pos_before);
+      verify_in.resize(static_cast<std::size_t>(1 + vres.accepted + 1));
+      verify_in[0] = anchor_tok;
+      for (int j = 0; j < vres.accepted; ++j) {
+        verify_in[static_cast<std::size_t>(1 + j)] = draft_buf[static_cast<std::size_t>(j)];
+      }
+      verify_in[static_cast<std::size_t>(1 + vres.accepted)] = emit_buf[static_cast<std::size_t>(take - 1)];
+      forward_chunk_gpu(sess, verify_in, /*compute_last_logits=*/true, &logits);
+      have_anchor = false;
+    }
+  }
+  if (use_ngram_draft) {
+    stats.ngram_draft = drafter.telemetry();
   }
   stats.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
   return stats;
@@ -5656,8 +6061,10 @@ ingine::QsaWidenAuditTrace Qwen4ExpGpuBackend::generate_with_qsa_widen(
     ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(prompt_ids);
     for (int i = 0; i < limit; ++i) {
-      const std::int32_t emit = sampling.forced.empty() ? sample_logits_cpu(logits, sampling, rng)
-                                                        : sampling.forced[static_cast<std::size_t>(i)];
+      const std::int32_t forced_t =
+          sampling.forced.empty() ? -1 : sampling.forced[static_cast<std::size_t>(i)];
+      const std::int32_t emit = sample_logits_cpu(logits, sampling, rng, forced_t);
+      if (sampling.logit_masker) sampling.logit_masker->advance(emit);
       generated.push_back(emit);
       const bool stopped = stop_tracker.should_stop(emit, stop_ids);
       if (i + 1 == limit || stopped) break;
@@ -5776,6 +6183,7 @@ void register_qwen4exp_cuda_backend() {
           if (!rt.qsa_widen_schedule.empty()) {
             opts.qsa_widen_schedule = rt.qsa_widen_schedule;
           }
+          opts.ngram_draft = rt.ngram_draft;
           return std::make_unique<Qwen4ExpGpuBackend>(opts);
         },
     });

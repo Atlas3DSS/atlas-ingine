@@ -81,6 +81,12 @@ std::optional<model::GenerateStats> Job::wait_prefill_stats() const {
   return prefill_stats_;
 }
 
+std::optional<model::GenerateStats> Job::wait_final_stats() const {
+  std::unique_lock lock(mutex_);
+  cv_.wait(lock, [&] { return finished_ || failure_.has_value(); });
+  return prefill_stats_;
+}
+
 std::optional<QsaWidenAuditTrace> Job::qsa_widen_trace() const {
   std::lock_guard lock(mutex_);
   return qsa_widen_trace_;
@@ -97,6 +103,11 @@ JobBatch Job::take(Clock::duration timeout) {
   JobBatch batch;
   batch.tokens.assign(tokens_.begin(), tokens_.end());
   tokens_.clear();
+  if (!logprobs_.empty()) {
+    batch.logprobs.reserve(logprobs_.size());
+    for (auto& lp : logprobs_) batch.logprobs.push_back(std::move(lp));
+    logprobs_.clear();
+  }
   // The failure and the end are reported once, after every token pushed before them.
   batch.failure = std::exchange(failure_, std::nullopt);
   batch.end = std::exchange(end_, false);
@@ -116,11 +127,12 @@ void Job::set_prefill_stats(model::GenerateStats stats) {
   cv_.notify_all();
 }
 
-void Job::push(const std::vector<int32_t>& tokens) {
+void Job::push(const std::vector<int32_t>& tokens, std::vector<model::TokenLogprob> logprobs) {
   if (tokens.empty()) return;
   {
     std::lock_guard lock(mutex_);
     tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+    for (auto& lp : logprobs) logprobs_.push_back(std::move(lp));
   }
   cv_.notify_all();
 }
@@ -306,11 +318,24 @@ void Scheduler::loop_batched() {
     int generated = 0;
     int max_new_tokens = 0;
     model::StopChannelTracker stop_tracker{};
+    std::shared_ptr<std::deque<model::TokenLogprob>> pending_lps;
   };
   struct PrefillEntry {
     std::shared_ptr<Job> job;
     int slot = -1;
     int max_new_tokens = 0;
+    std::shared_ptr<std::deque<model::TokenLogprob>> pending_lps;
+  };
+  auto drain_slot_lps = [](const std::shared_ptr<std::deque<model::TokenLogprob>>& q, std::size_t count) {
+    std::vector<model::TokenLogprob> out;
+    if (!q || q->empty() || count == 0) return out;
+    const std::size_t n_take = std::min(count, q->size());
+    out.reserve(n_take);
+    for (std::size_t k = 0; k < n_take; ++k) {
+      out.push_back(std::move(q->front()));
+      q->pop_front();
+    }
+    return out;
   };
   const bool chunked_prefill = generator_.supports_chunked_prefill();
   std::vector<SlotEntry> live;
@@ -478,8 +503,14 @@ void Scheduler::loop_batched() {
         }
         model::Prompt prompt{job->prompt_ids, job->images, job->root_prefix_tokens, job->cache_namespace,
                              job->bypass_prefix_cache, job->pre_think_prefix_tokens};
+        model::Sampling eff_sampling = job->sampling;
+        std::shared_ptr<std::deque<model::TokenLogprob>> pending_lps;
+        if (eff_sampling.logprobs) {
+          pending_lps = std::make_shared<std::deque<model::TokenLogprob>>();
+          eff_sampling.on_logprob = [q = pending_lps](model::TokenLogprob lp) { q->push_back(std::move(lp)); };
+        }
         if (chunked_prefill) {
-          const int slot = generator_.begin_slot_prefill(prompt, eff_max, job->sampling);
+          const int slot = generator_.begin_slot_prefill(prompt, eff_max, eff_sampling);
           if (slot < 0) {
             std::lock_guard lock(mutex_);
             auto it = std::find(active_.begin(), active_.end(), job);
@@ -492,12 +523,12 @@ void Scheduler::loop_batched() {
             break;
           }
           const int admitted_max = std::max(1, std::min(eff_max, generator_.slot_max_new_tokens(slot, eff_max)));
-          prefilling.push_back(PrefillEntry{std::move(job), slot, admitted_max});
+          prefilling.push_back(PrefillEntry{std::move(job), slot, admitted_max, std::move(pending_lps)});
           continue;
         }
         int32_t first_tok = 0;
         model::GenerateStats st;
-        const int slot = generator_.start_slot(prompt, eff_max, job->sampling, first_tok, st);
+        const int slot = generator_.start_slot(prompt, eff_max, eff_sampling, first_tok, st);
         if (slot < 0) {
           // Put back at front of queue; retry after next step frees resources.
           std::lock_guard lock(mutex_);
@@ -529,12 +560,13 @@ void Scheduler::loop_batched() {
         model::StopChannelTracker tracker(job->sampling.stop_channel.enabled() ? job->sampling.stop_channel
                                                                              : stop_channel_);
         tracker.prime(job->prompt_ids);
-        job->push({first_tok});
+        job->push({first_tok}, drain_slot_lps(pending_lps, 1));
         if (tracker.should_stop(first_tok, stop_list_) || admitted_max <= 1 || job->cancelled()) {
           job->finish();
           remove_active_job(job);
         } else {
-          live.push_back(SlotEntry{std::move(job), slot, first_tok, 1, admitted_max, tracker});
+          live.push_back(
+              SlotEntry{std::move(job), slot, first_tok, 1, admitted_max, tracker, std::move(pending_lps)});
           slot_guard.release();
         }
       } catch (const std::exception& e) {
@@ -593,13 +625,13 @@ void Scheduler::loop_batched() {
                                                   ? done_entry.job->sampling.stop_channel
                                                   : stop_channel_);
             tracker.prime(done_entry.job->prompt_ids);
-            done_entry.job->push({first_tok});
+            done_entry.job->push({first_tok}, drain_slot_lps(done_entry.pending_lps, 1));
             if (tracker.should_stop(first_tok, stop_list_) || done_entry.max_new_tokens <= 1 ||
                 done_entry.job->cancelled()) {
               retire_prefill(done_entry);
             } else {
               live.push_back(SlotEntry{std::move(done_entry.job), done_entry.slot, first_tok, 1,
-                                       done_entry.max_new_tokens, tracker});
+                                       done_entry.max_new_tokens, tracker, std::move(done_entry.pending_lps)});
               done_entry.slot = -1;
             }
           }
@@ -720,7 +752,9 @@ void Scheduler::loop_batched() {
             }
           }
           if (!emit_buf.empty()) {
-            e.job->push(emit_buf);
+            auto lps = drain_slot_lps(e.pending_lps, emit_buf.size());
+            if (e.pending_lps) e.pending_lps->clear();
+            e.job->push(emit_buf, std::move(lps));
             e.last_token = emit_buf.back();
           }
           if (done || emit_buf.empty() || e.job->cancelled()) {
@@ -730,7 +764,7 @@ void Scheduler::loop_batched() {
           }
         } else {
           const int32_t tok = next_tokens[i];
-          e.job->push({tok});
+          e.job->push({tok}, drain_slot_lps(e.pending_lps, 1));
           e.last_token = tok;
           ++e.generated;
           if (e.stop_tracker.should_stop(tok, stop_list_) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
@@ -749,7 +783,12 @@ void Scheduler::run(Job& job) {
   job.started();
   int n = 0;
   std::vector<int32_t> out;
-  model::StopChannelTracker stop_tracker(job.sampling.stop_channel.enabled() ? job.sampling.stop_channel
+  std::deque<model::TokenLogprob> pending_lps;
+  model::Sampling eff_sampling = job.sampling;
+  if (eff_sampling.logprobs) {
+    eff_sampling.on_logprob = [&](model::TokenLogprob lp) { pending_lps.push_back(std::move(lp)); };
+  }
+  model::StopChannelTracker stop_tracker(eff_sampling.stop_channel.enabled() ? eff_sampling.stop_channel
                                                                            : stop_channel_);
   stop_tracker.prime(job.prompt_ids);
   const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
@@ -767,7 +806,21 @@ void Scheduler::run(Job& job) {
         break;
       }
     }
-    job.push(out);
+    std::vector<model::TokenLogprob> out_lps;
+    if (eff_sampling.logprobs && !pending_lps.empty()) {
+      const std::size_t n_take = std::min(out.size(), pending_lps.size());
+      out_lps.reserve(n_take);
+      for (std::size_t k = 0; k < n_take; ++k) {
+        out_lps.push_back(std::move(pending_lps.front()));
+        pending_lps.pop_front();
+      }
+      // Drop any logprobs produced for un-emitted tail tokens in a cancelled/stopped multi-token batch.
+      if (out.size() < tokens.size()) {
+        const std::size_t drop = std::min(tokens.size() - out.size(), pending_lps.size());
+        for (std::size_t k = 0; k < drop; ++k) pending_lps.pop_front();
+      }
+    }
+    job.push(out, std::move(out_lps));
     return more;
   };
   try {
@@ -777,7 +830,7 @@ void Scheduler::run(Job& job) {
     if (job.qsa_widen.has_value()) {
       std::vector<int32_t> final_tokens;
       QsaWidenAuditTrace trace = generator_.generate_with_qsa_widen(
-          prompt, job.max_new_tokens, job.sampling, stop_list_, job.qsa_widen->is_verifiable,
+          prompt, job.max_new_tokens, eff_sampling, stop_list_, job.qsa_widen->is_verifiable,
           job.qsa_widen->detokenize_fn, job.qsa_widen->verifier_fn,
           job.qsa_widen->schedule_override ? &*job.qsa_widen->schedule_override : nullptr,
           &final_tokens, &st);
@@ -788,7 +841,7 @@ void Scheduler::run(Job& job) {
       }
     } else {
       const auto on_prefill = [&](const model::GenerateStats& pst) { job.set_prefill_stats(pst); };
-      st = generator_.generate(prompt, job.max_new_tokens, job.sampling, stop_list_, on_tokens, on_prefill);
+      st = generator_.generate(prompt, job.max_new_tokens, eff_sampling, stop_list_, on_tokens, on_prefill);
       job.set_prefill_stats(st);
     }
     // prefix reuse of the prompt: the path, the tokens reused and recomputed, restored bytes, prefill time

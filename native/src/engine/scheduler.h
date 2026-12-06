@@ -24,9 +24,10 @@ namespace ingine::engine {
 
 using Clock = std::chrono::steady_clock;
 
-// Output drained from a job: token ids in order, then a failure message and/or the end of generation.
+// Output drained from a job: token ids in order, optional aligned logprobs, then a failure message and/or end.
 struct JobBatch {
   std::vector<int32_t> tokens;
+  std::vector<model::TokenLogprob> logprobs;
   std::optional<std::string> failure;
   bool end = false;
   bool empty() const { return tokens.empty() && !failure && !end; }
@@ -68,6 +69,9 @@ class Job {
   // Returns prefill_stats() immediately if already published; otherwise waits until stats are published or the
   // job finishes/fails (synchronized compatibility path for legacy 5-arg generators on early stop-string cancel).
   std::optional<model::GenerateStats> wait_prefill_stats() const;
+  // Waits until the job finishes or fails and returns the final GenerateStats (including post-decode telemetry
+  // such as ngram_draft verify_rounds/accepted_tokens), preventing a race with early stop-token exit.
+  std::optional<model::GenerateStats> wait_final_stats() const;
 
   // Completed QSA widen-on-fail audit trace (populated when qsa_widen is active).
   std::optional<QsaWidenAuditTrace> qsa_widen_trace() const;
@@ -80,7 +84,7 @@ class Job {
   void started();
   void set_prefill_stats(model::GenerateStats stats);
   void set_qsa_widen_trace(QsaWidenAuditTrace trace);
-  void push(const std::vector<int32_t>& tokens);
+  void push(const std::vector<int32_t>& tokens, std::vector<model::TokenLogprob> logprobs = {});
   void fail(std::string message);
   void finish();
 
@@ -88,6 +92,7 @@ class Job {
   mutable std::mutex mutex_;
   mutable std::condition_variable cv_;
   std::deque<int32_t> tokens_;
+  std::deque<model::TokenLogprob> logprobs_;
   std::optional<std::string> failure_;
   bool end_ = false;
   bool finished_ = false;  // monotonic: remains true even after take() consumes end_

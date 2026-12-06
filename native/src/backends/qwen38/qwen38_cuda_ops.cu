@@ -1560,26 +1560,32 @@ __global__ void nvfp4_linear_f32_batched_kernel(const float* __restrict__ x, con
           acc[r] = fmaf(xv.w, w3, acc[r]);
         }
       } else {
-        for (int r = 0; r < tm; ++r) {
-          const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
-          float4 xv;
-          if constexpr (kAligned16) {
-            xv = *reinterpret_cast<const float4*>(x + x_off);
-          } else {
-            xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+          if (r < tm) {
+            const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
+            float4 xv;
+            if constexpr (kAligned16) {
+              xv = *reinterpret_cast<const float4*>(x + x_off);
+            } else {
+              xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+            }
+            acc[r] = fmaf(xv.x, w0, acc[r]);
+            acc[r] = fmaf(xv.y, w1, acc[r]);
+            acc[r] = fmaf(xv.z, w2, acc[r]);
+            acc[r] = fmaf(xv.w, w3, acc[r]);
           }
-          acc[r] = fmaf(xv.x, w0, acc[r]);
-          acc[r] = fmaf(xv.y, w1, acc[r]);
-          acc[r] = fmaf(xv.z, w2, acc[r]);
-          acc[r] = fmaf(xv.w, w3, acc[r]);
         }
       }
     }
   }
-  for (int r = 0; r < tm; ++r) {
-    const float s = warp_sum(acc[r]);
-    if (lane == 0) {
-      out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = s;
+  #pragma unroll
+  for (int r = 0; r < TM; ++r) {
+    if (r < tm) {
+      const float s = warp_sum(acc[r]);
+      if (lane == 0) {
+        out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = s;
+      }
     }
   }
 }
@@ -1632,41 +1638,50 @@ __global__ void fp8_linear_f32_batched_kernel(const float* __restrict__ x, const
           acc[r] = fmaf(xv.w, w3, acc[r]);
         }
       } else {
-        for (int r = 0; r < tm; ++r) {
-          const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
-          float4 xv;
-          if constexpr (kAligned16) {
-            xv = *reinterpret_cast<const float4*>(x + x_off);
-          } else {
-            xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+          if (r < tm) {
+            const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
+            float4 xv;
+            if constexpr (kAligned16) {
+              xv = *reinterpret_cast<const float4*>(x + x_off);
+            } else {
+              xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+            }
+            if (calibrated) {
+              xv.x = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv.x * inv_in)) * input_scale;
+              xv.y = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv.y * inv_in)) * input_scale;
+              xv.z = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv.z * inv_in)) * input_scale;
+              xv.w = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv.w * inv_in)) * input_scale;
+            }
+            acc[r] = fmaf(xv.x, w0, acc[r]);
+            acc[r] = fmaf(xv.y, w1, acc[r]);
+            acc[r] = fmaf(xv.z, w2, acc[r]);
+            acc[r] = fmaf(xv.w, w3, acc[r]);
           }
-          if (calibrated) {
-            xv.x = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv.x * inv_in)) * input_scale;
-            xv.y = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv.y * inv_in)) * input_scale;
-            xv.z = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv.z * inv_in)) * input_scale;
-            xv.w = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv.w * inv_in)) * input_scale;
-          }
-          acc[r] = fmaf(xv.x, w0, acc[r]);
-          acc[r] = fmaf(xv.y, w1, acc[r]);
-          acc[r] = fmaf(xv.z, w2, acc[r]);
-          acc[r] = fmaf(xv.w, w3, acc[r]);
         }
       }
     }
   } else {
     for (int k = lane; k < in_features; k += 32) {
       const float wv = dev_decode_e4m3fn(w_e4m3[w_base + k]);
-      for (int r = 0; r < tm; ++r) {
-        float xv = x[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k];
-        if (calibrated) xv = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv * inv_in)) * input_scale;
-        acc[r] = fmaf(xv, wv, acc[r]);
+      #pragma unroll
+      for (int r = 0; r < TM; ++r) {
+        if (r < tm) {
+          float xv = x[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k];
+          if (calibrated) xv = dev_decode_e4m3fn(dev_quantize_e4m3fn(xv * inv_in)) * input_scale;
+          acc[r] = fmaf(xv, wv, acc[r]);
+        }
       }
     }
   }
-  for (int r = 0; r < tm; ++r) {
-    const float s = warp_sum(acc[r]);
-    if (lane == 0) {
-      out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = s * weight_scale;
+  #pragma unroll
+  for (int r = 0; r < TM; ++r) {
+    if (r < tm) {
+      const float s = warp_sum(acc[r]);
+      if (lane == 0) {
+        out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = s * weight_scale;
+      }
     }
   }
 }
@@ -1709,34 +1724,43 @@ __global__ void bf16_linear_f32_batched_kernel(const float* __restrict__ x, cons
           acc[r] = fmaf(xv.w, w3, acc[r]);
         }
       } else {
-        for (int r = 0; r < tm; ++r) {
-          const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
-          float4 xv;
-          if constexpr (kAligned16) {
-            xv = *reinterpret_cast<const float4*>(x + x_off);
-          } else {
-            xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+          if (r < tm) {
+            const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
+            float4 xv;
+            if constexpr (kAligned16) {
+              xv = *reinterpret_cast<const float4*>(x + x_off);
+            } else {
+              xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+            }
+            acc[r] = fmaf(xv.x, w0, acc[r]);
+            acc[r] = fmaf(xv.y, w1, acc[r]);
+            acc[r] = fmaf(xv.z, w2, acc[r]);
+            acc[r] = fmaf(xv.w, w3, acc[r]);
           }
-          acc[r] = fmaf(xv.x, w0, acc[r]);
-          acc[r] = fmaf(xv.y, w1, acc[r]);
-          acc[r] = fmaf(xv.z, w2, acc[r]);
-          acc[r] = fmaf(xv.w, w3, acc[r]);
         }
       }
     }
   } else {
     for (int k = lane; k < in_features; k += 32) {
       const float wv = dev_bf16_to_f32(w_bf16[w_base + k]);
-      for (int r = 0; r < tm; ++r) {
-        const float xv = x[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k];
-        acc[r] = fmaf(xv, wv, acc[r]);
+      #pragma unroll
+      for (int r = 0; r < TM; ++r) {
+        if (r < tm) {
+          const float xv = x[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k];
+          acc[r] = fmaf(xv, wv, acc[r]);
+        }
       }
     }
   }
-  for (int r = 0; r < tm; ++r) {
-    const float s = warp_sum(acc[r]);
-    if (lane == 0) {
-      out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = s;
+  #pragma unroll
+  for (int r = 0; r < TM; ++r) {
+    if (r < tm) {
+      const float s = warp_sum(acc[r]);
+      if (lane == 0) {
+        out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = s;
+      }
     }
   }
 }
@@ -1878,7 +1902,8 @@ __global__ void gdn_recurrent_prefill_exact_f32_kernel(
     const float* __restrict__ z_seq, const float* __restrict__ a_seq, const float* __restrict__ b_seq,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias, const float* __restrict__ norm_weight,
     float rms_eps, int seq_len, int num_k_heads, int num_v_heads, int k_dim, int v_dim,
-    float* __restrict__ recurrent_state, float* __restrict__ out_seq) {
+    float* __restrict__ recurrent_state, float* __restrict__ out_seq,
+    float* __restrict__ step_state_snaps) {
   const int vh = blockIdx.x;
   if (vh >= num_v_heads) return;
   const int repeat_factor = num_v_heads / num_k_heads;
@@ -1960,6 +1985,13 @@ __global__ void gdn_recurrent_prefill_exact_f32_kernel(
     for (int vd = threadIdx.x; vd < v_dim; vd += blockDim.x) {
       const float zv = z_seq[zv_off + vd];
       out_seq[zv_off + vd] = norm_weight[vd] * (s_core[vd] * inv_rms) * dev_silu(zv);
+    }
+    if (step_state_snaps != nullptr && t + 1 < seq_len) {
+      float* snap_dst =
+          step_state_snaps + (static_cast<std::size_t>(t) * static_cast<std::size_t>(num_v_heads) + vh) * state_elems;
+      for (std::size_t idx = threadIdx.x; idx < state_elems; idx += blockDim.x) {
+        snap_dst[idx] = state[idx];
+      }
     }
     if (t + 1 < seq_len) __syncthreads();
   }
@@ -3090,23 +3122,27 @@ void qwen38_cuda_nvfp4_linear_f32_batched(const float* x, const std::uint8_t* w_
   }
   const bool aligned16 = ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u);
   const int gx = (out_features + 3) / 4;
-  if (m == 1) {
+  auto launch_tm = [&](auto tm_tag) {
+    constexpr int kTM = decltype(tm_tag)::value;
+    const int gy = (m + kTM - 1) / kTM;
     if (aligned16) {
-      nvfp4_linear_f32_batched_kernel<1, true><<<dim3(gx, 1), 128, 0, stream>>>(
+      nvfp4_linear_f32_batched_kernel<kTM, true><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_packed, block_scales_e4m3, weight_scale_2, m, out_features, in_features, out);
     } else {
-      nvfp4_linear_f32_batched_kernel<1, false><<<dim3(gx, 1), 128, 0, stream>>>(
+      nvfp4_linear_f32_batched_kernel<kTM, false><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_packed, block_scales_e4m3, weight_scale_2, m, out_features, in_features, out);
     }
-  } else {
-    const int gy = (m + 15) / 16;
-    if (aligned16) {
-      nvfp4_linear_f32_batched_kernel<16, true><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, w_packed, block_scales_e4m3, weight_scale_2, m, out_features, in_features, out);
-    } else {
-      nvfp4_linear_f32_batched_kernel<16, false><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, w_packed, block_scales_e4m3, weight_scale_2, m, out_features, in_features, out);
-    }
+  };
+  switch (m) {
+    case 1: launch_tm(std::integral_constant<int, 1>{}); break;
+    case 2: launch_tm(std::integral_constant<int, 2>{}); break;
+    case 3: launch_tm(std::integral_constant<int, 3>{}); break;
+    case 4: launch_tm(std::integral_constant<int, 4>{}); break;
+    case 5: launch_tm(std::integral_constant<int, 5>{}); break;
+    case 6: launch_tm(std::integral_constant<int, 6>{}); break;
+    case 7: launch_tm(std::integral_constant<int, 7>{}); break;
+    case 8: launch_tm(std::integral_constant<int, 8>{}); break;
+    default: launch_tm(std::integral_constant<int, 16>{}); break;
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -3120,29 +3156,30 @@ void qwen38_cuda_fp8_linear_f32_batched(const float* x, const std::uint8_t* w_e4
   const bool vec4 = ((in_features & 3) == 0);
   const bool aligned16 = vec4 && ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u);
   const int gx = (out_features + 3) / 4;
-  if (m == 1) {
+  auto launch_tm = [&](auto tm_tag) {
+    constexpr int kTM = decltype(tm_tag)::value;
+    const int gy = (m + kTM - 1) / kTM;
     if (vec4 && aligned16) {
-      fp8_linear_f32_batched_kernel<1, true, true><<<dim3(gx, 1), 128, 0, stream>>>(
+      fp8_linear_f32_batched_kernel<kTM, true, true><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_e4m3, weight_scale, input_scale, m, out_features, in_features, out);
     } else if (vec4) {
-      fp8_linear_f32_batched_kernel<1, true, false><<<dim3(gx, 1), 128, 0, stream>>>(
+      fp8_linear_f32_batched_kernel<kTM, true, false><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_e4m3, weight_scale, input_scale, m, out_features, in_features, out);
     } else {
-      fp8_linear_f32_batched_kernel<1, false, false><<<dim3(gx, 1), 128, 0, stream>>>(
+      fp8_linear_f32_batched_kernel<kTM, false, false><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_e4m3, weight_scale, input_scale, m, out_features, in_features, out);
     }
-  } else {
-    const int gy = (m + 15) / 16;
-    if (vec4 && aligned16) {
-      fp8_linear_f32_batched_kernel<16, true, true><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, w_e4m3, weight_scale, input_scale, m, out_features, in_features, out);
-    } else if (vec4) {
-      fp8_linear_f32_batched_kernel<16, true, false><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, w_e4m3, weight_scale, input_scale, m, out_features, in_features, out);
-    } else {
-      fp8_linear_f32_batched_kernel<16, false, false><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, w_e4m3, weight_scale, input_scale, m, out_features, in_features, out);
-    }
+  };
+  switch (m) {
+    case 1: launch_tm(std::integral_constant<int, 1>{}); break;
+    case 2: launch_tm(std::integral_constant<int, 2>{}); break;
+    case 3: launch_tm(std::integral_constant<int, 3>{}); break;
+    case 4: launch_tm(std::integral_constant<int, 4>{}); break;
+    case 5: launch_tm(std::integral_constant<int, 5>{}); break;
+    case 6: launch_tm(std::integral_constant<int, 6>{}); break;
+    case 7: launch_tm(std::integral_constant<int, 7>{}); break;
+    case 8: launch_tm(std::integral_constant<int, 8>{}); break;
+    default: launch_tm(std::integral_constant<int, 16>{}); break;
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -3192,33 +3229,42 @@ __global__ void bf16_linear_pair_f32_batched_kernel(const float* __restrict__ x,
           acc[r] = fmaf(xv.w, w3, acc[r]);
         }
       } else {
-        for (int r = 0; r < tm; ++r) {
-          const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
-          float4 xv;
-          if constexpr (kAligned16) {
-            xv = *reinterpret_cast<const float4*>(x + x_off);
-          } else {
-            xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+        #pragma unroll
+        for (int r = 0; r < TM; ++r) {
+          if (r < tm) {
+            const std::size_t x_off = static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k_off;
+            float4 xv;
+            if constexpr (kAligned16) {
+              xv = *reinterpret_cast<const float4*>(x + x_off);
+            } else {
+              xv = make_float4(x[x_off], x[x_off + 1], x[x_off + 2], x[x_off + 3]);
+            }
+            acc[r] = fmaf(xv.x, w0, acc[r]);
+            acc[r] = fmaf(xv.y, w1, acc[r]);
+            acc[r] = fmaf(xv.z, w2, acc[r]);
+            acc[r] = fmaf(xv.w, w3, acc[r]);
           }
-          acc[r] = fmaf(xv.x, w0, acc[r]);
-          acc[r] = fmaf(xv.y, w1, acc[r]);
-          acc[r] = fmaf(xv.z, w2, acc[r]);
-          acc[r] = fmaf(xv.w, w3, acc[r]);
         }
       }
     }
   } else {
     for (int k = lane; k < in_features; k += 32) {
       const float w = dev_bf16_to_f32(w_bf16[w_base + k]);
-      for (int r = 0; r < tm; ++r) {
-        acc[r] = fmaf(x[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k], w, acc[r]);
+      #pragma unroll
+      for (int r = 0; r < TM; ++r) {
+        if (r < tm) {
+          acc[r] = fmaf(x[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(in_features) + k], w, acc[r]);
+        }
       }
     }
   }
-  for (int r = 0; r < tm; ++r) {
-    const float sum = warp_sum(acc[r]);
-    if (lane == 0) {
-      out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = sum;
+  #pragma unroll
+  for (int r = 0; r < TM; ++r) {
+    if (r < tm) {
+      const float sum = warp_sum(acc[r]);
+      if (lane == 0) {
+        out[static_cast<std::size_t>(m0 + r) * static_cast<std::size_t>(out_features) + n] = sum;
+      }
     }
   }
 }
@@ -3234,29 +3280,30 @@ void qwen38_cuda_bf16_linear_pair_f32_batched(const float* x, const __nv_bfloat1
   const bool vec4 = ((in_features & 3) == 0);
   const bool aligned16 = vec4 && ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u);
   const int gx = (out_a_features + out_b_features + 3) / 4;
-  if (m == 1) {
+  auto launch_tm = [&](auto tm_tag) {
+    constexpr int kTM = decltype(tm_tag)::value;
+    const int gy = (m + kTM - 1) / kTM;
     if (vec4 && aligned16) {
-      bf16_linear_pair_f32_batched_kernel<1, true, true><<<dim3(gx, 1), 128, 0, stream>>>(
+      bf16_linear_pair_f32_batched_kernel<kTM, true, true><<<dim3(gx, gy), 128, 0, stream>>>(
           x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
     } else if (vec4) {
-      bf16_linear_pair_f32_batched_kernel<1, true, false><<<dim3(gx, 1), 128, 0, stream>>>(
+      bf16_linear_pair_f32_batched_kernel<kTM, true, false><<<dim3(gx, gy), 128, 0, stream>>>(
           x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
     } else {
-      bf16_linear_pair_f32_batched_kernel<1, false, false><<<dim3(gx, 1), 128, 0, stream>>>(
+      bf16_linear_pair_f32_batched_kernel<kTM, false, false><<<dim3(gx, gy), 128, 0, stream>>>(
           x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
     }
-  } else {
-    const int gy = (m + 15) / 16;
-    if (vec4 && aligned16) {
-      bf16_linear_pair_f32_batched_kernel<16, true, true><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
-    } else if (vec4) {
-      bf16_linear_pair_f32_batched_kernel<16, true, false><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
-    } else {
-      bf16_linear_pair_f32_batched_kernel<16, false, false><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, wa_u16, wb_u16, m, out_a_features, out_b_features, in_features, out_a, out_b);
-    }
+  };
+  switch (m) {
+    case 1: launch_tm(std::integral_constant<int, 1>{}); break;
+    case 2: launch_tm(std::integral_constant<int, 2>{}); break;
+    case 3: launch_tm(std::integral_constant<int, 3>{}); break;
+    case 4: launch_tm(std::integral_constant<int, 4>{}); break;
+    case 5: launch_tm(std::integral_constant<int, 5>{}); break;
+    case 6: launch_tm(std::integral_constant<int, 6>{}); break;
+    case 7: launch_tm(std::integral_constant<int, 7>{}); break;
+    case 8: launch_tm(std::integral_constant<int, 8>{}); break;
+    default: launch_tm(std::integral_constant<int, 16>{}); break;
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -3270,29 +3317,30 @@ void qwen38_cuda_bf16_linear_f32_batched(const float* x, const __nv_bfloat16* w_
   const bool vec4 = ((in_features & 3) == 0);
   const bool aligned16 = vec4 && ((reinterpret_cast<std::uintptr_t>(x) & 15u) == 0u);
   const int gx = (out_features + 3) / 4;
-  if (m == 1) {
+  auto launch_tm = [&](auto tm_tag) {
+    constexpr int kTM = decltype(tm_tag)::value;
+    const int gy = (m + kTM - 1) / kTM;
     if (vec4 && aligned16) {
-      bf16_linear_f32_batched_kernel<1, true, true><<<dim3(gx, 1), 128, 0, stream>>>(
+      bf16_linear_f32_batched_kernel<kTM, true, true><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_u16, m, out_features, in_features, out);
     } else if (vec4) {
-      bf16_linear_f32_batched_kernel<1, true, false><<<dim3(gx, 1), 128, 0, stream>>>(
+      bf16_linear_f32_batched_kernel<kTM, true, false><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_u16, m, out_features, in_features, out);
     } else {
-      bf16_linear_f32_batched_kernel<1, false, false><<<dim3(gx, 1), 128, 0, stream>>>(
+      bf16_linear_f32_batched_kernel<kTM, false, false><<<dim3(gx, gy), 128, 0, stream>>>(
           x, w_u16, m, out_features, in_features, out);
     }
-  } else {
-    const int gy = (m + 15) / 16;
-    if (vec4 && aligned16) {
-      bf16_linear_f32_batched_kernel<16, true, true><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, w_u16, m, out_features, in_features, out);
-    } else if (vec4) {
-      bf16_linear_f32_batched_kernel<16, true, false><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, w_u16, m, out_features, in_features, out);
-    } else {
-      bf16_linear_f32_batched_kernel<16, false, false><<<dim3(gx, gy), 128, 0, stream>>>(
-          x, w_u16, m, out_features, in_features, out);
-    }
+  };
+  switch (m) {
+    case 1: launch_tm(std::integral_constant<int, 1>{}); break;
+    case 2: launch_tm(std::integral_constant<int, 2>{}); break;
+    case 3: launch_tm(std::integral_constant<int, 3>{}); break;
+    case 4: launch_tm(std::integral_constant<int, 4>{}); break;
+    case 5: launch_tm(std::integral_constant<int, 5>{}); break;
+    case 6: launch_tm(std::integral_constant<int, 6>{}); break;
+    case 7: launch_tm(std::integral_constant<int, 7>{}); break;
+    case 8: launch_tm(std::integral_constant<int, 8>{}); break;
+    default: launch_tm(std::integral_constant<int, 16>{}); break;
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -4630,7 +4678,7 @@ void qwen38_cuda_gdn_recurrent_prefill_f32(const float* conv_out_packed, const f
                                            const float* norm_weight, float rms_eps, int seq_len, int num_k_heads,
                                            int num_v_heads, int k_dim, int v_dim, float* recurrent_state,
                                            float* qk_norm_scratch, float* out_seq, cudaStream_t stream,
-                                           bool force_global_fallback) {
+                                           bool force_global_fallback, float* step_state_snaps) {
   if (seq_len == 0) return;
   if (seq_len < 0 || num_k_heads <= 0 || num_v_heads <= 0 || num_v_heads % num_k_heads != 0 || k_dim <= 0 ||
       k_dim > 256 || v_dim <= 0 || v_dim > 512) {
@@ -4662,11 +4710,11 @@ void qwen38_cuda_gdn_recurrent_prefill_f32(const float* conv_out_packed, const f
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(state_bytes)));
     gdn_recurrent_prefill_exact_f32_kernel<true><<<num_v_heads, block, state_bytes, stream>>>(
         qn, kn, conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight, rms_eps, seq_len, num_k_heads,
-        num_v_heads, k_dim, v_dim, recurrent_state, out_seq);
+        num_v_heads, k_dim, v_dim, recurrent_state, out_seq, step_state_snaps);
   } else {
     gdn_recurrent_prefill_exact_f32_kernel<false><<<num_v_heads, block, 0, stream>>>(
         qn, kn, conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight, rms_eps, seq_len, num_k_heads,
-        num_v_heads, k_dim, v_dim, recurrent_state, out_seq);
+        num_v_heads, k_dim, v_dim, recurrent_state, out_seq, step_state_snaps);
   }
   CUDA_CHECK(cudaGetLastError());
 }

@@ -51,6 +51,7 @@ struct Glm5RuntimeBackendConfig {
   int thermal_vram_max_tokens = 0;
   int thermal_vram_target_tokens = 0;
   std::uint64_t thermal_host_ram_cap_bytes = kGlm5DefaultThermalHostRamCapBytes;
+  ingine::model::NgramDraftConfig ngram_draft;
 };
 
 class Glm5LiveSession final : public ingine::model::BackendSession {
@@ -115,6 +116,7 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
   std::string model_id() const override { return worker_profile_.model_id; }
   std::string model_family() const override { return "glm_flash"; }
   int loop_passes() const override { return 1; }
+  ingine::model::NgramDraftPolicy ngram_draft_policy() const override { return bcfg_.ngram_draft.policy; }
   int max_model_len() const override { return bcfg_.max_ctx; }
   bool elastic_kv_enabled() const override { return runner_ && runner_->thermal_enabled(); }
   int dense_max_model_len() const override { return runner_ ? runner_->slot_dsa_cap() : bcfg_.max_ctx; }
@@ -237,7 +239,7 @@ class Glm5RuntimeBackend final : public ingine::model::ModelBackend {
                                     std::span<const std::uint8_t> token_mask,
                                     bool bypass_prefix_cache = false);
   std::int32_t sample_next_token(std::span<const float> logits, const ingine::model::Sampling& sampling,
-                                 std::mt19937_64& rng) const;
+                                 std::mt19937_64& rng, std::int32_t forced_token = -1) const;
 
   std::shared_ptr<const Glm5GgufSet> gguf_;
   std::shared_ptr<const Glm5SafetensorsSet> safetensors_;
