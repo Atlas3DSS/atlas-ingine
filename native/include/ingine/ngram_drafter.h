@@ -9,13 +9,14 @@
 //      sampled verification uses exact rejection sampling for degenerate point-mass draft q(d)=1
 //      (accept with prob p(d), else resample from p conditioned on v != d -> exact 0-KL target law).
 //   3. Auto-mode EWMA accept-rate cooloff: in Policy::Auto, pauses drafting for `cooloff_steps`
-//      when rolling acceptance rate drops below breakeven (respecting #1339 / S_27 conservation of
+//      when rolling acceptance rate drops below breakeven (respecting S_27 conservation of
 //      verification work), while Policy::ForceOn overrides unconditionally and Policy::ForceOff
 //      guarantees 0-ULP bit-exact bypass.
 #pragma once
 
 #include "ingine/logprobs.h"
 #include "ingine/token_masker.h"
+#include "ingine/ngram_self_healing.h"
 
 #include <algorithm>
 #include <array>
@@ -84,6 +85,13 @@ struct NgramDraftConfig {
   int min_ewma_rounds = 3;        // minimum verify rounds before Auto cooloff can trigger
   int cooloff_steps = 48;         // decode steps to skip drafting during Auto cooloff before re-probing
   std::size_t table_slots = 65536;  // power-of-two slots per n-gram length level
+  // ONG-4 hardware-aware verify-cost auto-cooloff parameters (engaged when timed observations are provided)
+  bool enable_hardware_cost_guard = true;
+  float cost_guard_min_net_gain = 0.02f;
+  float cost_guard_cusum_threshold = 0.35f;
+  float cost_guard_max_overhead_budget = 0.003f;
+  int cost_guard_min_cooloff_steps = 32;
+  int cost_guard_max_cooloff_steps = 4096;
 
   [[nodiscard]] bool enabled() const noexcept { return policy != NgramDraftPolicy::ForceOff; }
 
@@ -115,6 +123,20 @@ struct NgramDraftConfig {
     if (table_slots < 64 || (table_slots & (table_slots - 1u)) != 0u) {
       throw std::invalid_argument("ngram_draft table_slots must be a power of two >= 64");
     }
+    if (!std::isfinite(cost_guard_min_net_gain) || cost_guard_min_net_gain < 0.0f ||
+        cost_guard_min_net_gain >= 0.95f) {
+      throw std::invalid_argument("ngram_draft cost_guard_min_net_gain must be finite in [0, 0.95)");
+    }
+    if (!std::isfinite(cost_guard_cusum_threshold) || cost_guard_cusum_threshold <= 0.0f) {
+      throw std::invalid_argument("ngram_draft cost_guard_cusum_threshold must be finite and > 0");
+    }
+    if (!std::isfinite(cost_guard_max_overhead_budget) || cost_guard_max_overhead_budget <= 0.0f ||
+        cost_guard_max_overhead_budget > 0.25f) {
+      throw std::invalid_argument("ngram_draft cost_guard_max_overhead_budget must be finite in (0, 0.25]");
+    }
+    if (cost_guard_min_cooloff_steps < 1 || cost_guard_max_cooloff_steps < cost_guard_min_cooloff_steps) {
+      throw std::invalid_argument("ngram_draft cost_guard cooloff bounds invalid");
+    }
   }
 };
 
@@ -128,7 +150,14 @@ struct NgramDraftTelemetry {
   std::uint64_t auto_cooloff_steps = 0;
   std::uint64_t auto_cooloff_triggers = 0;
   std::uint64_t concurrency_bypass_steps = 0;
+  std::uint64_t cost_guard_cooloff_triggers = 0;
+  std::uint64_t cost_guard_muted_steps = 0;
+  std::uint64_t cost_guard_probe_recoveries = 0;
+  std::uint64_t governed_ring_hits = 0;
   float accept_rate_ewma = 1.0f;
+  double ewma_verify_to_1tok_ratio = 1.0;
+  double voi_net_us = 0.0;
+  ingine::ngram::VoiState voi_state = ingine::ngram::VoiState::ProbeYellow;
   bool in_cooloff = false;
   std::uint64_t dual_polarity_lookups = 0;
   std::uint64_t positive_corpus_hits = 0;
@@ -1100,12 +1129,25 @@ class CompositeTokenMasker final : public TokenMasker {
 // Per-request O(1) lossless suffix-match n-gram drafter.
 class SuffixNgramDrafter {
  public:
-  explicit SuffixNgramDrafter(NgramDraftConfig cfg = {}, std::shared_ptr<const NgramCorpusRing> corpus = nullptr,
-                              std::string tokenizer_sha256 = {}, std::uint64_t dual_polarity_state_hash = 0ULL)
+  explicit SuffixNgramDrafter(
+      NgramDraftConfig cfg = {}, std::shared_ptr<const NgramCorpusRing> corpus = nullptr,
+      std::string tokenizer_sha256 = {}, std::uint64_t dual_polarity_state_hash = 0ULL,
+      std::shared_ptr<const ingine::ngram::OracleGatedNgramRing> governed_ring = nullptr)
       : cfg_(cfg),
         corpus_(std::move(corpus)),
+        governed_ring_(std::move(governed_ring)),
         tokenizer_sha256_(std::move(tokenizer_sha256)),
-        state_hash_(dual_polarity_state_hash) {
+        state_hash_(dual_polarity_state_hash),
+        cost_guard_(make_cost_guard_cfg(cfg)) {
+    init_levels();
+  }
+
+  SuffixNgramDrafter(NgramDraftConfig cfg, std::shared_ptr<const NgramCorpusRing> corpus,
+                     std::string tokenizer_sha256,
+                     std::shared_ptr<const ingine::ngram::OracleGatedNgramRing> governed_ring)
+      : SuffixNgramDrafter(cfg, std::move(corpus), std::move(tokenizer_sha256), 0ULL, std::move(governed_ring)) {}
+
+  void init_levels() {
     cfg_.validate();
     if (cfg_.enabled()) {
       levels_.resize(static_cast<std::size_t>(cfg_.max_n - cfg_.min_n + 1));
@@ -1124,6 +1166,7 @@ class SuffixNgramDrafter {
     telemetry_ = NgramDraftTelemetry{};
     ewma_rounds_ = 0;
     cooloff_remaining_ = 0;
+    cost_guard_.reset();
   }
 
   // Indexes prompt tokens once after prefill in O(L) time. No-op when policy == ForceOff.
@@ -1160,6 +1203,7 @@ class SuffixNgramDrafter {
 
     ++telemetry_.queries;
 
+    bool pending_cost_guard_probe = false;
     if (cfg_.policy == NgramDraftPolicy::Auto) {
       if (cfg_.max_concurrency > 0 && active_concurrency > cfg_.max_concurrency) {
         ++telemetry_.concurrency_bypass_steps;
@@ -1170,6 +1214,19 @@ class SuffixNgramDrafter {
         ++telemetry_.auto_cooloff_steps;
         telemetry_.in_cooloff = (cooloff_remaining_ > 0);
         return 0;
+      }
+      if (cfg_.enable_hardware_cost_guard && cost_guard_.has_timing_baseline()) {
+        if (cost_guard_.is_probe_ready()) {
+          // Defer opening probe_rounds until a real suffix/corpus/ring hit is found (C1).
+          pending_cost_guard_probe = true;
+        } else if (!cost_guard_.should_allow_draft(/*force_on=*/false, /*force_off=*/false)) {
+          telemetry_.cost_guard_muted_steps = cost_guard_.telemetry().cooloff_muted_steps;
+          telemetry_.voi_state = cost_guard_.voi_state();
+          telemetry_.in_cooloff = true;
+          return 0;
+        } else {
+          telemetry_.voi_state = cost_guard_.voi_state();
+        }
       }
     }
     telemetry_.in_cooloff = false;
@@ -1227,6 +1284,10 @@ class SuffixNgramDrafter {
           out_drafts[static_cast<std::size_t>(emitted++)] = cand;
         }
         if (emitted > 0) {
+          if (pending_cost_guard_probe) {
+            cost_guard_.begin_probe_round();
+            telemetry_.voi_state = cost_guard_.voi_state();
+          }
           ++telemetry_.hits;
           telemetry_.proposed_tokens += static_cast<std::uint64_t>(emitted);
           return emitted;
@@ -1239,14 +1300,110 @@ class SuffixNgramDrafter {
       for (int i = 0; i < dp_res.positive_count; ++i) {
         out_drafts[static_cast<std::size_t>(i)] = dp_res.positive_drafts[static_cast<std::size_t>(i)];
       }
+      if (pending_cost_guard_probe) {
+        cost_guard_.begin_probe_round();
+        telemetry_.voi_state = cost_guard_.voi_state();
+      }
       ++telemetry_.hits;
       ++telemetry_.positive_corpus_hits;
       telemetry_.proposed_tokens += static_cast<std::uint64_t>(dp_res.positive_count);
       return dp_res.positive_count;
     }
 
+    if (governed_ring_) {
+      int k = governed_ring_->propose(tokens_, cap, out_drafts, tokenizer_sha256_);
+      if (k > 0 && corpus_) {
+        int emitted = 0;
+        for (int i = 0; i < k; ++i) {
+          const std::int32_t cand = out_drafts[static_cast<std::size_t>(i)];
+          if (i == 0 && dp_res.is_banned(cand)) {
+            ++telemetry_.positive_drafts_suppressed_by_tombstone;
+            break;
+          }
+          if (i > 0) {
+            std::array<std::int32_t, kNgramDraftMaxN + kNgramDraftMaxGamma> ext_buf{};
+            const std::size_t ctx_keep = std::min<std::size_t>(tokens_.size(), static_cast<std::size_t>(cfg_.max_n));
+            for (std::size_t c = 0; c < ctx_keep; ++c) ext_buf[c] = tokens_[tokens_.size() - ctx_keep + c];
+            std::size_t ext_len = ctx_keep;
+            for (int m = 0; m < emitted && ext_len < ext_buf.size(); ++m) {
+              ext_buf[ext_len++] = out_drafts[static_cast<std::size_t>(m)];
+            }
+            const auto step_dp = corpus_->lookup_dual_polarity(
+                std::span<const std::int32_t>(ext_buf.data(), ext_len), state_hash_, cfg_.min_n, cfg_.max_n, 0,
+                tokenizer_sha256_);
+            if (step_dp.is_banned(cand)) {
+              ++telemetry_.positive_drafts_suppressed_by_tombstone;
+              break;
+            }
+          }
+          out_drafts[static_cast<std::size_t>(emitted++)] = cand;
+        }
+        k = emitted;
+      }
+      if (k > 0) {
+        if (pending_cost_guard_probe) {
+          cost_guard_.begin_probe_round();
+          telemetry_.voi_state = cost_guard_.voi_state();
+        }
+        ++telemetry_.hits;
+        ++telemetry_.governed_ring_hits;
+        telemetry_.proposed_tokens += static_cast<std::uint64_t>(k);
+        return k;
+      }
+    }
+
+    if (pending_cost_guard_probe) {
+      telemetry_.in_cooloff = true;
+      telemetry_.voi_state = cost_guard_.voi_state();
+    }
     ++telemetry_.misses;
     return 0;
+  }
+
+  // Records a 1-token baseline step timing (microseconds) for hardware-aware Auto-Cooloff.
+  void record_one_token_time_us(double t1_us) {
+    if (!cfg_.enabled() || !cfg_.enable_hardware_cost_guard) return;
+    cost_guard_.record_one_token_time_us(t1_us);
+    telemetry_.ewma_verify_to_1tok_ratio = cost_guard_.telemetry().ewma_cost_ratio;
+  }
+
+  // Updates acceptance telemetry AND hardware-aware EWMA/CUSUM verify-cost guard with exact runtime timing.
+  void record_verification_timed(int proposed, int accepted, double verify_time_us, double one_tok_time_us = -1.0) {
+    if (!cfg_.enabled() || proposed <= 0) return;
+    if (cfg_.enable_hardware_cost_guard) {
+      cost_guard_.record_verify_round(proposed, accepted, verify_time_us, one_tok_time_us);
+      const auto& ct = cost_guard_.telemetry();
+      telemetry_.cost_guard_cooloff_triggers = ct.cooloff_triggers;
+      telemetry_.cost_guard_muted_steps = ct.cooloff_muted_steps;
+      telemetry_.cost_guard_probe_recoveries = ct.probe_recoveries;
+      telemetry_.ewma_verify_to_1tok_ratio = ct.ewma_cost_ratio;
+      telemetry_.voi_net_us = ct.voi_net_us;
+      if (cfg_.policy == NgramDraftPolicy::ForceOn) {
+        telemetry_.voi_state = ingine::ngram::VoiState::ActFast;
+        telemetry_.in_cooloff = false;
+      } else {
+        telemetry_.voi_state = ct.voi_state;
+        telemetry_.in_cooloff = ct.muted;
+      }
+      // Record basic acceptance counters without double-triggering legacy fixed-step cooloff.
+      const int clamped_acc = std::clamp(accepted, 0, proposed);
+      ++telemetry_.verify_rounds;
+      telemetry_.accepted_tokens += static_cast<std::uint64_t>(clamped_acc);
+      const float rate = static_cast<float>(clamped_acc) / static_cast<float>(proposed);
+      if (ewma_rounds_ == 0) {
+        telemetry_.accept_rate_ewma = rate;
+      } else {
+        telemetry_.accept_rate_ewma =
+            (1.0f - cfg_.ewma_alpha) * telemetry_.accept_rate_ewma + cfg_.ewma_alpha * rate;
+      }
+      ++ewma_rounds_;
+      return;
+    }
+    record_verification(proposed, accepted);
+  }
+
+  [[nodiscard]] const ingine::ngram::VerifyCostGuardTelemetry& cost_guard_telemetry() const noexcept {
+    return cost_guard_.telemetry();
   }
 
   // Updates acceptance telemetry and Auto-mode EWMA cooloff state after a verify round.
@@ -1299,10 +1456,24 @@ class SuffixNgramDrafter {
     }
   }
 
+  static ingine::ngram::VerifyCostGuardConfig make_cost_guard_cfg(const NgramDraftConfig& c) {
+    c.validate();
+    ingine::ngram::VerifyCostGuardConfig g;
+    g.ewma_alpha = static_cast<double>(c.ewma_alpha);
+    g.min_net_gain_margin = static_cast<double>(c.cost_guard_min_net_gain);
+    g.cusum_threshold = static_cast<double>(c.cost_guard_cusum_threshold);
+    g.max_overhead_budget = static_cast<double>(c.cost_guard_max_overhead_budget);
+    g.min_cooloff_steps = c.cost_guard_min_cooloff_steps;
+    g.max_cooloff_steps = c.cost_guard_max_cooloff_steps;
+    return g;
+  }
+
   NgramDraftConfig cfg_;
   std::shared_ptr<const NgramCorpusRing> corpus_;
+  std::shared_ptr<const ingine::ngram::OracleGatedNgramRing> governed_ring_;
   std::string tokenizer_sha256_;
   std::uint64_t state_hash_ = 0ULL;
+  ingine::ngram::HardwareVerifyCostGuard cost_guard_;
   std::vector<std::int32_t> tokens_;
   std::vector<detail::NgramLevelTable> levels_;
   NgramDraftTelemetry telemetry_{};
