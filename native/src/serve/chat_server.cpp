@@ -1,5 +1,6 @@
 #include "serve/chat_server.h"
 
+#include "core/sha256.h"
 #include "engine/log.h"
 #include "serve/anthropic.h"
 #include "serve/http_transport.h"
@@ -11,6 +12,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <ctime>
 #include <functional>
 #include <limits>
@@ -29,6 +31,58 @@ using engine::Clock;
 constexpr auto kPollInterval = std::chrono::milliseconds(50);  // between client-disconnect checks
 constexpr std::size_t kMaxPleOverlayHttpBodyBytes = 64ull << 20;
 constexpr std::size_t kMaxLedgerSyncHttpBodyBytes = 16ull << 20;
+constexpr std::size_t kMaxDualPolarityHttpBodyBytes = 4ull << 20;
+
+std::string format_u64_hex(std::uint64_t v) {
+  char buf[17];
+  std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+  return std::string(buf, 16);
+}
+
+std::string compute_tokenizer_pin_sha256(const text::Tokenizer& tok) {
+  const int vocab_n = static_cast<int>(tok.vocab_size());
+  std::string payload;
+  payload.reserve(static_cast<std::size_t>(std::max(vocab_n, 1)) * 8u + 32u);
+  payload.append("ingine-tok-pin-v1:");
+  payload.append(std::to_string(vocab_n));
+  payload.push_back(':');
+  for (int id = 0; id < vocab_n; ++id) {
+    const std::string piece = tok.token_bytes(id);
+    payload.append(std::to_string(piece.size()));
+    payload.push_back(':');
+    payload.append(piece);
+    payload.push_back(';');
+  }
+  return ingine::sha256_hex(ingine::sha256_bytes(payload.data(), payload.size()));
+}
+
+std::int32_t parse_strict_vocab_token(const Json& val, int vocab_size, const char* field_name) {
+  if (val.is_boolean() || !val.is_number_integer()) {
+    throw BadRequest(std::string("'") + field_name + "' must be a non-negative integer token ID", field_name);
+  }
+  const std::int64_t v = val.get<std::int64_t>();
+  if (v < 0) {
+    throw BadRequest(std::string("'") + field_name + "' rejected negative sentinel token ID (< 0)", field_name);
+  }
+  if (vocab_size > 0 && v >= static_cast<std::int64_t>(vocab_size)) {
+    throw BadRequest(std::string("'") + field_name + "' token ID out of vocab range [0, " +
+                         std::to_string(vocab_size - 1) + "]",
+                     field_name);
+  }
+  return static_cast<std::int32_t>(v);
+}
+
+std::uint64_t parse_strict_cas_epoch(const Json& val, const char* field_name) {
+  if (val.is_boolean() || (!val.is_number_integer() && !val.is_number_unsigned())) {
+    throw BadRequest(std::string("'") + field_name + "' must be a non-negative integer", field_name);
+  }
+  if (val.is_number_unsigned()) return val.get<std::uint64_t>();
+  const std::int64_t v = val.get<std::int64_t>();
+  if (v < 0) {
+    throw BadRequest(std::string("'") + field_name + "' must be >= 0", field_name);
+  }
+  return static_cast<std::uint64_t>(v);
+}
 
 std::string normalized_media_type(const httplib::Request& req) {
   if (!req.has_header("Content-Type")) return {};
@@ -527,6 +581,13 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       verified_ledger_(options.verified_ledger_bridge
                            ? std::move(options.verified_ledger_bridge)
                            : std::make_shared<VerifiedLedgerBridge>(std::move(options.verified_ledger))) {
+  dual_polarity_tokenizer_sha256_ = compute_tokenizer_pin_sha256(fmt_.tokenizer());
+  dual_polarity_ring_ =
+      std::make_shared<model::NgramCorpusRing>(dual_polarity_tokenizer_sha256_, std::span<const std::int32_t>{},
+                                               /*min_n=*/3, /*max_n=*/5, /*table_slots=*/65536);
+  if (verified_ledger_) {
+    verified_ledger_->attach_dual_polarity_ring(dual_polarity_ring_);
+  }
   validate_auto_scale_options(auto_scale_);
   {
     // Fail-loud validation of CLI policy defaults against backend + ledger capabilities at server construction.
@@ -786,6 +847,7 @@ Json ChatServer::live_stats() {
   }
   out["loop_guard"] = loop_guard_stats_json();
   out["policy"] = policy_snapshot_json();
+  out["dual_polarity"] = dual_polarity_snapshot_json();
   return out;
 }
 
@@ -1214,6 +1276,440 @@ void ChatServer::record_loop_stats(const model::LoopDetectorConfig& cfg, int tok
   }
 }
 
+std::shared_ptr<model::NgramCorpusRing> ChatServer::dual_polarity_ring() const {
+  std::lock_guard<std::mutex> lk(policy_mu_);
+  return dual_polarity_ring_;
+}
+
+Json ChatServer::dual_polarity_snapshot_json() const {
+  std::shared_ptr<model::NgramCorpusRing> ring;
+  DualPolarityAggregateStats agg;
+  {
+    std::lock_guard<std::mutex> lk(policy_mu_);
+    ring = dual_polarity_ring_;
+    agg = dual_polarity_agg_;
+  }
+  Json out = ring ? dual_polarity_ring_stats_json(ring->stats()) : Json::object();
+  out["supported"] = supports_logit_masker_;
+  out["requests_served"] = agg.requests_served;
+  out["requests_with_tombstone_hits"] = agg.requests_with_tombstone_hits;
+  out["tokens_masked_total"] = agg.tokens_masked_total;
+  out["positive_accepted_tokens_total"] = agg.positive_accepted_tokens_total;
+  out["verify_steps_saved_total"] = agg.verify_steps_saved_total;
+  if (verified_ledger_) {
+    out["journal_verified"] = verified_ledger_->verify_dual_polarity_journal();
+    out["journal_seq"] = verified_ledger_->dual_polarity_journal_seq();
+    out["journal_head_hash"] = verified_ledger_->dual_polarity_journal_head_hash();
+  }
+  return out;
+}
+
+void ChatServer::record_dual_polarity_request_stats(const model::NgramDraftTelemetry& tel) {
+  if (tel.dual_polarity_lookups == 0 && tel.tombstone_hits == 0 && tel.tombstone_tokens_masked == 0 &&
+      tel.accepted_tokens == 0 && tel.single_pass_verify_steps_saved == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(policy_mu_);
+  ++dual_polarity_agg_.requests_served;
+  if (tel.tombstone_hits > 0 || tel.tombstone_tokens_masked > 0) {
+    ++dual_polarity_agg_.requests_with_tombstone_hits;
+  }
+  dual_polarity_agg_.tokens_masked_total += tel.tombstone_tokens_masked;
+  dual_polarity_agg_.positive_accepted_tokens_total += tel.accepted_tokens;
+  dual_polarity_agg_.verify_steps_saved_total += tel.single_pass_verify_steps_saved;
+}
+
+void ChatServer::attach_dual_polarity_to_request(const httplib::Request& req, ChatRequest& request) {
+  if (request.dual_polarity_state_id.empty() && req.has_header("X-Ingine-State-Id")) {
+    const std::string hdr_state = req.get_header_value("X-Ingine-State-Id");
+    if (hdr_state.size() > 4096u) {
+      throw BadRequest("X-Ingine-State-Id exceeds 4096-byte limit", "X-Ingine-State-Id");
+    }
+    request.dual_polarity_state_id = hdr_state;
+  }
+
+  std::shared_ptr<model::NgramCorpusRing> ring;
+  std::string tok_sha;
+  {
+    std::lock_guard<std::mutex> lk(policy_mu_);
+    ring = dual_polarity_ring_;
+    tok_sha = dual_polarity_tokenizer_sha256_;
+  }
+  if (!ring) return;
+
+  const std::uint64_t state_hash = model::hash_state_key(request.dual_polarity_state_id);
+  request.sampling.dual_polarity_state_hash = state_hash;
+  request.sampling.ngram_tokenizer_sha256 = tok_sha;
+
+  const bool has_pos = ring->positive_token_count() > 0u;
+  const bool has_tomb = ring->active_tombstone_count() > 0u;
+  if (!request.sampling.disable_ngram_draft && (has_pos || has_tomb)) {
+    request.sampling.ngram_corpus_ring = ring;
+  }
+  // Wire active negative tombstones strictly via TokenMasker (-inf logits) with ZERO KV prefix mutation.
+  if (has_tomb && supports_logit_masker_) {
+    const int vocab_size = static_cast<int>(fmt_.tokenizer().vocab_size());
+    auto dp_masker = std::make_shared<model::DualPolarityTokenMasker>(
+        ring, tok_sha, state_hash, vocab_size, request.prompt_ids, ring->min_n(), ring->max_n());
+    if (request.sampling.logit_masker) {
+      request.sampling.logit_masker =
+          std::make_shared<model::CompositeTokenMasker>(request.sampling.logit_masker, std::move(dp_masker));
+    } else {
+      request.sampling.logit_masker = std::move(dp_masker);
+    }
+  }
+}
+
+void ChatServer::handle_post_dual_polarity_positive(const httplib::Request& req, httplib::Response& res) {
+  if (!is_loopback_peer(req.remote_addr)) {
+    send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ngram/positive");
+    return;
+  }
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/ngram/positive");
+    return;
+  }
+  if (normalized_media_type(req) != "application/json") {
+    send_error(res, 415, "POST /v1/ngram/positive requires Content-Type: application/json");
+    return;
+  }
+  if (req.body.size() > kMaxDualPolarityHttpBodyBytes) {
+    send_error(res, 413, "dual-polarity request body exceeds 4 MiB limit");
+    return;
+  }
+  std::string dup_key;
+  if (has_duplicate_json_key(req.body, &dup_key)) {
+    send_error(res, 400, "duplicate JSON key rejected: '" + dup_key + "'");
+    return;
+  }
+  try {
+    const Json body = Json::parse(req.body);
+    if (!body.is_object()) throw BadRequest("request body must be a JSON object");
+    const bool has_tokens = body.contains("tokens") && !body["tokens"].is_null();
+    const bool has_text = body.contains("text") && !body["text"].is_null();
+    if (has_tokens == has_text) {
+      throw BadRequest("specify exactly one of 'tokens' or 'text'", "tokens");
+    }
+    const int vocab_size = static_cast<int>(fmt_.tokenizer().vocab_size());
+    std::vector<std::int32_t> span_tokens;
+    if (has_tokens) {
+      if (!body["tokens"].is_array() || body["tokens"].empty()) {
+        throw BadRequest("'tokens' must be a non-empty array of token IDs", "tokens");
+      }
+      span_tokens.reserve(body["tokens"].size());
+      for (const Json& tv : body["tokens"]) {
+        span_tokens.push_back(parse_strict_vocab_token(tv, vocab_size, "tokens"));
+      }
+    } else {
+      if (!body["text"].is_string() || body["text"].get_ref<const std::string&>().empty()) {
+        throw BadRequest("'text' must be a non-empty string", "text");
+      }
+      span_tokens = fmt_.tokenizer().encode(body["text"].get_ref<const std::string&>(), /*special=*/false);
+    }
+    std::string source_key = "http_positive_span";
+    if (const auto it = body.find("source_key"); it != body.end() && !it->is_null()) {
+      if (!it->is_string()) throw BadRequest("'source_key' must be a string", "source_key");
+      source_key = it->get<std::string>();
+    }
+    std::size_t indexed = 0;
+    std::string err;
+    {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      if (!verified_ledger_->record_dual_polarity_positive_span(source_key, span_tokens, &indexed, &err)) {
+        throw BadRequest(err, "tokens");
+      }
+    }
+    Json out{{"status", "ok"},
+             {"tokens_count", span_tokens.size()},
+             {"ngrams_indexed", indexed},
+             {"dual_polarity", dual_polarity_snapshot_json()}};
+    send_json(res, 200, out);
+  } catch (const BadRequest& e) {
+    send_error(res, e.status, e.what(), e.param);
+  } catch (const Json::exception& e) {
+    send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+  } catch (const std::invalid_argument& e) {
+    send_error(res, 400, e.what());
+  } catch (const std::exception& e) {
+    send_error(res, 500, e.what());
+  }
+}
+
+void ChatServer::handle_post_dual_polarity_tombstone(const httplib::Request& req, httplib::Response& res) {
+  if (!is_loopback_peer(req.remote_addr)) {
+    send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ngram/tombstone");
+    return;
+  }
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/ngram/tombstone");
+    return;
+  }
+  if (normalized_media_type(req) != "application/json") {
+    send_error(res, 415, "POST /v1/ngram/tombstone requires Content-Type: application/json");
+    return;
+  }
+  if (req.body.size() > kMaxDualPolarityHttpBodyBytes) {
+    send_error(res, 413, "dual-polarity request body exceeds 4 MiB limit");
+    return;
+  }
+  std::string dup_key;
+  if (has_duplicate_json_key(req.body, &dup_key)) {
+    send_error(res, 400, "duplicate JSON key rejected: '" + dup_key + "'");
+    return;
+  }
+  try {
+    const Json body = Json::parse(req.body);
+    if (!body.is_object()) throw BadRequest("request body must be a JSON object");
+
+    bool eternal = false;
+    if (const auto it = body.find("eternal"); it != body.end() && !it->is_null()) {
+      if (!it->is_boolean()) throw BadRequest("'eternal' must be a boolean", "eternal");
+      eternal = it->get<bool>();
+    }
+    std::string state_id;
+    if (const auto it = body.find("state_id"); it != body.end() && !it->is_null()) {
+      if (!it->is_string()) throw BadRequest("'state_id' must be a string", "state_id");
+      state_id = it->get<std::string>();
+    }
+    if (!eternal && state_id.empty()) {
+      throw BadRequest("non-eternal tombstone requires non-empty 'state_id'", "state_id");
+    }
+    std::string scope_id = "default";
+    if (const auto it = body.find("scope_id"); it != body.end() && !it->is_null()) {
+      if (!it->is_string() || it->get_ref<const std::string&>().empty()) {
+        throw BadRequest("'scope_id' must be a non-empty string", "scope_id");
+      }
+      scope_id = it->get<std::string>();
+    }
+    std::uint64_t cas_epoch = 0;
+    if (const auto it = body.find("cas_epoch"); it != body.end() && !it->is_null()) {
+      cas_epoch = parse_strict_cas_epoch(*it, "cas_epoch");
+    }
+    std::string reason = "loop_or_error_tombstone";
+    if (const auto it = body.find("reason"); it != body.end() && !it->is_null()) {
+      if (!it->is_string()) throw BadRequest("'reason' must be a string", "reason");
+      reason = it->get<std::string>();
+    }
+
+    const int vocab_size = static_cast<int>(fmt_.tokenizer().vocab_size());
+    const bool has_suf_toks = body.contains("suffix_tokens") && !body["suffix_tokens"].is_null();
+    const bool has_suf_text = body.contains("suffix_text") && !body["suffix_text"].is_null();
+    if (has_suf_toks == has_suf_text) {
+      throw BadRequest("specify exactly one of 'suffix_tokens' or 'suffix_text'", "suffix_tokens");
+    }
+    std::vector<std::int32_t> suffix_tokens;
+    if (has_suf_toks) {
+      if (!body["suffix_tokens"].is_array() || body["suffix_tokens"].empty()) {
+        throw BadRequest("'suffix_tokens' must be a non-empty array", "suffix_tokens");
+      }
+      suffix_tokens.reserve(body["suffix_tokens"].size());
+      for (const Json& tv : body["suffix_tokens"]) {
+        suffix_tokens.push_back(parse_strict_vocab_token(tv, vocab_size, "suffix_tokens"));
+      }
+    } else {
+      if (!body["suffix_text"].is_string() || body["suffix_text"].get_ref<const std::string&>().empty()) {
+        throw BadRequest("'suffix_text' must be a non-empty string", "suffix_text");
+      }
+      suffix_tokens = fmt_.tokenizer().encode(body["suffix_text"].get_ref<const std::string&>(), /*special=*/false);
+    }
+
+    const bool has_ban_tok = body.contains("ban_token") && !body["ban_token"].is_null();
+    const bool has_ban_text = body.contains("ban_text") && !body["ban_text"].is_null();
+    if (has_ban_tok == has_ban_text) {
+      throw BadRequest("specify exactly one of 'ban_token' or 'ban_text'", "ban_token");
+    }
+    std::int32_t ban_token = -1;
+    if (has_ban_tok) {
+      ban_token = parse_strict_vocab_token(body["ban_token"], vocab_size, "ban_token");
+    } else {
+      if (!body["ban_text"].is_string() || body["ban_text"].get_ref<const std::string&>().empty()) {
+        throw BadRequest("'ban_text' must be a non-empty string", "ban_text");
+      }
+      const auto enc = fmt_.tokenizer().encode(body["ban_text"].get_ref<const std::string&>(), /*special=*/false);
+      if (enc.size() != 1u || enc[0] < 0) {
+        throw BadRequest("'ban_text' must encode to exactly 1 non-negative token (use 'ban_token' for explicit ID)",
+                         "ban_text");
+      }
+      ban_token = enc[0];
+    }
+
+    bool inserted = false;
+    std::string err;
+    {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      if (!verified_ledger_->record_dual_polarity_tombstone(scope_id, state_id, suffix_tokens, ban_token, cas_epoch,
+                                                            eternal, reason, &inserted, &err)) {
+        throw BadRequest(err, "tombstone");
+      }
+    }
+    const std::uint64_t sh = eternal ? 0ULL : model::hash_state_key(state_id);
+    const std::uint64_t sufh =
+        model::detail::hash_ngram_slice(suffix_tokens.data(), static_cast<int>(suffix_tokens.size()));
+    Json out{{"status", "ok"},
+             {"inserted", inserted},
+             {"state_id", eternal ? "" : state_id},
+             {"state_hash", format_u64_hex(sh)},
+             {"suffix_hash", format_u64_hex(sufh)},
+             {"suffix_len", suffix_tokens.size()},
+             {"ban_token", ban_token},
+             {"cas_epoch", cas_epoch},
+             {"eternal", eternal},
+             {"dual_polarity", dual_polarity_snapshot_json()}};
+    send_json(res, 200, out);
+  } catch (const BadRequest& e) {
+    send_error(res, e.status, e.what(), e.param);
+  } catch (const Json::exception& e) {
+    send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+  } catch (const std::invalid_argument& e) {
+    send_error(res, 400, e.what());
+  } catch (const std::exception& e) {
+    send_error(res, 500, e.what());
+  }
+}
+
+void ChatServer::handle_post_dual_polarity_retry(const httplib::Request& req, httplib::Response& res) {
+  if (!is_loopback_peer(req.remote_addr)) {
+    send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ngram/retry");
+    return;
+  }
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/ngram/retry");
+    return;
+  }
+  if (normalized_media_type(req) != "application/json") {
+    send_error(res, 415, "POST /v1/ngram/retry requires Content-Type: application/json");
+    return;
+  }
+  if (req.body.size() > kMaxDualPolarityHttpBodyBytes) {
+    send_error(res, 413, "dual-polarity request body exceeds 4 MiB limit");
+    return;
+  }
+  std::string dup_key;
+  if (has_duplicate_json_key(req.body, &dup_key)) {
+    send_error(res, 400, "duplicate JSON key rejected: '" + dup_key + "'");
+    return;
+  }
+  try {
+    const Json body = Json::parse(req.body);
+    if (!body.is_object()) throw BadRequest("request body must be a JSON object");
+    std::string scope_id = "default";
+    if (const auto it = body.find("scope_id"); it != body.end() && !it->is_null()) {
+      if (!it->is_string() || it->get_ref<const std::string&>().empty()) {
+        throw BadRequest("'scope_id' must be a non-empty string", "scope_id");
+      }
+      scope_id = it->get<std::string>();
+    }
+    const auto sit = body.find("state_id");
+    if (sit == body.end() || !sit->is_string() || sit->get_ref<const std::string&>().empty()) {
+      throw BadRequest("'state_id' must be a non-empty string", "state_id");
+    }
+    const auto cit = body.find("cas_epoch");
+    if (cit == body.end() || cit->is_null()) {
+      throw BadRequest("'cas_epoch' is required", "cas_epoch");
+    }
+    const std::uint64_t new_epoch = parse_strict_cas_epoch(*cit, "cas_epoch");
+
+    model::DualPolarityScopeState st;
+    std::string err;
+    {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      if (!verified_ledger_->record_dual_polarity_retry(scope_id, new_epoch, sit->get_ref<const std::string&>(), &st,
+                                                        &err)) {
+        throw BadRequest(err, "cas_epoch");
+      }
+    }
+    Json out{{"status", "ok"},
+             {"scope_id", st.scope_id},
+             {"state_id", st.state_id},
+             {"state_hash", format_u64_hex(st.state_hash)},
+             {"cas_epoch", st.cas_epoch},
+             {"scope_generation", st.scope_generation},
+             {"retries_preserved_tombstones", st.retries_preserved_tombstones},
+             {"dual_polarity", dual_polarity_snapshot_json()}};
+    send_json(res, 200, out);
+  } catch (const BadRequest& e) {
+    send_error(res, e.status, e.what(), e.param);
+  } catch (const Json::exception& e) {
+    send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+  } catch (const std::invalid_argument& e) {
+    send_error(res, 400, e.what());
+  } catch (const std::exception& e) {
+    send_error(res, 500, e.what());
+  }
+}
+
+void ChatServer::handle_post_dual_polarity_scope_reset(const httplib::Request& req, httplib::Response& res) {
+  if (!is_loopback_peer(req.remote_addr)) {
+    send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ngram/scope-reset");
+    return;
+  }
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/ngram/scope-reset");
+    return;
+  }
+  if (normalized_media_type(req) != "application/json") {
+    send_error(res, 415, "POST /v1/ngram/scope-reset requires Content-Type: application/json");
+    return;
+  }
+  if (req.body.size() > kMaxDualPolarityHttpBodyBytes) {
+    send_error(res, 413, "dual-polarity request body exceeds 4 MiB limit");
+    return;
+  }
+  std::string dup_key;
+  if (has_duplicate_json_key(req.body, &dup_key)) {
+    send_error(res, 400, "duplicate JSON key rejected: '" + dup_key + "'");
+    return;
+  }
+  try {
+    const Json body = Json::parse(req.body);
+    if (!body.is_object()) throw BadRequest("request body must be a JSON object");
+    std::string scope_id = "default";
+    if (const auto it = body.find("scope_id"); it != body.end() && !it->is_null()) {
+      if (!it->is_string() || it->get_ref<const std::string&>().empty()) {
+        throw BadRequest("'scope_id' must be a non-empty string", "scope_id");
+      }
+      scope_id = it->get<std::string>();
+    }
+    const auto sit = body.find("state_id");
+    if (sit == body.end() || !sit->is_string() || sit->get_ref<const std::string&>().empty()) {
+      throw BadRequest("'state_id' must be a non-empty string", "state_id");
+    }
+    const auto cit = body.find("expected_cas_epoch");
+    if (cit == body.end() || cit->is_null()) {
+      throw BadRequest("'expected_cas_epoch' is required", "expected_cas_epoch");
+    }
+    const std::uint64_t expected_epoch = parse_strict_cas_epoch(*cit, "expected_cas_epoch");
+    const auto rit = body.find("reason");
+    if (rit == body.end() || !rit->is_string() || rit->get_ref<const std::string&>().empty()) {
+      throw BadRequest("explicit non-empty 'reason' is required for scope-reset", "reason");
+    }
+
+    std::size_t cleared = 0;
+    std::string err;
+    {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      if (!verified_ledger_->reset_dual_polarity_scope(scope_id, sit->get_ref<const std::string&>(), expected_epoch,
+                                                       rit->get_ref<const std::string&>(), &cleared, &err)) {
+        throw BadRequest(err, "expected_cas_epoch");
+      }
+    }
+    Json out{{"status", "ok"},
+             {"scope_id", scope_id},
+             {"state_id", sit->get_ref<const std::string&>()},
+             {"cleared_scoped_tombstones", cleared},
+             {"dual_polarity", dual_polarity_snapshot_json()}};
+    send_json(res, 200, out);
+  } catch (const BadRequest& e) {
+    send_error(res, e.status, e.what(), e.param);
+  } catch (const Json::exception& e) {
+    send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+  } catch (const std::invalid_argument& e) {
+    send_error(res, 400, e.what());
+  } catch (const std::exception& e) {
+    send_error(res, 500, e.what());
+  }
+}
+
 void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res) {
   const std::string path = route_path(req);
   if (path == "/health") {
@@ -1331,11 +1827,14 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     }
     health["loop_guard"] = loop_guard_stats_json();
     health["policy"] = policy_snapshot_json();
+    health["dual_polarity"] = dual_polarity_snapshot_json();
     send_json(res, 200, health);
   } else if (path == "/stats") {
     send_json(res, 200, live_stats());
   } else if (path == "/v1/policy") {
     handle_get_policy(req, res);
+  } else if (path == "/v1/ngram/dual-polarity") {
+    send_json(res, 200, dual_polarity_snapshot_json());
   } else if (path == "/v1/models") {
     res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
@@ -1452,8 +1951,13 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   const bool is_ledger_query = (path == "/v1/ledger/query");
   const bool is_ledger_sync = (path == "/v1/ledger/sync");
   const bool is_policy = (path == "/v1/policy");
+  const bool is_dp_positive = (path == "/v1/ngram/positive");
+  const bool is_dp_tombstone = (path == "/v1/ngram/tombstone");
+  const bool is_dp_retry = (path == "/v1/ngram/retry");
+  const bool is_dp_scope_reset = (path == "/v1/ngram/scope-reset");
   if (!is_openai && !is_embeddings && !is_anthropic && !is_anthropic_count && !is_ple_overlay &&
-      !is_ledger_query && !is_ledger_sync && !is_policy) {
+      !is_ledger_query && !is_ledger_sync && !is_policy && !is_dp_positive && !is_dp_tombstone &&
+      !is_dp_retry && !is_dp_scope_reset) {
     send_error(res, 404, "no route for POST " + path);
     return;
   }
@@ -1468,6 +1972,22 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   }
   if (is_policy) {
     handle_post_policy(req, res);
+    return;
+  }
+  if (is_dp_positive) {
+    handle_post_dual_polarity_positive(req, res);
+    return;
+  }
+  if (is_dp_tombstone) {
+    handle_post_dual_polarity_tombstone(req, res);
+    return;
+  }
+  if (is_dp_retry) {
+    handle_post_dual_polarity_retry(req, res);
+    return;
+  }
+  if (is_dp_scope_reset) {
+    handle_post_dual_polarity_scope_reset(req, res);
     return;
   }
   if (is_ledger_sync) {
@@ -1985,6 +2505,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       }
     }
     resolve_request_policies(req, request);
+    attach_dual_polarity_to_request(req, request);
     if (personas_) {
       try {
         request.sampling.persona = personas_->resolve(request.persona_name);
@@ -2076,6 +2597,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       return;
     }
     x->prefill_stats = x->job->wait_final_stats();
+    if (x->prefill_stats) record_dual_polarity_request_stats(x->prefill_stats->ngram_draft);
     record_loop_stats(x->req.sampling.loop_guard, x->parser.num_tokens(), x->parser.loop_witness(),
                       x->job->loop_events(), x->job->loop_bans_applied(), x->job->loop_rollbacks_applied(),
                       x->parser.tool_loop_hits());
@@ -2140,6 +2662,19 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       res.set_header("X-Ingine-Ngram-Draft-Rounds", std::to_string(x->prefill_stats->ngram_draft.verify_rounds));
       res.set_header("X-Ingine-Ngram-Draft-Accepted", std::to_string(x->prefill_stats->ngram_draft.accepted_tokens));
     }
+    if (x->prefill_stats &&
+        (x->prefill_stats->ngram_draft.dual_polarity_lookups > 0 ||
+         x->prefill_stats->ngram_draft.tombstone_hits > 0 ||
+         x->prefill_stats->ngram_draft.tombstone_tokens_masked > 0 ||
+         !x->req.dual_polarity_state_id.empty())) {
+      const auto& nd = x->prefill_stats->ngram_draft;
+      res.set_header("X-Ingine-Dual-Polarity-State-Hash", format_u64_hex(x->req.sampling.dual_polarity_state_hash));
+      res.set_header("X-Ingine-Dual-Polarity-Positive-Hits", std::to_string(nd.positive_corpus_hits));
+      res.set_header("X-Ingine-Dual-Polarity-Tombstone-Hits", std::to_string(nd.tombstone_hits));
+      res.set_header("X-Ingine-Dual-Polarity-Tokens-Masked", std::to_string(nd.tombstone_tokens_masked));
+      res.set_header("X-Ingine-Dual-Polarity-Steps-Saved", std::to_string(nd.single_pass_verify_steps_saved));
+      res.set_header("X-Ingine-Dual-Polarity-Prefix-Invalidations", "0");
+    }
     set_recall_headers(res, x->req.recall_outcome);
     set_policy_headers(res, x->req, x->job->loop_events() + x->parser.tool_loop_hits());
     send_json(res, 200, resp);
@@ -2187,6 +2722,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
           return false;
         }
         x.prefill_stats = x.job->wait_final_stats();
+        if (x.prefill_stats) record_dual_polarity_request_stats(x.prefill_stats->ngram_draft);
         record_loop_stats(x.req.sampling.loop_guard, x.parser.num_tokens(), x.parser.loop_witness(),
                           x.job->loop_events(), x.job->loop_bans_applied(), x.job->loop_rollbacks_applied(),
                           x.parser.tool_loop_hits());
@@ -2813,6 +3349,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
       return;
     }
     x->prefill_stats = x->job->wait_final_stats();
+    if (x->prefill_stats) record_dual_polarity_request_stats(x->prefill_stats->ngram_draft);
     record_loop_stats(x->req.sampling.loop_guard, x->parser.num_tokens(), x->parser.loop_witness(),
                       x->job->loop_events(), x->job->loop_bans_applied(), x->job->loop_rollbacks_applied(),
                       x->parser.tool_loop_hits());
@@ -2964,6 +3501,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
           return false;
         }
         x.prefill_stats = x.job->wait_final_stats();
+        if (x.prefill_stats) record_dual_polarity_request_stats(x.prefill_stats->ngram_draft);
         record_loop_stats(x.req.sampling.loop_guard, x.parser.num_tokens(), x.parser.loop_witness(),
                           x.job->loop_events(), x.job->loop_bans_applied(), x.job->loop_rollbacks_applied(),
                           x.parser.tool_loop_hits());

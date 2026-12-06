@@ -89,6 +89,8 @@ struct ChatRequest {
   model::ResolvedRuntimePolicies resolved_policies;
   // Historical (assistant tool call, tool result) turns extracted from messages[] for Layer-2 cycle detection.
   std::vector<HistoricalToolTurn> tool_history;
+  // Optional state scope identifier for Dual-Polarity O(1) negative tombstones (hashed to state_hash).
+  std::string dual_polarity_state_id;
 };
 
 // Parses and validates optional top-level JSON `"qsa_widen"` object (throws BadRequest on invalid schema).

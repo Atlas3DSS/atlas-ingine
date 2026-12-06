@@ -82,6 +82,7 @@ class ChatServer {
   int max_model_len() const { return max_model_len_; }
   engine::Scheduler& scheduler() { return scheduler_; }
   std::shared_ptr<VerifiedLedgerBridge> verified_ledger() const { return verified_ledger_; }
+  std::shared_ptr<model::NgramCorpusRing> dual_polarity_ring() const;
 
  private:
   void register_routes();
@@ -100,9 +101,16 @@ class ChatServer {
   Json personas_list() const;
   Json policy_snapshot_json() const;
   Json loop_guard_stats_json() const;
+  Json dual_polarity_snapshot_json() const;
   model::PolicyCapabilities effective_policy_capabilities(bool verifiable_request) const;
   void handle_get_policy(const httplib::Request& req, httplib::Response& res);
   void handle_post_policy(const httplib::Request& req, httplib::Response& res);
+  void handle_post_dual_polarity_positive(const httplib::Request& req, httplib::Response& res);
+  void handle_post_dual_polarity_tombstone(const httplib::Request& req, httplib::Response& res);
+  void handle_post_dual_polarity_retry(const httplib::Request& req, httplib::Response& res);
+  void handle_post_dual_polarity_scope_reset(const httplib::Request& req, httplib::Response& res);
+  void attach_dual_polarity_to_request(const httplib::Request& req, ChatRequest& request);
+  void record_dual_polarity_request_stats(const model::NgramDraftTelemetry& tel);
   void resolve_request_policies(const httplib::Request& req, ChatRequest& request);
   void record_loop_stats(const model::LoopDetectorConfig& cfg, int tokens_generated,
                          const std::optional<model::LoopWitness>& witness, int job_events, int job_bans,
@@ -156,6 +164,16 @@ class ChatServer {
   std::optional<bool> runtime_loop_simhash_;
   model::LoopGuardAggregateStats loop_guard_stats_{};
   std::optional<model::LoopWitness> last_loop_witness_;
+  struct DualPolarityAggregateStats {
+    std::uint64_t requests_served = 0;
+    std::uint64_t requests_with_tombstone_hits = 0;
+    std::uint64_t tokens_masked_total = 0;
+    std::uint64_t positive_accepted_tokens_total = 0;
+    std::uint64_t verify_steps_saved_total = 0;
+  };
+  std::string dual_polarity_tokenizer_sha256_;
+  std::shared_ptr<model::NgramCorpusRing> dual_polarity_ring_;  // guarded by policy_mu_
+  DualPolarityAggregateStats dual_polarity_agg_{};              // guarded by policy_mu_
   const int embedding_dim_;
   const int tap_embedding_dim_;
   const int num_tap_layers_;

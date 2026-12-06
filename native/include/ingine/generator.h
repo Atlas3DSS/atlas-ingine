@@ -139,6 +139,10 @@ struct Sampling {
   std::function<void(TokenLogprob)> on_logprob;
   // Optional per-request lossless suffix n-gram speculative drafting override (nullopt => server default).
   std::optional<NgramDraftPolicy> ngram_draft_policy;
+  // Optional shared dual-polarity corpus ring (positive verified draft spans + state-scoped tombstones).
+  std::shared_ptr<const NgramCorpusRing> ngram_corpus_ring;
+  std::string ngram_tokenizer_sha256;
+  std::uint64_t dual_polarity_state_hash = 0;  // 0 => unscoped (matches eternal tombstones only)
   // Optional channel-scoped stop-token filter (suppresses non-EOS turn stops inside <think>...</think>).
   StopChannelConfig stop_channel{};
   // Exact deterministic loop detector configuration (ForceOff guarantees bit-exact 0-ULP bypass).
