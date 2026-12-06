@@ -122,6 +122,10 @@ struct NGramTelemetry {
   std::uint64_t draft_proposed_tokens = 0;
   std::uint64_t draft_accepted_tokens = 0;
   std::uint64_t draft_auto_cooloff_steps = 0;
+  std::uint64_t draft_cost_guard_mutes = 0;
+  std::uint64_t harvest_promoted_spans = 0;
+  std::uint64_t harvest_rejected_spans = 0;
+  std::uint64_t harvest_tombstone_blocks = 0;
   // External Verified Ledger / mutable n-gram recall counters
   std::uint64_t ledger_exact_hits = 0;
   std::uint64_t ledger_ngram_hits = 0;
