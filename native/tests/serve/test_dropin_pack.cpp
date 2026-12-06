@@ -1716,6 +1716,7 @@ void test_ong6_r2_audit_remediations_b3a_b3b_c2_c3() {
   }
 
   // Boot FakeGenerator with --pack bans24.ong; responder emits the banned sequence unless masked!
+  const int vocab_sz = static_cast<int>(fmt.tokenizer().vocab_size());
   const std::vector<std::int32_t> ban0_toks = fmt.tokenizer().encode("ban_call_000_forbidden_x(1)", /*special=*/false);
   CHECK(ban0_toks.size() >= 6u);
   const std::vector<std::int32_t> safe_alt = fmt.tokenizer().encode("safe_ok", /*special=*/false);
@@ -1723,39 +1724,22 @@ void test_ong6_r2_audit_remediations_b3a_b3b_c2_c3() {
 
   FakeGenerator gen(
       fmt.tokenizer(), "ong6-r2-fake", 2048,
-      [&](std::span<const std::int32_t>) -> FakeGenerator::Output { return std::string("ban_call_000_forbidden_x(1)"); },
-      false, 0,
-      [&](std::span<const std::int32_t> prefix, int vocab_size) -> std::vector<float> {
-        std::vector<float> logits(static_cast<std::size_t>(vocab_size), -5.0f);
-        // Walk through ban0_toks greedily unless masked; fallback to safe_alt[0].
-        std::size_t matched = 0;
-        for (std::size_t m = std::min(prefix.size(), ban0_toks.size()); m > 0; --m) {
-          bool ok = true;
-          for (std::size_t j = 0; j < m; ++j) {
-            if (prefix[prefix.size() - m + j] != ban0_toks[j]) {
-              ok = false;
-              break;
-            }
-          }
-          if (ok) {
-            matched = m;
-            break;
-          }
-        }
-        const std::int32_t want = (matched < ban0_toks.size()) ? ban0_toks[matched] : fmt.stop_ids().front();
-        if (want >= 0 && want < vocab_size) logits[static_cast<std::size_t>(want)] = 10.0f;
-        if (safe_alt[0] >= 0 && safe_alt[0] < vocab_size) logits[static_cast<std::size_t>(safe_alt[0])] = 5.0f;
-        return logits;
-      });
+      [&](std::span<const std::int32_t>) -> FakeGenerator::Output { return std::string("ban_call_000_forbidden_x(1)"); });
+  gen.set_supports_ngram_draft(true);
+  gen.set_logits_responder([&](std::span<const std::int32_t>, int, std::int32_t want) -> std::vector<float> {
+    std::vector<float> logits(static_cast<std::size_t>(vocab_sz), -5.0f);
+    if (want >= 0 && want < vocab_sz) logits[static_cast<std::size_t>(want)] = 10.0f;
+    if (safe_alt[0] >= 0 && safe_alt[0] < vocab_sz) logits[static_cast<std::size_t>(safe_alt[0])] = 5.0f;
+    return logits;
+  });
 
   ServerOptions opts;
-  opts.host = "127.0.0.1";
-  opts.port = 0;
-  opts.pack_path = ong2_path.string();
+  opts.pack_path = ong2_path;
   opts.pack_options.allowed_roots = {pack_dir.path};
   ChatServer srv(gen, fmt, opts);
-  const int port = srv.start();
-  httplib::Client cli("127.0.0.1", port);
+  CHECK(srv.bind("127.0.0.1", 0));
+  srv.start();
+  httplib::Client cli("127.0.0.1", srv.port());
 
   // B3a: Verify ALL 24 ONG2 bans installed into live dual-polarity ring + /v1/pack exposes raw_ong_file_sha256.
   auto r_dp = cli.Get("/v1/ngram/dual-polarity");
