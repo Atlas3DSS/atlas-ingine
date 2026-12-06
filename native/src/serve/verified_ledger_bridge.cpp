@@ -612,6 +612,33 @@ bool source_url_is_safe_for_recall(std::string_view url) noexcept {
       url.find("xoxp-") != std::string_view::npos) {
     return false;
   }
+  auto has_prefixed_token = [&](std::string_view pfx, std::size_t min_tail) noexcept {
+    std::size_t pos = 0;
+    while ((pos = url.find(pfx, pos)) != std::string_view::npos) {
+      const bool left_ok = (pos == 0u) || !(std::isalnum(static_cast<unsigned char>(url[pos - 1u])) ||
+                                            url[pos - 1u] == '_' || url[pos - 1u] == '-');
+      if (left_ok) {
+        std::size_t j = pos + pfx.size();
+        std::size_t n = 0;
+        while (j < url.size()) {
+          const unsigned char ch = static_cast<unsigned char>(url[j]);
+          if (std::isalnum(ch) || ch == '_' || ch == '-') {
+            ++j;
+            ++n;
+          } else {
+            break;
+          }
+        }
+        if (n >= min_tail) return true;
+      }
+      pos += pfx.size();
+    }
+    return false;
+  };
+  // Block legacy OpenAI sk-<32+> and Google AIza<20+> API keys inside source_url (C2).
+  if (has_prefixed_token("sk-", 32u) || has_prefixed_token("AIza", 20u)) {
+    return false;
+  }
   return true;
 }
 

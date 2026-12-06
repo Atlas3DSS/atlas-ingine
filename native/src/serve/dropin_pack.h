@@ -104,12 +104,21 @@ struct DropinPackOptions {
   bool enforce_safe_http_roots = false;
 };
 
+// Compiled eternal negative tombstone derived from an ONG2 portable pack ban entry.
+struct PackBanEntry {
+  std::string ban_id;
+  std::string reason;
+  std::vector<std::int32_t> suffix_tokens;
+  std::int32_t ban_token = -1;
+};
+
 // Prepared off-lock artifact ready for atomic swap into ChatServer under policy_mu_.
 struct PreparedDropinPack {
   std::string source_type;  // "directory" | "ong_file" | "inline_ong"
   std::string source_path;
   std::string pack_id;
   std::string pack_sha256;
+  std::string raw_ong_file_sha256;
   std::string tokenizer_sha256;
 
   std::uint64_t indexed_files = 0;    // GREEN + YELLOW files represented in the ladder
@@ -125,6 +134,7 @@ struct PreparedDropinPack {
   std::uint64_t l1_entries = 0;
   double l1_probe_lookup_ns = 0.0;
   bool l1_probe_hit = false;
+  std::vector<PackBanEntry> ong2_bans;
 
   // L2: Verified Ledger canonical entries & JSON snapshot (GREEN extracted facts + YELLOW reversible pointers
   //     + verified read-only SQLite WAL records if present).
@@ -148,6 +158,7 @@ struct PackRuntimeStatus {
   std::string source_path;
   std::string pack_id;
   std::string pack_sha256;
+  std::string raw_ong_file_sha256;
   bool fs0075_enforced = true;
 
   std::uint64_t indexed_files = 0;
@@ -160,6 +171,7 @@ struct PackRuntimeStatus {
   bool l1_active = false;
   std::uint64_t l1_tokens = 0;
   std::uint64_t l1_entries = 0;
+  std::uint64_t l1_tombstones_installed = 0;
   int l1_min_n = 3;
   int l1_max_n = 5;
   std::string l1_tokenizer_sha256;

@@ -1340,6 +1340,14 @@ void build_l1_ring_and_probe(const std::vector<std::int32_t>& corpus_tokens, con
     out.l1_probe_lookup_ns = total_ns / static_cast<double>(kProbeIters);
     out.l1_probe_hit = (hits == kProbeIters);
   }
+  for (const PackBanEntry& ban : out.ong2_bans) {
+    if (ban.ban_token >= 0 && ban.suffix_tokens.size() >= static_cast<std::size_t>(opts.ngram_min_n) &&
+        ban.suffix_tokens.size() <= static_cast<std::size_t>(opts.ngram_max_n)) {
+      (void)ring->add_tombstone("", ban.suffix_tokens, ban.ban_token, /*cas_epoch=*/0, /*eternal=*/true,
+                                ban.reason.empty() ? std::string_view("ong2_pack_ban") : std::string_view(ban.reason),
+                                "pack_ong2");
+    }
+  }
   out.l1_ring = std::move(ring);
 }
 
@@ -2742,12 +2750,26 @@ PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& pa
       const auto ong2 = ingine::open_ngram::parse_ong2(
           std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(raw_bytes.data()), raw_bytes.size()));
       out.pack_id = ong2.metadata.pack_id;
+      out.raw_ong_file_sha256 = ingine::sha256_hex(ingine::sha256_bytes(raw_bytes.data(), raw_bytes.size()));
       pack_hasher.update("ONG2_PORTABLE:", 14);
       pack_hasher.update(raw_bytes.data(), raw_bytes.size());
       std::vector<std::string> prefixes = ong2.metadata.bpe_boundary_prefixes;
       if (prefixes.empty()) prefixes.push_back("");
       for (const auto& sp : ong2.spans) {
         ++out.voi.total_seen;
+        bool exact_banned = false;
+        for (const auto& b : ong2.bans) {
+          if ((b.flags & ingine::open_ngram::kBanFlagExactSpan) != 0u && !b.utf8.empty() &&
+              sp.utf8.find(b.utf8) != std::string::npos) {
+            exact_banned = true;
+            break;
+          }
+        }
+        if (exact_banned) {
+          ++out.voi.red;
+          record_decision(out.voi, options, sp.span_id, VoiTier::Red, "ong2_exact_ban", sp.utf8.size());
+          continue;
+        }
         if (contains_secret_content(sp.utf8)) {
           ++out.voi.red;
           ++out.voi.red_secrets;
@@ -2785,6 +2807,79 @@ PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& pa
               if (tid >= 0) corpus_tokens.push_back(tid);
             }
           }
+        }
+      }
+
+      // Compile all ONG2 portable bans into eternal Dual-Polarity tombstones (B3a).
+      // Choose the earliest split position per ban whose [min_n..max_n] suffix is unique across the pack's
+      // bans so multi-ban packs sharing common prefixes (e.g. legacy_call_000..023) install 100% distinct
+      // tombstones without collapsing onto a shared prefix.
+      struct BanTokRow {
+        const ingine::open_ngram::OpenNgramBan* ban = nullptr;
+        std::vector<std::int32_t> toks;
+      };
+      std::vector<BanTokRow> ban_rows;
+      ban_rows.reserve(ong2.bans.size());
+      const std::size_t min_n = static_cast<std::size_t>(std::max(1, options.ngram_min_n));
+      const std::size_t max_n = static_cast<std::size_t>(std::max(options.ngram_min_n, options.ngram_max_n));
+      std::map<std::vector<std::int32_t>, std::size_t> suffix_doc_freq;
+      for (const auto& b : ong2.bans) {
+        if (b.utf8.empty()) continue;
+        std::vector<std::int32_t> raw_toks = tokenizer.encode(b.utf8, /*special=*/false);
+        std::vector<std::int32_t> clean_toks;
+        clean_toks.reserve(raw_toks.size());
+        for (std::int32_t tid : raw_toks) {
+          if (tid >= 0) clean_toks.push_back(tid);
+        }
+        if (clean_toks.size() < min_n + 1u) continue;
+        std::set<std::vector<std::int32_t>> row_suffixes;
+        for (std::size_t pos = min_n; pos < clean_toks.size(); ++pos) {
+          const std::size_t slen = std::min(max_n, pos);
+          std::vector<std::int32_t> suf(clean_toks.begin() + static_cast<std::ptrdiff_t>(pos - slen),
+                                        clean_toks.begin() + static_cast<std::ptrdiff_t>(pos));
+          row_suffixes.insert(std::move(suf));
+        }
+        for (const auto& suf : row_suffixes) {
+          ++suffix_doc_freq[suf];
+        }
+        ban_rows.push_back(BanTokRow{&b, std::move(clean_toks)});
+      }
+      std::set<std::pair<std::vector<std::int32_t>, std::int32_t>> emitted_bans;
+      for (const auto& row : ban_rows) {
+        std::vector<std::int32_t> chosen_suf;
+        std::int32_t chosen_tok = -1;
+        for (std::size_t pos = min_n; pos < row.toks.size(); ++pos) {
+          const std::size_t slen = std::min(max_n, pos);
+          std::vector<std::int32_t> suf(row.toks.begin() + static_cast<std::ptrdiff_t>(pos - slen),
+                                        row.toks.begin() + static_cast<std::ptrdiff_t>(pos));
+          const std::int32_t btok = row.toks[pos];
+          if (suffix_doc_freq[suf] == 1u && !emitted_bans.count({suf, btok})) {
+            chosen_suf = std::move(suf);
+            chosen_tok = btok;
+            break;
+          }
+        }
+        if (chosen_tok < 0) {
+          for (std::size_t pos = min_n; pos < row.toks.size(); ++pos) {
+            const std::size_t slen = std::min(max_n, pos);
+            std::vector<std::int32_t> suf(row.toks.begin() + static_cast<std::ptrdiff_t>(pos - slen),
+                                          row.toks.begin() + static_cast<std::ptrdiff_t>(pos));
+            const std::int32_t btok = row.toks[pos];
+            if (!emitted_bans.count({suf, btok})) {
+              chosen_suf = std::move(suf);
+              chosen_tok = btok;
+              break;
+            }
+          }
+        }
+        if (chosen_tok >= 0 && !chosen_suf.empty()) {
+          emitted_bans.insert({chosen_suf, chosen_tok});
+          PackBanEntry entry;
+          entry.ban_id = row.ban->ban_id;
+          entry.reason = row.ban->reason.empty() ? std::string("ong2_pack_ban") : row.ban->reason;
+          entry.suffix_tokens = std::move(chosen_suf);
+          entry.ban_token = chosen_tok;
+          out.ong2_bans.push_back(std::move(entry));
         }
       }
       out.indexed_files = 1u;
@@ -2865,6 +2960,7 @@ PackJson pack_runtime_status_json(const PackRuntimeStatus& st) {
       {"source_path", st.source_path},
       {"pack_id", st.pack_id},
       {"pack_sha256", st.pack_sha256},
+      {"raw_ong_file_sha256", st.raw_ong_file_sha256},
       {"fs0075_enforced", st.fs0075_enforced},
       {"indexed_files", st.indexed_files},
       {"indexed_bytes", st.indexed_bytes},
@@ -2902,6 +2998,7 @@ PackJson pack_runtime_status_json(const PackRuntimeStatus& st) {
          {{"active", st.l1_active},
           {"tokens", st.l1_tokens},
           {"entries", st.l1_entries},
+          {"tombstones_installed", st.l1_tombstones_installed},
           {"min_n", st.l1_min_n},
           {"max_n", st.l1_max_n},
           {"tokenizer_sha256", st.l1_tokenizer_sha256},

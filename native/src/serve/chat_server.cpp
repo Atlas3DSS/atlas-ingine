@@ -1166,7 +1166,7 @@ PackRuntimeStatus ChatServer::install_prepared_pack(PreparedDropinPack&& prepare
     }
   }
 
-  // Step 3: Install L1 Open N-Gram token corpus ring atomically.
+  // Step 3: Install L1 Open N-Gram token corpus ring & any compiled ONG2 portable bans atomically.
   if (prepared.l1_ring != nullptr && prepared.l1_entries > 0u) {
     generator_.set_ngram_corpus_ring(prepared.l1_ring, tok_sha);
     if (!cli_ngram_draft_explicit_ && cli_policy_defaults_.ngram_draft == model::PolicyMode::ForceOff) {
@@ -1174,6 +1174,16 @@ PackRuntimeStatus ChatServer::install_prepared_pack(PreparedDropinPack&& prepare
     }
   } else {
     generator_.clear_ngram_corpus_ring();
+  }
+  std::uint64_t pack_tombstones_installed = 0;
+  if (dual_polarity_ring_ && !prepared.ong2_bans.empty()) {
+    for (const PackBanEntry& ban : prepared.ong2_bans) {
+      if (ban.ban_token < 0 || ban.suffix_tokens.empty()) continue;
+      const bool inserted = dual_polarity_ring_->add_tombstone(
+          "", ban.suffix_tokens, ban.ban_token, /*cas_epoch=*/0, /*eternal=*/true,
+          ban.reason.empty() ? std::string_view("ong2_pack_ban") : std::string_view(ban.reason), "pack_ong2");
+      if (inserted) ++pack_tombstones_installed;
+    }
   }
   (void)prev_ring;
 
@@ -1210,6 +1220,7 @@ PackRuntimeStatus ChatServer::install_prepared_pack(PreparedDropinPack&& prepare
   next.source_path = std::move(prepared.source_path);
   next.pack_id = std::move(prepared.pack_id);
   next.pack_sha256 = std::move(prepared.pack_sha256);
+  next.raw_ong_file_sha256 = std::move(prepared.raw_ong_file_sha256);
   next.fs0075_enforced = true;
   next.indexed_files = prepared.indexed_files;
   next.indexed_bytes = prepared.indexed_bytes;
@@ -1218,6 +1229,7 @@ PackRuntimeStatus ChatServer::install_prepared_pack(PreparedDropinPack&& prepare
   next.voi = std::move(prepared.voi);
   next.l1_tokens = prepared.l1_tokens;
   next.l1_entries = prepared.l1_entries;
+  next.l1_tombstones_installed = pack_tombstones_installed;
   next.l1_probe_lookup_ns = prepared.l1_probe_lookup_ns;
   next.l1_probe_hit = prepared.l1_probe_hit;
   next.l2_owned_by_pack = new_l2_owned;
@@ -2425,6 +2437,14 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     }
     send_json(res, 200, ple_overlay_status_json(generator_.ple_overlay_status()));
   } else if (path == "/v1/ple-overlay/export" || path == "/v1/ngram-overlay/export") {
+    if (!is_loopback_peer(req.remote_addr)) {
+      send_error(res, 403, "non-loopback requests are forbidden for /v1/ple-overlay/export");
+      return;
+    }
+    if (!is_allowed_pack_host_header(req, bound_host_)) {
+      send_error(res, 403, "foreign Host header is forbidden for /v1/ple-overlay/export");
+      return;
+    }
     if (req.has_header("Origin")) {
       send_error(res, 403, "cross-origin requests are forbidden for /v1/ple-overlay/export");
       return;
@@ -2496,6 +2516,14 @@ void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& r
   }
   if (path != "/v1/ple-overlay" && path != "/v1/ngram-overlay") {
     send_error(res, 404, "no route for DELETE " + path);
+    return;
+  }
+  if (!is_loopback_peer(req.remote_addr)) {
+    send_error(res, 403, "non-loopback requests are forbidden for DELETE /v1/ple-overlay");
+    return;
+  }
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for DELETE /v1/ple-overlay");
     return;
   }
   if (req.has_header("Origin")) {
@@ -2623,6 +2651,14 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     return;
   }
   if (is_ledger_query) {
+    if (!is_loopback_peer(req.remote_addr)) {
+      send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ledger/query");
+      return;
+    }
+    if (!is_allowed_pack_host_header(req, bound_host_)) {
+      send_error(res, 403, "foreign Host header is forbidden for POST /v1/ledger/query");
+      return;
+    }
     if (req.has_header("Origin")) {
       send_error(res, 403, "cross-origin requests are forbidden for /v1/ledger/query");
       return;
@@ -2696,6 +2732,14 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     return;
   }
   if (is_ple_overlay) {
+    if (!is_loopback_peer(req.remote_addr)) {
+      send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ple-overlay");
+      return;
+    }
+    if (!is_allowed_pack_host_header(req, bound_host_)) {
+      send_error(res, 403, "foreign Host header is forbidden for POST /v1/ple-overlay");
+      return;
+    }
     if (req.has_header("Origin")) {
       send_error(res, 403, "cross-origin requests are forbidden for /v1/ple-overlay");
       return;
@@ -2890,26 +2934,40 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     if (!parsed_body.is_object()) throw BadRequest("request body must be a JSON object");
 
     // Enforce strict iterative O(n) depth<=64 + finite-float validation on nested stringified
-    // tool_calls[].function.arguments over HTTP (zero HTTP 500s / depth or 1e400/NaN bypasses).
+    // tool_calls[].function.arguments and legacy function_call.arguments over HTTP (0 HTTP 500s).
     if (const auto mit = parsed_body.find("messages"); mit != parsed_body.end() && mit->is_array()) {
       for (const Json& msg : *mit) {
         if (!msg.is_object()) continue;
-        const auto tcit = msg.find("tool_calls");
-        if (tcit == msg.end() || !tcit->is_array()) continue;
-        for (const Json& tc : *tcit) {
-          if (!tc.is_object()) continue;
-          const auto fit = tc.find("function");
-          if (fit == tc.end() || !fit->is_object()) continue;
-          const auto ait = fit->find("arguments");
-          if (ait == fit->end() || !ait->is_string()) continue;
-          const std::string& raw_args = ait->get_ref<const std::string&>();
-          if (raw_args.empty()) continue;
-          try {
-            (void)parse_strict_http_json(raw_args, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/false);
-          } catch (const std::invalid_argument& e) {
-            throw BadRequest(std::string("invalid tool_calls[].function.arguments JSON: ") + e.what(), "messages");
-          } catch (const Json::exception& e) {
-            throw BadRequest(std::string("invalid tool_calls[].function.arguments JSON: ") + e.what(), "messages");
+        if (const auto tcit = msg.find("tool_calls"); tcit != msg.end() && tcit->is_array()) {
+          for (const Json& tc : *tcit) {
+            if (!tc.is_object()) continue;
+            const auto fit = tc.find("function");
+            if (fit == tc.end() || !fit->is_object()) continue;
+            const auto ait = fit->find("arguments");
+            if (ait == fit->end() || !ait->is_string()) continue;
+            const std::string& raw_args = ait->get_ref<const std::string&>();
+            if (raw_args.empty()) continue;
+            try {
+              (void)parse_strict_http_json(raw_args, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/false);
+            } catch (const std::invalid_argument& e) {
+              throw BadRequest(std::string("invalid tool_calls[].function.arguments JSON: ") + e.what(), "messages");
+            } catch (const Json::exception& e) {
+              throw BadRequest(std::string("invalid tool_calls[].function.arguments JSON: ") + e.what(), "messages");
+            }
+          }
+        }
+        if (const auto fcit = msg.find("function_call"); fcit != msg.end() && fcit->is_object()) {
+          if (const auto ait = fcit->find("arguments"); ait != fcit->end() && ait->is_string()) {
+            const std::string& raw_args = ait->get_ref<const std::string&>();
+            if (!raw_args.empty()) {
+              try {
+                (void)parse_strict_http_json(raw_args, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/false);
+              } catch (const std::invalid_argument& e) {
+                throw BadRequest(std::string("invalid function_call.arguments JSON: ") + e.what(), "messages");
+              } catch (const Json::exception& e) {
+                throw BadRequest(std::string("invalid function_call.arguments JSON: ") + e.what(), "messages");
+              }
+            }
           }
         }
       }

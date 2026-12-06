@@ -59,12 +59,12 @@ using ingine::serve::prepare_dropin_pack_from_path;
 using ingine::serve::validate_strict_json_no_duplicates;
 using ingine::text::ChatFormat;
 
-#define CHECK(cond)                                                                   \
-  do {                                                                                \
-    if (!(cond)) {                                                                    \
-      std::fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); \
-      std::exit(1);                                                                   \
-    }                                                                                 \
+#define CHECK(cond)                                                                         \
+  do {                                                                                      \
+    if (!(cond)) {                                                                          \
+      throw std::runtime_error(std::string(__FILE__) + ":" + std::to_string(__LINE__) +     \
+                               ": check failed: " #cond);                                   \
+    }                                                                                       \
   } while (0)
 
 struct TempDir {
@@ -1676,6 +1676,164 @@ void test_ong6_hopper_r3_fixes_and_unified_wp_interop() {
   std::printf("PASS test_ong6_hopper_r3_fixes_and_unified_wp_interop\n");
 }
 
+void test_ong6_r2_audit_remediations_b3a_b3b_c2_c3() {
+  TempDir model_dir("ong6_r2_model");
+  write_minimal_qwen_fixture(model_dir.path);
+  const ChatFormat fmt = ChatFormat::load(model_dir.path.string());
+
+  // Build a portable ONG2 binary pack with 24 unique legacy-API bans + 1 positive span (B3a).
+  TempDir pack_dir("ong6_r2_pack");
+  const std::filesystem::path ong2_path = pack_dir.path / "bans24.ong";
+  ingine::open_ngram::OpenNgramPack pack;
+  pack.metadata.pack_id = "ong6-r2-bans24";
+  pack.metadata.domain = "audit_remediation";
+  pack.metadata.created_utc = "2026-12-06T00:00:00Z";
+  pack.metadata.license = "Apache-2.0";
+  pack.metadata.min_n = 3;
+  pack.metadata.max_n = 5;
+  pack.metadata.bpe_boundary_prefixes = {"", " "};
+  pack.spans.push_back(ingine::open_ngram::OpenNgramSpan{
+      "sp_ok", "audit", 1000, "safe_gateway_port = 18443 and verified_ok = true"});
+  // Span containing an exact ban must be rejected on ingress.
+  pack.spans.push_back(ingine::open_ngram::OpenNgramSpan{
+      "sp_banned", "audit", 1000, "call ban_call_000_forbidden_x(1) now"});
+  for (int i = 0; i < 24; ++i) {
+    char idbuf[32];
+    char txtbuf[96];
+    std::snprintf(idbuf, sizeof(idbuf), "ban_%03d", i);
+    std::snprintf(txtbuf, sizeof(txtbuf), "ban_call_%03d_forbidden_x(1)", i);
+    pack.bans.push_back(ingine::open_ngram::OpenNgramBan{
+        idbuf,
+        std::string("revoked_") + idbuf,
+        static_cast<std::uint8_t>(ingine::open_ngram::kBanFlagExactSpan |
+                                  ingine::open_ngram::kBanFlagContinuationPrefix),
+        txtbuf});
+  }
+  const std::vector<std::uint8_t> raw_ong2 = ingine::open_ngram::serialize_ong2(pack);
+  {
+    std::ofstream ofs(ong2_path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(raw_ong2.data()), static_cast<std::streamsize>(raw_ong2.size()));
+  }
+
+  // Boot FakeGenerator with --pack bans24.ong; responder emits the banned sequence unless masked!
+  const std::vector<std::int32_t> ban0_toks = fmt.tokenizer().encode("ban_call_000_forbidden_x(1)", /*special=*/false);
+  CHECK(ban0_toks.size() >= 6u);
+  const std::vector<std::int32_t> safe_alt = fmt.tokenizer().encode("safe_ok", /*special=*/false);
+  CHECK(!safe_alt.empty());
+
+  FakeGenerator gen(
+      fmt.tokenizer(), "ong6-r2-fake", 2048,
+      [&](std::span<const std::int32_t>) -> FakeGenerator::Output { return std::string("ban_call_000_forbidden_x(1)"); },
+      false, 0,
+      [&](std::span<const std::int32_t> prefix, int vocab_size) -> std::vector<float> {
+        std::vector<float> logits(static_cast<std::size_t>(vocab_size), -5.0f);
+        // Walk through ban0_toks greedily unless masked; fallback to safe_alt[0].
+        std::size_t matched = 0;
+        for (std::size_t m = std::min(prefix.size(), ban0_toks.size()); m > 0; --m) {
+          bool ok = true;
+          for (std::size_t j = 0; j < m; ++j) {
+            if (prefix[prefix.size() - m + j] != ban0_toks[j]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            matched = m;
+            break;
+          }
+        }
+        const std::int32_t want = (matched < ban0_toks.size()) ? ban0_toks[matched] : fmt.stop_ids().front();
+        if (want >= 0 && want < vocab_size) logits[static_cast<std::size_t>(want)] = 10.0f;
+        if (safe_alt[0] >= 0 && safe_alt[0] < vocab_size) logits[static_cast<std::size_t>(safe_alt[0])] = 5.0f;
+        return logits;
+      });
+
+  ServerOptions opts;
+  opts.host = "127.0.0.1";
+  opts.port = 0;
+  opts.pack_path = ong2_path.string();
+  opts.pack_options.allowed_roots = {pack_dir.path};
+  ChatServer srv(gen, fmt, opts);
+  const int port = srv.start();
+  httplib::Client cli("127.0.0.1", port);
+
+  // B3a: Verify ALL 24 ONG2 bans installed into live dual-polarity ring + /v1/pack exposes raw_ong_file_sha256.
+  auto r_dp = cli.Get("/v1/ngram/dual-polarity");
+  CHECK(r_dp && r_dp->status == 200);
+  const Json dp_j = Json::parse(r_dp->body);
+  CHECK(dp_j["total_tombstones_inserted"].get<int>() == 24);
+  CHECK(dp_j["active_eternal_tombstones"].get<int>() == 24);
+
+  auto r_pk = cli.Get("/v1/pack");
+  CHECK(r_pk && r_pk->status == 200);
+  const Json pk_j = Json::parse(r_pk->body);
+  CHECK(pk_j["loaded"] == true);
+  CHECK(pk_j["raw_ong_file_sha256"].get<std::string>() ==
+        ingine::sha256_hex(ingine::sha256_bytes(raw_ong2.data(), raw_ong2.size())));
+  CHECK(pk_j["ladder"]["l1_ngram_ring"]["tombstones_installed"].get<int>() == 24);
+
+  // B3a live ban enforcement: /v1/chat/completions must NOT emit the banned sequence and must mask >=1 token!
+  const Json chat_body = {
+      {"model", "ong6-r2-fake"},
+      {"temperature", 0.0},
+      {"max_tokens", 16},
+      {"messages", Json::array({{{"role", "user"}, {"content", "emit call"}}})},
+  };
+  auto r_chat = cli.Post("/v1/chat/completions", chat_body.dump(), "application/json");
+  CHECK(r_chat && r_chat->status == 200);
+  const Json cj = Json::parse(r_chat->body);
+  const std::string gen_txt = cj["choices"][0]["message"]["content"].get<std::string>();
+  CHECK(gen_txt.find("ban_call_000_forbidden_x(1)") == std::string::npos);
+  CHECK(r_chat->has_header("X-Ingine-Dual-Polarity-Tokens-Masked"));
+  CHECK(std::stoi(r_chat->get_header_value("X-Ingine-Dual-Polarity-Tokens-Masked")) >= 1);
+
+  // B3b: Foreign Host header MUST return HTTP 403 (NOT 400!) on POST/DELETE /v1/ple-overlay, export, & ledger/query.
+  const httplib::Headers evil_host = {{"Host", "evil.example:80"}};
+  auto r_ple_post = cli.Post("/v1/ple-overlay", evil_host, "{}", "application/json");
+  CHECK(r_ple_post && r_ple_post->status == 403);
+  auto r_ple_del = cli.Delete("/v1/ple-overlay", evil_host);
+  CHECK(r_ple_del && r_ple_del->status == 403);
+  auto r_ple_exp = cli.Get("/v1/ple-overlay/export", evil_host);
+  CHECK(r_ple_exp && r_ple_exp->status == 403);
+  auto r_lq_post = cli.Post("/v1/ledger/query", evil_host, R"({"query":"x"})", "application/json");
+  CHECK(r_lq_post && r_lq_post->status == 403);
+
+  // C2: source_url_is_safe_for_recall MUST reject legacy OpenAI sk-<32+> and Google AIza<20+> keys via /v1/ledger/sync.
+  for (const std::string& bad_url :
+       {std::string("https://example.invalid/?k=sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"),
+        std::string("https://example.invalid/?k=AIzaSyA1234567890abcdefghijkLMNOPQ")}) {
+    const Json bad_sync = {
+        {"schema_version", 1},
+        {"entries",
+         Json::array({{{"namespace", "default"},
+                       {"entity_key", "C2_SECRET_KEY"},
+                       {"kind", "var"},
+                       {"canonical_value", "42"},
+                       {"source_url", bad_url}}})},
+    };
+    auto r_sync = cli.Post("/v1/ledger/sync", bad_sync.dump(), "application/json");
+    CHECK(r_sync && r_sync->status == 400);
+  }
+
+  // C3: Legacy messages[].function_call.arguments depth 1000 MUST return HTTP 400 (0 HTTP 500s).
+  std::string deep1000(1000, '[');
+  deep1000.append(1000, ']');
+  const Json fc_body = {
+      {"model", "ong6-r2-fake"},
+      {"max_tokens", 4},
+      {"messages",
+       Json::array({{{"role", "assistant"},
+                     {"content", ""},
+                     {"function_call", {{"name", "f"}, {"arguments", deep1000}}}},
+                    {{"role", "user"}, {"content", "ok"}}})},
+  };
+  auto r_fc = cli.Post("/v1/chat/completions", fc_body.dump(), "application/json");
+  CHECK(r_fc && r_fc->status == 400);
+
+  srv.stop();
+  std::printf("PASS test_ong6_r2_audit_remediations_b3a_b3b_c2_c3\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1691,6 +1849,7 @@ int main() {
     test_r2_caveats_user_ledger_root_guard_and_host_guard();
     test_r3_sqlite_toctou_global_depth_nonutf8_and_polish();
     test_ong6_hopper_r3_fixes_and_unified_wp_interop();
+    test_ong6_r2_audit_remediations_b3a_b3b_c2_c3();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAILED: %s\n", e.what());
     return 1;
