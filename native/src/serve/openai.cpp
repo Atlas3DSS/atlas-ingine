@@ -742,6 +742,19 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
       throw BadRequest(e.what(), "ngram_draft");
     }
   }
+  for (const char* sk : {"dual_polarity_state", "state_id"}) {
+    if (auto it = body.find(sk); it != body.end() && !it->is_null()) {
+      if (!it->is_string()) {
+        throw BadRequest(std::string("'") + sk + "' must be a string", sk);
+      }
+      const std::string& sv = it->get_ref<const std::string&>();
+      if (sv.size() > 4096u) {
+        throw BadRequest(std::string("'") + sk + "' exceeds 4096-byte limit", sk);
+      }
+      req.dual_polarity_state_id = sv;
+      break;
+    }
+  }
   // When no tools are declared, ban the model's tool-invoke control token if the chat format defines one.
   const bool has_tools = effective_tools.is_array() && !effective_tools.empty();
   if (!has_tools) {

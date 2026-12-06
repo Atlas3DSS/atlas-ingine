@@ -413,6 +413,37 @@ class IngineRecallClient:
         with urllib_request.urlopen(req, timeout=self.timeout_s) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    def pack_status(self) -> dict[str, Any]:
+        req = urllib_request.Request(f"{self.base_url}/v1/pack", method="GET")
+        with urllib_request.urlopen(req, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def pack_load_path(self, path: str | Path) -> dict[str, Any]:
+        payload = {"path": str(path)}
+        req = urllib_request.Request(
+            f"{self.base_url}/v1/pack",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib_request.urlopen(req, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def pack_load_inline(self, pack_manifest: dict[str, Any]) -> dict[str, Any]:
+        req = urllib_request.Request(
+            f"{self.base_url}/v1/pack",
+            data=json.dumps(pack_manifest).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib_request.urlopen(req, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def pack_delete(self) -> dict[str, Any]:
+        req = urllib_request.Request(f"{self.base_url}/v1/pack", method="DELETE")
+        with urllib_request.urlopen(req, timeout=self.timeout_s) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Verified Ledger <-> atlas-ingine bridge")
@@ -429,6 +460,16 @@ def main(argv: list[str] | None = None) -> int:
     p_sync.add_argument("--url", required=True, help="Base URL of ingine-serve (e.g. http://127.0.0.1:8000)")
     p_sync.add_argument("--include-provisional", action="store_true")
     p_sync.add_argument("--namespace", default="default")
+
+    p_pstat = sub.add_parser("pack-status", help="Query GET /v1/pack on running ingine-serve")
+    p_pstat.add_argument("--url", required=True, help="Base URL of ingine-serve")
+
+    p_pload = sub.add_parser("pack-load", help="Hot-load a local dir or .ong pack via POST /v1/pack")
+    p_pload.add_argument("--url", required=True, help="Base URL of ingine-serve")
+    p_pload.add_argument("--pack", required=True, help="Local repo/docs directory or .ong file path")
+
+    p_pdel = sub.add_parser("pack-delete", help="Detach active drop-in pack via DELETE /v1/pack")
+    p_pdel.add_argument("--url", required=True, help="Base URL of ingine-serve")
 
     args = parser.parse_args(argv)
     if args.cmd == "export":
@@ -455,6 +496,18 @@ def main(argv: list[str] | None = None) -> int:
             default_namespace=args.namespace,
         )
         sys.stdout.write(json.dumps(res, indent=2) + "\n")
+        return 0
+    if args.cmd == "pack-status":
+        client = IngineRecallClient(args.url)
+        sys.stdout.write(json.dumps(client.pack_status(), indent=2) + "\n")
+        return 0
+    if args.cmd == "pack-load":
+        client = IngineRecallClient(args.url)
+        sys.stdout.write(json.dumps(client.pack_load_path(args.pack), indent=2) + "\n")
+        return 0
+    if args.cmd == "pack-delete":
+        client = IngineRecallClient(args.url)
+        sys.stdout.write(json.dumps(client.pack_delete(), indent=2) + "\n")
         return 0
     return 2
 

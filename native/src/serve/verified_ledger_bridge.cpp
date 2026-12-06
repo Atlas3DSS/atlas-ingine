@@ -598,6 +598,50 @@ std::vector<std::pair<std::string, std::string>> extract_vl_templates(std::strin
   return out;
 }
 
+bool source_url_is_safe_for_recall(std::string_view url) noexcept {
+  if (url.empty()) return true;
+  for (unsigned char c : url) {
+    if (c < 0x20u || c == 0x7Fu) return false;
+  }
+  if (!ledger::scan_assume_default_crap(url).clean) return false;
+  // Block common embedded secret prefixes / private key markers inside source_url.
+  if (url.find("PRIVATE KEY") != std::string_view::npos || url.find("sk-proj-") != std::string_view::npos ||
+      url.find("sk-ant-") != std::string_view::npos || url.find("ghp_") != std::string_view::npos ||
+      url.find("gho_") != std::string_view::npos || url.find("github_pat_") != std::string_view::npos ||
+      url.find("AKIA") != std::string_view::npos || url.find("xoxb-") != std::string_view::npos ||
+      url.find("xoxp-") != std::string_view::npos) {
+    return false;
+  }
+  auto has_prefixed_token = [&](std::string_view pfx, std::size_t min_tail) noexcept {
+    std::size_t pos = 0;
+    while ((pos = url.find(pfx, pos)) != std::string_view::npos) {
+      const bool left_ok = (pos == 0u) || !(std::isalnum(static_cast<unsigned char>(url[pos - 1u])) ||
+                                            url[pos - 1u] == '_' || url[pos - 1u] == '-');
+      if (left_ok) {
+        std::size_t j = pos + pfx.size();
+        std::size_t n = 0;
+        while (j < url.size()) {
+          const unsigned char ch = static_cast<unsigned char>(url[j]);
+          if (std::isalnum(ch) || ch == '_' || ch == '-') {
+            ++j;
+            ++n;
+          } else {
+            break;
+          }
+        }
+        if (n >= min_tail) return true;
+      }
+      pos += pfx.size();
+    }
+    return false;
+  };
+  // Block legacy OpenAI sk-<32+> and Google AIza<20+> API keys inside source_url (C2).
+  if (has_prefixed_token("sk-", 32u) || has_prefixed_token("AIza", 20u)) {
+    return false;
+  }
+  return true;
+}
+
 std::string format_recall_block(const std::vector<ledger::RecallHit>& hits) {
   if (hits.empty()) return {};
   std::ostringstream oss;
@@ -606,7 +650,9 @@ std::string format_recall_block(const std::vector<ledger::RecallHit>& hits) {
     const auto& e = hit.entry;
     oss << "- " << e.ns << ":" << e.entity_key << " = " << e.canonical_value
         << " (kind=" << ledger::to_string(e.kind) << ", v" << e.version << ", match=" << hit.match_kind;
-    if (!e.source_url.empty()) oss << ", source=" << e.source_url;
+    if (!e.source_url.empty() && source_url_is_safe_for_recall(e.source_url)) {
+      oss << ", source=" << e.source_url;
+    }
     oss << ")\n";
   }
   oss << "[/VERIFIED_LEDGER]";
@@ -630,22 +676,58 @@ std::string export_sqlite_via_python_readonly(const std::filesystem::path& db_pa
   }
 
   static constexpr const char* kInlineVerifierPy = R"PY(
-import hashlib, json, os, sqlite3, sys, urllib.parse
+import hashlib, json, os, shutil, sqlite3, stat, sys, tempfile, urllib.parse
 from datetime import datetime, timezone
 
 db_path = os.path.abspath(sys.argv[1])
-quoted = urllib.parse.quote(db_path, safe="/:")
-conn = sqlite3.connect("file:" + quoted + "?mode=ro", uri=True)
-conn.row_factory = sqlite3.Row
+journal_path = db_path + "-journal"
+wal_path = db_path + "-wal"
+tmp_dir = None
+read_db_path = db_path
+
 try:
-    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-except sqlite3.OperationalError:
-    conn.close()
-    wal_path = db_path + "-wal"
-    if os.path.exists(wal_path) and os.path.getsize(wal_path) > 0:
-        raise
-    conn = sqlite3.connect("file:" + quoted + "?mode=ro&immutable=1", uri=True)
+    if os.path.lexists(journal_path):
+        jst = os.lstat(journal_path)
+        if not stat.S_ISREG(jst.st_mode) or jst.st_nlink != 1:
+            sys.stderr.write("unsafe sqlite rollback journal sidecar\n")
+            sys.exit(4)
+        if jst.st_size > 0:
+            # Recover hot rollback journal cleanly inside a private ephemeral copy without mutating the source DB.
+            tmp_dir = tempfile.mkdtemp(prefix="ingine_vl_jrec_")
+            os.chmod(tmp_dir, 0o700)
+            rec_db = os.path.join(tmp_dir, "ledger.db")
+            shutil.copyfile(db_path, rec_db)
+            shutil.copyfile(journal_path, rec_db + "-journal")
+            if os.path.lexists(wal_path):
+                wst = os.lstat(wal_path)
+                if not stat.S_ISREG(wst.st_mode) or wst.st_nlink != 1:
+                    sys.stderr.write("unsafe sqlite wal sidecar\n")
+                    sys.exit(4)
+                shutil.copyfile(wal_path, rec_db + "-wal")
+            rconn = sqlite3.connect(rec_db)
+            try:
+                rconn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            finally:
+                rconn.close()
+            read_db_path = rec_db
+
+    quoted = urllib.parse.quote(read_db_path, safe="/:")
+    conn = sqlite3.connect("file:" + quoted + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        conn.close()
+        if (os.path.exists(wal_path) and os.path.getsize(wal_path) > 0) or (
+            os.path.exists(journal_path) and os.path.getsize(journal_path) > 0
+        ):
+            raise
+        conn = sqlite3.connect("file:" + quoted + "?mode=ro&immutable=1", uri=True)
+        conn.row_factory = sqlite3.Row
+except Exception:
+    if tmp_dir and os.path.isdir(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    raise
 try:
     jrows = conn.execute("SELECT * FROM journal ORDER BY seq ASC").fetchall()
     live_rows = conn.execute("SELECT * FROM engrams ORDER BY namespace ASC, entity_key ASC").fetchall()
@@ -773,6 +855,8 @@ try:
     sys.stdout.write(json.dumps(snap))
 finally:
     conn.close()
+    if tmp_dir and os.path.isdir(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 )PY";
 
   int stdout_pipe[2] = {-1, -1};
@@ -877,7 +961,9 @@ finally:
 }  // namespace
 
 VerifiedLedgerBridge::VerifiedLedgerBridge(VerifiedLedgerOptions options)
-    : options_(std::move(options)), journal_head_hash_(kBridgeGenesisHash) {
+    : options_(std::move(options)),
+      journal_head_hash_(kBridgeGenesisHash),
+      dp_journal_head_hash_(kBridgeGenesisHash) {
   if (options_.default_namespace.empty()) options_.default_namespace = "default";
   if (options_.max_hits_per_turn <= 0) options_.max_hits_per_turn = 6;
   if (!options_.ledger_path.empty()) {
@@ -1012,6 +1098,10 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::status_locked() const {
 }
 
 ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::string_view json_text, bool replace_all) {
+  std::string dup_key;
+  if (has_duplicate_json_key(json_text, &dup_key)) {
+    throw std::invalid_argument("VerifiedLedgerBridge: duplicate JSON key rejected ('" + dup_key + "')");
+  }
   Json root;
   try {
     root = Json::parse(json_text);
@@ -1157,6 +1247,14 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::strin
     };
     check_text(e.entity_key, "entity_key");
     check_text(e.canonical_value, "canonical_value");
+    if (!e.source_url.empty()) {
+      check_text(e.source_url, "source_url");
+      if (!source_url_is_safe_for_recall(e.source_url)) {
+        ++quarantined_in_batch;
+        throw std::invalid_argument("ASSUME_DEFAULT_CRAP quarantine blocked unsafe source_url for '" +
+                                    e.entity_key + "'");
+      }
+    }
     for (const std::string& a : e.aliases) check_text(a, "alias");
 
     parsed.push_back(std::move(e));
@@ -1463,6 +1561,18 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::status() const {
   return status_locked();
 }
 
+std::vector<ledger::VerifiedLedgerEntry> VerifiedLedgerBridge::snapshot_entries() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  std::vector<std::string> keys;
+  keys.reserve(entries_.size());
+  for (const auto& [k, _] : entries_) keys.push_back(k);
+  std::sort(keys.begin(), keys.end());
+  std::vector<ledger::VerifiedLedgerEntry> out;
+  out.reserve(keys.size());
+  for (const std::string& k : keys) out.push_back(entries_.at(k));
+  return out;
+}
+
 void VerifiedLedgerBridge::tamper_entry_value_for_test(const std::string& ns, const std::string& entity_key,
                                                        const std::string& corrupted_value) {
   std::lock_guard<std::mutex> lock(mu_);
@@ -1471,6 +1581,247 @@ void VerifiedLedgerBridge::tamper_entry_value_for_test(const std::string& ns, co
   if (it != entries_.end()) {
     it->second.canonical_value = corrupted_value;
   }
+}
+
+std::string VerifiedLedgerBridge::compute_dp_journal_hash(const DualPolarityAuditRecord& rec) {
+  std::ostringstream oss;
+  oss << rec.prev_hash << "|" << rec.seq << "|" << rec.op << "|" << rec.scope_id << "|" << rec.state_id << "|"
+      << rec.cas_epoch << "|" << rec.ban_token << "|" << (rec.eternal ? "1" : "0") << "|" << rec.detail;
+  const std::string payload = oss.str();
+  return ingine::sha256_hex(ingine::sha256_bytes(payload.data(), payload.size()));
+}
+
+bool VerifiedLedgerBridge::verify_dp_journal_locked() const {
+  std::string prev = kBridgeGenesisHash;
+  for (std::size_t i = 0; i < dp_journal_.size(); ++i) {
+    const DualPolarityAuditRecord& rec = dp_journal_[i];
+    if (rec.seq != i + 1u) return false;
+    if (rec.prev_hash != prev) return false;
+    if (compute_dp_journal_hash(rec) != rec.entry_hash) return false;
+    prev = rec.entry_hash;
+  }
+  return dp_journal_head_hash_ == prev;
+}
+
+void VerifiedLedgerBridge::attach_dual_polarity_ring(std::shared_ptr<model::NgramCorpusRing> ring) {
+  std::lock_guard<std::mutex> lock(mu_);
+  dual_polarity_ring_ = std::move(ring);
+}
+
+std::shared_ptr<model::NgramCorpusRing> VerifiedLedgerBridge::dual_polarity_ring() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return dual_polarity_ring_;
+}
+
+bool VerifiedLedgerBridge::record_dual_polarity_positive_span(std::string_view source_key,
+                                                              std::span<const std::int32_t> tokens,
+                                                              std::size_t* indexed_out, std::string* error_out) {
+  auto fail = [&](const std::string& msg) {
+    if (error_out) *error_out = msg;
+    return false;
+  };
+  if (!source_key.empty()) {
+    const auto scan = ledger::scan_assume_default_crap(source_key);
+    if (!scan.clean) {
+      std::lock_guard<std::mutex> lock(mu_);
+      ++quarantined_total_;
+      return fail("ASSUME_DEFAULT_CRAP quarantine blocked dual-polarity source_key");
+    }
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!dual_polarity_ring_) return fail("dual_polarity_ring is not attached");
+  if (!verify_dp_journal_locked()) return fail("dual-polarity journal integrity verification failed");
+  try {
+    const std::size_t indexed = dual_polarity_ring_->add_positive_span(tokens);
+    if (indexed_out) *indexed_out = indexed;
+    DualPolarityAuditRecord rec;
+    rec.seq = dp_journal_.size() + 1u;
+    rec.prev_hash = dp_journal_head_hash_;
+    rec.op = "positive_span";
+    rec.scope_id = "corpus";
+    rec.state_id = std::string(source_key);
+    rec.detail = "tokens=" + std::to_string(tokens.size()) + ",indexed=" + std::to_string(indexed);
+    rec.entry_hash = compute_dp_journal_hash(rec);
+    dp_journal_head_hash_ = rec.entry_hash;
+    dp_journal_.push_back(std::move(rec));
+    return true;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+bool VerifiedLedgerBridge::record_dual_polarity_tombstone(std::string_view scope_id, std::string_view state_id,
+                                                          std::span<const std::int32_t> suffix_tokens,
+                                                          std::int32_t ban_token, std::uint64_t cas_epoch,
+                                                          bool eternal, std::string_view reason, bool* inserted_out,
+                                                          std::string* error_out) {
+  auto fail = [&](const std::string& msg) {
+    if (error_out) *error_out = msg;
+    return false;
+  };
+  for (std::pair<std::string_view, const char*> field :
+       {std::pair{scope_id, "scope_id"}, std::pair{state_id, "state_id"}, std::pair{reason, "reason"}}) {
+    if (!field.first.empty() && !ledger::scan_assume_default_crap(field.first).clean) {
+      std::lock_guard<std::mutex> lock(mu_);
+      ++quarantined_total_;
+      return fail(std::string("ASSUME_DEFAULT_CRAP quarantine blocked tombstone ") + field.second);
+    }
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!dual_polarity_ring_) return fail("dual_polarity_ring is not attached");
+  if (!verify_dp_journal_locked()) return fail("dual-polarity journal integrity verification failed");
+  try {
+    const bool inserted =
+        dual_polarity_ring_->add_tombstone(state_id, suffix_tokens, ban_token, cas_epoch, eternal, reason, scope_id);
+    if (inserted_out) *inserted_out = inserted;
+    DualPolarityAuditRecord rec;
+    rec.seq = dp_journal_.size() + 1u;
+    rec.prev_hash = dp_journal_head_hash_;
+    rec.op = "tombstone";
+    rec.scope_id = scope_id.empty() ? std::string("default") : std::string(scope_id);
+    rec.state_id = eternal ? std::string() : std::string(state_id);
+    rec.cas_epoch = cas_epoch;
+    rec.ban_token = ban_token;
+    rec.eternal = eternal;
+    rec.detail = std::string(reason) + (inserted ? ":inserted" : ":idempotent");
+    rec.entry_hash = compute_dp_journal_hash(rec);
+    dp_journal_head_hash_ = rec.entry_hash;
+    dp_journal_.push_back(std::move(rec));
+    return true;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+bool VerifiedLedgerBridge::record_dual_polarity_retry(std::string_view scope_id, std::uint64_t new_cas_epoch,
+                                                      std::string_view state_id,
+                                                      model::DualPolarityScopeState* state_out,
+                                                      std::string* error_out) {
+  auto fail = [&](const std::string& msg) {
+    if (error_out) *error_out = msg;
+    return false;
+  };
+  if (!state_id.empty() && !ledger::scan_assume_default_crap(state_id).clean) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++quarantined_total_;
+    return fail("ASSUME_DEFAULT_CRAP quarantine blocked retry state_id");
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!dual_polarity_ring_) return fail("dual_polarity_ring is not attached");
+  if (!verify_dp_journal_locked()) return fail("dual-polarity journal integrity verification failed");
+  try {
+    const model::DualPolarityScopeState st = dual_polarity_ring_->record_retry(scope_id, new_cas_epoch, state_id);
+    if (state_out) *state_out = st;
+    DualPolarityAuditRecord rec;
+    rec.seq = dp_journal_.size() + 1u;
+    rec.prev_hash = dp_journal_head_hash_;
+    rec.op = "retry";
+    rec.scope_id = st.scope_id;
+    rec.state_id = st.state_id;
+    rec.cas_epoch = st.cas_epoch;
+    rec.detail = "preserved_tombstones=" + std::to_string(st.retries_preserved_tombstones);
+    rec.entry_hash = compute_dp_journal_hash(rec);
+    dp_journal_head_hash_ = rec.entry_hash;
+    dp_journal_.push_back(std::move(rec));
+    return true;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+bool VerifiedLedgerBridge::reset_dual_polarity_scope(std::string_view scope_id, std::string_view state_id,
+                                                     std::uint64_t expected_cas_epoch, std::string_view reason,
+                                                     std::size_t* cleared_out, std::string* error_out) {
+  auto fail = [&](const std::string& msg) {
+    if (error_out) *error_out = msg;
+    return false;
+  };
+  if (!state_id.empty() && !ledger::scan_assume_default_crap(state_id).clean) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++quarantined_total_;
+    return fail("ASSUME_DEFAULT_CRAP quarantine blocked scope-reset state_id");
+  }
+  if (!reason.empty() && !ledger::scan_assume_default_crap(reason).clean) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++quarantined_total_;
+    return fail("ASSUME_DEFAULT_CRAP quarantine blocked scope-reset reason");
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!dual_polarity_ring_) return fail("dual_polarity_ring is not attached");
+  if (!verify_dp_journal_locked()) return fail("dual-polarity journal integrity verification failed");
+  try {
+    const std::size_t cleared = dual_polarity_ring_->reset_scope(state_id, expected_cas_epoch, reason, scope_id);
+    if (cleared_out) *cleared_out = cleared;
+    DualPolarityAuditRecord rec;
+    rec.seq = dp_journal_.size() + 1u;
+    rec.prev_hash = dp_journal_head_hash_;
+    rec.op = "scope_reset";
+    rec.scope_id = scope_id.empty() ? std::string("default") : std::string(scope_id);
+    rec.state_id = std::string(state_id);
+    rec.cas_epoch = expected_cas_epoch + 1u;
+    rec.detail = std::string(reason) + ":cleared=" + std::to_string(cleared);
+    rec.entry_hash = compute_dp_journal_hash(rec);
+    dp_journal_head_hash_ = rec.entry_hash;
+    dp_journal_.push_back(std::move(rec));
+    return true;
+  } catch (const std::exception& e) {
+    return fail(e.what());
+  }
+}
+
+bool VerifiedLedgerBridge::verify_dual_polarity_journal() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return verify_dp_journal_locked();
+}
+
+std::string VerifiedLedgerBridge::dual_polarity_journal_head_hash() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return dp_journal_head_hash_;
+}
+
+std::uint64_t VerifiedLedgerBridge::dual_polarity_journal_seq() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return dp_journal_.size();
+}
+
+bool has_duplicate_json_key(std::string_view text, std::string* dup_key_out) {
+  struct DupKeySax : nlohmann::json::json_sax_t {
+    std::vector<std::unordered_set<std::string>> frames;
+    std::string dup_key;
+    bool has_dup = false;
+
+    bool null() override { return true; }
+    bool boolean(bool) override { return true; }
+    bool number_integer(number_integer_t) override { return true; }
+    bool number_unsigned(number_unsigned_t) override { return true; }
+    bool number_float(number_float_t, const string_t&) override { return true; }
+    bool string(string_t&) override { return true; }
+    bool binary(binary_t&) override { return true; }
+    bool start_object(std::size_t) override {
+      frames.emplace_back();
+      return true;
+    }
+    bool key(string_t& val) override {
+      if (!frames.empty() && !frames.back().insert(val).second) {
+        dup_key = val;
+        has_dup = true;
+        return false;
+      }
+      return true;
+    }
+    bool end_object() override {
+      if (!frames.empty()) frames.pop_back();
+      return true;
+    }
+    bool start_array(std::size_t) override { return true; }
+    bool end_array() override { return true; }
+    bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
+  };
+
+  DupKeySax sax;
+  (void)nlohmann::json::sax_parse(text.begin(), text.end(), &sax);
+  if (sax.has_dup && dup_key_out) *dup_key_out = sax.dup_key;
+  return sax.has_dup;
 }
 
 std::string extract_latest_user_message_text(const Json& messages) {
@@ -1595,6 +1946,28 @@ Json miss_gate_decision_json(const ledger::MissGateDecision& d) {
               {"threshold", d.threshold},
               {"reason", d.reason},
               {"features", logprob_uncertainty_1x_json(d.features)}};
+}
+
+Json dual_polarity_ring_stats_json(const model::DualPolarityRingStats& st) {
+  return Json{{"tokenizer_sha256", st.tokenizer_sha256},
+              {"min_n", st.min_n},
+              {"max_n", st.max_n},
+              {"positive_tokens", st.positive_tokens},
+              {"positive_spans_added", st.positive_spans_added},
+              {"active_scoped_tombstones", st.active_scoped_tombstones},
+              {"active_eternal_tombstones", st.active_eternal_tombstones},
+              {"total_tombstones_inserted", st.total_tombstones_inserted},
+              {"lookups_total", st.lookups_total},
+              {"positive_hits_total", st.positive_hits_total},
+              {"tombstone_hits_total", st.tombstone_hits_total},
+              {"positive_suppressed_total", st.positive_suppressed_total},
+              {"retries_attempted_total", st.retries_attempted_total},
+              {"retries_preserving_tombstones_total", st.retries_preserving_tombstones_total},
+              {"scope_resets_total", st.scope_resets_total},
+              {"cas_rewinds_rejected_total", st.cas_rewinds_rejected_total},
+              {"cas_conflicts_rejected_total", st.cas_conflicts_rejected_total},
+              {"sentinel_rejections_total", st.sentinel_rejections_total},
+              {"prefix_cache_invalidations", st.prefix_cache_invalidations}};
 }
 
 }  // namespace ingine::serve

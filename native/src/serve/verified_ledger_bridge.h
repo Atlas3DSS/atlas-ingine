@@ -5,14 +5,17 @@
 // via bounded read-only Python sqlite3 subprocess (fork/exec, never shell).
 #pragma once
 
+#include "ingine/ngram_drafter.h"
 #include "ingine/verified_ledger_recall.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -68,12 +71,48 @@ class VerifiedLedgerBridge {
   bool is_loaded() const;
   ledger::RecallMode default_mode() const;
   ledger::VerifiedLedgerStatus status() const;
+  std::vector<ledger::VerifiedLedgerEntry> snapshot_entries() const;
 
   // Test-only tamper hook to prove fail-closed TamperDetected refusal on subsequent query/verify.
   void tamper_entry_value_for_test(const std::string& ns, const std::string& entity_key,
                                    const std::string& corrupted_value);
 
+  // Dual-Polarity O(1) N-gram custody (positive verified spans + state-scoped MVM_04 negative tombstones).
+  // Attached ring is strictly tokenizer-pinned; all mutations pass ASSUME_DEFAULT_CRAP + <0 sentinel guards
+  // and append to a dedicated SHA-256 hash-chained dual-polarity audit journal.
+  void attach_dual_polarity_ring(std::shared_ptr<model::NgramCorpusRing> ring);
+  std::shared_ptr<model::NgramCorpusRing> dual_polarity_ring() const;
+
+  bool record_dual_polarity_positive_span(std::string_view source_key, std::span<const std::int32_t> tokens,
+                                          std::size_t* indexed_out = nullptr, std::string* error_out = nullptr);
+  bool record_dual_polarity_tombstone(std::string_view scope_id, std::string_view state_id,
+                                      std::span<const std::int32_t> suffix_tokens, std::int32_t ban_token,
+                                      std::uint64_t cas_epoch, bool eternal, std::string_view reason,
+                                      bool* inserted_out = nullptr, std::string* error_out = nullptr);
+  bool record_dual_polarity_retry(std::string_view scope_id, std::uint64_t new_cas_epoch, std::string_view state_id,
+                                  model::DualPolarityScopeState* state_out = nullptr, std::string* error_out = nullptr);
+  bool reset_dual_polarity_scope(std::string_view scope_id, std::string_view state_id,
+                                 std::uint64_t expected_cas_epoch, std::string_view reason,
+                                 std::size_t* cleared_out = nullptr, std::string* error_out = nullptr);
+  bool verify_dual_polarity_journal() const;
+  std::string dual_polarity_journal_head_hash() const;
+  std::uint64_t dual_polarity_journal_seq() const;
+
  private:
+  struct DualPolarityAuditRecord {
+    std::uint64_t seq = 0;
+    std::string prev_hash;
+    std::string entry_hash;
+    std::string op;  // "positive_span" | "tombstone" | "retry" | "scope_reset"
+    std::string scope_id;
+    std::string state_id;
+    std::uint64_t cas_epoch = 0;
+    std::int32_t ban_token = -1;
+    bool eternal = false;
+    std::string detail;
+  };
+  static std::string compute_dp_journal_hash(const DualPolarityAuditRecord& rec);
+  bool verify_dp_journal_locked() const;
   struct JournalRecord {
     std::uint64_t seq = 0;
     std::string prev_hash;
@@ -120,7 +159,14 @@ class VerifiedLedgerBridge {
   std::uint64_t quarantined_total_ = 0;
   std::uint64_t cas_conflicts_total_ = 0;
   std::uint64_t root_prefix_preserved_total_ = 0;
+
+  std::shared_ptr<model::NgramCorpusRing> dual_polarity_ring_;
+  std::string dp_journal_head_hash_;
+  std::vector<DualPolarityAuditRecord> dp_journal_;
 };
+
+// Strict RFC 8259 duplicate JSON object-key detector (FS-0161: fail closed on duplicate keys anywhere in tree).
+bool has_duplicate_json_key(std::string_view text, std::string* dup_key_out = nullptr);
 
 // Extracts text from the latest `user` message (strictly after system/developer turns) for recall lookup.
 std::string extract_latest_user_message_text(const Json& messages);
@@ -134,5 +180,6 @@ Json verified_ledger_status_json(const ledger::VerifiedLedgerStatus& st);
 Json recall_query_result_json(const ledger::RecallQueryResult& res);
 Json logprob_uncertainty_1x_json(const ledger::LogprobUncertainty1x& feat);
 Json miss_gate_decision_json(const ledger::MissGateDecision& dec);
+Json dual_polarity_ring_stats_json(const model::DualPolarityRingStats& st);
 
 }  // namespace ingine::serve

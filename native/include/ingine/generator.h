@@ -139,6 +139,10 @@ struct Sampling {
   std::function<void(TokenLogprob)> on_logprob;
   // Optional per-request lossless suffix n-gram speculative drafting override (nullopt => server default).
   std::optional<NgramDraftPolicy> ngram_draft_policy;
+  // Optional shared dual-polarity corpus ring (positive verified draft spans + state-scoped tombstones).
+  std::shared_ptr<const NgramCorpusRing> ngram_corpus_ring;
+  std::string ngram_tokenizer_sha256;
+  std::uint64_t dual_polarity_state_hash = 0;  // 0 => unscoped (matches eternal tombstones only)
   // Optional channel-scoped stop-token filter (suppresses non-EOS turn stops inside <think>...</think>).
   StopChannelConfig stop_channel{};
   // Exact deterministic loop detector configuration (ForceOff guarantees bit-exact 0-ULP bypass).
@@ -698,6 +702,34 @@ class Generator {
   virtual PleOverlayStatus clear_ple_overlay() {
     throw std::invalid_argument("ple_overlay is not supported by this generator backend");
   }
+
+  // ---- Optional L1 Open N-Gram token corpus ring attachment (tokenizer-pinned, fail-closed on mismatch)
+  virtual void set_ngram_corpus_ring(std::shared_ptr<const NgramCorpusRing> ring,
+                                     std::string tokenizer_sha256) {
+    std::lock_guard<std::mutex> lk(base_ngram_corpus_mu_);
+    base_ngram_corpus_ring_ = std::move(ring);
+    base_ngram_corpus_tokenizer_sha256_ = std::move(tokenizer_sha256);
+  }
+  virtual void clear_ngram_corpus_ring() {
+    std::lock_guard<std::mutex> lk(base_ngram_corpus_mu_);
+    base_ngram_corpus_ring_.reset();
+    base_ngram_corpus_tokenizer_sha256_.clear();
+  }
+  virtual std::shared_ptr<const NgramCorpusRing> ngram_corpus_ring() const {
+    std::lock_guard<std::mutex> lk(base_ngram_corpus_mu_);
+    return base_ngram_corpus_ring_;
+  }
+  virtual std::string ngram_corpus_tokenizer_sha256() const {
+    std::lock_guard<std::mutex> lk(base_ngram_corpus_mu_);
+    return base_ngram_corpus_tokenizer_sha256_;
+  }
+
+ private:
+  mutable std::mutex base_ngram_corpus_mu_;
+  std::shared_ptr<const NgramCorpusRing> base_ngram_corpus_ring_;
+  std::string base_ngram_corpus_tokenizer_sha256_;
+
+ public:
 
   // Runtime capability snapshot consumed by runtime_policy.h (fail-loud ForceOn & Auto gating).
   PolicyCapabilities policy_capabilities(bool verifiable_request = false) const {
