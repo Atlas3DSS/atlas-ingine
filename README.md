@@ -248,6 +248,23 @@ A *Plato's Key* is a small closed-form linear matrix (`22.5` to `271 MiB`, zero 
 
 ---
 
+## Modular standalone MIT tools (zero dependencies)
+
+Each verification and metrology primitive below is also published as a small, standalone MIT-licensed repository so any project can adopt or audit one piece independently:
+
+| Repository | Role | Live / Endpoints |
+|---|---|---|
+| [`Atlas3DSS/atlas-verified-ledger`](https://github.com/Atlas3DSS/atlas-verified-ledger) | Exact-rational SQLite CAS ledger with hash-chained receipts | CLI / library |
+| [`Atlas3DSS/atlas-nvml-joules`](https://github.com/Atlas3DSS/atlas-nvml-joules) | `20 Hz` NVML trapezoidal energy logger with fail-closed validation | CLI / library |
+| [`Atlas3DSS/atlas-audit-hygiene`](https://github.com/Atlas3DSS/atlas-audit-hygiene) | Secret, PII, GPU-UUID, FIFO, PNG-chunk, and `SHA256SUMS` scanner | CLI / CI gate |
+| [`Atlas3DSS/at-receipt-membrane`](https://github.com/Atlas3DSS/at-receipt-membrane) | `<400 B` SHA-256 verification receipts without storing third-party raw dumps | CLI / ATProto-MCP |
+| [`Atlas3DSS/voi-gate-bench`](https://github.com/Atlas3DSS/voi-gate-bench) | Verification-gate Value-of-Information benchmark & client-side CSV replay | [Interactive viewer](https://atlas3dss.github.io/voi-gate-bench/) (`Human · Centaur · Agent`) |
+| [`Atlas3DSS/pke-meter`](https://github.com/Atlas3DSS/pke-meter) | Plug-in JSON cartridge scanner, Kaleidoscope palette tool & local counterfactual bench | [Interactive demo](https://atlas3dss.github.io/pke-meter/) |
+| [`Atlas3DSS/your-prs-matter`](https://github.com/Atlas3DSS/your-prs-matter) | Open append-only record crediting quiet external OSS contributors | [Live viewer](https://atlas3dss.github.io/your-prs-matter/) |
+| [`Atlas3D/verified-ledger-ratchet2-raw-traces`](https://huggingface.co/datasets/Atlas3D/verified-ledger-ratchet2-raw-traces) | Public Hugging Face raw JSONL, Parquet & NVML verification traces (`428` files) | Hugging Face Dataset |
+
+---
+
 ## Companion research & open weights
 
 - **[`Atlas3DSS/monkey-musings`](https://github.com/Atlas3DSS/monkey-musings):** Empirical ML notes and open artifacts on `50%` MoE expert pruning (`Qwen3.5-35B-A3B`, `Kimi-Linear-48B`, `Ergo 1.1T`), cross-model activation alignment, finite-precision residual isolation, and verification prototypes.
