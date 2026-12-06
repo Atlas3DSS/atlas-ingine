@@ -2786,6 +2786,206 @@ class EngineGenerator final : public Generator {
 
     const float* cur_logits = static_cast<const float*>(logits_.p);
     std::array<std::vector<ActT>, NUM_FULL_VISITS> empty_obs_q;
+    auto maybe_compact_decode = [&]() -> bool {
+      if (active_len + 1 >= options_.max_ctx) {
+        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, empty_obs_q, cfg, ram_store, logical_pos,
+                                      req_sha, model_sha)) {
+          ++compactions_done;
+          stats.elastic_compactions = compactions_done;
+          record_store_stats();
+          return true;
+        }
+        return false;
+      }
+      if (window_overridden && active_len > cfg.vram_max_tokens) {
+        // An explicit window also bounds decode growth; without one decode compacts only when the State is full.
+        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, empty_obs_q, cfg, ram_store, logical_pos,
+                                      req_sha, model_sha)) {
+          ++compactions_done;
+          stats.elastic_compactions = compactions_done;
+          record_store_stats();
+        }
+      }
+      return true;
+    };
+
+    const NgramDraftConfig nd_cfg =
+        resolve_elastic_ngram_config(options_.ngram_draft, sampling.ngram_draft_policy, prompt.size(),
+                                     /*apply_auto_floor=*/true);
+    const bool use_ngram_draft = elastic_ngram_draft_active(
+        nd_cfg, sampling.disable_ngram_draft, sampling.logit_masker != nullptr, !rt_.verify_widths().empty());
+
+    if (use_ngram_draft) {
+      const auto widths = rt_.verify_widths();
+      const int max_verify_w = *std::max_element(widths.begin(), widths.end());
+      SuffixNgramDrafter drafter(nd_cfg);
+      drafter.prime(prompt);
+      std::mt19937_64 host_rng(rng.seed ^ 0x6c62272e07bb0142ull);
+
+      std::int32_t anchor = sample_step(cur_logits, 0);
+      stats.prefill_seconds = seconds_since(t);
+      if (on_prefill) on_prefill(stats);
+      t = std::chrono::steady_clock::now();
+
+      int emitted = 1;
+      stats.generated_tokens = 1;
+      const std::int32_t first_out[1] = {anchor};
+      const bool first_go = on_tokens(first_out);
+      if (!first_go || is_stop(anchor) || check_loop(anchor) || emitted >= max_new_tokens) {
+        stats.ngram_draft = drafter.telemetry();
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        stats.decode_seconds = seconds_since(t);
+        commit_elastic_park();
+        forget_state();
+        return;
+      }
+      drafter.append(anchor);
+
+      std::array<std::int32_t, kNgramDraftMaxGamma> draft_buf{};
+      std::vector<std::int32_t> verify_in;
+      std::vector<float> verify_logits_host;
+      DeviceBuffer verify_toks_dev;
+      PinnedHostBuffer verify_toks_host;
+      const bool greedy_gpu_verify = (sampling.temperature <= 0.0f) && !sampling.logprobs && sampling.forced.empty();
+      if (greedy_gpu_verify) {
+        verify_toks_dev = DeviceBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
+        verify_toks_host = PinnedHostBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
+      }
+
+      while (emitted < max_new_tokens) {
+        if (!maybe_compact_decode()) break;
+        const int phys_room = options_.max_ctx - active_len;
+        const int logical_room = max_model_len() - logical_pos;
+        const int step_room = std::min(phys_room, logical_room);
+        if (step_room < 1) break;
+        const int remaining = max_new_tokens - emitted;
+
+        ElasticNgramStepPlan plan{0, 1};
+        if (remaining >= 2 && max_verify_w >= 2 && step_room >= 2) {
+          const int max_k = std::min({remaining - 1, step_room - 1, max_verify_w - 1, kNgramDraftMaxGamma});
+          const int proposed_k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
+          plan = select_elastic_ngram_verify_width(proposed_k, remaining, phys_room, logical_room, widths);
+        }
+
+        const std::int64_t full_off = std::int64_t(logical_pos) - std::int64_t(active_len);
+        if (plan.k <= 0) {
+          // Zero-throwaway miss bypass: single width-1 eager elastic decode step.
+          const std::int32_t one_in[1] = {anchor};
+          rt_.set_inputs(one_in, logical_pos);
+          const float* row = rt_.run_step_eager(1, full_off);
+          active_lpos.push_back(std::int64_t(logical_pos));
+          ++logical_pos;
+          ++active_len;
+          const std::int32_t next_tok = sample_step(row, emitted);
+          ++emitted;
+          stats.generated_tokens = emitted;
+          const std::int32_t out_one[1] = {next_tok};
+          const bool go_on = on_tokens(out_one);
+          if (!go_on || is_stop(next_tok) || check_loop(next_tok) || emitted >= max_new_tokens) break;
+          drafter.append(next_tok);
+          anchor = next_tok;
+          continue;
+        }
+
+        // Lossless elastic-arm3 verify: save_verify / run_step_eager(chosen_m, full_off) / rollback.
+        const int k = plan.k;
+        const int chosen_m = plan.chosen_m;
+        verify_in.assign(static_cast<std::size_t>(chosen_m), 0);
+        verify_in[0] = anchor;
+        for (int j = 0; j < k; ++j) verify_in[static_cast<std::size_t>(1 + j)] = draft_buf[static_cast<std::size_t>(j)];
+        rt_.set_inputs(verify_in, logical_pos);
+        rt_.save_verify(logical_pos, chosen_m);
+        const float* dev_logits = rt_.run_step_eager(chosen_m, full_off);
+
+        const int W = 1 + k;
+        NgramVerifyResult vres;
+        if (greedy_gpu_verify) {
+          head::sample(dev_logits, W, UNPADDED_VOCAB, UNPADDED_VOCAB, params, rng,
+                       static_cast<std::int32_t*>(verify_toks_dev.p), stream);
+          CUDA_CHECK(cudaMemcpyAsync(verify_toks_host.data(), verify_toks_dev.p,
+                                     static_cast<std::size_t>(W) * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                     stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          const auto* sampled_ids = static_cast<const std::int32_t*>(verify_toks_host.data());
+          vres.all_accepted = true;
+          for (int j = 0; j < k; ++j) {
+            const std::int32_t target_tok = sampled_ids[j];
+            if (target_tok == draft_buf[static_cast<std::size_t>(j)]) {
+              vres.emitted[static_cast<std::size_t>(vres.count++)] = target_tok;
+              vres.accepted++;
+            } else {
+              vres.emitted[static_cast<std::size_t>(vres.count++)] = target_tok;
+              vres.all_accepted = false;
+              break;
+            }
+          }
+          if (vres.all_accepted) {
+            vres.emitted[static_cast<std::size_t>(vres.count++)] = sampled_ids[k];
+          }
+        } else {
+          verify_logits_host.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(UNPADDED_VOCAB));
+          CUDA_CHECK(cudaMemcpyAsync(verify_logits_host.data(), dev_logits,
+                                     verify_logits_host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+
+          NgramVerifySampling vsamp;
+          vsamp.temperature = sampling.temperature;
+          vsamp.top_p = sampling.top_p;
+          vsamp.top_k = sampling.top_k;
+          vsamp.banned_tokens = sampling.banned_tokens;
+          vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+          vsamp.top_logprobs = sampling.top_logprobs;
+          if (!sampling.forced.empty() && static_cast<std::size_t>(emitted) < sampling.forced.size()) {
+            vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(emitted));
+          }
+          vres = verify_ngram_drafts(std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)),
+                                     verify_logits_host, UNPADDED_VOCAB, vsamp, host_rng);
+        }
+
+        drafter.record_verification(k, vres.accepted);
+        stats.spec_rounds += 1;
+        stats.spec_accepted += vres.accepted;
+
+        const bool want_lp = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+        std::array<std::int32_t, kNgramDraftMaxGamma + 1> emit_buf{};
+        int take = 0;
+        bool stopped = false;
+        for (int j = 0; j < vres.count && emitted < max_new_tokens; ++j) {
+          const std::int32_t tok = vres.emitted[static_cast<std::size_t>(j)];
+          if (want_lp) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
+          emit_buf[static_cast<std::size_t>(take++)] = tok;
+          ++emitted;
+          if (is_stop(tok) || check_loop(tok)) {
+            stopped = true;
+            break;
+          }
+        }
+        stats.generated_tokens = emitted;
+        const bool go_on =
+            (take > 0) ? on_tokens(std::span<const std::int32_t>(emit_buf.data(), static_cast<std::size_t>(take)))
+                       : true;
+        const bool ending = (!go_on || stopped || emitted >= max_new_tokens);
+        const int commit = elastic_ngram_commit_count(vres.accepted, take, ending, chosen_m);
+        if (commit < chosen_m) {
+          rt_.rollback(logical_pos, commit, chosen_m);
+        }
+        for (int c = 0; c < commit; ++c) {
+          active_lpos.push_back(std::int64_t(logical_pos + c));
+        }
+        logical_pos += commit;
+        active_len += commit;
+        if (ending) break;
+        for (int j = 0; j < take; ++j) drafter.append(emit_buf[static_cast<std::size_t>(j)]);
+        anchor = emit_buf[static_cast<std::size_t>(take - 1)];
+      }
+      stats.ngram_draft = drafter.telemetry();
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      stats.decode_seconds = seconds_since(t);
+      commit_elastic_park();
+      forget_state();
+      return;
+    }
+
     for (int i = 0; i < max_new_tokens; ++i) {
       const std::int32_t token = sample_step(cur_logits, i);
       if (i == 0) {
@@ -2799,24 +2999,7 @@ class EngineGenerator final : public Generator {
       const bool go_on = on_tokens(out);
       if (i + 1 == max_new_tokens || is_stop(token) || check_loop(token) || !go_on) break;
 
-      if (active_len + 1 >= options_.max_ctx) {
-        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, empty_obs_q, cfg, ram_store, logical_pos,
-                                      req_sha, model_sha)) {
-          ++compactions_done;
-          stats.elastic_compactions = compactions_done;
-          record_store_stats();
-        } else {
-          break;
-        }
-      } else if (window_overridden && active_len > cfg.vram_max_tokens) {
-        // An explicit window also bounds decode growth; without one decode compacts only when the State is full.
-        if (compact_active_state_arm3(st, active_len, active_lpos, prompt, empty_obs_q, cfg, ram_store, logical_pos,
-                                      req_sha, model_sha)) {
-          ++compactions_done;
-          stats.elastic_compactions = compactions_done;
-          record_store_stats();
-        }
-      }
+      if (!maybe_compact_decode()) break;
       const std::int64_t full_off = std::int64_t(logical_pos) - std::int64_t(active_len);
       rt_.set_inputs(out, logical_pos);
       cur_logits = rt_.run_step_eager(1, full_off);
