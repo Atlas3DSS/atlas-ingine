@@ -842,8 +842,8 @@ bool Glm5RuntimeBackend::step_slot_prefill(int slot, std::int32_t& first_token, 
   }
   bs.prefill_work_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
-  const std::int32_t sampled = sample_next_token(logits, bs.sampling, bs.rng);
-  first_token = bs.sampling.forced.empty() ? sampled : bs.sampling.forced[0];
+  const std::int32_t forced_t = bs.sampling.forced.empty() ? -1 : bs.sampling.forced[0];
+  first_token = sample_next_token(logits, bs.sampling, bs.rng, forced_t);
   if (first_token < 0 || first_token >= cfg_.vocab_size) {
     throw std::out_of_range("Glm5RuntimeBackend::step_slot_prefill: forced token id out of vocab");
   }
@@ -907,11 +907,11 @@ void Glm5RuntimeBackend::step_slots(std::span<const ingine::model::BatchSlotStep
     auto& bs = batch_slots_[static_cast<std::size_t>(slot_ids[i])];
     const std::span<const float> row_logits(logits_bv.data() + i * static_cast<std::size_t>(V),
                                             static_cast<std::size_t>(V));
-    const std::int32_t sampled = sample_next_token(row_logits, bs.sampling, bs.rng);
-    std::int32_t next_tok = sampled;
-    if (!bs.sampling.forced.empty() && bs.generated_steps < static_cast<int>(bs.sampling.forced.size())) {
-      next_tok = bs.sampling.forced[static_cast<std::size_t>(bs.generated_steps)];
-    }
+    const std::int32_t forced_t =
+        (!bs.sampling.forced.empty() && bs.generated_steps < static_cast<int>(bs.sampling.forced.size()))
+            ? bs.sampling.forced[static_cast<std::size_t>(bs.generated_steps)]
+            : -1;
+    const std::int32_t next_tok = sample_next_token(row_logits, bs.sampling, bs.rng, forced_t);
     if (next_tok < 0 || next_tok >= V) {
       throw std::out_of_range("Glm5RuntimeBackend::step_slots: forced token id out of vocab");
     }
@@ -940,7 +940,8 @@ void Glm5RuntimeBackend::release_slot(int slot) {
 
 std::int32_t Glm5RuntimeBackend::sample_next_token(std::span<const float> logits,
                                                    const ingine::model::Sampling& sampling,
-                                                   std::mt19937_64& rng) const {
+                                                   std::mt19937_64& rng,
+                                                   std::int32_t forced_token) const {
   const int V = cfg_.vocab_size;
   if (static_cast<int>(logits.size()) != V) {
     throw std::invalid_argument("Glm5RuntimeBackend::sample_next_token: logit length != vocab_size");
@@ -956,6 +957,24 @@ std::int32_t Glm5RuntimeBackend::sample_next_token(std::span<const float> logits
     mask_words.assign(sampling.logit_masker->mask_words(), 0u);
     use_mask = sampling.logit_masker->fill_mask(mask_words.data(), mask_words.size());
   }
+  const std::span<const std::uint32_t> mask_span =
+      use_mask ? std::span<const std::uint32_t>(mask_words) : std::span<const std::uint32_t>{};
+
+  auto emit_lp = [&](std::int32_t chosen) {
+    if (sampling.logprobs && sampling.on_logprob) {
+      sampling.on_logprob(ingine::model::compute_token_logprob(
+          logits, chosen, sampling.top_logprobs, sampling.banned_tokens, mask_span));
+    }
+  };
+
+  if (forced_token >= 0) {
+    if (forced_token >= V) {
+      throw std::out_of_range("Glm5RuntimeBackend: forced token id out of vocab");
+    }
+    emit_lp(forced_token);
+    return forced_token;
+  }
+
   auto is_masked = [&](int tok) -> bool {
     if (is_banned(tok)) return true;
     if (use_mask) {
@@ -985,6 +1004,7 @@ std::int32_t Glm5RuntimeBackend::sample_next_token(std::span<const float> logits
     if (best_id < 0) {
       throw std::invalid_argument("Glm5RuntimeBackend: all vocabulary tokens banned or masked");
     }
+    emit_lp(best_id);
     return best_id;
   }
 
@@ -1033,11 +1053,16 @@ std::int32_t Glm5RuntimeBackend::sample_next_token(std::span<const float> logits
   for (std::size_t i = 0; i < keep; ++i) norm_keep += probs[i];
   const double u = std::uniform_real_distribution<double>(0.0, norm_keep)(rng);
   double acc = 0.0;
+  std::int32_t chosen = cands[0].first;
   for (std::size_t i = 0; i < keep; ++i) {
     acc += probs[i];
-    if (u <= acc || i + 1 == keep) return cands[i].first;
+    if (u <= acc || i + 1 == keep) {
+      chosen = cands[i].first;
+      break;
+    }
   }
-  return cands[0].first;
+  emit_lp(chosen);
+  return chosen;
 }
 
 ingine::model::GenerateStats Glm5RuntimeBackend::generate(
@@ -1198,27 +1223,137 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
   std::mt19937_64 rng(sampling.seed.value_or(bcfg_.default_rng_seed));
 
   const auto t_decode0 = std::chrono::steady_clock::now();
-  for (int step = 0; step < eff_max_new; ++step) {
-    const std::int32_t sampled = sample_next_token(cur_logits, sampling, rng);
-    const std::int32_t next_tok = sampling.forced.empty() ? sampled : sampling.forced[static_cast<std::size_t>(step)];
-    if (next_tok < 0 || next_tok >= cfg_.vocab_size) {
-      throw std::out_of_range("Glm5RuntimeBackend: forced token id out of vocab");
-    }
-    if (sampling.logit_masker) {
-      sampling.logit_masker->advance(next_tok);
+
+  ingine::model::NgramDraftConfig nd_cfg = bcfg_.ngram_draft;
+  if (sampling.ngram_draft_policy.has_value()) {
+    nd_cfg.policy = *sampling.ngram_draft_policy;
+  }
+  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.logit_masker && !runner_->slot_thermal_active(0);
+  ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{});
+  if (use_ngram_draft) {
+    drafter.prime(req.prompt.ids);
+  }
+
+  std::array<std::int32_t, ingine::model::kNgramDraftMaxGamma> draft_buf{};
+  std::vector<std::int32_t> verify_in;
+  int step = 0;
+  bool have_anchor = false;
+  std::int32_t anchor_tok = 0;
+
+  while (step < eff_max_new) {
+    if (!have_anchor) {
+      const std::int32_t forced_t =
+          sampling.forced.empty() ? -1 : sampling.forced[static_cast<std::size_t>(step)];
+      anchor_tok = sample_next_token(cur_logits, sampling, rng, forced_t);
+      if (anchor_tok < 0 || anchor_tok >= cfg_.vocab_size) {
+        throw std::out_of_range("Glm5RuntimeBackend: forced token id out of vocab");
+      }
+      if (sampling.logit_masker) {
+        sampling.logit_masker->advance(anchor_tok);
+      }
+      ++step;
+      stats.generated_tokens = step;
+      const std::int32_t emitted[1] = {anchor_tok};
+      const bool keep_going = on_tokens ? on_tokens(emitted) : true;
+      if (!keep_going || is_stop(anchor_tok) || step >= eff_max_new ||
+          static_cast<int>(runner_->committed_tokens().size()) >= bcfg_.max_ctx) {
+        break;
+      }
+      if (use_ngram_draft) drafter.append(anchor_tok);
+      have_anchor = true;
     }
 
-    stats.generated_tokens = step + 1;
-    const std::int32_t emitted[1] = {next_tok};
-    const bool keep_going = on_tokens ? on_tokens(emitted) : true;
-    if (!keep_going || is_stop(next_tok) || step + 1 >= eff_max_new ||
+    const int remaining = eff_max_new - step;
+    const int ctx_room = bcfg_.max_ctx - static_cast<int>(runner_->committed_tokens().size());
+    int k = 0;
+    if (use_ngram_draft && remaining >= 2 && ctx_room >= 2) {
+      const int max_k = std::min({remaining - 1, ctx_room - 1, ingine::model::kNgramDraftMaxGamma});
+      k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
+    }
+
+    if (k <= 0) {
+      // Zero-throwaway miss bypass: standard 1-token decode.
+      const std::int32_t step_in[1] = {anchor_tok};
+      cur_logits = runner_->forward_chunk_last_logits(step_in);
+      session_->sync_committed_from_runner();
+      have_anchor = false;
+      continue;
+    }
+
+    // Lossless W = 1 + k verification with exact checkpoint rollback on partial accept.
+    const Glm5StateCheckpoint pre_snap = runner_->capture_checkpoint();
+    verify_in.resize(static_cast<std::size_t>(1 + k));
+    verify_in[0] = anchor_tok;
+    for (int j = 0; j < k; ++j) verify_in[static_cast<std::size_t>(1 + j)] = draft_buf[static_cast<std::size_t>(j)];
+    const std::vector<float> verify_logits = runner_->forward_chunk(verify_in);
+
+    ingine::model::NgramVerifySampling vsamp;
+    vsamp.temperature = sampling.temperature;
+    vsamp.top_p = sampling.top_p;
+    vsamp.top_k = sampling.top_k;
+    vsamp.banned_tokens = sampling.banned_tokens;
+    vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+    vsamp.top_logprobs = sampling.top_logprobs;
+    if (!sampling.forced.empty() && static_cast<std::size_t>(step) < sampling.forced.size()) {
+      vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(step));
+    }
+
+    const ingine::model::NgramVerifyResult vres = ingine::model::verify_ngram_drafts(
+        std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)), verify_logits,
+        cfg_.vocab_size, vsamp, rng);
+
+    drafter.record_verification(k, vres.accepted);
+    stats.spec_rounds += 1;
+    stats.spec_accepted += vres.accepted;
+
+    std::array<std::int32_t, ingine::model::kNgramDraftMaxGamma + 1> emit_buf{};
+    int take = 0;
+    bool stopped = false;
+    for (int j = 0; j < vres.count && step < eff_max_new; ++j) {
+      const std::int32_t tok = vres.emitted[static_cast<std::size_t>(j)];
+      if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
+      emit_buf[static_cast<std::size_t>(take++)] = tok;
+      ++step;
+      if (is_stop(tok)) {
+        stopped = true;
+        break;
+      }
+    }
+    stats.generated_tokens = step;
+    const bool keep_going =
+        (take > 0 && on_tokens)
+            ? on_tokens(std::span<const std::int32_t>(emit_buf.data(), static_cast<std::size_t>(take)))
+            : true;
+    if (!keep_going || stopped || step >= eff_max_new ||
         static_cast<int>(runner_->committed_tokens().size()) >= bcfg_.max_ctx) {
+      if (!vres.all_accepted || take < vres.count) {
+        runner_->restore_checkpoint(pre_snap);
+      }
+      session_->sync_committed_from_runner();
       break;
     }
 
-    const std::int32_t step_in[1] = {next_tok};
-    cur_logits = runner_->forward_chunk_last_logits(step_in);
-    session_->sync_committed_from_runner();
+    for (int j = 0; j < take; ++j) drafter.append(emit_buf[static_cast<std::size_t>(j)]);
+
+    if (vres.all_accepted) {
+      session_->sync_committed_from_runner();
+      anchor_tok = emit_buf[static_cast<std::size_t>(take - 1)];
+      have_anchor = true;
+    } else {
+      runner_->restore_checkpoint(pre_snap);
+      verify_in.resize(static_cast<std::size_t>(1 + vres.accepted + 1));
+      verify_in[0] = anchor_tok;
+      for (int j = 0; j < vres.accepted; ++j) {
+        verify_in[static_cast<std::size_t>(1 + j)] = draft_buf[static_cast<std::size_t>(j)];
+      }
+      verify_in[static_cast<std::size_t>(1 + vres.accepted)] = emit_buf[static_cast<std::size_t>(take - 1)];
+      cur_logits = runner_->forward_chunk_last_logits(verify_in);
+      session_->sync_committed_from_runner();
+      have_anchor = false;
+    }
+  }
+  if (use_ngram_draft) {
+    stats.ngram_draft = drafter.telemetry();
   }
   if (allow_save) {
     session_->save_checkpoint();
@@ -1466,6 +1601,7 @@ void register_glm5_cuda_backend() {
           bcfg.max_checkpoints_per_session = 8;
           bcfg.park_mb = rt.park_mb;
           bcfg.park_host_mb = rt.park_host_mb;
+          bcfg.ngram_draft = rt.ngram_draft;
           bcfg.thermal_vram_max_tokens = rt.elastic_vram_max_tokens;
           bcfg.thermal_vram_target_tokens = rt.elastic_vram_target_tokens;
           const int ram_cap_gib =

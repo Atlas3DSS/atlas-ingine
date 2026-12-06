@@ -52,6 +52,7 @@ std::size_t backup_bytes_for(const VisitPlan& plan) {
 }
 
 void validate_loop_passes_options(const RuntimeOptions& options, bool ablation_active = false) {
+  options.ngram_draft.validate();
   if (options.loop_passes < 1 || options.loop_passes > MAX_PASSES) {
     throw std::invalid_argument("loop_passes must be in 1.." + std::to_string(MAX_PASSES));
   }
@@ -272,7 +273,10 @@ void Runtime::init() {
 
   buffers_.emplace(1, make_buffers(1, options.loop_passes, options.loopcd_mode));
   history_[1] = false;
-  if (options.spec) {
+  const bool need_verify_widths =
+      options.spec || (options.ngram_draft.enabled() && options.kv_cache_mode != KvCacheMode::LastFull &&
+                       !options.enable_paged_experts);
+  if (need_verify_widths) {
     for (int w : kVerifyWidths) {
       buffers_.emplace(w, make_buffers(w, options.loop_passes, options.loopcd_mode));
       history_[w] = true;

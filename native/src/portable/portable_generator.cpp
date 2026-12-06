@@ -126,7 +126,15 @@ model::GenerateStats PortableGenerator::generate(
   };
 
   const auto td0 = std::chrono::steady_clock::now();
+  auto emit_lp = [&](std::int32_t chosen) {
+    if (sampling.logprobs && sampling.on_logprob) {
+      sampling.on_logprob(model::compute_token_logprob(
+          std::span<const float>(logits.data(), static_cast<std::size_t>(V)), chosen, sampling.top_logprobs,
+          sampling.banned_tokens));
+    }
+  };
   std::int32_t tok = engine_->sample_token(logits.data(), V, ps, rng_ctr);
+  emit_lp(tok);
   int emitted = 1;
   stats.generated_tokens = 1;
   const std::int32_t first[1] = {tok};
@@ -134,6 +142,7 @@ model::GenerateStats PortableGenerator::generate(
   while (go_on && emitted < max_new_tokens && !is_stop(tok)) {
     engine_->decode_step(st_, tok, st_.length, logits.data());
     tok = engine_->sample_token(logits.data(), V, ps, rng_ctr);
+    emit_lp(tok);
     ++emitted;
     stats.generated_tokens = emitted;
     const std::int32_t out[1] = {tok};

@@ -28,6 +28,7 @@ class FakeGenerator final : public model::Generator {
  public:
   using Output = std::variant<std::vector<int32_t>, std::string>;
   using Responder = std::function<Output(std::span<const int32_t>)>;
+  using LogitsResponder = std::function<std::vector<float>(std::span<const int32_t>, int step, int32_t token_id)>;
   using WidenResponder = std::function<Output(std::span<const int32_t>, int budget_tokens)>;
   // Optional test hook invoked after prompt prefill (before emitting token 0) to populate reuse stats.
   using PrefillStatsFn = std::function<void(std::span<const int32_t>, model::GenerateStats&)>;
@@ -87,6 +88,15 @@ class FakeGenerator final : public model::Generator {
   int loop_passes() const override { return loop_passes_; }
   model::LoopCdMode loopcd_mode() const override { return loopcd_mode_; }
   void set_loopcd_mode(model::LoopCdMode mode) { loopcd_mode_ = mode; }
+  model::NgramDraftPolicy ngram_draft_policy() const override { return ngram_draft_cfg_.policy; }
+  void set_ngram_draft_config(model::NgramDraftConfig cfg) {
+    cfg.validate();
+    ngram_draft_cfg_ = cfg;
+  }
+  void set_logits_responder(LogitsResponder fn) {
+    std::lock_guard lock(mutex_);
+    logits_responder_ = std::move(fn);
+  }
   std::string backend_name() const override { return backend_name_; }
   std::string device_arch() const override { return device_arch_; }
   std::optional<std::string> content_sha256() const override { return content_sha256_; }
@@ -181,6 +191,8 @@ class FakeGenerator final : public model::Generator {
   std::optional<std::uint64_t> mock_available_host_ram_bytes_;
   int loop_passes_;
   model::LoopCdMode loopcd_mode_ = model::LoopCdMode::Off;
+  model::NgramDraftConfig ngram_draft_cfg_;
+  LogitsResponder logits_responder_;
   std::string backend_name_;
   std::string device_arch_;
   std::optional<std::string> content_sha256_;

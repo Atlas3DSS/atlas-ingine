@@ -1326,6 +1326,7 @@ class BatchGenerator final : public Generator {
   int max_model_len() const override { return options_.max_ctx; }
   bool supports_images() const override { return vision_ != nullptr; }
   int max_batch_size() const override { return options_.max_batch; }
+  NgramDraftPolicy ngram_draft_policy() const override { return options_.ngram_draft.policy; }
   bool supports_batched_spec() const override { return drafter_ != nullptr; }
   MtpCutoffStats mtp_cutoff_stats() const override {
     return MtpCutoffStats{drafter_ != nullptr, options_.mtp_max_concurrency,
@@ -1662,9 +1663,14 @@ class BatchGenerator final : public Generator {
     meta.max_pos = worst_tokens;
     meta.remaining_emissions = std::max(0, eff_max - 1);
     meta.logit_masker = sampling.logit_masker;
+    meta.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+    meta.top_logprobs = sampling.top_logprobs;
+    meta.on_logprob = sampling.on_logprob;
+    meta.banned_vec.assign(sampling.banned_tokens.begin(), sampling.banned_tokens.end());
 
     auto* sampled = static_cast<std::int32_t*>(sampled_dev_.p);
-    const float* first_logits = apply_slot_mask(static_cast<const float*>(prefill_logits_.p), meta.logit_masker);
+    bool mask_applied = false;
+    const float* first_logits = apply_slot_mask(static_cast<const float*>(prefill_logits_.p), meta.logit_masker, &mask_applied);
     head::sample(first_logits, 1, UNPADDED_VOCAB, UNPADDED_VOCAB, meta.params, meta.rng, sampled, stream_);
     CUDA_CHECK(cudaMemcpyAsync(sampled_host_.data(), sampled, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -1677,6 +1683,9 @@ class BatchGenerator final : public Generator {
     if (!meta.forced.empty()) {
       first_token = meta.forced[0];
       meta.forced_idx = 1;
+    }
+    if (meta.want_logprobs && meta.on_logprob) {
+      emit_slot_logprob(static_cast<const float*>(prefill_logits_.p), first_token, meta, mask_applied);
     }
     if (meta.logit_masker) meta.logit_masker->advance(first_token);
 
@@ -1830,6 +1839,16 @@ class BatchGenerator final : public Generator {
       SlotMeta& meta = slot_meta_[inputs[i].slot];
       std::int32_t tok = host_out[i];
       if (meta.forced_idx < meta.forced.size()) tok = meta.forced[meta.forced_idx++];
+      if (meta.want_logprobs && meta.on_logprob && logits) {
+        bool mask_applied = false;
+        if (meta.logit_masker && meta.logit_masker->is_active()) {
+          const std::size_t words = (std::size_t(UNPADDED_VOCAB) + 31u) / 32u;
+          if (mask_host_.size() < words) mask_host_.resize(words);
+          std::fill(mask_host_.begin(), mask_host_.begin() + std::ptrdiff_t(words), 0u);
+          mask_applied = meta.logit_masker->fill_mask(mask_host_.data(), words);
+        }
+        emit_slot_logprob(logits + std::size_t(i) * UNPADDED_VOCAB, tok, meta, mask_applied);
+      }
       if (meta.logit_masker) meta.logit_masker->advance(tok);
       if (meta.remaining_emissions > 0) --meta.remaining_emissions;
       out_tokens[i] = tok;
@@ -1878,16 +1897,17 @@ class BatchGenerator final : public Generator {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool cutoff_allows = should_use_mtp_for_concurrency(B, options_.mtp_max_concurrency);
     bool any_synced = false;
+    bool any_logprobs = false;
     if (cutoff_allows) {
       for (int b = 0; b < B; ++b) {
         const int s = inputs[b].slot;
-        if (s >= 0 && s < options_.max_batch && pool_.slot_in_use[s] && slot_meta_[s].draft_synced) {
-          any_synced = true;
-          break;
+        if (s >= 0 && s < options_.max_batch && pool_.slot_in_use[s]) {
+          if (slot_meta_[s].draft_synced) any_synced = true;
+          if (slot_meta_[s].want_logprobs) any_logprobs = true;
         }
       }
     }
-    if (!cutoff_allows || !any_synced) {
+    if (!cutoff_allows || !any_synced || any_logprobs) {
       // Zero-overhead plain CUDA-graph 1-token decode: skips drafter forward pass, tap capture, and verify rollback.
       std::vector<std::int32_t> toks(static_cast<std::size_t>(B), 0);
       step_slots_locked(inputs, toks, /*sync_drafter=*/false);
@@ -2320,9 +2340,30 @@ class BatchGenerator final : public Generator {
     std::shared_ptr<TokenMasker> logit_masker;
     int remaining_emissions = 0;
     bool draft_synced = false;
+    bool want_logprobs = false;
+    int top_logprobs = 0;
+    std::function<void(TokenLogprob)> on_logprob;
+    std::vector<std::int32_t> banned_vec;
   };
 
-  const float* apply_slot_mask(const float* row_logits, const std::shared_ptr<TokenMasker>& masker) {
+  void emit_slot_logprob(const float* dev_logits, std::int32_t chosen, const SlotMeta& meta, bool mask_applied) {
+    if (!meta.want_logprobs || !meta.on_logprob) return;
+    if (logprob_host_.size() < static_cast<std::size_t>(UNPADDED_VOCAB)) {
+      logprob_host_.resize(static_cast<std::size_t>(UNPADDED_VOCAB));
+    }
+    CUDA_CHECK(cudaMemcpy(logprob_host_.data(), dev_logits,
+                          static_cast<std::size_t>(UNPADDED_VOCAB) * sizeof(float), cudaMemcpyDeviceToHost));
+    const std::size_t words = (std::size_t(UNPADDED_VOCAB) + 31u) / 32u;
+    const std::span<const std::uint32_t> mask_span =
+        mask_applied ? std::span<const std::uint32_t>(mask_host_.data(), words) : std::span<const std::uint32_t>{};
+    meta.on_logprob(compute_token_logprob(
+        std::span<const float>(logprob_host_.data(), static_cast<std::size_t>(UNPADDED_VOCAB)), chosen,
+        meta.top_logprobs, meta.banned_vec, mask_span));
+  }
+
+  const float* apply_slot_mask(const float* row_logits, const std::shared_ptr<TokenMasker>& masker,
+                               bool* applied_out = nullptr) {
+    if (applied_out) *applied_out = false;
     if (!masker || !masker->is_active()) return row_logits;
     const std::size_t words = (std::size_t(UNPADDED_VOCAB) + 31u) / 32u;
     if (mask_host_.size() < words) mask_host_.resize(words);
@@ -2338,6 +2379,7 @@ class BatchGenerator final : public Generator {
                                cudaMemcpyHostToDevice, stream_));
     head::apply_bitmask(row_logits, static_cast<const std::uint32_t*>(mask_dev_.p), UNPADDED_VOCAB,
                         static_cast<float*>(masked_logits_.p), stream_);
+    if (applied_out) *applied_out = true;
     return static_cast<const float*>(masked_logits_.p);
   }
 
@@ -2812,6 +2854,7 @@ class BatchGenerator final : public Generator {
   DeviceBuffer chunk_tokens_, prefill_logits_, prefill_taps_, sampled_dev_;
   DeviceBuffer masked_logits_, mask_dev_;
   std::vector<std::uint32_t> mask_host_;
+  std::vector<float> logprob_host_;
   PinnedHostBuffer sampled_host_;
   std::vector<SlotMeta> slot_meta_;
   bool last_prefill_logits_valid_ = false;

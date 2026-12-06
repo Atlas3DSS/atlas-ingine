@@ -242,6 +242,8 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
                                  : std::get<std::vector<int32_t>>(std::move(reply));
   size_t index;
   PrefillStatsFn hook;
+  LogitsResponder logits_fn;
+  model::NgramDraftConfig base_nd_cfg;
   std::vector<int32_t> warmed_ids;
   std::string warmed_ns;
   std::string warmed_persona_fp;
@@ -253,6 +255,8 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
                           full_prompt.cache_namespace, full_prompt.bypass_prefix_cache,
                           full_prompt.pre_think_prefix_tokens});
     hook = prefill_stats_hook_;
+    logits_fn = logits_responder_;
+    base_nd_cfg = ngram_draft_cfg_;
     warmed_ids = warmed_ids_;
     warmed_ns = warmed_namespace_;
     warmed_persona_fp = warmed_persona_fp_;
@@ -286,6 +290,71 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   bool cancelled = false;
   int yielded = 0;
 
+  auto emit_fake_logprob = [&](int step_idx, int32_t chosen, std::span<const std::uint32_t> mask_words) {
+    if (!sampling.logprobs || !sampling.on_logprob) return;
+    if (logits_fn) {
+      const std::vector<float> logits = logits_fn(prompt, step_idx, chosen);
+      sampling.on_logprob(model::compute_token_logprob(logits, chosen, sampling.top_logprobs,
+                                                       sampling.banned_tokens, mask_words));
+      return;
+    }
+    // Deterministic calibrated synthetic logprobs (valid log-softmax: lp <= 0, sum exp(lp) <= 1).
+    const int V = std::max(1, static_cast<int>(tokenizer_.vocab_size()));
+    const int want_k = std::clamp(sampling.top_logprobs, 0, model::kMaxTopLogprobs);
+    const int pool_n = std::min(V, std::max(want_k + 4, 8));
+    std::vector<int32_t> ids;
+    ids.reserve(static_cast<size_t>(pool_n));
+    ids.push_back(chosen);
+    std::uint64_t h = 0x9e3779b97f4a7c15ull ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(chosen)) * 0xbf58476d1ce4e5b9ull) ^
+                      (static_cast<std::uint64_t>(step_idx + 1) * 0x94d049bb133111ebull);
+    for (int tries = 0; static_cast<int>(ids.size()) < pool_n && tries < pool_n * 8; ++tries) {
+      h ^= h >> 30;
+      h *= 0xbf58476d1ce4e5b9ull;
+      h ^= h >> 27;
+      h *= 0x94d049bb133111ebull;
+      h ^= h >> 31;
+      const int32_t cand = static_cast<int32_t>(h % static_cast<std::uint64_t>(V));
+      if (cand == chosen) continue;
+      if (model::detail::is_token_banned_or_masked(cand, sampling.banned_tokens, mask_words)) continue;
+      if (std::find(ids.begin(), ids.end(), cand) != ids.end()) continue;
+      ids.push_back(cand);
+    }
+    std::vector<double> scores(ids.size(), 0.0);
+    scores[0] = 3.2;
+    for (size_t j = 1; j < ids.size(); ++j) {
+      scores[j] = 3.2 - 1.1 - 0.55 * static_cast<double>(j - 1);
+    }
+    double max_s = scores[0];
+    double sum_exp = 0.0;
+    for (double s : scores) sum_exp += std::exp(s - max_s);
+    const double log_z = max_s + std::log(sum_exp);
+
+    model::TokenLogprob lp;
+    lp.token_id = chosen;
+    lp.logprob = static_cast<float>(scores[0] - log_z);
+    if (want_k > 0) {
+      const int k_out = std::min(want_k, static_cast<int>(ids.size()));
+      lp.top_logprobs.reserve(static_cast<size_t>(k_out));
+      for (int j = 0; j < k_out; ++j) {
+        lp.top_logprobs.push_back(
+            model::TopLogprobEntry{ids[static_cast<size_t>(j)], static_cast<float>(scores[static_cast<size_t>(j)] - log_z)});
+      }
+    }
+    sampling.on_logprob(std::move(lp));
+  };
+
+  model::NgramDraftConfig eff_nd_cfg = base_nd_cfg;
+  if (sampling.ngram_draft_policy.has_value()) {
+    eff_nd_cfg.policy = *sampling.ngram_draft_policy;
+  }
+  const bool track_ngram = eff_nd_cfg.enabled() && !sampling.logit_masker;
+  model::SuffixNgramDrafter ngram_drafter(track_ngram ? eff_nd_cfg : model::NgramDraftConfig{});
+  if (track_ngram) {
+    ngram_drafter.prime(prompt);
+  }
+  std::vector<int32_t> emitted_all;
+  if (track_ngram) emitted_all.reserve(std::min(out.size(), limit));
+
   if (sampling.logit_masker) {
     // Honor token-level constrained decoding mask on FakeGenerator too (enables CPU E2E HTTP tests).
     model::TokenMasker& masker = *sampling.logit_masker;
@@ -300,12 +369,14 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
     size_t src_i = 0;
     for (size_t step = 0; step < limit; ++step) {
       int32_t chosen = -1;
+      bool masked_now = false;
       if (!masker.is_active()) {
         if (src_i >= out.size()) break;
         chosen = out[src_i++];
       } else {
         std::fill(mask.begin(), mask.end(), 0u);
         const bool masked = masker.fill_mask(mask.data(), words);
+        masked_now = masked;
         if (!masked) {
           if (src_i >= out.size()) break;
           chosen = out[src_i++];
@@ -351,6 +422,8 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
         }
       }
       if (chosen < 0) break;
+      emit_fake_logprob(static_cast<int>(step), chosen,
+                        masked_now ? std::span<const std::uint32_t>(mask) : std::span<const std::uint32_t>{});
       masker.advance(chosen);
       if (token_delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(token_delay_));
       {
@@ -368,6 +441,8 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
     const size_t n_emit = std::min(out.size(), limit);
     for (size_t i = 0; i < n_emit; ++i) {
       if (token_delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(token_delay_));
+      emit_fake_logprob(static_cast<int>(i), out[i], {});
+      if (track_ngram) emitted_all.push_back(out[i]);
       {
         std::lock_guard lock(mutex_);
         calls_[index].yielded = ++yielded;
@@ -380,6 +455,30 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
         break;
       }
     }
+  }
+  if (track_ngram && emitted_all.size() >= 2) {
+    std::array<int32_t, model::kNgramDraftMaxGamma> dbuf{};
+    size_t pos = 0;
+    ngram_drafter.append(emitted_all[pos++]);
+    while (pos < emitted_all.size()) {
+      const int rem = static_cast<int>(emitted_all.size() - pos);
+      const int k = (rem >= 2) ? ngram_drafter.propose(std::min(rem - 1, model::kNgramDraftMaxGamma), dbuf, 1) : 0;
+      if (k <= 0) {
+        ngram_drafter.append(emitted_all[pos++]);
+        continue;
+      }
+      int acc = 0;
+      while (acc < k && pos + static_cast<size_t>(acc) < emitted_all.size() &&
+             emitted_all[pos + static_cast<size_t>(acc)] == dbuf[static_cast<size_t>(acc)]) {
+        ++acc;
+      }
+      ngram_drafter.record_verification(k, acc);
+      stats.spec_rounds += 1;
+      stats.spec_accepted += acc;
+      const size_t advance = std::min(emitted_all.size() - pos, static_cast<size_t>(acc + 1));
+      for (size_t j = 0; j < advance; ++j) ngram_drafter.append(emitted_all[pos++]);
+    }
+    stats.ngram_draft = ngram_drafter.telemetry();
   }
   {
     std::lock_guard lock(mutex_);

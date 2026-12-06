@@ -832,8 +832,14 @@ void validate_runtime_options_against_capabilities(const BackendCapabilities& ca
     throw std::invalid_argument(caps.backend_name + ": max_batch " + std::to_string(options.max_batch) +
                                 " exceeds max_supported_batch " + std::to_string(caps.max_supported_batch));
   }
-  if (options.spec && !caps.supports_speculation) {
-    throw std::invalid_argument(caps.backend_name + ": speculative decoding is not supported");
+  options.ngram_draft.validate();
+  if (options.spec && !caps.supports_speculation && !options.ngram_draft.enabled()) {
+    throw std::invalid_argument(
+        caps.backend_name +
+        ": neural speculative decoding (--spec) is not supported (use --ngram-draft auto|on for lossless suffix drafting)");
+  }
+  if (options.ngram_draft.enabled() && !caps.supports_ngram_draft) {
+    throw std::invalid_argument(caps.backend_name + ": suffix n-gram speculative drafting (--ngram-draft) is not supported");
   }
   if (options.vision && !caps.supports_images) {
     throw std::invalid_argument(caps.backend_name + ": vision/image input is not supported");
@@ -985,6 +991,7 @@ BackendCapabilities inkling_default_capabilities() {
   c.supports_text = true;
   c.supports_images = true;
   c.supports_speculation = true;
+  c.supports_ngram_draft = true;
   c.supports_continuous_batching = true;
   c.max_supported_batch = 64;
   c.supports_prefix_cache = true;

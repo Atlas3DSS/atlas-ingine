@@ -134,6 +134,7 @@ struct BackendCapabilities {
   bool supports_images = false;
   bool supports_audio = false;
   bool supports_speculation = false;
+  bool supports_ngram_draft = false;
   bool supports_continuous_batching = false;
   int max_supported_batch = 1;
   bool supports_prefix_cache = false;
