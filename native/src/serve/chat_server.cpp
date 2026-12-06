@@ -1213,7 +1213,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       send_error(res, 500, "client disconnected");
       return;
     }
-    x->prefill_stats = x->job->wait_prefill_stats();
+    x->prefill_stats = x->job->wait_final_stats();
     log_done(*x, kv_cache_mode_);
     if (x->failure) {
       send_error(res, 500, *x->failure);
@@ -1316,7 +1316,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
           log_disconnected(x);
           return false;
         }
-        x.prefill_stats = x.job->wait_prefill_stats();
+        x.prefill_stats = x.job->wait_final_stats();
         log_done(x, kv_cache_mode_);
         try {
           if (x.failure) {
@@ -1936,7 +1936,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
       send_anthropic_error(res, 500, "client disconnected");
       return;
     }
-    x->prefill_stats = x->job->wait_prefill_stats();
+    x->prefill_stats = x->job->wait_final_stats();
     log_done(*x, kv_cache_mode_);
     if (x->failure) {
       send_anthropic_error(res, 500, *x->failure);
@@ -2078,7 +2078,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
           log_disconnected(x);
           return false;
         }
-        x.prefill_stats = x.job->wait_prefill_stats();
+        x.prefill_stats = x.job->wait_final_stats();
         log_done(x, kv_cache_mode_);
         try {
           close_block();

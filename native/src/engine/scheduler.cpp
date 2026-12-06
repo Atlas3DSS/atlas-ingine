@@ -81,6 +81,12 @@ std::optional<model::GenerateStats> Job::wait_prefill_stats() const {
   return prefill_stats_;
 }
 
+std::optional<model::GenerateStats> Job::wait_final_stats() const {
+  std::unique_lock lock(mutex_);
+  cv_.wait(lock, [&] { return finished_ || failure_.has_value(); });
+  return prefill_stats_;
+}
+
 std::optional<QsaWidenAuditTrace> Job::qsa_widen_trace() const {
   std::lock_guard lock(mutex_);
   return qsa_widen_trace_;

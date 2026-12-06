@@ -316,6 +316,12 @@ struct Qwen38DenseSession::StateImpl {
     std::vector<DevBuf<float>> conv_states;
     std::vector<DevBuf<float>> rec_states;
     std::vector<std::vector<float>> qsa_tails;
+    // Per-step GDN snapshots [slot * state_elems] captured during a single W=1+k verify sweep
+    // so partial accepts restore directly to pos_before + 1 + accepted with zero forward replay.
+    int step_snap_slots = 0;
+    bool step_snaps_failed = false;
+    std::vector<DevBuf<float>> step_conv_snaps;
+    std::vector<DevBuf<float>> step_rec_snaps;
   } verify_snap;
 };
 
@@ -1130,8 +1136,8 @@ struct Qwen38DenseBackend::Impl {
   void gdn_prefill_f32(const float* conv_out_packed, const float* z_seq, const float* a_seq, const float* b_seq,
                        const float* a_log, const float* dt_bias, const float* norm_weight, float rms_eps, int seq_len,
                        int num_k_heads, int num_v_heads, int k_dim, int v_dim, float* recurrent_state,
-                       float* out_seq) {
-    if (opts.use_chunkwise_gdn && seq_len >= 16) {
+                       float* out_seq, float* step_state_snaps = nullptr) {
+    if (opts.use_chunkwise_gdn && seq_len >= 16 && step_state_snaps == nullptr) {
       qwen38_cuda_gdn_chunkwise_wy_prefill_f32(conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight,
                                                rms_eps, seq_len, num_k_heads, num_v_heads, k_dim, v_dim,
                                                recurrent_state, gdn_scratch.ptr, out_seq, gdn_wy_ctx, ctx.stream,
@@ -1139,7 +1145,7 @@ struct Qwen38DenseBackend::Impl {
     } else {
       qwen38_cuda_gdn_recurrent_prefill_f32(conv_out_packed, z_seq, a_seq, b_seq, a_log, dt_bias, norm_weight, rms_eps,
                                             seq_len, num_k_heads, num_v_heads, k_dim, v_dim, recurrent_state,
-                                            gdn_scratch.ptr, out_seq, ctx.stream);
+                                            gdn_scratch.ptr, out_seq, ctx.stream, false, step_state_snaps);
     }
   }
 
@@ -1659,7 +1665,8 @@ struct Qwen38DenseBackend::Impl {
   void forward_range(Qwen38DenseSession& sess, std::span<const std::int32_t> token_ids,
                      std::span<const int> sorted_capture_positions, bool use_chunk_prefill,
                      const ingine::model::LogitCallback& on_logits, double* prefill_ms_out,
-                     std::span<const std::uint8_t> token_mask = {}, bool capture_tip_logits = true) {
+                     std::span<const std::uint8_t> token_mask = {}, bool capture_tip_logits = true,
+                     bool record_verify_step_snaps = false) {
     ctx.bind_to_current_thread();
     const auto& c = manifest.config;
     const int S = static_cast<int>(token_ids.size());
@@ -1718,9 +1725,29 @@ struct Qwen38DenseBackend::Impl {
 
           float* conv_st = sess.state_->conv_states[lin_idx].ptr;
           float* rec_st = sess.state_->rec_states[lin_idx].ptr;
-          run_gdn_conv_prefill(qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim, conv_st, conv_out.ptr);
-          gdn_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight,
-                          c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st, core_out.ptr);
+          auto& vs = sess.state_->verify_snap;
+          const bool save_steps = record_verify_step_snaps && (M >= 2) && (M - 1 <= vs.step_snap_slots) &&
+                                  (lin_idx < vs.step_conv_snaps.size()) && (lin_idx < vs.step_rec_snaps.size());
+          if (save_steps) {
+            const std::size_t conv_elems = sess.state_->conv_states[lin_idx].count;
+            for (int t = 0; t < M; ++t) {
+              run_gdn_conv_prefill(qkv.ptr + static_cast<std::size_t>(t) * static_cast<std::size_t>(cd),
+                                   l.conv1d_weight, 1, cd, c.linear_conv_kernel_dim, conv_st,
+                                   conv_out.ptr + static_cast<std::size_t>(t) * static_cast<std::size_t>(cd));
+              if (t + 1 < M) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    vs.step_conv_snaps[lin_idx].ptr + static_cast<std::size_t>(t) * conv_elems, conv_st,
+                    conv_elems * sizeof(float), cudaMemcpyDeviceToDevice, ctx.stream));
+              }
+            }
+            gdn_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight,
+                            c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st, core_out.ptr,
+                            vs.step_rec_snaps[lin_idx].ptr);
+          } else {
+            run_gdn_conv_prefill(qkv.ptr, l.conv1d_weight, M, cd, c.linear_conv_kernel_dim, conv_st, conv_out.ptr);
+            gdn_prefill_f32(conv_out.ptr, z_buf.ptr, a_buf.ptr, b_buf.ptr, l.a_log, l.dt_bias, l.linear_norm_weight,
+                            c.rms_norm_eps, M, nkh, nhv, k_dim, v_dim, rec_st, core_out.ptr);
+          }
           proj_forward_f32(l.out_proj, core_out.ptr, M, residual.ptr);
           ++lin_idx;
         } else {
@@ -5618,7 +5645,62 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     }
 
     const std::size_t pos_before = sess.committed_tokens().size();
-    save_verify_snap();
+    auto ensure_step_snaps = [&](int need_slots) -> bool {
+      auto& st = *sess.state_;
+      auto& vs = st.verify_snap;
+      if (!st.qsa_states.empty() || vs.step_snaps_failed || need_slots <= 0) return false;
+      if (vs.step_snap_slots >= need_slots) return true;
+      const int alloc_slots = std::max(need_slots, std::min(nd_cfg.gamma, ingine::model::kNgramDraftMaxGamma));
+      std::size_t need_bytes = 0;
+      for (const auto& b : st.conv_states) need_bytes += static_cast<std::size_t>(alloc_slots) * b.count * sizeof(float);
+      for (const auto& b : st.rec_states) need_bytes += static_cast<std::size_t>(alloc_slots) * b.count * sizeof(float);
+      impl_->ctx.bind_to_current_thread();
+      std::size_t free_b = 0;
+      std::size_t total_b = 0;
+      if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + (512ULL << 20)) {
+        vs.step_snaps_failed = true;
+        return false;
+      }
+      vs.step_conv_snaps.resize(st.conv_states.size());
+      vs.step_rec_snaps.resize(st.rec_states.size());
+      for (std::size_t li = 0; li < st.conv_states.size(); ++li) {
+        vs.step_conv_snaps[li].allocate(static_cast<std::size_t>(alloc_slots) * st.conv_states[li].count);
+      }
+      for (std::size_t li = 0; li < st.rec_states.size(); ++li) {
+        vs.step_rec_snaps[li].allocate(static_cast<std::size_t>(alloc_slots) * st.rec_states[li].count);
+      }
+      vs.step_snap_slots = alloc_slots;
+      return true;
+    };
+    auto restore_step_snap = [&](int snap_idx, std::size_t new_tc) {
+      auto& st = *sess.state_;
+      auto& vs = st.verify_snap;
+      impl_->ctx.bind_to_current_thread();
+      for (std::size_t li = 0; li < st.conv_states.size() && li < vs.step_conv_snaps.size(); ++li) {
+        const std::size_t n_el = st.conv_states[li].count;
+        CUDA_CHECK(cudaMemcpyAsync(st.conv_states[li].ptr,
+                                   vs.step_conv_snaps[li].ptr + static_cast<std::size_t>(snap_idx) * n_el,
+                                   n_el * sizeof(float), cudaMemcpyDeviceToDevice, impl_->ctx.stream));
+      }
+      for (std::size_t li = 0; li < st.rec_states.size() && li < vs.step_rec_snaps.size(); ++li) {
+        const std::size_t n_el = st.rec_states[li].count;
+        CUDA_CHECK(cudaMemcpyAsync(st.rec_states[li].ptr,
+                                   vs.step_rec_snaps[li].ptr + static_cast<std::size_t>(snap_idx) * n_el,
+                                   n_el * sizeof(float), cudaMemcpyDeviceToDevice, impl_->ctx.stream));
+      }
+      st.index.truncate_committed(new_tc);
+      (void)st.index.prune_above(new_tc);
+      st.checkpoints.erase(
+          std::remove_if(st.checkpoints.begin(), st.checkpoints.end(),
+                         [&](const SavedCheckpoint& ck) { return ck.token_count > new_tc; }),
+          st.checkpoints.end());
+      st.tip_logits.clear();
+    };
+
+    const bool use_step_snaps = ensure_step_snaps(k);
+    if (!use_step_snaps) {
+      save_verify_snap();
+    }
     const int W = 1 + k;
     verify_in.resize(static_cast<std::size_t>(W));
     verify_in[0] = anchor_tok;
@@ -5630,7 +5712,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     const std::span<const std::uint8_t> vmask =
         has_mask ? std::span<const std::uint8_t>(verify_mask) : std::span<const std::uint8_t>{};
 
-    verify_logits.assign(static_cast<std::size_t>(W) * static_cast<std::size_t>(V), 0.0f);
+    verify_logits.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(V));
     impl_->forward_range(
         sess, verify_in, verify_caps, true,
         [&](const ingine::model::LogitStep& st) {
@@ -5640,7 +5722,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
                         st.logits.data(), static_cast<std::size_t>(V) * sizeof(float));
           }
         },
-        nullptr, vmask);
+        nullptr, vmask, /*capture_tip_logits=*/false, /*record_verify_step_snaps=*/use_step_snaps);
 
     ingine::model::NgramVerifySampling vsamp;
     vsamp.temperature = sampling.temperature;
@@ -5679,7 +5761,14 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
                                 : true;
     if (!cont || stopped || step >= eff_max_new) {
       if (!vres.all_accepted || take < vres.count) {
-        restore_verify_snap();
+        if (use_step_snaps) {
+          const int keep_slot = std::min(vres.accepted, std::max(0, take - 1));
+          if (keep_slot < k) {
+            restore_step_snap(keep_slot, pos_before + 1 + static_cast<std::size_t>(keep_slot));
+          }
+        } else {
+          restore_verify_snap();
+        }
       }
       break;
     }
@@ -5687,6 +5776,12 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     for (int j = 0; j < take; ++j) drafter.append(emit_buf[static_cast<std::size_t>(j)]);
 
     if (vres.all_accepted) {
+      anchor_tok = emit_buf[static_cast<std::size_t>(take - 1)];
+      have_anchor = true;
+    } else if (use_step_snaps) {
+      // Zero-replay rollback: restore GDN conv/recurrent state directly to pos_before + 1 + accepted
+      // and leave the correction token as next anchor (full-attention KV slots [0..pos_before+accepted] stay intact).
+      restore_step_snap(vres.accepted, pos_before + 1 + static_cast<std::size_t>(vres.accepted));
       anchor_tok = emit_buf[static_cast<std::size_t>(take - 1)];
       have_anchor = true;
     } else {

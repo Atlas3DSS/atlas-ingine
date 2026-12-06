@@ -1281,6 +1281,7 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     }
 
     // Lossless W = 1 + k verification with exact checkpoint rollback on partial accept.
+    const int pos_before = static_cast<int>(runner_->committed_tokens().size());
     const Glm5StateCheckpoint pre_snap = runner_->capture_checkpoint();
     verify_in.resize(static_cast<std::size_t>(1 + k));
     verify_in[0] = anchor_tok;
@@ -1324,8 +1325,8 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
         (take > 0 && on_tokens)
             ? on_tokens(std::span<const std::int32_t>(emit_buf.data(), static_cast<std::size_t>(take)))
             : true;
-    if (!keep_going || stopped || step >= eff_max_new ||
-        static_cast<int>(runner_->committed_tokens().size()) >= bcfg_.max_ctx) {
+    const int post_commit_pos = pos_before + 1 + vres.accepted;
+    if (!keep_going || stopped || step >= eff_max_new || post_commit_pos >= bcfg_.max_ctx) {
       if (!vres.all_accepted || take < vres.count) {
         runner_->restore_checkpoint(pre_snap);
       }

@@ -71,10 +71,10 @@ struct NgramDraftConfig {
   int max_n = 5;
   int gamma = 4;               // max draft tokens proposed per hit (1..kNgramDraftMaxGamma)
   int max_concurrency = 4;     // in Auto mode, bypass when live concurrency > max_concurrency (0 = no cap)
-  float ewma_alpha = 0.25f;    // EWMA smoothing factor for per-round acceptance ratio
-  float min_accept_rate = 0.15f;  // Auto-mode breakeven floor; below this triggers cooloff
-  int min_ewma_rounds = 4;     // minimum verify rounds before Auto cooloff can trigger
-  int cooloff_steps = 32;      // decode steps to skip drafting during Auto cooloff before re-probing
+  float ewma_alpha = 0.25f;       // EWMA smoothing factor for per-round acceptance ratio
+  float min_accept_rate = 0.25f;  // Auto-mode breakeven floor; below this triggers cooloff
+  int min_ewma_rounds = 3;        // minimum verify rounds before Auto cooloff can trigger
+  int cooloff_steps = 48;         // decode steps to skip drafting during Auto cooloff before re-probing
   std::size_t table_slots = 65536;  // power-of-two slots per n-gram length level
 
   [[nodiscard]] bool enabled() const noexcept { return policy != NgramDraftPolicy::ForceOff; }

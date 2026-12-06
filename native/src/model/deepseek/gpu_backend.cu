@@ -3832,7 +3832,8 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
         (take > 0 && on_tokens)
             ? on_tokens(std::span<const int32_t>(emit_buf.data(), static_cast<size_t>(take)))
             : true;
-    if (!keep_going || stopped || step >= limit || pos >= max_model_len()) {
+    const int post_commit_pos = pos_before + 1 + vres.accepted;
+    if (!keep_going || stopped || step >= limit || post_commit_pos >= max_model_len()) {
       if (!vres.all_accepted || take < vres.count) {
         sessions_[0]->truncate(static_cast<size_t>(pos_before));
         pos = pos_before;

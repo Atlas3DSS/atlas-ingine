@@ -674,6 +674,26 @@ void test_http_ngram_draft_headers_and_policy_override() {
   auto r4 = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
   CHECK(r4 && r4->status == 400);
 
+  // Regression test for Finding 3 (wait_final_stats): early finish_reason="stop" (<|im_end|>
+  // before max_tokens) MUST ALWAYS emit X-Ingine-Ngram-Draft-Rounds and -Accepted headers with 0 race.
+  // enable_thinking=false ensures StreamParser is in text mode so <|im_end|> triggers saw_stop_token_.
+  req_body.erase("ngram_draft");
+  req_body["enable_thinking"] = false;
+  req_body["max_tokens"] = 128;  // reply ends early at <|im_end|> (~51 tokens -> finish_reason="stop")
+  for (int trial = 0; trial < 12; ++trial) {
+    auto rs = cli.Post("/v1/chat/completions", req_body.dump(), "application/json");
+    CHECK(rs && rs->status == 200);
+    const Json sb = Json::parse(rs->body);
+    CHECK(sb["choices"][0]["finish_reason"] == "stop");
+    CHECK(sb["choices"][0]["message"]["content"] ==
+          "alpha beta gamma alpha beta gamma alpha beta gamma");
+    CHECK(rs->get_header_value("X-Ingine-Ngram-Draft") == "auto");
+    CHECK(rs->has_header("X-Ingine-Ngram-Draft-Rounds"));
+    CHECK(rs->has_header("X-Ingine-Ngram-Draft-Accepted"));
+    CHECK(std::stoi(rs->get_header_value("X-Ingine-Ngram-Draft-Rounds")) > 0);
+    CHECK(std::stoi(rs->get_header_value("X-Ingine-Ngram-Draft-Accepted")) > 0);
+  }
+
   srv.stop();
 }
 

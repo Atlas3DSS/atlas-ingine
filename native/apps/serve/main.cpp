@@ -259,10 +259,10 @@ int main(int argc, char** argv) {
             &ngram_draft_mode, {"off", "auto", "on"});
   ap.option("--ngram-draft-min-n", "", "minimum suffix n-gram match order (default 3; 1..8)", &ngram_draft_min_n);
   ap.option("--ngram-draft-max-n", "", "maximum suffix n-gram match order (default 5; 1..8)", &ngram_draft_max_n);
-  ap.option("--ngram-draft-gamma", "", "maximum speculative draft tokens per round (default 5; 1..8)",
+  ap.option("--ngram-draft-gamma", "", "maximum speculative draft tokens per round (default 4; 1..8)",
             &ngram_draft_gamma);
   ap.option("--ngram-draft-max-concurrency", "",
-            "auto-mode active concurrency ceiling for n-gram drafting (default 1; >= 1)",
+            "auto-mode active concurrency ceiling for n-gram drafting (default 4; >= 1)",
             &ngram_draft_max_concurrency);
   ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors; implies --spec)",
             &dflash2_dir);

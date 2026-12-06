@@ -952,6 +952,15 @@ class EngineGenerator final : public Generator {
     if (sampling.ngram_draft_policy.has_value()) {
       nd_cfg.policy = *sampling.ngram_draft_policy;
     }
+    // Fast CUDA-graphed Inkling decode (~95 tok/s) uses a stricter Auto breakeven floor so low-hit
+    // prose/math prompts pause drafting within 3 rounds (<= 1% overhead) while high-hit editing stays on.
+    // Note: M>1 Tensor Core MMA vs M=1 SIMT GEMV carries ~0.002-0.024-nat FP16 reduction non-associativity
+    // (identical to neural --spec); ForceOff preserves strict 0-ULP identity against base decode.
+    if (nd_cfg.policy == NgramDraftPolicy::Auto) {
+      nd_cfg.min_accept_rate = std::max(nd_cfg.min_accept_rate, 0.50f);
+      nd_cfg.min_ewma_rounds = std::min(nd_cfg.min_ewma_rounds, 3);
+      nd_cfg.cooloff_steps = std::max(nd_cfg.cooloff_steps, 64);
+    }
     const bool use_ngram_draft = nd_cfg.enabled() && !rt_.verify_widths().empty();
     if (use_ngram_draft || sampling.logprobs) {
       const auto widths = rt_.verify_widths();
@@ -994,6 +1003,14 @@ class EngineGenerator final : public Generator {
       std::array<std::int32_t, kNgramDraftMaxGamma> draft_buf{};
       std::vector<std::int32_t> verify_in;
       std::vector<float> verify_logits_host;
+      DeviceBuffer verify_toks_dev;
+      PinnedHostBuffer verify_toks_host;
+      const bool greedy_gpu_verify =
+          use_ngram_draft && (sampling.temperature <= 0.0f) && !sampling.logprobs && sampling.forced.empty();
+      if (greedy_gpu_verify) {
+        verify_toks_dev = DeviceBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
+        verify_toks_host = PinnedHostBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
+      }
 
       while (emitted < max_new_tokens) {
         const int P = static_cast<int>(tokens_in_state_.size());
@@ -1062,35 +1079,62 @@ class EngineGenerator final : public Generator {
         rt_.save_verify(P, chosen_m);
         const float* dev_logits = rt_.run_step(chosen_m);
         const int W = 1 + k;
-        verify_logits_host.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(UNPADDED_VOCAB));
-        CUDA_CHECK(cudaMemcpyAsync(verify_logits_host.data(), dev_logits,
-                                   verify_logits_host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        NgramVerifyResult vres;
+        if (greedy_gpu_verify) {
+          // GPU-side batched argmax copies only W*4 bytes (20 B for k=4) instead of W*V*4 bytes (~4-5 MB).
+          head::sample(dev_logits, W, UNPADDED_VOCAB, UNPADDED_VOCAB, params, rng,
+                       static_cast<std::int32_t*>(verify_toks_dev.p), stream);
+          CUDA_CHECK(cudaMemcpyAsync(verify_toks_host.data(), verify_toks_dev.p,
+                                     static_cast<std::size_t>(W) * sizeof(std::int32_t), cudaMemcpyDeviceToHost,
+                                     stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          const auto* sampled_ids = static_cast<const std::int32_t*>(verify_toks_host.data());
+          vres.all_accepted = true;
+          for (int j = 0; j < k; ++j) {
+            const std::int32_t target_tok = sampled_ids[j];
+            if (target_tok == draft_buf[static_cast<std::size_t>(j)]) {
+              vres.emitted[static_cast<std::size_t>(vres.count++)] = target_tok;
+              vres.accepted++;
+            } else {
+              vres.emitted[static_cast<std::size_t>(vres.count++)] = target_tok;
+              vres.all_accepted = false;
+              break;
+            }
+          }
+          if (vres.all_accepted) {
+            vres.emitted[static_cast<std::size_t>(vres.count++)] = sampled_ids[k];
+          }
+        } else {
+          verify_logits_host.resize(static_cast<std::size_t>(W) * static_cast<std::size_t>(UNPADDED_VOCAB));
+          CUDA_CHECK(cudaMemcpyAsync(verify_logits_host.data(), dev_logits,
+                                     verify_logits_host.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
 
-        NgramVerifySampling vsamp;
-        vsamp.temperature = sampling.temperature;
-        vsamp.top_p = sampling.top_p;
-        vsamp.top_k = sampling.top_k;
-        vsamp.banned_tokens = sampling.banned_tokens;
-        vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
-        vsamp.top_logprobs = sampling.top_logprobs;
-        if (!sampling.forced.empty() && static_cast<std::size_t>(emitted) < sampling.forced.size()) {
-          vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(emitted));
+          NgramVerifySampling vsamp;
+          vsamp.temperature = sampling.temperature;
+          vsamp.top_p = sampling.top_p;
+          vsamp.top_k = sampling.top_k;
+          vsamp.banned_tokens = sampling.banned_tokens;
+          vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+          vsamp.top_logprobs = sampling.top_logprobs;
+          if (!sampling.forced.empty() && static_cast<std::size_t>(emitted) < sampling.forced.size()) {
+            vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(emitted));
+          }
+          vres = verify_ngram_drafts(std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)),
+                                     verify_logits_host, UNPADDED_VOCAB, vsamp, host_rng);
         }
-        const NgramVerifyResult vres = verify_ngram_drafts(
-            std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)), verify_logits_host,
-            UNPADDED_VOCAB, vsamp, host_rng);
 
         drafter.record_verification(k, vres.accepted);
         stats.spec_rounds += 1;
         stats.spec_accepted += vres.accepted;
 
+        const bool want_lp = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
         std::array<std::int32_t, kNgramDraftMaxGamma + 1> emit_buf{};
         int take = 0;
         bool stopped = false;
         for (int j = 0; j < vres.count && emitted < max_new_tokens; ++j) {
           const std::int32_t tok = vres.emitted[static_cast<std::size_t>(j)];
-          if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
+          if (want_lp) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
           emit_buf[static_cast<std::size_t>(take++)] = tok;
           ++emitted;
           if (is_stop(tok)) {
