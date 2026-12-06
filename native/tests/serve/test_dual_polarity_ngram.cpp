@@ -854,6 +854,51 @@ void test_http_concurrency_storm_policy_mu_safety() {
               banned_checks.load(), clean_checks.load());
 }
 
+void test_padded_lm_head_vocab_tombstone_masking_in_verify() {
+  // Padded LM-head regression (e.g. Qwen3.8-27B tokenizer=248077 < config.vocab_size=248320):
+  // verify_ngram_drafts MUST enforce DualPolarityTokenMasker when masker.vocab_size() < flat_logits vocab_size
+  // AND mask out-of-tokenizer padded slots [masker_vocab, padded_vocab).
+  auto ring = std::make_shared<ingine::model::NgramCorpusRing>(3, 5);
+  const std::string tok_sha(64, '7');
+  const std::uint64_t st_hash = ingine::model::hash_state_key("padded_vocab_guard");
+  const std::vector<std::int32_t> suffix = {10, 11, 12};
+  const std::int32_t banned_tok = 16;
+  const std::int32_t safe_tok = 17;
+  auto tb = ring->record_tombstone("default", "padded_vocab_guard", 1, suffix, banned_tok, "revoked_padded");
+  CHECK(tb.ok);
+
+  constexpr int kTokenizerVocab = 64;
+  constexpr int kPaddedVocab = 128;
+  auto masker = std::make_shared<ingine::model::DualPolarityTokenMasker>(
+      ring, tok_sha, st_hash, kTokenizerVocab, suffix, 3, 5);
+  CHECK(masker->is_active());
+
+  // 2 logit rows (k=1 draft + bonus row), each of width kPaddedVocab.
+  // Give banned_tok highest logit AND a padded slot (100) even higher logit; safe_tok must win!
+  std::vector<float> flat_logits(static_cast<std::size_t>(2 * kPaddedVocab), -5.0f);
+  flat_logits[banned_tok] = 10.0f;
+  flat_logits[100] = 20.0f;  // padded out-of-tokenizer slot >= kTokenizerVocab
+  flat_logits[safe_tok] = 8.0f;
+  flat_logits[kPaddedVocab + safe_tok] = 9.0f;
+
+  const std::array<std::int32_t, 1> drafts = {banned_tok};
+  ingine::model::NgramVerifySampling vsamp;
+  vsamp.temperature = 0.0f;
+  vsamp.top_k = 1;
+  vsamp.logit_masker = masker.get();
+  std::uint64_t masked_steps = 0;
+  vsamp.out_masked_steps = &masked_steps;
+  std::mt19937_64 rng(42);
+
+  const auto vres = ingine::model::verify_ngram_drafts(drafts, flat_logits, kPaddedVocab, vsamp, rng);
+  CHECK(masked_steps >= 1u);
+  CHECK(vres.accepted == 0);
+  CHECK(vres.count == 1);
+  CHECK(vres.emitted[0] == safe_tok);
+  std::printf("PASS test_padded_lm_head_vocab_tombstone_masking_in_verify (emitted=%d masked_steps=%llu)\n",
+              vres.emitted[0], static_cast<unsigned long long>(masked_steps));
+}
+
 }  // namespace
 
 int main() {
@@ -864,6 +909,7 @@ int main() {
     test_token_masker_neg_inf_logits_and_composite_masker();
     test_positive_speedup_and_zero_kv_prefix_invalidation_http();
     test_http_concurrency_storm_policy_mu_safety();
+    test_padded_lm_head_vocab_tombstone_masking_in_verify();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "serve_dual_polarity_ngram FAILED: %s\n", e.what());
     return 1;
@@ -872,6 +918,6 @@ int main() {
     std::fprintf(stderr, "serve_dual_polarity_ngram FAILED with %d failure(s)\n", g_failures);
     return 1;
   }
-  std::printf("serve_dual_polarity_ngram: ALL 6 TESTS PASSED\n");
+  std::printf("serve_dual_polarity_ngram: ALL 7 TESTS PASSED\n");
   return 0;
 }

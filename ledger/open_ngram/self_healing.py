@@ -350,7 +350,11 @@ class HardwareVerifyCostGuard:
                 self.cusum_loss = 0.0
                 self.voi_state = VOI_MUTE_STFU
                 self.cooloff_triggers += 1
-        elif self.verify_rounds >= self.cfg.warmup_rounds and self.cusum_loss >= self.cfg.cusum_threshold:
+        elif (
+            self.verify_rounds >= self.cfg.warmup_rounds
+            and self.cusum_loss >= self.cfg.cusum_threshold
+            and self.voi_net_us <= 0.0
+        ):
             self.muted = True
             self.backoff_streak = max(1, min(self.backoff_streak + 1, 8))
             self.current_cooloff_remaining = self.compute_cooloff_steps(penalty_ratio, self.backoff_streak)
@@ -359,8 +363,11 @@ class HardwareVerifyCostGuard:
             self.cooloff_triggers += 1
         elif (
             self.verify_rounds >= self.cfg.warmup_rounds
-            and self.ewma_net_benefit >= self.cfg.min_net_gain_margin
             and self.voi_net_us > 0.0
+            and (
+                self.ewma_net_benefit >= self.cfg.min_net_gain_margin
+                or self.total_baseline_equiv_us > self.total_verify_us * (1.0 + self.cfg.min_net_gain_margin)
+            )
         ):
             self.voi_state = VOI_ACT_FAST
         else:

@@ -1675,9 +1675,11 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
   std::vector<std::pair<std::int32_t, double>> dist;
   std::vector<std::uint32_t> mask_words;
   auto current_mask = [&]() -> std::span<const std::uint32_t> {
-    if (samp.logit_masker && samp.logit_masker->is_active() && samp.logit_masker->vocab_size() == vocab_size) {
-      mask_words.assign(samp.logit_masker->mask_words(), 0u);
-      if (samp.logit_masker->fill_mask(mask_words.data(), mask_words.size())) {
+    if (samp.logit_masker && samp.logit_masker->is_active() &&
+        samp.logit_masker->vocab_size() > 0 && samp.logit_masker->vocab_size() <= vocab_size) {
+      const std::size_t words_for_vocab = (static_cast<std::size_t>(vocab_size) + 31u) / 32u;
+      mask_words.assign(words_for_vocab, 0u);
+      if (samp.logit_masker->fill_mask(mask_words.data(), samp.logit_masker->mask_words())) {
         if (samp.out_masked_steps) ++(*samp.out_masked_steps);
         return std::span<const std::uint32_t>(mask_words);
       }

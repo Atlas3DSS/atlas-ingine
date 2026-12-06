@@ -399,6 +399,31 @@ void test_suffix_drafter_integrated_governed_ring_and_cost_guard_parity() {
     CHECK(threw_big);
     CHECK(small_ring.ring_token_count() <= 64);
   }
+  // C3 regression: High-hit slow-verify dense regime (3.1x verify ratio, e.g. Qwen3.8-27B on V100)
+  // with an isolated edit-boundary 0-accept miss while smoothed VoI > 0 MUST stay ACT_FAST (0 false mute),
+  // while sustained low-hit rounds (VoI <= 0) immediately trip MUTE_STFU.
+  {
+    VerifyCostGuardConfig cfg;
+    HardwareVerifyCostGuard guard(cfg);
+    guard.record_one_token_time_us(60000.0);
+    for (int r = 0; r < 5; ++r) {
+      guard.record_verify_round(4, 4, 186000.0);  // 3.1x verify, 5 emitted -> +114 ms net VoI
+    }
+    CHECK(guard.voi_state() == VoiState::ActFast);
+    CHECK(guard.telemetry().cooloff_triggers == 0);
+    // Single isolated edit-boundary miss: voi_net_us stays > 0, so guard must NOT false-mute.
+    guard.record_verify_round(4, 0, 186000.0);
+    CHECK(guard.telemetry().voi_net_us > 0.0);
+    CHECK(guard.telemetry().cooloff_triggers == 0);
+    CHECK(guard.voi_state() == VoiState::ActFast);
+    // Sustained misses drive smoothed VoI <= 0 and trip MUTE_STFU.
+    for (int r = 0; r < 4 && !guard.telemetry().muted; ++r) {
+      guard.record_verify_round(4, 0, 186000.0);
+    }
+    CHECK(guard.telemetry().muted);
+    CHECK(guard.telemetry().cooloff_triggers >= 1);
+    CHECK(guard.voi_state() == VoiState::MuteStfu);
+  }
 }
 
 }  // namespace

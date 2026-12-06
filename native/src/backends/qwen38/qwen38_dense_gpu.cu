@@ -333,9 +333,10 @@ std::int32_t sample_token_from_logits(std::span<const float> logits, int vocab_s
   std::vector<std::uint32_t> mask_words;
   bool use_mask = false;
   if (sampling.logit_masker && sampling.logit_masker->is_active() &&
-      sampling.logit_masker->vocab_size() == vocab_size) {
-    mask_words.assign(sampling.logit_masker->mask_words(), 0u);
-    use_mask = sampling.logit_masker->fill_mask(mask_words.data(), mask_words.size());
+      sampling.logit_masker->vocab_size() > 0 && sampling.logit_masker->vocab_size() <= vocab_size) {
+    const std::size_t words_for_vocab = (static_cast<std::size_t>(vocab_size) + 31u) / 32u;
+    mask_words.assign(words_for_vocab, 0u);
+    use_mask = sampling.logit_masker->fill_mask(mask_words.data(), sampling.logit_masker->mask_words());
   }
   const std::span<const std::uint32_t> mask_span =
       use_mask ? std::span<const std::uint32_t>(mask_words) : std::span<const std::uint32_t>{};
@@ -5048,7 +5049,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
             ? sampling.forced[static_cast<std::size_t>(step_idx)]
             : -1;
     if (sampling.logit_masker && sampling.logit_masker->is_active() &&
-        sampling.logit_masker->vocab_size() == V) {
+        sampling.logit_masker->vocab_size() > 0 && sampling.logit_masker->vocab_size() <= V) {
       ++tombstone_tokens_masked;
     }
     return sample_token_from_logits(logits, V, sampling, rng, forced_t);

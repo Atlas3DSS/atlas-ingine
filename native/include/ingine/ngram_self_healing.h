@@ -293,15 +293,17 @@ class HardwareVerifyCostGuard {
       return;
     }
 
-    if (static_cast<int>(tel_.verify_rounds) >= cfg_.warmup_rounds && tel_.cusum_loss >= cfg_.cusum_threshold) {
+    if (static_cast<int>(tel_.verify_rounds) >= cfg_.warmup_rounds &&
+        tel_.cusum_loss >= cfg_.cusum_threshold && tel_.voi_net_us <= 0.0) {
       tel_.muted = true;
       tel_.backoff_streak = std::max(1, std::min(tel_.backoff_streak + 1, 8));
       tel_.current_cooloff_remaining = compute_cooloff_steps(penalty_ratio, tel_.backoff_streak);
       tel_.cusum_loss = 0.0;
       tel_.voi_state = VoiState::MuteStfu;
       ++tel_.cooloff_triggers;
-    } else if (static_cast<int>(tel_.verify_rounds) >= cfg_.warmup_rounds &&
-               tel_.ewma_net_benefit >= cfg_.min_net_gain_margin && tel_.voi_net_us > 0.0) {
+    } else if (static_cast<int>(tel_.verify_rounds) >= cfg_.warmup_rounds && tel_.voi_net_us > 0.0 &&
+               (tel_.ewma_net_benefit >= cfg_.min_net_gain_margin ||
+                tel_.total_baseline_equiv_us > tel_.total_verify_us * (1.0 + cfg_.min_net_gain_margin))) {
       tel_.voi_state = VoiState::ActFast;
     } else {
       tel_.voi_state = VoiState::ProbeYellow;
