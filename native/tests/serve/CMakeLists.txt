@@ -17,6 +17,7 @@ ingine_add_test(NAME serve_logprobs SOURCES test_logprobs.cpp LIBS ingine_serve 
 ingine_add_test(NAME serve_verified_ledger_bridge SOURCES test_verified_ledger_bridge.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_loop_detector SOURCES test_loop_detector.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_runtime_policy SOURCES test_runtime_policy.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
+ingine_add_test(NAME serve_dropin_pack SOURCES test_dropin_pack.cpp LIBS ingine_serve LABELS serve TIMEOUT 180)
 if(INGINE_BACKEND STREQUAL "CUDA")
   ingine_add_test(NAME serve_gpu_warm_start SOURCES test_gpu_warm_start.cpp LIBS ingine_serve ingine_model CUDA::cudart LABELS serve GPU MODEL TIMEOUT 600)
   ingine_add_test(NAME serve_gpu_embeddings SOURCES test_gpu_embeddings.cpp LIBS ingine_serve ingine_model CUDA::cudart LABELS serve GPU MODEL TIMEOUT 600)

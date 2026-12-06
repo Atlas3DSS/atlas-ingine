@@ -71,6 +71,7 @@ class VerifiedLedgerBridge {
   bool is_loaded() const;
   ledger::RecallMode default_mode() const;
   ledger::VerifiedLedgerStatus status() const;
+  std::vector<ledger::VerifiedLedgerEntry> snapshot_entries() const;
 
   // Test-only tamper hook to prove fail-closed TamperDetected refusal on subsequent query/verify.
   void tamper_entry_value_for_test(const std::string& ns, const std::string& entity_key,

@@ -703,6 +703,12 @@ class Generator {
     throw std::invalid_argument("ple_overlay is not supported by this generator backend");
   }
 
+  // ---- Optional L1 Open N-Gram token corpus ring attachment (tokenizer-pinned, fail-closed on mismatch)
+  virtual void set_ngram_corpus_ring(std::shared_ptr<const NgramCorpusRing> /*ring*/,
+                                     std::string /*tokenizer_sha256*/) {}
+  virtual void clear_ngram_corpus_ring() {}
+  virtual std::shared_ptr<const NgramCorpusRing> ngram_corpus_ring() const { return nullptr; }
+
   // Runtime capability snapshot consumed by runtime_policy.h (fail-loud ForceOn & Auto gating).
   PolicyCapabilities policy_capabilities(bool verifiable_request = false) const {
     PolicyCapabilities caps;

@@ -104,12 +104,16 @@ class Tokenizer {
   bool byte_fallback() const noexcept { return byte_fallback_; }
   std::optional<int32_t> bos_token_id() const noexcept { return bos_token_id_; }
   std::optional<int32_t> eos_token_id() const noexcept { return eos_token_id_; }
+  // Lowercase 64-hex SHA-256 of the raw tokenizer.json payload (for fail-closed n-gram corpus ring pinning).
+  const std::string& sha256() const noexcept { return sha256_; }
 
  private:
   Tokenizer() = default;
   void encode_ordinary(std::string_view text, std::vector<int32_t>& ids) const;
   void encode_piece(std::string_view piece, std::vector<int32_t>& ids) const;
   void encode_piece_gemma(std::string_view text, std::vector<int32_t>& ids) const;
+
+  std::string sha256_;
 
   NormalizerKind normalizer_ = NormalizerKind::None;
   SplitMode split_mode_ = SplitMode::O200k;

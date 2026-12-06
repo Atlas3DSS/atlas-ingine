@@ -132,6 +132,7 @@ int main(int argc, char** argv) {
   std::string persona_spec, refusal_map, prompt_renderer = "ingine_chat_format_v1", cache_namespace_header;
   std::string warm_start_prompt, warm_start_file, warm_start_namespace;
   std::string verified_ledger_path, verified_ledger_mode = "auto";
+  std::string pack_path, pack_allowed_root;
   std::string platos_key, platos_key_metadata;
   std::string qsa_sidecar, qsa_widen_schedule;
   int qsa_top_k = ingine::kQsaDefaultTopKTokens, qsa_block_size = 0;
@@ -385,6 +386,12 @@ int main(int argc, char** argv) {
   ap.option("--verified-ledger-mode", "{auto,on,off,force_on,force_off}",
             "default X-Ingine-Recall & Verified-Ledger policy mode: auto (default), on/force_on (require loaded ledger), or off/force_off (0-diff bypass)",
             &verified_ledger_mode, {"auto", "on", "off", "force_on", "force_off"});
+  ap.option("--pack", "",
+            "zero-chrome drop-in repo/docs directory or portable .ong pack auto-indexed into L1 n-gram ring -> L2 Verified Ledger -> L3 optional PLOVL01 overlay",
+            &pack_path);
+  ap.option("--pack-allowed-root", "",
+            "optional allowed root directory constraining HTTP POST /v1/pack path loads (always forbids /etc,/proc,/sys,/dev)",
+            &pack_allowed_root);
   ap.option("--platos-key", "",
             "optional Plato's Key .safetensors projection for POST /v1/embeddings (enabled per-request via platos_key=true)",
             &platos_key);
@@ -589,8 +596,9 @@ int main(int argc, char** argv) {
   const auto parsed_attn_requant = ingine::model::parse_attn_requant_mode(attn_requant);
   ingine::model::NgramDraftConfig ngram_draft_cfg;
   try {
+    const std::string nd_raw = (!pack_path.empty() && !ap.given("--ngram-draft")) ? std::string("auto") : ngram_draft_mode;
     const std::string nd_norm =
-        (ngram_draft_mode == "force_on") ? "on" : ((ngram_draft_mode == "force_off") ? "off" : ngram_draft_mode);
+        (nd_raw == "force_on") ? "on" : ((nd_raw == "force_off") ? "off" : nd_raw);
     ngram_draft_cfg.policy = ingine::model::parse_ngram_draft_policy(nd_norm);
     ngram_draft_cfg.min_n = ngram_draft_min_n;
     ngram_draft_cfg.max_n = ngram_draft_max_n;
@@ -1439,9 +1447,30 @@ int main(int argc, char** argv) {
     }
     if (ap.given("--ngram-draft")) {
       server_options.cli_policy_defaults.ngram_draft = ingine::model::parse_policy_mode(ngram_draft_mode);
-    } else if (!spec) {
-      // Default --ngram-draft is "off"; mirror it in CLI policy defaults unless neural --spec is active.
+      server_options.cli_ngram_draft_explicit = true;
+    } else if (!spec && pack_path.empty()) {
+      // Default --ngram-draft is "off"; mirror it in CLI policy defaults unless neural --spec or --pack is active.
       server_options.cli_policy_defaults.ngram_draft = ingine::model::PolicyMode::ForceOff;
+    }
+    server_options.pack_path = pack_path;
+    if (!pack_allowed_root.empty()) {
+      if (ingine::serve::has_path_traversal(pack_allowed_root)) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root must not contain '..' traversal\n";
+        return 2;
+      }
+      std::error_code ec;
+      const auto canon_root = std::filesystem::canonical(pack_allowed_root, ec);
+      if (ec || !std::filesystem::is_directory(canon_root, ec)) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root is not a readable directory: '"
+                  << pack_allowed_root << "'\n";
+        return 2;
+      }
+      if (ingine::serve::is_forbidden_http_pack_root(canon_root.string())) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root cannot target forbidden system root: '"
+                  << canon_root.string() << "'\n";
+        return 2;
+      }
+      server_options.pack_options.allowed_roots.push_back(canon_root);
     }
     if (ap.given("--verified-ledger-mode")) {
       server_options.cli_policy_defaults.verified_ledger = ingine::model::parse_policy_mode(verified_ledger_mode);
@@ -1564,22 +1593,34 @@ int main(int argc, char** argv) {
           "path, which this model or configuration does not enable");
     }
     try {
-      auto caps = generator->policy_capabilities(/*verifiable_request=*/false);
-      if (!server_options.verified_ledger.ledger_path.empty()) {
-        caps.supports_verified_ledger = true;
-      }
-      const auto init_pol = ingine::model::resolve_all_policies(caps, server_options.cli_policy_defaults);
-      if (init_pol.enabled(ingine::model::PolicyFeature::LoopGuard) &&
-          server_options.cli_loop_guard_defaults.action == ingine::model::LoopAction::RollbackAndFork &&
-          !init_pol.enabled(ingine::model::PolicyFeature::KvFork)) {
-        throw std::invalid_argument(
-            "policy conflict: --loop-action rollback requires kv_fork/rollback capability, which is disabled or unsupported");
+      if (server_options.pack_path.empty()) {
+        auto caps = generator->policy_capabilities(/*verifiable_request=*/false);
+        if (!server_options.verified_ledger.ledger_path.empty()) {
+          caps.supports_verified_ledger = true;
+        }
+        const auto init_pol = ingine::model::resolve_all_policies(caps, server_options.cli_policy_defaults);
+        if (init_pol.enabled(ingine::model::PolicyFeature::LoopGuard) &&
+            server_options.cli_loop_guard_defaults.action == ingine::model::LoopAction::RollbackAndFork &&
+            !init_pol.enabled(ingine::model::PolicyFeature::KvFork)) {
+          throw std::invalid_argument(
+              "policy conflict: --loop-action rollback requires kv_fork/rollback capability, which is disabled or unsupported");
+        }
       }
     } catch (const std::invalid_argument& e) {
       std::cerr << "ingine-serve: error: " << e.what() << "\n";
       return 2;
     }
-    ingine::serve::ChatServer server(*generator, fmt, server_options);
+    std::unique_ptr<ingine::serve::ChatServer> server_ptr;
+    try {
+      server_ptr = std::make_unique<ingine::serve::ChatServer>(*generator, fmt, server_options);
+    } catch (const std::invalid_argument& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    } catch (const nlohmann::json::exception& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    }
+    ingine::serve::ChatServer& server = *server_ptr;
     if (!server.bind(host, port)) {
       log.critical("cannot bind {}:{}", host, port);
       return 1;

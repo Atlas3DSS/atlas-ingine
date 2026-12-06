@@ -244,6 +244,10 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   PrefillStatsFn hook;
   LogitsResponder logits_fn;
   model::NgramDraftConfig base_nd_cfg;
+  std::shared_ptr<const model::NgramCorpusRing> corpus_ring;
+  std::string corpus_tok_sha;
+  bool has_ngram_cap = false;
+  bool has_ple_active = false;
   std::vector<int32_t> warmed_ids;
   std::string warmed_ns;
   std::string warmed_persona_fp;
@@ -257,6 +261,10 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
     hook = prefill_stats_hook_;
     logits_fn = logits_responder_;
     base_nd_cfg = ngram_draft_cfg_;
+    corpus_ring = ngram_corpus_ring_;
+    corpus_tok_sha = ngram_corpus_tokenizer_sha256_;
+    has_ngram_cap = supports_ngram_draft_ || (corpus_ring != nullptr);
+    has_ple_active = supports_ple_overlay_ && ple_overlay_status_.active;
     warmed_ids = warmed_ids_;
     warmed_ns = warmed_namespace_;
     warmed_persona_fp = warmed_persona_fp_;
@@ -285,10 +293,10 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   if (on_prefill) on_prefill(stats);
 
   const bool masker_blocks_ngram = sampling.logit_masker && !sampling.logit_masker->allows_ngram_draft();
-  if (supports_ngram_draft_ && !sampling.disable_ngram_draft && !masker_blocks_ngram) {
+  if (has_ngram_cap && !sampling.disable_ngram_draft && !masker_blocks_ngram) {
     ngram_draft_calls_.fetch_add(1, std::memory_order_relaxed);
   }
-  if (supports_ple_overlay_ && ple_overlay_status_.active && !sampling.disable_ple_overlay) {
+  if (has_ple_active && !sampling.disable_ple_overlay) {
     ple_overlay_calls_.fetch_add(1, std::memory_order_relaxed);
   }
   model::StopChannelTracker stop_tracker(sampling.stop_channel);
@@ -401,11 +409,16 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   model::NgramDraftConfig eff_nd_cfg = base_nd_cfg;
   if (sampling.ngram_draft_policy.has_value()) {
     eff_nd_cfg.policy = *sampling.ngram_draft_policy;
+  } else if (corpus_ring != nullptr && !sampling.disable_ngram_draft &&
+             eff_nd_cfg.policy == model::NgramDraftPolicy::ForceOff) {
+    eff_nd_cfg.policy = model::NgramDraftPolicy::Auto;
   }
+  const auto eff_corpus_ring = sampling.ngram_corpus_ring ? sampling.ngram_corpus_ring : corpus_ring;
+  const std::string& eff_tok_sha =
+      sampling.ngram_corpus_ring ? sampling.ngram_tokenizer_sha256 : corpus_tok_sha;
   const bool track_ngram = eff_nd_cfg.enabled() && !sampling.disable_ngram_draft && !masker_blocks_ngram;
   model::SuffixNgramDrafter ngram_drafter(track_ngram ? eff_nd_cfg : model::NgramDraftConfig{},
-                                          sampling.ngram_corpus_ring, sampling.ngram_tokenizer_sha256,
-                                          sampling.dual_polarity_state_hash);
+                                          eff_corpus_ring, eff_tok_sha, sampling.dual_polarity_state_hash);
   if (track_ngram) {
     ngram_drafter.prime(prompt);
   }
@@ -926,6 +939,59 @@ QsaWidenAuditTrace FakeGenerator::generate_with_qsa_widen(
     qsa_stats_.top_k_tokens = trace.final_budget_tokens;
   }
   return trace;
+}
+
+model::PleOverlayStatus FakeGenerator::install_ple_overlay_json(std::string_view json_body) {
+  std::lock_guard lock(mutex_);
+  if (!supports_ple_overlay_) {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  nlohmann::json parsed;
+  try {
+    parsed = nlohmann::json::parse(json_body);
+  } catch (const nlohmann::json::exception& e) {
+    throw std::invalid_argument(std::string("ple_overlay: invalid JSON: ") + e.what());
+  }
+  if (!parsed.is_object()) {
+    throw std::invalid_argument("ple_overlay: JSON root must be an object");
+  }
+  std::uint64_t count = 0;
+  if (auto it = parsed.find("edits"); it != parsed.end() && it->is_array()) {
+    count = static_cast<std::uint64_t>(it->size());
+  } else if (auto it2 = parsed.find("entries"); it2 != parsed.end() && it2->is_array()) {
+    count = static_cast<std::uint64_t>(it2->size());
+  } else {
+    throw std::invalid_argument("ple_overlay: JSON must contain an 'edits' or 'entries' array");
+  }
+  if (count == 0) {
+    throw std::invalid_argument("ple_overlay: overlay must contain at least 1 edit/entry");
+  }
+  ple_overlay_status_.supported = true;
+  ple_overlay_status_.active = true;
+  ple_overlay_status_.entry_count = count;
+  ple_overlay_status_.overlay_bytes = static_cast<std::uint64_t>(json_body.size());
+  ple_overlay_status_.serialized_bytes = static_cast<std::uint64_t>(json_body.size());
+  return ple_overlay_status_;
+}
+
+model::PleOverlayStatus FakeGenerator::install_ple_overlay_binary(std::span<const std::uint8_t> bytes) {
+  std::lock_guard lock(mutex_);
+  if (!supports_ple_overlay_) {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  static constexpr std::uint8_t kMagic[8] = {'P', 'L', 'O', 'V', 'L', '0', '1', '\0'};
+  if (bytes.size() < 16u || std::memcmp(bytes.data(), kMagic, 8u) != 0) {
+    throw std::invalid_argument("ple_overlay: invalid PLOVL01 binary header");
+  }
+  std::uint32_t entry_count = 0;
+  std::memcpy(&entry_count, bytes.data() + 12u, sizeof(entry_count));
+  if (entry_count == 0u) entry_count = 1u;
+  ple_overlay_status_.supported = true;
+  ple_overlay_status_.active = true;
+  ple_overlay_status_.entry_count = entry_count;
+  ple_overlay_status_.overlay_bytes = static_cast<std::uint64_t>(bytes.size());
+  ple_overlay_status_.serialized_bytes = static_cast<std::uint64_t>(bytes.size());
+  return ple_overlay_status_;
 }
 
 }  // namespace ingine::engine

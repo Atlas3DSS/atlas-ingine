@@ -129,15 +129,45 @@ class FakeGenerator final : public model::Generator {
   bool is_encoder_only() const override { return is_encoder_only_; }
   bool supports_logit_masker() const override { return supports_logit_masker_; }
   bool supports_kv_rollback() const override { return supports_kv_rollback_; }
-  bool supports_ngram_draft() const override { return supports_ngram_draft_; }
-  bool supports_ple_overlay() const override { return supports_ple_overlay_; }
-  model::PleOverlayStatus ple_overlay_status() const override { return ple_overlay_status_; }
+  bool supports_ngram_draft() const override {
+    std::lock_guard lock(mutex_);
+    return supports_ngram_draft_ || ngram_corpus_ring_ != nullptr;
+  }
+  bool supports_ple_overlay() const override {
+    std::lock_guard lock(mutex_);
+    return supports_ple_overlay_;
+  }
+  model::PleOverlayStatus ple_overlay_status() const override {
+    std::lock_guard lock(mutex_);
+    return ple_overlay_status_;
+  }
+  model::PleOverlayStatus install_ple_overlay_json(std::string_view json_body) override;
+  model::PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> bytes) override;
   model::PleOverlayStatus clear_ple_overlay() override {
+    std::lock_guard lock(mutex_);
     if (!supports_ple_overlay_) {
       throw std::invalid_argument("ple_overlay is not supported by this generator backend");
     }
     ple_overlay_status_.active = false;
+    ple_overlay_status_.entry_count = 0;
+    ple_overlay_status_.overlay_bytes = 0;
+    ple_overlay_status_.serialized_bytes = 0;
     return ple_overlay_status_;
+  }
+  void set_ngram_corpus_ring(std::shared_ptr<const model::NgramCorpusRing> ring,
+                             std::string tokenizer_sha256) override {
+    std::lock_guard lock(mutex_);
+    ngram_corpus_ring_ = std::move(ring);
+    ngram_corpus_tokenizer_sha256_ = std::move(tokenizer_sha256);
+  }
+  void clear_ngram_corpus_ring() override {
+    std::lock_guard lock(mutex_);
+    ngram_corpus_ring_.reset();
+    ngram_corpus_tokenizer_sha256_.clear();
+  }
+  std::shared_ptr<const model::NgramCorpusRing> ngram_corpus_ring() const override {
+    std::lock_guard lock(mutex_);
+    return ngram_corpus_ring_;
   }
   bool handles_loop_guard_internally() const override { return true; }
   std::string model_family() const override { return model_family_; }
@@ -150,8 +180,12 @@ class FakeGenerator final : public model::Generator {
   void set_model_family(std::string family) { model_family_ = std::move(family); }
   void set_supports_logit_masker(bool enabled) { supports_logit_masker_ = enabled; }
   void set_supports_kv_rollback(bool enabled) { supports_kv_rollback_ = enabled; }
-  void set_supports_ngram_draft(bool enabled) { supports_ngram_draft_ = enabled; }
+  void set_supports_ngram_draft(bool enabled) {
+    std::lock_guard lock(mutex_);
+    supports_ngram_draft_ = enabled;
+  }
   void set_supports_ple_overlay(bool enabled, bool active = false) {
+    std::lock_guard lock(mutex_);
     supports_ple_overlay_ = enabled;
     ple_overlay_status_.supported = enabled;
     ple_overlay_status_.active = enabled && active;
@@ -220,6 +254,8 @@ class FakeGenerator final : public model::Generator {
   int loop_passes_;
   model::LoopCdMode loopcd_mode_ = model::LoopCdMode::Off;
   model::NgramDraftConfig ngram_draft_cfg_;
+  std::shared_ptr<const model::NgramCorpusRing> ngram_corpus_ring_;
+  std::string ngram_corpus_tokenizer_sha256_;
   LogitsResponder logits_responder_;
   std::string backend_name_;
   std::string device_arch_;
