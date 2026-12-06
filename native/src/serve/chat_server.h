@@ -100,6 +100,7 @@ class ChatServer {
   Json personas_list() const;
   Json policy_snapshot_json() const;
   Json loop_guard_stats_json() const;
+  model::PolicyCapabilities effective_policy_capabilities(bool verifiable_request) const;
   void handle_get_policy(const httplib::Request& req, httplib::Response& res);
   void handle_post_policy(const httplib::Request& req, httplib::Response& res);
   void resolve_request_policies(const httplib::Request& req, ChatRequest& request);

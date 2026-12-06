@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace ingine::model::deepseek {
 namespace {
@@ -672,14 +673,12 @@ DeepSeekTieredHostStore::DeepSeekTieredHostStore(DeepSeekTieredHostStore&& other
       shard_fds_(std::move(other.shard_fds_)),
       engram_mmaps_(std::move(other.engram_mmaps_)),
       page_size_bytes_(other.page_size_bytes_),
-      engram_rss_upper_bound_bytes_(other.engram_rss_upper_bound_bytes_),
-      engram_smaps_scan_count_(other.engram_smaps_scan_count_),
+      engram_rss_upper_bound_bytes_(other.engram_rss_upper_bound_bytes_.exchange(0ULL, std::memory_order_relaxed)),
+      engram_smaps_scan_count_(other.engram_smaps_scan_count_.exchange(0ULL, std::memory_order_relaxed)),
       engram_rt_(std::move(other.engram_rt_)) {
   other.initialized_ = false;
   other.shard_fds_.clear();
   other.engram_mmaps_.clear();
-  other.engram_rss_upper_bound_bytes_ = 0ULL;
-  other.engram_smaps_scan_count_ = 0ULL;
 }
 
 DeepSeekTieredHostStore& DeepSeekTieredHostStore::operator=(DeepSeekTieredHostStore&& other) noexcept {
@@ -691,14 +690,14 @@ DeepSeekTieredHostStore& DeepSeekTieredHostStore::operator=(DeepSeekTieredHostSt
     shard_fds_ = std::move(other.shard_fds_);
     engram_mmaps_ = std::move(other.engram_mmaps_);
     page_size_bytes_ = other.page_size_bytes_;
-    engram_rss_upper_bound_bytes_ = other.engram_rss_upper_bound_bytes_;
-    engram_smaps_scan_count_ = other.engram_smaps_scan_count_;
+    engram_rss_upper_bound_bytes_.store(other.engram_rss_upper_bound_bytes_.exchange(0ULL, std::memory_order_relaxed),
+                                        std::memory_order_relaxed);
+    engram_smaps_scan_count_.store(other.engram_smaps_scan_count_.exchange(0ULL, std::memory_order_relaxed),
+                                   std::memory_order_relaxed);
     engram_rt_ = std::move(other.engram_rt_);
     other.initialized_ = false;
     other.shard_fds_.clear();
     other.engram_mmaps_.clear();
-    other.engram_rss_upper_bound_bytes_ = 0ULL;
-    other.engram_smaps_scan_count_ = 0ULL;
   }
   return *this;
 }
@@ -718,8 +717,8 @@ void DeepSeekTieredHostStore::close() noexcept {
     if (fd >= 0) ::close(fd);
   }
   shard_fds_.clear();
-  engram_rss_upper_bound_bytes_ = 0ULL;
-  engram_smaps_scan_count_ = 0ULL;
+  engram_rss_upper_bound_bytes_.store(0ULL, std::memory_order_relaxed);
+  engram_smaps_scan_count_.store(0ULL, std::memory_order_relaxed);
   initialized_ = false;
 }
 
@@ -1378,13 +1377,14 @@ void DeepSeekTieredHostStore::maybe_trim_engram_rss_after_touch(uint64_t touched
     const uint64_t pages_per_row = (row_bytes + pg - 1ULL) / pg + 1ULL;
     const uint64_t row_bound = touched_rows * pages_per_row * pg;
     const uint64_t fault_bound = (maj_d + min_d) * pg;
-    engram_rss_upper_bound_bytes_ += std::max(row_bound, fault_bound);
-    if (engram_rss_upper_bound_bytes_ > plan_.options.engram_rss_soft_cap_bytes) {
+    const uint64_t delta = std::max(row_bound, fault_bound);
+    const uint64_t approx_rss = engram_rss_upper_bound_bytes_.fetch_add(delta, std::memory_order_relaxed) + delta;
+    if (approx_rss > plan_.options.engram_rss_soft_cap_bytes) {
       const uint64_t exact_rss = engram_mmap_rss_bytes();
       if (exact_rss > plan_.options.engram_rss_soft_cap_bytes) {
         advise_engram_dontneed();
       } else {
-        engram_rss_upper_bound_bytes_ = exact_rss;
+        engram_rss_upper_bound_bytes_.store(exact_rss, std::memory_order_relaxed);
       }
     }
   }
@@ -1475,7 +1475,8 @@ bool DeepSeekTieredHostStore::gather_engram_rows_f32(int32_t engram_slot,
                                                      std::vector<float>* out_f32,
                                                      uint64_t* out_major_faults_delta,
                                                      uint64_t* out_minor_faults_delta,
-                                                     std::string* err) const {
+                                                     std::string* err,
+                                                     bool bypass_overlay) const {
   if (!initialized_ || !engram_rt_) return fail_msg(err, "gather_engram_rows_f32: not initialized");
   if (!out_f32) return fail_msg(err, "gather_engram_rows_f32: null output");
 
@@ -1492,7 +1493,7 @@ bool DeepSeekTieredHostStore::gather_engram_rows_f32(int32_t engram_slot,
   out_f32->assign(global_row_ids.size() * row_d, 0.0f);
 
   std::shared_ptr<const ingine::core::PlovlSnapshot> active_overlay;
-  {
+  if (!bypass_overlay) {
     std::lock_guard<std::mutex> ov_lk(engram_rt_->overlay_mu);
     active_overlay = engram_rt_->overlay;
   }
@@ -1955,6 +1956,7 @@ ingine::model::PleOverlayStatus DeepSeekTieredHostStore::install_engram_overlay_
         if (!ed["layer_slots"].is_array() || ed["layer_slots"].empty()) {
           throw std::invalid_argument("ple_overlay: edit 'layer_slots' must be a non-empty integer array");
         }
+        std::unordered_set<int> seen_slots;
         for (const auto& el : ed["layer_slots"]) {
           if (!el.is_number_integer()) {
             throw std::invalid_argument("ple_overlay: edit 'layer_slots' entries must be integers");
@@ -1962,6 +1964,10 @@ ingine::model::PleOverlayStatus DeepSeekTieredHostStore::install_engram_overlay_
           const int s = el.get<int>();
           if (s < 0 || s >= n_slots) {
             throw std::out_of_range("ple_overlay: edit 'layer_slots' entry out of range");
+          }
+          if (!seen_slots.insert(s).second) {
+            throw std::invalid_argument("ple_overlay: duplicate entry " + std::to_string(s) +
+                                        " in edit 'layer_slots'");
           }
           target_slots.push_back(s);
         }
@@ -1998,7 +2004,10 @@ ingine::model::PleOverlayStatus DeepSeekTieredHostStore::install_engram_overlay_
             }
           }
           const uint64_t target_flat_row = sl->flat_row_base + static_cast<uint64_t>(tr);
-          snap->rows[target_flat_row] = std::move(vec);
+          if (!snap->rows.emplace(target_flat_row, std::move(vec)).second) {
+            throw std::invalid_argument("ple_overlay: duplicate target flat row " + std::to_string(target_flat_row) +
+                                        " in 'edits'");
+          }
           if (snap->rows.size() * head_d * sizeof(float) > ingine::core::kMaxPlovlBytes) {
             throw std::invalid_argument("ple_overlay: overlay exceeds 64 MiB memory cap");
           }
@@ -2069,12 +2078,12 @@ void DeepSeekTieredHostStore::advise_engram_dontneed() const noexcept {
       (void)::posix_madvise(s.scale_map_addr, s.scale_map_len, POSIX_MADV_DONTNEED);
     }
   }
-  engram_rss_upper_bound_bytes_ = 0ULL;
+  engram_rss_upper_bound_bytes_.store(0ULL, std::memory_order_relaxed);
 }
 
 uint64_t DeepSeekTieredHostStore::engram_mmap_rss_bytes() const noexcept {
   if (engram_mmaps_.empty()) return 0ULL;
-  ++engram_smaps_scan_count_;
+  engram_smaps_scan_count_.fetch_add(1ULL, std::memory_order_relaxed);
   std::ifstream ifs("/proc/self/smaps");
   if (!ifs.is_open()) return 0ULL;
 

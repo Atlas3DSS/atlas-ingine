@@ -343,6 +343,7 @@ void validate_request_against_capabilities(const BackendCapabilities& caps, int 
 class ModelBackend : public Generator {
  public:
   virtual const BackendCapabilities& capabilities() const = 0;
+  bool supports_ngram_draft() const override { return capabilities().supports_ngram_draft; }
   virtual const WorkerProfile& worker_profile() const = 0;
   virtual const BackendStateIdentity& state_identity() const = 0;
   virtual void reset_session() = 0;

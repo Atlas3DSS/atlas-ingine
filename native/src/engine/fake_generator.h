@@ -93,6 +93,7 @@ class FakeGenerator final : public model::Generator {
   void set_ngram_draft_config(model::NgramDraftConfig cfg) {
     cfg.validate();
     ngram_draft_cfg_ = cfg;
+    if (cfg.enabled()) supports_ngram_draft_ = true;
   }
   void set_logits_responder(LogitsResponder fn) {
     std::lock_guard lock(mutex_);

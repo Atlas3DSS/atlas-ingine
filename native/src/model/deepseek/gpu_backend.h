@@ -517,6 +517,7 @@ class DeepSeekGpuBackend final : public ingine::model::ModelBackend {
   std::atomic<std::uint64_t> prefix_cache_invalidations_{0};
   ingine::ngram::PolicyMode ngram_policy_ = ingine::ngram::PolicyMode::Auto;
   bool ngram_human_override_ = false;
+  bool bypass_ple_overlay_ = false;
   bool last_eval_restored_checkpoint_ = false;
   std::size_t last_eval_reused_tokens_ = 0;
 };

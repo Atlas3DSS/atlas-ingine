@@ -757,7 +757,28 @@ void run_store_plovl_suite(const fs::path& dir,
   }
   REQUIRE_THROWS(store.install_engram_overlay_json(R"({"path":"/etc/passwd"})"), std::invalid_argument);
   REQUIRE_THROWS(store.install_engram_overlay_json(R"({"save_path":"/tmp/x"})"), std::invalid_argument);
+  // Duplicate layer_slots in JSON edits must fail closed instead of silently overwriting snap->rows.
+  {
+    bool threw_dup_slots = false;
+    try {
+      (void)store.install_engram_overlay_json(
+          R"({"edits":[{"target_tokens":[11,22,33,44],"donor_tokens":[55,66,77,88],"scale":1.0,"layer_slots":[0,0]}]})");
+    } catch (const std::invalid_argument& e) {
+      threw_dup_slots = (std::string(e.what()).find("duplicate") != std::string::npos);
+    }
+    REQUIRE(threw_dup_slots);
+  }
   REQUIRE(store.engram_overlay_status().active);  // failed installs leave prior overlay intact!
+
+  // Bypass flag must return exact base rows without consulting the active overlay.
+  {
+    std::vector<int64_t> t_ids(static_cast<size_t>(cols));
+    for (int c = 0; c < cols; ++c) t_ids[static_cast<size_t>(c)] = h_tgt[last_base + static_cast<size_t>(c)];
+    const std::vector<float> base_tgt = ref_base_rows(0, t_ids);
+    std::vector<float> got_bypass;
+    REQUIRE(store.gather_engram_rows_f32(0, t_ids, &got_bypass, nullptr, nullptr, &err, /*bypass_overlay=*/true));
+    REQUIRE(got_bypass == base_tgt);
+  }
 
   (void)store.clear_engram_overlay();
   REQUIRE(!store.export_engram_overlay_binary().has_value());

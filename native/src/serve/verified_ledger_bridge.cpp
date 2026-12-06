@@ -862,7 +862,7 @@ finally:
   if (fds[1].fd >= 0) ::close(fds[1].fd);
 
   int status = 0;
-  (void)::waitpid(pid, &status, 0);
+  while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     throw std::invalid_argument("VerifiedLedgerBridge: SQLite verification/export failed for " + db_path.string() +
                                 (err_buf.empty() ? std::string{} : (": " + err_buf)));
@@ -1083,6 +1083,8 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::strin
 
   std::vector<ledger::VerifiedLedgerEntry> parsed;
   parsed.reserve(eit->size());
+  std::unordered_set<std::string> seen_composite_keys;
+  seen_composite_keys.reserve(eit->size());
   std::uint64_t quarantined_in_batch = 0;
 
   for (std::size_t idx = 0; idx < eit->size(); ++idx) {
@@ -1096,6 +1098,11 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::strin
     e.entity_key = row.value("entity_key", std::string{});
     if (e.entity_key.empty()) {
       throw std::invalid_argument("VerifiedLedgerBridge: entry[" + std::to_string(idx) + "] missing entity_key");
+    }
+    const std::string composite_key = make_composite_key(e.ns, e.entity_key);
+    if (!seen_composite_keys.insert(composite_key).second) {
+      throw std::invalid_argument("VerifiedLedgerBridge: duplicate (namespace, entity_key) entry '" + e.ns + ":" +
+                                  e.entity_key + "' in snapshot");
     }
     const auto kind_opt = ledger::parse_entry_kind(row.value("kind", std::string("fact")));
     if (!kind_opt.has_value()) {

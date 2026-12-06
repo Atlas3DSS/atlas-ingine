@@ -294,6 +294,18 @@ class DashboardPolicyTest(unittest.TestCase):
         self.assertEqual(code, 403)
         self.assertIsNone(self.state.overrides["loop_guard"])
 
+        # Malformed Origin port -> clean HTTP 403 JSON (never unhandled ValueError / 500)
+        for bad_origin in ("http://127.0.0.1:notaport", "http://127.0.0.1:99999"):
+            code, err_port = self._req(
+                "/api/policy",
+                method="POST",
+                body={"loop_guard": "force_off"},
+                headers={"Origin": bad_origin},
+            )
+            self.assertEqual(code, 403)
+            self.assertIn("malformed", err_port["error"]["message"].lower())
+            self.assertIsNone(self.state.overrides["loop_guard"])
+
         # Cross-site Sec-Fetch-Site -> 403
         code, _ = self._req(
             "/api/policy",

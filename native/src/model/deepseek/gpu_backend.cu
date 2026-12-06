@@ -1730,7 +1730,8 @@ bool DeepSeekGpuBackend::run_chunk_forward(
       }
     }
     uint64_t maj_d = 0, min_d = 0;
-    if (!host_store_.gather_engram_rows_f32(s, slot_ids, &slot_eg_f32[s], &maj_d, &min_d, &err)) {
+    if (!host_store_.gather_engram_rows_f32(s, slot_ids, &slot_eg_f32[s], &maj_d, &min_d, &err,
+                                            bypass_ple_overlay_)) {
       throw std::runtime_error("gather_engram_rows_f32 failed: " + err);
     }
     telemetry_.engram_page_faults += maj_d;
@@ -2515,7 +2516,7 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
     uint64_t maj_d = 0, min_d = 0;
     if (!host_store_.gather_engram_rows_f32(s, batch_slot_ids[static_cast<size_t>(s)],
                                             &slot_eg_f32[static_cast<size_t>(s)],
-                                            &maj_d, &min_d, &err)) {
+                                            &maj_d, &min_d, &err, bypass_ple_overlay_)) {
       throw std::runtime_error("run_batched_decode_step gather_engram_rows_f32 failed: " + err);
     }
     telemetry_.engram_page_faults += maj_d;
@@ -3530,6 +3531,12 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
     const ingine::model::PrefillCallback& on_prefill) {
   std::lock_guard<std::mutex> lock(exec_mu_);
   ScopedCudaDeviceGuard dev_guard(ctx_.device);
+  struct PleBypassGuard {
+    bool& flag;
+    bool prev;
+    explicit PleBypassGuard(bool& f, bool next) : flag(f), prev(f) { flag = next; }
+    ~PleBypassGuard() { flag = prev; }
+  } ple_bypass_guard(bypass_ple_overlay_, sampling.disable_ple_overlay);
   validate_prompt_or_throw(req.prompt, max_new_tokens, sampling, req.token_mask);
 
   const int n_prompt = static_cast<int>(req.prompt.ids.size());
@@ -3537,8 +3544,10 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   stats.prompt_tokens = n_prompt;
 
   const auto req_start = std::chrono::steady_clock::now();
+  const bool has_loaded_overlay = host_store_.has_engram_table() && host_store_.engram_overlay_status().active;
   const bool effective_prefix_cache =
-      options_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
+      options_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache &&
+      !(sampling.disable_ple_overlay && has_loaded_overlay);
   ingine::model::BackendStateIdentity req_identity = state_identity_;
   if (!req.cache_namespace.empty()) {
     req_identity.cache_namespace = req.cache_namespace;

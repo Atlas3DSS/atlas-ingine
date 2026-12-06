@@ -397,7 +397,7 @@ class EngineGenerator final : public Generator {
   bool supports_images() const override { return vision_ != nullptr; }
   bool supports_embeddings() const override { return true; }
   bool supports_kv_rollback() const override { return false; }
-  bool supports_ngram_draft() const override { return drafter_ != nullptr; }
+  bool supports_ngram_draft() const override { return drafter_ != nullptr || !rt_.verify_widths().empty(); }
   bool handles_loop_guard_internally() const override { return true; }
   int embedding_dim() const override { return HIDDEN; }
   int num_tap_layers() const override { return prefiller_.num_visits(); }
@@ -982,7 +982,7 @@ class EngineGenerator final : public Generator {
       nd_cfg.min_ewma_rounds = std::min(nd_cfg.min_ewma_rounds, 3);
       nd_cfg.cooloff_steps = std::max(nd_cfg.cooloff_steps, 64);
     }
-    const bool use_ngram_draft = nd_cfg.enabled() && !rt_.verify_widths().empty();
+    const bool use_ngram_draft = nd_cfg.enabled() && !sampling.disable_ngram_draft && !rt_.verify_widths().empty();
     if (use_ngram_draft || sampling.logprobs) {
       const auto widths = rt_.verify_widths();
       const int max_verify_w = widths.empty() ? 1 : *std::max_element(widths.begin(), widths.end());
@@ -994,6 +994,24 @@ class EngineGenerator final : public Generator {
       StopChannelTracker stop_tracker(sampling.stop_channel);
       stop_tracker.prime(tokens_in_state_);
       auto is_stop = [&](std::int32_t tok) { return stop_tracker.should_stop(tok, stop_ids); };
+      LoopDetectorConfig loop_cfg = sampling.loop_guard;
+      loop_cfg.backend_supports_ban = false;
+      loop_cfg.backend_supports_rollback = false;
+      ExactTokenLoopDetector loop_det(loop_cfg);
+      auto check_loop = [&](std::int32_t tok) -> bool {
+        if (!loop_cfg.enabled()) return false;
+        const auto dec = loop_det.push(tok, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+        if (!dec.triggered) return false;
+        ++stats.loop_events;
+        stats.loop_witness = dec.witness;
+        stats.loop_bans_applied = loop_det.bans_applied();
+        stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+        if (dec.should_stop) {
+          stats.stopped_by_loop = true;
+          return true;
+        }
+        return false;
+      };
 
       auto sample_row = [&](const float* dev_row, int step_idx) -> std::int32_t {
         head::sample(dev_row, 1, UNPADDED_VOCAB, UNPADDED_VOCAB, params, rng, sampled, stream);
@@ -1015,7 +1033,7 @@ class EngineGenerator final : public Generator {
       stats.generated_tokens = 1;
       const std::int32_t first_out[1] = {anchor};
       const bool first_go = on_tokens(first_out);
-      if (!first_go || is_stop(anchor) || emitted >= max_new_tokens) {
+      if (!first_go || is_stop(anchor) || check_loop(anchor) || emitted >= max_new_tokens) {
         if (use_ngram_draft) stats.ngram_draft = drafter.telemetry();
         return;
       }
@@ -1083,7 +1101,7 @@ class EngineGenerator final : public Generator {
           stats.generated_tokens = emitted;
           const std::int32_t out_one[1] = {next_tok};
           const bool go_on = on_tokens(out_one);
-          if (!go_on || is_stop(next_tok) || emitted >= max_new_tokens) break;
+          if (!go_on || is_stop(next_tok) || check_loop(next_tok) || emitted >= max_new_tokens) break;
           if (use_ngram_draft) drafter.append(next_tok);
           anchor = next_tok;
           continue;
@@ -1158,7 +1176,7 @@ class EngineGenerator final : public Generator {
           if (want_lp) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
           emit_buf[static_cast<std::size_t>(take++)] = tok;
           ++emitted;
-          if (is_stop(tok)) {
+          if (is_stop(tok) || check_loop(tok)) {
             stopped = true;
             break;
           }

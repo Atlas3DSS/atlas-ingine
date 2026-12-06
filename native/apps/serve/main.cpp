@@ -1561,7 +1561,10 @@ int main(int argc, char** argv) {
           "path, which this model or configuration does not enable");
     }
     try {
-      const auto caps = generator->policy_capabilities(/*verifiable_request=*/false);
+      auto caps = generator->policy_capabilities(/*verifiable_request=*/false);
+      if (!server_options.verified_ledger.ledger_path.empty()) {
+        caps.supports_verified_ledger = true;
+      }
       const auto init_pol = ingine::model::resolve_all_policies(caps, server_options.cli_policy_defaults);
       if (init_pol.enabled(ingine::model::PolicyFeature::LoopGuard) &&
           server_options.cli_loop_guard_defaults.action == ingine::model::LoopAction::RollbackAndFork &&

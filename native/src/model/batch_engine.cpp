@@ -2355,7 +2355,7 @@ class BatchGenerator final : public Generator {
     // Fail closed if caller requests historical fork_at_tokens < parent_pos while sliding-window/conv
     // recurrent state is active (live frontier fork_at_tokens == parent_pos is exact).
     require_recurrent_state_sound_for_cow(target_tokens, parent_pos,
-                                          /*has_active_recurrent_state=*/(NUM_SLIDING_VISITS > 0),
+                                          /*has_active_recurrent_state=*/(NUM_SLIDING_VISITS > 0 || CONV_K > 1),
                                           /*has_recurrent_checkpoint=*/false,
                                           "BatchGenerator::cow_fork_slot");
     const int aligned_pages = target_tokens / bk::kPageSize;
@@ -2475,7 +2475,7 @@ class BatchGenerator final : public Generator {
     // private tail page BEFORE mutating `slot_pages`, releasing dropped pages, or writing device `page_table`.
     const CowSnapBackPlan plan = prepare_atomic_slot_snap_back(
         pool_.pages, sp, cur_pos, t_entry, bk::kPageSize,
-        /*has_active_recurrent_state=*/(NUM_SLIDING_VISITS > 0),
+        /*has_active_recurrent_state=*/(NUM_SLIDING_VISITS > 0 || CONV_K > 1),
         /*has_recurrent_checkpoint=*/false,
         [&]() { (void)prefix_cache_.ensure_free_pages(pool_.pages, 1, 0); });
 

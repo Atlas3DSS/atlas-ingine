@@ -350,6 +350,34 @@ void test_corpus_ring_tokenizer_sha256_pin() {
   d_bad.prime(query_prompt);
   CHECK(d_bad.propose(3, out, 1) == 0);
   CHECK(d_bad.telemetry().hits == 0);
+  // Regression test for negative sentinel token IDs (< 0) in NgramCorpusRing:
+  // keys or continuations crossing negative sentinels must never be indexed or emitted.
+  {
+    const std::string pin_a = "sha256_qwen_v1_deadbeef";
+    const std::vector<std::int32_t> sentinel_corpus = {1, -1, 10, 20, 30, 40, -2, 50, 60, 70, 80};
+    NgramCorpusRing sring(pin_a, sentinel_corpus, /*min_n=*/3, /*max_n=*/4, /*table_slots=*/256);
+    std::array<std::int32_t, 4> sout{};
+
+    // Query containing a negative sentinel returns 0 drafts.
+    const std::vector<std::int32_t> q_neg = {-1, 10, 20};
+    CHECK(sring.propose(q_neg, 3, 4, 4, sout, pin_a) == 0);
+
+    // Query matching {10, 20, 30} emits {40} ONLY and halts before sentinel -2!
+    const std::vector<std::int32_t> q_before_neg = {10, 20, 30};
+    const int k_before = sring.propose(q_before_neg, 3, 4, 4, sout, pin_a);
+    CHECK(k_before == 1);
+    CHECK(sout[0] == 40);
+
+    // Query matching {20, 30, 40} whose immediate continuation is -2 emits 0 drafts!
+    const std::vector<std::int32_t> q_into_neg = {20, 30, 40};
+    CHECK(sring.propose(q_into_neg, 3, 4, 4, sout, pin_a) == 0);
+
+    // Clean segment after sentinel still proposes normally.
+    const std::vector<std::int32_t> q_after = {50, 60, 70};
+    const int k_after = sring.propose(q_after, 3, 4, 4, sout, pin_a);
+    CHECK(k_after == 1);
+    CHECK(sout[0] == 80);
+  }
 }
 
 void test_lossless_greedy_bit_exact_parity() {

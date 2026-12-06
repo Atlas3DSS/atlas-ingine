@@ -495,6 +495,20 @@ void test_http_server_recall_tri_state_and_root_prefix_preservation() {
     zero_head["journal_head_hash"] = std::string(64, '0');
     auto r_zhead = cli.Post("/v1/ledger/sync", zero_head.dump(), "application/json");
     CHECK(r_zhead && r_zhead->status == 400);
+
+    // R2-M1: Duplicate (namespace, entity_key) in a single snapshot (e.g., kind='var' then kind='fact') -> HTTP 400!
+    Json dup_entries = snap["entries"];
+    Json dup_row = dup_entries[0];
+    dup_row["kind"] = "fact";
+    dup_row["canonical_value"] = "downgraded_fact_value";
+    dup_entries.push_back(dup_row);
+    const std::string dup_canon = nlohmann::json::parse(dup_entries.dump()).dump(-1, ' ', true);
+    Json dup_snap = snap;
+    dup_snap["entries"] = dup_entries;
+    dup_snap["ledger_sha256"] = ingine::sha256_hex(ingine::sha256_bytes(dup_canon.data(), dup_canon.size()));
+    auto r_dup = cli.Post("/v1/ledger/sync", dup_snap.dump(), "application/json");
+    CHECK(r_dup && r_dup->status == 400);
+    CHECK(r_dup->body.find("duplicate") != std::string::npos);
   }
 
   // 4. Legitimate loopback POST /v1/ledger/sync -> HTTP 200, then verify GET /v1/ledger/status & /health.
@@ -515,6 +529,20 @@ void test_http_server_recall_tri_state_and_root_prefix_preservation() {
     auto r_hl = cli.Get("/health");
     CHECK(r_hl && r_hl->status == 200);
     CHECK(Json::parse(r_hl->body)["verified_ledger"]["loaded"].get<bool>() == true);
+
+    // Cross-WP (WP-4 + WP-6): /v1/policy exposes verified_ledger capability once loaded and force_off bypasses recall.
+    auto r_pol = cli.Get("/v1/policy");
+    CHECK(r_pol && r_pol->status == 200);
+    CHECK(Json::parse(r_pol->body)["capabilities"]["verified_ledger"].get<bool>() == true);
+    auto r_poff = cli.Post("/v1/policy", R"({"verified_ledger":"force_off"})", "application/json");
+    CHECK(r_poff && r_poff->status == 200);
+    auto r_by = cli.Post("/v1/chat/completions", chat_body, "application/json");
+    CHECK(r_by && r_by->status == 200);
+    CHECK(r_by->get_header_value("X-Ingine-Recall-Mode") == "off");
+    CHECK(r_by->get_header_value("X-Ingine-Recall-Hits") == "0");
+    CHECK(Json::parse(r_by->body)["choices"][0]["message"]["content"].get<std::string>() == base_content);
+    auto r_preset = cli.Post("/v1/policy", R"({"verified_ledger":"auto"})", "application/json");
+    CHECK(r_preset && r_preset->status == 200);
   }
 
   // 5. X-Ingine-Recall: off with loaded ledger -> STRICT 0-DIFF BYPASS (prompt_ids + root_prefix + response identical!).
@@ -529,9 +557,9 @@ void test_http_server_recall_tri_state_and_root_prefix_preservation() {
     const std::string off_content = Json::parse(r_off->body)["choices"][0]["message"]["content"].get<std::string>();
     CHECK(off_content == base_content);
     const auto calls_after_off = gen.calls();
-    CHECK(calls_after_off.size() == 2u);
-    CHECK(calls_after_off[1].prompt_ids == base_prompt_ids);
-    CHECK(calls_after_off[1].root_prefix_tokens == base_root_prefix);
+    CHECK(calls_after_off.size() == 3u);
+    CHECK(calls_after_off[2].prompt_ids == base_prompt_ids);
+    CHECK(calls_after_off[2].root_prefix_tokens == base_root_prefix);
   }
 
   // 6. X-Ingine-Recall: auto with loaded ledger -> recalls "8443" + "prod_release" ONLY (ZERO "443" collision!)
@@ -550,8 +578,8 @@ void test_http_server_recall_tri_state_and_root_prefix_preservation() {
     CHECK(auto_content.find("https_tls_standard") == std::string::npos);  // ZERO 443==8443 collision!
 
     const auto calls_after_auto = gen.calls();
-    CHECK(calls_after_auto.size() == 3u);
-    const auto& recalled_call = calls_after_auto[2];
+    CHECK(calls_after_auto.size() == 4u);
+    const auto& recalled_call = calls_after_auto[3];
     CHECK(recalled_call.root_prefix_tokens == base_root_prefix);
     CHECK(static_cast<int>(recalled_call.prompt_ids.size()) > base_root_prefix);
     CHECK(std::equal(base_prompt_ids.begin(), base_prompt_ids.begin() + base_root_prefix,
@@ -665,6 +693,7 @@ void test_auto_scale_forwards_recall_augmented_body() {
                         "application/json");
   CHECK(r_fwd && r_fwd->status == 200);
   CHECK(r_fwd->get_header_value("X-Ingine-Recall-Hits") == "1");
+  CHECK(r_fwd->get_header_value("X-Ingine-Recall-Root-Preserved") == "true");
   CHECK(captured_body.find("[VERIFIED_LEDGER read_only=true]") != std::string::npos);
   CHECK(captured_body.find("https_alt_staging") != std::string::npos);
 

@@ -526,8 +526,8 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
                            : std::make_shared<VerifiedLedgerBridge>(std::move(options.verified_ledger))) {
   validate_auto_scale_options(auto_scale_);
   {
-    // Fail-loud validation of CLI policy defaults against backend capabilities at server construction.
-    const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+    // Fail-loud validation of CLI policy defaults against backend + ledger capabilities at server construction.
+    const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
     const model::ResolvedRuntimePolicies init_pol = model::resolve_all_policies(caps, cli_policy_defaults_);
     if (init_pol.enabled(model::PolicyFeature::LoopGuard) &&
         cli_loop_guard_defaults_.action == model::LoopAction::RollbackAndFork &&
@@ -786,6 +786,16 @@ Json ChatServer::live_stats() {
   return out;
 }
 
+model::PolicyCapabilities ChatServer::effective_policy_capabilities(bool verifiable_request) const {
+  model::PolicyCapabilities caps = generator_.policy_capabilities(verifiable_request);
+  if (verified_ledger_ && verified_ledger_->is_loaded()) {
+    caps.supports_verified_ledger = true;
+    caps.ledger_metrics.tier1_zero_copy = true;
+    caps.ledger_metrics.throwaway_cost_ms = 0.0;
+  }
+  return caps;
+}
+
 Json ChatServer::loop_guard_stats_json() const {
   model::LoopGuardAggregateStats st;
   std::optional<model::LoopWitness> last_w;
@@ -804,7 +814,7 @@ Json ChatServer::loop_guard_stats_json() const {
     rt_strict_5gram = runtime_loop_strict_5gram_;
     rt_simhash = runtime_loop_simhash_;
   }
-  const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+  const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
   model::PolicyResolution lg_res;
   try {
     lg_res = model::resolve_feature_policy(model::PolicyFeature::LoopGuard, caps, cli_policy_defaults_, rt_layer, {},
@@ -859,7 +869,7 @@ Json ChatServer::policy_snapshot_json() const {
     rt_strict_5gram = runtime_loop_strict_5gram_;
     rt_simhash = runtime_loop_simhash_;
   }
-  const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+  const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
   const model::ResolvedRuntimePolicies resolved =
       model::resolve_all_policies(caps, cli_policy_defaults_, rt_layer, {}, {});
   Json eff = Json::object();
@@ -997,7 +1007,7 @@ void ChatServer::handle_post_policy(const httplib::Request& req, httplib::Respon
       }
 
       // Fail-loud validation BEFORE committing runtime overrides (zero silent fallback), held under single lock.
-      const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+      const model::PolicyCapabilities caps = effective_policy_capabilities(/*verifiable_request=*/false);
       const model::ResolvedRuntimePolicies resolved =
           model::resolve_all_policies(caps, cli_policy_defaults_, cand_layer, {}, {});
       const model::LoopAction eff_action = cand_action.value_or(cli_loop_guard_defaults_.action);
@@ -1098,7 +1108,7 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
   }
 
   const bool verifiable = request.qsa_widen.has_value() && request.qsa_widen->verifiable;
-  const model::PolicyCapabilities caps = generator_.policy_capabilities(verifiable);
+  const model::PolicyCapabilities caps = effective_policy_capabilities(verifiable);
   model::ResolvedRuntimePolicies resolved;
   try {
     resolved = model::resolve_all_policies(caps, cli_policy_defaults_, rt_layer, hdr_layer, request.policy_overrides);
@@ -1133,7 +1143,19 @@ void ChatServer::resolve_request_policies(const httplib::Request& req, ChatReque
   lcfg.backend_supports_rollback = kv_res.effective_enabled && supports_kv_rollback_;
 
   request.sampling.loop_guard = lcfg;
-  request.sampling.disable_ngram_draft = !resolved.enabled(model::PolicyFeature::NgramDraft);
+  const auto& nd_res = resolved.get(model::PolicyFeature::NgramDraft);
+  request.sampling.disable_ngram_draft = !nd_res.effective_enabled;
+  if (!request.sampling.ngram_draft_policy.has_value() &&
+      (rt_layer.ngram_draft.has_value() || hdr_layer.ngram_draft.has_value() ||
+       request.policy_overrides.ngram_draft.has_value())) {
+    if (nd_res.requested_policy == model::PolicyMode::ForceOff) {
+      request.sampling.ngram_draft_policy = model::NgramDraftPolicy::ForceOff;
+    } else if (nd_res.requested_policy == model::PolicyMode::ForceOn) {
+      request.sampling.ngram_draft_policy = model::NgramDraftPolicy::ForceOn;
+    } else {
+      request.sampling.ngram_draft_policy = model::NgramDraftPolicy::Auto;
+    }
+  }
   request.sampling.disable_ple_overlay = !resolved.enabled(model::PolicyFeature::PleOverlay);
   request.sampling.disable_verified_ledger = !resolved.enabled(model::PolicyFeature::VerifiedLedger);
   request.resolved_policies = resolved;
@@ -1351,7 +1373,14 @@ void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& r
       send_error(res, 403, "cross-origin requests are forbidden for /v1/ledger");
       return;
     }
-    send_json(res, 200, verified_ledger_status_json(verified_ledger_->clear()));
+    const auto cleared_st = verified_ledger_->clear();
+    if (!supports_qsa_widen_) {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      if (runtime_policy_overrides_.verified_ledger == model::PolicyMode::ForceOn) {
+        runtime_policy_overrides_.verified_ledger.reset();
+      }
+    }
+    send_json(res, 200, verified_ledger_status_json(cleared_st));
     return;
   }
   if (path != "/v1/ple-overlay" && path != "/v1/ngram-overlay") {
@@ -1668,11 +1697,43 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
     }
     if (!parsed_body.is_object()) throw BadRequest("request body must be a JSON object");
 
-    // Resolve tri-state X-Ingine-Recall policy (JSON "recall_mode" > header "X-Ingine-Recall" > CLI default > auto).
-    // "off" is a strict 0-diff bypass; "on" fails closed HTTP 400 when no Verified Ledger is loaded.
+    // Resolve tri-state X-Ingine-Recall policy:
+    //   JSON "recall_mode" > JSON "policy.verified_ledger" > header "X-Ingine-Recall"
+    //   > header "X-Ingine-Verified-Ledger" > /v1/policy "verified_ledger" > CLI default > auto.
+    // "off"/"force_off" is a strict 0-diff bypass; "on"/"force_on" fails closed HTTP 400 without a loaded ledger.
+    auto policy_mode_to_recall = [](model::PolicyMode m) -> ledger::RecallMode {
+      switch (m) {
+        case model::PolicyMode::ForceOn: return ledger::RecallMode::On;
+        case model::PolicyMode::ForceOff: return ledger::RecallMode::Off;
+        case model::PolicyMode::Auto: return ledger::RecallMode::Auto;
+      }
+      return ledger::RecallMode::Auto;
+    };
     ledger::RecallRequestOutcome recall_outcome;
     recall_outcome.effective_mode = verified_ledger_ ? verified_ledger_->default_mode() : ledger::RecallMode::Auto;
     recall_outcome.mode_source = "auto";
+    {
+      std::optional<model::PolicyMode> rt_vl;
+      {
+        std::lock_guard<std::mutex> lk(policy_mu_);
+        rt_vl = runtime_policy_overrides_.verified_ledger;
+      }
+      if (rt_vl.has_value()) {
+        recall_outcome.effective_mode = policy_mode_to_recall(*rt_vl);
+        recall_outcome.mode_source = "runtime_policy";
+      }
+    }
+    if (req.has_header("X-Ingine-Verified-Ledger")) {
+      const std::string raw_vl = req.get_header_value("X-Ingine-Verified-Ledger");
+      if (!raw_vl.empty()) {
+        try {
+          recall_outcome.effective_mode = policy_mode_to_recall(model::parse_policy_mode(raw_vl));
+          recall_outcome.mode_source = "human_override";
+        } catch (const std::invalid_argument& e) {
+          throw BadRequest(std::string("X-Ingine-Verified-Ledger: ") + e.what(), "X-Ingine-Verified-Ledger");
+        }
+      }
+    }
     if (req.has_header("X-Ingine-Recall")) {
       const std::string raw_hdr = req.get_header_value("X-Ingine-Recall");
       const auto parsed_mode = ledger::parse_recall_mode(raw_hdr);
@@ -1682,6 +1743,22 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       }
       recall_outcome.effective_mode = *parsed_mode;
       recall_outcome.mode_source = "human_override";
+    }
+    if (const auto pit = parsed_body.find("policy"); pit != parsed_body.end() && pit->is_object()) {
+      if (const auto vlit = pit->find("verified_ledger"); vlit != pit->end() && !vlit->is_null()) {
+        if (vlit->is_boolean()) {
+          recall_outcome.effective_mode = vlit->get<bool>() ? ledger::RecallMode::On : ledger::RecallMode::Off;
+          recall_outcome.mode_source = "human_override";
+        } else if (vlit->is_string()) {
+          try {
+            recall_outcome.effective_mode =
+                policy_mode_to_recall(model::parse_policy_mode(vlit->get_ref<const std::string&>()));
+            recall_outcome.mode_source = "human_override";
+          } catch (const std::invalid_argument& e) {
+            throw BadRequest(std::string("policy.verified_ledger: ") + e.what(), "policy");
+          }
+        }
+      }
     }
     if (const auto rmit = parsed_body.find("recall_mode"); rmit != parsed_body.end() && !rmit->is_null()) {
       if (!rmit->is_string()) {
@@ -1721,6 +1798,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
               inject_recall_block_after_root_prefix(parsed_body["messages"], qres.formatted_block);
           body_for_parse = &recall_augmented_body;
           recall_outcome.injected = true;
+          // Recall block was strictly appended AFTER any leading system/tools turns; record immediately
+          // so auto-scale forwarding paths emit X-Ingine-Recall-Root-Preserved: true accurately.
+          recall_outcome.root_prefix_preserved = true;
+          verified_ledger_->record_root_prefix_preserved();
         }
       }
     }
@@ -1847,11 +1928,6 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       if (is_anthropic) {
         request.qsa_widen = parse_qsa_widen_request(parsed_body);
       }
-    }
-    if (recall_outcome.injected && verified_ledger_) {
-      // Recall block was strictly appended AFTER any leading system/tools turns; record root-prefix preservation.
-      recall_outcome.root_prefix_preserved = true;
-      verified_ledger_->record_root_prefix_preserved();
     }
     request.recall_outcome = std::move(recall_outcome);
     if (is_anthropic_count) {

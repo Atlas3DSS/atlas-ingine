@@ -10,6 +10,7 @@
 #include "model/deepseek/config.h"
 #include "model/deepseek/gguf_reader.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -183,7 +184,8 @@ class DeepSeekTieredHostStore {
                               std::vector<float>* out_f32,
                               uint64_t* out_major_faults_delta = nullptr,
                               uint64_t* out_minor_faults_delta = nullptr,
-                              std::string* err = nullptr) const;
+                              std::string* err = nullptr,
+                              bool bypass_overlay = false) const;
 
   // Native Engram / PLOVL01 table geometry, live overlay lifecycle, and N-Gram telemetry.
   bool has_engram_table() const noexcept;
@@ -209,7 +211,9 @@ class DeepSeekTieredHostStore {
   uint64_t engram_mmap_rss_bytes() const noexcept;
 
   // Number of /proc/self/smaps scans performed by this store (diagnostic counter).
-  uint64_t engram_smaps_scan_count() const noexcept { return engram_smaps_scan_count_; }
+  uint64_t engram_smaps_scan_count() const noexcept {
+    return engram_smaps_scan_count_.load(std::memory_order_relaxed);
+  }
 
  private:
   struct EngramMappedSlice {
@@ -264,8 +268,8 @@ class DeepSeekTieredHostStore {
   std::vector<int> shard_fds_;
   std::vector<EngramMappedSlice> engram_mmaps_;
   uint64_t page_size_bytes_ = 4096ULL;
-  mutable uint64_t engram_rss_upper_bound_bytes_ = 0ULL;
-  mutable uint64_t engram_smaps_scan_count_ = 0ULL;
+  mutable std::atomic<uint64_t> engram_rss_upper_bound_bytes_{0ULL};
+  mutable std::atomic<uint64_t> engram_smaps_scan_count_{0ULL};
   std::unique_ptr<EngramRuntimeState> engram_rt_;
 };
 

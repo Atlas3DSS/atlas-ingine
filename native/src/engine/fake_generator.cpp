@@ -401,7 +401,7 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   if (sampling.ngram_draft_policy.has_value()) {
     eff_nd_cfg.policy = *sampling.ngram_draft_policy;
   }
-  const bool track_ngram = eff_nd_cfg.enabled() && !sampling.logit_masker;
+  const bool track_ngram = eff_nd_cfg.enabled() && !sampling.disable_ngram_draft && !sampling.logit_masker;
   model::SuffixNgramDrafter ngram_drafter(track_ngram ? eff_nd_cfg : model::NgramDraftConfig{});
   if (track_ngram) {
     ngram_drafter.prime(prompt);

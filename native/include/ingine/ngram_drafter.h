@@ -292,6 +292,12 @@ class NgramCorpusRing {
       auto& tbl = levels_[static_cast<std::size_t>(n - min_n_)];
       tbl.init(n, table_slots);
       for (std::size_t pos = static_cast<std::size_t>(n - 1); pos + 1u < tokens_.size(); ++pos) {
+        // Never index n-gram keys or continuations spanning negative sentinel token IDs (< 0).
+        bool has_sentinel = (tokens_[pos + 1u] < 0);
+        for (int j = 0; !has_sentinel && j < n; ++j) {
+          if (tokens_[pos - static_cast<std::size_t>(j)] < 0) has_sentinel = true;
+        }
+        if (has_sentinel) continue;
         tbl.insert(tokens_, pos);
       }
     }
@@ -312,15 +318,26 @@ class NgramCorpusRing {
     for (int n = eff_max; n >= eff_min; --n) {
       if (context.size() < static_cast<std::size_t>(n)) continue;
       const std::int32_t* q = context.data() + (context.size() - static_cast<std::size_t>(n));
+      bool query_has_sentinel = false;
+      for (int j = 0; j < n; ++j) {
+        if (q[j] < 0) {
+          query_has_sentinel = true;
+          break;
+        }
+      }
+      if (query_has_sentinel) continue;
       const auto& tbl = levels_[static_cast<std::size_t>(n - min_n_)];
       const std::size_t match_end = tbl.find_corpus(tokens_, q);
       if (match_end != detail::NgramLevelTable::kNoMatch) {
         const std::size_t avail = tokens_.size() - (match_end + 1u);
         const int take = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(cap), avail));
+        int emitted = 0;
         for (int i = 0; i < take; ++i) {
-          out_drafts[static_cast<std::size_t>(i)] = tokens_[match_end + 1u + static_cast<std::size_t>(i)];
+          const std::int32_t cand = tokens_[match_end + 1u + static_cast<std::size_t>(i)];
+          if (cand < 0) break;
+          out_drafts[static_cast<std::size_t>(emitted++)] = cand;
         }
-        return take;
+        if (emitted > 0) return emitted;
       }
     }
     return 0;
