@@ -302,8 +302,10 @@ __global__ void __launch_bounds__(GateCfg<CL, FG32>::NT) gates_kernel(GateArgs a
 
 constexpr std::size_t align_up(std::size_t n, std::size_t a) { return (n + a - 1) & ~(a - 1); }
 
-constexpr std::size_t kGatesGallBytes = std::size_t(3) * 8 * RANK * sizeof(float);
-constexpr std::size_t kGatesGatedBytes = std::size_t(3) * 8 * H * sizeof(float);
+// Sized for the widest M message_gates accepts (16 rows): gall/gated are indexed (g * M + m), ssall is
+// [G][CL up to 8][M] and is sized for M = 16 rows too.
+constexpr std::size_t kGatesGallBytes = std::size_t(3) * 16 * RANK * sizeof(float);
+constexpr std::size_t kGatesGatedBytes = std::size_t(3) * 16 * H * sizeof(float);
 constexpr std::size_t kGatesSsallBytes = std::size_t(3) * 16 * 8 * sizeof(float);
 constexpr std::size_t kGatesDoneBytes = std::size_t(3) * sizeof(int);
 
@@ -314,8 +316,8 @@ constexpr std::size_t kGatesDoneOff = align_up(kGatesSsallOff + kGatesSsallBytes
 constexpr std::size_t kGatesWorkspaceBytes = align_up(kGatesDoneOff + kGatesDoneBytes, 128);
 
 struct GatesSm8xScratch {
-  float* gall;   // [3][8][RANK]
-  float* gated;  // [3][8][H]
+  float* gall;   // [3][16][RANK]
+  float* gated;  // [3][16][H]
   float* ssall;  // [3][16][8]
   int* done;     // [3]
 };

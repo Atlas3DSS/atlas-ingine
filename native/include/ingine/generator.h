@@ -598,30 +598,42 @@ class Generator {
     const auto t0 = std::chrono::steady_clock::now();
     try {
       if (on_prefill) on_prefill(stats);
-      int emitted = 0;
-      auto emit_one = [&](std::int32_t tok) -> bool {
-        ++emitted;
-        stats.generated_tokens = emitted;
-        const std::int32_t out[1] = {tok};
-        const bool go_on = on_tokens(out);
-        return emitted < max_new_tokens && !is_stop(tok) && go_on;
-      };
-      if (emit_one(token)) {
-        for (;;) {
-          const BatchSlotStep step[1] = {{s, token}};
-          BatchSlotResult out[1] = {};
-          step_slots_multi(step, out);
-          stats.spec_rounds += out[0].spec_rounds;
-          stats.spec_accepted += out[0].spec_accepted;
-          bool cont = true;
-          for (int k = 0; k < out[0].count; ++k) {
-            token = out[0].tokens[k];
-            if (!emit_one(token)) {
-              cont = false;
+      int emitted = 1;
+      stats.generated_tokens = 1;
+      const std::int32_t first_out[1] = {token};
+      bool go_on = on_tokens(first_out);
+      const bool use_multi = supports_batched_spec();
+      while (go_on && emitted < max_new_tokens && !is_stop(token)) {
+        const BatchSlotStep step[1] = {{s, token}};
+        if (use_multi) {
+          BatchSlotResult res[1] = {};
+          step_slots_multi(step, res);
+          stats.spec_rounds += res[0].spec_rounds;
+          stats.spec_accepted += res[0].spec_accepted;
+          int take = 0;
+          bool hit_stop = false;
+          for (int k = 0; k < res[0].count && emitted < max_new_tokens; ++k) {
+            ++emitted;
+            ++take;
+            if (is_stop(res[0].tokens[k])) {
+              hit_stop = true;
               break;
             }
           }
-          if (!cont) break;
+          stats.generated_tokens = emitted;
+          if (take > 0) {
+            go_on = on_tokens(std::span<const std::int32_t>(res[0].tokens, std::size_t(take)));
+            token = res[0].tokens[take - 1];
+          }
+          if (hit_stop || take == 0) break;
+        } else {
+          std::int32_t next[1] = {0};
+          step_slots(step, next);
+          token = next[0];
+          ++emitted;
+          stats.generated_tokens = emitted;
+          const std::int32_t out[1] = {token};
+          go_on = on_tokens(out);
         }
       }
     } catch (...) {

@@ -8,7 +8,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -17,6 +19,7 @@
 int main(int argc, char** argv) {
   ingine::model::RuntimeOptions o;
   int tokens = 128, concurrency = 4;
+  std::string compare_path;  // token-id parity: compare each item's continuation with a reference JSONL run
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
     auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
@@ -33,6 +36,7 @@ int main(int argc, char** argv) {
     else if (a == "--draft-ctx") o.draft_ctx = std::stoi(next());
     else if (a == "--spec-max-m") o.spec_max_m = std::stoi(next());
     else if (a == "--spec-shortlist") o.spec_shortlist = std::stoi(next());
+    else if (a == "--compare") compare_path = next();
     else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
   }
   o.dense_fp8 = false;
@@ -131,5 +135,44 @@ int main(int argc, char** argv) {
   }
   for (const auto& it : items)
     std::cout << nlohmann::json{{"name", it.name}, {"out", it.out}, {"decode_s", it.dec}}.dump() << "\n";
-  return 0;
+  if (compare_path.empty()) return 0;
+  // Lossless-token check for spec (and for batch-size invariance): compare against a reference JSONL produced
+  // by the same tool (e.g. no --spec, or --concurrency 1). Reports the first differing token per item.
+  std::map<std::string, std::vector<int32_t>> ref;
+  {
+    std::ifstream in(compare_path);
+    if (!in) {
+      std::fprintf(stderr, "compare: cannot open %s\n", compare_path.c_str());
+      return 2;
+    }
+    for (std::string line; std::getline(in, line);) {
+      if (line.empty()) continue;
+      const auto j = nlohmann::json::parse(line);
+      ref[j.at("name").get<std::string>()] = j.at("out").get<std::vector<int32_t>>();
+    }
+  }
+  int compared = 0, identical = 0;
+  for (const auto& it : items) {
+    const auto f = ref.find(it.name);
+    if (f == ref.end()) {
+      std::fprintf(stderr, "parity: %s missing from %s\n", it.name.c_str(), compare_path.c_str());
+      continue;
+    }
+    ++compared;
+    const auto& r = f->second;
+    const std::size_t n = std::min(it.out.size(), r.size());
+    std::size_t k = 0;
+    while (k < n && it.out[k] == r[k]) ++k;
+    if (k == n && it.out.size() == r.size()) {
+      ++identical;
+      continue;
+    }
+    const char* kind = (k == n) ? "length" : "token";
+    std::fprintf(stderr, "parity: %s diverges at %s %zu (got %d tokens, reference %d tokens)\n", it.name.c_str(),
+                 kind, k + 1, int(it.out.size()), int(r.size()));
+    if (k < n) std::fprintf(stderr, "        first difference: got %d, reference %d\n", it.out[k], r[k]);
+  }
+  std::fprintf(stderr, "parity: %d/%d items identical (%d tokens each, reference %s)\n", identical, compared, tokens,
+               compare_path.c_str());
+  return (compared == int(items.size()) && identical == compared) ? 0 : 1;
 }

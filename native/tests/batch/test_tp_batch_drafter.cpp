@@ -29,8 +29,11 @@ namespace kd = kernels::draft;
 
 std::filesystem::path find_model_dir() {
   if (const char* env = std::getenv("INGINE_MODEL_DIR"); env && *env) return std::filesystem::path(env);
-  const std::filesystem::path def = "/home/svniak/models/Inkling-2-Mini-atlas-gguf";
-  if (std::filesystem::exists(def / "model.gguf") && std::filesystem::exists(def / "dspark.gguf")) return def;
+  // Optional relative fallback (cwd or ../../models): never a machine-specific absolute path.
+  for (const char* rel : {"models/Inkling-2-Mini-atlas-gguf", "../../models/Inkling-2-Mini-atlas-gguf"}) {
+    const std::filesystem::path p = rel;
+    if (std::filesystem::exists(p / "model.gguf") && std::filesystem::exists(p / "dspark.gguf")) return p;
+  }
   return {};
 }
 

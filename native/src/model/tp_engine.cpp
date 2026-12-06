@@ -200,8 +200,12 @@ void validate_tp_runtime_options(const RuntimeOptions& options, int tp_size) {
   if (options.spec && options.max_batch > 1) {
     if (tp_size != 2) throw std::invalid_argument(tag + ": batched --spec currently requires TP2");
     if (options.max_batch > kernels::draft::kMaxBatchSlots)
-      throw std::invalid_argument(tag + ": batched --spec supports max_batch <= " +
-                                  std::to_string(kernels::draft::kMaxBatchSlots));
+      throw std::invalid_argument(
+          tag + ": batched --spec supports max_batch <= " + std::to_string(kernels::draft::kMaxBatchSlots) +
+          " (the DSpark TpBatchDrafter captures per-slot graphs for S = 1.." +
+          std::to_string(kernels::draft::kMaxBatchSlots) +
+          " slots and sizes its KV rings from that; see docs/TP2_BATCH_SPEC.md). Run 8 streams without --spec, "
+          "or split them across two servers.");
     if (options.spec_max_m < 2 || options.spec_max_m > 4)
       throw std::invalid_argument(tag + ": --spec-max-m must be in 2..4");
   }
@@ -1117,8 +1121,12 @@ class TpBatchDecoder {
     hid_ = f32(B * H), part_ = f32(B * H), y_ = f32(B * H), y2_ = f32(B * H);
     const bool blk_dense = w.layers[0].wproj.blocked();
     const bool need_gemm_gates = blk_dense ? (B > 16) : (B > 8);
+    // Chunked projection staging: proj runs <= max_proj_m rows at a time (16 with block-table weights, else 8) and
+    // the non-single (loop-layer message) path copies the 3 xin segments of every chunk through xin_chunk_. That
+    // covers plain dense weights with B > 8 too (the verify path is R_cap = max_batch * m rows).
+    const int max_proj_m = blk_dense ? 16 : 8;
     xin_ = bf16(3 * B * H), xm_ = bf16(B * H), xf_ = bf16(B * H);
-    xin_chunk_ = (w.dense_fp8 && B > 8) ? bf16(3 * 8 * H) : (blk_dense && B > 16 ? bf16(3 * 16 * H) : nullptr);
+    xin_chunk_ = (B > max_proj_m) ? bf16(3 * max_proj_m * H) : nullptr;
     mixf_ = f32(3 * B * H), msgs_ = f32(4 * B * H), mixm_ = f32(B * H);
     proj_fp32_ = f32(std::min<std::size_t>(B, (w.dense_fp8 || blk_dense) ? 32 : 8) * PROJ_ROWS_FULL);
     proj_act_ = need_gemm_gates ? bf16(B * PROJ_ROWS_FULL) : nullptr;
@@ -1214,9 +1222,13 @@ class TpBatchDecoder {
   ~TpBatchDecoder() { clear_graphs(); }
 
   bool p2p_argmax_enabled() const {
+    // Opt-in: the peer-exchange greedy argmax (1a9c1ce, -0.79 ms/step at B=4) computes the same argmax as
+    // head::argmax, but the extra rank-to-rank handshake is only qualified on 2x V100. Default: the gathered
+    // logits + head::argmax path main uses, so plain greedy decode keeps main's numerics until the peer path
+    // is re-verified (INGINE_TP_P2P_ARGMAX=1 enables it).
     static const bool env_on = [] {
       const char* e = std::getenv("INGINE_TP_P2P_ARGMAX");
-      return !(e && e[0] == '0');
+      return e && e[0] == '1';
     }();
     return env_on && TP_SIZE == 2 && rinfo_.p2p_ar.active() && 2 * NUM_VISITS < rinfo_.p2p_ar.slots &&
            argmax_ws_ != nullptr && 2 * max_rows_ <= rinfo_.p2p_ar.cap;
@@ -2090,6 +2102,16 @@ class TpBatchGenerator final : public Generator {
         spec_accept_host_(std::size_t(3 * std::max(1, options.max_batch)) * sizeof(std::int32_t)),
         spec_draft_host_(std::size_t(std::max(1, options.max_batch)) * kd::GAMMA * (sizeof(std::int32_t) + sizeof(float))) {
     validate_tp_runtime_options(options, TP_SIZE);
+    // The batched spec verify step accepts drafts with a distributed greedy argmax over CUDA peer access
+    // (p2p_argmax2, decode_verify_eager); it is not optional there. Fail at start-up with a clear message
+    // instead of on the first verify when the P2P probe failed or INGINE_TP_P2P_AR=0 disabled the rings.
+    if (spec_active_ &&
+        (!pool_.info(0).p2p_ar.active() || !pool_.info(1).p2p_ar.active() ||
+         2 * (options_.max_batch * spec_max_m_) > pool_.info(0).p2p_ar.cap ||
+         2 * NUM_VISITS >= pool_.info(0).p2p_ar.slots))
+      throw std::runtime_error(
+          "TP2 batched --spec needs CUDA peer access for its distributed greedy argmax (P2P probe must pass and "
+          "INGINE_TP_P2P_AR must not be 0)");
     prefill_chunk_ = std::min(options.prefill_chunk, options.max_ctx);
     max_pages_per_slot_ = (options.max_ctx + bk::kPageSize - 1) / bk::kPageSize;
 

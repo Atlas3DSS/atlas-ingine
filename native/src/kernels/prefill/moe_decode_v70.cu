@@ -412,7 +412,10 @@ bool decode_enabled(int T, int fmt) {
     const char* e = std::getenv("INGINE_MOE_DECODE");
     return e ? std::atoi(e) : 1;
   }();
-  if (!mode || T < 1 || T > 16) return false;
+  // T <= 8 keeps main's dispatch (decode-width MMA kernel for <= 8 rows, wgemm above it). The TP2 branch's
+  // MAX_TILE=16 decode rows change the FP32 accumulation order relative to wgemm for M = 9..16, which is
+  // exactly the verify width range (B * W) where spec token parity with plain decode must hold bit-for-bit.
+  if (!mode || T < 1 || T > 8) return false;
   if (fmt != FMT_NVFP4 && fmt != FMT_GQ5 && fmt != FMT_GQI4 && fmt != FMT_GQ4) return false;
   static const bool volta = [] {
     int dev = 0, major = 0, minor = 0;

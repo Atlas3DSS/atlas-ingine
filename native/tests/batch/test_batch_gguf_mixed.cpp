@@ -139,13 +139,14 @@ SynthMat make_synth_mat(Rng& rng, int fmt, int rows, int cols) {
         }
       }
     }
-  } else if (fmt == 6) {  // GGUF_Q5L: 12B per 32-value group (f32 scale, f32 min, u32 high_bits)
+  } else if (fmt == 6) {  // GGUF_Q5L: 8B per 32-value group (FP16 scale, FP16 min, u32 high_bits)
     const int ng = cols / 32;
-    m.scales.resize(n_rows * std::size_t(ng) * 12, 0);
+    m.scales.resize(n_rows * std::size_t(ng) * 8, 0);
     for (std::size_t r = 0; r < n_rows; ++r) {
       for (int g = 0; g < ng; ++g) {
-        const float s = float(rng.uniform(0.002, 0.015));
-        const float mn = float(rng.uniform(-0.20, -0.02));
+        // weights_gguf.cpp stores the scales RN-to-FP16 (half2(scale, min)): the decoded value uses them.
+        const float s = __half2float(__float2half_rn(float(rng.uniform(0.002, 0.015))));
+        const float mn = __half2float(__float2half_rn(float(rng.uniform(-0.20, -0.02))));
         uint32_t hb = 0;
         for (int i = 0; i < 16; ++i) {
           const uint8_t q0 = uint8_t(rng.next() & 31u);
@@ -156,10 +157,10 @@ SynthMat make_synth_mat(Rng& rng, int fmt, int rows, int cols) {
           m.dec[r * cols + g * 32 + 2 * i] = round_act_f32(s * float(q0) + mn);
           m.dec[r * cols + g * 32 + 2 * i + 1] = round_act_f32(s * float(q1) + mn);
         }
-        uint8_t* sp = m.scales.data() + (r * ng + g) * 12;
-        std::memcpy(sp, &s, 4);
-        std::memcpy(sp + 4, &mn, 4);
-        std::memcpy(sp + 8, &hb, 4);
+        const __half2 sm = __floats2half2_rn(s, mn);
+        uint8_t* sp = m.scales.data() + (r * ng + g) * 8;
+        std::memcpy(sp, &sm, 4);
+        std::memcpy(sp + 4, &hb, 4);
       }
     }
   } else if (fmt == 7) {  // GGUF_IQ4: 4B per 32-value group (f32 scale)

@@ -29,9 +29,20 @@ namespace bk = ingine::kernels::batch;
 using ingine::ActT;
 using ingine::DeviceBuffer;
 
-constexpr int HQ = 24, HKV = 8, D = 128, DREL = 16, EXT = 1024, WIN = 1024, KV_DIM = HKV * D, H = 2304;
+#ifndef INGINE_TP_SIZE
+#define INGINE_TP_SIZE 1
+#endif
+// Sharded head counts follow the build's TP size (kernels/batch/batch.cu: HQ = 24 / TP_SIZE, HKV = 8 / TP_SIZE).
+constexpr int HQ = 24 / INGINE_TP_SIZE, HKV = 8 / INGINE_TP_SIZE, D = 128, DREL = 16, EXT = 1024, WIN = 1024,
+              KV_DIM = HKV * D, H = 2304;
 constexpr int NUM_FULL_VISITS = 8;
-constexpr int R_SLIDING = 8600, R_FULL = 8664;
+// Projection row layout of one slot row (batch.cu segment offsets): sliding and full visit widths.
+constexpr int CONV_C = HKV * D;
+constexpr int SINK_PAD = (HQ + 7) & ~7;
+constexpr int OFF_GATE = HQ * D, OFF_REL = 2 * HQ * D, OFF_SINK = OFF_REL + HQ * DREL,
+              OFF_K = OFF_SINK + SINK_PAD, OFF_V = OFF_K + CONV_C, OFF_KDYN = OFF_V + CONV_C,
+              OFF_VDYN = OFF_KDYN + HKV * 4;
+constexpr int R_SLIDING = OFF_KDYN, R_FULL = OFF_VDYN + HKV * 4;
 
 int g_failures = 0;
 #define CHECK(cond)                                                                   \
