@@ -1160,6 +1160,14 @@ class SuffixNgramDrafter {
   void set_dual_polarity_state_hash(std::uint64_t state_hash) noexcept { state_hash_ = state_hash; }
   [[nodiscard]] std::uint64_t dual_polarity_state_hash() const noexcept { return state_hash_; }
 
+  // Attaches an optional secondary positive L1 pack corpus ring (keyed by its own tokenizer pin, e.g.
+  // --pack alongside an independent dual-polarity tombstone ring). All proposed tokens are still filtered
+  // against `corpus_`'s active tombstones in `state_hash_`.
+  void set_pack_corpus(std::shared_ptr<const NgramCorpusRing> pack_corpus, std::string pack_tokenizer_sha256) {
+    pack_corpus_ = std::move(pack_corpus);
+    pack_tokenizer_sha256_ = std::move(pack_tokenizer_sha256);
+  }
+
   void reset() noexcept {
     tokens_.clear();
     for (auto& lvl : levels_) lvl.clear();
@@ -1308,6 +1316,51 @@ class SuffixNgramDrafter {
       ++telemetry_.positive_corpus_hits;
       telemetry_.proposed_tokens += static_cast<std::uint64_t>(dp_res.positive_count);
       return dp_res.positive_count;
+    }
+
+    if (pack_corpus_ && pack_corpus_.get() != corpus_.get()) {
+      const auto pack_res =
+          pack_corpus_->lookup_dual_polarity(tokens_, 0ULL, cfg_.min_n, cfg_.max_n, cap, pack_tokenizer_sha256_);
+      if (pack_res.positive_count > 0) {
+        int emitted = 0;
+        for (int i = 0; i < pack_res.positive_count; ++i) {
+          const std::int32_t cand = pack_res.positive_drafts[static_cast<std::size_t>(i)];
+          if (cand < 0) break;
+          if (corpus_) {
+            if (i == 0 && dp_res.is_banned(cand)) {
+              ++telemetry_.positive_drafts_suppressed_by_tombstone;
+              break;
+            }
+            if (i > 0) {
+              std::array<std::int32_t, kNgramDraftMaxN + kNgramDraftMaxGamma> ext_buf{};
+              const std::size_t ctx_keep = std::min<std::size_t>(tokens_.size(), static_cast<std::size_t>(cfg_.max_n));
+              for (std::size_t c = 0; c < ctx_keep; ++c) ext_buf[c] = tokens_[tokens_.size() - ctx_keep + c];
+              std::size_t ext_len = ctx_keep;
+              for (int m = 0; m < emitted && ext_len < ext_buf.size(); ++m) {
+                ext_buf[ext_len++] = out_drafts[static_cast<std::size_t>(m)];
+              }
+              const auto step_dp = corpus_->lookup_dual_polarity(
+                  std::span<const std::int32_t>(ext_buf.data(), ext_len), state_hash_, cfg_.min_n, cfg_.max_n, 0,
+                  tokenizer_sha256_);
+              if (step_dp.is_banned(cand)) {
+                ++telemetry_.positive_drafts_suppressed_by_tombstone;
+                break;
+              }
+            }
+          }
+          out_drafts[static_cast<std::size_t>(emitted++)] = cand;
+        }
+        if (emitted > 0) {
+          if (pending_cost_guard_probe) {
+            cost_guard_.begin_probe_round();
+            telemetry_.voi_state = cost_guard_.voi_state();
+          }
+          ++telemetry_.hits;
+          ++telemetry_.positive_corpus_hits;
+          telemetry_.proposed_tokens += static_cast<std::uint64_t>(emitted);
+          return emitted;
+        }
+      }
     }
 
     if (governed_ring_) {
@@ -1470,8 +1523,10 @@ class SuffixNgramDrafter {
 
   NgramDraftConfig cfg_;
   std::shared_ptr<const NgramCorpusRing> corpus_;
+  std::shared_ptr<const NgramCorpusRing> pack_corpus_;
   std::shared_ptr<const ingine::ngram::OracleGatedNgramRing> governed_ring_;
   std::string tokenizer_sha256_;
+  std::string pack_tokenizer_sha256_;
   std::uint64_t state_hash_ = 0ULL;
   ingine::ngram::HardwareVerifyCostGuard cost_guard_;
   std::vector<std::int32_t> tokens_;
@@ -1490,6 +1545,8 @@ struct NgramVerifySampling {
   bool want_logprobs = false;
   int top_logprobs = 0;
   std::span<const std::int32_t> forced_remaining;  // optional teacher-forced replay window
+  TokenMasker* logit_masker = nullptr;             // optional TokenMasker (e.g. DualPolarityTokenMasker)
+  std::uint64_t* out_masked_steps = nullptr;       // optional counter incremented on each active mask step
 };
 
 struct NgramVerifyResult {
@@ -1504,14 +1561,15 @@ namespace detail {
 
 inline std::int32_t sample_filtered_probs(std::span<const float> logits, int vocab_size, float temperature,
                                           float top_p, int top_k, std::span<const std::int32_t> banned_tokens,
-                                          std::vector<std::pair<std::int32_t, double>>& out_dist) {
+                                          std::vector<std::pair<std::int32_t, double>>& out_dist,
+                                          std::span<const std::uint32_t> mask_words = {}) {
   out_dist.clear();
   if (temperature <= 0.0f || top_k == 1) {
     float best_v = -std::numeric_limits<float>::infinity();
     std::int32_t best_id = 0;
     bool found = false;
     for (int i = 0; i < vocab_size; ++i) {
-      if (is_token_banned_or_masked(i, banned_tokens, nullptr, 0)) continue;
+      if (is_token_banned_or_masked(i, banned_tokens, mask_words)) continue;
       const float lv = logits[static_cast<std::size_t>(i)];
       if (!std::isfinite(lv)) throw std::runtime_error("verify_ngram_drafts: nonfinite logit");
       if (!found || lv > best_v) {
@@ -1529,7 +1587,7 @@ inline std::int32_t sample_filtered_probs(std::span<const float> logits, int voc
   cands.reserve(static_cast<std::size_t>(top_k > 0 ? std::min(top_k, vocab_size) : vocab_size));
   const float inv_t = 1.0f / temperature;
   for (int i = 0; i < vocab_size; ++i) {
-    if (is_token_banned_or_masked(i, banned_tokens, nullptr, 0)) continue;
+    if (is_token_banned_or_masked(i, banned_tokens, mask_words)) continue;
     const float lv = logits[static_cast<std::size_t>(i)];
     if (!std::isfinite(lv)) throw std::runtime_error("verify_ngram_drafts: nonfinite logit");
     cands.emplace_back(lv * inv_t, i);
@@ -1615,11 +1673,23 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
   const bool greedy = (samp.temperature <= 0.0f || samp.top_k == 1);
   const bool forced = !samp.forced_remaining.empty();
   std::vector<std::pair<std::int32_t, double>> dist;
+  std::vector<std::uint32_t> mask_words;
+  auto current_mask = [&]() -> std::span<const std::uint32_t> {
+    if (samp.logit_masker && samp.logit_masker->is_active() && samp.logit_masker->vocab_size() == vocab_size) {
+      mask_words.assign(samp.logit_masker->mask_words(), 0u);
+      if (samp.logit_masker->fill_mask(mask_words.data(), mask_words.size())) {
+        if (samp.out_masked_steps) ++(*samp.out_masked_steps);
+        return std::span<const std::uint32_t>(mask_words);
+      }
+    }
+    return {};
+  };
 
   for (int i = 0; i < k; ++i) {
     const auto row = flat_logits.subspan(static_cast<std::size_t>(i) * static_cast<std::size_t>(vocab_size),
                                          static_cast<std::size_t>(vocab_size));
     const std::int32_t draft_id = draft_tokens[static_cast<std::size_t>(i)];
+    const std::span<const std::uint32_t> mspan = current_mask();
 
     if (forced) {
       if (static_cast<std::size_t>(i) >= samp.forced_remaining.size()) break;
@@ -1627,9 +1697,10 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
       res.emitted[static_cast<std::size_t>(res.count)] = ftok;
       if (samp.want_logprobs) {
         res.logprobs[static_cast<std::size_t>(res.count)] =
-            compute_token_logprob(row, ftok, samp.top_logprobs, samp.banned_tokens);
+            compute_token_logprob(row, ftok, samp.top_logprobs, samp.banned_tokens, mspan);
       }
       ++res.count;
+      if (samp.logit_masker) samp.logit_masker->advance(ftok);
       if (ftok == draft_id) {
         ++res.accepted;
         continue;
@@ -1640,13 +1711,14 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
 
     if (greedy) {
       const std::int32_t target_id =
-          detail::sample_filtered_probs(row, vocab_size, 0.0f, 1.0f, 1, samp.banned_tokens, dist);
+          detail::sample_filtered_probs(row, vocab_size, 0.0f, 1.0f, 1, samp.banned_tokens, dist, mspan);
       res.emitted[static_cast<std::size_t>(res.count)] = target_id;
       if (samp.want_logprobs) {
         res.logprobs[static_cast<std::size_t>(res.count)] =
-            compute_token_logprob(row, target_id, samp.top_logprobs, samp.banned_tokens);
+            compute_token_logprob(row, target_id, samp.top_logprobs, samp.banned_tokens, mspan);
       }
       ++res.count;
+      if (samp.logit_masker) samp.logit_masker->advance(target_id);
       if (target_id == draft_id) {
         ++res.accepted;
         continue;
@@ -1658,7 +1730,7 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
     // Sampled lossless rejection sampling for degenerate point-mass draft q(draft_id) = 1.0:
     // Accept draft_id with probability p(draft_id); otherwise resample from p(v | v != draft_id).
     (void)detail::sample_filtered_probs(row, vocab_size, samp.temperature, samp.top_p, samp.top_k, samp.banned_tokens,
-                                        dist);
+                                        dist, mspan);
     double p_draft = 0.0;
     for (const auto& [id, p] : dist) {
       if (id == draft_id) {
@@ -1671,9 +1743,10 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
       res.emitted[static_cast<std::size_t>(res.count)] = draft_id;
       if (samp.want_logprobs) {
         res.logprobs[static_cast<std::size_t>(res.count)] =
-            compute_token_logprob(row, draft_id, samp.top_logprobs, samp.banned_tokens);
+            compute_token_logprob(row, draft_id, samp.top_logprobs, samp.banned_tokens, mspan);
       }
       ++res.count;
+      if (samp.logit_masker) samp.logit_masker->advance(draft_id);
       ++res.accepted;
       continue;
     }
@@ -1682,9 +1755,10 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
     res.emitted[static_cast<std::size_t>(res.count)] = corr;
     if (samp.want_logprobs) {
       res.logprobs[static_cast<std::size_t>(res.count)] =
-          compute_token_logprob(row, corr, samp.top_logprobs, samp.banned_tokens);
+          compute_token_logprob(row, corr, samp.top_logprobs, samp.banned_tokens, mspan);
     }
     ++res.count;
+    if (samp.logit_masker) samp.logit_masker->advance(corr);
     res.all_accepted = false;
     return res;
   }
@@ -1696,22 +1770,24 @@ inline NgramVerifyResult verify_ngram_drafts(std::span<const std::int32_t> draft
   }
   const auto bonus_row = flat_logits.subspan(static_cast<std::size_t>(k) * static_cast<std::size_t>(vocab_size),
                                              static_cast<std::size_t>(vocab_size));
+  const std::span<const std::uint32_t> bonus_mspan = current_mask();
   std::int32_t bonus_id = 0;
   if (forced) {
     bonus_id = samp.forced_remaining[static_cast<std::size_t>(k)];
   } else if (greedy) {
-    bonus_id = detail::sample_filtered_probs(bonus_row, vocab_size, 0.0f, 1.0f, 1, samp.banned_tokens, dist);
+    bonus_id = detail::sample_filtered_probs(bonus_row, vocab_size, 0.0f, 1.0f, 1, samp.banned_tokens, dist, bonus_mspan);
   } else {
     (void)detail::sample_filtered_probs(bonus_row, vocab_size, samp.temperature, samp.top_p, samp.top_k,
-                                        samp.banned_tokens, dist);
+                                        samp.banned_tokens, dist, bonus_mspan);
     bonus_id = detail::draw_from_dist(dist, -1, rng);
   }
   res.emitted[static_cast<std::size_t>(res.count)] = bonus_id;
   if (samp.want_logprobs) {
     res.logprobs[static_cast<std::size_t>(res.count)] =
-        compute_token_logprob(bonus_row, bonus_id, samp.top_logprobs, samp.banned_tokens);
+        compute_token_logprob(bonus_row, bonus_id, samp.top_logprobs, samp.banned_tokens, bonus_mspan);
   }
   ++res.count;
+  if (samp.logit_masker) samp.logit_masker->advance(bonus_id);
   return res;
 }
 

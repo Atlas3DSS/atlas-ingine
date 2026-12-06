@@ -1207,7 +1207,9 @@ def load_ong_pack(
                 continue
             ek = str(row.get("entity_key") or "")
             cv = str(row.get("canonical_value") or "")
+            src = str(row.get("source_url") or "")
             aliases = [str(a) for a in (row.get("aliases") or [])]
+            src_has_ctrl = any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in src)
             if (
                 contains_secret_content(ek)
                 or contains_secret_content(cv)
@@ -1215,6 +1217,9 @@ def load_ong_pack(
                 or any(contains_secret_content(a) for a in aliases)
                 or contains_pack_prompt_injection(ek)
                 or contains_pack_prompt_injection(cv)
+                or src_has_ctrl
+                or contains_secret_content(src)
+                or contains_pack_prompt_injection(src)
             ):
                 continue
             clean_entries.append(row)
@@ -1239,6 +1244,12 @@ def materialize_pack_sqlite_wal(
             kind = str(row.get("kind") or "fact")
             val = str(row["canonical_value"])
             src = str(row.get("source_url") or "local://pack/manifest")
+            if (
+                any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in src)
+                or contains_secret_content(src)
+                or contains_pack_prompt_injection(src)
+            ):
+                continue
             if not (src.startswith("local://") or src.startswith("http://") or src.startswith("https://")):
                 src = "local://pack/manifest"
             excerpt_sha = str(row.get("excerpt_sha256") or "")

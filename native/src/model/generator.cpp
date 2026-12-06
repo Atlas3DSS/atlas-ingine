@@ -969,9 +969,17 @@ class EngineGenerator final : public Generator {
       return;
     }
 
+    const auto pack_ring = ngram_corpus_ring();
+    const std::string pack_tok_sha = ngram_corpus_tokenizer_sha256();
+    const auto eff_corpus_ring = sampling.ngram_corpus_ring ? sampling.ngram_corpus_ring : pack_ring;
+    const std::string eff_tok_sha = sampling.ngram_corpus_ring ? sampling.ngram_tokenizer_sha256 : pack_tok_sha;
+
     NgramDraftConfig nd_cfg = options_.ngram_draft;
     if (sampling.ngram_draft_policy.has_value()) {
       nd_cfg.policy = *sampling.ngram_draft_policy;
+    } else if (pack_ring != nullptr && !sampling.disable_ngram_draft &&
+               nd_cfg.policy == NgramDraftPolicy::ForceOff) {
+      nd_cfg.policy = NgramDraftPolicy::Auto;
     }
     // Fast CUDA-graphed Inkling decode (~95 tok/s) uses a stricter Auto breakeven floor so low-hit
     // prose/math prompts pause drafting within 3 rounds (<= 1% overhead) while high-hit editing stays on.
@@ -986,7 +994,11 @@ class EngineGenerator final : public Generator {
     if (use_ngram_draft || sampling.logprobs) {
       const auto widths = rt_.verify_widths();
       const int max_verify_w = widths.empty() ? 1 : *std::max_element(widths.begin(), widths.end());
-      SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : NgramDraftConfig{});
+      SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : NgramDraftConfig{}, eff_corpus_ring, eff_tok_sha,
+                                 sampling.dual_polarity_state_hash);
+      if (use_ngram_draft && pack_ring && eff_corpus_ring.get() != pack_ring.get()) {
+        drafter.set_pack_corpus(pack_ring, pack_tok_sha);
+      }
       if (use_ngram_draft) {
         drafter.prime(tokens_in_state_);
       }
@@ -1044,8 +1056,8 @@ class EngineGenerator final : public Generator {
       std::vector<float> verify_logits_host;
       DeviceBuffer verify_toks_dev;
       PinnedHostBuffer verify_toks_host;
-      const bool greedy_gpu_verify =
-          use_ngram_draft && (sampling.temperature <= 0.0f) && !sampling.logprobs && sampling.forced.empty();
+      const bool greedy_gpu_verify = use_ngram_draft && (sampling.temperature <= 0.0f) && !sampling.logprobs &&
+                                     sampling.forced.empty() && !sampling.logit_masker;
       if (greedy_gpu_verify) {
         verify_toks_dev = DeviceBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
         verify_toks_host = PinnedHostBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
@@ -1156,6 +1168,7 @@ class EngineGenerator final : public Generator {
           vsamp.banned_tokens = sampling.banned_tokens;
           vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
           vsamp.top_logprobs = sampling.top_logprobs;
+          vsamp.logit_masker = sampling.logit_masker.get();
           if (!sampling.forced.empty() && static_cast<std::size_t>(emitted) < sampling.forced.size()) {
             vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(emitted));
           }
@@ -2809,16 +2822,31 @@ class EngineGenerator final : public Generator {
       return true;
     };
 
+    const auto pack_ring = ngram_corpus_ring();
+    const std::string pack_tok_sha = ngram_corpus_tokenizer_sha256();
+    const auto eff_corpus_ring = sampling.ngram_corpus_ring ? sampling.ngram_corpus_ring : pack_ring;
+    const std::string eff_tok_sha = sampling.ngram_corpus_ring ? sampling.ngram_tokenizer_sha256 : pack_tok_sha;
+    const std::optional<NgramDraftPolicy> eff_req_pol =
+        sampling.ngram_draft_policy.has_value()
+            ? sampling.ngram_draft_policy
+            : ((pack_ring != nullptr && !sampling.disable_ngram_draft &&
+                options_.ngram_draft.policy == NgramDraftPolicy::ForceOff)
+                   ? std::optional<NgramDraftPolicy>(NgramDraftPolicy::Auto)
+                   : std::nullopt);
     const NgramDraftConfig nd_cfg =
-        resolve_elastic_ngram_config(options_.ngram_draft, sampling.ngram_draft_policy, prompt.size(),
+        resolve_elastic_ngram_config(options_.ngram_draft, eff_req_pol, prompt.size(),
                                      /*apply_auto_floor=*/true);
+    const bool masker_blocks_ngram = (sampling.logit_masker != nullptr) && !sampling.logit_masker->allows_ngram_draft();
     const bool use_ngram_draft = elastic_ngram_draft_active(
-        nd_cfg, sampling.disable_ngram_draft, sampling.logit_masker != nullptr, !rt_.verify_widths().empty());
+        nd_cfg, sampling.disable_ngram_draft, masker_blocks_ngram, !rt_.verify_widths().empty());
 
     if (use_ngram_draft) {
       const auto widths = rt_.verify_widths();
       const int max_verify_w = *std::max_element(widths.begin(), widths.end());
-      SuffixNgramDrafter drafter(nd_cfg);
+      SuffixNgramDrafter drafter(nd_cfg, eff_corpus_ring, eff_tok_sha, sampling.dual_polarity_state_hash);
+      if (pack_ring && eff_corpus_ring.get() != pack_ring.get()) {
+        drafter.set_pack_corpus(pack_ring, pack_tok_sha);
+      }
       drafter.prime(prompt);
       std::mt19937_64 host_rng(rng.seed ^ 0x6c62272e07bb0142ull);
 
@@ -2846,7 +2874,8 @@ class EngineGenerator final : public Generator {
       std::vector<float> verify_logits_host;
       DeviceBuffer verify_toks_dev;
       PinnedHostBuffer verify_toks_host;
-      const bool greedy_gpu_verify = (sampling.temperature <= 0.0f) && !sampling.logprobs && sampling.forced.empty();
+      const bool greedy_gpu_verify = (sampling.temperature <= 0.0f) && !sampling.logprobs && sampling.forced.empty() &&
+                                     !sampling.logit_masker;
       if (greedy_gpu_verify) {
         verify_toks_dev = DeviceBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
         verify_toks_host = PinnedHostBuffer(std::size_t(kNgramDraftMaxGamma + 1) * sizeof(std::int32_t));
@@ -2935,6 +2964,7 @@ class EngineGenerator final : public Generator {
           vsamp.banned_tokens = sampling.banned_tokens;
           vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
           vsamp.top_logprobs = sampling.top_logprobs;
+          vsamp.logit_masker = sampling.logit_masker.get();
           if (!sampling.forced.empty() && static_cast<std::size_t>(emitted) < sampling.forced.size()) {
             vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(emitted));
           }

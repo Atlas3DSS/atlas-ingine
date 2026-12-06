@@ -442,8 +442,49 @@ void set_qsa_widen_headers(httplib::Response& res, const QsaWidenAuditTrace& tr)
                  tr.final_budget_tokens == kQsaBudgetDense ? "dense" : std::to_string(tr.final_budget_tokens));
 }
 
+bool is_ipv4_loopback(std::string_view sv) noexcept {
+  // Strictly parse dotted quad 127.b.c.d with 0..255 decimal octets and no leading zeros/junk.
+  int parts[4] = {0, 0, 0, 0};
+  int pi = 0;
+  std::size_t i = 0u;
+  while (pi < 4) {
+    if (i >= sv.size()) return false;
+    const std::size_t start = i;
+    int val = 0;
+    while (i < sv.size() && sv[i] != '.') {
+      const unsigned char c = static_cast<unsigned char>(sv[i]);
+      if (c < '0' || c > '9') return false;
+      val = val * 10 + (c - '0');
+      if (val > 255) return false;
+      ++i;
+    }
+    const std::size_t len = i - start;
+    if (len == 0u || len > 3u || (len > 1u && sv[start] == '0')) return false;
+    parts[pi++] = val;
+    if (pi < 4) {
+      if (i >= sv.size() || sv[i] != '.') return false;
+      ++i;
+    }
+  }
+  return i == sv.size() && parts[0] == 127;
+}
+
+bool is_loopback_host_lower(std::string_view host) noexcept {
+  if (host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true;
+  if (is_ipv4_loopback(host)) return true;
+  if (host.size() > 7u && host.substr(0, 7u) == "::ffff:" && is_ipv4_loopback(host.substr(7u))) {
+    return true;
+  }
+  return false;
+}
+
 bool is_loopback_peer(std::string_view addr) {
-  return addr == "127.0.0.1" || addr == "::1" || addr == "::ffff:127.0.0.1" || addr == "localhost";
+  std::string h(addr);
+  if (h.size() >= 2u && h.front() == '[' && h.back() == ']') {
+    h = h.substr(1u, h.size() - 2u);
+  }
+  for (char& c : h) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  return is_loopback_host_lower(h);
 }
 
 bool is_valid_host_port(std::string_view port) noexcept {
@@ -456,41 +497,98 @@ bool is_valid_host_port(std::string_view port) noexcept {
   return val >= 1 && val <= 65535;
 }
 
-bool is_allowed_pack_host_header(const httplib::Request& req, const std::string& bound_host) {
-  if (req.get_header_value_count("Host") != 1u) return false;
-  std::string raw = req.get_header_value("Host");
+bool split_authority_host_port(std::string_view raw, std::string& host_lower, std::string& port_out) {
   std::size_t b = 0;
   while (b < raw.size() && (raw[b] == ' ' || raw[b] == '\t')) ++b;
   std::size_t e = raw.size();
   while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
-  raw = raw.substr(b, e - b);
-  if (raw.empty()) return false;
+  const std::string_view trimmed = raw.substr(b, e - b);
+  if (trimmed.empty()) return false;
+  port_out.clear();
   std::string host;
-  if (raw.front() == '[') {
-    const std::size_t close = raw.find(']');
-    if (close == std::string::npos) return false;
-    host = raw.substr(1, close - 1);
-    const std::string_view tail = std::string_view(raw).substr(close + 1u);
+  if (trimmed.front() == '[') {
+    const std::size_t close = trimmed.find(']');
+    if (close == std::string_view::npos) return false;
+    host = std::string(trimmed.substr(1, close - 1));
+    const std::string_view tail = trimmed.substr(close + 1u);
     if (!tail.empty()) {
       if (tail.front() != ':' || !is_valid_host_port(tail.substr(1u))) return false;
+      port_out = std::string(tail.substr(1u));
     }
   } else {
-    const std::size_t colon = raw.find(':');
-    if (colon != std::string::npos) {
-      if (raw.find(':', colon + 1u) != std::string::npos) return false;
-      if (!is_valid_host_port(std::string_view(raw).substr(colon + 1u))) return false;
-      host = raw.substr(0, colon);
+    const std::size_t colon = trimmed.find(':');
+    if (colon != std::string_view::npos) {
+      if (trimmed.find(':', colon + 1u) != std::string_view::npos) return false;
+      if (!is_valid_host_port(trimmed.substr(colon + 1u))) return false;
+      host = std::string(trimmed.substr(0, colon));
+      port_out = std::string(trimmed.substr(colon + 1u));
     } else {
-      host = raw;
+      host = std::string(trimmed);
     }
   }
+  if (host.empty()) return false;
   for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  if (host == "127.0.0.1" || host == "localhost" || host == "::1") return true;
+  host_lower = std::move(host);
+  return true;
+}
+
+bool is_allowed_pack_host_header(const httplib::Request& req, const std::string& bound_host) {
+  if (req.get_header_value_count("Host") != 1u) return false;
+  std::string host;
+  std::string port;
+  if (!split_authority_host_port(req.get_header_value("Host"), host, port)) return false;
+  if (is_loopback_host_lower(host)) return true;
   if (!bound_host.empty() && bound_host != "0.0.0.0" && bound_host != "::") {
     std::string bh = bound_host;
     for (char& c : bh) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     if (host == bh) return true;
   }
+  return false;
+}
+
+// Allows same-origin browser requests (Origin scheme://host[:port] matching Host header) on standard
+// OpenAI/Anthropic chat endpoints while continuing to reject cross-origin / null / mismatched-port Origins.
+bool is_same_origin_chat_request(const httplib::Request& req) {
+  if (req.get_header_value_count("Origin") != 1u || req.get_header_value_count("Host") != 1u) return false;
+  std::string raw_origin = req.get_header_value("Origin");
+  std::size_t b = 0;
+  while (b < raw_origin.size() && (raw_origin[b] == ' ' || raw_origin[b] == '\t')) ++b;
+  std::size_t e = raw_origin.size();
+  while (e > b && (raw_origin[e - 1] == ' ' || raw_origin[e - 1] == '\t')) --e;
+  const std::string_view origin = std::string_view(raw_origin).substr(b, e - b);
+  std::string_view auth;
+  std::string default_port;
+  if (origin.size() > 7u && origin.substr(0, 7u) == "http://") {
+    auth = origin.substr(7u);
+    default_port = "80";
+  } else if (origin.size() > 8u && origin.substr(0, 8u) == "https://") {
+    auth = origin.substr(8u);
+    default_port = "443";
+  } else {
+    return false;
+  }
+  if (auth.find('/') != std::string_view::npos || auth.find('?') != std::string_view::npos ||
+      auth.find('#') != std::string_view::npos) {
+    return false;
+  }
+  std::string o_host, o_port, h_host, h_port;
+  if (!split_authority_host_port(auth, o_host, o_port)) return false;
+  if (!split_authority_host_port(req.get_header_value("Host"), h_host, h_port)) return false;
+  if (o_host != h_host) return false;
+  const std::string eff_o_port = o_port.empty() ? default_port : o_port;
+  const std::string eff_h_port = h_port.empty() ? default_port : h_port;
+  return eff_o_port == eff_h_port;
+}
+
+// Restores standard OpenAI/Anthropic client compatibility on chat routes:
+// accepts application/json, application/*+json, missing Content-Type, and curl -d
+// (application/x-www-form-urlencoded without an Origin header), while rejecting text/plain (415).
+bool is_compatible_chat_media_type(const httplib::Request& req) {
+  const std::string mt = normalized_media_type(req);
+  if (mt == "application/json") return true;
+  if (mt.size() > 17u && mt.rfind("application/", 0) == 0 && mt.ends_with("+json")) return true;
+  if (mt.empty() && !req.has_header("Origin")) return true;
+  if (mt == "application/x-www-form-urlencoded" && !req.has_header("Origin")) return true;
   return false;
 }
 
@@ -1435,6 +1533,14 @@ void ChatServer::handle_get_policy(const httplib::Request& /*req*/, httplib::Res
 }
 
 void ChatServer::handle_post_policy(const httplib::Request& req, httplib::Response& res) {
+  if (!is_loopback_peer(req.remote_addr)) {
+    send_error(res, 403, "non-loopback requests are forbidden for POST /v1/policy");
+    return;
+  }
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for /v1/policy");
+    return;
+  }
   if (req.has_header("Origin")) {
     send_error(res, 403, "cross-origin requests are forbidden for /v1/policy");
     return;
@@ -1815,6 +1921,10 @@ void ChatServer::handle_post_dual_polarity_positive(const httplib::Request& req,
     send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ngram/positive");
     return;
   }
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for /v1/ngram/positive");
+    return;
+  }
   if (req.has_header("Origin")) {
     send_error(res, 403, "cross-origin requests are forbidden for /v1/ngram/positive");
     return;
@@ -1827,13 +1937,8 @@ void ChatServer::handle_post_dual_polarity_positive(const httplib::Request& req,
     send_error(res, 413, "dual-polarity request body exceeds 4 MiB limit");
     return;
   }
-  std::string dup_key;
-  if (has_duplicate_json_key(req.body, &dup_key)) {
-    send_error(res, 400, "duplicate JSON key rejected: '" + dup_key + "'");
-    return;
-  }
   try {
-    const Json body = Json::parse(req.body);
+    const Json body = parse_strict_http_json(req.body, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/true);
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
     const bool has_tokens = body.contains("tokens") && !body["tokens"].is_null();
     const bool has_text = body.contains("text") && !body["text"].is_null();
@@ -1890,6 +1995,10 @@ void ChatServer::handle_post_dual_polarity_tombstone(const httplib::Request& req
     send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ngram/tombstone");
     return;
   }
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for /v1/ngram/tombstone");
+    return;
+  }
   if (req.has_header("Origin")) {
     send_error(res, 403, "cross-origin requests are forbidden for /v1/ngram/tombstone");
     return;
@@ -1902,13 +2011,8 @@ void ChatServer::handle_post_dual_polarity_tombstone(const httplib::Request& req
     send_error(res, 413, "dual-polarity request body exceeds 4 MiB limit");
     return;
   }
-  std::string dup_key;
-  if (has_duplicate_json_key(req.body, &dup_key)) {
-    send_error(res, 400, "duplicate JSON key rejected: '" + dup_key + "'");
-    return;
-  }
   try {
-    const Json body = Json::parse(req.body);
+    const Json body = parse_strict_http_json(req.body, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/true);
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
 
     bool eternal = false;
@@ -2022,6 +2126,10 @@ void ChatServer::handle_post_dual_polarity_retry(const httplib::Request& req, ht
     send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ngram/retry");
     return;
   }
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for /v1/ngram/retry");
+    return;
+  }
   if (req.has_header("Origin")) {
     send_error(res, 403, "cross-origin requests are forbidden for /v1/ngram/retry");
     return;
@@ -2034,13 +2142,8 @@ void ChatServer::handle_post_dual_polarity_retry(const httplib::Request& req, ht
     send_error(res, 413, "dual-polarity request body exceeds 4 MiB limit");
     return;
   }
-  std::string dup_key;
-  if (has_duplicate_json_key(req.body, &dup_key)) {
-    send_error(res, 400, "duplicate JSON key rejected: '" + dup_key + "'");
-    return;
-  }
   try {
-    const Json body = Json::parse(req.body);
+    const Json body = parse_strict_http_json(req.body, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/true);
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
     std::string scope_id = "default";
     if (const auto it = body.find("scope_id"); it != body.end() && !it->is_null()) {
@@ -2093,6 +2196,10 @@ void ChatServer::handle_post_dual_polarity_scope_reset(const httplib::Request& r
     send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ngram/scope-reset");
     return;
   }
+  if (!is_allowed_pack_host_header(req, bound_host_)) {
+    send_error(res, 403, "foreign Host header is forbidden for /v1/ngram/scope-reset");
+    return;
+  }
   if (req.has_header("Origin")) {
     send_error(res, 403, "cross-origin requests are forbidden for /v1/ngram/scope-reset");
     return;
@@ -2105,13 +2212,8 @@ void ChatServer::handle_post_dual_polarity_scope_reset(const httplib::Request& r
     send_error(res, 413, "dual-polarity request body exceeds 4 MiB limit");
     return;
   }
-  std::string dup_key;
-  if (has_duplicate_json_key(req.body, &dup_key)) {
-    send_error(res, 400, "duplicate JSON key rejected: '" + dup_key + "'");
-    return;
-  }
   try {
-    const Json body = Json::parse(req.body);
+    const Json body = parse_strict_http_json(req.body, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/true);
     if (!body.is_object()) throw BadRequest("request body must be a JSON object");
     std::string scope_id = "default";
     if (const auto it = body.find("scope_id"); it != body.end() && !it->is_null()) {
@@ -2285,7 +2387,13 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
     health["pack"] = pack_runtime_status_json(hpack);
     send_json(res, 200, health);
   } else if (path == "/stats") {
-    send_json(res, 200, live_stats());
+    Json st = live_stats();
+    if (!is_loopback_peer(req.remote_addr) || !is_allowed_pack_host_header(req, bound_host_)) {
+      if (st.contains("pack") && st["pack"].is_object()) {
+        st["pack"]["source_path"] = "";
+      }
+    }
+    send_json(res, 200, st);
   } else if (path == "/v1/policy") {
     handle_get_policy(req, res);
   } else if (path == "/v1/ngram/dual-polarity") {
@@ -2352,6 +2460,10 @@ void ChatServer::handle_delete(const httplib::Request& req, httplib::Response& r
   if (path == "/v1/ledger") {
     if (!is_loopback_peer(req.remote_addr)) {
       send_error(res, 403, "non-loopback requests are forbidden for DELETE /v1/ledger");
+      return;
+    }
+    if (!is_allowed_pack_host_header(req, bound_host_)) {
+      send_error(res, 403, "foreign Host header is forbidden for /v1/ledger");
       return;
     }
     if (req.has_header("Origin")) {
@@ -2470,6 +2582,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   if (is_ledger_sync) {
     if (!is_loopback_peer(req.remote_addr)) {
       send_error(res, 403, "non-loopback requests are forbidden for POST /v1/ledger/sync");
+      return;
+    }
+    if (!is_allowed_pack_host_header(req, bound_host_)) {
+      send_error(res, 403, "foreign Host header is forbidden for /v1/ledger/sync");
       return;
     }
     if (req.has_header("Origin")) {
@@ -2750,11 +2866,11 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       return;
     }
   }
-  if (req.has_header("Origin")) {
+  if (req.has_header("Origin") && !is_same_origin_chat_request(req)) {
     fail_post(403, "cross-origin requests are forbidden");
     return;
   }
-  if (normalized_media_type(req) != "application/json") {
+  if (!is_compatible_chat_media_type(req)) {
     fail_post(415, "request requires Content-Type: application/json");
     return;
   }
@@ -2772,6 +2888,32 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
       return;
     }
     if (!parsed_body.is_object()) throw BadRequest("request body must be a JSON object");
+
+    // Enforce strict iterative O(n) depth<=64 + finite-float validation on nested stringified
+    // tool_calls[].function.arguments over HTTP (zero HTTP 500s / depth or 1e400/NaN bypasses).
+    if (const auto mit = parsed_body.find("messages"); mit != parsed_body.end() && mit->is_array()) {
+      for (const Json& msg : *mit) {
+        if (!msg.is_object()) continue;
+        const auto tcit = msg.find("tool_calls");
+        if (tcit == msg.end() || !tcit->is_array()) continue;
+        for (const Json& tc : *tcit) {
+          if (!tc.is_object()) continue;
+          const auto fit = tc.find("function");
+          if (fit == tc.end() || !fit->is_object()) continue;
+          const auto ait = fit->find("arguments");
+          if (ait == fit->end() || !ait->is_string()) continue;
+          const std::string& raw_args = ait->get_ref<const std::string&>();
+          if (raw_args.empty()) continue;
+          try {
+            (void)parse_strict_http_json(raw_args, kMaxStrictJsonDepth, /*reject_duplicate_keys=*/false);
+          } catch (const std::invalid_argument& e) {
+            throw BadRequest(std::string("invalid tool_calls[].function.arguments JSON: ") + e.what(), "messages");
+          } catch (const Json::exception& e) {
+            throw BadRequest(std::string("invalid tool_calls[].function.arguments JSON: ") + e.what(), "messages");
+          }
+        }
+      }
+    }
 
     // Resolve tri-state X-Ingine-Recall policy:
     //   JSON "recall_mode" > JSON "policy.verified_ledger" > header "X-Ingine-Recall"
@@ -3186,8 +3328,15 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
     res.set_header("X-Ingine-Ngram-Draft", model::to_string(eff_nd));
     if (x->prefill_stats && x->prefill_stats->ngram_draft.queries > 0) {
-      res.set_header("X-Ingine-Ngram-Draft-Rounds", std::to_string(x->prefill_stats->ngram_draft.verify_rounds));
-      res.set_header("X-Ingine-Ngram-Draft-Accepted", std::to_string(x->prefill_stats->ngram_draft.accepted_tokens));
+      const auto& nd = x->prefill_stats->ngram_draft;
+      res.set_header("X-Ingine-Ngram-Draft-Rounds", std::to_string(nd.verify_rounds));
+      res.set_header("X-Ingine-Ngram-Draft-Accepted", std::to_string(nd.accepted_tokens));
+      res.set_header("X-Ingine-Ngram-Draft-Proposed", std::to_string(nd.proposed_tokens));
+      res.set_header("X-Ingine-Ngram-Voi-State", ingine::ngram::to_string(nd.voi_state));
+      res.set_header("X-Ingine-Ngram-Cost-Guard-Triggers", std::to_string(nd.cost_guard_cooloff_triggers));
+      res.set_header("X-Ingine-Ngram-Cost-Guard-Muted-Steps", std::to_string(nd.cost_guard_muted_steps));
+      res.set_header("X-Ingine-Ngram-Verify-Ratio", fmt::format("{:.4f}", nd.ewma_verify_to_1tok_ratio));
+      res.set_header("X-Ingine-Ngram-Voi-Net-Us", fmt::format("{:.2f}", nd.voi_net_us));
     }
     if (x->prefill_stats &&
         (x->prefill_stats->ngram_draft.dual_polarity_lookups > 0 ||

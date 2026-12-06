@@ -598,6 +598,23 @@ std::vector<std::pair<std::string, std::string>> extract_vl_templates(std::strin
   return out;
 }
 
+bool source_url_is_safe_for_recall(std::string_view url) noexcept {
+  if (url.empty()) return true;
+  for (unsigned char c : url) {
+    if (c < 0x20u || c == 0x7Fu) return false;
+  }
+  if (!ledger::scan_assume_default_crap(url).clean) return false;
+  // Block common embedded secret prefixes / private key markers inside source_url.
+  if (url.find("PRIVATE KEY") != std::string_view::npos || url.find("sk-proj-") != std::string_view::npos ||
+      url.find("sk-ant-") != std::string_view::npos || url.find("ghp_") != std::string_view::npos ||
+      url.find("gho_") != std::string_view::npos || url.find("github_pat_") != std::string_view::npos ||
+      url.find("AKIA") != std::string_view::npos || url.find("xoxb-") != std::string_view::npos ||
+      url.find("xoxp-") != std::string_view::npos) {
+    return false;
+  }
+  return true;
+}
+
 std::string format_recall_block(const std::vector<ledger::RecallHit>& hits) {
   if (hits.empty()) return {};
   std::ostringstream oss;
@@ -606,7 +623,9 @@ std::string format_recall_block(const std::vector<ledger::RecallHit>& hits) {
     const auto& e = hit.entry;
     oss << "- " << e.ns << ":" << e.entity_key << " = " << e.canonical_value
         << " (kind=" << ledger::to_string(e.kind) << ", v" << e.version << ", match=" << hit.match_kind;
-    if (!e.source_url.empty()) oss << ", source=" << e.source_url;
+    if (!e.source_url.empty() && source_url_is_safe_for_recall(e.source_url)) {
+      oss << ", source=" << e.source_url;
+    }
     oss << ")\n";
   }
   oss << "[/VERIFIED_LEDGER]";
@@ -630,22 +649,58 @@ std::string export_sqlite_via_python_readonly(const std::filesystem::path& db_pa
   }
 
   static constexpr const char* kInlineVerifierPy = R"PY(
-import hashlib, json, os, sqlite3, sys, urllib.parse
+import hashlib, json, os, shutil, sqlite3, stat, sys, tempfile, urllib.parse
 from datetime import datetime, timezone
 
 db_path = os.path.abspath(sys.argv[1])
-quoted = urllib.parse.quote(db_path, safe="/:")
-conn = sqlite3.connect("file:" + quoted + "?mode=ro", uri=True)
-conn.row_factory = sqlite3.Row
+journal_path = db_path + "-journal"
+wal_path = db_path + "-wal"
+tmp_dir = None
+read_db_path = db_path
+
 try:
-    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-except sqlite3.OperationalError:
-    conn.close()
-    wal_path = db_path + "-wal"
-    if os.path.exists(wal_path) and os.path.getsize(wal_path) > 0:
-        raise
-    conn = sqlite3.connect("file:" + quoted + "?mode=ro&immutable=1", uri=True)
+    if os.path.lexists(journal_path):
+        jst = os.lstat(journal_path)
+        if not stat.S_ISREG(jst.st_mode) or jst.st_nlink != 1:
+            sys.stderr.write("unsafe sqlite rollback journal sidecar\n")
+            sys.exit(4)
+        if jst.st_size > 0:
+            # Recover hot rollback journal cleanly inside a private ephemeral copy without mutating the source DB.
+            tmp_dir = tempfile.mkdtemp(prefix="ingine_vl_jrec_")
+            os.chmod(tmp_dir, 0o700)
+            rec_db = os.path.join(tmp_dir, "ledger.db")
+            shutil.copyfile(db_path, rec_db)
+            shutil.copyfile(journal_path, rec_db + "-journal")
+            if os.path.lexists(wal_path):
+                wst = os.lstat(wal_path)
+                if not stat.S_ISREG(wst.st_mode) or wst.st_nlink != 1:
+                    sys.stderr.write("unsafe sqlite wal sidecar\n")
+                    sys.exit(4)
+                shutil.copyfile(wal_path, rec_db + "-wal")
+            rconn = sqlite3.connect(rec_db)
+            try:
+                rconn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            finally:
+                rconn.close()
+            read_db_path = rec_db
+
+    quoted = urllib.parse.quote(read_db_path, safe="/:")
+    conn = sqlite3.connect("file:" + quoted + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        conn.close()
+        if (os.path.exists(wal_path) and os.path.getsize(wal_path) > 0) or (
+            os.path.exists(journal_path) and os.path.getsize(journal_path) > 0
+        ):
+            raise
+        conn = sqlite3.connect("file:" + quoted + "?mode=ro&immutable=1", uri=True)
+        conn.row_factory = sqlite3.Row
+except Exception:
+    if tmp_dir and os.path.isdir(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    raise
 try:
     jrows = conn.execute("SELECT * FROM journal ORDER BY seq ASC").fetchall()
     live_rows = conn.execute("SELECT * FROM engrams ORDER BY namespace ASC, entity_key ASC").fetchall()
@@ -773,6 +828,8 @@ try:
     sys.stdout.write(json.dumps(snap))
 finally:
     conn.close()
+    if tmp_dir and os.path.isdir(tmp_dir):
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 )PY";
 
   int stdout_pipe[2] = {-1, -1};
@@ -1163,6 +1220,14 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::strin
     };
     check_text(e.entity_key, "entity_key");
     check_text(e.canonical_value, "canonical_value");
+    if (!e.source_url.empty()) {
+      check_text(e.source_url, "source_url");
+      if (!source_url_is_safe_for_recall(e.source_url)) {
+        ++quarantined_in_batch;
+        throw std::invalid_argument("ASSUME_DEFAULT_CRAP quarantine blocked unsafe source_url for '" +
+                                    e.entity_key + "'");
+      }
+    }
     for (const std::string& a : e.aliases) check_text(a, "alias");
 
     parsed.push_back(std::move(e));

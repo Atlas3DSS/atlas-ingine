@@ -523,8 +523,14 @@ class TestVerifierReadOnlyIsolatedAndCS15(unittest.TestCase):
         finally:
             ver.remove_tree_force_writable(tmp)
 
-        # AST pure-stdlib, zero-mock, zero-lint-suppression, and hygiene across all ONG-4 Python files
-        stdlib_ok = set(sys.stdlib_module_names) | {"self_healing", "verify_ong4_1379"}
+        # AST pure-stdlib, zero-mock, zero-lint-suppression, and hygiene across all ONG-2 + ONG-4 package files
+        stdlib_ok = set(sys.stdlib_module_names) | {
+            "ong_compiler",
+            "ong_format",
+            "open_ngram",
+            "self_healing",
+            "verify_ong4_1379",
+        }
         mock_names = {"mock", "unittest.mock", "MagicMock", "AsyncMock", "patch"}
         pragma_tok = "pragma:" + " no cover"
         noqa_tok = "no" + "qa"

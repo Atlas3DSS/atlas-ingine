@@ -419,6 +419,9 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   const bool track_ngram = eff_nd_cfg.enabled() && !sampling.disable_ngram_draft && !masker_blocks_ngram;
   model::SuffixNgramDrafter ngram_drafter(track_ngram ? eff_nd_cfg : model::NgramDraftConfig{},
                                           eff_corpus_ring, eff_tok_sha, sampling.dual_polarity_state_hash);
+  if (track_ngram && corpus_ring && eff_corpus_ring.get() != corpus_ring.get()) {
+    ngram_drafter.set_pack_corpus(corpus_ring, corpus_tok_sha);
+  }
   if (track_ngram) {
     ngram_drafter.prime(prompt);
   }

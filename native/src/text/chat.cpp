@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -91,6 +92,45 @@ const Json* get(const Json& object, const char* key) {
 
 bool is_none(const Json* v) { return v == nullptr || v->is_null(); }
 
+constexpr std::size_t kMaxToolArgumentsJsonDepth = 64u;
+
+// O(n) iterative pre-validation on tool_calls[].function.arguments JSON strings:
+// bounds nesting depth <= 64 (zero stack overflow / recursion DoS).
+void validate_tool_args_json_depth_iterative(std::string_view sv, const std::string& fname) {
+  std::size_t depth = 0u;
+  bool in_str = false;
+  bool esc = false;
+  for (std::size_t i = 0u; i < sv.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(sv[i]);
+    if (in_str) {
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+      continue;
+    }
+    if (c == '{' || c == '[') {
+      ++depth;
+      if (depth > kMaxToolArgumentsJsonDepth) {
+        throw ChatError("tool call arguments for " + py::str_repr(fname) +
+                        " exceed maximum JSON nesting depth (" + std::to_string(kMaxToolArgumentsJsonDepth) + ")");
+      }
+      continue;
+    }
+    if (c == '}' || c == ']') {
+      if (depth > 0u) --depth;
+      continue;
+    }
+  }
+}
+
 Json normalize_tool_call(const Json& tc) {
   const Json* function = get(tc, "function");
   if (!tc.is_object() || function == nullptr || !function->is_object()) {
@@ -105,10 +145,14 @@ Json normalize_tool_call(const Json& tc) {
   if (is_none(arguments) || (arguments->is_string() && arguments->get_ref<const std::string&>().empty())) {
     args = Json::object();
   } else if (arguments->is_string()) {
+    const std::string& raw_args = arguments->get_ref<const std::string&>();
+    validate_tool_args_json_depth_iterative(raw_args, fname);
     try {
-      args = py::json_loads(arguments->get_ref<const std::string&>());
+      args = py::json_loads(raw_args);
     } catch (const py::JsonDecodeError& e) {
       throw ChatError("tool call arguments for " + py::str_repr(fname) + " are not valid JSON: " + e.what());
+    } catch (const std::exception& e) {
+      throw ChatError("tool call arguments for " + py::str_repr(fname) + " failed strict JSON parsing: " + e.what());
     }
   } else {
     args = *arguments;

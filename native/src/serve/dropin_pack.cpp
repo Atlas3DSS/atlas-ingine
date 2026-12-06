@@ -3,6 +3,7 @@
 
 #include "core/sha256.h"
 #include "engine/log.h"
+#include "ingine/open_ngram_format.h"
 #include "serve/verified_ledger_bridge.h"
 
 #include <algorithm>
@@ -115,7 +116,7 @@ class ScopedPrivateStageDir {
   }
   ~ScopedPrivateStageDir() {
     if (!dir_.empty()) {
-      for (const char* f : {"ledger.db", "ledger.db-wal", "ledger.db-shm"}) {
+      for (const char* f : {"ledger.db", "ledger.db-wal", "ledger.db-shm", "ledger.db-journal"}) {
         (void)::unlink((dir_ / f).c_str());
       }
       (void)::rmdir(dir_.c_str());
@@ -1118,6 +1119,20 @@ struct LedgerDraftCollector {
       ++quarantined;
       return;
     }
+    if (!e.source_url.empty()) {
+      bool ctrl = false;
+      for (unsigned char c : e.source_url) {
+        if (c < 0x20u || c == 0x7Fu) {
+          ctrl = true;
+          break;
+        }
+      }
+      if (ctrl || !ledger::scan_assume_default_crap(e.source_url).clean ||
+          contains_pack_prompt_injection(e.source_url) || contains_secret_content(e.source_url)) {
+        ++quarantined;
+        return;
+      }
+    }
     std::vector<std::string> clean_aliases;
     for (const std::string& a : e.aliases) {
       if (a.empty()) continue;
@@ -1733,6 +1748,8 @@ void walk_dirfd_contained(int dirfd, const std::string& rel_prefix, int depth, c
       bool sidecar_unsafe = false;
       std::string wal_bytes;
       std::uint64_t wal_sz = 0;
+      std::string journal_bytes;
+      std::uint64_t journal_sz = 0;
       {
         const std::string shm_name = name + "-shm";
         struct stat sst{};
@@ -1754,6 +1771,19 @@ void walk_dirfd_contained(int dirfd, const std::string& rel_prefix, int depth, c
             }
           }
         }
+        if (!sidecar_unsafe) {
+          const std::string journal_name = name + "-journal";
+          struct stat jst{};
+          if (::fstatat(dirfd, journal_name.c_str(), &jst, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (S_ISLNK(jst.st_mode) || !S_ISREG(jst.st_mode) || jst.st_nlink != 1) {
+              sidecar_unsafe = true;
+            } else {
+              const SafeReadStatus jrs = read_contained_regular_file_at(
+                  dirfd, journal_name.c_str(), opts.max_ong_file_bytes, journal_bytes, journal_sz);
+              if (jrs != SafeReadStatus::Ok) sidecar_unsafe = true;
+            }
+          }
+        }
       }
       if (sidecar_unsafe) {
         ++out.voi.red_symlinks;
@@ -1768,6 +1798,9 @@ void walk_dirfd_contained(int dirfd, const std::string& rel_prefix, int depth, c
           bool staged_ok = write_all_fsync_private_0600(staged_db, db_bytes);
           if (staged_ok && !wal_bytes.empty()) {
             staged_ok = write_all_fsync_private_0600(stage_dir.path() / "ledger.db-wal", wal_bytes);
+          }
+          if (staged_ok && !journal_bytes.empty()) {
+            staged_ok = write_all_fsync_private_0600(stage_dir.path() / "ledger.db-journal", journal_bytes);
           }
           if (staged_ok) {
             VerifiedLedgerBridge tmp_bridge;
@@ -2702,51 +2735,106 @@ PreparedDropinPack prepare_dropin_pack_from_path(const std::filesystem::path& pa
       throw std::invalid_argument("dropin_pack: failed to read .ong pack file: '" + raw_str + "'");
     }
 
-    std::string_view manifest_view;
-    if (raw_bytes.size() >= 8u && std::memcmp(raw_bytes.data(), kOng2Magic, 8u) == 0) {
-      if (raw_bytes.size() < 44u) {
-        throw std::invalid_argument("dropin_pack: truncated ONG2 binary header");
-      }
-      std::uint32_t manifest_len = 0;
-      std::memcpy(&manifest_len, raw_bytes.data() + 8u, 4u);
-      if (manifest_len == 0u || 44u + static_cast<std::size_t>(manifest_len) > raw_bytes.size()) {
-        throw std::invalid_argument("dropin_pack: truncated ONG2 manifest payload");
-      }
-      manifest_view = std::string_view(raw_bytes.data() + 44u, manifest_len);
-      const auto computed = ingine::sha256_bytes(manifest_view.data(), manifest_view.size());
-      if (std::memcmp(computed.data(), raw_bytes.data() + 12u, 32u) != 0) {
-        throw std::invalid_argument("dropin_pack: ONG2 manifest SHA-256 verification failed");
-      }
-      const std::size_t tail_off = 44u + static_cast<std::size_t>(manifest_len);
-      if (tail_off < raw_bytes.size()) {
-        if (tail_off + 4u > raw_bytes.size()) {
-          throw std::invalid_argument("dropin_pack: truncated ONG2 trailing L3 overlay length");
+    const bool is_portable_ong2 =
+        raw_bytes.size() >= ingine::open_ngram::kOng2Magic.size() &&
+        std::memcmp(raw_bytes.data(), ingine::open_ngram::kOng2Magic.data(), ingine::open_ngram::kOng2Magic.size()) == 0;
+    if (is_portable_ong2) {
+      const auto ong2 = ingine::open_ngram::parse_ong2(
+          std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(raw_bytes.data()), raw_bytes.size()));
+      out.pack_id = ong2.metadata.pack_id;
+      pack_hasher.update("ONG2_PORTABLE:", 14);
+      pack_hasher.update(raw_bytes.data(), raw_bytes.size());
+      std::vector<std::string> prefixes = ong2.metadata.bpe_boundary_prefixes;
+      if (prefixes.empty()) prefixes.push_back("");
+      for (const auto& sp : ong2.spans) {
+        ++out.voi.total_seen;
+        if (contains_secret_content(sp.utf8)) {
+          ++out.voi.red;
+          ++out.voi.red_secrets;
+          record_decision(out.voi, options, sp.span_id, VoiTier::Red, "secret", sp.utf8.size());
+          continue;
         }
-        std::uint32_t ple_len = 0;
-        std::memcpy(&ple_len, raw_bytes.data() + tail_off, 4u);
-        if (ple_len < 16u || tail_off + 4u + static_cast<std::size_t>(ple_len) != raw_bytes.size()) {
-          throw std::invalid_argument("dropin_pack: invalid ONG2 trailing L3 overlay section size");
+        if (contains_pack_prompt_injection(sp.utf8)) {
+          ++out.voi.red;
+          ++out.voi.red_quarantine_injection;
+          record_decision(out.voi, options, sp.span_id, VoiTier::Red, "quarantine_injection", sp.utf8.size());
+          continue;
         }
-        const auto* ple_ptr = reinterpret_cast<const std::uint8_t*>(raw_bytes.data() + tail_off + 4u);
-        if (std::memcmp(ple_ptr, kPlovl01Magic, 8u) != 0) {
-          throw std::invalid_argument("dropin_pack: invalid PLOVL01 magic in ONG2 trailing L3 section");
-        }
-        out.l3_present = true;
-        out.l3_is_binary = true;
-        out.l3_binary.assign(ple_ptr, ple_ptr + ple_len);
-        pack_hasher.update("L3B:", 4);
-        pack_hasher.update(out.l3_binary.data(), out.l3_binary.size());
-      }
-    } else {
-      if (!is_valid_utf8_text(raw_bytes)) {
-        throw std::invalid_argument("dropin_pack: .ong file is neither valid ONG2 binary nor valid UTF-8 JSON");
-      }
-      manifest_view = raw_bytes;
-    }
+        ++out.voi.green;
+        out.voi.green_bytes += sp.utf8.size();
+        ++out.indexed_snippets;
+        out.indexed_bytes += sp.utf8.size();
+        record_decision(out.voi, options, sp.span_id, VoiTier::Green, "ong2_portable_span", sp.utf8.size());
 
-    validate_strict_json_no_duplicates(manifest_view);
-    const PackJson root = PackJson::parse(manifest_view);
-    parse_ong_manifest_object(root, tokenizer, options, out, corpus_tokens, l2_collect, pack_hasher);
+        const std::string sp_sha = ingine::sha256_hex(ingine::sha256_bytes(sp.utf8.data(), sp.utf8.size()));
+        l2_collect.extract_green_doc(sp.span_id, sp.utf8, sp_sha);
+
+        for (const std::string& pfx : prefixes) {
+          const std::string variant = pfx.empty() ? sp.utf8 : (pfx + sp.utf8);
+          std::vector<std::int32_t> toks = tokenizer.encode(variant, /*special=*/false);
+          if (!pfx.empty()) {
+            const std::vector<std::int32_t> pfx_toks = tokenizer.encode(pfx, /*special=*/false);
+            if (!pfx_toks.empty() && toks.size() > pfx_toks.size() &&
+                std::equal(pfx_toks.begin(), pfx_toks.end(), toks.begin())) {
+              toks.erase(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(pfx_toks.size()));
+            }
+          }
+          if (toks.size() >= static_cast<std::size_t>(options.ngram_min_n + 1)) {
+            if (!corpus_tokens.empty() && corpus_tokens.back() >= 0) corpus_tokens.push_back(-1);
+            for (std::int32_t tid : toks) {
+              if (tid >= 0) corpus_tokens.push_back(tid);
+            }
+          }
+        }
+      }
+      out.indexed_files = 1u;
+    } else {
+      std::string_view manifest_view;
+      if (raw_bytes.size() >= 8u && std::memcmp(raw_bytes.data(), kOng2Magic, 8u) == 0) {
+        if (raw_bytes.size() < 44u) {
+          throw std::invalid_argument("dropin_pack: truncated ONG2 binary header");
+        }
+        std::uint32_t manifest_len = 0;
+        std::memcpy(&manifest_len, raw_bytes.data() + 8u, 4u);
+        if (manifest_len == 0u || 44u + static_cast<std::size_t>(manifest_len) > raw_bytes.size()) {
+          throw std::invalid_argument("dropin_pack: truncated ONG2 manifest payload");
+        }
+        manifest_view = std::string_view(raw_bytes.data() + 44u, manifest_len);
+        const auto computed = ingine::sha256_bytes(manifest_view.data(), manifest_view.size());
+        if (std::memcmp(computed.data(), raw_bytes.data() + 12u, 32u) != 0) {
+          throw std::invalid_argument("dropin_pack: ONG2 manifest SHA-256 verification failed");
+        }
+        const std::size_t tail_off = 44u + static_cast<std::size_t>(manifest_len);
+        if (tail_off < raw_bytes.size()) {
+          if (tail_off + 4u > raw_bytes.size()) {
+            throw std::invalid_argument("dropin_pack: truncated ONG2 trailing L3 overlay length");
+          }
+          std::uint32_t ple_len = 0;
+          std::memcpy(&ple_len, raw_bytes.data() + tail_off, 4u);
+          if (ple_len < 16u || tail_off + 4u + static_cast<std::size_t>(ple_len) != raw_bytes.size()) {
+            throw std::invalid_argument("dropin_pack: invalid ONG2 trailing L3 overlay section size");
+          }
+          const auto* ple_ptr = reinterpret_cast<const std::uint8_t*>(raw_bytes.data() + tail_off + 4u);
+          if (std::memcmp(ple_ptr, kPlovl01Magic, 8u) != 0) {
+            throw std::invalid_argument("dropin_pack: invalid PLOVL01 magic in ONG2 trailing L3 section");
+          }
+          out.l3_present = true;
+          out.l3_is_binary = true;
+          out.l3_binary.assign(ple_ptr, ple_ptr + ple_len);
+          pack_hasher.update("L3B:", 4);
+          pack_hasher.update(out.l3_binary.data(), out.l3_binary.size());
+        }
+      } else {
+        if (!is_valid_utf8_text(raw_bytes)) {
+          throw std::invalid_argument("dropin_pack: .ong file is neither valid ONG2 binary nor valid UTF-8 JSON");
+        }
+        manifest_view = raw_bytes;
+      }
+
+      validate_strict_json_no_duplicates(manifest_view);
+      const PackJson root = PackJson::parse(manifest_view);
+      parse_ong_manifest_object(root, tokenizer, options, out, corpus_tokens, l2_collect, pack_hasher);
+    }
   }
 #else
   throw std::invalid_argument("dropin_pack: Windows path traversal not implemented in this build");

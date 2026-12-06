@@ -606,6 +606,7 @@ struct Qwen38DenseBackend::Impl {
   ingine::model::SessionLookupResult last_lookup;
   double last_lookup_ms = 0.0;
   double last_reset_ms = 0.0;
+  double last_t1_decode_us = 0.0;
 
   void clear_shifter_plans() noexcept {
 #if defined(INGINE_HAS_SHIFTER_QUANT)
@@ -5040,11 +5041,16 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
   const int V = manifest().config.vocab_size;
   std::mt19937_64 rng(sampling.seed.value_or(0x9e3779b97f4a7c15ull));
 
+  std::uint64_t tombstone_tokens_masked = 0;
   auto select_token = [&](std::span<const float> logits, int step_idx) -> std::int32_t {
     const std::int32_t forced_t =
         (!sampling.forced.empty() && step_idx >= 0 && static_cast<std::size_t>(step_idx) < sampling.forced.size())
             ? sampling.forced[static_cast<std::size_t>(step_idx)]
             : -1;
+    if (sampling.logit_masker && sampling.logit_masker->is_active() &&
+        sampling.logit_masker->vocab_size() == V) {
+      ++tombstone_tokens_masked;
+    }
     return sample_token_from_logits(logits, V, sampling, rng, forced_t);
   };
 
@@ -5534,16 +5540,34 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     return false;
   };
   const auto td0 = std::chrono::steady_clock::now();
+  const auto pack_ring = ngram_corpus_ring();
+  const std::string pack_tok_sha = ngram_corpus_tokenizer_sha256();
+  const auto eff_corpus_ring = sampling.ngram_corpus_ring ? sampling.ngram_corpus_ring : pack_ring;
+  const std::string eff_tok_sha = sampling.ngram_corpus_ring ? sampling.ngram_tokenizer_sha256 : pack_tok_sha;
+
   ingine::model::NgramDraftConfig nd_cfg = impl_->opts.ngram_draft;
   if (sampling.ngram_draft_policy.has_value()) {
     nd_cfg.policy = *sampling.ngram_draft_policy;
+  } else if (pack_ring != nullptr && !sampling.disable_ngram_draft &&
+             nd_cfg.policy == ingine::model::NgramDraftPolicy::ForceOff) {
+    nd_cfg.policy = ingine::model::NgramDraftPolicy::Auto;
   }
-  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.disable_ngram_draft && !sampling.logit_masker &&
+  const bool masker_blocks_ngram = (sampling.logit_masker != nullptr) && !sampling.logit_masker->allows_ngram_draft();
+  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.disable_ngram_draft && !masker_blocks_ngram &&
                                !on_step_logits &&
                                impl_->opts.prefill_chunk >= (1 + ingine::model::kNgramDraftMaxGamma);
-  ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{});
+  ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{},
+                                            eff_corpus_ring, eff_tok_sha, sampling.dual_polarity_state_hash);
+  if (use_ngram_draft && pack_ring && eff_corpus_ring.get() != pack_ring.get()) {
+    drafter.set_pack_corpus(pack_ring, pack_tok_sha);
+  }
+  bool has_t1_baseline = false;
   if (use_ngram_draft) {
     drafter.prime(req.prompt.ids);
+    if (impl_->last_t1_decode_us > 0.0) {
+      drafter.record_one_token_time_us(impl_->last_t1_decode_us);
+      has_t1_baseline = true;
+    }
   }
 
   auto save_verify_snap = [&]() {
@@ -5665,6 +5689,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
 
     if (k <= 0) {
       // Zero-throwaway miss bypass: standard 1-token decode with zero snapshots or rollbacks.
+      const auto t_one0 = std::chrono::steady_clock::now();
       impl_->decode_single_tok[0] = anchor_tok;
       const std::array<std::uint8_t, 1> decode_mask_arr = {1u};
       const std::span<const std::uint8_t> decode_mask = sess.committed_token_mask().empty()
@@ -5677,6 +5702,14 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
                              if (on_step_logits) on_step_logits(st);
                            },
                            nullptr, decode_mask);
+      const double t1_us = std::max(
+          1.0, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_one0).count());
+      impl_->last_t1_decode_us =
+          (impl_->last_t1_decode_us > 0.0) ? (0.75 * impl_->last_t1_decode_us + 0.25 * t1_us) : t1_us;
+      if (use_ngram_draft) {
+        drafter.record_one_token_time_us(t1_us);
+        has_t1_baseline = true;
+      }
       have_anchor = false;
       continue;
     }
@@ -5734,6 +5767,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
       st.tip_logits.clear();
     };
 
+    const auto t_ver0 = std::chrono::steady_clock::now();
     const bool use_step_snaps = ensure_step_snaps(k);
     if (!use_step_snaps) {
       save_verify_snap();
@@ -5768,6 +5802,8 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     vsamp.banned_tokens = sampling.banned_tokens;
     vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
     vsamp.top_logprobs = sampling.top_logprobs;
+    vsamp.logit_masker = sampling.logit_masker.get();
+    vsamp.out_masked_steps = &tombstone_tokens_masked;
     if (!sampling.forced.empty() && static_cast<std::size_t>(step) < sampling.forced.size()) {
       vsamp.forced_remaining = sampling.forced.subspan(static_cast<std::size_t>(step));
     }
@@ -5775,7 +5811,13 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     const ingine::model::NgramVerifyResult vres = ingine::model::verify_ngram_drafts(
         std::span<const std::int32_t>(draft_buf.data(), static_cast<std::size_t>(k)), verify_logits, V, vsamp, rng);
 
-    drafter.record_verification(k, vres.accepted);
+    const double verify_us = std::max(
+        1.0, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_ver0).count());
+    if (has_t1_baseline) {
+      drafter.record_verification_timed(k, vres.accepted, verify_us, -1.0);
+    } else {
+      drafter.record_verification(k, vres.accepted);
+    }
     stats.spec_rounds += 1;
     stats.spec_accepted += vres.accepted;
 
@@ -5842,6 +5884,13 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
   }
   if (use_ngram_draft) {
     stats.ngram_draft = drafter.telemetry();
+    stats.ngram_draft.single_pass_verify_steps_saved = stats.ngram_draft.accepted_tokens;
+  }
+  if (tombstone_tokens_masked > 0) {
+    stats.ngram_draft.tombstone_tokens_masked = tombstone_tokens_masked;
+    if (stats.ngram_draft.tombstone_hits == 0) {
+      stats.ngram_draft.tombstone_hits = tombstone_tokens_masked;
+    }
   }
   stats.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
   return stats;
