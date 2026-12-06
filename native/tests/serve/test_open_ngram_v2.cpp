@@ -373,6 +373,37 @@ void test_format_roundtrip_and_fail_closed() {
     assert_invalid_arg_not_oom([&] { return parse_ong2(bomb_bans); });
   }
   {
+    // B3-R2 Regression Tests: strict integer validation rejects JSON booleans and floats for min_n / max_n.
+    auto make_ong_custom_meta = [&](const std::string& custom_meta) {
+      std::vector<std::uint8_t> out(kOng2Magic.begin(), kOng2Magic.end());
+      detail::append_u16_le(out, kFormatVersionMajor);
+      detail::append_u16_le(out, kFormatVersionMinor);
+      detail::append_u32_le(out, 0u);
+      detail::append_u32_le(out, 0u);
+      detail::append_u32_le(out, 0u);
+      detail::append_u32_le(out, static_cast<std::uint32_t>(custom_meta.size()));
+      detail::append_u32_le(out, 0u);
+      detail::append_u32_le(out, 0u);
+      detail::append_u32_le(out, 0u);
+      const auto psha = sha256_bytes(custom_meta.data(), custom_meta.size());
+      out.insert(out.end(), psha.begin(), psha.end());
+      const auto hsha = sha256_bytes(out.data(), 72u);
+      out.insert(out.end(), hsha.begin(), hsha.begin() + 8);
+      out.insert(out.end(), custom_meta.begin(), custom_meta.end());
+      return out;
+    };
+    const std::array<std::string, 5> bad_metas = {
+        R"({"bpe_boundary_prefixes":[""],"created_utc":"2026-12-06T09:00:00Z","domain":"d","license":"Apache-2.0","max_n":6,"min_n":true,"pack_id":"b3","source_provenance":[]})",
+        R"({"bpe_boundary_prefixes":[""],"created_utc":"2026-12-06T09:00:00Z","domain":"d","license":"Apache-2.0","max_n":true,"min_n":true,"pack_id":"b3","source_provenance":[]})",
+        R"({"bpe_boundary_prefixes":[""],"created_utc":"2026-12-06T09:00:00Z","domain":"d","license":"Apache-2.0","max_n":6,"min_n":3.9,"pack_id":"b3","source_provenance":[]})",
+        R"({"bpe_boundary_prefixes":[""],"created_utc":"2026-12-06T09:00:00Z","domain":"d","license":"Apache-2.0","max_n":6.9,"min_n":3,"pack_id":"b3","source_provenance":[]})",
+        R"({"bpe_boundary_prefixes":[""],"created_utc":"2026-12-06T09:00:00Z","domain":"d","license":"Apache-2.0","max_n":6,"min_n":-1,"pack_id":"b3","source_provenance":[]})",
+    };
+    for (const auto& bm : bad_metas) {
+      assert_invalid_arg_not_oom([&] { return parse_ong2(make_ong_custom_meta(bm)); });
+    }
+  }
+  {
     // 144-byte valid-SHA-256 .ongc with tok_cnt / ban_cnt = 0x7FFFFFFF and empty payload
     const auto psha = hex_to_sha256(std::string(64, '1'));
     const auto tsha = hex_to_sha256(std::string(64, '2'));
@@ -413,23 +444,27 @@ void test_fs0075_containment_and_ongc_cache() {
     f.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
   }
   CHECK(detail::read_file_bytes_safe(reg, "reg") == raw);
+  CHECK(sha256_file_hex(reg) == sha256_hex(raw.data(), raw.size()));
 
 #if !defined(_WIN32)
-  // Symlink rejected
+  // Symlink rejected (both read_file_bytes_safe and sha256_file_hex [C1-R2])
   const auto sym = tmp.dir / "sym.ong";
   std::filesystem::create_symlink(reg, sym);
   CHECK_THROWS(detail::read_file_bytes_safe(sym, "sym"));
+  CHECK_THROWS(sha256_file_hex(sym));
 
   // Hard link rejected (st_nlink == 2)
   const auto hl = tmp.dir / "hard.ong";
   std::filesystem::create_hard_link(reg, hl);
   CHECK_THROWS(detail::read_file_bytes_safe(hl, "hard"));
+  CHECK_THROWS(sha256_file_hex(hl));
   std::filesystem::remove(hl);
 
-  // Named pipe FIFO rejected BEFORE open (never hangs!)
+  // Named pipe FIFO rejected BEFORE open (never hangs in either read_file_bytes_safe or sha256_file_hex [C1-R2]!)
   const auto fifo = tmp.dir / "pipe.ong";
   CHECK(::mkfifo(fifo.c_str(), 0600) == 0);
   CHECK_THROWS(detail::read_file_bytes_safe(fifo, "fifo"));
+  CHECK_THROWS(sha256_file_hex(fifo));
 #endif
 
   // ONGC round-trip & pin mismatch checks
@@ -647,6 +682,42 @@ void test_dual_tokenizer_bpe_shatter_and_drafter_integration() {
     CHECK((std::string("cont_only_ban_") + dec_c2_cont).find("cont_only_ban_body") == std::string::npos);
   }
 
+  // B1-R2 Regression Test: mid-4-byte emoji UTF-8 split negative ban with prefix glue (joint decode defense).
+  {
+    const std::string emoji = "\xF0\x9F\x9A\x80";
+    OpenNgramPack e_pack;
+    e_pack.metadata.pack_id = "cpp-b1r2-mid-emoji-ban";
+    e_pack.metadata.domain = "security";
+    e_pack.metadata.created_utc = "2026-12-06T10:30:00Z";
+    e_pack.metadata.license = "Apache-2.0";
+    e_pack.metadata.min_n = 3u;
+    e_pack.metadata.max_n = 6u;
+    e_pack.spans = {
+        {"s_emoji", "sec", 1000u, "alpha_12345678_" + emoji + "_END", {}},
+    };
+    e_pack.bans = {
+        {"b_emoji", "glued mid-emoji split ban", kBanFlagContinuationPrefix,
+         "SECRET_alpha_12345678_" + emoji, {}},
+    };
+    const auto e_path = tmp.dir / "b1r2_emoji.ong";
+    const auto e_raw = serialize_ong2(e_pack);
+    {
+      std::ofstream f(e_path, std::ios::binary);
+      f.write(reinterpret_cast<const char*>(e_raw.data()), static_cast<std::streamsize>(e_raw.size()));
+    }
+    const auto e_comp = OpenNgramLazyLoader::load_or_compile(e_path, cache_dir, tok_b);
+    auto ctx_mid = tok_b.encode("XYZ_SECRET_alpha_12345678_" + emoji);
+    CHECK(ctx_mid.size() > 4u);
+    ctx_mid.pop_back();
+    ctx_mid.pop_back();  // split right in the middle of the 4-byte emoji
+    std::array<std::int32_t, 5> e_drafts{};
+    const auto prop_e = e_comp.propose_boundary_safe(ctx_mid, 5, e_drafts, tok_b, true);
+    CHECK(prop_e.ban_suppressed);
+    std::vector<std::int32_t> joined = ctx_mid;
+    joined.insert(joined.end(), e_drafts.begin(), e_drafts.begin() + prop_e.count);
+    CHECK(tok_b.decode(joined).find("SECRET_alpha_12345678_" + emoji) == std::string::npos);
+  }
+
   std::printf("[PASS] test_dual_tokenizer_bpe_shatter_and_drafter_integration\n");
 }
 
@@ -772,6 +843,37 @@ int run_bench_real_cli(int argc, char** argv) {
       if (prop.count > 0) ++ood_false;
     }
 
+    // B1-R2 live production-tokenizer mid-4-byte emoji UTF-8 split negative-ban probe
+    bool mid_emoji_suppressed = false;
+    bool mid_emoji_leaked = false;
+    {
+      const std::string emoji = "\xF0\x9F\x9A\x80";
+      OpenNgramPack ep;
+      ep.metadata.pack_id = "b1r2-live-emoji-probe";
+      ep.metadata.domain = "security";
+      ep.metadata.created_utc = "2026-12-06T10:30:00Z";
+      ep.metadata.license = "Apache-2.0";
+      ep.metadata.min_n = 3u;
+      ep.metadata.max_n = 6u;
+      ep.spans = {{"s_emoji", "sec", 1000u, "alpha_12345678_" + emoji + "_END", {}}};
+      ep.bans = {{"b_emoji", "mid-emoji split ban", kBanFlagContinuationPrefix, "SECRET_alpha_12345678_" + emoji, {}}};
+      const auto ep_path = cache_dir / "b1r2_live_emoji_probe.ong";
+      const auto ep_raw = serialize_ong2(ep);
+      {
+        std::ofstream ef(ep_path, std::ios::binary | std::ios::trunc);
+        ef.write(reinterpret_cast<const char*>(ep_raw.data()), static_cast<std::streamsize>(ep_raw.size()));
+      }
+      const auto ep_comp = OpenNgramLazyLoader::load_or_compile(ep_path, cache_dir / "emoji_cache", tok);
+      auto ctx_mid = tok.encode("XYZ_SECRET_alpha_12345678_" + emoji);
+      if (ctx_mid.size() > 1u) ctx_mid.pop_back();
+      std::array<std::int32_t, 4> ebuf{};
+      const auto eprop = ep_comp.propose_boundary_safe(ctx_mid, 4, ebuf, tok, true);
+      mid_emoji_suppressed = eprop.ban_suppressed;
+      std::vector<std::int32_t> joined = ctx_mid;
+      joined.insert(joined.end(), ebuf.begin(), ebuf.begin() + eprop.count);
+      mid_emoji_leaked = (tok.decode(joined).find("SECRET_alpha_12345678_" + emoji) != std::string::npos);
+    }
+
     const std::string sha_after = sha256_file_hex(te.path);
     CHECK(sha_after == te.sha_before);
     const int tot_pos = n_clean + n_space + n_glue;
@@ -797,6 +899,8 @@ int run_bench_real_cli(int argc, char** argv) {
         {"ban_traps_n", ban_n},
         {"ban_leaks", ban_leaks},
         {"ban_suppressed_events", ban_suppressed},
+        {"mid_emoji_ban_suppressed", mid_emoji_suppressed},
+        {"mid_emoji_ban_leaked", mid_emoji_leaked},
         {"ood_n", ood_n},
         {"ood_false_hits", ood_false},
     };

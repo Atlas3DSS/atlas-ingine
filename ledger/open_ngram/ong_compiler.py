@@ -193,20 +193,27 @@ def _contains_exact_span_ban(text: str, bans: Sequence[OpenNgramBan]) -> bool:
     return False
 
 
-def _proposal_triggers_ban(tail: str, proposed: str, bans: Sequence[OpenNgramBan]) -> bool:
-    if not bans or not proposed:
+def _combined_proposal_triggers_ban(
+    tail_utf8: str,
+    combined_utf8: str,
+    bans: Sequence[OpenNgramBan],
+) -> bool:
+    """Return True if jointly decoded combined_utf8 introduces/completes a continuation-prefix ban past lcp(tail, combined)."""
+    if not bans or not combined_utf8:
         return False
-    combined = tail + proposed
-    tail_len = len(tail)
+    lim = min(len(tail_utf8), len(combined_utf8))
+    lcp = 0
+    while lcp < lim and tail_utf8[lcp] == combined_utf8[lcp]:
+        lcp += 1
     for b in bans:
         if (b.flags & BAN_FLAG_CONTINUATION_PREFIX) == 0 or not b.utf8:
             continue
         start = 0
         while True:
-            pos = combined.find(b.utf8, start)
+            pos = combined_utf8.find(b.utf8, start)
             if pos < 0:
                 break
-            if pos + len(b.utf8) > tail_len:
+            if pos + len(b.utf8) > lcp:
                 return True
             start = pos + 1
     return False
@@ -376,10 +383,11 @@ class CompiledOpenNgram:
             return list(cand_ids), False
         safe: list[int] = []
         suppressed = False
+        tail_list = list(tail_ids)
         for length in range(1, len(cand_ids) + 1):
             sub = cand_ids[:length]
-            dec = tokenizer.decode(sub)
-            if _proposal_triggers_ban(tail_utf8, dec, self.pack.bans) or _token_seq_triggers_ban(
+            combined_utf8 = tokenizer.decode(tail_list + list(sub))
+            if _combined_proposal_triggers_ban(tail_utf8, combined_utf8, self.pack.bans) or _token_seq_triggers_ban(
                 tail_ids, sub, self.blob.ban_token_seqs
             ):
                 suppressed = True

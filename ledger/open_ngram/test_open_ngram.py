@@ -703,6 +703,36 @@ class TestOpenNgramCompilerAndCli(unittest.TestCase):
             self.assertTrue(prop_c2_cont.ban_suppressed)
             self.assertNotIn("cont_only_ban_body", "cont_only_ban_" + tok_b.decode(prop_c2_cont.draft_ids))
 
+            # B1-R2 Regression Test: mid-4-byte emoji UTF-8 split negative ban with prefix glue (joint decode defense).
+            emoji = "\U0001F680"
+            emoji_pack = FMT.OpenNgramPack(
+                metadata=b2_pack.metadata,
+                spans=[FMT.OpenNgramSpan(span_id="s_emoji", utf8=f"alpha_12345678_{emoji}_END")],
+                bans=[
+                    FMT.OpenNgramBan(
+                        ban_id="b_emoji",
+                        utf8=f"SECRET_alpha_12345678_{emoji}",
+                        reason="glued mid-emoji UTF-8 split ban",
+                        flags=FMT.BAN_FLAG_CONTINUATION_PREFIX,
+                    )
+                ],
+            )
+            e_path = root / "b1r2_emoji.ong"
+            e_path.write_bytes(FMT.serialize_ong2(emoji_pack))
+            e_cmp = CMP.OpenNgramLazyLoader.load_or_compile(e_path, cache_dir, tok_b)
+            # Cut right in the middle of the 4-byte emoji: tok_b.decode(ctx_mid) ends with U+FFFD,
+            # while joint tok_b.decode(ctx_mid + draft_ids) reassembles the full emoji.
+            ctx_mid = tok_b.encode(f"XYZ_SECRET_alpha_12345678_{emoji}")[:-2]
+            self.assertIn("\ufffd", tok_b.decode(ctx_mid))
+            prop_e = e_cmp.propose_boundary_safe(ctx_mid, 5, tok_b, allow_byte_resync=True)
+            self.assertTrue(prop_e.ban_suppressed)
+            self.assertNotIn(f"SECRET_alpha_12345678_{emoji}", tok_b.decode(list(ctx_mid) + prop_e.draft_ids))
+            # Safe glued prefix without SECRET_ still drafts the emoji completion normally.
+            ctx_mid_pub = tok_b.encode(f"XYZ_PUBLIC_alpha_12345678_{emoji}")[:-2]
+            prop_e_pub = e_cmp.propose_boundary_safe(ctx_mid_pub, 5, tok_b, allow_byte_resync=True)
+            self.assertFalse(prop_e_pub.ban_suppressed)
+            self.assertTrue(prop_e_pub.draft_ids)
+
             # Direct multi-tokenizer portability benchmark (Tokenizer A -> Tokenizer B)
             clean_q = [
                 ("bpy.ops.mesh.merge_by_", "distance(threshold=0.0001)"),
@@ -749,9 +779,9 @@ class TestOpenNgramCompilerAndCli(unittest.TestCase):
             # Direct edge-case checks for helper branches (empty encode, duplicate merge, ban helpers, byte resync)
             dup_tok = CMP.DeterministicByteBpeTokenizer("dup", [(b"a", b"b"), (b"a", b"b")])
             self.assertEqual(dup_tok.encode(""), [])
-            self.assertFalse(CMP._proposal_triggers_ban("tail", "", []))
-            self.assertFalse(CMP._proposal_triggers_ban("tail", "abc", [FMT.OpenNgramBan(ban_id="e", utf8="")]))
-            self.assertFalse(CMP._proposal_triggers_ban("banned_earlier_here ", "safe", [FMT.OpenNgramBan(ban_id="b", utf8="banned_earlier")]))
+            self.assertFalse(CMP._combined_proposal_triggers_ban("tail", "", []))
+            self.assertFalse(CMP._combined_proposal_triggers_ban("tail", "tailabc", [FMT.OpenNgramBan(ban_id="e", utf8="")]))
+            self.assertFalse(CMP._combined_proposal_triggers_ban("banned_earlier_here ", "banned_earlier_here safe", [FMT.OpenNgramBan(ban_id="b", utf8="banned_earlier")]))
             self.assertTrue(CMP._token_seq_triggers_ban([1, 2], [3, 4], [[2, 3]]))
             self.assertFalse(CMP._token_seq_triggers_ban([1, 2], [3, 4], [[], [1, 2, 3, 4, 5]]))
 

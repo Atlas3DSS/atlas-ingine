@@ -27,6 +27,12 @@
 #include <utility>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace ingine::open_ngram {
 
 inline constexpr std::array<std::uint8_t, 8> kOng2Magic = {'O', 'N', 'G', '2', '\r', '\n', 0x1Au, '\n'};
@@ -296,7 +302,82 @@ inline std::string sha256_hex(std::string_view s) {
   return sha256_hex(s.data(), s.size());
 }
 
+inline void assert_safe_regular_file(const std::filesystem::path& p, std::string_view label) {
+#if !defined(_WIN32)
+  struct stat st {};
+  if (::lstat(p.c_str(), &st) != 0) {
+    throw std::runtime_error(std::string(label) + ": lstat failed on " + p.string());
+  }
+  if (!S_ISREG(st.st_mode)) {
+    throw std::invalid_argument(std::string(label) + ": non-regular file or symlink rejected: " + p.string());
+  }
+  if (st.st_nlink != 1) {
+    throw std::invalid_argument(std::string(label) + ": hard-linked file (st_nlink != 1) rejected: " + p.string());
+  }
+#else
+  if (!std::filesystem::is_regular_file(p) || std::filesystem::is_symlink(p)) {
+    throw std::invalid_argument(std::string(label) + ": non-regular file or symlink rejected: " + p.string());
+  }
+#endif
+}
+
+inline std::uint32_t get_strict_u32(const nlohmann::json& obj, const char* key) {
+  const auto& v = obj.at(key);
+  if (v.is_boolean() || (!v.is_number_integer() && !v.is_number_unsigned())) {
+    throw std::invalid_argument(std::string("ONG2 metadata field must be a strict integer: ") + key);
+  }
+  if (v.is_number_unsigned()) {
+    const auto u = v.get<std::uint64_t>();
+    if (u > 0xFFFFFFFFULL) {
+      throw std::invalid_argument(std::string("ONG2 metadata integer out of u32 range: ") + key);
+    }
+    return static_cast<std::uint32_t>(u);
+  }
+  const auto s = v.get<std::int64_t>();
+  if (s < 0 || s > 0xFFFFFFFFLL) {
+    throw std::invalid_argument(std::string("ONG2 metadata integer out of u32 range: ") + key);
+  }
+  return static_cast<std::uint32_t>(s);
+}
+
 inline std::string sha256_file_hex(const std::filesystem::path& path) {
+  assert_safe_regular_file(path, "sha256_file_hex");
+#if !defined(_WIN32)
+  const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) {
+    throw std::invalid_argument("sha256_file_hex: refused to open unsafe or missing path: " + path.string());
+  }
+  struct FdGuard {
+    int fd;
+    ~FdGuard() {
+      if (fd >= 0) ::close(fd);
+    }
+  } guard{fd};
+  struct stat st {};
+  if (::fstat(fd, &st) != 0) {
+    throw std::runtime_error("sha256_file_hex: fstat failed on " + path.string());
+  }
+  if (!S_ISREG(st.st_mode)) {
+    throw std::invalid_argument("sha256_file_hex: non-regular file rejected by fstat: " + path.string());
+  }
+  if (st.st_nlink != 1) {
+    throw std::invalid_argument("sha256_file_hex: hard-linked file (st_nlink != 1) rejected: " + path.string());
+  }
+  detail::Sha256 ctx;
+  std::array<char, 65536> buf{};
+  while (true) {
+    const ssize_t got = ::read(fd, buf.data(), buf.size());
+    if (got > 0) {
+      ctx.update(buf.data(), static_cast<std::size_t>(got));
+    } else if (got == 0) {
+      break;
+    } else {
+      throw std::runtime_error("I/O error reading file for SHA-256: " + path.string());
+    }
+  }
+  const auto d = ctx.digest();
+  return bytes_to_hex(d);
+#else
   std::ifstream in(path, std::ios::binary);
   if (!in) throw std::runtime_error("cannot open file for SHA-256: " + path.string());
   detail::Sha256 ctx;
@@ -309,6 +390,7 @@ inline std::string sha256_file_hex(const std::filesystem::path& path) {
   if (!in.eof()) throw std::runtime_error("I/O error reading file for SHA-256: " + path.string());
   const auto d = ctx.digest();
   return bytes_to_hex(d);
+#endif
 }
 
 // Strict UTF-8 validation rejecting overlong encodings, UTF-16 surrogates, >U+10FFFF, and embedded NUL bytes.
@@ -647,8 +729,8 @@ inline OpenNgramPack parse_ong2(std::span<const std::uint8_t> buf) {
   pack.metadata.domain = mj.at("domain").get<std::string>();
   pack.metadata.created_utc = mj.at("created_utc").get<std::string>();
   pack.metadata.license = mj.at("license").get<std::string>();
-  pack.metadata.min_n = mj.at("min_n").get<std::uint32_t>();
-  pack.metadata.max_n = mj.at("max_n").get<std::uint32_t>();
+  pack.metadata.min_n = get_strict_u32(mj, "min_n");
+  pack.metadata.max_n = get_strict_u32(mj, "max_n");
   pack.metadata.bpe_boundary_prefixes = mj.at("bpe_boundary_prefixes").get<std::vector<std::string>>();
   pack.metadata.source_provenance.clear();
   for (const auto& item : mj.at("source_provenance")) {

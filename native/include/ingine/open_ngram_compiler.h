@@ -86,24 +86,9 @@ struct OpenNgramLoadStats {
 
 namespace detail {
 
-// FS-0075 containment: verify regular file (not symlink/FIFO/socket/device) with st_nlink == 1 before open.
+// FS-0075 containment: delegate to shared open_ngram_format.h lstat guard.
 inline void assert_safe_regular_file(const std::filesystem::path& p, std::string_view label) {
-#if !defined(_WIN32)
-  struct stat st {};
-  if (::lstat(p.c_str(), &st) != 0) {
-    throw std::runtime_error(std::string(label) + ": lstat failed on " + p.string());
-  }
-  if (!S_ISREG(st.st_mode)) {
-    throw std::invalid_argument(std::string(label) + ": non-regular file or symlink rejected: " + p.string());
-  }
-  if (st.st_nlink != 1) {
-    throw std::invalid_argument(std::string(label) + ": hard-linked file (st_nlink != 1) rejected: " + p.string());
-  }
-#else
-  if (!std::filesystem::is_regular_file(p) || std::filesystem::is_symlink(p)) {
-    throw std::invalid_argument(std::string(label) + ": non-regular file or symlink rejected: " + p.string());
-  }
-#endif
+  ::ingine::open_ngram::assert_safe_regular_file(p, label);
 }
 
 inline std::vector<std::uint8_t> read_file_bytes_safe(const std::filesystem::path& p, std::string_view label) {
@@ -151,23 +136,23 @@ inline bool contains_exact_span_ban(std::string_view text, const std::vector<Ope
   return false;
 }
 
-// Returns true if appending `proposed` after `tail` completes or enters any continuation-prefix negative ban (C2).
-inline bool proposal_triggers_ban(std::string_view tail, std::string_view proposed,
-                                  const std::vector<OpenNgramBan>& bans) noexcept {
-  if (bans.empty() || proposed.empty()) return false;
-  std::string combined;
-  combined.reserve(tail.size() + proposed.size());
-  combined.append(tail);
-  combined.append(proposed);
+// Returns true if jointly decoded `combined_utf8` introduces or completes any continuation-prefix ban
+// strictly past lcp(tail_utf8, combined_utf8). Joint decoding prevents mid-UTF-8 split bypasses (B1-R2).
+inline bool combined_proposal_triggers_ban(std::string_view tail_utf8, std::string_view combined_utf8,
+                                           const std::vector<OpenNgramBan>& bans) noexcept {
+  if (bans.empty() || combined_utf8.empty()) return false;
+  std::size_t lcp = 0u;
+  const std::size_t lim = std::min(tail_utf8.size(), combined_utf8.size());
+  while (lcp < lim && tail_utf8[lcp] == combined_utf8[lcp]) ++lcp;
   for (const auto& b : bans) {
     if ((b.flags & kBanFlagContinuationPrefix) == 0u || b.utf8.empty()) continue;
-    std::size_t pos = combined.find(b.utf8);
+    std::size_t pos = combined_utf8.find(b.utf8);
     while (pos != std::string::npos) {
       const std::size_t match_end = pos + b.utf8.size();
-      if (match_end > tail.size()) {
+      if (match_end > lcp) {
         return true;
       }
-      pos = combined.find(b.utf8, pos + 1u);
+      pos = combined_utf8.find(b.utf8, pos + 1u);
     }
   }
   return false;
@@ -412,10 +397,14 @@ class CompiledOpenNgram {
       return static_cast<int>(cand_ids.size());
     }
     int safe_k = 0;
+    std::vector<std::int32_t> comb_ids;
+    comb_ids.reserve(tail_ids.size() + cand_ids.size());
     for (std::size_t len = 1u; len <= cand_ids.size(); ++len) {
       const auto sub = cand_ids.subspan(0u, len);
-      const std::string dec = tokenizer.decode(sub);
-      if (detail::proposal_triggers_ban(tail_utf8, dec, pack_.bans) ||
+      comb_ids.assign(tail_ids.begin(), tail_ids.end());
+      comb_ids.insert(comb_ids.end(), sub.begin(), sub.end());
+      const std::string comb_utf8 = detail::strip_leading_invalid_utf8(tokenizer.decode(comb_ids));
+      if (detail::combined_proposal_triggers_ban(tail_utf8, comb_utf8, pack_.bans) ||
           detail::token_seq_triggers_ban(tail_ids, sub, blob_.ban_token_seqs)) {
         suppressed_any = true;
         break;
