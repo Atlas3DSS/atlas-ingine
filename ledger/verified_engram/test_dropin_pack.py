@@ -397,6 +397,24 @@ class TestDropinPackPython(unittest.TestCase):
             self.assertTrue(mat2["chain_verified"])
             self.assertEqual(mat2["inserted"], 1)
 
+            # Deterministic descriptor-walk OSError coverage (non-root EACCES on openat & fstatat)
+            perm_root = ext / "perm_walk_pack"
+            no_open_dir = perm_root / "no_open_dir"
+            no_exec_dir = perm_root / "no_exec_dir"
+            no_open_dir.mkdir(parents=True)
+            no_exec_dir.mkdir(parents=True)
+            (no_exec_dir / "hidden.txt").write_text("cannot stat without +x\n", encoding="utf-8")
+            (perm_root / "good.md").write_text("# Good\nClean text.\n", encoding="utf-8")
+            os.chmod(no_open_dir, 0o000)
+            os.chmod(no_exec_dir, 0o400)
+            try:
+                _, voi_perm = dp.build_ong_pack_from_dir(perm_root)
+                self.assertEqual(voi_perm.green, 1)
+                self.assertGreaterEqual(voi_perm.red_reasons["special_file"], 2)
+            finally:
+                os.chmod(no_open_dir, 0o700)
+                os.chmod(no_exec_dir, 0o700)
+
     def test_r2_toctou_dir_swap_zero_escapes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ong5_py_race_") as base_str:
             base = Path(base_str)

@@ -838,10 +838,8 @@ def build_ong_pack_from_dir(
                 try:
                     child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
                 except OSError as exc:
-                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                        _record(voi, cfg, rel, "red", "symlink", 0)
-                    else:
-                        _record(voi, cfg, rel, "red", "special_file", 0)
+                    reason = "symlink" if exc.errno in (errno.ELOOP, errno.ENOTDIR) else "special_file"
+                    _record(voi, cfg, rel, "red", reason, 0)
                     continue
                 try:
                     fst = os.fstat(child_fd)
