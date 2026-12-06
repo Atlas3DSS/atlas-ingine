@@ -153,6 +153,11 @@ void pump(Exchange& x, const std::function<bool()>& gone, const std::function<vo
     }
     if (batch.failure) x.failure = std::move(batch.failure);
     if (x.parser.error() && !x.failure) x.failure = x.parser.error();
+    if (batch.end) {
+      if (const auto lw = x.job->loop_witness(); lw.has_value() && !x.parser.loop_witness().has_value()) {
+        x.parser.set_external_loop_witness(*lw);
+      }
+    }
     if (x.parser.finished() || batch.end) {
       std::vector<text::Delta> d = x.parser.finish();
       deltas.insert(deltas.end(), std::make_move_iterator(d.begin()), std::make_move_iterator(d.end()));
@@ -313,6 +318,64 @@ Json ngram_telemetry_json(const ngram::NGramTelemetry& tel) {
               {"ledger_quarantine_blocks", tel.ledger_quarantine_blocks}};
 }
 
+Json loop_witness_json(const model::LoopWitness& w) {
+  Json out{{"detected", w.detected},
+           {"layer", model::to_string(w.layer)},
+           {"action", model::to_string(w.action_taken)},
+           {"period", w.period},
+           {"start_offset", w.start_offset},
+           {"repeats", w.repeats},
+           {"hash", w.hash_sha256},
+           {"reason", w.reason},
+           {"tokens_saved_estimate", w.tokens_saved_estimate},
+           {"ban_count", w.ban_count}};
+  if (w.next_predicted_token >= 0) out["next_predicted_token"] = w.next_predicted_token;
+  if (!w.tool_name.empty()) out["tool_name"] = w.tool_name;
+  if (!w.finish_reason.empty()) out["finish_reason"] = w.finish_reason;
+  if (w.simhash_hamming >= 0) out["simhash_hamming"] = w.simhash_hamming;
+  return out;
+}
+
+Json policy_layer_json(const model::PolicyLayer& layer) {
+  Json out = Json::object();
+  for (model::PolicyFeature f : model::kAllPolicyFeatures) {
+    const auto v = layer.slot(f);
+    out[model::to_string(f)] = v.has_value() ? Json(model::to_string(*v)) : Json();
+  }
+  return out;
+}
+
+Json policy_resolution_json(const model::PolicyResolution& r) {
+  return Json{{"feature", model::to_string(r.feature)},
+              {"requested_policy", model::to_string(r.requested_policy)},
+              {"requested_short", model::to_short_string(r.requested_policy)},
+              {"effective_mode", r.effective_mode},
+              {"effective_enabled", r.effective_enabled},
+              {"human_override", r.human_override},
+              {"supported", r.supported},
+              {"source", model::to_string(r.source)},
+              {"reason", r.reason}};
+}
+
+void set_policy_headers(httplib::Response& res, const ChatRequest& req, int loop_events) {
+  const auto& lg = req.resolved_policies.get(model::PolicyFeature::LoopGuard);
+  const auto& ng = req.resolved_policies.get(model::PolicyFeature::NgramDraft);
+  res.set_header("X-Ingine-Loop-Guard", lg.effective_mode);
+  res.set_header("X-Ingine-Loop-Guard-Source", model::to_string(lg.source));
+  res.set_header("X-Ingine-Loop-Action", model::to_string(req.sampling.loop_guard.action));
+  res.set_header("X-Ingine-Loop-Events", std::to_string(std::max(0, loop_events)));
+  res.set_header("X-Ingine-Ngram-Policy", ng.effective_mode);
+  res.set_header("X-Ingine-Ngram-Active", ng.effective_enabled ? "true" : "false");
+  res.set_header("X-Ingine-Policy-Override", req.resolved_policies.any_human_override() ? "true" : "false");
+}
+
+void configure_parser_loop_guard(text::StreamParser& parser, const ChatRequest& req) {
+  parser.set_loop_detector(req.sampling.loop_guard);
+  for (const HistoricalToolTurn& h : req.tool_history) {
+    parser.prime_tool_history(h.name, h.arguments_json, h.result_text);
+  }
+}
+
 void set_qsa_widen_headers(httplib::Response& res, const QsaWidenAuditTrace& tr) {
   res.set_header("X-Ingine-Qsa-Widen-Attempts", std::to_string(tr.attempts));
   res.set_header("X-Ingine-Qsa-Widen-Fires", std::to_string(tr.widen_fires));
@@ -394,6 +457,9 @@ Json chunk(const Exchange& x, const std::string& model_id, Json delta, const std
                                        {"finish_reason", finish ? Json(*finish) : Json()}}})}};
   if (x.req.include_usage) c["usage"] = nullptr;
   if (finish && x.req.sampling.persona) c["persona_metadata"] = persona_meta_json(*x.req.sampling.persona);
+  if (finish && x.parser.loop_witness().has_value()) {
+    c["atlas_loop_event"] = loop_witness_json(*x.parser.loop_witness());
+  }
   return c;
 }
 
@@ -430,6 +496,10 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
       supports_embeddings_(generator.supports_embeddings()),
       supports_qsa_widen_(generator.supports_qsa_widen()),
       supports_ple_overlay_(generator.supports_ple_overlay()),
+      supports_kv_rollback_(generator.supports_kv_rollback()),
+      supports_ngram_draft_(generator.supports_ngram_draft()),
+      cli_policy_defaults_(options.cli_policy_defaults),
+      cli_loop_guard_defaults_(options.cli_loop_guard_defaults),
       embedding_dim_(generator.embedding_dim()),
       tap_embedding_dim_(generator.tap_embedding_dim()),
       num_tap_layers_(generator.num_tap_layers()),
@@ -455,6 +525,17 @@ ChatServer::ChatServer(model::Generator& generator, const text::ChatFormat& fmt,
                            ? std::move(options.verified_ledger_bridge)
                            : std::make_shared<VerifiedLedgerBridge>(std::move(options.verified_ledger))) {
   validate_auto_scale_options(auto_scale_);
+  {
+    // Fail-loud validation of CLI policy defaults against backend capabilities at server construction.
+    const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+    const model::ResolvedRuntimePolicies init_pol = model::resolve_all_policies(caps, cli_policy_defaults_);
+    if (init_pol.enabled(model::PolicyFeature::LoopGuard) &&
+        cli_loop_guard_defaults_.action == model::LoopAction::RollbackAndFork &&
+        !init_pol.enabled(model::PolicyFeature::KvFork)) {
+      throw std::invalid_argument(
+          "policy conflict: --loop-action rollback requires kv_fork/rollback capability, which is disabled or unsupported");
+    }
+  }
   if (tandem_.enabled) {
     if (!tandem_.deep_generator || !tandem_.deep_fmt) {
       throw std::invalid_argument("ChatServer: tandem-array mode requires non-null deep_generator and deep_fmt");
@@ -700,7 +781,390 @@ Json ChatServer::live_stats() {
                              {"spec_steps", mtp_st.spec_steps},
                              {"cutoff_bypass_steps", mtp_st.cutoff_bypass_steps}};
   }
+  out["loop_guard"] = loop_guard_stats_json();
+  out["policy"] = policy_snapshot_json();
   return out;
+}
+
+Json ChatServer::loop_guard_stats_json() const {
+  model::LoopGuardAggregateStats st;
+  std::optional<model::LoopWitness> last_w;
+  model::PolicyLayer rt_layer;
+  std::optional<model::LoopAction> rt_action;
+  std::optional<int> rt_max_period;
+  std::optional<bool> rt_strict_5gram;
+  std::optional<bool> rt_simhash;
+  {
+    std::lock_guard<std::mutex> lk(policy_mu_);
+    st = loop_guard_stats_;
+    last_w = last_loop_witness_;
+    rt_layer = runtime_policy_overrides_;
+    rt_action = runtime_loop_action_;
+    rt_max_period = runtime_loop_max_period_;
+    rt_strict_5gram = runtime_loop_strict_5gram_;
+    rt_simhash = runtime_loop_simhash_;
+  }
+  const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+  model::PolicyResolution lg_res;
+  try {
+    lg_res = model::resolve_feature_policy(model::PolicyFeature::LoopGuard, caps, cli_policy_defaults_, rt_layer, {},
+                                           {});
+  } catch (const std::invalid_argument&) {
+    lg_res.effective_enabled = false;
+    lg_res.effective_mode = "auto_idle";
+  }
+  const model::LoopAction eff_action = rt_action.value_or(cli_loop_guard_defaults_.action);
+  const int eff_max_period = rt_max_period.value_or(cli_loop_guard_defaults_.max_period);
+  const bool eff_strict = rt_strict_5gram.value_or(cli_loop_guard_defaults_.strict_5gram);
+  const bool eff_simhash = rt_simhash.value_or(cli_loop_guard_defaults_.enable_latent_simhash);
+  Json out{{"on", lg_res.effective_enabled},
+           {"mode", model::to_string(lg_res.requested_policy)},
+           {"mode_short", model::to_short_string(lg_res.requested_policy)},
+           {"effective_mode", lg_res.effective_mode},
+           {"source", model::to_string(lg_res.source)},
+           {"human_override", lg_res.human_override},
+           {"action", model::to_string(eff_action)},
+           {"max_period", eff_max_period},
+           {"strict_5gram", eff_strict},
+           {"enable_latent_simhash", eff_simhash},
+           {"requests_monitored", st.requests_monitored},
+           {"tokens_checked", st.tokens_checked},
+           {"detected", st.layer1_hits + st.layer2_hits},
+           {"layer1_hits", st.layer1_hits},
+           {"layer2_hits", st.layer2_hits},
+           {"layer3_alerts", st.layer3_alerts},
+           {"penalised", st.bans_applied},
+           {"bans_applied", st.bans_applied},
+           {"rollbacks_applied", st.rollbacks_applied},
+           {"stopped", st.stops_triggered},
+           {"escalations_triggered", st.escalations_triggered},
+           {"tool_repeats", st.layer2_hits},
+           {"tool_blocked", st.layer2_hits},
+           {"tokens_saved_estimate", st.tokens_saved_estimate}};
+  if (last_w.has_value()) out["last_witness"] = loop_witness_json(*last_w);
+  return out;
+}
+
+Json ChatServer::policy_snapshot_json() const {
+  model::PolicyLayer rt_layer;
+  std::optional<model::LoopAction> rt_action;
+  std::optional<int> rt_max_period;
+  std::optional<bool> rt_strict_5gram;
+  std::optional<bool> rt_simhash;
+  {
+    std::lock_guard<std::mutex> lk(policy_mu_);
+    rt_layer = runtime_policy_overrides_;
+    rt_action = runtime_loop_action_;
+    rt_max_period = runtime_loop_max_period_;
+    rt_strict_5gram = runtime_loop_strict_5gram_;
+    rt_simhash = runtime_loop_simhash_;
+  }
+  const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+  const model::ResolvedRuntimePolicies resolved =
+      model::resolve_all_policies(caps, cli_policy_defaults_, rt_layer, {}, {});
+  Json eff = Json::object();
+  for (model::PolicyFeature f : model::kAllPolicyFeatures) {
+    eff[model::to_string(f)] = policy_resolution_json(resolved.get(f));
+  }
+  const model::LoopAction eff_action = rt_action.value_or(cli_loop_guard_defaults_.action);
+  const int eff_max_period = rt_max_period.value_or(cli_loop_guard_defaults_.max_period);
+  const bool eff_strict = rt_strict_5gram.value_or(cli_loop_guard_defaults_.strict_5gram);
+  const bool eff_simhash = rt_simhash.value_or(cli_loop_guard_defaults_.enable_latent_simhash);
+  return Json{
+      {"model", model_id_},
+      {"model_family", model_family_},
+      {"capabilities",
+       {{"ngram_draft", caps.supports_ngram_draft},
+        {"verified_ledger", caps.supports_verified_ledger},
+        {"ple_overlay", caps.supports_ple_overlay},
+        {"ple_overlay_loaded", caps.ple_overlay_loaded},
+        {"loop_guard", caps.supports_loop_guard},
+        {"kv_fork", caps.supports_kv_fork}}},
+      {"cli_defaults", policy_layer_json(cli_policy_defaults_)},
+      {"runtime_overrides", policy_layer_json(rt_layer)},
+      {"effective", std::move(eff)},
+      {"loop_guard_config",
+       {{"mode", model::to_string(resolved.get(model::PolicyFeature::LoopGuard).requested_policy)},
+        {"effective_mode", resolved.get(model::PolicyFeature::LoopGuard).effective_mode},
+        {"action", model::to_string(eff_action)},
+        {"max_period", eff_max_period},
+        {"strict_5gram", eff_strict},
+        {"enable_latent_simhash", eff_simhash},
+        {"backend_supports_rollback", supports_kv_rollback_}}},
+  };
+}
+
+void ChatServer::handle_get_policy(const httplib::Request& /*req*/, httplib::Response& res) {
+  Json out = policy_snapshot_json();
+  out["loop_guard_stats"] = loop_guard_stats_json();
+  send_json(res, 200, out);
+}
+
+void ChatServer::handle_post_policy(const httplib::Request& req, httplib::Response& res) {
+  if (req.has_header("Origin")) {
+    send_error(res, 403, "cross-origin requests are forbidden for /v1/policy");
+    return;
+  }
+  Json body;
+  try {
+    body = Json::parse(req.body);
+  } catch (const Json::parse_error& e) {
+    send_error(res, 400, std::string("invalid JSON body: ") + e.what());
+    return;
+  }
+  if (!body.is_object()) {
+    send_error(res, 400, "request body must be a JSON object");
+    return;
+  }
+  try {
+    {
+      std::lock_guard<std::mutex> lk(policy_mu_);
+      model::PolicyLayer cand_layer = runtime_policy_overrides_;
+      std::optional<model::LoopAction> cand_action = runtime_loop_action_;
+      std::optional<int> cand_max_period = runtime_loop_max_period_;
+      std::optional<bool> cand_strict = runtime_loop_strict_5gram_;
+      std::optional<bool> cand_simhash = runtime_loop_simhash_;
+
+      if (const auto rit = body.find("reset"); rit != body.end() && !rit->is_null()) {
+        if (!rit->is_boolean()) throw BadRequest("'reset' must be a boolean", "reset");
+        if (rit->get<bool>()) {
+          cand_layer.clear();
+          cand_action.reset();
+          cand_max_period.reset();
+          cand_strict.reset();
+          cand_simhash.reset();
+        }
+      }
+
+      auto apply_feature_map = [&](const Json& obj) {
+        for (const auto& [k, v] : obj.items()) {
+          if (k == "reset" || k == "features" || k == "overrides" || k == "loop_action" || k == "loop_max_period" ||
+              k == "loop_strict_5gram" || k == "loop_enable_latent_simhash") {
+            continue;
+          }
+          const model::PolicyFeature f = model::parse_policy_feature(k);
+          if (v.is_null()) {
+            cand_layer.slot(f).reset();
+          } else if (v.is_boolean()) {
+            cand_layer.slot(f) = v.get<bool>() ? model::PolicyMode::ForceOn : model::PolicyMode::ForceOff;
+          } else if (v.is_string()) {
+            cand_layer.slot(f) = model::parse_policy_mode(v.get_ref<const std::string&>());
+          } else {
+            throw BadRequest(
+                "policy value for '" + k + "' must be 'auto', 'on'/'force_on', 'off'/'force_off', boolean, or null",
+                k);
+          }
+        }
+      };
+
+      apply_feature_map(body);
+      for (const char* nested_key : {"features", "overrides"}) {
+        if (const auto it = body.find(nested_key); it != body.end() && !it->is_null()) {
+          if (!it->is_object()) throw BadRequest(std::string("'") + nested_key + "' must be a JSON object", nested_key);
+          apply_feature_map(*it);
+        }
+      }
+
+      if (const auto it = body.find("loop_action"); it != body.end()) {
+        if (it->is_null()) {
+          cand_action.reset();
+        } else if (it->is_string()) {
+          cand_action = model::parse_loop_action(it->get_ref<const std::string&>());
+        } else {
+          throw BadRequest("'loop_action' must be a string or null", "loop_action");
+        }
+      }
+      if (const auto it = body.find("loop_max_period"); it != body.end()) {
+        if (it->is_null()) {
+          cand_max_period.reset();
+        } else if (!it->is_boolean() && it->is_number_integer()) {
+          const int mp = it->get<int>();
+          if (mp < 1 || mp > 2048) throw BadRequest("'loop_max_period' must be in [1, 2048]", "loop_max_period");
+          cand_max_period = mp;
+        } else {
+          throw BadRequest("'loop_max_period' must be an integer in [1, 2048] or null", "loop_max_period");
+        }
+      }
+      if (const auto it = body.find("loop_strict_5gram"); it != body.end()) {
+        if (it->is_null()) cand_strict.reset();
+        else if (it->is_boolean()) cand_strict = it->get<bool>();
+        else throw BadRequest("'loop_strict_5gram' must be a boolean or null", "loop_strict_5gram");
+      }
+      if (const auto it = body.find("loop_enable_latent_simhash"); it != body.end()) {
+        if (it->is_null()) cand_simhash.reset();
+        else if (it->is_boolean()) cand_simhash = it->get<bool>();
+        else throw BadRequest("'loop_enable_latent_simhash' must be a boolean or null", "loop_enable_latent_simhash");
+      }
+
+      // Fail-loud validation BEFORE committing runtime overrides (zero silent fallback), held under single lock.
+      const model::PolicyCapabilities caps = generator_.policy_capabilities(/*verifiable_request=*/false);
+      const model::ResolvedRuntimePolicies resolved =
+          model::resolve_all_policies(caps, cli_policy_defaults_, cand_layer, {}, {});
+      const model::LoopAction eff_action = cand_action.value_or(cli_loop_guard_defaults_.action);
+      if (resolved.enabled(model::PolicyFeature::LoopGuard) && eff_action == model::LoopAction::RollbackAndFork &&
+          !resolved.enabled(model::PolicyFeature::KvFork)) {
+        throw BadRequest(
+            "policy force_on rejected for 'loop_action=rollback': backend lacks kv_fork/rollback capability or kv_fork is forced off",
+            "loop_action", 400);
+      }
+
+      runtime_policy_overrides_ = cand_layer;
+      runtime_loop_action_ = cand_action;
+      runtime_loop_max_period_ = cand_max_period;
+      runtime_loop_strict_5gram_ = cand_strict;
+      runtime_loop_simhash_ = cand_simhash;
+    }
+    Json out = policy_snapshot_json();
+    out["loop_guard_stats"] = loop_guard_stats_json();
+    send_json(res, 200, out);
+  } catch (const BadRequest& e) {
+    send_error(res, e.status, e.what(), e.param);
+  } catch (const std::invalid_argument& e) {
+    send_error(res, 400, e.what());
+  }
+}
+
+void ChatServer::resolve_request_policies(const httplib::Request& req, ChatRequest& request) {
+  model::PolicyLayer hdr_layer;
+  std::optional<model::LoopAction> hdr_action;
+  std::optional<int> hdr_max_period;
+  std::optional<bool> hdr_strict;
+
+  auto parse_hdr_mode = [&](const char* hdr_name, model::PolicyFeature f) {
+    if (!req.has_header(hdr_name)) return;
+    const std::string val = req.get_header_value(hdr_name);
+    if (val.empty()) return;
+    try {
+      hdr_layer.slot(f) = model::parse_policy_mode(val);
+    } catch (const std::invalid_argument& e) {
+      throw BadRequest(std::string(hdr_name) + ": " + e.what(), hdr_name);
+    }
+  };
+  parse_hdr_mode("X-Ingine-Ngram-Policy", model::PolicyFeature::NgramDraft);
+  parse_hdr_mode("X-Ingine-Ngram-Draft", model::PolicyFeature::NgramDraft);
+  parse_hdr_mode("X-Ingine-Verified-Ledger", model::PolicyFeature::VerifiedLedger);
+  parse_hdr_mode("X-Ingine-Ple-Overlay", model::PolicyFeature::PleOverlay);
+  parse_hdr_mode("X-Ingine-Loop-Guard", model::PolicyFeature::LoopGuard);
+  parse_hdr_mode("X-Ingine-Kv-Fork", model::PolicyFeature::KvFork);
+
+  if (req.has_header("X-Ingine-Loop-Action")) {
+    const std::string val = req.get_header_value("X-Ingine-Loop-Action");
+    if (!val.empty()) {
+      try {
+        hdr_action = model::parse_loop_action(val);
+      } catch (const std::invalid_argument& e) {
+        throw BadRequest(std::string("X-Ingine-Loop-Action: ") + e.what(), "X-Ingine-Loop-Action");
+      }
+    }
+  }
+  if (req.has_header("X-Ingine-Loop-Max-Period")) {
+    const std::string val = req.get_header_value("X-Ingine-Loop-Max-Period");
+    if (!val.empty()) {
+      try {
+        std::size_t idx = 0;
+        const int mp = std::stoi(val, &idx);
+        if (idx != val.size() || mp < 1 || mp > 2048) {
+          throw BadRequest("X-Ingine-Loop-Max-Period must be an integer in [1, 2048]", "X-Ingine-Loop-Max-Period");
+        }
+        hdr_max_period = mp;
+      } catch (const BadRequest&) {
+        throw;
+      } catch (const std::exception&) {
+        throw BadRequest("X-Ingine-Loop-Max-Period must be an integer in [1, 2048]", "X-Ingine-Loop-Max-Period");
+      }
+    }
+  }
+  if (req.has_header("X-Ingine-Loop-Strict-5Gram")) {
+    const std::string val = req.get_header_value("X-Ingine-Loop-Strict-5Gram");
+    if (val == "1" || val == "true" || val == "on") hdr_strict = true;
+    else if (val == "0" || val == "false" || val == "off") hdr_strict = false;
+    else if (!val.empty()) {
+      throw BadRequest("X-Ingine-Loop-Strict-5Gram must be boolean (true/false/1/0)", "X-Ingine-Loop-Strict-5Gram");
+    }
+  }
+
+  model::PolicyLayer rt_layer;
+  std::optional<model::LoopAction> rt_action;
+  std::optional<int> rt_max_period;
+  std::optional<bool> rt_strict;
+  std::optional<bool> rt_simhash;
+  {
+    std::lock_guard<std::mutex> lk(policy_mu_);
+    rt_layer = runtime_policy_overrides_;
+    rt_action = runtime_loop_action_;
+    rt_max_period = runtime_loop_max_period_;
+    rt_strict = runtime_loop_strict_5gram_;
+    rt_simhash = runtime_loop_simhash_;
+  }
+
+  const bool verifiable = request.qsa_widen.has_value() && request.qsa_widen->verifiable;
+  const model::PolicyCapabilities caps = generator_.policy_capabilities(verifiable);
+  model::ResolvedRuntimePolicies resolved;
+  try {
+    resolved = model::resolve_all_policies(caps, cli_policy_defaults_, rt_layer, hdr_layer, request.policy_overrides);
+  } catch (const std::invalid_argument& e) {
+    throw BadRequest(e.what(), "policy", 400);
+  }
+
+  // Strict precedence for loop-guard sub-options: request body > header > /v1/policy > CLI default.
+  const model::LoopAction eff_action = request.loop_action_override.value_or(
+      hdr_action.value_or(rt_action.value_or(cli_loop_guard_defaults_.action)));
+  const int eff_max_period = request.loop_max_period_override.value_or(
+      hdr_max_period.value_or(rt_max_period.value_or(cli_loop_guard_defaults_.max_period)));
+  const bool eff_strict = request.loop_strict_5gram_override.value_or(
+      hdr_strict.value_or(rt_strict.value_or(cli_loop_guard_defaults_.strict_5gram)));
+  const bool eff_simhash = request.loop_simhash_override.value_or(
+      rt_simhash.value_or(cli_loop_guard_defaults_.enable_latent_simhash));
+
+  const auto& lg_res = resolved.get(model::PolicyFeature::LoopGuard);
+  const auto& kv_res = resolved.get(model::PolicyFeature::KvFork);
+  if (lg_res.effective_enabled && eff_action == model::LoopAction::RollbackAndFork && !kv_res.effective_enabled) {
+    throw BadRequest(
+        "loop_action 'rollback' rejected: backend lacks kv_fork/rollback capability or kv_fork is forced off",
+        "loop_action", 400);
+  }
+
+  model::LoopDetectorConfig lcfg = cli_loop_guard_defaults_;
+  lcfg.mode = lg_res.effective_enabled ? lg_res.requested_policy : model::PolicyMode::ForceOff;
+  lcfg.action = eff_action;
+  lcfg.max_period = eff_max_period;
+  lcfg.strict_5gram = eff_strict;
+  lcfg.enable_latent_simhash = eff_simhash;
+  lcfg.backend_supports_rollback = kv_res.effective_enabled && supports_kv_rollback_;
+
+  request.sampling.loop_guard = lcfg;
+  request.sampling.disable_ngram_draft = !resolved.enabled(model::PolicyFeature::NgramDraft);
+  request.sampling.disable_ple_overlay = !resolved.enabled(model::PolicyFeature::PleOverlay);
+  request.sampling.disable_verified_ledger = !resolved.enabled(model::PolicyFeature::VerifiedLedger);
+  request.resolved_policies = resolved;
+
+  // ForceOff on verified_ledger guarantees bit-exact bypass (disables qsa_widen on this turn).
+  if (resolved.get(model::PolicyFeature::VerifiedLedger).requested_policy == model::PolicyMode::ForceOff) {
+    request.qsa_widen.reset();
+  }
+}
+
+void ChatServer::record_loop_stats(const model::LoopDetectorConfig& cfg, int tokens_generated,
+                                   const std::optional<model::LoopWitness>& witness, int job_events, int job_bans,
+                                   int job_rollbacks, int tool_hits) {
+  std::lock_guard<std::mutex> lk(policy_mu_);
+  if (cfg.enabled()) {
+    ++loop_guard_stats_.requests_monitored;
+    loop_guard_stats_.tokens_checked += static_cast<std::uint64_t>(std::max(0, tokens_generated));
+  }
+  if (job_events > 0) loop_guard_stats_.layer1_hits += static_cast<std::uint64_t>(job_events);
+  if (tool_hits > 0) loop_guard_stats_.layer2_hits += static_cast<std::uint64_t>(tool_hits);
+  if (job_bans > 0) loop_guard_stats_.bans_applied += static_cast<std::uint64_t>(job_bans);
+  if (job_rollbacks > 0) loop_guard_stats_.rollbacks_applied += static_cast<std::uint64_t>(job_rollbacks);
+  if (witness.has_value()) {
+    last_loop_witness_ = *witness;
+    if (witness->layer == model::LoopLayer::LatentSimHash) ++loop_guard_stats_.layer3_alerts;
+    if (witness->action_taken == model::LoopAction::StopClean) ++loop_guard_stats_.stops_triggered;
+    if (witness->action_taken == model::LoopAction::EscalateSnark) ++loop_guard_stats_.escalations_triggered;
+    if (witness->tokens_saved_estimate > 0) {
+      loop_guard_stats_.tokens_saved_estimate += static_cast<std::uint64_t>(witness->tokens_saved_estimate);
+    }
+  }
 }
 
 void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res) {
@@ -818,9 +1282,13 @@ void ChatServer::handle_get(const httplib::Request& req, httplib::Response& res)
                                   {"spec_steps", mtp_st.spec_steps},
                                   {"cutoff_bypass_steps", mtp_st.cutoff_bypass_steps}};
     }
+    health["loop_guard"] = loop_guard_stats_json();
+    health["policy"] = policy_snapshot_json();
     send_json(res, 200, health);
   } else if (path == "/stats") {
     send_json(res, 200, live_stats());
+  } else if (path == "/v1/policy") {
+    handle_get_policy(req, res);
   } else if (path == "/v1/models") {
     res.set_header("X-Ingine-Kv-Mode", server_kv_mode_);
     res.set_header("X-Ingine-Kv-Cache-Mode", model::to_string(kv_cache_mode_));
@@ -917,8 +1385,9 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   const bool is_ple_overlay = (path == "/v1/ple-overlay" || path == "/v1/ngram-overlay");
   const bool is_ledger_query = (path == "/v1/ledger/query");
   const bool is_ledger_sync = (path == "/v1/ledger/sync");
+  const bool is_policy = (path == "/v1/policy");
   if (!is_openai && !is_embeddings && !is_anthropic && !is_anthropic_count && !is_ple_overlay &&
-      !is_ledger_query && !is_ledger_sync) {
+      !is_ledger_query && !is_ledger_sync && !is_policy) {
     send_error(res, 404, "no route for POST " + path);
     return;
   }
@@ -929,6 +1398,10 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
   if (!req.has_header("Content-Length")) {
     res.set_header("Connection", "close");
     fail_post(411, "Content-Length required");
+    return;
+  }
+  if (is_policy) {
+    handle_post_policy(req, res);
     return;
   }
   if (is_ledger_sync) {
@@ -1396,6 +1869,7 @@ void ChatServer::handle_post(const httplib::Request& req, httplib::Response& res
         throw BadRequest("qsa_widen requires stream=false so unverified candidate tokens are never streamed", "stream");
       }
     }
+    resolve_request_policies(req, request);
     if (personas_) {
       try {
         request.sampling.persona = personas_->resolve(request.persona_name);
@@ -1466,6 +1940,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
     return;
   }
   text::StreamParser parser = fmt_.parser(request.prefill_ids, request.stop, {}, request.forbid_thinking);
+  configure_parser_loop_guard(parser, request);
   auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), std::move(request));
   live_begin(x->job->id, int(x->job->prompt_ids.size()), x->req.max_new_tokens);
 
@@ -1486,6 +1961,9 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       return;
     }
     x->prefill_stats = x->job->wait_final_stats();
+    record_loop_stats(x->req.sampling.loop_guard, x->parser.num_tokens(), x->parser.loop_witness(),
+                      x->job->loop_events(), x->job->loop_bans_applied(), x->job->loop_rollbacks_applied(),
+                      x->parser.tool_loop_hits());
     log_done(*x, kv_cache_mode_);
     if (x->failure) {
       send_error(res, 500, *x->failure);
@@ -1525,6 +2003,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
               {"usage", usage(*x)}};
     if (!kv_adm.warning.empty()) resp["kv_warning"] = kv_adm.warning;
     if (x->req.sampling.persona) resp["persona_metadata"] = persona_meta_json(*x->req.sampling.persona);
+    if (result.loop_witness.has_value()) resp["atlas_loop_event"] = loop_witness_json(*result.loop_witness);
     if (const auto wtr = x->job->qsa_widen_trace(); wtr.has_value()) {
       resp["qsa_widen_trace"] = qsa_widen_trace_json(*wtr);
       set_qsa_widen_headers(res, *wtr);
@@ -1547,6 +2026,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
       res.set_header("X-Ingine-Ngram-Draft-Accepted", std::to_string(x->prefill_stats->ngram_draft.accepted_tokens));
     }
     set_recall_headers(res, x->req.recall_outcome);
+    set_policy_headers(res, x->req, x->job->loop_events() + x->parser.tool_loop_hits());
     send_json(res, 200, resp);
     return;
   }
@@ -1561,6 +2041,7 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
   res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
   res.set_header("X-Ingine-Ngram-Draft", model::to_string(eff_nd_stream));
   set_recall_headers(res, state->x->req.recall_outcome);
+  set_policy_headers(res, state->x->req, 0);
   res.set_chunked_content_provider(
       "text/event-stream",
       [this, state](size_t, httplib::DataSink& sink) -> bool {
@@ -1591,6 +2072,9 @@ void ChatServer::complete(const httplib::Request& req, httplib::Response& res, C
           return false;
         }
         x.prefill_stats = x.job->wait_final_stats();
+        record_loop_stats(x.req.sampling.loop_guard, x.parser.num_tokens(), x.parser.loop_witness(),
+                          x.job->loop_events(), x.job->loop_bans_applied(), x.job->loop_rollbacks_applied(),
+                          x.parser.tool_loop_hits());
         log_done(x, kv_cache_mode_);
         try {
           if (x.failure) {
@@ -2021,6 +2505,7 @@ void ChatServer::complete_tandem(const httplib::Request& req, httplib::Response&
     r.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     r.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
     set_recall_headers(r, tstate->fast_req.recall_outcome);
+    set_policy_headers(r, tstate->fast_req, 0);
   };
 
   if (!stream) {
@@ -2198,6 +2683,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     return;
   }
   text::StreamParser parser = fmt_.parser(request.prefill_ids, request.stop, {}, request.forbid_thinking);
+  configure_parser_loop_guard(parser, request);
   auto x = std::make_shared<Exchange>(std::move(job), std::move(parser), std::move(request));
   const std::string msg_id = "msg_" + x->job->id;
 
@@ -2212,6 +2698,9 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
       return;
     }
     x->prefill_stats = x->job->wait_final_stats();
+    record_loop_stats(x->req.sampling.loop_guard, x->parser.num_tokens(), x->parser.loop_witness(),
+                      x->job->loop_events(), x->job->loop_bans_applied(), x->job->loop_rollbacks_applied(),
+                      x->parser.tool_loop_hits());
     log_done(*x, kv_cache_mode_);
     if (x->failure) {
       send_anthropic_error(res, 500, *x->failure);
@@ -2219,8 +2708,10 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     }
     const int prompt_tokens = int(x->job->prompt_ids.size());
     const int cached = x->prefill_stats ? std::clamp(x->prefill_stats->reused_tokens, 0, prompt_tokens) : 0;
-    Json resp = anthropic_message_response(msg_id, model_id_, x->parser.result(), prompt_tokens,
+    const text::Completion ares = x->parser.result();
+    Json resp = anthropic_message_response(msg_id, model_id_, ares, prompt_tokens,
                                            x->parser.num_tokens(), cached);
+    if (ares.loop_witness.has_value()) resp["atlas_loop_event"] = loop_witness_json(*ares.loop_witness);
     if (const auto wtr = x->job->qsa_widen_trace(); wtr.has_value()) {
       resp["qsa_widen_trace"] = qsa_widen_trace_json(*wtr);
       set_qsa_widen_headers(res, *wtr);
@@ -2231,6 +2722,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
     res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
     res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
     set_recall_headers(res, x->req.recall_outcome);
+    set_policy_headers(res, x->req, x->job->loop_events() + x->parser.tool_loop_hits());
     send_json(res, 200, resp);
     return;
   }
@@ -2243,6 +2735,7 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
   res.set_header("X-Ingine-Loop-Passes", std::to_string(loop_passes_));
   res.set_header("X-Ingine-LoopCD", model::to_string(loopcd_mode_));
   set_recall_headers(res, state->x->req.recall_outcome);
+  set_policy_headers(res, state->x->req, 0);
   res.set_chunked_content_provider(
       "text/event-stream",
       [this, state, msg_id](size_t, httplib::DataSink& sink) -> bool {
@@ -2356,6 +2849,9 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
           return false;
         }
         x.prefill_stats = x.job->wait_final_stats();
+        record_loop_stats(x.req.sampling.loop_guard, x.parser.num_tokens(), x.parser.loop_witness(),
+                          x.job->loop_events(), x.job->loop_bans_applied(), x.job->loop_rollbacks_applied(),
+                          x.parser.tool_loop_hits());
         log_done(x, kv_cache_mode_);
         try {
           close_block();
@@ -2365,17 +2861,19 @@ void ChatServer::complete_anthropic(const httplib::Request& req, httplib::Respon
             const int cached = x.prefill_stats ? std::clamp(x.prefill_stats->reused_tokens, 0, prompt_tokens) : 0;
             const auto& matched_stop = x.parser.stop_sequence();
             const auto stop = anthropic_stop_reason(x.parser.finish_reason(), matched_stop);
-            transport.write(anthropic_sse(
-                "message_delta",
-                Json{{"type", "message_delta"},
-                     {"delta",
-                      {{"stop_reason", stop ? Json(*stop) : Json()},
-                       {"stop_sequence", matched_stop ? Json(*matched_stop) : Json()}}},
-                     {"usage",
-                      {{"input_tokens", prompt_tokens},
-                       {"output_tokens", x.parser.num_tokens()},
-                       {"cache_creation_input_tokens", 0},
-                       {"cache_read_input_tokens", cached}}}}));
+            Json mdelta{{"type", "message_delta"},
+                        {"delta",
+                         {{"stop_reason", stop ? Json(*stop) : Json()},
+                          {"stop_sequence", matched_stop ? Json(*matched_stop) : Json()}}},
+                        {"usage",
+                         {{"input_tokens", prompt_tokens},
+                          {"output_tokens", x.parser.num_tokens()},
+                          {"cache_creation_input_tokens", 0},
+                          {"cache_read_input_tokens", cached}}}};
+            if (x.parser.loop_witness().has_value()) {
+              mdelta["atlas_loop_event"] = loop_witness_json(*x.parser.loop_witness());
+            }
+            transport.write(anthropic_sse("message_delta", mdelta));
             transport.write(anthropic_sse("message_stop", Json{{"type", "message_stop"}}));
           }
         } catch (const ClientDisconnected&) {

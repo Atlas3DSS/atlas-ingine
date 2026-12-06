@@ -76,6 +76,13 @@ class Job {
   // Completed QSA widen-on-fail audit trace (populated when qsa_widen is active).
   std::optional<QsaWidenAuditTrace> qsa_widen_trace() const;
 
+  // Exact loop-detector witness and counters populated by backend decode loops or Scheduler.
+  std::optional<model::LoopWitness> loop_witness() const;
+  int loop_events() const;
+  int loop_bans_applied() const;
+  int loop_rollbacks_applied() const;
+  bool stopped_by_loop() const;
+
   // Waits up to `timeout` for output, then returns everything available (empty on timeout).
   JobBatch take(Clock::duration timeout);
 
@@ -84,6 +91,8 @@ class Job {
   void started();
   void set_prefill_stats(model::GenerateStats stats);
   void set_qsa_widen_trace(QsaWidenAuditTrace trace);
+  void record_loop_telemetry(const model::LoopWitness& witness, int events, int bans, int rollbacks,
+                             bool stopped_by_loop);
   void push(const std::vector<int32_t>& tokens, std::vector<model::TokenLogprob> logprobs = {});
   void fail(std::string message);
   void finish();
@@ -99,6 +108,11 @@ class Job {
   std::optional<Clock::time_point> t_start_;
   std::optional<model::GenerateStats> prefill_stats_;
   std::optional<QsaWidenAuditTrace> qsa_widen_trace_;
+  std::optional<model::LoopWitness> loop_witness_;
+  int loop_events_ = 0;
+  int loop_bans_applied_ = 0;
+  int loop_rollbacks_applied_ = 0;
+  bool stopped_by_loop_ = false;
 };
 
 // One queued embedding batch request (zero-KV, no-lm_head prefill path).

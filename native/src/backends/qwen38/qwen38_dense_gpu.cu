@@ -5070,6 +5070,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     tcfg.host_ram_cap_bytes = impl_->thermal_ram_budget_bytes;
     tcfg.max_query_probe_tokens = std::max(tcfg.max_query_probe_tokens, q_tail);
     tcfg.stop_channel = sampling.stop_channel;
+    tcfg.loop_guard = sampling.loop_guard;
 
     // Scale micro-page / sink / recent-tail cleanly if running in a small synthetic physical window while keeping
     // exact production defaults (64 sinks, 256 micro-page, 4096 tail, 24576/16384 window) at 27B scale.
@@ -5297,6 +5298,24 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
     auto& st = *sess.state_;
     ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(req.prompt.ids);
+    ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
+    ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+    auto check_loop = [&](std::int32_t tok) -> bool {
+      if (!loop_cfg.enabled()) return false;
+      const auto dec = loop_det.push(tok, ingine::model::LoopTokenContext{stop_tracker.in_thinking(), false, false});
+      if (!dec.triggered) return false;
+      ++stats.loop_events;
+      stats.loop_witness = dec.witness;
+      stats.loop_bans_applied = loop_det.bans_applied();
+      stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+      if (dec.should_stop) {
+        stats.stopped_by_loop = true;
+        return true;
+      }
+      return false;
+    };
     const auto td0 = std::chrono::steady_clock::now();
     for (int i = 0; i < thermal_max_new; ++i) {
       const std::int32_t emit = next_tok;
@@ -5304,7 +5323,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
       stats.generated_tokens = i + 1;
       const std::array<std::int32_t, 1> one = {emit};
       const bool cont = on_tokens ? on_tokens(one) : true;
-      const bool stopped = stop_tracker.should_stop(emit, stop_ids);
+      const bool stopped = stop_tracker.should_stop(emit, stop_ids) || check_loop(emit);
       if (i + 1 == thermal_max_new || stopped || !cont) break;
       impl_->decode_single_tok[0] = emit;
       const int phys_pos = st.thermal_active_len;
@@ -5496,13 +5515,31 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
 
   ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(req.prompt.ids);
+  ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_ban = false;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+  auto check_loop = [&](std::int32_t tok) -> bool {
+    if (!loop_cfg.enabled()) return false;
+    const auto dec = loop_det.push(tok, ingine::model::LoopTokenContext{stop_tracker.in_thinking(), false, false});
+    if (!dec.triggered) return false;
+    ++stats.loop_events;
+    stats.loop_witness = dec.witness;
+    stats.loop_bans_applied = loop_det.bans_applied();
+    stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+    if (dec.should_stop) {
+      stats.stopped_by_loop = true;
+      return true;
+    }
+    return false;
+  };
   const auto td0 = std::chrono::steady_clock::now();
-
   ingine::model::NgramDraftConfig nd_cfg = impl_->opts.ngram_draft;
   if (sampling.ngram_draft_policy.has_value()) {
     nd_cfg.policy = *sampling.ngram_draft_policy;
   }
-  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.logit_masker && !on_step_logits &&
+  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.disable_ngram_draft && !sampling.logit_masker &&
+                               !on_step_logits &&
                                impl_->opts.prefill_chunk >= (1 + ingine::model::kNgramDraftMaxGamma);
   ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{});
   if (use_ngram_draft) {
@@ -5612,7 +5649,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
       stats.generated_tokens = step;
       const std::array<std::int32_t, 1> one = {anchor_tok};
       const bool cont = on_tokens ? on_tokens(one) : true;
-      const bool stopped = stop_tracker.should_stop(anchor_tok, stop_ids);
+      const bool stopped = stop_tracker.should_stop(anchor_tok, stop_ids) || check_loop(anchor_tok);
       if (step >= eff_max_new || stopped || !cont) break;
       if (use_ngram_draft) drafter.append(anchor_tok);
       have_anchor = true;
@@ -5750,7 +5787,7 @@ ingine::model::GenerateStats Qwen38DenseBackend::generate_request_on_session(
       if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
       emit_buf[static_cast<std::size_t>(take++)] = tok;
       ++step;
-      if (stop_tracker.should_stop(tok, stop_ids)) {
+      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) {
         stopped = true;
         break;
       }
@@ -7279,6 +7316,10 @@ void Qwen38DenseBackend::rehydrate_and_generate_thermal(Qwen38DenseSession& sess
   stats.nonfinite_decode_steps = 0;
   ingine::model::StopChannelTracker stop_tracker(cfg.stop_channel);
   stop_tracker.prime(query_tokens);
+  ingine::model::LoopDetectorConfig loop_cfg = cfg.loop_guard;
+  loop_cfg.backend_supports_ban = false;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
   for (int step = 0; step < max_new_tokens; ++step) {
     std::int32_t next_tok = 0;
     if (!pick_greedy_checked(logits, next_tok)) {
@@ -7287,7 +7328,9 @@ void Qwen38DenseBackend::rehydrate_and_generate_thermal(Qwen38DenseSession& sess
     }
     ++stats.finite_decode_steps;
     out_tokens.push_back(next_tok);
-    if (stop_tracker.should_stop(next_tok, stop_ids)) break;
+    const bool loop_stop = cfg.loop_guard.enabled() &&
+                           loop_det.push(next_tok, {stop_tracker.in_thinking(), false, false}).should_stop;
+    if (stop_tracker.should_stop(next_tok, stop_ids) || loop_stop) break;
     if (step + 1 == max_new_tokens) break;
 
     impl_->decode_single_tok[0] = next_tok;
@@ -7432,11 +7475,17 @@ ingine::QsaWidenAuditTrace Qwen38DenseBackend::generate_with_qsa_widen(
     generated.reserve(static_cast<std::size_t>(max_new_tokens));
     ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(prompt_ids);
+    ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
+    ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
     for (int i = 0; i < max_new_tokens; ++i) {
       const std::int32_t emit = next_tok;
       if (sampling.logit_masker) sampling.logit_masker->advance(emit);
       generated.push_back(emit);
-      const bool stopped = stop_tracker.should_stop(emit, stop_ids);
+      const bool loop_stop = sampling.loop_guard.enabled() &&
+                             loop_det.push(emit, {stop_tracker.in_thinking(), false, false}).should_stop;
+      const bool stopped = stop_tracker.should_stop(emit, stop_ids) || loop_stop;
       if (i + 1 == max_new_tokens || stopped) break;
       impl_->decode_single_tok[0] = emit;
       const std::array<int, 1> cur_cap = {static_cast<int>(sess.committed_tokens().size())};

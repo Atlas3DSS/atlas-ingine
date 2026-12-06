@@ -298,8 +298,10 @@ void Glm5StreamParser::process_pending(bool eof, std::vector<text::Delta>& out) 
       out.push_back(text::Delta{
           "", "", text::ToolCallDelta{cur_tool_.index, std::nullopt, std::nullopt, "{}"}});
       tool_calls_.push_back(text::ToolCall{cur_tool_.id, cur_tool_.name, "{}"});
+      const int done_idx = cur_tool_.index;
       cur_tool_ = ToolAccum{};
       mode_ = Mode::Outside;
+      if (check_tool_loop(tool_calls_.back(), done_idx)) return;
       continue;
     }
 
@@ -348,8 +350,10 @@ void Glm5StreamParser::process_pending(bool eof, std::vector<text::Delta>& out) 
       out.push_back(text::Delta{
           "", "", text::ToolCallDelta{cur_tool_.index, std::nullopt, std::nullopt, json_args}});
       tool_calls_.push_back(text::ToolCall{cur_tool_.id, cur_tool_.name, json_args});
+      const int done_idx = cur_tool_.index;
       cur_tool_ = ToolAccum{};
       mode_ = Mode::Outside;
+      if (check_tool_loop(tool_calls_.back(), done_idx)) return;
       continue;
     }
   }
@@ -394,8 +398,21 @@ std::vector<text::Delta> Glm5StreamParser::finish() {
   return out;
 }
 
+bool Glm5StreamParser::check_tool_loop(const text::ToolCall& tc, int idx) {
+  const auto dec = tool_loop_det_.observe(tc.name, tc.arguments, static_cast<std::size_t>(std::max(0, idx)));
+  if (!dec.triggered) return false;
+  loop_witness_ = dec.witness;
+  if (dec.should_stop) {
+    finish_reason_ = "tool_loop_detected";
+    pending_.clear();
+    return true;
+  }
+  return false;
+}
+
 text::Completion Glm5StreamParser::result() const {
-  return text::Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_, error_};
+  return text::Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_, error_,
+                          loop_witness_};
 }
 
 std::string_view Glm5ChatFormat::default_template_source() noexcept {

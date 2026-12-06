@@ -430,6 +430,160 @@ Json append_format_instruction(const Json& messages, const std::string& suffix) 
   return out;
 }
 
+model::PolicyMode parse_policy_json_value(const Json& v, const char* param) {
+  if (v.is_boolean()) return v.get<bool>() ? model::PolicyMode::ForceOn : model::PolicyMode::ForceOff;
+  if (v.is_string()) {
+    try {
+      return model::parse_policy_mode(v.get_ref<const std::string&>());
+    } catch (const std::invalid_argument& e) {
+      throw BadRequest(e.what(), param);
+    }
+  }
+  throw BadRequest(std::string("'") + param + "' must be 'auto', 'on'/'force_on', 'off'/'force_off', or boolean",
+                   param);
+}
+
+void parse_request_policy_overrides(const Json& body, ChatRequest& req) {
+  auto apply_policy_obj = [&](const Json& obj, const char* root_param) {
+    if (!obj.is_object()) {
+      throw BadRequest(std::string("'") + root_param + "' must be a JSON object", root_param);
+    }
+    for (const auto& [k, v] : obj.items()) {
+      if (v.is_null()) continue;
+      if (k == "ngram_draft" || k == "verified_ledger" || k == "ple_overlay" || k == "loop_guard" || k == "kv_fork") {
+        const model::PolicyFeature f = model::parse_policy_feature(k);
+        req.policy_overrides.slot(f) = parse_policy_json_value(v, k.c_str());
+      } else if (k == "loop_action") {
+        if (!v.is_string()) throw BadRequest("'loop_action' must be a string", "loop_action");
+        try {
+          req.loop_action_override = model::parse_loop_action(v.get_ref<const std::string&>());
+        } catch (const std::invalid_argument& e) {
+          throw BadRequest(e.what(), "loop_action");
+        }
+      } else if (k == "loop_max_period") {
+        if (v.is_boolean() || !v.is_number_integer()) {
+          throw BadRequest("'loop_max_period' must be an integer in [1, 2048]", "loop_max_period");
+        }
+        const int p = v.get<int>();
+        if (p < 1 || p > 2048) throw BadRequest("'loop_max_period' must be in [1, 2048]", "loop_max_period");
+        req.loop_max_period_override = p;
+      } else if (k == "loop_strict_5gram") {
+        if (!v.is_boolean()) throw BadRequest("'loop_strict_5gram' must be a boolean", "loop_strict_5gram");
+        req.loop_strict_5gram_override = v.get<bool>();
+      } else if (k == "loop_enable_latent_simhash") {
+        if (!v.is_boolean()) {
+          throw BadRequest("'loop_enable_latent_simhash' must be a boolean", "loop_enable_latent_simhash");
+        }
+        req.loop_simhash_override = v.get<bool>();
+      } else {
+        throw BadRequest("unknown policy field '" + k + "'", root_param);
+      }
+    }
+  };
+  if (const Json* p = get(body, "policy")) apply_policy_obj(*p, "policy");
+  if (const Json* p = get(body, "atlas_policy")) apply_policy_obj(*p, "atlas_policy");
+
+  auto apply_loop_guard = [&](const Json& v, const char* param) {
+    if (v.is_string() || v.is_boolean()) {
+      req.policy_overrides.loop_guard = parse_policy_json_value(v, param);
+      return;
+    }
+    if (!v.is_object()) {
+      throw BadRequest(std::string("'") + param + "' must be 'auto'|'on'|'off', boolean, or an object", param);
+    }
+    if (const Json* m = get(v, "mode")) {
+      req.policy_overrides.loop_guard = parse_policy_json_value(*m, param);
+    }
+    if (const Json* a = get(v, "action")) {
+      if (!a->is_string()) throw BadRequest("'loop_guard.action' must be a string", param);
+      try {
+        req.loop_action_override = model::parse_loop_action(a->get_ref<const std::string&>());
+      } catch (const std::invalid_argument& e) {
+        throw BadRequest(e.what(), param);
+      }
+    }
+    if (const Json* mp = get(v, "max_period")) {
+      if (mp->is_boolean() || !mp->is_number_integer()) {
+        throw BadRequest("'loop_guard.max_period' must be an integer in [1, 2048]", param);
+      }
+      const int p = mp->get<int>();
+      if (p < 1 || p > 2048) throw BadRequest("'loop_guard.max_period' must be in [1, 2048]", param);
+      req.loop_max_period_override = p;
+    }
+    if (const Json* s5 = get(v, "strict_5gram")) {
+      if (!s5->is_boolean()) throw BadRequest("'loop_guard.strict_5gram' must be a boolean", param);
+      req.loop_strict_5gram_override = s5->get<bool>();
+    }
+    if (const Json* sh = get(v, "enable_latent_simhash")) {
+      if (!sh->is_boolean()) throw BadRequest("'loop_guard.enable_latent_simhash' must be a boolean", param);
+      req.loop_simhash_override = sh->get<bool>();
+    }
+  };
+  if (const Json* lg = get(body, "loop_guard")) apply_loop_guard(*lg, "loop_guard");
+  if (const Json* lg = get(body, "atlas_loop_guard")) apply_loop_guard(*lg, "atlas_loop_guard");
+
+  if (const Json* ng = get(body, "ngram_draft")) {
+    req.policy_overrides.ngram_draft = parse_policy_json_value(*ng, "ngram_draft");
+  }
+  if (const Json* ng = get(body, "atlas_ngram")) {
+    req.policy_overrides.ngram_draft = parse_policy_json_value(*ng, "atlas_ngram");
+  }
+}
+
+std::vector<HistoricalToolTurn> extract_tool_history(const Json& messages) {
+  std::vector<HistoricalToolTurn> out;
+  if (!messages.is_array()) return out;
+  struct PendingCall {
+    std::string id;
+    std::string name;
+    std::string args;
+  };
+  std::vector<PendingCall> pending;
+  for (const Json& msg : messages) {
+    if (!msg.is_object()) continue;
+    const std::string* role = string_at(msg, "role");
+    if (!role) continue;
+    if (*role == "assistant") {
+      pending.clear();
+      const auto tcit = msg.find("tool_calls");
+      if (tcit == msg.end() || !tcit->is_array()) continue;
+      for (const Json& tc : *tcit) {
+        if (!tc.is_object()) continue;
+        const auto fn = tc.find("function");
+        if (fn == tc.end() || !fn->is_object()) continue;
+        const std::string* name = string_at(*fn, "name");
+        if (!name || name->empty()) continue;
+        std::string args = "{}";
+        if (const auto ait = fn->find("arguments"); ait != fn->end() && !ait->is_null()) {
+          args = ait->is_string() ? ait->get<std::string>() : dump(*ait);
+        }
+        const std::string* id = string_at(tc, "id");
+        pending.push_back(PendingCall{id ? *id : std::string{}, *name, std::move(args)});
+      }
+    } else if (*role == "tool" && !pending.empty()) {
+      const std::string* tcid = string_at(msg, "tool_call_id");
+      std::string res_text;
+      if (const auto cit = msg.find("content"); cit != msg.end() && !cit->is_null()) {
+        res_text = cit->is_string() ? cit->get<std::string>() : dump(*cit);
+      }
+      std::size_t match_idx = 0;
+      if (tcid && !tcid->empty()) {
+        for (std::size_t i = 0; i < pending.size(); ++i) {
+          if (pending[i].id == *tcid) {
+            match_idx = i;
+            break;
+          }
+        }
+      }
+      out.push_back(HistoricalToolTurn{pending[match_idx].name, pending[match_idx].args, std::move(res_text)});
+      pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(match_idx));
+    } else if (*role == "user") {
+      pending.clear();
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 bool truthy(const Json& value) {
@@ -671,6 +825,8 @@ ChatRequest parse_request(const Json& body, const text::ChatFormat& fmt, int max
   req.forbid_thinking = !thinking_enabled;
   req.sampling.stop_channel = fmt.stop_channel_config();
   req.qsa_widen = parse_qsa_widen_request(body);
+  parse_request_policy_overrides(body, req);
+  req.tool_history = extract_tool_history(effective_messages);
   return req;
 }
 

@@ -284,8 +284,62 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
   }
   if (on_prefill) on_prefill(stats);
 
+  if (supports_ngram_draft_ && !sampling.disable_ngram_draft && !sampling.logit_masker) {
+    ngram_draft_calls_.fetch_add(1, std::memory_order_relaxed);
+  }
+  if (supports_ple_overlay_ && ple_overlay_status_.active && !sampling.disable_ple_overlay) {
+    ple_overlay_calls_.fetch_add(1, std::memory_order_relaxed);
+  }
   model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(prompt);
+  model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_ban = true;
+  loop_cfg.backend_supports_rollback = supports_kv_rollback_;
+  model::ExactTokenLoopDetector loop_det(loop_cfg);
+  model::TokenTextClassifier text_cls;
+  std::optional<int32_t> pending_ban;
+  auto pick_escape_token = [&](int32_t banned) -> int32_t {
+    if (loop_ban_escape_token_.has_value() && *loop_ban_escape_token_ != banned) {
+      return *loop_ban_escape_token_;
+    }
+    const int V = int(tokenizer_.vocab_size());
+    for (const char* cand : {".", " ", "!", "?", "ok"}) {
+      const auto enc = tokenizer_.encode(cand, false);
+      if (enc.size() == 1 && enc[0] != banned &&
+          std::find(stop_ids.begin(), stop_ids.end(), enc[0]) == stop_ids.end()) {
+        return enc[0];
+      }
+    }
+    for (int32_t id = 0; id < V; ++id) {
+      if (id != banned && !tokenizer_.is_special(id) &&
+          std::find(stop_ids.begin(), stop_ids.end(), id) == stop_ids.end()) {
+        return id;
+      }
+    }
+    return banned;
+  };
+  auto check_loop = [&](int32_t tok) -> bool {
+    if (!loop_cfg.enabled()) return false;
+    const model::LoopTokenContext ctx =
+        text_cls.classify(tokenizer_.token_bytes(tok), stop_tracker.in_thinking());
+    const model::LoopStepDecision dec = loop_det.push(tok, ctx);
+    if (!dec.triggered) return false;
+    ++stats.loop_events;
+    stats.loop_witness = dec.witness;
+    stats.loop_bans_applied = loop_det.bans_applied();
+    stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+    if (dec.should_rollback) {
+      loop_det.rollback(dec.rollback_to_generated_len);
+    }
+    if (dec.ban_token.has_value()) {
+      pending_ban = dec.ban_token;
+    }
+    if (dec.should_stop) {
+      stats.stopped_by_loop = true;
+      return true;
+    }
+    return false;
+  };
   const size_t limit = size_t(std::max(max_new_tokens, 0));
   bool cancelled = false;
   int yielded = 0;
@@ -422,6 +476,11 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
         }
       }
       if (chosen < 0) break;
+      if (pending_ban.has_value() && chosen == *pending_ban && sampling.forced.empty()) {
+        const int32_t esc = pick_escape_token(*pending_ban);
+        if (bit_ok(esc)) chosen = esc;
+      }
+      pending_ban.reset();
       emit_fake_logprob(static_cast<int>(step), chosen,
                         masked_now ? std::span<const std::uint32_t>(mask) : std::span<const std::uint32_t>{});
       masker.advance(chosen);
@@ -431,7 +490,7 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
         calls_[index].yielded = ++yielded;
       }
       const bool more = on_tokens(std::span<const int32_t>(&chosen, 1));
-      if (stop_tracker.should_stop(chosen, stop_ids)) break;
+      if (stop_tracker.should_stop(chosen, stop_ids) || check_loop(chosen)) break;
       if (!more) {
         cancelled = int(step) + 1 < max_new_tokens;
         break;
@@ -441,14 +500,19 @@ model::GenerateStats FakeGenerator::generate(const model::Prompt& full_prompt, i
     const size_t n_emit = std::min(out.size(), limit);
     for (size_t i = 0; i < n_emit; ++i) {
       if (token_delay_ > 0) std::this_thread::sleep_for(std::chrono::duration<double>(token_delay_));
-      emit_fake_logprob(static_cast<int>(i), out[i], {});
-      if (track_ngram) emitted_all.push_back(out[i]);
+      int32_t tok = out[i];
+      if (pending_ban.has_value() && tok == *pending_ban && sampling.forced.empty()) {
+        tok = pick_escape_token(*pending_ban);
+      }
+      pending_ban.reset();
+      emit_fake_logprob(static_cast<int>(i), tok, {});
+      if (track_ngram) emitted_all.push_back(tok);
       {
         std::lock_guard lock(mutex_);
         calls_[index].yielded = ++yielded;
       }
-      const bool more = on_tokens(std::span<const int32_t>(&out[i], 1));
-      if (stop_tracker.should_stop(out[i], stop_ids)) break;
+      const bool more = on_tokens(std::span<const int32_t>(&tok, 1));
+      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) break;
       if (!more) {
         // Stop ids and max_new_tokens are handled here as well, so a refusal otherwise means cancellation.
         cancelled = int(i) + 1 < max_new_tokens;
@@ -704,6 +768,11 @@ QsaWidenAuditTrace FakeGenerator::generate_with_qsa_widen(
     std::vector<std::int32_t> emitted;
     model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(full_prompt.ids);
+    model::LoopDetectorConfig lcfg = sampling.loop_guard;
+    lcfg.backend_supports_ban = false;
+    lcfg.backend_supports_rollback = false;
+    model::ExactTokenLoopDetector loop_det(lcfg);
+    model::TokenTextClassifier text_cls;
     const int limit = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));
     emitted.reserve(std::size_t(limit));
     for (int i = 0; i < limit; ++i) {
@@ -711,7 +780,12 @@ QsaWidenAuditTrace FakeGenerator::generate_with_qsa_widen(
       const std::int32_t tok =
           sampling.forced.empty() ? raw[std::size_t(i)] : sampling.forced[std::size_t(i)];
       emitted.push_back(tok);
-      if (stop_tracker.should_stop(tok, stop_ids)) break;
+      bool loop_stopped = false;
+      if (lcfg.enabled()) {
+        const auto dec = loop_det.push(tok, text_cls.classify(tokenizer_.token_bytes(tok), stop_tracker.in_thinking()));
+        if (dec.triggered && dec.should_stop) loop_stopped = true;
+      }
+      if (stop_tracker.should_stop(tok, stop_ids) || loop_stopped) break;
     }
     last_tokens = emitted;
     QsaWidenAttemptResult out;

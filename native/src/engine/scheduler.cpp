@@ -97,6 +97,41 @@ void Job::set_qsa_widen_trace(QsaWidenAuditTrace trace) {
   qsa_widen_trace_ = std::move(trace);
 }
 
+std::optional<model::LoopWitness> Job::loop_witness() const {
+  std::lock_guard lock(mutex_);
+  return loop_witness_;
+}
+
+int Job::loop_events() const {
+  std::lock_guard lock(mutex_);
+  return loop_events_;
+}
+
+int Job::loop_bans_applied() const {
+  std::lock_guard lock(mutex_);
+  return loop_bans_applied_;
+}
+
+int Job::loop_rollbacks_applied() const {
+  std::lock_guard lock(mutex_);
+  return loop_rollbacks_applied_;
+}
+
+bool Job::stopped_by_loop() const {
+  std::lock_guard lock(mutex_);
+  return stopped_by_loop_;
+}
+
+void Job::record_loop_telemetry(const model::LoopWitness& witness, int events, int bans, int rollbacks,
+                                bool stopped_by_loop) {
+  std::lock_guard lock(mutex_);
+  loop_witness_ = witness;
+  loop_events_ = std::max(loop_events_, events);
+  loop_bans_applied_ = std::max(loop_bans_applied_, bans);
+  loop_rollbacks_applied_ = std::max(loop_rollbacks_applied_, rollbacks);
+  stopped_by_loop_ = stopped_by_loop_ || stopped_by_loop;
+}
+
 JobBatch Job::take(Clock::duration timeout) {
   std::unique_lock lock(mutex_);
   cv_.wait_for(lock, timeout, [&] { return !tokens_.empty() || failure_ || end_; });
@@ -319,6 +354,8 @@ void Scheduler::loop_batched() {
     int max_new_tokens = 0;
     model::StopChannelTracker stop_tracker{};
     std::shared_ptr<std::deque<model::TokenLogprob>> pending_lps;
+    model::ExactTokenLoopDetector loop_detector{};
+    int loop_events = 0;
   };
   struct PrefillEntry {
     std::shared_ptr<Job> job;
@@ -560,13 +597,29 @@ void Scheduler::loop_batched() {
         model::StopChannelTracker tracker(job->sampling.stop_channel.enabled() ? job->sampling.stop_channel
                                                                              : stop_channel_);
         tracker.prime(job->prompt_ids);
+        model::LoopDetectorConfig lcfg = job->sampling.loop_guard;
+        lcfg.backend_supports_ban = false;
+        lcfg.backend_supports_rollback = false;
+        model::ExactTokenLoopDetector loop_det(lcfg);
+        int slot_loop_events = 0;
+        bool loop_stopped = false;
+        if (lcfg.enabled()) {
+          const auto dec =
+              loop_det.push(first_tok, model::LoopTokenContext{tracker.in_thinking(), false, false});
+          if (dec.triggered) {
+            ++slot_loop_events;
+            loop_stopped = dec.should_stop;
+            job->record_loop_telemetry(dec.witness, slot_loop_events, loop_det.bans_applied(),
+                                       loop_det.rollbacks_applied(), loop_stopped);
+          }
+        }
         job->push({first_tok}, drain_slot_lps(pending_lps, 1));
-        if (tracker.should_stop(first_tok, stop_list_) || admitted_max <= 1 || job->cancelled()) {
+        if (tracker.should_stop(first_tok, stop_list_) || loop_stopped || admitted_max <= 1 || job->cancelled()) {
           job->finish();
           remove_active_job(job);
         } else {
-          live.push_back(
-              SlotEntry{std::move(job), slot, first_tok, 1, admitted_max, tracker, std::move(pending_lps)});
+          live.push_back(SlotEntry{std::move(job), slot, first_tok, 1, admitted_max, tracker, std::move(pending_lps),
+                                   std::move(loop_det), slot_loop_events});
           slot_guard.release();
         }
       } catch (const std::exception& e) {
@@ -625,13 +678,30 @@ void Scheduler::loop_batched() {
                                                   ? done_entry.job->sampling.stop_channel
                                                   : stop_channel_);
             tracker.prime(done_entry.job->prompt_ids);
+            model::LoopDetectorConfig lcfg = done_entry.job->sampling.loop_guard;
+            lcfg.backend_supports_ban = false;
+            lcfg.backend_supports_rollback = false;
+            model::ExactTokenLoopDetector loop_det(lcfg);
+            int slot_loop_events = 0;
+            bool loop_stopped = false;
+            if (lcfg.enabled()) {
+              const auto dec =
+                  loop_det.push(first_tok, model::LoopTokenContext{tracker.in_thinking(), false, false});
+              if (dec.triggered) {
+                ++slot_loop_events;
+                loop_stopped = dec.should_stop;
+                done_entry.job->record_loop_telemetry(dec.witness, slot_loop_events, loop_det.bans_applied(),
+                                                      loop_det.rollbacks_applied(), loop_stopped);
+              }
+            }
             done_entry.job->push({first_tok}, drain_slot_lps(done_entry.pending_lps, 1));
-            if (tracker.should_stop(first_tok, stop_list_) || done_entry.max_new_tokens <= 1 ||
+            if (tracker.should_stop(first_tok, stop_list_) || loop_stopped || done_entry.max_new_tokens <= 1 ||
                 done_entry.job->cancelled()) {
               retire_prefill(done_entry);
             } else {
               live.push_back(SlotEntry{std::move(done_entry.job), done_entry.slot, first_tok, 1,
-                                       done_entry.max_new_tokens, tracker, std::move(done_entry.pending_lps)});
+                                       done_entry.max_new_tokens, tracker, std::move(done_entry.pending_lps),
+                                       std::move(loop_det), slot_loop_events});
               done_entry.slot = -1;
             }
           }
@@ -746,7 +816,19 @@ void Scheduler::loop_batched() {
             const int32_t tok = res.tokens[k];
             emit_buf.push_back(tok);
             ++e.generated;
-            if (e.stop_tracker.should_stop(tok, stop_list_) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
+            bool loop_stopped = false;
+            if (e.loop_detector.config().enabled()) {
+              const auto dec =
+                  e.loop_detector.push(tok, model::LoopTokenContext{e.stop_tracker.in_thinking(), false, false});
+              if (dec.triggered) {
+                ++e.loop_events;
+                loop_stopped = dec.should_stop;
+                e.job->record_loop_telemetry(dec.witness, e.loop_events, e.loop_detector.bans_applied(),
+                                             e.loop_detector.rollbacks_applied(), loop_stopped);
+              }
+            }
+            if (e.stop_tracker.should_stop(tok, stop_list_) || loop_stopped || e.generated >= e.max_new_tokens ||
+                e.job->cancelled()) {
               done = true;
               break;
             }
@@ -767,7 +849,19 @@ void Scheduler::loop_batched() {
           e.job->push({tok}, drain_slot_lps(e.pending_lps, 1));
           e.last_token = tok;
           ++e.generated;
-          if (e.stop_tracker.should_stop(tok, stop_list_) || e.generated >= e.max_new_tokens || e.job->cancelled()) {
+          bool loop_stopped = false;
+          if (e.loop_detector.config().enabled()) {
+            const auto dec =
+                e.loop_detector.push(tok, model::LoopTokenContext{e.stop_tracker.in_thinking(), false, false});
+            if (dec.triggered) {
+              ++e.loop_events;
+              loop_stopped = dec.should_stop;
+              e.job->record_loop_telemetry(dec.witness, e.loop_events, e.loop_detector.bans_applied(),
+                                           e.loop_detector.rollbacks_applied(), loop_stopped);
+            }
+          }
+          if (e.stop_tracker.should_stop(tok, stop_list_) || loop_stopped || e.generated >= e.max_new_tokens ||
+              e.job->cancelled()) {
             retire(e);
           } else {
             kept.push_back(std::move(e));
@@ -791,6 +885,13 @@ void Scheduler::run(Job& job) {
   model::StopChannelTracker stop_tracker(eff_sampling.stop_channel.enabled() ? eff_sampling.stop_channel
                                                                            : stop_channel_);
   stop_tracker.prime(job.prompt_ids);
+  const bool run_scheduler_loop_guard = !generator_.handles_loop_guard_internally() && job.sampling.loop_guard.enabled();
+  model::LoopDetectorConfig sched_lcfg = job.sampling.loop_guard;
+  sched_lcfg.backend_supports_ban = false;
+  sched_lcfg.backend_supports_rollback = false;
+  if (!run_scheduler_loop_guard) sched_lcfg.mode = model::PolicyMode::ForceOff;
+  model::ExactTokenLoopDetector sched_loop_det(sched_lcfg);
+  int sched_loop_events = 0;
   const auto on_tokens = [&](std::span<const int32_t> tokens) -> bool {
     out.clear();
     bool more = true;
@@ -801,7 +902,18 @@ void Scheduler::run(Job& job) {
       }
       out.push_back(tok);
       ++n;
-      if (stop_tracker.should_stop(tok, stop_list_) || n >= job.max_new_tokens || job.cancelled()) {
+      bool loop_stopped = false;
+      if (run_scheduler_loop_guard) {
+        const auto dec =
+            sched_loop_det.push(tok, model::LoopTokenContext{stop_tracker.in_thinking(), false, false});
+        if (dec.triggered) {
+          ++sched_loop_events;
+          loop_stopped = dec.should_stop;
+          job.record_loop_telemetry(dec.witness, sched_loop_events, sched_loop_det.bans_applied(),
+                                    sched_loop_det.rollbacks_applied(), loop_stopped);
+        }
+      }
+      if (stop_tracker.should_stop(tok, stop_list_) || loop_stopped || n >= job.max_new_tokens || job.cancelled()) {
         more = false;
         break;
       }
@@ -835,6 +947,10 @@ void Scheduler::run(Job& job) {
           job.qsa_widen->schedule_override ? &*job.qsa_widen->schedule_override : nullptr,
           &final_tokens, &st);
       job.set_qsa_widen_trace(std::move(trace));
+      if (st.loop_witness.has_value()) {
+        job.record_loop_telemetry(*st.loop_witness, st.loop_events, st.loop_bans_applied, st.loop_rollbacks_applied,
+                                  st.stopped_by_loop);
+      }
       job.set_prefill_stats(st);
       if (!final_tokens.empty()) {
         (void)on_tokens(final_tokens);
@@ -842,6 +958,10 @@ void Scheduler::run(Job& job) {
     } else {
       const auto on_prefill = [&](const model::GenerateStats& pst) { job.set_prefill_stats(pst); };
       st = generator_.generate(prompt, job.max_new_tokens, eff_sampling, stop_list_, on_tokens, on_prefill);
+      if (st.loop_witness.has_value()) {
+        job.record_loop_telemetry(*st.loop_witness, st.loop_events, st.loop_bans_applied, st.loop_rollbacks_applied,
+                                  st.stopped_by_loop);
+      }
       job.set_prefill_stats(st);
     }
     // prefix reuse of the prompt: the path, the tokens reused and recomputed, restored bytes, prefill time

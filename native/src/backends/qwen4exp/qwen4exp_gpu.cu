@@ -1013,6 +1013,7 @@ struct Qwen4ExpGpuBackend::Impl {
 
   // Immutable Room-B live PLE n-gram overlay snapshot (shared PLOVL01 store; never mutates base).
   std::shared_ptr<const ingine::core::PlovlSnapshot> ple_overlay;
+  bool bypass_ple_overlay = false;
   mutable std::mutex ple_overlay_mu;
   std::atomic<std::uint64_t> ple_lookups{0};
   std::atomic<std::uint64_t> ple_overlay_hits{0};
@@ -3242,7 +3243,7 @@ void Qwen4ExpGpuBackend::forward_chunk_step_impl(
 
       const auto ple_t0 = std::chrono::steady_clock::now();
       std::shared_ptr<const ingine::core::PlovlSnapshot> active_overlay;
-      {
+      if (!impl_->bypass_ple_overlay) {
         std::lock_guard<std::mutex> ov_lk(impl_->ple_overlay_mu);
         active_overlay = impl_->ple_overlay;
       }
@@ -5046,6 +5047,10 @@ void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& sess
   stats.nonfinite_decode_steps = 0;
   ingine::model::StopChannelTracker stop_tracker(cfg.stop_channel);
   stop_tracker.prime(query_tokens);
+  ingine::model::LoopDetectorConfig loop_cfg = cfg.loop_guard;
+  loop_cfg.backend_supports_ban = false;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
   for (int step = 0; step < max_new_tokens; ++step) {
     std::int32_t next_tok = 0;
     if (!pick_greedy_checked(logits, next_tok)) {
@@ -5054,7 +5059,9 @@ void Qwen4ExpGpuBackend::rehydrate_and_generate_thermal(Qwen4ExpGpuSession& sess
     }
     ++stats.finite_decode_steps;
     out_tokens.push_back(next_tok);
-    if (stop_tracker.should_stop(next_tok, stop_ids)) break;
+    const bool loop_stop = cfg.loop_guard.enabled() &&
+                           loop_det.push(next_tok, {stop_tracker.in_thinking(), false, false}).should_stop;
+    if (stop_tracker.should_stop(next_tok, stop_ids) || loop_stop) break;
     if (step + 1 == max_new_tokens) break;
 
     const std::int32_t tok_arr[1] = {next_tok};
@@ -5140,6 +5147,19 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
                                                    const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
                                                    const PrefillCallback& on_prefill) {
   std::lock_guard lock(impl_->mu);
+  struct PleOverlayBypassGuard {
+    bool& flag;
+    bool prev;
+    PleOverlayBypassGuard(bool& f, bool bypass) : flag(f), prev(f) { flag = bypass; }
+    ~PleOverlayBypassGuard() { flag = prev; }
+  } ple_bypass_guard(impl_->bypass_ple_overlay, sampling.disable_ple_overlay);
+  bool has_loaded_overlay = false;
+  {
+    std::lock_guard<std::mutex> ov_lk(impl_->ple_overlay_mu);
+    has_loaded_overlay = (impl_->ple_overlay && !impl_->ple_overlay->rows.empty());
+  }
+  const bool effective_use_prefix_cache =
+      req.use_prefix_cache && !(sampling.disable_ple_overlay && has_loaded_overlay);
   GenerateStats stats;
   const auto& ids = req.prompt.ids;
   if (ids.empty()) throw std::invalid_argument("Qwen4ExpGpuBackend::generate_request: empty prompt");
@@ -5505,7 +5525,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
   };
 
   const bool active_matches =
-      req.use_prefix_cache && !st.bypass_prefix_cache && !st.thermal_active &&
+      effective_use_prefix_cache && !st.bypass_prefix_cache && !st.thermal_active &&
       st.identity.cache_namespace == req_id.cache_namespace &&
       st.identity.family_state_fingerprint == req_id.family_state_fingerprint &&
       st.identity.max_ctx == req_id.max_ctx && st.identity.kv_format == req_id.kv_format &&
@@ -5516,7 +5536,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
 
   auto best_v = impl_->vram_park_lru.end();
   auto best_h = impl_->host_park_lru.end();
-  if (req.use_prefix_cache) {
+  if (effective_use_prefix_cache) {
     for (auto it = impl_->vram_park_lru.begin(); it != impl_->vram_park_lru.end(); ++it) {
       if (is_reusable_park(*it) &&
           (best_v == impl_->vram_park_lru.end() || it->committed_tokens.size() > best_v->committed_tokens.size())) {
@@ -5576,15 +5596,15 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     park_active_session(/*is_root_prefix=*/false, /*protected_entry=*/nullptr);
     sess.reset();
     st.identity = req_id;
-    st.bypass_prefix_cache = !req.use_prefix_cache;
-    if (!req.use_prefix_cache) {
+    st.bypass_prefix_cache = !effective_use_prefix_cache;
+    if (!effective_use_prefix_cache) {
       bypass_guard.session = &sess;
     }
   }
 
   const auto tp0 = std::chrono::steady_clock::now();
   std::vector<float> logits;
-  const bool can_park_checkpoints = req.use_prefix_cache && !st.bypass_prefix_cache && !st.thermal_active &&
+  const bool can_park_checkpoints = effective_use_prefix_cache && !st.bypass_prefix_cache && !st.thermal_active &&
                                     (impl_->park_vram_budget > 0 || impl_->park_host_budget > 0);
   const int valid_root =
       can_park_checkpoints ? ingine::model::validate_root_prefix_tokens(ids, {}, req.prompt.root_prefix_tokens) : 0;
@@ -5598,7 +5618,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     if (start == ids.size()) {
       sess.reset();
       st.identity = req_id;
-      st.bypass_prefix_cache = !req.use_prefix_cache;
+      st.bypass_prefix_cache = !effective_use_prefix_cache;
       start = 0;
       stats.reused_tokens = 0;
       stats.reuse = Reuse::None;
@@ -5655,14 +5675,36 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
   std::mt19937_64 rng(sampling.seed.value_or(0x9e3779b97f4a7c15ull));
   ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(ids);
+  ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_ban = true;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+  ingine::model::Sampling step_sampling = sampling;
+  std::optional<std::int32_t> pending_ban;
   const auto td0 = std::chrono::steady_clock::now();
   const int limit = sampling.forced.empty() ? max_new_tokens : std::min(max_new_tokens, int(sampling.forced.size()));
+  auto check_loop = [&](std::int32_t tok) -> bool {
+    if (!loop_cfg.enabled()) return false;
+    const auto dec = loop_det.push(tok, {stop_tracker.in_thinking(), false, false});
+    if (!dec.triggered) return false;
+    ++stats.loop_events;
+    stats.loop_witness = dec.witness;
+    stats.loop_bans_applied = loop_det.bans_applied();
+    stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+    if (dec.ban_token.has_value()) pending_ban = dec.ban_token;
+    if (dec.should_stop) {
+      stats.stopped_by_loop = true;
+      return true;
+    }
+    return false;
+  };
 
   ingine::model::NgramDraftConfig nd_cfg = impl_->opts.ngram_draft;
   if (sampling.ngram_draft_policy.has_value()) {
     nd_cfg.policy = *sampling.ngram_draft_policy;
   }
-  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.logit_masker && !st.thermal_active &&
+  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.disable_ngram_draft && !sampling.logit_masker &&
+                               !st.thermal_active &&
                                impl_->opts.prefill_chunk >= (1 + ingine::model::kNgramDraftMaxGamma);
   ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{});
   if (use_ngram_draft) {
@@ -5722,13 +5764,21 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     if (!have_anchor) {
       const std::int32_t forced_t =
           sampling.forced.empty() ? -1 : sampling.forced[static_cast<std::size_t>(step)];
-      anchor_tok = sample_logits_cpu(logits, sampling, rng, forced_t);
+      if (forced_t < 0 && pending_ban.has_value()) {
+        step_sampling.banned_tokens.push_back(*pending_ban);
+        anchor_tok = sample_logits_cpu(logits, step_sampling, rng, forced_t);
+        step_sampling.banned_tokens.pop_back();
+        pending_ban.reset();
+      } else {
+        anchor_tok = sample_logits_cpu(logits, sampling, rng, forced_t);
+        pending_ban.reset();
+      }
       if (sampling.logit_masker) sampling.logit_masker->advance(anchor_tok);
       ++step;
       stats.generated_tokens = step;
       const std::int32_t emit[1] = {anchor_tok};
       const bool keep_going = on_tokens(std::span<const std::int32_t>(emit, 1));
-      const bool is_stop = stop_tracker.should_stop(anchor_tok, stop_ids);
+      const bool is_stop = stop_tracker.should_stop(anchor_tok, stop_ids) || check_loop(anchor_tok);
       if (!keep_going || is_stop || step >= limit) break;
       if (use_ngram_draft) drafter.append(anchor_tok);
       have_anchor = true;
@@ -5737,7 +5787,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
     const int remaining = limit - step;
     const int ctx_room = impl_->opts.max_ctx - static_cast<int>(st.committed_tokens.size());
     int k = 0;
-    if (use_ngram_draft && remaining >= 2 && ctx_room >= 2) {
+    if (use_ngram_draft && !pending_ban.has_value() && remaining >= 2 && ctx_room >= 2) {
       const int max_k = std::min({remaining - 1, ctx_room - 1, ingine::model::kNgramDraftMaxGamma});
       k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
     }
@@ -5786,7 +5836,7 @@ GenerateStats Qwen4ExpGpuBackend::generate_request(const BackendRequest& req, in
       if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
       emit_buf[static_cast<std::size_t>(take++)] = tok;
       ++step;
-      if (stop_tracker.should_stop(tok, stop_ids)) {
+      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) {
         stopped = true;
         break;
       }
@@ -5926,6 +5976,12 @@ ingine::QsaWidenAuditTrace Qwen4ExpGpuBackend::generate_with_qsa_widen(
       if (stats.enabled) stats.top_k_tokens = saved_top_k;
     }
   } guard{impl_->qsa_top_k_override, prev_override, impl_->qsa_stats, impl_->qsa_stats_mu, impl_->effective_qsa_top_k()};
+  struct PleOverlayBypassGuard {
+    bool& flag;
+    bool prev;
+    PleOverlayBypassGuard(bool& f, bool bypass) : flag(f), prev(f) { flag = bypass; }
+    ~PleOverlayBypassGuard() { flag = prev; }
+  } ple_bypass_guard(impl_->bypass_ple_overlay, sampling.disable_ple_overlay);
 
   const auto t_prefill_0 = std::chrono::steady_clock::now();
   const std::size_t S = prompt_ids.size();
@@ -6060,13 +6116,19 @@ ingine::QsaWidenAuditTrace Qwen4ExpGpuBackend::generate_with_qsa_widen(
     generated.reserve(static_cast<std::size_t>(limit));
     ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(prompt_ids);
+    ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
+    ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
     for (int i = 0; i < limit; ++i) {
       const std::int32_t forced_t =
           sampling.forced.empty() ? -1 : sampling.forced[static_cast<std::size_t>(i)];
       const std::int32_t emit = sample_logits_cpu(logits, sampling, rng, forced_t);
       if (sampling.logit_masker) sampling.logit_masker->advance(emit);
       generated.push_back(emit);
-      const bool stopped = stop_tracker.should_stop(emit, stop_ids);
+      const bool loop_stop = sampling.loop_guard.enabled() &&
+                             loop_det.push(emit, {stop_tracker.in_thinking(), false, false}).should_stop;
+      const bool stopped = stop_tracker.should_stop(emit, stop_ids) || loop_stop;
       if (i + 1 == limit || stopped) break;
       logits = forward_token_logits_gpu(sess, emit, /*compute_logits=*/true);
     }

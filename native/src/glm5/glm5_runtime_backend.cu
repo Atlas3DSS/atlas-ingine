@@ -1220,15 +1220,37 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
   auto is_stop = [&](std::int32_t tok) {
     return stop_tracker.should_stop(tok, stop_ids);
   };
+  ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_ban = true;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+  ingine::model::Sampling step_sampling = sampling;
+  std::optional<std::int32_t> pending_ban;
   std::mt19937_64 rng(sampling.seed.value_or(bcfg_.default_rng_seed));
 
   const auto t_decode0 = std::chrono::steady_clock::now();
+  auto check_loop = [&](std::int32_t tok) -> bool {
+    if (!loop_cfg.enabled()) return false;
+    const auto dec = loop_det.push(tok, {stop_tracker.in_thinking(), false, false});
+    if (!dec.triggered) return false;
+    ++stats.loop_events;
+    stats.loop_witness = dec.witness;
+    stats.loop_bans_applied = loop_det.bans_applied();
+    stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+    if (dec.ban_token.has_value()) pending_ban = dec.ban_token;
+    if (dec.should_stop) {
+      stats.stopped_by_loop = true;
+      return true;
+    }
+    return false;
+  };
 
   ingine::model::NgramDraftConfig nd_cfg = bcfg_.ngram_draft;
   if (sampling.ngram_draft_policy.has_value()) {
     nd_cfg.policy = *sampling.ngram_draft_policy;
   }
-  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.logit_masker && !runner_->slot_thermal_active(0);
+  const bool use_ngram_draft =
+      nd_cfg.enabled() && !sampling.disable_ngram_draft && !sampling.logit_masker && !runner_->slot_thermal_active(0);
   ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{});
   if (use_ngram_draft) {
     drafter.prime(req.prompt.ids);
@@ -1244,7 +1266,15 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     if (!have_anchor) {
       const std::int32_t forced_t =
           sampling.forced.empty() ? -1 : sampling.forced[static_cast<std::size_t>(step)];
-      anchor_tok = sample_next_token(cur_logits, sampling, rng, forced_t);
+      if (forced_t < 0 && pending_ban.has_value()) {
+        step_sampling.banned_tokens.push_back(*pending_ban);
+        anchor_tok = sample_next_token(cur_logits, step_sampling, rng, forced_t);
+        step_sampling.banned_tokens.pop_back();
+        pending_ban.reset();
+      } else {
+        anchor_tok = sample_next_token(cur_logits, sampling, rng, forced_t);
+        pending_ban.reset();
+      }
       if (anchor_tok < 0 || anchor_tok >= cfg_.vocab_size) {
         throw std::out_of_range("Glm5RuntimeBackend: forced token id out of vocab");
       }
@@ -1255,7 +1285,7 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
       stats.generated_tokens = step;
       const std::int32_t emitted[1] = {anchor_tok};
       const bool keep_going = on_tokens ? on_tokens(emitted) : true;
-      if (!keep_going || is_stop(anchor_tok) || step >= eff_max_new ||
+      if (!keep_going || is_stop(anchor_tok) || check_loop(anchor_tok) || step >= eff_max_new ||
           static_cast<int>(runner_->committed_tokens().size()) >= bcfg_.max_ctx) {
         break;
       }
@@ -1266,7 +1296,7 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
     const int remaining = eff_max_new - step;
     const int ctx_room = bcfg_.max_ctx - static_cast<int>(runner_->committed_tokens().size());
     int k = 0;
-    if (use_ngram_draft && remaining >= 2 && ctx_room >= 2) {
+    if (use_ngram_draft && !pending_ban.has_value() && remaining >= 2 && ctx_room >= 2) {
       const int max_k = std::min({remaining - 1, ctx_room - 1, ingine::model::kNgramDraftMaxGamma});
       k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
     }
@@ -1315,7 +1345,7 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
       if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<std::size_t>(j)]);
       emit_buf[static_cast<std::size_t>(take++)] = tok;
       ++step;
-      if (is_stop(tok)) {
+      if (is_stop(tok) || check_loop(tok)) {
         stopped = true;
         break;
       }

@@ -3693,15 +3693,38 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
 
   ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
   stop_tracker.prime(req.prompt.ids);
+  ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_ban = true;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+  ingine::model::Sampling step_sampling = sampling;
+  std::optional<std::int32_t> pending_ban;
 
   const auto dec_t0 = std::chrono::steady_clock::now();
   if (on_prefill) on_prefill(stats);
+
+  auto check_loop = [&](int32_t tok) -> bool {
+    if (!loop_cfg.enabled()) return false;
+    const auto dec = loop_det.push(tok, {stop_tracker.in_thinking(), false, false});
+    if (!dec.triggered) return false;
+    ++stats.loop_events;
+    stats.loop_witness = dec.witness;
+    stats.loop_bans_applied = loop_det.bans_applied();
+    stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+    if (dec.ban_token.has_value()) pending_ban = dec.ban_token;
+    if (dec.should_stop) {
+      stats.stopped_by_loop = true;
+      return true;
+    }
+    return false;
+  };
 
   ingine::model::NgramDraftConfig nd_cfg = options_.ngram_draft;
   if (sampling.ngram_draft_policy.has_value()) {
     nd_cfg.policy = *sampling.ngram_draft_policy;
   }
-  const bool use_ngram_draft = nd_cfg.enabled() && sampling.logit_masker == nullptr &&
+  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.disable_ngram_draft &&
+                               sampling.logit_masker == nullptr &&
                                chunk_cap >= (1 + ingine::model::kNgramDraftMaxGamma);
   ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{});
   if (use_ngram_draft) {
@@ -3733,7 +3756,7 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
       }
       const int32_t one[1] = {anchor_tok};
       const bool keep_going = on_tokens ? on_tokens(one) : true;
-      const bool is_stop = stop_tracker.should_stop(anchor_tok, stop_ids);
+      const bool is_stop = stop_tracker.should_stop(anchor_tok, stop_ids) || check_loop(anchor_tok);
       if (step >= limit || is_stop || !keep_going) break;
       if (pos >= max_model_len()) break;
       if (use_ngram_draft) drafter.append(anchor_tok);
@@ -3744,7 +3767,7 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
     const int ctx_room = max_model_len() - pos;
     int k = 0;
     const bool thermal_compacted = sessions_[0]->has_compacted_or_rehydrated_kv_locked();
-    if (use_ngram_draft && !thermal_compacted && remaining >= 2 && ctx_room >= 2) {
+    if (use_ngram_draft && !pending_ban.has_value() && !thermal_compacted && remaining >= 2 && ctx_room >= 2) {
       const int max_k = std::min({remaining - 1, ctx_room - 1, ingine::model::kNgramDraftMaxGamma});
       k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
     }
@@ -3754,7 +3777,8 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
       const std::array<int32_t, 1> in_arr = {anchor_tok};
       const std::array<uint8_t, 1> m_arr = {1U};
       const bool fast_greedy = sampling.temperature <= 0.0f && sampling.banned_tokens.empty() &&
-                               sampling.forced.empty() && !sampling.logprobs && sampling.logit_masker == nullptr;
+                               sampling.forced.empty() && !sampling.logprobs && sampling.logit_masker == nullptr &&
+                               !pending_ban.has_value();
       if (fast_greedy) {
         run_chunk_forward(
             *sessions_[0], in_arr, m_arr, pos,
@@ -3774,7 +3798,15 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
             *sessions_[0], in_arr, m_arr, pos,
             /*compute_last_logits_only=*/true, {},
             [&](int /*local_t*/, std::span<const float> logits) {
-              next_tok = sample_token_id(logits, sampling, rng, forced_t);
+              if (forced_t < 0 && pending_ban.has_value()) {
+                step_sampling.banned_tokens.push_back(*pending_ban);
+                next_tok = sample_token_id(logits, step_sampling, rng, forced_t);
+                step_sampling.banned_tokens.pop_back();
+                pending_ban.reset();
+              } else {
+                next_tok = sample_token_id(logits, sampling, rng, forced_t);
+                pending_ban.reset();
+              }
             });
       }
       ++pos;
@@ -3831,7 +3863,7 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
       if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<size_t>(j)]);
       emit_buf[static_cast<size_t>(take++)] = tok;
       ++step;
-      if (stop_tracker.should_stop(tok, stop_ids)) {
+      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) {
         stopped = true;
         break;
       }
@@ -3874,7 +3906,15 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
           *sessions_[0], verify_in, verify_mask, pos_before,
           /*compute_last_logits_only=*/true, {},
           [&](int /*local_t*/, std::span<const float> logits) {
-            next_tok = sample_token_id(logits, sampling, rng, forced_t);
+            if (forced_t < 0 && pending_ban.has_value()) {
+              step_sampling.banned_tokens.push_back(*pending_ban);
+              next_tok = sample_token_id(logits, step_sampling, rng, forced_t);
+              step_sampling.banned_tokens.pop_back();
+              pending_ban.reset();
+            } else {
+              next_tok = sample_token_id(logits, sampling, rng, forced_t);
+              pending_ban.reset();
+            }
           });
       pos = pos_before + commit_len;
       have_anchor = false;

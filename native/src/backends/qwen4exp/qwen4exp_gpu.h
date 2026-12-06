@@ -13,6 +13,7 @@
 
 #include "backends/qwen4exp/qwen4exp_config.h"
 #include "backends/qwen4exp/qwen4exp_gguf.h"
+#include "ingine/loop_detector.h"
 #include "ingine/model_backend.h"
 #include "ingine/qsa_sidecar.h"
 #include "ingine/stop_channel.h"
@@ -166,6 +167,7 @@ struct Qwen4ExpThermalConfig {
   ingine::thermal_multi::MultiRetrievalOptions retrieval{};
   std::uint64_t host_ram_cap_bytes = ingine::thermal_multi::kDefaultHostRamCapBytes;
   ingine::model::StopChannelConfig stop_channel{};
+  ingine::model::LoopDetectorConfig loop_guard{};
 };
 
 struct Qwen4ExpThermalStats {
@@ -277,6 +279,8 @@ class Qwen4ExpGpuBackend final : public ingine::model::ModelBackend {
   std::string model_family() const override { return "qwen4exp"; }
   int max_model_len() const override;
   bool supports_logit_masker() const override { return true; }
+  bool supports_kv_rollback() const override { return false; }  // Qwen4Exp lacks arbitrary KV truncate rollback
+  bool handles_loop_guard_internally() const override { return true; }
   ingine::model::NgramDraftPolicy ngram_draft_policy() const override;
   std::vector<ingine::model::KvCacheMode> supported_kv_cache_modes() const override {
     return {ingine::model::KvCacheMode::PerPass};

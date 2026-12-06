@@ -1370,6 +1370,9 @@ class BatchGenerator final : public Generator {
 
   int max_model_len() const override { return options_.max_ctx; }
   bool supports_images() const override { return vision_ != nullptr; }
+  bool supports_kv_rollback() const override { return false; }
+  bool supports_ngram_draft() const override { return drafter_ != nullptr; }
+  bool handles_loop_guard_internally() const override { return false; }
   int max_batch_size() const override { return options_.max_batch; }
   NgramDraftPolicy ngram_draft_policy() const override { return options_.ngram_draft.policy; }
   bool supports_batched_spec() const override { return drafter_ != nullptr; }
@@ -1739,7 +1742,7 @@ class BatchGenerator final : public Generator {
       evictions += snapshot_and_publish(s, identity, prompt, root_boundary == n);
     }
 
-    if (drafter_) {
+    if (drafter_ && !sampling.disable_ngram_draft) {
       drafter_->set_slot_seed(s, splitmix64(meta.rng.seed ^ splitmix64(meta.rng.counter++)));
       drafter_->note_tokens_slot(s, std::span<const std::int32_t>(&first_token, 1));
       meta.draft_synced = true;

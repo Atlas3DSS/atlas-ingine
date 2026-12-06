@@ -53,6 +53,19 @@ class Glm5StreamParser {
   const std::optional<std::string>& stop_sequence() const noexcept { return matched_stop_sequence_; }
   const std::optional<std::string>& error() const noexcept { return error_; }
   bool stopped_by_string() const noexcept { return stopped_by_string_; }
+  void set_loop_detector(model::LoopDetectorConfig cfg) {
+    tool_loop_det_ = model::ExactToolLoopDetector(cfg);
+  }
+  void prime_tool_history(std::string_view tool_name, std::string_view args_json, std::string_view result_text) {
+    tool_loop_det_.prime_history(tool_name, args_json, result_text);
+  }
+  void set_external_loop_witness(model::LoopWitness witness) {
+    const std::string fr = witness.finish_reason;
+    loop_witness_ = std::move(witness);
+    if (!fr.empty() && !finish_reason_) finish_reason_ = fr;
+  }
+  const std::optional<model::LoopWitness>& loop_witness() const noexcept { return loop_witness_; }
+  int tool_loop_hits() const noexcept { return tool_loop_det_.hits(); }
 
  private:
   enum class Mode { Outside, Thinking, InToolName, InArgKey, ExpectArgValue, InArgValue, AfterArgValue };
@@ -69,6 +82,7 @@ class Glm5StreamParser {
   void process_pending(bool eof, std::vector<text::Delta>& out);
   void emit_text(bool is_thinking, std::string_view text, std::vector<text::Delta>& out);
   std::size_t stop_holdback_bytes() const noexcept;
+  bool check_tool_loop(const text::ToolCall& tc, int idx);
   static std::string build_args_json(const std::vector<std::pair<std::string, std::string>>& args);
 
   std::shared_ptr<const Glm5FormatData> fmt_;
@@ -96,6 +110,8 @@ class Glm5StreamParser {
   std::optional<std::string> matched_stop_sequence_;
   std::optional<std::string> finish_reason_;
   std::optional<std::string> error_;
+  model::ExactToolLoopDetector tool_loop_det_;
+  std::optional<model::LoopWitness> loop_witness_;
 };
 
 class Glm5ChatFormat {

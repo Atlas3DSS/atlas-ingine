@@ -870,9 +870,58 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::v
   }
 }
 
+void StreamParser::set_loop_detector(model::LoopDetectorConfig cfg) {
+  if (glm5_parser_) {
+    glm5_parser_->set_loop_detector(cfg);
+    return;
+  }
+  tool_loop_det_ = model::ExactToolLoopDetector(cfg);
+}
+
+void StreamParser::prime_tool_history(std::string_view tool_name, std::string_view args_json,
+                                      std::string_view result_text) {
+  if (glm5_parser_) {
+    glm5_parser_->prime_tool_history(tool_name, args_json, result_text);
+    return;
+  }
+  tool_loop_det_.prime_history(tool_name, args_json, result_text);
+}
+
+void StreamParser::set_external_loop_witness(model::LoopWitness witness) {
+  if (glm5_parser_) {
+    glm5_parser_->set_external_loop_witness(witness);
+    loop_witness_ = glm5_parser_->loop_witness();
+    if (glm5_parser_->finish_reason() && !finish_reason_) finish_reason_ = glm5_parser_->finish_reason();
+    return;
+  }
+  const std::string fr = witness.finish_reason;
+  loop_witness_ = std::move(witness);
+  if (!fr.empty() && !finish_reason_) finish_reason_ = fr;
+}
+
+int StreamParser::tool_loop_hits() const noexcept {
+  if (glm5_parser_) return glm5_parser_->tool_loop_hits();
+  return tool_loop_det_.hits();
+}
+
+bool StreamParser::check_tool_loop(const ToolCall& tc, std::size_t idx) {
+  const auto dec = tool_loop_det_.observe(tc.name, tc.arguments, idx);
+  if (!dec.triggered) return false;
+  loop_witness_ = dec.witness;
+  if (dec.should_stop) {
+    finish_reason_ = "tool_loop_detected";
+    hold_.clear();
+    ds_dsml_hold_.clear();
+    state_ = State::Outside;
+    kind_ = Kind::None;
+    return true;
+  }
+  return false;
+}
+
 Completion StreamParser::result() const {
   if (glm5_parser_) return glm5_parser_->result();
-  return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_, error_};
+  return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_, error_, loop_witness_};
 }
 
 std::string StreamParser::decode(std::span<const int32_t> ids) const { return fmt_->tokenizer.decode_lossy(ids); }
@@ -885,7 +934,9 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     error_ = glm5_parser_->error();
     stopped_by_string_ = glm5_parser_->stopped_by_string();
     matched_stop_sequence_ = glm5_parser_->stop_sequence();
-    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_ && !error_.has_value();
+    loop_witness_ = glm5_parser_->loop_witness();
+    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_ && !error_.has_value() &&
+                      !(finish_reason_ && *finish_reason_ == "tool_loop_detected");
     return out;
   }
   std::vector<Delta> out;
@@ -1004,7 +1055,9 @@ std::vector<Delta> StreamParser::finish() {
     error_ = glm5_parser_->error();
     stopped_by_string_ = glm5_parser_->stopped_by_string();
     matched_stop_sequence_ = glm5_parser_->stop_sequence();
-    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_ && !error_.has_value();
+    loop_witness_ = glm5_parser_->loop_witness();
+    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_ && !error_.has_value() &&
+                      !(finish_reason_ && *finish_reason_ == "tool_loop_detected");
     return out;
   }
   std::vector<Delta> out;
@@ -1237,6 +1290,10 @@ void StreamParser::close_deepseek_tool(std::vector<Delta>& out, bool complete) {
         const int index = static_cast<int>(tool_calls_.size());
         tool_calls_.push_back(ToolCall{id, full_name, tc.arguments_json});
         out.push_back(Delta{.tool_call = ToolCallDelta{index, id, full_name, tc.arguments_json}});
+        if (check_tool_loop(tool_calls_.back(), static_cast<std::size_t>(index))) {
+          xml_tool_buf_.clear();
+          return;
+        }
       }
       xml_tool_buf_.clear();
       return;
@@ -1326,6 +1383,9 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
     if (cand.size() > t.emitted.size() && cand.starts_with(t.emitted)) {
       tool_args(t, cand.substr(t.emitted.size()), out);
     }
+    if (static_cast<std::size_t>(t.index) < tool_calls_.size()) {
+      (void)check_tool_loop(tool_calls_[static_cast<std::size_t>(t.index)], static_cast<std::size_t>(t.index));
+    }
     return;
   }
   // The body never matched the canonical prefix: parse it whole.
@@ -1347,6 +1407,9 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
   t.name = name;
   announce(t, out);
   tool_args(t, arguments, out);
+  if (static_cast<std::size_t>(t.index) < tool_calls_.size()) {
+    (void)check_tool_loop(tool_calls_[static_cast<std::size_t>(t.index)], static_cast<std::size_t>(t.index));
+  }
 }
 
 void StreamParser::close_qwen_tool(std::vector<Delta>& out, bool complete) {
@@ -1418,6 +1481,7 @@ void StreamParser::close_qwen_tool(std::vector<Delta>& out, bool complete) {
   const std::string arguments = py::json_dumps(args_obj);
   tool_calls_.push_back(ToolCall{id, name, arguments});
   out.push_back(Delta{.tool_call = ToolCallDelta{idx, id, name, arguments}});
+  (void)check_tool_loop(tool_calls_.back(), static_cast<std::size_t>(idx));
 }
 
 }  // namespace ingine::text

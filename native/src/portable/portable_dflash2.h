@@ -6,6 +6,7 @@
 //   or ops::run_fp8_row_gemv, and compact_512 virtual-RoPE attention over an E4M3FN FP8 KV archive.
 #pragma once
 
+#include "ingine/loop_detector.h"
 #include "ingine/stop_channel.h"
 #include "portable/portable_model.h"
 
@@ -48,6 +49,9 @@ struct SpecGenerateResult {
   std::uint64_t expert_hits = 0;
   std::uint64_t expert_misses = 0;
   std::uint64_t expert_disk_bytes = 0;
+  std::optional<model::LoopWitness> loop_witness;
+  int loop_events = 0;
+  bool stopped_by_loop = false;
 };
 
 class PortableDFlash2Drafter {
@@ -216,6 +220,7 @@ SpecGenerateResult generate_speculative_greedy(
     int max_new_tokens,
     std::span<const std::int32_t> stop_ids = {},
     const SpecPrefillCache* prefill_cache = nullptr,
-    const model::StopChannelConfig& stop_channel = {});
+    const model::StopChannelConfig& stop_channel = {},
+    const model::LoopDetectorConfig& loop_guard = {});
 
 }  // namespace ingine::portable

@@ -1605,6 +1605,8 @@ class TpBatchGenerator final : public Generator {
     throw std::invalid_argument("warm_start is not supported by TP4 generators (no prefix cache)");
   }
   bool supports_images() const override { return false; }
+  bool supports_kv_rollback() const override { return false; }
+  bool handles_loop_guard_internally() const override { return false; }
   int max_batch_size() const override { return options_.max_batch; }
   std::string backend_name() const override { return backend_name_; }
   std::string device_arch() const override { return device_arch_; }
@@ -2264,6 +2266,9 @@ class TpSpecGenerator final : public Generator {
     throw std::invalid_argument("warm_start is not supported by TP4 generators (no prefix cache)");
   }
   bool supports_images() const override { return false; }
+  bool supports_kv_rollback() const override { return false; }
+  bool supports_ngram_draft() const override { return drafter_ != nullptr; }
+  bool handles_loop_guard_internally() const override { return true; }
   std::string backend_name() const override { return backend_name_; }
   std::string device_arch() const override { return device_arch_; }
   std::optional<std::string> content_sha256() const override { return content_sha256_; }
@@ -2315,11 +2320,12 @@ class TpSpecGenerator final : public Generator {
 
       t0 = std::chrono::steady_clock::now();
       if (max_new_tokens > 0) {
-        if (drafter_) {
+        if (drafter_ && !sampling.disable_ngram_draft) {
           drafter_->set_seed(rng.seed);
           generate_spec(first, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats);
         } else {
           generate_plain(first, max_new_tokens, sampling, rng, stop_ids, on_tokens, stats);
+          if (drafter_ && sampling.disable_ngram_draft) drafter_->reset();
         }
       }
       pool_.run_all([&](int r) { CUDA_CHECK(cudaStreamSynchronize(pool_.stream(r))); });
@@ -2513,10 +2519,28 @@ class TpSpecGenerator final : public Generator {
                       const std::function<bool(std::span<const std::int32_t>)>& on_tokens, GenerateStats& stats) {
     StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(tokens_in_state_);
+    LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
+    ExactTokenLoopDetector loop_det(loop_cfg);
+    auto check_loop = [&](std::int32_t t) -> bool {
+      if (!loop_cfg.enabled()) return false;
+      const auto dec = loop_det.push(t, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+      if (!dec.triggered) return false;
+      ++stats.loop_events;
+      stats.loop_witness = dec.witness;
+      stats.loop_bans_applied = loop_det.bans_applied();
+      stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+      if (dec.should_stop) {
+        stats.stopped_by_loop = true;
+        return true;
+      }
+      return false;
+    };
     int P = int(tokens_in_state_.size());
     for (int emitted = 1; emitted <= max_new_tokens; ++emitted) {
       stats.generated_tokens = emitted;
-      const bool stop = stop_tracker.should_stop(tok, stop_ids);
+      const bool stop = stop_tracker.should_stop(tok, stop_ids) || check_loop(tok);
       const bool go = on_tokens(std::span<const std::int32_t>(&tok, 1));
       if (stop || emitted == max_new_tokens || !go) break;
       run_decode_step(&tok, 1, P, false);
@@ -2539,6 +2563,24 @@ class TpSpecGenerator final : public Generator {
 
     StopChannelTracker stop_tracker(sampling.stop_channel);
     stop_tracker.prime(tokens_in_state_);
+    LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
+    ExactTokenLoopDetector loop_det(loop_cfg);
+    auto check_loop = [&](std::int32_t t) -> bool {
+      if (!loop_cfg.enabled()) return false;
+      const auto dec = loop_det.push(t, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+      if (!dec.triggered) return false;
+      ++stats.loop_events;
+      stats.loop_witness = dec.witness;
+      stats.loop_bans_applied = loop_det.bans_applied();
+      stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+      if (dec.should_stop) {
+        stats.stopped_by_loop = true;
+        return true;
+      }
+      return false;
+    };
 
     int P = int(tokens_in_state_.size());
     int emitted = 0, rounds = 0, accepted_tot = 0;
@@ -2555,7 +2597,7 @@ class TpSpecGenerator final : public Generator {
       while (k < out.size()) {
         const std::int32_t t = out[k++];
         ++emitted;
-        if (stop_tracker.should_stop(t, stop_ids) || emitted == max_new_tokens) {
+        if (stop_tracker.should_stop(t, stop_ids) || check_loop(t) || emitted == max_new_tokens) {
           done = true;
           break;
         }

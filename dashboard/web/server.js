@@ -264,6 +264,27 @@ export async function saveThinkBudget(text) {
   }
 }
 
+// ------------------------------------------------------------------ live tri-state runtime policy (Auto | On | Off)
+export async function setRuntimePolicy(patch, label = "Runtime policy") {
+  if (S.policyBusy) return false;
+  S.policyBusy = true;
+  emit();
+  try {
+    const out = await api("api/policy", {method: "POST", body: patch});
+    if (S.metrics && out && typeof out === "object") {
+      S.metrics = {...S.metrics, policy: out, loop_guard: out.loop_guard_stats || S.metrics.loop_guard};
+    }
+    toast("success", `${label} updated`, "Applied immediately to new requests.", 3500);
+    return true;
+  } catch (e) {
+    toast("error", `${label} rejected`, e.message, 6000);
+    return false;
+  } finally {
+    S.policyBusy = false;
+    emit();
+  }
+}
+
 // ------------------------------------------------------------------ the port (Maya starts again on it)
 export async function loadPortInfo() {
   try {

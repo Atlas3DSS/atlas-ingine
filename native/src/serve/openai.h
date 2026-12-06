@@ -54,6 +54,12 @@ struct QsaWidenRequestConfig {
   std::string expected;
 };
 
+struct HistoricalToolTurn {
+  std::string name;
+  std::string arguments_json;
+  std::string result_text;
+};
+
 struct ChatRequest {
   std::vector<int32_t> prompt_ids;   // full prompt, prefill included; images expanded to their tokens
   std::vector<int32_t> prefill_ids;  // tail of prompt_ids the model would otherwise have generated
@@ -74,6 +80,15 @@ struct ChatRequest {
   bool return_first_logits_b64 = false;  // opt-in first-step FP32 logits payload (stream=false only)
   std::optional<QsaWidenRequestConfig> qsa_widen;  // optional per-request Verified-Ledger QSA widen config
   ledger::RecallRequestOutcome recall_outcome;     // X-Ingine-Recall resolution & post-root injection telemetry
+  // Per-request tri-state policy overrides (highest precedence in runtime_policy.h).
+  model::PolicyLayer policy_overrides;
+  std::optional<model::LoopAction> loop_action_override;
+  std::optional<int> loop_max_period_override;
+  std::optional<bool> loop_strict_5gram_override;
+  std::optional<bool> loop_simhash_override;
+  model::ResolvedRuntimePolicies resolved_policies;
+  // Historical (assistant tool call, tool result) turns extracted from messages[] for Layer-2 cycle detection.
+  std::vector<HistoricalToolTurn> tool_history;
 };
 
 // Parses and validates optional top-level JSON `"qsa_widen"` object (throws BadRequest on invalid schema).
