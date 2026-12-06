@@ -13,6 +13,7 @@
 #include "serve/auto_scale_router.h"
 #include "serve/openai.h"
 #include "serve/tandem_array.h"
+#include "serve/verified_ledger_bridge.h"
 #include "text/chat.h"
 
 #include <httplib.h>
@@ -50,6 +51,10 @@ struct ServerOptions {
   TandemOptions tandem;
   // Opt-in 4-Tier Invisible Auto-Scale Router (#1049 / #1051): strictly default-OFF (zero outbound calls).
   AutoScaleOptions auto_scale;
+  // Verified Ledger external recall bridge (--verified-ledger / X-Ingine-Recall: auto|on|off).
+  VerifiedLedgerOptions verified_ledger;
+  // Optional pre-constructed bridge (for tests or shared callers; overrides verified_ledger.ledger_path when set).
+  std::shared_ptr<VerifiedLedgerBridge> verified_ledger_bridge;
 };
 
 class ChatServer {
@@ -72,6 +77,7 @@ class ChatServer {
   const std::string& model_id() const { return model_id_; }
   int max_model_len() const { return max_model_len_; }
   engine::Scheduler& scheduler() { return scheduler_; }
+  std::shared_ptr<VerifiedLedgerBridge> verified_ledger() const { return verified_ledger_; }
 
  private:
   void register_routes();
@@ -143,6 +149,7 @@ class ChatServer {
   engine::Scheduler scheduler_;
   TandemOptions tandem_;
   AutoScaleOptions auto_scale_;
+  std::shared_ptr<VerifiedLedgerBridge> verified_ledger_;
   std::string deep_model_id_;
   std::string deep_model_family_;
   int deep_max_model_len_ = 0;

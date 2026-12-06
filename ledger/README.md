@@ -109,3 +109,19 @@ python3 ledger/verified_ledger.py --db my_domain.sqlite bump-env \
   # Or against a live atlas-ingine server:
   python3 ledger/examples/code_hillclimb_example.py --base-url http://127.0.0.1:8003/v1 --model inkling-2-mini
   ```
+
+## 5. Engine-level Verified Ledger recall bridge (`ledger/verified_engram/`)
+
+`ledger/verified_engram/` bundles the SQLite CAS Verified Ledger (`engram_store.py`), `ASSUME_DEFAULT_CRAP` quarantine
+(`engram_ingest.py`), 1.0x 8-feature logprob miss-gate router (`engram_router.py`), and `ingine-serve` snapshot bridge
+(`ingine_bridge.py`).
+
+- Start `ingine-serve` with `--verified-ledger <ledger.sqlite|snapshot.json>` and optional
+  `--verified-ledger-mode {auto,on,off}` (default `auto`).
+- Control recall per request with `X-Ingine-Recall: auto|on|off` (or JSON `"recall_mode"`). `off` performs a strict
+  zero-diff bypass; `on` fails closed (HTTP 400) if no ledger is attached; `auto` injects verified hits strictly after
+  `root_prefix_tokens` (the leading system/tools turn) so cached root KV prefixes stay warm.
+- `kind="var"` entries use exact key matching only (zero n-gram collisions between keys such as `"443"` and `"8443"`)
+  and cannot be downgraded; `kind="fact"` and `kind="prose"` entries support normalized 2..8-gram alias recall.
+- Inspect or hot-sync over loopback via `GET /v1/ledger/status`, `POST /v1/ledger/query`, `POST /v1/ledger/sync`, and
+  `DELETE /v1/ledger` (mutations reject cross-origin `Origin` headers with HTTP 403).
