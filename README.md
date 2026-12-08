@@ -284,3 +284,7 @@ Each verification and metrology primitive below is also published as a small, st
 Full engineering reference, build instructions, benchmark tables, negative results, caveats, and SHA-256 provenance: [**README_AGENTS.md**](README_AGENTS.md). License: Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
 
 Separate standalone repository for hardware-wallet custody proofs: [`Atlas3DSS/atlas-omni-wallet`](https://github.com/Atlas3DSS/atlas-omni-wallet).
+
+---
+
+*Open frontier questions & prior-art calls: [nulspec.com/questions](https://nulspec.com/questions/) · Minimal Viable Corpus v1.1 (`btih:6bb952396faccd6d30d9b3e5b76d51b30582cc0b`) — pointers to earlier work or concrete counterexamples are welcome.*
