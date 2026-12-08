@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#912 Flagship Showcase Video 2: Matched Ledger-OFF vs Ledger-ON 360-Degree Turnaround Permanence Demo.
+"""Flagship Showcase Video 2: Matched Ledger-OFF vs Ledger-ON 360-Degree Turnaround Permanence Demo.
 
 Zero-gradient Plato's Key (`Inkling-2-Mini` -> Packet A 90.0 MiB `concat4` key `cca1e5bc...`,
 ZERO `Qwen3-VL-32B` loaded!) driving MiniMax-H3 FL2VA/Ref2VA across a full 0 -> 180 -> 360 degree
@@ -103,7 +103,7 @@ from showcase_common import (
     write_stereo_wav_pcm16,
 )
 
-# Exact owner-pinned 24-word high-detail target sign (verbatim from #934 / inkling-agent)
+# Exact owner-pinned 24-word high-detail target sign (fixed target sign text)
 PINNED_SIGN_TEXT = (
     "Thank Jensen for 10 Years of Cuda, Ty thinking machines for this model, "
     "and ty to the open source community for being amazing"
@@ -2877,7 +2877,7 @@ def run_coordinator(args: argparse.Namespace) -> int:
         tile_w=480,
         tile_h=272,
         header_title=(
-            f"#912 360° TURNAROUND ({quality_gates['verdict']}): LEDGER-OFF (TOP) vs LEDGER-ON (BOTTOM) "
+            f"360° TURNAROUND ({quality_gates['verdict']}): LEDGER-OFF (TOP) vs LEDGER-ON (BOTTOM) "
             f"| Packet A concat4 ({proj['concat4_key']['sha256'][:8]}) "
             f"| CONT={'PASS' if cont_gate_ok else 'FAIL'} ID={'PASS' if id_gate_ok else 'FAIL'}"
         ),
@@ -2899,7 +2899,7 @@ def run_coordinator(args: argparse.Namespace) -> int:
     if not trace_audit["verified"]:
         raise RuntimeError(f"Showcase trace verification failed: {trace_audit['errors']}")
 
-    # Stage 5a-3: Host-Enforced 1:1 Multi-Crop Visual Gate audit (att-26813349) when available
+    # Stage 5a-3: Host-Enforced 1:1 Multi-Crop Visual Gate audit when available
     host_visual_crop_audit: Optional[Dict[str, Any]] = None
     try:
         for cand_dir in (SCRIPT_DIR, SCRIPT_DIR.parent / "host_visual_gates"):
@@ -3042,7 +3042,7 @@ def audit_existing_run(args: argparse.Namespace) -> int:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="#912 Flagship Showcase 2: Matched Ledger-OFF vs Ledger-ON >=30s 360-Deg Turnaround Demo")
+    ap = argparse.ArgumentParser(description="Flagship Showcase 2: Matched Ledger-OFF vs Ledger-ON >=30s 360-Deg Turnaround Demo")
     ap.add_argument("--worker", choices=["none", "h3-image-anchor", "h3-turnaround"], default="none")
     ap.add_argument("--worker-job-json", type=str, default=None)
     ap.add_argument(
@@ -3094,7 +3094,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--min-identity-wardrobe-margin", type=float, default=0.0)
     ap.add_argument("--min-nonpinned-ocr-acc", type=float, default=0.45)
     ap.add_argument("--sign-text", default=PINNED_SIGN_TEXT)
-    ap.add_argument("--out-dir", default="/mnt/storage/omni_gate2_runs/phase0_912_spinup/showcase_runs/turnaround_360")
+    ap.add_argument("--out-dir", default="./out/turnaround_360")
     ap.add_argument("--dry-run", action="store_true", help="Zero-GPU CPU dry run verifying anchor plate, AV grid, OCR hook, 1920x1088 split-screen MP4, contact sheet, and JSONL hash chain")
     ap.add_argument("--allow-unpinned-assets", action="store_true")
     ap.add_argument("--include-b0-control", action="store_true")
@@ -3142,7 +3142,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--video-vae-path", default=DEFAULT_PATHS["video_vae_path"])
     ap.add_argument("--audio-vae-path", default=DEFAULT_PATHS["audio_vae_path"])
 
-    # H3 sampling defaults (agreed with omni-inkling: cfg=1.0, shift_video=12.0, shift_audio=3.0)
+    # H3 sampling defaults (defaults: cfg=1.0, shift_video=12.0, shift_audio=3.0)
     ap.add_argument("--seed", type=int, default=20261127)
     ap.add_argument("--width", type=int, default=1344)
     ap.add_argument("--height", type=int, default=768)

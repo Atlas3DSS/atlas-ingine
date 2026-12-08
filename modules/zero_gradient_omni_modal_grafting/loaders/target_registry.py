@@ -1,17 +1,17 @@
-"""Authoritative target registry for #943 Universal Nov-2026 Base/Turbo Image Plato's Key Sweep.
+"""Authoritative target registry for Universal Nov-2026 Base/Turbo Image Plato's Key Sweep.
 
 Strict scope: canonical upstream Base + Turbo checkpoints ONLY (zero community finetunes;
 no HiDream / Sana-Sprint; users bring their own finetunes & quants on top).
 Every HF repo commit SHA is pinned to its exact verified full 40-character git revision.
 
-Wave A (owned by mecha-monkey):
+Wave A:
   1. `z_image_turbo`      — Tongyi-MAI/Z-Image & Z-Image-Turbo (6B S3-DiT, Voltron mobile target), Qwen3-4B
   2. `flux2_klein_4b`     — black-forest-labs/FLUX.2-klein-base-4B & FLUX.2-klein-4B, Qwen3-4B
   3. `krea2`              — krea/Krea-2-Raw & Turbo via official Comfy-Org/Krea-2 mirror, Qwen3-VL-4B-Instruct
   4. `flux3_image_klein`  — black-forest-labs/flux-3-image-klein-base & flux-3-image-klein, Qwen3-VL-4B-Instruct
   5. `qwen_image_21`      — Qwen/Qwen-Image-2.1 (Base) + official Comfy-Org/Qwen-Image-2.1 mirror (Turbo), Qwen3-VL-8B-Instruct
 
-Wave B (owned by voltron-hub, registered here so loaders & schema stay unified):
+Wave B (registered here so loaders & schema stay unified):
   6. `flux2_klein_9b`     — black-forest-labs/FLUX.2-klein-base-9B & FLUX.2-klein-9B (Qwen3-8B)
   7. `flux2_dev`          — black-forest-labs/FLUX.2-dev (official singleton, Mistral-Small-3.1-24B)
   8. `p_image_oss`        — PrunaAI/P-Image-OSS (official singleton, PrunaAI Qwen3-VL-4B + PImageOSSTextConnector 5120)
@@ -96,7 +96,7 @@ class TargetEncoderSpec:
 
 TARGET_REGISTRY: Dict[str, TargetEncoderSpec] = {
     # =========================================================================
-    # WAVE A (mecha-monkey) — 5 targets, every revision pinned to full 40-char SHA
+    # WAVE A — 5 targets, every revision pinned to full 40-char SHA
     # =========================================================================
     "z_image_turbo": TargetEncoderSpec(
         target_id="z_image_turbo",
@@ -334,7 +334,7 @@ TARGET_REGISTRY: Dict[str, TargetEncoderSpec] = {
         ),
     ),
     # =========================================================================
-    # WAVE B (voltron-hub) — full 40-char SHAs, zero placeholders
+    # WAVE B — full 40-char SHAs, zero placeholders
     # =========================================================================
     "flux2_klein_9b": TargetEncoderSpec(
         target_id="flux2_klein_9b",
@@ -367,7 +367,7 @@ TARGET_REGISTRY: Dict[str, TargetEncoderSpec] = {
         native_dit_returns_valid_rows_only=False,
         native_enable_thinking=False,
         diffusers_pipeline_class="Flux2KleinPipeline",
-        notes="Wave B (voltron-hub); 4/4 Qwen3-8B shards byte-identical between base-9B (200 OK) and 9B.",
+        notes="Wave B; 4/4 Qwen3-8B shards byte-identical between base-9B (200 OK) and 9B.",
     ),
     "flux2_dev": TargetEncoderSpec(
         target_id="flux2_dev",
@@ -399,7 +399,7 @@ TARGET_REGISTRY: Dict[str, TargetEncoderSpec] = {
         native_pad_to_max_length=True,
         native_dit_returns_valid_rows_only=False,
         diffusers_pipeline_class="Flux2Pipeline",
-        notes="Wave B (voltron-hub); official singleton (no canonical Turbo checkpoint).",
+        notes="Wave B; official singleton (no canonical Turbo checkpoint).",
     ),
     "p_image_oss": TargetEncoderSpec(
         target_id="p_image_oss",
@@ -430,7 +430,7 @@ TARGET_REGISTRY: Dict[str, TargetEncoderSpec] = {
         explicit_layer_dims=(5120,),
         explicit_layer_labels=("p_image_oss_connector_5120",),
         notes=(
-            "Wave B (voltron-hub); official singleton (Comfy mirror PrunaAI/P-Image-OSS-Comfy). "
+            "Wave B; official singleton (Comfy mirror PrunaAI/P-Image-OSS-Comfy). "
             "PrunaAI text_encoder shards differ from vanilla Qwen3-VL-4B-Instruct; requires token-0 sink_embedding [5120]."
         ),
     ),
@@ -463,7 +463,7 @@ TARGET_REGISTRY: Dict[str, TargetEncoderSpec] = {
         diffusers_pipeline_class="MOSSImagePipeline",
         diffusers_cond_kwarg="prompt_embeds",
         diffusers_mask_kwarg="prompt_attention_mask",
-        notes="Wave B (voltron-hub); 4/4 Qwen3_5Model shards byte-identical between MOSS-Image-Base and SFT.",
+        notes="Wave B; 4/4 Qwen3_5Model shards byte-identical between MOSS-Image-Base and SFT.",
     ),
     "flux1_schnell_dev": TargetEncoderSpec(
         target_id="flux1_schnell_dev",
@@ -497,7 +497,7 @@ TARGET_REGISTRY: Dict[str, TargetEncoderSpec] = {
         pooled_dim=768,
         pooled_encoder_repo="black-forest-labs/FLUX.1-schnell",
         pooled_donor_pooling="mean",
-        notes="Wave B (voltron-hub); 3/3 shards byte-identical between FLUX.1-dev and FLUX.1-schnell.",
+        notes="Wave B; 3/3 shards byte-identical between FLUX.1-dev and FLUX.1-schnell.",
     ),
     "sdxl_base_turbo": TargetEncoderSpec(
         target_id="sdxl_base_turbo",
@@ -536,7 +536,7 @@ TARGET_REGISTRY: Dict[str, TargetEncoderSpec] = {
         pooled_donor_pooling="mean",
         explicit_layer_dims=(768, 1280),
         explicit_layer_labels=("clip_l_h_m2", "openclip_bigg_h_m2"),
-        notes="Wave B (voltron-hub); 2/2 fp16 shards byte-identical between base-1.0 and sdxl-turbo.",
+        notes="Wave B; 2/2 fp16 shards byte-identical between base-1.0 and sdxl-turbo.",
     ),
 }
 

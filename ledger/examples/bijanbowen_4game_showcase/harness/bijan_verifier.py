@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless Chromium-1248 WebGL2 State Inspector + Live Gameplay/Physics Oracle for Switchboard #854.
+"""Headless Chromium-1248 WebGL2 State Inspector + Live Gameplay/Physics Oracle for the 4-game WebGL2 showcase.
 
 Verifies 4 frontier-grade 3D WebGL2 games 100% objectively:
   1. stock_offroad_4x4    : Isometric 4x4 off-road driving on a 5-day stock price 3D terrain curve

@@ -29,7 +29,7 @@ Improvement name: retaining & recovering evidence beyond active GPU working set.
 
 ![H256 test MSE and attention KL, generated vectors](01_thermal_memory/charts/d_h256_rotation_generated_vectors.png)
 
-*H256 test MSE and attention KL, generated vectors. Scope: SYNTHETIC TEST · PENDING #984.*
+*H256 test MSE and attention KL, generated vectors. Scope: SYNTHETIC TEST · PENDING (follow-up).*
 
 ![one V100: decode by length, bounded and dense, with answers](01_thermal_memory/charts/e_one_v100_bounded_against_dense.png)
 
@@ -42,8 +42,8 @@ Improvement name: retaining & recovering evidence beyond active GPU working set.
 - Series A GPU memory in use, seven cards (RTX 4090 apart): 18.82 to 19.20 GiB (`M30`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN)
 - Series A host RAM holding parked pages at 262K: 1.77 GiB (`M31`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN)
 - Series A host RAM holding parked pages at 5M: 43.15 GiB (`M36`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN)
-- First four-length run (#1021 v2): pass rule at 5,000,000 tokens: not met on both cards (`M45`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN)
-- H256 test: MSE ratio raw / D*H256 on the six outlier cases, lowest to highest: 7.32x to 10.20x ratio (`M115`; SYNTHETIC TEST · PENDING #984)
+- First four-length run (thermal-kv v2): pass rule at 5,000,000 tokens: not met on both cards (`M45`; WHOLE MODEL, MEASURED · DEVELOPMENT BUILD, NOT MERGED · ONE RUN)
+- H256 test: MSE ratio raw / D*H256 on the six outlier cases, lowest to highest: 7.32x to 10.20x ratio (`M115`; SYNTHETIC TEST · PENDING (follow-up))
 - Four-V100 dense decode change, 262K to 2M: -74.4 % (`M129`; WHOLE MODEL, MEASURED · ONE RUN)
 - Four-V100 dense decode at 5M (5,005,016 prompt tokens; 5 h 18 min to the first token): 4.31 tok/s (`M133`; WHOLE MODEL, MEASURED · ONE RUN)
 - Four-V100 dense prefill at 5M: 262.5 tok/s (`M191`; WHOLE MODEL, MEASURED · ONE RUN)
@@ -86,14 +86,14 @@ Improvement name: retaining & recovering evidence beyond active GPU working set.
 
 **Not shown or pending**
 
-- Pending: Series C attempt in progress: l40s_sm89, attempt 3, instance [rental-id] (#1033; ledger status: running)
-- Pending: Series C attempt in progress: rtx_4080_sm89_exl3, attempt 3, instance [rental-id] (#1033; ledger status: running)
-- Pending: Series C attempt in progress: rtx_3080_sm86_exl3_10g, attempt 1, instance [rental-id] (#1033; ledger status: running)
-- Pending: Series C attempt in progress: rtx_3060_ti_sm86_exl3_8g, attempt 1, instance [rental-id] (#1033; ledger status: running)
-- Pending: H256 rotation measured on a real model's parked pages and answer scores (#984; only generated vectors tested so far)
-- Pending: Series C rows for cards not yet re-graded (L40S, EXL3 cards, H100) (#1033; runs not closed out)
-- Pending: Series C in README_AGENTS.md (#1033; not published yet)
-- Pending: Dense decode on one card, same program, at 1M, 2M and 5M (#967; dense arm on one card ran to 655K)
+- Pending: Series C attempt in progress: l40s_sm89, attempt 3, instance [rental-id] (Series C; ledger status: running)
+- Pending: Series C attempt in progress: rtx_4080_sm89_exl3, attempt 3, instance [rental-id] (Series C; ledger status: running)
+- Pending: Series C attempt in progress: rtx_3080_sm86_exl3_10g, attempt 1, instance [rental-id] (Series C; ledger status: running)
+- Pending: Series C attempt in progress: rtx_3060_ti_sm86_exl3_8g, attempt 1, instance [rental-id] (Series C; ledger status: running)
+- Pending: H256 rotation measured on a real model's parked pages and answer scores (follow-up; only generated vectors tested so far)
+- Pending: Series C rows for cards not yet re-graded (L40S, EXL3 cards, H100) (Series C; runs not closed out)
+- Pending: Series C in README_AGENTS.md (Series C; not published yet)
+- Pending: Dense decode on one card, same program, at 1M, 2M and 5M (follow-up; dense arm on one card ran to 655K)
 
 ## 02_async_packing
 
@@ -117,10 +117,10 @@ Improvement name: reducing foreground wait for archive maintenance. Table: [02_a
 
 **Shown**
 
-- The foreground wait figure (`async_wait_ms`) is the time the foreground was blocked on the worker thread, not the foreground compaction time: 0.0822 ms at 1M (`M146`) and 0.171 ms at 2M (`M161`), source `S10`, attestation att-192b29ed. Caveats on these rows: "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle() (S12 lines 2535, 2709)"; "NOT THE WHOLE FOREGROUND COMPACTION COST: SEE compact_ms".
+- The foreground wait figure (`async_wait_ms`) is the time the foreground was blocked on the worker thread, not the foreground compaction time: 0.0822 ms at 1M (`M146`) and 0.171 ms at 2M (`M161`), source `S10`, attestation [receipt-id]. Caveats on these rows: "async_wait_ms = FOREGROUND TIME BLOCKED IN wait_idle() (S12 lines 2535, 2709)"; "NOT THE WHOLE FOREGROUND COMPACTION COST: SEE compact_ms".
 - Foreground compaction-loop time (`compact_ms`) in the same file: 45,419 ms at 1M (`M143`) and 89,151 ms at 2M (`M158`), which is 7.11 % and 7.04 % of stream prefill time (`M144`, `M159`).
 - Foreground compaction-loop time per compaction: 218.5 to 226.9 ms on the async files (`M116`, `M118`, `M136`, `M151`, `M166`) and 406.4 to 475.4 ms on the sync file (`M110`, `M111`, `M112`, `M113`, `M114`, `M115`). Caveat on these rows: "DIFFERENT COMMITS, LENGTHS AND ARM ORDER; NOT A CONTROLLED PAIR".
-- Sync and async arms from one file and one process (source `S13`, attestation att-d9b9dd9d), at 64K, 256K, 512K tokens: foreground compaction-loop time per compaction is 496.1, 481.5, 460.2 ms on the sync arms (`M188`, `M198`, `M208`) and 76.19, 57.80, 53.65 ms on the async arms (`M218`, `M228`, `M238`). Stream prefill rate, async against sync: +5.33 %, +9.44 %, +8.01 % (`M244`, `M249`, `M254`). Caveats on these rows: "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED"; "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)"; "ONE RUN".
+- Sync and async arms from one file and one process (source `S13`, attestation [receipt-id]), at 64K, 256K, 512K tokens: foreground compaction-loop time per compaction is 496.1, 481.5, 460.2 ms on the sync arms (`M188`, `M198`, `M208`) and 76.19, 57.80, 53.65 ms on the async arms (`M218`, `M228`, `M238`). Stream prefill rate, async against sync: +5.33 %, +9.44 %, +8.01 % (`M244`, `M249`, `M254`). Caveats on these rows: "SYNC ARMS RAN FIRST, ASYNC ARMS NEXT, IN ONE PROCESS (S14 lines 32-42); ORDER NOT SWAPPED"; "MODEL DIFFERS FROM S2, S3 AND S10 (Qwen3.8-27B-atlas-17g-ingine HERE)"; "ONE RUN".
 - parity: async against sync compaction, result as logged: 0-ULP bit-exact (`M1`; MECHANISM TEST)
 - parity: compactions covered: 6 compactions (`M2`; MECHANISM TEST)
 - suites with a PASS or ok verdict line, of suites in log: 6 of 6 suites (`M18`; MECHANISM TEST)
@@ -130,8 +130,8 @@ Improvement name: reducing foreground wait for archive maintenance. Table: [02_a
 
 **Not shown or pending**
 
-- Pending `M108`: sustained whole-model benefit (#1060; pair is one run per arm)
-- Pending `M109`: sync foreground compaction time at 1M (#1060; sync file and pair stop at 512K)
+- Pending `M108`: sustained whole-model benefit (follow-up; pair is one run per arm)
+- Pending `M109`: sync foreground compaction time at 1M (follow-up; sync file and pair stop at 512K)
 - NOT VERIFIED `M23`: brief label for those checks: 'Inkling', 'no regression': 17/17 Inkling 0-regression
 - NOT VERIFIED `M99`: commit of the parity job build: 8652c35
 - NOT VERIFIED `M100`: commit of the sync eval build: 3a842d8
@@ -187,7 +187,7 @@ Improvement name: compact, lower-error candidate for tested projections. Table: 
 
 **Not shown or pending**
 
-- Pending `M1391`: whole-model accuracy and speed (#984; kernel rows only; no whole-model run)
+- Pending `M1391`: whole-model accuracy and speed (follow-up; kernel rows only; no whole-model run)
 - NOT VERIFIED `M0091`: relative L2 error · qwen38_gate_up · atlas_exl3_3b: not measured (null in file)
 - NOT VERIFIED `M0092`: relative L2 error · qwen38_down · atlas_exl3_3b: not measured (null in file)
 - NOT VERIFIED `M0093`: relative L2 error · qwen38_qkv · atlas_exl3_3b: not measured (null in file)
@@ -237,7 +237,7 @@ Improvement name: substantially faster candidate with a different numerical trad
 
 **Not shown or pending**
 
-- Pending `M1134`: whole-model accuracy (#984; kernel rows only; no whole-model run)
+- Pending `M1134`: whole-model accuracy (follow-up; kernel rows only; no whole-model run)
 - NOT VERIFIED `M0337`: relative L2 error · qwen38_gate_up · atlas_exl3_3b: not measured (null in file)
 - NOT VERIFIED `M0387`: relative L2 error · qwen38_down · atlas_exl3_3b: not measured (null in file)
 - NOT VERIFIED `M0437`: relative L2 error · qwen38_qkv · atlas_exl3_3b: not measured (null in file)
@@ -245,19 +245,19 @@ Improvement name: substantially faster candidate with a different numerical trad
 - NOT VERIFIED `M0537`: relative L2 error · qwen4exp_qkv · atlas_exl3_3b: not measured (null in file)
 - NOT VERIFIED `M0587`: relative L2 error · qwen4exp_gdn · atlas_exl3_3b: not measured (null in file)
 
-## 05_monkeysnarks
+## 05_branch_receipts
 
-Improvement name: controlling what branch work enters the continuing investigation. Table: [05_monkeysnarks/evidence_table.md](05_monkeysnarks/evidence_table.md) · data: [05_monkeysnarks/data.json](05_monkeysnarks/data.json)
+Improvement name: controlling what branch work enters the continuing investigation. Table: [05_branch_receipts/evidence_table.md](05_branch_receipts/evidence_table.md) · data: [05_branch_receipts/data.json](05_branch_receipts/data.json)
 
-![Recorded value of each invariant entry, per launch](05_monkeysnarks/charts/check_matrix.png)
+![Recorded value of each invariant entry, per launch](05_branch_receipts/charts/check_matrix.png)
 
 *Recorded value of each invariant entry, per launch. Scope: MECHANISM TEST.*
 
-![Receipt verify time against receipt and branch size](05_monkeysnarks/charts/verify_time_vs_size.png)
+![Receipt verify time against receipt and branch size](05_branch_receipts/charts/verify_time_vs_size.png)
 
 *Receipt verify time against receipt and branch size. Scope: MECHANISM TEST.*
 
-![Scratchpad tokens before and after snap-back, per launch](05_monkeysnarks/charts/collapse_before_after.png)
+![Scratchpad tokens before and after snap-back, per launch](05_branch_receipts/charts/collapse_before_after.png)
 
 *Scratchpad tokens before and after snap-back, per launch. Scope: MECHANISM TEST.*
 
@@ -282,8 +282,8 @@ Improvement name: controlling what branch work enters the continuing investigati
   - 17 of 17 (M16, M17, M19, M20)
   - verify time independent of size; 3 receipts, 60 to 119 tokens, one call each (M49, M50, M51, M52, M53)
   - a single clean run; exit codes 1, 1, 0 (M4, M5, M7, M9, M14)
-- Pending: MS2 context-rot six-arm curves: Stage 4A frozen (protocol hash 4dbd064ce55d), Stage 4B running, N=16 sealed runs pending (#1056; sealed runs not executed yet)
-- PENDING `M82`: MS2 context-rot six-arm curves (PENDING #1056)
+- Pending: MS2 context-rot six-arm curves: Stage 4A frozen (protocol hash 4dbd064ce55d), Stage 4B running, N=16 sealed runs pending (follow-up; sealed runs not executed yet)
+- PENDING `M82`: MS2 context-rot six-arm curves (PENDING (follow-up))
 - NOT VERIFIED `M3`: Engine or test commit: not recorded
 - NOT VERIFIED `M16`: Checks PASS, as given in the brief: 17 of 17
 

@@ -24,7 +24,7 @@ from verifier import verify_html  # noqa: E402
 
 
 def main() -> int:
-    out_root = Path(os.path.expanduser("~/dev_genius/experiments/kernals/results/loktar_showcase_848"))
+    out_root = Path("./results/webgl_self_repair_showcase")
     work_dir = out_root / "02_articulated_creature"
     ledger_path = out_root / "verified_ledger.sqlite"
     summary_path = work_dir / "run_summary.json"
