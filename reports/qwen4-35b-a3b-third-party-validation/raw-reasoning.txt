@@ -1,0 +1,30 @@
+[thinking]
+The classic riddle: "All but 9 run away" means 9 remain. Answer: 9.
+
+Explain step by step.
+
+[answer]
+## Answer: 9 sheep
+
+### Step-by-step reasoning
+
+**Step 1: Identify what the question is really asking.**
+We start with 17 sheep and want to know how many remain after some run away.
+
+**Step 2: Parse the phrase "all but 9 run away."**
+This is the tricky part. The phrase "all but X" means "everything except X." So the sentence says:
+
+> All of the sheep run away, **except** 9 of them.
+
+**Step 3: Determine which group is which.**
+- Sheep that ran away: 17 − 9 = 8
+- Sheep that stayed: 9
+
+**Step 4: Answer the question.**
+The question asks how many are *left* — that is, the ones that did **not** run away. That's the 9.
+
+### Why people get this wrong
+
+The most common mistake is to see "17" and "9" and immediately compute 17 − 9 = 8, assuming the 9 is the number that ran away. But the sentence structure makes "9" the exception — the group that *stayed*.
+
+Another way to see it: if 8 were left, the sentence would have to read "all but 8 run away," or more plainly, "8 ran away." The wording deliberately hides the answer inside the question itself.
