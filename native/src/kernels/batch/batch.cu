@@ -252,6 +252,7 @@ struct BatchedAttnKernelParams {
   ActT* out;
   float* thermal_heat;
   int thermal_max_pages;
+  int single_split_max_keys;
 };
 
 template <typename KV>
@@ -472,7 +473,7 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
   // For old_end <= kSingleSplitMaxKeys, owner (rank 0) runs the full single-split reduction order so
   // B-varying split counts (16/8/4/3/2/1) produce 0-ULP bit-identical attention outputs across all B.
   const int old_end = FULL ? p0 : (p0 < WIN ? p0 : WIN);
-  const bool single_split = (old_end <= kSingleSplitMaxKeys);
+  const bool single_split = (old_end <= p.single_split_max_keys);
   constexpr int STEP = KW * 2 * U;
   constexpr int TILE = 2 * STEP;
   const int stride = single_split ? TILE : (p.splits * TILE);
@@ -1129,6 +1130,35 @@ __global__ void __launch_bounds__(256) batched_router_logits_kernel(const ActT* 
   }
 }
 
+// Fast 128-CTA M=1 specialization of batched_router_logits_kernel: one warp per expert row,
+// zero shared memory or barrier, identical 9x8 FMA + wsum reduction order (0-ULP bit-exact).
+__global__ void __launch_bounds__(32) batched_router_logits_m1_kernel(const ActT* __restrict__ x,
+                                                                      const ActT* __restrict__ w,
+                                                                      float* __restrict__ out) {
+  constexpr int CH = H_DIM / (8 * 32);  // 9
+  const int lane = threadIdx.x;
+  const int row = blockIdx.x;
+  const ActT* wr = w + std::size_t(row) * H_DIM;
+  uint4 wv[CH], xv[CH];
+#pragma unroll
+  for (int i = 0; i < CH; ++i) {
+    const int col = (i * 32 + lane) * 8;
+    wv[i] = __ldg(reinterpret_cast<const uint4*>(wr + col));
+    xv[i] = __ldg(reinterpret_cast<const uint4*>(x + col));
+  }
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < CH; ++i) {
+    float wf[8], xf[8];
+    unpack8(wv[i], wf);
+    unpack8(xv[i], xf);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) acc = fmaf(wf[j], xf[j], acc);
+  }
+  const float s = wsum(acc);
+  if (lane == 0) out[row] = s;
+}
+
 // Deterministic M-invariant message gates (4 tiny kernels, 0 ULP across all M >= 1):
 // 1. gate_inputs: 1 CTA per (t, g), 576 threads x 4 floats.
 __global__ void __launch_bounds__(H_DIM / 4) batched_gate_inputs_kernel(const float* __restrict__ h, bool h_shared,
@@ -1474,6 +1504,7 @@ void batched_attn_decode(const BatchedAttnArgs& a, cudaStream_t stream) {
   kp.out = a.out;
   kp.thermal_heat = full ? a.thermal_heat : nullptr;
   kp.thermal_max_pages = full ? a.thermal_max_pages : 0;
+  kp.single_split_max_keys = a.bw_invariant_single_split ? kSingleSplitMaxKeys : 0;
 
   if (full) {
     if (a.cache_fp8 && a.cache_v4) {
@@ -1683,8 +1714,12 @@ void batched_head_scale_softcap(const float* in, const float* scale, int M, int 
 
 void batched_router_logits(const ActT* x, const ActT* w, int M, float* out, cudaStream_t stream) {
   require(x && w && out && M >= 1, "batched_router_logits: bad args");
-  const dim3 grid(16, (M + 7) / 8);
-  batched_router_logits_kernel<<<grid, 256, 0, stream>>>(x, w, M, out);
+  if (M == 1) {
+    batched_router_logits_m1_kernel<<<128, 32, 0, stream>>>(x, w, out);
+  } else {
+    const dim3 grid(16, (M + 7) / 8);
+    batched_router_logits_kernel<<<grid, 256, 0, stream>>>(x, w, M, out);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 
