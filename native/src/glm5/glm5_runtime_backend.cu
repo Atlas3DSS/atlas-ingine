@@ -1,5 +1,7 @@
 #include "glm5/glm5_runtime_backend.h"
 
+#include "core/host_memory.h"
+
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
@@ -268,6 +270,13 @@ void Glm5LiveSession::sync_committed_from_runner() {
   std::lock_guard<std::recursive_mutex> lock(mu_);
   if (runner_ == nullptr) return;
   const auto live = runner_->committed_tokens_slot(slot_);
+  if (live.size() >= committed_tokens_.size() && !committed_tokens_.empty() &&
+      committed_tokens_.back() == live[committed_tokens_.size() - 1] &&
+      committed_tokens_.front() == live.front()) {
+    committed_tokens_.insert(committed_tokens_.end(),
+                             live.begin() + static_cast<std::ptrdiff_t>(committed_tokens_.size()), live.end());
+    return;
+  }
   committed_tokens_.assign(live.begin(), live.end());
 }
 
@@ -1642,7 +1651,24 @@ void register_glm5_cuda_backend() {
           }
           bcfg.tier_config.hot_vram_budget_bytes =
               rt.deep_vram_budget_bytes > 0 ? rt.deep_vram_budget_bytes : std::numeric_limits<std::uint64_t>::max();
-          bcfg.tier_config.warm_ram_budget_bytes = rt.deep_host_ram_budget_bytes;
+          if (rt.deep_host_ram_budget_bytes == 0) {
+            // Match CLI --deep-host-ram-gb contract (0 = auto MemAvailable minus 32 GiB safety reserve)
+            // and DeepSeekGpuBackend behavior so VRAM-overflowing experts pin into WARM HostRegion
+            // instead of dropping to COLD disk reads.
+            const std::uint64_t avail_ram = ingine::mem_available_bytes();
+            constexpr std::uint64_t kHostSafetyReserve = 32ULL << 30;
+            constexpr std::uint64_t kSmallHostReserve = 4ULL << 30;
+            if (avail_ram > kHostSafetyReserve) {
+              bcfg.tier_config.warm_ram_budget_bytes = avail_ram - kHostSafetyReserve;
+            } else if (avail_ram > kSmallHostReserve) {
+              bcfg.tier_config.warm_ram_budget_bytes =
+                  std::min<std::uint64_t>(avail_ram / 2u, avail_ram - kSmallHostReserve);
+            } else {
+              bcfg.tier_config.warm_ram_budget_bytes = 0ULL;
+            }
+          } else {
+            bcfg.tier_config.warm_ram_budget_bytes = rt.deep_host_ram_budget_bytes;
+          }
           if (rt.deep_kv_reserve_bytes > 0) {
             bcfg.kv_workspace_reserve_bytes = rt.deep_kv_reserve_bytes;
           }

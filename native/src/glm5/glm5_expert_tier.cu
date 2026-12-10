@@ -4,10 +4,18 @@
 #include "glm5/glm5_quant_cpu.h"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
+#include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
+#include <thread>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 namespace ingine::glm5 {
 namespace {
@@ -35,6 +43,160 @@ std::uint64_t expert_slice_bytes(const Glm5GgufTensor& t, int n_expert, const st
 }
 
 }  // namespace
+
+struct Glm5ExpertTierManager::ColdIoPool {
+  explicit ColdIoPool(int num_workers) {
+    if (num_workers <= 0) return;
+    workers_.reserve(static_cast<std::size_t>(num_workers));
+    for (int i = 0; i < num_workers; ++i) {
+      workers_.emplace_back([this]() { worker_loop(); });
+    }
+  }
+
+  ~ColdIoPool() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+    }
+    cv_start_.notify_all();
+    for (auto& t : workers_) {
+      if (t.joinable()) t.join();
+    }
+  }
+
+  int num_workers() const noexcept { return static_cast<int>(workers_.size()); }
+
+  // Runs fn(i) for i in [0, count) across pool workers while simultaneously invoking
+  // on_ready(i) on the calling thread as soon as task i completes (streaming DMA overlap).
+  template <class WorkFn, class ReadyFn>
+  void run_streaming(int count, WorkFn&& work_fn, ReadyFn&& ready_fn) {
+    if (count <= 0) return;
+    if (workers_.empty() || count == 1) {
+      for (int i = 0; i < count; ++i) {
+        work_fn(i);
+        ready_fn(i);
+      }
+      return;
+    }
+
+    std::vector<std::atomic<std::uint8_t>> done(static_cast<std::size_t>(count));
+    for (auto& d : done) d.store(0u, std::memory_order_relaxed);
+    std::atomic<int> next_idx{0};
+    std::atomic<int> completed{0};
+    std::exception_ptr first_err = nullptr;
+    std::mutex err_mu;
+    std::mutex item_mu;
+    std::condition_variable cv_item;
+
+    auto task_runner = [&]() {
+      while (true) {
+        const int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= count) break;
+        try {
+          work_fn(idx);
+        } catch (...) {
+          std::lock_guard<std::mutex> elk(err_mu);
+          if (!first_err) first_err = std::current_exception();
+        }
+        done[static_cast<std::size_t>(idx)].store(1u, std::memory_order_release);
+        completed.fetch_add(1, std::memory_order_release);
+        {
+          std::lock_guard<std::mutex> ilk(item_mu);
+        }
+        cv_item.notify_one();
+      }
+    };
+
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      active_fn_ = task_runner;
+      pending_workers_ = static_cast<int>(workers_.size());
+      ++generation_;
+    }
+    cv_start_.notify_all();
+
+    // Main thread dispatches ready_fn (DMA submission) as soon as each task completes,
+    // helping with work when tasks remain and sleeping cleanly on cv_item otherwise.
+    std::vector<std::uint8_t> dispatched(static_cast<std::size_t>(count), 0u);
+    int dispatched_count = 0;
+    std::exception_ptr ready_err = nullptr;
+    while (dispatched_count < count) {
+      bool made_progress = false;
+      for (int i = 0; i < count; ++i) {
+        if (!dispatched[static_cast<std::size_t>(i)] &&
+            done[static_cast<std::size_t>(i)].load(std::memory_order_acquire) != 0u) {
+          dispatched[static_cast<std::size_t>(i)] = 1u;
+          ++dispatched_count;
+          made_progress = true;
+          if (!ready_err) {
+            try {
+              ready_fn(i);
+            } catch (...) {
+              ready_err = std::current_exception();
+            }
+          }
+        }
+      }
+      if (!made_progress) {
+        const int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+        if (idx < count) {
+          try {
+            work_fn(idx);
+          } catch (...) {
+            std::lock_guard<std::mutex> elk(err_mu);
+            if (!first_err) first_err = std::current_exception();
+          }
+          done[static_cast<std::size_t>(idx)].store(1u, std::memory_order_release);
+          completed.fetch_add(1, std::memory_order_release);
+        } else {
+          std::unique_lock<std::mutex> ilk(item_mu);
+          cv_item.wait(ilk, [&]() { return completed.load(std::memory_order_acquire) > dispatched_count; });
+        }
+      }
+    }
+
+    // Wait for all workers to leave task_runner before stack locals unwind.
+    {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_done_.wait(lk, [this]() { return pending_workers_ == 0; });
+      active_fn_ = nullptr;
+    }
+
+    if (first_err) std::rethrow_exception(first_err);
+    if (ready_err) std::rethrow_exception(ready_err);
+  }
+
+ private:
+  void worker_loop() {
+    std::uint64_t seen_gen = 0;
+    while (true) {
+      std::function<void()> fn;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_start_.wait(lk, [&]() { return stop_ || generation_ != seen_gen; });
+        if (stop_) return;
+        seen_gen = generation_;
+        fn = active_fn_;
+      }
+      if (fn) fn();
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (--pending_workers_ == 0) {
+          cv_done_.notify_one();
+        }
+      }
+    }
+  }
+
+  std::vector<std::thread> workers_;
+  std::mutex mu_;
+  std::condition_variable cv_start_;
+  std::condition_variable cv_done_;
+  std::function<void()> active_fn_;
+  std::uint64_t generation_ = 0;
+  int pending_workers_ = 0;
+  bool stop_ = false;
+};
 
 Glm5ExpertTierManager::Glm5ExpertTierManager(const Glm5Config& cfg, const Glm5GgufSet& gguf,
                                              Glm5ExpertTierConfig tier_cfg)
@@ -189,15 +351,81 @@ void Glm5ExpertTierManager::init_placements_and_tiers() {
     layers_[static_cast<std::size_t>(il)].all_hot = all_hot;
   }
 
+  // Pre-resolve Safetensors per-expert NVFP4/BF16 descriptors once at load time so
+  // hot/warm population and cold misses never hash strings, re-open shards, or re-read scalars.
+  if (safetensors_ != nullptr) {
+    const int H = cfg_.n_embd;
+    st_expert_descs_.resize(static_cast<std::size_t>(cfg_.n_layers) * static_cast<std::size_t>(cfg_.n_expert));
+    for (int il = 0; il < cfg_.n_layers; ++il) {
+      const auto& lay = layers_[static_cast<std::size_t>(il)];
+      if (!lay.is_moe) continue;
+      for (int e = 0; e < cfg_.n_expert; ++e) {
+        auto& desc = st_expert_descs_[static_cast<std::size_t>(il) * cfg_.n_expert + e];
+        const std::string ep = lay.st_layer_prefix + std::to_string(e) + ".";
+        if (lay.gate_type == kGlm5TypeModelOptNvfp4) {
+          desc.gate_fp4 = safetensors_->resolve_nvfp4_desc(ep + "gate_proj", lay.ff_exp, H);
+        } else {
+          desc.gate_bf16 = safetensors_->resolve_bf16_desc(ep + "gate_proj.weight");
+        }
+        if (lay.up_type == kGlm5TypeModelOptNvfp4) {
+          desc.up_fp4 = safetensors_->resolve_nvfp4_desc(ep + "up_proj", lay.ff_exp, H);
+        } else {
+          desc.up_bf16 = safetensors_->resolve_bf16_desc(ep + "up_proj.weight");
+        }
+        if (lay.down_type == kGlm5TypeModelOptNvfp4) {
+          desc.down_fp4 = safetensors_->resolve_nvfp4_desc(ep + "down_proj", H, lay.ff_exp);
+        } else {
+          desc.down_bf16 = safetensors_->resolve_bf16_desc(ep + "down_proj.weight");
+        }
+        desc.valid = true;
+      }
+    }
+  }
+
+  // Create lightweight cold/warm I/O worker pool bounded by CPU affinity (never oversubscribing).
+  if ((cold_count_ > 0 || (warm_count_ > 0 && safetensors_ != nullptr)) && !cold_io_pool_) {
+    int avail_cpus = static_cast<int>(std::thread::hardware_concurrency());
+#ifdef __linux__
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    if (::sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+      const int aff = CPU_COUNT(&cpuset);
+      if (aff > 0) avail_cpus = std::min(avail_cpus > 0 ? avail_cpus : aff, aff);
+    }
+#endif
+    // Main thread also participates in run_streaming, so workers = avail_cpus - 1 capped at 3 (<=4 total threads).
+    const int workers = std::min<int>(3, std::max<int>(0, avail_cpus - 1));
+    if (workers > 0) {
+      cold_io_pool_ = std::make_unique<ColdIoPool>(workers);
+    }
+  }
+
   // Populate WARM HostRegion.
   if (total_warm_bytes_ > 0) {
     warm_region_ = ingine::HostRegion(static_cast<std::size_t>(total_warm_bytes_));
     if (safetensors_ != nullptr) {
+      std::vector<std::pair<int, int>> warm_list;
+      warm_list.reserve(static_cast<std::size_t>(warm_count_));
       for (int il = 0; il < cfg_.n_layers; ++il) {
         if (!layers_[static_cast<std::size_t>(il)].is_moe) continue;
         for (int e = 0; e < cfg_.n_expert; ++e) {
+          if (placements_[static_cast<std::size_t>(il) * cfg_.n_expert + e].tier == Tier::Warm) {
+            warm_list.emplace_back(il, e);
+          }
+        }
+      }
+      if (cold_io_pool_ != nullptr && warm_list.size() > 1) {
+        cold_io_pool_->run_streaming(
+            static_cast<int>(warm_list.size()),
+            [&](int idx) {
+              const auto [il, e] = warm_list[static_cast<std::size_t>(idx)];
+              const auto& pl = placements_[static_cast<std::size_t>(il) * cfg_.n_expert + e];
+              copy_expert_bundle_to_host(il, e, reinterpret_cast<std::byte*>(warm_region_.data() + pl.offset));
+            },
+            [](int) {});
+      } else {
+        for (const auto& [il, e] : warm_list) {
           const auto& pl = placements_[static_cast<std::size_t>(il) * cfg_.n_expert + e];
-          if (pl.tier != Tier::Warm) continue;
           copy_expert_bundle_to_host(il, e, reinterpret_cast<std::byte*>(warm_region_.data() + pl.offset));
         }
       }
@@ -233,9 +461,13 @@ void Glm5ExpertTierManager::init_placements_and_tiers() {
     if (tier_cfg_.pin_warm_host_memory) {
       (void)warm_region_.register_with_cuda();
     }
+    if (cold_count_ == 0) {
+      // No cold experts remain; release startup I/O workers to keep runtime idle threads minimal.
+      cold_io_pool_.reset();
+    }
   }
 
-  // Size LRU cache for any non-HOT experts.
+  // Size LRU cache and bounce ring for any non-HOT experts.
   if (warm_count_ + cold_count_ > 0) {
     const int min_required = std::max(cfg_.n_expert_used, tier_cfg_.min_lru_slots);
     const int by_budget = (max_bundle_bytes_ > 0)
@@ -243,7 +475,17 @@ void Glm5ExpertTierManager::init_placements_and_tiers() {
                               : 0;
     const int total_non_hot = static_cast<int>(std::min<std::uint64_t>(warm_count_ + cold_count_, 1000000ull));
     configured_lru_slots_ = std::max(min_required, std::min(total_non_hot, std::max(min_required, by_budget)));
-    bounce_ = ingine::PinnedBounceRing(tier_cfg_.bounce_slots, static_cast<std::size_t>(max_bundle_bytes_));
+    // Keep at least max(8, k_used) bounce slots so all active misses in a decode layer pipeline without blocking.
+    const int eff_bounce_slots = std::max(tier_cfg_.bounce_slots, std::max(8, cfg_.n_expert_used));
+    bounce_ = ingine::PinnedBounceRing(eff_bounce_slots, static_cast<std::size_t>(max_bundle_bytes_));
+    check_cuda(cudaEventCreateWithFlags(&ev_route_ready_, cudaEventDisableTiming),
+               "Glm5ExpertTierManager cudaEventCreateWithFlags ev_route_ready");
+    check_cuda(cudaEventCreateWithFlags(&ev_topk_d2h_done_, cudaEventDisableTiming),
+               "Glm5ExpertTierManager cudaEventCreateWithFlags ev_topk_d2h_done");
+    scratch_vram_ptrs_.assign(static_cast<std::size_t>(cfg_.n_expert), nullptr);
+    scratch_seen_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
+    scratch_miss_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
+    scratch_advised_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
   }
 
   ensure_ready();
@@ -252,6 +494,26 @@ void Glm5ExpertTierManager::init_placements_and_tiers() {
 void Glm5ExpertTierManager::copy_expert_bundle_to_host(int il, int e, std::byte* dst_bundle) const {
   const auto& lay = layers_[static_cast<std::size_t>(il)];
   if (safetensors_ != nullptr) {
+    const std::size_t idx = static_cast<std::size_t>(il) * cfg_.n_expert + e;
+    if (idx < st_expert_descs_.size() && st_expert_descs_[idx].valid) {
+      const auto& d = st_expert_descs_[idx];
+      if (lay.gate_type == kGlm5TypeModelOptNvfp4) {
+        safetensors_->read_nvfp4_desc_into(d.gate_fp4, dst_bundle);
+      } else {
+        safetensors_->read_bf16_desc_into(d.gate_bf16, dst_bundle);
+      }
+      if (lay.up_type == kGlm5TypeModelOptNvfp4) {
+        safetensors_->read_nvfp4_desc_into(d.up_fp4, dst_bundle + lay.up_rel_off);
+      } else {
+        safetensors_->read_bf16_desc_into(d.up_bf16, dst_bundle + lay.up_rel_off);
+      }
+      if (lay.down_type == kGlm5TypeModelOptNvfp4) {
+        safetensors_->read_nvfp4_desc_into(d.down_fp4, dst_bundle + lay.down_rel_off);
+      } else {
+        safetensors_->read_bf16_desc_into(d.down_bf16, dst_bundle + lay.down_rel_off);
+      }
+      return;
+    }
     const int H = cfg_.n_embd;
     const std::string ep = lay.st_layer_prefix + std::to_string(e) + ".";
     auto copy_proj = [&](const std::string& pfx, std::uint32_t tid, int out_d, int in_d, std::byte* dst) {
@@ -274,22 +536,55 @@ void Glm5ExpertTierManager::copy_expert_bundle_to_host(int il, int e, std::byte*
                    dst_bundle + lay.down_rel_off);
 }
 
+void Glm5ExpertTierManager::advise_cold_expert_willneed(int il, int e) const noexcept {
+  const auto& lay = layers_[static_cast<std::size_t>(il)];
+  if (safetensors_ != nullptr) {
+    const std::size_t idx = static_cast<std::size_t>(il) * cfg_.n_expert + e;
+    if (idx < st_expert_descs_.size() && st_expert_descs_[idx].valid) {
+      const auto& d = st_expert_descs_[idx];
+      auto adv_proj = [&](std::uint32_t tid, const Glm5StNvfp4Desc& fp4, const Glm5StBf16Desc& bf16) {
+        if (tid == kGlm5TypeModelOptNvfp4) {
+          safetensors_->advise_willneed(fp4.weight_shard, fp4.weight_offset, fp4.weight_nbytes);
+          safetensors_->advise_willneed(fp4.scales_shard, fp4.scales_offset_file, fp4.scales_nbytes);
+        } else if (bf16.raw_bf16) {
+          safetensors_->advise_willneed(bf16.shard_index, bf16.abs_offset, bf16.nbytes);
+        }
+      };
+      adv_proj(lay.gate_type, d.gate_fp4, d.gate_bf16);
+      adv_proj(lay.up_type, d.up_fp4, d.up_bf16);
+      adv_proj(lay.down_type, d.down_fp4, d.down_bf16);
+    }
+    return;
+  }
+  if (mmap_.has_value()) {
+    mmap_->advise_span_willneed(lay.span_gate, static_cast<std::uint64_t>(e) * lay.gate_exp_bytes,
+                                static_cast<std::size_t>(lay.gate_exp_bytes));
+    mmap_->advise_span_willneed(lay.span_up, static_cast<std::uint64_t>(e) * lay.up_exp_bytes,
+                                static_cast<std::size_t>(lay.up_exp_bytes));
+    mmap_->advise_span_willneed(lay.span_down, static_cast<std::uint64_t>(e) * lay.down_exp_bytes,
+                                static_cast<std::size_t>(lay.down_exp_bytes));
+  }
+}
+
 void Glm5ExpertTierManager::populate_hot_vram() {
   if (total_hot_bytes_ == 0 || hot_vram_.p != nullptr) return;
   hot_vram_ = ingine::DeviceBuffer(static_cast<std::size_t>(total_hot_bytes_));
   if (safetensors_ != nullptr) {
-    std::vector<std::byte> stage(static_cast<std::size_t>(max_bundle_bytes_));
+    ingine::PinnedBounceRing stage_ring(2, static_cast<std::size_t>(max_bundle_bytes_));
+    auto* hot_base = static_cast<std::uint8_t*>(hot_vram_.p);
     for (int il = 0; il < cfg_.n_layers; ++il) {
       const auto& lay = layers_[static_cast<std::size_t>(il)];
       if (!lay.is_moe) continue;
       for (int e = 0; e < cfg_.n_expert; ++e) {
         const auto& pl = placements_[static_cast<std::size_t>(il) * cfg_.n_expert + e];
         if (pl.tier != Tier::Hot) continue;
-        copy_expert_bundle_to_host(il, e, stage.data());
-        hot_vram_.copy_from_host(stage.data(), static_cast<std::size_t>(lay.bundle_bytes),
-                                 static_cast<std::size_t>(pl.offset));
+        const auto slot = stage_ring.acquire();
+        copy_expert_bundle_to_host(il, e, reinterpret_cast<std::byte*>(slot.ptr));
+        dma_.copy_h2d_async(hot_base + pl.offset, slot.ptr, static_cast<std::size_t>(lay.bundle_bytes));
+        stage_ring.mark_submitted(slot.index, dma_.stream());
       }
     }
+    dma_.synchronize();
     rebuild_all_hot_pointer_tables();
     return;
   }
@@ -397,21 +692,41 @@ void Glm5ExpertTierManager::destroy_slot_events() noexcept {
 }
 
 Glm5ExpertTierManager::~Glm5ExpertTierManager() {
+  cold_io_pool_.reset();
   sync_all_slot_readers();
   try {
     dma_.synchronize();
   } catch (...) {
   }
   destroy_slot_events();
+  if (ev_topk_d2h_done_ != nullptr) {
+    (void)cudaEventDestroy(ev_topk_d2h_done_);
+    ev_topk_d2h_done_ = nullptr;
+  }
+  if (ev_route_ready_ != nullptr) {
+    (void)cudaEventDestroy(ev_route_ready_);
+    ev_route_ready_ = nullptr;
+  }
+}
+
+void Glm5ExpertTierManager::ensure_topk_pinned(std::size_t count) {
+  if (count <= topk_pinned_cap_) return;
+  if (topk_pinned_cap_ > 0) {
+    dma_.synchronize();
+  }
+  topk_pinned_cap_ = std::max<std::size_t>(count, 64u);
+  h_topk_pinned_ = ingine::MappedHostBuffer(topk_pinned_cap_ * sizeof(std::int32_t));
 }
 
 void Glm5ExpertTierManager::ensure_slice_ptr_buffers(std::size_t count) {
   if (count <= slice_ptr_cap_) return;
+  if (slice_ptr_cap_ > 0) {
+    dma_.synchronize();
+  }
   slice_ptr_cap_ = count;
-  const std::size_t bytes = count * sizeof(void*);
-  d_slice_gate_ptrs_ = ingine::DeviceBuffer(bytes);
-  d_slice_up_ptrs_ = ingine::DeviceBuffer(bytes);
-  d_slice_down_ptrs_ = ingine::DeviceBuffer(bytes);
+  const std::size_t bytes = count * 3u * sizeof(void*);
+  h_slice_ptrs_pinned_ = ingine::MappedHostBuffer(bytes);
+  d_slice_ptrs_ = ingine::DeviceBuffer(bytes);
 }
 
 void Glm5ExpertTierManager::ensure_group_buffers(int T, int k_used, int n_expert, int H,
@@ -471,10 +786,9 @@ std::uint64_t Glm5ExpertTierManager::park_weights(std::uint64_t /*target_free_by
   lru_slab_ = ingine::VramLruSlab{};
   destroy_slot_events();
 
-  freed += d_slice_gate_ptrs_.bytes + d_slice_up_ptrs_.bytes + d_slice_down_ptrs_.bytes;
-  d_slice_gate_ptrs_ = ingine::DeviceBuffer{};
-  d_slice_up_ptrs_ = ingine::DeviceBuffer{};
-  d_slice_down_ptrs_ = ingine::DeviceBuffer{};
+  freed += d_slice_ptrs_.bytes;
+  d_slice_ptrs_ = ingine::DeviceBuffer{};
+  h_slice_ptrs_pinned_ = ingine::MappedHostBuffer{};
   slice_ptr_cap_ = 0;
   freed += release_group_buffers();
 
@@ -492,10 +806,9 @@ std::uint64_t Glm5ExpertTierManager::evict_caches(std::uint64_t target_free_byte
       freed += lru_slab_.total_bytes();
       lru_slab_ = ingine::VramLruSlab{};
       destroy_slot_events();
-      freed += d_slice_gate_ptrs_.bytes + d_slice_up_ptrs_.bytes + d_slice_down_ptrs_.bytes;
-      d_slice_gate_ptrs_ = ingine::DeviceBuffer{};
-      d_slice_up_ptrs_ = ingine::DeviceBuffer{};
-      d_slice_down_ptrs_ = ingine::DeviceBuffer{};
+      freed += d_slice_ptrs_.bytes;
+      d_slice_ptrs_ = ingine::DeviceBuffer{};
+      h_slice_ptrs_pinned_ = ingine::MappedHostBuffer{};
       slice_ptr_cap_ = 0;
     }
   }
@@ -505,10 +818,32 @@ std::uint64_t Glm5ExpertTierManager::evict_caches(std::uint64_t target_free_byte
   return freed;
 }
 
+bool Glm5ExpertTierManager::layer_all_hot(int layer_idx) const noexcept {
+  if (layer_idx < 0 || layer_idx >= static_cast<int>(layers_.size())) return true;
+  return layers_[static_cast<std::size_t>(layer_idx)].all_hot;
+}
+
+void Glm5ExpertTierManager::prefetch_topk_async(int layer_idx, const std::int32_t* d_topk_ids, int T,
+                                                cudaStream_t compute_stream) {
+  if (layer_idx < 0 || layer_idx >= cfg_.n_layers) return;
+  const auto& lay = layers_[static_cast<std::size_t>(layer_idx)];
+  if (!lay.is_moe || lay.all_hot) return;
+  ensure_ready();
+  const std::size_t n_topk = static_cast<std::size_t>(T) * static_cast<std::size_t>(cfg_.n_expert_used);
+  ensure_topk_pinned(n_topk);
+  check_cuda(cudaEventRecord(ev_route_ready_, compute_stream),
+             "Glm5ExpertTierManager cudaEventRecord ev_route_ready");
+  check_cuda(cudaStreamWaitEvent(dma_.stream(), ev_route_ready_, 0),
+             "Glm5ExpertTierManager cudaStreamWaitEvent dma wait route");
+  dma_.copy_d2h_async(h_topk_pinned_.data(), d_topk_ids, n_topk * sizeof(std::int32_t));
+  check_cuda(cudaEventRecord(ev_topk_d2h_done_, dma_.stream()),
+             "Glm5ExpertTierManager cudaEventRecord ev_topk_d2h_done");
+}
+
 void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_normed,
                                                 const std::int32_t* d_topk_ids, const float* d_topk_weights,
                                                 float* d_exp_hidden, float* d_moe_out, int T,
-                                                cudaStream_t compute_stream) {
+                                                cudaStream_t compute_stream, bool topk_already_prefetched) {
   if (layer_idx < 0 || layer_idx >= cfg_.n_layers) {
     throw std::out_of_range("Glm5ExpertTierManager::execute_moe_layer: layer_idx out of range");
   }
@@ -562,62 +897,85 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
     return;
   }
 
-  // Non-all-HOT layer: copy chunk top-k routing IDs, advise NVMe readahead for COLD experts,
-  // and execute deadlock-free token slices bounded by lru_slab_.capacity().
-  std::vector<std::int32_t> h_topk(static_cast<std::size_t>(T) * static_cast<std::size_t>(k_used));
-  check_cuda(cudaMemcpyAsync(h_topk.data(), d_topk_ids, h_topk.size() * sizeof(std::int32_t),
-                             cudaMemcpyDeviceToHost, compute_stream),
-             "Glm5ExpertTierManager cudaMemcpyAsync topk_ids D2H");
-  check_cuda(cudaStreamSynchronize(compute_stream), "Glm5ExpertTierManager sync topk_ids");
+  // Non-all-HOT layer: await pinned async top-k D2H on dma_ stream (leaving compute_stream
+  // running any overlapped shared-expert work), advise NVMe readahead for COLD experts,
+  // and execute deadlock-free token slices bounded by lru_slab_.capacity() with zero heap allocs.
+  if (!topk_already_prefetched) {
+    prefetch_topk_async(layer_idx, d_topk_ids, T, compute_stream);
+  }
+  check_cuda(cudaEventSynchronize(ev_topk_d2h_done_), "Glm5ExpertTierManager sync topk_d2h");
 
-  if (tier_cfg_.enable_willneed && cold_count_ > 0 && mmap_.has_value()) {
-    std::unordered_set<int> advised;
-    for (std::int32_t e : h_topk) {
+  const std::size_t n_topk = static_cast<std::size_t>(T) * static_cast<std::size_t>(k_used);
+  const auto* h_topk = static_cast<const std::int32_t*>(h_topk_pinned_.data());
+  const std::size_t layer_pl_base = static_cast<std::size_t>(layer_idx) * static_cast<std::size_t>(cfg_.n_expert);
+
+  if (tier_cfg_.enable_willneed && cold_count_ > 0) {
+    if (++advised_gen_counter_ == 0u) {
+      std::fill(scratch_advised_gen_.begin(), scratch_advised_gen_.end(), 0u);
+      advised_gen_counter_ = 1u;
+    }
+    const std::uint32_t ag = advised_gen_counter_;
+    for (std::size_t idx = 0; idx < n_topk; ++idx) {
+      const std::int32_t e = h_topk[idx];
       if (e < 0 || e >= cfg_.n_expert) {
         throw std::out_of_range("Glm5ExpertTierManager: routed expert id out of range");
       }
-      const auto& pl = placements_[static_cast<std::size_t>(layer_idx) * cfg_.n_expert + e];
-      if (pl.tier == Tier::Cold && advised.insert(e).second) {
-        mmap_->advise_span_willneed(lay.span_gate, static_cast<std::uint64_t>(e) * lay.gate_exp_bytes,
-                                    static_cast<std::size_t>(lay.gate_exp_bytes));
-        mmap_->advise_span_willneed(lay.span_up, static_cast<std::uint64_t>(e) * lay.up_exp_bytes,
-                                    static_cast<std::size_t>(lay.up_exp_bytes));
-        mmap_->advise_span_willneed(lay.span_down, static_cast<std::uint64_t>(e) * lay.down_exp_bytes,
-                                    static_cast<std::size_t>(lay.down_exp_bytes));
+      const auto& pl = placements_[layer_pl_base + static_cast<std::size_t>(e)];
+      if (pl.tier == Tier::Cold && scratch_advised_gen_[static_cast<std::size_t>(e)] != ag) {
+        scratch_advised_gen_[static_cast<std::size_t>(e)] = ag;
+        advise_cold_expert_willneed(layer_idx, e);
       }
     }
   }
 
-  ensure_slice_ptr_buffers(static_cast<std::size_t>(T) * static_cast<std::size_t>(k_used));
+  ensure_slice_ptr_buffers(n_topk);
   const int lru_cap = std::max(k_used, lru_slab_.capacity());
   const std::uint8_t* hot_base = static_cast<const std::uint8_t*>(hot_vram_.p);
-
-  std::vector<const void*> h_gate_ptrs;
-  std::vector<const void*> h_up_ptrs;
-  std::vector<const void*> h_down_ptrs;
-  std::unordered_set<int> slice_non_hot;
-  std::vector<int> token_non_hot;
+  auto** h_ptrs_all = static_cast<const void**>(h_slice_ptrs_pinned_.data());
+  auto** d_ptrs_all = static_cast<const void**>(d_slice_ptrs_.p);
 
   int t_beg = 0;
   while (t_beg < T) {
-    slice_non_hot.clear();
+    scratch_non_hot_.clear();
+    if (++seen_gen_counter_ == 0u) {
+      std::fill(scratch_seen_gen_.begin(), scratch_seen_gen_.end(), 0u);
+      seen_gen_counter_ = 1u;
+    }
+    const std::uint32_t sg = seen_gen_counter_;
     int t_end = t_beg;
     while (t_end < T) {
-      std::unordered_set<int> trial = slice_non_hot;
+      // Count how many distinct new non-HOT experts token t_end would add.
+      int added = 0;
       for (int i = 0; i < k_used; ++i) {
         const int e = h_topk[static_cast<std::size_t>(t_end) * k_used + i];
         if (e < 0 || e >= cfg_.n_expert) {
           throw std::out_of_range("Glm5ExpertTierManager: routed expert id out of range");
         }
-        const auto& pl = placements_[static_cast<std::size_t>(layer_idx) * cfg_.n_expert + e];
-        if (pl.tier != Tier::Hot) trial.insert(e);
+        const auto& pl = placements_[layer_pl_base + static_cast<std::size_t>(e)];
+        if (pl.tier != Tier::Hot && scratch_seen_gen_[static_cast<std::size_t>(e)] != sg) {
+          bool dup_in_tok = false;
+          for (int j = 0; j < i; ++j) {
+            if (h_topk[static_cast<std::size_t>(t_end) * k_used + j] == e) {
+              dup_in_tok = true;
+              break;
+            }
+          }
+          if (!dup_in_tok) ++added;
+        }
       }
-      if (static_cast<int>(trial.size()) > lru_cap && t_end > t_beg) {
+      if (static_cast<int>(scratch_non_hot_.size()) + added > lru_cap && t_end > t_beg) {
         break;
       }
-      slice_non_hot = std::move(trial);
+      for (int i = 0; i < k_used; ++i) {
+        const int e = h_topk[static_cast<std::size_t>(t_end) * k_used + i];
+        const auto& pl = placements_[layer_pl_base + static_cast<std::size_t>(e)];
+        if (pl.tier != Tier::Hot && scratch_seen_gen_[static_cast<std::size_t>(e)] != sg) {
+          scratch_seen_gen_[static_cast<std::size_t>(e)] = sg;
+          scratch_non_hot_.push_back(e);
+        }
+      }
       ++t_end;
-      if (static_cast<int>(slice_non_hot.size()) >= lru_cap) {
+      if (static_cast<int>(scratch_non_hot_.size()) >= lru_cap) {
         break;
       }
     }
@@ -626,26 +984,39 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
     ++pin_gen_;
 
     // Pin all currently resident LRU hits first so subsequent misses never evict a hit from this slice.
-    std::vector<int> misses;
-    std::vector<int> slice_used_slots;
-    std::vector<std::uint8_t*> expert_vram_ptrs(static_cast<std::size_t>(cfg_.n_expert), nullptr);
-    for (int e : slice_non_hot) {
-      const auto& pl = placements_[static_cast<std::size_t>(layer_idx) * cfg_.n_expert + e];
+    scratch_misses_.clear();
+    scratch_used_slots_.clear();
+    if (++miss_gen_counter_ == 0u) {
+      std::fill(scratch_miss_gen_.begin(), scratch_miss_gen_.end(), 0u);
+      miss_gen_counter_ = 1u;
+    }
+    const std::uint32_t mg = miss_gen_counter_;
+
+    for (int e : scratch_non_hot_) {
+      const auto& pl = placements_[layer_pl_base + static_cast<std::size_t>(e)];
       const int hit_slot = lru_slab_.touch_and_pin(expert_key(layer_idx, e), pin_gen_, pl.priority);
       if (hit_slot >= 0) {
-        expert_vram_ptrs[static_cast<std::size_t>(e)] = lru_slab_.slot_ptr(hit_slot);
-        slice_used_slots.push_back(hit_slot);
+        scratch_vram_ptrs_[static_cast<std::size_t>(e)] = lru_slab_.slot_ptr(hit_slot);
+        scratch_used_slots_.push_back(hit_slot);
       } else {
-        misses.push_back(e);
+        scratch_misses_.push_back(e);
+        scratch_miss_gen_[static_cast<std::size_t>(e)] = mg;
       }
     }
 
-    bool any_dma = false;
-    for (int e : misses) {
-      const auto& pl = placements_[static_cast<std::size_t>(layer_idx) * cfg_.n_expert + e];
+    struct ColdTask {
+      int e = 0;
+      std::uint8_t* vram_ptr = nullptr;
+      ingine::PinnedBounceRing::Slot bounce_slot{};
+    };
+    std::vector<ColdTask> cold_tasks;
+
+    // Submit all WARM H2D DMAs first so PCIe stays busy while any COLD experts are read from storage.
+    for (int e : scratch_misses_) {
+      const auto& pl = placements_[layer_pl_base + static_cast<std::size_t>(e)];
       const auto acq = lru_slab_.acquire(expert_key(layer_idx, e), pin_gen_, pl.priority);
       if (acq.evicted) ++evictions_;
-      slice_used_slots.push_back(acq.slot);
+      scratch_used_slots_.push_back(acq.slot);
       if (acq.slot >= 0 && static_cast<std::size_t>(acq.slot) < slot_has_reader_.size() &&
           slot_has_reader_[static_cast<std::size_t>(acq.slot)]) {
         // Order prior compute-stream kernel readers before DMA overwrites this reused LRU slot.
@@ -654,6 +1025,7 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
         slot_has_reader_[static_cast<std::size_t>(acq.slot)] = false;
         ++reader_wait_events_;
       }
+      scratch_vram_ptrs_[static_cast<std::size_t>(e)] = acq.vram_ptr;
       if (pl.tier == Tier::Warm) {
         if (warm_region_.registered()) {
           dma_.copy_h2d_async(acq.vram_ptr, warm_region_.data() + pl.offset,
@@ -665,59 +1037,77 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
           bounce_.mark_submitted(slot.index, dma_.stream());
         }
         ++warm_hits_;
+        h2d_bytes_ += lay.bundle_bytes;
       } else {
-        const auto slot = bounce_.acquire();
-        copy_expert_bundle_to_host(layer_idx, e, reinterpret_cast<std::byte*>(slot.ptr));
-        dma_.copy_h2d_async(acq.vram_ptr, slot.ptr, static_cast<std::size_t>(lay.bundle_bytes));
-        bounce_.mark_submitted(slot.index, dma_.stream());
-        ++cold_hits_;
+        cold_tasks.push_back(ColdTask{e, acq.vram_ptr, {}});
       }
-      h2d_bytes_ += lay.bundle_bytes;
-      expert_vram_ptrs[static_cast<std::size_t>(e)] = acq.vram_ptr;
-      any_dma = true;
     }
 
-    if (any_dma) {
-      dma_.record_and_wait_on(compute_stream);
+    // Stream COLD misses in chunks up to bounce_.num_slots() with parallel pread + immediate per-task H2D DMA.
+    if (!cold_tasks.empty()) {
+      const int ring_cap = std::max(1, bounce_.num_slots());
+      for (std::size_t cbeg = 0; cbeg < cold_tasks.size(); cbeg += static_cast<std::size_t>(ring_cap)) {
+        const int ccnt = static_cast<int>(
+            std::min<std::size_t>(static_cast<std::size_t>(ring_cap), cold_tasks.size() - cbeg));
+        for (int i = 0; i < ccnt; ++i) {
+          cold_tasks[cbeg + static_cast<std::size_t>(i)].bounce_slot = bounce_.acquire();
+        }
+        auto read_one = [&](int i) {
+          const auto& ct = cold_tasks[cbeg + static_cast<std::size_t>(i)];
+          copy_expert_bundle_to_host(layer_idx, ct.e, reinterpret_cast<std::byte*>(ct.bounce_slot.ptr));
+        };
+        auto dma_one = [&](int i) {
+          const auto& ct = cold_tasks[cbeg + static_cast<std::size_t>(i)];
+          dma_.copy_h2d_async(ct.vram_ptr, ct.bounce_slot.ptr, static_cast<std::size_t>(lay.bundle_bytes));
+          bounce_.mark_submitted(ct.bounce_slot.index, dma_.stream());
+          ++cold_hits_;
+          h2d_bytes_ += lay.bundle_bytes;
+        };
+        if (cold_io_pool_ != nullptr && ccnt > 1) {
+          cold_io_pool_->run_streaming(ccnt, read_one, dma_one);
+        } else {
+          for (int i = 0; i < ccnt; ++i) {
+            read_one(i);
+            dma_one(i);
+          }
+        }
+      }
     }
 
-    // Count exact per-routing hits in this slice (Hot vs LRU-hit vs already accounted Warm/Cold misses).
-    std::unordered_set<int> miss_set(misses.begin(), misses.end());
-    h_gate_ptrs.resize(static_cast<std::size_t>(slice_T) * k_used);
-    h_up_ptrs.resize(static_cast<std::size_t>(slice_T) * k_used);
-    h_down_ptrs.resize(static_cast<std::size_t>(slice_T) * k_used);
+    // Populate contiguous pinned [gate | up | down] pointer block for this slice at disjoint offset 3*t_beg*k_used.
+    const std::size_t slice_n = static_cast<std::size_t>(slice_T) * static_cast<std::size_t>(k_used);
+    const std::size_t slice_ptr_off = static_cast<std::size_t>(t_beg) * static_cast<std::size_t>(k_used) * 3u;
+    const void** h_gate = h_ptrs_all + slice_ptr_off;
+    const void** h_up = h_gate + slice_n;
+    const void** h_down = h_up + slice_n;
+
     for (int dt = 0; dt < slice_T; ++dt) {
       for (int i = 0; i < k_used; ++i) {
         const std::size_t src_ti = static_cast<std::size_t>(t_beg + dt) * k_used + i;
         const std::size_t dst_ti = static_cast<std::size_t>(dt) * k_used + i;
         const int e = h_topk[src_ti];
-        const auto& pl = placements_[static_cast<std::size_t>(layer_idx) * cfg_.n_expert + e];
+        const auto& pl = placements_[layer_pl_base + static_cast<std::size_t>(e)];
         const std::uint8_t* ptr = nullptr;
         if (pl.tier == Tier::Hot) {
           ptr = hot_base + pl.offset;
           ++hot_hits_;
         } else {
-          ptr = expert_vram_ptrs[static_cast<std::size_t>(e)];
-          if (miss_set.find(e) == miss_set.end()) {
+          ptr = scratch_vram_ptrs_[static_cast<std::size_t>(e)];
+          if (scratch_miss_gen_[static_cast<std::size_t>(e)] != mg) {
             ++lru_hits_;
           }
         }
-        h_gate_ptrs[dst_ti] = ptr;
-        h_up_ptrs[dst_ti] = ptr + lay.up_rel_off;
-        h_down_ptrs[dst_ti] = ptr + lay.down_rel_off;
+        h_gate[dst_ti] = ptr;
+        h_up[dst_ti] = ptr + lay.up_rel_off;
+        h_down[dst_ti] = ptr + lay.down_rel_off;
       }
     }
 
-    const std::size_t ptr_bytes = h_gate_ptrs.size() * sizeof(void*);
-    check_cuda(cudaMemcpyAsync(d_slice_gate_ptrs_.p, h_gate_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice,
-                               compute_stream),
-               "cudaMemcpyAsync slice gate ptrs");
-    check_cuda(
-        cudaMemcpyAsync(d_slice_up_ptrs_.p, h_up_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, compute_stream),
-        "cudaMemcpyAsync slice up ptrs");
-    check_cuda(cudaMemcpyAsync(d_slice_down_ptrs_.p, h_down_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice,
-                               compute_stream),
-               "cudaMemcpyAsync slice down ptrs");
+    const void** d_gate = d_ptrs_all + slice_ptr_off;
+    const void** d_up = d_gate + slice_n;
+    const void** d_down = d_up + slice_n;
+    dma_.copy_h2d_async(const_cast<void**>(d_gate), h_gate, slice_n * 3u * sizeof(void*));
+    dma_.record_and_wait_on(compute_stream);
 
     const float* x_slice = d_normed + static_cast<std::size_t>(t_beg) * H;
     float* hidden_slice = d_exp_hidden + static_cast<std::size_t>(t_beg) * k_used * ff_exp;
@@ -725,14 +1115,13 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
     float* out_slice = d_moe_out + static_cast<std::size_t>(t_beg) * H;
 
     glm5_cuda_moe_gate_up_swiglu_ptrs(
-        x_slice, reinterpret_cast<const void* const*>(d_slice_gate_ptrs_.p),
-        reinterpret_cast<const void* const*>(d_slice_up_ptrs_.p), lay.gate_type, lay.up_type, hidden_slice,
+        x_slice, d_gate, d_up, lay.gate_type, lay.up_type, hidden_slice,
         slice_T, H, k_used, ff_exp, cfg_.swiglu_limit_exp, compute_stream);
     glm5_cuda_moe_down_accum_ptrs(
-        hidden_slice, w_slice, reinterpret_cast<const void* const*>(d_slice_down_ptrs_.p), lay.down_type,
+        hidden_slice, w_slice, d_down, lay.down_type,
         out_slice, slice_T, H, k_used, ff_exp, compute_stream);
 
-    for (int s : slice_used_slots) {
+    for (int s : scratch_used_slots_) {
       if (s >= 0 && static_cast<std::size_t>(s) < slot_read_done_.size()) {
         check_cuda(cudaEventRecord(slot_read_done_[static_cast<std::size_t>(s)], compute_stream),
                    "Glm5ExpertTierManager cudaEventRecord slot_read_done");
@@ -761,7 +1150,7 @@ Glm5ExpertTierStats Glm5ExpertTierManager::stats() const noexcept {
   s.willneed_bytes = mmap_.has_value() ? mmap_->total_willneed_bytes() : 0;
   s.hot_vram_bytes = hot_vram_.bytes;
   s.lru_vram_bytes = lru_slab_.total_bytes();
-  std::uint64_t ptr_bytes = d_slice_gate_ptrs_.bytes + d_slice_up_ptrs_.bytes + d_slice_down_ptrs_.bytes;
+  std::uint64_t ptr_bytes = d_slice_ptrs_.bytes;
   for (const auto& lay : layers_) {
     ptr_bytes += lay.d_all_hot_gate_ptrs.bytes + lay.d_all_hot_up_ptrs.bytes + lay.d_all_hot_down_ptrs.bytes;
   }

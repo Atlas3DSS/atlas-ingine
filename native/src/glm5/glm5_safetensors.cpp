@@ -331,6 +331,15 @@ std::vector<float> glm5_nvfp4_dequant_bundle_cpu(std::span<const std::byte> bund
   return out;
 }
 
+struct Glm5SafetensorsSet::ShardFdPool {
+  std::vector<int> fds;
+  ~ShardFdPool() {
+    for (int fd : fds) {
+      if (fd >= 0) ::close(fd);
+    }
+  }
+};
+
 Glm5SafetensorsSet::Glm5SafetensorsSet(const std::filesystem::path& model_dir) : model_dir_(model_dir) {
   load_dir(model_dir);
 }
@@ -414,6 +423,8 @@ void Glm5SafetensorsSet::load_dir(const std::filesystem::path& dir) {
   }
 
   shards_.reserve(shard_paths.size());
+  shard_fds_ = std::make_shared<ShardFdPool>();
+  shard_fds_->fds.reserve(shard_paths.size());
   for (std::size_t i = 0; i < shard_paths.size(); ++i) {
     Glm5StShardInfo sh;
     sh.path = shard_paths[i];
@@ -421,6 +432,11 @@ void Glm5SafetensorsSet::load_dir(const std::filesystem::path& dir) {
     if (!stat_path(sh.path, sh)) {
       throw std::runtime_error("Glm5SafetensorsSet: cannot stat shard " + sh.path.string());
     }
+    const int fd = ::open(sh.path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+      throw std::runtime_error("Glm5SafetensorsSet: cannot open shard " + sh.path.string());
+    }
+    shard_fds_->fds.push_back(fd);
     shards_.push_back(std::move(sh));
     parse_shard_header(i);
   }
@@ -434,16 +450,16 @@ void Glm5SafetensorsSet::load_dir(const std::filesystem::path& dir) {
   }
 }
 
+int Glm5SafetensorsSet::shard_fd(std::size_t shard_idx) const {
+  if (!shard_fds_ || shard_idx >= shard_fds_->fds.size() || shard_fds_->fds[shard_idx] < 0) {
+    throw std::runtime_error("Glm5SafetensorsSet: shard fd unavailable for shard " + std::to_string(shard_idx));
+  }
+  return shard_fds_->fds[shard_idx];
+}
+
 void Glm5SafetensorsSet::parse_shard_header(std::size_t shard_idx) {
   auto& sh = shards_[shard_idx];
-  const int fd = ::open(sh.path.c_str(), O_RDONLY);
-  if (fd < 0) throw std::runtime_error("Glm5SafetensorsSet: cannot open shard " + sh.path.string());
-  struct FdGuard {
-    int fd;
-    ~FdGuard() {
-      if (fd >= 0) ::close(fd);
-    }
-  } guard{fd};
+  const int fd = shard_fd(shard_idx);
 
   if (sh.file_size < 8) {
     throw std::runtime_error("Glm5SafetensorsSet: truncated safetensors file " + sh.path.string());
@@ -557,16 +573,24 @@ std::string Glm5SafetensorsSet::lm_head_name() const {
 
 void Glm5SafetensorsSet::read_raw_into(const Glm5StTensorEntry& t, std::byte* dst) const {
   if (t.nbytes == 0) return;
-  const auto& sh = shards_.at(t.shard_index);
-  const int fd = ::open(sh.path.c_str(), O_RDONLY);
-  if (fd < 0) throw std::runtime_error("Glm5SafetensorsSet: cannot open shard " + sh.path.string());
-  struct FdGuard {
-    int fd;
-    ~FdGuard() {
-      if (fd >= 0) ::close(fd);
-    }
-  } guard{fd};
+  const int fd = shard_fd(t.shard_index);
   pread_exact(fd, t.abs_offset, t.nbytes, dst, t.name);
+}
+
+void Glm5SafetensorsSet::read_slice_into(std::size_t shard_index, std::uint64_t abs_offset, std::uint64_t nbytes,
+                                         std::byte* dst) const {
+  if (nbytes == 0) return;
+  const int fd = shard_fd(shard_index);
+  pread_exact(fd, abs_offset, nbytes, dst, "shard_" + std::to_string(shard_index));
+}
+
+void Glm5SafetensorsSet::advise_willneed(std::size_t shard_index, std::uint64_t abs_offset,
+                                         std::uint64_t nbytes) const noexcept {
+  if (nbytes == 0 || !shard_fds_ || shard_index >= shard_fds_->fds.size()) return;
+  const int fd = shard_fds_->fds[shard_index];
+  if (fd >= 0) {
+    (void)::posix_fadvise(fd, static_cast<off_t>(abs_offset), static_cast<off_t>(nbytes), POSIX_FADV_WILLNEED);
+  }
 }
 
 std::vector<std::byte> Glm5SafetensorsSet::read_raw(std::string_view name) const {
@@ -675,46 +699,98 @@ bool Glm5SafetensorsSet::is_nvfp4_proj(std::string_view proj_prefix) const noexc
           ws2->dtype == "F32");
 }
 
-void Glm5SafetensorsSet::read_nvfp4_bundle_into(std::string_view proj_prefix, int expected_out_dim,
-                                                int expected_in_dim, std::byte* dst_bundle) const {
+Glm5StNvfp4Desc Glm5SafetensorsSet::resolve_nvfp4_desc(std::string_view proj_prefix, int expected_out_dim,
+                                                       int expected_in_dim) const {
   const std::string p(proj_prefix);
   const auto& w = at_tensor(p + ".weight");
   const auto& ws = at_tensor(p + ".weight_scale");
   const auto& ws2_t = at_tensor(p + ".weight_scale_2");
   if (w.dtype != "U8" || ws.dtype != "F8_E4M3" || ws2_t.dtype != "F32") {
-    throw std::invalid_argument("Glm5SafetensorsSet::read_nvfp4_bundle_into: invalid NVFP4 dtypes for " + p);
+    throw std::invalid_argument("Glm5SafetensorsSet::resolve_nvfp4_desc: invalid NVFP4 dtypes for " + p);
   }
   if ((expected_in_dim % 16) != 0) {
-    throw std::invalid_argument("Glm5SafetensorsSet::read_nvfp4_bundle_into: in_dim not divisible by 16");
+    throw std::invalid_argument("Glm5SafetensorsSet::resolve_nvfp4_desc: in_dim not divisible by 16");
   }
   check_shape_eq(w, {static_cast<std::uint64_t>(expected_out_dim), static_cast<std::uint64_t>(expected_in_dim / 2)});
   check_shape_eq(ws, {static_cast<std::uint64_t>(expected_out_dim), static_cast<std::uint64_t>(expected_in_dim / 16)});
-
-  const auto ws2_vec = read_f32(ws2_t.name);
-  if (ws2_vec.size() != 1 || !std::isfinite(ws2_vec[0]) || !(ws2_vec[0] > 0.0f)) {
-    throw std::invalid_argument("Glm5SafetensorsSet::read_nvfp4_bundle_into: invalid weight_scale_2 for " + p);
+  if (ws2_t.nbytes != sizeof(float)) {
+    throw std::invalid_argument("Glm5SafetensorsSet::resolve_nvfp4_desc: invalid weight_scale_2 size for " + p);
+  }
+  float ws2_val = 0.0f;
+  read_raw_into(ws2_t, reinterpret_cast<std::byte*>(&ws2_val));
+  if (!std::isfinite(ws2_val) || !(ws2_val > 0.0f)) {
+    throw std::invalid_argument("Glm5SafetensorsSet::resolve_nvfp4_desc: invalid weight_scale_2 for " + p);
   }
   float in_scale = 1.0f;
   if (const auto* is_t = find_tensor(p + ".input_scale"); is_t != nullptr) {
-    const auto is_vec = read_f32(is_t->name);
-    if (is_vec.size() == 1 && std::isfinite(is_vec[0]) && is_vec[0] > 0.0f) in_scale = is_vec[0];
+    if (is_t->dtype == "F32" && is_t->nbytes == sizeof(float)) {
+      float v = 0.0f;
+      read_raw_into(*is_t, reinterpret_cast<std::byte*>(&v));
+      if (std::isfinite(v) && v > 0.0f) in_scale = v;
+    } else {
+      const auto is_vec = read_f32(is_t->name);
+      if (is_vec.size() == 1 && std::isfinite(is_vec[0]) && is_vec[0] > 0.0f) in_scale = is_vec[0];
+    }
   }
 
-  const std::uint64_t scales_off = glm5_nvfp4_scales_offset(expected_out_dim, expected_in_dim);
-  const std::uint64_t total_bytes = glm5_nvfp4_bundle_bytes(expected_out_dim, expected_in_dim);
-  std::memset(dst_bundle, 0, static_cast<std::size_t>(total_bytes));
+  Glm5StNvfp4Desc desc;
+  desc.header.magic = kGlm5Nvfp4BundleMagic;
+  desc.header.out_dim = static_cast<std::uint32_t>(expected_out_dim);
+  desc.header.in_dim = static_cast<std::uint32_t>(expected_in_dim);
+  desc.header.weight_scale_2 = ws2_val;
+  desc.header.input_scale = in_scale;
+  desc.header.scales_offset = glm5_nvfp4_scales_offset(expected_out_dim, expected_in_dim);
+  desc.weight_shard = w.shard_index;
+  desc.weight_offset = w.abs_offset;
+  desc.weight_nbytes = w.nbytes;
+  desc.scales_shard = ws.shard_index;
+  desc.scales_offset_file = ws.abs_offset;
+  desc.scales_nbytes = ws.nbytes;
+  desc.total_bundle_bytes = glm5_nvfp4_bundle_bytes(expected_out_dim, expected_in_dim);
+  desc.valid = true;
+  return desc;
+}
 
-  Glm5Nvfp4BundleHeader hdr;
-  hdr.magic = kGlm5Nvfp4BundleMagic;
-  hdr.out_dim = static_cast<std::uint32_t>(expected_out_dim);
-  hdr.in_dim = static_cast<std::uint32_t>(expected_in_dim);
-  hdr.weight_scale_2 = ws2_vec[0];
-  hdr.input_scale = in_scale;
-  hdr.scales_offset = scales_off;
-  std::memcpy(dst_bundle, &hdr, sizeof(hdr));
+void Glm5SafetensorsSet::read_nvfp4_desc_into(const Glm5StNvfp4Desc& desc, std::byte* dst_bundle) const {
+  std::memcpy(dst_bundle, &desc.header, sizeof(Glm5Nvfp4BundleHeader));
+  const std::uint64_t w_end = sizeof(Glm5Nvfp4BundleHeader) + desc.weight_nbytes;
+  if (desc.header.scales_offset > w_end) {
+    std::memset(dst_bundle + w_end, 0, static_cast<std::size_t>(desc.header.scales_offset - w_end));
+  }
+  const std::uint64_t s_end = desc.header.scales_offset + desc.scales_nbytes;
+  if (desc.total_bundle_bytes > s_end) {
+    std::memset(dst_bundle + s_end, 0, static_cast<std::size_t>(desc.total_bundle_bytes - s_end));
+  }
+  read_slice_into(desc.weight_shard, desc.weight_offset, desc.weight_nbytes,
+                  dst_bundle + sizeof(Glm5Nvfp4BundleHeader));
+  read_slice_into(desc.scales_shard, desc.scales_offset_file, desc.scales_nbytes,
+                  dst_bundle + desc.header.scales_offset);
+}
 
-  read_raw_into(w, dst_bundle + sizeof(Glm5Nvfp4BundleHeader));
-  read_raw_into(ws, dst_bundle + scales_off);
+Glm5StBf16Desc Glm5SafetensorsSet::resolve_bf16_desc(std::string_view tensor_name) const {
+  const auto& t = at_tensor(tensor_name);
+  Glm5StBf16Desc d;
+  d.shard_index = t.shard_index;
+  d.abs_offset = t.abs_offset;
+  d.nbytes = t.nbytes;
+  d.raw_bf16 = (t.dtype == "BF16");
+  d.name = t.name;
+  return d;
+}
+
+void Glm5SafetensorsSet::read_bf16_desc_into(const Glm5StBf16Desc& desc, std::byte* dst) const {
+  if (desc.raw_bf16) {
+    read_slice_into(desc.shard_index, desc.abs_offset, desc.nbytes, dst);
+  } else {
+    const auto bf16 = read_bf16_u16(desc.name);
+    if (!bf16.empty()) std::memcpy(dst, bf16.data(), bf16.size() * sizeof(std::uint16_t));
+  }
+}
+
+void Glm5SafetensorsSet::read_nvfp4_bundle_into(std::string_view proj_prefix, int expected_out_dim,
+                                                int expected_in_dim, std::byte* dst_bundle) const {
+  const Glm5StNvfp4Desc desc = resolve_nvfp4_desc(proj_prefix, expected_out_dim, expected_in_dim);
+  read_nvfp4_desc_into(desc, dst_bundle);
 }
 
 std::vector<std::byte> Glm5SafetensorsSet::read_nvfp4_bundle(std::string_view proj_prefix, int expected_out_dim,
