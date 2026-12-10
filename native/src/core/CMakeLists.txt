@@ -36,6 +36,7 @@ if(INGINE_BACKEND STREQUAL "CUDA")
 elseif(INGINE_BACKEND STREQUAL "HIP")
   add_library(ingine_core STATIC
     arena_hip.cpp
+    arm64_caps.cpp
     decode_graph_hip.cpp
     device_hip.cpp
     dtype.cpp
@@ -43,7 +44,9 @@ elseif(INGINE_BACKEND STREQUAL "HIP")
     gguf.cpp
     hal_hip.cpp
     host_memory_hip.cpp
+    paged_tier.cpp
     platos_key.cpp
+    platos_key_hip.hip
     safetensors_io.cpp
     safetensors_upload_hip.cpp
     tensor.cpp

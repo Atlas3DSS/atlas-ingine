@@ -1,7 +1,7 @@
 if(TARGET ingine_model)
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_model)
   ingine_add_test(NAME model_paged_experts_cpu SOURCES test_paged_experts_cpu.cpp LIBS nlohmann_json::nlohmann_json)
-  ingine_add_test(NAME model_paged_experts_gpu SOURCES test_paged_experts_gpu.cpp LIBS ingine_model CUDA::cudart GPU TIMEOUT 600)
+  ingine_add_test(NAME model_paged_experts_gpu SOURCES test_paged_experts_gpu.cpp LIBS ingine_model ${INGINE_GPU_RUNTIME_TARGET} GPU TIMEOUT 600)
   ingine_add_test(NAME model_thermal_kv_1021_cpu SOURCES test_thermal_kv_1021_cpu.cpp LIBS ingine_model)
   ingine_add_test(NAME model_qsa_sidecar_cpu SOURCES test_qsa_sidecar_cpu.cpp LIBS ingine_core nlohmann_json::nlohmann_json)
   ingine_add_test(NAME model_qsa_sidecar_gpu SOURCES test_qsa_sidecar_gpu.cpp
@@ -20,7 +20,7 @@ if(TARGET ingine_model)
   # Arm3 elastic tuning in the generator: Tier-3 NVMe spill output equals RAM-only, explicit active window (~20 GB)
   ingine_add_test(NAME model_gpu_elastic_kv_spill SOURCES test_gpu_elastic_kv_spill.cpp LIBS ingine_model ingine_text nlohmann_json::nlohmann_json GPU MODEL TIMEOUT 900)
   # opt-in FP64 log-scaling tau: default-path hash past position 8191, switch on/off, positions past 2^24 (~20 GB)
-  ingine_add_test(NAME model_gpu_tau_fp64 SOURCES test_gpu_tau_fp64.cpp LIBS ingine_model CUDA::cudart GPU MODEL TIMEOUT 900)
+  ingine_add_test(NAME model_gpu_tau_fp64 SOURCES test_gpu_tau_fp64.cpp LIBS ingine_model GPU MODEL TIMEOUT 900)
   # Stage 3 (#826): verified root-prefix checkpoint, forks, exact-root, byte-capped pinned host-RAM parking,
   # LRU eviction, memory-pressure fallback, and restore-vs-recompute latency crossover
   ingine_add_test(NAME model_cache_stage3 SOURCES test_cache_stage3.cpp LIBS ingine_model ingine_text GPU MODEL TIMEOUT 1200)
@@ -29,9 +29,16 @@ if(TARGET ingine_model)
   if(UNIX AND NOT APPLE)
     # Test-only deterministic synchronization wrappers for Suite 2h-consumed-weight-toctou (mutates private embed_norm
     # immediately after SafetensorsModel::read returns its payload and records actual GPU norm[0] + content_sha256).
+    if(INGINE_BACKEND STREQUAL "HIP")
+      set(_s3_load_weights_sym
+        "_ZN6ingine5model12load_weightsERKNSt10filesystem7__cxx114pathEbP12ihipStream_tRKNS0_13OffloadConfigE")
+    else()
+      set(_s3_load_weights_sym
+        "_ZN6ingine5model12load_weightsERKNSt10filesystem7__cxx114pathEbP11CUstream_stRKNS0_13OffloadConfigE")
+    endif()
     target_link_options(model_cache_stage3 PRIVATE
       -Wl,--wrap=_ZNK6ingine16SafetensorsModel4readESt17basic_string_viewIcSt11char_traitsIcEE
-      -Wl,--wrap=_ZN6ingine5model12load_weightsERKNSt10filesystem7__cxx114pathEbP11CUstream_stRKNS0_13OffloadConfigE)
+      -Wl,--wrap=${_s3_load_weights_sym})
   endif()
   # full-model parity against the Python engine's goldens (tools/goldens_model.py); ~20 GB of GPU memory
   if(TARGET ingine-validate)
@@ -84,7 +91,7 @@ if(TARGET ingine_model)
   target_link_libraries(eval_thermal_spec_1034 PRIVATE ingine_model ingine_text nlohmann_json::nlohmann_json)
   # Standalone #815 Paged Experts + Next-Layer Pre-Copy + Paper 2 Domain-Warm LMSYS Section 6 benchmark & parity suite
   add_executable(eval_paged_experts_815 eval_paged_experts_815.cpp)
-  target_link_libraries(eval_paged_experts_815 PRIVATE ingine_model ingine_text ingine_serve CUDA::cudart nlohmann_json::nlohmann_json)
+  target_link_libraries(eval_paged_experts_815 PRIVATE ingine_model ingine_text ingine_serve ${INGINE_GPU_RUNTIME_TARGET} nlohmann_json::nlohmann_json)
 else()
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)
   ingine_add_test(NAME model_qsa_sidecar_cpu SOURCES test_qsa_sidecar_cpu.cpp LIBS ingine_core nlohmann_json::nlohmann_json)

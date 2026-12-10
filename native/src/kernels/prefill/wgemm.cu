@@ -23,6 +23,7 @@
 
 #include <cmath>
 #include <stdexcept>
+#include <string>
 
 namespace ingine::kernels::prefill {
 namespace {
@@ -54,11 +55,10 @@ struct Cfg {
   static constexpr int R = WK / BK;  // activation steps per weight chunk
   [[maybe_unused]] static constexpr int KC = K / WK;  // weight chunks
   static constexpr int AS_STG = LOW_SMEM ? 2 : AS;
-  // On Volta sm_70 native HMMA (INGINE_ACT_FP16 && !LOW_SMEM && !INGINE_FORCE_SIMT_MMA), each warp owns
-  // its 16 weight rows exclusively and cp.async does not exist. Streaming NVFP4/MXFP8/GGUF weights + scales
-  // directly via __ldg into registers eliminates w_smem (20 KiB) and sc_smem (18 KiB), dropping TM=32 SMEM
-  // from 88 KiB -> 8.2 KiB. When INGINE_FORCE_SIMT_MMA is enabled, the kernel takes the #else SIMT loop
-  // which reads staged w_smem/sc_smem, so VOLTA_DIRECT/VOLTA_COMPACT must be disabled to keep SMEM sized.
+  // On Volta sm_70 native HMMA (INGINE_ACT_FP16 && !LOW_SMEM && !INGINE_FORCE_SIMT_MMA) and HIP (no cp.async),
+  // each warp owns its 16 weight rows exclusively. Streaming NVFP4/MXFP8/GGUF weights + scales directly via
+  // __ldg into registers eliminates w_smem and sc_smem, dropping TM=32 SMEM to 8.2 KiB. When INGINE_FORCE_SIMT_MMA
+  // is enabled, CUDA takes the #else SIMT loop reading staged w_smem/sc_smem, so VOLTA_NATIVE must be disabled.
 #if defined(INGINE_FORCE_SIMT_MMA)
   static constexpr bool VOLTA_NATIVE = false;
 #else
@@ -66,8 +66,13 @@ struct Cfg {
 #endif
   static constexpr bool VOLTA_DIRECT = VOLTA_NATIVE && (FMT == FMT_NVFP4 || FMT == FMT_MXFP8 || is_gguf_fmt(FMT));
   static constexpr bool VOLTA_COMPACT = VOLTA_NATIVE;
-  static constexpr bool STAGE_W = !VOLTA_DIRECT;
-  static constexpr bool STAGE_SC = !VOLTA_COMPACT && !is_gguf_fmt(FMT);
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  static constexpr bool HIP_DIRECT = (FMT == FMT_NVFP4 || FMT == FMT_MXFP8 || is_gguf_fmt(FMT));
+#else
+  static constexpr bool HIP_DIRECT = false;
+#endif
+  static constexpr bool STAGE_W = !(VOLTA_DIRECT || HIP_DIRECT);
+  static constexpr bool STAGE_SC = !(VOLTA_COMPACT || HIP_DIRECT) && !is_gguf_fmt(FMT);
   static constexpr bool W64 = WK == 64;  // (MXFP8, or a K that is not a multiple of 128: stage as MXFP8 does)
   static constexpr int WS = (LOW_SMEM || VOLTA_COMPACT) ? (W64 ? 3 : 2)
                                      : (TM <= 32 ? (W64 ? 7 : 6)
@@ -97,10 +102,10 @@ struct GemmArgs {
 };
 
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src) {
-#if __CUDA_ARCH__ < 800
-  copy::sync<4>(smem_dst, gmem_src);
-#else
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_addr(smem_dst)), "l"(gmem_src));
+#else
+  copy::sync<4>(smem_dst, gmem_src);
 #endif
 }
 
@@ -111,7 +116,7 @@ __device__ __forceinline__ float softcap(float x, float cap) { return tanhf(x * 
 template <int MT, int TM, class After>
 __device__ __forceinline__ void mma_step(float (&acc)[TM / 16][2][4], const uint16_t* A,
                                          const unsigned (&b)[BK / 16][2][2], int lane, After&& after) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#if defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
   // Pascal sm_60/sm_61 fast path: direct SMEM uint4 A reads (0 shuffles) + hoisted B shuffles and FP32
   // unpacks across MT + exact FP32 fmaf accumulation.
   const int g = lane >> 2, c = lane & 3;
@@ -167,7 +172,7 @@ __device__ __forceinline__ void mma_step(float (&acc)[TM / 16][2][4], const uint
 #endif
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
 // Native Volta sm_70 HMMA.884 step: direct SMEM A-loads + direct Volta B-frags -> ZERO warp shuffles in K-loop!
 template <int MT, int TM, class DecodeB>
 __device__ __forceinline__ void mma_step_sm70(float (&acc_v)[TM / 16][2][8], const uint16_t* A, int lane,
@@ -191,10 +196,32 @@ __device__ __forceinline__ void mma_step_sm70(float (&acc_v)[TM / 16][2][8], con
 }
 #endif
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+// Native AMD RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA step: direct SMEM A loads + direct per-lane
+// weight row decode (lanes l and l+16 hold identical row warp*16 + (l & 15)) -> ZERO warp shuffles!
+template <int MT, int TM, class DecodeB>
+__device__ __forceinline__ void mma_step_gfx11(mma::Gfx11Acc8 (&acc)[TM / 16], const uint16_t* A, int lane,
+                                               DecodeB&& decode_b) {
+  const int row_l = lane & 15;
+#pragma unroll
+  for (int kk = 0; kk < BK / 16; ++kk) {
+    std::uint32_t bf[8];
+    decode_b(kk, bf);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const uint4 a0 = *reinterpret_cast<const uint4*>(A + swz<KCH>(mt * 16 + row_l, kk * 2));
+      const uint4 a1 = *reinterpret_cast<const uint4*>(A + swz<KCH>(mt * 16 + row_l, kk * 2 + 1));
+      const std::uint32_t af[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      mma::gfx11_wmma_act(acc[mt], af, bf);
+    }
+  }
+}
+#endif
+
 // Up: A = x rows of the pairs' tokens (K = H), W = w13 (N = 2I), out act [pairs, I].
 // Down: A = act rows (K = I), W = w2 (N = H), out down [T * 8, H] at pair_dst.
 template <int FMT, Mode MODE, int K, int TM, bool LOW_SMEM = false>
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
 __global__ void __launch_bounds__(NT, (TM <= 64 && !LOW_SMEM) ? 2 : 1) wgemm_kernel(const GemmArgs g) {
 #else
 __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
@@ -279,9 +306,255 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   for (int j = 0; j < C::AS_STG - 1; ++j) issue(j);
 
   const int c = lane & 3;
-  const float factor = FMT != FMT_MXFP8 ? __ldg(g.factors + e) : 1.f;
+  const float factor = (FMT != FMT_MXFP8 && !is_gguf_fmt(FMT)) ? __ldg(g.factors + e) : 1.f;
   const int mact = min((n + 15) / 16, TM / 16);  // active m16 row blocks (same for every warp)
-#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA))
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+  // Native RDNA 3 / 3.5 (gfx11) Wave32 16x16x16 WMMA path: each lane owns weight row warp*16 + (lane & 15)
+  // (naturally replicated across wave halves), 1 Gfx11Acc8 per 16 activation rows -> ZERO K-loop shuffles!
+  mma::Gfx11Acc8 acc_g11[TM / 16];
+#pragma unroll
+  for (int a = 0; a < TM / 16; ++a) acc_g11[a] = mma::gfx11_acc_zero();
+  const int row_w = warp * 16 + (lane & 15);
+  if constexpr (!C::STAGE_W && FMT == FMT_NVFP4) {
+    const uint8_t* wrow = code_tile + int64_t(row_w) * C::CODE_ROW;
+    const uint8_t* srow = scale_tile + int64_t(row_w) * C::SCALE_ROW;
+    uint4 w0_cur = __ldg(reinterpret_cast<const uint4*>(wrow));
+    uint4 w1_cur = __ldg(reinterpret_cast<const uint4*>(wrow + 16));
+    uint32_t s4_cur = __ldg(reinterpret_cast<const uint32_t*>(srow));
+#pragma unroll 1
+    for (int ks = 0; ks < KS; ++ks) {
+      __syncthreads();
+      issue(ks + C::AS_STG - 1);
+      const uint16_t* A = reinterpret_cast<const uint16_t*>(a_smem + (ks % C::AS_STG) * C::A_BYTES);
+      uint4 w0_nxt, w1_nxt;
+      uint32_t s4_nxt = 0u;
+      if (ks + 1 < KS) {
+        w0_nxt = __ldg(reinterpret_cast<const uint4*>(wrow + (ks + 1) * 32));
+        w1_nxt = __ldg(reinterpret_cast<const uint4*>(wrow + (ks + 1) * 32 + 16));
+        s4_nxt = __ldg(reinterpret_cast<const uint32_t*>(srow + (ks + 1) * 4));
+      }
+      const float2 slo = e4m3x2_to_float2(uint16_t(s4_cur & 0xffffu));
+      const float2 shi = e4m3x2_to_float2(uint16_t(s4_cur >> 16));
+      const float sc[4] = {slo.x, slo.y, shi.x, shi.y};
+      auto decode_g11 = [&](int kk, std::uint32_t (&bf)[8]) {
+        const uint32_t wx = (kk == 0) ? w0_cur.x : (kk == 1) ? w0_cur.z : (kk == 2) ? w1_cur.x : w1_cur.z;
+        const uint32_t wy = (kk == 0) ? w0_cur.y : (kk == 1) ? w0_cur.w : (kk == 2) ? w1_cur.y : w1_cur.w;
+        const float s = sc[kk];
+#pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+          const uint32_t b0 = (wx >> (8 * bi)) & 0xffu;
+          const uint32_t b1 = (wy >> (8 * bi)) & 0xffu;
+          bf[bi] = pack_bf16x2((lut[b0 & 0xfu] * s) * factor, (lut[b0 >> 4] * s) * factor);
+          bf[4 + bi] = pack_bf16x2((lut[b1 & 0xfu] * s) * factor, (lut[b1 >> 4] * s) * factor);
+        }
+      };
+      switch (mact) {
+        case 1: if constexpr (1 <= TM / 16) mma_step_gfx11<1, TM>(acc_g11, A, lane, decode_g11); break;
+        case 2: if constexpr (2 <= TM / 16) mma_step_gfx11<2, TM>(acc_g11, A, lane, decode_g11); break;
+        case 3: if constexpr (3 <= TM / 16) mma_step_gfx11<3, TM>(acc_g11, A, lane, decode_g11); break;
+        case 4: if constexpr (4 <= TM / 16) mma_step_gfx11<4, TM>(acc_g11, A, lane, decode_g11); break;
+        case 5: if constexpr (5 <= TM / 16) mma_step_gfx11<5, TM>(acc_g11, A, lane, decode_g11); break;
+        case 6: if constexpr (6 <= TM / 16) mma_step_gfx11<6, TM>(acc_g11, A, lane, decode_g11); break;
+        case 7: if constexpr (7 <= TM / 16) mma_step_gfx11<7, TM>(acc_g11, A, lane, decode_g11); break;
+        default: mma_step_gfx11<TM / 16, TM>(acc_g11, A, lane, decode_g11); break;
+      }
+      if (ks + 1 < KS) {
+        w0_cur = w0_nxt;
+        w1_cur = w1_nxt;
+        s4_cur = s4_nxt;
+      }
+    }
+  } else if constexpr (!C::STAGE_W && FMT == FMT_MXFP8) {
+    const uint8_t* wrow = code_tile + int64_t(row_w) * C::CODE_ROW;
+    const uint8_t* srow = scale_tile + int64_t(row_w) * C::SCALE_ROW;
+#pragma unroll 1
+    for (int ks = 0; ks < KS; ++ks) {
+      __syncthreads();
+      issue(ks + C::AS_STG - 1);
+      const uint16_t* A = reinterpret_cast<const uint16_t*>(a_smem + (ks % C::AS_STG) * C::A_BYTES);
+      const uint8_t ms0 = __ldg(srow + ks * 2);
+      const uint8_t ms1 = __ldg(srow + ks * 2 + 1);
+      const float sc0 = ms0 ? __uint_as_float(uint32_t(ms0) << 23) : __uint_as_float(0x00400000u);
+      const float sc1 = ms1 ? __uint_as_float(uint32_t(ms1) << 23) : __uint_as_float(0x00400000u);
+      uint4 qbuf[4];
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) qbuf[kk] = __ldg(reinterpret_cast<const uint4*>(wrow + ks * 64 + kk * 16));
+      auto decode_g11 = [&](int kk, std::uint32_t (&bf)[8]) {
+        const uint4 q = qbuf[kk];
+        const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+        const float s = (kk < 2) ? sc0 : sc1;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const float2 f0 = e4m3x2_to_float2(uint16_t(qw[p] & 0xffffu));
+          const float2 f1 = e4m3x2_to_float2(uint16_t(qw[p] >> 16));
+          bf[2 * p] = pack_bf16x2(f0.x * s, f0.y * s);
+          bf[2 * p + 1] = pack_bf16x2(f1.x * s, f1.y * s);
+        }
+      };
+      switch (mact) {
+        case 1: if constexpr (1 <= TM / 16) mma_step_gfx11<1, TM>(acc_g11, A, lane, decode_g11); break;
+        case 2: if constexpr (2 <= TM / 16) mma_step_gfx11<2, TM>(acc_g11, A, lane, decode_g11); break;
+        case 3: if constexpr (3 <= TM / 16) mma_step_gfx11<3, TM>(acc_g11, A, lane, decode_g11); break;
+        case 4: if constexpr (4 <= TM / 16) mma_step_gfx11<4, TM>(acc_g11, A, lane, decode_g11); break;
+        case 5: if constexpr (5 <= TM / 16) mma_step_gfx11<5, TM>(acc_g11, A, lane, decode_g11); break;
+        case 6: if constexpr (6 <= TM / 16) mma_step_gfx11<6, TM>(acc_g11, A, lane, decode_g11); break;
+        case 7: if constexpr (7 <= TM / 16) mma_step_gfx11<7, TM>(acc_g11, A, lane, decode_g11); break;
+        default: mma_step_gfx11<TM / 16, TM>(acc_g11, A, lane, decode_g11); break;
+      }
+    }
+  } else if constexpr (!C::STAGE_W && is_gguf_fmt(FMT)) {
+    constexpr int SB = FMT == FMT_GQ5 ? 24 : 8;  // scale bytes per 64-element step (two 32-value groups)
+    const uint8_t* wrow = code_tile + int64_t(row_w) * C::CODE_ROW;
+    const uint8_t* srow = scale_tile + int64_t(row_w) * C::SCALE_ROW;
+    uint4 w0_cur, w1_cur;
+    uint2 s_cur[3];
+    auto load_step_g11 = [&](int ks, uint4& w0, uint4& w1, uint2 (&sv)[3]) {
+      w0 = __ldg(reinterpret_cast<const uint4*>(wrow + ks * 32));
+      w1 = __ldg(reinterpret_cast<const uint4*>(wrow + ks * 32 + 16));
+      const uint2* sp = reinterpret_cast<const uint2*>(srow + ks * SB);
+      sv[0] = __ldg(sp);
+      if constexpr (FMT == FMT_GQ5) sv[1] = __ldg(sp + 1), sv[2] = __ldg(sp + 2);
+    };
+    load_step_g11(0, w0_cur, w1_cur, s_cur);
+#pragma unroll 1
+    for (int ks = 0; ks < KS; ++ks) {
+      __syncthreads();
+      issue(ks + C::AS_STG - 1);
+      const uint16_t* A = reinterpret_cast<const uint16_t*>(a_smem + (ks % C::AS_STG) * C::A_BYTES);
+      uint4 w0_nxt, w1_nxt;
+      uint2 s_nxt[3];
+      if (ks + 1 < KS) load_step_g11(ks + 1, w0_nxt, w1_nxt, s_nxt);
+      auto decode_g11 = [&](int kk, std::uint32_t (&bf)[8]) {
+        const int grp = kk >> 1, base = (kk & 1) * 16;
+        const uint32_t wx = (kk == 0) ? w0_cur.x : (kk == 1) ? w0_cur.z : (kk == 2) ? w1_cur.x : w1_cur.z;
+        const uint32_t wy = (kk == 0) ? w0_cur.y : (kk == 1) ? w0_cur.w : (kk == 2) ? w1_cur.y : w1_cur.w;
+        float sc, mn = 0.f;
+        uint32_t hb = 0;
+        if constexpr (FMT == FMT_GQ5) {
+          sc = __uint_as_float(grp ? s_cur[1].y : s_cur[0].x);
+          mn = __uint_as_float(grp ? s_cur[2].x : s_cur[0].y);
+          hb = grp ? s_cur[2].y : s_cur[1].x;
+        } else {
+          sc = __uint_as_float(grp ? s_cur[0].y : s_cur[0].x);
+        }
+#pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+          const uint32_t b0 = (wx >> (8 * bi)) & 0xffu;
+          const uint32_t b1 = (wy >> (8 * bi)) & 0xffu;
+          if constexpr (FMT == FMT_GQ5) {
+            const uint32_t a0 = (b0 & 15u) | (((hb >> (base + 2 * bi)) & 1u) << 4);
+            const uint32_t a1 = (b0 >> 4) | (((hb >> (base + 2 * bi + 1)) & 1u) << 4);
+            const uint32_t a2 = (b1 & 15u) | (((hb >> (base + 8 + 2 * bi)) & 1u) << 4);
+            const uint32_t a3 = (b1 >> 4) | (((hb >> (base + 8 + 2 * bi + 1)) & 1u) << 4);
+            bf[bi] = pack_bf16x2(__fadd_rn(__fmul_rn(sc, float(a0)), mn), __fadd_rn(__fmul_rn(sc, float(a1)), mn));
+            bf[4 + bi] = pack_bf16x2(__fadd_rn(__fmul_rn(sc, float(a2)), mn), __fadd_rn(__fmul_rn(sc, float(a3)), mn));
+          } else {
+            bf[bi] = pack_bf16x2(__fmul_rn(sc, lut[b0 & 15u]), __fmul_rn(sc, lut[b0 >> 4]));
+            bf[4 + bi] = pack_bf16x2(__fmul_rn(sc, lut[b1 & 15u]), __fmul_rn(sc, lut[b1 >> 4]));
+          }
+        }
+      };
+      switch (mact) {
+        case 1: if constexpr (1 <= TM / 16) mma_step_gfx11<1, TM>(acc_g11, A, lane, decode_g11); break;
+        case 2: if constexpr (2 <= TM / 16) mma_step_gfx11<2, TM>(acc_g11, A, lane, decode_g11); break;
+        case 3: if constexpr (3 <= TM / 16) mma_step_gfx11<3, TM>(acc_g11, A, lane, decode_g11); break;
+        case 4: if constexpr (4 <= TM / 16) mma_step_gfx11<4, TM>(acc_g11, A, lane, decode_g11); break;
+        case 5: if constexpr (5 <= TM / 16) mma_step_gfx11<5, TM>(acc_g11, A, lane, decode_g11); break;
+        case 6: if constexpr (6 <= TM / 16) mma_step_gfx11<6, TM>(acc_g11, A, lane, decode_g11); break;
+        case 7: if constexpr (7 <= TM / 16) mma_step_gfx11<7, TM>(acc_g11, A, lane, decode_g11); break;
+        default: mma_step_gfx11<TM / 16, TM>(acc_g11, A, lane, decode_g11); break;
+      }
+      if (ks + 1 < KS) {
+        w0_cur = w0_nxt;
+        w1_cur = w1_nxt;
+        s_cur[0] = s_nxt[0];
+        if constexpr (FMT == FMT_GQ5) s_cur[1] = s_nxt[1], s_cur[2] = s_nxt[2];
+      }
+    }
+  } else {
+#pragma unroll 1
+    for (int ks = 0; ks < KS; ++ks) {
+      __syncthreads();
+      const int chunk = ks / C::R;
+      if constexpr (C::STAGE_W) {
+        if (ks % C::R == 0 && chunk + C::WS - 1 < C::KC) load_w(chunk + C::WS - 1);
+      }
+      issue(ks + C::AS_STG - 1);
+      const uint16_t* A = reinterpret_cast<const uint16_t*>(a_smem + (ks % C::AS_STG) * C::A_BYTES);
+      const unsigned char* ws = w_smem + ((ks / C::R) % C::WS) * C::W_BYTES;
+      float sc[4];
+      if constexpr (FMT != FMT_MXFP8) {
+        const uint32_t s4 = C::STAGE_SC
+            ? *reinterpret_cast<const uint32_t*>(sc_smem + row_w * C::SCALE_ROW + ks * 4)
+            : __ldg(reinterpret_cast<const uint32_t*>(scale_tile + int64_t(row_w) * C::SCALE_ROW + ks * 4));
+        const float2 slo = e4m3x2_to_float2(uint16_t(s4 & 0xffffu));
+        const float2 shi = e4m3x2_to_float2(uint16_t(s4 >> 16));
+        sc[0] = slo.x; sc[1] = slo.y; sc[2] = shi.x; sc[3] = shi.y;
+      } else {
+        const uint8_t* ms = sc_smem + row_w * C::SCALE_ROW + ks * 2;
+        sc[0] = sc[1] = exp2f(float(ms[0]) - 127.f);
+        sc[2] = sc[3] = exp2f(float(ms[1]) - 127.f);
+      }
+      auto decode_g11 = [&](int kk, std::uint32_t (&bf)[8]) {
+        const int kc = (ks % C::R) * BK + kk * 16;
+        const float s = sc[kk];
+        if constexpr (FMT == FMT_ATLAS2) {
+          const uint32_t wd = *reinterpret_cast<const uint32_t*>(ws + row_w * C::WSTRIDE + kc / 4);
+#pragma unroll
+          for (int p = 0; p < 8; ++p) {
+            bf[p] = pack_bf16x2((lut[(wd >> (4 * p)) & 3u] * s) * factor,
+                                (lut[(wd >> (4 * p + 2)) & 3u] * s) * factor);
+          }
+        } else {
+          const unsigned char* blk = ws + row_w * C::WSTRIDE + (kc / 32) * 12;
+          const int half = (kc >> 4) & 1;
+          const uint32_t lo = *reinterpret_cast<const uint32_t*>(blk + half * 4);
+          const uint16_t hi16 = *reinterpret_cast<const uint16_t*>(blk + 8 + half * 2);
+#pragma unroll
+          for (int p = 0; p < 8; ++p) {
+            const uint32_t c0 = ((lo >> (4 * p)) & 3u) | (((hi16 >> (2 * p)) & 1u) << 2);
+            const uint32_t c1 = ((lo >> (4 * p + 2)) & 3u) | (((hi16 >> (2 * p + 1)) & 1u) << 2);
+            bf[p] = pack_bf16x2((lut[c0] * s) * factor, (lut[c1] * s) * factor);
+          }
+        }
+      };
+      switch (mact) {
+        case 1: if constexpr (1 <= TM / 16) mma_step_gfx11<1, TM>(acc_g11, A, lane, decode_g11); break;
+        case 2: if constexpr (2 <= TM / 16) mma_step_gfx11<2, TM>(acc_g11, A, lane, decode_g11); break;
+        case 3: if constexpr (3 <= TM / 16) mma_step_gfx11<3, TM>(acc_g11, A, lane, decode_g11); break;
+        case 4: if constexpr (4 <= TM / 16) mma_step_gfx11<4, TM>(acc_g11, A, lane, decode_g11); break;
+        case 5: if constexpr (5 <= TM / 16) mma_step_gfx11<5, TM>(acc_g11, A, lane, decode_g11); break;
+        case 6: if constexpr (6 <= TM / 16) mma_step_gfx11<6, TM>(acc_g11, A, lane, decode_g11); break;
+        case 7: if constexpr (7 <= TM / 16) mma_step_gfx11<7, TM>(acc_g11, A, lane, decode_g11); break;
+        default: mma_step_gfx11<TM / 16, TM>(acc_g11, A, lane, decode_g11); break;
+      }
+    }
+  }
+  const int cl = warp * 16 + (lane & 15);
+#pragma unroll
+  for (int mt = 0; mt < TM / 16; ++mt) {
+    if (mt >= mact) continue;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int row = mt * 16 + 2 * i + (lane >> 4);
+      const float val = acc_g11[mt][i];
+      const float peer = __shfl_xor_sync(0xffffffffu, val, 1);
+      if (row < n && (lane & 1) == 0) {
+        if constexpr (MODE == Mode::Up) {
+          const float gt = round_bf16(val), u = round_bf16(peer);
+          const float sig = 1.f / (1.f + expf(-gt));
+          const float v = __fmul_rn(__fmul_rn(softcap(gt, 4.f), sig), softcap(u, 25.f));
+          g.out[size_t(pb + row) * kInter + (n0 + cl) / 2] = f2bf_bits(v);
+        } else {
+          const int dst = g.w.pair_dst[pb + row];
+          *reinterpret_cast<uint32_t*>(g.out + size_t(dst) * kHidden + n0 + cl) = pack_bf16x2(val, peer);
+        }
+      }
+    }
+  }
+  return;
+#endif
+#if !(!defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA))
   float acc[TM / 16][2][4];
 #pragma unroll
   for (int a = 0; a < TM / 16; ++a)
@@ -291,15 +564,26 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 
   // B fragments of step ks (k16 group kk) decoded from the staged codes of its weight chunk
   auto scales_of = [&](int ks, float (&sc)[2][4]) {
+    if constexpr (is_gguf_fmt(FMT)) {
+      (void)ks;
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) sc[nt][k] = 0.f;
+      return;
+    }
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       const int row = warp * 16 + nt * 8 + (lane >> 2);
       if constexpr (FMT != FMT_MXFP8) {
-        const uint32_t s4 = *reinterpret_cast<const uint32_t*>(sc_smem + row * C::SCALE_ROW + ks * 4);
+        const uint32_t s4 = C::STAGE_SC
+            ? *reinterpret_cast<const uint32_t*>(sc_smem + row * C::SCALE_ROW + ks * 4)
+            : __ldg(reinterpret_cast<const uint32_t*>(scale_tile + int64_t(row) * C::SCALE_ROW + ks * 4));
         const float2 lo = e4m3x2_to_float2(uint16_t(s4 & 0xffff)), hi = e4m3x2_to_float2(uint16_t(s4 >> 16));
         sc[nt][0] = lo.x, sc[nt][1] = lo.y, sc[nt][2] = hi.x, sc[nt][3] = hi.y;
       } else {
-        const uint8_t* ms = sc_smem + row * C::SCALE_ROW + ks * 2;
+        const uint8_t* ms = C::STAGE_SC ? (sc_smem + row * C::SCALE_ROW + ks * 2)
+                                        : (scale_tile + int64_t(row) * C::SCALE_ROW + ks * 2);
         sc[nt][0] = sc[nt][1] = ms[0] ? __uint_as_float(uint32_t(ms[0]) << 23) : __uint_as_float(0x00400000u);
         sc[nt][2] = sc[nt][3] = ms[1] ? __uint_as_float(uint32_t(ms[1]) << 23) : __uint_as_float(0x00400000u);
       }
@@ -308,6 +592,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
   auto decode = [&](int ks, int kk, const float (&sc)[2][4], unsigned (&b)[BK / 16][2][2]) {
     const unsigned char* ws = w_smem + ((ks / C::R) % C::WS) * C::W_BYTES;
     const int kc = (ks % C::R) * BK + kk * 16;  // first element of the k16 group inside the chunk
+    const int k_abs = ks * BK + kk * 16;
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       const int row = warp * 16 + nt * 8 + (lane >> 2);
@@ -315,7 +600,9 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
       if constexpr (FMT == FMT_NVFP4) {
         // elements 2c, 2c+1 (byte c) and 8 + 2c, +1 (byte 4 + c) of the k16 group; register-only E2M1 decode
         // via __byte_perm + __half22float2 eliminates SMEM lut bank conflicts while preserving exact (q * s) * factor order.
-        const uint2 wd = *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2);
+        const uint2 wd = C::STAGE_W
+            ? *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2)
+            : __ldg(reinterpret_cast<const uint2*>(code_tile + int64_t(row) * C::CODE_ROW + k_abs / 2));
         const uint32_t b0 = (wd.x >> (8 * c)) & 0xffu, b1 = (wd.y >> (8 * c)) & 0xffu;
         const uint32_t sel0 = ((b0 & 7u) << 4) | (((b0 >> 4) & 7u) << 12);
         const uint32_t sel1 = ((b1 & 7u) << 4) | (((b1 >> 4) & 7u) << 12);
@@ -325,8 +612,36 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
         b[kk][nt][0] = pack_bf16x2(__fmul_rn(__fmul_rn(f0.x, s), factor), __fmul_rn(__fmul_rn(f0.y, s), factor));
         b[kk][nt][1] = pack_bf16x2(__fmul_rn(__fmul_rn(f1.x, s), factor), __fmul_rn(__fmul_rn(f1.y, s), factor));
+      } else if constexpr (is_gguf_fmt(FMT)) {
+        (void)s;
+        constexpr int SB = FMT == FMT_GQ5 ? 24 : 8;
+        const int grp = kk >> 1, base = (kk & 1) * 16;
+        const uint2 wd = C::STAGE_W
+            ? *reinterpret_cast<const uint2*>(ws + row * C::WSTRIDE + kc / 2)
+            : __ldg(reinterpret_cast<const uint2*>(code_tile + int64_t(row) * C::CODE_ROW + k_abs / 2));
+        const uint32_t b0 = (wd.x >> (8 * c)) & 0xffu, b1 = (wd.y >> (8 * c)) & 0xffu;
+        const uint2* sp = reinterpret_cast<const uint2*>(scale_tile + int64_t(row) * C::SCALE_ROW + ks * SB);
+        const uint2 s0 = __ldg(sp);
+        if constexpr (FMT == FMT_GQ5) {
+          const uint2 s1 = __ldg(sp + 1), s2 = __ldg(sp + 2);
+          const float gsc = __uint_as_float(grp ? s1.y : s0.x);
+          const float gmn = __uint_as_float(grp ? s2.x : s0.y);
+          const uint32_t hb = grp ? s2.y : s1.x;
+          const uint32_t a0 = (b0 & 15u) | (((hb >> (base + 2 * c)) & 1u) << 4);
+          const uint32_t a1 = (b0 >> 4) | (((hb >> (base + 2 * c + 1)) & 1u) << 4);
+          const uint32_t a2 = (b1 & 15u) | (((hb >> (base + 8 + 2 * c)) & 1u) << 4);
+          const uint32_t a3 = (b1 >> 4) | (((hb >> (base + 8 + 2 * c + 1)) & 1u) << 4);
+          b[kk][nt][0] = pack_bf16x2(__fadd_rn(__fmul_rn(gsc, float(a0)), gmn), __fadd_rn(__fmul_rn(gsc, float(a1)), gmn));
+          b[kk][nt][1] = pack_bf16x2(__fadd_rn(__fmul_rn(gsc, float(a2)), gmn), __fadd_rn(__fmul_rn(gsc, float(a3)), gmn));
+        } else {
+          const float gsc = __uint_as_float(grp ? s0.y : s0.x);
+          b[kk][nt][0] = pack_bf16x2(__fmul_rn(gsc, lut[b0 & 15u]), __fmul_rn(gsc, lut[b0 >> 4]));
+          b[kk][nt][1] = pack_bf16x2(__fmul_rn(gsc, lut[b1 & 15u]), __fmul_rn(gsc, lut[b1 >> 4]));
+        }
       } else if constexpr (FMT == FMT_MXFP8) {
-        const uint4 q = *reinterpret_cast<const uint4*>(ws + row * C::WSTRIDE + kc);
+        const uint4 q = C::STAGE_W
+            ? *reinterpret_cast<const uint4*>(ws + row * C::WSTRIDE + kc)
+            : __ldg(reinterpret_cast<const uint4*>(code_tile + int64_t(row) * C::CODE_ROW + k_abs));
         const uint32_t w0 = (c >> 1) ? q.y : q.x, w1 = (c >> 1) ? q.w : q.z;
         const float2 f0 = e4m3x2_to_float2(uint16_t(w0 >> (16 * (c & 1))));
         const float2 f1 = e4m3x2_to_float2(uint16_t(w1 >> (16 * (c & 1))));
@@ -350,13 +665,15 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
         b[kk][nt][0] = pack_bf16x2((lut[c0] * s) * factor, (lut[c1] * s) * factor);
         b[kk][nt][1] = pack_bf16x2((lut[c2] * s) * factor, (lut[c3] * s) * factor);
       }
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
       asm volatile("" : "+r"(b[kk][nt][0]), "+r"(b[kk][nt][1]));
+#endif
     }
   };
 
   // Software pipeline: step ks's MMAs run on fragments decoded during step ks - 1; the decoding of step ks + 1
   // is interleaved with them (its chunk has landed: R (WS - 1) >= AS, and the barrier published it).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
   // Native Volta sm_70 path: keep acc_v[TM/16][2][8] across entire K-loop, decode B directly into
   // Volta HMMA.884 layout, load A directly from SMEM -> ZERO shuffles inside K-loop, 1 reduction at end!
   float acc_v[TM / 16][2][8];
@@ -446,7 +763,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
             const uint32_t byte = (w4 >> (8 * bi)) & 0xffu;
             const uint32_t sel = ((byte & 7u) << 4) | (((byte >> 4) & 7u) << 12);
             const uint32_t hbits =
-                __byte_perm(0x3E3C3800u, 0x46444240u, sel) | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
+                ingine::kernels::arch::byte_perm(0x3E3C3800u, 0x46444240u, sel) | ((byte & 0x08u) << 12) | ((byte & 0x80u) << 24);
             const __half2 scaled = __hmul2(*reinterpret_cast<const __half2*>(&hbits), sfh);
             b[nt][bi] = *reinterpret_cast<const unsigned*>(&scaled);
           }
@@ -726,7 +1043,9 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
     __syncthreads();
     const int chunk = ks / C::R;
     // first step of a chunk: the chunk WS - 1 ahead into the slot the previous chunk used (read before the barrier)
-    if (ks % C::R == 0 && chunk + C::WS - 1 < C::KC) load_w(chunk + C::WS - 1);
+    if constexpr (C::STAGE_W) {
+      if (ks % C::R == 0 && chunk + C::WS - 1 < C::KC) load_w(chunk + C::WS - 1);
+    }
     issue(ks + C::AS_STG - 1);
     if (ks == 0) {
       float sc0[2][4];
@@ -764,7 +1083,7 @@ __global__ void __launch_bounds__(NT, 1) wgemm_kernel(const GemmArgs g) {
 #pragma unroll
   for (int mt = 0; mt < TM / 16; ++mt) {
     if (mt >= mact) continue;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       float d4[4] = {0.f, 0.f, 0.f, 0.f};
@@ -902,7 +1221,7 @@ __global__ void __launch_bounds__(NT) moe_exl3_prerotate_kernel(const Exl3GemmAr
   }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
 // Native Volta sm_70 HMMA.884 EXL3 step: direct SMEM A-loads (0 A shuffles), B permuted once per kk across MT,
 // acc_v[TM/16][2][8] hoisted across the entire K-loop (144x fewer warp reductions).
 template <int MT, int TM, int BITS>
@@ -943,8 +1262,8 @@ template <int MT, int TM, int BITS>
 __device__ __forceinline__ void mma_step_exl3(float (&acc)[TM / 16][2][4], const uint16_t* A,
                                               const uint8_t* w_warp, int lane) {
   constexpr int TILE_BYTES = 32 * BITS;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
-  // Pascal sm_60/sm_61 fast path: direct SMEM uint4 A reads (0 A shuffles) + hoisted B shuffles across MT
+#if defined(__HIP_DEVICE_COMPILE__) || (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA)))
+  // Pascal sm_60/sm_61 and HIP SIMT fallback path: direct SMEM uint4 A reads (0 A shuffles) + hoisted B shuffles across MT
   // processed in two 8-element K-halves (h=0,1) so live B/A regs stay tiny (zero local-memory spills).
   const int g = lane >> 2, c = lane & 3;
   const int bl0 = 4 * (2 * c), bl1 = 4 * (2 * c + 1);
@@ -1026,14 +1345,53 @@ __device__ __forceinline__ void mma_step_exl3(float (&acc)[TM / 16][2][4], const
 #endif
 }
 
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+// Native AMD RDNA 3 / 3.5 (gfx11) EXL3 step: combines both nt=0 (h01,h23) and nt=1 (h45,h67) weight
+// halves into a single 16-column WMMA B-fragment once per kk and streams direct SMEM A loads across MT.
+template <int MT, int TM, int BITS>
+__device__ __forceinline__ void mma_step_exl3_gfx11(mma::Gfx11Acc8 (&acc)[TM / 16], const uint16_t* A,
+                                                    const uint8_t* w_warp, int lane) {
+  constexpr int TILE_BYTES = 32 * BITS;
+  const int row_l = lane & 15;
+  const int row_g = lane & 7;
+  const bool hi_n = (lane & 8) != 0;
+#pragma unroll 1
+  for (int kk = 0; kk < 8; ++kk) {
+    const uint32_t* tw = reinterpret_cast<const uint32_t*>(w_warp + kk * TILE_BYTES);
+    uint32_t h01, h23, h45, h67;
+    exl3::dq8_mcg<BITS>([&](int wi) { return tw[wi]; }, lane, h01, h23, h45, h67);
+    std::uint32_t bf[8];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int src = (row_g << 2) | p;
+      const uint32_t b0 = __shfl_sync(0xffffffffu, h01, src);
+      const uint32_t b1 = __shfl_sync(0xffffffffu, h23, src);
+      const uint32_t b2 = __shfl_sync(0xffffffffu, h45, src);
+      const uint32_t b3 = __shfl_sync(0xffffffffu, h67, src);
+      bf[p] = hi_n ? b2 : b0;
+      bf[4 + p] = hi_n ? b3 : b1;
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+      const uint4 a0 = *reinterpret_cast<const uint4*>(A + swz<16>(mt * 16 + row_l, kk * 2));
+      const uint4 a1 = *reinterpret_cast<const uint4*>(A + swz<16>(mt * 16 + row_l, kk * 2 + 1));
+      const std::uint32_t af[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+      mma::gfx11_wmma_f16(acc[mt], af, bf);
+    }
+  }
+}
+#endif
+
 template <int TM>
 inline constexpr int exl3_a_stages() {
   return (TM <= 64 || !INGINE_ACT_FP16) ? 2 : 1;
 }
 
 template <int BITS, Mode MODE, int K, int TM>
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700 || defined(INGINE_FORCE_SIMT_MMA))
 __global__ void __launch_bounds__(NT, TM == 32 ? 2 : 1) wgemm_exl3_kernel(const Exl3GemmArgs g) {
+#elif defined(__HIP_DEVICE_COMPILE__)
+__global__ void __launch_bounds__(NT, 1) wgemm_exl3_kernel(const Exl3GemmArgs g) {
 #else
 __global__ void __launch_bounds__(NT, TM == 32 ? 3 : (TM == 64 ? 2 : 1)) wgemm_exl3_kernel(const Exl3GemmArgs g) {
 #endif
@@ -1094,7 +1452,7 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : (TM == 64 ? 2 : 1)) wgemm_e
   load_w(0);
   if (g.a_rot != nullptr) load_a_rot(0);
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
   float acc_v[TM / 16][2][8];
 #pragma unroll
   for (int a = 0; a < TM / 16; ++a)
@@ -1102,6 +1460,10 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : (TM == 64 ? 2 : 1)) wgemm_e
     for (int b = 0; b < 2; ++b)
 #pragma unroll
       for (int v = 0; v < 8; ++v) acc_v[a][b][v] = 0.f;
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+  mma::Gfx11Acc8 acc_g11[TM / 16];
+#pragma unroll
+  for (int a = 0; a < TM / 16; ++a) acc_g11[a] = mma::gfx11_acc_zero();
 #else
   float acc[TM / 16][2][4];
 #pragma unroll
@@ -1149,7 +1511,7 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : (TM == 64 ? 2 : 1)) wgemm_e
     }
 
     const uint8_t* w_warp = W_smem + (ks & 1) * W_STAGE_BYTES + warp * W_CHUNK_ROW;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
     switch (mact) {
       case 1: if constexpr (1 <= TM / 16) mma_step_exl3_sm70<1, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
       case 2: if constexpr (2 <= TM / 16) mma_step_exl3_sm70<2, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
@@ -1159,6 +1521,17 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : (TM == 64 ? 2 : 1)) wgemm_e
       case 6: if constexpr (6 <= TM / 16) mma_step_exl3_sm70<6, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
       case 7: if constexpr (7 <= TM / 16) mma_step_exl3_sm70<7, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
       default: mma_step_exl3_sm70<TM / 16, TM, BITS>(acc_v, A_smem, w_warp, lane); break;
+    }
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+    switch (mact) {
+      case 1: if constexpr (1 <= TM / 16) mma_step_exl3_gfx11<1, TM, BITS>(acc_g11, A_smem, w_warp, lane); break;
+      case 2: if constexpr (2 <= TM / 16) mma_step_exl3_gfx11<2, TM, BITS>(acc_g11, A_smem, w_warp, lane); break;
+      case 3: if constexpr (3 <= TM / 16) mma_step_exl3_gfx11<3, TM, BITS>(acc_g11, A_smem, w_warp, lane); break;
+      case 4: if constexpr (4 <= TM / 16) mma_step_exl3_gfx11<4, TM, BITS>(acc_g11, A_smem, w_warp, lane); break;
+      case 5: if constexpr (5 <= TM / 16) mma_step_exl3_gfx11<5, TM, BITS>(acc_g11, A_smem, w_warp, lane); break;
+      case 6: if constexpr (6 <= TM / 16) mma_step_exl3_gfx11<6, TM, BITS>(acc_g11, A_smem, w_warp, lane); break;
+      case 7: if constexpr (7 <= TM / 16) mma_step_exl3_gfx11<7, TM, BITS>(acc_g11, A_smem, w_warp, lane); break;
+      default: mma_step_exl3_gfx11<TM / 16, TM, BITS>(acc_g11, A_smem, w_warp, lane); break;
     }
 #else
     switch (mact) {
@@ -1194,10 +1567,17 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : (TM == 64 ? 2 : 1)) wgemm_e
 #pragma unroll
   for (int mt = 0; mt < TM / 16; ++mt) {
     if (mt >= mact) break;
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__GFX11__) && !defined(INGINE_FORCE_SIMT_MMA)
+    const int cl = warp * 16 + (lane & 15);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      ep[(2 * i + (lane >> 4)) * 128 + cl] = acc_g11[mt][i];
+    }
+#else
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
       const int cl = warp * 16 + nt * 8 + c_pair * 2;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
+#if !defined(__HIP_DEVICE_COMPILE__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700 && !defined(INGINE_FORCE_SIMT_MMA)
       float d4[4] = {0.f, 0.f, 0.f, 0.f};
       mma::sm70_reduce_acc8_to_d4(acc_v[mt][nt], d4);
       ep[g_row * 128 + cl] = d4[0];
@@ -1211,6 +1591,7 @@ __global__ void __launch_bounds__(NT, TM == 32 ? 3 : (TM == 64 ? 2 : 1)) wgemm_e
       ep[(g_row + 8) * 128 + cl + 1] = acc[mt][nt][3];
 #endif
     }
+#endif
     __syncthreads();
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -1343,11 +1724,10 @@ void moe_gate_up(const MoeExperts& e, const ActT* x, int T, const MoeWork& w, Ac
   if (e.fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
-#if INGINE_ACT_FP16
+  else if (e.fmt == FMT_ATLAS3) launch_rows<FMT_ATLAS3, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
   else if (e.fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
-#endif
-  else launch_rows<FMT_ATLAS3, Mode::Up, kHidden>(g, tr, 2 * kInter / TN, mt, stream);
+  else throw std::invalid_argument("prefill moe_gate_up: unsupported expert format " + std::to_string(e.fmt));
 }
 
 void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, ActT* down,
@@ -1383,11 +1763,10 @@ void moe_down(const MoeExperts& e, const ActT* act, int T, const MoeWork& w, Act
   if (w2_fmt == FMT_NVFP4) launch_rows<FMT_NVFP4, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_MXFP8) launch_rows<FMT_MXFP8, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_ATLAS2) launch_rows<FMT_ATLAS2, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
-#if INGINE_ACT_FP16
+  else if (w2_fmt == FMT_ATLAS3) launch_rows<FMT_ATLAS3, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_GQ5) launch_rows<FMT_GQ5, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
   else if (w2_fmt == FMT_GQI4) launch_rows<FMT_GQI4, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
-#endif
-  else launch_rows<FMT_ATLAS3, Mode::Down, kInter>(g, tr, kHidden / TN, mt, stream);
+  else throw std::invalid_argument("prefill moe_down: unsupported expert format " + std::to_string(w2_fmt));
 }
 
 }  // namespace ingine::kernels::prefill

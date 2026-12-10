@@ -147,6 +147,8 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
     auto* qs = head_.scale ? f32s(rows) : nullptr;
     short_map_ = i32s(rows);
     short_ids_ = i32s(rows);
+    short_ids_host_ = PinnedHostBuffer(std::size_t(CONTEXT_ROWS) * sizeof(std::int32_t));
+    CUDA_CHECK(cudaEventCreateWithFlags(&short_xfer_done_, cudaEventDisableTiming));
     CUDA_CHECK(cudaMemsetAsync(short_map_, 0, std::size_t(rows) * 4, stream_));
     CUDA_CHECK(cudaMemcpyAsync(short_ids_, list.data(), list.size() * 4, cudaMemcpyHostToDevice, stream_));
     kd::gather_head_rows(head_.w, head_.scale, row_bytes, short_ids_, short_K_, q, qs, short_map_, stream_);
@@ -266,6 +268,11 @@ Drafter::Drafter(const std::filesystem::path& model_dir, const Weights& w, int m
 }
 
 Drafter::~Drafter() {
+  if (short_xfer_pending_ && short_xfer_done_) {
+    (void)cudaEventSynchronize(short_xfer_done_);
+    short_xfer_pending_ = false;
+  }
+  if (short_xfer_done_) cudaEventDestroy(short_xfer_done_);
   for (auto& [b, g] : draft_graphs_) cudaGraphExecDestroy(g);
   if (commit_graph_) cudaGraphExecDestroy(commit_graph_);
   for (auto& [b, g] : advance_graphs_) cudaGraphExecDestroy(g);
@@ -584,13 +591,12 @@ std::size_t Drafter::set_context_rows(int rows) {
   for (std::size_t i = std::size_t(rows); i < short_extra_.size(); ++i) short_in_[short_extra_[i]] = 0;
   short_extra_.resize(std::size_t(rows));
   short_E_ = rows;
-  const int seg[3] = {0, short_K_ + rows, 0};  // pageable source: copied before cudaMemcpyAsync returns
-  CUDA_CHECK(cudaMemcpyAsync(seg_short_, seg, sizeof seg, cudaMemcpyHostToDevice, stream_));
+  kd::set_segment_rows(seg_short_, short_K_ + rows, stream_);
   // the dropped rows' base logits back to -inf (the GEMV only writes the rows in use)
   for (int i = 0; i < GAMMA; ++i)
     kd::fill(base_ + std::size_t(i) * short_head_.rows + short_K_ + rows, std::size_t(CONTEXT_ROWS - rows), -INFINITY,
              stream_);
-  return sizeof seg;
+  return 3 * sizeof(int);
 }
 
 std::size_t Drafter::note_tokens(std::span<const std::int32_t> ids) {
@@ -603,17 +609,22 @@ std::size_t Drafter::note_tokens(std::span<const std::int32_t> ids) {
   if (add.empty()) return 0;
   const std::size_t row = std::size_t(short_K_ + short_E_);
   const std::size_t row_bytes = head_.scale ? std::size_t(H) : std::size_t(H) * 2;
-  // pageable sources: copied before cudaMemcpyAsync returns; short_ids_ is free once earlier gathers ran
-  const std::size_t ids_bytes = add.size() * 4;
-  CUDA_CHECK(cudaMemcpyAsync(short_ids_, add.data(), ids_bytes, cudaMemcpyHostToDevice, stream_));
+  if (short_xfer_pending_) {
+    CUDA_CHECK(cudaEventSynchronize(short_xfer_done_));
+    short_xfer_pending_ = false;
+  }
+  const std::size_t ids_bytes = add.size() * sizeof(std::int32_t);
+  std::memcpy(short_ids_host_.data(), add.data(), ids_bytes);
+  CUDA_CHECK(cudaMemcpyAsync(short_ids_, short_ids_host_.data(), ids_bytes, cudaMemcpyHostToDevice, stream_));
   kd::gather_head_rows(head_.w, head_.scale, row_bytes, short_ids_, int(add.size()),
                        static_cast<std::uint8_t*>(const_cast<void*>(short_head_.w)) + row * row_bytes,
                        head_.scale ? const_cast<float*>(short_head_.scale) + row : nullptr, short_map_ + row, stream_);
+  CUDA_CHECK(cudaEventRecord(short_xfer_done_, stream_));
+  short_xfer_pending_ = true;
   short_extra_.insert(short_extra_.end(), add.begin(), add.end());
   short_E_ += int(add.size());
-  const int seg[3] = {0, short_K_ + short_E_, 0};
-  CUDA_CHECK(cudaMemcpyAsync(seg_short_, seg, sizeof seg, cudaMemcpyHostToDevice, stream_));
-  return ids_bytes + sizeof seg;
+  kd::set_segment_rows(seg_short_, short_K_ + short_E_, stream_);
+  return ids_bytes + 3 * sizeof(int);
 }
 
 void Drafter::set_seed(std::uint64_t seed) { kd::set_seed(params_, seed, stream_); }

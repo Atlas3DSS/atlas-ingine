@@ -6,7 +6,7 @@
 #include "core/act.h"
 #include "kernels/draft/draft.h"
 
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <cstddef>
 #include <cstdint>

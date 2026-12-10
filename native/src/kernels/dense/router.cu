@@ -19,7 +19,9 @@
 // * pdl=True: weights and bias are loaded before griddepcontrol.wait (pdl_wait_fenced: ptxas would sink
 //   them below a plain wait), the activations after it.
 // Ported from engine/csrc/dense/router.cu (torch launchers -> raw pointers; mbarrier exchange).
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include <cooperative_groups.h>
+#endif
 
 #include "kernels/common/l2.cuh"
 #include "kernels/dense/cluster.cuh"
@@ -33,7 +35,9 @@
 #include <cstdlib>
 #include <type_traits>
 
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 namespace cg = cooperative_groups;
+#endif
 
 namespace ingine::kernels::dense {
 namespace {
@@ -60,7 +64,7 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const ActT* _
   __shared__ float sel_s[TOPK];
   __shared__ int sel_e[TOPK];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = cluster.block_rank();
 #else
@@ -170,8 +174,8 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_kernel(const ActT* _
     float sum = my_s;
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffu, sum, o);
-    idx[m * TOPK + t] = sel_e[t];
-    wts[m * TOPK + t] = my_s / (sum + 1e-20f) * 8.f;
+    ingine::gpu::st_mut(idx + m * TOPK + t, sel_e[t]);
+    ingine::gpu::st_mut(wts + m * TOPK + t, my_s / (sum + 1e-20f) * 8.f);
   }
 }
 
@@ -225,7 +229,7 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_sm8x_dot_kernel(cons
     }
   }
   const float logit = reduce_scatter<32, M>(acc);
-  if (lane < M) logits_out[lane * EXPERTS + row] = logit;
+  if (lane < M) __stcg(&logits_out[lane * EXPERTS + row], logit);
 }
 
 template <int NT>
@@ -240,7 +244,7 @@ __global__ void __launch_bounds__(NT) router_sm8x_select_kernel(const float* __r
   float s = 0.f;
   if (t < EXPERTS) {
     const float b = __ldg(bias + t);
-    s = 1.f / (1.f + expf(-logits_in[m * EXPERTS + t]));
+    s = 1.f / (1.f + expf(-__ldcg(&logits_in[m * EXPERTS + t])));
     const uint32_t u = __float_as_uint(s + b + 0.f);
     const uint32_t o = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
     keys[t] = (static_cast<unsigned long long>(o) << 7) | static_cast<unsigned>(EXPERTS - 1 - t);
@@ -273,8 +277,8 @@ __global__ void __launch_bounds__(NT) router_sm8x_select_kernel(const float* __r
     float sum = my_s;
 #pragma unroll
     for (int o = 4; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffu, sum, o);
-    idx[m * TOPK + t] = sel_e[t];
-    wts[m * TOPK + t] = my_s / (sum + 1e-20f) * 8.f;
+    ingine::gpu::st_mut(idx + m * TOPK + t, sel_e[t]);
+    ingine::gpu::st_mut(wts + m * TOPK + t, my_s / (sum + 1e-20f) * 8.f);
   }
 }
 
@@ -363,7 +367,10 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_sm8x_fused_kernel(
   if (t == 0) s_last = (atomicAdd(done_counter, 1) == CL - 1) ? 1 : 0;
   __syncthreads();
   if (!s_last) return;
-  if (t == 0) *done_counter = 0;
+#if defined(__HIP_DEVICE_COMPILE__)
+  __threadfence();
+#endif
+  if (t == 0) __stcg(done_counter, 0);
 
   const float b = t < EXPERTS ? __ldg(bias + t) : 0.f;
   for (int m = 0; m < M; ++m) {
@@ -420,6 +427,7 @@ void launch_router_sm8x(int M, const ActT* x, const void* w, const float* bias, 
                                                                                   sc.done);
       CUDA_CHECK(cudaGetLastError());
     } else {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
       static std::atomic<uint32_t> dot_attr{0};
       int dev = 0;
       if (cudaGetDevice(&dev) == cudaSuccess) {
@@ -430,6 +438,7 @@ void launch_router_sm8x(int M, const ActT* x, const void* w, const float* bias, 
           dot_attr.fetch_or(bit, std::memory_order_release);
         }
       }
+#endif
       router_sm8x_dot_kernel<16, WF32, MM><<<16, 32 * EXPERTS / 16, 0, stream>>>(x, w, sc.scratch);
       CUDA_CHECK(cudaGetLastError());
       router_sm8x_select_kernel<256><<<MM, 256, 0, stream>>>(sc.scratch, bias, idx, wts);
@@ -459,6 +468,7 @@ bool force_no_cluster_router() {
 
 template <class K16, class K8>
 int probe_router_cluster_size(K16 k16, K8 k8, std::atomic<int> (&cl_by_dev)[32]) {
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
   const int cap = current_test_max_cluster_size();
   if (current_sm_major() < 9 || force_no_cluster_router() || (cap > 0 && cap < 8)) return 1;
   int dev = 0;
@@ -497,6 +507,12 @@ int probe_router_cluster_size(K16 k16, K8 k8, std::atomic<int> (&cl_by_dev)[32])
   else if (probe(k8, 8)) chosen = 8;
   cl_by_dev[slot].store(chosen, std::memory_order_release);
   return chosen;
+#else
+  (void)k16;
+  (void)k8;
+  (void)cl_by_dev;
+  return 1;
+#endif
 }
 
 // Per-device, per-specialization cluster capability probe: 16-CTA clusters need non-portable opt-in and a GPC
@@ -620,8 +636,8 @@ __device__ __forceinline__ void router_select_hooked_device(
       my_w = my_s / (sum + 1e-20f) * 8.f;
     }
     const int dst_k = ((flags & persona::kRouterSlotPermute) != 0u) ? int(hook->slot_perm[t]) : t;
-    idx[m * TOPK + dst_k] = my_e;
-    wts[m * TOPK + dst_k] = my_w;
+    ingine::gpu::st_mut(idx + m * TOPK + dst_k, my_e);
+    ingine::gpu::st_mut(wts + m * TOPK + dst_k, my_w);
     if ((flags & persona::kRouterTap) != 0u && tok_pos >= 0 && tok_pos < hook->tap_max_pos) {
       if (hook->tap_idx) hook->tap_idx[std::size_t(tok_pos) * TOPK + dst_k] = my_e;
       if (hook->tap_wts) hook->tap_wts[std::size_t(tok_pos) * TOPK + dst_k] = my_w;
@@ -648,7 +664,7 @@ __global__ void __launch_bounds__(32 * EXPERTS / CL) router_hooked_kernel(
   __shared__ float all_s[EXPERTS];
   __shared__ float all_sel[EXPERTS];
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__) && __CUDA_ARCH__ >= 900
   cg::cluster_group cluster = cg::this_cluster();
   const int rank = cluster.block_rank();
 #else

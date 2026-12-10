@@ -14,13 +14,15 @@
 
 #include "core/device.h"
 
-#include <cuda_runtime.h>
+#include "core/gpu_compat.h"
 
 #include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#if defined(INGINE_BACKEND_CUDA) && INGINE_BACKEND_CUDA
 #include <math_constants.h>
+#endif
 #include <stdexcept>
 #include <string>
 
@@ -140,7 +142,11 @@ __device__ __forceinline__ bool is_banned(int v, BannedTokens b) {
 }
 
 __device__ __forceinline__ float load_logit(const float* row, int v, BannedTokens b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return is_banned(v, b) ? -CUDART_INF_F : ingine::gpu::ld_mut(row + v);
+#else
   return is_banned(v, b) ? -CUDART_INF_F : row[v];
+#endif
 }
 
 __global__ void __launch_bounds__(kBlock) argmax_kernel(const float* __restrict__ logits, int V, long long stride,
@@ -384,6 +390,7 @@ __device__ __forceinline__ void fast_argmax(float& v, int& i, FastReduce& r) {
       if (better(r.f[w], r.i[w], v, i)) v = r.f[w], i = r.i[w];
 }
 
+#if !(defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP)
 // True in every thread of the block that finished its row last (after publishing its own part).
 __device__ __forceinline__ bool finish_part(unsigned* done, FastReduce& r) {
   __threadfence();  // Fence every thread's global writes/atomics (e.g. kth/mass histogram adds) before signaling done.
@@ -396,6 +403,7 @@ __device__ __forceinline__ bool finish_part(unsigned* done, FastReduce& r) {
   __threadfence();
   return true;
 }
+#endif
 
 // Block-wide max / sum over kFast threads (fixed order: deterministic); every thread gets the result.
 __device__ __forceinline__ float fast_max(float v, FastReduce& r) {
@@ -417,6 +425,111 @@ __device__ __forceinline__ float fast_sum(float v, FastReduce& r) {
   return v;
 }
 
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+static_assert(kParts == kFast, "HIP two-stage head reduction assumes kParts == kFast");
+
+// Two-launch HIP reduction (stage1: kParts blocks/row -> stage2: 1 block/row) eliminates cross-WGP atomic
+// arrival barriers while preserving exact 0-ULP selection and softmax statistics.
+template <Score S>
+__global__ void __launch_bounds__(kFast) select_stage1_kernel(const float* __restrict__ in, int V, long long stride,
+                                                              float inv_t, BannedTokens banned,
+                                                              unsigned long long seed, unsigned long long counter,
+                                                              SelectPartials* __restrict__ part,
+                                                              const std::uint32_t* __restrict__ thr) {
+  __shared__ FastReduce red;
+  const int r = blockIdx.y, b = blockIdx.x;
+  const float* row = in + r * stride;
+  const int chunk = (V + kParts - 1) / kParts;
+  const int v1 = min(V, (b + 1) * chunk);
+  float bv = -CUDART_INF_F;
+  int bi = INT_MAX;
+  for (int v = b * chunk + threadIdx.x; v < v1; v += kFast) {
+    float s;
+    if constexpr (S == Score::Logit) {
+      s = load_logit(row, v, banned);
+    } else if constexpr (S == Score::GumbelLogit) {
+      if (is_banned(v, banned)) continue;
+      const float z = __fmul_rn(ingine::gpu::ld_mut(row + v), inv_t);
+      if (thr && fkey(z) < ingine::gpu::ld_mut(thr + r)) continue;
+      s = __fadd_rn(z, gumbel(seed, counter, static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(v)));
+    } else {
+      const float p = ingine::gpu::ld_mut(row + v);
+      if (!(p > 0.f)) continue;
+      s = __fadd_rn(logf(p), gumbel(seed, counter, static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(v)));
+    }
+    if (better(s, v, bv, bi)) bv = s, bi = v;
+  }
+  fast_argmax(bv, bi, red);
+  if (threadIdx.x == 0) {
+    __stcg(&part->v[r][b], bv);
+    __stcg(&part->i[r][b], bi);
+  }
+}
+
+__global__ void __launch_bounds__(kFast) select_stage2_kernel(const SelectPartials* __restrict__ part,
+                                                              std::int32_t* __restrict__ out) {
+  __shared__ FastReduce red;
+  const int r = blockIdx.y;
+  float bv = -CUDART_INF_F;
+  int bi = INT_MAX;
+  if (threadIdx.x < kParts) {
+    bv = __ldcg(&part->v[r][threadIdx.x]);
+    bi = __ldcg(&part->i[r][threadIdx.x]);
+  }
+  fast_argmax(bv, bi, red);
+  if (threadIdx.x == 0) ingine::gpu::st_mut(out + r, bi == INT_MAX ? 0 : bi);
+}
+
+__global__ void __launch_bounds__(kFast) softmax_stage1_kernel(const float* __restrict__ in, int V, long long stride,
+                                                               float inv_t, BannedTokens banned,
+                                                               SoftmaxPartials* __restrict__ part) {
+  __shared__ FastReduce red;
+  __shared__ float bmax;
+  const int r = blockIdx.y, b = blockIdx.x;
+  const float* row = in + r * stride;
+  const int chunk = (V + kParts - 1) / kParts;
+  const int v0 = b * chunk, v1 = min(V, (b + 1) * chunk);
+  float m = -CUDART_INF_F;
+  for (int v = v0 + threadIdx.x; v < v1; v += kFast) m = fmaxf(m, __fmul_rn(load_logit(row, v, banned), inv_t));
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = m;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float x = red.f[0];
+    for (int w = 1; w < kFastWarps; ++w) x = fmaxf(x, red.f[w]);
+    bmax = x;
+  }
+  __syncthreads();
+  m = bmax;
+  float s = 0.f;
+  if (m > -CUDART_INF_F)
+    for (int v = v0 + threadIdx.x; v < v1; v += kFast)
+      if (!is_banned(v, banned)) s += expf(__fmul_rn(ingine::gpu::ld_mut(row + v), inv_t) - m);
+  for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+  __syncthreads();
+  if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = s;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float x = 0.f;
+    for (int w = 0; w < kFastWarps; ++w) x += red.f[w];
+    __stcg(&part->m[r][b], m);
+    __stcg(&part->s[r][b], x);
+  }
+}
+
+__global__ void __launch_bounds__(kFast) softmax_stage2_kernel(SoftmaxPartials* __restrict__ part) {
+  __shared__ FastReduce red;
+  const int r = blockIdx.y;
+  const float mk = __ldcg(&part->m[r][threadIdx.x]);
+  const float sk = __ldcg(&part->s[r][threadIdx.x]);
+  const float zmax = fast_max(mk, red);
+  const float sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.f, red);
+  if (threadIdx.x == 0) {
+    __stcg(&part->zmax[r], zmax);
+    __stcg(&part->sum[r], sum);
+  }
+}
+#else
 // thr (optional, per row): only tokens whose key fkey(z) >= thr[r] take part (top-k / top-p truncation)
 template <Score S>
 __global__ void __launch_bounds__(kFast) select_kernel(const float* __restrict__ in, int V, long long stride, float inv_t,
@@ -437,29 +550,32 @@ __global__ void __launch_bounds__(kFast) select_kernel(const float* __restrict__
       s = load_logit(row, v, banned);
     } else if constexpr (S == Score::GumbelLogit) {
       if (is_banned(v, banned)) continue;
-      const float z = __fmul_rn(row[v], inv_t);
-      if (thr && fkey(z) < thr[r]) continue;
+      const float z = __fmul_rn(ingine::gpu::ld_mut(row + v), inv_t);
+      if (thr && fkey(z) < ingine::gpu::ld_mut(thr + r)) continue;
       s = __fadd_rn(z, gumbel(seed, counter, static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(v)));
     } else {
-      const float p = row[v];
+      const float p = ingine::gpu::ld_mut(row + v);
       if (!(p > 0.f)) continue;
       s = __fadd_rn(logf(p), gumbel(seed, counter, static_cast<std::uint32_t>(r), static_cast<std::uint32_t>(v)));
     }
     if (better(s, v, bv, bi)) bv = s, bi = v;
   }
   fast_argmax(bv, bi, red);
-  if (threadIdx.x == 0) part->v[r][b] = bv, part->i[r][b] = bi;
+  if (threadIdx.x == 0) {
+    __stcg(&part->v[r][b], bv);
+    __stcg(&part->i[r][b], bi);
+  }
   if (!finish_part(&part->done[r], red)) return;
   bv = -CUDART_INF_F;
   bi = INT_MAX;
   if (threadIdx.x < kParts) {
-    bv = const_cast<volatile float&>(part->v[r][threadIdx.x]);
-    bi = const_cast<volatile int&>(part->i[r][threadIdx.x]);
+    bv = __ldcg(&part->v[r][threadIdx.x]);
+    bi = __ldcg(&part->i[r][threadIdx.x]);
   }
   fast_argmax(bv, bi, red);
   if (threadIdx.x == 0) {
     out[r] = bi == INT_MAX ? 0 : bi;
-    part->done[r] = 0;
+    __stcg(&part->done[r], 0u);
   }
 }
 
@@ -488,7 +604,7 @@ __global__ void __launch_bounds__(kFast) softmax_stats_kernel(const float* __res
   float s = 0.f;
   if (m > -CUDART_INF_F)
     for (int v = v0 + threadIdx.x; v < v1; v += kFast)
-      if (!is_banned(v, banned)) s += expf(__fmul_rn(row[v], inv_t) - m);
+      if (!is_banned(v, banned)) s += expf(__fmul_rn(ingine::gpu::ld_mut(row + v), inv_t) - m);
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
   __syncthreads();
   if ((threadIdx.x & 31) == 0) red.f[threadIdx.x >> 5] = s;
@@ -496,21 +612,22 @@ __global__ void __launch_bounds__(kFast) softmax_stats_kernel(const float* __res
   if (threadIdx.x == 0) {
     float x = 0.f;
     for (int w = 0; w < kFastWarps; ++w) x += red.f[w];
-    part->m[r][b] = m;
-    part->s[r][b] = x;
+    __stcg(&part->m[r][b], m);
+    __stcg(&part->s[r][b], x);
   }
   if (!finish_part(&part->done[r], red)) return;
   // one part per thread (kParts == kFast), combined by block reductions
-  const float mk = const_cast<volatile float&>(part->m[r][threadIdx.x]);
-  const float sk = const_cast<volatile float&>(part->s[r][threadIdx.x]);
+  const float mk = __ldcg(&part->m[r][threadIdx.x]);
+  const float sk = __ldcg(&part->s[r][threadIdx.x]);
   const float zmax = fast_max(mk, red);
   const float sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.f, red);
   if (threadIdx.x == 0) {
-    part->zmax[r] = zmax;
-    part->sum[r] = sum;
-    part->done[r] = 0;
+    __stcg(&part->zmax[r], zmax);
+    __stcg(&part->sum[r], sum);
+    __stcg(&part->done[r], 0u);
   }
 }
+#endif
 
 __global__ void __launch_bounds__(kFast) softmax_write_kernel(const float* __restrict__ in, int V, long long stride,
                                                               float inv_t, BannedTokens banned,
@@ -519,13 +636,20 @@ __global__ void __launch_bounds__(kFast) softmax_write_kernel(const float* __res
   const int r = blockIdx.y, b = blockIdx.x;
   const float* row = in + r * stride;
   float* pr = probs + static_cast<long long>(r) * V;
-  const float zmax = part->zmax[r], sum = part->sum[r];
+  const float zmax = ingine::gpu::ld_mut(&part->zmax[r]), sum = ingine::gpu::ld_mut(&part->sum[r]);
   const int chunk = (V + kParts - 1) / kParts;
   const int v1 = min(V, (b + 1) * chunk);
-  for (int v = b * chunk + threadIdx.x; v < v1; v += kFast)
-    pr[v] = is_banned(v, banned) ? 0.f : expf(__fmul_rn(row[v], inv_t) - zmax) / sum;
+  for (int v = b * chunk + threadIdx.x; v < v1; v += kFast) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const float rv = ingine::gpu::ld_mut(row + v);
+#else
+    const float rv = row[v];
+#endif
+    ingine::gpu::st_mut(pr + v, is_banned(v, banned) ? 0.f : expf(__fmul_rn(rv, inv_t) - zmax) / sum);
+  }
 }
 
+#if !(defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP)
 // ---- multi-block top-k / top-p: dist_kernel's selections pass by pass (one launch per 8-bit digit, the last
 // block of a row decides it), so the k-th key and the top-p boundary are the one-CTA kernel's (the top-p mass is
 // summed in fixed point, independent of the order; only the softmax sum's rounding may differ).
@@ -589,8 +713,8 @@ __global__ void __launch_bounds__(kFast) kth_pass_kernel(const float* __restrict
   if (!finish_part(&st->done[r], red)) return;
   // the row's histogram into shared memory in parallel (and cleared for the next pass), then the descent
   for (int i = threadIdx.x; i < 256; i += kFast) {
-    h[i] = const_cast<volatile std::uint32_t&>(st->hist[r][i]);
-    st->hist[r][i] = 0;
+    h[i] = __ldcg(&st->hist[r][i]);
+    __stcg(&st->hist[r][i], std::uint32_t(0));
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -605,7 +729,7 @@ __global__ void __launch_bounds__(kFast) kth_pass_kernel(const float* __restrict
     st->remaining[r] = rem;
     st->prefix[r] = p;
     if (shift == 0) st->kth[r] = st->thr[r] = p;
-    st->done[r] = 0;
+    __stcg(&st->done[r], 0u);
   }
 }
 
@@ -646,19 +770,19 @@ __global__ void __launch_bounds__(kFast) trunc_stats_kernel(const float* __restr
   if (threadIdx.x == 0) {
     float x = 0.f;
     for (int w = 0; w < kFastWarps; ++w) x += red.f[w];
-    st->m[r][b] = m;
-    st->s[r][b] = x;
+    __stcg(&st->m[r][b], m);
+    __stcg(&st->s[r][b], x);
   }
   if (!finish_part(&st->done[r], red)) return;
-  const float mk = const_cast<volatile float&>(st->m[r][threadIdx.x]);
-  const float sk = const_cast<volatile float&>(st->s[r][threadIdx.x]);
+  const float mk = __ldcg(&st->m[r][threadIdx.x]);
+  const float sk = __ldcg(&st->s[r][threadIdx.x]);
   const float zmax = fast_max(mk, red);
   const float sum = fast_sum(mk > -CUDART_INF_F ? sk * expf(mk - zmax) : 0.f, red);
   if (threadIdx.x == 0) {
     st->zmax[r] = zmax;
     st->sum[r] = sum;
     st->prefix[r] = 0;
-    st->done[r] = 0;
+    __stcg(&st->done[r], 0u);
   }
 }
 
@@ -699,8 +823,8 @@ __global__ void __launch_bounds__(kFast) mass_pass_kernel(const float* __restric
     if (h[i]) atomicAdd(&st->mass[r][i], h[i]);
   if (!finish_part(&st->done[r], red)) return;
   for (int i = threadIdx.x; i < 256; i += kFast) {
-    h[i] = const_cast<volatile unsigned long long&>(st->mass[r][i]);
-    st->mass[r][i] = 0;
+    h[i] = __ldcg(&st->mass[r][i]);
+    __stcg(&st->mass[r][i], 0ull);
   }
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -723,7 +847,7 @@ __global__ void __launch_bounds__(kFast) mass_pass_kernel(const float* __restric
       st->prefix[r] = p;
       if (shift == 0) st->thr[r] = p;
     }
-    st->done[r] = 0;
+    __stcg(&st->done[r], 0u);
   }
 }
 
@@ -751,13 +875,13 @@ __global__ void __launch_bounds__(kFast) trunc_kept_kernel(const float* __restri
   if (threadIdx.x == 0) {
     float x = 0.f;
     for (int w = 0; w < kFastWarps; ++w) x += red.f[w];
-    st->s[r][b] = x;
+    __stcg(&st->s[r][b], x);
   }
   if (!finish_part(&st->done[r], red)) return;
-  const float kept = fast_sum(const_cast<volatile float&>(st->s[r][threadIdx.x]), red);
+  const float kept = fast_sum(__ldcg(&st->s[r][threadIdx.x]), red);
   if (threadIdx.x == 0) {
     st->kept[r] = kept;
-    st->done[r] = 0;
+    __stcg(&st->done[r], 0u);
   }
 }
 
@@ -778,6 +902,7 @@ __global__ void __launch_bounds__(kFast) trunc_write_kernel(const float* __restr
     pr[v] = fkey(z) >= thr ? (expf(z - zmax) / sum) / kept : 0.f;
   }
 }
+#endif
 
 template <class T>
 T* symbol(const T& sym) {
@@ -791,16 +916,31 @@ void launch_select(const float* in, int rows, int V, std::int64_t stride, float 
                    unsigned long long seed, unsigned long long counter, int entry, std::int32_t* out,
                    cudaStream_t stream, const std::uint32_t* thr = nullptr) {
   static SelectPartials* const part = symbol(g_select[0]);
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  select_stage1_kernel<S><<<dim3(kParts, rows), kFast, 0, stream>>>(in, V, stride, inv_t, banned, seed, counter,
+                                                                     part + entry, thr);
+  CUDA_CHECK(cudaGetLastError());
+  select_stage2_kernel<<<dim3(1, rows), kFast, 0, stream>>>(part + entry, out);
+  CUDA_CHECK(cudaGetLastError());
+#else
   select_kernel<S><<<dim3(kParts, rows), kFast, 0, stream>>>(in, V, stride, inv_t, banned, seed, counter,
                                                              part + entry, out, thr);
   CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 void launch_softmax(const float* in, int rows, int V, std::int64_t stride, float inv_t, BannedTokens banned,
                     float* probs, cudaStream_t stream) {
   static SoftmaxPartials* const part = symbol(g_softmax);
+#if defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP
+  softmax_stage1_kernel<<<dim3(kParts, rows), kFast, 0, stream>>>(in, V, stride, inv_t, banned, part);
+  CUDA_CHECK(cudaGetLastError());
+  softmax_stage2_kernel<<<dim3(1, rows), kFast, 0, stream>>>(part);
+  CUDA_CHECK(cudaGetLastError());
+#else
   softmax_stats_kernel<<<dim3(kParts, rows), kFast, 0, stream>>>(in, V, stride, inv_t, banned, part);
   CUDA_CHECK(cudaGetLastError());
+#endif
   softmax_write_kernel<<<dim3(kParts, rows), kFast, 0, stream>>>(in, V, stride, inv_t, banned, part, probs);
   CUDA_CHECK(cudaGetLastError());
 }
@@ -809,6 +949,7 @@ bool top_k_active(const SamplingParams& p, int V) { return p.top_k > 0 && p.top_
 // the multi-block paths: up to kFastRows rows; sampling without top-k / top-p
 bool plain_sampling(const SamplingParams& p, int V) { return !top_k_active(p, V) && p.top_p >= 1.f; }
 
+#if !(defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP)
 // The top-k / top-p selections of `rows` rows into g_trunc[entry]; returns it (thr per row: the lowest key kept).
 TruncState* launch_truncation(const float* in, int rows, int V, std::int64_t stride, float inv_t,
                               const SamplingParams& p, int entry, cudaStream_t stream) {
@@ -828,6 +969,7 @@ TruncState* launch_truncation(const float* in, int rows, int V, std::int64_t str
   CUDA_CHECK(cudaGetLastError());
   return st;
 }
+#endif
 
 void require(bool ok, const char* what) {
   if (!ok) throw std::invalid_argument(std::string("head: ") + what);
@@ -860,6 +1002,7 @@ void sampling_probs(const float* logits, int rows, int V, std::int64_t stride, c
     launch_softmax(logits, rows, V, stride, inv_t, params.banned, probs, stream);
     return;
   }
+#if !(defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP)
   if (rows <= kFastRows) {
     TruncState* st = launch_truncation(logits, rows, V, stride, inv_t, params, 1, stream);
     const dim3 grid(kParts, rows);
@@ -868,6 +1011,7 @@ void sampling_probs(const float* logits, int rows, int V, std::int64_t stride, c
     CUDA_CHECK(cudaGetLastError());
     return;
   }
+#endif
   dist_kernel<1><<<rows, kBlock, 0, stream>>>(logits, V, stride, inv_t, params.top_k, params.top_p, params.banned,
                                               0ull, 0ull, nullptr, probs);
   CUDA_CHECK(cudaGetLastError());
@@ -887,6 +1031,7 @@ void sample(const float* logits, int rows, int V, std::int64_t stride, const Sam
                                       stream);
     return;
   }
+#if !(defined(INGINE_BACKEND_HIP) && INGINE_BACKEND_HIP)
   if (rows <= kFastRows) {
     const TruncState* st = launch_truncation(logits, rows, V, stride, inv_t, params, 0, stream);
     const auto* thr = reinterpret_cast<const std::uint32_t*>(reinterpret_cast<const char*>(st) + offsetof(TruncState, thr));
@@ -894,6 +1039,7 @@ void sample(const float* logits, int rows, int V, std::int64_t stride, const Sam
                                       stream, thr);
     return;
   }
+#endif
   dist_kernel<0><<<rows, kBlock, 0, stream>>>(logits, V, stride, inv_t, params.top_k, params.top_p, params.banned,
                                               rng.seed, rng.counter++, out, nullptr);
   CUDA_CHECK(cudaGetLastError());
