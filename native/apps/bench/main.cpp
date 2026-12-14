@@ -548,6 +548,7 @@ int main(int argc, char** argv) {
             ingine::model::Sampling sampling;
             sampling.temperature = float(temperature);
             sampling.seed = uint64_t(r);
+            if (ignore_eos) sampling.loop_guard.mode = ingine::model::PolicyMode::ForceOff;
             const auto st = gen->generate(prompt_bank[0], tokens, sampling,
                                           ignore_eos ? std::span<const int32_t>{} : std::span<const int32_t>(stop),
                                           [](std::span<const int32_t>) { return true; });
@@ -576,6 +577,7 @@ int main(int argc, char** argv) {
             ingine::model::Sampling sampling;
             sampling.temperature = float(temperature);
             sampling.seed = uint64_t(r * 1000 + i);
+            if (ignore_eos) sampling.loop_guard.mode = ingine::model::PolicyMode::ForceOff;
             int32_t first_tok = 0;
             ingine::model::GenerateStats st;
             const int s = gen->start_slot(ingine::model::Prompt{prompt_bank[std::size_t(i)], {}}, tokens, sampling,
@@ -711,6 +713,7 @@ int main(int argc, char** argv) {
             ingine::model::Sampling s;
             s.temperature = float(temperature);
             s.seed = uint64_t(777 + req_idx);
+            if (ignore_eos) s.loop_guard.mode = ingine::model::PolicyMode::ForceOff;
             const ingine::model::Prompt pr{prompt_bank[std::size_t(req_idx)], {}};
             if (!gen->can_admit_slot(pr, tokens, s)) {
               ++stg.deferred_attempts;
