@@ -195,28 +195,17 @@ int main() {
         {"slab.u8", "U8", {static_cast<std::int64_t>(kDataBytes)}, pattern_bytes(kDataBytes, 4242)},
     };
 
-    // Try system temp dir first, then CWD fallback in case /tmp is tmpfs without O_DIRECT.
-    std::filesystem::path fixture_dir;
-    bool owns_cwd_dir = false;
-    ingine::test::TempDir sys_tmp;
-    fixture_dir = sys_tmp.path;
-    auto path   = fixture_dir / "odirect_efault.safetensors";
-    write_safetensors(path, tensors, {{"case", "odirect-efault"}});
+    auto is_evictable_odirect = [](const SafetensorsFile& sf) -> bool {
+        if (!sf.has_direct_fd()) return false;
+        const auto& tensor = sf.at("slab.u8");
+        const std::uint64_t off = (tensor.offset + 4095u) & ~std::uint64_t(4095u);
+        if (::fsync(sf.fd()) != 0) return false;
+        if (::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED) != 0) return false;
+        return count_resident_pages(sf.fd(), off, 65536u) == 0u;
+    };
 
-    auto probe_file = std::make_unique<SafetensorsFile>(path);
-    probe_file->configure_random_access(true);
-    if (!probe_file->has_direct_fd()) {
-        std::string templ = (std::filesystem::current_path() / "ingine-odirect-XXXXXX").string();
-        if (::mkdtemp(templ.data()) != nullptr) {
-            fixture_dir  = templ;
-            owns_cwd_dir = true;
-            path         = fixture_dir / "odirect_efault.safetensors";
-            write_safetensors(path, tensors, {{"case", "odirect-efault"}});
-            probe_file = std::make_unique<SafetensorsFile>(path);
-            probe_file->configure_random_access(true);
-        }
-    }
-
+    // Try system temp dir first; fall back to CWD if /tmp lacks O_DIRECT or is non-evictable
+    // RAM-backed storage (e.g. Linux 6.x tmpfs with O_DIRECT enabled, where mincore() stays resident).
     struct CleanupCwd {
         std::filesystem::path dir;
         bool active = false;
@@ -226,12 +215,34 @@ int main() {
                 std::filesystem::remove_all(dir, ec);
             }
         }
-    } cleanup_cwd{fixture_dir, owns_cwd_dir};
+    } cleanup_cwd;
+
+    ingine::test::TempDir sys_tmp;
+    auto path = sys_tmp.path / "odirect_efault.safetensors";
+    write_safetensors(path, tensors, {{"case", "odirect-efault"}});
+
+    auto probe_file = std::make_unique<SafetensorsFile>(path);
+    probe_file->configure_random_access(true);
+    if (!is_evictable_odirect(*probe_file)) {
+        std::string templ = (std::filesystem::current_path() / "ingine-odirect-XXXXXX").string();
+        if (::mkdtemp(templ.data()) != nullptr) {
+            cleanup_cwd.dir    = templ;
+            cleanup_cwd.active = true;
+            auto cwd_path      = cleanup_cwd.dir / "odirect_efault.safetensors";
+            write_safetensors(cwd_path, tensors, {{"case", "odirect-efault"}});
+            auto cwd_file = std::make_unique<SafetensorsFile>(cwd_path);
+            cwd_file->configure_random_access(true);
+            if (is_evictable_odirect(*cwd_file) || (!probe_file->has_direct_fd() && cwd_file->has_direct_fd())) {
+                probe_file = std::move(cwd_file);
+            }
+        }
+    }
 
     if (!probe_file->has_direct_fd()) {
         std::printf("SKIP core_safetensors_odirect_efault (filesystem does not support O_DIRECT)\n");
         return 77;
     }
+    const bool evictable_page_cache = is_evictable_odirect(*probe_file);
 
     SafetensorsFile& f = *probe_file;
     const auto& t      = f.at("slab.u8");
@@ -269,11 +280,15 @@ int main() {
         constexpr std::size_t kLen = 65536u;
         AlignedBuffer dst(kLen);
 
-        // Flush + evict page cache for the file before the EFAULT bounce test.
-        ODIR_CHECK(::fsync(f.fd()) == 0);
-        ODIR_CHECK(::posix_fadvise(f.fd(), 0, 0, POSIX_FADV_DONTNEED) == 0);
-        const std::size_t pre_res = count_resident_pages(f.fd(), aligned_off, kLen);
-        ODIR_CHECK(pre_res == 0u);
+        if (evictable_page_cache) {
+            // Flush + evict page cache for the file before the EFAULT bounce test.
+            ODIR_CHECK(::fsync(f.fd()) == 0);
+            ODIR_CHECK(::posix_fadvise(f.fd(), 0, 0, POSIX_FADV_DONTNEED) == 0);
+            const std::size_t pre_res = count_resident_pages(f.fd(), aligned_off, kLen);
+            ODIR_CHECK(pre_res == 0u);
+        } else {
+            std::printf("NOTE core_safetensors_odirect_efault: backing fs retains pages across DONTNEED; skipping mincore checks\n");
+        }
 
         f.reset_direct_io_stats();
         g_probe.reset(f.fd());
@@ -297,15 +312,17 @@ int main() {
         ODIR_CHECK(st.last_direct_errno == EFAULT);
         ODIR_CHECK(st.last_bounce_errno == 0);
 
-        const std::size_t post_bounce_res = count_resident_pages(f.fd(), aligned_off, kLen);
-        ODIR_CHECK(post_bounce_res == 0u);
+        if (evictable_page_cache) {
+            const std::size_t post_bounce_res = count_resident_pages(f.fd(), aligned_off, kLen);
+            ODIR_CHECK(post_bounce_res == 0u);
 
-        // Positive control: buffered read_range() DOES populate kernel page cache.
-        AlignedBuffer ctrl(kLen);
-        f.read_range(aligned_off, kLen, ctrl.ptr);
-        ODIR_CHECK(std::memcmp(ctrl.ptr, truth.data() + truth_rel, kLen) == 0);
-        const std::size_t post_buffered_res = count_resident_pages(f.fd(), aligned_off, kLen);
-        ODIR_CHECK(post_buffered_res > 0u);
+            // Positive control: buffered read_range() DOES populate kernel page cache.
+            AlignedBuffer ctrl(kLen);
+            f.read_range(aligned_off, kLen, ctrl.ptr);
+            ODIR_CHECK(std::memcmp(ctrl.ptr, truth.data() + truth_rel, kLen) == 0);
+            const std::size_t post_buffered_res = count_resident_pages(f.fd(), aligned_off, kLen);
+            ODIR_CHECK(post_buffered_res > 0u);
+        }
     }
 
     // Case 3: Mid-read EFAULT (first 4 KiB read directly, second chunk returns EFAULT -> bounce
