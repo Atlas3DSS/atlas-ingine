@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure C++20, CUDA-free Host Deterministic Deictic Frame-Stack (EXP3H SEAM-6).
+// Pure C++20, CUDA-free, thread-safe Host Deterministic Deictic Frame-Stack (EXP3H SEAM-6).
 // Holds multi-axis speaker, spatial-parity/offset, Reichenbach (S, R, E) + rigid Kampian `now`,
 // and Stalnaker modal/hypothetical scoping strictly on the host runtime so VerifiedLedgerBridge
 // resolves exact canonical kind="var" keys without LLM-side coordinate binding drift.
@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -17,13 +18,17 @@ namespace ingine::ledger {
 
 inline constexpr std::size_t kMaxDeicticFrameDepth = 64u;
 inline constexpr std::size_t kMaxDeicticTokenBytes = 128u;
+inline constexpr std::size_t kMaxLocalBindingsPerFrame = 64u;
+inline constexpr std::size_t kMaxTotalLocalBindings = 256u;
+inline constexpr std::size_t kMaxLocalBindingValueBytes = 4096u;
+inline constexpr std::size_t kMaxFrameJournalRecords = 8192u;
 
 enum class FrameKeyMode : std::uint8_t {
-  // Full multi-axis key binding world, speaker, spatial parity/offset, rigid S, R, E, and entity.
+  // Full multi-axis key binding hypothetical flag, world, speaker, spatial parity/offset, rigid S, R, E, and entity.
   FullCoordinate = 0,
   // Rigid Kampian `now` anchor bound strictly to root world + immutable utterance_now_s.
   RigidNowAnchor = 1,
-  // Modal world-scoped key binding active world_id and entity (isolates hypothetical vs actual worlds).
+  // Modal world-scoped key binding hypothetical flag, active world_id, and entity.
   WorldEntity = 2,
 };
 
@@ -64,6 +69,8 @@ struct DeicticFrame {
 struct FrameStackCheckpoint {
   std::vector<DeicticFrame> frames;
   std::uint64_t checkpoint_epoch = 0u;
+  std::uint64_t journal_seq = 0u;
+  std::string journal_head_hash;
   std::string state_digest;
 };
 
@@ -82,9 +89,18 @@ class HostFrameStack {
   explicit HostFrameStack(std::string root_world = "W0_ACTUAL", std::string root_speaker = "root",
                           std::int64_t utterance_now_s = 0);
 
-  // Strict canonical token validator: non-empty, <= kMaxDeicticTokenBytes, no whitespace,
-  // no key delimiters ('|', '=', ':', '/'), no ASCII controls, no hidden Unicode / ASSUME_DEFAULT_CRAP.
+  // Thread-safe deep copy; moves are deleted so moved-from empty stacks cannot exist.
+  HostFrameStack(const HostFrameStack& other);
+  HostFrameStack& operator=(const HostFrameStack& other);
+  HostFrameStack(HostFrameStack&&) = delete;
+  HostFrameStack& operator=(HostFrameStack&&) = delete;
+
+  // Strict ASCII identifier allowlist [A-Za-z0-9._-] (1..128 bytes) + ASSUME_DEFAULT_CRAP clean check.
   static bool is_valid_frame_token(std::string_view token) noexcept;
+
+  // Validates a frame_local_binding value: valid RFC 3629 UTF-8, 1..4096 bytes, no hidden/control/bidi/
+  // line-separator/variation-selector codepoints, no shell-pipe bypasses, and ASSUME_DEFAULT_CRAP clean.
+  static bool is_valid_binding_value(std::string_view value) noexcept;
 
   bool push_frame(const FramePushSpec& spec, std::string* error_out = nullptr);
   // Strict LIFO pop: rejects popping ROOT and rejects non-LIFO expected_frame_id mismatches fail-closed.
@@ -99,38 +115,59 @@ class HostFrameStack {
   std::optional<std::string> resolve_frame_local_binding(std::string_view key,
                                                          bool inherit_parent_worlds = true) const;
 
-  // Synthesizes a collision-free canonical kind="var" entity_key purely on the host runtime.
+  // Synthesizes a locale-independent, collision-free canonical kind="var" entity_key purely on the host runtime.
+  // Returns std::nullopt if integrity is compromised, entity_name is invalid, or mode is out of range.
   std::optional<std::string> resolve_canonical_var_key(std::string_view entity_name,
                                                        FrameKeyMode mode = FrameKeyMode::FullCoordinate,
                                                        std::string* error_out = nullptr) const;
 
-  // Monotonic keep-best checkpoint & verified rollback (preserves monotonic cas_epoch and journal chain).
+  // Atomically verifies tip + structural integrity (O(1)) and resolves canonical key under one lock hold.
+  // Sets tampered_out = true when failure is due to integrity/tamper rather than invalid caller inputs.
+  bool verify_and_resolve_canonical_var_key(std::string_view entity_name, FrameKeyMode mode, std::string& key_out,
+                                            bool* tampered_out = nullptr, std::string* error_out = nullptr) const;
+
+  // Monotonic keep-best checkpoint & journal-authenticated rollback (throws std::runtime_error if tampered).
   FrameStackCheckpoint checkpoint() const;
   bool restore(const FrameStackCheckpoint& cp, std::string* error_out = nullptr);
 
+  // O(1) tip + structural integrity verification; O(N) full genesis-to-head hash-chain verification.
+  bool verify_tip_integrity() const;
   bool verify_journal() const;
   std::string state_digest() const;
   std::string journal_head_hash() const;
-  std::uint64_t cas_epoch() const noexcept { return cas_epoch_; }
-  std::size_t depth() const noexcept { return frames_.size(); }
-  const DeicticFrame& current_frame() const noexcept { return frames_.back(); }
-  const DeicticFrame& root_frame() const noexcept { return frames_.front(); }
-  std::uint64_t monotonic_restores_total() const noexcept { return monotonic_restores_total_; }
-  std::uint64_t rejected_ops_total() const noexcept { return rejected_ops_total_; }
-  const std::vector<FrameJournalRecord>& journal() const noexcept { return journal_; }
+  std::uint64_t cas_epoch() const;
+  std::size_t depth() const;
+  DeicticFrame current_frame() const;
+  DeicticFrame root_frame() const;
+  std::uint64_t monotonic_restores_total() const;
+  std::uint64_t rejected_ops_total() const;
+  std::vector<FrameJournalRecord> journal() const;
 
-  // Test-only tamper hook to prove fail-closed verification on journal/state corruption.
+  // Test-only tamper hooks to prove fail-closed refusal and zero silent tamper laundering.
   void tamper_top_reference_time_for_test(std::int64_t corrupted_r);
+  void tamper_top_spatial_parity_for_test(std::uint8_t corrupted_parity);
 
  private:
-  static std::string compute_state_digest(const std::vector<DeicticFrame>& frames);
+  static std::string compute_state_digest(const std::vector<DeicticFrame>& frames, std::string_view init_world,
+                                          std::string_view init_speaker, std::int64_t init_now_s);
   static std::string compute_journal_hash(const FrameJournalRecord& rec);
-  void append_journal(std::string op, std::string frame_id);
+  bool verify_frames_invariants_locked(const std::vector<DeicticFrame>& frames, std::uint64_t max_epoch) const;
+  bool verify_tip_locked() const;
+  bool verify_journal_locked() const;
+  std::optional<std::string> format_canonical_key_locked(std::string_view entity_name, FrameKeyMode mode,
+                                                         std::string* error_out) const;
+  bool commit_transition_locked(std::vector<DeicticFrame> next_frames, std::string op, std::string frame_id,
+                                bool is_restore, std::string* error_out);
 
+  mutable std::mutex mu_;
+  std::string initial_root_world_;
+  std::string initial_root_speaker_;
+  std::int64_t initial_utterance_now_s_ = 0;
   std::vector<DeicticFrame> frames_;
   std::uint64_t cas_epoch_ = 0u;
   std::uint64_t monotonic_restores_total_ = 0u;
   std::uint64_t rejected_ops_total_ = 0u;
+  bool tampered_ = false;
   std::string journal_head_hash_;
   std::vector<FrameJournalRecord> journal_;
 };
