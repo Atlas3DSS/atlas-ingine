@@ -1209,7 +1209,55 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::status_locked() const {
   return st;
 }
 
+namespace {
+
+constexpr std::size_t kMaxSnapshotJsonDepth = 64u;
+
+void validate_snapshot_json_depth_iterative(std::string_view json_text, std::size_t max_depth) {
+  if (json_text.empty()) {
+    throw std::invalid_argument("VerifiedLedgerBridge: empty snapshot JSON");
+  }
+  if (json_text.size() >= 3u && static_cast<unsigned char>(json_text[0]) == 0xEFu &&
+      static_cast<unsigned char>(json_text[1]) == 0xBBu && static_cast<unsigned char>(json_text[2]) == 0xBFu) {
+    throw std::invalid_argument("VerifiedLedgerBridge: UTF-8 BOM forbidden in snapshot JSON");
+  }
+  std::size_t depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (std::size_t i = 0; i < json_text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(json_text[i]);
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+      escaped = false;
+    } else if (c == '{' || c == '[') {
+      if (++depth > max_depth) {
+        throw std::invalid_argument("VerifiedLedgerBridge: JSON nesting depth exceeds maximum allowed limit (" +
+                                    std::to_string(max_depth) + ")");
+      }
+    } else if (c == '}' || c == ']') {
+      if (depth == 0u) {
+        throw std::invalid_argument("VerifiedLedgerBridge: unmatched closing JSON bracket at byte " +
+                                    std::to_string(i));
+      }
+      --depth;
+    }
+  }
+}
+
+}  // namespace
+
 ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::string_view json_text, bool replace_all) {
+  validate_snapshot_json_depth_iterative(json_text, kMaxSnapshotJsonDepth);
   std::string dup_key;
   if (has_duplicate_json_key(json_text, &dup_key)) {
     throw std::invalid_argument("VerifiedLedgerBridge: duplicate JSON key rejected ('" + dup_key + "')");
@@ -1899,6 +1947,7 @@ std::uint64_t VerifiedLedgerBridge::dual_polarity_journal_seq() const {
 bool has_duplicate_json_key(std::string_view text, std::string* dup_key_out) {
   struct DupKeySax : nlohmann::json::json_sax_t {
     std::vector<std::unordered_set<std::string>> frames;
+    std::size_t depth = 0;
     std::string dup_key;
     bool has_dup = false;
 
@@ -1910,6 +1959,7 @@ bool has_duplicate_json_key(std::string_view text, std::string* dup_key_out) {
     bool string(string_t&) override { return true; }
     bool binary(binary_t&) override { return true; }
     bool start_object(std::size_t) override {
+      if (++depth > kMaxSnapshotJsonDepth) return false;
       frames.emplace_back();
       return true;
     }
@@ -1922,11 +1972,15 @@ bool has_duplicate_json_key(std::string_view text, std::string* dup_key_out) {
       return true;
     }
     bool end_object() override {
+      if (depth > 0u) --depth;
       if (!frames.empty()) frames.pop_back();
       return true;
     }
-    bool start_array(std::size_t) override { return true; }
-    bool end_array() override { return true; }
+    bool start_array(std::size_t) override { return (++depth <= kMaxSnapshotJsonDepth); }
+    bool end_array() override {
+      if (depth > 0u) --depth;
+      return true;
+    }
     bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
   };
 
