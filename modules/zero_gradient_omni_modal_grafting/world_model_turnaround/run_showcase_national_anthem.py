@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#912 Flagship Showcase Video 1: Monkey Founder Singing The Star-Spangled Banner.
+"""Flagship Showcase Video 1: Monkey Founder Singing The Star-Spangled Banner.
 
 100% model-authored, zero-Qwen-encoder MiniMax-H3 Ref2VA/FL2VA + Packet D YuE2 + Packet A
 90.0 MiB concat4 Plato's Key (`cca1e5bc...`) showcase pipeline with append-only hash-chained
@@ -1362,7 +1362,7 @@ def run_coordinator(args: argparse.Namespace) -> int:
         tile_w=640,
         tile_h=362,
         header_title=(
-            f"#912 OMNI-INKLING SHOWCASE 1: MONKEY FOUNDER — THE STAR-SPANGLED BANNER "
+            f"OMNI SHOWCASE 1: MONKEY FOUNDER — THE STAR-SPANGLED BANNER "
             f"| Packet A concat4 ({EXPECTED_CONCAT4_KEY_SHA256[:8]})"
         ),
     )
@@ -1412,7 +1412,7 @@ def run_coordinator(args: argparse.Namespace) -> int:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="#912 Flagship Showcase 1: Monkey Founder National Anthem (FL2VA/Ref2VA + YuE2 + Plato's Key)")
+    ap = argparse.ArgumentParser(description="Flagship Showcase 1: Monkey Founder National Anthem (FL2VA/Ref2VA + YuE2 + Plato's Key)")
     ap.add_argument("--worker", choices=["none", "yue2-sing", "h3-render"], default="none")
     ap.add_argument("--worker-job-json", type=str, default=None)
     ap.add_argument(
@@ -1423,7 +1423,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--mode", choices=["ref2va-timbre", "master-locked", "both"], default="both")
     ap.add_argument("--master-locked-dit", choices=["ref2va", "fl2va", "hybrid"], default="ref2va")
-    ap.add_argument("--out-dir", type=str, default="/mnt/storage/omni_gate2_runs/phase0_912_spinup/showcase_runs/national_anthem")
+    ap.add_argument("--out-dir", type=str, default="./out/national_anthem")
     ap.add_argument("--dry-run", action="store_true", help="Zero-GPU end-to-end CPU dry run verifying pins, AV grid, audio slicing, ffmpeg mux, and JSONL hash chain")
     ap.add_argument("--dry-run-duration-s", type=float, default=3.5)
     ap.add_argument("--resume-segments", action="store_true", help="Reuse completed segXX.mp4 + segXX_tail_latents.pt when resuming multi-segment runs")

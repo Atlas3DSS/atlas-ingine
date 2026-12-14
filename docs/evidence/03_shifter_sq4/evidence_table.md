@@ -2,8 +2,8 @@
 
 | id | path | sha256 (first 12) | attestation | what |
 |---|---|---|---|---|
-| S1 | \<engines\>/shifter-poc/results_rtx3090_sm86.json | 0f2d659d5fe0 | att-578fedc5 | RTX 3090 sm_86 kernel benchmark rows |
-| S2 | \<engines\>/shifter-poc/results_pro6000_sm120a.json | 3afe09a28461 | att-f2127b45 | RTX PRO 6000 sm_120a kernel benchmark rows |
+| S1 | \<engines\>/shifter-poc/results_rtx3090_sm86.json | 0f2d659d5fe0 | [receipt-id] | RTX 3090 sm_86 kernel benchmark rows |
+| S2 | \<engines\>/shifter-poc/results_pro6000_sm120a.json | 3afe09a28461 | [receipt-id] | RTX PRO 6000 sm_120a kernel benchmark rows |
 | S3 | \<engines\>/shifter-poc/bench_shifter_vs_atlas.cu | 77b97d0d2da9 | none | benchmark source defining arms and fields |
 | S4 | \<engines\>/shifter-poc/shifter/LICENSE | c71d239df917 | none | upstream shifter licence file, repo HEAD |
 
@@ -1401,7 +1401,7 @@
 | M1388 | TFLOPS ratio shifter_sq4_sliced_mma / atlas_nvfp4 · RTX PRO 6000 · qwen4exp_gdn · M=1024 | 0.7624 | ratio | derived | KERNEL MICROBENCHMARK | ONE RUN; synthetic seeded Gaussian weights; shapes only from model; TFLOPS = 2*M*N*K / median time; timed iteration count not recorded in file | S2 /results/308/tflops / /results/312/tflops | VERIFIED |
 | M1389 | upstream shifter repository HEAD commit | 4b9b0078222b07fedf1bf118ee8f71a76217e8af | git commit | measured | KERNEL MICROBENCHMARK | working tree clean; commit is not recorded inside S1 or S2 | S4 git -C \<engines\>/shifter-poc/shifter rev-parse HEAD; origin https://github.com/yufenghuang/shifter.git | VERIFIED |
 | M1390 | upstream shifter licence, first line of LICENSE | Apache License Version 2.0, January | text | measured | KERNEL MICROBENCHMARK |  | S4 LICENSE lines 1-2 | VERIFIED |
-| M1391 | whole-model accuracy and speed |  |  | measured | PENDING #984 | no whole-model run in S1 or S2 |  | PENDING |
+| M1391 | whole-model accuracy and speed |  |  | measured | PENDING (follow-up) | no whole-model run in S1 or S2 |  | PENDING |
 
 ## Brief against source
 
@@ -1424,7 +1424,7 @@
 
 | item | work item | why |
 |---|---|---|
-| whole-model accuracy and speed | #984 | kernel rows only; no whole-model run |
+| whole-model accuracy and speed | follow-up | kernel rows only; no whole-model run |
 
 ## Charts
 

@@ -1,7 +1,7 @@
 {
   "schema": "atlas-ingine.cache_stage1_cpu_qualification.v1",
   "scope": "CPU wire-format accounting, token-ID prefix ceilings, prompt-stability audit, and RenderCache CPU/bytes profile using FakeGenerator (reused_tokens=0 by construction). NOT GPU TTFT, NOT measured GPU prefill, and NOT actual B=1 GPU hits. For matched GPU B=1 warm/cold & B>1 cold baselines, replay --dump-traces against native ingine-serve via tools/cache_replay_baseline.py.",
-  "model_dir": "/mnt/storage/models/Inkling-2-Mini-ingine",
+  "model_dir": "<models>/Inkling-2-Mini-ingine",
   "pins": {
     "tokenizer_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
     "chat_template_sha256": "53a9035f3255945704b5857657cfb00c1165090c0641c4f782a0cbf268cc16dc"

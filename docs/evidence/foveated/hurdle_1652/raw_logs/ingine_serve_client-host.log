@@ -1,4 +1,4 @@
-Nov 30 16:02:20 client-host systemd[2355]: Started sb-job-[job-id].service - sb job hurdle-1652-inkling-serve (chemistry/inkling-agent).
+Nov 30 16:02:20 client-host systemd[2355]: Started [job-id].service - hurdle-1652-inkling-serve.
 Nov 30 16:02:42 client-host ingine-serve[1878631]: 2026-11-30 16:02:42,400 INFO ingine.server: default sampling: temperature 0 top_p 1 top_k 0
 Nov 30 16:02:42 client-host ingine-serve[1878631]: 2026-11-30 16:02:42,401 INFO ingine.server: image input: off
 Nov 30 16:02:42 client-host ingine-serve[1878631]: 2026-11-30 16:02:42,401 INFO ingine.server: serving inkling-2-mini on http://127.0.0.1:8014/v1 (kv_mode=elastic-arm3, max_model_len=2097152, dense_max_ctx=65536, repulsor=off, kv_cache_mode=per_pass, loop_passes=3, loopcd=off, embeddings=on(dim=2304,taps=48), platos_key=off)

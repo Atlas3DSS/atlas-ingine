@@ -9,7 +9,7 @@
  "files": [
   {
    "file": "SUMMARY.md",
-   "sha256": "d322516342b967c5acbb340f6de9ef78e73c7aae988d78a54ccb6bf2db88803c",
+   "sha256": "cbac176f70e52aa96cbcca5c7ad618439386b376b48e289da36a79bbc75f421b",
    "source_sha256": "9ccbe0a57c4918293e98885e4c5ffbd066980863bca4436633b96d783398c3e6",
    "redactions": {
     "gpu_uuid": 1,
@@ -17,7 +17,8 @@
     "host_wsl": 1,
     "host_client": 1,
     "host_main": 1,
-    "scope_line_added": 1
+    "scope_line_added": 1,
+    "public_hygiene_scrub": 1
    }
   },
   {
