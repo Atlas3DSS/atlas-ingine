@@ -549,13 +549,24 @@ def _select_best_gpu(
     tier: dict[str, Any] | None = None,
     ctx: int | None = None,
 ) -> list[dict[str, Any]]:
+    if gpu_indices is not None:
+        by_idx = {g["index"]: g for g in gpus}
+        seen: set[int] = set()
+        deduped: list[int] = []
+        for i in gpu_indices:
+            if not isinstance(i, int) or isinstance(i, bool):
+                raise ValueError(f"GPU index must be an integer, got {i!r}.")
+            if i not in seen:
+                seen.add(i)
+                deduped.append(i)
+        unknown = [i for i in deduped if i not in by_idx]
+        if unknown:
+            avail = sorted(by_idx.keys())
+            raise ValueError(f"Requested GPU index(es) {unknown} not found in detected GPUs {avail}.")
+        if deduped:
+            return [by_idx[i] for i in deduped]
     if not gpus:
         return []
-    if gpu_indices:
-        by_idx = {g["index"]: g for g in gpus}
-        picked = [by_idx[i] for i in gpu_indices if i in by_idx]
-        if picked:
-            return picked
     if tier is not None and ctx is not None:
         fit_map = {g["index"]: _gpu_fit_tier(g, tier, ctx) for g in gpus}
         arch_counts: dict[tuple[int, int], int] = {}
@@ -671,9 +682,14 @@ def _choose_tp_group(gpus: list[dict[str, Any]], tier: dict[str, Any], tp_size: 
     return max(candidates, key=lambda grp: (min(_effective_vram_gb(g) for g in grp), grp[0]["sm_int"]))
 
 
-def compute_array_bounds(hw: dict[str, Any], tier_id: str, ctx: int) -> dict[str, Any]:
+def compute_array_bounds(
+    hw: dict[str, Any],
+    tier_id: str,
+    ctx: int,
+    gpu_indices: list[int] | None = None,
+) -> dict[str, Any]:
     tier = MODEL_TIERS.get(tier_id, MODEL_TIERS["small"])
-    gpus = _select_best_gpu(hw.get("gpus", []), tier=tier, ctx=ctx)
+    gpus = _select_best_gpu(hw.get("gpus", []), gpu_indices, tier=tier, ctx=ctx)
     if not gpus:
         return {
             "max_array": 1,
@@ -1064,7 +1080,7 @@ def build_plan(
 
     gpus = _select_best_gpu(hw.get("gpus", []), gpu_indices, tier=tier, ctx=ctx)
     primary = gpus[0] if gpus else None
-    bounds = compute_array_bounds(hw, tier_id, ctx)
+    bounds = compute_array_bounds(hw, tier_id, ctx, gpu_indices=gpu_indices)
 
     requested_array = max(1, int(array_count or defaults["array_count"]))
     clamped_array = min(requested_array, bounds["max_array"])
@@ -1434,10 +1450,18 @@ def build_plan(
             for arch, (_, cnt) in sorted(arch_summary.items(), key=lambda kv: (-kv[1][0], kv[0]))
         )
         if resolved_layout in ("single", "batch"):
+            max_sm = max(g["sm_int"] for g in all_gpus)
+            if explicit_gpu_set is not None:
+                why = "as explicitly requested"
+            elif not hardware_ready:
+                why = f"as the highest-ranked available GPU (insufficient free VRAM for {tier['label']} at {ctx:,} ctx)"
+            elif primary["sm_int"] < max_sm:
+                why = f"because it fits {tier['label']} at {ctx:,} ctx while newer-SM GPU(s) have insufficient free VRAM"
+            else:
+                why = f"because it fits {tier['label']} at {ctx:,} ctx with newer SM architecture"
             warnings.append(
                 f"Mixed-architecture GPU host detected ({arch_desc}): selected GPU {primary['index']} "
-                f"({primary['name']}, {primary['arch']}) because it fits {tier['label']} at {ctx:,} ctx "
-                f"with newer SM architecture."
+                f"({primary['name']}, {primary['arch']}) {why}."
             )
         elif resolved_layout == "dp" and len({w["arch"] for w in workers}) > 1:
             sm_by_arch = {g["arch"]: g["sm_int"] for g in all_gpus}

@@ -44,6 +44,7 @@ ingine::model::BackendCapabilities qwen38_dense_capabilities(const Qwen38Config&
   caps.supports_images = false;
   caps.supports_audio = false;
   caps.supports_speculation = false;
+  caps.supports_ngram_draft = true;
   caps.supports_continuous_batching = (max_supported_batch > 1);
   caps.max_supported_batch = std::max(1, max_supported_batch);
   caps.supports_prefix_cache = true;
@@ -229,6 +230,21 @@ void validate_qwen38_runtime_options(const Qwen38Config& config, const ingine::m
   if (options.expert_swaps != 0) {
     throw std::invalid_argument("qwen38-dense has no MoE experts and does not support --expert-swaps");
   }
+  if (options.qsa_top_k < 0) {
+    throw std::invalid_argument("qwen38-dense --qsa-top-k must be >= 0");
+  }
+  if (options.qsa_block_size < 0) {
+    throw std::invalid_argument("qwen38-dense --qsa-block-size must be >= 0");
+  }
+  if (options.qsa_sink_tokens < 0) {
+    throw std::invalid_argument("qwen38-dense --qsa-sink must be >= 0");
+  }
+  if (options.qsa_local_tokens < 0) {
+    throw std::invalid_argument("qwen38-dense --qsa-local must be >= 0");
+  }
+  if (!options.qsa_widen_schedule.empty()) {
+    (void)ingine::QsaWidenSchedule::parse(options.qsa_widen_schedule);
+  }
 }
 
 Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::RuntimeOptions& options,
@@ -258,6 +274,13 @@ Qwen38RuntimeDispatchPlan resolve_qwen38_runtime_options(const ingine::model::Ru
   plan.park_host_mb = normalized.park_host_mb;
   plan.thermal_enabled = qwen38_should_enable_thermal(config, normalized);
   plan.kv_cache_mode = plan.thermal_enabled ? "thermal_q4" : "dense_bf16";
+  plan.qsa_sidecar = normalized.qsa_sidecar;
+  plan.qsa_top_k = normalized.qsa_top_k;
+  plan.qsa_block_size = normalized.qsa_block_size;
+  plan.qsa_sink_tokens = normalized.qsa_sink_tokens;
+  plan.qsa_local_tokens = normalized.qsa_local_tokens;
+  plan.qsa_widen_schedule = normalized.qsa_widen_schedule;
+  plan.ngram_draft = normalized.ngram_draft;
 
   if (const char* env_tc = std::getenv("INGINE_QWEN38_TC_PREFILL"); env_tc && env_tc[0] == '0') {
     plan.use_tc_prefill = false;

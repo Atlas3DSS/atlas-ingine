@@ -442,6 +442,262 @@ void test_synthetic_gpu_vs_cpu_and_tiered_cache() {
     CHECK(out_warm == out_cold);
   }
 
+  // Mode D: Interior root_prefix + pre_think checkpointing, non-destructive repeated parked hits,
+  // end-of-prefill reuse after decode, host-RAM parking, LRU root protection, and cross-namespace isolation.
+  {
+    RuntimeOptions rt;
+    rt.model_dir = td.path;
+    rt.max_ctx = 64;
+    rt.prefix_cache = true;
+    rt.park_mb = 64;
+    rt.park_host_mb = 64;
+    auto gen = ingine::model::make_generator(rt);
+
+    RuntimeOptions rt_nocache = rt;
+    rt_nocache.prefix_cache = false;
+    rt_nocache.park_mb = 0;
+    rt_nocache.park_host_mb = 0;
+    auto gen_cold = ingine::model::make_generator(rt_nocache);
+
+    Sampling greedy;
+    greedy.temperature = 0.0f;
+    greedy.top_k = 1;
+    greedy.seed = 7;
+
+    auto run_greedy = [&](ingine::model::Generator& g, const Prompt& p, int n_tok, std::vector<std::int32_t>& out) {
+      out.clear();
+      return g.generate(p, n_tok, greedy, {}, [&](std::span<const std::int32_t> t) {
+        out.insert(out.end(), t.begin(), t.end());
+        return true;
+      });
+    };
+
+    // Shared 6-token root prefix + 3 distinct suffixes (proves non-destructive repeated root hits!).
+    const std::vector<std::int32_t> req_a_ids = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const std::vector<std::int32_t> req_b_ids = {1, 2, 3, 4, 5, 6, 11, 12, 13, 14};
+    const std::vector<std::int32_t> req_c_ids = {1, 2, 3, 4, 5, 6, 15, 16, 17, 18};
+    // Multi-turn drop-thinking continuation sharing pre_think_prefix_tokens=8 of req_a_ids (drops last 2 opener tokens).
+    const std::vector<std::int32_t> req_a_turn2_ids = {1, 2, 3, 4, 5, 6, 7, 8, 19, 20, 21};
+
+    Prompt pa;
+    pa.ids = req_a_ids;
+    pa.root_prefix_tokens = 6;
+    pa.pre_think_prefix_tokens = 8;
+    pa.cache_namespace = "tenant-alpha";
+
+    std::vector<std::int32_t> out_a, out_a_cold;
+    const auto st_a = run_greedy(*gen, pa, 4, out_a);
+    (void)run_greedy(*gen_cold, pa, 4, out_a_cold);
+    CHECK(st_a.reused_tokens == 0);
+    CHECK(out_a == out_a_cold);
+
+    // Request B shares root_prefix_tokens=6 with different suffix -> hits parked root!
+    Prompt pb;
+    pb.ids = req_b_ids;
+    pb.root_prefix_tokens = 6;
+    pb.cache_namespace = "tenant-alpha";
+    std::vector<std::int32_t> out_b, out_b_cold;
+    const auto st_b = run_greedy(*gen, pb, 4, out_b);
+    (void)run_greedy(*gen_cold, pb, 4, out_b_cold);
+    CHECK(st_b.reused_tokens == 6);
+    CHECK(st_b.reuse == Reuse::Parked);
+    CHECK(out_b == out_b_cold);
+
+    // Request C ALSO shares root_prefix_tokens=6 -> MUST STILL HIT (proves Req B did NOT erase root!).
+    Prompt pc;
+    pc.ids = req_c_ids;
+    pc.root_prefix_tokens = 6;
+    pc.cache_namespace = "tenant-alpha";
+    std::vector<std::int32_t> out_c, out_c_cold;
+    const auto st_c = run_greedy(*gen, pc, 4, out_c);
+    (void)run_greedy(*gen_cold, pc, 4, out_c_cold);
+    CHECK(st_c.reused_tokens == 6);
+    CHECK(st_c.reuse == Reuse::Parked);
+    CHECK(out_c == out_c_cold);
+
+    // Turn 2 of Request A diverges at pre_think_prefix_tokens=8 -> hits parked pre_think checkpoint!
+    Prompt pa2;
+    pa2.ids = req_a_turn2_ids;
+    pa2.root_prefix_tokens = 6;
+    pa2.cache_namespace = "tenant-alpha";
+    std::vector<std::int32_t> out_a2, out_a2_cold;
+    const auto st_a2 = run_greedy(*gen, pa2, 4, out_a2);
+    (void)run_greedy(*gen_cold, pa2, 4, out_a2_cold);
+    CHECK(st_a2.reused_tokens == 8);
+    CHECK(st_a2.reuse == Reuse::Parked);
+    CHECK(out_a2 == out_a2_cold);
+
+    // Exact replay of req_a_ids after decode -> hits end-of-prefill checkpoint (10/10 reused, bit-exact parity)!
+    std::vector<std::int32_t> out_a_replay;
+    const auto st_a_rep = run_greedy(*gen, pa, 4, out_a_replay);
+    CHECK(st_a_rep.reused_tokens == static_cast<int>(req_a_ids.size()));
+    CHECK(st_a_rep.reuse == Reuse::Parked);
+    CHECK(out_a_replay == out_a_cold);
+
+    // Cross-namespace isolation: identical tokens under tenant-beta MUST MISS (0 state bleed)!
+    Prompt pa_beta = pa;
+    pa_beta.cache_namespace = "tenant-beta";
+    std::vector<std::int32_t> out_beta;
+    const auto st_beta = run_greedy(*gen, pa_beta, 4, out_beta);
+    CHECK(st_beta.reused_tokens == 0);
+    CHECK(st_beta.reuse == Reuse::None);
+    CHECK(out_beta == out_a_cold);
+
+    // Host-RAM-only parking (park_mb=0, park_host_mb=64) -> Reuse::HostParked with bit-exact parity!
+    RuntimeOptions rt_host = rt;
+    rt_host.park_mb = 0;
+    rt_host.park_host_mb = 64;
+    auto gen_host = ingine::model::make_generator(rt_host);
+    std::vector<std::int32_t> out_ha, out_hb;
+    const auto st_ha = run_greedy(*gen_host, pa, 4, out_ha);
+    const auto st_hb = run_greedy(*gen_host, pb, 4, out_hb);
+    CHECK(st_ha.reused_tokens == 0);
+    CHECK(st_hb.reused_tokens == 6);
+    CHECK(st_hb.reuse == Reuse::HostParked);
+    CHECK(out_ha == out_a_cold);
+    CHECK(out_hb == out_b_cold);
+
+    // [C1] Post-bypass read (Reuse::Extend) and persistent park write (Reuse::Parked) isolation!
+    {
+      RuntimeOptions rt_byp = rt;
+      rt_byp.park_mb = 64;
+      rt_byp.park_host_mb = 64;
+      auto gen_byp = ingine::model::make_generator(rt_byp);
+
+      // Exploit A1 -> A2: bypass request followed immediately by identical non-bypass request MUST MISS (0 Extend leak).
+      const std::vector<std::int32_t> secret_a_ids = {2, 4, 6, 8, 10, 12, 14, 16, 18, 20};
+      Prompt p_sec_a_byp;
+      p_sec_a_byp.ids = secret_a_ids;
+      p_sec_a_byp.bypass_prefix_cache = true;
+      std::vector<std::int32_t> out_sa_byp, out_sa_cold;
+      const auto st_sa_byp = run_greedy(*gen_byp, p_sec_a_byp, 4, out_sa_byp);
+      (void)run_greedy(*gen_cold, p_sec_a_byp, 4, out_sa_cold);
+      CHECK(st_sa_byp.reused_tokens == 0);
+      CHECK(st_sa_byp.reuse == Reuse::None);
+      CHECK(out_sa_byp == out_sa_cold);
+
+      Prompt p_sec_a_anon;
+      p_sec_a_anon.ids = secret_a_ids;
+      std::vector<std::int32_t> out_sa_anon;
+      const auto st_sa_anon = run_greedy(*gen_byp, p_sec_a_anon, 4, out_sa_anon);
+      CHECK(st_sa_anon.reused_tokens == 0);
+      CHECK(st_sa_anon.reuse == Reuse::None);
+      CHECK(out_sa_anon == out_sa_cold);
+
+      // Exploit B1 -> B2 -> B3: bypass request -> unrelated non-bypass -> replay of bypassed prompt MUST MISS (0 park write leak).
+      const std::vector<std::int32_t> secret_b_ids = {3, 5, 7, 9, 11, 13, 15, 17, 19, 21};
+      const std::vector<std::int32_t> unrel_ids = {22, 21, 20, 19, 18, 17};
+      Prompt p_sec_b_byp;
+      p_sec_b_byp.ids = secret_b_ids;
+      p_sec_b_byp.bypass_prefix_cache = true;
+      std::vector<std::int32_t> out_sb_byp, out_sb_cold;
+      const auto st_sb_byp = run_greedy(*gen_byp, p_sec_b_byp, 4, out_sb_byp);
+      (void)run_greedy(*gen_cold, p_sec_b_byp, 4, out_sb_cold);
+      CHECK(st_sb_byp.reused_tokens == 0);
+      CHECK(out_sb_byp == out_sb_cold);
+
+      Prompt p_unrel;
+      p_unrel.ids = unrel_ids;
+      std::vector<std::int32_t> out_unrel;
+      (void)run_greedy(*gen_byp, p_unrel, 2, out_unrel);
+
+      Prompt p_sec_b_anon;
+      p_sec_b_anon.ids = secret_b_ids;
+      std::vector<std::int32_t> out_sb_anon;
+      const auto st_sb_anon = run_greedy(*gen_byp, p_sec_b_anon, 4, out_sb_anon);
+      CHECK(st_sb_anon.reused_tokens == 0);
+      CHECK(st_sb_anon.reuse == Reuse::None);
+      CHECK(out_sb_anon == out_sb_cold);
+
+      // Prior legitimate cacheable session is preserved (parked) when a bypassed request arrives!
+      std::vector<std::int32_t> out_unrel_rep;
+      const auto st_unrel_rep = run_greedy(*gen_byp, p_unrel, 2, out_unrel_rep);
+      CHECK(st_unrel_rep.reused_tokens == static_cast<int>(unrel_ids.size()));
+      CHECK(st_unrel_rep.reuse == Reuse::Parked);
+      CHECK(out_unrel_rep == out_unrel);
+    }
+
+    // [C4] Tight host LRU eviction + is_root_prefix eviction preference: size park_host_bytes to hold ~3 entries,
+    // park pa's protected root + 5 distinct non-root prompts; verify host_evictions > 0, oldest non-root evicted, root survives!
+    {
+      const auto cs_ref = gen_host->cache_stats();
+      CHECK(cs_ref.host_entries >= 3);
+      const std::size_t one_entry_b = std::max<std::size_t>(1, cs_ref.host_used_bytes / cs_ref.host_entries);
+
+      Qwen4ExpGpuLoadOptions tight_opts;
+      tight_opts.model_dir = td.path;
+      tight_opts.max_ctx = 64;
+      tight_opts.prefix_cache = true;
+      tight_opts.kv_bf16 = true;
+      tight_opts.park_vram_bytes = 0;
+      tight_opts.park_host_bytes = one_entry_b * 3u + one_entry_b / 2u;
+      Qwen4ExpGpuBackend gen_tight(tight_opts);
+
+      std::vector<std::int32_t> out_t0;
+      const auto st_t0 = run_greedy(gen_tight, pa, 4, out_t0);
+      CHECK(st_t0.reused_tokens == 0);
+      CHECK(out_t0 == out_a_cold);
+
+      std::vector<std::vector<std::int32_t>> fill_prompts;
+      for (int i = 0; i < 6; ++i) {
+        fill_prompts.push_back({7 + i, 8 + i, 9 + i, 10 + i, 11 + i, 12 + i, 13, 14, 15, 16});
+        Prompt pf;
+        pf.ids = fill_prompts.back();
+        pf.cache_namespace = "tenant-alpha";
+        std::vector<std::int32_t> out_f;
+        (void)run_greedy(gen_tight, pf, 2, out_f);
+      }
+
+      const auto cs_after = gen_tight.cache_stats();
+      CHECK(cs_after.host_evictions > 0);
+
+      // Oldest non-root prompt must have been evicted -> clean miss + bit-exact parity!
+      Prompt pf0;
+      pf0.ids = fill_prompts.front();
+      pf0.cache_namespace = "tenant-alpha";
+      std::vector<std::int32_t> out_pf0, out_pf0_cold;
+      const auto st_pf0 = run_greedy(gen_tight, pf0, 2, out_pf0);
+      (void)run_greedy(*gen_cold, pf0, 2, out_pf0_cold);
+      CHECK(st_pf0.reused_tokens == 0);
+      CHECK(st_pf0.reuse == Reuse::None);
+      CHECK(out_pf0 == out_pf0_cold);
+
+      // Protected root prefix from pa MUST have survived eviction -> Reuse::HostParked with exact parity!
+      std::vector<std::int32_t> out_tb;
+      const auto st_tb = run_greedy(gen_tight, pb, 4, out_tb);
+      CHECK(st_tb.reused_tokens == 6);
+      CHECK(st_tb.reuse == Reuse::HostParked);
+      CHECK(out_tb == out_b_cold);
+    }
+
+    // [C5] max_new_tokens == 0 exact-root warm-start parks with is_root_prefix=true so Request 1 extends and Request 2 hits!
+    {
+      RuntimeOptions rt_ws = rt;
+      rt_ws.park_mb = 64;
+      rt_ws.park_host_mb = 64;
+      auto gen_ws = ingine::model::make_generator(rt_ws);
+
+      const std::vector<std::int32_t> root_only_ids = {1, 2, 3, 4, 5, 6};
+      Prompt p_root;
+      p_root.ids = root_only_ids;
+      p_root.root_prefix_tokens = 6;
+      p_root.cache_namespace = "tenant-alpha";
+      const auto st_ws = gen_ws->generate(p_root, 0, greedy, {}, [](std::span<const std::int32_t>) { return true; });
+      CHECK(st_ws.prompt_tokens == 6 && st_ws.reused_tokens == 0);
+
+      std::vector<std::int32_t> out_ws_a, out_ws_b;
+      const auto st_ws_a = run_greedy(*gen_ws, pa, 4, out_ws_a);
+      CHECK(st_ws_a.reused_tokens == 6);
+      CHECK(st_ws_a.reuse == Reuse::Extend);
+      CHECK(out_ws_a == out_a_cold);
+
+      const auto st_ws_b = run_greedy(*gen_ws, pb, 4, out_ws_b);
+      CHECK(st_ws_b.reused_tokens == 6);
+      CHECK(st_ws_b.reuse == Reuse::Parked);
+      CHECK(out_ws_b == out_b_cold);
+    }
+  }
+
   std::printf("PASS test_synthetic_gpu_vs_cpu_and_tiered_cache\n");
 }
 
@@ -1925,6 +2181,401 @@ void test_qwen4exp_kv_q4_and_state_accounting_e2e() {
   std::printf("PASS test_qwen4exp_kv_q4_and_state_accounting_e2e (B1 exact accounting + A1 Q4_0 park/restore/thermal fail-closed)\n");
 }
 
+void test_hf_qwen4_moe_fp8_ple_qsa_widen_e2e() {
+  TempDir td("hf_qwen4_stage2a_e2e");
+  std::mt19937 rng(20261204u);
+  auto bf16_rand = [&](std::size_t n, float sd, float mean = 0.0f) {
+    std::normal_distribution<float> dist(mean, sd);
+    std::vector<std::uint8_t> b(n * 2u);
+    for (std::size_t i = 0; i < n; ++i) {
+      const float v = dist(rng);
+      std::uint32_t u = 0;
+      std::memcpy(&u, &v, 4);
+      const std::uint16_t h = static_cast<std::uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+      std::memcpy(b.data() + i * 2u, &h, 2u);
+    }
+    return b;
+  };
+  auto f32_rand = [&](std::size_t n, float sd, float mean = 0.0f) {
+    std::normal_distribution<float> dist(mean, sd);
+    std::vector<std::uint8_t> b(n * 4u);
+    for (std::size_t i = 0; i < n; ++i) {
+      const float v = dist(rng);
+      std::memcpy(b.data() + i * 4u, &v, 4u);
+    }
+    return b;
+  };
+  auto e4m3_rand = [&](std::size_t n) {
+    std::uniform_int_distribution<int> ds(0, 1), de(2, 8), dm(0, 7);
+    std::vector<std::uint8_t> b(n);
+    for (std::size_t i = 0; i < n; ++i) b[i] = static_cast<std::uint8_t>((ds(rng) << 7) | (de(rng) << 3) | dm(rng));
+    return b;
+  };
+  auto i64_bytes = [](const std::vector<std::int64_t>& v) {
+    std::vector<std::uint8_t> b(v.size() * 8u);
+    if (!v.empty()) std::memcpy(b.data(), v.data(), b.size());
+    return b;
+  };
+
+  using EntryTuple = std::tuple<std::string, std::string, std::vector<std::int64_t>, std::vector<std::uint8_t>>;
+  std::vector<EntryTuple> s0, s1;
+  std::map<std::string, std::string> wm;
+  auto put = [&](std::vector<EntryTuple>& dst, const std::string& shard, const std::string& name, const std::string& dt,
+                 std::vector<std::int64_t> sh, std::vector<std::uint8_t> bytes) {
+    wm[name] = shard;
+    dst.emplace_back(name, dt, std::move(sh), std::move(bytes));
+  };
+
+  // Miniature 4-layer (3 GDN + 1 QSA, L1 PLE, 2D 16x32 block-FP8 MoE) HF Qwen4MoeForConditionalGeneration checkpoint.
+  const int V = 32, H = 64, hc = 4, hc_dim = 256, hc_lr = 16, E = 8, ff_e = 32;
+  const int k_h = 2, v_h = 4, hd = 16, conv_dim = 2 * k_h * hd + v_h * hd;
+  const std::string sn0 = "model-00001-of-00002.safetensors";
+  const std::string sn1 = "model-00002-of-00002.safetensors";
+  put(s0, sn0, "model.language_model.embed_tokens.weight", "BF16", {V, H}, bf16_rand(V * H, 0.1f));
+  put(s0, sn0, "lm_head.weight", "BF16", {V, H}, bf16_rand(V * H, 0.1f));
+  put(s0, sn0, "model.language_model.hyper_connection_mixer.hc_norm.weight", "BF16", {hc_dim}, bf16_rand(hc_dim, 0.05f));
+  put(s0, sn0, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", "BF16", {hc_lr, hc_dim},
+      bf16_rand(hc_lr * hc_dim, 0.04f));
+  put(s0, sn0, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", "BF16", {hc_dim, hc_lr},
+      bf16_rand(hc_dim * hc_lr, 0.04f));
+
+  for (int il = 0; il < 4; ++il) {
+    auto& sh = (il < 2) ? s0 : s1;
+    const std::string& sn = (il < 2) ? sn0 : sn1;
+    const std::string lp = "model.language_model.layers." + std::to_string(il) + ".";
+    put(sh, sn, lp + "attn_hyper_connection.hc_norm.weight", "BF16", {hc_dim}, bf16_rand(hc_dim, 0.05f));
+    put(sh, sn, lp + "attn_hyper_connection.input_mix_weight_down.weight", "BF16", {hc_lr, hc_dim},
+        bf16_rand(hc_lr * hc_dim, 0.04f));
+    put(sh, sn, lp + "attn_hyper_connection.input_mix_weight_up.weight", "BF16", {hc_dim, hc_lr},
+        bf16_rand(hc_dim * hc_lr, 0.04f));
+    put(sh, sn, lp + "attn_hyper_connection.block_inject_weight.weight", "BF16", {hc, hc_dim},
+        bf16_rand(hc * hc_dim, 0.04f));
+    put(sh, sn, lp + "mlp_hyper_connection.hc_norm.weight", "BF16", {hc_dim}, bf16_rand(hc_dim, 0.05f));
+    put(sh, sn, lp + "mlp_hyper_connection.input_mix_weight_down.weight", "BF16", {hc_lr, hc_dim},
+        bf16_rand(hc_lr * hc_dim, 0.04f));
+    put(sh, sn, lp + "mlp_hyper_connection.input_mix_weight_up.weight", "BF16", {hc_dim, hc_lr},
+        bf16_rand(hc_dim * hc_lr, 0.04f));
+    put(sh, sn, lp + "mlp_hyper_connection.block_inject_weight.weight", "BF16", {hc, hc_dim},
+        bf16_rand(hc * hc_dim, 0.04f));
+
+    if (il == 1) {
+      put(sh, sn, lp + "ple.key_proj.weight", "BF16", {hc_dim, H}, bf16_rand(hc_dim * H, 0.04f));
+      put(sh, sn, lp + "ple.value_proj.weight", "BF16", {H, H}, bf16_rand(H * H, 0.04f));
+      put(sh, sn, lp + "ple.norm_key.weight", "BF16", {hc_dim}, bf16_rand(hc_dim, 0.05f));
+      put(sh, sn, lp + "ple.norm_query.weight", "BF16", {hc_dim}, bf16_rand(hc_dim, 0.05f));
+      put(sh, sn, lp + "ple.norm_conv.weight", "BF16", {hc_dim}, bf16_rand(hc_dim, 0.05f));
+      put(sh, sn, lp + "ple.conv1d.weight", "BF16", {hc_dim, 1, 4}, bf16_rand(hc_dim * 4, 0.1f));
+      put(sh, sn, lp + "ple.ple_embedding.layer_multipliers", "I64", {3}, i64_bytes({1000003, 1000033, 1000037}));
+      put(sh, sn, lp + "ple.ple_embedding.ngram_heads_vocab_sizes", "I64", {8},
+          i64_bytes({29, 31, 37, 41, 43, 47, 53, 59}));
+      put(sh, sn, lp + "ple.ple_embedding.ngram_heads_offsets", "I64", {8},
+          i64_bytes({0, 29, 60, 97, 138, 181, 228, 281}));
+      put(sh, sn, lp + "ple.ple_embedding.ngram_embedding.weight_scale", "BF16", {1}, bf16_rand(1, 0.0f, 0.0625f));
+      put(sh, sn, lp + "ple.ple_embedding.ngram_embedding.shard_0.weight", "F8_E4M3", {200, 8}, e4m3_rand(200 * 8));
+      put(sh, sn, lp + "ple.ple_embedding.ngram_embedding.shard_1.weight", "F8_E4M3", {160, 8}, e4m3_rand(160 * 8));
+    }
+
+    if (il < 3) {
+      put(sh, sn, lp + "linear_attn.in_proj_qkv.weight", "BF16", {conv_dim, H}, bf16_rand(conv_dim * H, 0.04f));
+      put(sh, sn, lp + "linear_attn.in_proj_z.weight", "BF16", {v_h * hd, H}, bf16_rand(v_h * hd * H, 0.04f));
+      put(sh, sn, lp + "linear_attn.in_proj_a.weight", "BF16", {v_h, H}, bf16_rand(v_h * H, 0.04f));
+      put(sh, sn, lp + "linear_attn.in_proj_b.weight", "BF16", {v_h, H}, bf16_rand(v_h * H, 0.04f));
+      put(sh, sn, lp + "linear_attn.out_proj.weight", "BF16", {H, v_h * hd}, bf16_rand(H * v_h * hd, 0.04f));
+      put(sh, sn, lp + "linear_attn.conv1d.weight", "BF16", {conv_dim, 1, 4}, bf16_rand(conv_dim * 4, 0.1f));
+      put(sh, sn, lp + "linear_attn.dt_bias", "BF16", {v_h}, bf16_rand(v_h, 0.05f));
+      put(sh, sn, lp + "linear_attn.A_log", "F32", {v_h}, f32_rand(v_h, 0.1f, -0.5f));
+      put(sh, sn, lp + "linear_attn.norm.weight", "BF16", {hd}, bf16_rand(hd, 0.05f, 1.0f));
+    } else {
+      put(sh, sn, lp + "self_attn.q_proj.weight", "BF16", {4 * hd * 2, H}, bf16_rand(4 * hd * 2 * H, 0.04f));
+      put(sh, sn, lp + "self_attn.k_proj.weight", "BF16", {2 * hd, H}, bf16_rand(2 * hd * H, 0.04f));
+      put(sh, sn, lp + "self_attn.v_proj.weight", "BF16", {2 * hd, H}, bf16_rand(2 * hd * H, 0.04f));
+      put(sh, sn, lp + "self_attn.o_proj.weight", "BF16", {H, 4 * hd}, bf16_rand(H * 4 * hd, 0.04f));
+      put(sh, sn, lp + "self_attn.q_norm.weight", "BF16", {hd}, bf16_rand(hd, 0.05f));
+      put(sh, sn, lp + "self_attn.k_norm.weight", "BF16", {hd}, bf16_rand(hd, 0.05f));
+      put(sh, sn, lp + "self_attn.indexer.index_qk_proj.weight", "BF16", {5 * 16, H}, bf16_rand(5 * 16 * H, 0.08f));
+      put(sh, sn, lp + "self_attn.indexer.q_layernorm.weight", "BF16", {16}, bf16_rand(16, 0.05f));
+      put(sh, sn, lp + "self_attn.indexer.k_layernorm.weight", "BF16", {16}, bf16_rand(16, 0.05f));
+    }
+
+    put(sh, sn, lp + "mlp.gate.weight", "BF16", {E, H}, bf16_rand(E * H, 0.08f));
+    put(sh, sn, lp + "mlp.shared_expert_gate.weight", "BF16", {1, H}, bf16_rand(H, 0.05f));
+    put(sh, sn, lp + "mlp.shared_expert.gate_proj.weight", "BF16", {ff_e, H}, bf16_rand(ff_e * H, 0.04f));
+    put(sh, sn, lp + "mlp.shared_expert.up_proj.weight", "BF16", {ff_e, H}, bf16_rand(ff_e * H, 0.04f));
+    put(sh, sn, lp + "mlp.shared_expert.down_proj.weight", "BF16", {H, ff_e}, bf16_rand(H * ff_e, 0.04f));
+    for (int e = 0; e < E; ++e) {
+      const std::string ep = lp + "mlp.experts." + std::to_string(e) + ".";
+      put(sh, sn, ep + "gate_proj.weight", "F8_E4M3", {ff_e, H}, e4m3_rand(ff_e * H));
+      put(sh, sn, ep + "gate_proj.weight_scale_inv", "F32", {2, 2}, f32_rand(4, 0.02f, 0.05f));
+      put(sh, sn, ep + "up_proj.weight", "F8_E4M3", {ff_e, H}, e4m3_rand(ff_e * H));
+      put(sh, sn, ep + "up_proj.weight_scale_inv", "F32", {2, 2}, f32_rand(4, 0.02f, 0.05f));
+      put(sh, sn, ep + "down_proj.weight", "F8_E4M3", {H, ff_e}, e4m3_rand(H * ff_e));
+      put(sh, sn, ep + "down_proj.weight_scale_inv", "F32", {4, 1}, f32_rand(4, 0.02f, 0.05f));
+    }
+  }
+
+  write_tiny_safetensors_gpu(td.path / sn0, s0);
+  write_tiny_safetensors_gpu(td.path / sn1, s1);
+  {
+    std::ofstream cf(td.path / "config.json");
+    cf << R"({
+      "model_type": "qwen4_moe",
+      "architectures": ["Qwen4MoeForConditionalGeneration"],
+      "quantization_config": {"quant_method": "fp8", "weight_block_size": [16, 32]},
+      "text_config": {
+        "model_type": "qwen4_moe_text",
+        "vocab_size": 32, "hidden_size": 64, "num_hidden_layers": 4,
+        "hc_count": 4, "hc_lowrank": 16, "full_attention_interval": 4,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
+        "partial_rotary_factor": 0.5, "rope_theta": 10000000.0,
+        "indexer_n_heads": 4, "indexer_head_dim": 16, "indexer_budget": 16, "indexer_compress_ratio": 4,
+        "linear_conv_kernel_dim": 4, "linear_key_head_dim": 16, "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4, "linear_value_head_dim": 16,
+        "num_experts": 8, "num_experts_per_tok": 2, "moe_intermediate_size": 32,
+        "shared_expert_intermediate_size": 32,
+        "ple_layer_ids": [2], "ngram_size": 3, "heads_per_ngram": 4, "ple_conv_kernel_size": 4,
+        "ple_embed_dim": 64, "eos_token_id": 1
+      }
+    })";
+  }
+  {
+    std::ofstream idx(td.path / "model.safetensors.index.json");
+    idx << "{\"weight_map\":{";
+    bool first = true;
+    for (const auto& [k, v] : wm) {
+      if (!first) idx << ",";
+      first = false;
+      idx << "\"" << k << "\":\"" << v << "\"";
+    }
+    idx << "}}";
+  }
+
+  // 1. Mode A (AllResident) vs Mode B (Tiered LRU FP8 expert cache) + mmap PLE + pinned --ple-cache-mb!
+  Qwen4ExpGpuLoadOptions opts_a;
+  opts_a.model_dir = td.path;
+  opts_a.max_ctx = 64;
+  opts_a.prefill_chunk = 16;
+  opts_a.kv_bf16 = false;
+  opts_a.ple_cache_bytes = 1ull << 20;
+  opts_a.qsa_widen_schedule = "8,16,dense";
+  Qwen4ExpGpuBackend gpu_a(opts_a);
+  CHECK(gpu_a.load_stats().all_experts_resident == true);
+  CHECK(gpu_a.load_stats().ple_mmap_active == true);
+  CHECK(gpu_a.load_stats().ple_mmap_bytes > 0);
+  CHECK(gpu_a.load_stats().ple_cache_bytes <= (1ull << 20));
+  CHECK(gpu_a.load_stats().ple_cache_pinned == true);  // [A4] <= 512 MiB cap uses pinned cudaHostAlloc
+  CHECK(gpu_a.qsa_decode_stats().enabled == true);
+  CHECK(gpu_a.qsa_decode_stats().sink_tokens == 0);
+  CHECK(gpu_a.qsa_decode_stats().local_tokens == 0);
+
+  Qwen4ExpGpuLoadOptions opts_b = opts_a;
+  opts_b.expert_cache_bytes = 24ull << 10;  // tiny cap forces LRU misses & evictions across 4x8 experts!
+  Qwen4ExpGpuBackend gpu_b(opts_b);
+  CHECK(gpu_b.load_stats().all_experts_resident == false);
+
+  const std::vector<std::int32_t> prompt = {2, 5, 9, 13, 17, 21, 25, 29, 3, 7, 11, 15,
+                                            19, 23, 27, 31, 4, 8, 12, 16, 20, 24, 28, 6};  // 24 tokens (> budget 16)
+  auto sess_a = gpu_a.create_session();
+  auto sess_b = gpu_b.create_session();
+  auto* gsa = dynamic_cast<Qwen4ExpGpuSession*>(sess_a.get());
+  auto* gsb = dynamic_cast<Qwen4ExpGpuSession*>(sess_b.get());
+  CHECK(gsa != nullptr && gsb != nullptr);
+
+  std::vector<float> logits_a, logits_b;
+  gpu_a.forward_chunk_gpu(*gsa, prompt, true, &logits_a);
+  gpu_b.forward_chunk_gpu(*gsb, prompt, true, &logits_b);
+  float max_ab = 0.0f;
+  for (std::size_t i = 0; i < logits_a.size(); ++i) {
+    CHECK(std::isfinite(logits_a[i]) && std::isfinite(logits_b[i]));
+    max_ab = std::max(max_ab, std::fabs(logits_a[i] - logits_b[i]));
+  }
+  CHECK(max_ab < 2e-5f);
+  CHECK(gpu_b.expert_cache_stats().misses > 0);
+
+  // 2. Dense toggle-OFF override (qsa_top_k=0) vs Native QSA (K=16) + bitwise toggle-back invariance.
+  gpu_a.reset_qsa_decode_stats();
+  gpu_a.set_qsa_top_k_override(0);
+  gsa->reset();
+  std::vector<float> logits_dense_1;
+  gpu_a.forward_chunk_gpu(*gsa, prompt, true, &logits_dense_1);
+  CHECK(gpu_a.qsa_decode_stats().sparse_decode_steps == 0);
+
+  gpu_a.reset_qsa_decode_stats();
+  gpu_a.set_qsa_top_k_override(8);
+  gsa->reset();
+  std::vector<float> logits_sparse_8;
+  gpu_a.forward_chunk_gpu(*gsa, prompt, true, &logits_sparse_8);
+  CHECK(gpu_a.qsa_decode_stats().sparse_decode_steps > 0);
+  CHECK(gpu_a.qsa_decode_stats().decode_kv_read_fraction() < 0.85);
+
+  gpu_a.set_qsa_top_k_override(0);
+  gsa->reset();
+  std::vector<float> logits_dense_2;
+  gpu_a.forward_chunk_gpu(*gsa, prompt, true, &logits_dense_2);
+  CHECK(logits_dense_1 == logits_dense_2);  // Bitwise exact toggle-OFF restoration!
+  gpu_a.set_qsa_top_k_override(std::nullopt);
+
+  // 3. Deterministic Widen-on-Fail (8 -> 16 -> dense) + 0 widen fires on unverifiable prompts!
+  Sampling greedy{};
+  greedy.temperature = 0.0f;
+  auto detok = [](std::span<const std::int32_t> toks) {
+    std::string s;
+    for (std::size_t i = 0; i < toks.size(); ++i) {
+      if (i > 0) s += ",";
+      s += std::to_string(toks[i]);
+    }
+    return s;
+  };
+  int verifier_calls = 0;
+  const auto tr_unv = gpu_a.generate_with_qsa_widen(
+      prompt, 4, greedy, {}, /*is_verifiable=*/false, detok,
+      [&](const std::string&) -> ingine::QsaVerifyOutcome {
+        ++verifier_calls;
+        return {false, "should_not_run"};
+      },
+      nullptr, gsa);
+  CHECK(verifier_calls == 0);
+  CHECK(tr_unv.attempts == 1);
+  CHECK(tr_unv.widen_fires == 0);
+  CHECK(!tr_unv.committed);
+
+  // Reference standalone dense output for exact bit-match at terminal dense rung!
+  gpu_a.set_qsa_top_k_override(0);
+  gsa->reset();
+  std::vector<std::int32_t> dense_ref_toks;
+  {
+    std::vector<float> lg;
+    gpu_a.forward_chunk_gpu(*gsa, prompt, true, &lg);
+    for (int step = 0; step < 4; ++step) {
+      const auto tok = static_cast<std::int32_t>(std::distance(lg.begin(), std::max_element(lg.begin(), lg.end())));
+      dense_ref_toks.push_back(tok);
+      if (step + 1 < 4) lg = gpu_a.forward_token_logits_gpu(*gsa, tok, true);
+    }
+  }
+  const std::string dense_ref_txt = detok(dense_ref_toks);
+  gpu_a.set_qsa_top_k_override(std::nullopt);
+
+  int ver_step = 0;
+  const auto tr_ver = gpu_a.generate_with_qsa_widen(
+      prompt, 4, greedy, {}, /*is_verifiable=*/true, detok,
+      [&](const std::string& cand) -> ingine::QsaVerifyOutcome {
+        ++ver_step;
+        if (ver_step < 3) return {false, "fail_sparse_rung_" + std::to_string(ver_step)};
+        return {cand == dense_ref_txt, cand == dense_ref_txt ? "pass_dense" : "mismatch_dense"};
+      },
+      nullptr, gsa);
+  CHECK(tr_ver.attempts == 3);
+  CHECK(tr_ver.widen_fires == 2);
+  CHECK(tr_ver.committed == true);
+  CHECK(tr_ver.used_dense_fallback == true);
+  CHECK(tr_ver.final_output == dense_ref_txt);
+  CHECK(ingine::verify_qsa_widen_audit_trace(tr_ver).empty());
+  const std::uint64_t snap_bytes_short = gpu_a.last_widen_snapshot_device_bytes();
+  CHECK(snap_bytes_short > 0);
+
+  // 4. [A1] Zero-KV-Doubling VRAM regression & non-multiple-of-4 boundary test (prefix_len=25 vs prefix_len=1025).
+  Qwen4ExpGpuLoadOptions opts_long = opts_a;
+  opts_long.max_ctx = 4096;
+  opts_long.prefill_chunk = 128;
+  Qwen4ExpGpuBackend gpu_long(opts_long);
+  auto sess_long_up = gpu_long.create_session();
+  auto* gsl = dynamic_cast<Qwen4ExpGpuSession*>(sess_long_up.get());
+  CHECK(gsl != nullptr);
+  const std::uint64_t kv_bytes_long = gpu_long.session_kv_cache_device_bytes(gsl);
+  CHECK(kv_bytes_long >= (1ull << 20));  // > 1 MiB KV cache at max_ctx=4096
+
+  auto make_prompt = [](std::size_t n) {
+    std::vector<std::int32_t> p(n);
+    for (std::size_t i = 0; i < n; ++i) p[i] = static_cast<std::int32_t>(2 + ((i * 7 + 3) % 28));
+    return p;
+  };
+  for (std::size_t prompt_len : {std::size_t(26), std::size_t(1026)}) {  // prefix_len=25 & 1025 (both % 4 == 1)
+    const auto long_prompt = make_prompt(prompt_len);
+    // Standalone dense reference on fresh reset session using identical prefix+last split (no widen retries).
+    gpu_long.set_qsa_top_k_override(0);
+    gsl->reset();
+    std::vector<std::int32_t> ref_toks;
+    {
+      gpu_long.forward_chunk_gpu(*gsl, std::span<const std::int32_t>(long_prompt).subspan(0, prompt_len - 1), false,
+                                 nullptr);
+      std::vector<float> lg = gpu_long.forward_token_logits_gpu(*gsl, long_prompt.back(), true);
+      for (int step = 0; step < 4; ++step) {
+        const auto tok = static_cast<std::int32_t>(std::distance(lg.begin(), std::max_element(lg.begin(), lg.end())));
+        ref_toks.push_back(tok);
+        if (step + 1 < 4) lg = gpu_long.forward_token_logits_gpu(*gsl, tok, true);
+      }
+    }
+    const std::string ref_txt = detok(ref_toks);
+    gpu_long.set_qsa_top_k_override(std::nullopt);
+
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    std::size_t free_before = 0, total_mem = 0;
+    CHECK(cudaMemGetInfo(&free_before, &total_mem) == cudaSuccess);
+    std::size_t min_free_during = free_before;
+
+    int step_no = 0;
+    std::vector<std::int32_t> out_toks;
+    ingine::model::GenerateStats out_gs{};
+    // Reject all rungs to force full 8 -> 16 -> dense escalation (2 zero-copy restore_snap cycles) without violating
+    // the fail-closed tombstone non-resurrection law when an earlier sparse rung already matches dense output.
+    const auto tr_long = gpu_long.generate_with_qsa_widen(
+        long_prompt, 4, greedy, {}, /*is_verifiable=*/true, detok,
+        [&](const std::string&) -> ingine::QsaVerifyOutcome {
+          std::size_t f_now = 0, t_now = 0;
+          if (cudaMemGetInfo(&f_now, &t_now) == cudaSuccess) {
+            min_free_during = std::min(min_free_during, f_now);
+          }
+          ++step_no;
+          return {false, "force_widen_" + std::to_string(step_no)};
+        },
+        nullptr, gsl, &out_toks, &out_gs);
+
+    CHECK(tr_long.attempts == 3);
+    CHECK(tr_long.widen_fires == 2);
+    CHECK(tr_long.committed == false);
+    CHECK(tr_long.used_dense_fallback == true);
+    CHECK(tr_long.final_output == ref_txt);
+    CHECK(out_toks == ref_toks);
+    CHECK(out_gs.prompt_tokens == static_cast<int>(prompt_len));
+    CHECK(out_gs.generated_tokens == 4);
+    CHECK(ingine::verify_qsa_widen_audit_trace(tr_long).empty());
+
+    // Zero-KV-doubling invariant: snapshot bytes must be strictly constant across max_ctx=64 (S=24), S=26, S=1026!
+    const std::uint64_t snap_bytes = gpu_long.last_widen_snapshot_device_bytes();
+    CHECK(snap_bytes == snap_bytes_short);
+    CHECK(snap_bytes < kv_bytes_long / 4);
+    const std::size_t vram_peak_delta = (free_before > min_free_during) ? (free_before - min_free_during) : 0u;
+    // Live CUDA allocator must NOT allocate a second copy of the prefix KV cache!
+    const std::uint64_t prefix_kv_bytes = (kv_bytes_long * (prompt_len - 1)) / 4096ull;
+    std::printf("  [A1] prompt_len=%zu snap=%llu B prefix_kv=%llu B kv_total=%llu B vram_peak_delta=%zu B\n", prompt_len,
+                static_cast<unsigned long long>(snap_bytes), static_cast<unsigned long long>(prefix_kv_bytes),
+                static_cast<unsigned long long>(kv_bytes_long), vram_peak_delta);
+    if (prompt_len >= 1026) {
+      CHECK(snap_bytes < prefix_kv_bytes);
+      CHECK(vram_peak_delta < kv_bytes_long);
+    }
+
+    // Honest deterministic verifier matching standalone dense output commits cleanly with valid hash chain.
+    std::vector<std::int32_t> commit_toks;
+    const auto tr_commit = gpu_long.generate_with_qsa_widen(
+        long_prompt, 4, greedy, {}, /*is_verifiable=*/true, detok,
+        [&](const std::string& cand) -> ingine::QsaVerifyOutcome {
+          return {cand == ref_txt, cand == ref_txt ? "exact_match_dense" : "mismatch_sparse"};
+        },
+        nullptr, gsl, &commit_toks, nullptr);
+    CHECK(tr_commit.committed == true);
+    CHECK(tr_commit.final_output == ref_txt);
+    CHECK(commit_toks == ref_toks);
+    CHECK(ingine::verify_qsa_widen_audit_trace(tr_commit).empty());
+    CHECK(gpu_long.last_widen_snapshot_device_bytes() == snap_bytes_short);
+  }
+
+  std::printf(
+      "PASS test_hf_qwen4_moe_fp8_ple_qsa_widen_e2e (Mode A/B FP8 max_diff=%.2e, mmap PLE, Widen 8->16->dense exact, "
+      "zero-KV-copy snap=%llu B vs kv=%llu B)\n",
+      max_ab, static_cast<unsigned long long>(snap_bytes_short), static_cast<unsigned long long>(kv_bytes_long));
+}
+
 }  // namespace
 
 int main() {
@@ -1944,6 +2595,7 @@ int main() {
     test_ple_interleaved_prefetch_and_cache_budget_gpu();
     test_qwen4exp_fused_rings_and_pooled_qsa_e2e_parity();
     test_qwen4exp_kv_q4_and_state_accounting_e2e();
+    test_hf_qwen4_moe_fp8_ple_qsa_widen_e2e();
   }
   test_real_gguf_if_configured();
   std::printf("qwen4exp_gpu_e2e: PASS\n");

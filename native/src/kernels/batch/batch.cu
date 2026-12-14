@@ -936,6 +936,9 @@ __global__ void paged_full_kv_transfer_kernel(const void* __restrict__ scratch_k
   }
 }
 
+// Tail copies (the three kernels below). Grid: (tail_tokens, visits); block: CONV_C / 4 threads, each copies 4
+// channels of one row. The block must be exactly one row wide: nothing in the kernels bounds threadIdx.x, and
+// CONV_C shrinks with INGINE_TP_SIZE, so a wider block copies into the following row and past the last one.
 template <bool TO_TAIL, bool F8>
 __global__ void tail_kv_scratch_kernel(const void* __restrict__ scratch_k, const void* __restrict__ scratch_v,
                                        void* __restrict__ tail_k, void* __restrict__ tail_v, int scratch_max_ctx,
@@ -1580,11 +1583,11 @@ void copy_tail_kv_from_scratch(const void* src_k, const void* src_v, int scratch
           "copy_tail_kv_from_scratch: bad args");
   const dim3 grid(tail_tokens, NUM_FULL_VISITS);
   if (kv_fp8) {
-    tail_kv_scratch_kernel<true, true><<<grid, 256, 0, stream>>>(src_k, src_v, dst_tail_k, dst_tail_v, scratch_max_ctx,
-                                                                 src_pos0, tail_tokens);
+    tail_kv_scratch_kernel<true, true><<<grid, CONV_C / 4, 0, stream>>>(
+        src_k, src_v, dst_tail_k, dst_tail_v, scratch_max_ctx, src_pos0, tail_tokens);
   } else {
-    tail_kv_scratch_kernel<true, false><<<grid, 256, 0, stream>>>(src_k, src_v, dst_tail_k, dst_tail_v, scratch_max_ctx,
-                                                                  src_pos0, tail_tokens);
+    tail_kv_scratch_kernel<true, false><<<grid, CONV_C / 4, 0, stream>>>(
+        src_k, src_v, dst_tail_k, dst_tail_v, scratch_max_ctx, src_pos0, tail_tokens);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1597,13 +1600,13 @@ void copy_tail_kv_to_scratch(const void* src_tail_k, const void* src_tail_v, int
           "copy_tail_kv_to_scratch: bad args");
   const dim3 grid(tail_tokens, NUM_FULL_VISITS);
   if (kv_fp8) {
-    tail_kv_scratch_kernel<false, true><<<grid, 256, 0, stream>>>(dst_k, dst_v, const_cast<void*>(src_tail_k),
-                                                                  const_cast<void*>(src_tail_v), scratch_max_ctx,
-                                                                  dst_pos0, tail_tokens);
+    tail_kv_scratch_kernel<false, true><<<grid, CONV_C / 4, 0, stream>>>(
+        dst_k, dst_v, const_cast<void*>(src_tail_k), const_cast<void*>(src_tail_v), scratch_max_ctx, dst_pos0,
+        tail_tokens);
   } else {
-    tail_kv_scratch_kernel<false, false><<<grid, 256, 0, stream>>>(dst_k, dst_v, const_cast<void*>(src_tail_k),
-                                                                   const_cast<void*>(src_tail_v), scratch_max_ctx,
-                                                                   dst_pos0, tail_tokens);
+    tail_kv_scratch_kernel<false, false><<<grid, CONV_C / 4, 0, stream>>>(
+        dst_k, dst_v, const_cast<void*>(src_tail_k), const_cast<void*>(src_tail_v), scratch_max_ctx, dst_pos0,
+        tail_tokens);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1615,14 +1618,14 @@ void copy_tail_kv_to_pool_page(const void* src_tail_k, const void* src_tail_v, i
           "copy_tail_kv_to_pool_page: bad args");
   const dim3 grid(tail_tokens, NUM_FULL_VISITS);
   if (kv_fp8 && v4) {
-    tail_kv_to_pool_page_kernel<2><<<grid, 256, 0, stream>>>(src_tail_k, src_tail_v, tail_tokens, phys_page,
-                                                             dst_k_pool, dst_v_pool);
+    tail_kv_to_pool_page_kernel<2><<<grid, CONV_C / 4, 0, stream>>>(
+        src_tail_k, src_tail_v, tail_tokens, phys_page, dst_k_pool, dst_v_pool);
   } else if (kv_fp8) {
-    tail_kv_to_pool_page_kernel<1><<<grid, 256, 0, stream>>>(src_tail_k, src_tail_v, tail_tokens, phys_page,
-                                                             dst_k_pool, dst_v_pool);
+    tail_kv_to_pool_page_kernel<1><<<grid, CONV_C / 4, 0, stream>>>(
+        src_tail_k, src_tail_v, tail_tokens, phys_page, dst_k_pool, dst_v_pool);
   } else {
-    tail_kv_to_pool_page_kernel<0><<<grid, 256, 0, stream>>>(src_tail_k, src_tail_v, tail_tokens, phys_page,
-                                                                 dst_k_pool, dst_v_pool);
+    tail_kv_to_pool_page_kernel<0><<<grid, CONV_C / 4, 0, stream>>>(
+        src_tail_k, src_tail_v, tail_tokens, phys_page, dst_k_pool, dst_v_pool);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -1634,14 +1637,14 @@ void copy_tail_kv_from_pool_page(const void* src_k_pool, const void* src_v_pool,
           "copy_tail_kv_from_pool_page: bad args");
   const dim3 grid(tail_tokens, NUM_FULL_VISITS);
   if (kv_fp8 && v4) {
-    tail_kv_from_pool_page_kernel<2><<<grid, 256, 0, stream>>>(src_k_pool, src_v_pool, phys_page, tail_tokens,
-                                                               dst_tail_k, dst_tail_v);
+    tail_kv_from_pool_page_kernel<2><<<grid, CONV_C / 4, 0, stream>>>(
+        src_k_pool, src_v_pool, phys_page, tail_tokens, dst_tail_k, dst_tail_v);
   } else if (kv_fp8) {
-    tail_kv_from_pool_page_kernel<1><<<grid, 256, 0, stream>>>(src_k_pool, src_v_pool, phys_page, tail_tokens,
-                                                               dst_tail_k, dst_tail_v);
+    tail_kv_from_pool_page_kernel<1><<<grid, CONV_C / 4, 0, stream>>>(
+        src_k_pool, src_v_pool, phys_page, tail_tokens, dst_tail_k, dst_tail_v);
   } else {
-    tail_kv_from_pool_page_kernel<0><<<grid, 256, 0, stream>>>(src_k_pool, src_v_pool, phys_page, tail_tokens,
-                                                               dst_tail_k, dst_tail_v);
+    tail_kv_from_pool_page_kernel<0><<<grid, CONV_C / 4, 0, stream>>>(
+        src_k_pool, src_v_pool, phys_page, tail_tokens, dst_tail_k, dst_tail_v);
   }
   CUDA_CHECK(cudaGetLastError());
 }

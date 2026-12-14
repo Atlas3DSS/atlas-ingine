@@ -892,25 +892,35 @@ int main(int argc, char** argv) {
   std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
   std::string slice_manifest = "/mnt/storage/deepseek833_gate1_slices/slice_manifest.json";
+  if (const char* env = std::getenv("INGINE_DEEPSEEK_SLICE_MANIFEST"); env != nullptr && *env != '\0') {
+    slice_manifest = env;
+  }
   std::string expected_manifest_sha256 = kPinnedGate1SliceManifestSha256;
   std::string json_out;
   bool diagnostic_mode = false;
   bool skip_real = false;
   bool no_verify_pins = false;
+  bool explicit_cli = false;
 
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--slice-manifest") == 0 && i + 1 < argc) {
       slice_manifest = argv[++i];
+      explicit_cli = true;
     } else if (std::strcmp(argv[i], "--slice-manifest-sha256") == 0 && i + 1 < argc) {
       expected_manifest_sha256 = argv[++i];
+      explicit_cli = true;
     } else if (std::strcmp(argv[i], "--json-out") == 0 && i + 1 < argc) {
       json_out = argv[++i];
+      explicit_cli = true;
     } else if (std::strcmp(argv[i], "--diagnostic") == 0) {
       diagnostic_mode = true;
+      explicit_cli = true;
     } else if (std::strcmp(argv[i], "--skip-real") == 0) {
       skip_real = true;
+      explicit_cli = true;
     } else if (std::strcmp(argv[i], "--no-verify-pins") == 0) {
       no_verify_pins = true;
+      explicit_cli = true;
     } else {
       std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
       return 2;
@@ -986,6 +996,12 @@ int main(int argc, char** argv) {
   }
 
   if (!skip_real) {
+    if (!explicit_cli && !std::filesystem::is_regular_file(slice_manifest)) {
+      std::printf("SKIP: DeepSeek Gate 1 real slice manifest absent at %s "
+                  "(set INGINE_DEEPSEEK_SLICE_MANIFEST or pass --slice-manifest); synthetic CUDA checks passed.\n",
+                  slice_manifest.c_str());
+      return 77;
+    }
     if (!run_real_slice_suite(ctx, slice_manifest, expected_manifest_sha256, no_verify_pins)) {
       (void)ctx.checkpoint(true);
       return 1;

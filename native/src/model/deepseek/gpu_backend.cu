@@ -67,26 +67,45 @@ struct ScopedCudaDeviceGuard {
 
 int32_t sample_token_id(std::span<const float> logits,
                         const ingine::model::Sampling& sampling,
-                        std::mt19937_64& rng) {
+                        std::mt19937_64& rng,
+                        int32_t forced_token = -1) {
   const int V = static_cast<int>(logits.size());
   if (V <= 0) return 0;
 
+  std::vector<std::uint32_t> mask_words;
+  bool use_mask = false;
+  const bool has_masker = sampling.logit_masker != nullptr && sampling.logit_masker->is_active();
+  if (has_masker) {
+    mask_words.assign(sampling.logit_masker->mask_words(), 0U);
+    use_mask = sampling.logit_masker->fill_mask(mask_words.data(), mask_words.size());
+  }
+  const std::span<const std::uint32_t> mask_span =
+      use_mask ? std::span<const std::uint32_t>(mask_words) : std::span<const std::uint32_t>{};
+
+  auto emit_lp = [&](int32_t chosen) {
+    if (sampling.logprobs && sampling.on_logprob) {
+      sampling.on_logprob(ingine::model::compute_token_logprob(
+          logits, chosen, sampling.top_logprobs, sampling.banned_tokens, mask_span));
+    }
+  };
+
+  if (forced_token >= 0) {
+    emit_lp(forced_token);
+    return forced_token;
+  }
+
   std::vector<float> work;
   const float* ptr = logits.data();
-  const bool has_masker = sampling.logit_masker != nullptr && sampling.logit_masker->is_active();
-  if (!sampling.banned_tokens.empty() || has_masker) {
+  if (!sampling.banned_tokens.empty() || use_mask) {
     work.assign(logits.begin(), logits.end());
     for (int32_t bid : sampling.banned_tokens) {
       if (bid >= 0 && bid < V) work[bid] = -std::numeric_limits<float>::infinity();
     }
-    if (has_masker) {
-      std::vector<std::uint32_t> words(sampling.logit_masker->mask_words(), 0U);
-      if (sampling.logit_masker->fill_mask(words.data(), words.size())) {
-        const int mv = std::min(V, sampling.logit_masker->vocab_size());
-        for (int v = 0; v < mv; ++v) {
-          if (((words[static_cast<size_t>(v >> 5)] >> (v & 31)) & 1U) == 0U) {
-            work[static_cast<size_t>(v)] = -std::numeric_limits<float>::infinity();
-          }
+    if (use_mask) {
+      const int mv = std::min(V, sampling.logit_masker->vocab_size());
+      for (int v = 0; v < mv; ++v) {
+        if (((mask_words[static_cast<size_t>(v >> 5)] >> (v & 31)) & 1U) == 0U) {
+          work[static_cast<size_t>(v)] = -std::numeric_limits<float>::infinity();
         }
       }
     }
@@ -102,6 +121,7 @@ int32_t sample_token_id(std::span<const float> logits,
         best_id = v;
       }
     }
+    emit_lp(best_id);
     return best_id;
   }
 
@@ -122,7 +142,10 @@ int32_t sample_token_id(std::span<const float> logits,
     cands.push_back({v, p});
     sum_p += p;
   }
-  if (cands.empty() || sum_p <= 0.0) return 0;
+  if (cands.empty() || sum_p <= 0.0) {
+    emit_lp(0);
+    return 0;
+  }
 
   std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
     return (a.prob != b.prob) ? (a.prob > b.prob) : (a.id < b.id);
@@ -151,11 +174,16 @@ int32_t sample_token_id(std::span<const float> logits,
   std::uniform_real_distribution<double> uni(0.0, norm);
   const double draw = uni(rng);
   double acc = 0.0;
+  int32_t chosen = cands.back().id;
   for (const auto& c : cands) {
     acc += c.prob;
-    if (draw <= acc) return c.id;
+    if (draw <= acc) {
+      chosen = c.id;
+      break;
+    }
   }
-  return cands.back().id;
+  emit_lp(chosen);
+  return chosen;
 }
 
 struct ColdExtHandle {
@@ -797,9 +825,23 @@ DeepSeekGpuBackend::DeepSeekGpuBackend(GgufPack pack,
         std::to_string(avail_ram >> 30) + " GiB)");
   }
 
+  if (gpu_cfg_.placement.engram_cache_bytes == 0 && options_.ple_cache_mb > 0) {
+    gpu_cfg_.placement.engram_cache_bytes = static_cast<uint64_t>(options_.ple_cache_mb) << 20;
+  }
+
   std::string err;
   if (!host_store_.init(pack_, gpu_cfg_.placement, gpu_cfg_.require_verified_pack, &err)) {
     throw std::runtime_error("DeepSeekGpuBackend: host store init failed: " + err);
+  }
+  {
+    const auto ng_caps = host_store_.engram_ngram_capabilities();
+    const auto ng_res = ingine::ngram::resolve_ngram_policy(
+        options_.ngram_policy, options_.ngram_kind, ng_caps, !options_.ple_overlay_path.empty());
+    ngram_policy_ = ng_res.effective_policy;
+    ngram_human_override_ = ng_res.human_override;
+  }
+  if (!options_.ple_overlay_path.empty()) {
+    (void)host_store_.load_engram_overlay_file(options_.ple_overlay_path);
   }
   {
     const auto& pl = host_store_.plan();
@@ -1708,12 +1750,10 @@ bool DeepSeekGpuBackend::run_chunk_forward(
     sess.committed_token_mask_.insert(sess.committed_token_mask_.end(), chunk_mask.begin(), chunk_mask.end());
   }
 
-  // Gather raw Engram rows from NVMe mmap upfront per Engram slot.
+  // Gather decoded F32 Engram rows (PLOVL01 overlay -> 4-way host LRU -> NVMe mmap + posix_fadvise prefetch).
   const int eg_cols = sess.engram_.cols_per_layer();
   const int n_eg_slots = sess.engram_.num_layers();
-  std::vector<std::vector<uint8_t>> slot_eg_raw(static_cast<size_t>(n_eg_slots));
-  std::vector<uint64_t> slot_eg_rb(static_cast<size_t>(n_eg_slots), 0);
-  std::vector<GgmlType> slot_eg_type(static_cast<size_t>(n_eg_slots), GgmlType::Q8_0);
+  std::vector<std::vector<float>> slot_eg_f32(static_cast<size_t>(n_eg_slots));
   for (int s = 0; s < n_eg_slots; ++s) {
     std::vector<int64_t> slot_ids(static_cast<size_t>(seq_len) * eg_cols, -1LL);
     for (int t = 0; t < seq_len; ++t) {
@@ -1725,9 +1765,9 @@ bool DeepSeekGpuBackend::run_chunk_forward(
       }
     }
     uint64_t maj_d = 0, min_d = 0;
-    if (!host_store_.gather_engram_rows_raw(s, slot_ids, &slot_eg_raw[s], &slot_eg_rb[s],
-                                            &slot_eg_type[s], &maj_d, &min_d, &err)) {
-      throw std::runtime_error("gather_engram_rows_raw failed: " + err);
+    if (!host_store_.gather_engram_rows_f32(s, slot_ids, &slot_eg_f32[s], &maj_d, &min_d, &err,
+                                            bypass_ple_overlay_)) {
+      throw std::runtime_error("gather_engram_rows_f32 failed: " + err);
     }
     telemetry_.engram_page_faults += maj_d;
   }
@@ -1780,15 +1820,11 @@ bool DeepSeekGpuBackend::run_chunk_forward(
     const int32_t eg_slot = cfg.engram_slot_index(li);
     if (eg_slot >= 0) {
       const size_t s_idx = static_cast<size_t>(eg_slot);
-      if (!slot_eg_raw[s_idx].empty()) {
-        CUDA_CHECK(cudaMemcpyAsync(ws_.eg_raw.p, slot_eg_raw[s_idx].data(),
-                                   slot_eg_raw[s_idx].size(), cudaMemcpyHostToDevice, ctx_.stream));
+      if (!slot_eg_f32[s_idx].empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(ws_.eg_emb.p, slot_eg_f32[s_idx].data(),
+                                   slot_eg_f32[s_idx].size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, ctx_.stream));
       }
-      CUDA_CHECK(launch_dequant_ggml_rows_f32(
-          slot_eg_type[s_idx], ws_.eg_raw.p, slot_eg_rb[s_idx],
-          nullptr, static_cast<const uint8_t*>(ws_.eg_mask.p),
-          eg_cols, seq_len * eg_cols, cfg.engram_head_dim,
-          static_cast<float*>(ws_.eg_emb.p), ctx_.stream));
       CUDA_CHECK(dispatch_linear_f32(
           dl.engram_wkv_type, dl.engram_wkv.p,
           static_cast<const float*>(ws_.eg_emb.p), seq_len, (hc + 1) * dim,
@@ -2487,12 +2523,10 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
   }
   ensure_rope_table_len(max_pos + 2);
 
-  // 1. Update each slot's isolated Engram hash session and gather raw Engram rows for [B, eg_cols].
+  // 1. Update each slot's isolated Engram hash session and gather decoded F32 Engram rows for [B, eg_cols].
   const int eg_cols = sessions_[0]->engram_.cols_per_layer();
   const int n_eg_slots = sessions_[0]->engram_.num_layers();
-  std::vector<std::vector<uint8_t>> slot_eg_raw(static_cast<size_t>(n_eg_slots));
-  std::vector<uint64_t> slot_eg_rb(static_cast<size_t>(n_eg_slots), 0);
-  std::vector<GgmlType> slot_eg_type(static_cast<size_t>(n_eg_slots), GgmlType::Q8_0);
+  std::vector<std::vector<float>> slot_eg_f32(static_cast<size_t>(n_eg_slots));
   std::vector<std::vector<int64_t>> batch_slot_ids(
       static_cast<size_t>(n_eg_slots), std::vector<int64_t>(static_cast<size_t>(B) * eg_cols, -1LL));
   std::string err;
@@ -2513,16 +2547,43 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
       }
     }
   }
+  bool all_same_bypass = true;
+  const bool first_bypass = batch_slots_[static_cast<size_t>(slot_ids[0])].sampling.disable_ple_overlay;
+  for (int b = 1; b < B; ++b) {
+    if (batch_slots_[static_cast<size_t>(slot_ids[static_cast<size_t>(b)])].sampling.disable_ple_overlay !=
+        first_bypass) {
+      all_same_bypass = false;
+      break;
+    }
+  }
   for (int s = 0; s < n_eg_slots; ++s) {
     uint64_t maj_d = 0, min_d = 0;
-    if (!host_store_.gather_engram_rows_raw(s, batch_slot_ids[static_cast<size_t>(s)],
-                                            &slot_eg_raw[static_cast<size_t>(s)],
-                                            &slot_eg_rb[static_cast<size_t>(s)],
-                                            &slot_eg_type[static_cast<size_t>(s)],
-                                            &maj_d, &min_d, &err)) {
-      throw std::runtime_error("run_batched_decode_step gather_engram_rows_raw failed: " + err);
+    if (all_same_bypass) {
+      if (!host_store_.gather_engram_rows_f32(s, batch_slot_ids[static_cast<size_t>(s)],
+                                              &slot_eg_f32[static_cast<size_t>(s)],
+                                              &maj_d, &min_d, &err, first_bypass)) {
+        throw std::runtime_error("run_batched_decode_step gather_engram_rows_f32 failed: " + err);
+      }
+      telemetry_.engram_page_faults += maj_d;
+    } else {
+      auto& dst = slot_eg_f32[static_cast<size_t>(s)];
+      dst.clear();
+      std::vector<float> row_buf;
+      for (int b = 0; b < B; ++b) {
+        const bool slot_bypass =
+            batch_slots_[static_cast<size_t>(slot_ids[static_cast<size_t>(b)])].sampling.disable_ple_overlay;
+        const auto sp = std::span<const int64_t>(batch_slot_ids[static_cast<size_t>(s)])
+                            .subspan(static_cast<size_t>(b) * static_cast<size_t>(eg_cols),
+                                     static_cast<size_t>(eg_cols));
+        uint64_t b_maj = 0, b_min = 0;
+        if (!host_store_.gather_engram_rows_f32(s, sp, &row_buf, &b_maj, &b_min, &err, slot_bypass)) {
+          throw std::runtime_error("run_batched_decode_step gather_engram_rows_f32 failed: " + err);
+        }
+        telemetry_.engram_page_faults += b_maj;
+        if (b == 0) dst.reserve(row_buf.size() * static_cast<size_t>(B));
+        dst.insert(dst.end(), row_buf.begin(), row_buf.end());
+      }
     }
-    telemetry_.engram_page_faults += maj_d;
   }
 
   // 2. Batched token embedding + HC stream init [B, hc, dim].
@@ -2562,12 +2623,11 @@ void DeepSeekGpuBackend::run_batched_decode_step(std::span<const int> slot_ids,
 
     // Optional Engram residual injection (batched m = B).
     if (eg_slot >= 0) {
-      const auto& raw = slot_eg_raw[static_cast<size_t>(eg_slot)];
-      CUDA_CHECK(cudaMemcpyAsync(ws_.eg_raw.p, raw.data(), raw.size(), cudaMemcpyHostToDevice, ctx_.stream));
-      CUDA_CHECK(launch_dequant_ggml_rows_f32(
-          slot_eg_type[static_cast<size_t>(eg_slot)], ws_.eg_raw.p, slot_eg_rb[static_cast<size_t>(eg_slot)],
-          nullptr, static_cast<const uint8_t*>(ws_.eg_mask.p), eg_cols,
-          B * eg_cols, cfg.engram_head_dim, static_cast<float*>(ws_.eg_emb.p), ctx_.stream));
+      const auto& eg_f32 = slot_eg_f32[static_cast<size_t>(eg_slot)];
+      if (!eg_f32.empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(ws_.eg_emb.p, eg_f32.data(), eg_f32.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, ctx_.stream));
+      }
       CUDA_CHECK(dispatch_linear_f32(dl.engram_wkv_type, dl.engram_wkv.p,
                                      static_cast<const float*>(ws_.eg_emb.p), B, (hc + 1) * dim,
                                      eg_cols * cfg.engram_head_dim, static_cast<float*>(ws_.eg_kv_all.p)));
@@ -3122,7 +3182,9 @@ int DeepSeekGpuBackend::begin_slot_prefill(const ingine::model::Prompt& prompt,
   bs.req_identity = state_identity_;
   if (!prompt.cache_namespace.empty()) bs.req_identity.cache_namespace = prompt.cache_namespace;
 
-  const bool effective_prefix_cache = options_.prefix_cache && !prompt.bypass_prefix_cache;
+  const bool has_loaded_overlay = host_store_.has_engram_table() && host_store_.engram_overlay_status().active;
+  const bool effective_prefix_cache =
+      options_.prefix_cache && !prompt.bypass_prefix_cache && !(sampling.disable_ple_overlay && has_loaded_overlay);
   std::size_t reused = 0;
   if (effective_prefix_cache && n_prompt > 1) {
     const std::size_t max_reusable = static_cast<std::size_t>(n_prompt - 1);
@@ -3189,6 +3251,12 @@ bool DeepSeekGpuBackend::step_slot_prefill(int slot,
     throw std::logic_error("DeepSeekGpuBackend::step_slot_prefill: slot is not in prefill state");
   }
   ScopedCudaDeviceGuard dev_guard(ctx_.device);
+  struct PleBypassGuard {
+    bool& flag;
+    bool prev;
+    explicit PleBypassGuard(bool& f, bool next) : flag(f), prev(f) { flag = next; }
+    ~PleBypassGuard() { flag = prev; }
+  } ple_bypass_guard(bypass_ple_overlay_, bs.sampling.disable_ple_overlay);
   auto& sess = *sessions_[static_cast<size_t>(slot)];
   const int n_prompt = static_cast<int>(bs.prompt_ids.size());
   const int chunk_cap = gpu_cfg_.prefill_chunk;
@@ -3200,11 +3268,15 @@ bool DeepSeekGpuBackend::step_slot_prefill(int slot,
   const auto tok_sp = std::span<const int32_t>(bs.prompt_ids).subspan(static_cast<size_t>(bs.pos), static_cast<size_t>(len));
   const auto mask_sp = std::span<const uint8_t>(bs.prompt_mask).subspan(static_cast<size_t>(bs.pos), static_cast<size_t>(len));
   int32_t sampled = 0;
+  const int32_t forced0 = bs.sampling.forced.empty() ? -1 : bs.sampling.forced[0];
   run_chunk_forward(
       sess, tok_sp, mask_sp, bs.pos,
       /*compute_last_logits_only=*/is_last, {},
       [&](int /*local_t*/, std::span<const float> logits) {
-        sampled = sample_token_id(logits, bs.sampling, bs.rng);
+        if (is_last && bs.sampling.capture_first_logits) {
+          bs.stats.first_step_logits.assign(logits.begin(), logits.end());
+        }
+        sampled = sample_token_id(logits, bs.sampling, bs.rng, forced0);
       },
       /*allow_thermal_rehydrate=*/is_last);
   bs.pos += len;
@@ -3218,11 +3290,7 @@ bool DeepSeekGpuBackend::step_slot_prefill(int slot,
 
   if (!is_last) return false;
 
-  if (!bs.sampling.forced.empty()) {
-    first_token = bs.sampling.forced[0];
-  } else {
-    first_token = sampled;
-  }
+  first_token = sampled;
   if (bs.sampling.logit_masker != nullptr && bs.sampling.logit_masker->is_active()) {
     bs.sampling.logit_masker->advance(first_token);
   }
@@ -3287,11 +3355,11 @@ void DeepSeekGpuBackend::step_slots(std::span<const ingine::model::BatchSlotStep
     auto& bs = batch_slots_[static_cast<size_t>(slot_ids[i])];
     const std::span<const float> row_logits(
         logits_bv.data() + i * static_cast<size_t>(V), static_cast<size_t>(V));
-    const int32_t sampled = sample_token_id(row_logits, bs.sampling, bs.rng);
-    int32_t chosen = sampled;
-    if (!bs.sampling.forced.empty() && bs.generated_steps < static_cast<int>(bs.sampling.forced.size())) {
-      chosen = bs.sampling.forced[static_cast<size_t>(bs.generated_steps)];
-    }
+    const int32_t forced_t =
+        (!bs.sampling.forced.empty() && bs.generated_steps < static_cast<int>(bs.sampling.forced.size()))
+            ? bs.sampling.forced[static_cast<size_t>(bs.generated_steps)]
+            : -1;
+    const int32_t chosen = sample_token_id(row_logits, bs.sampling, bs.rng, forced_t);
     if (bs.sampling.logit_masker != nullptr && bs.sampling.logit_masker->is_active()) {
       bs.sampling.logit_masker->advance(chosen);
     }
@@ -3535,6 +3603,12 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
     const ingine::model::PrefillCallback& on_prefill) {
   std::lock_guard<std::mutex> lock(exec_mu_);
   ScopedCudaDeviceGuard dev_guard(ctx_.device);
+  struct PleBypassGuard {
+    bool& flag;
+    bool prev;
+    explicit PleBypassGuard(bool& f, bool next) : flag(f), prev(f) { flag = next; }
+    ~PleBypassGuard() { flag = prev; }
+  } ple_bypass_guard(bypass_ple_overlay_, sampling.disable_ple_overlay);
   validate_prompt_or_throw(req.prompt, max_new_tokens, sampling, req.token_mask);
 
   const int n_prompt = static_cast<int>(req.prompt.ids.size());
@@ -3542,8 +3616,10 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   stats.prompt_tokens = n_prompt;
 
   const auto req_start = std::chrono::steady_clock::now();
+  const bool has_loaded_overlay = host_store_.has_engram_table() && host_store_.engram_overlay_status().active;
   const bool effective_prefix_cache =
-      options_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache;
+      options_.prefix_cache && req.use_prefix_cache && !req.prompt.bypass_prefix_cache &&
+      !(sampling.disable_ple_overlay && has_loaded_overlay);
   ingine::model::BackendStateIdentity req_identity = state_identity_;
   if (!req.cache_namespace.empty()) {
     req_identity.cache_namespace = req.cache_namespace;
@@ -3651,7 +3727,9 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
                              ? std::span<const uint8_t>{}
                              : req.token_mask.subspan(static_cast<size_t>(pos), static_cast<size_t>(len));
     const bool fast_greedy = is_last_chunk && sampling.temperature <= 0.0f &&
-                             sampling.banned_tokens.empty() && sampling.forced.empty();
+                             sampling.banned_tokens.empty() && sampling.forced.empty() &&
+                             !sampling.capture_first_logits &&
+                             !sampling.logprobs && sampling.logit_masker == nullptr;
     if (fast_greedy) {
       run_chunk_forward(
           *sessions_[0], tok_sp, mask_sp, pos,
@@ -3664,11 +3742,15 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
                                  cudaMemcpyDeviceToHost, ctx_.stream));
       CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
     } else {
+      const int32_t forced0 = sampling.forced.empty() ? -1 : sampling.forced[0];
       run_chunk_forward(
           *sessions_[0], tok_sp, mask_sp, pos,
           /*compute_last_logits_only=*/is_last_chunk, {},
           [&](int /*local_t*/, std::span<const float> logits) {
-            next_tok = sample_token_id(logits, sampling, rng);
+            if (is_last_chunk && sampling.capture_first_logits) {
+              stats.first_step_logits.assign(logits.begin(), logits.end());
+            }
+            next_tok = sample_token_id(logits, sampling, rng, forced0);
           },
           /*allow_thermal_rehydrate=*/is_last_chunk);
     }
@@ -3690,44 +3772,237 @@ ingine::model::GenerateStats DeepSeekGpuBackend::generate_request(
   int limit = max_new_tokens;
   if (!sampling.forced.empty()) limit = std::min(limit, static_cast<int>(sampling.forced.size()));
 
+  ingine::model::StopChannelTracker stop_tracker(sampling.stop_channel);
+  stop_tracker.prime(req.prompt.ids);
+  ingine::model::LoopDetectorConfig loop_cfg = sampling.loop_guard;
+  loop_cfg.backend_supports_ban = true;
+  loop_cfg.backend_supports_rollback = false;
+  ingine::model::ExactTokenLoopDetector loop_det(loop_cfg);
+  ingine::model::Sampling step_sampling = sampling;
+  std::optional<std::int32_t> pending_ban;
+
   const auto dec_t0 = std::chrono::steady_clock::now();
   if (on_prefill) on_prefill(stats);
 
-  for (int step = 0; step < limit; ++step) {
-    const int32_t emit_tok = sampling.forced.empty() ? next_tok : sampling.forced[static_cast<size_t>(step)];
-    stats.generated_tokens = step + 1;
-    if (step == 0) {
-      telemetry_.ttft_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_start).count();
+  auto check_loop = [&](int32_t tok) -> bool {
+    if (!loop_cfg.enabled()) return false;
+    const auto dec = loop_det.push(tok, {stop_tracker.in_thinking(), false, false});
+    if (!dec.triggered) return false;
+    ++stats.loop_events;
+    stats.loop_witness = dec.witness;
+    stats.loop_bans_applied = loop_det.bans_applied();
+    stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+    if (dec.ban_token.has_value()) pending_ban = dec.ban_token;
+    if (dec.should_stop) {
+      stats.stopped_by_loop = true;
+      return true;
     }
-    const int32_t one[1] = {emit_tok};
-    const bool keep_going = on_tokens ? on_tokens(one) : true;
-    const bool is_stop = std::find(stop_ids.begin(), stop_ids.end(), emit_tok) != stop_ids.end();
-    if (step + 1 >= limit || is_stop || !keep_going) break;
-    if (pos >= max_model_len()) break;
+    return false;
+  };
 
-    const std::array<int32_t, 1> in_arr = {emit_tok};
-    const std::array<uint8_t, 1> m_arr = {1U};
-    const bool fast_greedy = sampling.temperature <= 0.0f && sampling.banned_tokens.empty() && sampling.forced.empty();
-    if (fast_greedy) {
-      run_chunk_forward(
-          *sessions_[0], in_arr, m_arr, pos,
-          /*compute_last_logits_only=*/true, {}, {});
-      CUDA_CHECK(launch_argmax_f32(static_cast<const float*>(ws_.logits_f32.p),
-                                   pack_.config.vocab_size,
-                                   static_cast<int32_t*>(ws_.argmax_i32.p), ctx_.stream));
-      CUDA_CHECK(cudaMemcpyAsync(&next_tok, ws_.argmax_i32.p, sizeof(int32_t),
-                                 cudaMemcpyDeviceToHost, ctx_.stream));
-      CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
+  ingine::model::NgramDraftConfig nd_cfg = options_.ngram_draft;
+  if (sampling.ngram_draft_policy.has_value()) {
+    nd_cfg.policy = *sampling.ngram_draft_policy;
+  }
+  const bool use_ngram_draft = nd_cfg.enabled() && !sampling.disable_ngram_draft &&
+                               sampling.logit_masker == nullptr &&
+                               chunk_cap >= (1 + ingine::model::kNgramDraftMaxGamma);
+  ingine::model::SuffixNgramDrafter drafter(use_ngram_draft ? nd_cfg : ingine::model::NgramDraftConfig{});
+  if (use_ngram_draft) {
+    drafter.prime(req.prompt.ids);
+  }
+
+  std::array<int32_t, ingine::model::kNgramDraftMaxGamma> draft_buf{};
+  std::vector<int32_t> verify_in;
+  std::vector<uint8_t> verify_mask;
+  std::vector<int> local_caps;
+  std::vector<float> verify_logits;
+  const int V = pack_.config.vocab_size;
+
+  int step = 0;
+  bool have_anchor = false;
+  int32_t anchor_tok = 0;
+
+  while (step < limit) {
+    if (!have_anchor) {
+      anchor_tok = next_tok;
+      if (sampling.logit_masker != nullptr && sampling.logit_masker->is_active()) {
+        sampling.logit_masker->advance(anchor_tok);
+      }
+      ++step;
+      stats.generated_tokens = step;
+      if (step == 1) {
+        telemetry_.ttft_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_start).count();
+      }
+      const int32_t one[1] = {anchor_tok};
+      const bool keep_going = on_tokens ? on_tokens(one) : true;
+      const bool is_stop = stop_tracker.should_stop(anchor_tok, stop_ids) || check_loop(anchor_tok);
+      if (step >= limit || is_stop || !keep_going) break;
+      if (pos >= max_model_len()) break;
+      if (use_ngram_draft) drafter.append(anchor_tok);
+      have_anchor = true;
+    }
+
+    const int remaining = limit - step;
+    const int ctx_room = max_model_len() - pos;
+    int k = 0;
+    const bool thermal_compacted = sessions_[0]->has_compacted_or_rehydrated_kv_locked();
+    if (use_ngram_draft && !pending_ban.has_value() && !thermal_compacted && remaining >= 2 && ctx_room >= 2) {
+      const int max_k = std::min({remaining - 1, ctx_room - 1, ingine::model::kNgramDraftMaxGamma});
+      k = drafter.propose(max_k, draft_buf, /*active_concurrency=*/1);
+    }
+
+    if (k <= 0) {
+      // Zero-throwaway miss bypass: standard 1-token decode.
+      const std::array<int32_t, 1> in_arr = {anchor_tok};
+      const std::array<uint8_t, 1> m_arr = {1U};
+      const bool fast_greedy = sampling.temperature <= 0.0f && sampling.banned_tokens.empty() &&
+                               sampling.forced.empty() && !sampling.logprobs && sampling.logit_masker == nullptr &&
+                               !pending_ban.has_value();
+      if (fast_greedy) {
+        run_chunk_forward(
+            *sessions_[0], in_arr, m_arr, pos,
+            /*compute_last_logits_only=*/true, {}, {});
+        CUDA_CHECK(launch_argmax_f32(static_cast<const float*>(ws_.logits_f32.p),
+                                     V,
+                                     static_cast<int32_t*>(ws_.argmax_i32.p), ctx_.stream));
+        CUDA_CHECK(cudaMemcpyAsync(&next_tok, ws_.argmax_i32.p, sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost, ctx_.stream));
+        CUDA_CHECK(cudaStreamSynchronize(ctx_.stream));
+      } else {
+        const int32_t forced_t =
+            (!sampling.forced.empty() && static_cast<size_t>(step) < sampling.forced.size())
+                ? sampling.forced[static_cast<size_t>(step)]
+                : -1;
+        run_chunk_forward(
+            *sessions_[0], in_arr, m_arr, pos,
+            /*compute_last_logits_only=*/true, {},
+            [&](int /*local_t*/, std::span<const float> logits) {
+              if (forced_t < 0 && pending_ban.has_value()) {
+                step_sampling.banned_tokens.push_back(*pending_ban);
+                next_tok = sample_token_id(logits, step_sampling, rng, forced_t);
+                step_sampling.banned_tokens.pop_back();
+                pending_ban.reset();
+              } else {
+                next_tok = sample_token_id(logits, sampling, rng, forced_t);
+                pending_ban.reset();
+              }
+            });
+      }
+      ++pos;
+      have_anchor = false;
+      continue;
+    }
+
+    // Lossless W = 1 + k verification with checkpoint rollback on partial accept.
+    const int pos_before = pos;
+    (void)sessions_[0]->save_checkpoint();
+    const int W = 1 + k;
+    verify_in.resize(static_cast<size_t>(W));
+    verify_in[0] = anchor_tok;
+    for (int j = 0; j < k; ++j) verify_in[static_cast<size_t>(1 + j)] = draft_buf[static_cast<size_t>(j)];
+    verify_mask.assign(static_cast<size_t>(W), 1U);
+    local_caps.resize(static_cast<size_t>(W));
+    for (int j = 0; j < W; ++j) local_caps[static_cast<size_t>(j)] = j;
+
+    verify_logits.assign(static_cast<size_t>(W) * static_cast<size_t>(V), 0.0f);
+    run_chunk_forward(
+        *sessions_[0], verify_in, verify_mask, pos_before,
+        /*compute_last_logits_only=*/false, local_caps,
+        [&](int local_t, std::span<const float> logits) {
+          if (local_t >= 0 && local_t < W) {
+            std::memcpy(verify_logits.data() + static_cast<size_t>(local_t) * static_cast<size_t>(V),
+                        logits.data(), static_cast<size_t>(V) * sizeof(float));
+          }
+        });
+    pos = pos_before + W;
+
+    ingine::model::NgramVerifySampling vsamp;
+    vsamp.temperature = sampling.temperature;
+    vsamp.top_p = sampling.top_p;
+    vsamp.top_k = sampling.top_k;
+    vsamp.banned_tokens = sampling.banned_tokens;
+    vsamp.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+    vsamp.top_logprobs = sampling.top_logprobs;
+    if (!sampling.forced.empty() && static_cast<size_t>(step) < sampling.forced.size()) {
+      vsamp.forced_remaining = sampling.forced.subspan(static_cast<size_t>(step));
+    }
+
+    const ingine::model::NgramVerifyResult vres = ingine::model::verify_ngram_drafts(
+        std::span<const int32_t>(draft_buf.data(), static_cast<size_t>(k)), verify_logits, V, vsamp, rng);
+
+    drafter.record_verification(k, vres.accepted);
+    stats.spec_rounds += 1;
+    stats.spec_accepted += vres.accepted;
+
+    std::array<int32_t, ingine::model::kNgramDraftMaxGamma + 1> emit_buf{};
+    int take = 0;
+    bool stopped = false;
+    for (int j = 0; j < vres.count && step < limit; ++j) {
+      const int32_t tok = vres.emitted[static_cast<size_t>(j)];
+      if (vsamp.want_logprobs) sampling.on_logprob(vres.logprobs[static_cast<size_t>(j)]);
+      emit_buf[static_cast<size_t>(take++)] = tok;
+      ++step;
+      if (stop_tracker.should_stop(tok, stop_ids) || check_loop(tok)) {
+        stopped = true;
+        break;
+      }
+    }
+    stats.generated_tokens = step;
+    const bool keep_going =
+        (take > 0 && on_tokens)
+            ? on_tokens(std::span<const int32_t>(emit_buf.data(), static_cast<size_t>(take)))
+            : true;
+    const int post_commit_pos = pos_before + 1 + vres.accepted;
+    if (!keep_going || stopped || step >= limit || post_commit_pos >= max_model_len()) {
+      if (!vres.all_accepted || take < vres.count) {
+        sessions_[0]->truncate(static_cast<size_t>(pos_before));
+        pos = pos_before;
+      }
+      break;
+    }
+
+    for (int j = 0; j < take; ++j) drafter.append(emit_buf[static_cast<size_t>(j)]);
+
+    if (vres.all_accepted) {
+      anchor_tok = emit_buf[static_cast<size_t>(take - 1)];
+      have_anchor = true;
     } else {
+      sessions_[0]->truncate(static_cast<size_t>(pos_before));
+      pos = pos_before;
+      const int commit_len = 1 + vres.accepted + 1;
+      verify_in.resize(static_cast<size_t>(commit_len));
+      verify_in[0] = anchor_tok;
+      for (int j = 0; j < vres.accepted; ++j) {
+        verify_in[static_cast<size_t>(1 + j)] = draft_buf[static_cast<size_t>(j)];
+      }
+      verify_in[static_cast<size_t>(1 + vres.accepted)] = emit_buf[static_cast<size_t>(take - 1)];
+      verify_mask.assign(static_cast<size_t>(commit_len), 1U);
+      const int32_t forced_t =
+          (!sampling.forced.empty() && static_cast<size_t>(step) < sampling.forced.size())
+              ? sampling.forced[static_cast<size_t>(step)]
+              : -1;
       run_chunk_forward(
-          *sessions_[0], in_arr, m_arr, pos,
+          *sessions_[0], verify_in, verify_mask, pos_before,
           /*compute_last_logits_only=*/true, {},
           [&](int /*local_t*/, std::span<const float> logits) {
-            next_tok = sample_token_id(logits, sampling, rng);
+            if (forced_t < 0 && pending_ban.has_value()) {
+              step_sampling.banned_tokens.push_back(*pending_ban);
+              next_tok = sample_token_id(logits, step_sampling, rng, forced_t);
+              step_sampling.banned_tokens.pop_back();
+              pending_ban.reset();
+            } else {
+              next_tok = sample_token_id(logits, sampling, rng, forced_t);
+              pending_ban.reset();
+            }
           });
+      pos = pos_before + commit_len;
+      have_anchor = false;
     }
-    ++pos;
+  }
+  if (use_ngram_draft) {
+    stats.ngram_draft = drafter.telemetry();
   }
 
   stats.decode_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - dec_t0).count();
@@ -3796,6 +4071,82 @@ ingine::model::AdmissionEstimate DeepSeekGpuBackend::admission_estimate(int max_
   return make_deepseek_admission_estimate(pack_, profile_, max_ctx, max_batch, kDeepSeekGpuMaxSupportedBatch);
 }
 
+void DeepSeekGpuBackend::invalidate_prefix_caches_locked() {
+  ScopedCudaDeviceGuard dev_guard(ctx_.device);
+  for (size_t s = 0; s < sessions_.size(); ++s) {
+    if (sessions_[s]) sessions_[s]->reset();
+    batch_slots_[s].reset_meta();
+  }
+  parked_cache_.clear();
+  prefix_cache_invalidations_.fetch_add(1u, std::memory_order_relaxed);
+}
+
+bool DeepSeekGpuBackend::supports_ple_overlay() const {
+  return ngram_policy_ != ingine::ngram::PolicyMode::ForceOff && host_store_.has_engram_table();
+}
+
+ingine::model::PleOverlayStatus DeepSeekGpuBackend::ple_overlay_status() const {
+  auto st = host_store_.engram_overlay_status(prefix_cache_invalidations_.load(std::memory_order_relaxed));
+  if (ngram_policy_ == ingine::ngram::PolicyMode::ForceOff) {
+    st.supported = false;
+  }
+  return st;
+}
+
+ingine::model::PleOverlayStatus DeepSeekGpuBackend::install_ple_overlay_json(std::string_view json_body) {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  (void)host_store_.install_engram_overlay_json(json_body);
+  invalidate_prefix_caches_locked();
+  return ple_overlay_status();
+}
+
+ingine::model::PleOverlayStatus DeepSeekGpuBackend::install_ple_overlay_binary(std::span<const std::uint8_t> bytes) {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  (void)host_store_.install_engram_overlay_binary(bytes);
+  invalidate_prefix_caches_locked();
+  return ple_overlay_status();
+}
+
+std::optional<std::vector<std::uint8_t>> DeepSeekGpuBackend::export_ple_overlay_binary() const {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  return host_store_.export_engram_overlay_binary();
+}
+
+ingine::model::PleOverlayStatus DeepSeekGpuBackend::clear_ple_overlay() {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  (void)host_store_.clear_engram_overlay();
+  invalidate_prefix_caches_locked();
+  return ple_overlay_status();
+}
+
+void DeepSeekGpuBackend::load_ple_overlay_file(const std::filesystem::path& path) {
+  if (!supports_ple_overlay()) {
+    throw std::invalid_argument("ple_overlay: disabled or no Engram table in DeepSeek checkpoint");
+  }
+  std::lock_guard<std::mutex> lock(exec_mu_);
+  (void)host_store_.load_engram_overlay_file(path);
+  invalidate_prefix_caches_locked();
+}
+
+ingine::ngram::NGramCapabilities DeepSeekGpuBackend::ngram_capabilities() const {
+  return host_store_.engram_ngram_capabilities();
+}
+
+ingine::ngram::NGramTelemetry DeepSeekGpuBackend::ngram_telemetry() const {
+  return host_store_.engram_ngram_telemetry(ngram_policy_, ngram_human_override_);
+}
+
 void register_deepseek_cuda_backend() {
   static std::once_flag once;
   std::call_once(once, []() {
@@ -3822,6 +4173,9 @@ void register_deepseek_cuda_backend() {
           }
           if (rt.deep_lru_min_slots > 0) {
             gpu_cfg.placement.min_lru_slots = rt.deep_lru_min_slots;
+          }
+          if (rt.ple_cache_mb > 0) {
+            gpu_cfg.placement.engram_cache_bytes = static_cast<uint64_t>(rt.ple_cache_mb) << 20;
           }
           gpu_cfg.placement.allow_routed_nvme_mmap = true;
           gpu_cfg.placement.allow_engram_nvme_mmap = true;

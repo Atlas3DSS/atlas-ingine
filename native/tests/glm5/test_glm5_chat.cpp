@@ -419,6 +419,45 @@ int main() {
           "Glm5ChatFormat::render sets root_prefix_tokens at the first <|user|> boundary");
   }
 
+  // 9. Channel-scoped stop tokens inside <think> and fail-closed forbid_thinking.
+  {
+    const auto prefill = std::vector<std::int32_t>{*tok.token_id("<think>")};
+    const std::string quoted_stop = "quoting <|user|> inside thought</think>Final answer<|user|>";
+    const auto quoted_ids = tok.encode(quoted_stop, true);
+    const Completion quoted = fmt.parse(quoted_ids, prefill);
+    check(!quoted.error.has_value(), "quoted <|user|> inside <think> has no error");
+    check(quoted.reasoning_content == "quoting <|user|> inside thought",
+          "quoted <|user|> inside <think> stays in reasoning_content");
+    check(quoted.content == "Final answer", "content emitted cleanly after </think>");
+    check(quoted.finish_reason && *quoted.finish_reason == "stop", "outer <|user|> stops generation");
+
+    const std::string hard_eos = "stuck inside<|endoftext|>ignored";
+    const Completion eos_comp = fmt.parse(tok.encode(hard_eos, true), prefill);
+    check(!eos_comp.error.has_value(), "hard <|endoftext|> inside <think> is clean stop, not error");
+    check(eos_comp.reasoning_content == "stuck inside", "reasoning before hard <|endoftext|> preserved");
+    check(eos_comp.finish_reason && *eos_comp.finish_reason == "stop",
+          "hard <|endoftext|> terminates even inside <think>");
+
+    const auto forbid_ids = tok.encode("<think>forbidden thought</think>after", true);
+    Glm5StreamParser sp = fmt.parser({}, {}, {}, /*forbid_thinking=*/true);
+    std::vector<Delta> leaked;
+    for (std::int32_t id : forbid_ids) {
+      auto ds = sp.feed(id);
+      leaked.insert(leaked.end(), ds.begin(), ds.end());
+      if (sp.error()) break;
+    }
+    auto tail = sp.finish();
+    leaked.insert(leaked.end(), tail.begin(), tail.end());
+    check(sp.error().has_value(), "forbid_thinking fails closed when <think> is emitted");
+    check(sp.finished(), "forbid_thinking marks parser finished");
+    check(!sp.finish_reason().has_value(), "forbid_thinking leaves finish_reason empty");
+    check(leaked.empty(), "forbid_thinking emits zero deltas");
+    const Completion fcomp = sp.result();
+    check(fcomp.error.has_value(), "Completion carries forbid_thinking error");
+    check(fcomp.reasoning_content.empty() && fcomp.content.empty(),
+          "forbid_thinking emits zero reasoning or content");
+  }
+
   std::printf("glm5_chat: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

@@ -35,7 +35,19 @@ struct StateIdentity {
   std::string persona_fingerprint;              // SHA-256 hex digest when hooked (empty when unhooked)
   std::string cache_namespace;                  // optional tenant/branch isolation namespace
 
+#if __cplusplus >= 202002L
   bool operator==(const StateIdentity&) const = default;
+#else
+  bool operator==(const StateIdentity& o) const noexcept {
+    return model_sha256 == o.model_sha256 && act_dtype == o.act_dtype && dense_fp8 == o.dense_fp8 &&
+           kv_format == o.kv_format && kv_cache_mode == o.kv_cache_mode && loop_passes == o.loop_passes &&
+           loopcd_mode == o.loopcd_mode && loopcd_omega_bits == o.loopcd_omega_bits &&
+           attn_requant == o.attn_requant && max_ctx == o.max_ctx && prefill_chunk == o.prefill_chunk &&
+           spec_enabled == o.spec_enabled && persona_key == o.persona_key &&
+           persona_fingerprint == o.persona_fingerprint && cache_namespace == o.cache_namespace;
+  }
+  bool operator!=(const StateIdentity& o) const noexcept { return !(*this == o); }
+#endif
 };
 
 namespace detail {

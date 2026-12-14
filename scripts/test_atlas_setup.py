@@ -362,6 +362,40 @@ class AutoTunerTests(unittest.TestCase):
         self.assertEqual(plan["workers"][0]["arch"], "sm_86")
         self.assertEqual([eg["index"] for eg in plan["excluded_gpus"]], [0])
         self.assertIn("insufficient free VRAM", plan["excluded_gpus"][0]["reason"])
+        self.assertFalse(any("with newer SM architecture" in w for w in plan["warnings"]))
+        self.assertTrue(any("newer-SM GPU(s) have insufficient free VRAM" in w for w in plan["warnings"]))
+
+    def test_gpu_indices_deduplicated_validated_and_threaded_into_bounds(self) -> None:
+        gpus = [
+            _gpu(0, "NVIDIA GeForce RTX 4090", 24576, "8.9", free_mib=24000),
+            _gpu(1, "NVIDIA GeForce RTX 4090", 24576, "8.9", free_mib=24000),
+        ]
+        hw = _make_hw(gpus, binaries={})
+
+        # Duplicate indices must deduplicate so single-slot cards cannot overcommit or form fake TP=2 on one GPU.
+        self.assertEqual([g["index"] for g in mod._select_best_gpu(gpus, [0, 0])], [0])
+        plan_dup_large = mod.build_plan(hw, tier_id="large", ctx=65536, gpu_indices=[0, 0], array_count=2, layout="dp")
+        self.assertEqual([w["cuda_visible_devices"] for w in plan_dup_large["workers"]], ["0"])
+        self.assertEqual(plan_dup_large["array_bounds"]["dp_capacity"], 1)
+        self.assertEqual(plan_dup_large["array_bounds"]["eligible_dp_gpu_count"], 1)
+        plan_dup_tp = mod.build_plan(hw, tier_id="large", ctx=65536, gpu_indices=[0, 0], array_count=2, layout="tp")
+        self.assertNotEqual(plan_dup_tp["layout"], "tp")
+        self.assertEqual([w["cuda_visible_devices"] for w in plan_dup_tp["workers"]], ["0"])
+
+        # Explicit subset selection must propagate into compute_array_bounds so dp_capacity matches selected cards.
+        plan_sub = mod.build_plan(hw, tier_id="large", ctx=65536, gpu_indices=[1], array_count=2, layout="dp")
+        self.assertEqual([w["cuda_visible_devices"] for w in plan_sub["workers"]], ["1"])
+        self.assertEqual(plan_sub["array_bounds"]["dp_capacity"], 1)
+        self.assertEqual(plan_sub["array_bounds"]["eligible_dp_gpu_count"], 1)
+        self.assertEqual([eg["index"] for eg in plan_sub["excluded_gpus"]], [0])
+
+        # Unknown / negative indices must raise ValueError instead of silently falling back to GPU 0.
+        with self.assertRaises(ValueError):
+            mod.build_plan(hw, gpu_indices=[99])
+        with self.assertRaises(ValueError):
+            mod.build_plan(hw, gpu_indices=[99, -1])
+        with self.assertRaises(ValueError):
+            mod.build_plan(_make_hw([]), gpu_indices=[0])
 
 
 class SetupProcessTests(unittest.TestCase):

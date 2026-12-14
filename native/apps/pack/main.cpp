@@ -61,7 +61,7 @@ int cmd_build(int argc, char** argv) {
     }
     const ingine::WeightPackBuildStats st =
         ingine::WeightPackBuilder::pack_from_safetensors(src, out, opts);
-    std::printf("ingine-pack build: %s -> %s\n", src.c_str(), out.c_str());
+    std::printf("ingine-pack build: %s -> %s\n", src.string().c_str(), out.string().c_str());
     std::printf("  tensors=%llu (small=%llu, large=%llu)\n",
                 static_cast<unsigned long long>(st.num_tensors),
                 static_cast<unsigned long long>(st.small_tensors),
@@ -112,7 +112,7 @@ int cmd_inspect(int argc, char** argv) {
             ++small_cnt;
         }
     }
-    std::printf("ingine-pack inspect: %s (open=%.3f ms)\n", file.c_str(), open_ms);
+    std::printf("ingine-pack inspect: %s (open=%.3f ms)\n", file.string().c_str(), open_ms);
     std::printf("  file_size=%llu data_offset=%llu aligned_2m_base=%s hugepage_advised=%s\n",
                 static_cast<unsigned long long>(pack.file_size()),
                 static_cast<unsigned long long>(pack.data_offset()),

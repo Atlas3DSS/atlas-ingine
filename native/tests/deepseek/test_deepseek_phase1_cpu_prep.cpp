@@ -727,8 +727,8 @@ bool verify_slice_manifest_on_cpu(const std::string& manifest_path, const std::s
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  std::setvbuf(stderr, nullptr, _IOLBF, 0);
+  std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+  std::setvbuf(stderr, nullptr, _IOLBF, BUFSIZ);
 
   std::string verify_manifest;
   std::string pin_file;

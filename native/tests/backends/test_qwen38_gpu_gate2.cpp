@@ -227,14 +227,25 @@ int main_impl(int argc, char** argv) {
   std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
   std::string q27_dir = ingine::test::home_path("dev_genius/models/Qwen3.8-27B-NVFP4-482ca0f");
+  if (const char* env = std::getenv("INGINE_QWEN38_MODEL_DIR"); env != nullptr && *env != '\0') {
+    q27_dir = env;
+  } else if (const char* env2 = std::getenv("INGINE_QWEN38_27B_DIR"); env2 != nullptr && *env2 != '\0') {
+    q27_dir = env2;
+  }
   std::string ref_dir = "/mnt/storage/flare/release-references";
+  if (const char* env = std::getenv("INGINE_QWEN38_REF_DIR"); env != nullptr && *env != '\0') ref_dir = env;
   std::string alt_short_ref_dir = "/mnt/storage/flare/john-repro-b1";
+  if (const char* env = std::getenv("INGINE_QWEN38_ALT_SHORT_REF_DIR"); env != nullptr && *env != '\0') {
+    alt_short_ref_dir = env;
+  }
   std::string q08_dir = "/mnt/storage/models/Qwen3.5-0.8B";
+  if (const char* env = std::getenv("INGINE_QWEN38_08B_DIR"); env != nullptr && *env != '\0') q08_dir = env;
   std::string json_out;
   int prefill_chunk = 256;
   bool verify_pins = true;  // Fail-closed qualification default.
   bool diagnostic_mode = false;
   bool smoke_08b = false;
+  bool explicit_cli = false;
 
   for (int i = 1; i < argc; ++i) {
     const std::string a = argv[i];
@@ -244,24 +255,28 @@ int main_impl(int argc, char** argv) {
         return 2;
       }
       q27_dir = argv[++i];
+      explicit_cli = true;
     } else if (a == "--ref-dir") {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "missing argument for --ref-dir\n");
         return 2;
       }
       ref_dir = argv[++i];
+      explicit_cli = true;
     } else if (a == "--alt-short-ref-dir") {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "missing argument for --alt-short-ref-dir\n");
         return 2;
       }
       alt_short_ref_dir = argv[++i];
+      explicit_cli = true;
     } else if (a == "--qwen08-dir") {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "missing argument for --qwen08-dir\n");
         return 2;
       }
       q08_dir = argv[++i];
+      explicit_cli = true;
     } else if (a == "--prefill-chunk") {
       if (i + 1 >= argc) {
         std::fprintf(stderr, "missing argument for --prefill-chunk\n");
@@ -280,14 +295,18 @@ int main_impl(int argc, char** argv) {
         return 2;
       }
       json_out = argv[++i];
+      explicit_cli = true;
     } else if (a == "--verify-pins") {
       verify_pins = true;
     } else if (a == "--no-verify-pins") {
       verify_pins = false;
+      explicit_cli = true;
     } else if (a == "--diagnostic") {
       diagnostic_mode = true;
+      explicit_cli = true;
     } else if (a == "--smoke-08b") {
       smoke_08b = true;
+      explicit_cli = true;
     } else {
       std::fprintf(stderr, "unknown argument: %s\n", a.c_str());
       return 2;
@@ -305,6 +324,25 @@ int main_impl(int argc, char** argv) {
   if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
     std::printf("skip: no CUDA device visible\n");
     return 77;
+  }
+
+  if (!explicit_cli) {
+    if (!std::filesystem::is_directory(q27_dir)) {
+      std::printf("skip: Qwen3.8-27B-NVFP4 checkpoint absent at %s (set INGINE_QWEN38_MODEL_DIR)\n", q27_dir.c_str());
+      return 77;
+    }
+    const std::filesystem::path ref_root(ref_dir);
+    const std::filesystem::path alt_root(alt_short_ref_dir);
+    if (!std::filesystem::is_regular_file(ref_root / "reference.safetensors") ||
+        !std::filesystem::is_regular_file(ref_root / "reference.json") ||
+        !std::filesystem::is_regular_file(ref_root / "long-code-reference.safetensors") ||
+        !std::filesystem::is_regular_file(alt_root / "reference.safetensors") ||
+        !std::filesystem::is_regular_file(alt_root / "reference.json")) {
+      std::printf("skip: Qwen3.8 Gate 2 reference fixtures absent under %s / %s "
+                  "(set INGINE_QWEN38_REF_DIR / INGINE_QWEN38_ALT_SHORT_REF_DIR)\n",
+                  ref_dir.c_str(), alt_short_ref_dir.c_str());
+      return 77;
+    }
   }
 
   install_stop_signal_handlers();
