@@ -84,7 +84,7 @@ const std::string TOOL_TEXT =
     "<|end_message|><|content_model_end_sampling|>";
 std::string long_text() {
   std::string s = "<|message_model|><|content_text|>";
-  for (int i = 0; i < 3000; ++i) s += "word ";
+  for (int i = 0; i < 3000; ++i) s += "w" + std::to_string(i) + " ";
   return s + "<|end_message|><|content_model_end_sampling|>";
 }
 const Json TOOLS = Json::array(
