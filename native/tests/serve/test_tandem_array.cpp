@@ -1041,6 +1041,69 @@ void test_glm5_tandem_e2e() {
   std::printf("PASS test_glm5_tandem_e2e\n");
 }
 
+void test_tandem_forbid_thinking_fail_closed() {
+  TempDir td("forbid_think");
+  const auto fast_dir = td.path / "fast_inkling";
+  const auto deep_dir = td.path / "deep_qwen4exp";
+  write_synthetic_inkling_dir(fast_dir);
+  write_synthetic_qwen4exp_dir(deep_dir);
+
+  const ChatFormat fast_fmt = ChatFormat::load(fast_dir);
+  const ChatFormat deep_fmt = ChatFormat::load(deep_dir);
+  std::atomic<int> deep_calls{0};
+
+  FakeGenerator fast_gen(
+      fast_fmt.tokenizer(), "Inkling-2-Mini-fake", 8192,
+      [](std::span<const std::int32_t>) {
+        return FakeGenerator::Output(
+            "<|end_message|><|message_model|><|content_thinking|>leaked thought<|end_message|>"
+            "<|message_model|><|content_text|>leaked answer<|end_message|><|content_model_end_sampling|>");
+      },
+      /*delay=*/0.0);
+  FakeGenerator deep_gen(
+      deep_fmt.tokenizer(), "Qwen3.8-Flash-Next-fake", 8192,
+      [&](std::span<const std::int32_t>) {
+        ++deep_calls;
+        return FakeGenerator::Output("Deep fallback should never run.<|im_end|>");
+      },
+      /*delay=*/0.0, /*loop_passes=*/1, ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
+  deep_gen.set_model_family("qwen4exp");
+  deep_gen.set_supports_images(false);
+  deep_gen.set_supports_logit_masker(false);
+
+  ServerOptions opts;
+  opts.tandem.enabled = true;
+  opts.tandem.deep_generator = &deep_gen;
+  opts.tandem.deep_fmt = &deep_fmt;
+  opts.tandem.policy = TandemPolicy::PrefixHandoff;
+  opts.tandem.clause_min_tokens = 4;
+  opts.tandem.clause_max_tokens = 16;
+
+  ChatServer server(fast_gen, fast_fmt, opts);
+  CHECK(server.bind("127.0.0.1", 0));
+  server.start();
+  const int port = server.port();
+
+  for (const char* policy : {"prefix-handoff", "verify-escalate"}) {
+    const Json body = {
+        {"model", "Inkling-2-Mini-fake"},
+        {"enable_thinking", false},
+        {"tandem_policy", policy},
+        {"max_tokens", 64},
+        {"messages", Json::array({{{"role", "user"}, {"content", "Solve 2+2."}}})},
+    };
+    const auto r = http_req(port, "POST", "/v1/chat/completions", body.dump());
+    CHECK(r.status == 500);
+    const Json jr = Json::parse(r.body);
+    CHECK(jr["error"]["message"].get<std::string>().find("forbidden thinking channel") != std::string::npos);
+    CHECK(r.body.find("leaked thought") == std::string::npos);
+    CHECK(r.body.find("Deep fallback") == std::string::npos);
+  }
+  CHECK(deep_calls.load() == 0);
+  server.stop();
+  std::printf("PASS test_tandem_forbid_thinking_fail_closed\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1048,6 +1111,7 @@ int main() {
   test_tandem_server_e2e();
   test_deepseek_tandem_e2e();
   test_glm5_tandem_e2e();
+  test_tandem_forbid_thinking_fail_closed();
   std::printf("serve_tandem_array: PASS\n");
   return 0;
 }

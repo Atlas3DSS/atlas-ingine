@@ -1,5 +1,5 @@
 {
-  "benchmark": "Spy-Kids Thermal Array + SNARK-Kill Bounded <=8K Sky-Escalation Pareto Sweep (#1574)",
+  "benchmark": "Spy-Kids Thermal Array + SNARK-Kill Bounded <=8K Sky-Escalation Pareto Sweep",
   "queue_item": 1574,
   "queue_key": "spykids-sky-micro-escalation-20261130",
   "protocol": "snark_kill_monotonic_commit_or_keep",

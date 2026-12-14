@@ -284,7 +284,7 @@ int main() {
   if (!std::filesystem::is_regular_file(gguf_path) ||
       !std::filesystem::is_regular_file(dumps8_dir / "result_output.f32") ||
       !std::filesystem::is_regular_file(dumps12_dir / "result_output.f32")) {
-    std::printf("glm5_ref_cpu: skip (missing %s)\n", gguf_path.c_str());
+    std::printf("glm5_ref_cpu: skip (missing %s)\n", gguf_path.string().c_str());
     return 77;
   }
 

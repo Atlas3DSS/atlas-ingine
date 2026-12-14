@@ -382,9 +382,9 @@ void test_utf8_and_surrogates() {
   CHECK(accepts_byte_payload(tok, vocab, prompt, end, nullptr, std::string("{\"v\":\"\xe2\x82\xac\"}")));  // €
   CHECK(accepts_byte_payload(tok, vocab, prompt, end, nullptr, std::string("{\"v\":\"\xf0\x9f\x98\x80\"}")));  // 😀
   // UTF-16 surrogate pair in \uXXXX
-  CHECK(accepts_byte_payload(tok, vocab, prompt, end, nullptr, R"({"v":"\uD83D\uDE00"})"));
-  CHECK(!accepts_byte_payload(tok, vocab, prompt, end, nullptr, R"({"v":"\uD83D"})"));
-  CHECK(!accepts_byte_payload(tok, vocab, prompt, end, nullptr, R"({"v":"\uDE00"})"));
+  CHECK(accepts_byte_payload(tok, vocab, prompt, end, nullptr, std::string("{\"v\":\"\\uD83D\\uDE00\"}")));
+  CHECK(!accepts_byte_payload(tok, vocab, prompt, end, nullptr, std::string("{\"v\":\"\\uD83D\"}")));
+  CHECK(!accepts_byte_payload(tok, vocab, prompt, end, nullptr, std::string("{\"v\":\"\\uDE00\"}")));
   std::cout << "[PASS] test_utf8_and_surrogates\n";
 }
 

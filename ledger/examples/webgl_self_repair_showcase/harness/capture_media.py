@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture high-res 30fps MP4 clips and Attempt-0 vs Final comparison images for Switchboard #848."""
+"""Capture high-res 30fps MP4 clips and Attempt-0 vs Final comparison images for the WebGL2 self-repair showcase."""
 from __future__ import annotations
 
 import argparse

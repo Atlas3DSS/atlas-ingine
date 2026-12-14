@@ -4,6 +4,7 @@
 #include "ingine/generator.h"
 #include "ingine/platos_key.h"
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,6 +29,8 @@ class FakeGenerator final : public model::Generator {
  public:
   using Output = std::variant<std::vector<int32_t>, std::string>;
   using Responder = std::function<Output(std::span<const int32_t>)>;
+  using LogitsResponder = std::function<std::vector<float>(std::span<const int32_t>, int step, int32_t token_id)>;
+  using WidenResponder = std::function<Output(std::span<const int32_t>, int budget_tokens)>;
   // Optional test hook invoked after prompt prefill (before emitting token 0) to populate reuse stats.
   using PrefillStatsFn = std::function<void(std::span<const int32_t>, model::GenerateStats&)>;
 
@@ -94,6 +97,16 @@ class FakeGenerator final : public model::Generator {
   int loop_passes() const override { return loop_passes_; }
   model::LoopCdMode loopcd_mode() const override { return loopcd_mode_; }
   void set_loopcd_mode(model::LoopCdMode mode) { loopcd_mode_ = mode; }
+  model::NgramDraftPolicy ngram_draft_policy() const override { return ngram_draft_cfg_.policy; }
+  void set_ngram_draft_config(model::NgramDraftConfig cfg) {
+    cfg.validate();
+    ngram_draft_cfg_ = cfg;
+    if (cfg.enabled()) supports_ngram_draft_ = true;
+  }
+  void set_logits_responder(LogitsResponder fn) {
+    std::lock_guard lock(mutex_);
+    logits_responder_ = std::move(fn);
+  }
   std::string backend_name() const override { return backend_name_; }
   std::string device_arch() const override { return device_arch_; }
   std::optional<std::string> content_sha256() const override { return content_sha256_; }
@@ -123,6 +136,48 @@ class FakeGenerator final : public model::Generator {
   bool supports_audio() const override { return supports_audio_; }
   bool is_encoder_only() const override { return is_encoder_only_; }
   bool supports_logit_masker() const override { return supports_logit_masker_; }
+  bool supports_kv_rollback() const override { return supports_kv_rollback_; }
+  bool supports_ngram_draft() const override {
+    std::lock_guard lock(mutex_);
+    return supports_ngram_draft_ || ngram_corpus_ring_ != nullptr;
+  }
+  bool supports_ple_overlay() const override {
+    std::lock_guard lock(mutex_);
+    return supports_ple_overlay_;
+  }
+  model::PleOverlayStatus ple_overlay_status() const override {
+    std::lock_guard lock(mutex_);
+    return ple_overlay_status_;
+  }
+  model::PleOverlayStatus install_ple_overlay_json(std::string_view json_body) override;
+  model::PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> bytes) override;
+  model::PleOverlayStatus clear_ple_overlay() override {
+    std::lock_guard lock(mutex_);
+    if (!supports_ple_overlay_) {
+      throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+    }
+    ple_overlay_status_.active = false;
+    ple_overlay_status_.entry_count = 0;
+    ple_overlay_status_.overlay_bytes = 0;
+    ple_overlay_status_.serialized_bytes = 0;
+    return ple_overlay_status_;
+  }
+  void set_ngram_corpus_ring(std::shared_ptr<const model::NgramCorpusRing> ring,
+                             std::string tokenizer_sha256) override {
+    std::lock_guard lock(mutex_);
+    ngram_corpus_ring_ = std::move(ring);
+    ngram_corpus_tokenizer_sha256_ = std::move(tokenizer_sha256);
+  }
+  void clear_ngram_corpus_ring() override {
+    std::lock_guard lock(mutex_);
+    ngram_corpus_ring_.reset();
+    ngram_corpus_tokenizer_sha256_.clear();
+  }
+  std::shared_ptr<const model::NgramCorpusRing> ngram_corpus_ring() const override {
+    std::lock_guard lock(mutex_);
+    return ngram_corpus_ring_;
+  }
+  bool handles_loop_guard_internally() const override { return true; }
   std::string model_family() const override { return model_family_; }
   model::KvCacheMode kv_cache_mode() const override { return kv_cache_mode_; }
   std::vector<model::KvCacheMode> supported_kv_cache_modes() const override { return supported_kv_cache_modes_; }
@@ -132,6 +187,24 @@ class FakeGenerator final : public model::Generator {
   }
   void set_model_family(std::string family) { model_family_ = std::move(family); }
   void set_supports_logit_masker(bool enabled) { supports_logit_masker_ = enabled; }
+  void set_supports_kv_rollback(bool enabled) { supports_kv_rollback_ = enabled; }
+  void set_supports_ngram_draft(bool enabled) {
+    std::lock_guard lock(mutex_);
+    supports_ngram_draft_ = enabled;
+  }
+  void set_supports_ple_overlay(bool enabled, bool active = false) {
+    std::lock_guard lock(mutex_);
+    supports_ple_overlay_ = enabled;
+    ple_overlay_status_.supported = enabled;
+    ple_overlay_status_.active = enabled && active;
+  }
+  void set_loop_ban_escape_token(std::optional<int32_t> tok) { loop_ban_escape_token_ = tok; }
+  std::uint64_t ngram_draft_calls() const { return ngram_draft_calls_.load(std::memory_order_relaxed); }
+  std::uint64_t ple_overlay_calls() const { return ple_overlay_calls_.load(std::memory_order_relaxed); }
+  void reset_policy_call_counters() {
+    ngram_draft_calls_.store(0, std::memory_order_relaxed);
+    ple_overlay_calls_.store(0, std::memory_order_relaxed);
+  }
   void set_supports_images(bool enabled) { supports_images_ = enabled; }
   void set_supports_audio(bool enabled) { supports_audio_ = enabled; }
   void set_is_encoder_only(bool enabled) { is_encoder_only_ = enabled; }
@@ -161,6 +234,17 @@ class FakeGenerator final : public model::Generator {
                        const std::filesystem::path& metadata_json_path = {});
   std::vector<EmbeddingCall> embedding_calls() const;
 
+  bool supports_qsa_widen() const override { return supports_qsa_widen_; }
+  QsaDecodeStats qsa_decode_stats() const override;
+  void set_qsa_widen_responder(WidenResponder responder, std::string default_schedule = {});
+  QsaWidenAuditTrace generate_with_qsa_widen(
+      const model::Prompt& prompt, int max_new_tokens, const model::Sampling& sampling,
+      std::span<const std::int32_t> stop_ids, bool is_verifiable,
+      const std::function<std::string(std::span<const std::int32_t>)>& detokenize_fn,
+      const std::function<QsaVerifyOutcome(const std::string&)>& verifier_fn,
+      const QsaWidenSchedule* schedule_override, std::vector<std::int32_t>* out_generated_tokens,
+      model::GenerateStats* out_stats) override;
+
   void set_prefill_stats_hook(PrefillStatsFn hook);
   std::string echo(std::span<const int32_t> prompt_ids) const;
   std::vector<Call> calls() const;
@@ -178,6 +262,10 @@ class FakeGenerator final : public model::Generator {
   std::optional<model::ElasticKvTelemetry> elastic_kv_telemetry_;
   int loop_passes_;
   model::LoopCdMode loopcd_mode_ = model::LoopCdMode::Off;
+  model::NgramDraftConfig ngram_draft_cfg_;
+  std::shared_ptr<const model::NgramCorpusRing> ngram_corpus_ring_;
+  std::string ngram_corpus_tokenizer_sha256_;
+  LogitsResponder logits_responder_;
   std::string backend_name_;
   std::string device_arch_;
   std::optional<std::string> content_sha256_;
@@ -185,6 +273,13 @@ class FakeGenerator final : public model::Generator {
   bool supports_audio_ = false;
   bool is_encoder_only_ = false;
   bool supports_logit_masker_ = true;
+  bool supports_kv_rollback_ = true;
+  bool supports_ngram_draft_ = false;
+  bool supports_ple_overlay_ = false;
+  model::PleOverlayStatus ple_overlay_status_{};
+  std::atomic<std::uint64_t> ngram_draft_calls_{0};
+  std::atomic<std::uint64_t> ple_overlay_calls_{0};
+  std::optional<int32_t> loop_ban_escape_token_;
   bool supports_embeddings_ = true;
   int embedding_dim_ = 64;
   int tap_embedding_dim_ = 0;
@@ -205,6 +300,10 @@ class FakeGenerator final : public model::Generator {
   std::vector<int32_t> warmed_ids_;
   std::string warmed_namespace_;
   std::string warmed_persona_fp_;
+  bool supports_qsa_widen_ = false;
+  WidenResponder qsa_widen_responder_;
+  QsaWidenSchedule qsa_widen_default_schedule_;
+  QsaDecodeStats qsa_stats_{};
 };
 
 }  // namespace ingine::engine

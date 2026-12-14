@@ -17,9 +17,9 @@ full orbit (0, 60, 120, 180, 240, 300, 330, 345 deg):
   - West Wall (yaw = 240/270 deg): Mullioned studio window + architect drafting table (sign 100% absent).
 
 Usage (via Blender 5.2.5 LTS headless):
-  /mnt/storage/blender_by_atlas/install_desktop/blender --background --factory-startup \\
+  blender --background --factory-startup \\
       --python build_blender_360_room_anchors.py -- \\
-      --out-dir /mnt/storage/omni_gate2_runs/phase0_912_spinup/showcase_scripts/blender_360_room_v4
+      --out-dir ./out/blender_360_room_v4
 """
 from __future__ import annotations
 
@@ -40,8 +40,8 @@ PINNED_SIGN_TEXT = (
     "Thank Jensen for 10 Years of Cuda, Ty thinking machines for this model, "
     "and ty to the open source community for being amazing"
 )
-DEFAULT_BLENDER_BIN = "/mnt/storage/blender_by_atlas/install_desktop/blender"
-DEFAULT_FOUNDER_REF = os.path.expanduser("~/dev_genius/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png")
+DEFAULT_BLENDER_BIN = "blender"
+DEFAULT_FOUNDER_REF = os.environ.get("ATLAS_FOUNDER_REF", "./assets/kf_01_host_hook.png")
 FONT_BOLD = "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
 DEFAULT_YAWS = (0, 60, 120, 180, 240, 300, 330, 345)
 
@@ -615,7 +615,7 @@ def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Render photorealistic 3D Blender 5.2.5 LTS studio room anchors for Showcase 2 v4")
     ap.add_argument("--blender-render", action="store_true", help="Internal flag when running inside Blender bpy")
     ap.add_argument("--blender-bin", default=DEFAULT_BLENDER_BIN)
-    ap.add_argument("--out-dir", default="/mnt/storage/omni_gate2_runs/phase0_912_spinup/showcase_scripts/blender_360_room_v4")
+    ap.add_argument("--out-dir", default="./out/blender_360_room_v4")
     ap.add_argument("--founder-ref", default=DEFAULT_FOUNDER_REF)
     ap.add_argument("--sign-text", default=PINNED_SIGN_TEXT)
     ap.add_argument("--width", type=int, default=1344)
