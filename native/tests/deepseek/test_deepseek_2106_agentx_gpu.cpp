@@ -508,9 +508,52 @@ void test_g4_tc_gemm_direct_parity(Checker& ck) {
       max_ref = std::max(max_ref, std::fabs(y_ref[i]));
     }
     const float tol = tc_tiled.uses_bf16_tc() ? (2e-2f + 1e-2f * max_ref) : (1e-4f + 5e-6f * max_ref);
-    const auto tst = tc_tiled.stats();
-    ck.expect(tst.dense_tc_calls == 1 && tst.dense_gemv_fallbacks == 0 && max_abs <= tol,
-              "[G4] multi-tile aligned cuBLASLt ran without GEMV fallback (max_abs=" + std::to_string(max_abs) + ")");
+  const auto tst = tc_tiled.stats();
+  ck.expect(tst.dense_tc_calls == 1 && tst.dense_gemv_fallbacks == 0 && max_abs <= tol,
+            "[G4] multi-tile aligned cuBLASLt ran without GEMV fallback (max_abs=" + std::to_string(max_abs) + ")");
+  }
+}
+
+void test_g5_register_fail_fast_and_runtime_identity(Checker& ck, const std::filesystem::path& tmp_root) {
+  const auto st_dir = tmp_root / "st_nvfp4_mxfp4_engram";
+  ds::register_deepseek_cuda_backend();
+
+  // Passing neither --deep-pins-json nor --deep-allow-unverified must fail fast on Safetensors directories
+  // (matching glm5-cuda) instead of silently hashing shards.
+  ingine::model::RuntimeOptions rt;
+  rt.model_dir = st_dir;
+  rt.max_ctx = 64;
+  rt.prefill_chunk = 8;
+  rt.deep_vram_budget_bytes = 2ULL << 30;
+  rt.deep_host_ram_budget_bytes = 2ULL << 30;
+  rt.deep_kv_reserve_bytes = 256ULL << 20;
+  rt.deep_lru_min_slots = 8;
+  rt.deep_allow_unverified = false;
+  rt.deep_pins_json.clear();
+
+  bool threw_fail_fast = false;
+  std::string caught_msg;
+  try {
+    auto be = ingine::model::BackendRegistry::instance().create(ingine::model::ModelFamily::DeepSeekV4, rt);
+    (void)be;
+  } catch (const std::invalid_argument& e) {
+    caught_msg = e.what();
+    threw_fail_fast = (caught_msg.find("--deep-pins-json") != std::string::npos) &&
+                      (caught_msg.find("--deep-allow-unverified") != std::string::npos);
+  }
+  ck.expect(threw_fail_fast,
+            "[G5] deepseek-v41-cuda fails fast when neither --deep-pins-json nor --deep-allow-unverified is set (msg=" +
+                caught_msg + ")");
+
+  // Explicit --deep-allow-unverified loads cleanly and exposes CUDA runtime identity for /health.
+  rt.deep_allow_unverified = true;
+  auto be = ingine::model::BackendRegistry::instance().create(ingine::model::ModelFamily::DeepSeekV4, rt);
+  ck.expect(be != nullptr, "[G5] deepseek-v41-cuda constructs with explicit --deep-allow-unverified");
+  if (be) {
+    ck.expect(be->backend_name() == "cuda",
+              "[G5] DeepSeekGpuBackend::backend_name() == cuda (got '" + be->backend_name() + "')");
+    ck.expect(be->device_arch().rfind("sm_", 0) == 0,
+              "[G5] DeepSeekGpuBackend::device_arch() starts with sm_ (got '" + be->device_arch() + "')");
   }
 }
 
@@ -533,6 +576,7 @@ int main() {
   test_g2_gpu_thermal_kv_vram_host_nvme(ck, tmp_root, nvfp4_pack);
   test_g3_gpu_multislot_b4_srpt_and_scheduler(ck, nvfp4_pack);
   test_g4_tc_gemm_direct_parity(ck);
+  test_g5_register_fail_fast_and_runtime_identity(ck, tmp_root);
 
   std::filesystem::remove_all(tmp_root, ec);
   return ck.finish("deepseek_2106_agentx_gpu");

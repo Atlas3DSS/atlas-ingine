@@ -1,5 +1,7 @@
 #include "model/deepseek/gguf_reader.h"
 
+#include "engine/log.h"
+
 #include <nlohmann/json.hpp>
 
 #include <cerrno>
@@ -11,11 +13,13 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <regex>
 #include <sstream>
 #include <thread>
@@ -1132,6 +1136,19 @@ bool build_gguf_pack_from_paths(const std::vector<std::string>& paths,
     std::vector<std::string> shard_errs(n_shards);
     std::vector<uint8_t> shard_ok(n_shards, 0U);
     std::atomic<size_t> next_idx{0};
+    std::atomic<size_t> done_shards{0};
+    std::atomic<uint64_t> done_bytes{0};
+    uint64_t total_bytes = 0;
+    for (const auto& ep : expected_ordered) total_bytes += ep.bytes;
+    const bool log_gguf_progress = (total_bytes >= (64ULL << 20));
+    const auto t_gguf0 = std::chrono::steady_clock::now();
+    std::mutex log_mu;
+    auto t_gguf_last = t_gguf0;
+    if (log_gguf_progress) {
+      ingine::engine::server_log().info(
+          "deepseek-v41-cuda: verifying SHA-256 across {} GGUF shard(s) ({:.2f} GiB total, {} thread(s))...",
+          n_shards, double(total_bytes) / double(1ULL << 30), n_workers);
+    }
 
     auto worker = [&]() {
       while (true) {
@@ -1153,8 +1170,24 @@ bool build_gguf_pack_from_paths(const std::vector<std::string>& paths,
           shard_errs[i] = std::move(local_err);
           shard_ok[i] = 0U;
         } else {
+          const uint64_t sb = shard.file_bytes;
           parsed_shards[i] = std::move(shard);
           shard_ok[i] = 1U;
+          const size_t completed = done_shards.fetch_add(1, std::memory_order_relaxed) + 1;
+          const uint64_t hashed = done_bytes.fetch_add(sb, std::memory_order_relaxed) + sb;
+          if (log_gguf_progress) {
+            std::lock_guard<std::mutex> lk(log_mu);
+            const auto now = std::chrono::steady_clock::now();
+            if (completed == n_shards || std::chrono::duration<double>(now - t_gguf_last).count() >= 10.0) {
+              t_gguf_last = now;
+              const double elapsed_s = std::chrono::duration<double>(now - t_gguf0).count();
+              const double pct = total_bytes > 0 ? (100.0 * double(hashed) / double(total_bytes)) : 100.0;
+              ingine::engine::server_log().info(
+                  "deepseek-v41-cuda: verified GGUF shard {}/{} ({:.2f}/{:.2f} GiB, {:.0f}%, {:.1f}s)",
+                  completed, n_shards, double(hashed) / double(1ULL << 30),
+                  double(total_bytes) / double(1ULL << 30), pct, elapsed_s);
+            }
+          }
         }
       }
     };

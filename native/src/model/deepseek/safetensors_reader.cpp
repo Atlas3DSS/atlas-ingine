@@ -1,5 +1,6 @@
 #include "model/deepseek/safetensors_reader.h"
 
+#include "engine/log.h"
 #include "model/deepseek/ggml_tables.h"
 #include "model/deepseek/scalar_ops.h"
 #include "text/tokenizer.h"
@@ -15,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -347,6 +349,7 @@ struct RawStEntry {
 
 bool parse_safetensors_shard_header(const std::string& path,
                                     uint32_t shard_index,
+                                    uint32_t shard_count,
                                     bool compute_sha,
                                     GgufShardInfo* out_shard,
                                     std::unordered_map<std::string, RawStEntry>* out_entries,
@@ -446,6 +449,13 @@ bool parse_safetensors_shard_header(const std::string& path,
   sinfo.split_no = static_cast<int64_t>(shard_index);
 
   if (compute_sha) {
+    constexpr uint64_t kHashProgressMinBytes = 64ULL << 20;
+    constexpr uint64_t kHashClockStrideBytes = 64ULL << 20;
+    const bool track_progress = (fsize >= kHashProgressMinBytes);
+    const std::string fname = fs::path(path).filename().string();
+    const auto t_hash0 = std::chrono::steady_clock::now();
+    auto t_last_log = t_hash0;
+    uint64_t next_check_at = kHashClockStrideBytes;
     IncrementalSha256 sha;
     std::vector<uint8_t> buf(1ULL << 20);
     uint64_t off = 0;
@@ -460,6 +470,19 @@ bool parse_safetensors_shard_header(const std::string& path,
       if (r == 0) break;
       sha.update(buf.data(), static_cast<size_t>(r));
       off += static_cast<uint64_t>(r);
+      if (track_progress && off >= next_check_at && off < fsize) {
+        next_check_at = off + kHashClockStrideBytes;
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - t_last_log).count() >= 10.0) {
+          t_last_log = now;
+          const double pct = 100.0 * double(off) / double(fsize);
+          const double elapsed_s = std::chrono::duration<double>(now - t_hash0).count();
+          ingine::engine::server_log().info(
+              "deepseek-v41-cuda: hashing shard {}/{} ({}) {:.2f}/{:.2f} GiB ({:.0f}%, {:.1f}s)",
+              shard_index + 1, shard_count, fname,
+              double(off) / double(1ULL << 30), double(fsize) / double(1ULL << 30), pct, elapsed_s);
+        }
+      }
     }
     if (off != fsize) {
       ::close(fd);
@@ -1058,13 +1081,45 @@ bool load_deepseek_safetensors_pack(const std::string& path_or_dir,
   pack.source_format = PackSourceFormat::Safetensors;
   pack.source_dir = dir.string();
   pack.shards.resize(shard_paths.size());
+  uint64_t total_pack_bytes = 0;
+  for (const auto& sp : shard_paths) {
+    std::error_code sz_ec;
+    const uint64_t sz = fs::file_size(sp, sz_ec);
+    if (!sz_ec) total_pack_bytes += sz;
+  }
+  const bool log_pack_progress = (total_pack_bytes >= (64ULL << 20));
+  const auto t_pack0 = std::chrono::steady_clock::now();
+  auto t_pack_last = t_pack0;
+  if (log_pack_progress) {
+    ingine::engine::server_log().info(
+        "deepseek-v41-cuda: {} {} safetensors shard(s) ({:.2f} GiB total) from {}",
+        verify_shard_sha256 ? "verifying SHA-256 across" : "reading headers for",
+        shard_paths.size(), double(total_pack_bytes) / double(1ULL << 30), dir.string());
+  }
+  uint64_t done_pack_bytes = 0;
   std::unordered_map<std::string, RawStEntry> raw_entries;
   for (size_t i = 0; i < shard_paths.size(); ++i) {
     if (!parse_safetensors_shard_header(shard_paths[i], static_cast<uint32_t>(i),
+                                        static_cast<uint32_t>(shard_paths.size()),
                                         verify_shard_sha256, &pack.shards[i], &raw_entries, err)) {
       return false;
     }
     pack.shards[i].split_count = static_cast<int64_t>(shard_paths.size());
+    done_pack_bytes += pack.shards[i].file_bytes;
+    if (log_pack_progress) {
+      const auto now = std::chrono::steady_clock::now();
+      const bool is_last = (i + 1 == shard_paths.size());
+      if (is_last || std::chrono::duration<double>(now - t_pack_last).count() >= 10.0) {
+        t_pack_last = now;
+        const double elapsed_s = std::chrono::duration<double>(now - t_pack0).count();
+        const double pct = total_pack_bytes > 0 ? (100.0 * double(done_pack_bytes) / double(total_pack_bytes)) : 100.0;
+        ingine::engine::server_log().info(
+            "deepseek-v41-cuda: {} shard {}/{} ({:.2f}/{:.2f} GiB, {:.0f}%, {:.1f}s)",
+            verify_shard_sha256 ? "verified" : "parsed", i + 1, shard_paths.size(),
+            double(done_pack_bytes) / double(1ULL << 30), double(total_pack_bytes) / double(1ULL << 30),
+            pct, elapsed_s);
+      }
+    }
   }
 
   // 3. Read chat_template if available.
