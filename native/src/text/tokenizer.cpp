@@ -1,6 +1,7 @@
 // Adapted from fngine (github.com/satellitedown/fngine, Apache-2.0) for ingine.
 #include "text/tokenizer.h"
 
+#include "core/sha256.h"
 #include "model/deepseek/tokenizer.h"
 #include "text/unicode.h"
 
@@ -471,6 +472,7 @@ Tokenizer Tokenizer::from_json(std::string_view tokenizer_json) {
   for (int b = 0; b < 256; ++b) byte_decoder.emplace(b2c[static_cast<std::size_t>(b)], static_cast<char>(b));
 
   Tokenizer tok;
+  tok.sha256_ = ingine::sha256_hex(ingine::sha256_bytes(tokenizer_json.data(), tokenizer_json.size()));
   tok.normalizer_ = spec.normalizer;
   tok.split_mode_ = spec.split;
   tok.ignore_merges_ = spec.ignore_merges;

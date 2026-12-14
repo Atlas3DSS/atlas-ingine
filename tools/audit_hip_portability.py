@@ -41,6 +41,7 @@ CUDA_ONLY_FILES: set[str] = {
     "native/src/model/deepseek/cuda_ops.h",
     "native/src/model/deepseek/cuda_tc_gemm.cu",
     "native/src/model/deepseek/cuda_tc_gemm.h",
+    "native/src/model/qsa_sidecar_cuda.cu",
 }
 
 NON_HIP_BACKEND_FILES: set[str] = {
@@ -64,7 +65,9 @@ CUDA_ONLY_TEST_PREFIXES: tuple[str, ...] = (
     "native/tests/deepseek/",
     "native/tests/embedding_gemma2/",
     "native/tests/glm5/",
+    "native/tests/model/test_qsa_sidecar_gpu.cpp",
     "native/tests/serve/test_gpu_",
+    "native/tests/serve/test_qwen4exp_http_",
 )
 
 GCC_SYMBOL_ALIAS_ASM_RE = re.compile(r'\basm\s*\(\s*"__(?:real|wrap)_')

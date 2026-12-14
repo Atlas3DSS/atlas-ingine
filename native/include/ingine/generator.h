@@ -3,9 +3,16 @@
 #pragma once
 
 #include "ingine/elastic_kv_policy.h"
+#include "ingine/logprobs.h"
+#include "ingine/loop_detector.h"
+#include "ingine/ngram_backend.h"
+#include "ingine/ngram_drafter.h"
 #include "ingine/persona.h"
 #include "ingine/platos_key.h"
 #include "ingine/prefix_cache.h"
+#include "ingine/qsa_sidecar.h"
+#include "ingine/runtime_policy.h"
+#include "ingine/stop_channel.h"
 #include "ingine/token_masker.h"
 
 #include <algorithm>
@@ -123,6 +130,27 @@ struct Sampling {
   std::shared_ptr<const persona::PersonaProfile> persona;
   // Optional token-level constrained decoding masker (e.g. JSON / JSON-Schema FSM; nullptr => zero overhead).
   std::shared_ptr<TokenMasker> logit_masker;
+  // Opt-in first-step FP32 logits capture in GenerateStats::first_step_logits (default false => zero overhead).
+  bool capture_first_logits = false;
+  // Opt-in OpenAI-compatible token logprobs (default false => zero overhead).
+  bool logprobs = false;
+  int top_logprobs = 0;  // 0..20 when logprobs == true
+  // Per-token logprob sink attached by Scheduler when logprobs == true (empty => zero overhead).
+  std::function<void(TokenLogprob)> on_logprob;
+  // Optional per-request lossless suffix n-gram speculative drafting override (nullopt => server default).
+  std::optional<NgramDraftPolicy> ngram_draft_policy;
+  // Optional shared dual-polarity corpus ring (positive verified draft spans + state-scoped tombstones).
+  std::shared_ptr<const NgramCorpusRing> ngram_corpus_ring;
+  std::string ngram_tokenizer_sha256;
+  std::uint64_t dual_polarity_state_hash = 0;  // 0 => unscoped (matches eternal tombstones only)
+  // Optional channel-scoped stop-token filter (suppresses non-EOS turn stops inside <think>...</think>).
+  StopChannelConfig stop_channel{};
+  // Exact deterministic loop detector configuration (ForceOff guarantees bit-exact 0-ULP bypass).
+  LoopDetectorConfig loop_guard{};
+  // Per-request execution bypass flags resolved by runtime_policy.h (true => 0-diff bypass).
+  bool disable_ngram_draft = false;
+  bool disable_ple_overlay = false;
+  bool disable_verified_ledger = false;
 };
 
 // The token whose embedding an image token replaces (<|unused_200054|>, the chat template's image placeholder).
@@ -223,11 +251,119 @@ struct GenerateStats {
   std::string kv_mode = "dense";
   std::string kv_warning;
   std::uint64_t elastic_parked_ram_bytes = 0;
+  std::uint64_t elastic_ram_q4_bytes = 0;
   int elastic_compactions = 0;
+  int elastic_rehydrated_pages = 0;
   // Tier-3 NVMe spill of this request (all zero unless --nvme-spill-file is configured).
   std::uint64_t elastic_spilled_pages = 0;
   std::uint64_t elastic_spilled_disk_bytes = 0;
   std::uint64_t elastic_spill_rehydrated_pages = 0;
+  // Populated only when Sampling::capture_first_logits is true (empty by default).
+  std::vector<float> first_step_logits;
+  // Model-agnostic lossless suffix n-gram speculative drafting telemetry (all zero when disabled).
+  NgramDraftTelemetry ngram_draft{};
+  // Exact deterministic loop detector telemetry (empty / zero when ForceOff or no loop detected).
+  std::optional<LoopWitness> loop_witness;
+  int loop_events = 0;
+  int loop_bans_applied = 0;
+  int loop_rollbacks_applied = 0;
+  bool stopped_by_loop = false;
+};
+
+// Runtime status & counters for live Room-B PLE / DeepSeek Engram n-gram overlay patching (PLOVL01).
+struct PleOverlayStatus {
+  bool supported = false;
+  bool active = false;
+  std::uint64_t entry_count = 0;
+  std::uint64_t overlay_bytes = 0;
+  std::uint64_t serialized_bytes = 0;
+  std::uint64_t overlay_hits = 0;
+  std::uint64_t base_ple_edits = 0;
+  std::uint64_t ple_cache_hits = 0;
+  std::uint64_t ple_cache_misses = 0;
+  std::uint64_t ple_cache_evictions = 0;
+  std::uint64_t ple_cache_bytes = 0;
+  std::uint64_t ple_cache_slots = 0;
+  std::uint64_t ple_mmap_bytes = 0;
+  std::uint64_t ple_table_rows = 0;
+  int ple_head_dim = 0;
+  int ple_n_heads = 0;
+  std::uint64_t prefix_cache_invalidations = 0;
+};
+
+// Result of a zero-copy Copy-on-Write KV fork of an active batch slot (CowContextNode::cow_fork).
+struct CowForkSlotResult {
+  int child_slot = -1;
+  int shared_committed_pages = 0;
+  std::uint64_t parent_kv_bytes_copied = 0;  // strictly 0 B for shared committed parent KV pages
+  int forked_tokens = 0;
+};
+
+// Result of snapping an active slot's KV tape back to an earlier loop-entry checkpoint `t_entry`.
+struct CowSnapBackSlotResult {
+  int slot = -1;
+  int t_entry = 0;
+  int pages_reclaimed = 0;
+  std::uint64_t parent_kv_bytes_copied = 0;
+  std::int32_t banned_token = -1;
+};
+
+// Aggregate allocator-verified CoW KV fork / snap-back telemetry exposed via /health and /stats.
+struct CowForkGeneratorStats {
+  bool supported = false;
+  std::uint64_t cow_forks_total = 0;
+  std::uint64_t parent_pages_shared = 0;
+  std::uint64_t parent_kv_bytes_copied_on_fork = 0;
+  std::uint64_t private_pages_allocated = 0;
+  std::uint64_t snapbacks_total = 0;
+  std::uint64_t pages_reclaimed_total = 0;
+};
+
+// Snapshot of 3-tier KV residency (Tier-1 GPU, Tier-2 Host RAM Q4_0, Tier-3 NVMe spill).
+struct ElasticKvTierCounters {
+  int prompt_tokens = 0;
+  int tier1_active_tokens = 0;
+  std::uint64_t tier1_active_kv_bytes = 0;
+  std::uint64_t tier2_ram_q4_pages = 0;
+  std::uint64_t tier2_ram_q4_bytes = 0;
+  std::uint64_t tier2_ram_index_bytes = 0;
+  std::uint64_t tier2_ram_total_bytes = 0;
+  std::uint64_t tier3_nvme_spilled_pages = 0;
+  std::uint64_t tier3_nvme_spilled_bytes = 0;
+  std::uint64_t tier3_nvme_rehydrated_pages = 0;
+  std::uint64_t tier3_nvme_crc_errors = 0;
+  std::uint64_t tier3_nvme_io_errors = 0;
+  int compactions = 0;
+  int rehydrated_pages = 0;
+};
+
+// Thread-safe Elastic KV telemetry reported by GET /health and startup logs.
+// Live counters update during compaction/rehydration; last_request and cumulative persist after
+// each request completes (even after an unlink-on-close NVMe scratch file is removed).
+struct ElasticKvTelemetry {
+  bool enabled = false;
+  std::string mode = "dense";  // "dense" or "elastic-arm3"
+  int tier1_max_ctx_tokens = 0;
+  int tier1_vram_max_tokens = 0;
+  int tier1_vram_target_tokens = 0;
+  std::string tier1_kv_format;
+  std::uint64_t tier1_allocated_kv_bytes = 0;
+  std::optional<std::uint64_t> tier2_ram_q4_cap_bytes;
+  bool tier3_nvme_enabled = false;
+  std::string tier3_nvme_spill_path;
+  bool tier3_nvme_unlink_on_close = true;
+  bool retrieval_v3_preset = false;
+  bool request_active = false;
+  ElasticKvTierCounters live;
+  bool has_last_request = false;
+  ElasticKvTierCounters last_request;
+  std::uint64_t cumulative_requests = 0;
+  std::uint64_t cumulative_compactions = 0;
+  std::uint64_t cumulative_spilled_pages = 0;
+  std::uint64_t cumulative_spilled_bytes = 0;
+  std::uint64_t cumulative_spill_rehydrated_pages = 0;
+  std::uint64_t cumulative_crc_errors = 0;
+  std::uint64_t cumulative_io_errors = 0;
 };
 
 using PrefillCallback = std::function<void(const GenerateStats&)>;
@@ -255,6 +391,12 @@ struct RuntimeOptions {
   std::string draft_thermal_rope;
   KvCacheMode kv_cache_mode = KvCacheMode::PerPass;
   float spec_threshold = 0.8f;
+  // Auto-disable batched speculative/MTP decoding when live concurrency exceeds this threshold.
+  // Default 3; 0 disables the cutoff (legacy always-on behavior).
+  int mtp_max_concurrency = 3;
+  // Model-agnostic lossless O(1) suffix n-gram speculative drafting (works on any generative backend).
+  // Default ForceOff preserves 0-ULP baseline behavior unless --ngram-draft auto|on is passed.
+  NgramDraftConfig ngram_draft{};
   // Conversation parking: device memory (MiB) for the checkpoints of conversations displaced by another
   // one, least recently used evicted, all released when a device allocation fails; 0 disables; negative:
   // min(3072, free memory after start-up - 4096), at least 0.
@@ -278,9 +420,14 @@ struct RuntimeOptions {
   //                         "uva" (2-tier HOT VRAM + zero-copy UVA pinned RAM, CUDA-graph capturable).
   int offload_vram_mb = 0;
   int offload_ram_mb = 12288;
-  // qwen4exp: host RAM cap in MiB for the decoded-F32 PLE row cache
-  // (0 = default 524,288 rows / ~320 MiB at ple_head_dim=160).
+  // qwen4exp / deepseek_v4: host RAM cap in MiB for the decoded-F32 PLE/Engram row cache
+  // (0 = default 524,288 rows / ~320 MiB at head_dim=160).
   int ple_cache_mb = 0;
+  // qwen4exp / deepseek_v4: optional startup Room-B PLOVL01 n-gram overlay file (.pleovl binary or .json).
+  std::filesystem::path ple_overlay_path;
+  // Unified N-Gram acceleration / memory policy (Auto | ForceOn | ForceOff) and explicit backend override.
+  ngram::PolicyMode ngram_policy = ngram::PolicyMode::Auto;
+  std::optional<ngram::NGramBackendKind> ngram_kind;
   std::string offload_mode = "auto";
   std::filesystem::path expert_ranking;     // optional JSON per-layer [24][128] homology/frequency scores
   std::filesystem::path dump_router_stats;  // optional JSON output path for observed [24][128] router hits
@@ -372,6 +519,17 @@ struct RuntimeOptions {
   std::filesystem::path deep_pins_json;
   std::string deep_pin_key = "primary";
   bool deep_allow_unverified = false;
+  // Optional model-agnostic QSA FP32 sidecar indexer (.safetensors) for fused sparse-page decode
+  // and opt-in Verified-Ledger widen-on-fail escalation (empty => off, 0-ULP identical to dense).
+  std::filesystem::path qsa_sidecar;
+  int qsa_top_k = kQsaDefaultTopKTokens;
+  bool qsa_top_k_explicit = false;
+  int qsa_block_size = 0;  // 0 => use sidecar metadata / default 4
+  int qsa_sink_tokens = kQsaDefaultSinkTokens;
+  int qsa_local_tokens = kQsaDefaultLocalTokens;
+  bool qsa_sink_explicit = false;
+  bool qsa_local_explicit = false;
+  std::string qsa_widen_schedule;
 };
 
 inline int effective_draft_thermal_budget(const RuntimeOptions& opt) noexcept {
@@ -480,6 +638,14 @@ struct BatchSlotStep {
   int max_tokens = 0;
 };
 
+// Runtime telemetry for the --mtp-max-concurrency automatic batched speculation cutoff.
+struct MtpCutoffStats {
+  bool active = false;                    // true when batched speculative/MTP decoding is enabled
+  int max_concurrency = 0;                // configured cutoff (0 = always on / cutoff disabled)
+  std::uint64_t spec_steps = 0;           // batched decode steps executed with draft+verify
+  std::uint64_t cutoff_bypass_steps = 0;  // batched decode steps bypassed to plain 1-token decode (B > cutoff)
+};
+
 // Output of one batched speculative (or plain 1-token) decode step for one slot.
 struct BatchSlotResult {
   static constexpr int kMaxTokens = 8;
@@ -502,6 +668,8 @@ class Generator {
                                          /*strict_dense=*/!elastic_kv_enabled(), elastic_kv_enabled(),
                                          /*available_host_ram_bytes=*/0, /*reserve_tokens=*/0);
   }
+  // Thread-safe 3-tier KV telemetry snapshot for GET /health and startup diagnostics.
+  virtual std::optional<ElasticKvTelemetry> elastic_kv_telemetry() const { return std::nullopt; }
   // One request at a time. Emits sampled tokens in order through on_tokens (a speculative round emits several);
   // stops after a token in stop_ids, after max_new_tokens, or when on_tokens returns false (cancel).
   // Throws std::invalid_argument when the prompt does not fit max_ctx (reserve as engine.py does).
@@ -535,6 +703,9 @@ class Generator {
   virtual bool supports_audio() const { return false; }
   virtual bool is_encoder_only() const { return false; }
   virtual bool supports_logit_masker() const { return true; }
+  virtual bool supports_kv_rollback() const { return false; }
+  virtual bool supports_ngram_draft() const { return false; }
+  virtual bool handles_loop_guard_internally() const { return false; }
   virtual std::string model_family() const { return "inkling2"; }
   virtual KvCacheMode kv_cache_mode() const { return KvCacheMode::PerPass; }
   // Modes supported by this worker's execution profile (e.g. {"per_pass", "last_full"} for B=1 non-spec TP=1 L=3,
@@ -543,12 +714,96 @@ class Generator {
   virtual std::vector<KvCacheMode> supported_kv_cache_modes() const { return {kv_cache_mode()}; }
   virtual int loop_passes() const { return 3; }
   virtual LoopCdMode loopcd_mode() const { return LoopCdMode::Off; }
+  virtual NgramDraftPolicy ngram_draft_policy() const { return NgramDraftPolicy::ForceOff; }
   virtual AttnRequantMode attn_requant_mode() const { return AttnRequantMode::Off; }
   virtual std::string backend_name() const { return {}; }
   virtual std::string device_arch() const { return {}; }
   virtual std::optional<std::string> content_sha256() const { return std::nullopt; }
   virtual std::string offload_summary() const { return {}; }
   virtual PrefixCacheStats cache_stats() const { return {}; }
+
+  // ---- Optional QSA Widen-on-Fail interface (used by ChatServer when per-request qsa_widen is requested)
+  virtual bool supports_qsa_widen() const { return false; }
+  virtual QsaDecodeStats qsa_decode_stats() const { return {}; }
+  virtual QsaWidenAuditTrace generate_with_qsa_widen(
+      const Prompt& /*prompt*/, int /*max_new_tokens*/, const Sampling& /*sampling*/,
+      std::span<const std::int32_t> /*stop_ids*/, bool /*is_verifiable*/,
+      const std::function<std::string(std::span<const std::int32_t>)>& /*detokenize_fn*/,
+      const std::function<QsaVerifyOutcome(const std::string&)>& /*verifier_fn*/,
+      const QsaWidenSchedule* /*schedule_override*/,
+      std::vector<std::int32_t>* /*out_generated_tokens*/,
+      GenerateStats* /*out_stats*/) {
+    throw std::invalid_argument("qsa_widen is not supported by this generator backend");
+  }
+
+  // ---- Optional live Room-B PLE / Engram n-gram overlay & N-Gram telemetry interface
+  virtual bool supports_ple_overlay() const { return false; }
+  virtual PleOverlayStatus ple_overlay_status() const { return {}; }
+  virtual ngram::NGramCapabilities ngram_capabilities() const { return {}; }
+  virtual ngram::NGramTelemetry ngram_telemetry() const { return {}; }
+  virtual PleOverlayStatus install_ple_overlay_json(std::string_view /*json_body*/) {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  virtual PleOverlayStatus install_ple_overlay_binary(std::span<const std::uint8_t> /*bytes*/) {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  virtual std::optional<std::vector<std::uint8_t>> export_ple_overlay_binary() const {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+  virtual PleOverlayStatus clear_ple_overlay() {
+    throw std::invalid_argument("ple_overlay is not supported by this generator backend");
+  }
+
+  // ---- Optional L1 Open N-Gram token corpus ring attachment (tokenizer-pinned, fail-closed on mismatch)
+  virtual void set_ngram_corpus_ring(std::shared_ptr<const NgramCorpusRing> ring,
+                                     std::string tokenizer_sha256) {
+    std::lock_guard<std::mutex> lk(base_ngram_corpus_mu_);
+    base_ngram_corpus_ring_ = std::move(ring);
+    base_ngram_corpus_tokenizer_sha256_ = std::move(tokenizer_sha256);
+  }
+  virtual void clear_ngram_corpus_ring() {
+    std::lock_guard<std::mutex> lk(base_ngram_corpus_mu_);
+    base_ngram_corpus_ring_.reset();
+    base_ngram_corpus_tokenizer_sha256_.clear();
+  }
+  virtual std::shared_ptr<const NgramCorpusRing> ngram_corpus_ring() const {
+    std::lock_guard<std::mutex> lk(base_ngram_corpus_mu_);
+    return base_ngram_corpus_ring_;
+  }
+  virtual std::string ngram_corpus_tokenizer_sha256() const {
+    std::lock_guard<std::mutex> lk(base_ngram_corpus_mu_);
+    return base_ngram_corpus_tokenizer_sha256_;
+  }
+
+ private:
+  mutable std::mutex base_ngram_corpus_mu_;
+  std::shared_ptr<const NgramCorpusRing> base_ngram_corpus_ring_;
+  std::string base_ngram_corpus_tokenizer_sha256_;
+
+ public:
+
+  // Runtime capability snapshot consumed by runtime_policy.h (fail-loud ForceOn & Auto gating).
+  PolicyCapabilities policy_capabilities(bool verifiable_request = false) const {
+    PolicyCapabilities caps;
+    caps.supports_ngram_draft = supports_ngram_draft();
+    caps.supports_verified_ledger = supports_qsa_widen();
+    caps.supports_ple_overlay = supports_ple_overlay();
+    caps.ple_overlay_loaded = caps.supports_ple_overlay && ple_overlay_status().active;
+    caps.supports_loop_guard = !is_encoder_only();
+    caps.supports_kv_fork = supports_kv_rollback();
+    caps.verifiable_request = verifiable_request;
+    caps.model_family = model_family();
+    if (caps.supports_kv_fork) caps.kv_fork_metrics.tier1_zero_copy = true;
+    if (caps.supports_ngram_draft) {
+      caps.ngram_metrics.tier1_zero_copy = true;
+      caps.ngram_metrics.throwaway_cost_ms = 0.0;
+    }
+    if (verifiable_request && caps.supports_verified_ledger) {
+      caps.ledger_metrics.tier1_zero_copy = true;
+      caps.ledger_metrics.throwaway_cost_ms = 0.0;
+    }
+    return caps;
+  }
 
   // ---- Zero-KV, no-lm_head batched embedding interface (POST /v1/embeddings)
   virtual bool supports_embeddings() const { return false; }
@@ -587,6 +842,8 @@ class Generator {
   }
   // True when batched multi-token speculative decoding (step_slots_multi) is active.
   virtual bool supports_batched_spec() const { return false; }
+  // Current --mtp-max-concurrency cutoff configuration and step counters (active=false when batched spec is off).
+  virtual MtpCutoffStats mtp_cutoff_stats() const { return {}; }
   // Runs one batched speculative (or plain 1-token) step across `inputs`, emitting 1..8 tokens per slot.
   // Default wraps step_slots() so non-spec generators and CPU fakes require zero changes.
   virtual void step_slots_multi(std::span<const BatchSlotStep> inputs, std::span<BatchSlotResult> out) {
@@ -628,6 +885,17 @@ class Generator {
   // Releases `slot` and returns its KV pages immediately. Safe to call on any active slot.
   virtual void release_slot(int /*slot*/) {}
 
+  // ---- Optional Copy-on-Write (CoW) KV fork & loop-witness snap-back hooks (generalized MonkeySNARK)
+  virtual bool supports_cow_fork() const { return false; }
+  virtual CowForkSlotResult cow_fork_slot(int /*parent_slot*/, int /*fork_at_tokens*/ = -1) {
+    throw std::logic_error("cow_fork_slot is not supported by this generator backend");
+  }
+  virtual CowSnapBackSlotResult cow_snap_back_slot(int /*slot*/, int /*t_entry*/,
+                                                   std::int32_t /*banned_reentry_token*/ = -1) {
+    throw std::logic_error("cow_snap_back_slot is not supported by this generator backend");
+  }
+  virtual CowForkGeneratorStats cow_fork_stats() const { return {}; }
+
   // Shared single-request lifecycle over the continuous-batching slot API (used by BatchGenerator::generate()
   // and unit tests so slot/KV-page exception cleanup is tested directly through the production path).
   GenerateStats generate_from_slots(const Prompt& full_prompt, int max_new_tokens, const Sampling& sampling,
@@ -647,8 +915,26 @@ class Generator {
     }
     const int s = start_slot(full_prompt, max_new_tokens, sampling, token, stats);
     if (s < 0) throw std::runtime_error("BatchGenerator::generate: no free batch slot");
-    auto is_stop = [&](std::int32_t tok) {
-      return std::find(stop_ids.begin(), stop_ids.end(), tok) != stop_ids.end();
+    StopChannelTracker stop_tracker(sampling.stop_channel);
+    stop_tracker.prime(full_prompt.ids);
+    LoopDetectorConfig loop_cfg = sampling.loop_guard;
+    loop_cfg.backend_supports_ban = false;
+    loop_cfg.backend_supports_rollback = false;
+    ExactTokenLoopDetector loop_det(loop_cfg);
+    auto record_loop = [&](std::int32_t tok) -> bool {
+      if (!loop_cfg.enabled()) return false;
+      const LoopStepDecision dec = loop_det.push(tok, LoopTokenContext{stop_tracker.in_thinking(), false, false});
+      if (dec.triggered) {
+        ++stats.loop_events;
+        stats.loop_witness = dec.witness;
+        stats.loop_bans_applied = loop_det.bans_applied();
+        stats.loop_rollbacks_applied = loop_det.rollbacks_applied();
+        if (dec.should_stop) {
+          stats.stopped_by_loop = true;
+          return true;
+        }
+      }
+      return false;
     };
     const auto t0 = std::chrono::steady_clock::now();
     try {
@@ -657,8 +943,9 @@ class Generator {
       stats.generated_tokens = 1;
       const std::int32_t first_out[1] = {token};
       bool go_on = on_tokens(first_out);
-      const bool use_multi = supports_batched_spec();
-      while (go_on && emitted < max_new_tokens && !is_stop(token)) {
+      bool stopped = stop_tracker.should_stop(token, stop_ids) || record_loop(token);
+      const bool use_multi = supports_batched_spec() && !sampling.disable_ngram_draft;
+      while (go_on && emitted < max_new_tokens && !stopped) {
         const BatchSlotStep step[1] = {{s, token}};
         if (use_multi) {
           BatchSlotResult res[1] = {};
@@ -666,12 +953,11 @@ class Generator {
           stats.spec_rounds += res[0].spec_rounds;
           stats.spec_accepted += res[0].spec_accepted;
           int take = 0;
-          bool hit_stop = false;
           for (int k = 0; k < res[0].count && emitted < max_new_tokens; ++k) {
             ++emitted;
             ++take;
-            if (is_stop(res[0].tokens[k])) {
-              hit_stop = true;
+            if (stop_tracker.should_stop(res[0].tokens[k], stop_ids) || record_loop(res[0].tokens[k])) {
+              stopped = true;
               break;
             }
           }
@@ -680,7 +966,7 @@ class Generator {
             go_on = on_tokens(std::span<const std::int32_t>(res[0].tokens, std::size_t(take)));
             token = res[0].tokens[take - 1];
           }
-          if (hit_stop || take == 0) break;
+          if (stopped || take == 0) break;
         } else {
           std::int32_t next[1] = {0};
           step_slots(step, next);
@@ -689,6 +975,7 @@ class Generator {
           stats.generated_tokens = emitted;
           const std::int32_t out[1] = {token};
           go_on = on_tokens(out);
+          stopped = stop_tracker.should_stop(token, stop_ids) || record_loop(token);
         }
       }
     } catch (...) {

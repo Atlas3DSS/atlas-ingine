@@ -438,6 +438,38 @@ int main() {
     CHECK(!validate_elastic_q_tail_tokens(true, 0).empty());
     CHECK(!validate_elastic_q_tail_tokens(true, -1).empty());
     CHECK(!validate_elastic_q_tail_tokens(true, 257).empty());
+
+    // Adaptive query-tail boundary detection: keeps short 1-sentence queries at 24, expands multi-record
+    // paragraph / single-line / multi-turn user queries up to 256, and respects explicit overrides.
+    {
+      // Short question after \n\n (12 content tokens + 4 trailing turn tags = 16 <= 24) stays at 24.
+      std::vector<std::int32_t> short_q(400, 1000);
+      short_q[383] = kInklingDoubleNewlineTokenId;
+      for (int i = 396; i < 400; ++i) short_q[std::size_t(i)] = kInklingSpecialTokenMinId + (i - 396);
+      CHECK(resolve_adaptive_elastic_q_tail_tokens(short_q, 0, 3072, nullptr) == 24);
+
+      // Multi-record question block after \n\n (78 content tokens + 4 turn tags = 82) expands to 82.
+      std::vector<std::int32_t> multi_q(400, 1000);
+      multi_q[317] = kInklingDoubleNewlineTokenId;
+      for (int i = 396; i < 400; ++i) multi_q[std::size_t(i)] = kInklingSpecialTokenMinId + (i - 396);
+      CHECK(resolve_adaptive_elastic_q_tail_tokens(multi_q, 0, 3072, nullptr) == 82);
+      // Explicit CLI / env overrides always take precedence over adaptive expansion.
+      CHECK(resolve_adaptive_elastic_q_tail_tokens(multi_q, 32, 3072, nullptr) == 32);
+      CHECK(resolve_adaptive_elastic_q_tail_tokens(multi_q, 0, 3072, "40") == 40);
+
+      // Multi-turn chat: <|message_user|> within last 256 tokens captures the full user turn.
+      std::vector<std::int32_t> turn_q(400, 1000);
+      turn_q[280] = kInklingMessageUserTokenId;
+      turn_q[350] = kInklingDoubleNewlineTokenId;
+      for (int i = 396; i < 400; ++i) turn_q[std::size_t(i)] = kInklingSpecialTokenMinId + (i - 396);
+      CHECK(resolve_adaptive_elastic_q_tail_tokens(turn_q, 0, 3072, nullptr) == 120);
+
+      // Single-newline long trailing question line (no \n\n inside last 256 tokens) expands to the line start.
+      std::vector<std::int32_t> line_q(400, 1000);
+      line_q[339] = kInklingNewlineTokenId;
+      for (int i = 396; i < 400; ++i) line_q[std::size_t(i)] = kInklingSpecialTokenMinId + (i - 396);
+      CHECK(resolve_adaptive_elastic_q_tail_tokens(line_q, 0, 3072, nullptr) == 60);
+    }
   }
 
   // Elastic v3 serving retrieval config: neutral flat defaults, --elastic-v3-preset (10M 24/24 Phase-B),

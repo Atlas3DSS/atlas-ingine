@@ -669,8 +669,8 @@ void test_pinned_safetensors_block_extract() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  std::setvbuf(stdout, nullptr, _IOLBF, 0);
-  std::setvbuf(stderr, nullptr, _IOLBF, 0);
+  std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+  std::setvbuf(stderr, nullptr, _IOLBF, BUFSIZ);
   bool bench_27b_pinned = false;
   bool bench_27b_fast = false;
   for (int i = 1; i < argc; ++i) {

@@ -24,19 +24,29 @@ namespace ingine::engine {
 
 using Clock = std::chrono::steady_clock;
 
-// Output drained from a job: token ids in order, then a failure message and/or the end of generation.
+// Output drained from a job: token ids in order, optional aligned logprobs, then a failure message and/or end.
 struct JobBatch {
   std::vector<int32_t> tokens;
+  std::vector<model::TokenLogprob> logprobs;
   std::optional<std::string> failure;
   bool end = false;
   bool empty() const { return tokens.empty() && !failure && !end; }
+};
+
+// Optional Verified-Ledger QSA widen-on-fail configuration attached to a single Job.
+struct QsaWidenJobConfig {
+  bool is_verifiable = false;
+  std::optional<QsaWidenSchedule> schedule_override;
+  std::function<std::string(std::span<const std::int32_t>)> detokenize_fn;
+  std::function<QsaVerifyOutcome(const std::string&)> verifier_fn;
 };
 
 class Job {
  public:
   Job(std::vector<int32_t> prompt_ids, int max_new_tokens, model::Sampling sampling,
       std::vector<model::PromptImage> images = {}, int root_prefix_tokens = 0, std::string cache_namespace = {},
-      bool bypass_prefix_cache = false, int pre_think_prefix_tokens = 0);
+      bool bypass_prefix_cache = false, int pre_think_prefix_tokens = 0,
+      std::optional<QsaWidenJobConfig> qsa_widen = std::nullopt);
 
   const std::string id;  // "chatcmpl-" + 32 hex digits
   const std::vector<int32_t> prompt_ids;
@@ -47,6 +57,7 @@ class Job {
   const bool bypass_prefix_cache;
   const int max_new_tokens;
   const model::Sampling sampling;
+  const std::optional<QsaWidenJobConfig> qsa_widen;
   const Clock::time_point t_submit;
 
   void cancel() { cancel_.store(true, std::memory_order_release); }
@@ -58,6 +69,19 @@ class Job {
   // Returns prefill_stats() immediately if already published; otherwise waits until stats are published or the
   // job finishes/fails (synchronized compatibility path for legacy 5-arg generators on early stop-string cancel).
   std::optional<model::GenerateStats> wait_prefill_stats() const;
+  // Waits until the job finishes or fails and returns the final GenerateStats (including post-decode telemetry
+  // such as ngram_draft verify_rounds/accepted_tokens), preventing a race with early stop-token exit.
+  std::optional<model::GenerateStats> wait_final_stats() const;
+
+  // Completed QSA widen-on-fail audit trace (populated when qsa_widen is active).
+  std::optional<QsaWidenAuditTrace> qsa_widen_trace() const;
+
+  // Exact loop-detector witness and counters populated by backend decode loops or Scheduler.
+  std::optional<model::LoopWitness> loop_witness() const;
+  int loop_events() const;
+  int loop_bans_applied() const;
+  int loop_rollbacks_applied() const;
+  bool stopped_by_loop() const;
 
   // Waits up to `timeout` for output, then returns everything available (empty on timeout).
   JobBatch take(Clock::duration timeout);
@@ -66,7 +90,10 @@ class Job {
   friend class Scheduler;
   void started();
   void set_prefill_stats(model::GenerateStats stats);
-  void push(const std::vector<int32_t>& tokens);
+  void set_qsa_widen_trace(QsaWidenAuditTrace trace);
+  void record_loop_telemetry(const model::LoopWitness& witness, int events, int bans, int rollbacks,
+                             bool stopped_by_loop);
+  void push(const std::vector<int32_t>& tokens, std::vector<model::TokenLogprob> logprobs = {});
   void fail(std::string message);
   void finish();
 
@@ -74,11 +101,18 @@ class Job {
   mutable std::mutex mutex_;
   mutable std::condition_variable cv_;
   std::deque<int32_t> tokens_;
+  std::deque<model::TokenLogprob> logprobs_;
   std::optional<std::string> failure_;
   bool end_ = false;
   bool finished_ = false;  // monotonic: remains true even after take() consumes end_
   std::optional<Clock::time_point> t_start_;
   std::optional<model::GenerateStats> prefill_stats_;
+  std::optional<QsaWidenAuditTrace> qsa_widen_trace_;
+  std::optional<model::LoopWitness> loop_witness_;
+  int loop_events_ = 0;
+  int loop_bans_applied_ = 0;
+  int loop_rollbacks_applied_ = 0;
+  bool stopped_by_loop_ = false;
 };
 
 // One queued embedding batch request (zero-KV, no-lm_head prefill path).
@@ -127,7 +161,8 @@ struct SchedulerStats {
 
 class Scheduler {
  public:
-  Scheduler(model::Generator& generator, std::vector<int32_t> stop_ids, int max_queue);
+  Scheduler(model::Generator& generator, std::vector<int32_t> stop_ids, int max_queue,
+            model::StopChannelConfig stop_channel = {});
   ~Scheduler();
   Scheduler(const Scheduler&) = delete;
   Scheduler& operator=(const Scheduler&) = delete;
@@ -153,6 +188,7 @@ class Scheduler {
   model::Generator& generator_;
   const std::vector<int32_t> stop_list_;
   const std::unordered_set<int32_t> stop_ids_;
+  const model::StopChannelConfig stop_channel_;
   const int max_queue_;
   const int max_batch_;
   mutable std::mutex mutex_;

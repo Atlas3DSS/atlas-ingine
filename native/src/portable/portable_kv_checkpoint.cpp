@@ -906,8 +906,10 @@ void save_portable_kv_checkpoint(const PortableState& st,
     }
     if (::fsync(fd) != 0) throw std::runtime_error("kv_checkpoint: fsync failed");
     if (::close(fd) != 0) throw std::runtime_error("kv_checkpoint: close failed");
-    if (::rename(tmp_path.c_str(), out_path.c_str()) != 0) {
-      throw std::runtime_error("kv_checkpoint: atomic rename failed");
+    std::error_code rec;
+    std::filesystem::rename(tmp_path, out_path, rec);
+    if (rec) {
+      throw std::runtime_error("kv_checkpoint: atomic rename failed: " + rec.message());
     }
     fsync_parent_dir(out_path);
   } catch (...) {

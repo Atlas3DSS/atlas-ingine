@@ -528,7 +528,7 @@ int main(int argc, char** argv) {
   const std::filesystem::path model_dir = env && *env ? env : INGINE_MODEL_DIR;
   if (!std::filesystem::exists(model_dir / "tokenizer.json") ||
       !std::filesystem::exists(model_dir / "chat_template.jinja")) {
-    std::printf("skip: no tokenizer/chat template in %s\n", model_dir.c_str());
+    std::printf("skip: no tokenizer/chat template in %s\n", model_dir.string().c_str());
     return 77;
   }
 

@@ -1,8 +1,8 @@
 {
   "format": "DS41SLICEv1_PIN",
-  "work_item": "#833",
+  "work_item": "deepseek-v41-phase1",
   "pins_file": "results/deepseek_v41_phase0_pins.json",
-  "slice_manifest_path": "/mnt/storage/deepseek833_gate1_slices/slice_manifest.json",
+  "slice_manifest_path": "<local-disk>/deepseek_gate1_slices/slice_manifest.json",
   "slice_manifest_sha256": "96d012ccfaed2b7281464ee1a2df272c00c25b0a04be8a83dea9a1e651a17d3d",
   "total_slice_bytes": 2956186968,
   "max_allowed_bytes": 4294967296,

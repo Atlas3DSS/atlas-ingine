@@ -11,6 +11,7 @@ export const S = {
   mcp: {servers: [], tools: 0},
   ctxInfo: null,            // GET /api/context
   portInfo: null,           // GET /api/port
+  policyBusy: false,        // true while POST /api/policy is in flight
   thinkBudget: null,        // GET /api/thinking-budget: {budget, supported, saved}
   update: null,             // GET /api/update
   updateWatch: null,        // {to, down}: an update in progress

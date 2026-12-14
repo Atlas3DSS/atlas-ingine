@@ -421,7 +421,7 @@ int main(int argc, char** argv) {
     const auto real_strp = maya_dir / "data" / "expert-profile-glm.bin";
     if (!std::filesystem::is_regular_file(real_strp)) {
       missing_real_fixtures = true;
-      std::fprintf(stderr, "SKIP/MISSING: Project Maya expert-profile-glm.bin missing at %s\n", real_strp.c_str());
+      std::fprintf(stderr, "SKIP/MISSING: Project Maya expert-profile-glm.bin missing at %s\n", real_strp.string().c_str());
       if (require_fixtures) {
         check(false, "required Project Maya expert-profile-glm.bin missing at " + real_strp.string());
       }

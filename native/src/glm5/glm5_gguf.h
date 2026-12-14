@@ -165,7 +165,15 @@ class Glm5GgufFile {
     std::int64_t mtime_nsec = 0;
     std::int64_t ctime_sec = 0;
     std::int64_t ctime_nsec = 0;
+#if __cplusplus >= 202002L
     bool operator==(const FileStatSnapshot&) const = default;
+#else
+    bool operator==(const FileStatSnapshot& o) const noexcept {
+      return dev == o.dev && ino == o.ino && size == o.size && mtime_sec == o.mtime_sec &&
+             mtime_nsec == o.mtime_nsec && ctime_sec == o.ctime_sec && ctime_nsec == o.ctime_nsec;
+    }
+    bool operator!=(const FileStatSnapshot& o) const noexcept { return !(*this == o); }
+#endif
   };
 
   void close_fd() noexcept;

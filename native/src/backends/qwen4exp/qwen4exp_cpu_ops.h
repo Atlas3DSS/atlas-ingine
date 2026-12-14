@@ -23,6 +23,12 @@ void grouped_rmsnorm_f32(std::span<const float> x, std::span<const float> weight
 void matvec_f32(std::span<const float> w, std::span<const float> x, int out_features, int in_features,
                 std::span<float> y);
 
+// Block-quantized FP8 E4M3FN matrix-vector multiply matching HuggingFace Qwen4-35B-A3B-FP8 (128x128 blocks):
+//   y[r] = sum_c (decode_e4m3fn(w[r, c]) * scale_inv[(r / block_n) * scale_cols + (c / block_k)]) * x[c].
+void fp8_block_matvec_f32(std::span<const std::uint8_t> w_e4m3, std::span<const float> scale_inv,
+                          std::span<const float> x, int out_features, int in_features, int block_n, int block_k,
+                          std::span<float> y);
+
 // Hyper-Connections mix (qwen4exp.cpp build_hc_mix):
 //   x: [hc, H], w_norm: [hc*H], w_down: [hc_lr, hc*H], w_up: [hc*H, hc_lr], w_inject (optional): [hc, hc*H].
 //   out_mixed: [H], out_inject (if w_inject non-empty): [hc].
@@ -49,21 +55,24 @@ void ple_step_f32(const Qwen4ExpConfig& cfg, std::span<const float> hidden_in, s
                   std::span<const float> w_conv1d, std::vector<float>& ple_conv_state, std::span<float> hidden_out);
 
 // Gated DeltaNet single-token step for qwen4exp (uses pre-folded negative `ssm_a` and SIGMOID output gate).
+// `repeat_interleave=false` uses legacy GGUF modulo head mapping (`kh = vh % num_k_heads`);
+// `repeat_interleave=true` uses native HF Qwen4 grouping (`kh = vh / (num_v_heads / num_k_heads)` + `rsqrt(ss + eps)`).
 void gdn_step_sigmoid_f32(std::span<const float> qkv_mixed, std::span<const float> z_vdim,
                           std::span<const float> alpha_vheads, std::span<const float> beta_raw_vheads,
                           std::span<const float> ssm_conv_weight, std::span<const float> ssm_dt_bias,
                           std::span<const float> ssm_a_neg, std::span<const float> ssm_norm_weight, float rms_eps,
                           int conv_kernel, int num_k_heads, int num_v_heads, int head_dim,
                           std::vector<float>& conv_state, std::vector<float>& recurrent_state,
-                          std::span<float> out_vdim);
+                          std::span<float> out_vdim, bool repeat_interleave = false);
 
 // QSA indexer scoring & top-k selection for position `pos` (qwen4exp.cpp build_qsa_top_k + set_input_qsa).
 // Appends `k_idx_raw` ([idx_dim]) into `idx_k_cache`, returns sorted selected token positions in [0 .. pos].
+// When `exact_tail_only=true`, matches native Qwen4 `select_compression_indices(..., include_tail=True)`.
 std::vector<int> qsa_select_positions_f32(std::span<const float> q_idx_raw, std::span<const float> k_idx_raw,
                                           std::span<const float> idx_q_norm, std::span<const float> idx_k_norm,
                                           float rms_eps, float rope_theta, int rotary_dim, int idx_heads, int idx_dim,
                                           int compress_ratio, int top_k_budget, int pos,
-                                          std::vector<float>& idx_k_cache);
+                                          std::vector<float>& idx_k_cache, bool exact_tail_only = false);
 
 // Full gated GQA step restricted to `selected_positions` (or dense [0..pos] if `selected_positions` is empty).
 // Appends K/V to caches and outputs pre-o_proj gated attention vector [num_heads * head_dim].

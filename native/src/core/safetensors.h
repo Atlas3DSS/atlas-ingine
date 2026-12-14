@@ -12,6 +12,7 @@
 #include "core/tensor.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -62,6 +63,15 @@ struct SafetensorsFileStat {
     bool valid              = false;
 };
 
+struct DirectIoStats {
+    std::uint64_t direct_reads          = 0; // completed via zero-copy O_DIRECT pread into dst
+    std::uint64_t direct_efault_retries = 0; // zero-copy O_DIRECT hit EFAULT (e.g. VM_PFNMAP/DMA-BUF) and retried via aligned bounce
+    std::uint64_t bounce_reads          = 0; // completed via O_DIRECT into aligned host scratch + memcpy
+    std::uint64_t buffered_fallbacks    = 0; // fell back to buffered read_range() (no direct_fd_, or O_DIRECT bounce failed)
+    int last_direct_errno               = 0; // last non-EINTR errno from zero-copy O_DIRECT pread
+    int last_bounce_errno               = 0; // last non-EINTR errno from aligned bounce O_DIRECT pread
+};
+
 class SafetensorsFile {
 public:
     // Opens the file and parses its header. Throws std::runtime_error on I/O or format errors.
@@ -101,9 +111,15 @@ public:
     // Switches the underlying fd from sequential readahead to random access (POSIX_FADV_RANDOM)
     // and optionally opens an O_DIRECT fd for page-cache-bypassing random bulk reads.
     void configure_random_access(bool try_odirect = true) noexcept;
-    // Reads `bytes` bytes at `offset` using aligned O_DIRECT pread when enabled (transparently
-    // falling back to read_range() if O_DIRECT is unavailable or unsupported on the filesystem).
+    // Reads `bytes` bytes at `offset` using O_DIRECT pread when enabled: tries zero-copy O_DIRECT
+    // into 4 KiB-aligned dst first, retries through a page-aligned host bounce buffer on unaligned
+    // ranges/dst, EOF tails, or direct-read failures such as EFAULT on VM_PFNMAP/VM_IO GPU/DMA-BUF
+    // slabs, and falls back to buffered read_range() only if O_DIRECT is unavailable or the
+    // aligned host-scratch O_DIRECT read itself fails.
     void read_range_direct(std::uint64_t offset, std::uint64_t bytes, void* dst) const;
+    [[nodiscard]] bool has_direct_fd() const noexcept { return direct_fd_ >= 0; }
+    [[nodiscard]] DirectIoStats direct_io_stats() const noexcept;
+    void reset_direct_io_stats() const noexcept;
     void read(const SafetensorsTensor& tensor, void* dst) const;
     [[nodiscard]] std::vector<std::byte> read(std::string_view name) const;
 
@@ -127,6 +143,12 @@ private:
     std::map<std::string, std::string> metadata_;
     std::vector<SafetensorsTensor> tensors_;
     std::unordered_map<std::string, std::size_t, NameHash, std::equal_to<>> index_;
+    mutable std::atomic<std::uint64_t> direct_reads_{0};
+    mutable std::atomic<std::uint64_t> direct_efault_retries_{0};
+    mutable std::atomic<std::uint64_t> bounce_reads_{0};
+    mutable std::atomic<std::uint64_t> buffered_fallbacks_{0};
+    mutable std::atomic<int> direct_last_errno_{0};
+    mutable std::atomic<int> bounce_last_errno_{0};
 };
 
 // A tensor together with the file holding it.

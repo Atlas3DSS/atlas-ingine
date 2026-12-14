@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Inkling-2-Mini + Official VerifiedLedger + Multimodal Headless WebGL2 Self-Improvement Loop.
 
-Honest scientific protocol for Switchboard #848:
+Protocol for the WebGL2 self-repair showcase:
   - Attempt 0 (Stock One-Shot): Bare prompt to Inkling-2-Mini via atlas-ingine ingine-serve,
     NO VerifiedLedger context, NO verifier feedback, NO visual critique.
   - Iterations 1..K (Verified Ledger + Multimodal Visual/Runtime Self-Repair):
-    * Uses official ~/dev_genius/engines/atlas-ingine/ledger/verified_ledger.py
+    * Uses ledger/verified_ledger.py
     * Feeds verbatim host verifier telemetry (WebGL2 shader/program logs, gl.getError(),
       instancing/blend/sort counters, pixel coverage/entropy, live Playwright playtest state)
     * Feeds Inkling-2-Mini its OWN rendered screenshot via ingine-serve's native vision tower!
@@ -34,7 +34,7 @@ from typing import Any, Optional
 if "/usr/lib/python3/dist-packages" not in sys.path:
     sys.path.append("/usr/lib/python3/dist-packages")
 
-ATLAS_INGINE_ROOT = Path(os.path.expanduser("~/dev_genius/engines/atlas-ingine"))
+ATLAS_INGINE_ROOT = Path(__file__).resolve().parents[4]
 if str(ATLAS_INGINE_ROOT) not in sys.path:
     sys.path.insert(0, str(ATLAS_INGINE_ROOT))
 
@@ -649,7 +649,7 @@ def main() -> int:
     ap.add_argument("--remote-port", type=int, default=18601)
     ap.add_argument("--local-port", type=int, default=18601)
     ap.add_argument("--model", default="inkling-2-mini")
-    ap.add_argument("--out-root", default=os.path.expanduser("~/dev_genius/experiments/kernals/results/loktar_showcase_848"))
+    ap.add_argument("--out-root", default="./results/webgl_self_repair_showcase")
     ap.add_argument("--max-iters", type=int, default=5)
     args = ap.parse_args()
 

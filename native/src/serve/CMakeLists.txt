@@ -4,9 +4,11 @@ add_library(ingine_serve STATIC
   auto_scale_router.cpp
   chat_server.cpp
   cli.cpp
+  dropin_pack.cpp
   http_transport.cpp
   openai.cpp
   tandem_array.cpp
+  verified_ledger_bridge.cpp
 )
 ingine_internal_includes(ingine_serve)
 target_link_libraries(ingine_serve

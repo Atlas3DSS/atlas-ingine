@@ -2,8 +2,8 @@
 
 | id | path | sha256 (first 12) | attestation | what |
 |---|---|---|---|---|
-| S1 | \<engines\>/shifter-poc/results_pro6000_sm120a.json | 3afe09a28461 | att-f2127b45 | RTX PRO 6000 sm_120a kernel benchmark rows |
-| S2 | \<engines\>/shifter-poc/results_rtx3090_sm86.json | 0f2d659d5fe0 | att-578fedc5 | RTX 3090 sm_86 rows, fallback route |
+| S1 | \<engines\>/shifter-poc/results_pro6000_sm120a.json | 3afe09a28461 | [receipt-id] | RTX PRO 6000 sm_120a kernel benchmark rows |
+| S2 | \<engines\>/shifter-poc/results_rtx3090_sm86.json | 0f2d659d5fe0 | [receipt-id] | RTX 3090 sm_86 rows, fallback route |
 | S3 | \<engines\>/shifter-poc/e0m3_patch_verify.log | e878ceed2f63 | none | patch script output from a re-run |
 | S4 | \<engines\>/shifter-poc/build/shifter-quant/e0m3-original.so | 788df302de8e | none | E0M3 library before the patch |
 | S5 | \<engines\>/shifter-poc/install/lib/libshifter_quant_e0m3.so | d42698656b95 | none | installed patched E0M3 library |
@@ -1149,7 +1149,7 @@
 | M1131 | TFLOPS ratio shifter_shi4_a4_3p / atlas_bf16_tc · RTX PRO 6000 · qwen4exp_gdn · M=64 | 0.7202 | ratio | derived | KERNEL MICROBENCHMARK | ONE RUN; synthetic seeded Gaussian weights; shapes only from model; TFLOPS = 2*M*N*K / median time; timed iteration count not recorded in file | S1 /results/289/tflops / /results/294/tflops | VERIFIED |
 | M1132 | TFLOPS ratio shifter_shi4_a4_3p / atlas_bf16_tc · RTX PRO 6000 · qwen4exp_gdn · M=256 | 0.8942 | ratio | derived | KERNEL MICROBENCHMARK | ONE RUN; synthetic seeded Gaussian weights; shapes only from model; TFLOPS = 2*M*N*K / median time; timed iteration count not recorded in file | S1 /results/300/tflops / /results/305/tflops | VERIFIED |
 | M1133 | TFLOPS ratio shifter_shi4_a4_3p / atlas_bf16_tc · RTX PRO 6000 · qwen4exp_gdn · M=1024 | 0.7088 | ratio | derived | KERNEL MICROBENCHMARK | ONE RUN; synthetic seeded Gaussian weights; shapes only from model; TFLOPS = 2*M*N*K / median time; timed iteration count not recorded in file | S1 /results/311/tflops / /results/316/tflops | VERIFIED |
-| M1134 | whole-model accuracy |  |  | measured | PENDING #984 | no whole-model run in S1 or S2 |  | PENDING |
+| M1134 | whole-model accuracy |  |  | measured | PENDING (follow-up) | no whole-model run in S1 or S2 |  | PENDING |
 
 ## Brief against source
 
@@ -1174,7 +1174,7 @@
 
 | item | work item | why |
 |---|---|---|
-| whole-model accuracy | #984 | kernel rows only; no whole-model run |
+| whole-model accuracy | follow-up | kernel rows only; no whole-model run |
 
 ## Charts
 

@@ -52,6 +52,7 @@ std::size_t backup_bytes_for(const VisitPlan& plan) {
 }
 
 void validate_loop_passes_options(const RuntimeOptions& options, bool ablation_active = false) {
+  options.ngram_draft.validate();
   if (options.loop_passes < 1 || options.loop_passes > MAX_PASSES) {
     throw std::invalid_argument("loop_passes must be in 1.." + std::to_string(MAX_PASSES));
   }
@@ -272,8 +273,28 @@ void Runtime::init() {
 
   buffers_.emplace(1, make_buffers(1, options.loop_passes, options.loopcd_mode));
   history_[1] = false;
-  if (options.spec) {
-    for (int w : kVerifyWidths) {
+  const bool need_verify_widths =
+      options.spec || (options.ngram_draft.enabled() && options.kv_cache_mode != KvCacheMode::LastFull &&
+                       !options.enable_paged_experts);
+  if (need_verify_widths) {
+    std::vector<int> widths_to_build;
+    if (options.spec) {
+      widths_to_build.assign(kVerifyWidths.begin(), kVerifyWidths.end());
+    }
+    if (options.ngram_draft.enabled()) {
+      // Exact widths {2..min(5, gamma+1)} avoid jumping from W=5 (k=4) to M=8 on every verify round.
+      const int max_ng_w = std::min(kMaxWidth, options.ngram_draft.gamma + 1);
+      for (int w = 2; w <= std::min(5, max_ng_w); ++w) {
+        if (std::find(widths_to_build.begin(), widths_to_build.end(), w) == widths_to_build.end()) {
+          widths_to_build.push_back(w);
+        }
+      }
+      if (max_ng_w > 5 && std::find(widths_to_build.begin(), widths_to_build.end(), kMaxWidth) == widths_to_build.end()) {
+        widths_to_build.push_back(kMaxWidth);
+      }
+      std::sort(widths_to_build.begin(), widths_to_build.end());
+    }
+    for (int w : widths_to_build) {
       buffers_.emplace(w, make_buffers(w, options.loop_passes, options.loopcd_mode));
       history_[w] = true;
       verify_widths_.push_back(w);

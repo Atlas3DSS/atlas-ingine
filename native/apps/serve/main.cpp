@@ -4,6 +4,7 @@
 #include "engine/fake_generator.h"
 #include "engine/log.h"
 #include "image/image.h"
+#include "ingine/batch_spec_plan.h"
 #include "ingine/generator.h"
 #include "ingine/model_backend.h"
 #include "ingine/persona.h"
@@ -24,7 +25,12 @@
 #include <cuda_runtime.h>
 #endif
 
+#ifdef _WIN32
+#include <windows.h>
+#include <atomic>
+#else
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -42,12 +48,26 @@
 
 namespace {
 
+#ifdef _WIN32
+std::atomic<HANDLE> g_stop_event{nullptr};
+
+void handle_signal(int) {
+  HANDLE ev = g_stop_event.load(std::memory_order_acquire);
+  if (ev) ::SetEvent(ev);
+}
+
+BOOL WINAPI handle_console_ctrl(DWORD) {
+  handle_signal(0);
+  return TRUE;
+}
+#else
 int g_stop_pipe[2] = {-1, -1};
 
 void handle_signal(int) {
   const char c = 's';
   (void)!::write(g_stop_pipe[1], &c, 1);
 }
+#endif
 
 // tokenizer_config.json "model_max_length" (the Python server's fallback context limit), else 1 << 20.
 int tokenizer_max_length(const std::filesystem::path& model_dir) {
@@ -111,7 +131,12 @@ int main(int argc, char** argv) {
   std::string attn_requant = "off";
   std::string persona_spec, refusal_map, prompt_renderer = "ingine_chat_format_v1", cache_namespace_header;
   std::string warm_start_prompt, warm_start_file, warm_start_namespace;
+  std::string verified_ledger_path, verified_ledger_mode = "auto";
+  std::string pack_path, pack_allowed_root;
   std::string platos_key, platos_key_metadata;
+  std::string qsa_sidecar, qsa_widen_schedule;
+  int qsa_top_k = ingine::kQsaDefaultTopKTokens, qsa_block_size = 0;
+  int qsa_sink_tokens = ingine::kQsaDefaultSinkTokens, qsa_local_tokens = ingine::kQsaDefaultLocalTokens;
   std::string mode = "single", devices_csv, pp_vram_caps_csv, deep_model_dir, deep_devices_csv, tandem_policy = "auto";
   std::string deep_tokenizer, deep_pins_json, deep_pin_key = "primary";
   int split_layer = 0, deep_split_layer = 0, deep_max_ctx = 8192, deep_prefill_chunk = 0, deep_lru_min_slots = 0;
@@ -121,7 +146,8 @@ int main(int argc, char** argv) {
   int port = 8003, max_ctx = 65536, prefill_chunk = 3072, max_queue = 4, max_model_len = 0, park_mb = -1,
       park_host_mb = 0;
   int max_batch = 1, max_kv_tokens = 0, loop_passes = 3;
-  int offload_vram_mb = 0, offload_ram_mb = 12288, ple_cache_mb = 0, expert_swaps = 0;
+  int offload_vram_mb = 0, offload_ram_mb = 12288, ple_cache_mb = 0, engram_cache_mb = 0, expert_swaps = 0;
+  std::string ple_overlay, ngram_mode = "auto", ngram_policy = "auto";
   bool enable_paged_experts = false, no_paged_experts_precopy = false;
   int paged_experts_slots = 0, paged_experts_max_precopy = 1;
   double paged_experts_precopy_margin = 0.05;
@@ -146,7 +172,18 @@ int main(int argc, char** argv) {
   std::string auto_scale_dc_url, auto_scale_dc_model, auto_scale_dc_key_env;
   int auto_scale_connect_timeout_ms = 2500, auto_scale_read_timeout_ms = 60000;
   int auto_scale_desktop_ctx = 2048, auto_scale_home_ctx = 8192, auto_scale_dc_ctx = 32768;
+  std::string cli_loop_guard = "auto", cli_loop_action = "ban";
+  int cli_loop_max_period = 512;
+  bool cli_loop_strict_5gram = false, cli_loop_simhash = false;
+  std::string cli_ngram_draft = "auto", cli_verified_ledger = "auto", cli_ple_overlay_mode = "auto",
+              cli_kv_fork_mode = "auto";
   int image_max_tokens = 4096, max_images = 16, max_image_tokens = 32768;
+  int mtp_max_concurrency = ingine::model::kDefaultMtpMaxConcurrency;
+  std::string ngram_draft_mode = "off";
+  int ngram_draft_min_n = 3;
+  int ngram_draft_max_n = 5;
+  int ngram_draft_gamma = 4;
+  int ngram_draft_max_concurrency = 4;
   double spec_threshold = 0.8, fake_delay = 0.02, loopcd_omega = -1.0;
   // sampling defaults; negative: from generation_config.json
   double temperature = -1, top_p = -1;
@@ -168,7 +205,11 @@ int main(int argc, char** argv) {
   ap.option("--prompt-renderer", "",
             "canonical prompt renderer contract checked against persona model_binding.prompt_renderer",
             &prompt_renderer);
-  ap.option("--max-ctx", "", "positions held by the full-attention caches (dense VRAM cap; Arm3 elastic KV extends to 2M by default unless --strict-dense)", &max_ctx);
+  ap.option("--max-ctx", "",
+            "Tier-1 dense GPU full-KV window (tokens). Values < 2097152 (e.g. 65536) enable Arm3 Thermal KV up to "
+            "2097152 tokens unless --strict-dense; setting --max-ctx 2097152 preallocates all 2M positions in dense "
+            "VRAM with Thermal KV spill disabled",
+            &max_ctx);
   ap.flag("--strict-dense", "disable default Arm3 2M elastic KV and enforce dense-only --max-ctx", &strict_dense);
   ap.option("--vram-max-tokens", "",
             "Arm3 elastic KV: compact whenever active full-KV rows exceed this (default: derived from --max-ctx; "
@@ -179,16 +220,17 @@ int main(int argc, char** argv) {
             "least 256 below the window maximum)",
             &vram_target_tokens);
   ap.option("--nvme-spill-file", "",
-            "Arm3 elastic KV: scratch file for Tier-3 spill of cold Q4_0 pages (CRC32C-checked on read; off by "
-            "default; requires --ram-q4-cap-gib; one path per server process)",
+            "Arm3 elastic KV: per-request Tier-3 NVMe scratch file for cold Q4_0 pages (CRC32C-checked on read, "
+            "unlinked on request close; inspect /health elastic_kv for live and persisted counts; requires "
+            "--ram-q4-cap-gib and --max-ctx < 2097152)",
             &nvme_spill_file);
   ap.option("--ram-q4-cap-gib", "",
-            "Arm3 elastic KV: GiB of parked Q4_0 pages kept in host RAM before further pages go to "
-            "--nvme-spill-file (0 spills every page)",
+            "Arm3 elastic KV: GiB of parked Q4_0 pages (~116K parked tokens per GiB) kept in Tier-2 host RAM before "
+            "further pages spill to --nvme-spill-file (0 spills every page)",
             &ram_q4_cap_gib);
   ap.option("--elastic-q-tail", "",
-            "Arm3 elastic KV: trailing query-tail probe tokens for cold-page retrieval (default 24; 1..256; "
-            "also overrideable via INGINE_ELASTIC_Q_TAIL)",
+            "Arm3 elastic KV: explicit trailing query-tail probe tokens for cold-page retrieval (auto adapts from 24 "
+            "up to 256 across final user turn / paragraph break when unset; 1..256; also via INGINE_ELASTIC_Q_TAIL)",
             &elastic_q_tail);
   ap.flag("--elastic-v3-preset",
           "Arm3 elastic KV: enable the 10M 24/24 Phase-B v3 retrieval bundle (rehydrate-top-k=4, "
@@ -224,6 +266,16 @@ int main(int argc, char** argv) {
   ap.option("--backend", "{fast}", "decode step implementation", &backend, {"fast"});
   ap.flag("--dense-fp8", "FP8 E4M3 dense projections and head (row scales)", &dense_fp8);
   ap.flag("--spec", "speculative decoding (DSpark mtp.safetensors, or DFlash2 with --dflash2-dir)", &spec);
+  ap.option("--ngram-draft", "{off,auto,on,force_on,force_off}",
+            "model-agnostic lossless suffix n-gram drafter & policy: off (default, 0-ULP bypass), auto (EWMA accept cooloff), on/force_on (forced), force_off",
+            &ngram_draft_mode, {"off", "auto", "on", "force_on", "force_off"});
+  ap.option("--ngram-draft-min-n", "", "minimum suffix n-gram match order (default 3; 1..8)", &ngram_draft_min_n);
+  ap.option("--ngram-draft-max-n", "", "maximum suffix n-gram match order (default 5; 1..8)", &ngram_draft_max_n);
+  ap.option("--ngram-draft-gamma", "", "maximum speculative draft tokens per round (default 4; 1..8)",
+            &ngram_draft_gamma);
+  ap.option("--ngram-draft-max-concurrency", "",
+            "auto-mode active concurrency ceiling for n-gram drafting (default 4; >= 1)",
+            &ngram_draft_max_concurrency);
   ap.option("--dflash2-dir", "", "native Apache-2.0 DFlash2DraftModel directory (config.json + model.safetensors; implies --spec)",
             &dflash2_dir);
   ap.option("--draft-thermal-budget", "",
@@ -257,8 +309,21 @@ int main(int argc, char** argv) {
             &offload_vram_mb);
   ap.option("--offload-ram-mb", "", "pinned host RAM cap in MiB for WARM experts (default 12288)", &offload_ram_mb);
   ap.option("--ple-cache-mb", "",
-            "qwen4exp: host RAM cap in MiB for decoded-F32 PLE row cache (0 = default 524,288 rows / ~320 MiB)",
+            "qwen4exp / deepseek_v4: host RAM cap in MiB for decoded-F32 PLE/Engram row cache "
+            "(0 = default 524,288 rows / ~320 MiB at head_dim=160; alias: --engram-cache-mb)",
             &ple_cache_mb);
+  ap.option("--engram-cache-mb", "",
+            "qwen4exp / deepseek_v4: alias for --ple-cache-mb (host RAM cap in MiB for decoded-F32 Engram/PLE row cache)",
+            &engram_cache_mb);
+  ap.option("--ple-overlay", "",
+            "qwen4exp / deepseek_v4: optional startup Room-B PLOVL01 n-gram overlay file (.pleovl binary or .json; read-only base weights)",
+            &ple_overlay);
+  ap.option("--ngram-mode", "{auto,native,draft,ledger,hybrid,off}",
+            "n-gram acceleration/memory backend mode (default: auto; fails loud with exit 2 if unsupported)",
+            &ngram_mode, {"auto", "native", "draft", "ledger", "hybrid", "off"});
+  ap.option("--ngram-policy", "{auto,force_on,force_off,on,off}",
+            "tri-state n-gram policy override (default: auto; force_on fails loud with exit 2 if unsupported)",
+            &ngram_policy, {"auto", "force_on", "force_off", "on", "off"});
   ap.option("--offload-mode", "{auto,dma-lru,uva}", "tiered offload transport mode", &offload_mode,
             {"auto", "dma-lru", "uva"});
   ap.option("--expert-ranking", "", "optional JSON with per-layer [24][128] homology/frequency scores", &expert_ranking);
@@ -295,6 +360,9 @@ int main(int argc, char** argv) {
             &expert_warm_domain, {"cm", "prose", "all", "orth_cm", "orth_prose"});
   ap.option("--spec-threshold", "", "verify the leading drafts whose draft probability exceeds this (0 = always all 7)",
             &spec_threshold);
+  ap.option("--mtp-max-concurrency", "N",
+            "auto-disable batched speculative/MTP decoding when active concurrency exceeds N (default 3; 0 = always on)",
+            &mtp_max_concurrency);
   ap.option("--park-mb", "",
             "device memory (MiB) for conversations displaced by another one, released when memory runs short, "
             "0 = off (default: min(3072, free memory after start-up - 4096))",
@@ -317,12 +385,42 @@ int main(int argc, char** argv) {
             "prefix-cache namespace for startup warm-start (required when combining warm-start with --cache-namespace-header)",
             &warm_start_namespace);
   ap.exclusive({"--warm-start-prompt", "--warm-start-file"}, false);
+  ap.option("--verified-ledger", "",
+            "optional Verified Ledger file (.json snapshot or live SQLite CAS .sqlite/.db) for external recall bridge",
+            &verified_ledger_path);
+  ap.option("--verified-ledger-mode", "{auto,on,off,force_on,force_off}",
+            "default X-Ingine-Recall & Verified-Ledger policy mode: auto (default), on/force_on (require loaded ledger), or off/force_off (0-diff bypass)",
+            &verified_ledger_mode, {"auto", "on", "off", "force_on", "force_off"});
+  ap.option("--pack", "",
+            "zero-chrome drop-in repo/docs directory or portable .ong pack auto-indexed into L1 n-gram ring -> L2 Verified Ledger -> L3 optional PLOVL01 overlay",
+            &pack_path);
+  ap.option("--pack-allowed-root", "",
+            "optional allowed root directory constraining HTTP POST /v1/pack path loads (always forbids /etc,/proc,/sys,/dev)",
+            &pack_allowed_root);
   ap.option("--platos-key", "",
             "optional Plato's Key .safetensors projection for POST /v1/embeddings (enabled per-request via platos_key=true)",
             &platos_key);
   ap.option("--platos-key-metadata", "",
             "optional sidecar JSON metadata file validated against --platos-key tensor dimensions",
             &platos_key_metadata);
+  ap.option("--qsa-sidecar", "",
+            "optional model-agnostic FP32 QSA indexer .safetensors sidecar for fused sparse-page decode (leaves base weights untouched)",
+            &qsa_sidecar);
+  ap.option("--qsa-top-k", "",
+            "QSA sparse-page decode token budget K (sink + local + top-K foveal blocks; default 2048; 0 = dense)",
+            &qsa_top_k);
+  ap.option("--qsa-block-size", "",
+            "QSA key-block compression ratio B (default 0 = read from sidecar metadata or 4)",
+            &qsa_block_size);
+  ap.option("--qsa-sink", "",
+            "QSA pinned initial sink token count (default 16 for external sidecars, 0 for native Qwen4; >= 0)",
+            &qsa_sink_tokens);
+  ap.option("--qsa-local", "",
+            "QSA pinned recent local window token count (default 64 for external sidecars, 0 for native Qwen4 pure top-K + tail; >= 0)",
+            &qsa_local_tokens);
+  ap.option("--qsa-widen-schedule", "",
+            "optional Verified-Ledger widen-on-fail budget ladder for verifiable queries (e.g. 128,512,2048,dense; 0 overhead on unverifiable chat)",
+            &qsa_widen_schedule);
   ap.flag("--no-vision", "text only: do not load the vision tower (saves 0.6 GB) and reject requests with images",
           &no_vision);
   ap.flag("--no-audio", "do not load the audio tower (saves 583 MiB on EmbeddingGemma 2) and reject audio inputs",
@@ -380,7 +478,8 @@ int main(int argc, char** argv) {
   ap.option("--deep-max-ctx", "", "context limit for --mode tandem-array deep model (default 8192)", &deep_max_ctx);
   ap.option("--deep-tokenizer", "", "optional tokenizer.json override for deep/GGUF-only model dir", &deep_tokenizer);
   ap.option("--deep-host-ram-gb", "",
-            "host RAM budget in GiB for 3-tier cold experts (0 = auto MemAvailable minus 32 GiB safety reserve)",
+            "host RAM budget in GiB for 3-tier cold experts (0 = auto MemAvailable minus 32 GiB safety reserve; "
+            "400 GB DeepSeek-V4.1 NVFP4 checkpoints use ~287 GiB host RSS + ~141 GiB VRAM at full host residency)",
             &deep_host_ram_gb);
   ap.option("--deep-vram-gb", "", "VRAM budget in GiB for 3-tier dense + LRU expert pool (0 = auto free VRAM)",
             &deep_vram_gb);
@@ -390,11 +489,14 @@ int main(int argc, char** argv) {
             &deep_lru_min_slots);
   ap.option("--deep-prefill-chunk", "", "prefill chunk size for deep backend (0 = backend default 256)",
             &deep_prefill_chunk);
-  ap.option("--deep-pins-json", "", "JSON pin manifest for SHA-256 verified DeepSeek/GLM-5 3-tier GGUF pack loading",
+  ap.option("--deep-pins-json", "",
+            "JSON pin manifest for SHA-256 verified DeepSeek/GLM-5 3-tier Safetensors/GGUF pack loading "
+            "(required unless --deep-allow-unverified is passed)",
             &deep_pins_json);
   ap.option("--deep-pin-key", "", "checkpoint key inside --deep-pins-json (default: primary)", &deep_pin_key);
   ap.flag("--deep-allow-unverified",
-          "allow loading unpinned DeepSeek/GLM-5 3-tier GGUF pack without SHA-256 verification (cache reuse stays disabled)",
+          "allow loading unpinned DeepSeek/GLM-5 3-tier Safetensors/GGUF pack without SHA-256 verification "
+          "(skips shard hashing; cache reuse stays disabled)",
           &deep_allow_unverified);
   ap.option("--tandem-policy", "{auto,prefix-handoff,fast-only,deep-only,verify-escalate}",
             "routing policy for --mode tandem-array (default: auto)", &tandem_policy,
@@ -459,7 +561,70 @@ int main(int argc, char** argv) {
             &auto_scale_home_ctx);
   ap.option("--auto-scale-dc-ctx", "", "prompt token threshold to escalate to dc (default 32768)",
             &auto_scale_dc_ctx);
+  ap.option("--loop-guard", "{auto,on,off,force_on,force_off}",
+            "exact deterministic loop detector policy (default: auto; off guarantees 0-diff bypass)",
+            &cli_loop_guard, {"auto", "on", "off", "force_on", "force_off"});
+  ap.option("--loop-action", "{telemetry,ban,rollback,stop,escalate}",
+            "loop detector action on exact cycle (default: ban, escalating to rollback/stop on re-entry)",
+            &cli_loop_action, {"telemetry", "ban", "rollback", "stop", "escalate"});
+  ap.option("--loop-max-period", "", "maximum exact cycle period P in tokens (1..2048, default 512)",
+            &cli_loop_max_period);
+  ap.flag("--loop-strict-5gram", "enable optional #1165 strict 5-gram ring loop detector", &cli_loop_strict_5gram);
+  ap.flag("--loop-simhash", "enable opt-in Layer-3 latent SimHash telemetry (observability-only, never hard-stops)",
+          &cli_loop_simhash);
+  ap.option("--ple-overlay-mode", "{auto,on,off,force_on,force_off}",
+            "tri-state policy for Room-B PLE n-gram overlay (default: auto; force_on fails loud if unsupported)",
+            &cli_ple_overlay_mode, {"auto", "on", "off", "force_on", "force_off"});
+  ap.option("--kv-fork-mode", "{auto,on,off,force_on,force_off}",
+            "tri-state policy for KV prefix rollback/fork (default: auto; force_on fails loud if unsupported)",
+            &cli_kv_fork_mode, {"auto", "on", "off", "force_on", "force_off"});
+  ap.epilogue(
+      "per-backend flag support (model family auto-detected from --model-dir):\n"
+      "  inkling2 (Inkling-2-Mini):\n"
+      "    supported:   --dense-fp8 --kv-fp8 --kv-q4 --kv-paged --kv-cache-mode {per_pass,last_full}\n"
+      "                 --spec --dflash2-dir --max-batch --offload-vram-mb --atlas-6g --enable-paged-experts\n"
+      "                 --loop-passes 1..8 --loopcd --park-mb --park-host-mb --ablation --persona-spec\n"
+      "                 --platos-key --no-vision (elastic KV on up to 2M unless --strict-dense)\n"
+      "  qwen38-dense (Qwen3.8-27B NVFP4 / BF16):\n"
+      "    supported:   --max-ctx (up to 262144 dense BF16; up to 5242880 Thermal Q4 via --kv-q4 or\n"
+      "                 --vram-max-tokens/--vram-target-tokens/--ram-q4-cap-gib unless --strict-dense)\n"
+      "                 --dense-fp8 (auto-enabled on NVFP4; rejected on BF16) --prefill-chunk\n"
+      "                 --max-batch 1..32 --park-mb --park-host-mb --no-prefix-cache --platos-key\n"
+      "    unsupported: --spec --dflash2-dir --kv-fp8 --kv-paged (without --kv-vram-mb) --nvme-spill-file\n"
+      "                 --kv-cache-mode last_full --offload-vram-mb --atlas-6g --max-kv-tokens\n"
+      "                 --loop-passes --loopcd --loop-bf16 --attn-requant --expert-swaps\n"
+      "                 --enable-paged-experts --ablation --persona-spec --refusal-map\n"
+      "    example:     ingine-serve --engine --model-dir /path/to/Qwen3.8-27B-NVFP4 \\\n"
+      "                   --max-ctx 65536 --dense-fp8 --park-mb 0\n"
+      "  deepseek-v41-cuda (DeepSeek-V4.1-Flash Safetensors / GGUF):\n"
+      "    required:    --deep-pins-json <manifest> OR explicit --deep-allow-unverified (fails fast if neither)\n"
+      "    supported:   --max-ctx (default 8192; Thermal KV up to 1048576 unless --strict-dense)\n"
+      "                 --prefill-chunk --max-batch 1..16 --deep-host-ram-gb --deep-vram-gb\n"
+      "                 --deep-kv-reserve-gb --deep-lru-min-slots --deep-tokenizer --kv-q4\n"
+      "                 --vram-max-tokens --vram-target-tokens --ram-q4-cap-gib --nvme-spill-file\n"
+      "    unsupported: --spec --dflash2-dir --kv-cache-mode last_full --loop-passes --loopcd\n"
+      "                 --ablation --persona-spec\n"
+      "    host RAM:    400 GB NVFP4 checkpoints use ~287 GiB host RSS + ~141 GiB VRAM at full host\n"
+      "                 residency (exceeds 256 GiB RAM hosts; set --deep-host-ram-gb to bound RSS).\n"
+      "  glm5-cuda (GLM-5.3-Flash Safetensors / GGUF):\n"
+      "    required:    --deep-pins-json <manifest> OR explicit --deep-allow-unverified (fails fast if neither)\n"
+      "    supported:   --max-ctx (default 8192) --max-batch 1..32 --kv-fp8 --kv-q4 --strict-dense\n"
+      "                 --park-mb --park-host-mb --deep-host-ram-gb --deep-vram-gb --deep-kv-reserve-gb\n"
+      "    unsupported: --spec --nvme-spill-file --ablation --persona-spec\n"
+      "  qwen4exp (Qwen3.8-Flash-Next 177B):\n"
+      "    supported:   --max-ctx (default 8192) --prefill-chunk --ple-cache-mb --devices --split-layer\n"
+      "                 --no-p2p --pp-vram-cap-mb\n"
+      "    unsupported: --spec --max-batch > 1 --kv-cache-mode last_full --loopcd --platos-key\n"
+      "                 --ablation --persona-spec\n");
   ap.parse(argc, argv);
+  if (cli_loop_max_period < 1 || cli_loop_max_period > 2048) {
+    std::cerr << "ingine-serve: error: --loop-max-period must be in [1, 2048]\n";
+    return 2;
+  }
+  if (mtp_max_concurrency < 0) {
+    std::fprintf(stderr, "ingine-serve: error: --mtp-max-concurrency must be >= 0\n");
+    return 2;
+  }
   if (!dflash2_dir.empty()) spec = true;
   if (!dflash2_dir.empty() && max_batch > 1) {
     std::cerr << "ingine-serve: error: --dflash2-dir currently requires --max-batch 1 (batched speculation uses DSpark BatchDrafter)\n";
@@ -476,6 +641,21 @@ int main(int argc, char** argv) {
   }
   const auto parsed_loopcd_mode = ingine::model::parse_loopcd_mode(loopcd_mode);
   const auto parsed_attn_requant = ingine::model::parse_attn_requant_mode(attn_requant);
+  ingine::model::NgramDraftConfig ngram_draft_cfg;
+  try {
+    const std::string nd_raw = (!pack_path.empty() && !ap.given("--ngram-draft")) ? std::string("auto") : ngram_draft_mode;
+    const std::string nd_norm =
+        (nd_raw == "force_on") ? "on" : ((nd_raw == "force_off") ? "off" : nd_raw);
+    ngram_draft_cfg.policy = ingine::model::parse_ngram_draft_policy(nd_norm);
+    ngram_draft_cfg.min_n = ngram_draft_min_n;
+    ngram_draft_cfg.max_n = ngram_draft_max_n;
+    ngram_draft_cfg.gamma = ngram_draft_gamma;
+    ngram_draft_cfg.max_concurrency = ngram_draft_max_concurrency;
+    ngram_draft_cfg.validate();
+  } catch (const std::invalid_argument& e) {
+    std::cerr << "ingine-serve: error: " << e.what() << "\n";
+    return 2;
+  }
   if (expert_swaps < 0) {
     std::cerr << "ingine-serve: error: --expert-swaps must be >= 0\n";
     return 2;
@@ -619,9 +799,41 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (ple_cache_mb < 0) {
-    std::cerr << "ingine-serve: error: --ple-cache-mb must be >= 0\n";
+  if (ple_cache_mb < 0 || engram_cache_mb < 0) {
+    std::cerr << "ingine-serve: error: --ple-cache-mb / --engram-cache-mb must be >= 0\n";
     return 2;
+  }
+  if (ap.given("--ple-cache-mb") && ap.given("--engram-cache-mb") && ple_cache_mb != engram_cache_mb) {
+    std::cerr << "ingine-serve: error: --ple-cache-mb (" << ple_cache_mb << ") and --engram-cache-mb ("
+              << engram_cache_mb << ") conflict\n";
+    return 2;
+  }
+  const bool ple_cache_given = ap.given("--ple-cache-mb") || ap.given("--engram-cache-mb");
+  const int effective_ple_cache_mb = ap.given("--engram-cache-mb") ? engram_cache_mb : ple_cache_mb;
+  ingine::ngram::PolicyMode parsed_ngram_policy = ingine::ngram::PolicyMode::Auto;
+  std::optional<ingine::ngram::NGramBackendKind> parsed_ngram_kind;
+  try {
+    parsed_ngram_policy = ingine::ngram::parse_policy_mode(ngram_policy);
+    parsed_ngram_kind = ingine::ngram::parse_ngram_mode_option(ngram_mode);
+  } catch (const std::invalid_argument& e) {
+    std::cerr << "ingine-serve: error: " << e.what() << "\n";
+    return 2;
+  }
+  if (qsa_top_k < 0 || qsa_block_size < 0 || qsa_sink_tokens < 0 || qsa_local_tokens < 0) {
+    std::cerr << "ingine-serve: error: --qsa-top-k, --qsa-block-size, --qsa-sink, and --qsa-local must be >= 0\n";
+    return 2;
+  }
+  if (ap.given("--qsa-widen-schedule")) {
+    if (qsa_widen_schedule.empty()) {
+      std::cerr << "ingine-serve: error: --qsa-widen-schedule cannot be empty (e.g. 128,512,2048,dense)\n";
+      return 2;
+    }
+    try {
+      (void)ingine::QsaWidenSchedule::parse(qsa_widen_schedule);
+    } catch (const std::invalid_argument& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    }
   }
   if (!std::isfinite(deep_host_ram_gb) || deep_host_ram_gb < 0.0 ||
       !std::isfinite(deep_vram_gb) || deep_vram_gb < 0.0 ||
@@ -657,7 +869,9 @@ int main(int argc, char** argv) {
     std::cerr << "ingine-serve: error: unknown level: '" << log_level << "'\n";
     return 2;
   }
+#ifndef _WIN32
   std::signal(SIGPIPE, SIG_IGN);
+#endif
 
   try {
     const ingine::persona::RefusalMap rmap = refusal_map.empty() ? ingine::persona::RefusalMap::default_map()
@@ -715,8 +929,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || offload_vram_mb != 0 || enable_paged_experts) {
         throw std::invalid_argument("embedding_gemma2 has no MoE experts and does not support MoE offload/paged-experts options");
       }
-      if (spec) {
-        throw std::invalid_argument("embedding_gemma2 is an encoder-only model and does not support --spec");
+      if (spec || ngram_draft_cfg.enabled()) {
+        throw std::invalid_argument(
+            "embedding_gemma2 is an encoder-only model and does not support --spec / --ngram-draft");
       }
       if (kv_fp8 || kv_q4 || kv_paged || kv_vram_mb != 0) {
         throw std::invalid_argument("embedding_gemma2 is stateless (zero KV cache) and does not support KV cache flags");
@@ -767,8 +982,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || enable_paged_experts) {
         throw std::invalid_argument("deepseek-v41 does not support --expert-swaps/--enable-paged-experts");
       }
-      if (spec) {
-        throw std::invalid_argument("deepseek-v41 Phase 2 host/serve bridge does not support --spec");
+      if (spec && !ngram_draft_cfg.enabled()) {
+        throw std::invalid_argument(
+            "deepseek-v41 does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
       }
       if (max_batch > 16) {
         throw std::invalid_argument("deepseek-v41 supports --max-batch 1..16");
@@ -799,8 +1015,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || enable_paged_experts) {
         throw std::invalid_argument("glm5-flash does not support --expert-swaps/--enable-paged-experts");
       }
-      if (spec) {
-        throw std::invalid_argument("glm5-flash Phase 2 host/serve bridge does not support --spec");
+      if (spec && !ngram_draft_cfg.enabled()) {
+        throw std::invalid_argument(
+            "glm5-flash does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
       }
       if (max_batch < 1 || max_batch > 32) {
         throw std::invalid_argument("glm5-flash requires --max-batch in [1, 32]");
@@ -827,8 +1044,35 @@ int main(int argc, char** argv) {
       no_vision = true;
       no_audio = true;
     }
-    if (!is_qwen4exp && ap.given("--ple-cache-mb")) {
-      throw std::invalid_argument("--ple-cache-mb is only supported for qwen4exp");
+    const bool supports_native_ngram_family = (is_qwen4exp || is_deepseek);
+    if (!supports_native_ngram_family && ple_cache_given) {
+      std::cerr << "ingine-serve: error: --ple-cache-mb / --engram-cache-mb is only supported for qwen4exp and deepseek_v4\n";
+      return 2;
+    }
+    if (ap.given("--ple-overlay")) {
+      if (!supports_native_ngram_family) {
+        std::cerr << "ingine-serve: error: --ple-overlay is only supported for qwen4exp and deepseek_v4\n";
+        return 2;
+      }
+      if (fake) {
+        std::cerr << "ingine-serve: error: --ple-overlay cannot be combined with --fake\n";
+        return 2;
+      }
+    }
+    {
+      ingine::ngram::NGramCapabilities cli_ng_caps{};
+      cli_ng_caps.has_native_engram_table = !fake && supports_native_ngram_family;
+      cli_ng_caps.supports_plovl01_overlay = !fake && supports_native_ngram_family;
+      cli_ng_caps.supports_external_ngram_draft = false;
+      cli_ng_caps.supports_verified_ledger = true;
+      cli_ng_caps.supports_token_logprobs = true;
+      try {
+        (void)ingine::ngram::resolve_ngram_policy(parsed_ngram_policy, parsed_ngram_kind, cli_ng_caps,
+                                                  ap.given("--ple-overlay"));
+      } catch (const std::invalid_argument& e) {
+        std::cerr << "ingine-serve: error: " << e.what() << "\n";
+        return 2;
+      }
     }
     if (is_qwen4exp) {
       if (parsed_loopcd_mode != ingine::model::LoopCdMode::Off) {
@@ -843,8 +1087,9 @@ int main(int argc, char** argv) {
       if (expert_swaps != 0 || enable_paged_experts) {
         throw std::invalid_argument("qwen4exp manages MoE tiers automatically and does not use --expert-swaps/--enable-paged-experts");
       }
-      if (spec) {
-        throw std::invalid_argument("qwen4exp does not support --spec");
+      if (spec && !ngram_draft_cfg.enabled()) {
+        throw std::invalid_argument(
+            "qwen4exp does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
       }
       if (max_batch > 1) {
         throw std::invalid_argument("qwen4exp requires --max-batch 1");
@@ -890,7 +1135,10 @@ int main(int argc, char** argv) {
           throw std::invalid_argument("qwen38-dense does not support --kv-cache-mode " + kv_cache_mode +
                                       " (only per_pass is supported)");
         }
-        if (spec) throw std::invalid_argument("qwen38-dense does not support --spec");
+        if (spec && !ngram_draft_cfg.enabled()) {
+          throw std::invalid_argument(
+              "qwen38-dense does not support neural --spec without --ngram-draft (pass --ngram-draft auto|on)");
+        }
         if (max_batch < 1 || max_batch > 32) throw std::invalid_argument("qwen38-dense requires --max-batch in [1, 32]");
         if (kv_fp8 || (kv_paged && kv_vram_mb <= 0)) {
           throw std::invalid_argument("qwen38-dense does not support Inkling --kv-fp8/--kv-paged options");
@@ -929,7 +1177,8 @@ int main(int argc, char** argv) {
             ingine::engine::FakeGenerator::Responder{}, fake_delay, /*loop_passes=*/1,
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         qfake->set_model_family("qwen3_5");
-        qfake->set_supports_logit_masker(false);
+        qfake->set_supports_logit_masker(true);
+        qfake->set_ngram_draft_config(ngram_draft_cfg);
         qfake->set_supports_images(false);
         qfake->set_embedding_dim(5120);
         qfake->set_num_tap_layers(64);
@@ -945,6 +1194,7 @@ int main(int argc, char** argv) {
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         dfake->set_model_family("deepseek_v4");
         dfake->set_supports_logit_masker(false);
+        dfake->set_ngram_draft_config(ngram_draft_cfg);
         dfake->set_supports_images(false);
         dfake->set_supports_audio(false);
         generator = std::move(dfake);
@@ -959,6 +1209,7 @@ int main(int argc, char** argv) {
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         gfake->set_model_family("glm_flash");
         gfake->set_supports_logit_masker(false);
+        gfake->set_ngram_draft_config(ngram_draft_cfg);
         gfake->set_supports_images(false);
         gfake->set_supports_audio(false);
         if (fake_thermal) {
@@ -972,7 +1223,8 @@ int main(int argc, char** argv) {
             ingine::engine::FakeGenerator::Responder{}, fake_delay, eff_passes,
             ingine::model::KvCacheMode::PerPass, /*allow_last_full=*/false);
         q4fake->set_model_family("qwen4exp");
-        q4fake->set_supports_logit_masker(false);
+        q4fake->set_supports_logit_masker(true);
+        q4fake->set_ngram_draft_config(ngram_draft_cfg);
         q4fake->set_supports_images(false);
         q4fake->set_supports_audio(false);
         q4fake->set_embedding_dim(2560);
@@ -1045,6 +1297,7 @@ int main(int argc, char** argv) {
                                       ingine::model::kElasticKvDefaultMaxCtx);
         }
         ifake->set_loopcd_mode(parsed_loopcd_mode);
+        ifake->set_ngram_draft_config(ngram_draft_cfg);
         ifake->set_embedding_dim(2304);
         ifake->set_num_tap_layers(6 + loop_passes * 12 + 6);
         if (!platos_key.empty()) ifake->load_platos_key(platos_key, platos_key_metadata);
@@ -1082,11 +1335,16 @@ int main(int argc, char** argv) {
       if (ap.given("--draft-thermal-budget") && draft_thermal_budget < 0) {
         throw std::invalid_argument("--draft-thermal-budget must be >= 0");
       }
+      if (mtp_max_concurrency < 0) {
+        throw std::invalid_argument("--mtp-max-concurrency must be >= 0");
+      }
       options.spec = spec;
+      options.ngram_draft = ngram_draft_cfg;
       options.dflash2_dir = dflash2_dir;
       options.draft_thermal_budget = ap.given("--draft-thermal-budget") ? draft_thermal_budget : -1;
       options.draft_thermal_rope = ap.given("--draft-thermal-rope") ? draft_thermal_rope : std::string{};
       options.spec_threshold = float(spec_threshold);
+      options.mtp_max_concurrency = mtp_max_concurrency;
       options.park_mb = park_mb;
       options.park_host_mb = park_host_mb;
       options.prefix_cache = !no_prefix_cache;
@@ -1094,7 +1352,10 @@ int main(int argc, char** argv) {
       options.audio = !no_audio;
       options.offload_vram_mb = offload_vram_mb;
       options.offload_ram_mb = offload_ram_mb;
-      options.ple_cache_mb = ple_cache_mb;
+      options.ple_cache_mb = effective_ple_cache_mb;
+      options.ple_overlay_path = ple_overlay;
+      options.ngram_policy = parsed_ngram_policy;
+      options.ngram_kind = parsed_ngram_kind;
       options.offload_mode = offload_mode;
       options.expert_ranking = expert_ranking;
       options.dump_router_stats = dump_router_stats;
@@ -1118,6 +1379,15 @@ int main(int argc, char** argv) {
       options.refusal_map = refusal_map;
       options.platos_key = platos_key;
       options.platos_key_metadata = platos_key_metadata;
+      options.qsa_sidecar = qsa_sidecar;
+      options.qsa_top_k = qsa_top_k;
+      options.qsa_top_k_explicit = ap.given("--qsa-top-k");
+      options.qsa_block_size = qsa_block_size;
+      options.qsa_sink_tokens = qsa_sink_tokens;
+      options.qsa_local_tokens = qsa_local_tokens;
+      options.qsa_sink_explicit = ap.given("--qsa-sink");
+      options.qsa_local_explicit = ap.given("--qsa-local");
+      options.qsa_widen_schedule = qsa_widen_schedule;
       options.device_ids = primary_devices;
       options.split_layer = split_layer;
       options.disable_p2p = no_p2p;
@@ -1143,6 +1413,11 @@ int main(int argc, char** argv) {
 #elif defined(INGINE_WITH_PORTABLE)
       if (enable_paged_experts) {
         log.critical("--enable-paged-experts requires the CUDA Inkling engine (not supported in portable/CPU builds)");
+        return 2;
+      }
+      if (ap.given("--ple-overlay") || parsed_ngram_policy == ingine::ngram::PolicyMode::ForceOn ||
+          (parsed_ngram_kind.has_value() && *parsed_ngram_kind == ingine::ngram::NGramBackendKind::NativeEngram)) {
+        log.critical("native Engram/PLOVL01 overlay and force_on require a CUDA native Engram/PLE backend (not supported in portable/CPU builds)");
         return 2;
       }
       if (is_eg2) {
@@ -1208,6 +1483,55 @@ int main(int argc, char** argv) {
     server_options.cache_namespace_header = cache_namespace_header;
     server_options.warm_start_prompt = warm_start_prompt;
     server_options.warm_start_namespace = warm_start_namespace;
+    server_options.verified_ledger.ledger_path = verified_ledger_path;
+    const std::string vl_norm = (verified_ledger_mode == "force_on")
+                                    ? "on"
+                                    : ((verified_ledger_mode == "force_off") ? "off" : verified_ledger_mode);
+    server_options.verified_ledger.default_mode =
+        ingine::ledger::parse_recall_mode(vl_norm).value_or(ingine::ledger::RecallMode::Auto);
+    if (ap.given("--loop-guard")) {
+      server_options.cli_policy_defaults.loop_guard = ingine::model::parse_policy_mode(cli_loop_guard);
+    }
+    if (ap.given("--ngram-draft")) {
+      server_options.cli_policy_defaults.ngram_draft = ingine::model::parse_policy_mode(ngram_draft_mode);
+      server_options.cli_ngram_draft_explicit = true;
+    } else if (!spec && pack_path.empty()) {
+      // Default --ngram-draft is "off"; mirror it in CLI policy defaults unless neural --spec or --pack is active.
+      server_options.cli_policy_defaults.ngram_draft = ingine::model::PolicyMode::ForceOff;
+    }
+    server_options.pack_path = pack_path;
+    if (!pack_allowed_root.empty()) {
+      if (ingine::serve::has_path_traversal(pack_allowed_root)) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root must not contain '..' traversal\n";
+        return 2;
+      }
+      std::error_code ec;
+      const auto canon_root = std::filesystem::canonical(pack_allowed_root, ec);
+      if (ec || !std::filesystem::is_directory(canon_root, ec)) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root is not a readable directory: '"
+                  << pack_allowed_root << "'\n";
+        return 2;
+      }
+      if (ingine::serve::is_forbidden_http_pack_root(canon_root.string())) {
+        std::cerr << "ingine-serve: error: --pack-allowed-root cannot target forbidden system root: '"
+                  << canon_root.string() << "'\n";
+        return 2;
+      }
+      server_options.pack_options.allowed_roots.push_back(canon_root);
+    }
+    if (ap.given("--verified-ledger-mode")) {
+      server_options.cli_policy_defaults.verified_ledger = ingine::model::parse_policy_mode(verified_ledger_mode);
+    }
+    if (ap.given("--ple-overlay-mode")) {
+      server_options.cli_policy_defaults.ple_overlay = ingine::model::parse_policy_mode(cli_ple_overlay_mode);
+    }
+    if (ap.given("--kv-fork-mode")) {
+      server_options.cli_policy_defaults.kv_fork = ingine::model::parse_policy_mode(cli_kv_fork_mode);
+    }
+    server_options.cli_loop_guard_defaults.action = ingine::model::parse_loop_action(cli_loop_action);
+    server_options.cli_loop_guard_defaults.max_period = cli_loop_max_period;
+    server_options.cli_loop_guard_defaults.strict_5gram = cli_loop_strict_5gram;
+    server_options.cli_loop_guard_defaults.enable_latent_simhash = cli_loop_simhash;
     {
       auto read_env_key = [](const std::string& env_name) -> std::string {
         if (env_name.empty()) return {};
@@ -1313,17 +1637,58 @@ int main(int argc, char** argv) {
     if ((elastic_window_given || elastic_spill_given) && !generator->elastic_kv_enabled()) {
       throw std::invalid_argument(
           "--vram-max-tokens/--vram-target-tokens/--nvme-spill-file/--ram-q4-cap-gib need the Arm3 elastic KV "
-          "path, which this model or configuration does not enable");
+          "path, which this model or configuration does not enable (note: --max-ctx sizes the Tier-1 dense GPU "
+          "window; pass --max-ctx < " +
+          std::to_string(ingine::model::kElasticKvDefaultMaxCtx) +
+          ", e.g. --max-ctx 65536, without --strict-dense to enable Thermal KV spill up to " +
+          std::to_string(ingine::model::kElasticKvDefaultMaxCtx) + " tokens)");
     }
-    ingine::serve::ChatServer server(*generator, fmt, server_options);
+    try {
+      if (server_options.pack_path.empty()) {
+        auto caps = generator->policy_capabilities(/*verifiable_request=*/false);
+        if (!server_options.verified_ledger.ledger_path.empty()) {
+          caps.supports_verified_ledger = true;
+        }
+        const auto init_pol = ingine::model::resolve_all_policies(caps, server_options.cli_policy_defaults);
+        if (init_pol.enabled(ingine::model::PolicyFeature::LoopGuard) &&
+            server_options.cli_loop_guard_defaults.action == ingine::model::LoopAction::RollbackAndFork &&
+            !init_pol.enabled(ingine::model::PolicyFeature::KvFork)) {
+          throw std::invalid_argument(
+              "policy conflict: --loop-action rollback requires kv_fork/rollback capability, which is disabled or unsupported");
+        }
+      }
+    } catch (const std::invalid_argument& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    }
+    std::unique_ptr<ingine::serve::ChatServer> server_ptr;
+    try {
+      server_ptr = std::make_unique<ingine::serve::ChatServer>(*generator, fmt, server_options);
+    } catch (const std::invalid_argument& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    } catch (const nlohmann::json::exception& e) {
+      std::cerr << "ingine-serve: error: " << e.what() << "\n";
+      return 2;
+    }
+    ingine::serve::ChatServer& server = *server_ptr;
     if (!server.bind(host, port)) {
       log.critical("cannot bind {}:{}", host, port);
       return 1;
     }
 
+#ifdef _WIN32
+    HANDLE ev = ::CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    if (!ev) throw std::runtime_error("CreateEventA() failed");
+    g_stop_event.store(ev, std::memory_order_release);
+    ::SetConsoleCtrlHandler(handle_console_ctrl, TRUE);
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+#else
     if (::pipe(g_stop_pipe) != 0) throw std::runtime_error("pipe() failed");
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+#endif
     log.info("image input: {}", !no_vision && generator->supports_images()
                                     ? fmt::format("on (at most {} tokens per image, {} images and {} image tokens per request)",
                                                   image_max_tokens, max_images, max_image_tokens)
@@ -1339,6 +1704,43 @@ int main(int argc, char** argv) {
                                               : std::string("off"),
              generator->has_platos_key() ? fmt::format("on(out_dim={})", generator->platos_key_out_dim())
                                          : std::string("off"));
+    if (const auto tel = generator->elastic_kv_telemetry(); tel.has_value()) {
+      const double tier1_gib = double(tel->tier1_allocated_kv_bytes) / double(1ULL << 30);
+      if (tel->enabled) {
+        std::string tier2_desc = "q4_cap=unlimited_within_host_ram_budget";
+        if (tel->tier2_ram_q4_cap_bytes.has_value()) {
+          const std::uint64_t cap_b = *tel->tier2_ram_q4_cap_bytes;
+          const std::uint64_t approx_parked_toks = cap_b / ingine::model::kElasticKvQ4PayloadBytesPerToken;
+          tier2_desc = fmt::format("q4_cap={:.2f} GiB (~{} parked tokens before NVMe spill)",
+                                   double(cap_b) / double(1ULL << 30), approx_parked_toks);
+        }
+        std::string tier3_desc = "enabled=false";
+        if (tel->tier3_nvme_enabled) {
+          tier3_desc = fmt::format(
+              "enabled=true, path={}, unlink_on_close={} (per-request scratch file deleted on close; check /health "
+              "elastic_kv for live and persisted byte/page counts)",
+              tel->tier3_nvme_spill_path, tel->tier3_nvme_unlink_on_close ? "true" : "false");
+        }
+        log.info(
+            "kv_tiering: kv_mode=elastic-arm3 tier1_gpu(max_ctx={}, vram_max={}, vram_target={}, format={}, "
+            "allocated={:.2f} GiB) tier2_ram({}) tier3_nvme({}) retrieval_preset={}",
+            tel->tier1_max_ctx_tokens, tel->tier1_vram_max_tokens, tel->tier1_vram_target_tokens,
+            tel->tier1_kv_format, tier1_gib, tier2_desc, tier3_desc, tel->retrieval_v3_preset ? "v3" : "default");
+      } else {
+        log.info(
+            "kv_tiering: kv_mode=dense tier1_gpu(max_ctx={}, format={}, allocated={:.2f} GiB) "
+            "tier2_ram(inactive) tier3_nvme(inactive) — Thermal KV spill is off because {}. To enable 3-tier "
+            "Thermal KV spill up to {} tokens, size the Tier-1 GPU window below {} (e.g. --max-ctx 65536 "
+            "--ram-q4-cap-gib 8 --nvme-spill-file /path/to/spill.bin).",
+            tel->tier1_max_ctx_tokens, tel->tier1_kv_format, tier1_gib,
+            strict_dense ? "--strict-dense was passed"
+                         : (tel->tier1_max_ctx_tokens >= ingine::model::kElasticKvDefaultMaxCtx
+                                ? fmt::format("--max-ctx {} preallocates the full 2M window in dense GPU VRAM",
+                                              tel->tier1_max_ctx_tokens)
+                                : std::string("this runtime configuration uses dense KV only")),
+            ingine::model::kElasticKvDefaultMaxCtx, ingine::model::kElasticKvDefaultMaxCtx);
+      }
+    }
     {
       std::string id_line;
       if (!generator->backend_name().empty()) id_line += "backend=" + generator->backend_name();
@@ -1357,11 +1759,23 @@ int main(int argc, char** argv) {
       listened = server.listen();
       handle_signal(0);  // the accept loop ended on its own: wake the main thread
     });
+#ifdef _WIN32
+    ::WaitForSingleObject(g_stop_event.load(std::memory_order_acquire), INFINITE);
+    server.stop();
+    listener.join();
+    ::SetConsoleCtrlHandler(handle_console_ctrl, FALSE);
+    std::signal(SIGINT, SIG_DFL);
+    std::signal(SIGTERM, SIG_DFL);
+    if (HANDLE h = g_stop_event.exchange(nullptr, std::memory_order_acq_rel)) {
+      ::CloseHandle(h);
+    }
+#else
     char c;
     while (::read(g_stop_pipe[0], &c, 1) < 0 && errno == EINTR) {
     }
     server.stop();
     listener.join();
+#endif
     if (!listened) {
       log.critical("listen failed on {}:{}", host, server.port());
       return 1;

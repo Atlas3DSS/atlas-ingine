@@ -398,7 +398,7 @@ int main() {
 #if INGINE_ACT_FP16
       // With 10-bit FP16 activations, the 1-ULP tau delta at 2^20 / 2^24 / 20M crosses FP16 rounding
       // midpoints in every 2,048-token chunk; with 7-bit BF16 activations, no mantissa in those windows
-      // crosses a BF16 midpoint, so BF16 switch wiring is proved deterministically by check_kernel_tau_switch().
+      // crosses a BF16 midpoint, so BF16 switch wiring is verified deterministically by check_kernel_tau_switch().
       if (pos0 >= (1 << 20)) CHECK(off != on);
 #endif
     }
