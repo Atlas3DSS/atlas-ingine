@@ -5,6 +5,7 @@
 // via bounded read-only Python sqlite3 subprocess (fork/exec, never shell).
 #pragma once
 
+#include "ingine/deictic_frame_stack.h"
 #include "ingine/ngram_drafter.h"
 #include "ingine/verified_ledger_recall.h"
 
@@ -63,6 +64,14 @@ class VerifiedLedgerBridge {
   // 2..8-gram kind="fact"|"prose" alias matches. Throws std::runtime_error if integrity is compromised.
   ledger::RecallQueryResult query(std::string_view text, std::string_view ns = {}, std::int64_t now_epoch_s = 0,
                                   int max_hits = 0);
+
+  // Host-side deterministic coordinate-bound exact kind="var" lookup (EXP3H SEAM-6).
+  // Resolves the canonical entity_key purely on the host runtime without LLM-emitted coordinate strings.
+  // Fails closed if either the HostFrameStack journal or VerifiedLedgerBridge chain is tampered.
+  ledger::RecallQueryResult query_host_frame_var(
+      const ledger::HostFrameStack& stack, std::string_view entity_name,
+      ledger::FrameKeyMode mode = ledger::FrameKeyMode::FullCoordinate, std::string_view ns = {},
+      std::int64_t now_epoch_s = 0);
 
   // Records a strict X-Ingine-Recall: off bypass or a verified root-prefix preservation event.
   void record_bypass_off();
