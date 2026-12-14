@@ -258,7 +258,13 @@ SafetensorsFile::SafetensorsFile(SafetensorsFile&& other) noexcept
       direct_fd_(std::exchange(other.direct_fd_, -1)),
       file_size_(other.file_size_), data_offset_(other.data_offset_),
       metadata_(std::move(other.metadata_)), tensors_(std::move(other.tensors_)),
-      index_(std::move(other.index_)) {}
+      index_(std::move(other.index_)),
+      direct_reads_(other.direct_reads_.exchange(0, std::memory_order_relaxed)),
+      direct_efault_retries_(other.direct_efault_retries_.exchange(0, std::memory_order_relaxed)),
+      bounce_reads_(other.bounce_reads_.exchange(0, std::memory_order_relaxed)),
+      buffered_fallbacks_(other.buffered_fallbacks_.exchange(0, std::memory_order_relaxed)),
+      direct_last_errno_(other.direct_last_errno_.exchange(0, std::memory_order_relaxed)),
+      bounce_last_errno_(other.bounce_last_errno_.exchange(0, std::memory_order_relaxed)) {}
 
 SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& other) noexcept {
     if (this != &other) {
@@ -274,6 +280,20 @@ SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& other) noexcept {
         metadata_    = std::move(other.metadata_);
         tensors_     = std::move(other.tensors_);
         index_       = std::move(other.index_);
+        direct_reads_.store(other.direct_reads_.exchange(0, std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+        direct_efault_retries_.store(
+            other.direct_efault_retries_.exchange(0, std::memory_order_relaxed),
+            std::memory_order_relaxed);
+        bounce_reads_.store(other.bounce_reads_.exchange(0, std::memory_order_relaxed),
+                            std::memory_order_relaxed);
+        buffered_fallbacks_.store(
+            other.buffered_fallbacks_.exchange(0, std::memory_order_relaxed),
+            std::memory_order_relaxed);
+        direct_last_errno_.store(other.direct_last_errno_.exchange(0, std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
+        bounce_last_errno_.store(other.bounce_last_errno_.exchange(0, std::memory_order_relaxed),
+                                 std::memory_order_relaxed);
     }
     return *this;
 }
@@ -350,45 +370,88 @@ void SafetensorsFile::configure_random_access(bool try_odirect) noexcept {
 #endif
 }
 
+DirectIoStats SafetensorsFile::direct_io_stats() const noexcept {
+    DirectIoStats st;
+    st.direct_reads          = direct_reads_.load(std::memory_order_relaxed);
+    st.direct_efault_retries = direct_efault_retries_.load(std::memory_order_relaxed);
+    st.bounce_reads          = bounce_reads_.load(std::memory_order_relaxed);
+    st.buffered_fallbacks    = buffered_fallbacks_.load(std::memory_order_relaxed);
+    st.last_direct_errno     = direct_last_errno_.load(std::memory_order_relaxed);
+    st.last_bounce_errno     = bounce_last_errno_.load(std::memory_order_relaxed);
+    return st;
+}
+
+void SafetensorsFile::reset_direct_io_stats() const noexcept {
+    direct_reads_.store(0, std::memory_order_relaxed);
+    direct_efault_retries_.store(0, std::memory_order_relaxed);
+    bounce_reads_.store(0, std::memory_order_relaxed);
+    buffered_fallbacks_.store(0, std::memory_order_relaxed);
+    direct_last_errno_.store(0, std::memory_order_relaxed);
+    bounce_last_errno_.store(0, std::memory_order_relaxed);
+}
+
 void SafetensorsFile::read_range_direct(std::uint64_t offset, std::uint64_t bytes, void* dst) const {
     if (offset > file_size_ || bytes > file_size_ - offset) {
         fail(path_, "read of " + std::to_string(bytes) + " bytes at " + std::to_string(offset) +
                         " exceeds the file");
     }
     if (bytes == 0) { return; }
+    auto* out         = static_cast<char*>(dst);
+    std::uint64_t rem = bytes;
+    std::uint64_t cur = offset;
 #ifdef O_DIRECT
     if (direct_fd_ >= 0) {
-        constexpr std::uint64_t kAlign = 4096u;
+        constexpr std::uint64_t kAlign       = 4096u;
+        constexpr std::size_t kMaxBounceBytes = std::size_t(16) << 20;
+
         const std::uint64_t a_off = offset & ~(kAlign - 1u);
         const std::uint64_t head  = offset - a_off;
         const std::uint64_t end   = offset + bytes;
         const std::uint64_t a_end = (end + kAlign - 1u) & ~(kAlign - 1u);
-        const std::uint64_t a_len = a_end - a_off;
 
         const bool dst_aligned = (reinterpret_cast<std::uintptr_t>(dst) & (kAlign - 1u)) == 0u;
+        bool need_bounce       = true;
+
+        // 1. Zero-copy O_DIRECT straight into dst when file range and dst are 4 KiB-aligned.
         if (head == 0u && (bytes & (kAlign - 1u)) == 0u && dst_aligned && a_end <= file_size_) {
-            auto* out = static_cast<char*>(dst);
-            std::uint64_t rem = bytes;
-            std::uint64_t cur = offset;
-            bool ok = true;
+            need_bounce = false;
             while (rem > 0) {
                 const std::size_t want =
                     static_cast<std::size_t>(std::min<std::uint64_t>(rem, std::uint64_t(1) << 30));
                 const ssize_t got = ::pread(direct_fd_, out, want, static_cast<off_t>(cur));
                 if (got < 0) {
-                    if (errno == EINTR) { continue; }
-                    ok = false;
+                    const int err = errno;
+                    if (err == EINTR) { continue; }
+                    direct_last_errno_.store(err, std::memory_order_relaxed);
+                    if (err == EFAULT) {
+                        // Mapped Vulkan/DMA-BUF slabs (VM_PFNMAP/VM_IO) fail O_DIRECT
+                        // get_user_pages() with EFAULT; retry via aligned host scratch
+                        // rather than falling back to buffered page-cache I/O.
+                        direct_efault_retries_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    need_bounce = true;
                     break;
                 }
-                if (got == 0) { ok = false; break; }
+                if (got == 0) {
+                    need_bounce = true;
+                    break;
+                }
                 out += got;
                 cur += static_cast<std::uint64_t>(got);
                 rem -= static_cast<std::uint64_t>(got);
             }
-            if (ok) { return; }
-        } else {
+            if (!need_bounce) {
+                direct_reads_.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+
+        // 2. Page-aligned host-scratch O_DIRECT bounce path. Handles unaligned ranges/dst,
+        //    non-block-multiple EOF tails, and retries from step 1 (including EFAULT on
+        //    VM_PFNMAP/VM_IO GPU mappings) in <= 16 MiB chunks without touching the page cache.
+        if (need_bounce) {
             struct AlignedScratch {
-                void* ptr = nullptr;
+                void* ptr       = nullptr;
                 std::size_t cap = 0;
                 ~AlignedScratch() {
 #if defined(_WIN32)
@@ -403,42 +466,78 @@ void SafetensorsFile::read_range_direct(std::uint64_t offset, std::uint64_t byte
                     void* p = ::_aligned_malloc(n, 4096);
                     if (p == nullptr) { return false; }
                     ::_aligned_free(ptr);
-#else
-                    void* p = nullptr;
-                    if (::posix_memalign(&p, 4096, n) != 0 || p == nullptr) { return false; }
-                    std::free(ptr);
-#endif
                     ptr = p;
                     cap = n;
+#else
+                    // Align to max(4096, OS page size) so 16 KiB Android 16 pages are satisfied.
+                    const long ps = ::sysconf(_SC_PAGESIZE);
+                    const std::size_t align =
+                        (ps > 4096 &&
+                         (static_cast<std::size_t>(ps) & (static_cast<std::size_t>(ps) - 1u)) == 0u)
+                            ? static_cast<std::size_t>(ps)
+                            : std::size_t(4096u);
+                    const std::size_t alloc_n = (n + align - 1u) & ~(align - 1u);
+                    void* p                   = nullptr;
+                    if (::posix_memalign(&p, align, alloc_n) != 0 || p == nullptr) { return false; }
+                    std::free(ptr);
+                    ptr = p;
+                    cap = alloc_n;
+#endif
                     return true;
                 }
             };
             thread_local AlignedScratch scratch;
-            if (a_len <= (std::size_t(16) << 20) && scratch.ensure(static_cast<std::size_t>(a_len))) {
-                auto* buf = static_cast<char*>(scratch.ptr);
+
+            bool bounce_ok = true;
+            while (rem > 0) {
+                const std::uint64_t c_off    = cur & ~(kAlign - 1u);
+                const std::uint64_t c_head   = cur - c_off;
+                const std::uint64_t max_take = static_cast<std::uint64_t>(kMaxBounceBytes) - c_head;
+                const std::uint64_t take     = std::min<std::uint64_t>(rem, max_take);
+                const std::uint64_t c_end    = cur + take;
+                const std::uint64_t c_a_end  = (c_end + kAlign - 1u) & ~(kAlign - 1u);
+                const std::uint64_t c_a_len  = c_a_end - c_off;
+
+                if (!scratch.ensure(static_cast<std::size_t>(c_a_len))) {
+                    bounce_last_errno_.store(ENOMEM, std::memory_order_relaxed);
+                    bounce_ok = false;
+                    break;
+                }
+                auto* buf          = static_cast<char*>(scratch.ptr);
                 std::uint64_t done = 0;
-                bool ok = true;
-                while (done < head + bytes) {
-                    const std::size_t want = static_cast<std::size_t>(a_len - done);
+                bool chunk_ok      = true;
+                while (done < c_head + take) {
+                    const std::size_t want = static_cast<std::size_t>(c_a_len - done);
                     const ssize_t got =
-                        ::pread(direct_fd_, buf + done, want, static_cast<off_t>(a_off + done));
+                        ::pread(direct_fd_, buf + done, want, static_cast<off_t>(c_off + done));
                     if (got < 0) {
-                        if (errno == EINTR) { continue; }
-                        ok = false;
+                        const int err = errno;
+                        if (err == EINTR) { continue; }
+                        bounce_last_errno_.store(err, std::memory_order_relaxed);
+                        chunk_ok = false;
                         break;
                     }
                     if (got == 0) { break; }
                     done += static_cast<std::uint64_t>(got);
                 }
-                if (ok && done >= head + bytes) {
-                    std::memcpy(dst, buf + head, static_cast<std::size_t>(bytes));
-                    return;
+                if (!chunk_ok || done < c_head + take) {
+                    bounce_ok = false;
+                    break;
                 }
+                std::memcpy(out, buf + c_head, static_cast<std::size_t>(take));
+                out += take;
+                cur += take;
+                rem -= take;
+            }
+            if (bounce_ok) {
+                bounce_reads_.fetch_add(1, std::memory_order_relaxed);
+                return;
             }
         }
     }
 #endif
-    read_range(offset, bytes, dst);
+    buffered_fallbacks_.fetch_add(1, std::memory_order_relaxed);
+    read_range(cur, rem, out);
 }
 
 void SafetensorsFile::read(const SafetensorsTensor& tensor, void* dst) const {

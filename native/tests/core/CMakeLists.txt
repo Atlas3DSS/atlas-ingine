@@ -30,6 +30,22 @@ if(UNIX AND NOT APPLE)
   target_link_options(core_mlx_uploader_host PRIVATE -Wl,--wrap=pread)
 endif()
 add_test(NAME core_mlx_uploader_host COMMAND core_mlx_uploader_host)
+if(UNIX AND NOT APPLE)
+  add_executable(core_safetensors_odirect_efault
+    test_safetensors_odirect_efault.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/safetensors_io.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/weight_pack.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/dtype.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/tensor.cpp
+  )
+  ingine_internal_includes(core_safetensors_odirect_efault)
+  target_include_directories(core_safetensors_odirect_efault PRIVATE ${PROJECT_SOURCE_DIR}/tests)
+  target_compile_definitions(core_safetensors_odirect_efault PRIVATE INGINE_BACKEND_CUDA=0 INGINE_BACKEND_CPU=1)
+  target_link_libraries(core_safetensors_odirect_efault PRIVATE nlohmann_json::nlohmann_json Threads::Threads)
+  target_link_options(core_safetensors_odirect_efault PRIVATE -Wl,--wrap=pread)
+  add_test(NAME core_safetensors_odirect_efault COMMAND core_safetensors_odirect_efault)
+  set_tests_properties(core_safetensors_odirect_efault PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 if(INGINE_BACKEND STREQUAL "CUDA")
   ingine_add_test(NAME core_arch_ops_cuda SOURCES test_arch_ops_device.cu LIBS ingine_core CUDA::cudart GPU)
   target_compile_options(core_arch_ops_cuda PRIVATE
