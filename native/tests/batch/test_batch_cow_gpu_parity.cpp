@@ -9,7 +9,7 @@
 //      historical cow_snap_back_slot throw std::invalid_argument atomically without corrupting
 //      the active parent slot; frontier snap-back succeeds cleanly.
 //
-// Usage: batch_cow_gpu_parity <model_dir> [--json-out <path>]
+// Usage: batch_cow_gpu_parity [model_dir] [--json-out <path>]
 #include "ingine/generator.h"
 #include "text/chat.h"
 
@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -68,23 +69,47 @@ std::vector<std::int32_t> decode_single_slot(ingine::model::Generator& gen, int 
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: %s <model_dir> [--json-out <path>]\n", argv[0]);
-    return 2;
+  std::string model_dir;
+#ifdef INGINE_MODEL_DIR
+  model_dir = INGINE_MODEL_DIR;
+#endif
+  if (const char* env = std::getenv("INGINE_MODEL_DIR"); env && *env) {
+    model_dir = env;
   }
-  const std::string model_dir = argv[1];
+  bool explicit_model_dir = false;
   std::string json_out_path;
-  for (int i = 2; i + 1 < argc; ++i) {
-    if (std::string(argv[i]) == "--json-out") {
-      json_out_path = argv[i + 1];
-      ++i;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--json-out") {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+        std::fprintf(stderr, "usage: %s [model_dir] [--json-out <path>]\n", argv[0]);
+        return 2;
+      }
+      json_out_path = argv[++i];
+    } else if (!arg.empty() && arg[0] != '-') {
+      if (explicit_model_dir) {
+        std::fprintf(stderr, "usage: %s [model_dir] [--json-out <path>]\n", argv[0]);
+        return 2;
+      }
+      model_dir = arg;
+      explicit_model_dir = true;
+    } else {
+      std::fprintf(stderr, "usage: %s [model_dir] [--json-out <path>]\n", argv[0]);
+      return 2;
     }
   }
-
+  if (model_dir.empty() || !std::filesystem::exists(std::filesystem::path(model_dir) / "tokenizer.json")) {
+    if (explicit_model_dir) {
+      std::fprintf(stderr, "batch_cow_gpu_parity: explicit model dir '%s' missing tokenizer.json\n", model_dir.c_str());
+      return 2;
+    }
+    std::fprintf(stderr, "batch_cow_gpu_parity: model dir '%s' missing tokenizer.json, skipping\n", model_dir.c_str());
+    return 77;
+  }
   int dev_count = 0;
   if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
-    std::fprintf(stderr, "batch_cow_gpu_parity: no CUDA device available\n");
-    return 1;
+    std::fprintf(stderr, "batch_cow_gpu_parity: no CUDA device available, skipping\n");
+    return 77;
   }
   cudaDeviceProp prop{};
   (void)cudaGetDeviceProperties(&prop, 0);
