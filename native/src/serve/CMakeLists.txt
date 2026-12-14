@@ -4,6 +4,7 @@ add_library(ingine_serve STATIC
   auto_scale_router.cpp
   chat_server.cpp
   cli.cpp
+  deictic_frame_stack.cpp
   dropin_pack.cpp
   http_transport.cpp
   openai.cpp

@@ -1696,6 +1696,52 @@ ledger::RecallQueryResult VerifiedLedgerBridge::query(std::string_view text, std
   return out;
 }
 
+ledger::RecallQueryResult VerifiedLedgerBridge::query_host_frame_var(const ledger::HostFrameStack& stack,
+                                                                     std::string_view entity_name,
+                                                                     ledger::FrameKeyMode mode, std::string_view ns,
+                                                                     std::int64_t now_epoch_s) {
+  if (!stack.verify_journal()) {
+    throw std::runtime_error("VerifiedLedgerBridge: HostFrameStack tamper detected — refusing recall query (fail-closed)");
+  }
+  std::string key_err;
+  const auto canonical_key = stack.resolve_canonical_var_key(entity_name, mode, &key_err);
+  if (!canonical_key.has_value()) {
+    throw std::invalid_argument("VerifiedLedgerBridge: " + key_err);
+  }
+
+  std::lock_guard<std::mutex> lock(mu_);
+  ledger::RecallQueryResult out;
+  ++queries_total_;
+  if (!loaded_ || entries_.empty()) return out;
+  if (!verify_integrity_locked()) {
+    throw std::runtime_error("VerifiedLedgerBridge: tamper detected — refusing host-frame recall query (fail-closed)");
+  }
+
+  const std::string eff_ns = ns.empty() ? options_.default_namespace : std::string(ns);
+  const std::int64_t now_s = now_epoch_s > 0 ? now_epoch_s : static_cast<std::int64_t>(std::time(nullptr));
+  const std::string ck = make_composite_key(eff_ns, *canonical_key);
+  if (!var_exact_index_.count(ck)) {
+    return out;
+  }
+  const auto it = entries_.find(ck);
+  if (it == entries_.end()) return out;
+  const ledger::VerifiedLedgerEntry& e = it->second;
+  if (!options_.include_provisional && e.status != "verified") return out;
+  if (e.ttl_s > 0 && e.fetched_epoch_s > 0 && (now_s - e.fetched_epoch_s) >= e.ttl_s) {
+    ++out.expired_skipped;
+    return out;
+  }
+  if (!ledger::scan_assume_default_crap(e.canonical_value).clean) {
+    ++out.quarantined_candidates;
+    ++quarantined_total_;
+    return out;
+  }
+  out.hits.push_back(ledger::RecallHit{e, "host_frame_exact_var", *canonical_key});
+  hits_total_ += out.hits.size();
+  out.formatted_block = format_recall_block(out.hits);
+  return out;
+}
+
 void VerifiedLedgerBridge::record_bypass_off() {
   std::lock_guard<std::mutex> lock(mu_);
   ++bypass_off_total_;

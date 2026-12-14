@@ -15,6 +15,7 @@ ingine_add_test(NAME serve_dual_polarity_ngram SOURCES test_dual_polarity_ngram.
 ingine_add_test(NAME serve_ngram_self_healing SOURCES test_ngram_self_healing.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_logprobs SOURCES test_logprobs.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_verified_ledger_bridge SOURCES test_verified_ledger_bridge.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
+ingine_add_test(NAME serve_deictic_frame_stack SOURCES test_deictic_frame_stack.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_loop_detector SOURCES test_loop_detector.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_runtime_policy SOURCES test_runtime_policy.cpp LIBS ingine_serve LABELS serve TIMEOUT 120)
 ingine_add_test(NAME serve_dropin_pack SOURCES test_dropin_pack.cpp LIBS ingine_serve LABELS serve TIMEOUT 180)
