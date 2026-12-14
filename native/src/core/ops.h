@@ -281,6 +281,11 @@ DispatchPath run_exl3_moe_up_fallback(const Exl3MoeUpDesc& desc, const Exl3MoeUp
 DispatchPath run_exl3_moe_up(const Exl3MoeUpDesc& desc, const Exl3MoeUpArgs& args,
                              hal::StreamHandle stream, bool allow_fallback = true,
                              bool force_fallback = false);
+DispatchPath run_exl3_moe_up_direct_fallback(const Exl3MoeUpDesc& desc,
+                                             const void* x,
+                                             std::span<const Exl3ExpertSlice> slot_experts,
+                                             void* out,
+                                             hal::StreamHandle stream);
 DispatchPath run_exl3_moe_up_direct(const Exl3MoeUpDesc& desc,
                                     const void* x,
                                     std::span<const Exl3ExpertSlice> slot_experts,
@@ -293,6 +298,15 @@ DispatchPath run_exl3_moe_down_fallback(const Exl3MoeDownDesc& desc, const Exl3M
 DispatchPath run_exl3_moe_down(const Exl3MoeDownDesc& desc, const Exl3MoeDownArgs& args,
                                hal::StreamHandle stream, bool allow_fallback = true,
                                bool force_fallback = false);
+DispatchPath run_exl3_moe_down_direct_fallback(const Exl3MoeDownDesc& desc,
+                                               const void* act,
+                                               const float* router_weights,
+                                               std::span<const Exl3ExpertSlice> slot_experts,
+                                               const float* conv_w,
+                                               float* conv_state,
+                                               float* out,
+                                               float* hist_out,
+                                               hal::StreamHandle stream);
 DispatchPath run_exl3_moe_down_direct(const Exl3MoeDownDesc& desc,
                                       const void* act,
                                       const float* router_weights,

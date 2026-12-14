@@ -22,9 +22,12 @@
 //      lines). Every logit row must be equal after a chunk at 4096 (tau = 1 throughout) and some row must
 //      differ after a chunk at 2^24. A single decoded token carries a 1-ulp change of tau into the logits far
 //      less often than a prefill chunk does (56 tokens showed none), hence the 2,000.
+#include "core/act.h"
 #include "core/device.h"
 #ifndef INGINE_TAU_HARNESS_NO_SWITCH
+#include "kernels/attn/attn.h"
 #include "kernels/common/log_scale_tau.h"
+#include "kernels/prefill/prefill.h"
 #endif
 #include "model/prefill.h"
 #include "model/runtime.h"
@@ -225,6 +228,135 @@ void check_adjacent_positions(const Weights& w, const Ablation& abl, std::int64_
   std::printf("positions %lld / %lld: finite logits; ring positions exact\n", static_cast<long long>(pos_a),
               static_cast<long long>(pos_b));
 }
+
+// Deterministic kernel-level check that the GPU tau_fp64 switch changes device output on both BF16 and FP16.
+// At pos = 14244054, tau_fp32 (0x3fdf8000) and tau_fp64 (0x3fdf7fff) straddle a BF16 midpoint for x = 1.0
+// and an FP16 midpoint for x = 1.125 (robust to +/- 1 ULP of device logf), whereas at pos = 4096 both equal 1.
+void check_kernel_tau_switch(cudaStream_t stream) {
+  constexpr int kMidPos = 14244054;
+  constexpr int kLowPos = 4096;
+  constexpr int R = PROJ_ROWS_FULL;
+
+  // 1) Prefill attn_prep path
+  std::vector<ActT> h_proj(std::size_t(R), act::host_from_float(0.0f));
+  for (int h = 0; h < HEADS; ++h) {
+    for (int d = 0; d < HEAD_DIM; ++d) {
+      h_proj[std::size_t(h) * HEAD_DIM + d] = act::host_from_float(d < 64 ? 1.0f : 1.125f);
+    }
+  }
+  std::vector<float> h_qscale(std::size_t(HEADS) * HEAD_DIM, 1.0f);
+  std::vector<float> h_rscale(std::size_t(HEADS) * D_REL, 1.0f);
+  DeviceBuffer d_proj(h_proj.size() * sizeof(ActT));
+  DeviceBuffer d_qscale(h_qscale.size() * sizeof(float));
+  DeviceBuffer d_rscale(h_rscale.size() * sizeof(float));
+  DeviceBuffer d_kw(std::size_t(4) * KV_DIM * sizeof(float));
+  DeviceBuffer d_vw(std::size_t(4) * KV_DIM * sizeof(float));
+  DeviceBuffer d_ck(std::size_t(3) * KV_DIM * sizeof(float));
+  DeviceBuffer d_cv(std::size_t(3) * KV_DIM * sizeof(float));
+  DeviceBuffer d_q(std::size_t(HEADS) * HEAD_DIM * sizeof(ActT));
+  DeviceBuffer d_rel(std::size_t(HEADS) * D_REL * sizeof(ActT));
+  DeviceBuffer d_ko(std::size_t(KV_DIM) * sizeof(ActT));
+  DeviceBuffer d_vo(std::size_t(KV_DIM) * sizeof(ActT));
+  d_proj.copy_from_host(h_proj.data(), d_proj.bytes);
+  d_qscale.copy_from_host(h_qscale.data(), d_qscale.bytes);
+  d_rscale.copy_from_host(h_rscale.data(), d_rscale.bytes);
+  d_kw.fill(0);
+  d_vw.fill(0);
+  d_ck.fill(0);
+  d_cv.fill(0);
+
+  auto run_prep = [&](int pos0, bool tau_fp64) {
+    kernels::prefill::AttnPrepParams p{};
+    p.proj = static_cast<const ActT*>(d_proj.p);
+    p.ld = R;
+    p.T = 1;
+    p.pos0 = pos0;
+    p.full = true;
+    p.q_scale = static_cast<const float*>(d_qscale.p);
+    p.r_scale = static_cast<const float*>(d_rscale.p);
+    p.k_w = static_cast<const float*>(d_kw.p);
+    p.v_w = static_cast<const float*>(d_vw.p);
+    p.conv_k = static_cast<const float*>(d_ck.p);
+    p.conv_v = static_cast<const float*>(d_cv.p);
+    p.q = static_cast<ActT*>(d_q.p);
+    p.rel = static_cast<ActT*>(d_rel.p);
+    p.k_out = d_ko.p;
+    p.v_out = d_vo.p;
+    p.tau_fp64 = tau_fp64;
+    kernels::prefill::attn_prep(p, stream);
+    std::vector<std::uint16_t> out(std::size_t(HEADS) * HEAD_DIM);
+    CUDA_CHECK(cudaMemcpyAsync(out.data(), d_q.p, out.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return out;
+  };
+  CHECK(run_prep(kLowPos, false) == run_prep(kLowPos, true));
+  const auto q_off = run_prep(kMidPos, false);
+  const auto q_on = run_prep(kMidPos, true);
+  CHECK(q_off != q_on);
+
+  // 2) Decode attn_decode path (M=2 rounds q through ActT; row 0 in cache has K=1, V=1, sink=21 -> sensitive to q*tau)
+  constexpr int M = 2;
+  std::vector<float> h_proj_f32(std::size_t(M) * R, 0.0f);
+  for (int m = 0; m < M; ++m) {
+    float* row = h_proj_f32.data() + std::size_t(m) * R;
+    for (int h = 0; h < HEADS; ++h) {
+      for (int d = 0; d < HEAD_DIM; ++d) row[std::size_t(h) * HEAD_DIM + d] = (d < 64) ? 1.0f : 1.125f;
+      row[SEG_BEGIN[SEG_SINK] + h] = 21.0f;
+    }
+  }
+  DeviceBuffer d_proj_f32(h_proj_f32.size() * sizeof(float));
+  d_proj_f32.copy_from_host(h_proj_f32.data(), d_proj_f32.bytes);
+  DeviceBuffer d_rel_proj(std::size_t(D_REL) * REL_EXTENT * sizeof(float));
+  d_rel_proj.fill(0);
+  DeviceBuffer d_kc(std::size_t(4) * KV_DIM * sizeof(ActT));
+  DeviceBuffer d_vc(std::size_t(4) * KV_DIM * sizeof(ActT));
+  DeviceBuffer d_pos(sizeof(std::int64_t));
+  DeviceBuffer d_ws(kernels::attn::workspace_bytes(M));
+  DeviceBuffer d_out(std::size_t(M) * HEADS * HEAD_DIM * sizeof(ActT));
+  d_ws.fill(0);
+
+  std::vector<ActT> h_kv_init(std::size_t(4) * KV_DIM, act::host_from_float(0.0f));
+  for (int c = 0; c < KV_DIM; ++c) h_kv_init[std::size_t(c)] = act::host_from_float(1.0f);
+
+  auto run_dec = [&](std::int64_t pos_val, bool tau_fp64) {
+    d_kc.copy_from_host(h_kv_init.data(), d_kc.bytes);
+    d_vc.copy_from_host(h_kv_init.data(), d_vc.bytes);
+    d_ck.fill(0);
+    d_cv.fill(0);
+    d_pos.copy_from_host(&pos_val, sizeof(pos_val));
+    kernels::attn::DecodeArgs a{};
+    a.proj = static_cast<const float*>(d_proj_f32.p);
+    a.M = M;
+    a.q_scale = static_cast<const float*>(d_qscale.p);
+    a.r_scale = static_cast<const float*>(d_rscale.p);
+    a.rel_proj = static_cast<const float*>(d_rel_proj.p);
+    a.k_conv = static_cast<const float*>(d_kw.p);
+    a.v_conv = static_cast<const float*>(d_vw.p);
+    a.conv_k_state = static_cast<float*>(d_ck.p);
+    a.conv_v_state = static_cast<float*>(d_cv.p);
+    a.k_cache = d_kc.p;
+    a.v_cache = d_vc.p;
+    a.cache_rows = 4;
+    a.pos = static_cast<const std::int64_t*>(d_pos.p);
+    a.window = 0;
+    a.log_scaling = true;
+    a.full_active_offset = pos_val - 1;
+    a.workspace = d_ws.p;
+    a.workspace_size = d_ws.bytes;
+    a.out = static_cast<ActT*>(d_out.p);
+    a.tau_fp64 = tau_fp64;
+    kernels::attn::attn_decode(a, stream);
+    std::vector<std::uint16_t> out(std::size_t(HEADS) * HEAD_DIM);
+    CUDA_CHECK(cudaMemcpyAsync(out.data(), d_out.p, out.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return out;
+  };
+  CHECK(run_dec(kLowPos, false) == run_dec(kLowPos, true));
+  const auto dec_off = run_dec(kMidPos, false);
+  const auto dec_on = run_dec(kMidPos, true);
+  CHECK(dec_off != dec_on);
+  std::printf("TAU_KERNEL_SWITCH_EFFECT pos=%d: attn_prep and attn_decode both differ between fp32 and fp64\n", kMidPos);
+}
 #endif
 
 }  // namespace
@@ -256,13 +388,19 @@ int main() {
     CHECK(h_fp32_again == h_fp32);
     check_adjacent_positions(w, abl, std::int64_t(1) << 24, stream);
     check_adjacent_positions(w, abl, 28000000, stream);
+    check_kernel_tau_switch(stream);
     for (int pos0 : {4096, 8192, 1 << 20, 1 << 24, 20000000}) {
       const std::string off = chunk_logits_hash(w, abl, pos0, /*tau_fp64=*/false, stream);
       const std::string on = chunk_logits_hash(w, abl, pos0, /*tau_fp64=*/true, stream);
       std::printf("TAU_SWITCH_EFFECT pos0=%d logits %s (fp32 %.16s fp64 %.16s)\n", pos0,
                   off == on ? "equal" : "differ", off.c_str(), on.c_str());
       if (pos0 + kChunk <= 8192) CHECK(off == on);
+#if INGINE_ACT_FP16
+      // With 10-bit FP16 activations, the 1-ULP tau delta at 2^20 / 2^24 / 20M crosses FP16 rounding
+      // midpoints in every 2,048-token chunk; with 7-bit BF16 activations, no mantissa in those windows
+      // crosses a BF16 midpoint, so BF16 switch wiring is verified deterministically by check_kernel_tau_switch().
       if (pos0 >= (1 << 20)) CHECK(off != on);
+#endif
     }
     for (int pos0 : {4096, 1 << 24}) {
       const std::vector<std::string> off = decode_logits_hashes(w, abl, pos0, /*tau_fp64=*/false, stream);
@@ -278,7 +416,9 @@ int main() {
                     kDecodeEffectSteps);
       }
       if (pos0 + kChunk + kDecodeEffectSteps <= 8192) CHECK(first_diff < 0);
+#if INGINE_ACT_FP16
       if (pos0 >= (1 << 24)) CHECK(first_diff >= 0);
+#endif
     }
 #endif
   }
