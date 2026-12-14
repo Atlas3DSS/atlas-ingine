@@ -3,7 +3,7 @@
 import {html, useRef, useState} from "./preact.js";
 import {GIB, ago, ctxfmt, fmt, gb, isPhone, kfmt, rate, store} from "./lib.js";
 import {S, copyText, emit, toast} from "./state.js";
-import {fetchReport, reqAll, speculationView, tierShares} from "./server.js";
+import {fetchReport, reqAll, setRuntimePolicy, speculationView, tierShares} from "./server.js";
 import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
@@ -536,7 +536,97 @@ function Hardware({m, gpuEach}) {
 
 // ------------------------------------------------------------------ recent requests
 const API_NAMES = {web: "Chat", openai: "OpenAI", anthropic: "Anthropic"};
-const FINISH = {stop: ["ok", "Done"], length: ["ok", "Max tokens"], cancel: ["warn", "Stopped"], disconnect: ["warn", "Closed"], error: ["danger", "Error"]};
+const FINISH = {stop: ["ok", "Done"], length: ["ok", "Max tokens"], tool_calls: ["info", "Tool call"],
+                loop_detected: ["warn", "Loop stopped"], tool_loop_detected: ["warn", "Tool loop"],
+                cancel: ["warn", "Stopped"], disconnect: ["warn", "Closed"], error: ["danger", "Error"]};
+
+// ------------------------------------------------------------------ live tri-state policy pills (Auto | On | Off)
+const POLICY_FEATURES = [
+  {key: "loop_guard", label: "Loop guard", sub: "Exact token-ID & tool-cycle guard (Tier 0)"},
+  {key: "ngram_draft", label: "N-gram draft", sub: "Speculative / n-gram drafting"},
+  {key: "verified_ledger", label: "Verified ledger", sub: "QSA widen-on-fail verification"},
+  {key: "ple_overlay", label: "PLE overlay", sub: "Room-B n-gram overlay patching"},
+  {key: "kv_fork", label: "KV fork", sub: "In-place prefix rollback & fork"},
+];
+const POLICY_MODES = [
+  {value: "auto", label: "Auto"},
+  {value: "force_on", label: "On"},
+  {value: "force_off", label: "Off"},
+];
+const LOOP_ACTIONS = ["telemetry", "ban", "rollback", "stop", "escalate"];
+
+function policyBadgeMeta(eff) {
+  if (!eff) return {tone: "muted", text: "Unknown"};
+  if (eff.effective_mode === "forced_on") return {tone: "ok", text: "Forced ON"};
+  if (eff.effective_mode === "forced_off") return {tone: "warn", text: "Forced OFF"};
+  if (eff.effective_mode === "auto_active") return {tone: "accent", text: "Auto (active)"};
+  return {tone: "muted", text: eff.supported === false ? "Unsupported" : "Auto (idle)"};
+}
+
+function RuntimePolicyCard({m}) {
+  const pol = m && m.policy;
+  const lg = (m && m.loop_guard) || {};
+  const effMap = (pol && pol.effective) || {};
+  const cfg = (pol && pol.loop_guard_config) || {};
+  const anyOverride = Object.values(effMap).some((e) => e && e.human_override);
+  const activeAction = cfg.action || lg.action || "ban";
+  return html`<section class="card policy" aria-label="Runtime policy and loop guard">
+    <div class="card__head">
+      <div><span class="card__title">Runtime policy &amp; exact loop guard</span>
+        <span class="card__sub"> · Human override always wins (request &gt; header &gt; /v1/policy &gt; CLI &gt; auto)</span></div>
+      ${anyOverride ? html`<button type="button" class="btn btn--secondary btn--sm" disabled=${S.policyBusy}
+        onClick=${() => setRuntimePolicy({reset: true}, "Runtime policy")}>Reset all to Auto</button>` : null}
+    </div>
+    <div class="policy__grid">
+      ${POLICY_FEATURES.map((f) => {
+        const eff = effMap[f.key] || (f.key === "loop_guard" ? {
+          requested_policy: lg.mode || (lg.on ? "auto" : "force_off"),
+          effective_mode: lg.effective_mode || (lg.on ? "auto_active" : "forced_off"),
+          supported: true, human_override: !!lg.human_override, reason: "",
+        } : null);
+        const selected = (eff && eff.requested_policy) || "auto";
+        const badge = policyBadgeMeta(eff);
+        return html`<div class="policy__row" data-feature=${f.key}>
+          <div class="policy__meta">
+            <div class="policy__title"><b>${f.label}</b>
+              <span class=${`pill pill--sm pill--${badge.tone}`} title=${(eff && eff.reason) || ""}>${badge.text}</span>
+              ${eff && eff.human_override ? html`<span class="policy__src">${eff.source || "override"}</span>` : null}
+            </div>
+            <span class="policy__sub">${f.sub}</span>
+          </div>
+          <div class="seg" role="group" aria-label=${`${f.label} policy mode`}>
+            ${POLICY_MODES.map((opt) => html`<button type="button"
+              class=${`seg__btn${selected === opt.value ? " is-active" : ""}${opt.value === "force_on" && eff && eff.supported === false ? " is-unsupported" : ""}`}
+              aria-pressed=${selected === opt.value ? "true" : "false"}
+              disabled=${S.policyBusy}
+              title=${opt.value === "force_on" && eff && eff.supported === false ? "Not supported by this backend (fails loud with HTTP 400)" : `Set ${f.label} to ${opt.label}`}
+              onClick=${() => setRuntimePolicy({[f.key]: opt.value}, f.label)}>${opt.label}</button>`)}
+          </div>
+        </div>`;
+      })}
+    </div>
+    <div class="policy__foot">
+      <div class="policy__actions">
+        <span class="policy__label">Loop action:</span>
+        <div class="seg" role="group" aria-label="Loop guard action">
+          ${LOOP_ACTIONS.map((act) => html`<button type="button"
+            class=${`seg__btn${activeAction === act ? " is-active" : ""}`}
+            aria-pressed=${activeAction === act ? "true" : "false"}
+            disabled=${S.policyBusy}
+            onClick=${() => setRuntimePolicy({loop_action: act}, "Loop action")}>${act}</button>`)}
+        </div>
+      </div>
+      <div class="policy__stats num">
+        <span>Loops: <b>${fmt(lg.detected || 0)}</b></span>
+        <span>Bans: <b>${fmt(lg.bans_applied || lg.penalised || 0)}</b></span>
+        <span>Rollbacks: <b>${fmt(lg.rollbacks_applied || 0)}</b></span>
+        <span>Stops: <b>${fmt(lg.stopped || 0)}</b></span>
+        <span>Tool cycles: <b>${fmt(lg.tool_blocked || lg.layer2_hits || 0)}</b></span>
+        <span>Est. saved: <b>${fmt(lg.tokens_saved_estimate || 0)} tok</b></span>
+      </div>
+    </div>
+  </section>`;
+}
 function totalsLine(t, lg = {}) {
   if (!t || !t.requests) return "";
   // the loop guard: the loops it saw and what it did about them (/metrics' maya:loop_guard_* counters, here only; the
@@ -617,6 +707,7 @@ export function MonitorPage() {
         <${Banners} m=${m}/>
         <div class="mon__top"><${Throughput} m=${m}/><${RightNow} m=${m}/></div>
         <${ContextCard} m=${m}/>
+        <${RuntimePolicyCard} m=${m}/>
         <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
         <${GpuMap} m=${m}/>
         <${Hardware} m=${m} gpuEach=${gpuEach}/>

@@ -410,7 +410,7 @@ int main(int argc, char** argv) {
     const bool has_model = fs::exists(a.model_dir / "model.safetensors.index.json") ||
                            fs::exists(a.model_dir / "model.gguf");
     if (!has_model) {
-      std::printf("SKIP: no model at %s (set INGINE_MODEL_DIR or pass --model-dir)\n", a.model_dir.c_str());
+      std::printf("SKIP: no model at %s (set INGINE_MODEL_DIR or pass --model-dir)\n", a.model_dir.string().c_str());
       return 77;
     }
   }

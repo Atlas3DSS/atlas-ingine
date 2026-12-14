@@ -15,6 +15,9 @@
 #include <utility>
 #include <vector>
 
+#if defined(_WIN32)
+#include <malloc.h>
+#endif
 #include <sys/mman.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
@@ -154,6 +157,17 @@ inline HugePageMapping alloc_hugepage_anon(std::size_t bytes, bool allow_hugepag
         }
     };
 
+#if defined(_WIN32)
+    (void)allow_hugepage;
+    void* p = ::_aligned_malloc(bytes, kHugePageAlignBytes);
+    if (p != nullptr) {
+        out.ptr          = p;
+        out.mapped_bytes = bytes;
+        out.via_mmap     = false;
+        apply_numa(out);
+    }
+    return out;
+#else
     const std::size_t aligned_size = align_up_hugepage(bytes);
     if (aligned_size != 0 && aligned_size <= std::numeric_limits<std::size_t>::max() - kHugePageAlignBytes) {
         const std::size_t span = aligned_size + kHugePageAlignBytes;
@@ -194,15 +208,24 @@ inline HugePageMapping alloc_hugepage_anon(std::size_t bytes, bool allow_hugepag
         apply_numa(out);
     }
     return out;
+#endif
 }
 
 inline void free_hugepage_anon(HugePageMapping& m) noexcept {
     if (m.ptr != nullptr) {
+#if defined(_WIN32)
+        if (m.via_mmap) {
+            ::munmap(m.ptr, m.mapped_bytes);
+        } else {
+            ::_aligned_free(m.ptr);
+        }
+#else
         if (m.via_mmap) {
             ::munmap(m.ptr, m.mapped_bytes);
         } else {
             std::free(m.ptr);
         }
+#endif
     }
     m = HugePageMapping{};
 }

@@ -1,3 +1,6 @@
+// Channel-scoped reasoning stop tokens adapted from satellitedown/cinference @ 01603a61 (Apache-2.0)
+// and fail-closed forbid_thinking adapted from satellitedown/inkling-2-mini-abliterated-ingine @ 88ef6959 (Apache-2.0).
+// See NOTICE.
 #include "text/chat.h"
 
 #include "ingine/prefix_cache.h"
@@ -9,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <fstream>
@@ -53,6 +57,7 @@ struct FormatData {
   int32_t im_start = -1, im_end = -1, think = -1, end_think = -1, tool_call = -1, end_tool_call = -1;
   int32_t newline_id = -1, double_newline_id = -1;
   int32_t ds_bos = -1, ds_system = -1, ds_user = -1, ds_assistant = -1;
+  int32_t glm5_assistant = -1;
   std::unordered_set<int32_t> stop_ids;
   std::unordered_map<int32_t, int> content_kind;  // tag id -> StreamParser kind (1 thinking, 2 text, 3 tool json)
   std::unique_ptr<RenderCache> cache = std::make_unique<RenderCache>();
@@ -87,6 +92,45 @@ const Json* get(const Json& object, const char* key) {
 
 bool is_none(const Json* v) { return v == nullptr || v->is_null(); }
 
+constexpr std::size_t kMaxToolArgumentsJsonDepth = 64u;
+
+// O(n) iterative pre-validation on tool_calls[].function.arguments JSON strings:
+// bounds nesting depth <= 64 (zero stack overflow / recursion DoS).
+void validate_tool_args_json_depth_iterative(std::string_view sv, const std::string& fname) {
+  std::size_t depth = 0u;
+  bool in_str = false;
+  bool esc = false;
+  for (std::size_t i = 0u; i < sv.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(sv[i]);
+    if (in_str) {
+      if (esc) {
+        esc = false;
+      } else if (c == '\\') {
+        esc = true;
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+      continue;
+    }
+    if (c == '{' || c == '[') {
+      ++depth;
+      if (depth > kMaxToolArgumentsJsonDepth) {
+        throw ChatError("tool call arguments for " + py::str_repr(fname) +
+                        " exceed maximum JSON nesting depth (" + std::to_string(kMaxToolArgumentsJsonDepth) + ")");
+      }
+      continue;
+    }
+    if (c == '}' || c == ']') {
+      if (depth > 0u) --depth;
+      continue;
+    }
+  }
+}
+
 Json normalize_tool_call(const Json& tc) {
   const Json* function = get(tc, "function");
   if (!tc.is_object() || function == nullptr || !function->is_object()) {
@@ -101,10 +145,14 @@ Json normalize_tool_call(const Json& tc) {
   if (is_none(arguments) || (arguments->is_string() && arguments->get_ref<const std::string&>().empty())) {
     args = Json::object();
   } else if (arguments->is_string()) {
+    const std::string& raw_args = arguments->get_ref<const std::string&>();
+    validate_tool_args_json_depth_iterative(raw_args, fname);
     try {
-      args = py::json_loads(arguments->get_ref<const std::string&>());
+      args = py::json_loads(raw_args);
     } catch (const py::JsonDecodeError& e) {
       throw ChatError("tool call arguments for " + py::str_repr(fname) + " are not valid JSON: " + e.what());
+    } catch (const std::exception& e) {
+      throw ChatError("tool call arguments for " + py::str_repr(fname) + " failed strict JSON parsing: " + e.what());
     }
   } else {
     args = *arguments;
@@ -416,6 +464,7 @@ ChatFormat ChatFormat::load(const std::filesystem::path& model_dir, const std::f
     data->think = require_id(tok, "<think>");
     data->end_think = require_id(tok, "</think>");
     data->content_thinking = data->think;
+    data->glm5_assistant = tok.token_id("<|assistant|>").value_or(-1);
     if (const auto eos = tok.token_id(ENDOFTEXT)) data->endoftext = *eos;
     for (int32_t sid : glm5_fmt->stop_ids()) data->stop_ids.insert(sid);
     data->glm5 = std::move(glm5_fmt);
@@ -502,6 +551,19 @@ std::vector<int32_t> ChatFormat::stop_ids() const {
   std::vector<int32_t> ids(data_->stop_ids.begin(), data_->stop_ids.end());
   std::sort(ids.begin(), ids.end());
   return ids;
+}
+
+model::StopChannelConfig ChatFormat::stop_channel_config() const noexcept {
+  if (data_->kind == ChatFormatKind::Qwen3_5) {
+    return model::StopChannelConfig{data_->think, data_->end_think, data_->endoftext, data_->im_start};
+  }
+  if (data_->kind == ChatFormatKind::DeepSeekV4) {
+    return model::StopChannelConfig{data_->think, data_->end_think, data_->endoftext, data_->ds_assistant};
+  }
+  if (data_->kind == ChatFormatKind::Glm5) {
+    return model::StopChannelConfig{data_->think, data_->end_think, data_->endoftext, data_->glm5_assistant};
+  }
+  return model::StopChannelConfig{};
 }
 
 std::vector<int32_t> ChatFormat::no_thinking_prefill() const {
@@ -693,6 +755,27 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         break;
       }
     }
+  } else if (data_->kind == ChatFormatKind::Qwen3_5 && data_->im_start >= 0 && data_->im_end >= 0) {
+    // Scan all consecutive leading <|im_start|>system\n...<|im_end|>\n blocks strictly before the first
+    // non-system turn. Qwen4 emits an effort/tools system block followed by the caller system block;
+    // Qwen3.5/3.8 emit a single leading system block. Stopping before the first non-system <|im_start|>
+    // covers both while never absorbing user turns or mid-conversation system messages.
+    std::size_t pos = 0;
+    while (pos < prompt.ids.size() && prompt.ids[pos] == data_->im_start) {
+      std::size_t end = pos + 1;
+      while (end < prompt.ids.size() && prompt.ids[end] != data_->im_end && prompt.ids[end] != data_->im_start) {
+        ++end;
+      }
+      if (end >= prompt.ids.size() || prompt.ids[end] != data_->im_end) break;
+      const std::size_t hdr_n = std::min<std::size_t>(7, end - (pos + 1));
+      const std::string hdr =
+          data_->tokenizer.decode_lossy(std::span<const int32_t>(prompt.ids.data() + pos + 1, hdr_n));
+      const bool is_sys = (hdr == "system") || (hdr.rfind("system\n", 0) == 0) || (hdr.rfind("system\r", 0) == 0);
+      if (!is_sys) break;
+      pos = end + 1;
+      while (pos < prompt.ids.size() && prompt.ids[pos] != data_->im_start) ++pos;
+      root_end = pos;
+    }
   } else if (data_->kind == ChatFormatKind::DeepSeekV4 && data_->ds_system >= 0) {
     std::size_t pos = 0;
     if (pos < prompt.ids.size() && prompt.ids[pos] == data_->ds_bos) ++pos;
@@ -743,17 +826,9 @@ RenderedPrompt ChatFormat::render_system_prefix(std::string_view system_prompt, 
       }
     }
   } else if (data_->kind == ChatFormatKind::Qwen3_5) {
-    // Capture the leading <|im_start|>system\n...<|im_end|>\n block strictly before the user turn's <|im_start|>.
-    if (!full.ids.empty() && full.ids[0] == data_->im_start) {
-      std::size_t pos = 1;
-      while (pos < full.ids.size() && full.ids[pos] != data_->im_end) ++pos;
-      if (pos < full.ids.size() && full.ids[pos] == data_->im_end) {
-        ++pos;
-        while (pos < full.ids.size() && full.ids[pos] != data_->im_start) ++pos;
-        if (pos < full.ids.size() && full.ids[pos] == data_->im_start) {
-          prefix_end = pos;
-        }
-      }
+    // Capture all leading <|im_start|>system\n...<|im_end|>\n blocks strictly before the user turn's <|im_start|>.
+    if (full.root_prefix_tokens > 0 && static_cast<std::size_t>(full.root_prefix_tokens) < full.ids.size()) {
+      prefix_end = static_cast<std::size_t>(full.root_prefix_tokens);
     }
   } else if (data_->kind == ChatFormatKind::DeepSeekV4 && data_->ds_system >= 0) {
     std::size_t pos = 0;
@@ -787,24 +862,27 @@ RenderedPrompt ChatFormat::render_system_prefix(std::string_view system_prompt, 
 }
 
 StreamParser ChatFormat::parser(std::span<const int32_t> prefill_ids, std::vector<std::string> stop,
-                                std::function<std::string()> id_factory) const {
-  StreamParser p(data_, stop, id_factory);
+                                std::function<std::string()> id_factory, bool forbid_thinking) const {
+  StreamParser p(data_, stop, id_factory, /*forbid_thinking=*/false);
   if (data_->kind == ChatFormatKind::Glm5) {
-    p.glm5_parser_ =
-        std::make_shared<ingine::glm5::Glm5StreamParser>(data_->glm5->parser(prefill_ids, std::move(stop), std::move(id_factory)));
+    p.glm5_parser_ = std::make_shared<ingine::glm5::Glm5StreamParser>(
+        data_->glm5->parser(prefill_ids, std::move(stop), std::move(id_factory), forbid_thinking));
     p.num_tokens_ = p.glm5_parser_->num_tokens();
     p.finish_reason_ = p.glm5_parser_->finish_reason();
-    p.saw_stop_token_ = p.glm5_parser_->finished();
+    p.error_ = p.glm5_parser_->error();
+    p.saw_stop_token_ = p.glm5_parser_->finished() && !p.error_.has_value();
     return p;
   }
   for (const int32_t t : prefill_ids) p.feed(t);
   p.num_tokens_ = 0;  // count generated tokens only
+  p.forbid_thinking_ = forbid_thinking;
   return p;
 }
 
 Completion ChatFormat::parse(std::span<const int32_t> ids, std::span<const int32_t> prefill_ids,
-                             std::vector<std::string> stop, std::function<std::string()> id_factory) const {
-  StreamParser p = parser(prefill_ids, std::move(stop), std::move(id_factory));
+                             std::vector<std::string> stop, std::function<std::string()> id_factory,
+                             bool forbid_thinking) const {
+  StreamParser p = parser(prefill_ids, std::move(stop), std::move(id_factory), forbid_thinking);
   for (const int32_t t : ids) {
     if (p.finished()) break;
     p.feed(t);
@@ -816,8 +894,10 @@ Completion ChatFormat::parse(std::span<const int32_t> ids, std::span<const int32
 // ---- StreamParser ---------------------------------------------------------------------------------------------
 
 StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::vector<std::string> stop,
-                           std::function<std::string()> id_factory)
-    : fmt_(std::move(fmt)), new_id_(id_factory ? std::move(id_factory) : std::function<std::string()>(random_call_id)) {
+                           std::function<std::string()> id_factory, bool forbid_thinking)
+    : fmt_(std::move(fmt)),
+      new_id_(id_factory ? std::move(id_factory) : std::function<std::string()>(random_call_id)),
+      forbid_thinking_(forbid_thinking) {
   std::size_t longest = 1;
   bool any = false;
   for (auto& s : stop) {
@@ -834,9 +914,58 @@ StreamParser::StreamParser(std::shared_ptr<const detail::FormatData> fmt, std::v
   }
 }
 
+void StreamParser::set_loop_detector(model::LoopDetectorConfig cfg) {
+  if (glm5_parser_) {
+    glm5_parser_->set_loop_detector(cfg);
+    return;
+  }
+  tool_loop_det_ = model::ExactToolLoopDetector(cfg);
+}
+
+void StreamParser::prime_tool_history(std::string_view tool_name, std::string_view args_json,
+                                      std::string_view result_text) {
+  if (glm5_parser_) {
+    glm5_parser_->prime_tool_history(tool_name, args_json, result_text);
+    return;
+  }
+  tool_loop_det_.prime_history(tool_name, args_json, result_text);
+}
+
+void StreamParser::set_external_loop_witness(model::LoopWitness witness) {
+  if (glm5_parser_) {
+    glm5_parser_->set_external_loop_witness(witness);
+    loop_witness_ = glm5_parser_->loop_witness();
+    if (glm5_parser_->finish_reason() && !finish_reason_) finish_reason_ = glm5_parser_->finish_reason();
+    return;
+  }
+  const std::string fr = witness.finish_reason;
+  loop_witness_ = std::move(witness);
+  if (!fr.empty() && !finish_reason_) finish_reason_ = fr;
+}
+
+int StreamParser::tool_loop_hits() const noexcept {
+  if (glm5_parser_) return glm5_parser_->tool_loop_hits();
+  return tool_loop_det_.hits();
+}
+
+bool StreamParser::check_tool_loop(const ToolCall& tc, std::size_t idx) {
+  const auto dec = tool_loop_det_.observe(tc.name, tc.arguments, idx);
+  if (!dec.triggered) return false;
+  loop_witness_ = dec.witness;
+  if (dec.should_stop) {
+    finish_reason_ = "tool_loop_detected";
+    hold_.clear();
+    ds_dsml_hold_.clear();
+    state_ = State::Outside;
+    kind_ = Kind::None;
+    return true;
+  }
+  return false;
+}
+
 Completion StreamParser::result() const {
   if (glm5_parser_) return glm5_parser_->result();
-  return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_};
+  return Completion{reasoning_, content_, tool_calls_, finish_reason_, matched_stop_sequence_, error_, loop_witness_};
 }
 
 std::string StreamParser::decode(std::span<const int32_t> ids) const { return fmt_->tokenizer.decode_lossy(ids); }
@@ -846,22 +975,39 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     std::vector<Delta> out = glm5_parser_->feed(tok);
     num_tokens_ = glm5_parser_->num_tokens();
     finish_reason_ = glm5_parser_->finish_reason();
+    error_ = glm5_parser_->error();
     stopped_by_string_ = glm5_parser_->stopped_by_string();
     matched_stop_sequence_ = glm5_parser_->stop_sequence();
-    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_;
+    loop_witness_ = glm5_parser_->loop_witness();
+    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_ && !error_.has_value() &&
+                      !(finish_reason_ && *finish_reason_ == "tool_loop_detected");
     return out;
   }
   std::vector<Delta> out;
   if (finished()) return out;
   ++num_tokens_;
   const detail::FormatData& fmt = *fmt_;
-  if (fmt.stop_ids.contains(tok)) {
+  // Model-default non-EOS turn stop tokens (such as <|im_end|>) are content-channel markers:
+  // inside an open <think>...</think> reasoning trace they must not end the turn early.
+  // Hard EOS (<|endoftext|>) remains unconditional everywhere to guard against unclosed <think>.
+  const bool in_think_channel =
+      (fmt.kind == ChatFormatKind::Qwen3_5 || fmt.kind == ChatFormatKind::DeepSeekV4) &&
+      state_ == State::Body && kind_ == Kind::Thinking;
+  const bool is_hard_eos = (fmt.endoftext >= 0 && tok == fmt.endoftext);
+  if (fmt.stop_ids.contains(tok) && (!in_think_channel || is_hard_eos)) {
     end_body(out);
     saw_stop_token_ = true;
     return out;
   }
   if (fmt.kind == ChatFormatKind::Qwen3_5 || fmt.kind == ChatFormatKind::DeepSeekV4) {
     if (tok == fmt.think) {
+      if (forbid_thinking_) {
+        end_body(out);
+        header_ids_.clear();
+        header_.clear();
+        error_ = "model entered forbidden thinking channel while enable_thinking is false";
+        return out;
+      }
       if (state_ != State::Body || kind_ != Kind::Thinking) {
         end_body(out);
         state_ = State::Body;
@@ -904,6 +1050,14 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     return out;
   }
   if (const auto kind = fmt.content_kind.find(tok); kind != fmt.content_kind.end()) {
+    const auto next_kind = static_cast<Kind>(kind->second);
+    if (next_kind == Kind::Thinking && forbid_thinking_) {
+      end_body(out);
+      header_ids_.clear();
+      header_.clear();
+      error_ = "model entered forbidden thinking channel while enable_thinking is false";
+      return out;
+    }
     if (state_ == State::Body) {
       end_body(out);  // missing <|end_message|>: keep the header, start a new body
     } else if (state_ == State::Header) {
@@ -912,7 +1066,7 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
       header_.clear();
     }
     header_ids_.clear();
-    begin_body(static_cast<Kind>(kind->second));
+    begin_body(next_kind);
     return out;
   }
   if (fmt.tokenizer.is_special(tok)) {
@@ -942,13 +1096,16 @@ std::vector<Delta> StreamParser::finish() {
     std::vector<Delta> out = glm5_parser_->finish();
     num_tokens_ = glm5_parser_->num_tokens();
     finish_reason_ = glm5_parser_->finish_reason();
+    error_ = glm5_parser_->error();
     stopped_by_string_ = glm5_parser_->stopped_by_string();
     matched_stop_sequence_ = glm5_parser_->stop_sequence();
-    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_;
+    loop_witness_ = glm5_parser_->loop_witness();
+    saw_stop_token_ = glm5_parser_->finished() && !stopped_by_string_ && !error_.has_value() &&
+                      !(finish_reason_ && *finish_reason_ == "tool_loop_detected");
     return out;
   }
   std::vector<Delta> out;
-  if (finish_reason_) return out;
+  if (finish_reason_ || error_) return out;
   if (!(saw_stop_token_ || stopped_by_string_)) end_body(out);
   if (stopped_by_string_) {
     finish_reason_ = "stop";
@@ -1177,6 +1334,10 @@ void StreamParser::close_deepseek_tool(std::vector<Delta>& out, bool complete) {
         const int index = static_cast<int>(tool_calls_.size());
         tool_calls_.push_back(ToolCall{id, full_name, tc.arguments_json});
         out.push_back(Delta{.tool_call = ToolCallDelta{index, id, full_name, tc.arguments_json}});
+        if (check_tool_loop(tool_calls_.back(), static_cast<std::size_t>(index))) {
+          xml_tool_buf_.clear();
+          return;
+        }
       }
       xml_tool_buf_.clear();
       return;
@@ -1266,6 +1427,9 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
     if (cand.size() > t.emitted.size() && cand.starts_with(t.emitted)) {
       tool_args(t, cand.substr(t.emitted.size()), out);
     }
+    if (static_cast<std::size_t>(t.index) < tool_calls_.size()) {
+      (void)check_tool_loop(tool_calls_[static_cast<std::size_t>(t.index)], static_cast<std::size_t>(t.index));
+    }
     return;
   }
   // The body never matched the canonical prefix: parse it whole.
@@ -1287,6 +1451,9 @@ void StreamParser::close_tool(std::vector<Delta>& out) {
   t.name = name;
   announce(t, out);
   tool_args(t, arguments, out);
+  if (static_cast<std::size_t>(t.index) < tool_calls_.size()) {
+    (void)check_tool_loop(tool_calls_[static_cast<std::size_t>(t.index)], static_cast<std::size_t>(t.index));
+  }
 }
 
 void StreamParser::close_qwen_tool(std::vector<Delta>& out, bool complete) {
@@ -1358,6 +1525,7 @@ void StreamParser::close_qwen_tool(std::vector<Delta>& out, bool complete) {
   const std::string arguments = py::json_dumps(args_obj);
   tool_calls_.push_back(ToolCall{id, name, arguments});
   out.push_back(Delta{.tool_call = ToolCallDelta{idx, id, name, arguments}});
+  (void)check_tool_loop(tool_calls_.back(), static_cast<std::size_t>(idx));
 }
 
 }  // namespace ingine::text

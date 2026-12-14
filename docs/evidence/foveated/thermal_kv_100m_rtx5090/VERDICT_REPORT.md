@@ -1,15 +1,15 @@
 > Run report as written at the time of the run. The scoped statement of this result, with its limits, is section 9 of [../README.md](../README.md).
 
-# Queue #1653 — Live 100,000,000-Token (`104,857,600` tok = 100 Mi) Tier-3 NVMe Spill Proof on 1× Consumer 32 GB RTX 5090 (`sm_120a`)
+# Live 100,000,000-Token (`104,857,600` tok = 100 Mi) Tier-3 NVMe Spill Proof on 1× Consumer 32 GB RTX 5090 (`sm_120a`)
 
 ## Verdict
 
 **PASS — FULL LIVE 100M (`104,857,600` TOKENS) PROVEN END-TO-END ON ONE CONSUMER 32 GB RTX 5090.**
 
-Built cleanly from `Atlas3DSS/atlas-ingine@main` commit `965944cd1adc49107effb8e5b7cbf2c8ee034d62` (`561c81b` 100M overflow hardening + `c622c6d` `q_tail=24` + PR #115 `#1849` `re_bind` chunk-boundary fix & `--v3-*` rare-IDF/two-hop/halo retrieval), `eval_thermal_kv_1021` streamed **104,857,600 continuous tokens** (`409,205` cold pages = **`899.13 GiB` / `965.44 GB`** spilled to NVMe with `--ram-q4-cap-gib 0`) in **`16,371.0 s` (`4h 32m 51s`)** with:
+Built cleanly from `Atlas3DSS/atlas-ingine@main` commit `965944cd1adc49107effb8e5b7cbf2c8ee034d62` (`561c81b` 100M overflow hardening + `c622c6d` `q_tail=24` + PR #115 `re_bind` chunk-boundary fix & `--v3-*` rare-IDF/two-hop/halo retrieval), `eval_thermal_kv_1021` streamed **104,857,600 continuous tokens** (`409,205` cold pages = **`899.13 GiB` / `965.44 GB`** spilled to NVMe with `--ram-q4-cap-gib 0`) in **`16,371.0 s` (`4h 32m 51s`)** with:
 
 - **100M (`104,857,600` tok) multi-depth accuracy:** **`24 / 24` (`100.0%`)** — **`early 8/8`**, **`middle 8/8`**, **`late 8/8`** (`12/12` exact ledger, `6/6` dead-end basin with `0` traps, `6/6` unstructured multi-hop synthesis).
-- **Overall 4-scale accuracy (`1M`, `10M`, `50M`, `100M`):** **`94 / 96` (`97.92%`)** — **`48 / 48` (`100.0%`)** exact verified ledger (confirming PR #115 eliminated `#1849` chunk-boundary `BIND` truncation across `34,134` prefill chunks), **`24 / 24` (`100.0%`)** dead-end basin (`0` forbidden traps), **`22 / 24` (`91.7%`)** multi-hop synthesis.
+- **Overall 4-scale accuracy (`1M`, `10M`, `50M`, `100M`):** **`94 / 96` (`97.92%`)** — **`48 / 48` (`100.0%`)** exact verified ledger (confirming PR #115 eliminated chunk-boundary `BIND` truncation across `34,134` prefill chunks), **`24 / 24` (`100.0%`)** dead-end basin (`0` forbidden traps), **`22 / 24` (`91.7%`)** multi-hop synthesis.
 - **Bit-flat GPU VRAM across 100× context growth:** **`19.4426 GiB`** (`19,910 MiB / 32,607 MiB`, `0.00 MiB` drift from 1M to 100M; allocated state **`1.2695 GiB`** = **`1,600.0×`** global-only / **`1,383.6×`** inclusive KV / **`1,260.5×`** allocated-state compression at `100 Mi`).
 - **Exact Tier-3 NVMe integrity:** **`899.1321 GiB`** (`965,435,719,680` B exact `stat == spilled_nvme_bytes`, `409,205` pages, `3,101` compactions, `ram_q4_gib = 0.000000`), **`704 / 704` eval-probe CRC32C checks PASSED** (`736` total `spill_rehydrated_pages` including `32` standalone-decode-probe pages across the 4 rungs), **`0` CRC errors**, **`0` I/O errors**, `restore_identity_ok = true` at all 4 rungs.
 - **Bounded host RAM:** peak process RSS **`32.30 GiB`** (`VmHWM = 33,868,592 kB`, of which `25.73 GiB` is the FP16 sub-block centroid index), fitting within a consumer `64 GB` desktop.
@@ -41,7 +41,7 @@ Built cleanly from `Atlas3DSS/atlas-ingine@main` commit `965944cd1adc49107effb8e
   - `model_eval_thermal_kv_1021_retrieval_cpu` ([cpu_eval_retrieval.log](cpu_eval_retrieval.log)): **4/4 PASSED** (includes `test_store_v3_matches_repro_retrieval_all_modes` and `test_active_gap_seeding_and_max_rehydrate_cap`).
   - `serve_elastic_kv_policy` ([cpu_serve_elastic_kv_policy.log](cpu_serve_elastic_kv_policy.log)): **PASS (`10,363` checks)**.
 - **Pinned Model Weights (`satellitedown/Inkling-2-Mini-abliterated-ingine`, [model_weights.sha256](model_weights.sha256)):**
-  - Verified bit-identical to client-host `#1786` (`MODEL_SHA256_MATCH_CLIENT_HOST_1786=OK`):
+  - Verified bit-identical to reference client-host weights (`MODEL_SHA256_MATCH_CLIENT_HOST=OK`):
     - `model-00001-of-00001.safetensors`: `65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1`
     - `tokenizer.json`: `7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6`
     - `config.json`: `8216dd43157f5474cfff88f486a1e433fef703c674f694e485a86a761c412b1e`

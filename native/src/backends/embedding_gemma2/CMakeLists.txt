@@ -15,7 +15,11 @@ target_link_libraries(ingine_eg2_cpu PUBLIC
 )
 
 ingine_internal_includes(ingine_eg2_cpu)
-target_compile_options(ingine_eg2_cpu PRIVATE -Wall -Wextra -Wpedantic)
+if(MSVC)
+  target_compile_options(ingine_eg2_cpu PRIVATE /W3)
+else()
+  target_compile_options(ingine_eg2_cpu PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 
 if(INGINE_BACKEND STREQUAL "CUDA")
   add_library(ingine_eg2_cuda STATIC

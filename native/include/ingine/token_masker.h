@@ -28,6 +28,11 @@ class TokenMasker {
 
   // Advances internal state with the sampled/accepted token id.
   virtual void advance(std::int32_t token_id) = 0;
+
+  // True when this masker is compatible with concurrent speculative n-gram drafting
+  // (e.g. sparse dual-polarity tombstone bans whose active masks are checked step-by-step).
+  // Grammar/JSON-Schema FSM maskers keep the default false.
+  virtual bool allows_ngram_draft() const { return false; }
 };
 
 }  // namespace ingine::model

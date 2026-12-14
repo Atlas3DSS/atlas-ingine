@@ -48,8 +48,71 @@ void write_u64_le(uint8_t* p, uint64_t v) noexcept {
 }
 
 // Deterministic 64-bit Miller-Rabin primality test (exact for all 64-bit unsigned integers).
+#if !defined(__SIZEOF_INT128__)
+struct PortableU128 {
+  uint64_t hi = 0;
+  uint64_t lo = 0;
+  constexpr PortableU128() noexcept = default;
+  constexpr PortableU128(uint64_t v) noexcept : hi(0), lo(v) {}
+  constexpr PortableU128(uint64_t h, uint64_t l) noexcept : hi(h), lo(l) {}
+  static constexpr PortableU128 mul64(uint64_t a, uint64_t b) noexcept {
+    const uint64_t a0 = a & 0xffffffffull, a1 = a >> 32;
+    const uint64_t b0 = b & 0xffffffffull, b1 = b >> 32;
+    const uint64_t p00 = a0 * b0;
+    const uint64_t p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0;
+    const uint64_t p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffull) + (p10 & 0xffffffffull);
+    const uint64_t lo_v = (p00 & 0xffffffffull) | (mid << 32);
+    const uint64_t hi_v = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    return PortableU128(hi_v, lo_v);
+  }
+  constexpr PortableU128 operator+(const PortableU128& o) const noexcept {
+    const uint64_t l = lo + o.lo;
+    return PortableU128(hi + o.hi + (l < lo ? 1ull : 0ull), l);
+  }
+  constexpr PortableU128& operator+=(const PortableU128& o) noexcept { *this = *this + o; return *this; }
+  constexpr PortableU128 operator|(const PortableU128& o) const noexcept { return PortableU128(hi | o.hi, lo | o.lo); }
+  constexpr PortableU128 operator<<(unsigned s) const noexcept {
+    if (s == 0) return *this;
+    if (s >= 128) return PortableU128(0, 0);
+    if (s >= 64) return PortableU128(lo << (s - 64), 0);
+    return PortableU128((hi << s) | (lo >> (64 - s)), lo << s);
+  }
+  constexpr PortableU128 operator>>(unsigned s) const noexcept {
+    if (s == 0) return *this;
+    if (s >= 128) return PortableU128(0, 0);
+    if (s >= 64) return PortableU128(0, hi >> (s - 64));
+    return PortableU128(hi >> s, (lo >> s) | (hi << (64 - s)));
+  }
+  constexpr PortableU128 operator*(const PortableU128& o) const noexcept {
+    const PortableU128 low = mul64(lo, o.lo);
+    return PortableU128(low.hi + lo * o.hi + hi * o.lo, low.lo);
+  }
+  constexpr explicit operator uint64_t() const noexcept { return lo; }
+  constexpr explicit operator uint32_t() const noexcept { return static_cast<uint32_t>(lo); }
+};
+using EngramU128 = PortableU128;
+#else
+using EngramU128 = __uint128_t;
+#endif
+
 uint64_t mulmod_u64(uint64_t a, uint64_t b, uint64_t m) noexcept {
+#if defined(__SIZEOF_INT128__)
   return static_cast<uint64_t>((static_cast<__uint128_t>(a) * b) % m);
+#else
+  uint64_t res = 0;
+  a %= m;
+  b %= m;
+  while (b > 0) {
+    if (b & 1ull) {
+      res = (res >= m - a) ? (res - (m - a)) : (res + a);
+    }
+    a = (a >= m - a) ? (a - (m - a)) : (a + a);
+    b >>= 1u;
+  }
+  return res;
+#endif
 }
 
 uint64_t powmod_u64(uint64_t base, uint64_t exp, uint64_t mod) noexcept {
@@ -96,8 +159,8 @@ bool is_prime_u64(uint64_t n) noexcept {
 
 // Exact NumPy SeedSequence (pool_size=4) + PCG64 (XSL-RR-128/64) + Lemire bounded uint64.
 struct NumpyPcg64 {
-  __uint128_t state = 0;
-  __uint128_t inc = 0;
+  EngramU128 state = 0;
+  EngramU128 inc = 0;
 
   static uint32_t hashmix(uint32_t value, uint32_t& hash_const) noexcept {
     value ^= hash_const;
@@ -151,18 +214,18 @@ struct NumpyPcg64 {
     auto u64_at = [&](size_t idx) -> uint64_t {
       return static_cast<uint64_t>(st32[2 * idx]) | (static_cast<uint64_t>(st32[2 * idx + 1]) << 32U);
     };
-    const __uint128_t initstate = (static_cast<__uint128_t>(u64_at(0)) << 64U) | u64_at(1);
-    const __uint128_t initseq = (static_cast<__uint128_t>(u64_at(2)) << 64U) | u64_at(3);
+    const EngramU128 initstate = (EngramU128(u64_at(0)) << 64U) | EngramU128(u64_at(1));
+    const EngramU128 initseq = (EngramU128(u64_at(2)) << 64U) | EngramU128(u64_at(3));
     state = 0;
-    inc = (initseq << 1U) | static_cast<__uint128_t>(1U);
+    inc = (initseq << 1U) | EngramU128(1U);
     step();
     state += initstate;
     step();
   }
 
   void step() noexcept {
-    static constexpr __uint128_t kMult =
-        (static_cast<__uint128_t>(2549297995355413924ULL) << 64U) | 4865540595714422341ULL;
+    static constexpr EngramU128 kMult =
+        (EngramU128(2549297995355413924ULL) << 64U) | EngramU128(4865540595714422341ULL);
     state = state * kMult + inc;
   }
 
@@ -178,12 +241,12 @@ struct NumpyPcg64 {
     if (rng_inclusive == 0) return 0;
     if (rng_inclusive == std::numeric_limits<uint64_t>::max()) return next_u64();
     const uint64_t bound = rng_inclusive + 1ULL;
-    __uint128_t m = static_cast<__uint128_t>(next_u64()) * bound;
+    EngramU128 m = EngramU128(next_u64()) * EngramU128(bound);
     uint64_t leftover = static_cast<uint64_t>(m);
     if (leftover < bound) {
       const uint64_t threshold = (0ULL - bound) % bound;
       while (leftover < threshold) {
-        m = static_cast<__uint128_t>(next_u64()) * bound;
+        m = EngramU128(next_u64()) * EngramU128(bound);
         leftover = static_cast<uint64_t>(m);
       }
     }

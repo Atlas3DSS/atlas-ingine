@@ -30,14 +30,30 @@ inline float softplus_f32(float x) noexcept {
   return std::log1p(std::exp(x));
 }
 
-void l2_normalize_heads(std::span<float> x, int num_heads, int head_dim, float eps) {
+void l2_normalize_heads(std::span<float> x, int num_heads, int head_dim, float eps, bool rsqrt_add_eps = false) {
   for (int h = 0; h < num_heads; ++h) {
     float* ptr = x.data() + static_cast<std::size_t>(h) * head_dim;
     double sum_sq = 0.0;
     for (int d = 0; d < head_dim; ++d) sum_sq += double(ptr[d]) * double(ptr[d]);
-    const float inv = 1.0f / std::max(static_cast<float>(std::sqrt(sum_sq)), eps);
+    const float inv = rsqrt_add_eps ? static_cast<float>(1.0 / std::sqrt(sum_sq + double(eps)))
+                                    : (1.0f / std::max(static_cast<float>(std::sqrt(sum_sq)), eps));
     for (int d = 0; d < head_dim; ++d) ptr[d] *= inv;
   }
+}
+
+float decode_e4m3fn_cpu(std::uint8_t b) noexcept {
+  const std::uint32_t s = (b >> 7) & 1u;
+  const std::uint32_t e = (b >> 3) & 0xfu;
+  const std::uint32_t m = b & 0x7u;
+  float v = 0.0f;
+  if (e == 0) {
+    v = std::ldexp(static_cast<float>(m), -9);
+  } else if (e == 15 && m == 7) {
+    return 0.0f;
+  } else {
+    v = std::ldexp(static_cast<float>(8u + m), static_cast<int>(e) - 10);
+  }
+  return s ? -v : v;
 }
 
 }  // namespace
@@ -100,6 +116,36 @@ void matvec_f32(std::span<const float> w, std::span<const float> x, int out_feat
     });
   }
   for (auto& th : pool) th.join();
+}
+
+void fp8_block_matvec_f32(std::span<const std::uint8_t> w_e4m3, std::span<const float> scale_inv,
+                          std::span<const float> x, int out_features, int in_features, int block_n, int block_k,
+                          std::span<float> y) {
+  if (out_features <= 0 || in_features <= 0 || block_n <= 0 || block_k <= 0 ||
+      static_cast<int>(x.size()) != in_features || static_cast<int>(y.size()) != out_features ||
+      w_e4m3.size() != static_cast<std::size_t>(out_features) * static_cast<std::size_t>(in_features)) {
+    throw std::invalid_argument("fp8_block_matvec_f32: dimension mismatch");
+  }
+  const int scale_rows = (out_features + block_n - 1) / block_n;
+  const int scale_cols = (in_features + block_k - 1) / block_k;
+  if (scale_inv.size() != static_cast<std::size_t>(scale_rows) * static_cast<std::size_t>(scale_cols)) {
+    throw std::invalid_argument("fp8_block_matvec_f32: scale_inv size mismatch");
+  }
+  for (int r = 0; r < out_features; ++r) {
+    const std::uint8_t* w_row = w_e4m3.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(in_features);
+    const float* s_row = scale_inv.data() + static_cast<std::size_t>(r / block_n) * static_cast<std::size_t>(scale_cols);
+    double acc = 0.0;
+    for (int cb = 0; cb < scale_cols; ++cb) {
+      const int c0 = cb * block_k;
+      const int c1 = std::min(in_features, c0 + block_k);
+      double tile = 0.0;
+      for (int c = c0; c < c1; ++c) {
+        tile += static_cast<double>(decode_e4m3fn_cpu(w_row[c])) * static_cast<double>(x[static_cast<std::size_t>(c)]);
+      }
+      acc += tile * static_cast<double>(s_row[cb]);
+    }
+    y[static_cast<std::size_t>(r)] = static_cast<float>(acc);
+  }
 }
 
 void hc_mix_f32(std::span<const float> x, std::span<const float> w_norm, std::span<const float> w_down,
@@ -289,7 +335,7 @@ void gdn_step_sigmoid_f32(std::span<const float> qkv_mixed, std::span<const floa
                           std::span<const float> ssm_a_neg, std::span<const float> ssm_norm_weight, float rms_eps,
                           int conv_kernel, int num_k_heads, int num_v_heads, int head_dim,
                           std::vector<float>& conv_state, std::vector<float>& recurrent_state,
-                          std::span<float> out_vdim) {
+                          std::span<float> out_vdim, bool repeat_interleave) {
   const int k_dim_total = num_k_heads * head_dim;
   const int v_dim_total = num_v_heads * head_dim;
   const int conv_dim = 2 * k_dim_total + v_dim_total;
@@ -307,8 +353,8 @@ void gdn_step_sigmoid_f32(std::span<const float> qkv_mixed, std::span<const floa
   std::vector<float> k(conv_out.begin() + k_dim_total, conv_out.begin() + 2 * k_dim_total);
   std::span<const float> v(conv_out.data() + 2 * k_dim_total, static_cast<std::size_t>(v_dim_total));
 
-  l2_normalize_heads(q, num_k_heads, head_dim, rms_eps);
-  l2_normalize_heads(k, num_k_heads, head_dim, rms_eps);
+  l2_normalize_heads(q, num_k_heads, head_dim, rms_eps, repeat_interleave);
+  l2_normalize_heads(k, num_k_heads, head_dim, rms_eps, repeat_interleave);
 
   const float q_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
   const std::size_t need_rec =
@@ -317,11 +363,11 @@ void gdn_step_sigmoid_f32(std::span<const float> qkv_mixed, std::span<const floa
     recurrent_state.assign(need_rec, 0.0f);
   }
 
+  const int group_size = std::max(1, num_v_heads / num_k_heads);
   std::vector<float> raw_out(static_cast<std::size_t>(head_dim));
   std::vector<float> normed_out(static_cast<std::size_t>(head_dim));
   for (int vh = 0; vh < num_v_heads; ++vh) {
-    // GGUF qwen4exp tiles Q/K heads across V heads via ggml_repeat_4d (iq1 = iv1 % num_k_heads).
-    const int kh = vh % num_k_heads;
+    const int kh = repeat_interleave ? (vh / group_size) : (vh % num_k_heads);
     const float* qh = q.data() + static_cast<std::size_t>(kh) * head_dim;
     const float* khp = k.data() + static_cast<std::size_t>(kh) * head_dim;
     const float* vhp = v.data() + static_cast<std::size_t>(vh) * head_dim;
@@ -364,7 +410,7 @@ std::vector<int> qsa_select_positions_f32(std::span<const float> q_idx_raw, std:
                                           std::span<const float> idx_q_norm, std::span<const float> idx_k_norm,
                                           float rms_eps, float rope_theta, int rotary_dim, int idx_heads, int idx_dim,
                                           int compress_ratio, int top_k_budget, int pos,
-                                          std::vector<float>& idx_k_cache) {
+                                          std::vector<float>& idx_k_cache, bool exact_tail_only) {
   if (compress_ratio <= 0 || top_k_budget <= 0 || pos < 0) {
     throw std::invalid_argument("qsa_select_positions_f32: invalid QSA parameters");
   }
@@ -373,8 +419,12 @@ std::vector<int> qsa_select_positions_f32(std::span<const float> q_idx_raw, std:
   std::copy_n(k_idx_raw.data(), idx_dim, idx_k_cache.data() + static_cast<std::size_t>(pos) * idx_dim);
 
   const int n_kv = pos + 1;
-  const int width = std::min(n_kv, top_k_budget + compress_ratio - 1);
-  if (n_kv <= width) {
+  const int n_complete_blocks = n_kv / compress_ratio;
+  const int tail_start = n_complete_blocks * compress_ratio;
+  const int k_blks = std::max(1, top_k_budget / compress_ratio);
+  const int width = exact_tail_only ? std::min(n_kv, k_blks * compress_ratio + (n_kv - tail_start))
+                                    : std::min(n_kv, top_k_budget + compress_ratio - 1);
+  if (exact_tail_only ? (n_complete_blocks <= k_blks) : (n_kv <= width)) {
     std::vector<int> all(static_cast<std::size_t>(n_kv));
     std::iota(all.begin(), all.end(), 0);
     return all;
@@ -389,8 +439,6 @@ std::vector<int> qsa_select_positions_f32(std::span<const float> q_idx_raw, std:
   ingine::backends::qwen38::apply_partial_rope_neox(q_idx, idx_heads, idx_dim, rotary_dim, pos, rope_theta);
 
   // Score every complete block b in [0, n_complete_blocks).
-  const int n_complete_blocks = n_kv / compress_ratio;
-  const int tail_start = n_complete_blocks * compress_ratio;
   std::vector<float> block_scores(static_cast<std::size_t>(n_complete_blocks), 0.0f);
   std::vector<float> k_pool(static_cast<std::size_t>(idx_dim));
   std::vector<float> k_rot(static_cast<std::size_t>(idx_dim));

@@ -754,7 +754,7 @@ nlohmann::ordered_json run_suite2_synth(const std::filesystem::path& maya_dir, c
       check(false, "required glm5-synth fixture or oracle dump missing: " + missing.string());
     } else {
       std::printf("glm5_gpu_gate1: skip suite2_synth (missing fixture: %s; set INGINE_GLM5_MAYA_DIR or GLM5_MAYA_DIR)\n",
-                  missing.c_str());
+                  missing.string().c_str());
     }
     if (state != nullptr) {
       state->ran = false;

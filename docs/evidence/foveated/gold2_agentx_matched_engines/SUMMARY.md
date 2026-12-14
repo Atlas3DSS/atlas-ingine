@@ -2,14 +2,14 @@
 
 # Gold Proof #2: Matched 1x RTX PRO 6000 Blackwell Official SemiAnalysis AgentX Comparison
 
-- **Queue item:** `#1721` (`gold-proof-2-agentx-matched-external-engines-20261130`)
+- **Run key:** `gold-proof-2-agentx-matched-external-engines-20261130`
 - **Hardware:** 1x NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GiB VRAM, `sm_120a`, workstation GPU 1 UUID `GPU-[redacted]`), isolated from GPU 0 (RTX 3090) and local_4090 (RTX 4090).
 - **Client harness:** Official `agentx-harness==1.0.14` (`aiperf`) on client-host CPU-only (`CUDA_VISIBLE_DEVICES=""`, `8t / 48G`) over `127.0.0.1` SSH reverse tunnel.
 - **Workload:** Full unfiltered `semianalysis_cc_traces_weka_062126` (`393/393` traces), `900s` profiling duration, `c=4`, `seed=42`, `--warmup-grace-period 1800`, zero `--unsafe-override`, `ignore_eos=true` pre-verified on every server.
 
 ## Comparison A: Exact Same Model `Inkling-2-Mini`
 
-| Metric | `atlas-ingine` (NVFP4, FP8 KV, 44 GiB VRAM park, `att-49b5d2bf`) | `llama.cpp-inkling2-mini` (Q8_0 GGUF, `-no-kvu` 4x524K slots, `q8_0` KV, FA=on) | Ratio (`atlas-ingine` / `llama.cpp`) |
+| Metric | `atlas-ingine` (NVFP4, FP8 KV, 44 GiB VRAM park) | `llama.cpp-inkling2-mini` (Q8_0 GGUF, `-no-kvu` 4x524K slots, `q8_0` KV, FA=on) | Ratio (`atlas-ingine` / `llama.cpp`) |
 |---|---|---|---|
 | **Official `submission_valid`** | **`true`** (TTFT cov `99.0%`, ITL cov `100.0%`) | **`false`** (`insufficient_profile_metric_coverage`: TTFT `33.2%`, ITL `68.0%`) | PASS vs FAIL |
 | **Completed OK / Err** | **`189 / 189`** (`0` err, `0` OSL mismatch) | **`49 / 49`** (`0` err, `0` OSL mismatch) | **3.86x** |

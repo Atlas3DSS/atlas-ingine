@@ -77,11 +77,17 @@ HugePageMapping alloc_aligned_or_huge(std::size_t align, std::size_t bytes, cons
     if (m.ptr != nullptr) return m;
   }
   void* ptr = nullptr;
+#if defined(_WIN32)
+  (void)what;
+  ptr = ::_aligned_malloc(bytes, align);
+  if (!ptr) return {};
+#else
   const int rc = ::posix_memalign(&ptr, align, bytes);
   if (rc != 0) {
     if (rc == ENOMEM) return {};
     throw std::runtime_error(std::string(what) + " failed: " + std::strerror(rc));
   }
+#endif
   HugePageMapping out;
   out.ptr = ptr;
   out.mapped_bytes = bytes;
@@ -89,6 +95,15 @@ HugePageMapping alloc_aligned_or_huge(std::size_t align, std::size_t bytes, cons
 }
 
 std::uint64_t read_meminfo_kib(const char* target_key) {
+#if defined(_WIN32)
+  MEMORYSTATUSEX ms{};
+  ms.dwLength = sizeof(ms);
+  if (::GlobalMemoryStatusEx(&ms)) {
+    if (std::strcmp(target_key, "MemTotal:") == 0) return static_cast<std::uint64_t>(ms.ullTotalPhys);
+    if (std::strcmp(target_key, "MemAvailable:") == 0) return static_cast<std::uint64_t>(ms.ullAvailPhys);
+  }
+  return 0;
+#else
   std::ifstream in("/proc/meminfo");
   std::string key;
   std::uint64_t val = 0;
@@ -97,6 +112,7 @@ std::uint64_t read_meminfo_kib(const char* target_key) {
     if (key == target_key) return val * 1024ull;
   }
   return 0;
+#endif
 }
 
 struct CpuStreamObj {

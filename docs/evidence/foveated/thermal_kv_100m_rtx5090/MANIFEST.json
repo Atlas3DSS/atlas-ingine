@@ -9,7 +9,7 @@
  "files": [
   {
    "file": "VERDICT_REPORT.md",
-   "sha256": "cd53791ef17a16c3112a61bcc932c02f7901df86cf72ced3b743e0fb7acd86e0",
+   "sha256": "fa83e10d0119e03f6c3c159d77466823d9c32e19e426182ffe3969d386878166",
    "source_sha256": "3f5f3073f11a7e2c93a86e559e6200ecf7a0827aea6ce4a17eb3c2ccadbf3271",
    "redactions": {
     "gpu_uuid": 1,
@@ -17,7 +17,8 @@
     "host_client": 2,
     "region": 1,
     "link_to_unpublished_file": 5,
-    "scope_line_added": 1
+    "scope_line_added": 1,
+    "public_hygiene_scrub": 1
    }
   },
   {
@@ -58,9 +59,11 @@
   },
   {
    "file": "commit_verify.txt",
-   "sha256": "a0f993c9bc52c7b5d590d0e41ea8fb54b7eceb167e787053c3f521e67602acf9",
+   "sha256": "f0111eddd45cb5b2542120e2fef99caca8bcdd3991fe83df6d2f6b8d0f0fbb18",
    "source_sha256": "a0f993c9bc52c7b5d590d0e41ea8fb54b7eceb167e787053c3f521e67602acf9",
-   "redactions": {}
+   "redactions": {
+    "public_hygiene_scrub": 1
+   }
   },
   {
    "file": "cpu_100m_overflow.log",
@@ -76,9 +79,11 @@
   },
   {
    "file": "cpu_thermal_kv_1021.log",
-   "sha256": "000be6ef77e090f892aa1f33e026c8db887920dc23545d520990d02afbed679b",
+   "sha256": "216169f1ce4f99b3f21e49dd61663b26fa4ba7fc458ba0dc059c48edcc2dcc36",
    "source_sha256": "000be6ef77e090f892aa1f33e026c8db887920dc23545d520990d02afbed679b",
-   "redactions": {}
+   "redactions": {
+    "public_hygiene_scrub": 1
+   }
   },
   {
    "file": "cpu_serve_elastic_kv_policy.log",
