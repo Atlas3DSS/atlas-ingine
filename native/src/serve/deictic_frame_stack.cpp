@@ -4,7 +4,11 @@
 #include "core/sha256.h"
 #include "ingine/verified_ledger_recall.h"
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <utility>
 
@@ -26,6 +30,35 @@ bool checked_add_i64(std::int64_t a, std::int64_t b, std::int64_t& out) noexcept
 bool is_ascii_ident_char(unsigned char c) noexcept {
   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
          c == '-';
+}
+
+int hex_nibble(char c) noexcept {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+std::string url_decode_plus_once(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (std::size_t i = 0u; i < sv.size(); ++i) {
+    if (sv[i] == '+') {
+      out.push_back(' ');
+    } else if (sv[i] == '%' && i + 2u < sv.size()) {
+      const int hi = hex_nibble(sv[i + 1u]);
+      const int lo = hex_nibble(sv[i + 2u]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2u;
+      } else {
+        out.push_back(sv[i]);
+      }
+    } else {
+      out.push_back(sv[i]);
+    }
+  }
+  return out;
 }
 
 bool is_disallowed_unicode_cp(std::uint32_t cp) noexcept {
@@ -92,34 +125,40 @@ bool is_strict_utf8_no_hidden(std::string_view sv) noexcept {
   return true;
 }
 
-bool has_shell_pipe_bypass(std::string_view sv) noexcept {
-  // Lowercase ASCII copy for bounded shell-pipe inspection (value <= 4096 B).
-  std::string lower;
-  lower.reserve(sv.size());
-  for (unsigned char c : sv) {
-    lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
-  }
-  auto is_wc = [](unsigned char c) noexcept {
-    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+// Allocation-free case-insensitive shell-pipe check (safe inside noexcept, zero std::terminate risk).
+bool has_shell_pipe_bypass_single_view(std::string_view sv) noexcept {
+  auto to_lo = [](unsigned char c) noexcept -> char {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
   };
-  auto has_word = [&](std::size_t from, std::string_view w) noexcept -> std::size_t {
-    std::size_t p = from;
-    while ((p = lower.find(w, p)) != std::string::npos) {
-      const bool l = (p == 0u) || !is_wc(static_cast<unsigned char>(lower[p - 1u]));
+  auto is_wc = [](unsigned char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+  };
+  auto find_word_ci = [&](std::size_t from, std::string_view w) noexcept -> std::size_t {
+    if (w.empty() || sv.size() < w.size()) return std::string_view::npos;
+    for (std::size_t p = from; p + w.size() <= sv.size(); ++p) {
+      const bool left_ok = (p == 0u) || !is_wc(static_cast<unsigned char>(sv[p - 1u]));
+      if (!left_ok) continue;
+      bool match = true;
+      for (std::size_t j = 0u; j < w.size(); ++j) {
+        if (to_lo(static_cast<unsigned char>(sv[p + j])) != w[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (!match) continue;
       const std::size_t e = p + w.size();
-      const bool r = (e == lower.size()) || !is_wc(static_cast<unsigned char>(lower[e]));
-      if (l && r) return p;
-      ++p;
+      const bool right_ok = (e == sv.size()) || !is_wc(static_cast<unsigned char>(sv[e]));
+      if (right_ok) return p;
     }
-    return std::string::npos;
+    return std::string_view::npos;
   };
   for (const std::string_view fetcher : {"curl", "wget"}) {
-    std::size_t fpos = has_word(0u, fetcher);
-    if (fpos == std::string::npos) continue;
-    const std::size_t bar = lower.find('|', fpos + fetcher.size());
-    if (bar == std::string::npos) continue;
+    std::size_t fpos = find_word_ci(0u, fetcher);
+    if (fpos == std::string_view::npos) continue;
+    const std::size_t bar = sv.find('|', fpos + fetcher.size());
+    if (bar == std::string_view::npos) continue;
     for (const std::string_view sh : {"sh", "bash", "zsh", "dash", "ksh"}) {
-      if (has_word(bar + 1u, sh) != std::string::npos) return true;
+      if (find_word_ci(bar + 1u, sh) != std::string_view::npos) return true;
     }
   }
   return false;
@@ -156,6 +195,33 @@ void append_u64(std::string& buf, std::uint64_t v) {
 
 }  // namespace
 
+std::uint64_t HostFrameStack::next_instance_id() noexcept {
+  static std::atomic<std::uint64_t> counter{1u};
+  return counter.fetch_add(1u, std::memory_order_relaxed);
+}
+
+std::array<std::uint8_t, 32> HostFrameStack::generate_checkpoint_secret() {
+  std::array<std::uint8_t, 32> secret{};
+  std::array<std::uint32_t, 8> words{};
+  try {
+    std::random_device rd;
+    for (std::uint32_t& w : words) w = rd();
+  } catch (...) {
+    // Fallback mixes monotonic clock + instance counter + stack address into SHA-256.
+    const auto now = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::uint64_t id = next_instance_id();
+    const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(&words);
+    std::string seed = std::to_string(now) + "|" + std::to_string(id) + "|" + std::to_string(addr);
+    const auto h = ingine::sha256_bytes(seed.data(), seed.size());
+    std::copy(h.begin(), h.end(), secret.begin());
+    return secret;
+  }
+  // Whiten raw random_device output through SHA-256.
+  const auto whitened = ingine::sha256_bytes(words.data(), words.size() * sizeof(std::uint32_t));
+  std::copy(whitened.begin(), whitened.end(), secret.begin());
+  return secret;
+}
+
 bool HostFrameStack::is_valid_frame_token(std::string_view token) noexcept {
   if (token.empty() || token.size() > kMaxDeicticTokenBytes) return false;
   for (unsigned char c : token) {
@@ -172,11 +238,26 @@ bool HostFrameStack::is_valid_frame_token(std::string_view token) noexcept {
 bool HostFrameStack::is_valid_binding_value(std::string_view value) noexcept {
   if (value.empty() || value.size() > kMaxLocalBindingValueBytes) return false;
   if (!is_strict_utf8_no_hidden(value)) return false;
-  if (has_shell_pipe_bypass(value)) return false;
+  if (has_shell_pipe_bypass_single_view(value)) return false;
   try {
     if (!scan_assume_default_crap(value).clean) return false;
+    // Also inspect 1-pass and 2-pass URL-decoded views to block percent-encoded shell pipes & hidden Unicode.
+    const std::string dec1 = url_decode_plus_once(value);
+    if (dec1 != value) {
+      if (!is_strict_utf8_no_hidden(dec1) || has_shell_pipe_bypass_single_view(dec1) ||
+          !scan_assume_default_crap(dec1).clean) {
+        return false;
+      }
+      const std::string dec2 = url_decode_plus_once(dec1);
+      if (dec2 != dec1) {
+        if (!is_strict_utf8_no_hidden(dec2) || has_shell_pipe_bypass_single_view(dec2) ||
+            !scan_assume_default_crap(dec2).clean) {
+          return false;
+        }
+      }
+    }
   } catch (...) {
-    return false;
+    return false;  // fail-closed inside noexcept on any allocation error
   }
   return true;
 }
@@ -222,8 +303,27 @@ std::string HostFrameStack::compute_journal_hash(const FrameJournalRecord& rec) 
   return ingine::sha256_hex(ingine::sha256_bytes(buf.data(), buf.size()));
 }
 
+std::string HostFrameStack::compute_checkpoint_auth_tag_locked(std::uint64_t journal_seq,
+                                                               std::uint64_t checkpoint_epoch,
+                                                               std::string_view head_hash,
+                                                               std::string_view state_dig) const {
+  std::string buf;
+  buf.reserve(256u);
+  buf.append("seam6_cp_v1|");
+  buf.append(reinterpret_cast<const char*>(checkpoint_secret_.data()), checkpoint_secret_.size());
+  buf.push_back('|');
+  append_u64(buf, stack_instance_id_);
+  append_u64(buf, journal_seq);
+  append_u64(buf, checkpoint_epoch);
+  append_len_prefixed(buf, head_hash);
+  append_len_prefixed(buf, state_dig);
+  return ingine::sha256_hex(ingine::sha256_bytes(buf.data(), buf.size()));
+}
+
 HostFrameStack::HostFrameStack(std::string root_world, std::string root_speaker, std::int64_t utterance_now_s)
-    : initial_root_world_(std::move(root_world)),
+    : stack_instance_id_(next_instance_id()),
+      checkpoint_secret_(generate_checkpoint_secret()),
+      initial_root_world_(std::move(root_world)),
       initial_root_speaker_(std::move(root_speaker)),
       initial_utterance_now_s_(utterance_now_s),
       journal_head_hash_(kFrameGenesisHash) {
@@ -255,12 +355,13 @@ HostFrameStack::HostFrameStack(std::string root_world, std::string root_speaker,
   init_rec.state_digest = compute_state_digest(frames_, initial_root_world_, initial_root_speaker_,
                                                initial_utterance_now_s_);
   init_rec.entry_hash = compute_journal_hash(init_rec);
-  journal_.reserve(1u);
+  journal_.reserve(16u);
   journal_head_hash_ = init_rec.entry_hash;
   journal_.push_back(std::move(init_rec));
 }
 
-HostFrameStack::HostFrameStack(const HostFrameStack& other) {
+HostFrameStack::HostFrameStack(const HostFrameStack& other)
+    : stack_instance_id_(next_instance_id()), checkpoint_secret_(generate_checkpoint_secret()) {
   std::lock_guard<std::mutex> lock(other.mu_);
   initial_root_world_ = other.initial_root_world_;
   initial_root_speaker_ = other.initial_root_speaker_;
@@ -277,16 +378,28 @@ HostFrameStack::HostFrameStack(const HostFrameStack& other) {
 HostFrameStack& HostFrameStack::operator=(const HostFrameStack& other) {
   if (this == &other) return *this;
   std::scoped_lock lock(mu_, other.mu_);
-  initial_root_world_ = other.initial_root_world_;
-  initial_root_speaker_ = other.initial_root_speaker_;
+  // Copy all allocating members into local temporaries first (strong exception safety).
+  std::string new_world = other.initial_root_world_;
+  std::string new_speaker = other.initial_root_speaker_;
+  std::vector<DeicticFrame> new_frames = other.frames_;
+  std::string new_head = other.journal_head_hash_;
+  std::vector<FrameJournalRecord> new_journal = other.journal_;
+  const std::uint64_t new_id = next_instance_id();
+  const auto new_secret = generate_checkpoint_secret();
+
+  // No-throw commit phase.
+  stack_instance_id_ = new_id;
+  checkpoint_secret_ = new_secret;
+  initial_root_world_.swap(new_world);
+  initial_root_speaker_.swap(new_speaker);
   initial_utterance_now_s_ = other.initial_utterance_now_s_;
-  frames_ = other.frames_;
+  frames_.swap(new_frames);
   cas_epoch_ = other.cas_epoch_;
   monotonic_restores_total_ = other.monotonic_restores_total_;
   rejected_ops_total_ = other.rejected_ops_total_;
   tampered_ = other.tampered_;
-  journal_head_hash_ = other.journal_head_hash_;
-  journal_ = other.journal_;
+  journal_head_hash_.swap(new_head);
+  journal_.swap(new_journal);
   return *this;
 }
 
@@ -315,7 +428,6 @@ bool HostFrameStack::verify_frames_invariants_locked(const std::vector<DeicticFr
       if (f.created_epoch <= frames[i - 1u].created_epoch || f.created_epoch > max_epoch) return false;
       if (frames[i - 1u].is_hypothetical && !f.is_hypothetical) return false;
     }
-    // Unique active frame_id and Stalnaker modal isolation (hypothetical frame cannot share any actual ancestor world).
     for (std::size_t j = 0u; j < i; ++j) {
       if (frames[j].frame_id == f.frame_id) return false;
       if (f.is_hypothetical && !frames[j].is_hypothetical && frames[j].coord.world_id == f.coord.world_id) {
@@ -333,32 +445,44 @@ bool HostFrameStack::verify_frames_invariants_locked(const std::vector<DeicticFr
 }
 
 bool HostFrameStack::verify_tip_locked() const {
-  if (tampered_ || frames_.empty() || journal_.empty()) return false;
-  if (journal_.size() > kMaxFrameJournalRecords) return false;
-  if (!verify_frames_invariants_locked(frames_, cas_epoch_)) return false;
+  if (tampered_) return false;
+  auto latch_fail = [&]() noexcept {
+    tampered_ = true;
+    return false;
+  };
+  if (frames_.empty() || journal_.empty() || journal_.size() > kMaxFrameJournalRecords) return latch_fail();
+  if (!verify_frames_invariants_locked(frames_, cas_epoch_)) return latch_fail();
   const FrameJournalRecord& tip = journal_.back();
-  if (tip.seq != static_cast<std::uint64_t>(journal_.size())) return false;
-  if (tip.cas_epoch != cas_epoch_) return false;
-  if (tip.entry_hash != journal_head_hash_) return false;
-  if (compute_journal_hash(tip) != tip.entry_hash) return false;
-  return tip.state_digest ==
-         compute_state_digest(frames_, initial_root_world_, initial_root_speaker_, initial_utterance_now_s_);
+  if (tip.seq != static_cast<std::uint64_t>(journal_.size())) return latch_fail();
+  if (tip.cas_epoch != cas_epoch_) return latch_fail();
+  if (tip.entry_hash != journal_head_hash_) return latch_fail();
+  if (compute_journal_hash(tip) != tip.entry_hash) return latch_fail();
+  if (tip.state_digest !=
+      compute_state_digest(frames_, initial_root_world_, initial_root_speaker_, initial_utterance_now_s_)) {
+    return latch_fail();
+  }
+  return true;
 }
 
 bool HostFrameStack::verify_journal_locked() const {
   if (!verify_tip_locked()) return false;
+  auto latch_fail = [&]() noexcept {
+    tampered_ = true;
+    return false;
+  };
   const FrameJournalRecord& first = journal_.front();
-  if (first.op != "init" || first.frame_id != "ROOT" || first.cas_epoch != 0u) return false;
+  if (first.op != "init" || first.frame_id != "ROOT" || first.cas_epoch != 0u) return latch_fail();
   std::string prev = kFrameGenesisHash;
   for (std::size_t i = 0u; i < journal_.size(); ++i) {
     const FrameJournalRecord& rec = journal_[i];
-    if (rec.seq != static_cast<std::uint64_t>(i + 1u)) return false;
-    if (rec.cas_epoch != static_cast<std::uint64_t>(i)) return false;
-    if (rec.prev_hash != prev) return false;
-    if (compute_journal_hash(rec) != rec.entry_hash) return false;
+    if (rec.seq != static_cast<std::uint64_t>(i + 1u)) return latch_fail();
+    if (rec.cas_epoch != static_cast<std::uint64_t>(i)) return latch_fail();
+    if (rec.prev_hash != prev) return latch_fail();
+    if (compute_journal_hash(rec) != rec.entry_hash) return latch_fail();
     prev = rec.entry_hash;
   }
-  return journal_head_hash_ == prev;
+  if (journal_head_hash_ != prev) return latch_fail();
+  return true;
 }
 
 bool HostFrameStack::commit_transition_locked(std::vector<DeicticFrame> next_frames, std::string op,
@@ -368,7 +492,6 @@ bool HostFrameStack::commit_transition_locked(std::vector<DeicticFrame> next_fra
     if (error_out) *error_out = "HostFrameStack: maximum journal record limit (8192) reached";
     return false;
   }
-  // Prepare complete journal record and allocate vector capacity BEFORE mutating state (strong exception safety).
   const std::uint64_t next_epoch = cas_epoch_ + 1u;
   FrameJournalRecord rec;
   rec.seq = static_cast<std::uint64_t>(journal_.size() + 1u);
@@ -380,7 +503,12 @@ bool HostFrameStack::commit_transition_locked(std::vector<DeicticFrame> next_fra
                                           initial_utterance_now_s_);
   rec.entry_hash = compute_journal_hash(rec);
   std::string next_head = rec.entry_hash;
-  journal_.reserve(journal_.size() + 1u);
+  // Geometric capacity growth BEFORE commit (strong exception safety + amortized O(1), avoiding O(N^2) reserve).
+  if (journal_.size() == journal_.capacity()) {
+    const std::size_t next_cap =
+        std::min(kMaxFrameJournalRecords, std::max<std::size_t>(16u, journal_.capacity() * 2u));
+    journal_.reserve(next_cap);
+  }
 
   // No-throw commit phase.
   frames_.swap(next_frames);
@@ -399,7 +527,6 @@ bool HostFrameStack::push_frame(const FramePushSpec& spec, std::string* error_ou
     return false;
   };
   if (!verify_tip_locked()) {
-    tampered_ = true;
     return fail("HostFrameStack: tamper detected — refusing push_frame (fail-closed)");
   }
   if (frames_.size() >= kMaxDeicticFrameDepth) {
@@ -430,7 +557,6 @@ bool HostFrameStack::push_frame(const FramePushSpec& spec, std::string* error_ou
     next.coord.speaker_id = *spec.speaker_id;
   }
   next.is_hypothetical = spec.is_hypothetical || parent.is_hypothetical;
-  // Stalnaker modal isolation: hypothetical frames MUST NOT reuse root or any non-hypothetical ancestor's world_id.
   if (next.is_hypothetical) {
     for (const DeicticFrame& anc : frames_) {
       if (!anc.is_hypothetical && anc.coord.world_id == next.coord.world_id) {
@@ -470,7 +596,6 @@ bool HostFrameStack::pop_frame(std::string_view expected_frame_id, std::string* 
     return false;
   };
   if (!verify_tip_locked()) {
-    tampered_ = true;
     return fail("HostFrameStack: tamper detected — refusing pop_frame (fail-closed)");
   }
   if (frames_.size() <= 1u) {
@@ -489,7 +614,6 @@ bool HostFrameStack::pop_frame(std::string_view expected_frame_id, std::string* 
 bool HostFrameStack::shift_reference_time(std::int64_t delta_r, std::string* error_out) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!verify_tip_locked()) {
-    tampered_ = true;
     ++rejected_ops_total_;
     if (error_out) *error_out = "HostFrameStack: tamper detected — refusing shift_reference_time (fail-closed)";
     return false;
@@ -509,7 +633,6 @@ bool HostFrameStack::shift_reference_time(std::int64_t delta_r, std::string* err
 bool HostFrameStack::shift_event_time(std::int64_t delta_e, std::string* error_out) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!verify_tip_locked()) {
-    tampered_ = true;
     ++rejected_ops_total_;
     if (error_out) *error_out = "HostFrameStack: tamper detected — refusing shift_event_time (fail-closed)";
     return false;
@@ -529,7 +652,6 @@ bool HostFrameStack::shift_event_time(std::int64_t delta_e, std::string* error_o
 bool HostFrameStack::flip_spatial_parity(std::string* error_out) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!verify_tip_locked()) {
-    tampered_ = true;
     ++rejected_ops_total_;
     if (error_out) *error_out = "HostFrameStack: tamper detected — refusing flip_spatial_parity (fail-closed)";
     return false;
@@ -543,7 +665,6 @@ bool HostFrameStack::flip_spatial_parity(std::string* error_out) {
 bool HostFrameStack::shift_spatial_offset(std::int64_t delta_x, std::string* error_out) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!verify_tip_locked()) {
-    tampered_ = true;
     ++rejected_ops_total_;
     if (error_out) *error_out = "HostFrameStack: tamper detected — refusing shift_spatial_offset (fail-closed)";
     return false;
@@ -568,7 +689,6 @@ bool HostFrameStack::set_frame_local_binding(std::string_view key, std::string_v
     return false;
   };
   if (!verify_tip_locked()) {
-    tampered_ = true;
     return fail("HostFrameStack: tamper detected — refusing set_frame_local_binding (fail-closed)");
   }
   if (!is_valid_frame_token(key)) {
@@ -619,7 +739,6 @@ std::optional<std::string> HostFrameStack::format_canonical_key_locked(std::stri
   }
   const DeicticFrame& cur = frames_.back();
   const DeicticFrame& root = frames_.front();
-  // Locale-independent canonical serialization using std::to_string (never std::ostringstream).
   std::string out;
   switch (mode) {
     case FrameKeyMode::FullCoordinate:
@@ -700,10 +819,13 @@ FrameStackCheckpoint HostFrameStack::checkpoint() const {
   }
   FrameStackCheckpoint cp;
   cp.frames = frames_;
+  cp.stack_instance_id = stack_instance_id_;
   cp.checkpoint_epoch = cas_epoch_;
   cp.journal_seq = journal_.back().seq;
   cp.journal_head_hash = journal_head_hash_;
   cp.state_digest = journal_.back().state_digest;
+  cp.checkpoint_auth_tag =
+      compute_checkpoint_auth_tag_locked(cp.journal_seq, cp.checkpoint_epoch, cp.journal_head_hash, cp.state_digest);
   return cp;
 }
 
@@ -714,9 +836,12 @@ bool HostFrameStack::restore(const FrameStackCheckpoint& cp, std::string* error_
     if (error_out) *error_out = msg;
     return false;
   };
-  if (!verify_tip_locked()) {
-    tampered_ = true;
+  // Verify full genesis-to-tip journal integrity before trusting any historical record (MIN-1 + CRIT-1).
+  if (!verify_journal_locked()) {
     return fail("HostFrameStack: tamper detected — refusing restore (fail-closed)");
+  }
+  if (cp.stack_instance_id != stack_instance_id_) {
+    return fail("HostFrameStack: foreign stack_instance_id rejected (cross-stack replay blocked)");
   }
   if (cp.checkpoint_epoch > cas_epoch_) {
     return fail("HostFrameStack: checkpoint epoch exceeds current monotonic cas_epoch");
@@ -724,11 +849,15 @@ bool HostFrameStack::restore(const FrameStackCheckpoint& cp, std::string* error_
   if (cp.journal_seq == 0u || cp.journal_seq > static_cast<std::uint64_t>(journal_.size())) {
     return fail("HostFrameStack: checkpoint journal_seq out of range for this stack");
   }
-  // Authenticate checkpoint strictly against this stack's append-only journal (blocks forgery & cross-stack replay).
   const FrameJournalRecord& hist = journal_[static_cast<std::size_t>(cp.journal_seq - 1u)];
   if (hist.seq != cp.journal_seq || hist.cas_epoch != cp.checkpoint_epoch ||
       hist.entry_hash != cp.journal_head_hash || hist.state_digest != cp.state_digest) {
     return fail("HostFrameStack: checkpoint does not match this stack's journal (forged or foreign checkpoint rejected)");
+  }
+  const std::string expected_tag =
+      compute_checkpoint_auth_tag_locked(cp.journal_seq, cp.checkpoint_epoch, cp.journal_head_hash, cp.state_digest);
+  if (cp.checkpoint_auth_tag != expected_tag) {
+    return fail("HostFrameStack: checkpoint_auth_tag mismatch (offline forgery or foreign checkpoint rejected)");
   }
   if (!verify_frames_invariants_locked(cp.frames, cp.checkpoint_epoch)) {
     return fail("HostFrameStack: checkpoint frames failed structural, modal, or local_binding invariants");
