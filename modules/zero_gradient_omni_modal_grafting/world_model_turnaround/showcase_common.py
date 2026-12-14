@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Shared zero-Qwen MiniMax-H3 FL2VA/Ref2VA + Packet A Plato's Key showcase utilities (#912).
+"""Shared zero-Qwen MiniMax-H3 FL2VA/Ref2VA + Packet A Plato's Key showcase utilities.
 
 Implements the exact pinned seams from:
-  - /mnt/storage/omni_gate2_runs/phase0_912_spinup/OMNI_INKLING_SHOWCASE_VIDEO_AND_RELEASE_SPEC.md
-  - /mnt/storage/omni_local_fallback/run_packetA_fl2va_and_nvfp4_check.py
-  - /mnt/storage/omni_local_fallback/run_packetD_yue2_native_gate0.py
-  - ~/dev_genius/ComfyUI/comfy_extras/nodes_minimax_h3.py
-  - ~/dev_genius/ComfyUI/comfy/ldm/minimax/model.py
-  - ~/dev_genius/ComfyUI/custom_nodes/ComfyUI-MiniMaxH3-Contex-Loop/master_audio_context.py
+  - <storage>/omni_gate2_runs/phase0_912_spinup/OMNI_INKLING_SHOWCASE_VIDEO_AND_RELEASE_SPEC.md
+  - <storage>/omni_local_fallback/run_packetA_fl2va_and_nvfp4_check.py
+  - <storage>/omni_local_fallback/run_packetD_yue2_native_gate0.py
+  - <comfy-root>/comfy_extras/nodes_minimax_h3.py
+  - <comfy-root>/comfy/ldm/minimax/model.py
+  - <comfy-root>/custom_nodes/ComfyUI-MiniMaxH3-Contex-Loop/master_audio_context.py
 
 Zero GPU / zero torch imports happen at module import time so CPU unit tests, preflight
 SHA-256 verification, AV-grid planning, audio slicing, and --dry-run runs stay fast and
@@ -47,53 +47,58 @@ EXPECTED_SINGLE_TAP_KEY_SHA256 = "73f946844d66718338fe317ae7514dc3b95253a7f562cb
 EXPECTED_B0_KEY_SHA256 = "dabbec7a5eb2136a865edd43c8a7b4906f09cf91485a0a48f731a89c1b2c4d50"
 EXPECTED_EXPORTER_SHA256 = "5b4c6445ab5f7bfe3930c688cd4e594b2ad44bf9291c7858aa07de5901fef433"
 
+_STORAGE_ROOT = os.environ.get("ATLAS_OMNI_STORAGE_ROOT", "./omni_assets")
+_WORKSPACE_ROOT = os.environ.get("ATLAS_WORKSPACE_ROOT", ".")
+_COMFY_ROOT = os.environ.get("ATLAS_COMFY_ROOT", f"{_WORKSPACE_ROOT}/ComfyUI")
+_MODELS_ROOT = os.environ.get("ATLAS_MODELS_ROOT", f"{_WORKSPACE_ROOT}/models")
+
 PINNED_OWNER_ASSETS: Dict[str, Dict[str, str]] = {
     "monkey_avatar": {
         "path": os.path.expanduser("~/.local/state/music-video-studio/brand/monkey-avatar.png"),
         "sha256": "1885d3f4531ee2e7e1af45ce2f2ae026fafb3fff2b8b1f08f70622c69cf99b26",
     },
     "kf_01_host_hook": {
-        "path": os.path.expanduser("~/dev_genius/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png"),
+        "path": f"{_WORKSPACE_ROOT}/resin-mega-test-event/trailer/keyframes/kf_01_host_hook.png",
         "sha256": "1f46b7e83a6671a6a3fe4e3e26296cfa6809f067578dc6b90f36458955b9ae61",
     },
     "kf_06_host_cta": {
-        "path": os.path.expanduser("~/dev_genius/resin-mega-test-event/trailer/keyframes/kf_06_host_cta.png"),
+        "path": f"{_WORKSPACE_ROOT}/resin-mega-test-event/trailer/keyframes/kf_06_host_cta.png",
         "sha256": "58ce5e73e22bdfd77d6c1d443fa8c70402020425bdc8fe5bccd72f9394c36b93",
     },
     "owner_manifesto_wav": {
-        "path": os.path.expanduser("~/dev_genius/experiments/kernals/million_tokens_film/owner_voice/owner_manifesto.wav"),
+        "path": f"{_WORKSPACE_ROOT}/experiments/kernals/million_tokens_film/owner_voice/owner_manifesto.wav",
         "sha256": "4ed38f6ca9366e792897b4490981cf515cb20be9c85e67bebbddc55e022f0c11",
     },
     "owner_manifesto_whisper": {
-        "path": os.path.expanduser("~/dev_genius/experiments/kernals/million_tokens_film/owner_voice/owner_manifesto_whisper.json"),
+        "path": f"{_WORKSPACE_ROOT}/experiments/kernals/million_tokens_film/owner_voice/owner_manifesto_whisper.json",
         "sha256": "b936326f7874ef1779fdd2909216d0b3d6a90fa288c0b01edb0c764373e522dd",
     },
 }
 
 DEFAULT_PATHS: Dict[str, str] = {
-    "repo_root": "/mnt/storage/omni-platos-key-dev",
-    "comfy_root": os.path.expanduser("~/dev_genius/ComfyUI"),
-    "comfy_python": os.path.expanduser("~/dev_genius/ComfyUI/.venv/bin/python"),
-    "keys_dir": "/mnt/storage/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7",
-    "inkling_dir": "/mnt/storage/omni_local_fallback/models/inkling",
-    "exporter_bin": "/mnt/storage/omni_local_fallback/build_cpp_platos_key/vision_embed_exporter",
-    "ingine_serve_bin": "/mnt/storage/omni_local_fallback/atlas-ingine-build/apps/serve/ingine-serve",
-    "fl2va_dit_path": os.path.expanduser("~/dev_genius/models/minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
-    "ref2va_dit_path": os.path.expanduser("~/dev_genius/ComfyUI/models/diffusion_models/H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors"),
-    "hybrid_dit_path": os.path.expanduser("~/dev_genius/ComfyUI/models/diffusion_models/H3/minimax_h3_hybrid_fl2va_ref2va_b30-49-int8.safetensors"),
-    "image_dit_path": os.path.expanduser("~/dev_genius/models/minimax_h3_image_pruned_nvfp4.safetensors"),
-    "image_vae_path": os.path.expanduser("~/dev_genius/models/minimax_h3_image_vae_fp16.safetensors"),
-    "video_vae_path": os.path.expanduser("~/dev_genius/models/minimax_h3_video_vae_int8_convrot.safetensors"),
-    "audio_vae_path": os.path.expanduser("~/dev_genius/models/minimax_h3_audio_vae_fp32.safetensors"),
-    "upscaler_path": os.path.expanduser("~/dev_genius/ComfyUI/models/latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"),
+    "repo_root": f"{_STORAGE_ROOT}/omni-platos-key-dev",
+    "comfy_root": _COMFY_ROOT,
+    "comfy_python": f"{_COMFY_ROOT}/.venv/bin/python",
+    "keys_dir": f"{_STORAGE_ROOT}/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7",
+    "inkling_dir": f"{_STORAGE_ROOT}/omni_local_fallback/models/inkling",
+    "exporter_bin": f"{_STORAGE_ROOT}/omni_local_fallback/build_cpp_platos_key/vision_embed_exporter",
+    "ingine_serve_bin": f"{_STORAGE_ROOT}/omni_local_fallback/atlas-ingine-build/apps/serve/ingine-serve",
+    "fl2va_dit_path": f"{_MODELS_ROOT}/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+    "ref2va_dit_path": f"{_COMFY_ROOT}/models/diffusion_models/H3/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+    "hybrid_dit_path": f"{_COMFY_ROOT}/models/diffusion_models/H3/minimax_h3_hybrid_fl2va_ref2va_b30-49-int8.safetensors",
+    "image_dit_path": f"{_MODELS_ROOT}/minimax_h3_image_pruned_nvfp4.safetensors",
+    "image_vae_path": f"{_MODELS_ROOT}/minimax_h3_image_vae_fp16.safetensors",
+    "video_vae_path": f"{_MODELS_ROOT}/minimax_h3_video_vae_int8_convrot.safetensors",
+    "audio_vae_path": f"{_MODELS_ROOT}/minimax_h3_audio_vae_fp32.safetensors",
+    "upscaler_path": f"{_COMFY_ROOT}/models/latent_upscale_models/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
     "siglip2_dir": os.path.expanduser("~/.cache/huggingface/hub/models--google--siglip2-so400m-patch16-512/snapshots/ceea1cba8130d8271436da4828633198c176a775"),
-    "whisper_dir": os.path.expanduser("~/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2/snapshots/4df90f75321148c3a29a9e2351b7ddf8f5b115a8"),
-    "qwen_tts_deps": "/mnt/storage/omni_local_fallback/qwen_tts_deps",
-    "yue2_deps": "/mnt/storage/omni_local_fallback/yue2_deps",
-    "yue2_model_dir": "/mnt/storage/models/yue2/YuE2-3B",
-    "yue2_vae_dir": "/mnt/storage/models/yue2/YuE2-Vae",
-    "got_ocr2_dir": "/mnt/storage/omni_local_fallback/packetB2_ocr_towers/got_ocr2",
-    "got_ocr2_weights": "/mnt/storage/omni_local_fallback/packetB2_ocr_towers/got_ocr2_vision_tower_high_only.safetensors",
+    "whisper_dir": os.path.expanduser("~/.cache/huggingface/hub/models--deepdml--faster-whisper-large-v3-turbo-ct2/snapshots/4df90f75321148c3a9a9e2351b7ddf8f5b115a8"),
+    "qwen_tts_deps": f"{_STORAGE_ROOT}/omni_local_fallback/qwen_tts_deps",
+    "yue2_deps": f"{_STORAGE_ROOT}/omni_local_fallback/yue2_deps",
+    "yue2_model_dir": f"{_STORAGE_ROOT}/models/yue2/YuE2-3B",
+    "yue2_vae_dir": f"{_STORAGE_ROOT}/models/yue2/YuE2-Vae",
+    "got_ocr2_dir": f"{_STORAGE_ROOT}/omni_local_fallback/packetB2_ocr_towers/got_ocr2",
+    "got_ocr2_weights": f"{_STORAGE_ROOT}/omni_local_fallback/packetB2_ocr_towers/got_ocr2_vision_tower_high_only.safetensors",
 }
 
 FFMPEG = (
@@ -1248,7 +1253,7 @@ def load_prebuilt_platos_key_conds(
 
 @dataclasses.dataclass(frozen=True)
 class H3SamplingConfig:
-    """Verified MiniMax-H3 FL2VA/Ref2VA sampling defaults agreed with omni-inkling."""
+    """Verified MiniMax-H3 FL2VA/Ref2VA sampling defaults."""
 
     width: int = 1344
     height: int = 768

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-GPU CPU Unit & End-to-End Dry-Run Test Suite for #912 Showcase Scripts.
+"""Zero-GPU CPU Unit & End-to-End Dry-Run Test Suite for Showcase Scripts.
 
 Verifies without touching any GPU or writing >100 MB to workstation / or /tmp:
   1. MiniMax-H3 exact 17k+5 / 40 Hz / 24 fps AV-grid math & 39-frame phase-aligned chaining.
@@ -14,6 +14,7 @@ Verifies without touching any GPU or writing >100 MB to workstation / or /tmp:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -105,6 +106,7 @@ class TestTraceAndPins(unittest.TestCase):
         self.assertFalse(bad["verified"])
         self.assertTrue(any("tamper/mismatch" in e for e in bad["errors"]))
 
+    @unittest.skipUnless((Path(sc.DEFAULT_PATHS["keys_dir"]) / "inkling_to_h3_concat4_platos_key.safetensors").is_file(), "Requires local pinned Plato's Key artifacts (set ATLAS_OMNI_STORAGE_ROOT)")
     def test_real_pinned_assets_and_keys_verify_fail_closed(self) -> None:
         for name, spec in sc.PINNED_OWNER_ASSETS.items():
             res = sc.verify_pinned_file(Path(spec["path"]), spec["sha256"], label=name)
@@ -119,6 +121,7 @@ class TestTraceAndPins(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sc.verify_pinned_file(c4, "0" * 64, label="concat4_bad_pin")
 
+    @unittest.skipUnless(Path(sc.PINNED_OWNER_ASSETS["owner_manifesto_wav"]["path"]).is_file(), "Requires local voice assets (set ATLAS_WORKSPACE_ROOT)")
     def test_real_owner_timbre_selector_and_ocr_metrics(self) -> None:
         sel = sc.select_clean_owner_timbre_excerpt(
             Path(sc.PINNED_OWNER_ASSETS["owner_manifesto_whisper"]["path"]),
@@ -162,6 +165,7 @@ class TestEndToEndDryRuns(unittest.TestCase):
     def tearDown(self) -> None:
         shutil.rmtree(self.work, ignore_errors=True)
 
+    @unittest.skipUnless((Path(sc.DEFAULT_PATHS["keys_dir"]) / "inkling_to_h3_concat4_platos_key.safetensors").is_file(), "Requires local pinned Plato's Key artifacts (set ATLAS_OMNI_STORAGE_ROOT)")
     def test_national_anthem_dry_run_both_modes_and_b0(self) -> None:
         out_dir = self.work / "anthem_run"
         rc = anthem.main(
@@ -189,6 +193,7 @@ class TestEndToEndDryRuns(unittest.TestCase):
         self.assertTrue(mb_probe["has_audio"])
         self.assertEqual(mb_probe["sample_rate"], 48000)
 
+    @unittest.skipUnless((Path(sc.DEFAULT_PATHS["keys_dir"]) / "inkling_to_h3_concat4_platos_key.safetensors").is_file(), "Requires local pinned Plato's Key artifacts (set ATLAS_OMNI_STORAGE_ROOT)")
     def test_360_turnaround_dry_run_two_segment_and_single_clip(self) -> None:
         out_two = self.work / "turn_two_seg"
         rc = turn360.main(
@@ -244,6 +249,7 @@ class TestEndToEndDryRuns(unittest.TestCase):
         self.assertEqual(rep2["narration"]["source"], "prebuilt_packetC_wav")
         self.assertEqual(rep2["narration"]["wav_sha256"], sc.sha256_file(custom_nar))
 
+    @unittest.skipUnless((Path(sc.DEFAULT_PATHS["keys_dir"]) / "inkling_to_h3_concat4_platos_key.safetensors").is_file(), "Requires local pinned Plato's Key artifacts (set ATLAS_OMNI_STORAGE_ROOT)")
     def test_prebuilt_conds_dir_handoff_and_tamper_fail_closed(self) -> None:
         # 1) Project conds only for National Anthem, then consume via --prebuilt-conds-dir (even with bogus keys_dir!)
         proj_dir = self.work / "anthem_proj"
@@ -307,6 +313,7 @@ class TestEndToEndDryRuns(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             sc.load_prebuilt_platos_key_conds(tcond_dir, ["turnaround_single_clip"], dry_run=True)
 
+    @unittest.skipUnless((Path(sc.DEFAULT_PATHS["keys_dir"]) / "inkling_to_h3_concat4_platos_key.safetensors").is_file(), "Requires local pinned Plato's Key artifacts (set ATLAS_OMNI_STORAGE_ROOT)")
     def test_turnaround_rtxp_30s_profiles_and_real_narration_wav(self) -> None:
         # 0) Verify National Anthem >=30s RTX PRO 6000 profiles produce exact >=720f AV-aligned chained plans
         p_ant_30 = sc.plan_h3_segments(
@@ -432,7 +439,8 @@ class TestEndToEndDryRuns(unittest.TestCase):
         self.assertTrue(any("JUMP" in f or "TELEPORT" in f or "SCENE_CUT" in f for f in c_fail["failures"]), f"Unexpected failures: {c_fail['failures']}")
 
         # 2) Verify against real v3 Goodhart failure if present on disk (must strictly FAIL!)
-        v3_dir = Path("/mnt/storage/omni_gate2_runs/phase0_912_spinup/showcase_runs/turnaround_360_v3")
+        v3_env = os.environ.get("ATLAS_TURNAROUND_V3_DIR", "").strip()
+        v3_dir = Path(v3_env) if v3_env else Path("__nonexistent_turnaround_v3__")
         if (v3_dir / "turnaround_metrics_report.json").is_file():
             rc_v3 = turn360.main(["--audit-existing-run", str(v3_dir), "--identity-backend", "skip"])
             self.assertEqual(rc_v3, 2, "v3 Goodhart jump-cut run MUST fail v4 continuity/OCR gates (rc=2)!")
