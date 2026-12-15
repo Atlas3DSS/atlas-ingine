@@ -1157,11 +1157,15 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
 
     if (parked_len > live_len) {
       reused = restore_slot_from_parked(0, req_id, lookup_span, stats);
-      // Clear stale live-session checkpoints/metadata (including same-namespace checkpoints from
-      // the evicted conversation) before re-syncing committed tokens from the restored slot.
-      session_->clear_metadata();
-      session_->set_identity_namespace(effective_ns);
-      session_->sync_committed_from_runner();
+      if (reused == 0) {
+        session_->reset_for_namespace(effective_ns);
+      } else {
+        // Clear stale live-session checkpoints/metadata (including same-namespace checkpoints from
+        // the evicted conversation) before re-syncing committed tokens from the restored slot.
+        session_->clear_metadata();
+        session_->set_identity_namespace(effective_ns);
+        session_->sync_committed_from_runner();
+      }
     } else if (live_res.hit) {
       const auto res = ingine::model::restore_session_prefix(*session_, q);
       if (res.hit) {
@@ -1655,13 +1659,14 @@ void register_glm5_cuda_backend() {
           bcfg.tier_config.hot_vram_budget_bytes =
               rt.deep_vram_budget_bytes > 0 ? rt.deep_vram_budget_bytes : std::numeric_limits<std::uint64_t>::max();
           if (rt.deep_host_ram_budget_bytes == 0) {
-            // Match CLI --deep-host-ram-gb contract (0 = auto MemAvailable minus 32 GiB safety reserve)
-            // and DeepSeekGpuBackend behavior so VRAM-overflowing experts pin into WARM HostRegion
-            // instead of dropping to COLD disk reads.
+            // Match CLI --deep-host-ram-gb contract (0 = auto MemAvailable minus 32 GiB safety reserve
+            // on large hosts, continuously ramping down via min(avail/2, avail - 4 GiB) below 64 GiB
+            // with zero discontinuity so VRAM-overflowing experts pin into WARM HostRegion).
             const std::uint64_t avail_ram = ingine::mem_available_bytes();
+            constexpr std::uint64_t kLargeHostThreshold = 64ULL << 30;
             constexpr std::uint64_t kHostSafetyReserve = 32ULL << 30;
             constexpr std::uint64_t kSmallHostReserve = 4ULL << 30;
-            if (avail_ram > kHostSafetyReserve) {
+            if (avail_ram > kLargeHostThreshold) {
               bcfg.tier_config.warm_ram_budget_bytes = avail_ram - kHostSafetyReserve;
             } else if (avail_ram > kSmallHostReserve) {
               bcfg.tier_config.warm_ram_budget_bytes =

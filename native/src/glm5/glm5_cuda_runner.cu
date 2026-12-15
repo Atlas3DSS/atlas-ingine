@@ -508,25 +508,30 @@ void Glm5CudaRunner::init_from_gguf(const Glm5GgufSet& set) {
                                   ? (effective_tier_cfg.hot_vram_budget_bytes - base_res)
                                   : 0ULL;
         }
-        constexpr std::uint64_t kDefaultLruBytes = 256ULL << 20;
-        if (effective_tier_cfg.lru_vram_budget_bytes == kDefaultLruBytes && n_moe > 0 && max_exp_bundle > 0 &&
-            total_routed_bytes > avail_for_experts) {
-          const std::uint64_t overflow_bytes = total_routed_bytes - avail_for_experts;
-          const std::uint64_t layer_bytes = std::max<std::uint64_t>(1ull, total_routed_bytes / static_cast<std::uint64_t>(n_moe));
-          const std::uint64_t non_hot_layers = std::min<std::uint64_t>(
-              static_cast<std::uint64_t>(n_moe), (overflow_bytes + layer_bytes - 1ull) / layer_bytes);
-          const std::uint64_t working_set_bytes =
-              non_hot_layers * static_cast<std::uint64_t>(cfg_.n_expert_used) * max_exp_bundle;
-          const std::uint64_t max_lru_cap = std::min<std::uint64_t>(4ULL << 30, avail_for_experts / 8ULL);
-          const std::uint64_t desired_lru = working_set_bytes + (working_set_bytes / 2ULL);
-          if (max_lru_cap > kDefaultLruBytes) {
-            effective_tier_cfg.lru_vram_budget_bytes = std::min(max_lru_cap, std::max(kDefaultLruBytes, desired_lru));
+        if (total_routed_bytes <= avail_for_experts) {
+          // Entire routed expert set fits 100% HOT; no LRU slab is allocated.
+          effective_tier_cfg.hot_vram_budget_bytes = avail_for_experts;
+        } else {
+          constexpr std::uint64_t kDefaultLruBytes = 256ULL << 20;
+          if (effective_tier_cfg.lru_vram_budget_bytes == kDefaultLruBytes && n_moe > 0 && max_exp_bundle > 0) {
+            const std::uint64_t overflow_bytes = total_routed_bytes - avail_for_experts;
+            const std::uint64_t layer_bytes =
+                std::max<std::uint64_t>(1ull, total_routed_bytes / static_cast<std::uint64_t>(n_moe));
+            const std::uint64_t non_hot_layers = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(n_moe), (overflow_bytes + layer_bytes - 1ull) / layer_bytes);
+            const std::uint64_t working_set_bytes =
+                non_hot_layers * static_cast<std::uint64_t>(cfg_.n_expert_used) * max_exp_bundle;
+            const std::uint64_t max_lru_cap = std::min<std::uint64_t>(4ULL << 30, avail_for_experts / 8ULL);
+            const std::uint64_t desired_lru = working_set_bytes + (working_set_bytes / 2ULL);
+            if (max_lru_cap > kDefaultLruBytes) {
+              effective_tier_cfg.lru_vram_budget_bytes = std::min(max_lru_cap, std::max(kDefaultLruBytes, desired_lru));
+            }
           }
+          effective_tier_cfg.hot_vram_budget_bytes =
+              (avail_for_experts > effective_tier_cfg.lru_vram_budget_bytes)
+                  ? (avail_for_experts - effective_tier_cfg.lru_vram_budget_bytes)
+                  : 0ULL;
         }
-        effective_tier_cfg.hot_vram_budget_bytes =
-            (avail_for_experts > effective_tier_cfg.lru_vram_budget_bytes)
-                ? (avail_for_experts - effective_tier_cfg.lru_vram_budget_bytes)
-                : 0ULL;
       }
       expert_tier_ = std::make_unique<Glm5ExpertTierManager>(cfg_, set, effective_tier_cfg);
     }
@@ -706,25 +711,30 @@ void Glm5CudaRunner::init_from_safetensors(const Glm5SafetensorsSet& set) {
                                   ? (effective_tier_cfg.hot_vram_budget_bytes - base_res)
                                   : 0ULL;
         }
-        constexpr std::uint64_t kDefaultLruBytes = 256ULL << 20;
-        if (effective_tier_cfg.lru_vram_budget_bytes == kDefaultLruBytes && n_moe > 0 && max_exp_bundle > 0 &&
-            total_routed_bytes > avail_for_experts) {
-          const std::uint64_t overflow_bytes = total_routed_bytes - avail_for_experts;
-          const std::uint64_t layer_bytes = std::max<std::uint64_t>(1ull, total_routed_bytes / static_cast<std::uint64_t>(n_moe));
-          const std::uint64_t non_hot_layers = std::min<std::uint64_t>(
-              static_cast<std::uint64_t>(n_moe), (overflow_bytes + layer_bytes - 1ull) / layer_bytes);
-          const std::uint64_t working_set_bytes =
-              non_hot_layers * static_cast<std::uint64_t>(cfg_.n_expert_used) * max_exp_bundle;
-          const std::uint64_t max_lru_cap = std::min<std::uint64_t>(4ULL << 30, avail_for_experts / 8ULL);
-          const std::uint64_t desired_lru = working_set_bytes + (working_set_bytes / 2ULL);
-          if (max_lru_cap > kDefaultLruBytes) {
-            effective_tier_cfg.lru_vram_budget_bytes = std::min(max_lru_cap, std::max(kDefaultLruBytes, desired_lru));
+        if (total_routed_bytes <= avail_for_experts) {
+          // Entire routed expert set fits 100% HOT; no LRU slab is allocated.
+          effective_tier_cfg.hot_vram_budget_bytes = avail_for_experts;
+        } else {
+          constexpr std::uint64_t kDefaultLruBytes = 256ULL << 20;
+          if (effective_tier_cfg.lru_vram_budget_bytes == kDefaultLruBytes && n_moe > 0 && max_exp_bundle > 0) {
+            const std::uint64_t overflow_bytes = total_routed_bytes - avail_for_experts;
+            const std::uint64_t layer_bytes =
+                std::max<std::uint64_t>(1ull, total_routed_bytes / static_cast<std::uint64_t>(n_moe));
+            const std::uint64_t non_hot_layers = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(n_moe), (overflow_bytes + layer_bytes - 1ull) / layer_bytes);
+            const std::uint64_t working_set_bytes =
+                non_hot_layers * static_cast<std::uint64_t>(cfg_.n_expert_used) * max_exp_bundle;
+            const std::uint64_t max_lru_cap = std::min<std::uint64_t>(4ULL << 30, avail_for_experts / 8ULL);
+            const std::uint64_t desired_lru = working_set_bytes + (working_set_bytes / 2ULL);
+            if (max_lru_cap > kDefaultLruBytes) {
+              effective_tier_cfg.lru_vram_budget_bytes = std::min(max_lru_cap, std::max(kDefaultLruBytes, desired_lru));
+            }
           }
+          effective_tier_cfg.hot_vram_budget_bytes =
+              (avail_for_experts > effective_tier_cfg.lru_vram_budget_bytes)
+                  ? (avail_for_experts - effective_tier_cfg.lru_vram_budget_bytes)
+                  : 0ULL;
         }
-        effective_tier_cfg.hot_vram_budget_bytes =
-            (avail_for_experts > effective_tier_cfg.lru_vram_budget_bytes)
-                ? (avail_for_experts - effective_tier_cfg.lru_vram_budget_bytes)
-                : 0ULL;
       }
       expert_tier_ = std::make_unique<Glm5ExpertTierManager>(cfg_, set, effective_tier_cfg);
     }
@@ -749,15 +759,18 @@ Glm5CudaRunner::~Glm5CudaRunner() {
       restore_dev = true;
     }
   }
+  if (stream_ != nullptr) {
+    cudaStreamSynchronize(stream_);
+  }
   release_scratch();
   tc_ctx_.reset();
   expert_tier_.reset();
   if (stream_ != nullptr) {
-    cudaStreamSynchronize(stream_);
     cudaStreamDestroy(stream_);
     stream_ = nullptr;
   }
   h_tokens_pinned_ = ingine::MappedHostBuffer{};
+  h_tokens_cap_ = 0;
   h_logits_pinned_ = ingine::MappedHostBuffer{};
   h_tokens_cap_ = 0;
   h_logits_cap_ = 0;
@@ -1089,6 +1102,8 @@ void Glm5CudaRunner::release_scratch() {
   d_moe_out_ = ingine::DeviceBuffer{};
   d_shexp_out_ = ingine::DeviceBuffer{};
   d_logits_ = ingine::DeviceBuffer{};
+  h_logits_pinned_ = ingine::MappedHostBuffer{};
+  h_logits_cap_ = 0;
 }
 
 void Glm5CudaRunner::ensure_scratch(int T, int total_pools, int logits_rows_needed) {
@@ -1293,8 +1308,10 @@ Glm5SharedRouterResult Glm5CudaRunner::eval_router_on_shared_ffn_norm(std::span<
 void Glm5CudaRunner::upload_tokens_pinned_async(std::span<const std::int32_t> tokens) {
   if (tokens.empty()) return;
   if (tokens.size() > h_tokens_cap_) {
-    h_tokens_cap_ = std::max<std::size_t>(tokens.size(), 64u);
-    h_tokens_pinned_ = ingine::MappedHostBuffer(h_tokens_cap_ * sizeof(std::int32_t));
+    const std::size_t next_cap = std::max<std::size_t>(tokens.size(), 64u);
+    ingine::MappedHostBuffer next_buf(next_cap * sizeof(std::int32_t));
+    h_tokens_pinned_ = std::move(next_buf);
+    h_tokens_cap_ = next_cap;
   }
   const std::size_t bytes = tokens.size() * sizeof(std::int32_t);
   std::memcpy(h_tokens_pinned_.data(), tokens.data(), bytes);
@@ -1305,8 +1322,9 @@ void Glm5CudaRunner::upload_tokens_pinned_async(std::span<const std::int32_t> to
 std::vector<float> Glm5CudaRunner::download_logits_pinned(std::size_t count) {
   if (count == 0) return {};
   if (count > h_logits_cap_) {
+    ingine::MappedHostBuffer next_buf(count * sizeof(float));
+    h_logits_pinned_ = std::move(next_buf);
     h_logits_cap_ = count;
-    h_logits_pinned_ = ingine::MappedHostBuffer(h_logits_cap_ * sizeof(float));
   }
   const std::size_t bytes = count * sizeof(float);
   check_cuda_call(cudaMemcpyAsync(h_logits_pinned_.data(), d_logits_.p, bytes, cudaMemcpyDeviceToHost, stream_),
@@ -1809,6 +1827,7 @@ std::vector<float> Glm5CudaRunner::forward_chunk_impl(int slot, std::span<const 
   };
 
   if (!compute_logits) {
+    if (expert_tier_ != nullptr) update_peak_device_bytes();
     commit_slot_meta();
     return {};
   }

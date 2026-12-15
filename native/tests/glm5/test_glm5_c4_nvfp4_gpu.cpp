@@ -435,6 +435,51 @@ void test_nvfp4_and_tc_kernels_gpu() {
     }
   }
 
+  // Verify non-multiple-of-4 out_dim (N=53) and K>512 (K=768) across M=1 linear_nvfp4_t1_kernel and T=3.
+  {
+    const int N_odd = 53, K_wide = 768;
+    const auto w_odd = rand_f32(rng, static_cast<std::size_t>(N_odd) * K_wide, 0.8f);
+    const auto b_odd = glm5_nvfp4_quantize_bundle_cpu(w_odd, N_odd, K_wide, 1.0f);
+    const auto w_odd_cpu = glm5_nvfp4_dequant_bundle_cpu(b_odd);
+    ingine::DeviceBuffer d_b_odd(b_odd.size());
+    d_b_odd.copy_from_host(b_odd.data(), b_odd.size());
+    for (int T : {1, 3}) {
+      const auto x_h = rand_f32(rng, static_cast<std::size_t>(T) * K_wide, 0.7f);
+      std::vector<float> y_ref(static_cast<std::size_t>(T) * N_odd, 0.0f);
+      for (int t = 0; t < T; ++t) {
+        for (int o = 0; o < N_odd; ++o) {
+          double acc = 0.0;
+          for (int k = 0; k < K_wide; ++k) {
+            acc += static_cast<double>(x_h[static_cast<std::size_t>(t) * K_wide + k]) *
+                   static_cast<double>(w_odd_cpu[static_cast<std::size_t>(o) * K_wide + k]);
+          }
+          y_ref[static_cast<std::size_t>(t) * N_odd + o] = static_cast<float>(acc);
+        }
+      }
+      ingine::DeviceBuffer d_x(x_h.size() * sizeof(float));
+      d_x.copy_from_host(x_h.data(), d_x.bytes);
+      ingine::DeviceBuffer d_y(y_ref.size() * sizeof(float));
+      glm5_cuda_linear_nvfp4_direct(d_b_odd.p, static_cast<const float*>(d_x.p), static_cast<float*>(d_y.p), T, N_odd,
+                                    K_wide, stream);
+      cudaStreamSynchronize(stream);
+      std::vector<float> y_got(y_ref.size());
+      cudaMemcpy(y_got.data(), d_y.p, d_y.bytes, cudaMemcpyDeviceToHost);
+      float max_d = 0.0f;
+      for (std::size_t i = 0; i < y_ref.size(); ++i) max_d = std::max(max_d, std::fabs(y_ref[i] - y_got[i]));
+      check(max_d < 5e-3f,
+            "NVFP4 direct linear N=53 K=768 T=" + std::to_string(T) + " max_diff=" + std::to_string(max_d));
+
+      tc.linear_nvfp4(d_b_odd.p, static_cast<const float*>(d_x.p), static_cast<float*>(d_y.p), T, N_odd, K_wide,
+                      stream);
+      cudaStreamSynchronize(stream);
+      cudaMemcpy(y_got.data(), d_y.p, d_y.bytes, cudaMemcpyDeviceToHost);
+      float max_tc = 0.0f;
+      for (std::size_t i = 0; i < y_ref.size(); ++i) max_tc = std::max(max_tc, std::fabs(y_ref[i] - y_got[i]));
+      check(max_tc < 2e-2f,
+            "Glm5TcContext::linear_nvfp4 N=53 K=768 T=" + std::to_string(T) + " max_diff=" + std::to_string(max_tc));
+    }
+  }
+
   cudaStreamDestroy(stream);
 }
 
@@ -502,6 +547,77 @@ void test_safetensors_runner_parity_and_fp8_dsa(const SyntheticCheckpoint& sc) {
   check(max_diff_fp8 < 5e-2f, "DSA FP8_E4M3 vs BF16 max_diff=" + std::to_string(max_diff_fp8));
   check(runner_fp8.residency_report().state_device_bytes < runner_nvfp4.residency_report().state_device_bytes,
         "FP8_E4M3 DSA strictly reduces state_device_bytes vs BF16");
+
+  // Verify descriptor reader input validation (invalid descriptor & null dst rejected fail-closed).
+  {
+    Glm5StNvfp4Desc bad_desc{};
+    std::array<std::byte, 64> scratch{};
+    bool threw_invalid = false;
+    try {
+      st->read_nvfp4_desc_into(bad_desc, scratch.data());
+    } catch (const std::invalid_argument&) {
+      threw_invalid = true;
+    }
+    check(threw_invalid, "read_nvfp4_desc_into rejects default/invalid descriptor");
+
+    Glm5StNvfp4Desc valid_desc = bad_desc;
+    valid_desc.valid = true;
+    bool threw_null_fp4 = false;
+    try {
+      st->read_nvfp4_desc_into(valid_desc, nullptr);
+    } catch (const std::invalid_argument&) {
+      threw_null_fp4 = true;
+    }
+    check(threw_null_fp4, "read_nvfp4_desc_into rejects null destination buffer");
+
+    Glm5StBf16Desc bf_desc{};
+    bf_desc.nbytes = 16;
+    bf_desc.raw_bf16 = true;
+    bool threw_null_bf16 = false;
+    try {
+      st->read_bf16_desc_into(bf_desc, nullptr);
+    } catch (const std::invalid_argument&) {
+      threw_null_bf16 = true;
+    }
+    check(threw_null_bf16, "read_bf16_desc_into rejects null destination buffer");
+  }
+
+  // Verify all-COLD tiered MoE execution (ColdIoPool::run_streaming + prefetch_topk_async +
+  // shared-expert overlap + Safetensors willneed stats) matches all-HOT runner logits exactly.
+  {
+    Glm5RunnerConfig r_cold = r_nvfp4;
+    r_cold.vram_budget_is_total = false;
+    r_cold.tier_config.hot_vram_budget_bytes = 0;
+    r_cold.tier_config.warm_ram_budget_bytes = 0;
+    r_cold.tier_config.lru_vram_budget_bytes = 1ull << 20;
+    r_cold.tier_config.min_lru_slots = std::max(2, cfg.n_expert_used);
+    r_cold.tier_config.bounce_slots = 4;
+    r_cold.tier_config.enable_willneed = true;
+
+    Glm5CudaRunner runner_cold(cfg, *st, r_cold);
+    const auto l_cold_prefill = runner_cold.forward_chunk_last_logits(prompt_short);
+    const std::int32_t dec_tok[1] = {3};
+    runner_nvfp4.reset();
+    (void)runner_nvfp4.forward_chunk_last_logits(prompt_short);
+    const auto l_hot_dec = runner_nvfp4.forward_chunk_last_logits(dec_tok);
+    const auto l_cold_dec = runner_cold.forward_chunk_last_logits(dec_tok);
+
+    float max_diff_cold_pre = 0.0f;
+    float max_diff_cold_dec = 0.0f;
+    for (std::size_t i = 0; i < l_cold_prefill.size(); ++i) {
+      max_diff_cold_pre = std::max(max_diff_cold_pre, std::fabs(ls_nvfp4[i] - l_cold_prefill[i]));
+      max_diff_cold_dec = std::max(max_diff_cold_dec, std::fabs(l_hot_dec[i] - l_cold_dec[i]));
+    }
+    const auto cstats = runner_cold.tier_stats();
+    check(cstats.cold_experts > 0 && cstats.cold_hits > 0,
+          "all-COLD runner executed multi-worker ColdIoPool streaming misses");
+    check(cstats.willneed_calls > 0 && cstats.willneed_bytes > 0,
+          "all-COLD Safetensors runner records posix_fadvise willneed stats");
+    check(max_diff_cold_pre < 1e-4f,
+          "all-COLD prefill (T=4) vs all-HOT max_diff=" + std::to_string(max_diff_cold_pre));
+    check(max_diff_cold_dec < 1e-4f,
+          "all-COLD decode (T=1 overlap_shexp) vs all-HOT max_diff=" + std::to_string(max_diff_cold_dec));
+  }
 }
 
 void test_c4_srpt_batched_decode_and_parking(const SyntheticCheckpoint& sc) {
@@ -845,7 +961,7 @@ void test_thermal_kv_q4_compaction_and_registry(const SyntheticCheckpoint& sc) {
                                [](std::span<const std::int32_t>) { return true; });
         check(c4_ptr->live_session().restorable_prefix_len(3) == 3,
               "same-ns parked-restore setup: conv A checkpoint saved at len 3");
-        // Extend conv B from parked cache in the same namespace (live front==1 and live[4]==tail_tok match conv A).
+        // Extend conv B from parked cache in the same namespace (live front==1 and live[3]==tail_tok match conv A).
         std::vector<std::int32_t> p_same_b_ext = p_same_b;
         p_same_b_ext.push_back(33);
         const auto st_b = c4_ptr->generate(Prompt{p_same_b_ext, {}, 0, "same_ns_park", false}, 1, g, {},

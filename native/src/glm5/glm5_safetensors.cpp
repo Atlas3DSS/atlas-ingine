@@ -42,9 +42,9 @@ void pread_exact(int fd, std::uint64_t offset, std::uint64_t nbytes, void* dst, 
   }
 }
 
-bool stat_path(const std::filesystem::path& p, Glm5StShardInfo& info) noexcept {
+bool stat_fd(int fd, Glm5StShardInfo& info) noexcept {
   struct stat st {};
-  if (::stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return false;
   info.file_size = static_cast<std::uint64_t>(st.st_size);
   info.dev = static_cast<std::uint64_t>(st.st_dev);
   info.ino = static_cast<std::uint64_t>(st.st_ino);
@@ -429,12 +429,13 @@ void Glm5SafetensorsSet::load_dir(const std::filesystem::path& dir) {
     Glm5StShardInfo sh;
     sh.path = shard_paths[i];
     sh.filename = shard_paths[i].filename().string();
-    if (!stat_path(sh.path, sh)) {
-      throw std::runtime_error("Glm5SafetensorsSet: cannot stat shard " + sh.path.string());
-    }
     const int fd = ::open(sh.path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
       throw std::runtime_error("Glm5SafetensorsSet: cannot open shard " + sh.path.string());
+    }
+    if (!stat_fd(fd, sh)) {
+      ::close(fd);
+      throw std::runtime_error("Glm5SafetensorsSet: cannot fstat shard " + sh.path.string());
     }
     shard_fds_->fds.push_back(fd);
     shards_.push_back(std::move(sh));
@@ -752,6 +753,12 @@ Glm5StNvfp4Desc Glm5SafetensorsSet::resolve_nvfp4_desc(std::string_view proj_pre
 }
 
 void Glm5SafetensorsSet::read_nvfp4_desc_into(const Glm5StNvfp4Desc& desc, std::byte* dst_bundle) const {
+  if (!desc.valid) {
+    throw std::invalid_argument("Glm5SafetensorsSet::read_nvfp4_desc_into: invalid descriptor");
+  }
+  if (dst_bundle == nullptr) {
+    throw std::invalid_argument("Glm5SafetensorsSet::read_nvfp4_desc_into: null destination buffer");
+  }
   std::memcpy(dst_bundle, &desc.header, sizeof(Glm5Nvfp4BundleHeader));
   const std::uint64_t w_end = sizeof(Glm5Nvfp4BundleHeader) + desc.weight_nbytes;
   if (desc.header.scales_offset > w_end) {
@@ -779,6 +786,9 @@ Glm5StBf16Desc Glm5SafetensorsSet::resolve_bf16_desc(std::string_view tensor_nam
 }
 
 void Glm5SafetensorsSet::read_bf16_desc_into(const Glm5StBf16Desc& desc, std::byte* dst) const {
+  if (desc.nbytes > 0 && dst == nullptr) {
+    throw std::invalid_argument("Glm5SafetensorsSet::read_bf16_desc_into: null destination buffer");
+  }
   if (desc.raw_bf16) {
     read_slice_into(desc.shard_index, desc.abs_offset, desc.nbytes, dst);
   } else {

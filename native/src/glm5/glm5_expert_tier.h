@@ -142,7 +142,7 @@ class Glm5ExpertTierManager {
   void ensure_topk_pinned(std::size_t count);
   void sync_all_slot_readers() noexcept;
   void destroy_slot_events() noexcept;
-  void ensure_slice_ptr_buffers(std::size_t count);
+  void ensure_slice_ptr_buffers(std::size_t count, cudaStream_t compute_stream);
   void ensure_group_buffers(int T, int k_used, int n_expert, int H, cudaStream_t compute_stream);
   std::uint64_t release_group_buffers();
 
@@ -209,6 +209,8 @@ class Glm5ExpertTierManager {
   std::uint64_t evictions_ = 0;
   std::uint64_t h2d_bytes_ = 0;
   std::uint64_t reader_wait_events_ = 0;
+  mutable std::uint64_t st_willneed_calls_ = 0;
+  mutable std::uint64_t st_willneed_bytes_ = 0;
   std::vector<cudaEvent_t> slot_read_done_;
   std::vector<bool> slot_has_reader_;
 };

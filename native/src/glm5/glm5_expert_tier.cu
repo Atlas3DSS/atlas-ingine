@@ -79,8 +79,10 @@ struct Glm5ExpertTierManager::ColdIoPool {
       return;
     }
 
+    // Status per task: 0 = pending, 1 = succeeded (safe to DMA), 2 = failed (skip ready_fn).
     std::vector<std::atomic<std::uint8_t>> done(static_cast<std::size_t>(count));
     for (auto& d : done) d.store(0u, std::memory_order_relaxed);
+    std::vector<std::uint8_t> dispatched(static_cast<std::size_t>(count), 0u);
     std::atomic<int> next_idx{0};
     std::atomic<int> completed{0};
     std::exception_ptr first_err = nullptr;
@@ -92,18 +94,31 @@ struct Glm5ExpertTierManager::ColdIoPool {
       while (true) {
         const int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
         if (idx >= count) break;
+        std::uint8_t status = 1u;
         try {
           work_fn(idx);
         } catch (...) {
+          status = 2u;
           std::lock_guard<std::mutex> elk(err_mu);
           if (!first_err) first_err = std::current_exception();
         }
-        done[static_cast<std::size_t>(idx)].store(1u, std::memory_order_release);
+        done[static_cast<std::size_t>(idx)].store(status, std::memory_order_release);
         completed.fetch_add(1, std::memory_order_release);
         {
           std::lock_guard<std::mutex> ilk(item_mu);
         }
         cv_item.notify_one();
+      }
+    };
+
+    // Wait unconditionally for all pool workers to exit task_runner before any stack local unwinds.
+    struct PoolWaitGuard {
+      ColdIoPool* pool = nullptr;
+      ~PoolWaitGuard() noexcept {
+        if (!pool) return;
+        std::unique_lock<std::mutex> lk(pool->mu_);
+        pool->cv_done_.wait(lk, [this]() { return pool->pending_workers_ == 0; });
+        pool->active_fn_ = nullptr;
       }
     };
 
@@ -113,22 +128,22 @@ struct Glm5ExpertTierManager::ColdIoPool {
       pending_workers_ = static_cast<int>(workers_.size());
       ++generation_;
     }
+    PoolWaitGuard wait_guard{this};
     cv_start_.notify_all();
 
-    // Main thread dispatches ready_fn (DMA submission) as soon as each task completes,
+    // Main thread dispatches ready_fn (DMA submission) as soon as each task succeeds,
     // helping with work when tasks remain and sleeping cleanly on cv_item otherwise.
-    std::vector<std::uint8_t> dispatched(static_cast<std::size_t>(count), 0u);
     int dispatched_count = 0;
     std::exception_ptr ready_err = nullptr;
     while (dispatched_count < count) {
       bool made_progress = false;
       for (int i = 0; i < count; ++i) {
-        if (!dispatched[static_cast<std::size_t>(i)] &&
-            done[static_cast<std::size_t>(i)].load(std::memory_order_acquire) != 0u) {
+        const std::uint8_t st = done[static_cast<std::size_t>(i)].load(std::memory_order_acquire);
+        if (!dispatched[static_cast<std::size_t>(i)] && st != 0u) {
           dispatched[static_cast<std::size_t>(i)] = 1u;
           ++dispatched_count;
           made_progress = true;
-          if (!ready_err) {
+          if (st == 1u && !ready_err) {
             try {
               ready_fn(i);
             } catch (...) {
@@ -140,13 +155,15 @@ struct Glm5ExpertTierManager::ColdIoPool {
       if (!made_progress) {
         const int idx = next_idx.fetch_add(1, std::memory_order_relaxed);
         if (idx < count) {
+          std::uint8_t status = 1u;
           try {
             work_fn(idx);
           } catch (...) {
+            status = 2u;
             std::lock_guard<std::mutex> elk(err_mu);
             if (!first_err) first_err = std::current_exception();
           }
-          done[static_cast<std::size_t>(idx)].store(1u, std::memory_order_release);
+          done[static_cast<std::size_t>(idx)].store(status, std::memory_order_release);
           completed.fetch_add(1, std::memory_order_release);
         } else {
           std::unique_lock<std::mutex> ilk(item_mu);
@@ -155,12 +172,13 @@ struct Glm5ExpertTierManager::ColdIoPool {
       }
     }
 
-    // Wait for all workers to leave task_runner before stack locals unwind.
+    // Explicitly join workers before checking/rethrowing exceptions.
     {
       std::unique_lock<std::mutex> lk(mu_);
       cv_done_.wait(lk, [this]() { return pending_workers_ == 0; });
       active_fn_ = nullptr;
     }
+    wait_guard.pool = nullptr;
 
     if (first_err) std::rethrow_exception(first_err);
     if (ready_err) std::rethrow_exception(ready_err);
@@ -467,28 +485,41 @@ void Glm5ExpertTierManager::init_placements_and_tiers() {
     }
   }
 
-  // Size LRU cache and bounce ring for any non-HOT experts.
-  if (warm_count_ + cold_count_ > 0) {
-    const int min_required = std::max(cfg_.n_expert_used, tier_cfg_.min_lru_slots);
-    const int by_budget = (max_bundle_bytes_ > 0)
-                              ? static_cast<int>(tier_cfg_.lru_vram_budget_bytes / max_bundle_bytes_)
-                              : 0;
-    const int total_non_hot = static_cast<int>(std::min<std::uint64_t>(warm_count_ + cold_count_, 1000000ull));
-    configured_lru_slots_ = std::max(min_required, std::min(total_non_hot, std::max(min_required, by_budget)));
-    // Keep at least max(8, k_used) bounce slots so all active misses in a decode layer pipeline without blocking.
-    const int eff_bounce_slots = std::max(tier_cfg_.bounce_slots, std::max(8, cfg_.n_expert_used));
-    bounce_ = ingine::PinnedBounceRing(eff_bounce_slots, static_cast<std::size_t>(max_bundle_bytes_));
-    check_cuda(cudaEventCreateWithFlags(&ev_route_ready_, cudaEventDisableTiming),
-               "Glm5ExpertTierManager cudaEventCreateWithFlags ev_route_ready");
-    check_cuda(cudaEventCreateWithFlags(&ev_topk_d2h_done_, cudaEventDisableTiming),
-               "Glm5ExpertTierManager cudaEventCreateWithFlags ev_topk_d2h_done");
-    scratch_vram_ptrs_.assign(static_cast<std::size_t>(cfg_.n_expert), nullptr);
-    scratch_seen_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
-    scratch_miss_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
-    scratch_advised_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
-  }
+  try {
+    // Size LRU cache and bounce ring for any non-HOT experts.
+    if (warm_count_ + cold_count_ > 0) {
+      const int min_required = std::max(cfg_.n_expert_used, tier_cfg_.min_lru_slots);
+      const int by_budget = (max_bundle_bytes_ > 0)
+                                ? static_cast<int>(tier_cfg_.lru_vram_budget_bytes / max_bundle_bytes_)
+                                : 0;
+      const int total_non_hot = static_cast<int>(std::min<std::uint64_t>(warm_count_ + cold_count_, 1000000ull));
+      configured_lru_slots_ = std::max(min_required, std::min(total_non_hot, std::max(min_required, by_budget)));
+      // Keep at least max(8, k_used) bounce slots so all active misses in a decode layer pipeline without blocking.
+      const int eff_bounce_slots = std::max(tier_cfg_.bounce_slots, std::max(8, cfg_.n_expert_used));
+      bounce_ = ingine::PinnedBounceRing(eff_bounce_slots, static_cast<std::size_t>(max_bundle_bytes_));
+      check_cuda(cudaEventCreateWithFlags(&ev_route_ready_, cudaEventDisableTiming),
+                 "Glm5ExpertTierManager cudaEventCreateWithFlags ev_route_ready");
+      check_cuda(cudaEventCreateWithFlags(&ev_topk_d2h_done_, cudaEventDisableTiming),
+                 "Glm5ExpertTierManager cudaEventCreateWithFlags ev_topk_d2h_done");
+      scratch_vram_ptrs_.assign(static_cast<std::size_t>(cfg_.n_expert), nullptr);
+      scratch_seen_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
+      scratch_miss_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
+      scratch_advised_gen_.assign(static_cast<std::size_t>(cfg_.n_expert), 0u);
+    }
 
-  ensure_ready();
+    ensure_ready();
+  } catch (...) {
+    destroy_slot_events();
+    if (ev_topk_d2h_done_ != nullptr) {
+      (void)cudaEventDestroy(ev_topk_d2h_done_);
+      ev_topk_d2h_done_ = nullptr;
+    }
+    if (ev_route_ready_ != nullptr) {
+      (void)cudaEventDestroy(ev_route_ready_);
+      ev_route_ready_ = nullptr;
+    }
+    throw;
+  }
 }
 
 void Glm5ExpertTierManager::copy_expert_bundle_to_host(int il, int e, std::byte* dst_bundle) const {
@@ -546,8 +577,12 @@ void Glm5ExpertTierManager::advise_cold_expert_willneed(int il, int e) const noe
         if (tid == kGlm5TypeModelOptNvfp4) {
           safetensors_->advise_willneed(fp4.weight_shard, fp4.weight_offset, fp4.weight_nbytes);
           safetensors_->advise_willneed(fp4.scales_shard, fp4.scales_offset_file, fp4.scales_nbytes);
+          st_willneed_calls_ += 2;
+          st_willneed_bytes_ += fp4.weight_nbytes + fp4.scales_nbytes;
         } else if (bf16.raw_bf16) {
           safetensors_->advise_willneed(bf16.shard_index, bf16.abs_offset, bf16.nbytes);
+          st_willneed_calls_ += 1;
+          st_willneed_bytes_ += bf16.nbytes;
         }
       };
       adv_proj(lay.gate_type, d.gate_fp4, d.gate_bf16);
@@ -568,10 +603,22 @@ void Glm5ExpertTierManager::advise_cold_expert_willneed(int il, int e) const noe
 
 void Glm5ExpertTierManager::populate_hot_vram() {
   if (total_hot_bytes_ == 0 || hot_vram_.p != nullptr) return;
-  hot_vram_ = ingine::DeviceBuffer(static_cast<std::size_t>(total_hot_bytes_));
+  // Stage into a local DeviceBuffer so any load/DMA exception leaves hot_vram_ untouched
+  // (never half-populated) and ensure inflight DMA completes before stage_ring frees pinned memory.
+  ingine::DeviceBuffer staged_hot(static_cast<std::size_t>(total_hot_bytes_));
   if (safetensors_ != nullptr) {
     ingine::PinnedBounceRing stage_ring(2, static_cast<std::size_t>(max_bundle_bytes_));
-    auto* hot_base = static_cast<std::uint8_t*>(hot_vram_.p);
+    struct DmaSyncGuard {
+      ingine::TieredDmaStream* dma = nullptr;
+      ~DmaSyncGuard() noexcept {
+        if (!dma) return;
+        try {
+          dma->synchronize();
+        } catch (...) {
+        }
+      }
+    } dma_sync_guard{&dma_};
+    auto* hot_base = static_cast<std::uint8_t*>(staged_hot.p);
     for (int il = 0; il < cfg_.n_layers; ++il) {
       const auto& lay = layers_[static_cast<std::size_t>(il)];
       if (!lay.is_moe) continue;
@@ -585,7 +632,14 @@ void Glm5ExpertTierManager::populate_hot_vram() {
       }
     }
     dma_.synchronize();
-    rebuild_all_hot_pointer_tables();
+    dma_sync_guard.dma = nullptr;
+    hot_vram_ = std::move(staged_hot);
+    try {
+      rebuild_all_hot_pointer_tables();
+    } catch (...) {
+      hot_vram_ = ingine::DeviceBuffer{};
+      throw;
+    }
     return;
   }
   struct TensorSliceLoadTask {
@@ -618,11 +672,17 @@ void Glm5ExpertTierManager::populate_hot_vram() {
       if (pl.tier != Tier::Hot) continue;
       mmap_->copy_span(task.span, static_cast<std::uint64_t>(e) * task.exp_bytes,
                        static_cast<std::size_t>(task.exp_bytes), stage.data());
-      hot_vram_.copy_from_host(stage.data(), static_cast<std::size_t>(task.exp_bytes),
-                               static_cast<std::size_t>(pl.offset + task.dst_rel_off));
+      staged_hot.copy_from_host(stage.data(), static_cast<std::size_t>(task.exp_bytes),
+                                static_cast<std::size_t>(pl.offset + task.dst_rel_off));
     }
   }
-  rebuild_all_hot_pointer_tables();
+  hot_vram_ = std::move(staged_hot);
+  try {
+    rebuild_all_hot_pointer_tables();
+  } catch (...) {
+    hot_vram_ = ingine::DeviceBuffer{};
+    throw;
+  }
 }
 
 void Glm5ExpertTierManager::rebuild_all_hot_pointer_tables() {
@@ -714,19 +774,24 @@ void Glm5ExpertTierManager::ensure_topk_pinned(std::size_t count) {
   if (topk_pinned_cap_ > 0) {
     dma_.synchronize();
   }
-  topk_pinned_cap_ = std::max<std::size_t>(count, 64u);
-  h_topk_pinned_ = ingine::MappedHostBuffer(topk_pinned_cap_ * sizeof(std::int32_t));
+  const std::size_t next_cap = std::max<std::size_t>(count, 64u);
+  ingine::MappedHostBuffer next_buf(next_cap * sizeof(std::int32_t));
+  h_topk_pinned_ = std::move(next_buf);
+  topk_pinned_cap_ = next_cap;
 }
 
-void Glm5ExpertTierManager::ensure_slice_ptr_buffers(std::size_t count) {
+void Glm5ExpertTierManager::ensure_slice_ptr_buffers(std::size_t count, cudaStream_t compute_stream) {
   if (count <= slice_ptr_cap_) return;
   if (slice_ptr_cap_ > 0) {
     dma_.synchronize();
+    check_cuda(cudaStreamSynchronize(compute_stream), "Glm5ExpertTierManager::ensure_slice_ptr_buffers sync");
   }
-  slice_ptr_cap_ = count;
   const std::size_t bytes = count * 3u * sizeof(void*);
-  h_slice_ptrs_pinned_ = ingine::MappedHostBuffer(bytes);
-  d_slice_ptrs_ = ingine::DeviceBuffer(bytes);
+  ingine::MappedHostBuffer next_host(bytes);
+  ingine::DeviceBuffer next_dev(bytes);
+  h_slice_ptrs_pinned_ = std::move(next_host);
+  d_slice_ptrs_ = std::move(next_dev);
+  slice_ptr_cap_ = count;
 }
 
 void Glm5ExpertTierManager::ensure_group_buffers(int T, int k_used, int n_expert, int H,
@@ -736,14 +801,21 @@ void Glm5ExpertTierManager::ensure_group_buffers(int T, int k_used, int n_expert
   if (d_group_total_tiles_.p != nullptr) {
     check_cuda(cudaStreamSynchronize(compute_stream), "Glm5ExpertTierManager::ensure_group_buffers sync");
   }
-  group_T_cap_ = std::max(group_T_cap_, T);
-  group_max_tiles_cap_ = std::max(group_max_tiles_cap_, max_tiles);
-  const std::size_t n_slots = static_cast<std::size_t>(group_T_cap_) * static_cast<std::size_t>(k_used);
-  d_group_tiles_ = ingine::DeviceBuffer(static_cast<std::size_t>(group_max_tiles_cap_) * 3u * sizeof(std::int32_t));
-  d_group_total_tiles_ = ingine::DeviceBuffer(sizeof(std::int32_t));
-  d_sorted_tok_ = ingine::DeviceBuffer(n_slots * sizeof(std::int32_t));
-  d_sorted_ti_ = ingine::DeviceBuffer(n_slots * sizeof(std::int32_t));
-  d_moe_down_slots_ = ingine::DeviceBuffer(n_slots * static_cast<std::size_t>(H) * sizeof(float));
+  const int next_T_cap = std::max(group_T_cap_, T);
+  const int next_tiles_cap = std::max(group_max_tiles_cap_, max_tiles);
+  const std::size_t n_slots = static_cast<std::size_t>(next_T_cap) * static_cast<std::size_t>(k_used);
+  ingine::DeviceBuffer next_tiles(static_cast<std::size_t>(next_tiles_cap) * 3u * sizeof(std::int32_t));
+  ingine::DeviceBuffer next_total(sizeof(std::int32_t));
+  ingine::DeviceBuffer next_tok(n_slots * sizeof(std::int32_t));
+  ingine::DeviceBuffer next_ti(n_slots * sizeof(std::int32_t));
+  ingine::DeviceBuffer next_down(n_slots * static_cast<std::size_t>(H) * sizeof(float));
+  d_group_tiles_ = std::move(next_tiles);
+  d_group_total_tiles_ = std::move(next_total);
+  d_sorted_tok_ = std::move(next_tok);
+  d_sorted_ti_ = std::move(next_ti);
+  d_moe_down_slots_ = std::move(next_down);
+  group_T_cap_ = next_T_cap;
+  group_max_tiles_cap_ = next_tiles_cap;
 }
 
 std::uint64_t Glm5ExpertTierManager::release_group_buffers() {
@@ -825,7 +897,7 @@ bool Glm5ExpertTierManager::layer_all_hot(int layer_idx) const noexcept {
 
 void Glm5ExpertTierManager::prefetch_topk_async(int layer_idx, const std::int32_t* d_topk_ids, int T,
                                                 cudaStream_t compute_stream) {
-  if (layer_idx < 0 || layer_idx >= cfg_.n_layers) return;
+  if (T <= 0 || layer_idx < 0 || layer_idx >= cfg_.n_layers) return;
   const auto& lay = layers_[static_cast<std::size_t>(layer_idx)];
   if (!lay.is_moe || lay.all_hot) return;
   ensure_ready();
@@ -928,7 +1000,7 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
     }
   }
 
-  ensure_slice_ptr_buffers(n_topk);
+  ensure_slice_ptr_buffers(n_topk, compute_stream);
   const int lru_cap = std::max(k_used, lru_slab_.capacity());
   const std::uint8_t* hot_base = static_cast<const std::uint8_t*>(hot_vram_.p);
   auto** h_ptrs_all = static_cast<const void**>(h_slice_ptrs_pinned_.data());
@@ -1008,70 +1080,107 @@ void Glm5ExpertTierManager::execute_moe_layer(int layer_idx, const float* d_norm
       int e = 0;
       std::uint8_t* vram_ptr = nullptr;
       ingine::PinnedBounceRing::Slot bounce_slot{};
+      bool dma_submitted = false;
     };
     std::vector<ColdTask> cold_tasks;
+    std::vector<std::uint64_t> uncommitted_keys;
+    uncommitted_keys.reserve(scratch_misses_.size());
 
-    // Submit all WARM H2D DMAs first so PCIe stays busy while any COLD experts are read from storage.
-    for (int e : scratch_misses_) {
-      const auto& pl = placements_[layer_pl_base + static_cast<std::size_t>(e)];
-      const auto acq = lru_slab_.acquire(expert_key(layer_idx, e), pin_gen_, pl.priority);
-      if (acq.evicted) ++evictions_;
-      scratch_used_slots_.push_back(acq.slot);
-      if (acq.slot >= 0 && static_cast<std::size_t>(acq.slot) < slot_has_reader_.size() &&
-          slot_has_reader_[static_cast<std::size_t>(acq.slot)]) {
-        // Order prior compute-stream kernel readers before DMA overwrites this reused LRU slot.
-        check_cuda(cudaStreamWaitEvent(dma_.stream(), slot_read_done_[static_cast<std::size_t>(acq.slot)], 0),
-                   "Glm5ExpertTierManager cudaStreamWaitEvent dma wait prior reader");
-        slot_has_reader_[static_cast<std::size_t>(acq.slot)] = false;
-        ++reader_wait_events_;
+    // Roll back any newly installed LRU slab keys whose H2D DMA did not succeed so a read/DMA error
+    // can never poison lru_slab_ with stale or partially-copied expert weights on subsequent calls.
+    auto rollback_uncommitted = [&]() noexcept {
+      try {
+        dma_.synchronize();
+      } catch (...) {
       }
-      scratch_vram_ptrs_[static_cast<std::size_t>(e)] = acq.vram_ptr;
-      if (pl.tier == Tier::Warm) {
-        if (warm_region_.registered()) {
-          dma_.copy_h2d_async(acq.vram_ptr, warm_region_.data() + pl.offset,
-                              static_cast<std::size_t>(lay.bundle_bytes));
-        } else {
-          const auto slot = bounce_.acquire();
-          std::memcpy(slot.ptr, warm_region_.data() + pl.offset, static_cast<std::size_t>(lay.bundle_bytes));
-          dma_.copy_h2d_async(acq.vram_ptr, slot.ptr, static_cast<std::size_t>(lay.bundle_bytes));
-          bounce_.mark_submitted(slot.index, dma_.stream());
-        }
-        ++warm_hits_;
-        h2d_bytes_ += lay.bundle_bytes;
-      } else {
-        cold_tasks.push_back(ColdTask{e, acq.vram_ptr, {}});
+      for (std::uint64_t key : uncommitted_keys) {
+        (void)lru_slab_.erase(key);
       }
-    }
+    };
 
-    // Stream COLD misses in chunks up to bounce_.num_slots() with parallel pread + immediate per-task H2D DMA.
-    if (!cold_tasks.empty()) {
-      const int ring_cap = std::max(1, bounce_.num_slots());
-      for (std::size_t cbeg = 0; cbeg < cold_tasks.size(); cbeg += static_cast<std::size_t>(ring_cap)) {
-        const int ccnt = static_cast<int>(
-            std::min<std::size_t>(static_cast<std::size_t>(ring_cap), cold_tasks.size() - cbeg));
-        for (int i = 0; i < ccnt; ++i) {
-          cold_tasks[cbeg + static_cast<std::size_t>(i)].bounce_slot = bounce_.acquire();
+    try {
+      // Submit all WARM H2D DMAs first so PCIe stays busy while any COLD experts are read from storage.
+      for (int e : scratch_misses_) {
+        const auto& pl = placements_[layer_pl_base + static_cast<std::size_t>(e)];
+        const std::uint64_t key = expert_key(layer_idx, e);
+        const auto acq = lru_slab_.acquire(key, pin_gen_, pl.priority);
+        uncommitted_keys.push_back(key);
+        if (acq.evicted) ++evictions_;
+        scratch_used_slots_.push_back(acq.slot);
+        if (acq.slot >= 0 && static_cast<std::size_t>(acq.slot) < slot_has_reader_.size() &&
+            slot_has_reader_[static_cast<std::size_t>(acq.slot)]) {
+          // Order prior compute-stream kernel readers before DMA overwrites this reused LRU slot.
+          check_cuda(cudaStreamWaitEvent(dma_.stream(), slot_read_done_[static_cast<std::size_t>(acq.slot)], 0),
+                     "Glm5ExpertTierManager cudaStreamWaitEvent dma wait prior reader");
+          slot_has_reader_[static_cast<std::size_t>(acq.slot)] = false;
+          ++reader_wait_events_;
         }
-        auto read_one = [&](int i) {
-          const auto& ct = cold_tasks[cbeg + static_cast<std::size_t>(i)];
-          copy_expert_bundle_to_host(layer_idx, ct.e, reinterpret_cast<std::byte*>(ct.bounce_slot.ptr));
-        };
-        auto dma_one = [&](int i) {
-          const auto& ct = cold_tasks[cbeg + static_cast<std::size_t>(i)];
-          dma_.copy_h2d_async(ct.vram_ptr, ct.bounce_slot.ptr, static_cast<std::size_t>(lay.bundle_bytes));
-          bounce_.mark_submitted(ct.bounce_slot.index, dma_.stream());
-          ++cold_hits_;
+        scratch_vram_ptrs_[static_cast<std::size_t>(e)] = acq.vram_ptr;
+        if (pl.tier == Tier::Warm) {
+          if (warm_region_.registered()) {
+            dma_.copy_h2d_async(acq.vram_ptr, warm_region_.data() + pl.offset,
+                                static_cast<std::size_t>(lay.bundle_bytes));
+          } else {
+            const auto slot = bounce_.acquire();
+            std::memcpy(slot.ptr, warm_region_.data() + pl.offset, static_cast<std::size_t>(lay.bundle_bytes));
+            dma_.copy_h2d_async(acq.vram_ptr, slot.ptr, static_cast<std::size_t>(lay.bundle_bytes));
+            bounce_.mark_submitted(slot.index, dma_.stream());
+          }
+          uncommitted_keys.pop_back();
+          ++warm_hits_;
           h2d_bytes_ += lay.bundle_bytes;
-        };
-        if (cold_io_pool_ != nullptr && ccnt > 1) {
-          cold_io_pool_->run_streaming(ccnt, read_one, dma_one);
         } else {
+          cold_tasks.push_back(ColdTask{e, acq.vram_ptr, {}, false});
+        }
+      }
+
+      // Stream COLD misses in chunks up to bounce_.num_slots() with parallel pread + immediate per-task H2D DMA.
+      if (!cold_tasks.empty()) {
+        const int ring_cap = std::max(1, bounce_.num_slots());
+        for (std::size_t cbeg = 0; cbeg < cold_tasks.size(); cbeg += static_cast<std::size_t>(ring_cap)) {
+          const int ccnt = static_cast<int>(
+              std::min<std::size_t>(static_cast<std::size_t>(ring_cap), cold_tasks.size() - cbeg));
           for (int i = 0; i < ccnt; ++i) {
-            read_one(i);
-            dma_one(i);
+            cold_tasks[cbeg + static_cast<std::size_t>(i)].bounce_slot = bounce_.acquire();
+          }
+          auto read_one = [&](int i) {
+            const auto& ct = cold_tasks[cbeg + static_cast<std::size_t>(i)];
+            copy_expert_bundle_to_host(layer_idx, ct.e, reinterpret_cast<std::byte*>(ct.bounce_slot.ptr));
+          };
+          auto dma_one = [&](int i) {
+            auto& ct = cold_tasks[cbeg + static_cast<std::size_t>(i)];
+            dma_.copy_h2d_async(ct.vram_ptr, ct.bounce_slot.ptr, static_cast<std::size_t>(lay.bundle_bytes));
+            bounce_.mark_submitted(ct.bounce_slot.index, dma_.stream());
+            ct.dma_submitted = true;
+            ++cold_hits_;
+            h2d_bytes_ += lay.bundle_bytes;
+          };
+          if (cold_io_pool_ != nullptr && ccnt > 1) {
+            cold_io_pool_->run_streaming(ccnt, read_one, dma_one);
+          } else {
+            for (int i = 0; i < ccnt; ++i) {
+              read_one(i);
+              dma_one(i);
+            }
           }
         }
       }
+      uncommitted_keys.clear();
+    } catch (...) {
+      // Remove any cold task whose DMA succeeded from rollback? No: fail-closed erase all
+      // uncommitted cold keys (any ct with !dma_submitted is guaranteed uncommitted; erasing
+      // uncommitted_keys is safe and guarantees zero corrupt/partial entries remain resident).
+      uncommitted_keys.erase(
+          std::remove_if(uncommitted_keys.begin(), uncommitted_keys.end(),
+                         [&](std::uint64_t k) {
+                           for (const auto& ct : cold_tasks) {
+                             if (ct.dma_submitted && expert_key(layer_idx, ct.e) == k) return true;
+                           }
+                           return false;
+                         }),
+          uncommitted_keys.end());
+      rollback_uncommitted();
+      throw;
     }
 
     // Populate contiguous pinned [gate | up | down] pointer block for this slice at disjoint offset 3*t_beg*k_used.
@@ -1146,8 +1255,8 @@ Glm5ExpertTierStats Glm5ExpertTierManager::stats() const noexcept {
   s.cold_hits = cold_hits_;
   s.evictions = evictions_;
   s.h2d_bytes = h2d_bytes_;
-  s.willneed_calls = mmap_.has_value() ? mmap_->total_willneed_calls() : 0;
-  s.willneed_bytes = mmap_.has_value() ? mmap_->total_willneed_bytes() : 0;
+  s.willneed_calls = mmap_.has_value() ? mmap_->total_willneed_calls() : st_willneed_calls_;
+  s.willneed_bytes = mmap_.has_value() ? mmap_->total_willneed_bytes() : st_willneed_bytes_;
   s.hot_vram_bytes = hot_vram_.bytes;
   s.lru_vram_bytes = lru_slab_.total_bytes();
   std::uint64_t ptr_bytes = d_slice_ptrs_.bytes;
