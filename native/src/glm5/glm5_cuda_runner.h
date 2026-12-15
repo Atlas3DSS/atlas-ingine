@@ -259,6 +259,8 @@ class Glm5CudaRunner final {
   void check_slot_id(int slot) const;
   void run_linear_dev(const QuantDeviceTensor& w, const float* x, float* y, int rows, int out_dim, int in_dim);
   void compact_slot_thermal_if_needed(int slot, int incoming_T);
+  void upload_tokens_pinned_async(std::span<const std::int32_t> tokens);
+  std::vector<float> download_logits_pinned(std::size_t count);
 
   ingine::DeviceBuffer upload_f32_tensor(const Glm5GgufSet& set, const std::string& name);
   QuantDeviceTensor upload_weight_matrix(const Glm5GgufSet& set, const std::string& name);
@@ -356,6 +358,12 @@ class Glm5CudaRunner final {
   ingine::DeviceBuffer d_moe_out_;
   ingine::DeviceBuffer d_shexp_out_;
   ingine::DeviceBuffer d_logits_;
+
+  // Reusable pinned host staging buffers for low-overhead decode token H2D / logits D2H.
+  std::size_t h_tokens_cap_ = 0;
+  ingine::MappedHostBuffer h_tokens_pinned_;
+  std::size_t h_logits_cap_ = 0;
+  ingine::MappedHostBuffer h_logits_pinned_;
 
   std::uint64_t fixed_weights_device_bytes_ = 0;
   std::uint64_t state_device_bytes_ = 0;

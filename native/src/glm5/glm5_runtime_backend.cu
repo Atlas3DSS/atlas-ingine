@@ -1,5 +1,7 @@
 #include "glm5/glm5_runtime_backend.h"
 
+#include "core/host_memory.h"
+
 #include <cuda_runtime.h>
 #include <nlohmann/json.hpp>
 
@@ -224,6 +226,7 @@ void Glm5LiveSession::reset_for_namespace(std::string cache_namespace) {
 void Glm5LiveSession::set_identity_namespace(std::string cache_namespace) {
   std::lock_guard<std::recursive_mutex> lock(mu_);
   if (identity_.cache_namespace != cache_namespace) {
+    committed_tokens_.clear();
     checkpoints_.clear();
     pinned_root_len_.reset();
     identity_.cache_namespace = std::move(cache_namespace);
@@ -1073,6 +1076,12 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate(
 
 ingine::model::GenerateStats Glm5RuntimeBackend::generate(
     const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
+    std::span<const std::int32_t> stop_ids, const std::function<bool(std::span<const std::int32_t>)>& on_tokens) {
+  return generate(prompt, max_new_tokens, sampling, stop_ids, on_tokens, ingine::model::PrefillCallback{});
+}
+
+ingine::model::GenerateStats Glm5RuntimeBackend::generate(
+    const ingine::model::Prompt& prompt, int max_new_tokens, const ingine::model::Sampling& sampling,
     std::span<const std::int32_t> stop_ids, const std::function<bool(std::span<const std::int32_t>)>& on_tokens,
     const ingine::model::PrefillCallback& on_prefill) {
   ingine::model::BackendRequest req;
@@ -1148,8 +1157,15 @@ ingine::model::GenerateStats Glm5RuntimeBackend::generate_request(
 
     if (parked_len > live_len) {
       reused = restore_slot_from_parked(0, req_id, lookup_span, stats);
-      session_->set_identity_namespace(effective_ns);
-      session_->sync_committed_from_runner();
+      if (reused == 0) {
+        session_->reset_for_namespace(effective_ns);
+      } else {
+        // Clear stale live-session checkpoints/metadata (including same-namespace checkpoints from
+        // the evicted conversation) before re-syncing committed tokens from the restored slot.
+        session_->clear_metadata();
+        session_->set_identity_namespace(effective_ns);
+        session_->sync_committed_from_runner();
+      }
     } else if (live_res.hit) {
       const auto res = ingine::model::restore_session_prefix(*session_, q);
       if (res.hit) {
@@ -1642,7 +1658,25 @@ void register_glm5_cuda_backend() {
           }
           bcfg.tier_config.hot_vram_budget_bytes =
               rt.deep_vram_budget_bytes > 0 ? rt.deep_vram_budget_bytes : std::numeric_limits<std::uint64_t>::max();
-          bcfg.tier_config.warm_ram_budget_bytes = rt.deep_host_ram_budget_bytes;
+          if (rt.deep_host_ram_budget_bytes == 0) {
+            // Match CLI --deep-host-ram-gb contract (0 = auto MemAvailable minus 32 GiB safety reserve
+            // on large hosts, continuously ramping down via min(avail/2, avail - 4 GiB) below 64 GiB
+            // with zero discontinuity so VRAM-overflowing experts pin into WARM HostRegion).
+            const std::uint64_t avail_ram = ingine::mem_available_bytes();
+            constexpr std::uint64_t kLargeHostThreshold = 64ULL << 30;
+            constexpr std::uint64_t kHostSafetyReserve = 32ULL << 30;
+            constexpr std::uint64_t kSmallHostReserve = 4ULL << 30;
+            if (avail_ram > kLargeHostThreshold) {
+              bcfg.tier_config.warm_ram_budget_bytes = avail_ram - kHostSafetyReserve;
+            } else if (avail_ram > kSmallHostReserve) {
+              bcfg.tier_config.warm_ram_budget_bytes =
+                  std::min<std::uint64_t>(avail_ram / 2u, avail_ram - kSmallHostReserve);
+            } else {
+              bcfg.tier_config.warm_ram_budget_bytes = 0ULL;
+            }
+          } else {
+            bcfg.tier_config.warm_ram_budget_bytes = rt.deep_host_ram_budget_bytes;
+          }
           if (rt.deep_kv_reserve_bytes > 0) {
             bcfg.kv_workspace_reserve_bytes = rt.deep_kv_reserve_bytes;
           }
