@@ -38,7 +38,7 @@ void hipblas_check(hipblasStatus_t status, const char* what) {
 }
 
 inline constexpr hipDataType kHipActType = kActIsFP16 ? HIP_R_16F : HIP_R_16BF;
-inline constexpr int kHipBlasLtMinM = 128;
+[[maybe_unused]] inline constexpr int kHipBlasLtMinM = 128;
 
 #else
 
@@ -154,14 +154,20 @@ void Gemm::run(const ActT* A, int lda, const ActT* B, int ldb, void* C, int ldc,
         st = hipblasLtMatmulAlgoGetHeuristic(impl_->lt_handle, plan.op, plan.la, plan.lb, plan.lc, plan.lc, pref, 1,
                                              &result, &found);
       if (pref) hipblasLtMatmulPreferenceDestroy(pref);
-      if (st == HIPBLAS_STATUS_SUCCESS && found > 0) {
+      if (st == HIPBLAS_STATUS_SUCCESS && found > 0 && result.state == HIPBLAS_STATUS_SUCCESS &&
+          result.workspaceSize == 0) {
         plan.algo = result.algo;
         plan.fallback_hipblas = false;
       } else {
         cleanup();
         plan.fallback_hipblas = true;
       }
-      it = impl_->plans.emplace(key, plan).first;
+      try {
+        it = impl_->plans.emplace(key, plan).first;
+      } catch (...) {
+        cleanup();
+        throw;
+      }
     }
     if (!it->second.fallback_hipblas) {
       const Impl::Plan& plan = it->second;

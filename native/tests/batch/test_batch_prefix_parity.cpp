@@ -292,6 +292,7 @@ int main(int argc, char** argv) {
   const int gen_tokens = 16;
   ingine::model::Sampling greedy;
   greedy.temperature = 0.0f;
+  greedy.loop_guard.mode = ingine::model::PolicyMode::ForceOff;
 
   auto run_cold_with_chunk = [&](int chunk, const std::vector<std::vector<int32_t>>& prompts,
                                  std::vector<double>* prefill_ms_out = nullptr) {

@@ -219,12 +219,22 @@ __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
 #endif
 }
 
+// HIP-only L2-coherent mutable load; plain load on CUDA to avoid __ldg aliasing on in-place mutated buffers.
+template <typename T>
+__device__ __forceinline__ T ld_hip_mut(const T* ptr) noexcept {
+#if defined(__HIP_DEVICE_COMPILE__)
+  return ingine::gpu::ld_mut(ptr);
+#else
+  return *ptr;
+#endif
+}
+
 template <bool PROJ_FP32>
 __device__ __forceinline__ float load_proj_val(const void* proj, std::size_t idx) {
   if constexpr (PROJ_FP32) {
-    return static_cast<const float*>(proj)[idx];
+    return ld_hip_mut(static_cast<const float*>(proj) + idx);
   } else {
-    return act::to_float(static_cast<const ActT*>(proj)[idx]);
+    return act::to_float(ld_hip_mut(static_cast<const ActT*>(proj) + idx));
   }
 }
 
@@ -310,19 +320,19 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
   const int rank = blockIdx.x;
   const int g = blockIdx.y;
   const int b = blockIdx.z;
-  const int slot = p.slot_ids[b];
+  const int slot = ld_hip_mut(p.slot_ids + b);
   const int tid = threadIdx.x;
   if (slot < 0) {
     if constexpr (!SPLIT) {
       for (int idx = tid; idx < GQA * D; idx += NT) {
         const int row = idx / D, dim = idx % D;
-        p.out[std::size_t(b) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(0.f);
+        ingine::gpu::st_mut(p.out + std::size_t(b) * HQ * D + (g * GQA + row) * D + dim, act::from_float(0.f));
       }
     }
     return;
   }
 
-  const int p0 = int(p.slot_pos[slot]);
+  const int p0 = int(ld_hip_mut(p.slot_pos + slot));
   if (FULL && p0 >= p.max_ctx) return;
 
   const int warp = tid >> 5;
@@ -340,11 +350,11 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
   float* const conv_v_slot = p.conv_v_visit + std::size_t(slot) * p.conv_slot_stride;
   ActT* const k_ring_slot =
       FULL ? nullptr
-           : (p.k_ring_slot_ptrs ? (p.k_ring_slot_ptrs[slot] + p.ring_visit_offset)
+           : (p.k_ring_slot_ptrs ? (ld_hip_mut(p.k_ring_slot_ptrs + slot) + p.ring_visit_offset)
                                  : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   ActT* const v_ring_slot =
       FULL ? nullptr
-           : (p.v_ring_slot_ptrs ? (p.v_ring_slot_ptrs[slot] + p.ring_visit_offset)
+           : (p.v_ring_slot_ptrs ? (ld_hip_mut(p.v_ring_slot_ptrs + slot) + p.ring_visit_offset)
                                  : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   std::int64_t* const kpos_slot = FULL ? nullptr : (p.ring_pos_visit + std::size_t(slot) * p.ring_pos_slot_stride);
   const std::int32_t* const pt_slot = FULL ? (p.page_table + std::size_t(slot) * p.max_pages_per_slot) : nullptr;
@@ -366,7 +376,7 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
   if (owner) {
     for (int i = tid; i < 3 * 2 * D; i += NT) {
       const int j = i / (2 * D), kv = (i / D) & 1, ch = i % D;
-      sm.u.stage.st[i] = (kv ? conv_v_slot : conv_k_slot)[j * CONV_C + g * D + ch];
+      sm.u.stage.st[i] = ld_hip_mut((kv ? conv_v_slot : conv_k_slot) + j * CONV_C + g * D + ch);
     }
     for (int i = tid; i < 2 * D; i += NT) {
       const int kv = i / D, ch = i % D;
@@ -494,7 +504,7 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
 
   auto kv_offset = [&](int j) -> std::size_t {
     if constexpr (FULL) {
-      const int phys = pt_slot[j >> kPageShift];
+      const int phys = ld_hip_mut(pt_slot + (j >> kPageShift));
       return ((((std::size_t(phys) * NUM_FULL_VISITS + p.full_visit_idx) * kPageSize + (j & kPageMask)) * HKV + g) * D) +
              c * 8;
     } else {
@@ -522,7 +532,7 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
           buf.k[u] = ld_kv(k_pool + off, kvpol);
           buf.v[u] = ld_kv(v_pool + off, kvpol);
         }
-        buf.kp[u] = FULL ? j : int(kpos_slot[j]);
+        buf.kp[u] = FULL ? j : int(ld_hip_mut(kpos_slot + j));
       }
     }
   };
@@ -715,7 +725,8 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
       a += a0 * f0;
       const float gate_in = load_proj_val<PROJ_FP32>(p.proj, proj_base + OFF_GATE + (g * GQA + row) * D + dim);
       const float gate = 1.f / (1.f + expf(-gate_in));
-      p.out[std::size_t(b) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(bf16r(a / l) * gate);
+      ingine::gpu::st_mut(p.out + std::size_t(b) * HQ * D + (g * GQA + row) * D + dim,
+                          act::from_float(bf16r(a / l) * gate));
     }
 
     // Commit new K/V row, conv state, and (sliding, head 0) ring_pos.
@@ -724,7 +735,7 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
       const uint4 u = reinterpret_cast<const uint4*>(&sm.nkv[kv][0])[c8];
       std::size_t dst_off;
       if constexpr (FULL) {
-        const int phys = pt_slot[p0 >> kPageShift];
+        const int phys = ld_hip_mut(pt_slot + (p0 >> kPageShift));
         dst_off = ((((std::size_t(phys) * NUM_FULL_VISITS + p.full_visit_idx) * kPageSize + (p0 & kPageMask)) * HKV + g) * D);
       } else {
         dst_off = (std::size_t(p0 & (WIN - 1)) * HKV + g) * D;
@@ -768,17 +779,17 @@ __global__ void __launch_bounds__(NT) batched_attn_reduce_kernel(const BatchedAt
 
   const int g = blockIdx.y;
   const int b = blockIdx.z;
-  const int slot = p.slot_ids[b];
+  const int slot = ld_hip_mut(p.slot_ids + b);
   const int tid = threadIdx.x;
   if (slot < 0) {
     for (int idx = tid; idx < GQA * D; idx += NT) {
       const int row = idx / D, dim = idx % D;
-      p.out[std::size_t(b) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(0.f);
+      ingine::gpu::st_mut(p.out + std::size_t(b) * HQ * D + (g * GQA + row) * D + dim, act::from_float(0.f));
     }
     return;
   }
 
-  const int p0 = int(p.slot_pos[slot]);
+  const int p0 = int(ld_hip_mut(p.slot_pos + slot));
   if (FULL && p0 >= p.max_ctx) return;
 
   const int R = p.R;
@@ -803,7 +814,8 @@ __global__ void __launch_bounds__(NT) batched_attn_reduce_kernel(const BatchedAt
     }
     const float gate_in = load_proj_val<PROJ_FP32>(p.proj, proj_base + OFF_GATE + (g * GQA + row) * D + dim);
     const float gate = 1.f / (1.f + expf(-gate_in));
-    p.out[std::size_t(b) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(bf16r(a / l) * gate);
+    ingine::gpu::st_mut(p.out + std::size_t(b) * HQ * D + (g * GQA + row) * D + dim,
+                        act::from_float(bf16r(a / l) * gate));
   }
 
   // Commit saved K/V row, conv state, and ring_pos.
@@ -811,11 +823,11 @@ __global__ void __launch_bounds__(NT) batched_attn_reduce_kernel(const BatchedAt
   float* const conv_v_slot = p.conv_v_visit + std::size_t(slot) * p.conv_slot_stride;
   ActT* const k_ring_slot =
       FULL ? nullptr
-           : (p.k_ring_slot_ptrs ? (p.k_ring_slot_ptrs[slot] + p.ring_visit_offset)
+           : (p.k_ring_slot_ptrs ? (ld_hip_mut(p.k_ring_slot_ptrs + slot) + p.ring_visit_offset)
                                  : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   ActT* const v_ring_slot =
       FULL ? nullptr
-           : (p.v_ring_slot_ptrs ? (p.v_ring_slot_ptrs[slot] + p.ring_visit_offset)
+           : (p.v_ring_slot_ptrs ? (ld_hip_mut(p.v_ring_slot_ptrs + slot) + p.ring_visit_offset)
                                  : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   std::int64_t* const kpos_slot = FULL ? nullptr : (p.ring_pos_visit + std::size_t(slot) * p.ring_pos_slot_stride);
   const std::int32_t* const pt_slot = FULL ? (p.page_table + std::size_t(slot) * p.max_pages_per_slot) : nullptr;
@@ -872,31 +884,31 @@ __global__ void batched_static_conv_kernel(const void* __restrict__ x, int ld, i
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const int b = blockIdx.y;
   if (c >= C) return;
-  const int slot = slot_ids[b];
+  const int slot = ld_hip_mut(slot_ids + b);
   if (slot < 0) {
-    out[std::size_t(b) * C + c] = 0.f;
+    ingine::gpu::st_mut(out + std::size_t(b) * C + c, 0.f);
     return;
   }
 
   float* const st = conv_state_visit + std::size_t(slot) * conv_slot_stride;
-  const float e0 = st[0 * C + c];
-  const float e1 = st[1 * C + c];
-  const float e2 = st[2 * C + c];
+  const float e0 = ld_hip_mut(st + 0 * C + c);
+  const float e1 = ld_hip_mut(st + 1 * C + c);
+  const float e2 = ld_hip_mut(st + 2 * C + c);
   float e3;
   if constexpr (X_FP32) {
-    e3 = bf16r(static_cast<const float*>(x)[std::size_t(b) * ld + c]);
+    e3 = bf16r(ld_hip_mut(static_cast<const float*>(x) + std::size_t(b) * ld + c));
   } else {
-    e3 = act::to_float(static_cast<const ActT*>(x)[std::size_t(b) * ld + c]);
+    e3 = act::to_float(ld_hip_mut(static_cast<const ActT*>(x) + std::size_t(b) * ld + c));
   }
   const float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
   float acc = __fmul_rn(w4.x, e0);
   acc = __fadd_rn(acc, __fmul_rn(w4.y, e1));
   acc = __fadd_rn(acc, __fmul_rn(w4.z, e2));
   acc = __fadd_rn(acc, __fmul_rn(w4.w, e3));
-  out[std::size_t(b) * C + c] = __fmul_rn(__fadd_rn(acc, e3), INV_SQRT5);
-  st[0 * C + c] = e1;
-  st[1 * C + c] = e2;
-  st[2 * C + c] = e3;
+  ingine::gpu::st_mut(out + std::size_t(b) * C + c, __fmul_rn(__fadd_rn(acc, e3), INV_SQRT5));
+  ingine::gpu::st_mut(st + 0 * C + c, e1);
+  ingine::gpu::st_mut(st + 1 * C + c, e2);
+  ingine::gpu::st_mut(st + 2 * C + c, e3);
 }
 
 template <bool SCATTER, int KVF>
@@ -1204,8 +1216,8 @@ __global__ void __launch_bounds__(H_DIM / 4) batched_gate_inputs_kernel(const fl
 
   const float* hg = h + (h_shared ? std::size_t(0) : std::size_t(g) * M * H_DIM) + std::size_t(t) * H_DIM;
   const float* mg = msg + std::size_t(g) * M * H_DIM + std::size_t(t) * H_DIM;
-  const float4 hv = *reinterpret_cast<const float4*>(hg + c);
-  const float4 mv = *reinterpret_cast<const float4*>(mg + c);
+  const float4 hv = ld_hip_mut(reinterpret_cast<const float4*>(hg + c));
+  const float4 mv = ld_hip_mut(reinterpret_cast<const float4*>(mg + c));
 
   float sh = wsum(hv.x * hv.x + hv.y * hv.y + hv.z * hv.z + hv.w * hv.w);
   float sm = wsum(mv.x * mv.x + mv.y * mv.y + mv.z * mv.z + mv.w * mv.w);
@@ -1224,9 +1236,10 @@ __global__ void __launch_bounds__(H_DIM / 4) batched_gate_inputs_kernel(const fl
   const float rh = rsqrtf(tot_h * (1.f / float(H_DIM)) + 1e-6f);
   const float rm = rsqrtf(tot_m * (1.f / float(H_DIM)) + 1e-6f);
   ActT* dst = gin + (std::size_t(g) * M + t) * (2 * H_DIM);
-  *reinterpret_cast<uint2*>(dst + c) = make_uint2(act::pack2(hv.x * rh, hv.y * rh), act::pack2(hv.z * rh, hv.w * rh));
-  *reinterpret_cast<uint2*>(dst + H_DIM + c) =
-      make_uint2(act::pack2(mv.x * rm, mv.y * rm), act::pack2(mv.z * rm, mv.w * rm));
+  ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst + c),
+                      make_uint2(act::pack2(hv.x * rh, hv.y * rh), act::pack2(hv.z * rh, hv.w * rh)));
+  ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst + H_DIM + c),
+                      make_uint2(act::pack2(mv.x * rm, mv.y * rm), act::pack2(mv.z * rm, mv.w * rm)));
 }
 
 // 2. gate_down: 16 CTAs x 4 rows = 64 rank rows, 2 warps per row (half 0 = h, half 1 = msg), TM = 4 tokens/CTA.
@@ -1291,7 +1304,8 @@ __global__ void __launch_bounds__(256) batched_gate_down_kernel(const ActT* __re
   if (tid < cm * RPC) {
     const int m = tid / RPC;
     const int r = tid % RPC;
-    g16[(std::size_t(g) * M + m0 + m) * RANK + rank * RPC + r] = act::from_float(part[m][0][r] + part[m][1][r]);
+    ingine::gpu::st_mut(g16 + (std::size_t(g) * M + m0 + m) * RANK + rank * RPC + r,
+                        act::from_float(part[m][0][r] + part[m][1][r]));
   }
 }
 
@@ -1320,7 +1334,7 @@ __global__ void __launch_bounds__(256) batched_gate_fg_kernel(const float* __res
   for (int i = tid; i < cm * RANK; i += 256) {
     const int m = i / RANK;
     const int k = i % RANK;
-    gs[m][k] = act::to_float(g16[(std::size_t(g) * M + m0 + m) * RANK + k]);
+    gs[m][k] = act::to_float(ld_hip_mut(g16 + (std::size_t(g) * M + m0 + m) * RANK + k));
   }
   __syncthreads();
 
@@ -1355,10 +1369,10 @@ __global__ void __launch_bounds__(256) batched_gate_fg_kernel(const float* __res
     const float* hg = h + (h_shared ? std::size_t(0) : std::size_t(g) * M * H_DIM);
     const float* mg = msg + std::size_t(g) * M * H_DIM;
     for (int m = 0; m < cm; ++m) {
-      const float hv = hg[std::size_t(m0 + m) * H_DIM + c];
-      const float mv = mg[std::size_t(m0 + m) * H_DIM + c];
+      const float hv = ld_hip_mut(hg + std::size_t(m0 + m) * H_DIM + c);
+      const float mv = ld_hip_mut(mg + std::size_t(m0 + m) * H_DIM + c);
       const float y = __fadd_rn(__fmul_rn(__fsub_rn(1.f, tanhf(df[m])), hv), __fmul_rn(tanhf(dg[m]), mv));
-      gated[(std::size_t(g) * M + m0 + m) * H_DIM + c] = y;
+      ingine::gpu::st_mut(gated + (std::size_t(g) * M + m0 + m) * H_DIM + c, y);
       sq[m] = y * y;
     }
   }
@@ -1371,7 +1385,7 @@ __global__ void __launch_bounds__(256) batched_gate_fg_kernel(const float* __res
     float s = 0.f;
 #pragma unroll
     for (int w = 0; w < 8; ++w) s += red[w][tid];
-    ssall[(std::size_t(g) * M + m0 + tid) * CL + rank] = s;
+    ingine::gpu::st_mut(ssall + (std::size_t(g) * M + m0 + tid) * CL + rank, s);
   }
 }
 
@@ -1397,10 +1411,10 @@ __global__ void __launch_bounds__(256) batched_gate_norm_kernel(const float* __r
     float ss = 0.f;
     const float* sp = ssall + (std::size_t(g) * M + m0 + m) * CL;
 #pragma unroll
-    for (int d = 0; d < CL; ++d) ss += sp[d];
+    for (int d = 0; d < CL; ++d) ss += ld_hip_mut(sp + d);
     const float r = rsqrtf(ss * (1.f / float(H_DIM)) + 1e-6f);
     const std::size_t idx = (std::size_t(g) * M + m0 + m) * H_DIM + c;
-    out_bf16[idx] = act::from_float(gated[idx] * r * nw);
+    ingine::gpu::st_mut(out_bf16 + idx, act::from_float(ld_hip_mut(gated + idx) * r * nw));
   }
 }
 
@@ -1408,8 +1422,8 @@ __global__ void batched_advance_pos_kernel(const std::int32_t* __restrict__ slot
                                            std::int64_t* __restrict__ slot_pos) {
   const int b = blockIdx.x * blockDim.x + threadIdx.x;
   if (b >= B) return;
-  const int slot = slot_ids[b];
-  if (slot >= 0) slot_pos[slot] += 1;
+  const int slot = ld_hip_mut(slot_ids + b);
+  if (slot >= 0) ingine::gpu::st_mut(slot_pos + slot, ld_hip_mut(slot_pos + slot) + std::int64_t(1));
 }
 
 template <bool FULL, int F8, bool PROJ_FP32>
@@ -1888,7 +1902,7 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
   const int rank = blockIdx.x;
   const int g = blockIdx.y;
   const int b = blockIdx.z;
-  const int slot = p.slot_ids[b];
+  const int slot = ld_hip_mut(p.slot_ids + b);
   const int tid = threadIdx.x;
   if (slot < 0) {
     if constexpr (!SPLIT) {
@@ -1896,14 +1910,14 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
         const int w = idx / (GQA * D);
         const int rem = idx % (GQA * D);
         const int row = rem / D, dim = rem % D;
-        p.out[std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(0.f);
+        ingine::gpu::st_mut(p.out + std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim, act::from_float(0.f));
       }
     }
     return;
   }
 
-  const int w_lim = p.slot_w_limit ? min(W, max(1, int(p.slot_w_limit[b]))) : W;
-  const int p0 = int(p.slot_pos[slot]);
+  const int w_lim = p.slot_w_limit ? min(W, max(1, int(ld_hip_mut(p.slot_w_limit + b)))) : W;
+  const int p0 = int(ld_hip_mut(p.slot_pos + slot));
   if (FULL && p0 + w_lim > p.max_ctx) return;
 
   const int warp = tid >> 5;
@@ -1919,11 +1933,11 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
   float* const conv_v_slot = p.conv_v_visit + std::size_t(slot) * p.conv_slot_stride;
   ActT* const k_ring_slot =
       FULL ? nullptr
-           : (p.k_ring_slot_ptrs ? (p.k_ring_slot_ptrs[slot] + p.ring_visit_offset)
+           : (p.k_ring_slot_ptrs ? (ld_hip_mut(p.k_ring_slot_ptrs + slot) + p.ring_visit_offset)
                                  : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   ActT* const v_ring_slot =
       FULL ? nullptr
-           : (p.v_ring_slot_ptrs ? (p.v_ring_slot_ptrs[slot] + p.ring_visit_offset)
+           : (p.v_ring_slot_ptrs ? (ld_hip_mut(p.v_ring_slot_ptrs + slot) + p.ring_visit_offset)
                                  : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   std::int64_t* const kpos_slot = FULL ? nullptr : (p.ring_pos_visit + std::size_t(slot) * p.ring_pos_slot_stride);
   const std::int32_t* const pt_slot = FULL ? (p.page_table + std::size_t(slot) * p.max_pages_per_slot) : nullptr;
@@ -1940,7 +1954,7 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
   }
   for (int i = tid; i < 3 * 2 * D; i += NT) {
     const int j = i / (2 * D), kv = (i / D) & 1, ch = i % D;
-    sm.u.stage.st[i] = (kv ? conv_v_slot : conv_k_slot)[j * CONV_C + g * D + ch];
+    sm.u.stage.st[i] = ld_hip_mut((kv ? conv_v_slot : conv_k_slot) + j * CONV_C + g * D + ch);
   }
   for (int i = tid; i < 2 * D * 4; i += NT) {
     const int kv = i / (D * 4), q = i % (D * 4);
@@ -2021,9 +2035,9 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
       const float e3 = bf16r(load_proj_val<PROJ_FP32>(p.proj, pb + (kv ? OFF_V : OFF_K) + g * D + ch));
       if (owner) {
         if (kv == 0 && p.hist_k_visit) {
-          p.hist_k_visit[std::size_t(b * W + w) * CONV_C + g * D + ch] = e3;
+          ingine::gpu::st_mut(p.hist_k_visit + std::size_t(b * W + w) * CONV_C + g * D + ch, e3);
         } else if (kv == 1 && p.hist_v_visit) {
-          p.hist_v_visit[std::size_t(b * W + w) * CONV_C + g * D + ch] = e3;
+          ingine::gpu::st_mut(p.hist_v_visit + std::size_t(b * W + w) * CONV_C + g * D + ch, e3);
         }
       }
       float y;
@@ -2075,7 +2089,7 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
 
   auto kv_offset = [&](int j) -> std::size_t {
     if constexpr (FULL) {
-      const int phys = pt_slot[j >> kPageShift];
+      const int phys = ld_hip_mut(pt_slot + (j >> kPageShift));
       return ((((std::size_t(phys) * NUM_FULL_VISITS + p.full_visit_idx) * kPageSize + (j & kPageMask)) * HKV + g) * D) +
              c * 8;
     } else {
@@ -2150,7 +2164,7 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
               const std::size_t off = kv_offset(j);
               buf.k[u] = ld_kv(k_pool + off, kvpol);
               buf.v[u] = ld_kv(v_pool + off, kvpol);
-              buf.kp[u] = int(kpos_slot[j]);
+              buf.kp[u] = int(ld_hip_mut(kpos_slot + j));
             }
           }
         }
@@ -2326,8 +2340,8 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
           o.x += a.x * f, o.y += a.y * f, o.z += a.z * f, o.w += a.w * f;
         }
         float* pr = part_base + std::size_t(tok * GQA + row) * PSTR;
-        reinterpret_cast<float4*>(pr)[d4] = o;
-        if (d4 == 0) *reinterpret_cast<float2*>(pr + D) = make_float2(mx, l);
+        ingine::gpu::st_mut(reinterpret_cast<float4*>(pr) + d4, o);
+        if (d4 == 0) ingine::gpu::st_mut(reinterpret_cast<float2*>(pr + D), make_float2(mx, l));
       }
     } else {
       const std::size_t pb = std::size_t(b * W + tok) * R;
@@ -2352,7 +2366,8 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
         a += a0 * f0;
         const float gate_in = load_proj_val<PROJ_FP32>(p.proj, pb + OFF_GATE + (g * GQA + row) * D + dim);
         const float gate = 1.f / (1.f + expf(-gate_in));
-        p.out[std::size_t(b * W + tok) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(bf16r(a / l) * gate);
+        ingine::gpu::st_mut(p.out + std::size_t(b * W + tok) * HQ * D + (g * GQA + row) * D + dim,
+                            act::from_float(bf16r(a / l) * gate));
       }
     }
     __syncthreads();  // sm.u.red safe to reuse on next tok
@@ -2365,18 +2380,18 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
         const int kv = idx / (w_lim * 16);
         const int rem = idx % (w_lim * 16);
         const int w = rem / 16, c8 = rem & 15;
-        reinterpret_cast<uint4*>(dst_nkv + (kv * W + w) * D)[c8] =
-            reinterpret_cast<const uint4*>(&sm.nkv[kv][w][0])[c8];
+        ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst_nkv + (kv * W + w) * D) + c8,
+                            reinterpret_cast<const uint4*>(&sm.nkv[kv][w][0])[c8]);
       }
       float* dst_nst = p.saved_nst + std::size_t(b * HKV + g) * 3 * 2 * D;
-      for (int idx = tid; idx < 3 * 2 * D; idx += NT) dst_nst[idx] = sm.nst[idx];
+      for (int idx = tid; idx < 3 * 2 * D; idx += NT) ingine::gpu::st_mut(dst_nst + idx, sm.nst[idx]);
     }
   } else {
     for (int idx = tid; idx < (W - w_lim) * GQA * D; idx += NT) {
       const int w = w_lim + idx / (GQA * D);
       const int rem = idx % (GQA * D);
       const int row = rem / D, dim = rem % D;
-      p.out[std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(0.f);
+      ingine::gpu::st_mut(p.out + std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim, act::from_float(0.f));
     }
 
     // Commit per-head new K/V rows (safe: this CTA is the sole reader & writer of head g for slot `slot`).
@@ -2388,7 +2403,7 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
       const int pw = p0 + w;
       std::size_t dst_off;
       if constexpr (FULL) {
-        const int phys = pt_slot[pw >> kPageShift];
+        const int phys = ld_hip_mut(pt_slot + (pw >> kPageShift));
         dst_off = ((((std::size_t(phys) * NUM_FULL_VISITS + p.full_visit_idx) * kPageSize + (pw & kPageMask)) * HKV + g) * D);
       } else {
         dst_off = (std::size_t(pw & (WIN - 1)) * HKV + g) * D;
@@ -2397,15 +2412,16 @@ __global__ void __launch_bounds__(NT, 1) batched_attn_verify_kernel(const Batche
       if constexpr (F8) {
         float f[8];
         unpack8(u, f);
-        reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
-                                                       pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16));
+        ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                            make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
+                                       pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16)));
       } else {
-        reinterpret_cast<uint4*>(dst)[c8] = u;
+        ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
       }
     }
     for (int idx = tid; idx < 3 * 2 * D; idx += NT) {
       const int i = idx / (2 * D), kv = (idx / D) & 1, ch = idx % D;
-      (kv ? conv_v_slot : conv_k_slot)[i * CONV_C + g * D + ch] = sm.nst[idx];
+      ingine::gpu::st_mut((kv ? conv_v_slot : conv_k_slot) + i * CONV_C + g * D + ch, sm.nst[idx]);
     }
   }
 }
@@ -2417,20 +2433,20 @@ __global__ void __launch_bounds__(NT) batched_attn_verify_reduce_kernel(const Ba
 
   const int g = blockIdx.y;
   const int b = blockIdx.z;
-  const int slot = p.slot_ids[b];
+  const int slot = ld_hip_mut(p.slot_ids + b);
   const int tid = threadIdx.x;
   if (slot < 0) {
     for (int idx = tid; idx < W * GQA * D; idx += NT) {
       const int w = idx / (GQA * D);
       const int rem = idx % (GQA * D);
       const int row = rem / D, dim = rem % D;
-      p.out[std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(0.f);
+      ingine::gpu::st_mut(p.out + std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim, act::from_float(0.f));
     }
     return;
   }
 
-  const int w_lim = p.slot_w_limit ? min(W, max(1, int(p.slot_w_limit[b]))) : W;
-  const int p0 = int(p.slot_pos[slot]);
+  const int w_lim = p.slot_w_limit ? min(W, max(1, int(ld_hip_mut(p.slot_w_limit + b)))) : W;
+  const int p0 = int(ld_hip_mut(p.slot_pos + slot));
   if (FULL && p0 + w_lim > p.max_ctx) return;
 
   const int R = p.R;
@@ -2444,37 +2460,38 @@ __global__ void __launch_bounds__(NT) batched_attn_verify_reduce_kernel(const Ba
     float mx = sink;
     for (int q = 0; q < p.splits; ++q) {
       const float* pr = p.part + std::size_t((((b * p.splits + q) * HKV + g) * W + w) * GQA + row) * PSTR;
-      const float2 ml = *reinterpret_cast<const float2*>(pr + D);
+      const float2 ml = ld_hip_mut(reinterpret_cast<const float2*>(pr + D));
       mx = fmaxf(mx, ml.x);
     }
     float l = exp2f(sink - mx), a = 0.f;
     for (int q = 0; q < p.splits; ++q) {
       const float* pr = p.part + std::size_t((((b * p.splits + q) * HKV + g) * W + w) * GQA + row) * PSTR;
-      const float2 ml = *reinterpret_cast<const float2*>(pr + D);
+      const float2 ml = ld_hip_mut(reinterpret_cast<const float2*>(pr + D));
       const float f = exp2f(ml.x - mx);
       l += ml.y * f;
-      a += pr[dim] * f;
+      a += ld_hip_mut(pr + dim) * f;
     }
     const float gate_in = load_proj_val<PROJ_FP32>(p.proj, pb + OFF_GATE + (g * GQA + row) * D + dim);
     const float gate = 1.f / (1.f + expf(-gate_in));
-    p.out[std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(bf16r(a / l) * gate);
+    ingine::gpu::st_mut(p.out + std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim,
+                        act::from_float(bf16r(a / l) * gate));
   }
   for (int idx = tid; idx < (W - w_lim) * GQA * D; idx += NT) {
     const int w = w_lim + idx / (GQA * D);
     const int rem = idx % (GQA * D);
     const int row = rem / D, dim = rem % D;
-    p.out[std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim] = act::from_float(0.f);
+    ingine::gpu::st_mut(p.out + std::size_t(b * W + w) * HQ * D + (g * GQA + row) * D + dim, act::from_float(0.f));
   }
 
   float* const conv_k_slot = p.conv_k_visit + std::size_t(slot) * p.conv_slot_stride;
   float* const conv_v_slot = p.conv_v_visit + std::size_t(slot) * p.conv_slot_stride;
   ActT* const k_ring_slot =
       FULL ? nullptr
-           : (p.k_ring_slot_ptrs ? (p.k_ring_slot_ptrs[slot] + p.ring_visit_offset)
+           : (p.k_ring_slot_ptrs ? (ld_hip_mut(p.k_ring_slot_ptrs + slot) + p.ring_visit_offset)
                                  : (p.k_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   ActT* const v_ring_slot =
       FULL ? nullptr
-           : (p.v_ring_slot_ptrs ? (p.v_ring_slot_ptrs[slot] + p.ring_visit_offset)
+           : (p.v_ring_slot_ptrs ? (ld_hip_mut(p.v_ring_slot_ptrs + slot) + p.ring_visit_offset)
                                  : (p.v_ring_visit + std::size_t(slot) * p.ring_slot_stride));
   std::int64_t* const kpos_slot = FULL ? nullptr : (p.ring_pos_visit + std::size_t(slot) * p.ring_pos_slot_stride);
   const std::int32_t* const pt_slot = FULL ? (p.page_table + std::size_t(slot) * p.max_pages_per_slot) : nullptr;
@@ -2486,11 +2503,11 @@ __global__ void __launch_bounds__(NT) batched_attn_verify_reduce_kernel(const Ba
     const int kv = idx / (w_lim * 16);
     const int rem = idx % (w_lim * 16);
     const int w = rem / 16, c8 = rem & 15;
-    const uint4 u = reinterpret_cast<const uint4*>(src_nkv + (kv * W + w) * D)[c8];
+    const uint4 u = ld_hip_mut(reinterpret_cast<const uint4*>(src_nkv + (kv * W + w) * D) + c8);
     const int pw = p0 + w;
     std::size_t dst_off;
     if constexpr (FULL) {
-      const int phys = pt_slot[pw >> kPageShift];
+      const int phys = ld_hip_mut(pt_slot + (pw >> kPageShift));
       dst_off = ((((std::size_t(phys) * NUM_FULL_VISITS + p.full_visit_idx) * kPageSize + (pw & kPageMask)) * HKV + g) * D);
     } else {
       dst_off = (std::size_t(pw & (WIN - 1)) * HKV + g) * D;
@@ -2499,19 +2516,20 @@ __global__ void __launch_bounds__(NT) batched_attn_verify_reduce_kernel(const Ba
     if constexpr (F8) {
       float f[8];
       unpack8(u, f);
-      reinterpret_cast<uint2*>(dst)[c8] = make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
-                                                     pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16));
+      ingine::gpu::st_mut(reinterpret_cast<uint2*>(dst) + c8,
+                          make_uint2(pack_e4m3x2(f[0], f[1]) | (pack_e4m3x2(f[2], f[3]) << 16),
+                                     pack_e4m3x2(f[4], f[5]) | (pack_e4m3x2(f[6], f[7]) << 16)));
     } else {
-      reinterpret_cast<uint4*>(dst)[c8] = u;
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c8, u);
     }
   }
   const float* src_nst = p.saved_nst + std::size_t(b * HKV + g) * 3 * 2 * D;
   for (int idx = tid; idx < 3 * 2 * D; idx += NT) {
     const int i = idx / (2 * D), kv = (idx / D) & 1, ch = idx % D;
-    (kv ? conv_v_slot : conv_k_slot)[i * CONV_C + g * D + ch] = src_nst[idx];
+    ingine::gpu::st_mut((kv ? conv_v_slot : conv_k_slot) + i * CONV_C + g * D + ch, ld_hip_mut(src_nst + idx));
   }
   if (!FULL && g == 0 && tid < w_lim) {
-    kpos_slot[(p0 + tid) & (WIN - 1)] = p0 + tid;
+    ingine::gpu::st_mut(kpos_slot + ((p0 + tid) & (WIN - 1)), std::int64_t(p0 + tid));
   }
 }
 
@@ -2522,12 +2540,13 @@ __global__ void batched_ring_pos_write_kernel(const std::int32_t* __restrict__ s
                                               std::size_t ring_pos_slot_stride) {
   const int b = blockIdx.x;
   const int w = threadIdx.x;
-  const int slot = slot_ids[b];
+  const int slot = ld_hip_mut(slot_ids + b);
   if (slot < 0) return;
-  const int w_lim = slot_w_limit ? min(W, max(1, int(slot_w_limit[b]))) : W;
+  const int w_lim = slot_w_limit ? min(W, max(1, int(ld_hip_mut(slot_w_limit + b)))) : W;
   if (w >= w_lim) return;
-  const int p0 = int(slot_pos[slot]);
-  ring_pos_visit[std::size_t(slot) * ring_pos_slot_stride + ((p0 + w) & (WIN - 1))] = p0 + w;
+  const int p0 = int(ld_hip_mut(slot_pos + slot));
+  ingine::gpu::st_mut(ring_pos_visit + std::size_t(slot) * ring_pos_slot_stride + ((p0 + w) & (WIN - 1)),
+                      std::int64_t(p0 + w));
 }
 
 template <int W, bool FULL, bool F8, bool PROJ_FP32>
@@ -2569,49 +2588,49 @@ __global__ void batched_static_conv_verify_kernel(const void* __restrict__ x, in
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const int b = blockIdx.y;
   if (c >= C) return;
-  const int slot = slot_ids[b];
+  const int slot = ld_hip_mut(slot_ids + b);
   if (slot < 0) {
     for (int w = 0; w < W; ++w) {
       const std::size_t r = std::size_t(b) * W + w;
-      out[r * C + c] = 0.f;
-      if (hist) hist[r * C + c] = 0.f;
+      ingine::gpu::st_mut(out + r * C + c, 0.f);
+      if (hist) ingine::gpu::st_mut(hist + r * C + c, 0.f);
     }
     return;
   }
 
-  const int w_lim = slot_w_limit ? min(W, max(1, int(slot_w_limit[b]))) : W;
+  const int w_lim = slot_w_limit ? min(W, max(1, int(ld_hip_mut(slot_w_limit + b)))) : W;
   float* const st = conv_state_visit + std::size_t(slot) * conv_slot_stride;
-  float e0 = st[0 * C + c];
-  float e1 = st[1 * C + c];
-  float e2 = st[2 * C + c];
+  float e0 = ld_hip_mut(st + 0 * C + c);
+  float e1 = ld_hip_mut(st + 1 * C + c);
+  float e2 = ld_hip_mut(st + 2 * C + c);
   const float4 w4 = reinterpret_cast<const float4*>(conv_w)[c];
 
   for (int w = 0; w < w_lim; ++w) {
     const std::size_t r = std::size_t(b) * W + w;
     float e3;
     if constexpr (X_FP32) {
-      e3 = bf16r(static_cast<const float*>(x)[r * ld + c]);
+      e3 = bf16r(ld_hip_mut(static_cast<const float*>(x) + r * ld + c));
     } else {
-      e3 = act::to_float(static_cast<const ActT*>(x)[r * ld + c]);
+      e3 = act::to_float(ld_hip_mut(static_cast<const ActT*>(x) + r * ld + c));
     }
-    if (hist) hist[r * C + c] = e3;
+    if (hist) ingine::gpu::st_mut(hist + r * C + c, e3);
     float acc = __fmul_rn(w4.x, e0);
     acc = __fadd_rn(acc, __fmul_rn(w4.y, e1));
     acc = __fadd_rn(acc, __fmul_rn(w4.z, e2));
     acc = __fadd_rn(acc, __fmul_rn(w4.w, e3));
-    out[r * C + c] = __fmul_rn(__fadd_rn(acc, e3), INV_SQRT5);
+    ingine::gpu::st_mut(out + r * C + c, __fmul_rn(__fadd_rn(acc, e3), INV_SQRT5));
     e0 = e1;
     e1 = e2;
     e2 = e3;
   }
   for (int w = w_lim; w < W; ++w) {
     const std::size_t r = std::size_t(b) * W + w;
-    out[r * C + c] = 0.f;
-    if (hist) hist[r * C + c] = 0.f;
+    ingine::gpu::st_mut(out + r * C + c, 0.f);
+    if (hist) ingine::gpu::st_mut(hist + r * C + c, 0.f);
   }
-  st[0 * C + c] = e0;
-  st[1 * C + c] = e1;
-  st[2 * C + c] = e2;
+  ingine::gpu::st_mut(st + 0 * C + c, e0);
+  ingine::gpu::st_mut(st + 1 * C + c, e1);
+  ingine::gpu::st_mut(st + 2 * C + c, e2);
 }
 
 constexpr int kRbThreads = 256;
@@ -2661,19 +2680,19 @@ __global__ void batched_verify_save_kernel(BatchedVerifyStatePtrs st, BatchedVer
                                            const std::int32_t* __restrict__ slot_ids,
                                            const std::int32_t* __restrict__ slot_w_limit, int W) {
   const int b = blockIdx.y;
-  const int slot = slot_ids[b];
+  const int slot = ld_hip_mut(slot_ids + b);
   if (slot < 0) return;
 
-  const int w_lim = slot_w_limit ? min(W, max(1, int(slot_w_limit[b]))) : W;
+  const int w_lim = slot_w_limit ? min(W, max(1, int(ld_hip_mut(slot_w_limit + b)))) : W;
   const int i = blockIdx.x * kRbThreads + threadIdx.x;
   if (i < 2 * kConvVecs) {
     const int row01 = i / kConvVecs;  // 0 -> state row 1, 1 -> state row 2
     const RbConvAt a = rb_conv_at(i % kConvVecs);
-    *rb_bk_conv_ptr(bk, b, a, row01) = *rb_state_conv_ptr(st, slot, a, row01 + 1);
+    ingine::gpu::st_mut(rb_bk_conv_ptr(bk, b, a, row01), ld_hip_mut(rb_state_conv_ptr(st, slot, a, row01 + 1)));
     return;
   }
 
-  const int p0 = int(st.slot_pos[slot]);
+  const int p0 = int(ld_hip_mut(st.slot_pos + slot));
   int j = i - 2 * kConvVecs;
   const int per_ring = W * 2 * kRingVec;
   if (j < NUM_SLIDING_VISITS * per_ring) {
@@ -2683,15 +2702,17 @@ __global__ void batched_verify_save_kernel(BatchedVerifyStatePtrs st, BatchedVer
     const int ring_slot = (p0 + row) & (WIN - 1);
     const std::size_t bk_off = ((std::size_t(b) * NUM_SLIDING_VISITS + r) * bk.max_W + row) * kRingVec;
     if (c < kRingVec) {
-      const ActT* base =
-          st.k_ring_slot_ptrs ? st.k_ring_slot_ptrs[slot] : (st.k_ring + std::size_t(slot) * st.ring_slot_stride);
+      const ActT* base = st.k_ring_slot_ptrs ? ld_hip_mut(st.k_ring_slot_ptrs + slot)
+                                             : (st.k_ring + std::size_t(slot) * st.ring_slot_stride);
       const ActT* src = base + (std::size_t(r) * WIN + ring_slot) * CONV_C;
-      reinterpret_cast<uint4*>(bk.ring_k)[bk_off + c] = reinterpret_cast<const uint4*>(src)[c];
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(bk.ring_k) + bk_off + c,
+                          ld_hip_mut(reinterpret_cast<const uint4*>(src) + c));
     } else {
-      const ActT* base =
-          st.v_ring_slot_ptrs ? st.v_ring_slot_ptrs[slot] : (st.v_ring + std::size_t(slot) * st.ring_slot_stride);
+      const ActT* base = st.v_ring_slot_ptrs ? ld_hip_mut(st.v_ring_slot_ptrs + slot)
+                                             : (st.v_ring + std::size_t(slot) * st.ring_slot_stride);
       const ActT* src = base + (std::size_t(r) * WIN + ring_slot) * CONV_C;
-      reinterpret_cast<uint4*>(bk.ring_v)[bk_off + c - kRingVec] = reinterpret_cast<const uint4*>(src)[c - kRingVec];
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(bk.ring_v) + bk_off + c - kRingVec,
+                          ld_hip_mut(reinterpret_cast<const uint4*>(src) + c - kRingVec));
     }
     return;
   }
@@ -2701,7 +2722,8 @@ __global__ void batched_verify_save_kernel(BatchedVerifyStatePtrs st, BatchedVer
     if (row >= w_lim) return;
     const int ring_slot = (p0 + row) & (WIN - 1);
     const std::int64_t* src_rp = st.ring_pos + std::size_t(slot) * st.ring_pos_slot_stride;
-    bk.ring_pos[(std::size_t(b) * NUM_SLIDING_VISITS + r) * bk.max_W + row] = src_rp[std::size_t(r) * WIN + ring_slot];
+    ingine::gpu::st_mut(bk.ring_pos + (std::size_t(b) * NUM_SLIDING_VISITS + r) * bk.max_W + row,
+                        ld_hip_mut(src_rp + std::size_t(r) * WIN + ring_slot));
   }
 }
 
@@ -2710,11 +2732,11 @@ __global__ void batched_verify_rollback_kernel(BatchedVerifyStatePtrs st, Batche
                                                const std::int32_t* __restrict__ slot_w_limit,
                                                const std::int32_t* __restrict__ commit_counts, int W) {
   const int b = blockIdx.y;
-  const int slot = slot_ids[b];
+  const int slot = ld_hip_mut(slot_ids + b);
   if (slot < 0) return;
 
-  const int w_lim = slot_w_limit ? min(W, max(1, int(slot_w_limit[b]))) : W;
-  const int commit = commit_counts[b];
+  const int w_lim = slot_w_limit ? min(W, max(1, int(ld_hip_mut(slot_w_limit + b)))) : W;
+  const int commit = ld_hip_mut(commit_counts + b);
   if (commit >= w_lim) return;
 
   const int i = blockIdx.x * kRbThreads + threadIdx.x;
@@ -2722,12 +2744,13 @@ __global__ void batched_verify_rollback_kernel(BatchedVerifyStatePtrs st, Batche
     const int row_j = i / kConvVecs;
     const int src = commit + row_j;
     const RbConvAt a = rb_conv_at(i % kConvVecs);
-    const float4 val = (src < 3) ? *rb_bk_conv_ptr(bk, b, a, src - 1) : *rb_hist_ptr(hist, b, W, a, src - 3);
-    *rb_state_conv_ptr(st, slot, a, row_j) = val;
+    const float4 val =
+        (src < 3) ? ld_hip_mut(rb_bk_conv_ptr(bk, b, a, src - 1)) : ld_hip_mut(rb_hist_ptr(hist, b, W, a, src - 3));
+    ingine::gpu::st_mut(rb_state_conv_ptr(st, slot, a, row_j), val);
     return;
   }
 
-  const int p0 = int(st.slot_pos[slot]);
+  const int p0 = int(ld_hip_mut(st.slot_pos + slot));
   int j = i - 3 * kConvVecs;
   const int per_ring = W * 2 * kRingVec;
   if (j < NUM_SLIDING_VISITS * per_ring) {
@@ -2737,15 +2760,17 @@ __global__ void batched_verify_rollback_kernel(BatchedVerifyStatePtrs st, Batche
     const int ring_slot = (p0 + row) & (WIN - 1);
     const std::size_t bk_off = ((std::size_t(b) * NUM_SLIDING_VISITS + r) * bk.max_W + row) * kRingVec;
     if (c < kRingVec) {
-      ActT* base =
-          st.k_ring_slot_ptrs ? st.k_ring_slot_ptrs[slot] : (st.k_ring + std::size_t(slot) * st.ring_slot_stride);
+      ActT* base = st.k_ring_slot_ptrs ? ld_hip_mut(st.k_ring_slot_ptrs + slot)
+                                       : (st.k_ring + std::size_t(slot) * st.ring_slot_stride);
       ActT* dst = base + (std::size_t(r) * WIN + ring_slot) * CONV_C;
-      reinterpret_cast<uint4*>(dst)[c] = reinterpret_cast<const uint4*>(bk.ring_k)[bk_off + c];
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c,
+                          ld_hip_mut(reinterpret_cast<const uint4*>(bk.ring_k) + bk_off + c));
     } else {
-      ActT* base =
-          st.v_ring_slot_ptrs ? st.v_ring_slot_ptrs[slot] : (st.v_ring + std::size_t(slot) * st.ring_slot_stride);
+      ActT* base = st.v_ring_slot_ptrs ? ld_hip_mut(st.v_ring_slot_ptrs + slot)
+                                       : (st.v_ring + std::size_t(slot) * st.ring_slot_stride);
       ActT* dst = base + (std::size_t(r) * WIN + ring_slot) * CONV_C;
-      reinterpret_cast<uint4*>(dst)[c - kRingVec] = reinterpret_cast<const uint4*>(bk.ring_v)[bk_off + c - kRingVec];
+      ingine::gpu::st_mut(reinterpret_cast<uint4*>(dst) + c - kRingVec,
+                          ld_hip_mut(reinterpret_cast<const uint4*>(bk.ring_v) + bk_off + c - kRingVec));
     }
     return;
   }
@@ -2755,7 +2780,8 @@ __global__ void batched_verify_rollback_kernel(BatchedVerifyStatePtrs st, Batche
     if (row < commit || row >= w_lim) return;
     const int ring_slot = (p0 + row) & (WIN - 1);
     std::int64_t* dst_rp = st.ring_pos + std::size_t(slot) * st.ring_pos_slot_stride;
-    dst_rp[std::size_t(r) * WIN + ring_slot] = bk.ring_pos[(std::size_t(b) * NUM_SLIDING_VISITS + r) * bk.max_W + row];
+    ingine::gpu::st_mut(dst_rp + std::size_t(r) * WIN + ring_slot,
+                        ld_hip_mut(bk.ring_pos + (std::size_t(b) * NUM_SLIDING_VISITS + r) * bk.max_W + row));
   }
 }
 
@@ -2764,8 +2790,10 @@ __global__ void batched_advance_pos_by_kernel(const std::int32_t* __restrict__ s
                                               std::int64_t* __restrict__ slot_pos) {
   const int b = blockIdx.x * blockDim.x + threadIdx.x;
   if (b >= B) return;
-  const int slot = slot_ids[b];
-  if (slot >= 0) slot_pos[slot] += commit_counts[b];
+  const int slot = ld_hip_mut(slot_ids + b);
+  if (slot >= 0) {
+    ingine::gpu::st_mut(slot_pos + slot, ld_hip_mut(slot_pos + slot) + std::int64_t(ld_hip_mut(commit_counts + b)));
+  }
 }
 
 }  // namespace
