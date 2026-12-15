@@ -4,9 +4,15 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#if __cplusplus >= 202002L
 #include <bit>
+#endif
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace ingine::kernels::draft {
 
@@ -39,14 +45,26 @@ struct Philox {
 __host__ __device__ __forceinline__ float gumbel_from_bits(std::uint64_t k) {
 #ifdef __CUDA_ARCH__
   const int z = min(__clzll(static_cast<long long>(k)), 40);
-#else
+#elif __cplusplus >= 202002L
   const int z = std::min(std::countl_zero(k), 40);
+#elif defined(_MSC_VER) && !defined(__HIP_DEVICE_COMPILE__)
+  unsigned long idx = 0;
+  const int lz = (k == 0) ? 64 : (_BitScanReverse64(&idx, k) ? static_cast<int>(63u - idx) : 64);
+  const int z = std::min(lz, 40);
+#else
+  const int lz = (k == 0) ? 64 : __builtin_clzll(k);
+  const int z = std::min(lz, 40);
 #endif
   const float m = static_cast<float>(static_cast<std::uint32_t>(k >> (40 - z))) + (z == 40 ? 0.5f : 0.0f);
 #ifdef __CUDA_ARCH__
   const float v = m * __int_as_float((127 - 24 - z) << 23);  // m * 2^-(24 + z)
-#else
+#elif __cplusplus >= 202002L
   const float v = m * std::bit_cast<float>((127 - 24 - z) << 23);
+#else
+  const std::int32_t exp_bits = (127 - 24 - z) << 23;
+  float scale_f = 0.0f;
+  std::memcpy(&scale_f, &exp_bits, sizeof(scale_f));
+  const float v = m * scale_f;
 #endif
   const float e = v < 0.5f ? -log1pf(-v) : -logf(1.0f - v);
   return -logf(e);

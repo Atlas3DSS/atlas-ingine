@@ -11,8 +11,10 @@
 #include "ingine/generator.h"
 #include "ingine/persona.h"
 #include "serve/auto_scale_router.h"
+#include "serve/dropin_pack.h"
 #include "serve/openai.h"
 #include "serve/tandem_array.h"
+#include "serve/verified_ledger_bridge.h"
 #include "text/chat.h"
 
 #include <httplib.h>
@@ -50,6 +52,19 @@ struct ServerOptions {
   TandemOptions tandem;
   // Opt-in 4-Tier Invisible Auto-Scale Router (#1049 / #1051): strictly default-OFF (zero outbound calls).
   AutoScaleOptions auto_scale;
+  // Verified Ledger external recall bridge (--verified-ledger / X-Ingine-Recall: auto|on|off).
+  VerifiedLedgerOptions verified_ledger;
+  // Optional pre-constructed bridge (for tests or shared callers; overrides verified_ledger.ledger_path when set).
+  std::shared_ptr<VerifiedLedgerBridge> verified_ledger_bridge;
+  // Server CLI tri-state policy defaults (lower precedence than /v1/policy, headers, and request body).
+  model::PolicyLayer cli_policy_defaults;
+  // True when --ngram-draft was explicitly passed by the user (human override wins over implicit pack auto-enable).
+  bool cli_ngram_draft_explicit = false;
+  // Server CLI loop-detector defaults (action, max_period, strict_5gram, enable_latent_simhash).
+  model::LoopDetectorConfig cli_loop_guard_defaults;
+  // Optional Zero-Chrome drop-in repo/docs directory or portable .ong pack auto-indexed at boot (--pack).
+  std::filesystem::path pack_path;
+  DropinPackOptions pack_options;
 };
 
 class ChatServer {
@@ -72,11 +87,14 @@ class ChatServer {
   const std::string& model_id() const { return model_id_; }
   int max_model_len() const { return max_model_len_; }
   engine::Scheduler& scheduler() { return scheduler_; }
+  std::shared_ptr<VerifiedLedgerBridge> verified_ledger() const { return verified_ledger_; }
+  std::shared_ptr<model::NgramCorpusRing> dual_polarity_ring() const;
 
  private:
   void register_routes();
   void handle_get(const httplib::Request& req, httplib::Response& res);
   void handle_post(const httplib::Request& req, httplib::Response& res);
+  void handle_delete(const httplib::Request& req, httplib::Response& res);
   void complete(const httplib::Request& req, httplib::Response& res, ChatRequest request,
                 const model::ElasticKvAdmission& kv_adm);
   void complete_tandem(const httplib::Request& req, httplib::Response& res, Json body, ChatRequest fast_request,
@@ -87,6 +105,29 @@ class ChatServer {
   Json model_card() const;
   Json supported_kv_cache_modes_json() const;
   Json personas_list() const;
+  Json policy_snapshot_json() const;
+  Json loop_guard_stats_json() const;
+  Json dual_polarity_snapshot_json() const;
+  model::PolicyCapabilities effective_policy_capabilities(bool verifiable_request) const;
+  void handle_get_policy(const httplib::Request& req, httplib::Response& res);
+  void handle_post_policy(const httplib::Request& req, httplib::Response& res);
+  void handle_post_dual_polarity_positive(const httplib::Request& req, httplib::Response& res);
+  void handle_post_dual_polarity_tombstone(const httplib::Request& req, httplib::Response& res);
+  void handle_post_dual_polarity_retry(const httplib::Request& req, httplib::Response& res);
+  void handle_post_dual_polarity_scope_reset(const httplib::Request& req, httplib::Response& res);
+  void attach_dual_polarity_to_request(const httplib::Request& req, ChatRequest& request);
+  void record_dual_polarity_request_stats(const model::NgramDraftTelemetry& tel);
+  void handle_get_pack(const httplib::Request& req, httplib::Response& res);
+  void handle_post_pack(const httplib::Request& req, httplib::Response& res);
+  void handle_delete_pack(const httplib::Request& req, httplib::Response& res);
+  PackRuntimeStatus install_prepared_pack(PreparedDropinPack&& prepared);
+  PackRuntimeStatus clear_pack_atomic();
+  PackRuntimeStatus pack_status_snapshot() const;
+  PackRuntimeStatus pack_status_snapshot_locked() const;
+  void resolve_request_policies(const httplib::Request& req, ChatRequest& request);
+  void record_loop_stats(const model::LoopDetectorConfig& cfg, int tokens_generated,
+                         const std::optional<model::LoopWitness>& witness, int job_events, int job_bans,
+                         int job_rollbacks, int tool_hits);
 
   model::Generator& generator_;
   // Live per-request counters behind GET /stats (the dashboard's live token counter).
@@ -114,6 +155,7 @@ class ChatServer {
   const std::vector<model::KvCacheMode> supported_kv_cache_modes_;
   const int loop_passes_;
   const model::LoopCdMode loopcd_mode_;
+  const model::NgramDraftPolicy ngram_draft_policy_;
   const std::string backend_name_;
   const std::string device_arch_;
   const std::optional<std::string> content_sha256_;
@@ -121,6 +163,39 @@ class ChatServer {
   const bool supports_audio_;
   const bool is_encoder_only_;
   const bool supports_embeddings_;
+  const bool supports_qsa_widen_;
+  const bool supports_ple_overlay_;
+  const bool supports_kv_rollback_;
+  const bool supports_ngram_draft_;
+  model::PolicyLayer cli_policy_defaults_;  // guarded by policy_mu_ after construction
+  const bool cli_ngram_draft_explicit_ = false;
+  const model::LoopDetectorConfig cli_loop_guard_defaults_;
+  DropinPackOptions pack_options_;
+  // Lock ordering: pack_op_mu_ -> policy_mu_ -> (generator_, verified_ledger_). Never invert.
+  mutable std::mutex pack_op_mu_;
+  mutable std::mutex policy_mu_;
+  PackRuntimeStatus pack_state_{};
+  // Independent user Verified Ledger entries (from --verified-ledger or POST /v1/ledger/sync),
+  // guarded by policy_mu_, so loading or deleting a pack never wipes user-owned ledger state.
+  std::vector<ledger::VerifiedLedgerEntry> user_ledger_backup_;
+  std::string bound_host_;
+  model::PolicyLayer runtime_policy_overrides_;
+  std::optional<model::LoopAction> runtime_loop_action_;
+  std::optional<int> runtime_loop_max_period_;
+  std::optional<bool> runtime_loop_strict_5gram_;
+  std::optional<bool> runtime_loop_simhash_;
+  model::LoopGuardAggregateStats loop_guard_stats_{};
+  std::optional<model::LoopWitness> last_loop_witness_;
+  struct DualPolarityAggregateStats {
+    std::uint64_t requests_served = 0;
+    std::uint64_t requests_with_tombstone_hits = 0;
+    std::uint64_t tokens_masked_total = 0;
+    std::uint64_t positive_accepted_tokens_total = 0;
+    std::uint64_t verify_steps_saved_total = 0;
+  };
+  std::string dual_polarity_tokenizer_sha256_;
+  std::shared_ptr<model::NgramCorpusRing> dual_polarity_ring_;  // guarded by policy_mu_
+  DualPolarityAggregateStats dual_polarity_agg_{};              // guarded by policy_mu_
   const int embedding_dim_;
   const int tap_embedding_dim_;
   const int num_tap_layers_;
@@ -140,6 +215,7 @@ class ChatServer {
   engine::Scheduler scheduler_;
   TandemOptions tandem_;
   AutoScaleOptions auto_scale_;
+  std::shared_ptr<VerifiedLedgerBridge> verified_ledger_;
   std::string deep_model_id_;
   std::string deep_model_family_;
   int deep_max_model_len_ = 0;

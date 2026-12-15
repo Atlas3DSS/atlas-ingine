@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -235,11 +236,21 @@ void verify_matched_batch_bypass(const char* label, const LockedBatchRun& warm, 
 
 int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+    std::printf("skip: no CUDA device visible\n");
+    return 77;
+  }
   const char* env_dir = std::getenv("INGINE_MODEL_DIR");
-  const std::string model_dir = argc > 1 ? argv[1] : (env_dir ? env_dir : "");
-  if (model_dir.empty()) {
-    std::fprintf(stderr, "batch_prefix_parity: pass model_dir or set INGINE_MODEL_DIR\n");
-    return 2;
+  const std::string model_dir =
+      argc > 1 ? argv[1] : ((env_dir && *env_dir) ? std::string(env_dir) : std::string(INGINE_MODEL_DIR));
+  if (model_dir.empty() || !std::filesystem::exists(std::filesystem::path(model_dir) / "model.safetensors.index.json")) {
+    if (argc > 1) {
+      std::fprintf(stderr, "batch_prefix_parity: model not found at %s\n", model_dir.c_str());
+      return 2;
+    }
+    std::printf("skip: no model at %s (set INGINE_MODEL_DIR or link models/Inkling-2-Mini)\n", model_dir.c_str());
+    return 77;
   }
 
   const auto fmt = ingine::text::ChatFormat::load(model_dir);

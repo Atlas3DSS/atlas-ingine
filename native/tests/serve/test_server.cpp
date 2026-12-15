@@ -8,10 +8,32 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <unistd.h>
+namespace {
+using TestSocket = SOCKET;
+inline int close_test_socket(TestSocket s) { return ::closesocket(s); }
+struct WsaInitGuard {
+  WsaInitGuard() {
+    WSADATA wsa{};
+    (void)::WSAStartup(MAKEWORD(2, 2), &wsa);
+  }
+  ~WsaInitGuard() { (void)::WSACleanup(); }
+};
+inline void ensure_wsa_started() { static const WsaInitGuard kGuard; }
+}  // namespace
+#else
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
+namespace {
+using TestSocket = int;
+inline int close_test_socket(TestSocket s) { return ::close(s); }
+}  // namespace
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -62,7 +84,7 @@ const std::string TOOL_TEXT =
     "<|end_message|><|content_model_end_sampling|>";
 std::string long_text() {
   std::string s = "<|message_model|><|content_text|>";
-  for (int i = 0; i < 3000; ++i) s += "word ";
+  for (int i = 0; i < 3000; ++i) s += "w" + std::to_string(i) + " ";
   return s + "<|end_message|><|content_model_end_sampling|>";
 }
 const Json TOOLS = Json::array(
@@ -154,11 +176,14 @@ std::string header(const httplib::Headers& h, const std::string& key) {
   return it == h.end() ? "" : it->second;
 }
 
-int raw_request(int port, const Json& extra) {
+TestSocket raw_request(int port, const Json& extra) {
   Json body{{"messages", MSGS}};
   for (auto& [k, v] : extra.items()) body[k] = v;
   const std::string data = body.dump();
-  const int s = ::socket(AF_INET, SOCK_STREAM, 0);
+#ifdef _WIN32
+  ensure_wsa_started();
+#endif
+  const TestSocket s = ::socket(AF_INET, SOCK_STREAM, 0);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(uint16_t(port));
@@ -167,13 +192,23 @@ int raw_request(int port, const Json& extra) {
   const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
                           "Content-Length: " +
                           std::to_string(data.size()) + "\r\n\r\n" + data;
+#ifdef _WIN32
+  CHECK(req.size() <= static_cast<std::size_t>(INT_MAX));
+  CHECK(::send(s, req.data(), static_cast<int>(req.size()), 0) == static_cast<int>(req.size()));
+#else
   CHECK(::send(s, req.data(), req.size(), MSG_NOSIGNAL) == ssize_t(req.size()));
+#endif
   return s;
 }
 
-std::pair<std::string, std::string> read_raw_response(int s) {
+std::pair<std::string, std::string> read_raw_response(TestSocket s) {
+#ifdef _WIN32
+  DWORD tv_ms = 10000;
+  ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv_ms), sizeof tv_ms);
+#else
   timeval tv{10, 0};
   ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
   std::string buf;
   char tmp[65536];
   while (buf.find("\r\n\r\n") == std::string::npos) {
@@ -433,7 +468,7 @@ void test_stats() {
   CHECK(health(port)["max_context"] == (1 << 20));
 
   // one streaming answer in flight: generated advances, elapsed is non-negative, the prompt/max are known
-  const int sock = raw_request(port, {{"stream", true}, {"max_tokens", 2000}});
+  const TestSocket sock = raw_request(port, {{"stream", true}, {"max_tokens", 2000}});
   wait_for([&] {
     Json j = stats(port);
     return j["requests"].size() == 1 && j["requests"][0]["generated"].get<int>() > 0;
@@ -448,7 +483,7 @@ void test_stats() {
   wait_for([&] { return stats(port)["requests"][0]["generated"].get<int>() > seen; });
 
   // the client leaves: the live entry is removed and the totals keep the request
-  ::close(sock);
+  close_test_socket(sock);
   wait_for([&] { return stats(port)["requests"].empty(); });
   Json after = stats(port);
   CHECK(after["totals"]["requests"] == 1);
@@ -456,9 +491,9 @@ void test_stats() {
   CHECK(after["totals"]["output_tokens"].get<int>() > 0);
 
   // a second disconnect cleans up the same way
-  const int sock2 = raw_request(port, {{"stream", true}, {"max_tokens", 2000}});
+  const TestSocket sock2 = raw_request(port, {{"stream", true}, {"max_tokens", 2000}});
   wait_for([&] { return stats(port)["requests"].size() == 1; });
-  ::close(sock2);
+  close_test_socket(sock2);
   wait_for([&] { return stats(port)["requests"].empty(); });
   CHECK(stats(port)["totals"]["requests"] >= 2);
 }
@@ -593,6 +628,39 @@ void test_thinking_controls() {
   CHECK(chat(s->port(), {{"reasoning", {{"enabled", "no"}}}}).status == 400);
 }
 
+// Fail-closed forbidden thinking channel (adapted from satellitedown/inkling-2-mini-abliterated-ingine @ 88ef6959).
+void test_forbidden_thinking_channel() {
+  const std::string reply =
+      "{\"a\":1}<|end_message|><|message_model|><|content_thinking|>second thoughts<|end_message|>"
+      "<|message_model|><|content_text|>{\"a\":2}<|end_message|><|content_model_end_sampling|>";
+  auto s = serve(reply, 0.002);
+
+  // OpenAI non-streaming: HTTP 500 error body, never 200 OK with partial or concatenated JSON.
+  Chat r = chat(s->port(), {{"chat_template_kwargs", {{"enable_thinking", false}}}});
+  CHECK(r.status == 500);
+  CHECK(r.body["error"]["type"] == "server_error" && r.body["error"]["code"] == 500);
+  CHECK(r.body["error"]["message"].get<std::string>().find("forbidden thinking channel") != std::string::npos);
+
+  // OpenAI streaming: zero reasoning_content, zero second block, no finish_reason:"stop", SSE error before [DONE].
+  Chat sr = chat(s->port(), {{"chat_template_kwargs", {{"enable_thinking", false}}}, {"stream", true}});
+  CHECK(sr.status == 200 && sr.body.size() >= 2 && sr.body.back() == "[DONE]");
+  const Json& err_ev = sr.body[sr.body.size() - 2];
+  CHECK(err_ev.contains("error") &&
+        err_ev["error"]["message"].get<std::string>().find("forbidden thinking channel") != std::string::npos);
+  std::string content;
+  for (size_t i = 0; i + 2 < sr.body.size(); ++i) {
+    const Json& ev = sr.body[i];
+    if (!ev.contains("choices") || ev["choices"].empty()) continue;
+    const Json& ch = ev["choices"][0];
+    CHECK(ch["finish_reason"].is_null());
+    const Json& delta = ch["delta"];
+    CHECK(!delta.contains("reasoning_content"));
+    if (delta.contains("content") && delta["content"].is_string()) content += delta["content"].get<std::string>();
+  }
+  CHECK(content == "{\"a\":1}");
+  wait_for([&] { return !health(s->port())["running"].get<bool>(); });
+}
+
 void test_sampling_and_max_tokens() {
   auto s = serve();
   Chat r = chat(s->port(), {{"temperature", 0.6}, {"top_p", 0.95}, {"top_k", 20}, {"seed", 7}, {"max_tokens", 5}});
@@ -673,7 +741,7 @@ void test_stop_strings_cancel_generation(bool stream) {
 
 void test_disconnect_cancels_generation(bool stream) {
   auto s = serve(long_text(), 0.002);
-  const int sock = raw_request(s->port(), {{"stream", stream}});
+  const TestSocket sock = raw_request(s->port(), {{"stream", stream}});
   wait_for([&] {
     auto calls = s->gen->calls();
     return !calls.empty() && calls.back().yielded > 20;
@@ -683,7 +751,7 @@ void test_disconnect_cancels_generation(bool stream) {
     const ssize_t n = ::recv(sock, buf, sizeof buf, 0);
     CHECK(n > 0 && std::string(buf, size_t(n)).starts_with("HTTP/1.1 200"));
   }
-  ::close(sock);
+  close_test_socket(sock);
   wait_for([&] { return s->gen->calls().back().done; });
   CHECK(s->gen->calls().back().cancelled && s->gen->calls().back().yielded < 2000);
   wait_for([&] { return !health(s->port())["running"].get<bool>(); });
@@ -694,21 +762,21 @@ void test_disconnect_cancels_generation(bool stream) {
 void test_queue_full_503_and_withdraw() {
   auto s = serve(long_text(), 0.005, 1);
   const int port = s->port();
-  const int a = raw_request(port, {{"stream", true}});
+  const TestSocket a = raw_request(port, {{"stream", true}});
   wait_for([&] { return health(port)["running"].get<bool>(); });
-  const int b = raw_request(port, Json::object());
+  const TestSocket b = raw_request(port, Json::object());
   wait_for([&] { return health(port)["waiting"] == 1; });
   Chat r = chat(port, Json::object());
   CHECK(r.status == 503 && r.body["error"]["code"] == 503 && r.body["error"]["message"].is_string());
   CHECK(r.body["error"]["type"] == "server_busy");
   CHECK(header(r.headers, "Retry-After") == "1");
-  ::close(b);  // a queued request whose client leaves is withdrawn without ever running
+  close_test_socket(b);  // a queued request whose client leaves is withdrawn without ever running
   wait_for([&] { return health(port)["waiting"] == 0; });
-  const int c = raw_request(port, {{"max_tokens", 2}});
+  const TestSocket c = raw_request(port, {{"max_tokens", 2}});
   wait_for([&] { return health(port)["waiting"] == 1; });
-  ::close(a);
+  close_test_socket(a);
   auto [head, body] = read_raw_response(c);
-  ::close(c);
+  close_test_socket(c);
   CHECK(head.starts_with("HTTP/1.1 200"));
   CHECK(Json::parse(body)["usage"]["completion_tokens"] == 2);
   const auto calls = s->gen->calls();
@@ -1076,11 +1144,14 @@ void test_response_format_and_tool_ban() {
   CHECK(decoded_bounded.find("city: maxLength 40") != std::string::npos);
 
   // Issue #2: enable_thinking=false without reasoning_effort clamps template effort to 0 and bans <|content_thinking|>.
+  // A compliant non-thinking reply succeeds (HTTP 200); a generator that ignores the ban and emits <|content_thinking|>
+  // fails closed (HTTP 500).
   const int32_t think_tok = g_fmt->content_thinking_id();
-  r = chat(s->port(), {{"enable_thinking", false}});
-  CHECK(r.status == 200);
   {
-    const auto calls = s->gen->calls();
+    auto s_plain = serve("Plain answer.<|end_message|><|content_model_end_sampling|>");
+    Chat rp = chat(s_plain->port(), {{"enable_thinking", false}});
+    CHECK(rp.status == 200);
+    const auto calls = s_plain->gen->calls();
     const auto& call = calls.back();
     const std::string decoded_nt = g_fmt->decode(call.prompt_ids);
     CHECK(decoded_nt.find("Thinking effort level: 0<|end_message|>") != std::string::npos);
@@ -1088,6 +1159,8 @@ void test_response_format_and_tool_ban() {
     CHECK(std::find(call.sampling.banned_tokens.begin(), call.sampling.banned_tokens.end(), think_tok) !=
           call.sampling.banned_tokens.end());
   }
+  r = chat(s->port(), {{"enable_thinking", false}});
+  CHECK(r.status == 500);
   // When enable_thinking=true (default), <|content_thinking|> is NOT banned.
   r = chat(s->port(), Json::object());
   CHECK(r.status == 200);
@@ -1956,11 +2029,17 @@ void test_anthropic_messages_api() {
         {"thinking", {{"type", "disabled"}}},
         {"messages", MSGS},
     };
-    Response tr = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(no_think));
-    CHECK(tr.status == 200);
-    const auto calls_tr = s->gen->calls();
-    const auto& banned = calls_tr.back().sampling.banned_tokens;
-    CHECK(std::find(banned.begin(), banned.end(), g_fmt->content_thinking_id()) != banned.end());
+    // Generator emitting <|content_thinking|> while thinking is disabled fails closed (HTTP 500).
+    Response tr_bad = request(s->port(), "POST", "/v1/messages", ingine::serve::dump(no_think));
+    CHECK(tr_bad.status == 500);
+    {
+      auto s_plain = serve("Plain answer.<|end_message|><|content_model_end_sampling|>");
+      Response tr = request(s_plain->port(), "POST", "/v1/messages", ingine::serve::dump(no_think));
+      CHECK(tr.status == 200);
+      const auto calls_tr = s_plain->gen->calls();
+      const auto& banned = calls_tr.back().sampling.banned_tokens;
+      CHECK(std::find(banned.begin(), banned.end(), g_fmt->content_thinking_id()) != banned.end());
+    }
 
     // x-api-key and metadata.user_id route into distinct SHA-256 tenant namespaces with prefix caching enabled
     // (never leaking raw credentials into cache_namespace, never sharing across tenants/unscoped callers).
@@ -2561,13 +2640,66 @@ void test_elastic_kv_http() {
     CHECK(j_lo["error"]["message"].get<std::string>().find("before OOM") != std::string::npos);
     CHECK(s->gen->calls().size() == calls_before);  // refused upfront before generation!
   }
+
+  // 6. Explicit Tier-1 GPU / Tier-2 RAM / Tier-3 NVMe telemetry exposed in /health under elastic_kv.
+  {
+    auto s = make_elastic_srv(true, est * 4);
+    ingine::model::ElasticKvTelemetry tel;
+    tel.enabled = true;
+    tel.mode = "elastic-arm3";
+    tel.tier1_max_ctx_tokens = 65536;
+    tel.tier1_vram_max_tokens = 59392;
+    tel.tier1_vram_target_tokens = 29696;
+    tel.tier1_kv_format = "fp8_e4m3";
+    tel.tier1_allocated_kv_bytes = 1ULL << 30;
+    tel.tier2_ram_q4_cap_bytes = 1ULL << 30;
+    tel.tier3_nvme_enabled = true;
+    tel.tier3_nvme_spill_path = "/tmp/test_spill.bin";
+    tel.tier3_nvme_unlink_on_close = true;
+    tel.has_last_request = true;
+    tel.last_request.prompt_tokens = 200000;
+    tel.last_request.tier1_active_tokens = 32768;
+    tel.last_request.tier2_ram_q4_pages = 455;
+    tel.last_request.tier2_ram_q4_bytes = 1073479680ULL;
+    tel.last_request.tier2_ram_index_bytes = 50000000ULL;
+    tel.last_request.tier2_ram_total_bytes = 1123479680ULL;
+    tel.last_request.tier3_nvme_spilled_pages = 149;
+    tel.last_request.tier3_nvme_spilled_bytes = 351535104ULL;
+    tel.last_request.tier3_nvme_rehydrated_pages = 6;
+    tel.last_request.compactions = 5;
+    tel.last_request.rehydrated_pages = 8;
+    tel.cumulative_requests = 1;
+    tel.cumulative_compactions = 5;
+    tel.cumulative_spilled_pages = 149;
+    tel.cumulative_spilled_bytes = 351535104ULL;
+    tel.cumulative_spill_rehydrated_pages = 6;
+    s->gen->set_elastic_kv_telemetry(tel);
+
+    const Response hr = request(s->port(), "GET", "/health");
+    CHECK(hr.status == 200);
+    const Json hj = Json::parse(hr.body);
+    CHECK(hj.contains("elastic_kv"));
+    const Json& ek = hj["elastic_kv"];
+    CHECK(ek["enabled"] == true && ek["mode"] == "elastic-arm3" && ek["request_active"] == false);
+    CHECK(ek["tier1_gpu"]["max_ctx_tokens"] == 65536);
+    CHECK(ek["tier1_gpu"]["kv_format"] == "fp8_e4m3");
+    CHECK(ek["tier2_ram"]["q4_cap_bytes"] == (1ULL << 30));
+    CHECK(ek["tier3_nvme"]["enabled"] == true);
+    CHECK(ek["tier3_nvme"]["spill_file_path"] == "/tmp/test_spill.bin");
+    CHECK(ek["tier3_nvme"]["unlink_on_close"] == true);
+    CHECK(ek["last_request"]["tier2_ram_q4_pages"] == 455);
+    CHECK(ek["last_request"]["tier3_nvme_spilled_pages"] == 149);
+    CHECK(ek["last_request"]["tier3_nvme_spilled_bytes"] == 351535104ULL);
+    CHECK(ek["last_request"]["tier3_nvme_rehydrated_pages"] == 6);
+    CHECK(ek["cumulative"]["spilled_bytes"] == 351535104ULL);
+  }
 }
 
 int main() {
   const char* env = std::getenv("INGINE_MODEL_DIR");
   const std::filesystem::path model_dir = env && *env ? env : INGINE_MODEL_DIR;
   if (!std::filesystem::exists(model_dir / "tokenizer.json") || !std::filesystem::exists(model_dir / "chat_template.jinja")) {
-    std::printf("skip: no tokenizer/chat template in %s\n", model_dir.c_str());
+    std::printf("skip: no tokenizer/chat template in %s\n", model_dir.string().c_str());
     return 77;
   }
   const ChatFormat fmt = ChatFormat::load(model_dir);
@@ -2581,6 +2713,7 @@ int main() {
       {"tool_call_streaming", test_tool_call_streaming},
       {"tool_round_trip_prompt", test_tool_round_trip_prompt},
       {"thinking_controls", test_thinking_controls},
+      {"forbidden_thinking_channel", test_forbidden_thinking_channel},
       {"sampling_and_max_tokens", test_sampling_and_max_tokens},
       {"sampling_defaults", test_sampling_defaults},
       {"context_limit", test_context_limit},

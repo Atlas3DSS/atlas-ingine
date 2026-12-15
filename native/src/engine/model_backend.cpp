@@ -180,7 +180,9 @@ ModelFamily classify_safetensors_tag(std::string_view tag) {
     return ModelFamily::Qwen3_5;
   }
   if (lower == "qwen4exp" || lower == "qwen4_exp" || lower == "qwen4expforconditionalgeneration" ||
-      lower == "qwen4expforcausallm" || lower == "qwen3_8_flash_next") {
+      lower == "qwen4expforcausallm" || lower == "qwen3_8_flash_next" || lower == "qwen4_moe" ||
+      lower == "qwen4_moe_text" || lower == "qwen4moeforconditionalgeneration" ||
+      lower == "qwen4moeforcausallm") {
     return ModelFamily::Qwen4Exp;
   }
   if (lower == "deepseek_v41" || lower == "deepseek_v41_text" || lower == "deepseekv41forcausallm" ||
@@ -418,7 +420,8 @@ ModelFamily parse_model_family(std::string_view s) {
     return ModelFamily::Qwen3_5;
   }
   if (lower == "qwen4exp" || lower == "qwen4_exp" || lower == "qwen3.8-flash-next" ||
-      lower == "qwen38-flash-next" || lower == "qwen3_8_flash_next") {
+      lower == "qwen38-flash-next" || lower == "qwen3_8_flash_next" || lower == "qwen4_moe" ||
+      lower == "qwen4_moe_text" || lower == "qwen4-35b-a3b") {
     return ModelFamily::Qwen4Exp;
   }
   if (lower == "deepseek_v4" || lower == "deepseek_v41" || lower == "deepseek41") {
@@ -829,8 +832,14 @@ void validate_runtime_options_against_capabilities(const BackendCapabilities& ca
     throw std::invalid_argument(caps.backend_name + ": max_batch " + std::to_string(options.max_batch) +
                                 " exceeds max_supported_batch " + std::to_string(caps.max_supported_batch));
   }
-  if (options.spec && !caps.supports_speculation) {
-    throw std::invalid_argument(caps.backend_name + ": speculative decoding is not supported");
+  options.ngram_draft.validate();
+  if (options.spec && !caps.supports_speculation && !options.ngram_draft.enabled()) {
+    throw std::invalid_argument(
+        caps.backend_name +
+        ": neural speculative decoding (--spec) is not supported (use --ngram-draft auto|on for lossless suffix drafting)");
+  }
+  if (options.ngram_draft.enabled() && !caps.supports_ngram_draft) {
+    throw std::invalid_argument(caps.backend_name + ": suffix n-gram speculative drafting (--ngram-draft) is not supported");
   }
   if (options.vision && !caps.supports_images) {
     throw std::invalid_argument(caps.backend_name + ": vision/image input is not supported");
@@ -844,6 +853,19 @@ void validate_runtime_options_against_capabilities(const BackendCapabilities& ca
   if ((!options.kv_ckpt_path.empty() || !options.kv_ckpt_resume.empty() || options.kv_ckpt_every > 0) &&
       !caps.supports_disk_checkpoint) {
     throw std::invalid_argument(caps.backend_name + ": disk KV checkpoints are not supported");
+  }
+  if (!options.ple_overlay_path.empty() && !caps.supports_ple_overlay) {
+    throw std::invalid_argument(caps.backend_name + ": PLOVL01 --ple-overlay is not supported");
+  }
+  {
+    ngram::NGramCapabilities ng_caps{};
+    ng_caps.has_native_engram_table = caps.supports_ple_overlay;
+    ng_caps.supports_plovl01_overlay = caps.supports_ple_overlay;
+    ng_caps.supports_external_ngram_draft = false;
+    ng_caps.supports_verified_ledger = true;
+    ng_caps.supports_token_logprobs = true;
+    (void)ngram::resolve_ngram_policy(options.ngram_policy, options.ngram_kind, ng_caps,
+                                      !options.ple_overlay_path.empty());
   }
 }
 
@@ -982,6 +1004,7 @@ BackendCapabilities inkling_default_capabilities() {
   c.supports_text = true;
   c.supports_images = true;
   c.supports_speculation = true;
+  c.supports_ngram_draft = true;
   c.supports_continuous_batching = true;
   c.max_supported_batch = 64;
   c.supports_prefix_cache = true;

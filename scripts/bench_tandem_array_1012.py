@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Matched 3-arm 2x V100 benchmark harness for Dual-Model Tandem Array Mode (#1012).
+"""Matched 3-arm 2x V100 benchmark harness for Dual-Model Tandem Array Mode.
 
 Compares on identical 2x GPU hardware behind the same ingine-serve binary:
   Arm A: Fast Omni talker alone (e.g. Inkling-2-Mini EXL3-9G)
@@ -995,7 +995,7 @@ def run_arm(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="3-arm 2x V100 Dual-Model Tandem Array benchmark (#1012)")
+    ap = argparse.ArgumentParser(description="3-arm 2x V100 Dual-Model Tandem Array benchmark")
     ap.add_argument("--serve-bin", required=True)
     ap.add_argument("--fast-model-dir", required=True)
     ap.add_argument("--deep-model-dir", required=True)

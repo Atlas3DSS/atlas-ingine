@@ -61,6 +61,7 @@ struct Args {
   fs::path ablation;  // --ablation; default: the file the goldens were made with, <golden>/ablation.safetensors
   fs::path golden = fs::path(INGINE_REPO_DIR) / "native" / "tests" / "golden" / "model";
   std::string filter;
+  bool skip_missing_model = false;
   bool skip_missing_orig = false;
   bool include_orig = false;
   bool generate = false;
@@ -78,17 +79,18 @@ struct Args {
   std::string offload_mode = "auto";
   int expert_swaps = 0;
   bool force_no_dense_fp8 = false;
+  bool enable_loop_guard = false;  // opt-in to exercise PolicyMode::Auto in CLI; default ForceOff for golden/path parity
   fs::path stage_digests;  // optional --stage-digests FILE: per-stage FNV-1a-64 over raw FP32 logits
 };
 
 void usage() {
   std::printf(
       "usage: ingine-validate [--model-dir DIR] [--default-model-dir DIR] [--orig-model-dir DIR] [--ablation FILE]\n"
-      "                       [--golden DIR] [--cases SUBSTR] [--skip-missing-orig] [--include-orig]\n"
+      "                       [--golden DIR] [--cases SUBSTR] [--skip-missing-model] [--skip-missing-orig] [--include-orig]\n"
       "                       [--generate [--spec]] [--path N [--spec] [--tie-margin X] [--max-gap-rate R]]\n"
       "                       [--max-kl X] [--max-mean-kl X] [--min-top1 F] [--loop-bf16]\n"
       "                       [--attn-requant off|q5_k] [--offload-vram-mb N] [--offload-ram-mb N]\n"
-      "                       [--offload-mode auto|dma-lru|uva] [--expert-swaps N] [--no-dense-fp8]\n"
+      "                       [--offload-mode auto|dma-lru|uva] [--expert-swaps N] [--no-dense-fp8] [--enable-loop-guard]\n"
       "                       [--stage-digests FILE]\n"
       "--cases takes comma-separated name substrings; --ablation defaults to <golden>/ablation.safetensors, the\n"
       "plain-projection file the goldens of the abliterated model were made with;\n"
@@ -248,7 +250,7 @@ void run_pieces(const RuntimeOptions& opt, const std::vector<nlohmann::json>& ca
 // A fresh Generator per case: the golden prompts share prefixes (t300 starts t2100 starts t5000), and a Generator
 // that reuses the previous request's prompt checkpoint prefills the rest with other chunk boundaries than the
 // goldens and the plain reference runtime, which is a different (equally valid) rounding of the same state.
-void run_generate(const RuntimeOptions& opt, const std::vector<nlohmann::json>& cases, Totals& tot) {
+void run_generate(const RuntimeOptions& opt, const std::vector<nlohmann::json>& cases, const Args& a, Totals& tot) {
   for (const auto& c : cases) {
     auto gen = make_generator(opt);
     const std::string name = c.at("name");
@@ -257,6 +259,7 @@ void run_generate(const RuntimeOptions& opt, const std::vector<nlohmann::json>& 
     std::vector<std::int32_t> got;
     Sampling greedy;
     greedy.temperature = 0.f;
+    if (!a.enable_loop_guard) greedy.loop_guard.mode = PolicyMode::ForceOff;
     const GenerateStats st = gen->generate(ids, int(want.size()), greedy, {}, [&](std::span<const std::int32_t> t) {
       got.insert(got.end(), t.begin(), t.end());
       return true;
@@ -291,6 +294,7 @@ void run_path(RuntimeOptions opt, const std::vector<nlohmann::json>& cases, cons
     auto gen = make_generator(g);  // per case (see run_generate); freed before the plain runtime loads
     Sampling greedy;
     greedy.temperature = 0.f;
+    if (!a.enable_loop_guard) greedy.loop_guard.mode = PolicyMode::ForceOff;
     const std::vector<std::int32_t> ids = cases[i].at("prompt_ids").get<std::vector<std::int32_t>>();
     const GenerateStats st = gen->generate(ids, N, greedy, {}, [&](std::span<const std::int32_t> t) {
       emitted[i].insert(emitted[i].end(), t.begin(), t.end());
@@ -366,6 +370,7 @@ int main(int argc, char** argv) {
     else if (k == "--ablation") a.ablation = val();
     else if (k == "--golden") a.golden = val();
     else if (k == "--cases") a.filter = val();
+    else if (k == "--skip-missing-model") a.skip_missing_model = true;
     else if (k == "--skip-missing-orig") a.skip_missing_orig = true;
     else if (k == "--include-orig") a.include_orig = true;
     else if (k == "--generate") a.generate = true;
@@ -383,12 +388,14 @@ int main(int argc, char** argv) {
     else if (k == "--offload-mode") a.offload_mode = val();
     else if (k == "--expert-swaps") a.expert_swaps = std::stoi(val());
     else if (k == "--no-dense-fp8") a.force_no_dense_fp8 = true;
+    else if (k == "--enable-loop-guard") a.enable_loop_guard = true;
     else if (k == "--stage-digests") a.stage_digests = val();
     else {
       usage();
       return k == "--help" || k == "-h" ? 0 : 2;
     }
   }
+  const bool explicit_model_dir = !a.model_dir.empty();
   if (a.model_dir.empty()) {
     if (const char* env = std::getenv("INGINE_MODEL_DIR"); env != nullptr && *env != '\0') {
       a.model_dir = env;
@@ -396,6 +403,19 @@ int main(int argc, char** argv) {
       a.model_dir = a.default_model_dir_arg;
     } else {
       a.model_dir = default_model_dir();
+    }
+  }
+  if (a.skip_missing_model && !explicit_model_dir) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+      std::printf("SKIP: no CUDA device visible\n");
+      return 77;
+    }
+    const bool has_model = fs::exists(a.model_dir / "model.safetensors.index.json") ||
+                           fs::exists(a.model_dir / "model.gguf");
+    if (!has_model) {
+      std::printf("SKIP: no model at %s (set INGINE_MODEL_DIR or pass --model-dir)\n", a.model_dir.string().c_str());
+      return 77;
     }
   }
   if (a.orig_model_dir.empty()) {
@@ -460,7 +480,7 @@ int main(int argc, char** argv) {
       std::printf("== %s model, %s full-attention KV\n", key.first ? "abliterated" : "original",
                   key.second ? "FP8" : "BF16");
       if (a.path_tokens > 0) run_path(opt, cases, a, tot, gaps);
-      else if (a.generate) run_generate(opt, cases, tot);
+      else if (a.generate) run_generate(opt, cases, a, tot);
       else run_pieces(opt, cases, tot, digest_out.is_open() ? &digest_out : nullptr);
     }
     const double top1 = tot.stages ? double(tot.top1) / tot.stages : 0.0;

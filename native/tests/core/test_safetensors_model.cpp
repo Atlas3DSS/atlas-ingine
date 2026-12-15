@@ -14,7 +14,7 @@ int main() {
     const char* env               = std::getenv("INGINE_MODEL_DIR");
     const std::filesystem::path dir = env != nullptr && *env != '\0' ? env : INGINE_MODEL_DIR;
     if (!std::filesystem::exists(dir / "model.safetensors.index.json")) {
-        std::printf("skip: no model.safetensors.index.json in %s\n", dir.c_str());
+        std::printf("skip: no model.safetensors.index.json in %s\n", dir.string().c_str());
         return 77;
     }
     int failures = 0;

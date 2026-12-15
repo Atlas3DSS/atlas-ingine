@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Runs the matched pre-optimization GPU cache replay baseline (#824) against native `ingine-serve --engine`:
+# Runs the matched pre-optimization GPU cache replay baseline against native `ingine-serve --engine`:
 #   1. b1-cold    (--max-batch 1 --park-mb 0 + per-turn cache flush)
 #   2. b1-warm    (--max-batch 1, default VRAM parking)
 #   3. batch-cold (--max-batch 4 --max-kv-tokens 131072)
 set -euo pipefail
 
-REPO="${1:-$HOME/dev_genius/engines/atlas-ingine-cache-s1}"
+REPO="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 SERVE_BIN="${SERVE_BIN:-$REPO/native/build-s1/apps/serve/ingine-serve}"
-MODEL_DIR="${MODEL_DIR:-/mnt/storage/models/Inkling-2-Mini-ingine}"
+MODEL_DIR="${MODEL_DIR:-./models/Inkling-2-Mini-ingine}"
 TRACES_DIR="${TRACES_DIR:-$REPO/results/cache_stage1_traces}"
 OUT_DIR="${OUT_DIR:-$REPO/results}"
 PORT="${PORT:-18491}"

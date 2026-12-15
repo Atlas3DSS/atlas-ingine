@@ -15,7 +15,7 @@ OUT_DIR="${6:-./runs/celebration_$(date -u +%Y%m%dT%H%M%SZ)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 INGINE_BIN="${INGINE_BIN:-${REPO_ROOT}/native/build-multiarch/apps/serve/ingine-serve}"
-MODEL_DIR="${MODEL_DIR:-/mnt/storage/models/Inkling-2-Mini-ingine}"
+MODEL_DIR="${MODEL_DIR:-./models/Inkling-2-Mini-ingine}"
 BLENDER_BIN="${BLENDER_BIN:-$(command -v blender || echo "${HOME}/.local/opt/blender-4.5.14-linux-x64/blender")}"
 
 mkdir -p "$OUT_DIR"

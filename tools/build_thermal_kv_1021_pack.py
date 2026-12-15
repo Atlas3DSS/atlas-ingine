@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Deterministic builder for the #1021 Thermal KV Compaction (256K -> 1M -> 2M -> 5M) PoC pack.
+"""Deterministic builder for the Thermal KV Compaction (256K -> 1M -> 2M -> 5M) PoC pack.
 
 Builds:
   1. Disjoint fit-only split (`fit_64k_benign.i32`, `fit_64k_deadend.i32`, `fit_64k_meta.json`):
-     Used strictly to calibrate pre-position thermal cutoffs and fit #965 residual (d=2304, U_bad[2027,:]=0)
+     Used strictly to calibrate pre-position thermal cutoffs and fit residual (d=2304, U_bad[2027,:]=0)
      and separate KV-space (d=1024) repulsor bases. ZERO shared entities, receipts, or synthesis scenarios
      with held-out eval!
   2. Held-out continuous 5,000,000-token stream (`stream_5m_tokens.i32`) + checkpoint metadata
@@ -19,7 +19,7 @@ strictly inside older aging regions (d >> 1024, forced out of FIFO/H2O VRAM wind
     alone CANNOT extract these; tests whether Pre-Position Thermal + 128 GiB Host-RAM Deep-Metal Parking +
     live-query Top-K Re-Hydration rescues genuine multi-hop synthesis over FIFO and H2O/SnapKV.
   - Family C (`deadend_basin_synthesis`): High-lexical-overlap REFUTED / FAILED dead-end hypotheses placed
-    alongside a surviving synthesis path, testing whether Arm 4 (`+ #965 Repulsors`) suppresses dead-end
+    alongside a surviving synthesis path, testing whether Arm 4 (`+ Repulsors`) suppresses dead-end
     retrieval/drift relative to BOTH Arm 3 (no repulsor) AND Arm 4-MatchedRandomControl.
 
 All token IDs are produced with the pinned Inkling-2-Mini `tokenizer.json` and stored in compact binary
@@ -681,7 +681,7 @@ def main() -> int:
     pack_bytes = (json.dumps(pack, indent=2, sort_keys=True) + "\n").encode("utf-8")
     pack_path.write_bytes(pack_bytes)
     print(
-        f"Built #1021 pack in {args.out_dir}: n_tokens={len(stream_ids)}, "
+        f"Built Thermal KV pack in {args.out_dir}: n_tokens={len(stream_ids)}, "
         f"scales={list(scales)}, spans={len(recorded_spans)}, probes={len(all_probes)}, "
         f"stream_sha256={stream_sha[:16]}..., pack_sha256={sha256_bytes(pack_bytes)[:16]}..."
     )

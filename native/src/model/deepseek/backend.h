@@ -214,6 +214,8 @@ class DeepSeekHostBackend final : public ingine::model::ModelBackend {
 
   ingine::model::ResidencyReport residency_report() const override;
   ingine::model::AdmissionEstimate admission_estimate(int max_ctx, int max_batch) const override;
+  ingine::ngram::NGramCapabilities ngram_capabilities() const override;
+  ingine::ngram::NGramTelemetry ngram_telemetry() const override;
 
   const GgufPack& pack() const noexcept { return pack_; }
 

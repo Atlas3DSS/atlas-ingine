@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record 1280x720 H.264 gameplay MP4s, before/after comparison cards, SQLite dump, index.html, and README.md for #854."""
+"""Record 1280x720 H.264 gameplay MP4s, before/after comparison cards, SQLite dump, index.html, and README.md for the 4-game WebGL2 showcase."""
 from __future__ import annotations
 
 import os
@@ -227,7 +227,7 @@ def dump_ledger(db_path: Path, out_json: Path) -> dict:
 
 
 def build_all() -> int:
-    root = Path(os.path.expanduser("~/dev_genius/experiments/kernals/results/bijanbowen_showcase_854"))
+    root = Path("./results/bijanbowen_showcase")
     games = [
         ("stock_offroad_4x4", "01_stock_offroad_4x4", "vs Claude", "stock_offroad_4x4_gameplay.mp4", "before_after_01_stock_offroad.png"),
         ("bowling_horror_3d", "02_bowling_horror_3d", "vs GLM-5.4", "bowling_horror_3d_gameplay.mp4", "before_after_02_bowling_horror.png"),

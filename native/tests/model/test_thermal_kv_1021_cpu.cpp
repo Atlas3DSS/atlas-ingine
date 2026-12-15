@@ -1559,6 +1559,184 @@ void test_nvme_spill_failed_write_leaves_store_unchanged() {
               have_dev_full ? "/dev/full ENOSPC" : "ENOSPC case not run");
 }
 
+void test_exact_ngram_disambiguation_and_multi_target_coverage() {
+  // Reproduces the dense look-alike 6-digit ledger failure mode:
+  //   - Each record splits into two 3-digit BPE pieces: ['Record'(10), ' '(11), prefix, suffix, ':'(12), 'code='(13), c0, c1]
+  //   - Look-alike distractor pages contain BOTH halves of a target ID on DIFFERENT rows (e.g. '002' inside an
+  //     unrelated code and '996' inside Record 003996), giving identical unordered unigram IDF scores!
+  //   - Exact ordered bigram/trigram scoring + greedy multi-target coverage must recover 1/1 on single-target
+  //     look-alike queries AND 6/6 on 6-record queries under BOTH flat elastic-arm3 (top_k=8) and the
+  //     v3 preset (top_k=4, pass1_k=3, min_idf_ratio=0.45, halo=1, max_rehydrate_pages=8), plus cross-page splits.
+  DeepMetalRamStore ram(1ULL << 30);
+  const int mp = kDefaultMicroPageTokens;
+  std::array<std::vector<float>, kNumFullVisits> base_k, base_v;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    base_k[std::size_t(fi)].assign(std::size_t(mp) * kKvDim, 0.0f);
+    base_v[std::size_t(fi)].assign(std::size_t(mp) * kKvDim, 0.0f);
+    for (int t = 0; t < mp; ++t) base_k[std::size_t(fi)][std::size_t(t) * kKvDim + 0] = 1.0f;
+  }
+  auto park_toks = [&](std::int64_t lstart, const std::vector<std::int32_t>& toks, float bias_feat) {
+    auto kk = base_k;
+    for (int fi = 0; fi < kNumFullVisits; ++fi) {
+      for (int t = 0; t < mp; ++t) kk[std::size_t(fi)][std::size_t(t) * kKvDim + 1] = bias_feat;
+    }
+    std::array<const float*, kNumFullVisits> pk{}, pv{};
+    for (int fi = 0; fi < kNumFullVisits; ++fi) {
+      pk[std::size_t(fi)] = kk[std::size_t(fi)].data();
+      pv[std::size_t(fi)] = base_v[std::size_t(fi)].data();
+    }
+    return ram.park_page_f32(lstart, mp, pk, pv, 0.5, 0.0, StorageAction::WarmHostRamPark,
+                             std::nullopt, false, &toks);
+  };
+
+  constexpr std::int32_t kRec = 10, kSp = 11, kCol = 12, kCode = 13;
+  // 80 background ledger pages sharing prefixes 100..107 and suffixes 500..579.
+  for (int i = 0; i < 80; ++i) {
+    std::vector<std::int32_t> toks;
+    for (int r = 0; r < 6; ++r) {
+      toks.insert(toks.end(), {kRec, kSp, 100 + (i % 8), 500 + ((i + r) % 80), kCol, kCode, 800 + i, 900 + r});
+    }
+    CHECK(park_toks(std::int64_t(i) * mp, toks, 0.1f) >= 0, "park ledger filler");
+  }
+
+  // 6 true target pages with prefixes 200..205 and suffixes 600..605, PLUS 6 adversarial look-alike pages
+  // that contain BOTH tokens (e.g. 200 in an unrelated code and 600 in Record 299600) AND stronger KV bias!
+  std::vector<int> true_pids;
+  for (int k = 0; k < 6; ++k) {
+    const std::int32_t pfx = 200 + k;
+    const std::int32_t sfx = 600 + k;
+    // Adversarial look-alike distractor page: higher KV bias (2.0 vs 0.2), has BOTH pfx and sfx non-adjacently!
+    std::vector<std::int32_t> dist_toks = {
+        kRec, kSp, 299, sfx, kCol, kCode, 888, pfx,  // sfx in Record 299xxx, pfx in code=888xxx
+        kRec, kSp, pfx, 777, kCol, kCode, 889, 999,  // also shares (' ', pfx)!
+    };
+    CHECK(park_toks(std::int64_t(100 + k) * mp, dist_toks, 2.0f) >= 0, "park look-alike distractor");
+
+    // True page: exact ordered trigram (kSp, pfx, sfx) and bigram (pfx, sfx), lower KV bias!
+    std::vector<std::int32_t> true_toks = {
+        kRec, kSp, 100, 501, kCol, kCode, 801, 901,
+        kRec, kSp, pfx, sfx, kCol, kCode, 700 + k, 750 + k,
+    };
+    const int pid = park_toks(std::int64_t(200 + k * 4) * mp, true_toks, 0.2f);
+    CHECK(pid >= 0, "park true target page");
+    true_pids.push_back(pid);
+  }
+
+  // Also add a boundary-split pair: page P ends with (kSp, 301, 699) at the very last tokens, and P+1 starts with code!
+  std::vector<std::int32_t> split_p(40, 100);
+  split_p[37] = kSp;
+  split_p[38] = 301;
+  split_p[39] = 699;
+  const int p_split0 = park_toks(std::int64_t(400) * mp, split_p, 0.1f);
+  const int p_split1 = park_toks(std::int64_t(401) * mp, {kCol, kCode, 955, 956}, 0.1f);
+  CHECK(p_split0 >= 0 && p_split1 >= 0, "park boundary-split pair");
+
+  std::array<std::vector<float>, kNumFullVisits> qv;
+  for (int fi = 0; fi < kNumFullVisits; ++fi) {
+    qv[std::size_t(fi)].assign(std::size_t(kQHeads * kHeadDim), 0.0f);
+    for (int h = 0; h < kQHeads; ++h) qv[std::size_t(fi)][std::size_t(h) * kHeadDim + 1] = 1.0f;
+  }
+
+  // (a) Single-target look-alike test: legacy unigram IDF gets fooled by look-alike distractor, while
+  //     exact_ngram_matching ranks the true page #1.
+  const std::vector<std::int32_t> q_single = {kRec, kSp, 200, 600};
+  {
+    RetrievalOptions legacy;
+    auto h_leg = ram.retrieve_top_k_v3(qv, 1, 1, false, legacy, &q_single);
+    CHECK(h_leg.size() == 1 && h_leg[0].page_id != true_pids[0],
+          "legacy unigram IDF is fooled by look-alike distractor with higher KV bias");
+
+    RetrievalOptions fixed;
+    fixed.exact_ngram_matching = true;
+    fixed.exact_ngram_weight = 1.2;
+    fixed.multi_target_coverage = true;
+    auto h_fix = ram.retrieve_top_k_v3(qv, 1, 1, false, fixed, &q_single);
+    CHECK(h_fix.size() == 1 && h_fix[0].page_id == true_pids[0],
+          "exact n-gram disambiguation ranks true page #1 over look-alike distractor");
+
+    // Under v3 preset (idf/df + min_idf_ratio=0.45), look-alike suffix-only distractor must be pruned
+    // from Pass-1 so it cannot pollute VRAM alongside the exact target page.
+    RetrievalOptions pre_single = fixed;
+    pre_single.inverse_sqrt_df_selectivity = true;
+    pre_single.idf_df_power = 1.0;
+    pre_single.min_idf_ratio = 0.45;
+    pre_single.two_hop_bridge = true;
+    pre_single.two_hop_pass1_k = 3;
+    pre_single.continuation_halo_pages = 1;
+    pre_single.max_rehydrate_pages = 8;
+    auto h_pre_s = ram.retrieve_top_k_v3(qv, 1, 4, false, pre_single, &q_single);
+    CHECK(!h_pre_s.empty() && h_pre_s[0].page_id == true_pids[0], "v3 preset single-target ranks true page #1");
+    for (const auto& h : h_pre_s) {
+      CHECK(h.page_id != (true_pids[0] - 1),
+            "v3 preset score-knee pruning drops look-alike distractor with zero exact n-gram match");
+    }
+  }
+
+  // (b) 6-record multi-target test under BOTH flat elastic-arm3 (top_k=8) AND v3 preset (top_k=4, pass1_k=3,
+  //     idf_df_power=1.0, min_idf_ratio=0.45, two_hop_bridge=true, halo=1, max_rehydrate_pages=8).
+  std::vector<std::int32_t> q_multi6;
+  for (int k = 0; k < 6; ++k) {
+    q_multi6.insert(q_multi6.end(), {kRec, kSp, 200 + k, 600 + k});
+  }
+  auto count_found = [&](const std::vector<PageRetrievalHit>& hits) {
+    int found = 0;
+    for (int tp : true_pids) {
+      for (const auto& h : hits) {
+        if (h.page_id == tp) {
+          ++found;
+          break;
+        }
+      }
+    }
+    return found;
+  };
+  {
+    RetrievalOptions flat_fixed;
+    flat_fixed.exact_ngram_matching = true;
+    flat_fixed.exact_ngram_weight = 1.2;
+    flat_fixed.multi_target_coverage = true;
+    auto h_flat = ram.retrieve_top_k_v3(qv, 1, 8, false, flat_fixed, &q_multi6);
+    CHECK(count_found(h_flat) == 6, "flat elastic-arm3 recovers all 6/6 distinct target pages");
+
+    RetrievalOptions preset_fixed;
+    preset_fixed.inverse_sqrt_df_selectivity = true;
+    preset_fixed.idf_df_power = 1.0;
+    preset_fixed.min_idf_ratio = 0.45;
+    preset_fixed.two_hop_bridge = true;
+    preset_fixed.two_hop_pass1_k = 3;
+    preset_fixed.continuation_halo_pages = 1;
+    preset_fixed.max_rehydrate_pages = 8;
+    preset_fixed.exact_ngram_matching = true;
+    preset_fixed.exact_ngram_weight = 1.2;
+    preset_fixed.multi_target_coverage = true;
+    auto h_pre = ram.retrieve_top_k_v3(qv, 1, 4, false, preset_fixed, &q_multi6);
+    CHECK(int(h_pre.size()) <= 8, "v3 preset respects max_rehydrate_pages=8 cap");
+    CHECK(count_found(h_pre) == 6, "v3 preset recovers all 6/6 distinct target pages without pass1_k=3 truncation");
+  }
+
+  // (c) Boundary-split protection: near-end exact match pulls both P and P+1 even with halo=0.
+  {
+    const std::vector<std::int32_t> q_split = {kRec, kSp, 301, 699};
+    RetrievalOptions split_opts;
+    split_opts.exact_ngram_matching = true;
+    split_opts.exact_ngram_weight = 1.2;
+    split_opts.multi_target_coverage = true;
+    auto h_sp = ram.retrieve_top_k_v3(qv, 1, 4, false, split_opts, &q_split);
+    bool got0 = false, got1 = false;
+    for (const auto& h : h_sp) {
+      if (h.page_id == p_split0) got0 = true;
+      if (h.page_id == p_split1) got1 = true;
+    }
+    CHECK(got0 && got1, "near-end exact n-gram match pulls both P and contiguous successor P+1");
+  }
+
+  // (d) Causal rare-bigram presence helper distinguishes real lookup queries from empty formatting footers.
+  CHECK(ram.has_rare_exact_bigram_match(q_single), "real target query has rare exact bigram match");
+  const std::vector<std::int32_t> q_footer = {99901, 99902, 99903, 99904};
+  CHECK(!ram.has_rare_exact_bigram_match(q_footer), "unmatched formatting footer has no rare exact bigram match");
+  std::printf("  [OK] test_exact_ngram_disambiguation_and_multi_target_coverage (1/1 look-alike, 6/6 flat+preset, boundary P+1)\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1589,6 +1767,7 @@ int main(int argc, char** argv) {
   test_nvme_spill_corruption_and_short_read_fail_closed();
   test_nvme_spill_retained_heap_accounting();
   test_nvme_spill_failed_write_leaves_store_unchanged();
-  std::printf("thermal_kv_1021_cpu ok (20/20 suites PASSED)\n");
+  test_exact_ngram_disambiguation_and_multi_target_coverage();
+  std::printf("thermal_kv_1021_cpu ok (21/21 suites PASSED)\n");
   return 0;
 }

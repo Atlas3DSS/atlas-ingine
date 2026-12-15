@@ -12,13 +12,13 @@ import argparse, glob, hashlib, json, math, os, re, subprocess
 from PIL import ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUNS = '/mnt/storage/omni_gate2_runs'
+RUNS = '<storage>/omni_gate2_runs'
 ap = argparse.ArgumentParser()
 ap.add_argument('--packet-a', default=f'{RUNS}/h3_platos_key_phase0_24p_a8146fa7/h3_platos_key_phase0_report.json')
 ap.add_argument('--packet-b', default=f'{RUNS}/vision_ridge_norm_dev_val192/vision_ridge_norm_dev_report.json')
 ap.add_argument('--confirm', default=f'{RUNS}/packetA_confirm160_full/h3_confirm160_report.json')
 ap.add_argument('--strip', default=f'{RUNS}/phase0_912_spinup/packetB2_ocr_towers_strip_verify_report.json')
-ap.add_argument('--image-nvfp4', default=os.path.expanduser('~/dev_genius/models/minimax_h3_image_pruned_nvfp4.safetensors'))
+ap.add_argument('--image-nvfp4', default='./models/minimax_h3_image_pruned_nvfp4.safetensors')
 ap.add_argument('--paper', default=os.path.join(HERE, '..', 'PAPER.md'))
 ap.add_argument('--no-png', action='store_true')
 ARGS = ap.parse_args()

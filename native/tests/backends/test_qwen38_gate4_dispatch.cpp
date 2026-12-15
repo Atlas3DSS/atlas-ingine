@@ -825,7 +825,7 @@ int main() {
 
   const std::filesystem::path qwen_real = resolve_qwen_model_dir();
   if (!std::filesystem::is_directory(qwen_real)) {
-    std::printf("skip: Qwen3.8-27B-NVFP4 not found at %s\n", qwen_real.c_str());
+    std::printf("skip: Qwen3.8-27B-NVFP4 not found at %s\n", qwen_real.string().c_str());
     return 77;
   }
   test_root_prefix_tokens_safety(qwen_real);

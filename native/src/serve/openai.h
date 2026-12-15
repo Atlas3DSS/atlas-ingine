@@ -4,6 +4,7 @@
 
 #include "image/image.h"
 #include "ingine/generator.h"
+#include "ingine/verified_ledger_recall.h"
 #include "text/chat.h"
 
 #include <nlohmann/json.hpp>
@@ -37,6 +38,28 @@ struct ImageOptions {
   int max_total_tokens = 32768;  // image tokens per request
 };
 
+// Built-in deterministic fail-closed HTTP verifier modes for per-request `qsa_widen`.
+enum class QsaWidenVerifierMode : std::uint8_t {
+  None = 0,
+  NonEmpty = 1,
+  JsonObject = 2,
+  Contains = 3,
+  ExactMatch = 4,
+};
+
+struct QsaWidenRequestConfig {
+  bool verifiable = false;
+  std::optional<QsaWidenSchedule> schedule_override;
+  QsaWidenVerifierMode verifier_mode = QsaWidenVerifierMode::None;
+  std::string expected;
+};
+
+struct HistoricalToolTurn {
+  std::string name;
+  std::string arguments_json;
+  std::string result_text;
+};
+
 struct ChatRequest {
   std::vector<int32_t> prompt_ids;   // full prompt, prefill included; images expanded to their tokens
   std::vector<int32_t> prefill_ids;  // tail of prompt_ids the model would otherwise have generated
@@ -51,9 +74,27 @@ struct ChatRequest {
   bool has_isolation_hint = false;  // true if request carries "user" or "prompt_cache_key" (signals tenant isolation)
   bool stream = false;
   bool include_usage = false;
+  bool forbid_thinking = false;  // true when enable_thinking=false; parser fails closed on thinking channel entry
   bool has_user_or_cache_key = false;  // true if JSON body specifies non-empty `user` or `prompt_cache_key`
   std::string user_id;                 // optional non-empty string `user` (or Anthropic `metadata.user_id`)
+  bool return_first_logits_b64 = false;  // opt-in first-step FP32 logits payload (stream=false only)
+  std::optional<QsaWidenRequestConfig> qsa_widen;  // optional per-request Verified-Ledger QSA widen config
+  ledger::RecallRequestOutcome recall_outcome;     // X-Ingine-Recall resolution & post-root injection telemetry
+  // Per-request tri-state policy overrides (highest precedence in runtime_policy.h).
+  model::PolicyLayer policy_overrides;
+  std::optional<model::LoopAction> loop_action_override;
+  std::optional<int> loop_max_period_override;
+  std::optional<bool> loop_strict_5gram_override;
+  std::optional<bool> loop_simhash_override;
+  model::ResolvedRuntimePolicies resolved_policies;
+  // Historical (assistant tool call, tool result) turns extracted from messages[] for Layer-2 cycle detection.
+  std::vector<HistoricalToolTurn> tool_history;
+  // Optional state scope identifier for Dual-Polarity O(1) negative tombstones (hashed to state_hash).
+  std::string dual_polarity_state_id;
 };
+
+// Parses and validates optional top-level JSON `"qsa_widen"` object (throws BadRequest on invalid schema).
+std::optional<QsaWidenRequestConfig> parse_qsa_widen_request(const Json& body);
 
 // Validates `body` (a JSON object) and renders the prompt. Throws BadRequest or text::ChatError. Sampling fields
 // the request omits (temperature, top_p, top_k) take their values from `defaults`.
