@@ -32,7 +32,7 @@ All six clips are hosted on release [`media-v5`](https://github.com/Atlas3DSS/at
 
 ---
 
-## Show & Tell: What `atlas-ingine` Does That No Other Engine Ships Together
+## Show & Tell: What `atlas-ingine` Does
 
 ### 1. One Native C++/CUDA Server Across 10 Years of NVIDIA GPUs (`6–96 GB`)
 
