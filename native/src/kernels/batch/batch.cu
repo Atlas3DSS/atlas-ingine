@@ -470,7 +470,7 @@ __global__ void __launch_bounds__(NT, 2) batched_attn_kernel(const BatchedAttnKe
   // ---- K/V streaming over cached keys
   // Sliding ring entries are written sequentially at p & (WIN - 1) from a -1-initialized ring,
   // so for p0 < WIN all valid entries live in [0, p0) and scanning [p0, WIN) wastes KV bandwidth.
-  // For old_end <= kSingleSplitMaxKeys, owner (rank 0) runs the full single-split reduction order so
+  // For old_end <= p.single_split_max_keys, owner (rank 0) runs the full single-split reduction order so
   // B-varying split counts (16/8/4/3/2/1) produce 0-ULP bit-identical attention outputs across all B.
   const int old_end = FULL ? p0 : (p0 < WIN ? p0 : WIN);
   const bool single_split = (old_end <= p.single_split_max_keys);

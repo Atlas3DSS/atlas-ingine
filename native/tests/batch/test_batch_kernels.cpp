@@ -2168,6 +2168,199 @@ void test_attn_bw_bit_invariance(bool full, bool cache_fp8, int p0) {
   }
 }
 
+void test_attn_multi_split_fast_path(bool full, bool cache_fp8, int p0, bool use_ring_ptrs) {
+  std::mt19937 rng(7300 + (full ? 500 : 0) + (cache_fp8 ? 200 : 0) + (use_ring_ptrs ? 50 : 0) + p0);
+  const int R = full ? R_FULL : R_SLIDING;
+  const int max_ctx = 512;
+  const int max_pages_per_slot = (max_ctx + bk::kPageSize - 1) / bk::kPageSize;
+  const std::size_t es = cache_fp8 ? 1 : sizeof(ActT);
+
+  const auto q_scale = rand_floats(rng, HQ * D, 0.3f);
+  const auto r_scale = rand_floats(rng, HQ * DREL, 0.3f);
+  const auto rel_proj = rand_floats(rng, DREL * EXT, 0.2f);
+  const auto k_conv = rand_floats(rng, KV_DIM * 4, 0.2f);
+  const auto v_conv = rand_floats(rng, KV_DIM * 4, 0.2f);
+  const auto proj = rand_floats(rng, std::size_t(R), 0.25f);
+  const auto ck_init = rand_floats(rng, 3 * KV_DIM, 0.2f);
+  const auto cv_init = rand_floats(rng, 3 * KV_DIM, 0.2f);
+
+  std::vector<ActT> kr_init, vr_init;
+  std::vector<std::int64_t> rp_init;
+  std::vector<std::uint8_t> kf_init, vf_init;
+  std::vector<std::int32_t> pt(static_cast<std::size_t>(max_pages_per_slot), 0);
+  if (!full) {
+    kr_init = to_act(rand_floats(rng, WIN * KV_DIM, 0.25f));
+    vr_init = to_act(rand_floats(rng, WIN * KV_DIM, 0.25f));
+    rp_init.assign(WIN, -1);
+    const int n_valid = std::min(p0, WIN);
+    for (int i = 0; i < n_valid; ++i) {
+      const int pos = p0 - n_valid + i;
+      rp_init[std::size_t(pos & (WIN - 1))] = pos;
+    }
+  } else {
+    std::iota(pt.begin(), pt.end(), 0);
+    std::shuffle(pt.begin(), pt.end(), rng);
+    const auto kf = rand_floats(rng, std::size_t(max_ctx) * KV_DIM, 0.25f);
+    const auto vf = rand_floats(rng, std::size_t(max_ctx) * KV_DIM, 0.25f);
+    if (cache_fp8) {
+      kf_init = to_e4m3(kf);
+      vf_init = to_e4m3(vf);
+    } else {
+      const auto ka = to_act(kf), va = to_act(vf);
+      kf_init.resize(ka.size() * sizeof(ActT));
+      vf_init.resize(va.size() * sizeof(ActT));
+      std::memcpy(kf_init.data(), ka.data(), kf_init.size());
+      std::memcpy(vf_init.data(), va.data(), vf_init.size());
+    }
+  }
+
+  DeviceBuffer d_qs(q_scale.size() * 4), d_rs(r_scale.size() * 4), d_rp(rel_proj.size() * 4);
+  DeviceBuffer d_kc(k_conv.size() * 4), d_vc(v_conv.size() * 4), d_proj(proj.size() * 4);
+  d_qs.copy_from_host(q_scale.data(), d_qs.bytes);
+  d_rs.copy_from_host(r_scale.data(), d_rs.bytes);
+  d_rp.copy_from_host(rel_proj.data(), d_rp.bytes);
+  d_kc.copy_from_host(k_conv.data(), d_kc.bytes);
+  d_vc.copy_from_host(v_conv.data(), d_vc.bytes);
+  d_proj.copy_from_host(proj.data(), d_proj.bytes);
+
+  const std::size_t ring_bytes = WIN * KV_DIM * sizeof(ActT);
+  const std::size_t pool_bytes = std::size_t(max_pages_per_slot) * NUM_FULL_VISITS * bk::kPageSize * KV_DIM * es;
+  DeviceBuffer d_ck(3 * KV_DIM * 4), d_cv(3 * KV_DIM * 4);
+  DeviceBuffer d_kr(full ? 4 : ring_bytes), d_vr(full ? 4 : ring_bytes), d_rpos(full ? 8 : WIN * 8);
+  DeviceBuffer d_kpool(full ? pool_bytes : 4), d_vpool(full ? pool_bytes : 4);
+  DeviceBuffer d_pt(pt.size() * 4);
+  d_pt.copy_from_host(pt.data(), d_pt.bytes);
+
+  ActT* h_kptrs[1] = {static_cast<ActT*>(d_kr.p)};
+  ActT* h_vptrs[1] = {static_cast<ActT*>(d_vr.p)};
+  DeviceBuffer d_kptrs(sizeof(h_kptrs)), d_vptrs(sizeof(h_vptrs));
+  d_kptrs.copy_from_host(h_kptrs, sizeof(h_kptrs));
+  d_vptrs.copy_from_host(h_vptrs, sizeof(h_vptrs));
+
+  const std::int32_t sid = 0;
+  const std::int64_t pos = p0;
+  DeviceBuffer d_sids(4), d_spos(8);
+  d_sids.copy_from_host(&sid, 4);
+  d_spos.copy_from_host(&pos, 8);
+  DeviceBuffer d_ws(bk::attn_workspace_bytes(1));
+  DeviceBuffer d_out(std::size_t(HQ) * D * sizeof(ActT));
+
+  auto run_once = [&](bool bw_invariant, std::vector<ActT>& out, std::vector<float>& ck_out, std::vector<float>& cv_out,
+                      std::vector<std::uint8_t>& cache_k_out, std::vector<std::uint8_t>& cache_v_out) {
+    d_ck.copy_from_host(ck_init.data(), d_ck.bytes);
+    d_cv.copy_from_host(cv_init.data(), d_cv.bytes);
+    if (!full) {
+      d_kr.copy_from_host(kr_init.data(), d_kr.bytes);
+      d_vr.copy_from_host(vr_init.data(), d_vr.bytes);
+      d_rpos.copy_from_host(rp_init.data(), d_rpos.bytes);
+    } else {
+      d_kpool.fill(0);
+      d_vpool.fill(0);
+      const std::size_t row_bytes = std::size_t(KV_DIM) * es;
+      for (int t = 0; t < p0; ++t) {
+        const int phys = pt[std::size_t(t >> bk::kPageShift)];
+        const std::size_t dst_off =
+            (((std::size_t(phys) * NUM_FULL_VISITS + 0) * bk::kPageSize + (t & bk::kPageMask)) * row_bytes);
+        CUDA_CHECK(cudaMemcpy(static_cast<char*>(d_kpool.p) + dst_off, kf_init.data() + std::size_t(t) * row_bytes,
+                              row_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(static_cast<char*>(d_vpool.p) + dst_off, vf_init.data() + std::size_t(t) * row_bytes,
+                              row_bytes, cudaMemcpyHostToDevice));
+      }
+    }
+    d_ws.fill(0);
+    fill_nan_act(d_out, std::size_t(HQ) * D);
+
+    bk::BatchedAttnArgs a{};
+    a.proj = d_proj.p;
+    a.proj_fp32 = true;
+    a.B = 1;
+    a.slot_ids = static_cast<const std::int32_t*>(d_sids.p);
+    a.slot_pos = static_cast<const std::int64_t*>(d_spos.p);
+    a.q_scale = static_cast<const float*>(d_qs.p);
+    a.r_scale = static_cast<const float*>(d_rs.p);
+    a.rel_proj = static_cast<const float*>(d_rp.p);
+    a.k_conv = static_cast<const float*>(d_kc.p);
+    a.v_conv = static_cast<const float*>(d_vc.p);
+    a.conv_k_visit = static_cast<float*>(d_ck.p);
+    a.conv_v_visit = static_cast<float*>(d_cv.p);
+    a.conv_slot_stride = 3 * KV_DIM;
+    a.workspace = d_ws.p;
+    a.workspace_size = d_ws.bytes;
+    a.out = static_cast<ActT*>(d_out.p);
+    a.bw_invariant_single_split = bw_invariant;
+    if (!full) {
+      if (use_ring_ptrs) {
+        a.k_ring_slot_ptrs = static_cast<ActT* const*>(d_kptrs.p);
+        a.v_ring_slot_ptrs = static_cast<ActT* const*>(d_vptrs.p);
+        a.ring_visit_offset = 0;
+      } else {
+        a.k_ring_visit = static_cast<ActT*>(d_kr.p);
+        a.v_ring_visit = static_cast<ActT*>(d_vr.p);
+      }
+      a.ring_pos_visit = static_cast<std::int64_t*>(d_rpos.p);
+      a.ring_slot_stride = WIN * KV_DIM;
+      a.ring_pos_slot_stride = WIN;
+      a.window = WIN;
+      a.log_scaling = false;
+    } else {
+      a.k_full_pool = d_kpool.p;
+      a.v_full_pool = d_vpool.p;
+      a.page_table = static_cast<const std::int32_t*>(d_pt.p);
+      a.max_pages_per_slot = max_pages_per_slot;
+      a.full_visit_idx = 0;
+      a.max_ctx = max_ctx;
+      a.cache_fp8 = cache_fp8;
+      a.window = 0;
+      a.log_scaling = true;
+    }
+    bk::batched_attn_decode(a, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    out.resize(HQ * D);
+    d_out.copy_to_host(out.data(), d_out.bytes);
+    ck_out.resize(3 * KV_DIM);
+    cv_out.resize(3 * KV_DIM);
+    d_ck.copy_to_host(ck_out.data(), d_ck.bytes);
+    d_cv.copy_to_host(cv_out.data(), d_cv.bytes);
+    if (!full) {
+      cache_k_out.resize(ring_bytes);
+      cache_v_out.resize(ring_bytes);
+      d_kr.copy_to_host(cache_k_out.data(), ring_bytes);
+      d_vr.copy_to_host(cache_v_out.data(), ring_bytes);
+    } else {
+      cache_k_out.resize(pool_bytes);
+      cache_v_out.resize(pool_bytes);
+      d_kpool.copy_to_host(cache_k_out.data(), pool_bytes);
+      d_vpool.copy_to_host(cache_v_out.data(), pool_bytes);
+    }
+  };
+
+  std::vector<ActT> ref_out, fast_out;
+  std::vector<float> ref_ck, ref_cv, fast_ck, fast_cv;
+  std::vector<std::uint8_t> ref_k, ref_v, fast_k, fast_v;
+  run_once(true, ref_out, ref_ck, ref_cv, ref_k, ref_v);
+  run_once(false, fast_out, fast_ck, fast_cv, fast_k, fast_v);
+
+  DiffCheck dc;
+  for (int i = 0; i < HQ * D; ++i) {
+    dc.update(ingine::act::host_to_float(fast_out[std::size_t(i)]), ingine::act::host_to_float(ref_out[std::size_t(i)]));
+  }
+  CHECK(dc.ok(2e-2f));
+  if (p0 == 0) {
+    // At p0 == 0, old_end == 0 <= 0 takes single_split in both modes -> 0-ULP bit-exact.
+    CHECK(std::memcmp(fast_out.data(), ref_out.data(), fast_out.size() * sizeof(ActT)) == 0);
+  }
+  CHECK(all_finite_f32(fast_ck) && fast_ck == ref_ck);
+  CHECK(all_finite_f32(fast_cv) && fast_cv == ref_cv);
+  CHECK(fast_k == ref_k);
+  CHECK(fast_v == ref_v);
+  if (!dc.ok(2e-2f)) {
+    std::fprintf(stderr,
+                 "multi-split fast path mismatch (full=%d fp8=%d p0=%d ptrs=%d): max_err=%g nf_got=%d nf_ref=%d\n",
+                 int(full), int(cache_fp8), p0, int(use_ring_ptrs), dc.max_err, dc.nonfinite_got, dc.nonfinite_ref);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2185,6 +2378,14 @@ int main() {
   test_attn_bw_bit_invariance(true, false, 62);
   test_attn_bw_bit_invariance(true, true, 62);
   test_attn_bw_bit_invariance(true, true, 219);
+  for (int p0 : {0, 37, 1024, 1500}) {
+    test_attn_multi_split_fast_path(false, false, p0, false);
+    test_attn_multi_split_fast_path(false, false, p0, true);
+  }
+  for (int p0 : {0, 37, 300}) {
+    test_attn_multi_split_fast_path(true, false, p0, false);
+    test_attn_multi_split_fast_path(true, true, p0, false);
+  }
   for (int B : {1, 3, 4, 6, 12, 15, 16, 64}) {
     for (bool proj_fp32 : {true, false}) {
       test_batched_attn_vs_single(false, false, proj_fp32, B);  // sliding
