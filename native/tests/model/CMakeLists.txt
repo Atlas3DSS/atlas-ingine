@@ -3,6 +3,9 @@ if(TARGET ingine_model)
   ingine_add_test(NAME model_paged_experts_cpu SOURCES test_paged_experts_cpu.cpp LIBS nlohmann_json::nlohmann_json)
   ingine_add_test(NAME model_paged_experts_gpu SOURCES test_paged_experts_gpu.cpp LIBS ingine_model CUDA::cudart GPU TIMEOUT 600)
   ingine_add_test(NAME model_thermal_kv_1021_cpu SOURCES test_thermal_kv_1021_cpu.cpp LIBS ingine_model)
+  ingine_add_test(NAME model_qsa_sidecar_cpu SOURCES test_qsa_sidecar_cpu.cpp LIBS ingine_core nlohmann_json::nlohmann_json)
+  ingine_add_test(NAME model_qsa_sidecar_gpu SOURCES test_qsa_sidecar_gpu.cpp
+                  LIBS ingine_model ingine_qwen38_cuda ingine_text CUDA::cudart nlohmann_json::nlohmann_json GPU TIMEOUT 900)
   ingine_add_test(NAME model_tp_p2p SOURCES test_tp_p2p.cpp LIBS ingine_model)
   # one real layer at a time (~1.1 GB of GPU memory)
   ingine_add_test(NAME model_layer SOURCES test_layer.cpp LIBS ingine_model GPU MODEL TIMEOUT 600)
@@ -32,8 +35,8 @@ if(TARGET ingine_model)
   endif()
   # full-model parity against the Python engine's goldens (tools/goldens_model.py); ~20 GB of GPU memory
   if(TARGET ingine-validate)
-    # Skip maintainer-local orig_* cases cleanly when the gated original pack is absent.
-    set(_validate ingine-validate --default-model-dir ${INGINE_TEST_MODEL_DIR} --golden ${PROJECT_SOURCE_DIR}/tests/golden/model --skip-missing-orig)
+    # Skip cleanly when the default Inkling checkpoint or gated original pack is absent.
+    set(_validate ingine-validate --default-model-dir ${INGINE_TEST_MODEL_DIR} --golden ${PROJECT_SOURCE_DIR}/tests/golden/model --skip-missing-model --skip-missing-orig)
     add_test(NAME model_parity COMMAND ${_validate})
     # exact greedy continuations only where the goldens have no near ties (long and FP8-cache cases flip at ties)
     set(_greedy_cases --cases kv16_chat,kv16_t300 --min-top1 1)
@@ -84,6 +87,7 @@ if(TARGET ingine_model)
   target_link_libraries(eval_paged_experts_815 PRIVATE ingine_model ingine_text ingine_serve CUDA::cudart nlohmann_json::nlohmann_json)
 else()
   ingine_add_test(NAME model_data SOURCES test_model_data.cpp LIBS ingine_core)
+  ingine_add_test(NAME model_qsa_sidecar_cpu SOURCES test_qsa_sidecar_cpu.cpp LIBS ingine_core nlohmann_json::nlohmann_json)
   ingine_add_test(NAME model_paged_experts_cpu SOURCES test_paged_experts_cpu.cpp LIBS nlohmann_json::nlohmann_json)
 endif()
 

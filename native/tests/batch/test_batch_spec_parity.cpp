@@ -715,6 +715,7 @@ int main(int argc, char** argv) {
     opt_spec.vram_limit_mb = vram_limit_mb;
     opt_spec.spec = true;
     opt_spec.spec_threshold = 0.0f;
+    opt_spec.mtp_max_concurrency = 0;
     opt_spec.prefix_cache = false;
     auto gen_spec = ingine::model::make_generator(opt_spec);
     CHECK(gen_spec->supports_batched_spec());
@@ -1436,6 +1437,7 @@ int main(int argc, char** argv) {
     opt_thr.max_kv_tokens = 4 * 512;
     opt_thr.vram_limit_mb = vram_limit_mb;
     opt_thr.spec = true;
+    opt_thr.mtp_max_concurrency = 0;
     opt_thr.spec_threshold = 0.8f;
     opt_thr.prefix_cache = false;
     auto gen_thr = ingine::model::make_generator(opt_thr);
@@ -1481,6 +1483,7 @@ int main(int argc, char** argv) {
     opt_cache.max_kv_tokens = 4 * 512;
     opt_cache.vram_limit_mb = vram_limit_mb;
     opt_cache.spec = true;
+    opt_cache.mtp_max_concurrency = 0;
     opt_cache.spec_threshold = 0.0f;
     opt_cache.prefix_cache = true;
     auto gen = ingine::model::make_generator(opt_cache);
@@ -1698,6 +1701,7 @@ int main(int argc, char** argv) {
       opt_tight.max_batch = 2;
       opt_tight.vram_limit_mb = vram_limit_mb;
       opt_tight.spec = true;
+    opt_tight.mtp_max_concurrency = 0;
       opt_tight.spec_threshold = 0.0f;
       opt_tight.prefix_cache = true;
       auto gen = ingine::model::make_generator(opt_tight);
@@ -1799,6 +1803,7 @@ int main(int argc, char** argv) {
       opt_roomy.max_batch = 2;
       opt_roomy.vram_limit_mb = vram_limit_mb;
       opt_roomy.spec = true;
+    opt_roomy.mtp_max_concurrency = 0;
       opt_roomy.spec_threshold = 0.0f;
       opt_roomy.prefix_cache = true;
       auto gen_roomy = ingine::model::make_generator(opt_roomy);

@@ -7,7 +7,7 @@
    "id": "S1",
    "path": "<engines>/shifter-poc/results_rtx3090_sm86.json",
    "sha256": "0f2d659d5fe09edf6d67c0ecb9ee403a0fbc9d811d804e9683c7b7dfd1b3b2a0",
-   "attestation": "att-578fedc5",
+   "attestation": "[receipt-id]",
    "what": "RTX 3090 sm_86 kernel benchmark rows",
    "commit": null
   },
@@ -15,7 +15,7 @@
    "id": "S2",
    "path": "<engines>/shifter-poc/results_pro6000_sm120a.json",
    "sha256": "3afe09a28461c301175b3cf96ab37985f84fce701378a8a2d62d2436ff202520",
-   "attestation": "att-f2127b45",
+   "attestation": "[receipt-id]",
    "what": "RTX PRO 6000 sm_120a kernel benchmark rows",
    "commit": null
   },
@@ -25758,7 +25758,7 @@
    "locator": null,
    "kind": "measured",
    "derivation": null,
-   "scope_tag": "PENDING #984",
+   "scope_tag": "PENDING (follow-up)",
    "caveats": [
     "no whole-model run in S1 or S2"
    ],
@@ -25768,7 +25768,7 @@
  "pending": [
   {
    "item": "whole-model accuracy and speed",
-   "work_item": "#984",
+   "work_item": "[internal-ref]",
    "why": "kernel rows only; no whole-model run"
   }
  ],

@@ -534,7 +534,7 @@ def measure_synthetic_arithmetic_microproofs() -> dict:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Reproduce #1003 Phase 2 multimodal micro-proofs.")
+    ap = argparse.ArgumentParser(description="Reproduce Phase 2 multimodal micro-proofs.")
     ap.add_argument("--out", type=Path, default=None, help="Optional JSON output path.")
     ap.add_argument("--skip-mux", action="store_true", help="Skip 243-frame PIL/FFmpeg mux workload benchmark.")
     args = ap.parse_args()

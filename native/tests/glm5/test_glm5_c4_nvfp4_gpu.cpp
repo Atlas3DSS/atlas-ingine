@@ -462,6 +462,21 @@ void test_safetensors_runner_parity_and_fp8_dsa(const SyntheticCheckpoint& sc) {
   Glm5CudaRunner runner_nvfp4(cfg, *st, r_nvfp4);
   Glm5CudaRunner runner_fp8(cfg, *st, r_fp8);
 
+  // T < 8 uses FP32-activation NVFP4/BF16 warp kernels (no BF16 TC activation rounding), isolating dequant accuracy.
+  const std::vector<std::int32_t> prompt_short = {1, 5, 9, 13};
+  const auto ls_fp32 = runner_fp32.forward_chunk_last_logits(prompt_short);
+  const auto ls_nvfp4 = runner_nvfp4.forward_chunk_last_logits(prompt_short);
+  float max_diff_short = 0.0f;
+  for (std::size_t i = 0; i < ls_fp32.size(); ++i) {
+    max_diff_short = std::max(max_diff_short, std::fabs(ls_fp32[i] - ls_nvfp4[i]));
+  }
+  check(max_diff_short < 5e-3f,
+        "Safetensors NVFP4+BF16 direct (T=4) vs FP32 dequant max_diff=" + std::to_string(max_diff_short));
+
+  runner_fp32.reset();
+  runner_nvfp4.reset();
+  runner_fp8.reset();
+
   const std::vector<std::int32_t> prompt = {1, 5, 9, 13, 17, 21, 25, 29, 3, 7, 11, 15};
   const auto l_fp32 = runner_fp32.forward_chunk_last_logits(prompt);
   const auto l_nvfp4 = runner_nvfp4.forward_chunk_last_logits(prompt);
@@ -475,7 +490,15 @@ void test_safetensors_runner_parity_and_fp8_dsa(const SyntheticCheckpoint& sc) {
     max_diff_q = std::max(max_diff_q, std::fabs(l_fp32[i] - l_nvfp4[i]));
     max_diff_fp8 = std::max(max_diff_fp8, std::fabs(l_nvfp4[i] - l_fp8[i]));
   }
-  check(max_diff_q < 2e-2f, "Safetensors NVFP4+BF16 vs FP32 dequant max_diff=" + std::to_string(max_diff_q));
+  const Glm5TcContext tc_probe(0);
+  const bool uses_tc_bf16 = tc_probe.tc_bf16_supported() && (prompt.size() >= 8);
+  // At T >= 8 on SM>=80, Glm5TcContext casts FP32 activations to 7-bit BF16 for cuBLASLt TC matmuls across all
+  // 4 layers (single-layer TC tolerance is already 2e-2f above); allow 4e-2f for 4-layer accumulated BF16 rounding.
+  const float q_tol = uses_tc_bf16 ? 4e-2f : 2e-2f;
+  check(max_diff_q < q_tol, "Safetensors NVFP4+BF16 vs FP32 dequant max_diff=" + std::to_string(max_diff_q));
+  const auto argmax_fp32 = std::max_element(l_fp32.begin(), l_fp32.end()) - l_fp32.begin();
+  const auto argmax_nvfp4 = std::max_element(l_nvfp4.begin(), l_nvfp4.end()) - l_nvfp4.begin();
+  check(argmax_fp32 == argmax_nvfp4, "Safetensors NVFP4+BF16 vs FP32 dequant greedy argmax match");
   check(max_diff_fp8 < 5e-2f, "DSA FP8_E4M3 vs BF16 max_diff=" + std::to_string(max_diff_fp8));
   check(runner_fp8.residency_report().state_device_bytes < runner_nvfp4.residency_report().state_device_bytes,
         "FP8_E4M3 DSA strictly reduces state_device_bytes vs BF16");

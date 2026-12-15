@@ -115,17 +115,30 @@ void test_file(const std::filesystem::path& dir) {
     CHECK(fp8.ne[0] == 8 && fp8.ne[1] == 2 && fp8.nb[1] == 8);
     CHECK(throws([&] { (void)f.at("model.empty").view(&dummy); }));
 
-    // raw range reads
+    // raw range reads (buffered + direct)
     const ingine::SafetensorsTensor& w = f.at("model.layers.0.w_bf16");
     std::vector<std::uint8_t> part(10);
     f.read_range(w.offset + 3, part.size(), part.data());
     CHECK(std::memcmp(part.data(), tensors[1].data.data() + 3, part.size()) == 0);
     CHECK(throws([&] { f.read_range(f.file_size() - 2, 4, part.data()); }));
 
-    // moves keep lookups working
+    f.configure_random_access(true);
+    std::fill(part.begin(), part.end(), 0);
+    f.read_range_direct(w.offset + 3, part.size(), part.data());
+    CHECK(std::memcmp(part.data(), tensors[1].data.data() + 3, part.size()) == 0);
+    f.read_range_direct(w.offset, 0, part.data()); // zero-byte no-op
+    CHECK(throws([&] { f.read_range_direct(f.file_size() - 2, 4, part.data()); }));
+    const auto dstats = f.direct_io_stats();
+    CHECK(dstats.direct_reads + dstats.bounce_reads + dstats.buffered_fallbacks == 1);
+
+    // moves keep lookups and direct I/O stats working
     SafetensorsFile moved(std::move(f));
     CHECK(moved.find("model.ids") != nullptr);
     CHECK(moved.read("model.ids").size() == 16);
+    const auto moved_dstats = moved.direct_io_stats();
+    CHECK(moved_dstats.direct_reads == dstats.direct_reads);
+    CHECK(moved_dstats.bounce_reads == dstats.bounce_reads);
+    CHECK(moved_dstats.buffered_fallbacks == dstats.buffered_fallbacks);
 }
 
 void test_model(const std::filesystem::path& dir) {

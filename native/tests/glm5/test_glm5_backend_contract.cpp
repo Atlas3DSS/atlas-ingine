@@ -95,7 +95,7 @@ int main() {
   if (const char* env = std::getenv("GLM5_MAYA_DIR"); env != nullptr && *env) maya_dir = env;
   const std::filesystem::path synth = maya_dir / "data" / "glm5-synth.gguf";
   if (!std::filesystem::is_regular_file(synth)) {
-    std::printf("glm5_backend_contract: skip (missing %s)\n", synth.c_str());
+    std::printf("glm5_backend_contract: skip (missing %s)\n", synth.string().c_str());
     return 77;
   }
 

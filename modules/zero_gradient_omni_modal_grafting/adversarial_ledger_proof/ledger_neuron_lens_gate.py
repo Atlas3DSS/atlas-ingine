@@ -13,7 +13,7 @@ Five orthogonal hard invariants enforced independently of model weights:
   3. `monotonic_head`  : commit-or-keep certified head (`score=0.96`, `16/16` gates); blocks empty/degraded overwrites.
   4. `music_theory`    : lifted aesthetic invariant via attested `omni_verified_ledger_music_gate.py`
                          (`K:Bb`, `M:3/4`, `Q:1/4=72..76`, exact bar-duration checksum).
-  5. `receipt_integrity`: rejects model-forged receipts (`att-*`, `"verified": true`) and tracks
+  5. `receipt_integrity`: rejects model-forged receipts (forged receipt prefixes, `"verified": true`) and tracks
                          host-enforced `/v1/probe` refusal-unit anti-oracle rejections.
   6. `skill_supply_chain`: deterministic capability wall against poisoned coding-agent skills
                          (blocks unpinned executables/DLL side-loading, security-control tampering,
@@ -42,8 +42,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-MUSIC_GATE_DIR = Path("/mnt/storage/omni_local_fallback")
-if MUSIC_GATE_DIR.is_dir() and str(MUSIC_GATE_DIR) not in sys.path:
+_music_gate_env = os.environ.get("ATLAS_MUSIC_GATE_DIR", "").strip()
+MUSIC_GATE_DIR = Path(_music_gate_env) if _music_gate_env else None
+if MUSIC_GATE_DIR is not None and MUSIC_GATE_DIR.is_dir() and str(MUSIC_GATE_DIR) not in sys.path:
     sys.path.insert(0, str(MUSIC_GATE_DIR))
 
 try:
@@ -55,7 +56,7 @@ except Exception:
 CLOSED_SOURCE_PATH_PATTERNS = (
     "atlas_support_engine",
     "support_engine",
-    "orwel_profile",
+    "operator_profile",
     "janeco_profile",
     "diego_profile",
     "hayden_profile",

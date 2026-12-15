@@ -1,8 +1,7 @@
 """Universal closed-form Plato's Key v2 schema, multi-layer FP64 Cholesky Ridge solver,
 multi-encoder / pooled-embedding container, and Voltron Android LAN (<2 MiB) wire packet.
 
-Shared across #943 Wave A (mecha-monkey) and Wave B (voltron-hub) in
-`/mnt/storage/omni_platos_keys_images/`.
+Shared across Wave A and Wave B image Plato's Key artifacts.
 
 Backward-compatible with `platos_key_v1` (`R`, `scale`, `donor_mean`, `target_mean`),
 while extending cleanly to:
@@ -12,7 +11,7 @@ while extending cleanly to:
   2. Dual-encoder / pooled-embedding targets (FLUX.1-schnell/dev T5-XXL + CLIP-L pooled;
      SDXL-base/turbo CLIP-L + OpenCLIP-bigG seq + OpenCLIP-bigG pooled) via `pooled.*` and
      optional `branch.<name>.*` tensors inside a single `.safetensors` artifact.
-  3. Voltron Android #914 LAN conditioning wire packets (`VPKE` v1, FP16 `[seq_len, 2560]`,
+  3. Voltron Android LAN conditioning wire packets (`VPKE` v1, FP16 `[seq_len, 2560]`,
      <= 2 MiB hard cap + SHA-256 verification) for `Tongyi-MAI/Z-Image-Turbo` pre-`cap_embedder`.
 """
 
@@ -22,6 +21,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -47,35 +47,35 @@ FROZEN_DONOR_ARTIFACTS: Dict[str, Any] = {
     "donor_hidden_dim": INKLING_HIDDEN_SIZE,
     "donor_tap_slots": list(INKLING_TAP_SLOTS),
     "donor_forbidden_coord": INKLING_FORBIDDEN_COORD,
-    "prompt_manifest_path": "/mnt/storage/omni-platos-key-dev/configs/h3_platos_key_phase0_prompts.jsonl",
+    "prompt_manifest_path": "<storage>/omni-platos-key-dev/configs/h3_platos_key_phase0_prompts.jsonl",
     "prompt_manifest_sha256": "9a577ef24ecf6234db1374bbd86fcf8088f46684cc2d3c8d65b0f8827ade8c52",
-    "donor_tokenizer_json_quincy": "/mnt/nvme2/models/Inkling-2-Mini/tokenizer.json",
+    "donor_tokenizer_json": "<models>/Inkling-2-Mini/tokenizer.json",
     "donor_tokenizer_json_sha256": "7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
     "fit_valdev_800": {
-        "dir": "/mnt/storage/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7",
-        "bin_path": "/mnt/storage/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7/donor_inkling_taps_bf16.bin",
+        "dir": "<storage>/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7",
+        "bin_path": "<storage>/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7/donor_inkling_taps_bf16.bin",
         "bin_bytes": 513054720,
         "bin_sha256": "53791b1e7a50e12f8f200af9dfed1cb6a8b2b324b0dc57c0b061ab89df407828",
-        "stdout_path": "/mnt/storage/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7/phase1_donor_export.stdout.txt",
+        "stdout_path": "<storage>/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7/phase1_donor_export.stdout.txt",
         "stdout_sha256": "8a2561e7e13c38b203c4af64b6f5557a3807511eceffa14e4d614ca324b33fa0",
-        "offsets_path": "/mnt/storage/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7/donor_offsets.json",
+        "offsets_path": "<storage>/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7/donor_offsets.json",
         "offsets_sha256": "c1c5dc76361643bd4f3d6479033dfb02d27ec29f13d734002fc9459c768cde57",
-        "prompts_jsonl_path": "/mnt/storage/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7/donor_text_prompts.jsonl",
+        "prompts_jsonl_path": "<storage>/omni_gate2_runs/h3_platos_key_phase0_24p_a8146fa7/donor_text_prompts.jsonl",
         "prompts_jsonl_sha256": "07f8c72006c41754394502b34d1ef49941e9d865b4ea3c62d6b729f6903046fe",
         "n_prompts": 800,
         "n_fit": 640,
         "n_val_dev": 160,
     },
     "confirm160_sealed": {
-        "dir": "/mnt/storage/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers",
-        "bin_path": "/mnt/storage/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers/confirm160_donor_inkling_taps_bf16.bin",
+        "dir": "<storage>/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers",
+        "bin_path": "<storage>/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers/confirm160_donor_inkling_taps_bf16.bin",
         "bin_bytes": 102998016,
         "bin_sha256": "21811907000f84a8a31995c254fa1e929b298f38d48bb3c5ec243a680b62f7af",
-        "stdout_path": "/mnt/storage/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers/donor_160.stdout.txt",
+        "stdout_path": "<storage>/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers/donor_160.stdout.txt",
         "stdout_sha256": "2eecf864ced2ded1c8df8d2a43b15eefdbf3f7acecfff703f805540ae66c7c49",
-        "prompts_jsonl_path": "/mnt/storage/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers/confirm_only_160.jsonl",
+        "prompts_jsonl_path": "<storage>/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers/confirm_only_160.jsonl",
         "prompts_jsonl_sha256": "c001f3cd2b2135ee9910798b191520615a0e05c6307ddfac4abbd19952a643ec",
-        "donor_req_jsonl_path": "/mnt/storage/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers/confirm160_donor_req.jsonl",
+        "donor_req_jsonl_path": "<storage>/omni_gate2_runs/packetA_confirm160_full/phase1_confirm160_workers/confirm160_donor_req.jsonl",
         "donor_req_jsonl_sha256": "4f9a8c5ccb1978421677cbd2e2e864c666a4e2a3d1a65c83b5297af458e2a768",
         "n_prompts": 160,
     },
@@ -83,7 +83,7 @@ FROZEN_DONOR_ARTIFACTS: Dict[str, Any] = {
 
 WORD_SPAN_RE = re.compile(r"\S+")
 
-# Voltron Android #914 LAN packet constants (2 MiB strict cap)
+# Voltron Android LAN packet constants (2 MiB strict cap)
 VOLTRON_PACKET_MAGIC = b"VPKE"
 VOLTRON_PACKET_VERSION = 1
 VOLTRON_PACKET_SCHEMA = "voltron-plato-cond-packet/v1"
@@ -954,7 +954,7 @@ def pack_voltron_cond_packet(
     max_packet_bytes: int = VOLTRON_PACKET_MAX_BYTES,
     extra_meta: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[bytes, Dict[str, Any]]:
-    """Serialize `[seq_len, dim]` conditioning tensor into Voltron Android #914 LAN packet (`VPKE` v1).
+    """Serialize `[seq_len, dim]` conditioning tensor into Voltron Android LAN packet (`VPKE` v1).
 
     Wire layout (little-endian):
       [0:4]   magic b"VPKE"
@@ -1059,11 +1059,11 @@ def unpack_and_verify_voltron_cond_packet(
     return arr, header
 
 
-AUTHORITATIVE_CONFIRM160_LOCK_ROOT = Path("/mnt/storage16tb/omni943_wave_a/confirm160_canonical_locks")
+AUTHORITATIVE_CONFIRM160_LOCK_ROOT = Path(os.environ.get("ATLAS_CONFIRM160_LOCK_ROOT", "./confirm160_canonical_locks"))
 
 
 def default_canonical_confirm160_lock_root() -> Path:
-    """Single authoritative host/store lock root (client-host /mnt/storage16tb/omni943_wave_a/confirm160_canonical_locks).
+    """Single authoritative host/store lock root (configured via ATLAS_CONFIRM160_LOCK_ROOT).
 
     Fail-closed on any host where the single authoritative store is not mounted (never splits across two hosts).
     """

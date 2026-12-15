@@ -11,6 +11,7 @@
 #include "core/ops.h"
 #include "core/safetensors.h"
 #include "ingine/batch_spec_plan.h"
+#include "ingine/cow_context_tree.h"
 #include "ingine/platos_key.h"
 #include "kernels/batch/batch.h"
 #include "kernels/dense/dense.h"
@@ -29,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -395,6 +397,50 @@ struct BatchStatePool {
     CUDA_CHECK(cudaMemcpyAsync(dev_row + cur, sp.data() + cur, committed.size() * sizeof(std::int32_t),
                                cudaMemcpyHostToDevice, stream));
     return true;
+  }
+
+  // Zero-copy Copy-on-Write parent page attachment for CowContextNode::cow_fork:
+  // retains committed parent pages via PagedKvPagePool::cow_retain_parent_pages (0 B parent KV copied)
+  // and writes only the int32 page-table indices for child slot `s`.
+  bool attach_cow_parent_pages(int s, std::span<const int> committed, cudaStream_t stream) {
+    if (committed.empty()) return true;
+    auto& sp = slot_pages[s];
+    const int cur = int(sp.size());
+    if (cur + int(committed.size()) > max_pages_per_slot) return false;
+    sp.reserve(std::size_t(cur) + committed.size());
+    pages.cow_retain_parent_pages(committed);
+    for (int p : committed) sp.push_back(p);
+    std::int32_t* dev_row = static_cast<std::int32_t*>(page_table.p) + std::size_t(s) * max_pages_per_slot;
+    CUDA_CHECK(cudaMemcpyAsync(dev_row + cur, sp.data() + cur, committed.size() * sizeof(std::int32_t),
+                               cudaMemcpyHostToDevice, stream));
+    // Synchronize before returning so subsequent sp.push_back() cannot reallocate the pageable source buffer.
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return true;
+  }
+
+  // Copies only the fixed-size per-slot sliding-window ring and 4-tap conv recurrent buffers
+  // from `src_slot` to `dst_slot` (never touches full-attention KV pages).
+  void copy_slot_recurrent_state_for_cow(int dst_slot, int src_slot, cudaStream_t stream) {
+    CUDA_CHECK(cudaMemcpyAsync(slot_k_ring_host[std::size_t(dst_slot)], slot_k_ring_host[std::size_t(src_slot)],
+                               ring_slot_stride * sizeof(ActT), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(slot_v_ring_host[std::size_t(dst_slot)], slot_v_ring_host[std::size_t(src_slot)],
+                               ring_slot_stride * sizeof(ActT), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::int64_t*>(ring_pos.p) + std::size_t(dst_slot) * ring_pos_slot_stride,
+                               static_cast<const std::int64_t*>(ring_pos.p) +
+                                   std::size_t(src_slot) * ring_pos_slot_stride,
+                               ring_pos_slot_stride * sizeof(std::int64_t), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(conv_k.p) + std::size_t(dst_slot) * conv_kv_slot_stride,
+                               static_cast<const float*>(conv_k.p) + std::size_t(src_slot) * conv_kv_slot_stride,
+                               conv_kv_slot_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(conv_v.p) + std::size_t(dst_slot) * conv_kv_slot_stride,
+                               static_cast<const float*>(conv_v.p) + std::size_t(src_slot) * conv_kv_slot_stride,
+                               conv_kv_slot_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(conv_attn.p) + std::size_t(dst_slot) * conv_h_slot_stride,
+                               static_cast<const float*>(conv_attn.p) + std::size_t(src_slot) * conv_h_slot_stride,
+                               conv_h_slot_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(conv_mlp.p) + std::size_t(dst_slot) * conv_h_slot_stride,
+                               static_cast<const float*>(conv_mlp.p) + std::size_t(src_slot) * conv_h_slot_stride,
+                               conv_h_slot_stride * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
 
   int additional_pages_needed(int s, int total_tokens) const {
@@ -1357,8 +1403,17 @@ class BatchGenerator final : public Generator {
 
   int max_model_len() const override { return options_.max_ctx; }
   bool supports_images() const override { return vision_ != nullptr; }
+  bool supports_kv_rollback() const override { return false; }
+  bool supports_ngram_draft() const override { return drafter_ != nullptr; }
+  bool handles_loop_guard_internally() const override { return false; }
   int max_batch_size() const override { return options_.max_batch; }
+  NgramDraftPolicy ngram_draft_policy() const override { return options_.ngram_draft.policy; }
   bool supports_batched_spec() const override { return drafter_ != nullptr; }
+  MtpCutoffStats mtp_cutoff_stats() const override {
+    return MtpCutoffStats{drafter_ != nullptr, options_.mtp_max_concurrency,
+                          mtp_spec_steps_.load(std::memory_order_relaxed),
+                          mtp_cutoff_bypass_steps_.load(std::memory_order_relaxed)};
+  }
   std::string backend_name() const override { return backend_name_; }
   std::string device_arch() const override { return device_arch_; }
   std::optional<std::string> content_sha256() const override { return content_sha256_; }
@@ -1689,9 +1744,14 @@ class BatchGenerator final : public Generator {
     meta.max_pos = worst_tokens;
     meta.remaining_emissions = std::max(0, eff_max - 1);
     meta.logit_masker = sampling.logit_masker;
+    meta.want_logprobs = sampling.logprobs && static_cast<bool>(sampling.on_logprob);
+    meta.top_logprobs = sampling.top_logprobs;
+    meta.on_logprob = sampling.on_logprob;
+    meta.banned_vec.assign(sampling.banned_tokens.begin(), sampling.banned_tokens.end());
 
     auto* sampled = static_cast<std::int32_t*>(sampled_dev_.p);
-    const float* first_logits = apply_slot_mask(static_cast<const float*>(prefill_logits_.p), meta.logit_masker);
+    bool mask_applied = false;
+    const float* first_logits = apply_slot_mask(static_cast<const float*>(prefill_logits_.p), meta.logit_masker, &mask_applied);
     head::sample(first_logits, 1, UNPADDED_VOCAB, UNPADDED_VOCAB, meta.params, meta.rng, sampled, stream_);
     CUDA_CHECK(cudaMemcpyAsync(sampled_host_.data(), sampled, sizeof(std::int32_t), cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -1705,6 +1765,9 @@ class BatchGenerator final : public Generator {
       first_token = meta.forced[0];
       meta.forced_idx = 1;
     }
+    if (meta.want_logprobs && meta.on_logprob) {
+      emit_slot_logprob(static_cast<const float*>(prefill_logits_.p), first_token, meta, mask_applied);
+    }
     if (meta.logit_masker) meta.logit_masker->advance(first_token);
 
     // Stream is synchronized: publish end-of-prefill checkpoint BEFORE any decode/speculation occurs!
@@ -1712,9 +1775,12 @@ class BatchGenerator final : public Generator {
       evictions += snapshot_and_publish(s, identity, prompt, root_boundary == n);
     }
 
-    if (drafter_) {
+    if (drafter_ && !sampling.disable_ngram_draft) {
       drafter_->set_slot_seed(s, splitmix64(meta.rng.seed ^ splitmix64(meta.rng.counter++)));
       drafter_->note_tokens_slot(s, std::span<const std::int32_t>(&first_token, 1));
+      meta.draft_synced = true;
+    } else {
+      meta.draft_synced = false;
     }
 
     stats.prompt_tokens = n;
@@ -1737,6 +1803,12 @@ class BatchGenerator final : public Generator {
     if (int(out_tokens.size()) < B) throw std::invalid_argument("step_slots: out_tokens too small");
 
     std::lock_guard<std::mutex> lock(mutex_);
+    step_slots_locked(inputs, out_tokens, /*sync_drafter=*/true);
+  }
+
+  void step_slots_locked(std::span<const BatchSlotStep> inputs, std::span<std::int32_t> out_tokens,
+                         bool sync_drafter) {
+    const int B = int(inputs.size());
     // Pass 1 (read-only): validate every slot, token id, and KV page capacity before mutating any state.
     std::vector<bool> seen(static_cast<std::size_t>(options_.max_batch), false);
     int total_add_pages = 0;
@@ -1773,8 +1845,17 @@ class BatchGenerator final : public Generator {
     int B_cap = B;
     std::vector<int> old_pos(static_cast<std::size_t>(B), 0);
     for (int i = 0; i < B; ++i) old_pos[std::size_t(i)] = pool_.slot_pos_host[inputs[i].slot];
-    if (drafter_) {
-      // Keep drafter taps & position synchronized even when legacy 1-token step_slots() is called!
+    bool do_sync_drafter = sync_drafter && (drafter_ != nullptr);
+    if (do_sync_drafter) {
+      for (int i = 0; i < B; ++i) {
+        if (!slot_meta_[inputs[i].slot].draft_synced) {
+          do_sync_drafter = false;
+          break;
+        }
+      }
+    }
+    if (do_sync_drafter) {
+      // Keep drafter taps & position synchronized when every slot is draft-synced and caller requests sync.
       std::vector<std::int64_t> toks(static_cast<std::size_t>(B), 0);
       std::vector<std::int32_t> sids(static_cast<std::size_t>(B), -1), wlims(static_cast<std::size_t>(B), 1);
       for (int i = 0; i < B; ++i) {
@@ -1790,6 +1871,7 @@ class BatchGenerator final : public Generator {
       decoder_->rollback_verify(B_cap, 1, drafter_->accept_scratch().commit, stream_);
     } else {
       logits = decoder_->run_step(inputs, stream_);
+      for (int i = 0; i < B; ++i) slot_meta_[inputs[i].slot].draft_synced = false;
     }
     last_step_batch_ = B;
     for (int i = 0; i < B; ++i) pool_.slot_pos_host[inputs[i].slot] += 1;
@@ -1817,7 +1899,7 @@ class BatchGenerator final : public Generator {
       }
     }
 
-    if (drafter_) {
+    if (do_sync_drafter) {
       std::vector<kd::BatchSlotCommitMeta> cmetas(static_cast<std::size_t>(B));
       for (int i = 0; i < B; ++i) {
         cmetas[std::size_t(i)] = {inputs[i].slot, old_pos[std::size_t(i)], 1, 0};
@@ -1838,10 +1920,20 @@ class BatchGenerator final : public Generator {
       SlotMeta& meta = slot_meta_[inputs[i].slot];
       std::int32_t tok = host_out[i];
       if (meta.forced_idx < meta.forced.size()) tok = meta.forced[meta.forced_idx++];
+      if (meta.want_logprobs && meta.on_logprob && logits) {
+        bool mask_applied = false;
+        if (meta.logit_masker && meta.logit_masker->is_active()) {
+          const std::size_t words = (std::size_t(UNPADDED_VOCAB) + 31u) / 32u;
+          if (mask_host_.size() < words) mask_host_.resize(words);
+          std::fill(mask_host_.begin(), mask_host_.begin() + std::ptrdiff_t(words), 0u);
+          mask_applied = meta.logit_masker->fill_mask(mask_host_.data(), words);
+        }
+        emit_slot_logprob(logits + std::size_t(i) * UNPADDED_VOCAB, tok, meta, mask_applied);
+      }
       if (meta.logit_masker) meta.logit_masker->advance(tok);
       if (meta.remaining_emissions > 0) --meta.remaining_emissions;
       out_tokens[i] = tok;
-      if (drafter_) drafter_->note_tokens_slot(inputs[i].slot, std::span<const std::int32_t>(&tok, 1));
+      if (do_sync_drafter) drafter_->note_tokens_slot(inputs[i].slot, std::span<const std::int32_t>(&tok, 1));
       if (trace_cfg.on_step) {
         auto& tr = traces[std::size_t(i)];
         tr.slot = inputs[i].slot;
@@ -1884,6 +1976,33 @@ class BatchGenerator final : public Generator {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+    const bool cutoff_allows = should_use_mtp_for_concurrency(B, options_.mtp_max_concurrency);
+    bool any_synced = false;
+    bool any_logprobs = false;
+    if (cutoff_allows) {
+      for (int b = 0; b < B; ++b) {
+        const int s = inputs[b].slot;
+        if (s >= 0 && s < options_.max_batch && pool_.slot_in_use[s]) {
+          if (slot_meta_[s].draft_synced) any_synced = true;
+          if (slot_meta_[s].want_logprobs) any_logprobs = true;
+        }
+      }
+    }
+    if (!cutoff_allows || !any_synced || any_logprobs) {
+      // Zero-overhead plain CUDA-graph 1-token decode: skips drafter forward pass, tap capture, and verify rollback.
+      std::vector<std::int32_t> toks(static_cast<std::size_t>(B), 0);
+      step_slots_locked(inputs, toks, /*sync_drafter=*/false);
+      for (int b = 0; b < B; ++b) {
+        out[b] = BatchSlotResult{};
+        out[b].tokens[0] = toks[std::size_t(b)];
+        out[b].count = 1;
+        out[b].spec_rounds = 0;
+        out[b].spec_accepted = 0;
+      }
+      if (!cutoff_allows) mtp_cutoff_bypass_steps_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+
     const BatchSpecTraceConfig trace_cfg = snapshot_spec_trace_cfg();
 
     // 1. Validate slots, token ids, and guarantee mandatory 1-token progress page for EVERY active slot first.
@@ -1905,13 +2024,19 @@ class BatchGenerator final : public Generator {
         throw std::runtime_error("step_slots_multi: paged KV pool exhausted");
     }
 
-    // 2. Run batched drafter across all B active slots simultaneously.
+    // 2. Run batched drafter across all synced slots simultaneously (unsynced survivors pass slot=-1 no-op).
+    mtp_spec_steps_.fetch_add(1, std::memory_order_relaxed);
     std::vector<BatchDrafter::DraftRequest> dreqs(static_cast<std::size_t>(B));
+    std::vector<bool> slot_synced(static_cast<std::size_t>(B), false);
     std::vector<BatchSpecSlotTrace> traces;
     if (trace_cfg.on_step) traces.resize(static_cast<std::size_t>(B));
     for (int b = 0; b < B; ++b) {
       const int s = inputs[b].slot;
-      dreqs[std::size_t(b)] = {s, inputs[b].token, slot_meta_[s].params.temperature};
+      const bool synced = slot_meta_[s].draft_synced;
+      slot_synced[std::size_t(b)] = synced;
+      dreqs[std::size_t(b)] =
+          synced ? BatchDrafter::DraftRequest{s, inputs[b].token, slot_meta_[s].params.temperature}
+                 : BatchDrafter::DraftRequest{-1, 0, 0.0f};
       if (trace_cfg.on_step) {
         auto& tr = traces[std::size_t(b)];
         tr.slot = s;
@@ -1922,7 +2047,7 @@ class BatchGenerator final : public Generator {
         tr.top_p = slot_meta_[s].params.top_p;
         for (int bi = 0; bi < slot_meta_[s].params.banned.count; ++bi)
           tr.banned.push_back(slot_meta_[s].params.banned.ids[bi]);
-        tr.has_draft = true;
+        tr.has_draft = synced;
         tr.draft_seed = drafter_->slot_seed(s);
         tr.draft_draws = drafter_->slot_draws(s);
         tr.slot_extra_ids = drafter_->slot_extra_ids(s);
@@ -1974,8 +2099,8 @@ class BatchGenerator final : public Generator {
       const SlotMeta& meta = slot_meta_[s];
 
       int lead = 0;
-      if (meta.logit_masker != nullptr) {
-        lead = 0;  // Constrained decoding (#830 JSON/JSON-Schema FSM): 1-token-at-a-time masked sampling.
+      if (!slot_synced[std::size_t(b)] || meta.logit_masker != nullptr) {
+        lead = 0;  // Unsynced survivor from cutoff bypass or constrained decoding (#830): 1-token exact decode.
       } else if (meta.forced_idx < meta.forced.size() && options_.spec_threshold <= 0.f) {
         lead = kd::GAMMA;
       } else {
@@ -2175,7 +2300,10 @@ class BatchGenerator final : public Generator {
     // 8. Commit exact accepted tap rows (including W=1 single-row commits!) into BatchDrafter.
     std::vector<kd::BatchSlotCommitMeta> cmetas(static_cast<std::size_t>(B));
     for (int b = 0; b < B; ++b) {
-      cmetas[std::size_t(b)] = {slot_ids[std::size_t(b)], old_pos[std::size_t(b)], h_commit[std::size_t(b)], 0};
+      cmetas[std::size_t(b)] = slot_synced[std::size_t(b)]
+                                   ? kd::BatchSlotCommitMeta{slot_ids[std::size_t(b)], old_pos[std::size_t(b)],
+                                                             h_commit[std::size_t(b)], 0}
+                                   : kd::BatchSlotCommitMeta{-1, 0, 0, 0};
     }
     drafter_->commit_batch(cmetas, vout.taps, W_batch);
 
@@ -2229,7 +2357,9 @@ class BatchGenerator final : public Generator {
       if (meta.logit_masker) {
         for (int k = 0; k < res.count; ++k) meta.logit_masker->advance(res.tokens[k]);
       }
-      drafter_->note_tokens_slot(s, std::span<const std::int32_t>(res.tokens, std::size_t(res.count)));
+      if (slot_synced[std::size_t(b)]) {
+        drafter_->note_tokens_slot(s, std::span<const std::int32_t>(res.tokens, std::size_t(res.count)));
+      }
     }
     if (trace_cfg.on_step) trace_cfg.on_step(traces);
   }
@@ -2237,9 +2367,237 @@ class BatchGenerator final : public Generator {
   void release_slot(int slot) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
-    if (slot >= 0 && slot < int(slot_meta_.size())) slot_meta_[slot].logit_masker.reset();
+    if (slot >= 0 && slot < int(slot_meta_.size())) {
+      slot_meta_[slot].logit_masker.reset();
+      slot_meta_[slot].draft_synced = false;
+    }
     pool_.free_slot(slot);
     if (drafter_ && slot >= 0 && slot < options_.max_batch) drafter_->reset_slot(slot);
+  }
+
+  bool supports_cow_fork() const override { return true; }
+
+  CowForkSlotResult cow_fork_slot(int parent_slot, int fork_at_tokens = -1) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (parent_slot < 0 || parent_slot >= options_.max_batch || !pool_.slot_in_use[parent_slot]) {
+      throw std::invalid_argument("BatchGenerator::cow_fork_slot: parent_slot is not active");
+    }
+    if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
+    const int parent_pos = pool_.slot_pos_host[parent_slot];
+    const int target_tokens = (fork_at_tokens < 0) ? parent_pos : fork_at_tokens;
+    // Fail closed if caller requests historical fork_at_tokens < parent_pos while sliding-window/conv
+    // recurrent state is active (live frontier fork_at_tokens == parent_pos is exact).
+    require_recurrent_state_sound_for_cow(target_tokens, parent_pos,
+                                          /*has_active_recurrent_state=*/(NUM_SLIDING_VISITS > 0 || CONV_K > 1),
+                                          /*has_recurrent_checkpoint=*/false,
+                                          "BatchGenerator::cow_fork_slot");
+    const int aligned_pages = target_tokens / bk::kPageSize;
+    const int tail_tokens = target_tokens % bk::kPageSize;
+    const auto& p_pages = pool_.slot_pages[parent_slot];
+    if (aligned_pages > int(p_pages.size())) {
+      throw std::logic_error("BatchGenerator::cow_fork_slot: parent slot_pages shorter than aligned_pages");
+    }
+    if (aligned_pages + (tail_tokens > 0 ? 1 : 0) > pool_.max_pages_per_slot) {
+      throw std::out_of_range("BatchGenerator::cow_fork_slot: forked pages exceed max_pages_per_slot");
+    }
+
+    if (pool_.free_slot_count() <= 0) {
+      throw std::runtime_error("BatchGenerator::cow_fork_slot: no free batch slot available");
+    }
+    if (pool_.pages.empty_block_count() == 0) {
+      (void)prefix_cache_.ensure_empty_ring_block(pool_.pages, 0);
+    }
+    if (pool_.pages.empty_block_count() == 0) {
+      throw std::runtime_error("BatchGenerator::cow_fork_slot: no free sliding-ring block available");
+    }
+    if (tail_tokens > 0 && pool_.pages.free_count() < 1) {
+      (void)prefix_cache_.ensure_free_pages(pool_.pages, 1, 0);
+    }
+    if (tail_tokens > 0 && pool_.pages.free_count() < 1) {
+      throw std::runtime_error("BatchGenerator::cow_fork_slot: no free KV page for partial tail");
+    }
+
+    // Freeze all full parent pages [0, aligned_pages) as committed immutable before sharing.
+    std::vector<int> shared_pages;
+    shared_pages.reserve(std::size_t(aligned_pages));
+    for (int i = 0; i < aligned_pages; ++i) {
+      const int p = p_pages[std::size_t(i)];
+      if (!pool_.pages.is_committed(p)) pool_.pages.commit_active_page(p);
+      shared_pages.push_back(p);
+    }
+
+    const int child_slot = pool_.alloc_slot(stream_);
+    if (child_slot < 0) {
+      throw std::runtime_error("BatchGenerator::cow_fork_slot: alloc_slot failed");
+    }
+    bool committed = false;
+    struct ChildGuard {
+      BatchStatePool& pool;
+      cudaStream_t stream;
+      int slot;
+      bool& committed;
+      ~ChildGuard() {
+        if (!committed && slot >= 0) {
+          if (stream) cudaStreamSynchronize(stream);
+          pool.free_slot(slot);
+        }
+      }
+    } guard{pool_, stream_, child_slot, committed};
+
+    const std::uint64_t copied_before = pool_.pages.cow_accounting().cow_parent_bytes_copied_on_fork;
+    if (!pool_.attach_cow_parent_pages(child_slot, shared_pages, stream_)) {
+      throw std::runtime_error("BatchGenerator::cow_fork_slot: attach_cow_parent_pages failed");
+    }
+    const std::uint64_t copied_after = pool_.pages.cow_accounting().cow_parent_bytes_copied_on_fork;
+
+    // Preserve PagedKvPagePool Invariant #1: partial tail page (<64 rows) is ALWAYS private to child_slot.
+    if (tail_tokens > 0) {
+      const int dst_tail = pool_.pages.cow_alloc_private_page();
+      if (dst_tail < 0) throw std::runtime_error("BatchGenerator::cow_fork_slot: tail page allocation failed");
+      pool_.slot_pages[child_slot].push_back(dst_tail);
+      const std::int32_t dst_tail_i32 = dst_tail;
+      std::int32_t* dev_row = static_cast<std::int32_t*>(pool_.page_table.p) +
+                              std::size_t(child_slot) * pool_.max_pages_per_slot;
+      CUDA_CHECK(cudaMemcpyAsync(dev_row + aligned_pages, &dst_tail_i32, sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream_));
+      // Synchronize before stack local `dst_tail_i32` leaves scope.
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+      if (aligned_pages < int(p_pages.size())) {
+        const int src_tail = p_pages[std::size_t(aligned_pages)];
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(pool_.k_full_pool.p) +
+                                       std::size_t(dst_tail) * pool_.page_one_side_bytes,
+                                   static_cast<const char*>(pool_.k_full_pool.p) +
+                                       std::size_t(src_tail) * pool_.page_one_side_bytes,
+                                   pool_.page_one_side_bytes, cudaMemcpyDeviceToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(pool_.v_full_pool.p) +
+                                       std::size_t(dst_tail) * pool_.page_one_side_bytes,
+                                   static_cast<const char*>(pool_.v_full_pool.p) +
+                                       std::size_t(src_tail) * pool_.page_one_side_bytes,
+                                   pool_.page_one_side_bytes, cudaMemcpyDeviceToDevice, stream_));
+      }
+    }
+
+    pool_.copy_slot_recurrent_state_for_cow(child_slot, parent_slot, stream_);
+    pool_.set_slot_pos(child_slot, target_tokens, stream_);
+
+    slot_meta_[child_slot] = slot_meta_[parent_slot];
+    slot_meta_[child_slot].rng.seed ^= (0x9e3779b97f4a7c15ull * static_cast<std::uint64_t>(child_slot + 1));
+    slot_meta_[child_slot].draft_synced = false;
+    if (drafter_) drafter_->reset_slot(child_slot);
+    committed = true;
+
+    CowForkSlotResult res;
+    res.child_slot = child_slot;
+    res.shared_committed_pages = aligned_pages;
+    res.parent_kv_bytes_copied = copied_after - copied_before;  // strictly 0 B over committed parent pages
+    res.forked_tokens = target_tokens;
+    return res;
+  }
+
+  CowSnapBackSlotResult cow_snap_back_slot(int slot, int t_entry, std::int32_t banned_reentry_token = -1) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (slot < 0 || slot >= options_.max_batch || !pool_.slot_in_use[slot]) {
+      throw std::invalid_argument("BatchGenerator::cow_snap_back_slot: slot is not active");
+    }
+    if (stream_) CUDA_CHECK(cudaStreamSynchronize(stream_));
+    const int cur_pos = pool_.slot_pos_host[slot];
+    auto& sp = pool_.slot_pages[slot];
+
+    // Phase 1 (atomic): verify recurrent-state soundness (fail closed when t_entry < cur_pos on active
+    // sliding-window/conv models without a saved recurrent checkpoint) and pre-allocate any mid-page
+    // private tail page BEFORE mutating `slot_pages`, releasing dropped pages, or writing device `page_table`.
+    const CowSnapBackPlan plan = prepare_atomic_slot_snap_back(
+        pool_.pages, sp, cur_pos, t_entry, bk::kPageSize,
+        /*has_active_recurrent_state=*/(NUM_SLIDING_VISITS > 0 || CONV_K > 1),
+        /*has_recurrent_checkpoint=*/false,
+        [&]() { (void)prefix_cache_.ensure_free_pages(pool_.pages, 1, 0); });
+
+    bool committed = false;
+    struct TailPageGuard {
+      PagedKvPagePool& pages;
+      cudaStream_t stream;
+      int page_idx;
+      bool& committed;
+      ~TailPageGuard() {
+        if (!committed && page_idx >= 0) {
+          if (stream) cudaStreamSynchronize(stream);
+          pages.release_active_page(page_idx);
+        }
+      }
+    } tail_guard{pool_.pages, stream_, plan.new_private_tail, committed};
+
+    std::int32_t* dev_row =
+        static_cast<std::int32_t*>(pool_.page_table.p) + std::size_t(slot) * pool_.max_pages_per_slot;
+
+    // Populate the newly allocated private tail page BEFORE modifying device `page_table`.
+    if (plan.needs_tail_priv) {
+      CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(pool_.k_full_pool.p) +
+                                     std::size_t(plan.new_private_tail) * pool_.page_one_side_bytes,
+                                 static_cast<const char*>(pool_.k_full_pool.p) +
+                                     std::size_t(plan.old_committed_tail) * pool_.page_one_side_bytes,
+                                 pool_.page_one_side_bytes, cudaMemcpyDeviceToDevice, stream_));
+      CUDA_CHECK(cudaMemcpyAsync(static_cast<char*>(pool_.v_full_pool.p) +
+                                     std::size_t(plan.new_private_tail) * pool_.page_one_side_bytes,
+                                 static_cast<const char*>(pool_.v_full_pool.p) +
+                                     std::size_t(plan.old_committed_tail) * pool_.page_one_side_bytes,
+                                 pool_.page_one_side_bytes, cudaMemcpyDeviceToDevice, stream_));
+    }
+
+    // Apply all page-table updates (optional private tail + dropped -1 entries) in one single
+    // contiguous host-to-device copy and synchronize before the pageable `patch` vector leaves scope.
+    if (plan.needs_tail_priv || !plan.dropped_pages.empty()) {
+      const int start_idx = plan.needs_tail_priv ? (plan.keep_pages - 1) : plan.keep_pages;
+      std::vector<std::int32_t> patch;
+      patch.reserve((plan.needs_tail_priv ? 1u : 0u) + plan.dropped_pages.size());
+      if (plan.needs_tail_priv) patch.push_back(plan.new_private_tail);
+      patch.insert(patch.end(), plan.dropped_pages.size(), -1);
+      CUDA_CHECK(cudaMemcpyAsync(dev_row + start_idx, patch.data(), patch.size() * sizeof(std::int32_t),
+                                 cudaMemcpyHostToDevice, stream_));
+      CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    // Phase 2 (no-throw commit): update host slot_pages and release dropped / old committed pages.
+    const int reclaimed = commit_atomic_slot_snap_back(pool_.pages, sp, plan);
+    committed = true;
+
+    pool_.set_slot_pos(slot, t_entry, stream_);
+    slot_meta_[slot].draft_synced = false;
+    if (drafter_) drafter_->reset_slot(slot);
+    if (banned_reentry_token >= 0) {
+      auto& banned = slot_meta_[slot].params.banned;
+      bool present = false;
+      for (int i = 0; i < banned.count; ++i) {
+        if (banned.ids[i] == banned_reentry_token) {
+          present = true;
+          break;
+        }
+      }
+      if (!present && banned.count < head::BannedTokens::kMax) {
+        banned.ids[banned.count++] = banned_reentry_token;
+      }
+    }
+
+    CowSnapBackSlotResult res;
+    res.slot = slot;
+    res.t_entry = t_entry;
+    res.pages_reclaimed = reclaimed;
+    res.parent_kv_bytes_copied = 0;
+    res.banned_token = banned_reentry_token;
+    return res;
+  }
+
+  CowForkGeneratorStats cow_fork_stats() const override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto& acct = pool_.pages.cow_accounting();
+    CowForkGeneratorStats out;
+    out.supported = true;
+    out.cow_forks_total = acct.cow_forks_total;
+    out.parent_pages_shared = acct.cow_parent_pages_shared;
+    out.parent_kv_bytes_copied_on_fork = acct.cow_parent_bytes_copied_on_fork;
+    out.private_pages_allocated = acct.cow_private_pages_allocated;
+    out.snapbacks_total = acct.cow_snapbacks_total;
+    out.pages_reclaimed_total = acct.cow_pages_reclaimed_on_snapback + acct.cow_pages_reclaimed_on_prune;
+    return out;
   }
 
   GenerateStats generate(std::span<const std::int32_t> prompt, int max_new_tokens, const Sampling& sampling,
@@ -2287,9 +2645,31 @@ class BatchGenerator final : public Generator {
     int max_pos = 0;
     std::shared_ptr<TokenMasker> logit_masker;
     int remaining_emissions = 0;
+    bool draft_synced = false;
+    bool want_logprobs = false;
+    int top_logprobs = 0;
+    std::function<void(TokenLogprob)> on_logprob;
+    std::vector<std::int32_t> banned_vec;
   };
 
-  const float* apply_slot_mask(const float* row_logits, const std::shared_ptr<TokenMasker>& masker) {
+  void emit_slot_logprob(const float* dev_logits, std::int32_t chosen, const SlotMeta& meta, bool mask_applied) {
+    if (!meta.want_logprobs || !meta.on_logprob) return;
+    if (logprob_host_.size() < static_cast<std::size_t>(UNPADDED_VOCAB)) {
+      logprob_host_.resize(static_cast<std::size_t>(UNPADDED_VOCAB));
+    }
+    CUDA_CHECK(cudaMemcpy(logprob_host_.data(), dev_logits,
+                          static_cast<std::size_t>(UNPADDED_VOCAB) * sizeof(float), cudaMemcpyDeviceToHost));
+    const std::size_t words = (std::size_t(UNPADDED_VOCAB) + 31u) / 32u;
+    const std::span<const std::uint32_t> mask_span =
+        mask_applied ? std::span<const std::uint32_t>(mask_host_.data(), words) : std::span<const std::uint32_t>{};
+    meta.on_logprob(compute_token_logprob(
+        std::span<const float>(logprob_host_.data(), static_cast<std::size_t>(UNPADDED_VOCAB)), chosen,
+        meta.top_logprobs, meta.banned_vec, mask_span));
+  }
+
+  const float* apply_slot_mask(const float* row_logits, const std::shared_ptr<TokenMasker>& masker,
+                               bool* applied_out = nullptr) {
+    if (applied_out) *applied_out = false;
     if (!masker || !masker->is_active()) return row_logits;
     const std::size_t words = (std::size_t(UNPADDED_VOCAB) + 31u) / 32u;
     if (mask_host_.size() < words) mask_host_.resize(words);
@@ -2305,6 +2685,7 @@ class BatchGenerator final : public Generator {
                                cudaMemcpyHostToDevice, stream_));
     head::apply_bitmask(row_logits, static_cast<const std::uint32_t*>(mask_dev_.p), UNPADDED_VOCAB,
                         static_cast<float*>(masked_logits_.p), stream_);
+    if (applied_out) *applied_out = true;
     return static_cast<const float*>(masked_logits_.p);
   }
 
@@ -2510,6 +2891,7 @@ class BatchGenerator final : public Generator {
   }
 
   void init() {
+    if (options_.mtp_max_concurrency < 0) throw std::invalid_argument("--mtp-max-concurrency must be >= 0");
     prefill_chunk_ = std::min(options_.prefill_chunk, options_.max_ctx);
     if (prefill_chunk_ < 1) throw std::invalid_argument("prefill_chunk must be positive");
 
@@ -2778,10 +3160,13 @@ class BatchGenerator final : public Generator {
   DeviceBuffer chunk_tokens_, prefill_logits_, prefill_taps_, sampled_dev_;
   DeviceBuffer masked_logits_, mask_dev_;
   std::vector<std::uint32_t> mask_host_;
+  std::vector<float> logprob_host_;
   PinnedHostBuffer sampled_host_;
   std::vector<SlotMeta> slot_meta_;
   bool last_prefill_logits_valid_ = false;
   int last_step_batch_ = 0;
+  std::atomic<std::uint64_t> mtp_spec_steps_{0};
+  std::atomic<std::uint64_t> mtp_cutoff_bypass_steps_{0};
   mutable std::mutex mutex_;
 };
 

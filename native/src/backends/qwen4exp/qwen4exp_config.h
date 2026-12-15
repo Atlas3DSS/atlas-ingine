@@ -86,6 +86,13 @@ struct Qwen4ExpConfig {
   int ssm_group_count = 16;         // num_k_heads
   int ssm_time_step_rank = 48;      // num_v_heads
   int ssm_inner_size = 6144;        // num_v_heads * head_v_dim
+  // false => legacy GGUF/ggml_repeat_4d head mapping (kh = vh % num_k_heads).
+  // true  => native HF Qwen4MoeTextGatedDeltaNet repeat_interleave (kh = vh / (num_v_heads / num_k_heads)).
+  bool gdn_repeat_interleave = false;
+  // false => legacy fixed-width QSA selection (top_k + cr - 1).
+  // true  => native Qwen4 select_compression_indices(..., include_tail=True): pure top-(budget/cr) complete blocks +
+  //          only the 0..(cr-1) trailing incomplete tokens outside budget.
+  bool qsa_exact_tail_only = false;
 
   // MoE + sigmoid-gated shared expert.
   int expert_count = 0;             // 512
@@ -157,6 +164,10 @@ struct Qwen4ExpConfig {
 
   // Canonical fingerprint string bound into BackendStateIdentity::family_state_fingerprint.
   [[nodiscard]] std::string canonical_fingerprint() const;
+
+  // Canonical validated profile for Qwen/Qwen4-35B-A3B-FP8 (H=2048, L=40 [30 GDN + 10 QSA], E=256, top_k=8,
+  // 16Q/2KV, 32V, inter=512, hc_count=4, hc_lowrank=256, ple_head_dim=128, max_pos=1048576).
+  [[nodiscard]] static Qwen4ExpConfig qwen4_35b_a3b_profile();
 
   void finalize_and_validate();
 };

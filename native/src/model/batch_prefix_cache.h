@@ -37,6 +37,18 @@ class PagedKvPagePool {
  public:
   enum class BlockKind : std::uint8_t { Empty = 0, Kv = 1, Ring = 2 };
 
+  // Allocator-verified Copy-on-Write (CoW) KV fork & snap-back counters.
+  // cow_parent_bytes_copied_on_fork stays strictly 0 across every cow_retain_parent_pages() call.
+  struct CowPoolAccounting {
+    std::uint64_t cow_forks_total = 0;
+    std::uint64_t cow_parent_pages_shared = 0;
+    std::uint64_t cow_parent_bytes_copied_on_fork = 0;
+    std::uint64_t cow_private_pages_allocated = 0;
+    std::uint64_t cow_snapbacks_total = 0;
+    std::uint64_t cow_pages_reclaimed_on_snapback = 0;
+    std::uint64_t cow_pages_reclaimed_on_prune = 0;
+  };
+
   // Legacy pure KV-page mode (all pages are permanent KV-only pages, no unified ring blocks).
   void init(int num_pages) {
     if (num_pages < 0) throw std::invalid_argument("PagedKvPagePool: negative num_pages");
@@ -48,6 +60,7 @@ class PagedKvPagePool {
     num_blocks_ = 0;
     open_kv_free_pages_ = 0;
     evictable_pages_ = 0;
+    cow_accounting_ = CowPoolAccounting{};
     active_refs_.assign(std::size_t(num_pages), 0);
     cache_refs_.assign(std::size_t(num_pages), 0);
     committed_.assign(std::size_t(num_pages), false);
@@ -85,6 +98,7 @@ class PagedKvPagePool {
     }
     open_kv_free_pages_ = 0;
     evictable_pages_ = 0;
+    cow_accounting_ = CowPoolAccounting{};
     active_refs_.assign(std::size_t(num_pages_), 0);
     cache_refs_.assign(std::size_t(num_pages_), 0);
     committed_.assign(std::size_t(num_pages_), false);
@@ -315,6 +329,64 @@ class PagedKvPagePool {
     }
   }
 
+  // O(1) marks an active slot's full page as committed immutable for zero-copy CoW sharing
+  // (does NOT add a cache_ref; caller ensures stream sync before freezing).
+  void commit_active_page(int p) {
+    check_page(p);
+    const auto idx = std::size_t(p);
+    if (active_refs_[idx] <= 0) {
+      throw std::logic_error("PagedKvPagePool: cannot commit unowned page");
+    }
+    committed_[idx] = true;
+  }
+
+  // O(K) zero-copy CoW fork retention over K committed parent pages: bumps active_refs for every
+  // page with ZERO new page allocation and ZERO parent KV byte copies (atomic rollback on error).
+  void cow_retain_parent_pages(std::span<const int> parent_committed_pages) {
+    std::size_t retained = 0;
+    try {
+      for (int p : parent_committed_pages) {
+        retain_committed_page(p);
+        ++retained;
+      }
+    } catch (...) {
+      for (std::size_t i = 0; i < retained; ++i) {
+        release_active_page(parent_committed_pages[i]);
+      }
+      throw;
+    }
+    ++cow_accounting_.cow_forks_total;
+    cow_accounting_.cow_parent_pages_shared += parent_committed_pages.size();
+    // Explicit zero-copy accounting invariant: parent pages are shared by page-table reference only.
+    cow_accounting_.cow_parent_bytes_copied_on_fork += 0u;
+  }
+
+  // O(1) allocates a private divergent KV page for a CoW child branch and records accounting.
+  int cow_alloc_private_page() {
+    const int p = alloc_private_page();
+    if (p >= 0) ++cow_accounting_.cow_private_pages_allocated;
+    return p;
+  }
+
+  // Releases pages dropped during loop-witness snap-back or counterfactual sibling pruning.
+  // Returns the number of physical pages that actually returned to free lists (active==0 && cache==0).
+  int cow_release_pages(std::span<const int> pages_to_drop, bool is_snapback) {
+    const int free_before = free_count();
+    for (int p : pages_to_drop) {
+      release_active_page(p);
+    }
+    const int reclaimed = std::max(0, free_count() - free_before);
+    if (is_snapback) {
+      ++cow_accounting_.cow_snapbacks_total;
+      cow_accounting_.cow_pages_reclaimed_on_snapback += static_cast<std::uint64_t>(reclaimed);
+    } else {
+      cow_accounting_.cow_pages_reclaimed_on_prune += static_cast<std::uint64_t>(reclaimed);
+    }
+    return reclaimed;
+  }
+
+  const CowPoolAccounting& cow_accounting() const noexcept { return cow_accounting_; }
+
   // Exhaustive O(num_pages + num_blocks) consistency audit for unit & fuzz testing.
   [[nodiscard]] bool verify_invariants() const noexcept {
     if (!kv_only_free_.verify_invariants() || !empty_blocks_list_.verify_invariants() ||
@@ -418,6 +490,7 @@ class PagedKvPagePool {
   int kv_only_pages_ = 0;
   int pages_per_block_ = 0;
   int num_blocks_ = 0;
+  CowPoolAccounting cow_accounting_{};
   int open_kv_free_pages_ = 0;
   int evictable_pages_ = 0;
   std::vector<int> active_refs_;

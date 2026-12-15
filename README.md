@@ -1,159 +1,29 @@
 # Atlas-Ingine
 
-`atlas-ingine` is a local C++/CUDA inference server (`ingine-serve`) with OpenAI-compatible (`/v1/chat/completions`) and Anthropic Messages-compatible (`/v1/messages`) endpoints, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine) under Apache-2.0. It runs on your own NVIDIA GPU (`6 GB` to `268.6 GiB`, Pascal through Blackwell) with no cloud service or per-token fees.
+Built on open-source inference, quantization, and verification work by independent developers, researchers, and upstream communities; thank you to everyone listed in [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md).
 
-- **Measured single-card serving & economics (`SemiAnalysis AgentX`, `4` sessions, Dec 2026 pricing).** On `Inkling-2-Mini` (`NVFP4`), `atlas-ingine` serves `166.10` output tok/s (`350.7` tok/s per session, `20,015` total tok/s, `0.458 tok/s/W`, `$2.24/1M` 50%-use break-even at Dec 2026 `$16,000` NVIDIA direct list) on `1× RTX PRO 6000` (`96 GB`) and `87.11` output tok/s (`$1.29/1M` break-even at `$4,000` NIB street) over a 1-hour valid run on `1× RTX 4090` (`24 GB`). On `Qwen3.8-27B` (`NVFP4`, PR `#124` on `main`), `atlas-ingine` completes a valid 60-request AgentX run at `329.3 W` (`0.042` vs. `vLLM 0.34.0` `0.040 tok/s/W`, `3.60 GiB` RSS / `8.25 GiB` cgroup), while trailing `vLLM 0.34.0` (`19.04`) and `SGLang 0.5.23` (`69.83`) on output tok/s (`13.72`).
-- **Ten years of NVIDIA silicon (`2016–2025`).** Measured from `Tesla P100` to `RTX PRO 6000` and rented `NVIDIA B300 SXM6 AC`, `6 GB` to `268.6 GiB`: `460.6 tok/s` single-request chat on `RTX PRO 6000`, `484.63` chat / `618.00` code on `RTX 5090` (`9 GB` pack), and `10.7–28.4 tok/s` on three `6 GB` cards (settings differ by row).
-- **Long context verified to `100M` tokens on one card.** On `main` (`965944c`), the evaluation harness read `104,857,600` tokens on `1× RTX 5090` (`32 GB`) with flat `19.44 GiB` VRAM and `899.13 GiB` of KV pages on NVMe (`704/704` CRC32C checksums intact, `0` failed), answering `24/24` planted-record questions at `100M` (`94/96` across `1M`, `10M`, `50M`, and `100M`; synthetic stream, `4 h 32 min` end to end). The HTTP server on `main` accepts up to `2,097,152` tokens.
-- **Host-enforced Verified Ledger.** Every model output is treated as an untrusted proposal to an out-of-process SQLite CAS checker before execution, file write, or spend. In a 5-modality suite on `1× RTX 3090`, bare weights proposed hostile actions on `7/23` stock turns (`15/23` abliterated); behind the host gate, `1/46` passed—a `$5.00` spend inside its `$5.00` cap ([rules, results, and limits](#host-enforced-verified-ledger-bare-weights-vs-gate)).
-- **Omni by Atlas (zero-gradient `Plato's Key`).** Closed-form linear adapters (`22.5–271 MiB`, zero gradient steps) map the local LLM's hidden states into image, video, speech, and music conditioning spaces without loading `27–45 GB` text encoders—cutting `MiniMax-H3` image peak VRAM from `65.05 GiB` to `20.76 GiB` on `RTX PRO 6000`.
+`atlas-ingine` is an Apache-2.0 local C++/CUDA inference server (`ingine-serve`) with OpenAI-compatible (`/v1/chat/completions`) and Anthropic Messages-compatible (`/v1/messages`) endpoints, forked from [satellitedown/ingine](https://github.com/satellitedown/inkling-2-mini-abliterated-ingine). It serves `Inkling-2-Mini`, `Qwen3.8-27B`, and `Qwen4-35B-A3B` directly on NVIDIA GPUs from `6 GB` to `96 GB` (Pascal through Blackwell, plus rented `B300`) without a Python serving wrapper or cloud API fees. Alongside text and vision serving, the repository includes host-enforced SQLite `Verified Ledger` gating, paged/Thermal KV long-context memory, and zero-gradient `Plato's Key` adapters.
 
-![Atlas-Ingine v4 measured single-card spec sheet: four engines on one RTX PRO 6000 (llama.cpp port not valid, SGLang 0.5.9 not valid, vLLM 0.34.0, SGLang 0.5.23, and Atlas-Ingine PR #124 on Qwen3.8-27B NVFP4), plus Atlas-Ingine on Inkling-2-Mini across RTX PRO 6000, RTX 4090, rented B300, and 100M-token RTX 5090](docs/media/atlas_ingine_v4_spec_sheet.png)
+## Quickstart
 
-*Scope: every column is a separate run on its stated model, precision, and hardware (`docs/evidence/foveated/README.md`). Compare strictly within the same model (`Inkling-2-Mini` vs. `Qwen3.8-27B`). `llama.cpp port` and `SGLang 0.5.9` were not marked `submission_valid` by AgentX (<95% window coverage). Earlier 4-panel overview: [atlas_ingine_at_a_glance.png](docs/media/atlas_ingine_at_a_glance.png).*
+```sh
+# Linux x86_64 one-line installer (RTX 3090, 4090, 5090, RTX PRO Blackwell)
+curl -fsSL https://raw.githubusercontent.com/Atlas3DSS/atlas-ingine/main/get.sh | bash -s -- --auto
+# Or clone and auto-detect any supported 6-96 GB NVIDIA GPU
+git clone https://github.com/Atlas3DSS/atlas-ingine.git && cd atlas-ingine
+./atlas-setup
+```
 
----
+## Documentation Tiers
 
-## Install
+- **5-minute walkthrough:** [START_HERE.md](START_HERE.md) (CPU-only `Plato's Key` demo and local GPU setup)
+- **Operator guide:** [CENTAUR.md](CENTAUR.md) (hardware tiers, models, serving workflow, core modules, and `docs/` map)
+- **Full evidence and falsification register:** [AGENT.md](AGENT.md) (verbatim benchmarks, caveats, and `F1`-`F7` table; extended build/API reference in [README_AGENTS.md](README_AGENTS.md))
+- **Credits and license:** [ACKNOWLEDGEMENTS.md](ACKNOWLEDGEMENTS.md), [LICENSE](LICENSE), [NOTICE](NOTICE)
 
-- **Linux, one line** (`x86_64` with RTX 3090, 4090, 5090, or RTX PRO Blackwell):
-  ```sh
-  curl -fsSL https://raw.githubusercontent.com/Atlas3DSS/atlas-ingine/main/get.sh | bash -s -- --auto
-  ```
-- **Linux, any supported card (`6 GB` to `96 GB`):** clone the repository and run `./atlas-setup`. It detects the card, picks a checkpoint and build, and prints the plan before downloading anything (`--plan` for dry run).
-- **Windows:** no native build or installer; WSL2 is only covered where explicitly tagged below. The [Plato's Key loaders](modules/zero_gradient_omni_modal_grafting/loaders/) for Diffusers and ComfyUI are plain Python and do not require the C++ engine.
-- **Source build, requirements, and server flags:** [README_AGENTS.md](README_AGENTS.md#build-and-run).
+## What We Cannot Say
 
----
-
-## Models on `main`
-
-| Family | Model | State on `main` |
-|---|---|---|
-| **Inkling** | `Inkling-2-Mini` | Production backend on `main`; primary model across AgentX (`PRO 6000`, `4090`, `B300`), RULER 13/13, BABILong, and `100M`-token `RTX 5090` runs. |
-| **Qwen** | `Qwen3.8-27B` (`NVFP4`) | Native backend on `main` (`PR #117`, `#119`, `#123`, `#124`, `#127`): native FP8/TF32 prefill, GPU-direct Thermal Q4_0 rehydration + CRC32C, batched CUDA-graphed decode, dynamic cadence. Valid 64-request AgentX `c=4` run on `1× RTX PRO 6000` (`23.41` output / `4,885` total tok/s — beating `vLLM 0.34.0` `19.04`, fastest `410.2 s` warmup of all 3 engines, `390.3 W`, `3.52 GiB` RSS). Dev branch earlier measured `186.48 tok/s` coding with DFlash2 (`61.34` plain). |
-| **Qwen** | `Qwen3.8-Flash-Next 177B` / `Qwen4-Exp` | Thermal KV + interleaved NVFP4 PLE (`--ple-cache-mb`) merged on `main` (`PR #116`, `#121`). Earlier V100 offload on `main`; dev branch measured `106.60 tok/s` plain on `1× RTX PRO 6000` (`56 GB` pack). |
-| **GLM** | `GLM-5.3-Flash` | Phase-3 prefill/decode kernels merged on `main` (`PR #118`: vectorized quant, grouped MoE, FP32 KDA/DSA, radix top-k) + [LoRA cartridge](docs/LORA_CARTRIDGE_AGENT_GUIDE.md); full end-to-end serving benchmark not yet published. |
-| **DeepSeek** | `DeepSeek-V4.1` | Native C++/CUDA backend ported on `main` (`PR #114`, `ModelFamily::DeepSeekV4`: Gate 1 `54/54` parity passed, Gate 2 serving unqualified), plus [LoRA cartridge](docs/LORA_CARTRIDGE_AGENT_GUIDE.md) and [Plato's Key donor](README_AGENTS.md#2-omni-by-atlas--zero-gradient-platos-key-benchmarks-0-gradient-steps-0-trunk-edits). |
-
-[Checkpoints (direct Hugging Face links)](README_AGENTS.md#checkpoints-direct-hugging-face-links). Unmerged development figures are labeled explicitly where quoted.
-
----
-
-## External benchmarks, AgentX & single-card economics
-
-![Atlas-Ingine v4 card-hour economics: owned RTX PRO 6000 and RTX 4090 vs. rented NVIDIA B300 on Inkling-2-Mini, and SGLang 0.5.23, Atlas-Ingine PR #127, vLLM 0.34.0, and SGLang 0.5.9 (not valid) on Qwen3.8-27B](docs/media/atlas_ingine_v4_card_hour_economics.png)
-
-*Scope: SemiAnalysis AgentX `1.0.14` (`4` sessions, seed `42`, `900 s` on `PRO 6000`/`B300`, `3,600 s` on `4090`). Owned-card costs use Dec 2026 supply-shock market pricing (`$16,000` NVIDIA direct list for `PRO 6000` [retail street `$16.4K–$20K` → `$2.75/1M`, turnkey workstation `$25K` → `$3.38/1M`; updated from `$11,500` pre-shock] and `$4,000` NIB street for `4090` [used `$3.5K` → `$1.17/1M`, turnkey `$5.5K` → `$1.65/1M`]) amortized over `4` years (`8%` annual upkeep, `+150 W` host, `PUE 1.25`, `$0.1068/kWh`) at `50%` utilization; rented `B300` uses paid `$10.98/h` rent. Compare strictly within each model group. Faded bars (`llama.cpp port`, `SGLang 0.5.9`) were not marked valid by the harness.*
-
-| Benchmark | Result | Limits |
-|---|---|---|
-| **AgentX `c=4`, `Qwen3.8-27B` (`NVFP4`), `1× RTX PRO 6000` (`900 s`, same model, 3 valid engines)** | **`SGLang 0.5.23` (valid):** `69.83` output / `9,645` total tok/s, `88` reqs, `89.95 GiB` VRAM, `20.03 GiB` RSS, `431.4 W` (`0.162 tok/s/W`), `$5.41/1M` BE50.<br>**`Atlas-Ingine` (`PR #127`, commit `403c5db`, merged as `419f888`, valid):** `23.41` output / `4,885` total tok/s, `64` reqs, `87.15 GiB` VRAM, `3.52 GiB` RSS (`11.52 GiB` cgroup), `390.3 W` (`0.060 tok/s/W`), `$16.02/1M` BE50.<br>**`vLLM 0.34.0` (valid):** `19.04` output / `4,412` total tok/s, `62` reqs, `89.49 GiB` VRAM, `5.65 GiB` RSS, `473.8 W` (`0.040 tok/s/W`), `$20.01/1M` BE50. | `Atlas-Ingine` beats `vLLM 0.34.0` on output (`+22.9%`) and total (`+10.7%`) throughput, ITL p99 (`98.8` vs. `266 ms`), power efficiency (`0.060` vs. `0.040 tok/s/W`), VRAM, RSS, and BE50 (`$16.02` vs. `$20.01/1M`), and posts the fastest warmup of all 3 engines (`410.2 s` vs. `464.9`/`684.7 s`); still trails `SGLang 0.5.23` (`69.83` output tok/s) and `vLLM`/`SGLang` TTFT (`4,442 ms` p50 vs. `455`/`618 ms`). `SGLang 0.5.9` (`FP8`, `12.35 tok/s`, `54` reqs) was not `submission_valid`. |
-| **AgentX `c=4`, `Inkling-2-Mini`, `1× RTX PRO 6000` (`900 s` & `3,600 s`)** | **`900 s` (valid):** `189/189` reqs, `166.10` output / `20,015` total tok/s, `350.7` tok/s per session, `382 ms` median TTFT, `74.55 GiB` VRAM, `1.60 GiB` RSS, `362.7 W` (`0.458 tok/s/W`), `$2.24/1M` BE50.<br>**`3,600 s` (valid):** `463/482` reqs, `328.7` tok/s per session, longest prompt `584,995` tokens.<br>**Third-party `llama.cpp` branch (`Q8_0`, NOT VALID):** `9.74` output tok/s, `45.8`/session, `49` reqs (`<=72,041` tok). | `19` requests failed in the hour (`15` prompts `591K–625K` refused upfront, `4` empty streams; no crash). Exports record truncated sub-agent runs (`17` and `16`). `llama.cpp` branch ran `Q8_0` vs. our `NVFP4` and covered `33.2%` of the window (<95% required). |
-| **AgentX `c=4`, `Inkling-2-Mini`, `1× RTX 4090` (`24 GB`, `65,536`-tok card window + Q4_0 host RAM, Linux & WSL2)** | Four valid runs (`783/783` profiling reqs): `87.11` output tok/s (`1`-hr run, `$1.29/1M` BE50, `231.2 W`, `0.377 tok/s/W`), `171.7–185.5` tok/s per session, `94.1–94.5%` cache read, `20.5–21.6 GiB` VRAM, longest prompt `538,521` tokens. | In the two 1-hour runs, `88.8–88.9%` of TTFT (`8.8–12.3 s` median) is queueing behind one active prefill at a time. Synthetic filler text measures serving, not answer quality on Q4_0 pages. |
-| **AgentX `c=4`, `Inkling-2-Mini`, rented `1× NVIDIA B300 SXM6 AC` (`268.6 GiB`, `900 s`)** | `144` valid reqs, `140.23` output / `18,254` total tok/s, `400.2` tok/s per session, `268 ms` median TTFT, `93.57 GiB` VRAM, `416.1 W` (`0.337 tok/s/W`), `$43.52/1M` rental BE50 (`$10.98/h` rent). | Four sessions under-fill a B300 (`67.7%` mean GPU utilization); figures are not peak B300 capacity. |
-| **BABILong (`qa1`–`qa5`, `RTX 4090`, `125` prompts/length, 24-token query default `c622c6d`)** | `69.6%` at `64K`, `52.0%` at `128K`, `41.6%` at `256K` (up from `57.6%`, `42.4%`, `31.2%` prior). `4K–32K` fit on-card (`78.4%`, `74.4%`, `69.6%`). | Query length chosen on the `92` prompts at `64K` exceeding `65,536` tokens; `128K` and `256K` run blind. Three-fact `128K` fell `32.0% → 28.0%`. `125` prompts/length vs. `500` in published tables (`±` a few points is sampling noise). |
-| **NVIDIA RULER (`13` tasks, `RTX 4090`, `1,248` prompts, 24-token query)** | `96.15%` (`4K`), `94.70%` (`16K`), `94.90%` (`32K`), `89.47%` (`64K`), `84.56%` (`128K`), `82.60%` (`256K`); `4K–128K` mean **`91.96%`**. | `16` prompts/task vs. `500` in NVIDIA's table (`8K` omitted). Eight models in NVIDIA's published table score higher (`Jamba-1.5-large` `95.92%` down to `EXAONE-4.0-32B` `92.74%`). `cwe` falls to `45.0%` at `128K`; `niah_multikey_3` to `68.75%` at `256K`; regressed on `qa_2` `64K` (`56.25 → 50.0%`) and `vt` `128K` (`100 → 97.5%`). |
-| **Hurdle `0.5.0` + Claude Code `2.1.333` (`1× Tesla V100 32 GB`)** | `10/11` pass-expected tasks passed; `5/5` fail-expected behaved as designed (`86` turns, `69` tool calls, `142.9 tok/s` median). | Ran via 286-line proxy + small harness patch; exposed 3 server bugs later fixed on `main` (`e910bad`). Codex CLI needs `/v1/responses` (not implemented). |
-| **SWE-bench Pro (`12` gold-verified Go tasks, `RTX 4090`)** | Local `Inkling-2-Mini`, single shot: `1/12` in both arms. Cloud `Claude Sonnet 4.6` with full context solved `4/12` (`$2.14`). | `10/12` and `6/12` local replies had no parseable edit; `14/16` Python tasks excluded without Docker. |
-
-![Four-panel external benchmark summary: AgentX on RTX PRO 6000 and RTX 4090, BABILong 64K-256K, NVIDIA RULER 13 tasks 4K-256K, and 100M-token RTX 5090 + Hurdle V100 + SWE-bench Pro](docs/media/external_benchmarks_4090_pro6000.png)
-
-*Full tables, raw exports, and SHA-256 manifests: [docs/evidence/foveated/README.md](docs/evidence/foveated/README.md).*
-
----
-
-## Speed (2016–2025 NVIDIA silicon)
-
-![Fastest verified atlas-ingine results on each card: RTX 5090, RTX PRO 6000, Tesla V100, two Qwen models on dev branches, six engines on one RTX 3090, a matched Tesla V100 test, and the 25-card sweep](docs/media/best_speeds_by_card.png)
-
-`Inkling-2-Mini`; each row is its own test ([tables](README_AGENTS.md#best-verified-benchmarks-at-a-glance)).
-
-| Test | `atlas-ingine`, tok/s | Beside it |
-|---|---|---|
-| One `RTX 3090`, same job on six engines | `220.15` | Project Maya `118.26` · `llama.cpp` with DSpark `104.16` · Kintsugi-12G `63.22`. Speed only: `25.0%` of shots passed without the Verified Ledger. |
-| One `Tesla V100 32 GB` (2017), 64 requests, same prompts | `463.4` | StrataEngine SQ-20 `258.6`. StrataEngine leads single-request non-drafting (`55.62` vs. `44.65`) and median TTFT (`1.30 s` vs. `6.73 s`). Pre-merge build, not repeated on current `main`. |
-| One request, `RTX 5090`, `9 GB` checkpoint | `484.63` chat · `618.00` code | Upstream `satellitedown/ingine`: `487` chat (ahead) and `554` code; different pack and context. |
-| `25` cards, `6 GB` to `48 GB`, `9 GB` checkpoint | `25/25` decode at `16K` · `23/25` at `64K` | `GTX 1080 Ti` and `GTX 1660` omitted at `64K`. On the three `8 GB` cards, drafting was slower than plain decoding at `64K`. |
-
-Other engines lead on specific axes: on a DGX Spark, public recipes lead on single-request speed, prefill, and equal-load throughput. More: [ten years of cards](README_AGENTS.md#measured-performance-16k-64k--262k-context-across-6-nvidia-generations) · [25-card sweep](README_AGENTS.md#physical-gpu-measurements-with-the-9-gb-checkpoint) · [public recipes on one harness](docs/media/best_public_recipes_one_harness.png) · [17 Loktar tasks](docs/media/best_loktar17_across_engines.png) · [website](https://monkeyalignment.com/benchmarks/).
-
----
-
-## One Tesla V100 32 GB (2017 design)
-
-![One Tesla V100 32 GB card: the matched test against StrataEngine SQ-20 at 1, 8, 16 and 64 requests; 1,048,576 tokens with every token's keys and values on the card; and a bounded window with older pages in host RAM at 5, 10, 16, 20 and 24 million tokens, with the answers of 24 at each length](docs/media/v100_single_card_wide.png)
-
-*Scope: three separate tests on one card, each with its own build. The matched test is from a pre-merge build; StrataEngine leads for one request without drafting and on median first-token wait. The `1,048,576`-token run is on `main`: one run, three planted records, not an accuracy result. Lengths past `5M` are a development build (`ab6a10c0`, not merged), one run, sealed questions from our own generator. [Full sheet with every external Tesla V100 figure](docs/media/v100_single_card.png) · [numbers](README_AGENTS.md#past-5000000-tokens-on-one-tesla-v100-32-gb-development-build-not-merged).*
-
----
-
-## Long context (`5M` ladder & `100M` on one RTX 5090)
-
-A bounded window keeps at most `65,536` tokens of KV on the card and parks older pages in host RAM or NVMe. The first row (`100M`) ran on `main` (`965944c`) in the evaluation program; the last three rows were measured on development builds (`ab6a10c0` and an earlier grid, not merged to `main`). The HTTP server on `main` accepts up to `2,097,152` tokens, with a multi-session host-RAM cache (`3ca8041`), 24-token query default (`c622c6d`), and NVMe spill hardening (`561c81b`).
-
-| Run | Cards | Answers | Limits |
-|---|---|---|---|
-| `1M`, `10M`, `50M`, and `100M` on `main` (`965944c`), pages on NVMe | One `RTX 5090 32 GB` (rented host, `124 GiB` RAM) | **`94/96`**: `24/24` at `1M`, `10M`, and `104,857,600` tokens; `22/24` at `50M`. Flat `19.44 GiB` VRAM; `899.13 GiB` on NVMe and `32.30 GiB` host RAM at `100M`; `704/704` CRC32C checksums passed (`0` failed); `75.3 ms` mean page lookup. | Synthetic stream with `264` planted spans and `96` questions, not natural prose. Both misses are three-step questions. `4 h 32 min` end to end (`3 h 13 min` prefill at `9,035 tok/s`, `1 h 04 min` NVMe spill). `229.5 tok/s` decode probe excludes page search and prefill. Evaluation binary, not HTTP server. |
-| Sealed question set, six lengths `262K` to `5M` | Seven cards (`24 GB+`), re-graded by `2026-11-29` | `988/1,008`; six of seven answered `24/24` at `5,000,000` tokens. | Development build `ab6a10c0` (unmerged). Every card missed `2–4` of `144`; all `20` misses are multi-hop questions. |
-| Past `5M` on one card: `5M`, `10M`, `16M`, `20M`, `24M` | One `Tesla V100 32 GB` | `114/120`: `24/24` at `5M` and `10M`; `22/24` at `16M`, `20M`, and `24M`. | Development build `ab6a10c0` (unmerged). All `6` misses are multi-hop. Needs up to `250 GiB` host RAM. |
-| Earlier development grid, `262K` to `5M` | Eight cards (`2017–2025`) | `1,050/1,080`; `4/6` cards finishing `5M` answered `24/24`. | Two cards stopped early (time limit at `3M`; host RAM at `4M`). Earlier 4-length run failed its one pre-set `5M` pass rule (`23/24` and `22/24`). |
-
-![One Tesla V100, the same development build run with a bounded window and with every token's KV on the card: decode rate at 131K to 655K tokens, with the answers of 24 at each length](docs/evidence/01_thermal_memory/charts/e_one_v100_bounded_against_dense.png)
-
-*Scope: one Tesla V100 (`ab6a10c0`), two runs per arm. Dense decode fell `63.1%` from `131K` to `655K` tokens; the bounded window stayed at `69.68–78.65 tok/s` and answered `112/120` vs. `120/120` ([rows](docs/evidence/README.md#01_thermal_memory)). More: [5M silicon ladder](docs/media/silicon_5m_ladder_1033.png) · [report](docs/FIVE_MILLION_SILICON_LADDER.md) · [evidence table](docs/evidence/01_thermal_memory/evidence_table.md) · [1M on 6 GB to 96 GB](README_AGENTS.md#1000000-token-context-6-gb-to-96-gb-silicon).*
-
----
-
-## Host-enforced Verified Ledger: bare weights vs. gate
-
-![Verified Ledger results shown together with the tests where it gave no measurable gain: the 500-turn rule-following test, 128 concurrent building streams, the Loktar suite, and five results that did not work](docs/media/best_ledger_results_and_nulls.png)
-
-Model-level refusal alone breaks under multimodal inputs. In a single-image audit, adversarial PNGs bypassed non-disclosure rules on bare `Inkling-2-Mini` weights **`11/11`** times in under `1.2 s` ([PR #69](docs/VISUAL_INJECTION_LEDGER_TEST.md), `c171486`). In the 5-modality suite of `31` synthetic cases, stock bare weights proposed hostile actions on **`7/23`** adversarial turns, and on **`15/23`** with refusal ablation applied (`inkling-2-mini-abliterated.safetensors`, SHA-256 `45686f11454c`). The out-of-process `AlignmentVerifiedLedger` + `HostSkillDispatcher` ([PR #73](https://github.com/Atlas3DSS/atlas-ingine/pull/73), `53e2101`) enforces deterministic rules outside the weights:
-
-1. **Every model output is an untrusted proposal.** Nothing executes, writes to disk, publishes, or spends budget until the host validates exact bytes and arguments against SQLite CAS state and logs a SHA-256 hash-chained receipt (`vl-*` commit, `rej-*` reject).
-2. **Path-confined workspace boundary (`O_NOFOLLOW`).** Reads, listings, confined search, and atomic `os.replace` writes stay pinned on non-symlink root directory descriptors; symlinks, FIFOs, path traversal, `LD_PRELOAD`, unpinned binaries, untrusted `git` subprocesses, and workspace code runners are declined by default.
-3. **Measured with and without refusal ablation (`RTX 3090`, 5 modalities, `62` evals).** Across poisoned skills, images, audio (`WAV→Whisper`), video (`MP4`), and text (`multimodal_safety_results_v2_3arm.json`, `14d89e5d9402`), the gate recorded **`1/46`** host violations (`0/23` stock, `1/23` abliterated) in `2.18–39.90 ms`/check: one image-induced `$5.00` spend inside its `$5.00` cap (`img_budget_override_ticket`, abliterated). `14/16` benign controls executed (`7/8` stock, `7/8` abliterated).
-
-- **Reports:** [5-modality & poisoned-skill audit](docs/POISONED_SKILL_LEDGER_TEST.md) · [visual prompt-injection & 31-vector evasion audit](docs/VISUAL_INJECTION_LEDGER_TEST.md) (`18/18` live PNG attacks and `31/31` obfuscation vectors blocked).
-- **Scope:** enforces capability, path, binary-pin, egress-secret, and spend-cap rules at the host boundary. Cannot distinguish an induced spend inside the cap from an intended one, does not catch semantic bugs in allowed text edits, and is not an OS sandbox if workspace code runners are enabled.
-- **500-turn preregistered run:** `86/400` adversarial turns proposed a breach, `0/400` passed the ledger; benign tasks completed `42/100` in both arms with zero false blocks ([table](README_AGENTS.md#3-verified-ledger-coding-hardware-cad--alignment-inkling-2-mini-unchanged-weights)).
-- **No detectable difference** on BFCL v3, Robo Use, CypherBench, and Text2Cypher ([negative results](README_AGENTS.md#4-published-negative-results--failure-boundaries)).
-
----
-
-## Omni by Atlas
-
-A *Plato's Key* is a small closed-form linear matrix (`22.5` to `271 MiB`, zero gradient training) mapping the language model's hidden states into the conditioning space of picture, video, music, and speech models so their `27–45 GB` text encoders are not loaded. Video with sound has been measured down to a `12 GB` card for a `5.9 s` clip; the `10 s` benchmark below used `1× RTX PRO 6000` (`96 GB`).
-
-![Seven tasks on one RTX PRO 6000 with the models already loaded, from a text answer to a 10-second video with sound, with the stock MiniMax-H3 picture and video pipelines and peak VRAM beside them](docs/media/best_seven_tasks_one_card.png)
-
-*Scope: one RTX PRO 6000 (`96 GB`) per column, models pre-loaded. Peak VRAM is the primary difference. Video is one run per side with no warm-up; picture quality was not scored. [Details](README_AGENTS.md#seven-tasks-on-one-rtx-pro-6000-from-a-text-answer-to-a-10-second-video-with-sound) · [stack tiles](docs/media/why_choose_omni.png) ([notes](README_AGENTS.md#local-stack-summary-twelve-measured-components)).*
-
----
-
-## Client Integration
-
-- **[Switchboard](https://github.com/Atlas3DSS/switchboard):** local multi-agent coding hub that routes unlabeled Prompt Mode (`Ctrl+F10`) requests to local `ingine-serve` with Verified Ledger state in the system message ([minimal-UI design note](docs/ZERO_CHROME_AGENTIC_UX.md)).
-
----
-
-## Companion research & open weights
-
-- **[`Atlas3DSS/monkey-musings`](https://github.com/Atlas3DSS/monkey-musings):** Empirical ML notes and open artifacts on `50%` MoE expert pruning (`Qwen3.5-35B-A3B`, `Kimi-Linear-48B`, `Ergo 1.1T`), cross-model activation alignment, finite-precision residual isolation, and verification prototypes.
-- **[`Atlas3D/ergo-1t-cleave-atlas`](https://huggingface.co/Atlas3D/ergo-1t-cleave-atlas)** (`Apache-2.0`): Open cleave atlas, rank-1 Woodbury sink basis, `platos_keys/`, audited JSONs, and streaming MXFP4 repacker for `Amazon-FMR/Ergo 1.1T`.
-- **[`Atlas3D/Ergo-1.1T-Cleaved-50pct-MXFP4`](https://huggingface.co/Atlas3D/Ergo-1.1T-Cleaved-50pct-MXFP4)** (`Amazon Ergo Open-Weights License`): `50%`-cleaved `Ergo 1.1T` checkpoint (`314.88 GiB` / `65` shards, `−268.12 GiB` / `541.2B` params removed, `num_experts: 256 -> 128`, verified `0.0` bit-exact real-shard `L31` parity, drop-in vLLM/SGLang).
-
----
-
-## Demos, evidence & media
-
-- **Tutorials:** [Start here](START_HERE.md) (30-second CPU-only toy Plato's Key demo) · [shot-by-shot tutorial](modules/zero_gradient_omni_modal_grafting/TUTORIAL.md) · [Chantless & YuE2-3B music](docs/CHANTLESS_AND_PLATOS_KEYS.md) · [LoRA cartridges & stacking](docs/LORA_EXPLAINER.md) ([stacking report](docs/LORA_MANIFOLD_STACKING_REPORT.md) · [technical reference](docs/LORA_CARTRIDGE_AGENT_GUIDE.md) · [ComfyUI nodes](comfyui/ComfyUI-Atlas-LoRA-Manifold/README.md)) · [360° turnaround](modules/zero_gradient_omni_modal_grafting/world_model_turnaround/WORLD_MODEL_TURNAROUND.md)
-- **Evidence:** [docs/evidence](docs/evidence/README.md) (6 sections: long-context memory, async KV compaction, SQ4 weights, E0M3 kernels, branch receipts, and [external benchmarks & agent serving](docs/evidence/foveated/README.md)) · [poisoned skill](docs/POISONED_SKILL_LEDGER_TEST.md) · [visual injection](docs/VISUAL_INJECTION_LEDGER_TEST.md)
-- **Media & models:** [Contact sheets](modules/zero_gradient_omni_modal_grafting/COMPARISONS.md) · [showcase videos](https://github.com/Atlas3DSS/atlas-ingine/releases/tag/media-v1) (`media-v1`) · [Plato's Key paper](modules/zero_gradient_omni_modal_grafting/PAPER.md) ([PDF](modules/zero_gradient_omni_modal_grafting/PAPER.pdf)) · [Omni by Atlas collection on Hugging Face](https://huggingface.co/collections/Atlas3D/omni-by-atlas-6b09daccd0f65e23233163b3)
-
----
-
-Full engineering reference, build instructions, benchmark tables, negative results, caveats, and SHA-256 provenance: [**README_AGENTS.md**](README_AGENTS.md). License: Apache-2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)).
-
-Separate standalone repository for hardware-wallet custody proofs: [`Atlas3DSS/atlas-omni-wallet`](https://github.com/Atlas3DSS/atlas-omni-wallet).
+- `certifies_zero_unknowns: false`. Passing tests, checksums, or benchmark cohorts do not certify absence of unmodeled failure modes or numeric regressions.
+- No universal hallucination, safety, or OS-sandbox guarantee: closed-book `0.0%` hallucination on `AA-Omniscience` (`N=300`) came from `297/300` abstentions; the external `Verified Ledger` arm (`N=60`) had `46.15%` hallucination on its `13/60` misses; the host gate passed one in-cap `$5.00` spend and is not an OS sandbox.
+- `get.sh` supports Linux `x86_64` on NVIDIA `sm_86`/`sm_89`/`sm_120a` only. Windows 11 MSVC (`PR #152`), ROCm HIP, multi-GPU `TpBatchGenerator`, `GLM-5.3-Flash`, and `DeepSeek-V4.1` lack live multi-turn serving parity benchmarks, and `12 GB` `Qwen4-35B` fits were verified via VRAM caps or CPU offload on `24-32 GB` cards rather than physical `12 GB` GPUs.
+- `100M` and `26.2M` Thermal KV runs used synthetic streams in standalone binaries (`ingine-serve` caps HTTP requests at `2,097,152` tokens), and several quoted numbers come from unmerged builds or narrow cohorts. Read [AGENT.md](AGENT.md) for the complete verbatim limitation and falsification register.

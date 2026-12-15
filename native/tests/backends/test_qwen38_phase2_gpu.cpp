@@ -265,6 +265,8 @@ void test_tc_guard_parking_and_ignore_eos(const std::filesystem::path& dir, cons
   opt_p2.park_host_mb = 16;
   Qwen38DenseBackend be(opt_p2);
   CHECK(be.load_stats().pins_verified);
+  CHECK(be.backend_name() == "cuda");
+  CHECK(be.device_arch().rfind("sm_", 0) == 0);
   CHECK(be.load_stats().park_vram_budget_bytes == (1ull << 20));
   CHECK(be.load_stats().park_host_budget_bytes == (16ull << 20));
 

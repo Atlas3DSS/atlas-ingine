@@ -1074,7 +1074,13 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
     return -1;
   }
   std::vector<std::int32_t> uniq_toks;
+  std::vector<std::int32_t> ordered_toks;
   if (page_token_ids && !page_token_ids->empty()) {
+    ordered_toks.reserve(page_token_ids->size());
+    for (std::int32_t tid : *page_token_ids) {
+      if (tid >= 0) ordered_toks.push_back(tid);
+    }
+    ordered_toks.shrink_to_fit();
     uniq_toks = *page_token_ids;
     std::sort(uniq_toks.begin(), uniq_toks.end());
     uniq_toks.erase(std::unique(uniq_toks.begin(), uniq_toks.end()), uniq_toks.end());
@@ -1089,7 +1095,8 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
       (spill_fd_ >= 0) && (ram_q4_used_bytes_ + std::uint64_t(packed_q4_kv.size()) > ram_q4_cap_bytes_);
   const std::uint64_t add_page_heap = (spill_to_disk ? 0ULL : std::uint64_t(packed_q4_kv.size())) +
                                       std::uint64_t(k_centroid_fp16.size()) * sizeof(std::uint16_t) +
-                                      std::uint64_t(uniq_toks.capacity()) * sizeof(std::int32_t) + routing_heap;
+                                      std::uint64_t(uniq_toks.capacity()) * sizeof(std::int32_t) +
+                                      std::uint64_t(ordered_toks.capacity()) * sizeof(std::int32_t) + routing_heap;
   if (project_retained_bytes_after(add_page_heap, uniq_toks) > max_ram_bytes_) {
     return -1;  // fail-closed BEFORE mutation: conservative retained Host-RAM cap exceeded
   }
@@ -1125,6 +1132,7 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
   rec.n_sub_blocks = n_sub;
   rec.k_centroid_fp16 = k_centroid_fp16;
   rec.unique_token_ids = std::move(uniq_toks);
+  rec.ordered_token_ids = std::move(ordered_toks);
   if (!spill_to_disk) rec.q4_kv_payload = packed_q4_kv;
 
   // Update causal streaming background K mean & variance statistics across all parked sub-blocks,
@@ -1169,6 +1177,7 @@ int DeepMetalRamStore::park_page_q4(std::int64_t logical_start, int n_tokens,
       std::uint64_t(rec.q4_kv_payload.capacity()) +
       std::uint64_t(rec.k_centroid_fp16.capacity()) * sizeof(std::uint16_t) +
       std::uint64_t(rec.unique_token_ids.capacity()) * sizeof(std::int32_t) +
+      std::uint64_t(rec.ordered_token_ids.capacity()) * sizeof(std::int32_t) +
       ((rec.routing_tag.has_value() && rec.routing_tag->size() > 15) ? std::uint64_t(rec.routing_tag->capacity() + 1) : 0ULL);
   pages_.push_back(std::move(rec));
   page_heap_bytes_ += rec_heap;
@@ -1316,6 +1325,43 @@ int DeepMetalRamStore::find_page_by_logical_start(std::int64_t logical_start) co
   if (logical_start_synced_ != pages_.size()) sync_logical_start_index();
   const auto it = page_id_by_logical_start_.find(logical_start);
   return it == page_id_by_logical_start_.end() ? -1 : it->second;
+}
+
+bool DeepMetalRamStore::has_rare_exact_bigram_match(std::span<const std::int32_t> query_token_ids,
+                                                    std::uint32_t max_df) const {
+  if (pages_.empty() || query_token_ids.size() < 2 || max_df == 0u) return false;
+  const std::size_t n_pages = pages_.size();
+  const std::uint32_t eff_max_df = std::min<std::uint32_t>(max_df, std::max<std::uint32_t>(1u, std::uint32_t(n_pages / 4)));
+  const std::uint32_t stop_df = std::max<std::uint32_t>(1u, std::uint32_t((n_pages * 9u) / 10u));
+  std::set<std::pair<std::int32_t, std::int32_t>> seen_pairs;
+  for (std::size_t i = 0; i + 1 < query_token_ids.size(); ++i) {
+    const std::int32_t a = query_token_ids[i];
+    const std::int32_t b = query_token_ids[i + 1];
+    if (a < 0 || b < 0) continue;
+    if (!seen_pairs.emplace(a, b).second) continue;
+    const std::uint32_t dfa = token_doc_freq(a);
+    const std::uint32_t dfb = token_doc_freq(b);
+    if (dfa == 0u || dfb == 0u || (dfa > stop_df && dfb > stop_df)) continue;
+    std::uint32_t df_bi = 0u;
+    for (std::size_t pi = 0; pi < n_pages; ++pi) {
+      const auto& p = pages_[pi];
+      if (p.ordered_token_ids.size() < 2) continue;
+      if (!std::binary_search(p.unique_token_ids.begin(), p.unique_token_ids.end(), a) ||
+          !std::binary_search(p.unique_token_ids.begin(), p.unique_token_ids.end(), b)) {
+        continue;
+      }
+      const auto& ord = p.ordered_token_ids;
+      for (std::size_t pos = 0; pos + 1 < ord.size(); ++pos) {
+        if (ord[pos] == a && ord[pos + 1] == b) {
+          ++df_bi;
+          break;
+        }
+      }
+      if (df_bi > eff_max_df) break;
+    }
+    if (df_bi >= 1u && df_bi <= eff_max_df) return true;
+  }
+  return false;
 }
 
 std::vector<std::int64_t> DeepMetalRamStore::select_active_gap_next_starts(
@@ -1624,6 +1670,173 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
   const int k_focus = std::min<int>(8, n_q_tokens);
   const double inv_total_heads = 1.0 / double(kNumFullVisits * kKvHeads);
 
+  // 3a. Optional strictly causal exact contiguous token n-gram (bigram + trigram) scoring over cand_indices.
+  //     Disambiguates multi-token identifiers (e.g. 6-digit record IDs split across BPE pieces) that unordered
+  //     bag-of-tokens IDF and 64-token K-centroid pooling otherwise smear across look-alike rows.
+  struct QueryNgram {
+    int len = 2;
+    std::int32_t t0 = -1;
+    std::int32_t t1 = -1;
+    std::int32_t t2 = -1;
+    std::uint32_t df = 0;
+    double weight = 0.0;
+    bool is_rare = false;
+  };
+  std::vector<QueryNgram> active_ngrams;
+  std::vector<double> fine_ng(n_cand, 0.0);
+  std::vector<std::vector<std::uint32_t>> cand_ng_hits;
+  std::vector<std::uint8_t> cand_near_end;
+  double max_single_page_ng = 0.0;
+  if (opts.exact_ngram_matching && opts.exact_ngram_weight > 0.0 && query_token_ids &&
+      query_token_ids->size() >= 2 && !token_df_.empty()) {
+    struct NgKey {
+      int len;
+      std::int32_t a, b, c;
+      bool operator<(const NgKey& o) const noexcept {
+        if (len != o.len) return len < o.len;
+        if (a != o.a) return a < o.a;
+        if (b != o.b) return b < o.b;
+        return c < o.c;
+      }
+    };
+    const std::uint32_t stop_df = std::max<std::uint32_t>(1u, std::uint32_t((n_pages * 9u) / 10u));
+    std::set<NgKey> seen_ng;
+    std::vector<QueryNgram> cand_ng;
+    const auto& qids = *query_token_ids;
+    for (std::size_t i = 0; i + 1 < qids.size(); ++i) {
+      const std::int32_t a = qids[i];
+      const std::int32_t b = qids[i + 1];
+      if (a < 0 || b < 0) continue;
+      const std::uint32_t dfa = token_doc_freq(a);
+      const std::uint32_t dfb = token_doc_freq(b);
+      if (dfa == 0u || dfb == 0u) continue;
+      if (!(dfa > stop_df && dfb > stop_df)) {
+        if (seen_ng.insert(NgKey{2, a, b, -1}).second) {
+          cand_ng.push_back(QueryNgram{2, a, b, -1, 0u, 0.0, false});
+        }
+      }
+      if (i + 2 < qids.size()) {
+        const std::int32_t c = qids[i + 2];
+        if (c >= 0) {
+          const std::uint32_t dfc = token_doc_freq(c);
+          if (dfc > 0u && !(dfa > stop_df && dfb > stop_df && dfc > stop_df)) {
+            if (seen_ng.insert(NgKey{3, a, b, c}).second) {
+              cand_ng.push_back(QueryNgram{3, a, b, c, 0u, 0.0, false});
+            }
+          }
+        }
+      }
+    }
+    if (!cand_ng.empty()) {
+      sync_logical_start_index();
+      const std::size_t n_ng = cand_ng.size();
+      std::vector<std::vector<std::pair<std::size_t, bool>>> ng_matches(n_ng);
+      for (std::size_t ci = 0; ci < n_cand; ++ci) {
+        const auto& p = pages_[cand_indices[ci]];
+        if ((skip_taboo_suppressed && p.taboo_suppressed) || p.n_sub_blocks <= 0 || p.ordered_token_ids.empty()) {
+          continue;
+        }
+        const auto& uq = p.unique_token_ids;
+        const auto& ord = p.ordered_token_ids;
+        const std::size_t m = ord.size();
+        const ParkedPageRecord* next_p = nullptr;
+        bool next_looked_up = false;
+        auto get_next = [&]() -> const ParkedPageRecord* {
+          if (!next_looked_up) {
+            next_looked_up = true;
+            const auto it = page_id_by_logical_start_.find(p.logical_end);
+            if (it != page_id_by_logical_start_.end() && it->second >= 0 && std::size_t(it->second) < n_pages) {
+              next_p = &pages_[std::size_t(it->second)];
+            }
+          }
+          return next_p;
+        };
+        for (std::size_t gi = 0; gi < n_ng; ++gi) {
+          const auto& ng = cand_ng[gi];
+          bool hit = false;
+          bool near_end = false;
+          if (ng.len == 2) {
+            if (std::binary_search(uq.begin(), uq.end(), ng.t0) &&
+                std::binary_search(uq.begin(), uq.end(), ng.t1)) {
+              for (std::size_t pos = 0; pos + 1 < m; ++pos) {
+                if (ord[pos] == ng.t0 && ord[pos + 1] == ng.t1) {
+                  hit = true;
+                  if (pos + 16 >= m) near_end = true;
+                  break;
+                }
+              }
+            }
+            if (!hit && ord.back() == ng.t0) {
+              const ParkedPageRecord* np = get_next();
+              if (np && !np->ordered_token_ids.empty() && np->ordered_token_ids.front() == ng.t1) {
+                hit = true;
+                near_end = true;
+              }
+            }
+          } else {
+            if (std::binary_search(uq.begin(), uq.end(), ng.t0) &&
+                std::binary_search(uq.begin(), uq.end(), ng.t1) &&
+                std::binary_search(uq.begin(), uq.end(), ng.t2)) {
+              for (std::size_t pos = 0; pos + 2 < m; ++pos) {
+                if (ord[pos] == ng.t0 && ord[pos + 1] == ng.t1 && ord[pos + 2] == ng.t2) {
+                  hit = true;
+                  if (pos + 16 >= m) near_end = true;
+                  break;
+                }
+              }
+            }
+            if (!hit && ((ord.back() == ng.t0) || (m >= 2 && ord[m - 2] == ng.t0 && ord[m - 1] == ng.t1))) {
+              const ParkedPageRecord* np = get_next();
+              if (np && !np->ordered_token_ids.empty()) {
+                const auto& nord = np->ordered_token_ids;
+                if ((ord.back() == ng.t0 && nord.size() >= 2 && nord[0] == ng.t1 && nord[1] == ng.t2) ||
+                    (m >= 2 && ord[m - 2] == ng.t0 && ord[m - 1] == ng.t1 && nord[0] == ng.t2)) {
+                  hit = true;
+                  near_end = true;
+                }
+              }
+            }
+          }
+          if (hit) ng_matches[gi].emplace_back(ci, near_end);
+        }
+      }
+      const double n_docs = double(n_pages);
+      const std::uint32_t max_ng_df = std::max<std::uint32_t>(1u, std::uint32_t(n_pages / 4u));
+      const std::uint32_t rare_ng_df = std::min<std::uint32_t>(8u, max_ng_df);
+      std::vector<double> fine_ng_raw(n_cand, 0.0);
+      cand_ng_hits.resize(n_cand);
+      cand_near_end.assign(n_cand, 0);
+      for (std::size_t gi = 0; gi < n_ng; ++gi) {
+        const std::uint32_t df_g = std::uint32_t(ng_matches[gi].size());
+        if (df_g == 0u || df_g > max_ng_df) continue;
+        const double base_idf = std::log((1.0 + n_docs) / (1.0 + double(df_g)));
+        if (base_idf <= 0.0) continue;
+        // Exact inverse-DF selectivity ensures unique multi-token matches (df=1) cleanly beat common prefixes.
+        double w_g = base_idf / double(df_g);
+        if (cand_ng[gi].len >= 3) w_g *= 1.5;
+        QueryNgram act = cand_ng[gi];
+        act.df = df_g;
+        act.weight = w_g;
+        act.is_rare = (df_g <= rare_ng_df);
+        const std::uint32_t act_idx = std::uint32_t(active_ngrams.size());
+        active_ngrams.push_back(act);
+        for (const auto& [ci, near_end] : ng_matches[gi]) {
+          fine_ng_raw[ci] += w_g;
+          cand_ng_hits[ci].push_back(act_idx);
+          if (act.is_rare && near_end) cand_near_end[ci] = 1;
+        }
+      }
+      for (std::size_t ci = 0; ci < n_cand; ++ci) {
+        if (fine_ng_raw[ci] > max_single_page_ng) max_single_page_ng = fine_ng_raw[ci];
+      }
+      if (max_single_page_ng > 1e-12) {
+        for (std::size_t ci = 0; ci < n_cand; ++ci) {
+          fine_ng[ci] = fine_ng_raw[ci] / max_single_page_ng;
+        }
+      }
+    }
+  }
+
   auto worker = [&](std::size_t c_begin, std::size_t c_end) {
     std::vector<double> best_t(static_cast<std::size_t>(n_q_tokens), -1e9);
     std::array<float, kSubStride> k_norm{};
@@ -1700,7 +1913,9 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
         }
         idf_score = matched_w / q_idf_norm;
       }
-      const double raw = kv_cos + idf_weight * idf_score;
+      const double raw = (opts.exact_ngram_matching && opts.exact_ngram_weight > 0.0)
+                             ? (kv_cos + idf_weight * idf_score + opts.exact_ngram_weight * fine_ng[ci])
+                             : (kv_cos + idf_weight * idf_score);
 
       PageRetrievalHit h;
       h.page_id = p.page_id;
@@ -1735,50 +1950,173 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
     for (auto& th : pool) th.join();
   }
 
-  std::vector<PageRetrievalHit> hits;
-  hits.reserve(n_cand);
-  std::unordered_map<int, double> page_idf_by_id;
-  if (opts.min_idf_ratio > 0.0) page_idf_by_id.reserve(n_cand);
-  for (std::size_t ci = 0; ci < n_cand; ++ci) {
-    if (valid[ci]) {
-      hits.push_back(scored[ci]);
-      if (opts.min_idf_ratio > 0.0) page_idf_by_id[scored[ci].page_id] = fine_idf[ci];
-    }
-  }
-  std::stable_sort(hits.begin(), hits.end(), [](const PageRetrievalHit& a, const PageRetrievalHit& b) {
-    if (a.final_score != b.final_score) return a.final_score > b.final_score;
-    return a.page_id < b.page_id;
-  });
+  const int total_budget =
+      (opts.max_rehydrate_pages > 0)
+          ? opts.max_rehydrate_pages
+          : ((opts.continuation_halo_pages > 0) ? (top_k * (1 + opts.continuation_halo_pages)) : top_k);
 
-  // 3b. Optional score-knee distractor pruning: drops low-IDF padding pages below min_idf_ratio * peak_idf so
-  //     sibling distractors cannot flood the context or seed the Pass-2 bridge.
-  if (opts.min_idf_ratio > 0.0 && !hits.empty()) {
-    double peak_idf = 0.0;
-    const int scan_n = std::min<int>(top_k, int(hits.size()));
-    for (int i = 0; i < scan_n; ++i) {
-      auto it = page_idf_by_id.find(hits[std::size_t(i)].page_id);
-      if (it != page_idf_by_id.end()) peak_idf = std::max(peak_idf, it->second);
-    }
-    if (peak_idf >= 0.20) {
-      const double floor_idf = opts.min_idf_ratio * peak_idf;
-      std::vector<PageRetrievalHit> pruned;
-      pruned.reserve(std::size_t(scan_n));
-      for (int i = 0; i < int(hits.size()) && int(pruned.size()) < top_k; ++i) {
-        const auto& h = hits[std::size_t(i)];
-        auto it = page_idf_by_id.find(h.page_id);
-        const double hidf = (it != page_idf_by_id.end()) ? it->second : 0.0;
-        if (i == 0 || hidf >= floor_idf) pruned.push_back(h);
+  std::vector<PageRetrievalHit> hits;
+  int distinct_rare_targets = 0;
+  std::vector<std::uint8_t> is_rare_target_pid;
+  std::vector<std::uint8_t> is_near_end_pid;
+  if (opts.multi_target_coverage && (!active_ngrams.empty() || !q_idf_terms.empty())) {
+    is_rare_target_pid.assign(n_pages, 0);
+    is_near_end_pid.assign(n_pages, 0);
+    // Pre-index per-candidate matched query unigrams so greedy max-marginal-gain selection is O(K * n_cand).
+    std::vector<std::vector<std::uint32_t>> cand_uni_hits(n_cand);
+    if (!q_idf_terms.empty()) {
+      for (std::size_t ci = 0; ci < n_cand; ++ci) {
+        if (!valid[ci]) continue;
+        const auto& uq = pages_[cand_indices[ci]].unique_token_ids;
+        if (uq.empty()) continue;
+        for (std::size_t ui = 0; ui < q_idf_terms.size(); ++ui) {
+          if (std::binary_search(uq.begin(), uq.end(), q_idf_terms[ui].first)) {
+            cand_uni_hits[ci].push_back(std::uint32_t(ui));
+          }
+        }
       }
-      hits = std::move(pruned);
+    }
+    std::vector<double> rem_ng_w(active_ngrams.size(), 0.0);
+    std::vector<std::uint8_t> ng_covered(active_ngrams.size(), 0);
+    for (std::size_t gi = 0; gi < active_ngrams.size(); ++gi) rem_ng_w[gi] = active_ngrams[gi].weight;
+    std::vector<double> rem_uni_w(q_idf_terms.size(), 0.0);
+    for (std::size_t ui = 0; ui < q_idf_terms.size(); ++ui) rem_uni_w[ui] = q_idf_terms[ui].second;
+
+    // When exact n-gram matches exist, score-knee pruning (min_idf_ratio) evaluates fine_ng so look-alike
+    // single-token suffix distractors (e.g. Record 000987 vs 009987 under idf/df) are pruned instead of
+    // slipping past the knee and polluting rehydrated VRAM alongside the exact target page.
+    const bool use_ng_knee =
+        (opts.exact_ngram_matching && opts.exact_ngram_weight > 0.0 && max_single_page_ng > 1e-12);
+    double peak_eff_lex = 0.0;
+    if (opts.min_idf_ratio > 0.0) {
+      for (std::size_t ci = 0; ci < n_cand; ++ci) {
+        if (!valid[ci]) continue;
+        const double lex = use_ng_knee ? fine_ng[ci] : fine_idf[ci];
+        peak_eff_lex = std::max(peak_eff_lex, lex);
+      }
+    }
+    const double floor_eff_lex = (opts.min_idf_ratio > 0.0 && peak_eff_lex >= 0.20)
+                                     ? (opts.min_idf_ratio * peak_eff_lex)
+                                     : 0.0;
+
+    std::vector<std::uint8_t> taken(n_cand, 0);
+    hits.reserve(std::size_t(std::max(top_k, total_budget)));
+    const int max_greedy_steps = std::max(top_k, total_budget);
+    for (int step = 0; step < max_greedy_steps; ++step) {
+      const bool need_new_rare_only = (step >= top_k);
+      std::size_t best_ci = n_cand;
+      double best_score = -1e18;
+      bool best_covers_new_rare = false;
+      for (std::size_t ci = 0; ci < n_cand; ++ci) {
+        if (!valid[ci] || taken[ci]) continue;
+        bool covers_new_rare = false;
+        double marg_ng = 0.0;
+        if (!cand_ng_hits.empty()) {
+          for (std::uint32_t gi : cand_ng_hits[ci]) {
+            marg_ng += rem_ng_w[gi];
+            if (active_ngrams[gi].is_rare && !ng_covered[gi]) covers_new_rare = true;
+          }
+        }
+        if (need_new_rare_only && !covers_new_rare) continue;
+        if (floor_eff_lex > 0.0 && step > 0 && !covers_new_rare) {
+          const double eff_lex = use_ng_knee ? fine_ng[ci] : fine_idf[ci];
+          if (eff_lex < floor_eff_lex) continue;
+        }
+        double marg_uni = 0.0;
+        for (std::uint32_t ui : cand_uni_hits[ci]) marg_uni += rem_uni_w[ui];
+        const double uni_term = (q_idf_norm > 1e-12) ? (marg_uni / q_idf_norm) : 0.0;
+        const double ng_term = (max_single_page_ng > 1e-12) ? (marg_ng / max_single_page_ng) : 0.0;
+        const double sc = fine_kv_cos[ci] + idf_weight * uni_term +
+                          ((opts.exact_ngram_matching && opts.exact_ngram_weight > 0.0)
+                               ? (opts.exact_ngram_weight * ng_term)
+                               : 0.0);
+        if (best_ci == n_cand || sc > best_score ||
+            (sc == best_score && scored[ci].page_id < scored[best_ci].page_id)) {
+          best_ci = ci;
+          best_score = sc;
+          best_covers_new_rare = covers_new_rare;
+        }
+      }
+      if (best_ci == n_cand) break;
+      taken[best_ci] = 1;
+      PageRetrievalHit h = scored[best_ci];
+      h.final_score = best_score;
+      hits.push_back(h);
+      if (best_covers_new_rare) {
+        ++distinct_rare_targets;
+        if (h.page_id >= 0 && std::size_t(h.page_id) < n_pages) is_rare_target_pid[std::size_t(h.page_id)] = 1;
+      }
+      if (!cand_near_end.empty() && cand_near_end[best_ci] && h.page_id >= 0 && std::size_t(h.page_id) < n_pages) {
+        is_near_end_pid[std::size_t(h.page_id)] = 1;
+      }
+      if (!cand_ng_hits.empty()) {
+        for (std::uint32_t gi : cand_ng_hits[best_ci]) {
+          ng_covered[gi] = 1;
+          rem_ng_w[gi] *= 0.10;
+        }
+      }
+      for (std::uint32_t ui : cand_uni_hits[best_ci]) {
+        rem_uni_w[ui] *= 0.20;
+      }
+    }
+  } else {
+    hits.reserve(n_cand);
+    std::unordered_map<int, double> page_idf_by_id;
+    if (opts.min_idf_ratio > 0.0) page_idf_by_id.reserve(n_cand);
+    for (std::size_t ci = 0; ci < n_cand; ++ci) {
+      if (valid[ci]) {
+        hits.push_back(scored[ci]);
+        if (opts.min_idf_ratio > 0.0) {
+          page_idf_by_id[scored[ci].page_id] =
+              (opts.exact_ngram_matching && opts.exact_ngram_weight > 0.0)
+                  ? std::max(fine_idf[ci], fine_ng[ci])
+                  : fine_idf[ci];
+        }
+      }
+    }
+    std::stable_sort(hits.begin(), hits.end(), [](const PageRetrievalHit& a, const PageRetrievalHit& b) {
+      if (a.final_score != b.final_score) return a.final_score > b.final_score;
+      return a.page_id < b.page_id;
+    });
+
+    // 3b. Optional score-knee distractor pruning: drops low-IDF padding pages below min_idf_ratio * peak_idf so
+    //     sibling distractors cannot flood the context or seed the Pass-2 bridge.
+    if (opts.min_idf_ratio > 0.0 && !hits.empty()) {
+      double peak_idf = 0.0;
+      const int scan_n = std::min<int>(top_k, int(hits.size()));
+      for (int i = 0; i < scan_n; ++i) {
+        auto it = page_idf_by_id.find(hits[std::size_t(i)].page_id);
+        if (it != page_idf_by_id.end()) peak_idf = std::max(peak_idf, it->second);
+      }
+      if (peak_idf >= 0.20) {
+        const double floor_idf = opts.min_idf_ratio * peak_idf;
+        std::vector<PageRetrievalHit> pruned;
+        pruned.reserve(std::size_t(scan_n));
+        for (int i = 0; i < int(hits.size()) && int(pruned.size()) < top_k; ++i) {
+          const auto& h = hits[std::size_t(i)];
+          auto it = page_idf_by_id.find(h.page_id);
+          const double hidf = (it != page_idf_by_id.end()) ? it->second : 0.0;
+          if (i == 0 || hidf >= floor_idf) pruned.push_back(h);
+        }
+        hits = std::move(pruned);
+      }
     }
   }
+
+  // Multi-target exact lookups may discover more distinct uncovered rare targets than two_hop_pass1_k / top_k
+  // (e.g. 6 cold records under --elastic-v3-preset where top_k=4, pass1_k=3, max_rehydrate_pages=8). Preserve
+  // all distinct targets inside total_budget without altering single-target 2-hop / halo behavior.
+  const int expanded_top_k =
+      opts.multi_target_coverage ? std::min(total_budget, std::max(top_k, distinct_rare_targets)) : top_k;
 
   // 4. Optional v3 general 2-hop rare-IDF bridge expansion (strictly causal, zero regex/domain rules).
-  if (opts.two_hop_bridge && !hits.empty() && top_k > 1 && !token_df_.empty()) {
-    const int k1 = (opts.two_hop_pass1_k > 0) ? std::min(top_k, opts.two_hop_pass1_k)
-                                              : std::max(2, top_k / 2);
+  if (opts.two_hop_bridge && !hits.empty() && expanded_top_k > 1 && !token_df_.empty()) {
+    const int base_k1 = (opts.two_hop_pass1_k > 0) ? std::min(expanded_top_k, opts.two_hop_pass1_k)
+                                                   : std::max(2, expanded_top_k / 2);
+    const int k1 = opts.multi_target_coverage ? std::min(expanded_top_k, std::max(base_k1, distinct_rare_targets))
+                                              : base_k1;
     const int take_p1 = std::min<int>(k1, int(hits.size()));
-    const int k2 = top_k - take_p1;
+    const int k2 = expanded_top_k - take_p1;
     if (k2 > 0) {
       std::vector<PageRetrievalHit> pass1(hits.begin(), hits.begin() + take_p1);
       std::vector<std::uint8_t> picked(n_pages, 0);
@@ -1877,7 +2215,7 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
       }
       // Backfill if bridge pass yielded fewer than k2 pages.
       for (const auto& h : hits) {
-        if (int(pass1.size()) >= top_k) break;
+        if (int(pass1.size()) >= expanded_top_k) break;
         if (h.page_id >= 0 && std::size_t(h.page_id) < n_pages && !picked[std::size_t(h.page_id)]) {
           picked[std::size_t(h.page_id)] = 1;
           pass1.push_back(h);
@@ -1888,10 +2226,57 @@ std::vector<PageRetrievalHit> DeepMetalRamStore::retrieve_top_k_v3(
   }
 
   const int effective_top_k =
-      (opts.max_rehydrate_pages > 0) ? std::min(top_k, opts.max_rehydrate_pages) : top_k;
+      (opts.max_rehydrate_pages > 0) ? std::min(expanded_top_k, opts.max_rehydrate_pages) : expanded_top_k;
   if (int(hits.size()) > effective_top_k) hits.resize(std::size_t(effective_top_k));
   const int primary_count = int(hits.size());
   int cont_count = 0;
+
+  // 4b. Boundary-split protection: if a rare exact n-gram matched in the last 16 tokens of a selected page P
+  //     (or straddled P -> P+1), ensure P+1 is included so the value immediately following the identifier is
+  //     present even when continuation_halo_pages == 0.
+  if (opts.multi_target_coverage && !is_near_end_pid.empty() && !hits.empty()) {
+    sync_logical_start_index();
+    std::vector<std::uint8_t> in_hits(n_pages, 0);
+    for (const auto& h : hits) {
+      if (h.page_id >= 0 && std::size_t(h.page_id) < n_pages) in_hits[std::size_t(h.page_id)] = 1;
+    }
+    const std::size_t n_base = hits.size();
+    for (std::size_t i = 0; i < n_base; ++i) {
+      const int pid = hits[i].page_id;
+      if (pid < 0 || std::size_t(pid) >= n_pages || !is_near_end_pid[std::size_t(pid)]) continue;
+      const auto it = page_id_by_logical_start_.find(hits[i].logical_end);
+      const int next_pid = (it == page_id_by_logical_start_.end()) ? -1 : it->second;
+      if (next_pid < 0 || std::size_t(next_pid) >= n_pages || in_hits[std::size_t(next_pid)]) continue;
+      const auto& np = pages_[std::size_t(next_pid)];
+      if ((skip_taboo_suppressed && np.taboo_suppressed) || np.n_sub_blocks <= 0) continue;
+      PageRetrievalHit ch;
+      ch.page_id = np.page_id;
+      ch.logical_start = np.logical_start;
+      ch.logical_end = np.logical_end;
+      ch.raw_query_score = hits[i].final_score;
+      ch.final_score = hits[i].final_score;
+      ch.suppressed = np.taboo_suppressed;
+      ch.hop_pass = 3;
+      if (int(hits.size()) < total_budget) {
+        in_hits[std::size_t(next_pid)] = 1;
+        hits.push_back(ch);
+        ++cont_count;
+      } else if (opts.continuation_halo_pages == 0) {
+        // Swap out the lowest-priority non-rare-target trailing page if one exists.
+        for (int ri = int(hits.size()) - 1; ri >= 0; --ri) {
+          const int rpid = hits[std::size_t(ri)].page_id;
+          const bool r_rare = (rpid >= 0 && std::size_t(rpid) < n_pages && is_rare_target_pid[std::size_t(rpid)]);
+          if (!r_rare && hits[std::size_t(ri)].hop_pass != 3) {
+            if (rpid >= 0 && std::size_t(rpid) < n_pages) in_hits[std::size_t(rpid)] = 0;
+            hits[std::size_t(ri)] = ch;
+            in_hits[std::size_t(next_pid)] = 1;
+            ++cont_count;
+            break;
+          }
+        }
+      }
+    }
+  }
 
   // 5. Optional contiguous P -> P+1 continuation halo: follows logical_end to the next parked page, deduplicated
   //    and capped at max_rehydrate_pages. Also continues from a page still held in VRAM whose immediate

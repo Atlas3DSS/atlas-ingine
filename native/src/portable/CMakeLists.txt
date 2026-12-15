@@ -32,5 +32,6 @@ target_link_libraries(ingine_portable PUBLIC
   Threads::Threads
 )
 target_compile_options(ingine_portable PRIVATE
-  -Wall -Wextra -Wpedantic
+  $<$<CXX_COMPILER_ID:MSVC>:/W3>
+  $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -Wpedantic>
 )

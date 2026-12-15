@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -485,6 +486,90 @@ inline int resolve_elastic_q_tail_tokens(int configured_q_tail, int prompt_len, 
   }
   const int upper = std::min(kElasticKvMaxQueryTailTokens, std::max(1, prefill_chunk));
   return std::min(std::clamp(q_tail, 1, upper), prompt_len - 1);
+}
+
+// Adaptive trailing query-tail boundary detector used when neither --elastic-q-tail nor INGINE_ELASTIC_Q_TAIL
+// is explicitly set. Keeps short 1-sentence queries (e.g. BABILong) at the 24-token default so preceding
+// narrative prose is never mixed into the query probe, while expanding up to kElasticKvMaxQueryTailTokens (256)
+// when the final user turn (<|message_user|>) or trailing question paragraph (\n\n or single trailing line \n)
+// spans more than 24 tokens (e.g. multi-record exact lookup prompts).
+inline constexpr std::int32_t kInklingSpecialTokenMinId = 199998;
+inline constexpr std::int32_t kInklingMessageUserTokenId = 200000;
+inline constexpr std::int32_t kInklingNewlineTokenId = 198;
+inline constexpr std::int32_t kInklingDoubleNewlineTokenId = 68014;
+
+inline int resolve_adaptive_elastic_q_tail_tokens(std::span<const std::int32_t> prompt, int configured_q_tail,
+                                                  int prefill_chunk,
+                                                  const char* env_override = nullptr) noexcept {
+  const int n = int(prompt.size());
+  if (n <= 1) return 0;
+  const int base = resolve_elastic_q_tail_tokens(configured_q_tail, n, prefill_chunk, env_override);
+  // Explicit CLI or valid env override always wins verbatim.
+  if (configured_q_tail > 0) return base;
+  if (env_override && env_override[0] != '\0') {
+    char* end = nullptr;
+    const long v = std::strtol(env_override, &end, 10);
+    if (end != env_override) {
+      while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') ++end;
+      if (*end == '\0' && v > 0) return base;
+    }
+  }
+  const int upper = std::min({kElasticKvMaxQueryTailTokens, std::max(1, prefill_chunk), n - 1});
+  if (upper <= base) return base;
+  const int scan_lo = n - upper;
+
+  // Locate the end of the final user content before trailing assistant-turn special tokens.
+  int user_end = n;
+  while (user_end > scan_lo &&
+         (prompt[std::size_t(user_end - 1)] >= kInklingSpecialTokenMinId ||
+          prompt[std::size_t(user_end - 1)] < 0)) {
+    --user_end;
+  }
+  if (user_end <= scan_lo) return base;
+
+  // 1. Multi-turn chat: if <|message_user|> starts within the last `upper` tokens, probe the full final user turn.
+  for (int i = user_end - 1; i >= scan_lo; --i) {
+    if (prompt[std::size_t(i)] == kInklingMessageUserTokenId) {
+      const int cand = n - i;
+      return std::clamp(std::max(base, cand), 1, upper);
+    }
+  }
+
+  // Skip any trailing whitespace/newline tokens immediately before the turn-close tag.
+  int content_end = user_end;
+  while (content_end > scan_lo &&
+         (prompt[std::size_t(content_end - 1)] == kInklingNewlineTokenId ||
+          prompt[std::size_t(content_end - 1)] == kInklingDoubleNewlineTokenId)) {
+    --content_end;
+  }
+  if (content_end <= scan_lo) return base;
+
+  // 2. Single-turn document + trailing question separated by a blank-line paragraph break (\n\n).
+  for (int i = content_end - 1; i >= scan_lo; --i) {
+    const std::int32_t tid = prompt[std::size_t(i)];
+    if (tid == kInklingDoubleNewlineTokenId) {
+      const int para_start = i + 1;
+      const int cand = n - para_start;
+      return (cand > base) ? std::min(cand, upper) : base;
+    }
+    if (tid == kInklingNewlineTokenId && i > scan_lo &&
+        prompt[std::size_t(i - 1)] == kInklingNewlineTokenId) {
+      const int para_start = i + 1;
+      const int cand = n - para_start;
+      return (cand > base) ? std::min(cand, upper) : base;
+    }
+  }
+
+  // 3. No blank line inside the trailing window: check if the final single line is a long inline question (> base).
+  for (int i = content_end - 1; i >= scan_lo; --i) {
+    if (prompt[std::size_t(i)] == kInklingNewlineTokenId) {
+      const int line_start = i + 1;
+      const int cand = n - line_start;
+      return (cand > base) ? std::min(cand, upper) : base;
+    }
+  }
+
+  return base;
 }
 
 inline std::uint64_t elastic_kv_compaction_scratch_bytes(int dense_max_ctx, int prefill_chunk = 3072,

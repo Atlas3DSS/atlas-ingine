@@ -1,8 +1,8 @@
 # Phase 1 Pre-Flight Code Audit: 100,000,000-Token (100M) Tier-3 NVMe Spill on `atlas-ingine`
 
-- **Audited commit:** `atlas-ingine` `HEAD` `b7a31d30d88407cdb5e0a3896a5fb409d4b7657a` (untouched working tree; all changes developed in isolated clone `/tmp/atlas_ingine_100m_worktree` and exported to [atlas_ingine_100m.patch](atlas_ingine_100m.patch))
+- **Audited commit:** `atlas-ingine` `HEAD` `b7a31d30d88407cdb5e0a3896a5fb409d4b7657a` (100M overflow hardening subsequently merged to `main` at commits `561c81b` / `965944c`; see [VERDICT_REPORT.md](../thermal_kv_100m_rtx5090/VERDICT_REPORT.md))
 - **Target scale:** `100,000,000` tokens (`390,625` total 256-token pages; `~390,350` parked pages at `64K/32K` active window)
-- **Queue item:** `#1653` (`thermal-kv-100m-run-20261130`)
+- **Run key:** `thermal-kv-100m-run-20261130`
 
 ## 1. Byte-Offset & File I/O Overflow Audit (>2 GiB / >4 GiB / ~858–900 GiB)
 
@@ -48,7 +48,7 @@ For standard `64K/32K` active window (`vram_max=65536, vram_target=32768, prefil
 | **Host RAM** | `unique_token_ids` (~`600 B/page`), `spill_extents_` (`8 MiB`), `token_df_`/`posting_list_`/`PageStartIndex` | `~0.28 GiB` |
 | **Host RAM** | `eval_ids` (`100M × 4 B` = `0.37 GiB`) + compaction scratch (`~5.3 GiB`) + `ActiveStateSnapshot` (`~1.2 GiB`) + runtime | `~7–10 GiB` |
 | **Host RAM** | **Total actual RSS (`ram_q4_cap_gib=0`)** | **`~33–36 GiB`** |
-| **Host RAM Guard** | Pre-flight check `eval_thermal_kv_1021.cpp:1150, 1684`: `2 * centroid_index_ram_bytes` | **`47.67 GiB`** -> requires `--host-ram-cap-gib >= 50` (use `96` on a `>=128 GiB` RAM host!) |
+| **Host RAM Guard** | Pre-flight check `eval_thermal_kv_1021.cpp:1150, 1684`: `2 * centroid_index_ram_bytes` | **`47.67 GiB`** -> requires `--host-ram-cap-gib >= 50` (use `96` on a `>=128 GiB` RAM host) |
 | **Tier-3 NVMe** | Spilled Q4_0 payloads (`~390,350 × 2,359,296 B = 2.25 MiB/page`, `ram_q4_cap_gib=0`) | **`~857.7–858.0 GiB`** (`~921 GB` decimal; requires `>=1,300 GB` NVMe) |
 
 ## 4. Blocking Bugs & Bottlenecks Found and Patched
@@ -57,8 +57,8 @@ For standard `64K/32K` active window (`vram_max=65536, vram_target=32768, prefil
    - `prev_floor = 0 if scale_idx == 0 else DEFAULT_SCALES[scale_idx - 1]` throws `IndexError` for `>=5` scales (such as `1M,5M,10M,25M,50M,75M,100M`), and `all_codenames`/`all_reactors` only had 24 entries, causing cross-scale entity collisions past 4 scales.
    - **Fix:** Derive `prev_floor` from actual `scales`, expand unique codenames/reactors to 48 entries, enforce `>= 1024`-token minimum separation between injections, and add `--multi-depth-final-scale` so the `100M` checkpoint plants 24 probes across **early (`2.5%..18%`), middle (`36%..60%`), and late (`77%..95%`)** depths.
 2. **BUG #2 — Unoptimized CPU compaction blocks 100M within 4-hour Vast cap:**
-   - Prior measured RTX 5090 `5M` run (`eval_1033_ladder.json`): `593.5 s` prefill (`8,425 tok/s`) + `466.1 s` compaction -> `~5.89 hrs` extrapolated to `100M` (`2.59 hrs` in CPU compaction alone!).
-   - **0-bit-diff fixes in `atlas_ingine_100m.patch`:**
+   - Prior measured RTX 5090 `5M` run (`eval_1033_ladder.json`): `593.5 s` prefill (`8,425 tok/s`) + `466.1 s` compaction -> `~5.89 hrs` extrapolated to `100M` (`2.59 hrs` in CPU compaction alone).
+   - **0-bit-diff fixes merged in `561c81b` (100M overflow hardening):**
      - Runtime-detected x86-64 SSE4.2 `_mm_crc32_u64` hardware Castagnoli CRC32C (`12.21 GB/s`, `~20–25×` faster; cuts `921 GB` CRC32C from `~1,800 s` to `~75 s`).
      - Exhaustively verified 65,536-entry `fp16_bits_to_f32` LUT (`256 KiB`, 0-bit diff across all 65,536 IEEE codes; speeds up both `park_page_q4` and `390,625`-page coarse scan).
      - 256-entry `fp8_e4m3_to_f32` LUT in `eval_thermal_kv_1021.cpp`.

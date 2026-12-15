@@ -19,7 +19,7 @@ inline nlohmann::ordered_json load_golden(const char* name) {
   const std::filesystem::path path = std::filesystem::path(INGINE_GOLDEN_DIR) / "text" / name;
   std::ifstream in(path, std::ios::binary);
   if (!in) {
-    std::fprintf(stderr, "missing golden %s (run tools/goldens_text.py)\n", path.c_str());
+    std::fprintf(stderr, "missing golden %s (run tools/goldens_text.py)\n", path.string().c_str());
     std::exit(1);
   }
   std::stringstream ss;
@@ -32,7 +32,7 @@ inline std::filesystem::path model_dir() {
   std::filesystem::path dir = INGINE_MODEL_DIR;
   if (const char* env = std::getenv("INGINE_MODEL_DIR"); env != nullptr && *env) dir = env;
   if (!std::filesystem::exists(dir / "tokenizer.json") || !std::filesystem::exists(dir / "chat_template.jinja")) {
-    std::printf("skip: no tokenizer.json/chat_template.jinja in %s\n", dir.c_str());
+    std::printf("skip: no tokenizer.json/chat_template.jinja in %s\n", dir.string().c_str());
     return {};
   }
   return dir;
