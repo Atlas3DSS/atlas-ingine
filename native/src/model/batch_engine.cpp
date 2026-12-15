@@ -844,7 +844,11 @@ class BatchDecoder {
     // Non-speculative B=1 continuous batching uses the native single-stream fast path
     // (unpadded M=1 GEMV/embed, fused cluster message_gates, and parallel 16-split attention);
     // speculative batching preserves B/W-invariant kernels across B=1..max_batch and W=1..8.
+    // On FP16-activation builds (INGINE_ACT_FP16=1, e.g. sm_70 Volta), keep wproj and wo on the
+    // M=1->2 padded gemv_mma_kernel so B=8 vs B=1 parity stays exact while preserving embed, head,
+    // b1_fast_gates, router_m1, and 16-split sliding-window attention.
     const bool fast_m1 = (!spec_enabled_ && !verify_mode && M == 1);
+    const bool fast_m1_gemv = (!INGINE_ACT_FP16) && fast_m1;
     const bool b1_fast_gates = (!spec_enabled_ && B == 1 && M <= 8);
 
     if (save_hist) {
@@ -981,12 +985,13 @@ class BatchDecoder {
       }
 
       // ---- Attention projections over M = B * W rows
-      // Plain M=1 decode calls the native M=1 GEMV kernel directly (avoiding M=1->2 padding memcpy/memset overhead);
-      // multi-row and verify paths stay on chunked gemv_mma_kernel (chunks in {2..8}) for M-invariance.
+      // Plain M=1 decode calls the native M=1 GEMV kernel directly on BF16 builds (avoiding M=1->2
+      // padding memcpy/memset overhead); FP16-activation, multi-row, and verify paths stay on
+      // chunked gemv_mma_kernel (chunks in {2..8}) for M-invariance.
       const int R = proj_rows(layer.full);
       const bool single = !layer.full && !msgs;
       const DeviceBuffer& seg = layer.full ? full_segments_ : segments_[single ? 0 : 1];
-      if (!fast_m1 && M == 1 && max_rows_ >= 2) {
+      if (!fast_m1_gemv && M == 1 && max_rows_ >= 2) {
         const ActT* xptr = xin_;
         if (!single) {
           for (int g = 0; g < 3; ++g) {
@@ -1122,7 +1127,7 @@ class BatchDecoder {
       // ---- Output projection + per-slot post-attention 4-tap conv
       float* conv_attn_v = static_cast<float*>(pool_.conv_attn.p) + std::size_t(v) * (CONV_K - 1) * H;
       float* hist_attn_v = save_hist ? (hist_attn_ + std::size_t(v) * hist_h_visit_stride_) : nullptr;
-      if (!fast_m1 && M == 1 && max_rows_ >= 2) {
+      if (!fast_m1_gemv && M == 1 && max_rows_ >= 2) {
         CUDA_CHECK(cudaMemsetAsync(attn_out_ + HEADS * HEAD_DIM, 0, std::size_t(HEADS * HEAD_DIM) * sizeof(ActT), stream));
         dense::gemv(attn_out_, 2, HEADS * HEAD_DIM, matrix(layer.wo), wo_fp32_, false, stream);
       } else {
