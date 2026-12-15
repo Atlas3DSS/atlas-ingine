@@ -202,13 +202,17 @@ int main() {
         if (::fsync(sf.fd()) != 0) return false;
         if (::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED) != 0) return false;
         if (count_resident_pages(sf.fd(), off, 65536u) != 0u) return false;
-        // Also verify that a clean aligned O_DIRECT read leaves page cache unpopulated:
-        // compressed/CoW filesystems (e.g. compressed Btrfs) accept O_DIRECT opens and
-        // evict on DONTNEED, yet silently fall back to kernel buffered reads on I/O.
-        const std::uint64_t probe_off = off + 262144u;
-        AlignedBuffer probe_dst(16384u);
-        sf.read_range_direct(probe_off, 16384u, probe_dst.ptr);
-        const bool clean_bypass = (count_resident_pages(sf.fd(), probe_off, 16384u) == 0u);
+        // Also verify that a clean aligned O_DIRECT read over the exact Case 2 window
+        // (off, 65536u) leaves page cache unpopulated: compressed/CoW filesystems (e.g.
+        // CachyOS Btrfs compress=zstd) can compress extent 0 [0, 128 KiB) right after the
+        // ASCII JSON header while leaving higher-offset random extents uncompressed, so
+        // probing a distant offset misses silent kernel buffered fallback inside extent 0.
+        AlignedBuffer probe_dst(65536u);
+        sf.read_range_direct(off, 65536u, probe_dst.ptr);
+        const bool clean_bypass = (count_resident_pages(sf.fd(), off, 65536u) == 0u);
+        if (clean_bypass) {
+            (void)::posix_fadvise(sf.fd(), 0, 0, POSIX_FADV_DONTNEED);
+        }
         return clean_bypass;
     };
 
