@@ -65,6 +65,8 @@ __device__ __forceinline__ int pdl_load_settled(const int* p) {
     int v;
     asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p));
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return ingine::gpu::ld_mut(p);
 #else
     return *p;
 #endif

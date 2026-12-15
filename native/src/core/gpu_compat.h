@@ -539,9 +539,11 @@ __device__ __forceinline__ void wave_lds_sync() noexcept {
 }
 
 // Coherent load/store for mutable device buffers (KV cache, segment tables, dynamic scales, persona params,
-// graph-updated control structs). On CUDA keeps __ldg() (plain load for pointers); on HIP uses L2-coherent
-// agent-scope relaxed accesses so AMDGPU LLVM never scalar-caches (s_load / sL1D) or retains stale per-WGP
-// GL0/GL1 lines across kernel launches or hipGraph replays.
+// graph-updated control structs). On CUDA uses a plain coherent load with __restrict__ provenance stripped
+// (never __ldg / ld.global.nc: ptxas hoists ld.global.nc above griddepcontrol.wait on SM90+ PDL chains, and
+// __ldg is UB on in-place mutated buffers). On HIP uses L2-coherent agent-scope relaxed accesses so AMDGPU
+// LLVM never scalar-caches (s_load / sL1D) or retains stale per-WGP GL0/GL1 lines across kernel launches or
+// hipGraph replays.
 template <typename T>
 __device__ __forceinline__ T ld_mut(const T* ptr) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -567,11 +569,8 @@ __device__ __forceinline__ T ld_mut(const T* ptr) noexcept {
     return *static_cast<const volatile T*>(ptr);
   }
 #elif defined(__CUDA_ARCH__)
-  if constexpr (std::is_pointer_v<T>) {
-    return *ptr;
-  } else {
-    return __ldg(ptr);
-  }
+  asm("" : "+l"(ptr));
+  return *ptr;
 #else
   return *ptr;
 #endif

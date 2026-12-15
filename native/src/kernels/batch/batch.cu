@@ -219,7 +219,7 @@ __device__ __forceinline__ uint2 ld_kv8(const void* ptr, std::uint64_t pol) {
 #endif
 }
 
-// HIP-only L2-coherent mutable load; plain load on CUDA to avoid __ldg aliasing on in-place mutated buffers.
+// HIP-only L2-coherent mutable load; plain load on CUDA (batch.cu does not use PDL).
 template <typename T>
 __device__ __forceinline__ T ld_hip_mut(const T* ptr) noexcept {
 #if defined(__HIP_DEVICE_COMPILE__)
