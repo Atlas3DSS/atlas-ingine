@@ -1075,8 +1075,8 @@ __global__ void batched_head_softcap_kernel(const ActT* __restrict__ in, int B, 
   const int v = blockIdx.x * blockDim.x + threadIdx.x;
   const int b = blockIdx.y;
   if (v >= chunk_V || b >= B) return;
-  const float x = act::to_float(in[std::size_t(b) * chunk_V + v]);
-  out[std::size_t(b) * total_V + v_offset + v] = 30.f * tanhf(x * (1.f / 30.f));
+  const float x = act::to_float(ld_hip_mut(in + std::size_t(b) * chunk_V + v));
+  ingine::gpu::st_mut(out + std::size_t(b) * total_V + v_offset + v, 30.f * tanhf(x * (1.f / 30.f)));
 }
 
 __global__ void dequant_e4m3_unscaled_kernel(const std::uint8_t* __restrict__ q, long long total16,
@@ -1088,10 +1088,10 @@ __global__ void dequant_e4m3_unscaled_kernel(const std::uint8_t* __restrict__ q,
   unpack8(make_uint2(u.x, u.y), f0);
   unpack8(make_uint2(u.z, u.w), f1);
   uint4* dst = reinterpret_cast<uint4*>(out + i * 16);
-  dst[0] = make_uint4(act::pack2(f0[0], f0[1]), act::pack2(f0[2], f0[3]),
-                      act::pack2(f0[4], f0[5]), act::pack2(f0[6], f0[7]));
-  dst[1] = make_uint4(act::pack2(f1[0], f1[1]), act::pack2(f1[2], f1[3]),
-                      act::pack2(f1[4], f1[5]), act::pack2(f1[6], f1[7]));
+  ingine::gpu::st_mut(dst + 0, make_uint4(act::pack2(f0[0], f0[1]), act::pack2(f0[2], f0[3]),
+                                          act::pack2(f0[4], f0[5]), act::pack2(f0[6], f0[7])));
+  ingine::gpu::st_mut(dst + 1, make_uint4(act::pack2(f1[0], f1[1]), act::pack2(f1[2], f1[3]),
+                                          act::pack2(f1[4], f1[5]), act::pack2(f1[6], f1[7])));
 }
 
 __global__ void batched_scale_round_fp32_kernel(float* __restrict__ buf, int ld, const float* __restrict__ scale, int M,
@@ -1099,9 +1099,9 @@ __global__ void batched_scale_round_fp32_kernel(float* __restrict__ buf, int ld,
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   const int m = blockIdx.y;
   if (c >= N || m >= M) return;
-  float v = buf[std::size_t(m) * ld + c];
+  float v = ld_hip_mut(buf + std::size_t(m) * ld + c);
   if (scale) v *= __ldg(scale + c);
-  buf[std::size_t(m) * ld + c] = bf16r(v);
+  ingine::gpu::st_mut(buf + std::size_t(m) * ld + c, bf16r(v));
 }
 
 __global__ void batched_head_scale_softcap_kernel(const float* __restrict__ in, const float* __restrict__ scale, int M,
@@ -1109,9 +1109,9 @@ __global__ void batched_head_scale_softcap_kernel(const float* __restrict__ in, 
   const int v = blockIdx.x * blockDim.x + threadIdx.x;
   const int m = blockIdx.y;
   if (v >= chunk_V || m >= M) return;
-  float x = in[std::size_t(m) * chunk_V + v];
+  float x = ld_hip_mut(in + std::size_t(m) * chunk_V + v);
   if (scale) x *= __ldg(scale + v_offset + v);
-  out[std::size_t(m) * total_V + v_offset + v] = 30.f * tanhf(bf16r(x) * (1.f / 30.f));
+  ingine::gpu::st_mut(out + std::size_t(m) * total_V + v_offset + v, 30.f * tanhf(bf16r(x) * (1.f / 30.f)));
 }
 
 // Deterministic M-invariant router logits: 16 CTAs x 8 expert rows = 128 experts; each CTA tiles 8 tokens.
@@ -1166,7 +1166,7 @@ __global__ void __launch_bounds__(256) batched_router_logits_kernel(const ActT* 
   }
   for (int m = 0; m < cm; ++m) {
     const float s = wsum(acc[m]);
-    if (lane == 0) out[std::size_t(m0 + m) * EXPERTS + row] = s;
+    if (lane == 0) ingine::gpu::st_mut(out + std::size_t(m0 + m) * EXPERTS + row, s);
   }
 }
 
@@ -1196,7 +1196,7 @@ __global__ void __launch_bounds__(32) batched_router_logits_m1_kernel(const ActT
     for (int j = 0; j < 8; ++j) acc = fmaf(wf[j], xf[j], acc);
   }
   const float s = wsum(acc);
-  if (lane == 0) out[row] = s;
+  if (lane == 0) ingine::gpu::st_mut(out + row, s);
 }
 
 // Deterministic M-invariant message gates (4 tiny kernels, 0 ULP across all M >= 1):
@@ -1446,12 +1446,14 @@ __global__ void __launch_bounds__(128) p2p_allreduce2_kernel(float4* __restrict_
                                                                unsigned* my_seq) {
   const int b = blockIdx.x, per = (n4 + int(gridDim.x) - 1) / int(gridDim.x);
   const int i0 = b * per, i1 = min(n4, i0 + per);
-  for (int i = i0 + int(threadIdx.x); i < i1; i += blockDim.x) peer_recv[i] = data[i];
+  for (int i = i0 + int(threadIdx.x); i < i1; i += blockDim.x) {
+    ingine::gpu::st_mut(peer_recv + i, ld_hip_mut(data + i));
+  }
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) {
-    const unsigned seq = my_seq[b] + 1u;
-    my_seq[b] = seq;
+    const unsigned seq = ld_hip_mut(my_seq + b) + 1u;
+    ingine::gpu::st_mut(my_seq + b, seq);
 #if defined(__HIP_DEVICE_COMPILE__)
     __hip_atomic_store(peer_flag + b, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     while (int(__hip_atomic_load(my_flag + b, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) - seq) < 0) {
@@ -1466,9 +1468,9 @@ __global__ void __launch_bounds__(128) p2p_allreduce2_kernel(float4* __restrict_
   __syncthreads();
   for (int i = i0 + int(threadIdx.x); i < i1; i += blockDim.x) {
     const float4 r = __ldcg(my_recv + i);
-    float4 d = data[i];
+    float4 d = ld_hip_mut(data + i);
     d.x += r.x, d.y += r.y, d.z += r.z, d.w += r.w;
-    data[i] = d;
+    ingine::gpu::st_mut(data + i, d);
   }
 }
 }  // namespace
