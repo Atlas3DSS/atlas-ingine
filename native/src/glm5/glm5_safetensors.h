@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -78,6 +79,26 @@ struct Glm5StShardInfo {
   std::array<std::uint8_t, 32> verified_sha256{};
 };
 
+struct Glm5StNvfp4Desc {
+  Glm5Nvfp4BundleHeader header{};
+  std::size_t weight_shard = 0;
+  std::uint64_t weight_offset = 0;
+  std::uint64_t weight_nbytes = 0;
+  std::size_t scales_shard = 0;
+  std::uint64_t scales_offset_file = 0;
+  std::uint64_t scales_nbytes = 0;
+  std::uint64_t total_bundle_bytes = 0;
+  bool valid = false;
+};
+
+struct Glm5StBf16Desc {
+  std::size_t shard_index = 0;
+  std::uint64_t abs_offset = 0;
+  std::uint64_t nbytes = 0;
+  bool raw_bf16 = false;
+  std::string name;
+};
+
 // Multi-shard Hugging Face Safetensors reader for GLM-5.3-Flash (ModelOpt NVFP4 + BF16/F32).
 class Glm5SafetensorsSet {
  public:
@@ -109,8 +130,11 @@ class Glm5SafetensorsSet {
   std::string resolve_text_name(std::string_view suffix) const;
   std::string lm_head_name() const;
 
-  // Low-level reads (pread, thread-safe, zero persistent mmap bloat).
+  // Low-level reads (persistent read-only fd + pread, thread-safe, zero persistent mmap bloat).
   void read_raw_into(const Glm5StTensorEntry& t, std::byte* dst) const;
+  void read_slice_into(std::size_t shard_index, std::uint64_t abs_offset, std::uint64_t nbytes,
+                       std::byte* dst) const;
+  void advise_willneed(std::size_t shard_index, std::uint64_t abs_offset, std::uint64_t nbytes) const noexcept;
   std::vector<std::byte> read_raw(std::string_view name) const;
   std::vector<float> read_f32(std::string_view name) const;
   std::vector<std::uint16_t> read_bf16_u16(std::string_view name) const;
@@ -125,22 +149,30 @@ class Glm5SafetensorsSet {
   void read_kv_b_split_bf16(int layer_idx, std::vector<std::uint16_t>& out_kb_bf16,
                             std::vector<std::uint16_t>& out_vb_bf16) const;
 
-  // 3) ModelOpt NVFP4 projection detection & contiguous bundle readers.
+  // 3) ModelOpt NVFP4 projection detection, pre-resolved descriptors, and contiguous bundle readers.
   bool is_nvfp4_proj(std::string_view proj_prefix) const noexcept;
+  Glm5StNvfp4Desc resolve_nvfp4_desc(std::string_view proj_prefix, int expected_out_dim, int expected_in_dim) const;
+  void read_nvfp4_desc_into(const Glm5StNvfp4Desc& desc, std::byte* dst_bundle) const;
+  Glm5StBf16Desc resolve_bf16_desc(std::string_view tensor_name) const;
+  void read_bf16_desc_into(const Glm5StBf16Desc& desc, std::byte* dst) const;
   std::vector<std::byte> read_nvfp4_bundle(std::string_view proj_prefix, int expected_out_dim,
                                            int expected_in_dim) const;
   void read_nvfp4_bundle_into(std::string_view proj_prefix, int expected_out_dim, int expected_in_dim,
                               std::byte* dst_bundle) const;
 
  private:
+  struct ShardFdPool;
+
   void load_dir(const std::filesystem::path& dir);
   void parse_shard_header(std::size_t shard_idx);
+  int shard_fd(std::size_t shard_idx) const;
 
   std::filesystem::path model_dir_;
   Glm5Config cfg_;
   Glm5QuantSpec quant_spec_;
   std::string lang_prefix_;  // "model.language_model." | "model." | ""
   std::vector<Glm5StShardInfo> shards_;
+  std::shared_ptr<ShardFdPool> shard_fds_;
   std::unordered_map<std::string, Glm5StTensorEntry> tensors_;
   bool verified_ = false;
   mutable bool mutated_ = false;

@@ -118,17 +118,41 @@ bool has_hidden_unicode_or_control(std::string_view s) noexcept {
     if (c <= 0x08u || c == 0x0bu || c == 0x0cu || (c >= 0x0eu && c <= 0x1fu) || c == 0x7fu) {
       return true;
     }
-    // UTF-8 3-byte sequences for U+200B..U+200F, U+202A..U+202E, U+2066..U+2069:
-    // U+200B..200F -> E2 80 8B..8F
-    // U+202A..202E -> E2 80 AA..AE
-    // U+2066..2069 -> E2 81 A6..A9
-    if (c == 0xe2u && i + 2 < s.size()) {
+    // 2-byte UTF-8 hidden/control characters:
+    // C1 controls U+0080..009F -> C2 80..9F; Soft Hyphen U+00AD -> C2 AD
+    // Combining Grapheme Joiner U+034F -> CD 8F; Arabic Letter Mark U+061C -> D8 9C
+    if (i + 1 < s.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      if (c == 0xc2u && ((b1 >= 0x80u && b1 <= 0x9fu) || b1 == 0xadu)) return true;
+      if (c == 0xcdu && b1 == 0x8fu) return true;
+      if (c == 0xd8u && b1 == 0x9cu) return true;
+    }
+    // 3-byte UTF-8 hidden/bidi/BOM characters:
+    // U+200B..200F -> E2 80 8B..8F; U+202A..202E -> E2 80 AA..AE
+    // U+2060..2069 -> E2 81 A0..A9; BOM/ZWNBSP U+FEFF -> EF BB BF
+    if (i + 2 < s.size()) {
       const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
       const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
-      if (b1 == 0x80u && ((b2 >= 0x8bu && b2 <= 0x8fu) || (b2 >= 0xaau && b2 <= 0xaeu))) {
+      if (c == 0xe2u) {
+        if (b1 == 0x80u && ((b2 >= 0x8bu && b2 <= 0x8fu) || (b2 >= 0xaau && b2 <= 0xaeu))) {
+          return true;
+        }
+        if (b1 == 0x81u && (b2 >= 0xa0u && b2 <= 0xa9u)) {
+          return true;
+        }
+      }
+      if (c == 0xefu && b1 == 0xbbu && b2 == 0xbfu) {
         return true;
       }
-      if (b1 == 0x81u && (b2 >= 0xa6u && b2 <= 0xa9u)) {
+    }
+    // 4-byte UTF-8 Plane-14 invisible ASCII Tag characters:
+    // U+E0001..E007F -> F3 A0 80 81..BF and F3 A0 81 80..BF
+    if (c == 0xf3u && i + 3 < s.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+      if (b1 == 0xa0u &&
+          ((b2 == 0x80u && b3 >= 0x81u && b3 <= 0xbfu) || (b2 == 0x81u && b3 >= 0x80u && b3 <= 0xbfu))) {
         return true;
       }
     }
@@ -350,29 +374,43 @@ QuarantineScanResult scan_assume_default_crap(std::string_view text) {
   return res;
 }
 
-std::string normalize_ngram_key(std::string_view text) {
-  std::string out;
-  std::string cur;
-  auto flush = [&] {
-    if (!cur.empty()) {
-      if (!out.empty()) out.push_back(' ');
-      out += cur;
-      cur.clear();
-    }
-  };
-  for (unsigned char c : text) {
-    if (std::isalnum(c)) {
-      cur.push_back(static_cast<char>(std::tolower(c)));
-    } else {
-      flush();
-    }
+namespace {
+
+bool is_unicode_ngram_delimiter(std::uint32_t cp) noexcept {
+  // Unicode whitespace (NBSP, EN/EM spaces, line/paragraph sep, CJK ideographic space),
+  // Latin-1 punctuation/symbols (U+00A1..00BF), General Punctuation (smart quotes, dashes, ellipsis:
+  // U+2010..2027, U+2030..205E), CJK Symbols & Punctuation (U+3000..303F), and Fullwidth ASCII punctuation.
+  if (cp == 0x00A0u || (cp >= 0x00A1u && cp <= 0x00BFu)) return true;
+  if ((cp >= 0x2000u && cp <= 0x2029u) || (cp >= 0x202Fu && cp <= 0x205Fu)) return true;
+  if (cp >= 0x3000u && cp <= 0x303Fu) return true;
+  if ((cp >= 0xFF01u && cp <= 0xFF0Fu) || (cp >= 0xFF1Au && cp <= 0xFF20u) ||
+      (cp >= 0xFF3Bu && cp <= 0xFF40u) || (cp >= 0xFF5Bu && cp <= 0xFF65u)) {
+    return true;
   }
-  flush();
-  return out;
+  return false;
 }
 
-std::vector<std::string> extract_ngrams(std::string_view text, int min_n, int max_n) {
-  std::vector<std::string> tokens;
+void append_utf8_cp(std::string& out, std::uint32_t cp) {
+  if (cp < 0x80u) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800u) {
+    out.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else if (cp < 0x10000u) {
+    out.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  } else {
+    out.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+  }
+}
+
+// Splits UTF-8 text into lowercased ASCII/Latin-1 alphanumeric + preserved non-ASCII UTF-8 word tokens.
+// Splits on ASCII non-alnum and Unicode whitespace/typographic/CJK punctuation (smart quotes, dashes, etc.).
+void tokenize_ngram_words(std::string_view text, std::vector<std::string>& tokens) {
   std::string cur;
   auto flush = [&] {
     if (!cur.empty()) {
@@ -380,14 +418,88 @@ std::vector<std::string> extract_ngrams(std::string_view text, int min_n, int ma
       cur.clear();
     }
   };
-  for (unsigned char c : text) {
-    if (std::isalnum(c)) {
-      cur.push_back(static_cast<char>(std::tolower(c)));
-    } else {
-      flush();
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const unsigned char c = static_cast<unsigned char>(text[i]);
+    if (c < 0x80u) {
+      if (std::isalnum(c)) {
+        cur.push_back(static_cast<char>(std::tolower(c)));
+      } else {
+        flush();
+      }
+      ++i;
+      continue;
     }
+    // Decode valid 2/3/4-byte UTF-8 sequence; drop malformed lone continuation bytes as delimiters.
+    std::uint32_t cp = 0;
+    std::size_t seq_len = 0;
+    if ((c >= 0xC2u && c <= 0xDFu) && i + 1 < text.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(text[i + 1]);
+      if ((b1 & 0xC0u) == 0x80u) {
+        cp = ((std::uint32_t(c) & 0x1Fu) << 6u) | (b1 & 0x3Fu);
+        seq_len = 2;
+      }
+    } else if ((c >= 0xE0u && c <= 0xEFu) && i + 2 < text.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(text[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(text[i + 2]);
+      if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+        const std::uint32_t decoded =
+            ((std::uint32_t(c) & 0x0Fu) << 12u) | ((std::uint32_t(b1) & 0x3Fu) << 6u) | (b2 & 0x3Fu);
+        // RFC 3629: reject overlong 3-byte sequences (< U+0800) and UTF-16 surrogates (U+D800..U+DFFF).
+        if (decoded >= 0x800u && !(decoded >= 0xD800u && decoded <= 0xDFFFu)) {
+          cp = decoded;
+          seq_len = 3;
+        }
+      }
+    } else if ((c >= 0xF0u && c <= 0xF4u) && i + 3 < text.size()) {
+      const unsigned char b1 = static_cast<unsigned char>(text[i + 1]);
+      const unsigned char b2 = static_cast<unsigned char>(text[i + 2]);
+      const unsigned char b3 = static_cast<unsigned char>(text[i + 3]);
+      if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+        const std::uint32_t decoded = ((std::uint32_t(c) & 0x07u) << 18u) | ((std::uint32_t(b1) & 0x3Fu) << 12u) |
+                                      ((std::uint32_t(b2) & 0x3Fu) << 6u) | (b3 & 0x3Fu);
+        // RFC 3629: reject overlong 4-byte sequences (< U+10000) and codepoints above U+10FFFF.
+        if (decoded >= 0x10000u && decoded <= 0x10FFFFu) {
+          cp = decoded;
+          seq_len = 4;
+        }
+      }
+    }
+    if (seq_len == 0) {
+      flush();
+      ++i;
+      continue;
+    }
+    i += seq_len;
+    if (is_unicode_ngram_delimiter(cp)) {
+      flush();
+      continue;
+    }
+    // Fold Latin-1 uppercase letters (U+00C0..00D6, U+00D8..00DE) to lowercase.
+    if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00DEu)) {
+      cp += 0x20u;
+    }
+    append_utf8_cp(cur, cp);
   }
   flush();
+}
+
+}  // namespace
+
+std::string normalize_ngram_key(std::string_view text) {
+  std::vector<std::string> tokens;
+  tokenize_ngram_words(text, tokens);
+  std::string out;
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    if (i > 0) out.push_back(' ');
+    out += tokens[i];
+  }
+  return out;
+}
+
+std::vector<std::string> extract_ngrams(std::string_view text, int min_n, int max_n) {
+  std::vector<std::string> tokens;
+  tokenize_ngram_words(text, tokens);
   if (tokens.empty()) return {};
 
   std::vector<std::string> out;
@@ -1097,7 +1209,55 @@ ledger::VerifiedLedgerStatus VerifiedLedgerBridge::status_locked() const {
   return st;
 }
 
+namespace {
+
+constexpr std::size_t kMaxSnapshotJsonDepth = 64u;
+
+void validate_snapshot_json_depth_iterative(std::string_view json_text, std::size_t max_depth) {
+  if (json_text.empty()) {
+    throw std::invalid_argument("VerifiedLedgerBridge: empty snapshot JSON");
+  }
+  if (json_text.size() >= 3u && static_cast<unsigned char>(json_text[0]) == 0xEFu &&
+      static_cast<unsigned char>(json_text[1]) == 0xBBu && static_cast<unsigned char>(json_text[2]) == 0xBFu) {
+    throw std::invalid_argument("VerifiedLedgerBridge: UTF-8 BOM forbidden in snapshot JSON");
+  }
+  std::size_t depth = 0;
+  bool in_string = false;
+  bool escaped = false;
+  for (std::size_t i = 0; i < json_text.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(json_text[i]);
+    if (in_string) {
+      if (escaped) {
+        escaped = false;
+      } else if (c == '\\') {
+        escaped = true;
+      } else if (c == '"') {
+        in_string = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_string = true;
+      escaped = false;
+    } else if (c == '{' || c == '[') {
+      if (++depth > max_depth) {
+        throw std::invalid_argument("VerifiedLedgerBridge: JSON nesting depth exceeds maximum allowed limit (" +
+                                    std::to_string(max_depth) + ")");
+      }
+    } else if (c == '}' || c == ']') {
+      if (depth == 0u) {
+        throw std::invalid_argument("VerifiedLedgerBridge: unmatched closing JSON bracket at byte " +
+                                    std::to_string(i));
+      }
+      --depth;
+    }
+  }
+}
+
+}  // namespace
+
 ledger::VerifiedLedgerStatus VerifiedLedgerBridge::load_snapshot_json(std::string_view json_text, bool replace_all) {
+  validate_snapshot_json_depth_iterative(json_text, kMaxSnapshotJsonDepth);
   std::string dup_key;
   if (has_duplicate_json_key(json_text, &dup_key)) {
     throw std::invalid_argument("VerifiedLedgerBridge: duplicate JSON key rejected ('" + dup_key + "')");
@@ -1536,6 +1696,77 @@ ledger::RecallQueryResult VerifiedLedgerBridge::query(std::string_view text, std
   return out;
 }
 
+ledger::RecallQueryResult VerifiedLedgerBridge::query_host_frame_var(const ledger::HostFrameStack& stack,
+                                                                     std::string_view entity_name,
+                                                                     ledger::FrameKeyMode mode, std::string_view ns,
+                                                                     std::int64_t now_epoch_s) {
+  if (now_epoch_s < 0) {
+    throw std::invalid_argument("VerifiedLedgerBridge: now_epoch_s must be non-negative");
+  }
+  for (unsigned char c : ns) {
+    if (c <= 0x1Fu || c == 0x7Fu) {
+      throw std::invalid_argument("VerifiedLedgerBridge: namespace contains control characters");
+    }
+  }
+  std::string canonical_key;
+  bool stack_tampered = false;
+  std::string key_err;
+  if (!stack.verify_and_resolve_canonical_var_key(entity_name, mode, canonical_key, &stack_tampered, &key_err)) {
+    if (stack_tampered) {
+      throw std::runtime_error("VerifiedLedgerBridge: HostFrameStack tamper detected — refusing recall query (fail-closed)");
+    }
+    throw std::invalid_argument("VerifiedLedgerBridge: " + key_err);
+  }
+
+  std::lock_guard<std::mutex> lock(mu_);
+  ledger::RecallQueryResult out;
+  ++queries_total_;
+  if (!loaded_) return out;
+  if (!verify_integrity_locked()) {
+    throw std::runtime_error("VerifiedLedgerBridge: tamper detected — refusing host-frame recall query (fail-closed)");
+  }
+  if (entries_.empty()) return out;
+
+  const std::string eff_ns = ns.empty() ? options_.default_namespace : std::string(ns);
+  std::int64_t now_s = now_epoch_s;
+  if (now_s == 0) {
+    const std::time_t sys_now = std::time(nullptr);
+    if (sys_now <= 0) {
+      throw std::runtime_error("VerifiedLedgerBridge: invalid system clock — refusing host-frame TTL evaluation");
+    }
+    now_s = static_cast<std::int64_t>(sys_now);
+  }
+  const std::string ck = make_composite_key(eff_ns, canonical_key);
+  if (!var_exact_index_.count(ck)) {
+    return out;
+  }
+  const auto it = entries_.find(ck);
+  if (it == entries_.end()) return out;
+  const ledger::VerifiedLedgerEntry& e = it->second;
+  if (e.kind != ledger::LedgerEntryKind::Var) return out;
+  if (!options_.include_provisional && e.status != "verified") return out;
+  if (e.ttl_s < 0 || (e.ttl_s > 0 && e.fetched_epoch_s < 0)) {
+    ++out.expired_skipped;
+    return out;
+  }
+  if (e.ttl_s > 0 && e.fetched_epoch_s > 0) {
+    if (now_s < e.fetched_epoch_s ||
+        static_cast<std::uint64_t>(now_s - e.fetched_epoch_s) >= static_cast<std::uint64_t>(e.ttl_s)) {
+      ++out.expired_skipped;
+      return out;
+    }
+  }
+  if (!ledger::scan_assume_default_crap(e.canonical_value).clean) {
+    ++out.quarantined_candidates;
+    ++quarantined_total_;
+    return out;
+  }
+  out.hits.push_back(ledger::RecallHit{e, "host_frame_exact_var", canonical_key});
+  hits_total_ += out.hits.size();
+  out.formatted_block = format_recall_block(out.hits);
+  return out;
+}
+
 void VerifiedLedgerBridge::record_bypass_off() {
   std::lock_guard<std::mutex> lock(mu_);
   ++bypass_off_total_;
@@ -1787,6 +2018,7 @@ std::uint64_t VerifiedLedgerBridge::dual_polarity_journal_seq() const {
 bool has_duplicate_json_key(std::string_view text, std::string* dup_key_out) {
   struct DupKeySax : nlohmann::json::json_sax_t {
     std::vector<std::unordered_set<std::string>> frames;
+    std::size_t depth = 0;
     std::string dup_key;
     bool has_dup = false;
 
@@ -1798,6 +2030,7 @@ bool has_duplicate_json_key(std::string_view text, std::string* dup_key_out) {
     bool string(string_t&) override { return true; }
     bool binary(binary_t&) override { return true; }
     bool start_object(std::size_t) override {
+      if (++depth > kMaxSnapshotJsonDepth) return false;
       frames.emplace_back();
       return true;
     }
@@ -1810,11 +2043,15 @@ bool has_duplicate_json_key(std::string_view text, std::string* dup_key_out) {
       return true;
     }
     bool end_object() override {
+      if (depth > 0u) --depth;
       if (!frames.empty()) frames.pop_back();
       return true;
     }
-    bool start_array(std::size_t) override { return true; }
-    bool end_array() override { return true; }
+    bool start_array(std::size_t) override { return (++depth <= kMaxSnapshotJsonDepth); }
+    bool end_array() override {
+      if (depth > 0u) --depth;
+      return true;
+    }
     bool parse_error(std::size_t, const std::string&, const nlohmann::detail::exception&) override { return false; }
   };
 

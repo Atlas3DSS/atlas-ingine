@@ -244,48 +244,72 @@ bool unescape_json_string(std::string_view raw, std::string& out) {
   return true;
 }
 
-bool is_complete_string_safe_utf8(std::string_view b) noexcept {
+inline bool is_forbidden_hidden_unicode_cp(std::uint32_t cp) noexcept {
+  // Reject non-whitespace C0 controls (NUL..0x08, 0x0B, 0x0C, 0x0E..0x1F — catches \u0000/\u001B escapes),
+  // DEL (0x7F), C1 controls (0x80..0x9F), soft-hyphen/CGJ/ALM, bidi overrides/isolates, ZWSP/LRM/RLM,
+  // BOM/ZWNBSP, and Plane-14 invisible ASCII tag characters while preserving \t/\n/\r, ZWNJ (U+200C),
+  // and ZWJ (U+200D) used by Persian/Indic scripts and compound emoji.
+  return cp <= 0x08u || cp == 0x0Bu || cp == 0x0Cu || (cp >= 0x0Eu && cp <= 0x1Fu) || cp == 0x7Fu ||
+         (cp >= 0x80u && cp <= 0x9Fu) || cp == 0x00ADu || cp == 0x034Fu || cp == 0x061Cu || cp == 0x200Bu ||
+         cp == 0x200Eu || cp == 0x200Fu || (cp >= 0x202Au && cp <= 0x202Eu) || (cp >= 0x2060u && cp <= 0x2069u) ||
+         cp == 0xFEFFu || (cp >= 0xE0001u && cp <= 0xE007Fu);
+}
+
+bool is_complete_string_safe_utf8(std::string_view b, bool forbid_hidden_unicode = false) noexcept {
   if (b.empty()) return false;
   std::uint8_t rem = 0;
   std::uint8_t min_next = 0x80;
   std::uint8_t max_next = 0xBF;
+  std::uint32_t cp = 0;
   for (char ch : b) {
     const auto u = static_cast<std::uint8_t>(ch);
     if (rem > 0) {
       if (u < min_next || u > max_next) return false;
+      cp = (cp << 6u) | (u & 0x3Fu);
       --rem;
       min_next = 0x80;
       max_next = 0xBF;
+      if (rem == 0 && forbid_hidden_unicode && is_forbidden_hidden_unicode_cp(cp)) return false;
       continue;
     }
     if (u < 0x20 || u == '"' || u == '\\') return false;
-    if (u < 0x80) continue;
+    if (u < 0x80) {
+      if (forbid_hidden_unicode && is_forbidden_hidden_unicode_cp(u)) return false;
+      continue;
+    }
     if (u >= 0xC2 && u <= 0xDF) {
       rem = 1;
+      cp = u & 0x1Fu;
       min_next = 0x80;
       max_next = 0xBF;
     } else if (u == 0xE0) {
       rem = 2;
+      cp = u & 0x0Fu;
       min_next = 0xA0;
       max_next = 0xBF;
     } else if ((u >= 0xE1 && u <= 0xEC) || (u >= 0xEE && u <= 0xEF)) {
       rem = 2;
+      cp = u & 0x0Fu;
       min_next = 0x80;
       max_next = 0xBF;
     } else if (u == 0xED) {
       rem = 2;
+      cp = u & 0x0Fu;
       min_next = 0x80;
       max_next = 0x9F;
     } else if (u == 0xF0) {
       rem = 3;
+      cp = u & 0x07u;
       min_next = 0x90;
       max_next = 0xBF;
     } else if (u >= 0xF1 && u <= 0xF3) {
       rem = 3;
+      cp = u & 0x07u;
       min_next = 0x80;
       max_next = 0xBF;
     } else if (u == 0xF4) {
       rem = 3;
+      cp = u & 0x07u;
       min_next = 0x80;
       max_next = 0x8F;
     } else {
@@ -1122,6 +1146,7 @@ bool num_prefix_can_satisfy(const SchemaNode& node, const std::string& buf) noex
 struct SchemaGraph {
   std::vector<SchemaNode> nodes;
   int root_id = 0;
+  bool forbid_hidden_unicode = false;
 
   SchemaGraph() { nodes.push_back(SchemaNode{NodeKind::Any}); }
 
@@ -1576,9 +1601,11 @@ struct Frame {
   bool expect_low_surrogate = false;
   std::uint8_t uni_rem = 0;
   std::uint16_t uni_val = 0;
+  std::uint16_t high_surrogate = 0;
   std::uint8_t utf8_rem = 0;
   std::uint8_t utf8_min_next = 0x80;
   std::uint8_t utf8_max_next = 0xBF;
+  std::uint32_t utf8_cp = 0;
   std::size_t str_len = 0;
   bool integer_only = false;
   NumPhase num_phase = NumPhase::IntDigits;
@@ -1633,7 +1660,8 @@ bool num_can_terminate(NumPhase ph) noexcept {
   return ph == NumPhase::Zero || ph == NumPhase::IntDigits || ph == NumPhase::FracDigits || ph == NumPhase::ExpDigits;
 }
 
-bool step_string_byte(Frame& top, std::uint8_t c, int max_len, bool& completed_char, bool& closed_quote) noexcept {
+bool step_string_byte(Frame& top, std::uint8_t c, int max_len, bool forbid_hidden_unicode, bool& completed_char,
+                      bool& closed_quote) noexcept {
   completed_char = false;
   closed_quote = false;
 
@@ -1644,13 +1672,19 @@ bool step_string_byte(Frame& top, std::uint8_t c, int max_len, bool& completed_c
     if (top.uni_rem == 0) {
       if (top.expect_low_surrogate) {
         if (top.uni_val < 0xDC00u || top.uni_val > 0xDFFFu) return false;
+        const std::uint32_t cp =
+            0x10000u + ((std::uint32_t(top.high_surrogate - 0xD800u) << 10u) | std::uint32_t(top.uni_val - 0xDC00u));
+        if (forbid_hidden_unicode && is_forbidden_hidden_unicode_cp(cp)) return false;
         top.expect_low_surrogate = false;
+        top.high_surrogate = 0;
         completed_char = true;
       } else {
         if (top.uni_val >= 0xDC00u && top.uni_val <= 0xDFFFu) return false;
         if (top.uni_val >= 0xD800u && top.uni_val <= 0xDBFFu) {
+          top.high_surrogate = top.uni_val;
           top.expect_low_surrogate = true;
         } else {
+          if (forbid_hidden_unicode && is_forbidden_hidden_unicode_cp(top.uni_val)) return false;
           completed_char = true;
         }
       }
@@ -1672,7 +1706,13 @@ bool step_string_byte(Frame& top, std::uint8_t c, int max_len, bool& completed_c
   }
 
   if (top.in_escape) {
-    if (c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't') {
+    if (c == '"' || c == '\\' || c == '/' || c == 'n' || c == 'r' || c == 't') {
+      top.in_escape = false;
+      completed_char = true;
+      return true;
+    }
+    if (c == 'b' || c == 'f') {
+      if (forbid_hidden_unicode) return false;
       top.in_escape = false;
       completed_char = true;
       return true;
@@ -1688,10 +1728,14 @@ bool step_string_byte(Frame& top, std::uint8_t c, int max_len, bool& completed_c
 
   if (top.utf8_rem > 0) {
     if (c < top.utf8_min_next || c > top.utf8_max_next) return false;
+    top.utf8_cp = (top.utf8_cp << 6u) | (c & 0x3Fu);
     --top.utf8_rem;
     top.utf8_min_next = 0x80;
     top.utf8_max_next = 0xBF;
-    if (top.utf8_rem == 0) completed_char = true;
+    if (top.utf8_rem == 0) {
+      if (forbid_hidden_unicode && is_forbidden_hidden_unicode_cp(top.utf8_cp)) return false;
+      completed_char = true;
+    }
     return true;
   }
 
@@ -1706,47 +1750,55 @@ bool step_string_byte(Frame& top, std::uint8_t c, int max_len, bool& completed_c
   }
   if (c < 0x20) return false;
   if (c < 0x80) {
+    if (forbid_hidden_unicode && is_forbidden_hidden_unicode_cp(c)) return false;
     completed_char = true;
     return true;
   }
   if (c >= 0xC2 && c <= 0xDF) {
     top.utf8_rem = 1;
+    top.utf8_cp = c & 0x1Fu;
     top.utf8_min_next = 0x80;
     top.utf8_max_next = 0xBF;
     return true;
   }
   if (c == 0xE0) {
     top.utf8_rem = 2;
+    top.utf8_cp = c & 0x0Fu;
     top.utf8_min_next = 0xA0;
     top.utf8_max_next = 0xBF;
     return true;
   }
   if ((c >= 0xE1 && c <= 0xEC) || (c >= 0xEE && c <= 0xEF)) {
     top.utf8_rem = 2;
+    top.utf8_cp = c & 0x0Fu;
     top.utf8_min_next = 0x80;
     top.utf8_max_next = 0xBF;
     return true;
   }
   if (c == 0xED) {
     top.utf8_rem = 2;
+    top.utf8_cp = c & 0x0Fu;
     top.utf8_min_next = 0x80;
     top.utf8_max_next = 0x9F;
     return true;
   }
   if (c == 0xF0) {
     top.utf8_rem = 3;
+    top.utf8_cp = c & 0x07u;
     top.utf8_min_next = 0x90;
     top.utf8_max_next = 0xBF;
     return true;
   }
   if (c >= 0xF1 && c <= 0xF3) {
     top.utf8_rem = 3;
+    top.utf8_cp = c & 0x07u;
     top.utf8_min_next = 0x80;
     top.utf8_max_next = 0xBF;
     return true;
   }
   if (c == 0xF4) {
     top.utf8_rem = 3;
+    top.utf8_cp = c & 0x07u;
     top.utf8_min_next = 0x80;
     top.utf8_max_next = 0x8F;
     return true;
@@ -2089,7 +2141,7 @@ bool step_byte_single(const SchemaGraph& g, PdaState& st, std::uint8_t c, std::v
 
       bool completed_char = false;
       bool closed_quote = false;
-      if (!step_string_byte(top, c, -1, completed_char, closed_quote)) return false;
+      if (!step_string_byte(top, c, -1, g.forbid_hidden_unicode, completed_char, closed_quote)) return false;
       if (closed_quote) {
         std::string decoded_key;
         if (!unescape_json_string(top.key_buf, decoded_key)) return false;
@@ -2225,7 +2277,9 @@ bool step_byte_single(const SchemaGraph& g, PdaState& st, std::uint8_t c, std::v
       const SchemaNode& node = g.nodes[std::size_t(top.node_id)];
       bool completed_char = false;
       bool closed_quote = false;
-      if (!step_string_byte(top, c, node.max_length, completed_char, closed_quote)) return false;
+      if (!step_string_byte(top, c, node.max_length, g.forbid_hidden_unicode, completed_char, closed_quote)) {
+        return false;
+      }
       if (closed_quote) {
         if (top.str_len < std::size_t(node.min_length)) return false;
         st.stack.pop_back();
@@ -2430,14 +2484,38 @@ class JsonFsmImpl final : public model::TokenMasker {
     channel_ = Channel::PreContent;
     const std::int32_t ct_id = vocab_->content_text_id();
     const std::int32_t em_id = vocab_->end_message_id();
-    for (std::int32_t id : prefill_ids) {
-      if (ct_id >= 0 && id == ct_id) {
-        channel_ = Channel::InContent;
-      } else if (em_id >= 0 && id == em_id) {
-        channel_ = Channel::PreContent;
+    const std::int32_t to_id = vocab_->think_open_id();
+    const std::int32_t tc_id = vocab_->think_close_id();
+    if (ct_id >= 0) {
+      for (std::int32_t id : prefill_ids) {
+        if (id == ct_id) {
+          channel_ = Channel::InContent;
+        } else if (em_id >= 0 && id == em_id) {
+          channel_ = Channel::PreContent;
+        }
       }
+    } else if (to_id >= 0 && tc_id >= 0) {
+      const std::int32_t es_id = vocab_->end_sampling_id();
+      const std::int32_t eot_id = vocab_->endoftext_id();
+      const auto& stops = vocab_->stop_ids();
+      auto is_turn_reset = [&](std::int32_t tid) noexcept {
+        if ((em_id >= 0 && tid == em_id) || (es_id >= 0 && tid == es_id) || (eot_id >= 0 && tid == eot_id)) {
+          return true;
+        }
+        return std::find(stops.begin(), stops.end(), tid) != stops.end();
+      };
+      bool in_think = false;
+      for (std::int32_t id : prefill_ids) {
+        if (id == to_id) {
+          in_think = true;
+        } else if (id == tc_id || is_turn_reset(id)) {
+          in_think = false;
+        }
+      }
+      channel_ = in_think ? Channel::PreContent : Channel::InContent;
+    } else {
+      channel_ = Channel::InContent;
     }
-    if (ct_id < 0) channel_ = Channel::InContent;
   }
 
   int vocab_size() const override { return vocab_->vocab_size(); }
@@ -2480,9 +2558,12 @@ class JsonFsmImpl final : public model::TokenMasker {
           top.utf8_rem == 0) {
         const SchemaNode& snode = graph_->nodes[std::size_t(top.node_id)];
         if (snode.min_length == 0 && snode.max_length < 0) {
-          const auto& safe = vocab_->string_safe_mask();
+          const auto& safe =
+              graph_->forbid_hidden_unicode ? vocab_->string_safe_hygiene_mask() : vocab_->string_safe_mask();
+          const auto& cands = graph_->forbid_hidden_unicode ? vocab_->string_hygiene_special_candidates()
+                                                            : vocab_->string_special_candidates();
           std::memcpy(words, safe.data(), std::min(nwords, safe.size()) * sizeof(std::uint32_t));
-          for (std::int32_t id : vocab_->string_special_candidates()) {
+          for (std::int32_t id : cands) {
             if (can_advance_any(*graph_, branches_, vocab_->token_bytes(id))) set_bit(words, nwords, id);
           }
           return true;
@@ -2509,9 +2590,14 @@ class JsonFsmImpl final : public model::TokenMasker {
     if (token_id < 0 || token_id >= vocab_->vocab_size()) return;
     const std::int32_t ct_id = vocab_->content_text_id();
     const std::int32_t em_id = vocab_->end_message_id();
+    const std::int32_t tc_id = vocab_->think_close_id();
 
     if (channel_ == Channel::PreContent) {
-      if (ct_id >= 0 && token_id == ct_id) channel_ = Channel::InContent;
+      if (ct_id >= 0 && token_id == ct_id) {
+        channel_ = Channel::InContent;
+      } else if (ct_id < 0 && tc_id >= 0 && token_id == tc_id) {
+        channel_ = Channel::InContent;
+      }
       return;
     }
     if (channel_ == Channel::AfterEndMessage) return;
@@ -2587,11 +2673,14 @@ std::shared_ptr<const VocabByteIndex> VocabByteIndex::build(const Tokenizer& tok
   if (auto id = tokenizer.token_id(END_MESSAGE)) idx->end_message_id_ = *id;
   if (auto id = tokenizer.token_id(END_SAMPLING)) idx->end_sampling_id_ = *id;
   if (auto id = tokenizer.token_id(ENDOFTEXT)) idx->endoftext_id_ = *id;
+  if (auto id = tokenizer.token_id("<think>")) idx->think_open_id_ = *id;
+  if (auto id = tokenizer.token_id("</think>")) idx->think_close_id_ = *id;
 
   idx->bytes_.resize(std::size_t(idx->vocab_size_));
   idx->is_special_.assign(std::size_t(idx->vocab_size_), 0);
   idx->ws_mask_.assign(idx->mask_words_, 0u);
   idx->string_safe_mask_.assign(idx->mask_words_, 0u);
+  idx->string_safe_hygiene_mask_.assign(idx->mask_words_, 0u);
 
   for (int id = 0; id < idx->vocab_size_; ++id) {
     const bool spec = tokenizer.is_special(id);
@@ -2610,10 +2699,15 @@ std::shared_ptr<const VocabByteIndex> VocabByteIndex::build(const Tokenizer& tok
       }
     }
     if (all_ws) set_bit(idx->ws_mask_.data(), idx->mask_words_, id);
-    if (is_complete_string_safe_utf8(b)) {
+    if (is_complete_string_safe_utf8(b, false)) {
       set_bit(idx->string_safe_mask_.data(), idx->mask_words_, id);
     } else {
       idx->string_special_candidates_.push_back(id);
+    }
+    if (is_complete_string_safe_utf8(b, true)) {
+      set_bit(idx->string_safe_hygiene_mask_.data(), idx->mask_words_, id);
+    } else {
+      idx->string_hygiene_special_candidates_.push_back(id);
     }
   }
   return idx;
@@ -2624,6 +2718,7 @@ std::shared_ptr<model::TokenMasker> make_json_fsm(std::shared_ptr<const VocabByt
                                                   std::span<const std::int32_t> prefill_ids) {
   if (!vocab || spec.mode == JsonFormatMode::None) return nullptr;
   auto graph = std::make_shared<SchemaGraph>();
+  graph->forbid_hidden_unicode = spec.forbid_hidden_unicode;
   if (spec.mode == JsonFormatMode::JsonObject) {
     SchemaNode root;
     root.kind = NodeKind::Object;

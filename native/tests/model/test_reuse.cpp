@@ -65,9 +65,11 @@ int main() {
   };
   Sampling greedy;
   greedy.temperature = 0.f;
+  greedy.loop_guard.mode = PolicyMode::ForceOff;
   Sampling sampled;
   sampled.temperature = 1.f;
   sampled.seed = 5;
+  sampled.loop_guard.mode = PolicyMode::ForceOff;
   for (const auto& [name, sp] : {std::pair{"greedy", greedy}, std::pair{"sampled", sampled}}) {
     Sampling follow_sp = sp;
     follow_sp.seed = 9;
